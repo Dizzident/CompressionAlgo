@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from datasets import DATASETS, load
+from datasets import DATASETS, SYNTHETIC, load
 
 RESULTS = Path(__file__).resolve().parent / "results"
 AUDIO16 = {"audio-tonal", "audio-noisy", "temperature", "two-sines", "noisy-sine"}
@@ -93,6 +93,10 @@ def main() -> None:
         lines.append(f"| {f['name']} | {r['zip']:,} | {cell('xz')} | {cell('zstd -22')} | {cell('brotli 11')} "
                      f"| {cell('7z PPMd')} | {cell('FLAC -8')} | {cell('JPEG XL')} | {best} {tools[best]:,} "
                      f"| {mine:,} | {100 * (mine - tools[best]) / tools[best]:+.1f}% |")
+    real = [r for r in rows if r["name"] not in SYNTHETIC]
+    met = [r for r in real if r["ours"] <= 1.005 * r["tools"][r["best"]]]
+    lines[2:2] = [f"**Goal: {len(met)} of {len(real)}** real-world datasets are within 0.5% of the best specialist. "
+                  f"Missing: {', '.join(r['name'] for r in real if r not in met) or 'none'}.", ""]
     (RESULTS / "specialists.json").write_text(json.dumps(rows, indent=1) + "\n")
     (RESULTS / "SPECIALISTS.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

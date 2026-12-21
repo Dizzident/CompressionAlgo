@@ -16,3 +16,5 @@ We are exploring a compression engine written in Rattle, with proofs in AnTT.
 - `prototype/` is a Python engine for trying models quickly (`uv run pytest -q tests`,
   `uv run python bench.py`). Every model must round-trip exactly; the tests check each one.
   Read `prototype/FINDINGS.md` before proposing a new model.
+- The goal is in README.md: one generic engine within 0.5% of the best specialist on every
+  real-world dataset. Never add a model that keys on a file's type, extension or format headers.

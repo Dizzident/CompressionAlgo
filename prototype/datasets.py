@@ -164,6 +164,11 @@ DATASETS = {
 }
 
 
+# Generated here rather than measured. They test ideas, but don't count toward the goal.
+SYNTHETIC = {"random", "mt19937", "lcg32", "lfsr64", "two-sines", "noisy-sine", "cubic", "oscillator-f64",
+             "timestamps"}
+
+
 def load(name: str) -> bytes:
     return DATASETS[name][1]()[:SLICE]
 

@@ -8,7 +8,17 @@ with machine-checked contracts and proofs.
 25 real-world datasets, and is 32.7% smaller in total. [The findings](prototype/FINDINGS.md) say which
 ideas worked on which data. Nothing is written in Rattle yet.
 
-The current goal is to beat zip (Deflate, level 9) on each kind of data.
+## Goal
+
+One generic engine, which chooses its models from the content alone, within 0.5% of the best
+specialized compressor on every real-world dataset in the benchmark. The specialists are xz,
+zstd, brotli, 7-Zip's PPMd, FLAC for audio and lossless JPEG XL for images, as
+`prototype/specialists.py` measures them. No model may depend on a file's type or extension.
+Models describe general structure, such as grids, recurrences and records, and the engine finds it.
+
+Progress is the count of datasets that meet this, out of 25, at the top of
+[`prototype/results/SPECIALISTS.md`](prototype/results/SPECIALISTS.md). The first goal, beating zip,
+is met on 24 of 25; the last one is data that is already compressed.
 
 ## Setup
 
