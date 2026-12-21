@@ -30,6 +30,23 @@ The gain has two separate sources:
 2. **A better coder (a further -7 points).** This is a small context-mixing arithmetic coder in the
    style of lpaq. It is what wins on text, where numeric structure doesn't help.
 
+## Against the best specialized tools
+
+zip is a low bar, so [`specialists.py`](specialists.py) also measures zstd -22, brotli 11, 7-Zip's
+PPMd, FLAC -8 for audio and lossless JPEG XL for images. The full table is in
+[results/SPECIALISTS.md](results/SPECIALISTS.md). On the 25 real-world datasets:
+
+| | Bytes | vs zip |
+|---|---:|---:|
+| xz | 9,532,108 | -18.0% |
+| The best of all those tools, picked for each dataset | 7,891,875 | -32.1% |
+| ours | 7,824,160 | -32.7% |
+
+Against the best tool for each dataset, we are smaller on 13, within 0.5% on 4, and larger on 8.
+We beat FLAC on both audio sets and PPMd on English text. We lose to JPEG XL on the three images
+(+11% to +16%), to xz on the fax, the CSV and the small executable, to PPMd on XML (+2.9%), and to
+brotli on mozilla (+1.3%).
+
 ## Which idea wins on which data
 
 | Data | Best model | vs zip | What it found |

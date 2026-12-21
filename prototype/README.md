@@ -16,6 +16,7 @@ uv run python fetch_corpus.py     # about 86 MB of public data into corpus/, che
 uv run pytest -q tests            # every model round-trips on small inputs
 uv run python bench.py            # all datasets, about 2 minutes on 16 cores
 uv run python bench.py kodim23 x-ray    # or some of them
+uv run python specialists.py      # zstd, brotli, 7-Zip PPMd, FLAC and JPEG XL, if installed
 ```
 
 The C kernels in `native/coder.c` are compiled on first use.
@@ -38,6 +39,7 @@ assert decompress(blob) == data
 | `native/coder.c` | The context-mixing arithmetic coder, and the decoders that run one step at a time |
 | `datasets.py` | The 34 datasets: public files and synthetic ones |
 | `bench.py` | Runs and checks everything, and writes `results/` |
+| `specialists.py` | Measures stronger and specialized compressors on the same data, for setting goals |
 
 ## Models
 
