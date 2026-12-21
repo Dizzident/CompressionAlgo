@@ -1,0 +1,729 @@
+"""The models. Each turns data into a small header and a list of byte streams, and back.
+
+A model never has to be right: whatever it fails to predict goes into a residual stream, so
+decoding is exact for any input. A better model only makes the streams more compressible.
+"""
+
+import math
+import random
+import zlib
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+
+from . import native
+from .container import (Reader, from_planes, is_signed, join_words, pack_ints, residual_from,
+                        residual_streams, rows_of, split_words, to_planes, word_dtype, wrap_data,
+                        wrap_signed)
+
+
+@dataclass(frozen=True)
+class Shape:
+    """How to read data as words: w bytes a word, c channels a row, after o leading bytes."""
+    w: int
+    c: int
+    o: int
+
+    def __str__(self) -> str:
+        return f"{8 * self.w}-bit x{self.c}" + (f" +{self.o}" if self.o else "")
+
+
+@dataclass
+class Analysis:
+    shapes: list[Shape]          # the likeliest ways to read the data as words, best first
+    byte_lags: list[int]         # strong periods of the bytes, such as a record or a row of pixels
+
+
+class Model:
+    id: int
+    name: str
+    family: str
+
+    def configs(self, data: bytes, an: Analysis) -> list:
+        raise NotImplementedError
+
+    def encode(self, data: bytes, cfg) -> tuple[bytes, list[bytes]] | None:
+        raise NotImplementedError
+
+    def decode(self, header: bytes, streams: list[bytes], n: int) -> bytes:
+        raise NotImplementedError
+
+    def describe(self, cfg) -> str:
+        return str(cfg) if cfg is not None else ""
+
+
+# ================================================================ statistical
+class Identity(Model):
+    id, name, family = 1, "identity", "statistical"
+
+    def configs(self, data, an):
+        return [None]
+
+    def encode(self, data, cfg):
+        return b"", [data]
+
+    def decode(self, header, streams, n):
+        return streams[0]
+
+
+# ================================================================ re-encodings
+class Dna(Model):
+    """Rewrites every byte as four bases, A C G T, one byte each: the 'DNA' idea."""
+    id, name, family = 2, "dna", "re-encoding"
+    BASES = np.frombuffer(b"ACGT", np.uint8)
+
+    def configs(self, data, an):
+        return [None]
+
+    def encode(self, data, cfg):
+        b = np.frombuffer(data, np.uint8)
+        pairs = np.stack([(b >> s) & 3 for s in (6, 4, 2, 0)], axis=1).reshape(-1)
+        return b"", [self.BASES[pairs].tobytes()]
+
+    def decode(self, header, streams, n):
+        lookup = np.zeros(256, np.uint8)
+        lookup[self.BASES] = np.arange(4, dtype=np.uint8)
+        q = lookup[np.frombuffer(streams[0], np.uint8)].reshape(-1, 4)
+        return ((q[:, 0] << 6) | (q[:, 1] << 4) | (q[:, 2] << 2) | q[:, 3]).astype(np.uint8).tobytes()
+
+
+class Alphabet(Model):
+    """Data that uses at most 16 distinct bytes, packed at 1, 2 or 4 bits a symbol."""
+    id, name, family = 3, "alphabet", "re-encoding"
+
+    def configs(self, data, an):
+        k = len(np.unique(np.frombuffer(data, np.uint8))) if data else 0
+        return [None] if 0 < k <= 16 else []
+
+    def encode(self, data, cfg):
+        b = np.frombuffer(data, np.uint8)
+        table, codes = np.unique(b, return_inverse=True)
+        bits = next(x for x in (1, 2, 4) if (1 << x) >= len(table))
+        per = 8 // bits
+        padded = np.zeros(-(-len(codes) // per) * per, np.uint8)
+        padded[:len(codes)] = codes
+        groups = padded.reshape(-1, per)
+        packed = np.zeros(len(groups), np.uint8)
+        for k in range(per):
+            packed |= groups[:, k] << np.uint8(bits * (per - 1 - k))
+        return pack_ints(bits, len(table)) + table.tobytes(), [packed.tobytes()]
+
+    def decode(self, header, streams, n):
+        r = Reader(header)
+        bits, k = r.ints(2)
+        table = np.frombuffer(r.bytes(k), np.uint8)
+        per = 8 // bits
+        packed = np.frombuffer(streams[0], np.uint8)
+        codes = np.stack([(packed >> np.uint8(bits * (per - 1 - j))) & np.uint8((1 << bits) - 1)
+                          for j in range(per)], axis=1).reshape(-1)[:n]
+        return table[codes].tobytes()
+
+    def describe(self, cfg):
+        return "packed symbols"
+
+
+class Bwt(Model):
+    """The Burrows-Wheeler transform, which sorts each byte by what follows it, then optionally MTF."""
+    id, name, family = 4, "bwt", "re-encoding"
+
+    def configs(self, data, an):
+        return [0, 1] if data else []
+
+    @staticmethod
+    def transform(data: bytes) -> tuple[bytes, int]:
+        n = len(data)
+        s = np.concatenate([np.frombuffer(data, np.uint8).astype(np.int64) + 1, [0]])
+        N = n + 1
+        rank, k = s.copy(), 1
+        while True:
+            key = rank * (N + 1) + np.roll(rank, -k)
+            order = np.argsort(key, kind="stable")
+            sk = key[order]
+            rank = np.empty(N, np.int64)
+            rank[order] = np.concatenate([[0], np.cumsum(sk[1:] != sk[:-1])])
+            if rank[order[-1]] == N - 1:
+                break
+            k *= 2
+        last = s[(order - 1) % N]
+        sentinel = int(np.flatnonzero(last == 0)[0])
+        return (last[last != 0] - 1).astype(np.uint8).tobytes(), sentinel
+
+    def encode(self, data, cfg):
+        last, sentinel = self.transform(data)
+        return pack_ints(cfg, sentinel), [native.mtf_encode(last) if cfg else last]
+
+    def decode(self, header, streams, n):
+        mtf, sentinel = Reader(header).ints(2)
+        last = native.mtf_decode(streams[0]) if mtf else streams[0]
+        return native.ibwt(last, sentinel, sentinel)
+
+    def describe(self, cfg):
+        return "BWT + MTF" if cfg else "BWT"
+
+
+class WordModel(Model):
+    """A model over words. The leading and trailing bytes that are not whole rows go in stream 0."""
+    max_w = 8
+
+    def shapes(self, an: Analysis) -> list[Shape]:
+        return [s for s in an.shapes if s.w <= self.max_w]
+
+    def encode(self, data, cfg):
+        shape = cfg[0]
+        head, X, tail = split_words(data, shape.w, shape.c, shape.o)
+        if len(X) < 16:
+            return None
+        out = self.encode_words(X, shape, cfg[1:])
+        if out is None:
+            return None
+        header, streams = out
+        return pack_ints(shape.w, shape.c, shape.o) + header, [head + tail] + streams
+
+    def decode(self, header, streams, n):
+        r = Reader(header)
+        w, c, o = r.ints(3)
+        shape = Shape(w, c, o)
+        rows, _ = rows_of(n, w, c, o)
+        X = self.decode_words(r, streams[1:], shape, rows)
+        o = min(o, n)
+        return join_words(streams[0][:o], X, streams[0][o:], w)
+
+    def describe(self, cfg):
+        return " ".join([str(cfg[0])] + [str(x) for x in cfg[1:]])
+
+
+class Shuffle(WordModel):
+    """Splits words into byte planes, with no prediction: Blosc's shuffle."""
+    id, name, family = 5, "shuffle", "re-encoding"
+
+    def configs(self, data, an):
+        return [(s,) for s in self.shapes(an) if s.w > 1]
+
+    def encode_words(self, X, shape, params):
+        out = []
+        for ch in range(shape.c):
+            out += to_planes(X[:, ch].astype(word_dtype(shape.w)).view(word_dtype(shape.w, False)), shape.w)
+        return b"", out
+
+    def decode_words(self, r, streams, shape, rows):
+        X = np.empty((rows, shape.c), np.int64)
+        for ch in range(shape.c):
+            u = from_planes(streams[ch * shape.w:(ch + 1) * shape.w], shape.w, rows)
+            X[:, ch] = u.astype(word_dtype(shape.w, False)).view(word_dtype(shape.w)).astype(np.int64)
+        return X
+
+
+# ================================================================ local expressions
+class Delta(WordModel):
+    """Fixed polynomial predictors: order k predicts that the k-th difference is zero."""
+    id, name, family = 6, "delta", "local polynomial"
+
+    def configs(self, data, an):
+        return [(s, k) for s in self.shapes(an) for k in (1, 2, 3)]
+
+    def encode_words(self, X, shape, params):
+        (k,) = params
+        R = X
+        for _ in range(k):
+            R = np.diff(R, axis=0, prepend=np.zeros((1, shape.c), np.int64))
+        return pack_ints(k), residual_streams(wrap_signed(R, 8 * shape.w), shape.w)
+
+    def decode_words(self, r, streams, shape, rows):
+        k = r.int()
+        X = residual_from(streams, shape.w, rows, shape.c)
+        for _ in range(k):
+            X = wrap_signed(np.cumsum(X, axis=0), 8 * shape.w)
+        return wrap_data(X, shape.w)
+
+    def describe(self, cfg):
+        return f"{cfg[0]}, order {cfg[1]}"
+
+
+class Xor(WordModel):
+    """XOR with the previous word, as Gorilla does for floating-point series."""
+    id, name, family = 7, "xor", "local polynomial"
+
+    def configs(self, data, an):
+        return [(s,) for s in self.shapes(an) if s.w in (4, 8)]
+
+    def encode_words(self, X, shape, params):
+        U = X.astype(word_dtype(shape.w)).view(word_dtype(shape.w, False)).astype(np.uint64)
+        R = U ^ np.concatenate([np.zeros((1, shape.c), np.uint64), U[:-1]])
+        out = []
+        for ch in range(shape.c):
+            out += to_planes(R[:, ch], shape.w)
+        return b"", out
+
+    def decode_words(self, r, streams, shape, rows):
+        X = np.empty((rows, shape.c), np.int64)
+        for ch in range(shape.c):
+            u = np.bitwise_xor.accumulate(from_planes(streams[ch * shape.w:(ch + 1) * shape.w], shape.w, rows))
+            X[:, ch] = u.astype(word_dtype(shape.w, False)).view(word_dtype(shape.w)).astype(np.int64)
+        return X
+
+
+class Piecewise(WordModel):
+    """A polynomial of degree d for every segment of B samples, like NeaTS, and the exact residual."""
+    id, name, family = 8, "piecewise", "local polynomial"
+    max_w = 4
+
+    def configs(self, data, an):
+        return [(s, B, d) for s in self.shapes(an) for B in (16, 64, 256) for d in (1, 2, 3)]
+
+    @staticmethod
+    def basis(B: int, d: int) -> np.ndarray:
+        t = (np.arange(B, dtype=np.float64) - (B - 1) / 2) / B
+        return np.stack([t ** j for j in range(d + 1)], axis=1)
+
+    @staticmethod
+    def evaluate(coef: np.ndarray, V: np.ndarray) -> np.ndarray:
+        # Term by term, so that the sum is done in the same order everywhere.
+        acc = np.zeros((coef.shape[0], V.shape[0]), np.float64)
+        for j in range(V.shape[1]):
+            acc += coef[:, j:j + 1].astype(np.float64) * V[:, j]
+        return np.rint(acc).reshape(-1).astype(np.int64)
+
+    def fit(self, x: np.ndarray, B: int, d: int) -> np.ndarray:
+        m = len(x)
+        full = m // B
+        V = self.basis(B, d)
+        coefs = []
+        if full:
+            sol = np.linalg.lstsq(V, x[:full * B].reshape(full, B).T.astype(np.float64), rcond=None)[0].T
+            coefs.append(sol)
+        if m - full * B:
+            sol = np.linalg.lstsq(V[:m - full * B], x[full * B:].astype(np.float64), rcond=None)[0]
+            coefs.append(sol[None, :])
+        return np.concatenate(coefs).astype(np.float32)
+
+    def predict(self, coef: np.ndarray, m: int, B: int, d: int) -> np.ndarray:
+        full = m // B
+        V = self.basis(B, d)
+        parts = []
+        if full:
+            parts.append(self.evaluate(coef[:full], V))
+        if m - full * B:
+            parts.append(self.evaluate(coef[full:full + 1], V[:m - full * B]))
+        return np.concatenate(parts)
+
+    def encode_words(self, X, shape, params):
+        B, d = params
+        R = np.empty_like(X)
+        coef_streams = []
+        for ch in range(shape.c):
+            coef = self.fit(X[:, ch], B, d)
+            pred = self.predict(coef, len(X), B, d)
+            R[:, ch] = wrap_signed(X[:, ch] - pred, 8 * shape.w)
+            coef_streams.append(coef.tobytes())
+        return pack_ints(B, d), residual_streams(R, shape.w) + coef_streams
+
+    def decode_words(self, r, streams, shape, rows):
+        B, d = r.ints(2)
+        R = residual_from(streams, shape.w, rows, shape.c)
+        X = np.empty_like(R)
+        for ch in range(shape.c):
+            coef = np.frombuffer(streams[shape.c * shape.w + ch], np.float32).reshape(-1, d + 1)
+            X[:, ch] = wrap_data(R[:, ch] + self.predict(coef, rows, B, d), shape.w)
+        return X
+
+    def describe(self, cfg):
+        return f"{cfg[0]}, degree {cfg[2]} every {cfg[1]}"
+
+
+# ================================================================ waves and recurrences
+class Lpc(WordModel):
+    """Linear prediction from the last p samples, refit every block: x[t] = sum a_j x[t-j] + r[t].
+
+    A sum of k sinusoids obeys such a recurrence exactly with p = 2k, so this is Prony's method
+    made adaptive. The coefficients are integers, so decoding is exact.
+    """
+    id, name, family = 9, "lpc", "wave / recurrence"
+    max_w = 4
+    BLOCK = 4096
+
+    def configs(self, data, an):
+        return [(s, p) for s in self.shapes(an) for p in (2, 8, 32)]
+
+    def fit(self, x: np.ndarray, p: int):
+        m, B = len(x), self.BLOCK
+        nb = -(-m // B)
+        A = sliding_window_view(np.concatenate([np.zeros(p, np.int64), x]), p)[:m, ::-1]
+        coef = np.zeros((nb, p), np.int32)
+        shift = np.zeros(nb, np.int8)
+        pred = np.empty(m, np.int64)
+        for b in range(nb):
+            s, e = b * B, min(m, (b + 1) * B)
+            sol = np.linalg.lstsq(A[s:e].astype(np.float64), x[s:e].astype(np.float64), rcond=None)[0]
+            top = float(np.max(np.abs(sol))) if p else 0.0
+            sh = 14 if top < 1 else max(0, 14 - math.ceil(math.log2(top + 1e-9)))
+            q = np.clip(np.round(sol * (1 << sh)), -32768, 32767).astype(np.int64)
+            coef[b], shift[b] = q, sh
+            pred[s:e] = (A[s:e] @ q) >> sh
+        return coef, shift, pred
+
+    def encode_words(self, X, shape, params):
+        (p,) = params
+        R = np.empty_like(X)
+        side = []
+        for ch in range(shape.c):
+            coef, shift, pred = self.fit(X[:, ch], p)
+            R[:, ch] = wrap_signed(X[:, ch] - pred, 8 * shape.w)
+            side += [coef.astype("<i2").tobytes(), shift.tobytes()]
+        return pack_ints(p), residual_streams(R, shape.w) + side
+
+    def decode_words(self, r, streams, shape, rows):
+        p = r.int()
+        R = residual_from(streams, shape.w, rows, shape.c)
+        X = np.empty_like(R)
+        base = shape.c * shape.w
+        for ch in range(shape.c):
+            coef = np.frombuffer(streams[base + 2 * ch], "<i2").astype(np.int32)
+            shift = np.frombuffer(streams[base + 2 * ch + 1], np.int8)
+            X[:, ch] = native.lpc_decode(R[:, ch], coef, shift, p, self.BLOCK, 8 * shape.w, is_signed(shape.w))
+        return X
+
+    def describe(self, cfg):
+        return f"{cfg[0]}, order {cfg[1]}"
+
+
+class Waves(WordModel):
+    """One expression for the whole signal: a constant plus k sinusoids, fitted by Gauss-Newton."""
+    id, name, family = 10, "waves", "wave / recurrence"
+    max_w = 2
+
+    def configs(self, data, an):
+        return [(s, k) for s in self.shapes(an) if s.w == 2 and s.c <= 2 for k in (1, 4, 16)]
+
+    @staticmethod
+    def curve(params: np.ndarray, m: int) -> np.ndarray:
+        t = np.arange(m, dtype=np.float64)
+        y = np.full(m, params[0])
+        for i in range(1, len(params), 3):
+            omega, a, b = params[i:i + 3]
+            y += a * np.cos(omega * t) + b * np.sin(omega * t)
+        return y
+
+    def fit(self, x: np.ndarray, k: int) -> np.ndarray:
+        m = len(x)
+        xf = x.astype(np.float64)
+        spec = np.abs(np.fft.rfft(xf - xf.mean()))
+        peaks = [i for i in np.argsort(-spec[1:-1]) + 1 if spec[i] >= spec[i - 1] and spec[i] >= spec[i + 1]]
+        chosen: list[int] = []
+        for i in peaks:
+            if all(abs(i - j) > 2 for j in chosen):
+                chosen.append(int(i))
+            if len(chosen) == k:
+                break
+        omegas = []
+        for i in chosen:
+            a, b, c = spec[i - 1], spec[i], spec[i + 1]
+            denom = a - 2 * b + c
+            offset = 0.5 * (a - c) / denom if denom else 0.0
+            omegas.append(2 * math.pi * (i + offset) / m)
+        params = np.zeros(1 + 3 * len(omegas))
+        params[0] = xf.mean()
+        params[1::3] = omegas
+        best, best_err = params.copy(), np.inf
+        t_all = np.arange(m, dtype=np.float64)
+        for it in range(10):
+            q = len(omegas)
+            cols = 1 + 2 * q + (q if it else 0)
+            JtJ = np.zeros((cols, cols))
+            Jtr = np.zeros(cols)
+            err = 0.0
+            for s in range(0, m, 1 << 16):
+                t = t_all[s:s + (1 << 16)]
+                J = [np.ones_like(t)]
+                pred = np.full_like(t, params[0])
+                dw = []
+                for i in range(q):
+                    omega, a, b = params[1 + 3 * i:4 + 3 * i]
+                    co, si = np.cos(omega * t), np.sin(omega * t)
+                    J += [co, si]
+                    pred += a * co + b * si
+                    dw.append((b * co - a * si) * t / m)
+                if it:
+                    J += dw
+                J = np.stack(J, axis=1)
+                res = xf[s:s + len(t)] - pred
+                err += float(res @ res)
+                JtJ += J.T @ J
+                Jtr += J.T @ res
+            if err < best_err:
+                best, best_err = params.copy(), err
+            elif it > 1:
+                break
+            step = np.linalg.lstsq(JtJ, Jtr, rcond=None)[0]
+            params[0] += step[0]
+            for i in range(q):
+                params[2 + 3 * i] += step[1 + 2 * i]
+                params[3 + 3 * i] += step[2 + 2 * i]
+                if it:
+                    params[1 + 3 * i] += step[1 + 2 * q + i] / m
+        return best
+
+    def encode_words(self, X, shape, params):
+        (k,) = params
+        R = np.empty_like(X)
+        side = []
+        for ch in range(shape.c):
+            p = self.fit(X[:, ch], k)
+            R[:, ch] = wrap_signed(X[:, ch] - np.rint(self.curve(p, len(X))).astype(np.int64), 16)
+            side.append(p.tobytes())
+        return pack_ints(k), residual_streams(R, shape.w) + side
+
+    def decode_words(self, r, streams, shape, rows):
+        r.int()
+        R = residual_from(streams, shape.w, rows, shape.c)
+        X = np.empty_like(R)
+        for ch in range(shape.c):
+            p = np.frombuffer(streams[shape.c * shape.w + ch], np.float64)
+            X[:, ch] = wrap_data(R[:, ch] + np.rint(self.curve(p, rows)).astype(np.int64), shape.w)
+        return X
+
+    def describe(self, cfg):
+        return f"{cfg[0]}, {cfg[1]} sinusoids"
+
+
+# ================================================================ two-dimensional structure
+class Image(WordModel):
+    """Rows of W samples, each predicted from its left, upper and upper-left neighbors (LOCO-I)."""
+    id, name, family = 11, "image", "2-D structure"
+    max_w = 4
+
+    def configs(self, data, an):
+        out = []
+        for s in self.shapes(an):
+            pixel = s.w * s.c
+            widths = [lag // pixel for lag in an.byte_lags if lag % pixel == 0 and lag // pixel >= 4][:3]
+            for W in widths:
+                out.append((s, W, 0))
+                if s.c in (3, 4) and s.w == 1:
+                    out.append((s, W, 1))
+        return out
+
+    @staticmethod
+    def predict(x: np.ndarray, W: int) -> np.ndarray:
+        m = len(x)
+        pred = np.zeros(m, np.int64)
+        pred[1:min(W, m)] = x[:min(W, m) - 1]
+        if m > W:
+            i = np.arange(W, m)
+            a, b, c = x[i - 1], x[i - W], x[i - W - 1]
+            mx, mn = np.maximum(a, b), np.minimum(a, b)
+            p = np.where(c >= mx, mn, np.where(c <= mn, mx, a + b - c))
+            first = i % W == 0
+            p[first] = b[first]
+            pred[W:] = p
+        return pred
+
+    def encode_words(self, X, shape, params):
+        W, green = params
+        X = X.copy()
+        if green:
+            X[:, 0] = wrap_data(X[:, 0] - X[:, 1], shape.w)
+            X[:, 2] = wrap_data(X[:, 2] - X[:, 1], shape.w)
+        R = np.empty_like(X)
+        for ch in range(shape.c):
+            R[:, ch] = wrap_signed(X[:, ch] - self.predict(X[:, ch], W), 8 * shape.w)
+        return pack_ints(W, green), residual_streams(R, shape.w)
+
+    def decode_words(self, r, streams, shape, rows):
+        W, green = r.ints(2)
+        R = residual_from(streams, shape.w, rows, shape.c)
+        X = np.empty_like(R)
+        for ch in range(shape.c):
+            X[:, ch] = native.med_decode(R[:, ch], W, 8 * shape.w, is_signed(shape.w))
+        if green:
+            X[:, 0] = wrap_data(X[:, 0] + X[:, 1], shape.w)
+            X[:, 2] = wrap_data(X[:, 2] + X[:, 1], shape.w)
+        return X
+
+    def describe(self, cfg):
+        return f"{cfg[0]}, rows of {cfg[1]}" + (", minus green" if cfg[2] else "")
+
+
+# ================================================================ generators
+def berlekamp_massey(bits: np.ndarray) -> tuple[int, int]:
+    """The shortest linear recurrence over GF(2) that generates the bits, as (length, polynomial)."""
+    C = B = 1
+    L, m, R = 0, 1, 0
+    for i, s in enumerate(bits.tolist()):
+        R = (R << 1) | s
+        if (C & R).bit_count() & 1:
+            T = C
+            C ^= B << m
+            if 2 * L <= i:
+                L, B, m = i + 1 - L, T, 1
+            else:
+                m += 1
+        else:
+            m += 1
+    return L, C
+
+
+class Lfsr(Model):
+    """A linear recurrence over the bits, found by Berlekamp-Massey from the first 16,384 bits."""
+    id, name, family = 12, "lfsr", "generator"
+    PROBE = 16384
+
+    def configs(self, data, an):
+        bits = np.unpackbits(np.frombuffer(data[:self.PROBE // 8], np.uint8), bitorder="little")
+        if len(bits) < 256:
+            return []
+        L, C = berlekamp_massey(bits)
+        return [(L, C)] if L <= len(bits) // 8 else []
+
+    def encode(self, data, cfg):
+        L, C = cfg
+        bits = np.unpackbits(np.frombuffer(data, np.uint8), bitorder="little")
+        taps = [j for j in range(1, L + 1) if (C >> j) & 1]
+        made = native.lfsr_generate(bits[:L], taps, len(bits))
+        residual = np.packbits(bits ^ made, bitorder="little").tobytes()
+        seed = np.packbits(bits[:L], bitorder="little").tobytes()
+        return pack_ints(L, len(taps), *taps), [seed, residual]
+
+    def decode(self, header, streams, n):
+        r = Reader(header)
+        L, count = r.ints(2)
+        taps = r.ints(count)
+        seed = np.unpackbits(np.frombuffer(streams[0], np.uint8), bitorder="little")[:L]
+        made = native.lfsr_generate(seed, taps, 8 * n)
+        residual = np.unpackbits(np.frombuffer(streams[1], np.uint8), bitorder="little")[:8 * n]
+        return np.packbits(made ^ residual, bitorder="little").tobytes()
+
+    def describe(self, cfg):
+        return f"recurrence of length {cfg[0]}"
+
+
+def untemper(y: np.ndarray) -> np.ndarray:
+    """Inverts MT19937's output tempering, which gives back its internal state."""
+    y = y.astype(np.uint64)
+    y ^= y >> np.uint64(18)
+    y ^= (y << np.uint64(15)) & np.uint64(0xEFC60000)
+    r = y.copy()
+    for _ in range(5):
+        r = y ^ ((r << np.uint64(7)) & np.uint64(0x9D2C5680))
+    y = r & np.uint64(0xFFFFFFFF)
+    r = y.copy()
+    for _ in range(3):
+        r = y ^ (r >> np.uint64(11))
+    return r & np.uint64(0xFFFFFFFF)
+
+
+class Mt19937(Model):
+    """The Mersenne Twister: 624 outputs give its whole state, and so every later output."""
+    id, name, family = 13, "mt19937", "generator"
+    STATE = 624
+
+    def predict(self, state: np.ndarray, count: int) -> bytes:
+        rng = random.Random()
+        rng.setstate((3, tuple(int(v) for v in state) + (self.STATE,), None))
+        return rng.randbytes(4 * count)
+
+    def configs(self, data, an):
+        words = np.frombuffer(data, "<u4", count=len(data) // 4)
+        if len(words) < 2 * self.STATE:
+            return []
+        guess = np.frombuffer(self.predict(untemper(words[:self.STATE]), 64), "<u4")
+        return [None] if np.count_nonzero(guess == words[self.STATE:self.STATE + 64]) >= 32 else []
+
+    def encode(self, data, cfg):
+        count = len(data) // 4
+        words = np.frombuffer(data, "<u4", count=count)
+        made = np.frombuffer(self.predict(untemper(words[:self.STATE]), count - self.STATE), "<u4")
+        residual = (words[self.STATE:] ^ made).tobytes()
+        return b"", [data[:4 * self.STATE], residual, data[4 * count:]]
+
+    def decode(self, header, streams, n):
+        count = n // 4
+        state = untemper(np.frombuffer(streams[0], "<u4"))
+        made = np.frombuffer(self.predict(state, count - self.STATE), "<u4")
+        rest = (np.frombuffer(streams[1], "<u4") ^ made).tobytes()
+        return streams[0] + rest + streams[2]
+
+    def describe(self, cfg):
+        return "state from 624 outputs"
+
+
+class Lcg32(Model):
+    """A 32-bit linear congruential generator, x' = a x + c mod 2^32, solved from three outputs."""
+    id, name, family = 14, "lcg", "generator"
+
+    @staticmethod
+    def run(x0: int, a: int, c: int, count: int) -> np.ndarray:
+        out = np.empty(count, np.uint32)
+        x = x0
+        for i in range(count):
+            out[i] = x
+            x = (a * x + c) & 0xFFFFFFFF
+        return out
+
+    def configs(self, data, an):
+        words = np.frombuffer(data, "<u4", count=len(data) // 4).astype(np.int64)
+        if len(words) < 64:
+            return []
+        d0 = int(words[1] - words[0]) & 0xFFFFFFFF
+        d1 = int(words[2] - words[1]) & 0xFFFFFFFF
+        if d0 % 2 == 0:
+            return []
+        a = d1 * pow(d0, -1, 1 << 32) & 0xFFFFFFFF
+        c = (int(words[1]) - a * int(words[0])) & 0xFFFFFFFF
+        made = self.run(int(words[0]), a, c, 64)
+        return [(a, c)] if np.count_nonzero(made == words[:64]) >= 60 else []
+
+    def encode(self, data, cfg):
+        a, c = cfg
+        count = len(data) // 4
+        words = np.frombuffer(data, "<u4", count=count)
+        residual = (words ^ self.run(int(words[0]), a, c, count))[1:].tobytes()
+        return pack_ints(a, c), [data[:4], residual, data[4 * count:]]
+
+    def decode(self, header, streams, n):
+        a, c = Reader(header).ints(2)
+        count = n // 4
+        made = self.run(int.from_bytes(streams[0], "little"), a, c, count)
+        words = made[1:] ^ np.frombuffer(streams[1], "<u4")
+        return streams[0] + words.tobytes() + streams[2]
+
+    def describe(self, cfg):
+        return f"a={cfg[0]}, c={cfg[1]}"
+
+
+MODELS: list[Model] = [Identity(), Dna(), Alphabet(), Bwt(), Shuffle(), Delta(), Xor(), Piecewise(), Lpc(),
+                       Waves(), Image(), Lfsr(), Mt19937(), Lcg32()]
+BY_ID = {m.id: m for m in MODELS}
+
+
+# ================================================================ analysis
+def byte_lags(data: bytes, count: int = 8, longest: int = 16384) -> list[int]:
+    """The strongest periods of the bytes, by autocorrelation."""
+    if len(data) < 64:
+        return []
+    x = np.frombuffer(data, np.uint8).astype(np.float64)
+    x -= x.mean()
+    size = 1 << (2 * len(x) - 1).bit_length()
+    f = np.fft.rfft(x, size)
+    ac = np.fft.irfft(f * np.conj(f), size)[:min(longest, len(x) // 2) + 2]
+    if ac[0] <= 0:
+        return []
+    lags = [l for l in range(2, len(ac) - 1) if ac[l] > ac[l - 1] and ac[l] >= ac[l + 1] and ac[l] > 0]
+    return sorted(lags, key=lambda l: -ac[l])[:count]
+
+
+def analyze(data: bytes, keep: int = 4, sample: int = 1 << 18) -> Analysis:
+    """Finds how to read the data as words by trying many shapes on a sample with a cheap coder."""
+    lags = byte_lags(data)
+    strides = sorted({1, 2, 3, 4, 6, 8, 12, 16, *lags})
+    shapes = {Shape(w, s // w, o) for s in strides for w in (1, 2, 4, 8)
+              if s % w == 0 and s // w <= 64 for o in range(w)}
+    probe = data[:sample]
+    scored = []
+    delta = BY_ID[6]
+    for shape in shapes:
+        out = delta.encode(probe, (shape, 1))
+        if out is not None:
+            scored.append((sum(len(zlib.compress(s, 1)) for s in out[1]), shape.w * shape.c, shape.w, shape))
+    scored.sort(key=lambda x: x[:3])
+    return Analysis(shapes=[s for *_, s in scored[:keep]], byte_lags=lags)

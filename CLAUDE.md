@@ -13,3 +13,6 @@ We are exploring a compression engine written in Rattle, with proofs in AnTT.
 - `third_party/rattle` and `.claude/skills/{rattle,antt}` are upstream copies.
   Don't edit them; see "Updating Rattle" in the README.
 - Closest prior art: `third_party/rattle/rattle/examples/zlib`.
+- `prototype/` is a Python engine for trying models quickly (`uv run pytest -q tests`,
+  `uv run python bench.py`). Every model must round-trip exactly; the tests check each one.
+  Read `prototype/FINDINGS.md` before proposing a new model.

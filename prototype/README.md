@@ -1,0 +1,59 @@
+# Prototype
+
+A Python engine for trying lossless models quickly, before writing them in Rattle. For each input
+it searches for a way to read the data, picks the model with the smallest output, and codes what
+the model didn't predict exactly.
+
+Results: [FINDINGS.md](FINDINGS.md) for what we learned, and [results/RESULTS.md](results/RESULTS.md)
+for every number.
+
+## Running
+
+You need [uv](https://docs.astral.sh/uv/), gcc and ffmpeg. ffmpeg only decodes two PNG images.
+
+```sh
+uv run python fetch_corpus.py     # about 86 MB of public data into corpus/, checked against corpus.lock
+uv run pytest -q tests            # every model round-trips on small inputs
+uv run python bench.py            # all datasets, about 2 minutes on 16 cores
+uv run python bench.py kodim23 x-ray    # or some of them
+```
+
+The C kernels in `native/coder.c` are compiled on first use.
+
+To use the engine directly:
+
+```python
+from engine import compress, decompress
+blob = compress(data)
+assert decompress(blob) == data
+```
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `engine/models.py` | The models, and `analyze`, which finds the likely word sizes, channels and periods |
+| `engine/codec.py` | The container, the back ends (store, Deflate, context mixing) and the search |
+| `engine/container.py` | Variable-length integers, and views of data as words, residuals and byte planes |
+| `native/coder.c` | The context-mixing arithmetic coder, and the decoders that run one step at a time |
+| `datasets.py` | The 34 datasets: public files and synthetic ones |
+| `bench.py` | Runs and checks everything, and writes `results/` |
+
+## Models
+
+| Family | Model | Idea |
+|---|---|---|
+| statistical | `identity` | The bytes as they are, for the back end to model |
+| re-encoding | `dna` | Each byte as four bases, A C G T |
+| | `alphabet` | Data with at most 16 distinct bytes, packed at 1, 2 or 4 bits |
+| | `bwt` | The Burrows-Wheeler transform, with or without move-to-front |
+| | `shuffle` | Words split into byte planes |
+| local polynomial | `delta` | The difference of order 1, 2 or 3 between neighboring words |
+| | `xor` | XOR with the previous word, for floats |
+| | `piecewise` | A polynomial for each segment, like NeaTS |
+| wave / recurrence | `lpc` | A linear recurrence refit every 4,096 samples, which is Prony's method made adaptive |
+| | `waves` | One sum of sinusoids for the whole signal, fitted by Gauss-Newton |
+| 2-D structure | `image` | LOCO-I's median predictor over rows of a discovered width |
+| generator | `lfsr` | A GF(2) recurrence, found by Berlekamp-Massey |
+| | `mt19937` | The Mersenne Twister's state, from 624 outputs |
+| | `lcg` | A 32-bit linear congruential generator, solved from three outputs |

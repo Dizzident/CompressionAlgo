@@ -4,7 +4,11 @@ An exploration of building a compression engine in
 [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language
 with machine-checked contracts and proofs.
 
-**Status:** project setup only. There is no compression code yet.
+**Status:** a Python prototype in [`prototype/`](prototype/README.md) compresses better than zip on 24 of
+25 real-world datasets, and is 32.7% smaller in total. [The findings](prototype/FINDINGS.md) say which
+ideas worked on which data. Nothing is written in Rattle yet.
+
+The current goal is to beat zip (Deflate, level 9) on each kind of data.
 
 ## Setup
 
@@ -31,6 +35,7 @@ cd third_party/rattle/rattle
 |---|---|
 | `.claude/skills/rattle`, `.claude/skills/antt` | Agent skills copied unmodified from Rattle (Apache-2.0) |
 | `third_party/rattle` | Rattle, as a pinned submodule |
+| `prototype/` | A Python engine and benchmark for trying models before porting them to Rattle |
 
 ## Prior art to start from
 

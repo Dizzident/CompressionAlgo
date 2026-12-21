@@ -1,0 +1,128 @@
+"""The container, the back ends, and the search that picks a model for each input.
+
+A compressed blob is:
+    uvarint n, byte model id, uvarint header length, header,
+    uvarint stream count, and for each stream: byte back end, uvarint raw length,
+    uvarint payload length, payload.
+Every byte of it counts in the sizes we report.
+"""
+
+import zlib
+from dataclasses import dataclass, field
+
+from . import native
+from .container import Reader, uvarint
+from .models import BY_ID, MODELS, Analysis, Model, analyze
+
+STORE, DEFLATE, CM = 0, 1, 2
+BACKEND_NAMES = {STORE: "store", DEFLATE: "deflate", CM: "cm"}
+ALL_BACKENDS = (STORE, DEFLATE, CM)
+ZIP_BACKENDS = (STORE, DEFLATE)
+
+
+def deflate(data: bytes) -> bytes:
+    # Level 9 with zlib's default memory level, as zip uses. Raw deflate: the container has lengths.
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return c.compress(data) + c.flush()
+
+
+def inflate(payload: bytes) -> bytes:
+    return zlib.decompress(payload, -15)
+
+
+def code_stream(data: bytes, backend: int) -> bytes | None:
+    if backend == STORE:
+        return data
+    if backend == DEFLATE:
+        return deflate(data)
+    return native.cm_encode(data)
+
+
+def decode_stream(backend: int, payload: bytes, n: int) -> bytes:
+    if backend == STORE:
+        return payload
+    if backend == DEFLATE:
+        return inflate(payload)
+    return native.cm_decode(payload, n)
+
+
+@dataclass
+class Candidate:
+    """A model with one configuration, and its streams coded by every back end."""
+    model: Model
+    cfg: object
+    header: bytes
+    streams: list[bytes]
+    coded: list[dict[int, bytes]] = field(default_factory=list)
+
+    def code(self, backends) -> None:
+        for i, s in enumerate(self.streams):
+            if i == len(self.coded):
+                self.coded.append({})
+            for b in backends:
+                if b not in self.coded[i]:
+                    out = code_stream(s, b)
+                    if out is not None:
+                        self.coded[i][b] = out
+
+    def blob(self, n: int, backends) -> bytes:
+        parts = [uvarint(n), bytes([self.model.id]), uvarint(len(self.header)), self.header,
+                 uvarint(len(self.streams))]
+        for i, s in enumerate(self.streams):
+            b, payload = min(((b, p) for b, p in self.coded[i].items() if b in backends), key=lambda x: len(x[1]))
+            parts += [bytes([b]), uvarint(len(s)), uvarint(len(payload)), payload]
+        return b"".join(parts)
+
+    def backends_used(self, backends) -> set[str]:
+        return {BACKEND_NAMES[min(((b, p) for b, p in c.items() if b in backends), key=lambda x: len(x[1]))[0]]
+                for c in self.coded}
+
+
+def proxy_size(streams: list[bytes]) -> int:
+    return sum(len(zlib.compress(s, 1)) for s in streams)
+
+
+def candidates(data: bytes, models: list[Model] = MODELS, keep: int = 2,
+               an: Analysis | None = None) -> dict[str, list[Candidate]]:
+    """For each model, its best `keep` configurations by a cheap proxy, not yet coded."""
+    an = an or analyze(data)
+    out: dict[str, list[Candidate]] = {}
+    for model in models:
+        scored = []
+        for cfg in model.configs(data, an):
+            enc = model.encode(data, cfg)
+            if enc is None:
+                continue
+            header, streams = enc
+            scored.append((proxy_size(streams) + len(header), len(scored), Candidate(model, cfg, header, streams)))
+        scored.sort(key=lambda x: x[:2])
+        if scored:
+            out[model.name] = [c for *_, c in scored[:keep]]
+    return out
+
+
+def compress(data: bytes, backends=ALL_BACKENDS, models: list[Model] = MODELS) -> bytes:
+    best = None
+    for group in candidates(data, models).values():
+        for cand in group:
+            cand.code(backends)
+            blob = cand.blob(len(data), backends)
+            if best is None or len(blob) < len(best):
+                best = blob
+    return best
+
+
+def decompress(blob: bytes) -> bytes:
+    r = Reader(blob)
+    n = r.int()
+    model = BY_ID[r.bytes(1)[0]]
+    header = r.bytes(r.int())
+    streams = []
+    for _ in range(r.int()):
+        backend = r.bytes(1)[0]
+        raw = r.int()
+        streams.append(decode_stream(backend, r.bytes(r.int()), raw))
+    out = model.decode(header, streams, n)
+    if len(out) != n:
+        raise ValueError(f"{model.name} decoded {len(out)} bytes, not {n}")
+    return out
