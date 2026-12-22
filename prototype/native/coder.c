@@ -400,11 +400,10 @@ int64_t cm_encode(const uint8_t *in, int64_t n, uint8_t *out, int64_t cap, int l
             }
         }
     }
-    for (int k = 0; k < 4; k++) {
-        if (o >= cap) { model_free(&m); return -1; }
-        out[o++] = (uint8_t)(x1 >> 24);
-        x1 <<= 8;
-    }
+    // One byte ends the stream: the least top byte above x1's, which is still in the range since
+    // the top bytes of x1 and x2 differ. The decoder reads zeros after the end.
+    if (o >= cap) { model_free(&m); return -1; }
+    out[o++] = (uint8_t)((x1 >> 24) + 1);
     model_free(&m);
     return o;
 }
@@ -1012,11 +1011,8 @@ int64_t grid_encode(const int64_t *x, int64_t n, int64_t W, int C, int64_t lo, i
     c.cap = cap_;
     int rc = grid_run(&c, (int64_t *)x, n, W, C, lo, hi, shift, coef, csh, brows, lr);
     if (rc) return rc;
-    for (int k = 0; k < 4; k++) {
-        if (c.o < c.cap) c.out[c.o++] = (uint8_t)(c.x1 >> 24);
-        else c.overflow = 1;
-        c.x1 <<= 8;
-    }
+    if (c.o < c.cap) c.out[c.o++] = (uint8_t)((c.x1 >> 24) + 1);
+    else c.overflow = 1;
     return c.overflow ? -1 : c.o;
 }
 
