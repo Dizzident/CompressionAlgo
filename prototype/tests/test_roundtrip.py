@@ -60,6 +60,8 @@ INPUTS = {
     "lfsr": lfsr_bytes(3000),
     "lcg": lcg_bytes(2000),
     "odd length": sine16(1001)[:-1] + b"!",
+    "records": b"name,x,y\n" + b"".join(f"r{i},{i * 7 % 13},{i / 3:.2f}\n".encode() for i in range(300))
+    + b"odd,row\n,,,\n\nr300,1,2",
 }
 
 

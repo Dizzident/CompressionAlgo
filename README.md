@@ -4,9 +4,10 @@ An exploration of building a compression engine in
 [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language
 with machine-checked contracts and proofs.
 
-**Status:** a Python prototype in [`prototype/`](prototype/README.md) compresses better than zip on 24 of
-25 real-world datasets, and is 32.7% smaller in total. [The findings](prototype/FINDINGS.md) say which
-ideas worked on which data. Nothing is written in Rattle yet.
+**Status:** a Python prototype in [`prototype/`](prototype/README.md) meets the goal below on all 25
+real-world datasets. It is 38.7% smaller than zip in total, and 9.7% smaller than the best specialist
+picked for each dataset. [The findings](prototype/FINDINGS.md) say which ideas worked on which data.
+Nothing is written in Rattle yet.
 
 ## Goal
 
@@ -17,8 +18,8 @@ zstd, brotli, 7-Zip's PPMd, FLAC for audio and lossless JPEG XL for images, as
 Models describe general structure, such as grids, recurrences and records, and the engine finds it.
 
 Progress is the count of datasets that meet this, out of 25, at the top of
-[`prototype/results/SPECIALISTS.md`](prototype/results/SPECIALISTS.md). The first goal, beating zip,
-is met on 24 of 25; the last one is data that is already compressed.
+[`prototype/results/SPECIALISTS.md`](prototype/results/SPECIALISTS.md): 25 of 25. The first goal,
+beating zip, is met too.
 
 ## Setup
 

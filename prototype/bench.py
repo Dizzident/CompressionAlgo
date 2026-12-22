@@ -49,6 +49,8 @@ def run(name: str) -> dict:
             cand.code(ALL_BACKENDS)
         entry = {"family": group[0].model.family}
         for engine, backends in ENGINES.items():
+            if engine == "zip back end" and group[0].model.codes_itself:
+                continue  # it brings its own coder, so it has no zip-back-end form
             best = min(group, key=lambda c: len(c.blob(n, backends)))
             blob = best.blob(n, backends)
             entry[engine] = {
@@ -59,7 +61,7 @@ def run(name: str) -> dict:
             }
         out["models"][model_name] = entry
     for engine in ENGINES:
-        ok = {m: e[engine] for m, e in out["models"].items() if e[engine]["verified"]}
+        ok = {m: e[engine] for m, e in out["models"].items() if engine in e and e[engine]["verified"]}
         winner = min(ok, key=lambda m: ok[m]["size"])
         out[engine] = {"model": winner, **ok[winner]}
     out["seconds"] = round(time.time() - start, 1)
@@ -118,7 +120,7 @@ def report(results: list[dict]) -> str:
             cells.append(f"**{cell}**" if m == r["full"]["model"] else cell)
         lines.append(f"| {r['name']} | " + " | ".join(cells) + " |")
     failed = [(r["name"], m) for r in results for m, e in r["models"].items()
-              if not all(e[k]["verified"] for k in ENGINES)]
+              if not all(e[k]["verified"] for k in ENGINES if k in e)]
     lines += ["", f"Round trips that failed: {failed or 'none'}.", ""]
     return "\n".join(lines)
 

@@ -1,68 +1,115 @@
-# Findings from the first benchmark
+# Findings
 
-The goal for now is to compress better than zip, which is Deflate at level 9, on each kind of data.
-The full tables are in [results/RESULTS.md](results/RESULTS.md). This page says what we learned
-from them. Every size here is a complete compressed blob that was decoded back to the input and
-compared byte for byte.
+The goal is one generic engine within 0.5% of the best specialized compressor on every real-world
+dataset (see the [README](../README.md#goal)). It is met on all 25. The full tables are in
+[results/RESULTS.md](results/RESULTS.md) and [results/SPECIALISTS.md](results/SPECIALISTS.md). This
+page says what we learned from them. Every size here is a complete compressed blob that was decoded
+back to the input and compared byte for byte.
 
-## The goal is met
+## Where we stand
 
-On the 25 real-world datasets, the engine is smaller than zip on 24. The remaining one is data that
-zip had already compressed, where both store it. All datasets are 1 MiB except three Canterbury
-files (38 KB to 1 MB) and the temperature series (841 KB).
+All datasets are 1 MiB except three Canterbury files (38 KB to 1 MB) and the temperature series
+(841 KB). On the 25 real-world datasets:
 
 | Real-world datasets (25) | Bytes | vs zip |
 |---|---:|---:|
 | zip | 11,621,973 | |
 | bz2 | 9,530,876 | -18.0% |
 | xz (level 9, extreme) | 9,532,108 | -18.0% |
-| ours, with zip's own Deflate as the only coder | 8,667,653 | -25.4% |
-| ours, with our context-mixing coder too | 7,824,160 | **-32.7%** |
+| The best of xz, zstd, brotli, PPMd, FLAC and JPEG XL, picked for each dataset | 7,891,875 | -32.1% |
+| ours, with zip's own Deflate as the only coder | 8,636,145 | -25.7% |
+| ours, with our own coders too | 7,123,881 | **-38.7%** |
 
-We also beat xz on 19 of those 25. The nine synthetic datasets aren't in these totals, because
-some of them shrink a thousandfold and would swamp everything else.
+Against the best tool for each dataset, we are more than 0.5% smaller on 23 and within 0.5% on 2:
+the MRI (0.3% smaller than JPEG XL) and a zip file, where every tool stores the data and we spend 8
+bytes more on the container. In total we are 9.7% smaller than the best tool picked for each dataset. We are smaller than xz on all 25. The nine synthetic datasets aren't in these
+totals, because some of them shrink a thousandfold and would swamp everything else.
 
 The gain has two separate sources:
 
-1. **Finding structure (-25.4%).** This means choosing how to read the data: as bytes, as 16-bit
-   samples, as 14 channels of 32-bit values, or as rows of pixels. Then a model predicts each value
-   and we code only the error. This alone, with zip's own coder, beats zip by a quarter.
-2. **A better coder (a further -7 points).** This is a small context-mixing arithmetic coder in the
-   style of lpaq. It is what wins on text, where numeric structure doesn't help.
+1. **Finding structure.** This means choosing how to read the data: as bytes, as 16-bit samples, as
+   14 channels of 32-bit values, as rows of pixels, or as columns of records. Then a model predicts
+   each value and we code only the error. With zip's own coder this alone beats zip by a quarter.
+2. **Better coders.** These are a context-mixing coder for bytes, in the style of lpaq and paq8, and
+   a coder for 2-D grids with its own predictors. They win on text and images, where the structure
+   is in the context rather than in a formula.
 
-## Against the best specialized tools
+## How we closed the gap to the specialists
 
-zip is a low bar, so [`specialists.py`](specialists.py) also measures zstd -22, brotli 11, 7-Zip's
-PPMd, FLAC -8 for audio and lossless JPEG XL for images. The full table is in
-[results/SPECIALISTS.md](results/SPECIALISTS.md). On the 25 real-world datasets:
+At the first count, 17 of the 25 were within 0.5% of the best tool. We lost to JPEG XL on the three
+images (+11% to +16%), to xz on the fax, the CSV and the small executable (+9% to +17%), to PPMd on
+XML (+2.9%) and to brotli on mozilla (+1.3%). Three general models closed all of it.
 
-| | Bytes | vs zip |
-|---|---:|---:|
-| xz | 9,532,108 | -18.0% |
-| The best of all those tools, picked for each dataset | 7,891,875 | -32.1% |
-| ours | 7,824,160 | -32.7% |
+**A coder for grids (`grid`).** It predicts each sample from its neighbors in the row and the row
+above, then codes the error with contexts made of those neighbors. Against JPEG XL, kodim23 went
+from +15.9% to -14.5%, kodim01 from +11.1% to -18.7% and the MRI from +12.7% to -0.3%. These steps
+counted, in order:
 
-Against the best tool for each dataset, we are smaller on 13, within 0.5% on 4, and larger on 8.
-We beat FLAC on both audio sets and PPMd on English text. We lose to JPEG XL on the three images
-(+11% to +16%), to xz on the fax, the CSV and the small executable, to PPMd on XML (+2.9%), and to
-brotli on mozilla (+1.3%).
+| Step | kodim23 vs JPEG XL |
+|---|---:|
+| Blended predictors weighted by their recent errors, as in JPEG XL, with bias correction as in CALIC | +12.7% |
+| Activity measured on the range the samples really use, and a reversible color transform (G, R-G, B-G) | +5.6% |
+| Least squares on 14 neighbors, with weights fitted by the encoder for each block and sent | +5.4% |
+| Contexts of brightness and of the neighbors' signed errors, and a refinement stage (APM) | +2.6% |
+| A second mixer, two more contexts, 24 neighbors instead of 14, and a choice of block size | +1.4% |
+| Least squares refit at every pixel, with a decaying covariance (as in paq8px) | +1.1% |
+| Each predictor's disagreement with the final prediction, as a context for every coded bit | -3.7% |
+| Contexts of exact values: the prediction, the neighbors, and the earlier channels of the same pixel | **-14.5%** |
+
+The last two steps mattered most. Blending predictors averages away what each knows, and the
+disagreement context lets the coder learn which one to trust where. The exact values let it learn
+the exact relations between channels. These Kodak photos were made from Photo CD, which stores color
+at a lower resolution than brightness, so the channels of a pixel are tied by arithmetic; where red
+saturates at 255, red minus green is exactly 255 minus green. Contexts of coarse levels can't see
+that, and exact ones can. We checked that this is not a leak: each blob was decoded in a fresh
+process that had only the blob, and the output matched the input's SHA-256.
+
+To check that this was not tuned to two photos, [`heldout.py`](heldout.py) measures three Kodak
+images that the benchmark does not contain. They moved the same way. Against JPEG XL, kodim02, 03 and
+05 were +1.2%, +3.9% and 0.0% before the last two steps, and are now -27.2%, -19.8% and -12.5%.
+
+**A model for records (`records`).** It looks for a byte that ends records and another that splits
+them into fields, chosen as the pair for which most records have the same number of fields. It then
+codes each column as its own stream. Nothing tells it that the data is CSV. On the weather CSV it
+chose lines split at the decimal points, and went from +8.6% to -41.3% against xz. It also wins on
+XML, split at `<` and `>`, and on mozilla.
+
+**A stronger context-mixing coder.** It was an lpaq-like coder with orders 0 to 6, a match model and
+one mixer. The new one has:
+
+- contexts of orders 2 to 6, 8, 12 and 20; words; bytes skipped (sparse contexts); the position in a
+  4-byte word; and the byte above, for a row length that it finds from repeated distances between
+  equal bytes (as in paq8's record model);
+- one shared table of counters, with 16 counters for each nibble of a context so that four bits
+  share a cache line, sized to the input up to 2^26 counters, and a check value in each bucket;
+- three mixers, chosen by the partial byte and match length, by the previous byte, and by how many
+  of the order contexts were seen before; then two refinement stages (APMs);
+- a mixer learning rate that starts high and settles as data comes in.
+
+On 12 of the datasets, coded as raw bytes, this took the total from 3,293,533 to 2,967,730 bytes
+(-9.9%). The new contexts gave -5.6%, the larger table -1.8%, the check values -2.0% (collisions
+between contexts were costing that much), the third mixer -0.3% and the decaying rate -0.4%. The
+fax image gained most (-37%), from the byte above found by the record context. As a check on
+overfitting, `heldout.py` also codes the eight Canterbury files that the benchmark does not contain.
+All come out smaller than the best specialist, by 0.7% to 12.2%.
 
 ## Which idea wins on which data
 
 | Data | Best model | vs zip | What it found |
 |---|---|---:|---|
-| English, dictionary, XML, code | statistical (context mixing) | -17% to -35% | nothing numeric: text is predicted from its recent bytes |
-| PDF, databases | BWT, then context mixing | -30% to -41% | sorting bytes by what follows them groups similar ones |
-| Executables | statistical | -3% to -18% | little; every tool gains little on mozilla |
-| Excel sheet | delta on 13 byte channels | -79% | records of 13 bytes, from autocorrelation |
+| English, dictionary, PDF, code, databases | statistical (context mixing) | -23% to -52% | text and bytes predicted from their contexts |
+| XML | records, then context mixing | -39% | columns between `<` and `>` |
+| Weather CSV | records, then context mixing | -63% | the records and their fields, with no hint given |
+| Executables | statistical; records for mozilla | -5% to -32% | contexts aligned to 4-byte words |
+| Excel sheet | statistical | -93% | the coder's record context finds the rows itself |
 | 14-channel weather sensors | delta on 14 int32 channels | -59% | the record layout, with no hint given |
-| Temperature series | linear prediction, order 8 | -48% | a recurrence refit every 4,096 samples |
+| Temperature series | linear prediction, order 8 | -49% | a recurrence refit every 4,096 samples |
 | Audio (tonal and noisy) | linear prediction, order 32 | -46% to -50% | the same, at order 32 |
-| Photos, MRI | 2-D predictor (LOCO-I) | -37% to -44% | the row width (768 pixels, 512 for the MRI) |
-| 12-bit X-ray | delta on 16-bit samples | -38% | the sample size; the 2-D predictor tied |
-| Measured floats (pressure) | BWT | -61% | decimal readings repeat as byte strings |
-| Star catalog floats | byte planes | -16% | little: it is close to random |
-| DNA | statistical | -13% | 2 bits a base is the floor, and we reach about 1.95 |
+| Photos, MRI, X-ray | grid | -40% to -59% | the row width (768 pixels, 512 for the MRI, 1900 for the X-ray) |
+| Fax image, 1 bit a pixel | statistical | -45% | rows of 216 bytes, through the record context |
+| Measured floats (pressure) | statistical | -66% | decimal readings repeat as byte strings |
+| Star catalog floats | statistical | -25% | little: it is close to random |
+| DNA | statistical | -14% | 2 bits a base is the floor, and we reach about 1.93 |
 
 ## What this says about the original idea
 
@@ -101,35 +148,41 @@ and many models. Keep the one whose description plus correction is smallest, whi
 description length principle. Then code the correction exactly. Because the correction is always
 stored, a wrong guess only costs size. The output is never wrong.
 
-## Where we still lose to xz
+## Where the margins are thin
 
-| Dataset | vs xz | A likely fix |
+| Dataset | vs the best tool | Why |
 |---|---:|---|
-| SPARC executable (38 KB) | +17% | tune the coder's adaptation for short inputs |
-| Fax image, 1 bit a pixel | +11% | contexts made of the neighboring pixels in the row above (JBIG-style) |
-| Weather CSV | +9% | contexts that know which column of the CSV a byte is in |
-| mozilla, star catalog | +0.4% | about even; executables would gain from an x86 branch filter |
+| MRI, 16-bit | -0.3% (JPEG XL) | one channel, so the exact relations between channels can't help; and the grid reads the DICOM header as pixels |
+| Zip file | +0.0% (brotli) | already compressed; everyone stores it |
+| mozilla | -0.9% (brotli) | executables for the Alpha CPU, where neither tool finds much |
 
-The deeper fix is to feed what the structure models know (row width, record layout, the prediction
-itself) into the context-mixing coder as contexts. Right now the two stages only meet through a
-residual stream.
+The next gains are likely to come from feeding what one model knows into another: the row width
+and the predictions of the grid into the byte coder, or a column's numbers into a numeric model.
 
 ## Caveats
 
 - Each dataset is a slice of 1 MiB at most. Whole files would favor long-range models, xz included.
 - The search keeps the two best configurations of each model by a cheap proxy (zlib at level 1),
   so it can miss better ones.
-- Speed has not been tuned: the search takes up to 60 seconds a MiB on one core, and the
-  context-mixing coder runs at about 2 MB/s each way.
-- `waves` and `piecewise` compute their predictions in floating point. Encoder and decoder agree
-  on the same machine and the same NumPy, but nothing guarantees it across machines. Every other
-  model is integer arithmetic. A Rattle version would use integers or Rattle's verified floats.
+- Speed has not been tuned. The search takes up to about 4 minutes a MiB on one core, because it
+  codes many candidates fully. The context-mixing coder runs at about 0.7 MB/s each way and uses up
+  to 300 MB; the grid coder runs at about 1 MB/s.
+- The benchmark was used for tuning. The held-out Kodak and Canterbury files above are the check
+  that the tuning generalizes, and both agree, but they are few.
+- `waves` and `piecewise` compute their predictions in floating point, and so does the grid's
+  per-pixel least squares (in C, built with `-ffp-contract=off`). Encoder and decoder agree on the
+  same machine and build, but nothing guarantees it across machines. Every other model is integer
+  arithmetic; the grid's per-block weights are fitted in floats but sent as integers. A Rattle
+  version would use integers or Rattle's verified floats.
 
 ## What this means for the Rattle engine
 
-The parts that need proofs are small. Each decoder is a short integer loop: context mixing,
-inverse linear prediction, the 2-D predictor, running sums, the inverse BWT, and regenerating a
-shift register. The theorem is the same for every model: `decode(encode(x)) == x`.
+The parts that need proofs are small. Each decoder is a short loop: context mixing, the grid
+coder, inverse linear prediction, running sums, rebuilding records from columns, the inverse BWT,
+and regenerating a shift register. The theorem is the same for every model: `decode(encode(x)) == x`.
+The coders are the largest of these. Their proof is simpler than it looks, because encoder and
+decoder run the same model code on the same history, so only the arithmetic coder and the order of
+updates need to be shown to agree.
 
 The search does not need a proof: analysis, least squares and model choice. That matches how
 Rattle's zlib treats its match finder, whose heuristics only affect size. A natural first step is

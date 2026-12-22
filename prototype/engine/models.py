@@ -39,6 +39,8 @@ class Model:
     id: int
     name: str
     family: str
+    codes_itself = False  # True if the model brings its own entropy coder
+    coded_streams: frozenset = frozenset()  # indices of streams that come out already coded
 
     def configs(self, data: bytes, an: Analysis) -> list:
         raise NotImplementedError
@@ -160,6 +162,77 @@ class Bwt(Model):
 
     def describe(self, cfg):
         return "BWT + MTF" if cfg else "BWT"
+
+
+class Records(Model):
+    """Records split by one byte into fields by another, coded column by column.
+
+    The separators come from the content: pairs of frequent bytes for which at least 90% of records
+    hold the same number of fields. Those records go out one stream per column, each field ended by
+    the record separator. The rest, and any bytes after the last separator, are kept whole.
+    """
+    id, name, family = 16, "records", "structure"
+
+    def configs(self, data, an):
+        sample = np.frombuffer(data[:1 << 16], np.uint8)
+        freq = np.bincount(sample, minlength=256)
+        frequent = [int(v) for v in np.argsort(-freq, kind="stable")[:16] if freq[v] >= 8]
+        seen = {f: np.concatenate([[0], np.cumsum(sample == f)]) for f in frequent}
+        found = []
+        for r in np.flatnonzero(freq >= 8).tolist():  # any byte that occurs often enough can end records
+            ends = np.flatnonzero(sample == r)
+            for f in frequent:
+                if f == r:
+                    continue
+                per = np.diff(seen[f][np.concatenate([[0], ends])])  # separators f in each record
+                values, counts = np.unique(per, return_counts=True)
+                k, share = int(values[counts.argmax()]), counts.max() / len(per)
+                if k >= 1 and share >= 0.9:
+                    found.append((share * math.log2(k + 2), r, f))
+        return [(r, f) for _, r, f in sorted(found, reverse=True)[:3]]
+
+    def encode(self, data, cfg):
+        r, f = cfg
+        R, F = bytes([r]), bytes([f])
+        records = data.split(R)
+        tail = records.pop()  # the bytes after the last record separator
+        fields = [x.split(F) for x in records]
+        if not fields:
+            return None
+        lengths, counts = np.unique([len(x) for x in fields], return_counts=True)
+        k = int(lengths[counts.argmax()])
+        regular = [x for x in fields if len(x) == k]
+        odd = [i for i, x in enumerate(fields) if len(x) != k]
+        columns = [b"".join(x[j] + R for x in regular) for j in range(k)]
+        rest = b"".join(records[i] + R for i in odd) + tail
+        gaps = np.diff(np.array([-1] + odd)) - 1
+        return pack_ints(r, f, k, len(odd)), columns + [rest, pack_ints(*gaps.tolist())]
+
+    def decode(self, header, streams, n):
+        r, f, k, nodd = Reader(header).ints(4)
+        R, F = bytes([r]), bytes([f])
+        columns = [s.split(R)[:-1] for s in streams[:k]]
+        pieces = streams[k].split(R, nodd)
+        odd_records, tail = pieces[:nodd], pieces[nodd] if nodd < len(pieces) else b""
+        gaps = Reader(streams[k + 1]).ints(nodd)
+        nregular = len(columns[0])
+        out, j, nxt, o = [], 0, 0, 0
+        odd_at = set()
+        pos = -1
+        for g in gaps:
+            pos += g + 1
+            odd_at.add(pos)
+        for i in range(nregular + nodd):
+            if i in odd_at:
+                out.append(odd_records[o])
+                o += 1
+            else:
+                out.append(F.join(col[j] for col in columns))
+                j += 1
+        return b"".join(x + R for x in out) + tail
+
+    def describe(self, cfg):
+        return f"records split by {bytes([cfg[0]])!r}, fields by {bytes([cfg[1]])!r}"
 
 
 class WordModel(Model):
@@ -544,6 +617,141 @@ class Image(WordModel):
         return f"{cfg[0]}, rows of {cfg[1]}" + (", minus green" if cfg[2] else "")
 
 
+def signed_int(v: int) -> int:
+    """Maps a signed integer to an unsigned one for pack_ints, small magnitudes first."""
+    return 2 * v if v >= 0 else -2 * v - 1
+
+
+def unsigned_int(u: int) -> int:
+    return u // 2 if u % 2 == 0 else -(u + 1) // 2
+
+
+class Grid(WordModel):
+    """Rows of W pixels, coded by native.grid_encode: blended predictors and neighborhood contexts.
+
+    Three channels or four can first go through a reversible color transform: 1 gives G, R-G, B-G,
+    and 2 gives YCoCg-R. The model brings its own entropy coder, so its stream is stored as it is.
+    """
+    id, name, family = 15, "grid", "2-D structure"
+    max_w = 4
+    codes_itself = True
+    coded_streams = frozenset({1})  # stream 0 is the leading and trailing bytes, 2 and 3 the weights
+
+    BLOCKS = (16384, 65536)  # pixels a set of least-squares weights covers; the encoder tries each
+
+    def configs(self, data, an):
+        layouts = []
+        for cfg in BY_ID[11].configs(data, an):
+            if cfg[2]:
+                continue
+            shape, W = cfg[0], cfg[1]
+            for rct in ((0, 1, 2) if shape.c in (3, 4) and shape.w == 1 else (0,)):
+                layouts.append((shape, W, rct))
+        if len(layouts) > 2:
+            # Rank the layouts on a sample from the middle, where a header is unlikely, then try the
+            # best two with each block size.
+            start = max(0, len(data) // 2 - (1 << 17)) // 64 * 64
+            probe = data[start:start + (1 << 18)]
+            scored = []
+            for layout in layouts:
+                enc = self.encode(probe, (*layout, self.BLOCKS[0]))
+                if enc is not None:
+                    scored.append((len(enc[0]) + sum(map(len, enc[1])), len(scored), layout))
+            layouts = [layout for *_, layout in sorted(scored, key=lambda t: t[:2])[:2]]
+        return [(*layout, block) for layout in layouts for block in self.BLOCKS]
+
+    @staticmethod
+    def forward(X: np.ndarray, rct: int) -> np.ndarray:
+        if rct == 0:
+            return X
+        X = X.copy()
+        R, G, B = X[:, 0].copy(), X[:, 1].copy(), X[:, 2].copy()
+        if rct == 1:
+            X[:, 0], X[:, 1], X[:, 2] = G, R - G, B - G
+        else:
+            co = R - B
+            t = B + (co >> 1)
+            cg = G - t
+            X[:, 0], X[:, 1], X[:, 2] = t + (cg >> 1), co, cg
+        return X
+
+    @staticmethod
+    def inverse(X: np.ndarray, rct: int) -> np.ndarray:
+        if rct == 0:
+            return X
+        X = X.copy()
+        a, b, c = X[:, 0].copy(), X[:, 1].copy(), X[:, 2].copy()
+        if rct == 1:
+            X[:, 0], X[:, 1], X[:, 2] = b + a, a, c + a
+        else:
+            t = a - (c >> 1)
+            G = c + t
+            B = t - (b >> 1)
+            X[:, 0], X[:, 1], X[:, 2] = B + b, G, B
+        return X
+
+    # The same causal neighbors, in the same order, as g_off in native/coder.c.
+    OFFSETS = [(0, -1), (-1, 0), (-1, -1), (-1, 1), (0, -2), (-2, 0), (-1, -2), (-1, 2), (-2, -1), (-2, 1),
+               (0, -3), (-2, -2), (-2, 2), (-3, 0), (0, -4), (-1, -3), (-1, 3), (-3, -1), (-3, 1), (-2, -3),
+               (-2, 3), (-3, -2), (-3, 2), (-4, 0)]
+    TERMS = len(OFFSETS) + 3
+
+    def fit(self, Y: np.ndarray, W: int, C: int, brows: int) -> tuple[np.ndarray, np.ndarray]:
+        """Least-squares weights for each block of rows and channel, quantized to integers."""
+        m = len(Y)
+        rows = -(-m // W)
+        padded = np.zeros((rows * W, C), np.int64)
+        padded[:m] = Y
+        padded[m:] = Y[-1] if m else 0
+        planes = padded.reshape(rows, W, C)
+        nblocks = -(-rows // brows)
+        coef = np.zeros((nblocks, C, self.TERMS), np.int32)
+        csh = np.zeros((nblocks, C), np.int8)
+        for k in range(C):
+            P = np.pad(planes[:, :, k], 4, mode="edge")
+            terms = [P[4 + dy:4 + dy + rows, 4 + dx:4 + dx + W] for dy, dx in self.OFFSETS]
+            if k > 0:
+                Q = np.pad(planes[:, :, k - 1], 3, mode="edge")
+                terms += [Q[3:3 + rows, 3:3 + W], Q[3:3 + rows, 2:2 + W], Q[2:2 + rows, 3:3 + W]]
+            for b in range(nblocks):
+                r0, r1 = b * brows, min(rows, (b + 1) * brows)
+                A = np.stack([t[r0:r1].ravel() for t in terms], axis=1).astype(np.float64)
+                y = planes[r0:r1, :, k].ravel().astype(np.float64)
+                sol = np.linalg.lstsq(A, y, rcond=None)[0]
+                top = float(np.max(np.abs(sol)))
+                sh = 14 if top < 1 else max(0, 14 - math.ceil(math.log2(top + 1e-9)))
+                coef[b, k, :len(sol)] = np.clip(np.round(sol * (1 << sh)), -32768, 32767)
+                csh[b, k] = sh
+        return coef, csh
+
+    def encode_words(self, X, shape, params):
+        W, rct, block = params
+        Y = self.forward(X, rct)
+        lo, hi = int(Y.min()), int(Y.max())
+        # Measure activity at about 12 bits of the range that most samples use, so that a few
+        # outliers, such as a header read as pixels, do not coarsen it.
+        q = np.quantile(Y, [0.001, 0.999])
+        shift = max(0, int(q[1] - q[0]).bit_length() - 12)
+        brows = max(1, -(-block // W))
+        coef, csh = self.fit(Y, W, shape.c, brows)
+        out = native.grid_encode(Y.reshape(-1), W, shape.c, lo, hi, shift, coef, csh, brows)
+        if out is None:
+            return None
+        header = pack_ints(W, rct, signed_int(lo), signed_int(hi), shift, brows)
+        return header, [out, coef.astype("<i2").tobytes(), csh.tobytes()]
+
+    def decode_words(self, r, streams, shape, rows):
+        W, rct, lo, hi, shift, brows = r.ints(6)
+        lo, hi = unsigned_int(lo), unsigned_int(hi)
+        coef = np.frombuffer(streams[1], "<i2").astype(np.int32)
+        csh = np.frombuffer(streams[2], np.int8)
+        y = native.grid_decode(streams[0], rows * shape.c, W, shape.c, lo, hi, shift, coef, csh, brows)
+        return self.inverse(y.reshape(rows, shape.c), rct)
+
+    def describe(self, cfg):
+        return f"{cfg[0]}, rows of {cfg[1]}" + ["", ", G R-G B-G", ", YCoCg"][cfg[2]] + f", weights per {cfg[3]} px"
+
+
 # ================================================================ generators
 def berlekamp_massey(bits: np.ndarray) -> tuple[int, int]:
     """The shortest linear recurrence over GF(2) that generates the bits, as (length, polynomial)."""
@@ -691,8 +899,8 @@ class Lcg32(Model):
         return f"a={cfg[0]}, c={cfg[1]}"
 
 
-MODELS: list[Model] = [Identity(), Dna(), Alphabet(), Bwt(), Shuffle(), Delta(), Xor(), Piecewise(), Lpc(),
-                       Waves(), Image(), Lfsr(), Mt19937(), Lcg32()]
+MODELS: list[Model] = [Identity(), Dna(), Alphabet(), Bwt(), Records(), Shuffle(), Delta(), Xor(), Piecewise(),
+                       Lpc(), Waves(), Image(), Grid(), Lfsr(), Mt19937(), Lcg32()]
 BY_ID = {m.id: m for m in MODELS}
 
 

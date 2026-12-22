@@ -59,7 +59,7 @@ class Candidate:
         for i, s in enumerate(self.streams):
             if i == len(self.coded):
                 self.coded.append({})
-            for b in backends:
+            for b in self.allowed(i, backends):
                 if b not in self.coded[i]:
                     out = code_stream(s, b)
                     if out is not None:
@@ -69,13 +69,19 @@ class Candidate:
         parts = [uvarint(n), bytes([self.model.id]), uvarint(len(self.header)), self.header,
                  uvarint(len(self.streams))]
         for i, s in enumerate(self.streams):
-            b, payload = min(((b, p) for b, p in self.coded[i].items() if b in backends), key=lambda x: len(x[1]))
+            b, payload = min(((b, p) for b, p in self.coded[i].items() if b in self.allowed(i, backends)),
+                             key=lambda x: len(x[1]))
             parts += [bytes([b]), uvarint(len(s)), uvarint(len(payload)), payload]
         return b"".join(parts)
 
     def backends_used(self, backends) -> set[str]:
-        return {BACKEND_NAMES[min(((b, p) for b, p in c.items() if b in backends), key=lambda x: len(x[1]))[0]]
-                for c in self.coded}
+        return {BACKEND_NAMES[min(((b, p) for b, p in c.items() if b in self.allowed(i, backends)),
+                                  key=lambda x: len(x[1]))[0]]
+                for i, c in enumerate(self.coded)}
+
+    def allowed(self, i: int, backends) -> tuple:
+        # A stream that the model already coded is only stored.
+        return (STORE,) if i in self.model.coded_streams else tuple(backends)
 
 
 def proxy_size(streams: list[bytes]) -> int:

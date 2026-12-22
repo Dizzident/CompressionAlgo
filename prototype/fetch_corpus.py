@@ -23,6 +23,8 @@ SOURCES = {
     "ecoli.fasta": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=NC_000913.3&rettype=fasta",
     "kodim23.png": "http://r0k.us/graphics/kodak/kodak/kodim23.png",
     "kodim01.png": "http://r0k.us/graphics/kodak/kodak/kodim01.png",
+    # Held out: used only to check that tuning on the images above carries over.
+    **{f"kodim{i:02}.png": f"http://r0k.us/graphics/kodak/kodak/kodim{i:02}.png" for i in (2, 3, 5)},
     "jena_climate.csv.zip": "https://storage.googleapis.com/tensorflow/tf-keras-datasets/jena_climate_2009_2016.csv.zip",
     **{f"esc50-{name}": ESC50.format(name) for name in [
         "1-13571-A-46.wav", "1-31482-A-42.wav", "1-100038-A-14.wav",  # church bells, siren, birds

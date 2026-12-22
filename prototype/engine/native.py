@@ -14,7 +14,7 @@ _LIBRARY = _SOURCE.with_suffix(".so")
 def _load() -> ctypes.CDLL:
     if not _LIBRARY.exists() or _LIBRARY.stat().st_mtime < _SOURCE.stat().st_mtime:
         partial = _LIBRARY.with_name(f".coder.{os.getpid()}.so")
-        subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-o", str(partial), str(_SOURCE)], check=True)
+        subprocess.run(["gcc", "-O2", "-ffp-contract=off", "-shared", "-fPIC", "-o", str(partial), str(_SOURCE), "-lm"], check=True)
         partial.replace(_LIBRARY)
     lib = ctypes.CDLL(str(_LIBRARY))
     p, i64, i32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
@@ -34,13 +34,18 @@ def _load() -> ctypes.CDLL:
     lib.mtf_decode.restype = None
     lib.lfsr_generate.argtypes = [p, i64, p, i32, i64]
     lib.lfsr_generate.restype = None
+    lib.grid_encode.argtypes = [p, i64, i64, i32, i64, i64, i32, p, p, i64, p, i64, i32]
+    lib.grid_encode.restype = i64
+    lib.grid_decode.argtypes = [p, i64, p, i64, i64, i32, i64, i64, i32, p, p, i64, i32]
+    lib.grid_decode.restype = i32
     return lib
 
 
 _lib = _load()
 
-# The mixer's learning rate. Encoder and decoder must use the same one.
-CM_RATE = 8
+# The mixers' learning rates. Encoder and decoder must use the same ones.
+CM_RATE = 16  # the general coder's starting rate, in eighths; it settles towards 3
+GRID_RATE = 4
 
 
 def _ptr(a: np.ndarray) -> int:
@@ -112,3 +117,34 @@ def lfsr_generate(seed_bits: np.ndarray, taps: list[int], n: int) -> np.ndarray:
     t = np.asarray(taps, np.int32)
     _lib.lfsr_generate(_ptr(bits), n, _ptr(t), len(t), L)
     return bits
+
+
+def grid_encode(x: np.ndarray, width: int, channels: int, lo: int, hi: int, shift: int, coef: np.ndarray,
+                csh: np.ndarray, brows: int) -> bytes | None:
+    """Codes samples in [lo, hi], in rows of `width` pixels of `channels` samples, or None if too long.
+
+    coef holds 27 least-squares weights for each block of `brows` rows and each channel, and csh
+    the right shift that scales each set.
+    """
+    x = np.ascontiguousarray(x, np.int64)
+    coef = np.ascontiguousarray(coef, np.int32)
+    csh = np.ascontiguousarray(csh, np.int8)
+    cap = 8 * len(x) + 64
+    out = np.empty(cap, np.uint8)
+    n = _lib.grid_encode(_ptr(x), len(x), width, channels, lo, hi, shift, _ptr(coef), _ptr(csh), brows,
+                         _ptr(out), cap, GRID_RATE)
+    if n == -2:
+        raise MemoryError("grid_encode")
+    return None if n < 0 else out[:n].tobytes()
+
+
+def grid_decode(payload: bytes, n: int, width: int, channels: int, lo: int, hi: int, shift: int,
+                coef: np.ndarray, csh: np.ndarray, brows: int) -> np.ndarray:
+    src = np.frombuffer(payload, np.uint8)
+    coef = np.ascontiguousarray(coef, np.int32)
+    csh = np.ascontiguousarray(csh, np.int8)
+    out = np.zeros(n, np.int64)
+    if _lib.grid_decode(_ptr(src), len(payload), _ptr(out), n, width, channels, lo, hi, shift, _ptr(coef),
+                        _ptr(csh), brows, GRID_RATE) != 0:
+        raise MemoryError("grid_decode")
+    return out

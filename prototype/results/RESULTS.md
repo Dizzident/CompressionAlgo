@@ -16,47 +16,47 @@ The full engine is more than 0.5% smaller than zip on **32 of 34** datasets, wit
 | zip | 20,234,572 |  |
 | bz2 | 17,815,608 | -12.0% |
 | xz | 17,173,368 | -15.1% |
-| ours, zip back end | 10,920,356 | -46.0% |
-| ours, full | 10,030,571 | -50.4% |
+| ours, zip back end | 10,888,848 | -46.2% |
+| ours, full | 9,319,666 | -53.9% |
 
 ## By dataset
 
 | Dataset | Kind | Size | zip | bz2 | xz | ours, zip back end | ours, full | vs zip | vs xz | Winning model |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| dickens | text: English | 1,048,576 | 388,937 | 285,604 | 310,240 | 334,899 | **253,797** | -34.7% | -18.2% | identity:  (cm) |
-| webster | text: dictionary | 1,048,576 | 303,109 | 221,791 | 246,792 | 264,502 | **197,314** | -34.9% | -20.0% | identity:  (cm) |
-| reymont | document: PDF | 1,048,576 | 285,323 | 196,068 | 226,704 | 231,623 | **182,940** | -35.9% | -19.3% | bwt: BWT (cm) |
-| xml | markup: XML | 1,048,576 | 147,461 | 108,056 | 122,044 | 132,886 | **100,965** | -31.5% | -17.3% | identity:  (cm) |
-| samba | source code (tar) | 1,048,576 | 329,907 | 309,227 | 288,656 | 329,914 | **274,454** | -16.8% | -4.9% | identity:  (cm) |
-| mozilla | executables (tar) | 1,048,576 | 662,231 | 664,085 | 641,444 | 662,238 | **643,962** | -2.8% | +0.4% | identity:  (cm) |
-| ooffice | executable: DLL | 1,048,576 | 582,520 | 518,883 | 481,080 | 565,334 | **475,428** | -18.4% | -1.2% | identity:  (cm) |
-| sum | executable: SPARC | 38,240 | 12,838 | 12,909 | 9,500 | 12,844 | **11,102** | -13.5% | +16.9% | identity:  (cm) |
-| nci | database: chemistry text | 1,048,576 | 100,953 | 64,824 | 64,580 | 79,501 | **59,299** | -41.3% | -8.2% | bwt: BWT (cm) |
-| osdb | database: MySQL binary | 1,048,576 | 384,663 | 300,815 | 314,072 | 298,088 | **269,645** | -29.9% | -14.1% | bwt: BWT (cm) |
-| kennedy.xls | spreadsheet: Excel | 1,029,744 | 207,029 | 130,280 | 51,868 | 52,968 | **43,520** | -79.0% | -16.1% | delta: 8-bit x13, order 1 (cm+store) |
-| jena.csv | table: weather CSV | 1,048,576 | 311,820 | 234,820 | 197,820 | 268,950 | **214,854** | -31.1% | +8.6% | identity:  (cm) |
-| x-ray | image: 12-bit X-ray | 1,048,576 | 711,479 | 487,012 | 536,956 | 450,809 | **442,744** | -37.8% | -17.5% | delta: 16-bit x1, order 1 (cm+store) |
-| mr | image: 16-bit MRI (DICOM) | 1,048,576 | 346,406 | 229,405 | 264,592 | 236,859 | **197,313** | -43.0% | -25.4% | image: 16-bit x1, rows of 512 (cm+store) |
-| kodim23 | image: RGB photo | 1,048,576 | 688,411 | 563,550 | 560,120 | 462,402 | **387,315** | -43.7% | -30.9% | image: 8-bit x3, rows of 768, minus green (cm+store) |
-| kodim01 | image: RGB photo | 1,048,576 | 725,445 | 528,008 | 577,328 | 517,828 | **457,043** | -37.0% | -20.8% | image: 8-bit x3, rows of 768, minus green (cm+store) |
-| ptt5 | image: 1-bit fax | 513,216 | 52,221 | 49,759 | 39,860 | 52,228 | **44,399** | -15.0% | +11.4% | shuffle: 32-bit x54 +3 (cm+deflate) |
-| audio-tonal | audio: bells, siren, birds | 1,048,576 | 981,294 | 860,465 | 913,348 | 504,778 | **493,647** | -49.7% | -46.0% | lpc: 16-bit x1, order 32 (cm+store) |
-| audio-noisy | audio: rain, fire, sea | 1,048,576 | 911,760 | 810,376 | 830,280 | 512,818 | **494,527** | -45.8% | -40.4% | lpc: 16-bit x1, order 32 (cm+store) |
-| temperature | sensor: int16 series | 841,102 | 609,300 | 384,902 | 435,268 | 333,185 | **314,510** | -48.4% | -27.7% | lpc: 16-bit x1, order 8 (cm+deflate+store) |
-| weather-14ch | sensor: 14 int32 channels | 1,048,576 | 497,175 | 399,226 | 286,320 | 224,170 | **205,211** | -58.7% | -28.3% | delta: 32-bit x14, order 1 (cm+deflate) |
-| pressure-f64 | floats: measured, f64 | 1,048,576 | 265,158 | 117,382 | 160,556 | 135,188 | **103,478** | -61.0% | -35.6% | bwt: BWT (cm) |
-| sao | floats: star catalog | 1,048,576 | 773,914 | 717,160 | 650,276 | 695,241 | **652,854** | -15.6% | +0.4% | shuffle: 16-bit x14 (cm+store) |
-| oscillator-f64 | floats: smooth formula, f64 | 1,048,576 | 1,000,675 | 1,030,821 | 903,688 | 614,185 | **575,205** | -42.5% | -36.3% | delta: 64-bit x1, order 3 (cm+store) |
-| timestamps | integers: int64 clock | 1,048,576 | 360,583 | 501,135 | 252,060 | 92,192 | **88,868** | -75.4% | -64.7% | delta: 32-bit x2, order 1 (cm+store) |
-| ecoli | DNA: E. coli genome | 1,048,576 | 293,717 | 282,604 | 273,716 | 259,811 | **255,250** | -13.1% | -6.7% | identity:  (cm) |
+| dickens | text: English | 1,048,576 | 388,937 | 285,604 | 310,240 | 334,899 | **233,969** | -39.8% | -24.6% | identity:  (cm) |
+| webster | text: dictionary | 1,048,576 | 303,109 | 221,791 | 246,792 | 264,502 | **180,612** | -40.4% | -26.8% | identity:  (cm) |
+| reymont | document: PDF | 1,048,576 | 285,323 | 196,068 | 226,704 | 231,623 | **166,500** | -41.6% | -26.6% | identity:  (cm) |
+| xml | markup: XML | 1,048,576 | 147,461 | 108,056 | 122,044 | 132,886 | **90,018** | -39.0% | -26.2% | records: records split by b'<', fields by b'>' (cm+store) |
+| samba | source code (tar) | 1,048,576 | 329,907 | 309,227 | 288,656 | 329,914 | **254,447** | -22.9% | -11.9% | identity:  (cm) |
+| mozilla | executables (tar) | 1,048,576 | 662,231 | 664,085 | 641,444 | 661,865 | **629,562** | -4.9% | -1.9% | records: records split by b'\x9f', fields by b'\x00' (cm+store) |
+| ooffice | executable: DLL | 1,048,576 | 582,520 | 518,883 | 481,080 | 565,334 | **407,787** | -30.0% | -15.2% | identity:  (cm) |
+| sum | executable: SPARC | 38,240 | 12,838 | 12,909 | 9,500 | 12,844 | **8,683** | -32.4% | -8.6% | identity:  (cm) |
+| nci | database: chemistry text | 1,048,576 | 100,953 | 64,824 | 64,580 | 79,501 | **48,079** | -52.4% | -25.6% | identity:  (cm) |
+| osdb | database: MySQL binary | 1,048,576 | 384,663 | 300,815 | 314,072 | 298,088 | **253,213** | -34.2% | -19.4% | identity:  (cm) |
+| kennedy.xls | spreadsheet: Excel | 1,029,744 | 207,029 | 130,280 | 51,868 | 52,968 | **13,699** | -93.4% | -73.6% | identity:  (cm) |
+| jena.csv | table: weather CSV | 1,048,576 | 311,820 | 234,820 | 197,820 | 237,815 | **116,172** | -62.7% | -41.3% | records: records split by b'\n', fields by b'.' (cm+store) |
+| x-ray | image: 12-bit X-ray | 1,048,576 | 711,479 | 487,012 | 536,956 | 450,809 | **427,951** | -39.9% | -20.3% | grid: 16-bit x1, rows of 1900, weights per 65536 px (cm+deflate+store) |
+| mr | image: 16-bit MRI (DICOM) | 1,048,576 | 346,406 | 229,405 | 264,592 | 236,859 | **174,648** | -49.6% | -34.0% | grid: 16-bit x1, rows of 512, weights per 16384 px (cm+store) |
+| kodim23 | image: RGB photo | 1,048,576 | 688,411 | 563,550 | 560,120 | 462,402 | **285,880** | -58.5% | -49.0% | grid: 8-bit x3, rows of 768, G R-G B-G, weights per 65536 px (cm+store) |
+| kodim01 | image: RGB photo | 1,048,576 | 725,445 | 528,008 | 577,328 | 517,828 | **334,459** | -53.9% | -42.1% | grid: 8-bit x3, rows of 768, YCoCg, weights per 65536 px (cm+deflate+store) |
+| ptt5 | image: 1-bit fax | 513,216 | 52,221 | 49,759 | 39,860 | 52,228 | **28,920** | -44.6% | -27.4% | identity:  (cm) |
+| audio-tonal | audio: bells, siren, birds | 1,048,576 | 981,294 | 860,465 | 913,348 | 504,778 | **490,089** | -50.1% | -46.3% | lpc: 16-bit x1, order 32 (cm+store) |
+| audio-noisy | audio: rain, fire, sea | 1,048,576 | 911,760 | 810,376 | 830,280 | 512,818 | **490,617** | -46.2% | -40.9% | lpc: 16-bit x1, order 32 (cm+store) |
+| temperature | sensor: int16 series | 841,102 | 609,300 | 384,902 | 435,268 | 333,185 | **312,188** | -48.8% | -28.3% | lpc: 16-bit x1, order 8 (cm+store) |
+| weather-14ch | sensor: 14 int32 channels | 1,048,576 | 497,175 | 399,226 | 286,320 | 224,170 | **205,862** | -58.6% | -28.1% | delta: 32-bit x14, order 1 (cm) |
+| pressure-f64 | floats: measured, f64 | 1,048,576 | 265,158 | 117,382 | 160,556 | 135,188 | **89,844** | -66.1% | -44.0% | identity:  (cm) |
+| sao | floats: star catalog | 1,048,576 | 773,914 | 717,160 | 650,276 | 695,241 | **579,601** | -25.1% | -10.9% | identity:  (cm) |
+| oscillator-f64 | floats: smooth formula, f64 | 1,048,576 | 1,000,675 | 1,030,821 | 903,688 | 614,185 | **566,886** | -43.3% | -37.3% | delta: 64-bit x1, order 3 (cm+store) |
+| timestamps | integers: int64 clock | 1,048,576 | 360,583 | 501,135 | 252,060 | 92,192 | **88,736** | -75.4% | -64.8% | delta: 32-bit x2, order 1 (cm+store) |
+| ecoli | DNA: E. coli genome | 1,048,576 | 293,717 | 282,604 | 273,716 | 259,811 | **252,492** | -14.0% | -7.8% | identity:  (cm) |
 | dickens.zip | already compressed | 1,048,576 | 1,048,902 | 1,053,665 | 1,048,688 | 1,048,589 | **1,048,589** | -0.0% | -0.0% | identity:  (store) |
 | random | random: SHA-256 stream | 1,048,576 | 1,048,902 | 1,053,658 | 1,048,688 | 1,048,589 | **1,048,589** | -0.0% | -0.0% | identity:  (store) |
-| mt19937 | generator: Mersenne Twister | 1,048,576 | 1,048,902 | 1,053,606 | 1,048,688 | 3,547 | **2,890** | -99.7% | -99.7% | mt19937: state from 624 outputs (cm+store) |
-| lcg32 | generator: LCG | 1,048,576 | 1,048,902 | 1,053,714 | 824,648 | 1,063 | **405** | -100.0% | -100.0% | lcg: a=1664525, c=1013904223 (cm+store) |
-| lfsr64 | generator: shift register | 1,048,576 | 1,048,897 | 1,053,616 | 1,048,688 | 1,061 | **403** | -100.0% | -100.0% | lfsr: recurrence of length 64 (cm+deflate) |
-| two-sines | formula: 2 sines, int16 | 1,048,576 | 1,028,640 | 786,841 | 774,180 | 2,970 | **2,018** | -99.8% | -99.7% | waves: 16-bit x1, 4 sinusoids (cm+store) |
-| noisy-sine | formula: sine + noise, int16 | 1,048,576 | 989,429 | 698,658 | 696,404 | 487,877 | **487,532** | -50.7% | -30.0% | waves: 16-bit x1, 1 sinusoids (cm+deflate+store) |
-| cubic | formula: cubic, int32 | 1,048,576 | 1,037,669 | 1,052,683 | 1,044,216 | 1,219 | **501** | -100.0% | -100.0% | delta: 32-bit x2, order 3 (cm+store) |
+| mt19937 | generator: Mersenne Twister | 1,048,576 | 1,048,902 | 1,053,606 | 1,048,688 | 3,547 | **2,889** | -99.7% | -99.7% | mt19937: state from 624 outputs (cm+store) |
+| lcg32 | generator: LCG | 1,048,576 | 1,048,902 | 1,053,714 | 824,648 | 1,063 | **404** | -100.0% | -100.0% | lcg: a=1664525, c=1013904223 (cm+store) |
+| lfsr64 | generator: shift register | 1,048,576 | 1,048,897 | 1,053,616 | 1,048,688 | 1,061 | **402** | -100.0% | -100.0% | lfsr: recurrence of length 64 (cm+deflate) |
+| two-sines | formula: 2 sines, int16 | 1,048,576 | 1,028,640 | 786,841 | 774,180 | 2,970 | **2,066** | -99.8% | -99.7% | waves: 16-bit x1, 4 sinusoids (cm+store) |
+| noisy-sine | formula: sine + noise, int16 | 1,048,576 | 989,429 | 698,658 | 696,404 | 487,877 | **485,296** | -51.0% | -30.3% | waves: 16-bit x1, 1 sinusoids (cm+store) |
+| cubic | formula: cubic, int32 | 1,048,576 | 1,037,669 | 1,052,683 | 1,044,216 | 1,219 | **517** | -100.0% | -100.0% | delta: 32-bit x2, order 3 (cm+store) |
 
 ## Best model of each family
 
@@ -64,39 +64,39 @@ The size of each family's best model with the full engine, as a change against z
 
 | Dataset | statistical | re-encoding | local polynomial | wave / recurrence | 2-D structure | generator |
 |---|---:|---:|---:|---:|---:|---:|
-| dickens | **-34.7% identity** | -30.8% bwt | -30.3% delta | +19.1% lpc | +100.6% image |  |
-| webster | **-34.9% identity** | -30.5% bwt | -26.4% delta | +33.9% lpc | +66.9% image |  |
-| reymont | -35.3% identity | **-35.9% bwt** | -31.1% delta | +7.7% lpc | +56.7% image |  |
-| xml | **-31.5% identity** | -30.5% bwt | -21.4% delta | +49.5% lpc | +68.5% image |  |
-| samba | **-16.8% identity** | -10.0% bwt | -6.4% delta | +40.7% lpc | +86.2% image |  |
-| mozilla | **-2.8% identity** | -0.3% bwt | -0.8% delta | +6.7% lpc | +8.2% image |  |
-| ooffice | **-18.4% identity** | -15.2% bwt | +6.8% delta | +48.7% lpc | +61.6% image |  |
-| sum | **-13.5% identity** | -2.1% bwt | +16.5% delta | +67.3% lpc | +56.6% image |  |
-| nci | -39.7% identity | **-41.3% bwt** | -32.7% delta | -8.5% lpc | +14.3% image |  |
-| osdb | -26.0% identity | **-29.9% bwt** | -9.5% delta | +50.2% lpc | +33.9% image |  |
-| kennedy.xls | -70.1% identity | -74.1% bwt | **-79.0% delta** | -72.9% lpc | -72.9% image |  |
-| jena.csv | **-31.1% identity** | -30.1% bwt | -27.1% delta | -8.2% lpc | +6.9% image |  |
-| x-ray | -35.0% identity | -36.6% bwt | **-37.8% delta** | -37.5% lpc | -37.8% image |  |
-| mr | -37.5% identity | -39.1% bwt | -38.7% delta | -39.4% lpc | **-43.0% image** |  |
-| kodim23 | -21.1% identity | -26.5% bwt | -23.7% delta | -30.1% lpc | **-43.7% image** |  |
-| kodim01 | -29.5% identity | -30.0% bwt | -32.8% delta | -13.0% lpc | **-37.0% image** | -29.5% lfsr |
-| ptt5 | -12.6% identity | **-15.0% shuffle** | -6.1% xor | +51.3% lpc | +1.7% image | -12.6% lfsr |
-| audio-tonal | -14.4% identity | -32.5% shuffle | -40.3% delta | **-49.7% lpc** | -31.8% image |  |
-| audio-noisy | -14.5% identity | -24.6% shuffle | -27.0% delta | **-45.8% lpc** | -19.9% image |  |
-| temperature | -39.2% identity | -42.1% bwt | -47.8% delta | **-48.4% lpc** | -41.6% image |  |
-| weather-14ch | -19.8% identity | -53.8% shuffle | **-58.7% delta** | -56.8% lpc | -54.3% image |  |
-| pressure-f64 | -53.6% identity | **-61.0% bwt** | -48.6% delta | +9.6% waves | -15.9% image |  |
-| sao | -10.8% identity | **-15.6% shuffle** | -10.0% delta | -0.5% lpc | -5.9% image |  |
-| oscillator-f64 | -1.4% identity | -22.2% shuffle | **-42.5% delta** | -28.2% lpc | -32.4% image |  |
-| timestamps | +0.0% identity | -72.0% shuffle | **-75.4% delta** | -73.9% lpc | -74.8% image |  |
-| ecoli | **-13.1% identity** | -12.9% alphabet | -12.9% delta | -6.0% lpc | +44.2% image |  |
+| dickens | **-39.8% identity** | -32.1% bwt | -33.6% delta | +13.1% lpc | +38.3% grid |  |
+| webster | **-40.4% identity** | -31.3% bwt | -31.1% delta | +24.1% lpc | +48.7% image |  |
+| reymont | **-41.6% identity** | -37.2% bwt | -37.0% delta | +0.8% lpc | +41.4% image |  |
+| xml | -38.7% identity | -31.1% bwt | -28.0% delta | +34.7% lpc | +49.6% image |  |
+| samba | **-22.9% identity** | -11.9% bwt | -12.5% delta | +28.9% lpc | +68.8% image |  |
+| mozilla | -4.9% identity | -1.5% dna | -2.9% delta | +4.4% lpc | +4.7% image |  |
+| ooffice | **-30.0% identity** | -17.5% bwt | -1.1% delta | +45.2% lpc | +46.2% grid |  |
+| sum | **-32.4% identity** | -7.3% dna | -1.5% delta | +48.4% lpc | +41.4% image |  |
+| nci | **-52.4% identity** | -43.0% bwt | -44.2% delta | -27.6% lpc | -1.9% image |  |
+| osdb | **-34.2% identity** | -31.6% bwt | -17.4% delta | +34.4% lpc | +19.3% image |  |
+| kennedy.xls | **-93.4% identity** | -76.2% bwt | -78.4% delta | -72.1% lpc | -76.3% grid |  |
+| jena.csv | -46.2% identity | -31.6% bwt | -52.6% delta | -31.8% lpc | -29.2% grid |  |
+| x-ray | -37.5% identity | -37.0% bwt | -38.2% delta | -38.0% lpc | **-39.9% grid** |  |
+| mr | -39.5% identity | -39.8% bwt | -39.8% delta | -40.2% lpc | **-49.6% grid** |  |
+| kodim23 | -40.9% identity | -29.4% bwt | -24.6% delta | -32.1% lpc | **-58.5% grid** |  |
+| kodim01 | -35.8% identity | -32.5% bwt | -42.2% delta | -18.4% lpc | **-53.9% grid** | -36.1% lfsr |
+| ptt5 | **-44.6% identity** | -11.6% bwt | +6.8% xor | +29.5% lpc | -21.2% grid | -44.6% lfsr |
+| audio-tonal | -30.5% identity | -33.1% shuffle | -40.9% delta | **-50.1% lpc** | -33.9% image |  |
+| audio-noisy | -23.4% identity | -25.3% shuffle | -27.8% delta | **-46.2% lpc** | -23.4% grid |  |
+| temperature | -44.1% identity | -43.3% bwt | -48.3% delta | **-48.8% lpc** | -44.8% grid |  |
+| weather-14ch | -54.6% identity | -54.1% shuffle | **-58.6% delta** | -56.6% lpc | -56.5% grid |  |
+| pressure-f64 | **-66.1% identity** | -62.1% bwt | -58.0% delta | -34.4% waves | -36.7% image |  |
+| sao | **-25.1% identity** | -15.7% shuffle | -10.1% delta | -0.7% lpc | -6.4% image |  |
+| oscillator-f64 | -16.7% identity | -23.6% shuffle | **-43.3% delta** | -30.0% lpc | -34.4% image |  |
+| timestamps | -71.2% identity | -72.6% shuffle | **-75.4% delta** | -74.0% lpc | -74.9% image |  |
+| ecoli | **-14.0% identity** | -13.4% alphabet | -13.9% delta | -8.2% lpc | -9.1% grid |  |
 | dickens.zip | **-0.0% identity** | -0.0% bwt | -0.0% delta | -0.0% waves | -0.0% image |  |
 | random | **-0.0% identity** | -0.0% bwt | -0.0% delta | -0.0% waves | -0.0% image |  |
 | mt19937 | -0.0% identity | -0.0% bwt | -0.0% delta | -0.0% waves | -0.0% image | **-99.7% mt19937** |
-| lcg32 | -0.0% identity | -43.9% shuffle | -73.5% delta | -43.3% lpc | -48.1% image | **-100.0% lcg** |
-| lfsr64 | -0.0% identity | -0.0% bwt | -6.2% delta | -0.0% waves | -0.0% image | **-100.0% lfsr** |
-| two-sines | -19.0% identity | -59.0% shuffle | -91.1% delta | **-99.8% waves** | -87.3% image |  |
-| noisy-sine | -26.2% identity | -42.8% shuffle | -43.2% delta | **-50.7% waves** | -45.8% image |  |
-| cubic | +0.0% identity | -53.6% shuffle | **-100.0% delta** | -60.8% lpc | -52.0% image |  |
+| lcg32 | -13.5% identity | -46.2% shuffle | -74.2% delta | -43.5% lpc | -49.9% image | **-100.0% lcg** |
+| lfsr64 | -0.0% identity | -6.4% shuffle | -7.2% delta | -0.2% waves | -0.0% image | **-100.0% lfsr** |
+| two-sines | -54.4% identity | -61.7% shuffle | -91.7% delta | **-99.8% waves** | -91.5% grid |  |
+| noisy-sine | -41.4% identity | -43.3% shuffle | -44.5% delta | **-51.0% waves** | -50.0% grid |  |
+| cubic | -40.9% identity | -57.7% shuffle | **-100.0% delta** | -63.7% lpc | -55.1% image |  |
 
 Round trips that failed: none.
