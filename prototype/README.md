@@ -17,7 +17,7 @@ uv run pytest -q tests            # every model round-trips on small inputs
 uv run python bench.py            # all datasets, about 7 minutes on 16 cores
 uv run python bench.py kodim23 x-ray    # or some of them
 uv run python specialists.py      # zstd, brotli, 7-Zip PPMd, FLAC and JPEG XL, if installed
-uv run python heldout.py          # the same, on files the benchmark does not contain
+uv run python heldout.py          # the same, on 23 inputs the benchmark does not contain (~10 min)
 ```
 
 The C kernels in `native/coder.c` are compiled on first use.
@@ -41,7 +41,7 @@ assert decompress(blob) == data
 | `datasets.py` | The 34 datasets: public files and synthetic ones |
 | `bench.py` | Runs and checks everything, and writes `results/` |
 | `specialists.py` | Measures stronger and specialized compressors on the same data, for setting goals |
-| `heldout.py` | Checks that tuning carries over, on Kodak and Canterbury files outside the benchmark |
+| `heldout.py` | Checks that tuning carries over: Kodak, Canterbury and Silesia data outside the benchmark |
 
 ## Models
 

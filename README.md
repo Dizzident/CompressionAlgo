@@ -5,8 +5,8 @@ An exploration of building a compression engine in
 with machine-checked contracts and proofs.
 
 **Status:** a Python prototype in [`prototype/`](prototype/README.md) meets the goal below on all 25
-real-world datasets. It is 38.7% smaller than zip in total, and 9.7% smaller than the best specialist
-picked for each dataset. [The findings](prototype/FINDINGS.md) say which ideas worked on which data.
+real-world datasets, and on 23 held-out inputs. It is 38.8% smaller than zip in total, and 9.4%
+smaller than the best specialist picked for each dataset. [The findings](prototype/FINDINGS.md) say which ideas worked on which data.
 Nothing is written in Rattle yet.
 
 ## Goal

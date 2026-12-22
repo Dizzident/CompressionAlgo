@@ -16,14 +16,18 @@ All datasets are 1 MiB except three Canterbury files (38 KB to 1 MB) and the tem
 | zip | 11,621,973 | |
 | bz2 | 9,530,876 | -18.0% |
 | xz (level 9, extreme) | 9,532,108 | -18.0% |
-| The best of xz, zstd, brotli, PPMd, FLAC and JPEG XL, picked for each dataset | 7,891,875 | -32.1% |
-| ours, with zip's own Deflate as the only coder | 8,636,145 | -25.7% |
-| ours, with our own coders too | 7,123,881 | **-38.7%** |
+| The best of xz, zstd, brotli, PPMd, FLAC and JPEG XL, picked for each dataset | 7,850,819 | -32.4% |
+| ours, with zip's own Deflate as the only coder | 8,629,144 | -25.8% |
+| ours, with our own coders too | 7,111,328 | **-38.8%** |
 
-Against the best tool for each dataset, we are more than 0.5% smaller on 23 and within 0.5% on 2:
-the MRI (0.3% smaller than JPEG XL) and a zip file, where every tool stores the data and we spend 8
-bytes more on the container. In total we are 9.7% smaller than the best tool picked for each dataset. We are smaller than xz on all 25. The nine synthetic datasets aren't in these
-totals, because some of them shrink a thousandfold and would swamp everything else.
+Against the best tool for each dataset, we are more than 0.5% smaller on 24. The last is a zip
+file, where every tool stores the data; we spend 1 byte on saying so, and brotli 5. In total we are
+9.4% smaller than the best tool picked for each dataset, and we are smaller than xz on all 25. The
+nine synthetic datasets aren't in these totals, because some of them shrink a thousandfold and would
+swamp everything else.
+
+JPEG XL is measured on all four images. On the MRI it gets the pixels from where they start, and xz
+codes the header before them, so that the header doesn't count against it.
 
 The gain has two separate sources:
 
@@ -38,11 +42,11 @@ The gain has two separate sources:
 
 At the first count, 17 of the 25 were within 0.5% of the best tool. We lost to JPEG XL on the three
 images (+11% to +16%), to xz on the fax, the CSV and the small executable (+9% to +17%), to PPMd on
-XML (+2.9%) and to brotli on mozilla (+1.3%). Three general models closed all of it.
+XML (+2.9%) and to brotli on mozilla (+1.3%). General models closed all of it.
 
 **A coder for grids (`grid`).** It predicts each sample from its neighbors in the row and the row
 above, then codes the error with contexts made of those neighbors. Against JPEG XL, kodim23 went
-from +15.9% to -14.5%, kodim01 from +11.1% to -18.7% and the MRI from +12.7% to -0.3%. These steps
+from +15.9% to -14.5%, kodim01 from +11.1% to -18.7% and the MRI from +12.7% to -6.1%. These steps
 counted, in order:
 
 | Step | kodim23 vs JPEG XL |
@@ -73,6 +77,13 @@ them into fields, chosen as the pair for which most records have the same number
 codes each column as its own stream. Nothing tells it that the data is CSV. On the weather CSV it
 chose lines split at the decimal points, and went from +8.6% to -41.3% against xz. It also wins on
 XML, split at `<` and `>`, and on mozilla.
+
+**Leading bytes.** The MRI starts with a 9 KB header that the grid had read as pixels, which cost
+about 14 KB and spoiled the least-squares fit of the first rows. `analyze` now looks for where the
+data starts to fit each likely shape. It weighs the size of each row's first difference against
+about 3 bits a byte for a header, then moves past outlier rows close to that point. The bytes
+before it go to their own stream, which the context-mixing coder codes in 2.4 KB. This took the MRI
+from 174,648 to 162,107 bytes, and the split is found from the content alone.
 
 **A stronger context-mixing coder.** It was an lpaq-like coder with orders 0 to 6, a match model and
 one mixer. The new one has:
@@ -152,12 +163,32 @@ stored, a wrong guess only costs size. The output is never wrong.
 
 | Dataset | vs the best tool | Why |
 |---|---:|---|
-| MRI, 16-bit | -0.3% (JPEG XL) | one channel, so the exact relations between channels can't help; and the grid reads the DICOM header as pixels |
-| Zip file | +0.0% (brotli) | already compressed; everyone stores it |
-| mozilla | -0.9% (brotli) | executables for the Alpha CPU, where neither tool finds much |
+| Zip file | -0.0% (brotli) | already compressed; everyone stores it |
+| mozilla | -0.9% (brotli) | two thirds of it is a JAR of compressed files, where every tool stores what it can't read |
 
-The next gains are likely to come from feeding what one model knows into another: the row width
-and the predictions of the grid into the byte coder, or a column's numbers into a numeric model.
+On the first MiB of mozilla, 683 KB is a JAR: 575 KB of Deflate data, which inflates to 1.9 MB of
+text. On that part we and brotli both spend 604 KB; on the rest we spend 26 KB and brotli 32 KB. The
+only large gain left there is to decode the Deflate streams and code what they contain, recording
+how to re-encode them exactly. For 501 KB of the 575 KB, zlib at some level re-encodes the stream
+bit for bit. That would also shrink the zip file to about a quarter. It is a model for one format,
+though, which the goal rules out unless we decide otherwise.
+
+Elsewhere, the next gains are likely to come from feeding what one model knows into another: the
+row width and the predictions of the grid into the byte coder, or a column's numbers into a numeric
+model.
+
+## Held-out data
+
+The benchmark was used for tuning, so [`heldout.py`](heldout.py) measures 23 inputs that it does
+not contain, against the same tools. All 23 are within 0.5% of the best tool or better.
+
+| Held out | Count | vs the best tool |
+|---|---:|---|
+| Kodak photos 02, 03, 05 | 3 | -12.5% to -27.2% (JPEG XL) |
+| Canterbury files outside the benchmark | 8 | -0.7% to -12.2% |
+| The second MiB of each Silesia file | 12 | -4.7% to -23.9%, and mozilla +0.2% |
+
+The second MiB of mozilla is almost all another JAR, so it hits the same limit as the first.
 
 ## Caveats
 
@@ -167,8 +198,8 @@ and the predictions of the grid into the byte coder, or a column's numbers into 
 - Speed has not been tuned. The search takes up to about 4 minutes a MiB on one core, because it
   codes many candidates fully. The context-mixing coder runs at about 0.7 MB/s each way and uses up
   to 300 MB; the grid coder runs at about 1 MB/s.
-- The benchmark was used for tuning. The held-out Kodak and Canterbury files above are the check
-  that the tuning generalizes, and both agree, but they are few.
+- The benchmark was used for tuning. The held-out data above is the check that the tuning
+  generalizes.
 - `waves` and `piecewise` compute their predictions in floating point, and so does the grid's
   per-pixel least squares (in C, built with `-ffp-contract=off`). Encoder and decoder agree on the
   same machine and build, but nothing guarantees it across machines. Every other model is integer

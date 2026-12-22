@@ -647,17 +647,24 @@ class Grid(WordModel):
             shape, W = cfg[0], cfg[1]
             for rct in ((0, 1, 2) if shape.c in (3, 4) and shape.w == 1 else (0,)):
                 layouts.append((shape, W, rct))
-        if len(layouts) > 2:
-            # Rank the layouts on a sample from the middle, where a header is unlikely, then try the
-            # best two with each block size.
+        # A layout without its start offset, which only matters at the beginning of the data.
+        def key(layout):
+            shape, W, rct = layout
+            return Shape(shape.w, shape.c, shape.o % shape.w), W, rct
+
+        keys = list(dict.fromkeys(key(layout) for layout in layouts))
+        if len(keys) > 2:
+            # Rank on a sample from the middle, where a header is unlikely, then try the best two
+            # with each start found for them and each block size.
             start = max(0, len(data) // 2 - (1 << 17)) // 64 * 64
             probe = data[start:start + (1 << 18)]
             scored = []
-            for layout in layouts:
-                enc = self.encode(probe, (*layout, self.BLOCKS[0]))
+            for k in keys:
+                enc = self.encode(probe, (*k, self.BLOCKS[0]))
                 if enc is not None:
-                    scored.append((len(enc[0]) + sum(map(len, enc[1])), len(scored), layout))
-            layouts = [layout for *_, layout in sorted(scored, key=lambda t: t[:2])[:2]]
+                    scored.append((len(enc[0]) + sum(map(len, enc[1])), len(scored), k))
+            best = {k for *_, k in sorted(scored, key=lambda t: t[:2])[:2]}
+            layouts = [layout for layout in layouts if key(layout) in best]
         return [(*layout, block) for layout in layouts for block in self.BLOCKS]
 
     @staticmethod
@@ -920,6 +927,34 @@ def byte_lags(data: bytes, count: int = 8, longest: int = 16384) -> list[int]:
     return sorted(lags, key=lambda l: -ac[l])[:count]
 
 
+def body_start(data: bytes, shape: Shape, limit: int = 1 << 18) -> int:
+    """Where data that fits the shape begins, after leading bytes that don't fit it, or 0 if none.
+
+    A row costs about the bit length of its first difference. A leading byte costs about 3 bits,
+    which is what the context-mixing coder spends on a header. The start minimizes the total.
+    """
+    _, X, _ = split_words(data[:limit], shape.w, shape.c, shape.o)
+    if len(X) < 256:
+        return 0
+    d = np.abs(np.diff(X, axis=0, prepend=X[:1]).astype(np.float64))
+    cost = (np.log2(1 + d) + 1).sum(axis=1)  # bits for each row
+    per_row = 3 * shape.w * shape.c
+    gain = np.concatenate([[0], np.cumsum(cost - per_row)])  # bits saved by leaving rows [0, j) out
+    j = int(np.argmax(gain[:len(X) - 128]))
+    after = cost[j:j + 128].mean()
+    if j < 4 or gain[j] < 8 * 256 or after > 0.75 * per_row:
+        return 0
+    # Leading bytes can end in a run that is cheap either way, such as zeros, and then more of the
+    # header. Move past rows far outside what the body does, while they come close together.
+    top = d.max(axis=1)
+    outlier = 8 * np.quantile(top[len(top) // 2:], 0.99) + 16
+    for row in np.flatnonzero(top[j:] > outlier) + j:
+        if row - j > 1024:
+            break
+        j = int(row) + 1
+    return shape.o + j * shape.w * shape.c
+
+
 def analyze(data: bytes, keep: int = 4, sample: int = 1 << 18) -> Analysis:
     """Finds how to read the data as words by trying many shapes on a sample with a cheap coder."""
     lags = byte_lags(data)
@@ -934,4 +969,11 @@ def analyze(data: bytes, keep: int = 4, sample: int = 1 << 18) -> Analysis:
         if out is not None:
             scored.append((sum(len(zlib.compress(s, 1)) for s in out[1]), shape.w * shape.c, shape.w, shape))
     scored.sort(key=lambda x: x[:3])
-    return Analysis(shapes=[s for *_, s in scored[:keep]], byte_lags=lags)
+    found = []
+    for *_, shape in scored[:keep]:
+        found.append(shape)
+        # The same shape after a header, if the data only starts to fit it later.
+        start = body_start(data, shape)
+        if start:
+            found.append(Shape(shape.w, shape.c, start))
+    return Analysis(shapes=found, byte_lags=lags)

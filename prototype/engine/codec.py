@@ -17,6 +17,8 @@ from .models import BY_ID, MODELS, Analysis, Model, analyze
 STORE, DEFLATE, CM = 0, 1, 2
 BACKEND_NAMES = {STORE: "store", DEFLATE: "deflate", CM: "cm"}
 ALL_BACKENDS = (STORE, DEFLATE, CM)
+IDENTITY = 1  # the identity model's id
+STORED = 0    # a first byte that no model has: the rest of the blob is the data, stored as it is
 ZIP_BACKENDS = (STORE, DEFLATE)
 
 
@@ -66,12 +68,17 @@ class Candidate:
                         self.coded[i][b] = out
 
     def blob(self, n: int, backends) -> bytes:
-        parts = [uvarint(n), bytes([self.model.id]), uvarint(len(self.header)), self.header,
+        parts = [bytes([self.model.id]), uvarint(n), uvarint(len(self.header)), self.header,
                  uvarint(len(self.streams))]
+        chosen = []
         for i, s in enumerate(self.streams):
             b, payload = min(((b, p) for b, p in self.coded[i].items() if b in self.allowed(i, backends)),
                              key=lambda x: len(x[1]))
+            chosen.append(b)
             parts += [bytes([b]), uvarint(len(s)), uvarint(len(payload)), payload]
+        if self.model.id == IDENTITY and chosen == [STORE]:
+            # Data that nothing shrinks: one byte that says so, then the data as it is.
+            return bytes([STORED]) + self.streams[0]
         return b"".join(parts)
 
     def backends_used(self, backends) -> set[str]:
@@ -119,9 +126,11 @@ def compress(data: bytes, backends=ALL_BACKENDS, models: list[Model] = MODELS) -
 
 
 def decompress(blob: bytes) -> bytes:
-    r = Reader(blob)
+    if blob[0] == STORED:
+        return blob[1:]
+    r = Reader(blob, 1)
+    model = BY_ID[blob[0]]
     n = r.int()
-    model = BY_ID[r.bytes(1)[0]]
     header = r.bytes(r.int())
     streams = []
     for _ in range(r.int()):

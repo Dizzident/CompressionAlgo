@@ -7,6 +7,7 @@ General: xz, zstd, brotli and 7-Zip's PPMd. Audio: FLAC. Images: JPEG XL, lossle
 """
 
 import json
+import lzma
 import os
 import shutil
 import subprocess
@@ -20,8 +21,10 @@ from datasets import DATASETS, SYNTHETIC, load
 
 RESULTS = Path(__file__).resolve().parent / "results"
 AUDIO16 = {"audio-tonal", "audio-noisy", "temperature", "two-sines", "noisy-sine"}
-# Images as (width, channels, bytes per sample), as the engine found them.
-IMAGES = {"kodim23": (768, 3, 1), "kodim01": (768, 3, 1), "mr": (512, 1, 2)}
+# Images as (width, channels, bytes per sample, start of the pixels). JPEG XL gets the pixels from
+# their start, and xz the header before it, so that a header does not count against it.
+IMAGES = {"kodim23": (768, 3, 1, 0), "kodim01": (768, 3, 1, 0), "mr": (512, 1, 2, 9092),
+          "x-ray": (1900, 1, 2, 0)}
 
 
 def run_size(cmd: list[str]) -> int | None:
@@ -69,7 +72,10 @@ def measure(name: str) -> dict:
                                        "--force-raw-format", "--endian=little", "--sign=signed", "--channels=1",
                                        "--bps=16", "--sample-rate=44100", str(src)])
         if name in IMAGES:
-            out["JPEG XL"] = jxl(data, *IMAGES[name], tmp)
+            *layout, start = IMAGES[name]
+            pixels = jxl(data[start:], *layout, tmp)
+            header = len(lzma.compress(data[:start], preset=9 | lzma.PRESET_EXTREME)) if start else 0
+            out["JPEG XL"] = pixels + header if pixels is not None else None
     print(name, out, flush=True)
     return {"name": name, **{k: v for k, v in out.items() if v is not None}}
 

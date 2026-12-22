@@ -16,8 +16,8 @@ The full engine is more than 0.5% smaller than zip on **32 of 34** datasets, wit
 | zip | 20,234,572 |  |
 | bz2 | 17,815,608 | -12.0% |
 | xz | 17,173,368 | -15.1% |
-| ours, zip back end | 10,888,848 | -46.2% |
-| ours, full | 9,319,666 | -53.9% |
+| ours, zip back end | 10,881,835 | -46.2% |
+| ours, full | 9,307,101 | -54.0% |
 
 ## By dataset
 
@@ -33,10 +33,10 @@ The full engine is more than 0.5% smaller than zip on **32 of 34** datasets, wit
 | sum | executable: SPARC | 38,240 | 12,838 | 12,909 | 9,500 | 12,844 | **8,683** | -32.4% | -8.6% | identity:  (cm) |
 | nci | database: chemistry text | 1,048,576 | 100,953 | 64,824 | 64,580 | 79,501 | **48,079** | -52.4% | -25.6% | identity:  (cm) |
 | osdb | database: MySQL binary | 1,048,576 | 384,663 | 300,815 | 314,072 | 298,088 | **253,213** | -34.2% | -19.4% | identity:  (cm) |
-| kennedy.xls | spreadsheet: Excel | 1,029,744 | 207,029 | 130,280 | 51,868 | 52,968 | **13,699** | -93.4% | -73.6% | identity:  (cm) |
+| kennedy.xls | spreadsheet: Excel | 1,029,744 | 207,029 | 130,280 | 51,868 | 50,089 | **13,699** | -93.4% | -73.6% | identity:  (cm) |
 | jena.csv | table: weather CSV | 1,048,576 | 311,820 | 234,820 | 197,820 | 237,815 | **116,172** | -62.7% | -41.3% | records: records split by b'\n', fields by b'.' (cm+store) |
 | x-ray | image: 12-bit X-ray | 1,048,576 | 711,479 | 487,012 | 536,956 | 450,809 | **427,951** | -39.9% | -20.3% | grid: 16-bit x1, rows of 1900, weights per 65536 px (cm+deflate+store) |
-| mr | image: 16-bit MRI (DICOM) | 1,048,576 | 346,406 | 229,405 | 264,592 | 236,859 | **174,648** | -49.6% | -34.0% | grid: 16-bit x1, rows of 512, weights per 16384 px (cm+store) |
+| mr | image: 16-bit MRI (DICOM) | 1,048,576 | 346,406 | 229,405 | 264,592 | 232,749 | **162,107** | -53.2% | -38.7% | grid: 16-bit x1 +9088, rows of 512, weights per 65536 px (cm+store) |
 | kodim23 | image: RGB photo | 1,048,576 | 688,411 | 563,550 | 560,120 | 462,402 | **285,880** | -58.5% | -49.0% | grid: 8-bit x3, rows of 768, G R-G B-G, weights per 65536 px (cm+store) |
 | kodim01 | image: RGB photo | 1,048,576 | 725,445 | 528,008 | 577,328 | 517,828 | **334,459** | -53.9% | -42.1% | grid: 8-bit x3, rows of 768, YCoCg, weights per 65536 px (cm+deflate+store) |
 | ptt5 | image: 1-bit fax | 513,216 | 52,221 | 49,759 | 39,860 | 52,228 | **28,920** | -44.6% | -27.4% | identity:  (cm) |
@@ -49,8 +49,8 @@ The full engine is more than 0.5% smaller than zip on **32 of 34** datasets, wit
 | oscillator-f64 | floats: smooth formula, f64 | 1,048,576 | 1,000,675 | 1,030,821 | 903,688 | 614,185 | **566,886** | -43.3% | -37.3% | delta: 64-bit x1, order 3 (cm+store) |
 | timestamps | integers: int64 clock | 1,048,576 | 360,583 | 501,135 | 252,060 | 92,192 | **88,736** | -75.4% | -64.8% | delta: 32-bit x2, order 1 (cm+store) |
 | ecoli | DNA: E. coli genome | 1,048,576 | 293,717 | 282,604 | 273,716 | 259,811 | **252,492** | -14.0% | -7.8% | identity:  (cm) |
-| dickens.zip | already compressed | 1,048,576 | 1,048,902 | 1,053,665 | 1,048,688 | 1,048,589 | **1,048,589** | -0.0% | -0.0% | identity:  (store) |
-| random | random: SHA-256 stream | 1,048,576 | 1,048,902 | 1,053,658 | 1,048,688 | 1,048,589 | **1,048,589** | -0.0% | -0.0% | identity:  (store) |
+| dickens.zip | already compressed | 1,048,576 | 1,048,902 | 1,053,665 | 1,048,688 | 1,048,577 | **1,048,577** | -0.0% | -0.0% | identity:  (store) |
+| random | random: SHA-256 stream | 1,048,576 | 1,048,902 | 1,053,658 | 1,048,688 | 1,048,577 | **1,048,577** | -0.0% | -0.0% | identity:  (store) |
 | mt19937 | generator: Mersenne Twister | 1,048,576 | 1,048,902 | 1,053,606 | 1,048,688 | 3,547 | **2,889** | -99.7% | -99.7% | mt19937: state from 624 outputs (cm+store) |
 | lcg32 | generator: LCG | 1,048,576 | 1,048,902 | 1,053,714 | 824,648 | 1,063 | **404** | -100.0% | -100.0% | lcg: a=1664525, c=1013904223 (cm+store) |
 | lfsr64 | generator: shift register | 1,048,576 | 1,048,897 | 1,053,616 | 1,048,688 | 1,061 | **402** | -100.0% | -100.0% | lfsr: recurrence of length 64 (cm+deflate) |
@@ -71,13 +71,13 @@ The size of each family's best model with the full engine, as a change against z
 | samba | **-22.9% identity** | -11.9% bwt | -12.5% delta | +28.9% lpc | +68.8% image |  |
 | mozilla | -4.9% identity | -1.5% dna | -2.9% delta | +4.4% lpc | +4.7% image |  |
 | ooffice | **-30.0% identity** | -17.5% bwt | -1.1% delta | +45.2% lpc | +46.2% grid |  |
-| sum | **-32.4% identity** | -7.3% dna | -1.5% delta | +48.4% lpc | +41.4% image |  |
+| sum | **-32.4% identity** | -7.3% dna | -31.2% delta | -31.1% lpc | -30.3% image |  |
 | nci | **-52.4% identity** | -43.0% bwt | -44.2% delta | -27.6% lpc | -1.9% image |  |
 | osdb | **-34.2% identity** | -31.6% bwt | -17.4% delta | +34.4% lpc | +19.3% image |  |
-| kennedy.xls | **-93.4% identity** | -76.2% bwt | -78.4% delta | -72.1% lpc | -76.3% grid |  |
+| kennedy.xls | **-93.4% identity** | -76.2% bwt | -79.3% delta | -73.9% lpc | -78.3% grid |  |
 | jena.csv | -46.2% identity | -31.6% bwt | -52.6% delta | -31.8% lpc | -29.2% grid |  |
 | x-ray | -37.5% identity | -37.0% bwt | -38.2% delta | -38.0% lpc | **-39.9% grid** |  |
-| mr | -39.5% identity | -39.8% bwt | -39.8% delta | -40.2% lpc | **-49.6% grid** |  |
+| mr | -39.5% identity | -39.8% bwt | -40.1% delta | -41.0% lpc | **-53.2% grid** |  |
 | kodim23 | -40.9% identity | -29.4% bwt | -24.6% delta | -32.1% lpc | **-58.5% grid** |  |
 | kodim01 | -35.8% identity | -32.5% bwt | -42.2% delta | -18.4% lpc | **-53.9% grid** | -36.1% lfsr |
 | ptt5 | **-44.6% identity** | -11.6% bwt | +6.8% xor | +29.5% lpc | -21.2% grid | -44.6% lfsr |
