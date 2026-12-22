@@ -1,0 +1,322 @@
+-- A whole compressor: bytes as bits, the highest first, each coded with a probability that a
+-- table gives, indexed by the byte before and the bits of this byte so far.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌, ◌^◌
+from Rattle.coder.specs use
+    FULL, Model12, dec, dec-step, dec-zero, decode, enc, enc-nil, enc-step, encode, end_hi, end_lo, hi_of, lo_of, mid, out_bytes, round_trip,
+    skip, top, window
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, replicate, set, take
+from std.Option use some
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the model
+
+pub record St : Type 0 where
+  pub t : List ℕ
+  pub c0 : ℕ
+  pub c1 : ℕ
+
+abbrev pub init : St
+init = record { t = replicate 65536 32768; c0 = 1; c1 = 0 }
+
+-- The bits of this byte so far, after a leading 1, and the byte before.
+abbrev pub ctx : St → ℕ
+ctx s = s.c1 * 256 + s.c0
+
+-- A 16-bit counter's top 12 bits.
+abbrev pub predict : St → ℕ
+predict s = min (get_or s.t (ctx s) 0) 65535 / 16
+
+-- A sixteenth of the way to the bit.
+abbrev pub adapt : ℕ → Bool → ℕ
+adapt v b = cond b (v + (65536 - v) / 16) (v - v / 16)
+
+abbrev pub next : St → Bool → St
+next s b =
+    record {
+      t = set s.t (ctx s) (adapt (get_or s.t (ctx s) 0) b);
+      c0 = cond (ltb (s.c0 * 2 + cond b 1 0) 256) (s.c0 * 2 + cond b 1 0) 1;
+      c1 = cond (ltb (s.c0 * 2 + cond b 1 0) 256) s.c1 (s.c0 * 2 + cond b 1 0 - 256)
+    }
+
+-- The state after the bits `h`, from `s`.
+pub run : St → List Bool → St
+run s [] = s
+run s (b ∷ h) = run (next s b) h
+
+-- The state after one more bit, as the code keeps it.
+pub run-snoc : (s : St) (h : List Bool) (b : Bool) → run s (h ++ b ∷ []) ≡ next (run s h) b
+unfolding run
+run-snoc s [] b = refl
+run-snoc s (c ∷ h) b = run-snoc (next s c) h b
+
+abbrev pub model : List Bool → ℕ
+model h = predict (run init h)
+
+pub model12 : Model12 model
+model12 h = omega
+
+-- ---- bytes as bits
+
+-- Bit k of c, for k a power of two.
+abbrev pub bit : ℕ → ℕ → Bool
+bit c k = eqb (c / k % 2) 1
+
+abbrev pub bits_of_byte : ℕ → List Bool
+bits_of_byte c =
+    bit c 128 ∷ bit c 64 ∷ bit c 32 ∷ bit c 16 ∷ bit c 8 ∷ bit c 4 ∷ bit c 2 ∷ bit c 1 ∷ []
+
+pub bits_of : List ℕ → List Bool
+bits_of [] = []
+bits_of (c ∷ cs) = bits_of_byte c ++ bits_of cs
+
+-- The number that bits make, the highest first, after `acc`.
+pub value : ℕ → List Bool → ℕ
+value acc [] = acc
+value acc (b ∷ bs) = value (acc * 2 + cond b 1 0) bs
+
+pub byte_of : List Bool → ℕ
+byte_of bs = value 0 bs
+
+-- n bytes from their bits.
+pub pack : ℕ → List Bool → List ℕ
+pack zero bs = []
+pack (suc n) bs = byte_of (take 8 bs) ∷ pack n (drop 8 bs)
+
+pub one-bit : (x : ℕ) → x < 2 → cond (eqb x 1) 1 0 ≡ x
+one-bit zero h = refl
+one-bit (suc zero) h = refl
+one-bit (suc (suc x)) h = absurd omega
+
+pub byte-round : (c : ℕ) → c < 256 → byte_of (bits_of_byte c) ≡ c
+unfolding byte_of value
+byte-round c h =
+    omega (one-bit (c / 128 % 2) omega, one-bit (c / 64 % 2) omega, one-bit (c / 32 % 2) omega,
+           one-bit (c / 16 % 2) omega, one-bit (c / 8 % 2) omega, one-bit (c / 4 % 2) omega,
+           one-bit (c / 2 % 2) omega, one-bit (c / 1 % 2) omega)
+
+unfoldable pub Bytes : List ℕ → Type 0
+Bytes [] = Unit {0}
+Bytes (x ∷ xs) = (x < 256) × Bytes xs
+
+pub pack-bits : (cs : List ℕ) → Bytes cs → pack (length cs) (bits_of cs) ≡ cs
+unfolding pack bits_of Bytes
+pack-bits [] u = refl
+pack-bits (c ∷ cs) h = rw (byte-round c h.0, pack-bits cs h.1) refl
+
+pub length-bits : (cs : List ℕ) → length (bits_of cs) ≡ length cs * 8
+unfolding bits_of
+length-bits [] = refl
+length-bits (c ∷ cs) = omega (length-bits cs)
+
+-- ---- the compressor
+
+abbrev pub compress : List ℕ → List ℕ
+compress input = encode model (bits_of input)
+
+abbrev pub decompress : ℕ → List ℕ → List ℕ
+decompress n s = pack n (decode model (n * 8) s)
+
+pub round_trip_bytes : (input : List ℕ) → Bytes input → decompress (length input) (compress input) ≡ input
+round_trip_bytes input h = rw (← length-bits input, round_trip model model12 (bits_of input)) (pack-bits input h)
+
+-- ---- the same, from the model's state, as the code keeps it
+
+-- The bits of c below 2^k, the highest first.
+pub bits_from : ℕ → ℕ → List Bool
+bits_from c zero = []
+bits_from c (suc k) = eqb (c / 2 ^ k % 2) 1 ∷ bits_from c k
+
+pub bits_of_byte-from : (c : ℕ) → bits_of_byte c ≡ bits_from c 8
+unfolding bits_from
+bits_of_byte-from c = refl
+
+-- What the encoder writes from the state s and the range [x1, x2], for the bits bs.
+pub enc_st : St → List Bool → ℕ → ℕ → List ℕ
+enc_st s [] x1 x2 = suc (top x1) ∷ []
+enc_st s (b ∷ bs) x1 x2 =
+    out_bytes 4 (lo_of x1 x2 (predict s) b) (hi_of x1 x2 (predict s) b)
+      ++ enc_st (next s b) bs (end_lo 4 (lo_of x1 x2 (predict s) b) (hi_of x1 x2 (predict s) b))
+                              (end_hi 4 (lo_of x1 x2 (predict s) b) (hi_of x1 x2 (predict s) b))
+
+pub enc-st : (hist bs : List Bool) (x1 x2 : ℕ) → enc model hist bs x1 x2 ≡ enc_st (run init hist) bs x1 x2
+unfolding enc_st
+enc-st hist [] x1 x2 = enc-nil model hist x1 x2
+enc-st hist (b ∷ bs) x1 x2 =
+    enc-step model hist b bs x1 x2
+      ∙ ap (λ t. out_bytes 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b) ++ t)
+          (enc-st (hist ++ b ∷ []) bs (end_lo 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b))
+                                       (end_hi 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b))
+             ∙ ap (λ st. enc_st st bs (end_lo 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b))
+                                       (end_hi 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b)))
+                  (run-snoc init hist b))
+
+-- What the decoder gives from the state s, the range [x1, x2] and the stream at the window.
+pub dec_st : St → ℕ → ℕ → ℕ → List ℕ → List Bool
+dec_st s zero x1 x2 t = []
+dec_st s (suc n) x1 x2 t =
+    leb (window t) (mid x1 x2 (predict s))
+      ∷ dec_st (next s (leb (window t) (mid x1 x2 (predict s)))) n
+          (end_lo 4 (lo_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s))))
+                    (hi_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s)))))
+          (end_hi 4 (lo_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s))))
+                    (hi_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s)))))
+          (skip 4 (lo_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s))))
+                  (hi_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s)))) t)
+
+pub dec-st : (hist : List Bool) (n x1 x2 : ℕ) (t : List ℕ) → dec model hist n x1 x2 t ≡ dec_st (run init hist) n x1 x2 t
+unfolding dec_st
+dec-st hist zero x1 x2 t = dec-zero model hist x1 x2 t
+dec-st hist (suc n) x1 x2 t =
+    dec-step model hist n x1 x2 t
+      ∙ ap (λ r. (leb (window t) (mid x1 x2 (model hist))) ∷ r)
+          (dec-st (hist ++ (leb (window t) (mid x1 x2 (model hist))) ∷ []) n
+             (end_lo 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
+             (end_hi 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
+             (skip 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) t)
+           ∙ ap (λ st. dec_st st n
+                   (end_lo 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
+                   (end_hi 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
+                   (skip 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) t))
+                (run-snoc init hist (leb (window t) (mid x1 x2 (model hist)))))
+
+-- ---- the steps of the code's loops, each from the facts that the code gives
+
+pub bits_of-cons : (c : ℕ) (cs : List ℕ) → bits_of (c ∷ cs) ≡ bits_from c 8 ++ bits_of cs
+unfolding bits_of
+bits_of-cons c cs = ap (λ l. l ++ bits_of cs) (bits_of_byte-from c)
+
+pub bits_from-next : (c k j : ℕ) → k ≡ suc j → bits_from c k ≡ eqb (c / 2 ^ j % 2) 1 ∷ bits_from c j
+unfolding bits_from
+bits_from-next c zero j e = absurd omega
+bits_from-next c (suc k) j e = let kj : k ≡ j = omega in rw kj refl
+
+-- The compressor starts from the initial state and range, with nothing written.
+pub enc-start : (input out cs : List ℕ) (s : St) (x1 x2 : ℕ) →
+    out ≡ [] → s ≡ init → x1 ≡ 0 → x2 ≡ FULL → cs ≡ input →
+    out ++ enc_st s (bits_of cs) x1 x2 ≡ compress input
+unfolding run
+enc-start input out cs s x1 x2 eo es e1 e2 ec = rw (eo, es, e1, e2, ec) (sym (enc-st [] (bits_of input) 0 FULL))
+
+-- A byte c starts: its eight bits come first.
+pub enc-byte-start : (out cs rest goal : List ℕ) (s : St) (c x1 x2 : ℕ) → cs ≡ c ∷ rest →
+    out ++ enc_st s (bits_of cs) x1 x2 ≡ goal → out ++ enc_st s (bits_from c 8 ++ bits_of rest) x1 x2 ≡ goal
+enc-byte-start out cs rest goal s c x1 x2 e inv =
+    ap (λ l. out ++ enc_st s l x1 x2) (sym (bits_of-cons c rest))
+      ∙ subst (λ q. out ++ enc_st s (bits_of q) x1 x2 ≡ goal) e inv
+
+-- One bit: the encoder writes what the state and the range give, and the model learns the bit.
+pub enc-bit-step : (out out' goal : List ℕ) (rest : List Bool) (s s' : St) (c k j x1 x2 p y1 y2 : ℕ) (b : Bool) →
+    k ≡ suc j → b ≡ eqb (c / 2 ^ j % 2) 1 → p ≡ predict s → s' ≡ next s b →
+    out' ≡ out ++ out_bytes 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) →
+    y1 ≡ end_lo 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) → y2 ≡ end_hi 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) →
+    out ++ enc_st s (bits_from c k ++ rest) x1 x2 ≡ goal →
+    out' ++ enc_st s' (bits_from c j ++ rest) y1 y2 ≡ goal
+unfolding enc_st
+enc-bit-step out out' goal rest s s' c k j x1 x2 p y1 y2 b ek eb ep es eo e1 e2 inv =
+    let inv' : out ++ enc_st s (b ∷ (bits_from c j ++ rest)) x1 x2 ≡ goal =
+        rw eb (ap (λ l. out ++ enc_st s (l ++ rest) x1 x2) (sym (bits_from-next c k j ek)) ∙ inv) in
+    rw (es, eo, e1, e2, ep, append_assoc) inv'
+
+-- A byte ends when its bits are all written.
+pub enc-byte-done : (out rest goal : List ℕ) (s : St) (c k x1 x2 : ℕ) → k ≡ 0 →
+    out ++ enc_st s (bits_from c k ++ bits_of rest) x1 x2 ≡ goal → out ++ enc_st s (bits_of rest) x1 x2 ≡ goal
+unfolding bits_from
+enc-byte-done out rest goal s c k x1 x2 e inv = subst (λ q. out ++ enc_st s (bits_from c q ++ bits_of rest) x1 x2 ≡ goal) e inv
+
+-- The stream: what is written, then the byte that ends it.
+pub enc-end : (out cs goal r : List ℕ) (s : St) (x1 x2 : ℕ) → cs ≡ [] →
+    out ++ enc_st s (bits_of cs) x1 x2 ≡ goal → r ≡ out ++ (top x1 + 1) ∷ [] → r ≡ goal
+unfolding enc_st bits_of
+enc-end out cs goal r s x1 x2 ec inv er =
+    let e : top x1 + 1 ≡ suc (top x1) = omega in
+    er ∙ ap (λ v. out ++ v ∷ []) e ∙ subst (λ q. out ++ enc_st s (bits_of q) x1 x2 ≡ goal) ec inv
+
+-- The bytes from a byte that is partly read: c holds its first k bits, and j bytes follow it.
+pub pack_from : ℕ → ℕ → ℕ → List Bool → List ℕ
+pack_from c k j bs = value c (take (8 - k) bs) ∷ pack j (drop (8 - k) bs)
+
+pub pack-start : (N j : ℕ) (bs : List Bool) → N ≡ suc j → pack N bs ≡ pack_from 0 0 j bs
+unfolding pack pack_from byte_of
+pack-start zero j bs e = absurd omega
+pack-start (suc N) j bs e = let nj : N ≡ j = omega in rw nj refl
+
+pub pack_from-step : (c k k' j : ℕ) (b : Bool) (bs : List Bool) → k' ≡ k + 1 → k < 8 →
+    pack_from c k j (b ∷ bs) ≡ pack_from (c * 2 + cond b 1 0) k' j bs
+unfolding pack_from value
+pack_from-step c k k' j b bs ek lt = let e : 8 - k ≡ suc (8 - k') = omega in rw e refl
+
+-- The bit that the decoder reads from the state s, the range [x1, x2] and the stream t.
+abbrev pub dbit : St → ℕ → ℕ → List ℕ → Bool
+dbit s x1 x2 t = leb (window t) (mid x1 x2 (predict s))
+
+pub dec_st-next : (s : St) (F F' x1 x2 : ℕ) (t : List ℕ) → F ≡ suc F' →
+    dec_st s F x1 x2 t
+      ≡ dbit s x1 x2 t
+          ∷ dec_st (next s (dbit s x1 x2 t)) F'
+              (end_lo 4 (lo_of x1 x2 (predict s) (dbit s x1 x2 t)) (hi_of x1 x2 (predict s) (dbit s x1 x2 t)))
+              (end_hi 4 (lo_of x1 x2 (predict s) (dbit s x1 x2 t)) (hi_of x1 x2 (predict s) (dbit s x1 x2 t)))
+              (skip 4 (lo_of x1 x2 (predict s) (dbit s x1 x2 t)) (hi_of x1 x2 (predict s) (dbit s x1 x2 t)) t)
+unfolding dec_st
+dec_st-next s zero F' x1 x2 t e = absurd omega
+dec_st-next s (suc F) F' x1 x2 t e = let ff : F ≡ F' = omega in rw ff refl
+
+-- The decompressor starts from the initial state and range, at the start of the stream.
+pub dec-start : (stream out t : List ℕ) (s : St) (n N F x1 x2 : ℕ) →
+    out ≡ [] → N ≡ n → F ≡ n * 8 → s ≡ init → x1 ≡ 0 → x2 ≡ FULL → t ≡ stream →
+    out ++ pack N (dec_st s F x1 x2 t) ≡ decompress n stream
+unfolding run
+dec-start stream out t s n N F x1 x2 eo eN eF es e1 e2 et =
+    rw (eo, eN, eF, es, e1, e2, et) (sym (ap (pack n) (dec-st [] (n * 8) 0 FULL stream)))
+
+-- A byte starts: none of its bits are read.
+pub dec-byte-start : (out t goal : List ℕ) (s : St) (N j F F' x1 x2 : ℕ) → N ≡ suc j → F' ≡ F →
+    out ++ pack N (dec_st s F x1 x2 t) ≡ goal → out ++ pack_from 0 0 j (dec_st s F' x1 x2 t) ≡ goal
+dec-byte-start out t goal s N j F F' x1 x2 e f inv =
+    rw f (ap (λ l. out ++ l) (sym (pack-start N j (dec_st s F x1 x2 t) e)) ∙ inv)
+
+-- One bit: the decoder reads what the encoder wrote, and the model learns it.
+pub dec-bit-step : (out t t' goal : List ℕ) (s s' : St) (c c' k k' j F F' x1 x2 p y1 y2 : ℕ) (b : Bool) →
+    k < 8 → k' ≡ k + 1 → F ≡ suc F' → c' ≡ c * 2 + cond b 1 0 →
+    p ≡ predict s → b ≡ leb (window t) (mid x1 x2 p) → s' ≡ next s b →
+    y1 ≡ end_lo 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) → y2 ≡ end_hi 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) →
+    t' ≡ skip 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) t →
+    out ++ pack_from c k j (dec_st s F x1 x2 t) ≡ goal →
+    out ++ pack_from c' k' j (dec_st s' F' y1 y2 t') ≡ goal
+dec-bit-step out t t' goal s s' c c' k k' j F F' x1 x2 p y1 y2 b lt ek eF ec ep eb es e1 e2 et inv =
+    rw (es, e1, e2, et, ec, ek, eb, ep)
+      (ap (λ l. out ++ l)
+          (sym (pack_from-step c k (k + 1) j (dbit s x1 x2 t)
+                  (dec_st (next s (dbit s x1 x2 t)) F'
+                    (end_lo 4 (lo_of x1 x2 (predict s) (dbit s x1 x2 t)) (hi_of x1 x2 (predict s) (dbit s x1 x2 t)))
+                    (end_hi 4 (lo_of x1 x2 (predict s) (dbit s x1 x2 t)) (hi_of x1 x2 (predict s) (dbit s x1 x2 t)))
+                    (skip 4 (lo_of x1 x2 (predict s) (dbit s x1 x2 t)) (hi_of x1 x2 (predict s) (dbit s x1 x2 t)) t))
+                  refl lt))
+        ∙ ap (λ l. out ++ pack_from c k j l) (sym (dec_st-next s F F' x1 x2 t eF))
+        ∙ inv)
+
+-- A byte ends when its eight bits are read, and goes out.
+pub dec-byte-done : (out out' t goal : List ℕ) (s : St) (c k j N F F' x1 x2 : ℕ) →
+    k ≡ 8 → out' ≡ out ++ c ∷ [] → N ≡ j → F' ≡ F →
+    out ++ pack_from c k j (dec_st s F x1 x2 t) ≡ goal → out' ++ pack N (dec_st s F' x1 x2 t) ≡ goal
+unfolding pack_from value
+dec-byte-done out out' t goal s c k j N F F' x1 x2 ek eo eN eF inv =
+    rw (eo, eN, eF, append_assoc) (subst (λ q. out ++ pack_from c q j (dec_st s F x1 x2 t) ≡ goal) ek inv)
+
+-- The last byte is out.
+pub dec-end : (out t goal : List ℕ) (s : St) (N F x1 x2 : ℕ) → N ≡ 0 →
+    out ++ pack N (dec_st s F x1 x2 t) ≡ goal → out ≡ goal
+unfolding pack
+dec-end out t goal s N F x1 x2 e inv =
+    sym (append-nil out) ∙ subst (λ q. out ++ pack q (dec_st s F x1 x2 t) ≡ goal) e inv
+
+-- ---- the round trip, for a slice of bytes as the code sees it
+
+-- Every item of the list is a byte.
+pub bytes-of-items : (cs : List ℕ) → ((i x : ℕ) → get_elem? cs i ≡ some x → x < 256) → Bytes cs
+unfolding Bytes
+bytes-of-items [] h = tt
+bytes-of-items (c ∷ cs) h = (h 0 c refl, bytes-of-items cs (λ i x e. h (suc i) x e))

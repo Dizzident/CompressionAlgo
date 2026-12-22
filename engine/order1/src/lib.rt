@@ -1,0 +1,105 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A whole compressor: each byte as eight bits, the highest first, each coded with the probability
+//! that a 16-bit counter gives. The counter is chosen by the byte before and the bits of this byte so
+//! far. `specs/Lib.antt` proves `round_trip_bytes` for the functions that the contracts name.
+
+use coder::{Decoder, Encoder};
+use core::marker::Model;
+
+/// The model's state. Its twin is `specs.St`.
+#[derive(Drop)]
+pub struct Order1 {
+    t: Vec<u16>,
+    c0: u32,
+    c1: u32,
+    ghost sized: { length t ≡ 65536 },
+    ghost partial: { (1 ≤ c0) × (c0 < 256) × (c1 < 256) },
+}
+
+impl Model for Order1 {
+    ghost Value = { specs.St };
+    ghost Order1 = { λ t c0 c1. record { t = t; c0 = c0; c1 = c1 } };
+    ghost any = { specs.init };
+}
+
+impl Order1 {
+    pub fn new() -> Order1
+        ensures { result ≡ specs.init }
+    {
+        Order1 { t: vec![32768; 65536], c0: 1, c1: 0 }
+    }
+
+    /// The probability in 4096ths that the next bit is 1.
+    pub fn p(&self) -> u32
+        ensures { result ≡ specs.predict self.now }
+        ensures coded { result < 4096 }
+    {
+        (self.t[(self.c1 * 256 + self.c0) as usize] >> 4) as u32
+    }
+
+    pub fn update(&mut self, bit: bool)
+        ensures { self.new ≡ specs.next self.old bit }
+    {
+        let i = (self.c1 * 256 + self.c0) as usize;
+        let v = self.t[i] as u32;
+        self.t[i] = if bit { v + ((65536 - v) >> 4) } else { v - (v >> 4) } as u16;
+        let c0 = if bit { self.c0 * 2 + 1 } else { self.c0 * 2 };
+        if c0 < 256 {
+            self.c0 = c0;
+        } else {
+            self.c1 = c0 - 256;
+            self.c0 = 1;
+        }
+    }
+}
+
+/// The stream for `input`, without its length.
+pub fn compress(input: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.compress input.now }
+{
+    let mut m = Order1::new();
+    let mut e = Encoder::new();
+    for &c in input {
+        let mut k: u32 = 8;
+        'bits: while k > 0 {
+            k -= 1;
+            let bit = (c >> k) & 1 == 1;
+            e.code(bit, m.p());
+            m.update(bit);
+        }
+    }
+    e.finish()
+}
+
+/// The first n bytes that `stream` holds.
+pub fn decompress(stream: &[u8], n: usize) -> Vec<u8>
+    ensures { result ≡ specs.decompress n stream.now }
+{
+    let mut m = Order1::new();
+    let mut d = Decoder::new(stream);
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    'bytes: while i < n {
+        let mut c: u32 = 0;
+        let mut k: u32 = 0;
+        'bits: while k < 8 {
+            let bit = d.code(m.p(), stream);
+            m.update(bit);
+            c = if bit { c * 2 + 1 } else { c * 2 };
+            k += 1;
+        }
+        out.push(c as u8);
+        i += 1;
+    }
+    out
+}
+
+/// Compresses `input` and decompresses the stream: the result is `input` again.
+pub fn round_trip(input: &[u8]) -> Vec<u8>
+    ensures { result ≡ input.now }
+{
+    let stream = compress(input);
+    decompress(&stream, input.len())
+}

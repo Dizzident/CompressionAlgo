@@ -1,0 +1,491 @@
+-- A binary arithmetic coder with 32-bit ranges and no carries, as in lpaq, and its round trip.
+--
+-- A model gives the probability that the next bit is 1, in 4096ths, from the bits before it. The
+-- encoder narrows [x1, x2] to the part of the bit that comes, and writes the top byte while the
+-- two ends share it. The decoder reads the same bytes into a window, and keeps the same range.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop, drop_of_length-le, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- the coder
+
+-- The top byte of a 32-bit word.
+abbrev pub top : ℕ → ℕ
+top x = x / 16777216
+
+-- The point that splits [x1, x2] in the proportion p / 4096: bit 1 takes [x1, mid].
+abbrev pub mid : ℕ → ℕ → ℕ → ℕ
+mid x1 x2 p = x1 + (x2 - x1) * p / 4096
+
+-- The lower end after the top byte leaves, and the upper end.
+abbrev pub low_in : ℕ → ℕ
+low_in x = x % 16777216 * 256
+
+abbrev pub high_in : ℕ → ℕ
+high_in x = x % 16777216 * 256 + 255
+
+-- What the encoder writes from the narrowed range [y1, y2] on: the top byte, at most four times,
+-- while the two ends share it, then what `k` writes from the range that is left.
+pub emit : ℕ → ℕ → ℕ → (ℕ → ℕ → List ℕ) → List ℕ
+emit zero y1 y2 k = k y1 y2
+emit (suc f) y1 y2 k = cond (eqb (top y1) (top y2)) (top y2 ∷ emit f (low_in y1) (high_in y2) k) (k y1 y2)
+
+-- Everything that the encoder writes from the range [x1, x2] on, after the bits `hist`. The last
+-- byte is the least that lies in the range, followed by zeros.
+pub enc : (List Bool → ℕ) → List Bool → List Bool → ℕ → ℕ → List ℕ
+enc m hist [] x1 x2 = suc (top x1) ∷ []
+enc m hist (b ∷ bs) x1 x2 =
+    cond b
+      (emit 4 x1 (mid x1 x2 (m hist)) (λ z1 z2. enc m (hist ++ b ∷ []) bs z1 z2))
+      (emit 4 (suc (mid x1 x2 (m hist))) x2 (λ z1 z2. enc m (hist ++ b ∷ []) bs z1 z2))
+
+-- The first four bytes of a stream as a number, with zeros after its end.
+pub byte0 : List ℕ → ℕ
+byte0 [] = 0
+byte0 (c ∷ s) = c % 256
+
+pub rest : List ℕ → List ℕ
+rest [] = []
+rest (c ∷ s) = s
+
+pub window : List ℕ → ℕ
+window s =
+    byte0 s * 16777216 + byte0 (rest s) * 65536 + byte0 (rest (rest s)) * 256
+      + byte0 (rest (rest (rest s)))
+
+-- The decoder shifts as the encoder does, and moves on by a byte each time.
+pub take_in {ℓ} : {A : Type ℓ} → ℕ → ℕ → ℕ → List ℕ → (ℕ → ℕ → List ℕ → A) → A
+take_in zero y1 y2 s k = k y1 y2 s
+take_in (suc f) y1 y2 s k =
+    cond (eqb (top y1) (top y2)) (take_in f (low_in y1) (high_in y2) (rest s) k) (k y1 y2 s)
+
+-- The next n bits from the range [x1, x2], with the stream `s` at the window.
+pub dec : (List Bool → ℕ) → List Bool → ℕ → ℕ → ℕ → List ℕ → List Bool
+dec m hist zero x1 x2 s = []
+dec m hist (suc n) x1 x2 s =
+    cond (leb (window s) (mid x1 x2 (m hist)))
+      (true ∷ take_in 4 x1 (mid x1 x2 (m hist)) s (λ z1 z2 t. dec m (hist ++ true ∷ []) n z1 z2 t))
+      (false ∷ take_in 4 (suc (mid x1 x2 (m hist))) x2 s (λ z1 z2 t. dec m (hist ++ false ∷ []) n z1 z2 t))
+
+abbrev pub FULL : ℕ
+FULL = 4294967295
+
+abbrev pub encode : (List Bool → ℕ) → List Bool → List ℕ
+encode m bs = enc m [] bs 0 FULL
+
+abbrev pub decode : (List Bool → ℕ) → ℕ → List ℕ → List Bool
+decode m n s = dec m [] n 0 FULL s
+
+-- A model's probabilities have 12 bits.
+abbrev pub Model12 : (List Bool → ℕ) → Type 0
+Model12 m = (h : List Bool) → m h < 4096
+
+-- The ranges between bits: the two ends differ in their top byte.
+abbrev pub Range : ℕ → ℕ → Type 0
+Range x1 x2 = (top x1 < top x2) × (x2 < 4294967296)
+
+probe : window (1 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ []) ≡ 16909060
+unfolding window byte0 rest
+probe = refl
+
+half : List Bool → ℕ
+half h = 1000
+
+probe2 : decode half 6 (encode half (true ∷ false ∷ false ∷ true ∷ true ∷ false ∷ [])) ≡ true ∷ false ∷ false ∷ true ∷ true ∷ false ∷ []
+unfolding enc dec emit take_in window byte0 rest half
+probe2 = refl
+
+-- ---- the round trip
+
+pub byte0-lt : (s : List ℕ) → byte0 s < 256
+unfolding byte0
+byte0-lt [] = omega
+byte0-lt (c ∷ s) = omega
+
+pub window-cons : (c : ℕ) (s : List ℕ) → window (c ∷ s) ≡ c % 256 * 16777216 + window s / 256
+unfolding window byte0 rest
+window-cons c s = omega (byte0-lt s, byte0-lt (rest s), byte0-lt (rest (rest s)), byte0-lt (rest (rest (rest s))))
+
+pub mid-bounds : (x1 x2 p : ℕ) → x1 < x2 → p < 4096 → (x1 ≤ mid x1 x2 p) × (mid x1 x2 p < x2)
+mid-bounds x1 x2 p lt pl = grind
+
+-- How far apart the ends are at least, with f shifts left: each shift makes the gap 256 times
+-- wider and 255 more, so after four the range is all 32 bits, whose top bytes differ.
+pub bound : ℕ → ℕ
+bound zero = 4294967295
+bound (suc zero) = 16777215
+bound (suc (suc zero)) = 65535
+bound (suc (suc (suc zero))) = 255
+bound (suc (suc (suc (suc f)))) = 0
+
+pub bound-step : (f : ℕ) → bound f ≤ bound (suc f) * 256 + 255
+unfolding bound
+bound-step zero = omega
+bound-step (suc zero) = omega
+bound-step (suc (suc zero)) = omega
+bound-step (suc (suc (suc zero))) = omega
+bound-step (suc (suc (suc (suc f)))) = omega
+
+pub bound-four : bound 4 ≡ 0
+unfolding bound
+bound-four = refl
+
+pub bound-zero : bound 0 ≡ 4294967295
+unfolding bound
+bound-zero = refl
+
+-- What `k` writes from any range has its window in that range.
+abbrev pub Fits : (ℕ → ℕ → List ℕ) → Type 0
+Fits k = (z1 z2 : ℕ) → Range z1 z2 → (z1 ≤ window (k z1 z2)) × (window (k z1 z2) ≤ z2)
+
+-- A shift keeps the order of the ends, and widens their gap.
+pub shift-keeps : (y1 y2 : ℕ) → y1 ≤ y2 → top y1 ≡ top y2 →
+    (low_in y1 ≤ high_in y2) × (high_in y2 < 4294967296) × ((y2 - y1) * 256 + 255 ≤ high_in y2 - low_in y1)
+shift-keeps y1 y2 le eq = omega
+
+pub emit-fits : (f y1 y2 : ℕ) (k : ℕ → ℕ → List ℕ) → Fits k → y1 ≤ y2 → y2 < 4294967296 → bound f ≤ y2 - y1 →
+    (y1 ≤ window (emit f y1 y2 k)) × (window (emit f y1 y2 k) ≤ y2)
+unfolding emit
+emit-fits zero y1 y2 k fits le lt bd = fits y1 y2 (omega (bound-zero))
+emit-fits (suc f) y1 y2 k fits le lt bd = go (eqb (top y1) (top y2)) refl (emit-fits f (low_in y1) (high_in y2) k fits)
+  where
+    go : (e : Bool) → eqb (top y1) (top y2) ≡ e →
+        (low_in y1 ≤ high_in y2 → high_in y2 < 4294967296 → bound f ≤ high_in y2 - low_in y1 →
+          (low_in y1 ≤ window (emit f (low_in y1) (high_in y2) k))
+            × (window (emit f (low_in y1) (high_in y2) k) ≤ high_in y2)) →
+        (y1 ≤ window (cond e (top y2 ∷ emit f (low_in y1) (high_in y2) k) (k y1 y2)))
+          × (window (cond e (top y2 ∷ emit f (low_in y1) (high_in y2) k) (k y1 y2)) ≤ y2)
+    go true h ih =
+        let eq : top y1 ≡ top y2 = (eqb-eq-true_iff (top y1) (top y2)).0 h in
+        let sk = shift-keeps y1 y2 le eq in
+        let i = ih sk.0 sk.1 (omega (bound-step f, sk.2, bd)) in
+        omega (window-cons (top y2) (emit f (low_in y1) (high_in y2) k), i.0, i.1, eq)
+    go false h ih =
+        let ne : top y1 ≢ top y2 = (eqb-eq-false_iff (top y1) (top y2)).0 h in
+        fits y1 y2 (omega ne)
+
+pub window-nil : window [] ≡ 0
+unfolding window byte0 rest
+window-nil = refl
+
+-- Whatever the encoder writes from a range has its window in that range.
+pub enc-fits : (m : List Bool → ℕ) → Model12 m → (bs hist : List Bool) (z1 z2 : ℕ) → Range z1 z2 →
+    (z1 ≤ window (enc m hist bs z1 z2)) × (window (enc m hist bs z1 z2) ≤ z2)
+unfolding enc
+enc-fits m mm [] hist z1 z2 r = omega (window-cons (suc (top z1)) [], window-nil)
+enc-fits m mm (true ∷ bs) hist z1 z2 r =
+    let mb = mid-bounds z1 z2 (m hist) (omega r) (mm hist) in
+    let w = emit-fits 4 z1 (mid z1 z2 (m hist)) (λ y1 y2. enc m (hist ++ true ∷ []) bs y1 y2)
+              (enc-fits m mm bs (hist ++ true ∷ [])) mb.0 (omega (r, mb)) (omega bound-four) in
+    omega (w, mb)
+enc-fits m mm (false ∷ bs) hist z1 z2 r =
+    let mb = mid-bounds z1 z2 (m hist) (omega r) (mm hist) in
+    let w = emit-fits 4 (suc (mid z1 z2 (m hist))) z2 (λ y1 y2. enc m (hist ++ false ∷ []) bs y1 y2)
+              (enc-fits m mm bs (hist ++ false ∷ [])) (omega mb) (omega r) (omega bound-four) in
+    omega (w, mb)
+
+-- The decoder shifts out what the encoder wrote, and then goes on from the same range.
+pub take-emit : (f y1 y2 : ℕ) (k : ℕ → ℕ → List ℕ) (g : ℕ → ℕ → List ℕ → List Bool) (c : List Bool) →
+    ((z1 z2 : ℕ) → Range z1 z2 → g z1 z2 (k z1 z2) ≡ c) → y1 ≤ y2 → y2 < 4294967296 → bound f ≤ y2 - y1 →
+    take_in f y1 y2 (emit f y1 y2 k) g ≡ c
+unfolding emit take_in rest
+take-emit zero y1 y2 k g c h le lt bd = h y1 y2 (omega (bound-zero))
+take-emit (suc f) y1 y2 k g c h le lt bd =
+    go (eqb (top y1) (top y2)) refl (take-emit f (low_in y1) (high_in y2) k g c h)
+  where
+    go : (e : Bool) → eqb (top y1) (top y2) ≡ e →
+        (low_in y1 ≤ high_in y2 → high_in y2 < 4294967296 → bound f ≤ high_in y2 - low_in y1 →
+          take_in f (low_in y1) (high_in y2) (emit f (low_in y1) (high_in y2) k) g ≡ c) →
+        cond e
+          (take_in f (low_in y1) (high_in y2) (rest (cond e (top y2 ∷ emit f (low_in y1) (high_in y2) k) (k y1 y2))) g)
+          (g y1 y2 (cond e (top y2 ∷ emit f (low_in y1) (high_in y2) k) (k y1 y2)))
+          ≡ c
+    go true h' ih =
+        let eq : top y1 ≡ top y2 = (eqb-eq-true_iff (top y1) (top y2)).0 h' in
+        let sk = shift-keeps y1 y2 le eq in
+        ih sk.0 sk.1 (omega (bound-step f, sk.2, bd))
+    go false h' ih =
+        let ne : top y1 ≢ top y2 = (eqb-eq-false_iff (top y1) (top y2)).0 h' in
+        h y1 y2 (omega ne)
+
+-- The round trip from any range between bits.
+pub round : (m : List Bool → ℕ) → Model12 m → (bs hist : List Bool) (x1 x2 : ℕ) → Range x1 x2 →
+    dec m hist (length bs) x1 x2 (enc m hist bs x1 x2) ≡ bs
+unfolding dec enc
+round m mm [] hist x1 x2 r = refl
+round m mm (true ∷ bs) hist x1 x2 r =
+    let mb = mid-bounds x1 x2 (m hist) (omega r) (mm hist) in
+    let w = emit-fits 4 x1 (mid x1 x2 (m hist)) (λ z1 z2. enc m (hist ++ true ∷ []) bs z1 z2)
+              (enc-fits m mm bs (hist ++ true ∷ [])) mb.0 (omega (r, mb)) (omega bound-four) in
+    let lb : leb (window (emit 4 x1 (mid x1 x2 (m hist)) (λ z1 z2. enc m (hist ++ true ∷ []) bs z1 z2)))
+                 (mid x1 x2 (m hist)) ≡ true =
+          (leb-eq-true_iff _ _).1 w.1 in
+    let te = take-emit 4 x1 (mid x1 x2 (m hist)) (λ z1 z2. enc m (hist ++ true ∷ []) bs z1 z2)
+               (λ z1 z2 t. dec m (hist ++ true ∷ []) (length bs) z1 z2 t) bs
+               (λ z1 z2 rz. round m mm bs (hist ++ true ∷ []) z1 z2 rz) mb.0 (omega (r, mb)) (omega bound-four) in
+    rw lb (ap (λ t. true ∷ t) te)
+round m mm (false ∷ bs) hist x1 x2 r =
+    let mb = mid-bounds x1 x2 (m hist) (omega r) (mm hist) in
+    let w = emit-fits 4 (suc (mid x1 x2 (m hist))) x2 (λ z1 z2. enc m (hist ++ false ∷ []) bs z1 z2)
+              (enc-fits m mm bs (hist ++ false ∷ [])) (omega mb) (omega r) (omega bound-four) in
+    let lb : leb (window (emit 4 (suc (mid x1 x2 (m hist))) x2 (λ z1 z2. enc m (hist ++ false ∷ []) bs z1 z2)))
+                 (mid x1 x2 (m hist)) ≡ false =
+          (leb-eq-false_iff _ _).1 w.0 in
+    let te = take-emit 4 (suc (mid x1 x2 (m hist))) x2 (λ z1 z2. enc m (hist ++ false ∷ []) bs z1 z2)
+               (λ z1 z2 t. dec m (hist ++ false ∷ []) (length bs) z1 z2 t) bs
+               (λ z1 z2 rz. round m mm bs (hist ++ false ∷ []) z1 z2 rz) (omega mb) (omega r) (omega bound-four) in
+    rw lb (ap (λ t. false ∷ t) te)
+
+-- The round trip: decoding as many bits as were encoded gives them back.
+pub round_trip : (m : List Bool → ℕ) → Model12 m → (bs : List Bool) → decode m (length bs) (encode m bs) ≡ bs
+round_trip m mm bs = round m mm bs [] 0 FULL omega
+
+-- ---- one bit at a time, as the code goes
+
+-- The bytes that leave after a bit narrows the range to [y1, y2], and the range that is left.
+pub out_bytes : ℕ → ℕ → ℕ → List ℕ
+out_bytes zero y1 y2 = []
+out_bytes (suc f) y1 y2 = cond (eqb (top y1) (top y2)) (top y2 ∷ out_bytes f (low_in y1) (high_in y2)) []
+
+pub end_lo : ℕ → ℕ → ℕ → ℕ
+end_lo zero y1 y2 = y1
+end_lo (suc f) y1 y2 = cond (eqb (top y1) (top y2)) (end_lo f (low_in y1) (high_in y2)) y1
+
+pub end_hi : ℕ → ℕ → ℕ → ℕ
+end_hi zero y1 y2 = y2
+end_hi (suc f) y1 y2 = cond (eqb (top y1) (top y2)) (end_hi f (low_in y1) (high_in y2)) y2
+
+-- The stream after the decoder's shifts.
+pub skip : ℕ → ℕ → ℕ → List ℕ → List ℕ
+skip zero y1 y2 s = s
+skip (suc f) y1 y2 s = cond (eqb (top y1) (top y2)) (skip f (low_in y1) (high_in y2) (rest s)) s
+
+pub emit-split : (f y1 y2 : ℕ) (k : ℕ → ℕ → List ℕ) →
+    emit f y1 y2 k ≡ out_bytes f y1 y2 ++ k (end_lo f y1 y2) (end_hi f y1 y2)
+unfolding emit out_bytes end_lo end_hi
+emit-split zero y1 y2 k = refl
+emit-split (suc f) y1 y2 k = go (eqb (top y1) (top y2)) (emit-split f (low_in y1) (high_in y2) k)
+  where
+    go : (e : Bool) →
+        emit f (low_in y1) (high_in y2) k
+          ≡ out_bytes f (low_in y1) (high_in y2) ++ k (end_lo f (low_in y1) (high_in y2)) (end_hi f (low_in y1) (high_in y2)) →
+        cond e (top y2 ∷ emit f (low_in y1) (high_in y2) k) (k y1 y2)
+          ≡ cond e (top y2 ∷ out_bytes f (low_in y1) (high_in y2)) []
+            ++ k (cond e (end_lo f (low_in y1) (high_in y2)) y1) (cond e (end_hi f (low_in y1) (high_in y2)) y2)
+    go true ih = ap (λ t. top y2 ∷ t) ih
+    go false ih = refl
+
+pub take-split {ℓ} : {A : Type ℓ} (f y1 y2 : ℕ) (s : List ℕ) (g : ℕ → ℕ → List ℕ → A) →
+    take_in f y1 y2 s g ≡ g (end_lo f y1 y2) (end_hi f y1 y2) (skip f y1 y2 s)
+unfolding take_in end_lo end_hi skip
+take-split zero y1 y2 s g = refl
+take-split (suc f) y1 y2 s g = go (eqb (top y1) (top y2)) (take-split f (low_in y1) (high_in y2) (rest s) g)
+  where
+    go : (e : Bool) →
+        take_in f (low_in y1) (high_in y2) (rest s) g
+          ≡ g (end_lo f (low_in y1) (high_in y2)) (end_hi f (low_in y1) (high_in y2)) (skip f (low_in y1) (high_in y2) (rest s)) →
+        cond e (take_in f (low_in y1) (high_in y2) (rest s) g) (g y1 y2 s)
+          ≡ g (cond e (end_lo f (low_in y1) (high_in y2)) y1) (cond e (end_hi f (low_in y1) (high_in y2)) y2)
+              (cond e (skip f (low_in y1) (high_in y2) (rest s)) s)
+    go true ih = ih
+    go false ih = refl
+
+-- The decoder's window moves on by a byte: x = x << 8 | the byte four on.
+pub window-rest : (s : List ℕ) →
+    window (rest s) ≡ window s * 256 % 4294967296 + byte0 (rest (rest (rest (rest s))))
+unfolding window
+window-rest s =
+    omega (byte0-lt s, byte0-lt (rest s), byte0-lt (rest (rest s)), byte0-lt (rest (rest (rest s))),
+           byte0-lt (rest (rest (rest (rest s)))))
+
+-- The range that a bit narrows [x1, x2] to.
+abbrev pub lo_of : ℕ → ℕ → ℕ → Bool → ℕ
+lo_of x1 x2 p b = cond b x1 (suc (mid x1 x2 p))
+
+abbrev pub hi_of : ℕ → ℕ → ℕ → Bool → ℕ
+hi_of x1 x2 p b = cond b (mid x1 x2 p) x2
+
+-- After each bit the range is again one between bits.
+pub range-end : (f y1 y2 : ℕ) → y1 ≤ y2 → y2 < 4294967296 → bound f ≤ y2 - y1 →
+    Range (end_lo f y1 y2) (end_hi f y1 y2)
+unfolding end_lo end_hi
+range-end zero y1 y2 le lt bd = omega (bound-zero)
+range-end (suc f) y1 y2 le lt bd = go (eqb (top y1) (top y2)) refl (range-end f (low_in y1) (high_in y2))
+  where
+    go : (e : Bool) → eqb (top y1) (top y2) ≡ e →
+        (low_in y1 ≤ high_in y2 → high_in y2 < 4294967296 → bound f ≤ high_in y2 - low_in y1 →
+          Range (end_lo f (low_in y1) (high_in y2)) (end_hi f (low_in y1) (high_in y2))) →
+        Range (cond e (end_lo f (low_in y1) (high_in y2)) y1) (cond e (end_hi f (low_in y1) (high_in y2)) y2)
+    go true h ih =
+        let eq : top y1 ≡ top y2 = (eqb-eq-true_iff (top y1) (top y2)).0 h in
+        let sk = shift-keeps y1 y2 le eq in
+        ih sk.0 sk.1 (omega (bound-step f, sk.2, bd))
+    go false h ih =
+        let ne : top y1 ≢ top y2 = (eqb-eq-false_iff (top y1) (top y2)).0 h in
+        omega ne
+
+pub range-step : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 4096 →
+    Range (end_lo 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b)) (end_hi 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b))
+range-step x1 x2 p true r pl =
+    let mb = mid-bounds x1 x2 p (omega r) pl in range-end 4 x1 (mid x1 x2 p) mb.0 (omega (r, mb)) (omega bound-four)
+range-step x1 x2 p false r pl =
+    let mb = mid-bounds x1 x2 p (omega r) pl in range-end 4 (suc (mid x1 x2 p)) x2 (omega mb) (omega r) (omega bound-four)
+
+-- One bit of the encoder: the bytes that it writes, then the rest from the new range.
+pub enc-step : (m : List Bool → ℕ) (hist : List Bool) (b : Bool) (bs : List Bool) (x1 x2 : ℕ) →
+    enc m hist (b ∷ bs) x1 x2
+      ≡ out_bytes 4 (lo_of x1 x2 (m hist) b) (hi_of x1 x2 (m hist) b)
+        ++ enc m (hist ++ b ∷ []) bs
+             (end_lo 4 (lo_of x1 x2 (m hist) b) (hi_of x1 x2 (m hist) b))
+             (end_hi 4 (lo_of x1 x2 (m hist) b) (hi_of x1 x2 (m hist) b))
+unfolding enc
+enc-step m hist true bs x1 x2 = emit-split 4 x1 (mid x1 x2 (m hist)) (λ z1 z2. enc m (hist ++ true ∷ []) bs z1 z2)
+enc-step m hist false bs x1 x2 =
+    emit-split 4 (suc (mid x1 x2 (m hist))) x2 (λ z1 z2. enc m (hist ++ false ∷ []) bs z1 z2)
+
+-- One bit of the decoder: it compares the window with the split, then goes on from the new range.
+pub dec-step : (m : List Bool → ℕ) (hist : List Bool) (n x1 x2 : ℕ) (s : List ℕ) →
+    dec m hist (suc n) x1 x2 s
+      ≡ leb (window s) (mid x1 x2 (m hist))
+        ∷ dec m (hist ++ leb (window s) (mid x1 x2 (m hist)) ∷ []) n
+            (end_lo 4 (lo_of x1 x2 (m hist) (leb (window s) (mid x1 x2 (m hist))))
+                      (hi_of x1 x2 (m hist) (leb (window s) (mid x1 x2 (m hist)))))
+            (end_hi 4 (lo_of x1 x2 (m hist) (leb (window s) (mid x1 x2 (m hist))))
+                      (hi_of x1 x2 (m hist) (leb (window s) (mid x1 x2 (m hist)))))
+            (skip 4 (lo_of x1 x2 (m hist) (leb (window s) (mid x1 x2 (m hist))))
+                    (hi_of x1 x2 (m hist) (leb (window s) (mid x1 x2 (m hist)))) s)
+unfolding dec
+dec-step m hist n x1 x2 s = go (leb (window s) (mid x1 x2 (m hist)))
+  where
+    go : (e : Bool) →
+        cond e
+          (true ∷ take_in 4 x1 (mid x1 x2 (m hist)) s (λ z1 z2 t. dec m (hist ++ true ∷ []) n z1 z2 t))
+          (false ∷ take_in 4 (suc (mid x1 x2 (m hist))) x2 s (λ z1 z2 t. dec m (hist ++ false ∷ []) n z1 z2 t))
+        ≡ e ∷ dec m (hist ++ e ∷ []) n
+                (end_lo 4 (lo_of x1 x2 (m hist) e) (hi_of x1 x2 (m hist) e))
+                (end_hi 4 (lo_of x1 x2 (m hist) e) (hi_of x1 x2 (m hist) e))
+                (skip 4 (lo_of x1 x2 (m hist) e) (hi_of x1 x2 (m hist) e) s)
+    go true = ap (λ t. true ∷ t) (take-split 4 x1 (mid x1 x2 (m hist)) s (λ z1 z2 t. dec m (hist ++ true ∷ []) n z1 z2 t))
+    go false =
+        ap (λ t. false ∷ t)
+          (take-split 4 (suc (mid x1 x2 (m hist))) x2 s (λ z1 z2 t. dec m (hist ++ false ∷ []) n z1 z2 t))
+
+-- ---- the stream as the code holds it: a slice and a position
+
+pub rest-drop : (n : ℕ) (s : List ℕ) → rest (drop n s) ≡ drop (suc n) s
+unfolding rest
+rest-drop zero [] = refl
+rest-drop zero (c ∷ s) = refl
+rest-drop (suc n) [] = refl
+rest-drop (suc n) (c ∷ s) = rest-drop n s
+
+pub byte0-drop : (n : ℕ) (s : List ℕ) → byte0 (drop n s) ≡ get_or s n 0 % 256
+unfolding byte0
+byte0-drop zero [] = refl
+byte0-drop zero (c ∷ s) = refl
+byte0-drop (suc n) [] = refl
+byte0-drop (suc n) (c ∷ s) = byte0-drop n s
+
+-- The window at the next position: the old one moved up a byte, and the byte four on.
+pub window-next : (n : ℕ) (s : List ℕ) →
+    window (drop (suc n) s) ≡ window (drop n s) * 256 % 4294967296 + get_or s (n + 4) 0 % 256
+window-next n s =
+    let four : rest (rest (rest (rest (drop n s)))) ≡ drop (n + 4) s =
+          rw (rest-drop n s, rest-drop (suc n) s, rest-drop (suc (suc n)) s, rest-drop (suc (suc (suc n))) s)
+             (ap (λ (k : ℕ). drop k s) (let e : suc (suc (suc (suc n))) ≡ n + 4 = omega in e)) in
+    rw (← rest-drop n s, window-rest (drop n s), four, byte0-drop (n + 4) s) refl
+
+-- ---- the ends of `enc` and `dec`, for those who can't unfold them
+
+pub enc-nil : (m : List Bool → ℕ) (hist : List Bool) (x1 x2 : ℕ) → enc m hist [] x1 x2 ≡ suc (top x1) ∷ []
+unfolding enc
+enc-nil m hist x1 x2 = refl
+
+pub dec-zero : (m : List Bool → ℕ) (hist : List Bool) (x1 x2 : ℕ) (s : List ℕ) → dec m hist zero x1 x2 s ≡ []
+unfolding dec
+dec-zero m hist x1 x2 s = refl
+
+-- ---- the steps of the code's loops, in the code's own terms: y >> 24, y << 8 and (y << 8) + 255
+
+pub shl-low : (y : ℕ) → y * 256 % 4294967296 ≡ low_in y
+shl-low y = omega
+
+pub shl-high : (y : ℕ) → y * 256 % 4294967296 + 255 ≡ high_in y
+shl-high y = omega
+
+-- A loop shifts while fuel is left and the two ends share their top byte.
+pub out-next : (f g y1 y2 z1 z2 : ℕ) → f ≡ suc g → y1 / 16777216 ≡ y2 / 16777216 →
+    z1 ≡ y1 * 256 % 4294967296 → z2 ≡ y2 * 256 % 4294967296 + 255 → out_bytes f y1 y2 ≡ y2 / 16777216 ∷ out_bytes g z1 z2
+unfolding out_bytes
+out-next zero g y1 y2 z1 z2 e t e1 e2 = absurd omega
+out-next (suc f) g y1 y2 z1 z2 e t e1 e2 =
+    let fg : f ≡ g = omega in
+    rw ((eqb-eq-true_iff (top y1) (top y2)).1 t, fg, e1, e2, shl-low y1, shl-high y2) refl
+
+pub lo-next : (f g y1 y2 z1 z2 : ℕ) → f ≡ suc g → y1 / 16777216 ≡ y2 / 16777216 →
+    z1 ≡ y1 * 256 % 4294967296 → z2 ≡ y2 * 256 % 4294967296 + 255 → end_lo f y1 y2 ≡ end_lo g z1 z2
+unfolding end_lo
+lo-next zero g y1 y2 z1 z2 e t e1 e2 = absurd omega
+lo-next (suc f) g y1 y2 z1 z2 e t e1 e2 =
+    let fg : f ≡ g = omega in
+    rw ((eqb-eq-true_iff (top y1) (top y2)).1 t, fg, e1, e2, shl-low y1, shl-high y2) refl
+
+pub hi-next : (f g y1 y2 z1 z2 : ℕ) → f ≡ suc g → y1 / 16777216 ≡ y2 / 16777216 →
+    z1 ≡ y1 * 256 % 4294967296 → z2 ≡ y2 * 256 % 4294967296 + 255 → end_hi f y1 y2 ≡ end_hi g z1 z2
+unfolding end_hi
+hi-next zero g y1 y2 z1 z2 e t e1 e2 = absurd omega
+hi-next (suc f) g y1 y2 z1 z2 e t e1 e2 =
+    let fg : f ≡ g = omega in
+    rw ((eqb-eq-true_iff (top y1) (top y2)).1 t, fg, e1, e2, shl-low y1, shl-high y2) refl
+
+pub skip-next : (f g y1 y2 z1 z2 : ℕ) (s : List ℕ) → f ≡ suc g → y1 / 16777216 ≡ y2 / 16777216 →
+    z1 ≡ y1 * 256 % 4294967296 → z2 ≡ y2 * 256 % 4294967296 + 255 → skip f y1 y2 s ≡ skip g z1 z2 (rest s)
+unfolding skip
+skip-next zero g y1 y2 z1 z2 s e t e1 e2 = absurd omega
+skip-next (suc f) g y1 y2 z1 z2 s e t e1 e2 =
+    let fg : f ≡ g = omega in
+    rw ((eqb-eq-true_iff (top y1) (top y2)).1 t, fg, e1, e2, shl-low y1, shl-high y2) refl
+
+-- A loop stops when the fuel is out or the top bytes differ, and then nothing changes.
+pub out-stop : (f y1 y2 : ℕ) → (f ≡ 0) ⊎ ¬ (y1 / 16777216 ≡ y2 / 16777216) → out_bytes f y1 y2 ≡ []
+unfolding out_bytes
+out-stop zero y1 y2 h = refl
+out-stop (suc f) y1 y2 (inl e) = absurd omega
+out-stop (suc f) y1 y2 (inr n) = rw ((eqb-eq-false_iff (top y1) (top y2)).1 n) refl
+
+pub lo-stop : (f y1 y2 : ℕ) → (f ≡ 0) ⊎ ¬ (y1 / 16777216 ≡ y2 / 16777216) → end_lo f y1 y2 ≡ y1
+unfolding end_lo
+lo-stop zero y1 y2 h = refl
+lo-stop (suc f) y1 y2 (inl e) = absurd omega
+lo-stop (suc f) y1 y2 (inr n) = rw ((eqb-eq-false_iff (top y1) (top y2)).1 n) refl
+
+pub hi-stop : (f y1 y2 : ℕ) → (f ≡ 0) ⊎ ¬ (y1 / 16777216 ≡ y2 / 16777216) → end_hi f y1 y2 ≡ y2
+unfolding end_hi
+hi-stop zero y1 y2 h = refl
+hi-stop (suc f) y1 y2 (inl e) = absurd omega
+hi-stop (suc f) y1 y2 (inr n) = rw ((eqb-eq-false_iff (top y1) (top y2)).1 n) refl
+
+pub skip-stop : (f y1 y2 : ℕ) (s : List ℕ) → (f ≡ 0) ⊎ ¬ (y1 / 16777216 ≡ y2 / 16777216) → skip f y1 y2 s ≡ s
+unfolding skip
+skip-stop zero y1 y2 s h = refl
+skip-stop (suc f) y1 y2 s (inl e) = absurd omega
+skip-stop (suc f) y1 y2 s (inr n) = rw ((eqb-eq-false_iff (top y1) (top y2)).1 n) refl
+
+-- The decoder's position stays at the end of the stream, where dropping one more changes nothing.
+pub drop-end : (n : ℕ) (s : List ℕ) → length s ≤ n → drop (suc n) s ≡ drop n s
+drop-end n s le = drop_of_length-le s {i = suc n} omega ∙ sym (drop_of_length-le s le)
+
+-- The decoder's first window, from the first four bytes.
+pub window-start : (s : List ℕ) →
+    window s ≡ get_or s 0 0 % 256 * 16777216 + get_or s 1 0 % 256 * 65536 + get_or s 2 0 % 256 * 256
+      + get_or s 3 0 % 256
+unfolding window byte0 rest
+window-start [] = refl
+window-start (c ∷ s) =
+    rw (← byte0-drop 0 (c ∷ s), ← byte0-drop 1 (c ∷ s), ← byte0-drop 2 (c ∷ s), ← byte0-drop 3 (c ∷ s),
+        ← rest-drop 0 (c ∷ s), ← rest-drop 1 (c ∷ s), ← rest-drop 2 (c ∷ s)) refl

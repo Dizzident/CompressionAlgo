@@ -1,0 +1,127 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A binary arithmetic coder with 32-bit ranges and no carries, as in lpaq. The functions of
+//! `specs/Lib.antt` say what each call writes and reads, and `round_trip` there proves that the
+//! decoder gives back every bit, for any model whose probabilities depend only on the bits before.
+
+ghost { from native.List use drop, get_or };
+ghost { from native.Bool use leb };
+
+/// The encoder: the range between bits, and the bytes written so far.
+#[derive(Drop)]
+pub struct Encoder {
+    pub x1: u32,
+    pub x2: u32,
+    pub out: Vec<u8>,
+    ghost range: { specs.Range x1 x2 },
+}
+
+impl Encoder {
+    pub fn new() -> Encoder
+        ensures { (result.x1 ≡ 0) × (result.x2 ≡ specs.FULL) × (result.out ≡ []) }
+    {
+        Encoder { x1: 0, x2: 0xffff_ffff, out: Vec::new() }
+    }
+
+    /// Codes `bit`, which is 1 with probability p / 4096.
+    pub fn code(&mut self, bit: bool, p: u32)
+        requires { p < 4096 }
+        ensures out {
+            self.new.out ≡ self.old.out
+              ++ specs.out_bytes 4 (specs.lo_of self.old.x1 self.old.x2 p bit) (specs.hi_of self.old.x1 self.old.x2 p bit)
+        }
+        ensures lo { self.new.x1 ≡ specs.end_lo 4 (specs.lo_of self.old.x1 self.old.x2 p bit) (specs.hi_of self.old.x1 self.old.x2 p bit) }
+        ensures hi { self.new.x2 ≡ specs.end_hi 4 (specs.lo_of self.old.x1 self.old.x2 p bit) (specs.hi_of self.old.x1 self.old.x2 p bit) }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x1 + (((x2 - x1) as u64 * p as u64) >> 12) as u32;
+        let mut y1 = if bit { x1 } else { xmid + 1 };
+        let mut y2 = if bit { xmid } else { x2 };
+        let mut i: u32 = 0;
+        'shift: while i < 4 && y1 >> 24 == y2 >> 24 {
+            self.out.push((y2 >> 24) as u8);
+            y1 = y1 << 8;
+            y2 = (y2 << 8) + 255;
+            i += 1;
+        }
+        self.x1 = y1;
+        self.x2 = y2;
+    }
+
+    /// The stream: the bytes written, then one that ends it.
+    pub fn finish(self) -> Vec<u8>
+        ensures { result ≡ self.out ++ [ specs.top self.x1 + 1 ] }
+    {
+        let Encoder { x1, x2: _, mut out } = self;
+        out.push(((x1 >> 24) + 1) as u8);
+        out
+    }
+}
+
+/// The decoder: the range between bits, and a window of four bytes from `pos` on in the stream,
+/// which the caller passes to each call. The stream reads as zeros after its end.
+#[derive(Drop)]
+pub struct Decoder {
+    pub x1: u32,
+    pub x2: u32,
+    pub x: u32,
+    pub pos: usize,
+    ghost range: { specs.Range x1 x2 },
+}
+
+/// The byte at `i`, or 0 after the end.
+#[inline(always)]
+fn byte_at(input: &[u8], i: usize) -> u32
+    ensures value { result ≡ get_or input.now i 0 }
+    ensures byte { result < 256 }
+{
+    if i < input.len() { input[i] as u32 } else { 0 }
+}
+
+impl Decoder {
+    pub fn new(input: &[u8]) -> Decoder
+        ensures { (result.x1 ≡ 0) × (result.x2 ≡ specs.FULL) × (result.pos ≡ 0) × (result.x ≡ specs.window input.now) }
+    {
+        let x = (byte_at(input, 0) << 24) + (byte_at(input, 1) << 16) + (byte_at(input, 2) << 8) + byte_at(input, 3);
+        Decoder { x1: 0, x2: 0xffff_ffff, x, pos: 0 }
+    }
+
+    /// Decodes a bit that is 1 with probability p / 4096.
+    pub fn code(&mut self, p: u32, input: &[u8]) -> bool
+        requires coded { p < 4096 }
+        requires window { self.old.x ≡ specs.window (drop self.old.pos input.now) }
+        requires inside { self.old.pos ≤ length input.now }
+        ensures bit { result ≡ leb (specs.window (drop self.old.pos input.now)) (specs.mid self.old.x1 self.old.x2 p) }
+        ensures lo { self.new.x1 ≡ specs.end_lo 4 (specs.lo_of self.old.x1 self.old.x2 p result) (specs.hi_of self.old.x1 self.old.x2 p result) }
+        ensures hi { self.new.x2 ≡ specs.end_hi 4 (specs.lo_of self.old.x1 self.old.x2 p result) (specs.hi_of self.old.x1 self.old.x2 p result) }
+        ensures stream {
+            drop self.new.pos input.now
+              ≡ specs.skip 4 (specs.lo_of self.old.x1 self.old.x2 p result) (specs.hi_of self.old.x1 self.old.x2 p result)
+                  (drop self.old.pos input.now)
+        }
+        ensures window { self.new.x ≡ specs.window (drop self.new.pos input.now) }
+        ensures inside { self.new.pos ≤ length input.now }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x1 + (((x2 - x1) as u64 * p as u64) >> 12) as u32;
+        let bit = self.x <= xmid;
+        let mut y1 = if bit { x1 } else { xmid + 1 };
+        let mut y2 = if bit { xmid } else { x2 };
+        let mut i: u32 = 0;
+        'shift: while i < 4 && y1 >> 24 == y2 >> 24 {
+            y1 = y1 << 8;
+            y2 = (y2 << 8) + 255;
+            self.x = (self.x << 8) + byte_at(input, self.pos + 4);
+            if self.pos < input.len() {
+                self.pos += 1;
+            }
+            i += 1;
+        }
+        self.x1 = y1;
+        self.x2 = y2;
+        bit
+    }
+}
