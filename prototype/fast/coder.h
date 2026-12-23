@@ -1,11 +1,15 @@
 // The binary arithmetic coder and the adaptive coder for residuals, shared by every fast path.
-// The coder is the one proved in engine/coder: 32 bits, carry-less, one byte to end the stream.
+// The coder is carry-less like the one proved in engine/coder, but it isn't that one: its bounds have 64 bits
+// and not 32, so the proof doesn't cover it.
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+static inline int ilog2u(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
 
 typedef struct {
-    uint32_t x1, x2, x;
+    uint64_t x1, x2, x;      // the bounds, and when decoding, what was read
     uint8_t *out;
     const uint8_t *in;
     int64_t o, ip, inlen;
@@ -13,41 +17,78 @@ typedef struct {
 } Coder;
 
 static inline void coder_init_enc(Coder *c, uint8_t *out) {
-    *c = (Coder){0, 0xffffffffu, 0, out, NULL, 0, 0, 0, 0};
+    *c = (Coder){0, ~0ull, 0, out, NULL, 0, 0, 0, 0};
 }
 
+// The next 4 bytes, with zeros after the end.
+static inline uint32_t coder_read(Coder *c) {
+    uint32_t v = 0;
+    if (__builtin_expect(c->ip + 4 <= c->inlen, 1)) { memcpy(&v, c->in + c->ip, 4); v = __builtin_bswap32(v); }
+    else for (int k = 0; k < 4; k++) v = v << 8 | (c->ip + k < c->inlen ? c->in[c->ip + k] : 0);
+    c->ip += 4;
+    return v;
+}
 static inline void coder_init_dec(Coder *c, const uint8_t *in, int64_t len) {
-    *c = (Coder){0, 0xffffffffu, 0, NULL, in, 0, 0, len, 1};
-    for (int k = 0; k < 4; k++) c->x = (c->x << 8) | (c->ip < c->inlen ? c->in[c->ip++] : 0);
+    *c = (Coder){0, ~0ull, 0, NULL, in, 0, 0, len, 1};
+    c->x = coder_read(c);
+    c->x = c->x << 32 | coder_read(c);
 }
 
+// The end: as few bytes as leave the decoder, which reads zeros after them, within the bounds.
 static inline int64_t coder_finish(Coder *c) {
-    c->out[c->o++] = (uint8_t)((c->x1 >> 24) + 1);
+    for (int k = 1; k <= 8; k++) {
+        const uint64_t low = k < 8 ? ~0ull >> 8 * k : 0, v = (c->x1 + low) & ~low;
+        if (v < c->x1 || v > c->x2) continue;
+        for (int b = 0; b < k; b++) c->out[c->o++] = (uint8_t)(v >> (56 - 8 * b));
+        break;
+    }
     return c->o;
 }
 
 // Codes one bit with p, the 12-bit probability that it is 1. When decoding, `bit` is ignored.
+// The bounds have 64 bits, so 32 are settled at a time, which is rare enough for a branch.
 static inline int code(Coder *c, int bit, int p) {
-    const uint32_t x1 = c->x1, x2 = c->x2, xmid = x1 + (uint32_t)(((uint64_t)(x2 - x1) * (uint32_t)p) >> 12);
+    const uint64_t x1 = c->x1, x2 = c->x2, xmid = x1 + ((x2 - x1) >> 12) * (uint32_t)p;
     if (c->dec) bit = c->x <= xmid;
-    // No branch depends on the bit, which would often be mispredicted.
-    const uint32_t is = 0u - (uint32_t)(bit != 0);
-    const uint32_t hi = (xmid & is) | (x2 & ~is), lo = (x1 & is) | ((xmid + 1) & ~is);
-    const int k = __builtin_clz((lo ^ hi) | 1) & 24;  // the leading bits that are settled, in whole bytes: 0 to 3
-    if (c->dec) {
-        if (k) {
-            uint32_t x = c->x;
-            for (int b = 0; b < k; b += 8) x = x << 8 | (c->ip < c->inlen ? c->in[c->ip++] : 0);
-            c->x = x;
+    uint64_t lo = bit ? x1 : xmid + 1, hi = bit ? xmid : x2;   // no branch: it would often be mispredicted
+    while (__builtin_expect((lo ^ hi) >> 32 == 0, 0)) {
+        if (c->dec) c->x = c->x << 32 | coder_read(c);
+        else {
+            const uint32_t v = __builtin_bswap32((uint32_t)(hi >> 32));
+            memcpy(c->out + c->o, &v, 4);
+            c->o += 4;
         }
-    } else {
-        const uint32_t v = __builtin_bswap32(hi);
-        memcpy(c->out + c->o, &v, 4);
-        c->o += k >> 3;
+        lo <<= 32;
+        hi = hi << 32 | 0xffffffffu;
     }
-    c->x1 = lo << k;
-    c->x2 = hi << k | ((1u << k) - 1);
+    c->x1 = lo;
+    c->x2 = hi;
     return bit;
+}
+
+// Codes 8 bits of which nothing is known, at once: a 256th of the range is each value's. When decoding, `byte` is ignored.
+static inline int code_byte(Coder *c, int byte) {
+    const uint64_t part = (c->x2 - c->x1) >> 8;
+    if (__builtin_expect(!part, 0)) {   // the bounds lie close on both sides of a multiple of 2^32: bit by bit, which always works
+        int v = 1;
+        while (v < 256) v = v << 1 | code(c, byte >> (7 - ilog2u(v) + 1) & 1, 2048);
+        return v & 255;
+    }
+    if (c->dec) { const uint64_t b = (c->x - c->x1) / part; byte = b > 255 ? 255 : (int)b; }
+    uint64_t lo = c->x1 + part * (uint64_t)byte, hi = lo + part - 1;
+    while ((lo ^ hi) >> 32 == 0) {
+        if (c->dec) c->x = c->x << 32 | coder_read(c);
+        else {
+            const uint32_t v = __builtin_bswap32((uint32_t)(hi >> 32));
+            memcpy(c->out + c->o, &v, 4);
+            c->o += 4;
+        }
+        lo <<= 32;
+        hi = hi << 32 | 0xffffffffu;
+    }
+    c->x1 = lo;
+    c->x2 = hi;
+    return byte;
 }
 
 // Codes a bit with an adaptive 16-bit probability.
@@ -58,8 +99,6 @@ static inline int code_p(Coder *c, int bit, uint16_t *s, int rate) {
     if (bit) *s += (65535 - *s) >> rate; else *s -= *s >> rate;
     return bit;
 }
-
-static inline int ilog2u(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
 
 static inline uint64_t zigzag(int64_t v) { return v >= 0 ? (uint64_t)v << 1 : ((uint64_t)(-(v + 1)) << 1) | 1; }
 static inline int64_t unzigzag(uint64_t u) { return (u & 1) ? -(int64_t)(u >> 1) - 1 : (int64_t)(u >> 1); }

@@ -22,13 +22,16 @@ typedef uint8_t vq __attribute__((vector_size(LPF)));
 #define LP_SHORT 128     // and of a short one
 #define LP_GRID 64       // the centers of blocks lie on a grid this fine
 #ifndef LP_BEAM
-#define LP_BEAM 5        // the most levels at a post that lines go on from
+#define LP_BEAM 3        // the most levels at a post that lines go on from
 #endif
 #ifndef LP_BEAM2
 #define LP_BEAM2 24      // the same for a block that this did not solve
 #endif
+#ifndef LP_FIRST
+#define LP_FIRST 64      // the same at the first post
+#endif
 #ifndef LP_WIDE
-#define LP_WIDE 18       // those less likely than the best by this many nats are given up
+#define LP_WIDE 8       // those less likely than the best by this many nats are given up
 #endif
 #ifndef LP_DEAD
 #define LP_DEAD 20       // and so are lines
@@ -459,6 +462,16 @@ typedef struct {
     int32_t G[LP_LONG / 4 + 2];                // the least that any line has cost up to here, by 4
 } LapFit;
 
+// a + b, or the most there is: it stays at the top once there.
+static inline vh lp_adds(vh a, vh b) {
+#ifdef __AVX512BW__
+    return (vh)_mm512_adds_epu16((__m512i)a, (__m512i)b);
+#else
+    vh s = a + b;
+    return s | (vh)(s < b);
+#endif
+}
+
 // Lines from level y0 at coefficient x0 to the levels e0, e0 + 2 .. at x1: puts in cost[] what each
 // costs up to coefficient `stop`, and returns the least; or gives up, and returns how far it got,
 // negative, once they all cost much more than the best lines that got there. `was` is what it cost
@@ -495,8 +508,7 @@ static int lap_lines(LapFit *f, int lo, int x0, int y0, int x1, int e0, int stop
             vbh c0, c1;
             memcpy(&c0, &c, 32); memcpy(&c1, (char *)&c + 32, 32);
             for (int h = 0; h < 2; h++) {
-                vh w = __builtin_convertvector(h ? c1 : c0, vh), s = sum[h] + w;
-                sum[h] = s | (vh)(s < w);      // it stays at the top once there
+                sum[h] = lp_adds(sum[h], __builtin_convertvector(h ? c1 : c0, vh));
                 ac[h] += fr[h];
                 v[h] += (vh)by[h] + ((vh)(ac[h] < fr[h]) & (vh)sg[h]);
             }
@@ -578,13 +590,15 @@ static int lap_curve(const float *c, int t, LapFit *f, int16_t *y) {
     int32_t end = 1 << 29;
     for (int j = 0; X[j] < stop; j++) {
         // the best starts here, the best first
-        int best[LP_ENDS], nb = 0, most = j ? beam : LP_ENDS, least = 1 << 28;
-        for (int i = 0; i < LP_ENDS; i++) least = S[j][i] < least ? S[j][i] : least;
+        int best[LP_ENDS], nb = 0, most = j ? beam : LP_FIRST, least = 1 << 28;
+        // counting in what the next coefficient costs there, whatever comes after
+        int32_t key[LP_ENDS];
+        for (int i = 0; i < LP_ENDS; i++) { key[i] = S[j][i] + f->F[X[j]][E[j] + 2 * i - lo]; least = key[i] < least ? key[i] : least; }
         for (int i = 0; i < LP_ENDS; i++) {
-            if (S[j][i] > least + LP_WIDE * 7) continue;
+            if (key[i] > least + LP_WIDE * 7) continue;
             int p = nb < most ? nb++ : most;
-            if (p == most) { if (S[j][i] >= S[j][best[most - 1]]) continue; p = most - 1; }
-            for (; p > 0 && S[j][best[p - 1]] > S[j][i]; p--) best[p] = best[p - 1];
+            if (p == most) { if (key[i] >= key[best[most - 1]]) continue; p = most - 1; }
+            for (; p > 0 && key[best[p - 1]] > key[i]; p--) best[p] = best[p - 1];
             best[p] = i;
         }
         for (int b = 0; b < nb; b++) {
@@ -707,7 +721,7 @@ static void lap_synth(const LapBlk *blk, int cnt, const int16_t *q, const int16_
 #endif
 typedef struct {
     Ctr a[2][48 * LN], b[2][196 * LN], d[2][256 * LN], e[2][196 * LN], f[2][196 * LN];
-    int32_t w[2][48 * LN * LW];
+    float w[2][48 * LN * LW];
     uint16_t lq[2][LP_LONG + 2];                   // the mean size at each place, in sixteenths of a step
     ZTree zt[2];
     Res post, end, err;
@@ -727,7 +741,7 @@ static void lap_model(LapModel *m) {
         for (int i = 0; i < 48 * LN; i++) m->a[t][i] = CTR_INIT;
         for (int i = 0; i < 196 * LN; i++) m->b[t][i] = m->e[t][i] = m->f[t][i] = CTR_INIT;
         for (int i = 0; i < 256 * LN; i++) m->d[t][i] = CTR_INIT;
-        for (int i = 0; i < 48 * LN * LW; i++) m->w[t][i] = i % LW >= LI ? 0 : (1 << 16) * 6 / (5 * LI);
+        for (int i = 0; i < 48 * LN * LW; i++) m->w[t][i] = i % LW >= LI ? 0 : 1.2f / LI;
         for (int k = 0; k < LP_LONG + 2; k++) m->lq[t][k] = 32;
         for (int j = 0; j < LP_POSTS; j++) for (int k = 0; k < 4; k++) m->used[t][j][k] = 32768;
         for (int k = 0; k <= LP_LONG; k++) m->py[t][k] = 55;
@@ -747,46 +761,15 @@ static void lap_model(LapModel *m) {
     res_init(&m->post); res_init(&m->end); res_init(&m->err);
 }
 
-static inline int lap_bit(Coder *c, int bit, Ctr *const s[LI], int32_t *w, int node) {
-    w += node * LW;
-#if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
-    const uint32_t c0 = s[0][node], c1 = s[1][node], c2 = s[2][node], c3 = s[3][node], c4 = s[4][node];
-    const __m256i sv = _mm256_setr_epi32((int)c0, (int)c1, (int)c2, (int)c3, (int)c4, 0, 0, 0);
-    const __m256i st = _mm256_setr_epi32(STRETCH[c0 >> 20], STRETCH[c1 >> 20], STRETCH[c2 >> 20], STRETCH[c3 >> 20], STRETCH[c4 >> 20], 256, 0, 0);
-    const __m256i wv = _mm256_loadu_si256((const __m256i *)w);
-    int dx = (int)(_mm512_reduce_add_epi64(_mm512_mul_epi32(_mm512_cvtepi32_epi64(st), _mm512_cvtepi32_epi64(wv))) >> 16);
-#else
-    int st[LI + 1];
-    for (int j = 0; j < LI; j++) st[j] = STRETCH[ctr_p(s[j][node])];
-    st[LI] = 256;
-    int64_t dot = 0;
-    for (int j = 0; j <= LI; j++) dot += (int64_t)w[j] * st[j];
-    int dx = (int)(dot >> 16);
-#endif
-    dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
-    int p = squash(dx);
-    p = p < 1 ? 1 : p > 4095 ? 4095 : p;
-    bit = code(c, bit, p);
-    const int err = ((bit << 12) - p) * LRATE;
-#if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
-    _mm256_storeu_si256((__m256i *)w, _mm256_add_epi32(wv, _mm256_srai_epi32(_mm256_mullo_epi32(st, _mm256_set1_epi32(err)), 14)));
-    const __m256i cnt = _mm256_and_si256(sv, _mm256_set1_epi32(1023)), prob = _mm256_srli_epi32(sv, 10);
-    const __m512i r = _mm512_cvtepi32_epi64(_mm256_setr_epi32(RECIP[c0 & 1023], RECIP[c1 & 1023], RECIP[c2 & 1023], RECIP[c3 & 1023], RECIP[c4 & 1023], 0, 0, 0));
-    const __m512i mv = _mm512_srai_epi64(_mm512_mul_epi32(_mm512_cvtepi32_epi64(_mm256_sub_epi32(_mm256_set1_epi32(bit ? (1 << 22) - 1 : 0), prob)), r), 16);
-    const __m256i np = _mm256_add_epi32(prob, _mm512_cvtepi64_epi32(mv)), nn = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_set1_epi32(LLIM), cnt));
-    const __m256i o = _mm256_or_si256(_mm256_slli_epi32(np, 10), nn);
-    const __m128i lo = _mm256_castsi256_si128(o);
-    s[0][node] = (Ctr)_mm_cvtsi128_si32(lo); s[1][node] = (Ctr)_mm_extract_epi32(lo, 1); s[2][node] = (Ctr)_mm_extract_epi32(lo, 2);
-    s[3][node] = (Ctr)_mm_extract_epi32(lo, 3); s[4][node] = (Ctr)_mm_cvtsi128_si32(_mm256_extracti128_si256(o, 1));
-#else
-    for (int j = 0; j <= LI; j++) w[j] += (st[j] * err) >> 14;
-    for (int j = 0; j < LI; j++) ctr_upd(&s[j][node], bit, LLIM);
-#endif
-    return bit;
+static inline int lap_bit(Coder *c, int bit, Ctr *const s[LI], float *w, int node) {
+    Ctr *const at[LI] = {s[0] + node, s[1] + node, s[2] + node, s[3] + node, s[4] + node};
+    return mix8(c, bit, at, LI, 1, w + node * LW, LRATE * M8_RATE, LLIM);
 }
 
 // Codes a block: its type (r is that of the next), its curve and its whole numbers.
-static void lap_block(LapModel *m, Coder *c, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q) {
+static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Coder *coder, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q, const int dec) {
+    Coder local = *coder, *const c = &local;      // in registers
+    local.dec = dec;
     int t = b->t, M = lp_m(t), N = LP_NX[t];
     const int16_t *X = LP_X[t];
     b->r = (uint8_t)code_p(c, b->r, &m->type[b->l * 2 + t], 4);
@@ -842,7 +825,7 @@ static void lap_block(LapModel *m, Coder *c, LapBlk *b, int16_t *y, int16_t *lev
         Ctr *const s[LI] = {m->a[t] + ca * LN, m->b[t] + (m->coarse[xn] * 14 + m->coarse[xp]) * LN,
                            m->d[t] + ((t ? k >> 5 : k >> 2) * 8 + (m->coarse[xw] >> 1)) * LN, m->e[t] + (m->coarse[xo] * 14 + m->coarse[xw]) * LN,
                            m->f[t] + (m->coarse[xl] * 14 + m->coarse[xa]) * LN};
-        int32_t *w = m->w[t] + ca * LN * LW;
+        float *w = m->w[t] + ca * LN * LW;
         uint32_t u = c->dec ? 0 : (uint32_t)abs(q[k]), v = 0;
         int z = ilog2u(u), node = 1;
         const ZTree *zt = &m->zt[t];
@@ -867,7 +850,9 @@ static void lap_block(LapModel *m, Coder *c, LapBlk *b, int16_t *y, int16_t *lev
     memcpy(m->p2, m->p1, sizeof m->p1);
     if (t) memcpy(m->p1 + 1, now + 1, sizeof(int32_t) * M);
     else for (int k = 0; k < LP_SHORT; k++) for (int i = 0; i < 8; i++) m->p1[1 + 8 * k + i] = now[k + 1];
+    *coder = local;
 }
+static void lap_block(LapModel *m, Coder *c, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q) { if (c->dec) lap_block_way(m, c, b, y, lev, q, 1); else lap_block_way(m, c, b, y, lev, q, 0); }
 
 // What the blocks leave of the samples from i0 up to i1: mostly nothing, and mostly where the sum of
 // the blocks lay near the middle between two whole numbers.

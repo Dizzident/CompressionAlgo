@@ -106,7 +106,7 @@ static void dv_back(const double *L, int n, double *r) {
 }
 static double dv_dot(const double *a, const double *b, int n) {
     double s = 0;
-#pragma omp simd reduction(+ : s)
+#pragma omp simd reduction(+ : s) simdlen(32)   // several sums at once, so that none waits for the last
     for (int i = 0; i < n; i++) s += a[i] * b[i];
     return s;
 }
@@ -328,7 +328,9 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
 // Values that leave gaps: a sensor with a coarse scale, or numbers rounded to fewer places than are
 // stored. Each value becomes its rank among those that occur. Returns how many occur, with the values
 // in *vals, or 0 if there are few gaps.
-static int64_t dv_ranks(int64_t *x, int64_t n, int64_t **vals) {
+// The ranks go on in words as wide as the values, which are signed: if they don't fit from 0 on, they start at the lowest one.
+static inline int64_t dv_rank0(int64_t m, int bits) { return bits < 32 && m > (int64_t)1 << (bits - 1) ? (int64_t)1 << (bits - 1) : 0; }
+static int64_t dv_ranks(int64_t *x, int64_t n, int64_t **vals, int bits) {
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     for (int64_t i = 0; i < n; i++) { lo = x[i] < lo ? x[i] : lo; hi = x[i] > hi ? x[i] : hi; }
     if (n < 256 || hi - lo < 16 || (uint64_t)hi - (uint64_t)lo > 1u << 20) return 0;
@@ -340,14 +342,15 @@ static int64_t dv_ranks(int64_t *x, int64_t n, int64_t **vals) {
     int64_t *v = malloc(sizeof(int64_t) * m), k = 0;
     for (int64_t u = 0; u < R; u++) if (at[u]) { at[u] = (int32_t)k; v[k++] = u + lo; }
     double save = 0;
-    int64_t step = n / 1024;
+    const int64_t step = n < 1024 ? 1 : n / 1024;
     for (int64_t i = step; i < n; i += step) {
         double d = fabs((double)(x[i] - x[i - 1])), r = fabs((double)(at[x[i] - lo] - at[x[i - 1] - lo]));
         save += log2((d + 1) / (r + 1));
     }
     save = save / (double)(n / step) * (double)n;
     if (save < 1.2 * (double)m * log2(2 + 2 * (double)R / (double)m) + 0.05 * (double)n) { free(at); free(v); return 0; }
-    for (int64_t i = 0; i < n; i++) x[i] = at[x[i] - lo];
+    const int64_t zero = dv_rank0(m, bits);
+    for (int64_t i = 0; i < n; i++) x[i] = at[x[i] - lo] - zero;
     free(at);
     *vals = v;
     return m;

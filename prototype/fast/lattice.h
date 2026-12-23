@@ -400,10 +400,14 @@ static int64_t lt_assign(const uint8_t *rgb, int64_t px, const Lattice *L, int32
         if ((cut && !again) || !lt_makes(L, k, a)) {
             int best = 1 << 30, rad = cut ? 4 : 1, bk[3] = {k[0], k[1], k[2]};
             if (cut && lt_makes(L, last, a)) { best = 0; memcpy(bk, last, sizeof bk); }
-            for (int d1 = -rad; d1 <= rad && best > 0; d1++) for (int d2 = -rad; d2 <= rad; d2++) for (int d0 = -rad; d0 <= rad; d0++) {
-                int q[3] = {k[0] + d0, k[1] + d1, k[2] + d2};
-                int far = abs(q[0] - last[0]) + 4 * (abs(q[1] - last[1]) + abs(q[2] - last[2]));
-                if (far < best && lt_makes(L, q, a)) { best = far; memcpy(bk, q, sizeof bk); }
+            for (int d1 = -rad; d1 <= rad && best > 0; d1++) for (int d2 = -rad; d2 <= rad; d2++) {
+                const int side = 4 * (abs(k[1] + d1 - last[1]) + abs(k[2] + d2 - last[2]));
+                if (side >= best) continue;           // none of these can be nearer
+                for (int d0 = -rad; d0 <= rad; d0++) {
+                    int q[3] = {k[0] + d0, k[1] + d1, k[2] + d2};
+                    int far = abs(q[0] - last[0]) + side;
+                    if (far < best && lt_makes(L, q, a)) { best = far; memcpy(bk, q, sizeof bk); }
+                }
             }
             bad += best == 1 << 30;
             memcpy(k, bk, sizeof k);
@@ -425,23 +429,49 @@ static void lt_learn(const uint8_t *rgb, int64_t px, Lattice *L, int32_t **P) {
     int32_t *hist = malloc(sizeof(int32_t) * BINS * most);
     int64_t step = px / 60000 + 1;
     step |= 1;
+    // The pixels that each sweep looks at, side by side: their places in the tables, and their colors. Those that may be clipped are left out.
+    enum { SWEEPS = 6, PART = 1024 };
+    const int64_t room = px / step + 2;
+    uint16_t *place = malloc(sizeof(uint16_t) * 3 * room * SWEEPS);
+    uint8_t *color = malloc(3 * room * SWEEPS);
+    int64_t many[SWEEPS];
+    for (int w = 0; w < SWEEPS; w++) many[w] = -1;
     for (int c = 0; c < 3; c++)
-        for (int sweep = 0; sweep < 6; sweep++) {
+        for (int sweep = 0; sweep < SWEEPS; sweep++) {
             int64_t miss = 0, seen = 0;
+            uint16_t *at[3];
+            uint8_t *is[3];
+            for (int i = 0; i < 3; i++) { at[i] = place + (sweep * 3 + i) * room; is[i] = color + (sweep * 3 + i) * room; }
+            if (many[sweep] < 0) {
+                int64_t m = 0;
+                for (int64_t t = sweep % step; t < px; t += step) {
+                    const uint8_t *a = rgb + 3 * t;
+                    if (a[0] < 1 || a[1] < 1 || a[2] < 1 || a[0] > 254 || a[1] > 254 || a[2] > 254) continue;
+                    for (int i = 0; i < 3; i++) { at[i][m] = (uint16_t)(P[i][t] - L->lo[i]); is[i][m] = a[i]; }
+                    m++;
+                }
+                many[sweep] = m;
+            }
             for (int q = 0; q < 3; q++) {
                 int i = 2 - q;                    // the brightness last
                 int32_t *const *T = L->T[c];
                 memset(hist, 0, sizeof(int32_t) * BINS * L->n[i]);
-                miss = seen = 0;
-                for (int64_t t = sweep % step; t < px; t += step) {
-                    const uint8_t *a = rgb + 3 * t;
-                    if (a[0] < 1 || a[1] < 1 || a[2] < 1 || a[0] > 254 || a[1] > 254 || a[2] > 254) continue;
-                    int s = T[0][P[0][t] - L->lo[0]] + T[1][P[1][t] - L->lo[1]] + T[2][P[2][t] - L->lo[2]];
-                    int e = ((a[c] << 16) - s + 511) >> 9;   // it allows additions from e to e + 1, in 1/128
-                    miss += (s >> 16) != a[c];
-                    seen++;
-                    if (e < -UNIT * 3 / 2 || e >= UNIT / 2) continue;
-                    hist[(P[i][t] - L->lo[i]) * BINS + e + UNIT * 3 / 2]++;
+                miss = 0;
+                seen = many[sweep];
+                for (int64_t t = 0; t < seen; t += PART) {
+                    const int n = (int)(seen - t < PART ? seen - t : PART);
+                    const uint16_t *p0 = at[0] + t, *p1 = at[1] + t, *p2 = at[2] + t, *pi = at[i] + t;
+                    const uint8_t *a = is[c] + t;
+                    const int32_t *t0 = T[0], *t1 = T[1], *t2 = T[2];
+                    int32_t e[PART];
+                    int off = 0;
+                    for (int k = 0; k < n; k++) {
+                        const int s = t0[p0[k]] + t1[p1[k]] + t2[p2[k]];
+                        off += (s >> 16) != a[k];
+                        e[k] = (((a[k] << 16) - s + 511) >> 9) + UNIT * 3 / 2;   // it allows additions from e to e + 1, in 1/128
+                    }
+                    miss += off;
+                    for (int k = 0; k < n; k++) if ((uint32_t)e[k] < UNIT * 2) hist[pi[k] * BINS + e[k]]++;
                 }
                 if (miss * 5000 <= seen) break;
                 for (int v = 0; v < L->n[i]; v++) {
@@ -460,6 +490,7 @@ static void lt_learn(const uint8_t *rgb, int64_t px, Lattice *L, int32_t **P) {
             }
             if (miss * 5000 <= seen) break;
         }
+    free(place); free(color);
     free(hist);
 }
 

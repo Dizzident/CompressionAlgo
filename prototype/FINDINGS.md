@@ -210,8 +210,9 @@ its name or format:
   that are short decimals, such as 996.52, are read as the integers they are times 10^k.
 - **text numbers**: numbers written as text, as in CSV. The text around them goes to the bwt path,
   and the numbers, one column for each place in a record, to the numbers path.
-- **grid**: rows of pixels, found from the autocorrelation of the bytes. Six predictors, one of
-  them least squares fitted for each band of rows, are weighted by their errors nearby. The
+- **grid**: rows of pixels. Their length comes from the autocorrelation of the bytes and from how far back
+  the values are most alike, rated by a simple predictor on pixels from all of the data. Six predictors, one of
+  them least squares over 39 pixels of six rows, fitted for each 64 rows, are weighted by their errors nearby. The
   residual is coded with four contexts mixed: one of them hashes the exact prediction with the
   exact values of the planes before at the same pixel.
 - **bwt**: the Burrows-Wheeler transform (libsais), then one of two coders. Distance coding
@@ -243,25 +244,54 @@ knows a file type; each is found by trial or from statistics:
   fields.
 - **relative fields** ([rel2abs.h](fast/rel2abs.h)): fields that hold a position relative to their
   own place, as calls in machine code do, made absolute.
+- **wrapped text** ([wrap.h](fast/wrap.h)): the line breaks that a program put in where the next word
+  did not fit. The width is found for each 64 KiB, and the breaks that it explains are left out.
 - **words** ([words.h](fast/words.h)): common English words as codes of one or two bytes, ahead of
   the transform, from two lists of about 11,700.
 - **mixing at fixed distances** ([mixcm.h](fast/mixcm.h)): 16 predictions a bit, in one vector, for
   data such as machine code, where the byte two or four back says more than sorting finds.
+- **the same, slimmer** ([mixtx.h](fast/mixtx.h)): 8 predictions a bit, for source code and technical text.
+- **rows of bits** ([bitcm.h](fast/bitcm.h)): pages in black and white, each bit predicted from the bits around it.
 - **few values** ([few.h](fast/few.h)): data of at most four byte values, such as DNA letters.
+- **hidden units** ([unit.h](fast/unit.h)): floats that are whole numbers of an unknown unit, read as those numbers.
+- **turned words** ([turn.h](fast/turn.h)): numbers with their high byte first, or that start between two words, put in the order
+  that the number models read. Before, such data took up to 2.4 times the space: a sound clip with its bytes swapped
+  took 642,783 bytes and now takes 269,881, about as much as with them in order.
 
-On the 25 real datasets it is 5,367,084 bytes: 52% smaller than zstd at the best level that keeps
-100 MB/s, 25% smaller than the Python engine, and 9.3% smaller than paq8px (5,917,203). Read that
+On the 25 real datasets it is 4,978,251 bytes: 56% smaller than zstd at the best level that keeps
+100 MB/s, 30% smaller than the Python engine, and 15.9% smaller than paq8px (5,917,203). Read that
 last number with care:
 
 | Datasets | Against paq8px |
 |---|---:|
-| all 25 | -9.3% |
-| without dickens.zip | -3.3% |
-| without dickens.zip and the two sound clips | +6.3% |
+| all 25 | -15.9% |
+| without dickens.zip | -10.6% |
+| without dickens.zip and the two sound clips | -2.6% |
+| without those and sao | +4.1% |
 
-It is smaller than paq8px on 10 of the 25: where the process was found, it wins by 1% to 51%
-(sound, photos, weather, jena.csv, osdb, pressure, the zip). On plain text it is 15% to 38% larger,
-and on machine code 37% to 52%, because there paq8px's hundreds of contexts have no short cut.
+It is smaller than paq8px on 11 of the 25: where the process was found, it wins by 1% to 51%
+(sound, photos, weather, jena.csv, osdb, pressure, the star catalog, the zip). On plain text it is 9% to 37% larger,
+and on program code 30% to 43%, because there paq8px's hundreds of contexts have no short cut. The
+worst is kennedy.xls, which is 77% larger, but that is 6 KB.
+
+Against programs of like speed it has the smallest output on every one of the 25 files. Each program ran as 400 processes of one thread
+(each dataset 16 times), 16 at once, while other work took about a third of the machine:
+
+| Program | Bytes | Compress MB/s | Decompress MB/s |
+|---|---:|---:|---:|
+| **ours** | **4,978,251** | 82-88 | 118-120 |
+| bsc -e2 -r -s | 8,807,352 | 142 | 192 |
+| bsc -e2 | 8,945,396 | 175 | 197 |
+| bzip2 -9 | 9,530,876 | 165 | 348 |
+| xz -9e | 9,532,108 | 41 | 742 |
+| brotli -q 11 | 9,590,220 | 7 | 1,323 |
+| zstd -19 | 10,243,311 | 56 | 2,631 |
+| zstd -16 | 10,811,842 | 93 | 3,018 |
+| brotli -q 9 | 10,837,061 | 148 | 1,396 |
+
+Against the best of bsc, bzip2, zstd -16 and brotli -q 9 for each file, it is 42% smaller in total, and 36% without the zip, the sound clips
+and sao. The least lead is on ecoli (1.2%), and text has 8% to 16%. The files are those that it was tuned on, and kanzi, bzip3, zpaq, mcm and OpenZL were
+not tried. It decompresses over 20 times slower than zstd.
 
 Speed, with many 1 MiB inputs at once on all 16 threads of a Ryzen 7 9800X3D: 105 to 111 MB/s
 compressing and 140 to 146 MB/s decompressing, in 11 runs of 8 copies of each file while other programs took about 17% of the
@@ -269,7 +299,22 @@ machine. When they took 29%, the build before did 93 and 114. On half of the cor
 itself, it compresses at 61 MB/s, so an idle machine should reach about 120. One input at a time on one
 thread is far slower, about 5 to 50 MB/s: the goal is met as throughput over many inputs.
 
-The build after that is 0.8% smaller. Side by side with the one above, it compressed at 105 MB/s
+Checkpoint 56, measured beside busy processes started for the purpose, by its share of the 16 threads:
+
+| Share | Compress MB/s | Decompress MB/s |
+|---|---|---|
+| 91-92% | 135 | 196-198 |
+| 71-74% | 106-112 | 153-160 |
+| 58-63% | 86-97 | 133-140 |
+
+So it needs about two thirds of this machine to compress at 100 MB/s. These rates and the sizes in FAST.md belong together: in
+both, each file has one thread. **One file spread over 2 or more threads comes out larger**, as it is coded in parts: 34 KB or 0.6% over
+the 25 datasets, all of it in 7 of them (sao +1.5%, kodim23 +3.5%), which leaves 10.6% under paq8px.
+
+The build of 2026-12-23 did 103 and 156 MB/s in the recorded benchmark, which began at a load of 21, 107 to 108 and 161 to 167 with 74% of the
+machine, 118 and 172 at best with 77%, and 94 and 144 with 65%.
+
+The build after checkpoint 56 is 0.8% smaller. Side by side with the one above, it compressed at 105 MB/s
 against 108, and decompressed at 149 against 138.
 
 What made it smaller costs no time for each byte:
@@ -288,6 +333,196 @@ What made it smaller costs no time for each byte:
   contexts together, so what is true now stops being true soon.
 - **Smaller tables in the code coder**, 13 MB a thread for 27. ooffice is 1.3% larger, but 16 threads
   no longer want five times the cache: decompression of the whole batch is 10% faster.
+
+The build after that is the same size and takes 7% less processor time (78 s against 84 for 16 copies
+of the files, both ways). In 8 runs of 16 copies each it compressed at 107 to 116 MB/s and decompressed
+at 160 to 175, with 79% to 84% of the machine; run in turns with it, the build above did 102 to 106 and
+152 to 164. What made it faster:
+
+- **A decision without tables.** The mixers of text, images and sound looked up a logarithm and a rate
+  for each counter. They now read the logarithm from the bits of a float, as the code coder did, and
+  divide for the rate: 3% less time for each of these kinds. Each step is rounded by itself, so all
+  builds agree.
+- **Smaller windows for estimates** of whether words or differences pay, and dropping a way that is
+  worse on the first window: 2%, with the same choices.
+- **Addresses of the code coder's slots found once**, 13 in a vector, for fetching them and for using
+  them: program code takes 5% less time to compress and 8% less to decompress.
+- **Counters of records fetched early** when compressing, as the next bytes are known: 3% on sao.
+
+Running 16 at once takes 1.5 times the cycles of running alone. This is about the same for loops that
+hardly touch memory as for those that do, so it comes from two threads sharing a core.
+
+**Undoing the line wrap** came next. Books are wrapped to a width by a fixed rule, so nearly all of their
+line breaks follow from the words, yet each cost bits, and split phrases that are alike. The rule
+explains 80% of the breaks between words in dickens and 64% in webster; most of the rest end a line on
+purpose. This made dickens 5.2% smaller, webster 3.9%, dickens.zip 4.8%, and four held-out books 4.5%, in
+no more time for the whole batch. Two details mattered. The width is in characters, not bytes: with
+curly quotes, one book went from 1,347 spaces against the rule to 23. And dickens.zip holds books of
+different widths, so one width for all was 0.4% worse there, and one from a sample 4.5%. A test makes
+the same prose with and without wrapping: the breaks cost 18 bytes of 86 KB.
+
+**A coder with 64-bit bounds** then took 5% less CPU time for the same size (76 s against 80 for 16 copies of
+all datasets). 32 bits are settled at once, so output is rare enough for a branch, where the 32-bit coder
+shifted bytes out after every bit. It is no longer the coder proved in `engine/coder`; a fuzz test of 40,000
+streams stands in for the proof. The change also showed a flaw: on ptt5, ranks or distance
+coding was chosen from samples of blank paper, 6 bytes against 6, and flipped at a cost of 5.7%. Ranks now have to
+win by at least 16 bytes.
+
+**More weights for the code model.** Its sixteen predictions were joined by two sets of weights, chosen by the
+bits so far and by the last byte. Two more sets, chosen by the byte before that and the one before
+that again, and a learning rate of half the size made ooffice 2.5% smaller, samba 0.8% and held-out
+programs 2.8%, for 1% more CPU time. All sets are added before the one product with the predictions, so a set costs
+a load, an addition and an update.
+
+**Learned automata in the code model** ([automaton.c](fast/automaton.c)). A context is usually the last few bytes, but in machine
+code what matters is where in an instruction one is, and of which kind. We didn't want to write that down for one
+processor, so it is learned. An idea of computational mechanics, the causal states of an "epsilon machine", is to
+merge all histories that say the same about the future. Starting from "the state is the last byte", each pair of
+state and byte is described by which bytes follow it at each of the next eight places, and k-means puts the 65,536 pairs into 256
+groups, which are the next states. After 25 rounds, a few seconds, the state leaves 3.85 bits of doubt about the next byte
+of the programs that it learned from, where the last byte, which also has 256 values, leaves 4.91. Looking eight places ahead gave better states than
+one, even to predict just the next byte (3.82 against 4.08).
+
+Two such automata took the place of two hashed contexts. A state picks its counters from a small table, so it needs
+no hash: held-out programs are 1.6% smaller and ooffice 0.7%, in 1% *less* CPU time. Samba is 0.1% larger.
+The tables, with the third one for text below, are 192 KB of prior knowledge, learned from programs, libraries and text files outside the benchmark, and the held-out programs come
+from the same system, so other kinds of programs will gain less, as ooffice, a Windows library, does. More
+contexts with the state in them, or weights chosen by it, added at most 0.1%.
+
+**One loop for each direction.** The coders asked "compress or decompress?" at every bit, kept the arithmetic coder's
+state in memory, and the compiler had left parts of the decoding loops as calls. Each main loop is now
+built twice, with the direction as a constant and the coder's state in registers. The bytes are the same, and it
+takes 3% less CPU time for the whole batch; decoding with the code model takes 30% less (240 to 167 ns a byte on dickens). The code model
+also asks for a whole byte after a match of 4 bytes, not 8, but only where that is 71% likely. That was tried
+before and left out as too slow; here it is 0.1% smaller and 4% to 7% faster. Together: 4% less CPU time.
+
+What the code model costs is mostly fixed: 3 contexts took 111 ns a byte on dickens, 7 took 113, and all 11 took 126. That
+matters since it beats sorting on more than programs. Forced on all streams it is 16% smaller on technical
+text, 4% on webster and 1% on dickens, but larger on reymont and nci, and it takes two to three times as long.
+
+**A slim code model for text** (`mixtx.h`). As that cost is mostly fixed, a second model halves the fixed part: 8 predictions
+for each bit and not 16. They are the byte before, four hashed contexts (the last 2, 3 and 4 bytes, and the last with the third
+last; the fourth has since made way for the second match below), an automaton, the match, and a bias. The automaton is a third one, learned from text after its words have become codes;
+it saves about 1%. On five streams of text it takes 60 ns a byte to compress and 74 to decompress, where the full
+model takes 84 and 111, and is 1% larger. Two samples of 16 KB choose: sorting, unless the slim model is 10.5% smaller, and then the full
+one if that is 3% smaller again. Programs mostly take the full one, technical text and some data the slim one, and novels stay with sorting.
+Together with smaller tables for the sorted text (0.02% larger, 0.5% less time), this is 0.4% smaller in total,
+almost all of it on mozilla (6.4%) and samba, and 2.5% smaller on the held-out files (technical text 7.4%), for 1.5% more
+CPU time than without it. At 7% and not 10% the total would be another 0.4% smaller, but for 16% more CPU time.
+
+**Rows of bits** (`bitcm.h`). A page in black and white was sorted by columns of bytes, though what a bit is depends on the bits
+around it. Now seven neighborhoods of 6 to 56 bits, some wide and some tall, predict each bit, and bytes in plain surroundings (82% of ptt5)
+are one decision. ptt5 went from 29,274 to 22,057 bytes. The shapes were searched for on three rendered pages and imitated scans of them, not on
+ptt5. On four other such pages the result is 14% to 71% smaller than before. It is tried where most bytes are all zeros or all ones and some length
+of row makes rows alike. ptt5 takes twice as long to decompress as before, about 36 ns a byte.
+Looking for an earlier place with the same surroundings, as for a letter that comes again, gave 0.3%: in a scan no letter is the same twice.
+
+**A key column in chained records** (`chain.h`). kennedy.xls holds a table of 227 columns, and in which of them a cell lies says most
+about it. The coder knew only the field to the left and the cell before. Now it estimates, from up to 16,384 records, which field best
+explains the others, codes that first, and gives each field it helps the key and the best partner coded before. 17,882 → 13,600 bytes.
+A made-up survey, now a test, showed two faults in the choice that kennedy.xls hid: the key was taken for noise, and so was the
+answer that it explains. No other real file of this kind was at hand, so how well it carries over isn't known.
+
+**A second match that forgives** (`mixcm.h`, `mixtx.h`). Both code models followed one earlier place, and dropped it at the first wrong byte.
+But in programs and source code often only a name or a number is another, and then the old place fits again. Aligners of genes
+go on past a mismatch, and so does this now: a match of 8 bytes or more that fails is followed until it has failed 8 times without 8 right bytes in a row between, with a prediction of its own beside the new match. To hold on to the old place *instead* of taking the new one
+made a program 3.5% smaller but text 1% larger, so both are kept. It took the place of one hashed context in each model, so there are fewer
+reads of memory. samba is 1.6% smaller, sum 1.2%, ooffice 0.3%.
+
+The choice between the models had an edge: a program for which the slim model was 9.7% smaller than sorting, and not 10%, never had the full one
+tried, which was 21% smaller. Now the full one is tried on a sample there too. That made one of two held-out technical texts choose a code model at last.
+Held-out files, both changes: 3.0% smaller (technical text 8.7%, programs 0.8%). CPU time: 1% more.
+
+**A better search for sound** (`lapped.h`). The curve of a block is searched for post by post, with lines from the best few levels at each. Which
+levels are best was judged by what led to them alone. Now what the next coefficient costs at that level counts too, which is known already. So most of
+the 64 levels at the first post fall away before a line is drawn, and 3 starts do at a post and not 5. With one instruction for an addition
+that stops at the top, compressing the two clips takes about 17% fewer cycles, and they are 2.2% and 0.7% smaller. Only these two clips were at hand to tune it on.
+What did not help: to score curves on a sample of the coefficients (each is needed to tell the steps apart, and the full
+search ran 1.6 times as often); to drop curves that a bound shows can't win (it comes too late); to begin where the last block began.
+
+**Noise goes a byte at a time.** A column of records that the model can't predict was sent as 8 separate even bits. `code_byte` in
+`coder.h` sends the byte in one step, at the same size: sao takes 11% fewer cycles each way.
+
+**Hidden units** ([unit.h](fast/unit.h)). The question was whether functions that interfere could reproduce data, with only their numbers
+recorded, for data of any kind. The simplest function of all gave the largest gain so far. Each float in sao is a whole number times a constant:
+the angles were read in thousandths of a second or hundredths of an arc second, and stored in radians. Multiplying by such a constant
+smears its bits over the whole float, and they look like noise.
+
+The constant is found from the values alone. Gaps between sorted values are whole numbers of it too, so Euclid's algorithm on two gaps, stopped
+where only rounding is left, gives what they have in common, and longer spans then sharpen it. It works for each offset in a record, for all divisors of
+the data's periods, and nothing in it knows about stars, angles or this file. The column becomes its whole numbers, or their differences, with a
+byte for how many last places the float is off, if more than 1% are. Data with no floats fails a check of 24 neighbors, and text is told from floats by
+its last bytes, which take a dozen values and not all 256.
+
+| | before | after |
+|---|---|---|
+| sao | 549,469 | 299,758 |
+| three other MiB of the full catalog | 550,709 / 548,707 / 506,851 | 292,858 / 293,538 / 279,726 |
+
+That is 45% to 47%, and sao takes 18% fewer cycles, as fewer bytes are left to model. paq8px takes 541,232 bytes for it. How often such columns
+occur elsewhere isn't known: of the 25 datasets one more has a unit, pressure-f64 (k / 100), which the model for decimals handled already, and none of the held-out
+files has any. A value is one product or one quotient of two doubles, which IEEE 754 fixes to the bit, so it doesn't depend on the machine.
+The last places of the two columns of doubles, 2.4 bits each, stay: twenty ways to convert hours, minutes and seconds to radians gave none exactly.
+
+**Less work in the search, with the same output.** About 23% of the time to compress the 25 files goes to searching, going by how much longer it takes than decompressing. Five
+places did more than they had to, and every file comes out the same to the byte:
+
+- `fit_block` summed the products of each pair of past samples. Such a sum is nearly the one for the pair a sample earlier, so only the first
+  column is added up now and the rest follows by one product more and one less. It is exact, as it is used only where whole numbers can't
+  overflow. weather-14ch takes 10% fewer cycles, with the next one.
+- `dv_dot` added into one vector, so that each addition waited for the last. Four side by side don't: jena.csv 6%.
+- `lt_learn` went over the image's pixels up to 54 times, and picked out the usable ones each time. They are packed once, and added up in vectors: kodim23 7%.
+- `lt_assign` leaves out candidates that are already farther than the best one: 1%.
+- The search for deflate streams stops reading a table of code lengths once they ask for more than the whole code space: 0.3% to 0.9% where it helps.
+
+In all that is 1.3% fewer cycles for compressing. Checking the pixels of `lt_assign` in vectors did nothing, as the time goes to the few that fail.
+
+**Why program code is so far behind paq8px.** The slice of ooffice is 32-bit x86 code from end to end. Sizes with paq8px at level 7:
+
+| ooffice | paq8px | this engine |
+|---|---|---|
+| with its neural net | 259,679 | |
+| without | 266,892 | 342,099 |
+| without, every byte value renamed | 349,653 | 418,877 |
+
+The net is worth 3%. Renaming hides what either knows about x86: that costs paq8px 31% and this engine 22%, and paq8px still leads by 17%.
+So most of the gap is not knowledge of the processor. As a test only, the model was given contexts from a perfect decoder, `objdump`: which instruction a byte
+is in, what came of it so far, and the ones before. Five of them in place of others gave 2.5% on ooffice, and 1.6% and 3.1% on two other files.
+That bounds what larger automata could add. The rest is the number of predictions: hundreds for each bit against 16.
+
+Better teachers for the automata were free, though. They had learned from raw 64-bit Linux programs. Now 28 pieces of 32-bit code are added, from Linux
+libraries and Wine's, and all are taken as the model sees them, with absolute addresses. ooffice is 0.4% smaller, held-out programs 0.3%, and six
+32-bit files that were kept apart 1.1% to 2.2%.
+
+**A context that is a memory** (`tx_past` in `mixtx.h`). Contexts were stretches of the data: the last two, three or four bytes. The slim model's
+third is now the byte before and *what came after it the last two times*. After a quote mark, say, that tells which name is due. It
+took the place of the last four bytes, which the two matches cover well enough, and costs a table of 512 bytes. samba is 1.4% smaller,
+mozilla 0.5%, held-out technical text 0.6%, and nine held-out kinds of source, markup and settings 0.4% to 1.7%, in the same time. On prose it is up to 1.7% worse than the four bytes were, but prose goes to
+the sorting coder. (Contexts from past outcomes are known from paq8's "indirect" models. New here is that one can replace a longer
+context, where only three are affordable.) Of 23 forms tried, with pairs, automaton states and longer memories, the simplest was best.
+
+In the full model for programs it isn't worth it: 1% on the files that it was chosen on when keyed by the automata, which learned from those same files, but
+0.1% to 0.2% on others. Forgetting rates picked for each file could gain 0.2% to 0.6% at the very most, by hundreds of trials on the file itself, so that
+was not built.
+
+**How soon each counter forgets.** All counters of the code models moved by at least a 16th of the error, however often they were asked. Now each
+prediction has its own floor (`MX_MOST`, `TX_MOST`), searched for one at a time on the training files. In the slim model only the
+counters of the byte before want to learn faster: samba is 0.9% smaller, mozilla 0.6%, prose the same. In the full one 6 of 15 do: held-out programs are 0.5% smaller, but
+ooffice is 0.1% larger. It takes no time, as a constant became a table.
+
+Weights chosen by an automaton's state in place of the third byte back gave held-out programs another 0.2%, but made ooffice 0.1% and sum 0.6% larger. The
+held-out programs come from the system that the automata learned from and those two don't, so it was left out.
+
+The choice of model had a sharp edge again: after one window at 93.1% of the size of sorting, where 93.0% was the limit, a held-out text was given up
+and came out 20% larger. One window is too noisy for that, so the limit is now 96% (`TX_FAR`), and the second window decides.
+
+**No slim model for program code.** ooffice is 4% of the data and about 13% of the time, as it takes the full model with 16 predictions a
+bit. The slim one with 8, and three contexts searched for on ten other programs, gives 407,755 bytes for ooffice's stream where the full one gives
+383,809 (+6.2%), and is 5.4% larger over ooffice, sum and five held-out programs. Too much to give up for the time.
+
+**No gain from a warm start or finer probabilities.** To begin the code models with what they learn from this project's own
+source and machine code changed files by -0.2% to +5.7%, nearly all for the worse: they learn within a few KB, and other data is in the way. Probabilities
+of 16 bits and not 12 at the coder saved 20 bytes in all. Large pages of memory are in use already, and misses in the tables of addresses are rare.
 
 The 7% of compression cycles before that came from a profile by source line, with the output unchanged to
 the byte. The slow lines had flaws in common: small writes read back at once as one wide vector,
@@ -393,10 +628,29 @@ What did not help the later version:
 
 - Renumbering the byte values so that alike bytes are neighbors, ahead of the transform: up to 76%
   larger.
+- Eight predictions and not four for each decision of the text coder, with hints from three bytes in the list, from the run
+  before, and from longer histories: 0.01% smaller. After sorting, such hints are used up.
+- One decision for the next eight bytes of a long match in the code model: 0.01% larger and no faster.
+- In the code model, weighing each counter by how often it was asked: larger by up to 1% if young counters count less,
+  and no better if they count more. The learned weights make up for it already.
+- In the code model, a prediction for each set of weights, joined by a second mixer: no smaller than adding
+  the sets, and 45% slower. A last correction of the prediction gave less than one more set of weights.
+- Leaving out any one of its thirteen contexts, as they were then: 0.2% to 1% larger, for at most 3% less time.
+- Profile-guided compilation: 1.5% less CPU time at best.
+- In the code model, asking "is it the byte after the match?" only where that is likely: 0.6% to 0.8% smaller,
+  but 5% to 9% more CPU time, as more bytes are then coded bit by bit. With one slot for each context and not
+  two it is 0.3% smaller for 3% more. It is used now, from shorter matches and with a lower bar, which is faster (above).
+- Leaving out the space between two words that both have codes, where nothing else could stand: text
+  is 2% to 3% larger, and no faster. After sorting, a space costs next to nothing and lines up what is around it.
+- Line breaks before an indent or a comment sign, by the same rule as above: at most about 1% on xml, by count, so
+  it was not built.
 - Reading DNA on the opposite strand too, reversed and with the letters swapped in pairs: 0.1% on
   ecoli, as 1 MiB holds few such copies. Contexts of 12 letters give 0.6%, but take 134 MB a thread.
 - In the code coder, one question for a byte that a context has seen several times: 1% larger, for 5%
   less time.
+- Probabilities of 16 bits for the range coder in place of 12, with a wider range: within 0.02%.
+- Starting the search for a sound block's curve from the curve of the block before: 1% less time on
+  sound, and worse curves when the bound is tight.
 - Dropping a plan after one trial window. One window is often not like the rest: kodim01 grew
   2.9 times.
 - Keeping the coder's state in registers, and updating counters with one vector division: fewer
@@ -404,6 +658,70 @@ What did not help the later version:
 - Profile-guided builds and other compiler flags: no difference beyond noise.
 - Judging the code coder's predictions by their confidence, and refining its output: under 0.3%, for
   14% more time.
+
+### Faults that the benchmark could not show
+
+On 2026-12-23 the engine turned out not to be lossless on some inputs outside the benchmark. All of the following are fixed, and
+each has a test that fails on the code before.
+
+| Fault | What happened | Since |
+|---|---|---|
+| Values with gaps, 256 to 1,023 rows | the compressor never ended | commit 026022e or before |
+| Values with gaps, more than fit a signed word when counted from 0 (128 in a byte) | wrong bytes, and no error | the same |
+| Turned words, when nothing helped and the data was stored | the turned data was stored, so wrong bytes | the same day, never committed |
+| A byte coded at once while the coder's bounds lie close on both sides of a multiple of 2^32 | wrong bytes, by estimate once in 64 MB of such output | after 026022e, never committed |
+
+They had stayed hidden because nearly every test was a well-formed file of 1 MiB. What changed:
+
+- [fast/forge.py](fast/forge.py) makes up data of every kind that the engine has a path for, in random shapes, joined and cut at
+  random. In its first 1,200 inputs the build that had passed all other checks gave back 4 wrong. The tests run 240 inputs each time.
+- The stream has a checksum of 4 bytes, 100 bytes over the 25 datasets. The decoder writes nothing if it doesn't match.
+- 150,000 such inputs came back exact from the fixed builds. A build with checks for memory faults and undefined behavior
+  first found nine places where whole numbers could overflow. They gave no wrong output, and are defined now.
+- The engine still has no proof. Only the coder of the Rattle port has one, and this engine's coder is another.
+
+### Choosing better
+
+The trials read small windows, so they can be misled. On the benchmark and held-out files together, wrong choices cost 1.5% against the
+best plan for each file. These changes brought that to 0.5% or less, and matter more outside the benchmark than on it:
+
+- Three windows, not at even fractions of the data. Two at the start and the exact middle both fell on the black margins of a pair of
+  MRI scans. Held-out scans are 20% to 26% smaller for it.
+- A second look: when a plan for tables wins on the windows, the plain transform is tried on all of the data as well. One held-out
+  program went from 113,079 to 32,850 bytes.
+- The start of a table's rows behind a header, found as the split of the columns whose steps have the least determinant of
+  covariance. Weather data behind 56 bytes of text went from 241,371 to 106,647 bytes, against 106,591 without the text.
+- A picture's row length is looked for by likeness of values too, as a smooth picture repeats no bytes.
+
+### Functions that interfere
+
+The question was whether several functions, added up, can reproduce data, so that only their numbers need storing. It was tried on every
+kind of data here, with sums, XORs and products of periodic sequences, waves with a start and an end, Walsh functions, and matrices of low
+rank. As stated it beats the engine on no real file:
+
+| Data | Most that it gave |
+|---|---|
+| Text | under 50 bytes |
+| Programs | 0.08% |
+| Sound and measurements | 353 bytes, on pressure |
+| Tables | nothing, but for hidden units (below) |
+| Pictures | nothing by blocks of cosines, low rank or copies of themselves: 9% to 51% more bits than prediction, by estimate |
+
+The reason is general. A sum of K waves obeys a recurrence with 2K terms. A predictor that adapts learns those terms from the data that it has
+decoded, and pays nothing for amplitude, phase, start and end. Functions with stored numbers would win for several steady tones
+under noise through a whole file (by estimate 66,000 bytes against the engine's 155,000 on made-up data), and no file here is like that.
+
+Two relatives of the idea do pay:
+
+- **One function with a hidden constant**: hidden units, above. sao went from 549,469 to 299,758 bytes. Its last places are an exact function of
+  the whole numbers too, which would save another 21,900 bytes. That isn't built in: it only fits angles and times that were
+  once packed in base 100, and the constants would have to be written into the engine.
+- **The recurrence in place of the waves**: the picture predictor above, with 39 pixels where it had 9. The MRI scan went from
+  177,186 to 162,787 bytes, since it was filled in from a smaller one by Fourier waves. Photos gain 0.5% to 0.8%, X-rays 0.1%. The part that
+  comes from the rows above is computed for a row at a time, so decoding is no slower.
+
+A matrix of low rank inside the mixing model (context by next bit) gave 0.05% to 0.7% in a trial model, for 15% to 20% more time there. Pixel weights from
+a variogram, which would be cheaper to find than by least squares, took up to 62% more bits on scans.
 
 ## Caveats
 

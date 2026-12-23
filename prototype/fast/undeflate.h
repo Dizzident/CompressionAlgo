@@ -140,16 +140,22 @@ static int64_t df_lengths(const uint8_t *in, int64_t n, int64_t b, uint8_t *len,
         for (uint32_t m = of[l]; m; m &= m - 1) { const int k = __builtin_ctz(m); T[rev[k]] = (uint8_t)(k << 3 | l); }
         if (l < 7) memcpy(T + (1 << l), T, (size_t)1 << l);
     }
+    int32_t room = 1 << 15;                          // the share of the code space that is left: data that is no stream soon asks for more
     while (i < hl + hd) {
         v = df_peek(in, n, b);
         int e = T[v & 127], l = e & 7, s = e >> 3;
         b += l; v >>= l;
-        if (s < 16) { len[i++] = (uint8_t)s; continue; }
+        if (s < 16) {
+            if (s && i < hl && (room -= 1 << (15 - s)) < 0) return -1;
+            len[i++] = (uint8_t)s;
+            continue;
+        }
         int rep, x = 0;
         if (s == 16) { if (!i) return -1; x = len[i - 1]; rep = 3 + (int)(v & 3); b += 2; }
         else if (s == 17) { rep = 3 + (int)(v & 7); b += 3; }
         else { rep = 11 + (int)(v & 127); b += 7; }
         if (i + rep > hl + hd) return -1;
+        if (x && i + rep <= hl && (room -= rep << (15 - x)) < 0) return -1;
         while (rep--) len[i++] = (uint8_t)x;
     }
     if (b > 8 * n || len[256] == 0) return -1;

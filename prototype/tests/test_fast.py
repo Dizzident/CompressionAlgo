@@ -10,6 +10,7 @@ import random
 import shutil
 import struct
 import subprocess
+import sys
 import zlib
 from pathlib import Path
 
@@ -17,6 +18,8 @@ import numpy as np
 import pytest
 
 FAST = Path(__file__).resolve().parent.parent / "fast"
+sys.path.insert(0, str(FAST))
+import forge  # noqa: E402
 
 
 def build(out, *flags):
@@ -388,6 +391,119 @@ def letters(n: int, values: bytes, seed: int = 23) -> bytes:
     return bytes(out)
 
 
+def wrapped(n: int, widths: list[int], end: str = "\n", seed: int = 23, accents: bool = False) -> bytes:
+    """Paragraphs of prose, each part wrapped to a width of its own. A width of 0: not wrapped."""
+    rng = random.Random(seed)
+    words = " ".join(prose(n, seed=seed).decode("latin1").split()).encode("ascii", "ignore").decode().split()
+    if accents:
+        words = [w.replace("e", "\u00e9").replace("'", "\u2019") if rng.random() < 0.3 else w for w in words]
+    out, k = [], 0
+    for width in widths:
+        part = words[k:k + len(words) // len(widths)]
+        k += len(part)
+        while part:
+            m = rng.randint(20, 150)
+            line = ""
+            for w in part[:m]:
+                if line and width and len(line) + 1 + len(w) > width:
+                    out.append(line + end)
+                    line = w
+                else:
+                    line += " " * bool(line) + w
+            out.append(line + end + end)
+            part = part[m:]
+    return "".join(out).encode()
+
+
+CASES["wrapped"] = wrapped(300_000, [72])
+CASES["wrapped, not"] = wrapped(300_000, [0])
+CASES["wrapped by many hands"] = wrapped(500_000, [60, 0, 78, 66], " \r\n")
+CASES["wrapped, with accents"] = wrapped(300_000, [70], "\r\n", accents=True)
+CASES["wrapped, every byte used"] = wrapped(100_000, [72]) + bytes(range(256)) * 2
+
+
+def page(rows: int, width: int, seed: int = 31) -> bytes:
+    """Strokes in black on white, with rough edges: rows of bits."""
+    r = random.Random(seed)
+    out = bytearray(rows * width)
+    for _ in range(rows // 2):
+        x, y, slope, thick, height = r.randrange(width * 8), r.randrange(rows), r.uniform(-1, 1), r.randrange(2, 9), r.randrange(10, 40)
+        for k in range(height):
+            left = int(x + k * slope + r.random())
+            for b in range(left, left + thick):
+                if y + k < rows and 0 <= b < width * 8:
+                    out[(y + k) * width + b // 8] |= 128 >> b % 8
+    return bytes(out)
+
+
+def survey(rows: int, questions: int, seed: int = 32) -> bytes:
+    """Chained records, one for each answer of a table: which question it is says most about the answer.
+    What stands between them says nothing."""
+    r = random.Random(seed)
+    likes = [[r.randrange(1, 60) for _ in range(3)] for _ in range(questions)]
+    out = bytearray()
+    for i in range(rows):
+        for q in range(questions):
+            out += bytes([5, 0, 9, 0]) + i.to_bytes(2, "little") + bytes([q, 0, r.randrange(40), 0]) + bytes([r.choice(likes[q]) if r.random() < .9 else 0, 0, 0])
+    return bytes(out)
+
+
+def hidden_units(rows: int, head: int = 28, noise: bool = False, seed: int = 41) -> bytes:
+    """Records with floats that are whole numbers of a unit: two of 8 bytes, one of them with a few -0.0, NaN and
+    values far off, and one of 4. With noise, the same without any unit."""
+    r = random.Random(seed)
+    out, at = bytearray(r.randbytes(head)), 0
+    a, b, c = math.pi / 648000, 0.0254 / 7, 1 / 3600
+    for i in range(rows):
+        at += r.randrange(3000)
+        deep = r.randrange(-9_000_000, 9_000_000)
+        odd = {0: -0.0, 1: math.nan, 2: 1e12 + 1 / 3}.get(r.randrange(400))
+        x, y, z = at * a, deep * b if odd is None else odd, r.randrange(-4000, 4000) * c
+        if noise:
+            x, y, z = r.gauss(1, 0.2), r.gauss(0, 5), r.gauss(0, 1)
+        out += struct.pack("<dd2shf", x, y, b"AG"[r.randrange(2):][:1] + b"0", r.randrange(600, 900), z)
+    return bytes(out) + b"end"
+
+
+CASES["hidden units"] = hidden_units(12_000)
+CASES["hidden units, no header"] = hidden_units(3_000, 0)
+CASES["hidden units, none"] = hidden_units(6_000, noise=True)
+CASES["hidden unit, one column"] = b"".join(struct.pack("<f", round(4000 * math.sin(i / 90)) * 0.0174532925) for i in range(40_000))
+def scans(rows: int, width: int, count: int, seed: int = 43) -> bytes:
+    """Pictures of 12 bits in words of 16, each with a black margin, so that all of them begin with nearly nothing."""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:rows, 0:width]
+    fy, fx = np.meshgrid(np.fft.fftfreq(rows), np.fft.rfftfreq(width), indexing="ij")
+    out = []
+    for _ in range(count):
+        texture = np.fft.irfft2(np.fft.rfft2(rng.normal(0, 1, (rows, width))) / (0.01 + np.hypot(fy, fx)) ** 1.5, (rows, width))
+        body = np.exp(-(((y - rows / 2) / (rows / 3.2)) ** 8) - ((x - width / 2) / (width / 2.6)) ** 8)
+        out.append(np.round(body * (900 + 250 * texture / texture.std()).clip(0, 4000) + np.abs(rng.normal(0, 1.5, body.shape))).astype("<u2").tobytes())
+    return b"".join(out)
+
+
+def readings(kind: str) -> tuple[bytes, int]:
+    """Data that is made of words, and how long they are."""
+    if kind == "sound":
+        t = np.arange(150_000)
+        rng = np.random.default_rng(44)
+        return np.round(6000 * np.sin(t / 9) + 3000 * np.sin(t / 23.7) + rng.normal(0, 20, t.size)).astype("<i2").tobytes(), 2
+    if kind == "picture":
+        return scans(400, 300, 1), 2
+    if kind == "table":
+        return computed_columns(8_000), 4
+    return decimals(30_000, 8)[:240_000], 8
+
+
+CASES["source code"] = b"".join((Path(__file__).parent.parent / "fast" / f).read_bytes() for f in ("fast.c", "dc.h", "chain.h", "lapped.h", "lattice.h", "undeflate.h"))   # takes the slim model
+for rows in (90, 260, 500, 1000, 1030):                    # few enough that a thousandth of them is none
+    CASES[f"values with gaps, {rows}"] = with_gaps(rows)
+    CASES[f"values with gaps, {rows}, high byte first"] = np.frombuffer(with_gaps(rows), "<i4").astype(">i4").tobytes()
+CASES["scans"] = scans(256, 256, 2)
+CASES["table, then code"] = b"".join(b"0x%04X\t0x%04X\t#CJK UNIFIED IDEOGRAPH\n" % (i, i * 7 % 65536) for i in range(3000)) + CASES["source code"] * 2
+CASES["page"] = page(1500, 200)
+CASES["page, cut"] = page(900, 61)[:-7]
+CASES["survey"] = survey(60, 200)
 CASES["machine code"] = machine(200_000)
 CASES["machine code, 64 KB"] = machine(1 << 16)
 CASES["machine code, 64 KB and 1"] = machine((1 << 16) + 1)
@@ -414,7 +530,7 @@ CASES["lzw pictures"] = pictures()
 
 MOST = {
     "chained records": 0.39, "chained records, low byte first": 0.39,
-    "spaced lines": 0.161,
+    "hidden units": 0.32, "hidden unit, one column": 0.055, "spaced lines": 0.161, "page": 0.024, "survey": 0.085,
     "relative fields": 0.55, "relative fields, high byte first": 0.55,
     "hidden colors": 0.31, "hidden spectra": 0.22, "computed columns": 0.12, "values with gaps": 0.35,
     "deflated, level 1 to 9": 0.35, "deflated, flushed": 0.5, "deflated twice": 0.5, "lzw pictures": 0.5,
@@ -425,8 +541,52 @@ MOST = {
 def test_origin_is_found(binary, tmp_path, name):
     src, packed = tmp_path / "in", tmp_path / "packed"
     src.write_bytes(CASES[name])
-    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True)
+    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
     assert packed.stat().st_size < MOST[name] * len(CASES[name])
+
+
+@pytest.mark.parametrize("kind", ["sound", "picture", "table", "decimals"])
+def test_order_and_place_of_bytes_are_free(binary, tmp_path, kind):
+    """The same numbers take the same room with the high byte first, or after a header of any length."""
+    data, w = readings(kind)
+    head = bytes(range(65, 91)) * 3
+    ways = {"plain": data, "swapped": np.frombuffer(data, f"<u{w}").astype(f">u{w}").tobytes()}
+    ways |= {f"after {k}": head[:k] + data for k in (1, 3, w, 4 * w, 5 * w + 1)}
+    ways["swapped after 7"] = head[:7] + ways["swapped"]
+    size = {}
+    for name, d in ways.items():
+        src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+        src.write_bytes(d)
+        subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=60)
+        subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=60)
+        assert back.read_bytes() == d
+        size[name] = packed.stat().st_size
+    slack = 1.02 if kind != "table" else 1.22                # a row of a header still costs a small table something
+    assert max(size.values()) < slack * size["plain"] + 120, size
+
+
+def test_model_fits_all_of_the_data(binary, tmp_path):
+    """Trials read small windows. What they show must not decide for the rest: a table before source code, or
+    pictures that all begin with a black margin."""
+    size = {}
+    for name, d in {"table": CASES["table, then code"][: -2 * len(CASES["source code"])], "code": CASES["source code"] * 2,
+                    "both": CASES["table, then code"], "scan": scans(256, 256, 1), "scans": scans(256, 256, 2)}.items():
+        src, packed = tmp_path / "in", tmp_path / "packed"
+        src.write_bytes(d)
+        subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=60)
+        size[name] = packed.stat().st_size
+    assert size["both"] < 1.05 * (size["table"] + size["code"]), size
+    assert size["scans"] < 2.05 * size["scan"], size
+
+
+def test_line_breaks_are_free(binary, tmp_path):
+    size = {}
+    for name in ("wrapped", "wrapped, not"):
+        src, packed = tmp_path / "in", tmp_path / "packed"
+        src.write_bytes(CASES[name])
+        subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
+        size[name] = packed.stat().st_size
+    assert size["wrapped"] < 1.01 * size["wrapped, not"]
 
 
 @pytest.mark.skipif(not shutil.which("7z"), reason="7z makes deflate streams of least cost")
@@ -436,9 +596,9 @@ def test_least_cost_deflate(binary, tmp_path, level):
     data = CASES["csv numbers"] + CASES["text"]
     plain.write_bytes(data)
     archive_path = tmp_path / "a.zip"
-    subprocess.run(["7z", "a", "-tzip", f"-mx={level}", str(archive_path), str(plain)], check=True, capture_output=True)
-    subprocess.run([str(binary), "c", str(archive_path), str(packed)], check=True, capture_output=True)
-    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True)
+    subprocess.run(["7z", "a", "-tzip", f"-mx={level}", str(archive_path), str(plain)], check=True, capture_output=True, timeout=120)
+    subprocess.run([str(binary), "c", str(archive_path), str(packed)], check=True, capture_output=True, timeout=120)
+    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
     assert back.read_bytes() == archive_path.read_bytes()
     assert packed.stat().st_size < 0.85 * archive_path.stat().st_size
 
@@ -448,12 +608,93 @@ def test_round_trip(binary, tmp_path, name):
     data = CASES[name]
     src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
     src.write_bytes(data)
-    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True)
-    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True)
+    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
+    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
     assert back.read_bytes() == data
     assert packed.stat().st_size <= len(data) + 16
     if name == "random, twice":
         assert packed.stat().st_size < len(data) * 0.6
+
+
+def test_short_pieces(binary, tmp_path):
+    """Whatever is done to the data on the way, storing it when nothing helps has to store what was given. Short pieces of a formula
+    in words of 32 bits, cut anywhere, look as if turning the words round helps, and then it doesn't."""
+    t = np.arange(1 << 18, dtype=np.int64)
+    whole = ((3 * t ** 3 - 50 * t ** 2 + 7 * t - 9) & 0xFFFFFFFF).astype("<u4").tobytes()
+    rng = random.Random(51)
+    spots = [(99931, 10309), (762948, 9471)]          # these two came back wrong once
+    spots += [(rng.randrange(len(whole) - 80000), int(4096 * 2 ** (rng.random() * 4))) for _ in range(150)]
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    for at, size in spots:
+        src.write_bytes(whole[at:at + size])
+        subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=30)
+        subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=30)
+        assert back.read_bytes() == whole[at:at + size], (at, size)
+        assert packed.stat().st_size <= size + 16, (at, size)
+
+
+def test_made_up_data(binary):
+    """Random structure of every kind. `python fast/forge.py` runs far more of it."""
+    assert forge.run(str(binary), 240, 101) == []
+
+
+@pytest.mark.parametrize("width, values", [(1, 120), (1, 200), (1, 250), (2, 300), (2, 40000)])
+def test_many_values_with_gaps(binary, tmp_path, width, values):
+    """Their ranks have to fit the words that they are kept in: more than 128 don't fit a signed byte, counted from 0."""
+    rng = np.random.default_rng(52)
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    for rows in (300, 700, 1023, 1024, 5000, 20000, 60000):
+        known = np.sort(rng.choice(1 << 8 * width, values, False)) - (1 << 8 * width - 1)
+        at = np.clip(np.cumsum(rng.normal(0, values / 60, rows)) + values / 2, 0, values - 1).astype(int)
+        x = known[at].astype(f"<i{width}")
+        for data in (x.tobytes(), np.stack([x, rng.integers(0, 1 << 8 * width, rows).astype(f"<u{width}").view(x.dtype)], 1).tobytes()):
+            src.write_bytes(data)
+            subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=30)
+            subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=30)
+            assert back.read_bytes() == data, rows
+
+
+def test_coder_between_close_bounds(tmp_path):
+    """The coder's bounds can come to lie close together on both sides of a multiple of 2^32. A byte has to pass there too."""
+    source = tmp_path / "close.c"
+    source.write_text("""
+#include "coder.h"
+int main(void) {
+    for (int r = 1; r < 2048; r++) for (int byte = 0; byte < 256; byte += 5) {
+        uint8_t b[256] = {0};
+        const uint64_t x1 = (7ull << 32) - 1 - r / 2, x2 = x1 + r;
+        if ((x1 ^ x2) >> 32 == 0) continue;
+        Coder c, d;
+        coder_init_enc(&c, b);
+        c.x1 = x1; c.x2 = x2;
+        code_byte(&c, byte);
+        for (int k = 0; k < 6; k++) code_byte(&c, 37 * k);
+        code(&c, 1, 900);
+        coder_init_dec(&d, b, coder_finish(&c));
+        d.x1 = x1; d.x2 = x2;
+        if (code_byte(&d, 0) != byte) return 1;
+        for (int k = 0; k < 6; k++) if (code_byte(&d, 0) != 37 * k) return 2;
+        if (!code(&d, 0, 900)) return 3;
+    }
+    return 0;
+}""")
+    if not shutil.which("cc"):
+        pytest.skip("no C compiler")
+    subprocess.run(["cc", "-O1", f"-I{FAST}", str(source), "-o", str(tmp_path / "close")], check=True, capture_output=True)
+    assert subprocess.run([str(tmp_path / "close")], timeout=60).returncode == 0
+
+
+def test_damage_is_noticed(binary, tmp_path):
+    """The stream has a checksum, so the decoder never hands out wrong bytes as if they were right."""
+    data = CASES["text"]
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=30)
+    whole = packed.read_bytes()
+    for at in (len(whole) // 3, len(whole) // 2, len(whole) - 40):
+        packed.write_bytes(whole[:at] + bytes([whole[at] ^ 8]) + whole[at + 1:])
+        r = subprocess.run([str(binary), "d", str(packed), str(back)], capture_output=True, timeout=30)
+        assert r.returncode == 1 and not back.exists(), at
 
 
 # The bwt path has two coders, and picks one by trial; each is forced here in turn.
@@ -465,7 +706,7 @@ def test_bwt_coders(binary, tmp_path, name, coder):
     src.write_bytes(data)
     env = dict(os.environ, FAST_DC=coder)
     subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, env=env)
-    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True)
+    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
     assert back.read_bytes() == data
 
 
@@ -476,6 +717,6 @@ def test_other_build(binary, plain_binary, tmp_path, name):
     src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
     src.write_bytes(data)
     for one, other in ((binary, plain_binary), (plain_binary, binary)):
-        subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True)
-        subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True)
+        subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
+        subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
         assert back.read_bytes() == data

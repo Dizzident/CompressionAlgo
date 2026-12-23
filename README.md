@@ -11,9 +11,11 @@ It is not the best known, though: paq8px is smaller on 24 of the 25, and 17% sma
 ([`OPPONENTS.md`](prototype/results/OPPONENTS.md)).
 A separate engine in C, [`prototype/fast/`](prototype/FINDINGS.md#a-fast-engine), aims at
 100 MB/s each way and at 8% less than paq8px ([`FAST.md`](prototype/results/FAST.md)). In total it is
-9.3% smaller than paq8px, but unevenly: it is smaller on 10 of the 25 datasets, and most of the lead
-is one zip file and two sound clips. With many inputs at once on 16 threads
-it compresses at about 105 MB/s and decompresses at about 149 MB/s, with 18% of the machine busy with other work.
+15.9% smaller than paq8px, but unevenly: it is smaller on 11 of the 25 datasets, and most of the lead
+is one zip file, a star catalog and two sound clips. Without those four it is 4.1% larger. With many inputs at once on 16 threads
+it compresses at 103 to 118 MB/s and decompresses at 156 to 172 MB/s with about three quarters of the machine to itself. With 65% it
+compresses at 94. Versions up to commit 026022e could hang on some tables or restore them wrongly
+([what happened](prototype/FINDINGS.md#faults-that-the-benchmark-could-not-show)); don't use those.
 In Rattle, [`engine/`](engine/README.md) has a proved arithmetic coder and a small whole compressor
 whose round trip is proved for every input.
 

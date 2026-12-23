@@ -5,7 +5,7 @@
     uv run python fast/bench.py --zstd      # also measure zstd levels 1-12 again
 
 The fast engine is measured two ways. `bench1` codes each dataset on one thread, decodes it in the
-same process and compares the bytes. `batch` codes the 25 real datasets four times over on all
+same process and compares the bytes. `batch` codes the 25 real datasets sixteen times over on all
 threads at once, decodes them and compares them: its wall-clock rate is the engine's throughput on
 this machine. zstd is measured with its own benchmark on one thread, at each level from 1 to 12, and
 the baseline takes the smallest output of a level that keeps 100 MB/s both ways.
@@ -100,7 +100,7 @@ def main():
     one = subprocess.run([str(BINARY), "bench1", *[str(SLICES / f"{n}.bin") for n in names]], env=env,
                          stdout=subprocess.PIPE, text=True)
     rows = parse(one.stdout)
-    files = [str(SLICES / f"{n}.bin") for n in real] * 4
+    files = [str(SLICES / f"{n}.bin") for n in real] * 16
     through = {"threads": args.threads, "runs": args.runs, "compress_mbs": 0.0, "decompress_mbs": 0.0,
                "verified": True}
     for _ in range(args.runs):
@@ -132,7 +132,7 @@ def main():
           f"that gives the smallest output while keeping {FLOOR:.0f} MB/s both ways on one thread; best known is",
           "paq8px ([OPPONENTS.md](OPPONENTS.md)); ours is the Python engine.", "",
           f"Failed round trips: {', '.join(failed) or 'none'}.", "",
-          f"Throughput, all {len(real)} real datasets four times over on {through['threads']} threads, the fastest "
+          f"Throughput, all {len(real)} real datasets sixteen times over on {through['threads']} threads, the fastest "
           f"of {through['runs']} runs: "
           f"compress {through['compress_mbs']:.1f} MB/s, decompress {through['decompress_mbs']:.1f} MB/s"
           f"{'' if through['verified'] else ', SOME ROUND TRIPS FAILED'}. "

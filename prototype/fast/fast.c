@@ -30,11 +30,13 @@
 #include <time.h>
 #include <zstd.h>
 
+#include "mix8.h"
 #include "bwtcm.h"
 #include "coder.h"
 #include "reccm.h"
 #include "dc.h"
-#include "mixcm.h"
+#include "mixtx.h"
+#include "bitcm.h"
 #include "few.h"
 #include "lattice.h"
 #include "undeflate.h"
@@ -44,8 +46,8 @@
 #include "libsais.h"
 
 #define MAXJOBS 64
-enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12 };
-static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values"};
+enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16 };
+static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned"};
 static int g_threads = 1;   // threads for one file
 #define ZSTD_LEVEL 7
 
@@ -254,7 +256,7 @@ static int bwt_choose(const uint8_t *t, int64_t n, int S, int64_t per, const Tre
     free(buf);
     free(x);
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "choose: n %lld ranks %lld dc %lld\n", (long long)n, (long long)size[0], (long long)size[1]);
-    return size[1] * 4 <= size[0] * 5;
+    return size[1] * 4 <= size[0] * 5 + 64;   // 16 bytes say nothing: the samples may be all but empty
 }
 
 static void bwt_encode_raw(const uint8_t *in, int64_t n, Buf *out) {
@@ -391,53 +393,77 @@ static void unfields(const uint8_t *t, uint8_t *out, int64_t n, int R, int F, co
 }
 
 // How the bwt path reads the data first: as it is, by columns of records of L bytes, or by fields.
-enum { READ_BYTES = 0, READ_COLUMNS = 1, READ_FIELDS = 2, READ_MIX = 3 };
+enum { READ_BYTES = 0, READ_COLUMNS = 1, READ_FIELDS = 2, READ_MIX = 3, READ_SLIM = 4 };
 
 // READ_MIX: not sorted at all, but coded byte by byte by the mixing model of mixcm.h. That takes about twice as
 // long, so on more than 64 KB it is used only where two windows say that it saves at least (100 - MX_PAYS)%.
 #ifndef TEXT_SURE
 #define TEXT_SURE 5
 #endif
-#ifndef MX_FAR
-#define MX_FAR 2
+// Which of them pays for its time, from two windows: the slim model of mixtx.h if it is so much smaller than sorting, and
+// the full one if it is smaller still. In thousandths. Where the slim one falls short by no more than TX_FAR, as it may for a
+// program, the full one is asked too, at first on one window; it then has to be smaller by MX_ALONE than sorting.
+#ifndef TX_PAYS
+#define TX_PAYS 895
+#endif
+#ifndef TX_FAR
+#define TX_FAR 65
+#endif
+#ifndef MX_ALONE
+#define MX_ALONE 860
 #endif
 #ifndef MX_PAYS
-#define MX_PAYS 88
+#define MX_PAYS 970
 #endif
-static void mix_encode(const uint8_t *in, int64_t n, Buf *out) {
+static void mix_encode(const uint8_t *in, int64_t n, int slim, Buf *out) {
     uint8_t *x = malloc(n + 1), *b = malloc(2 * n + 64);
     memcpy(x, in, n);
     Coder c;
     coder_init_enc(&c, b);
-    mx_code(&c, x, n);
+    if (slim) tx_code(&c, x, n); else mx_code(&c, x, n);
     const int64_t size = coder_finish(&c);
     put_u64(out, size);
     put(out, b, size);
     free(x); free(b);
 }
+#ifndef MX_WINDOW
+#define MX_WINDOW (1 << 14)
+#endif
 static int mix_pays(const uint8_t *in, int64_t n) {
-    enum { WINDOW = 1 << 14 };
-    Buf a = {0}, b = {0};
+    enum { WINDOW = MX_WINDOW };
+    Buf a = {0}, b = {0}, d = {0};
     const int before = g_trial;
+    int far = 0;
+    int64_t first = 0;                                // what the slim one takes for the first window
     g_trial = 1;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 2 && !far; k++) {
         const uint8_t *p = in + n / 4 + k * (n / 2) - WINDOW / 2;   // the first often settles it
         bwt_encode_raw(p, WINDOW, &a);
-        mix_encode(p, WINDOW, &b);
-        if (b.n * 100 > a.n * (MX_PAYS + MX_FAR)) break;   // far from it
+        mix_encode(p, WINDOW, 1, &b);
+        if (!k) first = b.n;
+        far = b.n * 1000 > a.n * (TX_PAYS + TX_FAR);
     }
     g_trial = before;
-    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "mixing: %.3f of sorting, on windows of %lld\n", (double)b.n / a.n, (long long)n);
-    const int yes = b.n * 100 < a.n * MX_PAYS;
-    free(a.p); free(b.p);
-    return yes;
+    const int slim = !far && b.n * 1000 < a.n * TX_PAYS;
+    int full = !far;
+    for (int k = 0; k < 2 && full; k++) {
+        mix_encode(in + n / 4 + k * (n / 2) - WINDOW / 2, WINDOW, 0, &d);
+        if (!slim && !k) full = d.n * 1000 < first * MX_PAYS - first * 50;
+    }
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "mixing: sorting %lld, slim %.3f, full %.3f of it, for %lld bytes\n", (long long)a.n, (double)b.n / a.n, (double)d.n / a.n, (long long)n);
+    full = full && d.n * 1000 < b.n * MX_PAYS && (slim || d.n * 1000 < a.n * MX_ALONE);
+    free(a.p); free(b.p); free(d.p);
+    return full ? READ_MIX : slim ? READ_SLIM : READ_BYTES;
 }
 
 static void bwt_encode(const uint8_t *in, int64_t n, int mode, int L, int R, int F, Buf *out) {
     if (mode == READ_BYTES && !g_trial && n > 0) {
         const int64_t start = out->n;
-        const int mix = n <= 1 << 16 || mix_pays(in, n);
-        if (mix) { put_u64(out, READ_MIX); mix_encode(in, n, out); }
+#ifdef TX_TRAIN
+        if (getenv("TX_STREAM") && n > 1 << 16) { FILE *f = fopen(getenv("TX_STREAM"), "ab"); fwrite(in, 1, n, f); fclose(f); }
+#endif
+        const int mix = n <= 1 << 16 ? READ_MIX : mix_pays(in, n);
+        if (mix) { put_u64(out, mix); mix_encode(in, n, mix == READ_SLIM, out); }
         if (mix && n > 1 << 16) return;
         Buf b = {0};
         put_u64(&b, READ_BYTES);
@@ -469,11 +495,11 @@ static void bwt_encode(const uint8_t *in, int64_t n, int mode, int L, int R, int
 static void bwt_decode(Rd *rd, uint8_t *out, int64_t n) {
     int mode = (int)get_u64(rd);
     if (mode == READ_BYTES) { bwt_decode_raw(rd, out, n); return; }
-    if (mode == READ_MIX) {
+    if (mode == READ_MIX || mode == READ_SLIM) {
         const int64_t size = (int64_t)get_u64(rd);
         Coder c;
         coder_init_dec(&c, rd->p + rd->i, size);
-        mx_code(&c, out, n);
+        if (mode == READ_SLIM) tx_code(&c, out, n); else mx_code(&c, out, n);
         rd->i += size;
         return;
     }
@@ -494,7 +520,7 @@ static void bwt_decode(Rd *rd, uint8_t *out, int64_t n) {
 
 // ---------------------------------------------------------------- numbers
 #define BLOCK 4096
-#define MAXP 32
+#define MAXP 64
 #define LMS 16
 
 typedef struct {
@@ -510,11 +536,11 @@ typedef struct {
 static inline int num_nx(int ch) { return ch < NXMAX ? ch : NXMAX; }
 
 // Solves (M + ridge) w = b by Cholesky, for p unknowns; M is filled in its lower triangle.
-static void solve_ls(double *M, const double *b, int p, double *w) {
+static void solve_ls(double *M, const double *b, int p, double *w, double small) {
     double L[MAXP * MAXP];
     double tr = 0;
     for (int i = 0; i < p; i++) tr += M[i * p + i];
-    double ridge = tr / (p ? p : 1) * 1e-4 + 1e-3;
+    double ridge = small ? tr / (p ? p : 1) * small + 1e-3 : 0;
     for (int i = 0; i < p; i++) {
         for (int j = 0; j <= i; j++) {
             double sum = M[i * p + j] + (i == j ? ridge : 0);
@@ -542,7 +568,52 @@ static void fit_block(const int64_t *x, int64_t *const *E, int nx, int64_t s, in
     double M[MAXP * MAXP] = {0}, b[MAXP] = {0};
     int pp = p;
     p += nx;
-    for (int64_t t = s; t < e; t++) {
+    int64_t big = 0;
+    for (int64_t t = s > pp ? s - pp - 1 : 0; t < e; t++) big |= x[t] < 0 ? ~x[t] : x[t];
+    if (pp && big < 1 << 20 && e - s <= 1 << 12) {
+        // Nearly the same sum is one step down and to the right of each: only the first column is added up, and all is exact.
+        #define FB_AT(t) ((t) >= 0 ? x[t] : 0)
+        int64_t A[MAXP + 1];
+        for (int j = 0; j < pp + 1; j++) A[j] = 0;
+        const int64_t from = s > pp ? s : pp + 1 < e ? pp + 1 : e;    // from here on no index is below 0
+        for (int j = 0; j <= pp; j++) {
+            int64_t sum = 0;
+            const int64_t *y = x - j;
+            for (int64_t t = from; t < e; t++) sum += (int64_t)(int32_t)x[t] * (int32_t)y[t];
+            for (int64_t t = s; t < from; t++) sum += x[t] * FB_AT(t - j);
+            A[j] = sum;                                               // x[t] x[t - j], over the block
+        }
+        for (int j = 0; j < pp; j++) b[j] = (double)A[j + 1];
+        for (int j = 0; j < pp; j++) {                                // the lag j, along its diagonal
+            int64_t sum = A[j];
+            for (int i = 0; i + j < pp; i++) {
+                sum += FB_AT(s - 1 - i) * FB_AT(s - 1 - i - j) - FB_AT(e - 1 - i) * FB_AT(e - 1 - i - j);
+                M[(i + j) * p + i] = (double)sum;
+            }
+        }
+        #undef FB_AT
+        for (int m = 0; m < nx; m++) {
+            const int64_t *v = E[-1 - m];
+            double *row = M + (pp + m) * p;
+            for (int j = 0; j < pp; j++) {
+                double sum = 0;
+                #pragma omp simd reduction(+ : sum) simdlen(32)
+                for (int64_t t = s > j ? s : j + 1; t < e; t++) sum += (double)v[t] * (double)x[t - 1 - j];
+                row[j] = sum;
+            }
+            for (int q2 = 0; q2 <= m; q2++) {
+                const int64_t *u = E[-1 - q2];
+                double sum = 0;
+                #pragma omp simd reduction(+ : sum) simdlen(32)
+                for (int64_t t = s; t < e; t++) sum += (double)v[t] * (double)u[t];
+                row[pp + q2] = sum;
+            }
+            double sum = 0;
+            #pragma omp simd reduction(+ : sum) simdlen(32)
+            for (int64_t t = s; t < e; t++) sum += (double)v[t] * (double)x[t];
+            b[pp + m] = sum;
+        }
+    } else for (int64_t t = s; t < e; t++) {
         double v[MAXP];
         for (int j = 0; j < pp; j++) v[j] = t - 1 - j >= 0 ? (double)x[t - 1 - j] : 0.0;
         for (int m = 0; m < nx; m++) v[pp + m] = (double)E[-1 - m][t];
@@ -553,13 +624,13 @@ static void fit_block(const int64_t *x, int64_t *const *E, int nx, int64_t s, in
         }
     }
     double w[MAXP];
-    solve_ls(M, b, p, w);
+    solve_ls(M, b, p, w, 1e-4);
     double top = 0;
     for (int i = 0; i < p; i++) top = fabs(w[i]) > top ? fabs(w[i]) : top;
     int s2 = top < 1 ? 14 : 14 - (int)ceil(log2(top + 1e-9));
     if (s2 < 0) s2 = 0;
     for (int i = 0; i < p; i++) {
-        double v = round(w[i] * (1 << s2));
+        double v = isfinite(w[i]) ? round(w[i] * (1 << s2)) : 0;
         q[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
     }
     *sh = (int8_t)s2;
@@ -568,10 +639,11 @@ static void fit_block(const int64_t *x, int64_t *const *E, int nx, int64_t s, in
 // The first stage's prediction of sample t of channel ch, with weights q and shift sh.
 static inline int64_t num_pred1(int64_t *const *X, int64_t *const *E, int ch, int64_t t, const int16_t *q, int p,
                                 int nx, int sh) {
-    int64_t acc = 0, lim = t < p ? t : p;
-    for (int k = 0; k < lim; k++) acc += (int64_t)q[k] * X[ch][t - 1 - k];
-    for (int m = 0; m < nx; m++) acc += (int64_t)q[p + m] * E[ch - 1 - m][t];
-    return (acc + (((int64_t)1 << sh) >> 1)) >> sh;
+    uint64_t acc = 0;                                 // words of 8 bytes may wrap: then the prediction is poor, but the same both ways
+    const int64_t lim = t < p ? t : p;
+    for (int k = 0; k < lim; k++) acc += (uint64_t)q[k] * (uint64_t)X[ch][t - 1 - k];
+    for (int m = 0; m < nx; m++) acc += (uint64_t)q[p + m] * (uint64_t)E[ch - 1 - m][t];
+    return (int64_t)(acc + (((uint64_t)1 << sh) >> 1)) >> sh;
 }
 
 // A filter as in Monkey's Audio: it predicts its input from the last `order` inputs, saturated to
@@ -656,7 +728,7 @@ static void numres_init(NumRes *m) {
 #ifndef NR_L
 #define NR_L 24
 #endif
-static inline int numres_bit(NumRes *m, Coder *c, int bit, int node, int ca, int cb) {
+static __attribute__((always_inline)) inline int numres_bit(NumRes *m, Coder *c, int bit, int node, int ca, int cb) {
     Ctr *x = &m->a[ca * 64 + node], *y = &m->b[cb * 64 + node];
     int st[3] = {STRETCH[ctr_p(*x)], STRETCH[ctr_p(*y)], 256};
     int32_t *w = &m->w[node * 3];
@@ -675,7 +747,7 @@ static inline int numres_bit(NumRes *m, Coder *c, int bit, int node, int ca, int
 
 // Codes res, or decodes it, given ctx (0..63, the recent mean size) and dd, how far the other
 // prediction is from the one used.
-static inline int64_t numres_code(NumRes *m, Coder *c, int64_t res, int ctx, int64_t dd) {
+static __attribute__((always_inline)) inline int64_t numres_code(NumRes *m, Coder *c, int64_t res, int ctx, int64_t dd) {
     uint64_t ad = (uint64_t)(dd < 0 ? -dd : dd);
     int dq = ad == 0 ? 0 : ilog2u(ad) > 7 ? 7 : ilog2u(ad);
     int cq = ctx >> 2 < 15 ? ctx >> 2 : 15, cb = cq * 8 + dq;
@@ -714,7 +786,7 @@ static inline int64_t numres_code(NumRes *m, Coder *c, int64_t res, int ctx, int
     return out;
 }
 
-static void num_run(NumJob *j) {
+static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const int dec) {
     int p = j->p, bits = j->bits, C = j->C;
     int64_t nb = (j->n + BLOCK - 1) / BLOCK, per = 0;
     int off[65];
@@ -725,7 +797,7 @@ static void num_run(NumJob *j) {
     int64_t **E = malloc(C * sizeof *E);               // each channel's errors of the first stage
     for (int ch = 0; ch < C; ch++) E[ch] = calloc(j->n + 1, sizeof(int64_t));
     int64_t head = 0;
-    if (!j->dec) {
+    if (!dec) {
         uint8_t *h = j->buf;
         for (int64_t b = 0; b < nb; b++) {
             int64_t s = b * BLOCK, e = s + BLOCK < j->n ? s + BLOCK : j->n;
@@ -790,8 +862,9 @@ static void num_run(NumJob *j) {
     NumRes *nr = plain ? NULL : malloc(C * sizeof *nr);
     if (!plain) for (int ch = 0; ch < C; ch++) numres_init(&nr[ch]);
     Coder c;
-    if (j->dec) coder_init_dec(&c, body, j->size - head);
+    if (dec) coder_init_dec(&c, body, j->size - head);
     else coder_init_enc(&c, body);
+    c.dec = dec;
     int32_t (*lw)[LMS] = calloc(C, sizeof *lw);
     int64_t (*e1)[LMS] = calloc(C, sizeof *e1);
 #ifndef NN1
@@ -819,8 +892,9 @@ static void num_run(NumJob *j) {
             int64_t bi = (t / BLOCK) * C + ch;
             int n2 = use[bi] ? num_nx(ch) : 0;
             int64_t pred1 = num_pred1(j->x, E, ch, t, &coef[(t / BLOCK) * per + off[ch]], p, n2, shift[bi]);
-            int64_t acc2 = 0;
-            for (int k = 0; k < LMS; k++) acc2 += (int64_t)lw[ch][k] * e1[ch][k];
+            uint64_t sum2 = 0;                        // may wrap, as in num_pred1
+            for (int k = 0; k < LMS; k++) sum2 += (uint64_t)(int64_t)lw[ch][k] * (uint64_t)e1[ch][k];
+            const int64_t acc2 = (int64_t)sum2;
             int32_t pn1 = use_nn ? nnf_pred(&nn[ch][0]) : 0, pn2 = use_nn ? nnf_pred(&nn[ch][1]) : 0;
             int64_t pred_no = pred1 + ((acc2 + 8192) >> 14), pred_nn = pred_no + pn1 + pn2;
             int64_t pred = use_nn && nc[ch][1] <= nc[ch][0] ? pred_nn : pred_no;
@@ -829,14 +903,14 @@ static void num_run(NumJob *j) {
             int64_t res;
             if (!plain) {
                 int64_t dd = (pred == pred_nn ? pred_no : pred_nn) - pred;
-                if (!j->dec) {
+                if (!dec) {
                     res = wrap(x[t] - pred, bits);
                     numres_code(&nr[ch], &c, res, ctx, dd);
                 } else {
                     res = numres_code(&nr[ch], &c, 0, ctx, dd);
                     x[t] = wrap(pred + res, bits);
                 }
-            } else if (!j->dec) {
+            } else if (!dec) {
                 res = wrap(x[t] - pred, bits);
                 res_code(&r[ch], &c, ctx, zigzag(res));
             } else {
@@ -867,13 +941,14 @@ static void num_run(NumJob *j) {
             e1[ch][0] = err1;
         }
     }
-    if (!j->dec) j->size = head + coder_finish(&c);
+    if (!dec) j->size = head + coder_finish(&c);
     for (int ch = 0; ch < C; ch++) free(E[ch]);
     if (use_nn) for (int ch = 0; ch < C; ch++) { nnf_free(&nn[ch][0]); nnf_free(&nn[ch][1]); }
     free(nn);
     free(nc);
     free(E); free(r); free(lw); free(e1); free(avg); free(coef); free(shift); free(use); free(nr);
 }
+static void num_run(NumJob *j) { if (j->dec) num_run_way(j, 1); else num_run_way(j, 0); }
 static void *num_job(void *a) { num_run(a); return NULL; }
 
 typedef struct {
@@ -974,7 +1049,79 @@ static void ztree_depths(const int64_t *cnt, int leaves, uint8_t *depth) {
 static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out);
 static void lapped_decode(Rd *r, uint8_t *out, int64_t n);
 
+static inline int64_t word_at(const uint8_t *s, int w) {
+    uint64_t u = 0;
+    for (int b = 0; b < w; b++) u |= (uint64_t)s[b] << (8 * b);
+    return wrap((int64_t)u, 8 * w);
+}
+
+// Where the rows of a table begin. After a header that is no whole number of rows long, the first columns would be those of
+// the next row, and what some columns say about another would come at the wrong time. For each split of the row, the steps of
+// the columns before it are taken a row later. The determinant of the steps' covariance shrinks with every
+// linear relation between them, of two columns or of many, so the split with the least is where the rows begin.
+static int64_t row_start(const uint8_t *in, int64_t n, NumCfg g) {
+    enum { ROWS = 1024, MOST = 64 };
+    const int c = g.c;
+    const int64_t rows = (n - g.o) / (g.w * c), look = rows - 2 < ROWS ? rows - 2 : ROWS;
+    if (c < 3 || c > MOST || look < 256 || look < 8 * c || g.o + (int64_t)g.w * c > n / 4) return g.o;
+    const uint8_t *const at = in + g.o + (rows - look - 2) / 2 * g.w * c;
+    float *d = malloc(sizeof(float) * c * (look + 1));
+    double *same = malloc(sizeof(double) * 3 * c * c), *next = same + c * c, *L = next + c * c;
+    for (int k = 0; k < c; k++) {
+        float *x = d + k * (look + 1);
+        double mean = 0, var = 0;
+        for (int64_t t = 0; t <= look; t++) {
+            x[t] = (float)wrap(word_at(at + ((t + 1) * c + k) * g.w, g.w) - word_at(at + (t * c + k) * g.w, g.w), 8 * g.w);
+            mean += fabs(x[t]);
+        }
+        const float far = (float)(6 * mean / (double)(look + 1));   // a few jumps would outweigh all the rest
+        for (int64_t t = 0; t <= look; t++) { x[t] = x[t] > far ? far : x[t] < -far ? -far : x[t]; var += (double)x[t] * x[t]; }
+        const float unit = var > 0 ? (float)(1 / sqrt(var)) : 0;
+        for (int64_t t = 0; t <= look; t++) x[t] *= unit;
+    }
+    for (int i = 0; i < c; i++) for (int j = 0; j < c; j++) {
+        const float *x = d + i * (look + 1), *y = d + j * (look + 1);
+        float a = 0, b = 0;
+#pragma omp simd reduction(+ : a, b)
+        for (int64_t t = 0; t < look; t++) { a += x[t] * y[t]; b += x[t + 1] * y[t]; }
+        same[i * c + j] = a; next[i * c + j] = b;             // i a row after j
+    }
+    double least = 0, none = 0;
+    int best = 0;
+    for (int r = 0; r < c; r++) {
+        double sum = 0;                                       // the logarithm of the determinant, by Cholesky
+        for (int i = 0; i < c; i++) for (int j = 0; j <= i; j++) {
+            double v = i == j ? 1 + 1e-5 : i >= r && j < r ? next[j * c + i] : same[i * c + j];
+            for (int k = 0; k < j; k++) v -= L[i * c + k] * L[j * c + k];
+            if (i == j) { v = v > 1e-6 ? v : 1e-6; sum += log2(v); L[i * c + i] = sqrt(v); }
+            else L[i * c + j] = v / L[j * c + j];
+        }
+        if (!r) none = least = sum;
+        else if (sum < least) { least = sum; best = r; }
+    }
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "row start: %d of %d, %.2f bits a row less\n", best, c, (none - least) / 2);
+    int64_t o = none - least > 0.015 ? g.o + (int64_t)best * g.w : g.o;
+    // rows of a header: the steps out of them are far larger than any in the table, and in many columns at once
+    int64_t skip = 0;
+    int far[64] = {0};
+    for (int k = 0; k < c; k++) {
+        double most = 0;
+        for (int64_t t = 0; t < look; t++) {
+            const double v = fabs((double)wrap(word_at(at + ((t + 1) * c + k) * g.w, g.w) - word_at(at + (t * c + k) * g.w, g.w), 8 * g.w));
+            most = v > most ? v : most;
+        }
+        for (int64_t t = 0; t < 64; t++) {
+            const uint8_t *const p = in + o + (t * c + k) * g.w;
+            if (fabs((double)wrap(word_at(p + c * g.w, g.w) - word_at(p, g.w), 8 * g.w)) > 8 * most + 16) far[t]++;
+        }
+    }
+    for (int64_t t = 0; t < 64; t++) if (far[t] * 4 >= c) skip = t + 1;
+    free(d); free(same);
+    return o + skip * c * g.w;
+}
+
 static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
+    if (g.c >= 3 && !g_trial) g.o = row_start(in, n, g);
     if (g.w == 2 && g.c == 1 && !g.dec && !g_trial && lapped_encode(in, n, g, out)) return;
     int64_t rows = (n - g.o) / (g.w * g.c);
     int64_t tail = g.o + rows * g.w * g.c;
@@ -1012,7 +1159,7 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
             int64_t *v, m = 0;
             int given = 0;
             for (int i = 0; i < nd; i++) given |= dv[i].y == ch;
-            if (!g_trial && !given) m = dv_ranks(X[ch], rows, &v);
+            if (!g_trial && !given) m = dv_ranks(X[ch], rows, &v, g.dec ? 64 : 8 * g.w);
             put_u64(out, m);
             if (!m) continue;
             put_u64(out, zigzag(v[0]));
@@ -1128,7 +1275,13 @@ static void num_decode(Rd *r, uint8_t *out, int64_t n) {
     run_all(num_job, jobs, sizeof *jobs, nj);
     for (int i = 0; i < nj; i++) free(jobs[i].x);
     for (int ch = 0; ch < g.c; ch++) {
-        if (nv[ch]) for (int64_t t = 0; t < rows; t++) X[ch][t] = vals[ch][X[ch][t] < 0 ? 0 : X[ch][t] >= nv[ch] ? nv[ch] - 1 : X[ch][t]];
+        if (nv[ch]) {
+            const int64_t zero = dv_rank0(nv[ch], g.dec ? 64 : 8 * g.w);
+            for (int64_t t = 0; t < rows; t++) {
+                const int64_t k = X[ch][t] + zero;
+                X[ch][t] = vals[ch][k < 0 ? 0 : k >= nv[ch] ? nv[ch] - 1 : k];
+            }
+        }
         free(vals[ch]);
     }
     free(vals); free(nv);
@@ -1283,8 +1436,23 @@ static void lapped_decode(Rd *r, uint8_t *out, int64_t n) {
 // context of the errors nearby and, for the planes after the first, of the first plane's residual
 // at the same pixel, which also corrects the prediction's bias.
 #define NPRED 6
-#define GK 13              // most inputs of the least-squares predictor
-#define OLS_ROWS 32        // rows a set of its weights covers
+// The least-squares predictor's inputs: 4 pixels of this row, from two to the left on, then 35 of the five rows above; the last few
+// are of the planes before.
+#define GLEFT 4
+#define GUPS 35
+#define GSP (GLEFT + GUPS)
+#define GK (GSP + 4)
+#define GPAD 8             // pixels that a row is lengthened by on each side
+static const int8_t GUP[GUPS][2] = {   // rows up, and pixels to the right
+    {1, -5}, {1, -4}, {1, -3}, {1, -2}, {1, -1}, {1, 0}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {1, 5},
+    {2, -4}, {2, -3}, {2, -2}, {2, -1}, {2, 0}, {2, 1}, {2, 2}, {2, 3}, {2, 4},
+    {3, -3}, {3, -2}, {3, -1}, {3, 0}, {3, 1}, {3, 2}, {3, 3},
+    {4, -2}, {4, -1}, {4, 0}, {4, 1}, {4, 2},
+    {5, -1}, {5, 0}, {5, 1}
+};
+#define GRIDGE 1e-6        // of the fit, against the inputs' mean square
+#define GSTEP 4            // the fit reads every so many rows
+#define OLS_ROWS 64        // rows a set of its weights covers
 #define OLS_Q 12           // fractional bits of its weights
 #define GCTX 16
 typedef struct {
@@ -1314,7 +1482,7 @@ static inline int med(int a, int b, int c) {
 #endif
 typedef struct {
     Ctr ta[64 * RNODES], tb[128 * 5 * RNODES], tc[64 * 9 * RNODES];
-    int32_t w[RNODES * 64 * 8];   // mixing weights by decision and context ca: four or five, the bias's, and none
+    float w[RNODES * 64 * 8];   // mixing weights by decision and context ca: five, the bias's, and none
     Ctr *th;                 // a fourth context, of exact values, hashed, shared by the planes
     uint32_t hb, hb2;        // this sample's slots
     int rate;                // the mixer's, 16 times
@@ -1351,61 +1519,18 @@ static void resmix_init(ResMix *r, int two) {
     r->hb = 0;
 }
 
-static inline int resmix_bit(ResMix *r, Coder *c, int bit, int node, int ca, int cb, int cc) {
-    Ctr *a = &r->ta[ca * RNODES + node], *b = &r->tb[cb * RNODES + node], *d = &r->tc[cc * RNODES + node];
-    int hn = node < r->tn ? node : r->tn + ((node - 32) & 15);
-    Ctr *h = &r->th[r->hb + hn], *h2 = &r->th[r->hb2 + hn];
-    int32_t *w = &r->w[(ca * RNODES + node) * 8];
-    // Lanes: a, b, d, h, then h2 if it is used, and the bias. All counters are read before any is written.
-#if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
-    const uint32_t v2 = r->two ? *h2 : 0;
-    const __m256i s = _mm256_setr_epi32((int)*a, (int)*b, (int)*d, (int)*h, (int)v2, 0, 0, 0);
-    const __m256i st = r->two ? _mm256_setr_epi32(STRETCH[*a >> 20], STRETCH[*b >> 20], STRETCH[*d >> 20], STRETCH[*h >> 20], STRETCH[v2 >> 20], 256, 0, 0)
-                              : _mm256_setr_epi32(STRETCH[*a >> 20], STRETCH[*b >> 20], STRETCH[*d >> 20], STRETCH[*h >> 20], 256, 0, 0, 0);
-    const __m256i wv = _mm256_loadu_si256((const __m256i *)w);
-    int dx = (int)(_mm512_reduce_add_epi64(_mm512_mul_epi32(_mm512_cvtepi32_epi64(st), _mm512_cvtepi32_epi64(wv))) >> 16);
-    dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
-    const int p = SQUASH_T[dx + 2048];
-    bit = code(c, bit, p);
-    const int err = ((bit << 12) - p) * r->rate;
-    _mm256_storeu_si256((__m256i *)w, _mm256_add_epi32(wv, _mm256_srai_epi32(_mm256_mullo_epi32(st, _mm256_set1_epi32(err)), 14)));
-    const __m256i cnt = _mm256_and_si256(s, _mm256_set1_epi32(1023)), prob = _mm256_srli_epi32(s, 10);
-    const __m512i rq = _mm512_cvtepi32_epi64(_mm256_setr_epi32(RECIP[*a & 1023], RECIP[*b & 1023], RECIP[*d & 1023], RECIP[*h & 1023], RECIP[v2 & 1023], 0, 0, 0));
-    const __m512i mv = _mm512_srai_epi64(_mm512_mul_epi32(_mm512_cvtepi32_epi64(_mm256_sub_epi32(_mm256_set1_epi32(bit ? (1 << 22) - 1 : 0), prob)), rq), 16);
-    const __m256i np = _mm256_add_epi32(prob, _mm512_cvtepi64_epi32(mv));
-    const __m256i nn = _mm256_sub_epi32(cnt, _mm256_cmpgt_epi32(_mm256_set1_epi32(GR_LIM), cnt));
-    const __m256i o = _mm256_or_si256(_mm256_slli_epi32(np, 10), nn);
-    const __m128i lo = _mm256_castsi256_si128(o);
-    *h = (Ctr)_mm_extract_epi32(lo, 3);
-    if (r->two) *h2 = (Ctr)_mm_cvtsi128_si32(_mm256_extracti128_si256(o, 1));
-    *a = (Ctr)_mm_cvtsi128_si32(lo); *b = (Ctr)_mm_extract_epi32(lo, 1); *d = (Ctr)_mm_extract_epi32(lo, 2);
-    return bit;
-#else
-    int st[6] = {STRETCH[ctr_p(*a)], STRETCH[ctr_p(*b)], STRETCH[ctr_p(*d)], STRETCH[ctr_p(*h)], 256, 0};
-    if (r->two) { st[4] = STRETCH[ctr_p(*h2)]; st[5] = 256; }
-    int64_t dot = 0;
-    for (int j = 0; j < 6; j++) dot += (int64_t)w[j] * st[j];
-    int dx = (int)(dot >> 16);
-    dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
-    const int p = squash(dx);
-    bit = code(c, bit, p);
-    int err = ((bit << 12) - p) * r->rate;
-    for (int j = 0; j < 6; j++) w[j] += (st[j] * err) >> 14;
-    Ctr na = *a, nb = *b, nd = *d, nh = *h, nh2 = r->two ? *h2 : CTR_INIT;
-    ctr_upd(&na, bit, GR_LIM); ctr_upd(&nb, bit, GR_LIM); ctr_upd(&nd, bit, GR_LIM); ctr_upd(&nh, bit, GR_LIM); ctr_upd(&nh2, bit, GR_LIM);
-    *h = nh;
-    if (r->two) *h2 = nh2;
-    *a = na; *b = nb; *d = nd;
-    return bit;
-#endif
+static __attribute__((always_inline)) inline int resmix_bit(ResMix *r, Coder *c, int bit, int node, int ca, int cb, int cc) {
+    const int hn = node < r->tn ? node : r->tn + ((node - 32) & 15);
+    Ctr *const at[5] = {&r->ta[ca * RNODES + node], &r->tb[cb * RNODES + node], &r->tc[cc * RNODES + node], &r->th[r->hb + hn], &r->th[r->hb2 + hn]};
+    return mix8(c, bit, at, 5, r->two, &r->w[(ca * RNODES + node) * 8], (float)r->rate * M8_RATE, GR_LIM);
 }
 
 static inline void resmix_rows(ResMix *r, int ca, int cb, int cc) {
     if (__builtin_expect(!r->ra[ca], 0)) {
         r->ra[ca] = 1;
         for (int i = 0; i < RNODES; i++) r->ta[ca * RNODES + i] = CTR_INIT;
-        int32_t *w = &r->w[ca * RNODES * 8];
-        for (int i = 0; i < RNODES * 8; i++) w[i] = i % 8 >= 4 + r->two ? 0 : (1 << 16) * GR_W0 / (100 * (4 + r->two));
+        float *w = &r->w[ca * RNODES * 8];
+        for (int i = 0; i < RNODES * 8; i++) w[i] = i % 8 >= 4 + r->two ? 0 : GR_W0 / (100.0f * (float)(4 + r->two));
     }
     if (__builtin_expect(!r->rb[cb], 0)) {
         r->rb[cb] = 1;
@@ -1417,7 +1542,7 @@ static inline void resmix_rows(ResMix *r, int ca, int cb, int cc) {
     }
 }
 
-static inline uint32_t resmix_code(ResMix *r, Coder *c, uint32_t u, int ca, int cb, int cc) {
+static __attribute__((always_inline)) inline uint32_t resmix_code(ResMix *r, Coder *c, uint32_t u, int ca, int cb, int cc) {
     resmix_rows(r, ca, cb, cc);
     int z = c->dec ? 0 : ilog2u(u), node = 1;
     while (node < ZLEAF) node = r->zt.kid[node][resmix_bit(r, c, z >= r->zt.t[node], node, ca, cb, cc)];
@@ -1444,6 +1569,9 @@ typedef struct {
     Res wres;                // codes the changes of those weights
     int32_t *perr[2];        // NPRED errors a pixel, for this row and the one above
     int32_t *ferr[2];        // the final residual's size, the same
+    int32_t *pad;            // this row and the seven above, each lengthened by its first and last pixel
+    int32_t *above;          // the part of the least-squares prediction that the rows above give, for each pixel of the row
+    int32_t less;            // the weights' sum, for the pixel to the left that all inputs are less
 } PlaneState;
 
 // 2^40 / s^2 for s below 4096, and 2^16 / n for the bias counts: tables instead of divisions.
@@ -1463,84 +1591,59 @@ static inline int64_t inv_sq(int64_t s) {
     return (INVSQ[s] >> (2 * k)) + 1;
 }
 
-// The inputs of the least-squares predictor at pixel (x, y) of plane ch, as differences from the
-// pixel to the left: nine neighbors, and for the second and third planes how the planes before
-// them change at this pixel. Returns their count; *base is the pixel to the left.
-static inline int grid_feats(const GridJob *g, int ch, int64_t y, int x, int32_t *f, int *base) {
-    int W = g->W;
-    const int32_t *row = g->x[ch] + y * W, *up = y ? row - W : NULL, *up2 = y > 1 ? row - 2 * W : NULL;
-    int lo = g->lo[ch];
-    int a = x ? row[x - 1] : (up ? up[x] : lo);
-    int b = up ? up[x] : a;
-    int cc = up && x ? up[x - 1] : b;
-    int d = up && x + 1 < W ? up[x + 1] : b;
-    int ww = x > 1 ? row[x - 2] : a;
-    int nn = up2 ? up2[x] : b;
-    int nne = up2 && x + 1 < W ? up2[x + 1] : d;
-    int nww = up && x > 1 ? up[x - 2] : cc;
-    int nee = up && x + 2 < W ? up[x + 2] : d;
-    int nnw = up2 && x ? up2[x - 1] : cc;
-    int k = 0;
-    f[k++] = b - a; f[k++] = cc - a; f[k++] = d - a; f[k++] = ww - a; f[k++] = nn - a;
-    f[k++] = nne - a; f[k++] = nww - a; f[k++] = nee - a; f[k++] = nnw - a;
-    for (int p = 0; p < ch && p < 2; p++) {
-        const int32_t *pr = g->x[p] + y * W;
-        int v = pr[x], pa = x ? pr[x - 1] : (y ? pr[x - W] : v), pb = y ? pr[x - W] : pa;
-        f[k++] = v - pa;
-        f[k++] = v - pb;
-    }
-    *base = a;
-    return k;
-}
-
-static void grid_fit(const GridJob *g, int ch, int64_t y0, int64_t y1, int32_t *qw) {
-    double M[MAXP * MAXP] = {0}, bv[MAXP] = {0}, w[MAXP];
-    int64_t Mi[GK * GK] = {0}, bi[GK] = {0};
-    int K = 0;
-    // Where the values allow it, the sums of up to `room` products are kept in 32 bits, a row of the matrix at once.
-    typedef int32_t V13 __attribute__((vector_size(64)));
-    V13 part[GK + 1] = {{0}};
-    int64_t span = 1;
-    for (int p = 0; p <= ch; p++) span = g->hi[p] - g->lo[p] + 1 > span ? g->hi[p] - g->lo[p] + 1 : span;
-    const int64_t room = span < 1 << 15 ? INT32_MAX / (span * span) : 0;
-    const int small = room >= 16;
-    int64_t held = 0;
-    for (int64_t y = y0; y < y1; y++)
-        for (int x = (int)(y & 1); x < g->W; x += 2) {
-            int32_t f[GK];
-            int base;
-            K = grid_feats(g, ch, y, x, f, &base);
-            int64_t t = g->x[ch][y * g->W + x] - base;
-            for (int i = K; i < GK; i++) f[i] = 0;
-            if (small) {
-                V13 v = {0};
-                memcpy(&v, f, sizeof f);
-                for (int i = 0; i < GK; i++) part[i] += v * f[i];
-                part[GK] += v * (int32_t)t;
-                if (++held < room) continue;
-                for (int i = 0; i < GK; i++) { bi[i] += part[GK][i]; for (int j = 0; j <= i; j++) Mi[i * GK + j] += part[i][j]; }
-                memset(part, 0, sizeof part);
-                held = 0;
-                continue;
+// The weights of the least-squares predictor for some rows of plane ch, all inputs as differences from the pixel to the left. For the
+// planes after the first, also how the planes before change at this pixel. The fit is held to the weights
+// before, so that what doesn't matter stays as it is and costs nothing to send.
+static void grid_fit(const GridJob *g, int ch, int64_t y0, int64_t y1, const int32_t *was, int32_t *qw) {
+    enum { RUN = 256 };
+    const int W = g->W, np = ch < 2 ? ch : 2, K = GSP + 2 * np;
+    const int64_t step = (y1 - y0) * W < 1 << 13 ? 1 : GSTEP;             // every so many rows
+    static __thread float z[GK + 1][RUN] __attribute__((aligned(64)));   // the inputs, then the target
+    double part[GK][GK + 1] = {{0}};
+    for (int64_t y = y0 ? y0 : 1; y < y1; y += step) {
+        const int32_t *const row = g->x[ch] + y * W, *up[8] = {row};
+        for (int k = 1; k < 8; k++) up[k] = y >= k ? row - k * W : up[k - 1];
+        for (int x = 6, m; x + 6 < W; x += m) {
+            m = W - 6 - x < RUN ? W - 6 - x : RUN;
+            const int32_t *const a = row + x - 1;
+#define FILL(to, from) { const int32_t *const q_ = (from); float *const t_ = (to); for (int i = 0; i < m; i++) t_[i] = (float)(q_[i] - a[i]); }
+            for (int k = 0; k < GLEFT; k++) FILL(z[k], row + x - 2 - k)
+            for (int k = 0; k < GUPS; k++) FILL(z[GLEFT + k], up[GUP[k][0]] + x + GUP[k][1])
+            FILL(z[K], row + x)
+#undef FILL
+            for (int p = 0; p < np; p++) {
+                const int32_t *const pr = g->x[p] + y * W + x;
+                for (int i = 0; i < m; i++) { z[GSP + 2 * p][i] = (float)(pr[i] - pr[i - 1]); z[GSP + 2 * p + 1][i] = (float)(pr[i] - pr[i - W]); }
             }
-            for (int i = 0; i < K; i++) {
-                bi[i] += (int64_t)f[i] * t;
-                for (int j = 0; j <= i; j++) Mi[i * GK + j] += (int64_t)f[i] * f[j];
+            for (int k = 0; k < K; k++) {
+                const float *const u = z[k];
+                for (int h = k; h <= K; h++) {
+                    const float *const v = z[h];
+                    float sum = 0;
+#pragma omp simd reduction(+ : sum) simdlen(32) aligned(u, v : 64)
+                    for (int i = 0; i < m; i++) sum += u[i] * v[i];
+                    part[k][h] += sum;
+                }
             }
         }
-    if (held) for (int i = 0; i < GK; i++) { bi[i] += part[GK][i]; for (int j = 0; j <= i; j++) Mi[i * GK + j] += part[i][j]; }
-    for (int i = 0; i < K; i++) {
-        bv[i] = (double)bi[i];
-        for (int j = 0; j <= i; j++) M[i * K + j] = (double)Mi[i * GK + j];
     }
-    solve_ls(M, bv, K, w);
+    for (int k = 0; k < K; k++) for (int h = 0; h < k; h++) part[k][h] = part[h][k];
+    double M[MAXP * MAXP], b[MAXP], w[MAXP] = {0}, tr = 0;
+    for (int i = 0; i < K; i++) tr += part[i][i];
+    const double ridge = tr / K * GRIDGE + 1e-3;
+    for (int i = 0; i < K; i++) {
+        b[i] = part[i][K];
+        for (int j = 0; j < K; j++) b[i] -= part[i][j] * was[j] / (1 << OLS_Q);
+        for (int j = 0; j <= i; j++) M[i * K + j] = part[i][j] + (i == j ? ridge : 0);
+    }
+    if (tr > 0) solve_ls(M, b, K, w, 0);
     for (int i = 0; i < GK; i++) {
-        double v = i < K ? round(w[i] * (1 << OLS_Q)) : 0;
+        const double v = i >= K ? 0 : isfinite(w[i]) ? was[i] + round(w[i] * (1 << OLS_Q)) : was[i];   // no answer: as before
         qw[i] = (int32_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
     }
 }
 
-static void grid_run(GridJob *g) {
+static __attribute__((always_inline)) inline void grid_run_way(GridJob *g, const int dec) {
     int W = g->W, C = g->C;
     PlaneState *ps = malloc(C * sizeof *ps);
     (void)RES_CTX;
@@ -1565,23 +1668,49 @@ static void grid_run(GridJob *g) {
             ps[ch].perr[k] = calloc((size_t)(W + 2) * NPRED, sizeof(int32_t));
             ps[ch].ferr[k] = calloc(W + 2, sizeof(int32_t));
         }
+        ps[ch].pad = malloc((size_t)(W + 2 * GPAD) * 8 * sizeof(int32_t));
+        ps[ch].above = malloc((size_t)W * sizeof(int32_t));
     }
     Coder c;
-    if (g->dec) coder_init_dec(&c, g->buf, g->size);
+    if (dec) coder_init_dec(&c, g->buf, g->size);
     else coder_init_enc(&c, g->buf);
+    c.dec = dec;
     for (int64_t y = 0; y < g->rows; y++) {
         if (y % OLS_ROWS == 0)
             for (int ch = 0; ch < C; ch++) {
                 PlaneState *P = &ps[ch];
                 int32_t qw[GK];
-                if (!g->dec) grid_fit(g, ch, y, y + OLS_ROWS < g->rows ? y + OLS_ROWS : g->rows, qw);
-                for (int k = 0; k < GK; k++) {
-                    if (!g->dec) res_code(&P->wres, &c, k, zigzag(qw[k] - P->ow[k]));
-                    else qw[k] = P->ow[k] + (int32_t)unzigzag(res_code(&P->wres, &c, k, 0));
+                if (!dec) grid_fit(g, ch, y, y + OLS_ROWS < g->rows ? y + OLS_ROWS : g->rows, P->ow, qw);
+                P->less = 0;
+                for (int k = 0; k < GSP + 2 * (ch < 2 ? ch : 2); k++) {
+                    const int cx = k < GSP ? k / 2 : k - GSP + GSP / 2;
+                    if (!dec) res_code(&P->wres, &c, cx, zigzag(qw[k] - P->ow[k]));
+                    else qw[k] = P->ow[k] + (int32_t)unzigzag(res_code(&P->wres, &c, cx, 0));
                     P->ow[k] = qw[k];
+                    if (k < GSP) P->less += qw[k];
                 }
             }
-        for (int ch = 0; ch < C; ch++) ps[ch].res.rate = cooled(GR_L0, GR_L1, GR_LC, y * W);
+        for (int ch = 0; ch < C; ch++) {
+            PlaneState *P = &ps[ch];
+            P->res.rate = cooled(GR_L0, GR_L1, GR_LC, y * W);
+            const int64_t len = W + 2 * GPAD;
+            if (y) {
+                // the row above is known now; at the second row it stands for those that aren't there
+                int32_t *last = P->pad + ((y - 1) & 7) * len;
+                for (int i = 0; i < GPAD; i++) { last[i] = last[GPAD]; last[GPAD + W + i] = last[GPAD + W - 1]; }
+                if (y == 1) for (int k = 1; k < 8; k++) memcpy(P->pad + k * len, last, len * sizeof(int32_t));
+                int32_t *cur = P->pad + (y & 7) * len;
+                memset(P->above, 0, W * sizeof(int32_t));
+                for (int k = 0; k < GUPS; k++) {
+                    const int32_t *restrict from = P->pad + ((y - GUP[k][0]) & 7) * len + GPAD + GUP[k][1];
+                    int32_t *restrict to = P->above;
+                    const uint32_t w = (uint32_t)P->ow[GLEFT + k];
+                    for (int x = 0; x < W; x++) to[x] = (int32_t)((uint32_t)to[x] + w * (uint32_t)from[x]);
+                }
+                const int32_t first = last[GPAD];
+                for (int i = 0; i < GPAD; i++) cur[i] = first;
+            } else for (int i = 0; i < GPAD; i++) P->pad[i] = g->lo[ch];
+        }
         for (int x = 0; x < W; x++) {
             int e0 = 0;   // the first plane's residual at this pixel
             for (int ch = 0; ch < C; ch++) {
@@ -1598,14 +1727,17 @@ static void grid_run(GridJob *g) {
                 pr[2] = a + b - cc;
                 pr[3] = (a + d + 1) >> 1;
                 pr[4] = med(a, b, cc);
-                {
-                    int32_t f[GK];
-                    int base, K = grid_feats(g, ch, y, x, f, &base);
-                    int64_t acc = 0;
-                    // one at a time: f was just written so, and a vector would wait for all of it
-#pragma GCC novector
-                    for (int k = 0; k < K; k++) acc += (int64_t)P->ow[k] * f[k];
-                    int64_t o = base + ((acc + (1 << (OLS_Q - 1))) >> OLS_Q);
+                pr[5] = a;
+                if (y) {                           // sums of 32 bits that may wrap: what is left of them fits
+                    const int32_t *const cur = P->pad + (y & 7) * (int64_t)(W + 2 * GPAD) + GPAD + x;
+                    uint32_t acc = (uint32_t)P->above[x] - (uint32_t)P->less * (uint32_t)a;
+                    for (int k = 0; k < GLEFT; k++) acc += (uint32_t)P->ow[k] * (uint32_t)cur[-2 - k];
+                    for (int p = 0; p < ch && p < 2; p++) {
+                        const int32_t *const q = g->x[p] + y * W + x;
+                        const int32_t v = q[0], pb = q[-W], pa = x ? q[-1] : pb;
+                        acc += (uint32_t)P->ow[GSP + 2 * p] * (uint32_t)(v - pa) + (uint32_t)P->ow[GSP + 2 * p + 1] * (uint32_t)(v - pb);
+                    }
+                    const int64_t o = a + (int64_t)((int32_t)(acc + (1u << (OLS_Q - 1))) >> OLS_Q);
                     pr[5] = (int)(o < lo - span ? lo - span : o > hi + span ? hi + span : o);
                 }
                 int32_t *pe = P->perr[y & 1], *pu = P->perr[(y & 1) ^ 1];
@@ -1717,7 +1849,7 @@ static void grid_run(GridJob *g) {
                     }
                 }
                 int e, v;
-                if (!g->dec) {
+                if (!dec) {
                     v = row[x];
                     e = v - pred;
                     if (e < -span / 2) e += span; else if (e > (span - 1) / 2) e -= span;
@@ -1738,18 +1870,23 @@ static void grid_run(GridJob *g) {
                 }
                 for (int k = 0; k < NPRED; k++) pe[x * NPRED + k] = abs(v - pr[k]);
                 fe[x] = abs(e);
+                P->pad[(y & 7) * (int64_t)(W + 2 * GPAD) + GPAD + x] = v;
                 P->bsum[bc] += e;
                 if (++P->bcnt[bc] >= 64) { P->bsum[bc] /= 2; P->bcnt[bc] /= 2; }
                 if (ch == 0) e0 = e;
             }
         }
     }
-    if (!g->dec) g->size = coder_finish(&c);
+    if (!dec) g->size = coder_finish(&c);
     for (int ch = 0; ch < C; ch++)
+    {
         for (int k = 0; k < 2; k++) { free(ps[ch].perr[k]); free(ps[ch].ferr[k]); }
+        free(ps[ch].pad); free(ps[ch].above);
+    }
     free(ps);
     free(th);
 }
+static void grid_run(GridJob *g) { if (g->dec) grid_run_way(g, 1); else grid_run_way(g, 0); }
 static void *grid_job(void *a) { grid_run(a); return NULL; }
 
 // The planes P, each W to a row, in S bands that each have their own coder.
@@ -2061,11 +2198,7 @@ static int byte_periods(const uint8_t *in, int64_t n, int *out, int k) {
     return found;
 }
 
-static inline int64_t word_at(const uint8_t *s, int w) {
-    uint64_t u = 0;
-    for (int b = 0; b < w; b++) u |= (uint64_t)s[b] << (8 * b);
-    return wrap((int64_t)u, 8 * w);
-}
+static __thread struct { int64_t n; int np, p[16]; } g_known;   // what the caller found for the same data; n is 0 if nothing
 
 // Bits a byte to code the sample as first differences of the shape, roughly.
 static double shape_cost(const uint8_t *in, int64_t n, int w, int c) {
@@ -2172,16 +2305,17 @@ static int text_token(const uint8_t *in, int64_t i, int64_t end, int64_t *v, int
     int neg = 0;
     if (in[j] == '-') { neg = 1; j++; }
     if (j >= end || in[j] < '0' || in[j] > '9') return 0;
-    int64_t a = j, val = 0;
-    while (j < end && in[j] >= '0' && in[j] <= '9') val = val * 10 + (in[j++] - '0');
+    const int64_t a = j;
+    uint64_t val = 0;                                 // may wrap: a number with more than TMAXD digits isn't used
+    while (j < end && in[j] >= '0' && in[j] <= '9') val = val * 10 + (uint64_t)(in[j++] - '0');
     int ni = (int)(j - a), nf = -1;
     if (j + 1 < end && in[j] == '.' && in[j + 1] >= '0' && in[j + 1] <= '9') {
         int64_t b = ++j;
-        while (j < end && in[j] >= '0' && in[j] <= '9') val = val * 10 + (in[j++] - '0');
+        while (j < end && in[j] >= '0' && in[j] <= '9') val = val * 10 + (uint64_t)(in[j++] - '0');
         nf = (int)(j - b);
     }
     if (ni + (nf > 0 ? nf : 0) > TMAXD) return 0;
-    *v = neg ? -val : val;
+    *v = neg ? -(int64_t)val : (int64_t)val;
     *wI = ni;
     *wF = nf;
     return (int)(j - i);
@@ -2428,7 +2562,10 @@ static int separators(const uint8_t *in, int64_t n, int (*out)[2], int most) {
 #define TRIAL_B 16384
 #endif
 #ifndef GRID_LEARNS
-#define GRID_LEARNS 6
+#define GRID_LEARNS 9
+#endif
+#ifndef WORD_H
+#define WORD_H (1 << 15)
 #endif
 #ifndef TRIAL_KEEP
 #define TRIAL_KEEP 3
@@ -2474,6 +2611,8 @@ static int64_t bwt_proxy(const uint8_t *in, int64_t n, int mode, int L, int R, i
 }
 
 double g_stage[6];
+static __thread int g_no_bits, g_no_turn;   // 1 if the next call to compress_body isn't to try rows of bits, or to turn words round
+static __thread double g_best_cost;   // of the plan that analyze chose, in bits a byte in its trials
 static double now(void);
 
 // A cheap estimate of what the grid path makes of a window: the bits of each sample's distance from
@@ -2494,6 +2633,62 @@ static int64_t grid_proxy(const uint8_t *in, int64_t n, GridCfg g) {
     }
     return seen ? bits * (n / g.sb) / seen / 8 : n;
 }
+#include "turn.h"
+
+// How far back the values are most alike, in words of w bytes, for up to `most` distances over 16: for a picture, the pixel above. A smooth
+// one repeats no bytes, so its periods may miss that. Compares some hundred pairs of neighbors with all that lie before.
+static int alike(const uint8_t *in, int64_t n, int w, int o, int *lag, int most) {
+    enum { FAR = 4096, SPOTS = 320 };
+    const int64_t m = (n - o) / w;
+    if (m < 4 * FAR) return 0;
+    static __thread float sum[FAR + 1];
+    static __thread int32_t v[FAR + 2];
+    memset(sum, 0, sizeof sum);
+    uint64_t at = 0;
+    for (int k = 0; k < SPOTS; k++) {
+        at += 0x9E3779B97F4A7C15u;
+        const uint8_t *const p = in + o + (int64_t)((unsigned __int128)at * (uint64_t)(m - FAR - 2) >> 64) * w;
+        if (w == 1) for (int i = 0; i < FAR + 2; i++) v[i] = p[i];
+        else for (int i = 0; i < FAR + 2; i++) { int16_t x; memcpy(&x, p + 2 * i, 2); v[i] = x; }
+        const int32_t a = v[FAR], b = v[FAR + 1];
+        int64_t all = 0;
+        for (int i = FAR - 256; i < FAR; i++) all += abs(v[i] - a);
+        const float unit = 1.0f / (float)(all + 256);          // each spot counts the same, bright or dark
+        for (int i = 0; i < FAR; i++) sum[i] += (float)(abs(v[i] - a) + abs(v[i + 1] - b)) * unit;
+    }
+    int found = 0;                                    // sum[FAR - L] is for the distance L
+    float had[8];
+    for (int L = 17; L < FAR; L++) {
+        const float s = sum[FAR - L];
+        if (s >= sum[FAR - L + 1] || s > sum[FAR - L - 1] || (found == most && s >= had[found - 1])) continue;
+        int k = found < most ? found++ : found - 1;
+        for (; k && had[k - 1] > s; k--) { had[k] = had[k - 1]; lag[k] = lag[k - 1]; }
+        had[k] = s; lag[k] = L;
+    }
+    return found;
+}
+
+// How well rows of W pixels fit all of the data: bits a pixel for what the median predictor leaves, of pixels from everywhere.
+// A few rows can't tell: there, two rows taken as one look better as often as not.
+static double grid_fits(const uint8_t *in, int64_t n, GridCfg g, int look) {
+    const int64_t st = (int64_t)g.C * g.sb, row = st * g.W, room = (n - g.o - row - st) / g.sb - 1;
+    if (room < 4096) return 1e30;
+    float sum = 0;
+    uint64_t at = 0;
+    for (int i = 0; i < look; i++) {
+        at += 0x9E3779B97F4A7C15u;                            // the golden ratio of all: evenly spread, in no step with the rows
+        const uint8_t *p = in + g.o + row + st + (int64_t)((unsigned __int128)at * (uint64_t)room >> 64) * g.sb;
+        int a, b, c, x;
+        if (g.sb == 1) { x = p[0]; a = p[-st]; b = p[-row]; c = p[-row - st]; }
+        else { int16_t v[4]; memcpy(v, p, 2); memcpy(v + 1, p - st, 2); memcpy(v + 2, p - row, 2); memcpy(v + 3, p - row - st, 2); x = v[0]; a = v[1]; b = v[2]; c = v[3]; }
+        sum += tu_log((float)(x - med(a, b, c)));
+    }
+    return sum / (float)look + 3.0 * (double)row / (double)n;       // the first row has none above it, for about 3 bits a pixel
+}
+
+#ifndef WINDOWS
+#define WINDOWS 3
+#endif
 static Plan analyze(const uint8_t *in, int64_t n) {
     if (n < 4096) return (Plan){PATH_BYTES};
     {
@@ -2519,7 +2714,8 @@ static Plan analyze(const uint8_t *in, int64_t n) {
     double ts = now();
     int64_t sn = n < (1 << 16) ? n : (1 << 16);
     int periods[16];
-    int np = byte_periods(in, n, periods, 6);
+    int np = g_known.n == n ? g_known.np : byte_periods(in, n, periods, 6);
+    if (g_known.n == n) memcpy(periods, g_known.p, sizeof periods);
     g_stage[0] += now() - ts; ts = now();
     int strides[32], ns = 0;
     int fixed[] = {1, 2, 3, 4, 6, 8, 12, 16};
@@ -2560,6 +2756,8 @@ static Plan analyze(const uint8_t *in, int64_t n) {
         for (int j = 0; j < i; j++) dup |= seps[j][0] == seps[i][0];
         if (!dup) trials[nt++] = (Plan){PATH_TEXT, .R = seps[i][0]};
     }
+    GridCfg grid = {0};                               // the rows of pixels that fit best
+    double grid_cost = 1e29;
     for (int i = 0; i < nc && i < 3; i++) {
         int w = cand[i].w, c = cand[i].c;
         if (w == 1 && c == 1) continue;   // bytes: the bwt path does that better
@@ -2571,15 +2769,22 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             trials[nt++] = (Plan){PATH_NUM, {w, c, 2, 1, o}};
             if (c == 1) trials[nt++] = (Plan){PATH_NUM, {w, c, 16, 1, o}};
             // rows of pixels: a period that is a multiple of the stride
-            if (w <= 2 && c <= 4) for (int k = 0, g = 0; k < np && nt < 46 && g < 2; k++) {
-                int st = w * c;
-                if (periods[k] % st == 0 && periods[k] / st >= 16) {
-                    trials[nt++] = (Plan){PATH_GRID, .grid = {periods[k] / st, c, w, 1, o}};
-                    g++;
+            if (w <= 2 && c <= 4) {
+                int lags[4];
+                const int nl = alike(in, n, w, (int)(o % w), lags, 4), st = w * c;
+                for (int k = 0; k < np + nl; k++) {
+                    const int row = k < np ? periods[k] : lags[k - np] * w;
+                    if (row % st || row / st < 16) continue;
+                    const GridCfg g = {row / st, c, w, 1, o};
+                    if (grid_fits(in, n, g, 256) / w > grid_cost * 1.25 + 0.05) continue;      // a glance is enough for most
+                    const double cost = grid_fits(in, n, g, 4096) / w;
+                    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "grid of %d x%d, %d bytes: %.3f bits\n", g.W, c, w, cost);
+                    if (cost < grid_cost || (cost == grid_cost && g.W * g.C < grid.W * grid.C)) { grid_cost = cost; grid = g; }
                 }
             }
         }
     }
+    if (grid.W && nt < 46) trials[nt++] = (Plan){PATH_GRID, .grid = grid};
     // Floats that are short decimals: in any shape of 4- or 8-byte words, the fewest places for which
     // 95% of a sample from the middle is exact.
     for (int i = 0; i < nc && nt < 46; i++) {
@@ -2601,25 +2806,43 @@ static Plan analyze(const uint8_t *in, int64_t n) {
         }
     }
     // Each plan codes two windows of the body, past the longest header that any plan found: one
-    // near the start and one in the middle, each starting on the plan's own grid of words. All
+    // near the start and one past the middle, each starting on the plan's own grid of words. All
     // plans code small windows; the best few code larger ones. zstd gains less than the others
     // as the data grows, so it must win clearly.
     g_stage[3] += now() - ts; ts = now();
     int64_t sizes[48];
     int order[48];
     for (int i = 0; i < nt; i++) order[i] = i;
-    int rounds[2][2] = {{nt, TRIAL_A}, {TRIAL_KEEP, TRIAL_B}};
+    static const int look[2] = {TRIAL_A, TRIAL_B};
     int64_t omax = 0;
     for (int i = 0; i < nt; i++) {
         int64_t o = trials[i].path == PATH_NUM ? trials[i].num.o : trials[i].path == PATH_GRID ? trials[i].grid.o : 0;
         omax = o > omax ? o : omax;
     }
+    // Not at a half: rows and records often divide the data evenly, and both windows would show the same part of one,
+    // such as the black margin of two pictures. Nor at the start, where a header is that no plan foresaw.
+    static const double where[2][3] = {{0.03, 0.618}, {0.03, 0.36, 0.69}};
+    double wx[3]; for (int k = 0; k < WINDOWS; k++) wx[k] = where[WINDOWS - 2][k];
+    if (SWITCH("T_W")) sscanf(SWITCH("T_W"), "%lf/%lf/%lf", wx, wx + 1, wx + 2);
+    int64_t win[WINDOWS];
+    for (int k = 0; k < WINDOWS; k++) win[k] = omax + (int64_t)(wx[k] * (double)(n - omax));
     for (int round = 0; round < 2; round++) {
-        int count = rounds[round][0] < nt ? rounds[round][0] : nt;
-        // only those that came near in the first round; a grid may have been slower to learn
-        if (round == 1) while (count > 1 && sizes[order[count - 1]] * 100 > sizes[order[0]] * (trials[order[count - 1]].path == PATH_GRID ? TRIAL_NEAR + 40 : TRIAL_NEAR)) count--;
-        int64_t half = rounds[round][1];
-        if (half > (n - omax) / 4) half = (n - omax) / 4;
+        int count = nt;
+        if (round == 1) {
+            // only those that came near in the first round; a grid may have been slower to learn. The ways of reading for the bwt path
+            // are close to each other, and an estimate will choose between them, so they don't take the places of the rest.
+            int rest[48], nr = 0, kept = 0, others = 0, ways = 0;
+            for (int q = 0; q < nt; q++) {
+                const int i = order[q], path = trials[i].path, far = (double)sizes[i] * 100 > (double)sizes[order[0]] * (path == PATH_GRID ? TRIAL_NEAR + 40 : TRIAL_NEAR);
+                if (q && (far || (path == PATH_BWT ? ways >= TRIAL_KEEP : others + (ways > 0) >= TRIAL_KEEP))) { rest[nr++] = i; continue; }
+                if (path == PATH_BWT) ways++; else others++;
+                order[kept++] = i;
+            }
+            count = kept;
+            for (int q = 0; q < nr; q++) order[kept++] = rest[q];
+        }
+        int64_t half = (int64_t)look[round] * 2 / WINDOWS;
+        if (half > (n - omax) / (2 * WINDOWS)) half = (n - omax) / (2 * WINDOWS);
         if (round == 1) {
             // Ways of reading the data for the bwt path differ only before the transform, so a
             // cheap estimate ranks them: only the best goes on to be coded. If no other path is
@@ -2634,9 +2857,10 @@ static Plan analyze(const uint8_t *in, int64_t n) {
                     Plan p = trials[order[q]];
                     if (p.path != PATH_BWT) continue;
                     int64_t stride = p.mode == READ_COLUMNS ? p.L : 1;
-                    int64_t h = half < (n - omax) / 2 ? half : (n - omax) / 2;
-                    int64_t at[2] = {omax, omax + (n - omax) / 2}, cost = 0;
-                    for (int k = 0; k < 2; k++) {
+                    int64_t h = half < (n - omax) / WINDOWS ? half : (n - omax) / WINDOWS;
+                    const int64_t *const at = win;
+                    int64_t cost = 0;
+                    for (int k = 0; k < WINDOWS; k++) {
                         int64_t st = (at[k] + stride - 1) / stride * stride;
                         int64_t len = st + h <= n ? h : n - st;
                         if (len > 0) cost += bwt_proxy(in + st, len, p.mode, p.L, p.R, p.F);
@@ -2691,13 +2915,13 @@ static Plan analyze(const uint8_t *in, int64_t n) {
                 if (p.path != PATH_BWT) continue;
                 const int64_t stride = p.mode == READ_COLUMNS ? p.L : 1;
                 int64_t h = half > 4 * stride ? half : 4 * stride, coded = 0, cost = 0;
-                if (h > (n - omax) / 2) h = (n - omax) / 2;
-                const int64_t at[2] = {omax, omax + (n - omax) / 2};
-                for (int k = 0; k < 2; k++) {
+                if (h > (n - omax) / WINDOWS) h = (n - omax) / WINDOWS;
+                const int64_t *const at = win;
+                for (int k = 0; k < WINDOWS; k++) {
                     const int64_t st = (at[k] + stride - 1) / stride * stride, len = st + h <= n ? h : n - st;
                     if (len > 0) { cost += bwt_proxy(in + st, len, p.mode, p.L, p.R, p.F); coded += len; }
                 }
-                guess0[i] = coded ? (int64_t)((double)cost * (2 * half) / coded) + 1 : INT64_MAX / 4;
+                guess0[i] = coded ? (int64_t)((double)cost * (WINDOWS * half) / coded) + 1 : INT64_MAX / 4;
                 if (lead < 0 || guess0[i] < guess0[lead]) lead = i;
             }
         }
@@ -2718,27 +2942,34 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             if (p.path == PATH_NUM) p.num.o = 0;
             if (p.path == PATH_GRID) p.grid.o = 0;
             int64_t h = half > 4 * stride ? half : 4 * stride;   // a grid needs a few rows
-            if (h > (n - omax) / 2) h = (n - omax) / 2;
-            int64_t at[2] = {omax, omax + (n - omax) / 2}, coded = 0;
+            if (h > (n - omax) / WINDOWS) h = (n - omax) / WINDOWS;
+            const int64_t *const at = win;
+            int64_t coded = 0;
             if (grids) {                           // slow, so only if it may win
                 int64_t guess = 0;
-                for (int k = 0; k < 2; k++) {
+                for (int k = 0; k < WINDOWS; k++) {
                     int64_t st = at[k] <= o ? o : o + (at[k] - o + stride - 1) / stride * stride, len = st + h <= n ? h : n - st;
                     if (len > 0) { guess += grid_proxy(in + st, len, p.grid); coded += len; }
                 }
-                if (coded && least < INT64_MAX / 8 && guess * (2 * half) / coded > least * 5 / 4) { sizes[i] = INT64_MAX / 4; continue; }
+                if (coded && least < INT64_MAX / 8 && guess * (WINDOWS * half) / coded > least * 5 / 4) { sizes[i] = INT64_MAX / 4; continue; }
                 coded = 0;
             }
-            for (int k = 0; k < 2; k++) {
+            for (int k = 0; k < WINDOWS; k++) {
                 int64_t st = at[k] <= o ? o : o + (at[k] - o + stride - 1) / stride * stride;
                 int64_t len = st + h <= n ? h : n - st;
                 if (len <= 0) continue;
                 g_trial = 1;
                 encode_plan(in + st, len, p, &b);
+                if (grids && len >= 3 * stride && len < 24 * stride) {   // the first row has none above it, and there are few rows here: it doesn't count
+                    Buf f = {0};
+                    encode_plan(in + st, stride, p, &f);
+                    b.n -= f.n; coded -= stride;
+                    free(f.p);
+                }
                 g_trial = 0;
                 coded += len;
             }
-            sizes[i] = coded ? b.n * (2 * half) / coded : INT64_MAX / 4;   // per byte coded
+            sizes[i] = coded ? b.n * (WINDOWS * half) / coded : INT64_MAX / 4;   // per byte coded
             if (p.path == PATH_BYTES) sizes[i] += sizes[i] / 16;
             if (p.path == PATH_CM) sizes[i] += sizes[i] * 2 / 25;
             if (p.path == PATH_GRID) sizes[i] -= sizes[i] * GRID_LEARNS / 100;   // it has the most to learn
@@ -2751,7 +2982,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             if (sizes[order[y]] < sizes[order[x]]) { int t = order[x]; order[x] = order[y]; order[y] = t; }
         // Records that no plan codes in under 4 bits a byte are tried with context mixing, which
         // is slower and pays only there.
-        if (round == 0 && sizes[order[0]] * 2 >= 2 * half && nt < 46) {
+        if (round == 0 && sizes[order[0]] * 2 >= WINDOWS * half && nt < 46) {
             int first = nt, g = np ? periods[0] : 0;
             for (int k = 1; k < np && k < 3; k++) { int a = g, b = periods[k]; while (b) { int t = a % b; a = b; b = t; } g = a; }
             if (g >= 2 && g <= 64) trials[nt++] = (Plan){PATH_CM, .L = g};
@@ -2761,15 +2992,16 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             for (int i = first; i < nt; i++) {
                 Buf b = {0};
                 int64_t stride = trials[i].L, h = half;
-                if (h > (n - omax) / 2) h = (n - omax) / 2;
-                int64_t at[2] = {omax, omax + (n - omax) / 2}, coded = 0;
-                for (int k = 0; k < 2; k++) {
+                if (h > (n - omax) / WINDOWS) h = (n - omax) / WINDOWS;
+                const int64_t *const at = win;
+            int64_t coded = 0;
+                for (int k = 0; k < WINDOWS; k++) {
                     int64_t st = (at[k] + stride - 1) / stride * stride, len = st + h <= n ? h : n - st;
                     if (len <= 0) continue;
                     encode_plan(in + st, len, trials[i], &b);
                     coded += len;
                 }
-                sizes[i] = coded ? b.n * (2 * half) / coded : INT64_MAX / 4;
+                sizes[i] = coded ? b.n * (WINDOWS * half) / coded : INT64_MAX / 4;
                 sizes[i] += sizes[i] * 2 / 25;   // it gains less from larger blocks, and is slower
                 free(b.p);
             }
@@ -2786,6 +3018,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             if (sizes[order[x]] * 25 > sizes[order[0]] * 26) continue;
             const int t = order[0]; order[0] = order[x]; order[x] = t;
         }
+        g_best_cost = (double)sizes[order[0]] * 8 / (double)(WINDOWS * half);
         g_stage[4 + round] += now() - ts; ts = now();
     }
     int best = order[0];
@@ -2980,15 +3213,31 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
     for (int k = 0; k < 3; k++) free(part[k]);
 }
 
+// A checksum of the data, 4 bytes in the stream: should a model ever have a fault, or the stream be damaged, the decoder
+// says so, and doesn't hand out wrong bytes. Each step is one to one, so a change within 8 bytes always changes the 64 bits.
+static uint32_t check_sum(const uint8_t *p, int64_t n) {
+    const uint64_t K = 0x9E3779B97F4A7C15u;
+    uint64_t h[4] = {(uint64_t)n, 1, 2, 3}, w;
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) for (int k = 0; k < 4; k++) { memcpy(&w, p + i + 8 * k, 8); h[k] = (h[k] ^ w) * K; h[k] ^= h[k] >> 32; }
+    for (; i < n; i++) { h[0] = (h[0] ^ p[i]) * K; h[0] ^= h[0] >> 32; }
+    for (int k = 1; k < 4; k++) { h[0] = (h[0] ^ h[k]) * K; h[0] ^= h[0] >> 32; }
+    return (uint32_t)h[0];
+}
+
 static int64_t compress(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
-    put(out, "FST1", 4);
+    put(out, "FST2", 4);
     put_u64(out, n);
+    const uint32_t sum = check_sum(in, n);
+    put(out, &sum, 4);
     compress_body(in, n, out, chosen, 0);
     return out->n;
 }
 static void encode_plan(const uint8_t *in, int64_t n, Plan p, Buf *out);
 #include "chain.h"
 #include "words.h"
+#include "wrap.h"
+#include "unit.h"
 
 // Data of few values, if it has little order beyond what few.h sees, near or far. Returns whether it coded it.
 static int few_encode(const uint8_t *in, int64_t n, Buf *out) {
@@ -3017,24 +3266,74 @@ static int few_encode(const uint8_t *in, int64_t n, Buf *out) {
     return ok;
 }
 
+// Rows of bits, if two samples of them are smaller than sorted, by columns or not. Returns whether it coded them.
+#ifndef BI_PAYS
+#define BI_PAYS 92
+#endif
+static int bits_encode(const uint8_t *in, int64_t n, Buf *out) {
+    const int L = bi_find(in, n);
+    if (!L) return 0;
+    const int64_t window = n < 1 << 16 ? n / 2 : 1 << 15;
+    uint8_t *x = malloc(n + 1), *b = malloc(2 * n + 64);
+    Coder c;
+    int64_t bits = 0, sorted[2] = {0, 0};
+    const int before = g_trial;
+    g_trial = 1;
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *p = in + (n - window) * (1 + 2 * k) / 4;
+        memcpy(x, p, window);
+        coder_init_enc(&c, b);
+        bi_code(&c, x, window, L);
+        bits += coder_finish(&c);
+        for (int j = 0; j < 2; j++) {
+            Buf t = {0};
+            bwt_encode(p, window, j ? READ_COLUMNS : READ_BYTES, L, 0, 0, &t);
+            sorted[j] += t.n;
+            free(t.p);
+        }
+    }
+    g_trial = before;
+    const int64_t least = sorted[0] < sorted[1] ? sorted[0] : sorted[1];
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "bits: rows of %d, %lld, sorted %lld and by columns %lld\n", L, (long long)bits, (long long)sorted[0], (long long)sorted[1]);
+    const int ok = bits * 100 < least * BI_PAYS;
+    if (ok) {
+        memcpy(x, in, n);
+        coder_init_enc(&c, b);
+        bi_code(&c, x, n, L);
+        const int64_t size = coder_finish(&c);
+        put_u64(out, PATH_BITS); put_u64(out, L); put_u64(out, size); put(out, b, size);
+    }
+    free(x); free(b);
+    return ok;
+}
+
 // Do numbers written in text cost less as differences? Tries the ways on two windows, by estimate.
 // Returns the data so stored, and its size; or NULL.
+#ifndef DIFF_H
+#define DIFF_H (1 << 15)
+#endif
+#ifndef DIFF_DROP
+#define DIFF_DROP 100
+#endif
 static uint8_t *diff_encode(const uint8_t *in, int64_t n, Plan pl, NumText *best, int64_t *size) {
     int64_t runs = 0;
     for (int64_t i = 1; i < n; i++) runs += nt_digit(in[i]) & nt_digit(in[i - 1]);
     if (n < 4096 || runs * 50 < n) return NULL;
-    const int64_t h = n / 2 < 1 << 16 ? n / 2 : 1 << 16, at[2] = {n / 4 - h / 2 > 0 ? n / 4 - h / 2 : 0, n - n / 4 - h / 2 + h <= n ? n - n / 4 - h / 2 : n - h};
+    const int64_t h = n / 2 < DIFF_H ? n / 2 : DIFF_H, at[2] = {n / 4 - h / 2 > 0 ? n / 4 - h / 2 : 0, n - n / 4 - h / 2 + h <= n ? n - n / 4 - h / 2 : n - h};
     static const int ways[][2] = {{NT_BYTE, 3}, {NT_BYTE, 2}, {NT_TWO, 2}, {NT_FIELD, 2}};
     NtState *s = malloc(sizeof *s);
     uint8_t *t = malloc(3 * h + 64);
-    int64_t plain = 0, least = INT64_MAX;
-    for (int k = 0; k < 2; k++) plain += bwt_proxy(in + at[k], h, pl.mode, pl.L, pl.R, pl.F);
+    int64_t plain = 0, first = 0, least = INT64_MAX;
+    for (int k = 0; k < 2; k++) { plain += bwt_proxy(in + at[k], h, pl.mode, pl.L, pl.R, pl.F); if (!k) first = plain; }
     NumText w = {0};
     nt_learn(in, n, &w);
     for (int i = 0; i < 4; i++) {
         int64_t cost = 0;
         w.mode = ways[i][0]; w.K = ways[i][1];
-        for (int k = 0; k < 2; k++) cost += bwt_proxy(t, nt_encode(&w, s, in + at[k], h, t), READ_BYTES, 1, 0, 0);
+        for (int k = 0; k < 2; k++) {
+            cost += bwt_proxy(t, nt_encode(&w, s, in + at[k], h, t), READ_BYTES, 1, 0, 0);
+            if (!k && cost * 100 > first * DIFF_DROP) { cost = INT64_MAX / 200; break; }   // hopeless
+        }
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  differences, way %d %d: %.4f\n", w.mode, w.K, (double)cost / plain);
         if (cost < least) { least = cost; *best = w; }
     }
@@ -3047,10 +3346,67 @@ static uint8_t *diff_encode(const uint8_t *in, int64_t n, Plan pl, NumText *best
     free(s);
     return t;
 }
+// Is there another way to read the words of the data for which the trials find a clearly better model? If so, turned
+// holds the data as read that way. g_known has the data's periods.
+static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best) {
+    Turn t[3];
+    const int nt = tu_find(in, n, g_known.p, g_known.np, t);
+    if (!nt) return 0;
+    analyze(in, n);
+    const double before = g_best_cost;
+    double least = before * 0.98;
+    int b = -1;
+    uint8_t *u = malloc(n + 1);
+    for (int i = 0; i < nt; i++) {
+        tu_take(in, n, &t[i], u);
+        const Plan p = analyze(u, n);
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "turned: words of %d from %d%s: %.3f -> %.3f bits\n", t[i].w, t[i].skip, t[i].swap ? ", high byte first" : "", before, g_best_cost);
+        if (g_best_cost < least && p.path != PATH_BYTES && p.path != PATH_BWT) { least = g_best_cost; b = i; }
+    }
+    if (b < 0) { free(u); return 0; }
+    if (b != nt - 1) tu_take(in, n, &t[b], u);
+    *turned = u;
+    *best = t[b];
+    return 1;
+}
+
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
     const int64_t start = out->n;
     if (few_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_FEW};
+        return;
+    }
+    const uint8_t *const as_given = in;               // what is stored if nothing helps, whatever has been done to it by then
+    const int bits_out = g_no_bits, turn_out = g_no_turn;
+    g_no_bits = g_no_turn = 0;                        // for this call only
+    if (!bits_out && bits_encode(in, n, out)) {
+        if (chosen) *chosen = (Plan){PATH_BITS};
+        if (depth >= 2 || n < 4096) return;
+        // A table of numbers looks like rows of bits too. If the trials call for a model of numbers, it has to lose for real.
+        const int64_t bits = out->n - start;
+        Turn t;
+        uint8_t *u = NULL;
+        g_known.np = byte_periods(in, n, g_known.p, 6);
+        g_known.n = n;
+        int again = turn_pays(in, n, &u, &t);
+        free(u);
+        if (!again) {
+            const Plan p = analyze(in, n);
+            again = p.path != PATH_BWT && p.path != PATH_BYTES && p.path != PATH_TEXT && g_best_cost * (double)n / 8 < 1.5 * (double)bits;
+        }
+        g_known.n = 0;
+        if (again) {
+            Buf b = {0};
+            Plan p;
+            g_no_bits = 1;
+            compress_body(in, n, &b, &p, depth);
+            if (b.n < bits) {
+                out->n = start;
+                put(out, b.p, b.n);
+                if (chosen) *chosen = p;
+            }
+            free(b.p);
+        }
         return;
     }
     if (depth < 2 && open_encode(in, n, out, depth)) {
@@ -3090,6 +3446,27 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         }
         free(b.p);
     }
+    if (depth < 2 && n >= 4096) {   // text wrapped to a width
+        WrRule *w = malloc(sizeof *w * wr_parts(n));
+        int mark;
+        const int yes = wr_find(in, n, w, &mark);
+        if (yes) {
+            uint8_t *t = malloc(n + 1);
+            const int64_t m = wr_take(w, mark, in, n, t);
+            put_u64(out, PATH_WRAP);
+            put_u64(out, mark); put_u64(out, m);
+            put(out, (const uint8_t *)w, 2 * wr_parts(n));
+            compress_body(t, m, out, chosen, 2);
+            free(t);
+            if (out->n - start > n + 1) {
+                out->n = start;
+                if (chosen) *chosen = (Plan){PATH_STORE};
+                encode_plan(in, n, (Plan){PATH_STORE}, out);
+            }
+        }
+        free(w);
+        if (yes) return;
+    }
     if (depth < 3 && n >= 1024) {   // common words as codes
         EnCodes c = {0};
         int64_t m[EN_LISTS] = {0}, got = 0;
@@ -3118,7 +3495,7 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
             if (g > got) got = g;
         }
         if (got * 10 > n) {
-            const int64_t h = n / 2 < 1 << 16 ? n / 2 : 1 << 16, at[2] = {n / 4 > h / 2 ? n / 4 - h / 2 : 0, n - h - (n / 4 > h / 2 ? n / 4 - h / 2 : 0)};
+            const int64_t h = n / 2 < WORD_H ? n / 2 : WORD_H, at[2] = {n / 4 > h / 2 ? n / 4 - h / 2 : 0, n - h - (n / 4 > h / 2 ? n / 4 - h / 2 : 0)};
             const int64_t least = m[0] < m[1] ? m[0] : m[1];
             int64_t plain = 0, low = INT64_MAX;
             int best = 0;
@@ -3151,10 +3528,58 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         for (int l = 0; l < EN_LISTS; l++) free(t[l]);
     }
     double t0 = now();
+    uint8_t *turned = NULL;
+    if (depth < 2 && n >= 4096) {   // numbers that start between two words, or have their high byte first
+        Turn t;
+        g_known.np = byte_periods(in, n, g_known.p, 6);
+        g_known.n = n;
+        if (!turn_out && turn_pays(in, n, &turned, &t)) {
+            put_u64(out, PATH_TURN);
+            put_u64(out, t.w); put_u64(out, t.swap); put_u64(out, t.skip);
+            if (n <= 1 << 16) {                       // too short for the trials to be sure of: both ways, then
+                Buf b = {0};
+                Plan p;
+                g_known.n = 0;
+                compress_body(turned, n, out, chosen, depth + 1);
+                g_no_turn = g_no_bits = 1;
+                compress_body(in, n, &b, &p, depth);
+                if (b.n <= out->n - start) {
+                    out->n = start;
+                    put(out, b.p, b.n);
+                    if (chosen) *chosen = p;
+                }
+                free(b.p); free(turned);
+                return;
+            }
+            in = turned;
+            depth++;
+        }
+    }
+    if (depth < 2 && n >= 4096) {   // floats that are whole numbers of a hidden unit
+        UnCol c[UN_MOST];
+        int R = 0, head = 0;
+        const int nc = un_find(in, n, g_known.p, g_known.np, &R, &head, c);
+        if (nc) {
+            uint8_t *t = malloc(2 * n + 1024);
+            const int64_t m = un_take(in, n, R, head, c, nc, t);
+            put_u64(out, PATH_UNIT);
+            put_u64(out, R); put_u64(out, head); put_u64(out, nc); put_u64(out, m);
+            for (int i = 0; i < nc; i++) {
+                put_u64(out, c[i].at); put_u64(out, c[i].div << 4 | c[i].w | c[i].step << 1 | c[i].off); put_u64(out, c[i].nb);
+                put_u64(out, zigzag(c[i].low)); put_u64(out, c[i].top);
+                put(out, &c[i].u, 8);
+            }
+            if (SWITCH("FAST_DEBUG")) for (int i = 0; i < nc; i++) fprintf(stderr, "unit: records of %d from %d, at %d %d bytes: unit %.17g div %d, step %d, off %d, %d bytes, top %lld\n", R, head, c[i].at, c[i].w, c[i].u, c[i].div, c[i].step, c[i].off, c[i].nb, (long long)c[i].top);
+            g_known.n = 0;
+            compress_body(t, m, out, chosen, 2);
+            free(t); free(turned);
+            return;
+        }
+    }
     Plan pl = depth == 4 ? (Plan){PATH_BWT} : analyze(in, n);   // 4: known to be text
+    g_known.n = 0;
     g_analysis_s += now() - t0;
     if (chosen) *chosen = pl;
-    const uint8_t *const as_given = in;
     uint8_t *moved = NULL;
     R2AList L = {0};
     if (depth < 4 && (pl.path == PATH_BWT || pl.path == PATH_BYTES) && r2a_discover(in, n, 1 << 16, &L, 0)) {
@@ -3188,6 +3613,21 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
     }
     const int64_t begun = out->n;
     encode_plan(in, n, pl, out);
+    if (n >= 4096 && (pl.path == PATH_BYTES || (pl.path == PATH_BWT && pl.mode != READ_BYTES))) {
+        // These win in a window wherever there is a table, and lose more than others where there is none: a table in a
+        // source file, say. So they have to win over all of the data too.
+        Buf b = {0};
+        const Plan plain = {PATH_BWT};
+        encode_plan(in, n, plain, &b);
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "second look: %lld, plain %lld\n", (long long)(out->n - begun), (long long)b.n);
+        if (b.n < out->n - begun) {
+            out->n = begun;
+            put(out, b.p, b.n);
+            pl = plain;
+            if (chosen) *chosen = pl;
+        }
+        free(b.p);
+    }
     if (out->n - start > n / 2 && pl.path != PATH_BYTES && pl.path != PATH_STORE) {
         // The trials see small windows, so they miss repeats that lie far apart. If zstd at its
         // fastest, which sees them, does better than the plan, the bytes path is used instead.
@@ -3209,16 +3649,24 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         if (chosen) *chosen = pl;
         encode_plan(as_given, n, pl, out);
     }
-    free(moved);
+    free(moved); free(turned);
 }
 
+// Returns 0, or -1 if this is no stream of ours, or -2 if what comes out isn't what went in. Then *outp is NULL.
 static int decompress(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *np) {
     Rd r = {in, len, 0};
-    if (len < 5 || memcmp(in, "FST1", 4)) return -1;
+    *outp = NULL;
+    *np = 0;
+    if (len < 9 || memcmp(in, "FST2", 4)) return -1;
     r.i = 4;
     int64_t n = get_u64(&r);
+    if (r.n - r.i < 4) return -1;
+    uint32_t sum;
+    memcpy(&sum, in + r.i, 4);
+    r.i += 4;
     uint8_t *out = malloc(n + 32);
     decompress_body(&r, out, n, 0);
+    if (check_sum(out, n) != sum) { free(out); return -2; }
     *outp = out;
     *np = n;
     return 0;
@@ -3234,6 +3682,14 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     else if (path == PATH_GRID) grid_decode(r, out, n);
     else if (path == PATH_OPEN && depth < 2) open_decode(r, out, n, depth);
     else if (path == PATH_CHAIN) ch_decode(r, out, n);
+    else if (path == PATH_BITS) {
+        const int L = (int)get_u64(r);
+        const int64_t size = (int64_t)get_u64(r);
+        Coder c;
+        coder_init_dec(&c, r->p + r->i, size);
+        if (L >= 8 && L <= BI_MAX) bi_code(&c, out, n, L);
+        r->i += size;
+    }
     else if (path == PATH_FEW) {
         uint8_t val[4] = {0};
         const int k = (int)get_u64(r) & 7;
@@ -3256,6 +3712,48 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
         decompress_body(r, d, m, 3);
         en_decode(&c, d, m, out, n);
         free(d);
+    }
+    else if (path == PATH_TURN && depth < 2) {
+        Turn t;
+        t.w = (int)get_u64(r); t.swap = (int)get_u64(r) & 1; t.skip = (int)get_u64(r);
+        if ((t.w != 2 && t.w != 4 && t.w != 8) || t.skip < 0 || t.skip >= t.w || t.skip > n) return;
+        uint8_t *d = calloc(n + 32, 1);
+        decompress_body(r, d, n, depth + 1);
+        tu_give(d, n, &t, out);
+        free(d);
+    }
+    else if (path == PATH_UNIT && depth < 2) {
+        const int64_t R = (int64_t)get_u64(r), head = (int64_t)get_u64(r), nc = (int64_t)get_u64(r), m = (int64_t)get_u64(r);
+        if (R < 4 || R > 512 || head < 0 || head >= R || head > n || nc < 1 || nc > UN_MOST || m < 0 || m > 2 * n + 1024) return;
+        UnCol c[UN_MOST];
+        for (int i = 0, from = 0; i < nc; i++) {
+            c[i].at = (int)get_u64(r);
+            const int f = (int)get_u64(r);
+            c[i].div = f >> 4 & 1; c[i].w = f & 12; c[i].step = f >> 1 & 1; c[i].off = f & 1;
+            c[i].nb = (int)get_u64(r);
+            c[i].low = unzigzag(get_u64(r)); c[i].top = (int64_t)get_u64(r);
+            if (r->n - r->i < 8 || (c[i].w != 4 && c[i].w != 8) || c[i].nb < 1 || c[i].nb > 8 || c[i].at < from || c[i].at + c[i].w > R) return;
+            memcpy(&c[i].u, r->p + r->i, 8);
+            r->i += 8;
+            from = c[i].at + c[i].w;
+        }
+        uint8_t *d = calloc(m + 32, 1);
+        decompress_body(r, d, m, 2);
+        un_give(d, m, (int)R, (int)head, c, (int)nc, out, n);
+        free(d);
+    }
+    else if (path == PATH_WRAP && depth < 2) {
+        const int mark = (int)(get_u64(r) & 31);
+        const int64_t m = (int64_t)get_u64(r), parts = wr_parts(n);
+        if (m < 0 || m > n || r->n - r->i < 2 * parts) return;
+        WrRule *w = malloc(sizeof *w * parts);
+        memcpy(w, r->p + r->i, 2 * parts);
+        r->i += 2 * parts;
+        for (int64_t k = 0; k < parts; k++) w[k].form &= 7;
+        uint8_t *d = calloc(m + 32, 1);
+        decompress_body(r, d, m, 2);
+        wr_put(w, mark, d, m, out, n);
+        free(d); free(w);
     }
     else if (path == PATH_DIFF) {
         NumText t;
@@ -3355,7 +3853,11 @@ int main(int argc, char **argv) {
     if (argc >= 4 && !strcmp(argv[1], "d")) {
         int64_t len, n;
         uint8_t *in = slurp(argv[2], &len), *out;
-        if (decompress(in, len, &out, &n)) { fprintf(stderr, "not a stream of ours\n"); return 1; }
+        const int fault = decompress(in, len, &out, &n);
+        if (fault) {
+            fprintf(stderr, fault == -1 ? "not a stream of ours\n" : "the data doesn't match its checksum, so nothing was written\n");
+            return 1;
+        }
         spit(argv[3], out, n);
         free(in); free(out);
         return 0;

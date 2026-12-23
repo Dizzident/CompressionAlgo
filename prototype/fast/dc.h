@@ -15,6 +15,9 @@
 #include "bwtcm.h"
 #include "quick.h"
 
+#ifndef DC_HB
+#define DC_HB 14     // the most bits of the hashed tables: 64 KB each, so that they stay near
+#endif
 #define DC_RN 352    // rank decisions by byte: 0..89 by length, 96.. the plain bits
 #define DC_LN 176    // run-length decisions by byte
 #define DC_RM 41     // weight sets for ranks, by decision class
@@ -27,7 +30,7 @@ typedef struct {
     Ctr rs[DC_RN], ls[DC_LN];               // by decision alone
     Ctr *rh, *lh;                           // hashed: by state, and by (byte, next byte)
     int hb;                                 // their size, 2^hb
-    int32_t rw[DC_RM * 16 * DC_NI], lw[DC_LM * 16 * DC_NI];
+    float rw[DC_RM * 16 * DC_NI], lw[DC_LM * 16 * DC_NI];
 } DC;
 
 static inline uint32_t dc_h(uint32_t a, uint32_t b) {
@@ -46,9 +49,14 @@ static inline uint32_t dc_h(uint32_t a, uint32_t b) {
 #ifndef DC_SURE1
 #define DC_SURE1 1      // and in those by byte
 #endif
+static const float DC_RATE[32] __attribute__((aligned(64))) = {   // by how often a counter was used
+    1 / 1.5f, 1 / 2.5f, 1 / 3.5f, 1 / 4.5f, 1 / 5.5f, 1 / 6.5f, 1 / 7.5f, 1 / 8.5f,
+    1 / 9.5f, 1 / 10.5f, 1 / 11.5f, 1 / 12.5f, 1 / 13.5f, 1 / 14.5f, 1 / 15.5f, 1 / 16.5f,
+    1 / 17.5f, 1 / 18.5f, 1 / 19.5f, 1 / 20.5f, 1 / 21.5f, 1 / 22.5f, 1 / 23.5f, 1 / 24.5f,
+    1 / 25.5f, 1 / 26.5f, 1 / 27.5f, 1 / 28.5f, 1 / 29.5f, 1 / 30.5f, 1 / 31.5f, 1 / 32.5f};
 static void dc_init(DC *m, int64_t n) {
     int hb = ilog2u((uint64_t)n);
-    hb = hb < 10 ? 10 : hb > 16 ? 16 : hb;
+    hb = hb < 10 ? 10 : hb > DC_HB ? DC_HB : hb;
     if (!m->rh || m->hb != hb) {
         free(m->rh);
         free(m->lh);
@@ -59,22 +67,29 @@ static void dc_init(DC *m, int64_t n) {
     for (int i = 0; i < 1 << hb; i++) m->rh[i] = m->lh[i] = CTR_INIT;
     for (int i = 0; i < DC_RN; i++) m->rs[i] = CTR_INIT;
     for (int i = 0; i < DC_LN; i++) m->ls[i] = CTR_INIT;
-    for (int i = 0; i < DC_RM * 16 * DC_NI; i++) m->rw[i] = i % DC_NI == DC_NI - 1 ? 0 : (1 << 16) / 4;
-    for (int i = 0; i < DC_LM * 16 * DC_NI; i++) m->lw[i] = i % DC_NI == DC_NI - 1 ? 0 : (1 << 16) / 4;
+    for (int i = 0; i < DC_RM * 16 * DC_NI; i++) m->rw[i] = i % DC_NI == DC_NI - 1 ? 0 : 0.25f;
+    for (int i = 0; i < DC_LM * 16 * DC_NI; i++) m->lw[i] = i % DC_NI == DC_NI - 1 ? 0 : 0.25f;
 #ifndef DC_UNBORN
     for (int i = 0; i < DC_RN; i++) m->rs[i] = (Ctr)BORN_RS[i] << 16 | DC_SURE0;
     for (int i = 0; i < DC_LN; i++) m->ls[i] = (Ctr)BORN_LS[i] << 16 | DC_SURE0;
 #ifndef DC_NOW
-    for (int i = 0; i < DC_RM; i++) for (int j = 0; j < 16; j++) for (int k = 0; k < DC_NI; k++) m->rw[(i * 16 + j) * DC_NI + k] = BORN_RW[i][k];
-    for (int i = 0; i < DC_LM; i++) for (int j = 0; j < 16; j++) for (int k = 0; k < DC_NI; k++) m->lw[(i * 16 + j) * DC_NI + k] = BORN_LW[i][k];
+    for (int i = 0; i < DC_RM; i++) for (int j = 0; j < 16; j++) for (int k = 0; k < DC_NI; k++) m->rw[(i * 16 + j) * DC_NI + k] = (float)BORN_RW[i][k] / (k < DC_NI - 1 ? 65536 : 65536 * 0.693147f);
+    for (int i = 0; i < DC_LM; i++) for (int j = 0; j < 16; j++) for (int k = 0; k < DC_NI; k++) m->lw[(i * 16 + j) * DC_NI + k] = (float)BORN_LW[i][k] / (k < DC_NI - 1 ? 65536 : 65536 * 0.693147f);
 #endif
 #endif
 }
 #ifdef DC_TRAIN
 #include <stdio.h>
+// as born_dc.h has them: 65536 times what they are, and the bias's for an input of 1
+static void dc_dump_weights(FILE *f, const float *w, int sets) {
+    for (int i = 0; i < sets * 16 * DC_NI; i++) {
+        const int32_t v = (int32_t)lrintf(w[i] * (i % DC_NI < DC_NI - 1 ? 65536 : 65536 * 0.693147f));
+        fwrite(&v, 4, 1, f);
+    }
+}
 static void dc_dump(const DC *m) {
     FILE *f = fopen(getenv("DC_DUMP"), "ab");
-    fwrite(m->rs, 4, DC_RN, f); fwrite(m->ls, 4, DC_LN, f); fwrite(m->rw, 4, DC_RM * 16 * DC_NI, f); fwrite(m->lw, 4, DC_LM * 16 * DC_NI, f); fclose(f);
+    fwrite(m->rs, 4, DC_RN, f); fwrite(m->ls, 4, DC_LN, f); dc_dump_weights(f, m->rw, DC_RM); dc_dump_weights(f, m->lw, DC_LM); fclose(f);
 }
 #endif
 
@@ -92,7 +107,7 @@ static void dc_free(DC *m) {
 #define DC_LA 22
 #endif
 #ifndef DC_LB
-#define DC_LB 250
+#define DC_LB 31
 #endif
 #ifndef DC_LD
 #define DC_LD 30
@@ -101,84 +116,97 @@ static void dc_free(DC *m) {
 #define DC_LE 10
 #endif
 #ifndef DC_L0
-#define DC_L0 22
-#endif
-#ifndef DC_L1
-#define DC_L1 0
-#endif
-#ifndef DC_LC
-#define DC_LC 4096
+#define DC_L0 16
 #endif
 // A mixer learns fast at first, then slower: 16 times the rate after i steps.
 static inline int cooled(int last, int more, int64_t half, int64_t i) { return last + (int)(more * half / (half + i)); }
-static inline int dc_bit_at(Coder *c, int bit, Ctr *a, Ctr *b, Ctr *d, Ctr *e, int32_t *w, int rate) {
+// The logarithm of the odds is read from a float's own bits: near enough to log2, and without a table.
+#ifndef DC_EDGE
+#define DC_EDGE 1500     // keeps the odds of a sure counter from running away; of 2^22
+#endif
+#define DC_BIAS 1.442695f
+static __attribute__((always_inline)) inline int dc_bit_at(Coder *c, int bit, Ctr *a, Ctr *b, Ctr *d, Ctr *e, float *w, float rate, int la, int lb, int ld, int le) {
 #if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
-    // the same, four at a time
-    const __m128i s = _mm_set_epi32((int)*e, (int)*d, (int)*b, (int)*a);
-    const uint32_t pa = *a >> 20, pb = *b >> 20, pd = *d >> 20, pe = *e >> 20;
-    const __m128i sv = _mm_set_epi32(STRETCH[pe], STRETCH[pd], STRETCH[pb], STRETCH[pa]), wv = _mm_loadu_si128((const __m128i *)w);
-    const __m256i pr = _mm256_mul_epi32(_mm256_cvtepi32_epi64(sv), _mm256_cvtepi32_epi64(wv));
-    const __m128i h2 = _mm_add_epi64(_mm256_castsi256_si128(pr), _mm256_extracti128_si256(pr, 1));
-    int dx = (int)((_mm_cvtsi128_si64(h2) + _mm_extract_epi64(h2, 1) + (int64_t)w[4] * 256) >> 16);
+    const __m128i s = _mm_set_epi32((int)*e, (int)*d, (int)*b, (int)*a), prob = _mm_srli_epi32(s, 10);
+    const __m128 pf = _mm_cvtepi32_ps(prob), p1 = _mm_add_ps(pf, _mm_set1_ps(DC_EDGE)), p0 = _mm_sub_ps(_mm_set1_ps((1 << 22) + 2 * DC_EDGE), p1);
+    const __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(_mm_sub_epi32(_mm_castps_si128(p1), _mm_castps_si128(p0))), _mm_set1_ps(0x1p-23f)), wv = _mm_loadu_ps(w);
+    const __m128 y = _mm_mul_ps(x, wv), y2 = _mm_add_ps(y, _mm_movehl_ps(y, y));
+    const float dot = _mm_cvtss_f32(_mm_add_ss(y2, _mm_movehdup_ps(y2))) + w[4];
+    int dx = (int)(dot * 177.445678f);           // to 256 of the natural logarithm
     dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
-    int p = SQUASH_T[dx + 2048];
-    p = p < 1 ? 1 : p > 4095 ? 4095 : p;
+    const int p = SQUASH_T[dx + 2048];
     bit = code(c, bit, p);
-    const int err = ((bit << 12) - p) * rate;
-    _mm_storeu_si128((__m128i *)w, _mm_add_epi32(wv, _mm_srai_epi32(_mm_mullo_epi32(sv, _mm_set1_epi32(err)), 16)));
-    w[4] += (256 * err) >> 16;
-    const __m128i cnt = _mm_and_si128(s, _mm_set1_epi32(1023)), prob = _mm_srli_epi32(s, 10);
-    const __m128i r = _mm_set_epi32(RECIP[*e & 1023], RECIP[*d & 1023], RECIP[*b & 1023], RECIP[*a & 1023]);
-    const __m256i mv = _mm256_srai_epi64(_mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_sub_epi32(_mm_set1_epi32(bit ? (1 << 22) - 1 : 0), prob)), _mm256_cvtepi32_epi64(r)), 16);
-    const __m128i np = _mm_add_epi32(prob, _mm256_cvtepi64_epi32(mv));
-    const __m128i lim = _mm_setr_epi32(DC_LA, DC_LB, DC_LD, DC_LE), nn = _mm_sub_epi32(cnt, _mm_cmplt_epi32(cnt, lim));
+    const float err = (float)((bit << 12) - p) * rate;
+    _mm_storeu_ps(w, _mm_fmadd_ps(x, _mm_set1_ps(err), wv));
+    w[4] = fmaf(DC_BIAS * DC_BIAS, err, w[4]);
+    const __m128i cnt = _mm_and_si128(s, _mm_set1_epi32(1023));
+    const __m128 r = _mm512_castps512_ps128(_mm512_permutex2var_ps(_mm512_load_ps(DC_RATE), _mm512_castsi128_si512(cnt), _mm512_load_ps(DC_RATE + 16)));
+    const __m128i np = _mm_add_epi32(prob, _mm_cvttps_epi32(_mm_mul_ps(_mm_sub_ps(_mm_set1_ps(bit ? (1 << 22) - 1 : 0), pf), r)));
+    const __m128i nn = _mm_min_epi32(_mm_add_epi32(cnt, _mm_set1_epi32(1)), _mm_setr_epi32(la, lb, ld, le));
     const __m128i o = _mm_or_si128(_mm_slli_epi32(np, 10), nn);
     *a = (Ctr)_mm_cvtsi128_si32(o); *b = (Ctr)_mm_extract_epi32(o, 1); *d = (Ctr)_mm_extract_epi32(o, 2); *e = (Ctr)_mm_extract_epi32(o, 3);
     return bit;
 #else
-    int st[DC_NI] = {STRETCH[ctr_p(*a)], STRETCH[ctr_p(*b)], STRETCH[ctr_p(*d)], STRETCH[ctr_p(*e)], 256};
-    int64_t dot = (int64_t)w[0] * st[0] + (int64_t)w[1] * st[1] + (int64_t)w[2] * st[2] + (int64_t)w[3] * st[3] +
-                  (int64_t)w[4] * st[4];
-    int dx = (int)(dot >> 16);
-    dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
-    int p = squash(dx);
-    p = p < 1 ? 1 : p > 4095 ? 4095 : p;
-    bit = code(c, bit, p);
-    int err = ((bit << 12) - p) * rate;
-    for (int j = 0; j < DC_NI; j++) w[j] += (st[j] * err) >> 16;
     // all are read before any is written, as above: b and d may be one counter
-    Ctr na = *a, nb = *b, nd = *d, ne = *e;
-    ctr_upd(&na, bit, DC_LA);
-    ctr_upd(&nb, bit, DC_LB);
-    ctr_upd(&nd, bit, DC_LD);
-    ctr_upd(&ne, bit, DC_LE);
-    *a = na; *b = nb; *d = nd; *e = ne;
+    Ctr *const at[4] = {a, b, d, e};
+    const Ctr s[4] = {*a, *b, *d, *e};
+    const int most[4] = {la, lb, ld, le};   // up to 31
+    float x[4];
+    volatile float y[4];                         // volatile: each step is rounded by itself, as above
+    for (int j = 0; j < 4; j++) {
+        const float p1 = (float)(s[j] >> 10) + DC_EDGE, p0 = ((1 << 22) + 2 * DC_EDGE) - p1;
+        int32_t b1, b0;
+        memcpy(&b1, &p1, 4); memcpy(&b0, &p0, 4);
+        x[j] = (float)(b1 - b0) * 0x1p-23f;
+        y[j] = x[j] * w[j];
+    }
+    const volatile float ya = y[0] + y[2], yb = y[1] + y[3], yc = ya + yb, dot = yc + w[4];
+    int dx = (int)(dot * 177.445678f);
+    dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
+    const int p = squash(dx);
+    bit = code(c, bit, p);
+    const volatile float err = (float)((bit << 12) - p) * rate;
+    for (int j = 0; j < 4; j++) w[j] = fmaf(x[j], err, w[j]);
+    w[4] = fmaf(DC_BIAS * DC_BIAS, err, w[4]);
+    for (int j = 0; j < 4; j++) {
+        const int q = (int)(s[j] >> 10), n = (int)(s[j] & 1023);
+        const volatile float step = (float)((bit ? (1 << 22) - 1 : 0) - q) * DC_RATE[n];
+        *at[j] = (Ctr)(q + (int)step) << 10 | (Ctr)(n + 1 < most[j] ? n + 1 : most[j]);
+    }
     return bit;
 #endif
 }
 
-static inline int dc_bit(Coder *c, int bit, Ctr *a, Ctr *b, Ctr *d, Ctr *e, int32_t *w) { return dc_bit_at(c, bit, a, b, d, e, w, 48); }
+
+// The step for the records of chain.h: its rate, and how long its counters remember.
+#ifndef CH_LIM
+#define CH_LIM 31
+#endif
+#ifndef CH_L
+#define CH_L 80
+#endif
+static inline int dc_bit(Coder *c, int bit, Ctr *a, Ctr *b, Ctr *d, Ctr *e, float *w) { return dc_bit_at(c, bit, a, b, d, e, w, CH_L * (177.445678f / 4294967296.0f), CH_LIM, CH_LIM, CH_LIM, CH_LIM); }
 
 typedef struct {
     Coder *c;
     Ctr *cs, *ss, *hh;   // the byte's row, the row by decision, a hashed table
-    int32_t *w;
+    float *w, rate;
     uint32_t hs, hp;     // slots by the state and by (byte, next byte)
-    int mixsel, hbits, rate;
+    int mixsel, hbits;
 } DcCtx;
 
 // The hashed counters of a run's decisions lie side by side from a slot that the run's context picks.
-static inline int dc_node(DcCtx *x, int bit, int node, int mnode) {
+static __attribute__((always_inline)) inline int dc_node(DcCtx *x, int bit, int node, int mnode) {
     uint32_t mask = (1u << x->hbits) - 1;
     Ctr *a = &x->cs[node], *b = &x->hh[(x->hs + (uint32_t)node) & mask], *d = &x->hh[(x->hp + (uint32_t)node) & mask],
         *e = &x->ss[node];
-    return dc_bit_at(x->c, bit, a, b, d, e, &x->w[(mnode * 16 + x->mixsel) * DC_NI], x->rate);
+    return dc_bit_at(x->c, bit, a, b, d, e, &x->w[(mnode * 16 + x->mixsel) * DC_NI], x->rate, DC_LA, DC_LB, DC_LD, DC_LE);
 }
 
 // A value v in 1..vmax: is it 1? Then its bit length e by unary, then the bits below the leading
 // one: the top three down a tree for each e, the rest by e alone. Lengths from ecap on share
 // their decisions.
-static inline int dc_value(DcCtx *x, int v, int vmax, int ecap, int mant0, int low0, int mmant0) {
+static __attribute__((always_inline)) inline int dc_value(DcCtx *x, int v, int vmax, int ecap, int mant0, int low0, int mmant0) {
     if (dc_node(x, v == 1, 0, 0)) return 1;
     if (vmax <= 1) return 1;
     int emax = ilog2u((uint64_t)vmax), e = x->c->dec ? 2 : ilog2u((uint64_t)v);
@@ -198,9 +226,11 @@ static inline int dc_value(DcCtx *x, int v, int vmax, int ecap, int mant0, int l
     return r;
 }
 
-// Codes the n bytes of buf, or decodes them into it.
-static void dc_code(DC *m, Coder *c, uint8_t *buf, int64_t n) {
+// Codes the n bytes of buf, or decodes them into it. Built once for each direction, with the coder's state in registers.
+static __attribute__((always_inline)) inline void dc_run(DC *m, Coder *coder, uint8_t *buf, int64_t n, const int dec) {
     if (n <= 0) return;
+    Coder local = *coder, *const c = &local;
+    local.dec = dec;
     dc_init(m, n);
     uint8_t L[256];
     int live = 0;
@@ -270,6 +300,7 @@ static void dc_code(DC *m, Coder *c, uint8_t *buf, int64_t n) {
     DcCtx x = {0};
     x.c = c;
     x.hbits = m->hb;
+    x.rate = DC_L0 * (177.445678f / 4294967296.0f);
     int64_t pos = 0, k = 0;
     while (pos < n) {
         int ch = L[0], others = live - 1;
@@ -278,7 +309,6 @@ static void dc_code(DC *m, Coder *c, uint8_t *buf, int64_t n) {
             break;
         }
         int next = L[1];
-        if (!(k & 255)) x.rate = cooled(DC_L0, DC_L1, DC_LC, k);
         // its rank: 1..others, or others + 1 for never again
         int v = c->dec ? 0 : rank[k] < 0 ? others + 1 : rank[k];
         x.cs = &m->rc[ch * DC_RN];
@@ -330,4 +360,6 @@ static void dc_code(DC *m, Coder *c, uint8_t *buf, int64_t n) {
 #ifdef DC_TRAIN
     if (!c->dec && n >= 1 << 16 && getenv("DC_DUMP")) dc_dump(m);
 #endif
+    *coder = local;
 }
+static void dc_code(DC *m, Coder *c, uint8_t *buf, int64_t n) { if (c->dec) dc_run(m, c, buf, n, 1); else dc_run(m, c, buf, n, 0); }

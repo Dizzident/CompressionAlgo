@@ -17,7 +17,9 @@ static int few_values(const uint8_t *in, int64_t n, uint8_t *val) {
     return k;
 }
 
-static void few_code(Coder *c, uint8_t *buf, int64_t n, const uint8_t *val, int k) {
+static __attribute__((always_inline)) inline void few_code_way(Coder *coder, uint8_t *buf, int64_t n, const uint8_t *val, int k, const int dec) {
+    Coder local = *coder, *const c = &local;      // in registers
+    local.dec = dec;
     uint16_t *t[FEW_K];
     int32_t w[4][FEW_K];
     uint8_t of[256] = {0};
@@ -50,4 +52,6 @@ static void few_code(Coder *c, uint8_t *buf, int64_t n, const uint8_t *val, int 
         h = h << 2 | (uint32_t)r;
     }
     for (int j = 0; j < FEW_K; j++) free(t[j]);
+    *coder = local;
 }
+static void few_code(Coder *c, uint8_t *buf, int64_t n, const uint8_t *val, int k) { if (c->dec) few_code_way(c, buf, n, val, k, 1); else few_code_way(c, buf, n, val, k, 0); }

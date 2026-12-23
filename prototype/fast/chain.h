@@ -153,12 +153,16 @@ static int ch_learn(const uint8_t *in, const int64_t *at, int64_t nr, ChGram *g)
 }
 
 // ---- a column of bytes, each in the contexts of the one before, the one to its left, and the one a
-// period of rows before
-#ifndef CH_SURE
-#define CH_SURE 3
+// period of rows before; or, where that says more, in the contexts of the column that explains most of the others (key)
+#ifndef CH_HELP
+#define CH_HELP 52
+#define CH_LEAST 256
 #endif
-typedef struct { Ctr o0[256], b[65536], d[65536], e[65536], h[256], hb[1024], hd[4096]; int32_t w[256 * 5], hw[16 * 5]; uint8_t last[65536], sure[65536]; } ChModel;
-static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, const uint8_t *side, int lag, int64_t n) {
+#ifndef CH_SURE
+#define CH_SURE 6
+#endif
+typedef struct { Ctr o0[65536], b[65536], d[65536], e[65536], h[256], hb[1024], hd[4096]; float w[256 * 5], hw[16 * 5]; uint8_t last[65536], sure[65536]; } ChModel;
+static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n) {
     int64_t cnt[256] = {0}, dif[256] = {0};
     int raw = 0;
     if (!c->dec) {
@@ -169,19 +173,36 @@ static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, con
     }
     raw = code(c, raw, 2048);
     if (raw) { for (int64_t i = 0; i < n; i++) { int v = 0; for (int b = 7; b >= 0; b--) v |= code(c, x[i] >> b & 1, 2048) << b; x[i] = (uint8_t)v; } return; }
-    for (int i = 0; i < 256; i++) m->o0[i] = CTR_INIT;
-    for (int i = 0; i < 65536; i++) m->b[i] = m->d[i] = m->e[i] = CTR_INIT;
-    for (int i = 0; i < 256 * 5; i++) m->w[i] = i % 5 == 4 ? 0 : 1 << 14;
+    for (int i = 0; i < 65536; i++) m->o0[i] = m->b[i] = m->d[i] = m->e[i] = CTR_INIT;
+    for (int i = 0; i < 256 * 5; i++) m->w[i] = i % 5 == 4 ? 0 : 0.25f;
     // what followed the last time, and how often it did: where that is likely, one decision may do for the byte
     memset(m->last, 0, sizeof m->last); memset(m->sure, 0, sizeof m->sure);
     for (int i = 0; i < 256; i++) m->h[i] = CTR_INIT;
     for (int i = 0; i < 1024; i++) m->hb[i] = CTR_INIT;
     for (int i = 0; i < 4096; i++) m->hd[i] = CTR_INIT;
-    for (int i = 0; i < 80; i++) m->hw[i] = i % 5 == 4 ? 0 : 1 << 14;
+    for (int i = 0; i < 80; i++) m->hw[i] = i % 5 == 4 ? 0 : 0.25f;
     uint32_t past = 0;
     for (int64_t i = 0; i < n; i++) {
         const int prev = i ? x[i - 1] : 0, l = left ? left[i] : 0, s = side ? side[i] : 0, back = lag && i >= lag ? x[i - lag] : 0;
         const uint32_t hb = (uint32_t)prev << 8, hd = (uint32_t)(l << 8), he = dc_h((uint32_t)(prev | l << 8 | back << 16), (uint32_t)s);
+        if (key) {
+            const uint32_t k = key[i], p2 = (uint32_t)prev << 8 | (i > 1 ? x[i - 2] : 0), h1 = dc_h(k | (uint32_t)l << 8, 1), h2 = dc_h((uint32_t)(prev | l << 8), left2 ? 2u + left2[i] : 1), h3 = dc_h(k | p2 << 8, (uint32_t)l);
+            uint8_t *last = &m->last[h1 >> 16], *sure = &m->sure[h1 >> 16];
+            const int e = *sure;
+            if (e >= CH_SURE) {
+                const int yes = dc_bit(c, x[i] == *last, &m->h[e], &m->hb[(past & 63) << 4 | (e & 15)], &m->hd[k << 4 | (e & 15)], &m->e[(h3 + 0x51ED27u) >> 16], &m->hw[(e & 15) * 5]);
+                past = past << 1 | (uint32_t)yes;
+                if (yes) { x[i] = *last; *sure += *sure < 15; continue; }
+            }
+            uint32_t r = 1;
+            for (int b = 7; b >= 0; b--) {
+                const uint32_t q = r * 0x9E3779B1u;
+                r = r << 1 | (uint32_t)dc_bit(c, x[i] >> b & 1, &m->o0[k << 8 | r], &m->b[(h1 + q) >> 16], &m->d[(h2 + q) >> 16], &m->e[(h3 + q) >> 16], &m->w[r * 5]);
+            }
+            x[i] = (uint8_t)r;
+            if (*last == x[i]) *sure += *sure < 15; else { *last = x[i]; *sure = 1; }
+            continue;
+        }
         uint8_t *last = &m->last[he >> 16], *sure = &m->sure[he >> 16];
         if (*sure >= CH_SURE) {
             const int e = *sure;
@@ -302,10 +323,100 @@ static int ch_early(const ChTable *t, const ChGram *g, int j) {
     for (int i = j + 1; i < t->nc; i++) if (t->c[i].type == CH_DROP && t->c[i].src == j && g->f[t->c[i].field].str) return 1;
     return 0;
 }
+static float CH_LOG[(1 << 14) + 2];
+static pthread_once_t ch_once = PTHREAD_ONCE_INIT;
+static void ch_logs(void) { for (int i = 1; i < (1 << 14) + 2; i++) CH_LOG[i] = (float)log2(i); }
+// About how many bits the n values of x take, if each depends on the values of a and b beside it: 6 for each new pair.
+static double ch_cost(const uint8_t *x, const uint8_t *a, const uint8_t *b, int64_t n, uint32_t *all, uint32_t *one) {
+    const int b1 = ilog2u((uint64_t)n) + 1, sh = 32 - (b1 > 16 ? 16 : b1);   // two to four slots for each
+    memset(all, 0, sizeof *all << (32 - sh)); memset(one, 0, sizeof *one << (32 - sh));
+    float bits = 0;
+    for (int64_t i = 1; i < n; i++) {
+        const uint32_t h = dc_h((uint32_t)a[i] | (uint32_t)(b ? b[i] : 0) << 8, 3);
+        uint32_t *p = &all[h >> sh], *q = &one[(h + x[i] * 0x9E3779B1u) >> sh];
+        bits += *q ? CH_LOG[*p + 1] - CH_LOG[*q] : 6;
+        ++*p; ++*q;
+    }
+    return bits;
+}
+// The column that says most about the others, or -1. with[j * 4 + k] gets, for byte k of a column j that it helps, 1 + the
+// column to look at beside it: of those coded before j, the one that then says most.
+enum { CH_KEYED = 64, CH_LOOK = 1 << 14, CH_NEAR = 5 };   // the most columns and rows that this is worked out for, and how many partners
+static int ch_key(const ChTable *t, const ChGram *g, int64_t m, uint8_t *with) {
+    if (t->nc > CH_KEYED) return -1;
+    const int64_t most_n = (1 << 21) / (t->nc * t->nc) < CH_LOOK ? (1 << 21) / (t->nc * t->nc) : CH_LOOK, n = m - 1 < most_n ? m - 1 : most_n, from = 1 + (m - 1 - n) / 2;   // x[from - 1] is there
+    pthread_once(&ch_once, ch_logs);
+    uint32_t *all = malloc(131072 * sizeof *all), *one = all + 65536;
+    const double noise = 4.0 * (double)n;             // no key, and no search for partners: only a key may explain it
+    double alone[CH_KEYED * 4], first[CH_KEYED * 4], most = 0;   // with the column to the left if that helps, and without
+    const uint8_t *left = NULL;
+    int key = -1;
+    for (int j = 0; j < t->nc; j++) for (int k = 0; k < ch_wide(t->c[j].type); k++) {
+        const uint8_t *x = t->x[j] + k * m + from;
+        alone[j * 4 + k] = first[j * 4 + k] = ch_cost(x, x - 1, NULL, n, all, one);
+        if (left) alone[j * 4 + k] = fmin(alone[j * 4 + k], ch_cost(x, x - 1, left, n, all, one));
+        most += alone[j * 4 + k] / 32;                // a key has to save so much
+        left = x;
+    }
+    for (int q = 0; q < t->nc; q++) {
+        if (ch_wide(t->c[q].type) != 1 || alone[q * 4] > noise) continue;
+        const uint8_t *y = t->x[q] + from;
+        // it goes first, without the column to its left
+        double gain = ch_early(t, g, q) ? 0 : alone[q * 4] - first[q * 4];
+        left = NULL;
+        for (int j = 0; j < t->nc; j++) for (int k = 0; k < ch_wide(t->c[j].type) && j != q; k++) {
+            const uint8_t *x = t->x[j] + k * m + from;
+            const double a = alone[j * 4 + k];
+            if (ch_early(t, g, j)) { left = x; continue; }
+            double d = a - ch_cost(x, y, a > noise ? NULL : left, n, all, one);
+            for (int l = j - 1; a <= noise && l >= 0 && l >= j - CH_NEAR; l--) if (l != q && ch_wide(t->c[l].type) == 1 && alone[l * 4] <= noise && t->x[l] + from != left) d = fmax(d, a - ch_cost(x, y, t->x[l] + from, n, all, one));
+            if (d > a / 16 + 256) gain += d;
+            left = x;
+        }
+        if (gain > most) { most = gain; key = q; }
+    }
+    for (int j = 0; j < t->nc && key >= 0; j++) for (int k = 0; k < ch_wide(t->c[j].type) && j != key && !ch_early(t, g, j); k++) {
+        const uint8_t *x = t->x[j] + k * m + from;
+        double least = alone[j * 4 + k] * CH_HELP / 64 - CH_LEAST;
+        for (int l = 0; l < t->nc; l++) {
+            if (ch_wide(t->c[l].type) != 1 || l >= j && l != key && !ch_early(t, g, l) || alone[l * 4] > noise) continue;
+            if (alone[j * 4 + k] > noise && l != key) continue;
+            const double d = ch_cost(x, t->x[key] + from, t->x[l] + from, n, all, one);
+            if (d < least) { least = d; with[j * 4 + k] = (uint8_t)(l + 1); }
+        }
+    }
+    free(all);
+    return key;
+}
+
+// Codes the columns of a pass: first those that strings need, then the others, and of those the key first.
+static void ch_pass(ChTable *t, const ChGram *g, ChModel *M, Coder *c, int pass, const uint8_t *end8, int lag, int64_t m) {
+    const uint8_t *left = NULL;
+    uint8_t with[CH_COLS * 4] = {0};
+    int key = -1;
+    if (pass) {
+        if (!c->dec) key = ch_key(t, g, m, with);
+        int w = 0;
+        for (int b = 7; b >= 0; b--) w = w << 1 | code(c, (key + 1) >> b & 1, 2048);
+        key = w - 1;
+        if (key >= t->nc || key >= 0 && ch_wide(t->c[key].type) != 1) key = -1;
+    }
+    for (int s = 0; s <= t->nc; s++) {
+        const int j = s ? s - 1 : key;                // the key, then all but it
+        if (j < 0 || s && j == key || ch_early(t, g, j) == pass) continue;
+        for (int k = 0; k < ch_wide(t->c[j].type); k++) {
+            int by = 0;
+            if (key >= 0 && s) for (int b = 7; b >= 0; b--) by = by << 1 | code(c, with[j * 4 + k] >> b & 1, 2048);
+            if (by > t->nc || by && ch_wide(t->c[by - 1].type) != 1) by = 0;
+            ch_column(M, c, t->x[j] + k * m, by ? t->x[by - 1] : left, by ? left : NULL, pass ? end8 : NULL, by ? t->x[key] : NULL, pass ? lag : 0, m);
+            left = t->x[j] + k * m;
+        }
+    }
+}
+
 // Codes all columns, the early ones first.
 static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int64_t m, int *lagp) {
     ChModel *M = malloc(sizeof *M);
-    const uint8_t *left = NULL;
     for (int pass = 0; pass < 2; pass++) {
         if (pass && !c->dec) {                        // the rows look most like those how far before?
             // Judged where the row before is no help. Coarsely for all, then again for the best few.
@@ -329,14 +440,7 @@ static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int
                 }
         }
         if (pass) for (int b = 9, v = *lagp, w = 0; b >= 0; b--) { w = w << 1 | code(c, v >> b & 1, 2048); if (!b) *lagp = w; }
-        for (int j = 0; j < t->nc; j++) {
-            const ChCol *q = &t->c[j];
-            if (ch_early(t, g, j) == pass) continue;
-            for (int k = 0; k < ch_wide(q->type); k++) {
-                ch_column(M, c, t->x[j] + k * m, left, pass ? end8 : NULL, pass ? *lagp : 0, m);
-                left = t->x[j] + k * m;
-            }
-        }
+        ch_pass(t, g, M, c, pass, end8, *lagp, m);
     }
     free(M);
 }
@@ -533,7 +637,6 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     uint8_t *end8 = malloc(m + 1);
     int lag = 0;
     ChModel *M = malloc(sizeof *M);
-    const uint8_t *left = NULL;
     int nstr = 0, scol[CH_FIELDS];
     for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_STR) scol[nstr++] = j;
     int32_t *slen = calloc(m * (nstr + 1), sizeof *slen);
@@ -558,14 +661,7 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
             }
             for (int b = 9; b >= 0; b--) lag = lag << 1 | code(&c, 0, 2048);
         }
-        for (int j = 0; j < t->nc; j++) {
-            const ChCol *q = &t->c[j];
-            if (ch_early(t, &g, j) == pass) continue;
-            for (int k = 0; k < ch_wide(q->type); k++) {
-                ch_column(M, &c, t->x[j] + k * m, left, pass ? end8 : NULL, pass ? lag : 0, m);
-                left = t->x[j] + k * m;
-            }
-        }
+        ch_pass(t, &g, M, &c, pass, end8, lag, m);
     }
     free(M);
     // the records again
