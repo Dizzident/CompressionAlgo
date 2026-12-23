@@ -720,3 +720,82 @@ def test_other_build(binary, plain_binary, tmp_path, name):
         subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
         subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
         assert back.read_bytes() == data
+
+
+def packed_runs(seed: int) -> bytes:
+    """Streams of long runs, some between other bytes, with other settings each time."""
+    rng = random.Random(seed)
+    out = b""
+    for _ in range(rng.randint(1, 3)):
+        longest, share = rng.choice([700, 700, 4000, 40000]), rng.choice([0.5, 0.8, 0.97, 1])
+        size, plain = rng.randint(20000, 900000), b""
+        while len(plain) < size:
+            plain += bytes([rng.choice(b"\0\0 a\xff")]) * rng.randint(1, longest) if rng.random() < share else rng.randbytes(rng.randint(1, 60))
+        packer = zlib.compressobj(rng.randint(1, 9), zlib.DEFLATED, -15, rng.randint(1, 9), rng.choice([0, 0, 1, 2, 2, 3, 4]))
+        for at in range(0, len(plain), step := rng.randint(3000, 200000)):
+            out += packer.compress(plain[at:at + step])
+            if rng.random() < 0.3:
+                out += packer.flush(zlib.Z_SYNC_FLUSH)
+        out += packer.flush() + rng.randbytes(9)
+    return out
+
+
+def test_packed_runs(binary, tmp_path):
+    """Matches that reach far beyond what was looked at wrote outside of a buffer, and those that reach beyond a block
+    made choices by memory that was never written, so that some streams didn't come back. Found by a PDF file."""
+    for seed in range(60):
+        (tmp_path / "in").write_bytes(packed_runs(seed))
+        assert forge.fault(str(binary), tmp_path / "in", 20) == "", seed
+
+
+def test_streams_of_no_use(binary, tmp_path):
+    """A stream of many small blocks that no packer's habit fits was unpacked anew from each block: 16 s for 400 KB."""
+    rng = random.Random(4)
+    packer = zlib.compressobj(9, zlib.DEFLATED, -15, 1, zlib.Z_HUFFMAN_ONLY)
+    out = b""
+    for _ in range(3000):
+        out += packer.compress(b"".join(bytes([rng.choice(b"\0\0\0\0 a")]) * rng.randint(1, 400) for _ in range(5))) + packer.flush(zlib.Z_SYNC_FLUSH)
+    (tmp_path / "in").write_bytes(out)
+    assert forge.fault(str(binary), tmp_path / "in", 8) == ""
+
+
+def test_streams_on_other_builds(binary, plain_binary, tmp_path):
+    """Runs that begin right before a block's end, in streams packed without matches. There the vector code could take a match that
+    doesn't exist, and the plain code didn't, so 1 in 7 of these didn't come back on a processor of the other kind. Found by the port to Rattle."""
+    for seed in range(80):
+        rng, plain = random.Random(seed), b""
+        while len(plain) < 30000:
+            plain += bytes(min(255, int(rng.expovariate(0.03))) for _ in range(rng.randint(60, 300))) + bytes([rng.randrange(256)]) * rng.randint(40, 90)
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15, rng.randint(1, 3), zlib.Z_HUFFMAN_ONLY)
+        (tmp_path / "in").write_bytes(packer.compress(plain) + packer.flush())
+        assert forge.fault(str(binary), tmp_path / "in", 20, str(plain_binary)) == "", seed
+        assert forge.fault(str(plain_binary), tmp_path / "in", 20, str(binary)) == "", seed
+
+
+def test_nearest_match_is_not_itself(binary, tmp_path):
+    """Where zlib starts afresh, its matches differ from what is expected. The search for the nearest one could find the string itself,
+    and took that for none: 57,062 bytes in place of 43,362. Found by the port to Rattle, whose arithmetic is checked."""
+    plain = csv_numbers(9000)
+    packer = zlib.compressobj(6, zlib.DEFLATED, -15)
+    data = b"".join(packer.compress(plain[i:i + 20000]) + packer.flush(zlib.Z_FULL_FLUSH) for i in range(0, len(plain), 20000)) + packer.flush()
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, env=dict(os.environ, OMP_NUM_THREADS="1"))
+    subprocess.run([str(binary), "d", str(packed), str(back)], check=True)
+    assert back.read_bytes() == data
+    assert packed.stat().st_size < 46000
+
+
+def test_records_of_a_head_alone(binary, tmp_path):
+    """Records without a field: the decoder put the end of the head before the length, so none of these came back. Found by made-up data in a checked build."""
+    rng = random.Random(6)
+    for n in (2100, 2734):
+        records = [rng.choice((b"\xa5\x21\x04\0", b"\0\0\0\0")) + b"\x03\0\0\0" for _ in range(n)]
+        (tmp_path / "in").write_bytes(bytes.fromhex("f6716237c037e335d481a1703e8e3790") + b"".join(records))    # one record of another kind settles the padding
+        assert forge.fault(str(binary), tmp_path / "in", 20) == "", n
+
+
+def test_variations(binary, plain_binary):
+    """Pieces of all the cases above, cut and damaged, on both builds. `python fast/forge.py` runs far more of them."""
+    assert forge.run(str(binary), 100, 102, limit=30, kind="varied") == []
+    assert forge.run(str(binary), 60, 103, limit=30, other=str(plain_binary), kind="chained") == []

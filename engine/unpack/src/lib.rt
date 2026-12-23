@@ -1,0 +1,67 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Restores what the Python engine packed (`decompress` in `prototype/engine/codec.py`).
+//!
+//! A blob is the id of a model, the size of the data, the model's header, and its streams, each coded by one of three
+//! back ends. This is in the Rust dialect: proved free of undefined behavior, but it can still panic. What a damaged
+//! blob gives is `None` where a check is cheap.
+
+mod generators;
+mod inflate;
+mod mixing;
+mod models;
+mod reader;
+mod words;
+
+use reader::Reader;
+
+/// Why a blob can't be restored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fault {
+    /// It ends too early, or says what can't be.
+    Damaged,
+    /// Its model isn't ported yet.
+    Unported(u8),
+}
+
+/// The data that was packed into `blob`.
+pub fn unpack(blob: &[u8]) -> Result<Vec<u8>, Fault> {
+    if blob.is_empty() {
+        return Err(Fault::Damaged);
+    }
+    if blob[0] == 0 {                       // stored as it is
+        return Ok(blob[1..].to_vec());
+    }
+    if !models::ported(blob[0]) {
+        return Err(Fault::Unported(blob[0]));
+    }
+    match packed(blob) {
+        Some(out) => Ok(out),
+        None => Err(Fault::Damaged),
+    }
+}
+
+fn packed(blob: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader::new(&blob[1..]);
+    let size = r.size()?;
+    let length = r.size()?;
+    let header = r.bytes(length)?;
+    let count = r.size()?;
+    let mut streams: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..count {
+        let way = r.bytes(1)?[0];
+        let raw = r.size()?;
+        let length = r.size()?;
+        let payload = r.bytes(length)?;
+        let stream = match way {
+            0 => payload.to_vec(),
+            1 => inflate::inflate(payload, raw)?,
+            2 => mixing::decode(payload, raw)?,
+            _ => return None,
+        };
+        streams.push(stream);
+    }
+    let out = models::decode(blob[0], header, &streams, size)?;
+    if out.len() == size { Some(out) } else { None }
+}

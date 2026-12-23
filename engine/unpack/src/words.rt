@@ -1,0 +1,71 @@
+//! Data as rows of `channels` words of `width` bytes, the lowest byte first, after some leading bytes. Every step here is exact in
+//! the low bits of a word, so words are kept in 64 bits and cut to their width at the end.
+
+use crate::reader::Reader;
+
+pub struct Shape {
+    pub width: usize,
+    pub channels: usize,
+    pub lead: usize,
+    pub rows: usize,
+}
+
+/// The shape that a header starts with, for data of `size` bytes.
+pub fn shape(r: &mut Reader, size: usize) -> Option<Shape> {
+    let width = r.size()?;
+    let channels = r.size()?;
+    let lead = r.size()?;
+    if (width != 1 && width != 2 && width != 4 && width != 8) || channels < 1 || channels > 1 << 20 {
+        return None;
+    }
+    let lead = if lead < size { lead } else { size };
+    Some(Shape { width, channels, lead, rows: (size - lead) / (width * channels) })
+}
+
+/// The words of a channel from a stream for each of their bytes.
+pub fn from_planes(planes: &[Vec<u8>], s: &Shape) -> Option<Vec<u64>> {
+    let mut out = vec![0u64; s.rows];
+    for k in 0..s.width {
+        if planes[k].len() < s.rows {
+            return None;
+        }
+        for i in 0..s.rows {
+            out[i] |= (planes[k][i] as u64) << (8 * k);
+        }
+    }
+    Some(out)
+}
+
+/// Small numbers of either sign from small ones without.
+pub fn unzigzag(z: u64) -> u64 {
+    (z >> 1) ^ (0u64).wrapping_sub(z & 1)
+}
+
+/// A sum as a word of `width` bytes: with a sign if it has two or more, and without one if it has one.
+pub fn cut(v: u64, width: usize) -> u64 {
+    match width {
+        1 => v & 255,
+        2 => v as i16 as i64 as u64,
+        4 => v as i32 as i64 as u64,
+        _ => v,
+    }
+}
+
+/// The data: the leading bytes, the rows, and the trailing bytes. `rest` holds the first and the last.
+pub fn join(rest: &[u8], columns: &[Vec<u64>], s: &Shape) -> Option<Vec<u8>> {
+    if rest.len() < s.lead {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rest.len() + s.rows * s.channels * s.width);
+    out.extend_from_slice(&rest[..s.lead]);
+    for i in 0..s.rows {
+        for c in 0..s.channels {
+            let v = columns[c][i];
+            for k in 0..s.width {
+                out.push((v >> (8 * k)) as u8);
+            }
+        }
+    }
+    out.extend_from_slice(&rest[s.lead..]);
+    Some(out)
+}

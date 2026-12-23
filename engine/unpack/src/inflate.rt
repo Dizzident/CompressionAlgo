@@ -1,0 +1,181 @@
+//! Raw deflate, unpacked.
+
+const LENGTH: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DISTANCE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+    waiting: u32,
+    count: u32,
+}
+
+impl<'a> Bits<'a> {
+    /// The next `count` bits, up to 16.
+    fn take(&mut self, count: u32) -> Option<u32> {
+        while self.count < count {
+            if self.at >= self.data.len() {
+                return None;
+            }
+            self.waiting |= (self.data[self.at] as u32) << self.count;
+            self.at += 1;
+            self.count += 8;
+        }
+        let v = self.waiting & ((1 << count) - 1);
+        self.waiting = self.waiting >> count;
+        self.count -= count;
+        Some(v)
+    }
+}
+
+/// A prefix code: how many codes there are of each length, and the symbols in the codes' order.
+struct Code {
+    count: [u32; 16],
+    symbols: Vec<u16>,
+}
+
+impl Code {
+    fn new(lengths: &[u8]) -> Code {
+        let mut count = [0u32; 16];
+        for &l in lengths {
+            count[l as usize] += 1;
+        }
+        count[0] = 0;
+        let mut symbols = Vec::new();
+        for l in 1..16 {
+            for i in 0..lengths.len() {
+                if lengths[i] as usize == l {
+                    symbols.push(i as u16);
+                }
+            }
+        }
+        Code { count, symbols }
+    }
+
+    fn next(&self, bits: &mut Bits) -> Option<usize> {
+        let mut code: u32 = 0;
+        let mut first: u32 = 0;
+        let mut before: u32 = 0;
+        for l in 1..16 {
+            code |= bits.take(1)?;
+            let n = self.count[l];
+            if code < first + n {
+                if code < first {
+                    return None;
+                }
+                return Some(self.symbols[(before + code - first) as usize] as usize);
+            }
+            before += n;
+            first = (first + n) << 1;
+            code = code << 1;
+        }
+        None
+    }
+}
+
+fn block(literals: &Code, distances: &Code, bits: &mut Bits, most: usize, out: &mut Vec<u8>) -> Option<()> {
+    loop {
+        let s = literals.next(bits)?;
+        if s < 256 {
+            out.push(s as u8);
+        } else if s == 256 {
+            return Some(());
+        } else {
+            if s > 285 {
+                return None;
+            }
+            let length = LENGTH[s - 257] as usize + bits.take(LENGTH_EXTRA[s - 257] as u32)? as usize;
+            let slot = distances.next(bits)?;
+            if slot > 29 {
+                return None;
+            }
+            let distance = DISTANCE[slot] as usize + bits.take(DISTANCE_EXTRA[slot] as u32)? as usize;
+            if distance > out.len() {
+                return None;
+            }
+            for _ in 0..length {
+                let b = out[out.len() - distance];
+                out.push(b);
+            }
+        }
+        if out.len() > most {
+            return None;
+        }
+    }
+}
+
+/// The text of a stream, which has `size` bytes.
+pub fn inflate(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut bits = Bits { data, at: 0, waiting: 0, count: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = bits.take(1)?;
+        let kind = bits.take(2)?;
+        if kind == 0 {
+            bits.waiting = 0;
+            bits.count = 0;
+            let length = bits.take(16)?;
+            let check = bits.take(16)?;
+            if length + check != 65535 || length as usize > data.len() - bits.at {
+                return None;
+            }
+            out.extend_from_slice(&data[bits.at..bits.at + length as usize]);
+            bits.at += length as usize;
+        } else if kind == 1 {
+            let mut lengths = [8u8; 288];
+            for i in 144..256 {
+                lengths[i] = 9;
+            }
+            for i in 256..280 {
+                lengths[i] = 7;
+            }
+            block(&Code::new(&lengths), &Code::new(&[5u8; 30]), &mut bits, size, &mut out)?;
+        } else if kind == 2 {
+            let literals = bits.take(5)? as usize + 257;
+            let distances = bits.take(5)? as usize + 1;
+            let sent = bits.take(4)? as usize + 4;
+            let mut own = [0u8; 19];
+            for i in 0..sent {
+                own[ORDER[i] as usize] = bits.take(3)? as u8;
+            }
+            let code = Code::new(&own);
+            let mut lengths: Vec<u8> = Vec::new();
+            while lengths.len() < literals + distances {
+                let s = code.next(&mut bits)?;
+                if s < 16 {
+                    lengths.push(s as u8);
+                    continue;
+                }
+                let mut value = 0;
+                let times;
+                if s == 16 {
+                    value = *lengths.last()?;
+                    times = 3 + bits.take(2)?;
+                } else if s == 17 {
+                    times = 3 + bits.take(3)?;
+                } else {
+                    times = 11 + bits.take(7)?;
+                }
+                for _ in 0..times {
+                    lengths.push(value);
+                }
+            }
+            if lengths.len() > literals + distances {
+                return None;
+            }
+            block(&Code::new(&lengths[..literals]), &Code::new(&lengths[literals..]), &mut bits, size, &mut out)?;
+        } else {
+            return None;
+        }
+        if out.len() > size {
+            return None;
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    if out.len() == size { Some(out) } else { None }
+}

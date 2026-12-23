@@ -26,13 +26,21 @@ arithmetic and no proof obligations, and a twin needs no more than that.
 
 ## Status
 
-Both crates build with a verdict: their code meets its contracts, and the contracts name the spec
+All crates build with a verdict. For `coder` and `order1` it says that their code meets its contracts, which name the spec
 functions that the round trips are about.
 
 | Crate | What `bazel build` proves |
 |---|---|
 | `coder` | `Encoder::code` and `finish` write what `specs.enc` writes, and `Decoder::code` reads what `specs.dec` reads: the same bit, range and position in the stream. |
 | `order1` | `compress(input) ≡ specs.compress input`, `decompress(stream, n) ≡ specs.decompress n stream`, and `round_trip(input) ≡ input` for every slice of bytes. |
+| `deflate` | Restoring zip-style streams (deflate and LZW) from their texts and notes has no undefined behavior, for any input. It has no contract yet. |
+| `unpack`, `app` | The same for restoring what the Python engine packed, with 13 of its 16 models and all three back ends. |
+
+`deflate` is the decoder's half of `prototype/fast/undeflate.h` and `unlzw.h`. It is in the Rust dialect, where a bad index or an overflow stops the
+program instead of going on: that finds faults before anything is proved. `restore` is a driver that puts together what a debug build of the C engine
+dumps, so that `prototype/fast/both.py` can compare the two decoders. They agree on all 1,519 streams in the benchmark's 25 datasets and the
+101 new files. The port found two faults of the C engine
+([what they were](../prototype/FINDINGS.md#what-the-port-to-rattle-found)).
 
 `bench` is a driver around `order1`, and is not proved itself: it reads files, and prints each one's
 size, its stream's size, the milliseconds of each way, and whether the bytes came back.
@@ -57,8 +65,38 @@ bazel build //engine/coder //engine/order1   # the verdict
 Each loop's step and exit is a lemma in the crate's spec, stated over plain variables and the
 equations that the code's facts give, so that an answer in `proofs/Lib.antt` is one call.
 
+## The port's checklist
+
+The final application does what the Python engine does: `compress`, and `decompress` of what either of the two wrote. So each piece can be tested
+against Python, byte for byte, before anything is proved about it. Restoring comes first, since that is where a fault costs data.
+
+| Piece of `prototype/engine` | Restores | Compresses |
+|---|---|---|
+| Arithmetic coder, 32-bit | proved, `coder` | proved, `coder` |
+| Container, stored data | runs, `unpack` | |
+| Back end: Deflate | runs, `unpack` | |
+| Back end: context mixing (`native/coder.c`) | runs, `unpack` (order 1 alone: proved, `order1`) | order 1 alone: proved, `order1` |
+| Models: identity, dna, alphabet, bwt | runs, `unpack` | |
+| Models: records, shuffle, delta, xor | runs, `unpack` | |
+| Models: lpc, image | runs, `unpack` | |
+| Models: lfsr, mt19937, lcg | runs, `unpack` | |
+| Models: piecewise, waves | needs a fixed `cos`, `sin` and `pow` in Python first | |
+| Models: grid | | |
+| `analyze` and the search for the best model | not needed | |
+| From the fast engine: zip-style streams (deflate, LZW) | runs, `deflate` | |
+
+A piece goes through three steps: it runs and agrees with the prototype on every test file, it is proved never to panic, and its round trip is proved. Even at the
+first step, the build proves that it can't misuse memory.
+
+`app` is the application, `app d PACKED OUT` so far. `prototype/port.py` packs a piece of each of the 34 datasets with each ported model and back end in
+Python, and `app` restored all 723 of them to the same bytes. `piecewise` and `waves` predict in floating point with numpy's functions, whose last bit
+depends on the machine. The Python engine has to define those exactly before anything else can match it.
+
 ## Next
 
+- A checksum in the container. The Python engine's format has none: of 4,488 damaged files `app` refused 2,559, but 1,846 gave other bytes without a word.
+  None stopped it with a panic or kept it from ending.
+- `deflate`: turn its checks into proofs, function by function, so that it can't panic. Then its round trip.
 - The prototype's models, one at a time: the CM's contexts and mixers, the records model, and the grid
   coder. Each needs only its twin and the proof that its code computes it.
 - A header with the length, so that `decompress` needs no `n` from outside.

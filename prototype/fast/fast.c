@@ -58,6 +58,7 @@ typedef struct {
 } Buf;
 
 static void put(Buf *b, const void *src, int64_t n) {
+    if (!n) return;
     if (b->n + n > b->cap) {
         b->cap = (b->n + n) * 2 + 1024;
         b->p = realloc(b->p, b->cap);
@@ -3074,6 +3075,9 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);
 // the symbols of the LZW ones are coded apart, each as data of its own, with a note of how each
 // packer's choices differ from the expected ones. Returns 0 if there are none.
 #define OPEN_MOST 16                       // as much text as this many times the input is unpacked
+#define OPEN_WASTE(i) (32 * (i) + (16 << 20)) // how much may be unpacked for nothing up to byte i, or a stream of many blocks that
+                                           // no habit fits is unpacked anew from each block. Real files stay under 8 i + 11 MB.
+                                           // Beyond it, no stream is tried from its middle; far beyond it, none at all
 #define OPEN_LZW 0                         // the habit that stands for LZW; the others are those of undeflate.h
 static int open_mode(DfModel *m, Coder *c, int mode, int last) {
     if (df_flag(m, c, 11, mode == last)) return last;
@@ -3095,6 +3099,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
     Coder c;
     Buf part[3] = {{0}}, coded = {0};      // the rest, the texts, the symbols
     int64_t done = 0, packed = 0;          // up to where the input is taken; the bytes in streams
+    int64_t waste = 0, refused = 0;        // and the end of the streams that were of no use
     int found = 0, last = 6, habit = 6, deflated = 0;
     for (int64_t i = 0; i + 20 < n; i++) {
         // blocks of fixed codes can't be told from other data by a look, so they are tried only near a stream
@@ -3108,14 +3113,19 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
         }
         if (mode < 0) {
             if (!df_likely(in, n, i, near_one)) continue;
-            if (!df_unpack(in + i, n - i, &s, OPEN_MOST * n - part[1].n) || s.bits < 8 * 48 || s.nt < 16) continue;
+            if (waste > OPEN_WASTE(i) && (i < refused || waste > 16 * OPEN_WASTE(i))) continue;
+            const int opened = df_unpack(in + i, n - i, &s, OPEN_MOST * n - part[1].n);
+            const int64_t to = i + (s.bits >> 3);
+            if (to > refused) refused = to;                // unless it is used
+            waste += s.n + 1000 * (int64_t)s.nb;
+            if (!opened || s.bits < 8 * 48 || s.nt < 16) continue;
         }
         if (!m) {
             P = calloc(1, sizeof *P); m = malloc(sizeof *m); kept = malloc(sizeof *m);
             df_model(m);
             coder_init_enc(&c, malloc(2 * n + 65536));
         }
-        if (mode < 0 && (mode = df_choose(P, &s, habit)) < 0) continue;
+        if (mode < 0 && (mode = df_choose(P, &s, habit)) < 0) { waste += 200000; continue; }
         const Coder was = c;
         *kept = *m;
         df_num(m, &c, 4, (uint64_t)(i - done));
@@ -3131,7 +3141,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
             if (!df_code_stream(m, &c, P, &s, in + i, n - i, NULL)) { c = was; *m = *kept; continue; }
             len = (s.bits + 7) >> 3;
             put(&part[1], s.text, s.n);
-            deflated++; habit = mode;
+            deflated++; habit = mode; refused = 0; waste -= s.n + 1000 * (int64_t)s.nb;
         }
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  stream at %lld: %lld bytes, text %lld, habit %d, notes %lld\n", (long long)i, (long long)len, (long long)(mode ? s.n : z.n), mode, (long long)(c.o - was.o));
         put(&part[0], in + done, i - done);
@@ -3149,11 +3159,18 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
             put_u64(out, found);
             put_u64(out, cn);
             put(out, c.out, cn);
+            for (int k = 0; k < 4 && SWITCH("FAST_DUMP"); k++) {    // for engine/restore, which does the same in Rattle
+                char nm[512];
+                snprintf(nm, sizeof nm, k < 3 ? "%s%d.%d" : "%s%d.notes", SWITCH("FAST_DUMP"), depth, k);
+                FILE *f = fopen(nm, "wb");
+                if (k < 3) fwrite(part[k].p, 1, part[k].n, f); else fwrite(c.out, 1, cn, f);
+                fclose(f);
+                if (k == 3) printf("opened %d %lld %d\n", depth, (long long)n, found);
+            }
             for (int k = 0; k < 3; k++) {
                 put_u64(out, part[k].n);
                 if (!part[k].n) continue;
                 coded.n = 0;
-                if (SWITCH("FAST_DUMP")) { char nm[256]; snprintf(nm, sizeof nm, "%s.%d", SWITCH("FAST_DUMP"), k + 3 * depth); FILE *f = fopen(nm, "wb"); fwrite(part[k].p, 1, part[k].n, f); fclose(f); }
                 compress_body(part[k].p, part[k].n, &coded, NULL, depth + 1);
                 if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  opened: notes %lld; part %d: %lld -> %lld by path %d\n", (long long)cn, k, (long long)part[k].n, (long long)coded.n, coded.p[0]);
                 put_u64(out, coded.n);
@@ -3226,7 +3243,7 @@ static uint32_t check_sum(const uint8_t *p, int64_t n) {
 }
 
 static int64_t compress(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
-    put(out, "FST2", 4);
+    put(out, "FST3", 4);
     put_u64(out, n);
     const uint32_t sum = check_sum(in, n);
     put(out, &sum, 4);
@@ -3347,12 +3364,17 @@ static uint8_t *diff_encode(const uint8_t *in, int64_t n, Plan pl, NumText *best
     return t;
 }
 // Is there another way to read the words of the data for which the trials find a clearly better model? If so, turned
-// holds the data as read that way. g_known has the data's periods.
-static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best) {
+// holds the data as read that way. g_known has the data's periods. If the trials were run at all, as_is gets what they chose for
+// the data as it is, with its cost, and when turned pays, other gets that of the turned data.
+typedef struct { Plan p; double cost; int have; } Found;
+static __thread Found g_given;   // what the trials chose, for the next call to compress_body only
+static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best, Found *as_is, Found *other) {
     Turn t[3];
     const int nt = tu_find(in, n, g_known.p, g_known.np, t);
     if (!nt) return 0;
-    analyze(in, n);
+    as_is->p = analyze(in, n);
+    as_is->cost = g_best_cost;
+    as_is->have = 1;
     const double before = g_best_cost;
     double least = before * 0.98;
     int b = -1;
@@ -3361,7 +3383,7 @@ static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best)
         tu_take(in, n, &t[i], u);
         const Plan p = analyze(u, n);
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "turned: words of %d from %d%s: %.3f -> %.3f bits\n", t[i].w, t[i].skip, t[i].swap ? ", high byte first" : "", before, g_best_cost);
-        if (g_best_cost < least && p.path != PATH_BYTES && p.path != PATH_BWT) { least = g_best_cost; b = i; }
+        if (g_best_cost < least && p.path != PATH_BYTES && p.path != PATH_BWT) { least = g_best_cost; b = i; *other = (Found){p, g_best_cost, 1}; }
     }
     if (b < 0) { free(u); return 0; }
     if (b != nt - 1) tu_take(in, n, &t[b], u);
@@ -3372,6 +3394,8 @@ static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best)
 
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
     const int64_t start = out->n;
+    Found as_is = g_given, other = {.have = 0};
+    g_given.have = 0;
     if (few_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_FEW};
         return;
@@ -3388,17 +3412,17 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         uint8_t *u = NULL;
         g_known.np = byte_periods(in, n, g_known.p, 6);
         g_known.n = n;
-        int again = turn_pays(in, n, &u, &t);
+        int again = turn_pays(in, n, &u, &t, &as_is, &other);
         free(u);
-        if (!again) {
-            const Plan p = analyze(in, n);
-            again = p.path != PATH_BWT && p.path != PATH_BYTES && p.path != PATH_TEXT && g_best_cost * (double)n / 8 < 1.5 * (double)bits;
-        }
+        if (!as_is.have) { as_is.p = analyze(in, n); as_is.cost = g_best_cost; as_is.have = 1; }
+        const int path = as_is.p.path;
+        again |= path != PATH_BWT && path != PATH_BYTES && path != PATH_TEXT && as_is.cost * (double)n / 8 < 1.5 * (double)bits;
         g_known.n = 0;
         if (again) {
             Buf b = {0};
             Plan p;
             g_no_bits = 1;
+            g_given = as_is;
             compress_body(in, n, &b, &p, depth);
             if (b.n < bits) {
                 out->n = start;
@@ -3533,15 +3557,17 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         Turn t;
         g_known.np = byte_periods(in, n, g_known.p, 6);
         g_known.n = n;
-        if (!turn_out && turn_pays(in, n, &turned, &t)) {
+        if (!turn_out && turn_pays(in, n, &turned, &t, &as_is, &other)) {
             put_u64(out, PATH_TURN);
             put_u64(out, t.w); put_u64(out, t.swap); put_u64(out, t.skip);
             if (n <= 1 << 16) {                       // too short for the trials to be sure of: both ways, then
                 Buf b = {0};
                 Plan p;
                 g_known.n = 0;
+                g_given = other;
                 compress_body(turned, n, out, chosen, depth + 1);
                 g_no_turn = g_no_bits = 1;
+                g_given = as_is;
                 compress_body(in, n, &b, &p, depth);
                 if (b.n <= out->n - start) {
                     out->n = start;
@@ -3552,6 +3578,7 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
                 return;
             }
             in = turned;
+            as_is = other;
             depth++;
         }
     }
@@ -3576,7 +3603,7 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
             return;
         }
     }
-    Plan pl = depth == 4 ? (Plan){PATH_BWT} : analyze(in, n);   // 4: known to be text
+    Plan pl = depth == 4 ? (Plan){PATH_BWT} : as_is.have ? as_is.p : analyze(in, n);   // 4: known to be text
     g_known.n = 0;
     g_analysis_s += now() - t0;
     if (chosen) *chosen = pl;
@@ -3657,7 +3684,7 @@ static int decompress(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *n
     Rd r = {in, len, 0};
     *outp = NULL;
     *np = 0;
-    if (len < 9 || memcmp(in, "FST2", 4)) return -1;
+    if (len < 9 || memcmp(in, "FST3", 4)) return -1;
     r.i = 4;
     int64_t n = get_u64(&r);
     if (r.n - r.i < 4) return -1;

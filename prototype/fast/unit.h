@@ -125,7 +125,7 @@ static void un_sharpen(const double *x, int m, double u, UnCol *c) {
                 if (e < first) { if (j || !whole || fabs(from / whole - 1) > 1e-6) continue; v = whole; }     // a whole number, if it is near one
                 double sum = 0;
                 for (int i = 0; i < ns; i++) {
-                    const double d = fabs((double)(bits[i] - un_near(ks[i], v, w, div)));
+                    const double d = fabs((double)(int64_t)((uint64_t)bits[i] - (uint64_t)un_near(ks[i], v, w, div)));
                     sum += d < 16 ? d : 16;
                 }
                 if (sum < mine) { mine = sum; at = v; }

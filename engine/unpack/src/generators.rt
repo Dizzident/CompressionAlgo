@@ -1,0 +1,124 @@
+//! Data that a generator of random numbers made, but for a few places. What it made is made again.
+
+use crate::reader::Reader;
+
+fn word(data: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([data[4 * i], data[4 * i + 1], data[4 * i + 2], data[4 * i + 3]])
+}
+
+/// Bits that are each the sum of some before, at fixed distances. Within a byte, the lowest is first.
+pub fn bits(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let length = r.size()?;
+    let count = r.size()?;
+    if streams.len() < 2 || length > 8 * streams[0].len() || length > 8 * size || streams[1].len() < size || count > header.len() {
+        return None;
+    }
+    let mut taps = Vec::new();
+    for _ in 0..count {
+        let t = r.size()?;
+        if t < 1 || t > length {
+            return None;
+        }
+        taps.push(t);
+    }
+    let mut made = Vec::with_capacity(8 * size);
+    for i in 0..8 * size {
+        let mut v: u8 = 0;
+        if i < length {
+            v = streams[0][i / 8] >> (i % 8) & 1;
+        } else {
+            for &t in &taps {
+                v = v ^ made[i - t];
+            }
+        }
+        made.push(v);
+    }
+    let mut out = Vec::with_capacity(size);
+    for i in 0..size {
+        let mut byte: u8 = 0;
+        for b in 0..8 {
+            byte |= made[8 * i + b] << b;
+        }
+        out.push(byte ^ streams[1][i]);
+    }
+    Some(out)
+}
+
+/// `made` XOR the words of `rest`, after `start` and before `end`.
+fn mended(start: &[u8], made: &[u32], rest: &[u8], end: &[u8]) -> Option<Vec<u8>> {
+    if rest.len() != 4 * made.len() {
+        return None;
+    }
+    let mut out = start.to_vec();
+    for i in 0..made.len() {
+        out.extend_from_slice(&(made[i] ^ word(rest, i)).to_le_bytes());
+    }
+    out.extend_from_slice(end);
+    Some(out)
+}
+
+/// The Mersenne Twister's state from what it gave out.
+fn state_of(y: u32) -> u32 {
+    let y = y ^ (y >> 18);
+    let y = y ^ (y << 15 & 0xEFC60000);
+    let mut r = y;
+    for _ in 0..5 {
+        r = y ^ (r << 7 & 0x9D2C5680);
+    }
+    let y = r;
+    for _ in 0..3 {
+        r = y ^ (r >> 11);
+    }
+    r
+}
+
+/// The first 624 words give the whole state of the Mersenne Twister, and so all others.
+pub fn twister(streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    const N: usize = 624;
+    const M: usize = 397;
+    let count = size / 4;
+    if streams.len() < 3 || streams[0].len() != 4 * N || count < N {
+        return None;
+    }
+    let mut state = Vec::with_capacity(N);
+    for i in 0..N {
+        state.push(state_of(word(&streams[0], i)));
+    }
+    let mut made = Vec::with_capacity(count - N);
+    let mut at = N;
+    while made.len() < count - N {
+        if at == N {
+            for i in 0..N {
+                let y = (state[i] & 0x80000000) | (state[(i + 1) % N] & 0x7fffffff);
+                state[i] = state[(i + M) % N] ^ (y >> 1) ^ (if y & 1 == 1 { 0x9908b0df } else { 0 });
+            }
+            at = 0;
+        }
+        let y = state[at];
+        at += 1;
+        let y = y ^ (y >> 11);
+        let y = y ^ (y << 7 & 0x9D2C5680);
+        let y = y ^ (y << 15 & 0xEFC60000);
+        made.push(y ^ (y >> 18));
+    }
+    mended(&streams[0], &made, &streams[1], &streams[2])
+}
+
+/// x' = a x + c.
+pub fn congruence(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let a = r.size()? as u32;
+    let c = r.size()? as u32;
+    let count = size / 4;
+    if streams.len() < 3 || streams[0].len() != 4 || count < 1 {
+        return None;
+    }
+    let mut x = word(&streams[0], 0);
+    let mut made = Vec::with_capacity(count - 1);
+    for _ in 1..count {
+        x = a.wrapping_mul(x).wrapping_add(c);
+        made.push(x);
+    }
+    mended(&streams[0], &made, &streams[1], &streams[2])
+}

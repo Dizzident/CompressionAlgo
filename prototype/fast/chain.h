@@ -77,7 +77,7 @@ static int ch_parse(const ChGram *g, const uint8_t *r, int64_t total, uint8_t *v
         pos[i] = c;
         c += g->f[i].str ? 1 + v[c] : g->f[i].cnt;
     }
-    if (c > total || c < g->K || c - g->K != ch_len(r, &g->l)) return 0;
+    if (c > total || c < h + d || c < g->K || c - g->K != ch_len(r, &g->l)) return 0;
     for (int64_t i = c; i < total; i++) if (v[i]) return 0;
     *endp = c;
     return ch_total(c - g->K, &g->l) == total - d;
@@ -690,9 +690,10 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
                 memcpy(v + e, w.p, w.n); e += w.n;
             }
         }
+        if (!g.nf) e = h;                             // nothing but the head
         const int64_t len = e - g.K, tot = ch_total(len, &g.l);
         const int d = g.skip[v[0]];
-        if (tot > n - o) break;
+        if (tot > n - o || e < h + d) break;
         memcpy(out + o, v, g.l.p);
         for (int b = 0; b < g.l.w; b++) out[o + g.l.p + b] = (uint8_t)(len >> 8 * (g.l.be ? g.l.w - 1 - b : b));
         memcpy(out + o + h, v + h + d, e - h - d);

@@ -1,0 +1,288 @@
+//! A deflate stream, put together from its text and the notes.
+
+use crate::bits::Bits;
+use crate::coder::{Coder, Model};
+use crate::codes::{codes, distance_slot, huffman, length_slot, runs, DISTANCE, DISTANCE_EXTRA, LENGTH, LENGTH_EXTRA, ORDER};
+
+const FULL: u64 = 16383;                    // the tokens of a block of zlib's, unless it is the last
+
+/// A way to pack: it says which token it would send next. A token is a byte, or length << 16 | distance less 1.
+pub trait Packer {
+    /// Whether it goes by the prices of the block's own codes, which are then sent before the tokens.
+    fn prices(&self) -> bool;
+    /// The place in the text.
+    fn at(&self) -> usize;
+    /// A block starts here and ends at `end`. `lengths` has the code lengths of so many literals, then the distances'.
+    fn block(&mut self, text: &[u8], lengths: &[u8], literals: usize, end: usize);
+    fn next(&mut self, text: &[u8]) -> u32;
+    /// The packer sent `token`, and `right` says whether that was expected.
+    fn took(&mut self, text: &[u8], token: u32, right: bool);
+    /// So many bytes are stored.
+    fn skip(&mut self, text: &[u8], count: usize);
+    /// The distance less 1 of the nearest match of this length.
+    fn nearest(&mut self, text: &[u8], length: usize) -> Option<usize>;
+}
+
+/// The code lengths of a block with the fixed codes.
+pub fn fixed(lengths: &mut [u8; 320]) {
+    for i in 0..320 {
+        lengths[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else if i < 288 { 8 } else { 5 };
+    }
+}
+
+/// The code lengths of a block, those of the literals and lengths first.
+struct Lengths {
+    literals: usize,
+    distances: usize,
+    all: [u8; 320],
+}
+
+impl Lengths {
+    fn read(model: &mut Model, coder: &mut Coder) -> Option<Lengths> {
+        let more = model.number(coder, 0);
+        let far = model.number(coder, 1);
+        if more > 29 || far > 29 {
+            return None;
+        }
+        let mut k = Lengths { literals: 257 + more as usize, distances: 1 + far as usize, all: [0; 320] };
+        for i in 0..k.literals + k.distances {
+            let (kind, place) = if i < k.literals { (0, i) } else { (1, 288 + i - k.literals) };
+            let from = (kind * 17 + model.before[place] as usize) * 32;
+            k.all[i] = (coder.tree(&mut model.lengths[from..from + 32], 4) - 16) as u8;
+        }
+        Some(k)
+    }
+
+    fn remember(&self, model: &mut Model) {
+        for i in 0..320 {
+            model.before[i] = 0;
+        }
+        for i in 0..self.literals {
+            model.before[i] = self.all[i];
+        }
+        for i in 0..self.distances {
+            model.before[288 + i] = self.all[self.literals + i];
+        }
+    }
+
+    /// Writes the header of a dynamic block, after its type.
+    fn header(&self, model: &mut Model, coder: &mut Coder, bits: &mut Bits, out: &mut Vec<u8>) {
+        let mut ops = Vec::new();
+        runs(&self.all[..self.literals], &mut ops);
+        runs(&self.all[self.literals..self.literals + self.distances], &mut ops);
+        let mut own = [0u8; 19];            // the lengths of the code that the lengths are sent with
+        let mut sent = 19;
+        if model.flag(coder, 8) {           // zlib's
+            let mut count = [0u32; 19];
+            for &(symbol, _) in &ops {
+                count[symbol as usize] += 1;
+            }
+            huffman(&count, 7, &mut own);
+            while sent > 4 && own[ORDER[sent - 1] as usize] == 0 {
+                sent -= 1;
+            }
+        } else {
+            sent = 0;
+            for b in (0..4).rev() {
+                sent |= (coder.adaptive(&mut model.flags[16 + b], 4) as usize) << b;
+            }
+            sent += 4;
+            for i in 0..sent {
+                let mut node: usize = 1;
+                for _ in 0..3 {
+                    node = node << 1 | coder.adaptive(&mut model.header[node], 5) as usize;
+                }
+                own[ORDER[i] as usize] = (node - 8) as u8;
+            }
+        }
+        bits.put(out, self.literals as u32 - 257, 5);
+        bits.put(out, self.distances as u32 - 1, 5);
+        bits.put(out, sent as u32 - 4, 4);
+        for i in 0..sent {
+            bits.put(out, own[ORDER[i] as usize] as u32, 3);
+        }
+        let code = codes(&own);
+        for &(symbol, extra) in &ops {
+            let s = symbol as usize;
+            let more = match symbol { 16 => 2, 17 => 3, 18 => 7, _ => 0 };
+            bits.put(out, code[s] | (extra as u32) << own[s], own[s] as u32 + more);
+        }
+    }
+
+    /// Writes the tokens of a block, and its end.
+    fn send(&self, tokens: &[u32], ended: bool, bits: &mut Bits, out: &mut Vec<u8>) {
+        let near = codes(&self.all[..self.literals]);
+        let mut far = codes(&self.all[self.literals..self.literals + self.distances]);
+        while far.len() < 30 {
+            far.push(0);
+        }
+        for &t in tokens {
+            if t < 65536 {
+                bits.put(out, near[t as usize], self.all[t as usize] as u32);
+                continue;
+            }
+            let l = (t >> 16) as usize;
+            let slot = length_slot(l);
+            let y = 257 + slot;
+            let extra = l as u32 - LENGTH[slot] as u32;
+            if y < self.literals {
+                bits.put(out, near[y] | extra << self.all[y], self.all[y] as u32 + LENGTH_EXTRA[slot] as u32);
+            } else {
+                bits.put(out, extra, LENGTH_EXTRA[slot] as u32);
+            }
+            let d = t & 0xffff;
+            let slot = distance_slot(d as usize);
+            let own = if slot < self.distances { self.all[self.literals + slot] as u32 } else { 0 };
+            bits.put(out, far[slot] | (d + 1 - DISTANCE[slot] as u32) << own, own + DISTANCE_EXTRA[slot] as u32);
+        }
+        if ended {
+            bits.put(out, near[256], self.all[256] as u32);
+        }
+    }
+}
+
+/// The code lengths that zlib gives these tokens.
+fn zlibs(tokens: &[u32]) -> Lengths {
+    let mut near = [0u32; 286];
+    let mut far = [0u32; 30];
+    near[256] = 1;
+    for &t in tokens {
+        if t < 65536 {
+            near[t as usize] += 1;
+        } else {
+            near[257 + length_slot((t >> 16) as usize)] += 1;
+            far[distance_slot((t & 0xffff) as usize)] += 1;
+        }
+    }
+    let mut k = Lengths { literals: 0, distances: 0, all: [0; 320] };
+    let mut own = [0u8; 286];
+    k.literals = huffman(&near, 15, &mut own);
+    for i in 0..k.literals {
+        k.all[i] = own[i];
+    }
+    let mut own = [0u8; 30];
+    k.distances = huffman(&far, 15, &mut own);
+    for i in 0..k.distances {
+        k.all[k.literals + i] = own[i];
+    }
+    k
+}
+
+/// The next token, where `expected` was. `history` has a bit for each of the last ones, 1 where another came.
+fn token<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, text: &[u8], expected: u32, history: &mut usize) -> Option<u32> {
+    let k = packer.prices() as usize;
+    let long = (expected >= 65536) as usize;
+    let right = coder.adaptive(&mut model.right[k * 256 + ((*history & 63) << 1 | long)], 5);
+    *history = (*history & 63) << 1 | !right as usize;
+    if right {
+        return if expected < 65536 || packer.at() + (expected >> 16) as usize <= text.len() { Some(expected) } else { None };
+    }
+    if long == 1 && coder.adaptive(&mut model.literal[k], 4) {
+        return Some(text[packer.at()] as u32);     // a literal can only be the byte that is there
+    }
+    let from = k * 512 + long * 256;
+    let length = coder.tree(&mut model.length[from..from + 256], 8) - 256 + 3;
+    if length > text.len() - packer.at() {
+        return None;
+    }
+    if let Some(d) = packer.nearest(text, length) {
+        if coder.adaptive(&mut model.nearest[k], 4) {
+            return Some((length as u32) << 16 | d as u32);
+        }
+    }
+    let slot = coder.tree(&mut model.slot[k * 32..k * 32 + 32], 5) - 32;
+    if slot > 29 {
+        return None;
+    }
+    let extra = coder.plain(DISTANCE_EXTRA[slot] as u32) as u32;
+    Some((length as u32) << 16 | (DISTANCE[slot] as u32 - 1 + extra))
+}
+
+/// Packs `text` as the notes say, onto the end of `out`.
+pub fn rebuild<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, text: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let n = text.len();
+    let mut bits = Bits::new();
+    let mut history: usize = 0;
+    let mut tokens: Vec<u32> = Vec::new();
+    loop {
+        let dynamic = model.flag(coder, 0);
+        let packed = dynamic || model.flag(coder, 1);
+        let last = model.flag(coder, 2 + (packer.at() < n) as usize);
+        let mut cut = false;
+        if !packed {
+            let count = model.number(coder, 2);
+            if count > (n - packer.at()) as u64 || count > 65535 {
+                return None;
+            }
+            let count = count as usize;
+            bits.put(out, last as u32, 3);
+            bits.flush(out);
+            out.push(count as u8);
+            out.push((count >> 8) as u8);
+            out.push(!(count as u8));
+            out.push(!((count >> 8) as u8));
+            out.extend_from_slice(&text[packer.at()..packer.at() + count]);
+            packer.skip(text, count);
+        } else {
+            bits.put(out, last as u32 | (if dynamic { 4 } else { 2 }), 3);
+            let mut k = Lengths { literals: 288, distances: 32, all: [0; 320] };
+            if !dynamic {
+                fixed(&mut k.all);
+            } else if packer.prices() {
+                k = Lengths::read(model, coder)?;
+                k.header(model, coder, &mut bits, out);
+                k.remember(model);
+            }
+            // the block ends after FULL tokens or with the text, or else its size is sent
+            let mut most = u64::MAX;
+            let mut end = n;
+            if !packer.prices() && model.flag(coder, 4) {
+                most = FULL;
+            } else if !model.flag(coder, 5) {
+                most = model.number(coder, 3);
+                if packer.prices() && most < (end - packer.at()) as u64 {
+                    end = packer.at() + most as usize;
+                }
+            }
+            if packer.prices() {
+                packer.block(text, &k.all[..k.literals + k.distances], k.literals, end);
+                most = u64::MAX;
+            }
+            tokens.clear();
+            while (tokens.len() as u64) < most && packer.at() < end {
+                let expected = packer.next(text);
+                let t = token(model, coder, packer, text, expected, &mut history)?;
+                packer.took(text, t, t == expected);
+                tokens.push(t);
+            }
+            if packer.at() > end {
+                return None;
+            }
+            if packer.at() >= n {
+                cut = model.flag(coder, 6);
+            }
+            if dynamic && !packer.prices() {    // the code lengths follow from the tokens
+                k = zlibs(&tokens);
+                if !model.flag(coder, 7) {
+                    k = Lengths::read(model, coder)?;
+                }
+                k.header(model, coder, &mut bits, out);
+                k.remember(model);
+            }
+            k.send(&tokens, !cut, &mut bits, out);
+        }
+        if last || cut {
+            break;
+        }
+        if packer.at() >= n && !model.flag(coder, 9) {
+            break;
+        }
+    }
+    // the rest of the last byte
+    let spare = bits.spare();
+    if spare > 0 {
+        let rest = if model.flag(coder, 10) { coder.plain(spare) as u32 } else { 0 };
+        bits.put(out, rest, spare);
+    }
+    Some(())
+}

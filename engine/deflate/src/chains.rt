@@ -1,0 +1,199 @@
+//! The hash chains of zlib and its like, with the limits of one of its levels.
+
+use crate::stream::Packer;
+
+const WINDOW: usize = 32768;
+const FAR: usize = WINDOW - 262;            // zlib's farthest match
+
+/// What a level of zlib allows: up to level 3 a match is taken as soon as it is found.
+struct Level {
+    good: usize,
+    lazy: usize,
+    nice: usize,
+    chain: usize,
+}
+
+fn level(mode: usize) -> Level {
+    match mode {
+        1 => Level { good: 4, lazy: 4, nice: 8, chain: 4 },
+        2 => Level { good: 4, lazy: 5, nice: 16, chain: 8 },
+        3 => Level { good: 4, lazy: 6, nice: 32, chain: 32 },
+        4 => Level { good: 4, lazy: 4, nice: 16, chain: 16 },
+        5 => Level { good: 8, lazy: 16, nice: 32, chain: 32 },
+        6 => Level { good: 8, lazy: 16, nice: 128, chain: 128 },
+        7 => Level { good: 8, lazy: 32, nice: 128, chain: 256 },
+        8 => Level { good: 32, lazy: 128, nice: 258, chain: 1024 },
+        _ => Level { good: 32, lazy: 258, nice: 258, chain: 4096 },
+    }
+}
+
+pub struct Chains {
+    mode: usize,
+    level: Level,
+    head: Vec<u32>,                        // where a hash stood last, plus 1; 0 for nowhere
+    before: Vec<u32>,                      // and before that, for each place in the window
+    entered: usize,                        // every string before this one is in the chains
+    at: usize,
+    known: Option<(usize, usize)>,         // the match here, if it was found already: its length, and its distance less 1
+}
+
+fn hash(text: &[u8], at: usize) -> usize {
+    ((text[at] as usize) << 10 ^ (text[at + 1] as usize) << 5 ^ text[at + 2] as usize) & 32767
+}
+
+/// How many bytes are the same from `a` and from `b` on, up to `most`.
+pub fn same(text: &[u8], a: usize, b: usize, most: usize) -> usize {
+    let mut l = 0;
+    while l < most && text[a + l] == text[b + l] {
+        l += 1;
+    }
+    l
+}
+
+impl Chains {
+    pub fn new() -> Chains {
+        Chains { mode: 6, level: level(6), head: vec![0; 32768], before: vec![0; WINDOW], entered: 0, at: 0, known: None }
+    }
+
+    pub fn start(&mut self, mode: usize) {
+        self.mode = mode;
+        self.level = level(mode);
+        self.head = vec![0; 32768];
+        self.entered = 0;
+        self.at = 0;
+        self.known = None;
+    }
+
+    fn enter(&mut self, text: &[u8], to: usize) {
+        while self.entered < to && self.entered + 2 < text.len() {
+            let h = hash(text, self.entered);
+            self.before[self.entered & (WINDOW - 1)] = self.head[h];
+            self.head[h] = self.entered as u32 + 1;
+            self.entered += 1;
+        }
+    }
+
+    /// zlib's search at `p`, for something longer than `best`: its length, and its distance less 1.
+    fn longest(&mut self, text: &[u8], p: usize, best: usize) -> (usize, usize) {
+        let left = text.len() - p;
+        if left < 3 {
+            return (2, 0);
+        }
+        self.enter(text, p);
+        let mut c = self.head[hash(text, p)] as usize;
+        let most = if left < 258 { left } else { 258 };
+        let nice = if self.level.nice < most { self.level.nice } else { most };
+        let mut chain = self.level.chain;
+        let mut got = best;
+        let mut distance = 0;
+        // zlib takes place 0, here 1, for none
+        if c < 2 || p + 1 - c > FAR {
+            return (best, 0);
+        }
+        if best >= self.level.good {
+            chain = chain >> 2;
+        }
+        if got >= most {
+            return (best, 0);
+        }
+        loop {
+            let from = c - 1;
+            if text[from + got] == text[p + got] && text[from + got - 1] == text[p + got - 1] && text[from] == text[p] {
+                let l = same(text, from, p, most);
+                if l > got {
+                    got = l;
+                    distance = p - from - 1;
+                    if l >= nice {
+                        break;
+                    }
+                }
+            }
+            c = self.before[from & (WINDOW - 1)] as usize;
+            if c < 2 || p + 1 - c >= FAR {
+                break;
+            }
+            chain -= 1;
+            if chain == 0 {
+                break;
+            }
+        }
+        (got, distance)
+    }
+}
+
+impl Packer for Chains {
+    fn prices(&self) -> bool {
+        false
+    }
+
+    fn at(&self) -> usize {
+        self.at
+    }
+
+    fn block(&mut self, _text: &[u8], _lengths: &[u8], _literals: usize, _end: usize) {}
+
+    fn next(&mut self, text: &[u8]) -> u32 {
+        let p = self.at;
+        if self.mode <= 3 {
+            let (l, d) = self.longest(text, p, 2);
+            return if l >= 3 { (l as u32) << 16 | d as u32 } else { text[p] as u32 };
+        }
+        let (mut l, d) = match self.known {
+            Some(found) => found,
+            None => self.longest(text, p, 2),
+        };
+        if self.known.is_none() && l == 3 && d >= 4096 {
+            l = 2;
+        }
+        self.known = None;
+        if l < 3 {
+            return text[p] as u32;
+        }
+        if l < self.level.lazy && p + 1 < text.len() {
+            let (l2, d2) = self.longest(text, p + 1, l);
+            if l2 > l {                    // the match after this byte is better
+                self.known = Some((l2, d2));
+                return text[p] as u32;
+            }
+        }
+        (l as u32) << 16 | d as u32
+    }
+
+    fn took(&mut self, text: &[u8], token: u32, right: bool) {
+        let l = if token >= 65536 { (token >> 16) as usize } else { 1 };
+        if !right {
+            self.known = None;
+        }
+        if self.mode <= 3 && l > 1 {       // the strings inside a long match are not entered
+            self.enter(text, self.at + 1);
+            if l > self.level.lazy {
+                self.entered = self.at + l;
+            }
+        }
+        self.at += l;
+    }
+
+    fn skip(&mut self, _text: &[u8], count: usize) {
+        self.at += count;
+        self.known = None;
+    }
+
+    fn nearest(&mut self, text: &[u8], length: usize) -> Option<usize> {
+        let p = self.at;
+        if p + length > text.len() {
+            return None;
+        }
+        self.enter(text, p);
+        let mut c = self.head[hash(text, p)] as usize;
+        while c > 0 && p + 1 - c <= WINDOW {
+            let from = c - 1;
+            // the search for a better match after this byte may have entered the string here already
+            if from < p && same(text, from, p, length) == length {
+                return Some(p - from - 1);
+            }
+            let e = self.before[from & (WINDOW - 1)] as usize;
+            c = if e < c { e } else { 0 };
+        }
+        None
+    }
+}

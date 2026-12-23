@@ -1,0 +1,76 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Restores the packed streams that the fast engine opened (`open_decode` in `prototype/fast/fast.c`): what lay between
+//! them, the texts of the deflated ones and the symbols of the LZW ones are given, and notes of where each packer did
+//! something else than expected. The result has to be the same, byte for byte, as what the C decoder makes.
+//!
+//! This is in the Rust dialect: it is proved free of undefined behavior, so its output depends on its arguments
+//! alone, but it can still panic. Damaged notes give `None` where a check is cheap.
+
+mod bits;
+mod codes;
+mod coder;
+mod lzw;
+mod optimal;
+mod chains;
+mod stream;
+
+use coder::{Coder, Model};
+
+const LZW: usize = 0;
+
+/// The data of `size` bytes with its `found` streams packed again.
+pub fn restore(found: u64, notes: &[u8], rest: &[u8], texts: &[u8], symbols: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut coder = Coder::new(notes);
+    let mut model = Model::new();
+    let mut out: Vec<u8> = Vec::with_capacity(size);
+    let mut rest_at = 0;
+    let mut texts_at = 0;
+    let mut symbols_at = 0;
+    let mut habit = 6;
+    let mut chains = chains::Chains::new();
+    let mut optimal = optimal::Optimal::new();
+    for _ in 0..found {
+        let gap = part(rest, &mut rest_at, model.number(&mut coder, 4))?;
+        out.extend_from_slice(gap);
+        habit = model.habit(&mut coder, habit);
+        if habit == LZW {
+            let count = model.number(&mut coder, 6);
+            let every = model.number(&mut coder, 7);
+            let below = model.number(&mut coder, 7);
+            let spare = model.flag(&mut coder, 12);
+            if below > 254 {
+                return None;
+            }
+            let text = part(symbols, &mut symbols_at, count)?;
+            let bits = *out.last()?;
+            lzw::pack(text, bits, every, 255 - below as u8, spare, &mut out)?;
+        } else {
+            let count = model.number(&mut coder, 5);
+            let text = part(texts, &mut texts_at, count)?;
+            if habit < 10 {
+                chains.start(habit);
+                stream::rebuild(&mut model, &mut coder, &mut chains, text, &mut out)?;
+            } else if habit < 14 {
+                optimal.start(habit);
+                stream::rebuild(&mut model, &mut coder, &mut optimal, text, &mut out)?;
+            } else {
+                return None;
+            }
+        }
+    }
+    out.extend_from_slice(&rest[rest_at..]);
+    if out.len() == size { Some(out) } else { None }
+}
+
+/// The next `count` bytes of `data`, if there are so many.
+fn part<'a>(data: &'a [u8], at: &mut usize, count: u64) -> Option<&'a [u8]> {
+    let left = data.len() - *at;
+    if count > left as u64 {
+        return None;
+    }
+    let start = *at;
+    *at = start + count as usize;
+    Some(&data[start..start + count as usize])
+}

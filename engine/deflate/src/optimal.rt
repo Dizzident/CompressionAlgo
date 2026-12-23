@@ -1,0 +1,291 @@
+//! A parse of least cost, where the prices are the code lengths of the block itself, as in 7-Zip and its like.
+//! Below, a match's distance is 0 where there is none.
+
+use crate::chains::same;
+use crate::codes::{distance_slot, length_slot, DISTANCE, DISTANCE_EXTRA, LENGTH_EXTRA};
+use crate::stream::Packer;
+
+const WINDOW: usize = 32768;
+const KINDS: usize = 6;                     // strings of 3 to 8 bytes
+const SETS: usize = 1 << 13;                // for each kind
+const WAYS: usize = 8;                      // the strings seen last in a set, the newest first
+const SWEEP: usize = 16384;                 // after so many places, strings that are out of reach are taken out
+const TOGETHER: usize = 32;                 // so many places are looked up between two chances to sweep
+const FAR: usize = 4;
+const NEVER: i32 = 1 << 28;
+
+/// The matches at a place.
+#[derive(Clone, Copy)]
+struct Near {
+    short: [u16; 6],                        // the distance of the nearest match of 3, 4, .. 8 bytes
+    count: usize,                           // how many follow, for longer ones
+    length: [u16; 4],                       // up to this length,
+    distance: [u16; 4],                     // the nearest one is at this distance
+}
+
+pub struct Optimal {
+    fast: usize,                            // a match over this length ends the search
+    tags: Vec<u16>,
+    places: Vec<u16>,
+    link: Vec<u16>,                         // how far back the same 8 bytes stood, for each of the last 65536 places
+    swept: usize,
+    entered: usize,
+    at: usize,
+    from: usize,                            // where the block starts
+    near: Vec<Near>,                        // for each place of the block
+    best: Vec<i32>,                         // the least cost from there to its end
+    pick: Vec<u32>,                         // the first token of the way that costs it
+}
+
+impl Optimal {
+    pub fn new() -> Optimal {
+        Optimal { fast: 32, tags: Vec::new(), places: Vec::new(), link: Vec::new(), swept: 0, entered: 0, at: 0, from: 0,
+                  near: Vec::new(), best: Vec::new(), pick: Vec::new() }
+    }
+
+    pub fn start(&mut self, mode: usize) {
+        self.fast = match mode { 10 => 32, 11 => 64, 12 => 128, _ => 258 };
+        self.tags = vec![0; KINDS * SETS * WAYS];
+        self.places = vec![0; KINDS * SETS * WAYS];
+        self.link = vec![0; 65536];
+        self.swept = 0;
+        self.entered = 0;
+        self.at = 0;
+        self.from = 0;
+    }
+
+    fn sweep(&mut self, p: usize) {
+        for i in 0..self.tags.len() {
+            if (p as u16).wrapping_sub(self.places[i]) as usize > WINDOW {
+                self.tags[i] = 0;
+            }
+        }
+    }
+
+    /// The matches at place `p`, whose string is entered.
+    fn look(&mut self, text: &[u8], p: usize) -> Near {
+        let mut r = Near { short: [0; 6], count: 0, length: [0; 4], distance: [0; 4] };
+        let left = text.len() - p;
+        let mut a: u64 = 0;
+        let bytes = if left < 8 { left } else { 8 };
+        for i in 0..bytes {
+            a |= (text[p + i] as u64) << (8 * i);
+        }
+        for kind in 0..KINDS {
+            let h = (a << (40 - 8 * kind)).wrapping_mul(0x9E3779B97F4A7C15);
+            let set = ((h >> 51) as usize + kind * SETS) * WAYS;
+            let low = (h >> 32) as u16;
+            let tag = if low == 0 { 1 } else { low };
+            let mut k = 0;
+            while k < WAYS - 1 && self.tags[set + k] != tag {
+                k += 1;
+            }
+            if self.tags[set + k] == tag {
+                let d = (p as u16).wrapping_sub(self.places[set + k]);
+                if d as usize <= WINDOW && kind + 3 <= left {
+                    r.short[kind] = d;
+                }
+            }
+            while k > 0 {
+                self.tags[set + k] = self.tags[set + k - 1];
+                self.places[set + k] = self.places[set + k - 1];
+                k -= 1;
+            }
+            self.tags[set] = tag;
+            self.places[set] = p as u16;
+        }
+        let mut d = r.short[KINDS - 1] as usize;
+        self.link[p & 65535] = d as u16;
+        if d > 0 {                          // from one place with these 8 bytes to the one before
+            let most = if left < 258 { left } else { 258 };
+            let mut got = 8;
+            let mut tries = 0;
+            loop {
+                if got < most && text[p - d + got] == text[p + got] {
+                    let l = same(text, p - d, p, most);
+                    if l > got {
+                        got = l;
+                        r.length[r.count] = l as u16;
+                        r.distance[r.count] = d as u16;
+                        r.count += 1;
+                        if r.count == FAR || l == most {
+                            break;
+                        }
+                    }
+                }
+                let step = self.link[(p - d) & 65535] as usize;
+                d += step;
+                tries += 1;
+                if step == 0 || d > WINDOW || tries == 64 {
+                    break;
+                }
+            }
+        }
+        r
+    }
+
+    /// The token at place `p` of the block that starts the cheapest way to its end.
+    fn choose(&mut self, literal: i32, byte: u8, p: usize, n: usize, lengths: &[i32], distances: &[u8]) {
+        let r = self.near[p];
+        // the cheapest of the matches of 3 to 8 bytes, and of these the shortest and the longest
+        let mut least = i32::MAX;
+        let mut first = 0;
+        let mut last = 0;
+        for i in 0..KINDS {
+            let v = self.best[p + i + 3] + lengths[i + 3] + distances[r.short[i] as usize] as i32;
+            if v < least {
+                least = v;
+                first = i;
+            }
+            if v == least {
+                last = i;
+            }
+        }
+        let lit = self.best[p + 1] + literal;
+        let mut b = if least < lit { least } else { lit };
+        // near a block's end a match that isn't there can cost less than the ways that are cut off. Its token, of
+        // distance 0 less 1, is never the packer's
+        let one = if r.short[first] == 0 { u32::MAX } else { (first as u32 + 3) << 16 | (r.short[first] as u32 - 1) };
+        let two = if r.short[last] == 0 { u32::MAX } else { (last as u32 + 3) << 16 | (r.short[last] as u32 - 1) };
+        let mut w = if lit <= least { byte as u32 } else { one };
+        let mut w2 = if least <= lit { two } else { byte as u32 };
+        if r.count > 0 {
+            let longest = r.length[r.count - 1] as usize;
+            if longest > self.fast {
+                let d = r.distance[r.count - 1];
+                w = (longest as u32) << 16 | (d as u32 - 1);
+                w2 = w;
+                b = if p + longest <= n { self.best[p + longest] + lengths[longest] + distances[d as usize] as i32 } else { NEVER };
+            } else {
+                let mut l = 9;
+                for j in 0..r.count {
+                    while l <= r.length[j] as usize {
+                        let v = self.best[p + l] + lengths[l] + distances[r.distance[j] as usize] as i32;
+                        if v <= b {
+                            w2 = (l as u32) << 16 | (r.distance[j] as u32 - 1);
+                            if v < b {
+                                w = w2;
+                                b = v;
+                            }
+                        }
+                        l += 1;
+                    }
+                }
+            }
+        }
+        if w != w2 {
+            // Two ways that cost the same. A packer that works forward keeps, at each place, the first token that got
+            // there at the least cost, so where the two ways meet, the one that comes from farther back wins. Long
+            // matches can lead beyond the block, where nothing is known.
+            let mut a = p + step(w);
+            let mut c = p + step(w2);
+            let mut before_a = p;
+            let mut before_c = p;
+            while a != c && (if a < c { a } else { c }) < n {
+                if a < c {
+                    before_a = a;
+                    a += step(self.pick[a]);
+                } else {
+                    before_c = c;
+                    c += step(self.pick[c]);
+                }
+            }
+            if before_c < before_a {
+                w = w2;
+            }
+        }
+        self.best[p] = b;
+        self.pick[p] = w;
+    }
+}
+
+/// How many bytes a token stands for.
+fn step(token: u32) -> usize {
+    if token >= 65536 { (token >> 16) as usize } else { 1 }
+}
+
+impl Packer for Optimal {
+    fn prices(&self) -> bool {
+        true
+    }
+
+    fn at(&self) -> usize {
+        self.at
+    }
+
+    /// Takes up a block with these code lengths, whose text ends at `end`: from its end back to here, the token that
+    /// starts the cheapest way to the end.
+    fn block(&mut self, text: &[u8], lengths: &[u8], literals: usize, end: usize) {
+        self.from = self.at;
+        self.near.clear();
+        while self.entered < end {
+            let start = self.entered;
+            if start >= self.swept + SWEEP {
+                self.swept = start;
+                self.sweep(start);
+            }
+            let stop = if end - start < TOGETHER { end } else { start + TOGETHER };
+            for p in start..stop {
+                let r = self.look(text, p);
+                self.near.push(r);
+            }
+            self.entered = stop;
+        }
+        let n = end - self.from;
+        let price = |l: u8| if l == 0 { 12 } else { l as i32 };
+        let mut of_length = vec![0i32; 259];
+        for l in 3..259 {
+            let slot = length_slot(l);
+            let own = if 257 + slot < literals { lengths[257 + slot] } else { 0 };
+            of_length[l] = price(own) + LENGTH_EXTRA[slot] as i32;
+        }
+        let mut of_distance = vec![255u8; WINDOW + 1];
+        for d in 1..WINDOW + 1 {
+            let slot = distance_slot(d - 1);
+            let own = if literals + slot < lengths.len() { lengths[literals + slot] } else { 0 };
+            of_distance[d] = (price(own) + DISTANCE_EXTRA[slot] as i32) as u8;
+        }
+        self.best = vec![NEVER; n + 260];
+        self.pick = vec![0; n];
+        self.best[n] = 0;
+        for p in (0..n).rev() {
+            let byte = text[self.from + p];
+            let own = if (byte as usize) < literals { lengths[byte as usize] } else { 0 };
+            self.choose(price(own), byte, p, n, &of_length, &of_distance);
+        }
+    }
+
+    fn next(&mut self, _text: &[u8]) -> u32 {
+        self.pick[self.at - self.from]
+    }
+
+    fn took(&mut self, _text: &[u8], token: u32, _right: bool) {
+        self.at += step(token);
+    }
+
+    fn skip(&mut self, text: &[u8], count: usize) {
+        let mut lengths = [0u8; 320];
+        crate::stream::fixed(&mut lengths);
+        let end = self.at + count;
+        self.block(text, &lengths, 288, end);
+        self.at = end;
+    }
+
+    fn nearest(&mut self, text: &[u8], length: usize) -> Option<usize> {
+        if self.at + length > text.len() {
+            return None;
+        }
+        let r = self.near[self.at - self.from];
+        let mut d = 0;
+        if length <= 8 {
+            d = r.short[length - 3] as usize;
+        } else {
+            for j in 0..r.count {
+                if d == 0 && length <= r.length[j] as usize {
+                    d = r.distance[j] as usize;
+                }
+            }
+        }
+        if d == 0 { None } else { Some(d - 1) }
+    }
+}

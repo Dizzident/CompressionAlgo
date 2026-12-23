@@ -1,0 +1,296 @@
+//! The models of `prototype/engine/models.py`, each turned back.
+
+use crate::reader::Reader;
+use crate::generators;
+use crate::words::{cut, from_planes, join, shape, unzigzag};
+
+pub fn ported(id: u8) -> bool {
+    (id >= 1 && id <= 7) || id == 9 || (id >= 11 && id <= 14) || id == 16
+}
+
+pub fn decode(id: u8, header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    if streams.is_empty() {
+        return None;
+    }
+    match id {
+        1 => Some(streams[0].clone()),
+        2 => dna(&streams[0]),
+        3 => alphabet(header, &streams[0], size),
+        4 => bwt(header, &streams[0]),
+        5 | 6 | 7 => words(id, header, streams, size),
+        9 => recurrence(header, streams, size),
+        11 => image(header, streams, size),
+        12 => generators::bits(header, streams, size),
+        13 => generators::twister(streams, size),
+        14 => generators::congruence(header, streams, size),
+        16 => records(header, streams),
+        _ => None,
+    }
+}
+
+/// Every byte was written as four bases.
+fn dna(bases: &[u8]) -> Option<Vec<u8>> {
+    if bases.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bases.len() / 4);
+    let mut v: u8 = 0;
+    for i in 0..bases.len() {
+        let two = match bases[i] { b'C' => 1, b'G' => 2, b'T' => 3, _ => 0 };
+        v = v << 2 | two;
+        if i % 4 == 3 {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+/// Few distinct bytes, packed at 1, 2 or 4 bits each.
+fn alphabet(header: &[u8], packed: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let bits = r.size()?;
+    let count = r.size()?;
+    let table = r.bytes(count)?;
+    if bits != 1 && bits != 2 && bits != 4 {
+        return None;
+    }
+    let each = 8 / bits;
+    if size > packed.len() * each {
+        return None;
+    }
+    let mut out = Vec::with_capacity(size);
+    for i in 0..size {
+        let code = packed[i / each] as usize >> (bits * (each - 1 - i % each)) & ((1 << bits) - 1);
+        if code >= table.len() {
+            return None;
+        }
+        out.push(table[code]);
+    }
+    Some(out)
+}
+
+/// Each byte was replaced by its place in a list of the bytes, the latest first.
+fn from_places(places: &[u8]) -> Vec<u8> {
+    let mut list = [0u8; 256];
+    for i in 0..256 {
+        list[i] = i as u8;
+    }
+    let mut out = Vec::with_capacity(places.len());
+    for &p in places {
+        let c = list[p as usize];
+        let mut i = p as usize;
+        while i > 0 {
+            list[i] = list[i - 1];
+            i -= 1;
+        }
+        list[0] = c;
+        out.push(c);
+    }
+    out
+}
+
+/// The Burrows-Wheeler transform. The row whose last symbol ends the data is `end`, and isn't in `last`.
+fn bwt(header: &[u8], last: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let listed = r.size()?;
+    let end = r.size()?;
+    let owned;
+    let last: &[u8] = if listed != 0 { owned = from_places(last); &owned } else { last };
+    let n = last.len();
+    if end > n || n >= u32::MAX as usize {
+        return None;
+    }
+    let mut start = [0u32; 257];            // of the rows that begin with each byte; row 0 begins with the end
+    for &b in last {
+        start[b as usize + 1] += 1;
+    }
+    let mut sum: u32 = 1;
+    for b in 0..256 {
+        let many = start[b + 1];
+        start[b] = sum;
+        sum += many;
+    }
+    let mut before = vec![0u32; n + 1];     // the row of the rotation that begins one symbol earlier
+    for row in 0..n + 1 {
+        if row != end {
+            let b = last[if row < end { row } else { row - 1 }] as usize;
+            before[row] = start[b];
+            start[b] += 1;
+        }
+    }
+    let mut out = vec![0u8; n];
+    let mut row = 0;
+    for k in (0..n).rev() {
+        if row == end {
+            return None;
+        }
+        out[k] = last[if row < end { row } else { row - 1 }];
+        row = before[row] as usize;
+    }
+    if row == end { Some(out) } else { None }
+}
+
+/// Shuffled bytes, differences, and XORs with the word before.
+fn words(id: u8, header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let s = shape(&mut r, size)?;
+    let order = if id == 6 { r.size()? } else { 0 };
+    if order > 8 || streams.len() - 1 < s.channels * s.width {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for c in 0..s.channels {
+        let from = 1 + c * s.width;
+        let mut x = from_planes(&streams[from..from + s.width], &s)?;
+        if id == 6 {
+            for i in 0..x.len() {
+                x[i] = unzigzag(x[i]);
+            }
+            for _ in 0..order {
+                let mut sum: u64 = 0;
+                for i in 0..x.len() {
+                    sum = sum.wrapping_add(x[i]);
+                    x[i] = sum;
+                }
+            }
+        } else if id == 7 {
+            for i in 1..x.len() {
+                x[i] = x[i] ^ x[i - 1];
+            }
+        }
+        columns.push(x);
+    }
+    join(&streams[0], &columns, &s)
+}
+
+/// Each word was predicted from up to `order` before it, with whole weights that change every 4,096 words.
+fn recurrence(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    const BLOCK: usize = 4096;
+    let mut r = Reader::new(header);
+    let s = shape(&mut r, size)?;
+    let order = r.size()?;
+    let side = 1 + s.channels * s.width;
+    let blocks = (s.rows + BLOCK - 1) / BLOCK;
+    if order > 1024 || s.width > 4 || streams.len() < side + 2 * s.channels {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for c in 0..s.channels {
+        let from = 1 + c * s.width;
+        let mut x = from_planes(&streams[from..from + s.width], &s)?;
+        let weights: &[u8] = &streams[side + 2 * c];
+        let shifts: &[u8] = &streams[side + 2 * c + 1];
+        if weights.len() < 2 * order * blocks || shifts.len() < blocks {
+            return None;
+        }
+        for t in 0..x.len() {
+            let b = t / BLOCK;
+            let mut sum: i64 = 0;
+            for j in 0..if order < t { order } else { t } {
+                let k = 2 * (b * order + j);
+                let weight = i16::from_le_bytes([weights[k], weights[k + 1]]) as i64;
+                sum = sum.wrapping_add(weight.wrapping_mul(x[t - 1 - j] as i64));
+            }
+            if shifts[b] > 63 {
+                return None;
+            }
+            x[t] = cut(unzigzag(x[t]).wrapping_add((sum >> shifts[b]) as u64), s.width);
+        }
+        columns.push(x);
+    }
+    join(&streams[0], &columns, &s)
+}
+
+/// Rows of samples, each predicted from its left, its upper and its upper left neighbor.
+fn image(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let s = shape(&mut r, size)?;
+    let row = r.size()?;
+    let green = r.size()?;
+    if row < 1 || s.width > 4 || (green != 0 && s.channels < 3) || streams.len() - 1 < s.channels * s.width {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for c in 0..s.channels {
+        let from = 1 + c * s.width;
+        let mut x = from_planes(&streams[from..from + s.width], &s)?;
+        for i in 0..x.len() {
+            let guess = if i < row {
+                if i > 0 { x[i - 1] as i64 } else { 0 }
+            } else if i % row == 0 {
+                x[i - row] as i64
+            } else {
+                let a = x[i - 1] as i64;
+                let b = x[i - row] as i64;
+                let corner = x[i - row - 1] as i64;
+                let (low, high) = if a < b { (a, b) } else { (b, a) };
+                if corner >= high { low } else if corner <= low { high } else { a + b - corner }
+            };
+            x[i] = cut(unzigzag(x[i]).wrapping_add(guess as u64), s.width);
+        }
+        columns.push(x);
+    }
+    if green != 0 {                         // the first and the third channel are less the second
+        for i in 0..s.rows {
+            let g = columns[1][i];
+            columns[0][i] = columns[0][i].wrapping_add(g);
+            columns[2][i] = columns[2][i].wrapping_add(g);
+        }
+    }
+    join(&streams[0], &columns, &s)
+}
+
+/// The end of the piece that starts at `from`: the next `mark`, if there is one.
+fn until(data: &[u8], from: usize, mark: u8) -> Option<usize> {
+    for i in from..data.len() {
+        if data[i] == mark {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Records of fields, column by column. Those with another number of fields were kept whole.
+fn records(header: &[u8], streams: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let end = r.size()? as u8;
+    let mark = r.size()? as u8;
+    let fields = r.size()?;
+    let odd = r.size()?;
+    if fields < 1 || streams.len() < 2 || streams.len() - 2 < fields {
+        return None;
+    }
+    let rest: &[u8] = &streams[fields];
+    let mut gaps = Reader::new(&streams[fields + 1]);
+    let mut at = vec![0usize; fields];      // the next field in each column
+    let mut rest_at = 0;
+    let mut left = odd;
+    let mut gap = if odd > 0 { gaps.size()? } else { usize::MAX };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        if left > 0 && gap == 0 {           // one that was kept whole
+            let e = until(rest, rest_at, end)?;
+            out.extend_from_slice(&rest[rest_at..e + 1]);
+            rest_at = e + 1;
+            left -= 1;
+            gap = if left > 0 { gaps.size()? } else { usize::MAX };
+            continue;
+        }
+        if at[0] >= streams[0].len() {
+            break;
+        }
+        for j in 0..fields {
+            let column: &[u8] = &streams[j];
+            let e = until(column, at[j], end)?;
+            out.extend_from_slice(&column[at[j]..e]);
+            out.push(if j + 1 < fields { mark } else { end });
+            at[j] = e + 1;
+        }
+        gap -= 1;
+    }
+    if left > 0 {
+        return None;
+    }
+    out.extend_from_slice(&rest[rest_at..]);
+    Some(out)
+}

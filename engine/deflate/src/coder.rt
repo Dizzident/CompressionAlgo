@@ -1,0 +1,133 @@
+//! The decoder of the fast engine's binary arithmetic coder, whose bounds have 64 bits, and the adaptive
+//! probabilities of the notes.
+
+pub struct Coder<'a> {
+    x1: u64,
+    x2: u64,
+    x: u64,
+    input: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Coder<'a> {
+    pub fn new(input: &'a [u8]) -> Coder<'a> {
+        let mut c = Coder { x1: 0, x2: u64::MAX, x: 0, input, at: 0 };
+        let high = c.read();
+        let low = c.read();
+        c.x = high << 32 | low;
+        c
+    }
+
+    /// The next 4 bytes, with zeros after the end.
+    fn read(&mut self) -> u64 {
+        let mut v: u64 = 0;
+        for k in 0..4 {
+            let b = if self.at + k < self.input.len() { self.input[self.at + k] } else { 0 };
+            v = v << 8 | b as u64;
+        }
+        self.at += 4;
+        v
+    }
+
+    /// The next bit, which is 1 with probability p / 4096.
+    pub fn bit(&mut self, p: u32) -> bool {
+        let mid = self.x1 + ((self.x2 - self.x1) >> 12) * p as u64;
+        let bit = self.x <= mid;
+        let mut lo = if bit { self.x1 } else { mid + 1 };
+        let mut hi = if bit { mid } else { self.x2 };
+        while (lo ^ hi) >> 32 == 0 {
+            self.x = self.x << 32 | self.read();
+            lo = lo << 32;
+            hi = hi << 32 | 0xffff_ffff;
+        }
+        self.x1 = lo;
+        self.x2 = hi;
+        bit
+    }
+
+    /// The next `count` bits, of which nothing is known.
+    pub fn plain(&mut self, count: u32) -> u64 {
+        let mut v: u64 = 0;
+        for _ in 0..count {
+            v = v << 1 | self.bit(2048) as u64;
+        }
+        v
+    }
+
+    /// The next bit with an adaptive probability of 16 bits.
+    pub fn adaptive(&mut self, s: &mut u16, rate: u32) -> bool {
+        let p = (*s >> 4) as u32;
+        let bit = self.bit(if p < 1 { 1 } else { p });
+        if bit {
+            *s += (65535 - *s) >> rate;
+        } else {
+            *s -= *s >> rate;
+        }
+        bit
+    }
+
+    /// A number of `bits` bits by a tree of adaptive probabilities, with a 1 in front of it.
+    pub fn tree(&mut self, tree: &mut [u16], bits: u32) -> usize {
+        let mut node: usize = 1;
+        for _ in 0..bits {
+            node = node << 1 | self.adaptive(&mut tree[node], 4) as usize;
+        }
+        node
+    }
+}
+
+/// `DfModel`. The first index of the first five is 1 for the packers that search for the least cost.
+pub struct Model {
+    pub right: Vec<u16>,       // [2][256]
+    pub literal: [u16; 2],
+    pub nearest: [u16; 2],
+    pub slot: Vec<u16>,        // [2][32]
+    pub length: Vec<u16>,      // [2][512]
+    numbers: Vec<u16>,         // [8][64]
+    pub flags: Vec<u16>,       // [32]
+    pub lengths: Vec<u16>,     // [2][17][32]
+    pub header: Vec<u16>,      // [32]
+    pub before: Vec<u8>,       // the code lengths of the block before
+}
+
+impl Model {
+    pub fn new() -> Model {
+        let mut before = vec![5u8; 320];
+        for i in 0..288 {
+            before[i] = if i < 144 { 8 } else { 9 };
+        }
+        Model {
+            right: vec![60000; 512],
+            literal: [32768; 2],
+            nearest: [32768; 2],
+            slot: vec![32768; 64],
+            length: vec![32768; 1024],
+            numbers: vec![32768; 512],
+            flags: vec![32768; 32],
+            lengths: vec![32768; 2 * 17 * 32],
+            header: vec![32768; 32],
+            before,
+        }
+    }
+
+    pub fn flag(&mut self, coder: &mut Coder, which: usize) -> bool {
+        coder.adaptive(&mut self.flags[which], 4)
+    }
+
+    /// A number: how many bits it has, then those after the first.
+    pub fn number(&mut self, coder: &mut Coder, which: usize) -> u64 {
+        let bits = coder.tree(&mut self.numbers[which * 64..which * 64 + 64], 6) - 64;
+        if bits == 0 {
+            return 0;
+        }
+        coder.plain(bits as u32 - 1) | 1 << (bits - 1)
+    }
+
+    /// The packer's habit: that of the stream before, or another.
+    pub fn habit(&mut self, coder: &mut Coder, last: usize) -> usize {
+        if self.flag(coder, 11) {
+            return last;
+        }
+        coder.tree(&mut self.flags[16..32], 4) & 15
+    }
+}

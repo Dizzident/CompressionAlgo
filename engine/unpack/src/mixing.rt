@@ -1,0 +1,479 @@
+//! The context-mixing decoder of `prototype/native/coder.c`: whole numbers only, so it is the same on any machine.
+//!
+//! Each bit is predicted by counters in many contexts and by the longest match, three mixers weigh them, and two tables refine the result.
+
+const CONTEXTS: usize = 19;                  // hashed ones, set at each byte
+const INPUTS: usize = 2 + CONTEXTS + 2 + 1;  // order 0, order 1, hashed, two of the match, a constant
+const MATCH_LEAST: usize = 6;
+const MATCH_BITS: u32 = 20;
+const STEPS: usize = 33;                     // of a refining table
+const RATE: i64 = 16;                        // CM_RATE
+const HALF: u32 = 1 << 31;
+
+/// The logistic function and its inverse, on probabilities of 12 bits and logits scaled by 256.
+struct Tables {
+    squash: Vec<i32>,                        // of -2048 to 2047
+    stretch: Vec<i32>,
+    rate: Vec<i64>,                          // of a counter that was used so often
+}
+
+fn squash_at(d: i32) -> i32 {
+    const T: [i32; 33] = [1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785,
+                          3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094];
+    if d > 2047 {
+        return 4095;
+    }
+    if d < -2047 {
+        return 1;
+    }
+    let w = d & 127;
+    let i = ((d >> 7) + 16) as usize;
+    (T[i] * (128 - w) + T[i + 1] * w + 64) >> 7
+}
+
+impl Tables {
+    fn new() -> Tables {
+        let mut squash = Vec::with_capacity(4096);
+        for d in -2048..2048 {
+            squash.push(squash_at(d));
+        }
+        let mut stretch = vec![2047i32; 4096];
+        let mut from = 0;
+        for x in -2047..2048 {
+            let v = squash_at(x) as usize;
+            while from <= v {
+                stretch[from] = x;
+                from += 1;
+            }
+        }
+        let mut rate = Vec::with_capacity(1024);
+        for i in 0..1024 {
+            rate.push(16384 / (i + i + 3));
+        }
+        Tables { squash, stretch, rate }
+    }
+
+    fn squash(&self, d: i32) -> i32 {
+        let d = if d > 2047 { 2047 } else if d < -2047 { -2047 } else { d };
+        self.squash[(d + 2048) as usize]
+    }
+
+    /// What a counter says, as a logit.
+    fn logit(&self, counter: u32) -> i32 {
+        self.stretch[(counter >> 20) as usize]
+    }
+
+    /// Moves a counter, 22 bits of probability above 10 bits of use, towards the bit.
+    fn update(&self, counter: &mut u32, bit: bool, limit: u32) {
+        let v = *counter;
+        let used = v & 1023;
+        let p = (v >> 10) as i64;
+        let next = if used < limit { v + 1 } else { (v & 0xffff_fc00) | limit };
+        let target = if bit { 1i64 << 22 } else { 0 };
+        let step = ((target - p) >> 3) * self.rate[used as usize];
+        *counter = next.wrapping_add(step as u32 & 0xffff_fc00);
+    }
+}
+
+fn mix32(h: u32) -> u32 {
+    let mut h = h;
+    h = h ^ (h >> 16);
+    h = h.wrapping_mul(0x7feb352d);
+    h = h ^ (h >> 15);
+    h = h.wrapping_mul(0x846ca68b);
+    h ^ (h >> 16)
+}
+
+fn hash2(a: u32, b: u32) -> u32 {
+    mix32(a.wrapping_mul(0x9E3779B1).wrapping_add(mix32(b.wrapping_add(0x632BE5AB))))
+}
+
+/// A row length, found from repeated distances between equal bytes.
+struct Rows {
+    seen: Vec<[usize; 4]>,                   // the last places of each byte, plus 1; 0 for none
+    length: usize,
+    one: usize,
+    two: usize,
+    count_one: u32,
+    count_two: u32,
+}
+
+impl Rows {
+    fn update(&mut self, byte: u8, at: usize) {
+        let c = self.seen[byte as usize];
+        let here = at + 1;
+        if c[0] > 0 && c[1] > 0 && c[2] > 0 {
+            let r = here - c[0];
+            if r > 1 && r == c[0] - c[1] && r == c[1] - c[2] && (r > 32 || (c[3] > 0 && r == c[2] - c[3])) {
+                if r == self.one {
+                    self.count_one += 1;
+                } else if r == self.two {
+                    self.count_two += 1;
+                } else if self.count_one > self.count_two {
+                    self.two = r;
+                    self.count_two = 1;
+                } else {
+                    self.one = r;
+                    self.count_one = 1;
+                }
+            }
+        }
+        if self.count_one > 15 && self.length != self.one {
+            self.length = self.one;
+            self.count_one = 0;
+            self.count_two = 0;
+        }
+        if self.count_two > 15 && self.length != self.two {
+            self.length = self.two;
+            self.count_one = 0;
+            self.count_two = 0;
+        }
+        self.seen[byte as usize] = [here, c[0], c[1], c[2]];
+    }
+}
+
+struct Model {
+    tables: Tables,
+    order0: Vec<u32>,
+    order1: Vec<u32>,
+    shared: Vec<u32>,                        // buckets of 16: a check value, then the counters of a nibble
+    bits: u32,                               // it holds 2^bits
+    contexts: [u32; 19],
+    base: [usize; 19],                       // the bucket of each context for this nibble
+    known: usize,                            // how many of the first 8 contexts were seen before
+    inputs: [i32; 24],
+    weights: Vec<i32>,
+    sets: [usize; 3],                        // the weights in use
+    said: [i32; 3],                          // what each mixer said
+    refine1: Vec<u16>,
+    refine2: Vec<u16>,
+    at1: usize,
+    at2: usize,
+    // the longest match
+    places: Vec<u32>,
+    from: usize,                             // where it goes on
+    length: usize,
+    expected: Option<bool>,
+    match_counters: Vec<u32>,
+    match_at: usize,
+    rows: Rows,
+    word0: u32,
+    word1: u32,
+    partial: usize,                          // a 1, then the bits of this byte so far
+    place: u32,                              // how many those are
+    history: u64,                            // the last 8 bytes
+    seen: i64,                               // bits so far
+}
+
+impl Model {
+    fn new(size: usize) -> Model {
+        let tables = Tables::new();
+        // about 1024 counters for each byte, between 2^16 and 2^26
+        let mut n: u32 = 0;
+        while n < 62 && (1u64 << n) < size as u64 {
+            n += 1;
+        }
+        let bits = if n + 10 > 26 { 26 } else if n + 10 < 16 { 16 } else { n + 10 };
+        let mut shared = vec![HALF; 1 << bits];
+        let mut i = 0;
+        while i < shared.len() {
+            shared[i] = 0;
+            i += 16;
+        }
+        let mut row = Vec::with_capacity(STEPS);
+        for j in 0..STEPS {
+            row.push((tables.squash((j as i32 - 16) * 128) * 16) as u16);
+        }
+        let mut refine = Vec::with_capacity(65536 * STEPS);
+        for _ in 0..65536 {
+            refine.extend_from_slice(&row);
+        }
+        let mut m = Model {
+            tables,
+            order0: vec![HALF; 256],
+            order1: vec![HALF; 65536],
+            shared,
+            bits,
+            contexts: [0; 19],
+            base: [0; 19],
+            known: 0,
+            inputs: [0; 24],
+            weights: vec![14000; INPUTS * (768 + 2048 + 1024)],
+            sets: [0; 3],
+            said: [0; 3],
+            refine1: refine.clone(),
+            refine2: refine,
+            at1: 0,
+            at2: 0,
+            places: vec![0; 1 << MATCH_BITS],
+            from: 0,
+            length: 0,
+            expected: None,
+            match_counters: vec![HALF; 128],
+            match_at: 0,
+            rows: Rows { seen: vec![[0; 4]; 256], length: 0, one: 0, two: 0, count_one: 0, count_two: 0 },
+            word0: 0,
+            word1: 0,
+            partial: 1,
+            place: 0,
+            history: 0,
+            seen: 0,
+        };
+        m.buckets();
+        m
+    }
+
+    /// The counters of every context for the nibble that starts now. A bucket that belongs to another context is taken over
+    /// only when it has seen less use than its neighbor, and is then cleared.
+    fn buckets(&mut self) {
+        let nibble = if self.place == 0 { 0 } else { self.partial as u32 };
+        let mask: usize = (1 << (self.bits - 4)) - 1;
+        self.known = 0;
+        for k in 0..CONTEXTS {
+            let h = hash2(self.contexts[k].wrapping_add((k as u32).wrapping_mul(0x3C6EF372)), nibble);
+            let i = (h >> 4) as usize & mask;
+            let check = (h >> self.bits) | HALF | (h & 15) << 26;
+            let a = i << 4;
+            let b = (i ^ 1) << 4;
+            if self.shared[a] == check || self.shared[b] == check {
+                self.base[k] = if self.shared[a] == check { a } else { b };
+                if k < 8 {
+                    self.known += 1;
+                }
+                continue;
+            }
+            let v = if self.shared[a + 1] & 1023 <= self.shared[b + 1] & 1023 { a } else { b };
+            self.shared[v] = check;
+            for j in 1..16 {
+                self.shared[v + j] = HALF;
+            }
+            self.base[k] = v;
+        }
+    }
+
+    /// The probability of a 1, of 4096. `out` has the bytes so far.
+    fn predict(&mut self, out: &[u8]) -> u32 {
+        let c0 = self.partial;
+        let c1 = (self.history & 255) as usize;
+        let sub = self.sub();
+        self.inputs[0] = self.tables.logit(self.order0[c0]);
+        self.inputs[1] = self.tables.logit(self.order1[c1 << 8 | c0]);
+        for k in 0..CONTEXTS {
+            self.inputs[2 + k] = self.tables.logit(self.shared[self.base[k] + sub]);
+        }
+        self.expected = None;
+        self.inputs[2 + CONTEXTS] = 0;
+        self.inputs[3 + CONTEXTS] = 0;
+        if self.length > 0 {
+            let next = out[self.from] as usize;
+            if (next | 256) >> (8 - self.place) == c0 {
+                let bit = next >> (7 - self.place) & 1;
+                let l = if self.length > 31 { 31 } else { self.length };
+                self.expected = Some(bit == 1);
+                self.match_at = l * 2 + bit;
+                self.inputs[2 + CONTEXTS] = self.tables.logit(self.match_counters[self.match_at]);
+                let sure = (if l < 16 { l * 32 } else { 512 + (l - 16) * 16 }) as i32;
+                self.inputs[3 + CONTEXTS] = if bit == 1 { sure } else { -sure };
+            }
+        }
+        self.inputs[INPUTS - 1] = 256;
+
+        let place = self.place as usize;
+        let few = if self.length == 0 { 0 } else if self.length < 16 { 1 } else { 2 };
+        let long = if self.length == 0 { 0 } else if self.length < 8 { 1 } else if self.length < 16 { 2 } else { 3 };
+        self.sets[0] = (few * 256 + c0) * INPUTS;
+        self.sets[1] = (768 + c1 * 8 + place) * INPUTS;
+        self.sets[2] = (768 + 2048 + (self.known * 4 + long) * 8 + place) * INPUTS;
+        let mut sum: i32 = 0;
+        for s in 0..3 {
+            let mut dot: i64 = 0;
+            for i in 0..INPUTS {
+                dot += self.inputs[i] as i64 * self.weights[self.sets[s] + i] as i64;
+            }
+            let d = (dot >> 16) as i32;
+            let d = if d > 2047 { 2047 } else if d < -2047 { -2047 } else { d };
+            self.said[s] = self.tables.squash(d);
+            sum += d;
+        }
+        let p = self.tables.squash(sum / 3);
+        let p = if p < 1 { 1 } else if p > 4095 { 4095 } else { p };
+        let level = (self.tables.stretch[p as usize] + 2048) as usize;
+        let j = level >> 7;
+        let w = (level & 127) as i32;
+        let by1 = (c0 | c1 << 8) * STEPS + j;
+        let by2 = (hash2((self.history & 0xffff) as u32, c0 as u32) >> 16) as usize * STEPS + j;
+        self.at1 = by1 + (level & 127) / 64;
+        self.at2 = by2 + (level & 127) / 64;
+        let q1 = (self.refine1[by1] as i32 * (128 - w) + self.refine1[by1 + 1] as i32 * w) >> 11;
+        let q2 = (self.refine2[by2] as i32 * (128 - w) + self.refine2[by2 + 1] as i32 * w) >> 11;
+        let f = (2 * p + 3 * q1 + 3 * q2) >> 3;
+        (if f < 1 { 1 } else if f > 4095 { 4095 } else { f }) as u32
+    }
+
+    /// The place of this bit's counter in a bucket.
+    fn sub(&self) -> usize {
+        if self.place < 4 {
+            return self.partial;
+        }
+        let one: usize = 1 << (self.place - 4);
+        self.partial & (one - 1) | one
+    }
+
+    /// Learns the bit. If it ends a byte, `out` has that byte already.
+    fn learn(&mut self, bit: bool, out: &[u8]) {
+        // the mixers start at a high rate and settle
+        let rate = 3 + ((RATE - 3) * (1 << 18) / ((1 << 18) + self.seen)) as i32;
+        self.seen += 1;
+        let y = bit as i32;
+        for s in 0..3 {
+            let e = ((y << 12) - self.said[s]) * rate;
+            for i in 0..INPUTS {
+                self.weights[self.sets[s] + i] += (self.inputs[i] * e) >> 13;
+            }
+        }
+        let target = (y << 16) - y;
+        let v = self.refine1[self.at1] as i32;
+        self.refine1[self.at1] = (v + ((target - v) >> 7)) as u16;
+        let v = self.refine2[self.at2] as i32;
+        self.refine2[self.at2] = (v + ((target - v) >> 7)) as u16;
+        let c1 = (self.history & 255) as usize;
+        let sub = self.sub();
+        self.tables.update(&mut self.order0[self.partial], bit, 1023);
+        self.tables.update(&mut self.order1[c1 << 8 | self.partial], bit, 1023);
+        for k in 0..CONTEXTS {
+            self.tables.update(&mut self.shared[self.base[k] + sub], bit, 1023);
+        }
+        if let Some(expected) = self.expected {
+            self.tables.update(&mut self.match_counters[self.match_at], bit, 255);
+            if expected != bit {
+                self.length = 0;
+            }
+        }
+        self.partial = self.partial << 1 | bit as usize;
+        self.place += 1;
+        if self.place == 4 {
+            self.buckets();
+        }
+        if self.place == 8 {
+            self.byte(out);
+        }
+    }
+
+    /// After a whole byte, the last of `out`: the next contexts, and the match.
+    fn byte(&mut self, out: &[u8]) {
+        let byte = (self.partial & 255) as u8;
+        self.partial = 1;
+        self.place = 0;
+        self.history = self.history << 8 | byte as u64;
+        let at = out.len();
+        self.rows.update(byte, at - 1);
+        // words: runs of letters, all in lower case
+        let c = if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte };
+        if (c >= b'a' && c <= b'z') || c >= 128 {
+            self.word0 = self.word0.wrapping_add(c as u32 + 1).wrapping_mul(0x2F0F3A37);
+        } else if self.word0 != 0 {
+            self.word1 = self.word0;
+            self.word0 = 0;
+        }
+
+        let h = self.history;
+        let low = h as u32;
+        let high = (h >> 32) as u32;
+        let c1 = low & 255;
+        let c2 = low >> 8 & 255;
+        let c3 = low >> 16 & 255;
+        let c4 = low >> 24;
+        let place = (at & 3) as u32;
+        let mut a: u32 = 0;
+        let mut b: u32 = 0;
+        for i in 9..21 {
+            if at >= i {
+                if i <= 12 {
+                    a = hash2(a, out[at - i] as u32);
+                }
+                b = hash2(b, out[at - i] as u32);
+            }
+        }
+        let r = self.rows.length;
+        let row = if r > 0 && at >= 2 * r {
+            let up = out[at - r] as u32;
+            let right = out[at - r + 1] as u32;
+            let left = out[at - r - 1] as u32;
+            let up2 = out[at - 2 * r] as u32;
+            [hash2(0x6000000 | up << 16 | right << 8 | left, r as u32), 0x7000000 | up << 8 | c1,
+             hash2(0x8000000 | up << 8 | up2, r as u32), hash2(0x9000000 | up << 16 | left << 8 | c1, r as u32 + 1)]
+        } else {
+            [0x6000000, 0x7000000, 0x8000000, 0x9000000]
+        };
+        self.contexts = [
+            low & 0xffff, low & 0xffffff, low, hash2(low, high & 0xff), hash2(low, high & 0xffff), hash2(low, high),
+            hash2(low, a), hash2(low ^ 0x55555555, b),
+            hash2(self.word0, if self.word0 == 0 { c1 } else { 0 }), hash2(self.word0, self.word1),
+            0x1000000 | c2, 0x2000000 | c2 << 8 | c3, 0x3000000 | c3 << 8 | c4, 0x4000000 | place << 8 | c1,
+            0x5000000 | place << 16 | c4 << 8 | c2, row[0], row[1], row[2], row[3],
+        ];
+        self.buckets();
+
+        if self.length > 0 {
+            self.length += 1;
+            self.from += 1;
+        }
+        if at >= MATCH_LEAST {
+            let hash = (mix32(low ^ mix32(high & 0xffff)) >> (32 - MATCH_BITS)) as usize;
+            if self.length == 0 {
+                let from = self.places[hash] as usize;
+                let mut l = 0;
+                while l < 64 && l < from && out[from - 1 - l] == out[at - 1 - l] {
+                    l += 1;
+                }
+                if l >= MATCH_LEAST {
+                    self.length = l;
+                    self.from = from;
+                }
+            }
+            self.places[hash] = at as u32;
+        }
+    }
+}
+
+/// The `size` bytes that `input` was made from.
+pub fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
+    if size >= u32::MAX as usize {
+        return None;
+    }
+    let mut m = Model::new(size);
+    let mut out: Vec<u8> = Vec::new();
+    let mut x1: u32 = 0;
+    let mut x2: u32 = u32::MAX;
+    let mut x: u32 = 0;
+    let mut at = 0;
+    for _ in 0..4 {
+        x = x << 8 | (if at < input.len() { input[at] } else { 0 }) as u32;
+        at += 1;
+    }
+    for _ in 0..size {
+        let mut byte: u8 = 0;
+        for place in 0..8 {
+            let p = m.predict(&out);
+            let mid = x1 + (((x2 - x1) as u64 * p as u64) >> 12) as u32;
+            let bit = x <= mid;
+            if bit {
+                x2 = mid;
+            } else {
+                x1 = mid + 1;
+            }
+            byte = byte << 1 | bit as u8;
+            if place == 7 {
+                out.push(byte);
+            }
+            m.learn(bit, &out);
+            while (x1 ^ x2) >> 24 == 0 {
+                x1 = x1 << 8;
+                x2 = x2 << 8 | 255;
+                x = x << 8 | (if at < input.len() { input[at] } else { 0 }) as u32;
+                at += 1;
+            }
+        }
+    }
+    Some(out)
+}

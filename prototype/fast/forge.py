@@ -1,14 +1,17 @@
 """Made-up data for testing the fast engine: every kind that it has a path for, in random shapes, joined and cut at random.
 
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
-wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED]`, where ENGINE is a build of fast.c. Every input goes through the engine's
-batch mode, which compares what comes back. It prints the seeds that fail, and `make(seed, number)` gives such an input again.
+wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
+process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
+`chained` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -102,11 +105,100 @@ def runs(g, size: int) -> bytes:
     return b"".join(bytes([int(g.integers(0, 256))]) * int(g.integers(1, 400)) for _ in range(size // 200 + 1))
 
 
-KINDS = [table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs]
+def deflated(g, size: int) -> bytes:
+    """Streams as in archives, documents and PNG files, of long runs above all, with other bytes between them."""
+    out = b""
+    for _ in range(int(g.integers(1, 6))):
+        plain = b"".join(PLAIN[int(g.integers(0, len(PLAIN)))](g, int(size * 2 ** g.uniform(-2, 3))) for _ in range(int(g.integers(1, 4))))
+        packer = zlib.compressobj(int(g.integers(0, 10)), zlib.DEFLATED, int(g.choice([-15, -15, 15, 31, -9])), int(g.integers(1, 10)), int(g.choice([0, 0, 0, 1, 2, 3, 4])))
+        for at in range(0, len(plain), step := int(g.integers(1000, 1 << 20))):
+            out += packer.compress(plain[at:at + step])
+            if g.random() < 0.3:
+                out += packer.flush(int(g.choice([zlib.Z_SYNC_FLUSH, zlib.Z_FULL_FLUSH])))
+        out += packer.flush()
+        if g.random() < 0.3:
+            out = out[:-int(g.integers(1, 40))]              # cut off
+        out += g.bytes(int(g.integers(0, 30))) + (words(g, 200) if g.random() < 0.5 else b"")
+    return out
 
 
-def make(seed: int, number: int) -> bytes:
+PLAIN = [table, picture, words, numbers_as_text, page, letters, runs, runs, runs]
+
+
+def chained(g, size: int) -> bytes:
+    """Records that say how long they are, of a few kinds: some lack bytes that the others have, and some are built in another way."""
+    before, wide, big = int(g.integers(1, 5)), int(g.integers(1, 4)), int(g.integers(0, 2))
+    pad, less = int(g.choice([1, 2, 4, 8])), int(g.integers(0, 3)) * int(g.integers(0, 6))
+    kinds = g.integers(0, 256, int(g.integers(1, 5)))
+    lacks = np.where(np.arange(len(kinds)) > 0, g.integers(0, 5, len(kinds)), 0)
+    fields = [int(k) for k in g.choice([0, 1, 2, 4, 4, 8], int(g.integers(0, 7)))]                      # 0 is a string
+    names = [bytes(g.integers(97, 123, int(k)).astype(np.uint8)) for k in g.integers(1, 20, int(g.choice([3, 40, 400])))]
+    few = g.integers(0, 1 << 31, int(g.integers(1, 40)))
+    step, odd, zeros = float(g.uniform(8, 5000)), float(g.choice([0, 0.01, 0.08])), float(g.choice([0, 0.3]))
+    out, i = [], 0
+    total = 0
+    while total < size and i < 60_000:
+        k = int(g.integers(0, len(kinds))) if g.random() < 0.3 else 0
+        body = b""
+        for j, f in enumerate(fields):
+            if f == 0:
+                name = names[int(g.integers(0, len(names)))]
+                body += bytes([len(name)]) + name
+            else:
+                v = [i, int(few[i * (j + 1) % len(few)]), int(step * int(g.integers(0, 9000))), int(g.integers(0, 1 << 31))][j % 4]
+                body += (0 if g.random() < zeros else v).to_bytes(8, "little")[:f]
+        body = body[int(lacks[k]):]
+        if g.random() < odd:
+            body = g.bytes(int(g.integers(0, 40)))
+        length = max(0, len(body) + before + wide - less) if less else len(body)
+        head = bytes([int(kinds[k])]) + bytes(before - 1)
+        r = head + (length % 256 ** wide).to_bytes(wide, "big" if big else "little") + body
+        whole = -(-(before + wide + length) // pad) * pad
+        r = (r + bytes(max(0, whole - len(r))))[:whole] if whole >= len(head) + wide else r
+        out.append(r)
+        total += len(r)
+        i += 1
+    return b"".join(out)
+
+
+def varied(g, size: int) -> bytes:
+    """A piece of what the tests are made of, which has a case for every path, with some of it cut, damaged, repeated or replaced."""
+    if not CORPUS:
+        with LOCK:
+            if not CORPUS:
+                sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
+                import test_fast
+                CORPUS.extend(sorted((name, data) for name, data in test_fast.CASES.items() if len(data) > 1000))
+    data = CORPUS[int(g.integers(0, len(CORPUS)))][1]
+    if g.random() < 0.7:
+        length = min(len(data), int(len(data) * 2 ** g.uniform(-4, 0)))
+        at = int(g.integers(0, len(data) - length + 1))
+        data = data[at:at + length]
+    for _ in range(int(g.choice([0, 0, 1, 1, 2, 5]))):
+        at = int(g.integers(0, len(data)))
+        length = min(len(data) - at, int(2 ** g.uniform(0, 14)))
+        match int(g.integers(0, 6)):
+            case 0: data = data[:at] + data[at + length:]
+            case 1: data = data[:at] + g.bytes(length) + data[at + length:]
+            case 2: data = data[:at] + data[at:at + length] + data[at:]
+            case 3: data = data[:at] + bytes([g.integers(0, 256)]) + data[at + 1:]
+            case 4: data = data[:at] + bytes(length) + data[at + length:]
+            case _: data = data[:at] + CORPUS[int(g.integers(0, len(CORPUS)))][1][:length] + data[at:]
+        data = data or b"?"
+    return data
+
+
+CORPUS: list[tuple[str, bytes]] = []
+LOCK = threading.Lock()
+KINDS = [table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied]
+
+
+def make(seed: int, number: int, kind: str = "") -> bytes:
+    """Input `number` of a seed: of all kinds, or of one, whole and long enough for the paths that need 16 KB."""
     g = np.random.default_rng([seed, number])
+    if kind:
+        with np.errstate(all="ignore"):
+            return globals()[kind](g, int(20000 * 2 ** g.uniform(0, 3)))
     out = b""
     with np.errstate(all="ignore"):
         for _ in range(int(g.choice([1, 1, 1, 2, 3]))):
@@ -118,36 +210,42 @@ def make(seed: int, number: int) -> bytes:
     return out[:MOST]
 
 
-def fault(engine: str, files: list[Path], limit: int) -> str:
+def fault(engine: str, file: Path, limit: int, other: str = "") -> str:
+    """Compresses and restores in two processes, where memory that was never written holds other values, so a choice that depends on it shows.
+    `other` restores, if it is given: a build for another processor has to read the same stream."""
+    packed, back = file.with_suffix(".packed"), file.with_suffix(".back")
     try:
-        r = subprocess.run([engine, "batch", "1", *map(str, files)], capture_output=True, text=True, timeout=limit,
-                           env=dict(os.environ, OMP_NUM_THREADS="1"))
+        for step, source, target, junk in (("c", file, packed, "85"), ("d", packed, back, "202")):
+            env = dict(os.environ, OMP_NUM_THREADS="1", MALLOC_PERTURB_=junk, GLIBC_TUNABLES=f"glibc.malloc.perturb={junk}")
+            r = subprocess.run([other or engine if step == "d" else engine, step, source, target], capture_output=True, text=True, timeout=limit, env=env)
+            if r.returncode:
+                return f"{step}: exit {r.returncode} {r.stderr[-1500:]}".strip()
+        return "" if back.read_bytes() == file.read_bytes() else "wrong bytes"
     except subprocess.TimeoutExpired:
         return "no end"
-    return "" if r.returncode == 0 else f"exit {r.returncode} {r.stderr[-1500:]}".strip()
+    finally:
+        packed.unlink(missing_ok=True)
+        back.unlink(missing_ok=True)
 
 
-def run(engine: str, count: int, seed: int, workers: int = 4, each: int = 40, limit: int = 15) -> list[tuple[int, int, str]]:
+def run(engine: str, count: int, seed: int, workers: int = 4, limit: int = 15, other: str = "", kind: str = "") -> list[tuple[int, int, str]]:
     """The number, size and fault of each input that didn't come back."""
     with tempfile.TemporaryDirectory() as folder:
-        def some(first: int) -> list[tuple[int, int, str]]:
-            files = [Path(folder) / str(k) for k in range(first, min(count, first + each))]
-            for f in files:
-                f.write_bytes(make(seed, int(f.name)))
-            bad = []
-            if fault(engine, files, limit * 8):
-                bad = [(int(f.name), f.stat().st_size, e) for f in files if (e := fault(engine, [f], limit))]
-            for f in files:
-                f.unlink()
-            return bad
+        def one(number: int) -> tuple[int, int, str]:
+            file = Path(folder) / str(number)
+            file.write_bytes(data := make(seed, number, kind))
+            why = fault(engine, file, limit, other)
+            file.unlink()
+            return number, len(data), why
         with ThreadPoolExecutor(workers) as pool:
-            return [b for part in pool.map(some, range(0, count, each)) for b in part]
+            return [r for r in pool.map(one, range(count)) if r[2]]
 
 
 if __name__ == "__main__":
     engine, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 1
-    failed = run(engine, count, seed)
-    print(f"seed {seed}: {count} inputs, {len(failed)} failed")
+    other, kind = (sys.argv[4:] + ["", ""])[:2]
+    failed = run(engine, count, seed, other=other, kind=kind)
+    print(f"seed {seed}: {count} inputs{f' of {kind}' if kind else ''}, {len(failed)} failed")
     for number, size, why in failed:
         print(f"  make({seed}, {number}), {size} bytes: {why}")
     sys.exit(bool(failed))

@@ -1,0 +1,228 @@
+//! Deflate's tables, and the prefix codes that zlib makes.
+
+pub const LENGTH: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+pub const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+pub const DISTANCE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+pub const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+pub const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// The slot of a match's length, 3 to 258.
+pub fn length_slot(length: usize) -> usize {
+    let mut slot = 0;
+    while slot < 28 && LENGTH[slot + 1] as usize <= length {
+        slot += 1;
+    }
+    slot
+}
+
+/// The slot of a distance less 1, below 32768.
+pub fn distance_slot(d: usize) -> usize {
+    if d < 4 {
+        return d;
+    }
+    let h = 31 - (d as u32).leading_zeros() as usize;
+    2 * h + (d >> (h - 1) & 1)
+}
+
+/// The codes of symbols with these lengths, their bits reversed, ready to send.
+pub fn codes(lengths: &[u8]) -> Vec<u32> {
+    let mut count = [0u32; 16];
+    for &l in lengths {
+        count[l as usize] += 1;
+    }
+    count[0] = 0;
+    let mut next = [0u32; 16];
+    let mut code: u32 = 0;
+    for l in 1..16 {
+        code = (code + count[l - 1]) << 1;
+        next[l] = code;
+    }
+    let mut out = Vec::with_capacity(lengths.len());
+    for &l in lengths {
+        if l == 0 {
+            out.push(0);
+        } else {
+            let c = next[l as usize];
+            next[l as usize] += 1;
+            out.push((c & 0xffff).reverse_bits() >> (32 - l as u32));
+        }
+    }
+    out
+}
+
+/// A heap of nodes, the lightest first, and among equals the one with the flatter tree.
+struct Heap {
+    slots: Vec<usize>,
+    size: usize,
+    weight: Vec<u32>,
+    depth: Vec<u8>,
+}
+
+impl Heap {
+    fn less(&self, a: usize, b: usize) -> bool {
+        self.weight[a] < self.weight[b] || (self.weight[a] == self.weight[b] && self.depth[a] <= self.depth[b])
+    }
+
+    fn sink(&mut self, from: usize) {
+        let mut k = from;
+        let v = self.slots[k];
+        let mut j = k << 1;
+        while j <= self.size {
+            if j < self.size && self.less(self.slots[j + 1], self.slots[j]) {
+                j += 1;
+            }
+            if self.less(v, self.slots[j]) {
+                break;
+            }
+            self.slots[k] = self.slots[j];
+            k = j;
+            j = j << 1;
+        }
+        self.slots[k] = v;
+    }
+}
+
+/// The code lengths that zlib gives symbols of these counts, none over `most`. `lengths` gets one for each. The
+/// result is the number of symbols up to the last one used.
+pub fn huffman(count: &[u32], most: usize, lengths: &mut [u8]) -> usize {
+    let n = count.len();
+    let mut heap = Heap { slots: vec![0; 2 * n + 2], size: 0, weight: vec![0; 2 * n + 2], depth: vec![0; 2 * n + 2] };
+    let mut parent = vec![0usize; 2 * n + 2];
+    let mut long = vec![0usize; 2 * n + 2];
+    let mut used = 0;                      // the symbols up to the last one that is used
+    for i in 0..n {
+        heap.weight[i] = count[i];
+        if count[i] > 0 {
+            heap.size += 1;
+            heap.slots[heap.size] = i;
+            used = i + 1;
+        }
+    }
+    while heap.size < 2 {
+        let mut k = 0;
+        if used < 3 {
+            k = used;
+            used += 1;
+        }
+        heap.size += 1;
+        heap.slots[heap.size] = k;
+        heap.weight[k] = 1;
+    }
+    for i in (1..heap.size / 2 + 1).rev() {
+        heap.sink(i);
+    }
+    let end = 2 * n + 1;
+    let mut low = end;                     // from here on the slots hold the nodes in the order in which they were taken
+    let mut node = n;
+    loop {
+        let a = heap.slots[1];
+        heap.slots[1] = heap.slots[heap.size];
+        heap.size -= 1;
+        heap.sink(1);
+        let b = heap.slots[1];
+        low -= 1;
+        heap.slots[low] = a;
+        low -= 1;
+        heap.slots[low] = b;
+        heap.weight[node] = heap.weight[a] + heap.weight[b];
+        heap.depth[node] = (if heap.depth[a] >= heap.depth[b] { heap.depth[a] } else { heap.depth[b] }) + 1;
+        parent[a] = node;
+        parent[b] = node;
+        heap.slots[1] = node;
+        node += 1;
+        heap.sink(1);
+        if heap.size < 2 {
+            break;
+        }
+    }
+    low -= 1;
+    heap.slots[low] = heap.slots[1];
+    let mut of = [0usize; 17];             // how many symbols have each length
+    let mut over: isize = 0;
+    long[heap.slots[low]] = 0;
+    for h in low + 1..end {
+        let k = heap.slots[h];
+        let mut b = long[parent[k]] + 1;
+        if b > most {
+            b = most;
+            over += 1;
+        }
+        long[k] = b;
+        if k < n {
+            of[b] += 1;
+        }
+    }
+    if over > 0 {
+        while over > 0 {
+            let mut b = most - 1;
+            while of[b] == 0 {
+                b -= 1;
+            }
+            of[b] -= 1;
+            of[b + 1] += 2;
+            of[most] -= 1;
+            over -= 2;
+        }
+        let mut h = end;
+        for b in (1..most + 1).rev() {
+            let mut k = of[b];
+            while k > 0 {
+                h -= 1;
+                let m = heap.slots[h];
+                if m < n {
+                    long[m] = b;
+                    k -= 1;
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        lengths[i] = long[i] as u8;
+    }
+    used
+}
+
+/// Code lengths as runs, as zlib and 7-Zip write them: pairs of a symbol and the value of its extra bits.
+pub fn runs(lengths: &[u8], out: &mut Vec<(u8, u8)>) {
+    let n = lengths.len();
+    let mut before: usize = 256;           // none
+    let mut next = lengths[0] as usize;
+    let mut count = 0;
+    let mut most = if next != 0 { 7 } else { 138 };
+    let mut least = if next != 0 { 4 } else { 3 };
+    for i in 0..n {
+        let now = next;
+        next = if i + 1 < n { lengths[i + 1] as usize } else { 255 };
+        count += 1;
+        if count < most && now == next {
+            continue;
+        }
+        if count < least {
+            for _ in 0..count {
+                out.push((now as u8, 0));
+            }
+        } else if now != 0 {
+            if now != before {
+                out.push((now as u8, 0));
+                count -= 1;
+            }
+            out.push((16, (count - 3) as u8));
+        } else if count <= 10 {
+            out.push((17, (count - 3) as u8));
+        } else {
+            out.push((18, (count - 11) as u8));
+        }
+        count = 0;
+        before = now;
+        if next == 0 {
+            most = 138;
+            least = 3;
+        } else if now == next {
+            most = 6;
+            least = 3;
+        } else {
+            most = 7;
+            least = 4;
+        }
+    }
+}

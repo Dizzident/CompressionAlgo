@@ -597,7 +597,9 @@ static __attribute__((noinline)) void df_find(DfPred *P, int64_t to) {
 static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_t end) {
     static const int FAST[4] = {32, 64, 128, 258};
     const int fast = FAST[P->mode - 10];
-    const int64_t from = P->p, n = end - from;
+    // A token can reach beyond what was looked at last. Then the strings that it skipped are entered first.
+    if (end < P->p) end = P->p;
+    const int64_t from = P->ins < P->p ? P->ins : P->p, n = end - from;
     if (n + 300 > P->cap) {
         P->cap = n + n / 4 + 65536;
         free(P->near_); free(P->best); free(P->pick);
@@ -617,7 +619,7 @@ static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_
     for (int64_t i = n + 1; i < n + 260; i++) best[i] = 1 << 28;
 #ifdef __AVX512VBMI2__
     __m256i ahead = _mm256_set1_epi32(1 << 28);        // the costs from 3 to 10 places on
-    const __m256i lens = _mm256_setr_epi32(np[3], np[4], np[5], np[6], np[7], np[8], 1 << 27, 1 << 27);
+    const __m256i lens = _mm256_setr_epi32(np[3], np[4], np[5], np[6], np[7], np[8], 0, 0);
     uint8_t ds[32];
     for (int i = 0; i < 32; i++) ds[i] = i < 30 ? (uint8_t)dp[i] : 255;
     const __m256i dists = _mm256_loadu_si256((const __m256i *)ds);
@@ -630,7 +632,8 @@ static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_
         uint32_t same;
 #ifdef __AVX512VBMI2__
         ahead = _mm256_alignr_epi32(ahead, _mm256_set1_epi32(best[p + 3]), 7);
-        const __m256i v = _mm256_add_epi32(_mm256_add_epi32(ahead, lens), _mm256_cvtepu8_epi32(_mm256_castsi256_si128(_mm256_permutexvar_epi8(_mm256_castsi128_si256(_mm_loadl_epi64((const __m128i *)r->slot)), dists))));
+        // the last two are none, and must never win, not even where every way to the end is cut off
+        const __m256i v = _mm256_mask_add_epi32(_mm256_set1_epi32(INT32_MAX), 0x3f, _mm256_add_epi32(ahead, lens), _mm256_cvtepu8_epi32(_mm256_castsi256_si128(_mm256_permutexvar_epi8(_mm256_castsi128_si256(_mm_loadl_epi64((const __m128i *)r->slot)), dists))));
         __m128i u = _mm_min_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
         u = _mm_min_epi32(u, _mm_unpackhi_epi64(u, u));
         u = _mm_min_epi32(u, _mm_shuffle_epi32(u, 1));
@@ -665,10 +668,10 @@ static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_
         if (w != w2) {
             // Two ways that cost the same. A packer that works forward keeps, at each place, the first
             // token that got there at the least cost, so where the two ways meet, the one that comes
-            // from farther back wins.
+            // from farther back wins. Long matches can lead beyond the block, where nothing is known.
 #define DF_STEP(x) ((x) >> 16 ? (int64_t)((x) >> 16) : 1)
             int64_t a = p + DF_STEP(w), c = p + DF_STEP(w2), pa = p, pc = p;
-            while (a != c) { if (a < c) { pa = a; a += DF_STEP(pick[a]); } else { pc = c; c += DF_STEP(pick[c]); } }
+            while (a != c && (a < c ? a : c) < n) { if (a < c) { pa = a; a += DF_STEP(pick[a]); } else { pc = c; c += DF_STEP(pick[c]); } }
             if (pc < pa) w = w2;
         }
         best[p] = b; pick[p] = w;
@@ -707,7 +710,7 @@ static int df_near(DfPred *P, int l) {
     df_enter(P, P->p);
     int64_t c = P->head[df_hash(s)];
     while (c >= 0 && P->p - c <= DF_WIN) {
-        if (df_same(t + c, s, l) == l) return (int)(P->p - c - 1);
+        if (c < P->p && df_same(t + c, s, l) == l) return (int)(P->p - c - 1);   // the string at p itself may be entered already
         int64_t e = P->prev[c & (DF_WIN - 1)];
         c = e < c ? e : -1;
     }
@@ -762,10 +765,9 @@ static uint32_t df_code_token(DfModel *m, Coder *c, DfPred *P, uint32_t e, uint3
 
 // The code lengths of a block, in the context of the block before.
 static void df_code_lengths(DfModel *m, Coder *c, DfBlk *k) {
-    k->nl = (int16_t)(257 + df_num(m, c, 0, (uint64_t)(k->nl - 257)));
-    k->nd = (int16_t)(1 + df_num(m, c, 1, (uint64_t)(k->nd - 1)));
-    if (k->nl > 286) k->nl = 286;
-    if (k->nd > 30) k->nd = 30;
+    const uint64_t nl = df_num(m, c, 0, (uint64_t)(k->nl - 257)), nd = df_num(m, c, 1, (uint64_t)(k->nd - 1));
+    k->nl = (int16_t)(257 + (nl < 29 ? nl : 29));      // more only in damaged data
+    k->nd = (int16_t)(1 + (nd < 29 ? nd : 29));
     for (int i = 0; i < k->nl + k->nd; i++) {
         int d = i >= k->nl, was = m->was[d ? 288 + i - k->nl : i], node = 1;
         for (int b = 3; b >= 0; b--) node = node << 1 | code_p(c, k->len[i] >> b & 1, &m->len[d][was][node], 4);
@@ -921,16 +923,18 @@ static int df_trial(DfPred *P, DfStream *s, int mode, int most, int bound) {
         DfBlk *k = &s->blk[b];
         if (k->type == 0) { df_skip(P, k->n); continue; }
         if (k->type == 1) df_fixed(k->len);
-        int64_t end = k->end;
-        if (mode >= 10) {                // only as far as it is looked at
-            int64_t e = P->p + 16 * (int64_t)(most - seen) + 512;
-            if (e < end) end = e;
-            df_block(P, k, end);
-        }
-        for (int i = 0; i < k->n && seen < most && P->p < end; i++, seen++) {
-            uint32_t e = df_next(P), t = s->tok[k->tok + i];
-            if (e != t && ++wrong > bound) return wrong;
-            df_took(P, t, e == t);
+        for (int i = 0; i < k->n && seen < most && P->p < k->end;) {
+            int64_t end = k->end;
+            if (mode >= 10) {            // only as far as it is looked at, and on from there if its tokens are long
+                int64_t e = P->p + 16 * (int64_t)(most - seen) + 512;
+                if (e < end) end = e;
+                df_block(P, k, end);
+            }
+            for (; i < k->n && seen < most && P->p < end; i++, seen++) {
+                uint32_t e = df_next(P), t = s->tok[k->tok + i];
+                if (e != t && ++wrong > bound) return wrong;
+                df_took(P, t, e == t);
+            }
         }
     }
     return wrong;

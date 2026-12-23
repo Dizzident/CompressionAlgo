@@ -1,0 +1,103 @@
+//! LZW packed again, as in `unlzw.h`: codes of up to 12 bits, in blocks that say their length.
+
+use crate::bits::Bits;
+
+const SLOTS: usize = 1 << 14;
+
+/// The codes as bytes, cut into blocks.
+struct Blocks<'a> {
+    bits: Bits,
+    bytes: Vec<u8>,
+    block: usize,
+    out: &'a mut Vec<u8>,
+}
+
+impl<'a> Blocks<'a> {
+    fn code(&mut self, code: usize, width: u32) {
+        self.bits.put(&mut self.bytes, code as u32, width);
+        while self.bytes.len() >= self.block {
+            self.send(self.block);
+        }
+    }
+
+    fn send(&mut self, count: usize) {
+        self.out.push(count as u8);
+        let rest = self.bytes.split_off(count);
+        self.out.extend_from_slice(&self.bytes);
+        self.bytes = rest;
+    }
+}
+
+/// Packs `text`, of symbols with `bits` bits, onto the end of `out`. The packer starts afresh after `every` codes.
+pub fn pack(text: &[u8], bits: u8, every: u64, block: u8, spare: bool, out: &mut Vec<u8>) -> Option<()> {
+    if bits < 2 || bits > 8 || block == 0 {
+        return None;
+    }
+    let clear: usize = 1 << bits;
+    let mut key = vec![0u32; SLOTS];       // the prefix << 8 | the symbol, plus 1
+    let mut value = vec![0u16; SLOTS];
+    let mut width = bits as u32 + 1;
+    let mut next = clear + 2;
+    let mut codes: u64 = 0;
+    let mut to = Blocks { bits: Bits::new(), bytes: Vec::new(), block: block as usize, out };
+    to.code(clear, width);
+    let mut i = 0;
+    let mut prefix: Option<usize> = None;
+    if text.len() > 0 {
+        prefix = Some(text[0] as usize);
+        i = 1;
+    }
+    while let Some(first) = prefix {
+        let mut p = first;
+        let mut k: u32 = 0;
+        let mut h: usize = 0;
+        while i < text.len() {
+            k = ((p as u32) << 8 | text[i] as u32) + 1;
+            h = (k.wrapping_mul(2654435761) >> 18) as usize;
+            while key[h] != 0 && key[h] != k {
+                h = (h + 1) & (SLOTS - 1);
+            }
+            if key[h] != k {
+                break;
+            }
+            p = value[h] as usize;
+            i += 1;
+        }
+        to.code(p, width);
+        codes += 1;
+        if i >= text.len() {
+            prefix = None;
+        } else {
+            if next < 4096 {
+                key[h] = k;
+                value[h] = next as u16;
+            }
+            prefix = Some(text[i] as usize);
+            i += 1;
+        }
+        // the width follows the reader's table, which is one behind
+        if next <= 4096 {
+            if next == 1 << width && width < 12 {
+                width += 1;
+            }
+            next += 1;
+        }
+        if codes == every && prefix.is_some() {
+            to.code(clear, width);
+            key = vec![0u32; SLOTS];
+            width = bits as u32 + 1;
+            next = clear + 2;
+            codes = 0;
+        }
+    }
+    to.code(clear + 1, width);
+    to.bits.flush(&mut to.bytes);
+    if spare {
+        to.bytes.push(0);
+    }
+    while to.bytes.len() > 0 {
+        let count = if to.bytes.len() < to.block { to.bytes.len() } else { to.block };
+        to.send(count);
+    }
+    Some(())
+}

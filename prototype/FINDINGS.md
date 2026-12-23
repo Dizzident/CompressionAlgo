@@ -190,6 +190,26 @@ not contain, against the same tools. All 23 are within 0.5% of the best tool or 
 
 The second MiB of mozilla is almost all another JAR, so it hits the same limit as the first.
 
+### 101 other files: tuned too much on the 25
+
+That was for the Python engine, and the inputs were close relatives of the benchmark. For the fast engine, 101 files of other origin were picked by kind, before any was measured
+([wide_list.py](wide_list.py), [results/WIDE.md](results/WIDE.md)). They are only scored. **The lead over paq8px doesn't carry over**:
+
+| Fast engine | The 25 datasets | The 101 new files |
+|---|---:|---:|
+| against paq8px, total | -15.9% | **+14.7%** (100 files) |
+| against paq8px, the middle file | +1.3% | +26.8% |
+| smaller than paq8px on | 11 of 25 | 8 of 100 |
+| against bsc -e2 -r -s, total | -43.5% | -19.9% |
+| against zstd -19, total | -51.4% | -28.6% |
+
+- What carries over is the structure that was found by general means: color photos (-29% to -31% against paq8px), zipped data (-19%), numbers in columns of a binary table (-31%), some sound.
+- What doesn't is most of the rest. Tables as text are 50% larger than paq8px's, logs 42%, programs 36%, code 28%, natural text 20%.
+- Against the best fast compressor of each file, ours is smaller on 81 of 101. It is worst on a grid of air temperatures, 20% larger than bsc.
+- The middle file was already level with paq8px at best on the 25, so the total hid it: one zip file, a star catalog and two sounds made the lead.
+
+The next work on compression belongs to text, tables, logs and programs, on other files than these.
+
 ## A fast engine
 
 The engine above is slow: about 0.7 MB/s each way for its context mixing. The next goal asks for
@@ -679,6 +699,49 @@ They had stayed hidden because nearly every test was a well-formed file of 1 MiB
 - 150,000 such inputs came back exact from the fixed builds. A build with checks for memory faults and undefined behavior
   first found nine places where whole numbers could overflow. They gave no wrong output, and are defined now.
 - The engine still has no proof. Only the coder of the Rattle port has one, and this engine's coder is another.
+
+Later that day, a wider set of 101 files ([wide.py](wide.py)) found another: a PDF crashed the compressor. The code that works out a
+packer's choices in deflate streams (ZIP, gzip, PNG, PDF) had two faults and a slow case, all in commit 61cd26c and before:
+
+| Fault | What happened |
+|---|---|
+| A match that reaches far beyond what was looked at | a write outside of a buffer: the compressor crashed |
+| A tie between two ways to pack, where long matches lead beyond the block | a choice by memory that was never written. The decoder could choose otherwise and crash, so **the data was lost although compressing had seemed to work** |
+| A stream of many small blocks that no packer's habit fits | it was unpacked anew from each block: 90 s for 718 KB, now 0.1 s |
+
+forge.py had missed them for two reasons. It never made deflate streams, and it restored in the process that had compressed, where leftover
+memory is mostly the same. Now it makes them, and it runs the two directions in two processes whose fresh memory is filled with different
+values. With that, 70 of 6,000 inputs failed on the old build, and none on the new one.
+
+### Whole paths that were never tried
+
+The last run of forge.py, on a build with memory checks, found another fault, also in commit 61cd26c. Where chained records have no fields, only a head with a length and
+padding, the decoder put the end of the record before the length. It then crashed, so **such a file was lost although compressing had seemed to work**. The fault was only in the
+decoder, so the stream didn't have to change for it.
+
+This was the second time that a fault hid in a path that forge.py made no data for: it made no chained records either, and only met this fault by chance, once in more than 150,000 inputs. So this
+time its coverage was measured (`gcc --coverage`). It never reached four whole paths: sound with hidden spectra, pictures on a hidden lattice, LZW streams, and wrapped text. Two
+kinds of input close the gap:
+
+- `chained` makes records of a few kinds, with strings, counters, steps and padding.
+- `varied` takes the tests' own cases, which reach every path, and cuts, damages, repeats and joins them. A path that gets a test is fuzzed from then on.
+
+With both, everything is reached but debug output, batch mode, a coder that only experiments use, and some corrections in the lattice. The fixed builds then gave
+back all of 40,000 new inputs, 33,000 of them restored by a build for other processors. The memory-checking build found one more place where whole numbers could overflow, in
+a score that only the compressor uses. It gave no wrong output, and is defined now.
+
+### What the port to Rattle found
+
+The first real piece to move to Rattle was the decoder of those streams ([engine/deflate](../engine/deflate)), because the faults had been there. It found two more on the
+same day, that all tests and 92,000 made-up inputs had missed:
+
+| Fault | How it showed | Effect |
+|---|---|---|
+| The search for the nearest match could find the string that it started from, since zlib's look at the next byte had entered it already. It then said "none". | Rattle's arithmetic is checked, and stopped at a distance below zero on the first real file. C went on. | No wrong output, as both sides did it. Streams of a packer that starts afresh now and then: 57,062 to 43,362 bytes. One PDF: 313,788 to 298,906 |
+| The vector code compares eight prices where six exist, and the two that fill up cost less than "impossible". Near a block's end one of them could win. | The port and the C decoder disagreed on 18 of 3,000 made-up inputs. | A stream made with AVX-512 couldn't be restored without it, or the other way around |
+
+The first changes what the notes say, so the stream's marker is FST3 now, and older streams are refused. forge.py takes a second build that restores what
+the first one made, for the second kind. No proof was needed for either: checked arithmetic and a second, independent decoder were enough.
 
 ### Choosing better
 
