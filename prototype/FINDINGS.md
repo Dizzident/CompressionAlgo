@@ -190,6 +190,221 @@ not contain, against the same tools. All 23 are within 0.5% of the best tool or 
 
 The second MiB of mozilla is almost all another JAR, so it hits the same limit as the first.
 
+## A fast engine
+
+The engine above is slow: about 0.7 MB/s each way for its context mixing. The next goal asks for
+100 MB/s each way. [fast/fast.c](fast/fast.c) is a separate engine in C built for that speed. It
+keeps the idea of finding structure, but uses only coders that are fast enough. Its results are in
+[results/FAST.md](results/FAST.md), made by `fast/bench.py`; `tests/test_fast.py` round-trips each
+path.
+
+It picks a path for each input by coding small windows of the input with each candidate, never by
+its name or format:
+
+- **numbers**: words of 1 to 8 bytes in 1 to 64 channels. Linear prediction is refitted every
+  4,096 samples, with the errors of the channels before at the same time among its inputs. For
+  words of up to 16 bits, two filters as in Monkey's Audio (256 and 32 taps) follow, used while
+  they help. Then a sign-sign LMS stage. A residual's bit length is coded against the length that
+  recent residuals suggest, mixing two contexts: their mean size, and that with how far the
+  predictions with and without the filters disagree; its sign has a context of its own. Floats
+  that are short decimals, such as 996.52, are read as the integers they are times 10^k.
+- **text numbers**: numbers written as text, as in CSV. The text around them goes to the bwt path,
+  and the numbers, one column for each place in a record, to the numbers path.
+- **grid**: rows of pixels, found from the autocorrelation of the bytes. Six predictors, one of
+  them least squares fitted for each band of rows, are weighted by their errors nearby. The
+  residual is coded with four contexts mixed: one of them hashes the exact prediction with the
+  exact values of the planes before at the same pixel.
+- **bwt**: the Burrows-Wheeler transform (libsais), then one of two coders. Distance coding
+  ([fast/dc.h](fast/dc.h)) reads the output as runs: the decoder keeps the byte values in the
+  order in which they next occur, so it knows each run's byte and the next run's byte, and is told
+  only after how many other bytes this one comes back and how long its run is. The other coder
+  sends each byte as "is it the last byte?", then "is it the one before?", and otherwise by a
+  small context-mixing model. Samples of the transform choose between them. The data can first be
+  read as columns of fixed-length records, or field by field between separators.
+- **records**: bytes in records of a fixed length, by context mixing with two contexts: the byte
+  above in the same column, and the byte before. Each column has its own weights, and a column the
+  model can't beat is sent as it is.
+- **bytes**: zstd at level 7, for data where nothing else is clearly better, and in place of any
+  plan that zstd beats on the whole input. Data that zstd can't shrink at all is stored.
+
+Later paths and steps look for the process that made the data, and undo it. None reads a header or
+knows a file type; each is found by trial or from statistics:
+
+- **streams unpacked** ([undeflate.h](fast/undeflate.h), [unlzw.h](fast/unlzw.h)): Deflate and LZW
+  streams inside the data, found by trying to unpack at every byte. What is inside is coded, with
+  notes of where the packer did not do as predicted.
+- **hidden spectra** ([lapped.h](fast/lapped.h)): sound that went through a lossy codec before.
+  At the right offset its transform falls on multiples of a step, and those whole numbers are coded.
+- **hidden coordinates** ([lattice.h](fast/lattice.h)): pictures whose channels were computed from
+  others and rounded. The map is found as a crystal's lattice is, by diffraction.
+- **derived columns** ([derive.h](fast/derive.h)): channels that a polynomial of up to three others
+  gives to within rounding, as when a logger stores what it worked out from what it measured.
+- **chained records** ([chain.h](fast/chain.h)): records that say how long they are, split into
+  fields.
+- **relative fields** ([rel2abs.h](fast/rel2abs.h)): fields that hold a position relative to their
+  own place, as calls in machine code do, made absolute.
+- **words** ([words.h](fast/words.h)): common English words as codes of one or two bytes, ahead of
+  the transform, from two lists of about 11,700.
+- **mixing at fixed distances** ([mixcm.h](fast/mixcm.h)): 16 predictions a bit, in one vector, for
+  data such as machine code, where the byte two or four back says more than sorting finds.
+- **few values** ([few.h](fast/few.h)): data of at most four byte values, such as DNA letters.
+
+On the 25 real datasets it is 5,367,084 bytes: 52% smaller than zstd at the best level that keeps
+100 MB/s, 25% smaller than the Python engine, and 9.3% smaller than paq8px (5,917,203). Read that
+last number with care:
+
+| Datasets | Against paq8px |
+|---|---:|
+| all 25 | -9.3% |
+| without dickens.zip | -3.3% |
+| without dickens.zip and the two sound clips | +6.3% |
+
+It is smaller than paq8px on 10 of the 25: where the process was found, it wins by 1% to 51%
+(sound, photos, weather, jena.csv, osdb, pressure, the zip). On plain text it is 15% to 38% larger,
+and on machine code 37% to 52%, because there paq8px's hundreds of contexts have no short cut.
+
+Speed, with many 1 MiB inputs at once on all 16 threads of a Ryzen 7 9800X3D: 105 to 111 MB/s
+compressing and 140 to 146 MB/s decompressing, in 11 runs of 8 copies of each file while other programs took about 17% of the
+machine. When they took 29%, the build before did 93 and 114. On half of the cores, with 95% of them to
+itself, it compresses at 61 MB/s, so an idle machine should reach about 120. One input at a time on one
+thread is far slower, about 5 to 50 MB/s: the goal is met as throughput over many inputs.
+
+The build after that is 0.8% smaller. Side by side with the one above, it compressed at 105 MB/s
+against 108, and decompressed at 149 against 138.
+
+What made it smaller costs no time for each byte:
+
+- **A starting state from experience** ([born.py](fast/born.py)). Each model used to start with every
+  probability at a half and all weights alike, and learned the same basics again for each stream. Now
+  it starts from the averages of where it ended on other data: books, documents, programs and text
+  files, none from the benchmark. In the text coder this gives 0.1% to 0.3%. In the code coder it gives
+  0.9% on held-out programs, 3.6% on sum and 2.9% on samba. It also wins more often there: on held-out
+  technical text it can be 16% smaller than sorting, but the time allows it only where it saves 12%.
+- **A learning rate that cools.** The code coder's mixer starts 3.5 times faster than it ends. Held-out
+  data: -0.7%. It did not help the other mixers, which wanted to be slow from the start: a tenth of
+  the old rate in the grid coder made the pictures 1.3% smaller.
+- **Shorter memory in the text coder.** Its counters by byte and by decision averaged over 255 events.
+  They now follow the last 22 and 10: text -0.8%, held-out books -0.8%. The transform puts alike
+  contexts together, so what is true now stops being true soon.
+- **Smaller tables in the code coder**, 13 MB a thread for 27. ooffice is 1.3% larger, but 16 threads
+  no longer want five times the cache: decompression of the whole batch is 10% faster.
+
+The 7% of compression cycles before that came from a profile by source line, with the output unchanged to
+the byte. The slow lines had flaws in common: small writes read back at once as one wide vector,
+which stalls; searches byte by byte, whose end is mispredicted; counts that wait for each other when
+a byte repeats; and full sorts where only the middle value was needed ([quick.h](fast/quick.h)).
+
+What to know about the engine's knowledge and limits:
+
+- It carries about 200 KB of English word lists. They come from Project Gutenberg books (none by
+  Dickens) and from documents of a Linux system, without the benchmark's projects. An early version of the lists
+  gained 8.5% on held-out books but 3% to 4% on technical text.
+- undeflate.h and unlzw.h hold the rules of those formats, and lapped.h the constants of a family of
+  codecs. They recognize data by trying, but they do know those processes.
+- The masks of mixcm.h were found by a random search on 25 programs that are not in the benchmark:
+  ooffice -2.1%, samba -10.9% (there it also made the choice fall on this coder), little elsewhere.
+- Decoding uses floating point. A test codes with the usual build and decodes with one without
+  vectors, without fused multiply-add and without AVX-512, but all on one machine with one compiler.
+  Encoders built differently can choose differently, so their files may differ by a few bytes.
+
+What moved the numbers in the first version, at 7.32 MB:
+
+| Change | Effect |
+|---|---|
+| BWT, then a context-mixing coder, in place of zstd on text | dickens 351 KB → 280 KB |
+| The two "is it a recent byte" questions before the 8 bits | 2× faster, and dickens 280 → 274 KB |
+| Counters that adapt by count rather than at a fixed rate | random data: +8.6% → +1.2%; samba -3.6%, sao -5% |
+| Reading records by columns (kennedy.xls: 13 bytes; ptt5: 216) | kennedy.xls 63 KB → 23 KB, ptt5 51 KB → 32 KB |
+| Reading CSV field by field | jena.csv 224 KB → 156 KB |
+| Choosing the path on two windows, past any header | kodim23 523 KB → 387 KB, mr 225 KB → 197 KB |
+| A blend of five predictors in the grid | kodim01 -2%, kodim23 -2.4%, mr -3.7% |
+| A Huffman-shaped tree for the bytes the two questions leave, where its codes are short | text -1% to -2%, nci -1.8% |
+| Numbers written as text, coded as numbers | jena.csv 153 KB → 117 KB |
+| The errors of the channels before, as inputs to each channel's prediction | weather-14ch -11.4%, jena.csv -9.8% |
+| Floats that are short decimals, read as integers | pressure-f64 -25% |
+| The records path | sao -21%, now 1.1% from paq8px |
+| Filters as in Monkey's Audio after the linear prediction | audio -6% to -8% |
+| A hashed context of exact values in the grid's residual coder | kodim01 -18%, kodim23 -11% |
+| The predictors' disagreement as a context, and a third adaptive bit | mr -3.3%, kodim23 -2.7%, kodim01 -1.4% |
+| For the third plane of a pixel, a second hashed context: the prediction with the second plane's exact value | kodim23 -3.7%, kodim01 -2.1% |
+| Distance coding of the transform, in segments of at least 256K | text -3.7% to -4.2%, ooffice -3.3%, osdb -1.8%, samba -1.5%; decoding faster |
+| In the numbers path, residuals coded by mixing, with the predictions' disagreement as a context and the sign apart | -1.0% to -1.7% on all seven numbers datasets; their decoding 17% slower |
+
+The exact values matter for the same reason as in the Python engine: these Kodak photos were made
+from Photo CD, which stores color at a lower resolution than brightness, so the channels of a pixel
+are tied by arithmetic. A context of coarse levels can't see that. The gain grows with the table
+(2^20 to 2^24 entries: kodim23 339 KB to 320 KB), so the table is shared by the planes and each
+sample's slot holds only the decisions it can use.
+
+The records path came from a measurement: on sao, a context-mixing model of the raw bytes was 17%
+smaller than the bwt path, at about the same speed, because the transform can't find much in
+floats. With six contexts it was 2.5 times too slow. Taking contexts away made it both smaller and
+faster, down to two: each extra one added noise that the mixer could not quite remove. Giving each
+column its own weights took off another 6%, since the mixer could then learn that the low bytes of
+a double are noise. It runs at about 10 MB/s, faster than the bwt path on the same data, and it
+is tried only where no plan codes the first windows in under 4 bits a byte.
+
+The residual coder of the numbers path had one context, the recent mean size, and coded each
+decision with a single adaptive probability. Mixing three contexts down its tree of bit lengths
+gained 1% to 1.6%, but halved its decoding speed, since each of the six decisions waited for the
+one before. Coding the length against the expected one needs two or three decisions instead,
+mostly one, and kept nearly all of the gain with two contexts. The sign had been the lowest bit
+of a zigzag code, sent as it was once residuals were large; coded apart, in the context of the
+sign of the predictions' disagreement and of the last residual, it saved 0.3%. Analysis keeps the
+old coder for its windows: they are only measured, and the new one costs more to set up.
+
+The Monkey's Audio filters predict the error of the linear prediction from its last 256 values,
+and move each weight by a fixed step whose size depends on how large that input was. They find
+the long periods of tones that 4,096-sample blocks of least squares miss. On temperature and the
+X-ray they cost 0.2%, so each sample uses them only while their recent errors are the smaller.
+
+Distance coding came from a comparison with bsc, a block-sorting compressor: its adaptive coder,
+QLFC, was 3% to 6% smaller than our rank coder on every text-like dataset, and runs at about
+37 MB/s. Ours is our own model of the same idea. Its first version was 2% smaller on text but
+larger on binary data, at the same speed. What closed most of the gap was the mixer's learning
+rate: a quarter of the rank coder's made it 4.5% smaller than the rank coder on dickens. Larger
+hashed tables, full context trees for the rank's low bits, a refinement stage after the mixer,
+and faster-adapting counters each gained under 0.3% or lost. So did contexts of the previous
+run's byte, and coding the rank as one decision per upcoming byte ("does it come back before
+that one?"). It is still about 1.5% behind bsc. It loses by far on one kind of data: the plain
+transform of kennedy.xls, where the bytes before predict the next byte and the rank coder's
+byte model sees that (distance coding there is 65% larger, and bsc 34% larger than ours). The
+choice samples two 8K pieces of the transform, but trusts the rank coder only if it is 20%
+smaller there, since distance coding learns more slowly: on whole files it lost only on sum
+(+0.8%), yet on samples it lost on three files that it wins.
+
+Splitting the BWT output into parts, each coded alone, costs the rank coder nothing in size: the
+transform puts alike contexts side by side, so a model that starts afresh soon catches up.
+Distance coding learns more slowly, and 16 parts of 64K cost it 1% against 4 of 256K, so a part
+is now at least 256K. Parts are what let one input's coding run on many threads; many inputs at
+once don't need them. A context-mixing coder on the raw bytes, split into 16, loses 27% on
+dickens; the records path keeps segments of at least 256 KB for that reason.
+
+What did not help: the byte that follows each position, which the decoder can know from the byte
+counts (tried twice, as a context of the escapes and of the first question: 0.06% smaller in
+total, 3.5% slower); deltas between columns of records (worse on every dataset tried); a second
+hashed context in the grid (kodim -3%, but mr +0.8%); a context-mixing model of the raw bytes on
+anything but sao-like records (worse than the bwt path on ooffice, osdb, x-ray and every other
+dataset tried, and 2-4 times slower); a word-replacing transform ahead of the BWT (-0.2% to -0.7%
+on English, worse on reymont and nci). Coding the 2nd to 8th most recent bytes as ranks was
+30-45% faster to decode, but 1-4% larger.
+
+What did not help the later version:
+
+- Renumbering the byte values so that alike bytes are neighbors, ahead of the transform: up to 76%
+  larger.
+- Reading DNA on the opposite strand too, reversed and with the letters swapped in pairs: 0.1% on
+  ecoli, as 1 MiB holds few such copies. Contexts of 12 letters give 0.6%, but take 134 MB a thread.
+- In the code coder, one question for a byte that a context has seen several times: 1% larger, for 5%
+  less time.
+- Dropping a plan after one trial window. One window is often not like the rest: kodim01 grew
+  2.9 times.
+- Keeping the coder's state in registers, and updating counters with one vector division: fewer
+  instructions, but no faster in the batch.
+- Profile-guided builds and other compiler flags: no difference beyond noise.
+- Judging the code coder's predictions by their confidence, and refining its output: under 0.3%, for
+  14% more time.
+
 ## Caveats
 
 - Each dataset is a slice of 1 MiB at most. Whole files would favor long-range models, xz included.

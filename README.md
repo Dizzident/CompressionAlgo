@@ -7,7 +7,15 @@ with machine-checked contracts and proofs.
 **Status:** a Python prototype in [`prototype/`](prototype/README.md) meets the goal below on all 25
 real-world datasets, and on 23 held-out inputs. It is 38.8% smaller than zip in total, and 9.4%
 smaller than the best specialist picked for each dataset. [The findings](prototype/FINDINGS.md) say which ideas worked on which data.
-Nothing is written in Rattle yet.
+It is not the best known, though: paq8px is smaller on 24 of the 25, and 17% smaller in total
+([`OPPONENTS.md`](prototype/results/OPPONENTS.md)).
+A separate engine in C, [`prototype/fast/`](prototype/FINDINGS.md#a-fast-engine), aims at
+100 MB/s each way and at 8% less than paq8px ([`FAST.md`](prototype/results/FAST.md)). In total it is
+9.3% smaller than paq8px, but unevenly: it is smaller on 10 of the 25 datasets, and most of the lead
+is one zip file and two sound clips. With many inputs at once on 16 threads
+it compresses at about 105 MB/s and decompresses at about 149 MB/s, with 18% of the machine busy with other work.
+In Rattle, [`engine/`](engine/README.md) has a proved arithmetic coder and a small whole compressor
+whose round trip is proved for every input.
 
 ## Goal
 
