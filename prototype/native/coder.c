@@ -866,26 +866,28 @@ static int grid_run(Coder *c, int64_t *x, int64_t n, int64_t W, int C, int64_t l
                     if (k > 0) for (int j = 0; j < 3; j++) vv[6 + j] = ov[12 + j];
                 }
                 double f = ols_predict(o, vv) * span_d;
+                if (!(f < 4e18)) f = 4e18;                       // so that rounding is defined
+                if (f < -4e18) f = -4e18;
                 int64_t v = a + (int64_t)llround(f);
                 pr[10 + q] = v < lo ? lo : (v > hi ? hi : v);
             }
         }
         np = 12;
         __int128 num = 0, den = 0;
-        int64_t smin = INT64_MAX;
+        int64_t smin = INT64_MAX, nearest = 0;
         for (int i = 0; i < np; i++) {
             int64_t S = 0;
             if (iA >= 0) S += err[iA * G_NP + i];
             if (iB >= 0) S += err[iB * G_NP + i];
             if (iC >= 0) S += err[iC * G_NP + i];
             if (iD >= 0) S += err[iD * G_NP + i];
-            if (S < smin) smin = S;
+            if (S < smin) { smin = S; nearest = pr[i]; }
             S >>= shift;
             __int128 wgt = ((__int128)1 << 40) / ((__int128)S * S + 1);
             num += wgt * pr[i];
             den += wgt;
         }
-        int64_t pw = (int64_t)(num / den);
+        int64_t pw = den ? (int64_t)(num / den) : nearest;   // all may be too far off to weigh anything
         int tex = (a > pw) | (b > pw) << 1 | (cc > pw) << 2 | (d > pw) << 3 | (aa > pw) << 4 | (bb > pw) << 5;
         int aq = qlog(smin >> shift);
         int bi = (k * 16 + aq) * 64 + tex;

@@ -64,8 +64,8 @@ static __attribute__((noinline)) void dv_apply(const Derived *d, int64_t *const 
         }
         for (int i = 0; i < n; i++) {
             double v = nearbyint(f[i]);
-            int64_t s = v > 1e15 ? (int64_t)1e15 : v < -1e15 ? (int64_t)-1e15 : (int64_t)v;
-            y[a + i] = wrap(y[a + i] + sign * s, bits);
+            int64_t s = !(v <= 1e15) ? (int64_t)1e15 : v < -1e15 ? (int64_t)-1e15 : (int64_t)v;   // so too if it is no number
+            y[a + i] = wrap(add64(y[a + i], sign * s), bits);
         }
     }
 }
@@ -169,7 +169,8 @@ static double dv_fit(Derived *d, int64_t *const *X, const int64_t *at, int m) {
 }
 
 // Finds the derived channels among C and puts them in out, each after its parents. Returns how many.
-static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
+// With `like`, nl of them found on a part of the data, only their degrees and weights are.
+static int dv_search(int64_t *const *X, int C, int64_t rows, Derived *out, const Derived *like, int nlike) {
     enum { M = DV_ROWS, MAXS = DV_MAXC + DV_MAXC * DV_MAXC / 2 + 816 };
     if (C < 3 || C > DV_MAXC || rows < 4 * M) return 0;
     // what each channel takes on its own: from its first and second differences
@@ -201,6 +202,22 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
     }
     free(s0);
     int live[DV_MAXC], nl = 0;                 // the channels that change
+    typedef struct { uint8_t k, p[3]; float bits[DV_MAXC]; } Set;
+    Set *sets = NULL, one[DV_MAXC];
+    int32_t *by = NULL;
+    uint32_t *mask = NULL;
+    int bset[DV_MAXC], border[DV_MAXC], bn = 0;
+    if (nlike) {
+        for (int c = 0; c < C; c++) live[c] = c;
+        for (int i = 0; i < nlike; i++) {
+            int fine = half[like[i].y] >= 2;
+            for (int v = 0; v < like[i].k; v++) fine &= half[like[i].p[v]] >= 2;
+            if (!fine) continue;               // what comes after it may need it, but parents that aren't worked out are sent
+            one[bn].k = like[i].k; memcpy(one[bn].p, like[i].p, 3);
+            border[bn] = like[i].y; bset[like[i].y] = bn; bn++;
+        }
+        goto fit;
+    }
     for (int c = 0; c < C; c++) if (half[c] >= 2) live[nl++] = c;
     if (nl < 2) return 0;
     for (int i = 0; i < M; i++) {              // rows without anything odd in them
@@ -219,8 +236,7 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
         (void)s;
     }
     // every set of one, two or three parents, for all channels at once
-    typedef struct { uint8_t k, p[3]; float bits[DV_MAXC]; } Set;
-    Set *sets = malloc(sizeof(Set) * MAXS);
+    sets = malloc(sizeof(Set) * MAXS);
     int ns = 0;
     for (int a = 0; a < nl; a++) for (int b = a; b < nl; b++) for (int c = b; c < nl; c++) {
         // a == b == c: one parent; a < b == c: two
@@ -246,8 +262,8 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
         }
     }
     // Which channels to send, and which to work out? For each channel, its sets, the best first.
-    int32_t *by = malloc(sizeof(int32_t) * (ns + 1) * nl);
-    uint32_t *mask = malloc(sizeof(uint32_t) * (ns + 1));
+    by = malloc(sizeof(int32_t) * (ns + 1) * nl);
+    mask = malloc(sizeof(uint32_t) * (ns + 1));
     for (int i = 0; i < ns; i++) { mask[i] = 0; for (int v = 0; v < sets[i].k; v++) mask[i] |= 1u << sets[i].p[v]; }
     int len[DV_MAXC];
     for (int j = 0; j < nl; j++) {
@@ -265,7 +281,7 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
     // Given the channels that are sent: the others in turn, the largest gain first, each from any that
     // are known by then; one that nothing gives is sent after all. Then changes to that choice are
     // tried, one channel or a pair at a time, for as long as they help.
-    int set[DV_MAXC], order[DV_MAXC], bset[DV_MAXC], border[DV_MAXC], bn = 0;
+    int set[DV_MAXC], order[DV_MAXC];
     uint32_t all = nl == 32 ? ~0u : (1u << nl) - 1, roots = all;
     double least = 1e300;
     for (int better = 1, first = 1; better;) {
@@ -302,13 +318,14 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
         first = 0;
     }
     // now the degree of each, on more rows: a weight takes four bytes
+fit:;
     int nd = 0;
     int64_t *many = malloc(sizeof(int64_t) * 4096);
     int mm = rows < 4096 ? (int)rows : 4096;
     for (int i = 0; i < mm; i++) many[i] = (rows - 1) * i / mm;
     for (int i = 0; i < bn; i++) {
         int y1 = border[i];
-        const Set *q = &sets[bset[y1]];
+        const Set *q = nlike ? &one[bset[y1]] : &sets[bset[y1]];
         Derived best = {0}, d = {(uint8_t)live[y1], q->k, 0, {0}, 0, {0}, {0}, {0}};
         for (int v = 0; v < d.k; v++) { int c = live[q->p[v]]; d.p[v] = (uint8_t)c; d.mid[v] = (float)mid[c]; d.inv[v] = (float)(1 / half[c]); }
         double low = (alone[live[y1]] - 0.4) * (double)rows, bits = 0;
@@ -323,6 +340,24 @@ static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
     }
     free(many); free(sets); free(by); free(mask);
     return nd;
+}
+
+// The same, but asked about the same columns again it has the answer: the trial for text asks whether there are any, and then codes them.
+// And what it found on a part of a table goes on to all of that table, if the part was at least an eighth of it. More rows tell more: on 43 MB of weather
+// the rules of 224 KB took 5.6% more than those that a search of its own finds.
+static __thread struct { int C, n; int64_t rows; Derived d[DV_MAXC]; } g_like;
+static int dv_find(int64_t *const *X, int C, int64_t rows, Derived *out) {
+    static __thread struct { uint64_t of; int n; Derived d[DV_MAXC]; } last;
+    if (C < 3 || C > DV_MAXC || rows < 4 * DV_ROWS) return 0;
+    uint64_t h = (uint64_t)rows * 64 + (uint64_t)C + 1;
+    for (int c = 0; c < C; c++) for (int64_t r = 0; r < rows; r++) { h = (h ^ (uint64_t)X[c][r]) * 0x9E3779B97F4A7C15u; h ^= h >> 29; }
+    if (h != last.of) {
+        last.n = dv_search(X, C, rows, last.d, g_like.d, g_like.C == C && rows <= 8 * g_like.rows ? g_like.n : 0);
+        last.of = h;
+        g_like.n = 0;
+    }
+    memcpy(out, last.d, sizeof last.d);
+    return last.n;
 }
 
 // Values that leave gaps: a sensor with a coarse scale, or numbers rounded to fewer places than are

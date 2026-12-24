@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -22,11 +23,11 @@ sys.path.insert(0, str(FAST))
 import forge  # noqa: E402
 
 
-def build(out, *flags):
+def build(out, *flags, source=FAST / "fast.c"):
     if not (FAST / "lib/libsais/src/libsais.c").exists() or not shutil.which("cc"):
         pytest.skip("libsais not fetched (fast/fetch.sh) or no C compiler")
     cmd = ["cc", "-O2", *flags, "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{FAST}/lib/libsais/include",
-           "-Wno-unknown-pragmas", str(FAST / "fast.c"), str(FAST / "lib/libsais/src/libsais.c"), "-o", str(out),
+           "-Wno-unknown-pragmas", str(source), str(FAST / "lib/libsais/src/libsais.c"), "-o", str(out),
            "-lzstd", "-lm"]
     built = subprocess.run(cmd, capture_output=True, text=True)
     if built.returncode:
@@ -43,6 +44,12 @@ def binary(tmp_path_factory):
 def plain_binary(tmp_path_factory):
     """Without the vector code, for an older processor, and without fused multiply-add: it must round alike."""
     return build(tmp_path_factory.mktemp("plain") / "fast", "-march=x86-64-v3", "-ffp-contract=off", "-DDC_PLAIN")
+
+
+@pytest.fixture(scope="session")
+def parted_binary(tmp_path_factory):
+    """Codes even short data in many parts, which go on from copies of the model."""
+    return build(tmp_path_factory.mktemp("parted") / "fast", "-march=native", "-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600")
 
 
 def text(n: int) -> bytes:
@@ -65,6 +72,68 @@ def csv_numbers(rows: int) -> bytes:
                      f"{-0.0 if i % 97 == 0 else rng.random():.3f}")
     lines.append("a line without numbers, and 1.2.3, -0, 007, 12345678901234")
     return "\n".join(lines).encode()
+
+
+def trips(rows: int) -> bytes:
+    """A table whose total is a sum of three columns, and whose rate is a ratio of two."""
+    rng = random.Random(5)
+    out, miles = ["miles,minutes,fare,tip,tolls,total,rate"], 3.0
+    for _ in range(rows):
+        miles = abs(miles + rng.gauss(0, 2)) + 0.3
+        minutes, fare = miles * rng.uniform(2, 6) + 3, 2.5 + 2.7 * miles + rng.uniform(0, 4)
+        tip, tolls = rng.choice([0, 0, rng.uniform(1, 9)]), rng.choice([0, 0, 0, 5.76])
+        out.append(f"{miles:.2f},{minutes:.1f},{fare:.2f},{tip:.2f},{tolls:.2f},{round(fare, 2) + round(tip, 2) + round(tolls, 2):.2f},{fare / minutes:.4f}")
+    return "\n".join(out).encode()
+
+
+def orders(rows: int, quoted: bool = False) -> bytes:
+    """A table in which the customer's number settles four other columns, among numbers that nothing settles. As text, or as JSON on one line."""
+    rng = random.Random(6)
+    word = lambda k: "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(k)).title()
+    known = {rng.randint(10000, 99999): (word(6), word(9), f"{word(5)} Street {rng.randint(1, 200)}", word(7)) for _ in range(400)}
+    out = []
+    for i in range(rows):
+        key = rng.choice(list(known))
+        name, family, street, town = known[key]
+        if quoted:
+            out.append(f'{{"no":{i},"customer":{key},"sum":{rng.randint(100, 99999)},"name":"{name}","code":{rng.randint(100, 999)},"family":"{family}","street":"{street}","n":{rng.randint(0, 99)},"town":"{town}"}}')
+        else:
+            out.append(f"{i},{key},{rng.randint(100, 99999)},{name},{rng.randint(100, 999)},{family},{street},{rng.randint(0, 99)},{town}")
+    return ("[" + ",".join(out) + "]" if quoted else "\n".join(out)).encode()
+
+
+def nations(count: int, years: int) -> bytes:
+    """Smooth series, one country after another: a line through the last values nearly gives the next."""
+    rng = random.Random(8)
+    out = []
+    for k in range(count):
+        people, growth = rng.uniform(1e5, 1e8), rng.uniform(0, 0.03)
+        for y in range(years):
+            growth += rng.gauss(0, 0.0004)
+            people *= 1 + growth
+            out.append(f"Country {k},C{k:03d},{1960 + y},{people:.0f}")
+    return "\n".join(out).encode()
+
+
+def flags(rows: int, kinds: int) -> bytes:
+    """Two numbers, and a category spread over columns of 0 and 1: by its bytes this is as smooth as a picture."""
+    rng = random.Random(11)
+    high, kind, out = 2500, 0, []
+    for _ in range(rows):
+        high = max(0, high + round(rng.gauss(0, 10)))
+        kind = rng.randrange(kinds)
+        out.append(";".join(map(str, [high, rng.randrange(360)] + [int(kind == j) for j in range(kinds)])))
+    return "\n".join(out).encode()
+
+
+def even_rows(rows: int) -> bytes:
+    """Numbers in rows of about the same length, like text wrapped to a width."""
+    rng = random.Random(12)
+    walks, out = [1500, 2700, 400, 3100, 4300], []
+    for _ in range(rows):
+        walks = [max(0, w + round(rng.gauss(0, s))) for w, s in zip(walks, (3, 10, 1, 40, 10))]
+        out.append(" ".join(map(str, [*walks, rng.randrange(5), rng.randrange(5), walks[0] + walks[2], rng.randrange(360)])))
+    return "\n".join(out).encode()
 
 
 def sine16(n: int) -> bytes:
@@ -200,6 +269,17 @@ def with_gaps(n: int) -> bytes:
     rng = np.random.default_rng(15)
     raw = np.cumsum(np.round(rng.normal(0, 60, (n, 3))).astype(int), 0) % [1500, 1700, 1900]
     return np.round(raw * 137.37).astype("<i4").tobytes()
+
+
+def rounded_twice(form: str, steps: int = 200) -> bytes:
+    """Temperatures on a grid of 30 by 50, read in tenths of a degree. Stored in hundredths, cut off; or as floats, from Kelvin."""
+    rng = np.random.default_rng(16)
+    y, x = np.mgrid[0:30, 0:50]
+    t = np.arange(steps)[:, None, None]
+    warm = 280 + 12 * np.sin(x / 9 + t / 20) + 8 * np.cos(y / 5 - t / 31) + rng.normal(0, 0.4, (steps, 30, 50))
+    if form[1] == "f":
+        return b"units: degC" + (np.round(warm, 1) - 273.15).astype(form).tobytes()
+    return b"units: degK, scale 0.01 " * 60 + np.floor(np.round(warm, 1).astype(np.float32) * np.float32(100)).astype(form).tobytes() + b"the end" * 30
 
 
 def deflate(data: bytes, level: int, wbits: int = -15, mem: int = 8, strategy: int = 0, flush: int = 0) -> bytes:
@@ -499,6 +579,94 @@ CASES["source code"] = b"".join((Path(__file__).parent.parent / "fast" / f).read
 for rows in (90, 260, 500, 1000, 1030):                    # few enough that a thousandth of them is none
     CASES[f"values with gaps, {rows}"] = with_gaps(rows)
     CASES[f"values with gaps, {rows}, high byte first"] = np.frombuffer(with_gaps(rows), "<i4").astype(">i4").tobytes()
+def values(rows: int, kind: str, seed: int = 61) -> bytes:
+    """Text that holds values, as tables, logs and records do."""
+    rng = random.Random(seed)
+    names = ["".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=rng.randrange(3, 12))).title() for _ in range(300)]
+    out, level = [], 40.0
+    for i in range(rows):
+        level += rng.gauss(0, 0.3)
+        name = names[int(rng.paretovariate(1.1)) % 300]
+        match kind:
+            case "table": out.append(f"{i},{name},{level:.2f},{rng.choice(['yes', 'no'])},{rng.randrange(10**6)},{names[i // 40 % 300]}\n")
+            case "log": out.append(f"2024-03-{1 + i // 9000:02d} {i // 3600 % 24:02d}:{i // 60 % 60:02d}:{i % 60:02d},{rng.randrange(1000):03d} INFO [{name}-{i % 7}] took {rng.randrange(90)} ms for 10.0.{i % 4}.{rng.randrange(256)}\n")
+            case "json": out.append(f'{{"id": {i}, "name": "{name}", "at": [{level:.6f}, {-level / 3:.6f}], "tags": ["{names[i % 11]}"], "ok": {rng.choice(["true", "false"])}}},\r\n')
+            case "floats": out.append(f"{i % 500}\t{struct.unpack('<f', struct.pack('<f', level / 7))[0]!r}\t{struct.unpack('<f', struct.pack('<f', rng.random()))[0]!r}\n")
+            case "sums":                                          # with signs, zeros in front, decimals, and more digits than 64 bits hold
+                a, b = rng.randrange(-500, 9000), rng.randrange(10**5)
+                out.append(f"{i + 98:06d} {name} {a} {b} {a - b} {a / 100:.2f} {(a + b) / 100:.2f} x{a + b + 1:09d} {10**19 + i * 7} {'9' * (i % 60)}{i} -{i}\n")
+            case "digits": out.append(f"{rng.randrange(10 ** rng.randrange(1, 99))}.{rng.randrange(10 ** 45)}{'.' * (i % 4)}{'-' * (i % 50)}\n")
+    return "".join(out).encode()
+
+
+for kind in ("table", "log", "json", "floats", "digits", "sums"):
+    CASES[f"values, {kind}"] = values(5000, kind)                # above 64 KB, where windows decide
+    CASES[f"values, {kind}, short"] = values(300, kind)          # below, where both ways are tried
+    CASES[f"values, {kind}, cut"] = values(4000, kind)[7:-9]
+CASES["values, other letters"] = values(4000, "table").replace(b"e", "é".encode()).replace(b"o", b"\xff")
+CASES["values, one line"] = values(4000, "table").replace(b"\n", b";")
+
+
+def tables(count: int, widths: tuple[int, ...], seed: int = 71) -> bytes:
+    """Tables one after another, each with records of another length, as programs hold them."""
+    rng, out = random.Random(seed), []
+    for t in range(count):
+        w = widths[t % len(widths)]
+        kinds, base = [rng.randrange(5) for _ in range(w)], rng.randbytes(w)
+        for i in range(rng.randrange(120, 500)):
+            r = bytearray(base)
+            r[0:4] = struct.pack("<I", 0x401000 + i * 16 + t * 65536)
+            for k in range(4, w):
+                if kinds[k] == 0: r[k] = rng.choice(base[:3])
+                elif kinds[k] == 1 and not i % 9: base = base[:k] + rng.randbytes(1) + base[k + 1:]
+                elif kinds[k] == 2: r[k] = r[k - 1] ^ i & 3
+            out.append(bytes(r))
+    return b"".join(out)
+
+
+def pairs(n: int, seed: int = 73) -> bytes:
+    """Code in which each instruction has 2 or 4 bytes: a few forms, with registers and short distances in them."""
+    rng = random.Random(seed)
+    forms = [rng.randrange(1 << 16) & 0xF800 for _ in range(24)]
+    out, last = [], 0
+    for _ in range(n // 2):
+        f = forms[int(rng.paretovariate(1.2)) % 24]
+        last = rng.choice((last, rng.randrange(8)))
+        out.append(f | last << 3 | rng.randrange(8) | (rng.randrange(4) << 6 if f & 0x800 else 0))
+        if not f >> 12: out.append(0xF000 | rng.randrange(256))
+    return struct.pack(f">{len(out)}H", *out)
+
+
+def packed_samples(n: int, seed: int = 74) -> bytes:
+    """Two channels of 12 bits, three bytes for each pair of samples. Nearly every byte is one that a text could have."""
+    rng = random.Random(seed)
+    out, now, speed = bytearray(), [850.0, 862.0], [0.0, 0.0]
+    for _ in range(n):
+        for k in (0, 1):
+            speed[k] = 0.9 * speed[k] + rng.gauss(0, 1.5) - 0.02 * (now[k] - 856)
+            now[k] = min(max(now[k] + speed[k], 801), 890)
+        a, b = (round(v) for v in now)
+        out += bytes((a & 255, a >> 8 | b >> 8 << 4, b & 255))
+    return bytes(out)
+
+
+CASES["samples of 12 bits"], CASES["samples of 12 bits, short"] = packed_samples(100000), packed_samples(9000)
+for _k in (3, 20, 48):               # short text, for which only some of the ways are tried
+    CASES[f"prose, {_k} KB"], CASES[f"wrapped, {_k} KB"] = prose(_k << 10), wrapped(_k << 10, [72])
+    CASES[f"csv, {_k} KB"], CASES[f"code, {_k} KB"] = csv_numbers(40 * _k)[: _k << 10], (CASES["source code"] * 9)[: _k << 10]
+CASES["zeros, then code"] = bytes(70_000) + machine(200_000)    # what a window sees at the start says nothing of the rest
+CASES["columns that add up"], CASES["columns that add up, short"], CASES["columns of series"] = trips(5000), trips(400), nations(120, 60)
+for form in ("<i2", ">i2", ">i4", "<f4", "<f8"):
+    CASES[f"rounded twice, {form}"] = rounded_twice(form)
+CASES["rounded twice, short"] = rounded_twice("<i2", 6)
+# A few of these are below zero: as numbers without a sign they are nearly 2^64 away from the rest.
+CASES["rounded twice, some missing"] = np.where(np.arange(20000) % 997 == 5, -9999, np.round(np.sin(np.arange(20000) / 300) * 40) * 97 + 9000).astype("<i8").tobytes()
+CASES["columns of 0 and 1"], CASES["rows of one length"] = flags(4000, 60), even_rows(10000)
+CASES["columns with a key"], CASES["columns with a key, short"], CASES["columns with a key, json"] = orders(5000), orders(600), orders(4000, True)
+CASES["tables"], CASES["tables, short"] = tables(40, (24, 12, 40, 72, 9)), tables(3, (24, 16))
+CASES["tables, wide"], CASES["tables, cut"] = tables(12, (256, 2, 255, 300)), tables(30, (24, 48))[5:-3]
+CASES["pairs"], CASES["pairs, short"], CASES["pairs, odd start"] = pairs(200000), pairs(9000), b"?" + pairs(120000)
+CASES["pairs and tables"] = pairs(90000) + tables(20, (24, 12)) + machine(90000)
 CASES["scans"] = scans(256, 256, 2)
 CASES["table, then code"] = b"".join(b"0x%04X\t0x%04X\t#CJK UNIFIED IDEOGRAPH\n" % (i, i * 7 % 65536) for i in range(3000)) + CASES["source code"] * 2
 CASES["page"] = page(1500, 200)
@@ -513,6 +681,47 @@ CASES["four letters, twice"] = letters(60_000, b"ACGT") * 2
 CASES["five letters"] = letters(100_000, b"ACGTN")
 for size in (1, 2, 5, 7, 8, 9, 31):
     CASES[f"code, {size} bytes"] = machine(size)
+
+
+def photo(w: int, h: int, channels: int, top: int = 255, few: int = 0, seed: int = 5) -> np.ndarray:
+    """Something like a photograph: smooth light, edges and grain, in channels that go together, up to the value `top`."""
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:h, 0:w] / max(w, h)
+    light = sum(a * np.sin(f * x + g * y + p) for a, f, g, p in rng.uniform([.03, 2, 2, 0], [.12, 30, 30, 6], (6, 4))) + .5
+    for cx, cy, r, d in rng.uniform([0, 0, .05, -.3], [1, 1, .3, .3], (8, 4)):
+        light += d * ((x - cx) ** 2 + (y - cy) ** 2 < r * r)
+    out = np.stack([light * rng.uniform(.7, 1.1) + rng.normal(0, .006, (h, w)) for _ in range(channels)], -1)
+    out = np.clip(out * top, 0, top).round()
+    return np.round(out / few) * few if few else out
+
+
+CASES["photo"] = photo(300, 220, 3).astype("u1").tobytes()
+CASES["photo, gray"] = photo(400, 300, 1).astype("u1").tobytes()
+CASES["photo, gray, few values"] = photo(400, 300, 1, few=17).astype("u1").tobytes()
+CASES["photo, from its second color"] = photo(300, 220, 3).astype("u1").tobytes()[1:]
+CASES["photo, 4 channels"] = photo(200, 200, 4).astype("u1").tobytes()
+CASES["photo, 16 bits"] = photo(300, 200, 1, 65535).astype("<u2").tobytes()
+CASES["photo, 3 x 16 bits"] = photo(200, 150, 3, 65535).astype("<u2").tobytes()
+CASES["photo, 12 bits"] = photo(300, 200, 1, 4095).astype("<u2").tobytes()
+CASES["photo, narrow"] = photo(17, 6000, 1).astype("u1").tobytes()
+CASES["photo, one row"] = photo(60000, 1, 1).astype("u1").tobytes()
+
+
+def changing_rows(n: int) -> bytes:
+    """Numbers in rows, of a length that changes on the way, each somewhat above the one in the row before."""
+    rng, out = random.Random(21), bytearray()
+    while len(out) < n:
+        kinds = [rng.choice([1, 2, 4]) for _ in range(rng.randint(2, 7))]
+        row = [rng.randrange(1 << 8 * k) for k in kinds]
+        for _ in range(rng.randint(20, 900)):
+            row = [(v + rng.choice([0, 0, 1, 1, 3, rng.randrange(40)])) % (1 << 8 * k) for v, k in zip(row, kinds)]
+            out += b"".join(v.to_bytes(k, "little") for v, k in zip(row, kinds))
+    return bytes(out[:n])
+
+
+CASES["changing rows"] = changing_rows(150_000)
+CASES["changing rows, long"] = changing_rows(2_300_000)                        # from 2 MB on, by several threads
+CASES["log, long"] = b"".join(b"%d host%d GET /item/%d?s=%d %d\n" % (1_600_000_000 + i * 7 % 900_001, i * i % 13, i * 37 % 4099, i % 6, 200 + i % 3) for i in range(56_000))
 CASES["hidden colors"] = hidden_colors(768, 512)
 CASES["hidden spectra"] = hidden_spectra(60)
 CASES["computed columns"] = computed_columns(12_000)
@@ -529,6 +738,17 @@ CASES["deflated, damaged"] = archive([6])[:9000] + b"?" + archive([6])[9001:]
 CASES["lzw pictures"] = pictures()
 
 MOST = {
+    "tables": 0.148, "tables, short": 0.15, "tables, wide": 0.13, "pairs and tables": 0.37,      # 0.169, 0.176, 0.173 and 0.475 with contexts for text
+    "columns that add up": 0.12, "columns that add up, short": 0.17, "columns of series": 0.085,      # 0.126, 0.191 and 0.091 without forecast.h
+    "rounded twice, <i2": 0.305, "rounded twice, >i2": 0.305, "rounded twice, >i4": 0.152, "rounded twice, <f4": 0.152, "rounded twice, <f8": 0.077,
+    "rounded twice, short": 0.35,      # 0.500, 0.341, 0.248, 0.182, 0.104 and 0.530 without rank.h
+    "columns of 0 and 1": 0.0247, "rows of one length": 0.145,      # 0.0257, taken for a picture, and 0.205, taken for wrapped text
+    "columns with a key": 0.115, "columns with a key, short": 0.248, "columns with a key, json": 0.066,      # 0.130, 0.260 and 0.074 without relate.h
+    "samples of 12 bits": 0.26,      # 0.332 while it was taken for text
+    "prose, 3 KB": 0.38, "prose, 20 KB": 0.315, "wrapped, 20 KB": 0.325, "csv, 3 KB": 0.14, "csv, 20 KB": 0.104, "code, 20 KB": 0.26, "code, 48 KB": 0.23,
+    "zeros, then code": 0.31,
+    "values, sums": 0.096, "values, sums, short": 0.122,      # 0.110 and 0.131 without arith.h
+    "values, table": 0.118, "values, log": 0.06, "values, json": 0.06, "values, floats": 0.17, "values, floats, short": 0.18,
     "chained records": 0.39, "chained records, low byte first": 0.39,
     "hidden units": 0.32, "hidden unit, one column": 0.055, "spaced lines": 0.161, "page": 0.024, "survey": 0.085,
     "relative fields": 0.55, "relative fields, high byte first": 0.55,
@@ -722,6 +942,90 @@ def test_other_build(binary, plain_binary, tmp_path, name):
         assert back.read_bytes() == data
 
 
+@pytest.mark.parametrize("name", list(CASES))
+def test_parts(binary, parted_binary, tmp_path, name):
+    """How many parts there are is up to the encoder, and how many threads to each machine."""
+    data = CASES[name]
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    for pack, unpack in ((16, 1), (3, 16)):
+        subprocess.run([str(parted_binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120, env=dict(os.environ, OMP_NUM_THREADS=str(pack)))
+        subprocess.run([str(parted_binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120, env=dict(os.environ, OMP_NUM_THREADS=str(unpack)))
+        assert back.read_bytes() == data
+
+
+def test_long_program(binary, plain_binary, tmp_path):
+    """Over 2 MB the byte model has larger tables, and is coded in parts. Programs are what it is for: here, the two builds themselves."""
+    data = binary.read_bytes() + plain_binary.read_bytes()
+    assert len(data) > 3 << 20
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    for one, other, pack, unpack in ((binary, plain_binary, 1, 16), (plain_binary, binary, 16, 1)):
+        subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120, env=dict(os.environ, OMP_NUM_THREADS=str(pack)))
+        subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120, env=dict(os.environ, OMP_NUM_THREADS=str(unpack)))
+        assert back.read_bytes() == data
+
+
+@pytest.mark.parametrize("start", [b"FST1", b"FST3", b"FST9", b"FS", b""])
+def test_other_versions_are_refused(binary, tmp_path, start):
+    """An older version's stream isn't damaged, and the message says so."""
+    packed, back = tmp_path / "packed", tmp_path / "back"
+    packed.write_bytes(start + bytes(range(60)) * (len(start) == 4))
+    r = subprocess.run([str(binary), "d", str(packed), str(back)], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 1 and not back.exists()
+    assert ("older version" in r.stderr) == (start in (b"FST1", b"FST3"))
+
+
+def test_numbers_in_text_with_any_row_end(tmp_path):
+    """The table of numbers in a text has a row for each byte of one kind. The search once chose the digit 7, which numbers hold too, so the
+    decoder counted other rows than the encoder. The search seldom does that, so here the coder is called with every byte."""
+    (tmp_path / "try.c").write_text("""
+#define main engine
+#include "fast.c"
+#undef main
+int main(int argc, char **argv) {
+    bwtcm_tables(); reccm_tables(); grid_tables(); df_init();
+    int64_t n;
+    uint8_t *const in = slurp(argv[1], &n), *const back = malloc(n + 32);
+    int wrong = 0;
+    for (int k = 0; k < 512; k++) {
+        const int R = k >> 1;
+        g_threads = k & 1 ? 4 : 1;                    // the numbers are coded in segments, as many as there are threads
+        Buf b = {0};
+        text_encode(in, n, R, &b);
+        jmp_buf fault;
+        volatile int bad = 1;
+        memset(back, 0, n);
+        if (!setjmp(fault)) { g_fault = &fault; Rd r = {b.p, b.n, 0}; text_decode(&r, back, n); bad = memcmp(in, back, n) != 0; }
+        g_fault = NULL;
+        if (bad) printf("%d ", R), wrong++;
+        free(b.p);
+    }
+    return wrong > 0;
+}
+""")
+    exe = build(tmp_path / "try", "-march=native", f"-I{FAST}", source=tmp_path / "try.c")
+    rng = random.Random(3)
+    lines = [f"{rng.randint(-999, 999)};{rng.random() * 90:.2f} x{rng.randint(0, 99):03d}-{rng.randint(10**15, 10**16)}.7" for _ in range(300)]
+    for name, data in {"rows": "\n".join(lines).encode(), "csv": csv_numbers(300), "text": text(3000), "digits": b"7" * 50 + b"-.7-7.7" * 60}.items():
+        (tmp_path / "in").write_bytes(data)
+        for junk in ("0", "85"):
+            env = dict(os.environ, MALLOC_PERTURB_=junk, GLIBC_TUNABLES=f"glibc.malloc.perturb={junk}")
+            r = subprocess.run([str(exe), str(tmp_path / "in")], capture_output=True, text=True, timeout=60, env=env)
+            assert r.returncode == 0, (name, junk, "not restored with these bytes at the end of rows: " + r.stdout, r.stderr[-300:])
+
+
+def test_parts_are_cheap(binary, tmp_path):
+    """Each part starts from what the first one learned, so many threads take little more than one."""
+    for name, most in {"changing rows, long": 1.04, "log, long": 1.04, "photo, gray": 1.05, "photo": 1.05}.items():
+        size = []
+        for threads in (1, 16):
+            (tmp_path / "in").write_bytes(CASES[name])
+            subprocess.run([str(binary), "c", str(tmp_path / "in"), str(tmp_path / "packed")], check=True, capture_output=True, timeout=60, env=dict(os.environ, OMP_NUM_THREADS=str(threads)))
+            size.append((tmp_path / "packed").stat().st_size)
+        assert size[1] < most * size[0], (name, size)
+
+
 def packed_runs(seed: int) -> bytes:
     """Streams of long runs, some between other bytes, with other settings each time."""
     rng = random.Random(seed)
@@ -799,3 +1103,51 @@ def test_variations(binary, plain_binary):
     """Pieces of all the cases above, cut and damaged, on both builds. `python fast/forge.py` runs far more of them."""
     assert forge.run(str(binary), 100, 102, limit=30, kind="varied") == []
     assert forge.run(str(binary), 60, 103, limit=30, other=str(plain_binary), kind="chained") == []
+
+
+@pytest.mark.parametrize("width", [200, 290, 600])
+def test_records_with_many_columns(binary, tmp_path, width):
+    """A column beyond the 256th that decides a later one: its number was cut to 8 bits, and what had been packed could not be unpacked."""
+    g, n = np.random.default_rng(3), 1500
+    x = (g.integers(0, 256, width) + np.round(g.normal(0, 1.5, (n, width)))).astype(int)
+    x = (np.where(g.random((n, width)) < 0.3, g.integers(0, 256, (n, width)), x) & 255).astype(np.uint8)
+    a = g.integers(0, 40, n)
+    f, out = (a * 37 + 11) % 251, []
+    for i in range(n):
+        b = x[i].tobytes()
+        body = b[:-6] + bytes([a[i], a[i] * 7 & 255]) + b[-6:] + bytes([f[i], f[i] * 3 & 255]) + b[:5]
+        out.append(b"\x51" + len(body).to_bytes(2, "big") + body)
+    (tmp_path / "in").write_bytes(b"".join(out))
+    assert forge.fault(str(binary), tmp_path / "in", 30) == ""
+
+
+def test_damaged_streams_are_refused(binary, tmp_path):
+    """What is damaged must end in an error, soon, on every path: no crash, no endless loop, and no output that differs."""
+    rng = random.Random(9)
+    env = dict(os.environ, OMP_NUM_THREADS="2")
+
+    def one(job):
+        k, name = job
+        src, packed = tmp_path / f"in{k}", tmp_path / f"packed{k}"
+        src.write_bytes(CASES[name])
+        subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=60, env=env)
+        whole, faults = packed.read_bytes(), []
+        for t, (where, value, way) in enumerate(plan[name]):
+            d = bytearray(whole)
+            at = min(len(d) - 1, 9 + int(where ** 4 * len(d)))                     # more often near the start, where the settings are
+            if way < 6:
+                d[at] = value
+            elif way < 8:
+                del d[at:]
+            else:
+                d[at:at] = bytes([value]) * 3
+            bad, back = tmp_path / f"bad{k}-{t}", tmp_path / f"back{k}-{t}"
+            bad.write_bytes(d)
+            r = subprocess.run([str(binary), "d", str(bad), str(back)], capture_output=True, timeout=30, env=env)
+            if r.returncode < 0 or (r.returncode == 0 and back.read_bytes() != CASES[name]):
+                faults.append((name, t, r.returncode))
+        return faults
+
+    plan = {name: [(rng.random(), rng.randrange(256), rng.randrange(10)) for _ in range(6)] for name in CASES}
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(pool.map(one, enumerate(CASES)), []) == []

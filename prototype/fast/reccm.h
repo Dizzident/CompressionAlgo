@@ -82,7 +82,7 @@ static __attribute__((always_inline)) inline void reccm_run_way(Coder *coder, ui
     int64_t rec = 0;
     for (int64_t i = 0; i < n; i++) {
         int byte = c->dec ? 0 : buf[i], c0 = 1;
-        if (!(i & 255)) rate = cooled(RC_L0, RC_L1, RC_LC, i);
+        if (!(i & 255)) { rate = cooled(RC_L0, RC_L1, RC_LC, i); if (coder_over(c)) break; }
         int cs = col < RC_COLS ? col : RC_COLS - 1;
         // when encoding, the bytes to come are known: their counters are sent for early
         const int known = !c->dec && i >= AHEAD - 1;

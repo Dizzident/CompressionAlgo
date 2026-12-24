@@ -2,10 +2,46 @@
 // The coder is carry-less like the one proved in engine/coder, but it isn't that one: its bounds have 64 bits
 // and not 32, so the proof doesn't cover it.
 #pragma once
+#include <setjmp.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
+// ---------------------------------------------------------------- damaged data
+// A decoder that reads what no encoder writes leaves by a jump to decompress(), which then gives nothing back. That is
+// never done within a parallel region: a job there only stops, or keeps to its bounds, and whoever started it looks.
+static __thread jmp_buf *g_fault;
+static __thread int g_nested;     // decoders within decoders
+_Noreturn static __attribute__((cold, noinline)) void bad_stream(void) {
+    if (g_fault) longjmp(*g_fault, 1);
+    abort();
+}
+static inline void must(int ok) { if (__builtin_expect(!ok, 0)) bad_stream(); }
+static inline void deeper(void) { must(++g_nested <= 16); }         // no encoder nests more than a few
+static inline void *got(void *p) { must(p != NULL); return p; }   // for sizes that the stream names
+
+// Sums that damaged or odd data may take out of range: they wrap, the same way everywhere.
+static inline int64_t add64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t sub64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+
+// The tables of a model, all in one block, each at a multiple of 64 bytes and all 0. Large pages of 2 MB can then cover it: where each
+// table has a block of its own, few do, and the processor has to look up where a page is many times for each byte.
+static void *tables_new(int count, const size_t *size, void **part) {
+    size_t all = 0;
+    for (int i = 0; i < count; i++) all += (size[i] + 63) / 64 * 64;
+    const size_t page = all < (size_t)1 << 20 ? 64 : (size_t)1 << 21;
+    char *const p = aligned_alloc(page, (all + page - 1) / page * page);
+    if (!p) { fprintf(stderr, "out of memory\n"); exit(1); }
+#ifdef MADV_HUGEPAGE
+    if (page > 64) madvise(p, (all + page - 1) / page * page, MADV_HUGEPAGE);
+#endif
+    memset(p, 0, all);
+    all = 0;
+    for (int i = 0; i < count; i++) { part[i] = p + all; all += (size[i] + 63) / 64 * 64; }
+    return p;
+}
 static inline int ilog2u(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
 
 typedef struct {
@@ -15,6 +51,10 @@ typedef struct {
     int64_t o, ip, inlen;
     int dec;
 } Coder;
+
+// Has the decoder read further than any encoder's output has it read? One reads 8 bytes at first and then as many as the
+// encoder had written, which ends with 1 to 8 more. Asked now and then, so that what is damaged doesn't go on for long.
+static inline int coder_over(const Coder *c) { return c->ip > c->inlen + 8; }
 
 static inline void coder_init_enc(Coder *c, uint8_t *out) {
     *c = (Coder){0, ~0ull, 0, out, NULL, 0, 0, 0, 0};
@@ -49,8 +89,12 @@ static inline int64_t coder_finish(Coder *c) {
 // The bounds have 64 bits, so 32 are settled at a time, which is rare enough for a branch.
 static inline int code(Coder *c, int bit, int p) {
     const uint64_t x1 = c->x1, x2 = c->x2, xmid = x1 + ((x2 - x1) >> 12) * (uint32_t)p;
-    if (c->dec) bit = c->x <= xmid;
-    uint64_t lo = bit ? x1 : xmid + 1, hi = bit ? xmid : x2;   // no branch: it would often be mispredicted
+    uint64_t lo, hi;
+    if (c->dec) {
+        // Two ways, which the empty asm keeps apart. Most bits are likely ones, and then what follows starts before this one is known. Without
+        // the jump all of it would wait: unpacking took 10% longer, and up to 60% for chained records and pictures.
+        if (c->x <= xmid) { __asm__ volatile(""); bit = 1; lo = x1; hi = xmid; } else { __asm__ volatile(""); bit = 0; lo = xmid + 1; hi = x2; }
+    } else { lo = bit ? x1 : xmid + 1; hi = bit ? xmid : x2; }        // here the bit is known, so no jump, which could be mispredicted
     while (__builtin_expect((lo ^ hi) >> 32 == 0, 0)) {
         if (c->dec) c->x = c->x << 32 | coder_read(c);
         else {

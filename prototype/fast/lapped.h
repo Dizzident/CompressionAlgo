@@ -669,7 +669,7 @@ static void lap_analyze(const int16_t *in, int64_t n, const LapBlk *blk, int cnt
 static void lap_synth(const LapBlk *blk, int cnt, const int16_t *q, const int16_t *lev, double *y, int64_t n) {
     static __thread vd u[LP_LONG];
     int held[2][LPD], nh[2] = {0, 0};
-    int64_t *at = malloc(sizeof(int64_t) * (cnt + 1));
+    int64_t *at = got(malloc(sizeof(int64_t) * (cnt + 1)));
     at[0] = 0;
     for (int i = 0; i < cnt; i++) at[i + 1] = at[i] + lp_m(blk[i].t);
     for (int i = 0; i <= cnt; i++) for (int t = 0; t < 2; t++) {
@@ -782,7 +782,7 @@ static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Cod
         int guess = m->py[t][X[j]] + shift * 3 / 4;
         guess = guess < 0 ? 0 : guess > 127 ? 127 : guess;
         if (y[j] == -2 && !c->dec) y[j] = (int16_t)guess;
-        y[j] = (int16_t)(guess + unzigzag(res_code(&m->post, c, t * 32 + j, zigzag(y[j] - guess))));
+        y[j] = (int16_t)((guess + unzigzag(res_code(&m->post, c, t * 32 + j, zigzag(y[j] - guess)))) & 127);   // it is below 128, unless damaged
         shift = y[j] - m->py[t][X[j]];
     }
     lap_levels(y, t, lev);
@@ -791,7 +791,8 @@ static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Cod
     int end = M;
     if (!c->dec) while (end > 0 && q[end - 1] == 0) end--;
     end = (end + 7) >> 3;
-    end = m->pend[t] + (int)unzigzag(res_code(&m->end, c, t, zigzag(end - m->pend[t])));
+    const int64_t ends = m->pend[t] + unzigzag(res_code(&m->end, c, t, zigzag(end - m->pend[t])));
+    end = ends < 0 ? 0 : ends > M >> 3 ? M >> 3 : (int)ends;
     m->pend[t] = end;
     end *= 8;
     int32_t now[LP_LONG + 2] = {0};                // sizes in this block, from now[1]
@@ -816,7 +817,7 @@ static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Cod
         int32_t near = (2 * a1 + a2) / 3, prev = (p1[k - 1] + 2 * p1[k] + p1[k + 1]) >> 2, old = (p2[k - 1] + 2 * p2[k] + p2[k + 1]) >> 2;
         // each in sixteenths of this step
 #define LQ(v) ((int)(((uint64_t)(uint32_t)(v) * inv) >> 20))
-        int xn = LQ(near), xp = LQ(prev), xo = LQ(old), xw = LQ(wide), xa = (3 * xn + 3 * xw + 4 * xp + 2 * xo) / 12;
+        int xn = LQ(near), xp = LQ(prev), xo = LQ(old), xw = LQ(wide), xa = (int)(((int64_t)3 * xn + (int64_t)3 * xw + (int64_t)4 * xp + (int64_t)2 * xo) / 12);
 #undef LQ
         xn = xn > 1023 ? 1023 : xn; xp = xp > 1023 ? 1023 : xp; xo = xo > 1023 ? 1023 : xo; xw = xw > 1023 ? 1023 : xw; xa = xa > 1023 ? 1023 : xa;
         int xl = (lq[k] + 2 * lq[k + 1] + lq[k + 2]) >> 2;
@@ -839,7 +840,8 @@ static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Cod
             int neg = code(c, q[k] < 0, 2048);
             q[k] = (int16_t)(neg ? -(int)v : (int)v);
         } else q[k] = 0;
-        now[k + 1] = (int32_t)v * m->si[t][l];
+        const uint64_t large = (uint64_t)v * (uint32_t)m->si[t][l];
+        now[k + 1] = (int32_t)(large > 1 << 26 ? 1 << 26 : large);   // no 16-bit samples have more
         uint32_t vq = v > 255 ? 255 : v;
         if (k) lq[k] = (uint16_t)last;
         last = lq[k + 1] + (((int)(vq * 16) - lq[k + 1]) >> LQR);
@@ -867,7 +869,8 @@ static void lap_rest(LapModel *m, Coder *c, const double *y, int16_t *x, int64_t
         int d = c->dec ? 0 : x[i] - v;
         if (code_p(c, d != 0, &m->zero[g * 8 + f], 6)) {
             int up = code_p(c, (d > 0) == (off > 0), &m->sgn[g > 3 ? 3 : g], 5) == (off > 0);
-            int big = (int)res_code(&m->err, c, ilog2u((uint64_t)recent >> 3) + 1, (uint64_t)(abs(d) - 1)) + 1;
+            const uint64_t less = res_code(&m->err, c, ilog2u((uint64_t)recent >> 3) + 1, (uint64_t)(abs(d) - 1));
+            int big = less > 65535 ? 65536 : (int)less + 1;
             d = up ? big : -big;
         }
         recent += (abs(d) * 16 * 4 - recent + (abs(d) * 64 > recent ? 15 : 0)) >> 4;

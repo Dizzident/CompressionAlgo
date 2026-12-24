@@ -1,0 +1,150 @@
+//! Data that a generator of random numbers made, but for a few places: how it was started, and where it differs.
+
+use crate::models::Candidate;
+use crate::size_bytes;
+use unpack::generators;
+
+const PROBE: usize = 2048;                   // bytes in which a recurrence of bits is searched
+const STATE: usize = 624;                    // words of the Mersenne Twister's state
+
+fn word(data: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([data[4 * i], data[4 * i + 1], data[4 * i + 2], data[4 * i + 3]])
+}
+
+/// `data` from `at` on, where it differs from what the generator made, bit by bit.
+fn differs(data: &[u8], made: &[u8], at: usize, to: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(to - at);
+    for i in at..to {
+        out.push(data[i] ^ made[i]);
+    }
+    out
+}
+
+/// The shortest recurrence that gives the first bits, by Berlekamp and Massey: its distances and its length. None if it is no shorter
+/// than for any bits.
+fn recurrence(data: &[u8]) -> Option<(Vec<usize>, usize)> {
+    let bytes = if data.len() < PROBE { data.len() } else { PROBE };
+    let many = 8 * bytes;
+    if many < 256 {
+        return None;
+    }
+    let words = many / 64 + 2;
+    let mut c = vec![0u64; words];           // bit j: the bit j before counts
+    let mut b = vec![0u64; words];
+    let mut recent = vec![0u64; words];      // the bits so far, the last one lowest
+    c[0] = 1;
+    b[0] = 1;
+    let mut length = 0;
+    let mut since = 1;
+    for i in 0..many {
+        let mut carry = (data[i / 8] >> (i % 8) & 1) as u64;
+        let mut odd: u64 = 0;
+        for j in 0..words {
+            let next = recent[j] >> 63;
+            recent[j] = recent[j] << 1 | carry;
+            carry = next;
+            odd ^= recent[j] & c[j];
+        }
+        if odd.count_ones() % 2 == 0 {
+            since += 1;
+            continue;
+        }
+        let before = c.clone();
+        let far = since / 64;
+        let near = (since % 64) as u32;
+        for j in far..words {
+            let mut v = b[j - far] << near;
+            if near > 0 && j > far {
+                v |= b[j - far - 1] >> (64 - near);
+            }
+            c[j] ^= v;
+        }
+        if 2 * length <= i {
+            length = i + 1 - length;
+            b = before;
+            since = 1;
+        } else {
+            since += 1;
+        }
+    }
+    if length > many / 8 {
+        return None;
+    }
+    let mut taps = Vec::new();
+    for j in 1..length + 1 {
+        if c[j / 64] >> (j % 64) & 1 == 1 {
+            taps.push(j);
+        }
+    }
+    Some((taps, length))
+}
+
+pub fn bits(data: &[u8]) -> Option<Candidate> {
+    let (taps, length) = recurrence(data)?;
+    let mut header = Vec::new();
+    size_bytes(length, &mut header);
+    size_bytes(taps.len(), &mut header);
+    for &t in &taps {
+        size_bytes(t, &mut header);
+    }
+    let mut seed = data[..(length + 7) / 8].to_vec();
+    if length % 8 > 0 {
+        let last = seed.len() - 1;
+        seed[last] = seed[last] & ((1u32 << (length % 8)) - 1) as u8;
+    }
+    let nothing = vec![0u8; data.len()];
+    let start = vec![seed.clone(), nothing];
+    let made = generators::bits(&header, &start, data.len())?;
+    let left = differs(data, &made, 0, data.len());
+    Some(Candidate { id: 12, header, streams: vec![seed, left], coded: None })
+}
+
+/// What a generator of words makes after `start` of them, against the data. None if most of it differs.
+fn compared(data: &[u8], id: u8, header: Vec<u8>, start: usize) -> Option<Candidate> {
+    let whole = data.len() / 4 * 4;
+    let first = data[..4 * start].to_vec();
+    let end = data[whole..].to_vec();
+    let parts = vec![first.clone(), vec![0u8; whole - 4 * start], end.clone()];
+    let made = if id == 13 { generators::twister(&parts, data.len())? } else { generators::congruence(&header, &parts, data.len())? };
+    let mut same = 0;
+    for i in start..start + 60 {
+        if word(data, i) == word(&made, i) {
+            same += 1;
+        }
+    }
+    if same < 32 {
+        return None;
+    }
+    let left = differs(data, &made, 4 * start, whole);
+    Some(Candidate { id, header, streams: vec![first, left, end], coded: None })
+}
+
+pub fn twister(data: &[u8]) -> Option<Candidate> {
+    if data.len() < 8 * STATE {
+        return None;
+    }
+    compared(data, 13, Vec::new(), STATE)
+}
+
+/// x' = a x + c, from three words.
+pub fn congruence(data: &[u8]) -> Option<Candidate> {
+    if data.len() < 4 * 64 {
+        return None;
+    }
+    let one = word(data, 1).wrapping_sub(word(data, 0));
+    let two = word(data, 2).wrapping_sub(word(data, 1));
+    if one % 2 == 0 {
+        return None;
+    }
+    // the inverse of an odd number: each step doubles the bits that are right, of which there are 3 at first
+    let mut inverse = one;
+    for _ in 0..4 {
+        inverse = inverse.wrapping_mul(2u32.wrapping_sub(one.wrapping_mul(inverse)));
+    }
+    let a = two.wrapping_mul(inverse);
+    let c = word(data, 1).wrapping_sub(a.wrapping_mul(word(data, 0)));
+    let mut header = Vec::new();
+    size_bytes(a as usize, &mut header);
+    size_bytes(c as usize, &mut header);
+    compared(data, 14, header, 1)
+}

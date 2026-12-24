@@ -5,6 +5,9 @@ A compressed blob is:
     uvarint stream count, and for each stream: byte back end, uvarint raw length,
     uvarint payload length, payload.
 Every byte of it counts in the sizes we report.
+
+What `compress` returns also has 128 added to its first byte, and at its end the data's CRC-32, highest
+byte first. `decompress` refuses data that doesn't match it, and still reads blobs without one.
 """
 
 import zlib
@@ -19,6 +22,7 @@ BACKEND_NAMES = {STORE: "store", DEFLATE: "deflate", CM: "cm"}
 ALL_BACKENDS = (STORE, DEFLATE, CM)
 IDENTITY = 1  # the identity model's id
 STORED = 0    # a first byte that no model has: the rest of the blob is the data, stored as it is
+CHECKED = 128 # added to the first byte if a checksum of the data ends the blob
 ZIP_BACKENDS = (STORE, DEFLATE)
 
 
@@ -122,10 +126,19 @@ def compress(data: bytes, backends=ALL_BACKENDS, models: list[Model] = MODELS) -
             blob = cand.blob(len(data), backends)
             if best is None or len(blob) < len(best):
                 best = blob
-    return best
+    return sealed(best, data)
+
+
+def sealed(blob: bytes, data: bytes) -> bytes:
+    return bytes([blob[0] | CHECKED]) + blob[1:] + zlib.crc32(data).to_bytes(4, "big")
 
 
 def decompress(blob: bytes) -> bytes:
+    if blob[0] & CHECKED:
+        out = decompress(bytes([blob[0] & ~CHECKED]) + blob[1:-4])
+        if zlib.crc32(out).to_bytes(4, "big") != blob[-4:]:
+            raise ValueError("the data doesn't match its checksum")
+        return out
     if blob[0] == STORED:
         return blob[1:]
     r = Reader(blob, 1)

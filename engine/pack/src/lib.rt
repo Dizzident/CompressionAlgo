@@ -1,0 +1,245 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Packs data as the Python engine does (`compress` in `prototype/engine/codec.py`): it reads the data in many ways, estimates what
+//! each would come to, codes the best few in full, and keeps the smallest.
+//!
+//! What was packed is restored and compared before it is handed over. If it ever differed, the data would be stored as it is,
+//! and the caller told.
+
+mod analysis;
+mod curves;
+mod models;
+mod numbers;
+mod pictures;
+mod random;
+mod squares;
+
+use models::{Candidate, Way};
+use numbers::Shape;
+use unpack::mixing;
+
+/// How many of the candidates are coded in full.
+const FULL: usize = 3;
+/// How many of the models for numbers get an estimate.
+const LIKELY: usize = 12;
+/// About how many bytes of a candidate the estimate codes.
+const SAMPLE: usize = 49152;
+/// And of a picture, for the grid coder.
+const GRID_SAMPLE: usize = 1 << 17;
+
+fn size_bytes(n: usize, out: &mut Vec<u8>) {
+    let mut n = n;
+    while n >= 128 {
+        out.push((n & 127) as u8 | 128);
+        n = n >> 7;
+    }
+    out.push(n as u8);
+}
+
+/// What the streams take if each byte costs what its share in its stream says, in 1/256 bits. A quick look, before an estimate.
+fn shares(c: &Candidate) -> u64 {
+    let mut total: u64 = c.header.len() as u64 * 2048;
+    for s in &c.streams {
+        let mut counts = [0u64; 256];
+        for &b in s {
+            counts[b as usize] += 1;
+        }
+        let all = numbers::log256(s.len() as u64);
+        for n in counts {
+            total += n * (all - numbers::log256(n));
+        }
+    }
+    total
+}
+
+/// About how many bytes the streams will take: four pieces of each are coded, one after the other.
+fn estimate(c: &Candidate) -> usize {
+    let mut total: usize = 0;
+    for s in &c.streams {
+        total += s.len();
+    }
+    if total == 0 {
+        return c.header.len();
+    }
+    let mut taken: Vec<u8> = Vec::with_capacity(SAMPLE + 4096);
+    for s in &c.streams {
+        let share = (s.len() as u64 * SAMPLE as u64 / total as u64) as usize;
+        let want = if share < 64 { 64 } else { share };
+        if want >= s.len() {
+            taken.extend_from_slice(s);
+            continue;
+        }
+        let piece = want / 4;
+        for k in 0..4 {
+            let at = (s.len() - piece) / 8 * (2 * k + 1);
+            taken.extend_from_slice(&s[at..at + piece]);
+        }
+    }
+    let coded = mixing::encode(&taken).len();
+    c.header.len() + (coded as u64 * total as u64 / taken.len() as u64) as usize
+}
+
+/// A candidate as a file, each stream coded or stored; all of them stored if not `coding`.
+fn assembled(c: &Candidate, size: usize, coding: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(c.id);
+    size_bytes(size, &mut out);
+    size_bytes(c.header.len(), &mut out);
+    out.extend_from_slice(&c.header);
+    size_bytes(c.streams.len(), &mut out);
+    for i in 0..c.streams.len() {
+        let s: &[u8] = &c.streams[i];
+        let coded = if coding && c.coded != Some(i) { mixing::encode(s) } else { s.to_vec() };
+        let way = if coded.len() < s.len() { 2 } else { 0 };
+        let payload: &[u8] = if way == 2 { &coded } else { s };
+        out.push(way);
+        size_bytes(s.len(), &mut out);
+        size_bytes(payload.len(), &mut out);
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+/// The data as it is, after a byte that says so.
+fn stored(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() + 1);
+    out.push(0);
+    out.extend_from_slice(data);
+    out
+}
+
+fn restores(packed: &[u8], data: &[u8]) -> bool {
+    match unpack::unpack(packed) {
+        Ok(back) => back.as_slice() == data,
+        Err(_) => false,
+    }
+}
+
+/// The best two pictures for the grid coder, by what some rows from the middle come to; none that has no chance against `least` bytes.
+fn pictures(data: &[u8], periods: &[usize], shapes: &[Shape], least: usize) -> Vec<(Shape, usize, usize)> {
+    let mut found: Vec<(usize, (Shape, usize, usize))> = Vec::new();
+    for (s, row, colors) in models::grids(periods, shapes) {
+        let bytes = s.width * s.channels * row;
+        let rows = (data.len() - s.lead) / bytes;
+        let some = if rows * bytes <= GRID_SAMPLE { rows } else { GRID_SAMPLE / bytes + 1 };
+        let from = s.lead + (rows - some) / 2 * bytes;
+        let level = Shape { width: s.width, channels: s.channels, lead: 0 };
+        let cost = match models::encode(&data[from..from + some * bytes], &Way::Grid(level, row, colors, 16384)) {
+            Some(c) => ((c.streams[1].len() + c.streams[2].len()) as u64 * 65536 / (some * bytes) as u64) as usize,
+            None => continue,
+        };
+        let mut at = found.len();
+        while at > 0 && found[at - 1].0 > cost {
+            at -= 1;
+        }
+        found.insert(at, (cost, (s, row, colors)));
+    }
+    let mut out = Vec::new();
+    for (cost, picture) in found {
+        if out.len() < 2 && cost as u64 * (data.len() as u64 >> 12) / 16 <= least as u64 * 5 / 4 + 4096 {
+            out.push(picture);
+        }
+    }
+    out
+}
+
+pub struct Packed {
+    pub bytes: Vec<u8>,
+    /// A model that didn't restore the data, so that it was stored instead: a fault of ours.
+    pub fault: Option<u8>,
+}
+
+pub fn pack(data: &[u8]) -> Packed {
+    let mut best = stored(data);
+    if data.is_empty() {
+        return Packed { bytes: unpack::sealed(best, data), fault: None };
+    }
+    let periods = analysis::periods(data);
+    let shapes = analysis::shapes(data, &periods);
+    let mut likely: Vec<(u64, usize)> = Vec::new();
+    let mut ways: Vec<Way> = Vec::new();
+    for way in models::ways(data, &periods, &shapes) {
+        if !way.of_numbers() {
+            ways.push(way);
+        } else if let Some(c) = models::encode(data, &way) {
+            likely.push((shares(&c), ways.len()));
+            ways.push(way);
+        }
+    }
+    likely.sort_unstable();
+    let mut out_of_it = vec![false; ways.len()];
+    for i in LIKELY..likely.len() {
+        out_of_it[likely[i].1] = true;
+    }
+    // each candidate with its estimate; the streams of those that fall behind are dropped at once
+    let mut kept: Vec<(usize, Candidate)> = Vec::new();
+    for i in 0..ways.len() {
+        if out_of_it[i] {
+            continue;
+        }
+        let way = ways[i];
+        let c = match models::encode(data, &way) {
+            Some(c) => c,
+            None => continue,
+        };
+        if way == Way::Plain {               // always tried in full: samples say little of it
+            let out = assembled(&c, data.len(), true);
+            if out.len() < best.len() {
+                best = out;
+            }
+            continue;
+        }
+        let cost = estimate(&c);
+        let mut at = kept.len();
+        while at > 0 && kept[at - 1].0 > cost {
+            at -= 1;
+        }
+        if at < FULL {
+            kept.insert(at, (cost, c));
+            kept.truncate(FULL);
+        }
+    }
+    for (_, c) in &kept {
+        let out = assembled(c, data.len(), true);
+        if out.len() < best.len() {
+            best = out;
+        }
+    }
+    for (s, row, colors) in pictures(data, &periods, &shapes, best.len()) {
+        for area in [16384usize, 65536] {
+            if let Some(c) = models::encode(data, &Way::Grid(s, row, colors, area)) {
+                let out = assembled(&c, data.len(), true);
+                if out.len() < best.len() {
+                    best = out;
+                }
+            }
+        }
+    }
+    let id = best[0];
+    let best = unpack::sealed(best, data);
+    if restores(&best, data) {
+        Packed { bytes: best, fault: None }
+    } else {
+        Packed { bytes: unpack::sealed(stored(data), data), fault: Some(id) }
+    }
+}
+
+/// The data packed in each way there is, with streams that are only stored, and whether it was restored. For tests.
+pub fn every(data: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let periods = analysis::periods(data);
+    let shapes = analysis::shapes(data, &periods);
+    let mut ways = models::ways(data, &periods, &shapes);
+    for (s, row, colors) in models::grids(&periods, &shapes) {
+        ways.push(Way::Grid(s, row, colors, 16384));
+    }
+    let mut out = Vec::new();
+    for way in ways {
+        if let Some(c) = models::encode(data, &way) {
+            let packed = unpack::sealed(assembled(&c, data.len(), false), data);
+            let right = restores(&packed, data);
+            out.push((packed, right));
+        }
+    }
+    out
+}

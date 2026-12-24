@@ -114,7 +114,8 @@ static int64_t en_encode(const EnCodes *c, const uint8_t *in, int64_t n, uint8_t
 static void en_decode(const EnCodes *c, const uint8_t *in, int64_t m, uint8_t *out, int64_t n) {
     pthread_once(&en_once, en_init);
     int cap = 0;
-    for (int64_t i = 0, o = 0; i < m && o < n;) {
+    int64_t o = 0;
+    for (int64_t i = 0; i < m && o < n;) {
         const int k = c->is[in[i++]];
         if (k < 0) { out[o++] = in[i - 1]; continue; }
         if (k == 1) { cap = 1; continue; }
@@ -122,14 +123,15 @@ static void en_decode(const EnCodes *c, const uint8_t *in, int64_t m, uint8_t *o
         int w = k - 2;
         if (w >= EN_ONES) {
             const int b = i < m ? c->is[in[i++]] - 2 - EN_ONES : -1;
-            if (b < 0) return;                        // damaged
+            must(b >= 0);
             w = EN_ONES + (w - EN_ONES) * EN_K + b;
         }
         const int len = en_word[c->list][w].n;
-        if (len > n - o) return;
+        must(len <= n - o);
         memcpy(out + o, en_word[c->list][w].p, len);
         if (cap) out[o] ^= 32;
         cap = 0;
         o += len;
     }
+    must(o == n);
 }

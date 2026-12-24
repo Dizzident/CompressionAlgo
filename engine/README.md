@@ -34,7 +34,8 @@ functions that the round trips are about.
 | `coder` | `Encoder::code` and `finish` write what `specs.enc` writes, and `Decoder::code` reads what `specs.dec` reads: the same bit, range and position in the stream. |
 | `order1` | `compress(input) ≡ specs.compress input`, `decompress(stream, n) ≡ specs.decompress n stream`, and `round_trip(input) ≡ input` for every slice of bytes. |
 | `deflate` | Restoring zip-style streams (deflate and LZW) from their texts and notes has no undefined behavior, for any input. It has no contract yet. |
-| `unpack`, `app` | The same for restoring what the Python engine packed, with 13 of its 16 models and all three back ends. |
+| `unpack` | The same for restoring what the Python engine packed, with all of its 16 models and all three back ends. |
+| `pack`, `app` | The same for packing, with 14 of the models, and for the application, which does both. |
 
 `deflate` is the decoder's half of `prototype/fast/undeflate.h` and `unlzw.h`. It is in the Rust dialect, where a bad index or an overflow stops the
 program instead of going on: that finds faults before anything is proved. `restore` is a driver that puts together what a debug build of the C engine
@@ -73,30 +74,33 @@ against Python, byte for byte, before anything is proved about it. Restoring com
 | Piece of `prototype/engine` | Restores | Compresses |
 |---|---|---|
 | Arithmetic coder, 32-bit | proved, `coder` | proved, `coder` |
-| Container, stored data | runs, `unpack` | |
-| Back end: Deflate | runs, `unpack` | |
-| Back end: context mixing (`native/coder.c`) | runs, `unpack` (order 1 alone: proved, `order1`) | order 1 alone: proved, `order1` |
-| Models: identity, dna, alphabet, bwt | runs, `unpack` | |
-| Models: records, shuffle, delta, xor | runs, `unpack` | |
-| Models: lpc, image | runs, `unpack` | |
-| Models: lfsr, mt19937, lcg | runs, `unpack` | |
-| Models: piecewise, waves | needs a fixed `cos`, `sin` and `pow` in Python first | |
-| Models: grid | | |
-| `analyze` and the search for the best model | not needed | |
+| Container with its checksum, stored data | runs, `unpack` | runs, `pack` |
+| Back end: Deflate | runs, `unpack` | not needed: context mixing is always smaller |
+| Back end: context mixing (`native/coder.c`) | runs, `unpack` (order 1 alone: proved, `order1`) | runs, `unpack` (order 1 alone: proved, `order1`) |
+| Models: identity, alphabet, records, shuffle, delta, xor | runs, `unpack` | runs, `pack` |
+| Models: dna, bwt | runs, `unpack` | not yet; neither ever won |
+| Models: lpc, piecewise, waves | runs, `unpack` | runs, `pack` |
+| Models: image, grid | runs, `unpack` | runs, `pack` |
+| Models: lfsr, mt19937, lcg | runs, `unpack` | runs, `pack` |
+| `analyze` and the search for the best model | not needed | runs, `pack`; other rules of thumb, as good |
 | From the fast engine: zip-style streams (deflate, LZW) | runs, `deflate` | |
 
 A piece goes through three steps: it runs and agrees with the prototype on every test file, it is proved never to panic, and its round trip is proved. Even at the
 first step, the build proves that it can't misuse memory.
 
-`app` is the application, `app d PACKED OUT` so far. `prototype/port.py` packs a piece of each of the 34 datasets with each ported model and back end in
-Python, and `app` restored all 723 of them to the same bytes. `piecewise` and `waves` predict in floating point with numpy's functions, whose last bit
-depends on the machine. The Python engine has to define those exactly before anything else can match it.
+`app` is the application: `app c FILE PACKED` and `app d PACKED OUT`. The two engines are compared in both directions, by `prototype/port.py`:
+
+- **What Python packs, `app` restores.** A piece of each of the 34 datasets, packed with each model and back end: all 978 files came back.
+- **What `app` packs, Python restores.** `trial` packs data in every way that `pack` has, whether it would win or not: the pieces gave 2,526 files, and 1,200 made-up inputs
+  72,704 more. All came back. So did the 34 datasets whole and the 101 new files, from both decoders.
+- **The sizes match.** Over the 34 datasets `app` comes to 9,305,289 bytes and Python to 9,306,657. Real files are within 0.5% of each other, but for jena.csv, which
+  `app` packs 1.6% smaller. Both now add a checksum of 4 bytes, which [`RESULTS.md`](../prototype/results/RESULTS.md) doesn't count yet.
+
+`app` packs about 40 KB/s, since it codes the best candidates in full, and restores 0.4 MB/s, on one thread with other programs running. After packing, `app` restores the
+data and compares it. If that ever failed, it would store the data as it is and say so.
 
 ## Next
 
-- A checksum in the container. The Python engine's format has none: of 4,488 damaged files `app` refused 2,559, but 1,846 gave other bytes without a word.
-  None stopped it with a panic or kept it from ending.
 - `deflate`: turn its checks into proofs, function by function, so that it can't panic. Then its round trip.
-- The prototype's models, one at a time: the CM's contexts and mixers, the records model, and the grid
-  coder. Each needs only its twin and the proof that its code computes it.
-- A header with the length, so that `decompress` needs no `n` from outside.
+- The fast engine's coders, which are what makes the results in the main README: first the ones that restore.
+- Proofs for `unpack`, one model at a time: that it can't panic, then its round trip. Each needs only its twin and the proof that its code computes it.

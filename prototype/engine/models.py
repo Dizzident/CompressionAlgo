@@ -338,7 +338,7 @@ class Xor(WordModel):
 
 class Piecewise(WordModel):
     """A polynomial of degree d for every segment of B samples, like NeaTS, and the exact residual."""
-    id, name, family = 8, "piecewise", "local polynomial"
+    id, name, family = 17, "piecewise", "local polynomial"
     max_w = 4
 
     def configs(self, data, an):
@@ -346,8 +346,12 @@ class Piecewise(WordModel):
 
     @staticmethod
     def basis(B: int, d: int) -> np.ndarray:
+        # Products, and no powers: a product is rounded the same on any machine, and pow() isn't.
         t = (np.arange(B, dtype=np.float64) - (B - 1) / 2) / B
-        return np.stack([t ** j for j in range(d + 1)], axis=1)
+        terms = [np.ones(B)]
+        for _ in range(d):
+            terms.append(terms[-1] * t)
+        return np.stack(terms, axis=1)
 
     @staticmethod
     def evaluate(coef: np.ndarray, V: np.ndarray) -> np.ndarray:
@@ -405,6 +409,16 @@ class Piecewise(WordModel):
 
 
 # ================================================================ waves and recurrences
+class PiecewiseBefore(Piecewise):
+    """What was packed before 2026-12-24, with pow(): decoded only, and right only where numpy rounds as it did then."""
+    id = 8
+
+    @staticmethod
+    def basis(B: int, d: int) -> np.ndarray:
+        t = (np.arange(B, dtype=np.float64) - (B - 1) / 2) / B
+        return np.stack([t ** j for j in range(d + 1)], axis=1)
+
+
 class Lpc(WordModel):
     """Linear prediction from the last p samples, refit every block: x[t] = sum a_j x[t-j] + r[t].
 
@@ -462,20 +476,44 @@ class Lpc(WordModel):
 
 class Waves(WordModel):
     """One expression for the whole signal: a constant plus k sinusoids, fitted by Gauss-Newton."""
-    id, name, family = 10, "waves", "wave / recurrence"
+    id, name, family = 18, "waves", "wave / recurrence"
     max_w = 2
+    each = 4  # numbers for each sinusoid: the cosine and the sine of its step, and the weights of both
 
     def configs(self, data, an):
         return [(s, k) for s in self.shapes(an) if s.w == 2 and s.c <= 2 for k in (1, 4, 16)]
 
     @staticmethod
-    def curve(params: np.ndarray, m: int) -> np.ndarray:
-        t = np.arange(m, dtype=np.float64)
+    def turns(c: float, s: float, m: int) -> tuple[np.ndarray, np.ndarray]:
+        """The cosines and sines of 0, 1, .. m - 1 steps, from those of one, by turning what there is so far.
+
+        Only sums and products: they are rounded the same on any machine, and cos() and sin() are not.
+        """
+        C, S = np.empty(m), np.empty(m)
+        C[:1], S[:1] = 1.0, 0.0
+        c, s, n = float(c), float(s), 1
+        while n < m:
+            k = min(n, m - n)
+            C[n:n + k] = C[:k] * c - S[:k] * s
+            S[n:n + k] = C[:k] * s + S[:k] * c
+            c, s = c * c - s * s, 2 * c * s
+            n *= 2
+        return C, S
+
+    def curve(self, params: np.ndarray, m: int) -> np.ndarray:
         y = np.full(m, params[0])
-        for i in range(1, len(params), 3):
-            omega, a, b = params[i:i + 3]
-            y += a * np.cos(omega * t) + b * np.sin(omega * t)
+        for i in range(1, len(params), self.each):
+            c, s, a, b = params[i:i + 4]
+            C, S = self.turns(c, s, m)
+            y += a * C + b * S
         return y
+
+    @staticmethod
+    def sent(params: np.ndarray) -> np.ndarray:
+        """The constant and each step, cosine weight and sine weight, as curve() wants them."""
+        waves = params[1:].reshape(-1, 3)
+        w = np.stack([np.cos(waves[:, 0]), np.sin(waves[:, 0]), waves[:, 1], waves[:, 2]], axis=1)
+        return np.concatenate([params[:1], w.reshape(-1)])
 
     def fit(self, x: np.ndarray, k: int) -> np.ndarray:
         m = len(x)
@@ -541,7 +579,7 @@ class Waves(WordModel):
         R = np.empty_like(X)
         side = []
         for ch in range(shape.c):
-            p = self.fit(X[:, ch], k)
+            p = self.sent(self.fit(X[:, ch], k))
             R[:, ch] = wrap_signed(X[:, ch] - np.rint(self.curve(p, len(X))).astype(np.int64), 16)
             side.append(p.tobytes())
         return pack_ints(k), residual_streams(R, shape.w) + side
@@ -560,6 +598,19 @@ class Waves(WordModel):
 
 
 # ================================================================ two-dimensional structure
+class WavesBefore(Waves):
+    """What was packed before 2026-12-24, with cos() and sin(): decoded only, and right only where numpy rounds as it did then."""
+    id = 10
+
+    def curve(self, params: np.ndarray, m: int) -> np.ndarray:
+        t = np.arange(m, dtype=np.float64)
+        y = np.full(m, params[0])
+        for i in range(1, len(params), 3):
+            omega, a, b = params[i:i + 3]
+            y += a * np.cos(omega * t) + b * np.sin(omega * t)
+        return y
+
+
 class Image(WordModel):
     """Rows of W samples, each predicted from its left, upper and upper-left neighbors (LOCO-I)."""
     id, name, family = 11, "image", "2-D structure"
@@ -908,7 +959,7 @@ class Lcg32(Model):
 
 MODELS: list[Model] = [Identity(), Dna(), Alphabet(), Bwt(), Records(), Shuffle(), Delta(), Xor(), Piecewise(),
                        Lpc(), Waves(), Image(), Grid(), Lfsr(), Mt19937(), Lcg32()]
-BY_ID = {m.id: m for m in MODELS}
+BY_ID = {m.id: m for m in [*MODELS, PiecewiseBefore(), WavesBefore()]}
 
 
 # ================================================================ analysis

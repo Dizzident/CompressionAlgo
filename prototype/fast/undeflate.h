@@ -331,14 +331,14 @@ static int df_runs(const uint8_t *len, int n, uint16_t *op) {
     return k;
 }
 
-typedef struct { uint8_t *out; uint64_t acc; int fill; int64_t o; } DfBits;
+typedef struct { uint8_t *out; uint64_t acc; int fill; int64_t o, most; } DfBits;   // `most`: the bytes that there is room for
 static inline void df_put(DfBits *w, uint32_t v, int n) {   // up to 32 bits
     w->acc |= (uint64_t)v << w->fill;
     w->fill += n;
-    if (w->fill >= 32) { memcpy(w->out + w->o, &w->acc, 4); w->o += 4; w->acc >>= 32; w->fill -= 32; }
+    if (w->fill >= 32) { must(w->o + 4 <= w->most); memcpy(w->out + w->o, &w->acc, 4); w->o += 4; w->acc >>= 32; w->fill -= 32; }
 }
 static void df_flush(DfBits *w) {       // up to a whole byte
-    while (w->fill > 0) { w->out[w->o++] = (uint8_t)w->acc; w->acc >>= 8; w->fill -= 8; }
+    while (w->fill > 0) { must(w->o < w->most); w->out[w->o++] = (uint8_t)w->acc; w->acc >>= 8; w->fill -= 8; }
     w->fill = 0; w->acc = 0;
 }
 static void df_codes(const uint8_t *len, int n, uint16_t *code) {   // bits reversed, ready to send
@@ -603,7 +603,7 @@ static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_
     if (n + 300 > P->cap) {
         P->cap = n + n / 4 + 65536;
         free(P->near_); free(P->best); free(P->pick);
-        P->near_ = malloc(P->cap * sizeof *P->near_); P->best = malloc(P->cap * sizeof *P->best); P->pick = malloc(P->cap * sizeof *P->pick);
+        P->near_ = got(malloc(P->cap * sizeof *P->near_)); P->best = got(malloc(P->cap * sizeof *P->best)); P->pick = got(malloc(P->cap * sizeof *P->pick));
     }
     P->from = from;
     df_find(P, end);
@@ -744,13 +744,16 @@ static uint32_t df_code_token(DfModel *m, Coder *c, DfPred *P, uint32_t e, uint3
     const int k = P->mode >= 10, el = e >= 65536;
     int right = code_p(c, tok == e, &m->right[k][(*hist & 63) << 1 | el], 5);
     *hist = *hist << 1 | (uint32_t)!right;
-    if (right) return e;
     int64_t left = P->n - P->p;
+    if (right) {                         // where no way leads to the end of a block, what is foretold may be no token at all
+        if (c->dec && el) must(e >> 16 <= 258 && (e & 0xffff) < DF_WIN && e >> 16 <= left);
+        return e;
+    }
     if (el) { if (code_p(c, tok < 65536, &m->lit[k], 4)) return P->t[P->p]; }   // a literal can only be the byte that is there
     int l = (int)(tok >> 16), node = 1;
     for (int b = 7; b >= 0; b--) node = node << 1 | code_p(c, (l - 3) >> b & 1, &m->ln[k][el * 256 + node], 4);
     l = node - 256 + 3;
-    if (l > left) l = (int)left;         // only in damaged data
+    if (l > left) { must(!c->dec); l = (int)left; }
     int d = df_near(P, l), dd = (int)(tok & 0xffff);
     if (d >= 0 && code_p(c, dd == d, &m->near_[k], 4)) return (uint32_t)l << 16 | (uint32_t)d;
     int s = c->dec ? 0 : df_dslot(dd);
@@ -848,6 +851,7 @@ static int df_code_stream(DfModel *m, Coder *c, DfPred *P, DfStream *s, const ui
     const int opt = P->mode >= 10, dec = c->dec;
     uint32_t hist = 0;
     for (int b = 0;; b++) {
+        must(!coder_over(c));
         DfBlk one = {.nl = 288, .nd = 32}, *k = dec ? &one : &s->blk[b];
         const int more = !dec && b + 1 < s->nb;
         int cut = !dec && !more && s->open, type = k->type;
@@ -856,9 +860,11 @@ static int df_code_stream(DfModel *m, Coder *c, DfPred *P, DfStream *s, const ui
         k->last = (uint8_t)df_flag(m, c, 2 + (P->p < P->n), k->last);
         if (type == 0) {
             int64_t len = (int64_t)df_num(m, c, 2, (uint64_t)k->n);
+            if (dec) must(len >= 0);
             if (len > P->n - P->p) len = P->n - P->p;
             if (dec) {
                 df_put(w, k->last, 3); df_flush(w);
+                must(4 + len <= w->most - w->o);
                 uint32_t h = (uint32_t)len | (~(uint32_t)len << 16);
                 memcpy(w->out + w->o, &h, 4); memcpy(w->out + w->o + 4, P->t + P->p, len);
                 w->o += 4 + len;
@@ -879,6 +885,7 @@ static int df_code_stream(DfModel *m, Coder *c, DfPred *P, DfStream *s, const ui
             if (opt) { df_block(P, k, end); most = INT64_MAX; }
             uint32_t *tok = dec ? NULL : s->tok + k->tok;
             for (; i < most && P->p < end; i++) {
+                if (!(i & 1023)) must(!coder_over(c));
                 uint32_t e = df_next(P), t = df_code_token(m, c, P, e, dec ? 0 : tok[i], &hist);
                 df_took(P, t, t == e);
                 if (dec) {

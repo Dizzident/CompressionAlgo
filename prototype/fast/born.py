@@ -1,4 +1,4 @@
-"""Makes auto.h, born_dc.h, born_mx.h and born_tx.h: the automata, and where the models' probabilities and weights start.
+"""Makes auto.h, born_dc.h and born_ln.h: the automata, and where the models' probabilities and weights start.
 
     uv run --with numpy python -I fast/born.py
 
@@ -6,7 +6,7 @@ It gathers files that are not in the benchmark (books and documents of lib/, pro
 system), codes them with builds that write down where each model ended, and averages that. The files under
 lib/born/out are kept apart, to check that what is learned holds for others.
 """
-import contextlib, glob, io, os, random, re, subprocess, sys
+import collections, contextlib, glob, io, os, random, re, subprocess, sys, zlib
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +50,49 @@ def gather():
         for i,(f,n,at) in enumerate(c[:14]): k=min(n,393216); w('born/in32',f'{tag}{i}',open(f,'rb').read()[at+(n-k)//2:at+(n-k)//2+k])
 
 
+def gather_short(most=32768, every=40):
+    """Pieces of text files of all kinds: a few of each package and kind, and one in 40 of those."""
+    random.seed(11); at=HERE+'/lib/born/short'; os.makedirs(at,exist_ok=True); per,got,seen,out=collections.Counter(),collections.Counter(),set(),[]
+    files=[]
+    for r in ('/usr/share','/usr/lib','/usr/include','/usr/src'):
+        for d,ds,fs in os.walk(r): ds.sort(); files+=[os.path.join(d,f) for f in fs]
+    random.shuffle(files)
+    for p in files:
+        q=p.split('/'); pack='/'.join(q[:5 if q[2]=='lib' else 4]); kind=os.path.splitext(p)[1].lower()[:6]
+        try:
+            if os.path.islink(p) or not 400<os.path.getsize(p)<3_000_000 or per[pack,kind]>=12 or got[kind]>=260: continue
+            b=open(p,'rb').read()
+        except OSError: continue
+        if b'\0' in b[:4096] or sum(c>126 or (c<32 and c not in (9,10,13)) for c in b[:4096])>400: continue
+        i=random.randrange(max(1,len(b)-most)) if len(b)>most else 0; b=b[i:i+most]
+        if b in seen: continue
+        seen.add(b); per[pack,kind]+=1; got[kind]+=1
+        if len(seen)%every==1: out.append(f'{at}/{len(seen):05d}'); open(out[-1],'wb').write(b)
+    return out
+
+
+def gather_binary(size=98304, without=()):
+    """Pieces of this system's programs, firmware and other binary files, a few of each maker or kind, unless they are packed, or among the files of `without`."""
+    random.seed(17); at = HERE + '/lib/born/binary'; os.makedirs(at, exist_ok=True); known = {open(p, 'rb').read(1 << 16) for p in without}; out = []
+    groups = collections.defaultdict(list)
+    for p in glob.glob('/usr/lib/firmware/**/*.zst', recursive=True): groups['fw-' + p.split('/')[4] if p.count('/') > 4 else 'fw'].append(p)
+    for kind, where in dict(pyc='/usr/lib/python3*/**/*.pyc', mo='/usr/share/locale/*/LC_MESSAGES/*.mo', ttf='/usr/share/fonts/**/*.ttf', otf='/usr/share/fonts/**/*.otf', ko='/usr/lib/modules/*/kernel/**/*.ko.zst',
+                            a='/usr/lib/*.a', so='/usr/lib/*.so.*', so32='/usr/lib32/*.so.*', bin='/usr/bin/*', cursor='/usr/share/icons/**/cursors/*', gresource='/usr/share/**/*.gresource', qm='/usr/share/**/*.qm',
+                            typelib='/usr/lib/girepository-1.0/*.typelib', wasm='/usr/**/*.wasm', dll='/usr/lib/wine/*-windows/*.dll', icc='/usr/share/**/*.icc', dat='/usr/share/**/*.dat', tzif='/usr/share/zoneinfo/*/*').items():
+        groups[kind] = glob.glob(where, recursive=True)
+    for kind, files in sorted(groups.items()):
+        files.sort(); random.shuffle(files); got = 0
+        for p in files[:40]:
+            if os.path.islink(p) or not os.path.isfile(p) or not 20000 < os.path.getsize(p) < 6_000_000: continue
+            b = subprocess.run(['zstd', '-dcq', p], capture_output=True).stdout if p.endswith('.zst') else open(p, 'rb').read()
+            if len(b) < 40000 or b[:1 << 16] in known: continue
+            i = random.randrange(max(1, len(b) - size)) & ~4095; b = b[i:i + size]
+            if not .15 < len(zlib.compress(b, 6)) / len(b) < .85: continue
+            out.append(f'{at}/{kind}{got}'); open(out[-1], 'wb').write(b); got += 1
+            if got == (8 if kind in ('fw', 'ko', 'so', 'dll', 'bin', 'pyc') else 3): break
+    return out
+
+
 def fit_dc(dump):
     RN,LN,RM,LM,NI=352,176,41,66,5
     a=np.fromfile(dump,dtype='<u4'); W=RN+LN+(RM+LM)*16*NI; a=a.reshape(-1,W); print(len(a),'segments',file=sys.stderr)
@@ -64,24 +107,29 @@ def fit_dc(dump):
     for nm,x,N in(('BORN_RW',mean[:RM],'DC_RM'),('BORN_LW',mean[RM:],'DC_LM')): print(f"static const int32_t {nm}[{N}][DC_NI] = {{"+", ".join("{"+", ".join(map(str,r))+"}" for r in x)+"};")
 
 
-def fit_code(dump, n, start_w, start_v, name, what):
-    """The starts of a code model's first two sets of weights, over n inputs, from where they ended."""
-    a=np.fromfile(dump,dtype='<f4').reshape(-1,(1024+2048)*n).astype(float); print(len(a),'streams',file=sys.stderr)
-    w=a[:,:1024*n].reshape(-1,4,256,n); v=a[:,1024*n:].reshape(-1,256,8,n)
-    dw,dv=(np.minimum(np.abs(x-at).sum(3),1) for x,at in ((w,start_w),(v,start_v)))   # those never used are where they began
-    W=np.zeros((4,8,n))
-    for b in range(8):
-        s=slice(1<<b,2<<b); k=dw[:,:,s]; W[:,b]=(w[:,:,s]*k[...,None]).sum((0,2))/(k.sum((0,2))[:,None]+1e-9)
-        W[:,b][k.sum((0,2))==0]=start_w
-    V=(v*dv[...,None]).sum((0,1))/(dv.sum((0,1))[:,None]+1e-9)
-    f=lambda r:"{"+", ".join(str(int(round(x*1024))) for x in r)+"}"
-    print(f"// Where the {what} model's weights start, times 1024: the averages of where they ended on other data. Made by born.py.")
-    print(f"static const int16_t BORN_{name}W[4][8][{n}] = {{\n"+",\n".join("    {"+",\n     ".join(f(r) for r in q)+"}" for q in W)+"};")
-    print(f"static const int16_t BORN_{name}V[8][{n}] = {{\n    "+",\n    ".join(f(r) for r in V)+"};")
-
-
-def fit_mx(dump): fit_code(dump, 16, .15, .15, 'M', 'code')
-def fit_tx(dump): fit_code(dump, 8, .2, .1, 'T', 'slim')
+def fit_ln(dump):
+    """The starts of the model of lastcm.h, for each of its lists: the averages of where its weights and probabilities ended, or else where they began."""
+    began = np.zeros((534, 16)); began[:56] = [2700] * 8 + [1300] * 8; began[56:72] = .25; began[72:108] = began[144] = [3000] * 8 + [-2000] * 8
+    began[108:144, 1:3] = .15; began[145:401] = began[401:470] = 45000; began[470:] = 50000
+    began[145:401, 0] = [min(65535, 65536 * (1 - 1 / (2.2 + (r >> 1) * (.7 if r & 1 else 2)))) for _ in range(8) for r in range(32)]
+    began[470:, 0] = [65536 * (1 - 1 / (2.5 + (r >> 1 & 7))) for r in range(64)]
+    m = []
+    for k in range(5):
+        a = np.fromfile(f'{dump}{k}', dtype='<f8').reshape(-1, 534, 17); print(len(a), 'streams with list', k, file=sys.stderr)
+        a = a.sum(0); n = a[:, 16:]
+        m.append(np.where(n > 0, a[:, :16] / np.maximum(n, 1), began))
+    f = lambda r, k, by=1: '{' + ','.join(str(int(round(x * by))) for x in r[:k]) + '}'
+    rows = lambda s, k, by=1: '{' + ',\n '.join(f(r, k, by) for r in s) + '}'
+    lists = lambda one: '{' + ',\n '.join(one(x) for x in m) + '};'
+    print("// Where the model of lastcm.h starts, for each list of contexts: averages of where it ended on files that are in no test. Made by born.py.")
+    print("static const int16_t BORN_NW[5][56][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[:56], 16)))
+    print("static const int16_t BORN_NV[5][16][4] = " + lists(lambda x: rows(x[56:72], 4, 4096)))
+    print("static const int16_t BORN_NA[5][36][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[72:108], 16)))
+    print("static const int16_t BORN_NB[5][36][3] = " + lists(lambda x: rows(x[108:144], 3, 4096)))
+    print("static const int16_t BORN_NA1[5][16] __attribute__((aligned(32))) = " + lists(lambda x: f(x[144], 16)))
+    print("static const uint16_t BORN_NR[5][8][32][3] = " + lists(lambda x: '{' + ',\n '.join(rows(x[145 + 32 * k:177 + 32 * k], 3) for k in range(8)) + '}'))
+    print("static const uint16_t BORN_NT[5][64][3] = " + lists(lambda x: rows(x[470:], 3)))
+    print("static const uint16_t BORN_NH[5][69] = " + lists(lambda x: f(x[401:470, 0], 69)))
 
 
 def build(exe, flags):
@@ -92,9 +140,9 @@ def build(exe, flags):
 def train(name, flags, files, fit):
     exe, dump = f'{HERE}/lib/born/train_{name}', f'{HERE}/lib/born/{name}.bin'
     build(exe, flags)
-    open(dump, 'wb').close()
+    for k in ('', *range(5)): open(f'{dump}{k}', 'wb').close()
     for f in files:
-        subprocess.run([exe, 'c', f, os.devnull], env=dict(os.environ, DC_DUMP=dump, MX_DUMP=dump, TX_DUMP=dump), check=True)
+        subprocess.run([exe, 'c', f, os.devnull], env=dict(os.environ, DC_DUMP=dump, LN_DUMP=dump), check=True)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         fit(dump)
@@ -105,11 +153,11 @@ def streams(files):
     """What the text path hands to its last stage for each file: words as codes, and so on."""
     where, exe, out = HERE + '/lib/born/streams', HERE + '/lib/born/train_streams', []
     os.makedirs(where, exist_ok=True)
-    build(exe, ['-DTX_TRAIN', '-DTX_PAYS=0'])
+    build(exe, ['-DLN_TRAIN', '-DTK_PAYS=10000', '-DTK_LAST=0', '-DLN_PAYS=10000', '-DLN_FAR=10000'])
     for f in files:
         out.append(f'{where}/{os.path.basename(f)}')
         open(out[-1], 'wb').close()
-        subprocess.run([exe, 'c', f, os.devnull], env=dict(os.environ, TX_STREAM=out[-1]), check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([exe, 'c', f, os.devnull], env=dict(os.environ, LN_STREAM=out[-1]), check=True, stdout=subprocess.DEVNULL)
     return [f for f in out if os.path.getsize(f)]
 
 
@@ -127,12 +175,12 @@ def automata(kinds):
 
 if __name__ == '__main__':
     gather()
+    short = gather_short()
     files = sorted(glob.glob(HERE + '/lib/born/in/*'))
     programs, others = ([f for f in files if os.path.basename(f).startswith(k)] for k in ('pr', 'x_'))
     texts = [f for f in files if os.path.basename(f).startswith(('book', 'tech')) or os.path.basename(f)[2:] in ('h', 'html', 'js', 'py', 'conf', 'xml', 'po')]
     # each step uses what the ones before it made
-    train('dc', ['-DDC_TRAIN', '-DTX_PAYS=0'], files, fit_dc)
+    train('dc', ['-DDC_TRAIN', '-DTK_PAYS=0', '-DLN_PAYS=0'], files, fit_dc)
     code = streams(programs + sorted(glob.glob(HERE + '/lib/born/in32/*')))   # as the model sees it, with absolute addresses
     automata([(code + others, 30), (code, 25), (streams(texts), 30)])
-    train('mx', ['-DMX_TRAIN', '-DTX_PAYS=10000', '-DTX_FAR=10000', '-DMX_PAYS=10000'], programs + others, fit_mx)
-    train('tx', ['-DTX_TRAIN', '-DTX_UNBORN', '-DTX_PAYS=10000', '-DTX_FAR=10000', '-DMX_PAYS=0'], texts, fit_tx)
+    train('ln', ['-DLN_TRAIN', '-DLN_UNBORN', '-DTK_PAYS=10000', '-DTK_LAST=0', '-DLN_PAYS=10000', '-DLN_FAR=10000'], others + short + gather_binary(), fit_ln)

@@ -135,11 +135,12 @@ static void wr_put(const WrRule *rules, int mark, const uint8_t *in, int64_t m, 
             const int64_t e = wr_word(in, m, i + 1, &wd), len = e - (i + 1), l = WR_LEN[r.form & 3];
             if (!wide) wd = len;
             const int rule = col + 1 + wd > r.width;
-            if (o + (rule ? l : 1) + len > n) return; // damaged
+            if (o + (rule ? l : 1) + len > n) bad_stream();
             if (rule) { memcpy(out + o, WR_FORM[r.form & 3], (size_t)l); o += l; col = wd; }
             else { out[o++] = ' '; col += 1 + wd; }
             memcpy(out + o, in + i + 1, (size_t)len);
             o += len; i = e;
         } else { col = c == '\n' ? 0 : col + (!wide || (c & 0xc0) != 0x80); out[o++] = (uint8_t)c; i++; }
     }
+    must(o == n);
 }

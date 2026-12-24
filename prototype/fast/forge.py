@@ -3,7 +3,7 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
+`chained`, `wide` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
 import os
@@ -161,6 +161,25 @@ def chained(g, size: int) -> bytes:
     return b"".join(out)
 
 
+def wide(g, size: int) -> bytes:
+    """Records that say how long they are, with up to 700 bytes each: a column may decide one that is hundreds of bytes away."""
+    width, few, noise = int(g.integers(60, 700)), int(g.integers(2, 60)), float(g.uniform(0, 0.5))
+    n = max(300, min(2500, size // width))
+    x = g.integers(0, 256, width) + np.round(g.normal(0, float(g.uniform(0.2, 3)), (n, width))).astype(int)
+    x = np.where(g.random((n, width)) < noise, g.integers(0, 256, (n, width)), x) & 255
+    for _ in range(int(g.integers(1, 5))):                                                              # what decides, and what is decided
+        a, first = g.integers(0, few, n), int(g.choice([0, width // 2]))
+        i, j = (int(k) for k in np.sort(g.integers(first, width - 1, 2)))
+        x[:, i], x[:, i + 1] = a, a * 7 & 255
+        x[:, j] = (a * 37 + 11) % 251
+        if g.random() < 0.7:
+            x[:, j + 1] = x[:, j] * 3 & 255
+    order = "big" if g.random() < 0.5 else "little"
+    names = [bytes([k]) + g.integers(97, 123, k).astype(np.uint8).tobytes() for k in map(int, g.integers(1, 12, 50))]
+    tail = [names[int(k)] for k in g.integers(0, 50, n)]                                                # so they aren't all of the same length
+    return b"".join(b"\x51" + (width + len(t)).to_bytes(2, order) + r.tobytes() + t for r, t in zip(x.astype(np.uint8), tail))
+
+
 def varied(g, size: int) -> bytes:
     """A piece of what the tests are made of, which has a case for every path, with some of it cut, damaged, repeated or replaced."""
     if not CORPUS:
@@ -188,9 +207,101 @@ def varied(g, size: int) -> bytes:
     return data
 
 
+def field(g, n: int, known: list[bytes]) -> list[bytes]:
+    """One column of a table in text, in one of the ways that programs write values."""
+    x, places = column(g, n), int(g.integers(0, 18))
+    x = np.nan_to_num(x)
+    match int(g.integers(0, 16)):
+        case 0: return [b"%d" % int(v) for v in x]
+        case 1: return [b"%.*f" % (places, v / 10 ** (places // 3)) for v in x]
+        case 2: return [b"%r" % float(np.float32(v / 7)) for v in x]                      # the nearest double of a float
+        case 3: return [str(np.float32(v / 7)).encode() for v in x]
+        case 4: return [b"%.*g" % (places + 1, v * 10.0 ** int(g.integers(-40, 40))) for v in x]
+        case 5: return [b"%0*d" % (places + 1, abs(int(v))) for v in x]
+        case 6: return [b"%s%d" % (known[0], i) for i in range(n)]
+        case 7: return [known[int(k) % len(known)] for k in g.pareto(1.1, n) * 3]
+        case 8: return [b'"%s"' % known[int(k) % len(known)].title() for k in g.integers(0, len(known), n)]
+        case 9: return [b"2024-%02d-%02d %02d:%02d:%02d" % (1 + i // 2500 % 12, 1 + i // 90 % 28, i // 60 % 24, i % 60, int(v) % 60) for i, v in enumerate(x)]
+        case 10: return [b"%d.%d.%d.%d" % tuple(g.integers(0, 256, 4)) for _ in range(n)]
+        case 11: return [g.bytes(int(g.integers(1, 12))).hex().encode() for _ in range(n)]
+        case 12: return [bytes(g.integers(48, 58, int(g.integers(1, 100)), dtype=np.uint8)) for _ in range(n)]   # longer than a token
+        case 13: return [b"." * int(g.integers(0, 60)) + b"%d." % int(v) for v in x]
+        case 14: return [(b"" if g.random() < 0.5 else b"-0.0") for _ in range(n)]
+        case _: return [b"_".join(known[int(k)] for k in g.integers(0, len(known), int(g.integers(1, 9)))) for _ in range(n)]
+
+
+def values(g, size: int) -> bytes:
+    """Tables, logs and records in text."""
+    known = [bytes(g.integers(97, 123, int(g.integers(1, 14)), dtype=np.uint8)) for _ in range(int(g.choice([2, 30, 900])))]
+    if g.random() < 0.2:
+        known += ["\u00e9t\u00e9".encode(), "\u6771\u4eac".encode(), b"\xff\xfe"]
+    count = int(g.integers(1, 9))
+    n = max(2, size // (count * 9))
+    columns = [field(g, n, known) for _ in range(count)]
+    end = [b"\n", b"\n", b"\n", b"\r\n", b";", b"\n\n"][int(g.integers(0, 6))]
+    match int(g.integers(0, 4)):
+        case 0 | 1: out = end.join([b",", b"\t", b" ", b", ", b"|"][int(g.integers(0, 5)) if i == 0 else 0].join(r) for i, r in enumerate(zip(*columns)))
+        case 2: out = b"[" + (b"," + end).join(b"{" + b", ".join(b'"%s": %s' % (known[j % len(known)], c) for j, c in enumerate(r)) + b"}" for r in zip(*columns)) + b"]"
+        case _: out = end.join(b"[%s] %s: %s" % (r[0], known[i % 3 % len(known)], b" ".join(c if g.random() < 0.9 else b"" for c in r[1:])) for i, r in enumerate(zip(*columns)))
+    return out[:size] + (end if g.random() < 0.5 else b"")
+
+
 CORPUS: list[tuple[str, bytes]] = []
 LOCK = threading.Lock()
-KINDS = [table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied]
+def related(g, size: int) -> bytes:
+    """Rows of text whose fields follow from others: by a key, by a sum, a product or a ratio, or as in the row before. Some are empty, huge or no numbers."""
+    end = b"\n" if g.random() < 0.8 else b"}"
+    sep = [b",", b",", b"\t", b";", b"|", b" ", b'","', b'": "'][int(g.integers(0, 8))]
+    ways = g.integers(0, 10, int(g.integers(1, 40)))
+    names = [bytes(g.integers(97, 123, int(g.integers(0, 12)), dtype=np.uint8)) for _ in range(int(g.integers(2, 200)))]
+    scale, places, gaps, odd = 10.0 ** g.integers(-3, 22, len(ways)), g.integers(0, 12, len(ways)), g.choice([0, 0, 0.02, 0.3]), g.choice([0, 0, 0.002, 0.05])
+    pairs = [[names[int(k)] for k in g.integers(0, len(names), len(names))] for _ in ways]
+    out, total, last, cells = [], 0, np.zeros(len(ways)), []
+    while total < size:
+        key, now, row = int(g.integers(0, len(names))), np.zeros(len(ways)), []
+        for c, way in enumerate(ways):
+            a, b = (now[int(k)] for k in g.integers(0, c + 1, 2)) if g.random() < 0.05 else (now[c - 1], now[c // 2])
+            v = [None, None, last[c] + 1, last[c] + g.normal() * scale[c] / 100, g.normal() * scale[c], a + b, a * b, a / b if b else 0, last[c], -a][way]
+            if way == 0:
+                cell = names[key]
+            elif way == 1:
+                cell = pairs[c][key]
+            else:
+                now[c] = v if abs(v) < 1e300 else 0
+                cell = b"%.*f" % (int(places[c]), now[c]) if abs(now[c]) < 1e25 else b"%g" % now[c]
+            if g.random() < gaps:
+                cell = b""
+            if g.random() < odd:
+                cell = [b"nan", b"-", b"9" * int(g.integers(1, 400)), b"0." + b"0" * 60 + b"1", b"-0", b"1e308", b"\xff\x00", end][int(g.integers(0, 8))]
+            row.append(cell)
+        last = now
+        cells = row if not cells or g.random() > 0.02 else cells       # now and then the whole row again
+        out.append(sep.join(cells) + end)
+        total += len(out[-1])
+    return b"".join(out)[:size]
+
+
+def rounded(g, size: int) -> bytes:
+    """Numbers that were rounded twice, or whose values leave gaps for another reason, in words of every form, with other data around them."""
+    form = str(g.choice(["<i2", ">i2", "<u2", ">u2", "<i4", ">i4", "<f4", ">f4", "<i8", "<f8", ">f8"]))
+    across, step = int(g.choice([1, 1, 2, 3, 40, 97])), 10.0 ** g.uniform(-2.5, 0.3)
+    n = max(across, size // int(form[2]))
+    x = np.cumsum(g.normal(0, step, (n // across + 1, across)), 0) + np.sin(np.arange(across) / 7) * step * 9 + g.choice([0, 0, 20, 280])
+    match int(g.integers(0, 5)):
+        case 0: y = np.floor(np.round(x, 1).astype(np.float32) * np.float32(100))
+        case 1: y = np.round((np.round(x * 1.8 + 32) - 32) / 1.8 * 10)
+        case 2: y = np.round(x * 9) * int(g.integers(3, 90))
+        case 3: y = np.round(np.exp(np.round(x * 4) / 40) * 50)
+        case _: y = np.round(x, 1) if form[1] == "f" else np.round(x * 100)
+    y = np.where(g.random(y.shape) < g.choice([0, 0, 0.001, 0.05]), g.choice([-9999, 32767, 0]), y)
+    if form[1] != "f":
+        y = np.clip(y, np.iinfo(form).min, np.iinfo(form).max // 2 * 2 if form[2] != "8" else 2.0**62)
+    around = [bytes(g.integers(0, 256, int(g.choice([0, 0, 1, 3, 700, 5000])), dtype=np.uint8)) for _ in range(2)]
+    with np.errstate(all="ignore"):
+        return around[0] + np.nan_to_num(y).astype(form).tobytes()[: n * int(form[2]) - int(g.integers(0, 3))] + around[1]
+
+
+KINDS = [rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide]
 
 
 def make(seed: int, number: int, kind: str = "") -> bytes:

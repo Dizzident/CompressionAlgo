@@ -303,6 +303,7 @@ static __attribute__((always_inline)) inline void dc_run(DC *m, Coder *coder, ui
     x.rate = DC_L0 * (177.445678f / 4294967296.0f);
     int64_t pos = 0, k = 0;
     while (pos < n) {
+        if (dec && coder_over(c)) break;
         int ch = L[0], others = live - 1;
         if (others == 0) {   // the last byte left runs to the end
             if (c->dec) memset(buf + pos, ch, (size_t)(n - pos));
@@ -347,6 +348,7 @@ static __attribute__((always_inline)) inline void dc_run(DC *m, Coder *coder, ui
         x.mixsel = lhist[ch] < 15 ? lhist[ch] : 15;
         int64_t room = n - pos;
         len = dc_value(&x, (int)len, room > INT32_MAX ? INT32_MAX : (int)room, 17, 24, 152, 18);
+        if (dec && len > room) len = room;             // only if it is damaged
         lhist[ch] = (uint8_t)((lhist[ch] + 3 * ilog2u((uint64_t)len) + 1) >> 2);
         if (c->dec) memset(buf + pos, ch, (size_t)len);
         pos += len;

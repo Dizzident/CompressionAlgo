@@ -210,6 +210,61 @@ That was for the Python engine, and the inputs were close relatives of the bench
 
 The next work on compression belongs to text, tables, logs and programs, on other files than these.
 
+**After the token coder** (below) the total against paq8px is **+13.3%** and the middle file +20.6%. Structured text gained most: logs went from +42% to
++22%, tables as text from +50% to +32%. Three of the 101 files got larger, by 5% to 16%.
+
+### Values, not bytes: the token coder
+
+[token.h](fast/token.h) codes tables, logs, JSON and the like a token at a time: a word, a number, or what stands between. Contexts such as "this column and the
+value above" each remember the last two tokens that followed, and vote; one decision says whether the winner is right. On 64 development files that are not
+programs (none of the 101) it makes the output 16.5% smaller: tables 22%, scientific text 26%, SQL 13%, JSON 10%, logs 8%.
+
+- **It costs speed on such files**: about 72 MB/s compressing and 92 to 107 decompressing, where the engine before had 89 and 140 to 160 in the same runs. The 25 datasets,
+  where only nci takes this path, are as fast as before within the noise.
+- **One of 16 symbols at once.** What no context knows is spelled with a softmax over 16 symbols in place of four decisions. It is about as good as bit by bit and much faster.
+- **The cache decides at 16 threads.** Tables of 31 MB per thread don't fit. Smaller ones were 45% faster with 16 threads, though only 20% faster with one.
+- **What is all but certain is asked first**, for one decision, and the 13 contexts are skipped: 29% to 68% of the tokens.
+- **Choosing by sample has a trap.** Tables of numbers learn slowly: on 64 KB jena.csv looks 4% worse as a table than as tokens, and in full it is 45% better. Deciding on
+  64 KB alone made other tables 12% larger. Close calls are now compared again on 128 KB.
+
+### What paq8px has over us
+
+Measured on development files with a slow model built for that, and with a private copy of paq8px whose parts were muted one at a time:
+
+| Source code, program code (4 streams) | Bytes |
+|---|---:|
+| the engine | 644,049 |
+| lab model, 12 contexts with bit histories, one layer of mixing | 702,882 |
+| the same, two layers | 683,832 |
+| the same, with a final correction and slower counters | 678,064 |
+| the same, 32 contexts | 612,584 |
+| 36 contexts, without histories | 632,861 |
+| the same, each also with the byte that came last there | 603,584 |
+
+- **It isn't the neural net**: at `-8`, without it, paq8px is 0.5% to 2.5% larger on three files. **Nor any one model**: on c-js, a file of source code, muting one costs 0% to 2%, since the others stand in.
+  There its plain contexts and matches alone take 30,979 bytes, its models of words bring that to 26,967, and all the rest to 25,735.
+- **More contexts were useless in one layer of mixing** (tried with 16 symbols at once, 16 to 32 contexts) and worth 10% in two (bit by bit, 12 to 32).
+- **The byte that came last in a context, with how often it came in a row, is the best second input**: 4.6%, more than bit histories (3.5%), which add 0.3% on top of it. It takes 4 bytes where bit
+  statistics take two slots of 32, so contexts can be had cheaply.
+- A final correction (SSE) is worth 0.3%, and more than four sets of weights 0.2%.
+
+A first fast version (16 such inputs and a second layer in the model for programs, nothing trained yet) is smaller on all 14 streams tried, by 1% to 6%, but runs at 5 to 6 MB/s on a thread where the old one
+does 7 to 10. It isn't in the engine.
+
+### A memory of other files hardly helps
+
+Small files lose most against paq8px, so it seemed that they lack general knowledge. A dictionary was trained on 8,311 text-like files of a Linux system and read by the
+model before each of 70 development files. It counts for nothing in the size:
+
+| Dictionary | all 70 files | the 27 below 256 KB |
+|---|---:|---:|
+| 64 KB | -0.5% | -1.9% |
+| 256 KB | -0.5% | -1.9% |
+| 1 MB | -0.5% | -1.8% |
+
+That is with the better of the engine and the primed model for each file, so it is the most that this could give. Most of these files repeat their own names, columns and values, which no
+other file has. It isn't in the engine.
+
 ## A fast engine
 
 The engine above is slow: about 0.7 MB/s each way for its context mixing. The next goal asks for
@@ -268,9 +323,11 @@ knows a file type; each is found by trial or from statistics:
   did not fit. The width is found for each 64 KiB, and the breaks that it explains are left out.
 - **words** ([words.h](fast/words.h)): common English words as codes of one or two bytes, ahead of
   the transform, from two lists of about 11,700.
-- **mixing at fixed distances** ([mixcm.h](fast/mixcm.h)): 16 predictions a bit, in one vector, for
-  data such as machine code, where the byte two or four back says more than sorting finds.
-- **the same, slimmer** ([mixtx.h](fast/mixtx.h)): 8 predictions a bit, for source code and technical text.
+- **last bytes** ([lastcm.h](fast/lastcm.h), on [match.h](fast/match.h)): for text, code and tables that sorting serves badly. Eight contexts each
+  remember the byte that followed last time, and a byte is mostly one question: "is it that one?". It has four lists of contexts: for text, for
+  code in units of 2 or 4 bytes, for tables of records, and for other code. It replaced two older models, `mixcm.h` and `mixtx.h`, which some
+  sections below still describe.
+- **numbers foretold** ([arith.h](fast/arith.h)): the next number of a text, worked out from the ones before it, as a hint to that model.
 - **rows of bits** ([bitcm.h](fast/bitcm.h)): pages in black and white, each bit predicted from the bits around it.
 - **few values** ([few.h](fast/few.h)): data of at most four byte values, such as DNA letters.
 - **hidden units** ([unit.h](fast/unit.h)): floats that are whole numbers of an unknown unit, read as those numbers.
@@ -278,7 +335,7 @@ knows a file type; each is found by trial or from statistics:
   that the number models read. Before, such data took up to 2.4 times the space: a sound clip with its bytes swapped
   took 642,783 bytes and now takes 269,881, about as much as with them in order.
 
-On the 25 real datasets it is 4,978,251 bytes: 56% smaller than zstd at the best level that keeps
+On the 25 real datasets it is 4,980,637 bytes: 56% smaller than zstd at the best level that keeps
 100 MB/s, 30% smaller than the Python engine, and 15.9% smaller than paq8px (5,917,203). Read that
 last number with care:
 
@@ -299,7 +356,7 @@ Against programs of like speed it has the smallest output on every one of the 25
 
 | Program | Bytes | Compress MB/s | Decompress MB/s |
 |---|---:|---:|---:|
-| **ours** | **4,978,251** | 82-88 | 118-120 |
+| **ours** | **4,980,637** | 82-88 | 118-120 |
 | bsc -e2 -r -s | 8,807,352 | 142 | 192 |
 | bsc -e2 | 8,945,396 | 175 | 197 |
 | bzip2 -9 | 9,530,876 | 165 | 348 |
@@ -556,7 +613,7 @@ What to know about the engine's knowledge and limits:
   gained 8.5% on held-out books but 3% to 4% on technical text.
 - undeflate.h and unlzw.h hold the rules of those formats, and lapped.h the constants of a family of
   codecs. They recognize data by trying, but they do know those processes.
-- The masks of mixcm.h were found by a random search on 25 programs that are not in the benchmark:
+- The masks of `mixcm.h` were found by a random search on 25 programs that are not in the benchmark:
   ooffice -2.1%, samba -10.9% (there it also made the choice fall on this coder), little elsewhere.
 - Decoding uses floating point. A test codes with the usual build and decodes with one without
   vectors, without fused multiply-add and without AVX-512, but all on one machine with one compiler.
@@ -679,6 +736,406 @@ What did not help the later version:
 - Judging the code coder's predictions by their confidence, and refining its output: under 0.3%, for
   14% more time.
 
+### Last bytes, and numbers foretold
+
+These were developed on 70 other files ([born.py](fast/born.py) learns the starting weights from more), 37.2 MB of source, logs, tables, JSON, XML, molecules, genomes and programs. The 101 wide-set files were
+not looked at for it. Sizes are for all 70 files:
+
+| | bytes |
+|---|---:|
+| before | 4,665,732 |
+| the new model of last bytes | 4,571,819 |
+| word codes have to win a trial | 4,518,482 |
+| close calls are settled on 64 KB, weights learned again | 4,515,141 |
+| numbers foretold | 4,507,226 |
+| the row's shape as a context, weights learned again | 4,501,279 |
+
+That is 3.5% in total and 6.7% for the mean file, at the speed of the version before.
+
+**A context remembers bytes, not odds** (`lastcm.h`). A counter for each bit has to be read and written eight times a byte. Most of what a long
+context knows is simpler: which byte came last time, which one before that, and how often in a row. So eight contexts keep just that, in 32 bits each. The coder
+first asks whether the byte is the one that they agree on, and spells it only if not. Spelling goes by half bytes: the odds of all 15
+nodes of the half are worked out at once, so that nothing waits for the bit before.
+
+**Numbers foretold by arithmetic** (`arith.h`). Context models see digits, and to them 1041 after 1040 is a surprise. For each place in a row, found by the text around it without its digits,
+this learns which of eight relations held before: the last number plus its last step, plus 1, the sum or the difference of the two before in the row, one more than the one before, rising together
+with the row's first number, or the same as five or six numbers back. If one held, it writes out the number that is due, with its decimals, zeros and sign, and the model takes that digit in place of
+the hint of one context. Tables of molecules are 6.4% smaller, three logs 7%, SQL 2.6%. Sixteen relations gave no more than eight. A sample decides whether it is on.
+
+**The shape of a row** as a context: the kinds of its characters so far, with repeats left out, and the field's first characters. It took the place of a context of three bytes. 0.3% in the search and 0.1% in the engine.
+
+What did not help: codes for a file's own frequent pairs (3% to 47% larger) or its own words (no better than the fixed lists); four more contexts
+(1.1% smaller, about 15% slower); following an earlier row field by field that reads the same without its numbers (0.35% where it took a context's place).
+
+### Rules between columns, and forecasts of numbers
+
+Two ideas from outside compression, both learned while coding, so nothing about the table is sent but which way of splitting it into fields is used. Developed on the 70 files above and 19 more tables of
+numbers, none of them in the wide set.
+
+**Rules, as a database designer would state them** ([relate.h](fast/relate.h)). In a table of orders, the customer's number settles the name, street and town. For each column this learns which rule has
+held of late: "this field is what column *s* had in the last row with the same value in column *k*", or "what column *s* has in this row, or in the row before". The field that the rule names is
+one more vote in the token coder, and one more hint in the model of last bytes. It works on JSON on a single line too, where a row ends at `}`.
+
+**Forecasts, as in statistics** ([forecast.h](fast/forecast.h)). Each number of a row gets five: the last value, a line, a parabola, and two by least squares over the numbers before it in the row and its own
+last steps, one on the values and one on their logarithms. So sums, products and ratios of columns are learned rather than searched for. The one that erred least lately tells the coder of digits
+where the number lies, and the second is a context.
+
+| | before | with both |
+|---|---:|---:|
+| the 70 files | 4,481,000 | 4,413,568 (-1.5%) |
+| 19 tables of numbers | 1,570,242 | 1,524,920 (-2.9%) |
+| the largest gains | | chess ratings -27%, shuttle sensors -21%, segments of pictures -15%, CO2 by country -13%, population -13% |
+
+- Least squares looked useless at first: the numbers were counted by field, so a row's columns never saw each other. Counted by row, the gain went from 1.0% to 3.3% on the tables.
+- What didn't help: forecasts by drift or mean, a parabola alone, contexts lined up with the fields, and formulas between columns that are sent along, since least squares learn them.
+
+**Choosing among the ways of coding a table** matters as much as the ways. Of 87 made-up tables of numbers, a few came out 40% to 79% larger than by the best way:
+
+- Columns of 0 and 1 are as smooth as a picture, so they were taken for one. Rows of nearly equal length were taken for text wrapped to a width. Now data of which a third is digits is never taken for wrapped text, and for a picture only if the rest is
+  more than a few separators. (Digits alone weren't enough: packed samples whose high part stays 3 have a third of them too. A test caught that.)
+- The ways learn at different speeds. On 8 KB, tables that the token coder wins took it from 0.45 to 1.34 of what the model of last bytes took. So the *step* from 8 to 32 KB counts: tokens are taken if they are near, and one more
+  such step would bring them ahead. The path for tables of numbers is compared on 64 KB, and on twice as much as long as another step like the last would put it in front.
+- Over 106 tables that brought the distance from the best of three ways from 3.5% to 1.0%. The 19 tables became another 1.7% smaller, one of them by 34%.
+
+It isn't free: compressing the 25 datasets takes 2.4% more instructions, most of them on one table of weather data, where more is tried now.
+
+On the 101 new files the total against paq8px went from +7.97% to +7.88%, and the middle file from +15.4% to +14.9%. Diamonds are 16% smaller, a list of routes 5%, a table of forest cover 5%. One got worse,
+`canada.json`, by 12.5%: digits without rows, now coded as tokens, where sorting did better. On 40 made-up files of that kind the same rule made two smaller and none larger, so it stays.
+
+### Ranks: numbers rounded twice
+
+The furthest behind paq8px among the grids was one of air temperatures. The cause has nothing to do with weather: its numbers had been rounded before they were stored in finer steps. Tenths of a degree kept
+as hundredths leave nine of ten values unused, and Fahrenheit turned into Celsius, or a coarse sensor behind a fine scale, leaves gaps of uneven width. A linear forecast lands between the values
+that occur, and pays for it with every number.
+
+So each number is replaced by its place among the values that do occur ([rank.h](fast/rank.h)), in one byte if there are at most 256 of them and else in two. The list of values is sent once, as gaps. What was smooth
+stays smooth, as order is kept, and the whole engine then works on the ranks. It isn't told the type: widths of 2, 4 and 8 bytes in both byte orders are tried, floats by their order as integers.
+
+| | before | with ranks |
+|---|---:|---:|
+| 48 made-up arrays, and 3 real grids that aren't in the wide set | 7,428,993 | 6,645,519 (-10.5%) |
+| the best of the real ones | 287,163 | 205,303 (-28.5%) |
+| all other development files | | the same bytes |
+| the 101 new files against paq8px | +7.88% | +6.78% |
+| the air temperatures | 480,921 | about 302,000 (paq8px: 336,131) |
+
+Detecting it takes 1.35% more instructions over the 25 datasets.
+
+- An estimate chooses, then a trial. In both, windows from the middle misled where only that part had gaps, so two places are coded both ways.
+- Two numbers of 16 bits side by side look like one of 32 with very few values. They are told apart by the count: far more values than either half has.
+- **A fault that only made-up files showed.** 2 of 600 lost data: with a few negative numbers of 8 bytes, a gap is 2^63 or more, and the coder for gaps writes the length in 6 bits. Now another order is tried, or the
+  path refused. The older paths never feed such numbers to that coder.
+
+### Programs and tables: four lists of contexts
+
+The 70 files hold only six programs, so 61 binary files of this system were gathered as a second set (20.8 MB): firmware of 34 makers, libraries,
+kernel modules, fonts, compiled Python, WebAssembly. The engine was 27% behind paq8px on their mean, far more than on the kinds it was tuned on.
+
+| | bytes | mean against paq8px |
+|---|---:|---:|
+| before | 8,059,549 | +27% |
+| four lists of contexts | 7,690,050 | +20.8% |
+| chosen from 16 pieces, and up against the plans for records and numbers too | 7,543,624 | +18.9% |
+| used where it is 6.5% smaller than sorting on a sample, not 10.5% | 7,411,605 | |
+
+**The lists were found together.** A search changed one of three lists at a time and gave each file the list that made it smallest, so the lists
+drew apart by themselves. Half of the files were kept out of it. One came to suit code with instructions of 2 or 4 bytes, one tables, one x86 and
+bytecode. On the files kept out they are 3.2% smaller than the old model for programs with its 16 predictions, so that model is gone.
+
+**Every 4 KB has its own record length.** The files furthest behind weren't code but tables, several in one file, each with records of another length: 24, 48, 12 and 72 bytes in one
+kernel module. The packer looks for the distance at which most bytes come again, in 8 cycles a byte, and sends it. The list for tables
+then knows the column and the bytes above. Kernel modules are 11% to 13% smaller for it, and two tables of data 14%.
+
+**Where to look.** The list was chosen on 8 KB from the middle of the file, and files came out 1.0% larger than with the best list. 16 pieces of 1 KB from all over it leave 0.006%.
+The model had also never been tried against the plans for records. Three firmware files were 9% to 19% smaller with it.
+
+**Time.** Unpacking the 70 files takes about 5% longer, packing 3%. Hard binaries don't reach 100 MB/s: about 70 MB/s packing and 100 unpacking, estimated for 16 threads. The engine before
+was at 80 and 120 there. Two things won time back. Each list and direction is a function of its own, as in one function of 278 KB the compiler gave up on some of its work, and even text took 20% longer. And
+the places of earlier matches lie in lines of 12 that are fetched a byte early, with 8 bits of the hash beside each, so that old data is only
+read where it most likely matches (2% to 3%).
+
+**Prose goes back to sorting.** All of this was timed on the development files, which hold almost no prose. On the 25 datasets the engine had
+become 26% slower at packing and 30% at unpacking, against the version before the model of last bytes. Books and XML were the reason: they
+took 2 to 5 times as long, for 1% to 4%, and `dickens` even came out 2% larger. Two mistakes were behind it. The windows compared the model *with* codes for common words to sorting
+*without* them. And sorting gains more from more data than the model does: on 16 KB the model takes 0.89 to 0.92 of it on novels, but 0.93 to 1.00 on
+the whole file. Now both get the codes, the model has to be at 0.80 on short windows to be taken at once, and what comes closer is prepared first, without its line breaks and
+with its words as codes, and is then the model's only below 0.88. A first try, at 0.80 for all, made one JSON file 28% larger: its windows
+say 0.82, the file 0.78.
+
+| | before | after |
+|---|---:|---:|
+| the 25 datasets, bytes | 4,909,353 | 4,900,936 |
+| packing and unpacking them, on one thread | 2.51 s, 1.97 s | 2.22 s, 1.64 s |
+| 24 texts and novels that nothing was tuned on, bytes | 2,411,650 | 2,391,292 |
+| the 70 development files, bytes | 4,475,288 | 4,475,288 |
+
+
+**What the 101 files showed.** On the wide set this version was 4.7% smaller than the last one scored, and two files were larger: a Chinese novel by 6.1%, and a heart recording by 4.1%.
+Neither kind was in the development sets. So three other Chinese books, two other recordings, and texts in Japanese, Russian and Greek were
+fetched, and showed the same faults:
+
+- For Chinese, the list for code came out best, so the limit for prose wasn't applied. It now holds for all text.
+- The recording's samples, 12 bits each, look like text byte by byte, and the plans for numbers weren't even tried. A first fix counted bytes that
+  no text has. Then a made-up case for the tests had none of those, and was still 35% larger than it should be. What does tell them apart is that samples are close in value to a
+  neighbor at some short distance: they differ by 0.06 to 0.30 of what two bytes at random do, and text of any script by 0.35 or more.
+
+With both, the 101 files take 17,749,207 bytes, and all other files in all sets kept their size.
+
+**What a millisecond buys.** Then the engine was timed against commit cfc401f, the last one published, and not only against a faster state in between. On the 25 datasets it
+was 17% slower at packing and 21% at unpacking. So for each text the bytes saved were divided by the time added, packing and unpacking together:
+
+| | bytes saved for each ms |
+|---|---:|
+| code, logs, markup, most tables | 200 to 600 |
+| `mozilla`, `samba` | 156, 211 |
+| `webster`, `xml`, `nci` | 85, 50, 27 |
+| novels | -1 to 120, half of them under 50 |
+
+The ratio on the windows can't tell the last two rows from the first. The share of the data itself that is saved can, since the time goes by the bytes: `webster` 4.5%,
+`xml` 2.8%, novels mostly 2%, and the JSON file from above 6.0%. So text now goes to the model below 0.82, or below 0.88 if it saves 5% of the data. Other savings cost nothing or next to it:
+the best list is looked for only once the model has a chance, and
+a long match is trusted from 12 bytes on instead of 20 (0.05% larger, 2% to 3% fewer cycles).
+
+**Waiting for a bit.** A build with a measured profile was no faster in total, but it unpacked chained records in 26 ms instead of 39, with the same instructions and as many
+mispredicted jumps. The first explanation, bounds that went through memory, was wrong: with them in registers nothing changed. The reason was a line that had been
+careful to avoid a jump. When a bit is unpacked, one of two new ranges applies, and choosing it by arithmetic makes all that follows wait for the bit. A jump lets the processor go on with
+the likely one, and most bits are likely ones. Nothing in the format changes, and unpacking the 25 datasets takes 9% less time: pictures 15% to 20% less, the star catalog 25%, chained records 35%. In packing
+the bit is known, so there the arithmetic stays.
+
+**Deciding took a fifth of the time.** Of 2,222 ms of packing, 451 went into trials that choose how to code the data. Times vary by half when other programs run, so from here on
+instructions were counted, which hardly vary. Several trials had a known outcome, or none that mattered:
+
+- `jena.csv` was coded as text on four small windows, then on 64 KB, then as a table on 64 and 128 KB with two separators, and then analyzed from the start although the table had won.
+  Now two windows and 32 KB do, only the better separator goes on, and the winner is coded at once. The 32 KB choose no worse than 64: over 41 files where it is close, they lose 0.23% against 0.63%.
+- `reymont` holds differences of numbers, stored as bytes that no text has, so it wasn't taken for text any more, and all four lists were tried.
+- One window settles it for `mozilla` and `ooffice` where the model is far ahead, and for `webster` where it is not near.
+- Text up to 64 KB was coded in every way in full. Tokens and tables only win there where more than one byte in seven is a digit, and the other ways only where lines are wrapped.
+  Without the rest, packing short text is about twice as fast, for 0.2% more bytes.
+
+That is 2.8% of all instructions. Of the 163 files in development three got larger, by 0.3%, 2% and 4%. All others kept their size, and so did all of the 101 new ones.
+
+What failed: dropping a plan that is far behind after the first of three windows. Where a window holds only zeros, 20 bytes against 30 look like a clear lead, and firmware grew by up to 40%. With a limit in bytes
+as well it was still up to 7%, and all of it saved only 2% of the instructions. Trusting shorter matches (0.1% to 0.3% faster, up to 0.5% larger) and choosing tables by how fast they still learn (it doesn't foretell the
+end) failed too.
+
+| | published (cfc401f) | now |
+|---|---:|---:|
+| the 101 files, bytes | 18,896,788 | 17,782,990 (-5.9%) |
+| against paq8px on 100 of them | +14.7% | +8.0% |
+| logs, tables as text, code, programs against paq8px | +42%, +50%, +28%, +36% | +14%, +26%, +16%, +24% |
+| files that got larger | | none |
+| the 25 datasets, bytes | 4,978,251 | 4,921,223 (-1.1%) |
+| instructions to pack the 25 | 28.0 billion | 31.0 billion (+10.6%) |
+| packing them on 16 threads, by turns, machine overloaded by other programs | 47.2 MB/s | 44.3 MB/s |
+| unpacking them | 47.8 MB/s | 47.6 MB/s |
+
+Packing is still about 6% to 10% slower than before. Most of that is the model at work in `mozilla` and `samba`, which it makes 20% and 24% smaller.
+
+**Where contexts change, in sorted data.** Rows are sorted by the text that follows, so from the counts alone the decoder could know which character each row begins with, and in part how many rows
+share the next ones too. Neither bsc nor this engine uses that. The most it could give was measured on 8 texts, by telling the coder the truth: the first character saves 0.06%, the distance to the
+next change of 2, 3 or 4 characters 0.04%, 0.10% and 0.21%, and the last three with the first character together 0.23%. The recent ranks and runs say nearly all of it already, so it wasn't built.
+
+What did not help: starting weights learned for each list (0.1%); a third dimension for the tables in a color profile, or likeness at more
+than 8 KB, two guesses about the file that is furthest behind (+66%) that measuring refuted; asking the first question more or less often.
+
+### Pictures by the value, not by the bit
+
+The old picture coder coded what was left of one prediction, a yes or no at a time. The new one ([fast/pixel.h](fast/pixel.h)) has four experts, each with a prediction and
+a measure of how far off it has been nearby: the fitted plane of 39 neighbours, that with what a second predictor learns from pixel to pixel, the median, and the plain gradient. Each gives a bell curve
+with heavy tails (a t-distribution with 2 degrees of freedom, whose sum has a closed form), so all four can be asked for any range of values, and a pixel takes a step of 16 ways for each 4 bits.
+
+Eleven pictures from other sources (aerial and satellite photos, textures, written characters, small photos in one file) take 6.1% less, at the same speed. The four among the 25 datasets take 0.7% to 1.6% less.
+
+**A number too small to see cost a third of the time.** The coder needed 710 cycles a pixel where its instructions suggested 480. Three explanations were tested and were wrong (a jump guessed wrong, a load
+that waits for a store, a value read back too soon). What found it was leaving out each write in turn: the shares of experts that are never right shrank by a constant factor until they were
+denormal, and the processor handles each operation on such a number by restarting its pipeline. Each share now keeps at least 0.002, which costs no bytes.
+
+**Bands go on from a common start.** With several threads a picture is cut into bands. Each used to start with nothing learned, and a small picture grew by up to 13%. Now a
+first band of 1/32 of the rows is coded alone, and the others start with a copy of what it learned, though not with its last rows: those are far from theirs, and taking them over made most pictures larger.
+
+**Which picture?** Small windows hold only a few rows of a wide picture. Its first row has nothing above it, so the trials left it out, and never counted it. A wave stored as angles came out at 9,552
+bytes instead of 6,540 for that. It counts once now, and data of up to 256 KB whose plans come close is coded in full by each.
+
+### One file on many threads
+
+The rates above are for many inputs at once. **One large file ran mostly on one thread, at 3 to 16 MB/s**, on any number of threads, because the models for text, records and last bytes go through the data in order.
+That was true of all versions so far, and it had not been written down here. On 13 whole files (Silesia and a weather table, 254 MB) with 12 threads:
+
+| | bytes | pack | unpack |
+|---|---:|---:|---:|
+| in one part | 36,371,628 | 17 MB/s | 19 MB/s |
+| in parts, each with a copy of the model after the first | 36,781,504 | 39 MB/s | 57 MB/s |
+
+From 2 MB on, the first sixteenth (256 KB to 2 MB) is coded alone. All other parts start from a copy of the model as it is then, as if their bytes came right after. So each has learned the language, the column
+widths and the weights, and misses only what is special to the parts in between. That costs 1.1% in total, most for `xml` (9.8%), whose sections repeat each other from far away. On one thread there is one part.
+The number of parts is in the stream, so any number of threads can unpack it.
+
+**Long data is chosen by where it is heading.** Sorting gains more with length than the model does, and windows don't show it: `nci` was given to the model, and took 31% more than by sorting. For data over 8 MB,
+both now code a 128th and a 32nd of it, and the step between these is carried on for the doublings that are left. For `nci` this predicts 1.04 for the model against sorting, which is what the whole file gives.
+
+What did not help: finding long repeats first and coding them apart (at most 1%, and nothing without parts); tables four times as large for large files (1% to 2% smaller, 5% to 20% slower).
+And sorting on 16 threads on a machine that is busy took 4 to 8 times as long as on 8, as all threads wait for the slowest at each step. It uses 8 at most now.
+
+### A fit that a few odd rows can't spoil
+
+The weights that predict a column of numbers from the others come from least squares over 4,096 rows, and one odd row can spoil them: a table with one row cut short came out 22% larger, as that row's numbers
+stood in the wrong columns. Squares count the largest misses most. So where the misses have heavy tails (the logarithm of their mean square lies more than 1.4 bits above the mean of their logarithms; it is 0.9
+for a bell curve), the fit is done again twice, with each row weighed by 1 / (1 + (miss / typical miss)^2), as robust statistics does. It is kept if the logarithms of the misses add up to less.
+
+| | before | after |
+|---|---:|---:|
+| weather-14ch | 106,595 | 105,782 |
+| jena.csv, without the search for where rows begin, which cost time for nothing in tables from text | 72,280 | 59,220 |
+| ecg-200 | 359,538 | 358,577 |
+
+For pictures the same gave 0.05%, so it isn't used there.
+
+**Two ways of coding a table that come close** (within 5% on a part) are now compared on all of it, up to 1 MB. One table of shuttle sensors was 10.7% larger for being judged by its first 128 KB.
+
+Not worth it: choosing among the lists for binary data on smaller samples, or with less in doubt (3% fewer instructions on binary files and 0.005% more bytes, but 21% more on one test's wide table); and searching
+for rules between columns in two steps, or their degree on fewer rows (at most 0.5% fewer instructions, and up to 15% more bytes on 6 of 99 made-up tables that follow physical laws).
+
+### Whole files, not slices
+
+The benchmark holds the first MiB of each file or less, as paq8px takes a minute per MiB. On the whole files the comparison is a different one. paq8px -8 (one thread, 17 to 25 KB/s) against ours on 12 threads:
+
+| File | What it is | MB | Ours | bsc | paq8px -8 | Ours against paq8px |
+|---|---|---:|---:|---:|---:|---:|
+| sao | a star catalog | 7.3 | 2,067,085 | 4,679,764 | 3,726,975 | -44.5% |
+| jena_climate.csv | weather, CSV | 43.2 | 2,589,466 | 8,948,154 | 3,375,034 | -23.3% |
+| mr | MRI pictures | 10.0 | 1,536,500 | 2,206,012 | 1,819,380 | -15.5% |
+| osdb | a database table | 10.1 | 1,797,682 | 2,224,780 | 2,008,025 | -10.5% |
+| x-ray | an X-ray picture | 8.5 | 3,490,563 | 3,756,584 | 3,530,580 | -1.1% |
+| dickens | English prose | 10.2 | 2,044,634 | 2,259,134 | 1,889,651 | +8.2% |
+| reymont | a Polish book in PDF | 6.6 | 828,915 | 982,364 | 716,142 | +15.7% |
+| nci | chemical tables, text | 33.6 | 877,976 | 1,210,336 | 720,985 | +21.8% |
+| webster | a dictionary, HTML | 41.5 | 5,997,444 | 6,448,532 | 4,586,384 | +30.8% |
+| ooffice | a Windows DLL | 6.2 | 1,705,323 | 2,559,108 | 1,259,389 | +35.4% |
+| xml | XML files in a tar | 5.3 | 349,814 | 393,180 | 246,322 | +42.0% |
+| samba | source code in a tar | 21.6 | 2,528,188 | 3,909,928 | 1,597,129 | +58.3% |
+| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 10,117,025 | 15,907,194 | 6,365,579 | +58.9% |
+| **All** | | 255 | **35,930,615** | 55,485,070 | 31,841,575 | **+12.8%** |
+
+**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file is packed at 17 to 52 MB/s with 12 threads and restored at 18 to 140 (with other programs running).
+The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a model of its own, which costs 1% to 5% in size.
+
+**Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60%. About 90% of the
+output there are bytes that no earlier match foretells, at 3.3 bits each. paq8px mixes hundreds of contexts for them, at 0.02 MB/s. Ours has 12, and 32 would save about 10% at three times the cost.
+
+**Larger tables for long data.** The byte model kept at most 2^15 slots of counters for each context and 2^16 last bytes, which suits a file of 1 MB and the cache. Programs of 20 MB fill them many times over.
+
+| Tables | mozilla, first MiB | samba and mozilla, whole | 214 development files, most of 1 MB | Packing | Unpacking, 12 threads |
+|---|---:|---:|---:|---:|---:|
+| twice as large | -0.8% | -1.3% | -0.2% | as fast | 4% to 12% slower |
+| four times | -1.3% | -2.1% | -0.3% | as fast | 13% to 21% slower |
+
+On one thread the slowdown is at most 7% and 13%. Twice as large is used from 2 MB on. Below that nothing changes: small files run by the dozen, share one cache, and gain the least.
+
+**Similar pieces together.** An archive holds files of different kinds, and the model has to learn again wherever the kind changes. So the data was cut into pieces of 32 KB, and each piece was put into the group whose statistics of byte pairs
+take the fewest bits for it. Nothing of this is in the engine yet. Two groups, at the same number of threads (1, 4 and 12) as the file it is compared with:
+
+| | mozilla | ooffice | samba |
+|---|---:|---:|---:|
+| The groups one after the other, as one stream | -1.3%, -1.8%, -2.6% | none | -0.7%, -0.5%, -0.5% |
+| Each group a stream of its own, on threads of its own | -2.6%, -2.4%, -2.8%, and up to 1.5 times as fast | +0.2%, +0.4%, +0.7% | +2.9%, +3.1%, +3.4% |
+
+More groups did worse. On the development files of 1 MiB at most, choosing the best of four ways for each file with hindsight saves 0.26% in all, nearly all of that in one file. (A first comparison said -4.5% for mozilla: the groups had run on 4 threads and
+the file on 12, and more threads cut long data into more parts, which costs up to 3.5%.)
+
+### A table that looked like a picture
+
+One of the 101 new files got a third larger with these changes, from 696,196 to 927,339 bytes: taxi.parquet, whose packed columns are opened and then coded together. In the short windows of the trials a picture
+of 17 pixels in a row came out 4% ahead of sorting, and on all of it 45% behind the model by last bytes, which knows more the more it has seen. Numbers and records were compared with that model once more on two
+other windows, and pictures weren't. Now they are if their rows are short enough to be a table's. On 214 development files that changes one, which gets 1.3% smaller, and true pictures stay pictures (the model takes
+1.8% to 19.5% more there). The file comes to 646,934 bytes. As it led to this rule, it no longer counts as unseen.
+
+### What the smaller files cost in packing time
+
+The changes since the published version (commit cfc401f) made the 214 development files 7.8% smaller, and packing took 26% more processor cycles. Half of that is the byte model, which more files get, and which is what makes them
+smaller. The other half was trying things out and throwing them away. What was cut, on the development files:
+
+| Cut | Instructions, packing | Size |
+|---|---:|---:|
+| What a trial coded in full is kept, and not coded once more; ways for text that are far behind after one window aren't tried on others; what isn't text isn't compared with sorting, which never won | about -4% | +0.001% |
+| The second round of trials takes at most a sixth of the data | -0.5% | none |
+| The first windows for text are 5 KB and not 8, those of the first round 2.5 KB and not 4 | -3.5% | +0.002% |
+| Rules between columns that were found on a part of a table are only fitted again on all of it, if the part was at least an eighth | -0.1%; -14% for jena.csv | +0.001%; +0.45% for jena.csv |
+
+Together: 8.1% fewer instructions for 0.004% more bytes. On the 25 datasets it is only 0.5%, since few of them are text. So packing still takes more time than in the published version, as the README's table of speeds shows.
+
+What didn't pay:
+
+- One decision for the next eight bytes of a long match, in the byte model. A match that goes on costs 130 to 190 cycles a byte, and is 57% to 70% of nci and of a database dump, so it looked like a third of the time. The dump was unpacked 9%
+  faster for 0.3% more bytes, but over 78 texts nothing was faster and files got 0.06% to 0.7% larger. An older model had shown the same.
+- Smaller windows still: 2 KB in the first round made one raster 5% larger, 24 KB instead of 32 for tokens made tables of numbers up to 51% larger, and 8 KB in the second round one weather record 22%.
+- Telling from windows that the byte model will hardly gain. On 128 KB of nci it takes a third less than sorting, and on all of it 5% less. Other files with the same windows end up a third or more smaller, so no rule told them apart.
+- A narrower search for sound: 2% to 4% faster for 0.1% to 0.9% more bytes.
+- Reusing the rules between columns from any part, however small. On the 1 MiB slice of jena.csv that cost 0.45%. On all 43 MB, where 224 KB had been looked at, it cost 5.6%, and only the comparison on whole files showed it.
+- Keeping only the two best of the five lists of contexts after the first 4 KB. On 55 files the right one was always among them, and it saved 1.5%. Then a test with made-up tables of 255 and 256 bytes a row came out 21% larger: the right list was third there, 1.35%
+  behind. The test's limit had been set for another reason, and 214 development files hadn't shown the fault. Since then, a change to the search is also compared on all 152 test cases, which cover shapes that no file here has.
+
+Both of the last two looked harmless on the 214 development files. So a change to the search now has to pass the test cases and the whole files too.
+
+Two mistakes of measuring are worth keeping in mind. A script that left the output of the version before in place hid that a new version crashed on five files, and counted the crashes as time saved. And several `perf record` at once can record nothing at all
+without saying so.
+
+### One better list for text, and what the lead of paq8px is made of
+
+Binary data has four lists of contexts in the byte model, and all text shares one. The same kind of search as for the binary lists was run on 59 streams of code, logs, tables, JSON and markup, every other one kept out. Sizes against the list
+in use until then, on the streams kept out:
+
+| | mean | bytes |
+|---|---:|---:|
+| the best single list | -0.8% | -0.8% |
+| three lists, the best one for each stream | -1.2% | -1.4% |
+| four lists | -1.2% | -1.6% |
+| three lists, chosen by a trial of 4 KB for each | -0.4% to -0.6% | |
+
+A short trial shows how a list starts and not how it goes on, so choosing loses half of the gain and takes time. The single list is free, and the engine has it now: 0.46% smaller over 78 development texts at the same speed. New in it are
+the whole field above, the last four signs that are neither letters nor digits, and two bytes of the line above. The column no longer selects weights; the field and the place in it do.
+
+Two more changes came with it. For binary data the weights now learn at 0.016 instead of 0.006: 0.25% smaller on 98 binary files, and 0.7% for mozilla, on which nothing was tuned. And a trial whose rival's size is known stops as soon as it
+has written more than that, which can't change what is chosen. It saves little, 9% of the packing time for kennedy.xls and 0.5% over the 25 datasets, since the rivals are mostly close.
+
+Long data is coded in parts, one for each thread, and each part more takes some 50 bytes. That showed on a log of 2.2 MB that packs to 2.8 KB: 16 threads made it 14% larger than one. So the first part now tells how many parts the data bears, at least two after the
+first. The log is 3% larger than with one thread, and takes 160 ms instead of 120. None of the real files that we have is affected.
+
+**No single idea carries the lead of paq8px.** On three binaries that it packs 28% to 29% smaller (RxJava's classes, a type library, an SQLite database), its models were switched off one at a time. None costs it more than 2.6%. By the cost of each byte, its
+lead lies everywhere: on numbers, on names, and where a context has just failed. It also grows as a file goes on, from 1.13 to 1.28 times its size over the sixths of a JSON file. That looked like counters that forget too soon, but it isn't
+that:
+
+| Tried | Size |
+|---|---:|
+| Counters rounded by a changing threshold, as pictures are dithered, so that 12 bits can move by less than a step | -0.02% to -0.03% |
+| The same with a slower last rate, 1/40 or 1/60 instead of 1/28 | +0.0% to +0.25% |
+| Eight times as much room in the tables, which wouldn't fit the cache | -0.4% to -1.0% |
+| New counters that start from the counters of a shorter context | 0.0% to +1.3% |
+| Counters of the short contexts that expect the matched byte from the start | -0.1% |
+| The next step of a number (twice the last byte less the one before) as a context's second guess, for each context and list | -0.1% to +0.1% |
+| A new search for the four binary lists, with more features and what selects the weights | -0.3% to -0.4% on its own files, 0.0% to +0.2% on those kept out |
+
+If every weight began where it ends on the same file, text would be 2.3% to 2.9% smaller, and if all but the hashed tables did, 9% to 11%. Those are bounds that no choice of starting values can reach, since they know the file.
+
+**Order of the pieces, once more.** The two groups of similar pieces from "Whole files, not slices" were tried inside the byte model on five archives of this system's files. With 8 threads they are 0.3% smaller on average (from -1.3% to +0.2%), with one thread not at all. So most of what was
+seen for mozilla came from other paths taken along the way. A first part made of pieces from all over the data, from which all threads go on, was between 1.2% larger and 0.5% smaller. Neither is in the engine. Threads cost these archives 1% to
+7% in size.
+
+### Two faults found by the build with memory checks, before they were published
+
+- The vector code stored 32 bytes to an address that the compiler may align to 16 only. It is aligned now.
+- A probability mass could get slightly below zero from rounding, and then wrapped around as a whole number. Each has a floor now.
+
+### Four lists again, with a memory for rows
+
+The lists for binary data were learned anew, four of them, with three new kinds of context:
+
+- **The row length at every byte.** The packer sent the record length for each 4 KB. Now both sides follow it as they go: 64 counters say how often a byte has equalled the one
+  1 to 64 places back, each fading, and the best is the length until another is clearly better.
+- **Entries kept as differences.** For some contexts the byte that followed last time is kept as a difference to the byte a row above, so a counter that goes up by one is foretold at its next value, which has never been seen.
+- **The carry**: whether the lower byte of a number has just wrapped, so the byte that comes should be one more than above.
+
+The 61 binary files take 0.85% less, files of timestamps 10%, a type library 12%. Unpacking takes 5% to 8% more instructions for them.
+
 ### Faults that the benchmark could not show
 
 On 2026-12-23 the engine turned out not to be lossless on some inputs outside the benchmark. All of the following are fixed, and
@@ -713,6 +1170,13 @@ forge.py had missed them for two reasons. It never made deflate streams, and it 
 memory is mostly the same. Now it makes them, and it runs the two directions in two processes whose fresh memory is filled with different
 values. With that, 70 of 6,000 inputs failed on the old build, and none on the new one.
 
+On 2026-12-24 forge.py found one more, in cfc401f and before. For text with numbers, the engine puts one byte in place of each number and codes the numbers as a table, with a row for each byte that ends rows. It finds that byte by trial, and in one input out of
+thousands it chose the digit 7. The compressor then counted a row for every 7 in the text, but the decoder only for those that weren't part of a number. The rest of the table was memory that was never written. If that was zero, the file came back, and else it
+didn't. Now a digit is refused, and only the rows that were filled are coded.
+
+It was rare because the search seldom picks a digit, so more made-up inputs would hardly have helped. The new test calls this coder with each of the 256 bytes as the end of rows, and shows the fault for all ten digits. clang's memory sanitizer, which reports every
+use of memory that was never written, then found no other in 153 test cases and 214 pieces of real files, both ways.
+
 ### Whole paths that were never tried
 
 The last run of forge.py, on a build with memory checks, found another fault, also in commit 61cd26c. Where chained records have no fields, only a head with a length and
@@ -730,6 +1194,19 @@ With both, everything is reached but debug output, batch mode, a coder that only
 back all of 40,000 new inputs, 33,000 of them restored by a build for other processors. The memory-checking build found one more place where whole numbers could overflow, in
 a score that only the compressor uses. It gave no wrong output, and is defined now.
 
+### Damaged and hostile files
+
+The decoders took their input on trust. Of 1,000 packed files that were damaged on purpose, 374 made a build with memory checks report a fault or ran on without an end.
+Now every number that a stream names is checked before it is used, a decoder that reads past the end of its input stops, and anything that no compressor writes is
+refused. After that, 12,000 damaged files in a process each and 159,000 more in one process gave no fault, the slowest in 1.2 s. The packed bytes are the same as before on
+all datasets, and speed is the same within the noise.
+
+- What isn't covered: a file can still claim any size that the machine is able to allocate, and what was allocated is not given back after a fault. A path's rarer lines may
+  never have been reached.
+- **Reading each decoder for this found another loss of valid data**, in commit cfc401f and before. Chained records with more than 256 columns, where a column
+  beyond the 256th decides a later one: its number was cut to 8 bits, so the file could be packed but not unpacked. The checksum noticed, so nothing wrong was written.
+  A test makes such a table now. forge.py makes wide records too (`wide`), but meets this fault only about once in 300, so it is the reading that found it, not chance.
+
 ### What the port to Rattle found
 
 The first real piece to move to Rattle was the decoder of those streams ([engine/deflate](../engine/deflate)), because the faults had been there. It found two more on the
@@ -740,8 +1217,19 @@ same day, that all tests and 92,000 made-up inputs had missed:
 | The search for the nearest match could find the string that it started from, since zlib's look at the next byte had entered it already. It then said "none". | Rattle's arithmetic is checked, and stopped at a distance below zero on the first real file. C went on. | No wrong output, as both sides did it. Streams of a packer that starts afresh now and then: 57,062 to 43,362 bytes. One PDF: 313,788 to 298,906 |
 | The vector code compares eight prices where six exist, and the two that fill up cost less than "impossible". Near a block's end one of them could win. | The port and the C decoder disagreed on 18 of 3,000 made-up inputs. | A stream made with AVX-512 couldn't be restored without it, or the other way around |
 
-The first changes what the notes say, so the stream's marker is FST3 now, and older streams are refused. forge.py takes a second build that restores what
+The first changes what the notes say, so the stream's marker became FST3, and older streams are refused (it is FST4 since the byte model and the parts). forge.py takes a second build that restores what
 the first one made, for the second kind. No proof was needed for either: checked arithmetic and a second, independent decoder were enough.
+
+**The last three models of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
+
+- The grid coder weighs its twelve predictions by 2^40 / (error^2 + 1), in whole numbers. Next to a few wild numbers in 32-bit data all errors can be over 2^20, so all weights are 0, and
+  the division by their sum stopped the program. Only packing could meet it, so no file was lost. The prediction that is least far off is used then.
+- `cos`, `sin` and `pow` are rounded as each library likes, so a file could come back changed on another machine. A wave is now turned step by step with sums and products from
+  the cosine and sine of one step, twice as far each time, which takes 8 bytes more for each wave.
+
+The port restores all 220 made-up pictures, waves and polynomials that Python packed, and
+978 pieces of the 34 datasets, one for each model and each back end that takes it, and the 34 datasets whole. The other way round, Python restores everything that the port packs: 2,526 pieces of the datasets in every way that the port has, 72,704 packed files
+of 1,200 made-up inputs, the 34 datasets whole (9,305,289 bytes against Python's 9,306,657), and the 101 new files.
 
 ### Choosing better
 
@@ -797,10 +1285,11 @@ a variogram, which would be cheaper to find than by least squares, took up to 62
 - The benchmark was used for tuning. The held-out data above is the check that the tuning
   generalizes.
 - `waves` and `piecewise` compute their predictions in floating point, and so does the grid's
-  per-pixel least squares (in C, built with `-ffp-contract=off`). Encoder and decoder agree on the
-  same machine and build, but nothing guarantees it across machines. Every other model is integer
-  arithmetic; the grid's per-block weights are fitted in floats but sent as integers. A Rattle
-  version would use integers or Rattle's verified floats.
+  per-pixel least squares (in C, built with `-ffp-contract=off`). They use nothing but sums,
+  products, quotients and square roots, one at a time, and each of these is rounded the same on any
+  machine. Until 2026-12-24 the first two also used `cos`, `sin` and `pow`, whose last bit depends on
+  the processor and on numpy's version. Files from before are still read by the old way, which is right
+  where numpy rounds as it did then.
 
 ## What this means for the Rattle engine
 

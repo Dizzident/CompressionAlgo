@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from engine import compress, decompress  # noqa: E402
 from engine.codec import ALL_BACKENDS, Candidate  # noqa: E402
-from engine.models import MODELS, analyze  # noqa: E402
+from engine.models import BY_ID, MODELS, Shape, analyze  # noqa: E402
 
 
 def sine16(n: int) -> bytes:
@@ -93,3 +93,48 @@ def test_generators_are_found():
         m = next(m for m in MODELS if m.name == model)
         assert m.configs(data, analyze(data)), name
     assert len(compress(INPUTS["mt19937"])) < 3000
+
+
+def test_grid_with_wild_numbers():
+    """A few wild numbers side by side, too few to raise the scale: near them every guess is so far off that none weighs anything."""
+    g = np.random.default_rng(1)
+    x = np.cumsum(g.integers(-3, 4, (400, 64)), axis=1) + np.arange(400)[:, None]
+    x[50:53, 20:26] = g.integers(-(2**31), 2**31 - 1, (3, 6))
+    data = x.astype("<i4").tobytes()
+    grid = next(m for m in MODELS if m.name == "grid")
+    header, streams = grid.encode(data, (Shape(4, 1, 0), 64, 0, 16384))
+    assert grid.decode(header, streams, len(data)) == data
+
+
+@pytest.mark.parametrize("name", ["piecewise", "waves"])
+def test_streams_from_before(name):
+    """These two were packed with pow(), cos() and sin() at first, under other numbers."""
+    data, before = INPUTS["sine16"], {"piecewise": 8, "waves": 10}[name]
+    cfg = {"piecewise": (Shape(2, 1, 0), 64, 3), "waves": (Shape(2, 1, 0), 4)}[name]
+    old = BY_ID[before]
+    if name == "waves":
+        sent, old.sent = old.sent, lambda p: p
+    try:
+        cand = Candidate(old, cfg, *old.encode(data, cfg))
+    finally:
+        if name == "waves":
+            old.sent = sent
+    cand.code(ALL_BACKENDS)
+    blob = cand.blob(len(data), ALL_BACKENDS)
+    assert blob[0] == before and decompress(blob) == data
+    assert name not in [m.name for m in MODELS if m.id == before]
+
+
+def test_damage_is_noticed():
+    """`compress` adds a checksum, so that no wrong bytes are handed out as if they were right; blobs without one are still read."""
+    data = INPUTS["sine16"]
+    blob = compress(data)
+    assert decompress(blob) == data
+    assert decompress(bytes([blob[0] & 127]) + blob[1:-4]) == data
+    for at in range(0, len(blob), max(1, len(blob) // 60)):
+        hurt = blob[:at] + bytes([blob[at] ^ 4]) + blob[at + 1:]
+        try:
+            back = decompress(hurt)
+        except Exception:  # noqa: BLE001  whatever it stumbles over, it said so
+            continue
+        assert back == data, at

@@ -1,0 +1,142 @@
+//! Formulas in doubles: a polynomial for each segment, or one sum of waves for all of the data. Both are made of sums and products
+//! alone, in the same order as in `prototype/engine/models.py`, so that they come out the same on any machine.
+
+use crate::reader::Reader;
+use crate::words::{cut, from_planes, join, shape, unzigzag, Shape};
+
+const FLOAT: usize = 8;
+
+fn double(bytes: &[u8], i: usize) -> f64 {
+    let at = i * FLOAT;
+    f64::from_bits(u64::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4], bytes[at + 5],
+                                       bytes[at + 6], bytes[at + 7]]))
+}
+
+fn single(bytes: &[u8], i: usize) -> f64 {
+    let at = i * 4;
+    f32::from_bits(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])) as f64
+}
+
+/// The words of a channel: what the formula says, and what it was off by.
+fn corrected(planes: &[Vec<u8>], s: &Shape, says: &[f64]) -> Option<Vec<u64>> {
+    let mut x = from_planes(planes, s)?;
+    for i in 0..x.len() {
+        x[i] = cut(unzigzag(x[i]).wrapping_add(says[i].round_ties_even() as i64 as u64), s.width);
+    }
+    Some(x)
+}
+
+/// The powers of each place in a segment.
+pub fn powers(segment: usize, degree: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(segment * (degree + 1));
+    for i in 0..segment {
+        let t = (i as f64 - (segment - 1) as f64 / 2.0) / segment as f64;
+        let mut v = 1.0f64;
+        for _ in 0..degree + 1 {
+            out.push(v);
+            v = v * t;
+        }
+    }
+    out
+}
+
+/// What the polynomials say, given their weights as floats of 4 bytes.
+pub fn polynomials(weights: &[u8], segment: usize, degree: usize, rows: usize) -> Vec<f64> {
+    let powers = powers(segment, degree);
+    let mut says = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let mut sum = 0.0f64;
+        for j in 0..degree + 1 {
+            sum = sum + single(weights, i / segment * (degree + 1) + j) * powers[i % segment * (degree + 1) + j];
+        }
+        says.push(sum);
+    }
+    says
+}
+
+/// A polynomial for each segment, of a degree up to 8.
+pub fn pieces(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let s = shape(&mut r, size)?;
+    let segment = r.size()?;
+    let degree = r.size()?;
+    let side = 1 + s.channels * s.width;
+    if segment < 1 || segment > 1 << 20 || degree > 8 || s.width > 4 || streams.len() < side + s.channels {
+        return None;
+    }
+    let count = (s.rows + segment - 1) / segment;
+    let mut columns = Vec::new();
+    for c in 0..s.channels {
+        let weights: &[u8] = &streams[side + c];
+        if weights.len() < 4 * count * (degree + 1) {
+            return None;
+        }
+        let says = polynomials(weights, segment, degree, s.rows);
+        let from = 1 + c * s.width;
+        columns.push(corrected(&streams[from..from + s.width], &s, &says)?);
+    }
+    join(&streams[0], &columns, &s)
+}
+
+/// The cosines and sines of 0, 1, .. steps, from those of one step: what there is so far is turned on, twice as far each time.
+pub fn turns(cosine: f64, sine: f64, many: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = Vec::with_capacity(many);
+    let mut b = Vec::with_capacity(many);
+    let mut c = cosine;
+    let mut s = sine;
+    if many > 0 {
+        a.push(1.0f64);
+        b.push(0.0f64);
+    }
+    while a.len() < many {
+        let n = a.len();
+        let more = if n < many - n { n } else { many - n };
+        for i in 0..more {
+            let x = a[i];
+            let y = b[i];
+            a.push(x * c - y * s);
+            b.push(x * s + y * c);
+        }
+        let twice = 2.0 * c * s;
+        c = c * c - s * s;
+        s = twice;
+    }
+    (a, b)
+}
+
+/// What a constant and some waves say, given as doubles: the constant, and for each wave the cosine and the sine of a step, and their weights.
+pub fn summed(numbers: &[u8], rows: usize) -> Vec<f64> {
+    let mut says = vec![double(numbers, 0); rows];
+    for w in 0..(numbers.len() / FLOAT - 1) / 4 {
+        let at = 1 + 4 * w;
+        let (cosines, sines) = turns(double(numbers, at), double(numbers, at + 1), rows);
+        let a = double(numbers, at + 2);
+        let b = double(numbers, at + 3);
+        for i in 0..rows {
+            says[i] = says[i] + (a * cosines[i] + b * sines[i]);
+        }
+    }
+    says
+}
+
+/// A constant and some waves.
+pub fn waves(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let s = shape(&mut r, size)?;
+    let side = 1 + s.channels * s.width;
+    if s.width > 2 || streams.len() < side + s.channels {
+        return None;
+    }
+    let mut columns = Vec::new();
+    for c in 0..s.channels {
+        let numbers: &[u8] = &streams[side + c];
+        let count = numbers.len() / FLOAT;
+        if count < 1 || (count - 1) % 4 != 0 {
+            return None;
+        }
+        let says = summed(numbers, s.rows);
+        let from = 1 + c * s.width;
+        columns.push(corrected(&streams[from..from + s.width], &s, &says)?);
+    }
+    join(&streams[0], &columns, &s)
+}

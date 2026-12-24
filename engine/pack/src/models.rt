@@ -1,0 +1,401 @@
+//! The models of `prototype/engine/models.py`, in the direction that packs: each turns data into a header and streams.
+
+use crate::curves;
+use crate::numbers::{channel, to_planes, zigzag, Shape};
+use crate::pictures;
+use crate::random;
+use crate::size_bytes;
+use crate::squares::Squares;
+
+const BLOCK: usize = 4096;                   // words that share the weights of a recurrence
+
+pub struct Candidate {
+    pub id: u8,
+    pub header: Vec<u8>,
+    pub streams: Vec<Vec<u8>>,
+    pub coded: Option<usize>,                // a stream that is coded already
+}
+
+/// A model with its settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Way {
+    Plain,
+    Alphabet,
+    Shuffle(Shape),
+    Differences(Shape, usize),
+    Xor(Shape),
+    Recurrence(Shape, usize),
+    Records(u8, u8),
+    Bits,
+    Twister,
+    Congruence,
+    Picture(Shape, usize, bool),
+    Grid(Shape, usize, usize, usize),
+    Pieces(Shape, usize, usize),
+    Waves(Shape, usize),
+}
+
+impl Way {
+    /// Whether it leaves what it doesn't foretell of numbers, so that how often each byte occurs tells how good it is.
+    pub fn of_numbers(&self) -> bool {
+        match self {
+            Way::Differences(..) | Way::Xor(..) | Way::Recurrence(..) | Way::Pieces(..) | Way::Waves(..) | Way::Picture(..) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Those worth an estimate, but for the grid coder.
+pub fn ways(data: &[u8], periods: &[usize], shapes: &[Shape]) -> Vec<Way> {
+    let mut out = vec![Way::Plain];
+    let mut used = [false; 256];
+    let mut distinct = 0;
+    for &b in data {
+        if !used[b as usize] {
+            used[b as usize] = true;
+            distinct += 1;
+        }
+    }
+    if distinct <= 16 {
+        out.push(Way::Alphabet);
+    }
+    for (end, mark) in separators(data) {
+        out.push(Way::Records(end, mark));
+    }
+    out.push(Way::Bits);
+    out.push(Way::Twister);
+    out.push(Way::Congruence);
+    for &s in shapes {
+        if s.width > 1 {
+            out.push(Way::Shuffle(s));
+        }
+        for order in 1..4 {
+            out.push(Way::Differences(s, order));
+        }
+        out.push(Way::Xor(s));
+        if s.width <= 4 {
+            out.push(Way::Recurrence(s, 2));
+            out.push(Way::Recurrence(s, 8));
+            out.push(Way::Recurrence(s, 32));
+            for segment in [16usize, 64, 256] {
+                for degree in 1..4 {
+                    out.push(Way::Pieces(s, segment, degree));
+                }
+            }
+            if s.width == 2 && s.channels <= 2 {
+                out.push(Way::Waves(s, 1));
+                out.push(Way::Waves(s, 4));
+                out.push(Way::Waves(s, 16));
+            }
+            for row in pictures::rows(&s, periods) {
+                out.push(Way::Picture(s, row, false));
+                if s.width == 1 && (s.channels == 3 || s.channels == 4) {
+                    out.push(Way::Picture(s, row, true));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pictures that the grid coder may code, each once: of two starts, the later one, which leaves a header out.
+pub fn grids(periods: &[usize], shapes: &[Shape]) -> Vec<(Shape, usize, usize)> {
+    let mut out: Vec<(Shape, usize, usize)> = Vec::new();
+    for &s in shapes {
+        if s.width > 4 {
+            continue;
+        }
+        for row in pictures::rows(&s, periods) {
+            for colors in 0..if s.width == 1 && (s.channels == 3 || s.channels == 4) { 3 } else { 1 } {
+                let mut known = false;
+                for other in out.iter_mut() {
+                    let o = other.0;
+                    if o.width == s.width && o.channels == s.channels && o.lead % s.width == s.lead % s.width && other.1 == row
+                        && other.2 == colors {
+                        known = true;
+                        if s.lead > o.lead {
+                            other.0 = s;
+                        }
+                    }
+                }
+                if !known {
+                    out.push((s, row, colors));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// None if the data doesn't fit the model.
+pub fn encode(data: &[u8], way: &Way) -> Option<Candidate> {
+    match *way {
+        Way::Plain => Some(Candidate { id: 1, header: Vec::new(), streams: vec![data.to_vec()], coded: None }),
+        Way::Alphabet => Some(alphabet(data)),
+        Way::Shuffle(s) => words(data, 5, &s, 0),
+        Way::Differences(s, order) => words(data, 6, &s, order),
+        Way::Xor(s) => words(data, 7, &s, 0),
+        Way::Recurrence(s, order) => recurrence(data, &s, order),
+        Way::Records(end, mark) => records(data, end, mark),
+        Way::Bits => random::bits(data),
+        Way::Twister => random::twister(data),
+        Way::Congruence => random::congruence(data),
+        Way::Picture(s, row, green) => pictures::simple(data, &s, row, green),
+        Way::Grid(s, row, colors, area) => pictures::grid(data, &s, row, colors, area),
+        Way::Pieces(s, segment, degree) => curves::pieces(data, &s, segment, degree),
+        Way::Waves(s, many) => curves::waves(data, &s, many),
+    }
+}
+
+/// At most 16 distinct bytes, at 1, 2 or 4 bits each.
+fn alphabet(data: &[u8]) -> Candidate {
+    let mut code = [0u8; 256];
+    let mut used = [false; 256];
+    for &b in data {
+        used[b as usize] = true;
+    }
+    let mut table: Vec<u8> = Vec::new();
+    for b in 0..256 {
+        if used[b] {
+            code[b] = table.len() as u8;
+            table.push(b as u8);
+        }
+    }
+    let bits: usize = if table.len() <= 2 { 1 } else if table.len() <= 4 { 2 } else { 4 };
+    let each = 8 / bits;
+    let mut packed = Vec::with_capacity(data.len() / each + 1);
+    for group in data.chunks(each) {
+        let mut v: u32 = 0;
+        for k in 0..each {
+            v = v << bits | if k < group.len() { code[group[k] as usize] as u32 } else { 0 };
+        }
+        packed.push(v as u8);
+    }
+    let mut header = Vec::new();
+    size_bytes(bits, &mut header);
+    size_bytes(table.len(), &mut header);
+    header.extend_from_slice(&table);
+    Candidate { id: 3, header, streams: vec![packed], coded: None }
+}
+
+/// The header that starts with the shape, and the bytes before and after the rows.
+pub fn framed(data: &[u8], s: &Shape) -> Option<(Vec<u8>, Vec<u8>)> {
+    let rows = s.rows(data.len());
+    if rows < 16 {
+        return None;
+    }
+    let mut header = Vec::new();
+    size_bytes(s.width, &mut header);
+    size_bytes(s.channels, &mut header);
+    size_bytes(s.lead, &mut header);
+    let mut rest = data[..s.lead].to_vec();
+    rest.extend_from_slice(&data[s.lead + rows * s.width * s.channels..]);
+    Some((header, rest))
+}
+
+/// The bytes of the words apart, as they are (5), as differences (6), or combined with the word before (7).
+fn words(data: &[u8], id: u8, s: &Shape, order: usize) -> Option<Candidate> {
+    let (mut header, rest) = framed(data, s)?;
+    if id == 6 {
+        size_bytes(order, &mut header);
+    }
+    let mut streams = vec![rest];
+    for c in 0..s.channels {
+        let mut x = channel(data, s, c);
+        for _ in 0..order {
+            let mut was: i64 = 0;
+            for v in x.iter_mut() {
+                let now = *v;
+                *v = now.wrapping_sub(was);
+                was = now;
+            }
+        }
+        let mut was: i64 = 0;
+        let mut out: Vec<u64> = Vec::with_capacity(x.len());
+        for &v in &x {
+            out.push(if id == 6 { zigzag(v, s.width) } else if id == 7 { (v ^ was) as u64 } else { v as u64 });
+            was = v;
+        }
+        to_planes(&out, s.width, &mut streams);
+    }
+    Some(Candidate { id, header, streams, coded: None })
+}
+
+/// Weights for the words from `from` to `to`, from the `order` before each.
+fn fitted(x: &[i64], from: usize, to: usize, order: usize) -> (Vec<i16>, u8) {
+    let mut sums = Squares::new(order);
+    let mut before = vec![0.0f64; order];
+    for t in from..to {
+        for j in 0..order {
+            before[j] = if t > j { x[t - 1 - j] as f64 } else { 0.0 };
+        }
+        sums.add(&before, x[t] as f64);
+    }
+    sums.weights()
+}
+
+/// What a recurrence over the words before misses.
+fn recurrence(data: &[u8], s: &Shape, order: usize) -> Option<Candidate> {
+    let (mut header, rest) = framed(data, s)?;
+    size_bytes(order, &mut header);
+    let mut streams = vec![rest];
+    let mut side: Vec<Vec<u8>> = Vec::new();
+    for c in 0..s.channels {
+        let x = channel(data, s, c);
+        let mut left: Vec<u64> = Vec::with_capacity(x.len());
+        let mut weights: Vec<u8> = Vec::new();
+        let mut shifts: Vec<u8> = Vec::new();
+        let mut from = 0;
+        while from < x.len() {
+            let to = if x.len() - from < BLOCK { x.len() } else { from + BLOCK };
+            let (w, shift) = fitted(&x, from, to, order);
+            for t in from..to {
+                let mut sum: i64 = 0;
+                for j in 0..if order < t { order } else { t } {
+                    sum = sum.wrapping_add((w[j] as i64).wrapping_mul(x[t - 1 - j]));
+                }
+                left.push(zigzag(x[t].wrapping_sub(sum >> shift), s.width));
+            }
+            for &v in &w {
+                weights.extend_from_slice(&v.to_le_bytes());
+            }
+            shifts.push(shift);
+            from = to;
+        }
+        to_planes(&left, s.width, &mut streams);
+        side.push(weights);
+        side.push(shifts);
+    }
+    streams.append(&mut side);
+    Some(Candidate { id: 9, header, streams, coded: None })
+}
+
+/// Pairs of an end of records and a mark between their fields: at least nine tenths of the records have the same number of fields. The best 3.
+fn separators(data: &[u8]) -> Vec<(u8, u8)> {
+    let sample = &data[..if data.len() < 65536 { data.len() } else { 65536 }];
+    let mut counts = [0usize; 256];
+    for &b in sample {
+        counts[b as usize] += 1;
+    }
+    let mut often: Vec<(usize, usize)> = Vec::new();
+    for b in 0..256 {
+        if counts[b] >= 8 {
+            often.push((usize::MAX - counts[b], b));
+        }
+    }
+    often.sort_unstable();
+    let marks = if often.len() < 16 { often.len() } else { 16 };
+    let mut found: Vec<(usize, u8, u8)> = Vec::new();
+    for &(_, end) in &often {
+        for &(_, mark) in &often[..marks] {
+            if mark == end {
+                continue;
+            }
+            let mut fields = vec![0usize; 256];  // records with so many marks
+            let mut here = 0;
+            for &b in sample {
+                if b as usize == end {
+                    fields[if here < 255 { here } else { 255 }] += 1;
+                    here = 0;
+                } else if b as usize == mark {
+                    here += 1;
+                }
+            }
+            let mut top = 1;
+            for k in 1..255 {
+                if fields[k] > fields[top] {
+                    top = k;
+                }
+            }
+            if fields[top] * 10 >= counts[end] * 9 {
+                let share = fields[top] * 1024 / counts[end];
+                found.push((usize::MAX - share * crate::numbers::log256(top as u64 + 2) as usize, end as u8, mark as u8));
+            }
+        }
+    }
+    found.sort_unstable();
+    let mut out = Vec::new();
+    for (_, end, mark) in found {
+        if out.len() < 3 {
+            out.push((end, mark));
+        }
+    }
+    out
+}
+
+/// Records of fields, column by column; those with another number of fields are kept whole.
+fn records(data: &[u8], end: u8, mark: u8) -> Option<Candidate> {
+    let mut ends: Vec<usize> = Vec::new();
+    let mut many: Vec<usize> = Vec::new();   // fields of each record
+    let mut here = 1;
+    for i in 0..data.len() {
+        if data[i] == end {
+            ends.push(i);
+            many.push(here);
+            here = 1;
+        } else if data[i] == mark {
+            here += 1;
+        }
+    }
+    if ends.is_empty() {
+        return None;
+    }
+    let mut sorted = many.clone();
+    sorted.sort_unstable();
+    let mut fields = 0;                      // the commonest number
+    let mut most = 0;
+    let mut from = 0;
+    for i in 0..sorted.len() {
+        if sorted[i] != sorted[from] {
+            from = i;
+        }
+        if i - from + 1 > most {
+            most = i - from + 1;
+            fields = sorted[i];
+        }
+    }
+    if fields > 4096 {
+        return None;
+    }
+    let mut columns: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..fields {
+        columns.push(Vec::new());
+    }
+    let mut rest: Vec<u8> = Vec::new();
+    let mut gaps: Vec<u8> = Vec::new();
+    let mut odd = 0;
+    let mut gap = 0;
+    let mut from = 0;
+    for i in 0..ends.len() {
+        let record = &data[from..ends[i]];
+        from = ends[i] + 1;
+        if many[i] != fields {
+            rest.extend_from_slice(record);
+            rest.push(end);
+            size_bytes(gap, &mut gaps);
+            gap = 0;
+            odd += 1;
+            continue;
+        }
+        gap += 1;
+        let mut column = 0;
+        for &b in record {
+            if b == mark {
+                columns[column].push(end);
+                column += 1;
+            } else {
+                columns[column].push(b);
+            }
+        }
+        columns[column].push(end);
+    }
+    rest.extend_from_slice(&data[from..]);
+    let mut header = Vec::new();
+    size_bytes(end as usize, &mut header);
+    size_bytes(mark as usize, &mut header);
+    size_bytes(fields, &mut header);
+    size_bytes(odd, &mut header);
+    columns.push(rest);
+    columns.push(gaps);
+    Some(Candidate { id: 16, header, streams: columns, coded: None })
+}

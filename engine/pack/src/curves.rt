@@ -1,0 +1,222 @@
+//! Formulas: a polynomial for each segment, or one sum of waves for all of the data, and what they are off by.
+
+use crate::models::{framed, Candidate};
+use crate::numbers::{channel, to_planes, zigzag, Shape};
+use crate::size_bytes;
+use crate::squares::Squares;
+use unpack::curves::{polynomials, powers, summed, turns};
+
+/// The words less what the formula says, as the decoder will hear it.
+fn left(x: &[i64], says: &[f64], width: usize, streams: &mut Vec<Vec<u8>>) {
+    let mut out: Vec<u64> = Vec::with_capacity(x.len());
+    for i in 0..x.len() {
+        out.push(zigzag(x[i].wrapping_sub(says[i].round_ties_even() as i64), width));
+    }
+    to_planes(&out, width, streams);
+}
+
+pub fn pieces(data: &[u8], s: &Shape, segment: usize, degree: usize) -> Option<Candidate> {
+    let (mut header, rest) = framed(data, s)?;
+    size_bytes(segment, &mut header);
+    size_bytes(degree, &mut header);
+    let mut streams = vec![rest];
+    let mut side: Vec<Vec<u8>> = Vec::new();
+    let terms = degree + 1;
+    let powers = powers(segment, degree);
+    for c in 0..s.channels {
+        let x = channel(data, s, c);
+        let mut weights: Vec<u8> = Vec::new();
+        for part in x.chunks(segment) {
+            let mut sums = Squares::new(terms);
+            for i in 0..part.len() {
+                sums.add(&powers[i * terms..(i + 1) * terms], part[i] as f64);
+            }
+            for v in sums.solved() {
+                weights.extend_from_slice(&(v as f32).to_bits().to_le_bytes());
+            }
+        }
+        left(&x, &polynomials(&weights, segment, degree, x.len()), s.width, &mut streams);
+        side.push(weights);
+    }
+    streams.append(&mut side);
+    Some(Candidate { id: 17, header, streams, coded: None })
+}
+
+/// How strong each frequency is: the squares of the Fourier transform's first half, for a power of 2 of numbers.
+fn spectrum(x: Vec<f64>) -> Vec<f64> {
+    let n = x.len();
+    let mut re = x;
+    let mut im = vec![0.0f64; n];
+    let mut j = 0;
+    for i in 1..n {                          // each to the place with its number's bits the other way around
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j = j ^ bit;
+            bit = bit >> 1;
+        }
+        j = j | bit;
+        if i < j {
+            re.swap(i, j);
+        }
+    }
+    let mut half = 1;
+    while half < n {
+        let angle = -core::f64::consts::PI / half as f64;
+        let (cosines, sines) = turns(angle.cos(), angle.sin(), half);
+        let mut from = 0;
+        while from < n {
+            for k in 0..half {
+                let a = from + k;
+                let b = a + half;
+                let r = re[b] * cosines[k] - im[b] * sines[k];
+                let i = re[b] * sines[k] + im[b] * cosines[k];
+                re[b] = re[a] - r;
+                im[b] = im[a] - i;
+                re[a] = re[a] + r;
+                im[a] = im[a] + i;
+            }
+            from += 2 * half;
+        }
+        half = 2 * half;
+    }
+    let mut out = Vec::with_capacity(n / 2);
+    for i in 0..n / 2 {
+        out.push(re[i] * re[i] + im[i] * im[i]);
+    }
+    out
+}
+
+/// The strongest frequencies, as angles for each step.
+fn strongest(x: &[i64], mean: f64, many: usize) -> Vec<f64> {
+    let m = x.len();
+    let mut n = 64;
+    while n < m {
+        n = 2 * n;
+    }
+    let mut faded = vec![0.0f64; n];         // to nothing at both ends, so that a wave shows at one place only
+    let turn = 2.0 * core::f64::consts::PI / m as f64;
+    let (cosines, _) = turns(turn.cos(), turn.sin(), m);
+    for i in 0..m {
+        faded[i] = (x[i] as f64 - mean) * (1.0 - cosines[i]);
+    }
+    let power = spectrum(faded);
+    let apart = 5 * n / (2 * m);
+    let mut chosen: Vec<usize> = Vec::new();
+    while chosen.len() < many {
+        let mut best = 0;
+        for i in 1..power.len() - 1 {
+            if power[i] >= power[i - 1] && power[i] >= power[i + 1] && (best == 0 || power[i] > power[best]) {
+                let mut free = true;
+                for &j in &chosen {
+                    if (if i > j { i - j } else { j - i }) <= apart {
+                        free = false;
+                    }
+                }
+                if free {
+                    best = i;
+                }
+            }
+        }
+        if best == 0 || !(power[best] > 0.0) {
+            break;
+        }
+        chosen.push(best);
+    }
+    let mut out = Vec::new();
+    for i in chosen {
+        // between two frequencies, where a parabola through three has its top
+        let a = power[i - 1].sqrt();
+        let b = power[i].sqrt();
+        let c = power[i + 1].sqrt();
+        let bend = a - 2.0 * b + c;
+        let by = if bend != 0.0 { 0.5 * (a - c) / bend } else { 0.0 };
+        out.push(2.0 * core::f64::consts::PI * (i as f64 + by) / n as f64);
+    }
+    out
+}
+
+/// A constant, and for each wave its angle, and the weights of its cosine and sine, by steps of Gauss and Newton.
+fn fitted(x: &[i64], many: usize) -> Vec<f64> {
+    let m = x.len();
+    let mut mean = 0.0f64;
+    for &v in x {
+        mean += v as f64;
+    }
+    mean = mean / m as f64;
+    let mut now = vec![mean];
+    for angle in strongest(x, mean, many) {
+        now.push(angle);
+        now.push(0.0);
+        now.push(0.0);
+    }
+    let waves = (now.len() - 1) / 3;
+    let mut best = now.clone();
+    let mut least = f64::INFINITY;
+    for round in 0..10 {
+        let moving = round > 0;              // the angles stay as they are at first
+        let columns = 1 + 2 * waves + if moving { waves } else { 0 };
+        let mut tables: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(waves);
+        for w in 0..waves {
+            tables.push(turns(now[1 + 3 * w].cos(), now[1 + 3 * w].sin(), m));
+        }
+        let mut sums = Squares::new(columns);
+        let mut terms = vec![1.0f64; columns];
+        let mut error = 0.0f64;
+        for i in 0..m {
+            let mut says = now[0];
+            for w in 0..waves {
+                let c = tables[w].0[i];
+                let s = tables[w].1[i];
+                let a = now[2 + 3 * w];
+                let b = now[3 + 3 * w];
+                terms[1 + 2 * w] = c;
+                terms[2 + 2 * w] = s;
+                says += a * c + b * s;
+                if moving {
+                    terms[1 + 2 * waves + w] = (b * c - a * s) * i as f64 / m as f64;
+                }
+            }
+            let off = x[i] as f64 - says;
+            error += off * off;
+            sums.add(&terms, off);
+        }
+        if error < least {
+            least = error;
+            best = now.clone();
+        } else if round > 1 {
+            break;
+        }
+        let step = sums.solved();
+        now[0] += step[0];
+        for w in 0..waves {
+            now[2 + 3 * w] += step[1 + 2 * w];
+            now[3 + 3 * w] += step[2 + 2 * w];
+            if moving {
+                now[1 + 3 * w] += step[1 + 2 * waves + w] / m as f64;
+            }
+        }
+    }
+    best
+}
+
+pub fn waves(data: &[u8], s: &Shape, many: usize) -> Option<Candidate> {
+    let (mut header, rest) = framed(data, s)?;
+    size_bytes(many, &mut header);
+    let mut streams = vec![rest];
+    let mut side: Vec<Vec<u8>> = Vec::new();
+    for c in 0..s.channels {
+        let x = channel(data, s, c);
+        let found = fitted(&x, many);
+        let mut numbers: Vec<u8> = Vec::new();
+        numbers.extend_from_slice(&found[0].to_bits().to_le_bytes());
+        for w in 0..(found.len() - 1) / 3 {
+            for v in [found[1 + 3 * w].cos(), found[1 + 3 * w].sin(), found[2 + 3 * w], found[3 + 3 * w]] {
+                numbers.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        left(&x, &summed(&numbers, x.len()), s.width, &mut streams);
+        side.push(numbers);
+    }
+    streams.append(&mut side);
+    Some(Candidate { id: 18, header, streams, coded: None })
+}

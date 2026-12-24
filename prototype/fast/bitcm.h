@@ -6,7 +6,7 @@
 // were searched for on rendered and imitated scanned pages that are not in the benchmark. A row is any number of bytes, and
 // is the one that makes rows most alike.
 #pragma once
-#include "mixcm.h"
+#include "match.h"
 
 enum { BI_N = 8, BI_ROWS = 10, BI_LIM = 30, BI_MAX = 1024 };
 #ifndef BI_TB
@@ -81,7 +81,8 @@ static __attribute__((always_inline)) inline void bi_run(Coder *coder, uint8_t *
     Coder local = *coder, *const c = &local;
     local.dec = dec;
     const float lr = BI_LR * (0.69314718f / 4096);
-    for (int64_t i = 0; i < n; i++) {
+    // (a test in the loop itself, however rare, cost 18%)
+    for (int64_t i = 0, to; i < n && !(dec && coder_over(c)); i = to) for (to = n - i > 1024 ? i + 1024 : n; i < to; i++) {
         // each row's bits from 16 before this byte to 23 after its start; those not known yet are never asked for
         uint64_t win[BI_ROWS];
         win[0] = i >= 2 ? (uint64_t)(buf[i - 2] << 8 | buf[i - 1]) : i ? buf[0] : 0;

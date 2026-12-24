@@ -7,9 +7,11 @@
 //! back ends. This is in the Rust dialect: proved free of undefined behavior, but it can still panic. What a damaged
 //! blob gives is `None` where a check is cheap.
 
-mod generators;
+pub mod curves;
+pub mod generators;
+pub mod grid;
 mod inflate;
-mod mixing;
+pub mod mixing;
 mod models;
 mod reader;
 mod words;
@@ -25,25 +27,62 @@ pub enum Fault {
     Unported(u8),
 }
 
-/// The data that was packed into `blob`.
+/// Added to the first byte if a checksum of the data ends the blob.
+const CHECKED: u8 = 128;
+
+/// The CRC-32 of zip and PNG.
+pub fn checksum(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for i in 0..256 {
+        let mut v = i as u32;
+        for _ in 0..8 {
+            v = v >> 1 ^ if v & 1 == 1 { 0xEDB88320 } else { 0 };
+        }
+        table[i] = v;
+    }
+    let mut v = u32::MAX;
+    for &b in data {
+        v = table[((v ^ b as u32) & 255) as usize] ^ v >> 8;
+    }
+    !v
+}
+
+/// A blob without a checksum, with that of its data.
+pub fn sealed(mut blob: Vec<u8>, data: &[u8]) -> Vec<u8> {
+    blob[0] = blob[0] | CHECKED;
+    blob.extend_from_slice(&checksum(data).to_be_bytes());
+    blob
+}
+
+/// The data that was packed into `blob`. If it has a checksum, no other data is handed out.
 pub fn unpack(blob: &[u8]) -> Result<Vec<u8>, Fault> {
     if blob.is_empty() {
         return Err(Fault::Damaged);
     }
-    if blob[0] == 0 {                       // stored as it is
-        return Ok(blob[1..].to_vec());
+    let checked = blob[0] & CHECKED != 0;
+    if checked && blob.len() < 5 {
+        return Err(Fault::Damaged);
     }
-    if !models::ported(blob[0]) {
-        return Err(Fault::Unported(blob[0]));
+    let end = if checked { blob.len() - 4 } else { blob.len() };
+    let id = blob[0] & !CHECKED;
+    let out = if id == 0 {                   // stored as it is
+        blob[1..end].to_vec()
+    } else if !models::ported(id) {
+        return Err(Fault::Unported(id));
+    } else {
+        match packed(id, &blob[1..end]) {
+            Some(out) => out,
+            None => return Err(Fault::Damaged),
+        }
+    };
+    if checked && checksum(&out).to_be_bytes().as_slice() != &blob[end..] {
+        return Err(Fault::Damaged);
     }
-    match packed(blob) {
-        Some(out) => Ok(out),
-        None => Err(Fault::Damaged),
-    }
+    Ok(out)
 }
 
-fn packed(blob: &[u8]) -> Option<Vec<u8>> {
-    let mut r = Reader::new(&blob[1..]);
+fn packed(id: u8, blob: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader::new(blob);
     let size = r.size()?;
     let length = r.size()?;
     let header = r.bytes(length)?;
@@ -62,6 +101,6 @@ fn packed(blob: &[u8]) -> Option<Vec<u8>> {
         };
         streams.push(stream);
     }
-    let out = models::decode(blob[0], header, &streams, size)?;
+    let out = models::decode(id, header, &streams, size)?;
     if out.len() == size { Some(out) } else { None }
 }

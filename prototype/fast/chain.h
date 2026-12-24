@@ -162,17 +162,19 @@ static int ch_learn(const uint8_t *in, const int64_t *at, int64_t nr, ChGram *g)
 #define CH_SURE 6
 #endif
 typedef struct { Ctr o0[65536], b[65536], d[65536], e[65536], h[256], hb[1024], hd[4096]; float w[256 * 5], hw[16 * 5]; uint8_t last[65536], sure[65536]; } ChModel;
-static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n) {
+static __attribute__((always_inline)) inline void ch_column_way(ChModel *m, Coder *coder, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n, const int dec) {
+    Coder local = *coder, *const c = &local;          // in registers
+    local.dec = dec;
     int64_t cnt[256] = {0}, dif[256] = {0};
     int raw = 0;
-    if (!c->dec) {
+    if (!dec) {
         double H = 0, D = 0;
         for (int64_t i = 0; i < n; i++) { cnt[x[i]]++; dif[(uint8_t)(x[i] - (i ? x[i - 1] : 0))]++; }
         for (int v = 0; v < 256; v++) { if (cnt[v]) H -= cnt[v] * log2((double)cnt[v] / n); if (dif[v]) D -= dif[v] * log2((double)dif[v] / n); }
         raw = H > 7.9 * n && D > 7.9 * n;
     }
     raw = code(c, raw, 2048);
-    if (raw) { for (int64_t i = 0; i < n; i++) { int v = 0; for (int b = 7; b >= 0; b--) v |= code(c, x[i] >> b & 1, 2048) << b; x[i] = (uint8_t)v; } return; }
+    if (raw) { for (int64_t i = 0; i < n; i++) { if (!(i & 1023)) must(!coder_over(c)); int v = 0; for (int b = 7; b >= 0; b--) v |= code(c, x[i] >> b & 1, 2048) << b; x[i] = (uint8_t)v; } *coder = local; return; }
     for (int i = 0; i < 65536; i++) m->o0[i] = m->b[i] = m->d[i] = m->e[i] = CTR_INIT;
     for (int i = 0; i < 256 * 5; i++) m->w[i] = i % 5 == 4 ? 0 : 0.25f;
     // what followed the last time, and how often it did: where that is likely, one decision may do for the byte
@@ -183,6 +185,7 @@ static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, con
     for (int i = 0; i < 80; i++) m->hw[i] = i % 5 == 4 ? 0 : 0.25f;
     uint32_t past = 0;
     for (int64_t i = 0; i < n; i++) {
+        if (!(i & 1023)) must(!coder_over(c));
         const int prev = i ? x[i - 1] : 0, l = left ? left[i] : 0, s = side ? side[i] : 0, back = lag && i >= lag ? x[i - lag] : 0;
         const uint32_t hb = (uint32_t)prev << 8, hd = (uint32_t)(l << 8), he = dc_h((uint32_t)(prev | l << 8 | back << 16), (uint32_t)s);
         if (key) {
@@ -216,6 +219,10 @@ static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, con
         x[i] = (uint8_t)r;
         if (*last == x[i]) *sure += *sure < 15; else { *last = x[i]; *sure = 1; }
     }
+    *coder = local;
+}
+static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n) {
+    if (c->dec) ch_column_way(m, c, x, left, left2, side, key, lag, n, 1); else ch_column_way(m, c, x, left, left2, side, key, lag, n, 0);
 }
 
 // ---- few values: the rows' values as indexes. Keys are spans of bytes in a table of rows.
@@ -320,7 +327,7 @@ static inline int ch_wide(int type) { return type == CH_STEP ? 4 : type == CH_RA
 // Is column j needed to know where a record ends? Those of strings are, and those that decide one.
 static int ch_early(const ChTable *t, const ChGram *g, int j) {
     if (t->c[j].field >= 0 && g->f[t->c[j].field].str) return 1;
-    for (int i = j + 1; i < t->nc; i++) if (t->c[i].type == CH_DROP && t->c[i].src == j && g->f[t->c[i].field].str) return 1;
+    for (int i = j + 1; i < t->nc; i++) if (t->c[i].type == CH_DROP && t->c[i].src == j && t->c[i].field >= 0 && g->f[t->c[i].field].str) return 1;
     return 0;
 }
 static float CH_LOG[(1 << 14) + 2];
@@ -449,10 +456,10 @@ static void ch_blob(const uint8_t *p, int64_t n, Buf *out) {
     put_u64(out, n);
     if (n) encode_plan(p, n, (Plan){n < 4096 ? PATH_BYTES : PATH_BWT}, out);
 }
-static uint8_t *ch_unblob(Rd *r, int64_t *n) {
-    *n = (int64_t)get_u64(r);
-    uint8_t *p = calloc(1, *n + 32);
-    if (*n) decompress_body(r, p, *n, 2);
+static uint8_t *ch_unblob(Rd *r, int64_t *n, int64_t most) {
+    *n = get_in(r, 0, most);
+    uint8_t *p = got(calloc(1, *n + 32));
+    if (*n) decompress_body(r, p, *n, 4);
     return p;
 }
 
@@ -515,7 +522,7 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
                     q->type = CH_DICT; q->m = words; q->len = (uint8_t)(str ? 0 : len);
                     t->x[t->nc] = malloc(4 * m);
                     memcpy(t->x[t->nc], ix, m);
-                    for (int j = 0; j < t->nc && q->type == CH_DICT; j++) if (t->c[j].type == CH_DICT && t->c[j].m >= words) {
+                    for (int j = 0; j < t->nc && j < 256 && q->type == CH_DICT; j++) if (t->c[j].type == CH_DICT && t->c[j].m >= words) {
                         // does column j decide this one?
                         int16_t to[256];
                         memset(to, -1, sizeof to);
@@ -601,49 +608,55 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
 static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     ChGram g;
     memset(&g, 0, sizeof g);
-    g.l.p = (int)get_u64(r); g.l.w = (int)get_u64(r); g.l.be = (int)get_u64(r); g.l.a = (int)get_u64(r); g.K = (int)get_u64(r);
-    g.nf = (int)get_u64(r);
-    for (int f = 0; f < g.nf; f++) { const int c = (int)get_u64(r); g.f[f] = (ChField){!c, (uint8_t)c}; }
-    for (int k = (int)get_u64(r); k > 0; k--) { const int b = (int)get_u64(r); g.skip[b & 255] = (uint8_t)get_u64(r); }
-    const int64_t nr = (int64_t)get_u64(r), m = (int64_t)get_u64(r);
-    uint8_t *not = calloc(1, nr + 1);
-    for (int64_t i = 0, last = 0; i < nr - m; i++) { last += (int64_t)get_u64(r); not[last] = 1; }
+    g.l.p = (int)get_in(r, 1, 4); g.l.w = (int)get_in(r, 1, 3); g.l.be = (int)get_in(r, 0, 1); g.l.a = (int)get_in(r, 1, 8); g.K = (int)get_in(r, 0, 63);
+    g.nf = (int)get_in(r, 0, CH_FIELDS);
+    for (int f = 0; f < g.nf; f++) { const int c = (int)get_in(r, 0, 255); g.f[f] = (ChField){!c, (uint8_t)c}; }
+    for (int k = (int)get_in(r, 0, 256); k > 0; k--) { const int b = (int)get_in(r, 0, 255); g.skip[b] = (uint8_t)get_in(r, 0, 255); }
+    const int64_t nr = get_in(r, 0, n), m = get_in(r, 0, nr);
+    uint8_t *not = got(calloc(1, nr + 1));
+    must(nr - m <= r->n - r->i);
+    for (int64_t i = 0, last = 0; i < nr - m; i++) { last += get_in(r, 0, nr - 1 - last); not[last] = 1; }
     ChTable *t = calloc(1, sizeof *t);
-    t->nc = (int)get_u64(r);
+    t->nc = (int)get_in(r, 0, CH_COLS);
     for (int j = 0; j < t->nc; j++) {
         ChCol *q = &t->c[j];
-        q->type = (uint8_t)get_u64(r); q->field = (int8_t)((int)get_u64(r) - 1); q->off = (uint8_t)get_u64(r); q->len = (uint8_t)get_u64(r);
-        if (q->type == CH_DICT || q->type == CH_DROP) q->m = (int)get_u64(r);
-        if (q->type == CH_DROP) q->src = (uint8_t)get_u64(r);
+        q->type = (uint8_t)get_in(r, CH_RAW, CH_STR); q->field = (int8_t)(get_in(r, 0, g.nf) - 1); q->off = (uint8_t)get_u64(r); q->len = (uint8_t)get_in(r, 0, 255);
+        must(q->field < 0 || !g.f[q->field].str || (q->type != CH_RAW && q->type != CH_STEP));
+        if (q->type == CH_DICT || q->type == CH_DROP) q->m = (int)get_in(r, 1, 255);
+        if (q->type == CH_DROP) { must(j > 0); q->src = (uint8_t)get_in(r, 0, j - 1 < 255 ? j - 1 : 255); must(t->c[q->src].type == CH_DICT); }
         if (q->type == CH_STEP) { t->step[j].c = unzigzag(get_u64(r)); t->step[j].b = unzigzag(get_u64(r)); }
-        t->x[j] = malloc(4 * m + 1);
+        t->x[j] = got(malloc(4 * m + 1));
     }
     int64_t wn, sn, on;
-    uint8_t *words = ch_unblob(r, &wn), *strs = ch_unblob(r, &sn), *other = ch_unblob(r, &on);
+    uint8_t *words = ch_unblob(r, &wn, 4 * n + (1 << 20)), *strs = ch_unblob(r, &sn, n + 4 * nr), *other = ch_unblob(r, &on, n);
     {
         const uint8_t *w = words;
         for (int j = 0; j < t->nc; j++) {
             const ChCol *q = &t->c[j];
             if (q->type != CH_DICT && q->type != CH_DROP) continue;
-            for (int v = 0; v < q->m; v++) { const int k = q->len ? q->len : 1 + *w; t->words[j][v] = (ChSpan){w, k}; w += k; }
-            if (q->type == CH_DROP) { memcpy(t->map[j], w, t->c[q->src].m); w += t->c[q->src].m; }
+            for (int v = 0; v < q->m; v++) { const int k = q->len ? q->len : 1 + *w; must(k <= words + wn - w); t->words[j][v] = (ChSpan){w, k}; w += k; }
+            if (q->type == CH_DROP) {
+                const int k = t->c[q->src].m;
+                must(k <= words + wn - w);
+                for (int v = 0; v < k; v++) must(w[v] < q->m);
+                memcpy(t->map[j], w, k); w += k;
+            }
         }
     }
     const int64_t size = (int64_t)get_u64(r);
     Coder c;
-    coder_init_dec(&c, r->p + r->i, size);
-    r->i += size;
+    coder_init_dec(&c, get_bytes(r, size), size);
     // the strings' columns come first, so where a record ends is known when the others need it
-    uint8_t *end8 = malloc(m + 1);
+    uint8_t *end8 = got(malloc(m + 1));
     int lag = 0;
     ChModel *M = malloc(sizeof *M);
     int nstr = 0, scol[CH_FIELDS];
-    for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_STR) scol[nstr++] = j;
-    int32_t *slen = calloc(m * (nstr + 1), sizeof *slen);
-    int64_t *soff = malloc(sizeof *soff * (m * (nstr + 1) + 1));
+    for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_STR) { must(nstr < CH_FIELDS); scol[nstr++] = j; }
+    int32_t *slen = got(calloc(m * (nstr + 1), sizeof *slen));
+    int64_t *soff = got(malloc(sizeof *soff * (m * (nstr + 1) + 1)));
     {
         int64_t a = 0;
-        for (int s = 0; s < nstr; s++) for (int64_t i = 0; i < m; i++) { soff[s * m + i] = a; slen[s * m + i] = 1 + strs[a]; a += 1 + strs[a]; }
+        for (int s = 0; s < nstr; s++) for (int64_t i = 0; i < m; i++) { soff[s * m + i] = a; slen[s * m + i] = 1 + strs[a]; a += 1 + strs[a]; must(a <= sn); }
     }
     int fixed = g.l.p + g.l.w;
     for (int f = 0; f < g.nf; f++) if (!g.f[f].str) fixed += g.f[f].cnt;
@@ -662,6 +675,12 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
             for (int b = 9; b >= 0; b--) lag = lag << 1 | code(&c, 0, 2048);
         }
         ch_pass(t, &g, M, &c, pass, end8, lag, m);
+        must(!coder_over(&c));
+        for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_DICT && ch_early(t, &g, j) != pass) {   // no index without a word
+            uint8_t top = 0;
+            for (int64_t i = 0; i < m; i++) top = t->x[j][i] > top ? t->x[j][i] : top;
+            must(!m || top < t->c[j].m);
+        }
     }
     free(M);
     // the records again
@@ -671,35 +690,38 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     for (int64_t k = 0; k < nr; k++) {
         if (not[k]) {
             const int64_t tot = ch_total(ch_len(other + oo, &g.l), &g.l);
-            if (tot > n - o) break;
+            must(tot <= n - o && tot <= on - oo);
             memcpy(out + o, other + oo, tot); o += tot; oo += tot;
             continue;
         }
         int e = 0, s = 0;
+        must(i < m);
         for (int j = 0; j < t->nc; j++) {
             const ChCol *q = &t->c[j];
             if (q->field == 0 && e == g.l.p) e = h;
             if (q->type == CH_RAW) v[e++] = t->x[j][i];
             else if (q->type == CH_STEP) {
                 const uint8_t *x = t->x[j] + i;
-                const uint32_t z = (uint32_t)(ch_at(&t->step[j], x[0] << 16 | x[m] << 8 | x[2 * m]) + (int8_t)x[3 * m]);
+                const uint32_t z = (uint32_t)(ch_at(&t->step[j], x[0] << 16 | x[m] << 8 | x[2 * m])) + (uint32_t)(int8_t)x[3 * m];
                 memcpy(v + e, &z, 4); e += 4;
             } else {
                 const ChSpan w = q->type == CH_STR ? (ChSpan){strs + soff[s * m + i], slen[s * m + i]} : t->words[j][q->type == CH_DROP ? t->map[j][t->x[q->src][i]] : t->x[j][i]];
                 s += q->type == CH_STR;
+                must(e + w.n <= (int)sizeof v - 4 * CH_COLS - 8);   // room for the columns of bytes, which are not checked
                 memcpy(v + e, w.p, w.n); e += w.n;
             }
         }
         if (!g.nf) e = h;                             // nothing but the head
         const int64_t len = e - g.K, tot = ch_total(len, &g.l);
         const int d = g.skip[v[0]];
-        if (tot > n - o || e < h + d) break;
+        must(len >= 0 && tot <= n - o && e >= h + d && e - d <= tot);
         memcpy(out + o, v, g.l.p);
         for (int b = 0; b < g.l.w; b++) out[o + g.l.p + b] = (uint8_t)(len >> 8 * (g.l.be ? g.l.w - 1 - b : b));
         memcpy(out + o + h, v + h + d, e - h - d);
         memset(out + o + e - d, 0, tot - (e - d));
         o += tot; i++;
     }
-    if (n > o && n - o == on - oo) memcpy(out + o, other + oo, n - o);
+    must(n - o == on - oo);
+    memcpy(out + o, other + oo, n - o);
     free(not); free(words); free(strs); free(other); free(end8); free(slen); free(soff); ch_free(t);
 }

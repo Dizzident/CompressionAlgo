@@ -1,38 +1,45 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-//! `app d PACKED OUT` restores a file that the engine packed. It writes nothing if it can't.
+//! `app c FILE PACKED` packs a file, and `app d PACKED OUT` restores one that this or the Python engine packed. It writes nothing if it can't.
 
 use std::env;
 use std::fs;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() != 4 || args[1] != "d" {
-        eprintln!("usage: app d PACKED OUT");
+    if args.len() != 4 || (args[1] != "c" && args[1] != "d") {
+        eprintln!("usage: app c FILE PACKED | app d PACKED OUT");
         std::process::exit(2);
     }
-    let blob = match fs::read(&args[2]) {
+    let input = match fs::read(&args[2]) {
         Ok(data) => data,
         Err(e) => {
             eprintln!("{}: {}", args[2], e);
             std::process::exit(1);
         }
     };
-    match unpack::unpack(&blob) {
-        Ok(out) => {
-            if let Err(e) = fs::write(&args[3], &out) {
-                eprintln!("{}: {}", args[3], e);
+    let out = if args[1] == "c" {
+        let packed = pack::pack(&input);
+        if let Some(id) = packed.fault {
+            eprintln!("model {} didn't restore {}, which is a fault of ours; the file is stored as it is", id, args[2]);
+        }
+        packed.bytes
+    } else {
+        match unpack::unpack(&input) {
+            Ok(out) => out,
+            Err(unpack::Fault::Damaged) => {
+                eprintln!("{} is damaged, or not one of ours", args[2]);
                 std::process::exit(1);
             }
+            Err(unpack::Fault::Unported(id)) => {
+                eprintln!("{} needs model {}, which this version doesn't have", args[2], id);
+                std::process::exit(3);
+            }
         }
-        Err(unpack::Fault::Damaged) => {
-            eprintln!("{} is damaged, or not one of ours", args[2]);
-            std::process::exit(1);
-        }
-        Err(unpack::Fault::Unported(id)) => {
-            eprintln!("{} needs model {}, which this version doesn't have yet", args[2], id);
-            std::process::exit(3);
-        }
+    };
+    if let Err(e) = fs::write(&args[3], &out) {
+        eprintln!("{}: {}", args[3], e);
+        std::process::exit(1);
     }
 }

@@ -1,0 +1,79 @@
+//! Words, their residuals, and logarithms in whole numbers.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub width: usize,
+    pub channels: usize,
+    pub lead: usize,
+}
+
+impl Shape {
+    pub fn rows(&self, size: usize) -> usize {
+        if size < self.lead { 0 } else { (size - self.lead) / (self.width * self.channels) }
+    }
+}
+
+/// How many bits a number has.
+pub fn bits_of(v: u64) -> u32 {
+    64 - v.leading_zeros()
+}
+
+/// 256 times the logarithm of `v` to base 2, rounded down; 0 for 0.
+pub fn log256(v: u64) -> u64 {
+    if v == 0 {
+        return 0;
+    }
+    let whole = bits_of(v) - 1;
+    let mut x = if whole > 31 { v >> (whole - 31) } else { v << (31 - whole) };     // 1 to 2, as 2^31 to 2^32
+    let mut part: u64 = 0;
+    for _ in 0..8 {
+        x = x * x >> 31;
+        part = part << 1;
+        if x >> 32 != 0 {
+            x = x >> 1;
+            part += 1;
+        }
+    }
+    whole as u64 * 256 + part
+}
+
+/// A word of `width` bytes at `at`: with a sign if it has two or more.
+pub fn word(data: &[u8], at: usize, width: usize) -> i64 {
+    match width {
+        1 => data[at] as i64,
+        2 => i16::from_le_bytes([data[at], data[at + 1]]) as i64,
+        4 => i32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as i64,
+        _ => i64::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3], data[at + 4], data[at + 5], data[at + 6], data[at + 7]]),
+    }
+}
+
+/// The words of channel `c`.
+pub fn channel(data: &[u8], s: &Shape, c: usize) -> Vec<i64> {
+    let rows = s.rows(data.len());
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows {
+        out.push(word(data, s.lead + (i * s.channels + c) * s.width, s.width));
+    }
+    out
+}
+
+/// A difference as a word of `width` bytes, small ones of either sign first.
+pub fn zigzag(v: i64, width: usize) -> u64 {
+    match width {
+        1 => { let r = v as i8 as i64; ((r << 1) ^ (r >> 63)) as u64 & 0xff }
+        2 => { let r = v as i16 as i64; ((r << 1) ^ (r >> 63)) as u64 & 0xffff }
+        4 => { let r = v as i32 as i64; ((r << 1) ^ (r >> 63)) as u64 & 0xffff_ffff }
+        _ => ((v << 1) ^ (v >> 63)) as u64,
+    }
+}
+
+/// Adds the bytes of the words as `width` streams, the lowest byte first.
+pub fn to_planes(x: &[u64], width: usize, streams: &mut Vec<Vec<u8>>) {
+    for k in 0..width {
+        let mut plane = Vec::with_capacity(x.len());
+        for &v in x {
+            plane.push((v >> (8 * k)) as u8);
+        }
+        streams.push(plane);
+    }
+}

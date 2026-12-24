@@ -1,0 +1,609 @@
+//! Rows of pixels, the grid coder of `prototype/native/coder.c`. The same code runs in both directions, so that they can't come apart.
+//!
+//! Twelve predictors guess each sample, and those that did well at the samples nearby count most. Two of them are least squares that
+//! are worked out while coding, in doubles: the same operations in the same order give the same bits on any machine. What the guess
+//! is off by is coded a bit at a time, each predicted by counters in thirty contexts.
+
+use crate::mixing::{mix32, Tables};
+use crate::reader::Reader;
+use crate::words::{join, shape, unzigzag};
+
+const FIXED: usize = 20;                     // contexts that stay the same for a sample
+const MOVING: usize = 10;                    // and those that follow the bits so far
+const CONTEXTS: usize = FIXED + MOVING;
+const INPUTS: usize = CONTEXTS + 1;
+const TABLE_BITS: u32 = 22;
+const SETS: usize = 4096;                    // of weights, for each of two mixers
+const REFINED: usize = 4096;                 // contexts of the refining table
+const STEPS: usize = 33;
+const RATE: i64 = 4;                         // GRID_RATE
+const GUESSES: usize = 12;
+const NEAR: usize = 24;                      // samples nearby that the encoder's least squares see
+const WEIGHTS: usize = NEAR + 3;             // and three of the channel before
+const TERMS: usize = 18;
+
+/// Where those samples are: how many rows above, and how many pixels to the right.
+const PLACES: [(usize, i64); 24] = [(0, -1), (1, 0), (1, -1), (1, 1), (0, -2), (2, 0), (1, -2), (1, 2), (2, -1), (2, 1), (0, -3), (2, -2),
+                                    (2, 2), (3, 0), (0, -4), (1, -3), (1, 3), (3, -1), (3, 1), (2, -3), (2, 3), (3, -2), (3, 2), (4, 0)];
+/// The guesses that the moving contexts compare with.
+const COMPARED: [usize; 10] = [10, 11, 9, 1, 0, 2, 3, 5, 6, 7];
+
+/// Least squares over all samples so far, each counting less than the next. The weights are worked out anew every few samples.
+struct Squares {
+    terms: usize,
+    every: u32,
+    count: u32,
+    fade: f64,
+    ridge: f64,
+    products: Vec<f64>,
+    targets: [f64; 18],
+    weights: [f64; 18],
+    root: Vec<f64>,
+}
+
+impl Squares {
+    fn new(terms: usize, fade: f64, every: u32) -> Squares {
+        Squares {
+            terms,
+            every,
+            count: 0,
+            fade,
+            ridge: 0.001,
+            products: vec![0.0f64; TERMS * TERMS],
+            targets: [0.0; 18],
+            weights: [0.0; 18],
+            root: vec![0.0f64; TERMS * TERMS],
+        }
+    }
+
+    fn predict(&self, v: &[f64; 18]) -> f64 {
+        let mut sum = 0.0;
+        for i in 0..self.terms {
+            sum = sum + self.weights[i] * v[i];
+        }
+        sum
+    }
+
+    fn learn(&mut self, v: &[f64; 18], target: f64) {
+        let n = self.terms;
+        for i in 0..n {
+            for j in 0..i + 1 {
+                self.products[i * TERMS + j] = self.fade * self.products[i * TERMS + j] + v[i] * v[j];
+            }
+            self.targets[i] = self.fade * self.targets[i] + v[i] * target;
+        }
+        self.count += 1;
+        if self.count < self.every {
+            return;
+        }
+        self.count = 0;
+        // Cholesky's root, then two triangular systems. The weights stay as they are if there is none.
+        for i in 0..n {
+            for j in 0..i + 1 {
+                let mut sum = self.products[i * TERMS + j] + if i == j { self.ridge } else { 0.0 };
+                for k in 0..j {
+                    sum = sum - self.root[i * TERMS + k] * self.root[j * TERMS + k];
+                }
+                if i == j {
+                    if sum <= 0.0 {
+                        return;
+                    }
+                    self.root[i * TERMS + i] = sum.sqrt();
+                } else {
+                    self.root[i * TERMS + j] = sum / self.root[j * TERMS + j];
+                }
+            }
+        }
+        let mut t = [0.0f64; 18];
+        for i in 0..n {
+            let mut sum = self.targets[i];
+            for k in 0..i {
+                sum = sum - self.root[i * TERMS + k] * t[k];
+            }
+            t[i] = sum / self.root[i * TERMS + i];
+        }
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            let mut sum = t[i];
+            for k in i + 1..n {
+                sum = sum - self.root[k * TERMS + i] * self.weights[k];
+            }
+            self.weights[i] = sum / self.root[i * TERMS + i];
+        }
+    }
+}
+
+/// How many bits a number has.
+fn bits_of(v: u64) -> u32 {
+    64 - v.leading_zeros()
+}
+
+/// The same, 15 at most, and 0 for a number below 1.
+fn size_of(v: i64) -> u32 {
+    if v <= 0 { 0 } else { least(bits_of(v as u64), 15) }
+}
+
+fn least(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// The size with the number's sign.
+fn signed_size(v: i64, shift: u32) -> i32 {
+    if v < 0 { -(size_of((0 - v) >> shift) as i32) } else { size_of(v >> shift) as i32 }
+}
+
+fn distance(a: i64, b: i64) -> i64 {
+    if a < b { b - a } else { a - b }
+}
+
+struct Bits<'a> {
+    input: &'a [u8],
+    at: usize,
+    x1: u32,
+    x2: u32,
+    x: u32,
+    out: Option<Vec<u8>>,                    // what is coded, if it isn't decoding
+    tables: Tables,
+    counters: Vec<u32>,
+    weights: Vec<i32>,
+    refined: Vec<u16>,
+    refined_by: usize,                       // the context in which the prediction is refined
+    contexts: [u32; 30],
+    expected: [u64; 10],                     // what some of the guesses say that will be coded
+    moving: [u32; 10],
+}
+
+impl<'a> Bits<'a> {
+    fn new(input: &'a [u8], packing: bool) -> Bits<'a> {
+        let tables = Tables::new();
+        let mut refined = Vec::with_capacity(REFINED * STEPS);
+        for _ in 0..REFINED {
+            for j in 0..STEPS {
+                refined.push((tables.squash((j as i32 - 16) * 128) * 16) as u16);
+            }
+        }
+        let mut b = Bits {
+            input,
+            at: 0,
+            x1: 0,
+            x2: u32::MAX,
+            x: 0,
+            out: if packing { Some(Vec::new()) } else { None },
+            tables,
+            counters: vec![1u32 << 31; 1 << TABLE_BITS],
+            weights: vec![12000i32; 2 * SETS * INPUTS],
+            refined,
+            refined_by: 0,
+            contexts: [0; 30],
+            expected: [0; 10],
+            moving: [0; 10],
+        };
+        for _ in 0..4 {
+            b.x = b.x << 8 | b.next();
+        }
+        b
+    }
+
+    fn next(&mut self) -> u32 {
+        let v = if self.at < self.input.len() { self.input[self.at] as u32 } else { 0 };
+        self.at += 1;
+        v
+    }
+
+    /// The next bit; `step` says which one of a number it is. When packing, it is `told`.
+    fn bit(&mut self, step: usize, told: bool) -> bool {
+        let mut slot = [0usize; 30];
+        let mut say = [256i64; 31];          // the last input is always the same
+        for i in 0..CONTEXTS {
+            let h = mix32(self.contexts[i].wrapping_mul(0x2545F491).wrapping_add((step as u32).wrapping_mul(0x9E3779B1))
+                .wrapping_add((i as u32).wrapping_mul(0x632BE5AB)));
+            slot[i] = (h >> (32 - TABLE_BITS)) as usize;
+            say[i] = self.tables.logit(self.counters[slot[i]]) as i64;
+        }
+        let one = (step % SETS) * INPUTS;
+        let two = (SETS + ((if step < 64 { step } else { 64 + (step & 63) }) * 16 + (self.refined_by & 15)) % SETS) * INPUTS;
+        let mut sum1: i64 = 0;
+        let mut sum2: i64 = 0;
+        for i in 0..INPUTS {
+            sum1 += say[i] * self.weights[one + i] as i64;
+            sum2 += say[i] * self.weights[two + i] as i64;
+        }
+        let d1 = clamp((sum1 >> 16) as i32);
+        let d2 = clamp((sum2 >> 16) as i32);
+        let p = within(self.tables.squash((d1 + d2) >> 1));
+        // what predictions like this one meant before, in this context
+        let v = self.tables.stretch(p) + 2048;
+        let w = v & 127;
+        let row = (self.refined_by * 64 + if step < 64 { step } else { 32 + (step & 31) }) % REFINED;
+        let base = row * STEPS + (v >> 7) as usize;
+        let known = (self.refined[base] as i32 * (128 - w) + self.refined[base + 1] as i32 * w) >> 11;
+        let last = within((p + 3 * known) >> 2);
+
+        let mid = self.x1 + (((self.x2 - self.x1) as u64 * last as u64) >> 12) as u32;
+        let bit = if self.out.is_some() { told } else { self.x <= mid };
+        if bit {
+            self.x2 = mid;
+        } else {
+            self.x1 = mid + 1;
+        }
+        while (self.x1 ^ self.x2) >> 24 == 0 {
+            if let Some(out) = &mut self.out {
+                out.push((self.x2 >> 24) as u8);
+            }
+            self.x1 = self.x1 << 8;
+            self.x2 = self.x2 << 8 | 255;
+            self.x = self.x << 8 | self.next();
+        }
+
+        let place = base + (w >> 6) as usize;
+        let was = self.refined[place] as i32;
+        self.refined[place] = (was + (((if bit { 65535 } else { 0 }) - was) >> 6)) as u16;
+        let target = if bit { 4096i64 } else { 0 };
+        let off1 = (target - self.tables.squash(d1) as i64) * RATE;
+        let off2 = (target - self.tables.squash(d2) as i64) * RATE;
+        for i in 0..INPUTS {
+            self.weights[one + i] += ((say[i] * off1) >> 13) as i32;
+            self.weights[two + i] += ((say[i] * off2) >> 13) as i32;
+        }
+        for i in 0..CONTEXTS {
+            self.tables.update(&mut self.counters[slot[i]], bit, 255);
+        }
+        bit
+    }
+
+    /// A number: how many bits it has, one step at a time, then those below the first. `most` is the most bits it can have.
+    /// When packing, it is `told`.
+    fn number(&mut self, most: u32, told: u64) -> u64 {
+        let size = bits_of(told);
+        let mut z: u32 = 0;
+        while z < most {
+            for q in 0..MOVING {
+                let e = bits_of(self.expected[q]);
+                let place: u32 = if e < z { 0 } else if e == z { 1 } else if e == z + 1 { 2 } else { 3 };
+                self.contexts[FIXED + q] = self.moving[q] | place << 8 | least(e, 31) << 10;
+            }
+            if !self.bit(z as usize + 1, z < size) {
+                break;
+            }
+            z += 1;
+        }
+        if z <= 1 {
+            return z as u64;
+        }
+        let mut v: u64 = 1;
+        let mut top: usize = 0;
+        let mut at = z - 1;
+        while at > 0 {
+            at -= 1;
+            for q in 0..MOVING {
+                let e = self.expected[q];
+                let many = bits_of(e);
+                let place: u32 = if many < z {
+                    0
+                } else if many > z {
+                    1
+                } else {
+                    let d = (e >> (at + 1)) as i64 - v as i64;
+                    if d < -1 { 2 } else if d > 1 { 3 } else { 4 + (d + 1) as u32 * 2 + (e >> at & 1) as u32 }
+                };
+                self.contexts[FIXED + q] = self.moving[q] | place << 8 | 1 << 13;
+            }
+            let step = 64 + ((z as usize * 40 + at as usize) << 1) + if at + 2 < z { top } else { 0 };
+            let bit = self.bit(step, told >> at & 1 == 1);
+            if at + 2 == z {
+                top = bit as usize;
+            }
+            v = v << 1 | bit as u64;
+        }
+        v
+    }
+}
+
+fn clamp(d: i32) -> i32 {
+    if d > 2047 { 2047 } else if d < -2047 { -2047 } else { d }
+}
+
+fn within(p: i32) -> i32 {
+    if p < 1 { 1 } else if p > 4095 { 4095 } else { p }
+}
+
+pub struct Layout<'a> {
+    pub row: usize,                          // pixels in a row
+    pub channels: usize,
+    pub low: i64,
+    pub high: i64,
+    pub shift: u32,
+    pub block: usize,                        // rows that share a set of weights
+    pub weights: &'a [u8],
+    pub shifts: &'a [u8],
+}
+
+/// Codes the samples, all of them from `low` to `high`.
+pub fn encode(given: &[i64], l: &Layout) -> Vec<u8> {
+    samples(&[], given.len(), l, Some(given)).1
+}
+
+/// The `n` samples, channel by channel within each pixel. If they are `given`, also what they are coded as.
+fn samples(input: &[u8], n: usize, l: &Layout, given: Option<&[i64]>) -> (Vec<i64>, Vec<u8>) {
+    let c = l.channels;
+    let up = l.row * c;                      // from a sample to the one above it
+    let low = l.low;
+    let high = l.high;
+    let shift = l.shift;
+    let mut coder = Bits::new(input, given.is_some());
+    let mut x = vec![0i64; n];
+    let mut off = vec![0i32; n * GUESSES];   // how far off each guess was
+    let mut sizes = vec![0u8; n];
+    let mut signs = vec![0i8; n];
+    let groups = c * 16 * 64;
+    let mut sums = vec![0i64; groups];
+    let mut counts = vec![0i64; groups];
+    let mut squares = Vec::with_capacity(2 * c);
+    for k in 0..c {
+        let more = if k > 0 { 3 } else { 0 };
+        squares.push(Squares::new(more + 12, 0.998, 4));
+        squares.push(Squares::new(more + 6, 0.99, 2));
+    }
+    let range = high - low;
+    let span = (if range > 0 { range } else { 1 }) as f64;
+    let most = bits_of(range as u64) + 1;
+
+    for s in 0..n {
+        let pixel = s / c;
+        let k = s % c;
+        let r = pixel / l.row;
+        let col = pixel % l.row;
+        let has_a = col > 0;
+        let has_b = r > 0;
+        let has_c = has_a && has_b;
+        let has_d = has_b && col + 1 < l.row;
+        let a = if has_a { x[s - c] } else if has_b { x[s - up] } else { 0 };
+        let b = if has_b { x[s - up] } else { a };
+        let corner = if has_c { x[s - up - c] } else { b };
+        let d = if has_d { x[s - up + c] } else { b };
+        let left2 = if col > 1 { x[s - 2 * c] } else { a };
+        let up2 = if r > 1 { x[s - 2 * up] } else { b };
+        // the channel before: here, to the left and above
+        let here = if k > 0 { x[s - 1] } else { 0 };
+        let here_a = if k == 0 { 0 } else if has_a { x[s - c - 1] } else if has_b { x[s - up - 1] } else { here };
+        let here_b = if k == 0 { 0 } else if has_b { x[s - up - 1] } else { here_a };
+
+        let mut guess = [0i64; 12];
+        let (small, large) = if a < b { (a, b) } else { (b, a) };
+        guess[0] = a + b - corner;
+        guess[1] = if corner >= large { small } else if corner <= small { large } else { a + b - corner };
+        guess[2] = a;
+        guess[3] = b;
+        guess[4] = (a + d) >> 1;
+        guess[5] = a + d - b;
+        if k > 0 {
+            guess[6] = a + (here - here_a);
+            guess[7] = b + (here - here_b);
+            guess[8] = ((a + b) >> 1) + here - ((here_a + here_b) >> 1);
+        } else {
+            guess[6] = guess[1];
+            guess[7] = guess[1];
+            guess[8] = guess[1];
+        }
+        let mut near = [0i64; 24];
+        for j in 0..NEAR {
+            let (rows, right) = PLACES[j];
+            let to = col as i64 + right;
+            near[j] = if rows <= r && to >= 0 && to < l.row as i64 { x[((r - rows) * l.row + to as usize) * c + k] } else { a };
+        }
+        let set = (r / l.block) * c + k;
+        let mut sum: i64 = 0;
+        for j in 0..WEIGHTS {
+            let v = if j < NEAR { near[j] } else if j == NEAR { here } else if j == NEAR + 1 { here_a } else { here_b };
+            let at = 2 * (set * WEIGHTS + j);
+            if j < NEAR || k > 0 {
+                sum = sum.wrapping_add((i16::from_le_bytes([l.weights[at], l.weights[at + 1]]) as i64).wrapping_mul(v));
+            }
+        }
+        guess[9] = sum >> l.shifts[set];
+
+        let mut terms = [[0.0f64; 18]; 2];
+        for j in 0..12 {
+            let v = (near[j] - a) as f64 / span;
+            terms[0][j] = v;
+            if j < 6 {
+                terms[1][j] = v;
+            }
+        }
+        if k > 0 {
+            let more = [(here - here_a) as f64 / span, (here - here_b) as f64 / span, (here_a - here_b) as f64 / span];
+            for j in 0..3 {
+                terms[0][12 + j] = more[j];
+                terms[1][6 + j] = more[j];
+            }
+        }
+        for q in 0..2 {
+            let mut f = squares[2 * k + q].predict(&terms[q]) * span;
+            if !(f < 4e18) {
+                f = 4e18;
+            }
+            if f < -4e18 {
+                f = -4e18;
+            }
+            let v = a + f.round() as i64;
+            guess[10 + q] = if v < low { low } else if v > high { high } else { v };
+        }
+
+        // the better a guess was nearby, the more it counts
+        let mut total: i128 = 0;
+        let mut all: i128 = 0;
+        let mut fewest = i64::MAX;
+        let mut nearest: i64 = 0;
+        let mut off9: i64 = 0;
+        for i in 0..GUESSES {
+            let mut sum: i64 = 0;
+            if has_a { sum += off[(s - c) * GUESSES + i] as i64; }
+            if has_b { sum += off[(s - up) * GUESSES + i] as i64; }
+            if has_c { sum += off[(s - up - c) * GUESSES + i] as i64; }
+            if has_d { sum += off[(s - up + c) * GUESSES + i] as i64; }
+            if i == 9 {
+                off9 = sum;
+            }
+            if sum < fewest {
+                fewest = sum;
+                nearest = guess[i];
+            }
+            let e = sum >> shift;
+            let weight = if e >= 1 << 20 { 0 } else { (1i64 << 40) / (e * e + 1) };
+            total += weight as i128 * guess[i] as i128;
+            all += weight as i128;
+        }
+        let middle = if all != 0 { (total / all) as i64 } else { nearest };
+        let shape = (a > middle) as u32 | ((b > middle) as u32) << 1 | ((corner > middle) as u32) << 2 | ((d > middle) as u32) << 3
+            | ((left2 > middle) as u32) << 4 | ((up2 > middle) as u32) << 5;
+        let calm = size_of(fewest >> shift);
+        let group = (k * 16 + calm as usize) * 64 + shape as usize;
+        let shifted = middle + if counts[group] != 0 { sums[group] / counts[group] } else { 0 };
+        let best = if shifted < low { low } else if shifted > high { high } else { shifted };
+
+        let z_a = if has_a { sizes[s - c] as u32 } else { 0 };
+        let z_b = if has_b { sizes[s - up] as u32 } else { 0 };
+        let z_c = if has_c { sizes[s - up - c] as u32 } else { 0 };
+        let z_d = if has_d { sizes[s - up + c] as u32 } else { 0 };
+        let z_k = if k > 0 { sizes[s - 1] as u32 } else { 0 };
+        let e_a = (if has_a { signs[s - c] as i32 } else { 0 } + 16) as u32;
+        let e_b = (if has_b { signs[s - up] as i32 } else { 0 } + 16) as u32;
+        let e_c = (if has_c { signs[s - up - c] as i32 } else { 0 } + 16) as u32;
+        let e_d = (if has_d { signs[s - up + c] as i32 } else { 0 } + 16) as u32;
+        let e_k = (if k > 0 { signs[s - 1] as i32 } else { 0 } + 16) as u32;
+        let level = size_of((best - low) >> shift);
+        let kk = k as u32;
+        let count = if range + 1 > 0 { range + 1 } else { 1 };
+        let fine = (((best - low) * 32) / count) as u32;
+        let calm9 = size_of(off9 >> shift);
+        let v_a = ((a - low) >> shift) as u32;
+        let v_b = ((b - low) >> shift) as u32;
+        let v_p = ((best - low) >> shift) as u32;
+        let v_k = if k > 0 { ((here - low) >> shift) as u32 } else { 0 };
+        let v_k2 = if k > 1 { ((x[s - 2] - low) >> shift) as u32 } else { 0 };
+        let fixed: [u32; 20] = [
+            kk,
+            kk | calm << 8,
+            kk | least(z_a, 15) << 8 | least(z_b, 15) << 12,
+            kk | least(z_k, 31) << 8 | calm << 14 | ((k > 0) as u32) << 20,
+            kk | shape << 8 | least(calm, 7) << 14,
+            kk | least(z_a, 15) << 8 | least(z_b, 15) << 12 | least(z_d, 15) << 16 | least(z_c, 15) << 20,
+            kk | size_of(distance(a, b) >> shift) << 8 | size_of(distance(b, d) >> shift) << 12
+                | size_of(distance(a, corner) >> shift) << 16 | size_of(distance(b, up2) >> shift) << 20,
+            kk | level << 8 | calm << 12,
+            kk | e_a << 8 | e_b << 13 | e_c << 18,
+            kk | e_k << 8 | calm << 13 | e_a << 17,
+            kk | e_b << 8 | e_d << 13 | level << 18,
+            kk | ((least_squares_side(guess[9] - middle, shift) + 16) as u32) << 8 | calm << 13 | shape << 17,
+            kk | calm9 << 8 | least(z_a, 15) << 12 | least(z_b, 15) << 16,
+            kk | fine << 8 | calm9 << 14,
+            mix32(kk | v_p << 8) ^ 0x1234567,
+            mix32(mix32(kk | v_a << 8).wrapping_add(v_b)) ^ 0x7654321,
+            mix32(mix32(kk | v_p << 8).wrapping_add(v_a)) ^ 0x2468ACE,
+            mix32(mix32(kk | v_k << 8).wrapping_add(v_p)) ^ 0x13579BD,
+            mix32(mix32(mix32(kk | v_k << 8).wrapping_add(v_k2)).wrapping_add(v_p)) ^ 0x0F0F0F0,
+            mix32(mix32(kk | v_k << 8).wrapping_add(v_a)) ^ 0x3C3C3C3,
+        ];
+        for i in 0..FIXED {
+            coder.contexts[i] = fixed[i];
+        }
+        coder.refined_by = k * 16 + calm as usize;
+        for q in 0..MOVING {
+            let e = guess[COMPARED[q]] - best;
+            coder.expected[q] = if e >= 0 { (e as u64) << 1 } else { (((0 - e) as u64) << 1) - 1 };
+            coder.moving[q] = kk | (q as u32) << 2 | least(calm, 7) << 16;
+        }
+
+        let told = match given {
+            Some(x) => { let e = x[s] - best; if e >= 0 { (e as u64) << 1 } else { (((0 - e) as u64) << 1) - 1 } }
+            None => 0,
+        };
+        let u = coder.number(most, told);
+        let e = unzigzag(u) as i64;
+        let v = best + e;
+        x[s] = v;
+        sizes[s] = bits_of(u) as u8;
+        signs[s] = signed_size(e, shift) as i8;
+        for q in 0..2 {
+            squares[2 * k + q].learn(&terms[q], (v - a) as f64 / span);
+        }
+        for i in 0..GUESSES {
+            let e = distance(v, guess[i]);
+            off[s * GUESSES + i] = if e > 1 << 30 { 1 << 30 } else { e as i32 };
+        }
+        sums[group] += v - middle;
+        counts[group] += 1;
+        if counts[group] >= 255 {
+            sums[group] = sums[group] / 2;
+            counts[group] = counts[group] / 2;
+        }
+    }
+    let x1 = coder.x1;
+    let mut out = match coder.out {
+        Some(out) => out,
+        None => Vec::new(),
+    };
+    if given.is_some() {
+        out.push((x1 >> 24) as u8 + 1);      // the least that is still in the range, as zeros are read after the end
+    }
+    (x, out)
+}
+
+/// On which side of the guess the encoder's least squares lie, and how far.
+fn least_squares_side(e: i64, shift: u32) -> i32 {
+    let d = e >> shift;
+    if d < 0 { -(size_of(0 - d) as i32) } else { size_of(d) as i32 }
+}
+
+pub fn decode(header: &[u8], streams: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut r = Reader::new(header);
+    let s = shape(&mut r, size)?;
+    let row = r.size()?;
+    let colors = r.size()?;
+    let low = unzigzag(r.size()? as u64) as i64;
+    let high = unzigzag(r.size()? as u64) as i64;
+    let shift = r.size()?;
+    let block = r.size()?;
+    if s.width > 4 || row < 1 || block < 1 || shift > 40 || low > high || low < -(1i64 << 40) || high > 1i64 << 40
+        || colors > 2 || (colors > 0 && s.channels < 3) || streams.len() < 4 || row > size + 1 {
+        return None;
+    }
+    let sets = ((s.rows + row - 1) / row + block - 1) / block * s.channels;
+    if streams[2].len() < 2 * WEIGHTS * sets || streams[3].len() < sets {
+        return None;
+    }
+    for i in 0..sets {
+        if streams[3][i] > 63 {
+            return None;
+        }
+    }
+    let l = Layout { row, channels: s.channels, low, high, shift: shift as u32, block, weights: &streams[2], shifts: &streams[3] };
+    let (x, _) = samples(&streams[1], s.rows * s.channels, &l, None);
+    let mut columns = Vec::with_capacity(s.channels);
+    for c in 0..s.channels {
+        let mut column = Vec::with_capacity(s.rows);
+        for i in 0..s.rows {
+            column.push(x[i * s.channels + c] as u64);
+        }
+        columns.push(column);
+    }
+    if colors > 0 {
+        for i in 0..s.rows {
+            let a = columns[0][i] as i64;
+            let b = columns[1][i] as i64;
+            let c = columns[2][i] as i64;
+            let (red, green, blue) = if colors == 1 {
+                (b + a, a, c + a)                // green, and the two others less green
+            } else {                             // YCoCg, whose steps can be taken back exactly
+                let t = a - (c >> 1);
+                let last = t - (b >> 1);
+                (last + b, c + t, last)
+            };
+            columns[0][i] = red as u64;
+            columns[1][i] = green as u64;
+            columns[2][i] = blue as u64;
+        }
+    }
+    join(&streams[0], &columns, &s)
+}

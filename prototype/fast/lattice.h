@@ -364,7 +364,7 @@ static int lt_reduce(const uint8_t *rgb, int64_t px, int W, Lattice *L) {
 
 static inline int lt_clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 static inline int lt_out(const Lattice *L, int c, const int *k) {
-    return lt_clip((L->T[c][0][k[0] - L->lo[0]] + L->T[c][1][k[1] - L->lo[1]] + L->T[c][2][k[2] - L->lo[2]]) >> 16);
+    return lt_clip((int32_t)((uint32_t)L->T[c][0][k[0] - L->lo[0]] + (uint32_t)L->T[c][1][k[1] - L->lo[1]] + (uint32_t)L->T[c][2][k[2] - L->lo[2]]) >> 16);
 }
 static inline int lt_makes(const Lattice *L, const int *k, const uint8_t *a) {
     for (int i = 0; i < 3; i++) if (k[i] < L->lo[i] || k[i] >= L->lo[i] + L->n[i]) return 0;
@@ -377,7 +377,7 @@ static void lt_tables(Lattice *L) {
         L->T[c][i] = realloc(L->T[c][i], sizeof(int32_t) * L->n[i]);
         for (int v = 0; v < L->n[i]; v++) {
             double x = L->M[c][i] * (v + L->lo[i]) + (i == 0 ? L->b[c] : 0);
-            L->T[c][i][v] = (int32_t)lrint(x * 65536) + L->dev[c][i][v] * 64;
+            L->T[c][i][v] = (int32_t)((uint32_t)lrint(x * 65536) + (uint32_t)(L->dev[c][i][v] * 64));
         }
     }
 }
@@ -601,14 +601,16 @@ static void lt_side(Coder *c, Lattice *L, uint8_t *rgb, int32_t **K, int32_t **Q
             L->dev[ch][i][v] = (int16_t)unzigzag(z);
             k2 = k1; k1 = ilog2u(z);
         }
+        must(!coder_over(c));
     }
     if (c->dec) lt_tables(L);
     if (u[1].on) {
         // By cells of a real pixel and the three foretold from it and its neighbors.
         int py = u[1].py, pxx = u[1].px, cw = (W + 1 - pxx) / 2, cells = W / 2 + 2;
         int64_t ch = (rows + 1 - py) / 2;
-        uint8_t *was = calloc(2 * (cells + 2), 1);
+        uint8_t *was = got(calloc(2 * (cells + 2), 1));
         for (int64_t cy = 0; cy * 2 < rows + 1; cy++) {
+            must(!coder_over(c));
             uint8_t *up = was + (cy & 1 ? 0 : cells + 2) + 1, *now = was + (cy & 1 ? cells + 2 : 0) + 1;
             for (int cx = 0; cx * 2 < W + 1; cx++) {
                 int64_t at[3]; int m = 0, d[3][2], any = 0, f[3][2];
@@ -635,26 +637,35 @@ static void lt_side(Coder *c, Lattice *L, uint8_t *rgb, int32_t **K, int32_t **Q
                     int hit = code_p(c, d[q][i] != 0, &S->pix[q][i * 8 + (i ? (d[q][0] != 0) * 4 : 0) + (n > 2 ? 2 : n)], 5);
                     if (hit) {
                         int neg = code_p(c, d[q][i] < 0, &S->pix[q][i * 8 + 7], 5);
-                        int64_t z = (int64_t)res_code(&S->miss, c, i, (uint64_t)(abs(d[q][i]) - 1)) + 1;
-                        d[q][i] = (int)(neg ? -z : z);
+                        const uint32_t z = (uint32_t)res_code(&S->miss, c, i, (uint64_t)(abs(d[q][i]) - 1)) + 1;
+                        d[q][i] = (int)(neg ? 0 - z : z);
                         n++;
                     }
                 }
                 now[cx] = (uint8_t)(n > 3 ? 3 : n);
-                if (c->dec) for (int q = 0; q < m; q++) for (int i = 0; i < 2; i++) K[i + 1][at[q]] = f[q][i] + (any ? d[q][i] : 0);
+                if (c->dec) for (int q = 0; q < m; q++) for (int i = 0; i < 2; i++) K[i + 1][at[q]] = (int32_t)((uint32_t)f[q][i] + (uint32_t)(any ? d[q][i] : 0));
             }
             now[-1] = 0;
         }
         free(was);
     }
     // The pixels that no point makes, by the gaps between them.
+    if (c->dec)                                       // what is damaged may lie outside the tables
+        for (int i = 0; i < 3; i++) {
+            const int32_t lo = L->lo[i], hi = lo + L->n[i] - 1;
+            for (int64_t t = 0; t < px; t++) K[i][t] = K[i][t] < lo ? lo : K[i][t] > hi ? hi : K[i][t];
+        }
     if (c->dec)
         for (int64_t t = 0; t < px; t++)
             for (int ch = 0; ch < 3; ch++)
-                rgb[3 * t + ch] = (uint8_t)lt_clip((L->T[ch][0][K[0][t] - L->lo[0]] + L->T[ch][1][K[1][t] - L->lo[1]] + L->T[ch][2][K[2][t] - L->lo[2]]) >> 16);
+                rgb[3 * t + ch] = (uint8_t)lt_clip((int32_t)((uint32_t)L->T[ch][0][K[0][t] - L->lo[0]] + (uint32_t)L->T[ch][1][K[1][t] - L->lo[1]] + (uint32_t)L->T[ch][2][K[2][t] - L->lo[2]]) >> 16);
     int64_t last = -1;
     for (int64_t t = 0; t <= px; t++) {
-        if (c->dec) t = last + 1 + (int64_t)res_code(&S->gap, c, 20, 0);
+        if (c->dec) {
+            const uint64_t far = res_code(&S->gap, c, 20, 0);
+            must(!coder_over(c));
+            t = far >= (uint64_t)(px - last - 1) ? px : last + 1 + (int64_t)far;
+        }
         else if (t < px) {
             int k[3] = {K[0][t], K[1][t], K[2][t]};
             if (lt_makes(L, k, rgb + 3 * t)) continue;
@@ -668,6 +679,7 @@ static void lt_side(Coder *c, Lattice *L, uint8_t *rgb, int32_t **K, int32_t **Q
             rgb[3 * t + ch] = (uint8_t)(v + unzigzag(z));
         }
     }
+    must(!coder_over(c));
     free(S);
 }
 

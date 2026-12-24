@@ -1,0 +1,82 @@
+//! Weights by least squares, as whole numbers of 16 bits.
+
+/// Sums of the products of `n` terms with each other and with the target.
+pub struct Squares {
+    n: usize,
+    products: Vec<f64>,                      // only those below the diagonal, and on it
+    targets: Vec<f64>,
+}
+
+impl Squares {
+    pub fn new(n: usize) -> Squares {
+        Squares { n, products: vec![0.0f64; n * n], targets: vec![0.0f64; n] }
+    }
+
+    pub fn add(&mut self, terms: &[f64], target: f64) {
+        let n = self.n;
+        for i in 0..n {
+            let v = terms[i];
+            for (sum, &w) in self.products[i * n..i * n + i + 1].iter_mut().zip(terms) {
+                *sum += v * w;
+            }
+            self.targets[i] += v * target;
+        }
+    }
+
+    /// The weights, by Cholesky's root and two triangular systems. A term that adds nothing gets none.
+    pub fn solved(mut self) -> Vec<f64> {
+        let n = self.n;
+        let g = &mut self.products;
+        let mut ridge = 1e-9f64;
+        for i in 0..n {
+            ridge += g[i * n + i] * 1e-9;
+        }
+        for i in 0..n {
+            for j in 0..i + 1 {
+                let mut sum = g[i * n + j] + if i == j { ridge } else { 0.0 };
+                for k in 0..j {
+                    sum -= g[i * n + k] * g[j * n + k];
+                }
+                g[i * n + j] = if i != j { sum / g[j * n + j] } else if sum > 0.0 { sum.sqrt() } else { 1e30 };
+            }
+        }
+        let mut w = vec![0.0f64; n];
+        for i in 0..n {
+            let mut sum = self.targets[i];
+            for k in 0..i {
+                sum -= g[i * n + k] * w[k];
+            }
+            w[i] = sum / g[i * n + i];
+        }
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            let mut sum = w[i];
+            for k in i + 1..n {
+                sum -= g[k * n + i] * w[k];
+            }
+            w[i] = sum / g[i * n + i];
+        }
+        w
+    }
+
+    /// The weights, and how far their sum is to be shifted.
+    pub fn weights(self) -> (Vec<i16>, u8) {
+        let w = self.solved();
+        let mut most = 0.0f64;
+        for &v in &w {
+            most = most.max(v.abs());
+        }
+        let mut shift: u8 = 14;
+        let mut unit = 16384.0f64;
+        while shift > 0 && most * unit > 16384.0 {
+            shift -= 1;
+            unit = unit / 2.0;
+        }
+        let mut out = Vec::with_capacity(w.len());
+        for &v in &w {
+            out.push((v * unit).round() as i16);     // a cast to a smaller range ends at its limits
+        }
+        (out, shift)
+    }
+}

@@ -119,10 +119,10 @@ static void nt_decode(const NumText *t, NtState *s, const uint8_t *in, int64_t m
             int64_t v = 0;
             const int minus = in[++i] == '-';
             for (i += minus; i < m && nt_digit(in[i]); i++) v = (int64_t)((uint64_t)v * 10 + in[i] - '0');
-            l->v = (int64_t)((uint64_t)l->v + (uint64_t)(minus ? -v : v));
+            l->v = (int64_t)((uint64_t)l->v + (minus ? -(uint64_t)v : (uint64_t)v));
             uint8_t w[32];
             const int k = nt_write(w, l->v, l->places > 0 ? l->places & 15 : 0);
-            if (k > n - o) return;
+            must(k <= n - o);
             memcpy(out + o, w, k);
             o += k;
             prev2 = k > 1 ? w[k - 2] : prev; prev = w[k - 1];
@@ -139,4 +139,5 @@ static void nt_decode(const NumText *t, NtState *s, const uint8_t *in, int64_t m
             prev2 = prev; prev = b;
         }
     }
+    must(o == n);
 }

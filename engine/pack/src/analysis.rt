@@ -1,0 +1,163 @@
+//! How the data may be read: its strongest periods, and words of which size, in how many channels, from where on.
+
+use crate::numbers::{bits_of, channel, log256, word, zigzag, Shape};
+
+const LONGEST: usize = 16384;                // period
+const WINDOW: usize = 16384;                 // bytes that it is measured on
+const PROBE: usize = 1 << 18;
+
+/// The strongest periods of the bytes, by autocorrelation of a window in the middle.
+pub fn periods(data: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    if data.len() < 64 {
+        return out;
+    }
+    let longest = if data.len() / 2 < LONGEST { data.len() / 2 } else { LONGEST };
+    let window = if data.len() - longest < WINDOW { data.len() - longest } else { WINDOW };
+    let from = (data.len() - longest - window) / 2;
+    let part = &data[from..from + window + longest];
+    let mut sum: i64 = 0;
+    for &b in part {
+        sum += b as i64;
+    }
+    let mean = sum / part.len() as i64;
+    let mut x: Vec<i32> = Vec::with_capacity(part.len());
+    for &b in part {
+        x.push(b as i32 - mean as i32);
+    }
+    let mut alike: Vec<i64> = Vec::with_capacity(longest + 1);
+    for lag in 0..longest + 1 {
+        let mut s: i32 = 0;                  // at most 2^14 products below 2^16
+        for (a, b) in x[..window].iter().zip(&x[lag..lag + window]) {
+            s += *a * *b;
+        }
+        alike.push(s as i64);
+    }
+    let mut peaks: Vec<(i64, usize)> = Vec::new();
+    for lag in 2..longest {
+        if alike[lag] > alike[lag - 1] && alike[lag] >= alike[lag + 1] && alike[lag] > 0 {
+            peaks.push((0 - alike[lag], lag));
+        }
+    }
+    peaks.sort_unstable();
+    for (_, lag) in peaks {
+        if out.len() < 8 {
+            out.push(lag);
+        }
+    }
+    out
+}
+
+/// What the first differences of the words would cost, in 1/256 bits, each byte of them coded by how often it occurs.
+fn cost(data: &[u8], s: &Shape) -> u64 {
+    let mut total: u64 = 0;
+    for c in 0..s.channels {
+        let x = channel(data, s, c);
+        let mut counts = vec![0u64; 256 * s.width];
+        let mut was: i64 = 0;
+        for &v in &x {
+            let z = zigzag(v.wrapping_sub(was), s.width);
+            was = v;
+            for k in 0..s.width {
+                counts[256 * k + (z >> (8 * k) & 255) as usize] += 1;
+            }
+        }
+        let all = log256(x.len() as u64);
+        for &n in &counts {
+            total += n * (all - log256(n));
+        }
+    }
+    total
+}
+
+/// Where the data starts to fit the shape, after leading bytes that don't, or 0. A row costs about the bits of its first difference, and a
+/// leading byte 3 bits.
+fn start(data: &[u8], s: &Shape) -> usize {
+    let rows = s.rows(data.len());
+    if rows < 256 {
+        return 0;
+    }
+    let row = s.width * s.channels;
+    let per_row = 3 * row as i64;
+    let mut costs: Vec<i64> = Vec::with_capacity(rows);
+    let mut tops: Vec<u64> = Vec::with_capacity(rows);       // the largest difference in each row
+    for i in 0..rows {
+        let mut bits: i64 = 0;
+        let mut top: u64 = 0;
+        for c in 0..s.channels {
+            let at = s.lead + i * row + c * s.width;
+            let d = if i > 0 { word(data, at, s.width).wrapping_sub(word(data, at - row, s.width)) } else { 0 };
+            bits += bits_of(d.unsigned_abs()) as i64 + 1;
+            top = if d.unsigned_abs() > top { d.unsigned_abs() } else { top };
+        }
+        costs.push(bits);
+        tops.push(top);
+    }
+    let mut gain: i64 = 0;
+    let mut most: i64 = 0;
+    let mut at = 0;
+    for j in 0..rows - 128 {
+        if gain > most {
+            most = gain;
+            at = j;
+        }
+        gain += costs[j] - per_row;
+    }
+    let mut after: i64 = 0;
+    for j in at..at + 128 {
+        after += costs[j];
+    }
+    if at < 4 || most < 8 * 256 || after * 4 > 3 * per_row * 128 {
+        return 0;
+    }
+    // The leading bytes can end in a run that is cheap either way, such as zeros, and then go on. So it moves past rows far outside what the rest
+    // does, as long as they come close together.
+    let mut usual = tops[rows / 2..].to_vec();
+    usual.sort_unstable();
+    let wild = usual[(usual.len() - 1) * 99 / 100].saturating_mul(8).saturating_add(16);
+    let mut last = at;
+    for i in at..rows {
+        if i > last + 1024 {
+            break;
+        }
+        if tops[i] > wild {
+            last = i + 1;
+        }
+    }
+    if last + 128 < rows { s.lead + last * row } else { s.lead + at * row }
+}
+
+/// The likeliest shapes, the best first.
+pub fn shapes(data: &[u8], periods: &[usize]) -> Vec<Shape> {
+    let mut strides: Vec<usize> = vec![1, 2, 3, 4, 6, 8, 12, 16];
+    strides.extend_from_slice(periods);
+    strides.sort_unstable();
+    strides.dedup();
+    let probe = &data[..if data.len() < PROBE { data.len() } else { PROBE }];
+    let mut scored: Vec<(u64, usize, usize, usize)> = Vec::new();   // the cost, the row, the width, the start
+    for &stride in &strides {
+        for width in [1usize, 2, 4, 8] {
+            if stride % width != 0 || stride / width > 64 {
+                continue;
+            }
+            for lead in 0..width {
+                let s = Shape { width, channels: stride / width, lead };
+                if s.rows(probe.len()) >= 16 {
+                    scored.push((cost(probe, &s), stride, width, lead));
+                }
+            }
+        }
+    }
+    scored.sort_unstable();
+    scored.truncate(4);
+    let mut out = Vec::new();
+    for (_, stride, width, lead) in scored {
+        let s = Shape { width, channels: stride / width, lead };
+        out.push(s);
+        let at = start(probe, &s);
+        if at > 0 {
+            out.push(Shape { width, channels: s.channels, lead: at });
+        }
+    }
+    out
+}

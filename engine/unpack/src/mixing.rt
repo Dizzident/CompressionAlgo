@@ -1,4 +1,4 @@
-//! The context-mixing decoder of `prototype/native/coder.c`: whole numbers only, so it is the same on any machine.
+//! The context-mixing coder of `prototype/native/coder.c`: whole numbers only, so it is the same on any machine.
 //!
 //! Each bit is predicted by counters in many contexts and by the longest match, three mixers weigh them, and two tables refine the result.
 
@@ -11,7 +11,7 @@ const RATE: i64 = 16;                        // CM_RATE
 const HALF: u32 = 1 << 31;
 
 /// The logistic function and its inverse, on probabilities of 12 bits and logits scaled by 256.
-struct Tables {
+pub struct Tables {
     squash: Vec<i32>,                        // of -2048 to 2047
     stretch: Vec<i32>,
     rate: Vec<i64>,                          // of a counter that was used so often
@@ -32,7 +32,7 @@ fn squash_at(d: i32) -> i32 {
 }
 
 impl Tables {
-    fn new() -> Tables {
+    pub fn new() -> Tables {
         let mut squash = Vec::with_capacity(4096);
         for d in -2048..2048 {
             squash.push(squash_at(d));
@@ -53,18 +53,23 @@ impl Tables {
         Tables { squash, stretch, rate }
     }
 
-    fn squash(&self, d: i32) -> i32 {
+    pub fn squash(&self, d: i32) -> i32 {
         let d = if d > 2047 { 2047 } else if d < -2047 { -2047 } else { d };
         self.squash[(d + 2048) as usize]
     }
 
+    /// The logit of a probability of 12 bits.
+    pub fn stretch(&self, p: i32) -> i32 {
+        self.stretch[p as usize]
+    }
+
     /// What a counter says, as a logit.
-    fn logit(&self, counter: u32) -> i32 {
+    pub fn logit(&self, counter: u32) -> i32 {
         self.stretch[(counter >> 20) as usize]
     }
 
     /// Moves a counter, 22 bits of probability above 10 bits of use, towards the bit.
-    fn update(&self, counter: &mut u32, bit: bool, limit: u32) {
+    pub fn update(&self, counter: &mut u32, bit: bool, limit: u32) {
         let v = *counter;
         let used = v & 1023;
         let p = (v >> 10) as i64;
@@ -75,7 +80,7 @@ impl Tables {
     }
 }
 
-fn mix32(h: u32) -> u32 {
+pub fn mix32(h: u32) -> u32 {
     let mut h = h;
     h = h ^ (h >> 16);
     h = h.wrapping_mul(0x7feb352d);
@@ -476,4 +481,32 @@ pub fn decode(input: &[u8], size: usize) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// What `decode` turns back into `input`.
+pub fn encode(input: &[u8]) -> Vec<u8> {
+    let mut m = Model::new(input.len());
+    let mut out: Vec<u8> = Vec::new();
+    let mut x1: u32 = 0;
+    let mut x2: u32 = u32::MAX;
+    for i in 0..input.len() {
+        for place in 0..8 {
+            let p = m.predict(&input[..i]);
+            let mid = x1 + (((x2 - x1) as u64 * p as u64) >> 12) as u32;
+            let bit = input[i] >> (7 - place) & 1 == 1;
+            if bit {
+                x2 = mid;
+            } else {
+                x1 = mid + 1;
+            }
+            m.learn(bit, &input[..if place == 7 { i + 1 } else { i }]);
+            while (x1 ^ x2) >> 24 == 0 {
+                out.push((x2 >> 24) as u8);
+                x1 = x1 << 8;
+                x2 = x2 << 8 | 255;
+            }
+        }
+    }
+    out.push((x1 >> 24) as u8 + 1);          // the least that is still in the range, as zeros are read after the end
+    out
 }

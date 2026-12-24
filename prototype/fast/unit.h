@@ -319,7 +319,7 @@ static void un_give(const uint8_t *in, int64_t m, int R, int head, const UnCol *
     int64_t prev[UN_MOST] = {0}, o = 0, offs = rows * c[0].nb, raw = un_size(rows, R, c, nc);
     double inv[UN_MOST];
     for (int i = 0; i < nc; i++) inv[i] = c[i].div ? c[i].u : 1 / c[i].u;
-    if (raw > m) return;
+    must(raw <= m);
     for (int64_t t = 0; t < rows; t++) {
         uint8_t *p = out + head + t * R;
         int from = 0;
@@ -333,7 +333,7 @@ static void un_give(const uint8_t *in, int64_t m, int R, int head, const UnCol *
             const int64_t e = q->off ? (int8_t)in[only ? offs++ : o++] : 0;
             int64_t x;
             if (v == (uint64_t)q->top + 2) {
-                if (raw + q->w > m) return;
+                must(raw + q->w <= m);
                 memcpy(p + q->at, in + raw, q->w);
                 raw += q->w;
                 const double r = un_load(p + q->at, q->w) * inv[i];     // the next may be sent less this one
@@ -352,7 +352,7 @@ static void un_give(const uint8_t *in, int64_t m, int R, int head, const UnCol *
         o += R - from;
     }
     const int64_t rest = n - head - rows * R;
-    if (raw + head + rest > m) return;
+    must(raw + head + rest <= m);
     memcpy(out, in + raw, head);
     memcpy(out + head + rows * R, in + raw + head, rest);
 }

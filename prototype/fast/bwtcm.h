@@ -446,7 +446,10 @@ static inline void rank_byte(Rank *k, RankState *s, Coder *c, uint8_t *buf, int6
 
 static void rank_code(Rank *k, Coder *c, uint8_t *buf, int64_t n) {
     RankState s = {0, 1, 0, 0, 0, 0, 0, {0, 1, 2, 3, 4, 5, 6, 7}};
-    for (int64_t i = 0; i < n; i++) rank_byte(k, &s, c, buf, i);
+    for (int64_t i = 0; i < n; i++) {
+        if (!(i & 1023) && coder_over(c)) return;
+        rank_byte(k, &s, c, buf, i);
+    }
 }
 
 // Two independent segments in turn, so that the processor works on one while the other waits.
@@ -454,10 +457,11 @@ static void rank_code2(Rank *ka, Coder *ca, uint8_t *ba, int64_t na, Rank *kb, C
     RankState sa = {0, 1, 0, 0, 0, 0, 0, {0, 1, 2, 3, 4, 5, 6, 7}}, sb = sa;
     int64_t both = na < nb ? na : nb;
     for (int64_t i = 0; i < both; i++) {
+        if (!(i & 1023) && (coder_over(ca) || coder_over(cb))) return;
         rank_byte(ka, &sa, ca, ba, i);
         rank_byte(kb, &sb, cb, bb, i);
     }
-    for (int64_t i = both; i < na; i++) rank_byte(ka, &sa, ca, ba, i);
-    for (int64_t i = both; i < nb; i++) rank_byte(kb, &sb, cb, bb, i);
+    for (int64_t i = both; i < na; i++) { if (!(i & 1023) && coder_over(ca)) return; rank_byte(ka, &sa, ca, ba, i); }
+    for (int64_t i = both; i < nb; i++) { if (!(i & 1023) && coder_over(cb)) return; rank_byte(kb, &sb, cb, bb, i); }
 }
 

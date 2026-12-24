@@ -32,6 +32,7 @@ static __attribute__((always_inline)) inline void few_code_way(Coder *coder, uin
     }
     uint32_t h = 0;
     for (int64_t i = 0; i < n; i++) {
+        if (!(i & 1023) && coder_over(c)) break;
         uint16_t *q[FEW_K];
         for (int j = 0; j < FEW_K; j++) q[j] = t[j] + ((h & ((1u << 2 * FEW_O[j]) - 1)) << 2);
         const int s = c->dec ? 0 : of[buf[i]];
