@@ -9,19 +9,19 @@
 
 mod analysis;
 mod curves;
-mod models;
+mod predictors;
 mod numbers;
 mod pictures;
 mod random;
 mod squares;
 
-use models::{Candidate, Way};
+use predictors::{Candidate, Way};
 use numbers::Shape;
 use unpack::mixing;
 
 /// How many of the candidates are coded in full.
 const FULL: usize = 3;
-/// How many of the models for numbers get an estimate.
+/// How many of the predictors for numbers get an estimate.
 const LIKELY: usize = 12;
 /// About how many bytes of a candidate the estimate codes.
 const SAMPLE: usize = 49152;
@@ -119,13 +119,13 @@ fn restores(packed: &[u8], data: &[u8]) -> bool {
 /// The best two pictures for the grid coder, by what some rows from the middle come to; none that has no chance against `least` bytes.
 fn pictures(data: &[u8], periods: &[usize], shapes: &[Shape], least: usize) -> Vec<(Shape, usize, usize)> {
     let mut found: Vec<(usize, (Shape, usize, usize))> = Vec::new();
-    for (s, row, colors) in models::grids(periods, shapes) {
+    for (s, row, colors) in predictors::grids(periods, shapes) {
         let bytes = s.width * s.channels * row;
         let rows = (data.len() - s.lead) / bytes;
         let some = if rows * bytes <= GRID_SAMPLE { rows } else { GRID_SAMPLE / bytes + 1 };
         let from = s.lead + (rows - some) / 2 * bytes;
         let level = Shape { width: s.width, channels: s.channels, lead: 0 };
-        let cost = match models::encode(&data[from..from + some * bytes], &Way::Grid(level, row, colors, 16384)) {
+        let cost = match predictors::encode(&data[from..from + some * bytes], &Way::Grid(level, row, colors, 16384)) {
             Some(c) => ((c.streams[1].len() + c.streams[2].len()) as u64 * 65536 / (some * bytes) as u64) as usize,
             None => continue,
         };
@@ -146,7 +146,7 @@ fn pictures(data: &[u8], periods: &[usize], shapes: &[Shape], least: usize) -> V
 
 pub struct Packed {
     pub bytes: Vec<u8>,
-    /// A model that didn't restore the data, so that it was stored instead: a fault of ours.
+    /// A predictor that didn't restore the data, so that it was stored instead: a fault of ours.
     pub fault: Option<u8>,
 }
 
@@ -159,10 +159,10 @@ pub fn pack(data: &[u8]) -> Packed {
     let shapes = analysis::shapes(data, &periods);
     let mut likely: Vec<(u64, usize)> = Vec::new();
     let mut ways: Vec<Way> = Vec::new();
-    for way in models::ways(data, &periods, &shapes) {
+    for way in predictors::ways(data, &periods, &shapes) {
         if !way.of_numbers() {
             ways.push(way);
-        } else if let Some(c) = models::encode(data, &way) {
+        } else if let Some(c) = predictors::encode(data, &way) {
             likely.push((shares(&c), ways.len()));
             ways.push(way);
         }
@@ -179,7 +179,7 @@ pub fn pack(data: &[u8]) -> Packed {
             continue;
         }
         let way = ways[i];
-        let c = match models::encode(data, &way) {
+        let c = match predictors::encode(data, &way) {
             Some(c) => c,
             None => continue,
         };
@@ -208,7 +208,7 @@ pub fn pack(data: &[u8]) -> Packed {
     }
     for (s, row, colors) in pictures(data, &periods, &shapes, best.len()) {
         for area in [16384usize, 65536] {
-            if let Some(c) = models::encode(data, &Way::Grid(s, row, colors, area)) {
+            if let Some(c) = predictors::encode(data, &Way::Grid(s, row, colors, area)) {
                 let out = assembled(&c, data.len(), true);
                 if out.len() < best.len() {
                     best = out;
@@ -229,13 +229,13 @@ pub fn pack(data: &[u8]) -> Packed {
 pub fn every(data: &[u8]) -> Vec<(Vec<u8>, bool)> {
     let periods = analysis::periods(data);
     let shapes = analysis::shapes(data, &periods);
-    let mut ways = models::ways(data, &periods, &shapes);
-    for (s, row, colors) in models::grids(&periods, &shapes) {
+    let mut ways = predictors::ways(data, &periods, &shapes);
+    for (s, row, colors) in predictors::grids(&periods, &shapes) {
         ways.push(Way::Grid(s, row, colors, 16384));
     }
     let mut out = Vec::new();
     for way in ways {
-        if let Some(c) = models::encode(data, &way) {
+        if let Some(c) = predictors::encode(data, &way) {
             let packed = unpack::sealed(assembled(&c, data.len(), false), data);
             let right = restores(&packed, data);
             out.push((packed, right));

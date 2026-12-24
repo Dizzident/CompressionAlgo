@@ -1,4 +1,4 @@
-"""Byte-level helpers: variable-length integers, and the views of data as words that models share."""
+"""Byte-level helpers: variable-length integers, and the views of data as words that predictors share."""
 
 import numpy as np
 

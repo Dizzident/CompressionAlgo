@@ -1,7 +1,7 @@
 // A context-mixing coder for bytes in records of R bytes. Each bit is predicted from two contexts,
 // both with the byte's column: the byte at the same place in the record before, and the byte just
 // before. The mixer's weights are kept apart for each column, so that it
-// learns which columns are noise; a column that the model codes at more than 8 bits a byte is then
+// learns which columns are noise; a column that the predictor codes at more than 8 bits a byte is then
 // sent as it is. Tried and dropped, on a star catalog: order 1 to 3, the column with the bytes two
 // records up, the byte above with the one before it. Each cost time and made it larger.
 #pragma once
@@ -92,7 +92,7 @@ static __attribute__((always_inline)) inline void reccm_run_way(Coder *coder, ui
             rc_slots(buf, j, (int)(j % R), R, q, buf[j]);
             for (int k = 0; k < 4; k++) __builtin_prefetch(&m->t[(size_t)(q[k >> 1][k & 1] & m->tmask) << 4], 1);
         }
-        // A column of noise goes as it is, but every 8th record still goes through the model, to
+        // A column of noise goes as it is, but every 8th record still goes through the predictor, to
         // see whether that has changed.
         if (m->cost[cs] > 8 * 256 && (rec & 7)) {
             c0 = code_byte(c, byte);

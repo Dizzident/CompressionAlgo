@@ -3,8 +3,8 @@
     bazel build //engine/app //engine/trial                 # from the repository's root
     uv run python port.py [--pack] [--size BYTES] [--whole]
 
-Each of the 34 datasets is packed with each model that is ported, by each back end in turn, from a piece of its middle. `--whole` packs whole
-datasets as the engine would, with every model, and counts how many need one that isn't ported. `--pack` goes the other way: the application
+Each of the 34 datasets is packed with each predictor that is ported, by each back end in turn, from a piece of its middle. `--whole` packs whole
+datasets as the engine would, with every predictor, and counts how many need one that isn't ported. `--pack` goes the other way: the application
 packs each piece in every way that it has, or whole datasets in the one that it picks, and Python restores them.
 """
 
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import datasets
 from engine import codec
-from engine.models import BY_ID
+from engine.predictors import BY_ID
 
 APP = Path(__file__).resolve().parent.parent / "bazel-bin/engine/app/app"
 TRIAL = APP.parent.parent / "trial/trial"
@@ -38,13 +38,13 @@ def blobs(name: str, size: int, whole: bool):
         return
     middle = max(0, len(data) // 2 - size // 2)
     data = data[middle:middle + size]
-    for model in PORTED:
-        for group in codec.candidates(data, [BY_ID[model]], keep=1).values():
+    for predictor in PORTED:
+        for group in codec.candidates(data, [BY_ID[predictor]], keep=1).values():
             for back in codec.ALL_BACKENDS:
                 group[0].coded = []
                 group[0].code((codec.STORE, back))
-                if all(back in c or i in group[0].model.coded_streams for i, c in enumerate(group[0].coded)):
-                    yield f"{name}, {BY_ID[model].name}, {codec.BACKEND_NAMES[back]}", data, group[0].blob(len(data), (back,))
+                if all(back in c or i in group[0].predictor.coded_streams for i, c in enumerate(group[0].coded)):
+                    yield f"{name}, {BY_ID[predictor].name}, {codec.BACKEND_NAMES[back]}", data, group[0].blob(len(data), (back,))
 
 
 def restored_here(blob: bytes, data: bytes) -> str:
@@ -90,7 +90,7 @@ def main() -> None:
         rows = [r for part in pool.map(one, datasets.DATASETS) for r in part]
     print(f"{len(rows)} blobs, {sum(r[1] == 'same' for r in rows)} restored to the same bytes")
     if a.pack or not a.whole:
-        print("  " + ", ".join(f"{model} {count}" for model, count in Counter(r[0].split(", ")[1] for r in rows).items()))
+        print("  " + ", ".join(f"{predictor} {count}" for predictor, count in Counter(r[0].split(", ")[1] for r in rows).items()))
     for why, count in Counter(r[1].split(" needs ")[-1] for r in rows if r[1] != "same").most_common():
         print(f"  {count} x {why}, first {next(r[0] for r in rows if r[1].endswith(why))}")
 

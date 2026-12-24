@@ -161,8 +161,8 @@ static int ch_learn(const uint8_t *in, const int64_t *at, int64_t nr, ChGram *g)
 #ifndef CH_SURE
 #define CH_SURE 6
 #endif
-typedef struct { Ctr o0[65536], b[65536], d[65536], e[65536], h[256], hb[1024], hd[4096]; float w[256 * 5], hw[16 * 5]; uint8_t last[65536], sure[65536]; } ChModel;
-static __attribute__((always_inline)) inline void ch_column_way(ChModel *m, Coder *coder, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n, const int dec) {
+typedef struct { Ctr o0[65536], b[65536], d[65536], e[65536], h[256], hb[1024], hd[4096]; float w[256 * 5], hw[16 * 5]; uint8_t last[65536], sure[65536]; } ChPredictor;
+static __attribute__((always_inline)) inline void ch_column_way(ChPredictor *m, Coder *coder, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n, const int dec) {
     Coder local = *coder, *const c = &local;          // in registers
     local.dec = dec;
     int64_t cnt[256] = {0}, dif[256] = {0};
@@ -221,7 +221,7 @@ static __attribute__((always_inline)) inline void ch_column_way(ChModel *m, Code
     }
     *coder = local;
 }
-static void ch_column(ChModel *m, Coder *c, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n) {
+static void ch_column(ChPredictor *m, Coder *c, uint8_t *x, const uint8_t *left, const uint8_t *left2, const uint8_t *side, const uint8_t *key, int lag, int64_t n) {
     if (c->dec) ch_column_way(m, c, x, left, left2, side, key, lag, n, 1); else ch_column_way(m, c, x, left, left2, side, key, lag, n, 0);
 }
 
@@ -397,7 +397,7 @@ static int ch_key(const ChTable *t, const ChGram *g, int64_t m, uint8_t *with) {
 }
 
 // Codes the columns of a pass: first those that strings need, then the others, and of those the key first.
-static void ch_pass(ChTable *t, const ChGram *g, ChModel *M, Coder *c, int pass, const uint8_t *end8, int lag, int64_t m) {
+static void ch_pass(ChTable *t, const ChGram *g, ChPredictor *M, Coder *c, int pass, const uint8_t *end8, int lag, int64_t m) {
     const uint8_t *left = NULL;
     uint8_t with[CH_COLS * 4] = {0};
     int key = -1;
@@ -423,7 +423,7 @@ static void ch_pass(ChTable *t, const ChGram *g, ChModel *M, Coder *c, int pass,
 
 // Codes all columns, the early ones first.
 static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int64_t m, int *lagp) {
-    ChModel *M = malloc(sizeof *M);
+    ChPredictor *M = malloc(sizeof *M);
     for (int pass = 0; pass < 2; pass++) {
         if (pass && !c->dec) {                        // the rows look most like those how far before?
             // Judged where the row before is no help. Coarsely for all, then again for the best few.
@@ -649,7 +649,7 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     // the strings' columns come first, so where a record ends is known when the others need it
     uint8_t *end8 = got(malloc(m + 1));
     int lag = 0;
-    ChModel *M = malloc(sizeof *M);
+    ChPredictor *M = malloc(sizeof *M);
     int nstr = 0, scol[CH_FIELDS];
     for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_STR) { must(nstr < CH_FIELDS); scol[nstr++] = j; }
     int32_t *slen = got(calloc(m * (nstr + 1), sizeof *slen));

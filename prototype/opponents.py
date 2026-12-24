@@ -10,7 +10,7 @@ Every archive, ours too, is decompressed by a new process, and the SHA-256 of wh
 compared with the input's. Each finished measurement is kept in opponents/runs/, so a run that stops
 can be started again, and the tools can run side by side.
 
-The opponents read headers, and have special models for images and audio that only a header turns
+The opponents read headers, and have special predictors for images and audio that only a header turns
 on. So where a specialist in specialists.py was told the layout, they also get the data a second
 time with a PPM, PBM or WAV header in front, and the smaller archive counts. Ours gets no header.
 """
@@ -52,7 +52,7 @@ SETTINGS = {
     "cmix": (lambda s, a: [CMIX, "-c", CMIX_DICT, s, a], lambda a, o: [CMIX, "-d", CMIX_DICT, a, o]),
 }
 TOOLS = {"ours": ["ours"], "paq8px": ["paq8px -9L", "paq8px -9LT"], "cmix": ["cmix"]}
-# T pre-trains paq8px's text models, so it runs only where there is text. Elsewhere it was within
+# T pre-trains paq8px's text predictors, so it runs only where there is text. Elsewhere it was within
 # 0.01% of -9L: on cubic, noisy-sine, two-sines and lfsr64.
 WITH_TEXT = {"dickens", "webster", "reymont", "xml", "samba", "mozilla", "ooffice", "sum", "nci", "osdb",
              "kennedy.xls", "jena.csv"}
@@ -68,8 +68,8 @@ def ppm(width: int):
     return lambda data: f"P6\n{width} {len(data) // (3 * width)}\n255\n".encode()
 
 
-# The headers that turn on an image or audio model, where a specialist was given the layout too.
-# 16-bit images get none, since neither tool has a model for them.
+# The headers that turn on an image or audio predictor, where a specialist was given the layout too.
+# 16-bit images get none, since neither tool has a predictor for them.
 LAYOUTS = {"kodim23": ppm(768), "kodim01": ppm(768), "ptt5": lambda data: b"P4\n1728 2376\n",
            **{n: wav for n in ("audio-tonal", "audio-noisy", "temperature", "two-sines", "noisy-sine")}}
 
@@ -190,7 +190,7 @@ def report() -> None:
                ["- **cmix** is not in the table. It needs 18 GB and over 2 hours a MiB each way: its first MiB "
                 "of dickens had not finished after 28 minutes."]),
              "- **\\*** marks a size where the tool did better with a PPM, PBM or WAV header in front, which "
-             "turns on its image or audio model. Ours never gets a header.", "",
+             "turns on its image or audio predictor. Ours never gets a header.", "",
              f"| Dataset | Kind | mainstream best | {' | '.join(shown)} | ours | ours vs mainstream | ours vs best known |",
              "|---|---|---:|" + "---:|" * len(shown) + "---:|---:|---:|"]
     for r in rows:

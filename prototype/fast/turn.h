@@ -1,6 +1,6 @@
 // Numbers that don't start on a multiple of their size, or have their high byte first.
 //
-// The models of numbers, pictures and hidden units read words of 2, 4 or 8 bytes from the first byte on, low byte
+// The predictors of numbers, pictures and hidden units read words of 2, 4 or 8 bytes from the first byte on, low byte
 // first. A header of an odd length, or a format from a machine of the other kind, hides the numbers from them. Read the right
 // way, neighbors are close to each other, and read in any other way they are not, so the values alone tell where a
 // word starts and which way round it is. The words are then turned round, and the bytes before the first go to the end.

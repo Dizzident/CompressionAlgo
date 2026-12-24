@@ -56,10 +56,18 @@ typedef struct {
     double step[256];                              // the ladder of steps, for a long block
     float stepf[256];
     float sst[2][256 + 48], sin[2][256 + 48];      // steps of a short and a long block, and 1 / them, from level -16 on
+    float win[2][4][2 * LP_LONG];                  // the whole windows, by the types of the block and of those on both sides
 } LapTab;
 static LapTab *LAP;
 
 static inline int lp_m(int t) { return t ? LP_LONG : LP_SHORT; }
+// The window of a block of type t between blocks of types l and r, at n of its 2 M samples.
+static inline float lap_win(const LapTab *T, int t, int l, int r, int n) {
+    int M = lp_m(t), side = n < M ? l : r, h = side && t ? LP_LONG : LP_SHORT;
+    if (n >= M) n = 2 * M - 1 - n;
+    n -= (M - h) / 2;
+    return n < 0 ? 0 : n >= h ? 1 : T->slope[h == LP_LONG][n];
+}
 static void lap_init(void) {
     if (LAP) return;
     LapTab *T = calloc(1, sizeof *T);
@@ -89,6 +97,7 @@ static void lap_init(void) {
         double v = 32768 * sqrt(lp_m(t) / 2.0) * pow(10, 7.0 * (i - 16 - 255) / 256);
         T->sst[t][i] = (float)v; T->sin[t][i] = (float)(1 / v);
     }
+    for (int t = 0; t < 2; t++) for (int lr = 0; lr < 4; lr++) for (int n = 0; n < 2 * lp_m(t); n++) T->win[t][lr][n] = lap_win(T, t, lr >> 1, lr & 1, n);
     LAP = T;
 }
 
@@ -138,14 +147,6 @@ static void lap_init(void) {
 DCT4(dct4f, vf, float, tcf, twf, wf, wfi)
 DCT4(dct4d, vd, double, tcd, twd, wd, wdi)
 
-// The window of a block of type t between blocks of types l and r, at n of its 2 M samples.
-static inline float lap_win(int t, int l, int r, int n) {
-    int M = lp_m(t), side = n < M ? l : r, h = side && t ? LP_LONG : LP_SHORT;
-    if (n >= M) n = 2 * M - 1 - n;
-    n -= (M - h) / 2;
-    return n < 0 ? 0 : n >= h ? 1 : LAP->slope[h == LP_LONG][n];
-}
-
 // Turns 16 rows of 16 floats, `stride` apart, into columns.
 static inline void lp_turn(const float *in, int stride, vf *out) {
     vf a[LPF], b[LPF];
@@ -163,15 +164,9 @@ static inline void lp_turn(const float *in, int stride, vf *out) {
 // enough on both sides.
 static void lap_forward(const float *x, const int64_t *at, int t, const uint8_t *l, const uint8_t *r, vf *u) {
     int M = lp_m(t);
-    float win[4][2 * LP_LONG];
-    for (int lr = 0; lr < 4; lr++) {
-        int need = 0;
-        for (int i = 0; i < LPF; i++) need |= l[i] * 2 + r[i] == lr;
-        if (need) for (int n = 0; n < 2 * M; n++) win[lr][n] = lap_win(t, lr >> 1, lr & 1, n);
-    }
     static __thread float fold[LPF][LP_LONG];
     for (int i = 0; i < LPF; i++) {
-        const float *s = x + at[i] - M, *w = win[l[i] * 2 + r[i]];
+        const float *s = x + at[i] - M, *w = LAP->win[t][l[i] * 2 + r[i]];
         float *f = fold[i];
         for (int n = 0; n < M / 2; n++) f[n] = -s[3 * M / 2 - 1 - n] * w[3 * M / 2 - 1 - n] - s[3 * M / 2 + n] * w[3 * M / 2 + n];
         for (int n = 0; n < M / 2; n++) f[M / 2 + n] = s[n] * w[n] - s[M - 1 - n] * w[M - 1 - n];
@@ -349,6 +344,7 @@ static int64_t lap_sync(const float *x, int64_t n, int64_t b, float *sign) {
     if (b < LP_LONG || b + 2 * LP_LONG > n) return -1;
     static __thread vf u[LP_LONG];
     static __thread float col[LP_LONG][LP_LONG];
+    enum { SKIP = 3 };
     int zero[LP_LONG], hist[LP_LONG + 1] = {0};
     for (int o = 0; o < LP_LONG; o += LPF) {
         int64_t c[LPF];
@@ -358,7 +354,7 @@ static int64_t lap_sync(const float *x, int64_t n, int64_t b, float *sign) {
         vi z = {0};
         for (int k = 0; k < LP_LONG; k++) z -= (vi)(u[k] < 0.8f) & (vi)(u[k] > -0.8f);
         for (int i = 0; i < LPF; i++) { zero[o + i] = z[i]; hist[z[i]]++; }
-        for (int k = 0; k < LP_LONG; k += LPF) {
+        for (int k = 16; k < LP_LONG; k += 16 * SKIP) {          // only the bands that count below
             vf q[LPF];
             lp_turn((float *)(u + k), LPF, q);
             for (int i = 0; i < LPF; i++) memcpy(col[o + i] + k, &q[i], sizeof(vf));
@@ -371,7 +367,7 @@ static int64_t lap_sync(const float *x, int64_t n, int64_t b, float *sign) {
     int64_t at = -1;
     for (int o = 0; o < LP_LONG; o++) {
         if (zero[o] < bar) continue;
-        float s = lap_score(col[o], 1, 1, 3);
+        float s = lap_score(col[o], 1, 1, SKIP);
         *sign = s > *sign ? s : *sign;
         if (s > best) { best = s; at = b + o; }
     }
@@ -472,6 +468,18 @@ static inline vh lp_adds(vh a, vh b) {
 #endif
 }
 
+static inline uint16_t lp_least(vh a, vh b) {
+#ifdef __AVX512BW__
+    const __m512i m = _mm512_min_epu16((__m512i)a, (__m512i)b);
+    const __m256i h = _mm256_min_epu16(_mm512_castsi512_si256(m), _mm512_extracti64x4_epi64(m, 1));
+    return (uint16_t)_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_min_epu16(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1))));
+#else
+    uint16_t least = 65535;
+    for (int i = 0; i < 32; i++) { least = a[i] < least ? a[i] : least; least = b[i] < least ? b[i] : least; }
+    return least;
+#endif
+}
+
 // Lines from level y0 at coefficient x0 to the levels e0, e0 + 2 .. at x1: puts in cost[] what each
 // costs up to coefficient `stop`, and returns the least; or gives up, and returns how far it got,
 // negative, once they all cost much more than the best lines that got there. `was` is what it cost
@@ -514,8 +522,7 @@ static int lap_lines(LapFit *f, int lo, int x0, int y0, int x1, int e0, int stop
             }
         }
         if (k < L) {
-            uint16_t least = 65535;
-            for (int h = 0; h < 2; h++) for (int i = 0; i < 32; i++) least = sum[h][i] < least ? sum[h][i] : least;
+            const uint16_t least = lp_least(sum[0], sum[1]);
             int32_t *g = &f->G[(x0 + k) >> 2];
             const int32_t here = was + least, was_g = *g;
             *g = here < was_g ? here : was_g;
@@ -733,9 +740,9 @@ typedef struct {
     int32_t si[2][256];                            // steps, in sixteenths
     uint32_t inv[2][256];                          // 2^24 over that
     uint8_t fine[1024], coarse[1024];              // a size in 1/16 steps to its class
-} LapModel;
+} LapPredictor;
 
-static void lap_model(LapModel *m) {
+static void lap_predictor(LapPredictor *m) {
     memset(m, 0, sizeof *m);
     for (int t = 0; t < 2; t++) {
         for (int i = 0; i < 48 * LN; i++) m->a[t][i] = CTR_INIT;
@@ -767,7 +774,7 @@ static inline int lap_bit(Coder *c, int bit, Ctr *const s[LI], float *w, int nod
 }
 
 // Codes a block: its type (r is that of the next), its curve and its whole numbers.
-static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Coder *coder, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q, const int dec) {
+static __attribute__((always_inline)) inline void lap_block_way(LapPredictor *m, Coder *coder, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q, const int dec) {
     Coder local = *coder, *const c = &local;      // in registers
     local.dec = dec;
     int t = b->t, M = lp_m(t), N = LP_NX[t];
@@ -854,11 +861,11 @@ static __attribute__((always_inline)) inline void lap_block_way(LapModel *m, Cod
     else for (int k = 0; k < LP_SHORT; k++) for (int i = 0; i < 8; i++) m->p1[1 + 8 * k + i] = now[k + 1];
     *coder = local;
 }
-static void lap_block(LapModel *m, Coder *c, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q) { if (c->dec) lap_block_way(m, c, b, y, lev, q, 1); else lap_block_way(m, c, b, y, lev, q, 0); }
+static void lap_block(LapPredictor *m, Coder *c, LapBlk *b, int16_t *y, int16_t *lev, int16_t *q) { if (c->dec) lap_block_way(m, c, b, y, lev, q, 1); else lap_block_way(m, c, b, y, lev, q, 0); }
 
 // What the blocks leave of the samples from i0 up to i1: mostly nothing, and mostly where the sum of
 // the blocks lay near the middle between two whole numbers.
-static void lap_rest(LapModel *m, Coder *c, const double *y, int16_t *x, int64_t i0, int64_t i1) {
+static void lap_rest(LapPredictor *m, Coder *c, const double *y, int16_t *x, int64_t i0, int64_t i1) {
     int recent = 0;                                // the size of the last ones, in 1/16
     for (int64_t i = i0; i < i1; i++) {
         double r = nearbyint(y[i]);

@@ -208,7 +208,7 @@ static int un_plan(const uint8_t *in, int64_t rows, int R, int only, UnCol *c) {
             break;
         }
         if (c->nb == 8) { c->low = l; c->top = h - l; }
-        if (only) c->nb = c->nb == 3 ? 4 : c->nb > 4 ? 8 : c->nb;      // columns of nothing else stay numbers for the models of numbers
+        if (only) c->nb = c->nb == 3 ? 4 : c->nb > 4 ? 8 : c->nb;      // columns of nothing else stay numbers for the predictors of numbers
         yes = c->nb + c->off < c->w;
     }
     free(a[0]); free(a[1]);
@@ -248,7 +248,7 @@ static int un_find(const uint8_t *in, int64_t n, const int *periods, int np, int
         UnCol c[UN_MOST];
         double save;
         const int nc = un_scan(in, n, R, c, &save, &tries);
-        // plain decimals in a column of their own have models already
+        // plain decimals in a column of their own have predictors already
         if (nc == 1 && R == c[0].w && c[0].div && !c[0].off && un_tens(c[0].u)) { tens = R; continue; }
         if (!nc || save / R <= most * 1.05) continue;
         most = save / R; best = nc; *len = R;
@@ -268,7 +268,7 @@ static int64_t un_size(int64_t rows, int R, const UnCol *c, int nc) {
     for (int i = 0; i < nc; i++) r += c[i].nb + c[i].off - c[i].w;
     return rows * r;
 }
-// A whole number of nb bytes: the high byte first, where the models look at the byte before; as numbers are, in a column alone.
+// A whole number of nb bytes: the high byte first, where the predictors look at the byte before; as numbers are, in a column alone.
 static inline void un_put(uint8_t *p, uint64_t v, int nb, int only) { for (int i = 0; i < nb; i++) p[only ? i : nb - 1 - i] = (uint8_t)(v >> (8 * i)); }
 static inline uint64_t un_get(const uint8_t *p, int nb, int only) { uint64_t v = 0; for (int i = 0; i < nb; i++) v |= (uint64_t)p[only ? i : nb - 1 - i] << (8 * i); return v; }
 

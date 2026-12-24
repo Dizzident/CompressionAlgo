@@ -1,5 +1,5 @@
 // The coder for Burrows-Wheeler output: a byte is sent as "is it the last byte?", then "is it the
-// one before?", then if neither, by its 8 bits with a small context-mixing model.
+// one before?", then if neither, by its 8 bits with a small context-mixing predictor.
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -48,7 +48,7 @@ static void bwtcm_tables(void) {
     for (int n = 0; n < 1024; n++) RECIP[n] = (int32_t)(65536.0 / (n + 1.5));
 }
 
-// ---------------------------------------------------------------- the model of BWT output
+// ---------------------------------------------------------------- the predictor of BWT output
 #ifndef LIM1
 #define LIM1 30
 #endif
@@ -67,9 +67,9 @@ typedef struct {
     Ctr run[32 * 256 * 2];                      // run length of the last byte, and does the bit match it
     int32_t w[256 * NIN];
     uint16_t apm[256 * 33];
-} Model;
+} Predictor;
 
-static void model_init(Model *m) {
+static void predictor_init(Predictor *m) {
     for (int i = 0; i < 65536; i++) m->o1f[i] = CTR_INIT;
     for (int i = 0; i < (1 << O2BITS) * 16; i++) m->o2[i] = CTR_INIT;
     for (int i = 0; i < 32 * 256 * 2; i++) m->run[i] = CTR_INIT;
@@ -84,7 +84,7 @@ static inline void upd(uint16_t *s, int bit, int rate) {
 
 // Codes one byte by its 8 bits. c1 and c2 are the two bytes before it, and run counts how many
 // times in a row c1 has come.
-static inline int bit_full(Model *m, Coder *c, int byte, int c1, int c2, int run) {
+static inline int bit_full(Predictor *m, Coder *c, int byte, int c1, int c2, int run) {
     int c0 = 1;
     int rq = run > 31 ? 31 : run;
     Ctr *t1f = &m->o1f[c1 << 8];
@@ -244,7 +244,7 @@ static inline int tree_excluded(const Tree *T, int ch, int x0, int x1) {
 
 // Codes a byte that is neither x0 (the last byte, c1) nor x1 down the tree. c2 is the byte before
 // c1, and run counts how many times in a row c1 has come.
-static inline int bit_tree(Model *m, Coder *c, const Tree *T, int byte, int c1, int c2, int x1, int run) {
+static inline int bit_tree(Predictor *m, Coder *c, const Tree *T, int byte, int c1, int c2, int x1, int run) {
     int rq = run > 31 ? 31 : run;
     Ctr *t1f = &m->o1f[c1 << 8];
     uint32_t h2 = (uint32_t)((c2 << 8 | c1) * 2654435761u) >> 16;
@@ -310,7 +310,7 @@ static void tree_count(const uint8_t *buf, int64_t n, int64_t *count) {
 }
 
 // Codes the n bytes of `buf` (encoding) or fills them (decoding), each by its 8 bits.
-static void model_code(Model *m, Coder *c, uint8_t *buf, int64_t n) {
+static void predictor_code(Predictor *m, Coder *c, uint8_t *buf, int64_t n) {
     int c1 = 0, c2 = 0, run = 0;
     for (int64_t i = 0; i < n; i++) {
         int byte = bit_full(m, c, c->dec ? 0 : buf[i], c1, c2, run);
@@ -321,12 +321,12 @@ static void model_code(Model *m, Coder *c, uint8_t *buf, int64_t n) {
     }
 }
 
-// ---------------------------------------------------------------- the rank model
+// ---------------------------------------------------------------- the rank predictor
 // Most bytes of BWT output repeat one of the last two distinct bytes. A byte is sent as: is it the
-// last byte? If not, is it the one before? If not, its 8 bits by the model above. Each question is
-// one binary decision, so a run costs one decision a byte, and the slow model runs on few bytes.
+// last byte? If not, is it the one before? If not, its 8 bits by the predictor above. Each question is
+// one binary decision, so a run costs one decision a byte, and the slow predictor runs on few bytes.
 typedef struct {
-    Model full;
+    Predictor full;
     const Tree *tree;             // if set, the bytes that the flags leave go down this tree
     Ctr r0[32 * 256 * 4];         // is it m0: by run length, m0 and the last two answers
     Ctr r0b[4096];                // the same question, by the last 12 answers
@@ -339,7 +339,7 @@ typedef struct {
 } Rank;
 
 static void rank_init(Rank *k) {
-    model_init(&k->full);
+    predictor_init(&k->full);
     k->tree = NULL;
     for (int i = 0; i < 32 * 256 * 4; i++) k->r0[i] = CTR_INIT;
     for (int i = 0; i < 4096; i++) k->r0b[i] = CTR_INIT;

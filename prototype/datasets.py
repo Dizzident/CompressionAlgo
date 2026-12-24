@@ -73,7 +73,7 @@ def jena_pressure_float64() -> bytes:
 
 # ---------------------------------------------------------------- synthetic
 def hash_stream(n: int) -> bytes:
-    """Cryptographically random bytes, SHA-256 in counter mode: no model here can predict them."""
+    """Cryptographically random bytes, SHA-256 in counter mode: no predictor here can predict them."""
     return b"".join(hashlib.sha256(i.to_bytes(8, "little")).digest() for i in range(-(-n // 32)))[:n]
 
 

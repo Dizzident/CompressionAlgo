@@ -57,7 +57,7 @@ static inline void counter_update(uint32_t *s, int y, int limit) {
     *s = v;
 }
 
-// ---------------------------------------------------------------- the model
+// ---------------------------------------------------------------- the predictor
 // Contexts are hashed into one shared table of counters. Each context gets a bucket of 16 counters
 // for each nibble of the byte, so that one cache line serves four bits.
 #define NCTX 19          // hashed contexts, set at each byte
@@ -80,7 +80,7 @@ typedef struct {
     int wsel1, wsel2, wsel3, p1, p2, p3;
     uint16_t *apm1, *apm2;   // refinement by order 1 and by hashed order 2
     int a1, a2, pmix;
-    // match model
+    // match predictor
     const uint8_t *buf;      // bytes seen so far (the input when encoding, the output when decoding)
     int64_t pos;
     uint32_t *mtab;
@@ -102,11 +102,11 @@ typedef struct {
     int pr;
     int lr;
     int64_t nbits;           // bits coded so far
-} Model;
+} Predictor;
 
-static void set_buckets(Model *m);
+static void set_buckets(Predictor *m);
 
-static int model_init(Model *m, const uint8_t *buf, int64_t n, int lr) {
+static int predictor_init(Predictor *m, const uint8_t *buf, int64_t n, int lr) {
     memset(m, 0, sizeof *m);
     // About 1024 counters for each byte of input, between 2^16 and 2^26.
     int nb = 0;
@@ -140,7 +140,7 @@ static int model_init(Model *m, const uint8_t *buf, int64_t n, int lr) {
     return 1;
 }
 
-static void model_free(Model *m) {
+static void predictor_free(Predictor *m) {
     free(m->t1);
     free(m->t);
     free(m->w);
@@ -163,7 +163,7 @@ static inline uint32_t hash2(uint32_t a, uint32_t b) { return mix32(a * 0x9E3779
 // The counters of every context for the nibble that starts now. Slot 0 of a bucket, which no bit
 // uses, holds a check value: a bucket that belongs to another context is taken over only when it has
 // seen less use than its neighbor, and is then cleared.
-static void set_buckets(Model *m) {
+static void set_buckets(Predictor *m) {
     uint32_t nib = m->bitpos == 0 ? 0 : (uint32_t)m->c0;   // 16..31 once the high nibble is known
     uint32_t mask = (1u << (m->tbits - 4)) - 1;
     m->known = 0;
@@ -189,7 +189,7 @@ static inline int apm_refine(uint16_t *t, int ctx, int p, int *idx) {
     return (t[base] * (128 - wt) + t[base + 1] * wt) >> 11;
 }
 
-static void model_predict(Model *m) {
+static void predictor_predict(Predictor *m) {
     int c0 = m->c0;
     uint32_t c1 = (uint32_t)(m->hist & 0xff);
     int sub = m->bitpos < 4 ? c0 : (((c0 & ((1 << (m->bitpos - 4)) - 1)) | (1 << (m->bitpos - 4))));
@@ -198,7 +198,7 @@ static void model_predict(Model *m) {
     for (int k = 0; k < NCTX; k++) m->slot[2 + k] = &m->t[m->base[k] + (uint32_t)sub];
     for (int i = 0; i < 2 + NCTX; i++) m->x[i] = stretch(counter_p(*m->slot[i]));
 
-    // The match model predicts the bit that followed the last occurrence of this context.
+    // The match predictor predicts the bit that followed the last occurrence of this context.
     m->mbit = -1;
     m->mslot = 0;
     m->x[2 + NCTX] = 0;
@@ -250,7 +250,7 @@ static void model_predict(Model *m) {
     m->pr = pf;
 }
 
-static void model_update(Model *m, int y) {
+static void predictor_update(Predictor *m, int y) {
     // The mixers start at rate lr, in eighths, and settle towards 3 as data comes in.
     int lr = 3 + (int)((int64_t)(m->lr - 3) * (1 << 18) / ((1 << 18) + m->nbits));
     m->nbits++;
@@ -379,21 +379,21 @@ static void model_update(Model *m, int y) {
 // Returns the number of bytes written, or -1 if the output would not fit in cap.
 int64_t cm_encode(const uint8_t *in, int64_t n, uint8_t *out, int64_t cap, int lr) {
     init_tables();
-    Model m;
-    if (!model_init(&m, in, n, lr)) return -2;
+    Predictor m;
+    if (!predictor_init(&m, in, n, lr)) return -2;
     uint32_t x1 = 0, x2 = 0xffffffffu;
     int64_t o = 0;
     for (int64_t i = 0; i < n; i++) {
         int c = in[i];
         for (int b = 7; b >= 0; b--) {
             int y = (c >> b) & 1;
-            model_predict(&m);
+            predictor_predict(&m);
             uint32_t xmid = x1 + (uint32_t)(((uint64_t)(x2 - x1) * (uint32_t)m.pr) >> 12);
             if (y) x2 = xmid;
             else x1 = xmid + 1;
-            model_update(&m, y);
+            predictor_update(&m, y);
             while (((x1 ^ x2) & 0xff000000u) == 0) {
-                if (o >= cap) { model_free(&m); return -1; }
+                if (o >= cap) { predictor_free(&m); return -1; }
                 out[o++] = (uint8_t)(x2 >> 24);
                 x1 <<= 8;
                 x2 = (x2 << 8) | 255;
@@ -402,31 +402,31 @@ int64_t cm_encode(const uint8_t *in, int64_t n, uint8_t *out, int64_t cap, int l
     }
     // One byte ends the stream: the least top byte above x1's, which is still in the range since
     // the top bytes of x1 and x2 differ. The decoder reads zeros after the end.
-    if (o >= cap) { model_free(&m); return -1; }
+    if (o >= cap) { predictor_free(&m); return -1; }
     out[o++] = (uint8_t)((x1 >> 24) + 1);
-    model_free(&m);
+    predictor_free(&m);
     return o;
 }
 
 int cm_decode(const uint8_t *in, int64_t inlen, uint8_t *out, int64_t n, int lr) {
     init_tables();
-    Model m;
-    if (!model_init(&m, out, n, lr)) return -2;
+    Predictor m;
+    if (!predictor_init(&m, out, n, lr)) return -2;
     uint32_t x1 = 0, x2 = 0xffffffffu, x = 0;
     int64_t ip = 0;
     for (int k = 0; k < 4; k++) x = (x << 8) | (ip < inlen ? in[ip++] : 0);
     for (int64_t i = 0; i < n; i++) {
         int c = 0;
         for (int b = 0; b < 8; b++) {
-            model_predict(&m);
+            predictor_predict(&m);
             uint32_t xmid = x1 + (uint32_t)(((uint64_t)(x2 - x1) * (uint32_t)m.pr) >> 12);
             int y = x <= xmid;
             if (y) x2 = xmid;
             else x1 = xmid + 1;
             c = (c << 1) | y;
-            // The match model reads the output, so the byte has to be there before its last update.
+            // The match predictor reads the output, so the byte has to be there before its last update.
             if (b == 7) out[i] = (uint8_t)c;
-            model_update(&m, y);
+            predictor_update(&m, y);
             while (((x1 ^ x2) & 0xff000000u) == 0) {
                 x1 <<= 8;
                 x2 = (x2 << 8) | 255;
@@ -434,7 +434,7 @@ int cm_decode(const uint8_t *in, int64_t inlen, uint8_t *out, int64_t n, int lr)
             }
         }
     }
-    model_free(&m);
+    predictor_free(&m);
     return 0;
 }
 

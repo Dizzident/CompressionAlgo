@@ -1,9 +1,9 @@
-"""Makes auto.h, born_dc.h and born_ln.h: the automata, and where the models' probabilities and weights start.
+"""Makes auto.h, born_dc.h and born_ln.h: the automata, and where the predictors' probabilities and weights start.
 
     uv run --with numpy python -I fast/born.py
 
 It gathers files that are not in the benchmark (books and documents of lib/, programs and text files of this
-system), codes them with builds that write down where each model ended, and averages that. The files under
+system), codes them with builds that write down where each predictor ended, and averages that. The files under
 lib/born/out are kept apart, to check that what is learned holds for others.
 """
 import collections, contextlib, glob, io, os, random, re, subprocess, sys, zlib
@@ -108,7 +108,7 @@ def fit_dc(dump):
 
 
 def fit_ln(dump):
-    """The starts of the model of lastcm.h, for each of its lists: the averages of where its weights and probabilities ended, or else where they began."""
+    """The starts of the predictor of lastcm.h, for each of its lists: the averages of where its weights and probabilities ended, or else where they began."""
     began = np.zeros((534, 16)); began[:56] = [2700] * 8 + [1300] * 8; began[56:72] = .25; began[72:108] = began[144] = [3000] * 8 + [-2000] * 8
     began[108:144, 1:3] = .15; began[145:401] = began[401:470] = 45000; began[470:] = 50000
     began[145:401, 0] = [min(65535, 65536 * (1 - 1 / (2.2 + (r >> 1) * (.7 if r & 1 else 2)))) for _ in range(8) for r in range(32)]
@@ -121,7 +121,7 @@ def fit_ln(dump):
     f = lambda r, k, by=1: '{' + ','.join(str(int(round(x * by))) for x in r[:k]) + '}'
     rows = lambda s, k, by=1: '{' + ',\n '.join(f(r, k, by) for r in s) + '}'
     lists = lambda one: '{' + ',\n '.join(one(x) for x in m) + '};'
-    print("// Where the model of lastcm.h starts, for each list of contexts: averages of where it ended on files that are in no test. Made by born.py.")
+    print("// Where the predictor of lastcm.h starts, for each list of contexts: averages of where it ended on files that are in no test. Made by born.py.")
     print("static const int16_t BORN_NW[5][56][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[:56], 16)))
     print("static const int16_t BORN_NV[5][16][4] = " + lists(lambda x: rows(x[56:72], 4, 4096)))
     print("static const int16_t BORN_NA[5][36][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[72:108], 16)))
@@ -181,6 +181,6 @@ if __name__ == '__main__':
     texts = [f for f in files if os.path.basename(f).startswith(('book', 'tech')) or os.path.basename(f)[2:] in ('h', 'html', 'js', 'py', 'conf', 'xml', 'po')]
     # each step uses what the ones before it made
     train('dc', ['-DDC_TRAIN', '-DTK_PAYS=0', '-DLN_PAYS=0'], files, fit_dc)
-    code = streams(programs + sorted(glob.glob(HERE + '/lib/born/in32/*')))   # as the model sees it, with absolute addresses
+    code = streams(programs + sorted(glob.glob(HERE + '/lib/born/in32/*')))   # as the predictor sees it, with absolute addresses
     automata([(code + others, 30), (code, 25), (streams(texts), 30)])
     train('ln', ['-DLN_TRAIN', '-DLN_UNBORN', '-DTK_PAYS=10000', '-DTK_LAST=0', '-DLN_PAYS=10000', '-DLN_FAR=10000'], others + short + gather_binary(), fit_ln)

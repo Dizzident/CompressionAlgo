@@ -1,6 +1,6 @@
 // An experiment: the Burrows-Wheeler transform, then a small context-mixing coder over its output,
 // in independent segments. The transform sorts the bytes by what follows them, so bytes that
-// come before alike text end up side by side, and a model of low order then predicts them well.
+// come before alike text end up side by side, and a predictor of low order then predicts them well.
 //
 //   cc -O3 -march=native -fopenmp -DLIBSAIS_OPENMP -Ilib/libsais/include fbwt.c lib/libsais/src/libsais.c -o fbwt -lm
 //   ./fbwt SEGMENTS THREADS FILE...
@@ -60,9 +60,9 @@ int main(int argc, char **argv) {
                 rank_init(m);
                 rank_code(m, &c, bwt + st, len);
 #else
-                Model *m = malloc(sizeof *m);
-                model_init(m);
-                model_code(m, &c, bwt + st, len);
+                Predictor *m = malloc(sizeof *m);
+                predictor_init(m);
+                predictor_code(m, &c, bwt + st, len);
 #endif
                 segsize[s] = coder_finish(&c);
                 free(m);
@@ -82,9 +82,9 @@ int main(int argc, char **argv) {
                 rank_init(m);
                 rank_code(m, &c, dec + st, len);
 #else
-                Model *m = malloc(sizeof *m);
-                model_init(m);
-                model_code(m, &c, dec + st, len);
+                Predictor *m = malloc(sizeof *m);
+                predictor_init(m);
+                predictor_code(m, &c, dec + st, len);
 #endif
                 free(m);
             }

@@ -1,7 +1,7 @@
-"""The container, the back ends, and the search that picks a model for each input.
+"""The container, the back ends, and the search that picks a predictor for each input.
 
 A compressed blob is:
-    uvarint n, byte model id, uvarint header length, header,
+    uvarint n, byte predictor id, uvarint header length, header,
     uvarint stream count, and for each stream: byte back end, uvarint raw length,
     uvarint payload length, payload.
 Every byte of it counts in the sizes we report.
@@ -15,13 +15,13 @@ from dataclasses import dataclass, field
 
 from . import native
 from .container import Reader, uvarint
-from .models import BY_ID, MODELS, Analysis, Model, analyze
+from .predictors import BY_ID, PREDICTORS, Analysis, Predictor, analyze
 
 STORE, DEFLATE, CM = 0, 1, 2
 BACKEND_NAMES = {STORE: "store", DEFLATE: "deflate", CM: "cm"}
 ALL_BACKENDS = (STORE, DEFLATE, CM)
-IDENTITY = 1  # the identity model's id
-STORED = 0    # a first byte that no model has: the rest of the blob is the data, stored as it is
+IDENTITY = 1  # the identity predictor's id
+STORED = 0    # a first byte that no predictor has: the rest of the blob is the data, stored as it is
 CHECKED = 128 # added to the first byte if a checksum of the data ends the blob
 ZIP_BACKENDS = (STORE, DEFLATE)
 
@@ -54,8 +54,8 @@ def decode_stream(backend: int, payload: bytes, n: int) -> bytes:
 
 @dataclass
 class Candidate:
-    """A model with one configuration, and its streams coded by every back end."""
-    model: Model
+    """A predictor with one configuration, and its streams coded by every back end."""
+    predictor: Predictor
     cfg: object
     header: bytes
     streams: list[bytes]
@@ -72,7 +72,7 @@ class Candidate:
                         self.coded[i][b] = out
 
     def blob(self, n: int, backends) -> bytes:
-        parts = [bytes([self.model.id]), uvarint(n), uvarint(len(self.header)), self.header,
+        parts = [bytes([self.predictor.id]), uvarint(n), uvarint(len(self.header)), self.header,
                  uvarint(len(self.streams))]
         chosen = []
         for i, s in enumerate(self.streams):
@@ -80,7 +80,7 @@ class Candidate:
                              key=lambda x: len(x[1]))
             chosen.append(b)
             parts += [bytes([b]), uvarint(len(s)), uvarint(len(payload)), payload]
-        if self.model.id == IDENTITY and chosen == [STORE]:
+        if self.predictor.id == IDENTITY and chosen == [STORE]:
             # Data that nothing shrinks: one byte that says so, then the data as it is.
             return bytes([STORED]) + self.streams[0]
         return b"".join(parts)
@@ -91,36 +91,36 @@ class Candidate:
                 for i, c in enumerate(self.coded)}
 
     def allowed(self, i: int, backends) -> tuple:
-        # A stream that the model already coded is only stored.
-        return (STORE,) if i in self.model.coded_streams else tuple(backends)
+        # A stream that the predictor already coded is only stored.
+        return (STORE,) if i in self.predictor.coded_streams else tuple(backends)
 
 
 def proxy_size(streams: list[bytes]) -> int:
     return sum(len(zlib.compress(s, 1)) for s in streams)
 
 
-def candidates(data: bytes, models: list[Model] = MODELS, keep: int = 2,
+def candidates(data: bytes, predictors: list[Predictor] = PREDICTORS, keep: int = 2,
                an: Analysis | None = None) -> dict[str, list[Candidate]]:
-    """For each model, its best `keep` configurations by a cheap proxy, not yet coded."""
+    """For each predictor, its best `keep` configurations by a cheap proxy, not yet coded."""
     an = an or analyze(data)
     out: dict[str, list[Candidate]] = {}
-    for model in models:
+    for predictor in predictors:
         scored = []
-        for cfg in model.configs(data, an):
-            enc = model.encode(data, cfg)
+        for cfg in predictor.configs(data, an):
+            enc = predictor.encode(data, cfg)
             if enc is None:
                 continue
             header, streams = enc
-            scored.append((proxy_size(streams) + len(header), len(scored), Candidate(model, cfg, header, streams)))
+            scored.append((proxy_size(streams) + len(header), len(scored), Candidate(predictor, cfg, header, streams)))
         scored.sort(key=lambda x: x[:2])
         if scored:
-            out[model.name] = [c for *_, c in scored[:keep]]
+            out[predictor.name] = [c for *_, c in scored[:keep]]
     return out
 
 
-def compress(data: bytes, backends=ALL_BACKENDS, models: list[Model] = MODELS) -> bytes:
+def compress(data: bytes, backends=ALL_BACKENDS, predictors: list[Predictor] = PREDICTORS) -> bytes:
     best = None
-    for group in candidates(data, models).values():
+    for group in candidates(data, predictors).values():
         for cand in group:
             cand.code(backends)
             blob = cand.blob(len(data), backends)
@@ -142,7 +142,7 @@ def decompress(blob: bytes) -> bytes:
     if blob[0] == STORED:
         return blob[1:]
     r = Reader(blob, 1)
-    model = BY_ID[blob[0]]
+    predictor = BY_ID[blob[0]]
     n = r.int()
     header = r.bytes(r.int())
     streams = []
@@ -150,7 +150,7 @@ def decompress(blob: bytes) -> bytes:
         backend = r.bytes(1)[0]
         raw = r.int()
         streams.append(decode_stream(backend, r.bytes(r.int()), raw))
-    out = model.decode(header, streams, n)
+    out = predictor.decode(header, streams, n)
     if len(out) != n:
-        raise ValueError(f"{model.name} decoded {len(out)} bytes, not {n}")
+        raise ValueError(f"{predictor.name} decoded {len(out)} bytes, not {n}")
     return out

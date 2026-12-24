@@ -1,7 +1,7 @@
-"""The models. Each turns data into a small header and a list of byte streams, and back.
+"""The predictors. Each turns data into a small header and a list of byte streams, and back.
 
-A model never has to be right: whatever it fails to predict goes into a residual stream, so
-decoding is exact for any input. A better model only makes the streams more compressible.
+A predictor never has to be right: whatever it fails to predict goes into a residual stream, so
+decoding is exact for any input. A better predictor only makes the streams more compressible.
 """
 
 import math
@@ -35,11 +35,11 @@ class Analysis:
     byte_lags: list[int]         # strong periods of the bytes, such as a record or a row of pixels
 
 
-class Model:
+class Predictor:
     id: int
     name: str
     family: str
-    codes_itself = False  # True if the model brings its own entropy coder
+    codes_itself = False  # True if the predictor brings its own entropy coder
     coded_streams: frozenset = frozenset()  # indices of streams that come out already coded
 
     def configs(self, data: bytes, an: Analysis) -> list:
@@ -56,7 +56,7 @@ class Model:
 
 
 # ================================================================ statistical
-class Identity(Model):
+class Identity(Predictor):
     id, name, family = 1, "identity", "statistical"
 
     def configs(self, data, an):
@@ -70,7 +70,7 @@ class Identity(Model):
 
 
 # ================================================================ re-encodings
-class Dna(Model):
+class Dna(Predictor):
     """Rewrites every byte as four bases, A C G T, one byte each: the 'DNA' idea."""
     id, name, family = 2, "dna", "re-encoding"
     BASES = np.frombuffer(b"ACGT", np.uint8)
@@ -90,7 +90,7 @@ class Dna(Model):
         return ((q[:, 0] << 6) | (q[:, 1] << 4) | (q[:, 2] << 2) | q[:, 3]).astype(np.uint8).tobytes()
 
 
-class Alphabet(Model):
+class Alphabet(Predictor):
     """Data that uses at most 16 distinct bytes, packed at 1, 2 or 4 bits a symbol."""
     id, name, family = 3, "alphabet", "re-encoding"
 
@@ -125,7 +125,7 @@ class Alphabet(Model):
         return "packed symbols"
 
 
-class Bwt(Model):
+class Bwt(Predictor):
     """The Burrows-Wheeler transform, which sorts each byte by what follows it, then optionally MTF."""
     id, name, family = 4, "bwt", "re-encoding"
 
@@ -164,7 +164,7 @@ class Bwt(Model):
         return "BWT + MTF" if cfg else "BWT"
 
 
-class Records(Model):
+class Records(Predictor):
     """Records split by one byte into fields by another, coded column by column.
 
     The separators come from the content: pairs of frequent bytes for which at least 90% of records
@@ -235,8 +235,8 @@ class Records(Model):
         return f"records split by {bytes([cfg[0]])!r}, fields by {bytes([cfg[1]])!r}"
 
 
-class WordModel(Model):
-    """A model over words. The leading and trailing bytes that are not whole rows go in stream 0."""
+class WordPredictor(Predictor):
+    """A predictor over words. The leading and trailing bytes that are not whole rows go in stream 0."""
     max_w = 8
 
     def shapes(self, an: Analysis) -> list[Shape]:
@@ -266,7 +266,7 @@ class WordModel(Model):
         return " ".join([str(cfg[0])] + [str(x) for x in cfg[1:]])
 
 
-class Shuffle(WordModel):
+class Shuffle(WordPredictor):
     """Splits words into byte planes, with no prediction: Blosc's shuffle."""
     id, name, family = 5, "shuffle", "re-encoding"
 
@@ -288,7 +288,7 @@ class Shuffle(WordModel):
 
 
 # ================================================================ local expressions
-class Delta(WordModel):
+class Delta(WordPredictor):
     """Fixed polynomial predictors: order k predicts that the k-th difference is zero."""
     id, name, family = 6, "delta", "local polynomial"
 
@@ -313,7 +313,7 @@ class Delta(WordModel):
         return f"{cfg[0]}, order {cfg[1]}"
 
 
-class Xor(WordModel):
+class Xor(WordPredictor):
     """XOR with the previous word, as Gorilla does for floating-point series."""
     id, name, family = 7, "xor", "local polynomial"
 
@@ -336,7 +336,7 @@ class Xor(WordModel):
         return X
 
 
-class Piecewise(WordModel):
+class Piecewise(WordPredictor):
     """A polynomial of degree d for every segment of B samples, like NeaTS, and the exact residual."""
     id, name, family = 17, "piecewise", "local polynomial"
     max_w = 4
@@ -419,7 +419,7 @@ class PiecewiseBefore(Piecewise):
         return np.stack([t ** j for j in range(d + 1)], axis=1)
 
 
-class Lpc(WordModel):
+class Lpc(WordPredictor):
     """Linear prediction from the last p samples, refit every block: x[t] = sum a_j x[t-j] + r[t].
 
     A sum of k sinusoids obeys such a recurrence exactly with p = 2k, so this is Prony's method
@@ -474,7 +474,7 @@ class Lpc(WordModel):
         return f"{cfg[0]}, order {cfg[1]}"
 
 
-class Waves(WordModel):
+class Waves(WordPredictor):
     """One expression for the whole signal: a constant plus k sinusoids, fitted by Gauss-Newton."""
     id, name, family = 18, "waves", "wave / recurrence"
     max_w = 2
@@ -611,7 +611,7 @@ class WavesBefore(Waves):
         return y
 
 
-class Image(WordModel):
+class Image(WordPredictor):
     """Rows of W samples, each predicted from its left, upper and upper-left neighbors (LOCO-I)."""
     id, name, family = 11, "image", "2-D structure"
     max_w = 4
@@ -677,11 +677,11 @@ def unsigned_int(u: int) -> int:
     return u // 2 if u % 2 == 0 else -(u + 1) // 2
 
 
-class Grid(WordModel):
+class Grid(WordPredictor):
     """Rows of W pixels, coded by native.grid_encode: blended predictors and neighborhood contexts.
 
     Three channels or four can first go through a reversible color transform: 1 gives G, R-G, B-G,
-    and 2 gives YCoCg-R. The model brings its own entropy coder, so its stream is stored as it is.
+    and 2 gives YCoCg-R. The predictor brings its own entropy coder, so its stream is stored as it is.
     """
     id, name, family = 15, "grid", "2-D structure"
     max_w = 4
@@ -829,7 +829,7 @@ def berlekamp_massey(bits: np.ndarray) -> tuple[int, int]:
     return L, C
 
 
-class Lfsr(Model):
+class Lfsr(Predictor):
     """A linear recurrence over the bits, found by Berlekamp-Massey from the first 16,384 bits."""
     id, name, family = 12, "lfsr", "generator"
     PROBE = 16384
@@ -878,7 +878,7 @@ def untemper(y: np.ndarray) -> np.ndarray:
     return r & np.uint64(0xFFFFFFFF)
 
 
-class Mt19937(Model):
+class Mt19937(Predictor):
     """The Mersenne Twister: 624 outputs give its whole state, and so every later output."""
     id, name, family = 13, "mt19937", "generator"
     STATE = 624
@@ -913,7 +913,7 @@ class Mt19937(Model):
         return "state from 624 outputs"
 
 
-class Lcg32(Model):
+class Lcg32(Predictor):
     """A 32-bit linear congruential generator, x' = a x + c mod 2^32, solved from three outputs."""
     id, name, family = 14, "lcg", "generator"
 
@@ -957,9 +957,9 @@ class Lcg32(Model):
         return f"a={cfg[0]}, c={cfg[1]}"
 
 
-MODELS: list[Model] = [Identity(), Dna(), Alphabet(), Bwt(), Records(), Shuffle(), Delta(), Xor(), Piecewise(),
+PREDICTORS: list[Predictor] = [Identity(), Dna(), Alphabet(), Bwt(), Records(), Shuffle(), Delta(), Xor(), Piecewise(),
                        Lpc(), Waves(), Image(), Grid(), Lfsr(), Mt19937(), Lcg32()]
-BY_ID = {m.id: m for m in [*MODELS, PiecewiseBefore(), WavesBefore()]}
+BY_ID = {m.id: m for m in [*PREDICTORS, PiecewiseBefore(), WavesBefore()]}
 
 
 # ================================================================ analysis

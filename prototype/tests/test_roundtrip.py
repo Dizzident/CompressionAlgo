@@ -1,4 +1,4 @@
-"""Every model, in every configuration it offers, must give back exactly what it was given."""
+"""Every predictor, in every configuration it offers, must give back exactly what it was given."""
 
 import math
 import random
@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from engine import compress, decompress  # noqa: E402
 from engine.codec import ALL_BACKENDS, Candidate  # noqa: E402
-from engine.models import BY_ID, MODELS, Shape, analyze  # noqa: E402
+from engine.predictors import BY_ID, PREDICTORS, Shape, analyze  # noqa: E402
 
 
 def sine16(n: int) -> bytes:
@@ -66,19 +66,19 @@ INPUTS = {
 
 
 @pytest.mark.parametrize("name", list(INPUTS))
-def test_every_model_round_trips(name):
+def test_every_predictor_round_trips(name):
     data = INPUTS[name]
     an = analyze(data)
-    for model in MODELS:
-        for cfg in model.configs(data, an):
-            enc = model.encode(data, cfg)
+    for predictor in PREDICTORS:
+        for cfg in predictor.configs(data, an):
+            enc = predictor.encode(data, cfg)
             if enc is None:
                 continue
-            cand = Candidate(model, cfg, *enc)
+            cand = Candidate(predictor, cfg, *enc)
             cand.code(ALL_BACKENDS)
             for backends in [(0,), (0, 1), (0, 2)]:
                 blob = cand.blob(len(data), backends)
-                assert decompress(blob) == data, f"{model.name} {model.describe(cfg)} {backends}"
+                assert decompress(blob) == data, f"{predictor.name} {predictor.describe(cfg)} {backends}"
 
 
 @pytest.mark.parametrize("name", list(INPUTS))
@@ -88,9 +88,9 @@ def test_engine_round_trips(name):
 
 
 def test_generators_are_found():
-    for name, model in [("mt19937", "mt19937"), ("lfsr", "lfsr"), ("lcg", "lcg")]:
+    for name, predictor in [("mt19937", "mt19937"), ("lfsr", "lfsr"), ("lcg", "lcg")]:
         data = INPUTS[name]
-        m = next(m for m in MODELS if m.name == model)
+        m = next(m for m in PREDICTORS if m.name == predictor)
         assert m.configs(data, analyze(data)), name
     assert len(compress(INPUTS["mt19937"])) < 3000
 
@@ -101,7 +101,7 @@ def test_grid_with_wild_numbers():
     x = np.cumsum(g.integers(-3, 4, (400, 64)), axis=1) + np.arange(400)[:, None]
     x[50:53, 20:26] = g.integers(-(2**31), 2**31 - 1, (3, 6))
     data = x.astype("<i4").tobytes()
-    grid = next(m for m in MODELS if m.name == "grid")
+    grid = next(m for m in PREDICTORS if m.name == "grid")
     header, streams = grid.encode(data, (Shape(4, 1, 0), 64, 0, 16384))
     assert grid.decode(header, streams, len(data)) == data
 
@@ -122,7 +122,7 @@ def test_streams_from_before(name):
     cand.code(ALL_BACKENDS)
     blob = cand.blob(len(data), ALL_BACKENDS)
     assert blob[0] == before and decompress(blob) == data
-    assert name not in [m.name for m in MODELS if m.id == before]
+    assert name not in [m.name for m in PREDICTORS if m.id == before]
 
 
 def test_damage_is_noticed():

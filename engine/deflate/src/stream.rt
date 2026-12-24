@@ -1,7 +1,7 @@
 //! A deflate stream, put together from its text and the notes.
 
 use crate::bits::Bits;
-use crate::coder::{Coder, Model};
+use crate::coder::{Coder, Predictor};
 use crate::codes::{codes, distance_slot, huffman, length_slot, runs, DISTANCE, DISTANCE_EXTRA, LENGTH, LENGTH_EXTRA, ORDER};
 
 const FULL: u64 = 16383;                    // the tokens of a block of zlib's, unless it is the last
@@ -38,41 +38,41 @@ struct Lengths {
 }
 
 impl Lengths {
-    fn read(model: &mut Model, coder: &mut Coder) -> Option<Lengths> {
-        let more = model.number(coder, 0);
-        let far = model.number(coder, 1);
+    fn read(predictor: &mut Predictor, coder: &mut Coder) -> Option<Lengths> {
+        let more = predictor.number(coder, 0);
+        let far = predictor.number(coder, 1);
         if more > 29 || far > 29 {
             return None;
         }
         let mut k = Lengths { literals: 257 + more as usize, distances: 1 + far as usize, all: [0; 320] };
         for i in 0..k.literals + k.distances {
             let (kind, place) = if i < k.literals { (0, i) } else { (1, 288 + i - k.literals) };
-            let from = (kind * 17 + model.before[place] as usize) * 32;
-            k.all[i] = (coder.tree(&mut model.lengths[from..from + 32], 4) - 16) as u8;
+            let from = (kind * 17 + predictor.before[place] as usize) * 32;
+            k.all[i] = (coder.tree(&mut predictor.lengths[from..from + 32], 4) - 16) as u8;
         }
         Some(k)
     }
 
-    fn remember(&self, model: &mut Model) {
+    fn remember(&self, predictor: &mut Predictor) {
         for i in 0..320 {
-            model.before[i] = 0;
+            predictor.before[i] = 0;
         }
         for i in 0..self.literals {
-            model.before[i] = self.all[i];
+            predictor.before[i] = self.all[i];
         }
         for i in 0..self.distances {
-            model.before[288 + i] = self.all[self.literals + i];
+            predictor.before[288 + i] = self.all[self.literals + i];
         }
     }
 
     /// Writes the header of a dynamic block, after its type.
-    fn header(&self, model: &mut Model, coder: &mut Coder, bits: &mut Bits, out: &mut Vec<u8>) {
+    fn header(&self, predictor: &mut Predictor, coder: &mut Coder, bits: &mut Bits, out: &mut Vec<u8>) {
         let mut ops = Vec::new();
         runs(&self.all[..self.literals], &mut ops);
         runs(&self.all[self.literals..self.literals + self.distances], &mut ops);
         let mut own = [0u8; 19];            // the lengths of the code that the lengths are sent with
         let mut sent = 19;
-        if model.flag(coder, 8) {           // zlib's
+        if predictor.flag(coder, 8) {           // zlib's
             let mut count = [0u32; 19];
             for &(symbol, _) in &ops {
                 count[symbol as usize] += 1;
@@ -84,13 +84,13 @@ impl Lengths {
         } else {
             sent = 0;
             for b in (0..4).rev() {
-                sent |= (coder.adaptive(&mut model.flags[16 + b], 4) as usize) << b;
+                sent |= (coder.adaptive(&mut predictor.flags[16 + b], 4) as usize) << b;
             }
             sent += 4;
             for i in 0..sent {
                 let mut node: usize = 1;
                 for _ in 0..3 {
-                    node = node << 1 | coder.adaptive(&mut model.header[node], 5) as usize;
+                    node = node << 1 | coder.adaptive(&mut predictor.header[node], 5) as usize;
                 }
                 own[ORDER[i] as usize] = (node - 8) as u8;
             }
@@ -169,28 +169,28 @@ fn zlibs(tokens: &[u32]) -> Lengths {
 }
 
 /// The next token, where `expected` was. `history` has a bit for each of the last ones, 1 where another came.
-fn token<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, text: &[u8], expected: u32, history: &mut usize) -> Option<u32> {
+fn token<P: Packer>(predictor: &mut Predictor, coder: &mut Coder, packer: &mut P, text: &[u8], expected: u32, history: &mut usize) -> Option<u32> {
     let k = packer.prices() as usize;
     let long = (expected >= 65536) as usize;
-    let right = coder.adaptive(&mut model.right[k * 256 + ((*history & 63) << 1 | long)], 5);
+    let right = coder.adaptive(&mut predictor.right[k * 256 + ((*history & 63) << 1 | long)], 5);
     *history = (*history & 63) << 1 | !right as usize;
     if right {
         return if expected < 65536 || packer.at() + (expected >> 16) as usize <= text.len() { Some(expected) } else { None };
     }
-    if long == 1 && coder.adaptive(&mut model.literal[k], 4) {
+    if long == 1 && coder.adaptive(&mut predictor.literal[k], 4) {
         return Some(text[packer.at()] as u32);     // a literal can only be the byte that is there
     }
     let from = k * 512 + long * 256;
-    let length = coder.tree(&mut model.length[from..from + 256], 8) - 256 + 3;
+    let length = coder.tree(&mut predictor.length[from..from + 256], 8) - 256 + 3;
     if length > text.len() - packer.at() {
         return None;
     }
     if let Some(d) = packer.nearest(text, length) {
-        if coder.adaptive(&mut model.nearest[k], 4) {
+        if coder.adaptive(&mut predictor.nearest[k], 4) {
             return Some((length as u32) << 16 | d as u32);
         }
     }
-    let slot = coder.tree(&mut model.slot[k * 32..k * 32 + 32], 5) - 32;
+    let slot = coder.tree(&mut predictor.slot[k * 32..k * 32 + 32], 5) - 32;
     if slot > 29 {
         return None;
     }
@@ -199,18 +199,18 @@ fn token<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, text: 
 }
 
 /// Packs `text` as the notes say, onto the end of `out`.
-pub fn rebuild<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, text: &[u8], out: &mut Vec<u8>) -> Option<()> {
+pub fn rebuild<P: Packer>(predictor: &mut Predictor, coder: &mut Coder, packer: &mut P, text: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let n = text.len();
     let mut bits = Bits::new();
     let mut history: usize = 0;
     let mut tokens: Vec<u32> = Vec::new();
     loop {
-        let dynamic = model.flag(coder, 0);
-        let packed = dynamic || model.flag(coder, 1);
-        let last = model.flag(coder, 2 + (packer.at() < n) as usize);
+        let dynamic = predictor.flag(coder, 0);
+        let packed = dynamic || predictor.flag(coder, 1);
+        let last = predictor.flag(coder, 2 + (packer.at() < n) as usize);
         let mut cut = false;
         if !packed {
-            let count = model.number(coder, 2);
+            let count = predictor.number(coder, 2);
             if count > (n - packer.at()) as u64 || count > 65535 {
                 return None;
             }
@@ -229,17 +229,17 @@ pub fn rebuild<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, 
             if !dynamic {
                 fixed(&mut k.all);
             } else if packer.prices() {
-                k = Lengths::read(model, coder)?;
-                k.header(model, coder, &mut bits, out);
-                k.remember(model);
+                k = Lengths::read(predictor, coder)?;
+                k.header(predictor, coder, &mut bits, out);
+                k.remember(predictor);
             }
             // the block ends after FULL tokens or with the text, or else its size is sent
             let mut most = u64::MAX;
             let mut end = n;
-            if !packer.prices() && model.flag(coder, 4) {
+            if !packer.prices() && predictor.flag(coder, 4) {
                 most = FULL;
-            } else if !model.flag(coder, 5) {
-                most = model.number(coder, 3);
+            } else if !predictor.flag(coder, 5) {
+                most = predictor.number(coder, 3);
                 if packer.prices() && most < (end - packer.at()) as u64 {
                     end = packer.at() + most as usize;
                 }
@@ -251,7 +251,7 @@ pub fn rebuild<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, 
             tokens.clear();
             while (tokens.len() as u64) < most && packer.at() < end {
                 let expected = packer.next(text);
-                let t = token(model, coder, packer, text, expected, &mut history)?;
+                let t = token(predictor, coder, packer, text, expected, &mut history)?;
                 packer.took(text, t, t == expected);
                 tokens.push(t);
             }
@@ -259,29 +259,29 @@ pub fn rebuild<P: Packer>(model: &mut Model, coder: &mut Coder, packer: &mut P, 
                 return None;
             }
             if packer.at() >= n {
-                cut = model.flag(coder, 6);
+                cut = predictor.flag(coder, 6);
             }
             if dynamic && !packer.prices() {    // the code lengths follow from the tokens
                 k = zlibs(&tokens);
-                if !model.flag(coder, 7) {
-                    k = Lengths::read(model, coder)?;
+                if !predictor.flag(coder, 7) {
+                    k = Lengths::read(predictor, coder)?;
                 }
-                k.header(model, coder, &mut bits, out);
-                k.remember(model);
+                k.header(predictor, coder, &mut bits, out);
+                k.remember(predictor);
             }
             k.send(&tokens, !cut, &mut bits, out);
         }
         if last || cut {
             break;
         }
-        if packer.at() >= n && !model.flag(coder, 9) {
+        if packer.at() >= n && !predictor.flag(coder, 9) {
             break;
         }
     }
     // the rest of the last byte
     let spare = bits.spare();
     if spare > 0 {
-        let rest = if model.flag(coder, 10) { coder.plain(spare) as u32 } else { 0 };
+        let rest = if predictor.flag(coder, 10) { coder.plain(spare) as u32 } else { 0 };
         bits.put(out, rest, spare);
     }
     Some(())

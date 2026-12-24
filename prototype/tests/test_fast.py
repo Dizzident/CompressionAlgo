@@ -48,7 +48,7 @@ def plain_binary(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def parted_binary(tmp_path_factory):
-    """Codes even short data in many parts, which go on from copies of the model."""
+    """Codes even short data in many parts, which go on from copies of the predictor."""
     return build(tmp_path_factory.mktemp("parted") / "fast", "-march=native", "-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600")
 
 
@@ -575,7 +575,7 @@ def readings(kind: str) -> tuple[bytes, int]:
     return decimals(30_000, 8)[:240_000], 8
 
 
-CASES["source code"] = b"".join((Path(__file__).parent.parent / "fast" / f).read_bytes() for f in ("fast.c", "dc.h", "chain.h", "lapped.h", "lattice.h", "undeflate.h"))   # takes the slim model
+CASES["source code"] = b"".join((Path(__file__).parent.parent / "fast" / f).read_bytes() for f in ("fast.c", "dc.h", "chain.h", "lapped.h", "lattice.h", "undeflate.h"))   # takes the slim predictor
 for rows in (90, 260, 500, 1000, 1030):                    # few enough that a thousandth of them is none
     CASES[f"values with gaps, {rows}"] = with_gaps(rows)
     CASES[f"values with gaps, {rows}, high byte first"] = np.frombuffer(with_gaps(rows), "<i4").astype(">i4").tobytes()
@@ -785,7 +785,7 @@ def test_order_and_place_of_bytes_are_free(binary, tmp_path, kind):
     assert max(size.values()) < slack * size["plain"] + 120, size
 
 
-def test_model_fits_all_of_the_data(binary, tmp_path):
+def test_predictor_fits_all_of_the_data(binary, tmp_path):
     """Trials read small windows. What they show must not decide for the rest: a table before source code, or
     pictures that all begin with a black margin."""
     size = {}
@@ -955,7 +955,7 @@ def test_parts(binary, parted_binary, tmp_path, name):
 
 
 def test_long_program(binary, plain_binary, tmp_path):
-    """Over 2 MB the byte model has larger tables, and is coded in parts. Programs are what it is for: here, the two builds themselves."""
+    """Over 2 MB the byte predictor has larger tables, and is coded in parts. Programs are what it is for: here, the two builds themselves."""
     data = binary.read_bytes() + plain_binary.read_bytes()
     assert len(data) > 3 << 20
     src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"

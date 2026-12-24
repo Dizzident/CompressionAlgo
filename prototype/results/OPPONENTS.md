@@ -10,7 +10,7 @@ Failed round trips: none.
 - **mainstream best**: the best of zip, bz2, xz, zstd, brotli, 7-Zip PPMd, FLAC and JPEG XL (`SPECIALISTS.md`).
 - **paq8px** v218 with its LSTM, at level 9; level 12 gave the same bytes on dickens. **T** adds pre-training on its English word lists. It has one fix, to how it finds those lists: without it, -9LT archives sometimes failed to decompress (`fetch_opponents.sh`).
 - **cmix** is not in the table. It needs 18 GB and over 2 hours a MiB each way: its first MiB of dickens had not finished after 28 minutes.
-- **\*** marks a size where the tool did better with a PPM, PBM or WAV header in front, which turns on its image or audio model. Ours never gets a header.
+- **\*** marks a size where the tool did better with a PPM, PBM or WAV header in front, which turns on its image or audio predictor. Ours never gets a header.
 
 | Dataset | Kind | mainstream best | paq8px -9L | paq8px -9LT | ours | ours vs mainstream | ours vs best known |
 |---|---|---:|---:|---:|---:|---:|---:|

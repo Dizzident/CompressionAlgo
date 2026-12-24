@@ -201,7 +201,7 @@ static void bwt_run(BwtJob *jobs, int S) {
     }
 }
 
-// Segments of the transform to code apart. The transform puts alike contexts side by side, so a model
+// Segments of the transform to code apart. The transform puts alike contexts side by side, so a predictor
 // that starts afresh loses little: 4 segments of a MiB cost 0.3% against 1, and 16 cost 1%.
 static int bwt_segments(int64_t n) {
     int64_t s = n >> 20;
@@ -248,7 +248,7 @@ static void tree_get(Rd *rd, uint8_t *len) {
 
 // Which coder for the transform t: distance coding, unless ranks code samples of it in less than
 // 4/5 of its size. A small transform is its own sample. Distance coding was smaller on every
-// whole dataset that takes this path but one (sum, +0.8%), yet on 8K samples, where its models
+// whole dataset that takes this path but one (sum, +0.8%), yet on 8K samples, where its predictors
 // have learned less, it lost on three of them by up to 14%. Ranks win by far where the bytes
 // before predict the next byte, as in the plain transform of kennedy.xls (distance coding +65%).
 #ifndef DC_SAMPLE
@@ -424,7 +424,7 @@ static void unfields(const uint8_t *t, uint8_t *out, int64_t n, int R, int F, co
 // How the bwt path reads the data first: as it is, by columns of records of L bytes, or by fields.
 enum { READ_BYTES = 0, READ_COLUMNS = 1, READ_FIELDS = 2, READ_LAST = 3, READ_END = READ_LAST + LN_LISTS };
 
-// READ_LAST and up: not sorted at all, but coded byte by byte by the model of lastcm.h, with one of its lists of contexts. That takes up to
+// READ_LAST and up: not sorted at all, but coded byte by byte by the predictor of lastcm.h, with one of its lists of contexts. That takes up to
 // twice as long, so on more than 64 KB it is used only where two windows say that it is smaller than LN_PAYS thousandths of sorting; if the
 // first is over by more than LN_FAR, the second isn't asked.
 #ifndef TEXT_SURE
@@ -434,13 +434,13 @@ enum { READ_BYTES = 0, READ_COLUMNS = 1, READ_FIELDS = 2, READ_LAST = 3, READ_EN
 #define LN_PAYS 935
 #endif
 #ifndef LN_TABLE
-#define LN_TABLE 975          // the same against a picture, which takes about as long as the model does
+#define LN_TABLE 975          // the same against a picture, which takes about as long as the predictor does
 #endif
 #ifndef LN_FAR
 #define LN_FAR 65
 #endif
-// Sorting gains more from more data than the model does if the data is text: novels are at 890 to 930 on the windows, and at 930 to 1070 in the
-// end. And the time that the model takes goes by the bytes, not by what is left of them. So for text, or with the list for it, the limit is
+// Sorting gains more from more data than the predictor does if the data is text: novels are at 890 to 930 on the windows, and at 930 to 1070 in the
+// end. And the time that the predictor takes goes by the bytes, not by what is left of them. So for text, or with the list for it, the limit is
 // LN_PROSE if it saves LN_SAVES thousandths of the bytes themselves, and else LN_DENSE: XML that sorting brings to 8% isn't worth it.
 #ifndef LN_PROSE
 #define LN_PROSE 880
@@ -494,7 +494,7 @@ static int smooth(const uint8_t *in, int64_t n) {
     return least * 10 < at_random * 3;
 }
 // Long data is coded in parts by several threads. Each part would have to learn everything anew, so there is first one that all others go on from,
-// each with a copy of the model, as if its bytes came right after. The parts begin where i & 4095 is 0, as rows of 2^k bytes mostly do.
+// each with a copy of the predictor, as if its bytes came right after. The parts begin where i & 4095 is 0, as rows of 2^k bytes mostly do.
 #ifndef LN_SPLIT
 #define LN_SPLIT (2 << 20)    // from this many bytes on
 #endif
@@ -1592,8 +1592,8 @@ static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     lap_analyze(x, N, blk, cnt, q, lev, y);
     double *sum = calloc(N, sizeof(double));
     lap_synth(blk, cnt, q, lev, sum, N);
-    LapModel *m = malloc(sizeof *m);
-    lap_model(m);
+    LapPredictor *m = malloc(sizeof *m);
+    lap_predictor(m);
     int64_t hist[2][16] = {{0}};
     uint8_t depth[2][16];
     int16_t *qq = q;
@@ -1652,8 +1652,8 @@ static void lapped_decode(Rd *r, uint8_t *out, int64_t n) {
     int64_t o = get_in(r, 0, n), N = (n - o) / 2, room = 0;
     int runs = (int)get_in(r, 1, 64);
     int64_t cnt = 0;
-    LapModel *m = malloc(sizeof *m);
-    lap_model(m);
+    LapPredictor *m = malloc(sizeof *m);
+    lap_predictor(m);
     for (int t = 0; t < 2; t++) {
         uint8_t depth[16];
         for (int i = 0; i < 16; i += 2) { uint8_t v = *get_bytes(r, 1); depth[i] = v & 15; depth[i + 1] = v >> 4; }
@@ -2604,7 +2604,7 @@ typedef struct Plan {
 } Plan;
 
 // The path for records: bytes coded by context mixing (reccm.h), in segments of whole records, of
-// at least 256K each, since a model that starts afresh loses more here than after the transform.
+// at least 256K each, since a predictor that starts afresh loses more here than after the transform.
 static void cm_encode(const uint8_t *in, int64_t n, int R, Buf *out) {
     int S = segments(n, 1);
     if (S > n / 262144) S = (int)(n / 262144);
@@ -2652,7 +2652,7 @@ static void encode_plan(const uint8_t *in, int64_t n, Plan pl, Buf *out);
 // Codes a sample with each candidate plan and keeps the smallest. The candidates come from the
 // periods of the bytes and the cheapest ways to read them as words.
 // Pairs of bytes (R, F) such that most records ended by R hold the same number k >= 1 of F, as the
-// records model of the Python engine finds them, best first by share * log2(k + 2).
+// records predictor of the Python engine finds them, best first by share * log2(k + 2).
 static int separators(const uint8_t *in, int64_t n, int (*out)[2], int most) {
     int64_t sn = n < (1 << 16) ? n : (1 << 16);
     int64_t freq[256] = {0};
@@ -3304,7 +3304,7 @@ static void encode_plan(const uint8_t *in, int64_t n, Plan pl, Buf *out) {
 
 static double now(void);
 double g_analysis_s = 0;
-// What wins on short windows may not on long data: sorting sees all of it, and gets better with every doubling, while the model has learned most early.
+// What wins on short windows may not on long data: sorting sees all of it, and gets better with every doubling, while the predictor has learned most early.
 // So long data is tried on a 128th and on a 32nd of it, and the same step for each doubling that is left tells what comes in the end. For nci,
 // 1.44 and 1.31 at 512 KB and 2 MB gave 1.04 for all 33 MB, as it was.
 typedef struct { const uint8_t *in; int64_t n; int list, text; const void *codes; } LongRun;
@@ -3323,8 +3323,8 @@ static double long_share(const LongRun *r) {           // what way 0 takes of al
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "long: %.3f on a 128th, %.3f on a 32nd, so %.3f in the end\n", a, b, b + (b - a) / 2 * 5);
     return b + (b - a) / 2 * 5;
 }
-// Is the model so much smaller that it pays for its time? The rival is sorting, or the plan pl for numbers, records or a picture.
-static __thread int g_far;                             // 1 if mix_pays() found the model far behind
+// Is the predictor so much smaller that it pays for its time? The rival is sorting, or the plan pl for numbers, records or a picture.
+static __thread int g_far;                             // 1 if mix_pays() found the predictor far behind
 static int mix_pays(const uint8_t *in, int64_t n, const Plan *pl) {
     enum { WINDOW = MX_WINDOW, FIRST = WINDOW / 4 };
     const int picture = pl && pl->path == PATH_GRID;
@@ -3391,13 +3391,13 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);
                                            // no habit fits is unpacked anew from each block. Real files stay under 8 i + 11 MB.
                                            // Beyond it, no stream is tried from its middle; far beyond it, none at all
 #define OPEN_LZW 0                         // the habit that stands for LZW; the others are those of undeflate.h
-static int open_mode(DfModel *m, Coder *c, int mode, int last) {
+static int open_mode(DfPredictor *m, Coder *c, int mode, int last) {
     if (df_flag(m, c, 11, mode == last)) return last;
     int node = 1;
     for (int b = 3; b >= 0; b--) node = node << 1 | code_p(c, mode >> b & 1, &m->flag[16 + node], 4);
     return node & 15;
 }
-static void open_lzw(DfModel *m, Coder *c, LzStream *s) {
+static void open_lzw(DfPredictor *m, Coder *c, LzStream *s) {
     s->n = (int64_t)df_num(m, c, 6, (uint64_t)s->n);
     s->every = (int64_t)df_num(m, c, 7, (uint64_t)s->every);
     s->block = (int)(255 - (uint32_t)df_num(m, c, 7, (uint64_t)(255 - s->block)));
@@ -3407,7 +3407,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
     DfStream s = {0};
     LzStream z = {0};
     DfPred *P = NULL;
-    DfModel *m = NULL, *kept = NULL;
+    DfPredictor *m = NULL, *kept = NULL;
     Coder c;
     Buf part[3] = {{0}}, coded = {0};      // the rest, the texts, the symbols
     int64_t done = 0, packed = 0;          // up to where the input is taken; the bytes in streams
@@ -3434,7 +3434,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
         }
         if (!m) {
             P = calloc(1, sizeof *P); m = malloc(sizeof *m); kept = malloc(sizeof *m);
-            df_model(m);
+            df_predictor(m);
             coder_init_enc(&c, malloc(2 * n + 65536));
         }
         if (mode < 0 && (mode = df_choose(P, &s, habit)) < 0) { waste += 200000; continue; }
@@ -3510,10 +3510,10 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
         decompress_body(&q, part[k], len, depth + 1);
     }
     DfPred *P = calloc(1, sizeof *P);
-    DfModel *m = malloc(sizeof *m);
+    DfPredictor *m = malloc(sizeof *m);
     DfStream s = {0};
     Coder c;
-    df_model(m);
+    df_predictor(m);
     coder_init_dec(&c, notes, cn);
     int last = 6;
     for (int64_t f = 0; f < found; f++) {
@@ -3546,7 +3546,7 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
     for (int k = 0; k < 3; k++) free(part[k]);
 }
 
-// A checksum of the data, 4 bytes in the stream: should a model ever have a fault, or the stream be damaged, the decoder
+// A checksum of the data, 4 bytes in the stream: should a predictor ever have a fault, or the stream be damaged, the decoder
 // says so, and doesn't hand out wrong bytes. Each step is one to one, so a change within 8 bytes always changes the 64 bits.
 static uint32_t check_sum(const uint8_t *p, int64_t n) {
     const uint64_t K = 0x9E3779B97F4A7C15u;
@@ -3680,7 +3680,7 @@ static uint8_t *diff_encode(const uint8_t *in, int64_t n, Plan pl, NumText *best
     free(s);
     return t;
 }
-// Is there another way to read the words of the data for which the trials find a clearly better model? If so, turned
+// Is there another way to read the words of the data for which the trials find a clearly better predictor? If so, turned
 // holds the data as read that way. g_known has the data's periods. If the trials were run at all, as_is gets what they chose for
 // the data as it is, with its cost, and when turned pays, other gets that of the turned data.
 #ifndef RK_PAYS
@@ -3766,9 +3766,9 @@ static void tokens_decode(Rd *r, uint8_t *out, int64_t n) {
     tk_decode(&c, out, n, sep);
     must(!coder_over(&c));
 }
-// Which way is best for text of any kind? Coding a few short windows each way tells: by tokens (token.h), by the model of lastcm.h, by that
-// model once common words are codes (words.h), or by none of these, but sorted. On short windows, two of them look other than they are.
-// Tokens learn slowly, so they win in the end where they take less than TK_LAST hundredths of what the model does. And the lists of words
+// Which way is best for text of any kind? Coding a few short windows each way tells: by tokens (token.h), by the predictor of lastcm.h, by that
+// predictor once common words are codes (words.h), or by none of these, but sorted. On short windows, two of them look other than they are.
+// Tokens learn slowly, so they win in the end where they take less than TK_LAST hundredths of what the predictor does. And the lists of words
 // help most at first, so only half of what they save is counted.
 //
 // The first three take 2 to 5 times as long to decode as what is sorted, so they have to be under TK_PAYS hundredths of it. Code, logs and
@@ -3791,10 +3791,10 @@ static void tokens_decode(Rd *r, uint8_t *out, int64_t n) {
 #define TK_WINDOW 5120       // the first windows of text; 4096 and 3072 did a little worse for the time they save
 #endif
 #ifndef TK_OUT
-#define TK_OUT 115           // tokens that take more than so many hundredths of the model on the first window aren't tried on others, but for tables of numbers
+#define TK_OUT 115           // tokens that take more than so many hundredths of the predictor on the first window aren't tried on others, but for tables of numbers
 #endif
 #ifndef LAST_OUT
-#define LAST_OUT 95          // nor the model without codes for words, if with them it takes less than this
+#define LAST_OUT 95          // nor the predictor without codes for words, if with them it takes less than this
 #endif
 #ifndef TK_FIRST
 #define TK_FIRST 1.45        // a table that takes more than this on TK_FAR bytes doesn't catch up
@@ -3920,15 +3920,15 @@ static int text_best(const uint8_t *in, int64_t n, EnCodes *codes) {
     const int64_t enough = digits ? sorted * 100 : sorted * TK_PAYS;
     if (took * 100 >= sorted * TK_PAYS && size * 100 >= enough) return TEXT_NOT;      // whatever a longer window says
     // Where it's close, a longer window decides, on which they have learned most. In tables of numbers always: there tokens took from 0.45 to 1.34 of
-    // the model on 8 KB and yet won in the end. So they win if they are near on 32 KB, and one more step like that from 8 KB would bring
-    // them below the model. In mixed files that step says nothing: without the limit, two of 123 came out 14 and 30% larger.
+    // the predictor on 8 KB and yet won in the end. So they win if they are near on 32 KB, and one more step like that from 8 KB would bring
+    // them below the predictor. In mixed files that step says nothing: without the limit, two of 123 came out 14 and 30% larger.
     if (n >= TK_FAR * 3 && (digits || fabs((double)size * 100 / least - TK_LAST) < (coded > 2 * W ? TK_CLOSE : 8))) {
         const uint8_t *const q = in + (n - TK_FAR) / 2;
         Buf t = {0}, l = {0};
         tokens_encode(q, TK_FAR, &t);
         const int coded_words = codes->list >= 0 && words < last;
         if (coded_words) words_last(codes, q, TK_FAR, &l); else mix_encode(q, TK_FAR, 0, &l);
-        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "text: close, at %.3f; on a longer window tokens take %.3f of the model\n", (double)size / least, (double)t.n / (double)l.n);
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "text: close, at %.3f; on a longer window tokens take %.3f of the predictor\n", (double)size / least, (double)t.n / (double)l.n);
         const double now = (double)t.n / (double)l.n, at_first = (double)size / (double)(coded_words ? words : last);
         const int tokens = digits ? now * 100 < TK_CATCH && now * now < at_first : now * 100 < TK_THEN;
         by = tokens ? TEXT_TOKENS : coded_words ? TEXT_WORDS : TEXT_LAST;
@@ -4107,7 +4107,7 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
     if (!bits_out && bits_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_BITS};
         if (depth >= 2 || n < 4096) return;
-        // A table of numbers looks like rows of bits too. If the trials call for a model of numbers, it has to lose for real.
+        // A table of numbers looks like rows of bits too. If the trials call for a predictor of numbers, it has to lose for real.
         const int64_t bits = out->n - start;
         Turn t;
         uint8_t *u = NULL;

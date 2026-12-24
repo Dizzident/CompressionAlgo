@@ -26,7 +26,7 @@ static inline void *got(void *p) { must(p != NULL); return p; }   // for sizes t
 static inline int64_t add64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t sub64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 
-// The tables of a model, all in one block, each at a multiple of 64 bytes and all 0. Large pages of 2 MB can then cover it: where each
+// The tables of a predictor, all in one block, each at a multiple of 64 bytes and all 0. Large pages of 2 MB can then cover it: where each
 // table has a block of its own, few do, and the processor has to look up where a page is many times for each byte.
 static void *tables_new(int count, const size_t *size, void **part) {
     size_t all = 0;

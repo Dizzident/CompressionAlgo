@@ -4,7 +4,7 @@
 // a run of digits, and may have a point and more digits. Contexts such as "the column
 // and the value above" each remember the last two tokens that came after them. They vote, and one decision says whether the winner
 // is right. That takes the place of some forty decisions, so it is faster than coding bytes as well as smaller. What no
-// context knows is spelled: a letter at a time by a mixing model that sees the token's place, and a number digit by digit,
+// context knows is spelled: a letter at a time by a mixing predictor that sees the token's place, and a number digit by digit,
 // where each digit is told where the number expected would lie.
 //
 // The arithmetic is that of vectors of 8 and 16 lanes, a lane to a context. No multiplication and addition may be fused, so that every

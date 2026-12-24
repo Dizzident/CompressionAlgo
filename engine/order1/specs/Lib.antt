@@ -3,7 +3,7 @@
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌, ◌^◌
 from Rattle.coder.specs use
-    FULL, Model12, dec, dec-step, dec-zero, decode, enc, enc-nil, enc-step, encode, end_hi, end_lo, hi_of, lo_of, mid, out_bytes, round_trip,
+    FULL, Predictor12, dec, dec-step, dec-zero, decode, enc, enc-nil, enc-step, encode, end_hi, end_lo, hi_of, lo_of, mid, out_bytes, round_trip,
     skip, top, window
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, get_or, length, replicate, set, take
@@ -12,7 +12,7 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- ---- the model
+-- ---- the predictor
 
 pub record St : Type 0 where
   pub t : List ℕ
@@ -53,11 +53,11 @@ unfolding run
 run-snoc s [] b = refl
 run-snoc s (c ∷ h) b = run-snoc (next s c) h b
 
-abbrev pub model : List Bool → ℕ
-model h = predict (run init h)
+abbrev pub predictor : List Bool → ℕ
+predictor h = predict (run init h)
 
-pub model12 : Model12 model
-model12 h = omega
+pub predictor12 : Predictor12 predictor
+predictor12 h = omega
 
 -- ---- bytes as bits
 
@@ -115,15 +115,15 @@ length-bits (c ∷ cs) = omega (length-bits cs)
 -- ---- the compressor
 
 abbrev pub compress : List ℕ → List ℕ
-compress input = encode model (bits_of input)
+compress input = encode predictor (bits_of input)
 
 abbrev pub decompress : ℕ → List ℕ → List ℕ
-decompress n s = pack n (decode model (n * 8) s)
+decompress n s = pack n (decode predictor (n * 8) s)
 
 pub round_trip_bytes : (input : List ℕ) → Bytes input → decompress (length input) (compress input) ≡ input
-round_trip_bytes input h = rw (← length-bits input, round_trip model model12 (bits_of input)) (pack-bits input h)
+round_trip_bytes input h = rw (← length-bits input, round_trip predictor predictor12 (bits_of input)) (pack-bits input h)
 
--- ---- the same, from the model's state, as the code keeps it
+-- ---- the same, from the predictor's state, as the code keeps it
 
 -- The bits of c below 2^k, the highest first.
 pub bits_from : ℕ → ℕ → List Bool
@@ -142,16 +142,16 @@ enc_st s (b ∷ bs) x1 x2 =
       ++ enc_st (next s b) bs (end_lo 4 (lo_of x1 x2 (predict s) b) (hi_of x1 x2 (predict s) b))
                               (end_hi 4 (lo_of x1 x2 (predict s) b) (hi_of x1 x2 (predict s) b))
 
-pub enc-st : (hist bs : List Bool) (x1 x2 : ℕ) → enc model hist bs x1 x2 ≡ enc_st (run init hist) bs x1 x2
+pub enc-st : (hist bs : List Bool) (x1 x2 : ℕ) → enc predictor hist bs x1 x2 ≡ enc_st (run init hist) bs x1 x2
 unfolding enc_st
-enc-st hist [] x1 x2 = enc-nil model hist x1 x2
+enc-st hist [] x1 x2 = enc-nil predictor hist x1 x2
 enc-st hist (b ∷ bs) x1 x2 =
-    enc-step model hist b bs x1 x2
-      ∙ ap (λ t. out_bytes 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b) ++ t)
-          (enc-st (hist ++ b ∷ []) bs (end_lo 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b))
-                                       (end_hi 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b))
-             ∙ ap (λ st. enc_st st bs (end_lo 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b))
-                                       (end_hi 4 (lo_of x1 x2 (model hist) b) (hi_of x1 x2 (model hist) b)))
+    enc-step predictor hist b bs x1 x2
+      ∙ ap (λ t. out_bytes 4 (lo_of x1 x2 (predictor hist) b) (hi_of x1 x2 (predictor hist) b) ++ t)
+          (enc-st (hist ++ b ∷ []) bs (end_lo 4 (lo_of x1 x2 (predictor hist) b) (hi_of x1 x2 (predictor hist) b))
+                                       (end_hi 4 (lo_of x1 x2 (predictor hist) b) (hi_of x1 x2 (predictor hist) b))
+             ∙ ap (λ st. enc_st st bs (end_lo 4 (lo_of x1 x2 (predictor hist) b) (hi_of x1 x2 (predictor hist) b))
+                                       (end_hi 4 (lo_of x1 x2 (predictor hist) b) (hi_of x1 x2 (predictor hist) b)))
                   (run-snoc init hist b))
 
 -- What the decoder gives from the state s, the range [x1, x2] and the stream at the window.
@@ -167,21 +167,21 @@ dec_st s (suc n) x1 x2 t =
           (skip 4 (lo_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s))))
                   (hi_of x1 x2 (predict s) (leb (window t) (mid x1 x2 (predict s)))) t)
 
-pub dec-st : (hist : List Bool) (n x1 x2 : ℕ) (t : List ℕ) → dec model hist n x1 x2 t ≡ dec_st (run init hist) n x1 x2 t
+pub dec-st : (hist : List Bool) (n x1 x2 : ℕ) (t : List ℕ) → dec predictor hist n x1 x2 t ≡ dec_st (run init hist) n x1 x2 t
 unfolding dec_st
-dec-st hist zero x1 x2 t = dec-zero model hist x1 x2 t
+dec-st hist zero x1 x2 t = dec-zero predictor hist x1 x2 t
 dec-st hist (suc n) x1 x2 t =
-    dec-step model hist n x1 x2 t
-      ∙ ap (λ r. (leb (window t) (mid x1 x2 (model hist))) ∷ r)
-          (dec-st (hist ++ (leb (window t) (mid x1 x2 (model hist))) ∷ []) n
-             (end_lo 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
-             (end_hi 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
-             (skip 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) t)
+    dec-step predictor hist n x1 x2 t
+      ∙ ap (λ r. (leb (window t) (mid x1 x2 (predictor hist))) ∷ r)
+          (dec-st (hist ++ (leb (window t) (mid x1 x2 (predictor hist))) ∷ []) n
+             (end_lo 4 (lo_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) (hi_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))))
+             (end_hi 4 (lo_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) (hi_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))))
+             (skip 4 (lo_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) (hi_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) t)
            ∙ ap (λ st. dec_st st n
-                   (end_lo 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
-                   (end_hi 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))))
-                   (skip 4 (lo_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) (hi_of x1 x2 (model hist) (leb (window t) (mid x1 x2 (model hist)))) t))
-                (run-snoc init hist (leb (window t) (mid x1 x2 (model hist)))))
+                   (end_lo 4 (lo_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) (hi_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))))
+                   (end_hi 4 (lo_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) (hi_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))))
+                   (skip 4 (lo_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) (hi_of x1 x2 (predictor hist) (leb (window t) (mid x1 x2 (predictor hist)))) t))
+                (run-snoc init hist (leb (window t) (mid x1 x2 (predictor hist)))))
 
 -- ---- the steps of the code's loops, each from the facts that the code gives
 
@@ -208,7 +208,7 @@ enc-byte-start out cs rest goal s c x1 x2 e inv =
     ap (λ l. out ++ enc_st s l x1 x2) (sym (bits_of-cons c rest))
       ∙ subst (λ q. out ++ enc_st s (bits_of q) x1 x2 ≡ goal) e inv
 
--- One bit: the encoder writes what the state and the range give, and the model learns the bit.
+-- One bit: the encoder writes what the state and the range give, and the predictor learns the bit.
 pub enc-bit-step : (out out' goal : List ℕ) (rest : List Bool) (s s' : St) (c k j x1 x2 p y1 y2 : ℕ) (b : Bool) →
     k ≡ suc j → b ≡ eqb (c / 2 ^ j % 2) 1 → p ≡ predict s → s' ≡ next s b →
     out' ≡ out ++ out_bytes 4 (lo_of x1 x2 p b) (hi_of x1 x2 p b) →
@@ -278,7 +278,7 @@ pub dec-byte-start : (out t goal : List ℕ) (s : St) (N j F F' x1 x2 : ℕ) →
 dec-byte-start out t goal s N j F F' x1 x2 e f inv =
     rw f (ap (λ l. out ++ l) (sym (pack-start N j (dec_st s F x1 x2 t) e)) ∙ inv)
 
--- One bit: the decoder reads what the encoder wrote, and the model learns it.
+-- One bit: the decoder reads what the encoder wrote, and the predictor learns it.
 pub dec-bit-step : (out t t' goal : List ℕ) (s s' : St) (c c' k k' j F F' x1 x2 p y1 y2 : ℕ) (b : Bool) →
     k < 8 → k' ≡ k + 1 → F ≡ suc F' → c' ≡ c * 2 + cond b 1 0 →
     p ≡ predict s → b ≡ leb (window t) (mid x1 x2 p) → s' ≡ next s b →

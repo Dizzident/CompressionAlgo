@@ -1,4 +1,4 @@
-// What the model of lastcm.h stands on: matches, automata, and slots of counters.
+// What the predictor of lastcm.h stands on: matches, automata, and slots of counters.
 //
 // A match is the byte that followed the longest recent stretch that was the same. Where it is likely to go on, a byte is one decision, "is it
 // the predicted byte?". The match before it is kept too, and goes on past a wrong byte as an alignment of genes does, since often only a name

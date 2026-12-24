@@ -20,7 +20,7 @@ fetch() {  # name, repository, commit
 fetch paq8px https://github.com/hxim/paq8px.git 397df34707fc33a6522038c611ed306484616ea4
 # A fix: readlink does not end the path with a zero, so paq8px may read past it into old stack bytes
 # and look for its word lists at a garbled path. Then -9LT archives sometimes fail to decompress, with
-# an empty output and exit status 0. This changes no model, so archives are as before.
+# an empty output and exit status 0. This changes no predictor, so archives are as before.
 sed -i 's|if( readlink("/proc/self/exe", myFileName, PATH_MAX) != -1 ) {|ssize_t pathLength = readlink("/proc/self/exe", myFileName, PATH_MAX); if( pathLength != -1 ) { myFileName[pathLength] = 0;|' \
     opponents/paq8px/src/file/OpenFromMyFolder.cpp
 cmake -S opponents/paq8px -B opponents/paq8px/out -DCMAKE_BUILD_TYPE=Release -DNATIVECPU=ON -DENABLE_THP=OFF

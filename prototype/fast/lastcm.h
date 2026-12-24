@@ -1,4 +1,4 @@
-// A byte model for text of all kinds: code, markup, logs, tables. Most of what comes next in such data is what came after the same thing
+// A byte predictor for text of all kinds: code, markup, logs, tables. Most of what comes next in such data is what came after the same thing
 // before, so each of 8 contexts remembers the last byte that followed it, the one before that, and how often it was the same in a row.
 //
 // A byte is coded in up to three steps:
@@ -198,7 +198,7 @@ LN_IN void ln_seen(LnPast *y, int64_t i, int b, const int list) {   // byte i wa
     if (y->rel.on) rl_seen(&y->rel, y->buf, i, b);
 }
 
-// ---- the model
+// ---- the predictor
 typedef struct { uint16_t whole, one, two, spare; } LnRun;   // how often the last byte came again; each bit of it, up to the first wrong one; and of the one before
 typedef struct {                                             // what is worked out for a byte before it is coded
     uint32_t x[16], o[2][16], h2[16], f[16];                 // the hashes; where the entries and slots lie; the second nibble's hashes; the features
@@ -846,7 +846,7 @@ static void ln_dump(const Ln *m, int list) {
     ln_free(z);
 }
 #endif
-// Bytes `from` to n of buf, after those before; m: the model that has learned those, or a new one.
+// Bytes `from` to n of buf, after those before; m: the predictor that has learned those, or a new one.
 LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const m, const int dec, const int list) {
     Coder local = *coder, *const c = &local;
     local.dec = dec;

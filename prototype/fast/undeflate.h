@@ -722,14 +722,14 @@ typedef struct {
     uint16_t right[2][256], lit[2], near_[2], slot[2][32], ln[2][512];
     uint16_t num[8][64], flag[32], len[2][17][32], cl[32];
     uint8_t was[320];          // the code lengths of the block before
-} DfModel;
-static void df_model(DfModel *m) {
+} DfPredictor;
+static void df_predictor(DfPredictor *m) {
     uint16_t *p = (uint16_t *)m;
-    for (size_t i = 0; i < offsetof(DfModel, was) / 2; i++) p[i] = 32768;
+    for (size_t i = 0; i < offsetof(DfPredictor, was) / 2; i++) p[i] = 32768;
     for (int k = 0; k < 2; k++) for (int i = 0; i < 256; i++) m->right[k][i] = 60000;
     for (int i = 0; i < 320; i++) m->was[i] = i < 144 ? 8 : i < 288 ? 9 : 5;
 }
-static uint64_t df_num(DfModel *m, Coder *c, int ctx, uint64_t v) {   // a number: its bit length, then its bits
+static uint64_t df_num(DfPredictor *m, Coder *c, int ctx, uint64_t v) {   // a number: its bit length, then its bits
     int k = c->dec ? 0 : ilog2u(v), node = 1;
     for (int b = 5; b >= 0; b--) { if (node < 64) node = node << 1 | code_p(c, k >> b & 1, &m->num[ctx][node], 4); }
     k = node - 64;
@@ -737,10 +737,10 @@ static uint64_t df_num(DfModel *m, Coder *c, int ctx, uint64_t v) {   // a numbe
     for (int b = k - 2; b >= 0; b--) r = r << 1 | (uint64_t)code(c, (int)(v >> b & 1), 2048);
     return r;
 }
-static inline int df_flag(DfModel *m, Coder *c, int ctx, int bit) { return code_p(c, bit, &m->flag[ctx], 4); }
+static inline int df_flag(DfPredictor *m, Coder *c, int ctx, int bit) { return code_p(c, bit, &m->flag[ctx], 4); }
 
 // A token that was predicted as `e`.
-static uint32_t df_code_token(DfModel *m, Coder *c, DfPred *P, uint32_t e, uint32_t tok, uint32_t *hist) {
+static uint32_t df_code_token(DfPredictor *m, Coder *c, DfPred *P, uint32_t e, uint32_t tok, uint32_t *hist) {
     const int k = P->mode >= 10, el = e >= 65536;
     int right = code_p(c, tok == e, &m->right[k][(*hist & 63) << 1 | el], 5);
     *hist = *hist << 1 | (uint32_t)!right;
@@ -767,7 +767,7 @@ static uint32_t df_code_token(DfModel *m, Coder *c, DfPred *P, uint32_t e, uint3
 }
 
 // The code lengths of a block, in the context of the block before.
-static void df_code_lengths(DfModel *m, Coder *c, DfBlk *k) {
+static void df_code_lengths(DfPredictor *m, Coder *c, DfBlk *k) {
     const uint64_t nl = df_num(m, c, 0, (uint64_t)(k->nl - 257)), nd = df_num(m, c, 1, (uint64_t)(k->nd - 1));
     k->nl = (int16_t)(257 + (nl < 29 ? nl : 29));      // more only in damaged data
     k->nd = (int16_t)(1 + (nd < 29 ? nd : 29));
@@ -777,14 +777,14 @@ static void df_code_lengths(DfModel *m, Coder *c, DfBlk *k) {
         k->len[i] = (uint8_t)(node - 16);
     }
 }
-static void df_remember(DfModel *m, const DfBlk *k) {
+static void df_remember(DfPredictor *m, const DfBlk *k) {
     memset(m->was, 0, sizeof m->was);
     memcpy(m->was, k->len, k->nl); memcpy(m->was + 288, k->len + k->nl, k->nd);
 }
 
 // The header of a dynamic block. When coding, it is read from the input at the block's bit; when
 // decoding, it is written to w. Returns 0 if it is not written as expected (only when coding).
-static int df_code_header(DfModel *m, Coder *c, const DfBlk *k, const uint8_t *in, int64_t n, DfBits *w) {
+static int df_code_header(DfPredictor *m, Coder *c, const DfBlk *k, const uint8_t *in, int64_t n, DfBits *w) {
     uint16_t op[330];
     uint32_t cnt[19] = {0};
     uint8_t cl[19], got[19] = {0};
@@ -847,7 +847,7 @@ static void df_count(const uint32_t *tok, int64_t n, uint32_t *cl, uint32_t *cd)
 // Codes a stream, whose text is known to both sides. When decoding, writes the stream to w.
 // Returns 0 if the stream can't be coded (only when coding).
 #define DF_FULL 16383                   // the tokens of a block of zlib's, unless it is the last
-static int df_code_stream(DfModel *m, Coder *c, DfPred *P, DfStream *s, const uint8_t *in, int64_t n, DfBits *w) {
+static int df_code_stream(DfPredictor *m, Coder *c, DfPred *P, DfStream *s, const uint8_t *in, int64_t n, DfBits *w) {
     const int opt = P->mode >= 10, dec = c->dec;
     uint32_t hist = 0;
     for (int b = 0;; b++) {

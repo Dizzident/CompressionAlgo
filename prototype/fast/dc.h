@@ -9,7 +9,7 @@
 // decision alone. Where ranks run high, as in binary data, a rank is sent as 8 plain bits instead.
 //
 // The idea is that of distance coding (Binder) and of QLFC in bsc (Grebnov), which we measured at
-// 4% to 6% smaller than the rank coder in bwtcm.h on text; this is our own model of it.
+// 4% to 6% smaller than the rank coder in bwtcm.h on text; this is our own predictor of it.
 #pragma once
 #include <immintrin.h>
 #include "bwtcm.h"

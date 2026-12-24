@@ -3,7 +3,7 @@
 //
 //   cc -O3 -march=native -pthread fcm.c -o fcm && ./fcm FILE...
 //
-// Each segment of the input is coded by its own model, so segments run on their own threads.
+// Each segment of the input is coded by its own predictor, so segments run on their own threads.
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -72,7 +72,7 @@ static inline int dec_bit(Coder *c, int p) {
     return bit;
 }
 
-// ---------------------------------------------------------------- the model
+// ---------------------------------------------------------------- the predictor
 // Probabilities are 16 bits. Order 1 is a direct table; orders 2, 3 and 5 are hashed, with a bucket
 // of 16 probabilities for each nibble so that four bits share a cache line.
 #ifndef HBITS
@@ -89,14 +89,14 @@ typedef struct {
     uint32_t hash[3], base[3];
     int c0, c1, bitpos, pr, pm;
     uint32_t c4;
-} Model;
+} Predictor;
 
 static inline uint32_t mix32(uint32_t h) {
     h ^= h >> 16; h *= 0x7feb352dU; h ^= h >> 15; h *= 0x846ca68bU; h ^= h >> 16;
     return h;
 }
 
-static void model_init(Model *m) {
+static void predictor_init(Predictor *m) {
     memset(m, 0, sizeof *m);
     m->h = malloc(sizeof(uint16_t) << HBITS) ;
     for (int i = 0; i < (1 << HBITS); i++) m->h[i] = 32768;
@@ -107,13 +107,13 @@ static void model_init(Model *m) {
     m->pr = 2048;
 }
 
-static void set_buckets(Model *m) {
+static void set_buckets(Predictor *m) {
     uint32_t mask = ((1u << HBITS) - 1) & ~15u;
     uint32_t nib = m->bitpos == 0 ? 0 : (uint32_t)m->c0 * 0x9E3779B1u;
     for (int i = 0; i < 3; i++) m->base[i] = (mix32(m->hash[i] + nib) & mask);
 }
 
-static inline int model_p(Model *m) {
+static inline int predictor_p(Predictor *m) {
     int c0 = m->c0;
     int k = m->bitpos - 4;   // index in the nibble's bucket: 1..15
     int ni = k < 0 ? c0 : (1 << k) | (c0 & ((1 << k) - 1));
@@ -134,7 +134,7 @@ static inline int model_p(Model *m) {
     return m->pr;
 }
 
-static inline void model_update(Model *m, int y) {
+static inline void predictor_update(Predictor *m, int y) {
     // the mixer
     int err = (y << 12) - m->pm;
     int *w = &m->w[m->c0 * NIN];
@@ -164,16 +164,16 @@ static inline void model_update(Model *m, int y) {
 
 // ---------------------------------------------------------------- one segment
 static int64_t seg_encode(const uint8_t *in, int64_t n, uint8_t *out) {
-    Model *m = malloc(sizeof *m);
-    model_init(m);
+    Predictor *m = malloc(sizeof *m);
+    predictor_init(m);
     set_buckets(m);
     Coder c = {0, 0xffffffffu, 0, out, NULL, 0, 0, 0};
     for (int64_t i = 0; i < n; i++) {
         int byte = in[i];
         for (int b = 7; b >= 0; b--) {
             int bit = (byte >> b) & 1;
-            enc_bit(&c, bit, model_p(m));
-            model_update(m, bit);
+            enc_bit(&c, bit, predictor_p(m));
+            predictor_update(m, bit);
         }
     }
     out[c.o++] = (uint8_t)((c.x1 >> 24) + 1);
@@ -183,15 +183,15 @@ static int64_t seg_encode(const uint8_t *in, int64_t n, uint8_t *out) {
 }
 
 static void seg_decode(const uint8_t *in, int64_t inlen, uint8_t *out, int64_t n) {
-    Model *m = malloc(sizeof *m);
-    model_init(m);
+    Predictor *m = malloc(sizeof *m);
+    predictor_init(m);
     set_buckets(m);
     Coder c = {0, 0xffffffffu, 0, NULL, in, 0, 0, inlen};
     for (int k = 0; k < 4; k++) c.x = (c.x << 8) | (c.ip < inlen ? in[c.ip++] : 0);
     for (int64_t i = 0; i < n; i++) {
         for (int b = 0; b < 8; b++) {
-            int bit = dec_bit(&c, model_p(m));
-            model_update(m, bit);
+            int bit = dec_bit(&c, predictor_p(m));
+            predictor_update(m, bit);
         }
         out[i] = (uint8_t)m->c1;
     }

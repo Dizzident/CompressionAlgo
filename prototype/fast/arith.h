@@ -1,4 +1,4 @@
-// Numbers in text, foretold by arithmetic. A model of bytes sees no more in "1.398 1.229 0.169" than digits, though the third is the first
+// Numbers in text, foretold by arithmetic. A predictor of bytes sees no more in "1.398 1.229 0.169" than digits, though the third is the first
 // less the second; or in the number of a row that it is one more than the last row's. For each place in the rows, this learns which of 8 such
 // relations have held there, and from the one that has held most it writes down the number that should come next, digit by digit.
 //

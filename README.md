@@ -11,7 +11,7 @@ There are three parts, all lossless:
 | Part | What it is | State |
 |---|---|---|
 | **The fast engine**, [`prototype/fast/`](prototype/FINDINGS.md#a-fast-engine) | C, built for 100 MB/s each way. All results below are its | Works, and is well tested, but isn't proved |
-| **The Python engine**, [`prototype/`](prototype/README.md) | Slow, for trying models quickly | Works. It met the first goal, below |
+| **The Python engine**, [`prototype/`](prototype/README.md) | Slow, for trying predictors quickly | Works. It met the first goal, below |
 | **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, and an application that packs and restores as the Python engine does, to the same size |
 
 Most compressors use one method for everything. This one looks for the process that made the data:
@@ -219,14 +219,14 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 
 Rattle refuses code that could misuse memory, and checks arithmetic that C lets overflow in silence. The first real piece to move there was the code
 that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), because that is where new test files had just shown two bugs. The port,
-1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Porting the last models of the Python engine showed another two there:
+1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Porting the last predictors of the Python engine showed another two there:
 
 | What the port showed | How it was found | What fixing it did |
 |---|---|---|
 | The search for the nearest earlier match could find **the very string that it started from**, and took that for "no match". | On the port's first run on real files, Rattle stopped at a subtraction below zero. In C the same code went on in silence. | Streams of a packer that starts afresh now and then: 57,062 to 43,362 bytes, **24% smaller**. One PDF: 4.7% smaller. |
 | The C code for new processors (AVX-512) and the one for others **made different choices** near the end of some blocks. | The port and the C decoder were compared on made-up streams. Where they differed, the C code was wrong. | A file packed on one kind of processor **couldn't be restored on the other**. Now it can. |
 | In the Python engine's coder for pictures, all twelve predictions can be so far off that none counts, and the next line **divides by zero**. | By reading the C code line by line to write it in Rattle. | Packing such data (32-bit numbers with a few wild ones side by side) **crashed**. Now it works. |
-| Two models used `cos`, `sin` and `pow`, which **round differently from one machine to another**. | Rattle's library makes no promise about their last bit, so the port had to do without them. | Such a file could have come back changed on another computer. Now both sides use sums and products alone. |
+| Two predictors used `cos`, `sin` and `pow`, which **round differently from one machine to another**. | Rattle's library makes no promise about their last bit, so the port had to do without them. | Such a file could have come back changed on another computer. Now both sides use sums and products alone. |
 
 What Rattle guarantees by now:
 
@@ -251,7 +251,7 @@ What it doesn't:
    catalog and two sound clips: without those it is 2.0% larger. On new files it is larger, as the tables above show. Unpacking many files at once is above 100 MB/s, and packing is at 80 to 83 while the machine is shared.
 4. **The final application in Rattle**, which does what the prototype does. Started.
 
-No model may depend on a file's type, extension or format headers. Models describe general structure, such as grids, recurrences and records,
+No predictor may depend on a file's type, extension or format headers. Predictors describe general structure, such as grids, recurrences and records,
 and the engine finds it.
 
 ## Setup

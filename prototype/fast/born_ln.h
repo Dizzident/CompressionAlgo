@@ -1,4 +1,4 @@
-// Where the model of lastcm.h starts, for each list of contexts: averages of where it ended on files that are in no test. Made by born.py.
+// Where the predictor of lastcm.h starts, for each list of contexts: averages of where it ended on files that are in no test. Made by born.py.
 static const int16_t BORN_NW[5][56][16] __attribute__((aligned(32))) = {{{10513,8475,6516,3419,4292,11547,9965,12445,1535,1389,2233,1479,1534,1012,1758,1387},
  {3677,2334,6796,6138,3836,3063,4803,-2375,2273,1532,3407,2786,2055,3386,2922,1900},
  {4721,3121,5698,3414,2974,1783,4852,-1071,1717,2340,2821,2125,1930,2739,2580,1692},

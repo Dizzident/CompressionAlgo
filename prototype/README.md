@@ -1,8 +1,8 @@
 # Prototype
 
-A Python engine for trying lossless models quickly, before writing them in Rattle. For each input
-it searches for a way to read the data, picks the model with the smallest output, and codes what
-the model didn't predict exactly.
+A Python engine for trying lossless predictors quickly, before writing them in Rattle. For each input
+it searches for a way to read the data, picks the predictor with the smallest output, and codes what
+the predictor didn't predict exactly.
 
 Results: [FINDINGS.md](FINDINGS.md) for what we learned, and [results/RESULTS.md](results/RESULTS.md)
 for every number.
@@ -13,7 +13,7 @@ You need [uv](https://docs.astral.sh/uv/), gcc and ffmpeg. ffmpeg only decodes t
 
 ```sh
 uv run python fetch_corpus.py     # about 86 MB of public data into corpus/, checked against corpus.lock
-uv run pytest -q tests            # every model round-trips on small inputs
+uv run pytest -q tests            # every predictor round-trips on small inputs
 uv run python bench.py            # all datasets, about 7 minutes on 16 cores
 uv run python bench.py kodim23 x-ray    # or some of them
 uv run python specialists.py      # zstd, brotli, 7-Zip PPMd, FLAC and JPEG XL, if installed
@@ -34,7 +34,7 @@ assert decompress(blob) == data
 
 | Path | Contents |
 |---|---|
-| `engine/models.py` | The models, and `analyze`, which finds the likely word sizes, channels and periods |
+| `engine/predictors.py` | The predictors, and `analyze`, which finds the likely word sizes, channels and periods |
 | `engine/codec.py` | The container, the back ends (store, Deflate, context mixing) and the search |
 | `engine/container.py` | Variable-length integers, and views of data as words, residuals and byte planes |
 | `native/coder.c` | The context-mixing coder, the grid coder, and the decoders that run one step at a time |
@@ -47,11 +47,11 @@ assert decompress(blob) == data
 | `wide.py`, `wide_list.py` | The fast engine and its rivals on 101 other files, which are never tuned on. `wide.py report` writes the grids of the main README |
 | `port.py`, `fast/both.py` | Compare the Rattle engine with the Python engine, and with the fast engine's decoder of zip-style streams |
 
-## Models
+## Predictors
 
-| Family | Model | Idea |
+| Family | Predictor | Idea |
 |---|---|---|
-| statistical | `identity` | The bytes as they are, for the back end to model |
+| statistical | `identity` | The bytes as they are, for the back end to predict |
 | re-encoding | `dna` | Each byte as four bases, A C G T |
 | | `alphabet` | Data with at most 16 distinct bytes, packed at 1, 2 or 4 bits |
 | | `bwt` | The Burrows-Wheeler transform, with or without move-to-front |

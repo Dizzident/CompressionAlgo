@@ -1,8 +1,8 @@
-"""Runs every model on every dataset, checks every reported size by decoding it, and writes results/.
+"""Runs every predictor on every dataset, checks every reported size by decoding it, and writes results/.
 
     uv run python bench.py [NAME ...]
 
-For each dataset and model, the two best configurations by a cheap proxy are coded with each back
+For each dataset and predictor, the two best configurations by a cheap proxy are coded with each back
 end. Each size in the report is the length of a complete blob that decompress() turned back into
 the original bytes.
 """
@@ -24,7 +24,7 @@ from pathlib import Path
 
 from datasets import DATASETS, load
 from engine.codec import ALL_BACKENDS, ZIP_BACKENDS, candidates, decompress
-from engine.models import MODELS, analyze
+from engine.predictors import PREDICTORS, analyze
 
 RESULTS = Path(__file__).resolve().parent / "results"
 FAMILIES = ["statistical", "re-encoding", "local polynomial", "wave / recurrence", "2-D structure", "generator"]
@@ -40,32 +40,32 @@ def run(name: str) -> dict:
         "zip": len(zlib.compress(data, 9)),
         "bz2": len(bz2.compress(data, 9)),
         "xz": len(lzma.compress(data, preset=9 | lzma.PRESET_EXTREME)),
-        "models": {},
+        "predictors": {},
     }
     an = analyze(data)
     out["shapes"] = [str(s) for s in an.shapes]
-    for model_name, group in candidates(data, an=an).items():
+    for predictor_name, group in candidates(data, an=an).items():
         for cand in group:
             cand.code(ALL_BACKENDS)
-        entry = {"family": group[0].model.family}
+        entry = {"family": group[0].predictor.family}
         for engine, backends in ENGINES.items():
-            if engine == "zip back end" and group[0].model.codes_itself:
+            if engine == "zip back end" and group[0].predictor.codes_itself:
                 continue  # it brings its own coder, so it has no zip-back-end form
             best = min(group, key=lambda c: len(c.blob(n, backends)))
             blob = best.blob(n, backends)
             entry[engine] = {
                 "size": len(blob),
-                "config": best.model.describe(best.cfg),
+                "config": best.predictor.describe(best.cfg),
                 "backends": sorted(best.backends_used(backends)),
                 "verified": decompress(blob) == data,
             }
-        out["models"][model_name] = entry
+        out["predictors"][predictor_name] = entry
     for engine in ENGINES:
-        ok = {m: e[engine] for m, e in out["models"].items() if engine in e and e[engine]["verified"]}
+        ok = {m: e[engine] for m, e in out["predictors"].items() if engine in e and e[engine]["verified"]}
         winner = min(ok, key=lambda m: ok[m]["size"])
-        out[engine] = {"model": winner, **ok[winner]}
+        out[engine] = {"predictor": winner, **ok[winner]}
     out["seconds"] = round(time.time() - start, 1)
-    print(f"{name:16} zip {out['zip']:>8}  ours {out['full']['size']:>8} ({out['full']['model']})"
+    print(f"{name:16} zip {out['zip']:>8}  ours {out['full']['size']:>8} ({out['full']['predictor']})"
           f"  {out['seconds']}s", flush=True)
     return out
 
@@ -80,8 +80,8 @@ def report(results: list[dict]) -> str:
              "size for our engine is a complete blob that was decoded back to the input and compared.",
              "",
              "- **zip**: zlib at level 9, which is Deflate as zip uses it.",
-             "- **ours, zip back end**: our models, with each stream stored or coded by that same Deflate.",
-             "- **ours, full**: our models, with each stream stored, Deflated or coded by our context-mixing coder.",
+             "- **ours, zip back end**: our predictors, with each stream stored or coded by that same Deflate.",
+             "- **ours, full**: our predictors, with each stream stored, Deflated or coded by our context-mixing coder.",
              "- **vs zip**: the full engine against zip. Negative is smaller.",
              ""]
     beat = sum(r["full"]["size"] < r["zip"] * 0.995 for r in results)
@@ -89,7 +89,7 @@ def report(results: list[dict]) -> str:
     beat_zbe = sum(r["zip back end"]["size"] < r["zip"] * 0.995 for r in results)
     lines += [f"The full engine is more than 0.5% smaller than zip on **{beat} of {len(results)}** datasets, "
               f"within 0.5% on {tie}, and larger on {len(results) - beat - tie}. With only zip's own "
-              f"back end, our models beat zip on {beat_zbe}.", ""]
+              f"back end, our predictors beat zip on {beat_zbe}.", ""]
     total = {k: sum(r[k] if isinstance(r[k], int) else r[k]["size"] for r in results)
              for k in ("size", "zip", "bz2", "xz", "zip back end", "full")}
     lines += ["| All datasets | Bytes | vs zip |", "|---|---:|---:|"]
@@ -97,29 +97,29 @@ def report(results: list[dict]) -> str:
                      ("ours, zip back end", "zip back end"), ("ours, full", "full")]:
         lines.append(f"| {label} | {total[k]:,} | {pct(total[k], total['zip']) if k != 'zip' else ''} |")
     lines += ["", "## By dataset", "",
-              "| Dataset | Kind | Size | zip | bz2 | xz | ours, zip back end | ours, full | vs zip | vs xz | Winning model |",
+              "| Dataset | Kind | Size | zip | bz2 | xz | ours, zip back end | ours, full | vs zip | vs xz | Winning predictor |",
               "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for r in results:
         f = r["full"]
         lines.append(f"| {r['name']} | {r['kind']} | {r['size']:,} | {r['zip']:,} | {r['bz2']:,} | {r['xz']:,} "
                      f"| {r['zip back end']['size']:,} | **{f['size']:,}** | {pct(f['size'], r['zip'])} "
-                     f"| {pct(f['size'], r['xz'])} | {f['model']}: {f['config']} ({'+'.join(f['backends'])}) |")
-    lines += ["", "## Best model of each family", "",
-              "The size of each family's best model with the full engine, as a change against zip.", "",
+                     f"| {pct(f['size'], r['xz'])} | {f['predictor']}: {f['config']} ({'+'.join(f['backends'])}) |")
+    lines += ["", "## Best predictor of each family", "",
+              "The size of each family's best predictor with the full engine, as a change against zip.", "",
               "| Dataset | " + " | ".join(FAMILIES) + " |", "|---|" + "---:|" * len(FAMILIES)]
     for r in results:
         cells = []
         for fam in FAMILIES:
-            sizes = [(e["full"]["size"], m) for m, e in r["models"].items()
+            sizes = [(e["full"]["size"], m) for m, e in r["predictors"].items()
                      if e["family"] == fam and e["full"]["verified"]]
             if not sizes:
                 cells.append("")
                 continue
             size, m = min(sizes)
             cell = f"{pct(size, r['zip'])} {m}"
-            cells.append(f"**{cell}**" if m == r["full"]["model"] else cell)
+            cells.append(f"**{cell}**" if m == r["full"]["predictor"] else cell)
         lines.append(f"| {r['name']} | " + " | ".join(cells) + " |")
-    failed = [(r["name"], m) for r in results for m, e in r["models"].items()
+    failed = [(r["name"], m) for r in results for m, e in r["predictors"].items()
               if not all(e[k]["verified"] for k in ENGINES if k in e)]
     lines += ["", f"Round trips that failed: {failed or 'none'}.", ""]
     return "\n".join(lines)
