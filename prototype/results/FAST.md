@@ -6,33 +6,33 @@ paq8px ([OPPONENTS.md](OPPONENTS.md)); ours is the Python engine.
 
 Failed round trips: none.
 
-Throughput, all 25 real datasets sixteen times over on 16 threads, the fastest of 3 runs: compress 95.2 MB/s, decompress 152.5 MB/s. Other programs were running too: the machine's load was 10 before the benchmark began.
+Throughput, all 25 real datasets sixteen times over on 16 threads, the fastest of 3 runs: compress 76.7 MB/s, decompress 123.5 MB/s. Other programs were running too: the machine's load was 11 before the benchmark began.
 
 | Dataset | fast | path | zstd@100 | best known | ours | fast vs zstd@100 | fast vs best | compress MB/s, 1 thread | decompress MB/s, 1 thread |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| dickens | 219,872 | bwt | 351,459 | 201,434 | 233,966 | -37.4% | +9.2% | 24 | 29 |
-| webster | 179,755 | bwt | 276,249 | 135,273 | 180,609 | -34.9% | +32.9% | 19 | 34 |
-| reymont | 144,100 | bwt | 275,243 | 119,263 | 166,497 | -47.6% | +20.8% | 17 | 43 |
-| xml | 89,627 | bwt | 133,256 | 73,154 | 90,009 | -32.7% | +22.5% | 29 | 66 |
-| samba | 145,629 | streams unpacked | 311,561 | 113,955 | 254,444 | -53.3% | +27.8% | 8 | 9 |
-| mozilla | 283,403 | streams unpacked | 649,033 | 244,176 | 629,556 | -56.3% | +16.1% | 3 | 4 |
-| ooffice | 335,370 | bwt | 554,011 | 258,824 | 407,784 | -39.5% | +29.6% | 6 | 6 |
-| sum | 7,993 | bwt | 12,511 | 6,469 | 8,680 | -36.1% | +23.6% | 1 | 8 |
+| dickens | 219,872 | bwt | 351,459 | 201,434 | 233,966 | -37.4% | +9.2% | 24 | 28 |
+| webster | 179,755 | bwt | 276,249 | 135,273 | 180,609 | -34.9% | +32.9% | 19 | 35 |
+| reymont | 144,100 | bwt | 275,243 | 119,263 | 166,497 | -47.6% | +20.8% | 17 | 42 |
+| xml | 89,627 | bwt | 133,256 | 73,154 | 90,009 | -32.7% | +22.5% | 30 | 66 |
+| samba | 145,631 | streams unpacked | 311,561 | 113,955 | 254,444 | -53.3% | +27.8% | 8 | 9 |
+| mozilla | 275,809 | streams unpacked | 649,033 | 244,176 | 629,556 | -57.5% | +13.0% | 3 | 4 |
+| ooffice | 334,559 | bwt | 554,011 | 258,824 | 407,784 | -39.6% | +29.3% | 6 | 6 |
+| sum | 8,235 | bwt | 12,511 | 6,469 | 8,680 | -34.2% | +27.3% | 1 | 8 |
 | nci | 41,489 | bwt | 80,820 | 32,528 | 48,076 | -48.7% | +27.5% | 14 | 15 |
-| osdb | 194,308 | chained records | 354,278 | 216,998 | 253,210 | -45.2% | -10.5% | 15 | 43 |
-| kennedy.xls | 12,925 | chained records | 106,588 | 7,681 | 13,696 | -87.9% | +68.3% | 12 | 98 |
-| jena.csv | 59,487 | text numbers, records by 10 | 321,456 | 80,181 | 116,118 | -81.5% | -25.8% | 14 | 106 |
+| osdb | 194,276 | chained records | 354,278 | 216,998 | 253,210 | -45.2% | -10.5% | 16 | 42 |
+| kennedy.xls | 12,948 | chained records | 106,588 | 7,681 | 13,696 | -87.9% | +68.6% | 11 | 95 |
+| jena.csv | 59,487 | text numbers, records by 10 | 321,456 | 80,181 | 116,118 | -81.5% | -25.8% | 13 | 104 |
 | x-ray | 422,944 | grid 1900 px x1, 16-bit | 668,018 | 423,152 | 427,942 | -36.7% | -0.0% | 14 | 14 |
 | mr | 161,590 | grid 512 px x1, 16-bit +header | 325,199 | 179,744 | 162,095 | -50.3% | -10.1% | 15 | 18 |
-| kodim23 | 169,265 | grid 768 px x3, 8-bit | 720,743 | 217,251 | 285,871 | -76.5% | -22.1% | 11 | 18 |
-| kodim01 | 244,126 | grid 768 px x3, 8-bit | 719,677 | 280,082 | 334,450 | -66.1% | -12.8% | 13 | 17 |
-| ptt5 | 22,061 | rows of bits | 49,949 | 16,907 | 28,917 | -55.8% | +30.5% | 15 | 30 |
+| kodim23 | 169,265 | grid 768 px x3, 8-bit | 720,743 | 217,251 | 285,871 | -76.5% | -22.1% | 7 | 14 |
+| kodim01 | 244,126 | grid 768 px x3, 8-bit | 719,677 | 280,082 | 334,450 | -66.1% | -12.8% | 12 | 16 |
+| ptt5 | 22,061 | rows of bits | 49,949 | 16,907 | 28,917 | -55.8% | +30.5% | 14 | 29 |
 | audio-tonal | 269,879 | numbers 16-bit x1, order 2 | 989,865 | 452,875 | 490,077 | -72.7% | -40.4% | 11 | 28 |
-| audio-noisy | 222,949 | numbers 16-bit x1, order 16 | 911,627 | 457,026 | 490,605 | -75.5% | -51.2% | 9 | 32 |
-| temperature | 312,080 | numbers 16-bit x1, order 2 | 575,803 | 308,801 | 312,176 | -45.8% | +1.1% | 16 | 23 |
-| weather-14ch | 105,782 | numbers 32-bit x14, order 2 | 477,051 | 172,482 | 205,691 | -77.8% | -38.7% | 40 | 91 |
-| pressure-f64 | 78,712 | decimals 64-bit x1, 2 places, order 2 | 227,968 | 82,609 | 89,841 | -65.5% | -4.7% | 40 | 150 |
-| sao | 299,762 | records of 17, mixed | 768,704 | 541,232 | 579,598 | -61.0% | -44.6% | 17 | 24 |
-| ecoli | 253,738 | few values | 304,888 | 246,578 | 252,489 | -16.8% | +2.9% | 52 | 43 |
-| dickens.zip | 627,479 | streams unpacked | 1,048,609 | 1,048,528 | 1,048,577 | -40.2% | -40.2% | 5 | 6 |
-| **total** | **4,904,325** | | 11,214,566 | 5,917,203 | 7,110,974 | **-56.3%** | **-17.1%** | | |
+| audio-noisy | 222,949 | numbers 16-bit x1, order 16 | 911,627 | 457,026 | 490,605 | -75.5% | -51.2% | 9 | 31 |
+| temperature | 312,080 | numbers 16-bit x1, order 2 | 575,803 | 308,801 | 312,176 | -45.8% | +1.1% | 16 | 22 |
+| weather-14ch | 105,782 | numbers 32-bit x14, order 2 | 477,051 | 172,482 | 205,691 | -77.8% | -38.7% | 40 | 92 |
+| pressure-f64 | 78,712 | decimals 64-bit x1, 2 places, order 2 | 227,968 | 82,609 | 89,841 | -65.5% | -4.7% | 39 | 147 |
+| sao | 299,762 | records of 17, mixed | 768,704 | 541,232 | 579,598 | -61.0% | -44.6% | 16 | 24 |
+| ecoli | 253,738 | few values | 304,888 | 246,578 | 252,489 | -16.8% | +2.9% | 49 | 42 |
+| dickens.zip | 627,481 | streams unpacked | 1,048,609 | 1,048,528 | 1,048,577 | -40.2% | -40.2% | 5 | 6 |
+| **total** | **4,896,157** | | 11,214,566 | 5,917,203 | 7,110,974 | **-56.3%** | **-17.3%** | | |

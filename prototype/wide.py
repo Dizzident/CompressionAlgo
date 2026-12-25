@@ -259,7 +259,7 @@ def report() -> None:
 
 # MB/s compressing and decompressing, all measured alike: the 25 datasets sixteen times over, as single-thread processes on 16 threads,
 # while other work took about a third of the machine (FINDINGS.md). paq8px: one file at a time.
-SPEED = {"fast": ("80-83", "122-132"), "bsc -e2 -r -s": ("142", "192"), "bsc -e2": ("175", "197"), "bzip2 -9": ("165", "348"), "xz -9e": ("41", "742"),
+SPEED = {"fast": ("74-86", "123-153"), "bsc -e2 -r -s": ("142", "192"), "bsc -e2": ("175", "197"), "bzip2 -9": ("165", "348"), "xz -9e": ("41", "742"),
          "brotli -q 11": ("7", "1,323"), "zstd -19": ("56", "2,631"), "paq8px -9L": ("0.008", "0.008")}
 
 

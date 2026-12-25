@@ -122,7 +122,8 @@ static void r2a_count(const uint8_t *b, int64_t n, const int64_t *at, int nw, in
 #ifndef R2A_WIN
 #define R2A_WIN 8
 #endif
-static int r2a_discover(const uint8_t *b, int64_t n, int64_t most, R2AList *L, int verbose) {
+static int r2a_discover(const uint8_t *b, int64_t n, int64_t most, R2AList *L, double *rate) {
+    const int verbose = 0;
     L->n = 0;
     int64_t sn = n < most ? n : most;
     if (sn < 4096) return 0;
@@ -131,7 +132,7 @@ static int r2a_discover(const uint8_t *b, int64_t n, int64_t most, R2AList *L, i
     for (int j = 0; j < nw; j++) at[j] = nw == 1 ? 0 : (n - len) * j / (nw - 1);
     uint64_t *bits = malloc((sizeof(uint64_t) << R2A_HB) / 64);
     typedef struct { int w, be, s; } Shape;
-    static const Shape shapes[] = {{4, 0, 1}, {4, 1, 1}, {2, 0, 1}, {2, 1, 1}, {4, 0, 4}, {4, 1, 4}};
+    static const Shape shapes[] = {{4, 0, 1}, {4, 1, 1}, {2, 0, 1}, {2, 1, 1}, {4, 1, 2}};
     int nsh = sizeof shapes / sizeof shapes[0];
     double bestscore = 0;
     for (int q = 0; q < nsh; q++) {
@@ -170,7 +171,7 @@ static int r2a_discover(const uint8_t *b, int64_t n, int64_t most, R2AList *L, i
                 fprintf(stderr, "\n");
             }
             // worth it: at least 1 field in R2A_MIN sampled bytes gains a repeat
-            if (gk[bj] * R2A_MIN >= sn && gk[bj] > bestscore) { bestscore = (double)gk[bj]; L->t[0] = t; L->n = 1; }
+            if (gk[bj] * R2A_MIN >= sn && gk[bj] > bestscore) { bestscore = (double)gk[bj]; L->t[0] = t; L->n = 1; *rate = bestscore / (double)sn; }
         }
     }
     free(bits);

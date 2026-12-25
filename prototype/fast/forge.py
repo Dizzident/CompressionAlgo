@@ -3,14 +3,17 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained`, `wide` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
+`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
+import base64
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -119,6 +122,68 @@ def deflated(g, size: int) -> bytes:
         if g.random() < 0.3:
             out = out[:-int(g.integers(1, 40))]              # cut off
         out += g.bytes(int(g.integers(0, 30))) + (words(g, 200) if g.random() < 0.5 else b"")
+    return out
+
+
+def archives(g, size: int) -> bytes:
+    """Zip files, with checksums and lengths before or after each file and again in the list at the end; now and then damaged."""
+    class Pipe(io.RawIOBase):                            # can't be gone back in, so the lengths come after the data
+        def writable(self): return True
+        def write(self, more): held.extend(bytes(more)); return len(more)
+    held, files, seek = bytearray(), int(g.choice([2, 3, 4, 10, 60])), io.BytesIO()
+    after = bool(g.integers(0, 2))
+    with zipfile.ZipFile(Pipe() if after else seek, "w") as z:
+        for i in range(files):
+            entry = zipfile.ZipInfo("abcdefgh"[:int(g.integers(1, 9))] * int(g.integers(1, 4)) + str(i), (2026, int(g.integers(1, 13)), 1, int(g.integers(0, 24)), 0, 0))
+            entry.compress_type = zipfile.ZIP_STORED if g.random() < 0.1 else zipfile.ZIP_DEFLATED
+            z.writestr(entry, PLAIN[int(g.integers(0, len(PLAIN)))](g, int(g.integers(1, 2 + 2 * size // files))), compresslevel=int(g.integers(1, 10)))
+    out = bytes(held) if after else seek.getvalue()
+    if g.random() < 0.2:
+        out = out[:int(g.integers(len(out) // 2, len(out)))]
+    if g.random() < 0.2:
+        damaged = bytearray(out)
+        for at in g.integers(0, len(out), int(g.integers(1, 9))):
+            damaged[at] ^= int(g.integers(1, 256))
+        out = bytes(damaged)
+    return out + (out[:int(g.integers(0, len(out)))] if g.random() < 0.1 else b"")
+
+
+def pictures(g, size: int) -> bytes:
+    """Pictures as PNG and others pack them: rows as differences from their neighbors, deflated, and often cut into pieces with a few bytes between them."""
+    out = b""
+    for _ in range(int(g.integers(1, 4))):
+        deep, wide = int(g.choice([1, 2, 3, 3, 4, 4, 6, 8])), int(g.integers(5, 700))
+        rows = max(int(size * 2 ** g.uniform(-1, 3)) // (wide * deep), int(g.integers(1, 40)))
+        y, x, c = np.mgrid[0:rows, 0:wide, 0:deep]
+        px = 128 + g.uniform(0, 90) * np.sin(y / g.uniform(5, 200) + c) + g.uniform(0, 90) * np.cos(x / g.uniform(5, 200) - c)
+        if g.random() < 0.6:
+            px += g.normal(0, g.uniform(0.2, 9), px.shape)
+        for _ in range(int(g.integers(0, 20))):
+            px[int(g.integers(0, rows)):, int(g.integers(0, wide)):][:int(g.integers(1, 90)), :int(g.integers(1, 90))] = g.integers(0, 256, deep)
+        v = np.clip(px, 0, 255).astype(np.uint8).reshape(rows, wide * deep).astype(int)
+        left, above, corner = np.zeros_like(v), np.zeros_like(v), np.zeros_like(v)
+        left[:, deep:], above[1:], corner[1:, deep:] = v[:, :-deep], v[:-1], v[:-1, :-deep]
+        a, b, d = abs(above - corner), abs(left - corner), abs(left + above - 2 * corner)
+        near = np.where((a <= b) & (a <= d), left, np.where(b <= d, above, corner))
+        ways = g.choice(int(g.integers(1, 6)), rows) if g.random() < 0.8 else g.choice(int(g.integers(1, 256)), rows)     # sometimes none that there is
+        plain = b"".join(bytes([w]) + ((v[i] - (0, left[i], above[i], (left[i] + above[i]) // 2, near[i])[w % 5]) & 255).astype(np.uint8).tobytes() for i, w in enumerate(ways.tolist()))
+        plain += g.bytes(int(g.integers(0, 50))) if g.random() < 0.2 else b""
+        packer = zlib.compressobj(int(g.integers(1, 10)), zlib.DEFLATED, int(g.choice([-15, 15, 15, 15])), int(g.integers(7, 10)), int(g.choice([0, 0, 1, 1, 1, 2, 3])))
+        stream = packer.compress(plain) + packer.flush()
+        if g.random() < 0.7:
+            mark, sizes = g.bytes(4), [int(g.integers(1, 20000)) for _ in range(int(g.choice([1, 1, 2, 5])))]
+            between, at, k = int(g.choice([8, 8, 8, 4, 0, 12, 2, 6, 16, 5])), 0, 0
+            while at < len(stream):
+                out += mark + stream[at:at + sizes[k % len(sizes)]] + g.bytes(between)
+                at, k = at + sizes[k % len(sizes)], k + 1
+        else:
+            out += stream
+        if g.random() < 0.15:
+            out = out[:-int(g.integers(1, len(out)))]        # cut off
+        elif g.random() < 0.1:
+            at = int(g.integers(0, len(out)))
+            out = out[:at] + g.bytes(3) + out[at + 3:]       # damaged
+        out += g.bytes(int(g.integers(0, 30)))
     return out
 
 
@@ -301,7 +366,184 @@ def rounded(g, size: int) -> bytes:
         return around[0] + np.nan_to_num(y).astype(form).tobytes()[: n * int(form[2]) - int(g.integers(0, 3))] + around[1]
 
 
-KINDS = [rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide]
+# Where a word holds a distance: a size that says which kind it is, high byte first, the units, and the bits, from the low end. No processor has the first.
+WORDS = [(4, 0, 2, 3, 24), (4, 0, 2, 0, 24), (4, 1, 2, 0, 24), (4, 0, 2, 0, 26), (4, 0, 2, 2, 24), (4, 1, 2, 2, 24), (4, 1, 2, 0, 16), (4, 0, 2, 5, 19),
+         (4, 0, 2, 0, 16), (2, 0, 1, 0, 0), (2, 0, 1, 12, 20), (6, 1, 1, 0, 32), (8, 0, 0, 0, 0), (8, 0, 0, 0, 0),
+         (12, 0, 12, 0, 0)]
+
+
+def calls(g, size: int) -> bytes:
+    """Something like a program: words that repeat, and calls that say how far away one of a few places is, in some of the bits of a word. Some
+    calls lie across each other or are cut off, as they do in data that isn't a program, and then changing one can change what the next looks like."""
+    size = max(size, 64)
+    pool = g.integers(0, 256, (int(2 ** g.uniform(3, 10)), 4), dtype=np.uint8)
+    b = bytearray(pool[(g.pareto(0.8, size // 4 + 2) * 4).astype(np.int64) % len(pool)].tobytes()[:size])
+    for _ in range(int(g.choice([1, 1, 2, 3]))):
+        width, high, unit, low, bits = WORDS[int(g.integers(0, len(WORDS)))]
+        places = np.sort(g.integers(0, size, int(2 ** g.uniform(2, 9))))
+        mark, step = int(g.integers(0, 2 ** 32)), int(g.choice([4, 4, 2, 2, 1]))
+        start = 0x17 | (1 + mark % 31) << 7
+        at = 0
+        while (at := at + step * int(1 + g.exponential(2 ** g.uniform(1, 6)))) + 12 <= size:
+            far = int(places[int(g.pareto(1) * 3) % len(places)]) - at >> unit
+            if width == 2 and not low:                       # two words of 2 bytes, 11 bits in each
+                word = (0xF000 | far >> 11 & 0x7FF) | (0xF800 | far & 0x7FF) << 16
+            elif width == 2:                                 # its bits are in another order
+                word = 0xEF | (far >> 19 & 1) << 31 | (far & 0x3FF) << 21 | (far >> 10 & 1) << 20 | (far >> 11 & 0xFF) << 12
+            elif width == 6:
+                b[at:at + 2] = b"\xc0\xe5"
+                word, at = far & 0xFFFFFFFF, at + 2
+            elif width == 8:                                 # 20 bits in one word and 12 in the next, which may be the first of another such pair
+                if g.random() < 0.3:
+                    b[at:at + 4] = (start | int(g.integers(0, 2 ** 20)) << 12).to_bytes(4, "little")
+                    at, far = at + 4, far - 4
+                top = far + 0x800 & 0xFFFFF000
+                word = start | top
+                b[at + 4:at + 8] = (start | mark % 31 + 1 << 15 | (far - top & 0xFFF) << 20).to_bytes(4, "little")
+            elif width == 12:                                # a page of 4 KB, and then a call
+                page = (at + (far << unit) + 0x40000 >> 12) - (at >> 12)
+                word = 0x90000000 | (page & 3) << 29 | (page >> 2 & 0x7FFFF) << 5 | mark & 3
+                b[at + 4:at + 8] = (0x94000000 | (int(places[int(g.pareto(1) * 3) % len(places)]) - at - 4 >> 2 & 0x3FFFFFF)).to_bytes(4, "little")
+            else:
+                field = (1 << bits) - 1 << low
+                word = mark & ~field & 0xFFFFFFFF | far << low & field
+            b[at:at + 4] = word.to_bytes(4, "big" if high else "little")
+            if g.random() < 0.02:
+                b[at + 2:at + 6] = b[at:at + 4]              # one across the other
+    return bytes(b[:size])
+
+
+def linked(g, size: int) -> bytes:
+    """Lists of parts that lie one after the other: records that say how long they are, how far back their head is, and where a part starts and
+    how long it is; a table that lists the same sorted; and rows with a begin and an end. In between is something like a program."""
+    order, unit = str(g.choice(["little", "little", "big"])), int(g.choice([1, 2, 4, 16, 16, 32]))
+    n = max(8, size // int(g.integers(30, 120)))
+    lengths = (g.pareto(1.2, n) * 40 + 1).astype(np.int64) % 60000 // int(g.choice([1, 2, 4])) + 1
+    starts, at = [], int(g.integers(0, 5000))
+    for length in lengths:
+        starts.append(at)
+        at = (at + int(length) + unit - 1) // unit * unit + (int(g.integers(0, 3000)) if g.random() < 0.05 else 0)
+    parts = list(zip(starts, map(int, lengths)))
+    if g.random() < 0.3:
+        parts = [parts[int(k)] for k in g.permutation(n)]
+    word = lambda v: (int(v) & 0xFFFFFFFF).to_bytes(4, order)
+    out, listed = bytearray(calls(g, int(g.integers(64, 6000)))), []
+    out += bytes(-len(out) % 4)
+    front = bool(g.integers(0, 2))
+    if front:                                                # the table comes first, and is filled in later
+        table = len(out)
+        out += bytes(8 * n)
+    relative, head = bool(g.integers(0, 4)), len(out)
+    known = [g.bytes(4 * int(g.integers(0, 9))) for _ in range(int(g.integers(1, 40)))]
+    for start, length in parts:
+        if g.random() < 0.01:                                # a new head
+            head = len(out)
+            out += word(16) + word(0) + g.bytes(12)
+        place = len(out)
+        rest = known[int(g.pareto(1) * 4) % len(known)]
+        listed.append((start, place))
+        out += word(12 + len(rest)) + word(place + 4 - head) + word(start - (place + 8) if relative else start) + word(length) + rest
+    out += word(0)
+    rows = b"".join(word(a) + word(b) for a, b in sorted(listed))
+    if front:
+        out[table:table + 8 * n] = rows
+    else:
+        out += rows
+    for start, length in sorted(parts):
+        out += word(start) + word(start + length if n & 1 else length) + (word(start // 7 * 4) if n & 2 else b"")
+    if g.random() < 0.3:
+        at = int(g.integers(0, len(out)))
+        out[at:at + int(g.integers(0, 9))] = g.bytes(int(g.integers(0, 9)))
+    return bytes(out[:size * 4])
+
+
+def printed(g, size: int) -> bytes:
+    """Numbers as a program prints them that shows more digits than they have: of 32 or 64 bits, in one form or several, some of them a step or a few
+    beside a short number, some with other digits altogether."""
+    n = size // 20 + 8
+    single = bool(g.integers(0, 2))
+    digits, scale = int(g.integers(1, 8)), 10.0 ** g.integers(-3, 9)
+    x = np.round(np.cumsum(g.normal(0, 1, n)) * scale / 100, digits) if g.integers(0, 2) else np.round(g.normal(0, scale, n), digits)
+    if g.random() < 0.3:
+        x[g.integers(0, n, n // 9 + 1)] = g.choice([0.0, -0.0, 1e22, 1e-7, 5e-324, 1.7976931348623157e308, 9007199254740993.0, np.inf, np.nan], n // 9 + 1)
+    x = x.astype(np.float32) if single else x
+    if not single and g.random() < 0.6:                      # as sums leave them
+        steps = np.where(g.random(n) < g.choice([0.02, 0.3]), g.integers(-6, 7, n), 0)
+        x = np.array([np.nextafter(v, np.inf * s) if abs(s) == 1 else v + s * np.spacing(v) if s and np.isfinite(v) else v for v, s in zip(x, steps)])
+    odd = g.random(n) < g.choice([0, 0.01, 0.4])
+    x = np.where(odd, g.normal(0, scale, n), x)
+    forms = [lambda v: repr(float(v)), lambda v: "%.17g" % v, lambda v: "%.*g" % (int(g.integers(8, 18)), v), lambda v: "%.8f" % v, lambda v: "%.15f" % v,
+             lambda v: "%.*f" % (int(g.integers(1, 23)), v), lambda v: "%.9e" % v, lambda v: "%.9g" % v]
+    form = forms[int(g.integers(0, len(forms)))]
+    spare = forms[int(g.integers(0, len(forms)))] if g.random() < 0.3 else form
+    between = [", ", ",", "\n", " ", "],[", ";\t", "\u0001", "-"][int(g.integers(0, 8))]
+    out = between.join((spare if g.random() < 0.1 else form)(v) for v in x).encode()
+    if g.random() < 0.3:                                     # every byte occurs, so none is left to mark with
+        out = bytes(range(256)) + out
+    return out
+
+
+def spelled(g, size: int) -> bytes:
+    """A text with bytes spelled out in it: in base64 or hexadecimal digits, in a row, in lines or as a list; and with what only looks like that."""
+    phrase = lambda: words(g, int(g.integers(5, 200)))
+    def bytes_of(n: int) -> bytes:
+        return [lambda: g.bytes(n), lambda: zlib.compress(words(g, 4 * n))[:n], lambda: words(g, n), lambda: bytes(n), lambda: bytes(g.integers(0, 5, n, dtype=np.uint8)),
+                lambda: base64.b64encode(words(g, n))[:n], lambda: g.integers(0, 3000, n // 4 + 1).astype("<i4").tobytes()[:n]][int(g.integers(0, 7))]()
+    width = int(g.choice([64, 76, 60, 0, 32, 20, 129, 48])) * int(g.choice([1, 1, 2]))
+    line = [b"\n", b"\r\n", b"\\n", b"\n    ", b'" +\n  "', b"\\\n", b"\n" + b" " * 47, b"\n" + b" " * 48][int(g.integers(0, 8))]
+    between = [b", ", b",", b", 0x", b"\\x", b" ", b":", b"h, 0", b"-"][int(g.integers(0, 8))]
+    kind, small, out = int(g.integers(0, 5)), int(2 ** g.uniform(3, 9)), []
+    while size > 0:
+        n = int(small * 2 ** g.uniform(-1, 4)) + 1
+        if kind == 0 or (kind == 4 and g.integers(0, 2)):
+            t = base64.b64encode(bytes_of(n))
+            t = t.rstrip(b"=") if g.random() < 0.3 else t
+            t = t[:len(t) - int(g.integers(0, 4))] if g.random() < 0.2 else t
+        elif kind == 1:
+            t = bytes_of(n).hex().encode()
+            t = t.upper() if small & 1 else t
+        elif kind == 2:                                      # a list, whose lines have as many as fit
+            h = bytes_of(n).hex()
+            t = between.join(h[i:i + 2].encode() for i in range(0, len(h), 2))
+        elif kind == 3:                                      # and what isn't bytes: proteins, names, digits
+            a = [b"ACDEFGHIKLMNPQRSTVWY", b"ZN9QtPrivate25MetaTypeInterfaceWrapperI10QByteArrayE", b"0123456789", b"ab"][int(g.integers(0, 4))]
+            t = (a * (n // len(a) + 1))[:n] if small & 2 else bytes(np.frombuffer(a, np.uint8)[g.integers(0, len(a), n)])
+        else:
+            t = phrase()
+        step = width if kind != 2 else max(1, width // (2 + len(between))) * (2 + len(between))
+        if step and g.random() < 0.9:
+            t = line.join(t[i:i + step] for i in range(0, len(t), step))
+        if g.random() < 0.05 and len(t) > 4:                 # one letter is wrong
+            at = int(g.integers(0, len(t)))
+            t = t[:at] + g.bytes(1) + t[at + 1:]
+        out.append([b'"', b"", b"<data>", b"0x"][int(g.integers(0, 4))] + t + [b'",\n', b"==\n", b"\n", b" ", b"/" * 3][int(g.integers(0, 5))] + (phrase() if g.random() < 0.6 else b""))
+        size -= len(out[-1])
+    return b"".join(out)
+
+
+def two_bytes(g, size: int) -> bytes:
+    """Text of two bytes a character, in other data: whole, or as strings that zeros, lengths and flags part, at even and at odd places."""
+    form = ["<u2", ">u2"][int(g.integers(0, 2))]
+    letters_from = int(g.choice([97, 97, 97, 0x430, 0x3B1, 0x5D0, 0x4E00, 0xAC00]))
+    def of_text(n: int) -> bytes:
+        c = np.frombuffer(words(g, n)[:n], np.uint8).astype(np.uint16)
+        c = np.where((c >= 97) & (c < 123), c - 97 + letters_from, c)
+        odd = g.random(len(c)) < g.choice([0, 0, 0.01, 0.2])
+        return np.where(odd, g.integers(0, 65536, len(c)), c).astype(form).tobytes()
+    kind, out = int(g.integers(0, 4)), []
+    if kind == 0:
+        return [b"\xff\xfe", b"", b"?", bytes(3)][int(g.integers(0, 4))] + of_text(size // 2)
+    pool = [g.bytes(int(g.integers(1, 40))) for _ in range(20)]
+    while size > 0:
+        t = of_text(int(2 ** g.uniform(1, 9)))
+        head = [b"", len(t).to_bytes(2, "little") + b"\1\0", bytes([len(t) & 255]), b""][kind]
+        tail = [b"", bytes(2 + 2 * int(g.integers(0, 3))), bytes(int(g.integers(0, 2))), bytes(2 * int(g.integers(0, 20)))][kind]
+        out.append(head + t + tail + (pool[int(g.integers(0, 20))] if g.random() < 0.2 else b""))
+        size -= len(out[-1])
+    return b"".join(out)
+
+
+KINDS = [rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives]
 
 
 def make(seed: int, number: int, kind: str = "") -> bytes:

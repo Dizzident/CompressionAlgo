@@ -63,21 +63,23 @@
 enum { LN_L = 8, LN_D = 4, LN_AHEAD = 4, LN_WR = 6, LN_TOLD = 7, LN_FIELD = 2 };   // LN_TOLD: the context that gives way to a number foretold; LN_FIELD: to a field
 
 // The contexts: 8 whose last bytes are kept, then 4 with counters. Each has some of the last 8 bytes, and one of the features in ln_features.
-// There are five lists of them. The first is for text, and a search on 59 streams found it by changing one context at a time. Another search, on
-// the streams of 58 binary files, found the next three together, each file taking the list that made it smallest: one came to suit code whose
-// instructions have 2 or 4 bytes, one tables of records, and one other code. The last is for rows.
+// There are five lists of them. The first is for text, and a search on 59 streams found it by changing one context at a time. The others are for
+// what isn't text: one came to suit code whose instructions have 2 or 4 bytes, one tables of records, one other code, and one rows. Another search
+// changed all four together, on 199 streams of programs for several processors, of tables and of made-up cases, each stream taking the list that made
+// it smallest. On 198 others the result did as well. What it added is the shape of records: which of the last bytes were 0, which were the same as
+// 4 before, and what kinds of bytes they were.
 enum { LN_TEXT, LN_EVEN, LN_TABLES, LN_CODE, LN_ROWS, LN_LISTS };
 static const uint32_t LN_A[LN_LISTS][16] __attribute__((aligned(64))) = {
     {0xffff00, 0, 0xff, 0xf0ff, 0xff, 0xff, 0xffff, ~0u, 0, 0, 0xffffff, 0xff0000},
-    {0xffc0, 0xfc, 0xff00ff, 0xffc0, 0xff0000ff, 0xff00ff00, 0xffff00, 0xff, 0xffff0000, 0, 0xf0ff, 0xff00},
-    {0xf0, ~0u, 0xf0, 0xffff, 0, 0, 0xff, 0xffffff, 0, 0xff00, 0xf000, 0xffff0000},
-    {0xf8, 0xffff00, 0xff0000ff, 0xffff, 0xffc0, 0xc0ff00, 0xff, 0xff00, 0xffff0000, 0xff0000, 0xf8ff, 0xffc0},
-    {0xff00, 0xf0f0, 0, 0xffffff, 0xc0ff00, 0xff00, 0xff, 0xff0000ff, 0xffff0000, 0xf000, 0xffff, 0}};
+    {0xffc0, 0xff, 0xff00ff, 0xffc0, 0xff0000ff, 0xff00ff00, 0xffffff, 0xff, 0xffff0000, 0, 0xf0ff, 0xff00},
+    {0xf0f0f0f0, 0xff, 0xffff0000, 0xf0, 0, 0, 0, 0xffffff, 0, 0xff00, 0, 0xf0f0f0f0},
+    {0, 0xffff00, 0xff0000ff, 0, 0xffc0, 0, 0xff, 0xff00, 0xfc, 0xff0000, 0xffff, 0},
+    {0, 0xff, 0, 0xffffff, 0, 0, 0xff, ~0u, 0xffe00000, 0, 0xffff, 0xc0ff00}};
 static const uint32_t LN_B[LN_LISTS][16] __attribute__((aligned(64))) = {
-    {0, 0, 0, 0, 0, 0, 0, ~0u}, {0, 0xffff00, 0, 0, 0xf0ff, 0xfff0}, {0, 0, 0xffff}, {0, 0, 0xf0ff, 0, 0xfff8ff00}, {0, 0, 0, 0, 0xfff8ff00, 0xffff0000, 0, 0xffffff}};
-static const uint8_t LN_AUTO[LN_LISTS] = {2, 0, 1, 1, 1};    // which of the automata in auto.h selects a row of counters
+    {0, 0, 0, 0, 0, 0, 0, ~0u}, {0, 0xfff8ff00, 0, 0, 0xf0ff, 0xfff0}, {[3] = 0xffff, [11] = 0xf0f0f0f0}, {[2] = 0xf0ff, [8] = 0xffff00}, {[7] = 0xffff, [11] = 0xfff8ff00}};
+static const uint8_t LN_AUTO[LN_LISTS] = {2, 0, 0, 1, 1};    // which of the automata in auto.h selects a row of counters
 
-// The length of the records, for each 4 KB: the distance at which most bytes come again, or the last block's, unless another is clearly better.
+// The length of the records, for each 4 KB: the distance at which most bytes come again, or the last block's, unless another is clearly better. Only LN_TABLES asks for it.
 enum { LN_STEP = 12, LN_STEPS = 256, LN_STAY = 40 };
 static int ln_alike(const uint8_t *b, int64_t s, int64_t e, int L) {   // how many of the bytes from s to e are the same as L before
     int q = 0;
@@ -105,6 +107,7 @@ static struct {                                              // for each half by
     uint16_t way[16], yes[16], bits[16];                     // a mask of its nodes; of those where the next bit is 1; and of its bits, 4 times
 } LN_WAY __attribute__((aligned(64)));
 static uint16_t LN_RATE[16] __attribute__((aligned(32))); // how far a counter moves, by how often it was asked
+static uint8_t LN_FORM[256];                                 // the kind of a byte where the data isn't text: 0 has its own, and so have 255, small numbers, and those with the highest bit
 static uint8_t LN_KIND[256];                                 // the kind of a byte, 1 to 15; whether it is a letter or a digit; whether a field ends there
 static pthread_once_t ln_once = PTHREAD_ONCE_INIT;
 static void ln_tables(void) {
@@ -119,6 +122,7 @@ static void ln_tables(void) {
     for (int b = 0; b < 256; b++) {
         const int low = b >= 'a' && b <= 'z', high = b >= 'A' && b <= 'Z', digit = b >= '0' && b <= '9';
         const uint32_t k = b == '\n' ? 1 : b == ' ' || b == '\t' ? 2 : digit ? 3 : low ? 4 : high ? 5 : b > 127 ? 6 : b < 32 ? 7 : 8 + ((uint32_t)b * 0x9E3779B1u >> 29);
+        LN_FORM[b] = (uint8_t)(b == 0 ? 0 : b < 8 ? 1 : b < 32 ? 2 : b < 127 ? k < 8 ? k : 8 + (k & 3) : b == 255 ? 12 : b < 0xc0 ? 13 : 14);
         LN_KIND[b] = (uint8_t)(k | (low || high || b > 127 ? LN_LETTER : 0) | (digit ? LN_DIGIT : 0) | (low || high || b > 127 || digit || b == '_' || b == '.' || b == '-' ? 0 : LN_CUT));
     }
 }
@@ -128,6 +132,7 @@ LN_IN uint32_t ln_2(uint32_t a, uint32_t b) { return (a ^ a >> 15) * 0x9E3779B1u
 typedef struct {
     int64_t bol, pbol;                                       // where this line began, and the one before
     uint32_t c4, c8, let, l1, num, cls, shape, fhash, cur, field, fields[2];   // the last 8 bytes; the word so far and the one before; the number's shape; the kinds; the row's shape, as kinds without repeats; the field so far
+    uint32_t form, zeros, twice;                             // the forms of the last eight bytes; which of the last 32 were 0; and of the last 16, which were 0, and which the same as 4 before
     uint32_t signs, fh[2][256];                              // the last four bytes that were neither letters nor digits; and all of each field, in this line and the one before
     uint16_t ind2[65536];                                    // the last two bytes that came after these two
     int64_t fat[2][256];                                     // where the fields of this line began, and those of the one before
@@ -137,7 +142,7 @@ typedef struct {
     Relate rel;
     uint16_t *steps;                                         // the length of the records in each block; here; and how far into one this is
     uint32_t step, into, as;                                 // as: the first automaton's state
-    uint32_t beat, sure;                                     // the length of a row, found anew at every byte; and how sure that is
+    uint32_t beat;                                           // the length of a row, found anew at every byte
     uint8_t alike[64] __attribute__((aligned(64)));          // how often, of late, a byte was the same as the one 64 before, 63, .. 1
 } LnPast;
 // Byte i was b. The row is as long as the distance at which most bytes come again, the near ones first, or as before unless another is clearly
@@ -166,18 +171,19 @@ LN_IN void ln_beat(LnPast *y, int64_t i, int b) {
     const int here = y->alike[64 - was] - (int)(was - 1) / 2;
     // a jump, so that what follows from the length can begin before this is known: mostly it stays
     if (__builtin_expect(top > (here > 0 ? here : 0) + LN_BEAT, 0)) { __asm__ volatile(""); y->beat = at; }
-    y->sure = y->alike[64 - y->beat];
 }
 LN_IN void ln_seen(LnPast *y, int64_t i, int b, const int list) {   // byte i was b
     const uint32_t k = LN_KIND[b], o2 = y->c4 & 0xffff;
     if (list == LN_TEXT) y->ind2[o2] = (uint16_t)(y->ind2[o2] << 8 | b);
-    y->c8 = y->c8 << 8 | y->c4 >> 24; y->c4 = y->c4 << 8 | (uint32_t)b;
+    const uint32_t four = y->c4 >> 24;
+    y->c8 = y->c8 << 8 | four; y->c4 = y->c4 << 8 | (uint32_t)b;
     if (list != LN_TEXT) {
         ln_beat(y, i, b);
+        if (list != LN_CODE) y->twice = y->twice << 2 | (uint32_t)(four == (uint32_t)b) << 1 | (b == 0);
+        if (list != LN_TABLES) y->form = y->form << 4 | LN_FORM[b];
         if (list == LN_EVEN) return;
-        if (list != LN_TABLES) y->let = k & LN_LETTER ? ln_2(y->let, (uint32_t)b | 32) : 0;
-        if (list != LN_CODE) y->cls = y->cls << 4 | (k & 15); else y->as = MX_NEXT[0][y->as][b];
-        if (list == LN_ROWS) return;
+        if (list == LN_CODE) y->as = MX_NEXT[0][y->as][b]; else y->zeros = y->zeros << 1 | (b == 0);
+        if (list != LN_TABLES) { y->let = k & LN_LETTER ? ln_2(y->let, (uint32_t)b | 32) : 0; return; }
         y->into = y->into + 1 == y->step ? 0 : y->into + 1;
         if (!((i + 1) & ((1 << LN_STEP) - 1))) { y->step = y->steps[(i + 1) >> LN_STEP]; y->into = (uint32_t)((i + 1) % y->step); }
         return;
@@ -302,7 +308,7 @@ static Ln *ln_fork(const Ln *a, int64_t from, int64_t n) {
 LN_IN void ln_features(const LnPast *y, const uint8_t *buf, int64_t i, LnSoon *s, const int list) {
     s->c4 = y->c4; s->c8 = y->c8;
     if (list != LN_TEXT) {
-        const int steps = list == LN_TABLES || list == LN_CODE;
+        const int steps = list == LN_TABLES;
         const uint32_t part = (uint32_t)i & 3, odd = ((uint32_t)i & 1) + 5, let = y->let + 3, L = y->step, place = (y->into | L << 12) + 0x600000;
         const int64_t up = i - L, up2 = up - L;              // the same place in the record before, and in the one before that
         const uint32_t a = steps && up >= 0 ? buf[up] : 0, a2 = steps && up2 >= 0 ? buf[up2] : 0;
@@ -311,7 +317,7 @@ LN_IN void ln_features(const LnPast *y, const uint8_t *buf, int64_t i, LnSoon *s
         const uint32_t T = y->beat, l = y->c4 & 255, l2 = y->c4 >> 8 & 255;
         const int64_t r1 = i - T, r2 = r1 - T;
         const uint32_t e = r1 >= 0 ? buf[r1] : 0, el = r1 > 0 ? buf[r1 - 1] : 0, em = r1 > 1 ? buf[r1 - 2] : 0, e2 = list != LN_EVEN && list != LN_CODE && r2 >= 0 ? buf[r2] : 0;
-        const uint32_t both = ((l - el) & 255) | ((l2 - em) & 255) << 8 | T << 16 | 0x6000000, down = ((l - el) & 255) | ((e - e2) & 255) << 8 | T << 16 | 0x5000000, sure = T | y->sure >> 5 << 8 | 0xc00000;
+        const uint32_t both = ((l - el) & 255) | ((l2 - em) & 255) << 8 | T << 16 | 0x6000000, down = ((l - el) & 255) | ((e - e2) & 255) << 8 | T << 16 | 0x5000000;
         const uint32_t on = (uint32_t)((int)(e << 8 | el) + (int8_t)(l - el)) >> 8 & 255;   // of a number of more than a byte, lowest first, that has moved a little from the one above
         #define PUT(...) do { const uint32_t f_[16] __attribute__((aligned(64))) = {__VA_ARGS__}; LN_PUT(s->f, f_); } while (0)
 #ifdef MX_SIMD
@@ -325,16 +331,16 @@ LN_IN void ln_features(const LnPast *y, const uint8_t *buf, int64_t i, LnSoon *s
 #else
         #define LN_REL(to, b) for (int k_ = 0; k_ < 8; k_++) (to)[k_] = b[k_] * 0x101u
 #endif
-        if (list == LN_EVEN) { PUT(odd, 0, odd, both, 0, 0, 0, odd, 0, word, odd, odd); REL(0, 0, 0, on, 0, 0, 0, 0); }
-        else if (list == LN_TABLES) { PUT(two, sure, odd, 0, down, place, sure, 0, place, 0, a + 0x500000, 0); REL(0, e, 0, 0, on, a, a, 0); }
-        else if (list == LN_CODE) { PUT(two, let, 0, 0, 0, 0, 0, both, 0, y->as + 0x100, 0, 0); REL(0, 0, 0, 0, 0, 0, 0, on); }
-        else { PUT(both, let, down, 0, sure, 0, 0, let, 0, y->cls & 0xffffff, 0, e | T << 8 | 0x900000); REL(on, 0, on, 0, on, 0, 0, l); }
+        if (list == LN_EVEN) { PUT(odd, (y->twice & 0xffff) + 0xb00000, odd, both, 0, 0, 0, odd, 0, word, odd, odd); REL(0, 0, 0, on, 0, 0, 0, 0); }
+        else if (list == LN_TABLES) { PUT(0, place, 0, odd, down, place, y->zeros, 0, e | T << 8 | 0x900000, 0, two, 0); REL(a, 0, 0, 0, on, a, 0, 0); }
+        else if (list == LN_CODE) { PUT(down, 0, 0, y->form, 0, y->as + 0x100, let, both, 0, y->as + 0x100, 0, (y->form & 0xffff) + 0xdd0000); REL(on, 0, 0, 0, 0, 0, 0, on); }
+        else { PUT((y->twice & 255) | T << 8 | 0x3450000, let, down, 0, (y->form & 0xffffff) + 0xaa000000, y->twice, y->zeros + 0xcc, 0, y->twice & 255, y->form & 0xffff, 0, 0); REL(on, 0, on, 0, on, 0, 0, 0); }
         #undef REL
         #undef LN_REL
         #undef PUT
         #undef LN_PUT
-        s->by1 = list == LN_EVEN ? part : list == LN_TABLES ? y->into & 255 : list == LN_CODE ? y->as : y->cls & 255;
-        s->by2 = list == LN_TABLES ? y->cls & 255 : y->c4 >> 8 & 255;
+        s->by1 = list == LN_EVEN ? part : list == LN_TABLES ? y->twice & 255 : list == LN_CODE ? y->as : y->form & 255;
+        s->by2 = list == LN_EVEN ? y->form >> 4 & 255 : list == LN_TABLES ? y->into & 255 : list == LN_ROWS ? y->zeros & 255 : y->c4 >> 8 & 255;
         s->told = s->field = 0;
         return;
     }
@@ -867,7 +873,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
             rl_new(&m->y.rel, n, end, rl_way(w));            // starts with the first part, and goes on in the others
         }
     }
-    if ((list == LN_TABLES || list == LN_CODE) && !again) {
+    if (list == LN_TABLES && !again) {
         if (!from) m->y.steps = got(calloc((size_t)(n >> LN_STEP) + 2, sizeof(uint16_t)));
         uint16_t *const to = m->y.steps;
         if (!dec) ln_steps(buf, from, n, to);

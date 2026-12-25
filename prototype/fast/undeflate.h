@@ -371,6 +371,7 @@ typedef struct { uint16_t good, lazy, nice, chain; } DfLevel;
 static const DfLevel DF_LEVEL[10] = {   // of zlib; up to level 3 a match is taken as soon as it is found
     {0, 0, 0, 0}, {4, 4, 8, 4}, {4, 5, 16, 8}, {4, 6, 32, 32}, {4, 4, 16, 16}, {8, 16, 32, 32},
     {8, 16, 128, 128}, {8, 32, 128, 256}, {32, 128, 258, 1024}, {32, 258, 258, 4096}};
+enum { DF_PLAIN, DF_LONGER, DF_RUNS, DF_HOWS };   // all matches; none of 5 bytes or less, as for pictures (levels 4 to 9); only runs of one byte
 #define DF_WIN 32768
 #define DF_FAR (DF_WIN - 262)           // zlib's farthest match
 #define DF_MODES 14                     // 1 to 9: chains; 10 to 13: optimal, where matches over 32 to 258 end the search
@@ -394,6 +395,7 @@ typedef struct {
     const uint8_t *t; int64_t n;
     int64_t p, ins;            // the next token's place; where the next string is entered
     int mode;
+    int how;                   // the strategy that zlib was asked for, which holds for the streams started after it is set
     int32_t head[32768], prev[DF_WIN];
     int pl, pd;                // the match at p, if it is known already: its length and distance less 1; -1 if not
     // optimal parse
@@ -447,12 +449,16 @@ static int df_longest(DfPred *P, int64_t p, int best, int *dist) {
 static uint32_t df_chain_next(DfPred *P) {
     const DfLevel v = DF_LEVEL[P->mode];
     int64_t p = P->p;
+    if (P->how == DF_RUNS) {
+        const int l = p > 0 ? df_same(P->t + p, P->t + p - 1, P->n - p < 258 ? (int)(P->n - p) : 258) : 0;
+        return l >= 3 ? (uint32_t)l << 16 : P->t[p];
+    }
     int l = P->pl, d = P->pd;
     if (P->mode <= 3) {
         l = df_longest(P, p, 2, &d);
         return l >= 3 ? (uint32_t)l << 16 | (uint32_t)d : P->t[p];
     }
-    if (l < 0) { l = df_longest(P, p, 2, &d); if (l == 3 && d >= 4096) l = 2; }
+    if (l < 0) { l = df_longest(P, p, 2, &d); if ((l == 3 && d >= 4096) || (l <= 5 && P->how == DF_LONGER)) l = 2; }
     if (l < 3) { P->pl = -1; return P->t[p]; }
     int d2 = 0, l2 = l < v.lazy && p + 1 < P->n ? df_longest(P, p + 1, l, &d2) : l;
     if (l2 > l) { P->pl = l2; P->pd = d2; return P->t[p]; }   // the match after this byte is better
@@ -462,7 +468,7 @@ static uint32_t df_chain_next(DfPred *P) {
 static void df_chain_took(DfPred *P, uint32_t tok, int right) {
     int l = tok >> 16 ? (int)(tok >> 16) : 1;
     if (!right) P->pl = -1;
-    if (P->mode <= 3 && l > 1) {         // the strings inside a long match are not entered
+    if (P->how != DF_RUNS && P->mode <= 3 && l > 1) {         // the strings inside a long match are not entered
         df_enter(P, P->p + 1);
         if (l > DF_LEVEL[P->mode].lazy) P->ins = P->p + l;
     }
@@ -720,7 +726,7 @@ static int df_near(DfPred *P, int l) {
 // ---------------------------------------------------------------- coding what was not predicted
 typedef struct {
     uint16_t right[2][256], lit[2], near_[2], slot[2][32], ln[2][512];
-    uint16_t num[8][64], flag[32], len[2][17][32], cl[32];
+    uint16_t num[8][64], flag[34], op[4][8], len[2][17][32], cl[32];
     uint8_t was[320];          // the code lengths of the block before
 } DfPredictor;
 static void df_predictor(DfPredictor *m) {
@@ -782,36 +788,86 @@ static void df_remember(DfPredictor *m, const DfBlk *k) {
     memcpy(m->was, k->len, k->nl); memcpy(m->was + 288, k->len + k->nl, k->nd);
 }
 
+// How the code lengths len[at..n) go on in the shortest way, as zlib and most others write them: a length, or a run of what came before (16) or of zeros (17, 18).
+static uint16_t df_run_at(const uint8_t *len, int at, int n) {
+    int r = 1;
+    while (at + r < n && r < 138 && len[at + r] == len[at]) r++;
+    if (len[at] == 0) return r >= 11 ? (uint16_t)(18 | (r - 11) << 8) : r >= 3 ? (uint16_t)(17 | (r - 3) << 8) : 0;
+    return at > 0 && len[at - 1] == len[at] && r >= 3 ? (uint16_t)(16 | ((r < 6 ? r : 6) - 3) << 8) : len[at];
+}
+static inline int df_run_of(uint16_t op) { return (op & 255) < 16 ? 1 : (op >> 8) + ((op & 255) == 18 ? 11 : 3); }
+// The runs of a header that isn't written as zlib would: whether they go on from the first code's lengths into the second's, as libdeflate has it, and then each one that isn't
+// the longest. When coding, `op` holds them; when decoding, they are put there. Returns how many there are.
+static int df_code_runs(DfPredictor *m, Coder *c, const DfBlk *k, uint16_t *op, int no) {
+    const int n = k->nl + k->nd;
+    int over = 0, left = 0;
+    if (!c->dec) for (int i = 0, at = 0; i < no; at += df_run_of(op[i++])) if (at < k->nl && at + df_run_of(op[i]) > k->nl) over = 1;
+    over = df_flag(m, c, 14, over);
+    no = 0;
+    for (int at = 0; at < n; no++) {
+        const uint16_t e = df_run_at(k->len, at, over || at >= k->nl ? n : k->nl);
+        uint16_t o = c->dec ? e : op[no];
+        if (df_flag(m, c, 32 + left, o != e)) {
+            int kind = (o & 255) < 16 ? 0 : (o & 255) - 15, node = 1;
+            for (int b = 1; b >= 0; b--) node = node << 1 | code_p(c, kind >> b & 1, &m->op[(e & 255) < 16 ? 0 : (e & 255) - 15][node], 4);
+            kind = node - 4;
+            int more = o >> 8;
+            const int bits = kind == 0 ? 0 : kind == 1 ? 2 : kind == 2 ? 3 : 7;
+            int r = 0;
+            for (int b = bits - 1; b >= 0; b--) r = r << 1 | code(c, more >> b & 1, 2048);
+            o = kind ? (uint16_t)((15 + kind) | r << 8) : k->len[at];
+            left = 1;
+        } else left = 0;
+        const int r = df_run_of(o);
+        if (c->dec) {                         // it has to say what the lengths are
+            must(r <= n - at && ((o & 255) != 16 || at > 0));
+            for (int i = 0; i < r; i++) must(k->len[at + i] == ((o & 255) < 16 ? o : (o & 255) == 16 ? k->len[at - 1] : 0));
+            op[no] = o;
+        }
+        at += r;
+    }
+    return no;
+}
+
 // The header of a dynamic block. When coding, it is read from the input at the block's bit; when
-// decoding, it is written to w. Returns 0 if it is not written as expected (only when coding).
+// decoding, it is written to w. Returns 0 if it can't be read (only when coding).
 static int df_code_header(DfPredictor *m, Coder *c, const DfBlk *k, const uint8_t *in, int64_t n, DfBits *w) {
     uint16_t op[330];
     uint32_t cnt[19] = {0};
     uint8_t cl[19], got[19] = {0};
-    int no = df_runs(k->len, k->nl, op);
+    int no = df_runs(k->len, k->nl, op), h = 0;
     no += df_runs(k->len + k->nl, k->nd, op + no);
+    if (!c->dec) {
+        int64_t b = k->bit + 13;
+        uint64_t v = df_peek(in, n, b);
+        h = (int)(v & 15) + 4;
+        b += 4; v = df_peek(in, n, b);
+        for (int i = 0; i < h; i++) got[DF_ORDER[i]] = (uint8_t)(v >> (3 * i) & 7);
+        b += 3 * h;
+        uint16_t code[19], is[330];
+        df_codes(got, 19, code);
+        int ni = 0, same = 1;
+        for (int at = 0; at < k->nl + k->nd; ni++) {
+            const uint32_t bits = (uint32_t)df_peek(in, n, b);
+            int s = 0;
+            while (s < 19 && (!got[s] || (bits & ((1u << got[s]) - 1)) != code[s])) s++;
+            if (s == 19) return 0;
+            const int x = s == 16 ? 2 : s == 17 ? 3 : s == 18 ? 7 : 0;
+            is[ni] = (uint16_t)(s | (bits >> got[s] & ((1u << x) - 1)) << 8);
+            b += got[s] + x;
+            at += df_run_of(is[ni]);
+            same &= ni < no && is[ni] == op[ni];
+        }
+        if (b != k->body) return 0;
+        if (!df_flag(m, c, 13, same && ni == no)) df_code_runs(m, c, k, is, ni);
+        memcpy(op, is, sizeof op);
+        no = ni;
+    } else if (!df_flag(m, c, 13, 0)) no = df_code_runs(m, c, k, op, 0);
     for (int i = 0; i < no; i++) cnt[op[i] & 255]++;
     df_huffman(cnt, 19, 7, cl);
     int hc = 19;
     while (hc > 4 && !cl[DF_ORDER[hc - 1]]) hc--;
-    int64_t b = k->bit + 13;
     if (!c->dec) {
-        uint64_t v = df_peek(in, n, b);
-        int h = (int)(v & 15) + 4;
-        b += 4; v = df_peek(in, n, b);
-        for (int i = 0; i < h; i++) got[DF_ORDER[i]] = (uint8_t)(v >> (3 * i) & 7);
-        b += 3 * h;
-        // is the rest what the runs make with these lengths?
-        uint16_t code[19];
-        df_codes(got, 19, code);
-        int64_t at = b;
-        for (int i = 0; i < no; i++) {
-            int s = op[i] & 255, x = s == 16 ? 2 : s == 17 ? 3 : s == 18 ? 7 : 0;
-            uint32_t want = code[s] | (uint32_t)(op[i] >> 8) << got[s];
-            if (!got[s] || (df_peek(in, n, at) & ((1u << (got[s] + x)) - 1)) != want) return 0;
-            at += got[s] + x;
-        }
-        if (at != k->body) return 0;
         int as = h == hc && !memcmp(got, cl, 19);
         df_flag(m, c, 8, as);
         if (!as) {
@@ -891,7 +947,7 @@ static int df_code_stream(DfPredictor *m, Coder *c, DfPred *P, DfStream *s, cons
                 if (dec) {
                     if (i >= s->tcap) { s->tcap = s->tcap * 2 + 32768; s->tok = realloc(s->tok, s->tcap * sizeof *s->tok); }
                     s->tok[i] = t;
-                } else if (P->work > (P->p << 8) + (1 << 20)) return 0;   // too slow for what it is worth
+                } else if (P->work > ((opt ? end : P->p) << 8) + (1 << 20)) return 0;   // too slow for what it is worth; the best parse is of a whole block at once
             }
             if (P->p >= P->n) cut = df_flag(m, c, 6, cut);
             if (type == 2 && !opt) {     // the code lengths follow from the tokens
@@ -946,19 +1002,51 @@ static int df_trial(DfPred *P, DfStream *s, int mode, int most, int bound) {
     }
     return wrong;
 }
-// The habit that fits the stream best, starting from the last one, or -1 if none does.
+// zlib's levels 4 to 9 differ only in how long they look, so the start of a stream may fit all of them nearly as well. For a long one it pays to find the right one, as it
+// leaves nothing to note.
+static int df_level(DfPred *P, DfStream *s, int mode) {
+    if (mode < 4 || mode > 9 || P->how == DF_RUNS || s->nt < 8192) return mode;
+    const int most = s->nt < 32 * 3000 ? 3000 : s->nt > 32 * 20000 ? 20000 : (int)(s->nt / 32);
+    int best = df_trial(P, s, mode, most, most), found = mode;
+    for (int t = 9; t >= 4 && best > 0; t--) if (t != mode) {
+        const int w = df_trial(P, s, t, most, best);
+        if (w < best) { best = w; found = t; }
+    }
+    return found;
+}
+// The habit that fits the stream best, starting from the last one, or -1 if none does. Leaves the strategy in P->how.
 static int df_choose(DfPred *P, DfStream *s, int last) {
     static const uint8_t order[DF_MODES - 1] = {6, 10, 9, 1, 13, 5, 8, 7, 4, 3, 2, 11, 12};
-    int most = s->nt < 3000 ? (int)s->nt : 3000, best = most * 2 / 5, mode = -1;
-    for (int i = -1; i < DF_MODES - 1; i++) {
-        int t = i < 0 ? last : order[i];
-        if (i >= 0 && t == last) continue;
+    int most = s->nt < 3000 ? (int)s->nt : 3000, best = most * (s->nt < 30000 ? 2 : 3) / 5, mode = -1, how = P->how;   // the start is the hardest part of a long one
+    int matches = 0, brief = 0;
+    for (int i = 0; i < most; i++) { matches += s->tok[i] >> 16 != 0; brief += s->tok[i] >> 16 && s->tok[i] >> 16 <= 5; }
+    const int longer = brief * 16 < matches;             // hardly any of 5 bytes or less: then try zlib's setting for that first, else not at all
+    const int was = P->how == DF_LONGER && !longer ? DF_PLAIN : P->how;
+    if (longer && P->how != DF_LONGER) {
+        static const uint8_t levels[6] = {6, 9, 4, 8, 7, 5};
+        P->how = DF_LONGER;
+        for (int i = 0; i < 6; i++) {
+            const int w = df_trial(P, s, levels[i], most, best);
+            if (w < best || (w == best && mode < 0)) { best = w; mode = levels[i]; how = DF_LONGER; }
+            if (mode >= 0 && best * 100 <= most) { P->how = how; return df_level(P, s, mode); }
+        }
+    }
+    for (int i = -1; i < 2 * DF_MODES; i++) {
+        int t, h = DF_PLAIN;
+        if (i < 0) { t = last; h = was; }
+        else if (i < DF_MODES - 1) t = order[i];
+        else if (i < 2 * DF_MODES - 2) { t = order[i - DF_MODES + 1]; h = DF_LONGER; if (t < 4 || t > 9 || !longer || was != DF_LONGER) continue; }
+        else if (i == 2 * DF_MODES - 2) { t = 1; h = DF_RUNS; }
+        else break;
+        if (i >= 0 && t == last && h == was) continue;
         if (t > 10 && mode < 10) continue;   // a variant of a habit that does not fit
+        P->how = h;
         int w = df_trial(P, s, t, most, best);
-        if (w < best || (w == best && mode < 0)) { best = w; mode = t; }
+        if (w < best || (w == best && mode < 0)) { best = w; mode = t; how = h; }
         if (mode >= 0 && best * 100 <= most) break;
     }
-    return mode;
+    P->how = how;
+    return df_level(P, s, mode);
 }
 
 // Whether a stream may start at byte i, for i + 20 < n: a proper header of a dynamic block, or, if
