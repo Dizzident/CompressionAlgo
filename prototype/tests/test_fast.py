@@ -1015,6 +1015,91 @@ int main(int argc, char **argv) {
             assert r.returncode == 0, (name, junk, "not restored with these bytes at the end of rows: " + r.stdout, r.stderr[-300:])
 
 
+def test_every_list_in_both_directions(tmp_path):
+    """The byte predictor has five lists of contexts, and each can code from the end to the start. The search takes most of them seldom, so here
+    all of them code data of many lengths, alone and in parts. The race that chooses keeps what it made of short data, which has to come back too."""
+    (tmp_path / "try.c").write_text("""
+#define main engine
+#include "fast.c"
+#undef main
+static int wrong(const uint8_t *in, int64_t n, int list, uint8_t *back) {
+    Buf b = {0};
+    put_u64(&b, READ_LAST + list);
+    mix_encode(in, n, list, &b);
+    jmp_buf fault;
+    volatile int bad = 1;
+    memset(back, 0, n);
+    if (!setjmp(fault)) { g_fault = &fault; Rd r = {b.p, b.n, 0}; bwt_decode(&r, back, n); bad = memcmp(in, back, n) != 0; }
+    g_fault = NULL;
+    if (bad) printf("%lld bytes, list %d, %d threads; ", (long long)n, list, g_threads);
+    free(b.p);
+    return bad;
+}
+int main(int argc, char **argv) {
+    bwtcm_tables(); reccm_tables(); grid_tables(); df_init();
+    int64_t all;
+    uint8_t *const in = slurp(argv[1], &all), *const back = malloc(all + 32);
+    static const int64_t size[] = {1, 2, 3, 4, 7, 255, 256, 257, 1000, 4096, 5000, 16383, 16384, 16385, 70001};
+    int bad = 0;
+    for (g_threads = 1; g_threads <= 4; g_threads += 3) {
+        for (int k = 0; k < 15; k++) for (int64_t at = 0; at + size[k] <= all; at += all / 2 + 1) {
+            bad += wrong(in + at, size[k], mix_list(in + at, size[k]), back);          // the first call takes what the race kept
+            for (int list = 0; list < 2 * LN_LISTS; list++) bad += wrong(in + at, size[k], list, back);
+        }
+        for (int list = 1; list < 2 * LN_LISTS; list += 4) bad += wrong(in, all, list, back);
+    }
+    g_threads = 1;
+    const int one = mix_list(in, all);
+    g_threads = 4;
+    if (mix_list(in, all) != one) { printf("the choice depends on the threads; "); bad++; }
+    if (argc > 2 && one < LN_LISTS) { printf("not backward but %d; ", one); bad++; }
+    return bad > 0;
+}
+""")
+    exe = build(tmp_path / "try", "-march=native", f"-I{FAST}", source=tmp_path / "try.c")
+    rng = random.Random(8)
+    known = [rng.randbytes(3) for _ in range(3000)]             # what follows from the last byte of each number can be known only backward
+    ahead = b"".join(rng.randbytes(1) + known[k] + bytes([k % 251, k // 251]) for k in (rng.randrange(3000) for _ in range(400_000)))
+    for name, data, more in (("backward", ahead, ["b"]), ("text", text(2_200_000), []), ("mixed", csv_numbers(20_000) + rng.randbytes(300_000) + ahead[:1_800_000], [])):
+        (tmp_path / "in").write_bytes(data)
+        done = subprocess.run([exe, tmp_path / "in", *more], stdout=subprocess.PIPE, text=True, timeout=300)
+        assert done.returncode == 0, f"{name}: {done.stdout[:300]}"
+
+
+def test_trials_are_the_same_on_all_threads(tmp_path):
+    """Trials take quicker coders. The threads that help once didn't know that something was a trial, so its size, and with it the choice, depended
+    on which thread got the work."""
+    (tmp_path / "try.c").write_text("""
+#define main engine
+#include "fast.c"
+#undef main
+int main(int argc, char **argv) {
+    bwtcm_tables(); reccm_tables(); grid_tables(); df_init();
+    int64_t n;
+    uint8_t *const in = slurp(argv[1], &n);
+    static const int width[] = {2, 4, 8};
+    int bad = 0;
+    for (int w = 0; w < 3; w++) for (int segments = 1; segments <= 8; segments += 7) {
+        Plan pl = {PATH_NUM};
+        pl.num.w = width[w]; pl.num.c = 1; pl.num.p = 2; pl.num.S = segments;
+        int64_t one = 0;
+        for (int k = 0; k < 40; k++) {
+            g_threads = k ? 4 : 1; g_trial = 1;
+            Buf b = {0};
+            num_encode(in, n, pl.num, &b);
+            if (!k) one = b.n; else if (b.n != one) { bad++; printf("%d bytes wide, %d segments: %lld and %lld; ", width[w], segments, (long long)one, (long long)b.n); break; }
+            free(b.p);
+        }
+    }
+    return bad > 0;
+}
+""")
+    exe = build(tmp_path / "try", "-march=native", f"-I{FAST}", source=tmp_path / "try.c")
+    (tmp_path / "in").write_bytes(np.cumsum(np.random.default_rng(4).normal(size=6000)).astype("<f8").tobytes())
+    done = subprocess.run([exe, tmp_path / "in"], stdout=subprocess.PIPE, text=True, timeout=120)
+    assert done.returncode == 0, done.stdout[:300]
+
+
 def test_parts_are_cheap(binary, tmp_path):
     """Each part starts from what the first one learned, so many threads take little more than one."""
     for name, most in {"changing rows, long": 1.04, "log, long": 1.04, "photo, gray": 1.05, "photo": 1.05}.items():

@@ -44,12 +44,12 @@ kinds are left: chained records of more than 256 columns, and texts whose rows s
 
 **New files are the fair test.** The engine was tuned on 25 datasets. So 101 other files were picked by kind, before any was measured, and are
 only scored, never tuned on. There it makes files 27% smaller than bsc, the best of the fast compressors, and 35% smaller than zstd. That is a bit
-more than half of its lead on the 25. And paq8px, the strongest compressor that we could run, is ahead: ours are 4.8% larger in total, and larger on 88 of 100 files, by 14% for
-the one in the middle. One file, taxi.parquet, makes 3 of those points, as paq8px doesn't open its packed columns: without it, ours are 7.6% larger. (It also showed us a wrong choice of the
+more than half of its lead on the 25. And paq8px, the strongest compressor that we could run, is ahead: ours are 4.5% larger in total, and larger on 88 of 100 files, by 14% for
+the one in the middle. One file, taxi.parquet, makes 3 of those points, as paq8px doesn't open its packed columns: without it, ours are 7.3% larger. (It also showed us a wrong choice of the
 engine, which was then mended, so it is no longer a file that the engine never met.) paq8px takes about two minutes for each MiB, each way, and 4 GB of memory.
 
-**On whole files** (13 of them, 255 MB) it is 35% smaller than bsc and 12.8% larger than paq8px. It is far ahead on numbers (a star catalog 45% smaller, weather data 23%, MRI pictures 16%) and
-far behind on programs and source code (up to 59% larger), where paq8px goes on learning for much longer ([the table](prototype/FINDINGS.md#whole-files-not-slices)).
+**On whole files** (13 of them, 255 MB) it is 36% smaller than bsc and 10.9% larger than paq8px. It is far ahead on numbers (a star catalog 45% smaller, weather data 23%, MRI pictures 16%) and
+far behind on programs and source code (up to 58% larger), where paq8px goes on learning for much longer ([the table](prototype/FINDINGS.md#whole-files-not-slices)).
 
 - Each file is its first MiB at most. Ours and every fast compressor restored every file exactly. Of paq8px's, only those of the 25 datasets were restored.
 - On one file, paper.pdf, paq8px was stopped after 52 minutes with 24 KB written. The file counts in every comparison but that one.
@@ -67,14 +67,14 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | | 101 new files, bytes | Ours against it | The 25 it was built on, bytes | Ours against it | Compress, MB/s | Decompress, MB/s |
 |---|---:|---:|---:|---:|---:|---:|
 | Original | 72,370,629 | | 24,442,398 | | | |
-| **Ours** (fast engine) | **17,259,920** | | **4,904,389** | | 80-83 | 122-132 |
-| paq8px -9L | 16,217,162 (without paper.pdf) | +4.8% | 5,917,203 | -17.1% | 0.008 | 0.008 |
-| bsc -e2 -r -s | 23,582,179 | -26.8% | 8,807,352 | -44.3% | 142 | 192 |
-| bsc -e2 | 23,830,819 | -27.6% | 8,945,396 | -45.2% | 175 | 197 |
-| xz -9e | 24,713,660 | -30.2% | 9,532,108 | -48.5% | 41 | 742 |
-| brotli -q 11 | 25,087,229 | -31.2% | 9,590,220 | -48.9% | 7 | 1,323 |
-| bzip2 -9 | 25,446,547 | -32.2% | 9,530,876 | -48.5% | 165 | 348 |
-| zstd -19 | 26,473,008 | -34.8% | 10,243,311 | -52.1% | 56 | 2,631 |
+| **Ours** (fast engine) | **17,215,791** | | **4,904,325** | | 80-83 | 122-132 |
+| paq8px -9L | 16,217,162 (without paper.pdf) | +4.5% | 5,917,203 | -17.1% | 0.008 | 0.008 |
+| bsc -e2 -r -s | 23,582,179 | -27.0% | 8,807,352 | -44.3% | 142 | 192 |
+| bsc -e2 | 23,830,819 | -27.8% | 8,945,396 | -45.2% | 175 | 197 |
+| xz -9e | 24,713,660 | -30.3% | 9,532,108 | -48.5% | 41 | 742 |
+| brotli -q 11 | 25,087,229 | -31.4% | 9,590,220 | -48.9% | 7 | 1,323 |
+| bzip2 -9 | 25,446,547 | -32.3% | 9,530,876 | -48.5% | 165 | 348 |
+| zstd -19 | 26,473,008 | -35.0% | 10,243,311 | -52.1% | 56 | 2,631 |
 
 ### New files: 101 that the engine never saw while it was built
 
@@ -99,8 +99,8 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | minilm | neural network: float32 weights | 1,048,576 | **521,807** | 647,291 | 585,483 | 581,320 | 600,350 | 543,270 | 510,364 | -4.0% | +2.2% |
 | calgary-progc | Calgary: C | 39,611 | **9,024** | 12,794 | 11,619 | 12,572 | 12,544 | 11,992 | 8,746 | -22.3% | +3.2% |
 | photo.jpg | compressed: JPEG | 9,022 | **8,874** | 8,782 | 8,731 | 8,868 | 9,220 | 9,058 | 8,579 | +1.6% | +3.4% |
+| calgary-obj1 | Calgary: VAX object | 21,504 | **7,166** | 9,833 | 9,341 | 9,456 | 10,787 | 10,402 | 6,911 | -23.3% | +3.7% |
 | calgary-bib | Calgary: bibliography | 111,261 | **20,447** | 31,940 | 28,380 | 30,604 | 27,467 | 26,002 | 19,506 | -21.4% | +4.8% |
-| calgary-obj1 | Calgary: VAX object | 21,504 | **7,252** | 9,833 | 9,341 | 9,456 | 10,787 | 10,402 | 6,911 | -22.4% | +4.9% |
 | ct.dcm | medical: CT slice | 39,206 | **15,787** | 23,086 | 19,983 | 20,156 | 19,893 | 19,174 | 15,043 | -17.7% | +4.9% |
 | yeast.fasta | DNA: yeast chromosome IV | 1,048,576 | **256,358** | 282,771 | 279,564 | 283,140 | 297,975 | 269,408 | 244,224 | -4.8% | +5.0% |
 | wine.csv | CSV: measurements | 264,426 | **36,921** | 62,007 | 58,396 | 57,328 | 52,098 | 47,940 | 35,027 | -23.0% | +5.4% |
@@ -108,7 +108,8 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | kodim20.pgm | picture: gray photo | 393,231 | **140,974** | 196,004 | 179,612 | 173,020 | 177,541 | 163,516 | 132,502 | -13.8% | +6.4% |
 | organ.wav | sound: organ | 1,048,576 | **623,312** | 873,870 | 815,483 | 754,728 | 818,543 | 775,428 | 579,332 | -17.4% | +7.6% |
 | diamonds.csv | CSV: prices | 1,048,576 | **89,781** | 191,416 | 185,271 | 179,400 | 152,242 | 140,992 | 83,343 | -36.3% | +7.7% |
-| northwind.sqlite | database: SQLite | 1,048,576 | **285,291** | 364,394 | 342,190 | 341,772 | 363,576 | 341,842 | 264,135 | -16.5% | +8.0% |
+| northwind.sqlite | database: SQLite | 1,048,576 | **285,107** | 364,394 | 342,190 | 341,772 | 363,576 | 341,842 | 264,135 | -16.6% | +7.9% |
+| busybox-armv7l | program: ELF armv7l | 1,048,576 | **426,714** | 569,028 | 520,948 | 497,872 | 577,973 | 529,332 | 391,205 | -14.3% | +9.1% |
 | calgary-geo | Calgary: seismic floats | 102,400 | **45,560** | 63,055 | 52,915 | 53,168 | 56,921 | 53,954 | 41,759 | -13.9% | +9.1% |
 | cacert.pem | base64: certificates | 228,633 | **124,875** | 124,016 | 122,090 | 124,420 | 130,152 | 126,972 | 114,233 | +2.3% | +9.3% |
 | yeast.gb | gene record: GenBank | 294,650 | **42,424** | 58,847 | 52,196 | 53,708 | 53,334 | 50,402 | 38,765 | -15.8% | +9.4% |
@@ -131,14 +132,14 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | bunny.obj | 3D shape: text | 1,048,576 | **175,964** | 258,451 | 237,338 | 244,808 | 288,989 | 265,572 | 154,956 | -25.9% | +13.6% |
 | quijote | text: Spanish | 1,048,576 | **242,547** | 313,611 | 309,513 | 310,888 | 286,572 | 252,628 | 213,465 | -4.0% | +13.6% |
 | rgb.tif | satellite: GeoTIFF | 1,048,576 | **328,101** | 493,379 | 447,167 | 440,512 | 436,171 | 408,676 | 288,072 | -19.7% | +13.9% |
+| busybox-sh4 | program: ELF sh4 | 1,048,576 | **548,083** | 680,626 | 645,655 | 634,832 | 670,826 | 625,345 | 477,999 | -12.4% | +14.7% |
 | enwik | text: Wikipedia XML | 1,048,576 | **229,833** | 312,752 | 293,057 | 302,792 | 294,143 | 265,536 | 200,390 | -13.4% | +14.7% |
-| busybox-armv7l | program: ELF armv7l | 1,048,576 | **449,183** | 569,028 | 520,948 | 497,872 | 577,973 | 529,332 | 391,205 | -9.8% | +14.8% |
 | miserables | text: French | 690,645 | **166,915** | 216,212 | 212,953 | 213,860 | 191,608 | 174,208 | 144,820 | -4.2% | +15.3% |
 | groel.pdb | protein structure: PDB | 1,048,576 | **80,582** | 167,010 | 154,455 | 141,516 | 168,356 | 147,524 | 69,868 | -43.1% | +15.3% |
 | commedia | text: Italian verse | 606,220 | **156,140** | 195,017 | 192,403 | 192,760 | 169,179 | 156,126 | 135,170 | +0.0% | +15.5% |
 | ripgrep.tar | code: Rust project (tar) | 1,048,576 | **88,441** | 126,979 | 116,542 | 120,660 | 124,619 | 115,470 | 76,548 | -23.4% | +15.5% |
 | honglou | text: Chinese | 1,048,576 | **308,957** | 376,811 | 373,330 | 371,360 | 336,980 | 308,840 | 267,226 | +0.0% | +15.6% |
-| busybox-sh4 | program: ELF sh4 | 1,048,576 | **554,841** | 680,626 | 645,655 | 634,832 | 670,826 | 625,345 | 477,999 | -11.3% | +16.1% |
+| jq-macos-arm64 | program: Mach-O ARM64 | 807,984 | **172,342** | 248,030 | 228,283 | 214,852 | 305,256 | 248,046 | 148,442 | -19.8% | +16.1% |
 | faust | text: German verse | 198,615 | **56,859** | 70,658 | 69,298 | 69,664 | 61,280 | 56,826 | 48,943 | +0.1% | +16.2% |
 | mnist | pictures: digits | 1,048,576 | **155,140** | 191,022 | 178,541 | 182,452 | 186,489 | 170,384 | 132,348 | -8.9% | +17.2% |
 | log-Linux | log: syslog | 216,485 | **6,039** | 11,330 | 10,253 | 10,004 | 14,236 | 12,228 | 5,150 | -39.6% | +17.3% |
@@ -148,6 +149,7 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | busybox-x86_64 | program: ELF x86_64 | 1,048,576 | **448,560** | 609,329 | 595,600 | 588,112 | 626,026 | 568,257 | 376,693 | -21.1% | +19.1% |
 | busybox-powerpc | program: ELF powerpc | 1,048,576 | **398,970** | 543,711 | 502,999 | 469,248 | 528,072 | 477,408 | 334,904 | -15.0% | +19.1% |
 | calgary-progp | Calgary: Pascal | 49,379 | **7,472** | 10,454 | 9,880 | 10,348 | 10,710 | 9,890 | 6,206 | -24.4% | +20.4% |
+| helmet.bin | 3D shape: glTF floats | 558,504 | **165,665** | 244,009 | 215,578 | 199,848 | 335,891 | 296,074 | 137,168 | -17.1% | +20.8% |
 | sql.wasm | program: WebAssembly | 613,426 | **218,483** | 272,824 | 262,591 | 258,080 | 273,370 | 243,302 | 179,763 | -10.2% | +21.5% |
 | log-Windows | log: Windows | 285,433 | **5,150** | 9,147 | 7,533 | 8,524 | 9,798 | 9,126 | 4,227 | -31.6% | +21.8% |
 | roboto.ttf | font: TrueType | 515,100 | **168,551** | 223,645 | 206,888 | 202,272 | 239,448 | 208,652 | 137,889 | -16.7% | +22.2% |
@@ -156,9 +158,7 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | 7zr.exe | program: Windows x86 | 584,704 | **204,860** | 299,293 | 285,361 | 280,176 | 317,926 | 285,356 | 165,453 | -26.9% | +23.8% |
 | log-Android | log: phone | 279,076 | **9,053** | 16,430 | 15,300 | 15,384 | 16,701 | 16,256 | 7,304 | -40.8% | +23.9% |
 | jq-windows | program: Windows x64 | 985,088 | **221,563** | 339,146 | 321,604 | 311,760 | 387,016 | 319,152 | 178,137 | -28.9% | +24.4% |
-| jq-macos-arm64 | program: Mach-O ARM64 | 807,984 | **184,767** | 248,030 | 228,283 | 214,852 | 305,256 | 248,046 | 148,442 | -14.0% | +24.5% |
 | busybox-mips | program: ELF mips | 1,048,576 | **319,172** | 436,556 | 406,674 | 375,880 | 432,243 | 383,186 | 255,618 | -15.1% | +24.9% |
-| helmet.bin | 3D shape: glTF floats | 558,504 | **171,749** | 244,009 | 215,578 | 199,848 | 335,891 | 296,074 | 137,168 | -14.1% | +25.2% |
 | log-Apache | log: web server | 171,239 | **3,074** | 7,165 | 6,705 | 6,744 | 7,119 | 6,886 | 2,455 | -54.2% | +25.2% |
 | gson.tar | code: Java project (tar) | 1,048,576 | **102,280** | 152,165 | 144,784 | 148,848 | 148,315 | 134,740 | 81,362 | -24.1% | +25.7% |
 | words.txt | sorted word list | 1,048,576 | **126,956** | 234,158 | 227,309 | 225,800 | 322,669 | 285,056 | 100,580 | -43.8% | +26.2% |
@@ -180,8 +180,8 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | canada.json | JSON: map outlines | 1,048,576 | **155,410** | 208,683 | 209,927 | 186,380 | 192,239 | 176,470 | 96,290 | -11.9% | +61.4% |
 | guava.jar | program: Java archive | 1,048,576 | **361,612** | 986,060 | 981,802 | 993,652 | 991,425 | 984,964 | 219,380 | -63.2% | +64.8% |
 | citm.json | JSON: concert catalog | 1,048,576 | **4,981** | 7,657 | 7,119 | 7,268 | 7,102 | 8,260 | 2,955 | -29.9% | +68.6% |
-| paper.pdf | compressed: PDF paper | 1,048,576 | **261,448** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -52.5% |  |
-| **All** | 101 files | 72,370,629 | **17,259,920** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -24.3% | +4.8% |
+| paper.pdf | compressed: PDF paper | 1,048,576 | **265,325** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -51.8% |  |
+| **All** | 101 files | 72,370,629 | **17,215,791** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -24.5% | +4.5% |
 
 ### The 25 datasets that it was built on
 
@@ -195,7 +195,7 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | jena.csv | table: weather CSV | 1,048,576 | **59,487** | 234,345 | 205,829 | 197,820 | 234,820 | 216,408 | 80,181 | -69.9% | -25.8% |
 | kodim23 | image: RGB photo | 1,048,576 | **169,265** | 611,884 | 563,524 | 560,120 | 563,550 | 530,866 | 217,251 | -68.1% | -22.1% |
 | kodim01 | image: RGB photo | 1,048,576 | **244,126** | 596,896 | 626,858 | 577,328 | 528,008 | 495,072 | 280,082 | -50.7% | -12.8% |
-| osdb | database: MySQL binary | 1,048,576 | **194,335** | 343,458 | 312,387 | 314,072 | 300,815 | 259,964 | 216,998 | -25.2% | -10.4% |
+| osdb | database: MySQL binary | 1,048,576 | **194,308** | 343,458 | 312,387 | 314,072 | 300,815 | 259,964 | 216,998 | -25.3% | -10.5% |
 | mr | image: 16-bit MRI (DICOM) | 1,048,576 | **161,590** | 302,150 | 271,989 | 264,592 | 229,405 | 217,434 | 179,744 | -25.7% | -10.1% |
 | pressure-f64 | floats: measured, f64 | 1,048,576 | **78,712** | 203,705 | 175,935 | 160,556 | 117,382 | 103,474 | 82,609 | -23.9% | -4.7% |
 | x-ray | image: 12-bit X-ray | 1,048,576 | **422,944** | 630,303 | 576,209 | 536,956 | 487,012 | 465,840 | 423,152 | -9.2% | -0.0% |
@@ -205,14 +205,14 @@ far behind on programs and source code (up to 59% larger), where paq8px goes on 
 | mozilla | executables (tar) | 1,048,576 | **283,403** | 640,566 | 635,440 | 641,444 | 664,085 | 650,096 | 244,176 | -55.4% | +16.1% |
 | reymont | document: PDF | 1,048,576 | **144,100** | 231,506 | 228,207 | 226,704 | 196,068 | 171,036 | 119,263 | -15.7% | +20.8% |
 | xml | markup: XML | 1,048,576 | **89,627** | 124,864 | 119,727 | 122,044 | 108,056 | 97,172 | 73,154 | -7.8% | +22.5% |
-| sum | executable: SPARC | 38,240 | **8,074** | 11,111 | 10,144 | 9,500 | 12,909 | 11,748 | 6,469 | -15.0% | +24.8% |
+| sum | executable: SPARC | 38,240 | **7,993** | 11,111 | 10,144 | 9,500 | 12,909 | 11,748 | 6,469 | -15.9% | +23.6% |
 | nci | database: chemistry text | 1,048,576 | **41,489** | 70,522 | 65,459 | 64,580 | 64,824 | 56,222 | 32,528 | -26.2% | +27.5% |
 | samba | source code (tar) | 1,048,576 | **145,629** | 296,625 | 282,533 | 288,656 | 309,227 | 287,836 | 113,955 | -48.5% | +27.8% |
 | ooffice | executable: DLL | 1,048,576 | **335,370** | 507,986 | 488,479 | 481,080 | 518,883 | 469,010 | 258,824 | -28.5% | +29.6% |
 | ptt5 | image: 1-bit fax | 513,216 | **22,061** | 43,644 | 40,939 | 39,860 | 49,759 | 46,642 | 16,907 | -44.7% | +30.5% |
 | webster | text: dictionary | 1,048,576 | **179,755** | 249,777 | 239,314 | 246,792 | 221,791 | 197,826 | 135,273 | -9.1% | +32.9% |
-| kennedy.xls | spreadsheet: Excel | 1,029,744 | **12,881** | 64,829 | 61,498 | 51,868 | 130,280 | 72,902 | 7,681 | -75.2% | +67.7% |
-| **All** | 25 files | 24,442,398 | **4,904,389** | 10,243,311 | 9,590,220 | 9,532,108 | 9,530,876 | 8,661,744 | 5,917,203 | -42.5% | -17.1% |
+| kennedy.xls | spreadsheet: Excel | 1,029,744 | **12,925** | 64,829 | 61,498 | 51,868 | 130,280 | 72,902 | 7,681 | -75.1% | +68.3% |
+| **All** | 25 files | 24,442,398 | **4,904,325** | 10,243,311 | 9,590,220 | 9,532,108 | 9,530,876 | 8,661,744 | 5,917,203 | -42.5% | -17.1% |
 <!-- end of grid -->
 
 ## How Rattle helped

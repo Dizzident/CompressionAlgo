@@ -223,6 +223,8 @@ typedef struct Ln {
     uint16_t hint[2][65536];                                 // how often the answer was yes, by the automaton's state and the byte; by the match and the last answers
     int tb, ts, lb;
     int64_t most;                                            // the encoder stops when it has written more than this
+    int64_t pause, paused;                                   // and pauses at the first multiple of 256 from `pause` on, 1 or more; where it did, or 0 if it came to the end
+    LnSoon held[LN_AHEAD];                                   // what it had made ready there
     LnPast y;
     uint32_t c4, as, hist, turn;
     float lr;
@@ -241,7 +243,7 @@ static Ln *ln_new(int64_t n, int list) {
     void *part[4];
     #define LN_SIZES(tb, lb) (const size_t[]){sizeof(Ln), ((size_t)LN_D << (tb)) * sizeof(MxSlot), (sizeof(uint32_t) * LN_L << (lb)) + 64, sizeof(int32_t) << ((tb) + 3)}
     Ln *m = tables_new(4, LN_SIZES(tb, lb), part);
-    m->most = INT64_MAX;
+    m->most = m->pause = INT64_MAX;
     m->tb = tb;
     m->ts = 33 - tb;
     m->lb = lb;
@@ -847,12 +849,14 @@ static void ln_dump(const Ln *m, int list) {
 }
 #endif
 // Bytes `from` to n of buf, after those before; m: the predictor that has learned those, or a new one.
+// After a pause, calls with the same `from` and n go on where it stopped, as if it hadn't.
 LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const m, const int dec, const int list) {
     Coder local = *coder, *const c = &local;
     local.dec = dec;
     m->y.buf = buf;
-    if (!from) m->y.beat = 4;
-    if (list == LN_TEXT && !from) {
+    const int64_t again = dec ? 0 : m->paused;
+    if (!from && !again) m->y.beat = 4;
+    if (list == LN_TEXT && !from && !again) {
         m->y.count = code(c, !dec && ar_share(buf, n) >= LN_COUNT, 2048);
         int end = 0, way = dec ? 0 : rl_choose(buf, n, &end);
         if (code(c, way > 0, 1024)) {
@@ -863,7 +867,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
             rl_new(&m->y.rel, n, end, rl_way(w));            // starts with the first part, and goes on in the others
         }
     }
-    if (list == LN_TABLES || list == LN_CODE) {
+    if ((list == LN_TABLES || list == LN_CODE) && !again) {
         if (!from) m->y.steps = got(calloc((size_t)(n >> LN_STEP) + 2, sizeof(uint16_t)));
         uint16_t *const to = m->y.steps;
         if (!dec) ln_steps(buf, from, n, to);
@@ -877,11 +881,13 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
         m->y.step = to[from >> LN_STEP]; m->y.into = (uint32_t)(from % m->y.step);
     }
     LnSoon soon[LN_AHEAD];
-    if (!dec) for (int64_t i = from; i < from + LN_AHEAD - 1 && i < n; i++) ln_ready(m, buf, i, &soon[i % LN_AHEAD], list);
+    if (again) { memcpy(soon, m->held, sizeof soon); m->paused = 0; }
+    else if (!dec) for (int64_t i = from; i < from + LN_AHEAD - 1 && i < n; i++) ln_ready(m, buf, i, &soon[i % LN_AHEAD], list);
     else soon[from & 1].set = 0;
-    for (int64_t i = from; i < n; i++) {
+    for (int64_t i = again ? again : from; i < n; i++) {
         if (!(i & 255)) {
             if (dec ? coder_over(c) : c->o > m->most) break;
+            if (!dec && i >= m->pause) { memcpy(m->held, soon, sizeof soon); m->paused = i; break; }
             const volatile float part = MX_COOL / (float)(MX_COOL + i), more = LN_LR1 * part;   // rounded step by step (volatile): fused, they would differ from one build to another
             m->lr = (list == LN_TEXT ? LN_LR : LN_LRB) + more;
         }

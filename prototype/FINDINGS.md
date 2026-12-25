@@ -1013,13 +1013,13 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 | ooffice | a Windows DLL | 6.2 | 1,705,323 | 2,559,108 | 1,259,389 | +35.4% |
 | xml | XML files in a tar | 5.3 | 349,814 | 393,180 | 246,322 | +42.0% |
 | samba | source code in a tar | 21.6 | 2,528,188 | 3,909,928 | 1,597,129 | +58.3% |
-| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 10,117,025 | 15,907,194 | 6,365,579 | +58.9% |
-| **All** | | 255 | **35,930,615** | 55,485,070 | 31,841,575 | **+12.8%** |
+| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,487,724 | 15,907,194 | 6,365,579 | +49.0% |
+| **All** | | 255 | **35,301,314** | 55,485,070 | 31,841,575 | **+10.9%** |
 
 **The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file is packed at 17 to 52 MB/s with 12 threads and restored at 18 to 140 (with other programs running).
 The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs 1% to 5% in size.
 
-**Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60%. About 90% of the
+**Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60% (+49% since it is coded [backward](#from-the-end-to-the-start)). About 90% of the
 output there are bytes that no earlier match foretells, at 3.3 bits each. paq8px mixes hundreds of contexts for them, at 0.02 MB/s. Ours has 12, and 32 would save about 10% at three times the cost.
 
 **Larger tables for long data.** The byte predictor kept at most 2^15 slots of counters for each context and 2^16 last bytes, which suits a file of 1 MB and the cache. Programs of 20 MB fill them many times over.
@@ -1146,6 +1146,44 @@ The lists for binary data were learned anew, four of them, with three new kinds 
 - **The carry**: whether the lower byte of a number has just wrapped, so the byte that comes should be one more than above.
 
 The 61 binary files take 0.85% less, files of timestamps 10%, a type library 12%. Unpacking takes 5% to 8% more instructions for them.
+
+### From the end to the start
+
+Most formats store numbers with the lowest byte first. That byte is the hardest to foretell, and the ones after it, which are easier, come when they can no longer help with it. The same holds for instructions
+of 4 bytes, as ARM has them: what an instruction does is in its last byte. Coded from the end of the file to its start, the telling byte comes first. That needs no change to the predictor, and unpacking only has to turn the
+bytes round. With the best list for each direction:
+
+| | 98 development files | 190 other binary files |
+|---|---:|---:|
+| all of them backward | +2.4% | |
+| the better direction for each | -0.49% | -0.58% |
+| words of 2 bytes turned, the file forward | -0.25% | -0.54% |
+| words of 4 bytes turned | -0.14% | -0.18% |
+| both directions, and words of 2 turned | -0.56% | -0.77% |
+
+Text always loses by it, 16% on average. Starting weights that were learned backward are no better than those that were learned forward (0.01%), so there are none.
+
+**The choice had to cost nothing.** Trying the direction after the list took 3% of the packing time. Now all nine ways (five lists, four of them also backward) code the same 4 pieces of 1 KB side by side, and those that come close then all
+16 pieces. Whoever is too far behind drops out on the way: after 2 KB by 3%, after 4 KB by 2%, after 8 of the 16 KB by 1%. Backward goes on only with its best list, and only while that leads all forward ones.
+The 25 datasets take as long as before, and the 98 binary files, of 420 KB on average, 1% more instructions.
+
+| | Smaller by | |
+|---|---:|---|
+| 98 development files | 0.40% | the largest loss is 2.3% |
+| 190 other binary files | 0.50% | the largest loss is 5.6% |
+| The 101 new files | 0.26% | `jq` for ARM 6.7%, `busybox` for ARM 5.0%, `helmet.bin` 3.5%; `paper.pdf` is 1.5% larger |
+| The 25 datasets | 0.00% | |
+| 13 whole files, 12 threads | 1.75% | `mozilla`, programs for a DEC Alpha, 6.2%; its first MiB showed nothing |
+
+**One pass was cheaper, and wrong.** In a first version nobody started anew for the second stage: all coded the 4 pieces and went on with the other 12. That took 2% fewer instructions, and 288 development files were as small. But the made-up tables
+with 255 and 256 bytes a row, which had caught a cheaper search once before, came out 21% larger. The list for tables finds one row length for each 4 KB, so it needs neighboring pieces side by side, and the 4 pieces come from far apart.
+
+What didn't add to it: keeping freed tables for reuse (no faster: the C library does so already), and splitting `mozilla` into groups of similar pieces, each with its own direction (1.6%, but `samba` 1.1% larger) or into text and the rest (at most
+0.6%: only 5% to 7% of it is text).
+
+**Two faults came up on the way.** In the first version of the race, data of up to 256 bytes was coded twice into the same output and didn't come back. The new test with all lists, both directions and 15 lengths showed that at once, before any commit.
+The other one was older, and is in 4a816ae and before: a trial of numbers takes a quicker coder, but the threads that helped didn't know that it was a trial. So its size depended on which thread got the work, and **a file could be packed in two ways,
+by chance**. Both came back right. It showed only when the choice became a close one: `oscillator-f64` took 759,544 or 803,376 bytes. Now all 578 files that serve as a check are packed the same each time on 4 threads.
 
 ### Faults that the benchmark could not show
 

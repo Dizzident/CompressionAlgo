@@ -110,9 +110,18 @@ static inline int64_t wrap(int64_t v, int bits) {
     return v >= m / 2 ? v - m : v;
 }
 
+static __thread int g_trial;                      // 1 while something is coded only to see how long it gets, which takes quicker coders
+// The threads that help know what the one that calls them is doing: else it would depend on who gets the work which coder takes it.
+static void run_one(void *(*fn)(void *), void *arg, int trial) {
+    const int before = g_trial;
+    g_trial = trial;
+    fn(arg);
+    g_trial = before;
+}
 static void run_all(void *(*fn)(void *), void *args, size_t size, int n) {
+    const int trial = g_trial;
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
-    for (int i = 0; i < n; i++) fn((char *)args + i * size);
+    for (int i = 0; i < n; i++) run_one(fn, (char *)args + i * size, trial);
 }
 
 // ---------------------------------------------------------------- bytes: zstd
@@ -256,7 +265,6 @@ static void tree_get(Rd *rd, uint8_t *len) {
 #endif
 // Set while analysis codes windows, which are only measured: the bwt path takes distance coding
 // unasked, and the numbers path its plain residual coder.
-static __thread int g_trial;
 static int bwt_choose(const uint8_t *t, int64_t n, int S, int64_t per, const Tree *tree) {
     if (getenv("FAST_DC")) return atoi(getenv("FAST_DC"));
     if (g_trial) return 1;
@@ -422,7 +430,7 @@ static void unfields(const uint8_t *t, uint8_t *out, int64_t n, int R, int F, co
 }
 
 // How the bwt path reads the data first: as it is, by columns of records of L bytes, or by fields.
-enum { READ_BYTES = 0, READ_COLUMNS = 1, READ_FIELDS = 2, READ_LAST = 3, READ_END = READ_LAST + LN_LISTS };
+enum { READ_BYTES = 0, READ_COLUMNS = 1, READ_FIELDS = 2, READ_LAST = 3, READ_BACK = READ_LAST + LN_LISTS, READ_END = READ_BACK + LN_LISTS };
 
 // READ_LAST and up: not sorted at all, but coded byte by byte by the predictor of lastcm.h, with one of its lists of contexts. That takes up to
 // twice as long, so on more than 64 KB it is used only where two windows say that it is smaller than LN_PAYS thousandths of sorting; if the
@@ -604,63 +612,148 @@ static void ln_decode(Rd *rd, uint8_t *out, int64_t n, int list) {
     ln_free(m);
     must(!bad);
 }
+// Numbers mostly have their lowest byte first, so what is easiest to guess of them comes last. From the end to the start it comes first, and tells
+// something of the rest. So some programs and tables are coded backward: that is what lists from LN_LISTS on mean.
+static void turn_round(uint8_t *to, const uint8_t *from, int64_t n) {
+    for (int64_t i = 0; i < n; i++) to[i] = from[n - 1 - i];
+}
+static void turn_in_place(uint8_t *p, int64_t n) {
+    for (int64_t i = 0; i < n / 2; i++) { const uint8_t t = p[i]; p[i] = p[n - 1 - i]; p[n - 1 - i] = t; }
+}
+// On short data the same bytes are often coded twice: to compare, and then as a part of something else. So the last few results are kept.
+enum { KEPT = 4, KEPT_MOST = 1 << 16 };
+static __thread struct { int64_t n; int list; uint64_t h; Buf in, out; } g_coded[KEPT];
+static __thread unsigned g_coded_turn;
+static uint64_t mix_hash(const uint8_t *in, int64_t n) {
+    uint64_t h = 0;
+    for (int64_t i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, in + i, 8); h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    return h;
+}
+static void mix_keep(const uint8_t *in, int64_t n, int list, const uint8_t *packed, int64_t size) {
+    const int k = (int)(g_coded_turn++ % KEPT);
+    g_coded[k].n = n; g_coded[k].list = list; g_coded[k].h = mix_hash(in, n); g_coded[k].in.n = g_coded[k].out.n = 0;
+    put(&g_coded[k].in, in, n); put(&g_coded[k].out, packed, size);
+}
 static void mix_encode(const uint8_t *in, int64_t n, int list, Buf *out) {
 #ifdef LN_TRAIN                                       // for born.py: what the last stage gets of a file
     if (n > 1 << 16 && getenv("LN_STREAM")) { FILE *f = fopen(getenv("LN_STREAM"), "wb"); fwrite(in, 1, n, f); fclose(f); }
 #endif
-    // On short data the same bytes are often coded twice: to compare, and then as a part of something else. So the last few results are kept.
-    enum { KEPT = 4, MOST = 1 << 16 };
-    static __thread struct { int64_t n; int list; uint64_t h; Buf in, out; } kept[KEPT];
-    static __thread unsigned turn;
-    uint64_t h = 0;
-    if (n <= MOST) {
-        for (int64_t i = 0; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, in + i, 8); h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
-        for (int k = 0; k < KEPT; k++) if (kept[k].n == n && kept[k].list == list && kept[k].h == h && kept[k].in.p && !memcmp(kept[k].in.p, in, n)) { put(out, kept[k].out.p, kept[k].out.n); return; }
-    }
+    const uint64_t h = n <= KEPT_MOST ? mix_hash(in, n) : 0;
+    if (n <= KEPT_MOST) for (int k = 0; k < KEPT; k++) if (g_coded[k].n == n && g_coded[k].list == list && g_coded[k].h == h && g_coded[k].in.p && !memcmp(g_coded[k].in.p, in, n)) { put(out, g_coded[k].out.p, g_coded[k].out.n); return; }
     const int64_t from = out->n;
-    ln_encode(in, n, list, out);
-    if (n <= MOST && out->n - from <= g_most) {
-        const unsigned k = turn++ % KEPT;
-        kept[k].n = n; kept[k].list = list; kept[k].h = h; kept[k].in.n = kept[k].out.n = 0;
-        put(&kept[k].in, in, n); put(&kept[k].out, out->p + from, out->n - from);
+    if (list < LN_LISTS) ln_encode(in, n, list, out);
+    else {
+        uint8_t *const back = got(malloc((size_t)n + 1));
+        turn_round(back, in, n);
+        ln_encode(back, n, list - LN_LISTS, out);
+        free(back);
     }
+    if (n <= KEPT_MOST && out->n - from <= g_most) mix_keep(in, n, list, out->p + from, out->n - from);
 }
 #ifndef MX_WINDOW
 #define MX_WINDOW (1 << 14)
 #endif
-// Which list of contexts suits the data, from 16 pieces of 1 KB: all lists on 4 of them, then on all 16 those within LN_NEAR thousandths of
-// the best. One window in the middle, eight times as long, made files 1% larger than the best list does, and this 0.006%.
-#ifndef LN_NEAR
-#define LN_NEAR 20           // lists so many thousandths behind the best stay in play: 4 KB once put the right one third, by 14, and the wrong one took 21% more
-#endif
+// Which list of contexts suits the data, and whether to code it backward, from 16 pieces of 1 KB: all nine ways code 4 of the pieces, and those that
+// come close then all 16. They do so side by side, and whoever is too far behind on the way drops out, so nine take no longer than five did.
 #define LN_LONGDATA (8 << 20)
-#ifndef LN_PIECES        // places that are asked which list is best; 8 and 12 made files 0.14% and 0.06% larger
+#ifndef LN_PIECES            // places that are asked which list is best; 8 and 12 made files 0.14% and 0.06% larger
 #define LN_PIECES 16
 #endif
+#ifndef LN_BACK
+#define LN_BACK 5            // backward has to win by so many thousandths in the end
+#endif
+#ifndef LN_TRIALPART         // the tables are for so small a part of the pieces: with an 8th, the wrong list won for some tables
+#define LN_TRIALPART 2
+#endif
+// Who drops out after so many 16ths: forward, whoever is so many thousandths behind the best; backward, all but so many of those that lead all forward ones.
+// The first two are for the 4 pieces, the others for all. Of tables with 255 and 256 bytes a row, 4 KB put the right list third, 14 behind, and the wrong
+// one took 21% more. So up to 20 behind, a list stays in for the second stage, which starts anew: in one go, with the 4 pieces first, that list lost.
+typedef struct { int after, behind, back; } MixDrop;
+#ifndef LN_DROPS
+#define LN_DROPS {{8, 30, 1}, {16, 20, 1}, {8, 10, 1}, {16, 0, 1}}
+#endif
+enum { MIX_WAYS = 2 * LN_LISTS };
+// Lets the ways in `left` code the m bytes of t[0], or t[1] for those that go backward. Returns who is left, and the best. If that is all the data (`all`),
+// what the best one made of it is kept, so it needn't be coded again.
+static unsigned mix_race(uint8_t *const t[2], int64_t m, int64_t tables, const MixDrop *drop, int drops, int back_by, unsigned left, int *best, const uint8_t *all) {
+    struct { Ln *m; Coder c; uint8_t *out; int64_t takes; int done; } way[MIX_WAYS] = {{0}};
+    for (int d = 0; d < drops; d++) {
+        const int64_t to = m * drop[d].after / 16;
+        const int end = d == drops - 1;
+        int64_t first = INT64_MAX / 2000;                                // the best forward one so far
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
+        for (int k = 0; k < MIX_WAYS; k++) if (left >> k & 1) {
+            const int list = k % LN_LISTS;
+            if (!way[k].m) { way[k].m = ln_new(tables, list); way[k].out = got(malloc(2 * (size_t)m + 64)); coder_init_enc(&way[k].c, way[k].out); }
+            if (!way[k].done) {                                          // short data ends before the first pause
+                way[k].m->pause = to < 1 ? 1 : to < m ? to : INT64_MAX;
+                ln_code(&way[k].c, t[k / LN_LISTS], 0, m, way[k].m, list);
+                way[k].done = !way[k].m->paused;
+                way[k].takes = way[k].done ? coder_finish(&way[k].c) : way[k].c.o;
+            }
+            int gone;                                                    // whoever is out by now, whatever the others do, makes room at once
+#pragma omp critical(mix_race)
+            {
+                if (k < LN_LISTS && way[k].takes < first) first = way[k].takes;
+                gone = way[k].takes * 1000 > first * (1000 + (k < LN_LISTS ? drop[d].behind : 0));
+            }
+            if (gone) { ln_free(way[k].m); free(way[k].out); way[k].m = NULL; }
+        }
+        for (int k = 0; k < MIX_WAYS; k++) if (!way[k].m) left &= ~(1u << k);
+        int64_t ahead = INT64_MAX;                                       // the best forward one, which always goes on, and the best of all
+        for (int k = 0; k < LN_LISTS; k++) if ((left >> k & 1) && way[k].takes < ahead) { ahead = way[k].takes; *best = k; }
+        const int lead = *best;
+        int64_t least = ahead;
+        unsigned back = 0;
+        for (int go = 0; go < drop[d].back; go++) {
+            int who = -1;
+            for (int k = LN_LISTS; k < MIX_WAYS; k++)
+                if ((left & ~back) >> k & 1 && way[k].takes * 1000 <= ahead * (1000 - (end ? back_by : 0)) && (who < 0 || way[k].takes < way[who].takes)) who = k;
+            if (who < 0) break;
+            back |= 1u << who;
+            if (way[who].takes < least) { least = way[who].takes; *best = who; }
+        }
+        for (int k = 0; k < MIX_WAYS; k++) if (way[k].m && k != lead && !(k < LN_LISTS ? way[k].takes * 1000 <= least * (1000 + drop[d].behind) : back >> k & 1)) {
+            left &= ~(1u << k);
+            ln_free(way[k].m); free(way[k].out); way[k].m = NULL;
+        }
+        if (!(left & (left - 1)) && !all) break;
+    }
+    if (all) {
+        Buf b = {0};
+        put_u64(&b, way[*best].c.o); put(&b, way[*best].out, way[*best].c.o);   // as ln_encode() writes one part
+        mix_keep(all, m, *best, b.p, b.n);
+        free(b.p);
+    }
+    for (int k = 0; k < MIX_WAYS; k++) if (way[k].m) { ln_free(way[k].m); free(way[k].out); }
+    return left;
+}
 static int mix_list(const uint8_t *in, int64_t n) {
 #ifdef LN_LIST
     return LN_LIST;
 #endif
     enum { PIECE = 1024, MOST = 64 };
-    const int PIECES = n >= LN_LONGDATA / 2 ? MOST : LN_PIECES;          // a file of many files needs more to be known
-    uint8_t t[PIECE * MOST];
+    static const MixDrop drop[4] = LN_DROPS;
+    if (n <= 0) return 0;
+    const int pieces = n >= LN_LONGDATA / 2 ? MOST : LN_PIECES;          // a file of many files needs more to be known
+    uint8_t space[2][PIECE * MOST], *const t[2] = {space[0], space[1]};
+    unsigned left = ((1u << MIX_WAYS) - 1) & ~(1u << (LN_TEXT + LN_LISTS));      // text is never better backward
     int best = 0;
-    unsigned in_play = (1u << LN_LISTS) - 1;
-    for (int round = 0; round < 2 && (in_play & (in_play - 1)); round++) {
-        int64_t m = 0, size[LN_LISTS], least = INT64_MAX;
-        const int step = round ? 1 : PIECES / 4;
-        if (n <= PIECE * PIECES) { m = round ? n : n < 4 * PIECE ? n : 4 * PIECE; memcpy(t, in + (n - m) / 2, m); }
-        else for (int k = step / 2; k < PIECES; k += step, m += PIECE) memcpy(t + m, in + (((n - PIECE) * (2 * k + 1) / (2 * PIECES)) & ~(int64_t)3), PIECE);
-#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
-        for (int k = 0; k < LN_LISTS; k++) if (in_play >> k & 1) {
-            Buf a = {0};
-            mix_encode(t, m, k, &a);
-            size[k] = a.n;
-            free(a.p);
+    if (n <= PIECE * pieces) {
+        static const MixDrop whole[4] = {{2, 50, 2}, {4, 20, 1}, {8, 20, 1}, {16, 0, 1}};
+        memcpy(t[0], in, (size_t)n); turn_round(t[1], in, n);
+        mix_race(t, n, n, whole, 4, LN_BACK, left, &best, in);
+        return best;
+    }
+    for (int stage = 0; stage < 2 && (left & (left - 1)); stage++) {
+        int64_t m = 0;
+        for (int part = 0; part < 2; part++) for (int k = 0; k < pieces; k++) {
+            if (stage ? (k / 4 % 2 != part) : (part || k % 4 != 2)) continue;     // then all of them, by fours: neighbors tell how long a row is
+            memcpy(t[0] + m, in + (((n - PIECE) * (2 * k + 1) / (2 * pieces)) & ~(int64_t)3), PIECE);
+            turn_round(t[1] + m, t[0] + m, PIECE);                       // each turned, but in the same order
+            m += PIECE;
         }
-        for (int k = 0; k < LN_LISTS; k++) if ((in_play >> k & 1) && size[k] < least) { least = size[k]; best = k; }
-        for (int k = 0; k < LN_LISTS; k++) if ((in_play >> k & 1) && size[k] * 1000 > least * (1000 + LN_NEAR)) in_play &= ~(1u << k);
-        if (m == n) break;
+        left = mix_race(t, m, PIECE * pieces / LN_TRIALPART, drop + 2 * stage, 2, stage ? LN_BACK : 0, left, &best, NULL);
     }
     return best;
 }
@@ -711,7 +804,9 @@ static void bwt_decode(Rd *rd, uint8_t *out, int64_t n) {
     int mode = (int)get_in(rd, READ_BYTES, READ_END - 1);
     if (mode == READ_BYTES) { bwt_decode_raw(rd, out, n); return; }
     if (mode >= READ_LAST) {
-        ln_decode(rd, out, n, mode - READ_LAST);
+        const int back = mode >= READ_BACK;
+        ln_decode(rd, out, n, mode - (back ? READ_BACK : READ_LAST));
+        if (back) turn_in_place(out, n);
         return;
     }
     uint8_t *t = got(malloc(n + 1));
