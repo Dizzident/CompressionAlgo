@@ -395,7 +395,9 @@ static void bwt_decode_raw(Rd *rd, uint8_t *out, int64_t n) {
     int64_t below = 0;
     for (int64_t i = 0; i < n; i++) below += t[i] < t[0];
     A[0] = A[n ? 1 + below : 0] = 0;
-    must(!libsais_unbwt_omp(t, out, A, (int32_t)n, NULL, row, sort_threads()));
+    uint8_t *const to = (uintptr_t)out & 1 ? t : out;        // it writes two bytes at a time, so not to an odd address, where a piece of a block may begin
+    must(!libsais_unbwt_omp(t, to, A, (int32_t)n, NULL, row, sort_threads()));
+    if (to != out) memcpy(out, to, (size_t)n);
     free(A); free(t); free(jobs); free(tree);
 }
 
@@ -2652,12 +2654,17 @@ static int text_free_byte(const uint8_t *in, int64_t n, int R) {
     return seen[0] ? -1 : 0;
 }
 
+// So many numbers the table may have. Each takes a digit and the byte behind it, so a full table has fewer. But a single line with 64 numbers made it that wide for all rows, however short:
+// 2 MB of text took 238 MiB to restore, and a block could have taken 16 GiB. Now the table is as wide as it may be, and numbers further to the right stay in the text.
+static int64_t text_most(int64_t n) { return n / 2 + 128; }
+
 // The text with a P for each number, and the numbers by row and column.
 typedef struct { int32_t *M; uint8_t *sk; int64_t k, rows; int fI[TMAXC], fF[TMAXC], ncol; } TextParts;
 static void text_split(const uint8_t *in, int64_t n, int R, int P, TextParts *out) {
     int *const fI = out->fI, *const fF = out->fF, ncol = 0;
     int64_t rows = 1;
     for (int64_t i = 0; i < n; i++) rows += in[i] == R;
+    const int most = rows * TMAXC <= text_most(n) ? TMAXC : (int)(text_most(n) / rows);
     // first pass: the forms of the numbers in each column
     {
         static __thread int64_t cF[TMAXC][TMAXD + 2], cW[TMAXC][TMAXD + 1];
@@ -2669,7 +2676,7 @@ static void text_split(const uint8_t *in, int64_t n, int R, int P, TextParts *ou
             if (in[i] == R) { i++; jj = 0; st = i; continue; }
             int64_t v;
             int wI, wF, len = 0;
-            if (jj < TMAXC && (i == st || in[i - 1] < '0' || in[i - 1] > '9')) len = text_token(in, i, n, &v, &wI, &wF);
+            if (jj < most && (i == st || in[i - 1] < '0' || in[i - 1] > '9')) len = text_token(in, i, n, &v, &wI, &wF);
             if (!len) { i++; continue; }
             cF[jj][wF + 1]++;
             if (wI > 1 && in[i + (in[i] == '-')] == '0') cW[jj][wI]++;
@@ -2685,25 +2692,25 @@ static void text_split(const uint8_t *in, int64_t n, int R, int P, TextParts *ou
             fI[c] = cW[c][bw] ? bw : 1;
         }
     }
-    int32_t *M = malloc((size_t)rows * TMAXC * sizeof(int32_t));
+    int32_t *M = got(malloc((size_t)rows * ncol * sizeof(int32_t) + 1));
     uint8_t *sk = malloc(n + 1);
     int64_t k = 0, r = 0, start = 0;
     int j = 0;
     for (int64_t i = 0; i < n;) {
         if (in[i] == R) {
-            for (int c = j; c < TMAXC; c++) M[r * TMAXC + c] = r ? M[(r - 1) * TMAXC + c] : 0;
+            for (int c = j; c < ncol; c++) M[r * ncol + c] = r ? M[(r - 1) * ncol + c] : 0;
             sk[k++] = in[i++];
             r++; j = 0; start = i;
             continue;
         }
         int64_t v;
         int wI, wF, len = 0;
-        if (j < TMAXC && (i == start || in[i - 1] < '0' || in[i - 1] > '9'))
+        if (j < ncol && (i == start || in[i - 1] < '0' || in[i - 1] > '9'))
             len = text_token(in, i, n, &v, &wI, &wF);
         if (len) {
             char t[32];
             if (text_render(v, fI[j], fF[j], t) == len && !memcmp(t, in + i, len)) {
-                M[r * TMAXC + j++] = (int32_t)v;
+                M[r * ncol + j++] = (int32_t)v;
                 sk[k++] = (uint8_t)P;
                 i += len;
                 continue;
@@ -2716,7 +2723,7 @@ static void text_split(const uint8_t *in, int64_t n, int R, int P, TextParts *ou
         }
         sk[k++] = in[i++];
     }
-    for (int c = j; c < TMAXC; c++) M[r * TMAXC + c] = r ? M[(r - 1) * TMAXC + c] : 0;
+    for (int c = j; c < ncol; c++) M[r * ncol + c] = r ? M[(r - 1) * ncol + c] : 0;
     out->M = M; out->sk = sk; out->k = k; out->ncol = ncol;
     out->rows = r + 1;                                // not all that were counted: a point that ends rows is also in numbers
 }
@@ -2730,7 +2737,7 @@ static int text_derived(const uint8_t *in, int64_t n, int R) {
     if (t.ncol >= 3 && t.ncol <= DV_MAXC) {
         int64_t *X[TMAXC];
         Derived dv[DV_MAXC];
-        for (int c = 0; c < t.ncol; c++) { X[c] = malloc(8 * (size_t)t.rows); for (int64_t r = 0; r < t.rows; r++) X[c][r] = t.M[r * TMAXC + c]; }
+        for (int c = 0; c < t.ncol; c++) { X[c] = malloc(8 * (size_t)t.rows); for (int64_t r = 0; r < t.rows; r++) X[c][r] = t.M[r * t.ncol + c]; }
         nd = dv_find(X, t.ncol, t.rows, dv);
         g_like.C = t.ncol; g_like.n = nd; g_like.rows = t.rows;
         memcpy(g_like.d, dv, sizeof(Derived) * (size_t)nd);
@@ -2758,7 +2765,7 @@ static void text_encode(const uint8_t *in, int64_t n, int R, Buf *out) {
         uint8_t *b = malloc((size_t)rows * ncol * 4 + 1);
         for (int64_t t = 0; t < rows; t++)
             for (int c = 0; c < ncol; c++) {
-                uint32_t u = (uint32_t)M[t * TMAXC + c];
+                uint32_t u = (uint32_t)M[t * ncol + c];
                 uint8_t *p = b + (t * ncol + c) * 4;
                 p[0] = u; p[1] = u >> 8; p[2] = u >> 16; p[3] = u >> 24;
             }
@@ -2781,14 +2788,15 @@ static void text_decode(Rd *rd, uint8_t *out, int64_t n) {
     bwt_decode_raw(rd, sk, k);
     int64_t rows = 1;
     for (int64_t i = 0; i < k; i++) rows += sk[i] == R;
+    must(rows * ncol <= text_most(n));
     uint8_t *b = NULL;
     if (ncol) {
         b = got(malloc((size_t)rows * ncol * 4 + 1));
         num_decode(rd, b, rows * ncol * 4);
     }
-    int64_t o = 0, r = 0;
+    int64_t o = 0, r = 0, i = 0;
     int j = 0;
-    for (int64_t i = 0; i < k && o < n; i++) {
+    for (; i < k && o < n; i++) {
         if (sk[i] == R) { out[o++] = (uint8_t)R; r++; j = 0; continue; }
         if (sk[i] != P) { out[o++] = sk[i]; continue; }
         must(j < ncol);
@@ -2796,11 +2804,12 @@ static void text_decode(Rd *rd, uint8_t *out, int64_t n) {
         int32_t v = (int32_t)((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
         char t[32];
         int len = text_render(v, fI[j], fF[j], t);
-        if (o + len > n) len = (int)(n - o);
+        must(len <= n - o);
         memcpy(out + o, t, len);
         o += len;
         j++;
     }
+    must(o == n && i == k);                              // else some of what is given back would never have been written
     free(sk); free(b);
 }
 
@@ -2839,6 +2848,7 @@ static void cm_encode(const uint8_t *in, int64_t n, int R, Buf *out) {
 
 static void cm_decode(Rd *r, uint8_t *out, int64_t n) {
     int R = (int)get_in(r, 1, 1 << 20), S = (int)get_in(r, 1, 16), bad[16];
+    must(n / S <= 1 << 28);                              // a weight in reccm.h grows a little with each decision that was certain, and has room for so many
     int64_t per = (n / S + R - 1) / R * R, size[16];
     const uint8_t *at[16];
     for (int k = 0; k < S; k++) size[k] = get_u64(r);
@@ -4785,7 +4795,7 @@ static int64_t text_whole(int by, const EnCodes *codes, const uint8_t *in, int64
     int64_t m = n;
     if (by == TEXT_TOKENS) tokens_encode(in, n, &a); else if (by == TEXT_LAST) mix_encode(in, n, 0, &a); else m = words_last(codes, in, n, &a);
     const int64_t size = a.n;
-    if (size <= table) keep(in, n, m, by, a); else free(a.p);
+    if (size <= table && m <= n) keep(in, n, m, by, a); else free(a.p);
     return size;
 }
 static int text_best(const uint8_t *in, int64_t n, EnCodes *codes) {
@@ -4947,11 +4957,14 @@ static void text_by(int by, const EnCodes *codes, const uint8_t *in, int64_t n, 
         uint8_t *t = malloc(2 * n + 32);
         int64_t covered;
         const int64_t m = en_encode_all(codes, in, n, t, &covered);
-        put_u64(out, PATH_WORDS); put_u64(out, codes->list); put(out, codes->mask, 16); put_u64(out, m);
-        put_u64(out, PATH_BWT); put_u64(out, READ_LAST);
-        mix_encode(t, m, 0, out);
+        if (m <= n) {                                        // else it would take more memory to restore than a block may. No file was seen for which that is so
+            put_u64(out, PATH_WORDS); put_u64(out, codes->list); put(out, codes->mask, 16); put_u64(out, m);
+            put_u64(out, PATH_BWT); put_u64(out, READ_LAST);
+            mix_encode(t, m, 0, out);
+            free(t);
+            return;
+        }
         free(t);
-        return;
     }
     put_u64(out, PATH_BWT); put_u64(out, READ_LAST);
     mix_encode(in, n, 0, out);
@@ -5399,7 +5412,7 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
             }
             free(u);
             const int text_too = g_prose || !control_bytes(in, n, 8), both = !g_trial && n <= 1 << 16 && !g_prose && !looks_like_text(in, n);
-            if (low * 100 < plain * (text_too || both ? 98 : WORDS_ELSE)) {   // the predictor for what isn't text gains less by them; short data is tried without them too
+            if (m[best] <= n && low * 100 < plain * (text_too || both ? 98 : WORDS_ELSE)) {   // the predictor for what isn't text gains less by them; short data is tried without them too
                 c.list = best;
                 free(t[!best]);
                 put_u64(out, PATH_WORDS);
@@ -5525,10 +5538,11 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
     if (depth < 2 && n >= 4096) {   // floats that are whole numbers of a hidden unit
         UnCol c[UN_MOST];
         int R = 0, head = 0;
-        const int nc = un_find(in, n, g_known.p, g_known.np, &R, &head, c);
+        int nc = un_find(in, n, g_known.p, g_known.np, &R, &head, c);
+        uint8_t *t = nc ? got(malloc(2 * n + 1024)) : NULL;
+        const int64_t m = nc ? un_take(in, n, R, head, c, nc, t) : 0;
+        if (m > n) { nc = 0; free(t); }                      // many values that are none: that saves nothing, and takes more memory to restore
         if (nc) {
-            uint8_t *t = malloc(2 * n + 1024);
-            const int64_t m = un_take(in, n, R, head, c, nc, t);
             put_u64(out, PATH_UNIT);
             put_u64(out, R); put_u64(out, head); put_u64(out, nc); put_u64(out, m);
             for (int i = 0; i < nc; i++) {
@@ -5605,7 +5619,7 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
     NumText nt;
     int64_t tn;
     uint8_t *diff = !placed && pl.path == PATH_BWT && pl.mode != READ_COLUMNS ? diff_encode(in, n, pl, &nt, &tn) : NULL;
-    if (diff && g_held + tn > g_hold_most) { free(diff); diff = NULL; }
+    if (diff && (tn > nt_most(n) || g_held + tn > g_hold_most)) { free(diff); diff = NULL; }
     if (diff) holds(tn);
     const int prose = g_prose;
     if (diff) {
@@ -5779,7 +5793,7 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
         c.list = (int)(get_u64(r) % EN_LISTS);
         memcpy(c.mask, get_bytes(r, 16), 16);
         en_codes(&c);
-        const int64_t m = get_in(r, 0, 2 * n + 32);
+        const int64_t m = get_in(r, 0, n);
         uint8_t *d = hold(m);
         decompress_body(r, d, m, 3);
         en_decode(&c, d, m, out, n);
@@ -5827,7 +5841,7 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     }
     else if (path == PATH_UNIT && depth < 2) {
         const int64_t R = (int64_t)get_u64(r), head = (int64_t)get_u64(r), nc = (int64_t)get_u64(r), m = (int64_t)get_u64(r);
-        if (R < 4 || R > 512 || head < 0 || head >= R || head > n || nc < 1 || nc > UN_MOST || m < 0 || m > 2 * n + 1024) bad_stream();
+        if (R < 4 || R > 512 || head < 0 || head >= R || head > n || nc < 1 || nc > UN_MOST || m < 0 || m > n) bad_stream();
         UnCol c[UN_MOST];
         for (int i = 0, from = 0; i < nc; i++) {
             c[i].at = (int)get_in(r, from, R);
@@ -5863,7 +5877,7 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
         t.mode = (int)get_in(r, NT_BYTE, NT_FIELD); t.K = (int)get_in(r, 0, 9); t.mark = (int)get_in(r, 0, 255);
         const uint8_t *esc = get_bytes(r, 32);
         for (int b = 0; b < 256; b++) t.esc[b] = esc[b / 8] >> (b % 8) & 1;
-        const int64_t m = get_in(r, 0, 3 * n + 64);
+        const int64_t m = get_in(r, 0, nt_most(n));
         uint8_t *d = hold(m);
         NtState *s = got(malloc(sizeof *s));
         decompress_body(r, d, m, 4);
@@ -5907,8 +5921,9 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
             must((count += c[i].count) <= n / 8 + 1 && (rows += c[i].rows) <= n / 8);
         }
         decompress_body(r, out, n, 3);
-        for (int i = 0; i < chains; i++) { must(lk_sound(out, n, &c[i])); lk_chain(out, &c[i], 1); }
-        for (int i = 0; i < chains; i++) if (c[i].rows) { must(lk_sound(out, n, &c[i])); lk_table(out, &c[i], 1); }
+        // The last step of packing is undone first, so that this holds for any chains, also if they lay across each other.
+        for (int i = chains; i--;) { must(lk_sound(out, n, &c[i])); lk_chain(out, &c[i], 1); }
+        for (int i = chains; i--;) if (c[i].rows) { must(lk_sound(out, n, &c[i])); lk_table(out, &c[i], 1); }
         free(c);
     }
     else if (path == PATH_SPELLED && depth == 0) spelled_decode(r, out, n);

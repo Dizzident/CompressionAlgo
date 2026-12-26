@@ -1,0 +1,165 @@
+-- How many samples the runs of blocks have, whatever the stream: no more than there are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.choices.specs use Tree, ask, bind, decoded, done, whole
+from Rattle.choices.specs.Always use Always, always-after, always-any, always-bind, always-decoded
+from Rattle.lapped.specs use begun, block, eased, flat, follow, moved, onward, rest, rests, silent, size_of, sound, step, stretches, summed
+from Rattle.lapped.types use Lapped, Shape, Shared, Stretch, Track
+use Rattle.waves.specs as wide
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from RattleIeee.Float use Float
+from native.Bool use ltb, ltb-eq-false_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+-- How many samples all runs have.
+unfoldable pub total : List (List ℕ) → ℕ
+total [] = 0
+total (s ∷ ss) = length s + total ss
+
+total-append : (a : List (List ℕ)) (s : List ℕ) → total (a ++ [ s ]) ≡ total a + length s
+unfolding total
+total-append [] s = omega
+total-append (x ∷ a) s = omega (total-append a s)
+
+-- What always has P has Q too, if that follows.
+always-so : {A : Type 0} (P Q : A → Type 0) (t : Tree A) → ((a : A) → P a → Q a) → Always P t → Always Q t
+always-so P Q (done a) so h = so a h
+always-so P Q (ask p f) so h = λ b. always-so P Q (f b) so (h b)
+always-so P Q (whole f) so h = λ c small. always-so P Q (f c) so (h c small)
+
+rests-long : (n i recent : ℕ) (out : List ℕ) (sum : List Float) (x : Shared) → Always (λ (r : List ℕ × Shared). length r.0 ≡ length out + n) (rests n i recent out sum x)
+unfolding rests
+rests-long zero i recent out sum x = omega
+rests-long (suc n) i recent out sum x =
+    always-after (λ (r : List ℕ × Shared). length r.0 ≡ length out + suc n) (rest (wide.at sum i) recent x) (λ r. rests n (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1)
+      (λ r.
+        always-so (λ (q : List ℕ × Shared). length q.0 ≡ length (out ++ [ r.0.0 ]) + n) (λ (q : List ℕ × Shared). length q.0 ≡ length out + suc n)
+          (rests n (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1) (λ q e. omega (e, length-append out [ r.0.0 ]))
+          (rests-long n (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1))
+
+-- Where a run of blocks is: it began at `from`, and its last center lies between that and n.
+abbrev Along : ℕ → ℕ → Track → Type 0
+Along from n t = (from ≤ t.to) × (t.to ≤ n) × (t.to ≤ t.center)
+
+abbrev Went : ℕ → ℕ → Option (Track × Lapped) → Type 0
+Went from n None = ⊤
+Went from n (Some a) = (from ≤ a.0.to) × (a.0.to ≤ n)
+
+step-goes : (from n : ℕ) (short long : Shape) (t : Track) (l : Lapped) → Along from n t → t.center ≤ n → Always (λ (r : Track × Lapped). Along from n r.0) (step short long t l)
+unfolding step
+step-goes from n short long t l h le = go t.long
+  where
+    go : (b : Bool) → Always (λ (r : Track × Lapped). Along from n r.0)
+        (cond b (bind (block long t.center true t.left l.long l.shared) (λ r. done (moved t r.0, record l { long = r.1; shared = r.2 })))
+          (bind (block short t.center false t.left l.short l.shared) (λ r. done (moved t r.0, record l { short = r.1; shared = r.2 }))))
+    go true = always-after (λ (r : Track × Lapped). Along from n r.0) (block long t.center true t.left l.long l.shared) _ (λ r. (omega h, le, omega))
+    go false = always-after (λ (r : Track × Lapped). Along from n r.0) (block short t.center false t.left l.short l.shared) _ (λ r. (omega h, le, omega))
+
+follow-goes : (m from n : ℕ) (short long : Shape) (t : Track) (l : Lapped) → Along from n t → Always (Went from n) (follow m short long n t l)
+unfolding follow
+follow-goes zero from n short long t l h = (h.0, h.1)
+follow-goes (suc m) from n short long t l h = go (λ t l along. follow-goes m from n short long t l along) (ltb n t.center) refl
+  where
+    go : ((t : Track) (l : Lapped) → Along from n t → Always (Went from n) (follow m short long n t l)) → (b : Bool) → ltb n t.center ≡ b → Always (Went from n) (cond b (done None) (bind (step short long t l) (λ r. follow m short long n r.0 r.1)))
+    go ih true e = tt
+    go ih false e =
+        always-bind (λ (r : Track × Lapped). Along from n r.0) (Went from n) (step short long t l) (λ r. follow m short long n r.0 r.1)
+          (step-goes from n short long t l h ((ltb-eq-false_iff n t.center).0 e)) (λ r along. ih r.0 r.1 along)
+
+-- With the samples of the runs so far, and those from `at` on.
+abbrev Room : ℕ → ℕ → List (List ℕ) → Option (List (List ℕ)) → Type 0
+Room n at all None = ⊤
+Room n at all (Some ss) = total ss ≤ total all + (n - at)
+
+room-less : (n at from to : ℕ) (all : List (List ℕ)) (row : List ℕ) (o : Option (List (List ℕ))) → at ≤ from → from ≤ to → to ≤ n → length row ≡ to - from →
+    Room n to (all ++ [ row ]) o → Room n at all o
+room-less n at from to all row None a b c e h = tt
+room-less n at from to all row (Some ss) a b c e h = omega (h, total-append all row, e, a, b, c)
+
+stretches-fit : (rs : List Stretch) (short long : Shape) (n at : ℕ) (all : List (List ℕ)) (l : Lapped) → at ≤ n → Always (Room n at all) (stretches rs short long n at all l)
+unfolding stretches onward
+stretches-fit [] short long n at all l le = omega
+stretches-fit (r ∷ rs) short long n at all l le = go (λ at all l le. stretches-fit rs short long n at all l le) (ltb (n - at) r.skip) refl
+  where
+    from : ℕ
+    from = at + r.skip
+    after : ℕ → List (List ℕ) → Lapped → Tree (Option (List (List ℕ)))
+    after at all l = stretches rs short long n at all l
+    Rest : Type 0
+    Rest = (at : ℕ) (all : List (List ℕ)) (l : Lapped) → at ≤ n → Always (Room n at all) (after at all l)
+    next : Rest → from ≤ n → (o : Option (Track × Lapped)) → Went from n o → Always (Room n at all) (onward after from all o)
+    next ih le None w = tt
+    next ih le (Some a) w =
+        let m = summed wide.waves a.0 a.1 in
+        always-bind (λ (b : List ℕ × Shared). length b.0 ≡ length {A = ℕ} [] + (a.0.to - from)) (Room n at all) (rests (a.0.to - from) from 0 [] m.sum m.shared)
+          (λ b. after a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 })) (rests-long (a.0.to - from) from 0 [] m.sum m.shared)
+          (λ b e.
+            always-so (Room n a.0.to (all ++ [ b.0 ])) (Room n at all) (after a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 }))
+              (λ o h. room-less n at from a.0.to all b.0 o omega w.0 w.1 (omega e) h) (ih a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 }) w.1))
+    go : Rest → (b : Bool) → ltb (n - at) r.skip ≡ b → Always (Room n at all) (cond b (done None) (bind (follow r.count short long n (begun at r) l) (onward after from all)))
+    go ih true e = tt
+    go ih false e =
+        let le : from ≤ n = omega ((ltb-eq-false_iff (n - at) r.skip).0 e, le) in
+        always-bind (Went from n) (Room n at all) (follow r.count short long n (begun at r) l) (onward after from all)
+          (follow-goes r.count from n short long (begun at r) l (omega, le, omega)) (next ih le)
+
+-- All runs together have no more samples than there are.
+pub sound-fits : (short long : Shape) (n : ℕ) (rs : List Stretch) (d : List ℕ) (ss : List (List ℕ)) → sound short long n rs d ≡ Some ss → total ss ≤ n
+unfolding total
+sound-fits short long n rs d ss e =
+    go (decoded t d) refl e
+  where
+    t : Tree (Option (List (List ℕ)))
+    t = stretches rs short long n 0 [] (silent n)
+    go : (o : Option (Option (List (List ℕ)))) → decoded t d ≡ o → flat o ≡ Some ss → total ss ≤ n
+    go None e f = absurd (cc f)
+    go (Some o) e f =
+        let h : Room n 0 [] o = always-decoded (Room n 0 []) t d o (stretches-fit rs short long n 0 [] (silent n) omega) e in
+        omega (subst (Room n 0 []) f h)
+
+-- ---- a list of samples for each run
+
+abbrev Rows : ℕ → Option (List (List ℕ)) → Type 0
+Rows m None = ⊤
+Rows m (Some ss) = length ss ≡ m
+
+stretches-rows : (rs : List Stretch) (short long : Shape) (n at : ℕ) (all : List (List ℕ)) (l : Lapped) → Always (Rows (length all + length rs)) (stretches rs short long n at all l)
+unfolding stretches onward
+stretches-rows [] short long n at all l = omega
+stretches-rows (r ∷ rs) short long n at all l = go (λ at all l. stretches-rows rs short long n at all l) (ltb (n - at) r.skip)
+  where
+    want : Option (List (List ℕ)) → Type 0
+    want = Rows (length all + length (r ∷ rs))
+    after : ℕ → List (List ℕ) → Lapped → Tree (Option (List (List ℕ)))
+    after at all l = stretches rs short long n at all l
+    Rest : Type 0
+    Rest = (at : ℕ) (all : List (List ℕ)) (l : Lapped) → Always (Rows (length all + length rs)) (after at all l)
+    more : (row : List ℕ) (o : Option (List (List ℕ))) → Rows (length (all ++ [ row ]) + length rs) o → want o
+    more row None h = tt
+    more row (Some ss) h = omega (h, length-append all [ row ])
+    next : Rest → (o : Option (Track × Lapped)) → Always want (onward after (at + r.skip) all o)
+    next ih None = tt
+    next ih (Some a) =
+        let from = at + r.skip in
+        let m = summed wide.waves a.0 a.1 in
+        always-after want (rests (a.0.to - from) from 0 [] m.sum m.shared) (λ b. after a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 }))
+          (λ b. always-so (Rows (length (all ++ [ b.0 ]) + length rs)) want (after a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 })) (more b.0)
+              (ih a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 })))
+    go : Rest → (b : Bool) → Always want (cond b (done None) (bind (follow r.count short long n (begun at r) l) (onward after (at + r.skip) all)))
+    go ih true = tt
+    go ih false = always-after want (follow r.count short long n (begun at r) l) (onward after (at + r.skip) all) (next ih)
+
+pub sound-rows : (short long : Shape) (n : ℕ) (rs : List Stretch) (d : List ℕ) (ss : List (List ℕ)) → sound short long n rs d ≡ Some ss → length ss ≡ length rs
+sound-rows short long n rs d ss e =
+    go (decoded t d) refl e
+  where
+    t : Tree (Option (List (List ℕ)))
+    t = stretches rs short long n 0 [] (silent n)
+    go : (o : Option (Option (List (List ℕ)))) → decoded t d ≡ o → flat o ≡ Some ss → length ss ≡ length rs
+    go None e f = absurd (cc f)
+    go (Some o) e f =
+        let h : Rows (length {A = List ℕ} [] + length rs) o = always-decoded (Rows (length {A = List ℕ} [] + length rs)) t d o (stretches-rows rs short long n 0 [] (silent n)) e in
+        omega (subst (Rows (length {A = List ℕ} [] + length rs)) f h)

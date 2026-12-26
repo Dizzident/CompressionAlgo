@@ -1,0 +1,393 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Bytes foretold by the last bytes: `prototype/fast/lastcm.h`. Most of what comes next in text, code, logs and tables is what came after the
+//! same thing before. So each of 8 contexts remembers the last byte that followed it, the one before that, and how often it was the same in a
+//! row. A byte comes in up to three steps: inside a long match, does it go on? Else, is it the likeliest of the bytes remembered? Else its
+//! bits, foretold by counters and by the bytes remembered, which weights that learn mix.
+
+mod automata;
+mod born;
+mod fresh;
+
+use asking::{Asking, Place, Question};
+use automata::{coded, program};
+use choices::Source;
+use contexts::{Known, Memory};
+use lists::{at16, at8, float, whole};
+use matches::{Guess, Matches};
+use past::{Looks, Past};
+use spelling::{Before, Spelling};
+use std::num::MaybeNan;
+
+ghost { from Rattle.choices.specs use Reads, ended, start, walk };
+
+/// All that is learned.
+#[derive(Drop, Clone)]
+pub struct Last {
+    pub list: usize,
+    pub spelling: Spelling,
+    pub memory: Memory,
+    pub runs: Vec<u16>, // for each context by how often: how likely the last byte is, each of its bits, and those of the one before
+    pub asking: Asking,
+    pub past: Past,
+    pub matches: Matches,
+    pub state: usize, // the automaton's
+    pub turn: u32,
+}
+
+/// How many bits n has.
+fn long(n: usize) -> u32
+    ensures value { result ≡ specs.long 64 n }
+    ensures small { result ≤ 64 }
+{
+    let mut l: u32 = 0;
+    for k in 0..64u32 {
+        if n >> k > 0 {
+            l += 1;
+        }
+    }
+    l
+}
+
+fn within(b: u32, most: u32) -> u32
+    requires { 10 ≤ most }
+    ensures value { result ≡ specs.within b most }
+    ensures between { (10 ≤ result) × (result ≤ most) }
+{
+    if b < 10 { 10 } else if b > most { most } else { b }
+}
+
+/// log2 of the far matches' places for n bytes: one for 8 of them.
+pub fn reach(n: usize) -> u32
+    ensures value { result ≡ specs.reach n }
+    ensures small { result ≤ 22 }
+{
+    within(long(n).saturating_sub(3), 22)
+}
+
+/// A predictor for n bytes, of which it sees `own` itself.
+pub fn fresh(n: usize, own: usize, list: usize) -> Last
+    ensures value { result ≡ specs.fresh n own list }
+    ensures sound { specs.Sound result }
+{
+    let list = if list < 5 { list } else { 0 };
+    let b = long(n).saturating_sub(1);
+    let more = if n >= 2097152 { 1 } else { 0 };
+    let tb = within(b, 15 + more);
+    let lb = within(b, 16 + more);
+    let reach = reach(own);
+    Last {
+        list, spelling: fresh::spelling(list, tb), memory: fresh::memory(lb), runs: fresh::runs(list), asking: fresh::asking(list), past: past::nothing(),
+        matches: matches::fresh(tb - 1, reach), state: 0, turn: 0,
+    }
+}
+
+/// The same once more, for another part of the data.
+pub fn copy(m: &Last) -> Last
+    ensures { result ≡ m.now }
+{
+    m.clone()
+}
+
+// ---- a byte
+
+fn automaton(list: usize, state: usize, byte: u8) -> usize
+    ensures { result ≡ specs.automaton list state byte }
+{
+    if list == past::EVEN || list == past::TABLES {
+        return past::stepped(state, byte);
+    }
+    let i = state % 256 * 256 + byte as usize;
+    (if list == past::TEXT { coded(i) } else { program(i) }) as usize
+}
+
+/// After a byte: what the next one needs.
+fn next(m: &mut Last, out: &mut Vec<u8>, byte: u8)
+    requires { specs.Sound m.old }
+    ensures value { (m.new, out.new) ≡ specs.next m.old out.old byte }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    m.state = automaton(m.list, m.state, byte);
+    out.push(byte);
+    past::seen(&mut m.past, out, byte, m.list);
+    matches::follow(&mut m.matches, out, byte, m.past.c4);
+}
+
+/// What is known before a byte. `sure`: a long match says which one comes.
+#[derive(Drop)]
+struct Front {
+    look: Looks,
+    x: Vec<u32>,
+    l: Known,
+    sure: bool,
+    before: Before,
+}
+
+/// If the match has failed, the byte isn't `hint`.
+fn front(m: &mut Last, out: &[u8], hint: u8, failed: bool) -> Front
+    requires { specs.Sound m.old }
+    ensures value { (m.new, result) ≡ specs.front m.old out.now hint failed }
+    ensures sound { specs.Sound m.new }
+{
+    let len = m.matches.held.len;
+    let look = past::looks(&m.past, out, m.list);
+    let x = contexts::hashes(m.past.c4, m.past.c8, &look.f, m.list);
+    let mut l = contexts::known(&mut m.memory, &look, &x);
+    if failed {
+        l.no1 = hint as u32;
+    }
+    let before = Before {
+        last: (m.past.c4 % 256) as usize, pb: if len > 0 && !failed { 256 + hint as u32 } else { 0 }, len, old: matches::old(&m.matches.held, out),
+        state: m.state, by1: look.by1 as usize, by2: look.by2 as usize,
+    };
+    Front { look, x, l, sure: len >= 16 && !failed, before }
+}
+
+/// A byte by its bits, where no context has one to ask for.
+fn plainly(s: &mut Source<'_>, m: &mut Last, f: &Front) -> u8
+    requires { specs.Sound m.old }
+    ensures reads { Reads (specs.plainly m.old f.now) s.old s.new (result, m.new) }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, 0);
+    contexts::learned(&mut m.runs, &f.l, byte, true);
+    contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, byte);
+    byte
+}
+
+/// The same after the question q for `cand`. `out` is 256 more than a byte that is ruled out, or 0.
+fn instead(s: &mut Source<'_>, m: &mut Last, f: &Front, q: &Question, cand: u8, out: usize) -> u8
+    requires { specs.Sound m.old × ((q.now.set < 1024) × (q.now.last < 256)) }
+    ensures reads { Reads (specs.instead m.old f.now q.now cand out) s.old s.new (result, m.new) }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, out);
+    asking::answered(&mut m.asking, q, cand, byte == cand);
+    contexts::learned(&mut m.runs, &f.l, byte, true);
+    contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, byte);
+    byte
+}
+
+/// After a yes to the question for `cand`.
+fn granted(m: &mut Last, f: &Front, q: &Question, cand: u8)
+    requires { specs.Sound m.old × ((q.now.set < 1024) × (q.now.last < 256)) }
+    ensures value { m.new ≡ specs.granted m.old f.now q.now cand }
+    ensures sound { specs.Sound m.new }
+{
+    asking::answered(&mut m.asking, q, cand, true);
+    m.turn = m.turn.wrapping_add(1);
+    if m.turn % 4 == 0 {
+        contexts::learned(&mut m.runs, &f.l, cand, false);
+    }
+    contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, cand);
+}
+
+/// After a no: `cand` is ruled out.
+fn without(f: Front, hint: u8, cand: u8) -> Front
+    ensures { result ≡ specs.without f hint cand }
+{
+    let mut f = f;
+    f.l.no2 = cand as u32;
+    if hint == cand {
+        f.before.pb = 0;
+    }
+    f
+}
+
+/// Asks whether it is `cand`, and if not, for its bits.
+fn asked(s: &mut Source<'_>, m: &mut Last, f: Front, q: &Question, hint: u8, cand: u8) -> u8
+    requires { specs.Sound m.old × ((q.now.p < 4096) × ((q.now.set < 1024) × (q.now.last < 256))) }
+    ensures reads { Reads (specs.asked m.old f q.now hint cand) s.old s.new (result, m.new) }
+    ensures sound { specs.Sound m.new }
+{
+    if s.bit(q.p) {
+        granted(m, &f, q, cand);
+        return cand;
+    }
+    let f = without(f, hint, cand);
+    instead(s, m, &f, q, cand, 256 + cand as usize)
+}
+
+/// The next byte where no match goes on surely: by the bytes remembered, or by its bits. If the match has failed, it isn't `hint`.
+fn other(s: &mut Source<'_>, m: &mut Last, out: &[u8], hint: u8, failed: bool) -> u8
+    requires { specs.Sound m.old }
+    ensures reads { Reads (specs.other m.old out.now hint failed) s.old s.new (result, m.new) }
+    ensures sound { specs.Sound m.new }
+{
+    let f = front(m, out, hint, failed);
+    if !f.sure && !contexts::some_on(&f.l) {
+        return plainly(s, m, &f);
+    }
+    let cand = if f.sure { hint } else { contexts::likeliest(&m.runs, &f.l) };
+    let at = Place { pb: f.before.pb, len: f.before.len, state: f.before.state, last: f.before.last };
+    let q = asking::question(&m.asking, &m.runs, &f.l, cand, at);
+    if q.p >= 2867 { asked(s, m, f, &q, hint, cand) } else { instead(s, m, &f, &q, cand, 0) }
+}
+
+/// The next byte inside a long match, which learns from it.
+fn beside(s: &mut Source<'_>, m: &mut Last, out: &mut Vec<u8>, hint: u8, g: &Guess, failed: bool)
+    requires { specs.Sound m.old × ((g.now.p < 4096) × (g.now.w < 65536)) }
+    ensures reads { Reads (specs.beside m.old out.old hint g.now failed) s.old s.new (m.new, out.new) }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = other(s, m, out, hint, failed);
+    matches::learned(&mut m.matches.trust, g, byte == hint);
+    next(m, out, byte);
+}
+
+/// The next byte.
+fn one(s: &mut Source<'_>, m: &mut Last, out: &mut Vec<u8>)
+    requires { specs.Sound m.old }
+    ensures reads { Reads (specs.one m.old out.old) s.old s.new (m.new, out.new) }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    let h = m.matches.held;
+    let hint = at8(out, h.ptr);
+    if h.len < 12 {
+        let byte = other(s, m, out, hint, false);
+        next(m, out, byte);
+        return;
+    }
+    let g = matches::guess(&m.matches.trust, m.past.c4, hint, h.len);
+    if g.p < 3900 {
+        beside(s, m, out, hint, &g, false);
+        return;
+    }
+    if s.bit(g.p) {
+        matches::learned(&mut m.matches.trust, &g, true);
+        next(m, out, hint);
+        return;
+    }
+    beside(s, m, out, hint, &g, true);
+}
+
+// ---- all of them
+
+/// A number of n bits of which nothing is known.
+fn bits(s: &mut Source<'_>, n: u32) -> u32
+    requires { n ≤ 9 }
+    ensures reads { Reads (specs.bits n) s.old s.new result }
+    ensures small { result < 2 ^ n }
+{
+    let mut v: u32 = 0;
+    for k in 0..n {
+        v = v * 2 + if s.bit(2048) { 1 } else { 0 };
+    }
+    v
+}
+
+/// Whether the fields of a text are foretold by relations: where they end.
+fn related(s: &mut Source<'_>, m: &mut Last)
+    ensures reads { Reads (specs.related m.old) s.old s.new m.new }
+    ensures sound { specs.Sound m.old → specs.Sound m.new }
+{
+    if !s.bit(1024) {
+        return;
+    }
+    let end = if s.bit(3072) { 10 } else { 125 };
+    let w = bits(s, 3);
+    m.past.relates = true;
+    m.past.relations = relations::new(end, relations::ender(w as usize));
+}
+
+/// What is said of a text in front.
+fn begin_text(s: &mut Source<'_>, m: &mut Last)
+    requires { specs.Sound m.old }
+    ensures reads { Reads (specs.begin_text m.old) s.old s.new m.new }
+    ensures sound { specs.Sound m.new }
+{
+    m.past.counts = s.bit(2048);
+    related(s, m);
+}
+
+/// The length of the records in one more block, which is mostly that of those before.
+fn stride(s: &mut Source<'_>, was: u16) -> u16
+    ensures { Reads (specs.stride was) s.old s.new result }
+{
+    if s.bit(1024) {
+        let l = bits(s, 9);
+        return if l < 2 { 2 } else { l as u16 };
+    }
+    was
+}
+
+/// That of each block, of which `from` are known.
+fn strides(s: &mut Source<'_>, old: &[u16], from: usize, to: usize) -> Vec<u16>
+    ensures { Reads (specs.strides old.now from to) s.old s.new result }
+{
+    let mut was: u16 = if from > 0 { at16(old, from - 1) } else { 4 };
+    let mut all: Vec<u16> = Vec::new();
+    for b in 0..from {
+        all.push(at16(old, b));
+    }
+    for b in from..to {
+        was = stride(s, was);
+        all.push(was);
+    }
+    all.push(4);
+    all.push(4);
+    all
+}
+
+/// What is said in front of tables: the length of their records in each block.
+fn begin_tables(s: &mut Source<'_>, m: &mut Last, from: usize, n: usize)
+    requires { specs.Sound m.old }
+    ensures reads { Reads (specs.begin_tables m.old from n) s.old s.new m.new }
+    ensures sound { specs.Sound m.new }
+{
+    let steps = strides(s, &m.past.steps, from / 4096, n.saturating_add(4095) / 4096);
+    let step = at16(&steps, from / 4096) as u32;
+    m.past.steps = steps;
+    m.past.marks.step = step;
+    m.past.marks.into = if step > 0 { (from % step as usize) as u32 } else { 0 };
+}
+
+/// What is said of the data in front.
+fn begin(s: &mut Source<'_>, m: &mut Last, from: usize, n: usize)
+    requires { specs.Sound m.old }
+    ensures reads { Reads (specs.begin m.old from n) s.old s.new m.new }
+    ensures sound { specs.Sound m.new }
+{
+    if m.list == past::TEXT && from == 0 {
+        begin_text(s, m);
+        return;
+    }
+    if m.list == past::TABLES {
+        begin_tables(s, m, from, n);
+    }
+}
+
+/// Before byte i: at every 256th, how fast the weights learn from there on.
+fn paced(m: &mut Last, i: usize)
+    ensures value { m.new ≡ specs.paced m.old i }
+    ensures sound { specs.Sound m.old → specs.Sound m.new }
+{
+    if i % 256 == 0 {
+        let part = float(0x46800000) / whole((i % 4294967296) as i64 + 16384);
+        m.spelling.weights.speed = (if m.list == past::TEXT { float(0x3bc49ba6) } else { float(0x3c83126f) }) + float(0x3ccccccd) * part;
+    }
+}
+
+/// Goes on with `out` up to n bytes. False if the stream is too short for that.
+pub fn bytes(input: &[u8], n: usize, m: &mut Last, out: &mut Vec<u8>) -> bool
+    requires { specs.Sound m.old }
+    ensures all { specs.given result m.new out.new ≡ ended (walk (specs.bytes n m.old out.old) (start input.now)) }
+    ensures long { result ≡ true → length out.old ≤ n → length out.new ≡ n }
+    ensures sound { specs.Sound m.new }
+{
+    let mut s = Source::new(input);
+    let from = out.len();
+    begin(&mut s, m, from, n);
+    for i in from..n {
+        if i % 256 == 0 && s.over() {
+            return false;
+        }
+        paced(m, i);
+        one(&mut s, m, out);
+    }
+    !s.over()
+}

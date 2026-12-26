@@ -1,0 +1,385 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Traits.Cmp use IsAtMost, IsSorted, nat_cmp
+from Rattle.headers.specs use put_word
+from Rattle.links.specs use
+    Each, From, Got, Others, Rising, Small, Step, Upto, backward, chain, each, field, first, follow, forth, last_first, least, lower, more_chains, more_fields, next_one, one, one_field, one_of, onward, over, places, record_of,
+    plus, restore, row, row_with, rows, rows_back, rows_forth, store, thing, things, way_of, when, word
+from Rattle.links.types use Chain, Field
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb
+from native.List use drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, length, length-append, length-set, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, Permᴰ, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.List.Permᴰ use cons, nil, swap, trans
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub through : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+through x f a e = ap (λ x. follow x f) e
+
+pub stopped : {A B : Type 0} (x : Option A) (f : A → Option B) → x ≡ None → follow x f ≡ None
+stopped x f e = ap (λ x. follow x f) e
+
+-- ---- lengths
+
+pub put_word-length : (d : List ℕ) (i v : ℕ) (big : Bool) → length (put_word d i v big) ≡ length d
+unfolding put_word
+put_word-length d i v big = grind (length-set)
+
+pub field-length : (d : List ℕ) (was now k : ℕ) (f : Field) (big forth : Bool) → length (field d was now k f big forth) ≡ length d
+unfolding field
+field-length d was now k f big forth = grind (put_word-length)
+
+pub store-length : (was now : ℕ) (big own : Bool) (all : List Field) (k : ℕ) (d : List ℕ) → length (store was now big own all k d) ≡ length d
+unfolding store
+store-length was now big own [] k d = refl
+store-length was now big own (f ∷ all) k d =
+    store-length was now big own all (k + 1) (cond (one_of f own) (field d was now k f big true) d) ∙ one (one_of f own)
+  where
+    one : (b : Bool) → length (cond b (field d was now k f big true) d) ≡ length d
+    one true = field-length d was now k f big true
+    one false = refl
+
+pub restore-length : (was now : ℕ) (big own : Bool) (all : List Field) (k : ℕ) (d : List ℕ) → length (restore was now big own all k d) ≡ length d
+unfolding restore
+restore-length was now big own [] k d = refl
+restore-length was now big own (f ∷ all) k d = one (one_of f own) (restore-length was now big own all (k + 1) d)
+  where
+    e : List ℕ
+    e = restore was now big own all (k + 1) d
+    one : (b : Bool) → length e ≡ length d → length (cond b (field e was now k f big false) e) ≡ length d
+    one true h = field-length e was now k f big false ∙ h
+    one false h = h
+
+pub record_of-length : (was now : ℕ) (big forth : Bool) (all : List Field) (d : List ℕ) → length (record_of was now big forth all d) ≡ length d
+unfolding record_of
+record_of-length was now big true all d = store-length was now big false all 0 (store was now big true all 0 d) ∙ store-length was now big true all 0 d
+record_of-length was now big false all d = restore-length was now big true all 0 (restore was now big false all 0 d) ∙ restore-length was now big false all 0 d
+
+-- ---- places of records
+
+abbrev pub one_place : ℕ → List ℕ → Chain → ℕ → List ℕ → ℕ → Option (List ℕ)
+one_place n d c p all q = places n d c q (all ++ [ p ])
+
+pub places-next : (k : ℕ) (d : List ℕ) (c : Chain) (p : ℕ) (all : List ℕ) → 0 < k → places k d c p all ≡ follow (next_one d p c) (one_place (k - 1) d c p all)
+unfolding places
+places-next zero d c p all lt = absurd omega
+places-next (suc k) d c p all lt = ap (λ m. follow (next_one d p c) (one_place m d c p all)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub places-end : (k : ℕ) (d : List ℕ) (c : Chain) (p : ℕ) (all : List ℕ) → k ≡ 0 → places k d c p all ≡ Some all
+unfolding places
+places-end k d c p all e = ap (λ k. places k d c p all) e
+
+pub upto-more : (n : ℕ) (all : List ℕ) (p : ℕ) → Upto n all → p ≤ n → Upto n (all ++ [ p ])
+upto-more n [] p u le = (le, tt)
+upto-more n (q ∷ all) p u le = (u.0, upto-more n all p u.1 le)
+
+pub upto-at : (n : ℕ) (all : List ℕ) (i p : ℕ) → Upto n all → get_elem? all i ≡ Some p → p ≤ n
+upto-at n [] i p u e = absurd (grind_qf only (e))
+upto-at n (q ∷ all) zero p u e = grind_qf only (u.0, e)
+upto-at n (q ∷ all) (suc i) p u e = upto-at n all i p u.1 e
+
+-- ---- fields of a record
+
+pub store-next : (was now : ℕ) (big own : Bool) (f : Field) (all : List Field) (k : ℕ) (d : List ℕ) →
+    store was now big own (f ∷ all) k d ≡ store was now big own all (k + 1) (cond (one_of f own) (field d was now k f big true) d)
+unfolding store
+store-next was now big own f all k d = refl
+
+pub store-none : (was now : ℕ) (big own : Bool) (k : ℕ) (d : List ℕ) → store was now big own [] k d ≡ d
+unfolding store
+store-none was now big own k d = refl
+
+pub restore-none : (was now : ℕ) (big own : Bool) (all : List Field) (k i : ℕ) (d : List ℕ) → length all ≤ i → restore was now big own (drop i all) k d ≡ d
+unfolding restore
+restore-none was now big own all k i d le = ap (λ a. restore was now big own a k d) (drop_of_length-le all le)
+
+pub restore-next : (was now : ℕ) (big own : Bool) (all : List Field) (k : ℕ) (f : Field) (d : List ℕ) → get_elem? all k ≡ Some f →
+    let e = restore was now big own (drop (k + 1) all) (k + 1) d in restore was now big own (drop k all) k d ≡ cond (one_of f own) (field e was now k f big false) e
+unfolding restore
+restore-next was now big own all k f d e = ap (λ a. restore was now big own a k d) (drop_next all k e)
+
+pub others-at : (all : List Field) (i : ℕ) (f : Field) → Others all → get_elem? all i ≡ Some f → f.other < 1073741824
+others-at [] i f o e = absurd (grind_qf only (e))
+others-at (g ∷ all) zero f o e = grind_qf only (o.0, e)
+others-at (g ∷ all) (suc i) f o e = others-at all i f o.1 e
+
+pub others-more : (all : List Field) (f : Field) → Others all → f.other < 1073741824 → Others (all ++ [ f ])
+others-more [] f o lt = (lt, tt)
+others-more (g ∷ all) f o lt = (o.0, others-more all f o.1 lt)
+
+-- ---- records
+
+pub backward-none : (c : Chain) (was : ℕ) (at : List ℕ) (i : ℕ) (d : List ℕ) → length at ≤ i → backward c was (drop i at) d ≡ d
+unfolding backward
+backward-none c was at i d le = ap (λ a. backward c was a d) (drop_of_length-le at le)
+
+pub backward-next : (c : Chain) (was : ℕ) (at : List ℕ) (i p : ℕ) (d : List ℕ) → get_elem? at i ≡ Some p →
+    backward c was (drop i at) d ≡ record_of (was + first c) (p + first c) c.big true c.fields (backward c p (drop (i + 1) at) d)
+unfolding backward
+backward-next c was at i p d e = ap (λ a. backward c was a d) (drop_next at i e)
+
+pub over-backward : (c : Chain) (at : List ℕ) (i : ℕ) (d : List ℕ) → i ≤ 1 → (i ≡ 0 → length at ≡ 0) → backward c (get_or at (i - 1) 0) (drop i at) d ≡ over c true at d
+unfolding over backward
+over-backward c [] i d le none = backward-none c (get_or [] (i - 1) 0) [] i d omega
+over-backward c (p ∷ at) zero d le none = absurd (let e : length (p ∷ at) ≡ 0 = none refl in omega e)
+over-backward c (p ∷ at) (suc zero) d le none = refl
+over-backward c (p ∷ at) (suc (suc i)) d le none = absurd omega
+
+pub onward-next : (c : Chain) (was p : ℕ) (at d : List ℕ) → onward c was (p ∷ at) d ≡ onward c p at (record_of (was + first c) (p + first c) c.big false c.fields d)
+unfolding onward
+onward-next c was p at d = refl
+
+pub onward-none : (c : Chain) (was : ℕ) (d : List ℕ) → onward c was [] d ≡ d
+unfolding onward
+onward-none c was d = refl
+
+pub over-first : (c : Chain) (p : ℕ) (at d : List ℕ) → over c false (p ∷ at) d ≡ onward c p at d
+unfolding over
+over-first c p at d = refl
+
+pub over-none : (c : Chain) (forth : Bool) (d : List ℕ) → over c forth [] d ≡ d
+unfolding over
+over-none c forth d = refl
+
+-- ---- things
+
+pub things-next : (d : List ℕ) (c : Chain) (p : ℕ) (at : List ℕ) → things d c (p ∷ at) ≡ cond (ltb 0 (word d (p + 4) c.big)) [ thing d c p ] [] ++ things d c at
+unfolding things
+things-next d c p at = refl
+
+pub things-none : (d : List ℕ) (c : Chain) → things d c [] ≡ []
+unfolding things
+things-none d c = refl
+
+-- ---- rows
+
+pub rows_back-none : (all : List ℕ) (c : Chain) (d : List ℕ) → rows_back 0 all c d ≡ d
+unfolding rows_back
+rows_back-none all c d = refl
+
+pub rows_back-next : (n : ℕ) (all : List ℕ) (c : Chain) (d : List ℕ) → rows_back (n + 1) all c d ≡ row all c false (c.table + 8 * (n + 1)) (rows_back n all c d)
+unfolding rows_back
+rows_back-next n all c d = ap (λ m. rows_back m all c d) (let e : n + 1 ≡ suc n = omega in e)
+
+pub rows_forth-none : (n : ℕ) (all : List ℕ) (c : Chain) (d : List ℕ) → n ≡ 0 → rows_forth n all c d ≡ d
+unfolding rows_forth
+rows_forth-none n all c d e = ap (λ n. rows_forth n all c d) e
+
+pub rows_forth-next : (n : ℕ) (all : List ℕ) (c : Chain) (d : List ℕ) → 0 < n → rows_forth n all c d ≡ rows_forth (n - 1) all c (row all c true (c.table + 8 * n) d)
+unfolding rows_forth
+rows_forth-next zero all c d lt = absurd omega
+rows_forth-next (suc n) all c d lt =
+    ap (λ m. rows_forth n all c (row all c true (c.table + 8 * m) d)) (let e : n + 1 ≡ suc n = omega in e)
+      ∙ ap (λ m. rows_forth m all c (row all c true (c.table + 8 * suc n) d)) (let e : n ≡ suc n - 1 = omega in e)
+
+-- ---- all chains
+
+pub each-next : (step : Step) (c : Chain) (all : List Chain) (d : List ℕ) → each step (c ∷ all) d ≡ follow (step c d) (each step all)
+unfolding each
+each-next step c all d = refl
+
+pub each-none : (step : Step) (d : List ℕ) → each step [] d ≡ Some d
+unfolding each
+each-none step d = refl
+
+pub last-none : (step : Step) (all : List Chain) (i : ℕ) (d : List ℕ) → length all ≤ i → last_first step (drop i all) d ≡ Some d
+unfolding last_first
+last-none step all i d le = ap (λ a. last_first step a d) (drop_of_length-le all le)
+
+pub last-next : (step : Step) (all : List Chain) (i : ℕ) (c : Chain) (d : List ℕ) → get_elem? all i ≡ Some c →
+    last_first step (drop i all) d ≡ follow (last_first step (drop (i + 1) all) d) (step c)
+unfolding last_first
+last-next step all i c d e = ap (λ a. last_first step a d) (drop_next all i e)
+
+-- Where one step can't be done, the whole can't.
+pub last-stopped : (step : Step) (all : List Chain) (i : ℕ) (d : List ℕ) → last_first step (drop i all) d ≡ None → last_first step all d ≡ None
+unfolding last_first
+last-stopped step all zero d e = e
+last-stopped step [] (suc i) d e = e
+last-stopped step (c ∷ all) (suc i) d e = stopped (last_first step all d) (step c) (last-stopped step all i d e)
+
+pub each-at : (all : List Chain) (i : ℕ) (c : Chain) → Each all → get_elem? all i ≡ Some c → Small c
+each-at [] i c s e = absurd (grind_qf only (e))
+each-at (x ∷ all) zero c s e = subst Small (let same : x ≡ c = cc e in same) s.0
+each-at (x ∷ all) (suc i) c s e = each-at all i c s.1 e
+
+pub each-more : (all : List Chain) (c : Chain) → Each all → Small c → Each (all ++ [ c ])
+each-more [] c s small = (small, tt)
+each-more (x ∷ all) c s small = (s.0, each-more all c s.1 small)
+
+-- ---- reading them
+
+abbrev pub one_more : (n count : ℕ) → List Field → Field × List ℕ → Option (List Field × List ℕ)
+one_more n count all f = more_fields n count (all ++ [ f.0 ]) f.1
+
+pub fields-next : (k count : ℕ) (all : List Field) (l : List ℕ) → 0 < k → more_fields k count all l ≡ follow (one_field count l) (one_more (k - 1) count all)
+unfolding more_fields
+fields-next zero count all l lt = absurd omega
+fields-next (suc k) count all l lt = ap (λ m. follow (one_field count l) (one_more m count all)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub fields-end : (k count : ℕ) (all : List Field) (l : List ℕ) → k ≡ 0 → more_fields k count all l ≡ Some (all, l)
+unfolding more_fields
+fields-end k count all l e = ap (λ k. more_fields k count all l) e
+
+abbrev pub next_chain : (left n count rows : ℕ) → List Chain → Chain × List ℕ → Option (List Chain × List ℕ)
+next_chain left n count rows all c =
+    cond (leb c.0.count (n / 8 + 1 - count) && leb c.0.rows (n / 8 - rows)) (more_chains left n (count + c.0.count) (rows + c.0.rows) (all ++ [ c.0 ]) c.1) None
+
+pub chains-next : (k n count rows : ℕ) (all : List Chain) (l : List ℕ) → 0 < k → more_chains k n count rows all l ≡ follow (one n l) (next_chain (k - 1) n count rows all)
+unfolding more_chains
+chains-next zero n count rows all l lt = absurd omega
+chains-next (suc k) n count rows all l lt = ap (λ m. follow (one n l) (next_chain m n count rows all)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub chains-end : (k n count rows : ℕ) (all : List Chain) (l : List ℕ) → k ≡ 0 → more_chains k n count rows all l ≡ Some (all, l)
+unfolding more_chains
+chains-end k n count rows all l e = ap (λ k. more_chains k n count rows all l) e
+
+-- ---- the first field, and ways
+
+pub first-few : (c : Chain) → first c ≤ 4
+first-few c = grind
+
+pub way-at : (all : List Field) (k : ℕ) (f : Field) → get_elem? all k ≡ Some f → way_of all k ≡ f.way
+way-at [] k f e = absurd (grind_qf only (e))
+way-at (g ∷ all) zero f e = grind_qf only (e)
+way-at (g ∷ all) (suc k) f e = way-at all k f e
+
+pub onward-end : (begun : Bool) (c : Chain) (was : ℕ) (d : List ℕ) → cond begun (onward c was [] d) (over c false [] d) ≡ d
+onward-end true c was d = onward-none c was d
+onward-end false c was d = over-none c false d
+
+-- ---- the least one of those that are further on
+
+pub upto-weak : (n m : ℕ) (l : List ℕ) → n ≤ m → Upto n l → Upto m l
+upto-weak n m [] le u = tt
+upto-weak n m (p ∷ l) le u = (omega (le, u.0), upto-weak n m l le u.1)
+
+pub from-weak : (n m : ℕ) (l : List ℕ) → m ≤ n → From n l → From m l
+from-weak n m [] le u = tt
+from-weak n m (p ∷ l) le u = (omega (le, u.0), from-weak n m l le u.1)
+
+pub rising-from : (l : List ℕ) (i v : ℕ) → Rising l → get_elem? l i ≡ Some v → From v (drop i l)
+rising-from [] i v r e = absurd (grind_qf only (e))
+rising-from (w ∷ l) zero v r e = let same : w ≡ v = grind_qf only (e) in (omega same, subst (λ v. From v l) same r.0)
+rising-from (w ∷ l) (suc i) v r e = rising-from l i v r.1 e
+
+pub from-at : (n : ℕ) (l : List ℕ) (i v : ℕ) → From n l → get_elem? l i ≡ Some v → n ≤ v
+from-at n [] i v f e = absurd (grind_qf only (e))
+from-at n (w ∷ l) zero v f e = grind_qf only (f.0, e)
+from-at n (w ∷ l) (suc i) v f e = from-at n l i v f.1 e
+
+pub rising-upto : (l : List ℕ) (i v : ℕ) → Rising l → get_elem? l i ≡ Some v → Upto v (take (suc i) l)
+rising-upto [] i v r e = absurd (grind_qf only (e))
+rising-upto (w ∷ l) zero v r e = (let same : w ≡ v = grind_qf only (e) in omega same, tt)
+rising-upto (w ∷ l) (suc i) v r e = (from-at w l i v r.0 e, rising-upto l i v r.1 e)
+
+-- None of the first ones is further on.
+pub least-low : (to : ℕ) (l : List ℕ) (i : ℕ) → Upto (to * 4294967296 + 4294967295) (take i l) → least to l ≡ least to (drop i l)
+unfolding least
+least-low to l zero u = refl
+least-low to [] (suc i) u = refl
+least-low to (v ∷ l) (suc i) u =
+    ap (λ (b : Bool). lower (cond b (Some v) None) (least to l)) (let no : ltb to (v / 4294967296) ≡ false = grind only (u.0) in no) ∙ least-low to l i u.1
+
+abbrev pub NotUnder : ℕ → Option ℕ → Type 0
+NotUnder v None = ⊤
+NotUnder v (Some w) = v ≤ w
+
+not-under : (v : ℕ) (a b : Option ℕ) → NotUnder v a → NotUnder v b → NotUnder v (lower a b)
+not-under v None b x y = y
+not-under v (Some a) None x y = x
+not-under v (Some a) (Some b) x y = grind only (x, y)
+
+least-from : (to v : ℕ) (l : List ℕ) → From v l → NotUnder v (least to l)
+unfolding least
+least-from to v [] f = tt
+least-from to v (w ∷ l) f = not-under v (cond (ltb to (w / 4294967296)) (Some w) None) (least to l) (one (ltb to (w / 4294967296))) (least-from to v l f.1)
+  where
+    one : (b : Bool) → NotUnder v (cond b (Some w) None)
+    one true = f.0
+    one false = tt
+
+lower-first : (v : ℕ) (b : Option ℕ) → NotUnder v b → lower (Some v) b ≡ Some v
+lower-first v None n = refl
+lower-first v (Some w) n = ap (λ (b : Bool). let x : Option ℕ = Some (cond b v w) in x) ((leb-eq-true_iff v w).1 n)
+
+pub least-first : (to : ℕ) (l : List ℕ) (i v : ℕ) → Rising l → From (to * 4294967296 + 4294967296) (drop i l) → get_elem? l i ≡ Some v → least to (drop i l) ≡ Some v
+unfolding least
+least-first to [] i v r f e = absurd (grind_qf only (e))
+least-first to (w ∷ l) zero v r f e =
+    ap (λ (b : Bool). lower (cond b (Some w) None) (least to l)) (let yes_ : ltb to (w / 4294967296) ≡ true = grind only (f.0) in yes_)
+      ∙ lower-first w (least to l) (least-from to w l r.0) ∙ e
+least-first to (w ∷ l) (suc i) v r f e = least-first to l i v r.1 f e
+
+pub least-none : (to : ℕ) (l : List ℕ) (i : ℕ) → length l ≤ i → least to (drop i l) ≡ None
+unfolding least
+least-none to l i le = ap (least to) (drop_of_length-le l le)
+
+-- ---- sorting
+
+pub rising : (l : List ℕ) → IsSorted nat_cmp l → Rising l
+rising [] s = tt
+rising (v ∷ l) s = (go l (λ j w e. at_most v w (s 0 (suc j) v w omega refl e)), rising l (λ i j x y lt. s (suc i) (suc j) x y (omega lt)))
+  where
+    at_most : (v w : ℕ) → IsAtMost nat_cmp v w → v ≤ w
+    at_most v w n = grind
+    go : (l : List ℕ) → ((j w : ℕ) → get_elem? l j ≡ Some w → v ≤ w) → From v l
+    go [] h = tt
+    go (w ∷ l) h = (h 0 w refl, go l (λ j. h (suc j)))
+
+lower-swap : (a b c : Option ℕ) → lower a (lower b c) ≡ lower b (lower a c)
+lower-swap None b c = refl
+lower-swap (Some a) None c = refl
+lower-swap (Some a) (Some b) None = grind
+lower-swap (Some a) (Some b) (Some c) = grind
+
+-- The order of the things doesn't matter.
+pub least-moved : (to : ℕ) {l m : List ℕ} → Permᴰ l m → least to l ≡ least to m
+unfolding least
+least-moved to nil = refl
+least-moved to (cons {a = a} {b = b} {l₁ = l} {l₂ = m} e p) =
+    ap (λ v. lower (cond (ltb to (v / 4294967296)) (Some v) None) (least to l)) e ∙ ap (lower (cond (ltb to (b / 4294967296)) (Some b) None)) (least-moved to p)
+least-moved to (swap {a = a} {b = b} {a' = c} {b' = d} {l = l} e f) =
+    lower-swap (cond (ltb to (a / 4294967296)) (Some a) None) (cond (ltb to (b / 4294967296)) (Some b) None) (least to l)
+      ∙ ap (λ v. lower (cond (ltb to (v / 4294967296)) (Some v) None) (lower (cond (ltb to (a / 4294967296)) (Some a) None) (least to l))) f
+      ∙ ap (λ v. lower (cond (ltb to (c / 4294967296)) (Some c) None) (lower (cond (ltb to (v / 4294967296)) (Some v) None) (least to l))) e
+least-moved to (trans p q) = least-moved to p ∙ least-moved to q
+
+pub rows_back-moved : (n : ℕ) {l m : List ℕ} (c : Chain) (d : List ℕ) → Permᴰ l m → rows_back n l c d ≡ rows_back n m c d
+unfolding rows_back row
+rows_back-moved zero c d p = refl
+rows_back-moved (suc n) {l} {m} c d p =
+    ap (λ e. row_with c false (c.table + 8 * (n + 1)) e (least (plus (word e (c.table + 8 * (n + 1) - 8) c.big) c.to) l)) (rows_back-moved n c d p)
+      ∙ let e = rows_back n m c d in ap (row_with c false (c.table + 8 * (n + 1)) e) (least-moved (plus (word e (c.table + 8 * (n + 1) - 8) c.big) c.to) p)
+
+pub rows_forth-moved : (n : ℕ) {l m : List ℕ} (c : Chain) (d : List ℕ) → Permᴰ l m → rows_forth n l c d ≡ rows_forth n m c d
+unfolding rows_forth row
+rows_forth-moved zero c d p = refl
+rows_forth-moved (suc n) {l} {m} c d p =
+    ap (λ o. rows_forth n l c (row_with c true (c.table + 8 * (n + 1)) d o)) (least-moved (plus (word d (c.table + 8 * (n + 1) - 8) c.big) c.to) p)
+      ∙ rows_forth-moved n c (row_with c true (c.table + 8 * (n + 1)) d (least (plus (word d (c.table + 8 * (n + 1) - 8) c.big) c.to) m)) p
+
+pub rows-moved : {l m : List ℕ} (c : Chain) (forth : Bool) (d : List ℕ) → Permᴰ l m → rows l c forth d ≡ rows m c forth d
+unfolding rows
+rows-moved c true d p = rows_forth-moved (c.rows - 1) c d p
+rows-moved c false d p = rows_back-moved (c.rows - 1) c d p
+
+-- ---- what comes after
+
+abbrev pub some_over : Chain → Bool → List ℕ → List ℕ → Option (List ℕ)
+some_over c forth d at = Some (over c forth at d)
+
+abbrev pub some_things : List ℕ → Chain → List ℕ → Option (List ℕ)
+some_things d c at = Some (things d c at)
+
+abbrev pub some_rows : Chain → Bool → List ℕ → List ℕ → Option (List ℕ)
+some_rows c forth d all = Some (rows all c forth d)
+
+pub get_or-at : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+get_or-at [] i v e = absurd (grind_qf only (e))
+get_or-at (w ∷ l) zero v e = grind_qf only (e)
+get_or-at (w ∷ l) (suc i) v e = get_or-at l i v e
+
+abbrev pub all_chains : ℕ → ℕ × List ℕ → Option (List Chain × List ℕ)
+all_chains n many = more_chains many.0 n 0 0 [] many.1

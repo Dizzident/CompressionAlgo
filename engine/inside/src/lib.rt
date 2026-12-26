@@ -5,10 +5,13 @@
 //! `prototype/fast/fast.c`. How it was packed begins with a number, the path, and each path reads the rest in its own way. Some hold
 //! data that was packed by another path.
 //!
-//! The paths that are here so far: 0, data as it is; 2, tables of numbers, but not those of sound frames that lap over each other; 3,
-//! pictures; 12, data of at most four byte values; 14, rows of bits; 15, floats that are whole numbers of a hidden unit; 16, numbers turned round;
-//! 18, numbers as their ranks among those that occur; and 26, pieces that were packed each by itself. Data of any other path is
-//! refused.
+//! The paths that are here so far: 0, data as it is; 1, long repeats; 2, tables of numbers, and sound that a lossy codec made of blocks
+//! that lap over each other; 3, pictures; 4, data that was sorted, or foretold by the bytes just before; 5, lines of text
+//! with their numbers in a table; 8, distances that were stored as
+//! places; 9, numbers in text as differences from the ones before; 11, common English words as codes; 12, data of at most four byte values;
+//! 14, rows of bits; 15, floats that are whole numbers of a hidden unit; 16, numbers turned round; 18, numbers as their ranks among those
+//! that occur; 19, jumps in machine code that were stored as places; 20, chains of records that hold places of each other; 21, decimals
+//! with only the digits that say something; and 26, pieces that were packed each by itself. Data of any other path is refused.
 
 use blocks::{backwards, check_sum, four, join, number, Inside};
 
@@ -17,6 +20,12 @@ ghost { from std.List use reverse };
 
 /// How deep paths may hold each other.
 pub const DEEPEST: u32 = 64;
+
+/// The depth of the bytes around rows. They are stored or sorted: no path stands there that holds others.
+pub const EDGE: u32 = 5;
+
+/// How many tables may stand within each other. Only sound holds one, for the samples that no run of its blocks covers.
+pub const NESTED: u32 = 16;
 
 /// The most bytes that are packed at once.
 pub const LONGEST_BLOCK: u64 = 1 << 26;
@@ -57,6 +66,8 @@ pub enum Bad {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Stored,
+    Repeated,
+    Sorted,
     Cut,
     Turned,
     Few,
@@ -65,6 +76,14 @@ pub enum Kind {
     United,
     Tabled,
     Pictured,
+    Placed,
+    Jumped,
+    Linked,
+    Differing,
+    Worded,
+    Shortened,
+    Lined,
+    Recorded,
     Refused,
 }
 
@@ -73,8 +92,14 @@ pub enum Kind {
 fn kind(path: u64, inner: bool, depth: u32) -> Kind
     ensures { result ≡ specs.kind path inner depth }
 {
-    if path == 0 {
+    if depth >= EDGE && path != 0 && path != 4 {
+        Kind::Refused
+    } else if path == 0 {
         Kind::Stored
+    } else if path == 1 {
+        Kind::Repeated
+    } else if path == 4 {
+        Kind::Sorted
     } else if path == 26 && depth == 0 && !inner {
         Kind::Cut
     } else if path == 16 && depth < 2 {
@@ -91,6 +116,22 @@ fn kind(path: u64, inner: bool, depth: u32) -> Kind
         Kind::Tabled
     } else if path == 3 {
         Kind::Pictured
+    } else if path == 8 && depth < 4 {
+        Kind::Placed
+    } else if path == 19 && depth < 4 {
+        Kind::Jumped
+    } else if path == 20 && depth < 4 {
+        Kind::Linked
+    } else if path == 9 && depth < 4 {
+        Kind::Differing
+    } else if path == 11 && depth < 3 {
+        Kind::Worded
+    } else if path == 21 && depth == 0 {
+        Kind::Shortened
+    } else if path == 5 {
+        Kind::Lined
+    } else if path == 6 {
+        Kind::Recorded
     } else {
         Kind::Refused
     }
@@ -148,6 +189,42 @@ fn stored(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
     let end = at + n as usize;
     join(out, &r[at..end]);
     Some(end)
+}
+
+/// Data with long repeats taken out.
+fn repeated(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.repeated n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.repeated n (drop at r.now) ≡ None }
+{
+    let (d, e) = repeats::restore(r, at, n as usize)?;
+    join(out, &d);
+    Some(e)
+}
+
+/// Data that was sorted by what comes after each byte, or whose bytes were foretold by those just before.
+fn sorted(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.sorted n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.sorted n (drop at r.now) ≡ None }
+{
+    let (d, e) = either::restore(r, at, n as usize)?;
+    join(out, &d);
+    Some(e)
+}
+
+/// Bytes in records, foretold by what stands above them and before them.
+fn recorded(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.recorded n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.recorded n (drop at r.now) ≡ None }
+{
+    let (d, e) = columns::restore(r, at, n as usize)?;
+    join(out, &d);
+    Some(e)
 }
 
 /// Pieces, one after the other: their number, 2 or more, and for each its length, its packed length, and how it was packed.
@@ -352,7 +429,7 @@ fn can(len: u64, head: u64, count: u64, m: u64, n: u64) -> bool
     requires { n ≤ 1073741824 }
     ensures { result ≡ specs.can len head count m n }
 {
-    4 <= len && (len <= 512 && (head < len && (head <= n && (1 <= count && (count <= 32 && m <= 2 * n + 1024)))))
+    4 <= len && (len <= 512 && (head < len && (head <= n && (1 <= count && (count <= 32 && m <= n)))))
 }
 
 /// Records with columns of floats, which are sent as whole numbers of a unit. Another path packed what is sent.
@@ -377,17 +454,17 @@ fn united(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &
     Some(e)
 }
 
-/// A table of numbers. Another path packed the bytes that stand around its rows. The lists of the values that its columns have take room.
-fn tabled(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+/// A table of numbers. The bytes that stand around its rows are stored or sorted. The lists of the values that its columns have take room.
+fn table(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
     requires start { at ≤ length r.now }
     requires small { n ≤ 1073741824 }
-    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.tabled (specs.body left inner 4 room) room n (drop at r.now)) r.now e out.old out.new }
-    ensures refused { result ≡ None → specs.tabled (specs.body left inner 4 room) room n (drop at r.now) ≡ None }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.table (specs.body left inner 5 room) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.table (specs.body left inner 5 room) room n (drop at r.now) ≡ None }
 {
     let (h, i) = numbers(r, at, 6);
     let s = tables::shape(&h, n)?;
     let (o, j) = tables::odd(r, i, &s)?;
-    let (d, k) = held(r, j, n - (s.rows * (s.w * s.count)) as u64, room, left, inner, 4)?;
+    let (d, k) = held(r, j, n - (s.rows * (s.w * s.count)) as u64, room, left, inner, EDGE)?;
     let (x, e) = tables::table(r, k, &s, &o, room)?;
     join(out, &d[..s.head]);
     join(out, &x);
@@ -395,20 +472,173 @@ fn tabled(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &
     Some(e)
 }
 
-/// A picture. Another path packed the bytes that stand around its rows.
+/// Sound that a lossy codec made of blocks that lap over each other. The samples that no run of blocks covers are a table again, and
+/// `nest` says how many more may stand in that one.
+fn sounded(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, nest: u32, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given {
+        (e : ℕ) → result ≡ Some e →
+          specs.Gave (specs.sounded (specs.body left inner 5 room) (specs.tabled nest (specs.body left inner 5 room) room) n (drop at r.now)) r.now e out.old out.new
+    }
+    ensures refused { result ≡ None → specs.sounded (specs.body left inner 5 room) (specs.tabled nest (specs.body left inner 5 room) room) n (drop at r.now) ≡ None }
+{
+    let (f, i) = sounds::front(r, at, n as usize)?;
+    let (d, j) = held(r, i, n - (2 * f.count) as u64, room, left, inner, EDGE)?;
+    let mut more: Vec<u8> = Vec::new();
+    let e = tabled(r, j, (2 * sounds::left(&f)) as u64, room, left, inner, nest, &mut more)?;
+    join(out, &d[..f.head]);
+    join(out, &sounds::together(&f, &more));
+    join(out, &d[f.head..]);
+    Some(e)
+}
+
+/// A table of numbers, or such sound, which has 0 where the width of a number stands. `nest` is how many of these may still be within each
+/// other.
+fn tabled(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, nest: u32, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.tabled nest (specs.body left inner 5 room) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.tabled nest (specs.body left inner 5 room) room n (drop at r.now) ≡ None }
+{
+    let (w, i) = number(r, at);
+    if w != 0 {
+        return table(r, at, n, room, left, inner, out);
+    }
+    if nest == 0 {
+        return None;
+    }
+    sounded(r, i, n, room, left, inner, nest - 1, out)
+}
+
+/// A picture. The bytes that stand around its rows are stored or sorted.
 fn pictured(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
     requires start { at ≤ length r.now }
     requires small { n ≤ 1073741824 }
-    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.pictured (specs.body left inner 4 room) n (drop at r.now)) r.now e out.old out.new }
-    ensures refused { result ≡ None → specs.pictured (specs.body left inner 4 room) n (drop at r.now) ≡ None }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.pictured (specs.body left inner 5 room) n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.pictured (specs.body left inner 5 room) n (drop at r.now) ≡ None }
 {
     let (h, i) = numbers(r, at, 5);
     let s = grid::shape(&h, n)?;
-    let (d, k) = held(r, i, n - (s.rows * (s.w * (s.count * s.wide))) as u64, room, left, inner, 4)?;
+    let (d, k) = held(r, i, n - (s.rows * (s.w * (s.count * s.wide))) as u64, room, left, inner, EDGE)?;
     let (x, e) = grid::pixels(r, k, &s)?;
     join(out, &d[..s.head]);
     join(out, &x);
     join(out, &d[s.head..]);
+    Some(e)
+}
+
+/// Data whose distances were stored as places. They become distances again when another path has given the data.
+fn placed(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.placed (specs.body left inner 4 room) n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.placed (specs.body left inner 4 room) n (drop at r.now) ≡ None }
+{
+    let (t, i) = places::way(r, at)?;
+    let (d, e) = held(r, i, n, room, left, inner, 4)?;
+    join(out, &places::moved(&t, &d, false));
+    Some(e)
+}
+
+/// Machine code whose jumps were stored as places.
+fn jumped(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.jumped (specs.body left inner 4 room) n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.jumped (specs.body left inner 4 room) n (drop at r.now) ≡ None }
+{
+    let (all, i) = jumps::jumps(r, at)?;
+    let (mut d, e) = held(r, i, n, room, left, inner, 4)?;
+    jumps::back(&mut d, &all);
+    join(out, &d);
+    Some(e)
+}
+
+/// Data with chains of records that hold places of each other.
+fn linked(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.linked (specs.body left inner 3 room) n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.linked (specs.body left inner 3 room) n (drop at r.now) ≡ None }
+{
+    let (all, i) = links::chains(r, at, n as usize)?;
+    let (mut d, e) = held(r, i, n, room, left, inner, 3)?;
+    if !links::back(&mut d, &all) {
+        return None;
+    }
+    join(out, &d);
+    Some(e)
+}
+
+/// Text with numbers that were stored as differences from the ones before. It has a length of its own as it is stored, as in the next two.
+fn differing(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.differing (specs.body left inner 4) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.differing (specs.body left inner 4) room n (drop at r.now) ≡ None }
+{
+    let (t, i) = differences::way(r, at, n as usize)?;
+    let m = t.size as u64;
+    if m > room {
+        return None;
+    }
+    let (d, e) = held(r, i, m, room - m, left, inner, 4)?;
+    let x = differences::restore(&t, &d, n as usize)?;
+    join(out, &x);
+    Some(e)
+}
+
+/// Text whose common words were stored as codes.
+fn worded(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.worded (specs.body left inner 3) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.worded (specs.body left inner 3) room n (drop at r.now) ≡ None }
+{
+    let (t, i) = words::way(r, at, n as usize)?;
+    let m = t.size as u64;
+    if m > room {
+        return None;
+    }
+    let (d, e) = held(r, i, m, room - m, left, inner, 3)?;
+    let x = words::restore(&t, &d, n as usize)?;
+    join(out, &x);
+    Some(e)
+}
+
+/// Text whose decimals were stored without the digits that follow from the others.
+fn shortened(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.shortened (specs.body left inner 0) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.shortened (specs.body left inner 0) room n (drop at r.now) ≡ None }
+{
+    let (t, i) = decimals::way(r, at, n as usize)?;
+    let m = t.size as u64;
+    if m > room {
+        return None;
+    }
+    let (d, e) = held(r, i, m, room - m, left, inner, 0)?;
+    let x = decimals::restore(&t, &d, n as usize)?;
+    join(out, &x);
+    Some(e)
+}
+
+/// Lines of text whose numbers stand apart, in a table. `room` doesn't count the text with the marks and the table: with the limits that `lines`
+/// sets for both, they take at most three times what comes out, and 512 bytes.
+fn lined(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.lined (specs.body left inner 5) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.lined (specs.body left inner 5) room n (drop at r.now) ≡ None }
+{
+    let (t, i) = lines::way(r, at, n)?;
+    let (d, i) = sorted::raw(r, i, t.size)?;
+    let size = lines::table(&t, &d, n)?;
+    let mut table: Vec<u8> = Vec::new();
+    let e = if size == 0 { i } else { tabled(r, i, size, room, left, inner, NESTED, &mut table)? };
+    join(out, &lines::restore(&t, &d, &table, n as usize)?);
     Some(e)
 }
 
@@ -425,14 +655,24 @@ fn body(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, depth: u
     let (path, i) = number(r, at);
     match kind(path, inner, depth) {
         Kind::Stored => stored(r, i, n, out),
+        Kind::Repeated => repeated(r, i, n, out),
+        Kind::Sorted => sorted(r, i, n, out),
         Kind::Cut => cut(r, i, n, room, left - 1, out),
         Kind::Turned => turn(r, i, n, room, left - 1, inner, depth, out),
         Kind::Few => letters(r, i, n, out),
         Kind::Bits => rows(r, i, n, out),
         Kind::Ranked => ranked(r, i, n, room, left - 1, inner, out),
         Kind::United => united(r, i, n, room, left - 1, inner, out),
-        Kind::Tabled => tabled(r, i, n, room, left - 1, inner, out),
+        Kind::Tabled => tabled(r, i, n, room, left - 1, inner, NESTED, out),
         Kind::Pictured => pictured(r, i, n, room, left - 1, inner, out),
+        Kind::Placed => placed(r, i, n, room, left - 1, inner, out),
+        Kind::Jumped => jumped(r, i, n, room, left - 1, inner, out),
+        Kind::Linked => linked(r, i, n, room, left - 1, inner, out),
+        Kind::Differing => differing(r, i, n, room, left - 1, inner, out),
+        Kind::Worded => worded(r, i, n, room, left - 1, inner, out),
+        Kind::Shortened => shortened(r, i, n, room, left - 1, inner, out),
+        Kind::Lined => lined(r, i, n, room, left - 1, inner, out),
+        Kind::Recorded => recorded(r, i, n, out),
         Kind::Refused => None,
     }
 }

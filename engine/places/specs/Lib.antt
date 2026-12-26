@@ -1,0 +1,92 @@
+-- Path 8 of prototype/fast/fast.c: `way l` is how fields were changed, and what comes after it; `whole t forth d` is the data with places for
+-- distances, or with distances for places if forth is false.
+
+pub mod Lemmas
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+pub from Rattle.headers.specs use after, follow, get, taken, told, value, when, within, Within
+from Rattle.places.types use Way
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+abbrev pub with_all : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Way'
+with_all wide big scale phase bits =
+    when (not (eqb wide 3)) (follow (taken 32 bits.1) (λ a. Some (record { wide = wide; big = eqb big 1; scale = scale; phase = phase; bits = bits.0; after = a.0 }, a.1)))
+
+abbrev pub with_phase : ℕ → ℕ → ℕ → ℕ × List ℕ → Way'
+with_phase wide big scale phase = follow (within 1 (8 * wide) phase.1) (with_all wide big scale phase.0)
+
+abbrev pub with_scale : ℕ → ℕ → ℕ × List ℕ → Way'
+with_scale wide big scale = follow (within 0 1048576 scale.1) (with_phase wide big scale.0)
+
+abbrev pub with_big : ℕ → ℕ × List ℕ → Way'
+with_big wide big = follow (within 1 1048576 big.1) (with_scale wide big.0)
+
+abbrev pub with_wide : ℕ × List ℕ → Way'
+with_wide wide = follow (within 0 1 wide.1) (with_big wide.0)
+
+unfoldable pub way : List ℕ → Way'
+way l = follow (within 2 4 l) with_wide
+
+-- What the bounds promise.
+abbrev pub Fit : Way → Type 0
+Fit t = (1 ≤ t.bits) × (t.bits ≤ 8 * t.wide) × ((t.wide ≡ 2) ⊎ (t.wide ≡ 4)) × (t.scale ≤ 1048576) × (1 ≤ t.scale)
+
+abbrev pub Sound : Option (Way × ℕ) → Type 0
+Sound None = ⊤
+Sound (Some got) = Fit got.0
+
+-- ---- one field
+
+-- Does a field that begins at p follow the byte c?
+unfoldable pub follows : Way → ℕ → ℕ → Bool
+follows t c p = eqb (get t.after (c / 8) / 2 ^ (c % 8) % 2) 1 && (ltb t.scale 2 || eqb (p % t.scale) t.phase)
+
+-- The number that the first bytes of l are, after k of them.
+unfoldable pub read : Way → List ℕ → ℕ → ℕ
+read t l zero = 0
+read t l (suc k) = (read t l k * 256 + get l (cond t.big k (t.wide - 1 - k))) % 4294967296
+
+-- Its bytes, the first k.
+unfoldable pub laid : Way → ℕ → ℕ → List ℕ
+laid t v zero = []
+laid t v (suc k) = laid t v k ++ [ v / 2 ^ (8 * cond t.big (t.wide - 1 - k) k) % 256 ]
+
+abbrev pub range : ℕ → ℕ
+range wide = cond (eqb wide 2) 65536 4294967296
+
+-- The low bits of v, with their sign, as a number of so many bytes.
+unfoldable pub signed : ℕ → ℕ → ℕ → ℕ
+signed v bits wide =
+    let half = 2 ^ (bits - 1) in
+    let low = v % (2 * half) in
+    cond (leb 32 bits) (v % range wide) (cond (leb half low) ((low + (range wide - 2 * half)) % range wide) (low % range wide))
+
+abbrev pub place : Way → ℕ → ℕ
+place t p = cond (ltb 0 t.scale) (p / t.scale) 0 % 4294967296
+
+-- The number of a field at p, stored the other way.
+unfoldable pub changed : Way → ℕ → ℕ → Bool → ℕ
+changed t v p forth = cond (eqb (signed v t.bits t.wide) v) (signed (cond forth (v + place t p) (v + 4294967296 - place t p)) t.bits t.wide) v
+
+-- ---- all of them
+
+-- l begins at p; n: at most so many steps.
+unfoldable pub moved : ℕ → Way → Bool → ℕ → List ℕ → List ℕ
+moved zero t forth p l = l
+moved (suc n) t forth p [] = []
+moved (suc n) t forth p (c ∷ l) =
+    c ∷ cond (leb t.wide (length l) && follows t c (p + 1)) (laid t (changed t (read t l t.wide) (p + 1) forth) t.wide ++ moved n t forth (p + 1 + t.wide) (drop t.wide l)) (moved n t forth (p + 1) l)
+
+unfoldable pub whole : Way → Bool → List ℕ → List ℕ
+whole t forth d = moved (length d) t forth 0 d

@@ -1,0 +1,202 @@
+-- The other way: `comes-back` says that a text comes back from any pieces that say it, and `way-back` that what is written of how it was done says that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.headers.specs.Writing use within-put
+from Rattle.reading.specs.Writing use taken-back
+from Rattle.words.specs use after, by, codes, fits, follow, get, going, listed, raised, restore, restore_with, said, step, taken, two, value, way, when, with_mask, with_size, within, word
+from Rattle.words.specs.Lemmas use by-alone, by-capital, by-next, by-one, by-two, by-zero, going-end, going-next, joined, raised-length, said-is, through
+from Rattle.words.types use Way, prose-LIST, technical-LIST
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop_left, length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A word is said by one byte or by two.
+pub data Said : Type 0 where
+  short : ℕ → Said
+  long : ℕ → ℕ → Said
+
+-- A text is made of bytes that say themselves, bytes behind the code that says so, words, and words behind the code for a capital.
+pub data Piece : Type 0 where
+  plain : ℕ → Piece
+  escaped : ℕ → ℕ → Piece
+  small : Said → Piece
+  large : ℕ → Said → Piece
+
+-- What is stored.
+abbrev pub bytes_of : Said → List ℕ
+bytes_of (short a) = [ a ]
+bytes_of (long a b) = [ a, b ]
+
+abbrev pub stored : Piece → List ℕ
+stored (plain c) = [ c ]
+stored (escaped e c) = [ e, c ]
+stored (small w) = bytes_of w
+stored (large g w) = g ∷ bytes_of w
+
+abbrev pub all_stored : List Piece → List ℕ
+all_stored [] = []
+all_stored (p ∷ ps) = stored p ++ all_stored ps
+
+mod _ (words : List (List ℕ)) (is : List ℕ) where
+  -- Which word it is.
+  abbrev pub number : Said → ℕ
+  number (short a) = get is a - 3
+  number (long a b) = 8 + (get is a - 11) * 108 + (get is b - 11)
+
+  -- The text that a piece stands for.
+  abbrev pub told : Piece → List ℕ
+  told (plain c) = [ c ]
+  told (escaped e c) = [ c ]
+  told (small w) = raised false (word words (number w))
+  told (large g w) = raised true (word words (number w))
+
+  abbrev pub all_told : List Piece → List ℕ
+  all_told [] = []
+  all_told (p ∷ ps) = told p ++ all_told ps
+
+  -- The bytes are codes of the kinds that they have to be, and there is such a word.
+  abbrev pub Coded : Said → Type 0
+  Coded (short a) = (3 ≤ get is a) × (get is a < 11) × (get is a - 3 < length words)
+  Coded (long a b) = (11 ≤ get is a) × (11 ≤ get is b) × (8 + (get is a - 11) * 108 + (get is b - 11) < length words)
+
+  abbrev pub Good : Piece → Type 0
+  Good (plain c) = get is c ≡ 0
+  Good (escaped e c) = get is e ≡ 1
+  Good (small w) = Coded w
+  Good (large g w) = (get is g ≡ 2) × Coded w
+
+  abbrev pub All_good : List Piece → Type 0
+  All_good [] = ⊤
+  All_good (p ∷ ps) = Good p × All_good ps
+
+  fitting : (w room : ℕ) → w < length words → length (word words w) ≤ room → fits words w room ≡ true
+  unfolding fits
+  fitting w room lt le = let y : (ltb w (length words) && leb (length (word words w)) room) ≡ true = grind_qf only (lt, le) in y
+
+  word-step : (w : Said) (room : ℕ) (capital : Bool) (rest : List ℕ) → Coded w → length (word words (number w)) ≤ room →
+      step words is room capital (bytes_of w ++ rest) ≡ Some (raised capital (word words (number w)), false, length (bytes_of w))
+  unfolding two
+  word-step (short a) room capital rest good le =
+      by-one words is room capital (a ∷ rest) (get is a) good.0 good.1 ∙ said-is words (get is a - 3) capital room 1 (fitting (get is a - 3) room good.2 le)
+  word-step (long a b) room capital rest good le =
+      let n = 8 + (get is a - 11) * 108 + (get is b - 11) in
+      by-two words is room capital (a ∷ (b ∷ rest)) (get is a) good.0
+        ∙ ap (λ c. when c (said words n capital room 2)) (let y : (ltb 1 (length (a ∷ (b ∷ rest))) && leb 11 (get is b)) ≡ true = grind_qf only (good.1) in y)
+        ∙ said-is words n capital room 2 (fitting n room good.2 le)
+
+  -- One step, and what stays to be read and told.
+  one : (most : ℕ) (capital : Bool) (n : ℕ) (a rest out more : List ℕ) (big : Bool) → 0 < n → 0 < length a → length out ≤ n →
+      step words is n capital (a ++ rest) ≡ Some (out, big, length a) → going most words is (n - length out) big rest ≡ Some more →
+      going (suc most) words is n capital (a ++ rest) ≡ Some (out ++ more)
+  one most capital n a rest out more big some size' fits so then =
+      going-next most words is n capital (a ++ rest) (out, big, length a) some (omega (size', length-append a rest)) so
+        ∙ ap (λ l. follow (going most words is (n - length out) big l) (λ rest. Some (out ++ rest))) (drop_left a rest)
+        ∙ ap (λ x. follow x (λ rest. Some (out ++ rest))) then
+
+  Ends : List Piece → ℕ → Type 0
+  Ends ps most = going most words is (length (all_told ps)) false (all_stored ps) ≡ Some (all_told ps)
+
+  some_bytes : (w : Said) → 0 < length (bytes_of w)
+  some_bytes (short a) = omega
+  some_bytes (long a b) = omega
+
+  -- A word, and what comes behind it.
+  a_word : (w : Said) (m n : ℕ) (capital : Bool) (ps : List Piece) → Coded w → 0 < n → n ≡ length (word words (number w)) + length (all_told ps) → Ends ps m →
+      going (suc m) words is n capital (bytes_of w ++ all_stored ps) ≡ Some (raised capital (word words (number w)) ++ all_told ps)
+  unfolding Ends
+  a_word w m n capital ps good some size' then =
+      let out = raised capital (word words (number w)) in
+      let size : length out ≡ length (word words (number w)) = raised-length capital (word words (number w)) in
+      one m capital n (bytes_of w) (all_stored ps) out (all_told ps) false some (some_bytes w) (omega (size, size')) (word-step w n capital (all_stored ps) good (omega size'))
+        (ap (λ n. going m words is n false (all_stored ps)) (let e : n - length out ≡ length (all_told ps) = omega (size, size') in e) ∙ then)
+
+  a_piece : (p : Piece) (ps : List Piece) (most n : ℕ) → Good p → 0 < n → n ≡ length (told p) + length (all_told ps) → length (stored p) + length (all_stored ps) ≤ most →
+      ((m : ℕ) → length (all_stored ps) ≤ m → Ends ps m) → going most words is n false (stored p ++ all_stored ps) ≡ Some (told p ++ all_told ps)
+  unfolding Ends
+  a_piece (plain c) ps zero n good some size' le then = absurd (omega le)
+  a_piece (plain c) ps (suc m) n good some size' le then =
+      one m false n [ c ] (all_stored ps) [ c ] (all_told ps) false some omega (omega some) (by-zero words is n false (c ∷ all_stored ps) (get is c) good)
+        (ap (λ n. going m words is n false (all_stored ps)) (let e : n - 1 ≡ length (all_told ps) = omega size' in e) ∙ then m (omega le))
+  a_piece (escaped e c) ps zero n good some size' le then = absurd (omega le)
+  a_piece (escaped e c) ps (suc m) n good some size' le then =
+      one m false n [ e, c ] (all_stored ps) [ c ] (all_told ps) false some omega (omega some) (by-next words is n false (e ∷ (c ∷ all_stored ps)) (get is e) good omega)
+        (ap (λ n. going m words is n false (all_stored ps)) (let e : n - 1 ≡ length (all_told ps) = omega size' in e) ∙ then m (omega le))
+  a_piece (small w) ps zero n good some size' le then = absurd (omega (le, some_bytes w))
+  a_piece (small w) ps (suc m) n good some size' le then =
+      a_word w m n false ps good some (omega (size', raised-length false (word words (number w)))) (then m (omega (le, some_bytes w)))
+  a_piece (large g w) ps zero n good some size' le then = absurd (omega le)
+  a_piece (large g w) ps (suc zero) n good some size' le then = absurd (omega (le, some_bytes w))
+  a_piece (large g w) ps (suc (suc m)) n good some size' le then =
+      let after' = bytes_of w ++ all_stored ps in
+      let next = a_word w m n true ps good.1 some (omega (size', raised-length true (word words (number w)))) (then m (omega (le, some_bytes w))) in
+      one (suc m) false n [ g ] after' [] (told (large g w) ++ all_told ps) true some omega omega (by-capital words is n false (g ∷ after') (get is g) good.0)
+        (ap (λ n. going (suc m) words is n true after') (let e : n - 0 ≡ n = omega in e) ∙ next)
+
+  none_told : (l : List ℕ) → length l ≡ 0 → l ≡ []
+  none_told [] e = refl
+  none_told (x ∷ l) e = absurd (omega e)
+
+  -- As many steps as bytes are enough.
+  back : (ps : List Piece) (most : ℕ) → All_good ps → length (all_stored ps) ≤ most → Ends ps most
+  unfolding Ends
+  back [] most good le = going-end most words is 0 false [] (inl refl)
+  back (p ∷ ps) most good le = go (let c : (n ≡ 0) ⊎ (0 < n) = omega in c) (λ m le. back ps m good.1 le)
+    where
+      n : ℕ
+      n = length (all_told (p ∷ ps))
+      go : (n ≡ 0) ⊎ (0 < n) → ((m : ℕ) → length (all_stored ps) ≤ m → Ends ps m) → going most words is n false (all_stored (p ∷ ps)) ≡ Some (all_told (p ∷ ps))
+      go (inl z) then =
+          going-end most words is n false (all_stored (p ∷ ps)) (inl z) ∙ ap (λ n. when (eqb n 0) (Some [])) z ∙ ap Some (sym (none_told (all_told (p ∷ ps)) z))
+      go (inr some) then = a_piece p ps most n good.0 some (length-append (told p) (all_told ps)) (omega (le, length-append (stored p) (all_stored ps))) then
+
+  -- The text that the pieces stand for comes back from what they are stored as.
+  pub comes-back : (ps : List Piece) → All_good ps → restore_with words is (length (all_told ps)) (all_stored ps) ≡ Some (all_told ps)
+  unfolding restore_with Ends
+  comes-back ps good = back ps (length (all_stored ps)) good omega
+
+-- The words that one of the two lists has.
+abbrev pub list_of : Way → List (List ℕ)
+list_of t = cond t.technical (listed technical-LIST) (listed prose-LIST)
+
+pub text-back : (t : Way) (ps : List Piece) → All_good (list_of t) (codes t.mask) ps →
+    restore t (length (all_told (list_of t) (codes t.mask) ps)) (all_stored ps) ≡ Some (all_told (list_of t) (codes t.mask) ps)
+unfolding restore
+text-back t ps good = comes-back (list_of t) (codes t.mask) ps good
+
+-- ---- how
+
+pub put_way : ℕ → Way → List ℕ → List ℕ
+put_way list t rest = put list ++ (t.mask ++ (put t.size ++ rest))
+
+-- What comes behind may be put there later.
+pub put_way-append : (list : ℕ) (t : Way) (a b : List ℕ) → put_way list t a ++ b ≡ put_way list t (a ++ b)
+unfolding put_way
+put_way-append list t a b =
+    append_assoc (put list) (t.mask ++ (put t.size ++ a)) b
+      ∙ ap (λ l. put list ++ l) (append_assoc t.mask (put t.size ++ a) b ∙ ap (λ l. t.mask ++ l) (append_assoc (put t.size) a b))
+
+abbrev pub Fits : ℕ → Way → Type 0
+Fits n t = (length t.mask ≡ 16) × (t.size ≤ n) × (n ≤ 1073741824)
+
+pub way-back : (n : ℕ) (t : Way) (rest : List ℕ) → Fits n t → way n (put_way (cond t.technical 1 0) t rest) ≡ Some (t, rest)
+unfolding way put_way
+way-back n t rest fits =
+    let l = cond t.technical 1 0 in
+    let small : l < 18446744073709551616 = one t.technical in
+    let l2 = put t.size ++ rest in
+    let l1 = t.mask ++ l2 in
+    ap (λ a. follow (taken 16 a) (with_mask n (value (put l ++ l1)))) (after-put l l1 small) ∙ ap (λ v. follow (taken 16 l1) (with_mask n v)) (value-put l l1 small)
+      ∙ through (taken 16 l1) (with_mask n l) (t.mask, l2) (taken-back t.mask l2 16 (sym fits.0))
+      ∙ through (within 0 n l2) (with_size l t.mask) (t.size, rest) (within-put 0 n t.size rest omega fits.1 (omega (fits.1, fits.2)))
+      ∙ ap (λ b. let t' : Way = record { technical = b; mask = t.mask; size = t.size } in Some (t', rest)) (same t.technical)
+  where
+    one : (b : Bool) → cond b 1 0 < 18446744073709551616
+    one true = omega
+    one false = omega
+    same : (b : Bool) → eqb (cond b 1 0 % 2) 1 ≡ b
+    same true = refl
+    same false = refl

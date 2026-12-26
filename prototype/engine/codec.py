@@ -134,11 +134,17 @@ def sealed(blob: bytes, data: bytes) -> bytes:
 
 
 def decompress(blob: bytes) -> bytes:
-    if blob[0] & CHECKED:
-        out = decompress(bytes([blob[0] & ~CHECKED]) + blob[1:-4])
-        if zlib.crc32(out).to_bytes(4, "big") != blob[-4:]:
-            raise ValueError("the data doesn't match its checksum")
-        return out
+    """What `compress` packed. Without the mark of a checksum it is refused: that is one bit, and if it were damaged, nothing would be checked."""
+    if not blob[0] & CHECKED:
+        raise ValueError("there is no checksum")
+    out = opened(bytes([blob[0] & ~CHECKED]) + blob[1:-4])
+    if zlib.crc32(out).to_bytes(4, "big") != blob[-4:]:
+        raise ValueError("the data doesn't match its checksum")
+    return out
+
+
+def opened(blob: bytes) -> bytes:
+    """What a candidate's blob holds, before `sealed` has given it a checksum."""
     if blob[0] == STORED:
         return blob[1:]
     r = Reader(blob, 1)

@@ -27,7 +27,7 @@ PORTED = (1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15, 16, 17, 18)
 def restored(blob: bytes) -> tuple[int, bytes, str]:
     with tempfile.TemporaryDirectory() as d:
         Path(d, "packed").write_bytes(blob)
-        r = subprocess.run([APP, "d", f"{d}/packed", f"{d}/out"], capture_output=True, text=True, timeout=600)
+        r = subprocess.run([APP if blob[0] & codec.CHECKED else TRIAL, "d", f"{d}/packed", f"{d}/out"], capture_output=True, text=True, timeout=600)
         return r.returncode, Path(d, "out").read_bytes() if r.returncode == 0 else b"", r.stderr.strip()[-200:]
 
 

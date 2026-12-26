@@ -76,6 +76,8 @@ def forged(r):
             want += r.choice([-1, 1])
         sums.append(r.randbytes(4))
         inside = put(max(want, 0), r) + sums[-1] + r.randbytes(r.choice([0, 0, 1, 2, 5, 20, 40, r.randrange(300)]))
+        if want < 5000 and r.random() < 0.0005:  # packed to 1 MiB more than it holds, or almost, or over that
+            inside += r.randbytes(want + (1 << 20) + r.randrange(-1, 2) - len(inside))
         size = len(inside)
         if r.random() < 0.003:
             size = r.choice([0, 4, 5, size + 1, 1 << 63, M, 1 << 40, (1 << 63) - 1])
@@ -165,7 +167,7 @@ def build(to):
     change("static int fb_fault(int fault) {\n", 'static int fb_fault(int fault) {\n    printf("%d\\n", fault); return 1;\n')
     first = '    if (len < 4 || memcmp(first, "FSTB", 4)) {\n'
     change(first, first + "        fb_close(&f); return fb_fault(-1);\n")
-    change('fprintf(stderr, "%s is missing\\n", part); return 0;', 'printf("missing %d\\n", k + 1); return 0;')
+    change('            fprintf(stderr, "%s is missing", part);\n', '            printf("missing %d\\n", in->parts + 1); return 0;\n')
     (src / "blocks.h").write_text(text)
     (src / "tables.c").write_text('#define main fast_main\n#include "fast.c"\n#undef main\n'
         'int main(int argc, char **argv) {\n    bwtcm_tables(); reccm_tables(); grid_tables(); df_init(); cs_tables(); g_threads = 2;\n'
@@ -194,6 +196,8 @@ def tables(r, count, folder, c):
         name, split, way = folder / str(q), r.random() < 0.5, r.choice([0, 0, 0, 6, 7, 8])
         whole = write(r, name, forged(r), way, split)
         first = Path(f"{name}.001").exists()
+        if first and r.random() < 0.2:  # something else that is called like a later part
+            Path(f"{name}.{len(list(folder.glob(f'{q}.*'))) + r.choice([1, 2, 3, 2000]):03}").write_bytes(b"other")
         if split and whole is None and not list(folder.glob(f"{q}.*")):
             continue
         names.append(f"{name}.001" if first and r.random() < 0.3 else str(name))

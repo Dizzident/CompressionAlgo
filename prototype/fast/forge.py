@@ -3,7 +3,8 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
+`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `varied` or `long`, which is 2 to 4 MiB and packed and restored
+by several threads. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
 import base64
@@ -772,6 +773,19 @@ def cosines(g, size: int) -> bytes:
     return out
 
 
+def long(g, size: int) -> bytes:
+    """Enough for several threads, which go on from what the first of them learned: thousands of short sentences, again and again in a new order. They fill the
+    tables, so what one side knows and the other doesn't is asked for soon. It is still rare: a fault of that kind lost 1 of 300 such inputs, number 226 of seed 7002. `size` is left out."""
+    most, count, length = int(g.integers(2 << 20, 4 << 20)), int(g.integers(4000, 9000)), int(g.integers(16, 60))
+    source = [words, calls, page, related, values][int(g.integers(0, 5))](g, int(g.integers(400_000, 1_000_000)))
+    lengths = g.integers(length // 2, length * 2, count)
+    said = [source[s:s + n] for s, n in zip(g.integers(0, len(source) - 2 * length, count), lengths)]
+    out = bytearray(b"".join(said[k] for k in g.integers(0, count, int(most / lengths.mean()) + 1)))
+    for at in g.integers(0, len(out), int(len(out) * 10 ** g.uniform(-4, -3))):       # and not always the same
+        out[at] = int(g.integers(0, 256))
+    return bytes(out)
+
+
 KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines]
 
 
@@ -792,13 +806,13 @@ def make(seed: int, number: int, kind: str = "") -> bytes:
     return out[:MOST]
 
 
-def fault(engine: str, file: Path, limit: int, other: str = "") -> str:
+def fault(engine: str, file: Path, limit: int, other: str = "", threads: tuple[int, int] = (1, 1)) -> str:
     """Compresses and restores in two processes, where memory that was never written holds other values, so a choice that depends on it shows.
-    `other` restores, if it is given: a build for another processor has to read the same stream."""
+    `other` restores, if it is given: a build for another processor has to read the same stream. `threads`: for packing and for restoring."""
     packed, back = file.with_suffix(".packed"), file.with_suffix(".back")
     try:
-        for step, source, target, junk in (("c", file, packed, "85"), ("d", packed, back, "202")):
-            env = dict(os.environ, OMP_NUM_THREADS="1", MALLOC_PERTURB_=junk, GLIBC_TUNABLES=f"glibc.malloc.perturb={junk}")
+        for step, source, target, junk, team in (("c", file, packed, "85", threads[0]), ("d", packed, back, "202", threads[1])):
+            env = dict(os.environ, OMP_NUM_THREADS=str(team), MALLOC_PERTURB_=junk, GLIBC_TUNABLES=f"glibc.malloc.perturb={junk}")
             r = subprocess.run([other or engine if step == "d" else engine, step, source, target], capture_output=True, text=True, timeout=limit, env=env)
             if r.returncode:
                 return f"{step}: exit {r.returncode} {r.stderr[-1500:]}".strip()
@@ -816,7 +830,7 @@ def run(engine: str, count: int, seed: int, workers: int = 4, limit: int = 15, o
         def one(number: int) -> tuple[int, int, str]:
             file = Path(folder) / str(number)
             file.write_bytes(data := make(seed, number, kind))
-            why = fault(engine, file, limit, other)
+            why = fault(engine, file, limit, other, (2 + number % 8, 1 + number // 8 % 9) if kind == "long" else (1, 1))
             file.unlink()
             return number, len(data), why
         with ThreadPoolExecutor(workers) as pool:

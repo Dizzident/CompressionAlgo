@@ -1,0 +1,458 @@
+-- The other way: `comes-back` says that any fewer than 2^31 bytes have a stream that gives them, however they are read before they are sorted,
+-- however many segments there are, and whether these are coded by their last bytes or as runs.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.circle.specs use columns, every, fields, records, unsort
+from Rattle.circle.specs.Reading use
+    by_column, by_column-long, by_field, by_field-long, columns-back, field, field_starts, fields-back, placed, stacked, stacked-long, total, total-all
+from Rattle.circle.specs.Sorting use All, Row, insert, all-insert, lefts, marked, row, rows, transform, transform-length
+from Rattle.circle.specs.Sorting use place as whole_at
+from Rattle.circle.specs.Sorting use comes-back as unsort-back
+from Rattle.distance.specs.Writing use comes-back as runs-back
+from Rattle.reading.specs.Writing use put_stream, puts, stream-back
+from Rattle.recent.specs.Writing use Named, Told, plain-named, told-back
+from Rattle.recent.types use Shape
+from Rattle.sorted.specs use raw, with_plain
+from Rattle.sorted.specs use
+    after, all_segments, columns_at, follow, least, part, piece, plain, read, restore, segments, starts, stream, undone, value, way, when, with_bytes, with_count, with_how, with_lengths, with_mode,
+    with_packed, with_row, with_used, with_way, with_width, within
+from Rattle.sorted.specs.Steps use columns-end, columns-next, segments-end, segments-next, through
+from Rattle.sorted.types use Bytes, Columns, Fields, Packed, Sorted, Way
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.List use drop, get_or, length, length-append, length-drop, length-take, take, take-append-drop
+from native.Nat use div-add-mod, min-eq_left, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what holds of each byte
+
+abbrev pub Every : (ℕ → Type 0) → List ℕ → Type 0
+Every P [] = ⊤
+Every P (b ∷ l) = P b × Every P l
+
+abbrev pub Byte : ℕ → Type 0
+Byte b = b < 256
+
+pub every-append : (P : ℕ → Type 0) (a b : List ℕ) → Every P a → Every P b → Every P (a ++ b)
+every-append P [] b h k = k
+every-append P (x ∷ a) b h k = (h.0, every-append P a b h.1 k)
+
+pub every-take : (P : ℕ → Type 0) (n : ℕ) (l : List ℕ) → Every P l → Every P (take n l)
+every-take P zero l h = tt
+every-take P (suc n) [] h = tt
+every-take P (suc n) (x ∷ l) h = (h.0, every-take P n l h.1)
+
+pub every-drop : (P : ℕ → Type 0) (n : ℕ) (l : List ℕ) → Every P l → Every P (drop n l)
+every-drop P zero l h = h
+every-drop P (suc n) [] h = tt
+every-drop P (suc n) (x ∷ l) h = every-drop P n l h.1
+
+pub byte-at : (l : List ℕ) (i : ℕ) → Every Byte l → get_or l i 0 < 256
+byte-at [] i h = omega
+byte-at (x ∷ l) zero h = h.0
+byte-at (x ∷ l) (suc i) h = byte-at l i h.1
+
+every-every : (t : List ℕ) (step at k : ℕ) → Every Byte t → Every Byte (every t step at k)
+every-every t step at zero h = tt
+every-every t step at (suc k) h = (byte-at t at h, every-every t step (at + step) k h)
+
+every-records : (t : List ℕ) (width many r k : ℕ) → Every Byte t → Every Byte (records t width many r k)
+every-records t width many r zero h = tt
+every-records t width many r (suc k) h =
+    every-append Byte (every t many r width) (records t width many (suc r) k) (every-every t many r width h) (every-records t width many (suc r) k h)
+
+pub every-column : (s : List ℕ) (width : ℕ) → Every Byte s → Every Byte (by_column s width)
+unfolding by_column
+every-column s width h =
+    every-append Byte (records s (length s / width) width 0 width) (drop (length s / width * width) s) (every-records s (length s / width) width 0 width h)
+      (every-drop Byte (length s / width * width) s h)
+
+every-field : (ends parts k : ℕ) (s : List ℕ) (j : ℕ) → Every Byte s → Every Byte (field ends parts k s j)
+every-field ends parts k [] j h = tt
+every-field ends parts k (b ∷ s) j h =
+    let next = Rattle.circle.specs.follow ends parts k b in
+    let rest = every-field ends parts next s j h.1 in
+    elim (eqb k j) as (λ c. Every Byte (cond c (b ∷ field ends parts next s j) (field ends parts next s j))) [ true ↦ (h.0, rest) | false ↦ rest ]
+
+every-stacked : (f : ℕ → List ℕ) (j n : ℕ) → ((i : ℕ) → Every Byte (f i)) → Every Byte (stacked f j n)
+every-stacked f j zero h = tt
+every-stacked f j (suc n) h = every-append Byte (f j) (stacked f (suc j) n) (h j) (every-stacked f (suc j) n h)
+
+pub every-by_field : (s : List ℕ) (ends parts : ℕ) → Every Byte s → Every Byte (by_field s ends parts)
+unfolding by_field
+every-by_field s ends parts h = every-stacked (field ends parts 0 s) 0 64 (λ i. every-field ends parts 0 s i h)
+
+-- ---- the bytes before sorted ends are the same bytes
+
+abbrev Few : Row → Type 0
+Few f = f.1 ≤ 256
+
+few-marked : (c : ℕ) (l : List Row) → c < 256 → All Few l → All Few (marked c l)
+few-marked c [] low h = tt
+few-marked c ((e, zero) ∷ l) low h = (omega low, few-marked c l low h.1)
+few-marked c ((e, suc d) ∷ l) low h = (h.0, few-marked c l low h.1)
+
+few-rows : (s : List ℕ) → Every Byte s → All Few (rows s)
+few-rows [] h = (omega, tt)
+few-rows (c ∷ s) h = all-insert Few (c ∷ s, 0) (marked c (rows s)) omega (few-marked c (rows s) h.0 (few-rows s h.1))
+
+few-lefts : (l : List Row) → All Few l → Every Byte (lefts l)
+few-lefts [] h = tt
+few-lefts ((e, zero) ∷ l) h = few-lefts l h.1
+few-lefts ((e, suc c) ∷ l) h = (omega h.0, few-lefts l h.1)
+
+pub every-transform : (s : List ℕ) → Every Byte s → Every Byte (transform s)
+every-transform s h = few-lefts (rows s) (few-rows s h)
+
+-- ---- where the whole data stands
+
+place-most : (l : List Row) → whole_at l ≤ length (lefts l)
+place-most [] = omega
+place-most ((e, zero) ∷ l) = omega
+place-most ((e, suc c) ∷ l) = omega (place-most l)
+
+pub row-most : (s : List ℕ) → row s ≤ length s
+row-most s = omega (place-most (rows s), transform-length s)
+
+-- The empty end stands in front.
+empty-first : (s : List ℕ) → (x : ℕ) × (l : List Row) × (rows s ≡ ([], x) ∷ l)
+empty-first [] = (0, [], refl)
+empty-first (c ∷ s) = let r = empty-first s in go r.0 r.1 r.2
+  where
+    go : (x : ℕ) (l : List Row) → rows s ≡ ([], x) ∷ l → (x : ℕ) × (l : List Row) × (insert (c ∷ s, 0) (marked c (rows s)) ≡ ([], x) ∷ l)
+    go zero l e = (suc c, insert (c ∷ s, 0) (marked c l), ap (λ l. insert (c ∷ s, 0) (marked c l)) e)
+    go (suc x) l e = (suc x, insert (c ∷ s, 0) (marked c l), ap (λ l. insert (c ∷ s, 0) (marked c l)) e)
+
+pub row-least : (s : List ℕ) → 0 < length s → 1 ≤ row s
+row-least [] some = absurd (omega some)
+row-least (c ∷ s) some = let r = empty-first s in go r.0 r.1 r.2
+  where
+    go : (x : ℕ) (l : List Row) → rows s ≡ ([], x) ∷ l → 1 ≤ whole_at (insert (c ∷ s, 0) (marked c (rows s)))
+    go zero l e = omega (ap (λ l. whole_at (insert (c ∷ s, 0) (marked c l))) e)
+    go (suc x) l e = omega (ap (λ l. whole_at (insert (c ∷ s, 0) (marked c l))) e)
+
+-- ---- numbers and segments
+
+pub within-put : (low high v : ℕ) (tail : List ℕ) → low ≤ v → v ≤ high → v < 18446744073709551616 → within low high (put v ++ tail) ≡ Some (v, tail)
+unfolding within
+within-put low high v tail le le' lt =
+    let l = put v ++ tail in
+    let e : value l ≡ v = value-put v tail lt in
+    let in' : (leb low (value l) && leb (value l) high) ≡ true = grind only (e, le, le') in
+    ap (λ b. when b (Some (value l, after l))) in' ∙ ap (λ v. Some (v, after l)) e ∙ ap (λ l. Some (v, l)) (after-put v tail lt)
+
+-- That any fewer than 2^31 bytes with P can be coded as a segment behind any others.
+abbrev pub Can : Bool → Option Shape → (ℕ → Type 0) → Type 0
+Can by_runs kids P =
+    (t out : List ℕ) → Every P t → length t < 2147483648 → (d : List ℕ) × (piece by_runs kids (length t) d out ≡ Some (out ++ t)) × (length d < 18446744073709551616)
+
+pub can-run : Can true None Byte
+can-run t out h big = let r = runs-back t out (below t h) big in (r.0, r.1, omega (r.2, big))
+  where
+    below : (t : List ℕ) → Every Byte t → Rattle.distance.specs.Writing.Bytes t
+    below [] h = tt
+    below (x ∷ t) h = (h.0, below t h.1)
+
+pub can-tell : (kids : Option Shape) → Can false kids (Named kids)
+can-tell kids t out h big = let r = told-back kids t out (each t h) in (r.0, r.1, omega (r.2, big))
+  where
+    each : (t : List ℕ) → Every (Named kids) t → Told kids t
+    each [] h = tt
+    each (x ∷ t) h = (h.0, each t h.1)
+
+pub can-recall : Can false None Byte
+can-recall t out h big = can-tell None t out (each t h) big
+  where
+    each : (t : List ℕ) → Every Byte t → Every (Named None) t
+    each [] h = tt
+    each (x ∷ t) h = (plain-named x h.0, each t h.1)
+
+pub segments-back :
+    (by_runs : Bool) (kids : Option Shape) (P : ℕ → Type 0) → Can by_runs kids P → (k n each : ℕ) (out t : List ℕ) → Every P t → length out + length t ≡ n → length t ≤ k * each →
+      n < 2147483648 → (c : List ℕ) × ((tail : List ℕ) → segments k n each by_runs kids out (c ++ tail) ≡ Some (out ++ t, tail))
+segments-back by_runs kids P can zero n each out t h all' fits big =
+    ([], λ tail. segments-end n each by_runs kids out tail ∙ ap (λ l. Some (l, tail)) (sym (append-nil out) ∙ ap (λ l. out ++ l) (sym (nothing t fits))))
+  where
+    nothing : (t : List ℕ) → length t ≤ 0 * each → t ≡ []
+    nothing [] le = refl
+    nothing (x ∷ t) le = absurd (omega le)
+segments-back by_runs kids P can (suc k) n each out t h all' fits big =
+    let m = part n each out in
+    let a = take m t in
+    let b = drop m t in
+    let m' : (m ≤ length t) × (length t - m ≤ k * each) = parted (n - length out) each (length t) (omega all') (omega fits) in
+    let la : length a ≡ m = length-take m t ∙ min-eq_left m'.0 in
+    let lb : length b ≡ length t - m = length-drop m t in
+    let one = can a out (every-take P m t h) (omega (la, m'.0, all', big)) in
+    let d = one.0 in
+    let rest =
+          segments-back by_runs kids P can k n each (out ++ a) b (every-drop P m t h) (omega (length-append out a, la, lb, m'.0, all')) (omega (lb, m'.1)) big in
+    ( put_stream d ++ rest.0
+    , λ tail.
+      let l = rest.0 ++ tail in
+      let read' : stream ((put_stream d ++ rest.0) ++ tail) ≡ Some (d, l) = ap stream (append_assoc (put_stream d) rest.0 tail) ∙ stream-back d l one.2 in
+      let f : List ℕ → Option (List ℕ × List ℕ) = λ out. segments k n each by_runs kids out l in
+      segments-next k n each by_runs kids out ((put_stream d ++ rest.0) ++ tail) d l read'
+        ∙ through (piece by_runs kids m d out) f (out ++ a) (ap (λ m. piece by_runs kids m d out) (sym la) ∙ one.1) ∙ rest.1 tail
+        ∙ ap (λ l. Some (l, tail)) (append_assoc out a b ∙ ap (λ l. out ++ l) (take-append-drop m t)) )
+  where
+    parted : (left each long : ℕ) → left ≡ long → long ≤ suc k * each → (cond (ltb left each) left each ≤ long) × (long - cond (ltb left each) left each ≤ k * each)
+    parted left each long e fits =
+        let cases : (left < each) ⊎ (each ≤ left) = omega in
+        elim cases [
+          | inl lt ↦ let c : cond (ltb left each) left each ≡ left = ap (λ b. cond b left each) ((ltb-eq-true_iff left each).1 lt) in (omega (c, e), omega (c, e))
+          | inr ge ↦
+            let c : cond (ltb left each) left each ≡ each = grind only (ge) in (omega (c, e, ge), omega (c, fits))
+          ]
+
+-- ---- the numbers in front of the segments
+
+pub least-some : (n : ℕ) → (1 ≤ least n) × (least n ≤ 16)
+unfolding least
+least-some n = grind
+
+-- That a way of coding gives the bytes t in so many segments.
+abbrev pub Coded : ℕ → ℕ → List ℕ → Type 0
+Coded how count t = (c : List ℕ) × ((tail : List ℕ) → all_segments how (length t) count (c ++ tail) ≡ Some (t, tail))
+
+-- So many segments of so many bytes hold all n.
+enough : (n count : ℕ) → 1 ≤ count → n ≤ count * ((n + count - 1) / count)
+enough n count some =
+    let x = n + count - 1 in
+    omega (div-add-mod x count, mod-lt x some)
+
+how-of : Bool → ℕ
+how-of by_runs = cond by_runs 2 0
+
+how-few : (by_runs : Bool) → how-of by_runs ≤ 2
+unfolding how-of
+how-few true = omega
+how-few false = omega
+
+segments-of :
+    (by_runs : Bool) (n count : ℕ) (l : List ℕ) → all_segments (how-of by_runs) n count l ≡ segments count n ((n + count - 1) / count) by_runs None [] l
+unfolding how-of
+segments-of true n count l = refl
+segments-of false n count l = refl
+
+code-plain : (by_runs : Bool) → Can by_runs None Byte → (count : ℕ) (t : List ℕ) → 1 ≤ count → Every Byte t → length t < 2147483648 → Coded (how-of by_runs) count t
+code-plain by_runs can count t some h big =
+    let n = length t in
+    let r = segments-back by_runs None Byte can count n ((n + count - 1) / count) [] t h omega (enough n count some) big in
+    (r.0, λ tail. segments-of by_runs n count (r.0 ++ tail) ∙ r.1 tail)
+
+plain-back :
+    (how count row' : ℕ) (t : List ℕ) → how ≤ 2 → least (length t) ≤ count → count ≤ 64 → cond (ltb 0 (length t)) 1 0 ≤ row' → row' ≤ length t → length t < 2147483648 → Coded how count t →
+      (c : List ℕ) × ((tail : List ℕ) → plain (length t) (c ++ tail) ≡ Some (record { row = row'; t = t }, tail))
+unfolding plain
+plain-back how count row' t kind least' most low high big code =
+    let n = length t in
+    ( put row' ++ (put count ++ (put how ++ code.0))
+    , λ tail.
+      let l3 = code.0 ++ tail in
+      let l2 = put how ++ l3 in
+      let l1 = put count ++ l2 in
+      let l : (put row' ++ (put count ++ (put how ++ code.0))) ++ tail ≡ put row' ++ l1 =
+            append_assoc (put row') (put count ++ (put how ++ code.0)) tail
+              ∙ ap (λ l. put row' ++ l) (append_assoc (put count) (put how ++ code.0) tail ∙ ap (λ l. put count ++ l) (append_assoc (put how) code.0 tail)) in
+      let least-of = cond (ltb 0 n) 1 0 in
+      let all' : Sorted × List ℕ = (record { row = row'; t = t }, tail) in
+      ap (λ l. follow (within least-of n l) (with_row n)) l ∙ through (within least-of n (put row' ++ l1)) (with_row n) (row', l1) (within-put least-of n row' l1 low high (omega (high, big)))
+        ∙ through (within (least n) 64 l1) (with_count n row') (count, l2) (within-put (least n) 64 count l2 least' most (omega most))
+        ∙ through (within 0 2 l2) (with_how n row' count) (how, l3) (within-put 0 2 how l3 omega kind (omega kind)) ∙ through (all_segments how n count l3) (with_bytes n row') (t, tail) (code.1 tail)
+        ∙ ap (λ b. when b (Some all')) ((eqb-eq-true_iff n n).1 refl) )
+
+-- ---- how data is read before it is sorted
+
+pub data Order : Type 0 where
+  as_it_is : Order
+  in_columns : ℕ → Order
+  in_fields : ℕ → ℕ → Order
+
+-- The data in that order.
+abbrev pub laid : Order → List ℕ → List ℕ
+laid as_it_is s = s
+laid (in_columns width) s = by_column s width
+laid (in_fields ends parts) s = by_field s ends parts
+
+-- Records may be as long as the data, or 65536 bytes. What ends a record or a field can be any number of 32 bits, so also none that is a byte.
+abbrev pub Allowed : Order → ℕ → Type 0
+Allowed as_it_is n = ⊤
+Allowed (in_columns width) n = (1 ≤ width) × (width ≤ cond (ltb n 65536) 65536 n)
+Allowed (in_fields ends parts) n = (ends < 2 ^ 32) × (parts < 2 ^ 32)
+
+abbrev told_way : Order → List ℕ → Way
+told_way as_it_is s = Bytes
+told_way (in_columns width) s = Columns width
+told_way (in_fields ends parts) s = Fields ends parts (field_starts s ends parts)
+
+laid-long : (o : Order) (s : List ℕ) → length (laid o s) ≡ length s
+laid-long as_it_is s = refl
+laid-long (in_columns width) s = by_column-long s width
+laid-long (in_fields ends parts) s = by_field-long s ends parts
+
+every-laid : (o : Order) (s : List ℕ) → Every Byte s → Every Byte (laid o s)
+every-laid as_it_is s h = h
+every-laid (in_columns width) s h = every-column s width h
+every-laid (in_fields ends parts) s h = every-by_field s ends parts h
+
+undone-back : (o : Order) (s : List ℕ) → undone (told_way o s) (laid o s) ≡ Some s
+unfolding undone
+undone-back as_it_is s = refl
+undone-back (in_columns width) s = ap Some (columns-back s width)
+undone-back (in_fields ends parts) s = fields-back s ends parts
+
+-- How long n columns are, from column j on.
+sizes : (ℕ → List ℕ) → ℕ → ℕ → List ℕ
+sizes f j zero = []
+sizes f j (suc n) = length (f j) ∷ sizes f (suc j) n
+
+sizes-long : (f : ℕ → List ℕ) (j n : ℕ) → length (sizes f j n) ≡ n
+unfolding sizes
+sizes-long f j zero = refl
+sizes-long f j (suc n) = ap suc (sizes-long f (suc j) n)
+
+sizes-few : (f : ℕ → List ℕ) (j n most : ℕ) → total f j n ≤ most → Every (λ v. v ≤ most) (sizes f j n)
+unfolding sizes
+sizes-few f j zero most le = tt
+sizes-few f j (suc n) most le = (omega le, sizes-few f (suc j) n most (omega le))
+
+starts-sizes : (f : ℕ → List ℕ) (from j n : ℕ) → from + total f j n < 18446744073709551616 → starts n (sizes f j n) from ≡ placed f from j n
+unfolding starts sizes
+starts-sizes f from j zero lt = refl
+starts-sizes f from j (suc n) lt =
+    let e : min (from + length (f j)) 18446744073709551615 ≡ from + length (f j) = min-eq_left (omega lt) in
+    ap (λ a. from ∷ starts n (sizes f (suc j) n) a) e ∙ ap (λ l. from ∷ l) (starts-sizes f (from + length (f j)) (suc j) n (omega lt))
+
+starts-of : (s : List ℕ) (ends parts : ℕ) → field_starts s ends parts ≡ placed (field ends parts 0 s) 0 0 64
+unfolding field_starts
+starts-of s ends parts = refl
+
+columns-put :
+    (n : ℕ) (vs len tail : List ℕ) → Every (λ v. v ≤ n) vs → n < 2147483648 → columns_at (length vs) n len (puts vs ++ tail) ≡ Some (len ++ vs, tail)
+unfolding puts
+columns-put n [] len tail h big = columns-end n len tail ∙ ap (λ l. Some (l, tail)) (sym (append-nil len))
+columns-put n (v ∷ vs) len tail h big =
+    let l = puts vs ++ tail in
+    ap (columns_at (suc (length vs)) n len) (append_assoc (put v) (puts vs) tail)
+      ∙ columns-next (length vs) n len (put v ++ l) v l (within-put 0 n v l omega h.0 (omega (h.0, big))) ∙ columns-put n vs (len ++ [ v ]) tail h.1 big
+      ∙ ap (λ l. Some (l, tail)) (append_assoc len [ v ] vs)
+
+way-back : (o : Order) (s : List ℕ) → Allowed o (length s) → length s < 2147483648 → (c : List ℕ) × ((tail : List ℕ) → way (length s) (c ++ tail) ≡ Some (told_way o s, tail))
+unfolding way
+way-back as_it_is s ok big = (put 0, λ tail. through (within 0 2 (put 0 ++ tail)) (with_mode (length s)) (0, tail) (within-put 0 2 0 tail omega omega omega))
+way-back (in_columns width) s ok big =
+    let n = length s in
+    let most = cond (ltb n 65536) 65536 n in
+    let few : most < 18446744073709551616 = grind only (big) in
+    ( put 1 ++ put width
+    , λ tail.
+      ap (λ l. follow (within 0 2 l) (with_mode n)) (append_assoc (put 1) (put width) tail)
+        ∙ through (within 0 2 (put 1 ++ (put width ++ tail))) (with_mode n) (1, put width ++ tail) (within-put 0 2 1 (put width ++ tail) omega omega omega)
+        ∙ through (within 1 most (put width ++ tail)) with_width (width, tail) (within-put 1 most width tail ok.0 ok.1 (omega (ok.1, few))) )
+way-back (in_fields ends parts) s ok big =
+    let n = length s in
+    let f = field ends parts 0 s in
+    let v = sizes f 0 64 in
+    let sum : total f 0 64 ≡ n = total-all ends parts 0 s omega in
+    let at : starts 64 v 0 ≡ field_starts s ends parts = starts-sizes f 0 0 64 (omega (sum, big)) ∙ sym (starts-of s ends parts) in
+    ( put 2 ++ (put ends ++ (put parts ++ (put 64 ++ puts v)))
+    , λ tail.
+      let l4 = puts v ++ tail in
+      let l3 = put 64 ++ l4 in
+      let l2 = put parts ++ l3 in
+      let l1 = put ends ++ l2 in
+      let l : (put 2 ++ (put ends ++ (put parts ++ (put 64 ++ puts v)))) ++ tail ≡ put 2 ++ l1 =
+            append_assoc (put 2) (put ends ++ (put parts ++ (put 64 ++ puts v))) tail
+              ∙ ap (λ l. put 2 ++ l)
+                  ( append_assoc (put ends) (put parts ++ (put 64 ++ puts v)) tail
+                      ∙ ap (λ l. put ends ++ l)
+                          (append_assoc (put parts) (put 64 ++ puts v) tail ∙ ap (λ l. put parts ++ l) (append_assoc (put 64) (puts v) tail)) ) in
+      let e1 : value l1 ≡ ends = value-put ends l2 (omega ok.0) in
+      let a1 : after l1 ≡ l2 = after-put ends l2 (omega ok.0) in
+      let e2 : value (after l1) ≡ parts = ap value a1 ∙ value-put parts l3 (omega ok.1) in
+      let a2 : after (after l1) ≡ l3 = ap after a1 ∙ after-put parts l3 (omega ok.1) in
+      let to : ℕ → ℕ → List ℕ → Option (Way × List ℕ) = λ a b at. Some (Fields a b at, tail) in
+      ap (λ l. follow (within 0 2 l) (with_mode n)) l ∙ through (within 0 2 (put 2 ++ l1)) (with_mode n) (2, l1) (within-put 0 2 2 l1 omega omega omega)
+        ∙ through (within 1 64 (after (after l1))) (with_used n (value l1) (value (after l1))) (64, l4) (ap (within 1 64) a2 ∙ within-put 1 64 64 l4 omega omega omega)
+        ∙ through (columns_at 64 n [] l4) (with_lengths (value l1) (value (after l1))) (v, tail)
+            (ap (λ k. columns_at k n [] l4) (sym (sizes-long f 0 64)) ∙ columns-put n v [] tail (sizes-few f 0 64 n (omega sum)) big)
+        ∙ ap (λ a. to a (value (after l1) % 4294967296) (starts 64 v 0)) (let e : value l1 % 4294967296 ≡ ends = omega (e1, ok.0) in e)
+        ∙ ap (λ b. to ends b (starts 64 v 0)) (let e : value (after l1) % 4294967296 ≡ parts = omega (e2, ok.1) in e) ∙ ap (to ends parts) at )
+
+-- ---- all
+
+-- Whatever way of coding the segments: what is sorted there comes back, and what stands behind it is left.
+pub restored :
+    (o : Order) (how count : ℕ) (s : List ℕ) → Allowed o (length s) → length s < 2147483648 → how ≤ 2 → least (length s) ≤ count → count ≤ 64 → Coded how count (transform (laid o s)) →
+      (c : List ℕ) × ((tail : List ℕ) → restore (length s) (c ++ tail) ≡ Some (s, tail))
+unfolding restore read
+restored o how count s ok big kind least' most code =
+    let n = length s in
+    let d = laid o s in
+    let t = transform d in
+    let ld : length d ≡ n = laid-long o s in
+    let lt : length t ≡ n = transform-length d ∙ ld in
+    let low : cond (ltb 0 (length t)) 1 0 ≤ row d = bounded (length t) (row d) (λ some. row-least d (omega (some, lt, ld))) in
+    let w = way-back o s ok big in
+    let p = plain-back how count (row d) t kind (subst (λ n. least n ≤ count) (sym lt) least') most low (omega (row-most d, ld, lt)) (omega (lt, big)) code in
+    ( w.0 ++ p.0
+    , λ tail.
+      let l1 = p.0 ++ tail in
+      let g : Sorted × List ℕ → Option (Packed × List ℕ) = λ s'. Some (record { way = told_way o s; sorted = s'.0 }, s'.1) in
+      let packed : Packed = record { way = told_way o s; sorted = record { row = row d; t = t } } in
+      let read' : read n ((w.0 ++ p.0) ++ tail) ≡ Some (packed, tail) =
+            ap (λ b. when b (follow (way n ((w.0 ++ p.0) ++ tail)) (with_way n))) ((ltb-eq-true_iff n 2147483648).1 big)
+              ∙ ap (λ l. follow (way n l) (with_way n)) (append_assoc w.0 p.0 tail) ∙ through (way n (w.0 ++ l1)) (with_way n) (told_way o s, l1) (w.1 l1)
+              ∙ through (plain n l1) g (record { row = row d; t = t }, tail) (ap (λ n. plain n l1) (sym lt) ∙ p.1 tail) in
+      let f : List ℕ → Option (List ℕ × List ℕ) = λ d. follow (undone (told_way o s) d) (λ e. Some (e, tail)) in
+      let h : List ℕ → Option (List ℕ × List ℕ) = λ e. Some (e, tail) in
+      through (read n ((w.0 ++ p.0) ++ tail)) with_packed (packed, tail) read' ∙ through (unsort t (row d)) f d (unsort-back d) ∙ through (undone (told_way o s) d) h s (undone-back o s) )
+  where
+    bounded : (n r : ℕ) → (0 < n → 1 ≤ r) → cond (ltb 0 n) 1 0 ≤ r
+    bounded zero r h = omega
+    bounded (suc n) r h = let e : ltb 0 (suc n) ≡ true = (ltb-eq-true_iff 0 (suc n)).1 omega in subst (λ b. cond b 1 0 ≤ r) (sym e) (h omega)
+
+-- Any fewer than 2^31 bytes have a stream that gives them, read in any order, in any number of segments that is allowed, and coded either way.
+pub comes-back :
+    (o : Order) (by_runs : Bool) (count : ℕ) (s : List ℕ) → Every Byte s → Allowed o (length s) → length s < 2147483648 → least (length s) ≤ count → count ≤ 64 →
+      (c : List ℕ) × ((tail : List ℕ) → restore (length s) (c ++ tail) ≡ Some (s, tail))
+comes-back o by_runs count s h ok big least' most =
+    let t = transform (laid o s) in
+    let lt : length t ≡ length s = transform-length (laid o s) ∙ laid-long o s in
+    let code = code-plain by_runs (can by_runs) count t (omega (least', (least-some (length s)).0)) (every-transform (laid o s) (every-laid o s h)) (omega (lt, big)) in
+    restored o (how-of by_runs) count s ok big (few by_runs) least' most code
+  where
+    can : (by_runs : Bool) → Can by_runs None Byte
+    can true = can-run
+    can false = can-recall
+    few : (by_runs : Bool) → how-of by_runs ≤ 2
+    few b = how-few b
+
+-- And as they are, without a word on the order.
+pub raw-back :
+    (by_runs : Bool) (count : ℕ) (s : List ℕ) → Every Byte s → length s < 2147483648 → least (length s) ≤ count → count ≤ 64 →
+      (c : List ℕ) × ((tail : List ℕ) → raw (length s) (c ++ tail) ≡ Some (s, tail))
+unfolding raw
+raw-back by_runs count s h big least' most =
+    let n = length s in
+    let t = transform s in
+    let lt : length t ≡ n = transform-length s in
+    let low : cond (ltb 0 (length t)) 1 0 ≤ row s = bounded (length t) (row s) (λ some. row-least s (omega (some, lt))) in
+    let code = code-plain by_runs (can by_runs) count t (omega (least', (least-some n).0)) (every-transform s h) (omega (lt, big)) in
+    let p = plain-back (how-of by_runs) count (row s) t (how-few by_runs) (subst (λ n. least n ≤ count) (sym lt) least') most low (omega (row-most s, lt)) (omega (lt, big)) code in
+    ( p.0
+    , λ tail.
+      ap (λ b. when b (follow (plain n (p.0 ++ tail)) with_plain)) ((ltb-eq-true_iff n 2147483648).1 big)
+        ∙ through (plain n (p.0 ++ tail)) with_plain (record { row = row s; t = t }, tail) (ap (λ n. plain n (p.0 ++ tail)) (sym lt) ∙ p.1 tail)
+        ∙ through (unsort t (row s)) (λ d. Some (d, tail)) s (unsort-back s) )
+  where
+    bounded : (n r : ℕ) → (0 < n → 1 ≤ r) → cond (ltb 0 n) 1 0 ≤ r
+    bounded zero r h = omega
+    bounded (suc n) r h = let e : ltb 0 (suc n) ≡ true = (ltb-eq-true_iff 0 (suc n)).1 omega in subst (λ b. cond b 1 0 ≤ r) (sym e) (h omega)
+    can : (by_runs : Bool) → Can by_runs None Byte
+    can true = can-run
+    can false = can-recall

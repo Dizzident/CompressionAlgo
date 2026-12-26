@@ -1,0 +1,183 @@
+-- One step of what the spec says, for the loops.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.circle.specs use every, fields, follow, link, merged, records, same, smaller, spot, unsort, walk
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Decide use ℕ_discrete
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-eq-get_or-cons, drop-set-add, get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-append, set, take, take-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- counts
+
+pub same-append : (c : ℕ) (l m : List ℕ) → same c (l ++ m) ≡ same c l + same c m
+same-append c [] m = omega
+same-append c (b ∷ l) m = omega (same-append c l m)
+
+pub split : (c : ℕ) (l : List ℕ) → smaller (suc c) l ≡ smaller c l + same c l
+split c [] = refl
+split c (b ∷ l) = grind (split c l)
+
+pub bounded : (c : ℕ) (l : List ℕ) → smaller c l + same c l ≤ length l
+bounded c [] = omega
+bounded c (b ∷ l) = grind (bounded c l)
+
+pub none-smaller : (l : List ℕ) → smaller 0 l ≡ 0
+none-smaller [] = refl
+none-smaller (b ∷ l) = grind (none-smaller l)
+
+pub front-most : (c i : ℕ) (l : List ℕ) → same c (take i l) ≤ same c l
+front-most c zero l = omega
+front-most c (suc i) [] = omega
+front-most c (suc i) (b ∷ l) = omega (front-most c i l)
+
+pub held : {A : Type 0} (l : List A) (i : ℕ) (d v : A) → get_elem? l i ≡ Some v → get_or l i d ≡ v
+held [] i d v e = absurd (cc e)
+held (x ∷ l) zero d v e = cc e
+held (x ∷ l) (suc i) d v e = held l i d v e
+
+pub inside : {A : Type 0} (l : List A) (i : ℕ) (v : A) → get_elem? l i ≡ Some v → i < length l
+inside [] i v e = absurd (cc e)
+inside (x ∷ l) zero v e = omega
+inside (x ∷ l) (suc i) v e = omega (inside l i v e)
+
+pub outside : {A : Type 0} (l : List A) (i : ℕ) → length l ≤ i → get_elem? l i ≡ None
+outside [] i far = refl
+outside (x ∷ l) zero far = absurd omega
+outside (x ∷ l) (suc i) far = outside l i (omega far)
+
+pub same-next : (c : ℕ) (l : List ℕ) (i b : ℕ) → get_elem? l i ≡ Some b → same c (take (suc i) l) ≡ same c (take i l) + cond (eqb b c) 1 0
+same-next c l i b is =
+    ap (same c) (take-suc l i 0 (inside l i b is)) ∙ same-append c (take i l) [ get_or l i 0 ]
+      ∙ ap (λ v. same c (take i l) + (cond (eqb v c) 1 0 + 0)) (held l i 0 b is) ∙ omega
+
+pub apart : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+apart a b = elim (ℕ_discrete a b) [ yes p ↦ inl p | no p ↦ inr p ]
+
+-- A list of numbers after its element k was made w.
+pub written : (l : List ℕ) (k w d : ℕ) → k < length l → d ≡ k → get_or (set l k w) d 0 ≡ w
+written l k w d low e = ap (λ i. get_or (set l k w) i 0) e ∙ get_or-set_same l k w 0 low
+
+pub kept : (l : List ℕ) (k w d : ℕ) → (d ≡ k → ⊥) → get_or (set l k w) d 0 ≡ get_or l d 0
+kept l k w d other = get_or-set-ne l k d w 0 (λ e. other (sym e))
+
+-- One more byte b is counted, and b ∷ rest were left.
+pub counted :
+    (c t left rest : List ℕ) (b v w : ℕ) → length c ≡ 256 → ((d : ℕ) → d < 256 → get_or c d 0 + same d left ≡ same d t) → left ≡ b ∷ rest → b < 256 →
+      get_elem? c b ≡ Some v → w ≡ v + 1 → (d : ℕ) → d < 256 → get_or (set c b w) d 0 + same d rest ≡ same d t
+counted c t left rest b v w long all is low there more d few =
+    let before : get_or c d 0 + (cond (eqb b d) 1 0 + same d rest) ≡ same d t = ap (λ l. get_or c d 0 + same d l) (sym is) ∙ all d few in
+    let old = held c b 0 v there in
+    elim (apart d b) [
+      | inl e ↦
+        let one : cond (eqb b d) 1 0 ≡ 1 = ap {B = ℕ} (λ x. cond x 1 0) ((eqb-eq-true_iff b d).1 (sym e)) in
+        omega (before, one, written c b w d (omega (long, low)) e, more, ap (λ i. get_or c i 0) e ∙ old)
+      | inr e ↦
+        let zero : cond (eqb b d) 1 0 ≡ 0 = ap {B = ℕ} (λ x. cond x 1 0) ((eqb-eq-false_iff b d).1 (λ q. e (sym q))) in
+        omega (before, zero, kept c b w d e)
+      ]
+
+-- The number of a byte's kind is no larger than that of all bytes.
+pub few : (c t left rest : List ℕ) (b v : ℕ) → ((d : ℕ) → d < 256 → get_or c d 0 + same d left ≡ same d t) → b < 256 → get_elem? c b ≡ Some v → v ≤ length t
+few c t left rest b v all low there = omega (all b low, held c b 0 v there, bounded b t)
+
+pub front-of : {A : Type 0} (l : List A) (i : ℕ) (b : A) (rest : List A) → drop i l ≡ b ∷ rest → (get_elem? l i ≡ Some b) × (rest ≡ drop (suc i) l)
+front-of [] zero b rest e = absurd (cc e)
+front-of [] (suc i) b rest e = absurd (cc e)
+front-of (x ∷ l) zero b rest e = (cc e, cc e)
+front-of (x ∷ l) (suc i) b rest e = front-of l i b rest e
+
+pub nothing-left : {A : Type 0} (l : List A) (i : ℕ) → drop i l ≡ [] → length l ≤ i
+nothing-left [] i e = omega
+nothing-left (x ∷ l) zero e = absurd (cc e)
+nothing-left (x ∷ l) (suc i) e = omega (nothing-left l i e)
+
+pub front-out : {A : Type 0} (l : List A) (v : A) (i : ℕ) (d : A) → i < length l → get_or (l ++ [ v ]) i d ≡ get_or l i d
+front-out [] v i d low = absurd (omega low)
+front-out (x ∷ l) v zero d low = refl
+front-out (x ∷ l) v (suc i) d low = front-out l v i d (omega low)
+
+pub last-out : {A : Type 0} (l : List A) (v : A) (i : ℕ) (d : A) → i ≡ length l → get_or (l ++ [ v ]) i d ≡ v
+last-out [] v i d e = ap (λ i. get_or [ v ] i d) e
+last-out (x ∷ l) v zero d e = absurd (omega e)
+last-out (x ∷ l) v (suc i) d e = last-out l v i d (omega e)
+
+pub next-out : {A : Type 0} (l : List A) (v : A) → length (l ++ [ v ]) ≡ suc (length l)
+next-out l v = length-append l [ v ] ∙ omega
+
+-- ---- rows
+
+pub link-first : (t : List ℕ) (c : ℕ) → link t 0 c ≡ 1 + smaller c t
+unfolding link
+link-first t c = omega
+
+pub link-same : (t : List ℕ) (i c : ℕ) → get_elem? t i ≡ Some c → link t (suc i) c ≡ link t i c + 1
+unfolding link
+link-same t i c is = grind (same-next c t i c is)
+
+pub link-other : (t : List ℕ) (i c b : ℕ) → get_elem? t i ≡ Some b → (b ≡ c → ⊥) → link t (suc i) c ≡ link t i c
+unfolding link
+link-other t i c b is apart = omega (same-next c t i b is, ap {B = ℕ} (λ x. cond x 1 0) ((eqb-eq-false_iff b c).1 apart))
+
+pub link-small : (t : List ℕ) (i c : ℕ) → link t i c ≤ suc (length t)
+unfolding link
+link-small t i c = omega (bounded c t, front-most c i t)
+
+pub walk-end : (t : List ℕ) (row r : ℕ) (out : List ℕ) → r ≡ row → walk t row 0 r out ≡ Some out
+walk-end t row r out e = ap (λ b. cond b (Some out) None) ((eqb-eq-true_iff r row).1 e)
+
+pub walk-off : (t : List ℕ) (row r : ℕ) (out : List ℕ) → (r ≡ row → ⊥) → walk t row 0 r out ≡ None
+walk-off t row r out e = ap (λ b. cond b (Some out) None) ((eqb-eq-false_iff r row).1 e)
+
+abbrev on : List ℕ → ℕ → ℕ → ℕ → List ℕ → Option ℕ → Option (List ℕ)
+on t row k r out o = elim o [ None ↦ None | Some c ↦ walk t row k (link t (spot row r) c) (c ∷ out) ]
+
+abbrev unless : Option (List ℕ) → Bool → Option (List ℕ)
+unless o b = cond b None o
+
+pub walk-early : (t : List ℕ) (row k r : ℕ) (out : List ℕ) → r ≡ row → walk t row (suc k) r out ≡ None
+walk-early t row k r out e = ap (unless (on t row k r out (get_elem? t (spot row r)))) ((eqb-eq-true_iff r row).1 e)
+
+pub walk-out : (t : List ℕ) (row k r : ℕ) (out : List ℕ) → (r ≡ row → ⊥) → get_elem? t (spot row r) ≡ None → walk t row (suc k) r out ≡ None
+walk-out t row k r out e none =
+    ap (unless (on t row k r out (get_elem? t (spot row r)))) ((eqb-eq-false_iff r row).1 e) ∙ ap (on t row k r out) none
+
+pub walk-next :
+    (t : List ℕ) (row k r : ℕ) (out : List ℕ) (c : ℕ) → (r ≡ row → ⊥) → get_elem? t (spot row r) ≡ Some c →
+      walk t row (suc k) r out ≡ walk t row k (link t (spot row r) c) (c ∷ out)
+walk-next t row k r out c e is =
+    ap (unless (on t row k r out (get_elem? t (spot row r)))) ((eqb-eq-false_iff r row).1 e) ∙ ap (on t row k r out) is
+
+pub wrote : (l : List ℕ) (i v : ℕ) → i < length l → drop i (set l i v) ≡ v ∷ drop (suc i) l
+wrote [] i v low = absurd (omega low)
+wrote (x ∷ l) zero v low = refl
+wrote (x ∷ l) (suc i) v low = wrote l i v (omega low)
+
+pub all-dropped : (l : List ℕ) (n : ℕ) → length l ≤ n → drop n l ≡ []
+all-dropped [] zero far = refl
+all-dropped [] (suc n) far = refl
+all-dropped (x ∷ l) zero far = absurd (omega far)
+all-dropped (x ∷ l) (suc n) far = all-dropped l n (omega far)
+
+pub all-taken : (l : List ℕ) (n : ℕ) → length l ≤ n → take n l ≡ l
+all-taken [] zero far = refl
+all-taken [] (suc n) far = refl
+all-taken (x ∷ l) zero far = absurd (omega far)
+all-taken (x ∷ l) (suc n) far = ap (λ m. x ∷ m) (all-taken l n (omega far))
+
+-- ---- fields
+
+abbrev more : List ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ → Option ℕ → Option (List ℕ)
+more t ends parts at k n out o =
+    elim o [ None ↦ None | Some b ↦ merged t ends parts (set at k (get_or at k 0 + 1)) (follow ends parts k b) n (out ++ [ b ]) ]
+
+pub merged-out :
+    (t : List ℕ) (ends parts : ℕ) (at : List ℕ) (k n : ℕ) (out : List ℕ) → get_elem? t (get_or at k 0) ≡ None → merged t ends parts at k (suc n) out ≡ None
+merged-out t ends parts at k n out none = ap (more t ends parts at k n out) none
+
+pub merged-next :
+    (t : List ℕ) (ends parts : ℕ) (at : List ℕ) (k n : ℕ) (out : List ℕ) (b : ℕ) → get_elem? t (get_or at k 0) ≡ Some b →
+      merged t ends parts at k (suc n) out ≡ merged t ends parts (set at k (get_or at k 0 + 1)) (follow ends parts k b) n (out ++ [ b ])
+merged-next t ends parts at k n out b is = ap (more t ends parts at k n out) is

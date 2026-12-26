@@ -1,0 +1,63 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `texts_trial CASES OUT` restores the data in CASES, which is packed by path 9, 11 or 21 with path 0 within. Each has three numbers of 4 bytes in front:
+//! how long it is packed, how long it was, and 0. OUT gets for each 0 if it is refused, or 1, how much of it was read in 4 bytes, and the bytes.
+
+use reading::{next, taken};
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
+}
+
+fn inner(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)> {
+    let (path, i) = next(r, at);
+    if path != 0 {
+        return None;
+    }
+    taken(r, i, n as u64)
+}
+
+fn restore(r: &[u8], n: usize) -> Option<(Vec<u8>, usize)> {
+    let (path, i) = next(r, 0);
+    if path == 9 {
+        let (t, i) = differences::way(r, i, n)?;
+        let (d, i) = inner(r, i, t.size)?;
+        return Some((differences::restore(&t, &d, n)?, i));
+    }
+    if path == 11 {
+        let (t, i) = words::way(r, i, n)?;
+        let (d, i) = inner(r, i, t.size)?;
+        return Some((words::restore(&t, &d, n)?, i));
+    }
+    if path == 21 {
+        let (t, i) = decimals::way(r, i, n)?;
+        let (d, i) = inner(r, i, t.size)?;
+        return Some((decimals::restore(&t, &d, n)?, i));
+    }
+    inner(r, 0, n)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cases = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 12 <= cases.len() {
+        let size = four(&cases, i);
+        let n = four(&cases, i + 4);
+        let from = i + 12;
+        match restore(&cases[from..from + size], n) {
+            Some((d, to)) => {
+                out.push(1);
+                out.extend_from_slice(&(to as u32).to_le_bytes());
+                out.extend_from_slice(&d);
+            }
+            None => out.push(0),
+        }
+        i = from + size;
+    }
+    fs::write(&args[2], &out).unwrap();
+}

@@ -1,0 +1,175 @@
+//! Where the predictor starts: averages of where it ended on other files, for each list of contexts.
+
+use crate::born;
+use asking::Asking;
+use contexts::Memory;
+use lists::{at16, float, weight, whole};
+use spelling::{depth, Slots, Spelling, Weights, TABLES};
+use std::num::MaybeNan;
+
+/// How likely a field foretold is, by how surely, of 65536: 1 - 1 / (1.5 + k).
+pub const FIELD: [u16; 32] = [
+    21845, 39321, 46811, 50972, 53620, 55453, 56797, 57825, 58637, 59294, 59837, 60293, 60681, 61016, 61307, 61564, 61791, 61993, 62175, 62339, 62487,
+    62623, 62747, 62861, 62965, 63062, 63152, 63236, 63314, 63387, 63455, 63519,
+];
+
+fn part(v: i16) -> MaybeNan<f32>
+    ensures { result ≡ specs.start_of.part v }
+{
+    whole(v as i64) * float(0x39800000) // 1/4096
+}
+
+fn slots(tb: u32) -> Vec<u16>
+    requires { tb ≤ 20 }
+    ensures { result ≡ specs.start_of.slots tb }
+{
+    let mut out: Vec<u16> = Vec::new();
+    for i in 0..(TABLES + (4usize << tb)) * 16 {
+        out.push(if i % 16 == 0 { 0 } else { 32768 });
+    }
+    out
+}
+
+/// By the match, the first half, the node and the input.
+fn bits(list: usize) -> Vec<i16>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.bits list }
+{
+    let mut out: Vec<i16> = Vec::new();
+    for i in 0..17408usize {
+        out.push(weight(&born::BITS, (list * 56 + i / 4352 * 8 + if i / 256 % 17 > 0 { 4 } else { 0 } + depth(i / 16 % 16)) * 16 + i % 16));
+    }
+    out
+}
+
+/// By the set, the byte and the half, the bit's place in it and the input.
+fn more(list: usize) -> Vec<i16>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.more list }
+{
+    let mut out: Vec<i16> = Vec::new();
+    for i in 0..98304usize {
+        out.push(weight(&born::BITS, (list * 56 + 32 + i / 32768 * 8 + i / 64 % 2 * 4 + i / 16 % 4) * 16 + i % 16));
+    }
+    out
+}
+
+/// By the first half, the sum and the node.
+fn layer(list: usize) -> Vec<MaybeNan<f32>>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.layer list }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..1088usize {
+        out.push(part(weight(&born::LAYER, (list * 16 + if i / 64 > 0 { 4 } else { 0 } + depth(i % 16)) * 4 + i / 16 % 4)));
+    }
+    out
+}
+
+/// By the half, the sum and the bit's place.
+fn barred(list: usize) -> Vec<MaybeNan<f32>>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.barred list }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..32usize {
+        out.push(part(weight(&born::LAYER, (list * 16 + 8 + i / 16 * 4 + i % 4) * 4 + i / 4 % 4)));
+    }
+    out
+}
+
+/// Chance j of context k where its byte came r times: contexts 7 and 2 have others for what is foretold.
+fn chance(list: usize, k: usize, r: usize, j: usize) -> u16
+    requires { (list < 5) × ((k < 8) × ((r < 128) × (j < 3))) }
+    ensures { result ≡ specs.start_of.chance list k r j }
+{
+    if r < 32 {
+        at16(&born::RUNS, ((list * 8 + k) * 32 + r) * 3 + j)
+    } else if r >= 64 && k == 7 {
+        at16(&born::TOLD, (list * 64 + r - 64) * 3 + j)
+    } else if r >= 64 && k == 2 {
+        if j == 0 { at16(&FIELD, (r - 64) / 2) } else if j == 1 { 55000 } else { 45000 }
+    } else {
+        0
+    }
+}
+
+pub fn runs(list: usize) -> Vec<u16>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.runs list }
+{
+    let mut out: Vec<u16> = Vec::new();
+    for i in 0..3072usize {
+        out.push(chance(list, i / 384, i / 3 % 128, i % 3));
+    }
+    out
+}
+
+fn asked(list: usize) -> Vec<i16>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.asked list }
+{
+    let mut out: Vec<i16> = Vec::new();
+    for i in 0..9216usize {
+        out.push(weight(&born::ASKED, (list * 36 + i / 256) * 16 + i % 16));
+    }
+    out
+}
+
+fn also(list: usize) -> Vec<i16>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.also list }
+{
+    let mut out: Vec<i16> = Vec::new();
+    for i in 0..4096usize {
+        out.push(weight(&born::ALSO, list * 16 + i % 16));
+    }
+    out
+}
+
+fn shifts(list: usize) -> Vec<MaybeNan<f32>>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.shifts list }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..1728usize {
+        out.push(part(weight(&born::SHIFTS, (list * 36 + i / 48) * 3 + i % 3)));
+    }
+    out
+}
+
+fn hints(list: usize) -> Vec<u16>
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.hints list }
+{
+    let mut out: Vec<u16> = Vec::new();
+    for i in 0..131072usize {
+        let c = i / 256;
+        out.push(at16(&born::HINTS, list * 69 + if c < 256 { 68 } else if c < 323 { c - 256 } else { 67 }));
+    }
+    out
+}
+
+pub fn asking(list: usize) -> Asking
+    requires { list < 5 }
+    ensures { result ≡ specs.start_of.asking list }
+{
+    Asking { asked: asked(list), also: also(list), shifts: shifts(list), shift: vec![float(0); 256], hints: hints(list), hist: 0 }
+}
+
+pub fn spelling(list: usize, tb: u32) -> Spelling
+    requires { (list < 5) × (tb ≤ 20) }
+    ensures { result ≡ specs.start_of.spelling list tb }
+{
+    Spelling {
+        slots: Slots { c: slots(tb), tb },
+        weights: Weights { bits: bits(list), more: more(list), layer: layer(list), barred: barred(list), speed: float(0) },
+    }
+}
+
+pub fn memory(lb: u32) -> Memory
+    requires { lb ≤ 20 }
+    ensures { result ≡ specs.start_of.memory lb }
+{
+    Memory { e: vec![0; (8usize << lb) + 2], lb }
+}

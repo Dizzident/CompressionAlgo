@@ -1,0 +1,295 @@
+-- Fields foretold by relations between columns: `rl_seen` and `rl_next` of prototype/fast/relate.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.lists.specs use get
+from Rattle.matches.specs use mix
+from Rattle.relations.types use Best, Chosen, Here, Kept, Places, Relations, Rules, Search
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- a + b and a * b, but no more than fits.
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = min (a + b) (2 ^ 64 - 1)
+
+abbrev pub times : ℕ → ℕ → ℕ
+times a b = min (a * b) (2 ^ 64 - 1)
+
+abbrev pub more : ℕ → ℕ
+more a = (a + 1) % 2 ^ 32
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+unfoldable pub at_first : Here
+at_first = record { col = 0; cols = 0; row = 0; prev = 0; from = 0; ptr = 0; conf = 0; hit = false; h = 0; turn = 0 }
+
+unfoldable pub none : Relations
+none =
+    record {
+      end = 0; by = 0; here = at_first; what = []; kept = record { count = 0; start = []; hash = []; at = [] }; places = record { rows = []; seen = [] };
+      rules = record { key = []; source = []; score = []; used = [] }
+    }
+
+unfoldable pub new : ℕ → ℕ → Relations
+new end by =
+    record {
+      end = end; by = by; here = at_first; what = replicate 4 0; kept = record { count = 0; start = []; hash = []; at = [] };
+      places = record { rows = replicate 131072 0; seen = replicate 131072 0 };
+      rules = record { key = replicate 800 0; source = replicate 800 0; score = replicate 800 0; used = replicate 800 0 }
+    }
+
+unfoldable pub ender : ℕ → ℕ
+ender w = cond (eqb w 0) 44 (cond (eqb w 1) 9 (cond (eqb w 2) 59 (cond (eqb w 3) 124 0)))
+
+unfoldable pub hash : ℕ → ℕ → ℕ
+hash a b = mix ((mix (more ((a * 2654435761 % 2 ^ 32 + b) % 2 ^ 32)) + b * 2246822507 % 2 ^ 32) % 2 ^ 32) / 32768
+
+unfoldable pub ends : ℕ → ℕ → Bool
+ends b by =
+    let word = (leb 65 b && leb b 90) || ((leb 97 b && leb b 122) || ((leb 48 b && leb b 57) || (leb 128 b || eqb b 95))) in
+    cond (eqb by 0) (nor (word || (eqb b 46 || (eqb b 45 || (eqb b 47 || (eqb b 43 || eqb b 32)))))) (eqb b by)
+
+-- The place of field f, and a list with one more: at its end, or once 2^20 are there, at place i.
+unfoldable pub place : ℕ → ℕ
+place f = f % 1048576
+
+unfoldable pub keep : List ℕ → ℕ → ℕ → List ℕ
+keep l i v = cond (ltb (length l) 1048576) (l ++ [ v ]) (set l i v)
+
+unfoldable pub begins : ℕ → List ℕ → ℕ → ℕ → Bool
+begins zero buf p q = true
+begins (suc k) buf p q = begins k buf p q && eqb (get buf (plus p k)) (get buf (plus q k))
+
+unfoldable pub better : Relations → List ℕ → ℕ → ℕ → Best → Best
+better r buf have j was =
+    let q = get r.what j in
+    let s = get r.rules.score (plus (times r.here.col 4) j) in
+    let start = get r.kept.start (place (q - 1)) in
+    let new : Best = record { most = s; ptr = plus (plus start have) 1 } in
+    cond (ltb 0 q && ltb was.most s) (cond (begins have buf start r.here.from) new was) was
+
+-- The best of the first n rules.
+unfoldable pub best : ℕ → Relations → List ℕ → ℕ → Best
+best zero r buf have = record { most = 40; ptr = 0 }
+best (suc j) r buf have = better r buf have j (best j r buf have)
+
+unfoldable pub pick : Relations → List ℕ → Relations
+pick r buf =
+    let b = best 4 r buf (length buf - r.here.from) in
+    let h = r.here in
+    record {
+      end = r.end; by = r.by; what = r.what; kept = r.kept; places = r.places; rules = r.rules;
+      here =
+        record { col = h.col; cols = h.cols; row = h.row; prev = h.prev; from = h.from; ptr = b.ptr; conf = b.most / 16; hit = h.hit; h = h.h; turn = h.turn }
+    }
+
+unfoldable pub looked : Relations → ℕ → ℕ
+looked r k =
+    let v = get r.kept.hash (place (plus r.here.row k)) in
+    let row = get r.places.rows (hash v k) in
+    let f = plus row k - 1 in
+    let there = ltb 0 row && (ltb r.kept.count (plus row 1048575) && ltb f r.kept.count) in
+    let fits = there && (eqb (get r.kept.at (place f)) k && eqb (get r.kept.hash (place f)) v) in
+    cond (eqb k 255) (plus r.here.row 1) (cond (eqb k 254) r.here.prev (cond (ltb k r.here.col) (cond fits row 0) 0))
+
+unfoldable pub aims : Relations → ℕ → ℕ
+aims r j =
+    let i = plus (times r.here.col 4) j in
+    let s = get r.rules.source i in
+    let row = looked r (get r.rules.key i) in
+    let f = plus row s in
+    cond (eqb (get r.rules.used i) 0) 0 (cond (ltb 0 row && (leb f r.kept.count && eqb (get r.kept.at (place (f - 1))) s)) (f % 4294967296) 0)
+
+-- Where a field begins.
+unfoldable pub moved : Relations → List ℕ → Relations
+moved r buf =
+    let h = r.here in
+    record {
+      end = r.end; by = r.by; what = r.what; kept = r.kept; places = r.places; rules = r.rules;
+      here = record { col = h.col; cols = h.cols; row = h.row; prev = h.prev; from = length buf; ptr = h.ptr; conf = h.conf; hit = false; h = 0; turn = h.turn }
+    }
+
+unfoldable pub aimed : Relations → Relations
+aimed r =
+    record {
+      end = r.end; by = r.by; here = r.here; what = [ aims r 0, aims r 1, aims r 2, aims r 3 ]; kept = r.kept; places = r.places; rules = r.rules
+    }
+
+unfoldable pub begin : Relations → List ℕ → Relations
+begin r buf = pick (aimed (moved r buf)) buf
+
+-- ---- a new rule
+
+unfoldable pub searched : Rules → ℕ → ℕ → ℕ → ℕ → Search → Search
+searched r c k s j was =
+    let i = plus c j in
+    let free : Search = record { low = j; live = false; known = false } in
+    let there : Search = record { low = was.low; live = false; known = true } in
+    let worse : Search = record { low = j; live = true; known = false } in
+    cond was.live
+      (cond (eqb (get r.used i) 0) free
+        (cond (eqb (get r.key i) k && eqb (get r.source i) s) there (cond (ltb (get r.score i) (get r.score (plus c was.low))) worse was)))
+      was
+
+unfoldable pub search : ℕ → Rules → ℕ → ℕ → ℕ → Search
+search zero r c k s = record { low = 0; live = true; known = false }
+search (suc j) r c k s = searched r c k s j (search j r c k s)
+
+unfoldable pub offer : Rules → ℕ → ℕ → ℕ → Rules
+offer r c k s =
+    let w = search 4 r c k s in
+    let i = plus c w.low in
+    let new : Rules = record { key = set r.key i k; source = set r.source i s; score = set r.score i 50; used = set r.used i 1 } in
+    cond (nor w.known && (eqb (get r.used i) 0 || leb (get r.score i) 60)) new r
+
+unfoldable pub chosen : Kept → ℕ → ℕ → ℕ → Chosen → Chosen
+chosen l here row k was =
+    let mine = get l.hash (place (plus here k)) in
+    let i = place (plus row k) in
+    let m = min (was.m + 1) (2 ^ 32 - 1) in
+    let takes = ltb 0 m && eqb (was.turn * 2654435761 % 2 ^ 32 / 65536 % m) 0 in
+    let new : Chosen = record { m = m; key = cond takes k was.key; turn = more was.turn } in
+    cond (nor (eqb mine 0) && (eqb (get l.hash i) mine && eqb (get l.at i) k)) new was
+
+-- Among the first n columns.
+unfoldable pub choice : ℕ → Kept → ℕ → ℕ → ℕ → Chosen
+choice zero l here row turn = record { m = 0; key = 256; turn = turn }
+choice (suc k) l here row turn = chosen l here row k (choice k l here row turn)
+
+-- ---- a field has ended
+
+unfoldable pub judged : Rules → List ℕ → List ℕ → ℕ → ℕ → ℕ → Rules × Bool
+judged r what hashes c v j =
+    let q = get what j in
+    let i = plus c j in
+    let s = get r.score i in
+    let right = eqb (get hashes (place (q - 1))) v in
+    let same : Rules × Bool = (r, false) in
+    let new : Rules × Bool =
+          (record { key = r.key; source = r.source; score = set r.score i (cond right (s + (262 - s) / 8) (s - (s + 3) / 4)); used = r.used }, right) in
+    cond (eqb q 0) same new
+
+unfoldable pub ruled : Relations → Rules → Relations
+ruled r l = record { end = r.end; by = r.by; here = r.here; what = r.what; kept = r.kept; places = r.places; rules = l }
+
+unfoldable pub turned : Relations → ℕ → Relations
+turned r turn =
+    let h = r.here in
+    record {
+      end = r.end; by = r.by; what = r.what; kept = r.kept; places = r.places; rules = r.rules;
+      here = record { col = h.col; cols = h.cols; row = h.row; prev = h.prev; from = h.from; ptr = h.ptr; conf = h.conf; hit = h.hit; h = h.h; turn = turn }
+    }
+
+unfoldable pub offered : Relations → ℕ → ℕ → ℕ → Relations
+offered r c row s =
+    let at = times c 4 in
+    let l = cond (eqb (plus row 1) r.here.prev) (offer r.rules at 254 s) r.rules in
+    let w = choice c r.kept r.here.row row r.here.turn in
+    cond (eqb row r.here.row) (ruled r (offer r.rules at 255 s)) (ruled (turned r w.turn) (cond (ltb w.key 256) (offer l at w.key s) l))
+
+unfoldable pub filed : ℕ → List ℕ → List ℕ → ℕ → List ℕ
+filed zero rows hashes row = rows
+filed (suc k) rows hashes row =
+    let l = filed k rows hashes row in
+    let v = get hashes (place (plus row k)) in cond (eqb v 0) l (set l (hash v (k % 4294967296)) (more (row % 4294967296)))
+
+-- With the field that has ended.
+unfoldable pub kept : Relations → Kept
+kept r =
+    let i = place r.kept.count in
+    record {
+      count = plus r.kept.count 1; start = keep r.kept.start i (r.here.from % 4294967296); hash = keep r.kept.hash i r.here.h;
+      at = keep r.kept.at i (r.here.col % 256)
+    }
+
+-- The four rules, and whether one was right.
+unfoldable pub ruling : Relations → Rules × Bool
+ruling r =
+    let at = times r.here.col 4 in
+    let l = (kept r).hash in
+    let a = judged r.rules r.what l at r.here.h 0 in
+    let b = judged a.0 r.what l at r.here.h 1 in
+    let c = judged b.0 r.what l at r.here.h 2 in let d = judged c.0 r.what l at r.here.h 3 in (d.0, a.1 || (b.1 || (c.1 || d.1)))
+
+unfoldable pub after : Relations → List ℕ → Relations
+after r seen =
+    record {
+      end = r.end; by = r.by; here = r.here; what = r.what; kept = kept r; places = record { rows = r.places.rows; seen = seen }; rules = (ruling r).0
+    }
+
+unfoldable pub learned : Relations → List ℕ → Relations
+learned r buf =
+    let v = r.here.h in
+    let slot = hash v 200 in
+    let q = get r.places.seen slot in
+    let m = after r (set r.places.seen slot (more (r.kept.count % 4294967296))) in
+    let s = get m.kept.at (place (q - 1)) in
+    let there = ltb 0 q && ltb (plus r.kept.count 200) (plus q 1048575) in
+    cond (ltb (plus r.here.from 1) (length buf))
+      (cond (nor (ruling r).1 && (there && eqb (get m.kept.hash (place (q - 1))) v)) (offered m r.here.col (q - 1 - s) s) m) (after r r.places.seen)
+
+-- The next field stands in the next column, or begins a row.
+unfoldable pub onward : Relations → ℕ → ℕ → Relations
+onward r c b =
+    let h = r.here in
+    let same : Relations =
+          record {
+            end = r.end; by = r.by; what = r.what; kept = r.kept; places = r.places; rules = r.rules;
+            here =
+              record {
+                col = plus c 1; cols = h.cols; row = h.row; prev = h.prev; from = h.from; ptr = h.ptr; conf = h.conf; hit = h.hit; h = h.h; turn = h.turn
+              }
+          } in
+    let next : Relations =
+          record {
+            end = r.end; by = r.by; what = r.what; kept = r.kept; rules = r.rules;
+            places = record { rows = filed (plus c 1) r.places.rows r.kept.hash h.row; seen = r.places.seen };
+            here =
+              record {
+                col = 0; cols = plus c 1; row = r.kept.count; prev = plus h.row 1; from = h.from; ptr = h.ptr; conf = h.conf; hit = h.hit; h = h.h;
+                turn = h.turn
+              }
+          } in
+    cond (eqb b r.end || leb 199 c) next same
+
+unfoldable pub done : Relations → List ℕ → ℕ → Relations
+done r buf b = begin (onward (learned r buf) r.here.col b) buf
+
+unfoldable pub hashed : Relations → ℕ → Relations
+hashed r b =
+    let g = r.here in
+    let h = more ((g.h + b) % 2 ^ 32) * 2654435761 % 2 ^ 32 in
+    record {
+      end = r.end; by = r.by; what = r.what; kept = r.kept; places = r.places; rules = r.rules;
+      here =
+        record {
+          col = g.col; cols = g.cols; row = g.row; prev = g.prev; from = g.from; ptr = g.ptr; conf = g.conf; hit = g.hit; h = bit_xor h (h / 2 ^ 15);
+          turn = g.turn
+        }
+    }
+
+-- The byte that was foretold came.
+unfoldable pub right : Relations → Relations
+right r =
+    let h = r.here in
+    record {
+      end = r.end; by = r.by; what = r.what; kept = r.kept; places = r.places; rules = r.rules;
+      here =
+        record { col = h.col; cols = h.cols; row = h.row; prev = h.prev; from = h.from; ptr = plus h.ptr 1; conf = h.conf; hit = true; h = h.h; turn = h.turn }
+    }
+
+unfoldable pub seen : Relations → List ℕ → ℕ → Relations
+seen r buf b =
+    let m = hashed r b in
+    cond (ends b r.by || eqb b r.end) (done r buf b)
+      (cond (ltb 0 r.here.ptr) (cond (eqb (get buf (r.here.ptr - 1)) b) (right m) (pick m buf)) m)
+
+unfoldable pub next : Relations → List ℕ → ℕ
+next r buf =
+    let b = get buf (r.here.ptr - 1) in
+    let e = cond (eqb (plus r.here.col 1) r.here.cols) r.end r.by in
+    let c = cond (nor (eqb r.by 0) && (eqb b r.by || eqb b r.end)) e b in
+    cond (eqb r.here.ptr 0) 0 (c + (r.here.conf % 16 * 2 + cond r.here.hit 1 0) * 256)

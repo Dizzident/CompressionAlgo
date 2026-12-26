@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from engine import compress, decompress  # noqa: E402
-from engine.codec import ALL_BACKENDS, Candidate  # noqa: E402
+from engine.codec import ALL_BACKENDS, Candidate, opened  # noqa: E402
 from engine.predictors import BY_ID, PREDICTORS, Shape, analyze  # noqa: E402
 
 
@@ -78,7 +78,7 @@ def test_every_predictor_round_trips(name):
             cand.code(ALL_BACKENDS)
             for backends in [(0,), (0, 1), (0, 2)]:
                 blob = cand.blob(len(data), backends)
-                assert decompress(blob) == data, f"{predictor.name} {predictor.describe(cfg)} {backends}"
+                assert opened(blob) == data, f"{predictor.name} {predictor.describe(cfg)} {backends}"
 
 
 @pytest.mark.parametrize("name", list(INPUTS))
@@ -121,16 +121,19 @@ def test_streams_from_before(name):
             old.sent = sent
     cand.code(ALL_BACKENDS)
     blob = cand.blob(len(data), ALL_BACKENDS)
-    assert blob[0] == before and decompress(blob) == data
+    assert blob[0] == before and opened(blob) == data
     assert name not in [m.name for m in PREDICTORS if m.id == before]
 
 
 def test_damage_is_noticed():
-    """`compress` adds a checksum, so that no wrong bytes are handed out as if they were right; blobs without one are still read."""
+    """`compress` adds a checksum, so that no wrong bytes are handed out as if they were right. The bit that says so used to switch it off when it was damaged."""
     data = INPUTS["sine16"]
     blob = compress(data)
     assert decompress(blob) == data
-    assert decompress(bytes([blob[0] & 127]) + blob[1:-4]) == data
+    for whole in (blob, compress(b"hello")):                       # the second is stored as it is
+        for bit in range(8):
+            with pytest.raises(Exception):  # noqa: B017  whatever it stumbles over, it said so
+                decompress(bytes([whole[0] ^ 1 << bit]) + whole[1:])
     for at in range(0, len(blob), max(1, len(blob) // 60)):
         hurt = blob[:at] + bytes([blob[at] ^ 4]) + blob[at + 1:]
         try:

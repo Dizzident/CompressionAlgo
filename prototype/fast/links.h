@@ -127,7 +127,7 @@ static void lk_chain(uint8_t *b, const LkChain *c, int back) {
         const int64_t x = back ? i : c->count - i;
         // What is told by this row itself comes last in bringing back, and first in storing.
         for (int t = 0; t < 2 * fields; t++) {
-            const int k = t % fields;
+            const int k = back ? fields - 1 - t % fields : t % fields;        // all in reverse, also where two of them follow from each other
             if (!c->f[k].way || (c->f[k].way == 6) != (t < fields) != back) continue;
             uint8_t *const p = b + at[x] + 4 * k;
             const uint32_t g = lk_guess(b, at[x - 1], at[x], k, c->f[k], c->big), v = lk_get(p, c->big);

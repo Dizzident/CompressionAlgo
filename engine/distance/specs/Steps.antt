@@ -1,0 +1,217 @@
+-- What single steps give.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Reads, Tree, ask, bind, bit, done, place, reads-bind, reads-bit, reads-done, reads-then, walk
+from Rattle.choices.types use Source
+from Rattle.distance.specs use
+    Ran, all, all_runs, coins, firsts, free, fresh, get, halves, hear, learn, long, lower, node, num, number, order, others, plain, ran, rank, rank_spot, ranked, run, second, side, size, sized, wide
+from Rattle.distance.types use Heard, Past, Plan, Side, Spot, curves-RANKS, curves-RANK_WEIGHTS, curves-RUNS, curves-RUN_WEIGHTS
+from native.Bool use eqb, leb, ltb
+from native.List use replicate, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub reads-as : {A : Type 0} (t t' : Tree A) (s0 s1 : Source) (v v' : A) → t ≡ t' → v ≡ v' → Reads t s0 s1 v → Reads t' s0 s1 v'
+reads-as t t' s0 s1 v v' et ev h = ap (λ t. walk t (place s0)) (sym et) ∙ h ∙ ap (λ v. record { value = v; place = place s1 }) ev
+
+pub reads-to : {A : Type 0} (t : Tree A) (s0 s1 s2 : Source) (v v' : A) → s1 ≡ s2 → v ≡ v' → Reads t s0 s1 v → Reads t s0 s2 v'
+reads-to t s0 s1 s2 v v' es ev h = h ∙ ap (λ v. record { value = v; place = place s1 }) ev ∙ ap (λ s. record { value = v'; place = place s }) es
+
+pub stays : {A : Type 0} (t : Tree A) (s0 s1 : Source) (v : A) → t ≡ done v → s1 ≡ s0 → Reads t s0 s1 v
+stays t s0 s1 v et es = ap (λ t. walk t (place s0)) et ∙ reads-done v s0 ∙ ap (λ s. record { value = v; place = place s }) (sym es)
+
+-- The bit of a decision, after which all learn.
+pub reads-node :
+    (at : Spot) (i class : ℕ) (m : Side) (s0 s1 : Source) (b : Bool) →
+      let w = (class * 16 + at.set) * 5 in
+      let h = hear m at i w in
+      Reads (bit h.p) s0 s1 b → Reads (node at i class m) s0 s1 (b, learn m at i w h b)
+unfolding node
+reads-node at i class m s0 s1 b read =
+    let w = (class * 16 + at.set) * 5 in
+    let h = hear m at i w in
+    reads-bit h.p (λ b. done (b, learn m at i w h b)) s0 s1 b read ∙ reads-done (b, learn m at i w h b) s1
+
+-- ---- numbers
+
+pub sized-none : (s : Spot) (cap e : ℕ) (m : Side) → sized 0 s cap e m ≡ done (e, m)
+unfolding sized
+sized-none s cap e m = refl
+
+pub sized-next :
+    (n : ℕ) (s : Spot) (cap e : ℕ) (m : Side) (s0 s1 : Source) (u : Bool × Side) →
+      let i = cond (ltb (e - 1) cap) (e - 1) cap in
+      Reads (node s i i m) s0 s1 u → walk (sized (suc n) s cap e m) (place s0) ≡ walk (cond u.0 (sized n s cap (e + 1) u.1) (done (e, u.1))) (place s1)
+unfolding sized
+sized-next n s cap e m s0 s1 u read =
+    let i = cond (ltb (e - 1) cap) (e - 1) cap in
+    reads-then (node s i i m) (λ (r : Bool × Side). cond r.0 (sized n s cap (e + 1) r.1) (done (e, r.1))) s0 s1 u read
+
+pub lower-none : (i : ℕ) (s : Spot) (p : Plan) (part v : ℕ) (m : Side) → lower 0 i s p part v m ≡ done (v, m)
+unfolding lower
+lower-none i s p part v m = refl
+
+pub lower-next :
+    (n i : ℕ) (s : Spot) (p : Plan) (part v : ℕ) (m : Side) (s0 s1 : Source) (u : Bool × Side) →
+      Reads (node s (cond (ltb i 3) (p.high + part * 8 + v % 8) (p.low + part + 2)) (p.class + part * 3 + cond (ltb i 2) i 2) m) s0 s1 u →
+        walk (lower (suc n) i s p part v m) (place s0) ≡ walk (lower n (suc i) s p part (v % 2147483648 * 2 + num u.0) u.1) (place s1)
+unfolding lower
+lower-next n i s p part v m s0 s1 u read =
+    reads-then (node s (cond (ltb i 3) (p.high + part * 8 + v % 8) (p.low + part + 2)) (p.class + part * 3 + cond (ltb i 2) i 2) m)
+      (λ (r : Bool × Side). lower n (suc i) s p part (v % 2147483648 * 2 + num r.0) r.1) s0 s1 u read
+
+abbrev pub further : Spot → Plan → ℕ → Bool × Side → Tree (ℕ × Side)
+further s p most u =
+    cond (u.0 || leb most 1) (done (1, u.1)) (bind (sized (size most - 2) s p.cap 2 u.1) (λ e. lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1))
+
+pub number-one :
+    (s : Spot) (p : Plan) (most : ℕ) (m : Side) (s0 s1 : Source) (u : Bool × Side) → Reads (node s 0 0 m) s0 s1 u → (u.0 || leb most 1) ≡ true →
+      Reads (number s p most m) s0 s1 (1, u.1)
+unfolding number
+number-one s p most m s0 s1 u read one =
+    let c : Bool → Tree (ℕ × Side) =
+          λ b. cond b (done (1, u.1)) (bind (sized (size most - 2) s p.cap 2 u.1) (λ e. lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1)) in
+    reads-bind (node s 0 0 m) (further s p most) s0 s1 s1 u (1, u.1) read (stays (c (u.0 || leb most 1)) s1 s1 (1, u.1) (ap c one) refl)
+
+pub number-more :
+    (s : Spot) (p : Plan) (most : ℕ) (m : Side) (s0 s1 s2 s3 : Source) (u : Bool × Side) (e r : ℕ × Side) → Reads (node s 0 0 m) s0 s1 u → (u.0 || leb most 1) ≡ false →
+      Reads (sized (size most - 2) s p.cap 2 u.1) s1 s2 e → Reads (lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1) s2 s3 r → Reads (number s p most m) s0 s3 r
+unfolding number
+number-more s p most m s0 s1 s2 s3 u e r read more two three =
+    let rest : Tree (ℕ × Side) = bind (sized (size most - 2) s p.cap 2 u.1) (λ e. lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1) in
+    let c : Bool → Tree (ℕ × Side) = λ b. cond b (done (1, u.1)) rest in
+    reads-bind (node s 0 0 m) (further s p most) s0 s1 s3 u r read
+      (reads-as rest (c (u.0 || leb most 1)) s1 s3 r r (sym (ap c more)) refl
+        (reads-bind (sized (size most - 2) s p.cap 2 u.1) (λ (e : ℕ × Side). lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1) s1 s2 s3 e r two three))
+
+pub plain-none : (i : ℕ) (s : Spot) (v : ℕ) (m : Side) → plain 0 i s v m ≡ done (v, m)
+unfolding plain
+plain-none i s v m = refl
+
+pub plain-next :
+    (n i : ℕ) (s : Spot) (v : ℕ) (m : Side) (s0 s1 : Source) (u : Bool × Side) → Reads (node s (v % 256 + 96) (33 + i) m) s0 s1 u →
+      walk (plain (suc n) i s v m) (place s0) ≡ walk (plain n (suc i) s (v % 256 * 2 + num u.0) u.1) (place s1)
+unfolding plain
+plain-next n i s v m s0 s1 u read =
+    reads-then (node s (v % 256 + 96) (33 + i) m) (λ (r : Bool × Side). plain n (suc i) s (v % 256 * 2 + num r.0) r.1) s0 s1 u read
+
+-- ---- the order of the bytes
+
+pub free-next : (used : List ℕ) (from' n : ℕ) → free used from' (suc n) ≡ free used from' n + cond (eqb (get used (from' + n)) 0) 1 0
+unfolding free
+free-next used from' n = refl
+
+pub halves-none : (lo half : ℕ) (used : List ℕ) → halves 0 lo half used ≡ done lo
+unfolding halves
+halves-none lo half used = refl
+
+pub halves-next :
+    (n lo half : ℕ) (used : List ℕ) (s0 s1 : Source) (b : Bool) → Reads (second (free used lo half) (free used (lo + half) half)) s0 s1 b →
+      walk (halves (suc n) lo half used) (place s0) ≡ walk (halves n (lo + cond b half 0) (half / 2) used) (place s1)
+unfolding halves
+halves-next n lo half used s0 s1 b read =
+    reads-then (second (free used lo half) (free used (lo + half) half)) (λ b. halves n (lo + cond b half 0) (half / 2) used) s0 s1 b read
+
+pub coins-none : (v : ℕ) → coins 0 v ≡ done v
+unfolding coins
+coins-none v = refl
+
+pub coins-next : (n v : ℕ) (s0 s1 : Source) (b : Bool) → Reads (bit 2048) s0 s1 b → walk (coins (suc n) v) (place s0) ≡ walk (coins n (v % 128 * 2 + num b)) (place s1)
+unfolding coins
+coins-next n v s0 s1 b read = reads-bit 2048 (λ b. coins n (v % 128 * 2 + num b)) s0 s1 b read
+
+pub firsts-none : (used l : List ℕ) → firsts 0 used l ≡ done (l ++ others 256 used)
+unfolding firsts
+firsts-none used l = refl
+
+pub firsts-next :
+    (n : ℕ) (used l : List ℕ) (s0 s1 : Source) (b : ℕ) → Reads (halves 8 0 128 used) s0 s1 b →
+      walk (firsts (suc n) used l) (place s0) ≡ walk (firsts n (set used b 1) (l ++ [ b ])) (place s1)
+unfolding firsts
+firsts-next n used l s0 s1 b read = reads-then (halves 8 0 128 used) (λ b. firsts n (set used b 1) (l ++ [ b ])) s0 s1 b read
+
+-- ---- the runs
+
+pub rank-plain :
+    (p : Past) (m : Side) (s0 s1 : Source) (r : ℕ × Side) → leb 32 p.mean ≡ true → Reads (plain (size (p.live - 1)) 0 (rank_spot p) 1 m) s0 s1 r →
+      Reads (rank p m) s0 s1 (r.0 - 2 ^ cond (ltb (size (p.live - 1)) 63) (size (p.live - 1)) 63 + 1, r.1)
+unfolding rank
+rank-plain p m s0 s1 r is read =
+    let n = size (p.live - 1) in
+    let v : ℕ × Side = (r.0 - 2 ^ cond (ltb n 63) n 63 + 1, r.1) in
+    let t : Tree (ℕ × Side) = bind (plain n 0 (rank_spot p) 1 m) (λ r. done (r.0 - 2 ^ cond (ltb n 63) n 63 + 1, r.1)) in
+    reads-as t (rank p m) s0 s1 v v (sym (ap (λ b. cond b t (number (rank_spot p) (record { cap = 9; high = 16; low = 80; class = 9 }) p.live m)) is)) refl
+      (reads-bind (plain n 0 (rank_spot p) 1 m) (λ (r : ℕ × Side). done (r.0 - 2 ^ cond (ltb n 63) n 63 + 1, r.1)) s0 s1 s1 r v read (reads-done v s1))
+
+pub rank-number :
+    (p : Past) (m : Side) (s0 s1 : Source) (r : ℕ × Side) → leb 32 p.mean ≡ false → Reads (number (rank_spot p) (record { cap = 9; high = 16; low = 80; class = 9 }) p.live m) s0 s1 r →
+      Reads (rank p m) s0 s1 r
+unfolding rank
+rank-number p m s0 s1 r is read =
+    let n = size (p.live - 1) in
+    let t : Tree (ℕ × Side) = bind (plain n 0 (rank_spot p) 1 m) (λ r. done (r.0 - 2 ^ cond (ltb n 63) n 63 + 1, r.1)) in
+    let u = number (rank_spot p) (record { cap = 9; high = 16; low = 80; class = 9 }) p.live m in
+    reads-as u (rank p m) s0 s1 r r (sym (ap (λ b. cond b t u) is)) refl read
+
+pub run-reads :
+    (left : ℕ) (p : Past) (ranks runs : Side) (s0 s1 s2 : Source) (v l : ℕ × Side) → Reads (rank p ranks) s0 s1 v →
+      Reads (long (ranked p (get p.order 0) v.0) (get p.order 0) v.0 left runs) s1 s2 l →
+        Reads (run left p ranks runs) s0 s2
+          (cond (ltb l.0 left) l.0 left, ran (ranked p (get p.order 0) v.0) (get p.order 0) v.0 (cond (ltb l.0 left) l.0 left), v.1, l.1)
+unfolding run
+run-reads left p ranks runs s0 s1 s2 v l one two =
+    let ch = get p.order 0 in
+    let q : ℕ × Side → Past = λ v. ranked p ch v.0 in
+    let end' : ℕ × Side → ℕ × Side → Ran = λ v l. (cond (ltb l.0 left) l.0 left, ran (q v) ch v.0 (cond (ltb l.0 left) l.0 left), v.1, l.1) in
+    reads-bind (rank p ranks) (λ v. bind (long (q v) ch v.0 left runs) (λ l. done (end' v l))) s0 s1 s2 v (end' v l) one
+      (reads-bind (long (q v) ch v.0 left runs) (λ l. done (end' v l)) s1 s2 s2 l (end' v l) two (reads-done (end' v l) s2))
+
+pub runs-none : (left : ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) → all_runs 0 left p ranks runs out ≡ done out
+unfolding all_runs
+runs-none left p ranks runs out = refl
+
+pub runs-end : (n left : ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) → left ≡ 0 → all_runs n left p ranks runs out ≡ done out
+unfolding all_runs
+runs-end zero left p ranks runs out e = refl
+runs-end (suc n) left p ranks runs out e = ap (λ l. all_runs (suc n) l p ranks runs out) e
+
+abbrev pub onward : ℕ → ℕ → Past → List ℕ → Ran → Tree (List ℕ)
+onward n left p out r = all_runs n (left - r.0) r.1 r.2 r.3 (out ++ replicate r.0 (get p.order 0))
+
+pub runs-lone :
+    (n left : ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) → eqb left 0 ≡ false → leb p.live 1 ≡ true →
+      all_runs (suc n) left p ranks runs out ≡ done (out ++ replicate left (get p.order 0))
+unfolding all_runs
+runs-lone n left p ranks runs out some one =
+    let t = bind (run left p ranks runs) (onward n left p out) in
+    let lone : Tree (List ℕ) = done (out ++ replicate left (get p.order 0)) in
+    let c : Bool → Bool → Tree (List ℕ) = λ a b. cond a (done out) (cond b lone t) in ap (λ a. c a (leb p.live 1)) some ∙ ap (c false) one
+
+pub runs-next :
+    (n left : ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) (s0 s1 : Source) (r : Ran) → eqb left 0 ≡ false → leb p.live 1 ≡ false → Reads (run left p ranks runs) s0 s1 r →
+      walk (all_runs (suc n) left p ranks runs out) (place s0) ≡ walk (onward n left p out r) (place s1)
+unfolding all_runs
+runs-next n left p ranks runs out s0 s1 r some more read =
+    let t = bind (run left p ranks runs) (onward n left p out) in
+    let lone : Tree (List ℕ) = done (out ++ replicate left (get p.order 0)) in
+    let c : Bool → Bool → Tree (List ℕ) = λ a b. cond a (done out) (cond b lone t) in
+    let e : all_runs (suc n) left p ranks runs out ≡ t = ap (λ a. c a (leb p.live 1)) some ∙ ap (c false) more in
+    ap (λ t. walk t (place s0)) e ∙ reads-then (run left p ranks runs) (onward n left p out) s0 s1 r read
+
+pub all-none : (n : ℕ) (out : List ℕ) → n ≡ 0 → all n out ≡ done out
+unfolding all
+all-none n out e = ap (λ n. all n out) e
+
+pub all-starts :
+    (n : ℕ) (out : List ℕ) (s0 s1 s2 : Source) (v : ℕ) (l : List ℕ) → eqb n 0 ≡ false → Reads (coins 8 0) s0 s1 v → Reads (order (v + 1)) s1 s2 l →
+      walk (all n out) (place s0)
+        ≡ walk (all_runs n n (fresh l (v + 1)) (side curves-RANKS curves-RANK_WEIGHTS (wide n)) (side curves-RUNS curves-RUN_WEIGHTS (wide n)) out) (place s2)
+unfolding all
+all-starts n out s0 s1 s2 v l some one two =
+    let a = side curves-RANKS curves-RANK_WEIGHTS (wide n) in
+    let b = side curves-RUNS curves-RUN_WEIGHTS (wide n) in
+    let go : ℕ → List ℕ → Tree (List ℕ) = λ v l. all_runs n n (fresh l (v + 1)) a b out in
+    let t = bind (coins 8 0) (λ v. bind (order (v + 1)) (go v)) in
+    let e : all n out ≡ t = ap (λ c. cond c (done out) t) some in
+    ap (λ t. walk t (place s0)) e ∙ reads-then (coins 8 0) (λ v. bind (order (v + 1)) (go v)) s0 s1 v one ∙ reads-then (order (v + 1)) (go v) s1 s2 l two

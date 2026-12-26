@@ -1,0 +1,372 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The longest recent stretch that was the same, and the byte that followed it: `prototype/fast/match.h`. Where it is likely to go on, one
+//! answer stands for a byte. The match before it is kept too, and goes on past a wrong byte, since often only a name or a number was another.
+
+use lists::{at32, at64, at8, eased, float, put32, put64, put8, put_real, real, squashed, stretched, whole};
+use std::num::MaybeNan;
+
+#[inline(always)]
+pub fn mix(h: u32) -> u32
+    ensures { result ≡ specs.mix h }
+{
+    let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B3C6D);
+    h ^ (h >> 13)
+}
+
+/// The match: where it goes on and how long it is, or 0; and the one before, with how often that one failed.
+#[derive(Clone, Copy)]
+pub struct Held {
+    pub ptr: usize,
+    pub len: u32,
+    pub ptr2: usize,
+    pub len2: u32,
+    pub miss: u32,
+}
+
+/// Where four bytes were last: 12 places in each line, with 8 bits more of their hash.
+#[derive(Drop, Clone)]
+pub struct Places {
+    pub at: Vec<u32>,
+    pub is: Vec<u8>,
+    pub lines: u32, // log2 of how many
+    pub line: usize, // the line for the next one
+}
+
+/// Where some 16 bytes were last: 28 bits, and 4 of their hash.
+#[derive(Drop, Clone)]
+pub struct Far {
+    pub at: Vec<u32>,
+    pub reach: u32, // log2 of how many
+    pub late: Vec<u64>, // the hashes that are asked for two bytes later
+}
+
+/// How the matches have gone on.
+#[derive(Drop, Clone)]
+pub struct Trust {
+    pub e1: Vec<u32>, // by the length and whether the last byte was the same
+    pub e2: Vec<u32>, // by the last two bytes and the one to come
+    pub e3: Vec<u32>, // by the last answers and the length
+    pub w: Vec<MaybeNan<f32>>,
+    pub hist: u32,
+}
+
+#[derive(Drop, Clone)]
+pub struct Matches {
+    pub held: Held,
+    pub places: Places,
+    pub far: Far,
+    pub trust: Trust,
+}
+
+pub fn fresh(lines: u32, reach: u32) -> Matches
+    requires { (lines ≤ 16) × (reach ≤ 22) }
+    ensures { result ≡ specs.fresh lines reach }
+{
+    let count = 1usize << lines;
+    Matches {
+        held: Held { ptr: 0, len: 0, ptr2: 0, len2: 0, miss: 0 },
+        places: Places { at: vec![0; count * 12], is: vec![0; count * 12], lines, line: 0 },
+        far: Far { at: vec![0; 1usize << reach], reach, late: vec![0; 4] },
+        trust: Trust {
+            e1: vec![2147483648; 128], e2: vec![2147483648; 65536], e3: vec![2147483648; 16384], w: vec![float(0x3ecccccd); 256], hist: 0,
+        },
+    }
+}
+
+fn doubled(l: &[u32]) -> Vec<u32>
+    ensures { result ≡ specs.doubled l.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &v in l {
+        out.push(v);
+        out.push(v);
+    }
+    out
+}
+
+/// With a larger table for the far ones: each entry goes to all places that its hash may have there.
+pub fn widen(f: &mut Far, reach: u32)
+    ensures { f.new ≡ specs.widened reach f.old }
+{
+    for k in f.reach..reach {
+        f.at = doubled(&f.at);
+        f.reach = k + 1;
+    }
+}
+
+// ---- does it go on?
+
+pub fn len8(l: u32) -> usize
+    ensures value { result ≡ specs.len8 l }
+    ensures small { result < 8 }
+{
+    if l == 0 {
+        0
+    } else if l < 8 {
+        1
+    } else if l < 12 {
+        2
+    } else if l < 16 {
+        3
+    } else if l < 24 {
+        4
+    } else if l < 32 {
+        5
+    } else if l < 64 {
+        6
+    } else {
+        7
+    }
+}
+
+pub fn len64(l: u32) -> usize
+    ensures value { result ≡ specs.len64 l }
+    ensures small { result < 34 }
+{
+    if l < 16 {
+        l as usize
+    } else if l < 272 {
+        (16 + (l - 16) / 16) as usize
+    } else if l < 1024 {
+        32
+    } else {
+        33
+    }
+}
+
+/// Where it is foretold from whether the match goes on, what is said there, and how likely it is.
+#[derive(Clone, Copy)]
+pub struct Guess {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub w: usize,
+    pub x: MaybeNan<f32>,
+    pub y: MaybeNan<f32>,
+    pub z: MaybeNan<f32>,
+    pub p: u32,
+}
+
+#[inline(always)]
+fn said(l: &[u32], i: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.said l.now i }
+{
+    stretched(at32(l, i) >> 20) * float(0x3b800000) // 1/256
+}
+
+pub fn guess(t: &Trust, c4: u32, byte: u8, len: u32) -> Guess
+    ensures value { result ≡ specs.guess t.now c4 byte len }
+    ensures small { (result.p < 4096) × (result.w < 65536) }
+{
+    let lq = len64(len);
+    let a = lq * 2 + if c4 % 256 == byte as u32 { 1 } else { 0 };
+    let b = (mix((byte as u32 * 65536 + c4 % 65536).wrapping_mul(0x9E3779B1)) >> 16) as usize;
+    let c = (t.hist % 256) as usize * 64 + lq;
+    let w = lq * 4;
+    let x = said(&t.e1, a);
+    let y = said(&t.e2, b);
+    let z = said(&t.e3, c);
+    let one = real(&t.w, w).mul_add(x, float(0));
+    let two = real(&t.w, w + 1).mul_add(y, one);
+    let three = real(&t.w, w + 2).mul_add(z, two);
+    let sum = real(&t.w, w + 3).mul_add(float(0x3f800000), three);
+    Guess { a, b, c, w, x, y, z, p: squashed(sum * float(0x43800000)) } // 256
+}
+
+#[inline(always)]
+fn weighed(w: &mut Vec<MaybeNan<f32>>, i: usize, e: MaybeNan<f32>, x: MaybeNan<f32>)
+    ensures { w.new ≡ specs.weighed w.old i e x }
+{
+    let v = e.mul_add(x, real(w, i));
+    put_real(w, i, v);
+}
+
+#[inline(always)]
+fn counted(l: &mut Vec<u32>, i: usize, bit: bool)
+    ensures { l.new ≡ specs.counted l.old i bit }
+{
+    let v = eased(at32(l, i), bit);
+    put32(l, i, v);
+}
+
+pub fn learned(t: &mut Trust, g: &Guess, bit: bool)
+    requires { (g.now.p < 4096) × (g.now.w < 65536) }
+    ensures { t.new ≡ specs.learned t.old g.now bit }
+{
+    let e = whole((if bit { 4096 } else { 0 }) - g.p as i64) * float(0x3583126f); // 0.004 / 4096
+    weighed(&mut t.w, g.w, e, g.x);
+    weighed(&mut t.w, g.w + 1, e, g.y);
+    weighed(&mut t.w, g.w + 2, e, g.z);
+    weighed(&mut t.w, g.w + 3, e, float(0x3f800000));
+    counted(&mut t.e1, g.a, bit);
+    counted(&mut t.e2, g.b, bit);
+    counted(&mut t.e3, g.c, bit);
+    t.hist = (t.hist % 2147483648) * 2 + if bit { 1 } else { 0 };
+}
+
+/// The byte that the match before would have next, and how sure that is.
+pub fn old(h: &Held, buf: &[u8]) -> usize
+    ensures value { result ≡ specs.old h.now buf.now }
+    ensures small { result < 2048 }
+{
+    let l = h.len2;
+    if l > 0 {
+        at8(buf, h.ptr2) as usize * 8 + if l < 3 { 1 } else if l < 8 { 2 } else if l < 16 { 3 } else if l < 32 { 4 } else { 5 }
+    } else {
+        0
+    }
+}
+
+// ---- after a byte
+
+/// The next place, as long as there is one.
+#[inline(always)]
+fn on(buf: &[u8], i: usize) -> usize
+    ensures { result ≡ specs.on buf.now i }
+{
+    if i < buf.len() { i + 1 } else { i }
+}
+
+/// How many bytes before p and before the end are the same, up to `most`.
+fn same(buf: &[u8], p: usize, most: u32) -> u32
+    requires { most < 65536 }
+    ensures value { result ≡ specs.same buf.now p most 0 }
+    ensures most { result ≤ most }
+{
+    let mut k: u32 = 0;
+    while k < most && at8(buf, p.saturating_sub(k as usize + 1)) == at8(buf, buf.len().saturating_sub(k as usize + 1)) {
+        k += 1;
+    }
+    k
+}
+
+/// Whether the n bytes before p and before the end are there and the same.
+fn alike(buf: &[u8], p: usize, n: u32) -> bool
+    requires { n < 65536 }
+    ensures { result ≡ specs.alike buf.now p n }
+{
+    p >= n as usize && buf.len() >= n as usize && same(buf, p, n) == n
+}
+
+/// How many bytes before p and before the end are the same, up to 48.
+fn long(buf: &[u8], p: usize) -> u32
+    ensures value { result ≡ specs.long buf.now p }
+    ensures small { result ≤ 48 }
+{
+    same(buf, p, if p < 48 { p as u32 } else { 48 })
+}
+
+/// The match before the last one after a byte: it goes on after a wrong one, until there are too many.
+fn older(h: Held, buf: &[u8], byte: u8) -> Held
+    ensures { result ≡ specs.older h buf.now byte }
+{
+    if h.len2 == 0 {
+        return h;
+    }
+    let ptr2 = on(buf, h.ptr2);
+    if at8(buf, h.ptr2) == byte {
+        Held { ptr2, len2: if h.len2 < 65535 { h.len2 + 1 } else { h.len2 }, miss: if h.len2 >= 7 { 0 } else { h.miss }, ptr: h.ptr, len: h.len }
+    } else {
+        let miss = if h.miss < 9 { h.miss + 1 } else { h.miss };
+        Held { ptr2, len2: if miss > 8 { 0 } else { 1 }, miss, ptr: h.ptr, len: h.len }
+    }
+}
+
+/// The match after a byte.
+fn newer(h: Held, buf: &[u8], byte: u8) -> Held
+    ensures { result ≡ specs.newer h buf.now byte }
+{
+    if h.len > 0 && at8(buf, h.ptr) == byte {
+        Held { ptr: on(buf, h.ptr), len: if h.len < 65535 { h.len + 1 } else { h.len }, ptr2: h.ptr2, len2: h.len2, miss: h.miss }
+    } else if h.len >= 8 {
+        Held { ptr: h.ptr, len: 0, ptr2: on(buf, h.ptr), len2: 1, miss: 0 }
+    } else {
+        Held { ptr: h.ptr, len: 0, ptr2: h.ptr2, len2: h.len2, miss: h.miss }
+    }
+}
+
+/// Without a match, one from the last place with the same four bytes.
+fn met(t: &mut Places, h: Held, buf: &[u8], c4: u32) -> Held
+    ensures { (t.new, result) ≡ specs.met t.old h buf.now c4 }
+{
+    let x = mix(c4.wrapping_mul(0x9E3779B1));
+    let k = t.line.saturating_mul(12).saturating_add((x % 65536 * 12 / 65536) as usize);
+    let is = (x / 16777216) as u8;
+    let p = at32(&t.at, k) as usize;
+    let found = h.len == 0 && p > 0 && at8(&t.is, k) == is && alike(buf, p, 4);
+    put32(&mut t.at, k, (buf.len() % 4294967296) as u32);
+    put8(&mut t.is, k, is);
+    if found { Held { ptr: p, len: 4, ptr2: h.ptr2, len2: h.len2, miss: h.miss } } else { h }
+}
+
+/// The match from a place far back, if it is longer: 16 bytes before p are the same.
+fn better(h: Held, buf: &[u8], p: usize) -> Held
+    ensures { result ≡ specs.better h buf.now p }
+{
+    let len = long(buf, p);
+    let now = if h.len > 0 { long(buf, h.ptr) } else { 0 };
+    if now >= len {
+        Held { ptr: h.ptr, len: now, ptr2: h.ptr2, len2: h.len2, miss: h.miss }
+    } else if h.len >= 14 {
+        if h.len2 < len { Held { ptr: h.ptr, len: h.len, ptr2: p, len2: len, miss: 0 } } else { h }
+    } else if h.len >= 8 {
+        Held { ptr: p, len, ptr2: h.ptr, len2: h.len, miss: 0 }
+    } else {
+        Held { ptr: p, len, ptr2: h.ptr2, len2: h.len2, miss: h.miss }
+    }
+}
+
+/// Looks up a hash of 16 bytes that is due now.
+fn farther(f: &mut Far, h: Held, buf: &[u8], x: u64) -> Held
+    ensures { (f.new, result) ≡ specs.farther f.old h buf.now x }
+{
+    let place = (x >> (64 - (if f.reach < 32 { f.reach } else { 32 })) % 64) as usize;
+    let was = at32(&f.at, place);
+    let check = (x / 16 % 16) as u32;
+    let p = (was % 268435456) as usize;
+    put32(&mut f.at, place, check * 268435456 + (buf.len().saturating_sub(2) % 268435456) as u32);
+    if p > 0 && was / 268435456 == check && h.len < 16 && alike(buf, p + 2, 16) { better(h, buf, p + 2) } else { h }
+}
+
+/// The 8 bytes that begin `back` before the end, as a number, the lowest first.
+fn eight(buf: &[u8], back: usize) -> u64
+    requires { (8 ≤ back) × (back < 65536) }
+    ensures { result ≡ specs.eight buf.now back }
+{
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = (v % 72057594037927936) * 256 + at8(buf, buf.len().saturating_sub(back - 7 + k)) as u64;
+    }
+    v
+}
+
+/// A hash of the last 16 bytes, never 0.
+fn hashed(buf: &[u8]) -> u64
+    ensures { result ≡ specs.hashed buf.now }
+{
+    let a = eight(buf, 16).wrapping_mul(0x9E3779B97F4A7C15);
+    let b = (a ^ (a >> 32) ^ eight(buf, 8)).wrapping_mul(0xC2B2AE3D27D4EB4F);
+    (b ^ (b >> 29)).wrapping_mul(0x165667B19E3779F9) | 1
+}
+
+/// The matches after the last byte of `buf`, which was `byte`; c4 holds the last four.
+pub fn follow(m: &mut Matches, buf: &[u8], byte: u8, c4: u32)
+    ensures { m.new ≡ specs.follow m.old buf.now byte c4 }
+{
+    let end = buf.len();
+    let mut h = newer(older(m.held, buf, byte), buf, byte);
+    if end >= 4 {
+        h = met(&mut m.places, h, buf, c4);
+        let due = at64(&m.far.late, (end - 3) % 4);
+        if due > 0 && h.len < 20 {
+            h = farther(&mut m.far, h, buf, due);
+        }
+        let asks = mix(c4.wrapping_mul(0x9E3779B1)) / 65536 % 4 == 0 && end >= 16 && end <= 268435456 && h.len < 20;
+        let soon = if asks { hashed(buf) } else { 0 };
+        put64(&mut m.far.late, (end - 1) % 4, soon);
+    }
+    m.held = h;
+    m.places.line = (mix((c4 % 16777216).wrapping_mul(0x9E3779B1)) as u64 >> (32 - (if m.places.lines < 32 { m.places.lines } else { 32 }))) as usize;
+}

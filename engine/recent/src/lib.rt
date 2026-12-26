@@ -1,0 +1,677 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The bytes of sorted data, coded as in `prototype/fast/bwtcm.h`. Most of them are the last byte again, or the one that came before it. So each is
+//! sent as up to two answers: is it the last one? If not, is it the one before? The bytes that are left are sent by their 8 bits, or by a tree
+//! that has short ways to the common ones. Counters foretell each bit, and weights that learn mix them.
+
+mod curves;
+
+use choices::Source;
+use curves::{RECIP, SQUASH, STRETCH};
+
+ghost { from Rattle.choices.specs use Reads, ended, start, walk };
+ghost { from native.List use set };
+
+// ---- lists. What isn't there counts as 0, so that no place needs a proof.
+
+#[inline(always)]
+fn at8(l: &[u8], i: usize) -> u8
+    ensures { result ≡ specs.get l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn at16(l: &[u16], i: usize) -> u16
+    ensures { result ≡ specs.get l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+pub fn at32(l: &[u32], i: usize) -> u32
+    ensures { result ≡ specs.get l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+pub fn weight(l: &[i32], i: usize) -> i32
+    ensures { result ≡ specs.geti l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn put8(l: &mut Vec<u8>, i: usize, v: u8)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+#[inline(always)]
+fn put16(l: &mut Vec<u16>, i: usize, v: u16)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+#[inline(always)]
+pub fn put32(l: &mut Vec<u32>, i: usize, v: u32)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+#[inline(always)]
+pub fn put_weight(l: &mut Vec<i32>, i: usize, v: i32)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+// ---- one bit
+
+/// What foretells the bits, all in three lists.
+#[derive(Drop)]
+pub struct Memory {
+    pub counters: Vec<u32>, // a chance of 22 bits, and below it how often it was used
+    pub weights: Vec<i32>,
+    pub refined: Vec<u16>, // for each context 33 chances of 16 bits, by the chance before
+}
+
+/// Where a bit finds it: the places of three counters, of the first of their weights, and of the first of the 33 chances.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub w: usize,
+    pub r: usize,
+}
+
+/// What the counters say, the place of their weighted sum in SQUASH, and the chance there.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub l: usize,
+    pub p: u32,
+}
+
+/// A counter after a bit. The more often it was used, the less it moves; `most` uses are told apart.
+#[inline(always)]
+fn eased(s: u32, bit: bool, most: u32) -> u32
+    requires { most < 1024 }
+    ensures { result ≡ specs.eased s bit most }
+{
+    let n = s % 1024;
+    let p = (s / 1024) as u64;
+    let r = RECIP[if n < 255 { n as usize } else { 255 }] as u64;
+    let p = if bit { p + (4194303 - p) * r / 65536 } else { p.saturating_sub((p * r + 65535) / 65536) };
+    (if p > 4194303 { 4194303 } else { p as u32 }) * 1024 + if n < most { n + 1 } else { n }
+}
+
+/// What a counter says: a logarithm of how many times as likely a 1 is as a 0.
+#[inline(always)]
+pub fn said(l: &[u32], i: usize) -> i32
+    ensures { result ≡ specs.said l.now i }
+{
+    STRETCH[(at32(l, i) / 1048576) as usize] as i32
+}
+
+#[inline(always)]
+pub fn term(l: &[i32], i: usize, st: i32) -> i64
+    ensures { result ≡ specs.term l.now i st }
+{
+    (weight(l, i) as i64).wrapping_mul(st as i64)
+}
+
+/// The place in SQUASH of a weighted sum.
+#[inline(always)]
+pub fn level(sum: i64) -> usize
+    ensures value { result ≡ specs.level sum }
+    ensures small { result < 4096 }
+{
+    let d = sum >> 16;
+    if d < -2047 {
+        1
+    } else if d > 2047 {
+        4095
+    } else {
+        (d + 2048) as usize
+    }
+}
+
+/// p, but between 1 and 4095.
+#[inline(always)]
+fn fair(p: u32) -> u32
+    ensures value { result ≡ specs.fair p }
+    ensures small { result < 4096 }
+{
+    if p < 1 {
+        1
+    } else if p > 4095 {
+        4095
+    } else {
+        p
+    }
+}
+
+#[inline(always)]
+pub fn squashed(l: usize) -> u32
+    requires { l < 4096 }
+    ensures value { result ≡ specs.squashed l }
+    ensures small { result < 4096 }
+{
+    let p = SQUASH[l];
+    fair(if p < 0 { 0 } else { p as u32 })
+}
+
+/// The chance p of a level, and three times as much of what came of that level in the context whose 33 chances stand from `r` on.
+#[inline(always)]
+fn finer(t: &[u16], r: usize, l: usize, p: u32) -> u32
+    requires { (r < 2 ^ 40) × (l < 4096) × (p < 4096) }
+    ensures value { result ≡ specs.finer t.now r l p }
+    ensures small { result < 4096 }
+{
+    let i = r + l / 128;
+    let w = (l % 128) as u32;
+    let q = (at16(t, i) as u32 * (128 - w) + at16(t, i + 1) as u32 * w) / 2048;
+    fair((p + 3 * q) / 4)
+}
+
+#[inline(always)]
+fn learn_weight(l: &mut Vec<i32>, i: usize, st: i32, e: i32)
+    ensures { l.new ≡ specs.weighed l.old i st e }
+{
+    let v = weight(l, i).wrapping_add(st.wrapping_mul(e) >> 10);
+    put_weight(l, i, v);
+}
+
+#[inline(always)]
+pub fn learn_counter(l: &mut Vec<u32>, i: usize, bit: bool, most: u32)
+    requires { most < 1024 }
+    ensures { l.new ≡ specs.counted l.old i bit most }
+{
+    let v = eased(at32(l, i), bit, most);
+    put32(l, i, v);
+}
+
+#[inline(always)]
+fn learn_chance(l: &mut Vec<u16>, i: usize, bit: bool)
+    ensures { l.new ≡ specs.nudged l.old i bit }
+{
+    let v = at16(l, i);
+    put16(l, i, if bit { v + ((65535 - v) >> 6) } else { v - (v >> 6) });
+}
+
+/// How far off a chance was, times how fast the weights learn.
+#[inline(always)]
+pub fn missed(p: u32, bit: bool, rate: i32) -> i32
+    requires { p < 4096 }
+    ensures { result ≡ specs.missed p bit rate }
+{
+    ((if bit { 4096 } else { 0 }) - p as i32).wrapping_mul(rate)
+}
+
+#[inline(always)]
+fn hear_three(m: &Memory, at: &Spot) -> Heard
+    requires { specs.Low at.now }
+    ensures value { result ≡ specs.hear_three m.now at.now }
+    ensures small { (result.l < 4096) × (result.p < 4096) }
+{
+    let x = said(&m.counters, at.a);
+    let y = said(&m.counters, at.b);
+    let z = said(&m.counters, at.c);
+    let l = level(term(&m.weights, at.w, x).wrapping_add(term(&m.weights, at.w + 1, y)).wrapping_add(term(&m.weights, at.w + 2, z)).wrapping_add(term(&m.weights, at.w + 3, 256)));
+    Heard { x, y, z, l, p: squashed(l) }
+}
+
+#[inline(always)]
+fn hear_two(m: &Memory, at: &Spot) -> Heard
+    requires { specs.Low at.now }
+    ensures value { result ≡ specs.hear_two m.now at.now }
+    ensures small { (result.l < 4096) × (result.p < 4096) }
+{
+    let x = said(&m.counters, at.a);
+    let y = said(&m.counters, at.b);
+    let l = level(term(&m.weights, at.w, x).wrapping_add(term(&m.weights, at.w + 1, y)).wrapping_add(term(&m.weights, at.w + 2, 256)));
+    Heard { x, y, z: 256, l, p: squashed(l) }
+}
+
+/// The 33 chances of a context learn: the two next to the level.
+#[inline(always)]
+fn learn_level(l: &mut Vec<u16>, i: usize, bit: bool)
+    requires { i < 2 ^ 41 }
+    ensures { l.new ≡ specs.nudged (specs.nudged l.old i bit) (i + 1) bit }
+{
+    learn_chance(l, i, bit);
+    learn_chance(l, i + 1, bit);
+}
+
+/// Three weights learn.
+#[inline(always)]
+fn learn_weights(l: &mut Vec<i32>, w: usize, h: &Heard, e: i32)
+    requires { w < 2 ^ 40 }
+    ensures { l.new ≡ specs.reweighed l.old w h.now e }
+{
+    learn_weight(l, w, h.x, e);
+    learn_weight(l, w + 1, h.y, e);
+    learn_weight(l, w + 2, h.z, e);
+}
+
+/// A bit foretold by the counters a, b and c, with four weights, and refined.
+#[inline(always)]
+fn by_three(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
+    requires { specs.Low at.now }
+    ensures { Reads (specs.by_three at.now m.old) s.old s.new (result, m.new) }
+{
+    let h = hear_three(m, at);
+    let bit = s.bit(finer(&m.refined, at.r, h.l, h.p));
+    let e = missed(h.p, bit, 6);
+    learn_weights(&mut m.weights, at.w, &h, e);
+    learn_weight(&mut m.weights, at.w + 3, 256, e);
+    learn_counter(&mut m.counters, at.a, bit, 30);
+    learn_counter(&mut m.counters, at.b, bit, 30);
+    learn_counter(&mut m.counters, at.c, bit, 60);
+    learn_level(&mut m.refined, at.r + h.l / 128, bit);
+    bit
+}
+
+/// A bit foretold by the counters a and b, with three weights, and refined.
+#[inline(always)]
+fn by_two(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
+    requires { specs.Low at.now }
+    ensures { Reads (specs.by_two at.now m.old) s.old s.new (result, m.new) }
+{
+    let h = hear_two(m, at);
+    let bit = s.bit(finer(&m.refined, at.r, h.l, h.p));
+    let e = missed(h.p, bit, 6);
+    learn_weights(&mut m.weights, at.w, &h, e);
+    learn_counter(&mut m.counters, at.a, bit, 30);
+    learn_counter(&mut m.counters, at.b, bit, 60);
+    learn_level(&mut m.refined, at.r + h.l / 128, bit);
+    bit
+}
+
+/// The same without refining.
+#[inline(always)]
+fn by_two_only(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
+    requires { specs.Low at.now }
+    ensures { Reads (specs.by_two_only at.now m.old) s.old s.new (result, m.new) }
+{
+    let h = hear_two(m, at);
+    let bit = s.bit(h.p);
+    let e = missed(h.p, bit, 4);
+    learn_weights(&mut m.weights, at.w, &h, e);
+    learn_counter(&mut m.counters, at.a, bit, 30);
+    learn_counter(&mut m.counters, at.b, bit, 60);
+    bit
+}
+
+// ---- where the counters stand
+
+// By the last byte they stand in front.
+const PAIRS: usize = 65536; // from here on by the last two bytes and what is known of the next one
+const RUNS: usize = 589824; // by how often the last byte came in a row
+const SAME: usize = 606208; // is it the last one: by that, the byte, and the last two answers
+const ANSWERS: usize = 638976; // by the last twelve answers
+const BEFORE: usize = 643072; // is it the one before: by both
+const SECONDS: usize = 708608; // by the last eight answers
+const COUNTERS: usize = 708864;
+const SAME_WEIGHTS: usize = 1024;
+const BEFORE_WEIGHTS: usize = 1120;
+const SAME_REFINED: usize = 8448;
+
+/// 33 chances: at first each is what it stands for.
+fn ladder() -> Vec<u16>
+    ensures { result ≡ specs.rungs 33 }
+{
+    let mut out: Vec<u16> = Vec::new();
+    for j in 0..33usize {
+        let i = j * 128;
+        out.push((squashed(if i < 1 { 1 } else if i > 4095 { 4095 } else { i }) * 16) as u16);
+    }
+    out
+}
+
+fn fresh() -> Memory
+    ensures { result ≡ specs.fresh }
+{
+    let mut w: Vec<i32> = vec![16384; 1024];
+    for i in 0..144usize {
+        w.push(32768);
+    }
+    let one = ladder();
+    let mut refined: Vec<u16> = Vec::new();
+    for c in 0..288usize {
+        for &v in &one {
+            refined.push(v);
+        }
+    }
+    Memory { counters: vec![2147483648; COUNTERS], weights: w, refined }
+}
+
+// ---- a byte
+
+/// What came before a byte.
+#[derive(Clone, Copy)]
+pub struct Past {
+    pub last: usize,
+    pub before: usize, // the last byte that is another one
+    pub third: usize,  // the byte before the last one, when the last one came first
+    pub run: usize,    // how often the last one came again, up to 31
+    pub same: usize,   // the last twelve answers whether it was the last one
+    pub second: usize, // the last eight answers whether it was the one before
+}
+
+/// Where the counters by the last two bytes begin.
+#[inline(always)]
+fn hashed(last: usize, third: usize) -> usize
+    requires { (last < 256) × (third < 256) }
+    ensures value { result ≡ specs.hashed last third }
+    ensures small { result < 65536 }
+{
+    (((third * 256 + last) as u32).wrapping_mul(2654435761) / 65536) as usize
+}
+
+/// Where the next of a byte's 8 bits finds its counters. `node` is the bits that are known, after a 1, and `size` how many bytes begin with them.
+#[inline(always)]
+fn plain_spot(p: &Past, h: usize, size: usize, node: usize) -> Spot
+    requires { specs.Sane p.now × (h < 65536) × (0 < size) × (node < 256) }
+    ensures value { result ≡ specs.plain_spot p.now h size node }
+    ensures low { specs.Low result }
+{
+    let as_last = (256 + p.last) / size == node;
+    let (low, high) = if size > 16 { (node, 0) } else { (node % (16 / size) + 16 / size, node / (16 / size) % 16 + 1) };
+    Spot {
+        a: p.last * 256 + node,
+        b: PAIRS + (h + high * 40503) % 32768 * 16 + low,
+        c: RUNS + (p.run * 256 + if as_last { 255 } else { node }) * 2 + p.last * 2 / size % 2,
+        w: node * 4,
+        r: p.last * 33,
+    }
+}
+
+/// A byte by its 8 bits.
+fn plainly(s: &mut Source<'_>, m: &mut Memory, p: &Past) -> usize
+    requires { specs.Sane p.now }
+    ensures reads { Reads (specs.plainly p.now m.old) s.old s.new (result, m.new) }
+    ensures small { result < 256 }
+{
+    let h = hashed(p.last, p.third);
+    let mut node: usize = 1;
+    let mut size: usize = 256;
+    for i in 0..8usize {
+        let bit = by_three(s, m, &plain_spot(p, h, size, node));
+        node = node * 2 + if bit { 1 } else { 0 };
+        size /= 2;
+    }
+    node % 256
+}
+
+// ---- a tree over the bytes
+
+const NONE: usize = 256;
+
+/// The tree over the bytes that have a code. A child is another node, or 256 more than a byte.
+#[derive(Drop)]
+pub struct Shape {
+    pub kids: Vec<u16>, // two for each node
+    pub place: Vec<u8>, // of a node among the four levels that it is in
+    pub group: Vec<u16>, // the highest node of those
+    pub above: Vec<u16>, // the node above a node
+    pub over: Vec<u16>, // the node above a byte
+    pub len: Vec<u8>,
+    pub code: Vec<u32>,
+}
+
+/// Which child of a node a code of l bits takes after d of them.
+#[inline(always)]
+fn turn(code: u32, l: u32, d: u32) -> usize
+    ensures value { result ≡ specs.turn code l d }
+    ensures small { result < 2 }
+{
+    let left = l.saturating_sub(d).saturating_sub(1);
+    ((code >> (if left < 31 { left } else { 31 })) % 2) as usize
+}
+
+/// A new node m below node n, on its side `bit`. d is how deep it is.
+fn sprout(t: &mut Shape, n: usize, bit: usize, d: u32, m: usize)
+    requires { (n < 65536) × (bit < 2) }
+    ensures { t.new ≡ specs.sprout t.old n bit d m }
+{
+    let new = d % 4 == 0;
+    let g = if new { (m % 65536) as u16 } else { at16(&t.group, n) };
+    let q = if new { 1 } else { ((at8(&t.place, n) as usize * 2 + bit) % 256) as u8 };
+    put16(&mut t.kids, n * 2 + bit, (m % 65536) as u16);
+    put16(&mut t.above, m, n as u16);
+    put16(&mut t.group, m, g);
+    put8(&mut t.place, m, q);
+}
+
+/// Puts byte b into the tree, with a code of l bits. `nodes` of them are there, and it gives how many are there then.
+fn grow(t: &mut Shape, b: usize, code: u32, l: u32, nodes: usize) -> usize
+    requires { (b < 256) × (l < 16) }
+    ensures { (t.new, result) ≡ specs.grow l 0 b code l 0 (t.old, nodes) }
+{
+    let mut m = nodes;
+    let mut n: usize = 0;
+    for d in 0..l {
+        let bit = turn(code, l, d);
+        if d + 1 == l {
+            put16(&mut t.kids, n * 2 + bit, (256 + b) as u16);
+            put16(&mut t.over, b, n as u16);
+        } else {
+            if at16(&t.kids, n * 2 + bit) >= 256 {
+                sprout(t, n, bit, d + 1, m);
+                m = (m % 65536) + 1;
+            }
+            n = at16(&t.kids, n * 2 + bit) as usize;
+        }
+    }
+    m
+}
+
+/// The tree for the lengths of the codes: they are given out in order, the shortest first.
+pub fn shape(len: Vec<u8>) -> Shape
+    ensures { result ≡ specs.shape len }
+{
+    let mut first: usize = 0;
+    let mut b: usize = 256;
+    'first: while b > 0 {
+        b -= 1;
+        if at8(&len, b) > 0 {
+            first = b;
+        }
+    }
+    let mut t = Shape {
+        kids: vec![(256 + first) as u16; 512],
+        place: vec![1; 256],
+        group: vec![0; 256],
+        above: vec![256; 256],
+        over: vec![256; 256],
+        len,
+        code: vec![0; 256],
+    };
+    let mut code: u32 = 0;
+    let mut nodes: usize = 1;
+    for l in 1..16u32 {
+        code = code.wrapping_mul(2);
+        for b in 0..256usize {
+            if at8(&t.len, b) as u32 == l {
+                put32(&mut t.code, b, code);
+                nodes = grow(&mut t, b, code, l, nodes);
+                code = code.wrapping_add(1);
+            }
+        }
+    }
+    t
+}
+
+/// Whether a child has nothing but the two bytes that it can't be.
+fn barred(t: &Shape, kid: usize, x: usize, y: usize) -> bool
+    requires { (kid < 65536) × (x < 256) × (y < 256) }
+    ensures { result ≡ specs.barred t.now.kids kid x y }
+{
+    if kid >= 256 {
+        kid == 256 + x || kid == 256 + y
+    } else {
+        let p = at16(&t.kids, kid * 2) as usize;
+        let q = at16(&t.kids, kid * 2 + 1) as usize;
+        (p == 256 + x || p == 256 + y) && (q == 256 + x || q == 256 + y)
+    }
+}
+
+/// The nodes that need no answer, since one of their children has only the last byte or the one before: the nodes above these, or the one above
+/// that if it is the same.
+#[derive(Clone, Copy)]
+pub struct Shut {
+    pub f: usize,
+    pub g: usize,
+    pub both: usize,
+}
+
+fn shut(t: &Shape, last: usize, before: usize) -> Shut
+    ensures { result ≡ specs.shut t.now last before }
+{
+    let f = at16(&t.over, last) as usize;
+    let g = at16(&t.over, before) as usize;
+    if f < NONE && f == g { Shut { f: NONE, g: NONE, both: at16(&t.above, f) as usize } } else { Shut { f, g, both: NONE } }
+}
+
+/// Where the bit at node n finds its counters. `as_last` says whether it was the last byte's way so far, and `on` which way that one takes from here.
+#[inline(always)]
+fn tree_spot(t: &Shape, p: &Past, h: usize, n: usize, as_last: bool, on: usize) -> Spot
+    requires { specs.Sane p.now × (h < 65536) × (n < 65536) × (on < 2) }
+    ensures value { result ≡ specs.tree_spot t.now p.now h n as_last on }
+    ensures low { specs.Low result }
+{
+    Spot {
+        a: p.last * 256 + n,
+        b: PAIRS + (h + (at16(&t.group, n) as usize + 1) * 40503) % 32768 * 16 + at8(&t.place, n) as usize % 16,
+        c: RUNS + (p.run * 256 + if as_last { 255 } else { n }) * 2 + if as_last { on } else { 0 },
+        w: n * 4,
+        r: p.last * 33,
+    }
+}
+
+/// A byte down the tree. It is neither the last one nor the one before, so where that leaves one child nothing is sent.
+fn down(s: &mut Source<'_>, m: &mut Memory, t: &Shape, p: &Past) -> usize
+    requires { specs.Sane p.now }
+    ensures reads { Reads (specs.down t.now p.now m.old) s.old s.new (result, m.new) }
+    ensures small { result < 256 }
+{
+    let h = hashed(p.last, p.third);
+    let long = at8(&t.len, p.last) as u32;
+    let code = at32(&t.code, p.last);
+    let shut = shut(t, p.last, p.before);
+    let mut n: usize = 0;
+    let mut as_last = long > 0;
+    for d in 0..16u32 {
+        let on = turn(code, long, d);
+        let bit = if n == shut.f || n == shut.g || n == shut.both {
+            barred(t, at16(&t.kids, n * 2) as usize, p.last, p.before)
+        } else {
+            by_three(s, m, &tree_spot(t, p, h, n, as_last, on))
+        };
+        let k = if bit { 1 } else { 0 };
+        let kid = at16(&t.kids, n * 2 + k) as usize;
+        if kid >= 256 {
+            return kid % 256;
+        }
+        as_last = as_last && d + 1 < long && on == k;
+        n = kid;
+    }
+    0
+}
+
+/// Whether the next byte is the last one again.
+fn again(s: &mut Source<'_>, m: &mut Memory, p: &mut Past) -> bool
+    requires { specs.Sane p.old }
+    ensures reads { Reads (specs.again p.old m.old) s.old s.new (result, p.new, m.new) }
+    ensures sane { specs.Sane p.new }
+{
+    let at = Spot {
+        a: SAME + (p.run * 256 + p.last) * 4 + p.same % 4,
+        b: ANSWERS + p.same,
+        c: 0,
+        w: SAME_WEIGHTS + p.run * 3,
+        r: SAME_REFINED + p.run * 33,
+    };
+    let bit = by_two(s, m, &at);
+    p.same = (p.same * 2 + if bit { 1 } else { 0 }) % 4096;
+    if bit && p.run < 31 {
+        p.run += 1;
+    }
+    bit
+}
+
+/// Whether it is the one before that.
+fn earlier(s: &mut Source<'_>, m: &mut Memory, p: &mut Past) -> bool
+    requires { specs.Sane p.old }
+    ensures reads { Reads (specs.earlier p.old m.old) s.old s.new (result, p.new, m.new) }
+    ensures sane { specs.Sane p.new }
+{
+    let at = Spot { a: BEFORE + p.last * 256 + p.before, b: SECONDS + p.second, c: 0, w: BEFORE_WEIGHTS + p.second % 16 * 3, r: 0 };
+    let bit = by_two_only(s, m, &at);
+    p.second = (p.second * 2 + if bit { 1 } else { 0 }) % 256;
+    bit
+}
+
+/// A byte that no answer named.
+fn other(s: &mut Source<'_>, m: &mut Memory, tree: &Option<Shape>, p: &Past) -> usize
+    requires { specs.Sane p.now }
+    ensures reads { Reads (specs.other tree.now p.now m.old) s.old s.new (result, m.new) }
+    ensures small { result < 256 }
+{
+    match tree {
+        Some(t) => down(s, m, t, p),
+        None => plainly(s, m, p),
+    }
+}
+
+/// The next byte.
+fn next(s: &mut Source<'_>, m: &mut Memory, tree: &Option<Shape>, p: &mut Past) -> usize
+    requires { specs.Sane p.old }
+    ensures reads { Reads (specs.next tree.now p.old m.old) s.old s.new (result, p.new, m.new) }
+    ensures small { result < 256 }
+    ensures sane { specs.Sane p.new }
+{
+    if again(s, m, p) {
+        return p.last;
+    }
+    let b = if earlier(s, m, p) { p.before } else { other(s, m, tree, p) };
+    p.third = p.last;
+    p.before = p.last;
+    p.last = b;
+    p.run = 0;
+    b
+}
+
+/// The n bytes of a stream, added to `out`. False if it is too short for them. Bytes that no answer names go down the tree, if there is one.
+pub fn bytes(input: &[u8], n: usize, tree: &Option<Shape>, out: &mut Vec<u8>) -> bool
+    ensures { specs.given result out.new ≡ ended (walk (specs.all n tree.now specs.none specs.fresh out.old) (start input.now)) }
+{
+    let mut s = Source::new(input);
+    let mut m = fresh();
+    let mut p = Past { last: 0, before: 1, third: 0, run: 0, same: 0, second: 0 };
+    for i in 0..n {
+        if i % 1024 == 0 && s.over() {
+            return false;
+        }
+        out.push(next(&mut s, &mut m, tree, &mut p) as u8);
+    }
+    !s.over()
+}

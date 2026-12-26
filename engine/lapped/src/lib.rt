@@ -1,0 +1,936 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sound that went through a lossy codec, as the overlapping blocks that the codec made of it: the decoder's half of `prototype/fast/lapped.h`.
+//! A block is a curve, which gives the step of each of its numbers, and these numbers. `waves` adds up the blocks. What is left between that sum
+//! and the samples follows, which is mostly nothing.
+
+mod curves;
+
+use choices::{counted, number, Source};
+use curves::{COARSE, FINE, LONG_POSTS, SHORT_POSTS, SQUASH};
+use numbers::{size, Numbers};
+use pixels::{bits_of, float, whole};
+use std::mem;
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{Block, Waves, LONG, SHORT};
+
+ghost { from Rattle.choices.specs use Reads };
+ghost { from Rattle.waves.specs use Near };
+ghost { from native.List use set };
+
+// ---- floats
+
+/// The whole number below x, or the nearest one that there is.
+#[inline(always)]
+fn below(x: MaybeNan<f32>) -> u32
+    ensures { result ≡ specs.below x }
+{
+    FloatCast::cast(x)
+}
+
+// ---- lists. What isn't there counts as 0, and is never asked for.
+
+#[inline(always)]
+fn at32(l: &[u32], i: usize) -> u32
+    ensures { result ≡ specs.get l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn put32(l: &mut Vec<u32>, i: usize, v: u32)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+#[inline(always)]
+fn at_float(l: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.at l.now i }
+{
+    if i < l.len() { l[i] } else { float(0) }
+}
+
+#[inline(always)]
+fn put_float(l: &mut Vec<MaybeNan<f32>>, i: usize, v: MaybeNan<f32>)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+// ---- how many bits a number has: a tree of questions
+
+/// Every question asks whether a number has at least so many bits. The first tree is for those that have fewer.
+#[derive(Drop)]
+#[total]
+pub enum Shape {
+    Leaf(u32),
+    Fork(usize, Box<Shape>, Box<Shape>),
+}
+
+/// What is left to make of a tree: its next leaf and its next question.
+#[derive(Clone, Copy)]
+pub struct Next {
+    pub leaf: u32,
+    pub node: usize,
+}
+
+/// The tree whose leaves have these depths, from depth d on.
+fn grown(depths: &[u8], now: &mut Next, d: u32) -> Shape
+    requires { (now.old.node ≤ 31) × (d ≤ 15) }
+    ensures value { (result, now.new) ≡ specs.grown (15 - d) d depths.now now.old }
+    ensures few { now.new.node ≤ 31 }
+{
+    let i = now.leaf as usize;
+    let deep = if i < depths.len() { depths[i] as u32 } else { 0 };
+    if d >= 15 || now.leaf >= 15 || deep <= d || now.node >= 31 {
+        let z = if now.leaf < 16 { now.leaf } else { 15 };
+        now.leaf = if now.leaf < 16 { now.leaf + 1 } else { 16 };
+        return Shape::Leaf(z);
+    }
+    let me = now.node;
+    now.node += 1;
+    let fewer = grown(depths, now, d + 1);
+    let more = grown(depths, now, d + 1);
+    Shape::Fork(me, Box::new(fewer), Box::new(more))
+}
+
+/// The tree of a kind of blocks, whose 16 depths of 4 bits stand in d. Nothing if it asks nothing.
+pub fn tree(d: &[u8]) -> Option<Shape>
+    ensures { result ≡ specs.tree d.now }
+{
+    let mut depths = Vec::new();
+    for &v in d {
+        depths.push(v % 16);
+        depths.push(v / 16);
+    }
+    let mut now = Next { leaf: 0, node: 1 };
+    match grown(&depths, &mut now, 0) {
+        Shape::Leaf(_) => None,
+        shape => Some(shape),
+    }
+}
+
+// ---- what foretells the blocks
+
+/// How many decisions a set of counters has: 32 for the bit length, and 8 for each length's leading bits.
+const NODES: usize = 288;
+/// So many weights has a decision: one for each of the five counters, and one that is always added.
+const WEIGHTS: usize = 6;
+
+/// What is known of the short blocks, or of the long ones.
+#[derive(Drop)]
+pub struct Kind {
+    pub a: Vec<u32>,             // counters: 22 bits of probability, and how often each was used
+    pub b: Vec<u32>,
+    pub d: Vec<u32>,
+    pub e: Vec<u32>,
+    pub f: Vec<u32>,
+    pub w: Vec<MaybeNan<f32>>,
+    pub usual: Vec<u32>,         // the mean size at each place, in sixteenths of a step, from place 1 on
+    pub used: Vec<u16>,          // whether a post is used, by whether it was
+    pub on: Vec<u32>,
+    pub curve: Vec<u32>,         // the last curve, in half levels
+    pub end: u64,                // where the last block ended, in eights
+    pub si: Vec<u32>,            // steps in sixteenths
+    pub inv: Vec<u32>,           // 2^24 over that
+}
+
+/// And of both.
+#[derive(Drop)]
+pub struct Shared {
+    pub post: Numbers,
+    pub end: Numbers,
+    pub err: Numbers,
+    pub types: Vec<u16>,
+    pub zero: Vec<u16>,
+    pub sign: Vec<u16>,
+    pub one: Vec<u32>,           // sizes in the last block, in sixteenths, at a long block's scale
+    pub two: Vec<u32>,           // and in the one before
+}
+
+/// Which counters a number's decisions have.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub a: usize,
+    pub b: usize,
+    pub d: usize,
+    pub e: usize,
+    pub f: usize,
+    pub w: usize,
+}
+
+/// What a counter says: about the logarithm of its odds.
+#[inline(always)]
+fn pull(c: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.pull c }
+{
+    let p = whole((c >> 10) as i64) + float(0x44bb8000); // 1500
+    let q = float(0x4a801770) - p; // 2^22 + 3000
+    let apart = bits_of(p).wrapping_sub(bits_of(q)).cast_signed();
+    whole(apart as i64) * float(0x34000000) // 2^-23
+}
+
+/// The probability of a 1, of 4096.
+#[inline(always)]
+fn odds(y: MaybeNan<f32>) -> u32
+    ensures value { result ≡ specs.odds y }
+    ensures small { result < 4096 }
+{
+    let d: i32 = FloatCast::cast(y * float(0x43317218)); // 177.445678
+    let i = if d < -2047 { 1 } else if d > 2047 { 4095 } else { (d + 2048) as usize };
+    let p = SQUASH[i] as u32;
+    if p < 4096 { p } else { 4095 }
+}
+
+/// A counter after a bit.
+#[inline(always)]
+fn after(c: u32, bit: bool) -> u32
+    ensures { result ≡ specs.after c bit }
+{
+    let q = c >> 10;
+    let k = c % 1024;
+    let by = whole(k as i64) + float(0x3fc00000); // 1.5
+    let n = if k < 250 { k + 1 } else { 250 };
+    let q = if bit {
+        let far = 4194303 - q;
+        let step = below(whole(far as i64) / by);
+        q + if step < far { step } else { far }
+    } else {
+        q.saturating_sub(below(whole(q as i64) / by))
+    };
+    q * 1024 + n
+}
+
+/// What a decision hears: five counters, what they say, and how much each of them counts.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub ca: u32,
+    pub cb: u32,
+    pub cd: u32,
+    pub ce: u32,
+    pub cf: u32,
+    pub xa: MaybeNan<f32>,
+    pub xb: MaybeNan<f32>,
+    pub xd: MaybeNan<f32>,
+    pub xe: MaybeNan<f32>,
+    pub xf: MaybeNan<f32>,
+    pub wa: MaybeNan<f32>,
+    pub wb: MaybeNan<f32>,
+    pub wd: MaybeNan<f32>,
+    pub we: MaybeNan<f32>,
+    pub wf: MaybeNan<f32>,
+    pub wg: MaybeNan<f32>,
+}
+
+#[inline(always)]
+fn hear(k: &Kind, at: &Spot, node: usize) -> Heard
+    requires { specs.Low at.now × (node < 2 ^ 20) }
+    ensures { result ≡ specs.hear k.now at.now node }
+{
+    let ca = at32(&k.a, at.a + node);
+    let cb = at32(&k.b, at.b + node);
+    let cd = at32(&k.d, at.d + node);
+    let ce = at32(&k.e, at.e + node);
+    let cf = at32(&k.f, at.f + node);
+    let w = (at.w + node) * WEIGHTS;
+    Heard {
+        ca, cb, cd, ce, cf,
+        xa: pull(ca),
+        xb: pull(cb),
+        xd: pull(cd),
+        xe: pull(ce),
+        xf: pull(cf),
+        wa: at_float(&k.w, w),
+        wb: at_float(&k.w, w + 1),
+        wd: at_float(&k.w, w + 2),
+        we: at_float(&k.w, w + 3),
+        wf: at_float(&k.w, w + 4),
+        wg: at_float(&k.w, w + 5),
+    }
+}
+
+/// The probability of a 1 by all that was heard. The order of the sums is C's.
+#[inline(always)]
+fn chance(h: &Heard) -> u32
+    ensures value { result ≡ specs.chance h.now }
+    ensures small { result < 4096 }
+{
+    odds((h.xa * h.wa + h.xf * h.wf + h.xd * h.wd) + (h.xb * h.wb + float(0x3fb8aa3b) * h.wg + h.xe * h.we)) // 1.442695
+}
+
+/// All that spoke learn from the bit.
+#[inline(always)]
+fn learn(k: &mut Kind, at: &Spot, node: usize, h: &Heard, p: u32, bit: bool)
+    requires { specs.Low at.now × (node < 2 ^ 20) }
+    ensures { k.new ≡ specs.learn k.old at.now node h.now p bit }
+{
+    let w = (at.w + node) * WEIGHTS;
+    let err = whole(if bit { 4096 - p as i64 } else { 0 - p as i64 }) * float(0x35b17218); // 8 * 177.445678 / 2^30
+    put_float(&mut k.w, w, h.xa.mul_add(err, h.wa));
+    put_float(&mut k.w, w + 1, h.xb.mul_add(err, h.wb));
+    put_float(&mut k.w, w + 2, h.xd.mul_add(err, h.wd));
+    put_float(&mut k.w, w + 3, h.xe.mul_add(err, h.we));
+    put_float(&mut k.w, w + 4, h.xf.mul_add(err, h.wf));
+    put_float(&mut k.w, w + 5, float(0x3fb8aa3b).mul_add(err, h.wg));
+    put32(&mut k.a, at.a + node, after(h.ca, bit));
+    put32(&mut k.b, at.b + node, after(h.cb, bit));
+    put32(&mut k.d, at.d + node, after(h.cd, bit));
+    put32(&mut k.e, at.e + node, after(h.ce, bit));
+    put32(&mut k.f, at.f + node, after(h.cf, bit));
+}
+
+/// A decision, by five counters and their weights. All of them learn from it.
+fn vote(s: &mut Source<'_>, k: &mut Kind, at: &Spot, node: usize) -> bool
+    requires { specs.Low at.now × (node < 2 ^ 20) }
+    ensures { Reads (specs.vote at.now node k.old) s.old s.new (result, k.new) }
+{
+    let h = hear(k, at, node);
+    let p = chance(&h);
+    let bit = s.bit(p);
+    learn(k, at, node, &h, p, bit);
+    bit
+}
+
+// ---- the curve
+
+/// The levels from one post of the curve up to the next, `wide` places further: a straight line in whole numbers, which leaves the end out.
+fn line(level: &mut Vec<u8>, from: u32, to: u32, wide: u32)
+    requires { (0 < wide) × (wide ≤ 1024) × (from < 128) × (to < 128) }
+    ensures { level.new ≡ level.old ++ specs.line from to wide }
+{
+    let up = to >= from;
+    let far = 2 * if up { to - from } else { from - to };
+    let base = far / wide;
+    let rest = far % wide;
+    let mut y = 2 * from;
+    let mut err = 0;
+    for i in 0..wide {
+        level.push((y % 256) as u8);
+        err += rest;
+        let by = if err >= wide {
+            err -= wide;
+            base + 1
+        } else {
+            base
+        };
+        y = if up { (y + by) % 1024 } else { y.saturating_sub(by) };
+    }
+}
+
+/// Where the curve bends: post j.
+#[inline(always)]
+fn post(long: bool, j: usize) -> u32
+    requires { j < 32 }
+    ensures value { result ≡ specs.post long j }
+    ensures small { result ≤ 1024 }
+{
+    let p = if long { LONG_POSTS[if j < 28 { j } else { 28 }] } else { SHORT_POSTS[if j < 18 { j } else { 18 }] } as u32;
+    if p < 1024 { p } else { 1024 }
+}
+
+/// What a post is expected to be. The last curve was at `was` there; the post before was foretold as `before`, and is `now`.
+#[inline(always)]
+fn expected(was: u32, before: u32, now: u32) -> u32
+    requires { (was < 128) × (before < 128) × (now < 128) }
+    ensures value { result ≡ specs.expected was before now }
+    ensures small { result < 128 }
+{
+    if now >= before {
+        let v = was + (now - before) * 3 / 4;
+        if v < 127 { v } else { 127 }
+    } else {
+        was.saturating_sub((before - now) * 3 / 4)
+    }
+}
+
+/// v and a change, which is coded as an even number if it isn't below 0 and as an odd one otherwise, round and round 128 values.
+#[inline(always)]
+fn turned(v: u32, u: u64) -> u32
+    requires { v < 128 }
+    ensures value { result ≡ specs.turned v u }
+    ensures small { result < 128 }
+{
+    let by = (u / 2 % 128) as u32;
+    if u % 2 == 0 { (v + by) % 128 } else { (v + 127 - by) % 128 }
+}
+
+/// A curve on its way: the last post in use, where the curve is there, where it was in the last block, and the levels up to there.
+#[derive(Drop)]
+pub struct Bend {
+    pub from: u32,
+    pub y: u32,
+    pub before: u32,
+    pub level: Vec<u8>,
+}
+
+/// Whether post j is used. The first and the last one always are.
+#[inline(always)]
+fn used(s: &mut Source<'_>, k: &mut Kind, long: bool, j: usize) -> bool
+    requires { j < 32 }
+    ensures { Reads (specs.used long j k.old) s.old s.new (result, k.new) }
+{
+    let u = if j == 0 || j == (if long { 28 } else { 18 }) { true } else { counted(s, &mut k.used, j * 4 + (at32(&k.on, j) % 4) as usize, 4) };
+    put32(&mut k.on, j, if u { 1 } else { 0 });
+    u
+}
+
+/// Decodes post j.
+fn bend(s: &mut Source<'_>, k: &mut Kind, posts: &mut Numbers, long: bool, j: usize, t: &mut Bend)
+    requires { (j < 29) × specs.Tame t.old }
+    ensures reads { Reads (specs.bend long j t.old k.old posts.old) s.old s.new (t.new, k.new, posts.new) }
+    ensures tame { specs.Tame t.new }
+{
+    if used(s, k, long, j) {
+        let u = number(s, posts, if long { 32 + j } else { j });
+        let at = post(long, j);
+        let was = at32(&k.curve, at as usize) % 128;
+        let v = turned(expected(was, t.before, t.y), u);
+        if j > 0 && at > t.from {
+            line(&mut t.level, t.y, v, at - t.from);
+        }
+        t.from = at;
+        t.before = was;
+        t.y = v;
+    }
+}
+
+/// Decodes the curve of a block: the level of each of its numbers.
+fn curve(s: &mut Source<'_>, k: &mut Kind, posts: &mut Numbers, long: bool) -> Vec<u8>
+    ensures { Reads (specs.curve long k.old posts.old) s.old s.new (result, k.new, posts.new) }
+{
+    let mut t = Bend { from: 0, y: 0, before: 0, level: Vec::with_capacity(if long { LONG } else { SHORT }) };
+    let n = if long { 29 } else { 19 };
+    for j in 0..n {
+        bend(s, k, posts, long, j, &mut t);
+    }
+    let mut curve = Vec::with_capacity(t.level.len() + 1);
+    for &l in &t.level {
+        curve.push(l as u32 / 2);
+    }
+    curve.push(t.y);
+    k.curve = curve;
+    t.level
+}
+
+// ---- the numbers of a block
+
+/// How many bits a number has.
+fn length(s: &mut Source<'_>, k: &mut Kind, at: &Spot, shape: &Shape) -> u32
+    requires { specs.Low at.now }
+    ensures reads { Reads (specs.length_of shape.now at.now k.old) s.old s.new (result, k.new) }
+    ensures small { result < 16 }
+{
+    match shape {
+        Shape::Leaf(z) => if *z < 16 { *z } else { 15 },
+        Shape::Fork(node, fewer, more) => {
+            let node = if *node < 32 { *node } else { 31 };
+            if vote(s, k, at, node) { length(s, k, at, more) } else { length(s, k, at, fewer) }
+        }
+    }
+}
+
+/// One more bit of a number of z bits, below those of v. The first three have counters.
+#[inline(always)]
+fn lower(s: &mut Source<'_>, k: &mut Kind, at: &Spot, z: u32, i: u32, v: u32) -> u32
+    requires { specs.Low at.now × (z < 16) × (v < 65536) }
+    ensures reads { Reads (specs.lower at.now z i v k.old) s.old s.new (result, k.new) }
+    ensures small { result < 65536 }
+{
+    let bit = if i < 4 { vote(s, k, at, (32 + z * 8 + v) as usize) } else { s.bit(2048) };
+    v % 32768 * 2 + if bit { 1 } else { 0 }
+}
+
+/// A number and its sign, by the number of its bits.
+fn value(s: &mut Source<'_>, k: &mut Kind, at: &Spot, z: u32) -> (u32, bool)
+    requires { specs.Low at.now × (z < 16) }
+    ensures reads { Reads (specs.value at.now z k.old) s.old s.new (result, k.new) }
+    ensures small { result.0 < 65536 }
+{
+    if z == 0 {
+        return (0, false);
+    }
+    let mut v: u32 = 1;
+    for i in 1..z {
+        v = lower(s, k, at, z, i, v);
+    }
+    (v, s.bit(2048))
+}
+
+/// The class of a size, in sixteenths of a step.
+#[inline(always)]
+fn fine(v: u64) -> usize
+    ensures { (result ≡ specs.fine v) × (result < 48) }
+{
+    let c = FINE[if v < 1023 { v as usize } else { 1023 }] as usize;
+    if c < 48 { c } else { 47 }
+}
+
+#[inline(always)]
+fn coarse(v: u64) -> usize
+    ensures { (result ≡ specs.coarse v) × (result < 14) }
+{
+    let c = COARSE[if v < 1023 { v as usize } else { 1023 }] as usize;
+    if c < 14 { c } else { 13 }
+}
+
+/// v in sixteenths of a step, by 2^24 over that step.
+#[inline(always)]
+fn in_steps(v: u64, inv: u32) -> u64
+    requires { v < 2 ^ 32 }
+    ensures { (result ≡ specs.in_steps v inv) × (result < 2 ^ 44) }
+{
+    v * inv as u64 / 1048576
+}
+
+/// The mean of three sizes, the middle one counted twice.
+#[inline(always)]
+fn mean(a: u32, b: u32, c: u32) -> u64
+    ensures { (result ≡ specs.mean a b c) × (result < 2 ^ 32) }
+{
+    (a as u64 + 2 * b as u64 + c as u64) / 4
+}
+
+/// The sizes around place k in a block before.
+#[inline(always)]
+fn around(l: &[u32], k: usize) -> u64
+    requires { k < 2 ^ 32 }
+    ensures { (result ≡ specs.around l.now k) × (result < 2 ^ 32) }
+{
+    mean(if k > 0 { at32(l, k - 1) } else { 0 }, at32(l, k), at32(l, k + 1))
+}
+
+/// Where a block's numbers stand: the sizes of the last two, and about how large they are.
+#[derive(Clone, Copy)]
+pub struct Run {
+    pub last: u32,
+    pub before: u32,
+    pub wide: u32,
+}
+
+/// Which counters number i has.
+fn spot(usual: &[u32], r: &Run, one: &[u32], two: &[u32], long: bool, i: usize, inv: u32) -> Spot
+    requires { i < 1024 }
+    ensures value { result ≡ specs.spot usual.now r.now one.now two.now long i inv }
+    ensures low { specs.Low result }
+{
+    let n = in_steps((2 * r.last as u64 + r.before as u64) / 3, inv);
+    let p = in_steps(around(one, i), inv);
+    let o = in_steps(around(two, i), inv);
+    let w = in_steps(r.wide as u64, inv);
+    let all = (3 * n + 3 * w + 4 * p + 2 * o) / 12;
+    let l = mean(at32(usual, i), at32(usual, i + 1), at32(usual, i + 2));
+    let a = fine(all);
+    let part = if long { i / 32 } else { i / 4 % 32 };
+    Spot {
+        a: a * NODES,
+        b: (coarse(n) * 14 + coarse(p)) * NODES,
+        d: (part * 8 + coarse(w) / 2) * NODES,
+        e: (coarse(o) * 14 + coarse(w)) * NODES,
+        f: (coarse(l) * 14 + coarse(all)) * NODES,
+        w: a * NODES,
+    }
+}
+
+/// The mean size at a place, in sixteenths of a step, after the size v.
+#[inline(always)]
+fn drawn(usual: u32, v: u32) -> u32
+    ensures { result ≡ specs.drawn usual v }
+{
+    let to = 16 * if v < 255 { v } else { 255 };
+    if to >= usual { usual + (to - usual) / 8 } else { usual - ((usual - to) / 8 + if (usual - to) % 8 > 0 { 1 } else { 0 }) }
+}
+
+#[inline(always)]
+fn nearer(wide: u32, to: u32) -> u32
+    ensures { result ≡ specs.nearer wide to }
+{
+    if to >= wide { wide + (to - wide) / 6 } else { wide - (wide - to) / 6 }
+}
+
+/// Eight sizes of a long block as one of a short one.
+fn eighth(l: &[u32], k: usize) -> u32
+    requires { k < 128 }
+    ensures { result ≡ specs.eighth 8 l.now k }
+{
+    let mut sum: u32 = 0;
+    for i in 0..8 {
+        sum = sum.wrapping_add(at32(l, 8 * k + i) / 8);
+    }
+    sum
+}
+
+/// The sizes of a block before at the scale of this one.
+fn sizes(l: &[u32], long: bool) -> Vec<u32>
+    ensures { result ≡ specs.sizes l.now long }
+{
+    let n = if long { LONG } else { SHORT };
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        out.push(if long { at32(l, k) } else { eighth(l, k) });
+    }
+    out
+}
+
+/// The numbers of a block on their way, and their sizes in sixteenths. `held` is the mean at the place before, which this place still sees as
+/// it was.
+#[derive(Drop)]
+pub struct Row {
+    pub r: Run,
+    pub held: u32,
+    pub q: Vec<i32>,
+    pub size: Vec<u32>,
+}
+
+/// How large a number is, in sixteenths.
+#[inline(always)]
+fn weight(v: u32, step: u32) -> u32
+    requires { v < 65536 }
+    ensures { result ≡ specs.weight v step }
+{
+    let large = v as u64 * step as u64;
+    if large < 67108864 { large as u32 } else { 67108864 }
+}
+
+/// Decodes number i, whose level is l.
+fn cell(s: &mut Source<'_>, k: &mut Kind, shape: &Shape, one: &[u32], two: &[u32], long: bool, l: usize, i: usize, t: &mut Row)
+    requires { i < 1024 }
+    ensures { Reads (specs.cell shape.now one.now two.now long l i t.old k.old) s.old s.new (t.new, k.new) }
+{
+    let at = spot(&k.usual, &t.r, one, two, long, i, at32(&k.inv, l));
+    let z = length(s, k, &at, shape);
+    let (v, minus) = value(s, k, &at, z);
+    let now = weight(v, at32(&k.si, l));
+    if i > 0 {
+        put32(&mut k.usual, i, t.held);
+    }
+    t.held = drawn(at32(&k.usual, i + 1), v);
+    t.r = Run { last: now, before: if i > 0 { t.r.last } else { now }, wide: nearer(t.r.wide, now) };
+    t.q.push(if minus { 0 - v as i32 } else { v as i32 });
+    t.size.push(now);
+}
+
+/// Decodes the numbers of a block up to `end`.
+fn row(s: &mut Source<'_>, k: &mut Kind, shape: &Shape, one: &[u32], two: &[u32], long: bool, level: &[u8], end: usize) -> Row
+    requires { end ≤ 1024 }
+    ensures { Reads (specs.row shape.now one.now two.now long level.now end k.old) s.old s.new (result, k.new) }
+{
+    let one = sizes(one, long);
+    let two = sizes(two, long);
+    let first = at32(&one, 0);
+    let mut t = Row { r: Run { last: first, before: first, wide: 0 }, held: 0, q: Vec::with_capacity(end), size: Vec::with_capacity(end) };
+    for i in 0..end {
+        let l = if i < level.len() { level[i] as usize } else { 0 };
+        cell(s, k, shape, &one, &two, long, l, i, &mut t);
+    }
+    if end > 0 {
+        put32(&mut k.usual, end, t.held);
+    }
+    t
+}
+
+/// Where a block's numbers end, in eights, by where those of the last one did.
+#[inline(always)]
+fn ending(was: u64, u: u64, long: bool) -> u64
+    ensures { (result ≡ specs.ending was u long) × (result ≤ 128) }
+{
+    let most = if long { 128 } else { 16 };
+    let was = if was < most { was } else { most };
+    let by = u / 2;
+    let end = if u % 2 == 0 { was + by } else { was.saturating_sub(by + 1) };
+    if end < most { end } else { most }
+}
+
+/// The sizes of a block's numbers at a long block's scale.
+fn stretched(size: &[u32], long: bool) -> Vec<u32>
+    ensures { result ≡ specs.stretched size.now long }
+{
+    let mut one = Vec::with_capacity(LONG);
+    for i in 0..LONG {
+        one.push(at32(size, if long { i } else { i / 8 }));
+    }
+    one
+}
+
+/// Decodes a block, whose center is given, and its length and that of the block before. The length of the next one comes first.
+fn block(s: &mut Source<'_>, k: &mut Kind, x: &mut Shared, shape: &Shape, center: usize, long: bool, left: bool) -> Block
+    ensures reads { Reads (specs.block shape.now center long left k.old x.old) s.old s.new (result, k.new, x.new) }
+    ensures center { result.center ≡ center }
+{
+    let right = counted(s, &mut x.types, if left { 2 } else { 0 } + if long { 1 } else { 0 }, 4);
+    let level = curve(s, k, &mut x.post, long);
+    let u = number(s, &mut x.end, if long { 1 } else { 0 });
+    let end = ending(k.end, u, long);
+    k.end = end;
+    let t = row(s, k, shape, &x.one, &x.two, long, &level, end as usize * 8);
+    let one = stretched(&t.size, long);
+    x.two = mem::replace(&mut x.one, one);
+    Block { center, long, left, right, q: t.q, level }
+}
+
+// ---- before the first block
+
+/// The whole number next to y, an even one if two are as near. It holds for numbers below 2^51.
+#[inline(always)]
+fn rounded(y: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.rounded y }
+{
+    let far = waves::float(0x4338000000000000); // 2^52 + 2^51
+    y + far - far
+}
+
+/// A level's step in sixteenths, at least 1.
+fn sixteenths(w: &Waves, long: bool, i: usize) -> u32
+    ensures { (result ≡ specs.sixteenths w.now long i) × (0 < result) }
+{
+    let step = waves::at(&w.step, i) * waves::float(if long { 0x3ff0000000000000 } else { 0x3fd6a09e667f3bcd }) * waves::whole(16);
+    let step = if step < waves::whole(1) { waves::whole(1) } else { step };
+    let v: u32 = FloatCast::cast(rounded(step));
+    if v < 1 { 1 } else { v }
+}
+
+fn kind(w: &Waves, long: bool) -> Kind
+    ensures { result ≡ specs.kind w.now long }
+{
+    let mut si = Vec::with_capacity(256);
+    let mut inv = Vec::with_capacity(256);
+    for i in 0..256 {
+        let v = sixteenths(w, long, i);
+        si.push(v);
+        inv.push(16777216 / v);
+    }
+    let mut weights = Vec::with_capacity(48 * NODES * WEIGHTS);
+    for i in 0..48 * NODES * WEIGHTS {
+        weights.push(if i % WEIGHTS < 5 { float(0x3e75c290) } else { float(0) }); // 1.2 / 5
+    }
+    Kind {
+        a: vec![0x80000000; 48 * NODES],
+        b: vec![0x80000000; 196 * NODES],
+        d: vec![0x80000000; 256 * NODES],
+        e: vec![0x80000000; 196 * NODES],
+        f: vec![0x80000000; 196 * NODES],
+        w: weights,
+        usual: vec![32; 1026],
+        used: vec![32768; 116],
+        on: vec![0; 29],
+        curve: vec![55; 1025],
+        end: 0,
+        si,
+        inv,
+    }
+}
+
+fn shared() -> Shared
+    ensures { result ≡ specs.shared }
+{
+    Shared {
+        post: Numbers::new(),
+        end: Numbers::new(),
+        err: Numbers::new(),
+        types: vec![32768; 4],
+        zero: vec![32768; 64],
+        sign: vec![32768; 4],
+        one: vec![0; 1024],
+        two: vec![0; 1024],
+    }
+}
+
+/// All that foretells blocks, and what those that were add up to.
+#[derive(Drop)]
+pub struct Lapped {
+    pub short: Kind,
+    pub long: Kind,
+    pub shared: Shared,
+    pub sum: Vec<MaybeNan<f64>>,
+}
+
+// ---- what is left
+
+/// How far y is from the middle between two whole numbers: a class.
+#[inline(always)]
+fn doubt(off: MaybeNan<f32>) -> usize
+    ensures { (result ≡ specs.doubt off) × (result < 8) }
+{
+    let mid = float(0x3f000000) - off.abs(); // 0.5
+    if mid < float(0x3b83126f) { // 0.004
+        0
+    } else if mid < float(0x3c449ba6) { // 0.012
+        1
+    } else if mid < float(0x3cf5c28f) { // 0.03
+        2
+    } else if mid < float(0x3d8f5c29) { // 0.07
+        3
+    } else if mid < float(0x3e0f5c29) { // 0.14
+        4
+    } else if mid < float(0x3e6147ae) { // 0.22
+        5
+    } else if mid < float(0x3ea8f5c3) { // 0.33
+        6
+    } else {
+        7
+    }
+}
+
+/// How large the last ones were: a class.
+#[inline(always)]
+fn trouble(recent: u32) -> usize
+    ensures { (result ≡ specs.trouble recent) × (result < 8) }
+{
+    if recent == 0 {
+        0
+    } else if recent < 3 {
+        1
+    } else if recent < 8 {
+        2
+    } else if recent < 16 {
+        3
+    } else if recent < 40 {
+        4
+    } else if recent < 100 {
+        5
+    } else if recent < 400 {
+        6
+    } else {
+        7
+    }
+}
+
+/// The mean size of what is left, in sixteenths, after one of size d.
+#[inline(always)]
+fn eased(recent: u32, d: u32) -> u32
+    requires { d ≤ 65536 }
+    ensures { result ≡ specs.eased recent d }
+{
+    let to = 64 * d;
+    if to > recent { recent + (to - recent + 15) / 16 } else { recent - ((recent - to) / 16 + if (recent - to) % 16 > 0 { 1 } else { 0 }) }
+}
+
+/// What the blocks make of a sample: the 16 bits of the whole number next to it.
+#[inline(always)]
+fn sample(y: MaybeNan<f64>) -> u32
+    ensures { (result ≡ specs.sample y) × (result < 65536) }
+{
+    let r = rounded(y);
+    let most = waves::whole(32767);
+    let least = waves::whole(-32768);
+    let v = if r > most { most } else if r < least { least } else { r };
+    let v: u32 = FloatCast::cast(v + waves::whole(32768));
+    (v % 65536 + 32768) % 65536
+}
+
+/// And how far off that is.
+#[inline(always)]
+fn off(y: MaybeNan<f64>) -> MaybeNan<f32>
+    ensures { result ≡ specs.off y }
+{
+    FloatCast::cast(y - rounded(y))
+}
+
+/// Decodes a sample, whose blocks add up to y. It gives the sample's 16 bits, and how far off the sum was.
+fn rest(s: &mut Source<'_>, x: &mut Shared, y: MaybeNan<f64>, recent: u32) -> (u16, u32)
+    ensures reads { Reads (specs.rest y recent x.old) s.old s.new (result, x.new) }
+    ensures small { result.1 ≤ 65536 }
+{
+    let v = sample(y);
+    let by = off(y);
+    let g = trouble(recent);
+    if !counted(s, &mut x.zero, g * 8 + doubt(by), 6) {
+        return (v as u16, 0);
+    }
+    let same = counted(s, &mut x.sign, if g < 3 { g } else { 3 }, 5);
+    let up = if by > float(0) { same } else { !same };
+    let u = number(s, &mut x.err, size((recent / 8) as u64) as usize % 32 + 1);
+    let d = if u < 65535 { u as u32 + 1 } else { 65536 };
+    ((if up { (v + d) % 65536 } else { (v + 65536 - d) % 65536 }) as u16, d)
+}
+
+/// The samples of a run of blocks: from the center of the first one up to that of the last one.
+fn rests(s: &mut Source<'_>, x: &mut Shared, sum: &[MaybeNan<f64>], from: usize, to: usize) -> Vec<u16>
+    ensures { Reads (specs.rests (to - from) from 0 [] sum.now x.old) s.old s.new (result, x.new) }
+{
+    let mut out = Vec::with_capacity(to.saturating_sub(from));
+    let mut recent = 0;
+    for i in from..to {
+        let (v, d) = rest(s, x, waves::at(sum, i), recent);
+        recent = eased(recent, d);
+        out.push(v);
+    }
+    out
+}
+
+// ---- all of it
+
+/// A run of blocks: how many samples lie between it and the one before, how many blocks it has, and the lengths of its first block and of the
+/// one before that.
+#[derive(Clone, Copy)]
+pub struct Stretch {
+    pub skip: usize,
+    pub count: usize,
+    pub long: bool,
+    pub left: bool,
+}
+
+/// Where the next block of a run has its center, its length and that of the last one, where the last one had its center, and the blocks so far.
+#[derive(Drop)]
+pub struct Track {
+    pub center: usize,
+    pub long: bool,
+    pub left: bool,
+    pub to: usize,
+    pub blocks: Vec<Block>,
+}
+
+/// Decodes the next block of a run.
+fn step(s: &mut Source<'_>, l: &mut Lapped, short: &Shape, long: &Shape, t: &mut Track)
+    requires { (t.old.center < 2 ^ 32) × Near t.old.blocks }
+    ensures reads { Reads (specs.step short.now long.now t.old l.old) s.old s.new (t.new, l.new) }
+    ensures near { Near t.new.blocks }
+    ensures same { (l.new.sum ≡ l.old.sum) × (t.new.to ≡ t.old.center) }
+{
+    let b = if t.long {
+        block(s, &mut l.long, &mut l.shared, long, t.center, true, t.left)
+    } else {
+        block(s, &mut l.short, &mut l.shared, short, t.center, false, t.left)
+    };
+    t.to = t.center;
+    t.center += (if t.long { LONG } else { SHORT } + if b.right { LONG } else { SHORT }) / 2;
+    t.left = t.long;
+    t.long = b.right;
+    t.blocks.push(b);
+}
+
+/// Decodes n samples of sound: those of each run of blocks, from the center of its first one up to that of its last one. It gives nothing if a
+/// block's center lies beyond the samples, or if more would have to be read than there is.
+pub fn sound(short: &Shape, long: &Shape, n: usize, runs: &[Stretch], input: &[u8]) -> Option<Vec<Vec<u16>>>
+    requires { n < 2 ^ 31 }
+    ensures { result ≡ specs.sound short.now long.now n runs.now input.now }
+{
+    let waves = Waves::new();
+    let mut l = Lapped { short: kind(&waves, false), long: kind(&waves, true), shared: shared(), sum: vec![waves::float(0); n] };
+    let mut s = Source::new(input);
+    let mut all = Vec::with_capacity(runs.len());
+    let mut at = 0;
+    for r in runs {
+        if r.skip > n - at {
+            return None;
+        }
+        let from = at + r.skip;
+        let mut t = Track { center: from, long: r.long, left: r.left, to: from, blocks: Vec::new() };
+        for j in 0..r.count {
+            if t.center > n || s.over() {
+                return None;
+            }
+            step(&mut s, &mut l, short, long, &mut t);
+        }
+        at = t.to;
+        waves::add(&mut l.sum, &waves, &t.blocks);
+        all.push(rests(&mut s, &mut l.shared, &l.sum, from, at));
+    }
+    if s.over() { None } else { Some(all) }
+}

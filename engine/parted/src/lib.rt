@@ -1,0 +1,144 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data that is coded by its last bytes: `ln_decode` of `prototype/fast/fast.c`. Long data may be in up to 65 parts, for as many threads. All
+//! but the first go on from what was learned of the first one, which is gathered from places all over the data.
+
+use blocks::join;
+use last::{bytes, copy, fresh, reach, Last};
+use reading::{next, some, taken};
+
+ghost { from native.List use drop, take };
+
+/// How data is cut: how many parts, how long the first one is, and from how many places it was gathered.
+#[derive(Clone, Copy)]
+pub struct Cuts {
+    pub parts: usize,
+    pub first: usize,
+    pub places: usize,
+}
+
+/// The number at place `at`, if it is within the bounds, and the place after it.
+fn within(r: &[u8], at: usize, low: u64, high: u64) -> Option<(u64, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.within low high (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures between { specs.Between low high result }
+{
+    let (v, i) = next(r, at);
+    if v < low || v > high { None } else { Some((v, i)) }
+}
+
+fn cuts(r: &[u8], at: usize, n: usize) -> Option<(Cuts, usize)>
+    requires { (at ≤ length r.now) × (n < 2147483648) }
+    ensures all { specs.cuts n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let whole = Cuts { parts: 1, first: n, places: 1 };
+    if n < 2097152 {
+        return Some((whole, at));
+    }
+    let (parts, i) = within(r, at, 1, 65)?;
+    if parts == 1 {
+        return Some((whole, i));
+    }
+    let (first, i) = within(r, i, 1, 512)?; // each thread has a copy of what it taught
+    let (places, i) = within(r, i, 1, first)?;
+    if (n / 4096) as u64 - first < parts - 1 || first % places != 0 {
+        return None;
+    }
+    Some((Cuts { parts: parts as usize, first: first as usize * 4096, places: places as usize }, i))
+}
+
+/// Where part k ends, of 1 to c.parts, before what was gathered goes back.
+fn end(n: usize, c: Cuts, k: usize) -> usize
+    requires { specs.Fit n c × ((1 ≤ k) × (k ≤ 65)) }
+    ensures value { result ≡ specs.end n c k }
+    ensures inside { (c.first ≤ result) × (result ≤ n) }
+{
+    if k >= c.parts { n } else { c.first + (n - c.first) / 4096 * (k - 1) / (c.parts - 1) * 4096 }
+}
+
+/// One more part, of `size` bytes, that ends at n: it goes on from the first part, `first` bytes that m has learned.
+fn further(r: &[u8], at: usize, size: u64, m: &Last, first: usize, len: usize, out: Vec<u8>) -> Option<(Vec<u8>, usize)>
+    requires { (at ≤ length r.now) × ((first ≤ length out) × ((first + len < 2147483648) × specs.Learned m.now)) }
+    ensures all { specs.further size m.now first len out (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long (length out + len) result }
+{
+    let mut out = out;
+    let (d, i) = taken(r, at, size)?;
+    let mut own = copy(m);
+    matches::widen(&mut own.matches.far, reach(first + len));
+    let mut all = Vec::new();
+    join(&mut all, &out[..first]);
+    if !bytes(&d, first + len, &mut own, &mut all) {
+        return None;
+    }
+    join(&mut out, &all[first..]);
+    Some((out, i))
+}
+
+/// All parts after the first one, which is `out`.
+fn rest(r: &[u8], at: usize, n: usize, c: Cuts, sizes: &[u64], m: &Last, out: Vec<u8>) -> Option<(Vec<u8>, usize)>
+    requires { (at ≤ length r.now) × ((n < 2147483648) × (specs.Fit n c × ((length sizes.now ≡ c.parts) × ((length out ≡ c.first) × specs.Learned m.now)))) }
+    ensures all { specs.rest (c.parts - 1) n c sizes.now m.now out (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    let mut out = out;
+    let mut i = at;
+    for k in 1..c.parts {
+        let len = end(n, c, k + 1) - end(n, c, k);
+        let (all, j) = further(r, i, sizes[k], m, c.first, len, out)?;
+        out = all;
+        i = j;
+    }
+    Some((out, i))
+}
+
+/// Puts what the first part was gathered from back between the rest.
+fn spread(from: &[u8], n: usize, c: Cuts) -> Vec<u8>
+    requires { (n < 2147483648) × (specs.Fit n c × (length from.now ≡ n)) }
+    ensures value { result ≡ specs.spread n c from.now }
+    ensures long { length result ≡ n }
+{
+    let each = c.first / c.places;
+    let blocks = (n - c.first) / 4096;
+    let mut out = Vec::new();
+    let mut r: usize = 0;
+    for k in 0..c.places {
+        let to = blocks * k / c.places * 4096;
+        join(&mut out, &from[c.first + r..c.first + to]);
+        join(&mut out, &from[k * each..k * each + each]);
+        r = to;
+    }
+    join(&mut out, &from[c.first + r..n]);
+    out
+}
+
+/// Data of n bytes that begins at `at`, by one of the five lists of contexts, and where it ends.
+pub fn restore(r: &[u8], at: usize, n: usize, list: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.restore n list (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    if n >= 2147483648 {
+        return None;
+    }
+    let (c, i) = cuts(r, at, n)?;
+    let (sizes, i) = some(r, i, c.parts);
+    let (d, i) = taken(r, i, sizes[0])?;
+    let mut m = fresh(n, c.first, list);
+    let mut out = Vec::new();
+    if !bytes(&d, c.first, &mut m, &mut out) {
+        return None;
+    }
+    let (all, i) = rest(r, i, n, c, &sizes, &m, out)?;
+    if c.places > 1 {
+        return Some((spread(&all, n, c), i));
+    }
+    Some((all, i))
+}

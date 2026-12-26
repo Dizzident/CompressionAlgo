@@ -1,0 +1,317 @@
+-- Path 20 of prototype/fast/fast.c: `chains n l` is which records lead to each other in n bytes, and what comes after it; `back all d` is the data with
+-- the fields as they were, and `forth all d` with what is left of each that follows from others.
+
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.headers.specs use after, follow, get, put_word, told, value, when, within, Within, word
+from Rattle.links.types use Chain, Field
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- words
+
+unfoldable pub plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 4294967296
+
+unfoldable pub minus : ℕ → ℕ → ℕ
+minus a b = (a + 4294967296 - b) % 4294967296
+
+unfoldable pub moved : ℕ → ℕ → Bool → ℕ
+moved v g forth = cond forth (minus v g) (plus v g)
+
+-- Rounded up to so many bits, or one more.
+unfoldable pub up : ℕ → ℕ → ℕ
+up v round = cond (leb 7 round) (plus v 1) (let more = (v + 2 ^ round - 1) % 4294967296 in more - more % 2 ^ round)
+
+-- ---- records
+
+-- Where the record after the one at p is, if that one is all there.
+unfoldable pub next_one : List ℕ → ℕ → Chain → Option ℕ
+next_one d p c =
+    let long = word d p c.big in
+    cond (ltb 0 c.step) (when (leb (p + c.step) (length d)) (Some (p + c.step)))
+      (when (leb 12 long && (ltb long 65536 && (eqb (long % 4) 0 && leb (p + 4 + long) (length d)))) (Some (p + 4 + long)))
+
+-- The places of n records, of which the first is at p, behind those in `all`.
+unfoldable pub places : ℕ → List ℕ → Chain → ℕ → List ℕ → Option (List ℕ)
+places zero d c p all = Some all
+places (suc n) d c p all = follow (next_one d p c) (λ q. places n d c q (all ++ [ p ]))
+
+abbrev pub first : Chain → ℕ
+first c = cond (ltb 0 c.step) 0 4
+
+-- ---- fields
+
+-- How much further on a record is than the last one.
+abbrev pub further : ℕ → ℕ → ℕ
+further was now = (now % 4294967296 + 4294967296 - was % 4294967296) % 4294967296
+
+-- What field k of the record at `now` should be, if the one before is at `was`.
+unfoldable pub guess : List ℕ → ℕ → ℕ → ℕ → Field → Bool → ℕ
+guess d was now k f big =
+    let v = word d (was + 4 * k) big in
+    let more = further was now in
+    let at = (now + 4 * k) % 4294967296 in
+    let other = word d (was + 4 * f.other) big in
+    cond (eqb f.way 1) (plus v more)
+      (cond (eqb f.way 2) (minus v more)
+        (cond (eqb f.way 3) (minus (up (plus (plus (minus v more) at) other) f.round) at)
+          (cond (eqb f.way 4) (up (plus v other) f.round)
+            (cond (eqb f.way 5) (up other f.round) (cond (eqb f.way 6) (word d (now + 4 * f.other) big) v)))))
+
+unfoldable pub field : List ℕ → ℕ → ℕ → ℕ → Field → Bool → Bool → List ℕ
+field d was now k f big forth =
+    cond (ltb 0 f.way) (put_word d (now + 4 * k) (moved (word d (now + 4 * k) big) (guess d was now k f big) forth) big) d
+
+unfoldable pub one_of : Field → Bool → Bool
+one_of f own = cond own (eqb f.way 6) (not (eqb f.way 6))
+
+-- The fields from k on that are to be stored now, the first one first, and to be brought back, the last one first.
+unfoldable pub store : (was now : ℕ) → (big own : Bool) → List Field → ℕ → List ℕ → List ℕ
+store was now big own [] k d = d
+store was now big own (f ∷ all) k d = store was now big own all (k + 1) (cond (one_of f own) (field d was now k f big true) d)
+
+unfoldable pub restore : (was now : ℕ) → (big own : Bool) → List Field → ℕ → List ℕ → List ℕ
+restore was now big own [] k d = d
+restore was now big own (f ∷ all) k d = let e = restore was now big own all (k + 1) d in cond (one_of f own) (field e was now k f big false) e
+
+unfoldable pub record_of : (was now : ℕ) → (big forth : Bool) → List Field → List ℕ → List ℕ
+record_of was now big true all d = store was now big false all 0 (store was now big true all 0 d)
+record_of was now big false all d = restore was now big true all 0 (restore was now big false all 0 d)
+
+-- ---- chains
+
+-- The records after the one at `was`, whose places are given: brought back from the first to the last, and stored from the last to the first.
+unfoldable pub onward : Chain → ℕ → List ℕ → List ℕ → List ℕ
+onward c was [] d = d
+onward c was (p ∷ at) d = onward c p at (record_of (was + first c) (p + first c) c.big false c.fields d)
+
+unfoldable pub backward : Chain → ℕ → List ℕ → List ℕ → List ℕ
+backward c was [] d = d
+backward c was (p ∷ at) d = record_of (was + first c) (p + first c) c.big true c.fields (backward c p at d)
+
+unfoldable pub over : Chain → Bool → List ℕ → List ℕ → List ℕ
+over c forth [] d = d
+over c forth (p ∷ at) d = cond forth (backward c p at d) (onward c p at d)
+
+unfoldable pub chain : Chain → Bool → List ℕ → Option (List ℕ)
+chain c forth d = follow (places c.count d c c.at []) (λ at. Some (over c forth at d))
+
+-- ---- tables
+
+-- How field k follows, if there is one.
+abbrev pub way_of : List Field → ℕ → ℕ
+way_of [] k = 0
+way_of (f ∷ all) zero = f.way
+way_of (f ∷ all) (suc k) = way_of all k
+
+-- Where the thing of the record at p is, times 2^32, and p.
+unfoldable pub thing : List ℕ → Chain → ℕ → ℕ
+thing d c p =
+    let i = p + 4 + 4 * c.by in
+    let v = word d i c.big in
+    cond (ltb c.by (length c.fields) && eqb (way_of c.fields c.by) 4) v (plus v (i % 4294967296)) * 4294967296 + p % 4294967296
+
+-- Those of all records that have one.
+unfoldable pub things : List ℕ → Chain → List ℕ → List ℕ
+things d c [] = []
+things d c (p ∷ at) = cond (ltb 0 (word d (p + 4) c.big)) [ thing d c p ] [] ++ things d c at
+
+unfoldable pub told_of : List ℕ → Chain → Option (List ℕ)
+told_of d c = follow (places c.count d c c.at []) (λ at. Some (things d c at))
+
+abbrev pub lower : Option ℕ → Option ℕ → Option ℕ
+lower None b = b
+lower (Some a) None = Some a
+lower (Some a) (Some b) = Some (cond (leb a b) a b)
+
+-- The least that is further on than `to`, in any order.
+unfoldable pub least : ℕ → List ℕ → Option ℕ
+least to [] = None
+least to (v ∷ all) = lower (cond (ltb to (v / 4294967296)) (Some v) None) (least to all)
+
+abbrev pub row_with : Chain → Bool → ℕ → List ℕ → Option ℕ → List ℕ
+row_with c forth p d None = d
+row_with c forth p d (Some v) =
+    put_word (put_word d p (moved (word d p c.big) (minus (v / 4294967296) c.to) forth) c.big) (p + 4)
+      (moved (word d (p + 4) c.big) (minus (v % 4294967296) c.from) forth) c.big
+
+-- The row at p lists the thing that comes after the one of the row before.
+unfoldable pub row : List ℕ → Chain → Bool → ℕ → List ℕ → List ℕ
+row all c forth p d = row_with c forth p d (least (plus (word d (p - 8) c.big) c.to) all)
+
+-- The first n rows after the first one, or those from the row n on.
+unfoldable pub rows_back : ℕ → List ℕ → Chain → List ℕ → List ℕ
+rows_back zero all c d = d
+rows_back (suc n) all c d = row all c false (c.table + 8 * (n + 1)) (rows_back n all c d)
+
+unfoldable pub rows_forth : ℕ → List ℕ → Chain → List ℕ → List ℕ
+rows_forth zero all c d = d
+rows_forth (suc n) all c d = rows_forth n all c (row all c true (c.table + 8 * (n + 1)) d)
+
+unfoldable pub rows : List ℕ → Chain → Bool → List ℕ → List ℕ
+rows all c forth d = cond forth (rows_forth (c.rows - 1) all c d) (rows_back (c.rows - 1) all c d)
+
+unfoldable pub table : Chain → Bool → List ℕ → Option (List ℕ)
+table c forth d = follow (told_of d c) (λ all. Some (rows all c forth d))
+
+-- ---- all of them
+
+abbrev pub Step : Type 0
+Step = Chain → List ℕ → Option (List ℕ)
+
+abbrev pub table_if : Bool → Step
+table_if forth c d = cond (ltb 0 c.rows) (table c forth d) (Some d)
+
+abbrev pub chain_if : Bool → Step
+chain_if forth c d = chain c forth d
+
+-- One after the other, or the last one first.
+unfoldable pub each : Step → List Chain → List ℕ → Option (List ℕ)
+each step [] d = Some d
+each step (c ∷ all) d = follow (step c d) (each step all)
+
+unfoldable pub last_first : Step → List Chain → List ℕ → Option (List ℕ)
+last_first step [] d = Some d
+last_first step (c ∷ all) d = follow (last_first step all d) (step c)
+
+unfoldable pub forth : List Chain → List ℕ → Option (List ℕ)
+forth all d = follow (each (table_if true) all d) (each (chain_if true) all)
+
+unfoldable pub back : List Chain → List ℕ → Option (List ℕ)
+back all d = follow (last_first (chain_if false) all d) (last_first (table_if false) all)
+
+-- ---- which
+
+abbrev pub with_round : ℕ → ℕ → ℕ × List ℕ → Option (Field × List ℕ)
+with_round way other round = Some (record { way = way; other = other; round = round.0 }, round.1)
+
+abbrev pub with_other : ℕ → ℕ × List ℕ → Option (Field × List ℕ)
+with_other way other = follow (within 0 7 other.1) (with_round way other.0)
+
+abbrev pub with_way : ℕ → ℕ × List ℕ → Option (Field × List ℕ)
+with_way count way = cond (ltb way.0 3) (Some (record { way = way.0; other = 0; round = 0 }, way.1)) (follow (within 0 (count - 1) way.1) (with_other way.0))
+
+unfoldable pub one_field : ℕ → List ℕ → Option (Field × List ℕ)
+one_field count l = follow (within 0 7 l) (with_way count)
+
+-- n more behind those in `all`, of `count` together.
+unfoldable pub more_fields : ℕ → ℕ → List Field → List ℕ → Option (List Field × List ℕ)
+more_fields zero count all l = Some (all, l)
+more_fields (suc n) count all l = follow (one_field count l) (λ f. more_fields n count (all ++ [ f.0 ]) f.1)
+
+abbrev pub fields : ℕ → List Field → List ℕ → Option (List Field × List ℕ)
+fields count = more_fields count count
+
+abbrev pub plain : (from count form : ℕ) → List Field → Chain
+plain from count form fields =
+    record { at = from; count = count; big = eqb (form % 2) 1; step = form / 2 * 4; fields = fields; rows = 0; table = 0; by = 0; to = 0; from = 0 }
+
+abbrev pub Got : Type 0
+Got = Option (Chain × List ℕ)
+
+abbrev pub with_before : (from count form : ℕ) → List Field → (rows table by to : ℕ) → ℕ × List ℕ → Got
+with_before from count form fields rows table by to before =
+    Some (record { at = from; count = count; big = eqb (form % 2) 1; step = form / 2 * 4; fields = fields; rows = rows; table = table; by = by; to = to; from = before.0 }, before.1)
+
+abbrev pub with_to : (from count form : ℕ) → List Field → (rows table by : ℕ) → ℕ × List ℕ → Got
+with_to from count form fields rows table by to = follow (within 0 4294967295 to.1) (with_before from count form fields rows table by to.0)
+
+abbrev pub with_by : (from count form : ℕ) → List Field → (rows table : ℕ) → ℕ × List ℕ → Got
+with_by from count form fields rows table by = follow (within 0 4294967295 by.1) (with_to from count form fields rows table by.0)
+
+abbrev pub with_table : (from count form : ℕ) → List Field → ℕ → ℕ × List ℕ → Got
+with_table from count form fields rows table = follow (within 0 2 table.1) (with_by from count form fields rows table.0)
+
+abbrev pub with_rows : (n from count form : ℕ) → List Field → ℕ × List ℕ → Got
+with_rows n from count form fields rows =
+    cond (eqb rows.0 0) (Some (plain from count form fields, rows.1)) (follow (within 0 (n - 8 * rows.0) rows.1) (with_table from count form fields rows.0))
+
+abbrev pub with_fields : (n from count form : ℕ) → List Field × List ℕ → Got
+with_fields n from count form fields =
+    cond (ltb 0 (form / 2 * 4)) (Some (plain from count form fields.0, fields.1)) (follow (within 0 (n / 8) fields.1) (with_rows n from count form fields.0))
+
+abbrev pub with_form : (n from count : ℕ) → ℕ × List ℕ → Got
+with_form n from count form = follow (fields (cond (ltb 0 (form.0 / 2 * 4)) (form.0 / 2 * 4 / 4) 3) [] form.1) (with_fields n from count form.0)
+
+abbrev pub with_count : (n from : ℕ) → ℕ × List ℕ → Got
+with_count n from count = follow (within 0 13 count.1) (with_form n from count.0)
+
+abbrev pub with_from : ℕ → ℕ × List ℕ → Got
+with_from n from = follow (within 1 (n / 8 + 1) from.1) (with_count n from.0)
+
+unfoldable pub one : ℕ → List ℕ → Got
+one n l = cond (ltb n 1) None (follow (within 0 (n - 1) l) (with_from n))
+
+-- `left` more behind those in `all`, which together have so many records and rows.
+unfoldable pub more_chains : (left n count rows : ℕ) → List Chain → List ℕ → Option (List Chain × List ℕ)
+more_chains zero n count rows all l = Some (all, l)
+more_chains (suc left) n count rows all l =
+    follow (one n l) (λ c.
+      cond (leb c.0.count (n / 8 + 1 - count) && leb c.0.rows (n / 8 - rows)) (more_chains left n (count + c.0.count) (rows + c.0.rows) (all ++ [ c.0 ]) c.1) None)
+
+unfoldable pub chains : ℕ → List ℕ → Option (List Chain × List ℕ)
+chains n l = follow (within 1 256 l) (λ many. more_chains many.0 n 0 0 [] many.1)
+
+-- ---- for the contracts
+
+abbrev pub Inside : List ℕ → ℕ → Option ℕ → Type 0
+Inside d p None = ⊤
+Inside d p (Some q) = p ≤ length d
+
+abbrev pub Upto : ℕ → List ℕ → Type 0
+Upto n [] = ⊤
+Upto n (p ∷ at) = (p ≤ n) × Upto n at
+
+abbrev pub From : ℕ → List ℕ → Type 0
+From n [] = ⊤
+From n (p ∷ at) = (n ≤ p) × From n at
+
+abbrev pub All_upto : ℕ → Option (List ℕ) → Type 0
+All_upto n None = ⊤
+All_upto n (Some at) = Upto n at
+
+-- Room for the places of fields.
+abbrev pub Near : (was now k other : ℕ) → Type 0
+Near was now k other = (was < 9223372036854775816) × (now < 9223372036854775816) × (k < 1073741824) × (other < 1073741824)
+
+abbrev pub Others : List Field → Type 0
+Others [] = ⊤
+Others (f ∷ all) = (f.other < 1073741824) × Others all
+
+abbrev pub Clear : (was now : ℕ) → List Field → Type 0
+Clear was now all = (was < 9223372036854775816) × (now < 9223372036854775816) × (length all < 1073741824) × Others all
+
+abbrev pub Small : Chain → Type 0
+Small c = (length c.fields < 1073741824) × Others c.fields × (c.by < 1073741824) × (c.table + 8 * c.rows < 4611686018427387904)
+
+abbrev pub Each : List Chain → Type 0
+Each [] = ⊤
+Each (c ∷ all) = Small c × Each all
+
+abbrev pub Few : ℕ → Option (List Field × ℕ) → Type 0
+Few count None = ⊤
+Few count (Some got) = (length got.0 ≡ count) × Others got.0
+
+abbrev pub Other : ℕ → Option (Field × ℕ) → Type 0
+Other count None = ⊤
+Other count (Some got) = got.0.other < 1073741824
+
+abbrev pub Sound : Option (Chain × ℕ) → Type 0
+Sound None = ⊤
+Sound (Some got) = Small got.0
+
+abbrev pub All_sound : Option (List Chain × ℕ) → Type 0
+All_sound None = ⊤
+All_sound (Some got) = Each got.0
+
+abbrev pub Rising : List ℕ → Type 0
+Rising [] = ⊤
+Rising (v ∷ all) = From v all × Rising all

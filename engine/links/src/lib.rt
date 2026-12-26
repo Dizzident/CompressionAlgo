@@ -1,0 +1,475 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 20: `lk_chain` and `lk_table` of `prototype/fast/links.h`. In records that lead to each other, fields that follow from the record before were
+//! stored as the difference from what they should be, and so were the rows of a table that lists what the records say. Here they are brought back.
+
+use headers::{put_word, within, word};
+
+ghost { from native.List use drop };
+
+/// How a field follows from the last record.
+#[derive(Clone, Copy)]
+pub struct Field {
+    pub way: u64, // 0: not at all
+    pub other: usize, // the field that it follows from
+    pub round: u64, // the bits to round up to, or 7 to add 1
+}
+
+/// Records that lead to each other, and maybe a table that lists what they say.
+#[derive(Drop)]
+pub struct Chain {
+    pub at: usize,
+    pub count: usize,
+    pub big: bool,
+    pub step: usize, // how long each is, or 0 if they say so
+    pub fields: Vec<Field>,
+    pub rows: usize,
+    pub table: usize,
+    pub by: usize, // the field that says where something is
+    pub to: u32,
+    pub from: u32,
+}
+
+/// The sum of two words, and the difference, as far as they have room in a word.
+#[inline(always)]
+fn plus(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.plus a b }
+{
+    ((a as u64 + b as u64) % 4294967296) as u32
+}
+
+#[inline(always)]
+fn minus(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.minus a b }
+{
+    ((a as u64 + 4294967296 - b as u64) % 4294967296) as u32
+}
+
+/// v with g added or taken away.
+#[inline(always)]
+fn moved(v: u32, g: u32, forth: bool) -> u32
+    ensures { result ≡ specs.moved v g forth }
+{
+    if forth { minus(v, g) } else { plus(v, g) }
+}
+
+/// Where the record after the one at p is, if that one is all there.
+fn next_one(d: &[u8], p: usize, c: &Chain) -> Option<usize>
+    ensures all { result ≡ specs.next_one d.now p c.now }
+    ensures inside { specs.Inside d.now p result }
+{
+    if c.step > 0 {
+        return if p <= d.len() && c.step <= d.len() - p { Some(p + c.step) } else { None };
+    }
+    if p > d.len() || d.len() - p < 4 {
+        return None;
+    }
+    let long = word(d, p, c.big) as usize;
+    if long >= 12 && long < 65536 && long % 4 == 0 && long <= d.len() - p - 4 { Some(p + 4 + long) } else { None }
+}
+
+/// Where each record is, if all of them are there.
+fn places(d: &[u8], c: &Chain) -> Option<Vec<usize>>
+    ensures all { result ≡ specs.places c.now.count d.now c.now c.now.at [] }
+    ensures inside { specs.All_upto (length d.now) result }
+{
+    let mut all = Vec::new();
+    let mut p = c.at;
+    let mut k = c.count;
+    'each: while k > 0 {
+        let q = next_one(d, p, c)?;
+        all.push(p);
+        p = q;
+        k -= 1;
+    }
+    Some(all)
+}
+
+/// The bytes before a record's first field.
+fn first(c: &Chain) -> usize
+    ensures { result ≡ specs.first c.now }
+{
+    if c.step > 0 { 0 } else { 4 }
+}
+
+/// Rounded up to so many bits, or one more.
+fn up(v: u32, round: u64) -> u32
+    ensures { result ≡ specs.up v round }
+{
+    if round >= 7 {
+        return plus(v, 1);
+    }
+    let one = 1u64 << round;
+    let more = (v as u64 + one - 1) % 4294967296;
+    (more - more % one) as u32
+}
+
+/// What field k of the record at `now` should be, if the one before is at `was`. Both are the places of the first fields.
+fn guess(d: &[u8], was: usize, now: usize, k: usize, f: Field, big: bool) -> u32
+    requires { specs.Near was now k f.other }
+    ensures { result ≡ specs.guess d.now was now k f big }
+{
+    let v = word(d, was + 4 * k, big);
+    let more = ((now as u64 % 4294967296 + 4294967296 - was as u64 % 4294967296) % 4294967296) as u32;
+    let at = ((now + 4 * k) as u64 % 4294967296) as u32;
+    let other = word(d, was + 4 * f.other, big);
+    if f.way == 1 {
+        plus(v, more)
+    } else if f.way == 2 {
+        minus(v, more)
+    } else if f.way == 3 {
+        minus(up(plus(plus(minus(v, more), at), other), f.round), at)
+    } else if f.way == 4 {
+        up(plus(v, other), f.round)
+    } else if f.way == 5 {
+        up(other, f.round)
+    } else if f.way == 6 {
+        word(d, now + 4 * f.other, big)
+    } else {
+        v
+    }
+}
+
+/// Brings one field back, or stores it, if it is one that follows.
+fn field(d: &mut Vec<u8>, was: usize, now: usize, k: usize, f: Field, big: bool, forth: bool)
+    requires { specs.Near was now k f.other }
+    ensures { d.new ≡ specs.field d.old was now k f big forth }
+{
+    if f.way > 0 {
+        let g = guess(d, was, now, k, f, big);
+        let v = word(d, now + 4 * k, big);
+        put_word(d, now + 4 * k, moved(v, g, forth), big);
+    }
+}
+
+/// Whether a field follows from others of the same record, if `own`, or else whether it doesn't.
+fn one_of(f: Field, own: bool) -> bool
+    ensures { result ≡ specs.one_of f own }
+{
+    if own { f.way == 6 } else { f.way != 6 }
+}
+
+/// Stores those fields of a record that follow from others of the same record, if `own`, or else the others.
+fn store(d: &mut Vec<u8>, was: usize, now: usize, all: &[Field], big: bool, own: bool)
+    requires { specs.Clear was now all.now }
+    ensures { d.new ≡ specs.store was now big own all.now 0 d.old }
+{
+    let mut k = 0;
+    for &f in all {
+        if one_of(f, own) {
+            field(d, was, now, k, f, big, true);
+        }
+        k += 1;
+    }
+}
+
+/// Brings them back, the last one first.
+fn restore(d: &mut Vec<u8>, was: usize, now: usize, all: &[Field], big: bool, own: bool)
+    requires { specs.Clear was now all.now }
+    ensures { d.new ≡ specs.restore was now big own all.now 0 d.old }
+{
+    let mut k = all.len();
+    'each: while k > 0 {
+        k -= 1;
+        let f = all[k];
+        if one_of(f, own) {
+            field(d, was, now, k, f, big, false);
+        }
+    }
+}
+
+/// A record's fields. Those that follow from others of the same record are stored first, and come last in bringing back.
+fn record_of(d: &mut Vec<u8>, was: usize, now: usize, all: &[Field], big: bool, forth: bool)
+    requires { specs.Clear was now all.now }
+    ensures { d.new ≡ specs.record_of was now big forth all.now d.old }
+{
+    if forth {
+        store(d, was, now, all, big, true);
+        store(d, was, now, all, big, false);
+    } else {
+        restore(d, was, now, all, big, false);
+        restore(d, was, now, all, big, true);
+    }
+}
+
+/// Brings the records at these places back, from the first to the last, since each is told by the one before.
+fn onward(d: &mut Vec<u8>, c: &Chain, at: &[usize])
+    requires { specs.Small c.now × specs.Upto (length d.old) at.now }
+    ensures { d.new ≡ specs.over c.now false at.now d.old }
+{
+    let more = first(c);
+    let mut was = 0;
+    let mut begun = false;
+    for &p in at {
+        if begun {
+            record_of(d, was + more, p + more, &c.fields, c.big, false);
+        }
+        was = p;
+        begun = true;
+    }
+}
+
+/// Stores them, from the last to the first.
+fn backward(d: &mut Vec<u8>, c: &Chain, at: &[usize])
+    requires { specs.Small c.now × specs.Upto (length d.old) at.now }
+    ensures { d.new ≡ specs.over c.now true at.now d.old }
+{
+    let more = first(c);
+    let mut i = at.len();
+    'each: while i > 1 {
+        i -= 1;
+        record_of(d, at[i - 1] + more, at[i] + more, &c.fields, c.big, true);
+    }
+}
+
+/// The records of a chain, if they are all there.
+fn chain(d: &mut Vec<u8>, c: &Chain, forth: bool) -> bool
+    requires { specs.Small c.now }
+    ensures { specs.chain c.now forth d.old ≡ specs.when result (Some d.new) }
+{
+    let Some(at) = places(d, c) else {
+        return false;
+    };
+    if forth { backward(d, c, &at) } else { onward(d, c, &at) }
+    true
+}
+
+/// Where each record's thing is, times 2^32, and the record's own place.
+fn told(d: &[u8], c: &Chain) -> Option<Vec<u64>>
+    requires { specs.Small c.now }
+    ensures all { result ≡ specs.told_of d.now c.now }
+{
+    let at = places(d, c)?;
+    let mut all = Vec::new();
+    for &p in &at {
+        if word(d, p + 4, c.big) > 0 {
+            all.push(thing(d, c, p));
+        }
+    }
+    Some(all)
+}
+
+/// The same for the record at p.
+fn thing(d: &[u8], c: &Chain, p: usize) -> u64
+    requires { specs.Small c.now × (p ≤ length d.now) }
+    ensures { result ≡ specs.thing d.now c.now p }
+{
+    let i = p + 4 + 4 * c.by;
+    let v = word(d, i, c.big);
+    let to = if c.by < c.fields.len() && c.fields[c.by].way == 4 { v } else { plus(v, (i as u64 % 4294967296) as u32) };
+    to as u64 * 4294967296 + p as u64 % 4294967296
+}
+
+/// The one that is the first further on than `to`, if there is one. They are sorted.
+fn after(all: &[u64], to: u32) -> Option<u64>
+    requires { specs.Rising all.now }
+    ensures { result ≡ specs.least to all.now }
+{
+    let mut low = 0;
+    let mut high = all.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if all[mid] / 4294967296 <= to as u64 {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low < all.len() { Some(all[low]) } else { None }
+}
+
+/// The row at p lists the thing that comes after the one of the row before.
+fn row(d: &mut Vec<u8>, p: usize, c: &Chain, all: &[u64], forth: bool)
+    requires sorted { specs.Rising all.now }
+    requires { (8 ≤ p) × (p < 4611686018427387904) }
+    ensures { d.new ≡ specs.row all.now c.now forth p d.old }
+{
+    if let Some(v) = after(all, plus(word(d, p - 8, c.big), c.to)) {
+        let g = minus((v / 4294967296) as u32, c.to);
+        let h = minus((v % 4294967296) as u32, c.from);
+        let a = word(d, p, c.big);
+        let b = word(d, p + 4, c.big);
+        put_word(d, p, moved(a, g, forth), c.big);
+        put_word(d, p + 4, moved(b, h, forth), c.big);
+    }
+}
+
+/// The rows of the table, from the last one to the first to store them, or the other way.
+fn rows(d: &mut Vec<u8>, c: &Chain, all: &[u64], forth: bool)
+    requires sorted { specs.Rising all.now }
+    requires small { specs.Small c.now }
+    ensures { d.new ≡ specs.rows all.now c.now forth d.old }
+{
+    let most = c.rows.saturating_sub(1);
+    if forth {
+        let mut n = most;
+        'store: while n > 0 {
+            row(d, c.table + 8 * n, c, all, true);
+            n -= 1;
+        }
+    } else {
+        let mut n = 0;
+        'back: while n < most {
+            n += 1;
+            row(d, c.table + 8 * n, c, all, false);
+        }
+    }
+}
+
+/// The table, if the records that it lists are all there.
+fn table(d: &mut Vec<u8>, c: &Chain, forth: bool) -> bool
+    requires { specs.Small c.now }
+    ensures { specs.table c.now forth d.old ≡ specs.when result (Some d.new) }
+{
+    let Some(mut all) = told(d, c) else {
+        return false;
+    };
+    all.sort_unstable();
+    rows(d, c, &all, forth);
+    true
+}
+
+/// The fields of a record.
+fn fields(r: &[u8], at: usize, count: usize) -> Option<(Vec<Field>, usize)>
+    requires place { at ≤ length r.now }
+    requires few { (1 ≤ count) × (count ≤ 6) }
+    ensures all { specs.fields count [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures small { specs.Few count result }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    let mut k = count;
+    'each: while k > 0 {
+        let (f, i) = one_field(r, pos, count)?;
+        all.push(f);
+        pos = i;
+        k -= 1;
+    }
+    Some((all, pos))
+}
+
+/// One of them.
+fn one_field(r: &[u8], at: usize, count: usize) -> Option<(Field, usize)>
+    requires place { at ≤ length r.now }
+    requires few { (1 ≤ count) × (count ≤ 6) }
+    ensures all { specs.one_field count (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures small { specs.Other count result }
+{
+    let (way, i) = within(r, at, 0, 7)?;
+    if way < 3 {
+        return Some((Field { way, other: 0, round: 0 }, i));
+    }
+    let (other, i) = within(r, i, 0, count as u64 - 1)?;
+    let (round, i) = within(r, i, 0, 7)?;
+    Some((Field { way, other: other as usize, round }, i))
+}
+
+/// One chain of data of n bytes.
+fn one(r: &[u8], at: usize, n: usize) -> Option<(Chain, usize)>
+    requires place { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures all { specs.one n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound result }
+{
+    if n < 1 {
+        return None;
+    }
+    let (from, i) = within(r, at, 0, n as u64 - 1)?;
+    let (count, i) = within(r, i, 1, n as u64 / 8 + 1)?;
+    let (form, i) = within(r, i, 0, 13)?;
+    let step = (form / 2 * 4) as usize;
+    let (fields, i) = fields(r, i, if step > 0 { step / 4 } else { 3 })?;
+    let big = form % 2 == 1;
+    if step > 0 {
+        return Some((Chain { at: from as usize, count: count as usize, big, step, fields, rows: 0, table: 0, by: 0, to: 0, from: 0 }, i));
+    }
+    let (rows, i) = within(r, i, 0, n as u64 / 8)?;
+    if rows == 0 {
+        return Some((Chain { at: from as usize, count: count as usize, big, step, fields, rows: 0, table: 0, by: 0, to: 0, from: 0 }, i));
+    }
+    let (table, i) = within(r, i, 0, n as u64 - 8 * rows)?;
+    let (by, i) = within(r, i, 0, 2)?;
+    let (to, i) = within(r, i, 0, 4294967295)?;
+    let (before, i) = within(r, i, 0, 4294967295)?;
+    Some((Chain { at: from as usize, count: count as usize, big, step, fields, rows: rows as usize, table: table as usize, by: by as usize, to: to as u32, from: before as u32 }, i))
+}
+
+/// The chains of data of n bytes, and where the next path begins.
+pub fn chains(r: &[u8], at: usize, n: usize) -> Option<(Vec<Chain>, usize)>
+    requires place { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures all { specs.chains n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.All_sound result }
+{
+    let (many, i) = within(r, at, 1, 256)?;
+    let mut all = Vec::new();
+    let mut pos = i;
+    let mut count = 0; // of all of them together
+    let mut rows = 0;
+    let mut k = many;
+    'each: while k > 0 {
+        let (c, i) = one(r, pos, n)?;
+        if c.count > n / 8 + 1 - count || c.rows > n / 8 - rows {
+            return None;
+        }
+        count += c.count;
+        rows += c.rows;
+        all.push(c);
+        pos = i;
+        k -= 1;
+    }
+    Some((all, pos))
+}
+
+/// The table of a chain that has one.
+fn table_if(d: &mut Vec<u8>, c: &Chain, forth: bool) -> bool
+    requires { specs.Small c.now }
+    ensures { specs.table_if forth c.now d.old ≡ specs.when result (Some d.new) }
+{
+    if c.rows == 0 { true } else { table(d, c, forth) }
+}
+
+/// Stores the tables, and then all fields. Says whether all records were there.
+pub fn forth(d: &mut Vec<u8>, all: &[Chain]) -> bool
+    requires { specs.Each all.now }
+    ensures { specs.forth all.now d.old ≡ specs.when result (Some d.new) }
+{
+    'tables: for c in all {
+        if !table_if(d, c, true) {
+            return false;
+        }
+    }
+    'chains: for c in all {
+        if !chain(d, c, true) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Brings all fields back, and then the tables, those of the last chain first.
+pub fn back(d: &mut Vec<u8>, all: &[Chain]) -> bool
+    requires { specs.Each all.now }
+    ensures { specs.back all.now d.old ≡ specs.when result (Some d.new) }
+{
+    let mut k = all.len();
+    'chains: while k > 0 {
+        k -= 1;
+        if !chain(d, &all[k], false) {
+            return false;
+        }
+    }
+    let mut k = all.len();
+    'tables: while k > 0 {
+        k -= 1;
+        if !table_if(d, &all[k], false) {
+            return false;
+        }
+    }
+    true
+}

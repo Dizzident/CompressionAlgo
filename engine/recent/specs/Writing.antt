@@ -1,0 +1,182 @@
+-- The other way: `comes-back` says that any bytes have a stream that gives them, and how long it is at most.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, ask, bind, decoded, done, ended, start, walk
+from Rattle.choices.specs.Writing use Path, Reach, reach-ask, reach-bind, reach-done, reach-less, stream-for
+from Rattle.recent.specs use
+    after, again, all, bits, by_three, by_two, by_two_only, earlier, fair, fetched, finer, fresh, hashed, hear_three, hear_two, next, none, num, other, plain_spot, plainly, squashed,
+    taught_only, taught_three, taught_two
+from Rattle.recent.specs.Steps use again_spot, earlier_spot
+from Rattle.recent.types use Heard, Memory, Past, Shape, Spot
+from Rattle.steps.specs use digit-num, digits-grow
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub fair-low : (p : ℕ) → fair p < 4096
+unfolding fair
+fair-low p = grind
+
+pub reach-three : (at : Spot) (m : Memory) (b : Bool) → (m' : Memory) × Reach 1 (by_three at m) (b, m')
+unfolding by_three finer
+reach-three at m b =
+    let h = hear_three m at in
+    let m' = taught_three m at h b in
+    (m', reach-ask 0 (finer m.refined at.r h.l h.p) (λ b. done (b, taught_three m at h b)) b (b, m') (fair-low _) (reach-done 0 (b, m')))
+
+pub reach-two : (at : Spot) (m : Memory) (b : Bool) → (m' : Memory) × Reach 1 (by_two at m) (b, m')
+unfolding by_two finer
+reach-two at m b =
+    let h = hear_two m at in
+    let m' = taught_two m at h b in
+    (m', reach-ask 0 (finer m.refined at.r h.l h.p) (λ b. done (b, taught_two m at h b)) b (b, m') (fair-low _) (reach-done 0 (b, m')))
+
+pub reach-only : (at : Spot) (m : Memory) (b : Bool) → (m' : Memory) × Reach 1 (by_two_only at m) (b, m')
+unfolding by_two_only hear_two squashed
+reach-only at m b =
+    let h = hear_two m at in
+    let m' = taught_only m at h b in
+    (m', reach-ask 0 h.p (λ b. done (b, taught_only m at h b)) b (b, m') (fair-low _) (reach-done 0 (b, m')))
+
+-- That at most n bits lead to these.
+abbrev pub Gives : ℕ → Tree (ℕ × Memory) → ℕ → Memory → Type 0
+Gives n t v m = Reach n t (v, m)
+
+abbrev pub Comes : ℕ → Tree (ℕ × Past × Memory) → ℕ → Past → Memory → Type 0
+Comes n t v p m = Reach n t (v, p, m)
+
+-- The bits of u below what is there already lead to u.
+pub reach-bits : (k : ℕ) (p : Past) (size u : ℕ) (m : Memory) → (m' : Memory) × Gives k (bits k p size (u / 2 ^ k) m) u m'
+unfolding bits
+reach-bits zero p size u m = (m, subst (λ v. Gives 0 (done (v, m)) u m) (let e : u ≡ u / 2 ^ 0 = omega in e) (reach-done 0 (u, m)))
+reach-bits (suc k) p size u m =
+    let v = u / 2 ^ suc k in
+    let b = eqb (u / 2 ^ k % 2) 1 in
+    let at = plain_spot p (hashed p.last p.third) size v in
+    let one = reach-three at m b in
+    let rest = reach-bits k p (size / 2) u one.0 in
+    let e : u / 2 ^ k ≡ v * 2 + num b = sym (ap (λ x. v * 2 + x) (digit-num (u / 2 ^ k)) ∙ digits-grow u k) in
+    let all : Gives (1 + k) (bits (suc k) p size v m) u rest.0 =
+          reach-bind 1 k (by_three at m) (λ (w : Bool × Memory). bits k p (size / 2) (v * 2 + num w.0) w.1) (b, one.0) (u, rest.0) one.1
+            (subst (λ n. Gives k (bits k p (size / 2) n one.0) u rest.0) e rest.1) in
+    (rest.0, reach-less (1 + k) (suc k) (bits (suc k) p size v m) (u, rest.0) omega all)
+
+pub reach-plainly : (p : Past) (m : Memory) (b : ℕ) → b < 256 → (m' : Memory) × Gives 8 (plainly p m) b m'
+unfolding plainly
+reach-plainly p m b low =
+    let all = reach-bits 8 p 256 (256 + b) m in
+    let first : (256 + b) / 2 ^ 8 ≡ 1 = omega low in
+    let last : (256 + b) % 256 ≡ b = omega low in
+    (all.0,
+     reach-bind 8 0 (bits 8 p 256 1 m) (λ (r : ℕ × Memory). done (r.0 % 256, r.1)) (256 + b, all.0) (b, all.0)
+       (subst (λ n. Gives 8 (bits 8 p 256 n m) (256 + b) all.0) first all.1)
+       (subst (λ v. Gives 0 (done ((256 + b) % 256, all.0)) v all.0) last (reach-done 0 ((256 + b) % 256, all.0))))
+
+-- ---- the bytes
+
+-- That byte b can be told wherever it is neither of the two bytes that are asked about first.
+abbrev pub Named : Option Shape → ℕ → Type 0
+Named tree b = (p : Past) → (b ≡ p.last → ⊥) → (b ≡ p.before → ⊥) → (m : Memory) → (m' : Memory) × Gives 16 (other tree p m) b m'
+
+pub plain-named : (b : ℕ) → b < 256 → Named None b
+plain-named b low p other' other'' m =
+    let r = reach-plainly p m b low in
+    (r.0, reach-less 8 16 (plainly p m) (b, r.0) omega r.1)
+
+reach-again : (p : Past) (m : Memory) (b : Bool) → (q : Past) × (m' : Memory) × Reach {A = Bool × Past × Memory} 1 (again p m) (b, q, m') × (q.last ≡ p.last)
+unfolding again
+reach-again p m b =
+    let one = reach-two (again_spot p) m b in
+    let f : Bool × Memory → Tree (Bool × Past × Memory) = λ u. done (u.0, record p { same = (p.same * 2 + num u.0) % 4096; run = cond (u.0 && ltb p.run 31) (p.run + 1) p.run }, u.1) in
+    let q : Past = record p { same = (p.same * 2 + num b) % 4096; run = cond (b && ltb p.run 31) (p.run + 1) p.run } in
+    (q, one.0,
+     reach-bind 1 0 (by_two (again_spot p) m)
+       f (b, one.0)
+       (b, q, one.0) one.1 (reach-done {A = Bool × Past × Memory} 0 (b, q, one.0)), refl)
+
+reach-earlier : (p : Past) (m : Memory) (b : Bool) → (q : Past) × (m' : Memory) × Reach {A = Bool × Past × Memory} 1 (earlier p m) (b, q, m') × (q.last ≡ p.last) × (q.before ≡ p.before)
+unfolding earlier
+reach-earlier p m b =
+    let one = reach-only (earlier_spot p) m b in
+    let f : Bool × Memory → Tree (Bool × Past × Memory) = λ u. done (u.0, record p { second = (p.second * 2 + num u.0) % 256 }, u.1) in
+    let q : Past = record p { second = (p.second * 2 + num b) % 256 } in
+    (q, one.0,
+     reach-bind 1 0 (by_two_only (earlier_spot p) m) f (b, one.0)
+       (b, q, one.0) one.1 (reach-done {A = Bool × Past × Memory} 0 (b, q, one.0)), refl, refl)
+
+reach-fetched : (tree : Option Shape) (p : Past) (m : Memory) (b : ℕ) → (b ≡ p.last → ⊥) → Named tree b → (q : Past) × (m' : Memory) × Comes 17 (fetched tree p m) b q m'
+unfolding fetched
+reach-fetched tree p m b other' named = go (ℕ_discrete b p.before)
+  where
+    go : Dec (b ≡ p.before) → (q : Past) × (m' : Memory) × Comes 17 (fetched tree p m) b q m'
+    go (yes same) =
+        let e = reach-earlier p m true in
+        let f : Bool × Past × Memory → Tree (ℕ × Past × Memory) =
+              λ u. bind (cond u.0 (done (u.1.before, u.2)) (other tree u.1 u.2)) (λ (w : ℕ × Memory). done (w.0, after u.1 w.0, w.1)) in
+        let back : e.0.before ≡ b = e.4 ∙ sym same in
+        (after e.0 b, e.1,
+         reach-bind 1 16 (earlier p m) f (true, e.0, e.1) (b, after e.0 b, e.1) e.2
+           (subst (λ v. Comes 16 (done (e.0.before, after e.0 e.0.before, e.1)) v (after e.0 v) e.1) back (reach-done 16 (e.0.before, after e.0 e.0.before, e.1))))
+    go (no other'') =
+        let e = reach-earlier p m false in
+        let f : Bool × Past × Memory → Tree (ℕ × Past × Memory) =
+              λ u. bind (cond u.0 (done (u.1.before, u.2)) (other tree u.1 u.2)) (λ (w : ℕ × Memory). done (w.0, after u.1 w.0, w.1)) in
+        let r = named e.0 (λ i. other' (i ∙ e.3)) (λ i. other'' (i ∙ e.4)) e.1 in
+        (after e.0 b, r.0,
+         reach-bind 1 16 (earlier p m) f (false, e.0, e.1) (b, after e.0 b, r.0) e.2
+           (reach-bind 16 0 (other tree e.0 e.1) (λ (w : ℕ × Memory). done (w.0, after e.0 w.0, w.1)) (b, r.0) (b, after e.0 b, r.0) r.1 (reach-done 0 (b, after e.0 b, r.0))))
+
+pub reach-next : (tree : Option Shape) (p : Past) (m : Memory) (b : ℕ) → Named tree b → (q : Past) × (m' : Memory) × Comes 18 (next tree p m) b q m'
+unfolding next
+reach-next tree p m b named = go (ℕ_discrete b p.last)
+  where
+    go : Dec (b ≡ p.last) → (q : Past) × (m' : Memory) × Comes 18 (next tree p m) b q m'
+    go (yes same) =
+        let a = reach-again p m true in
+        let f : Bool × Past × Memory → Tree (ℕ × Past × Memory) = λ u. cond u.0 (done (u.1.last, u.1, u.2)) (fetched tree u.1 u.2) in
+        (a.0, a.1,
+         reach-bind 1 17 (again p m) f (true, a.0, a.1) (b, a.0, a.1) a.2
+           (subst (λ v. Comes 17 (done (a.0.last, a.0, a.1)) v a.0 a.1) (a.3 ∙ sym same) (reach-done 17 (a.0.last, a.0, a.1))))
+    go (no other') =
+        let a = reach-again p m false in
+        let f : Bool × Past × Memory → Tree (ℕ × Past × Memory) = λ u. cond u.0 (done (u.1.last, u.1, u.2)) (fetched tree u.1 u.2) in
+        let r = reach-fetched tree a.0 a.1 b (λ i. other' (i ∙ a.3)) named in
+        (r.0, r.1, reach-bind 1 17 (again p m) f (false, a.0, a.1) (b, r.0, r.1) a.2 r.2)
+
+abbrev pub Told : Option Shape → List ℕ → Type 0
+Told tree [] = ⊤
+Told tree (b ∷ l) = Named tree b × Told tree l
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ l) = (b < 256) × Bytes l
+
+pub plain-told : (l : List ℕ) → Bytes l → Told None l
+plain-told [] h = tt
+plain-told (b ∷ l) h = (plain-named b h.0, plain-told l h.1)
+
+pub reach-all : (tree : Option Shape) (l : List ℕ) (p : Past) (m : Memory) (out : List ℕ) → Told tree l → Reach (18 * length l) (all (length l) tree p m out) (out ++ l)
+unfolding all
+reach-all tree [] p m out h = subst (λ v. Reach 0 (done out) v) (sym (append-nil out)) (reach-done 0 out)
+reach-all tree (b ∷ l) p m out h =
+    let one = reach-next tree p m b h.0 in
+    let rest = reach-all tree l one.0 one.1 (out ++ [ b ]) h.1 in
+    let e : (out ++ [ b ]) ++ l ≡ out ++ b ∷ l = append_assoc out [ b ] l in
+    let all' : Reach (18 + 18 * length l) (all (suc (length l)) tree p m out) (out ++ b ∷ l) =
+          reach-bind 18 (18 * length l) (next tree p m) (λ (r : ℕ × Past × Memory). all (length l) tree r.1 r.2 (out ++ [ r.0 ])) (b, one.0, one.1) (out ++ b ∷ l) one.2
+            (subst (λ v. Reach (18 * length l) (all (length l) tree one.0 one.1 (out ++ [ b ])) v) e rest) in
+    reach-less (18 + 18 * length l) (18 * suc (length l)) (all (suc (length l)) tree p m out) (out ++ b ∷ l) omega all'
+
+-- Any bytes have a stream that adds them to what is there, as long as each of them can be told.
+pub told-back :
+    (tree : Option Shape) (l out : List ℕ) → Told tree l → (d : List ℕ) × (decoded (all (length l) tree none fresh out) d ≡ Some (out ++ l)) × (length d ≤ 144 * length l + 8)
+told-back tree l out h =
+    let r = stream-for (18 * length l) (all (length l) tree none fresh out) (out ++ l) (reach-all tree l none fresh out h) in
+    (r.0, r.1, omega r.2)
+
+pub comes-back : (l out : List ℕ) → Bytes l → (d : List ℕ) × (decoded (all (length l) None none fresh out) d ≡ Some (out ++ l)) × (length d ≤ 144 * length l + 8)
+comes-back l out h = told-back None l out (plain-told l h)

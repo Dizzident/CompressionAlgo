@@ -1,0 +1,252 @@
+-- What digits say, and that a number is written with the digits that said it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.figures.specs use all, digit, grown, laid, low, run, text
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌⊎◌, ◌≢◌
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length, length-append, length-reverse, take
+from native.Nat use div-div-eq-div-mul, mul-le-mul_right, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-append, reverse-cons, reverse-reverse, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Digits : List ℕ → Type 0
+Digits [] = ⊤
+Digits (c ∷ l) = (digit c ≡ true) × Digits l
+
+-- The number that these digits make behind those of v.
+unfoldable pub said : ℕ → List ℕ → ℕ
+said v [] = v
+said v (c ∷ l) = said (v * 10 + (c - 48)) l
+
+-- The same, where the last digit comes first.
+unfoldable pub backward : List ℕ → ℕ
+backward [] = 0
+backward (c ∷ r) = backward r * 10 + (c - 48)
+
+pub digit-is : (c : ℕ) → digit c ≡ true → (48 ≤ c) × (c ≤ 57)
+unfolding digit
+digit-is c e = grind
+
+pub digits-append : (a b : List ℕ) → Digits a → Digits b → Digits (a ++ b)
+digits-append [] b h k = k
+digits-append (c ∷ a) b h k = (h.0, digits-append a b h.1 k)
+
+pub digits-first : (a b : List ℕ) → Digits (a ++ b) → Digits a
+digits-first [] b h = tt
+digits-first (c ∷ a) b h = (h.0, digits-first a b h.1)
+
+pub digits-reverse : (a : List ℕ) → Digits a → Digits (reverse a)
+digits-reverse [] h = tt
+digits-reverse (c ∷ a) h = subst Digits (sym (reverse-cons c a)) (digits-append (reverse a) [ c ] (digits-reverse a h.1) (h.0, tt))
+
+pub said-append : (v : ℕ) (a b : List ℕ) → said v (a ++ b) ≡ said (said v a) b
+unfolding said
+said-append v [] b = refl
+said-append v (c ∷ a) b = said-append (v * 10 + (c - 48)) a b
+
+pub said-reverse : (r : List ℕ) → said 0 (reverse r) ≡ backward r
+unfolding said backward
+said-reverse [] = refl
+said-reverse (c ∷ r) = ap (said 0) (reverse-cons c r) ∙ said-append 0 (reverse r) [ c ] ∙ ap (λ v. v * 10 + (c - 48)) (said-reverse r)
+
+pub said-back : (a : List ℕ) → said 0 a ≡ backward (reverse a)
+said-back a = ap (said 0) (sym (reverse-reverse a)) ∙ said-reverse (reverse a)
+
+pub said-grows : (v : ℕ) (a : List ℕ) → v ≤ said v a
+unfolding said
+said-grows v [] = omega
+said-grows v (c ∷ a) = omega (said-grows (v * 10 + (c - 48)) a)
+
+-- With m digits more, v grows to less than (v + 1) 10^m.
+pub said-below : (v : ℕ) (a : List ℕ) → Digits a → said v a < (v + 1) * 10 ^ length a
+unfolding said
+said-below v [] h = omega
+said-below v (c ∷ a) h =
+    let w = v * 10 + (c - 48) in
+    let i = said-below w a h.1 in
+    let m : (w + 1) * 10 ^ length a ≤ (v + 1) * 10 * 10 ^ length a = mul-le-mul_right (10 ^ length a) (omega (digit-is c h.0)) in
+    omega (i, m, pow-suc 10 (length a))
+
+-- ---- digits that are written
+
+low-back : (r rest : List ℕ) → Digits r → low (length r) (backward (r ++ rest)) ≡ r
+unfolding low backward
+low-back [] rest h = refl
+low-back (c ∷ r) rest h =
+    let v = backward (r ++ rest) in
+    let d = digit-is c h.0 in
+    let first : 48 + (v * 10 + (c - 48)) % 10 ≡ c = omega d in
+    let more : (v * 10 + (c - 48)) / 10 ≡ v = omega d in
+    ap (λ x. x ∷ low (length r) ((v * 10 + (c - 48)) / 10)) first ∙ ap (λ u. c ∷ low (length r) u) more ∙ ap (λ l. c ∷ l) (low-back r rest h.1)
+
+low-rest : (r rest : List ℕ) → Digits r → backward (r ++ rest) / 10 ^ length r ≡ backward rest
+unfolding backward
+low-rest [] rest h = omega
+low-rest (c ∷ r) rest h =
+    let v = backward (r ++ rest) in
+    let more : (v * 10 + (c - 48)) / 10 ≡ v = omega (digit-is c h.0) in
+    ap (λ x. (v * 10 + (c - 48)) / x) (pow-suc 10 (length r) ∙ omega) ∙ sym (div-div-eq-div-mul (v * 10 + (c - 48)) 10 (10 ^ length r)) ∙ ap (λ u. u / 10 ^ length r) more ∙ low-rest r rest h.1
+
+high-some : (q : List ℕ) (c : ℕ) → digit c ≡ true → c ≢ 48 → 0 < backward (q ++ [ c ])
+unfolding backward
+high-some [] c h ne = let d = digit-is c h in let some : c ≡ 48 → ⊥ = ne in grind
+high-some (e ∷ q) c h ne = omega (high-some q c h ne)
+
+-- All digits of a number are those that said it, if the first one is no 0 or the only one.
+all-back : (n : ℕ) (q : List ℕ) (c : ℕ) → Digits q → digit c ≡ true → ((q ≡ []) ⊎ (c ≢ 48)) → length q < n → all n (backward (q ++ [ c ])) ≡ q ++ [ c ]
+unfolding all backward
+all-back zero q c h k top lt = absurd (omega lt)
+all-back (suc n) [] c h k top lt =
+    let d = digit-is c k in
+    let first : 48 + (c - 48) % 10 ≡ c = omega d in
+    let none : (c - 48) / 10 ≡ 0 = omega d in
+    ap (λ u. (48 + u % 10) ∷ cond (eqb (u / 10) 0) [] (all n (u / 10))) (let e : 0 * 10 + (c - 48) ≡ c - 48 = omega in e)
+      ∙ ap (λ x. x ∷ cond (eqb ((c - 48) / 10) 0) [] (all n ((c - 48) / 10))) first
+      ∙ ap (λ u. c ∷ cond (eqb u 0) [] (all n u)) none
+all-back (suc n) (e ∷ q) c h k top lt =
+    let v = backward (q ++ [ c ]) in
+    let d = digit-is e h.0 in
+    let ne : c ≢ 48 = other top in
+    let first : 48 + (v * 10 + (e - 48)) % 10 ≡ e = omega d in
+    let more : (v * 10 + (e - 48)) / 10 ≡ v = omega d in
+    let some : eqb v 0 ≡ false = grind (high-some q c k ne) in
+    ap (λ x. x ∷ cond (eqb ((v * 10 + (e - 48)) / 10) 0) [] (all n ((v * 10 + (e - 48)) / 10))) first
+      ∙ ap (λ u. e ∷ cond (eqb u 0) [] (all n u)) more
+      ∙ ap (λ b. e ∷ cond b [] (all n v)) some
+      ∙ ap (λ l. e ∷ l) (all-back n q c h.1 k (inr ne) (omega lt))
+  where
+    other : ((e ∷ q ≡ []) ⊎ (c ≢ 48)) → c ≢ 48
+    other (inl none) = absurd (cc none)
+    other (inr ne) = ne
+
+-- The digits of a number as it is written: no 0 in front of others, and at most 20.
+abbrev pub Proper : List ℕ → Type 0
+Proper [] = ⊥
+Proper (c ∷ a) = ((a ≡ []) ⊎ (c ≢ 48)) × (length a < 20)
+
+whole-back : (a : List ℕ) → Digits a → Proper a → all 20 (backward (reverse a)) ≡ reverse a
+whole-back [] h p = absurd p
+whole-back (c ∷ a) h p =
+    let q = reverse a in
+    let top : (q ≡ []) ⊎ (c ≢ 48) = turned p.0 in
+    ap (λ r. all 20 (backward r)) (reverse-cons c a) ∙ all-back 20 q c (digits-reverse a h.1) h.0 top (omega (length-reverse a, p.1)) ∙ sym (reverse-cons c a)
+  where
+    turned : ((a ≡ []) ⊎ (c ≢ 48)) → (reverse a ≡ []) ⊎ (c ≢ 48)
+    turned (inl none) = inl (ap reverse none)
+    turned (inr ne) = inr ne
+
+-- A whole number.
+pub text-whole : (a : List ℕ) → Digits a → Proper a → text (said 0 a) 0 ≡ a
+unfolding text laid
+text-whole a h p = ap (λ u. reverse (all 20 u)) (said-back a) ∙ ap reverse (whole-back a h p) ∙ reverse-reverse a
+
+-- And one with decimal places.
+pub text-decimal : (a b : List ℕ) → Digits a → Proper a → Digits b → 0 < length b → text (said 0 (a ++ b)) (length b) ≡ a ++ (46 ∷ b)
+unfolding text laid
+text-decimal a b h p k some =
+    let ra = reverse a in
+    let rb = reverse b in
+    let u = said 0 (a ++ b) in
+    let is : u ≡ backward (rb ++ ra) = said-back (a ++ b) ∙ ap backward (reverse-append a b) in
+    let long : length b ≡ length rb = sym (length-reverse b) in
+    let kb = digits-reverse b k in
+    let lows : low (length b) u ≡ rb = ap (λ n. low n u) long ∙ ap (low (length rb)) is ∙ low-back rb ra kb in
+    let highs : u / 10 ^ length b ≡ backward ra = ap (λ n. u / 10 ^ n) long ∙ ap (λ u. u / 10 ^ length rb) is ∙ low-rest rb ra kb in
+    let other : eqb (length b) 0 ≡ false = grind (some) in
+    ap (λ z. reverse (cond z (all 20 u) (low (length b) u ++ (46 ∷ all 20 (u / 10 ^ length b))))) other
+      ∙ ap (λ l. reverse (l ++ (46 ∷ all 20 (u / 10 ^ length b)))) lows ∙ ap (λ x. reverse (rb ++ (46 ∷ all 20 x))) highs ∙ ap (λ l. reverse (rb ++ (46 ∷ l))) (whole-back a h p)
+      ∙ reverse-append rb (46 ∷ ra) ∙ ap (λ l. l ++ reverse rb) (reverse-cons 46 ra) ∙ ap (λ l. (reverse ra ++ [ 46 ]) ++ l) (reverse-reverse b)
+      ∙ ap (λ l. (l ++ [ 46 ]) ++ b) (reverse-reverse a) ∙ append_assoc a [ 46 ] b
+
+-- ---- numbers that are written are read again
+
+digit-low : (x : ℕ) → x < 10 → digit (48 + x) ≡ true
+unfolding digit
+digit-low x lt = grind
+
+all-digits : (n u : ℕ) → Digits (all n u)
+unfolding all
+all-digits zero u = tt
+all-digits (suc n) u = (digit-low (u % 10) omega, more (eqb (u / 10) 0) (all-digits n (u / 10)))
+  where
+    more : (b : Bool) → Digits (all n (u / 10)) → Digits (cond b [] (all n (u / 10)))
+    more true h = tt
+    more false h = h
+
+all-says : (n u : ℕ) → u < 10 ^ n → backward (all n u) ≡ u
+unfolding all backward
+all-says zero u lt = omega lt
+all-says (suc n) u lt = go (eqb (u / 10) 0) refl (all-says n (u / 10) (omega (lt, pow-suc 10 n)))
+  where
+    go : (b : Bool) → eqb (u / 10) 0 ≡ b → backward (all n (u / 10)) ≡ u / 10 → backward (cond b [] (all n (u / 10))) * 10 + (48 + u % 10 - 48) ≡ u
+    go true e is = let none : u / 10 ≡ 0 = grind (e) in omega none
+    go false e is = omega is
+
+all-long : (n u : ℕ) → length (all n u) ≤ n
+unfolding all
+all-long zero u = omega
+all-long (suc n) u = go (eqb (u / 10) 0) (all-long n (u / 10))
+  where
+    go : (b : Bool) → length (all n (u / 10)) ≤ n → length ((48 + u % 10) ∷ cond b [] (all n (u / 10))) ≤ suc n
+    go true le = omega
+    go false le = omega le
+
+all-some : (n u : ℕ) → 1 ≤ length (all (suc n) u)
+unfolding all
+all-some n u = omega
+
+pub text-digits : (u : ℕ) → Digits (text u 0)
+unfolding text laid
+text-digits u = digits-reverse (all 20 u) (all-digits 20 u)
+
+pub text-says : (u : ℕ) → u < 18446744073709551616 → said 0 (text u 0) ≡ u
+unfolding text laid
+text-says u lt = said-reverse (all 20 u) ∙ all-says 20 u (omega lt)
+
+pub text-long : (u : ℕ) → (1 ≤ length (text u 0)) × (length (text u 0) ≤ 20)
+unfolding text laid
+text-long u = (omega (length-reverse (all 20 u), all-some 19 u), omega (length-reverse (all 20 u), all-long 20 u))
+
+-- Digits are read up to their end, if they are no more than are looked at and what comes next is none.
+pub run-said : (k : ℕ) (a l : List ℕ) → Digits a → length a ≤ k → digit (get_or l 0 0) ≡ false → run k (a ++ l) ≡ length a
+unfolding run
+run-said zero [] l h le other = refl
+run-said (suc k) [] [] h le other = refl
+run-said (suc k) [] (c ∷ l) h le other = ap (λ b. cond b (suc (run k l)) 0) other
+run-said zero (c ∷ a) l h le other = absurd (omega le)
+run-said (suc k) (c ∷ a) l h le other = ap (λ b. cond b (suc (run k (a ++ l))) 0) h.0 ∙ ap suc (run-said k a l h.1 (omega le) other)
+
+pub grown-said : (k v : ℕ) (a l : List ℕ) → Digits a → length a ≤ k → digit (get_or l 0 0) ≡ false → said v a < 18446744073709551616 → grown k v (a ++ l) ≡ said v a
+unfolding grown said
+grown-said zero v [] l h le other lt = refl
+grown-said (suc k) v [] [] h le other lt = refl
+grown-said (suc k) v [] (c ∷ l) h le other lt = ap (λ b. cond b (grown k ((v * 10 + (c - 48)) % 18446744073709551616) l) v) other
+grown-said zero v (c ∷ a) l h le other lt = absurd (omega le)
+grown-said (suc k) v (c ∷ a) l h le other lt =
+    let w = v * 10 + (c - 48) in
+    let small : w % 18446744073709551616 ≡ w = omega (said-grows w a, lt) in
+    ap (λ b. cond b (grown k (w % 18446744073709551616) (a ++ l)) v) h.0 ∙ ap (λ w. grown k w (a ++ l)) small ∙ grown-said k w a l h.1 (omega le) other lt
+
+-- What was read, whatever stands there.
+pub run-digits : (k : ℕ) (l : List ℕ) → Digits (take (run k l) l)
+unfolding run
+run-digits zero l = tt
+run-digits (suc k) [] = tt
+run-digits (suc k) (c ∷ l) = go (digit c) refl (run-digits k l)
+  where
+    go : (b : Bool) → digit c ≡ b → Digits (take (run k l) l) → Digits (take (cond b (suc (run k l)) 0) (c ∷ l))
+    go true e h = (e, h)
+    go false e h = tt
+
+-- Behind fewer digits than are looked at there is none.
+pub run-ends : (k : ℕ) (l : List ℕ) → run k l < k → digit (get_or (drop (run k l) l) 0 0) ≡ false
+unfolding run digit
+run-ends zero l lt = absurd (omega lt)
+run-ends (suc k) [] lt = refl
+run-ends (suc k) (c ∷ l) lt = go (digit c) refl lt (run-ends k l)
+  where
+    go : (b : Bool) → digit c ≡ b → cond b (suc (run k l)) 0 < suc k → (run k l < k → digit (get_or (drop (run k l) l) 0 0) ≡ false) →
+        digit (get_or (drop (cond b (suc (run k l)) 0) (c ∷ l)) 0 0) ≡ false
+    go true e lt h = h (omega lt)
+    go false e lt h = e

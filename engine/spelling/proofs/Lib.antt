@@ -1,0 +1,319 @@
+from RattleGenerated.Prelude use ThisTarget, Bool, List, ℕ, ℤ, cond, eqb, false, true, inl, inr, ltb, pos, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, refl
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.spelling.specs as specs
+from Rattle.spelling.crate.needs use depth-returns-goal, renewed-loop-k-init-goal, renewed-loop-k-preserved-goal, slot-returns-goal, found-overflow_add-a-2-goal, found-overflow_mul-result-goal, found-slot-requires-goal, found-returns-goal, found-returns-clause-small-goal, rows-returns-goal, says-returns-goal, input-returns-then-j-lt8-goal, input-returns-goal, inputs-loop-j-init-goal, inputs-loop-j-preserved-goal, inputs-returns-goal, summed-loop-j-init-goal, summed-loop-j-preserved-goal, summed-returns-goal, base-returns-goal, upper-returns-goal, part-returns-goal, hear-returns-goal, stepped-returns-goal, counted-loop-j-init-goal, counted-loop-j-preserved-goal, wrong-returns-goal, taught-returns-goal, learned-returns-goal, learned-returns-clause-same-goal, step-returns-then-out-k-clause-reads-goal, step-returns-clause-reads-goal, half-returns-clause-reads-goal, by_match-returns-goal, upper_half-returns-goal, lower_half-returns-goal, spelled-returns-clause-reads-goal
+from Prim.Native.Nat use suc, zero
+from Rattle.choices.specs use Reads, Tree, ask, bind, bit, done, place, reads-bind, reads-bit, reads-done, walk
+from Rattle.choices.types use Source
+from Rattle.contexts.types use Known
+from Rattle.lists.specs use get, listed
+from Rattle.lists.specs.Lemmas use following, grows
+from Rattle.spelling.types use Before, Half, Slots, Spelling, Heard
+from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ
+from RattleLanguage.Target use address_space
+from native.Bits use two-pow-le-two-pow
+from native.Nat use div-mul-le_self, le_refl, mod-eq_of_lt, mul-le-mul
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+-- LEMMAS
+
+-- What is shifted here stays small.
+low : (k tb : ℕ) → k ≤ 3 → tb ≤ 20 → k * 2 ^ tb ≤ 3145728
+low k tb few le = mul-le-mul few (two-pow-le-two-pow tb 20 le)
+
+high : (h tb : ℕ) → h < 2 ^ 32 → tb ≤ 20 → h / 2 ^ (33 - tb) < 524288
+high h tb lt le =
+    let d : 2 ^ 13 ≤ 2 ^ (33 - tb) = two-pow-le-two-pow 13 (33 - tb) (omega le) in
+    let q = h / 2 ^ (33 - tb) in
+    let same : q ≤ q = le_refl q in
+    let a : q * 2 ^ 13 ≤ q * 2 ^ (33 - tb) = mul-le-mul same d in
+    let b : q * 2 ^ (33 - tb) ≤ h = div-mul-le_self h (2 ^ (33 - tb)) in omega (a, b, lt)
+
+shift : (k tb space : ℕ) → k ≤ 3 → tb ≤ 20 → space ≡ 2 ^ 64 → (k * 2 ^ tb) % space ≡ k * 2 ^ tb
+shift k tb space few le is = mod-eq_of_lt {n = k * 2 ^ tb} {m = space} (let l = low k tb few le in omega (l, is))
+
+counted-tb : (n : ℕ) (m : Slots) (rows : List ℕ) (k : ℕ) (b : Bool) → (specs.counted n m rows k b).tb ≡ m.tb
+unfolding specs.counted
+counted-tb zero m rows k b = refl
+counted-tb (suc n) m rows k b = counted-tb n m rows k b
+
+step-sure : (runs : List ℕ) (l : Known) (h : Half) (k : ℕ) (m : Spelling) (s : Source) → specs.sure h k ≡ true →
+  Reads (specs.step runs l h k m) s s (eqb (h.out % 2) 0, m)
+unfolding specs.step
+step-sure runs l h k m s is =
+    let g = specs.hear m runs l h k in
+    let on : Tree (Bool × Spelling) = done (eqb (h.out % 2) 0, m) in
+    let off : Tree (Bool × Spelling) = ask g.p (λ b. done (b, specs.learned m h g k b)) in
+    ap (λ b. walk (cond b on off) (place s)) is ∙ reads-done (eqb (h.out % 2) 0, m) s
+
+step-asked : (runs : List ℕ) (l : Known) (h : Half) (k : ℕ) (m : Spelling) (old new : Source) (b : Bool) → specs.sure h k ≡ false →
+  Reads (bit (specs.hear m runs l h k).p) old new b → Reads (specs.step runs l h k m) old new (b, specs.learned m h (specs.hear m runs l h k) k b)
+unfolding specs.step
+step-asked runs l h k m old new b is read =
+    let g = specs.hear m runs l h k in
+    let on : Tree (Bool × Spelling) = done (eqb (h.out % 2) 0, m) in
+    let f : Bool → Tree (Bool × Spelling) = λ b. done (b, specs.learned m h g k b) in
+    ap (λ c. walk (cond c on (ask g.p f)) (place old)) is ∙ reads-bit g.p f old new b read ∙ reads-done (b, specs.learned m h g k b) new
+
+half-reads : (runs : List ℕ) (l : Known) (h : Half) (m0 m1 m2 m3 m4 : Spelling) (s0 s1 s2 s3 s4 : Source) (a b c d : Bool) (i j k v : ℕ) →
+  i ≡ 2 + specs.num a → j ≡ i * 2 + specs.num b → k ≡ j * 2 + specs.num c → v ≡ k * 2 + specs.num d - 16 → Reads (specs.step runs l h 1 m0) s0 s1 (a, m1) →
+  Reads (specs.step runs l h i m1) s1 s2 (b, m2) → Reads (specs.step runs l h j m2) s2 s3 (c, m3) → Reads (specs.step runs l h k m3) s3 s4 (d, m4) →
+  Reads (specs.half runs l h m0) s0 s4 (v, m4)
+unfolding specs.half
+half-reads runs l h m0 m1 m2 m3 m4 s0 s1 s2 s3 s4 a b c d i j k v ei ej ek ev ra rb rc rd =
+    let i1 : ℕ = 2 + specs.num a in
+    let j1 : ℕ = i1 * 2 + specs.num b in
+    let k1 : ℕ = j1 * 2 + specs.num c in
+    let ej1 : j ≡ j1 = ej ∙ ap (λ i. i * 2 + specs.num b) ei in
+    let ek1 : k ≡ k1 = ek ∙ ap (λ j. j * 2 + specs.num c) ej1 in
+    let ev1 : v ≡ k1 * 2 + specs.num d - 16 = ev ∙ ap (λ k. k * 2 + specs.num d - 16) ek1 in
+    let fd : ℕ → Bool × Spelling → Tree (ℕ × Spelling) = λ k d. done (k * 2 + specs.num d.0 - 16, d.1) in
+    let fc : ℕ → Bool × Spelling → Tree (ℕ × Spelling) = λ j c. bind (specs.step runs l h (j * 2 + specs.num c.0) c.1) (fd (j * 2 + specs.num c.0)) in
+    let fb : ℕ → Bool × Spelling → Tree (ℕ × Spelling) = λ i b. bind (specs.step runs l h (i * 2 + specs.num b.0) b.1) (fc (i * 2 + specs.num b.0)) in
+    let fa : Bool × Spelling → Tree (ℕ × Spelling) = λ a. bind (specs.step runs l h (2 + specs.num a.0) a.1) (fb (2 + specs.num a.0)) in
+    let rb1 : Reads (specs.step runs l h i1 m1) s1 s2 (b, m2) = subst (λ i. Reads (specs.step runs l h i m1) s1 s2 (b, m2)) ei rb in
+    let rc1 : Reads (specs.step runs l h j1 m2) s2 s3 (c, m3) = subst (λ j. Reads (specs.step runs l h j m2) s2 s3 (c, m3)) ej1 rc in
+    let rd1 : Reads (specs.step runs l h k1 m3) s3 s4 (d, m4) = subst (λ k. Reads (specs.step runs l h k m3) s3 s4 (d, m4)) ek1 rd in
+    let last : Reads (fd k1 (d, m4)) s4 s4 (v, m4) =
+          ap (λ v. walk (done (v, m4)) (place s4)) (sym ev1) ∙ reads-done (v, m4) s4 in
+    let four : Reads (fc j1 (c, m3)) s3 s4 (v, m4) = reads-bind (specs.step runs l h k1 m3) (fd k1) s3 s4 s4 (d, m4) (v, m4) rd1 last in
+    let three : Reads (fb i1 (b, m2)) s2 s4 (v, m4) = reads-bind (specs.step runs l h j1 m2) (fc j1) s2 s3 s4 (c, m3) (v, m4) rc1 four in
+    let two : Reads (fa (a, m1)) s1 s4 (v, m4) = reads-bind (specs.step runs l h i1 m1) (fb i1) s1 s2 s4 (b, m2) (v, m4) rb1 three in
+    reads-bind (specs.step runs l h 1 m0) fa s0 s1 s4 (a, m1) (v, m4) ra two
+
+spelled-reads : (runs : List ℕ) (l : Known) (x : List ℕ) (at : Before) (out : ℕ) (m0 m1 m2 : Spelling) (s0 s1 s2 : Source) (r q : Slots × List ℕ) (h g : Half) (a c : ℕ) →
+  r ≡ specs.rows m0.slots x 0 at → h ≡ specs.upper_half at out r.1 → q ≡ specs.rows m1.slots x (1 + a) at → g ≡ specs.lower_half at out a q.1 →
+  Reads (specs.half runs l h (specs.placed m0 r.0)) s0 s1 (a, m1) → Reads (specs.half runs l g (specs.placed m1 q.0)) s1 s2 (c, m2) →
+  Reads (specs.spelled runs l x at out m0) s0 s2 (a * 16 + c, m2)
+unfolding specs.spelled
+spelled-reads runs l x at out m0 m1 m2 s0 s1 s2 r q h g a c er eh eq eg ra rc =
+    let r1 : Slots × List ℕ = specs.rows m0.slots x 0 at in
+    let q1 : Slots × List ℕ = specs.rows m1.slots x (1 + a) at in
+    let f2 : ℕ → ℕ × Spelling → Tree (ℕ × Spelling) = λ a c. done (a * 16 + c.0, c.1) in
+    let f1 : ℕ × Spelling → Tree (ℕ × Spelling) =
+          λ a.
+            let q : Slots × List ℕ = specs.rows a.1.slots x (1 + a.0) at in
+            bind (specs.half runs l (specs.lower_half at out a.0 q.1) (specs.placed a.1 q.0)) (f2 a.0) in
+    let first : Reads (specs.half runs l (specs.upper_half at out r1.1) (specs.placed m0 r1.0)) s0 s1 (a, m1) =
+          subst (λ (r : Slots × List ℕ). Reads (specs.half runs l (specs.upper_half at out r.1) (specs.placed m0 r.0)) s0 s1 (a, m1)) er
+            (subst (λ (h : Half). Reads (specs.half runs l h (specs.placed m0 r.0)) s0 s1 (a, m1)) eh ra) in
+    let next : Reads (specs.half runs l (specs.lower_half at out a q1.1) (specs.placed m1 q1.0)) s1 s2 (c, m2) =
+          subst (λ (q : Slots × List ℕ). Reads (specs.half runs l (specs.lower_half at out a q.1) (specs.placed m1 q.0)) s1 s2 (c, m2)) eq
+            (subst (λ (g : Half). Reads (specs.half runs l g (specs.placed m1 q.0)) s1 s2 (c, m2)) eg rc) in
+    let two : Reads (f1 (a, m1)) s1 s2 (a * 16 + c, m2) =
+          reads-bind (specs.half runs l (specs.lower_half at out a q1.1) (specs.placed m1 q1.0)) (f2 a) s1 s2 s2 (c, m2) (a * 16 + c, m2) next (reads-done (a * 16 + c, m2) s2) in
+    reads-bind (specs.half runs l (specs.upper_half at out r1.1) (specs.placed m0 r1.0)) f1 s0 s1 s2 (a, m1) (a * 16 + c, m2) first two
+
+-- ANSWERS
+
+pub depth-returns {𝓁} : depth-returns-goal {𝓁}
+unfolding specs.depth
+depth-returns known = grind_qf
+
+pub renewed-loop-k-init {𝓁} : renewed-loop-k-init-goal {𝓁}
+unfolding specs.renewed
+renewed-loop-k-init known = grind_qf
+
+pub renewed-loop-k-preserved {𝓁} : renewed-loop-k-preserved-goal {𝓁}
+unfolding specs.renewed
+renewed-loop-k-preserved known = grind_qf
+
+pub slot-returns {𝓁} : slot-returns-goal {𝓁}
+unfolding specs.slot
+slot-returns known = grind_qf
+
+pub found-overflow_add-a-2 {𝓁} : found-overflow_add-a-2-goal {𝓁}
+found-overflow_add-a-2 known =
+    let tb = known.args.m.old.tb in
+    let few : known.args.k ≤ 3 = omega known.requires.1.0 in
+    let l = low known.args.k tb few known.requires.0.1 in
+    let h = high known.if-hi-gt0.h tb known.ranges-if-hi-gt0.h known.requires.0.1 in
+    let s = shift known.args.k tb (address_space known.target) few known.requires.0.1 known.wide_words.address_space in
+    omega (l, h, s, known.wide_words.address_space)
+
+pub found-overflow_mul-result {𝓁} : found-overflow_mul-result-goal {𝓁}
+found-overflow_mul-result known =
+    let tb = known.args.m.old.tb in
+    let few : known.args.k ≤ 3 = omega known.requires.1.0 in
+    let l = low known.args.k tb few known.requires.0.1 in
+    let h = high known.if-hi-gt0.h tb known.ranges-if-hi-gt0.h known.requires.0.1 in
+    let s = shift known.args.k tb (address_space known.target) few known.requires.0.1 known.wide_words.address_space in
+    let is = known.a.is in omega (is, l, h, s, known.wide_words.address_space)
+
+pub found-slot-requires {𝓁} : found-slot-requires-goal {𝓁}
+found-slot-requires known =
+    let tb = known.args.m.old.tb in
+    let few : known.args.k ≤ 3 = omega known.requires.1.0 in
+    let l = low known.args.k tb few known.requires.0.1 in
+    let h = high known.if-hi-gt0.h tb known.ranges-if-hi-gt0.h known.requires.0.1 in
+    let s = shift known.args.k tb (address_space known.target) few known.requires.0.1 known.wide_words.address_space in
+    let is = known.a.is in omega (is, l, h, s)
+
+pub found-returns {𝓁} : found-returns-goal {𝓁}
+unfolding specs.found specs.hash
+found-returns known =
+    let s = shift known.args.k known.args.m.old.tb (address_space known.target) (omega known.requires.1.0) known.requires.0.1 known.wide_words.address_space in grind_qf (s)
+
+pub found-returns-clause-small {𝓁} : found-returns-clause-small-goal {𝓁}
+found-returns-clause-small known =
+    let tb = known.args.m.old.tb in
+    let few : known.args.k ≤ 3 = omega known.requires.1.0 in
+    let l = low known.args.k tb few known.requires.0.1 in
+    let h = high known.if-hi-gt0.h tb known.ranges-if-hi-gt0.h known.requires.0.1 in
+    let s = shift known.args.k tb (address_space known.target) few known.requires.0.1 known.wide_words.address_space in
+    let is = known.a.is in let small = known.slot.ensures.small in omega (is, l, h, s, small)
+
+pub rows-returns {𝓁} : rows-returns-goal {𝓁}
+unfolding specs.rows
+rows-returns known = grind_qf
+
+pub says-returns {𝓁} : says-returns-goal {𝓁}
+unfolding specs.says
+says-returns known = grind_qf
+
+pub input-returns-then-j-lt8 {𝓁} : input-returns-then-j-lt8-goal {𝓁}
+unfolding specs.input specs.counter specs.remembered
+input-returns-then-j-lt8 known = grind_qf
+
+pub input-returns {𝓁} : input-returns-goal {𝓁}
+unfolding specs.input specs.counter specs.remembered
+input-returns known = grind_qf
+
+pub inputs-loop-j-init {𝓁} : inputs-loop-j-init-goal {𝓁}
+unfolding listed
+inputs-loop-j-init known = known.new-out.ensures.value
+
+pub inputs-loop-j-preserved {𝓁} : inputs-loop-j-preserved-goal {𝓁}
+inputs-loop-j-preserved known =
+    let a = known.args in
+    let j = known.loop-j.j in
+    let next : (j + 1) % address_space known.target ≡ suc j = following j 16 (address_space known.target) known.loop-j-test.is (omega known.wide_words.address_space) in
+    grows (specs.input a.m.now a.runs.now a.l.now a.h.now a.k) j ((j + 1) % address_space known.target) known.loop-j.out known.borrow-push.new _
+      known.loop-j.invariant known.push.ensures.value known.input.ensures.value next
+
+pub inputs-returns {𝓁} : inputs-returns-goal {𝓁}
+unfolding specs.inputs
+inputs-returns known = grind_qf
+
+pub summed-loop-j-init {𝓁} : summed-loop-j-init-goal {𝓁}
+unfolding specs.summed specs.added
+summed-loop-j-init known = grind_qf
+
+pub summed-loop-j-preserved {𝓁} : summed-loop-j-preserved-goal {𝓁}
+unfolding specs.summed specs.added
+summed-loop-j-preserved known = grind_qf
+
+pub summed-returns {𝓁} : summed-returns-goal {𝓁}
+unfolding specs.summed
+summed-returns known =
+    let all : known.loop-j.j ≡ 16 = omega (known.loop-j.is-between, known.loop-j-test.is) in
+    let a : known.a.result ≡ floor_div (specs.added 16 known.args.l.now known.args.from known.args.inputs.now) 2 =
+          known.a.is ∙ ap (λ a. floor_div a 2) (known.loop-j.invariant ∙ ap (λ j. specs.added j known.args.l.now known.args.from known.args.inputs.now) all) in
+    let v : known.if-a-gt.value ≡ cond (ltb_ℤ (pos 96468992) known.a.result) (pos 96468992)
+          (cond (ltb_ℤ known.a.result (neg_ℤ (pos 96468992))) (neg_ℤ (pos 96468992)) known.a.result) = grind_qf only (known.if-a-gt.branch) in
+    v ∙ ap (λ a. cond (ltb_ℤ (pos 96468992) a) (pos 96468992) (cond (ltb_ℤ a (neg_ℤ (pos 96468992))) (neg_ℤ (pos 96468992)) a)) a
+
+pub base-returns {𝓁} : base-returns-goal {𝓁}
+unfolding specs.base
+base-returns known = grind_qf
+
+pub upper-returns {𝓁} : upper-returns-goal {𝓁}
+unfolding specs.upper
+upper-returns known = grind_qf
+
+pub part-returns {𝓁} : part-returns-goal {𝓁}
+unfolding specs.part
+part-returns known = grind_qf
+
+pub hear-returns {𝓁} : hear-returns-goal {𝓁}
+unfolding specs.hear
+hear-returns known = grind_qf
+
+pub stepped-returns {𝓁} : stepped-returns-goal {𝓁}
+unfolding specs.stepped
+stepped-returns known = grind_qf
+
+pub counted-loop-j-init {𝓁} : counted-loop-j-init-goal {𝓁}
+unfolding specs.counted
+counted-loop-j-init known = grind_qf
+
+pub counted-loop-j-preserved {𝓁} : counted-loop-j-preserved-goal {𝓁}
+unfolding specs.counted
+counted-loop-j-preserved known = grind_qf
+
+pub wrong-returns {𝓁} : wrong-returns-goal {𝓁}
+unfolding specs.wrong
+wrong-returns known = grind_qf
+
+pub taught-returns {𝓁} : taught-returns-goal {𝓁}
+unfolding specs.taught specs.missed
+taught-returns known = grind_qf
+
+pub learned-returns {𝓁} : learned-returns-goal {𝓁}
+unfolding specs.learned
+learned-returns known = grind_qf
+
+pub learned-returns-clause-same {𝓁} : learned-returns-clause-same-goal {𝓁}
+learned-returns-clause-same known =
+    ap (λ (m : Spelling). m.slots.tb) known.end-m ∙ ap (λ (m : Slots). m.tb) known.counted.ensures.value
+      ∙ counted-tb 8 known.args.m.old.slots known.deref.result.now known.args.k known.args.bit
+
+pub step-returns-then-out-k-clause-reads {𝓁} : step-returns-then-out-k-clause-reads-goal {𝓁}
+step-returns-then-out-k-clause-reads known =
+    let a = known.args in
+    let b = eqb (a.h.now.out % 2) 0 in
+    let is : specs.sure a.h.now a.k ≡ true = grind_qf only (known.if-second.is, known.if-k-ge8.is, known.if-out-k.is) in
+    subst (λ s. Reads (specs.step a.runs.now a.l.now a.h.now a.k a.m.old) a.s.old s (b, a.m.new)) (sym known.end-s)
+      (subst (λ m. Reads (specs.step a.runs.now a.l.now a.h.now a.k a.m.old) a.s.old a.s.old (b, m)) (sym known.end-m)
+        (step-sure a.runs.now a.l.now a.h.now a.k a.m.old a.s.old is))
+
+pub step-returns-clause-reads {𝓁} : step-returns-clause-reads-goal {𝓁}
+step-returns-clause-reads known =
+    let a = known.args in
+    let b = known.bit-bit.result in
+    let g = known.hear-g.result in
+    let G = specs.hear a.m.old a.runs.now a.l.now a.h.now a.k in
+    let is : specs.sure a.h.now a.k ≡ false = grind_qf only (known.not-then-second.branch) in
+    let heard : g ≡ G = known.hear-g.ensures.value in
+    let read : Reads (bit G.p) a.s.old a.s.new b = subst (λ (g : Heard). Reads (bit g.p) a.s.old a.s.new b) heard known.bit-bit.ensures.value in
+    let m : specs.learned a.m.old a.h.now G a.k b ≡ a.m.new =
+          sym (known.learned.ensures.value ∙ ap (λ (g : Heard). specs.learned a.m.old a.h.now g a.k b) heard) in
+    subst (λ m. Reads (specs.step a.runs.now a.l.now a.h.now a.k a.m.old) a.s.old a.s.new (b, m)) m
+      (step-asked a.runs.now a.l.now a.h.now a.k a.m.old a.s.old a.s.new b is read)
+
+pub half-returns-clause-reads {𝓁} : half-returns-clause-reads-goal {𝓁}
+half-returns-clause-reads known =
+    let a = known.args in
+    let va : known.if-a.value ≡ specs.num known.step-a.result = grind_qf only (known.if-a.branch) in
+    let vb : known.if-b.value ≡ specs.num known.step-b.result = grind_qf only (known.if-b.branch) in
+    let vc : known.if-c.value ≡ specs.num known.step-c.result = grind_qf only (known.if-c.branch) in
+    let vd : known.if-d.value ≡ specs.num known.step-d.result = grind_qf only (known.if-d.branch) in
+    half-reads a.runs.now a.l.now a.h.now a.m.old known.borrow-step-2.new known.borrow-step-4.new known.borrow-step-6.new a.m.new a.s.old known.borrow-step.new
+      known.borrow-step-3.new known.borrow-step-5.new a.s.new known.step-a.result known.step-b.result known.step-c.result known.step-d.result known.k.result
+      known.k-2.result known.k-3.result (known.k-3.result * 2 + known.if-d.value - 16) (known.k.is ∙ ap (λ v. 2 + v) va)
+      (known.k-2.is ∙ ap (λ v. known.k.result * 2 + v) vb) (known.k-3.is ∙ ap (λ v. known.k-2.result * 2 + v) vc)
+      (ap (λ v. known.k-3.result * 2 + v - 16) vd) known.step-a.ensures.reads known.step-b.ensures.reads known.step-c.ensures.reads known.step-d.ensures.reads
+
+pub by_match-returns {𝓁} : by_match-returns-goal {𝓁}
+unfolding specs.by_match
+by_match-returns known = grind_qf
+
+pub upper_half-returns {𝓁} : upper_half-returns-goal {𝓁}
+unfolding specs.upper_half
+upper_half-returns known = grind_qf
+
+pub lower_half-returns {𝓁} : lower_half-returns-goal {𝓁}
+unfolding specs.lower_half
+lower_half-returns known = grind_qf
+
+pub spelled-returns-clause-reads {𝓁} : spelled-returns-clause-reads-goal {𝓁}
+spelled-returns-clause-reads known =
+    let a = known.args in
+    spelled-reads a.runs.now a.l.now a.x.now a.b a.out a.m.old known.borrow-half-2.new a.m.new a.s.old known.borrow-half.new a.s.new
+      (known.borrow-rows.new, known.rows-r.result) (known.borrow-rows-2.new, known.rows-r-2.result) known.upper_half.result known.lower_half.result
+      known.half-a.result known.half-c.result known.rows-r.ensures.value known.upper_half.ensures.value known.rows-r-2.ensures.value
+      known.lower_half.ensures.value known.half-a.ensures.reads known.half-c.ensures.reads

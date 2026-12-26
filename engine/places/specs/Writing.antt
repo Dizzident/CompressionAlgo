@@ -1,0 +1,363 @@
+-- The other way: `there-and-back` says that distances stored as places come back, whichever fields that was done to, and `way-back` that what is
+-- written of how it was done says that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.headers.specs use Bytes, bytes-drop
+from Rattle.blocks.specs.Writing use put
+from Rattle.headers.specs.Writing use within-put
+from Rattle.places.specs use
+    Fit, changed, follow, follows, get, laid, moved, place, range, read, signed, taken, way, when, whole, with_all, with_big, with_phase, with_scale, with_wide, within
+from Rattle.places.specs.Lemmas use through
+from Rattle.reading.specs.Writing use taken-back
+from Rattle.places.types use Way
+from RattleGenerated.Prelude use Option, Some, inl, inr, ◌⊎◌
+from native.Bits use two-pow-pos
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.List use drop, drop_left, length, length-append, length-drop, take, take-append-drop
+from native.Nat use add-mul-mod_self_left, mod-add-div, mod-add-mod, mod-eq_of_lt, mod-lt, mul_assoc, pow-add, pow-succ'
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use append_assoc, List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- signs
+
+-- Of a number with its sign, the low bits stay as they were. m is the range of these bits, and there are m * suc q numbers.
+low-stays : (x h m q : ℕ) → 1 ≤ m → let low = x % m in cond (leb h low) ((low + (m * suc q - m)) % (m * suc q)) (low % (m * suc q)) % m ≡ low
+low-stays x h m q some = go (leb h low)
+  where
+    low : ℕ
+    low = x % m
+    few : low < m
+    few = mod-lt x some
+    all : m * suc q ≡ m + m * q
+    all = omega
+    more : low < m * suc q
+    more = omega (few, all, (let some : 0 ≤ m * q = omega in some))
+    go : (b : Bool) → cond b ((low + (m * suc q - m)) % (m * suc q)) (low % (m * suc q)) % m ≡ low
+    go true =
+      let e : low + (m * suc q - m) ≡ low + m * q = omega all in
+      ap (λ x. x % (m * suc q) % m) e ∙ ap (λ x. x % m) (mod-eq_of_lt (let lt : low + m * q < m * suc q = omega (few, all) in lt)) ∙ add-mul-mod_self_left low m q ∙ mod-eq_of_lt few
+    go false = ap (λ x. x % m) (mod-eq_of_lt more) ∙ mod-eq_of_lt few
+
+shift : (a b c m : ℕ) → a % m ≡ b % m → (a + c) % m ≡ (b + c) % m
+shift a b c m e = sym (mod-add-mod a m c) ∙ ap (λ x. (x + c) % m) e ∙ mod-add-mod b m c
+
+-- What the signs need of a width and a number of bits: m is the range of the bits.
+abbrev Bits : ℕ → ℕ → Type 0
+Bits bits wide = (q : ℕ) × (q2 : ℕ) × (range wide ≡ 2 * 2 ^ (bits - 1) * suc q) × (4294967296 ≡ 2 * 2 ^ (bits - 1) * suc q2)
+
+-- A power of 2 that is no smaller is so many times the smaller one.
+times : (a b : ℕ) → a ≤ b → (q : ℕ) × (2 ^ b ≡ 2 ^ a * suc q)
+times a b le =
+    let k = b - a in
+    let e : 2 ^ b ≡ 2 ^ a * 2 ^ k = ap (λ b. 2 ^ b) (let s : b ≡ a + k = omega le in s) ∙ pow-add 2 a k in
+    let some : 0 < 2 ^ k = two-pow-pos k in
+    (2 ^ k - 1, e ∙ ap (λ x. 2 ^ a * x) (let s : 2 ^ k ≡ suc (2 ^ k - 1) = omega some in s))
+
+twice : (bits : ℕ) → 1 ≤ bits → 2 ^ bits ≡ 2 * 2 ^ (bits - 1)
+twice zero some = absurd (omega some)
+twice (suc b) some = pow-succ' 2 b ∙ ap (λ b. 2 * 2 ^ b) (let e : b ≡ suc b - 1 = omega in e)
+
+bits-of : (bits wide : ℕ) → 1 ≤ bits → bits ≤ 8 * wide → (wide ≡ 2) ⊎ (wide ≡ 4) → Bits bits wide
+bits-of bits wide some few which =
+    let all = times bits 32 (elim which [ inl e ↦ omega (e, few) | inr e ↦ omega (e, few) ]) in
+    let r : (q : ℕ) × (range wide ≡ 2 ^ bits * suc q) = go which in
+    (r.0, all.0, r.1 ∙ ap (λ m. m * suc r.0) (twice bits some), all.1 ∙ ap (λ m. m * suc all.0) (twice bits some))
+  where
+    go : (wide ≡ 2) ⊎ (wide ≡ 4) → (q : ℕ) × (range wide ≡ 2 ^ bits * suc q)
+    go (inl e) = let t = times bits 16 (omega (e, few)) in (t.0, ap range e ∙ t.1)
+    go (inr e) = let t = times bits 32 (omega (e, few)) in (t.0, ap range e ∙ t.1)
+
+rest-of : (x m k : ℕ) → x % (m * k) % m ≡ x % m
+rest-of x m k =
+    let a : x ≡ x % (m * k) + m * (k * (x / (m * k))) = sym (mod-add-div x (m * k)) ∙ ap (λ y. x % (m * k) + y) (mul_assoc m k (x / (m * k))) in
+    sym (ap (λ x. x % m) a ∙ add-mul-mod_self_left (x % (m * k)) m (k * (x / (m * k))))
+
+-- The low bits say all of a number with its sign, and stay as they were.
+signed-low : (x bits wide : ℕ) → Bits bits wide → signed x bits wide % (2 * 2 ^ (bits - 1)) ≡ x % (2 * 2 ^ (bits - 1))
+unfolding signed
+signed-low x bits wide b = go (leb 32 bits)
+  where
+    h : ℕ
+    h = 2 ^ (bits - 1)
+    R : ℕ
+    R = range wide
+    some : 1 ≤ 2 * h
+    some = let p = two-pow-pos (bits - 1) in omega p
+    low : ℕ
+    low = x % (2 * h)
+    go : (c : Bool) → cond c (x % R) (cond (leb h low) ((low + (R - 2 * h)) % R) (low % R)) % (2 * h) ≡ x % (2 * h)
+    go true = ap (λ R. x % R % (2 * h)) b.2 ∙ rest-of x (2 * h) (suc b.0)
+    go false = ap (λ R. cond (leb h low) ((low + (R - 2 * h)) % R) (low % R) % (2 * h)) b.2 ∙ low-stays x h (2 * h) b.0 some
+
+signed-same : (x y bits wide : ℕ) → bits ≤ 8 * wide → (wide ≡ 2) ⊎ (wide ≡ 4) → x % (2 * 2 ^ (bits - 1)) ≡ y % (2 * 2 ^ (bits - 1)) → signed x bits wide ≡ signed y bits wide
+unfolding signed
+signed-same x y bits wide few which e = go (leb 32 bits) refl
+  where
+    h : ℕ
+    h = 2 ^ (bits - 1)
+    R : ℕ
+    R = range wide
+    f : ℕ → ℕ
+    f low = cond (leb h low) ((low + (R - 2 * h)) % R) (low % R)
+    all : 32 ≤ bits → 2 * h ≡ R
+    all le = elim which
+      [ inl w ↦ absurd (omega (w, few, le))
+      | inr w ↦ ap (λ b. 2 * 2 ^ (b - 1)) (let is : bits ≡ 32 = omega (w, few, le) in is) ∙ ap range (sym w) ]
+    go : (c : Bool) → leb 32 bits ≡ c → cond c (x % R) (f (x % (2 * h))) ≡ cond c (y % R) (f (y % (2 * h)))
+    go true le = let a = all ((leb-eq-true_iff 32 bits).0 le) in ap (λ m. x % m) (sym a) ∙ e ∙ ap (λ m. y % m) a
+    go false le = ap f e
+
+-- ---- one field
+
+-- What is stored for a number says the number.
+pub changed-back : (t : Way) (v p : ℕ) → Fit t → changed t (changed t v p true) p false ≡ v
+unfolding changed
+changed-back t v p fit = go (eqb (signed v t.bits t.wide) v) refl
+  where
+    S : ℕ → ℕ
+    S x = signed x t.bits t.wide
+    M : ℕ
+    M = 2 * 2 ^ (t.bits - 1)
+    b : Bits t.bits t.wide
+    b = bits-of t.bits t.wide fit.0 fit.1 fit.2
+    pl : ℕ
+    pl = place t p
+    small : pl < 4294967296
+    small = mod-lt (cond (ltb 0 t.scale) (p / t.scale) 0) omega
+    again : (x : ℕ) → S (S x) ≡ S x
+    again x = signed-same (S x) x t.bits t.wide fit.1 fit.2 (signed-low x t.bits t.wide b)
+    back : S (S (v + pl) + 4294967296 - pl) ≡ S v
+    back = signed-same (S (v + pl) + 4294967296 - pl) v t.bits t.wide fit.1 fit.2
+          (ap (λ x. x % M) (let e : S (v + pl) + 4294967296 - pl ≡ S (v + pl) + (4294967296 - pl) = omega small in e)
+            ∙ shift (S (v + pl)) (v + pl) (4294967296 - pl) M (signed-low (v + pl) t.bits t.wide b)
+            ∙ ap (λ x. x % M) (let e : v + pl + (4294967296 - pl) ≡ v + 4294967296 = omega small in e)
+            ∙ ap (λ x. (v + x) % M) b.3 ∙ add-mul-mod_self_left v M (suc b.1))
+    go : (c : Bool) → eqb (S v) v ≡ c →
+        cond (eqb (S (cond c (S (v + pl)) v)) (cond c (S (v + pl)) v)) (S (cond c (S (v + pl)) v + 4294967296 - pl)) (cond c (S (v + pl)) v) ≡ v
+    go true e =
+      ap (λ c. cond c (S (S (v + pl) + 4294967296 - pl)) (S (v + pl))) ((eqb-eq-true_iff (S (S (v + pl))) (S (v + pl))).1 (again (v + pl))) ∙ back ∙ (eqb-eq-true_iff (S v) v).0 e
+    go false e = ap (λ c. cond c (S (v + 4294967296 - pl)) v) e
+
+changed-small : (t : Way) (v p : ℕ) → Fit t → v < range t.wide → (forth : Bool) → changed t v p forth < range t.wide
+unfolding changed signed
+changed-small t v p fit lt forth = go (eqb (signed v t.bits t.wide) v)
+  where
+    R : ℕ
+    R = range t.wide
+    some : 0 < R
+    some = elim fit.2 [ inl e ↦ subst (λ w. 0 < range w) (sym e) omega | inr e ↦ subst (λ w. 0 < range w) (sym e) omega ]
+    y : ℕ
+    y = cond forth (v + place t p) (v + 4294967296 - place t p)
+    low : ℕ
+    low = y % (2 * 2 ^ (t.bits - 1))
+    two : (c : Bool) → cond c ((low + (R - 2 * 2 ^ (t.bits - 1))) % R) (low % R) < R
+    two true = mod-lt (low + (R - 2 * 2 ^ (t.bits - 1))) some
+    two false = mod-lt low some
+    one : (c : Bool) → cond c (y % R) (cond (leb (2 ^ (t.bits - 1)) low) ((low + (R - 2 * 2 ^ (t.bits - 1))) % R) (low % R)) < R
+    one true = mod-lt y some
+    one false = two (leb (2 ^ (t.bits - 1)) low)
+    go : (c : Bool) → cond c (cond (leb 32 t.bits) (y % R) (cond (leb (2 ^ (t.bits - 1)) low) ((low + (R - 2 * 2 ^ (t.bits - 1))) % R) (low % R))) v < R
+    go true = one (leb 32 t.bits)
+    go false = lt
+
+-- ---- its bytes
+
+pub laid-length : (t : Way) (v k : ℕ) → length (laid t v k) ≡ k
+unfolding laid
+laid-length t v zero = refl
+laid-length t v (suc k) = let x = v / 2 ^ (8 * cond t.big (t.wide - 1 - k) k) % 256 in length-append (laid t v k) [ x ] ∙ omega (laid-length t v k)
+
+-- The same field, where the width is known.
+of_width : Way → ℕ → Bool → Way
+of_width t w b = record t { wide = w; big = b }
+
+read-two : (t : Way) (b : Bool) (v : ℕ) (l : List ℕ) → v < 65536 → read (of_width t 2 b) (laid (of_width t 2 b) v 2 ++ l) 2 ≡ v
+unfolding read laid of_width
+read-two t true v l lt = omega lt
+read-two t false v l lt = omega lt
+
+read-four : (t : Way) (b : Bool) (v : ℕ) (l : List ℕ) → v < 4294967296 → read (of_width t 4 b) (laid (of_width t 4 b) v 4 ++ l) 4 ≡ v
+unfolding read laid of_width
+read-four t true v l lt = omega lt
+read-four t false v l lt = omega lt
+
+two : {a b c d : ℕ} → a ≡ c → b ≡ d → a ∷ b ∷ [] ≡ c ∷ d ∷ []
+two e f = ap (λ x. x ∷ _) e ∙ ap (λ x. _ ∷ x ∷ []) f
+
+laid-two : (t : Way) (b : Bool) (l : List ℕ) → Bytes l → 2 ≤ length l → laid (of_width t 2 b) (read (of_width t 2 b) l 2) 2 ≡ take 2 l
+unfolding read laid of_width
+laid-two t b [] is le = absurd (omega le)
+laid-two t b (x ∷ []) is le = absurd (omega le)
+laid-two t true (x ∷ y ∷ l) is le = two (omega (is.0, is.1)) (omega (is.0, is.1))
+laid-two t false (x ∷ y ∷ l) is le = two (omega (is.0, is.1)) (omega (is.0, is.1))
+
+four : {a b c d e f g h : ℕ} → a ≡ e → b ≡ f → c ≡ g → d ≡ h → a ∷ b ∷ c ∷ d ∷ [] ≡ e ∷ f ∷ g ∷ h ∷ []
+four i j k l = ap (λ x. x ∷ _) i ∙ ap (λ x. _ ∷ x ∷ _) j ∙ ap (λ x. _ ∷ _ ∷ x ∷ _) k ∙ ap (λ x. _ ∷ _ ∷ _ ∷ x ∷ []) l
+
+-- Nothing is lost at 2^32, so the bytes are the digits.
+four-of : (x y z u : ℕ) → x < 256 → y < 256 → z < 256 → u < 256 →
+    let v = (((x * 256 + y) * 256 + z) * 256 + u) in (v / 16777216 % 256 ≡ x) × (v / 65536 % 256 ≡ y) × (v / 256 % 256 ≡ z) × (v / 1 % 256 ≡ u)
+four-of x y z u a b c d = (omega (a, b, c, d), omega (a, b, c, d), omega (a, b, c, d), omega (a, b, c, d))
+
+laid-four : (t : Way) (b : Bool) (l : List ℕ) → Bytes l → 4 ≤ length l → laid (of_width t 4 b) (read (of_width t 4 b) l 4) 4 ≡ take 4 l
+unfolding read laid of_width
+laid-four t b [] is le = absurd (omega le)
+laid-four t b (x ∷ []) is le = absurd (omega le)
+laid-four t b (x ∷ y ∷ []) is le = absurd (omega le)
+laid-four t b (x ∷ y ∷ z ∷ []) is le = absurd (omega le)
+laid-four t true (x ∷ y ∷ z ∷ u ∷ l) is le = let r = four-of x y z u is.0 is.1.0 is.1.1.0 is.1.1.1.0 in four (omega (r.0, is.0, is.1.0, is.1.1.0, is.1.1.1.0)) (omega (r.1, is.0, is.1.0, is.1.1.0, is.1.1.1.0)) (omega (r.2, is.0, is.1.0, is.1.1.0, is.1.1.1.0)) (omega (r.3, is.0, is.1.0, is.1.1.0, is.1.1.1.0))
+laid-four t false (x ∷ y ∷ z ∷ u ∷ l) is le = let r = four-of u z y x is.1.1.1.0 is.1.1.0 is.1.0 is.0 in four (omega (r.3, is.0, is.1.0, is.1.1.0, is.1.1.1.0)) (omega (r.2, is.0, is.1.0, is.1.1.0, is.1.1.1.0)) (omega (r.1, is.0, is.1.0, is.1.1.0, is.1.1.1.0)) (omega (r.0, is.0, is.1.0, is.1.1.0, is.1.1.1.0))
+
+pair : (t : Way) (w : ℕ) → t.wide ≡ w → ◌≡◌ {A = Way × ℕ} (t, t.wide) (of_width t w t.big, w)
+unfolding of_width
+pair t w e = ap (λ w. let x : Way × ℕ = (record t { wide = w; big = t.big }, w) in x) e
+
+small-two : (t : Way) (b : Bool) (l : List ℕ) → Bytes l → read (of_width t 2 b) l 2 < range 2
+unfolding read of_width
+small-two t b [] is = omega
+small-two t true (x ∷ []) is = omega is.0
+small-two t false (x ∷ []) is = omega is.0
+small-two t true (x ∷ y ∷ l) is = omega (is.0, is.1.0)
+small-two t false (x ∷ y ∷ l) is = omega (is.0, is.1.0)
+
+small-four : (t : Way) (b : Bool) (l : List ℕ) → read (of_width t 4 b) l 4 < range 4
+unfolding read of_width
+small-four t b l = mod-lt (read (of_width t 4 b) l 3 * 256 + get l (cond b 3 0)) omega
+
+pub read-back : (t : Way) (v : ℕ) (l : List ℕ) → Fit t → v < range t.wide → read t (laid t v t.wide ++ l) t.wide ≡ v
+read-back t v l fit lt = elim fit.2
+    [ inl e ↦ subst (λ (x : Way × ℕ). read x.0 (laid x.0 v x.1 ++ l) x.1 ≡ v) (sym (pair t 2 e)) (read-two t t.big v l (subst (λ w. v < range w) e lt))
+    | inr e ↦ subst (λ (x : Way × ℕ). read x.0 (laid x.0 v x.1 ++ l) x.1 ≡ v) (sym (pair t 4 e)) (read-four t t.big v l (subst (λ w. v < range w) e lt)) ]
+
+pub laid-back : (t : Way) (l : List ℕ) → Fit t → Bytes l → t.wide ≤ length l → laid t (read t l t.wide) t.wide ≡ take t.wide l
+laid-back t l fit is le = elim fit.2
+    [ inl e ↦ subst (λ (x : Way × ℕ). laid x.0 (read x.0 l x.1) x.1 ≡ take x.1 l) (sym (pair t 2 e)) (laid-two t t.big l is (subst (λ w. w ≤ length l) e le))
+    | inr e ↦ subst (λ (x : Way × ℕ). laid x.0 (read x.0 l x.1) x.1 ≡ take x.1 l) (sym (pair t 4 e)) (laid-four t t.big l is (subst (λ w. w ≤ length l) e le)) ]
+
+pub read-small : (t : Way) (l : List ℕ) → Fit t → Bytes l → t.wide ≤ length l → read t l t.wide < range t.wide
+read-small t l fit is le = elim fit.2
+    [ inl e ↦ subst (λ (x : Way × ℕ). read x.0 l x.1 < range x.1) (sym (pair t 2 e)) (small-two t t.big l is)
+    | inr e ↦ subst (λ (x : Way × ℕ). read x.0 l x.1 < range x.1) (sym (pair t 4 e)) (small-four t t.big l) ]
+
+-- ---- all of them
+
+pub moved-length : (n : ℕ) (t : Way) (forth : Bool) (p : ℕ) (l : List ℕ) → length (moved n t forth p l) ≡ length l
+unfolding moved
+moved-length zero t forth p l = refl
+moved-length (suc n) t forth p [] = refl
+moved-length (suc n) t forth p (c ∷ l) = ap (λ n. suc n) (go (leb t.wide (length l)) (follows t c (p + 1)) refl (moved-length n t forth (p + 1 + t.wide) (drop t.wide l)) (moved-length n t forth (p + 1) l))
+  where
+    v : ℕ
+    v = changed t (read t l t.wide) (p + 1) forth
+    a : List ℕ
+    a = moved n t forth (p + 1 + t.wide) (drop t.wide l)
+    go : (x y : Bool) → leb t.wide (length l) ≡ x → length a ≡ length (drop t.wide l) → length (moved n t forth (p + 1) l) ≡ length l →
+        length (cond (x && y) (laid t v t.wide ++ a) (moved n t forth (p + 1) l)) ≡ length l
+    go true true e after' next =
+      length-append (laid t v t.wide) a ∙ omega (laid-length t v t.wide, after', length-drop t.wide l, (leb-eq-true_iff t.wide (length l)).0 e)
+    go true false e after' next = next
+    go false y e after' next = next
+
+pub moved-back : (n : ℕ) (t : Way) (p : ℕ) (l : List ℕ) → Fit t → Bytes l → moved n t false p (moved n t true p l) ≡ l
+unfolding moved
+moved-back zero t p l fit is = refl
+moved-back (suc n) t p [] fit is = refl
+moved-back (suc n) t p (c ∷ l) fit is = ap (λ l. c ∷ l) (go (leb t.wide (length l)) (follows t c (p + 1)) refl refl (moved-back n t (p + 1 + t.wide) (drop t.wide l) fit (bytes-drop t.wide l is.1)) (moved-back n t (p + 1) l fit is.1))
+  where
+    w : ℕ
+    w = t.wide
+    F : Bool
+    F = follows t c (p + 1)
+    v : ℕ
+    v = read t l w
+    u : ℕ
+    u = changed t v (p + 1) true
+    a : List ℕ
+    a = moved n t true (p + 1 + w) (drop w l)
+    b : List ℕ
+    b = moved n t true (p + 1) l
+    back : List ℕ → List ℕ
+    back x = cond (leb w (length x) && F) (laid t (changed t (read t x w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w x)) (moved n t false (p + 1) x)
+    go : (x y : Bool) → leb w (length l) ≡ x → F ≡ y → moved n t false (p + 1 + w) a ≡ drop w l → moved n t false (p + 1) b ≡ l → back (cond (x && y) (laid t u w ++ a) b) ≡ l
+    go true true e f after' next =
+      let le = (leb-eq-true_iff w (length l)).0 e in
+      let first = laid t u w in
+      let lt = changed-small t v (p + 1) fit (read-small t l fit is.1 le) true in
+      let long : leb w (length (first ++ a)) ≡ true = (leb-eq-true_iff w (length (first ++ a))).1 (omega (length-append first a, laid-length t u w)) in
+      let number : changed t (read t (first ++ a) w) (p + 1) false ≡ v = ap (λ x. changed t x (p + 1) false) (read-back t u a fit lt) ∙ changed-back t v (p + 1) fit in
+      let rest : drop w (first ++ a) ≡ a = ap (λ n. drop n (first ++ a)) (sym (laid-length t u w)) ∙ drop_left first a in
+      ap (λ x. cond (x && F) (laid t (changed t (read t (first ++ a) w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w (first ++ a))) (moved n t false (p + 1) (first ++ a))) long
+        ∙ ap (λ x. cond x (laid t (changed t (read t (first ++ a) w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w (first ++ a))) (moved n t false (p + 1) (first ++ a))) f
+        ∙ ap (λ x. laid t x w ++ moved n t false (p + 1 + w) (drop w (first ++ a))) number ∙ ap (λ x. laid t v w ++ moved n t false (p + 1 + w) x) rest
+        ∙ ap (λ x. x ++ moved n t false (p + 1 + w) a) (laid-back t l fit is.1 le) ∙ ap (λ x. take w l ++ x) after'
+        ∙ take-append-drop w l
+    go true false e f after' next =
+      ap (λ x. cond (leb w (length b) && x) (laid t (changed t (read t b w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w b)) (moved n t false (p + 1) b)) f
+        ∙ none (leb w (length b)) ∙ next
+      where
+        none : (x : Bool) → cond (x && false) (laid t (changed t (read t b w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w b)) (moved n t false (p + 1) b) ≡ moved n t false (p + 1) b
+        none true = refl
+        none false = refl
+    go false y e f after' next =
+      ap (λ m. cond (leb w m && F) (laid t (changed t (read t b w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w b)) (moved n t false (p + 1) b)) (moved-length n t true (p + 1) l)
+        ∙ ap (λ x. cond (x && F) (laid t (changed t (read t b w) (p + 1) false) w ++ moved n t false (p + 1 + w) (drop w b)) (moved n t false (p + 1) b)) e ∙ next
+
+pub whole-length : (t : Way) (forth : Bool) (d : List ℕ) → length (whole t forth d) ≡ length d
+unfolding whole
+whole-length t forth d = moved-length (length d) t forth 0 d
+
+pub there-and-back : (t : Way) (d : List ℕ) → Fit t → Bytes d → whole t false (whole t true d) ≡ d
+unfolding whole
+there-and-back t d fit is = ap (λ n. moved n t false 0 (moved (length d) t true 0 d)) (moved-length (length d) t true 0 d) ∙ moved-back (length d) t 0 d fit is
+
+-- ---- how it was done
+
+abbrev pub Fits : Way → Type 0
+Fits t = Fit t × (t.phase ≤ 1048576) × (length t.after ≡ 32)
+
+pub put_way : Way → List ℕ → List ℕ
+put_way t rest = put t.wide ++ (put (cond t.big 1 0) ++ (put t.scale ++ (put t.phase ++ (put t.bits ++ (t.after ++ rest)))))
+
+pub way-back : (t : Way) (rest : List ℕ) → Fits t → way (put_way t rest) ≡ Some (t, rest)
+unfolding way put_way
+way-back t rest fits =
+    let fit = fits.0 in
+    let wide : (2 ≤ t.wide) × (t.wide ≤ 4) = elim fit.2 [ inl e ↦ (omega e, omega e) | inr e ↦ (omega e, omega e) ] in
+    let b = cond t.big 1 0 in
+    let big : b ≤ 1 = one t.big in
+    let l5 = t.after ++ rest in
+    let l4 = put t.bits ++ l5 in
+    let l3 = put t.phase ++ l4 in
+    let l2 = put t.scale ++ l3 in
+    let l1 = put b ++ l2 in
+    let end : List ℕ × List ℕ → Option (Way × List ℕ) = λ a. Some (record { wide = t.wide; big = eqb b 1; scale = t.scale; phase = t.phase; bits = t.bits; after = a.0 }, a.1) in
+    through (within 2 4 (put t.wide ++ l1)) with_wide (t.wide, l1) (within-put 2 4 t.wide l1 wide.0 wide.1 (omega wide.1))
+      ∙ through (within 0 1 l1) (with_big t.wide) (b, l2) (within-put 0 1 b l2 omega big (omega big))
+      ∙ through (within 1 1048576 l2) (with_scale t.wide b) (t.scale, l3) (within-put 1 1048576 t.scale l3 fit.4 fit.3 (omega fit.3))
+      ∙ through (within 0 1048576 l3) (with_phase t.wide b t.scale) (t.phase, l4) (within-put 0 1048576 t.phase l4 omega fits.1 (omega fits.1))
+      ∙ through (within 1 (8 * t.wide) l4) (with_all t.wide b t.scale t.phase) (t.bits, l5) (within-put 1 (8 * t.wide) t.bits l5 fit.0 fit.1 (omega (fit.1, wide.1)))
+      ∙ ap (λ c. when (not c) (follow (taken 32 l5) end)) (elim fit.2 [ inl e ↦ ap (λ w. eqb w 3) e | inr e ↦ ap (λ w. eqb w 3) e ])
+      ∙ through (taken 32 l5) end (t.after, rest) (taken-back t.after rest 32 (sym fits.2))
+      ∙ ap (λ b. let t' : Way = record { wide = t.wide; big = b; scale = t.scale; phase = t.phase; bits = t.bits; after = t.after } in Some (t', rest)) (same t.big)
+  where
+    one : (b : Bool) → cond b 1 0 ≤ 1
+    one true = omega
+    one false = omega
+    same : (b : Bool) → eqb (cond b 1 0) 1 ≡ b
+    same true = refl
+    same false = refl
+
+-- What comes behind may be put there later.
+pub put_way-append : (t : Way) (a b : List ℕ) → put_way t a ++ b ≡ put_way t (a ++ b)
+unfolding put_way
+put_way-append t a b =
+    let l5 = t.after ++ a in
+    let l4 = put t.bits ++ l5 in
+    let l3 = put t.phase ++ l4 in
+    let l2 = put t.scale ++ l3 in
+    append_assoc (put t.wide) (put (cond t.big 1 0) ++ l2) b
+      ∙ ap (λ l. put t.wide ++ l) (append_assoc (put (cond t.big 1 0)) l2 b
+        ∙ ap (λ l. put (cond t.big 1 0) ++ l) (append_assoc (put t.scale) l3 b
+          ∙ ap (λ l. put t.scale ++ l) (append_assoc (put t.phase) l4 b
+            ∙ ap (λ l. put t.phase ++ l) (append_assoc (put t.bits) l5 b ∙ ap (λ l. put t.bits ++ l) (append_assoc t.after a b)))))

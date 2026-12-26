@@ -4,15 +4,32 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 pub from Rattle.blocks.specs.Format use after, value
 from Rattle.blocks.specs.Format use check_sum, follow, four, number, when
 use Rattle.bitmaps.specs as bitmaps
+use Rattle.decimals.specs as decimals
+use Rattle.differences.specs as differences
+use Rattle.either.specs as either
 from Rattle.few.specs use decoded
 use Rattle.gaps.specs as gaps
 use Rattle.grid.specs as grid
 use Rattle.grid.types as grid_types
+use Rattle.jumps.specs as jumps
+use Rattle.jumps.types as jumps_types
+use Rattle.lines.specs as lines
+use Rattle.lines.types as lines_types
+use Rattle.links.specs as links
+use Rattle.links.types as links_types
+use Rattle.places.specs as places
+use Rattle.places.types as places_types
 use Rattle.ranks.specs as ranks
+use Rattle.repeats.specs as repeats
+use Rattle.columns.specs as columns
+use Rattle.sorted.specs as sorted_as
+use Rattle.sounds.specs as sounds
+use Rattle.sounds.types as sounds_types
 use Rattle.tables.specs as tables
 from Rattle.tables.types use Shape
 use Rattle.units.specs as units
-from Rattle.inside.types use Bad, Bits, Cut, Few, Kind, NotOurs, Pictured, Ranked, Refused, Stored, Sum, Tabled, Turned, United
+use Rattle.words.specs as words
+from Rattle.inside.types use Bad, Bits, Cut, Differing, Few, Jumped, Kind, Lined, Linked, NotOurs, Pictured, Placed, Ranked, Recorded, Refused, Repeated, Shortened, Sorted, Stored, Sum, Tabled, Turned, United, Worded
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, take
@@ -41,6 +58,22 @@ stream l = stored (value l) (after l)
 -- And what `decode` makes of them.
 abbrev pub coded : (List ℕ → Option (List ℕ)) → List ℕ → Option Done
 coded decode l = follow (stream l) (λ s. follow (decode s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))
+
+-- ---- path 1, long repeats, and path 4, data that was sorted or foretold by its last bytes
+
+abbrev pub restored : (ℕ → List ℕ → Option (List ℕ × List ℕ)) → ℕ → List ℕ → Option Done
+restored restore n l = follow (restore n l) (λ d. Some (record { bytes = d.0; rest = d.1 }))
+
+abbrev pub repeated : ℕ → List ℕ → Option Done
+repeated = restored repeats.restore
+
+abbrev pub sorted : ℕ → List ℕ → Option Done
+sorted = restored either.restore
+
+-- ---- path 6: bytes in records
+
+abbrev pub recorded : ℕ → List ℕ → Option Done
+recorded = restored columns.restore
 
 -- ---- path 12: at most four byte values
 
@@ -151,7 +184,7 @@ ranked one room n l =
 -- How long a record is, how many bytes stand before the first, how many columns are floats, and how many bytes say all that.
 abbrev pub can : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 can len head count m n =
-    leb 4 len && (leb len 512 && (ltb head len && (leb head n && (leb 1 count && (leb count 32 && leb m (2 * n + 1024))))))
+    leb 4 len && (leb len 512 && (ltb head len && (leb head n && (leb 1 count && (leb count 32 && leb m n)))))
 
 abbrev pub united_by : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done
 united_by one room n len head count m l =
@@ -177,8 +210,27 @@ tabled_by one room n s l =
       follow (one (n - s.rows * (s.w * s.count)) o.1) (λ d.
         follow (tables.table s o.0 room d.rest) (λ x. Some (record { bytes = around s.head x.0 d.bytes; rest = x.1 }))))
 
-abbrev pub tabled : (ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
-tabled one room n l = let h = numbers 6 l in follow (tables.shape h.bytes n) (λ s. tabled_by one room n s h.rest)
+abbrev pub table : (ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+table one room n l = let h = numbers 6 l in follow (tables.shape h.bytes n) (λ s. tabled_by one room n s h.rest)
+
+-- Sound that a lossy codec made of blocks: what tells its runs of blocks, then the bytes around all samples, and then the samples that no run covers,
+-- which are a table themselves.
+abbrev pub with_more : ℕ → sounds_types.Front → List ℕ → Done → Option Done
+with_more n f d m = Some (record { bytes = around f.head (sounds.together f.runs f.sounds m.bytes) d; rest = m.rest })
+
+abbrev pub with_edge : (ℕ → List ℕ → Option Done) → ℕ → sounds_types.Front → Done → Option Done
+with_edge others n f d = follow (others (2 * sounds.left f) d.rest) (with_more n f d.bytes)
+
+abbrev pub with_front : (ℕ → List ℕ → Option Done) → (ℕ → List ℕ → Option Done) → ℕ → sounds_types.Front × List ℕ → Option Done
+with_front one others n f = follow (one (n - 2 * f.0.count) f.1) (with_edge others n f.0)
+
+abbrev pub sounded : (ℕ → List ℕ → Option Done) → (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+sounded one others n l = follow (sounds.front n l) (with_front one others n)
+
+-- Such sound has 0 where the width of a number stands. So many of these may be within each other.
+unfoldable pub tabled : ℕ → (ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+tabled zero one room n l = cond (eqb (value l) 0) None (table one room n l)
+tabled (suc k) one room n l = cond (eqb (value l) 0) (sounded one (tabled k one room) n (after l)) (table one room n l)
 
 -- ---- path 3: pictures
 
@@ -189,33 +241,123 @@ pictured_by one n s l =
 abbrev pub pictured : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
 pictured one n l = let h = numbers 5 l in follow (grid.shape h.bytes n) (λ s. pictured_by one n s h.rest)
 
+-- ---- paths 8, 19 and 20: data with places in it
+
+-- First stands what was done to the data, then the data as another path packed it, and `undo` takes back what was done.
+abbrev pub with_data : {A : Type 0} → (A → List ℕ → Option (List ℕ)) → A → Done → Option Done
+with_data undo h d = follow (undo h d.bytes) (λ x. Some (record { bytes = x; rest = d.rest }))
+
+abbrev pub with_head : {A : Type 0} → (ℕ → List ℕ → Option Done) → (A → List ℕ → Option (List ℕ)) → ℕ → A × List ℕ → Option Done
+with_head one undo n h = follow (one n h.1) (with_data undo h.0)
+
+abbrev pub changed : {A : Type 0} → (List ℕ → Option (A × List ℕ)) → (A → List ℕ → Option (List ℕ)) → (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+changed head undo one n l = follow (head l) (with_head one undo n)
+
+abbrev pub to_distances : places_types.Way → List ℕ → Option (List ℕ)
+to_distances t d = Some (places.whole t false d)
+
+abbrev pub to_jumps : List jumps_types.Jump → List ℕ → Option (List ℕ)
+to_jumps all d = Some (jumps.back all d)
+
+abbrev pub placed : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+placed = changed places.way to_distances
+
+abbrev pub jumped : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+jumped = changed jumps.jumps to_jumps
+
+abbrev pub linked : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+linked one n l = changed (links.chains n) links.back one n l
+
+-- ---- paths 9, 11 and 21: text that is stored in another way
+
+-- As above, but the changed data has a length of its own, which stands with what was done, and takes room.
+abbrev pub with_size : {A : Type 0} → (ℕ → ℕ → List ℕ → Option Done) → (A → ℕ) → (A → List ℕ → Option (List ℕ)) → ℕ → A × List ℕ → Option Done
+with_size one size undo room h = when (leb (size h.0) room) (follow (one (room - size h.0) (size h.0) h.1) (with_data undo h.0))
+
+abbrev pub resized : {A : Type 0} → (List ℕ → Option (A × List ℕ)) → (A → ℕ) → (A → List ℕ → Option (List ℕ)) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+resized head size undo one room l = follow (head l) (with_size one size undo room)
+
+abbrev pub differing : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+differing one room n l = resized (differences.way n) (λ t. t.size) (λ t. differences.restore t n) one room l
+
+abbrev pub worded : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+worded one room n l = resized (words.way n) (λ t. t.size) (λ t. words.restore t n) one room l
+
+abbrev pub shortened : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+shortened one room n l = resized (decimals.way n) (λ t. t.size) (λ t. decimals.restore t n) one room l
+
+-- ---- path 5: lines of text with their numbers in a table
+
+abbrev pub Pair' : Type 0
+Pair' = List ℕ × List ℕ
+
+abbrev pub with_table : lines_types.Way → List ℕ → ℕ → Done → Option Done
+with_table t d n table = follow (lines.restore t table.bytes n d) (λ x. Some (record { bytes = x; rest = table.rest }))
+
+abbrev pub the_table : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+the_table one room size l = cond (eqb size 0) (Some (record { bytes = []; rest = l })) (tabled 16 (one room) room size l)
+
+abbrev pub with_text : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → lines_types.Way → Pair' → Option Done
+with_text one room n t d = follow (lines.table t d.0 n) (λ size. follow (the_table one room size d.1) (with_table t d.0 n))
+
+abbrev pub with_lines : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → lines_types.Way × List ℕ → Option Done
+with_lines one room n t = follow (sorted_as.raw t.0.size t.1) (with_text one room n t.0)
+
+abbrev pub lined : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+lined one room n l = follow (lines.way n l) (with_lines one room n)
+
 -- ---- all paths
 
--- Which path a number names, if it may stand here: `inner` says whether this is within a piece, and `depth` which paths are allowed.
-unfoldable pub kind : ℕ → Bool → ℕ → Kind
-kind path inner depth =
+-- The path of a number, if `depth` is below 5.
+abbrev pub any_kind : ℕ → Bool → ℕ → Kind
+any_kind path inner depth =
     cond (eqb path 0) Stored
-      (cond (eqb path 26 && (eqb depth 0 && not inner)) Cut
-        (cond (eqb path 16 && ltb depth 2) Turned
-          (cond (eqb path 12) Few
-            (cond (eqb path 14) Bits
-              (cond (eqb path 18 && ltb depth 2) Ranked
-                (cond (eqb path 15 && ltb depth 2) United
-                  (cond (eqb path 2) Tabled
-                    (cond (eqb path 3) Pictured
-                      Refused))))))))
+      (cond (eqb path 1) Repeated
+        (cond (eqb path 4) Sorted
+          (cond (eqb path 26 && (eqb depth 0 && not inner)) Cut
+            (cond (eqb path 16 && ltb depth 2) Turned
+              (cond (eqb path 12) Few
+                (cond (eqb path 14) Bits
+                  (cond (eqb path 18 && ltb depth 2) Ranked
+                    (cond (eqb path 15 && ltb depth 2) United
+                      (cond (eqb path 2) Tabled
+                        (cond (eqb path 3) Pictured
+                          (cond (eqb path 8 && ltb depth 4) Placed
+                            (cond (eqb path 19 && ltb depth 4) Jumped
+                              (cond (eqb path 20 && ltb depth 4) Linked
+                                (cond (eqb path 9 && ltb depth 4) Differing
+                                  (cond (eqb path 11 && ltb depth 3) Worded
+                                    (cond (eqb path 21 && eqb depth 0) Shortened
+                                      (cond (eqb path 5) Lined
+                                        (cond (eqb path 6) Recorded
+                                          Refused))))))))))))))))))
+
+-- Which path a number names, if it may stand here: `inner` says whether this is within a piece, and `depth` which paths are allowed. 5 is around the
+-- rows of tables and pictures, where bytes are only stored or sorted.
+unfoldable pub kind : ℕ → Bool → ℕ → Kind
+kind path inner depth = cond (leb 5 depth && not (eqb path 0 || eqb path 4)) Refused (any_kind path inner depth)
 
 -- What a path gives. `ones` unpacks what another path packed within it, and `room` is how many bytes may be held for that.
 abbrev pub by : (Bool → ℕ → ℕ → ℕ → List ℕ → Option Done) → Kind → Bool → ℕ → ℕ → ℕ → List ℕ → Option Done
 by ones Stored inner depth room n l = stored n l
+by ones Repeated inner depth room n l = repeated n l
+by ones Sorted inner depth room n l = sorted n l
 by ones Cut inner depth room n l = cut (ones true 0 room) n l
 by ones Turned inner depth room n l = turn (ones inner (depth + 1)) room n l
 by ones Few inner depth room n l = letters n l
 by ones Bits inner depth room n l = rows n l
 by ones Ranked inner depth room n l = ranked (ones inner 2) room n l
 by ones United inner depth room n l = united (ones inner 2) room n l
-by ones Tabled inner depth room n l = tabled (ones inner 4 room) room n l
-by ones Pictured inner depth room n l = pictured (ones inner 4 room) n l
+by ones Tabled inner depth room n l = tabled 16 (ones inner 5 room) room n l
+by ones Pictured inner depth room n l = pictured (ones inner 5 room) n l
+by ones Placed inner depth room n l = placed (ones inner 4 room) n l
+by ones Jumped inner depth room n l = jumped (ones inner 4 room) n l
+by ones Linked inner depth room n l = linked (ones inner 3 room) n l
+by ones Differing inner depth room n l = differing (ones inner 4) room n l
+by ones Worded inner depth room n l = worded (ones inner 3) room n l
+by ones Shortened inner depth room n l = shortened (ones inner 0) room n l
+by ones Lined inner depth room n l = lined (ones inner 5) room n l
+by ones Recorded inner depth room n l = recorded n l
 by ones Refused inner depth room n l = None
 
 -- n bytes that were packed as l says. `left` is how many paths may still be opened.

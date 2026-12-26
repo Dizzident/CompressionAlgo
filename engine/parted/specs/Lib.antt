@@ -1,0 +1,140 @@
+-- What data that is coded by its last bytes says, damaged data too: `restore n list l` is the data of n bytes that l begins with, and what
+-- comes after it. `ln_decode` of prototype/fast/lastcm.h.
+
+pub mod Gathering
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.last.specs as last
+from Rattle.choices.specs use Tree, decoded
+from Rattle.last.types use Last
+pub from Rattle.lists.specs use get
+from Rattle.matches.specs use widened
+from Rattle.parted.types use Cuts
+pub from Rattle.reading.specs use after, follow, some, taken, told, value, when, Long, Within
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- A number within these bounds.
+unfoldable pub within : ℕ → ℕ → List ℕ → Option (ℕ × List ℕ)
+within low high l = when (leb low (value l) && leb (value l) high) (Some (value l, after l))
+
+-- ---- how the data is cut
+
+abbrev pub whole : ℕ → Cuts
+whole n = record { parts = 1; first = n; places = 1 }
+
+abbrev pub with_places : ℕ → ℕ → ℕ → ℕ × List ℕ → Option (Cuts × List ℕ)
+with_places n parts first places =
+    cond (ltb (n / 4096 - first) (parts - 1)) None
+      (when (eqb (first % places.0) 0) (Some (record { parts = parts; first = first * 4096; places = places.0 }, places.1)))
+
+abbrev pub with_first : ℕ → ℕ → ℕ × List ℕ → Option (Cuts × List ℕ)
+with_first n parts first = follow (within 1 first.0 first.1) (with_places n parts first.0)
+
+abbrev pub with_parts : ℕ → ℕ × List ℕ → Option (Cuts × List ℕ)
+with_parts n parts = cond (eqb parts.0 1) (Some (whole n, parts.1)) (follow (within 1 512 parts.1) (with_first n parts.0))
+
+unfoldable pub cuts : ℕ → List ℕ → Option (Cuts × List ℕ)
+cuts n l = cond (ltb n 2097152) (Some (whole n, l)) (follow (within 1 65 l) (with_parts n))
+
+-- Where part k ends.
+unfoldable pub end : ℕ → Cuts → ℕ → ℕ
+end n c k = cond (leb c.parts k) n (c.first + (n - c.first) / 4096 * (k - 1) / (c.parts - 1) * 4096)
+
+-- ---- the parts after the first one
+
+-- What was learned of the first part, for data of n bytes.
+unfoldable pub ready : Last → ℕ → Last
+ready m n = let h = m.matches in record m { matches = record { held = h.held; places = h.places; far = widened (last.reach n) h.far; trust = h.trust } }
+
+abbrev pub with_more : ℕ → List ℕ → List ℕ → Last × List ℕ → Option (List ℕ × List ℕ)
+with_more first out l r = Some (out ++ drop first r.1, l)
+
+abbrev pub with_stream : Last → ℕ → ℕ → List ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_stream m first len out d = follow (decoded (last.bytes (first + len) (ready m (first + len)) (take first out)) d.0) (with_more first out d.1)
+
+unfoldable pub further : ℕ → Last → ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+further size m first len out l = follow (taken size l) (with_stream m first len out)
+
+abbrev pub next_part : ℕ → ℕ → Cuts → List ℕ → Last → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+next_part k n c sizes m out l = further (get sizes k) m c.first (end n c (k + 1) - end n c k) out l
+
+-- The last j parts.
+unfoldable pub rest : ℕ → ℕ → Cuts → List ℕ → Last → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+rest zero n c sizes m out l = Some (out, l)
+rest (suc j) n c sizes m out l = follow (next_part (c.parts - suc j) n c sizes m out l) (λ r. rest j n c sizes m r.0 r.1)
+
+-- ---- where the first part was gathered from
+
+abbrev pub slice : ℕ → ℕ → List ℕ → List ℕ
+slice a b l = drop a (take b l)
+
+-- How much of the rest stands before place k.
+abbrev pub cut : ℕ → Cuts → ℕ → ℕ
+cut n c k = (n - c.first) / 4096 * k / c.places * 4096
+
+unfoldable pub woven : ℕ → ℕ → Cuts → List ℕ → List ℕ
+woven zero n c from = []
+woven (suc k) n c from =
+    let each = c.first / c.places in
+    (woven k n c from ++ slice (c.first + cut n c (k - 1)) (c.first + cut n c k) from) ++ slice (k * each) (k * each + each) from
+
+unfoldable pub spread : ℕ → Cuts → List ℕ → List ℕ
+spread n c from = woven c.places n c from ++ slice (c.first + cut n c (c.places - 1)) n from
+
+-- ---- all
+
+abbrev pub laid : ℕ → Cuts → List ℕ → List ℕ
+laid n c all = cond (ltb 1 c.places) (spread n c all) all
+
+abbrev pub with_all : ℕ → Cuts → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_all n c a = Some (laid n c a.0, a.1)
+
+abbrev pub with_head : ℕ → Cuts → List ℕ → List ℕ → Last × List ℕ → Option (List ℕ × List ℕ)
+with_head n c sizes l r = follow (rest (c.parts - 1) n c sizes r.0 r.1 l) (with_all n c)
+
+abbrev pub with_input : ℕ → ℕ → Cuts → List ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_input n list c sizes d = follow (decoded (last.bytes c.first (last.fresh n c.first list) []) d.0) (with_head n c sizes d.1)
+
+abbrev pub with_sizes : ℕ → ℕ → Cuts → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_sizes n list c sizes = follow (taken (get sizes.0 0) sizes.1) (with_input n list c sizes.0)
+
+abbrev pub with_cuts : ℕ → ℕ → Cuts × List ℕ → Option (List ℕ × List ℕ)
+with_cuts n list c = with_sizes n list c.0 (some c.0.parts [] c.1)
+
+unfoldable pub restore : ℕ → ℕ → List ℕ → Option (List ℕ × List ℕ)
+restore n list l = when (ltb n 2147483648) (follow (cuts n l) (with_cuts n list))
+
+-- ---- for the contracts
+
+abbrev pub Learned : Last → Type 0
+Learned = last.Sound
+
+abbrev pub Between : ℕ → ℕ → Option (ℕ × ℕ) → Type 0
+Between low high None = ⊤
+Between low high (Some got) = (low ≤ got.0) × (got.0 ≤ high)
+
+abbrev pub Fit : ℕ → Cuts → Type 0
+Fit n c =
+    (1 ≤ c.parts) × (c.parts ≤ 65) × (c.first ≤ n) × (1 ≤ c.places) × (c.places ≤ 2147483648) × (c.first / c.places * c.places ≡ c.first)
+      × (c.parts ≡ 1 → c.first ≡ n)
+
+abbrev pub Sound : ℕ → Option (Cuts × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = Fit n got.0
+
+abbrev pub last_bytes : ℕ → Last → List ℕ → Tree (Last × List ℕ)
+last_bytes = last.bytes
+
+abbrev pub fresh : ℕ → ℕ → ℕ → Last
+fresh = last.fresh
+
+abbrev pub given : Bool → Last → List ℕ → Option (Last × List ℕ)
+given = last.given

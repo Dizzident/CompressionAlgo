@@ -1,0 +1,90 @@
+-- Lists where what isn't there counts as 0, and floats by their bits.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
+from Rattle.core.specs.Numbers.Int use unsigned, wrapped
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.lists.types use curves-RECIP, curves-SQUASH, curves-STRETCH
+from RattleGenerated.Prelude use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Arithmetic use add, div, mul, mul_add, sub
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, canonicalize
+from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ, positive_part
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub float : ℕ → Float
+float bits = canonicalize (to_f32 bits)
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get l i = get_or l i 0
+
+abbrev pub geti : List ℤ → ℕ → ℤ
+geti l i = get_or l i (pos 0)
+
+abbrev pub getf : List Float → ℕ → Float
+getf l i = get_or l i (float 0)
+
+abbrev pub whole : ℤ → Float
+whole v = of_int binary32 v
+
+abbrev pub plus : Float → Float → Float
+plus = add binary32
+
+abbrev pub minus : Float → Float → Float
+minus = sub binary32
+
+abbrev pub by : Float → Float → Float
+by = mul binary32
+
+abbrev pub per : Float → Float → Float
+per = div binary32
+
+-- x * f + t, rounded once.
+abbrev pub onto : Float → Float → Float → Float
+onto x f t = mul_add binary32 x f t
+
+abbrev pub w32 : ℤ → ℤ
+w32 = wrapped 32
+
+-- The lowest 16 bits, with a sign.
+unfoldable pub wrap : ℤ → ℤ
+wrap v = let u = unsigned 32 v % 65536 in cond (ltb u 32768) (pos u) (pos u -ℤ pos 65536)
+
+unfoldable pub short : ℤ → ℤ
+short v = cond (ltb_ℤ v (neg_ℤ (pos 32768))) (neg_ℤ (pos 32768)) (cond (ltb_ℤ (pos 32767) v) (pos 32767) v)
+
+unfoldable pub times : ℤ → ℤ → ℤ
+times a b = wrap (floor_div ((a *ℤ b) +ℤ pos 16384) 32768)
+
+unfoldable pub near : Float → ℤ
+near x = wrap (float_as_signed 32 (minus (plus x (float 1262485504)) (float 1262485504)))
+
+unfoldable pub level : Float → ℕ
+level x =
+    let v = float_as_signed 32 x in cond (ltb_ℤ (pos 2047) v) 4095 (cond (ltb_ℤ v (neg_ℤ (pos 2047))) 1 (positive_part (v +ℤ pos 2048)))
+
+unfoldable pub squashed : Float → ℕ
+squashed x = let p = geti curves-SQUASH (level x) in cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p))
+
+unfoldable pub stretched : ℕ → Float
+stretched p = whole (geti curves-STRETCH p)
+
+unfoldable pub eased : ℕ → Bool → ℕ
+eased s bit =
+    let p = s / 1024 in
+    let r = positive_part (geti curves-RECIP (cond (ltb (s % 1024) 255) (s % 1024) 255)) in
+    min (cond bit (p + (4194303 - p) * r / 65536) (p - (p * r + 65535) / 65536)) 4194303 * 1024 + cond (ltb (s % 1024) 255) (s % 1024 + 1) (s % 1024)
+
+-- How many times as likely a 1 is as a 0: a float's bits are nearly its logarithm.
+unfoldable pub odds : ℕ → ℕ → ℤ
+odds one other = wrap (floor_div (pos (of_f32 (whole (pos one))) -ℤ pos (of_f32 (whole (pos other)))) 8192)
+
+-- f 0, f 1, .. f (n - 1).
+unfoldable pub listed : {A : Type 0} → (ℕ → A) → ℕ → List A
+listed f zero = []
+listed f (suc n) = listed f n ++ [ f n ]

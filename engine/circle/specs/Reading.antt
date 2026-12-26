@@ -1,0 +1,253 @@
+-- The other way of `columns` and `fields`: data read column by column, or field by field, comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.circle.specs use columns, every, fields, follow, merged, records
+from Rattle.circle.specs.Steps use merged-next
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_elem?, get_or, get_or-set-ne, get_or-set_same, length, length-append, length-set, set, take
+from native.Nat use div-mul-le_self
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- columns
+
+-- The first bytes of all records, then the second ones and so on, then what is left: that is `records` too, with rows and columns changed over.
+unfoldable pub by_column : List ℕ → ℕ → List ℕ
+by_column s width = records s (length s / width) width 0 width ++ drop (length s / width * width) s
+
+pub every-long : (s : List ℕ) (step at k : ℕ) → length (every s step at k) ≡ k
+every-long s step at zero = refl
+every-long s step at (suc k) = omega (every-long s step (at + step) k)
+
+pub records-long : (s : List ℕ) (width rows r k : ℕ) → length (records s width rows r k) ≡ k * width
+records-long s width rows r zero = omega
+records-long s width rows r (suc k) =
+    length-append (every s rows r width) (records s width rows (suc r) k) ∙ omega (every-long s rows r width, records-long s width rows (suc r) k)
+
+pub every-at : (s l : List ℕ) (step at k j : ℕ) → j < k → get_or (every s step at k ++ l) j 0 ≡ get_or s (at + j * step) 0
+every-at s l step at zero j low = absurd (omega low)
+every-at s l step at (suc k) zero low = ap (λ i. get_or s i 0) omega
+every-at s l step at (suc k) (suc j) low = every-at s l step (at + step) k j (omega low) ∙ ap (λ i. get_or s i 0) omega
+
+pub beyond : (a b : List ℕ) (i j : ℕ) → j ≡ length a + i → get_or (a ++ b) j 0 ≡ get_or b i 0
+beyond [] b i j e = ap (λ j. get_or b j 0) (omega e)
+beyond (x ∷ a) b i zero e = absurd (omega e)
+beyond (x ∷ a) b i (suc j) e = beyond a b i j (omega e)
+
+pub record-at :
+    (s l : List ℕ) (width rows r k i j : ℕ) → i < k → j < width → get_or (records s width rows r k ++ l) (i * width + j) 0 ≡ get_or s (r + i + j * rows) 0
+record-at s l width rows r zero i j low small = absurd (omega low)
+record-at s l width rows r (suc k) zero j low small =
+    ap (λ m. get_or m (0 * width + j) 0) (append_assoc (every s rows r width) (records s width rows (suc r) k) l)
+      ∙ ap (λ i. get_or (every s rows r width ++ (records s width rows (suc r) k ++ l)) i 0) omega ∙ every-at s (records s width rows (suc r) k ++ l) rows r width j small
+      ∙ ap (λ i. get_or s i 0) omega
+record-at s l width rows r (suc k) (suc i) j low small =
+    ap (λ m. get_or m (suc i * width + j) 0) (append_assoc (every s rows r width) (records s width rows (suc r) k) l)
+      ∙ beyond (every s rows r width) (records s width rows (suc r) k ++ l) (i * width + j) (suc i * width + j) (omega (every-long s rows r width))
+      ∙ record-at s l width rows (suc r) k i j (omega low) small ∙ ap (λ i. get_or s i 0) omega
+
+pub drop-cons : (l : List ℕ) (i : ℕ) → i < length l → drop i l ≡ get_or l i 0 ∷ drop (suc i) l
+drop-cons [] i low = absurd (omega low)
+drop-cons (x ∷ l) zero low = refl
+drop-cons (x ∷ l) (suc i) low = drop-cons l i (omega low)
+
+-- k bytes of t, each `rows` places after the one before, are neighbors in s.
+pub neighbors :
+    (s t : List ℕ) (width rows r c k : ℕ) → ((i j : ℕ) → i < width → j < rows → get_or t (i * rows + j) 0 ≡ get_or s (i + j * width) 0) → r < rows →
+      rows * width ≤ length s → c + k ≤ width → every t rows (c * rows + r) k ++ drop (r * width + c + k) s ≡ drop (r * width + c) s
+neighbors s t width rows r c zero are low long most = ap (λ i. drop i s) omega
+neighbors s t width rows r c (suc k) are low long most =
+    let inside : r * width + c < length s = omega (low, long, most, row-below r rows width low) in
+    let here : get_or t (c * rows + r) 0 ≡ get_or s (r * width + c) 0 = are c r (omega most) low ∙ ap (λ i. get_or s i 0) omega in
+    let rest = neighbors s t width rows r (suc c) k are low long (omega most) in
+    let next : every t rows (c * rows + r + rows) k ++ drop (r * width + c + suc k) s ≡ drop (suc (r * width + c)) s =
+          ap (λ i. every t rows i k ++ drop (r * width + c + suc k) s) {x = c * rows + r + rows} {y = suc c * rows + r} omega
+            ∙ ap (λ i. every t rows (suc c * rows + r) k ++ drop i s) {x = r * width + c + suc k} {y = r * width + suc c + k} omega ∙ rest
+            ∙ ap (λ i. drop i s) {x = r * width + suc c} {y = suc (r * width + c)} omega in
+    ap (λ b. b ∷ (every t rows (c * rows + r + rows) k ++ drop (r * width + c + suc k) s)) here
+      ∙ ap (λ l. get_or s (r * width + c) 0 ∷ l) next ∙ sym (drop-cons s (r * width + c) inside)
+  where
+    row-below : (r rows width : ℕ) → r < rows → r * width + width ≤ rows * width
+    row-below r zero width low = absurd (omega low)
+    row-below zero (suc rows) width low = omega
+    row-below (suc r) (suc rows) width low = omega (row-below r rows width (omega low))
+
+pub all-records :
+    (s t : List ℕ) (width rows r k : ℕ) → ((i j : ℕ) → i < width → j < rows → get_or t (i * rows + j) 0 ≡ get_or s (i + j * width) 0) → r + k ≤ rows →
+      rows * width ≤ length s → records t width rows r k ++ drop ((r + k) * width) s ≡ drop (r * width) s
+all-records s t width rows r zero are most long = ap (λ i. drop (i * width) s) omega
+all-records s t width rows r (suc k) are most long =
+    let rest = all-records s t width rows (suc r) k are (omega most) long in
+    let one = neighbors s t width rows r 0 width are (omega most) long omega in
+    append_assoc (every t rows r width) (records t width rows (suc r) k) (drop ((r + suc k) * width) s)
+      ∙ ap (λ i. every t rows r width ++ (records t width rows (suc r) k ++ drop (i * width) s)) {x = r + suc k} {y = suc r + k} omega
+      ∙ ap (λ l. every t rows r width ++ l) rest ∙ ap (λ i. every t rows i width ++ drop (suc r * width) s) {x = r} {y = 0 * rows + r} omega
+      ∙ ap (λ i. every t rows (0 * rows + r) width ++ drop i s) {x = suc r * width} {y = r * width + 0 + width} omega ∙ one ∙ ap (λ i. drop i s) omega
+
+pub drop-front : (a b : List ℕ) (n : ℕ) → n ≡ length a → drop n (a ++ b) ≡ b
+drop-front [] b n e = ap (λ n. drop n b) e
+drop-front (x ∷ a) b zero e = absurd (omega e)
+drop-front (x ∷ a) b (suc n) e = drop-front a b n (omega e)
+
+pub drop-long : (l : List ℕ) (n : ℕ) → length (drop n l) ≡ length l - n
+drop-long l zero = omega
+drop-long [] (suc n) = omega
+drop-long (x ∷ l) (suc n) = drop-long l n ∙ omega
+
+pub by_column-long : (s : List ℕ) (width : ℕ) → length (by_column s width) ≡ length s
+unfolding by_column
+by_column-long s width =
+    length-append (records s (length s / width) width 0 width) (drop (length s / width * width) s)
+      ∙ omega (records-long s (length s / width) width 0 width, drop-long s (length s / width * width), div-mul-le_self (length s) width)
+
+-- Any data comes back from its columns.
+pub columns-back : (s : List ℕ) (width : ℕ) → columns (by_column s width) width ≡ s
+unfolding by_column columns
+columns-back s width =
+    let rows = length s / width in
+    let t = by_column s width in
+    let long : length t / width ≡ rows = ap (λ n. n / width) (by_column-long s width) in
+    let rest : drop (rows * width) t ≡ drop (rows * width) s =
+          drop-front (records s rows width 0 width) (drop (rows * width) s) (rows * width) (omega (records-long s rows width 0 width)) in
+    ap (λ n. records t width n 0 n ++ drop (n * width) t) long ∙ ap (λ l. records t width rows 0 rows ++ l) rest
+      ∙ ap (λ n. records t width rows 0 rows ++ drop (n * width) s) {x = rows} {y = 0 + rows} omega
+      ∙ all-records s t width rows 0 rows
+        (λ i j low small. record-at s (drop (rows * width) s) rows width 0 width i j low small ∙ ap (λ i'. get_or s i' 0) omega) omega (div-mul-le_self (length s) width)
+      ∙ ap (λ n. drop n s) {x = 0 * width} {y = 0} omega
+
+-- ---- fields
+
+-- The bytes of s that belong to column j, if the first one belongs to column k.
+abbrev pub field : ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ
+field ends parts k [] j = []
+field ends parts k (b ∷ s) j = cond (eqb k j) (b ∷ field ends parts (follow ends parts k b) s j) (field ends parts (follow ends parts k b) s j)
+
+-- n columns from column j on, one after the other, and where each one starts if the first one starts at `from`.
+abbrev pub stacked : (ℕ → List ℕ) → ℕ → ℕ → List ℕ
+stacked f j zero = []
+stacked f j (suc n) = f j ++ stacked f (suc j) n
+
+abbrev pub placed : (ℕ → List ℕ) → ℕ → ℕ → ℕ → List ℕ
+placed f from j zero = []
+placed f from j (suc n) = from ∷ placed f (from + length (f j)) (suc j) n
+
+unfoldable pub by_field : List ℕ → ℕ → ℕ → List ℕ
+by_field s ends parts = stacked (field ends parts 0 s) 0 64
+
+unfoldable pub field_starts : List ℕ → ℕ → ℕ → List ℕ
+field_starts s ends parts = placed (field ends parts 0 s) 0 0 64
+
+pub follow-low : (ends parts k b : ℕ) → k < 64 → follow ends parts k b < 64
+follow-low ends parts k b low = grind
+
+pub placed-long : (f : ℕ → List ℕ) (from j n : ℕ) → length (placed f from j n) ≡ n
+placed-long f from j zero = refl
+placed-long f from j (suc n) = ap suc (placed-long f (from + length (f j)) (suc j) n)
+
+-- At its place, column i begins.
+pub begins :
+    (f : ℕ → List ℕ) (p : List ℕ) (from j n i : ℕ) → from ≡ length p → i < n → (m : List ℕ) × (drop (get_or (placed f from j n) i 0) (p ++ stacked f j n) ≡ f (j + i) ++ m)
+begins f p from j zero i e low = absurd (omega low)
+begins f p from j (suc n) zero e low =
+    (stacked f (suc j) n, drop-front p (f j ++ stacked f (suc j) n) from e ∙ ap (λ j. f j ++ stacked f (suc j) n) {x = j} {y = j + 0} omega
+      ∙ ap (λ i. f (j + 0) ++ stacked f i n) {x = suc (j + 0)} {y = suc j} omega)
+begins f p from j (suc n) (suc i) e low =
+    let rest = begins f (p ++ f j) (from + length (f j)) (suc j) n i (omega (e, length-append p (f j))) (omega low) in
+    (rest.0, ap (drop (get_or (placed f (from + length (f j)) (suc j) n) i 0)) (sym (append_assoc p (f j) (stacked f (suc j) n))) ∙ rest.1
+      ∙ ap (λ i. f i ++ rest.0) {x = suc j + i} {y = j + suc i} omega)
+
+-- How long all columns are together.
+abbrev pub total : (ℕ → List ℕ) → ℕ → ℕ → ℕ
+total f j zero = 0
+total f j (suc n) = length (f j) + total f (suc j) n
+
+pub stacked-long : (f : ℕ → List ℕ) (j n : ℕ) → length (stacked f j n) ≡ total f j n
+stacked-long f j zero = refl
+stacked-long f j (suc n) = length-append (f j) (stacked f (suc j) n) ∙ ap (λ m. length (f j) + m) (stacked-long f (suc j) n)
+
+abbrev one_more : ℕ → ℕ → (ℕ → List ℕ) → ℕ → List ℕ
+one_more k b f j = cond (eqb k j) (b ∷ f j) (f j)
+
+pub total-off : (k b : ℕ) (f : ℕ → List ℕ) (j n : ℕ) → k < j → total (one_more k b f) j n ≡ total f j n
+total-off k b f j zero low = refl
+total-off k b f j (suc n) low =
+    let not' : eqb k j ≡ false = (eqb-eq-false_iff k j).1 (λ e. absurd (omega (e, low))) in
+    omega (ap (λ c. length (cond c (b ∷ f j) (f j))) not', total-off k b f (suc j) n (omega low))
+
+pub total-more : (k b : ℕ) (f : ℕ → List ℕ) (j n : ℕ) → j ≤ k → k < j + n → total (one_more k b f) j n ≡ suc (total f j n)
+total-more k b f j zero low high = absurd (omega (low, high))
+total-more k b f j (suc n) low high =
+    elim (ℕ_discrete k j) [
+      | yes e ↦
+        let here : eqb k j ≡ true = (eqb-eq-true_iff k j).1 e in
+        omega (ap (λ c. length (cond c (b ∷ f j) (f j))) here, total-off k b f (suc j) n (omega e))
+      | no e ↦
+        let not' : eqb k j ≡ false = (eqb-eq-false_iff k j).1 e in
+        let after : suc j ≤ k = elim (split-low j k low) [ inl lt ↦ lt | inr q ↦ absurd (e (sym q)) ] in
+        omega (ap (λ c. length (cond c (b ∷ f j) (f j))) not', total-more k b f (suc j) n after (omega high))
+      ]
+  where
+    split-low : (j k : ℕ) → j ≤ k → (j < k) ⊎ (j ≡ k)
+    split-low j k low = omega
+
+pub total-none : (ends parts k j n : ℕ) → total (field ends parts k []) j n ≡ 0
+total-none ends parts k j zero = refl
+total-none ends parts k j (suc n) = omega (total-none ends parts k (suc j) n)
+
+pub total-all : (ends parts k : ℕ) (s : List ℕ) → k < 64 → total (field ends parts k s) 0 64 ≡ length s
+total-all ends parts k [] low = total-none ends parts k 0 64
+total-all ends parts k (b ∷ s) low =
+    total-more k b (field ends parts (follow ends parts k b) s) 0 64 omega (omega low) ∙ ap suc (total-all ends parts (follow ends parts k b) s (follow-low ends parts k b low))
+
+pub by_field-long : (s : List ℕ) (ends parts : ℕ) → length (by_field s ends parts) ≡ length s
+unfolding by_field
+by_field-long s ends parts = stacked-long (field ends parts 0 s) 0 64 ∙ total-all ends parts 0 s omega
+
+pub at-front : (t l : List ℕ) (i b : ℕ) → drop i t ≡ b ∷ l → (get_elem? t i ≡ Some b) × (drop (suc i) t ≡ l)
+at-front [] l zero b e = absurd (cc e)
+at-front [] l (suc i) b e = absurd (cc e)
+at-front (x ∷ t) l zero b e = (cc e, cc e)
+at-front (x ∷ t) l (suc i) b e = at-front t l i b e
+
+-- If at the place of each column stand its bytes of s, then s comes out.
+pub all-merged :
+    (t : List ℕ) (ends parts : ℕ) (at : List ℕ) (k : ℕ) (s out : List ℕ) → length at ≡ 64 → k < 64 →
+      ((j : ℕ) → j < 64 → (m : List ℕ) × (drop (get_or at j 0) t ≡ field ends parts k s j ++ m)) → merged t ends parts at k (length s) out ≡ Some (out ++ s)
+all-merged t ends parts at k [] out long low stand = ap Some (sym (append-nil out))
+all-merged t ends parts at k (b ∷ s) out long low stand =
+    let next = follow ends parts k b in
+    let i = get_or at k 0 in
+    let at' = set at k (i + 1) in
+    let mine = stand k low in
+    let same' : field ends parts k (b ∷ s) k ≡ b ∷ field ends parts next s k =
+          ap (λ c. cond c (b ∷ field ends parts next s k) (field ends parts next s k)) ((eqb-eq-true_iff k k).1 refl) in
+    let front = at-front t (field ends parts next s k ++ mine.0) i b (mine.1 ∙ ap (λ l. l ++ mine.0) same') in
+    merged-next t ends parts at k (length s) out b front.0
+      ∙ all-merged t ends parts at' next s (out ++ [ b ]) (length-set at k (i + 1) ∙ long) (follow-low ends parts k b low)
+        (λ j small.
+          elim (ℕ_discrete k j) [
+            | yes e ↦
+              let place : get_or at' j 0 ≡ suc i = ap (λ j. get_or at' j 0) (sym e) ∙ get_or-set_same at k (i + 1) 0 (omega (low, long)) ∙ omega in
+              (mine.0, ap (λ i. drop i t) place ∙ front.1 ∙ ap (λ j. field ends parts next s j ++ mine.0) e)
+            | no e ↦
+              let theirs = stand j small in
+              (theirs.0, ap (λ i. drop i t) (get_or-set-ne at k j (i + 1) 0 e) ∙ theirs.1
+                ∙ ap (λ c. cond c (b ∷ field ends parts next s j) (field ends parts next s j) ++ theirs.0) ((eqb-eq-false_iff k j).1 e))
+            ])
+      ∙ ap Some (append_assoc out [ b ] s)
+
+-- Any data comes back from its fields, if it is told where the columns start.
+pub fields-back : (s : List ℕ) (ends parts : ℕ) → fields (by_field s ends parts) ends parts (field_starts s ends parts) ≡ Some s
+unfolding fields by_field field_starts
+fields-back s ends parts =
+    let f = field ends parts 0 s in
+    let t = stacked f 0 64 in
+    let at = placed f 0 0 64 in
+    ap (λ n. merged t ends parts at 0 n []) (by_field-long s ends parts)
+      ∙ all-merged t ends parts at 0 s [] (placed-long f 0 0 64) omega
+        (λ j low.
+          let here = begins f [] 0 0 64 j refl low in
+          (here.0, here.1 ∙ ap (λ i. f i ++ here.0) {x = 0 + j} {y = j} omega))

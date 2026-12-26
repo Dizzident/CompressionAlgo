@@ -1,0 +1,483 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sound that went through a lossy codec is a sum of overlapping blocks, each the transform of small whole numbers times a smooth curve.
+//! This adds up the blocks: `lap_synth` of `prototype/fast/lapped.h`. What is left between that sum and the sound is coded, so both sides
+//! have to get the same floats to the last bit. All of it is made of `+`, `-`, `*` and `/`, which every processor rounds alike, and in C's order.
+
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+/// How many numbers a long block has, and a short one.
+pub const LONG: usize = 1024;
+pub const SHORT: usize = 128;
+
+// ---- floats, which are named by their bits, so that nothing is left to how a decimal is read
+
+const ONE: u64 = 0x3ff0000000000000;
+const HALF: u64 = 0x3fe0000000000000;
+const PI: u64 = 0x400921fb54442d18;
+const HALF_PI: u64 = 0x3ff921fb54442d18;
+const LN_10: u64 = 0x40026bb1bbb55516;
+const ROOT_8TH: u64 = 0x3fd6a09e667f3bcd; // the square root of 1/8
+const ROOT_512TH: u64 = 0x3fa6a09e667f3bcd; // and of 1/512
+const EIGHTH: u64 = 0x3fc0000000000000;
+const LOUDEST: u64 = 0x4126a09e667f3bcd; // 32768 times the square root of 512
+
+#[inline(always)]
+pub fn float(bits: u64) -> MaybeNan<f64>
+    ensures { result ≡ specs.float bits }
+{
+    MaybeNan::<f64>::new(f64::from_bits(bits))
+}
+
+/// -x.
+#[inline(always)]
+fn minus(x: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.minus x }
+{
+    -x
+}
+
+/// The float next to v.
+#[inline(always)]
+pub fn whole(v: i64) -> MaybeNan<f64>
+    ensures { result ≡ specs.whole v }
+{
+    FloatCast::cast(v)
+}
+
+/// Element i, or 0 where there is none.
+#[inline(always)]
+pub fn at(l: &[MaybeNan<f64>], i: usize) -> MaybeNan<f64>
+    ensures { result ≡ specs.at l.now i }
+{
+    if i < l.len() { l[i] } else { float(0) }
+}
+
+#[inline(always)]
+fn put(l: &mut Vec<MaybeNan<f64>>, i: usize, v: MaybeNan<f64>)
+    ensures { l.new ≡ specs.put l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// The sine of x, which is from -pi to pi, to about 1e-16.
+fn sine(x: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.sine x }
+{
+    let x = if x > float(HALF_PI) { float(PI) - x } else { x };
+    let x = if x < minus(float(HALF_PI)) { minus(float(PI)) - x } else { x };
+    let mut sum = float(0);
+    for i in 0..13u32 {
+        let k = 27 - 2 * i as i64;
+        sum = (float(ONE) + sum) * (minus(x) * x / whole(k * (k - 1)));
+    }
+    x + x * sum
+}
+
+fn cosine(x: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.cosine x }
+{
+    if x < float(0) { sine(x + float(HALF_PI)) } else { sine(float(HALF_PI) - x) }
+}
+
+/// 10 to the power of k / 256, for k from -2048 to 2048.
+fn tens(k: i64) -> MaybeNan<f64>
+    ensures { result ≡ specs.tens k }
+{
+    let x = whole(k) * float(LN_10) / whole(256) / whole(64);
+    let mut sum = float(ONE);
+    for i in 0..16u32 {
+        sum = float(ONE) + sum * x / whole(16 - i as i64);
+    }
+    for i in 0..6u32 {
+        sum = sum * sum;
+    }
+    sum
+}
+
+// ---- tables
+
+/// What the transform of a block needs.
+#[derive(Drop)]
+pub struct Wave {
+    pub size: usize,               // how many numbers it turns
+    pub bits: u32,                 // half of that is 2 to the power of this
+    pub gain: MaybeNan<f64>,
+    pub cos: Vec<MaybeNan<f64>>,
+    pub sin: Vec<MaybeNan<f64>>,
+    pub slope: Vec<MaybeNan<f64>>, // the rising half of the window
+}
+
+#[derive(Drop)]
+pub struct Waves {
+    pub short: Wave,
+    pub long: Wave,
+    pub cos: Vec<MaybeNan<f64>>, // at h + k those of -pi k / h, for every power h of 2
+    pub sin: Vec<MaybeNan<f64>>,
+    pub step: Vec<MaybeNan<f64>>, // the ladder of steps, for a long block
+}
+
+/// n / d, for d from 1 on.
+#[inline(always)]
+fn turn(n: i64, d: i64) -> MaybeNan<f64>
+    ensures { result ≡ specs.turn n d }
+{
+    minus(float(PI)) * whole(n) / whole(d)
+}
+
+fn slope(size: i64, n: i64) -> MaybeNan<f64>
+    requires { (size ≤ℤ pos 1024) × (pos 0 ≤ℤ size) }
+    ensures { result ≡ specs.slope size n }
+{
+    let s = sine(float(PI) * (whole(n) + float(HALF)) / whole(2 * size));
+    sine(float(HALF_PI) * s * s)
+}
+
+fn wave(size: usize, bits: u32, gain: MaybeNan<f64>) -> Wave
+    requires { size ≤ 1024 }
+    ensures { result ≡ specs.wave size bits gain }
+{
+    let mut cos = Vec::with_capacity(size / 2);
+    let mut sin = Vec::with_capacity(size / 2);
+    for n in 0..size / 2 {
+        let a = turn(8 * n as i64 + 1, 8 * size as i64);
+        cos.push(cosine(a));
+        sin.push(sine(a));
+    }
+    let mut rising = Vec::with_capacity(size);
+    for m in 0..size {
+        rising.push(slope(size as i64, m as i64));
+    }
+    Wave { size, bits, gain, cos, sin, slope: rising }
+}
+
+/// Adds the h roots for the power h of 2.
+fn roots(cos: &mut Vec<MaybeNan<f64>>, sin: &mut Vec<MaybeNan<f64>>, h: u32)
+    requires { h < 2 ^ 16 }
+    ensures { (cos.new ≡ cos.old ++ specs.run (specs.root_cos h) h) × (sin.new ≡ sin.old ++ specs.run (specs.root_sin h) h) }
+{
+    for k in 0..h {
+        let a = turn(k as i64, h as i64);
+        cos.push(cosine(a));
+        sin.push(sine(a));
+    }
+}
+
+fn steps() -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.run specs.step 256 }
+{
+    let mut step = Vec::with_capacity(256);
+    for k in 0..256u32 {
+        step.push(float(LOUDEST) * tens(7 * (k as i64 - 255)));
+    }
+    step
+}
+
+impl Waves {
+    pub fn new() -> Waves
+        ensures { result ≡ specs.waves }
+    {
+        let mut cos = vec![float(0)];
+        let mut sin = vec![float(0)];
+        for b in 0..9u32 {
+            roots(&mut cos, &mut sin, 1 << b);
+        }
+        Waves { short: wave(SHORT, 6, float(EIGHTH)), long: wave(LONG, 9, float(ROOT_512TH)), cos, sin, step: steps() }
+    }
+}
+
+// ---- the transform
+
+/// The lowest `bits` bits of n, the other way round.
+fn backwards(n: usize, bits: u32) -> usize
+    requires { bits ≤ 16 }
+    ensures { result ≡ specs.backwards bits n 0 }
+{
+    let mut r = 0;
+    let mut n = n;
+    for i in 0..bits {
+        r = (r * 2 + n % 2) % 65536;
+        n = n / 2;
+    }
+    r
+}
+
+/// Two lists, for the two halves of complex numbers.
+#[derive(Drop)]
+pub struct Pairs {
+    pub re: Vec<MaybeNan<f64>>,
+    pub im: Vec<MaybeNan<f64>>,
+}
+
+/// The numbers of a block as half as many complex ones, in the order in which the first pass wants them.
+fn paired(w: &Wave, u: &[MaybeNan<f64>]) -> Pairs
+    requires { (w.now.bits ≤ 16) × (w.now.size ≤ 1024) }
+    ensures { result ≡ specs.paired w.now u.now }
+{
+    let half = w.size / 2;
+    let mut re = Vec::with_capacity(half);
+    let mut im = Vec::with_capacity(half);
+    for i in 0..half {
+        let n = backwards(i, w.bits);
+        let a = at(u, 2 * n);
+        let b = at(u, w.size.saturating_sub(1 + 2 * n));
+        let c = at(&w.cos, n);
+        let s = at(&w.sin, n);
+        re.push((a * c - b * s) * w.gain);
+        im.push((a * s + b * c) * w.gain);
+    }
+    Pairs { re, im }
+}
+
+/// Joins two numbers, which are next to each other.
+#[inline(always)]
+fn join(p: &mut Pairs, g: usize)
+    requires { g < 2 ^ 32 }
+    ensures { p.new ≡ specs.join p.old g }
+{
+    let i = 2 * g;
+    let a = at(&p.re, i);
+    let b = at(&p.im, i);
+    let c = at(&p.re, i + 1);
+    let d = at(&p.im, i + 1);
+    put(&mut p.re, i, a + c);
+    put(&mut p.im, i, b + d);
+    put(&mut p.re, i + 1, a - c);
+    put(&mut p.im, i + 1, b - d);
+}
+
+/// Joins four numbers, which are h apart: two doublings at once.
+#[inline(always)]
+fn cross(p: &mut Pairs, w: &Waves, h: usize, g: usize)
+    requires { (0 < h) × (h < 2 ^ 16) × (g < 2 ^ 16) }
+    ensures { p.new ≡ specs.cross p.old w.now h g }
+{
+    let k = g % h;
+    let i = k + g / h * (4 * h);
+    let w1r = at(&w.cos, h + k);
+    let w1i = at(&w.sin, h + k);
+    let w2r = at(&w.cos, 2 * h + k);
+    let w2i = at(&w.sin, 2 * h + k);
+    let ar = at(&p.re, i);
+    let ai = at(&p.im, i);
+    let br = at(&p.re, i + h);
+    let bi = at(&p.im, i + h);
+    let cr = at(&p.re, i + 2 * h);
+    let ci = at(&p.im, i + 2 * h);
+    let dr = at(&p.re, i + 3 * h);
+    let di = at(&p.im, i + 3 * h);
+    let xr = br * w1r - bi * w1i;
+    let xi = br * w1i + bi * w1r;
+    let yr = dr * w1r - di * w1i;
+    let yi = dr * w1i + di * w1r;
+    let pr = ar + xr;
+    let pi = ai + xi;
+    let qr = ar - xr;
+    let qi = ai - xi;
+    let rr = cr + yr;
+    let ri = ci + yi;
+    let sr = cr - yr;
+    let si = ci - yi;
+    let er = rr * w2r - ri * w2i;
+    let ei = rr * w2i + ri * w2r;
+    let fr = sr * w2r - si * w2i;
+    let fi = sr * w2i + si * w2r;
+    put(&mut p.re, i, pr + er);
+    put(&mut p.im, i, pi + ei);
+    put(&mut p.re, i + 2 * h, pr - er);
+    put(&mut p.im, i + 2 * h, pi - ei);
+    put(&mut p.re, i + h, qr + fi);
+    put(&mut p.im, i + h, qi - fr);
+    put(&mut p.re, i + 3 * h, qr - fi);
+    put(&mut p.im, i + 3 * h, qi + fr);
+}
+
+/// One pass over all of them.
+fn pass(p: &mut Pairs, w: &Waves, h: usize, n: usize)
+    requires { (0 < h) × (h < 2 ^ 16) × (n ≤ 2 ^ 16) }
+    ensures { p.new ≡ specs.pass n 0 p.old w.now h }
+{
+    for g in 0..n {
+        cross(p, w, h, g);
+    }
+}
+
+fn joined(p: &mut Pairs, n: usize)
+    requires { n ≤ 2 ^ 16 }
+    ensures { p.new ≡ specs.joined n 0 p.old }
+{
+    for g in 0..n {
+        join(p, g);
+    }
+}
+
+/// Number j of what comes out.
+#[inline(always)]
+fn unpaired(p: &Pairs, w: &Wave, j: usize) -> MaybeNan<f64>
+    ensures { result ≡ specs.unpaired p.now w.now j }
+{
+    if j % 2 == 0 {
+        let k = j / 2;
+        at(&p.re, k) * at(&w.cos, k) - at(&p.im, k) * at(&w.sin, k)
+    } else {
+        let k = w.size.saturating_sub(1).saturating_sub(j) / 2;
+        minus(at(&p.re, k) * at(&w.sin, k) + at(&p.im, k) * at(&w.cos, k))
+    }
+}
+
+/// The DCT-IV of a block's numbers, by a complex FFT of half as many.
+fn turned(w: &Waves, long: bool, u: &[MaybeNan<f64>]) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.turned w.now long u.now }
+{
+    let one = if long { &w.long } else { &w.short };
+    if one.bits > 16 || one.size > LONG {
+        return Vec::new(); // never
+    }
+    let mut p = paired(one, u);
+    if long {
+        joined(&mut p, 256);
+        pass(&mut p, w, 2, 128);
+        pass(&mut p, w, 8, 128);
+        pass(&mut p, w, 32, 128);
+        pass(&mut p, w, 128, 128);
+    } else {
+        pass(&mut p, w, 1, 16);
+        pass(&mut p, w, 4, 16);
+        pass(&mut p, w, 16, 16);
+    }
+    let mut v = Vec::with_capacity(one.size);
+    for j in 0..one.size {
+        v.push(unpaired(&p, one, j));
+    }
+    v
+}
+
+// ---- adding up
+
+/// A block: where its center is, whether it and those on both sides are long, its whole numbers, and the level of each one's step.
+#[derive(Drop)]
+pub struct Block {
+    pub center: usize,
+    pub long: bool,
+    pub left: bool,
+    pub right: bool,
+    pub q: Vec<i32>,
+    pub level: Vec<u8>,
+}
+
+#[inline(always)]
+fn size_of(long: bool) -> usize
+    ensures { (result ≡ specs.size_of long) × (result ≤ 1024) }
+{
+    if long { LONG } else { SHORT }
+}
+
+/// A block's numbers, each times its step. One that isn't there is 0.
+fn scaled(w: &Waves, b: &Block) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.scaled w.now b.now }
+{
+    let rt = float(if b.long { ONE } else { ROOT_8TH });
+    let n = size_of(b.long);
+    let mut u = Vec::with_capacity(n);
+    for k in 0..n {
+        let q = if k < b.q.len() { b.q[k] } else { 0 };
+        let l = if k < b.level.len() { b.level[k] } else { 0 };
+        u.push(whole(q as i64) * (at(&w.step, l as usize) * rt));
+    }
+    u
+}
+
+/// What a block of m + m samples has at i in its first half, or, counted from its end, in its second one.
+#[inline(always)]
+fn unfolded(v: &[MaybeNan<f64>], second: bool, m: usize, i: usize) -> MaybeNan<f64>
+    requires { (i < m) × (m ≤ 1024) }
+    ensures { result ≡ specs.unfolded v.now second m i }
+{
+    let half = m / 2;
+    if second {
+        minus(at(v, if i < half { half - 1 - i } else { i - half }))
+    } else if i < half {
+        at(v, half + i)
+    } else {
+        minus(at(v, m + half - 1 - i))
+    }
+}
+
+/// Adds one half of a block to the samples, from its outer end to its center.
+fn side(sum: &mut Vec<MaybeNan<f64>>, w: &Waves, b: &Block, v: &[MaybeNan<f64>], second: bool)
+    requires { b.now.center < 2 ^ 40 }
+    ensures { sum.new ≡ specs.side sum.old w.now b.now v.now second }
+{
+    let m = size_of(b.long);
+    let wide = b.long && if second { b.right } else { b.left };
+    let h = size_of(wide);
+    let slope = if wide { &w.long.slope } else { &w.short.slope };
+    let skip = (m - h) / 2;
+    for i in skip..m {
+        let s = unfolded(v, second, m, i);
+        let s = if i - skip < h { s * at(slope, i - skip) } else { s };
+        if second {
+            let p = b.center + m - 1 - i;
+            put(sum, p, at(sum, p) + s);
+        } else if m <= b.center + i {
+            let p = b.center + i - m;
+            put(sum, p, at(sum, p) + s);
+        }
+    }
+}
+
+fn give(to: &mut Vec<usize>, from: &mut Vec<usize>)
+    ensures { (to.new ≡ to.old ++ from.old) × (from.new ≡ []) }
+{
+    for &i in from.iter() {
+        to.push(i);
+    }
+    from.clear();
+}
+
+/// The order in which C adds up blocks: always eight of the same length at once. Where more than two of them meet, it decides how the sum is rounded.
+fn order(blocks: &[Block]) -> Vec<usize>
+    ensures { result ≡ specs.order 0 [] [] blocks.now }
+{
+    let mut short: Vec<usize> = Vec::new();
+    let mut long: Vec<usize> = Vec::new();
+    let mut all: Vec<usize> = Vec::with_capacity(blocks.len());
+    let mut i = 0;
+    for b in blocks {
+        if b.long {
+            long.push(i);
+            if long.len() == 8 {
+                give(&mut all, &mut long);
+            }
+        } else {
+            short.push(i);
+            if short.len() == 8 {
+                give(&mut all, &mut short);
+            }
+        }
+        i += 1;
+    }
+    give(&mut all, &mut short);
+    give(&mut all, &mut long);
+    all
+}
+
+/// Adds blocks to the samples.
+pub fn add(sum: &mut Vec<MaybeNan<f64>>, w: &Waves, blocks: &[Block])
+    requires { specs.Near blocks.now }
+    ensures { sum.new ≡ specs.adds sum.old w.now blocks.now }
+{
+    let turns = order(blocks);
+    for &i in &turns {
+        if i < blocks.len() {
+            let b = &blocks[i];
+            let v = turned(w, b.long, &scaled(w, b));
+            side(sum, w, b, &v, false);
+            side(sum, w, b, &v, true);
+        }
+    }
+}

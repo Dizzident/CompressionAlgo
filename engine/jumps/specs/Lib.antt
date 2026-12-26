@@ -1,0 +1,184 @@
+-- Path 19 of prototype/fast/fast.c: `jumps l` is which words were changed, and what comes after it; `back all d` is the data with distances for
+-- places, and `forth all d` with places for distances.
+
+pub mod Lemmas
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.headers.specs use after, follow, get, put_word, told, value as number, when, within, Within, word
+from Rattle.jumps.types use Jump, Shape
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- the shapes
+
+abbrev pub made : ℕ → Bool → ℕ → List ℕ → List ℕ → List ℕ → Shape
+made step big unit at len class = record { step = step; big = big; unit = unit; at = at; len = len; class = class }
+
+abbrev pub shape : ℕ → Shape
+shape k =
+    cond (eqb k 0) (made 4 false 2 [ 0, 0, 0, 0 ] [ 24, 0, 0, 0 ] [ 24, 8, 0, 0 ])
+      (cond (eqb k 1) (made 4 false 2 [ 0, 0, 0, 0 ] [ 26, 0, 0, 0 ] [ 26, 6, 0, 0 ])
+        (cond (eqb k 2) (made 4 false 2 [ 0, 0, 0, 0 ] [ 16, 0, 0, 0 ] [ 26, 6, 0, 0 ])
+          (cond (eqb k 3) (made 4 true 2 [ 0, 0, 0, 0 ] [ 24, 0, 0, 0 ] [ 24, 8, 0, 0 ])
+            (cond (eqb k 4) (made 4 true 2 [ 0, 0, 0, 0 ] [ 16, 0, 0, 0 ] [ 26, 6, 0, 0 ])
+              (cond (eqb k 5) (made 4 false 2 [ 2, 0, 0, 0 ] [ 24, 0, 0, 0 ] [ 26, 6, 0, 2 ])
+                (cond (eqb k 6) (made 4 true 2 [ 2, 0, 0, 0 ] [ 24, 0, 0, 0 ] [ 26, 6, 0, 2 ])
+                  (cond (eqb k 7) (made 2 false 1 [ 16, 0, 0, 0 ] [ 11, 11, 0, 0 ] [ 27, 5, 11, 5 ])
+                    (cond (eqb k 8) (made 2 false 1 [ 21, 20, 12, 31 ] [ 10, 1, 8, 1 ] [ 0, 12, 0, 0 ])
+                      (cond (eqb k 9) (made 2 false 0 [ 0, 0, 0, 0 ] [ 32, 0, 0, 0 ] [ 0, 0, 0, 0 ])
+                        (made 4 false 12 [ 29, 5, 0, 0 ] [ 2, 19, 0, 0 ] [ 24, 5, 31, 1 ]))))))))))
+
+-- How many bits a value has.
+abbrev pub width : Shape → ℕ
+width s = get s.len 0 + get s.len 1 + get s.len 2 + get s.len 3
+
+-- What all of them have in common.
+abbrev pub Fit : Shape → Type 0
+Fit s =
+    (1 ≤ s.step) × (s.unit ≤ 32) × (1 ≤ width s) × (width s ≤ 32) × (get s.at 0 + get s.len 0 ≤ 32) × (get s.at 1 + get s.len 1 ≤ 32) × (get s.at 2 + get s.len 2 ≤ 32)
+      × (get s.at 3 + get s.len 3 ≤ 32) × (get s.class 0 ≤ 32) × (get s.class 2 ≤ 32) × (get s.class 1 + get s.class 3 ≤ 12)
+
+-- ---- one word
+
+unfoldable pub part : ℕ → ℕ → ℕ → ℕ
+part v at len = v / 2 ^ at % 2 ^ len
+
+unfoldable pub put_part : ℕ → ℕ → ℕ → ℕ → ℕ
+put_part v at len x = (v / 2 ^ (at + len) * 2 ^ (at + len) + x % 2 ^ len * 2 ^ at + v % 2 ^ at) % 4294967296
+
+-- The low bits of x, with their sign, as a number of 32 bits.
+unfoldable pub signed : ℕ → ℕ → ℕ
+signed x bits =
+    let half = 2 ^ (bits - 1) in
+    let low = x % (2 * half) in cond (leb half low) (low + 4294967296 - 2 * half) low
+
+abbrev pub in_one : ℕ → Shape → List ℕ → Bool
+in_one v s is = ltb 0 (get is (part v (get s.class 0) (get s.class 1) + part v (get s.class 2) (get s.class 3) * 2 ^ get s.class 1))
+
+-- v is the first word and w the one after it.
+abbrev pub in_two : ℕ → ℕ → List ℕ → Bool
+in_two v w is =
+    eqb (v % 4) 3 && (eqb (w % 4) 3 && (ltb 0 (v / 128 % 32) && (eqb (v / 128 % 32) (w / 32768 % 32) && ltb 0 (get is (v / 4 % 32 + w / 4 % 32 * 32)))))
+
+-- Is the word at i one of j's?
+unfoldable pub marked : List ℕ → ℕ → Jump → Shape → Bool
+marked d i j s = cond (not (eqb j.shape 9)) (in_one (word d i s.big) s j.is) (in_two (word d i s.big) (word d (i + 4) false) j.is)
+
+abbrev pub value_one : ℕ → Shape → ℕ
+value_one v s =
+    let one = get s.len 0 in
+    let two = one + get s.len 1 in
+    let three = two + get s.len 2 in
+    part v (get s.at 0) one + part v (get s.at 1) (get s.len 1) * 2 ^ one + part v (get s.at 2) (get s.len 2) * 2 ^ two + part v (get s.at 3) (get s.len 3) * 2 ^ three
+
+abbrev pub value_two : ℕ → ℕ → ℕ
+value_two v w = v / 4096 * 4096 + signed (w / 1048576) 12
+
+-- The value in the word at i, and with shape 9 in the next one too.
+unfoldable pub value : List ℕ → ℕ → ℕ → Shape → ℕ
+value d i k s = cond (eqb k 9) (value_two (word d i s.big) (word d (i + 4) false)) (value_one (word d i s.big) s)
+
+abbrev pub put_one : ℕ → Shape → ℕ → ℕ
+put_one v s x =
+    let one = get s.len 0 in
+    let two = one + get s.len 1 in
+    let three = two + get s.len 2 in
+    put_part (put_part (put_part (put_part v (get s.at 0) one x) (get s.at 1) (get s.len 1) (x / 2 ^ one)) (get s.at 2) (get s.len 2) (x / 2 ^ two)) (get s.at 3) (get s.len 3)
+      (x / 2 ^ three)
+
+abbrev pub first_of : ℕ → ℕ → ℕ
+first_of v x = v % 4096 + (x + 4294967296 - signed x 12) / 4096 * 4096 % 4294967296
+
+abbrev pub second_of : ℕ → ℕ → ℕ
+second_of w x = w % 1048576 + x % 4096 * 1048576
+
+-- The data with this value there.
+unfoldable pub put_value : List ℕ → ℕ → ℕ → Shape → ℕ → List ℕ
+put_value d i k s x =
+    cond (eqb k 9) (put_word (put_word d i (first_of (word d i s.big) x) false) (i + 4) (second_of (word d (i + 4) false) x) false) (put_word d i (put_one (word d i s.big) s x) s.big)
+
+abbrev pub place : ℕ → Shape → ℕ
+place i s = i / 2 ^ s.unit % 4294967296
+
+-- The data with the word at i changed, if it is one of j's.
+unfoldable pub step : List ℕ → ℕ → Jump → Shape → Bool → List ℕ
+step d i j s forth =
+    let x = signed (value d i j.shape s) (width s) in
+    cond (marked d i j s) (cond (eqb (signed x j.bits) x) (put_value d i j.shape s (signed (cond forth (x + place i s) (x + 4294967296 - place i s)) j.bits)) d) d
+
+-- ---- all of them
+
+abbrev pub words : ℕ → ℕ → Shape → ℕ
+words n k s = let size = cond (eqb k 9) 8 4 in cond (ltb n size) 0 ((n - size) / s.step + 1)
+
+-- The last n words, or rather those before them: n words from the start are left, and the last of these is the next one.
+unfoldable pub downs : ℕ → Jump → List ℕ → List ℕ
+downs zero j d = d
+downs (suc n) j d = downs n j (step d (n * (shape j.shape).step) j (shape j.shape) true)
+
+-- The first n words.
+unfoldable pub ups : ℕ → Jump → List ℕ → List ℕ
+ups zero j d = d
+ups (suc n) j d = step (ups n j d) (n * (shape j.shape).step) j (shape j.shape) false
+
+abbrev pub into : Jump → List ℕ → List ℕ
+into j d = downs (words (length d) j.shape (shape j.shape)) j d
+
+abbrev pub out_of : Jump → List ℕ → List ℕ
+out_of j d = ups (words (length d) j.shape (shape j.shape)) j d
+
+unfoldable pub forth : List Jump → List ℕ → List ℕ
+forth [] d = d
+forth (j ∷ all) d = forth all (into j d)
+
+unfoldable pub back : List Jump → List ℕ → List ℕ
+back [] d = d
+back (j ∷ all) d = out_of j (back all d)
+
+-- ---- which
+
+-- n classes more, of which none is below c.
+unfoldable pub marks : ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+marks zero c is l = Some (is, l)
+marks (suc n) c is l = follow (within 0 4095 l) (λ more. cond (leb 4096 (c + more.0)) None (marks n (c + more.0 + 1) (set is (c + more.0) 1) more.1))
+
+unfoldable pub classes : List ℕ → Option (List ℕ × List ℕ)
+classes l = follow (within 1 4096 l) (λ count. marks count.0 0 (replicate 4096 0) count.1)
+
+abbrev pub with_bits : ℕ → ℕ × List ℕ → Option (Jump × List ℕ)
+with_bits k bits = follow (classes bits.1) (λ is. Some (record { shape = k; bits = bits.0; is = is.0 }, is.1))
+
+abbrev pub with_shape : ℕ × List ℕ → Option (Jump × List ℕ)
+with_shape k = follow (within 2 (width (shape k.0)) k.1) (with_bits k.0)
+
+unfoldable pub jump : List ℕ → Option (Jump × List ℕ)
+jump l = follow (within 0 10 l) with_shape
+
+-- n more behind those in `all`.
+unfoldable pub some_more : ℕ → List Jump → List ℕ → Option (List Jump × List ℕ)
+some_more zero all l = Some (all, l)
+some_more (suc n) all l = follow (jump l) (λ j. some_more n (all ++ [ j.0 ]) j.1)
+
+unfoldable pub jumps : List ℕ → Option (List Jump × List ℕ)
+jumps l = follow (within 1 4 l) (λ many. some_more many.0 [] many.1)
+
+-- ---- for the contracts
+
+abbrev pub Bits : Jump → Type 0
+Bits j = (1 ≤ j.bits) × (j.bits ≤ 32)
+
+abbrev pub Each : List Jump → Type 0
+Each [] = ⊤
+Each (j ∷ all) = Bits j × Each all
+
+abbrev pub Sound : Option (Jump × ℕ) → Type 0
+Sound None = ⊤
+Sound (Some got) = Bits got.0
+
+abbrev pub All_sound : Option (List Jump × ℕ) → Type 0
+All_sound None = ⊤
+All_sound (Some got) = Each got.0

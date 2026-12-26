@@ -1,0 +1,387 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 21: `dc_lengthen` of `prototype/fast/decimals.h`. A program that keeps 10.970438 as a float of 32 bits and prints it as one of 64 writes
+//! 10.970438003540039. Each such number was stored with the fewest digits that lead to the same float. Here the float is worked out from them, and printed as
+//! that program did it. Everything is whole numbers, exactly.
+
+use blocks::join;
+use figures::{is_digit, written_on};
+use headers::{ahead, within};
+
+ghost { from native.List use drop };
+
+/// How the numbers of a text were printed.
+#[derive(Clone, Copy)]
+pub struct Form {
+    pub wide: bool,    // floats of 64 bits
+    pub style: u64,    // 0: as few digits as give the float back; 1: so many digits, without zeros at the end; 2: so many places
+    pub digits: usize, // how many
+}
+
+/// What the header says.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub form: Form,
+    pub marks: bool, // a mark stands before the numbers that were shortened, and not before the others
+    pub mark: u8,
+    pub size: usize, // how long the text is as it is stored
+}
+
+/// m / 10^k.
+#[derive(Clone, Copy)]
+struct Number {
+    m: u64,
+    k: usize,
+}
+
+/// m * 2^(e - 256), where m has 53 bits, or is 0.
+#[derive(Clone, Copy)]
+struct Real {
+    m: u64,
+    e: usize,
+}
+
+/// How the numbers of a text of n bytes were stored, and where the next path begins.
+pub fn way(r: &[u8], at: usize, n: usize) -> Option<(Way, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let (code, i) = within(r, at, 0, 131)?;
+    let (mark, i) = within(r, i, 0, 255)?;
+    let (size, i) = within(r, i, 1, (n as u64).saturating_sub(1))?;
+    Some((Way { form: form(code / 2), marks: code % 2 == 1, mark: mark as u8, size: size as usize }, i))
+}
+
+/// The forms are numbered: for floats of 32 and then of 64 bits, the fewest digits, 8 to 17 digits, and 1 to 22 places.
+fn form(code: u64) -> Form
+    ensures { result ≡ specs.form code }
+{
+    let c = code % 33;
+    Form { wide: code >= 33, style: if c == 0 { 0 } else if c <= 10 { 1 } else { 2 }, digits: (if c == 0 { 0 } else if c <= 10 { c + 7 } else { c - 10 }) as usize }
+}
+
+/// base^k, as numbers of 128 bits wrap.
+fn power(base: u64, k: usize) -> u128
+    ensures { result ≡ specs.power base k }
+{
+    let mut p: u128 = 1;
+    for i in 0..k {
+        p = p.wrapping_mul(base as u128);
+    }
+    p
+}
+
+/// How many bits x has.
+fn bits(x: u64) -> u32
+    ensures { result ≡ specs.bits 64 x }
+    ensures few { result ≤ 64 }
+{
+    let mut n = 0;
+    let mut x = x;
+    while x > 0 {
+        x = x / 2;
+        n += 1;
+    }
+    n
+}
+
+/// a / 2^k, rounded to the nearest, and to the even one of two that are as near. `rest`: a is a little more than it says.
+fn rounded(a: u128, k: u32, rest: bool) -> u128
+    ensures { result ≡ specs.rounded a k rest }
+{
+    if k < 1 || k > 127 {
+        return 0;
+    }
+    let low = a % (1u128 << k);
+    let half = 1u128 << (k - 1);
+    let m = a >> k;
+    if low > half || low == half && (rest || m % 2 == 1) { m.wrapping_add(1) } else { m }
+}
+
+/// The low 64 bits.
+fn lower(a: u128) -> u64
+    ensures { result ≡ a % 18446744073709551616 }
+{
+    (a % 18446744073709551616) as u64
+}
+
+/// The float next to x, of 24 or 53 bits.
+fn real(x: Number, wide: bool) -> Real
+    ensures { result ≡ specs.real x wide }
+{
+    if x.m == 0 || x.k > 22 {
+        return Real { m: 0, e: 256 };
+    }
+    let five = power(5, x.k);
+    let want: u32 = if wide { 53 } else { 24 };
+    let have = 55 + bits(lower(five));
+    let s = have.saturating_sub(bits(x.m)); // so that the quotient has 55 bits or more
+    let a = (x.m as u128) << s;
+    let q = a / five;
+    let cut = bits(lower(q)).saturating_sub(want);
+    let m = lower(rounded(q, cut, a % five > 0));
+    let up = m >> want > 0; // rounded up to a power of 2
+    let least = 53 - want;
+    Real { m: (if up { m / 2 } else { m }) << least, e: (256 + cut as usize + (if up { 1 } else { 0 })).saturating_sub(s as usize + x.k + least as usize) }
+}
+
+/// w * 10^places, rounded, if that has at most 19 digits.
+fn scaled(w: Real, places: usize) -> Option<u64>
+    ensures { result ≡ specs.scaled w places }
+{
+    if places > 22 || w.e > 267 {
+        return None;
+    }
+    let a = (w.m as u128).wrapping_mul(power(10, places));
+    let b = if w.e >= 256 {
+        let up = (w.e - 256) as u32;
+        if a >> (64 - up) > 0 {
+            return None;
+        }
+        a << up
+    } else {
+        rounded(a, (256 - w.e) as u32, false)
+    };
+    if b < 10000000000000000000 { Some(b as u64) } else { None }
+}
+
+/// x without zeros at the end but for the first place, which it has to have.
+fn trimmed(x: Number) -> Number
+    ensures { result ≡ specs.trimmed x.k x.m }
+{
+    let mut m = x.m;
+    let mut k = x.k;
+    while k > 1 && m % 10 == 0 {
+        m = m / 10;
+        k -= 1;
+    }
+    Number { m, k }
+}
+
+/// How many places w gets for so many digits. The power of ten below it is guessed, and may be one too many.
+fn guessed(w: Real, digits: usize) -> Option<usize>
+    requires { digits ≤ 22 }
+    ensures { result ≡ specs.guessed w digits }
+    ensures few { (k : ℕ) → result ≡ Some k → k ≤ 121 }
+{
+    if w.e > 267 {
+        return None;
+    }
+    let top = (w.e * 1233 + 158068) / 4096; // 100 more than the power of ten below it, or than the one before
+    if digits + 99 < top { None } else { Some(digits + 99 - top) }
+}
+
+/// The number of so many digits that is next to w.
+fn shown(w: Real, digits: usize) -> Option<Number>
+    requires { digits ≤ 22 }
+    ensures { result ≡ specs.shown w digits }
+{
+    if w.m == 0 {
+        return Some(Number { m: 0, k: 1 });
+    }
+    let k = guessed(w, digits)?;
+    if k < 1 {
+        return None;
+    }
+    let m = scaled(w, k)?;
+    if (m as u128) < power(10, digits) {
+        return Some(trimmed(Number { m, k }));
+    }
+    if k < 2 {
+        return None;
+    }
+    let m = scaled(w, k - 1)?;
+    Some(trimmed(Number { m, k: k - 1 }))
+}
+
+fn text(x: Number) -> Vec<u8>
+    ensures { result ≡ specs.text x }
+{
+    let mut to: Vec<u8> = Vec::new();
+    written_on(&mut to, x.m, x.k);
+    to
+}
+
+/// x as text, but for one with nothing behind its point.
+fn proper(x: Number) -> Option<Vec<u8>>
+    ensures { result ≡ specs.proper x }
+{
+    if x.k == 1 && x.m % 10 == 0 { None } else { Some(text(x)) }
+}
+
+/// Is w the float next to x?
+fn leads(x: Number, w: Real) -> bool
+    ensures { result ≡ specs.leads x w }
+{
+    let y = real(x, true);
+    y.m == w.m && y.e == w.e
+}
+
+/// The number of the fewest digits that leads to w, from 15 on.
+fn shortest(w: Real) -> Option<Number>
+    ensures { result ≡ specs.shortest w }
+{
+    let x = shown(w, 15)?;
+    if leads(x, w) {
+        return Some(x);
+    }
+    let x = shown(w, 16)?;
+    if leads(x, w) {
+        return Some(x);
+    }
+    shown(w, 17)
+}
+
+/// w as the program printed it, if that has places.
+fn printed(w: Real, f: Form) -> Option<Vec<u8>>
+    requires { f.digits ≤ 22 }
+    ensures { result ≡ specs.printed w f }
+{
+    if f.style == 2 {
+        let m = scaled(w, f.digits)?;
+        return Some(text(Number { m, k: f.digits }));
+    }
+    if w.m == 0 {
+        return None;
+    }
+    let x = if f.style == 1 { shown(w, f.digits) } else { shortest(w) }?;
+    proper(x)
+}
+
+/// Does c belong to a word? No number may stand next to such a byte.
+fn joins(c: u8) -> bool
+    ensures { result ≡ specs.joins c }
+{
+    is_digit(c) || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 46
+}
+
+/// Where the word ends that begins at i.
+fn ending(d: &[u8], i: usize) -> usize
+    requires { i ≤ length d.now }
+    ensures { result ≡ i + specs.reach (drop i d.now) }
+    ensures inside { result ≤ length d.now }
+{
+    let mut e = i;
+    while e < d.len() && joins(d[e]) {
+        e += 1;
+    }
+    e
+}
+
+/// The number that a word is, if it is written as numbers are, with at most 19 digits and a point between them.
+fn number(t: &[u8]) -> Option<Number>
+    ensures { result ≡ specs.number t.now }
+{
+    let n = t.len();
+    if n > 24 {
+        return None;
+    }
+    let mut point = n;
+    let mut m: u64 = 0;
+    let mut long: usize = 0; // the digits, without zeros in front
+    let mut i = 0;
+    while i < n {
+        let c = t[i];
+        if c == 46 && point == n {
+            point = i;
+        } else if is_digit(c) {
+            m = m.wrapping_mul(10).wrapping_add(c as u64 % 48);
+            if long > 0 || c != 48 {
+                long += 1;
+            }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if point < 1 || point + 1 >= n || point > 1 && ahead(t, 0, 0) == 48 || long > 18 {
+        return None;
+    }
+    Some(Number { m, k: n - point - 1 })
+}
+
+/// w, but some steps of its last bit off: 2 marks say +1, 3 say -1, 4 say +2 and so on.
+fn stepped(w: Real, marks: usize) -> Real
+    ensures { result ≡ specs.stepped w marks }
+{
+    if marks < 2 {
+        return w;
+    }
+    let by = (marks / 2) as u64;
+    Real { m: if marks % 2 == 0 { w.m.wrapping_add(by) } else { w.m.wrapping_sub(by) }, e: w.e }
+}
+
+/// How many marks stand at i.
+fn marks_at(d: &[u8], i: usize, mark: u8) -> usize
+    requires { i ≤ length d.now }
+    ensures { result ≡ specs.marks mark (drop i d.now) }
+    ensures inside { i + result ≤ length d.now }
+{
+    let mut e = i;
+    while e < d.len() && d[e] == mark {
+        e += 1;
+    }
+    e - i
+}
+
+/// What the word d stands for, behind so many marks, if it isn't itself.
+fn meant(t: &Way, d: &[u8], marks: usize) -> Option<Vec<u8>>
+    requires { t.now.form.digits ≤ 22 }
+    ensures { result ≡ specs.meant t.now d.now marks }
+{
+    if marks == (if t.marks { 0 } else { 1 }) {
+        return None;
+    }
+    let x = number(d)?;
+    printed(stepped(real(x, t.form.wide), marks), t.form)
+}
+
+/// Puts what stands at i behind `out`, and says where the next begins.
+fn step(t: &Way, d: &[u8], i: usize, room: usize, out: &mut Vec<u8>) -> Option<usize>
+    requires { (i < length d.now) × (t.now.form.digits ≤ 22) }
+    ensures given { (j : ℕ) → result ≡ Some j → specs.Did (specs.step t.now room (drop i d.now)) i out.old out.new j }
+    ensures refused { result ≡ None → specs.step t.now room (drop i d.now) ≡ None }
+{
+    let marks = marks_at(d, i, t.mark);
+    let i = i + marks;
+    if i >= d.len() || marks > 9 {
+        return None;
+    }
+    if !joins(d[i]) {
+        if marks > 0 || room < 1 {
+            return None;
+        }
+        out.push(d[i]);
+        return Some(i + 1);
+    }
+    let end = ending(d, i);
+    let word = &d[i..end];
+    if let Some(more) = meant(t, word, marks) {
+        if more.len() > room {
+            return None;
+        }
+        join(out, &more);
+        return Some(end);
+    }
+    if word.len() > room {
+        return None;
+    }
+    join(out, word);
+    Some(end)
+}
+
+/// The text of n bytes that was stored as d.
+pub fn restore(t: &Way, d: &[u8], n: usize) -> Option<Vec<u8>>
+    requires { t.now.form.digits ≤ 22 }
+    ensures { result ≡ specs.restore t.now n d.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        i = step(t, d, i, n - out.len(), &mut out)?;
+    }
+    if out.len() == n { Some(out) } else { None }
+}

@@ -1,0 +1,148 @@
+-- Lemmas for the proofs of this crate.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.last.specs as last
+from Rattle.last.types use Last
+from Rattle.parted.specs use cut, cuts, end, further, get, next_part, rest, restore, slice, with_cuts, with_input, with_more, with_sizes, with_stream, woven
+from Rattle.parted.types use Cuts
+from Rattle.reading.specs use follow, some, taken
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use leb, ltb
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length, length-drop, length-take, take
+from native.Nat use div-mul-le_self, le-div_iff_mul-le, le_trans, mul-div_left, mul-le-mul_left, mul-le-mul_right, mul-zero, zero-div
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub through : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+through x f a e = ap (λ x. follow x f) e
+
+pub stopped : {A B : Type 0} (x : Option A) (f : A → Option B) → x ≡ None → follow x f ≡ None
+stopped x f e = ap (λ x. follow x f) e
+
+pub rest-one : (j k n : ℕ) (c : Cuts) (sizes : List ℕ) (m : Last) (out l : List ℕ) → c.parts - suc j ≡ k →
+    rest (suc j) n c sizes m out l ≡ follow (next_part k n c sizes m out l) (λ r. rest j n c sizes m r.0 r.1)
+unfolding rest
+rest-one j k n c sizes m out l e = ap (λ k. follow (next_part k n c sizes m out l) (λ r. rest j n c sizes m r.0 r.1)) e
+
+pub rest-next : (k n : ℕ) (c : Cuts) (sizes : List ℕ) (m : Last) (out l : List ℕ) → k < c.parts →
+    rest (c.parts - k) n c sizes m out l ≡ follow (next_part k n c sizes m out l) (λ r. rest (c.parts - (k + 1)) n c sizes m r.0 r.1)
+rest-next k n c sizes m out l h =
+    let left : c.parts - k ≡ suc (c.parts - (k + 1)) = omega in
+    ap (λ j. rest j n c sizes m out l) left ∙ rest-one (c.parts - (k + 1)) k n c sizes m out l omega
+
+pub rest-none : (k n : ℕ) (c : Cuts) (sizes : List ℕ) (m : Last) (out l : List ℕ) → c.parts ≤ k → rest (c.parts - k) n c sizes m out l ≡ Some (out, l)
+unfolding rest
+rest-none k n c sizes m out l h = let none : c.parts - k ≡ 0 = omega in ap (λ j. rest j n c sizes m out l) none
+
+pub woven-next : (k n : ℕ) (c : Cuts) (from : List ℕ) →
+    woven (k + 1) n c from
+      ≡ (woven k n c from ++ slice (c.first + cut n c (k - 1)) (c.first + cut n c k) from) ++ slice (k * (c.first / c.places)) (k * (c.first / c.places) + c.first / c.places) from
+unfolding woven
+woven-next k n c from = let next : k + 1 ≡ suc k = omega in ap (λ k. woven k n c from) next
+
+pub woven-none : (n : ℕ) (c : Cuts) (from : List ℕ) → woven 0 n c from ≡ []
+unfolding woven
+woven-none n c from = refl
+
+-- The places are as long as the first part.
+pub evenly : (f p : ℕ) → 0 < p → f % p ≡ 0 → f * 4096 / p * p ≡ f * 4096
+evenly f p h e =
+    let whole : f ≡ f / p * p = grind in
+    let more : f * 4096 ≡ f / p * 4096 * p = omega whole in
+    let each : f * 4096 / p ≡ f / p * 4096 = ap (λ x. x / p) more ∙ mul-div_left (f / p * 4096) h in
+    ap (λ x. x * p) each ∙ sym more
+
+pub further-none : (size : ℕ) (m : Last) (first len : ℕ) (out l : List ℕ) → taken size l ≡ None → further size m first len out l ≡ None
+unfolding further
+further-none size m first len out l e = stopped (taken size l) (with_stream m first len out) e
+
+pub further-some : (size : ℕ) (m : Last) (first len : ℕ) (out l : List ℕ) (d : List ℕ × List ℕ) → taken size l ≡ Some d →
+    further size m first len out l ≡ with_stream m first len out d
+unfolding further
+further-some size m first len out l d e = through (taken size l) (with_stream m first len out) d e
+
+-- ---- where the parts end
+
+pub less : (a b d : ℕ) → a ≤ b → 0 < d → a / d ≤ b / d
+less a b d h pos = (le-div_iff_mul-le pos).1 (le_trans (div-mul-le_self a d) h)
+
+pub end-first : (n : ℕ) (c : Cuts) → (c.parts ≡ 1 → c.first ≡ n) → 1 ≤ c.parts → end n c 1 ≡ c.first
+unfolding end
+end-first n c whole some =
+    let none : (n - c.first) / 4096 * (1 - 1) / (c.parts - 1) ≡ 0 =
+          ap (λ x. x / (c.parts - 1)) (mul-zero ((n - c.first) / 4096)) ∙ zero-div (c.parts - 1) in
+    let cases : (c.parts ≡ 1) ⊎ (1 < c.parts) = omega in
+    elim cases [
+      inl one ↦ ap (λ p. cond (leb p 1) n (c.first + (n - c.first) / 4096 * (1 - 1) / (c.parts - 1) * 4096)) one ∙ sym (whole one)
+    | inr more ↦ ap (λ b. cond b n (c.first + (n - c.first) / 4096 * (1 - 1) / (c.parts - 1) * 4096)) (let no : leb c.parts 1 ≡ false = grind in no)
+        ∙ ap (λ x. c.first + x * 4096) none ∙ (let same : c.first + 0 * 4096 ≡ c.first = omega in same)
+    ]
+
+pub end-grows : (n : ℕ) (c : Cuts) (k : ℕ) → 1 ≤ k → end n c k ≤ n → end n c k ≤ end n c (k + 1)
+unfolding end
+end-grows n c k some inside =
+    let cases : (c.parts ≤ k + 1) ⊎ (k + 1 < c.parts) = omega in
+    elim cases [
+      inl last ↦ subst (λ b. end n c k ≤ cond b n (c.first + (n - c.first) / 4096 * (k + 1 - 1) / (c.parts - 1) * 4096))
+        (let yes' : true ≡ leb c.parts (k + 1) = grind in yes') inside
+    | inr more ↦
+        let x = (n - c.first) / 4096 in
+        let further : x * (k - 1) / (c.parts - 1) ≤ x * (k + 1 - 1) / (c.parts - 1) =
+              less (x * (k - 1)) (x * (k + 1 - 1)) (c.parts - 1) (mul-le-mul_left x omega) omega in
+        let one : leb c.parts k ≡ false = grind in
+        let two : leb c.parts (k + 1) ≡ false = grind in
+        grind_qf only (further, one, two)
+    ]
+
+pub end-last : (n : ℕ) (c : Cuts) (k : ℕ) → c.parts ≤ k → end n c k ≡ n
+unfolding end
+end-last n c k h = let yes' : leb c.parts k ≡ true = grind in ap (λ b. cond b n (c.first + (n - c.first) / 4096 * (k - 1) / (c.parts - 1) * 4096)) yes'
+
+pub held : {A : Type 0} (l : List A) (i : ℕ) (d v : A) → get_elem? l i ≡ Some v → get_or l i d ≡ v
+held [] i d v e = absurd (cc e)
+held (x ∷ l) zero d v e = cc e
+held (x ∷ l) (suc i) d v e = held l i d v e
+
+-- ---- the places that the first part was gathered from
+
+pub cut-none : (n : ℕ) (c : Cuts) → cut n c 0 ≡ 0
+cut-none n c =
+    ap (λ x. x / c.places * 4096) (mul-zero ((n - c.first) / 4096)) ∙ ap (λ x. x * 4096) (zero-div c.places) ∙ (let same : 0 * 4096 ≡ 0 = refl in same)
+
+pub cut-grows : (n : ℕ) (c : Cuts) (j k : ℕ) → j ≤ k → 0 < c.places → cut n c j ≤ cut n c k
+cut-grows n c j k h pos = mul-le-mul_right 4096 (less ((n - c.first) / 4096 * j) ((n - c.first) / 4096 * k) c.places (mul-le-mul_left ((n - c.first) / 4096) h) pos)
+
+pub cut-inside : (n : ℕ) (c : Cuts) (k : ℕ) → k ≤ c.places → 0 < c.places → c.first ≤ n → c.first + cut n c k ≤ n
+cut-inside n c k h pos fits =
+    let x = (n - c.first) / 4096 in
+    let one : x * k / c.places ≤ x * c.places / c.places = less (x * k) (x * c.places) c.places (mul-le-mul_left x h) pos in
+    let two : x * c.places / c.places ≡ x = mul-div_left x pos in
+    let three : x * 4096 ≤ n - c.first = div-mul-le_self (n - c.first) 4096 in
+    let four : x * k / c.places ≤ x = subst (λ y. x * k / c.places ≤ y) two one in
+    omega only (four, three, fits)
+
+pub slice-long : (a b : ℕ) (l : List ℕ) → b ≤ length l → length (slice a b l) ≡ b - a
+slice-long a b l h = length-drop a (take b l) ∙ ap (λ n. n - a) (length-take b l ∙ (let same : min b (length l) ≡ b = grind in same))
+
+pub wide : (c : Cuts) (k : ℕ) → k < c.places → c.first / c.places * c.places ≡ c.first → k * (c.first / c.places) + c.first / c.places ≤ c.first
+wide c k h e =
+    let one : (k + 1) * (c.first / c.places) ≤ c.places * (c.first / c.places) = mul-le-mul_right (c.first / c.places) (let next : k + 1 ≤ c.places = omega in next) in
+    omega only (one, e)
+
+-- ---- all
+
+pub restore-large : (n list : ℕ) (l : List ℕ) → 2147483648 ≤ n → restore n list l ≡ None
+unfolding restore
+restore-large n list l h = grind_qf
+
+pub restore-cuts : (n list : ℕ) (l : List ℕ) → n < 2147483648 → restore n list l ≡ follow (cuts n l) (with_cuts n list)
+unfolding restore
+restore-cuts n list l h = grind_qf
+
+pub restore-input :
+    (n list : ℕ) (l : List ℕ) (c : Cuts × List ℕ) (sizes : List ℕ × List ℕ) (size : ℕ) → n < 2147483648 → cuts n l ≡ Some c → some c.0.parts [] c.1 ≡ sizes →
+      get sizes.0 0 ≡ size → restore n list l ≡ follow (taken size sizes.1) (with_input n list c.0 sizes.0)
+restore-input n list l c sizes size h e f g =
+    restore-cuts n list l h ∙ through (cuts n l) (with_cuts n list) c e ∙ ap (with_sizes n list c.0) f
+      ∙ ap (λ s. follow (taken s sizes.1) (with_input n list c.0 sizes.0)) g

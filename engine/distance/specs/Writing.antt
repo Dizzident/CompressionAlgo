@@ -1,0 +1,535 @@
+-- The other way: `comes-back` says that any bytes have a stream that gives them, and how long it is at most.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, bit, decoded, done
+from Rattle.choices.specs.Writing use Reach, reach-ask, reach-bind, reach-done, reach-less, stream-for
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.distance.specs use
+    Low, Ran, Small, all, all_runs, at, back, chance, coins, firsts, free, fresh, get, geti, halves, hear, learn, long, long_spot, lower, node, num, number, order, others, plain, ran, rank, rank_spot,
+    ranked, run, second, side, size, sized, wide
+from Rattle.distance.specs.Kinds use
+    Absent, Away, Below, Distinct, at-most, back-is, find, kinds, kinds-below, kinds-distinct, kinds-run, remove, remove-none, remove-other, split
+from Rattle.distance.specs.Steps use further, onward, runs-end, runs-lone
+from Rattle.distance.types use Heard, Past, Plan, Side, Spot, curves-RANKS, curves-RANK_WEIGHTS, curves-RUNS, curves-RUN_WEIGHTS, curves-SQUASH
+from Rattle.numbers.specs use size-bounds
+from Rattle.pixels.specs use float, ◌⊕◌, ◌⊗◌
+from Rattle.steps.specs use digit-num, digits-grow
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, pos, ℤ, ⊤, ◌+ℤ◌, ◌-ℤ◌, ◌⊎◌
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length, length-append, length-replicate, replicate, set
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt-le, div-le_self, pow-le-pow_right, pow-succ'
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+clamped : (p : ℤ) → cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p)) < 4096
+clamped p = grind
+
+chance-low : (f : Float) → chance f < 4096
+unfolding chance
+chance-low f =
+    let d = float_as_signed 32 (f ⊗ float 1127313944) in
+    clamped (geti curves-SQUASH (cond (ltb_ℤ d (pos 0 -ℤ pos 2047)) 1 (cond (ltb_ℤ (pos 2047) d) 4095 (positive_part (d +ℤ pos 2048)))))
+
+abbrev pub Gives : ℕ → Tree (ℕ × Side) → ℕ → Side → Type 0
+Gives n t v m = Reach n t (v, m)
+
+pub reach-node : (s : Spot) (i class : ℕ) (m : Side) (b : Bool) → (m' : Side) × Reach {A = Bool × Side} 1 (node s i class m) (b, m')
+unfolding node hear
+reach-node s i class m b =
+    let w = (class * 16 + s.set) * 5 in
+    let h = hear m s i w in
+    let m' = learn m s i w h b in
+    (m', reach-ask 0 h.p (λ b. done (b, learn m s i w h b)) b (b, m') (chance-low _) (reach-done 0 (b, m')))
+
+-- ---- numbers
+
+pub reach-sized : (n : ℕ) (s : Spot) (cap e k : ℕ) (m : Side) → k ≤ n → (m' : Side) × Gives n (sized n s cap e m) (e + k) m'
+unfolding sized
+reach-sized zero s cap e k m le = (m, subst (λ v. Gives 0 (done (e, m)) v m) (let q : e ≡ e + k = omega le in q) (reach-done 0 (e, m)))
+reach-sized (suc n) s cap e zero m le =
+    let i = cond (ltb (e - 1) cap) (e - 1) cap in
+    let one = reach-node s i i m false in
+    (one.0,
+     subst (λ v. Gives (suc n) (sized (suc n) s cap e m) v one.0) (let q : e ≡ e + 0 = omega in q) (reach-less (1 + 0) (suc n) (sized (suc n) s cap e m) (e, one.0) omega
+       (reach-bind 1 0 (node s i i m) (λ (r : Bool × Side). cond r.0 (sized n s cap (e + 1) r.1) (done (e, r.1))) (false, one.0) (e, one.0) one.1 (reach-done 0 (e, one.0)))))
+reach-sized (suc n) s cap e (suc k) m le =
+    let i = cond (ltb (e - 1) cap) (e - 1) cap in
+    let one = reach-node s i i m true in
+    let rest = reach-sized n s cap (e + 1) k one.0 (omega le) in
+    (rest.0,
+     reach-less (1 + n) (suc n) (sized (suc n) s cap e m) (e + suc k, rest.0) omega
+       (reach-bind 1 n (node s i i m) (λ (r : Bool × Side). cond r.0 (sized n s cap (e + 1) r.1) (done (e, r.1))) (true, one.0) (e + suc k, rest.0) one.1
+         (subst (λ v. Gives n (sized n s cap (e + 1) one.0) v rest.0) (let q : e + 1 + k ≡ e + suc k = omega in q) rest.1)))
+
+halved : (u n : ℕ) → u / 2 ^ suc n ≤ u / 2
+halved u n = subst (λ v. v ≤ u / 2) (div-div-eq-div-mul u 2 (2 ^ n) ∙ ap (λ x. u / x) (sym (pow-succ' 2 n))) (div-le_self (u / 2) (2 ^ n))
+
+digit : ℕ → ℕ → Bool
+digit u k = eqb (u / 2 ^ k % 2) 1
+
+grows : (u k : ℕ) → u / 2 ^ suc k * 2 + num (digit u k) ≡ u / 2 ^ k
+unfolding digit
+grows u k = ap (λ x. u / 2 ^ suc k * 2 + x) (digit-num (u / 2 ^ k)) ∙ digits-grow u k
+
+pub reach-lower :
+    (n i : ℕ) (s : Spot) (p : Plan) (part u : ℕ) (m : Side) → u < 2 ^ 32 → (m' : Side) × Gives n (lower n i s p part (u / 2 ^ n) m) u m'
+unfolding lower
+reach-lower zero i s p part u m lt = (m, subst (λ v. Gives 0 (done (v, m)) u m) (let e : u ≡ u / 2 ^ 0 = omega in e) (reach-done 0 (u, m)))
+reach-lower (suc n) i s p part u m lt =
+    let v = u / 2 ^ suc n in
+    let place = cond (ltb i 3) (p.high + part * 8 + v % 8) (p.low + part + 2) in
+    let class = p.class + part * 3 + cond (ltb i 2) i 2 in
+    let b = digit u n in
+    let one = reach-node s place class m b in
+    let rest = reach-lower n (suc i) s p part u one.0 lt in
+    let few : v < 2147483648 = omega (halved u n, lt) in
+    let e : u / 2 ^ n ≡ v % 2147483648 * 2 + num b = sym (ap (λ v. v * 2 + num b) (let q : v % 2147483648 ≡ v = omega few in q) ∙ grows u n) in
+    (rest.0,
+     reach-less (1 + n) (suc n) (lower (suc n) i s p part v m) (u, rest.0) omega
+       (reach-bind 1 n (node s place class m) (λ (r : Bool × Side). lower n (suc i) s p part (v % 2147483648 * 2 + num r.0) r.1) (b, one.0) (u, rest.0) one.1
+         (subst (λ v. Gives n (lower n (suc i) s p part v one.0) u rest.0) e rest.1)))
+
+-- Of two numbers, the lower one has no more bits.
+size-least : (a b : ℕ) → 0 < a → a ≤ b → size a ≤ size b
+size-least a b some le =
+    let x = size-bounds a some in
+    let y = size-bounds b (omega (some, le)) in
+    let cases : (size a ≤ size b) ⊎ (size b ≤ size a - 1) = omega in
+    elim cases [
+      | inl le ↦ le
+      | inr more ↦ absurd (omega (pow-le-pow_right {n = 2} omega {i = size b} {j = size a - 1} more, x.0, y.1, le))
+      ]
+
+-- What is below 2^k has no more than k bits.
+size-fits : (k v : ℕ) → v < 2 ^ k → size v ≤ k
+size-fits k zero lt = omega
+size-fits k (suc v) lt =
+    let x = size-bounds (suc v) omega in
+    let cases : (size (suc v) ≤ k) ⊎ (k ≤ size (suc v) - 1) = omega in
+    elim cases [
+      | inl le ↦ le
+      | inr more ↦ absurd (omega (pow-le-pow_right {n = 2} omega {i = k} {j = size (suc v) - 1} more, x.0, lt))
+      ]
+
+-- The highest bit alone.
+top-bit : (u : ℕ) → 0 < u → u / 2 ^ (size u - 1) ≡ 1
+top-bit u some =
+    let b = size-bounds u some in
+    let k = size u - 1 in
+    let e : size u ≡ suc k = omega b.2 in
+    let twice' : 2 ^ size u ≡ 2 * 2 ^ k = ap (λ s. 2 ^ s) e ∙ pow-succ' 2 k in div-eq_of_lt-le {k = 1} (2 ^ k) {m = u} (omega b.0) (omega (b.1, twice'))
+
+pub reach-number : (s : Spot) (p : Plan) (most u : ℕ) (m : Side) → 1 ≤ u → u ≤ most → most < 2 ^ 31 → (m' : Side) × Gives 70 (number s p most m) u m'
+unfolding number
+reach-number s p most zero m some le few = absurd omega
+reach-number s p most (suc zero) m some le few =
+    let one = reach-node s 0 0 m true in
+    (one.0,
+     reach-less (1 + 0) 70 (number s p most m) (1, one.0) omega
+       (reach-bind 1 0 (node s 0 0 m) (further s p most) (true, one.0) (1, one.0) one.1 (reach-done 0 (1, one.0))))
+reach-number s p most (suc (suc u')) m some le few =
+    let u = suc (suc u') in
+    let one = reach-node s 0 0 m false in
+    let least : size 2 ≤ size u = size-least 2 u omega omega in
+    let less : size u ≤ size most = size-least u most omega le in
+    let most' : size most ≤ 31 = size-fits 31 most few in
+    let two' : 2 ≤ size u = least in
+    let two = reach-sized (size most - 2) s p.cap 2 (size u - 2) one.0 (omega less) in
+    let e = size u in
+    let part = cond (ltb e p.cap) e p.cap - 2 in
+    let three = reach-lower (e - 1) 0 s p part u two.0 (omega (le, few)) in
+    let rest : Tree (ℕ × Side) = bind (sized (size most - 2) s p.cap 2 one.0) (λ e. lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1) in
+    let big : leb most 1 ≡ false = (leb-eq-false_iff most 1).1 (omega le) in
+    let last : Gives (e - 1) (lower (e - 1) 0 s p part 1 two.0) u three.0 = subst (λ v. Gives (e - 1) (lower (e - 1) 0 s p part v two.0) u three.0) (top-bit u omega) three.1 in
+    let after' : Gives (size most - 2 + (e - 1)) rest u three.0 =
+          reach-bind (size most - 2) (e - 1) (sized (size most - 2) s p.cap 2 one.0) (λ (e : ℕ × Side). lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1)
+            (e, two.0) (u, three.0) (subst (λ v. Gives (size most - 2) (sized (size most - 2) s p.cap 2 one.0) v two.0) (let q : 2 + (e - 2) ≡ e = omega two' in q) two.1) last in
+    let c : Bool → Tree (ℕ × Side) = λ b. cond b (done (1, one.0)) rest in
+    (three.0,
+     reach-less (1 + (size most - 2 + (e - 1))) 70 (number s p most m) (u, three.0) (omega (most', less))
+       (reach-bind 1 (size most - 2 + (e - 1)) (node s 0 0 m) (further s p most) (false, one.0) (u, three.0) one.1
+         (subst (λ t. Gives (size most - 2 + (e - 1)) t u three.0) (sym (ap c big)) after')))
+
+pub reach-plain : (n i : ℕ) (s : Spot) (u : ℕ) (m : Side) → u < 512 → (m' : Side) × Gives n (plain n i s (u / 2 ^ n) m) u m'
+unfolding plain
+reach-plain zero i s u m lt = (m, subst (λ v. Gives 0 (done (v, m)) u m) (let e : u ≡ u / 2 ^ 0 = omega in e) (reach-done 0 (u, m)))
+reach-plain (suc n) i s u m lt =
+    let v = u / 2 ^ suc n in
+    let b = digit u n in
+    let one = reach-node s (v % 256 + 96) (33 + i) m b in
+    let rest = reach-plain n (suc i) s u one.0 lt in
+    let few : v < 256 = omega (halved u n, lt) in
+    let e : u / 2 ^ n ≡ v % 256 * 2 + num b = sym (ap (λ v. v * 2 + num b) (let q : v % 256 ≡ v = omega few in q) ∙ grows u n) in
+    (rest.0,
+     reach-less (1 + n) (suc n) (plain (suc n) i s v m) (u, rest.0) omega
+       (reach-bind 1 n (node s (v % 256 + 96) (33 + i) m) (λ (r : Bool × Side). plain n (suc i) s (v % 256 * 2 + num r.0) r.1) (b, one.0) (u, rest.0) one.1
+         (subst (λ v. Gives n (plain n (suc i) s v one.0) u rest.0) e rest.1)))
+
+-- ---- the order of the bytes
+
+-- A bit whose chance is a share of 4096.
+fair-low : (p : ℕ) → cond (ltb p 1) 1 (cond (ltb 4095 p) 4095 p) < 4096
+fair-low p = grind
+
+reach-second : (a b : ℕ) (up : Bool) → cond up (0 < b) (0 < a) → Reach 1 (second a b) up
+unfolding second
+reach-second a b up h = go (eqb a 0) refl (eqb b 0) refl
+  where
+    p : ℕ
+    p = b * 4096 / (a + b)
+    q : ℕ
+    q = cond (ltb p 1) 1 (cond (ltb 4095 p) 4095 p)
+    named-bit : (up : Bool) → Reach 1 (bit q) up
+    named-bit up = reach-ask 0 q (λ b. done b) up up (fair-low p) (reach-done 0 up)
+    go : (x : Bool) → eqb a 0 ≡ x → (y : Bool) → eqb b 0 ≡ y → Reach 1 (cond x (done true) (cond y (done false) (bit q))) up
+    go true ex y ey = one up h
+      where
+        one : (up : Bool) → cond up (0 < b) (0 < a) → Reach 1 (done true) up
+        one true h = reach-done 1 true
+        one false h = absurd (omega (h, (eqb-eq-true_iff a 0).0 ex))
+    go false ex true ey = two up h
+      where
+        two : (up : Bool) → cond up (0 < b) (0 < a) → Reach 1 (done false) up
+        two true h = absurd (omega (h, (eqb-eq-true_iff b 0).0 ey))
+        two false h = reach-done 1 false
+    go false ex false ey = named-bit up
+
+free-some : (used : List ℕ) (from' n b : ℕ) → get used b ≡ 0 → from' ≤ b → b < from' + n → 0 < free used from' n
+unfolding free
+free-some used from' zero b none le lt = absurd omega
+free-some used from' (suc n) b none le lt =
+    let cases : (b < from' + n) ⊎ (b ≡ from' + n) = omega in
+    elim cases [
+      | inl less ↦ omega (free-some used from' n b none le less)
+      | inr e ↦ let one : cond {A = ℕ} (eqb (get used (from' + n)) 0) 1 0 ≡ 1 = ap (λ v. cond v 1 0) ((eqb-eq-true_iff (get used (from' + n)) 0).1 (ap (get used) (sym e) ∙ none)) in omega one
+      ]
+
+reach-halves : (n lo half b : ℕ) (used : List ℕ) → get used b ≡ 0 → 2 * half ≡ 2 ^ n ⊎ ((n ≡ 0) × (half ≡ 0)) → lo ≤ b → b < lo + 2 ^ n → Reach n (halves n lo half used) b
+unfolding halves
+reach-halves zero lo half b used none e le lt = subst (λ v. Reach 0 (done lo) v) (let q : lo ≡ b = omega (le, lt) in q) (reach-done 0 lo)
+reach-halves (suc n) lo half b used none e le lt =
+    let h : half ≡ 2 ^ n = elim e [ inl e ↦ omega (e, pow-succ' 2 n) | inr no' ↦ absurd omega ] in
+    let up : (b < lo + half) ⊎ (lo + half ≤ b) = omega in
+    let f : Bool → Tree ℕ = λ u. halves n (lo + cond u half 0) (half / 2) used in
+    let small : (2 * (half / 2) ≡ 2 ^ n) ⊎ ((n ≡ 0) × (half / 2 ≡ 0)) = halving n half h in
+    reach-less (1 + n) (suc n) (halves (suc n) lo half used) b omega
+      ( elim up [
+          | inl low ↦
+            reach-bind 1 n (second (free used lo half) (free used (lo + half) half)) f false b
+              (reach-second (free used lo half) (free used (lo + half) half) false (free-some used lo half b none le low)) (reach-halves n (lo + 0) (half / 2) b used none small (omega le) (omega (low, h)))
+          | inr high ↦
+            reach-bind 1 n (second (free used lo half) (free used (lo + half) half)) f true b
+              (reach-second (free used lo half) (free used (lo + half) half) true (free-some used (lo + half) half b none high (omega (lt, h, pow-succ' 2 n))))
+              (reach-halves n (lo + half) (half / 2) b used none small high (omega (lt, h, pow-succ' 2 n)))
+          ] )
+  where
+    halving : (n half : ℕ) → half ≡ 2 ^ n → (2 * (half / 2) ≡ 2 ^ n) ⊎ ((n ≡ 0) × (half / 2 ≡ 0))
+    halving zero half h = inr (refl, omega h)
+    halving (suc n) half h = inl (omega (h, pow-succ' 2 n))
+
+reach-named : (used : List ℕ) (b : ℕ) → get used b ≡ 0 → b < 256 → Reach 8 (halves 8 0 128 used) b
+reach-named used b none lt = reach-halves 8 0 128 b used none (inl refl) omega lt
+
+pub reach-coins : (n u : ℕ) → u < 256 → Reach n (coins n (u / 2 ^ n)) u
+unfolding coins
+reach-coins zero u lt = subst (λ v. Reach 0 (done v) u) (let e : u ≡ u / 2 ^ 0 = omega in e) (reach-done 0 u)
+reach-coins (suc n) u lt =
+    let v = u / 2 ^ suc n in
+    let few : v < 128 = omega (halved u n, lt) in
+    let e : u / 2 ^ n ≡ v % 128 * 2 + num (digit u n) = sym (ap (λ v. v * 2 + num (digit u n)) (let q : v % 128 ≡ v = omega few in q) ∙ grows u n) in
+    reach-ask n 2048 (λ b. coins n (v % 128 * 2 + num b)) (digit u n) u omega (subst (λ v. Reach n (coins n v) u) e (reach-coins n u lt))
+
+-- That none of these bytes was used.
+abbrev pub Unused : List ℕ → List ℕ → Type 0
+Unused used [] = ⊤
+Unused used (b ∷ l) = (get used b ≡ 0) × Unused used l
+
+get-set-other : (l : List ℕ) (i j v : ℕ) → (j ≡ i → ⊥) → get (set l i v) j ≡ get l j
+get-set-other [] i j v n = refl
+get-set-other (x ∷ l) zero zero v n = absurd (n refl)
+get-set-other (x ∷ l) zero (suc j) v n = refl
+get-set-other (x ∷ l) (suc i) zero v n = refl
+get-set-other (x ∷ l) (suc i) (suc j) v n = get-set-other l i j v (λ e. n (ap suc e))
+
+unused-set : (used : List ℕ) (b : ℕ) (l : List ℕ) → Absent b l → Unused used l → Unused (set used b 1) l
+unused-set used b [] a u = tt
+unused-set used b (x ∷ l) a u = (get-set-other used b x 1 a.0 ∙ u.0, unused-set used b l a.1 u.1)
+
+-- Any different bytes can be told first; the others follow, whatever they are.
+pub reach-firsts : (f used l : List ℕ) → Distinct f → Below 256 f → Unused used f → (r : List ℕ) × Reach (8 * length f) (firsts (length f) used l) (l ++ (f ++ r))
+unfolding firsts
+reach-firsts [] used l d b u = (others 256 used, reach-done 0 (l ++ others 256 used))
+reach-firsts (x ∷ f) used l d b u =
+    let rest = reach-firsts f (set used x 1) (l ++ [ x ]) d.1 b.1 (unused-set used x f d.0 u.1) in
+    let n = length f in
+    (rest.0,
+     reach-less (8 + 8 * n) (8 * suc n) (firsts (suc n) used l) (l ++ ((x ∷ f) ++ rest.0)) omega
+       (reach-bind 8 (8 * n) (halves 8 0 128 used) (λ b. firsts n (set used b 1) (l ++ [ b ])) x (l ++ ((x ∷ f) ++ rest.0)) (reach-named used x u.0 b.0)
+         (subst (λ v. Reach (8 * n) (firsts n (set used x 1) (l ++ [ x ])) v) (append_assoc l [ x ] (f ++ rest.0)) rest.1)))
+
+zeros : (n b : ℕ) → get (replicate n 0) b ≡ 0
+unfolding replicate
+zeros zero b = refl
+zeros (suc n) zero = refl
+zeros (suc n) (suc b) = zeros n b
+
+unused-zero : (n : ℕ) (l : List ℕ) → Unused (replicate n 0) l
+unused-zero n [] = tt
+unused-zero n (b ∷ l) = (zeros n b, unused-zero n l)
+-- ---- the runs
+
+pub reach-rank : (p : Past) (m : Side) (v : ℕ) → p.live ≤ 256 → 1 ≤ v → v ≤ p.live → (m' : Side) × Gives 70 (rank p m) v m'
+unfolding rank
+reach-rank p m v few some le = go (leb 32 p.mean)
+  where
+    k : ℕ
+    k = size (p.live - 1)
+    s : Spot
+    s = rank_spot p
+    t : Tree (ℕ × Side)
+    t = bind (plain k 0 s 1 m) (λ r. done (r.0 - 2 ^ cond (ltb k 63) k 63 + 1, r.1))
+    N : Plan
+    N = record { cap = 9; high = 16; low = 80; class = 9 }
+    go : (b : Bool) → (m' : Side) × Gives 70 (cond b t (number s N p.live m)) v m'
+    go false = reach-number s N p.live v m some le (omega few)
+    go true =
+        let small : k ≤ 8 = size-fits 8 (p.live - 1) (omega few) in
+        let c : cond (ltb k 63) k 63 ≡ k = ap (λ b. cond b k 63) ((ltb-eq-true_iff k 63).1 (omega small)) in
+        let up : v - 1 < 2 ^ k = below-size (p.live - 1) (v - 1) (omega le) in
+        let most' : 2 ^ k ≤ 256 = pow-le-pow_right {n = 2} omega {i = k} {j = 8} small in
+        let u = 2 ^ k + (v - 1) in
+        let one : u / 2 ^ k ≡ 1 = div-eq_of_lt-le {k = 1} (2 ^ k) {m = u} omega (omega up) in
+        let r = reach-plain k 0 s u m (omega (up, most')) in
+        let back' : u - 2 ^ cond (ltb k 63) k 63 + 1 ≡ v = ap (λ c. u - 2 ^ c + 1) c ∙ omega some in
+        (r.0,
+         reach-less (k + 0) 70 t (v, r.0) (omega small)
+           (reach-bind k 0 (plain k 0 s 1 m) (λ (r : ℕ × Side). done (r.0 - 2 ^ cond (ltb k 63) k 63 + 1, r.1)) (u, r.0) (v, r.0)
+             (subst (λ w. Gives k (plain k 0 s w m) u r.0) one r.1)
+             (subst (λ w. Gives 0 (done (u - 2 ^ cond (ltb k 63) k 63 + 1, r.0)) w r.0) back' (reach-done 0 (u - 2 ^ cond (ltb k 63) k 63 + 1, r.0)))))
+      where
+        below-size : (n v : ℕ) → v ≤ n → v < 2 ^ size n
+        below-size zero v le = omega le
+        below-size (suc n) v le = omega ((size-bounds (suc n) omega).1, le)
+
+pub reach-long : (p : Past) (ch v room len : ℕ) (m : Side) → 1 ≤ len → len ≤ room → room < 2 ^ 31 → (m' : Side) × Gives 70 (long p ch v room m) len m'
+unfolding long
+reach-long p ch v room len m some le few =
+    reach-number (long_spot p ch v) (record { cap = 17; high = 24; low = 152; class = 18 }) (cond (ltb room 2147483647) room 2147483647) len m some (grind (le, few)) (grind few)
+
+pub reach-run :
+    (left : ℕ) (p : Past) (ranks runs : Side) (v len : ℕ) → p.live ≤ 256 → 1 ≤ v → v ≤ p.live → 1 ≤ len → len ≤ left → left < 2 ^ 31 →
+      let ch = get p.order 0 in (a : Side) × (b : Side) × Reach {A = Ran} 140 (run left p ranks runs) (len, ran (ranked p ch v) ch v len, a, b)
+unfolding run
+reach-run left p ranks runs v len few v1 vl l1 ll big =
+    let ch = get p.order 0 in
+    let q : ℕ × Side → Past = λ v. ranked p ch v.0 in
+    let one = reach-rank p ranks v few v1 vl in
+    let two = reach-long (ranked p ch v) ch v left len runs l1 ll big in
+    let end' : ℕ × Side → ℕ × Side → Ran = λ v l. (cond (ltb l.0 left) l.0 left, ran (q v) ch v.0 (cond (ltb l.0 left) l.0 left), v.1, l.1) in
+    let c : cond (ltb len left) len left ≡ len = grind ll in
+    let e : end' (v, one.0) (len, two.0) ≡ (len, ran (ranked p ch v) ch v len, one.0, two.0) =
+          ap (λ (n : ℕ). let r : Ran = (n, ran (ranked p ch v) ch v n, one.0, two.0) in r) c in
+    (one.0, two.0,
+     reach-bind 70 70 (rank p ranks) (λ v. bind (long (q v) ch v.0 left runs) (λ l. done (end' v l))) (v, one.0) (len, ran (ranked p ch v) ch v len, one.0, two.0) one.1
+       (reach-bind 70 0 (long (ranked p ch v) ch v left runs) (λ l. done (end' (v, one.0) l)) (len, two.0) (len, ran (ranked p ch v) ch v len, one.0, two.0) two.1
+         (subst (λ (r : Ran). Reach 0 (done (end' (v, one.0) (len, two.0))) r) e (reach-done 0 (end' (v, one.0) (len, two.0))))))
+
+-- ---- all runs
+
+runs-is :
+    (n left : ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) → 0 < left → 1 < p.live →
+      all_runs (suc n) left p ranks runs out ≡ bind (run left p ranks runs) (onward n left p out)
+unfolding all_runs
+runs-is n left p ranks runs out some more =
+    let t = bind (run left p ranks runs) (onward n left p out) in
+    let lone : Tree (List ℕ) = done (out ++ replicate left (get p.order 0)) in
+    let c : Bool → Bool → Tree (List ℕ) = λ a b. cond a (done out) (cond b lone t) in
+    ap (λ a. c a (leb p.live 1)) ((eqb-eq-false_iff left 0).1 (omega some)) ∙ ap (c false) ((leb-eq-false_iff p.live 1).1 (omega more))
+
+after-order : (p : Past) (ch v len : ℕ) → (ran (ranked p ch v) ch v len).order ≡ back p.order (cond (leb p.live v) (p.live - 1) v)
+unfolding ran ranked
+after-order p ch v len = refl
+
+after-live : (p : Past) (ch v len : ℕ) → (ran (ranked p ch v) ch v len).live ≡ cond (leb p.live v) (p.live - 1) p.live
+unfolding ran ranked
+after-live p ch v len = refl
+
+kinds-none : kinds [] ≡ []
+unfolding kinds
+kinds-none = refl
+
+-- What stands in front, and how much of it still comes, is what the rest of the data says.
+abbrev pub Ready : List ℕ → List ℕ → Past → Type 0
+Ready l tail p = (p.order ≡ kinds l ++ tail) × (p.live ≡ length (kinds l))
+
+-- After a run of x, the data r follows. That tells the run's rank, and the order behind it is right again.
+abbrev pub Turn : ℕ → List ℕ → List ℕ → Past → Type 0
+Turn x r tail p = (v : ℕ) × (1 ≤ v) × (v ≤ p.live) × (tail' : List ℕ) × ((len : ℕ) → Ready r tail' (ran (ranked p x v) x v len))
+
+first-kind : (y : ℕ) (r : List ℕ) → kinds (y ∷ r) ≡ y ∷ remove y (kinds r)
+unfolding kinds
+first-kind y r = refl
+
+turn : (x y : ℕ) (r : List ℕ) (tail : List ℕ) (p : Past) → (y ≡ x → ⊥) → p.order ≡ x ∷ remove x (kinds (y ∷ r)) ++ tail → p.live ≡ suc (length (remove x (kinds (y ∷ r)))) →
+    Turn x (y ∷ r) tail p
+turn x y r tail p other o l = go (find x (y ∷ r))
+  where
+    d : List ℕ
+    d = y ∷ r
+    go : ((a : List ℕ) × (b : List ℕ) × (kinds d ≡ a ++ x ∷ b) × (remove x (kinds d) ≡ a ++ b)) ⊎ (remove x (kinds d) ≡ kinds d) → Turn x d tail p
+    go (inl h) =
+        let a = h.0 in
+        let b = h.1 in
+        let v = length a in
+        let long' : p.live ≡ suc (v + length b) = l ∙ ap (λ l. suc (length l)) h.3 ∙ ap suc (length-append a b) in
+        let some : 1 ≤ v = begun a b (sym (first-kind y r) ∙ h.2) in
+        let c : leb p.live v ≡ false = (leb-eq-false_iff p.live v).1 (omega long') in
+        let o' : p.order ≡ x ∷ a ++ (b ++ tail) = o ∙ ap (λ l. x ∷ l ++ tail) h.3 ∙ ap (λ l. x ∷ l) (append_assoc a b tail) in
+        let new : back p.order (cond (leb p.live v) (p.live - 1) v) ≡ kinds d ++ tail =
+              ap (λ c. back p.order (cond c (p.live - 1) v)) c ∙ ap (λ o. back o v) o' ∙ back-is x a (b ++ tail) ∙ sym (append_assoc a (x ∷ b) tail)
+                ∙ ap (λ l. l ++ tail) (sym h.2) in
+        let live' : length (kinds d) ≡ suc (v + length b) = ap length h.2 ∙ length-append a (x ∷ b) ∙ omega in
+        (v, some, omega long', tail, λ len. (after-order p x v len ∙ new, after-live p x v len ∙ ap (λ c. cond c (p.live - 1) p.live) c ∙ long' ∙ sym live'))
+      where
+        begun : (a b : List ℕ) → y ∷ remove y (kinds r) ≡ a ++ x ∷ b → 1 ≤ length a
+        begun [] b e = absurd (other (ap (λ l. get l 0) e))
+        begun (z ∷ a) b e = omega
+    go (inr h) =
+        let k = length (kinds d) in
+        let long' : p.live ≡ suc k = l ∙ ap (λ l. suc (length l)) h in
+        let v = p.live in
+        let c : leb p.live v ≡ true = (leb-eq-true_iff p.live v).1 omega in
+        let e : p.live - 1 ≡ k = omega long' in
+        let new : back p.order (cond (leb p.live v) (p.live - 1) v) ≡ kinds d ++ x ∷ tail =
+              ap (λ c. back p.order (cond c (p.live - 1) v)) c ∙ ap (λ i. back p.order i) e ∙ ap (λ o. back o k) (o ∙ ap (λ l. x ∷ l ++ tail) h) ∙ back-is x (kinds d) tail in
+        (v, omega long', omega, x ∷ tail, λ len. (after-order p x v len ∙ new, after-live p x v len ∙ ap (λ c. cond c (p.live - 1) p.live) c ∙ e))
+
+abbrev pub Runs : ℕ → Type 0
+Runs n =
+    (l tail : List ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) → length l ≤ n → length l < 2 ^ 31 → p.live ≤ 256 → Ready l tail p →
+      Reach (140 * n) (all_runs n (length l) p ranks runs out) (out ++ l)
+
+times-more : (k x : ℕ) (r : List ℕ) → replicate (suc k) x ++ r ≡ x ∷ replicate k x ++ r
+unfolding replicate
+times-more k x r = refl
+
+-- A run of x, and then data that begins with another byte.
+one-run :
+    (n k x y : ℕ) (r tail : List ℕ) (p : Past) (ranks runs : Side) (out : List ℕ) → Runs n → (y ≡ x → ⊥) → suc k + length (y ∷ r) ≤ suc n → suc k + length (y ∷ r) < 2 ^ 31 → p.live ≤ 256 →
+      p.order ≡ x ∷ remove x (kinds (y ∷ r)) ++ tail → p.live ≡ suc (length (remove x (kinds (y ∷ r)))) →
+      Reach (140 * suc n) (all_runs (suc n) (suc k + length (y ∷ r)) p ranks runs out) (out ++ (replicate (suc k) x ++ y ∷ r))
+one-run n k x y r tail p ranks runs out rest away fits big few o l =
+    let d = y ∷ r in
+    let left = suc k + length d in
+    let len = suc k in
+    let t = turn x y r tail p away o l in
+    let v = t.0 in
+    let some : 1 ≤ length (remove x (kinds d)) = omega (ap length (ap (remove x) (first-kind y r) ∙ remove-other x y (remove y (kinds r)) away)) in
+    let one = reach-run left p ranks runs v len few t.1 t.2 omega omega big in
+    let first : get p.order 0 ≡ x = ap (λ l. get l 0) o in
+    let q = ran (ranked p x v) x v len in
+    let ready = t.4 len in
+    let one' : Reach {A = Ran} 140 (run left p ranks runs) (len, q, one.0, one.1) =
+          subst (λ ch. Reach {A = Ran} 140 (run left p ranks runs) (len, ran (ranked p ch v) ch v len, one.0, one.1)) first one.2 in
+    let few' : q.live ≤ 256 = let e = after-live p x v len in grind only (e, few) in
+    let next = rest d t.3 q one.0 one.1 (out ++ replicate len x) (omega fits) (omega big) few' ready in
+    let room : length d ≡ left - len = omega in
+    let next' : Reach (140 * n) (onward n left p out (len, q, one.0, one.1)) (out ++ (replicate len x ++ d)) =
+          subst (λ v. Reach (140 * n) (onward n left p out (len, q, one.0, one.1)) v) (append_assoc out (replicate len x) d)
+            ( subst (λ ch. Reach (140 * n) (all_runs n (left - len) q one.0 one.1 (out ++ replicate len ch)) ((out ++ replicate len x) ++ d)) (sym first)
+                (subst (λ m. Reach (140 * n) (all_runs n m q one.0 one.1 (out ++ replicate len x)) ((out ++ replicate len x) ++ d)) room next) ) in
+    subst (λ t. Reach (140 * suc n) t (out ++ (replicate len x ++ d))) (sym (runs-is n left p ranks runs out omega (omega (l, some))))
+      ( reach-less (140 + 140 * n) (140 * suc n) (bind (run left p ranks runs) (onward n left p out)) (out ++ (replicate len x ++ d)) omega
+          (reach-bind 140 (140 * n) (run left p ranks runs) (onward n left p out) (len, q, one.0, one.1) (out ++ (replicate len x ++ d)) one' next') )
+
+pub reach-runs : (n : ℕ) → Runs n
+reach-runs n [] tail p ranks runs out fits big few h =
+    reach-less 0 (140 * n) (all_runs n 0 p ranks runs out) (out ++ []) omega
+      (subst (λ t. Reach 0 t (out ++ [])) (sym (runs-end n 0 p ranks runs out refl)) (subst (λ v. Reach 0 (done out) v) (sym (append-nil out)) (reach-done 0 out)))
+reach-runs zero (x ∷ l) tail p ranks runs out fits big few h = absurd (omega fits)
+reach-runs (suc n) (x ∷ l) tail p ranks runs out fits big few h = go s.1 s.2 s.3 (reach-runs n)
+  where
+    s : (k : ℕ) × (r : List ℕ) × (l ≡ replicate k x ++ r) × Away x r
+    s = split x l
+    k : ℕ
+    k = s.0
+    left : ℕ
+    left = suc (length l)
+    front : (r : List ℕ) → l ≡ replicate k x ++ r → kinds (x ∷ l) ≡ x ∷ remove x (kinds r)
+    front r e = first-kind x l ∙ ap (λ l. x ∷ remove x (kinds l)) e ∙ ap (λ l. x ∷ l) (kinds-run x k r)
+    go : (r : List ℕ) → l ≡ replicate k x ++ r → Away x r → Runs n → Reach (140 * suc n) (all_runs (suc n) left p ranks runs out) (out ++ x ∷ l)
+    go [] e away rest =
+        let none : kinds (x ∷ l) ≡ [ x ] = front [] e ∙ ap (λ l. x ∷ remove x l) no-kinds ∙ ap (λ l. x ∷ l) (remove-none x) in
+        let one : p.live ≡ 1 = h.1 ∙ ap length none in
+        let ch : get p.order 0 ≡ x = ap (λ l. get l 0) (h.0 ∙ ap (λ l. l ++ tail) none) in
+        let len : left ≡ suc k = ap suc (ap length (e ∙ append-nil (replicate k x)) ∙ length-replicate k x) in
+        let same : replicate left (get p.order 0) ≡ x ∷ l =
+              ap (replicate left) ch ∙ ap (λ m. replicate m x) len ∙ sym (append-nil (replicate (suc k) x)) ∙ times-more k x [] ∙ ap (λ l. x ∷ l) (sym e) in
+        reach-less 0 (140 * suc n) (all_runs (suc n) left p ranks runs out) (out ++ x ∷ l) omega
+          ( subst (λ t. Reach 0 t (out ++ x ∷ l)) (sym (runs-lone n left p ranks runs out ((eqb-eq-false_iff left 0).1 omega) ((leb-eq-true_iff p.live 1).1 (omega one))))
+              (subst (λ v. Reach 0 (done (out ++ replicate left (get p.order 0))) (out ++ v)) same (reach-done 0 (out ++ replicate left (get p.order 0)))) )
+      where
+        no-kinds : kinds [] ≡ []
+        no-kinds = kinds-none
+    go (y ∷ r) e away rest =
+        let d = y ∷ r in
+        let size' : length l ≡ k + length d = ap length e ∙ length-append (replicate k x) d ∙ ap (λ m. m + length d) (length-replicate k x) in
+        let e' : suc k + length d ≡ left = omega size' in
+        let v : replicate (suc k) x ++ d ≡ x ∷ l = times-more k x d ∙ ap (λ l. x ∷ l) (sym e) in
+        let t = one-run n k x y r tail p ranks runs out rest away (omega (size', fits)) (omega (size', big)) few (h.0 ∙ ap (λ l. l ++ tail) (front d e)) (h.1 ∙ ap length (front d e)) in
+        subst (λ v. Reach (140 * suc n) (all_runs (suc n) left p ranks runs out) (out ++ v)) v
+          (subst (λ m. Reach (140 * suc n) (all_runs (suc n) m p ranks runs out) (out ++ (replicate (suc k) x ++ d))) e' t)
+
+kinds-some : (x : ℕ) (l : List ℕ) → 1 ≤ length (kinds (x ∷ l))
+unfolding kinds
+kinds-some x l = omega
+
+-- Whether each number of a list is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = Below 256 l
+
+all-is :
+    (n : ℕ) (out : List ℕ) → 0 < n →
+      all n out
+        ≡ bind (coins 8 0)
+            ( λ v. bind (order (v + 1))
+                     (λ l. all_runs n n (fresh l (v + 1)) (side curves-RANKS curves-RANK_WEIGHTS (wide n)) (side curves-RUNS curves-RUN_WEIGHTS (wide n)) out) )
+unfolding all
+all-is n out some =
+    let a = side curves-RANKS curves-RANK_WEIGHTS (wide n) in
+    let b = side curves-RUNS curves-RUN_WEIGHTS (wide n) in
+    let t = bind (coins 8 0) (λ v. bind (order (v + 1)) (λ l. all_runs n n (fresh l (v + 1)) a b out)) in
+    ap (λ c. cond c (done out) t) ((eqb-eq-false_iff n 0).1 (omega some))
+
+pub reach-all : (l out : List ℕ) → Bytes l → length l < 2 ^ 31 → Reach (140 * length l + 2056) (all (length l) out) (out ++ l)
+unfolding all
+reach-all [] out h big = reach-less 0 2056 (done out) (out ++ []) omega (subst (λ v. Reach 0 (done out) v) (sym (append-nil out)) (reach-done 0 out))
+reach-all (x ∷ l) out h big =
+    let d = x ∷ l in
+    let n = length d in
+    let f = kinds d in
+    let few : length f ≤ 256 = at-most 256 f (kinds-distinct d) (kinds-below 256 d h) in
+    let some : 1 ≤ length f = kinds-some x l in
+    let v = length f - 1 in
+    let v' : length f ≡ v + 1 = omega some in
+    let a = side curves-RANKS curves-RANK_WEIGHTS (wide n) in
+    let b = side curves-RUNS curves-RUN_WEIGHTS (wide n) in
+    let one : Reach 8 (coins 8 0) v = subst (λ w. Reach 8 (coins 8 w) v) (let e : v / 2 ^ 8 ≡ 0 = omega few in e) (reach-coins 8 v (omega few)) in
+    let two = reach-firsts f (replicate 256 0) [] (kinds-distinct d) (kinds-below 256 d h) (unused-zero 256 f) in
+    let o = f ++ two.0 in
+    let two' : Reach 2048 (order (v + 1)) o = subst (λ n. Reach 2048 (order n) o) v' (reach-less (8 * length f) 2048 (order (length f)) o (omega few) two.1) in
+    let three : Reach (140 * n) (all_runs n n (fresh o (v + 1)) a b out) (out ++ d) =
+          reach-runs n d two.0 (fresh o (v + 1)) a b out omega big (omega few) (refl, sym v') in
+    subst (λ t. Reach (140 * n + 2056) t (out ++ d)) (sym (all-is n out omega))
+      ( reach-less (8 + (2048 + 140 * n)) (140 * n + 2056) (bind (coins 8 0) (λ v. bind (order (v + 1)) (λ l. all_runs n n (fresh l (v + 1)) a b out))) (out ++ d) omega
+          ( reach-bind 8 (2048 + 140 * n) (coins 8 0) (λ v. bind (order (v + 1)) (λ l. all_runs n n (fresh l (v + 1)) a b out)) v (out ++ d) one
+              (reach-bind 2048 (140 * n) (order (v + 1)) (λ l. all_runs n n (fresh l (v + 1)) a b out) o (out ++ d) two' three) ) )
+
+-- Any fewer than 2^31 bytes have a stream that adds them to what is there.
+pub comes-back :
+    (l out : List ℕ) → Bytes l → length l < 2 ^ 31 → (d : List ℕ) × (decoded (all (length l) out) d ≡ Some (out ++ l)) × (length d ≤ 1120 * length l + 16456)
+comes-back l out h big =
+    let r = stream-for (140 * length l + 2056) (all (length l) out) (out ++ l) (reach-all l out h big) in (r.0, r.1, omega r.2)

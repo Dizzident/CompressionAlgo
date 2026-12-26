@@ -1,0 +1,250 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Bytes in records, all of so many bytes: `cm_decode` of `prototype/fast/fast.c` and `reccm.h` beside it. Each bit is foretold by two
+//! counters: one goes by the byte above, which stands at the same place of the record before, and one by the byte just before. Both go by
+//! the byte's column too, and each column has weights of its own, so that they learn which columns are noise. Such a column is sent as it is.
+
+mod costs;
+
+use choices::Source;
+use costs::COST;
+use headers::within;
+use reading::{some, taken};
+use recent::{at32, learn_counter, level, missed, put32, put_weight, said, squashed, term, weight};
+
+ghost { from Rattle.choices.specs use Reads, ended, start, walk };
+ghost { from native.List use drop, set };
+
+/// What foretells the bits.
+#[derive(Drop)]
+pub struct Memory {
+    pub counters: Vec<u32>, // 16 for each half of a byte that was seen behind what tells its bits
+    pub mask: u32,          // how many such sixteens there are, less 1
+    pub weights: Vec<i32>,  // 3 for each column and each beginning of a byte
+    pub costs: Vec<u32>,    // what a byte of each column takes, in 256ths of a bit
+}
+
+/// Which sixteen counters go with a and b.
+#[inline(always)]
+fn mixed(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.mixed a b }
+{
+    let h = a.wrapping_mul(2654435761) ^ b.wrapping_add(2135587861).wrapping_mul(2246822507);
+    let h = (h ^ (h >> 15)).wrapping_mul(739982445);
+    h ^ (h >> 13)
+}
+
+/// Where these sixteen stand.
+#[inline(always)]
+fn sixteen(m: &Memory, h: u32) -> usize
+    ensures value { result ≡ specs.sixteen m.now h }
+    ensures low { result < 2 ^ 40 }
+{
+    (h & m.mask) as usize * 16
+}
+
+#[inline(always)]
+fn learn(l: &mut Vec<i32>, i: usize, st: i32, e: i32)
+    ensures { l.new ≡ specs.learned l.old i st e }
+{
+    let v = weight(l, i).wrapping_add(st.wrapping_mul(e) >> 14);
+    put_weight(l, i, v);
+}
+
+/// What a bit takes, whose chance to be 1 was p.
+#[inline(always)]
+fn cost(p: u32, bit: bool) -> u32
+    requires { (1 ≤ p) × (p < 4096) }
+    ensures value { result ≡ specs.cost p bit }
+    ensures small { result < 65536 }
+{
+    COST[(if bit { p } else { 4096 - p }) as usize] as u32
+}
+
+/// A bit by the counters at a and b, with the three weights from w on; and what it took.
+#[inline(always)]
+fn one(s: &mut Source<'_>, m: &mut Memory, a: usize, b: usize, w: usize) -> (bool, u32)
+    requires { w < 2 ^ 40 }
+    ensures reads { Reads (specs.one a b w m.old) s.old s.new (result.0, result.1, m.new) }
+    ensures small { result.1 < 65536 }
+{
+    let x = said(&m.counters, a);
+    let y = said(&m.counters, b);
+    let l = level(term(&m.weights, w, x).wrapping_add(term(&m.weights, w + 1, y)).wrapping_add(term(&m.weights, w + 2, 256)));
+    let p = squashed(l);
+    let bit = s.bit(p);
+    let e = missed(p, bit, 48);
+    learn(&mut m.weights, w, x, e);
+    learn(&mut m.weights, w + 1, y, e);
+    learn(&mut m.weights, w + 2, 256, e);
+    learn_counter(&mut m.counters, a, bit, 255);
+    learn_counter(&mut m.counters, b, bit, 255);
+    (bit, cost(p, bit))
+}
+
+/// Four bits more of the byte that begins with `known`, after a 1; and what they took.
+fn half(s: &mut Source<'_>, m: &mut Memory, a: usize, b: usize, column: usize, known: usize) -> (usize, u32)
+    requires { (a < 2 ^ 40) × (b < 2 ^ 40) × (column < 64) × (known < 32) }
+    ensures reads { Reads (specs.half 4 a b column 1 known 0 m.old) s.old s.new (result.0, result.1, m.new) }
+    ensures small { (result.0 < 16 * known + 16) × (result.1 < 262144) }
+{
+    let mut node: usize = 1;
+    let mut byte = known;
+    let mut took: u32 = 0;
+    for i in 0..4usize {
+        let (bit, c) = one(s, m, a + node, b + node, (byte * 64 + column) * 3);
+        node = node * 2 + if bit { 1 } else { 0 };
+        byte = byte * 2 + if bit { 1 } else { 0 };
+        took += c;
+    }
+    (byte, took)
+}
+
+/// What stands around a byte.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub above: u8,
+    pub before: u8,
+    pub at: usize,    // in which column it is
+    pub group: usize, // the same, but the last ones share a number
+}
+
+/// A byte by its bits.
+fn foretold(s: &mut Source<'_>, m: &mut Memory, p: &Spot) -> u8
+    requires { (p.now.at < 2 ^ 20) × (p.now.group < 64) }
+    ensures { Reads (specs.foretold p.now m.old) s.old s.new (result, m.new) }
+{
+    let g = mixed(3, p.at as u32 | (p.above as u32) << 16);
+    let h = mixed(6, p.at as u32 | (p.before as u32) << 16);
+    let (a, b) = (sixteen(m, g), sixteen(m, h));
+    let (high, first) = half(s, m, a, b, p.group, 1);
+    let (a, b) = (sixteen(m, mixed(g, high as u32)), sixteen(m, mixed(h, high as u32)));
+    let (all, second) = half(s, m, a, b, p.group, high);
+    let before = at32(&m.costs, p.group);
+    let now = first + second;
+    put32(&mut m.costs, p.group, if now < before { before - 1 - (before - now - 1) / 8 } else { before + (now - before) / 8 });
+    (all % 256) as u8
+}
+
+/// A byte. If its column is noise, most of them are sent as they are.
+#[inline(always)]
+fn next(s: &mut Source<'_>, m: &mut Memory, p: &Spot, row: usize) -> u8
+    requires { (p.now.at < 2 ^ 20) × (p.now.group < 64) }
+    ensures { Reads (specs.next p.now row m.old) s.old s.new (result, m.new) }
+{
+    if row % 8 != 0 && at32(&m.costs, p.group) > 2048 {
+        return s.byte();
+    }
+    foretold(s, m, p)
+}
+
+/// How many sixteens there are for n bytes: more than twice as many as bytes, up to 2^18.
+fn sixteens(n: usize) -> u32
+    ensures value { result ≡ specs.sixteens n }
+    ensures small { (1 ≤ result) × (result ≤ 262144) }
+{
+    let mut all: u32 = 1024;
+    for k in 0..8usize {
+        if all as usize / 2 <= n {
+            all *= 2;
+        }
+    }
+    all
+}
+
+fn fresh(n: usize) -> Memory
+    ensures { result ≡ specs.fresh n }
+{
+    let all = sixteens(n);
+    let mut weights: Vec<i32> = Vec::new();
+    for i in 0..16384usize {
+        weights.push(32768);
+        weights.push(32768);
+        weights.push(0);
+    }
+    Memory { counters: vec![2147483648; all as usize * 16], mask: all - 1, weights, costs: vec![1792; 64] }
+}
+
+/// The n bytes of a stream in so many columns, added to `out`. False if it is too short for them.
+pub fn bytes(input: &[u8], n: usize, columns: usize, out: &mut Vec<u8>) -> bool
+    requires { (length out.old + n < 2 ^ 40) × ((1 ≤ columns) × (columns ≤ 2 ^ 20)) }
+    ensures all { specs.given result out.new ≡ ended (walk (specs.all n columns (length out.old) 0 0 (specs.fresh n) out.old) (start input.now)) }
+    ensures long { result ≡ true → length out.new ≡ length out.old + n }
+{
+    let from = out.len();
+    let mut s = Source::new(input);
+    let mut m = fresh(n);
+    let mut at: usize = 0;
+    let mut row: usize = 0;
+    for i in 0..n {
+        if i % 256 == 0 && s.over() {
+            return false;
+        }
+        let before = if i > 0 { out[from + i - 1] } else { 0 };
+        let above = if i >= columns { out[from + i - columns] } else { 0 };
+        let p = Spot { above, before, at, group: if at < 63 { at } else { 63 } };
+        out.push(next(&mut s, &mut m, &p, row));
+        at += 1;
+        if at == columns {
+            at = 0;
+            row = (row + 1) % 8;
+        }
+    }
+    !s.over()
+}
+
+/// How many bytes the part k has, if all but the last ones have `each`.
+fn piece(n: usize, parts: usize, each: usize, k: usize) -> usize
+    requires { (k < 16) × ((each < 2 ^ 40) × (k < parts)) }
+    ensures value { result ≡ specs.piece n parts each k }
+    ensures small { result ≤ n - k * each }
+{
+    if n <= k * each {
+        0
+    } else if n - k * each < each || k == parts - 1 {
+        n - k * each
+    } else {
+        each
+    }
+}
+
+/// The parts, each with a stream of its own that knows nothing of the others.
+fn joined(r: &[u8], at: usize, n: usize, columns: usize, sizes: &[u64], each: usize) -> Option<(Vec<u8>, usize)>
+    requires { (at ≤ length r.now) × ((n < 2 ^ 31) × (((1 ≤ columns) × (columns ≤ 2 ^ 20)) × ((each < 2 ^ 32) × ((1 ≤ length sizes.now) × (length sizes.now ≤ 16))))) }
+    ensures all { specs.joined (length sizes.now) n columns sizes.now each [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    let parts = sizes.len();
+    let mut out = Vec::new();
+    let mut i = at;
+    for k in 0..parts {
+        let (d, j) = taken(r, i, sizes[k])?;
+        if !bytes(&d, piece(n, parts, each, k), columns, &mut out) {
+            return None;
+        }
+        i = j;
+    }
+    Some((out, i))
+}
+
+/// Data of n bytes in records, and where it ends.
+pub fn restore(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.restore n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    if n >= 2147483648 {
+        return None;
+    }
+    let (columns, i) = within(r, at, 1, 1048576)?;
+    let (parts, i) = within(r, i, 1, 16)?;
+    let (columns, parts) = (columns as usize, parts as usize);
+    if n / parts > 268435456 {
+        return None;
+    }
+    let (sizes, i) = some(r, i, parts);
+    joined(r, i, n, columns, &sizes, (n / parts + columns - 1) / columns * columns)
+}

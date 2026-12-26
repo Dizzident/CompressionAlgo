@@ -1,0 +1,282 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Each of 8 contexts remembers the last byte that followed it, the one before that, and how often it was the same in a row; and for each such
+//! number, how likely the last byte is, each of its bits, and those of the one before. From `prototype/fast/lastcm.h`.
+
+use lists::{at16, at32, at8, odds, place, put16, put32};
+use past::Looks;
+
+/// What each context has of the last four bytes, and of the four before those: 12 for each list.
+pub const NEAR: [u32; 60] = [
+    0xffff00, 0, 0xff, 0xf0ff, 0xff, 0xff, 0xffff, 0xffffffff, 0, 0, 0xffffff, 0xff0000,
+    0xffc0, 0xff, 0xff00ff, 0xffc0, 0xff0000ff, 0xff00ff00, 0xffffff, 0xff, 0xffff0000, 0, 0xf0ff, 0xff00,
+    0xf0f0f0f0, 0xff, 0xffff0000, 0xf0, 0, 0, 0, 0xffffff, 0, 0xff00, 0, 0xf0f0f0f0,
+    0, 0xffff00, 0xff0000ff, 0, 0xffc0, 0, 0xff, 0xff00, 0xfc, 0xff0000, 0xffff, 0,
+    0, 0xff, 0, 0xffffff, 0, 0, 0xff, 0xffffffff, 0xffe00000, 0, 0xffff, 0xc0ff00,
+];
+pub const AWAY: [u32; 60] = [
+    0, 0, 0, 0, 0, 0, 0, 0xffffffff, 0, 0, 0, 0,
+    0, 0xfff8ff00, 0, 0, 0xf0ff, 0xfff0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0xffff, 0, 0, 0, 0, 0, 0, 0, 0xf0f0f0f0,
+    0, 0, 0xf0ff, 0, 0, 0, 0, 0, 0xffff00, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0xffff, 0, 0, 0, 0xfff8ff00,
+];
+
+/// The remembered bytes: for each entry the last one, the one before, how often it came * 2 + whether there was one before, and a check.
+#[derive(Drop, Clone)]
+pub struct Memory {
+    pub e: Vec<u32>,
+    pub lb: u32, // log2 of the entries of a context
+}
+
+/// What the 8 contexts remember now, and which bytes are ruled out: 256 is none.
+#[derive(Drop)]
+pub struct Known {
+    pub at: Vec<usize>, // the entries
+    pub e: Vec<u32>, // what is there, or 0
+    pub no1: u32,
+    pub no2: u32,
+}
+
+// ---- where the contexts lead
+
+/// The hash of what context k has of the last bytes, k with the list, and of what else it has.
+fn hashed(c4: u32, c8: u32, more: u32, k: usize) -> u32
+    ensures { result ≡ specs.hashed c4 c8 more k }
+{
+    let a = (c4 & at32(&NEAR, k)).wrapping_mul(0x9E3779B1);
+    let b = (c8 & at32(&AWAY, k)).wrapping_mul(0x85EBCA6B);
+    matches::mix(a.wrapping_add(b).wrapping_add(more.wrapping_mul(0xC2B2AE35)))
+}
+
+/// The 12 hashes.
+pub fn hashes(c4: u32, c8: u32, f: &[u32], list: usize) -> Vec<u32>
+    requires { list < 5 }
+    ensures { result ≡ specs.hashes c4 c8 f.now list }
+{
+    let mut x: Vec<u32> = Vec::new();
+    for k in 0..12usize {
+        x.push(hashed(c4, c8, at32(f, k), list * 12 + k));
+    }
+    x
+}
+
+/// The entry of context k. What is foretold by relations and by arithmetic stands behind all others, for contexts 2 and 7.
+fn leads(x: &[u32], k: usize, lb: u32, field: bool, told: bool) -> usize
+    requires { (k < 8) × (lb ≤ 20) }
+    ensures { result ≡ specs.leads x.now k lb field told }
+{
+    let own = 8usize << lb;
+    if k == 2 && field {
+        own + 1
+    } else if k == 7 && told {
+        own
+    } else {
+        (at32(x, k) as u64 >> (32 - lb)) as usize + (k << lb)
+    }
+}
+
+/// An entry with its bytes as they are here, or 0 if it is another's.
+fn read(e: u32, x: u32, by: u8) -> u32
+    ensures { result ≡ specs.read e x by }
+{
+    if e / 16777216 == x % 256 {
+        e / 65536 % 256 * 65536 + (e / 256 % 256 + by as u32) % 256 * 256 + (e % 256 + by as u32) % 256
+    } else {
+        by as u32 * 257
+    }
+}
+
+/// The two entries that aren't remembered but foretold.
+fn foretold(m: &mut Memory, l: &Looks, x: &[u32])
+    requires { m.old.lb ≤ 20 }
+    ensures value { m.new ≡ specs.foretold m.old l.now x.now }
+    ensures same { m.new.lb ≡ m.old.lb }
+{
+    let own = 8usize << m.lb;
+    if l.field > 0 {
+        put32(&mut m.e, own + 1, l.field % 16777216 + at32(x, 2) % 256 * 16777216);
+    }
+    if l.told > 0 {
+        put32(&mut m.e, own, l.told % 16777216 + at32(x, 7) % 256 * 16777216);
+    }
+}
+
+pub fn known(m: &mut Memory, l: &Looks, x: &[u32]) -> Known
+    requires { m.old.lb ≤ 20 }
+    ensures value { (m.new, result) ≡ specs.known m.old l.now x.now }
+    ensures same { m.new.lb ≡ m.old.lb }
+{
+    foretold(m, l, x);
+    let mut at: Vec<usize> = Vec::new();
+    let mut e: Vec<u32> = Vec::new();
+    for k in 0..8usize {
+        let i = leads(x, k, m.lb, l.field > 0, l.told > 0);
+        at.push(i);
+        e.push(read(at32(&m.e, i), at32(x, k), at8(&l.rel, k)));
+    }
+    Known { at, e, no1: 256, no2: 256 }
+}
+
+// ---- what they remember
+
+/// How often context k's last byte came, times 2, and whether there was one before; 0 if nothing is known.
+#[inline(always)]
+pub fn often(l: &Known, k: usize) -> u32
+    ensures value { result ≡ specs.often l.now k }
+    ensures small { result < 128 }
+{
+    at32(&l.e, k) / 65536 % 128
+}
+
+/// Its last byte, and the one before.
+#[inline(always)]
+pub fn first(l: &Known, k: usize) -> u8
+    ensures { result ≡ specs.first l.now k }
+{
+    (at32(&l.e, k) % 256) as u8
+}
+
+#[inline(always)]
+pub fn second(l: &Known, k: usize) -> u8
+    ensures { result ≡ specs.second l.now k }
+{
+    (at32(&l.e, k) / 256 % 256) as u8
+}
+
+/// Whether it has a last byte that isn't ruled out.
+#[inline(always)]
+pub fn on(l: &Known, k: usize) -> bool
+    ensures { result ≡ specs.on l.now k }
+{
+    let b = first(l, k) as u32;
+    often(l, k) > 0 && b != l.no1 && b != l.no2
+}
+
+/// Where its three chances stand.
+#[inline(always)]
+pub fn chances(l: &Known, k: usize) -> usize
+    requires { k < 8 }
+    ensures value { result ≡ specs.chances l.now k }
+    ensures small { result < 3072 }
+{
+    (k * 128 + often(l, k) as usize) * 3
+}
+
+/// Whether one of them has a byte that isn't ruled out.
+pub fn some_on(l: &Known) -> bool
+    ensures { result ≡ specs.some_on 8 l.now }
+{
+    let mut is = false;
+    for k in 0..8usize {
+        is = is || on(l, k);
+    }
+    is
+}
+
+/// The last byte of the context that is surest; the first if several are.
+pub fn likeliest(runs: &[u16], l: &Known) -> u8
+    ensures { result ≡ specs.likeliest runs.now l.now }
+{
+    let mut at: usize = 0;
+    let mut most: u16 = 0;
+    for k in 0..8usize {
+        let p = if on(l, k) { at16(runs, chances(l, k)) } else { 0 };
+        if p > most {
+            most = p;
+            at = k;
+        }
+    }
+    first(l, at)
+}
+
+/// How many times as likely a 1 is as a 0, by a chance of 65536.
+#[inline(always)]
+pub fn odds_of(p: u16) -> i16
+    ensures { result ≡ specs.odds_of p }
+{
+    odds(p as u32 + 16, 65552 - p as u32)
+}
+
+// ---- what is learned
+
+/// A chance after an answer: it goes a part of the way, 1 / 2^by.
+#[inline(always)]
+pub fn moved(v: u16, up: bool, by: u32) -> u16
+    requires { by < 16 }
+    ensures { result ≡ specs.moved v up by }
+{
+    if up { v + ((65535 - v) >> by) } else { v - (v >> by) }
+}
+
+/// How many bits of a byte are the same as another's, from the highest on.
+fn alike(b: u8, byte: u8) -> u32
+    ensures value { result ≡ specs.alike 8 b byte 0 }
+    ensures small { result ≤ 8 }
+{
+    let mut j: u32 = 0;
+    while j < 8 && b >> (7 - j) == byte >> (7 - j) {
+        j += 1;
+    }
+    j
+}
+
+/// The chance of a byte's bits after `byte`: each bit up to the first that differs was right, and that one was wrong.
+fn judged(p: u16, b: u8, byte: u8) -> u16
+    ensures { result ≡ specs.judged p b byte }
+{
+    let j = alike(b, byte);
+    let p = p + ((65535 - p) as u32 * j / 64) as u16;
+    if j < 8 { p - p / 64 } else { p }
+}
+
+/// How far context k was right with `byte`. Its bits' chances learn if they were asked.
+fn learn(runs: &mut Vec<u16>, l: &Known, k: usize, byte: u8, spelled: bool)
+    requires { k < 8 }
+    ensures { runs.new ≡ specs.learn runs.old l.now k byte spelled }
+{
+    let u = chances(l, k);
+    if often(l, k) > 0 {
+        let v = moved(at16(runs, u), first(l, k) == byte, 6);
+        put16(runs, u, v);
+    }
+    if spelled && on(l, k) {
+        let v = judged(at16(runs, u + 1), first(l, k), byte);
+        put16(runs, u + 1, v);
+    }
+    if spelled && often(l, k) % 2 == 1 {
+        let v = judged(at16(runs, u + 2), second(l, k), byte);
+        put16(runs, u + 2, v);
+    }
+}
+
+pub fn learned(runs: &mut Vec<u16>, l: &Known, byte: u8, spelled: bool)
+    ensures { runs.new ≡ specs.learned 8 runs.old l.now byte spelled }
+{
+    for k in 0..8usize {
+        learn(runs, l, k, byte, spelled);
+    }
+}
+
+/// An entry after `byte`: once more the same, or else it takes the last one's place.
+fn after(l: &Known, k: usize, x: u32, by: u8, byte: u8) -> u32
+    ensures { result ≡ specs.after l.now k x by byte }
+{
+    let r = often(l, k);
+    let same = r > 0 && first(l, k) == byte;
+    let b1 = byte as u32 + 256 - by as u32;
+    let b2 = (if same { second(l, k) } else { first(l, k) }) as u32 + 256 - by as u32;
+    let n = if same { if r < 30 { r + 2 } else { r } } else if r > 0 { 3 } else { 2 };
+    x % 256 * 16777216 + n * 65536 + b2 % 256 * 256 + b1 % 256
+}
+
+pub fn remember(m: &mut Memory, l: &Known, x: &[u32], rel: &[u8], byte: u8)
+    ensures value { m.new ≡ specs.remember 8 m.old l.now x.now rel.now byte }
+    ensures same { m.new.lb ≡ m.old.lb }
+{
+    for k in 0..8usize {
+        let e = after(l, k, at32(x, k), at8(rel, k), byte);
+        put32(&mut m.e, place(&l.at, k), e);
+    }
+}

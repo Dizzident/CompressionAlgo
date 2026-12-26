@@ -1,0 +1,375 @@
+-- The other way: `reach-bytes` says that any bytes have answers that lead to them, whatever has been learned before, at most 10 for each byte.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.asking.specs as asking
+use Rattle.contexts.specs as contexts
+use Rattle.matches.specs as matches
+use Rattle.spelling.specs as spelling
+from Rattle.asking.types use Asking, Place, Question
+from Rattle.choices.specs use Tree, ask, bind, bit, done, even
+from Rattle.choices.specs.Writing use Reach, reach-ask, reach-bind, reach-done, reach-less
+from Rattle.contexts.types use Known
+from Rattle.last.specs use
+    all, alone, asked, begin, begin_tables, begin_text, beside, bits, bytes, candidate, counting, faced, front, given, granted, inside, instead, next, one, onward, other, paced,
+    plainly, question, related, relating, stride, strides, striding, taught_instead, taught_plainly, trusted, without
+from Rattle.last.types use Front, Last
+from Rattle.lists.specs use get, geti, level, listed, squashed
+from Rattle.lists.types use curves-SQUASH
+from Rattle.matches.types use Guess, Trust
+from Rattle.spelling.specs use half, learned, lower_half, num, placed, rows, sure, upper_half
+from Rattle.spelling.types use Before, Half, Slots, Spelling
+from RattleGenerated.Prelude use inl, inr, pos, ℤ, ⊤, ◌⊎◌
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- That some answers, at most n, lead through t to v, and to something learned.
+abbrev pub Ways : {A B : Type 0} → ℕ → Tree (A × B) → A → Type 0
+Ways {A} {B} n t v = (m : B) × Reach n t (v, m)
+
+ways-more : {A B : Type 0} (m n : ℕ) (t : Tree (A × B)) (v : A) → m ≤ n → Ways m t v → Ways n t v
+ways-more m n t v le w = (w.0, reach-less m n t (v, w.0) le w.1)
+
+ways-cond : {A B : Type 0} (n : ℕ) (b : Bool) (t u : Tree (A × B)) (v : A) → (b ≡ true → Ways n t v) → (b ≡ false → Ways n u v) → Ways n (cond b t u) v
+ways-cond n true t u v h i = h refl
+ways-cond n false t u v h i = i refl
+
+-- ---- a chance is never 0 or all
+
+few : (p : ℤ) → cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p)) < 4096
+few p = grind_qf
+
+pub squashed-few : (x : Float) → squashed x < 4096
+unfolding squashed
+squashed-few x = few (geti curves-SQUASH (level x))
+
+-- ---- a byte by its bits
+
+up : ℕ → Bool
+up v = eqb (v % 2) 1
+
+num-up : (v : ℕ) → num (up v) ≡ v % 2
+unfolding up
+num-up v = grind
+
+step-ways : (runs : List ℕ) (l : Known) (h : Half) (k : ℕ) (m : Spelling) (b : Bool) → (sure h k ≡ true → eqb (h.out % 2) 0 ≡ b) → Ways 1 (spelling.step runs l h k m) b
+unfolding spelling.step spelling.hear
+step-ways runs l h k m b known =
+    let g = spelling.hear m runs l h k in
+    ways-cond 1 (sure h k) (done (eqb (h.out % 2) 0, m)) (ask g.p (λ b. done (b, learned m h g k b))) b
+      (λ e. (m, subst (λ c. Reach {A = Bool × Spelling} 1 (done (c, m)) (b, m)) (sym (known e)) (reach-done {A = Bool × Spelling} 1 (b, m))))
+      (λ e. (learned m h g k b, reach-ask 0 g.p (λ b. done (b, learned m h g k b)) b (b, learned m h g k b) (squashed-few _) (reach-done 0 (b, learned m h g k b))))
+
+early : (h : Half) (k : ℕ) → k < 8 → sure h k ≡ true → ⊥
+early h k low e = grind
+
+is-second : (h : Half) (k : ℕ) → sure h k ≡ true → h.second ≡ true
+is-second h k e = grind_qf
+
+final : (h : Half) (k v : ℕ) → k ≡ 8 + v / 2 → (h.out ≡ 16 + v → ⊥) → sure h k ≡ true → eqb (h.out % 2) 0 ≡ up v
+unfolding up
+final h k v at other e =
+    let half : h.out / 2 ≡ k = grind_qf in
+    let cases : (h.out % 2 ≡ v % 2) ⊎ (h.out % 2 + v % 2 ≡ 1) = omega in
+    elim cases [ inl same ↦ absurd (other (omega (half, at, same))) | inr not_same ↦ grind only (not_same) ]
+
+-- The four bits of half a byte, the highest first, except where that would be the byte that is ruled out.
+pub half-ways : (runs : List ℕ) (l : Known) (h : Half) (m : Spelling) (v : ℕ) → v < 16 → (h.second ≡ true → h.out ≡ 16 + v → ⊥) → Ways 4 (half runs l h m) v
+unfolding half
+half-ways runs l h m v few' other =
+    let b1 = up (v / 8) in
+    let b2 = up (v / 4) in
+    let b3 = up (v / 2) in
+    let b4 = up v in
+    let k2 = 2 + num b1 in
+    let k3 = k2 * 2 + num b2 in
+    let k4 = k3 * 2 + num b3 in
+    let n1 = num-up (v / 8) in
+    let n2 = num-up (v / 4) in
+    let n3 = num-up (v / 2) in
+    let n4 = num-up v in
+    let low2 : k2 < 8 = omega only (n1) in
+    let low3 : k3 < 8 = omega only (n1, n2) in
+    let at4 : k4 ≡ 8 + v / 2 = omega only (n1, n2, n3, few') in
+    let s1 = step-ways runs l h 1 m b1 (λ e. absurd (early h 1 omega e)) in
+    let s2 = step-ways runs l h k2 s1.0 b2 (λ e. absurd (early h k2 low2 e)) in
+    let s3 = step-ways runs l h k3 s2.0 b3 (λ e. absurd (early h k3 low3 e)) in
+    let s4 = step-ways runs l h k4 s3.0 b4 (λ e. final h k4 v at4 (other (is-second h k4 e)) e) in
+    let sum : k4 * 2 + num b4 - 16 ≡ v = omega only (at4, n4) in
+    let f4 = λ (d : Bool × Spelling). done (k4 * 2 + num d.0 - 16, d.1) in
+    let f3 = λ (c : Bool × Spelling). bind (spelling.step runs l h (k3 * 2 + num c.0) c.1) (λ d. done ((k3 * 2 + num c.0) * 2 + num d.0 - 16, d.1)) in
+    let f2 =
+          λ (b : Bool × Spelling).
+            bind (spelling.step runs l h (k2 * 2 + num b.0) b.1)
+              (λ c. bind (spelling.step runs l h ((k2 * 2 + num b.0) * 2 + num c.0) c.1) (λ d. done (((k2 * 2 + num b.0) * 2 + num c.0) * 2 + num d.0 - 16, d.1))) in
+    let f1 =
+          λ (a : Bool × Spelling).
+            bind (spelling.step runs l h (2 + num a.0) a.1)
+              (λ b.
+                bind (spelling.step runs l h ((2 + num a.0) * 2 + num b.0) b.1)
+                  (λ c.
+                    bind (spelling.step runs l h (((2 + num a.0) * 2 + num b.0) * 2 + num c.0) c.1)
+                      (λ d. done ((((2 + num a.0) * 2 + num b.0) * 2 + num c.0) * 2 + num d.0 - 16, d.1)))) in
+    let r4 : Reach 0 (f4 (b4, s4.0)) (v, s4.0) = subst (λ x. Reach 0 (f4 (b4, s4.0)) (x, s4.0)) sum (reach-done 0 (k4 * 2 + num b4 - 16, s4.0)) in
+    let r3 = reach-bind 1 0 (spelling.step runs l h k4 s3.0) f4 (b4, s4.0) (v, s4.0) s4.1 r4 in
+    let r2 = reach-bind 1 1 (spelling.step runs l h k3 s2.0) f3 (b3, s3.0) (v, s4.0) s3.1 r3 in
+    let r1 = reach-bind 1 2 (spelling.step runs l h k2 s1.0) f2 (b2, s2.0) (v, s4.0) s2.1 r2 in
+    (s4.0, reach-bind 1 3 (spelling.step runs l h 1 m) f1 (b1, s1.0) (v, s4.0) s1.1 r1)
+
+-- ---- a byte
+
+-- What may stand for the byte that is ruled out: 0 for none, or 256 more than it.
+abbrev pub Named : ℕ → ℕ → Type 0
+Named out v = (out < 512) × (0 < out → 256 ≤ out) × (out ≡ 256 + v → ⊥)
+
+upper-first : (b : Before) (out : ℕ) (rows : List ℕ) → (upper_half b out rows).second ≡ true → ⊥
+unfolding upper_half
+upper-first b out rows e = absurd (cc e)
+
+lower-other : (b : Before) (out v : ℕ) (rows : List ℕ) → Named out v → (lower_half b out (v / 16) rows).out ≡ 16 + v % 16 → ⊥
+unfolding lower_half
+lower-other b out v rows ok e =
+    let is : cond (ltb 0 out && eqb (out / 16 % 16) (v / 16)) (16 + out % 16) 0 ≡ 16 + v % 16 = e in
+    let some : 0 < out = grind_qf only (is) in
+    let high : out / 16 % 16 ≡ v / 16 = grind_qf only (is) in
+    let low : out % 16 ≡ v % 16 = grind_qf only (is) in
+    ok.2 (omega (ok.0, ok.1 some, high, low))
+
+pub spelled-ways :
+    (runs : List ℕ) (l : Known) (x : List ℕ) (b : Before) (out : ℕ) (m : Spelling) (v : ℕ) → v < 256 → Named out v → Ways 8 (spelling.spelled runs l x b out m) v
+unfolding spelling.spelled
+spelled-ways runs l x b out m v byte ok =
+    let r = rows m.slots x 0 b in
+    let h1 = upper_half b out r.1 in
+    let one = half-ways runs l h1 (placed m r.0) (v / 16) omega (λ e. absurd (upper-first b out r.1 e)) in
+    let q = rows one.0.slots x (1 + v / 16) b in
+    let h2 = lower_half b out (v / 16) q.1 in
+    let two = half-ways runs l h2 (placed one.0 q.0) (v % 16) omega (λ _. lower-other b out v q.1 ok) in
+    let f2 = λ (c : ℕ × Spelling). done (v / 16 * 16 + c.0, c.1) in
+    let f1 =
+          λ (a : ℕ × Spelling).
+            let q = rows a.1.slots x (1 + a.0) b in
+            bind (half runs l (lower_half b out a.0 q.1) (placed a.1 q.0)) (λ (c : ℕ × Spelling). done (a.0 * 16 + c.0, c.1)) in
+    let sum : v / 16 * 16 + v % 16 ≡ v = omega in
+    let last : Reach 0 (f2 (v % 16, two.0)) (v, two.0) = subst (λ y. Reach 0 (f2 (v % 16, two.0)) (y, two.0)) sum (reach-done 0 (v / 16 * 16 + v % 16, two.0)) in
+    (two.0,
+      reach-bind 4 4 (half runs l h1 (placed m r.0)) f1 (v / 16, one.0) (v, two.0) one.1
+        (reach-bind 4 0 (half runs l h2 (placed one.0 q.0)) f2 (v % 16, two.0) (v, two.0) two.1 last))
+
+none-named : (v : ℕ) → Named 0 v
+none-named v = (omega, λ h. omega h, λ h. omega h)
+
+plainly-ways : (m : Last) (f : Front) (v : ℕ) → v < 256 → Ways 8 (plainly m f) v
+unfolding plainly taught_plainly
+plainly-ways m f v byte =
+    let one = spelled-ways m.runs f.l f.x f.before 0 m.spelling v byte (none-named v) in
+    let r = taught_plainly m f (v, one.0) in
+    (r.1, reach-bind 8 0 (spelling.spelled m.runs f.l f.x f.before 0 m.spelling) (λ r. done (taught_plainly m f r)) (v, one.0) (v, r.1) one.1 (reach-done 0 (v, r.1)))
+
+instead-ways : (m : Last) (f : Front) (q : Question) (cand out v : ℕ) → v < 256 → Named out v → Ways 8 (instead m f q cand out) v
+unfolding instead taught_instead
+instead-ways m f q cand out v byte ok =
+    let one = spelled-ways m.runs f.l f.x f.before out m.spelling v byte ok in
+    let r = taught_instead m f q cand (v, one.0) in
+    (r.1, reach-bind 8 0 (spelling.spelled m.runs f.l f.x f.before out m.spelling) (λ r. done (taught_instead m f q cand r)) (v, one.0) (v, r.1) one.1 (reach-done 0 (v, r.1)))
+
+-- After a question the answer is yes, or else another byte is spelled.
+asked-ways : (m : Last) (f : Front) (q : Question) (hint cand v : ℕ) → q.p < 4096 → v < 256 → cand < 256 → Ways 9 (asked m f q hint cand) v
+unfolding asked
+asked-ways m f q hint cand v p byte of = go (eqb v cand) refl
+  where
+    g : Bool → Tree (ℕ × Last)
+    g b = cond b (done (cand, granted m f q cand)) (instead m (without f hint cand) q cand (256 + cand))
+    go : (b : Bool) → eqb v cand ≡ b → Ways 9 (ask q.p g) v
+    go true e =
+        let same : cand ≡ v = sym ((eqb-eq-true_iff v cand).0 e) in
+        let l = granted m f q cand in
+        (l, reach-ask 8 q.p g true (v, l) p (subst (λ x. Reach {A = ℕ × Last} 8 (done (cand, l)) (x, l)) same (reach-done {A = ℕ × Last} 8 (cand, l))))
+    go false e =
+        let other : v ≡ cand → ⊥ = (eqb-eq-false_iff v cand).0 e in
+        let one = instead-ways m (without f hint cand) q cand (256 + cand) v byte (omega of, λ _. omega, λ e. other (omega e)) in
+        (one.0, reach-ask 8 q.p g false (v, one.0) p one.1)
+
+question-few : (m : Last) (f : Front) (hint : ℕ) → (question m f hint).p < 4096
+unfolding question asking.question
+question-few m f hint = squashed-few _
+
+likeliest-few : (runs : List ℕ) (l : Known) → contexts.likeliest runs l < 256
+unfolding contexts.likeliest contexts.first
+likeliest-few runs l = omega
+
+candidate-few : (m : Last) (f : Front) (hint : ℕ) → hint < 256 → candidate m f hint < 256
+unfolding candidate
+candidate-few m f hint h = elim f.sure as (λ b. cond b hint (contexts.likeliest m.runs f.l) < 256) [ true ↦ h | false ↦ likeliest-few m.runs f.l ]
+
+other-ways : (m : Last) (out : List ℕ) (hint v : ℕ) (failed : Bool) → hint < 256 → v < 256 → Ways 9 (other m out hint failed) v
+unfolding other faced
+other-ways m out hint v failed h byte =
+    let r = front m out hint failed in
+    let q = question r.0 r.1 hint in
+    let cand = candidate r.0 r.1 hint in
+    ways-cond 9 _ (plainly r.0 r.1) (cond (leb 2867 q.p) (asked r.0 r.1 q hint cand) (instead r.0 r.1 q cand 0)) v
+      (λ _. ways-more 8 9 (plainly r.0 r.1) v omega (plainly-ways r.0 r.1 v byte))
+      (λ _.
+        ways-cond 9 (leb 2867 q.p) (asked r.0 r.1 q hint cand) (instead r.0 r.1 q cand 0) v
+          (λ _. asked-ways r.0 r.1 q hint cand v (question-few r.0 r.1 hint) byte (candidate-few r.0 r.1 hint h))
+          (λ _. ways-more 8 9 (instead r.0 r.1 q cand 0) v omega (instead-ways r.0 r.1 q cand 0 v byte (none-named v))))
+
+-- That some answers lead to one more byte, v.
+abbrev pub Onward : ℕ → Tree (Last × List ℕ) → List ℕ → Type 0
+Onward n t out = (m : Last) × Reach n t (m, out)
+
+next-out : (m : Last) (out : List ℕ) (v : ℕ) → next m out v ≡ ((next m out v).0, out ++ [ v ])
+unfolding next
+next-out m out v = refl
+
+after-next : (n : ℕ) (m : Last) (out : List ℕ) (v : ℕ) → Reach n (done (next m out v)) ((next m out v).0, out ++ [ v ])
+after-next n m out v = subst (λ x. Reach n (done (next m out v)) x) (next-out m out v) (reach-done n (next m out v))
+
+beside-ways : (m : Last) (out : List ℕ) (hint v : ℕ) (g : Guess) (failed : Bool) → hint < 256 → v < 256 → Onward 9 (beside m out hint g failed) (out ++ [ v ])
+unfolding beside
+beside-ways m out hint v g failed h byte =
+    let one = other-ways m out hint v failed h byte in
+    let f = λ (r : ℕ × Last). done (next (trusted r.1 g (eqb r.0 hint)) out r.0) in
+    let new = trusted one.0 g (eqb v hint) in
+    ((next new out v).0, reach-bind 9 0 (other m out hint failed) f (v, one.0) ((next new out v).0, out ++ [ v ]) one.1 (after-next 0 new out v))
+
+alone-ways : (m : Last) (out : List ℕ) (hint v : ℕ) → hint < 256 → v < 256 → Onward 9 (alone m out hint) (out ++ [ v ])
+unfolding alone
+alone-ways m out hint v h byte =
+    let one = other-ways m out hint v false h byte in
+    let f = λ (r : ℕ × Last). done (next r.1 out r.0) in
+    ((next one.0 out v).0, reach-bind 9 0 (other m out hint false) f (v, one.0) ((next one.0 out v).0, out ++ [ v ]) one.1 (after-next 0 one.0 out v))
+
+onward-more : (m n : ℕ) (t : Tree (Last × List ℕ)) (out : List ℕ) → m ≤ n → Onward m t out → Onward n t out
+onward-more m n t out le w = (w.0, reach-less m n t (w.0, out) le w.1)
+
+onward-cond : (n : ℕ) (b : Bool) (t u : Tree (Last × List ℕ)) (out : List ℕ) → Onward n t out → Onward n u out → Onward n (cond b t u) out
+onward-cond n true t u out h i = h
+onward-cond n false t u out h i = i
+
+inside-ways : (m : Last) (out : List ℕ) (hint v : ℕ) (g : Guess) → g.p < 4096 → hint < 256 → v < 256 → Onward 10 (inside m out hint g) (out ++ [ v ])
+unfolding inside
+inside-ways m out hint v g p h byte =
+    onward-cond 10 (ltb g.p 3900) (beside m out hint g false) (ask g.p f) (out ++ [ v ])
+      (onward-more 9 10 (beside m out hint g false) (out ++ [ v ]) omega (beside-ways m out hint v g false h byte)) (go (eqb v hint) refl)
+  where
+    f : Bool → Tree (Last × List ℕ)
+    f b = cond b (done (next (trusted m g true) out hint)) (beside m out hint g true)
+    go : (b : Bool) → eqb v hint ≡ b → Onward 10 (ask g.p f) (out ++ [ v ])
+    go true e =
+        let same : hint ≡ v = sym ((eqb-eq-true_iff v hint).0 e) in
+        let new = trusted m g true in
+        let l = (next new out hint).0 in
+        (l, reach-ask 9 g.p f true (l, out ++ [ v ]) p (subst (λ x. Reach {A = Last × List ℕ} 9 (done (next new out hint)) (l, out ++ [ x ])) same (after-next 9 new out hint)))
+    go false e = let one = beside-ways m out hint v g true h byte in (one.0, reach-ask 9 g.p f false (one.0, out ++ [ v ]) p one.1)
+
+-- ---- all of them
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ l) = (b < 256) × Bytes l
+
+pub bytes-append : (a b : List ℕ) → Bytes a → Bytes b → Bytes (a ++ b)
+bytes-append [] b h k = k
+bytes-append (x ∷ a) b h k = (h.0, bytes-append a b h.1 k)
+
+pub byte-at : (l : List ℕ) (i : ℕ) → Bytes l → get l i < 256
+byte-at [] i h = omega
+byte-at (x ∷ l) zero h = h.0
+byte-at (x ∷ l) (suc i) h = byte-at l i h.1
+
+guess-few : (t : Trust) (c4 byte len : ℕ) → (matches.guess t c4 byte len).p < 4096
+unfolding matches.guess
+guess-few t c4 byte len = squashed-few _
+
+pub one-ways : (m : Last) (out : List ℕ) (v : ℕ) → Bytes out → v < 256 → Onward 10 (one m out) (out ++ [ v ])
+unfolding one
+one-ways m out v h byte =
+    let held = m.matches.held in
+    let hint = get out held.ptr in
+    let g = matches.guess m.matches.trust m.past.c4 hint held.len in
+    let few = byte-at out held.ptr h in
+    onward-cond 10 (ltb held.len 12) (alone m out hint) (inside m out hint g) (out ++ [ v ])
+      (onward-more 9 10 (alone m out hint) (out ++ [ v ]) omega (alone-ways m out hint v few byte))
+      (inside-ways m out hint v g (guess-few m.matches.trust m.past.c4 hint held.len) few byte)
+
+all-ways : (s : List ℕ) (i : ℕ) (m : Last) (out : List ℕ) → Bytes out → Bytes s → Onward (length s * 10) (all (length s) i (m, out)) (out ++ s)
+unfolding all
+all-ways [] i m out h k = (m, subst (λ l. Reach {A = Last × List ℕ} 0 (done (m, out)) (m, l)) (sym (append-nil out)) (reach-done 0 (m, out)))
+all-ways (v ∷ s) i m out h k =
+    let one' = one-ways (paced m i) out v h k.0 in
+    let rest = all-ways s (suc i) one'.0 (out ++ [ v ]) (bytes-append out [ v ] h (k.0, tt)) k.1 in
+    let same : (out ++ [ v ]) ++ s ≡ out ++ (v ∷ s) = append_assoc out [ v ] s in
+    let t = one (paced m i) out in
+    let f = all (length s) (suc i) in
+    (rest.0,
+      reach-less (10 + length s * 10) (suc (length s) * 10) (bind t f) (rest.0, out ++ (v ∷ s)) omega
+        (subst (λ l. Reach (10 + length s * 10) (bind t f) (rest.0, l)) same
+          (reach-bind 10 (length s * 10) t f (one'.0, out ++ [ v ]) (rest.0, (out ++ [ v ]) ++ s) one'.1 rest.1)))
+
+-- Some answers to what is asked in front.
+abbrev Begins : ℕ → Tree Last → Type 0
+Begins n t = (m : Last) × Reach n t m
+
+begins-more : (m n : ℕ) (t : Tree Last) → m ≤ n → Begins m t → Begins n t
+begins-more m n t le w = (w.0, reach-less m n t w.0 le w.1)
+
+begins-cond : (n : ℕ) (b : Bool) (t u : Tree Last) → Begins n t → Begins n u → Begins n (cond b t u)
+begins-cond n true t u h i = h
+begins-cond n false t u h i = i
+
+text-ways : (m : Last) → Begins 2 (begin_text m)
+unfolding begin_text related
+text-ways m =
+    let new = counting m false in
+    let g : Bool → Tree Last =
+          λ b. cond b (bind (bit 3072) (λ line. bind (bits 3) (λ w. done (relating new (cond line 10 125) w)))) (done new) in
+    (new, reach-ask 1 2048 (λ b. related (counting m b)) false new omega (reach-ask 0 1024 g false new omega (reach-done 0 new)))
+
+kept : ℕ → Bool → Tree ℕ
+kept was b = cond b (bind (bits 9) (λ l. done (cond (ltb l 2) 2 l))) (done was)
+
+onward-steps : (k was : ℕ) (l : List ℕ) → (steps : List ℕ) × Reach k (onward k was l) steps
+unfolding onward stride kept
+onward-steps zero was l = ((l ++ [ 4 ]) ++ [ 4 ], reach-done 0 ((l ++ [ 4 ]) ++ [ 4 ]))
+onward-steps (suc k) was l = let r = onward-steps k was (l ++ [ was ]) in (r.0, reach-ask k 1024 (λ b. bind (kept was b) (λ w. onward k w (l ++ [ w ]))) false r.0 omega r.1)
+
+-- How many blocks may be told of.
+abbrev pub blocks : ℕ → ℕ
+blocks n = min (n + 4095) (2 ^ 64 - 1) / 4096
+
+tables-ways : (m : Last) (from n : ℕ) → Begins (blocks n) (begin_tables m from n)
+unfolding begin_tables strides
+tables-ways m from n =
+    let r = onward-steps (blocks n - from / 4096) (cond (ltb 0 (from / 4096)) (get m.past.steps (from / 4096 - 1)) 4) (listed (get m.past.steps) (from / 4096)) in
+    let new = striding m from r.0 in
+    let t = strides m.past.steps (from / 4096) (blocks n) in
+    let f = λ (steps : List ℕ). done (striding m from steps) in
+    (new, reach-less (blocks n - from / 4096 + 0) (blocks n) (bind t f) new omega (reach-bind (blocks n - from / 4096) 0 t f r.0 new r.1 (reach-done 0 new)))
+
+begin-ways : (m : Last) (from n : ℕ) → Begins (2 + blocks n) (begin m from n)
+unfolding begin
+begin-ways m from n =
+    begins-cond (2 + blocks n) (eqb m.list 0 && eqb from 0) (begin_text m) (cond (eqb m.list 2) (begin_tables m from n) (done m))
+      (begins-more 2 (2 + blocks n) (begin_text m) omega (text-ways m))
+      (begins-cond (2 + blocks n) (eqb m.list 2) (begin_tables m from n) (done m) (begins-more (blocks n) (2 + blocks n) (begin_tables m from n) omega (tables-ways m from n))
+        (m, reach-done (2 + blocks n) m))
+
+-- Any bytes s can come after any others, whatever was learned of these.
+pub reach-bytes :
+    (m : Last) (out s : List ℕ) → Bytes out → Bytes s →
+      (m' : Last) × Reach (2 + blocks (length out + length s) + length s * 10) (bytes (length out + length s) m out) (m', out ++ s)
+unfolding bytes
+reach-bytes m out s h k =
+    let from = length out in
+    let n = from + length s in
+    let b = begin-ways m from n in
+    let left : n - from ≡ length s = omega in
+    let r = all-ways s from b.0 out h k in
+    let f = λ (m : Last). all (n - from) from (m, out) in
+    (r.0, reach-bind (2 + blocks n) (length s * 10) (begin m from n) f b.0 (r.0, out ++ s) b.1 (subst (λ j. Reach (length s * 10) (all j from (b.0, out)) (r.0, out ++ s)) (sym left) r.1))

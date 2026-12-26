@@ -1,0 +1,172 @@
+-- What comes back has as many bytes as were asked for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use and-both, opened, some-same
+from Rattle.blocks.specs.Theorems use followed
+from Rattle.choices.specs use decoded
+use Rattle.last.specs as last
+from Rattle.last.specs.Lengths use bytes-long
+from Rattle.last.types use Last
+from Rattle.parted.specs use
+    cut, cuts, end, further, get, laid, next_part, ready, rest, restore, slice, spread, whole, with_all, with_cuts, with_first, with_head, with_input, with_more, with_parts, with_places, with_sizes, with_stream, within, woven
+from Rattle.parted.specs.Steps use cut-grows, cut-inside, cut-none, end-first, end-grows, end-last, evenly, less, slice-long, wide
+from Rattle.parted.types use Cuts
+from Rattle.reading.specs use follow, some, taken, value, when, after
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff
+from native.List use drop, length, length-append, length-drop, length-take, take
+from native.Nat use div-mul-le_self, mul-div_left, mul-le-mul_left
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+within-is : (lo hi : ℕ) (l : List ℕ) (got : ℕ × List ℕ) → within lo hi l ≡ Some got → (lo ≤ got.0) × (got.0 ≤ hi)
+unfolding within
+within-is lo hi l got e =
+    let o = opened _ _ got e in
+    let is : value l ≡ got.0 = ap (λ (g : ℕ × List ℕ). g.0) (some-same (value l, after l) got o.1) in
+    let b = and-both _ _ o.0 in
+    (omega (is, (leb-eq-true_iff lo (value l)).0 b.0), omega (is, (leb-eq-true_iff (value l) hi).0 b.1))
+
+-- ---- how the data is cut
+
+abbrev Right : ℕ → Cuts → Type 0
+Right n c = (1 ≤ c.parts) × (c.first ≤ n) × (1 ≤ c.places) × (c.first / c.places * c.places ≡ c.first) × (c.parts ≡ 1 → c.first ≡ n)
+
+whole-right : (n : ℕ) → Right n (whole n)
+whole-right n = (omega, omega, omega, (let e : n / 1 * 1 ≡ n = omega in e), λ _. refl)
+
+unless : {A : Type 0} (b : Bool) (x : Option A) (d : A) → cond b None x ≡ Some d → (b ≡ false) × (x ≡ Some d)
+unless true x d e = absurd (cc e)
+unless false x d e = (refl, e)
+
+places-right : (n parts first : ℕ) (p : ℕ × List ℕ) (c : Cuts × List ℕ) → 1 ≤ parts → (parts ≡ 1 → ⊥) → 1 ≤ p.0 → with_places n parts first p ≡ Some c → Right n c.0
+places-right n parts first p c some more pos e =
+    let a = unless (ltb (n / 4096 - first) (parts - 1)) (when (eqb (first % p.0) 0) (Some (made, p.1))) c e in
+    let room : parts - 1 ≤ n / 4096 - first = (ltb-eq-false_iff (n / 4096 - first) (parts - 1)).0 a.0 in
+    let b = opened (eqb (first % p.0) 0) (Some (made, p.1)) c a.1 in
+    subst (λ (c : Cuts × List ℕ). Right n c.0) (some-same (made, p.1) c b.1)
+      (some, omega (room, some, more-two), pos, evenly first p.0 pos ((eqb-eq-true_iff (first % p.0) 0).0 b.0), λ one. absurd (more one))
+  where
+    made : Cuts
+    made = record { parts = parts; first = first * 4096; places = p.0 }
+    more-two : 2 ≤ parts
+    more-two = let cases : (parts ≡ 1) ⊎ (2 ≤ parts) = omega some in elim cases [ inl one ↦ absurd (more one) | inr two ↦ two ]
+
+parts-right : (n : ℕ) (p : ℕ × List ℕ) (c : Cuts × List ℕ) → 1 ≤ p.0 → with_parts n p ≡ Some c → Right n c.0
+parts-right n p c some e = go (eqb p.0 1) refl e
+  where
+    go : (b : Bool) → eqb p.0 1 ≡ b → cond b (Some (whole n, p.1)) (follow (within 1 512 p.1) (with_first n p.0)) ≡ Some c → Right n c.0
+    go true is e = subst (λ (c : Cuts × List ℕ). Right n c.0) (some-same (whole n, p.1) c e) (whole-right n)
+    go false is e =
+        let f = followed (within 1 512 p.1) (with_first n p.0) c e in
+        let q = followed (within 1 f.0.0 f.0.1) (with_places n p.0 f.0.0) c f.2 in
+        places-right n p.0 f.0.0 q.0 c some (λ one. absurd (cc (is, (eqb-eq-true_iff p.0 1).1 one))) (within-is 1 f.0.0 f.0.1 q.0 q.1).0 q.2
+
+cuts-right : (n : ℕ) (l : List ℕ) (c : Cuts × List ℕ) → cuts n l ≡ Some c → Right n c.0
+unfolding cuts
+cuts-right n l c e = go (ltb n 2097152) e
+  where
+    go : (b : Bool) → cond b (Some (whole n, l)) (follow (within 1 65 l) (with_parts n)) ≡ Some c → Right n c.0
+    go true e = subst (λ (c : Cuts × List ℕ). Right n c.0) (some-same (whole n, l) c e) (whole-right n)
+    go false e = let p = followed (within 1 65 l) (with_parts n) c e in parts-right n p.0 c (within-is 1 65 l p.0 p.1).0 p.2
+
+-- ---- the parts
+
+further-long : (size : ℕ) (m : Last) (first len : ℕ) (out l : List ℕ) (r : List ℕ × List ℕ) → first ≤ length out → further size m first len out l ≡ Some r → length r.0 ≡ length out + len
+unfolding further
+further-long size m first len out l r le e =
+    let d = followed (taken size l) (with_stream m first len out) r e in
+    let t = last.bytes (first + len) (ready m (first + len)) (take first out) in
+    let g = followed (decoded t d.0.0) (with_more first out d.0.1) r d.2 in
+    let begins : length (take first out) ≡ first = omega (length-take first out, le) in
+    let long : length g.0.1 ≡ first + len = bytes-long (first + len) (ready m (first + len)) (take first out) d.0.0 g.0 (omega begins) g.1 in
+    omega (ap (λ (r : List ℕ × List ℕ). length r.0) (some-same (out ++ drop first g.0.1, d.0.1) r g.2), length-append out (drop first g.0.1), length-drop first g.0.1, long)
+
+end-in : (n : ℕ) (c : Cuts) (k : ℕ) → 1 ≤ k → c.first ≤ n → end n c k ≤ n
+unfolding end
+end-in n c k some fits = go (leb c.parts k) refl
+  where
+    x : ℕ
+    x = (n - c.first) / 4096
+    go : (b : Bool) → leb c.parts k ≡ b → cond b n (c.first + x * (k - 1) / (c.parts - 1) * 4096) ≤ n
+    go true e = omega
+    go false e =
+        let more : k < c.parts = omega ((leb-eq-false_iff c.parts k).0 e) in
+        let pos : 0 < c.parts - 1 = omega (more, some) in
+        let one : x * (k - 1) / (c.parts - 1) ≤ x * (c.parts - 1) / (c.parts - 1) = less (x * (k - 1)) (x * (c.parts - 1)) (c.parts - 1) (mul-le-mul_left x omega) pos in
+        let two : x * (c.parts - 1) / (c.parts - 1) ≡ x = mul-div_left x pos in
+        let three : x * 4096 ≤ n - c.first = div-mul-le_self (n - c.first) 4096 in
+        let four : x * (k - 1) / (c.parts - 1) ≤ x = subst (λ y. x * (k - 1) / (c.parts - 1) ≤ y) two one in
+        omega only (four, three, fits)
+
+first-first : (n : ℕ) (c : Cuts) (k : ℕ) → Right n c → c.first ≤ end n c (suc k)
+first-first n c zero right = omega (end-first n c right.4 right.0)
+first-first n c (suc k) right =
+    omega (first-first n c k right, end-grows n c (suc k) omega (end-in n c (suc k) omega right.1), ap (end n c) (let e : suc k + 1 ≡ suc (suc k) = omega in e))
+
+rest-long : (j n : ℕ) (c : Cuts) (sizes : List ℕ) (m : Last) (out l : List ℕ) (r : List ℕ × List ℕ) → Right n c → j < c.parts → length out ≡ end n c (c.parts - j) →
+    rest j n c sizes m out l ≡ Some r → length r.0 ≡ n
+unfolding rest
+rest-long zero n c sizes m out l r right lt long e =
+    omega (ap (λ (r : List ℕ × List ℕ). length r.0) (some-same (out, l) r e), long, end-last n c (c.parts - 0) omega)
+rest-long (suc j) n c sizes m out l r right lt long e =
+    let k = c.parts - suc j in
+    let a = followed (next_part k n c sizes m out l) (λ (r : List ℕ × List ℕ). rest j n c sizes m r.0 r.1) r e in
+    let pred : suc (k - 1) ≡ k = omega lt in
+    let first : c.first ≤ end n c k = subst (λ k. c.first ≤ end n c k) pred (first-first n c (k - 1) right) in
+    let grows : end n c k ≤ end n c (k + 1) = end-grows n c k (omega lt) (end-in n c k (omega lt) right.1) in
+    let one : length a.0.0 ≡ length out + (end n c (k + 1) - end n c k) = further-long (get sizes k) m c.first (end n c (k + 1) - end n c k) out l a.0 (omega (first, long)) a.1 in
+    let next : k + 1 ≡ c.parts - j = omega lt in
+    rest-long j n c sizes m a.0.0 a.0.1 r right (omega lt) (omega (one, long, grows, ap (end n c) next)) a.2
+
+-- ---- what the first part was gathered from
+
+woven-long : (k n : ℕ) (c : Cuts) (from : List ℕ) → length from ≡ n → Right n c → k ≤ c.places → length (woven k n c from) ≡ cut n c (k - 1) + k * (c.first / c.places)
+unfolding woven
+woven-long zero n c from long right le = omega (cut-none n c, ap (cut n c) (let e : 0 - 1 ≡ 0 = refl in e))
+woven-long (suc k) n c from long right le =
+    let each = c.first / c.places in
+    let a = slice (c.first + cut n c (k - 1)) (c.first + cut n c k) from in
+    let b = slice (k * each) (k * each + each) from in
+    let grows : cut n c (k - 1) ≤ cut n c k = cut-grows n c (k - 1) k omega right.2 in
+    let one : length a ≡ (c.first + cut n c k) - (c.first + cut n c (k - 1)) =
+          slice-long (c.first + cut n c (k - 1)) (c.first + cut n c k) from (omega (cut-inside n c k (omega le) right.2 right.1, long)) in
+    let two : length b ≡ (k * each + each) - k * each = slice-long (k * each) (k * each + each) from (omega (wide c k (omega le) right.3, right.1, long)) in
+    let more : suc k * each ≡ k * each + each = omega in
+    omega
+      (length-append (woven k n c from ++ a) b, length-append (woven k n c from) a, woven-long k n c from long right (omega le), one, two, grows, more, ap (cut n c) (let e : suc k - 1 ≡ k = omega in e))
+
+pub spread-long : (n : ℕ) (c : Cuts) (from : List ℕ) → length from ≡ n → Right n c → length (spread n c from) ≡ n
+unfolding spread
+spread-long n c from long right =
+    let k = c.places in
+    let inside : c.first + cut n c (k - 1) ≤ n = cut-inside n c (k - 1) omega right.2 right.1 in
+    let first : k * (c.first / k) ≡ c.first = omega right.3 in
+    omega
+      (length-append (woven k n c from) (slice (c.first + cut n c (k - 1)) n from), woven-long k n c from long right omega, slice-long (c.first + cut n c (k - 1)) n from (omega long), inside, first)
+
+-- ---- all
+
+laid-long : (n : ℕ) (c : Cuts) (all : List ℕ) → length all ≡ n → Right n c → length (laid n c all) ≡ n
+laid-long n c all long right = go (ltb 1 c.places)
+  where
+    go : (b : Bool) → length (cond b (spread n c all) all) ≡ n
+    go true = spread-long n c all long right
+    go false = long
+
+pub exact : (n list : ℕ) (l : List ℕ) (d : List ℕ × List ℕ) → restore n list l ≡ Some d → length d.0 ≡ n
+unfolding restore
+exact n list l d e =
+    let o = opened _ _ d e in
+    let c = followed (cuts n l) (with_cuts n list) d o.1 in
+    let right = cuts-right n l c.0 c.1 in
+    let sizes = some c.0.0.parts [] c.0.1 in
+    let t = followed (taken (get sizes.0 0) sizes.1) (with_input n list c.0.0 sizes.0) d c.2 in
+    let g = followed (decoded (last.bytes c.0.0.first (last.fresh n c.0.0.first list) []) t.0.0) (with_head n c.0.0 sizes.0 t.0.1) d t.2 in
+    let first : length g.0.1 ≡ c.0.0.first = bytes-long c.0.0.first (last.fresh n c.0.0.first list) [] t.0.0 g.0 omega g.1 in
+    let r = followed (rest (c.0.0.parts - 1) n c.0.0 sizes.0 g.0.0 g.0.1 t.0.1) (with_all n c.0.0) d g.2 in
+    let begins : end n c.0.0 (c.0.0.parts - (c.0.0.parts - 1)) ≡ c.0.0.first =
+          ap (end n c.0.0) (let e : c.0.0.parts - (c.0.0.parts - 1) ≡ 1 = omega right.0 in e) ∙ end-first n c.0.0 right.4 right.0 in
+    let all : length r.0.0 ≡ n = rest-long (c.0.0.parts - 1) n c.0.0 sizes.0 g.0.0 g.0.1 t.0.1 r.0 right (omega right.0) (first ∙ sym begins) r.1 in
+    sym (ap (λ (d : List ℕ × List ℕ). length d.0) (some-same (laid n c.0.0 r.0.0, r.0.1) d r.2)) ∙ laid-long n c.0.0 r.0.0 all right

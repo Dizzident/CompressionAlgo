@@ -1,0 +1,188 @@
+-- What the bytes of path 4 say in its modes 0 to 2, damaged ones too: `restore n l` is the data of n bytes that l begins with, and what comes
+-- after it.
+
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, done, ended, number, start, walk
+from Rattle.circle.specs use columns, fields, unsort
+from Rattle.distance.specs use all as runs_of
+from Rattle.numbers.specs use starts as counters
+from Rattle.numbers.types use Numbers
+pub from Rattle.reading.specs use after, follow, stream, told, value, when, Within
+from Rattle.recent.specs use all as bytes_of, fresh, none, shape
+from Rattle.recent.types use Shape
+from Rattle.sorted.types use Bytes, Columns, Fields, Packed, Sorted, Way
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- A number within these bounds.
+unfoldable pub within : ℕ → ℕ → List ℕ → Option (ℕ × List ℕ)
+within low high l = when (leb low (value l) && leb (value l) high) (Some (value l, after l))
+
+-- ---- the lengths of the codes
+
+-- The counters for numbers, before any.
+abbrev pub new_numbers : Numbers
+new_numbers = record { len = counters 4096; top = replicate 16384 30000 }
+
+unfoldable pub lens : ℕ → ℕ → Numbers → List ℕ → Tree (List ℕ)
+lens zero last t out = done out
+lens (suc n) last t out = bind (number last t) (λ v. lens n (cond (ltb 15 v.0) 0 v.0) v.1 (out ++ [ cond (ltb 15 v.0) 0 v.0 ]))
+
+abbrev pub lengths : List ℕ → List ℕ
+lengths d = (walk (lens 256 0 new_numbers []) (start d)).value
+
+-- What the codes take up, where 2^15 is all.
+unfoldable pub taken_up : List ℕ → ℕ
+taken_up [] = 0
+taken_up (l ∷ ls) = cond (ltb 0 l) (2 ^ (15 - l)) 0 + taken_up ls
+
+unfoldable pub codes : List ℕ → ℕ
+codes [] = 0
+codes (l ∷ ls) = cond (ltb 0 l) 1 0 + codes ls
+
+abbrev pub full : List ℕ → Bool
+full len = eqb (taken_up len) 32768 || eqb (codes len) 0 || eqb (codes len) 1 && eqb (taken_up len) 16384
+
+abbrev pub tree : List ℕ → Option (Shape × List ℕ)
+tree l = follow (stream l) (λ s. when (full (lengths s.0)) (Some (shape (lengths s.0), s.1)))
+
+-- ---- the segments
+
+unfoldable pub least : ℕ → ℕ
+least n = cond (ltb (n / 1048576) 1) 1 (cond (ltb 16 (n / 1048576)) 16 (n / 1048576))
+
+-- The m bytes of one segment, behind `out`.
+abbrev pub piece : Bool → Option Shape → ℕ → List ℕ → List ℕ → Option (List ℕ)
+piece by_runs shape' m d out = cond by_runs (ended (walk (runs_of m out) (start d))) (ended (walk (bytes_of m shape' none fresh out) (start d)))
+
+abbrev pub part : ℕ → ℕ → List ℕ → ℕ
+part n each out = cond (ltb (n - length out) each) (n - length out) each
+
+unfoldable pub segments : ℕ → ℕ → ℕ → Bool → Option Shape → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+segments zero n each by_runs shape' out l = Some (out, l)
+segments (suc k) n each by_runs shape' out l =
+    follow (stream l) (λ s. follow (piece by_runs shape' (part n each out) s.0 out) (λ out. segments k n each by_runs shape' out s.1))
+
+abbrev pub all_segments : ℕ → ℕ → ℕ → List ℕ → Option (List ℕ × List ℕ)
+all_segments how n count l =
+    let each = (n + count - 1) / count in
+    cond (eqb how 1) (follow (tree l) (λ t. segments count n each false (Some t.0) [] t.1)) (segments count n each (eqb how 2) None [] l)
+
+abbrev pub with_bytes : ℕ → ℕ → List ℕ × List ℕ → Option (Sorted × List ℕ)
+with_bytes n row t = when (eqb (length t.0) n) (Some (record { row = row; t = t.0 }, t.1))
+
+abbrev pub with_how : ℕ → ℕ → ℕ → ℕ × List ℕ → Option (Sorted × List ℕ)
+with_how n row count how = follow (all_segments how.0 n count how.1) (with_bytes n row)
+
+abbrev pub with_count : ℕ → ℕ → ℕ × List ℕ → Option (Sorted × List ℕ)
+with_count n row count = follow (within 0 2 count.1) (with_how n row count.0)
+
+abbrev pub with_row : ℕ → ℕ × List ℕ → Option (Sorted × List ℕ)
+with_row n row = follow (within (least n) 64 row.1) (with_count n row.0)
+
+-- The row, how many segments, how they are coded, and the segments.
+unfoldable pub plain : ℕ → List ℕ → Option (Sorted × List ℕ)
+plain n l = follow (within (cond (ltb 0 n) 1 0) n l) (with_row n)
+
+abbrev pub with_plain : Sorted × List ℕ → Option (List ℕ × List ℕ)
+with_plain s = follow (unsort s.0.t s.0.row) (λ d. Some (d, s.1))
+
+unfoldable pub raw : ℕ → List ℕ → Option (List ℕ × List ℕ)
+raw n l = when (ltb n 2147483648) (follow (plain n l) with_plain)
+
+abbrev pub Of : ℕ → Option (List ℕ × ℕ) → Type 0
+Of n None = ⊤
+Of n (Some got) = length got.0 ≡ n
+
+-- ---- how the data was read before it was sorted
+
+unfoldable pub starts : ℕ → List ℕ → ℕ → List ℕ
+starts zero len at = []
+starts (suc k) len at = at ∷ starts k (rest len) (sum len at)
+  where
+    rest : List ℕ → List ℕ
+    rest [] = []
+    rest (x ∷ l) = l
+    sum : List ℕ → ℕ → ℕ
+    sum [] at = at
+    sum (x ∷ l) at = min (at + x) 18446744073709551615
+
+unfoldable pub columns_at : ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+columns_at zero n len l = Some (len, l)
+columns_at (suc k) n len l = follow (within 0 n l) (λ v. columns_at k n (len ++ [ v.0 ]) v.1)
+
+abbrev pub with_width : ℕ × List ℕ → Option (Way × List ℕ)
+with_width width = Some (Columns width.0, width.1)
+
+abbrev pub with_lengths : ℕ → ℕ → List ℕ × List ℕ → Option (Way × List ℕ)
+with_lengths ends parts len = Some (Fields (ends % 4294967296) (parts % 4294967296) (starts 64 len.0 0), len.1)
+
+abbrev pub with_used : ℕ → ℕ → ℕ → ℕ × List ℕ → Option (Way × List ℕ)
+with_used n ends parts used = follow (columns_at used.0 n [] used.1) (with_lengths ends parts)
+
+abbrev pub by_fields : ℕ → List ℕ → Option (Way × List ℕ)
+by_fields n l = follow (within 1 64 (after (after l))) (with_used n (value l) (value (after l)))
+
+abbrev pub by_columns : ℕ → List ℕ → Option (Way × List ℕ)
+by_columns n l = follow (within 1 (cond (ltb n 65536) 65536 n) l) with_width
+
+abbrev pub with_mode : ℕ → ℕ × List ℕ → Option (Way × List ℕ)
+with_mode n mode = cond (eqb mode.0 0) (Some (Bytes, mode.1)) (cond (eqb mode.0 1) (by_columns n mode.1) (by_fields n mode.1))
+
+-- As it is, by columns or by fields.
+unfoldable pub way : ℕ → List ℕ → Option (Way × List ℕ)
+way n l = follow (within 0 2 l) (with_mode n)
+
+unfoldable pub undone : Way → List ℕ → Option (List ℕ)
+undone Bytes d = Some d
+undone (Columns width) d = Some (columns d width)
+undone (Fields ends parts at) d = fields d ends parts at
+
+-- ---- all
+
+abbrev pub with_way : ℕ → Way × List ℕ → Option (Packed × List ℕ)
+with_way n w = follow (plain n w.1) (λ s. Some (record { way = w.0; sorted = s.0 }, s.1))
+
+unfoldable pub read : ℕ → List ℕ → Option (Packed × List ℕ)
+read n l = when (ltb n 2147483648) (follow (way n l) (with_way n))
+
+abbrev pub with_packed : Packed × List ℕ → Option (List ℕ × List ℕ)
+with_packed p = follow (unsort p.0.sorted.t p.0.sorted.row) (λ d. follow (undone p.0.way d) (λ e. Some (e, p.1)))
+
+unfoldable pub restore : ℕ → List ℕ → Option (List ℕ × List ℕ)
+restore n l = follow (read n l) with_packed
+
+-- ---- for the contracts
+
+abbrev pub given : Bool → List ℕ → Option (List ℕ)
+given ok l = cond ok (Some l) None
+
+abbrev pub Between : ℕ → ℕ → Option (ℕ × ℕ) → Type 0
+Between low high None = ⊤
+Between low high (Some got) = (low ≤ got.0) × (got.0 ≤ high)
+
+-- That what is read can be undone without any more checks.
+abbrev pub Fit : Way → Type 0
+Fit Bytes = ⊤
+Fit (Columns width) = 0 < width
+Fit (Fields ends parts at) = length at ≡ 64
+
+abbrev pub FitWay : Option (Way × ℕ) → Type 0
+FitWay None = ⊤
+FitWay (Some got) = Fit got.0
+
+abbrev pub Long : ℕ → Option (Sorted × ℕ) → Type 0
+Long n None = ⊤
+Long n (Some got) = length got.0.t ≡ n
+
+abbrev pub Sound : ℕ → Option (Packed × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = Fit got.0.way × (length got.0.sorted.t ≡ n) × (n < 2147483648)

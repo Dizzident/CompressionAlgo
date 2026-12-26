@@ -168,11 +168,12 @@ checked_of cs = sums_of cs ++ takes_of cs
 pub written : ℕ → List Cell → List ℕ
 written n cs = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ (put (length cs) ++ (cells cs ++ bytes4 (check_sum (checked_of cs)))))
 
--- What a writer has to keep: each block is as long as its share of the file, and its numbers are those of a checksum and of a memory.
+-- What a writer has to keep: each block is as long as its share of the file and not packed to much more, and its numbers are those of a checksum and of a
+-- memory.
 abbrev pub Fit : ℕ → ℕ → ℕ → List Cell → Type 0
 Fit n count k [] = ⊤
 Fit n count k (c ∷ cs) =
-    ((c.long ≡ from_k n count (k + 1) - from_k n count k) × (c.sum < 4294967296) × (c.mib ≤ 1048576) × (length (body c) < 9223372036854775808) × (33554432 + 8 * c.long < c.mib * 1048576))
+    ((c.long ≡ from_k n count (k + 1) - from_k n count k) × (c.sum < 4294967296) × (c.mib ≤ 1048576) × (length (body c) ≤ c.long + 1048576) × (33554432 + 8 * c.long < c.mib * 1048576))
       × Fit n count (k + 1) cs
 
 -- Where the blocks then are.
@@ -243,9 +244,10 @@ pub four-bytes : (s : ℕ) (rest : List ℕ) → s < 4294967296 → four (bytes4
 four-bytes s rest lt = four-is (bytes4 s ++ rest) 0 ∙ (let e : s % 256 + s / 256 % 256 * 256 + s / 65536 % 256 * 65536 + s / 16777216 * 16777216 ≡ s = omega lt in e)
 
 block-written : (n count k pos len : ℕ) (c : Cell) (tail : List ℕ) →
-    c.long ≡ from_k n count (k + 1) - from_k n count k → c.long < 34359738368 → c.sum < 4294967296 → c.mib ≤ 1048576 → length (body c) < 9223372036854775808 →
+    c.long ≡ from_k n count (k + 1) - from_k n count k → c.long < 34359738368 → c.sum < 4294967296 → c.mib ≤ 1048576 → length (body c) ≤ c.long + 1048576 →
     33554432 + 8 * c.long < c.mib * 1048576 → length (cell c) ≤ len - pos → block n count k pos len (take 32 (cell c ++ tail)) ≡ Some (place n count k pos c)
-block-written n count k pos len c tail share ll ls lm lb claim room =
+block-written n count k pos len c tail share ll ls lm most claim room =
+    let lb : length (body c) < 9223372036854775808 = omega (most, ll) in
     let l = cell c ++ tail in
     let w = take 32 l in
     let h = heads_of c in
@@ -280,6 +282,7 @@ block-written n count k pos len c tail share ll ls lm lb claim room =
           (ap (λ b. b && ltb h.size 9223372036854775808) ((leb-eq-true_iff 5 h.size).1 (omega (size_body, one))) ∙ (ltb-eq-true_iff h.size 9223372036854775808).1 lb)
       ∙ when-true _ _ ((leb-eq-true_iff h.mib 1048576).1 lm)
       ∙ when-true _ _ ((leb-eq-true_iff h.size (len - (pos + h.inner))).1 (omega (room, size_cell)))
+      ∙ when-true _ _ ((leb-eq-true_iff h.size (h.whole + 1048576)).1 most)
       ∙ when-true _ _ ((eqb-eq-true_iff h.whole (from_k n count (k + 1) - from_k n count k)).1 share)
       ∙ when-true _ _ ((leb-eq-true_iff 4 (length w - h.next)).1 (omega long))
       ∙ when-true _ _ ((ltb-eq-true_iff (33554432 + 8 * h.whole) (h.mib * 1048576)).1 claim)
@@ -437,7 +440,7 @@ pub record Undoes (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List 
   pub back : (d : List ℕ) → length d ≤ 67108864 → gives (memory d * 1048576) (body (cell_of pack memory d)) ≡ Some d
   pub least : (d : List ℕ) → length d ≤ 67108864 → memory d ≤ 1048576
   pub claim : (d : List ℕ) → length d ≤ 67108864 → 33554432 + 8 * length d < memory d * 1048576
-  pub short : (d : List ℕ) → length d ≤ 67108864 → length (body (cell_of pack memory d)) < 9223372036854775808
+  pub short : (d : List ℕ) → length d ≤ 67108864 → length (body (cell_of pack memory d)) ≤ length d + 1048576
 
 from-in : (n count k : ℕ) → 0 < count → k ≤ count → from_k n count k ≤ n
 from-in n count k lt le = div-le_of_le-mul count (omega (mul-le-mul_left n le, mul_comm n count))
@@ -570,5 +573,5 @@ stored-back =
       least = λ d le. omega le;
       claim = λ d le. omega;
       short = λ d le.
-        omega (le, length-append (put (length d)) (bytes4 (check_sum d) ++ d), put-size 10 (length d) (omega le) omega);
+        omega (le, length-append (put (length d)) (bytes4 (check_sum d) ++ d), put-size 4 (length d) (omega le) omega);
     }

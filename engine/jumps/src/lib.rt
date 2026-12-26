@@ -1,0 +1,285 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 19: `jp_apply` of `prototype/fast/jumps.h`. Some of the bits of a word of 4 bytes say how far away something is. That was stored as the place of
+//! the thing, and here it becomes a distance again. Which bits those are has one of 11 shapes, and the others are the word's class, which says whether
+//! it was changed.
+
+use headers::{put_word, within, word};
+use lists::{at32, at8, put8};
+
+ghost { from native.List use drop };
+
+/// Where a value is in a word: from which bit on, and how many, the lowest part first.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub step: usize, // the bytes between two words
+    pub big: bool,
+    pub unit: u32, // how many bytes the value counts, as a power of 2
+    pub at: [u32; 4],
+    pub len: [u32; 4],
+    pub class: [u32; 4], // from which bit the class's two parts go, and how many bits
+}
+
+/// One shape and its classes.
+#[derive(Drop)]
+pub struct Jump {
+    pub shape: u64,
+    pub bits: u32, // only what fits so many bits, with its sign, was changed
+    pub is: Vec<u8>, // 1 for each class that was
+}
+
+fn shape(k: u64) -> Shape
+    ensures { result ≡ specs.shape k }
+{
+    let none: [u32; 4] = [0, 0, 0, 0];
+    if k == 0 {
+        Shape { step: 4, big: false, unit: 2, at: none, len: [24, 0, 0, 0], class: [24, 8, 0, 0] }
+    } else if k == 1 {
+        Shape { step: 4, big: false, unit: 2, at: none, len: [26, 0, 0, 0], class: [26, 6, 0, 0] }
+    } else if k == 2 {
+        Shape { step: 4, big: false, unit: 2, at: none, len: [16, 0, 0, 0], class: [26, 6, 0, 0] }
+    } else if k == 3 {
+        Shape { step: 4, big: true, unit: 2, at: none, len: [24, 0, 0, 0], class: [24, 8, 0, 0] }
+    } else if k == 4 {
+        Shape { step: 4, big: true, unit: 2, at: none, len: [16, 0, 0, 0], class: [26, 6, 0, 0] }
+    } else if k == 5 {
+        Shape { step: 4, big: false, unit: 2, at: [2, 0, 0, 0], len: [24, 0, 0, 0], class: [26, 6, 0, 2] }
+    } else if k == 6 {
+        Shape { step: 4, big: true, unit: 2, at: [2, 0, 0, 0], len: [24, 0, 0, 0], class: [26, 6, 0, 2] }
+    } else if k == 7 {
+        Shape { step: 2, big: false, unit: 1, at: [16, 0, 0, 0], len: [11, 11, 0, 0], class: [27, 5, 11, 5] }
+    } else if k == 8 {
+        Shape { step: 2, big: false, unit: 1, at: [21, 20, 12, 31], len: [10, 1, 8, 1], class: [0, 12, 0, 0] }
+    } else if k == 9 {
+        Shape { step: 2, big: false, unit: 0, at: none, len: [32, 0, 0, 0], class: none }
+    } else {
+        Shape { step: 4, big: false, unit: 12, at: [29, 5, 0, 0], len: [2, 19, 0, 0], class: [24, 5, 31, 1] }
+    }
+}
+
+/// 2^k.
+#[inline(always)]
+fn two_to(k: u32) -> u64
+    requires { k ≤ 32 }
+    ensures { result ≡ 2 ^ k }
+    ensures some { (1 ≤ result) × (result ≤ 4294967296) }
+{
+    1 << k
+}
+
+/// So many bits of v, from one on.
+#[inline(always)]
+fn part(v: u32, at: u32, len: u32) -> u64
+    requires { (at ≤ 32) × (len ≤ 32) }
+    ensures { result ≡ specs.part v at len }
+    ensures small { result < 2 ^ len }
+{
+    v as u64 / two_to(at) % two_to(len)
+}
+
+/// v with the low bits of x for those.
+#[inline(always)]
+fn put_part(v: u32, at: u32, len: u32, x: u64) -> u32
+    requires { at + len ≤ 32 }
+    ensures { result ≡ specs.put_part v at len x }
+{
+    let low = two_to(at);
+    let high = two_to(at + len);
+    ((v as u64 / high * high + x % two_to(len) * low + v as u64 % low) % 4294967296) as u32
+}
+
+/// The low bits of x, with their sign, as a number of 32 bits.
+#[inline(always)]
+fn signed(x: u64, bits: u32) -> u64
+    requires { (1 ≤ bits) × (bits ≤ 32) }
+    ensures { result ≡ specs.signed x bits }
+    ensures small { result < 4294967296 }
+{
+    let half = two_to(bits - 1);
+    let low = x % (2 * half);
+    if low >= half { low + 4294967296 - 2 * half } else { low }
+}
+
+/// Is the word at i one of j's?
+#[inline(always)]
+fn marked(d: &[u8], i: usize, j: &Jump, s: &Shape) -> bool
+    requires { specs.Fit s.now × (i + 4 ≤ length d.now) }
+    ensures { result ≡ specs.marked d.now i j.now s.now }
+{
+    let v = word(d, i, s.big);
+    if j.shape != 9 {
+        let one = part(v, at32(&s.class, 0), at32(&s.class, 1));
+        let two = part(v, at32(&s.class, 2), at32(&s.class, 3));
+        return at8(&j.is, (one + two * two_to(at32(&s.class, 1))) as usize) > 0;
+    }
+    let w = word(d, i + 4, false); // the next word works on the register that this one sets, and both are of 4 bytes
+    let register = v / 128 % 32;
+    v % 4 == 3 && w % 4 == 3 && register > 0 && register == w / 32768 % 32 && at8(&j.is, (v / 4 % 32 + w / 4 % 32 * 32) as usize) > 0
+}
+
+/// The value in the word at i, and with shape 9 in the next one too.
+#[inline(always)]
+fn value(d: &[u8], i: usize, k: u64, s: &Shape) -> u64
+    requires { specs.Fit s.now × (i + 4 ≤ length d.now) }
+    ensures { result ≡ specs.value d.now i k s.now }
+{
+    let v = word(d, i, s.big);
+    if k == 9 {
+        return (v / 4096 * 4096) as u64 + signed((word(d, i + 4, false) / 1048576) as u64, 12);
+    }
+    let one = at32(&s.len, 0);
+    let two = one + at32(&s.len, 1);
+    let three = two + at32(&s.len, 2);
+    part(v, at32(&s.at, 0), one) + part(v, at32(&s.at, 1), at32(&s.len, 1)) * two_to(one) + part(v, at32(&s.at, 2), at32(&s.len, 2)) * two_to(two)
+        + part(v, at32(&s.at, 3), at32(&s.len, 3)) * two_to(three)
+}
+
+/// Writes it.
+#[inline(always)]
+fn put_value(d: &mut Vec<u8>, i: usize, k: u64, s: &Shape, x: u64)
+    requires { specs.Fit s.now × (i + 4 ≤ length d.old) × (x < 4294967296) }
+    ensures { d.new ≡ specs.put_value d.old i k s.now x }
+{
+    let v = word(d, i, s.big);
+    if k == 9 {
+        let high = (x + 4294967296 - signed(x, 12)) / 4096 * 4096;
+        let w = word(d, i + 4, false);
+        put_word(d, i, ((v % 4096) as u64 + high % 4294967296) as u32, false);
+        put_word(d, i + 4, w % 1048576 + (x % 4096) as u32 * 1048576, false);
+        return;
+    }
+    let one = at32(&s.len, 0);
+    let two = one + at32(&s.len, 1);
+    let three = two + at32(&s.len, 2);
+    let v = put_part(v, at32(&s.at, 0), one, x);
+    let v = put_part(v, at32(&s.at, 1), at32(&s.len, 1), x / two_to(one));
+    let v = put_part(v, at32(&s.at, 2), at32(&s.len, 2), x / two_to(two));
+    let v = put_part(v, at32(&s.at, 3), at32(&s.len, 3), x / two_to(three));
+    put_word(d, i, v, s.big);
+}
+
+/// The word at i, if it is one of j's: adds its place to the value, or takes it away.
+#[inline(always)]
+fn step(d: &mut Vec<u8>, i: usize, j: &Jump, s: &Shape, forth: bool)
+    requires { specs.Fit s.now × (i + 4 ≤ length d.old) × (1 ≤ j.now.bits) × (j.now.bits ≤ 32) }
+    ensures { d.new ≡ specs.step d.old i j.now s.now forth }
+{
+    if !marked(d, i, j, s) {
+        return;
+    }
+    let wide = at32(&s.len, 0) + at32(&s.len, 1) + at32(&s.len, 2) + at32(&s.len, 3);
+    let x = signed(value(d, i, j.shape, s), wide);
+    if signed(x, j.bits) != x {
+        return;
+    }
+    let place = i as u64 / two_to(s.unit) % 4294967296;
+    put_value(d, i, j.shape, s, signed(if forth { x + place } else { x + 4294967296 - place }, j.bits));
+}
+
+/// How many words there are in n bytes.
+fn words(n: usize, k: u64, s: &Shape) -> usize
+    requires { 1 ≤ s.now.step }
+    ensures { result ≡ specs.words n k s.now }
+{
+    let size = if k == 9 { 8 } else { 4 };
+    if n < size { 0 } else { (n - size) / s.step + 1 }
+}
+
+/// Adds the places for one shape. The words may overlap, so this goes from the end to the start, and `out_of` from the start to the end.
+fn into(d: &mut Vec<u8>, j: &Jump)
+    requires { (1 ≤ j.now.bits) × (j.now.bits ≤ 32) }
+    ensures { d.new ≡ specs.into j.now d.old }
+{
+    let s = shape(j.shape);
+    let count = words(d.len(), j.shape, &s);
+    for k in 0..count {
+        step(d, (count - 1 - k) * s.step, j, &s, true);
+    }
+}
+
+/// Takes them away again.
+fn out_of(d: &mut Vec<u8>, j: &Jump)
+    requires { (1 ≤ j.now.bits) × (j.now.bits ≤ 32) }
+    ensures { d.new ≡ specs.out_of j.now d.old }
+{
+    let s = shape(j.shape);
+    let count = words(d.len(), j.shape, &s);
+    for k in 0..count {
+        step(d, k * s.step, j, &s, false);
+    }
+}
+
+/// The classes of a jump, each said by how many are left out before it.
+fn classes(r: &[u8], at: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.classes (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (count, i) = within(r, at, 1, 4096)?;
+    let mut is: Vec<u8> = vec![0; 4096];
+    let mut at = i;
+    let mut next: u64 = 0; // the first that may come
+    for k in 0..count {
+        let (more, i) = within(r, at, 0, 4095)?;
+        if next + more >= 4096 {
+            return None;
+        }
+        put8(&mut is, (next + more) as usize, 1);
+        next += more + 1;
+        at = i;
+    }
+    Some((is, at))
+}
+
+/// One jump.
+fn jump(r: &[u8], at: usize) -> Option<(Jump, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.jump (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound result }
+{
+    let (which, i) = within(r, at, 0, 10)?;
+    let s = shape(which);
+    let (bits, i) = within(r, i, 2, (at32(&s.len, 0) + at32(&s.len, 1) + at32(&s.len, 2) + at32(&s.len, 3)) as u64)?;
+    let (is, i) = classes(r, i)?;
+    Some((Jump { shape: which, bits: bits as u32, is }, i))
+}
+
+/// The jumps, and where the next path begins.
+pub fn jumps(r: &[u8], at: usize) -> Option<(Vec<Jump>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.jumps (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.All_sound result }
+{
+    let (many, i) = within(r, at, 1, 4)?;
+    let mut all = Vec::new();
+    let mut at = i;
+    for k in 0..many {
+        let (j, i) = jump(r, at)?;
+        all.push(j);
+        at = i;
+    }
+    Some((all, at))
+}
+
+/// Takes the places away again, the last shape's first.
+pub fn back(d: &mut Vec<u8>, all: &[Jump])
+    requires { specs.Each all.now }
+    ensures { d.new ≡ specs.back all.now d.old }
+{
+    for k in 0..all.len() {
+        out_of(d, &all[all.len() - 1 - k]);
+    }
+}
+
+/// Adds them.
+pub fn forth(d: &mut Vec<u8>, all: &[Jump])
+    requires { specs.Each all.now }
+    ensures { d.new ≡ specs.forth all.now d.old }
+{
+    for j in all {
+        into(d, j);
+    }
+}

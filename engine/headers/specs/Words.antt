@@ -1,0 +1,218 @@
+-- A word that was written is there, the others stay, and writing twice is writing once.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.headers.specs use Bytes, get, nth, put_word, word
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌, ◌≢◌
+from native.Bits use two-pow-pos
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use elements, ext_get_or, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-set, lengths, set, set-get_or, set-set, set_comm
+from native.Nat use mod-add-mod, mod-lt, pow-add, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Adding the same to both leaves equal rests equal.
+pub shift : (a b c m : ℕ) → a % m ≡ b % m → (a + c) % m ≡ (b + c) % m
+shift a b c m e = sym (mod-add-mod a m c) ∙ ap (λ x. (x + c) % m) e ∙ mod-add-mod b m c
+
+-- A power of 2 that is no smaller is so many times the smaller one.
+pub times : (a b : ℕ) → a ≤ b → (q : ℕ) × (2 ^ b ≡ 2 ^ a * suc q)
+times a b le =
+    let k = b - a in
+    let e : 2 ^ b ≡ 2 ^ a * 2 ^ k = ap (λ b. 2 ^ b) (let s : b ≡ a + k = omega le in s) ∙ pow-add 2 a k in
+    let some : 0 < 2 ^ k = two-pow-pos k in (2 ^ k - 1, e ∙ ap (λ x. 2 ^ a * x) (let s : 2 ^ k ≡ suc (2 ^ k - 1) = omega some in s))
+
+pub doubled : (bits : ℕ) → 1 ≤ bits → 2 ^ bits ≡ 2 * 2 ^ (bits - 1)
+doubled zero some = absurd (omega some)
+doubled (suc b) some = pow-succ' 2 b ∙ ap (λ b. 2 * 2 ^ b) (let e : b ≡ suc b - 1 = omega in e)
+
+-- ---- bytes
+
+pub bytes-set : (d : List ℕ) (i v : ℕ) → Bytes d → v < 256 → Bytes (set d i v)
+bytes-set [] i v is lt = tt
+bytes-set (x ∷ d) zero v is lt = (lt, is.1)
+bytes-set (x ∷ d) (suc i) v is lt = (is.0, bytes-set d i v is.1 lt)
+
+pub byte-at : (d : List ℕ) (i : ℕ) → Bytes d → get d i < 256
+byte-at [] i is = omega
+byte-at (x ∷ d) zero is = is.0
+byte-at (x ∷ d) (suc i) is = byte-at d i is.1
+
+-- ---- four of them
+
+quad : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+quad d i a b c e = set (set (set (set d i a) (i + 1) b) (i + 2) c) (i + 3) e
+
+quad-length : (d : List ℕ) (i a b c e : ℕ) → length (quad d i a b c e) ≡ length d
+unfolding quad
+quad-length d i a b c e = omega lengths
+
+in_quad : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+in_quad i a b c e j x = cond (eqb j i) a (cond (eqb j (i + 1)) b (cond (eqb j (i + 2)) c (cond (eqb j (i + 3)) e x)))
+
+pub get-set : (d : List ℕ) (i v j : ℕ) → i < length d → get (set d i v) j ≡ cond (eqb j i) v (get d j)
+get-set d i v j lt = go (eqb j i) refl
+  where
+    go : (b : Bool) → eqb j i ≡ b → get (set d i v) j ≡ cond b v (get d j)
+    go true e = ap (get (set d i v)) ((eqb-eq-true_iff j i).0 e) ∙ get_or-set_same d i v 0 lt
+    go false e = get_or-set-ne d i j v 0 (λ same. (eqb-eq-false_iff j i).0 e (sym same))
+
+get-quad : (d : List ℕ) (i a b c e j : ℕ) → i + 4 ≤ length d → get (quad d i a b c e) j ≡ in_quad i a b c e j (get d j)
+unfolding quad in_quad
+get-quad d i a b c e j le =
+    let d1 = set d i a in
+    let d2 = set d1 (i + 1) b in
+    let d3 = set d2 (i + 2) c in
+    let g1 = get-set d i a j (omega le) in
+    let g2 = get-set d1 (i + 1) b j (omega (le, length-set d i a)) in
+    let g3 = get-set d2 (i + 2) c j (omega (le, length-set d i a, length-set d1 (i + 1) b)) in
+    let g4 = get-set d3 (i + 3) e j (omega (le, length-set d i a, length-set d1 (i + 1) b, length-set d2 (i + 2) c)) in
+    -- the places differ, so the order in which they are asked makes no difference
+    g4 ∙ grind_qf only (g1, g2, g3)
+
+digits : ℕ → Bool → List ℕ → ℕ → List ℕ
+digits v big d i = quad d i (cond big (nth 3 v) (nth 0 v)) (cond big (nth 2 v) (nth 1 v)) (cond big (nth 1 v) (nth 2 v)) (cond big (nth 0 v) (nth 3 v))
+
+put-is : (d : List ℕ) (i v : ℕ) (big : Bool) → put_word d i v big ≡ digits v big d i
+unfolding put_word digits quad
+put-is d i v big = refl
+
+one : ℕ → Bool → ℕ
+one v big = cond big (nth 3 v) (nth 0 v)
+
+two : ℕ → Bool → ℕ
+two v big = cond big (nth 2 v) (nth 1 v)
+
+three : ℕ → Bool → ℕ
+three v big = cond big (nth 1 v) (nth 2 v)
+
+four : ℕ → Bool → ℕ
+four v big = cond big (nth 0 v) (nth 3 v)
+
+get-put : (d : List ℕ) (i v : ℕ) (big : Bool) (j : ℕ) → i + 4 ≤ length d → get (put_word d i v big) j ≡ in_quad i (one v big) (two v big) (three v big) (four v big) j (get d j)
+unfolding digits one two three four
+get-put d i v big j le = ap (λ d. get d j) (put-is d i v big) ∙ get-quad d i (one v big) (two v big) (three v big) (four v big) j le
+
+in_first : (i a b c e x : ℕ) → (in_quad i a b c e i x ≡ a) × (in_quad i a b c e (i + 1) x ≡ b) × (in_quad i a b c e (i + 2) x ≡ c) × (in_quad i a b c e (i + 3) x ≡ e)
+unfolding in_quad
+in_first i a b c e x = (grind_qf, grind_qf, grind_qf, grind_qf)
+
+in_none : (i a b c e j x : ℕ) → (j < i) ⊎ (i + 4 ≤ j) → in_quad i a b c e j x ≡ x
+unfolding in_quad
+in_none i a b c e j x far = grind_qf
+
+says : ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+says a b c e big = cond big (a * 16777216 + b * 65536 + c * 256 + e) (a + b * 256 + c * 65536 + e * 16777216)
+
+word-is : (d : List ℕ) (i : ℕ) (big : Bool) (a b c e : ℕ) → get d i ≡ a → get d (i + 1) ≡ b → get d (i + 2) ≡ c → get d (i + 3) ≡ e → word d i big ≡ says a b c e big
+unfolding word says
+word-is d i big a b c e p q r s = grind_qf only (p, q, r, s)
+
+-- What the four bytes of a number say.
+of-digits : (v : ℕ) → v < 4294967296 → nth 0 v + nth 1 v * 256 + nth 2 v * 65536 + nth 3 v * 16777216 ≡ v
+of-digits v lt = omega lt
+
+says-it : (v : ℕ) (big : Bool) → v < 4294967296 → says (one v big) (two v big) (three v big) (four v big) big ≡ v
+unfolding says one two three four
+says-it v true lt = omega (of-digits v lt)
+says-it v false lt = of-digits v lt
+
+pub word-put : (d : List ℕ) (i v : ℕ) (big : Bool) → v < 4294967296 → i + 4 ≤ length d → word (put_word d i v big) i big ≡ v
+word-put d i v big lt le =
+    let g : (j : ℕ) → get (put_word d i v big) j ≡ in_quad i (one v big) (two v big) (three v big) (four v big) j (get d j) = λ j. get-put d i v big j le in
+    let f = λ (x : ℕ). in_first i (one v big) (two v big) (three v big) (four v big) x in
+    word-is (put_word d i v big) i big (one v big) (two v big) (three v big) (four v big) (g i ∙ (f (get d i)).0) (g (i + 1) ∙ (f (get d (i + 1))).1) (g (i + 2) ∙ (f (get d (i + 2))).2)
+        (g (i + 3) ∙ (f (get d (i + 3))).3)
+      ∙ says-it v big lt
+
+pub word-other : (d : List ℕ) (i j v : ℕ) (big big' : Bool) → i + 4 ≤ length d → (j + 4 ≤ i) ⊎ (i + 4 ≤ j) → word (put_word d i v big) j big' ≡ word d j big'
+word-other d i j v big big' le far =
+    let g : (k : ℕ) → j ≤ k → k < j + 4 → get (put_word d i v big) k ≡ get d k =
+          λ k ge lt. get-put d i v big k le ∙ in_none i (one v big) (two v big) (three v big) (four v big) k (get d k) (elim far [ inl e ↦ inl (omega (e, lt)) | inr e ↦ inr (omega (e, ge)) ]) in
+    word-is (put_word d i v big) j big' (get d j) (get d (j + 1)) (get d (j + 2)) (get d (j + 3)) (g j omega omega) (g (j + 1) omega omega) (g (j + 2) omega omega) (g (j + 3) omega omega)
+      ∙ sym (word-is d j big' (get d j) (get d (j + 1)) (get d (j + 2)) (get d (j + 3)) refl refl refl refl)
+
+pub put-length : (d : List ℕ) (i v : ℕ) (big : Bool) → length (put_word d i v big) ≡ length d
+unfolding digits
+put-length d i v big = ap (λ d. length d) (put-is d i v big) ∙ quad-length d i (cond big (nth 3 v) (nth 0 v)) (cond big (nth 2 v) (nth 1 v)) (cond big (nth 1 v) (nth 2 v)) (cond big (nth 0 v) (nth 3 v))
+
+twice : (i a b c e a' b' c' e' j x : ℕ) → in_quad i a' b' c' e' j (in_quad i a b c e j x) ≡ in_quad i a' b' c' e' j x
+unfolding in_quad
+twice i a b c e a' b' c' e' j x = grind_qf
+
+swapped : (i k a b c e a' b' c' e' j x : ℕ) → i + 4 ≤ k → in_quad k a' b' c' e' j (in_quad i a b c e j x) ≡ in_quad i a b c e j (in_quad k a' b' c' e' j x)
+unfolding in_quad
+swapped i k a b c e a' b' c' e' j x le = grind_qf
+
+pub put-put : (d : List ℕ) (i v w : ℕ) (big : Bool) → i + 4 ≤ length d → put_word (put_word d i v big) i w big ≡ put_word d i w big
+put-put d i v w big le =
+    let d1 = put_word d i v big in
+    ext_get_or 0 (put_word d1 i w big) (put_word d i w big) (put-length d1 i w big ∙ put-length d i v big ∙ sym (put-length d i w big))
+      (λ j lt. get-put d1 i w big j (omega (le, put-length d i v big)) ∙ ap (in_quad i (one w big) (two w big) (three w big) (four w big) j) (get-put d i v big j le)
+        ∙ twice i (one v big) (two v big) (three v big) (four v big) (one w big) (two w big) (three w big) (four w big) j (get d j) ∙ sym (get-put d i w big j le))
+
+pub put-swap : (d : List ℕ) (i j v w : ℕ) (big big' : Bool) → i + 4 ≤ j → j + 4 ≤ length d → put_word (put_word d i v big) j w big' ≡ put_word (put_word d j w big') i v big
+put-swap d i j v w big big' le le' =
+    let d1 = put_word d i v big in
+    let d2 = put_word d j w big' in
+    let n1 = put-length d i v big in
+    let n2 = put-length d j w big' in
+    ext_get_or 0 (put_word d1 j w big') (put_word d2 i v big) (put-length d1 j w big' ∙ n1 ∙ sym n2 ∙ sym (put-length d2 i v big))
+      (λ k lt. get-put d1 j w big' k (omega (le', n1)) ∙ ap (in_quad j (one w big') (two w big') (three w big') (four w big') k) (get-put d i v big k (omega (le, le')))
+        ∙ swapped i j (one v big) (two v big) (three v big) (four v big) (one w big') (two w big') (three w big') (four w big') k (get d k) le
+        ∙ ap (in_quad i (one v big) (two v big) (three v big) (four v big) k) (sym (get-put d j w big' k le')) ∙ sym (get-put d2 i v big k (omega (le, le', n2))))
+
+-- Its bytes are those that it was made of.
+own : (a b c e : ℕ) → a < 256 → b < 256 → c < 256 → e < 256 → let v = a + b * 256 + c * 65536 + e * 16777216 in (nth 0 v ≡ a) × (nth 1 v ≡ b) × (nth 2 v ≡ c) × (nth 3 v ≡ e)
+own a b c e p q r s = (omega (p, q, r, s), omega (p, q, r, s), omega (p, q, r, s), omega (p, q, r, s))
+
+put-same : (d : List ℕ) (i v : ℕ) (big : Bool) → one v big ≡ get d i → two v big ≡ get d (i + 1) → three v big ≡ get d (i + 2) → four v big ≡ get d (i + 3) → put_word d i v big ≡ d
+unfolding digits quad one two three four
+put-same d i v big p q r s =
+    let put : ℕ → List ℕ → ℕ → List ℕ = λ k d a. set d (i + k) a in
+    put-is d i v big ∙ ap (λ a. set (set (set (set d i a) (i + 1) (two v big)) (i + 2) (three v big)) (i + 3) (four v big)) p ∙ ap (λ l. set (set (set l (i + 1) (two v big)) (i + 2) (three v big)) (i + 3) (four v big)) (set-get_or d i 0)
+      ∙ ap (λ a. set (set (set d (i + 1) a) (i + 2) (three v big)) (i + 3) (four v big)) q ∙ ap (λ l. set (set l (i + 2) (three v big)) (i + 3) (four v big)) (set-get_or d (i + 1) 0)
+      ∙ ap (λ a. set (set d (i + 2) a) (i + 3) (four v big)) r ∙ ap (λ l. set l (i + 3) (four v big)) (set-get_or d (i + 2) 0) ∙ ap (set d (i + 3)) s ∙ set-get_or d (i + 3) 0
+
+pub put-word : (d : List ℕ) (i : ℕ) (big : Bool) → Bytes d → put_word d i (word d i big) big ≡ d
+unfolding word one two three four
+put-word d i big is = go big
+  where
+    a : ℕ
+    a = get d i
+    b : ℕ
+    b = get d (i + 1)
+    c : ℕ
+    c = get d (i + 2)
+    e : ℕ
+    e = get d (i + 3)
+    go : (big : Bool) → put_word d i (word d i big) big ≡ d
+    go true =
+      let o = own e c b a (byte-at d (i + 3) is) (byte-at d (i + 2) is) (byte-at d (i + 1) is) (byte-at d i is) in
+      let v = word d i true in
+      let same : v ≡ e + c * 256 + b * 65536 + a * 16777216 = omega in
+      put-same d i v true (ap (nth 3) same ∙ o.3) (ap (nth 2) same ∙ o.2) (ap (nth 1) same ∙ o.1) (ap (nth 0) same ∙ o.0)
+    go false =
+      let o = own a b c e (byte-at d i is) (byte-at d (i + 1) is) (byte-at d (i + 2) is) (byte-at d (i + 3) is) in
+      put-same d i (word d i false) false o.0 o.1 o.2 o.3
+
+pub put-bytes : (d : List ℕ) (i v : ℕ) (big : Bool) → Bytes d → Bytes (put_word d i v big)
+unfolding put_word
+put-bytes d i v big is =
+    let small : (b : Bool) (j k : ℕ) → cond b (nth j v) (nth k v) < 256 = λ b j k. byte b (nth j v) (nth k v) (mod-lt (v / 256 ^ j) omega) (mod-lt (v / 256 ^ k) omega) in
+    let a = cond big (nth 3 v) (nth 0 v) in
+    let b = cond big (nth 2 v) (nth 1 v) in
+    let c = cond big (nth 1 v) (nth 2 v) in
+    let e = cond big (nth 0 v) (nth 3 v) in
+    let s1 = bytes-set d i a is (small big 3 0) in
+    let s2 = bytes-set (set d i a) (i + 1) b s1 (small big 2 1) in
+    let s3 = bytes-set (set (set d i a) (i + 1) b) (i + 2) c s2 (small big 1 2) in bytes-set (set (set (set d i a) (i + 1) b) (i + 2) c) (i + 3) e s3 (small big 0 3)
+  where
+    byte : (b : Bool) (x y : ℕ) → x < 256 → y < 256 → cond b x y < 256
+    byte true x y p q = p
+    byte false x y p q = q
+
+pub word-small : (d : List ℕ) (i : ℕ) (big : Bool) → Bytes d → word d i big < 4294967296
+unfolding word
+word-small d i true is = omega (byte-at d i is, byte-at d (i + 1) is, byte-at d (i + 2) is, byte-at d (i + 3) is)
+word-small d i false is = omega (byte-at d i is, byte-at d (i + 1) is, byte-at d (i + 2) is, byte-at d (i + 3) is)

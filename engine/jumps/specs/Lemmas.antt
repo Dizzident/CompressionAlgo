@@ -1,0 +1,141 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.headers.specs use put_word
+from Rattle.jumps.specs use Bits, Each, Fit, back, downs, follow, forth, into, jump, marked, marks, out_of, place, put_value, shape, signed, some_more, step, ups, value, width, within, words
+from Rattle.jumps.types use Jump, Shape
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.Bits use mul-two-pow-lt-two-pow, two-pow-le-two-pow
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop_of_length-le, get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub through : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+through x f a e = ap (λ x. follow x f) e
+
+pub stopped : {A B : Type 0} (x : Option A) (f : A → Option B) → x ≡ None → follow x f ≡ None
+stopped x f e = ap (λ x. follow x f) e
+
+pub power : (k : ℕ) → k ≤ 32 → (1 * 2 ^ k % 2 ^ 64 ≡ 2 ^ k) × (1 ≤ 2 ^ k) × (2 ^ k ≤ 4294967296)
+power k le =
+    let most : 2 ^ k ≤ 2 ^ 32 = two-pow-le-two-pow k 32 le in
+    let some : 1 ≤ 2 ^ k = two-pow-le-two-pow 0 k omega in (omega most, some, omega most)
+
+-- What is made of n bits, k bits further up, is still a number of 32 bits.
+pub room : (a n k : ℕ) → a < 2 ^ n → n + k ≤ 32 → a * 2 ^ k < 4294967296
+room a n k lt le = mul-two-pow-lt-two-pow n k 32 a lt le
+
+pub few : (a n : ℕ) → a < 2 ^ n → n ≤ 32 → a < 4294967296
+few a n lt le = let most : 2 ^ n ≤ 2 ^ 32 = two-pow-le-two-pow n 32 le in omega (lt, most)
+
+-- ---- lengths
+
+pub put_word-length : (d : List ℕ) (i v : ℕ) (big : Bool) → length (put_word d i v big) ≡ length d
+unfolding put_word
+put_word-length d i v big = grind (length-set)
+
+pub put_value-length : (d : List ℕ) (i k : ℕ) (s : Shape) (x : ℕ) → length (put_value d i k s x) ≡ length d
+unfolding put_value
+put_value-length d i k s x = grind (put_word-length)
+
+pub step-length : (d : List ℕ) (i : ℕ) (j : Jump) (s : Shape) (forth : Bool) → length (step d i j s forth) ≡ length d
+unfolding step
+step-length d i j s forth = go (marked d i j s) (eqb (signed x j.bits) x)
+  where
+    x : ℕ
+    x = signed (value d i j.shape s) (width s)
+    y : ℕ
+    y = signed (cond forth (x + place i s) (x + 4294967296 - place i s)) j.bits
+    go : (a b : Bool) → length (cond a (cond b (put_value d i j.shape s y) d) d) ≡ length d
+    go true true = put_value-length d i j.shape s y
+    go true false = refl
+    go false b = refl
+
+-- ---- loops
+
+pub downs-next : (n k : ℕ) (j : Jump) (d : List ℕ) → k < n → downs (n - k) j d ≡ downs (n - (k + 1)) j (step d ((n - 1 - k) * (shape j.shape).step) j (shape j.shape) true)
+unfolding downs
+downs-next n k j d lt =
+    ap (λ m. downs m j d) (let e : n - k ≡ suc (n - 1 - k) = omega lt in e)
+      ∙ ap (λ m. downs m j (step d ((n - 1 - k) * (shape j.shape).step) j (shape j.shape) true)) (let e : n - 1 - k ≡ n - (k + 1) = omega in e)
+
+pub downs-end : (n : ℕ) (j : Jump) (d : List ℕ) → n ≡ 0 → downs n j d ≡ d
+unfolding downs
+downs-end n j d e = ap (λ n. downs n j d) e
+
+pub ups-none : (j : Jump) (d : List ℕ) → ups 0 j d ≡ d
+unfolding ups
+ups-none j d = refl
+
+pub ups-next : (k : ℕ) (j : Jump) (d : List ℕ) → ups (k + 1) j d ≡ step (ups k j d) (k * (shape j.shape).step) j (shape j.shape) false
+unfolding ups
+ups-next k j d = ap (λ n. ups n j d) (let e : k + 1 ≡ suc k = omega in e)
+
+abbrev pub Marks : Type 0
+Marks = Option (List ℕ × List ℕ)
+
+abbrev pub one_mark : ℕ → ℕ → List ℕ → ℕ × List ℕ → Marks
+one_mark n c is more = cond (leb 4096 (c + more.0)) None (marks n (c + more.0 + 1) (set is (c + more.0) 1) more.1)
+
+pub marks-next : (n k c : ℕ) (is l : List ℕ) → k < n → marks (n - k) c is l ≡ follow (within 0 4095 l) (one_mark (n - (k + 1)) c is)
+unfolding marks
+marks-next n k c is l lt =
+    ap (λ m. marks m c is l) (let e : n - k ≡ suc (n - 1 - k) = omega lt in e) ∙ ap (λ m. follow (within 0 4095 l) (one_mark m c is)) (let e : n - 1 - k ≡ n - (k + 1) = omega in e)
+
+pub marks-end : (n c : ℕ) (is l : List ℕ) → n ≡ 0 → marks n c is l ≡ Some (is, l)
+unfolding marks
+marks-end n c is l e = ap (λ n. marks n c is l) e
+
+abbrev pub one_more : ℕ → List Jump → Jump × List ℕ → Option (List Jump × List ℕ)
+one_more n all j = some_more n (all ++ [ j.0 ]) j.1
+
+pub more-next : (n k : ℕ) (all : List Jump) (l : List ℕ) → k < n → some_more (n - k) all l ≡ follow (jump l) (one_more (n - (k + 1)) all)
+unfolding some_more
+more-next n k all l lt =
+    ap (λ m. some_more m all l) (let e : n - k ≡ suc (n - 1 - k) = omega lt in e) ∙ ap (λ m. follow (jump l) (one_more m all)) (let e : n - 1 - k ≡ n - (k + 1) = omega in e)
+
+pub more-end : (n : ℕ) (all : List Jump) (l : List ℕ) → n ≡ 0 → some_more n all l ≡ Some (all, l)
+unfolding some_more
+more-end n all l e = ap (λ n. some_more n all l) e
+
+pub each-of : (all : List Jump) (i : ℕ) (j : Jump) → Each all → get_elem? all i ≡ Some j → Bits j
+each-of [] i j is e = absurd (grind_qf only (e))
+each-of (x ∷ all) zero j is e = grind_qf only (is.0, e)
+each-of (x ∷ all) (suc i) j is e = each-of all i j is.1 e
+
+pub each-more : (all : List Jump) (j : Jump) → Each all → Bits j → Each (all ++ [ j ])
+each-more [] j is good = (good, tt)
+each-more (x ∷ all) j is good = (is.0, each-more all j is.1 good)
+
+pub ups-length : (n : ℕ) (j : Jump) (d : List ℕ) → length (ups n j d) ≡ length d
+unfolding ups
+ups-length zero j d = refl
+ups-length (suc n) j d = step-length (ups n j d) (n * (shape j.shape).step) j (shape j.shape) false ∙ ups-length n j d
+
+pub back-length : (all : List Jump) (d : List ℕ) → length (back all d) ≡ length d
+unfolding back
+back-length [] d = refl
+back-length (j ∷ all) d = let e = back all d in ups-length (words (length e) j.shape (shape j.shape)) j e ∙ back-length all d
+
+pub back-none : (all : List Jump) (d : List ℕ) (i : ℕ) → length all ≤ i → back (drop i all) d ≡ d
+unfolding back
+back-none all d i le = ap (λ a. back a d) (drop_of_length-le all le)
+
+pub back-next : (all : List Jump) (d : List ℕ) (i : ℕ) (j : Jump) → get_elem? all i ≡ Some j → back (drop i all) d ≡ out_of j (back (drop (i + 1) all) d)
+unfolding back
+back-next all d i j e = ap (λ a. back a d) (drop_next all i e)
+
+pub forth-none : (d : List ℕ) → forth [] d ≡ d
+unfolding forth
+forth-none d = refl
+
+pub forth-next : (j : Jump) (all : List Jump) (d : List ℕ) → forth (j ∷ all) d ≡ forth all (into j d)
+unfolding forth
+forth-next j all d = refl
+
+-- A class has at most 12 bits.
+pub class-room : (a b n k : ℕ) → a < 2 ^ n → b < 2 ^ k → n + k ≤ 12 → a + b * 2 ^ n < 8192
+class-room a b n k lt lt' le =
+    let most : 2 ^ n ≤ 2 ^ 12 = two-pow-le-two-pow n 12 (omega le) in
+    let high : b * 2 ^ n < 2 ^ 12 = mul-two-pow-lt-two-pow k n 12 b lt' (omega le) in omega (lt, most, high)

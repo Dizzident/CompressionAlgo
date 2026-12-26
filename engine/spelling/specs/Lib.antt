@@ -1,0 +1,225 @@
+-- A byte by its bits: `LnNode`, `ln_half` and `ln_bits` of prototype/fast/lastcm.h, one bit after the other.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.asking.specs use trained
+from Rattle.choices.specs use Tree, ask, bind, done
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.contexts.specs use chances, first, odds_of, often, on, second
+from Rattle.contexts.types use Known
+from Rattle.lists.specs use by, float, get, getf, geti, listed, minus, near, odds, onto, per, plus, squashed, w32, whole, wrap
+from Rattle.matches.specs use len8, mix
+from Rattle.spelling.types use Before, Half, Heard, RATE, Slots, Spelling, Weights
+from RattleGenerated.Prelude use bit_or, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+abbrev pub num : Bool → ℕ
+num b = cond b 1 0
+
+-- Where weights may begin, so that no place overflows.
+abbrev pub Fits : Half → Type 0
+Fits h = (h.bits < 65536) × (h.x < 17) × (h.m1 < 524288) × (h.m2 < 524288) × (h.m3 < 524288)
+
+abbrev pub Sane : Slots → Type 0
+Sane m = (1 ≤ m.tb) × (m.tb ≤ 20)
+
+abbrev pub sign : ℤ → Type 0
+sign v = (neg_ℤ (pos 1) ≤ℤ v) × (v ≤ℤ pos 1)
+
+abbrev pub is_zero : ℤ → Bool
+is_zero v = nor (ltb_ℤ v (pos 0) || ltb_ℤ (pos 0) v)
+
+unfoldable pub depth : ℕ → ℕ
+depth k = cond (ltb k 2) 0 (cond (ltb k 4) 1 (cond (ltb k 8) 2 3))
+
+-- ---- the counters
+
+-- n counters made fresh, after the check.
+unfoldable pub renewed : ℕ → List ℕ → ℕ → ℕ → List ℕ
+renewed zero l at check = set l at check
+renewed (suc k) l at check = set (renewed k l at check) (at + k + 1) 32768
+
+unfoldable pub slot : List ℕ → ℕ → ℕ → List ℕ × ℕ
+slot l a check =
+    let at = cond (ltb (get l (a + 17) % 16) (get l (a + 1) % 16)) (a + 16) a in
+    let here : List ℕ × ℕ = (l, a) in
+    let there : List ℕ × ℕ = (l, a + 16) in
+    let new : List ℕ × ℕ = (renewed 15 l at check, at) in cond (eqb (get l a) check) here (cond (eqb (get l (a + 16)) check) there new)
+
+unfoldable pub hash : List ℕ → ℕ → ℕ → ℕ
+hash x k hi = let h = get x (8 + k) in cond (ltb 0 hi) (mix ((h + hi * 3266489909 % 2 ^ 32) % 2 ^ 32)) h
+
+unfoldable pub found : Slots → List ℕ → ℕ → ℕ → Slots × ℕ
+found m x k hi =
+    let h = hash x k hi in
+    let w = slot m.c ((78336 + h / 2 ^ (33 - m.tb) * 2 + k * 2 ^ m.tb) * 16) (bit_or (h % 65536) 1) in
+    let new : Slots = record { c = w.0; tb = m.tb } in (new, w.1)
+
+unfoldable pub rows : Slots → List ℕ → ℕ → Before → Slots × List ℕ
+rows m x hi b =
+    let p = found m x 0 hi in
+    let q = found p.0 x 1 hi in
+    let r = found q.0 x 2 hi in
+    let s = found r.0 x 3 hi in
+    let match = b.pb % 256 * 8 + len8 (cond (ltb 0 b.pb) b.len 0) in
+    (s.0,
+      [
+        (b.last % 256 * 17 + hi) * 16, p.1, q.1, r.1, s.1, (43520 + b.old % 2048 * 17 + hi) * 16, (4352 + b.state % 256 * 17 + hi) * 16,
+        (8704 + match * 17 + hi) * 16
+      ])
+
+-- ---- one bit
+
+unfoldable pub says : Half → ℕ → ℕ → ℤ
+says h b k =
+    let mine = cond h.second (b % 16) (b / 16) + 16 in
+    let d = depth k in
+    cond ((nor h.second || eqb (b / 16) h.first) && eqb (mine / 2 ^ (4 - d)) k) (cond (eqb (mine / 2 ^ (3 - d) % 2) 1) (pos 1) (neg_ℤ (pos 1))) (pos 0)
+
+unfoldable pub counter : Slots → Half → ℕ → ℕ → ℤ
+counter m h k j = let c = get m.c (min (get h.rows j + k) (2 ^ 64 - 1)) / 16 in odds (2 * c + 1) (8191 - 2 * c)
+
+unfoldable pub remembered : List ℕ → Known → Half → ℕ → ℕ → ℤ
+remembered runs l h k c =
+    let u = chances l c in
+    let one = cond (on l c) (says h (first l c) k) (pos 0) in
+    let two = cond (eqb (often l c % 2) 1) (says h (second l c) k) (pos 0) in
+    cond (is_zero one) (wrap (two *ℤ odds_of (get runs (u + 2)))) (wrap (one *ℤ odds_of (get runs (u + 1))))
+
+unfoldable pub input : Slots → List ℕ → Known → Half → ℕ → ℕ → ℤ
+input m runs l h k j = cond (ltb j 8) (counter m h k j) (remembered runs l h k (j - 8))
+
+unfoldable pub inputs : Slots → List ℕ → Known → Half → ℕ → List ℤ
+inputs m runs l h k = listed (input m runs l h k) 16
+
+unfoldable pub added : ℕ → List ℤ → ℕ → List ℤ → ℤ
+added zero l from inputs = pos 0
+added (suc j) l from inputs = w32 (added j l from inputs +ℤ w32 (geti l (from + j) *ℤ geti inputs j))
+
+unfoldable pub summed : List ℤ → ℕ → List ℤ → ℤ
+summed l from inputs =
+    let a = floor_div (added 16 l from inputs) 2 in
+    cond (ltb_ℤ (pos 96468992) a) (pos 96468992) (cond (ltb_ℤ a (neg_ℤ (pos 96468992))) (neg_ℤ (pos 96468992)) a)
+
+unfoldable pub base : Half → ℕ → ℕ → Bool → ℕ
+base h s k away =
+    cond (eqb s 0) (cond away h.bits (h.x * 256 + 13056) + k * 16) (cond (eqb s 1) h.m1 (cond (eqb s 2) h.m2 h.m3) + depth k * 16)
+
+unfoldable pub upper : Half → ℕ → ℕ → Bool → ℕ
+upper h s k away = cond away ((h.x * 4 + s) * 16 + k) ((cond h.second 4 0 + s) * 4 + depth k)
+
+unfoldable pub part : Weights → Half → ℤ → ℕ → ℕ → Bool → Float
+part w h sum s k away =
+    let i = upper h s k away in by (cond away (getf w.layer i) (getf w.barred i)) (by (whole sum) (float 872415232))
+
+unfoldable pub hear : Spelling → List ℕ → Known → Half → ℕ → Heard
+hear m runs l h k =
+    let w = m.weights in
+    let x = inputs m.slots runs l h k in
+    let away = nor (eqb (h.out / 2 ^ (4 - depth k)) k) in
+    let s0 = summed w.bits (base h 0 k away) x in
+    let s1 = summed w.more (base h 1 k away) x in
+    let s2 = summed w.more (base h 2 k away) x in
+    let s3 = summed w.more (base h 3 k away) x in
+    let y = plus (plus (part w h s0 0 k away) (part w h s2 2 k away)) (plus (part w h s1 1 k away) (part w h s3 3 k away)) in
+    record { inputs = x; sums = [ s0, s1, s2, s3 ]; p = squashed (by y (float 1127313944)); away = away }
+
+-- ---- after it
+
+unfoldable pub stepped : ℕ → Bool → ℕ
+stepped c bit =
+    let n = c % 16 in
+    let o = c / 16 in
+    let rate = get RATE n in
+    cond bit (o + ((4095 - o) * rate + 16384) / 32768) (o - (o * rate + 16383) / 32768) % 4096 * 16 + cond (ltb n 15) (n + 1) 15
+
+unfoldable pub counted : ℕ → Slots → List ℕ → ℕ → Bool → Slots
+counted zero m rows k bit = m
+counted (suc j) m rows k bit =
+    let n = counted j m rows k bit in
+    let i = min (get rows j + k) (2 ^ 64 - 1) in record { c = set n.c i (stepped (get n.c i) bit); tb = n.tb }
+
+unfoldable pub wrong : ℤ → Bool → Float → ℤ
+wrong sum bit speed =
+    let od = float (unsigned 32 (w32 (sum +ℤ pos 1065353216))) in
+    near (by (minus (whole (cond bit (pos 1) (pos 0))) (per od (plus od (float 1065353216)))) (by speed (float 1224736768)))
+
+unfoldable pub missed : ℕ → Bool → Float
+missed p bit = by (whole (cond bit (pos 4096) (pos 0) -ℤ pos p)) (float 889393775)
+
+unfoldable pub taught : Weights → Half → Heard → ℕ → ℕ → Bool → Weights
+taught w h g s k bit =
+    let sum = geti g.sums s in
+    let x = by (whole sum) (float 872415232) in
+    let i = upper h s k g.away in
+    let from = base h s k g.away in
+    let e = wrong sum bit w.speed in
+    record {
+      bits = cond (eqb s 0) (trained 16 w.bits from g.inputs e) w.bits; more = cond (eqb s 0) w.more (trained 16 w.more from g.inputs e);
+      layer = cond g.away (set w.layer i (onto x (missed g.p bit) (getf w.layer i))) w.layer;
+      barred = cond g.away w.barred (set w.barred i (onto x (missed g.p bit) (getf w.barred i))); speed = w.speed
+    }
+
+unfoldable pub learned : Spelling → Half → Heard → ℕ → Bool → Spelling
+learned m h g k bit =
+    record {
+      slots = counted 8 m.slots h.rows k bit;
+      weights = taught (taught (taught (taught m.weights h g 0 k bit) h g 1 k bit) h g 2 k bit) h g 3 k bit
+    }
+
+-- ---- a byte
+
+-- That the bit at node k is known, since the other one would give the byte that is ruled out.
+abbrev pub sure : Half → ℕ → Bool
+sure h k = h.second && (leb 8 k && eqb (h.out / 2) k)
+
+unfoldable pub step : List ℕ → Known → Half → ℕ → Spelling → Tree (Bool × Spelling)
+step runs l h k m =
+    let g = hear m runs l h k in cond (sure h k) (done (eqb (h.out % 2) 0, m)) (ask g.p (λ b. done (b, learned m h g k b)))
+
+unfoldable pub half : List ℕ → Known → Half → Spelling → Tree (ℕ × Spelling)
+half runs l h m =
+    bind (step runs l h 1 m)
+      (λ a.
+        bind (step runs l h (2 + num a.0) a.1)
+          (λ b.
+            bind (step runs l h ((2 + num a.0) * 2 + num b.0) b.1)
+              (λ c.
+                bind (step runs l h (((2 + num a.0) * 2 + num b.0) * 2 + num c.0) c.1)
+                  (λ d. done ((((2 + num a.0) * 2 + num b.0) * 2 + num c.0) * 2 + num d.0 - 16, d.1)))))
+
+unfoldable pub by_match : Before → ℕ
+by_match b = cond (eqb b.pb 0) 0 (cond (leb 7 b.len) 8704 4352)
+
+unfoldable pub upper_half : Before → ℕ → List ℕ → Half
+upper_half b out rows =
+    record {
+      second = false; first = 0; rows = rows; bits = by_match b; m1 = b.last % 256 * 128; m2 = (256 + b.by1 % 256) * 128; m3 = (512 + b.by2 % 256) * 128;
+      x = 0; out = out / 16
+    }
+
+unfoldable pub lower_half : Before → ℕ → ℕ → List ℕ → Half
+lower_half b out a rows =
+    record {
+      second = true; first = a; rows = rows; bits = by_match b + (1 + a) * 256; m1 = b.last % 256 * 128 + 64; m2 = (256 + b.by1 % 256) * 128 + 64;
+      m3 = (512 + b.by2 % 256) * 128 + 64; x = 1 + a; out = cond (ltb 0 out && eqb (out / 16 % 16) a) (16 + out % 16) 0
+    }
+
+-- With the counters for half a byte.
+abbrev pub placed : Spelling → Slots → Spelling
+placed m s = record { slots = s; weights = m.weights }
+
+unfoldable pub spelled : List ℕ → Known → List ℕ → Before → ℕ → Spelling → Tree (ℕ × Spelling)
+spelled runs l x b out m =
+    let r = rows m.slots x 0 b in
+    bind (half runs l (upper_half b out r.1) (placed m r.0))
+      (λ a.
+        let q = rows a.1.slots x (1 + a.0) b in
+        bind (half runs l (lower_half b out a.0 q.1) (placed a.1 q.0)) (λ c. done (a.0 * 16 + c.0, c.1)))

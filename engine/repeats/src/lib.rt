@@ -1,0 +1,101 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 1: `repeats_decode` of `prototype/fast/repeats.h`. Repeats are taken out of the data, and the rest stands there as it is. In front are the
+//! number of repeats and their coded numbers, three for each: how many bytes come before it, how long it is, and how far back it was, or 0 if
+//! that is as far as for the one before.
+
+use blocks::join;
+use choices::{number, Source};
+use numbers::Numbers;
+use reading::{next, stream};
+
+ghost { from Rattle.choices.specs use Reads };
+ghost { from native.List use drop };
+
+#[derive(Clone, Copy)]
+pub struct Repeat {
+    pub gap: u64,
+    pub len: u64,
+    pub back: u64,
+}
+
+/// What the numbers so far tell of the next ones.
+#[derive(Drop)]
+pub struct Told {
+    pub gaps: Numbers,
+    pub lens: Numbers,
+    pub backs: Numbers,
+    pub last: u64, // how far back the one before was
+}
+
+/// The next repeat.
+fn repeat(s: &mut Source<'_>, t: &mut Told) -> Repeat
+    ensures { Reads (specs.repeat t.old) s.old s.new (result, t.new) }
+{
+    let gap = number(s, &mut t.gaps, 0);
+    let len = number(s, &mut t.lens, 0);
+    let back = number(s, &mut t.backs, 0);
+    if back > 0 {
+        t.last = back;
+    }
+    Repeat { gap, len, back: t.last }
+}
+
+/// Adds the len bytes that begin `back` bytes before the end, some of which may be among those added.
+fn copy(out: &mut Vec<u8>, back: usize, len: usize)
+    requires { (0 < back) × (back ≤ length out.old) }
+    ensures { out.new ≡ specs.copied len back out.old }
+{
+    for _k in 0..len {
+        let b = out[out.len() - back];
+        out.push(b);
+    }
+}
+
+/// A repeat and what comes before it, which begins at `at`; and where that ends. n: how long all will be.
+fn grown(r: &[u8], at: usize, n: usize, q: Repeat, out: &mut Vec<u8>) -> Option<usize>
+    requires { at ≤ length r.now }
+    ensures all { specs.grown n q (out.old, drop at r.now) ≡ specs.placed r.now out.new result }
+    ensures inside { specs.In r.now result }
+{
+    let left = n.saturating_sub(out.len()) as u64;
+    if q.len < 1 || q.len > left || q.gap > left - q.len || q.gap > (r.len() - at) as u64 {
+        return None;
+    }
+    let to = at + q.gap as usize;
+    join(out, &r[at..to]);
+    if q.back < 1 || q.back > out.len() as u64 {
+        return None;
+    }
+    copy(out, q.back as usize, q.len as usize);
+    Some(to)
+}
+
+/// Data of n bytes that begins at `at`, and where it ends.
+pub fn restore(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.restore n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (count, i) = next(r, at);
+    if count > n as u64 {
+        return None;
+    }
+    let (d, i) = stream(r, i)?;
+    let mut s = Source::new(&d);
+    let mut t = Told { gaps: Numbers::new(), lens: Numbers::new(), backs: Numbers::new(), last: 0 };
+    let mut out = Vec::new();
+    let mut at = i;
+    for k in 0..count {
+        let q = repeat(&mut s, &mut t);
+        at = grown(r, at, n, q, &mut out)?;
+    }
+    let left = n.saturating_sub(out.len());
+    if s.over() || left > r.len() - at {
+        return None;
+    }
+    let to = at + left;
+    join(&mut out, &r[at..to]);
+    Some((out, to))
+}

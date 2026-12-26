@@ -1,0 +1,161 @@
+-- Path 9 of prototype/fast/fast.c: `way n l` is how the numbers of n bytes were stored, and what comes after it; `restore t n d` is the data of n bytes
+-- that was stored as d.
+
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.differences.types use Now, Way
+from Rattle.figures.specs use digit, grown, run, text
+pub from Rattle.headers.specs use after, follow, get, taken, told, value, when, within, Within
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+abbrev pub with_size : ℕ → ℕ → ℕ → List ℕ → ℕ × List ℕ → Way'
+with_size by least mark codes size = Some (record { by = by; least = least; mark = mark; codes = codes; size = size.0 }, size.1)
+
+abbrev pub with_codes : ℕ → ℕ → ℕ → ℕ → List ℕ × List ℕ → Way'
+with_codes n by least mark codes = follow (within 0 (n + n / 16) codes.1) (with_size by least mark codes.0)
+
+abbrev pub with_mark : ℕ → ℕ → ℕ → ℕ × List ℕ → Way'
+with_mark n by least mark = follow (taken 32 mark.1) (with_codes n by least mark.0)
+
+abbrev pub with_least : ℕ → ℕ → ℕ × List ℕ → Way'
+with_least n by least = follow (within 0 255 least.1) (with_mark n by least.0)
+
+abbrev pub with_by : ℕ → ℕ × List ℕ → Way'
+with_by n by = follow (within 0 9 by.1) (with_least n by.0)
+
+unfoldable pub way : ℕ → List ℕ → Way'
+way n l = follow (within 1 3 l) (with_by n)
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = got.0.size ≤ n + n / 16
+
+-- ---- numbers
+
+unfoldable pub space : ℕ → Bool
+space c = eqb c 32 || eqb c 9 || eqb c 10
+
+unfoldable pub barred : Way → ℕ → Bool
+barred t c = cond (eqb t.by 3) (not (space c)) (digit c || eqb (get t.codes (c / 8) / 2 ^ (c % 8) % 2) 1)
+
+unfoldable pub negative : ℕ → ℕ
+negative v = (18446744073709551616 - v) % 18446744073709551616
+
+unfoldable pub written : ℕ → ℕ → List ℕ
+written v places = cond (leb 9223372036854775808 v) (45 ∷ text (negative v) places) (text v places)
+
+-- The decimal places that l begins with, or 0, and the value with them.
+unfoldable pub fraction : Way → List ℕ → ℕ → ℕ → ℕ × ℕ
+fraction t l many v = cond (eqb t.by 3 && eqb (get l 0) 46 && digit (get l 1)) (run (16 - many) (drop 1 l), grown (16 - many) v (drop 1 l)) (0, v)
+
+-- Where the digits of the number begin that l begins with, how many stand before the point, and all that is behind them.
+unfoldable pub from : List ℕ → ℕ
+from l = cond (eqb (get l 0) 45) 1 0
+
+unfoldable pub many : List ℕ → ℕ
+many l = run 10 (drop (from l) l)
+
+unfoldable pub part : Way → List ℕ → ℕ × ℕ
+part t l = fraction t (drop (from l + many l) l) (many l) (grown 10 0 (drop (from l) l))
+
+unfoldable pub long : Way → List ℕ → ℕ
+long t l = from l + many l + cond (eqb (part t l).0 0) 0 (suc (part t l).0)
+
+unfoldable pub good : Way → ℕ → List ℕ → Bool
+good t last l =
+    not (barred t last) && (leb 1 (many l) && leb (many l) 9 && (leb (many l) 1 || not (eqb (get l (from l)) 48)))
+      && (leb (many l + (part t l).0) 15 && (not (eqb t.by 3) || leb (length l) (long t l) || space (get l (long t l))))
+      && ((not (eqb (part t l).0 0) || leb t.least (many l)) && (not (eqb (get l 0) 45) || not (eqb (part t l).1 0)))
+
+-- The number that l begins with, if it is one that differences are made of: its length, its value and its decimal places.
+unfoldable pub number : Way → ℕ → List ℕ → Option (ℕ × ℕ × ℕ)
+number t last l = when (good t last l) (Some (long t l, cond (eqb (get l 0) 45) (negative (part t l).1) (part t l).1, (part t l).0))
+
+-- ---- what is known
+
+abbrev pub Fine : Now → Type 0
+Fine now = (length now.values ≡ 65536) × (length now.places ≡ 65536) × (now.field ≤ 255)
+
+unfoldable pub slot : Way → Now → ℕ
+slot t now = cond (eqb t.by 3) now.field (cond (eqb t.by 2) (now.last + 256 * now.before) now.last)
+
+unfoldable pub learned : Now → ℕ → ℕ → ℕ → List ℕ → Now
+learned now k v places text =
+    record {
+      last = cond (eqb (length text) 0) now.last (get text (length text - 1));
+      before = cond (ltb 1 (length text)) (get text (length text - 2)) (cond (eqb (length text) 1) now.last now.before);
+      field = now.field;
+      values = set now.values k v;
+      places = set now.places k places }
+
+unfoldable pub plain : Now → ℕ → Now
+plain now c =
+    record {
+      last = c;
+      before = now.last;
+      field = cond (eqb c 10) 0 (cond (space c && not (space now.last) && ltb now.field 255) (now.field + 1) now.field);
+      values = now.values;
+      places = now.places }
+
+-- ---- the data
+
+abbrev pub Now' : Type 0
+Now' = Now
+
+-- What comes out of a step, what is known then, and how many bytes were read.
+abbrev pub Step : Type 0
+Step = Option (List ℕ × Now × ℕ)
+
+abbrev pub Did : Step → ℕ → Now → List ℕ → List ℕ → ℕ → Type 0
+Did None i now old out j = ◌≡◌ {A = ℕ} 0 1
+Did (Some s) i now old out j = (now ≡ s.1) × (out ≡ old ++ s.0) × (j ≡ i + s.2)
+
+-- The number whose difference from the last one stands behind a mark.
+unfoldable pub differs : Way → ℕ → Now → List ℕ → Step
+differs t room now l =
+    let k = slot t now in
+    let minus = eqb (get l 1) 45 in
+    let at = cond minus 2 1 in
+    let v = grown (length l) 0 (drop at l) in
+    let places = get now.places k in
+    let value = (get now.values k + cond minus (negative v) v) % 18446744073709551616 in
+    let text = written value (places - 1) in
+    when (not (eqb places 0) && leb (length text) room) (Some (text, learned now k value places text, at + run (length l) (drop at l)))
+
+abbrev pub alone : Way → Now → ℕ → Step
+alone t now c = Some ([ c ], plain now c, cond (eqb c t.mark) 2 1)
+
+abbrev pub found : Way → ℕ → Now → List ℕ → Option (ℕ × ℕ × ℕ) → Step
+found t room now l None = alone t now (get l 0)
+found t room now l (Some x) =
+    cond (leb x.0 room) (Some (take x.0 l, learned now (slot t now) x.1 (x.2 + 1) (take x.0 l), x.0)) (alone t now (get l 0))
+
+unfoldable pub step : Way → ℕ → Now → List ℕ → Step
+step t room now l =
+    cond (eqb (get l 0) t.mark && ltb 1 (length l) && not (eqb (get l 1) t.mark)) (differs t room now l) (found t room now l (number t now.last l))
+
+-- The next n bytes. most: more steps than are left.
+unfoldable pub going : ℕ → Way → ℕ → Now → List ℕ → Option (List ℕ)
+going zero t n now l = when (eqb n 0) (Some [])
+going (suc most) t n now l =
+    cond (eqb n 0 || eqb (length l) 0) (when (eqb n 0) (Some []))
+      (follow (step t n now l) (λ s. follow (going most t (n - length s.0) s.1 (drop s.2 l)) (λ rest. Some (s.0 ++ rest))))
+
+abbrev pub start : Now
+start = record { last = 10; before = 0; field = 0; values = replicate 65536 0; places = replicate 65536 0 }
+
+unfoldable pub restore : Way → ℕ → List ℕ → Option (List ℕ)
+restore t n d = going (length d) t n start d

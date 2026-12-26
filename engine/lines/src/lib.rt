@@ -1,0 +1,160 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 5 of `prototype/fast/fast.c`, text_decode(): lines of text whose numbers stand apart, as a table with a row for each line. The k-th
+//! number of a line is in column k, all of which are written in one form. In the text, a byte that it hasn't otherwise stands for each number.
+
+use blocks::{backwards, join};
+use figures::laid;
+use headers::{within, word};
+use reading::next;
+
+ghost { from native.List use drop };
+
+/// How the numbers of a column are written: with at least so many digits before the point, and so many after it. With none after it, there is no
+/// point.
+#[derive(Clone, Copy)]
+pub struct Form {
+    pub before: usize,
+    pub after: usize,
+}
+
+/// What ends a line, what stands for a number, how the numbers of each column are written, and how long the text is with these marks.
+#[derive(Drop)]
+pub struct Way {
+    pub ends: u32,
+    pub mark: u32,
+    pub forms: Vec<Form>,
+    pub size: u64,
+}
+
+/// The forms of so many columns.
+fn forms(r: &[u8], at: usize, count: u64) -> Option<(Vec<Form>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.forms count [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures few { specs.As_many count result }
+{
+    let mut all: Vec<Form> = Vec::new();
+    let mut i = at;
+    let mut k = count;
+    'forms: while k > 0 {
+        k -= 1;
+        let (before, j) = within(r, i, 0, 9)?;
+        let (after, j) = within(r, j, 0, 10)?;
+        all.push(Form { before: before as usize, after: (after as usize).saturating_sub(1) });
+        i = j;
+    }
+    Some((all, i))
+}
+
+/// How text of n bytes was split, and the place behind that. A mark of 256 stands for no number, as no byte is that.
+pub fn way(r: &[u8], at: usize, n: u64) -> Option<(Way, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let (ends, i) = next(r, at);
+    let ends = (ends % 4294967296) as u32;
+    let (mark, i) = within(r, i, 0, 256)?;
+    if mark == 0 {
+        return Some((Way { ends, mark: 256, forms: Vec::new(), size: n }, i));
+    }
+    let (count, i) = within(r, i, 0, 64)?;
+    let (forms, i) = forms(r, i, count)?;
+    let (size, i) = within(r, i, 0, n)?;
+    Some((Way { ends, mark: mark as u32 - 1, forms, size }, i))
+}
+
+/// How many lines there are: one more than what ends one.
+fn count(d: &[u8], ends: u32) -> usize
+    requires { length d.now < 4294967296 }
+    ensures value { result ≡ 1 + specs.ended ends d.now }
+    ensures few { result ≤ length d.now + 1 }
+{
+    let mut lines: usize = 1;
+    for &c in d {
+        if c as u32 == ends {
+            lines += 1;
+        }
+    }
+    lines
+}
+
+/// How many bytes the table takes, 4 for each number. Each number of a full table takes two bytes of text at least, and a table that is mostly
+/// empty is refused.
+pub fn table(t: &Way, d: &[u8], n: u64) -> Option<u64>
+    requires { (length d.now < 4294967296) × (length t.now.forms ≤ 64) }
+    ensures value { result ≡ specs.table t.now d.now n }
+    ensures small { specs.Small result }
+{
+    let all = (count(d, t.ends) * t.forms.len()) as u64;
+    if all > n / 2 + 128 || all > 268435456 { None } else { Some(4 * all) }
+}
+
+/// The digits of u, the last one first, and zeros behind them until there are so many.
+fn digits(u: u32, least: usize) -> Vec<u8>
+    requires { least ≤ 64 }
+    ensures { result ≡ specs.digits u least }
+{
+    let mut b = laid(u as u64, 0);
+    'zeros: while b.len() < least {
+        b.push(48);
+    }
+    b
+}
+
+/// The number of 32 bits v, with its sign, in this form.
+fn shown(v: u32, form: Form) -> Vec<u8>
+    requires { (form.before ≤ 9) × (form.after ≤ 9) }
+    ensures { result ≡ specs.shown v form }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut u = v;
+    if v >= 2147483648 {
+        out.push(45);
+        u = (4294967296 - v as u64) as u32;
+    }
+    let b = digits(u, form.before + form.after);
+    let after = if form.after < b.len() { form.after } else { b.len() };
+    backwards(&b[after..], &mut out);
+    if form.after > 0 {
+        out.push(46);
+        backwards(&b[..after], &mut out);
+    }
+    out
+}
+
+/// The text of n bytes: d with the numbers of the table for the marks.
+pub fn restore(t: &Way, d: &[u8], table: &[u8], n: usize) -> Option<Vec<u8>>
+    requires { (length d.now < 4294967296) × (length t.now.forms ≤ 64) × specs.All_fit t.now.forms }
+    ensures { result ≡ specs.restore t.now table.now n d.now }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut row: usize = 0;
+    let mut k: usize = 0;
+    for &c in d {
+        if c as u32 != t.ends && c as u32 == t.mark {
+            if k >= t.forms.len() {
+                return None;
+            }
+            let s = shown(word(table, row + 4 * k, false), t.forms[k]);
+            if s.len() > n - out.len() {
+                return None;
+            }
+            join(&mut out, &s);
+            k += 1;
+        } else {
+            if out.len() >= n {
+                return None;
+            }
+            out.push(c);
+            if c as u32 == t.ends {
+                row += 4 * t.forms.len();
+                k = 0;
+            }
+        }
+    }
+    if out.len() == n { Some(out) } else { None }
+}

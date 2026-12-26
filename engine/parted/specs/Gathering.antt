@@ -1,0 +1,250 @@
+-- The first part of long data is gathered from places all over it. `gathered` is the data in that order, and `spread-back` says that
+-- `spread` puts it back.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.last.specs.Writing use Bytes, bytes-append
+from Rattle.parted.specs use cut, slice, spread, woven
+from Rattle.parted.specs.Steps use cut-grows, cut-inside, cut-none, slice-long, wide, woven-none
+from Rattle.parted.types use Cuts
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from native.List use drop, drop-drop, drop_left, length, length-append, take, take-append, take-append-drop, take-append_of_le, take-length, take-take, take_of_length-le
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- slices
+
+pub joined : (a b : ℕ) (l : List ℕ) → a ≤ b → take a l ++ slice a b l ≡ take b l
+joined a b l h =
+    let same : min a b ≡ a = grind in ap (λ x. x ++ slice a b l) (sym (take-take a b l ∙ ap (λ k. take k l) same)) ∙ take-append-drop a (take b l)
+
+slice-in : (a b : ℕ) (s t : List ℕ) → b ≤ length s → slice a b (s ++ t) ≡ slice a b s
+slice-in a b s t h = ap (drop a) (take-append_of_le b s t h)
+
+slice-last : (s t : List ℕ) → slice (length s) (length (s ++ t)) (s ++ t) ≡ t
+slice-last s t = ap (drop (length s)) (take-length (s ++ t)) ∙ drop_left s t
+
+slice-past : (a b : ℕ) (p r : List ℕ) → slice (length p + a) (length p + b) (p ++ r) ≡ slice a b r
+slice-past a b p r =
+    let one : take (length p + b) p ≡ p = take_of_length-le p omega in
+    let two : length p + b - length p ≡ b = omega in
+    let both : take (length p + b) (p ++ r) ≡ p ++ take b r = take-append (length p + b) p r ∙ ap (λ x. x ++ take (length p + b - length p) r) one ∙ ap (λ k. p ++ take k r) two in
+    ap (drop (length p + a)) both ∙ sym (drop-drop a (length p) (p ++ take b r)) ∙ ap (drop a) (drop_left p (take b r))
+
+-- ---- pieces one after the other
+
+unfoldable stack : (ℕ → List ℕ) → ℕ → List ℕ
+stack f zero = []
+stack f (suc j) = stack f j ++ f j
+
+stack-grows : (f : ℕ → List ℕ) (k j : ℕ) → k ≤ j → length (stack f k) ≤ length (stack f j)
+unfolding stack
+stack-grows f k zero h = let same : k ≡ 0 = omega in subst (λ i. length (stack f k) ≤ length (stack f i)) same omega
+stack-grows f k (suc j) h =
+    let cases : (k ≤ j) ⊎ (k ≡ suc j) = omega in
+    elim cases [
+      inl less ↦ omega (stack-grows f k j less, length-append (stack f j) (f j))
+    | inr same ↦ subst (λ i. length (stack f k) ≤ length (stack f i)) same omega
+    ]
+
+stack-slice : (f : ℕ → List ℕ) (k j : ℕ) → k < j → slice (length (stack f k)) (length (stack f (suc k))) (stack f j) ≡ f k
+unfolding stack
+stack-slice f k zero h = absurd (omega h)
+stack-slice f k (suc j) h =
+    let cases : (k < j) ⊎ (k ≡ j) = omega in
+    elim cases [
+      inl less ↦ slice-in (length (stack f k)) (length (stack f (suc k))) (stack f j) (f j) (stack-grows f (suc k) j less) ∙ stack-slice f k j less
+    | inr same ↦ subst (λ i. slice (length (stack f k)) (length (stack f (suc k))) (stack f i ++ f i) ≡ f k) same (slice-last (stack f k) (f k))
+    ]
+
+-- ---- what is gathered
+
+-- How much of the rest stands before piece k.
+before : ℕ → Cuts → ℕ → ℕ
+before n c zero = 0
+before n c (suc k) = cut n c k
+
+before-is : (n : ℕ) (c : Cuts) (k : ℕ) → cut n c (k - 1) ≡ before n c k
+unfolding before
+before-is n c zero = cut-none n c
+before-is n c (suc k) = ap (cut n c) (let same : suc k - 1 ≡ k = omega in same)
+
+each : Cuts → ℕ
+each c = c.first / c.places
+
+piece : ℕ → Cuts → List ℕ → ℕ → List ℕ
+piece n c s k = slice (before n c (suc k) + k * each c) (before n c (suc k) + k * each c + each c) s
+
+gap : ℕ → Cuts → List ℕ → ℕ → List ℕ
+gap n c s k = slice (before n c k + k * each c) (before n c (suc k) + k * each c) s
+
+pub gathered : ℕ → Cuts → List ℕ → List ℕ
+gathered n c s = stack (piece n c s) c.places ++ (stack (gap n c s) c.places ++ slice (before n c c.places + c.places * each c) n s)
+
+woven-step : (k n : ℕ) (c : Cuts) (from : List ℕ) →
+    woven (suc k) n c from
+      ≡ (woven k n c from ++ slice (c.first + before n c k) (c.first + before n c (suc k)) from) ++ slice (k * each c) (k * each c + each c) from
+unfolding woven before each
+woven-step k n c from =
+    ap (λ x. (woven k n c from ++ slice (c.first + x) (c.first + cut n c k) from) ++ slice (k * (c.first / c.places)) (k * (c.first / c.places) + c.first / c.places) from)
+      (before-is n c k)
+
+gap-joined : (n : ℕ) (c : Cuts) (s : List ℕ) (k : ℕ) → before n c k ≤ before n c (suc k) →
+    take (before n c k + k * each c) s ++ gap n c s k ≡ take (before n c (suc k) + k * each c) s
+unfolding gap
+gap-joined n c s k h = joined (before n c k + k * each c) (before n c (suc k) + k * each c) s (omega h)
+
+piece-joined : (n : ℕ) (c : Cuts) (s : List ℕ) (k : ℕ) →
+    take (before n c (suc k) + k * each c) s ++ piece n c s k ≡ take (before n c (suc k) + k * each c + each c) s
+unfolding piece
+piece-joined n c s k = joined (before n c (suc k) + k * each c) (before n c (suc k) + k * each c + each c) s omega
+
+mod _ (n : ℕ) (c : Cuts) (s : List ℕ) (long : length s ≡ n) (fits : c.first ≤ n) (some : 1 ≤ c.places) (even : c.first / c.places * c.places ≡ c.first) where
+
+  first-is : c.places * each c ≡ c.first
+  unfolding each
+  first-is = omega even
+
+  -- the end of piece k is inside
+  inside : (k : ℕ) → k < c.places → before n c (suc k) + k * each c + each c ≤ n
+  unfolding before each
+  inside k h = omega (cut-inside n c k omega some fits, wide c k h even)
+
+  grows : (k : ℕ) → k < c.places → before n c k ≤ before n c (suc k)
+  unfolding before
+  grows zero h = omega
+  grows (suc k) h = cut-grows n c k (suc k) omega some
+
+  pieces-long : (k : ℕ) → k ≤ c.places → length (stack (piece n c s) k) ≡ k * each c
+  unfolding stack piece
+  pieces-long zero h = omega
+  pieces-long (suc k) h =
+      let one = slice-long (before n c (suc k) + k * each c) (before n c (suc k) + k * each c + each c) s (omega (inside k h, long)) in
+      omega (length-append (stack (piece n c s) k) (piece n c s k), pieces-long k omega, one)
+
+  none-before : 0 ≡ before n c 0
+  unfolding before
+  none-before = refl
+
+  gaps-long : (k : ℕ) → k ≤ c.places → length (stack (gap n c s) k) ≡ before n c k
+  unfolding stack gap
+  gaps-long zero h = none-before
+  gaps-long (suc k) h =
+      let one = slice-long (before n c k + k * each c) (before n c (suc k) + k * each c) s (omega (inside k h, long)) in
+      omega (length-append (stack (gap n c s) k) (gap n c s k), gaps-long k omega, one, grows k h)
+
+  pieces : List ℕ
+  pieces = stack (piece n c s) c.places
+
+  last : List ℕ
+  last = slice (before n c c.places + c.places * each c) n s
+
+  gaps : List ℕ
+  gaps = stack (gap n c s) c.places ++ last
+
+  pieces-all : length pieces ≡ c.first
+  unfolding pieces
+  pieces-all = pieces-long c.places omega ∙ first-is
+
+  -- what `spread` takes for piece k
+  piece-at : (k : ℕ) → k < c.places → slice (k * each c) (k * each c + each c) (pieces ++ gaps) ≡ piece n c s k
+  unfolding pieces
+  piece-at k h =
+      let f = piece n c s in
+      let a : length (stack f k) ≡ k * each c = pieces-long k omega in
+      let b : length (stack f (suc k)) ≡ k * each c + each c = pieces-long (suc k) omega ∙ omega in
+      slice-in (k * each c) (k * each c + each c) (stack f c.places) gaps (omega (b, stack-grows f (suc k) c.places omega))
+        ∙ sym (ap (λ x. slice x (k * each c + each c) (stack f c.places)) a) ∙ sym (ap (λ x. slice (length (stack f k)) x (stack f c.places)) b)
+        ∙ stack-slice f k c.places h
+
+  -- and for what stands before it
+  gap-at : (k : ℕ) → k < c.places → slice (c.first + before n c k) (c.first + before n c (suc k)) (pieces ++ gaps) ≡ gap n c s k
+  unfolding gaps
+  gap-at k h =
+      let f = gap n c s in
+      let a : length (stack f k) ≡ before n c k = gaps-long k omega in
+      let b : length (stack f (suc k)) ≡ before n c (suc k) = gaps-long (suc k) omega in
+      ap (λ x. slice (x + before n c k) (x + before n c (suc k)) (pieces ++ gaps)) (sym pieces-all) ∙ slice-past (before n c k) (before n c (suc k)) pieces gaps
+        ∙ slice-in (before n c k) (before n c (suc k)) (stack f c.places) last (omega (b, stack-grows f (suc k) c.places omega))
+        ∙ sym (ap (λ x. slice x (before n c (suc k)) (stack f c.places)) a) ∙ sym (ap (λ x. slice (length (stack f k)) x (stack f c.places)) b) ∙ stack-slice f k c.places h
+
+  -- so after k pieces it has all that stands before piece k
+  back : (k : ℕ) → k ≤ c.places → woven k n c (pieces ++ gaps) ≡ take (before n c k + k * each c) s
+  back zero h = woven-none n c (pieces ++ gaps) ∙ ap (λ i. take i s) (let none : 0 ≡ before n c 0 + 0 * each c = omega none-before in none)
+  back (suc k) h =
+      let all = pieces ++ gaps in
+      let a = before n c k + k * each c in
+      let b = before n c (suc k) + k * each c in
+      let d = b + each c in
+      let one : take a s ++ gap n c s k ≡ take b s = gap-joined n c s k (grows k omega) in
+      let two : take b s ++ piece n c s k ≡ take d s = piece-joined n c s k in
+      let sum : d ≡ before n c (suc k) + suc k * each c = omega in
+      woven-step k n c all ∙ ap (λ l. (l ++ slice (c.first + before n c k) (c.first + before n c (suc k)) all) ++ slice (k * each c) (k * each c + each c) all) (back k omega)
+        ∙ ap (λ l. (take a s ++ l) ++ slice (k * each c) (k * each c + each c) all) (gap-at k omega) ∙ ap (λ l. (take a s ++ gap n c s k) ++ l) (piece-at k omega)
+        ∙ ap (λ l. l ++ piece n c s k) one ∙ two ∙ ap (λ i. take i s) sum
+
+  before-last : c.first + before n c c.places ≤ n
+  before-last = omega (sym (before-is n c c.places), cut-inside n c (c.places - 1) omega some fits)
+
+  last-long : length gaps ≡ n - c.first
+  unfolding gaps last
+  last-long =
+      let one = slice-long (before n c c.places + c.places * each c) n s (omega long) in
+      omega (length-append (stack (gap n c s) c.places) last, gaps-long c.places omega, one, first-is, before-last)
+
+  end-joined : take (before n c c.places + c.places * each c) s ++ last ≡ s
+  unfolding last
+  end-joined = joined (before n c c.places + c.places * each c) n s (omega (before-last, first-is)) ∙ take_of_length-le s (omega long)
+
+  all-back : spread n c (pieces ++ gaps) ≡ s
+  unfolding spread gaps
+  all-back =
+      let all = pieces ++ gaps in
+      let front = stack (gap n c s) c.places in
+      let l1 : length front ≡ before n c c.places = gaps-long c.places omega in
+      let tail : slice (c.first + cut n c (c.places - 1)) n all ≡ last =
+            ap (λ x. slice (c.first + x) n all) (before-is n c c.places)
+              ∙ ap (λ x. slice (c.first + before n c c.places) x all) (let same : n ≡ c.first + length gaps = omega (last-long, fits) in same)
+              ∙ ap (λ x. slice (x + before n c c.places) (x + length gaps) all) (sym pieces-all) ∙ slice-past (before n c c.places) (length gaps) pieces gaps
+              ∙ ap (λ x. slice x (length gaps) gaps) (sym l1) ∙ slice-last front last in
+      ap (λ l. l ++ slice (c.first + cut n c (c.places - 1)) n all) (back c.places omega) ∙ ap (λ l. take (before n c c.places + c.places * each c) s ++ l) tail ∙ end-joined
+
+pub spread-back :
+    (n : ℕ) (c : Cuts) (s : List ℕ) → length s ≡ n → c.first ≤ n → 1 ≤ c.places → c.first / c.places * c.places ≡ c.first → spread n c (gathered n c s) ≡ s
+unfolding gathered pieces gaps last
+spread-back n c s long fits some even = all-back n c s long fits some even
+
+pub gathered-long :
+    (n : ℕ) (c : Cuts) (s : List ℕ) → length s ≡ n → c.first ≤ n → 1 ≤ c.places → c.first / c.places * c.places ≡ c.first → length (gathered n c s) ≡ n
+unfolding gathered pieces gaps last
+gathered-long n c s long fits some even =
+    let p : length (stack (piece n c s) c.places) ≡ c.first = pieces-all n c s long fits some even in
+    let g : length (stack (gap n c s) c.places ++ slice (before n c c.places + c.places * each c) n s) ≡ n - c.first = last-long n c s long fits some even in
+    length-append (stack (piece n c s) c.places) (stack (gap n c s) c.places ++ slice (before n c c.places + c.places * each c) n s) ∙ omega (p, g, fits)
+
+pub bytes-take : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (take n l)
+bytes-take zero l h = tt
+bytes-take (suc n) [] h = tt
+bytes-take (suc n) (x ∷ l) h = (h.0, bytes-take n l h.1)
+
+pub bytes-drop : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (drop n l)
+bytes-drop zero l h = h
+bytes-drop (suc n) [] h = tt
+bytes-drop (suc n) (x ∷ l) h = bytes-drop n l h.1
+
+pub bytes-slice : (a b : ℕ) (l : List ℕ) → Bytes l → Bytes (slice a b l)
+bytes-slice a b l h = bytes-drop a (take b l) (bytes-take b l h)
+
+stack-bytes : (f : ℕ → List ℕ) (k : ℕ) → ((i : ℕ) → Bytes (f i)) → Bytes (stack f k)
+unfolding stack
+stack-bytes f zero h = tt
+stack-bytes f (suc k) h = bytes-append (stack f k) (f k) (stack-bytes f k h) (h k)
+
+pub gathered-bytes : (n : ℕ) (c : Cuts) (s : List ℕ) → Bytes s → Bytes (gathered n c s)
+unfolding gathered piece gap
+gathered-bytes n c s h =
+    let rest = slice (before n c c.places + c.places * each c) n s in
+    let gaps' = stack (gap n c s) c.places in
+    bytes-append (stack (piece n c s) c.places) (gaps' ++ rest)
+      (stack-bytes (piece n c s) c.places (λ k. bytes-slice (before n c (suc k) + k * each c) (before n c (suc k) + k * each c + each c) s h))
+      (bytes-append gaps' rest (stack-bytes (gap n c s) c.places (λ k. bytes-slice (before n c k + k * each c) (before n c (suc k) + k * each c) s h))
+        (bytes-slice (before n c c.places + c.places * each c) n s h))

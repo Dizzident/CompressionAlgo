@@ -1,0 +1,244 @@
+-- The frame comes back, and with it all samples.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.headers.specs use Bytes
+from Rattle.headers.specs.Writing use within-put
+from Rattle.lapped.specs use sound, tree
+from Rattle.lapped.specs.Lengths use total
+from Rattle.lapped.specs.Writing use AllFit, Chosen, Fits, any-lengths, end_of, ends_of, last, onto, parts, stretch_of, stretches_of, taken
+from Rattle.lapped.types use Shape, Stretch
+from Rattle.reading.specs.Writing use put_stream, stream-back, taken-back
+from Rattle.sounds.specs use bytes, follow, front, heard, left, run_of, runs, stream, together, trees, with_blocks, with_first, with_head, with_long, with_many, with_runs, with_short, with_skip, with_trees, within
+use Rattle.reading.specs as reading
+from Rattle.sounds.specs.Lengths use bytes-length
+from Rattle.sounds.specs.Steps use bytes-append, through
+from Rattle.sounds.types use Front
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.List use drop, drop_left, get_elem?-eq-get_or, get_or, length, length-append, take, take_left
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the runs
+
+abbrev pub first_of : Bool → Bool → ℕ
+first_of long left = cond long 1 0 + cond left 2 0
+
+unfoldable pub runs_put : List Chosen → List ℕ
+runs_put [] = []
+runs_put (c ∷ cs) = put c.skip ++ (put (length c.lengths) ++ (put (first_of c.long c.left) ++ runs_put cs))
+
+-- That no run is without blocks.
+abbrev pub Some_blocks : List Chosen → Type 0
+Some_blocks [] = ⊤
+Some_blocks (c ∷ cs) = (1 ≤ length c.lengths) × Some_blocks cs
+
+-- Centers are 128 samples apart, or more.
+apart : (c : ℕ) (long next : Bool) → c + 128 ≤ onto c long next
+apart c true true = omega
+apart c true false = omega
+apart c false true = omega
+apart c false false = omega
+
+few-blocks : (n c : ℕ) (long : Bool) (lengths : List Bool) → c ≤ n → Fits n c long lengths → 128 * length lengths ≤ (n - c) + 128
+few-blocks n c long [] le h = omega
+few-blocks n c long (next ∷ []) le h = omega
+few-blocks n c long (next ∷ (more ∷ lengths)) le h =
+    let on = few-blocks n (onto c long next) next (more ∷ lengths) h.1.0 h.1 in
+    omega (on, apart c long next, h.1.0)
+
+-- Where a run ends.
+last-in : (n before c : ℕ) (long : Bool) (lengths : List Bool) → before ≤ c → before ≤ n → Fits n c long lengths → (before ≤ last before c long lengths) × (last before c long lengths ≤ n)
+last-in n before c long [] le lt h = (omega, lt)
+last-in n before c long (next ∷ lengths) le lt h =
+    let on = last-in n c (onto c long next) next lengths (omega (apart c long next)) h.0 h.1 in
+    (omega (on.0, le), on.1)
+
+first-few : (long left : Bool) → first_of long left ≤ 3
+first-few true true = omega
+first-few true false = omega
+first-few false true = omega
+first-few false false = omega
+
+run-is : (skip count : ℕ) (long left : Bool) → run_of skip count (first_of long left) ≡ record { skip = skip; count = count; long = long; left = left }
+run-is skip count true true = refl
+run-is skip count true false = refl
+run-is skip count false true = refl
+run-is skip count false false = refl
+
+runs-back : (cs : List Chosen) (count at : ℕ) (all : List Stretch) (tail : List ℕ) → count ≤ 1073741824 → at ≤ count → AllFit count at cs → Some_blocks cs →
+    runs (length cs) count all (runs_put cs ++ tail) ≡ Some (all ++ stretches_of cs, tail)
+unfolding runs runs_put
+runs-back [] count at all tail lt le h some = ap (λ a. Some (a, tail)) (sym (append-nil all))
+runs-back (c ∷ cs) count at all tail lt le h some =
+    let go = runs (length cs) count in
+    let more = runs_put cs in
+    let f = first_of c.long c.left in
+    let size = length c.lengths in
+    let l3 = more ++ tail in
+    let l2 = put f ++ l3 in
+    let l1 = put size ++ l2 in
+    let split : (put c.skip ++ (put size ++ (put f ++ more))) ++ tail ≡ put c.skip ++ l1 =
+          append_assoc (put c.skip) (put size ++ (put f ++ more)) tail
+            ∙ ap (λ l. put c.skip ++ l) (append_assoc (put size) (put f ++ more) tail ∙ ap (λ l. put size ++ l) (append_assoc (put f) more tail)) in
+    let few : size ≤ count / 128 + 1 = omega (few-blocks count (at + c.skip) c.long c.lengths (omega (h.0, le)) h.1) in
+    let end = last-in count (at + c.skip) (at + c.skip) c.long c.lengths omega (omega (h.0, le)) h.1 in
+    ap (λ l. follow (within 0 count l) (with_skip go count all)) split
+      ∙ through (within 0 count (put c.skip ++ l1)) (with_skip go count all) (c.skip, l1) (within-put 0 count c.skip l1 omega (omega h.0) (omega (h.0, lt)))
+      ∙ through (within 1 (count / 128 + 1) l1) (with_blocks go all c.skip) (size, l2) (within-put 1 (count / 128 + 1) size l2 some.0 few (omega (few, lt)))
+      ∙ through (within 0 3 l2) (λ (f : ℕ × List ℕ). go (all ++ [ run_of c.skip size f.0 ]) f.1) (f, l3) (within-put 0 3 f l3 omega (first-few c.long c.left) (omega (first-few c.long c.left)))
+      ∙ ap (λ r. go (all ++ [ r ]) l3) (run-is c.skip size c.long c.left)
+      ∙ runs-back cs count (end_of at c) (all ++ [ stretch_of c ]) tail lt end.1 h.2 some.1
+      ∙ ap (λ a. Some (a, tail)) (append_assoc all [ stretch_of c ] (stretches_of cs))
+
+-- ---- all of the frame
+
+-- What stands in front: `a` and `b` tell the trees, and d the samples of the runs.
+pub front_of : ℕ → List Chosen → (a b d : List ℕ) → List ℕ
+front_of head cs a b d = put head ++ (put (length cs) ++ (a ++ (b ++ (runs_put cs ++ put_stream d))))
+
+pub front-back : (n head : ℕ) (cs : List Chosen) (a b d tail : List ℕ) (short long : Shape) (ss : List (List ℕ)) → n ≤ 1073741824 → head ≤ n → 1 ≤ length cs → length cs ≤ 64 →
+    length a ≡ 8 → length b ≡ 8 → tree a ≡ Some short → tree b ≡ Some long → AllFit ((n - head) / 2) 0 cs → Some_blocks cs → length d < 18446744073709551616 →
+    sound short long ((n - head) / 2) (stretches_of cs) d ≡ Some ss →
+    front n (front_of head cs a b d ++ tail) ≡ Some (record { head = head; count = (n - head) / 2; runs = stretches_of cs; sounds = ss }, tail)
+unfolding front front_of trees
+front-back n head cs a b d tail short long ss lt le one most la lb ta tb fit some ld is =
+    let count = (n - head) / 2 in
+    let many = length cs in
+    let l5 = put_stream d ++ tail in
+    let l4 = runs_put cs ++ l5 in
+    let l3 = b ++ l4 in
+    let l2 = a ++ l3 in
+    let l1 = put many ++ l2 in
+    let split : (put head ++ (put many ++ (a ++ (b ++ (runs_put cs ++ put_stream d))))) ++ tail ≡ put head ++ l1 =
+          append_assoc (put head) _ tail
+            ∙ ap (λ l. put head ++ l)
+                (append_assoc (put many) _ tail
+                  ∙ ap (λ l. put many ++ l) (append_assoc a _ tail ∙ ap (λ l. a ++ l) (append_assoc b _ tail ∙ ap (λ l. b ++ l) (append_assoc (runs_put cs) (put_stream d) tail)))) in
+    let both : trees l2 ≡ Some ((short, long), l4) =
+          through (reading.taken 8 l2) with_first (a, l3) (taken-back a l3 8 (sym la))
+            ∙ through (reading.taken 8 l3) (with_short a) (b, l4) (taken-back b l4 8 (sym lb))
+            ∙ through (tree a) (with_long (b, l4)) short ta
+            ∙ through (tree b) (λ (long : Shape). let p : (Shape × Shape) × List ℕ = ((short, long), l4) in Some p) long tb in
+    ap (λ l. follow (within 0 n l) (with_head n)) split
+      ∙ through (within 0 n (put head ++ l1)) (with_head n) (head, l1) (within-put 0 n head l1 omega le (omega (le, lt)))
+      ∙ through (within 1 64 l1) (with_many n head) (many, l2) (within-put 1 64 many l2 one most (omega most))
+      ∙ through (trees l2) (with_trees n head many) ((short, long), l4) both
+      ∙ through (runs many count [] l4) (with_runs n head (short, long)) (stretches_of cs, l5) (runs-back cs count 0 [] l5 (omega lt) omega fit some)
+      ∙ through (stream l5) (heard n head (short, long) (stretches_of cs)) (d, tail) (stream-back d tail ld)
+      ∙ through (sound short long count (stretches_of cs) d)
+          (λ s. let p : Front × List ℕ = (record { head = head; count = count; runs = stretches_of cs; sounds = s }, tail) in Some p) ss is
+
+-- ---- the samples that no run covers
+
+-- They lie before the first center of each run, and behind the last one of all.
+abbrev pub gaps : (ℕ → ℕ) → List Stretch → (ends : List ℕ) → (at n : ℕ) → List ℕ
+gaps want [] ends at n = taken want at (n - at)
+gaps want (r ∷ rs) [] at n = taken want at (n - at)
+gaps want (r ∷ rs) (e ∷ ends) at n = taken want at r.skip ++ gaps want rs ends e n
+
+-- That the runs stand one behind the other.
+abbrev pub Ordered : ℕ → List Stretch → (ends : List ℕ) → (at : ℕ) → Type 0
+Ordered n [] ends at = at ≤ n
+Ordered n (r ∷ rs) [] at = at ≤ n
+Ordered n (r ∷ rs) (e ∷ ends) at = (at + r.skip ≤ e) × (e ≤ n) × Ordered n rs ends e
+
+fit-ordered : (n : ℕ) (cs : List Chosen) (at : ℕ) → at ≤ n → AllFit n at cs → Ordered n (stretches_of cs) (ends_of at cs) at
+fit-ordered n [] at le h = le
+fit-ordered n (c ∷ cs) at le h =
+    let end = last-in n (at + c.skip) (at + c.skip) c.long c.lengths omega (omega (h.0, le)) h.1 in
+    (end.0, end.1, fit-ordered n cs (end_of at c) end.1 h.2)
+
+taken-length : (want : ℕ → ℕ) (i m : ℕ) → length (taken want i m) ≡ m
+taken-length want i zero = refl
+taken-length want i (suc m) = omega (taken-length want (suc i) m)
+
+taken-split : (want : ℕ → ℕ) (i a b : ℕ) → taken want i (a + b) ≡ taken want i a ++ taken want (i + a) b
+taken-split want i zero b = ap (λ m. taken want i m) (let e : 0 + b ≡ b = omega in e) ∙ ap (λ i. taken want i b) (let e : i ≡ i + 0 = omega in e)
+taken-split want i (suc a) b =
+    ap (λ m. taken want i m) (let e : suc a + b ≡ suc (a + b) = omega in e) ∙ ap (λ l. want i ∷ l) (taken-split want (suc i) a b)
+      ∙ ap (λ j. want i ∷ (taken want (suc i) a ++ taken want j b)) (let e : suc i + a ≡ i + suc a = omega in e)
+
+ordered-in : (n : ℕ) (rs : List Stretch) (ends : List ℕ) (at : ℕ) → Ordered n rs ends at → at ≤ n
+ordered-in n [] ends at h = h
+ordered-in n (r ∷ rs) [] at h = h
+ordered-in n (r ∷ rs) (e ∷ ends) at h = omega (h.0, h.1)
+
+pub gaps-length : (want : ℕ → ℕ) (n : ℕ) (rs : List Stretch) (ends : List ℕ) (at : ℕ) → Ordered n rs ends at → length (gaps want rs ends at n) + total (parts want rs ends at) ≡ n - at
+unfolding total
+gaps-length want n [] ends at h = omega (taken-length want at (n - at))
+gaps-length want n (r ∷ rs) [] at h = omega (taken-length want at (n - at))
+gaps-length want n (r ∷ rs) (e ∷ ends) at h =
+    omega
+      (length-append (taken want at r.skip) (gaps want rs ends e n), taken-length want at r.skip, taken-length want (at + r.skip) (e - (at + r.skip)), gaps-length want n rs ends e h.2, h.0, h.1,
+       ordered-in n rs ends e h.2)
+
+-- The samples of the runs and those between them are all of them.
+together-back : (want : ℕ → ℕ) (n : ℕ) (rs : List Stretch) (ends : List ℕ) (at : ℕ) → Ordered n rs ends at →
+    together rs (parts want rs ends at) (bytes (gaps want rs ends at n)) ≡ bytes (taken want at (n - at))
+unfolding together
+together-back want n [] ends at h = refl
+together-back want n (r ∷ rs) [] at h = refl
+together-back want n (r ∷ rs) (e ∷ ends) at h =
+    let a = taken want at r.skip in
+    let from = at + r.skip in
+    let b = taken want from (e - from) in
+    let more = gaps want rs ends e n in
+    let split : bytes (a ++ more) ≡ bytes a ++ bytes more = bytes-append a more in
+    let long : 2 * r.skip ≡ length (bytes a) = omega (bytes-length a, taken-length want at r.skip) in
+    let front : take (2 * r.skip) (bytes (a ++ more)) ≡ bytes a = ap (take (2 * r.skip)) split ∙ ap (λ m. take m (bytes a ++ bytes more)) long ∙ take_left (bytes a) (bytes more) in
+    let behind : drop (2 * r.skip) (bytes (a ++ more)) ≡ bytes more = ap (drop (2 * r.skip)) split ∙ ap (λ m. drop m (bytes a ++ bytes more)) long ∙ drop_left (bytes a) (bytes more) in
+    let last = taken want e (n - e) in
+    let whole : taken want at (n - at) ≡ a ++ (b ++ last) =
+          ap (λ m. taken want at m) (let e : n - at ≡ r.skip + ((e - from) + (n - e)) = omega (h.0, h.1) in e) ∙ taken-split want at r.skip ((e - from) + (n - e))
+            ∙ ap (λ l. a ++ l) (taken-split want from (e - from) (n - e) ∙ ap (λ i. b ++ taken want i (n - e)) (let e : from + (e - from) ≡ e = omega (h.0) in e)) in
+    ap (λ x. x ++ (bytes b ++ together rs (parts want rs ends e) (drop (2 * r.skip) (bytes (a ++ more))))) front
+      ∙ ap (λ x. bytes a ++ (bytes b ++ together rs (parts want rs ends e) x)) behind
+      ∙ ap (λ x. bytes a ++ (bytes b ++ x)) (together-back want n rs ends e h.2)
+      ∙ ap (λ x. bytes a ++ x) (sym (bytes-append b last)) ∙ sym (bytes-append a (b ++ last)) ∙ ap bytes (sym whole)
+
+-- For runs that the packer chose: what is left over, and that all samples come of it.
+abbrev pub others : (ℕ → ℕ) → List Chosen → ℕ → List ℕ
+others want cs n = gaps want (stretches_of cs) (ends_of 0 cs) 0 n
+
+pub others-length : (want : ℕ → ℕ) (n : ℕ) (cs : List Chosen) → AllFit n 0 cs → length (bytes (others want cs n)) ≡ 2 * (n - total (parts want (stretches_of cs) (ends_of 0 cs) 0))
+others-length want n cs h =
+    omega (bytes-length (others want cs n), gaps-length want n (stretches_of cs) (ends_of 0 cs) 0 (fit-ordered n cs 0 omega h))
+
+pub samples-back : (want : ℕ → ℕ) (n : ℕ) (cs : List Chosen) → AllFit n 0 cs →
+    together (stretches_of cs) (parts want (stretches_of cs) (ends_of 0 cs) 0) (bytes (others want cs n)) ≡ bytes (taken want 0 n)
+samples-back want n cs h = together-back want n (stretches_of cs) (ends_of 0 cs) 0 (fit-ordered n cs 0 omega h) ∙ ap (λ m. bytes (taken want 0 m)) (let e : n - 0 ≡ n = omega in e)
+
+-- ---- the samples of some data
+
+-- Sample i of those that begin at `head`, the low byte first.
+abbrev pub sample : List ℕ → ℕ → ℕ → ℕ
+sample d head i = get_or d (head + 2 * i) 0 + 256 * get_or d (head + 2 * i + 1) 0
+
+byte-at : (d : List ℕ) (i : ℕ) → Bytes d → get_or d i 0 < 256
+byte-at [] i b = omega
+byte-at (x ∷ d) zero b = b.0
+byte-at (x ∷ d) (suc i) b = byte-at d i b.1
+
+pub sample-few : (d : List ℕ) (head i : ℕ) → Bytes d → sample d head i < 65536
+sample-few d head i b = omega (byte-at d (head + 2 * i) b, byte-at d (head + 2 * i + 1) b)
+
+pub sample-bytes : (d : List ℕ) (head : ℕ) → Bytes d → (m i : ℕ) → head + 2 * (i + m) ≤ length d → bytes (taken (sample d head) i m) ≡ take (2 * m) (drop (head + 2 * i) d)
+sample-bytes d head b zero i le = refl
+sample-bytes d head b (suc m) i le =
+    let at = head + 2 * i in
+    let x = get_or d at 0 in
+    let y = get_or d (at + 1) 0 in
+    let lx = byte-at d at b in
+    let ly = byte-at d (at + 1) b in
+    let one : drop at d ≡ x ∷ drop (at + 1) d = drop_next d at (get_elem?-eq-get_or d 0 (omega le)) in
+    let two : drop (at + 1) d ≡ y ∷ drop (at + 1 + 1) d = drop_next d (at + 1) (get_elem?-eq-get_or d 0 (omega le)) in
+    let next : at + 1 + 1 ≡ head + 2 * suc i = omega in
+    ap (λ v. v ∷ (sample d head i / 256 ∷ bytes (taken (sample d head) (suc i) m))) (let e : (x + 256 * y) % 256 ≡ x = omega lx in e)
+      ∙ ap (λ v. x ∷ (v ∷ bytes (taken (sample d head) (suc i) m))) (let e : (x + 256 * y) / 256 ≡ y = omega lx in e)
+      ∙ ap (λ l. x ∷ (y ∷ l)) (sample-bytes d head b m (suc i) (omega le) ∙ ap (λ j. take (2 * m) (drop j d)) (sym next))
+      ∙ ap (λ k. take k (x ∷ (y ∷ drop (at + 1 + 1) d))) (let e : suc (suc (2 * m)) ≡ 2 * suc m = omega in e)
+      ∙ ap (λ l. take (2 * suc m) (x ∷ l)) (sym two) ∙ ap (take (2 * suc m)) (sym one)

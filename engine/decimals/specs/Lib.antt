@@ -1,0 +1,207 @@
+-- Path 21 of prototype/fast/fast.c: `way n l` is how the numbers of a text of n bytes were stored, and what comes after it; `restore t n d` is the text of n
+-- bytes that was stored as d. The arithmetic is that of the code, step by step: whole numbers of 64 and 128 bits.
+
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.decimals.types use Form, Number, Real, Way
+from Rattle.figures.specs use digit, text as text-of
+pub from Rattle.headers.specs use after, follow, get, taken, told, value, when, within, Within
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+unfoldable pub form : ℕ → Form
+form code =
+    let c = code % 33 in
+    record { wide = leb 33 code; style = cond (eqb c 0) 0 (cond (leb c 10) 1 2); digits = cond (eqb c 0) 0 (cond (leb c 10) (c + 7) (c - 10)) }
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+abbrev pub with_size : ℕ → ℕ → ℕ × List ℕ → Way'
+with_size code mark size = Some (record { form = form (code / 2); marks = eqb (code % 2) 1; mark = mark; size = size.0 }, size.1)
+
+abbrev pub with_mark : ℕ → ℕ → ℕ × List ℕ → Way'
+with_mark n code mark = follow (within 1 (n - 1) mark.1) (with_size code mark.0)
+
+abbrev pub with_code : ℕ → ℕ × List ℕ → Way'
+with_code n code = follow (within 0 255 code.1) (with_mark n code.0)
+
+unfoldable pub way : ℕ → List ℕ → Way'
+way n l = follow (within 0 131 l) (with_code n)
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = (got.0.size < n) × (got.0.form.digits ≤ 22)
+
+-- ---- floats
+
+abbrev pub wide : ℕ
+wide = 340282366920938463463374607431768211456
+
+unfoldable pub power : ℕ → ℕ → ℕ
+power base zero = 1
+power base (suc k) = power base k * base % wide
+
+unfoldable pub bits : ℕ → ℕ → ℕ
+bits zero x = 0
+bits (suc most) x = cond (eqb x 0) 0 (suc (bits most (x / 2)))
+
+unfoldable pub rounded : ℕ → ℕ → Bool → ℕ
+rounded a k rest =
+    let low = a % 2 ^ k in
+    let half = 2 ^ (k - 1) in
+    let m = a / 2 ^ k in
+    cond (ltb k 1 || ltb 127 k) 0 (cond (ltb half low || (eqb low half && (rest || eqb (m % 2) 1))) ((m + 1) % wide) m)
+
+abbrev pub lower : ℕ → ℕ
+lower a = a % 18446744073709551616
+
+abbrev pub made : ℕ → ℕ → ℕ → ℕ → ℕ → Real
+made want cut s k m =
+    let up = ltb 0 (m / 2 ^ want) in
+    record { m = cond up (m / 2) m * 2 ^ (53 - want) % 18446744073709551616; e = 256 + cut + cond up 1 0 - (s + k + (53 - want)) }
+
+unfoldable pub real : Number → Bool → Real
+real x is_wide =
+    let five = power 5 x.k in
+    let want = cond is_wide 53 24 in
+    let s = 55 + bits 64 (lower five) - bits 64 x.m in
+    let a = x.m * 2 ^ s % wide in
+    let q = a / five in
+    let cut = bits 64 (lower q) - want in
+    cond (eqb x.m 0 || ltb 22 x.k) (record { m = 0; e = 256 }) (made want cut s x.k (lower (rounded q cut (ltb 0 (a % five)))))
+
+abbrev pub at_most : ℕ → Option ℕ
+at_most b = when (ltb b 10000000000000000000) (Some b)
+
+unfoldable pub scaled : Real → ℕ → Option ℕ
+scaled w places =
+    let a = w.m * power 10 places % wide in
+    cond (ltb 22 places || ltb 267 w.e) None
+      (cond (leb 256 w.e) (cond (ltb 0 (a / 2 ^ (64 - (w.e - 256)))) None (at_most (a * 2 ^ (w.e - 256) % wide))) (at_most (rounded a (256 - w.e) false)))
+
+unfoldable pub trimmed : ℕ → ℕ → Number
+trimmed zero m = record { m = m; k = 0 }
+trimmed (suc k) m = cond (ltb 0 k && eqb (m % 10) 0) (trimmed k (m / 10)) (record { m = m; k = suc k })
+
+unfoldable pub guessed : Real → ℕ → Option ℕ
+guessed w digits =
+    let top = (w.e * 1233 + 158068) / 4096 in
+    when (leb w.e 267 && leb top (digits + 99)) (Some (digits + 99 - top))
+
+abbrev pub settled : Real → ℕ → ℕ → ℕ → Option Number
+settled w digits k m =
+    cond (ltb m (power 10 digits)) (Some (trimmed k m)) (when (leb 2 k) (follow (scaled w (k - 1)) (λ m. Some (trimmed (k - 1) m))))
+
+abbrev pub fitted : Real → ℕ → ℕ → Option Number
+fitted w digits k = when (leb 1 k) (follow (scaled w k) (settled w digits k))
+
+unfoldable pub shown : Real → ℕ → Option Number
+shown w digits = cond (eqb w.m 0) (Some (record { m = 0; k = 1 })) (follow (guessed w digits) (fitted w digits))
+
+-- ---- as text
+
+unfoldable pub text : Number → List ℕ
+text x = text-of x.m x.k
+
+unfoldable pub proper : Number → Option (List ℕ)
+proper x = when (not (eqb x.k 1 && eqb (x.m % 10) 0)) (Some (text x))
+
+unfoldable pub leads : Number → Real → Bool
+leads x w = eqb (real x true).m w.m && eqb (real x true).e w.e
+
+abbrev pub or_else : Real → Option Number → Number → Option Number
+or_else w next x = cond (leads x w) (Some x) next
+
+unfoldable pub shortest : Real → Option Number
+shortest w = follow (shown w 15) (or_else w (follow (shown w 16) (or_else w (shown w 17))))
+
+unfoldable pub printed : Real → Form → Option (List ℕ)
+printed w f =
+    cond (eqb f.style 2) (follow (scaled w f.digits) (λ m. Some (text (record { m = m; k = f.digits }))))
+      (when (not (eqb w.m 0)) (follow (cond (eqb f.style 1) (shown w f.digits) (shortest w)) proper))
+
+-- ---- words
+
+unfoldable pub joins : ℕ → Bool
+joins c = digit c || (leb 97 c && leb c 122) || (leb 65 c && leb c 90) || eqb c 95 || eqb c 46
+
+-- How long the word is that l begins with.
+unfoldable pub reach : List ℕ → ℕ
+reach [] = 0
+reach (c ∷ l) = cond (joins c) (suc (reach l)) 0
+
+unfoldable pub marks : ℕ → List ℕ → ℕ
+marks mark [] = 0
+marks mark (c ∷ l) = cond (eqb c mark) (suc (marks mark l)) 0
+
+-- What was read of a word of n bytes: where its point is, or n, its digits, and how many there are without zeros in front.
+pub record Read : Type 0 where
+  pub point : ℕ
+  pub m : ℕ
+  pub long : ℕ
+
+unfoldable pub reads : ℕ → List ℕ → ℕ → Read → Option Read
+reads n [] i s = Some s
+reads n (c ∷ l) i s =
+    cond (eqb c 46 && eqb s.point n) (reads n l (suc i) (record { point = i; m = s.m; long = s.long }))
+      (when (digit c) (reads n l (suc i) (record { point = s.point; m = (s.m * 10 + (c - 48)) % 18446744073709551616; long = cond (ltb 0 s.long || not (eqb c 48)) (s.long + 1) s.long })))
+
+abbrev pub judged : List ℕ → Read → Option Number
+judged t s =
+    when (leb 1 s.point && ltb (s.point + 1) (length t) && (leb s.point 1 || not (eqb (get t 0) 48)) && leb s.long 18) (Some (record { m = s.m; k = length t - s.point - 1 }))
+
+unfoldable pub number : List ℕ → Option Number
+number t = when (leb (length t) 24) (follow (reads (length t) t 0 (record { point = length t; m = 0; long = 0 })) (judged t))
+
+unfoldable pub stepped : Real → ℕ → Real
+stepped w marks =
+    cond (ltb marks 2) w
+      (record { m = cond (eqb (marks % 2) 0) ((w.m + marks / 2) % 18446744073709551616) ((w.m + 18446744073709551616 - marks / 2) % 18446744073709551616); e = w.e })
+
+unfoldable pub meant : Way → List ℕ → ℕ → Option (List ℕ)
+meant t d marks = when (not (eqb marks (cond t.marks 0 1))) (follow (number d) (λ x. printed (stepped (real x t.form.wide) marks) t.form))
+
+-- ---- the text
+
+-- What comes out of a step, and how many bytes were read.
+abbrev pub Step : Type 0
+Step = Option (List ℕ × ℕ)
+
+abbrev pub Did : Step → ℕ → List ℕ → List ℕ → ℕ → Type 0
+Did None i old out j = ◌≡◌ {A = ℕ} 0 1
+Did (Some s) i old out j = (out ≡ old ++ s.0) × (j ≡ i + s.1)
+
+abbrev pub fitting : ℕ → ℕ → List ℕ → Step
+fitting room bytes out = when (leb (length out) room) (Some (out, bytes))
+
+abbrev pub or_word : List ℕ → Option (List ℕ) → List ℕ
+or_word word None = word
+or_word word (Some more) = more
+
+-- l stands behind k marks.
+unfoldable pub behind : Way → ℕ → ℕ → List ℕ → Step
+behind t room k l =
+    cond (joins (get l 0)) (fitting room (k + reach l) (or_word (take (reach l) l) (meant t (take (reach l) l) k)))
+      (when (eqb k 0 && leb 1 room) (Some ([ get l 0 ], 1)))
+
+unfoldable pub step : Way → ℕ → List ℕ → Step
+step t room l = let k = marks t.mark l in when (ltb k (length l) && leb k 9) (behind t room k (drop k l))
+
+-- The next n bytes. most: more steps than are left.
+unfoldable pub going : ℕ → Way → ℕ → List ℕ → Option (List ℕ)
+going zero t n l = when (eqb n 0) (Some [])
+going (suc most) t n l =
+    cond (eqb (length l) 0) (when (eqb n 0) (Some [])) (follow (step t n l) (λ s. follow (going most t (n - length s.0) (drop s.1 l)) (λ rest. Some (s.0 ++ rest))))
+
+unfoldable pub restore : Way → ℕ → List ℕ → Option (List ℕ)
+restore t n d = going (length d) t n d

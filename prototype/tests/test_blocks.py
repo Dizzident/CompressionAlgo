@@ -10,7 +10,7 @@ import subprocess
 import zlib
 
 import pytest
-from test_fast import APART, archive, build, cosines, deflate, forge, in_passes, photo, prose, sine16
+from test_fast import APART, FAST, archive, build, cosines, deflate, forge, in_passes, photo, prose, sine16
 
 BLOCK = 20_000
 
@@ -143,6 +143,67 @@ def test_faulty_parts(small, tmp_path, mixed):
 def test_older_parts_are_not_mixed_in(small, tmp_path, mixed):
     there_and_back(small, tmp_path, mixed, 9000)
     refused(small, tmp_path, "c", tmp_path / "in", tmp_path / "packed", 20000, says="older")
+
+
+def test_a_file_and_parts_of_the_same_name(small, tmp_path, mixed):
+    """Parts of a new version were written beside the older packed file, and restoring by that name gave the older one, without a word."""
+    (tmp_path / "in").write_bytes(mixed)
+    (tmp_path / "packed").write_bytes(b"an older version")
+    refused(small, tmp_path, "c", tmp_path / "in", tmp_path / "packed", 9000, says="there is an older")
+    (tmp_path / "packed").unlink()
+    there_and_back(small, tmp_path, mixed, 9000)
+    assert run(small, "c", tmp_path / "out", tmp_path / "packed").returncode == 0      # the other way round there are both
+    r = run(small, "d", tmp_path / "packed", tmp_path / "back")
+    assert r.returncode == 0 and "there are parts of a" in r.stderr and (tmp_path / "back").read_bytes() == mixed
+
+
+def test_files_that_only_look_like_parts(small, tmp_path, mixed):
+    """log.2024 beside log.001 to log.003 isn't a part of them. It was said that log.004 is missing."""
+    there_and_back(small, tmp_path, mixed, 9000)
+    other = tmp_path / "packed.2024"
+    other.write_bytes(b"something else")
+    r = run(small, "d", tmp_path / "packed", tmp_path / "out")
+    assert r.returncode == 0 and (tmp_path / "out").read_bytes() == mixed, r.stderr
+    parts = sorted(p for p in tmp_path.glob("packed.*") if p != other)
+    gone = parts[-1].read_bytes()
+    parts[-1].unlink()                                   # now it may be one, so the message names both
+    refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says=f"{parts[-1].name} is missing, unless {other} is something else")
+    parts[-1].write_bytes(gone)
+    for p in parts:
+        p.unlink()
+    refused(small, tmp_path, "c", tmp_path / "in", tmp_path / "packed", 20000, says=f"there is {other}")
+
+
+def test_writing_that_fails(tmp_path):
+    """Parts never take the place of a file that came while they were written, and then none of them stays. And when writing fails, no block goes on waiting for the turn of one that has given up:
+    that could hang the program, once in more than 770 runs, so what wakes them is looked at here."""
+    (tmp_path / "fails.c").write_text("""#define main fast_main
+#include "fast.c"
+#undef main
+static int says(const char *name, const char *what) { char t[64] = {0}; FILE *f = fopen(name, "rb"); if (!f) return !what; const size_t n = fread(t, 1, 63, f); fclose(f); return what && n == strlen(what) && !memcmp(t, what, n); }
+int main(void) {
+    static uint8_t t[2500];
+    FbOut o;
+    if (!fb_create(&o, "P", 1000) || !fb_add(&o, t, sizeof t)) return 1;
+    FILE *f = fopen("P.002", "wb"); fputs("mine", f); fclose(f);
+    if (fb_finish(&o, 1)) { puts("it says that all is well"); return 1; }
+    if (!says("P.001", NULL) || !says("P.002", "mine") || !says("P.003", NULL)) { puts("wrong files"); return 1; }
+    FbOut none = {.fd = -1, .plain = 1};
+    Buf held[2] = {{0}}, b = {0};
+    FbQueue q = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, held, 0, 2, &none, 0, 0, NULL};
+    put(&b, t, 100);
+    fb_put(&q, 0, b);
+    if (!q.bad || !g_room.off) { puts("blocks go on waiting"); return 1; }
+    puts("right");
+    return 0;
+}
+""")
+    build(tmp_path / "fails", "-march=native", "-w", f"-I{FAST}", source=tmp_path / "fails.c")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    r = subprocess.run([tmp_path / "fails"], cwd=empty, capture_output=True, text=True, timeout=60)
+    assert r.stdout == "right\n", (r.stdout, r.stderr)
+    assert [p.name for p in empty.iterdir()] == ["P.002"]
 
 
 @pytest.mark.parametrize("size", ["0", "99", "-5", "12X", "K", "5MM", "99999999999T"])

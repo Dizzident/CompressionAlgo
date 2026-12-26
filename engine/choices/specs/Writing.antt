@@ -2,38 +2,80 @@
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.choices.specs.Always use Always, always-any
-from Rattle.choices.specs use Place, Read, Tree, ask, bind, climb, counted, decoded, done, ended, even, least, lower, number, start, walk, went
-from Rattle.coder64.specs use Between, Cut, FULL, Got, Range, bit-undoes, bit-words, cut_bit, end, end-fits, end-length, full-range, num, read_bit
+from Rattle.choices.specs use Place, Read, Tree, ask, bind, climb, counted, decoded, done, ended, even, least, lower, moved, number, start, walk, went, whole
+from Rattle.coder64.specs use Between, Cut, FULL, Got, Range, bit-undoes, bit-words, bit_of, byte-undoes, cut_bit, cut_bits, cut_bits-next, cut_bits-stop, cut_byte, cut_byte-close, cut_byte-wide, end, end-fits, end-length, full-range, num, part, read_bit, room-left, settle-words
 from Rattle.numbers.specs use p_of
 from Rattle.numbers.types use Numbers
 from Rattle.steps.specs use digit-num, digits, digits-grow, size, size-most, size-top
 from RattleGenerated.Prelude use None, Option, Some, ⊤
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from native.List use drop, get_or, length, length-append, set
+from native.List use drop, get_or, length, length-append, length-drop, set
 from native.Nat use div-div-eq-div-mul, mul-le-mul_right, pow-add, pow-succ'
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- That these bits lead through a tree, to v.
+-- What n bits more make of v, the highest first.
+abbrev pub made : ℕ → ℕ → List Bool → ℕ
+made zero v bs = v
+made (suc n) v [] = v
+made (suc n) v (b ∷ bs) = made n (v * 2 + num b) bs
+
+-- That these bits lead through a tree, to v. A whole byte takes eight of them.
 abbrev pub Path : {A : Type 0} → Tree A → List Bool → A → Type 0
 Path (done a) [] v = a ≡ v
 Path (done a) (b ∷ bs) v = ⊥
 Path (ask p f) [] v = ⊥
 Path (ask p f) (b ∷ bs) v = (p < 4096) × Path (f b) bs v
+Path (whole f) bs v = (8 ≤ length bs) × Path (f (made 8 0 bs)) (drop 8 bs) v
+
+made-append : (n v : ℕ) (bs cs : List Bool) → n ≤ length bs → made n v (bs ++ cs) ≡ made n v bs
+made-append zero v bs cs le = refl
+made-append (suc n) v [] cs le = absurd (omega le)
+made-append (suc n) v (b ∷ bs) cs le = made-append n (v * 2 + num b) bs cs (omega le)
+
+below-more : (n v : ℕ) (b : Bool) → (v * 2 + num b + 1) * 2 ^ n ≤ (v + 1) * 2 ^ suc n
+below-more n v b = omega (mul-le-mul_right (2 ^ n) (let e : v * 2 + num b + 1 ≤ (v + 1) * 2 = few b in e), pow-succ' 2 n)
+  where
+    few : (b : Bool) → v * 2 + num b + 1 ≤ (v + 1) * 2
+    few true = omega
+    few false = omega
+
+pub made-below : (n v : ℕ) (bs : List Bool) → made n v bs < (v + 1) * 2 ^ n
+made-below zero v bs = omega
+made-below (suc n) v [] = omega (room-left v (suc n) ((v + 1) * 2 ^ suc n) omega)
+made-below (suc n) v (b ∷ bs) = let i = made-below n (v * 2 + num b) bs in omega (i, below-more n v b)
+
+-- The bits of a number make it.
+pub made-digits : (n u : ℕ) (bs : List Bool) → made n (u / 2 ^ n) (digits u n ++ bs) ≡ u
+made-digits zero u bs = omega
+made-digits (suc n) u bs =
+    let e : u / 2 ^ suc n * 2 + num (eqb (u / 2 ^ n % 2) 1) ≡ u / 2 ^ n = ap (λ x. u / 2 ^ suc n * 2 + x) (digit-num (u / 2 ^ n)) ∙ digits-grow u n in
+    ap (λ v. made n v (digits u n ++ bs)) e ∙ made-digits n u bs
+
+drop-over : {A : Type 0} (n : ℕ) (a b : List A) → n ≤ length a → drop n (a ++ b) ≡ drop n a ++ b
+drop-over zero a b le = refl
+drop-over (suc n) [] b le = absurd (omega le)
+drop-over (suc n) (x ∷ a) b le = drop-over n a b (omega le)
 
 pub path-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (bs cs : List Bool) (a : A) (b : B) → Path t bs a → Path (f a) cs b → Path (bind t f) (bs ++ cs) b
 path-bind (done x) f [] cs a b h i = subst (λ a. Path (f a) cs b) (sym h) i
 path-bind (done x) f (e ∷ bs) cs a b h i = absurd h
 path-bind (ask p g) f [] cs a b h i = absurd h
 path-bind (ask p g) f (e ∷ bs) cs a b h i = (h.0, path-bind (g e) f bs cs a b h.1 i)
+path-bind (whole g) f bs cs a b h i =
+    let c = made 8 0 bs in
+    (omega (h.0, length-append bs cs),
+      subst (λ c. Path (bind (g c) f) (drop 8 (bs ++ cs)) b) (sym (made-append 8 0 bs cs h.0))
+        (subst (λ r. Path (bind (g c) f) r b) (sym (drop-over 8 bs cs h.0)) (path-bind (g c) f (drop 8 bs) cs a b h.1 i)))
 
 -- The stream of the bits, from the bounds x1 and x2 on.
 unfoldable pub write : {A : Type 0} → Tree A → ℕ → ℕ → List Bool → List ℕ
 write (done a) x1 x2 bs = end x1 x2
 write (ask p f) x1 x2 [] = []
 write (ask p f) x1 x2 (b ∷ bs) = (cut_bit x1 x2 p b).out ++ write (f b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi bs
+write (whole f) x1 x2 bs = let c = cut_byte (made 8 0 bs) x1 x2 in c.out ++ write (f (made 8 0 bs)) c.lo c.hi (drop 8 bs)
 
 abbrev pub written : {A : Type 0} → Tree A → List Bool → List ℕ
 written t bs = write t 0 FULL bs
@@ -51,6 +93,11 @@ write-fits (ask p f) [] v x1 x2 r h = absurd h
 write-fits (ask p f) (b ∷ bs) v x1 x2 r h =
     let u = bit-undoes x1 x2 p b r h.0 in
     let i = write-fits (f b) bs v (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi u.range h.1 in
+    u.fits _ i.0 i.1
+write-fits (whole f) bs v x1 x2 r h =
+    let u = byte-undoes x1 x2 (made 8 0 bs) r (made-below 8 0 bs) in
+    let c = cut_byte (made 8 0 bs) x1 x2 in
+    let i = write-fits (f (made 8 0 bs)) (drop 8 bs) v c.lo c.hi u.range h.1 in
     u.fits _ i.0 i.1
 
 -- The tree gets its bits again, and no more is read than there is.
@@ -79,6 +126,24 @@ walk-writes {A} (ask p f) (b ∷ bs) v x1 x2 pos n r h =
     ( ap (λ r. r.value) is ∙ i.0
     , omega (ap (λ r. r.place.pos) is, i.1, less, u.long, length-append c.out t)
     , ap (λ r. r.place.size) is ∙ i.2 )
+walk-writes {A} (whole f) bs v x1 x2 pos n r h =
+    let b = made 8 0 bs in
+    let c = cut_byte b x1 x2 in
+    let u = byte-undoes x1 x2 b r (made-below 8 0 bs) in
+    let t = write (f b) c.lo c.hi (drop 8 bs) in
+    let l = c.out ++ t in
+    let at = write-fits (f b) (drop 8 bs) v c.lo c.hi u.range h.1 in
+    let next = min (pos + 4 * c.words) FULL in
+    let i = walk-writes (f b) (drop 8 bs) v c.lo c.hi next n u.range h.1 in
+    let on : Read A = walk (f b) (record { lo = c.lo; hi = c.hi; pos = next; rest = t; size = n }) in
+    let all : Read A = walk (whole f) (record { lo = x1; hi = x2; pos = pos; rest = l; size = n }) in
+    let is : all ≡ on =
+          ap (λ (g : Got). walk (f g.v) (moved (record { lo = x1; hi = x2; pos = pos; rest = l; size = n }) g)) (u.gets t at.0 at.1)
+            ∙ ap (λ s. walk (f b) (record { lo = c.lo; hi = c.hi; pos = next; rest = s; size = n })) (u.moves t) in
+    let less : next ≤ pos + 4 * c.words = omega in
+    ( ap (λ r. r.value) is ∙ i.0
+    , omega (ap (λ r. r.place.pos) is, i.1, less, u.long, length-append c.out t)
+    , ap (λ r. r.place.size) is ∙ i.2 )
 
 -- What was written for a tree comes back, and is never called damaged.
 pub there-and-back : {A : Type 0} (t : Tree A) (bs : List Bool) (v : A) → Path t bs v → decoded t (written t bs) ≡ Some v
@@ -88,7 +153,23 @@ there-and-back t bs v h =
     let i = walk-writes t bs v 0 FULL 8 (length l) full-range h in
     ap (λ b. cond b None (Some r.value)) ((ltb-eq-false_iff (r.place.size + 8) r.place.pos).1 (omega (i.1, i.2))) ∙ ap Some i.0
 
--- A bit takes 8 bytes at most, and the end 8.
+bits-words : (n v x1 x2 : ℕ) → (cut_bits n v x1 x2).words ≤ 2 * n
+bits-words zero v x1 x2 = omega (ap (λ (c : Cut). c.words) (cut_bits-stop v x1 x2))
+bits-words (suc n) v x1 x2 =
+    let c = cut_bit x1 x2 2048 (bit_of v n) in
+    omega (ap (λ (c : Cut). c.words) (cut_bits-next n v x1 x2), bit-words x1 x2 2048 (bit_of v n), bits-words n v c.lo c.hi)
+
+-- A byte is no longer than eight bits may be.
+byte-words : (x1 x2 v : ℕ) → (cut_byte v x1 x2).words ≤ 16
+byte-words x1 x2 v = go (eqb (part x1 x2) 0) refl
+  where
+    go : (b : Bool) → eqb (part x1 x2) 0 ≡ b → (cut_byte v x1 x2).words ≤ 16
+    go true e = omega (ap (λ (c : Cut). c.words) (cut_byte-close v x1 x2 ((eqb-eq-true_iff (part x1 x2) 0).0 e)), bits-words 8 v x1 x2)
+    go false e =
+        let lo = x1 + part x1 x2 * v in
+        omega (ap (λ (c : Cut). c.words) (cut_byte-wide v x1 x2 ((eqb-eq-false_iff (part x1 x2) 0).0 e)), settle-words 2 lo (lo + (part x1 x2 - 1)))
+
+-- A bit takes 8 bytes at most, a byte 64, and the end 8.
 pub write-short : {A : Type 0} (t : Tree A) (bs : List Bool) (v : A) (x1 x2 : ℕ) → Range x1 x2 → Path t bs v → length (write t x1 x2 bs) ≤ 8 * length bs + 8
 unfolding write
 write-short (done a) bs v x1 x2 r h = omega (end-length x1 x2)
@@ -97,6 +178,11 @@ write-short (ask p f) (b ∷ bs) v x1 x2 r h =
     let c = cut_bit x1 x2 p b in
     let u = bit-undoes x1 x2 p b r h.0 in
     omega (length-append c.out (write (f b) c.lo c.hi bs), u.long, bit-words x1 x2 p b, write-short (f b) bs v c.lo c.hi u.range h.1)
+write-short (whole f) bs v x1 x2 r h =
+    let b = made 8 0 bs in
+    let c = cut_byte b x1 x2 in
+    let u = byte-undoes x1 x2 b r (made-below 8 0 bs) in
+    omega (length-append c.out (write (f b) c.lo c.hi (drop 8 bs)), u.long, byte-words x1 x2 b, write-short (f b) (drop 8 bs) v c.lo c.hi u.range h.1, length-drop 8 bs, h.0)
 
 -- ---- the bits of a number
 
@@ -186,6 +272,12 @@ reach-done n a = ([], refl, omega)
 pub reach-ask : {A : Type 0} (n p : ℕ) (f : Bool → Tree A) (b : Bool) (v : A) → p < 4096 → Reach n (f b) v → Reach (suc n) (ask p f) v
 reach-ask n p f b v few r = (b ∷ r.0, (few, r.1), omega r.2)
 
+pub reach-byte : {A : Type 0} (n c : ℕ) (f : ℕ → Tree A) (v : A) → c < 256 → Reach n (f c) v → Reach (n + 8) (whole f) v
+reach-byte n c f v small r =
+    let bs = digits c 8 ++ r.0 in
+    let same : made 8 0 bs ≡ c = ap (λ z. made 8 z bs) (let e : 0 ≡ c / 2 ^ 8 = omega small in e) ∙ made-digits 8 c r.0 in
+    (bs, (omega, subst (λ c. Path (f c) r.0 v) (sym same) r.1), omega (r.2, length-append (digits c 8) r.0))
+
 pub reach-bind : {A B : Type 0} (m n : ℕ) (t : Tree A) (f : A → Tree B) (a : A) (b : B) → Reach m t a → Reach n (f a) b → Reach (m + n) (bind t f) b
 reach-bind m n t f a b r s = (r.0 ++ s.0, path-bind t f r.0 s.0 a b r.1 s.1, omega (length-append r.0 s.0, r.2, s.2))
 
@@ -219,12 +311,14 @@ abbrev pub Open : {A : Type 0} → ℕ → Tree A → Type 0
 Open n (done a) = ⊤
 Open zero (ask p f) = ⊥
 Open (suc n) (ask p f) = (p < 4096) × ((b : Bool) → Open n (f b))
+Open n (whole f) = (8 ≤ n) × ((c : ℕ) → c < 256 → Open (n - 8) (f c))
 
 pub open-more : {A : Type 0} (m n : ℕ) (t : Tree A) → m ≤ n → Open m t → Open n t
 open-more m n (done a) le h = tt
 open-more zero n (ask p f) le h = absurd h
 open-more (suc m) zero (ask p f) le h = absurd (omega le)
 open-more (suc m) (suc n) (ask p f) le h = (h.0, λ b. open-more m n (f b) (omega le) (h.1 b))
+open-more m n (whole f) le h = (omega (le, h.0), λ c small. open-more (m - 8) (n - 8) (f c) (omega le) (h.1 c small))
 
 pub open-with : {A B : Type 0} (Q : A → Type 0) (m n : ℕ) (t : Tree A) (f : A → Tree B) → Open m t → Always Q t → ((a : A) → Q a → Open n (f a)) → Open (n + m) (bind t f)
 open-with Q m n (done a) f h q i = open-more n (n + m) (f a) omega (i a q)
@@ -232,6 +326,8 @@ open-with Q zero n (ask p g) f h q i = absurd h
 open-with Q (suc m) n (ask p g) f h q i =
     let all : Open (suc (n + m)) (bind (ask p g) f) = (h.0, λ b. open-with Q m n (g b) f (h.1 b) (q b) i) in
     subst (λ k. Open k (bind (ask p g) f)) (let e : suc (n + m) ≡ n + suc m = omega in e) all
+open-with Q m n (whole g) f h q i =
+    (omega h.0, λ c small. subst (λ k. Open k (bind (g c) f)) (let e : n + (m - 8) ≡ n + m - 8 = omega h.0 in e) (open-with Q (m - 8) n (g c) f (h.1 c small) (q c small) i))
 
 pub open-bind : {A B : Type 0} (m n : ℕ) (t : Tree A) (f : A → Tree B) → Open m t → ((a : A) → Open n (f a)) → Open (n + m) (bind t f)
 open-bind m n t f h i = open-with (λ _. ⊤) m n t f h (always-any t) (λ a _. i a)
@@ -241,6 +337,14 @@ pub any-way : {A : Type 0} (n : ℕ) (t : Tree A) → Open n t → (ℕ → Bool
 any-way n (done a) h way = (a, reach-done n a)
 any-way zero (ask p f) h way = absurd h
 any-way (suc n) (ask p f) h way = let r = any-way n (f (way n)) (h.1 (way n)) way in (r.0, reach-ask n p f (way n) r.0 h.0 r.1)
+any-way n (whole f) h way =
+    let c = num (way n) in
+    let r = any-way (n - 8) (f c) (h.1 c (num-small (way n))) way in
+    (r.0, reach-less (n - 8 + 8) n (whole f) r.0 (omega h.0) (reach-byte (n - 8) c f r.0 (num-small (way n)) r.1))
+  where
+    num-small : (b : Bool) → num b < 256
+    num-small true = omega
+    num-small false = omega
 
 open-climb : (n base rate v : ℕ) (t : List ℕ) → Open n (climb n base rate v t)
 unfolding climb
@@ -251,17 +355,12 @@ climb-below : (n base rate v : ℕ) (t : List ℕ) → Always (λ (r : ℕ × Li
 unfolding climb
 climb-below zero base rate v t = omega
 climb-below (suc n) base rate v t =
-    λ b. always-less (climb n base rate (v * 2 + num b) (set t (base + v) (Rattle.numbers.specs.adapt (get_or t (base + v) 0) b rate))) (climb-below n base rate (v * 2 + num b) _) (up b)
+    λ b. always-less (climb n base rate (v * 2 + num b) (set t (base + v) (Rattle.numbers.specs.adapt (get_or t (base + v) 0) b rate))) (climb-below n base rate (v * 2 + num b) _) (below-more n v b)
   where
-    up : (b : Bool) → (v * 2 + num b + 1) * 2 ^ n ≤ (v + 1) * 2 ^ suc n
-    up b = omega (mul-le-mul_right (2 ^ n) (let e : v * 2 + num b + 1 ≤ (v + 1) * 2 = few b in e), pow-succ' 2 n)
-      where
-        few : (b : Bool) → v * 2 + num b + 1 ≤ (v + 1) * 2
-        few true = omega
-        few false = omega
     always-less : {m k : ℕ} (t : Tree (ℕ × List ℕ)) → Always (λ (r : ℕ × List ℕ). r.0 < m) t → m ≤ k → Always (λ (r : ℕ × List ℕ). r.0 < k) t
     always-less (done r) h le = omega (h, le)
     always-less (ask p f) h le = λ b. always-less (f b) (h b) le
+    always-less (whole f) h le = λ c small. always-less (f c) (h c small) le
 
 open-even : (n v : ℕ) → Open n (even n v)
 unfolding even

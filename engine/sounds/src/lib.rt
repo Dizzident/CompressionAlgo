@@ -1,0 +1,118 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Tables of 2-byte numbers that are sound, which a lossy codec made of blocks that lap over each other: `lapped_decode` of `prototype/fast/fast.c`.
+//! `lapped` decodes the samples of the runs of blocks. Here is what stands around them: numbers in front, and then two things that are packed in
+//! other ways, the bytes before the first sample and behind the last one, and the samples that no run covers. Those are a table once more.
+
+use blocks::join;
+use headers::within;
+use lapped::{sound, tree, Shape, Stretch};
+use reading::{stream, taken};
+
+ghost { from native.List use drop };
+
+/// What is known once the runs of blocks are decoded.
+#[derive(Drop)]
+pub struct Front {
+    /// How many bytes stand before the first sample.
+    pub head: usize,
+    /// How many samples there are, of 2 bytes each.
+    pub count: usize,
+    /// The runs of blocks, and the samples from the center of each one's first block up to that of its last.
+    pub runs: Vec<Stretch>,
+    pub sounds: Vec<Vec<u16>>,
+}
+
+/// So many runs of blocks: how far each one's first center is behind the last center of the one before, how many blocks it has, and the
+/// lengths of the first one and of the one before that.
+fn runs(r: &[u8], at: usize, many: u64, count: usize) -> Option<(Vec<Stretch>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.runs many count [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    let mut k = many;
+    'each: while k > 0 {
+        let (skip, i) = within(r, pos, 0, count as u64)?;
+        let (blocks, i) = within(r, i, 1, (count / 128 + 1) as u64)?; // centers are 128 samples apart, or more
+        let (first, i) = within(r, i, 0, 3)?;
+        all.push(Stretch { skip: skip as usize, count: blocks as usize, long: first % 2 == 1, left: first / 2 == 1 });
+        pos = i;
+        k -= 1;
+    }
+    Some((all, pos))
+}
+
+/// The trees of the short blocks and of the long ones, 8 bytes each.
+fn trees(r: &[u8], at: usize) -> Option<((Shape, Shape), usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.trees (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (a, i) = taken(r, at, 8)?;
+    let (b, i) = taken(r, i, 8)?;
+    let short = tree(&a)?;
+    let long = tree(&b)?;
+    Some(((short, long), i))
+}
+
+/// The numbers in front of n bytes, and the samples of all runs of blocks.
+pub fn front(r: &[u8], at: usize, n: usize) -> Option<(Front, usize)>
+    requires place { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures all { specs.front n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures fits { specs.Fits n result }
+{
+    let (head, i) = within(r, at, 0, n as u64)?;
+    let count = (n - head as usize) / 2;
+    let (many, i) = within(r, i, 1, 64)?;
+    let (t, i) = trees(r, i)?;
+    let (runs, i) = runs(r, i, many, count)?;
+    let (d, i) = stream(r, i)?;
+    let sounds = sound(&t.0, &t.1, count, &runs, &d)?;
+    Some((Front { head: head as usize, count, runs, sounds }, i))
+}
+
+/// How many samples no run covers.
+pub fn left(f: &Front) -> usize
+    ensures { result ≡ specs.left f.now }
+{
+    let mut rest = f.count;
+    for s in &f.sounds {
+        rest = rest.saturating_sub(s.len());
+    }
+    rest
+}
+
+/// Puts samples behind `out`, the low byte of each first.
+fn samples(l: &[u16], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.bytes l.now }
+{
+    for &v in l {
+        out.push((v % 256) as u8);
+        out.push((v / 256) as u8);
+    }
+}
+
+/// The bytes of all samples in order. `more` has those that no run covers.
+pub fn together(f: &Front, more: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.together f.now.runs f.now.sounds more.now }
+{
+    let mut out = Vec::with_capacity(more.len());
+    let mut at = 0;
+    let mut k = 0;
+    'each: while k < f.sounds.len() && k < f.runs.len() {
+        let skip = f.runs[k].skip;
+        let rest = more.len() - at;
+        let to = at + if skip <= rest / 2 { 2 * skip } else { rest };
+        join(&mut out, &more[at..to]);
+        samples(&f.sounds[k], &mut out);
+        at = to;
+        k += 1;
+    }
+    join(&mut out, &more[at..]);
+    out
+}

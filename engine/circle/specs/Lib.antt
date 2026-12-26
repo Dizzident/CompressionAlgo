@@ -1,0 +1,77 @@
+-- Undoing a sort. `unsort` says what comes out for any bytes and any row, damaged ones too.
+
+pub mod Lengths
+pub mod Reading
+pub mod Sorting
+pub mod Steps
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- rows
+
+-- How many bytes of l are below c.
+abbrev pub smaller : ℕ → List ℕ → ℕ
+smaller c [] = 0
+smaller c (b ∷ l) = cond (ltb b c) 1 0 + smaller c l
+
+-- And how many are c.
+abbrev pub same : ℕ → List ℕ → ℕ
+same c [] = 0
+same c (b ∷ l) = cond (eqb b c) 1 0 + same c l
+
+-- The row of the end that begins with byte i of t, which is c. In front of it are the empty end, those that begin with less, and those that
+-- begin with c as well and go on with less, which are the ones whose c stands before place i.
+unfoldable pub link : List ℕ → ℕ → ℕ → ℕ
+link t i c = 1 + smaller c t + same c (take i t)
+
+-- Where the byte of a row stands in t: the row of the whole data has none.
+abbrev pub spot : ℕ → ℕ → ℕ
+spot row r = cond (ltb r row) r (r - 1)
+
+-- From row r back to the row of the whole data, k bytes away.
+abbrev pub walk : List ℕ → ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+walk t row zero r out = cond (eqb r row) (Some out) None
+walk t row (suc k) r out = cond (eqb r row) None 
+    (elim (get_elem? t (spot row r)) [ None ↦ None | Some c ↦ walk t row k (link t (spot row r) c) (c ∷ out) ])
+
+unfoldable pub unsort : List ℕ → ℕ → Option (List ℕ)
+unsort t row = walk t row (length t) 0 []
+
+-- ---- columns
+
+-- k bytes of t, each `step` places after the one before.
+abbrev pub every : List ℕ → ℕ → ℕ → ℕ → List ℕ
+every t step at zero = []
+every t step at (suc k) = get_or t at 0 ∷ every t step (at + step) k
+
+-- k records of `width` bytes, from record r on, whose columns are `rows` long.
+abbrev pub records : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+records t width rows r zero = []
+records t width rows r (suc k) = every t rows r width ++ records t width rows (suc r) k
+
+unfoldable pub columns : List ℕ → ℕ → List ℕ
+columns t width = records t width (length t / width) 0 (length t / width) ++ drop (length t / width * width) t
+
+-- ---- fields
+
+-- The column of the next byte after b, which was in column k.
+abbrev pub follow : ℕ → ℕ → ℕ → ℕ → ℕ
+follow ends parts k b = cond (eqb b ends) 0 (cond (eqb b parts && ltb k 63) (k + 1) k)
+
+-- n more bytes, the next one from column k. Column j goes on at place at[j].
+abbrev pub merged : List ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+merged t ends parts at k zero out = Some out
+merged t ends parts at k (suc n) out = 
+    elim (get_elem? t (get_or at k 0)) [
+      | None ↦ None
+      | Some b ↦ merged t ends parts (set at k (get_or at k 0 + 1)) (follow ends parts k b) n (out ++ [ b ])
+      ]
+
+unfoldable pub fields : List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+fields t ends parts at = merged t ends parts at 0 (length t) []

@@ -73,6 +73,33 @@ def test_the_sorting_library_keeps_to_its_memory(tmp_path):
     assert sorted_.stdout.splitlines()[-1] == "0 wrong, 0 bytes outside"
 
 
+def test_sorted_data_comes_back_at_any_address(tmp_path):
+    """The sorting library writes two bytes at a time. Where a piece of a block began at an odd address, that was undefined behavior, though harmless on x86. Found by the port to Rattle."""
+    (tmp_path / "odd.c").write_text("""#define main fast_main
+#include "fast.c"
+#undef main
+int main(void) {
+    bwtcm_tables();
+    uint8_t in[5000], out[5004];
+    for (int n = 0; n <= 5000; n += n < 40 ? 1 : 827) for (int at = 0; at < 4; at++) {
+        for (int i = 0; i < n; i++) in[i] = (uint8_t)("abcab"[(i * 7 + i / 13) % 5] + (i % 97 == 0));
+        memset(out, 0xC3, sizeof out);
+        Buf b = {0}; Rd r = {0};
+        bwt_encode_raw(in, n, &b);
+        r.p = b.p; r.n = b.n;
+        bwt_decode_raw(&r, out + at, n);
+        if (memcmp(in, out + at, (size_t)n) || out[at + n] != 0xC3 || (at && out[at - 1] != 0xC3)) { printf("%d bytes at %d are wrong\\n", n, at); return 1; }
+        free(b.p);
+    }
+    puts("all came back");
+    return 0;
+}
+""")
+    build(tmp_path / "odd", "-march=native", "-w", f"-I{FAST}", "-fsanitize=alignment", "-fno-sanitize-recover=all", source=tmp_path / "odd.c")
+    r = subprocess.run([tmp_path / "odd"], capture_output=True, text=True, timeout=120)
+    assert r.stdout == "all came back\n", (r.stdout, r.stderr[-500:])
+
+
 def test_both_sides_know_the_same_when_threads_go_on(tmp_path):
     """Each thread goes on from what the first part of long data has taught. The packer learned the last byte of that part a little later than the one who restores, after a table of matches
     had been copied to a larger one. So the two tables differed in a few places, and 3 of 1,000 pieces over 2 MB couldn't be restored. The port to Rattle found it."""
@@ -2179,6 +2206,78 @@ def test_edges_hold_no_rows(binary, tmp_path):
         r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True)
         ends.append((r.returncode, "not a stream of ours" in r.stderr))
     assert ends == [(0, False), (1, True)] and (tmp_path / "out").read_bytes() == bytes(5)
+
+
+def test_differences_need_a_number_before_them(binary, tmp_path):
+    """Numbers in text may be stored as what they differ by from the last one at such a place. A made-up file named a difference where no number had been, and got whatever the memory held.
+    And the text with differences could be three times as long as the data, which no block's claim for memory covers. Both found by the port to Rattle."""
+    says = []
+    for text, n in ((b"x" * 17 + b"a5a\0" + b"1", 21), (b"x" * 17 + b"abc\0" + b"1", 21), (b"x" * 21, 20), (b"x" * 22, 20)):
+        packed = b"\x09\1\0\0" + bytes(32) + bytes([len(text), 0]) + text
+        (tmp_path / "packed").write_bytes(b"FST5" + bytes([n]) + b"\1\2\3\4" + packed)
+        r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True)
+        says.append((r.returncode, "checksum" in r.stderr, "not a stream of ours" in r.stderr))
+    assert says == [(1, True, False), (1, False, True)] * 2
+
+
+def test_one_wide_line_does_not_widen_the_table(binary, tmp_path):
+    """The numbers of a text make a table, with a column for the first of each line, one for the second and so on. A single line with 64 numbers made it 64 wide for all lines, however short,
+    so 2 MB of text took 238 MiB to restore, and a block could have taken 16 GiB. Found by the port to Rattle."""
+    g = np.random.default_rng(38)
+    walks = np.cumsum(g.normal(0, 0.5, (9000, 12)), axis=0) + np.linspace(300, 1500, 12) + g.normal(0, 0.25, (9000, 12))
+    lines = [",".join(f"{v:.2f}" for v in row) + "\n" for row in walks]
+    short = "-\n" * (1 << 18)
+    data = (short + "".join(lines[:4500]) + ",".join(["1"] * 64) + "\n" + "".join(lines[4500:]) + short).encode()
+    (tmp_path / "text").write_bytes(data)
+    most = []
+    for step, source, target in (("c", "text", "packed"), ("d", "packed", "back")):
+        # by a small process of its own, since one that was started from here would begin with what this one holds
+        ask = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10)"
+        r = subprocess.run([sys.executable, "-I", "-c", ask, binary, step, tmp_path / source, tmp_path / target], env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True, check=True)
+        most.append(int(r.stdout))
+    assert (tmp_path / "back").read_bytes() == data
+    assert most[0] < 150 and most[1] < 6 * len(data) / (1 << 20) + 32, most
+
+
+def test_numbers_in_text_have_to_fit(binary, tmp_path):
+    """Made-up streams of numbers in text: with a table larger than the text, and with a text that ends too soon, so that the rest would have been what the memory held."""
+    (tmp_path / "raw.c").write_text("""#define main fast_main
+#include "fast.c"
+#undef main
+int main(int argc, char **argv) {                        // raw TEXT COLUMNS LENGTH: the text as it is, a table of zeros, and a length that may be wrong
+    bwtcm_tables();
+    static uint8_t in[1 << 16], zeros[1 << 20];
+    FILE *f = fopen(argv[1], "rb");
+    const int64_t k = (int64_t)fread(in, 1, sizeof in, f);
+    const int columns = atoi(argv[2]);
+    int64_t rows = 1;
+    for (int64_t i = 0; i < k; i++) rows += in[i] == '\\n';
+    Buf b = {0};
+    put(&b, "FST5", 4); put_u64(&b, (uint64_t)atoll(argv[3])); put(&b, "\\1\\2\\3\\4", 4);
+    put_u64(&b, PATH_TEXT); put_u64(&b, '\\n'); put_u64(&b, 1 + 1); put_u64(&b, (uint64_t)columns);
+    for (int c = 0; c < columns; c++) { put_u64(&b, 1); put_u64(&b, 0); }
+    put_u64(&b, (uint64_t)k);
+    bwt_encode_raw(in, k, &b);
+    if (columns) num_encode(zeros, rows * columns * 4, (NumCfg){4, columns, 2, 1, 0}, &b);
+    fwrite(b.p, 1, (size_t)b.n, stdout);
+    return 0;
+}
+""")
+    build(tmp_path / "raw", "-march=native", "-w", f"-I{FAST}", source=tmp_path / "raw.c")
+
+    def restore(n, columns, text):
+        (tmp_path / "plain").write_bytes(text)
+        env = {**os.environ, "OMP_NUM_THREADS": "1"}
+        (tmp_path / "packed").write_bytes(subprocess.run([tmp_path / "raw", tmp_path / "plain", str(columns), str(n)], capture_output=True, check=True, env=env).stdout)
+        r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True)
+        return r.returncode, "checksum" in r.stderr, "not a stream of ours" in r.stderr
+
+    lines = b"ab\n" * 200                               # 201 rows, no numbers
+    assert restore(600, 0, lines) == (1, True, False)
+    assert restore(601, 0, lines) == (1, False, True)    # one byte short
+    assert restore(599, 0, lines) == (1, False, True)    # one too many
+    assert restore(600, 2, lines) == (1, True, False)    # 402 numbers of at most 428
+    assert restore(600, 3, lines) == (1, False, True)
 
 
 def test_no_more_exceptions_than_values(binary, tmp_path):

@@ -1,0 +1,269 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sorted data, as bwt_decode() of `prototype/fast/fast.c` restores it: numbers in front, then segments that were coded apart, either by their
+//! last bytes or as runs, and then the sort is undone. What was sorted may have been read by columns or by fields.
+
+use choices::{number, Source};
+use circle::{columns, fields, unsort};
+use numbers::Numbers;
+use reading::{next, stream};
+use recent::{shape, Shape};
+
+ghost { from native.List use drop };
+
+/// The number at place `at`, if it is within the bounds, and the place after it.
+fn within(r: &[u8], at: usize, low: u64, high: u64) -> Option<(u64, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.within low high (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures between { specs.Between low high result }
+{
+    let (v, i) = next(r, at);
+    if v < low || v > high { None } else { Some((v, i)) }
+}
+
+/// The lengths of the codes of all bytes, each foretold by the one before.
+fn lengths(input: &[u8]) -> Vec<u8>
+    ensures value { result ≡ specs.lengths input.now }
+    ensures long { length result ≡ 256 }
+{
+    let mut s = Source::new(input);
+    let mut t = Numbers::new();
+    let mut out: Vec<u8> = Vec::new();
+    let mut last: usize = 0;
+    for b in 0..256usize {
+        let v = number(&mut s, &mut t, last);
+        last = if v > 15 { 0 } else { v as usize };
+        out.push(last as u8);
+    }
+    out
+}
+
+/// Whether the codes fill a tree: 2^-length adds up to 1. A single byte has a code of one bit, and there may be none.
+fn full(len: &[u8]) -> bool
+    requires { length len.now ≡ 256 }
+    ensures { result ≡ specs.full len.now }
+{
+    let mut sum: u32 = 0;
+    let mut some: u32 = 0;
+    for &l in len {
+        if l > 0 {
+            sum += 1u32 << (if l < 15 { 15 - l as u32 } else { 0 });
+            some += 1;
+        }
+    }
+    sum == 32768 || some == 0 || some == 1 && sum == 16384
+}
+
+/// The tree over the bytes at place `at`.
+fn tree(r: &[u8], at: usize) -> Option<(Shape, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.tree (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (d, i) = stream(r, at)?;
+    let len = lengths(&d);
+    if full(&len) { Some((shape(len), i)) } else { None }
+}
+
+/// The least number of segments for n bytes. No predictor may learn from more than 2^26 of them.
+fn least(n: u64) -> u64
+    ensures value { result ≡ specs.least n }
+    ensures some { 1 ≤ result }
+{
+    let s = n / 1048576;
+    if s < 1 {
+        1
+    } else if s > 16 {
+        16
+    } else {
+        s
+    }
+}
+
+/// The m bytes of one segment, added to `out`.
+fn piece(d: &[u8], m: usize, by_runs: bool, tree: &Option<Shape>, out: &mut Vec<u8>) -> bool
+    ensures { specs.given result out.new ≡ specs.piece by_runs tree.now m d.now out.old }
+{
+    if by_runs { distance::bytes(d, m, out) } else { recent::bytes(d, m, tree, out) }
+}
+
+/// The segments: `count` of them, each of `each` bytes, but n in all.
+fn segments(r: &[u8], at: usize, n: usize, count: u64, each: usize, by_runs: bool, tree: &Option<Shape>) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.segments count n each by_runs tree.now [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i = at;
+    let mut k = count;
+    'segments: while k > 0 {
+        k -= 1;
+        let left = n.saturating_sub(out.len());
+        let m = if left < each { left } else { each };
+        let (d, j) = stream(r, i)?;
+        i = j;
+        if !piece(&d, m, by_runs, tree, &mut out) {
+            return None;
+        }
+    }
+    Some((out, i))
+}
+
+/// Sorted data: the row of the whole data, and the bytes before each row's end.
+#[derive(Drop)]
+pub struct Sorted {
+    pub row: usize,
+    pub t: Vec<u8>,
+}
+
+/// Sorted data of n bytes at place `at`, and the place after it.
+fn plain(r: &[u8], at: usize, n: u64) -> Option<(Sorted, usize)>
+    requires { (at ≤ length r.now) × (n < 2147483648) }
+    ensures all { specs.plain n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    let (row, i) = within(r, at, if n > 0 { 1 } else { 0 }, n)?;
+    let (count, i) = within(r, i, least(n), 64)?;
+    let (how, i) = within(r, i, 0, 2)?;
+    let each = (n + count - 1) / count;
+    let (t, i) = if how == 1 {
+        let (tree, i) = tree(r, i)?;
+        segments(r, i, n as usize, count, each as usize, false, &Some(tree))?
+    } else {
+        segments(r, i, n as usize, count, each as usize, how == 2, &None)?
+    };
+    if t.len() as u64 != n {
+        return None;
+    }
+    Some((Sorted { row: row as usize, t }, i))
+}
+
+/// n bytes at place `at` that were sorted as they are, and the place after them.
+pub fn raw(r: &[u8], at: usize, n: u64) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.raw n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Of n result }
+{
+    if n >= 2147483648 {
+        return None;
+    }
+    let (s, i) = plain(r, at, n)?;
+    let d = unsort(&s.t, s.row)?;
+    Some((d, i))
+}
+
+/// Where each of the 64 columns starts, by how long they are.
+fn starts(len: &[u64]) -> Vec<usize>
+    ensures value { result ≡ specs.starts 64 len.now 0 }
+    ensures long { length result ≡ 64 }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut at: usize = 0;
+    for j in 0..64 {
+        out.push(at);
+        if j < len.len() {
+            at = at.saturating_add(len[j] as usize);
+        }
+    }
+    out
+}
+
+/// How the data was read before it was sorted.
+#[derive(Drop)]
+pub enum Way {
+    Bytes,
+    /// By columns of records so long.
+    Columns(usize),
+    /// By fields: the bytes that end a record and a field, and where each column starts.
+    Fields(u32, u32, Vec<usize>),
+}
+
+/// The lengths of `count` columns.
+fn columns_at(r: &[u8], at: usize, count: u64, n: u64) -> Option<(Vec<u64>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.columns_at count n [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut len: Vec<u64> = Vec::new();
+    let mut i = at;
+    let mut k = count;
+    'lengths: while k > 0 {
+        k -= 1;
+        let (v, j) = within(r, i, 0, n)?;
+        len.push(v);
+        i = j;
+    }
+    Some((len, i))
+}
+
+/// How n bytes at place `at` were read, and the place after that.
+fn way(r: &[u8], at: usize, n: u64) -> Option<(Way, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures fit { specs.FitWay result }
+{
+    let (mode, i) = within(r, at, 0, 2)?;
+    if mode == 0 {
+        Some((Way::Bytes, i))
+    } else if mode == 1 {
+        let (width, i) = within(r, i, 1, if n < 65536 { 65536 } else { n })?;
+        Some((Way::Columns(width as usize), i))
+    } else {
+        let (ends, i) = next(r, i);
+        let (parts, i) = next(r, i);
+        let (used, i) = within(r, i, 1, 64)?;
+        let (len, i) = columns_at(r, i, used, n)?;
+        Some((Way::Fields((ends % 4294967296) as u32, (parts % 4294967296) as u32, starts(&len)), i))
+    }
+}
+
+/// Sorted data, and how it was read before.
+#[derive(Drop)]
+pub struct Packed {
+    pub way: Way,
+    pub sorted: Sorted,
+}
+
+/// n bytes at place `at` that were sorted, as they stand there, and the place after them.
+pub fn read(r: &[u8], at: usize, n: u64) -> Option<(Packed, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.read n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    if n >= 2147483648 {
+        return None;
+    }
+    let (way, i) = way(r, at, n)?;
+    let (sorted, i) = plain(r, i, n)?;
+    Some((Packed { way, sorted }, i))
+}
+
+/// The data in the order in which it was before it was read by columns or by fields.
+fn undone(way: Way, d: Vec<u8>) -> Option<Vec<u8>>
+    requires { specs.Fit way × (length d < 4294967296) }
+    ensures { result ≡ specs.undone way d }
+{
+    match way {
+        Way::Bytes => Some(d),
+        Way::Columns(width) => Some(columns(&d, width)),
+        Way::Fields(ends, parts, at) => fields(&d, ends, parts, at),
+    }
+}
+
+/// n bytes at place `at` that were sorted, and the place after them.
+pub fn restore(r: &[u8], at: usize, n: u64) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.restore n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (p, i) = read(r, at, n)?;
+    let d = unsort(&p.sorted.t, p.sorted.row)?;
+    let e = undone(p.way, d)?;
+    Some((e, i))
+}

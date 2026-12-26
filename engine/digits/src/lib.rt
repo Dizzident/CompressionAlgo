@@ -1,0 +1,362 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers in text, foretold by arithmetic: `prototype/fast/arith.h`. In "1.398 1.229 0.169" the third is the first less the second, and the
+//! number of a row is one more than the last row's. For each place in the rows, this learns which of 8 such relations have held there, and from
+//! the one that has held most it writes down the number that should come next, digit by digit. All arithmetic wraps around: what comes of numbers
+//! too long for it is just a wrong guess.
+
+use lists::{at32, at64, at8, put32, put64, put8};
+
+/// What is known of 512 places by each of two keys.
+#[derive(Drop, Clone)]
+pub struct Learned {
+    pub check: Vec<u32>, // whose place it is, and in the lowest bit, whether a relation has held there twice
+    pub last: Vec<u64>, // the last number here, without its point
+    pub step: Vec<u64>, // what it was more than the one before
+    pub began: Vec<u64>, // what its row began with
+    pub dec: Vec<u8>, // how many digits stood after the point
+    pub width: Vec<u8>, // how many digits there were, if they began with a 0
+    pub hits: Vec<u8>, // how well each relation has held, 8 for each place
+}
+
+/// The numbers of this row: the last 8, the first, and how many there were.
+#[derive(Drop, Clone)]
+pub struct Row {
+    pub nums: Vec<u64>,
+    pub decs: Vec<u8>,
+    pub first: u64,
+    pub n: u32,
+}
+
+/// The number that is being read.
+#[derive(Clone, Copy)]
+pub struct Number {
+    pub inside: bool,
+    pub neg: bool,
+    pub point: bool, // whether there was a point, and how many digits came after it
+    pub zero: bool, // whether it began with a 0 and has no point
+    pub v: u64,
+    pub dot: u32,
+    pub digits: u32,
+}
+
+/// The keys of the place where a number may begin; whether the second one counts.
+#[derive(Clone, Copy)]
+pub struct Keys {
+    pub row: u32,
+    pub k0: u32,
+    pub k1: u32,
+    pub both: bool,
+}
+
+/// What is expected: the next digit is the last of `rest`. Whether one of them has come, and how sure they are.
+#[derive(Drop, Clone)]
+pub struct Coming {
+    pub rest: Vec<u8>,
+    pub begun: bool,
+    pub sure: u32,
+}
+
+#[derive(Drop, Clone)]
+pub struct Digits {
+    pub learned: Learned,
+    pub row: Row,
+    pub number: Number,
+    pub keys: Keys,
+    pub coming: Coming,
+}
+
+pub fn fresh() -> Digits
+    ensures { result ≡ specs.fresh }
+{
+    Digits {
+        learned: Learned {
+            check: vec![0; 1024], last: vec![0; 1024], step: vec![0; 1024], began: vec![0; 1024], dec: vec![0; 1024], width: vec![0; 1024],
+            hits: vec![0; 8192],
+        },
+        row: Row { nums: vec![0; 8], decs: vec![0; 8], first: 0, n: 0 },
+        number: Number { inside: false, neg: false, point: false, zero: false, v: 0, dot: 0, digits: 0 },
+        keys: Keys { row: 0, k0: 1, k1: 1, both: false },
+        coming: Coming { rest: Vec::new(), begun: false, sure: 0 },
+    }
+}
+
+#[inline(always)]
+fn hash(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.hash a b }
+{
+    a.wrapping_add(b).wrapping_add(1).wrapping_mul(0x9E3779B1)
+}
+
+// ---- the relations
+
+pub const TEN: [u64; 20] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000,
+    100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000,
+];
+
+/// The number k before in this row, with dec digits after the point, and whether it is there and has no more; else 0.
+fn back(r: &Row, k: u32, dec: u8) -> (u64, bool)
+    requires { (1 ≤ k) × (k < 8) }
+    ensures { result ≡ specs.back r.now k dec }
+{
+    let i = ((r.n % 8 + 8 - k) % 8) as usize;
+    let has = at8(&r.decs, i);
+    if r.n >= k && dec >= has { (at64(&r.nums, i).wrapping_mul(at64(&TEN, (dec - has) as usize)), true) } else { (0, false) }
+}
+
+/// What was known at a place.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub last: u64,
+    pub step: u64,
+    pub began: u64,
+    pub dec: u8,
+}
+
+#[inline(always)]
+fn known_at(l: &Learned, i: usize) -> Place
+    ensures { result ≡ specs.known_at l.now i }
+{
+    Place { last: at64(&l.last, i), step: at64(&l.step, i), began: at64(&l.began, i), dec: at8(&l.dec, i) }
+}
+
+/// What each of the 8 relations gives at a place, and which of them there are, a bit for each.
+fn would(r: &Row, p: Place) -> (Vec<u64>, u32)
+    ensures { result ≡ specs.would r.now p }
+{
+    let again = p.last.wrapping_add(p.step);
+    let along = p.last.wrapping_add(r.first.wrapping_sub(p.began));
+    if r.n == 0 {
+        return (vec![again, p.last.wrapping_add(1), 0, 0, 0, along, 0, 0], 3);
+    }
+    let (a, two) = back(r, 2, p.dec);
+    let (b, one) = back(r, 1, p.dec);
+    let (e, five) = back(r, 5, p.dec);
+    let (f, six) = back(r, 6, p.dec);
+    let may = 35 + if one && two { 12 } else { 0 } + if one { 16 } else { 0 } + if five { 64 } else { 0 } + if six { 128 } else { 0 };
+    (vec![again, p.last.wrapping_add(1), a.wrapping_sub(b), a.wrapping_add(b), b.wrapping_add(1), along, e, f], may)
+}
+
+/// The relation that has held most at place i, among those of `may`: how well, and which. The first, if several have.
+fn best(hits: &[u8], i: usize, may: u32) -> (u8, usize)
+    requires { i < 65536 }
+    ensures value { result ≡ specs.best 8 hits.now i may }
+    ensures small { result.1 < 8 }
+{
+    let mut most: u8 = 0;
+    let mut from: usize = 0;
+    for r in 0..8usize {
+        let h = at8(hits, i * 8 + r);
+        if (may >> r) % 2 == 1 && h > most {
+            most = h;
+            from = r;
+        }
+    }
+    (most, from)
+}
+
+/// The place that key k, the first or the second, leads to.
+#[inline(always)]
+fn place(key: u32, k: usize) -> usize
+    requires { k < 2 }
+    ensures value { result ≡ specs.place key k }
+    ensures small { result < 1024 }
+{
+    k * 512 + (key / 8388608) as usize
+}
+
+// ---- what comes
+
+/// What is expected by one key: how well its relation has held, the number, whether it is new, and the place. The first is 0 if nothing is.
+#[derive(Clone, Copy)]
+pub struct Told {
+    pub most: u8,
+    pub v: u64,
+    pub at: usize,
+}
+
+fn told(l: &Learned, r: &Row, key: u32, k: usize) -> Told
+    requires { k < 2 }
+    ensures { result ≡ specs.told l.now r.now key k }
+{
+    let i = place(key, k);
+    if at32(&l.check, i) != key {
+        return Told { most: 0, v: 0, at: i };
+    }
+    let (w, may) = would(r, known_at(l, i));
+    let (most, from) = best(&l.hits, i, may);
+    Told { most, v: at64(&w, from), at: i }
+}
+
+/// A number's digits, the last one first: at least so many, and a point after the first `dec`.
+fn spelled(v: u64, dec: usize, least: usize) -> Vec<u8>
+    ensures { result ≡ specs.spelled 46 v 0 dec least }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut u = v;
+    for i in 0..46usize {
+        if u == 0 && i >= least && i > 0 {
+            break;
+        }
+        if i == dec && dec > 0 {
+            out.push(46);
+        }
+        out.push((48 + u % 10) as u8);
+        u /= 10;
+    }
+    out
+}
+
+/// A number may begin here: what should it be? `was` stays if nothing is known.
+fn expect(l: &Learned, r: &Row, k: Keys, was: Coming) -> Coming
+    ensures { result ≡ specs.expect l.now r.now k was }
+{
+    let one = told(l, r, k.k0, 0);
+    let two = if k.both { told(l, r, k.k1, 1) } else { Told { most: 0, v: 0, at: 0 } };
+    let second = two.most > one.most;
+    let t = if second { two } else { one };
+    if t.most < 2 {
+        return was;
+    }
+    let neg = t.v >= 9223372036854775808;
+    let dec = at8(&l.dec, t.at) as usize;
+    let mut rest = spelled(if neg { 0u64.wrapping_sub(t.v) } else { t.v }, dec, if dec > 0 { dec + 1 } else { at8(&l.width, t.at) as usize });
+    if neg {
+        rest.push(45);
+    }
+    Coming { rest, begun: false, sure: if t.most > 7 { 7 } else { t.most as u32 } + if second { 16 } else { 0 } }
+}
+
+// ---- what a number teaches
+
+/// The relations that gave v at place i held once more, up to 15; the others lose half. If the place was another's, all begin at 0.
+fn judge(hits: &mut Vec<u8>, i: usize, own: bool, w: &[u64], may: u32, v: u64)
+    requires { i < 65536 }
+    ensures { hits.new ≡ specs.judged 8 hits.old i own w.now may v }
+{
+    for r in 0..8usize {
+        let h = if own { at8(hits, i * 8 + r) } else { 0 };
+        let held = (may >> r) % 2 == 1 && at64(w, r) == v;
+        put8(hits, i * 8 + r, if held { if h < 15 { h + 1 } else { h } } else { h / 2 });
+    }
+}
+
+/// Number v, with dec digits after the point, came where key k led.
+fn teach(l: &mut Learned, r: &Row, key: u32, k: usize, v: u64, dec: u8, width: u8)
+    requires { k < 2 }
+    ensures { l.new ≡ specs.taught l.old r.now key k v dec width }
+{
+    let i = place(key, k);
+    let own = at32(&l.check, i) | 1 == key;
+    let p = if own { known_at(l, i) } else { Place { last: 0, step: 0, began: 0, dec: 0 } };
+    let same = p.dec == dec;
+    let (w, may) = would(r, p);
+    judge(&mut l.hits, i, own, &w, if same { may } else { 0 }, v);
+    put64(&mut l.step, i, if same { v.wrapping_sub(p.last) } else { 0 });
+    put64(&mut l.last, i, v);
+    put8(&mut l.dec, i, dec);
+    put8(&mut l.width, i, width);
+    put64(&mut l.began, i, if r.n > 0 { r.first } else { v });
+    let (most, _) = best(&l.hits, i, 255);
+    put32(&mut l.check, i, if most < 2 { key ^ 1 } else { key });
+}
+
+/// A number has ended: which relations were right?
+fn done(l: &mut Learned, r: &mut Row, k: Keys, x: Number)
+    ensures { (l.new, r.new) ≡ specs.done l.old r.old k x }
+{
+    let v = if x.neg { 0u64.wrapping_sub(x.v) } else { x.v };
+    let good = x.digits <= 17;
+    let dec = if good && x.point { (x.dot % 256) as u8 } else { 0 };
+    let width = if x.zero { (x.digits % 256) as u8 } else { 0 };
+    if good {
+        teach(l, r, k.k0, 0, v, dec, width);
+        if k.both {
+            teach(l, r, k.k1, 1, v, dec, width);
+        }
+    }
+    if r.n == 0 {
+        r.first = v;
+    }
+    let i = (r.n % 8) as usize;
+    put64(&mut r.nums, i, v);
+    put8(&mut r.decs, i, if good { dec } else { 255 });
+    r.n = r.n.wrapping_add(1);
+}
+
+fn digit(x: Number, b: u8, before: u32) -> Number
+    ensures { result ≡ specs.digit x b before }
+{
+    let x = if x.inside { x } else { Number { inside: true, neg: before == 45, point: false, zero: b == 48, v: 0, dot: 0, digits: 0 } };
+    Number {
+        inside: true, neg: x.neg, point: x.point, zero: x.zero && !x.point, v: x.v.wrapping_mul(10).wrapping_add(b.saturating_sub(48) as u64),
+        dot: if x.point && x.dot < 99 { x.dot + 1 } else { x.dot }, digits: if x.digits < 99 { x.digits + 1 } else { x.digits },
+    }
+}
+
+/// Whether what was expected goes on with b.
+fn goes_on(c: &Coming, b: u8) -> bool
+    ensures { result ≡ specs.goes_on c.now b }
+{
+    c.rest.len() > 0 && at8(&c.rest, c.rest.len().saturating_sub(1)) == b
+}
+
+/// Byte b came; c4 holds the last four, with it.
+pub fn seen(m: &mut Digits, b: u8, c4: u32)
+    ensures { m.new ≡ specs.seen m.old b c4 }
+{
+    if goes_on(&m.coming, b) {
+        m.coming.rest.pop();
+        m.coming.begun = true;
+        if b == 45 {
+            m.keys.row = hash(m.keys.row, 45);
+            return;
+        }
+    } else {
+        m.coming.rest = Vec::new();
+    }
+    if b >= 48 && b <= 57 {
+        m.number = digit(m.number, b, c4 / 256 % 256);
+        return;
+    }
+    if m.number.inside {
+        if b == 46 && !m.number.point {
+            m.number.point = true;
+            m.number.dot = 0;
+            return;
+        }
+        done(&mut m.learned, &mut m.row, m.keys, m.number);
+        m.number.inside = false;
+        m.keys.row = hash(m.keys.row, 48);
+    }
+    if b == 10 {
+        m.row.n = 0;
+    }
+    m.keys = led(m.keys.row, m.row.n, b, c4);
+    m.coming = expect(&m.learned, &m.row, m.keys, Coming { rest: Vec::new(), begun: false, sure: 0 });
+}
+
+/// The keys after byte b, which is no part of a number. After a letter only the first one counts.
+fn led(row: u32, n: u32, b: u8, c4: u32) -> Keys
+    ensures { result ≡ specs.led row n b c4 }
+{
+    let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+    let row = if b == 10 { 0 } else { hash(row, b as u32) };
+    let place = n.wrapping_mul(256).wrapping_add(c4 / 256 % 256 * 65536);
+    Keys { row, k0: row | 1, k1: hash(place, b as u32) | 1, both: !letter }
+}
+
+/// The byte that is expected, or 0; and above it, how surely: by how often that relation has held, whether a digit of it has come, and the key.
+pub fn next(m: &Digits) -> u32
+    ensures value { result ≡ specs.next m.now }
+    ensures small { result < 65536 }
+{
+    let c = &m.coming;
+    if c.rest.len() > 0 {
+        at8(&c.rest, c.rest.len().saturating_sub(1)) as u32 + c.sure % 8 * 256 + if c.begun { 2048 } else { 0 } + c.sure / 16 % 2 * 4096
+    } else {
+        0
+    }
+}

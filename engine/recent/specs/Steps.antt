@@ -1,0 +1,182 @@
+-- What single steps give.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Place, Read, Reads, Tree, ask, bind, bit, done, ended, place, reads-bind, reads-bit, reads-done, reads-then, start, walk, walk-done
+from Rattle.choices.types use Source
+from Rattle.recent.specs use
+    Growing, after, again, all, barred, bits, by_three, by_two, by_two_only, deeper, down, earlier, fetched, finer, first, get, geti, grew, grow, hashed, hear_three, hear_two, layers, leaf,
+    leaves, next, num, other, plain_spot, plainly, rung, rungs, said, seed, shape, shut, sprout, squashed, taught_only, taught_three, taught_two, tree_spot, turn
+from Rattle.recent.types use Heard, Memory, Past, Shape, Shut, Spot
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use replicate, set
+from native.Nat use pow-succ'
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub reads-as : {A : Type 0} (t t' : Tree A) (s0 s1 : Source) (v v' : A) → t ≡ t' → v ≡ v' → Reads t s0 s1 v → Reads t' s0 s1 v'
+reads-as t t' s0 s1 v v' et ev h = ap (λ t. walk t (place s0)) (sym et) ∙ h ∙ ap (λ v. record { value = v; place = place s1 }) ev
+
+pub stays : {A : Type 0} (t : Tree A) (s0 s1 : Source) (v : A) → t ≡ done v → s1 ≡ s0 → Reads t s0 s1 v
+stays t s0 s1 v et es = ap (λ t. walk t (place s0)) et ∙ reads-done v s0 ∙ ap (λ s. record { value = v; place = place s }) (sym es)
+
+-- ---- one bit
+
+pub reads-three :
+    (at : Spot) (m : Memory) (h : Heard) (s0 s1 : Source) (b : Bool) → h ≡ hear_three m at → Reads (bit (finer m.refined at.r h.l h.p)) s0 s1 b →
+      Reads (by_three at m) s0 s1 (b, taught_three m at h b)
+unfolding by_three
+reads-three at m h s0 s1 b is read =
+    ap (λ h. walk (ask (finer m.refined at.r h.l h.p) (λ b. done (b, taught_three m at h b))) (place s0)) (sym is)
+      ∙ reads-bit (finer m.refined at.r h.l h.p) (λ b. done (b, taught_three m at h b)) s0 s1 b read ∙ reads-done (b, taught_three m at h b) s1
+
+pub reads-two :
+    (at : Spot) (m : Memory) (h : Heard) (s0 s1 : Source) (b : Bool) → h ≡ hear_two m at → Reads (bit (finer m.refined at.r h.l h.p)) s0 s1 b →
+      Reads (by_two at m) s0 s1 (b, taught_two m at h b)
+unfolding by_two
+reads-two at m h s0 s1 b is read =
+    ap (λ h. walk (ask (finer m.refined at.r h.l h.p) (λ b. done (b, taught_two m at h b))) (place s0)) (sym is)
+      ∙ reads-bit (finer m.refined at.r h.l h.p) (λ b. done (b, taught_two m at h b)) s0 s1 b read ∙ reads-done (b, taught_two m at h b) s1
+
+pub reads-only :
+    (at : Spot) (m : Memory) (h : Heard) (s0 s1 : Source) (b : Bool) → h ≡ hear_two m at → Reads (bit h.p) s0 s1 b →
+      Reads (by_two_only at m) s0 s1 (b, taught_only m at h b)
+unfolding by_two_only
+reads-only at m h s0 s1 b is read =
+    ap (λ h. walk (ask h.p (λ b. done (b, taught_only m at h b))) (place s0)) (sym is)
+      ∙ reads-bit h.p (λ b. done (b, taught_only m at h b)) s0 s1 b read ∙ reads-done (b, taught_only m at h b) s1
+
+-- ---- a byte by its bits
+
+pub bits-none : (p : Past) (size node : ℕ) (m : Memory) → bits 0 p size node m ≡ done (node, m)
+unfolding bits
+bits-none p size node m = refl
+
+pub bits-next :
+    (k : ℕ) (p : Past) (size node : ℕ) (m : Memory) (s0 s1 : Source) (u : Bool × Memory) → Reads (by_three (plain_spot p (hashed p.last p.third) size node) m) s0 s1 u →
+      walk (bits (suc k) p size node m) (place s0) ≡ walk (bits k p (size / 2) (node * 2 + num u.0) u.1) (place s1)
+unfolding bits
+bits-next k p size node m s0 s1 u read =
+    reads-then (by_three (plain_spot p (hashed p.last p.third) size node) m) (λ (u : Bool × Memory). bits k p (size / 2) (node * 2 + num u.0) u.1) s0 s1 u read
+
+pub reads-plainly : (p : Past) (m : Memory) (s0 s1 : Source) (r : ℕ × Memory) → Reads (bits 8 p 256 1 m) s0 s1 r → Reads (plainly p m) s0 s1 (r.0 % 256, r.1)
+unfolding plainly
+reads-plainly p m s0 s1 r read =
+    reads-bind (bits 8 p 256 1 m) (λ (r : ℕ × Memory). done (r.0 % 256, r.1)) s0 s1 s1 r (r.0 % 256, r.1) read (reads-done (r.0 % 256, r.1) s1)
+
+pub half : (n : ℕ) → 2 ^ suc n / 2 ≡ 2 ^ n
+half n = omega (pow-succ' 2 n)
+
+-- ---- a tree over the bytes
+
+pub grow-none : (d b code l n : ℕ) (t : Shape × ℕ) → grow 0 d b code l n t ≡ t
+unfolding grow
+grow-none d b code l n t = refl
+
+pub grow-next : (k d b code l n : ℕ) (t : Shape × ℕ) → grow (suc k) d b code l n t ≡ grow k (suc d) b code l (grew d b code l n t).1 (grew d b code l n t).0
+unfolding grow
+grow-next k d b code l n t = refl
+
+pub first-next : (b : ℕ) (len : List ℕ) (else' : ℕ) → first (suc b) len else' ≡ first b len (cond (ltb 0 (get len b)) b else')
+first-next b len else' = refl
+
+pub leaves-none : (b l : ℕ) (t : Growing) → leaves 0 b l t ≡ t
+unfolding leaves
+leaves-none b l t = refl
+
+pub leaves-next : (k b l : ℕ) (t : Growing) → leaves (suc k) b l t ≡ leaves k (suc b) l (leaf l b t)
+unfolding leaves
+leaves-next k b l t = refl
+
+pub layers-none : (l : ℕ) (t : Growing) → layers 0 l t ≡ t
+unfolding layers
+layers-none l t = refl
+
+pub layers-next : (k l : ℕ) (t : Growing) → layers (suc k) l t ≡ layers k (suc l) (leaves 256 0 l (t.0, t.1 * 2 % 2 ^ 32))
+unfolding layers
+layers-next k l t = refl
+
+-- ---- down the tree
+
+-- The answer at a node, which may need no bit.
+abbrev pub answer : ℕ → Shape → Past → ℕ → Bool → Memory → Tree (Bool × Memory)
+answer d t p n as_last m =
+    let s = shut t p.last p.before in
+    cond (eqb n s.f || eqb n s.g || eqb n s.both) (done (barred t.kids (get t.kids (n * 2)) p.last p.before, m))
+      (by_three (tree_spot t p (hashed p.last p.third) n as_last (turn (get t.code p.last) (get t.len p.last) d)) m)
+
+pub deeper-none : (d : ℕ) (t : Shape) (p : Past) (n : ℕ) (as_last : Bool) (m : Memory) → deeper 0 d t p n as_last m ≡ done (0, m)
+unfolding deeper
+deeper-none d t p n as_last m = refl
+
+abbrev pub onward : (k d : ℕ) → Shape → Past → ℕ → Bool → Bool × Memory → Tree (ℕ × Memory)
+onward k d t p n as_last u =
+    let kid = get t.kids (n * 2 + num u.0) in
+    cond (leb 256 kid) (done (kid % 256, u.1))
+      (deeper k (suc d) t p kid (as_last && ltb (d + 1) (get t.len p.last) && eqb (turn (get t.code p.last) (get t.len p.last) d) (num u.0)) u.1)
+
+pub deeper-next :
+    (k d : ℕ) (t : Shape) (p : Past) (n : ℕ) (as_last : Bool) (m : Memory) (s0 s1 : Source) (u : Bool × Memory) → Reads (answer d t p n as_last m) s0 s1 u →
+      walk (deeper (suc k) d t p n as_last m) (place s0) ≡ walk (onward k d t p n as_last u) (place s1)
+unfolding deeper
+deeper-next k d t p n as_last m s0 s1 u read = reads-then (answer d t p n as_last m) (onward k d t p n as_last) s0 s1 u read
+
+pub down-is : (t : Shape) (p : Past) (m : Memory) → down t p m ≡ deeper 16 0 t p 0 (ltb 0 (get t.len p.last)) m
+unfolding down
+down-is t p m = refl
+
+-- ---- the bytes
+
+abbrev pub again_spot : Past → Spot
+again_spot p = record { a = 606208 + (p.run * 256 + p.last) * 4 + p.same % 4; b = 638976 + p.same; c = 0; w = 1024 + p.run * 3; r = 8448 + p.run * 33 }
+
+pub reads-again :
+    (p : Past) (m : Memory) (s0 s1 : Source) (u : Bool × Memory) → Reads (by_two (again_spot p) m) s0 s1 u →
+      Reads (again p m) s0 s1 (u.0, record p { same = (p.same * 2 + num u.0) % 4096; run = cond (u.0 && ltb p.run 31) (p.run + 1) p.run }, u.1)
+unfolding again
+reads-again p m s0 s1 u read =
+    let F : Bool × Memory → Bool × Past × Memory =
+          λ u. (u.0, record p { same = (p.same * 2 + num u.0) % 4096; run = cond (u.0 && ltb p.run 31) (p.run + 1) p.run }, u.1) in
+    reads-bind (by_two (again_spot p) m) (λ u. done (F u)) s0 s1 s1 u (F u) read (reads-done (F u) s1)
+
+abbrev pub earlier_spot : Past → Spot
+earlier_spot p = record { a = 643072 + p.last * 256 + p.before; b = 708608 + p.second; c = 0; w = 1120 + p.second % 16 * 3; r = 0 }
+
+pub reads-earlier :
+    (p : Past) (m : Memory) (s0 s1 : Source) (u : Bool × Memory) → Reads (by_two_only (earlier_spot p) m) s0 s1 u →
+      Reads (earlier p m) s0 s1 (u.0, record p { second = (p.second * 2 + num u.0) % 256 }, u.1)
+unfolding earlier
+reads-earlier p m s0 s1 u read =
+    let F : Bool × Memory → Bool × Past × Memory = λ u. (u.0, record p { second = (p.second * 2 + num u.0) % 256 }, u.1) in
+    reads-bind (by_two_only (earlier_spot p) m) (λ u. done (F u)) s0 s1 s1 u (F u) read (reads-done (F u) s1)
+
+pub next-again :
+    (tree : Option Shape) (p : Past) (m : Memory) (s0 s1 : Source) (q : Past) (n : Memory) → Reads (again p m) s0 s1 (true, q, n) → Reads (next tree p m) s0 s1 (q.last, q, n)
+unfolding next
+next-again tree p m s0 s1 q n read =
+    reads-bind (again p m) (λ (u : Bool × Past × Memory). cond u.0 (done (u.1.last, u.1, u.2)) (fetched tree u.1 u.2)) s0 s1 s1 (true, q, n) (q.last, q, n) read
+      (reads-done (q.last, q, n) s1)
+
+pub next-other :
+    (tree : Option Shape) (p : Past) (m : Memory) (s0 s1 s2 s3 : Source) (q : Past) (n : Memory) (u : Bool × Past × Memory) (w : ℕ × Memory) →
+      Reads (again p m) s0 s1 (false, q, n) → Reads (earlier q n) s1 s2 u → Reads (cond u.0 (done (u.1.before, u.2)) (other tree u.1 u.2)) s2 s3 w →
+      Reads (next tree p m) s0 s3 (w.0, after u.1 w.0, w.1)
+unfolding next fetched
+next-other tree p m s0 s1 s2 s3 q n u w one two three =
+    reads-bind (again p m) (λ (u : Bool × Past × Memory). cond u.0 (done (u.1.last, u.1, u.2)) (fetched tree u.1 u.2)) s0 s1 s3 (false, q, n) (w.0, after u.1 w.0, w.1) one
+      (reads-bind (earlier q n)
+        (λ (u : Bool × Past × Memory). bind (cond u.0 (done (u.1.before, u.2)) (other tree u.1 u.2)) (λ (w : ℕ × Memory). done (w.0, after u.1 w.0, w.1))) s1 s2 s3 u
+        (w.0, after u.1 w.0, w.1) two
+        (reads-bind (cond u.0 (done (u.1.before, u.2)) (other tree u.1 u.2)) (λ (w : ℕ × Memory). done (w.0, after u.1 w.0, w.1)) s2 s3 s3 w (w.0, after u.1 w.0, w.1) three
+          (reads-done (w.0, after u.1 w.0, w.1) s3)))
+
+pub all-none : (tree : Option Shape) (p : Past) (m : Memory) (out : List ℕ) → all 0 tree p m out ≡ done out
+unfolding all
+all-none tree p m out = refl
+
+pub all-next :
+    (n : ℕ) (tree : Option Shape) (p : Past) (m : Memory) (out : List ℕ) (s0 s1 : Source) (r : ℕ × Past × Memory) → Reads (next tree p m) s0 s1 r →
+      walk (all (suc n) tree p m out) (place s0) ≡ walk (all n tree r.1 r.2 (out ++ [ r.0 ])) (place s1)
+unfolding all
+all-next n tree p m out s0 s1 r read = reads-then (next tree p m) (λ (r : ℕ × Past × Memory). all n tree r.1 r.2 (out ++ [ r.0 ])) s0 s1 r read

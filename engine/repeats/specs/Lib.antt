@@ -1,0 +1,81 @@
+-- What data of path 1 says, damaged data too: `restore n l` is the data of n bytes that l begins with, and what comes after it.
+
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+pub from Rattle.choices.specs use Reads
+from Rattle.choices.specs use Tree, bind, decoded, done, number
+from Rattle.numbers.specs use starts as counters
+from Rattle.numbers.types use Numbers
+pub from Rattle.reading.specs use after, follow, stream, taken, told, value, when, Within
+from Rattle.repeats.types use Repeat, Told
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- the numbers of the repeats
+
+abbrev pub new_numbers : Numbers
+new_numbers = record { len = counters 4096; top = replicate 16384 30000 }
+
+abbrev pub none_told : Told
+none_told = record { gaps = new_numbers; lens = new_numbers; backs = new_numbers; last = 0 }
+
+-- How far back, if the number that was read is v: 0 stands for the last one's.
+abbrev pub back_of : ℕ → ℕ → ℕ
+back_of v last = cond (ltb 0 v) v last
+
+abbrev pub from_three : ℕ → ℕ × Numbers → ℕ × Numbers → ℕ × Numbers → Repeat × Told
+from_three last a b c =
+    let back = back_of c.0 last in
+    let q : Repeat = record { gap = a.0; len = b.0; back = back } in
+    let t : Told = record { gaps = a.1; lens = b.1; backs = c.1; last = back } in (q, t)
+
+unfoldable pub repeat : Told → Tree (Repeat × Told)
+repeat t = bind (number 0 t.gaps) (λ a. bind (number 0 t.lens) (λ b. bind (number 0 t.backs) (λ c. done (from_three t.last a b c))))
+
+-- ---- the data
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get l i = get_or l i 0
+
+unfoldable pub copied : ℕ → ℕ → List ℕ → List ℕ
+copied zero back out = out
+copied (suc k) back out = let o = copied k back out in o ++ [ get o (length o - back) ]
+
+-- A repeat behind what comes before it.
+abbrev pub with_gap : Repeat → List ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_gap q out a = when (ltb 0 q.back && leb q.back (length (out ++ a.0))) (Some (copied q.len q.back (out ++ a.0), a.1))
+
+-- The data so far, and what comes after it, with one repeat more.
+unfoldable pub grown : ℕ → Repeat → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+grown n q o =
+    let left = n - length o.0 in when (ltb 0 q.len && (leb q.len left && leb q.gap (left - q.len))) (follow (taken q.gap o.1) (with_gap q o.0))
+
+unfoldable pub all : ℕ → ℕ → Told → Option (List ℕ × List ℕ) → Tree (Option (List ℕ × List ℕ))
+all zero n t o = done o
+all (suc k) n t None = done None
+all (suc k) n t (Some o) = bind (repeat t) (λ r. all k n r.1 (grown n r.0 o))
+
+abbrev pub finish : ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+finish n o = follow (taken (n - length o.0) o.1) (λ a. Some (o.0 ++ a.0, a.1))
+
+abbrev pub with_numbers : ℕ → ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_numbers count n d = follow (decoded (all count n none_told (Some ([], d.1))) d.0) (λ o. follow o (finish n))
+
+unfoldable pub restore : ℕ → List ℕ → Option (List ℕ × List ℕ)
+restore n l = when (leb (value l) n) (follow (stream (after l)) (with_numbers (value l) n))
+
+-- ---- for the contracts
+
+abbrev pub placed : List ℕ → List ℕ → Option ℕ → Option (List ℕ × List ℕ)
+placed r out None = None
+placed r out (Some i) = Some (out, drop i r)
+
+abbrev pub In : List ℕ → Option ℕ → Type 0
+In r None = ⊤
+In r (Some i) = i ≤ length r

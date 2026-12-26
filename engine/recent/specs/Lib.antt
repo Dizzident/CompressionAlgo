@@ -1,0 +1,305 @@
+-- The bytes of sorted data: `bwt_decode_seg` of prototype/fast/bwtcm.h, as the tree of its decisions.
+
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, ask, bind, done
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.recent.types use Heard, Memory, Past, Shape, Shut, Spot, curves-RECIP, curves-SQUASH, curves-STRETCH
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ, positive_part
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub num : Bool → ℕ
+num b = cond b 1 0
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get l i = get_or l i 0
+
+abbrev pub geti : List ℤ → ℕ → ℤ
+geti l i = get_or l i (pos 0)
+
+abbrev pub w32 : ℤ → ℤ
+w32 = wrapped 32
+
+abbrev pub w64 : ℤ → ℤ
+w64 = wrapped 64
+
+-- ---- one bit
+
+unfoldable pub eased : ℕ → Bool → ℕ → ℕ
+eased s bit most =
+    let p = s / 1024 in
+    let r = positive_part (geti curves-RECIP (cond (ltb (s % 1024) 255) (s % 1024) 255)) in
+    min (cond bit (p + (4194303 - p) * r / 65536) (p - (p * r + 65535) / 65536)) 4194303 * 1024 + cond (ltb (s % 1024) most) (s % 1024 + 1) (s % 1024)
+
+unfoldable pub said : List ℕ → ℕ → ℤ
+said c i = geti curves-STRETCH (get c i / 1048576)
+
+unfoldable pub term : List ℤ → ℕ → ℤ → ℤ
+term w i st = w64 (geti w i *ℤ st)
+
+unfoldable pub level : ℤ → ℕ
+level sum =
+    let d = floor_div sum 65536 in cond (ltb_ℤ d (neg_ℤ (pos 2047))) 1 (cond (ltb_ℤ (pos 2047) d) 4095 (positive_part (d +ℤ pos 2048)))
+
+unfoldable pub fair : ℕ → ℕ
+fair p = cond (ltb p 1) 1 (cond (ltb 4095 p) 4095 p)
+
+unfoldable pub squashed : ℕ → ℕ
+squashed l = fair (positive_part (geti curves-SQUASH l))
+
+unfoldable pub finer : List ℕ → ℕ → ℕ → ℕ → ℕ
+finer t r l p =
+    let i = r + l / 128 in
+    let w = l % 128 in fair ((p + 3 * ((get t i * (128 - w) + get t (i + 1) * w) / 2048)) / 4)
+
+unfoldable pub weighed : List ℤ → ℕ → ℤ → ℤ → List ℤ
+weighed w i st e = set w i (w32 (geti w i +ℤ floor_div (w32 (st *ℤ e)) 1024))
+
+unfoldable pub counted : List ℕ → ℕ → Bool → ℕ → List ℕ
+counted c i bit most = set c i (eased (get c i) bit most)
+
+unfoldable pub nudged : List ℕ → ℕ → Bool → List ℕ
+nudged t i bit = let v = get t i in set t i (cond bit (v + (65535 - v) / 64) (v - v / 64))
+
+unfoldable pub missed : ℕ → Bool → ℤ → ℤ
+missed p bit rate = w32 ((cond bit (pos 4096) (pos 0) -ℤ pos p) *ℤ rate)
+
+-- That all places of a spot are small.
+abbrev pub Low : Spot → Type 0
+Low s = (s.a < 2 ^ 40) × (s.b < 2 ^ 40) × (s.c < 2 ^ 40) × (s.w < 2 ^ 40) × (s.r < 2 ^ 40)
+
+unfoldable pub hear_three : Memory → Spot → Heard
+hear_three m s =
+    let x = said m.counters s.a in
+    let y = said m.counters s.b in
+    let z = said m.counters s.c in
+    let l =
+          level
+            (w64 (w64 (w64 (term m.weights s.w x +ℤ term m.weights (s.w + 1) y) +ℤ term m.weights (s.w + 2) z) +ℤ term m.weights (s.w + 3) (pos 256))) in
+    record { x = x; y = y; z = z; l = l; p = squashed l }
+
+unfoldable pub hear_two : Memory → Spot → Heard
+hear_two m s =
+    let x = said m.counters s.a in
+    let y = said m.counters s.b in
+    let l = level (w64 (w64 (term m.weights s.w x +ℤ term m.weights (s.w + 1) y) +ℤ term m.weights (s.w + 2) (pos 256))) in
+    record { x = x; y = y; z = pos 256; l = l; p = squashed l }
+
+unfoldable pub reweighed : List ℤ → ℕ → Heard → ℤ → List ℤ
+reweighed l w h e = weighed (weighed (weighed l w h.x e) (w + 1) h.y e) (w + 2) h.z e
+
+-- What is known after a bit.
+unfoldable pub taught_three : Memory → Spot → Heard → Bool → Memory
+taught_three m s h bit =
+    let e = missed h.p bit (pos 6) in
+    let i = s.r + h.l / 128 in
+    record {
+      counters = counted (counted (counted m.counters s.a bit 30) s.b bit 30) s.c bit 60; weights = weighed (reweighed m.weights s.w h e) (s.w + 3) (pos 256) e;
+      refined = nudged (nudged m.refined i bit) (i + 1) bit
+    }
+
+unfoldable pub taught_two : Memory → Spot → Heard → Bool → Memory
+taught_two m s h bit =
+    let i = s.r + h.l / 128 in
+    record {
+      counters = counted (counted m.counters s.a bit 30) s.b bit 60; weights = reweighed m.weights s.w h (missed h.p bit (pos 6));
+      refined = nudged (nudged m.refined i bit) (i + 1) bit
+    }
+
+unfoldable pub taught_only : Memory → Spot → Heard → Bool → Memory
+taught_only m s h bit =
+    record {
+      counters = counted (counted m.counters s.a bit 30) s.b bit 60; weights = reweighed m.weights s.w h (missed h.p bit (pos 4)); refined = m.refined
+    }
+
+unfoldable pub by_three : Spot → Memory → Tree (Bool × Memory)
+by_three s m = let h = hear_three m s in ask (finer m.refined s.r h.l h.p) (λ b. done (b, taught_three m s h b))
+
+unfoldable pub by_two : Spot → Memory → Tree (Bool × Memory)
+by_two s m = let h = hear_two m s in ask (finer m.refined s.r h.l h.p) (λ b. done (b, taught_two m s h b))
+
+unfoldable pub by_two_only : Spot → Memory → Tree (Bool × Memory)
+by_two_only s m = let h = hear_two m s in ask h.p (λ b. done (b, taught_only m s h b))
+
+-- ---- what is known at first
+
+unfoldable pub rung : ℕ → ℕ
+rung j = squashed (cond (ltb (j * 128) 1) 1 (cond (ltb 4095 (j * 128)) 4095 (j * 128))) * 16
+
+abbrev pub rungs : ℕ → List ℕ
+rungs zero = []
+rungs (suc j) = rungs j ++ [ rung j ]
+
+abbrev pub times : ℕ → List ℕ → List ℕ
+times zero l = []
+times (suc n) l = times n l ++ l
+
+unfoldable pub fresh : Memory
+fresh =
+    record {
+      counters = replicate 708864 2147483648; weights = replicate 1024 (pos 16384) ++ replicate 144 (pos 32768); refined = times 288 (rungs 33)
+    }
+
+-- ---- a byte by its bits
+
+abbrev pub Sane : Past → Type 0
+Sane p = (p.last < 256) × (p.before < 256) × (p.third < 256) × (p.run < 32) × (p.same < 4096) × (p.second < 256)
+
+abbrev pub none : Past
+none = record { last = 0; before = 1; third = 0; run = 0; same = 0; second = 0 }
+
+unfoldable pub hashed : ℕ → ℕ → ℕ
+hashed last third = (third * 256 + last) * 2654435761 % 2 ^ 32 / 65536
+
+unfoldable pub plain_spot : Past → ℕ → ℕ → ℕ → Spot
+plain_spot p h size node =
+    let part = 16 / size in
+    let low = cond (ltb 16 size) node (node % part + part) in
+    let high = cond (ltb 16 size) 0 (node / part % 16 + 1) in
+    record {
+      a = p.last * 256 + node; b = 65536 + (h + high * 40503) % 32768 * 16 + low;
+      c = 589824 + (p.run * 256 + cond (eqb ((256 + p.last) / size) node) 255 node) * 2 + p.last * 2 / size % 2; w = node * 4; r = p.last * 33
+    }
+
+-- k more bits of a byte.
+unfoldable pub bits : (k : ℕ) → Past → (size node : ℕ) → Memory → Tree (ℕ × Memory)
+bits zero p size node m = done (node, m)
+bits (suc k) p size node m =
+    bind (by_three (plain_spot p (hashed p.last p.third) size node) m) (λ u. bits k p (size / 2) (node * 2 + num u.0) u.1)
+
+unfoldable pub plainly : Past → Memory → Tree (ℕ × Memory)
+plainly p m = bind (bits 8 p 256 1 m) (λ r. done (r.0 % 256, r.1))
+
+-- ---- a tree over the bytes
+
+unfoldable pub turn : ℕ → ℕ → ℕ → ℕ
+turn code l d = let left = l - d - 1 in code / 2 ^ cond (ltb left 31) left 31 % 2
+
+unfoldable pub sprout : Shape → ℕ → ℕ → ℕ → ℕ → Shape
+sprout t n bit d m =
+    let new = eqb (d % 4) 0 in
+    record t {
+      kids = set t.kids (n * 2 + bit) (m % 65536); above = set t.above m n; group = set t.group m (cond new (m % 65536) (get t.group n));
+      place = set t.place m (cond new 1 ((get t.place n * 2 + bit) % 256))
+    }
+
+-- What bit d of byte b's code of l bits adds to a tree that has so many nodes, below node n; and the node that comes next.
+unfoldable pub grew : (d b code l n : ℕ) → Shape × ℕ → (Shape × ℕ) × ℕ
+grew d b code l n t =
+    let i = n * 2 + turn code l d in
+    let u : Shape × ℕ = cond (leb 256 (get t.0.kids i)) (sprout t.0 n (turn code l d) (d + 1) t.1, t.1 % 65536 + 1) t in
+    cond (eqb (d + 1) l) ((record t.0 { kids = set t.0.kids i (256 + b); over = set t.0.over b n }, t.1), n) (u, get u.0.kids i)
+
+-- And what k more bits add, from bit d on.
+unfoldable pub grow : (k d b code l n : ℕ) → Shape × ℕ → Shape × ℕ
+grow zero d b code l n t = t
+grow (suc k) d b code l n t = let g = grew d b code l n t in grow k (suc d) b code l g.1 g.0
+
+-- The first of n bytes that has a code, or `else'`.
+abbrev pub first : ℕ → List ℕ → ℕ → ℕ
+first zero len else' = else'
+first (suc b) len else' = first b len (cond (ltb 0 (get len b)) b else')
+
+-- A tree, how many nodes it has, and the next code.
+abbrev pub Growing : Type 0
+Growing = (Shape × ℕ) × ℕ
+
+unfoldable pub leaf : ℕ → ℕ → Growing → Growing
+leaf l b t =
+    cond (eqb (get t.0.0.len b) l) (grow l 0 b t.1 l 0 (record t.0.0 { code = set t.0.0.code b t.1 }, t.0.1), (t.1 + 1) % 2 ^ 32) t
+
+-- k bytes from b on, those whose codes have l bits.
+unfoldable pub leaves : (k b l : ℕ) → Growing → Growing
+leaves zero b l t = t
+leaves (suc k) b l t = leaves k (suc b) l (leaf l b t)
+
+unfoldable pub layers : (k l : ℕ) → Growing → Growing
+layers zero l t = t
+layers (suc k) l t = layers k (suc l) (leaves 256 0 l (t.0, t.1 * 2 % 2 ^ 32))
+
+unfoldable pub seed : List ℕ → Growing
+seed len =
+    ( ( record {
+          kids = replicate 512 (256 + first 256 len 0); place = replicate 256 1; group = replicate 256 0; above = replicate 256 256; over = replicate 256 256; len = len;
+          code = replicate 256 0
+        }
+      , 1 )
+    , 0 )
+
+unfoldable pub shape : List ℕ → Shape
+shape len = (layers 15 1 (seed len)).0.0
+
+unfoldable pub barred : List ℕ → ℕ → ℕ → ℕ → Bool
+barred kids kid x y =
+    let p = get kids (kid * 2) in
+    let q = get kids (kid * 2 + 1) in
+    cond (leb 256 kid) (eqb kid (256 + x) || eqb kid (256 + y)) ((eqb p (256 + x) || eqb p (256 + y)) && (eqb q (256 + x) || eqb q (256 + y)))
+
+unfoldable pub shut : Shape → ℕ → ℕ → Shut
+shut t last before =
+    let f = get t.over last in
+    let g = get t.over before in
+    cond (ltb f 256 && eqb f g) (record { f = 256; g = 256; both = get t.above f }) (record { f = f; g = g; both = 256 })
+
+unfoldable pub tree_spot : Shape → Past → ℕ → ℕ → Bool → ℕ → Spot
+tree_spot t p h n as_last on =
+    record {
+      a = p.last * 256 + n; b = 65536 + (h + (get t.group n + 1) * 40503) % 32768 * 16 + get t.place n % 16;
+      c = 589824 + (p.run * 256 + cond as_last 255 n) * 2 + cond as_last on 0; w = n * 4; r = p.last * 33
+    }
+
+-- Down from node n, d levels deep, and k more at most.
+unfoldable pub deeper : (k d : ℕ) → Shape → Past → (n : ℕ) → (as_last : Bool) → Memory → Tree (ℕ × Memory)
+deeper zero d t p n as_last m = done (0, m)
+deeper (suc k) d t p n as_last m =
+    let on = turn (get t.code p.last) (get t.len p.last) d in
+    let s = shut t p.last p.before in
+    bind (cond (eqb n s.f || eqb n s.g || eqb n s.both) (done (barred t.kids (get t.kids (n * 2)) p.last p.before, m))
+        (by_three (tree_spot t p (hashed p.last p.third) n as_last on) m))
+      (λ u.
+        let kid = get t.kids (n * 2 + num u.0) in
+        cond (leb 256 kid) (done (kid % 256, u.1)) (deeper k (suc d) t p kid (as_last && ltb (d + 1) (get t.len p.last) && eqb on (num u.0)) u.1))
+
+unfoldable pub down : Shape → Past → Memory → Tree (ℕ × Memory)
+down t p m = deeper 16 0 t p 0 (ltb 0 (get t.len p.last)) m
+
+-- ---- the bytes
+
+unfoldable pub again : Past → Memory → Tree (Bool × Past × Memory)
+again p m =
+    bind (by_two
+        (record { a = 606208 + (p.run * 256 + p.last) * 4 + p.same % 4; b = 638976 + p.same; c = 0; w = 1024 + p.run * 3; r = 8448 + p.run * 33 }) m)
+      (λ u. done (u.0, record p { same = (p.same * 2 + num u.0) % 4096; run = cond (u.0 && ltb p.run 31) (p.run + 1) p.run }, u.1))
+
+unfoldable pub earlier : Past → Memory → Tree (Bool × Past × Memory)
+earlier p m =
+    bind (by_two_only (record { a = 643072 + p.last * 256 + p.before; b = 708608 + p.second; c = 0; w = 1120 + p.second % 16 * 3; r = 0 }) m)
+      (λ u. done (u.0, record p { second = (p.second * 2 + num u.0) % 256 }, u.1))
+
+abbrev pub other : Option Shape → Past → Memory → Tree (ℕ × Memory)
+other None = plainly
+other (Some t) = down t
+
+abbrev pub after : Past → ℕ → Past
+after p b = record p { third = p.last; before = p.last; last = b; run = 0 }
+
+unfoldable pub fetched : Option Shape → Past → Memory → Tree (ℕ × Past × Memory)
+fetched tree p m = bind (earlier p m) (λ u. bind (cond u.0 (done (u.1.before, u.2)) (other tree u.1 u.2)) (λ w. done (w.0, after u.1 w.0, w.1)))
+
+unfoldable pub next : Option Shape → Past → Memory → Tree (ℕ × Past × Memory)
+next tree p m = bind (again p m) (λ u. cond u.0 (done (u.1.last, u.1, u.2)) (fetched tree u.1 u.2))
+
+-- n more bytes after `out`.
+unfoldable pub all : ℕ → Option Shape → Past → Memory → List ℕ → Tree (List ℕ)
+all zero tree p m out = done out
+all (suc n) tree p m out = bind (next tree p m) (λ r. all n tree r.1 r.2 (out ++ [ r.0 ]))
+
+abbrev pub given : Bool → List ℕ → Option (List ℕ)
+given ok l = cond ok (Some l) None

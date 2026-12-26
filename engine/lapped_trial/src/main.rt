@@ -1,0 +1,54 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `lapped_trial CASES OUT` decodes the sound in CASES. Each case has three numbers of 4 bytes in front: how long its stream is, how many samples there
+//! are, and how many runs of blocks. Then come 16 bytes with the depths of two trees, for each run three numbers (how many samples lie between it and the
+//! one before, how many blocks it has, and the lengths of its first block and the one before that), and the stream. OUT gets 1 and the samples of all
+//! runs, 2 bytes each, or 0 if the stream is refused.
+
+use lapped::{sound, tree, Stretch};
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
+}
+
+fn decoded(c: &[u8], n: usize, runs: usize, stream: &[u8]) -> Option<Vec<u8>> {
+    let mut l = Vec::new();
+    for r in 0..runs {
+        let i = 16 + 12 * r;
+        let first = four(c, i + 8);
+        l.push(Stretch { skip: four(c, i), count: four(c, i + 4), long: first % 2 == 1, left: first / 2 == 1 });
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for x in sound(&tree(&c[0..8])?, &tree(&c[8..16])?, n, &l, stream)? {
+        for v in x {
+            out.push(v as u8);
+            out.push((v >> 8) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cases = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 12 <= cases.len() {
+        let size = four(&cases, i);
+        let n = four(&cases, i + 4);
+        let runs = four(&cases, i + 8);
+        let from = i + 28 + 12 * runs;
+        match decoded(&cases[i + 12..from], n, runs, &cases[from..from + size]) {
+            Some(d) => {
+                out.push(1);
+                out.extend_from_slice(&d);
+            }
+            None => out.push(0),
+        }
+        i = from + size;
+    }
+    fs::write(&args[2], &out).unwrap();
+}

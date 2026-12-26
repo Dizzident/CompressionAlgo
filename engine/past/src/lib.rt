@@ -1,0 +1,421 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What came before a byte, and what the contexts are made of: `ln_seen` and `ln_features` of `prototype/fast/lastcm.h`. For text these are words,
+//! kinds of signs, fields and the line above; for other data rows, whose length is found anew at every byte.
+
+mod automaton;
+
+use automaton::mixed;
+use digits::Digits;
+use lists::{at16, at32, at64, at8, put16, put32, put64};
+use relations::Relations;
+
+pub const TEXT: usize = 0;
+pub const EVEN: usize = 1;
+pub const TABLES: usize = 2;
+pub const CODE: usize = 3;
+pub const ROWS: usize = 4;
+
+/// Of text: hashes and kinds of the last bytes.
+#[derive(Clone, Copy)]
+pub struct Signs {
+    pub word: u32, // the word so far, and the one before
+    pub before: u32,
+    pub number: u32, // the number's shape
+    pub kinds: u32, // of the last eight bytes, 4 bits for each
+    pub shape: u32, // the row's shape, as kinds without repeats
+    pub field: u32, // the field so far
+    pub marks: u32, // the last four bytes that were neither letters nor digits
+}
+
+/// This line and the one before.
+#[derive(Drop, Clone)]
+pub struct Lines {
+    pub began: usize, // where this line did, and the one before
+    pub above: usize,
+    pub cur: usize, // which of the two halves below is this line's
+    pub field: u32, // which field this is
+    pub count: Vec<u32>, // the last field of each
+    pub whole: Vec<u32>, // the hash of all of each field
+    pub at: Vec<u64>, // where they began
+}
+
+/// Of what isn't text.
+#[derive(Clone, Copy)]
+pub struct Marks {
+    pub form: u32, // the forms of the last eight bytes
+    pub zeros: u32, // which of the last 32 were 0
+    pub twice: u32, // of the last 16, which were 0, and which the same as 4 before
+    pub word: u32,
+    pub state: usize, // the automaton's
+    pub step: u32, // the length of the records here, and how far into one this is
+    pub into: u32,
+}
+
+#[derive(Drop, Clone)]
+pub struct Past {
+    pub c4: u32, // the last 8 bytes
+    pub c8: u32,
+    pub signs: Signs,
+    pub lines: Lines,
+    pub after: Vec<u16>, // the last two bytes that came after these two
+    pub marks: Marks,
+    pub beat: u8, // the length of a row, found anew at every byte
+    pub alike: Vec<u8>, // how often, of late, a byte was the same as the one 64 before, 63, .. 1
+    pub steps: Vec<u16>, // the length of the records in each block of 4096 bytes
+    pub counts: bool, // are numbers foretold?
+    pub digits: Digits,
+    pub relates: bool, // and fields, by relations?
+    pub relations: Relations,
+}
+
+pub fn nothing() -> Past
+    ensures { result ≡ specs.nothing }
+{
+    Past {
+        c4: 0, c8: 0, signs: Signs { word: 0, before: 0, number: 0, kinds: 0, shape: 0, field: 0, marks: 0 },
+        lines: Lines { began: 0, above: 0, cur: 0, field: 0, count: vec![0; 2], whole: vec![0; 512], at: vec![0; 512] }, after: vec![0; 65536],
+        marks: Marks { form: 0, zeros: 0, twice: 0, word: 0, state: 0, step: 0, into: 0 }, beat: 4, alike: vec![0; 64], steps: Vec::new(),
+        counts: false, digits: digits::fresh(), relates: false, relations: relations::none(),
+    }
+}
+
+// ---- the kind of a byte
+
+fn is_letter(b: u8) -> bool
+    ensures { result ≡ specs.is_letter b }
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b > 127
+}
+
+fn is_digit(b: u8) -> bool
+    ensures { result ≡ specs.is_digit b }
+{
+    b >= 48 && b <= 57
+}
+
+/// Whether a field ends there.
+fn is_cut(b: u8) -> bool
+    ensures { result ≡ specs.is_cut b }
+{
+    !(is_letter(b) || is_digit(b) || b == 95 || b == 46 || b == 45)
+}
+
+fn kind(b: u8) -> u32
+    ensures value { result ≡ specs.kind b }
+    ensures small { result < 16 }
+{
+    if b == 10 {
+        1
+    } else if b == 32 || b == 9 {
+        2
+    } else if is_digit(b) {
+        3
+    } else if b >= 97 && b <= 122 {
+        4
+    } else if b >= 65 && b <= 90 {
+        5
+    } else if b > 127 {
+        6
+    } else if b < 32 {
+        7
+    } else {
+        8 + (b as u32).wrapping_mul(0x9E3779B1) / 536870912
+    }
+}
+
+/// The kind of a byte where the data isn't text.
+fn form(b: u8) -> u32
+    ensures value { result ≡ specs.form b }
+    ensures small { result < 16 }
+{
+    if b == 0 {
+        0
+    } else if b < 8 {
+        1
+    } else if b < 32 {
+        2
+    } else if b < 127 {
+        let k = kind(b);
+        if k < 8 { k } else { 8 + k % 4 }
+    } else if b == 255 {
+        12
+    } else if b < 192 {
+        13
+    } else {
+        14
+    }
+}
+
+fn join(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.join a b }
+{
+    (a ^ (a >> 15)).wrapping_mul(0x9E3779B1).wrapping_add(b.wrapping_mul(0x85EBCA6B)).wrapping_add(0x7F4A7C15)
+}
+
+/// The state after a byte.
+#[inline(always)]
+pub fn stepped(state: usize, b: u8) -> usize
+    ensures value { result ≡ specs.stepped state b }
+    ensures small { result < 256 }
+{
+    mixed(state % 256 * 256 + b as usize) as usize
+}
+
+// ---- text
+
+fn read(s: Signs, b: u8) -> Signs
+    ensures { result ≡ specs.read s b }
+{
+    let k = kind(b);
+    let letter = is_letter(b);
+    let digit = is_digit(b);
+    let shape = if k != s.kinds % 16 { s.shape.wrapping_add(k).wrapping_add(flags(b)).wrapping_mul(0x9E3779B1) } else { s.shape };
+    Signs {
+        word: if letter { join(s.word, b as u32 | 32) } else { 0 }, before: if !letter && s.word != 0 { s.word } else { s.before },
+        number: if b == 10 { 0 } else if digit { join(s.number | 1, 3) } else { join(s.number, b as u32) }, kinds: s.kinds % 268435456 * 16 + k,
+        shape: if b == 10 { 0 } else { shape }, field: if is_cut(b) { 0 } else { join(s.field, b as u32) },
+        marks: if letter || digit { s.marks } else { s.marks % 16777216 * 256 + b as u32 },
+    }
+}
+
+/// What the C code has above the kind: 16 for a letter, 32 for a digit, 64 where a field ends.
+fn flags(b: u8) -> u32
+    ensures { result ≡ specs.flags b }
+{
+    if is_letter(b) { 16 } else if is_digit(b) { 32 } else if is_cut(b) { 64 } else { 0 }
+}
+
+/// A field ended with byte b.
+fn cut(y: &mut Lines, hash: u32, end: usize, b: u8)
+    ensures { y.new ≡ specs.cut y.old hash end b }
+{
+    put32(&mut y.whole, y.cur % 2 * 256 + (y.field % 256) as usize, hash);
+    if b == 10 {
+        put32(&mut y.count, y.cur % 2, y.field);
+        y.cur = 1 - y.cur % 2;
+        y.field = 0;
+        y.above = y.began;
+        y.began = end;
+    } else if y.field < 255 {
+        y.field += 1;
+    }
+    put64(&mut y.at, y.cur % 2 * 256 + (y.field % 256) as usize, end as u64);
+}
+
+// ---- rows
+
+/// How often a byte was the same as the one 64 before, 63, .. 1; the longer ago, the less it counts.
+fn faded(alike: &[u8], buf: &[u8], b: u8) -> Vec<u8>
+    ensures { result ≡ specs.faded alike.now buf.now b }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..64usize {
+        let v = at8(alike, k);
+        out.push(v - v / 4 + if at8(buf, buf.len().saturating_sub(65 - k)) == b { 63 } else { 0 });
+    }
+    out
+}
+
+/// How well distance d has held, less for the longer ones, and 32 more.
+fn held(alike: &[u8], d: usize) -> u32
+    requires { d < 256 }
+    ensures value { result ≡ specs.held alike.now d }
+    ensures small { result < 288 }
+{
+    (at8(alike, 64usize.saturating_sub(d)) as u32 + 32).saturating_sub((d.saturating_sub(1) / 2) as u32)
+}
+
+/// The row is as long as the distance at which most bytes come again, the near ones first, or as before unless another is clearly better.
+fn beat(alike: &[u8], was: u8) -> u8
+    ensures { result ≡ specs.beat alike.now was }
+{
+    let mut top: u32 = 32;
+    let mut at: u8 = 2;
+    for k in 0..63u8 {
+        let v = held(alike, k as usize + 2);
+        if v > top {
+            top = v;
+            at = k + 2;
+        }
+    }
+    let here = held(alike, was as usize);
+    if top > (if here > 32 { here } else { 32 }) + 6 { at } else { was }
+}
+
+/// After byte b, which ends the data at `end`; `four` is the one 4 before it.
+fn noted(m: Marks, steps: &[u16], end: usize, b: u8, four: u32) -> Marks
+    ensures { result ≡ specs.noted m steps.now end b four }
+{
+    let zero = if b == 0 { 1 } else { 0 };
+    let step = if end % 4096 == 0 { at16(steps, end / 4096) as u32 } else { m.step };
+    let next = m.into.wrapping_add(1);
+    Marks {
+        form: m.form % 268435456 * 16 + form(b), zeros: m.zeros % 2147483648 * 2 + zero,
+        twice: m.twice % 1073741824 * 4 + if four == b as u32 { 2 } else { 0 } + zero, word: if is_letter(b) { join(m.word, b as u32 | 32) } else { 0 },
+        state: stepped(m.state, b), step,
+        into: if end % 4096 == 0 { if step > 0 { (end % step as usize) as u32 } else { 0 } } else if next == m.step { 0 } else { next },
+    }
+}
+
+/// Byte b came, the last one of `buf`.
+pub fn seen(y: &mut Past, buf: &[u8], b: u8, list: usize)
+    ensures { y.new ≡ specs.seen y.old buf.now b list }
+{
+    let four = y.c4 / 16777216;
+    let two = (y.c4 % 65536) as usize;
+    y.c8 = y.c8 % 16777216 * 256 + four;
+    y.c4 = y.c4 % 16777216 * 256 + b as u32;
+    if list != TEXT {
+        if buf.len() >= 65 {
+            y.alike = faded(&y.alike, buf, b);
+            y.beat = beat(&y.alike, y.beat);
+        }
+        y.marks = noted(y.marks, &y.steps, buf.len(), b, four);
+        return;
+    }
+    let v = at16(&y.after, two) % 256 * 256 + b as u16;
+    put16(&mut y.after, two, v);
+    if is_cut(b) {
+        cut(&mut y.lines, y.signs.field, buf.len(), b);
+    }
+    y.signs = read(y.signs, b);
+    if y.counts {
+        digits::seen(&mut y.digits, b, y.c4);
+    }
+    if y.relates {
+        relations::seen(&mut y.relations, buf, b);
+    }
+}
+
+// ---- before the next byte
+
+/// What each context has besides the last bytes, what the remembered bytes are relative to, and what else selects weights.
+#[derive(Drop)]
+pub struct Looks {
+    pub f: Vec<u32>, // 12
+    pub rel: Vec<u8>, // 8
+    pub told: u32, // the digit foretold, as an entry, or 0
+    pub field: u32, // the byte foretold by relations
+    pub by1: u32,
+    pub by2: u32,
+}
+
+/// What is foretold, as an entry of the remembered bytes: how surely stands where they have how often it came.
+fn entry(e: u32) -> u32
+    ensures { result ≡ specs.entry e }
+{
+    if e > 0 { e % 256 + (64 + e / 256 % 32 * 2) * 65536 } else { 0 }
+}
+
+/// Before the byte that comes after `buf`.
+pub fn looks(y: &Past, buf: &[u8], list: usize) -> Looks
+    ensures { result ≡ specs.looks y.now buf.now list }
+{
+    if list == TEXT {
+        looks_at_text(y, buf)
+    } else {
+        looks_at_rows(y, buf, list)
+    }
+}
+
+fn looks_at_text(y: &Past, buf: &[u8]) -> Looks
+    ensures { result ≡ specs.looks_at_text y.now buf.now }
+{
+    let s = y.signs;
+    let field = y.lines.field % 256;
+    let i = buf.len();
+    let into = i.saturating_sub(at64(&y.lines.at, y.lines.cur % 2 * 256 + field as usize) as usize);
+    let above = (1 - y.lines.cur % 2) * 256 + field as usize;
+    let began = y.lines.began;
+    let up = y.lines.above.saturating_add(i.saturating_sub(began));
+    let from = (at64(&y.lines.at, above) as usize).saturating_add(into);
+    // is there a line before, and had it such a field?
+    let line = y.lines.above < began;
+    let had = field <= at32(&y.lines.count, 1 - y.lines.cur % 2) && began > 0;
+    let a = if line && up < began { at8(buf, up) } else { 0 };
+    let next = if line && up.saturating_add(1) < began { at8(buf, up.saturating_add(1)) } else { 0 };
+    let same = if had && from < began { at8(buf, from) } else { 0 };
+    let whole = if had { at32(&y.lines.whole, above) } else { 0 };
+    let two = at16(&y.after, (y.c4 % 65536) as usize) as u32 + 0x20000;
+    let related = if y.relates { relations::next(&y.relations, buf) } else { 0 };
+    Looks {
+        f: vec![
+            join(s.word, s.before).wrapping_add(5), s.number, s.word.wrapping_add(3), join(whole, s.field).wrapping_add(17), s.shape.wrapping_add(s.field),
+            join(s.marks, s.word).wrapping_add(21), a as u32 * 256 + next as u32 + 0x280000, 0, same as u32 + 0x70000 + field * 256,
+            s.kinds.wrapping_add(24), 0, two,
+        ],
+        rel: vec![0; 8], told: entry(digits::next(&y.digits)), field: entry(related), by1: s.kinds % 256,
+        by2: field % 16 * 16 + if into < 15 { into as u32 } else { 15 },
+    }
+}
+
+/// The byte d before the next one, or 0.
+fn behind(buf: &[u8], d: usize) -> u8
+    ensures { result ≡ specs.behind buf.now d }
+{
+    if d <= buf.len() { at8(buf, buf.len() - d) } else { 0 }
+}
+
+/// How much more a is than b.
+fn more(a: u8, b: u8) -> u32
+    ensures value { result ≡ specs.more a b }
+    ensures small { result < 256 }
+{
+    (a as u32 + 256 - b as u32) % 256
+}
+
+fn looks_at_rows(y: &Past, buf: &[u8], list: usize) -> Looks
+    ensures { result ≡ specs.looks_at_rows y.now buf.now list }
+{
+    let m = y.marks;
+    let odd = (buf.len() % 2) as u32 + 5;
+    let d = y.beat as usize;
+    let t = y.beat as u32;
+    let l = (y.c4 % 256) as u8;
+    let l2 = (y.c4 / 256 % 256) as u8;
+    let e = behind(buf, d);
+    let el = behind(buf, d + 1);
+    let em = behind(buf, d + 2);
+    let e2 = behind(buf, d * 2);
+    let less = more(l, el);
+    let both = less + more(l2, em) * 256 + t * 65536 + 0x6000000;
+    let down = less + more(e, e2) * 256 + t * 65536 + 0x5000000;
+    let onward = less + more(e, 0) * 256 + t * 65536 + 0x5000000; // where the byte two rows above isn't looked at
+    // of a number of more than a byte, lowest first, that has moved a little from the one above
+    let on = ((65536 + e as u32 * 256 + el as u32 + less - if less >= 128 { 256 } else { 0 }) / 256 % 256) as u8;
+    if list == EVEN {
+        let part = (buf.len() % 4) as u32;
+        let w = if part == 0 { 7 } else { y.c4 % (1u32 << (8 * part)) + part * 268435456 + 7 };
+        Looks {
+            f: vec![odd, m.twice % 65536 + 0xb00000, odd, both, 0, 0, 0, odd, 0, w, odd, odd], rel: vec![0, 0, 0, on, 0, 0, 0, 0], told: 0, field: 0,
+            by1: part, by2: m.form / 16 % 256,
+        }
+    } else if list == TABLES {
+        let s = m.step as usize;
+        let a = behind(buf, s);
+        let a2 = behind(buf, s.saturating_mul(2));
+        let place = m.step.wrapping_mul(4096).wrapping_add(m.into).wrapping_add(0x600000);
+        Looks {
+            f: vec![
+                0, place, 0, odd, down, place, m.zeros, 0, e as u32 + t * 256 + 0x900000, 0, a as u32 + a2 as u32 * 256 + 0x700000, 0,
+            ],
+            rel: vec![a, 0, 0, 0, on, a, 0, 0], told: 0, field: 0, by1: m.twice % 256, by2: m.into % 256,
+        }
+    } else if list == CODE {
+        let s = (m.state % 256) as u32;
+        Looks {
+            f: vec![onward, 0, 0, m.form, 0, s + 0x100, m.word.wrapping_add(3), both, 0, s + 0x100, 0, m.form % 65536 + 0xdd0000],
+            rel: vec![on, 0, 0, 0, 0, 0, 0, on], told: 0, field: 0, by1: s, by2: l2 as u32,
+        }
+    } else {
+        Looks {
+            f: vec![
+                m.twice % 256 + t * 256 + 0x3450000, m.word.wrapping_add(3), down, 0, (m.form % 16777216).wrapping_add(0xaa000000), m.twice,
+                m.zeros.wrapping_add(0xcc), 0, m.twice % 256, m.form % 65536, 0, 0,
+            ],
+            rel: vec![on, 0, on, 0, on, 0, 0, 0], told: 0, field: 0, by1: m.form % 256, by2: m.zeros % 256,
+        }
+    }
+}

@@ -1205,6 +1205,8 @@ that:
 | Tried | Size |
 |---|---:|
 | Counters rounded by a changing threshold, as pictures are dithered, so that 12 bits can move by less than a step | -0.02% to -0.03% |
+| Asking "is it this byte?" from 50% on instead of 70%, which saves the spelling: 12 programs and 8 source files | +0.8% and +1.9% for 4% to 5% fewer cycles; from 80% on -0.3% and -0.6% for 3% more |
+| One more input for that question, five ways: which contexts agree and which had the byte before, the last one or two bytes with it, or both | -0.16% to +0.22%, and up to 4% more cycles |
 | The same with a slower last rate, 1/40 or 1/60 instead of 1/28 | +0.0% to +0.25% |
 | Eight times as much room in the tables, which wouldn't fit the cache | -0.4% to -1.0% |
 | New counters that start from the counters of a shorter context | 0.0% to +1.3% |
@@ -1727,6 +1729,19 @@ The first loses valid data. The other five need a file that was made on purpose,
   reported nothing. With the repair all 1,000 come back. This never was in a published version. Our own tests had missed it, as few of them are over 2 MB. Comparing the C code with the port on made-up data found it. Now a test ([`parts.c`](tests/parts.c)) compares all that both sides have learned, table by
   table, which shows such a fault on nearly every piece instead of 3 in 1,000.
 
+**Moving numbers in text, word codes, differences and linked records** showed six more on the same day, all in the published version (157d03b):
+
+- **A table as wide as its widest line.** The numbers in a text make a table, with a column for the first number of each line, one for the second and so on. One line with 64 numbers made it 64 wide for all lines, however short, at 4 bytes for each place. A text of 2 MB with many
+  short lines and one such line took 237 MiB to restore instead of the 44 that the program counts on, and 628 to pack. By the code, a block could have taken 16 GiB, so **the 2 GB didn't hold, and for files that our own packer makes.** Now a table has at most one number for every 2 bytes of text, and those further right
+  stay in the text. That file now takes 32 MiB, and gets 32% smaller. A full table never comes near the limit: in 1,451 real files the way was taken 3 times, with 0.19 numbers a byte at most.
+- **Data that is longer inside than outside.** Word codes and numbers of a hidden unit could be twice as long as the data that they stand for, and text with differences three times. Nothing counted what sorting them then takes. Now the limit is the length of the data, and for differences 1/16 more. No size changed: in 1,175 real files the longest had 0.97 and 1.016 of it.
+- **A difference from nothing.** A number may be stored as its difference from the last one at such a place. A made-up file named one where no number had been, and got what the memory held.
+- **A text that ends too soon.** If the text without its numbers was too short, the rest of what was given back had never been written.
+- **Writes at odd addresses.** The library that sorts writes two bytes at a time. Where a piece of a block begins at an odd address, C doesn't allow that. The processors that we use do, so no data was lost.
+- **Weights that grow for ever,** as in the coder of ranks, also in the one for records.
+
+The first needs no made-up file, only an unusual one. Sizes are the same as before on all 1,412 sample files.
+
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 
 - The grid coder weighs its twelve predictions by 2^40 / (error^2 + 1), in whole numbers. Next to a few wild numbers in 32-bit data all errors can be over 2^20, so all weights are 0, and
@@ -1737,6 +1752,16 @@ The first loses valid data. The other five need a file that was made on purpose,
 The port restores all 220 made-up pictures, waves and polynomials that Python packed, and
 978 pieces of the 34 datasets, one for each predictor and each back end that takes it, and the 34 datasets whole. The other way round, Python restores everything that the port packs: 2,526 pieces of the datasets in every way that the port has, 72,704 packed files
 of 1,200 made-up inputs, the 34 datasets whole (9,305,289 bytes against Python's 9,306,657), and the 101 new files.
+
+### Ten wrong findings, and five faults beside them
+
+Another program reviewed this code on 2026-12-26 and named ten faults. Each was checked against the code and by a test, and none is one. Two of its repairs would have done harm: one breaks every split archive. But looking closely at those places showed five real faults, all in the published version (157d03b):
+
+- **An older file came back.** After packing a file as `P` and later a newer one into parts of `P`, restoring by that name gave the older one, without a word. Now packing into parts is refused while there is a `P`, and restoring says so if both are there.
+- **Parts could take the place of other files.** The check for older parts came before packing, so a part that appeared meanwhile was overwritten. In a folder that can be written but not listed, older parts weren't seen at all, and what stayed of them made the new archive useless. Now a part never replaces a file.
+- **A file that only looks like a part.** `log.2024` beside `log.001` to `log.003` made restoring say that `log.004` is missing. All parts but the last are equally long, so after a shorter one there are no more. Where that doesn't settle it, the message names both files.
+- **A failed write could hang the program.** One place that noted the failure didn't wake the blocks that wait for memory. It never happened in 770 runs, and in 5 of 5 with a delay put in at the right place. No data was lost.
+- **One bit that switched off the checksum** of the Python format: the one that says that there is a checksum. A stored file with that bit damaged came back with 4 bytes too many. Now a file without it is refused.
 
 ### A crash that came once in 180 runs
 

@@ -1,0 +1,134 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sorted data in its own order again. Behind each end of the data stands the byte that comes before that end. If the ends are sorted, equal
+//! bytes stand in the order of what follows them, so each leads to the row of the end that is longer by itself, and the rows make one circle.
+//! And data that was read by columns or by fields.
+
+ghost { from native.List use get_elem?, get_or };
+
+/// How many bytes there are of each value.
+fn counts(t: &[u8]) -> Vec<u32>
+    requires { length t.now < 4294967295 }
+    ensures long { length result ≡ 256 }
+    ensures value { (c : ℕ) → c < 256 → get_or result c 0 ≡ specs.same c t.now }
+{
+    let mut c: Vec<u32> = vec![0; 256];
+    for &b in t {
+        let k = b as usize;
+        c[k] = c[k].wrapping_add(1);
+    }
+    c
+}
+
+/// For each value, the first row of the ends that begin with it. Row 0 is the empty end.
+fn starts(t: &[u8]) -> Vec<u32>
+    requires { length t.now < 4294967295 }
+    ensures long { length result ≡ 256 }
+    ensures value { (c : ℕ) → c < 256 → get_or result c 0 ≡ 1 + specs.smaller c t.now }
+{
+    let mut c = counts(t);
+    let mut sum: u32 = 1;
+    for k in 0..256 {
+        let n = c[k];
+        c[k] = sum;
+        sum = sum.wrapping_add(n);
+    }
+    c
+}
+
+/// For each byte of t, the row of the end that it begins.
+fn links(t: &[u8]) -> Vec<u32>
+    requires { length t.now < 4294967295 }
+    ensures long { length result ≡ length t.now }
+    ensures value { (i c : ℕ) → get_elem? t.now i ≡ Some c → get_or result i 0 ≡ specs.link t.now i c }
+{
+    let mut next = starts(t);
+    let mut out: Vec<u32> = Vec::with_capacity(t.len());
+    for &b in t {
+        let k = b as usize;
+        let r = next[k];
+        out.push(r);
+        next[k] = r.wrapping_add(1);
+    }
+    out
+}
+
+/// The data whose ends, sorted, have the bytes t before them, where the end in row `row` is the whole data, with no byte before it. Nothing if
+/// the rows make no circle.
+pub fn unsort(t: &[u8], row: usize) -> Option<Vec<u8>>
+    requires { length t.now < 4294967295 }
+    ensures { result ≡ specs.unsort t.now row }
+{
+    let n = t.len();
+    let to = links(t);
+    let mut out: Vec<u8> = vec![0; n];
+    let mut left = n;
+    let mut r: usize = 0;
+    'walk: while left > 0 {
+        if r == row {
+            return None;
+        }
+        let i = if r < row { r } else { r - 1 };
+        if i >= n {
+            return None;
+        }
+        left -= 1;
+        out[left] = t[i];
+        r = to[i] as usize;
+    }
+    if r == row { Some(out) } else { None }
+}
+
+/// Records of `width` bytes that stand column by column, and the bytes after the last whole one.
+pub fn columns(t: &[u8], width: usize) -> Vec<u8>
+    requires some { 0 < width }
+    requires short { length t.now < 4294967296 }
+    ensures { result ≡ specs.columns t.now width }
+{
+    let n = t.len();
+    let rows = n / width;
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    for r in 0..rows {
+        let mut at = r;
+        let mut c = width;
+        'cells: while c > 0 {
+            out.push(if at < n { t[at] } else { 0 });
+            at += rows;
+            c -= 1;
+        }
+    }
+    let mut i = rows * width;
+    'rest: while i < n {
+        out.push(t[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Records of fields that stand field by field: all first ones, all second ones and so on, each with the byte that ends it. `ends` ends a record,
+/// `parts` a field; `at` says where each column starts. Nothing if a column goes on beyond the end.
+pub fn fields(t: &[u8], ends: u32, parts: u32, at: Vec<usize>) -> Option<Vec<u8>>
+    requires { length at ≡ 64 }
+    ensures { result ≡ specs.fields t.now ends parts at }
+{
+    let n = t.len();
+    let mut at = at;
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut k: usize = 0;
+    for i in 0..n {
+        let j = at[k];
+        if j >= n {
+            return None;
+        }
+        let b = t[j];
+        out.push(b);
+        at[k] = j + 1;
+        if b as u32 == ends {
+            k = 0;
+        } else if b as u32 == parts && k < 63 {
+            k += 1;
+        }
+    }
+    Some(out)
+}

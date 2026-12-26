@@ -1,0 +1,118 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 8: `r2a_apply` of `prototype/fast/rel2abs.h`. A field of 2 or 4 bytes that follows one of some bytes says how far away something is. It was
+//! stored as the place of that thing, which is the same each time, and here it becomes a distance again.
+
+use headers::within;
+use lists::at8;
+use reading::taken;
+
+ghost { from native.List use drop };
+
+/// Which fields those are.
+#[derive(Drop)]
+pub struct Way {
+    pub wide: usize, // bytes of a field
+    pub big: bool,   // the high byte comes first
+    pub scale: usize,
+    pub phase: usize,
+    pub bits: u32, // only what fits so many bits, with its sign, was changed
+    pub after: Vec<u8>, // the bytes that it follows, a bit for each
+}
+
+/// How the data was changed, and where the next path begins.
+pub fn way(r: &[u8], at: usize) -> Option<(Way, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.way (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound result }
+{
+    let (wide, i) = within(r, at, 2, 4)?;
+    let (big, i) = within(r, i, 0, 1)?;
+    let (scale, i) = within(r, i, 1, 1048576)?;
+    let (phase, i) = within(r, i, 0, 1048576)?;
+    let (bits, i) = within(r, i, 1, 8 * wide)?;
+    if wide == 3 {
+        return None;
+    }
+    let (after, i) = taken(r, i, 32)?;
+    Some((Way { wide: wide as usize, big: big == 1, scale: scale as usize, phase: phase as usize, bits: bits as u32, after }, i))
+}
+
+/// Does a field follow c, if it begins at p?
+fn follows(t: &Way, c: u8, p: usize) -> bool
+    ensures { result ≡ specs.follows t.now c p }
+{
+    (at8(&t.after, c as usize / 8) >> (c % 8)) % 2 == 1 && (t.scale < 2 || p % t.scale == t.phase)
+}
+
+/// The number in the field at p.
+fn value(t: &Way, d: &[u8], p: usize) -> u64
+    requires { p + t.now.wide ≤ length d.now }
+    ensures { result ≡ specs.read t.now (drop p d.now) t.now.wide }
+    ensures small { result < 4294967296 }
+{
+    let mut v: u64 = 0;
+    for k in 0..t.wide {
+        v = (v * 256 + at8(d, if t.big { p + k } else { p + (t.wide - 1 - k) }) as u64) % 4294967296;
+    }
+    v
+}
+
+/// The low bits of v, with their sign, as a number of so many bytes.
+fn signed(v: u64, bits: u32, wide: usize) -> u64
+    requires { 1 ≤ bits }
+    ensures { result ≡ specs.signed v bits wide }
+    ensures small { result < 4294967296 }
+{
+    let all: u64 = if wide == 2 { 65536 } else { 4294967296 };
+    if bits >= 32 {
+        return v % all;
+    }
+    let half: u64 = 1 << (bits.saturating_sub(1));
+    let low = v % (2 * half);
+    if low >= half { (low + all.saturating_sub(2 * half)) % all } else { low % all }
+}
+
+/// Adds the bytes of a number.
+fn put(t: &Way, v: u64, out: &mut Vec<u8>)
+    requires { t.now.wide ≤ 4 }
+    ensures { out.new ≡ out.old ++ specs.laid t.now v t.now.wide }
+{
+    for k in 0..t.wide {
+        let up = if t.big { t.wide - 1 - k } else { k };
+        out.push(((v >> (8 * up as u32)) % 256) as u8);
+    }
+}
+
+/// The field at p, stored the other way.
+fn changed(t: &Way, v: u64, p: usize, forth: bool) -> u64
+    requires { (v < 4294967296) × (1 ≤ t.now.bits) }
+    ensures { result ≡ specs.changed t.now v p forth }
+{
+    if signed(v, t.bits, t.wide) != v {
+        return v;
+    }
+    let place = (if t.scale > 0 { p / t.scale } else { 0 }) as u64 % 4294967296;
+    signed(if forth { v + place } else { v + 4294967296 - place }, t.bits, t.wide)
+}
+
+/// The data with places for distances, or the other way round.
+pub fn moved(t: &Way, d: &[u8], forth: bool) -> Vec<u8>
+    requires { specs.Fit t.now }
+    ensures { result ≡ specs.whole t.now forth d.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        let c = d[i];
+        out.push(c);
+        i += 1;
+        if d.len() - i >= t.wide && follows(t, c, i) {
+            put(t, changed(t, value(t, d, i), i, forth), &mut out);
+            i += t.wide;
+        }
+    }
+    out
+}

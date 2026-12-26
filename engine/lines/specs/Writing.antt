@@ -1,0 +1,246 @@
+-- The other way: `comes-back` says that text comes back from any table that has its numbers at their places, and `way-back` that what is written of how
+-- it was split says that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.figures.specs use all
+from Rattle.headers.specs.Writing use within-put
+from Rattle.lines.specs use All_fit, after, digits, ended, follow, forms, going, number, parted, restore, shown, step, table, value, way, when, with_count, with_forms, with_mark, with_size, within, word
+from Rattle.lines.specs.Lemmas use step-ends, step-number, step-plain, through
+from Rattle.lines.types use Form, Way
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌≢◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use drop, get_elem?, get_or, length, length-append, length-drop, length-reverse, length-take, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, reverse, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Lines are made of numbers, of the bytes between them, and of what ends them.
+pub data Piece : Type 0 where
+  end : Piece
+  between : ℕ → Piece
+  value_of : ℕ → Piece
+
+pub no_form : Form
+no_form = record { before = 0; after = 0 }
+
+-- ---- numbers
+
+all-some : (k u : ℕ) → 1 ≤ length (all (suc k) u)
+unfolding all
+all-some k u = omega
+
+digits-some : (u least : ℕ) → 1 ≤ length (digits u least)
+unfolding digits
+digits-some u least = omega (all-some 19 u, length-append (all 20 u) _)
+
+parted-some : (sign b : List ℕ) (after : ℕ) → 1 ≤ length b → 1 ≤ length (parted sign b after)
+unfolding parted
+parted-some sign b after some = go (eqb after 0) refl
+  where
+    go : (z : Bool) → eqb after 0 ≡ z → 1 ≤ length (sign ++ (reverse (drop after b) ++ cond z [] (46 ∷ reverse (take after b))))
+    go true e =
+        omega (length-append sign (reverse (drop after b) ++ []), length-append (reverse (drop after b)) [], length-reverse (drop after b), length-drop after b, some, (eqb-eq-true_iff after 0).0 e)
+    go false e =
+        let point : List ℕ = 46 ∷ reverse (take after b) in
+        let long : 1 ≤ length point = omega in
+        omega (length-append sign (reverse (drop after b) ++ point), length-append (reverse (drop after b)) point, long)
+
+-- No number is written as nothing.
+pub shown-some : (v : ℕ) (f : Form) → 1 ≤ length (shown v f)
+unfolding shown
+shown-some v f = go (leb 2147483648 v)
+  where
+    least : ℕ
+    least = f.before + f.after
+    go : (b : Bool) → 1 ≤ length (cond b (parted [ 45 ] (digits (4294967296 - v) least) f.after) (parted [] (digits v least) f.after))
+    go true = parted-some [ 45 ] (digits (4294967296 - v) least) f.after (digits-some (4294967296 - v) least)
+    go false = parted-some [] (digits v least) f.after (digits-some v least)
+
+-- ---- the text
+
+mod _ (t : Way) where
+  -- What is stored for the text.
+  abbrev pub marked : List Piece → List ℕ
+  marked [] = []
+  marked (end ∷ ps) = t.ends ∷ marked ps
+  marked (between c ∷ ps) = c ∷ marked ps
+  marked (value_of v ∷ ps) = t.mark ∷ marked ps
+
+  -- The text from column k on.
+  abbrev pub said : ℕ → List Piece → List ℕ
+  said k [] = []
+  said k (end ∷ ps) = [ t.ends ] ++ said 0 ps
+  said k (between c ∷ ps) = [ c ] ++ said k ps
+  said k (value_of v ∷ ps) = shown v (get_or t.forms k no_form) ++ said (k + 1) ps
+
+  -- The table has the numbers at their places, from place `row` and column k on, and the bytes between them neither end a line nor stand for a number. It
+  -- doesn't matter what it has where a line has no number.
+  abbrev pub Held : List ℕ → ℕ → ℕ → List Piece → Type 0
+  Held table row k [] = ⊤
+  Held table row k (end ∷ ps) = Held table (row + 4 * length t.forms) 0 ps
+  Held table row k (between c ∷ ps) = (c ≢ t.ends) × (c ≢ t.mark) × Held table row k ps
+  Held table row k (value_of v ∷ ps) = (k < length t.forms) × (word table (row + 4 * k) false ≡ v) × Held table row (k + 1) ps
+
+  going-one : (table : List ℕ) (row k c : ℕ) (d : List ℕ) (s : List ℕ × ℕ × ℕ) (rest : List ℕ) → step t table row k c ≡ Some s → going t table s.1 s.2 (length rest) d ≡ Some rest →
+      going t table row k (length (s.0 ++ rest)) (c ∷ d) ≡ Some (s.0 ++ rest)
+  unfolding going
+  going-one table row k c d s rest is more =
+      let n = length (s.0 ++ rest) in
+      let long : n ≡ length s.0 + length rest = length-append s.0 rest in
+      through (step t table row k c) (λ s. when (leb (length s.0) n) (follow (going t table s.1 s.2 (n - length s.0) d) (λ rest. Some (s.0 ++ rest)))) s is
+        ∙ ap (λ b. when b (follow (going t table s.1 s.2 (n - length s.0) d) (λ rest. Some (s.0 ++ rest)))) ((leb-eq-true_iff (length s.0) n).1 (omega long))
+        ∙ ap (λ m. follow (going t table s.1 s.2 m d) (λ rest. Some (s.0 ++ rest))) (let left : n - length s.0 ≡ length rest = omega long in left)
+        ∙ ap (λ x. follow x (λ rest. Some (s.0 ++ rest))) more
+
+  form-at : (all : List Form) (k : ℕ) → k < length all → get_elem? all k ≡ Some (get_or all k no_form)
+  form-at [] k lt = absurd (omega lt)
+  form-at (f ∷ all) zero lt = refl
+  form-at (f ∷ all) (suc k) lt = form-at all k (omega lt)
+
+  going-said : (table : List ℕ) (ps : List Piece) (row k : ℕ) → t.mark ≢ t.ends → Held table row k ps → going t table row k (length (said k ps)) (marked ps) ≡ Some (said k ps)
+  unfolding going
+  going-said table [] row k apart held = refl
+  going-said table (end ∷ ps) row k apart held =
+      going-one table row k t.ends (marked ps) ([ t.ends ], row + 4 * length t.forms, 0) (said 0 ps) (step-ends t table row k t.ends refl) (going-said table ps (row + 4 * length t.forms) 0 apart held)
+  going-said table (between c ∷ ps) row k apart held =
+      going-one table row k c (marked ps) ([ c ], row, k) (said k ps) (step-plain t table row k c held.0 held.1) (going-said table ps row k apart held.2)
+  going-said table (value_of v ∷ ps) row k apart held =
+      let f = get_or t.forms k no_form in
+      going-one table row k t.mark (marked ps) (shown v f, row, k + 1) (said (k + 1) ps)
+        (step-number t table row k t.mark apart refl ∙ ap (number table row k) (form-at t.forms k held.0) ∙ ap (λ v. Some (shown v f, row, k + 1)) held.1) (going-said table ps row (k + 1) apart held.2)
+
+  pub comes-back : (table : List ℕ) (ps : List Piece) → t.mark ≢ t.ends → Held table 0 0 ps → restore t table (length (said 0 ps)) (marked ps) ≡ Some (said 0 ps)
+  unfolding restore
+  comes-back table ps apart held = going-said table ps 0 0 apart held
+
+  -- What is stored is no longer than the text.
+  pub marked-short : (k : ℕ) (ps : List Piece) → length (marked ps) ≤ length (said k ps)
+  marked-short k [] = omega
+  marked-short k (end ∷ ps) = omega (marked-short 0 ps)
+  marked-short k (between c ∷ ps) = omega (marked-short k ps)
+  marked-short k (value_of v ∷ ps) = omega (marked-short (k + 1) ps, shown-some v (get_or t.forms k no_form), length-append (shown v (get_or t.forms k no_form)) (said (k + 1) ps))
+
+-- ---- how
+
+pub put_forms : List Form → List ℕ
+put_forms [] = []
+put_forms (f ∷ all) = put f.before ++ (put (f.after + 1) ++ put_forms all)
+
+forms-back : (all : List Form) (k : ℕ) (had : List Form) (rest : List ℕ) → length all ≡ k → All_fit all → forms k had (put_forms all ++ rest) ≡ Some (had ++ all, rest)
+unfolding forms put_forms
+forms-back [] zero had rest e fit = ap (λ a. Some (a, rest)) (sym (append-nil had))
+forms-back [] (suc k) had rest e fit = absurd (omega e)
+forms-back (f ∷ all) zero had rest e fit = absurd (omega e)
+forms-back (f ∷ all) (suc k) had rest e fit =
+    let l2 = put_forms all ++ rest in
+    let l1 = put (f.after + 1) ++ l2 in
+    ap (forms (suc k) had) (append_assoc (put f.before) (put (f.after + 1) ++ put_forms all) rest ∙ ap (λ l. put f.before ++ l) (append_assoc (put (f.after + 1)) (put_forms all) rest))
+      ∙ through (within 0 9 (put f.before ++ l1)) (λ before. follow (within 0 10 before.1) (λ after. forms k (had ++ [ record { before = before.0; after = after.0 - 1 } ]) after.1)) (f.before, l1)
+          (within-put 0 9 f.before l1 omega fit.0 (omega fit.0))
+      ∙ through (within 0 10 l1) (λ after. forms k (had ++ [ record { before = f.before; after = after.0 - 1 } ]) after.1) (f.after + 1, l2) (within-put 0 10 (f.after + 1) l2 omega (omega fit.1) (omega fit.1))
+      ∙ ap (λ a. forms k (had ++ [ record { before = f.before; after = a } ]) l2) (let one : f.after + 1 - 1 ≡ f.after = omega in one)
+      ∙ forms-back all k (had ++ [ f ]) rest (omega e) fit.2 ∙ ap (λ a. Some (a, rest)) (append_assoc had [ f ] all)
+
+-- What is said of a text in which some byte stands for the numbers, and of one that has no byte left for that. What comes behind may be put there later.
+pub put_way : Way → List ℕ → List ℕ
+put_way t rest = put t.ends ++ (put (t.mark + 1) ++ (put (length t.forms) ++ (put_forms t.forms ++ (put t.size ++ rest))))
+
+pub put_none : ℕ → List ℕ → List ℕ
+put_none ends rest = put ends ++ (put 0 ++ rest)
+
+pub put_way-append : (t : Way) (a b : List ℕ) → put_way t a ++ b ≡ put_way t (a ++ b)
+unfolding put_way
+put_way-append t a b =
+    append_assoc (put t.ends) (put (t.mark + 1) ++ (put (length t.forms) ++ (put_forms t.forms ++ (put t.size ++ a)))) b
+      ∙ ap (λ l. put t.ends ++ l)
+          ( append_assoc (put (t.mark + 1)) (put (length t.forms) ++ (put_forms t.forms ++ (put t.size ++ a))) b
+              ∙ ap (λ l. put (t.mark + 1) ++ l)
+                  ( append_assoc (put (length t.forms)) (put_forms t.forms ++ (put t.size ++ a)) b
+                      ∙ ap (λ l. put (length t.forms) ++ l) (append_assoc (put_forms t.forms) (put t.size ++ a) b ∙ ap (λ l. put_forms t.forms ++ l) (append_assoc (put t.size) a b)) ) )
+
+pub put_none-append : (ends : ℕ) (a b : List ℕ) → put_none ends a ++ b ≡ put_none ends (a ++ b)
+unfolding put_none
+put_none-append ends a b = append_assoc (put ends) (put 0 ++ a) b ∙ ap (λ l. put ends ++ l) (append_assoc (put 0) a b)
+
+abbrev pub Fits : ℕ → Way → Type 0
+Fits n t = (t.ends < 4294967296) × (t.mark < 256) × (length t.forms ≤ 64) × All_fit t.forms × (t.size ≤ n) × (n ≤ 1073741824)
+
+ended_as : (n ends : ℕ) (l : List ℕ) → ends < 4294967296 → way n (put ends ++ l) ≡ follow (within 0 256 l) (with_mark n ends)
+unfolding way
+ended_as n ends l small =
+    ap (λ l'. follow (within 0 256 l') (with_mark n (value (put ends ++ l) % 4294967296))) (after-put ends l (omega small))
+      ∙ ap (λ e. follow (within 0 256 l) (with_mark n e)) (let e : value (put ends ++ l) % 4294967296 ≡ ends = omega (value-put ends l (omega small), small) in e)
+
+pub way-back : (n : ℕ) (t : Way) (rest : List ℕ) → Fits n t → way n (put_way t rest) ≡ Some (t, rest)
+unfolding put_way
+way-back n t rest fits =
+    let count = length t.forms in
+    let l4 = put t.size ++ rest in
+    let l3 = put_forms t.forms ++ l4 in
+    let l2 = put count ++ l3 in
+    let l1 = put (t.mark + 1) ++ l2 in
+    let one : t.mark + 1 - 1 ≡ t.mark = omega in
+    ended_as n t.ends l1 fits.0
+      ∙ through (within 0 256 l1) (with_mark n t.ends) (t.mark + 1, l2) (within-put 0 256 (t.mark + 1) l2 omega (omega fits.1) (omega fits.1))
+      ∙ ap (λ b. cond b (with_size t.ends 256 [] (n, l2)) (follow (within 0 64 l2) (with_count n t.ends (t.mark + 1 - 1)))) ((eqb-eq-false_iff (t.mark + 1) 0).1 (λ z. absurd (omega z)))
+      ∙ ap (λ m. follow (within 0 64 l2) (with_count n t.ends m)) one
+      ∙ through (within 0 64 l2) (with_count n t.ends t.mark) (count, l3) (within-put 0 64 count l3 omega fits.2 (omega fits.2))
+      ∙ through (forms count [] l3) (with_forms n t.ends t.mark) (t.forms, l4) (forms-back t.forms count [] l4 refl fits.3)
+      ∙ through (within 0 n l4) (with_size t.ends t.mark t.forms) (t.size, rest) (within-put 0 n t.size rest omega fits.4 (omega (fits.4, fits.5)))
+
+pub none-back : (n ends : ℕ) (rest : List ℕ) → ends < 4294967296 → way n (put_none ends rest) ≡ Some (record { ends = ends; mark = 256; forms = []; size = n }, rest)
+unfolding put_none
+none-back n ends rest small =
+    ended_as n ends (put 0 ++ rest) small ∙ through (within 0 256 (put 0 ++ rest)) (with_mark n ends) (0, rest) (within-put 0 256 0 rest omega omega omega)
+
+-- ---- text in which no byte is left to stand for a number
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (c ∷ d) = (c < 256) × Bytes d
+
+abbrev pub unmarked : ℕ → ℕ → Way
+unmarked ends n = record { ends = ends; mark = 256; forms = []; size = n }
+
+plainly : ℕ → List ℕ → List Piece
+plainly ends [] = []
+plainly ends (c ∷ d) = cond (eqb c ends) end (between c) ∷ plainly ends d
+
+plainly-is : (ends n k : ℕ) (d : List ℕ) → (marked (unmarked ends n) (plainly ends d) ≡ d) × (said (unmarked ends n) k (plainly ends d) ≡ d)
+unfolding plainly
+plainly-is ends n k [] = (refl, refl)
+plainly-is ends n k (c ∷ d) = go (λ k. plainly-is ends n k d) (eqb c ends) refl
+  where
+    More : Type 0
+    More = (k : ℕ) → (marked (unmarked ends n) (plainly ends d) ≡ d) × (said (unmarked ends n) k (plainly ends d) ≡ d)
+    go : More → (b : Bool) → eqb c ends ≡ b → (marked (unmarked ends n) (cond b end (between c) ∷ plainly ends d) ≡ c ∷ d) × (said (unmarked ends n) k (cond b end (between c) ∷ plainly ends d) ≡ c ∷ d)
+    go more true e =
+        let same : ends ≡ c = sym ((eqb-eq-true_iff c ends).0 e) in
+        (ap (λ c. c ∷ marked (unmarked ends n) (plainly ends d)) same ∙ ap (λ d. c ∷ d) (more 0).0, ap (λ c. c ∷ said (unmarked ends n) 0 (plainly ends d)) same ∙ ap (λ d. c ∷ d) (more 0).1)
+    go more false e = (ap (λ d. c ∷ d) (more k).0, ap (λ d. c ∷ d) (more k).1)
+
+plainly-held : (ends n row k : ℕ) (table d : List ℕ) → Bytes d → Held (unmarked ends n) table row k (plainly ends d)
+unfolding plainly
+plainly-held ends n row k table [] small = tt
+plainly-held ends n row k table (c ∷ d) small = go (λ row k. plainly-held ends n row k table d small.1) (eqb c ends) refl
+  where
+    go : ((row k : ℕ) → Held (unmarked ends n) table row k (plainly ends d)) → (b : Bool) → eqb c ends ≡ b → Held (unmarked ends n) table row k (cond b end (between c) ∷ plainly ends d)
+    go more true e = more (row + 4 * 0) 0
+    go more false e = ((eqb-eq-false_iff c ends).0 e, λ z. absurd (omega (z, small.0)), more row k)
+
+pub unmarked-back : (ends n : ℕ) (table d : List ℕ) → ends < 256 → Bytes d → restore (unmarked ends n) table (length d) d ≡ Some d
+unmarked-back ends n table d few small =
+    let t = unmarked ends n in
+    let ps = plainly ends d in
+    let is = plainly-is ends n 0 d in
+    ap (λ s. restore t table (length s) d) (sym is.1) ∙ ap (restore t table (length (said t 0 ps))) (sym is.0) ∙ comes-back t table ps (λ z. absurd (omega (z, few))) (plainly-held ends n 0 0 table d small) ∙ ap Some is.1
+
+-- It has no table, whatever it is.
+pub unmarked-none : (ends n : ℕ) (d : List ℕ) (most : ℕ) → table (unmarked ends n) d most ≡ Some 0
+unfolding table
+unmarked-none ends n d most = go ((1 + ended ends d) * 0) omega
+  where
+    go : (all : ℕ) → all ≡ 0 → when (leb all (most / 2 + 128) && leb all 268435456) (Some (4 * all)) ≡ Some 0
+    go zero e = grind_qf
+    go (suc all) e = absurd (omega e)

@@ -1,0 +1,126 @@
+-- What each of 8 contexts remembers of the bytes that followed it: `LnKnown`, `ln_known`, `ln_likeliest` and `ln_remember` of prototype/fast/lastcm.h.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.contexts.types use AWAY, Known, Memory, NEAR
+from Rattle.lists.specs use get, listed, odds
+from Rattle.matches.specs use mix
+from Rattle.past.types use Looks
+from RattleGenerated.Prelude use bit_and, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+-- ---- where the contexts lead
+
+unfoldable pub hashed : ℕ → ℕ → ℕ → ℕ → ℕ
+hashed c4 c8 more k =
+    mix
+      (((bit_and c4 (get NEAR k) * 2654435761 % 2 ^ 32 + bit_and c8 (get AWAY k) * 2246822507 % 2 ^ 32) % 2 ^ 32 + more * 3266489909 % 2 ^ 32) % 2 ^ 32)
+
+abbrev pub hash_of : ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ
+hash_of c4 c8 f list k = hashed c4 c8 (get f k) (list * 12 + k)
+
+unfoldable pub hashes : ℕ → ℕ → List ℕ → ℕ → List ℕ
+hashes c4 c8 f list = listed (hash_of c4 c8 f list) 12
+
+unfoldable pub leads : List ℕ → ℕ → ℕ → Bool → Bool → ℕ
+leads x k lb field told =
+    cond (eqb k 2 && field) (8 * 2 ^ lb + 1) (cond (eqb k 7 && told) (8 * 2 ^ lb) (get x k / 2 ^ (32 - lb) + k * 2 ^ lb))
+
+unfoldable pub read : ℕ → ℕ → ℕ → ℕ
+read e x by =
+    cond (eqb (e / 16777216) (x % 256)) (e / 65536 % 256 * 65536 + (e / 256 % 256 + by) % 256 * 256 + (e % 256 + by) % 256) (by * 257)
+
+unfoldable pub foretold : Memory → Looks → List ℕ → Memory
+foretold m l x =
+    let own = 8 * 2 ^ m.lb in
+    let a = cond (ltb 0 l.field) (set m.e (own + 1) (l.field % 16777216 + get x 2 % 256 * 16777216)) m.e in
+    record { e = cond (ltb 0 l.told) (set a own (l.told % 16777216 + get x 7 % 256 * 16777216)) a; lb = m.lb }
+
+abbrev pub entry_at : Memory → Looks → List ℕ → ℕ → ℕ
+entry_at m l x k = leads x k m.lb (ltb 0 l.field) (ltb 0 l.told)
+
+abbrev pub entry : Memory → Looks → List ℕ → ℕ → ℕ
+entry m l x k = read (get m.e (entry_at m l x k)) (get x k) (get l.rel k)
+
+unfoldable pub known : Memory → Looks → List ℕ → Memory × Known
+known m l x =
+    let n = foretold m l x in
+    let w : Known = record { at = listed (entry_at n l x) 8; e = listed (entry n l x) 8; no1 = 256; no2 = 256 } in (n, w)
+
+-- ---- what they remember
+
+unfoldable pub often : Known → ℕ → ℕ
+often l k = get l.e k / 65536 % 128
+
+unfoldable pub first : Known → ℕ → ℕ
+first l k = get l.e k % 256
+
+unfoldable pub second : Known → ℕ → ℕ
+second l k = get l.e k / 256 % 256
+
+unfoldable pub on : Known → ℕ → Bool
+on l k = ltb 0 (often l k) && (nor (eqb (first l k) l.no1) && nor (eqb (first l k) l.no2))
+
+unfoldable pub chances : Known → ℕ → ℕ
+chances l k = (k * 128 + often l k) * 3
+
+unfoldable pub some_on : ℕ → Known → Bool
+some_on zero l = false
+some_on (suc k) l = some_on k l || on l k
+
+abbrev pub chance : List ℕ → Known → ℕ → ℕ
+chance runs l k = cond (on l k) (get runs (chances l k)) 0
+
+-- Of the first n contexts the one that is surest: how sure, and which.
+unfoldable pub surest : ℕ → List ℕ → Known → ℕ × ℕ
+surest zero runs l = (0, 0)
+surest (suc k) runs l =
+    let b = surest k runs l in let p = chance runs l k in let new : ℕ × ℕ = (p, k) in cond (ltb b.0 p) new b
+
+unfoldable pub likeliest : List ℕ → Known → ℕ
+likeliest runs l = first l (surest 8 runs l).1
+
+unfoldable pub odds_of : ℕ → ℤ
+odds_of p = odds (p + 16) (65552 - p)
+
+-- ---- what is learned
+
+unfoldable pub moved : ℕ → Bool → ℕ → ℕ
+moved v up by = cond up (v + (65535 - v) / 2 ^ by) (v - v / 2 ^ by)
+
+-- How many bits are the same, after j that are.
+unfoldable pub alike : ℕ → ℕ → ℕ → ℕ → ℕ
+alike zero b byte j = j
+alike (suc left) b byte j = cond (eqb (b / 2 ^ (7 - j)) (byte / 2 ^ (7 - j))) (alike left b byte (j + 1)) j
+
+unfoldable pub judged : ℕ → ℕ → ℕ → ℕ
+judged p b byte =
+    let j = alike 8 b byte 0 in let q = p + (65535 - p) * j / 64 in cond (ltb j 8) (q - q / 64) q
+
+unfoldable pub learn : List ℕ → Known → ℕ → ℕ → Bool → List ℕ
+learn runs l k byte spelled =
+    let u = chances l k in
+    let a = cond (ltb 0 (often l k)) (set runs u (moved (get runs u) (eqb (first l k) byte) 6)) runs in
+    let b = cond (spelled && on l k) (set a (u + 1) (judged (get a (u + 1)) (first l k) byte)) a in
+    cond (spelled && eqb (often l k % 2) 1) (set b (u + 2) (judged (get b (u + 2)) (second l k) byte)) b
+
+unfoldable pub learned : ℕ → List ℕ → Known → ℕ → Bool → List ℕ
+learned zero runs l byte spelled = runs
+learned (suc k) runs l byte spelled = learn (learned k runs l byte spelled) l k byte spelled
+
+unfoldable pub after : Known → ℕ → ℕ → ℕ → ℕ → ℕ
+after l k x by byte =
+    let r = often l k in
+    let same = ltb 0 r && eqb (first l k) byte in
+    let n = cond same (cond (ltb r 30) (r + 2) r) (cond (ltb 0 r) 3 2) in
+    x % 256 * 16777216 + n * 65536 + (cond same (second l k) (first l k) + 256 - by) % 256 * 256 + (byte + 256 - by) % 256
+
+unfoldable pub remember : ℕ → Memory → Known → List ℕ → List ℕ → ℕ → Memory
+remember zero m l x rel byte = m
+remember (suc k) m l x rel byte =
+    let n = remember k m l x rel byte in record { e = set n.e (get l.at k) (after l k (get x k) (get rel k) byte); lb = n.lb }

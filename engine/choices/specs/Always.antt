@@ -1,29 +1,53 @@
 -- What holds for all that a tree may give, whatever the stream.
 
-from Rattle.choices.specs use Place, Read, Tree, ask, bind, bit, counted, decoded, done, ended, over, start, walk
+from Rattle.choices.specs use Place, Read, Tree, ask, bind, bit, counted, decoded, done, ended, over, start, walk, whole
+from Rattle.coder64.specs use Got, got_bits-small, got_byte, got_byte-close, got_byte-wide, part, whose, window
 from RattleGenerated.Prelude use None, Option, Some, ⊤
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use min, ℕ, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from std.Logic use ◌≢◌
 from std.List use List
 from std.Bool use Bool, cond, false, true
-from std.Path use refl, subst, ◌≡◌
+from std.Path use ap, refl, subst, ◌≡◌
 
 abbrev pub Always : {A : Type 0} → (A → Type 0) → Tree A → Type 0
 Always P (done a) = P a
 Always P (ask p f) = (b : Bool) → Always P (f b)
+Always P (whole f) = (c : ℕ) → c < 256 → Always P (f c)
+
+-- Whatever stream it is taken from, a byte is one.
+pub byte-below : (x1 x2 : ℕ) (s : List ℕ) → (got_byte x1 x2 s).v < 256
+byte-below x1 x2 s = go (eqb (part x1 x2) 0) refl
+  where
+    go : (b : Bool) → eqb (part x1 x2) 0 ≡ b → (got_byte x1 x2 s).v < 256
+    go true e =
+        let close : part x1 x2 ≡ 0 = (eqb-eq-true_iff (part x1 x2) 0).0 e in
+        omega (ap (λ (g : Got). g.v) (got_byte-close x1 x2 s close), got_bits-small 8 0 x1 x2 s)
+    go false e =
+        let wide : part x1 x2 ≢ 0 = (eqb-eq-false_iff (part x1 x2) 0).0 e in
+        let small : whose x1 x2 (window s) ≤ 255 = whose-small (ltb (window s) x1) ((window s - x1) / part x1 x2) in
+        omega (ap (λ (g : Got). g.v) (got_byte-wide x1 x2 s wide), small)
+      where
+        whose-small : (b : Bool) (n : ℕ) → cond b 255 (min 255 n) ≤ 255
+        whose-small true n = omega
+        whose-small false n = omega
 
 pub always-walk : {A : Type 0} (P : A → Type 0) (t : Tree A) (s : Place) → Always P t → P (walk t s).value
 unfolding walk
 always-walk P (done a) s h = h
 always-walk P (ask p f) s h = always-walk P (f _) _ (h _)
+always-walk P (whole f) s h = always-walk P (f _) _ (h _ (byte-below s.lo s.hi s.rest))
 
 -- What the first tree gives always has Q, and with that the second one gives what has P.
 pub always-bind : {A B : Type 0} (Q : A → Type 0) (P : B → Type 0) (t : Tree A) (f : A → Tree B) → Always Q t → ((a : A) → Q a → Always P (f a)) → Always P (bind t f)
 always-bind Q P (done a) f h then = then a h
 always-bind Q P (ask p g) f h then = λ b. always-bind Q P (g b) f (h b) then
+always-bind Q P (whole g) f h then = λ c small. always-bind Q P (g c) f (h c small) then
 
 pub always-any : {A : Type 0} (t : Tree A) → Always (λ _. ⊤) t
 always-any (done a) = tt
 always-any (ask p f) = λ b. always-any (f b)
+always-any (whole f) = λ c small. always-any (f c)
 
 -- Whatever the first tree gives.
 pub always-after : {A B : Type 0} (P : B → Type 0) (t : Tree A) (f : A → Tree B) → ((a : A) → Always P (f a)) → Always P (bind t f)

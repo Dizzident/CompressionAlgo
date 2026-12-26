@@ -1,0 +1,266 @@
+-- Sorted data as runs of one byte: `dc_run` of prototype/fast/dc.h, as the tree of its decisions.
+
+pub mod Kinds
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, ask, bind, bit, done
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed, float_as_unsigned
+from Rattle.distance.types use Heard, Past, Plan, Side, Spot, curves-RANKS, curves-RANK_WEIGHTS, curves-RATE, curves-RUNS, curves-RUN_WEIGHTS, curves-SQUASH
+from Rattle.numbers.specs use size as bits_in
+from Rattle.pixels.specs use as_signed, bits_of, float, whole, ◌⊕◌, ◌⊖◌, ◌⊗◌
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Arithmetic use mul_add
+from RattleIeee.Float use Float, binary32
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub num : Bool → ℕ
+num b = cond b 1 0
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get l i = get_or l i 0
+
+abbrev pub geti : List ℤ → ℕ → ℤ
+geti l i = get_or l i (pos 0)
+
+abbrev pub at : List Float → ℕ → Float
+at l i = get_or l i (float 0)
+
+abbrev pub below : Float → ℕ
+below x = float_as_unsigned 32 x
+
+abbrev pub size : ℕ → ℕ
+size = bits_in
+
+-- ---- one bit
+
+unfoldable pub said : ℕ → Float
+said c =
+    let one = whole (pos (c / 1024)) ⊕ float 1153138688 in
+    let zero' = float 1249908592 ⊖ one in whole (as_signed ((bits_of one + 4294967296 - bits_of zero') % 4294967296)) ⊗ float 872415232
+
+unfoldable pub chance : Float → ℕ
+chance sum =
+    let d = float_as_signed 32 (sum ⊗ float 1127313944) in
+    let p = geti curves-SQUASH (cond (ltb_ℤ d (pos 0 -ℤ pos 2047)) 1 (cond (ltb_ℤ (pos 2047) d) 4095 (positive_part (d +ℤ pos 2048)))) in
+    cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p))
+
+unfoldable pub eased : ℕ → Bool → ℕ → ℕ
+eased c bit most =
+    let q = c / 1024 in
+    let n = c % 1024 in
+    let rate = float (get curves-RATE (cond (ltb n 31) n 31)) in
+    let far = 4194303 - q in
+    let step = below (whole (pos far) ⊗ rate) in
+    cond bit (q + cond (ltb step far) step far) (q - below (whole (pos q) ⊗ rate)) * 1024 + cond (ltb (n + 1) most) (n + 1) most
+
+abbrev pub Low : Spot → Type 0
+Low s = (s.own < 2 ^ 20) × (s.set < 16)
+
+unfoldable pub placed : ℕ → ℕ → ℕ → ℕ
+placed len key node = cond (ltb 0 len) ((key + node) % 4294967296 % len) 0
+
+unfoldable pub hear : Side → Spot → ℕ → ℕ → Heard
+hear m s node w =
+    let ca = get m.own (s.own + node) in
+    let cb = get m.hashed (placed (length m.hashed) s.state node) in
+    let cc = get m.hashed (placed (length m.hashed) s.pair node) in
+    let cd = get m.all node in
+    let l = m.weights in
+    record {
+      ca = ca; cb = cb; cc = cc; cd = cd; xa = said ca; xb = said cb; xc = said cc; xd = said cd;
+      p = chance (((said ca ⊗ at l w ⊕ said cc ⊗ at l (w + 2)) ⊕ (said cb ⊗ at l (w + 1) ⊕ said cd ⊗ at l (w + 3))) ⊕ at l (w + 4))
+    }
+
+unfoldable pub leaned : List Float → ℕ → Float → Float → List Float
+leaned l i x e = set l i (mul_add binary32 x e (at l i))
+
+unfoldable pub weighed : List Float → ℕ → Heard → Float → List Float
+weighed l w h e = leaned (leaned (leaned (leaned (leaned l w h.xa e) (w + 1) h.xb e) (w + 2) h.xc e) (w + 3) h.xd e) (w + 4) (float 1074083110) e
+
+unfoldable pub rehashed : List ℕ → Spot → ℕ → Heard → Bool → List ℕ
+rehashed l s node h bit = set (set l (placed (length l) s.state node) (eased h.cb bit 31)) (placed (length l) s.pair node) (eased h.cc bit 30)
+
+unfoldable pub learn : Side → Spot → ℕ → ℕ → Heard → Bool → Side
+learn m s node w h bit =
+    record {
+      own = set m.own (s.own + node) (eased h.ca bit 22); all = set m.all node (eased h.cd bit 10); hashed = rehashed m.hashed s node h bit;
+      weights = weighed m.weights w h (whole (cond bit (pos 4096 -ℤ pos h.p) (pos 0 -ℤ pos h.p)) ⊗ float 892432920)
+    }
+
+unfoldable pub node : Spot → ℕ → ℕ → Side → Tree (Bool × Side)
+node s i class m = let w = (class * 16 + s.set) * 5 in let h = hear m s i w in ask h.p (λ b. done (b, learn m s i w h b))
+
+-- ---- numbers
+
+abbrev pub Small : Plan → Type 0
+Small p = (2 ≤ p.cap) × (p.cap < 1024) × (p.high < 1024) × (p.low < 1024) × (p.class < 1024)
+
+-- How many bits a number has: at least e, and at most n more.
+unfoldable pub sized : ℕ → Spot → ℕ → ℕ → Side → Tree (ℕ × Side)
+sized zero s cap e m = done (e, m)
+sized (suc n) s cap e m = let u = cond (ltb (e - 1) cap) (e - 1) cap in bind (node s u u m) (λ r. cond r.0 (sized n s cap (e + 1) r.1) (done (e, r.1)))
+
+-- n more bits of a number, of which i are known, and v with a 1 before them.
+unfoldable pub lower : ℕ → ℕ → Spot → Plan → ℕ → ℕ → Side → Tree (ℕ × Side)
+lower zero i s p part v m = done (v, m)
+lower (suc n) i s p part v m =
+    let place = cond (ltb i 3) (p.high + part * 8 + v % 8) (p.low + part + 2) in
+    bind (node s place (p.class + part * 3 + cond (ltb i 2) i 2) m) (λ r. lower n (suc i) s p part (v % 2147483648 * 2 + num r.0) r.1)
+
+unfoldable pub number : Spot → Plan → ℕ → Side → Tree (ℕ × Side)
+number s p most m =
+    bind (node s 0 0 m)
+      ( λ u. cond (u.0 || leb most 1) (done (1, u.1))
+               (bind (sized (size most - 2) s p.cap 2 u.1) (λ e. lower (e.0 - 1) 0 s p (cond (ltb e.0 p.cap) e.0 p.cap - 2) 1 e.1)) )
+
+unfoldable pub plain : ℕ → ℕ → Spot → ℕ → Side → Tree (ℕ × Side)
+plain zero i s v m = done (v, m)
+plain (suc n) i s v m = bind (node s (v % 256 + 96) (33 + i) m) (λ r. plain n (suc i) s (v % 256 * 2 + num r.0) r.1)
+
+-- ---- the order of the bytes
+
+unfoldable pub free : List ℕ → ℕ → ℕ → ℕ
+free used from' zero = 0
+free used from' (suc n) = free used from' n + cond (eqb (get used (from' + n)) 0) 1 0
+
+unfoldable pub second : ℕ → ℕ → Tree Bool
+second a b = cond (eqb a 0) (done true) (cond (eqb b 0) (done false) (let p = b * 4096 / (a + b) in bit (cond (ltb p 1) 1 (cond (ltb 4095 p) 4095 p))))
+
+unfoldable pub halves : ℕ → ℕ → ℕ → List ℕ → Tree ℕ
+halves zero lo half used = done lo
+halves (suc n) lo half used = bind (second (free used lo half) (free used (lo + half) half)) (λ b. halves n (lo + cond b half 0) (half / 2) used)
+
+unfoldable pub coins : ℕ → ℕ → Tree ℕ
+coins zero v = done v
+coins (suc n) v = ask 2048 (λ b. coins n (v % 128 * 2 + num b))
+
+unfoldable pub others : ℕ → List ℕ → List ℕ
+others zero used = []
+others (suc b) used = others b used ++ cond (eqb (get used b) 0) [ b ] []
+
+unfoldable pub firsts : ℕ → List ℕ → List ℕ → Tree (List ℕ)
+firsts zero used l = done (l ++ others 256 used)
+firsts (suc n) used l = bind (halves 8 0 128 used) (λ b. firsts n (set used b 1) (l ++ [ b ]))
+
+abbrev pub order : ℕ → Tree (List ℕ)
+order n = firsts n (replicate 256 0) []
+
+unfoldable pub shifted : ℕ → List ℕ → List ℕ
+shifted zero l = l
+shifted (suc i) l = set (shifted i l) i (get (shifted i l) (i + 1))
+
+unfoldable pub back : List ℕ → ℕ → List ℕ
+back l v = set (shifted v l) v (get l 0)
+
+-- ---- the runs
+
+unfoldable pub mixed : ℕ → ℕ → ℕ
+mixed a b =
+    let h = bit_xor ((a + 2654435761) % 4294967296 * 2246822507 % 4294967296) (b * 3266489909 % 4294967296) in
+    let k = bit_xor h (h / 32768) * 739982445 % 4294967296 in bit_xor k (k / 8192)
+
+unfoldable pub counts : ℕ → List ℕ → List ℕ
+counts n [] = []
+counts n (p ∷ born) = (p * 65536 + n) ∷ counts n born
+
+unfoldable pub times : ℕ → List ℕ → List ℕ
+times zero l = []
+times (suc n) l = times n l ++ l
+
+unfoldable pub five : ℕ → List ℕ → ℕ → List Float
+five zero l i = []
+five (suc k) l i = five k l i ++ [ float (get l (i * 5 + k)) ]
+
+unfoldable pub alike : ℕ → List ℕ → ℕ → List Float
+alike zero l i = []
+alike (suc j) l i = alike j l i ++ five 5 l i
+
+unfoldable pub sets : ℕ → List ℕ → List Float
+sets zero l = []
+sets (suc i) l = sets i l ++ alike 16 l i
+
+unfoldable pub side : List ℕ → List ℕ → ℕ → Side
+side born weights hashed =
+    record { own = times 256 (counts 1 born); all = counts 2 born; hashed = replicate hashed 2147483648; weights = sets (length weights / 5) weights }
+
+abbrev pub Sane : Past → Type 0
+Sane p = (p.live ≤ 256) × (p.four < 256) × (p.short < 16) × (p.ones < 8) × (p.mean < 2 ^ 32)
+
+abbrev pub rank_spot : Past → Spot
+rank_spot p =
+    let ch = get p.order 0 in
+    let last = get p.ranks ch in
+    record {
+      own = ch * 352; state = mixed (p.four + p.short * 256 + last * 4096) 1; pair = mixed (ch + get p.order 1 * 256) 2; set = cond (ltb last 15) last 15
+    }
+
+unfoldable pub rank : Past → Side → Tree (ℕ × Side)
+rank p m =
+    let n = size (p.live - 1) in
+    cond (leb 32 p.mean) (bind (plain n 0 (rank_spot p) 1 m) (λ r. done (r.0 - 2 ^ cond (ltb n 63) n 63 + 1, r.1)))
+      (number (rank_spot p) (record { cap = 9; high = 16; low = 80; class = 9 }) p.live m)
+
+abbrev pub long_spot : Past → ℕ → ℕ → Spot
+long_spot p ch v =
+    let last = get p.runs ch in
+    record {
+      own = ch * 176; state = mixed (p.ones + p.short * 8 + cond (ltb 7 v) 7 v * 128 + last * 1024) 3; pair = mixed (ch + get p.order 0 * 256) 4;
+      set = cond (ltb last 15) last 15
+    }
+
+unfoldable pub long : Past → ℕ → ℕ → ℕ → Side → Tree (ℕ × Side)
+long p ch v room m = number (long_spot p ch v) (record { cap = 17; high = 24; low = 152; class = 18 }) (cond (ltb room 2147483647) room 2147483647) m
+
+unfoldable pub ranked : Past → ℕ → ℕ → Past
+ranked p ch v =
+    record p {
+      mean = (p.mean * 124 + v * 4) / 128; ranks = set p.ranks ch (cond (eqb v 1) 0 (size v)); live = cond (leb p.live v) (p.live - 1) p.live;
+      order = back p.order (cond (leb p.live v) (p.live - 1) v)
+    }
+
+unfoldable pub ran : Past → ℕ → ℕ → ℕ → Past
+ran p ch v len =
+    record p {
+      runs = set p.runs ch ((get p.runs ch + 3 * size len + 1) / 4); four = p.four * 4 % 256 + cond (ltb v 1) 3 (cond (ltb v 4) (v - 1) 3);
+      short = p.short * 2 % 16 + num (ltb len 3); ones = p.ones * 2 % 8 + num (eqb v 1)
+    }
+
+-- What comes of a run: how long it is, what is known then, and the counters of both numbers.
+abbrev pub Ran : Type 0
+Ran = ℕ × Past × Side × Side
+
+unfoldable pub run : ℕ → Past → Side → Side → Tree Ran
+run left p ranks runs =
+    let ch = get p.order 0 in
+    bind (rank p ranks)
+      ( λ v. let q = ranked p ch v.0 in bind (long q ch v.0 left runs) (λ l. let len = cond (ltb l.0 left) l.0 left in done (len, ran q ch v.0 len, v.1, l.1)) )
+
+-- At most n runs, until nothing is left.
+unfoldable pub all_runs : ℕ → ℕ → Past → Side → Side → List ℕ → Tree (List ℕ)
+all_runs zero left p ranks runs out = done out
+all_runs (suc n) left p ranks runs out =
+    cond (eqb left 0) (done out)
+      ( cond (leb p.live 1) (done (out ++ replicate left (get p.order 0)))
+          (bind (run left p ranks runs) (λ r. all_runs n (left - r.0) r.1 r.2 r.3 (out ++ replicate r.0 (get p.order 0)))) )
+
+unfoldable pub wide : ℕ → ℕ
+wide n = 2 ^ cond (ltb (size n) 10) 10 (cond (ltb 14 (size n)) 14 (size n))
+
+abbrev pub fresh : List ℕ → ℕ → Past
+fresh order live = record { order = order; live = live; ranks = replicate 256 0; runs = replicate 256 0; four = 0; short = 0; ones = 0; mean = 0 }
+
+unfoldable pub all : ℕ → List ℕ → Tree (List ℕ)
+all n out =
+    cond (eqb n 0) (done out)
+      ( bind (coins 8 0)
+          ( λ v. bind (order (v + 1))
+                   (λ l. all_runs n n (fresh l (v + 1)) (side curves-RANKS curves-RANK_WEIGHTS (wide n)) (side curves-RUNS curves-RUN_WEIGHTS (wide n)) out) ) )
+
+abbrev pub given : Bool → List ℕ → Option (List ℕ)
+given ok l = cond ok (Some l) None

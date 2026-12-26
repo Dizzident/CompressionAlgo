@@ -1,0 +1,215 @@
+-- The bytes of some data, in the order in which they first occur, and what becomes of that order after each run.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.distance.specs use back, get, shifted
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use length, length-append, replicate, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub remove : ℕ → List ℕ → List ℕ
+remove x [] = []
+remove x (y ∷ l) = cond (eqb y x) (remove x l) (y ∷ remove x l)
+
+unfoldable pub kinds : List ℕ → List ℕ
+kinds [] = []
+kinds (x ∷ l) = x ∷ remove x (kinds l)
+
+pub same-or : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+same-or a b = elim (ℕ_discrete a b) [ yes e ↦ inl e | no n ↦ inr n ]
+
+pub remove-same : (x y : ℕ) (l : List ℕ) → y ≡ x → remove x (y ∷ l) ≡ remove x l
+unfolding remove
+remove-same x y l e = ap (λ b. cond b (remove x l) (y ∷ remove x l)) ((eqb-eq-true_iff y x).1 e)
+
+pub remove-other : (x y : ℕ) (l : List ℕ) → (y ≡ x → ⊥) → remove x (y ∷ l) ≡ y ∷ remove x l
+unfolding remove
+remove-other x y l n = ap (λ b. cond b (remove x l) (y ∷ remove x l)) ((eqb-eq-false_iff y x).1 n)
+
+pub remove-none : (x : ℕ) → remove x [] ≡ []
+unfolding remove
+remove-none x = refl
+
+pub remove-append : (x : ℕ) (a b : List ℕ) → remove x (a ++ b) ≡ remove x a ++ remove x b
+remove-append x [] b = ap (λ l. l ++ remove x b) (sym (remove-none x))
+remove-append x (y ∷ a) b =
+    elim (same-or y x) [
+      | inl e ↦ remove-same x y (a ++ b) e ∙ remove-append x a b ∙ ap (λ l. l ++ remove x b) (sym (remove-same x y a e))
+      | inr n ↦ remove-other x y (a ++ b) n ∙ ap (λ l. y ∷ l) (remove-append x a b) ∙ ap (λ l. l ++ remove x b) (sym (remove-other x y a n))
+      ]
+
+pub remove-swap : (x y : ℕ) (l : List ℕ) → remove x (remove y l) ≡ remove y (remove x l)
+remove-swap x y [] = ap (remove x) (remove-none y) ∙ remove-none x ∙ sym (ap (remove y) (remove-none x) ∙ remove-none y)
+remove-swap x y (z ∷ l) =
+    elim (same-or z x) [
+      | inl ex ↦
+        elim (same-or z y) [
+          | inl ey ↦ ap (remove x) (remove-same y z l ey) ∙ remove-swap x y l ∙ sym (ap (remove y) (remove-same x z l ex))
+          | inr ny ↦ ap (remove x) (remove-other y z l ny) ∙ remove-same x z (remove y l) ex ∙ remove-swap x y l ∙ sym (ap (remove y) (remove-same x z l ex))
+          ]
+      | inr nx ↦
+        elim (same-or z y) [
+          | inl ey ↦ ap (remove x) (remove-same y z l ey) ∙ remove-swap x y l ∙ sym (ap (remove y) (remove-other x z l nx) ∙ remove-same y z (remove x l) ey)
+          | inr ny ↦
+            ap (remove x) (remove-other y z l ny) ∙ remove-other x z (remove y l) nx ∙ ap (λ l. z ∷ l) (remove-swap x y l)
+              ∙ sym (ap (remove y) (remove-other x z l nx) ∙ remove-other y z (remove x l) ny)
+          ]
+      ]
+
+-- ---- bytes that occur once
+
+abbrev pub Absent : ℕ → List ℕ → Type 0
+Absent x [] = ⊤
+Absent x (y ∷ l) = (y ≡ x → ⊥) × Absent x l
+
+abbrev pub Distinct : List ℕ → Type 0
+Distinct [] = ⊤
+Distinct (x ∷ l) = Absent x l × Distinct l
+
+abbrev pub Below : ℕ → List ℕ → Type 0
+Below n [] = ⊤
+Below n (x ∷ l) = (x < n) × Below n l
+
+pub remove-absent : (x : ℕ) (l : List ℕ) → Absent x l → remove x l ≡ l
+remove-absent x [] h = remove-none x
+remove-absent x (y ∷ l) h = remove-other x y l h.0 ∙ ap (λ l. y ∷ l) (remove-absent x l h.1)
+
+pub gone : (x : ℕ) (l : List ℕ) → Absent x (remove x l)
+gone x [] = subst (Absent x) (sym (remove-none x)) tt
+gone x (y ∷ l) =
+    elim (same-or y x) [
+      | inl e ↦ subst (Absent x) (sym (remove-same x y l e)) (gone x l)
+      | inr n ↦ subst (Absent x) (sym (remove-other x y l n)) (n, gone x l)
+      ]
+
+pub absent-remove : (x y : ℕ) (l : List ℕ) → Absent x l → Absent x (remove y l)
+absent-remove x y [] h = subst (Absent x) (sym (remove-none y)) tt
+absent-remove x y (z ∷ l) h =
+    elim (same-or z y) [
+      | inl e ↦ subst (Absent x) (sym (remove-same y z l e)) (absent-remove x y l h.1)
+      | inr n ↦ subst (Absent x) (sym (remove-other y z l n)) (h.0, absent-remove x y l h.1)
+      ]
+
+pub distinct-remove : (y : ℕ) (l : List ℕ) → Distinct l → Distinct (remove y l)
+distinct-remove y [] h = subst Distinct (sym (remove-none y)) tt
+distinct-remove y (z ∷ l) h =
+    elim (same-or z y) [
+      | inl e ↦ subst Distinct (sym (remove-same y z l e)) (distinct-remove y l h.1)
+      | inr n ↦ subst Distinct (sym (remove-other y z l n)) (absent-remove z y l h.0, distinct-remove y l h.1)
+      ]
+
+pub below-remove : (n y : ℕ) (l : List ℕ) → Below n l → Below n (remove y l)
+below-remove n y [] h = subst (Below n) (sym (remove-none y)) tt
+below-remove n y (z ∷ l) h =
+    elim (same-or z y) [
+      | inl e ↦ subst (Below n) (sym (remove-same y z l e)) (below-remove n y l h.1)
+      | inr n' ↦ subst (Below n) (sym (remove-other y z l n')) (h.0, below-remove n y l h.1)
+      ]
+
+pub kinds-distinct : (l : List ℕ) → Distinct (kinds l)
+unfolding kinds
+kinds-distinct [] = tt
+kinds-distinct (x ∷ l) = (gone x (kinds l), distinct-remove x (kinds l) (kinds-distinct l))
+
+pub kinds-below : (n : ℕ) (l : List ℕ) → Below n l → Below n (kinds l)
+unfolding kinds
+kinds-below n [] h = tt
+kinds-below n (x ∷ l) h = (h.0, below-remove n x (kinds l) (kinds-below n l h.1))
+
+-- One place less for each byte that is taken away, at most.
+fewer : (y : ℕ) (l : List ℕ) → Distinct l → length l ≤ length (remove y l) + 1
+fewer y [] h = omega
+fewer y (z ∷ l) h =
+    elim (same-or z y) [
+      | inl e ↦ omega (ap length (remove-same y z l e ∙ remove-absent y l (subst (λ z. Absent z l) e h.0)))
+      | inr n ↦ omega (ap length (remove-other y z l n), fewer y l h.1)
+      ]
+
+lower' : (n : ℕ) (l : List ℕ) → Below (suc n) l → Below n (remove n l)
+lower' n [] h = subst (Below n) (sym (remove-none n)) tt
+lower' n (z ∷ l) h =
+    elim (same-or z n) [
+      | inl e ↦ subst (Below n) (sym (remove-same n z l e)) (lower' n l h.1)
+      | inr o ↦ subst (Below n) (sym (remove-other n z l o)) (omega (h.0, o), lower' n l h.1)
+      ]
+
+-- There are at most n different numbers below n.
+pub at-most : (n : ℕ) (l : List ℕ) → Distinct l → Below n l → length l ≤ n
+at-most zero [] d h = omega
+at-most zero (x ∷ l) d h = absurd (omega h.0)
+at-most (suc n) l d h = omega (fewer n l d, at-most n (remove n l) (distinct-remove n l d) (lower' n l h))
+
+-- ---- runs
+
+-- That the data goes on with another byte, or not at all.
+abbrev pub Away : ℕ → List ℕ → Type 0
+Away x [] = ⊤
+Away x (y ∷ l) = y ≡ x → ⊥
+
+pub split : (x : ℕ) (l : List ℕ) → (k : ℕ) × (r : List ℕ) × (l ≡ replicate k x ++ r) × Away x r
+unfolding replicate
+split x [] = (0, [], refl, tt)
+split x (y ∷ l) =
+    elim (same-or y x) [
+      | inl e ↦ let s = split x l in (suc s.0, s.1, ap (λ y. y ∷ l) e ∙ ap (λ l. x ∷ l) s.2, s.3)
+      | inr n ↦ (0, y ∷ l, refl, n)
+      ]
+
+twice : (x : ℕ) (l : List ℕ) → remove x (remove x l) ≡ remove x l
+twice x l = remove-absent x (remove x l) (gone x l)
+
+pub kinds-run : (x k : ℕ) (r : List ℕ) → remove x (kinds (replicate k x ++ r)) ≡ remove x (kinds r)
+unfolding kinds replicate
+kinds-run x zero r = refl
+kinds-run x (suc k) r = remove-same x x (remove x (kinds (replicate k x ++ r))) refl ∙ twice x (kinds (replicate k x ++ r)) ∙ kinds-run x k r
+
+-- Where x comes again: after the bytes a, or not at all.
+abbrev pub Place : ℕ → List ℕ → Type 0
+Place x l = ((a : List ℕ) × (b : List ℕ) × (l ≡ a ++ x ∷ b) × (remove x l ≡ a ++ b)) ⊎ (remove x l ≡ l)
+
+pub find : (x : ℕ) (l : List ℕ) → Place x (kinds l)
+unfolding kinds
+find x [] = inr (remove-none x)
+find x (y ∷ l) =
+    elim (same-or y x) [
+      | inl e ↦
+        inl
+          ([], remove y (kinds l), ap (λ z. z ∷ remove y (kinds l)) e,
+           remove-same x y (remove y (kinds l)) e ∙ ap (λ z. remove z (remove y (kinds l))) (sym e) ∙ twice y (kinds l))
+      | inr n ↦ go n (find x l)
+      ]
+  where
+    go : (y ≡ x → ⊥) → Place x (kinds l) → Place x (y ∷ remove y (kinds l))
+    go n (inl h) =
+        let a = h.0 in
+        let b = h.1 in
+        let cut' : remove y (kinds l) ≡ remove y a ++ x ∷ remove y b =
+              ap (remove y) h.2 ∙ remove-append y a (x ∷ b) ∙ ap (λ l. remove y a ++ l) (remove-other y x b (λ e. n (sym e))) in
+        inl
+          (y ∷ remove y a, remove y b, ap (λ l. y ∷ l) cut',
+           remove-other x y (remove y (kinds l)) n ∙ ap (λ l. y ∷ l) (remove-swap x y (kinds l) ∙ ap (remove y) h.3 ∙ remove-append y a b))
+    go n (inr h) = inr (remove-other x y (remove y (kinds l)) n ∙ ap (λ l. y ∷ l) (remove-swap x y (kinds l) ∙ ap (remove y) h))
+
+-- ---- the list after a run
+
+shifted-next : (i y z : ℕ) (l : List ℕ) → shifted (suc i) (y ∷ z ∷ l) ≡ z ∷ shifted i (z ∷ l)
+unfolding shifted
+shifted-next zero y z l = refl
+shifted-next (suc i) y z l =
+    ap (λ s. set s (suc i) (get s (suc i + 1))) (shifted-next i y z l) ∙ ap (λ j. z ∷ set (shifted i (z ∷ l)) i (get (z ∷ shifted i (z ∷ l)) j)) (let e : suc i + 1 ≡ suc (i + 1) = omega in e)
+
+shifted-none : (l : List ℕ) → shifted 0 l ≡ l
+unfolding shifted
+shifted-none l = refl
+
+moved : (x y : ℕ) (a r : List ℕ) → set (shifted (length a) (y ∷ a ++ r)) (length a) x ≡ a ++ x ∷ r
+moved x y [] r = ap (λ l. set l 0 x) (shifted-none (y ∷ r))
+moved x y (z ∷ a) r = ap (λ l. set l (suc (length a)) x) (shifted-next (length a) y z (a ++ r)) ∙ ap (λ l. z ∷ l) (moved x z a r)
+
+-- The first byte goes behind the bytes a.
+pub back-is : (x : ℕ) (a r : List ℕ) → back (x ∷ a ++ r) (length a) ≡ a ++ x ∷ r
+unfolding back
+back-is x a r = moved x x a r

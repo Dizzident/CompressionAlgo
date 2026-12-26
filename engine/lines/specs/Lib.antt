@@ -1,0 +1,110 @@
+-- Path 5 of prototype/fast/fast.c: `way n l` is how text of n bytes was split into a table of its numbers and the text around them, and what comes
+-- after that; `restore t numbers n d` is the text of n bytes.
+
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.figures.specs use all
+pub from Rattle.headers.specs use after, follow, told, value, when, within, Between, Within, word
+from Rattle.lines.types use Form, Way
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, replicate, take
+from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+abbrev pub Forms' : Type 0
+Forms' = Option (List Form × List ℕ)
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+unfoldable pub forms : ℕ → List Form → List ℕ → Forms'
+forms zero all l = Some (all, l)
+forms (suc k) all l =
+    follow (within 0 9 l) (λ before. follow (within 0 10 before.1) (λ after. forms k (all ++ [ record { before = before.0; after = after.0 - 1 } ]) after.1))
+
+abbrev pub with_size : ℕ → ℕ → List Form → ℕ × List ℕ → Way'
+with_size ends mark all size = Some (record { ends = ends; mark = mark; forms = all; size = size.0 }, size.1)
+
+abbrev pub with_forms : ℕ → ℕ → ℕ → List Form × List ℕ → Way'
+with_forms n ends mark all = follow (within 0 n all.1) (with_size ends mark all.0)
+
+abbrev pub with_count : ℕ → ℕ → ℕ → ℕ × List ℕ → Way'
+with_count n ends mark count = follow (forms count.0 [] count.1) (with_forms n ends mark)
+
+-- A mark of 256 stands for no number.
+abbrev pub with_mark : ℕ → ℕ → ℕ × List ℕ → Way'
+with_mark n ends mark = cond (eqb mark.0 0) (with_size ends 256 [] (n, mark.1)) (follow (within 0 64 mark.1) (with_count n ends (mark.0 - 1)))
+
+unfoldable pub way : ℕ → List ℕ → Way'
+way n l = follow (within 0 256 (after l)) (with_mark n (value l % 4294967296))
+
+-- ---- for the contracts
+
+abbrev pub All_fit : List Form → Type 0
+All_fit [] = ⊤
+All_fit (f ∷ all) = (f.before ≤ 9) × (f.after ≤ 9) × All_fit all
+
+abbrev pub As_many : ℕ → Option (List Form × ℕ) → Type 0
+As_many count None = ⊤
+As_many count (Some got) = (length got.0 ≡ count) × All_fit got.0
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = (got.0.size ≤ n) × (length got.0.forms ≤ 64) × All_fit got.0.forms
+
+-- ---- the table
+
+unfoldable pub ended : ℕ → List ℕ → ℕ
+ended ends [] = 0
+ended ends (c ∷ d) = cond (eqb c ends) 1 0 + ended ends d
+
+unfoldable pub table : Way → List ℕ → ℕ → Option ℕ
+table t d n = let all = (1 + ended t.ends d) * length t.forms in when (leb all (n / 2 + 128) && leb all 268435456) (Some (4 * all))
+
+abbrev pub Small : Option ℕ → Type 0
+Small None = ⊤
+Small (Some size) = size ≤ 1073741824
+
+-- ---- numbers
+
+-- The last one first.
+unfoldable pub digits : ℕ → ℕ → List ℕ
+digits u least = all 20 u ++ replicate (least - length (all 20 u)) 48
+
+unfoldable pub parted : List ℕ → List ℕ → ℕ → List ℕ
+parted sign b after = sign ++ (reverse (drop after b) ++ cond (eqb after 0) [] (46 ∷ reverse (take after b)))
+
+-- A word of 32 bits is a number with a sign.
+unfoldable pub shown : ℕ → Form → List ℕ
+shown v form =
+    cond (leb 2147483648 v) (parted [ 45 ] (digits (4294967296 - v) (form.before + form.after)) form.after) (parted [] (digits v (form.before + form.after)) form.after)
+
+-- ---- the text
+
+-- What a byte of the text with the marks stands for, and where the next number is: where its row begins in the table, and which column it is in.
+abbrev pub Step : Type 0
+Step = Option (List ℕ × ℕ × ℕ)
+
+abbrev pub number : List ℕ → ℕ → ℕ → Option Form → Step
+number table row k None = None
+number table row k (Some form) = Some (shown (word table (row + 4 * k) false) form, row, k + 1)
+
+unfoldable pub step : Way → List ℕ → ℕ → ℕ → ℕ → Step
+step t table row k c =
+    cond (eqb c t.ends) (Some ([ c ], row + 4 * length t.forms, 0)) (cond (eqb c t.mark) (number table row k (get_elem? t.forms k)) (Some ([ c ], row, k)))
+
+-- The next n bytes.
+unfoldable pub going : Way → List ℕ → ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+going t table row k n [] = when (eqb n 0) (Some [])
+going t table row k n (c ∷ d) =
+    follow (step t table row k c) (λ s. when (leb (length s.0) n) (follow (going t table s.1 s.2 (n - length s.0) d) (λ rest. Some (s.0 ++ rest))))
+
+unfoldable pub restore : Way → List ℕ → ℕ → List ℕ → Option (List ℕ)
+restore t table n d = going t table 0 0 n d

@@ -1,0 +1,878 @@
+-- The other way: `write` stores numbers as differences, and `comes-back` says that the text comes back from it, whatever text it is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.differences.specs use alone, barred, differs, fraction, from, going, good, learned, long, many, negative, number, part, plain, restore, slot, space, start, step, taken, way, with_by, with_codes, with_least, with_mark, with_size, within, written
+from Rattle.differences.specs.Lemmas use going-end, going-next, through, when-some
+from Rattle.differences.types use Now, Way
+from Rattle.figures.specs use digit, grown, run, text
+from Rattle.figures.specs.Lemmas use run-length, run-most
+from Rattle.figures.specs.Values use
+    Digits, Proper, digit-is, digits-append, grown-said, run-digits, run-ends, run-said, said, said-append, said-below, said-grows, text-decimal, text-digits, text-long, text-says, text-whole
+from Rattle.blocks.specs.Writing use put
+from Rattle.headers.specs use follow, get, when
+from Rattle.headers.specs.Writing use within-put
+from Rattle.reading.specs.Writing use taken-back
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌, ◌≢◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.List use drop, drop-drop, drop_left, get_or, length, length-append, length-drop, length-take_of_le, take, take-append-drop, take_left
+from native.Nat use mul-le-mul_right, pow-add, pow-le-pow_right
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what a number is made of
+
+abbrev pub sign : Bool → List ℕ
+sign minus = cond minus [ 45 ] []
+
+abbrev pub places_text : List ℕ → List ℕ
+places_text b = cond (eqb (length b) 0) [] (46 ∷ b)
+
+abbrev pub shown : Bool → List ℕ → List ℕ → List ℕ
+shown minus a b = sign minus ++ (a ++ places_text b)
+
+-- The text d begins with a sign, the digits a, the decimal places b, and behind them comes no digit.
+abbrev pub Made : List ℕ → ℕ × ℕ × ℕ → Type 0
+Made d x =
+    (minus : Bool) × (a : List ℕ) × (b : List ℕ) × (rest : List ℕ) × (d ≡ shown minus a b ++ rest) × Digits a × Digits b × Proper a × (length a + length b ≤ 15) × (x.2 ≡ length b)
+      × (x.1 ≡ cond minus (negative (said 0 (a ++ b))) (said 0 (a ++ b))) × (minus ≡ true → 0 < said 0 (a ++ b)) × (digit (get rest 0) ≡ false) × (x.0 ≡ length (shown minus a b))
+
+small : (a : List ℕ) → Digits a → length a ≤ 15 → said 0 a < 1000000000000000
+small a h le = omega (said-below 0 a h, pow-le-pow_right {n = 10} omega {i = length a} {j = 15} le)
+
+sign-first : (d : List ℕ) → sign (eqb (get d 0) 45) ++ drop (from d) d ≡ d
+unfolding from
+sign-first [] = refl
+sign-first (c ∷ d) = go (eqb c 45) refl
+  where
+    go : (b : Bool) → eqb c 45 ≡ b → sign b ++ drop (cond b 1 0) (c ∷ d) ≡ c ∷ d
+    go true e = let is : 45 ≡ c = grind (e) in ap (λ c. c ∷ d) is
+    go false e = refl
+
+headed : (l : List ℕ) (c : ℕ) → get l 0 ≡ c → 0 < c → l ≡ c ∷ drop 1 l
+headed [] c e some = absurd (omega (e, some))
+headed (x ∷ l) c e some = ap (λ c. c ∷ l) e
+
+-- What the decimal places are, behind m digits that made v.
+abbrev Behind : Way → List ℕ → ℕ → ℕ → Type 0
+Behind t r m v = (b : List ℕ) × (rest : List ℕ) × (r ≡ places_text b ++ rest) × Digits b × ((fraction t r m v).0 ≡ length b) × (length b ≤ 15 - m → (fraction t r m v).1 ≡ said v b) × (length b ≤ 15 - m → digit (get rest 0) ≡ false)
+
+run-some : (k : ℕ) (l : List ℕ) → digit (get l 0) ≡ true → 1 ≤ run (suc k) l
+unfolding run digit
+run-some k [] h = absurd (cc h)
+run-some k (c ∷ l) h = subst (λ b. 1 ≤ cond b (suc (run k l)) 0) (sym h) omega
+
+room-left : (v m q : ℕ) (b : List ℕ) → v < 10 ^ m → Digits b → length b ≡ q → m + q ≤ 15 → said v b < 18446744073709551616
+room-left v m q b lt h long le =
+    let i = said-below v b h in
+    let j : (v + 1) * 10 ^ length b ≤ 10 ^ m * 10 ^ length b = mul-le-mul_right (10 ^ length b) (omega lt) in
+    let k : 10 ^ (m + length b) ≤ 10 ^ 15 = pow-le-pow_right {n = 10} omega {i = m + length b} {j = 15} (omega (long, le)) in
+    omega (i, j, k, pow-add 10 m (length b))
+
+behind : (t : Way) (r : List ℕ) (m v : ℕ) → m ≤ 9 → v < 10 ^ m → digit (get r 0) ≡ false → Behind t r m v
+unfolding fraction said
+behind t r m v few lt other = go (eqb t.by 3 && eqb (get r 0) 46 && digit (get r 1)) refl
+  where
+    c : List ℕ
+    c = drop 1 r
+    q : ℕ
+    q = run (16 - m) c
+    go : (y : Bool) → (eqb t.by 3 && eqb (get r 0) 46 && digit (get r 1)) ≡ y → let p : ℕ × ℕ = cond y (run (16 - m) c, grown (16 - m) v c) (0, v) in
+      (b : List ℕ) × (rest : List ℕ) × (r ≡ places_text b ++ rest) × Digits b × (p.0 ≡ length b) × (length b ≤ 15 - m → p.1 ≡ said v b) × (length b ≤ 15 - m → digit (get rest 0) ≡ false)
+    go false e = ([], r, refl, tt, refl, λ _. refl, λ _. other)
+    go true e =
+        let point : get r 0 ≡ 46 = grind_qf only (e) in
+        let some : digit (get r 1) ≡ true = grind_qf only (e) in
+        let is : r ≡ 46 ∷ c = headed r 46 point omega in
+        let some' : digit (get c 0) ≡ true = ap (λ r. digit (get r 1)) (sym is) ∙ some in
+        let one : 1 ≤ q = subst (λ k. 1 ≤ run k c) (let k : suc (15 - m) ≡ 16 - m = omega few in k) (run-some (15 - m) c some') in
+        let b = take q c in
+        let rest = drop q c in
+        let lb : length b ≡ q = length-take_of_le q c (run-length (16 - m) c) in
+        let kb : Digits b = run-digits (16 - m) c in
+        let split : b ++ rest ≡ c = take-append-drop q c in
+        let full : eqb (length b) 0 ≡ false = grind only (lb, one) in
+        let ends : q ≤ 15 - m → digit (get rest 0) ≡ false = λ le. run-ends (16 - m) c (omega (le, few)) in
+        (b, rest, is ∙ ap (λ l. 46 ∷ l) (sym split) ∙ ap (λ z. cond z [] (46 ∷ b) ++ rest) (sym full), kb, sym lb,
+          λ le. ap (grown (16 - m) v) (sym split) ∙ grown-said (16 - m) v b rest kb (omega (lb, run-length (16 - m) c, le, few)) (ends (omega (lb, le))) (room-left v m q b lt kb lb (omega (lb, le, few))),
+          λ le. ends (omega (lb, le)))
+
+-- No 0 stands in front of other digits.
+proper : (a rest : List ℕ) → 1 ≤ length a → length a ≤ 9 → ((length a ≤ 1) ⊎ (get (a ++ rest) 0 ≢ 48)) → Proper a
+proper [] rest some le top = absurd (omega some)
+proper (c ∷ a) rest some le top = (first top, omega le)
+  where
+    none : (l : List ℕ) → length l ≤ 0 → l ≡ []
+    none [] le = refl
+    none (x ∷ l) le = absurd (omega le)
+    first : ((length (c ∷ a) ≤ 1) ⊎ (c ≢ 48)) → (a ≡ []) ⊎ (c ≢ 48)
+    first (inl one) = inl (none a (omega one))
+    first (inr ne) = inr ne
+
+shown-length : (minus : Bool) (a b : List ℕ) → length (shown minus a b) ≡ cond minus 1 0 + length a + cond (eqb (length b) 0) 0 (suc (length b))
+shown-length minus a b = length-append (sign minus) (a ++ places_text b) ∙ omega (length-append a (places_text b), one minus, two (eqb (length b) 0))
+  where
+    one : (m : Bool) → length (sign m) ≡ cond m 1 0
+    one true = refl
+    one false = refl
+    two : (z : Bool) → length (cond z [] (46 ∷ b)) ≡ cond z 0 (suc (length b))
+    two true = refl
+    two false = refl
+
+get-drop : (i : ℕ) (l : List ℕ) → get (drop i l) 0 ≡ get l i
+get-drop zero l = refl
+get-drop (suc i) [] = refl
+get-drop (suc i) (x ∷ l) = get-drop i l
+
+number-made : (t : Way) (last : ℕ) (d : List ℕ) (x : ℕ × ℕ × ℕ) → number t last d ≡ Some x → Made d x
+unfolding number good many part long from
+number-made t last d x e =
+    let y = when-some (good t last d) (long t d, cond (eqb (get d 0) 45) (negative (part t d).1) (part t d).1, (part t d).0) x e in
+    let g : (1 ≤ many d) × (many d ≤ 9) × (many d + (part t d).0 ≤ 15) = grind_qf (y.0) in
+    let top : (many d ≤ 1) ⊎ (get d (from d) ≢ 48) = grind_qf (y.0) in
+    let some : eqb (get d 0) 45 ≡ true → (part t d).1 ≢ 0 = grind_qf (y.0) in
+    let minus = eqb (get d 0) 45 in
+    let f = from d in
+    let l = drop f d in
+    let m = many d in
+    let a = take m l in
+    let rest = drop m l in
+    let la : length a ≡ m = length-take_of_le m l (run-length 10 l) in
+    let ka : Digits a = run-digits 10 l in
+    let split : a ++ rest ≡ l = take-append-drop m l in
+    let other : digit (get rest 0) ≡ false = run-ends 10 l (omega (g.1)) in
+    let v = said 0 a in
+    let few : v < 10 ^ m = subst (λ n. v < 10 ^ n) la (omega (said-below 0 a ka)) in
+    let w : grown 10 0 l ≡ v = ap (grown 10 0) (sym split) ∙ grown-said 10 0 a rest ka (omega (la, g.1)) other (omega (small a ka (omega (la, g.1)))) in
+    let p : part t d ≡ fraction t rest m v = ap (λ r. fraction t r m (grown 10 0 l)) (sym (drop-drop m f d)) ∙ ap (fraction t rest m) w in
+    let h = behind t rest m v g.1 few other in
+    let b = h.0 in
+    let q : (part t d).0 ≡ length b = ap (λ p. p.0) p ∙ h.4 in
+    let le : length b ≤ 15 - m = omega (q, g.2) in
+    let u = said 0 (a ++ b) in
+    let value : (part t d).1 ≡ u = ap (λ p. p.1) p ∙ h.5 le ∙ sym (said-append 0 a b) in
+    let is : d ≡ shown minus a b ++ h.1 =
+          sym (sign-first d) ∙ ap (λ l. sign minus ++ l) (sym split ∙ ap (λ r. a ++ r) h.2 ∙ sym (append_assoc a (places_text b) h.1)) ∙ sym (append_assoc (sign minus) (a ++ places_text b) h.1) in
+    let start : get (a ++ rest) 0 ≡ get d f = ap (λ l. get l 0) split ∙ get-drop f d in
+    let none : (length a ≤ 1) ⊎ (get (a ++ rest) 0 ≢ 48) = elim top [ inl one ↦ inl (omega (one, la)) | inr ne ↦ inr (λ z. ne (sym start ∙ z)) ] in
+    ( minus, a, b, h.1, is, ka, h.3, proper a rest (omega (la, g.0)) (omega (la, g.1)) none, omega (la, le, g.1)
+    , sym (ap (λ x. x.2) y.1) ∙ q
+    , sym (ap (λ x. x.1) y.1) ∙ ap (λ u. cond minus (negative u) u) value
+    , λ yes'. (let some' : u ≢ 0 = λ z. some yes' (value ∙ z) in grind only (some'))
+    , h.6 le
+    , sym (ap (λ x. x.0) y.1) ∙ omega (la, ap (λ q. cond (eqb q 0) 0 (suc q)) q, shown-length minus a b) )
+
+longer : (c : ℕ) (l : List ℕ) → eqb (length (c ∷ l)) 0 ≡ false
+longer c l = (eqb-eq-false_iff (length (c ∷ l)) 0).1 (λ e. absurd (omega e))
+
+places-some : (c : ℕ) (b : List ℕ) → places_text (c ∷ b) ≡ 46 ∷ (c ∷ b)
+places-some c b = ap (λ z. cond z [] (46 ∷ (c ∷ b))) (longer c b)
+
+text-shown : (a b : List ℕ) → Digits a → Proper a → Digits b → text (said 0 (a ++ b)) (length b) ≡ a ++ places_text b
+text-shown a [] h p k = ap (λ l. text (said 0 l) 0) (append-nil a) ∙ text-whole a h p ∙ sym (append-nil a)
+text-shown a (c ∷ b) h p k = text-decimal a (c ∷ b) h p k omega ∙ ap (λ l. a ++ l) (sym (places-some c b))
+
+-- A number is written as it stood there.
+written-same : (d : List ℕ) (x : ℕ × ℕ × ℕ) (m : Made d x) → written x.1 x.2 ≡ shown m.0 m.1 m.2
+unfolding written negative
+written-same d x m = ap (λ p. written x.1 p) m.9 ∙ ap (λ v. written v (length m.2)) m.10 ∙ go m.0 m.11
+  where
+    u : ℕ
+    u = said 0 (m.1 ++ m.2)
+    few : u < 1000000000000000
+    few = small (m.1 ++ m.2) (digits-append m.1 m.2 m.5 m.6) (omega (length-append m.1 m.2, m.8))
+    is : text u (length m.2) ≡ m.1 ++ places_text m.2
+    is = text-shown m.1 m.2 m.5 m.7 m.6
+    go : (b : Bool) → (b ≡ true → 0 < u) → written (cond b (negative u) u) (length m.2) ≡ shown b m.1 m.2
+    go false some = ap (λ b. cond b (45 ∷ text (negative u) (length m.2)) (text u (length m.2))) (let low : leb 9223372036854775808 u ≡ false = grind (few) in low) ∙ is
+    go true some =
+        let v = negative u in
+        let back : negative v ≡ u = omega (few, some refl) in
+        let high : leb 9223372036854775808 v ≡ true = (leb-eq-true_iff 9223372036854775808 v).1 (omega (few, some refl)) in
+        ap (λ b. cond b (45 ∷ text (negative v) (length m.2)) (text v (length m.2))) high ∙ ap (λ u. 45 ∷ text u (length m.2)) back ∙ ap (λ l. 45 ∷ l) is
+
+last-digit : (z l : List ℕ) → Digits l → 0 < length l → digit (get (z ++ l) (length (z ++ l) - 1)) ≡ true
+last-digit [] [] h some = absurd (omega some)
+last-digit [] (c ∷ []) h some = h.0
+last-digit [] (c ∷ (e ∷ l)) h some =
+    let more : length (c ∷ (e ∷ l)) - 1 ≡ suc (length (e ∷ l) - 1) = omega in ap (λ i. digit (get (c ∷ (e ∷ l)) i)) more ∙ last-digit [] (e ∷ l) h.1 omega
+last-digit (x ∷ z) l h some =
+    let more : length (x ∷ (z ++ l)) - 1 ≡ suc (length (z ++ l) - 1) = omega (length-append z l, some) in
+    ap (λ i. digit (get (x ∷ (z ++ l)) i)) more ∙ last-digit z l h some
+
+-- And its last byte is a digit.
+shown-last : (minus : Bool) (a b : List ℕ) → Digits a → Proper a → Digits b → let l = shown minus a b in (0 < length l) × (digit (get l (length l - 1)) ≡ true)
+shown-last minus [] b h p k = absurd p
+shown-last minus (e ∷ a) [] h p k =
+    let is : shown minus (e ∷ a) [] ≡ sign minus ++ (e ∷ a) = ap (λ l. sign minus ++ l) (append-nil (e ∷ a)) in
+    ( omega (length-append (sign minus) ((e ∷ a) ++ []))
+    , ap (λ l. digit (get l (length l - 1))) is ∙ last-digit (sign minus) (e ∷ a) h omega )
+shown-last minus (e ∷ a) (c ∷ b) h p k =
+    let z = (sign minus ++ (e ∷ a)) ++ [ 46 ] in
+    let is : shown minus (e ∷ a) (c ∷ b) ≡ z ++ (c ∷ b) =
+          ap (λ l. sign minus ++ ((e ∷ a) ++ l)) (places-some c b) ∙ sym (append_assoc (sign minus ++ (e ∷ a)) [ 46 ] (c ∷ b) ∙ append_assoc (sign minus) (e ∷ a) (46 ∷ (c ∷ b))) in
+    ( omega (length-append (sign minus) ((e ∷ a) ++ places_text (c ∷ b)))
+    , ap (λ l. digit (get l (length l - 1))) is ∙ last-digit z (c ∷ b) k omega )
+
+-- ---- what is written
+
+-- How much more a is than b, where numbers of 64 bits wrap.
+unfoldable pub above : ℕ → ℕ → ℕ
+above a b = (a + negative (b % 18446744073709551616)) % 18446744073709551616
+
+abbrev pub plain_text : Way → ℕ → List ℕ
+plain_text t c = cond (eqb c t.mark) [ c, c ] [ c ]
+
+-- What is written for a byte that no number begins with, and for a number: what is known then, and how many bytes were read.
+abbrev pub coded : Way → Now → List ℕ → Option (ℕ × ℕ × ℕ) → List ℕ × Now × ℕ
+coded t now d None = (plain_text t (get d 0), plain now (get d 0), 1)
+coded t now d (Some x) =
+    let k = slot t now in
+    let text = take x.0 d in
+    (cond (eqb (get now.places k) (x.2 + 1)) (t.mark ∷ written (above x.1 (get now.values k)) 0) text, learned now k x.1 (x.2 + 1) text, x.0)
+
+unfoldable pub write : ℕ → Way → Now → List ℕ → List ℕ
+write zero t now d = []
+write (suc most) t now d = cond (eqb (length d) 0) [] (let s = coded t now d (number t now.last d) in s.0 ++ write most t s.1 (drop s.2 d))
+
+-- The text d with its numbers as differences.
+unfoldable pub stored : Way → List ℕ → List ℕ
+stored t d = write (length d) t start d
+
+-- The mark is no part of a number.
+abbrev pub Marks : Way → Type 0
+Marks t = (digit t.mark ≡ false) × (t.mark ≢ 45) × (t.mark ≢ 46)
+
+-- ---- what stands behind bytes that were left as they are
+
+-- Behind such a byte no number begins.
+abbrev goes : Way → ℕ → Bool
+goes t c = digit c || (eqb t.by 3 && eqb c 46)
+
+goes-barred : (t : Way) (c : ℕ) → goes t c ≡ true → barred t c ≡ true
+unfolding barred space digit
+goes-barred t c h = grind_qf
+
+number-barred : (t : Way) (last : ℕ) (l : List ℕ) → barred t last ≡ true → number t last l ≡ None
+unfolding number good
+number-barred t last l h = grind_qf
+
+-- That s begins as d does, up to the first byte that a number could begin behind, among k bytes.
+Alike : Way → ℕ → List ℕ → List ℕ → Type 0
+Alike t zero d s = ⊤
+Alike t (suc k) [] s = s ≡ []
+Alike t (suc k) (c ∷ d) s = (rest : List ℕ) × (s ≡ c ∷ rest) × (goes t c ≡ true → Alike t k d rest)
+
+alike-less : (t : Way) (j k : ℕ) (d s : List ℕ) → j ≤ k → Alike t k d s → Alike t j d s
+unfolding Alike
+alike-less t zero k d s le h = tt
+alike-less t (suc j) zero d s le h = absurd (omega le)
+alike-less t (suc j) (suc k) [] s le h = h
+alike-less t (suc j) (suc k) (c ∷ d) s le h = (h.0, h.1, λ g. alike-less t j k d h.0 (omega le) (h.2 g))
+
+alike-behind : (t : Way) (k : ℕ) (a d s : List ℕ) → Alike t k d s → Alike t k (a ++ d) (a ++ s)
+unfolding Alike
+alike-behind t k [] d s h = h
+alike-behind t zero (c ∷ a) d s h = tt
+alike-behind t (suc k) (c ∷ a) d s h = (a ++ s, refl, λ _. alike-behind t k a d s (alike-less t k (suc k) d s omega h))
+
+alike-head : (t : Way) (k : ℕ) (d s : List ℕ) → Alike t (suc k) d s → (get d 0 ≡ get s 0) × (eqb (length d) 0 ≡ eqb (length s) 0)
+unfolding Alike
+alike-head t k [] s h = (ap (λ l. get l 0) (sym h), ap (λ l. eqb (length l) 0) (sym h))
+alike-head t k (c ∷ d) s h = (ap (λ l. get l 0) (sym h.1), longer c d ∙ sym (longer c h.0) ∙ ap (λ l. eqb (length l) 0) (sym h.1))
+
+-- So both have the same digits,
+run-alike : (t : Way) (n k : ℕ) (d s : List ℕ) → n ≤ k → Alike t k d s → run n d ≡ run n s
+unfolding Alike run
+run-alike t zero k d s le h = refl
+run-alike t (suc n) zero d s le h = absurd (omega le)
+run-alike t (suc n) (suc k) [] s le h = ap (run (suc n)) (sym h)
+run-alike t (suc n) (suc k) (c ∷ d) s le h = go (digit c) refl (λ g. run-alike t n k d h.0 (omega le) (h.2 g)) ∙ ap (run (suc n)) (sym h.1)
+  where
+    go : (b : Bool) → digit c ≡ b → (goes t c ≡ true → run n d ≡ run n h.0) → cond (digit c) (suc (run n d)) 0 ≡ cond (digit c) (suc (run n h.0)) 0
+    go true e i = ap (λ r. cond (digit c) (suc r) 0) (i (ap (λ b. b || (eqb t.by 3 && eqb c 46)) e))
+    go false e i = ap (λ b. cond b (suc (run n d)) 0) e ∙ sym (ap (λ b. cond b (suc (run n h.0)) 0) e)
+
+-- which make the same number,
+grown-alike : (t : Way) (n k v : ℕ) (d s : List ℕ) → n ≤ k → Alike t k d s → grown n v d ≡ grown n v s
+unfolding Alike grown
+grown-alike t zero k v d s le h = refl
+grown-alike t (suc n) zero v d s le h = absurd (omega le)
+grown-alike t (suc n) (suc k) v [] s le h = ap (grown (suc n) v) (sym h)
+grown-alike t (suc n) (suc k) v (c ∷ d) s le h = go (digit c) refl (λ g. grown-alike t n k w d h.0 (omega le) (h.2 g)) ∙ ap (grown (suc n) v) (sym h.1)
+  where
+    w : ℕ
+    w = (v * 10 + (c - 48)) % 18446744073709551616
+    go : (b : Bool) → digit c ≡ b → (goes t c ≡ true → grown n w d ≡ grown n w h.0) → cond (digit c) (grown n w d) v ≡ cond (digit c) (grown n w h.0) v
+    go true e i = ap (λ r. cond (digit c) r v) (i (ap (λ b. b || (eqb t.by 3 && eqb c 46)) e))
+    go false e i = ap (λ b. cond b (grown n w d) v) e ∙ sym (ap (λ b. cond b (grown n w h.0) v) e)
+
+-- and are alike behind them.
+drop-alike : (t : Way) (n j k : ℕ) (d s : List ℕ) → j + run n d ≤ k → Alike t k d s → Alike t j (drop (run n d) d) (drop (run n d) s)
+unfolding Alike run
+drop-alike t zero j k d s le h = alike-less t j k d s (omega le) h
+drop-alike t (suc n) j k [] s le h = alike-less t j k [] s (omega le) h
+drop-alike t (suc n) j zero (c ∷ d) s le h =
+    let none : j ≡ 0 = omega le in subst (λ j. Alike t j (drop (run (suc n) (c ∷ d)) (c ∷ d)) (drop (run (suc n) (c ∷ d)) s)) (sym none) tt
+drop-alike t (suc n) j (suc k) (c ∷ d) s le h = go (digit c) refl le (λ g le. drop-alike t n j k d h.0 le (h.2 g))
+  where
+    go : (b : Bool) → digit c ≡ b → j + cond (digit c) (suc (run n d)) 0 ≤ suc k → (goes t c ≡ true → j + run n d ≤ k → Alike t j (drop (run n d) d) (drop (run n d) h.0)) →
+        Alike t j (drop (cond (digit c) (suc (run n d)) 0) (c ∷ d)) (drop (cond (digit c) (suc (run n d)) 0) s)
+    go true e le i =
+        let more : cond (digit c) (suc (run n d)) 0 ≡ suc (run n d) = ap (λ b. cond b (suc (run n d)) 0) e in
+        subst (λ r. Alike t j (drop r (c ∷ d)) (drop r s)) (sym more)
+          (subst (λ s. Alike t j (drop (suc (run n d)) (c ∷ d)) (drop (suc (run n d)) s)) (sym h.1) (i (ap (λ b. b || (eqb t.by 3 && eqb c 46)) e) (omega (le, more))))
+    go false e le i =
+        let none : cond (digit c) (suc (run n d)) 0 ≡ 0 = ap (λ b. cond b (suc (run n d)) 0) e in
+        subst (λ r. Alike t j (drop r (c ∷ d)) (drop r s)) (sym none) (alike-less t j (suc k) (c ∷ d) s (omega le) h)
+
+-- How many bytes the point and q decimal places take.
+abbrev taken_by : ℕ → ℕ
+taken_by q = cond (eqb q 0) 0 (suc q)
+
+fraction-alike : (t : Way) (r s : List ℕ) (m v : ℕ) → Alike t 18 r s →
+    (fraction t r m v ≡ fraction t s m v) × Alike t 1 (drop (taken_by (fraction t r m v).0) r) (drop (taken_by (fraction t r m v).0) s)
+unfolding fraction Alike
+fraction-alike t [] s m v h = (ap (λ s. fraction t s m v) (sym h), subst (λ s. Alike t 1 (drop (taken_by (fraction t [] m v).0) []) (drop (taken_by (fraction t [] m v).0) s)) (sym h) (nothing (taken_by (fraction t [] m v).0)))
+  where
+    nothing : (n : ℕ) → Alike t 1 (drop n []) (drop n [])
+    nothing zero = refl
+    nothing (suc n) = refl
+fraction-alike t (c ∷ r) s m v h =
+    subst (λ s. (fraction t (c ∷ r) m v ≡ fraction t s m v) × Alike t 1 (drop (taken_by (fraction t (c ∷ r) m v).0) (c ∷ r)) (drop (taken_by (fraction t (c ∷ r) m v).0) s)) (sym h.1)
+      (go (eqb t.by 3 && eqb c 46) refl)
+  where
+    r' : List ℕ
+    r' = h.0
+    F : Bool → List ℕ → ℕ × ℕ
+    F b l = cond b (run (16 - m) l, grown (16 - m) v l) (0, v)
+    T : List ℕ → Bool
+    T l = eqb t.by 3 && eqb c 46 && digit (get l 0)
+    first : Alike t 1 (c ∷ r) (c ∷ r')
+    first = (r', refl, λ _. tt)
+    all : (b : Bool) → Alike t 17 r r' → Alike t 1 (drop (taken_by (F b r).0) (c ∷ r)) (drop (taken_by (F b r).0) (c ∷ r'))
+    all false a = first
+    all true a = some (eqb (run (16 - m) r) 0) refl
+      where
+        some : (z : Bool) → eqb (run (16 - m) r) 0 ≡ z → Alike t 1 (drop (cond z 0 (suc (run (16 - m) r))) (c ∷ r)) (drop (cond z 0 (suc (run (16 - m) r))) (c ∷ r'))
+        some true e = first
+        some false e = drop-alike t (16 - m) 1 17 r r' (omega (run-most (16 - m) r)) a
+    go : (b : Bool) → (eqb t.by 3 && eqb c 46) ≡ b → (F (T r) r ≡ F (T r') r') × Alike t 1 (drop (taken_by (F (T r) r).0) (c ∷ r)) (drop (taken_by (F (T r) r).0) (c ∷ r'))
+    go false e =
+        let a : T r ≡ false = grind_qf only (e) in
+        let b : T r' ≡ false = grind_qf only (e) in
+        (ap (λ b. F b r) a ∙ sym (ap (λ b. F b r') b), subst (λ b. Alike t 1 (drop (taken_by (F b r).0) (c ∷ r)) (drop (taken_by (F b r).0) (c ∷ r'))) (sym a) first)
+    go true e =
+        let a : Alike t 17 r r' = h.2 (let g : goes t c ≡ true = grind_qf only (e) in g) in
+        let heads : get r 0 ≡ get r' 0 = (alike-head t 16 r r' a).0 in
+        let few : 16 - m ≤ 17 = omega in
+        ( ap (λ x. F (eqb t.by 3 && eqb c 46 && digit x) r) heads
+            ∙ ap (λ q. cond (T r') (q, grown (16 - m) v r) (0, v)) (run-alike t (16 - m) 17 r r' few a) ∙ ap (λ q. cond (T r') (run (16 - m) r', q) (0, v)) (grown-alike t (16 - m) 17 v r r' few a)
+        , all (T r) a )
+
+-- What `number` goes by: the first byte and the first digit, where the digits begin, how many there are, the value with the decimal places, whether
+-- that is all, and the byte behind it.
+abbrev judged : Way → (last h0 hf f m : ℕ) → ℕ × ℕ → Bool → ℕ → Option (ℕ × ℕ × ℕ)
+judged t last h0 hf f m p e g =
+    when (not (barred t last) && (leb 1 m && leb m 9 && (leb m 1 || not (eqb hf 48))) && (leb (m + p.0) 15 && (not (eqb t.by 3) || e || space g))
+      && ((not (eqb p.0 0) || leb t.least m) && (not (eqb h0 45) || not (eqb p.1 0))))
+      (Some (f + m + cond (eqb p.0 0) 0 (suc p.0), cond (eqb h0 45) (negative p.1) p.1, p.0))
+
+number-is : (t : Way) (last : ℕ) (l : List ℕ) → number t last l ≡ judged t last (get l 0) (get l (from l)) (from l) (many l) (part t l) (leb (length l) (long t l)) (get l (long t l))
+unfolding number good long
+number-is t last l = refl
+
+base : (minus : Bool) (b : List ℕ) → (minus ≡ false → get b 0 ≢ 45) → (from (sign minus ++ b) ≡ cond minus 1 0) × (drop (cond minus 1 0) (sign minus ++ b) ≡ b)
+unfolding from
+base true b other = (refl, refl)
+base false b other = (ap (λ z. cond z 1 0) (let e : eqb (get b 0) 45 ≡ false = (eqb-eq-false_iff (get b 0) 45).1 (other refl) in e), refl)
+
+abbrev tail_of : Way → List ℕ → List ℕ
+tail_of t b = let m = run 10 b in drop (taken_by (fraction t (drop m b) m (grown 10 0 b)).0) (drop m b)
+
+number-view : (t : Way) (last : ℕ) (minus : Bool) (b : List ℕ) → (minus ≡ false → get b 0 ≢ 45) →
+    let m = run 10 b in
+      number t last (sign minus ++ b)
+        ≡ judged t last (get (sign minus ++ b) 0) (get b 0) (cond minus 1 0) m (fraction t (drop m b) m (grown 10 0 b)) (eqb (length (tail_of t b)) 0) (get (tail_of t b) 0)
+unfolding many part long
+number-view t last minus b other =
+    let l = sign minus ++ b in
+    let f = cond minus 1 0 in
+    let m = run 10 b in
+    let p = fraction t (drop m b) m (grown 10 0 b) in
+    let one = base minus b other in
+    let front : drop (from l) l ≡ b = ap (λ f. drop f l) one.0 ∙ one.1 in
+    let ms : many l ≡ m = ap (run 10) front in
+    let ends : from l + many l ≡ f + m = ap (λ f. f + many l) one.0 ∙ ap (λ m. f + m) ms in
+    let behind' : drop (from l + many l) l ≡ drop m b = ap (λ i. drop i l) ends ∙ sym (drop-drop m f l) ∙ ap (drop m) one.1 in
+    let ps : part t l ≡ p = ap (λ r. fraction t r (many l) (grown 10 0 (drop (from l) l))) behind' ∙ ap (λ m. fraction t (drop (run 10 b) b) m (grown 10 0 (drop (from l) l))) ms ∙ ap (λ x. fraction t (drop m b) m (grown 10 0 x)) front in
+    let long' : long t l ≡ (from l + many l) + taken_by p.0 = ap (λ (p : ℕ × ℕ). from l + many l + taken_by p.0) ps in
+    let z : drop (long t l) l ≡ tail_of t b = ap (λ i. drop i l) long' ∙ sym (drop-drop (taken_by p.0) (from l + many l) l) ∙ ap (drop (taken_by p.0)) behind' in
+    let all : leb (length l) (long t l) ≡ eqb (length (tail_of t b)) 0 = none (length l) (long t l) (length (tail_of t b)) (sym (ap length z) ∙ length-drop (long t l) l) in
+    let next : get l (long t l) ≡ get (tail_of t b) 0 = sym (get-drop (long t l) l) ∙ ap (λ l. get l 0) z in
+    let digit' : get l (from l) ≡ get b 0 = sym (get-drop (from l) l) ∙ ap (λ l. get l 0) front in
+    number-is t last l
+      ∙ ap (λ hf. judged t last (get l 0) hf (from l) (many l) (part t l) (leb (length l) (long t l)) (get l (long t l))) digit'
+      ∙ ap (λ f. judged t last (get l 0) (get b 0) f (many l) (part t l) (leb (length l) (long t l)) (get l (long t l))) one.0
+      ∙ ap (λ m. judged t last (get l 0) (get b 0) f m (part t l) (leb (length l) (long t l)) (get l (long t l))) ms
+      ∙ ap (λ p. judged t last (get l 0) (get b 0) f m p (leb (length l) (long t l)) (get l (long t l))) ps
+      ∙ ap (λ e. judged t last (get l 0) (get b 0) f m p e (get l (long t l))) all
+      ∙ ap (λ g. judged t last (get l 0) (get b 0) f m p (eqb (length (tail_of t b)) 0) g) next
+  where
+    none : (n i k : ℕ) → k ≡ n - i → leb n i ≡ eqb k 0
+    none n i k e = grind
+
+-- So texts that are alike begin with the same number, or both with none.
+number-alike : (t : Way) (last : ℕ) (minus : Bool) (b c : List ℕ) → (minus ≡ false → get b 0 ≢ 45) → Alike t 28 b c → number t last (sign minus ++ b) ≡ number t last (sign minus ++ c)
+number-alike t last minus b c other a =
+    let heads : get b 0 ≡ get c 0 = (alike-head t 27 b c a).0 in
+    let m = run 10 b in
+    let v = grown 10 0 b in
+    let ms : m ≡ run 10 c = run-alike t 10 28 b c omega a in
+    let vs : v ≡ grown 10 0 c = grown-alike t 10 28 0 b c omega a in
+    let r : Alike t 18 (drop m b) (drop m c) = drop-alike t 10 18 28 b c (omega (run-most 10 b)) a in
+    let q = fraction-alike t (drop m b) (drop m c) m v r in
+    let p = fraction t (drop m b) m v in
+    let ps : p ≡ fraction t (drop (run 10 c) c) (run 10 c) (grown 10 0 c) = q.0 ∙ ap (λ m. fraction t (drop m c) m v) ms ∙ ap (fraction t (drop (run 10 c) c) (run 10 c)) vs in
+    let zs : drop (taken_by p.0) (drop m c) ≡ tail_of t c = ap (λ m. drop (taken_by p.0) (drop m c)) ms ∙ ap (λ (p : ℕ × ℕ). drop (taken_by p.0) (drop (run 10 c) c)) ps in
+    let ends = alike-head t 0 (tail_of t b) (drop (taken_by p.0) (drop m c)) q.1 in
+    let first : get (sign minus ++ b) 0 ≡ get (sign minus ++ c) 0 = start-same minus heads in
+    let f = cond minus 1 0 in
+    number-view t last minus b other
+      ∙ ap (λ h. judged t last h (get b 0) f m p (eqb (length (tail_of t b)) 0) (get (tail_of t b) 0)) first
+      ∙ ap (λ h. judged t last (get (sign minus ++ c) 0) h f m p (eqb (length (tail_of t b)) 0) (get (tail_of t b) 0)) heads
+      ∙ ap (λ m. judged t last (get (sign minus ++ c) 0) (get c 0) f m p (eqb (length (tail_of t b)) 0) (get (tail_of t b) 0)) ms
+      ∙ ap (λ p. judged t last (get (sign minus ++ c) 0) (get c 0) f (run 10 c) p (eqb (length (tail_of t b)) 0) (get (tail_of t b) 0)) ps
+      ∙ ap (λ e. judged t last (get (sign minus ++ c) 0) (get c 0) f (run 10 c) (fraction t (drop (run 10 c) c) (run 10 c) (grown 10 0 c)) e (get (tail_of t b) 0)) (ends.1 ∙ ap (λ l. eqb (length l) 0) zs)
+      ∙ ap (judged t last (get (sign minus ++ c) 0) (get c 0) f (run 10 c) (fraction t (drop (run 10 c) c) (run 10 c) (grown 10 0 c)) (eqb (length (tail_of t c)) 0)) (ends.0 ∙ ap (λ l. get l 0) zs)
+      ∙ sym (number-view t last minus c (λ e z. other e (heads ∙ z)))
+  where
+    start-same : (minus : Bool) → get b 0 ≡ get c 0 → get (sign minus ++ b) 0 ≡ get (sign minus ++ c) 0
+    start-same true e = refl
+    start-same false e = e
+
+-- ---- what is written stands for the text
+
+write-none : (m : ℕ) (t : Way) (now : Now) → write m t now [] ≡ []
+unfolding write
+write-none zero t now = refl
+write-none (suc m) t now = refl
+
+write-next : (m : ℕ) (t : Way) (now : Now) (c : ℕ) (d : List ℕ) (x : Option (ℕ × ℕ × ℕ)) → number t now.last (c ∷ d) ≡ x →
+    write (suc m) t now (c ∷ d) ≡ (let s = coded t now (c ∷ d) x in s.0 ++ write m t s.1 (drop s.2 (c ∷ d)))
+unfolding write
+write-next m t now c d x e =
+    let f : Option (ℕ × ℕ × ℕ) → List ℕ = λ x. (let s = coded t now (c ∷ d) x in s.0 ++ write m t s.1 (drop s.2 (c ∷ d))) in
+    ap (λ z. cond z [] (f (number t now.last (c ∷ d)))) (longer c d) ∙ ap f e
+
+mark-stays : (t : Way) (c : ℕ) → Marks t → eqb c t.mark ≡ true → goes t c ≡ true → ⊥
+mark-stays t c h e g =
+    let same : c ≡ t.mark = (eqb-eq-true_iff c t.mark).0 e in
+    let ne : t.mark ≢ 46 = h.2 in
+    let no-digit : digit t.mark ≡ false = h.0 in
+    let g' : goes t t.mark ≡ true = ap (goes t) (sym same) ∙ g in
+    ne ((eqb-eq-true_iff t.mark 46).0 (grind_qf only (g', no-digit)))
+
+alike-write : (k m : ℕ) (t : Way) (now : Now) (d : List ℕ) → Marks t → length d ≤ m → number t now.last d ≡ None → Alike t k d (write m t now d)
+unfolding Alike plain
+alike-write zero m t now d h le e = tt
+alike-write (suc k) m t now [] h le e = write-none m t now
+alike-write (suc k) zero t now (c ∷ d) h le e = absurd (omega le)
+alike-write (suc k) (suc m) t now (c ∷ d) h le e =
+    let w = write m t (plain now c) d in
+    go (eqb c t.mark) refl (write-next m t now c d None e) (λ g. alike-write k m t (plain now c) d h (omega le) (number-barred t c d (goes-barred t c g)))
+  where
+    go : (b : Bool) → eqb c t.mark ≡ b → write (suc m) t now (c ∷ d) ≡ plain_text t c ++ write m t (plain now c) d → (goes t c ≡ true → Alike t k d (write m t (plain now c) d)) →
+        (rest : List ℕ) × (write (suc m) t now (c ∷ d) ≡ c ∷ rest) × (goes t c ≡ true → Alike t k d rest)
+    go true b is i = (c ∷ write m t (plain now c) d, is ∙ ap (λ b. cond b [ c, c ] [ c ] ++ write m t (plain now c) d) b, λ g. absurd (mark-stays t c h b g))
+    go false b is i = (write m t (plain now c) d, is ∙ ap (λ b. cond b [ c, c ] [ c ] ++ write m t (plain now c) d) b, i)
+
+digit-goes : (t : Way) (c : ℕ) → digit c ≡ true → goes t c ≡ true
+digit-goes t c e = ap (λ b. b || (eqb t.by 3 && eqb c 46)) e
+
+learned-last : (now : Now) (k v p : ℕ) (text : List ℕ) → 0 < length text → (learned now k v p text).last ≡ get text (length text - 1)
+unfolding learned
+learned-last now k v p text some = ap (λ b. cond b now.last (get text (length text - 1))) (let e : eqb (length text) 0 ≡ false = grind (some) in e)
+
+-- The bytes of the number, and what is behind them.
+number-text : (d : List ℕ) (x : ℕ × ℕ × ℕ) (m : Made d x) → (take x.0 d ≡ shown m.0 m.1 m.2) × (drop x.0 d ≡ m.3)
+number-text d x m =
+    let s = shown m.0 m.1 m.2 in
+    ( ap (λ n. take n d) m.13 ∙ ap (take (length s)) m.4 ∙ take_left s m.3
+    , ap (λ n. drop n d) m.13 ∙ ap (drop (length s)) m.4 ∙ drop_left s m.3 )
+
+after-number : (k n : ℕ) (t : Way) (now : Now) (d : List ℕ) (x : ℕ × ℕ × ℕ) → Marks t → length d ≤ suc n → number t now.last d ≡ Some x → (i v p : ℕ) →
+    Alike t k (drop x.0 d) (write n t (learned now i v p (take x.0 d)) (drop x.0 d))
+after-number k n t now d x h le e i v p =
+    let m = number-made t now.last d x e in
+    let text = take x.0 d in
+    let is = (number-text d x m).0 in
+    let ends = shown-last m.0 m.1 m.2 m.5 m.7 m.6 in
+    let some : 0 < length text = omega (ap length is, ends.0) in
+    let last = (learned now i v p text).last in
+    let digit' : digit last ≡ true = ap digit (learned-last now i v p text some ∙ ap (λ l. get l (length l - 1)) is) ∙ ends.1 in
+    alike-write k n t (learned now i v p text) (drop x.0 d) h (omega (length-drop x.0 d, le, m.13, ends.0)) (number-barred t last (drop x.0 d) (goes-barred t last (digit-goes t last digit')))
+
+alike-nothing : (t : Way) (k : ℕ) (s : List ℕ) → s ≡ [] → Alike t (suc k) [] s
+unfolding Alike
+alike-nothing t k s e = e
+
+-- What is written begins like the text, or with the mark.
+begins : (n : ℕ) (t : Way) (now : Now) (d : List ℕ) → Marks t → length d ≤ n → Alike t 28 d (write n t now d) ⊎ (get (write n t now d) 0 ≡ t.mark)
+begins n t now [] h le = inl (alike-nothing t 27 (write n t now []) (write-none n t now))
+begins zero t now (c ∷ d) h le = absurd (omega le)
+begins (suc n) t now (c ∷ d) h le = go (number t now.last (c ∷ d)) refl
+  where
+    go : (x : Option (ℕ × ℕ × ℕ)) → number t now.last (c ∷ d) ≡ x → Alike t 28 (c ∷ d) (write (suc n) t now (c ∷ d)) ⊎ (get (write (suc n) t now (c ∷ d)) 0 ≡ t.mark)
+    go None e = inl (alike-write 28 (suc n) t now (c ∷ d) h le e)
+    go (Some x) e = either' (eqb (get now.places (slot t now)) (x.2 + 1)) refl
+      where
+        text : List ℕ
+        text = take x.0 (c ∷ d)
+        rest : List ℕ
+        rest = write n t (learned now (slot t now) x.1 (x.2 + 1) text) (drop x.0 (c ∷ d))
+        amount : List ℕ
+        amount = written (above x.1 (get now.values (slot t now))) 0
+        either' : (b : Bool) → eqb (get now.places (slot t now)) (x.2 + 1) ≡ b → Alike t 28 (c ∷ d) (write (suc n) t now (c ∷ d)) ⊎ (get (write (suc n) t now (c ∷ d)) 0 ≡ t.mark)
+        either' true b = inr (ap (λ l. get l 0) (write-next n t now c d (Some x) e ∙ ap (λ b. cond b (t.mark ∷ amount) text ++ rest) b))
+        either' false b =
+            let a = alike-behind t 28 text (drop x.0 (c ∷ d)) rest (after-number 28 n t now (c ∷ d) x h le e (slot t now) x.1 (x.2 + 1)) in
+            inl (subst (λ l. Alike t 28 l (write (suc n) t now (c ∷ d))) (take-append-drop x.0 (c ∷ d))
+              (subst (Alike t 28 (text ++ drop x.0 (c ∷ d))) (sym (write-next n t now c d (Some x) e ∙ ap (λ b. cond b (t.mark ∷ amount) text ++ rest) b)) a))
+
+-- ---- one step
+
+number-empty : (t : Way) (last : ℕ) (l : List ℕ) → many l ≡ 0 → number t last l ≡ None
+unfolding number good
+number-empty t last l e = grind_qf
+
+run-other : (k : ℕ) (l : List ℕ) → digit (get l 0) ≡ false → run k l ≡ 0
+unfolding run
+run-other zero l e = refl
+run-other (suc k) [] e = refl
+run-other (suc k) (c ∷ l) e = ap (λ b. cond b (suc (run k l)) 0) e
+
+-- No number begins with anything but a digit, or a sign and a digit.
+number-other : (t : Way) (last : ℕ) (minus : Bool) (l : List ℕ) → (minus ≡ false → get l 0 ≢ 45) → digit (get l 0) ≡ false → number t last (sign minus ++ l) ≡ None
+unfolding many
+number-other t last minus l other e =
+    let s = sign minus ++ l in
+    let b = base minus l other in
+    number-empty t last s (ap (λ f. run 10 (drop f s)) b.0 ∙ ap (run 10) b.1 ∙ run-other 10 l e)
+
+not-sign : (c : ℕ) → digit c ≡ true → c ≢ 45
+not-sign c h e = absurd (omega (digit-is c h, e))
+
+-- A byte that no number begins with is none before what is written either.
+plain-number : (n : ℕ) (t : Way) (now : Now) (c : ℕ) (d : List ℕ) → Marks t → length d ≤ n → number t now.last (c ∷ d) ≡ None → number t now.last (c ∷ write n t (plain now c) d) ≡ None
+unfolding Alike plain
+plain-number n t now c d h le e = go (digit c) refl (eqb c 45) refl
+  where
+    w : List ℕ
+    w = write n t (plain now c) d
+    go : (b : Bool) → digit c ≡ b → (m : Bool) → eqb c 45 ≡ m → number t now.last (c ∷ w) ≡ None
+    go true is m z =
+        let g = digit-goes t c is in
+        let a = alike-write 27 n t (plain now c) d h le (number-barred t c d (goes-barred t c g)) in
+        sym (number-alike t now.last false (c ∷ d) (c ∷ w) (λ _. not-sign c is) (w, refl, λ _. a)) ∙ e
+    go false is true z =
+        let same : c ≡ 45 = (eqb-eq-true_iff c 45).0 z in
+        ap (λ c. number t now.last (c ∷ w)) same ∙ signed (begins n t (plain now c) d h le) (ap (λ c. number t now.last (c ∷ d)) (sym same) ∙ e)
+      where
+        signed : (Alike t 28 d w ⊎ (get w 0 ≡ t.mark)) → number t now.last (45 ∷ d) ≡ None → number t now.last (45 ∷ w) ≡ None
+        signed (inl a) e = sym (number-alike t now.last true d w (λ z. absurd (cc z)) a) ∙ e
+        signed (inr m) e = number-other t now.last true w (λ z. absurd (cc z)) (ap digit m ∙ h.0)
+    go false is false z = number-other t now.last false (c ∷ w) (λ _. (eqb-eq-false_iff c 45).0 z) is
+
+abbrev marked : Way → List ℕ → Bool
+marked t l = eqb (get l 0) t.mark && ltb 1 (length l) && not (eqb (get l 1) t.mark)
+
+step-is : (t : Way) (room : ℕ) (now : Now) (l : List ℕ) → step t room now l ≡ cond (marked t l) (differs t room now l) (Rattle.differences.specs.found t room now l (number t now.last l))
+unfolding step
+step-is t room now l = refl
+
+stepped-plain : (n room : ℕ) (t : Way) (now : Now) (c : ℕ) (d : List ℕ) → Marks t → length d ≤ n → number t now.last (c ∷ d) ≡ None →
+    step t room now (plain_text t c ++ write n t (plain now c) d) ≡ Some ([ c ], plain now c, length (plain_text t c))
+stepped-plain n room t now c d h le e = go (eqb c t.mark) refl
+  where
+    w : List ℕ
+    w = write n t (plain now c) d
+    go : (b : Bool) → eqb c t.mark ≡ b → step t room now (plain_text t c ++ w) ≡ Some ([ c ], plain now c, length (plain_text t c))
+    go true b =
+        let l = c ∷ (c ∷ w) in
+        let same : c ≡ t.mark = (eqb-eq-true_iff c t.mark).0 b in
+        let doubled : plain_text t c ++ w ≡ l = ap (λ b. cond b [ c, c ] [ c ] ++ w) b in
+        let ne : t.mark ≢ 45 = h.1 in
+        let none : number t now.last l ≡ None = number-other t now.last false l (λ _ z. ne (sym same ∙ z)) (ap digit same ∙ h.0) in
+        ap (step t room now) doubled ∙ step-is t room now l
+          ∙ ap (λ b. cond b (differs t room now l) (Rattle.differences.specs.found t room now l (number t now.last l))) (let e : marked t l ≡ false = grind_qf only (b) in e)
+          ∙ ap (Rattle.differences.specs.found t room now l) none ∙ ap (λ k. Some ([ c ], plain now c, k)) (ap (λ b. cond b 2 1) b ∙ sym (ap (λ b. length (cond b [ c, c ] [ c ])) b))
+    go false b =
+        let l = c ∷ w in
+        let one : plain_text t c ++ w ≡ l = ap (λ b. cond b [ c, c ] [ c ] ++ w) b in
+        ap (step t room now) one ∙ step-is t room now l
+          ∙ ap (λ b. cond b (differs t room now l) (Rattle.differences.specs.found t room now l (number t now.last l))) (let e : marked t l ≡ false = grind_qf only (b) in e)
+          ∙ ap (Rattle.differences.specs.found t room now l) (plain-number n t now c d h le e) ∙ ap (λ k. Some ([ c ], plain now c, k)) (ap (λ b. cond b 2 1) b ∙ sym (ap (λ b. length (cond b [ c, c ] [ c ])) b))
+
+value-small : (d : List ℕ) (x : ℕ × ℕ × ℕ) → Made d x → x.1 < 18446744073709551616
+unfolding negative
+value-small d x m = omega (m.10, go m.0)
+  where
+    u : ℕ
+    u = said 0 (m.1 ++ m.2)
+    few : u < 1000000000000000
+    few = small (m.1 ++ m.2) (digits-append m.1 m.2 m.5 m.6) (omega (length-append m.1 m.2, m.8))
+    go : (b : Bool) → cond b ((18446744073709551616 - u) % 18446744073709551616) u < 18446744073709551616
+    go true = omega
+    go false = omega few
+
+-- What a and b differ by leads from b to a.
+above-back : (a b : ℕ) → a < 18446744073709551616 → (b + above a b) % 18446744073709551616 ≡ a
+unfolding above negative
+above-back a b lt = omega lt
+
+above-small : (a b : ℕ) → above a b < 18446744073709551616
+unfolding above
+above-small a b = omega
+
+negative-small : (v : ℕ) → negative v < 18446744073709551616
+unfolding negative
+negative-small v = omega
+
+negative-twice : (v : ℕ) → v < 18446744073709551616 → 9223372036854775808 ≤ v → negative (negative v) ≡ v
+unfolding negative
+negative-twice v lt high = omega (lt, high)
+
+first-digit : (t z : List ℕ) → Digits t → 1 ≤ length t → digit (get (t ++ z) 0) ≡ true
+first-digit [] z h some = absurd (omega some)
+first-digit (c ∷ t) z h some = h.0
+
+-- A difference is read as what was written, up to z, which doesn't begin with a digit.
+read-back : (v : ℕ) (mark : ℕ) (z : List ℕ) → v < 18446744073709551616 → digit (get z 0) ≡ false →
+    let l = mark ∷ (written v 0 ++ z) in
+    let minus = eqb (get l 1) 45 in
+    let at = cond minus 2 1 in
+    let u = grown (length l) 0 (drop at l) in
+      (cond minus (negative u) u ≡ v) × (at + run (length l) (drop at l) ≡ length (mark ∷ written v 0)) × ((get l 1 ≡ 45) ⊎ (digit (get l 1) ≡ true))
+unfolding written
+read-back v mark z lt other = go (leb 9223372036854775808 v) refl
+  where
+    read : (w u : ℕ) (front : List ℕ) → w < 18446744073709551616 → let t = text w 0 in (u ≡ length front + length (t ++ z)) → (grown u 0 (t ++ z) ≡ w) × (run u (t ++ z) ≡ length t)
+    read w u front lt e =
+        let t = text w 0 in
+        let le : length t ≤ u = omega (e, length-append t z) in
+        (grown-said u 0 t z (text-digits w) le other (omega (text-says w lt, lt)) ∙ text-says w lt, run-said u t z (text-digits w) le other)
+    P : List ℕ → Type 0
+    P s =
+      let l = mark ∷ (s ++ z) in
+      let minus = eqb (get l 1) 45 in
+      let at = cond minus 2 1 in
+      let u = grown (length l) 0 (drop at l) in
+        (cond minus (negative u) u ≡ v) × (at + run (length l) (drop at l) ≡ length (mark ∷ s)) × ((get l 1 ≡ 45) ⊎ (digit (get l 1) ≡ true))
+    go : (b : Bool) → leb 9223372036854775808 v ≡ b → P (cond b (45 ∷ text (negative v) 0) (text v 0))
+    go true b =
+        let w = negative v in
+        let t = text w 0 in
+        let small' : w < 18446744073709551616 = negative-small v in
+        let r = read w (length (mark ∷ (45 ∷ (t ++ z)))) (mark ∷ (45 ∷ [])) small' omega in
+        (ap negative r.0 ∙ negative-twice v lt ((leb-eq-true_iff 9223372036854775808 v).0 b), ap (λ k. 2 + k) r.1 ∙ omega, inl refl)
+    go false b =
+        let t = text v 0 in
+        let r = read v (length (mark ∷ (t ++ z))) (mark ∷ []) lt omega in
+        let first : digit (get (t ++ z) 0) ≡ true = first-digit t z (text-digits v) (text-long v).0 in
+        let plus : eqb (get (t ++ z) 0) 45 ≡ false = (eqb-eq-false_iff (get (t ++ z) 0) 45).1 (not-sign (get (t ++ z) 0) first) in
+        let l = mark ∷ (t ++ z) in
+        let k = length l in
+        ( ap (λ m. (let u = grown k 0 (drop (cond m 2 1) l) in cond m (negative u) u)) plus ∙ r.0
+        , ap (λ m. cond m 2 1 + run k (drop (cond m 2 1) l)) plus ∙ ap (λ n. 1 + n) r.1 ∙ omega
+        , inr first )
+
+written-some : (v : ℕ) → 1 ≤ length (written v 0)
+unfolding written
+written-some v = go (leb 9223372036854775808 v)
+  where
+    go : (b : Bool) → 1 ≤ length (cond b (45 ∷ text (negative v) 0) (text v 0))
+    go true = omega
+    go false = (text-long v).0
+
+mark-other : (t : Way) (c : ℕ) → Marks t → ((c ≡ 45) ⊎ (digit c ≡ true)) → eqb c t.mark ≡ false
+mark-other t c h (inl is) = let ne : t.mark ≢ 45 = h.1 in (eqb-eq-false_iff c t.mark).1 (λ z. ne (sym z ∙ is))
+mark-other t c h (inr is) = (eqb-eq-false_iff c t.mark).1 (λ z. absurd (cc (is, ap digit z ∙ h.0)))
+
+shown-first : (minus : Bool) (a b z : List ℕ) → Digits a → Proper a → (get (shown minus a b ++ z) 0 ≡ 45) ⊎ (digit (get (shown minus a b ++ z) 0) ≡ true)
+shown-first true a b z h p = inl refl
+shown-first false [] b z h p = absurd p
+shown-first false (c ∷ a) b z h p = inr h.0
+
+proper-first : (a z : List ℕ) → Digits a → Proper a → get (a ++ z) 0 ≢ 45
+proper-first [] z h p = absurd p
+proper-first (c ∷ a) z h p = not-sign c h.0
+
+stepped-number : (n room : ℕ) (t : Way) (now : Now) (d : List ℕ) (x : ℕ × ℕ × ℕ) → Marks t → length d ≤ suc n → length d ≤ room → number t now.last d ≡ Some x →
+    let s = coded t now d (Some x) in step t room now (s.0 ++ write n t s.1 (drop x.0 d)) ≡ Some (take x.0 d, s.1, length s.0)
+unfolding differs
+stepped-number n room t now d x h le fits e = go (eqb (get now.places k) (x.2 + 1)) refl
+  where
+    k : ℕ
+    k = slot t now
+    text : List ℕ
+    text = take x.0 d
+    after : Now
+    after = learned now k x.1 (x.2 + 1) text
+    d' : List ℕ
+    d' = drop x.0 d
+    w : List ℕ
+    w = write n t after d'
+    D : ℕ
+    D = above x.1 (get now.values k)
+    m : Made d x
+    m = number-made t now.last d x e
+    said' : List ℕ
+    said' = shown m.0 m.1 m.2
+    is : text ≡ said'
+    is = (number-text d x m).0
+    rest : d' ≡ m.3
+    rest = (number-text d x m).1
+    a : Alike t 28 d' w
+    a = after-number 28 n t now d x h le e k x.1 (x.2 + 1)
+    long : x.0 ≡ length text
+    long = m.13 ∙ sym (ap length is)
+    room' : length text ≤ room
+    room' = omega (long, ap length m.4, length-append said' m.3, m.13, fits)
+    go : (b : Bool) → eqb (get now.places k) (x.2 + 1) ≡ b → (let s = cond (eqb (get now.places k) (x.2 + 1)) (t.mark ∷ written D 0) text in step t room now (s ++ w) ≡ Some (text, after, length s))
+    go false b =
+        let l = text ++ w in
+        let inner = m.1 ++ places_text m.2 in
+        let same : number t now.last l ≡ Some x =
+              ap (λ s. number t now.last (s ++ w)) is ∙ ap (number t now.last) (append_assoc (sign m.0) inner w)
+                ∙ sym (number-alike t now.last m.0 (inner ++ d') (inner ++ w) (λ _ z. proper-first m.1 (places_text m.2 ++ d') m.5 m.7 (ap (λ l. get l 0) (sym (append_assoc m.1 (places_text m.2) d')) ∙ z)) (alike-behind t 28 inner d' w a))
+                ∙ ap (number t now.last) (sym (append_assoc (sign m.0) inner d') ∙ ap (λ r. said' ++ r) rest ∙ sym m.4) ∙ e in
+        let first : eqb (get l 0) t.mark ≡ false = ap (λ s. eqb (get (s ++ w) 0) t.mark) is ∙ mark-other t (get (said' ++ w) 0) h (shown-first m.0 m.1 m.2 w m.5 m.7) in
+        let cut : take x.0 l ≡ text = ap (λ n. take n l) long ∙ take_left text w in
+        ap (λ b. (let s = cond b (t.mark ∷ written D 0) text in step t room now (s ++ w))) b ∙ step-is t room now l
+          ∙ ap (λ b. cond b (differs t room now l) (Rattle.differences.specs.found t room now l (number t now.last l))) (let e : marked t l ≡ false = grind_qf only (first) in e)
+          ∙ ap (Rattle.differences.specs.found t room now l) same
+          ∙ ap (λ b. cond b (Some (take x.0 l, learned now k x.1 (x.2 + 1) (take x.0 l), x.0)) (alone t now (get l 0))) ((leb-eq-true_iff x.0 room).1 (omega (long, room')))
+          ∙ ap (λ s. Some (s, learned now k x.1 (x.2 + 1) s, x.0)) cut ∙ ap (λ n. Some (text, after, n)) long ∙ ap (λ b. Some (text, after, length (cond b (t.mark ∷ written D 0) text))) (sym b)
+    go true b =
+        let l = t.mark ∷ (written D 0 ++ w) in
+        let quiet : digit (get w 0) ≡ false = ap digit (sym ((alike-head t 27 d' w a).0) ∙ ap (λ l. get l 0) rest) ∙ m.12 in
+        let r = read-back D t.mark w (above-small x.1 (get now.values k)) quiet in
+        let minus = eqb (get l 1) 45 in
+        let at = cond minus 2 1 in
+        let u = grown (length l) 0 (drop at l) in
+        let some : 1 ≤ length (written D 0) = written-some D in
+        let first : marked t l ≡ true = grind_qf only (mark-other t (get l 1) h r.2, some, length-append (written D 0) w) in
+        let place : get now.places k ≡ x.2 + 1 = (eqb-eq-true_iff (get now.places k) (x.2 + 1)).0 b in
+        let value : (get now.values k + cond minus (negative u) u) % 18446744073709551616 ≡ x.1 =
+              ap (λ v. (get now.values k + v) % 18446744073709551616) r.0 ∙ above-back x.1 (get now.values k) (value-small d x m) in
+        let F : ℕ → ℕ → ℕ → Option (List ℕ × Now × ℕ) = λ places value read. (let text = written value (places - 1) in when (not (eqb places 0) && leb (length text) room) (Some (text, learned now k value places text, read))) in
+        let G : Bool → List ℕ → Option (List ℕ × Now × ℕ) = λ b s. when b (Some (s, learned now k x.1 (x.2 + 1) s, length (t.mark ∷ written D 0))) in
+        let own : written x.1 (x.2 + 1 - 1) ≡ text = ap (written x.1) (let e : x.2 + 1 - 1 ≡ x.2 = omega in e) ∙ written-same d x m ∙ sym is in
+        let can : (not (eqb (x.2 + 1) 0) && leb (length text) room) ≡ true = grind only (room') in
+        ap (λ b. (let s = cond b (t.mark ∷ written D 0) text in step t room now (s ++ w))) b ∙ step-is t room now l
+          ∙ ap (λ b. cond b (differs t room now l) (Rattle.differences.specs.found t room now l (number t now.last l))) first
+          ∙ ap (λ p. F p ((get now.values k + cond minus (negative u) u) % 18446744073709551616) (at + run (length l) (drop at l))) place
+          ∙ ap (λ v. F (x.2 + 1) v (at + run (length l) (drop at l))) value ∙ ap (F (x.2 + 1) x.1) r.1
+          ∙ ap (λ s. G (not (eqb (x.2 + 1) 0) && leb (length s) room) s) own
+          ∙ ap (λ b. G b text) can ∙ ap (λ b. Some (text, after, length (cond b (t.mark ∷ written D 0) text))) (sym b)
+
+-- ---- the whole text
+
+coded-some : (t : Way) (now : Now) (c : ℕ) (d : List ℕ) (x : Option (ℕ × ℕ × ℕ)) → number t now.last (c ∷ d) ≡ x →
+    let s = coded t now (c ∷ d) x in (1 ≤ length s.0) × (1 ≤ s.2) × (s.2 ≤ length (c ∷ d))
+coded-some t now c d None e = (go (eqb c t.mark), omega, omega)
+  where
+    go : (b : Bool) → 1 ≤ length (cond b [ c, c ] [ c ])
+    go true = omega
+    go false = omega
+coded-some t now c d (Some x) e = (go (eqb (get now.places (slot t now)) (x.2 + 1)), one, fits)
+  where
+    m : Made (c ∷ d) x
+    m = number-made t now.last (c ∷ d) x e
+    one : 1 ≤ x.0
+    one = omega (m.13, (shown-last m.0 m.1 m.2 m.5 m.7 m.6).0)
+    fits : x.0 ≤ length (c ∷ d)
+    fits = omega (m.13, ap length m.4, length-append (shown m.0 m.1 m.2) m.3)
+    go : (b : Bool) → 1 ≤ length (cond b (t.mark ∷ written (above x.1 (get now.values (slot t now))) 0) (take x.0 (c ∷ d)))
+    go true = omega
+    go false = omega (length-take_of_le x.0 (c ∷ d) fits, one)
+
+stepped : (n : ℕ) (t : Way) (now : Now) (c : ℕ) (d : List ℕ) (x : Option (ℕ × ℕ × ℕ)) → Marks t → length d ≤ n → number t now.last (c ∷ d) ≡ x →
+    let s = coded t now (c ∷ d) x in step t (length (c ∷ d)) now (s.0 ++ write n t s.1 (drop s.2 (c ∷ d))) ≡ Some (take s.2 (c ∷ d), s.1, length s.0)
+stepped n t now c d None h le e = stepped-plain n (length (c ∷ d)) t now c d h le e
+stepped n t now c d (Some x) h le e = stepped-number n (length (c ∷ d)) t now (c ∷ d) x h (omega le) (let same : length (c ∷ d) ≤ length (c ∷ d) = omega in same) e
+
+one-back : (m most : ℕ) (t : Way) (now : Now) (c : ℕ) (d : List ℕ) (x : Option (ℕ × ℕ × ℕ)) → Marks t → length d ≤ m → number t now.last (c ∷ d) ≡ x → length (write (suc m) t now (c ∷ d)) ≤ most →
+    ((most : ℕ) → let s = coded t now (c ∷ d) x in let r = drop s.2 (c ∷ d) in length (write m t s.1 r) ≤ most → going most t (length r) s.1 (write m t s.1 r) ≡ Some r) →
+      going most t (length (c ∷ d)) now (write (suc m) t now (c ∷ d)) ≡ Some (c ∷ d)
+one-back m most t now c d x h le e fits more = go most (subst (λ l. length l ≤ most) is fits)
+  where
+    s : List ℕ × Now × ℕ
+    s = coded t now (c ∷ d) x
+    rest : List ℕ
+    rest = drop s.2 (c ∷ d)
+    w : List ℕ
+    w = write m t s.1 rest
+    is : write (suc m) t now (c ∷ d) ≡ s.0 ++ w
+    is = write-next m t now c d x e
+    some : (1 ≤ length s.0) × (1 ≤ s.2) × (s.2 ≤ length (c ∷ d))
+    some = coded-some t now c d x e
+    go : (most : ℕ) → length (s.0 ++ w) ≤ most → going most t (length (c ∷ d)) now (write (suc m) t now (c ∷ d)) ≡ Some (c ∷ d)
+    go zero fits = absurd (omega (fits, length-append s.0 w, some.0))
+    go (suc most) fits =
+        let n = length (c ∷ d) in
+        let head = take s.2 (c ∷ d) in
+        let g : Option (List ℕ) → Option (List ℕ) = λ x. follow x (λ rest. Some (head ++ rest)) in
+        let lh : length head ≡ s.2 = length-take_of_le s.2 (c ∷ d) some.2 in
+        let left : n - length head ≡ length rest = omega (lh, length-drop s.2 (c ∷ d)) in
+        ap (going (suc most) t n now) is
+          ∙ going-next most t n now (s.0 ++ w) (head, s.1, length s.0) omega (omega (length-append s.0 w, some.0)) (stepped m t now c d x h le e)
+          ∙ ap (λ k. g (going most t k s.1 (drop (length s.0) (s.0 ++ w)))) left ∙ ap (λ l. g (going most t (length rest) s.1 l)) (drop_left s.0 w)
+          ∙ ap g (more most (omega (fits, length-append s.0 w, some.0))) ∙ ap Some (take-append-drop s.2 (c ∷ d))
+
+all-back : (m most : ℕ) (t : Way) (now : Now) (d : List ℕ) → Marks t → length d ≤ m → length (write m t now d) ≤ most → going most t (length d) now (write m t now d) ≡ Some d
+all-back m most t now [] h le fits = going-end most t 0 now (write m t now []) (inl refl)
+all-back zero most t now (c ∷ d) h le fits = absurd (omega le)
+all-back (suc m) most t now (c ∷ d) h le fits =
+    let x = number t now.last (c ∷ d) in
+    let s = coded t now (c ∷ d) x in
+    let rest = drop s.2 (c ∷ d) in
+    one-back m most t now c d x h (omega le) refl fits (λ most fits. all-back m most t s.1 rest h (omega (length-drop s.2 (c ∷ d), le, (coded-some t now c d x refl).1)) fits)
+
+-- Any text comes back, whichever of the three places the numbers go by, from however many digits on, whichever bytes they aren't stored behind, and with every mark that is no digit, no minus and no point.
+pub comes-back : (t : Way) (d : List ℕ) → Marks t → restore t (length d) (stored t d) ≡ Some d
+unfolding restore stored
+comes-back t d h = let same : length d ≤ length d = omega in let same' : length (write (length d) t start d) ≤ length (write (length d) t start d) = omega in all-back (length d) (length (write (length d) t start d)) t start d h same same'
+
+-- ---- how
+
+pub put_way : Way → List ℕ → List ℕ
+put_way t rest = put t.by ++ (put t.least ++ (put t.mark ++ (t.codes ++ (put t.size ++ rest))))
+
+pub put_way-append : (t : Way) (a b : List ℕ) → put_way t a ++ b ≡ put_way t (a ++ b)
+unfolding put_way
+put_way-append t a b =
+    append_assoc (put t.by) (put t.least ++ (put t.mark ++ (t.codes ++ (put t.size ++ a)))) b
+      ∙ ap (λ l. put t.by ++ l)
+          (append_assoc (put t.least) (put t.mark ++ (t.codes ++ (put t.size ++ a))) b
+            ∙ ap (λ l. put t.least ++ l)
+                (append_assoc (put t.mark) (t.codes ++ (put t.size ++ a)) b
+                  ∙ ap (λ l. put t.mark ++ l) (append_assoc t.codes (put t.size ++ a) b ∙ ap (λ l. t.codes ++ l) (append_assoc (put t.size) a b))))
+
+-- What the format allows: a sixteenth more than the text at most.
+abbrev pub Fits : ℕ → Way → Type 0
+Fits n t = (1 ≤ t.by) × (t.by ≤ 3) × (t.least ≤ 9) × (t.mark ≤ 255) × (length t.codes ≡ 32) × (t.size ≤ n + n / 16) × (n ≤ 1073741824)
+
+pub way-back : (n : ℕ) (t : Way) (rest : List ℕ) → Fits n t → way n (put_way t rest) ≡ Some (t, rest)
+unfolding way put_way
+way-back n t rest fits =
+    let l4 = put t.size ++ rest in
+    let l3 = t.codes ++ l4 in
+    let l2 = put t.mark ++ l3 in
+    let l1 = put t.least ++ l2 in
+    through (within 1 3 (put t.by ++ l1)) (with_by n) (t.by, l1) (within-put 1 3 t.by l1 fits.0 fits.1 (omega fits.1))
+      ∙ through (within 0 9 l1) (with_least n t.by) (t.least, l2) (within-put 0 9 t.least l2 omega fits.2 (omega fits.2))
+      ∙ through (within 0 255 l2) (with_mark n t.by t.least) (t.mark, l3) (within-put 0 255 t.mark l3 omega fits.3 (omega fits.3))
+      ∙ through (taken 32 l3) (with_codes n t.by t.least t.mark) (t.codes, l4) (taken-back t.codes l4 32 (sym fits.4))
+      ∙ through (within 0 (n + n / 16) l4) (with_size t.by t.least t.mark t.codes) (t.size, rest) (within-put 0 (n + n / 16) t.size rest omega fits.5 (omega (fits.5, fits.6)))

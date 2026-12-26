@@ -1,0 +1,153 @@
+-- Bytes in records, damaged ones too: `restore n l` is the data of n bytes that l begins with, and what comes after it. `reccm_run` of
+-- prototype/fast/reccm.h, as the tree of its decisions, and `cm_decode` of fast.c.
+
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.choices.specs use Tree, ask, bind, byte, decoded, done
+from Rattle.columns.types use Memory, Spot, costs-COST
+pub from Rattle.headers.specs use after, follow, taken, told, value, when, within, Within
+pub from Rattle.reading.specs use some, Long
+pub from Rattle.recent.specs use counted, get, geti, given, level, missed, num, said, squashed, term, w32, w64
+from RattleGenerated.Prelude use None, Option, Some, bit_and, bit_or, bit_xor, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Integer use floor_div
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- one bit
+
+-- What of the first number is above bit k, mixed into it.
+abbrev pub folded : ℕ → ℕ → ℕ
+folded h k = bit_xor h (h / 2 ^ k)
+
+unfoldable pub mixed : ℕ → ℕ → ℕ
+mixed a b = folded (folded (bit_xor (a * 2654435761 % 2 ^ 32) ((b + 2135587861) % 2 ^ 32 * 2246822507 % 2 ^ 32)) 15 * 739982445 % 2 ^ 32) 13
+
+unfoldable pub sixteen : Memory → ℕ → ℕ
+sixteen m h = bit_and h m.mask * 16
+
+unfoldable pub learned : List ℤ → ℕ → ℤ → ℤ → List ℤ
+learned w i st e = set w i (w32 (geti w i +ℤ floor_div (w32 (st *ℤ e)) 16384))
+
+unfoldable pub cost : ℕ → Bool → ℕ
+cost p bit = get costs-COST (cond bit p (4096 - p))
+
+unfoldable pub summed : Memory → ℕ → ℤ → ℤ → ℕ
+summed m w x y = level (w64 (w64 (term m.weights w x +ℤ term m.weights (w + 1) y) +ℤ term m.weights (w + 2) (pos 256)))
+
+unfoldable pub taught : Memory → (a b w : ℕ) → (x y e : ℤ) → Bool → Memory
+taught m a b w x y e bit =
+    record m {
+      counters = counted (counted m.counters a bit 255) b bit 255; weights = learned (learned (learned m.weights w x e) (w + 1) y e) (w + 2) (pos 256) e
+    }
+
+unfoldable pub one : (a b w : ℕ) → Memory → Tree (Bool × ℕ × Memory)
+one a b w m =
+    let x = said m.counters a in
+    let y = said m.counters b in
+    let p = squashed (summed m w x y) in ask p (λ bit. done (bit, cost p bit, taught m a b w x y (missed p bit (pos 48)) bit))
+
+-- ---- one byte
+
+-- k bits more of the byte that begins with `known`, and what they took after `took`.
+unfoldable pub half : (k a b column node known took : ℕ) → Memory → Tree (ℕ × ℕ × Memory)
+half zero a b column node known took m = done (known, took, m)
+half (suc k) a b column node known took m =
+    bind (one (a + node) (b + node) ((known * 64 + column) * 3) m)
+      (λ r. half k a b column (node * 2 + num r.0) (known * 2 + num r.0) (took + r.1) r.2)
+
+abbrev pub eased : ℕ → ℕ → ℕ
+eased before now = cond (ltb now before) (before - (before - now + 7) / 8) (before + (now - before) / 8)
+
+-- The costs, where one of a column's bytes took so much.
+abbrev pub charged : ℕ → ℕ → List ℕ → List ℕ
+charged group took costs = set costs group (eased (get costs group) took)
+
+abbrev pub over_it : Spot → ℕ
+over_it p = mixed 3 (bit_or p.at (p.above * 65536))
+
+abbrev pub beside : Spot → ℕ
+beside p = mixed 6 (bit_or p.at (p.before * 65536))
+
+abbrev pub whole_byte : Spot → ℕ → ℕ × ℕ × Memory → Tree (ℕ × Memory)
+whole_byte p first r = done (r.0 % 256, record r.2 { costs = charged p.group (first + r.1) r.2.costs })
+
+abbrev pub lower : Spot → ℕ × ℕ × Memory → Tree (ℕ × Memory)
+lower p r = bind (half 4 (sixteen r.2 (mixed (over_it p) r.0)) (sixteen r.2 (mixed (beside p) r.0)) p.group 1 r.0 0 r.2) (whole_byte p r.1)
+
+unfoldable pub foretold : Spot → Memory → Tree (ℕ × Memory)
+foretold p m = bind (half 4 (sixteen m (over_it p)) (sixteen m (beside p)) p.group 1 1 0 m) (lower p)
+
+unfoldable pub next : Spot → ℕ → Memory → Tree (ℕ × Memory)
+next p row m = cond (not (eqb (row % 8) 0) && ltb 2048 (get m.costs p.group)) (bind byte (λ c. done (c, m))) (foretold p m)
+
+-- ---- all bytes
+
+-- What stands around the byte after `out`, whose first `from` bytes are none of this data's.
+abbrev pub spot : (columns from at : ℕ) → List ℕ → Spot
+spot columns from at out =
+    let i = length out - from in
+    record {
+      above = cond (leb columns i) (get out (length out - columns)) 0; before = cond (ltb 0 i) (get out (length out - 1)) 0; at = at;
+      group = cond (ltb at 63) at 63
+    }
+
+-- n bytes more, from a column on.
+unfoldable pub all : (n columns from at row : ℕ) → Memory → List ℕ → Tree (List ℕ)
+all zero columns from at row m out = done out
+all (suc n) columns from at row m out =
+    bind (next (spot columns from at out) row m)
+      (λ r. let last = eqb (at + 1) columns in all n columns from (cond last 0 (at + 1)) (cond last ((row + 1) % 8) row) r.1 (out ++ [ r.0 ]))
+
+abbrev pub doubled : (k n all : ℕ) → ℕ
+doubled zero n all = all
+doubled (suc k) n all = doubled k n (cond (leb (all / 2) n) (all * 2) all)
+
+unfoldable pub sixteens : ℕ → ℕ
+sixteens n = doubled 8 n 1024
+
+abbrev pub trios : ℕ → List ℤ
+trios zero = []
+trios (suc i) = trios i ++ [ pos 32768, pos 32768, pos 0 ]
+
+unfoldable pub fresh : ℕ → Memory
+fresh n =
+    record {
+      counters = replicate (sixteens n * 16) 2147483648; mask = sixteens n - 1; weights = trios 16384; costs = replicate 64 1792
+    }
+
+-- ---- the parts
+
+unfoldable pub piece : (n parts each k : ℕ) → ℕ
+piece n parts each k = cond (leb n (k * each)) 0 (cond (ltb (n - k * each) each || eqb k (parts - 1)) (n - k * each) each)
+
+abbrev pub with_stream : (n columns : ℕ) → List ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_stream n columns out d = follow (decoded (all n columns (length out) 0 0 (fresh n) out) d.0) (λ out. Some (out, d.1))
+
+abbrev pub next_part : (k n columns : ℕ) → List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+next_part k n columns sizes each out l = follow (taken (get sizes k) l) (with_stream (piece n (length sizes) each k) columns out)
+
+-- The last j parts.
+unfoldable pub joined : (j n columns : ℕ) → List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+joined zero n columns sizes each out l = Some (out, l)
+joined (suc j) n columns sizes each out l =
+    follow (next_part (length sizes - suc j) n columns sizes each out l) (λ r. joined j n columns sizes each r.0 r.1)
+
+abbrev pub each_part : (n columns parts : ℕ) → ℕ
+each_part n columns parts = (n / parts + columns - 1) / columns * columns
+
+abbrev pub with_sizes : (n columns parts : ℕ) → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_sizes n columns parts sizes = joined parts n columns sizes.0 (each_part n columns parts) [] sizes.1
+
+abbrev pub with_parts : (n columns : ℕ) → ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_parts n columns parts = when (leb (n / parts.0) 268435456) (with_sizes n columns parts.0 (some parts.0 [] parts.1))
+
+abbrev pub with_columns : ℕ → ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_columns n columns = follow (within 1 16 columns.1) (with_parts n columns.0)
+
+unfoldable pub restore : ℕ → List ℕ → Option (List ℕ × List ℕ)
+restore n l = when (ltb n 2147483648) (follow (within 1 1048576 l) (with_columns n))

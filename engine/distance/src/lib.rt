@@ -1,0 +1,631 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sorted data as runs of one byte, coded as in `prototype/fast/dc.h`. The bytes stand in the order in which they come next, so the first of
+//! them is the byte of the next run. Two numbers are read for each run: after how many other bytes this one comes back, if it does, and how
+//! long the run is. Four counters foretell each bit, and weights that learn mix them.
+
+mod curves;
+
+use choices::Source;
+use curves::{RANKS, RANK_WEIGHTS, RATE, RUNS, RUN_WEIGHTS, SQUASH};
+use pixels::{bits_of, float, whole};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from Rattle.choices.specs use Reads, ended, start, walk };
+ghost { from native.List use replicate, set };
+
+/// The whole number below x, or the nearest one that there is.
+#[inline(always)]
+fn below(x: MaybeNan<f32>) -> u32
+    ensures { result ≡ specs.below x }
+{
+    FloatCast::cast(x)
+}
+
+// ---- lists. What isn't there counts as 0, so that no place needs a proof.
+
+#[inline(always)]
+fn at8(l: &[u8], i: usize) -> u8
+    ensures { result ≡ specs.get l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn at32(l: &[u32], i: usize) -> u32
+    ensures { result ≡ specs.get l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn weight(l: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.at l.now i }
+{
+    if i < l.len() { l[i] } else { float(0) }
+}
+
+#[inline(always)]
+fn put8(l: &mut Vec<u8>, i: usize, v: u8)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+#[inline(always)]
+fn put32(l: &mut Vec<u32>, i: usize, v: u32)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+#[inline(always)]
+fn put_weight(l: &mut Vec<MaybeNan<f32>>, i: usize, v: MaybeNan<f32>)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// How many bits a number has.
+#[inline(always)]
+fn size(v: usize) -> usize
+    ensures value { result ≡ specs.size v }
+    ensures few { result ≤ 64 }
+{
+    numbers::size(v as u64) as usize
+}
+
+// ---- one bit
+
+/// What foretells the bits of one of the two numbers.
+#[derive(Drop)]
+pub struct Side {
+    pub own: Vec<u32>, // counters for each byte: a chance of 22 bits, and below it how often it was used
+    pub all: Vec<u32>, // for all bytes
+    pub hashed: Vec<u32>, // by what came before, and by the next byte
+    pub weights: Vec<MaybeNan<f32>>,
+}
+
+/// Where a run finds its counters.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub own: usize,
+    pub state: u32,
+    pub pair: u32,
+    pub set: usize,
+}
+
+/// What a decision hears: four counters, what they say, how much each counts, and what follows, a chance of 4096.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub ca: u32,
+    pub cb: u32,
+    pub cc: u32,
+    pub cd: u32,
+    pub xa: MaybeNan<f32>,
+    pub xb: MaybeNan<f32>,
+    pub xc: MaybeNan<f32>,
+    pub xd: MaybeNan<f32>,
+    pub p: u32,
+}
+
+/// About the logarithm of how many times as likely a 1 is as a 0. The bits of a float are nearly its logarithm.
+#[inline(always)]
+fn said(c: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.said c }
+{
+    let one = whole((c / 1024) as i64) + float(0x44bb8000); // 1500, so that nothing is sure
+    let zero = float(0x4a801770) - one; // 2^22 + 3000
+    let apart = bits_of(one).wrapping_sub(bits_of(zero)).cast_signed();
+    whole(apart as i64) * float(0x34000000)
+}
+
+/// The chance for a weighted sum, from 1 to 4095.
+#[inline(always)]
+fn chance(sum: MaybeNan<f32>) -> u32
+    ensures value { result ≡ specs.chance sum }
+    ensures small { result < 4096 }
+{
+    let d: i32 = FloatCast::cast(sum * float(0x43317218));
+    let l = if d < -2047 { 1 } else if d > 2047 { 4095 } else { (d + 2048) as usize };
+    let p = SQUASH[l];
+    if p < 1 {
+        1
+    } else if p > 4095 {
+        4095
+    } else {
+        p as u32
+    }
+}
+
+/// A counter after a bit; `most` uses are told apart.
+#[inline(always)]
+fn eased(c: u32, bit: bool, most: u32) -> u32
+    requires { most < 1024 }
+    ensures { result ≡ specs.eased c bit most }
+{
+    let q = c / 1024;
+    let n = c % 1024;
+    let rate = float(RATE[if n < 31 { n as usize } else { 31 }]);
+    let q = if bit {
+        let far = 4194303 - q;
+        let step = below(whole(far as i64) * rate);
+        q + if step < far { step } else { far }
+    } else {
+        q.saturating_sub(below(whole(q as i64) * rate))
+    };
+    q * 1024 + if n + 1 < most { n + 1 } else { most }
+}
+
+/// The place of decision `node` among the hashed counters.
+#[inline(always)]
+fn placed(len: usize, key: u32, node: usize) -> usize
+    requires { node < 2 ^ 20 }
+    ensures { result ≡ specs.placed len key node }
+{
+    if len > 0 { key.wrapping_add(node as u32) as usize % len } else { 0 }
+}
+
+/// All that is known of decision `node`, whose weights stand from w on. The order of the sums is C's.
+#[inline(always)]
+fn hear(m: &Side, at: &Spot, node: usize, w: usize) -> Heard
+    requires { specs.Low at.now × (node < 2 ^ 20) × (w < 2 ^ 40) }
+    ensures value { result ≡ specs.hear m.now at.now node w }
+    ensures small { result.p < 4096 }
+{
+    let ca = at32(&m.own, at.own + node);
+    let cb = at32(&m.hashed, placed(m.hashed.len(), at.state, node));
+    let cc = at32(&m.hashed, placed(m.hashed.len(), at.pair, node));
+    let cd = at32(&m.all, node);
+    let (xa, xb, xc, xd) = (said(ca), said(cb), said(cc), said(cd));
+    let sum = ((xa * weight(&m.weights, w) + xc * weight(&m.weights, w + 2)) + (xb * weight(&m.weights, w + 1) + xd * weight(&m.weights, w + 3))) + weight(&m.weights, w + 4);
+    Heard { ca, cb, cc, cd, xa, xb, xc, xd, p: chance(sum) }
+}
+
+#[inline(always)]
+fn lean(l: &mut Vec<MaybeNan<f32>>, i: usize, x: MaybeNan<f32>, e: MaybeNan<f32>)
+    ensures { l.new ≡ specs.leaned l.old i x e }
+{
+    let v = x.mul_add(e, weight(l, i));
+    put_weight(l, i, v);
+}
+
+/// The weights from w on learn from an error e.
+#[inline(always)]
+fn learn_weights(l: &mut Vec<MaybeNan<f32>>, w: usize, h: &Heard, e: MaybeNan<f32>)
+    requires { w < 2 ^ 40 }
+    ensures { l.new ≡ specs.weighed l.old w h.now e }
+{
+    lean(l, w, h.xa, e);
+    lean(l, w + 1, h.xb, e);
+    lean(l, w + 2, h.xc, e);
+    lean(l, w + 3, h.xd, e);
+    lean(l, w + 4, float(0x40053526), e);
+}
+
+/// The hashed counters learn. The two may be the same one: then what the second says stays.
+#[inline(always)]
+fn learn_hashed(l: &mut Vec<u32>, at: &Spot, node: usize, h: &Heard, bit: bool)
+    requires { node < 2 ^ 20 }
+    ensures { l.new ≡ specs.rehashed l.old at.now node h.now bit }
+{
+    let len = l.len();
+    put32(l, placed(len, at.state, node), eased(h.cb, bit, 31));
+    put32(l, placed(len, at.pair, node), eased(h.cc, bit, 30));
+}
+
+/// All that spoke learn from the bit.
+#[inline(always)]
+fn learn(m: &mut Side, at: &Spot, node: usize, w: usize, h: &Heard, bit: bool)
+    requires { specs.Low at.now × (node < 2 ^ 20) × (w < 2 ^ 40) × (h.now.p < 4096) }
+    ensures { m.new ≡ specs.learn m.old at.now node w h.now bit }
+{
+    let e = whole(if bit { 4096 - h.p as i64 } else { 0 - h.p as i64 }) * float(0x35317218);
+    learn_weights(&mut m.weights, w, h, e);
+    put32(&mut m.own, at.own + node, eased(h.ca, bit, 22));
+    learn_hashed(&mut m.hashed, at, node, h, bit);
+    put32(&mut m.all, node, eased(h.cd, bit, 10));
+}
+
+/// The bit of decision `node`, whose weights are those of `class`.
+fn node(s: &mut Source<'_>, m: &mut Side, at: &Spot, node: usize, class: usize) -> bool
+    requires { specs.Low at.now × (node < 2 ^ 20) × (class < 2 ^ 20) }
+    ensures { Reads (specs.node at.now node class m.old) s.old s.new (result, m.new) }
+{
+    let w = (class * 16 + at.set) * 5;
+    let h = hear(m, at, node, w);
+    let bit = s.bit(h.p);
+    learn(m, at, node, w, &h, bit);
+    bit
+}
+
+// ---- numbers
+
+/// Where the decisions of a number stand: those on its bits after the ones on how many it has, by how many they are, up to `cap`.
+#[derive(Clone, Copy)]
+pub struct Plan {
+    pub cap: usize,
+    pub high: usize, // of the three highest bits below the first
+    pub low: usize,
+    pub class: usize,
+}
+
+/// How many bits a number has, from 2 up to `top`.
+fn sized(s: &mut Source<'_>, m: &mut Side, at: &Spot, cap: usize, top: usize) -> usize
+    requires { specs.Low at.now × (cap < 1024) × (top ≤ 64) }
+    ensures reads { Reads (specs.sized (top - 2) at.now cap 2 m.old) s.old s.new (result, m.new) }
+    ensures small { (2 ≤ result) × (result ≤ 64) }
+{
+    let mut e: usize = 2;
+    'size: while e < top {
+        let u = if e - 1 < cap { e - 1 } else { cap };
+        if !node(s, m, at, u, u) {
+            return e;
+        }
+        e += 1;
+    }
+    e
+}
+
+/// The n bits of a number below its highest one.
+fn lower(s: &mut Source<'_>, m: &mut Side, at: &Spot, plan: &Plan, part: usize, n: usize) -> usize
+    requires { specs.Low at.now × specs.Small plan.now × (part < 1024) × (n ≤ 64) }
+    ensures reads { Reads (specs.lower n 0 at.now plan.now part 1 m.old) s.old s.new (result, m.new) }
+    ensures small { result < 2 ^ 32 }
+{
+    let mut v: usize = 1;
+    for i in 0..n {
+        let place = if i < 3 { plan.high + part * 8 + v % 8 } else { plan.low + part + 2 };
+        let class = plan.class + part * 3 + if i < 2 { i } else { 2 };
+        let bit = node(s, m, at, place, class);
+        v = v % 2147483648 * 2 + if bit { 1 } else { 0 };
+    }
+    v
+}
+
+/// A number from 1 on. It has no more bits than `most`.
+fn number(s: &mut Source<'_>, m: &mut Side, at: &Spot, plan: &Plan, most: usize) -> usize
+    requires { specs.Low at.now × specs.Small plan.now }
+    ensures reads { Reads (specs.number at.now plan.now most m.old) s.old s.new (result, m.new) }
+    ensures small { result < 2 ^ 32 }
+{
+    let one = node(s, m, at, 0, 0);
+    if one || most <= 1 {
+        return 1;
+    }
+    let e = sized(s, m, at, plan.cap, size(most));
+    let part = if e < plan.cap { e } else { plan.cap } - 2;
+    lower(s, m, at, plan, part, e - 1)
+}
+
+/// n bits, those of a number below `v`.
+fn plain(s: &mut Source<'_>, m: &mut Side, at: &Spot, n: usize) -> usize
+    requires { specs.Low at.now × (n ≤ 64) }
+    ensures reads { Reads (specs.plain n 0 at.now 1 m.old) s.old s.new (result, m.new) }
+    ensures small { result < 512 }
+{
+    let mut v: usize = 1;
+    for i in 0..n {
+        let bit = node(s, m, at, v % 256 + 96, 33 + i);
+        v = v % 256 * 2 + if bit { 1 } else { 0 };
+    }
+    v
+}
+
+// ---- the order of the bytes
+
+/// How many of the n bytes from `from` on aren't used.
+fn free(used: &[u8], from: usize, n: usize) -> usize
+    requires { from + n ≤ 256 }
+    ensures value { result ≡ specs.free used.now from n }
+    ensures few { result ≤ n }
+{
+    let mut k: usize = 0;
+    for i in 0..n {
+        if at8(used, from + i) == 0 {
+            k += 1;
+        }
+    }
+    k
+}
+
+/// Whether one of the bytes that aren't used is in the second half, where a are free in the first and b in the second.
+fn second(s: &mut Source<'_>, a: usize, b: usize) -> bool
+    requires { (a ≤ 256) × (b ≤ 256) }
+    ensures { Reads (specs.second a b) s.old s.new result }
+{
+    if a == 0 {
+        return true;
+    }
+    if b == 0 {
+        return false;
+    }
+    let p = b * 4096 / (a + b);
+    s.bit(if p < 1 { 1 } else if p > 4095 { 4095 } else { p as u32 })
+}
+
+/// One of the bytes that aren't used, by halves.
+fn named(s: &mut Source<'_>, used: &[u8]) -> usize
+    ensures reads { Reads (specs.halves 8 0 128 used.now) s.old s.new result }
+    ensures small { result < 256 }
+{
+    let mut lo: usize = 0;
+    let mut half: usize = 128;
+    for i in 0..8usize {
+        let a = free(used, lo, half);
+        let b = free(used, lo + half, half);
+        if second(s, a, b) {
+            lo += half;
+        }
+        half /= 2;
+    }
+    lo
+}
+
+/// Eight bits of which nothing is known.
+fn coins(s: &mut Source<'_>) -> usize
+    ensures reads { Reads (specs.coins 8 0) s.old s.new result }
+    ensures small { result < 256 }
+{
+    let mut v: usize = 0;
+    for i in 0..8usize {
+        v = v % 128 * 2 + if s.bit(2048) { 1 } else { 0 };
+    }
+    v
+}
+
+/// Adds the bytes that aren't used.
+fn others(l: &mut Vec<u8>, used: &[u8])
+    ensures { l.new ≡ l.old ++ specs.others 256 used.now }
+{
+    for b in 0..256usize {
+        if at8(used, b) == 0 {
+            l.push(b as u8);
+        }
+    }
+}
+
+/// The first n bytes that occur, in the order in which they do, and then all others.
+fn order(s: &mut Source<'_>, n: usize) -> Vec<u8>
+    ensures { Reads (specs.order n) s.old s.new result }
+{
+    let mut used: Vec<u8> = vec![0; 256];
+    let mut l: Vec<u8> = Vec::new();
+    for j in 0..n {
+        let b = named(s, &used);
+        put8(&mut used, b, 1);
+        l.push(b as u8);
+    }
+    others(&mut l, &used);
+    l
+}
+
+/// Moves the first byte of the list to place v.
+fn back(l: &mut Vec<u8>, v: usize)
+    ensures { l.new ≡ specs.back l.old v }
+{
+    let first = at8(l, 0);
+    for i in 0..v {
+        let b = at8(l, i + 1);
+        put8(l, i, b);
+    }
+    put8(l, v, first);
+}
+
+// ---- the runs
+
+fn mixed(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.mixed a b }
+{
+    let h = a.wrapping_add(0x9E3779B1).wrapping_mul(0x85EBCA6B) ^ b.wrapping_mul(0xC2B2AE35);
+    let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B3C6D);
+    h ^ (h >> 13)
+}
+
+/// Counters that were used n times.
+fn counts(born: &[u16], n: u32) -> Vec<u32>
+    requires { n < 1024 }
+    ensures { result ≡ specs.counts n born.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &p in born {
+        out.push(p as u32 * 65536 + n);
+    }
+    out
+}
+
+/// The same counters for each byte.
+fn copies(one: &[u32]) -> Vec<u32>
+    ensures { result ≡ specs.times 256 one.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for b in 0..256usize {
+        for &p in one {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Adds the five weights of class i.
+fn five(out: &mut Vec<MaybeNan<f32>>, weights: &[u32], i: usize)
+    requires { i < 2 ^ 40 }
+    ensures { out.new ≡ out.old ++ specs.five 5 weights.now i }
+{
+    for k in 0..5usize {
+        out.push(float(at32(weights, i * 5 + k)));
+    }
+}
+
+/// The first weights: for each class 16 times the same five.
+fn sets(weights: &[u32]) -> Vec<MaybeNan<f32>>
+    requires { length weights.now < 2 ^ 40 }
+    ensures { result ≡ specs.sets (length weights.now / 5) weights.now }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..weights.len() / 5 {
+        for j in 0..16usize {
+            five(&mut out, weights, i);
+        }
+    }
+    out
+}
+
+fn side(born: &[u16], weights: &[u32], hashed: usize) -> Side
+    requires { length weights.now < 2 ^ 40 }
+    ensures { result ≡ specs.side born.now weights.now hashed }
+{
+    Side { own: copies(&counts(born, 1)), all: counts(born, 2), hashed: vec![2147483648; hashed], weights: sets(weights) }
+}
+
+/// What came before a run.
+#[derive(Drop)]
+pub struct Past {
+    pub order: Vec<u8>, // the bytes in the order in which they come next
+    pub live: usize,    // how many of them come again
+    pub ranks: Vec<u8>, // for each byte, how many bits its last rank had, or 0 for rank 1
+    pub runs: Vec<u8>,  // and about how many its last runs had
+    pub four: u32,      // the last four ranks, two bits each
+    pub short: u32,     // whether the last four runs were short
+    pub ones: u32,      // whether the last three ranks were 1
+    pub mean: usize,    // of the last ranks, about
+}
+
+/// After how many other bytes the first one comes back; more than there are if it doesn't.
+fn rank(s: &mut Source<'_>, m: &mut Side, p: &Past) -> usize
+    requires { specs.Sane p.now }
+    ensures reads { Reads (specs.rank p.now m.old) s.old s.new (result, m.new) }
+    ensures small { result < 2 ^ 32 }
+{
+    let ch = at8(&p.order, 0) as usize;
+    let last = at8(&p.ranks, ch) as usize;
+    let at = Spot {
+        own: ch * 352,
+        state: mixed(p.four + p.short * 256 + last as u32 * 4096, 1),
+        pair: mixed(ch as u32 + at8(&p.order, 1) as u32 * 256, 2),
+        set: if last < 15 { last } else { 15 },
+    };
+    if p.mean >= 32 {
+        let n = size(p.live.saturating_sub(1));
+        let v = plain(s, m, &at, n);
+        v.saturating_sub(1usize << (if n < 63 { n } else { 63 })) + 1
+    } else {
+        number(s, m, &at, &Plan { cap: 9, high: 16, low: 80, class: 9 }, p.live)
+    }
+}
+
+/// How long the run of ch is, whose rank was v. The order has changed already.
+fn long(s: &mut Source<'_>, m: &mut Side, p: &Past, ch: usize, v: usize, room: usize) -> usize
+    requires { specs.Sane p.now × (ch < 256) }
+    ensures reads { Reads (specs.long p.now ch v room m.old) s.old s.new (result, m.new) }
+    ensures small { result < 2 ^ 32 }
+{
+    let last = at8(&p.runs, ch) as usize;
+    let at = Spot {
+        own: ch * 176,
+        state: mixed(p.ones + p.short * 8 + if v > 7 { 7 } else { v as u32 } * 128 + last as u32 * 1024, 3),
+        pair: mixed(ch as u32 + at8(&p.order, 0) as u32 * 256, 4),
+        set: if last < 15 { last } else { 15 },
+    };
+    number(s, m, &at, &Plan { cap: 17, high: 24, low: 152, class: 18 }, if room < 2147483647 { room } else { 2147483647 })
+}
+
+/// After the rank v of ch, the first byte.
+fn ranked(p: &mut Past, ch: usize, v: usize)
+    requires { specs.Sane p.old × (v < 2 ^ 32) × (1 < p.old.live) }
+    ensures value { p.new ≡ specs.ranked p.old ch v }
+    ensures sane { specs.Sane p.new }
+{
+    p.mean = (p.mean * 124 + v * 4) / 128;
+    put8(&mut p.ranks, ch, if v == 1 { 0 } else { size(v) as u8 });
+    if v >= p.live {
+        p.live -= 1;
+        back(&mut p.order, p.live);
+    } else {
+        back(&mut p.order, v);
+    }
+}
+
+/// After a run of ch, whose rank was v.
+fn ran(p: &mut Past, ch: usize, v: usize, len: usize)
+    requires { specs.Sane p.old }
+    ensures value { p.new ≡ specs.ran p.old ch v len }
+    ensures sane { specs.Sane p.new }
+{
+    let mean = (at8(&p.runs, ch) as usize + 3 * size(len) + 1) / 4;
+    put8(&mut p.runs, ch, mean as u8);
+    p.four = p.four * 4 % 256 + if v < 1 { 3 } else if v < 4 { v as u32 - 1 } else { 3 };
+    p.short = p.short * 2 % 16 + if len < 3 { 1 } else { 0 };
+    p.ones = p.ones * 2 % 8 + if v == 1 { 1 } else { 0 };
+}
+
+/// The next run: how long it is, of the first byte.
+fn run(s: &mut Source<'_>, ranks: &mut Side, runs: &mut Side, p: &mut Past, left: usize) -> usize
+    requires { specs.Sane p.old × (1 < p.old.live) }
+    ensures reads { Reads (specs.run left p.old ranks.old runs.old) s.old s.new (result, p.new, ranks.new, runs.new) }
+    ensures few { result ≤ left }
+    ensures sane { specs.Sane p.new }
+{
+    let ch = at8(&p.order, 0) as usize;
+    let v = rank(s, ranks, p);
+    ranked(p, ch, v);
+    let l = long(s, runs, p, ch, v, left);
+    let len = if l < left { l } else { left };
+    ran(p, ch, v, len);
+    len
+}
+
+/// Adds n times the byte b.
+fn repeat(out: &mut Vec<u8>, b: u8, n: usize)
+    ensures { out.new ≡ out.old ++ replicate n b }
+{
+    for i in 0..n {
+        out.push(b);
+    }
+}
+
+/// How large the hashed tables for n bytes are.
+fn wide(n: usize) -> usize
+    ensures value { result ≡ specs.wide n }
+{
+    let b = size(n);
+    1usize << (if b < 10 { 10 } else if b > 14 { 14 } else { b })
+}
+
+/// The n bytes of a stream, added to `out`. False if it is too short for them.
+pub fn bytes(input: &[u8], n: usize, out: &mut Vec<u8>) -> bool
+    ensures { specs.given result out.new ≡ ended (walk (specs.all n out.old) (start input.now)) }
+{
+    if n == 0 {
+        return true;
+    }
+    let mut s = Source::new(input);
+    let live = coins(&mut s) + 1;
+    let order = order(&mut s, live);
+    let mut ranks = side(&RANKS, &RANK_WEIGHTS, wide(n));
+    let mut runs = side(&RUNS, &RUN_WEIGHTS, wide(n));
+    let mut p = Past { order, live, ranks: vec![0; 256], runs: vec![0; 256], four: 0, short: 0, ones: 0, mean: 0 };
+    let mut left = n;
+    for i in 0..n {
+        if left == 0 || s.over() {
+            break;
+        }
+        let ch = at8(&p.order, 0);
+        if p.live <= 1 {
+            repeat(out, ch, left);
+            break;
+        }
+        let len = run(&mut s, &mut ranks, &mut runs, &mut p, left);
+        repeat(out, ch, len);
+        left -= len;
+    }
+    !s.over()
+}

@@ -1,0 +1,69 @@
+-- How many samples come out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌
+from Rattle.blocks.specs.Steps use and-both, opened, some-same
+from Rattle.blocks.specs.Theorems use followed
+from Rattle.headers.specs use within
+from Rattle.lapped.specs use sound
+from Rattle.lapped.specs.Lengths use sound-fits, sound-rows, total
+from Rattle.lapped.types use Shape, Stretch
+from Rattle.sounds.specs use
+    bytes, follow, front, heard, left, runs, stream, together, trees, value, when, with_head, with_many, with_runs, with_trees
+from Rattle.sounds.types use Front
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use leb, leb-eq-true_iff
+from native.List use drop, length, length-append, length-drop, length-take, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+within-is : (lo hi : ℕ) (l : List ℕ) (got : ℕ × List ℕ) → within lo hi l ≡ Some got → (lo ≤ got.0) × (got.0 ≤ hi)
+unfolding within
+within-is lo hi l got e =
+    let o = opened _ _ got e in
+    let is : value l ≡ got.0 = ap (λ (g : ℕ × List ℕ). g.0) (some-same _ got o.1) in
+    let b = and-both _ _ o.0 in
+    (omega (is, (leb-eq-true_iff lo (value l)).0 b.0), omega (is, (leb-eq-true_iff (value l) hi).0 b.1))
+
+-- What `front` says fits n bytes, and there are samples for each run.
+pub front-fits : (n : ℕ) (l : List ℕ) (got : Front × List ℕ) → front n l ≡ Some got →
+    (got.0.head ≤ n) × (got.0.count ≡ (n - got.0.head) / 2) × (total got.0.sounds ≤ got.0.count) × (length got.0.sounds ≡ length got.0.runs)
+unfolding front
+front-fits n l got e =
+    let h = followed (within 0 n l) (with_head n) got e in
+    let m = followed (within 1 64 h.0.1) (with_many n h.0.0) got h.2 in
+    let t = followed (trees m.0.1) (with_trees n h.0.0 m.0.0) got m.2 in
+    let r = followed (runs m.0.0 ((n - h.0.0) / 2) [] t.0.1) (with_runs n h.0.0 t.0.0) got t.2 in
+    let d = followed (stream r.0.1) (heard n h.0.0 t.0.0 r.0.0) got r.2 in
+    let count = (n - h.0.0) / 2 in
+    let s = followed (sound t.0.0.0 t.0.0.1 count r.0.0 d.0.0) (made h.0.0 count r.0.0 d.0.1) got d.2 in
+    let is = some-same (whole h.0.0 count r.0.0 s.0, d.0.1) got s.2 in
+    subst (λ (got : Front × List ℕ). (got.0.head ≤ n) × (got.0.count ≡ (n - got.0.head) / 2) × (total got.0.sounds ≤ got.0.count) × (length got.0.sounds ≡ length got.0.runs)) is
+      ((within-is 0 n l h.0 h.1).1, refl, sound-fits t.0.0.0 t.0.0.1 count r.0.0 d.0.0 s.0 s.1, sound-rows t.0.0.0 t.0.0.1 count r.0.0 d.0.0 s.0 s.1)
+  where
+    whole : ℕ → ℕ → List Stretch → List (List ℕ) → Front
+    whole h c rs ss = record { head = h; count = c; runs = rs; sounds = ss }
+    made : ℕ → ℕ → List Stretch → List ℕ → List (List ℕ) → Option (Front × List ℕ)
+    made h c rs l ss = Some (whole h c rs ss, l)
+
+pub bytes-length : (l : List ℕ) → length (bytes l) ≡ 2 * length l
+bytes-length [] = refl
+bytes-length (v ∷ l) = omega (bytes-length l)
+
+pub together-length : (rs : List Stretch) (ss : List (List ℕ)) (more : List ℕ) → length ss ≤ length rs → length (together rs ss more) ≡ length more + 2 * total ss
+unfolding together total
+together-length [] [] more le = omega
+together-length [] (s ∷ ss) more le = absurd (omega le)
+together-length (r ∷ rs) [] more le = omega
+together-length (r ∷ rs) (s ∷ ss) more le =
+    let a = take (2 * r.skip) more in
+    let b = drop (2 * r.skip) more in
+    omega
+      (length-append a (bytes s ++ together rs ss b), length-append (bytes s) (together rs ss b), bytes-length s, together-length rs ss b (omega le), length-take (2 * r.skip) more,
+       length-drop (2 * r.skip) more)
+
+-- With the samples that no run covers there are just as many as there have to be.
+pub sounds-length : (n : ℕ) (l : List ℕ) (got : Front × List ℕ) (more : List ℕ) → front n l ≡ Some got → length more ≡ 2 * left got.0 →
+    length (together got.0.runs got.0.sounds more) ≡ 2 * got.0.count
+sounds-length n l got more e m =
+    let f = front-fits n l got e in
+    omega (together-length got.0.runs got.0.sounds more (omega f.3), m, f.2)

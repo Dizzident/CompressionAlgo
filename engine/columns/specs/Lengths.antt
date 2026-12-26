@@ -1,0 +1,85 @@
+-- That the data is as long as it should be.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use decoded
+from Rattle.choices.specs.Always use Always, always-after, always-decoded
+from Rattle.columns.specs use
+    after, all, each_part, follow, fresh, get, joined, next, next_part, piece, restore, spot, taken, value, when, with_columns, with_parts, with_sizes, with_stream
+from Rattle.columns.specs.Steps use filled, filled-all, filled-grows, filled-none, joined-none, joined-next
+from Rattle.columns.types use Memory
+from Rattle.headers.specs use within
+from Rattle.reading.specs use some
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- If something followed, there was something first.
+followed : {A B : Type 0} (x : Option A) (f : A → Option B) (b : B) → follow x f ≡ Some b → (a : A) × (x ≡ Some a) × (f a ≡ Some b)
+followed None f b e = absurd (cc e)
+followed (Some a) f b e = (a, refl, e)
+
+opened : {A : Type 0} (b : Bool) (x : Option A) (a : A) → when b x ≡ Some a → (b ≡ true) × (x ≡ Some a)
+opened true x a e = (refl, e)
+opened false x a e = absurd (cc e)
+
+all-long :
+    (n columns from at row : ℕ) (m : Memory) (out : List ℕ) (size : ℕ) → length out + n ≡ size → Always (λ (r : List ℕ). length r ≡ size) (all n columns from at row m out)
+unfolding all
+all-long zero columns from at row m out size e = omega e
+all-long (suc n) columns from at row m out size e =
+    always-after (λ (r : List ℕ). length r ≡ size) (next (spot columns from at out) row m)
+      (λ (r : ℕ × Memory).
+        let last = eqb (at + 1) columns in all n columns from (cond last 0 (at + 1)) (cond last ((row + 1) % 8) row) r.1 (out ++ [ r.0 ]))
+      (λ r. all-long n columns from _ _ r.1 (out ++ [ r.0 ]) size (omega (e, length-append out [ r.0 ])))
+
+part-long :
+    (k n columns : ℕ) (sizes : List ℕ) (each : ℕ) (out l : List ℕ) (d : List ℕ × List ℕ) → next_part k n columns sizes each out l ≡ Some d →
+      length d.0 ≡ length out + piece n (length sizes) each k
+part-long k n columns sizes each out l d e =
+    let p = piece n (length sizes) each k in
+    let t = followed (taken (get sizes k) l) (with_stream p columns out) d e in
+    let r = followed (decoded (all p columns (length out) 0 0 (fresh p) out) t.0.0) (λ out. Some (out, t.0.1)) d t.2 in
+    ap (λ (d : List ℕ × List ℕ). length d.0) (let same : d ≡ (r.0, t.0.1) = cc (r.2) in same)
+      ∙ always-decoded (λ (r : List ℕ). length r ≡ length out + p) (all p columns (length out) 0 0 (fresh p) out) t.0.0 r.0 (all-long p columns (length out) 0 0 (fresh p) out (length out + p) refl) r.1
+
+joined-long :
+    (j n columns : ℕ) (sizes : List ℕ) (each : ℕ) (out l : List ℕ) (d : List ℕ × List ℕ) → j ≤ length sizes → length out ≡ filled n (length sizes) each (length sizes - j) →
+      joined j n columns sizes each out l ≡ Some d → length d.0 ≡ n
+joined-long zero n columns sizes each out l d le long e =
+    ap (λ (d : List ℕ × List ℕ). length d.0) (let same : d ≡ (out, l) = cc (e, joined-none n columns sizes each out l) in same) ∙ long
+      ∙ filled-all n (length sizes) each (length sizes - 0) omega omega
+joined-long (suc j) n columns sizes each out l d le long e =
+    let k = length sizes - suc j in
+    let r =
+          followed (next_part k n columns sizes each out l) (λ r. joined j n columns sizes each r.0 r.1) d (sym (joined-next j n columns sizes each out l) ∙ e) in
+    joined-long j n columns sizes each r.0.0 r.0.1 d (omega le)
+      (part-long k n columns sizes each out l r.0 r.1 ∙ ap (λ x. x + piece n (length sizes) each k) long ∙ filled-grows n (length sizes) each k (omega le)
+        ∙ ap (filled n (length sizes) each) (let e : suc k ≡ length sizes - j = omega le in e))
+      r.2
+
+some-long : (k : ℕ) (all l : List ℕ) → length (some k all l).0 ≡ length all + k
+unfolding some
+some-long zero all l = omega
+some-long (suc k) all l = omega (some-long k (all ++ [ value l ]) (after l), length-append all [ value l ])
+
+so-many : (k : ℕ) (l : List ℕ) → length (some k [] l).0 ≡ k
+so-many k l = omega (some-long k [] l)
+
+pub exact : (n : ℕ) (l : List ℕ) (d : List ℕ × List ℕ) → restore n l ≡ Some d → length d.0 ≡ n
+unfolding restore within
+exact n l d e =
+    let o = opened (ltb n 2147483648) (follow (within 1 1048576 l) (with_columns n)) d e in
+    let c = followed (within 1 1048576 l) (with_columns n) d o.1 in
+    let p = followed (within 1 16 c.0.1) (with_parts n c.0.0) d c.2 in
+    let q = opened (leb (n / p.0.0) 268435456) (with_sizes n c.0.0 p.0.0 (some p.0.0 [] p.0.1)) d p.2 in
+    let s = some p.0.0 [] p.0.1 in
+    let many : length s.0 ≡ p.0.0 = so-many p.0.0 p.0.1 in
+    let v = value c.0.1 in
+    let i = opened (leb 1 v && leb v 16) (Some (v, after c.0.1)) p.0 p.1 in
+    let one : 1 ≤ p.0.0 = subst (λ (p : ℕ × List ℕ). 1 ≤ p.0) (let same : (v, after c.0.1) ≡ p.0 = cc (i.1) in same) (let few : 1 ≤ v = grind_qf (i.0) in few) in
+    joined-long p.0.0 n c.0.0 s.0 (each_part n c.0.0 p.0.0) [] s.1 d (omega many)
+      (sym (filled-none n (length s.0) (each_part n c.0.0 p.0.0) (omega (many, one))) ∙ ap (filled n (length s.0) (each_part n c.0.0 p.0.0)) (let e : 0 ≡ length s.0 - p.0.0 = omega many in e))
+      q.1

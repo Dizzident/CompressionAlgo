@@ -1,0 +1,311 @@
+-- The trees of `lapped` step by step: what is read after a part of one was.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Reads, Tree, ask, bind, bit, counted, done, number, place, reads-bind, reads-bit, reads-done, reads-then, walk, walk-bind
+from Rattle.choices.types use Source
+from Rattle.lapped.specs use
+    step, follow, onward, stretches, moved, begun, summed, bend, bends, grown, leaf, stair, bent, block, cell, cells, chance, curve, ending, get, halves, hear, kind, learn, length_of, lower, lowers, missed, noted, num, posts, rest, rests, row, sizes,
+    spot, stretched, unwritten, used, value, vote, away, doubt, eased, far, off, sample, trouble, upwards
+from Rattle.lapped.types use Bend, Fork, Heard, Kind, Lapped, Leaf, Next, Row, Run, Shape, Shared, Spot, Stretch, Track
+from Rattle.numbers.specs use size
+from Rattle.numbers.types use Numbers
+use Rattle.waves.specs as wide
+from Rattle.waves.types use Block, Waves
+from RattleGenerated.Prelude use None, Option, Some, pos
+from RattleIeee.Float use Float
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub reads-vote : (s : Spot) (node : ℕ) (k : Kind) (s0 s1 : Source) (b : Bool) → Reads (bit (chance (hear k s node))) s0 s1 b →
+    Reads (vote s node k) s0 s1 (b, learn k s node (hear k s node) (chance (hear k s node)) b)
+unfolding vote
+reads-vote s node k s0 s1 b h =
+    let v = hear k s node in reads-bit (chance v) (λ b. done (b, learn k s node v (chance v) b)) s0 s1 b h ∙ reads-done _ s1
+
+-- ---- how many bits a number has
+
+abbrev pub ends : (d : ℕ) → List ℕ → Next → Bool
+ends d depths now = leb 15 now.leaf || leb (get depths now.leaf) d || leb 31 now.node
+
+pub grown-done : (d : ℕ) (depths : List ℕ) (now : Next) → grown 0 d depths now ≡ leaf now
+unfolding grown
+grown-done d depths now = refl
+
+pub grown-next : (n d : ℕ) (depths : List ℕ) (now : Next) →
+    grown (suc n) d depths now
+      ≡ cond (ends d depths now) (leaf now)
+        ( let a = grown n (suc d) depths (record { leaf = now.leaf; node = now.node + 1 }) in
+          let b = grown n (suc d) depths a.1 in (Fork now.node a.0 b.0, b.1) )
+unfolding grown
+grown-next n d depths now = refl
+
+-- ---- the curve
+
+pub stair-next : (n : ℕ) (up : Bool) (base rest wide y err : ℕ) →
+    stair (suc n) up base rest wide y err
+      ≡ (y % 256)
+        ∷ stair n up base rest wide (cond up ((y + cond (leb wide (err + rest)) (base + 1) base) % 1024) (y - cond (leb wide (err + rest)) (base + 1) base))
+          (cond (leb wide (err + rest)) (err + rest - wide) (err + rest))
+unfolding stair
+stair-next n up base rest wide y err = refl
+
+pub stair-none : (up : Bool) (base rest wide y err : ℕ) → stair 0 up base rest wide y err ≡ []
+unfolding stair
+stair-none up base rest wide y err = refl
+
+pub reads-used : (long : Bool) (j : ℕ) (k : Kind) (s0 s1 : Source) (u : Bool × List ℕ) →
+    Reads (cond (eqb j 0 || eqb j (posts long - 1)) (done (true, k.used)) (counted (j * 4 + get k.on j % 4) 4 k.used)) s0 s1 u →
+    Reads (used long j k) s0 s1 (u.0, record k { used = u.1; on = set k.on j (num u.0) })
+unfolding used
+reads-used long j k s0 s1 u h =
+    reads-bind (cond (eqb j 0 || eqb j (posts long - 1)) (done (true, k.used)) (counted (j * 4 + get k.on j % 4) 4 k.used))
+      (λ u. done (u.0, record k { used = u.1; on = set k.on j (num u.0) })) s0 s1 s1 u _ h (reads-done _ s1)
+
+pub bend-on : (long : Bool) (j : ℕ) (t : Bend) (k k1 : Kind) (n n1 : Numbers) (u : ℕ) (s0 s1 s2 : Source) → Reads (used long j k) s0 s1 (true, k1) →
+    Reads (number (cond long (32 + j) j) n) s1 s2 (u, n1) → Reads (bend long j t k n) s0 s2 (bent long j t k1 u, k1, n1)
+unfolding bend
+bend-on long j t k k1 n n1 u s0 s1 s2 h i =
+    reads-bind (used long j k)
+      (λ u. cond u.0 (bind (number (cond long (32 + j) j) n) (λ r. done (bent long j t u.1 r.0, u.1, r.1))) (done (t, u.1, n))) s0 s1 s2 (true, k1) _ h
+      (reads-bind (number (cond long (32 + j) j) n) (λ r. done (bent long j t k1 r.0, k1, r.1)) s1 s2 s2 (u, n1) _ i (reads-done _ s2))
+
+pub bend-off : (long : Bool) (j : ℕ) (t : Bend) (k k1 : Kind) (n : Numbers) (s0 s1 : Source) → Reads (used long j k) s0 s1 (false, k1) →
+    Reads (bend long j t k n) s0 s1 (t, k1, n)
+unfolding bend
+bend-off long j t k k1 n s0 s1 h =
+    reads-bind (used long j k)
+      (λ u. cond u.0 (bind (number (cond long (32 + j) j) n) (λ r. done (bent long j t u.1 r.0, u.1, r.1))) (done (t, u.1, n))) s0 s1 s1 (false, k1) _ h (reads-done _ s1)
+
+pub bends-next : (m j : ℕ) (long : Bool) (t : Bend) (k : Kind) (n : Numbers) (r : Bend × Kind × Numbers) (s0 s1 : Source) → Reads (bend long j t k n) s0 s1 r →
+    walk (bends (suc m) j long t k n) (place s0) ≡ walk (bends m (suc j) long r.0 r.1 r.2) (place s1)
+unfolding bends
+bends-next m j long t k n r s0 s1 h = reads-then (bend long j t k n) (λ r. bends m (suc j) long r.0 r.1 r.2) s0 s1 r h
+
+pub bends-none : (j : ℕ) (long : Bool) (t : Bend) (k : Kind) (n : Numbers) (s : Source) → Reads (bends 0 j long t k n) s s (t, k, n)
+unfolding bends
+bends-none j long t k n s = reads-done (t, k, n) s
+
+pub curve-end : (long : Bool) (k : Kind) (n : Numbers) (r : Bend × Kind × Numbers) (s0 s1 : Source) →
+    Reads (bends (posts long) 0 long (record { from = 0; y = 0; before = 0; level = [] }) k n) s0 s1 r →
+    Reads (curve long k n) s0 s1 (r.0.level, record r.1 { curve = halves r.0.level ++ [ r.0.y ] }, r.2)
+unfolding curve
+curve-end long k n r s0 s1 h =
+    reads-bind (bends (posts long) 0 long (record { from = 0; y = 0; before = 0; level = [] }) k n)
+      (λ r. done (r.0.level, record r.1 { curve = halves r.0.level ++ [ r.0.y ] }, r.2)) s0 s1 s1 r _ h (reads-done _ s1)
+
+-- ---- numbers
+
+pub length-leaf : (z : ℕ) (s : Spot) (k : Kind) (s0 : Source) → Reads (length_of (Leaf z) s k) s0 s0 (cond (ltb z 16) z 15, k)
+unfolding length_of
+length-leaf z s k s0 = reads-done _ s0
+
+pub length-fork : (node : ℕ) (fewer more : Shape) (s : Spot) (k k1 : Kind) (b : Bool) (r : ℕ × Kind) (s0 s1 s2 : Source) →
+    Reads (vote s (cond (ltb node 32) node 31) k) s0 s1 (b, k1) → Reads (cond b (length_of more s k1) (length_of fewer s k1)) s1 s2 r →
+    Reads (length_of (Fork node fewer more) s k) s0 s2 r
+unfolding length_of
+length-fork node fewer more s k k1 b r s0 s1 s2 h i =
+    reads-bind (vote s (cond (ltb node 32) node 31) k) (λ r. cond r.0 (length_of more s r.1) (length_of fewer s r.1)) s0 s1 s2 (b, k1) r h i
+
+pub reads-lower : (s : Spot) (z i v : ℕ) (k : Kind) (r : Bool × Kind) (s0 s1 : Source) →
+    Reads (cond (ltb i 4) (vote s (32 + z * 8 + v) k) (ask 2048 (λ b. done (b, k)))) s0 s1 r → Reads (lower s z i v k) s0 s1 (v % 32768 * 2 + num r.0, r.1)
+unfolding lower
+reads-lower s z i v k r s0 s1 h =
+    reads-bind (cond (ltb i 4) (vote s (32 + z * 8 + v) k) (ask 2048 (λ b. done (b, k)))) (λ r. done (v % 32768 * 2 + num r.0, r.1)) s0 s1 s1 r _ h (reads-done _ s1)
+
+pub reads-even : (k : Kind) (b : Bool) (s0 s1 : Source) → Reads (bit 2048) s0 s1 b → Reads {A = Bool × Kind} (ask 2048 (λ b. done (b, k))) s0 s1 (b, k)
+reads-even k b s0 s1 h = reads-bit 2048 (λ b. done (b, k)) s0 s1 b h ∙ reads-done _ s1
+
+pub lowers-next : (n : ℕ) (s : Spot) (z i v : ℕ) (k : Kind) (r : ℕ × Kind) (s0 s1 : Source) → Reads (lower s z i v k) s0 s1 r →
+    walk (lowers (suc n) s z i v k) (place s0) ≡ walk (lowers n s z (suc i) r.0 r.1) (place s1)
+unfolding lowers
+lowers-next n s z i v k r s0 s1 h = reads-then (lower s z i v k) (λ r. lowers n s z (suc i) r.0 r.1) s0 s1 r h
+
+pub lowers-none : (s : Spot) (z i v : ℕ) (k : Kind) (s0 : Source) → Reads (lowers 0 s z i v k) s0 s0 (v, k)
+unfolding lowers
+lowers-none s z i v k s0 = reads-done (v, k) s0
+
+pub value-zero : (s : Spot) (z : ℕ) (k : Kind) (s0 : Source) → z ≡ 0 → Reads (value s z k) s0 s0 ((0, false), k)
+unfolding value
+value-zero s z k s0 e =
+    ap (λ b. walk (cond b (done ((0, false), k)) (bind (lowers (z - 1) s z 1 1 k) (λ r. ask 2048 (λ b. done ((r.0, b), r.1))))) (place s0)) ((eqb-eq-true_iff z 0).1 e)
+      ∙ reads-done _ s0
+
+pub value-some : (s : Spot) (z : ℕ) (k : Kind) (r : ℕ × Kind) (b : Bool) (s0 s1 s2 : Source) → 0 < z → Reads (lowers (z - 1) s z 1 1 k) s0 s1 r →
+    Reads (bit 2048) s1 s2 b → Reads (value s z k) s0 s2 ((r.0, b), r.1)
+unfolding value
+value-some s z k r b s0 s1 s2 e h i =
+    ap (λ b. walk (cond b (done ((0, false), k)) (bind (lowers (z - 1) s z 1 1 k) (λ r. ask 2048 (λ b. done ((r.0, b), r.1))))) (place s0)) ((eqb-eq-false_iff z 0).1 omega)
+      ∙ reads-bind (lowers (z - 1) s z 1 1 k) (λ r. ask 2048 (λ b. done ((r.0, b), r.1))) s0 s1 s2 r _ h
+          (reads-bit 2048 (λ b. done ((r.0, b), r.1)) s1 s2 b i ∙ reads-done _ s2)
+
+pub reads-cell : (shape : Shape) (one two : List ℕ) (long : Bool) (l i : ℕ) (t : Row) (k : Kind) (z : ℕ × Kind) (v : (ℕ × Bool) × Kind) (s0 s1 s2 : Source) →
+    let s = spot k.usual t.r one two long i (get k.inv l) in
+    Reads (length_of shape s k) s0 s1 z → Reads (value s z.0 z.1) s1 s2 v → Reads (cell shape one two long l i t k) s0 s2 (noted l i t v.1 v.0.0 v.0.1)
+unfolding cell
+reads-cell shape one two long l i t k z v s0 s1 s2 h j =
+    let s = spot k.usual t.r one two long i (get k.inv l) in
+    reads-bind (length_of shape s k) (λ z. bind (value s z.0 z.1) (λ v. done (noted l i t v.1 v.0.0 v.0.1))) s0 s1 s2 z _ h
+      (reads-bind (value s z.0 z.1) (λ v. done (noted l i t v.1 v.0.0 v.0.1)) s1 s2 s2 v _ j (reads-done _ s2))
+
+pub cells-next : (n i : ℕ) (shape : Shape) (one two : List ℕ) (long : Bool) (level : List ℕ) (t : Row) (k : Kind) (r : Row × Kind) (s0 s1 : Source) →
+    Reads (cell shape one two long (get level i) i t k) s0 s1 r →
+    walk (cells (suc n) i shape one two long level t k) (place s0) ≡ walk (cells n (suc i) shape one two long level r.0 r.1) (place s1)
+unfolding cells
+cells-next n i shape one two long level t k r s0 s1 h =
+    reads-then (cell shape one two long (get level i) i t k) (λ r. cells n (suc i) shape one two long level r.0 r.1) s0 s1 r h
+
+pub cells-none : (i : ℕ) (shape : Shape) (one two : List ℕ) (long : Bool) (level : List ℕ) (t : Row) (k : Kind) (s : Source) →
+    Reads (cells 0 i shape one two long level t k) s s (t, k)
+unfolding cells
+cells-none i shape one two long level t k s = reads-done (t, k) s
+
+pub row-end : (shape : Shape) (one two : List ℕ) (long : Bool) (level : List ℕ) (end : ℕ) (k : Kind) (r : Row × Kind) (s0 s1 : Source) →
+    Reads (cells end 0 shape (sizes one long) (sizes two long) long level (unwritten (sizes one long)) k) s0 s1 r →
+    Reads (row shape one two long level end k) s0 s1 (r.0, record r.1 { usual = cond (ltb 0 end) (set r.1.usual end r.0.held) r.1.usual })
+unfolding row
+row-end shape one two long level end k r s0 s1 h =
+    reads-bind (cells end 0 shape (sizes one long) (sizes two long) long level (unwritten (sizes one long)) k)
+      (λ r. done (r.0, record r.1 { usual = cond (ltb 0 end) (set r.1.usual end r.0.held) r.1.usual })) s0 s1 s1 r _ h (reads-done _ s1)
+
+-- ---- a block
+
+pub reads-block : (shape : Shape) (center : ℕ) (long left : Bool) (k : Kind) (x : Shared) (a : Bool × List ℕ) (b : List ℕ × Kind × Numbers) (c : ℕ × Numbers)
+    (d : Row × Kind) (s0 s1 s2 s3 s4 : Source) →
+    Reads (counted (cond left 2 0 + cond long 1 0) 4 x.types) s0 s1 a → Reads (curve long k x.post) s1 s2 b → Reads (number (cond long 1 0) x.end) s2 s3 c →
+    Reads (row shape x.one x.two long b.0 (ending b.1.end c.0 long * 8) (record b.1 { end = ending b.1.end c.0 long })) s3 s4 d →
+    Reads (block shape center long left k x) s0 s4
+      ( record { center = center; long = long; left = left; right = a.0; q = d.0.q; level = b.0 }
+      , d.1
+      , record x { types = a.1; post = b.2; end = c.1; one = stretched d.0.size long; two = x.one } )
+unfolding block
+reads-block shape center long left k x a b c d s0 s1 s2 s3 s4 ha hb hc hd =
+    let E : (Bool × List ℕ) → (List ℕ × Kind × Numbers) → ℕ × Numbers → Row × Kind → Block × Kind × Shared = λ a b c d.
+          ( record { center = center; long = long; left = left; right = a.0; q = d.0.q; level = b.0 }
+          , d.1
+          , record x { types = a.1; post = b.2; end = c.1; one = stretched d.0.size long; two = x.one } ) in
+    let D : (List ℕ × Kind × Numbers) → ℕ × Numbers → Tree (Row × Kind) = λ b c.
+          row shape x.one x.two long b.0 (ending b.1.end c.0 long * 8) (record b.1 { end = ending b.1.end c.0 long }) in
+    reads-then (counted (cond left 2 0 + cond long 1 0) 4 x.types)
+      (λ a. bind (curve long k x.post) (λ b. bind (number (cond long 1 0) x.end) (λ c. bind (D b c) (λ d. done (E a b c d))))) s0 s1 a ha
+      ∙ (reads-then (curve long k x.post) (λ b. bind (number (cond long 1 0) x.end) (λ c. bind (D b c) (λ d. done (E a b c d)))) s1 s2 b hb
+          ∙ (reads-then (number (cond long 1 0) x.end) (λ c. bind (D b c) (λ d. done (E a b c d))) s2 s3 c hc
+              ∙ (reads-then (D b c) (λ d. done (E a b c d)) s3 s4 d hd ∙ reads-done (E a b c d) s4)))
+
+-- ---- what is left
+
+pub rest-same : (y : Float) (recent : ℕ) (x : Shared) (zero' : List ℕ) (s0 s1 : Source) →
+    Reads (counted (trouble recent * 8 + doubt (off y)) 6 x.zero) s0 s1 (false, zero') → Reads (rest y recent x) s0 s1 ((sample y, 0), record x { zero = zero' })
+unfolding rest
+rest-same y recent x z s0 s1 h =
+    reads-then (counted (trouble recent * 8 + doubt (off y)) 6 x.zero)
+      (λ a. cond a.0 (missed y recent (record x { zero = a.1 })) (done ((sample y, 0), record x { zero = a.1 }))) s0 s1 (false, z) h
+      ∙ reads-done _ s1
+
+pub rest-off : (y : Float) (recent : ℕ) (x : Shared) (zero' : List ℕ) (r : (ℕ × ℕ) × Shared) (s0 s1 s2 : Source) →
+    Reads (counted (trouble recent * 8 + doubt (off y)) 6 x.zero) s0 s1 (true, zero') → Reads (missed y recent (record x { zero = zero' })) s1 s2 r →
+    Reads (rest y recent x) s0 s2 r
+unfolding rest
+rest-off y recent x z r s0 s1 s2 h i =
+    reads-then (counted (trouble recent * 8 + doubt (off y)) 6 x.zero)
+      (λ a. cond a.0 (missed y recent (record x { zero = a.1 })) (done ((sample y, 0), record x { zero = a.1 }))) s0 s1 (true, z) h
+      ∙ i
+
+pub reads-missed : (y : Float) (recent : ℕ) (x : Shared) (a : Bool × List ℕ) (b : ℕ × Numbers) (s0 s1 s2 : Source) →
+    Reads (counted (cond (ltb (trouble recent) 3) (trouble recent) 3) 5 x.sign) s0 s1 a → Reads (number (size (recent / 8) % 32 + 1) x.err) s1 s2 b →
+    Reads (missed y recent x) s0 s2 ((away (upwards (off y) a.0) (sample y) (far b.0), far b.0), record x { sign = a.1; err = b.1 })
+unfolding missed
+reads-missed y recent x a b s0 s1 s2 h i =
+    let E : (Bool × List ℕ) → ℕ × Numbers → (ℕ × ℕ) × Shared = λ a b. ((away (upwards (off y) a.0) (sample y) (far b.0), far b.0), record x { sign = a.1; err = b.1 }) in
+    reads-then (counted (cond (ltb (trouble recent) 3) (trouble recent) 3) 5 x.sign) (λ a. bind (number (size (recent / 8) % 32 + 1) x.err) (λ b. done (E a b))) s0 s1 a h
+      ∙ (reads-then (number (size (recent / 8) % 32 + 1) x.err) (λ b. done (E a b)) s1 s2 b i ∙ reads-done (E a b) s2)
+
+pub rests-next : (n i recent : ℕ) (out : List ℕ) (sum : List Float) (x : Shared) (r : (ℕ × ℕ) × Shared) (s0 s1 : Source) →
+    Reads (rest (wide.at sum i) recent x) s0 s1 r →
+    walk (rests (suc n) i recent out sum x) (place s0) ≡ walk (rests n (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1) (place s1)
+unfolding rests
+rests-next n i recent out sum x r s0 s1 h =
+    reads-then (rest (wide.at sum i) recent x) (λ r. rests n (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1) s0 s1 r h
+
+pub rests-none : (i recent : ℕ) (out : List ℕ) (sum : List Float) (x : Shared) (s : Source) → Reads (rests 0 i recent out sum x) s s (out, x)
+unfolding rests
+rests-none i recent out sum x s = reads-done (out, x) s
+
+-- ---- all of it
+
+pub step-long : (short long : Shape) (t : Track) (l : Lapped) (r : Block × Kind × Shared) (s0 s1 : Source) → t.long ≡ true →
+    Reads (block long t.center true t.left l.long l.shared) s0 s1 r → Reads (step short long t l) s0 s1 (moved t r.0, record l { long = r.1; shared = r.2 })
+unfolding step
+step-long short long t l r s0 s1 e h =
+    ap
+      (λ b. walk
+        (cond b (bind (block long t.center true t.left l.long l.shared) (λ r. done (moved t r.0, record l { long = r.1; shared = r.2 })))
+          (bind (block short t.center false t.left l.short l.shared) (λ r. done (moved t r.0, record l { short = r.1; shared = r.2 })))) (place s0)) e
+      ∙ reads-bind (block long t.center true t.left l.long l.shared) (λ r. done (moved t r.0, record l { long = r.1; shared = r.2 })) s0 s1 s1 r _ h (reads-done _ s1)
+
+pub step-short : (short long : Shape) (t : Track) (l : Lapped) (r : Block × Kind × Shared) (s0 s1 : Source) → t.long ≡ false →
+    Reads (block short t.center false t.left l.short l.shared) s0 s1 r → Reads (step short long t l) s0 s1 (moved t r.0, record l { short = r.1; shared = r.2 })
+unfolding step
+step-short short long t l r s0 s1 e h =
+    ap
+      (λ b. walk
+        (cond b (bind (block long t.center true t.left l.long l.shared) (λ r. done (moved t r.0, record l { long = r.1; shared = r.2 })))
+          (bind (block short t.center false t.left l.short l.shared) (λ r. done (moved t r.0, record l { short = r.1; shared = r.2 })))) (place s0)) e
+      ∙ reads-bind (block short t.center false t.left l.short l.shared) (λ r. done (moved t r.0, record l { short = r.1; shared = r.2 })) s0 s1 s1 r _ h (reads-done _ s1)
+
+pub follow-next : {B : Type 0} (m : ℕ) (short long : Shape) (n : ℕ) (t : Track) (l : Lapped) (r : Track × Lapped) (K : Option (Track × Lapped) → Tree B) (s0 s1 : Source) →
+    t.center ≤ n → Reads (step short long t l) s0 s1 r →
+    walk (bind (follow (suc m) short long n t l) K) (place s0) ≡ walk (bind (follow m short long n r.0 r.1) K) (place s1)
+unfolding follow
+follow-next m short long n t l r K s0 s1 le h =
+    let F : Tree (Option (Track × Lapped)) = bind (step short long t l) (λ r. follow m short long n r.0 r.1) in
+    ap (λ b. walk (bind (cond b (done None) F) K) (place s0)) ((ltb-eq-false_iff n t.center).1 le)
+      ∙ walk-bind F K (place s0)
+      ∙ ap (λ r. walk (K r.value) r.place) (reads-then (step short long t l) (λ r. follow m short long n r.0 r.1) s0 s1 r h)
+      ∙ sym (walk-bind (follow m short long n r.0 r.1) K (place s1))
+
+pub follow-out : (m : ℕ) (short long : Shape) (n : ℕ) (t : Track) (l : Lapped) → n < t.center → follow (suc m) short long n t l ≡ done None
+unfolding follow
+follow-out m short long n t l lt =
+    ap (λ b. cond b (done None) (bind (step short long t l) (λ r. follow m short long n r.0 r.1))) ((ltb-eq-true_iff n t.center).1 lt)
+
+pub follow-none : (short long : Shape) (n : ℕ) (t : Track) (l : Lapped) → follow 0 short long n t l ≡ done (Some (t, l))
+unfolding follow
+follow-none short long n t l = refl
+
+abbrev pub Onward : Type 0
+Onward = ℕ → List (List ℕ) → Lapped → Tree (Option (List (List ℕ)))
+
+abbrev pub later : List Stretch → Shape → Shape → ℕ → Onward
+later rs short long n = λ at all l. stretches rs short long n at all l
+
+pub onward-none : (go : Onward) (from : ℕ) (all : List (List ℕ)) → onward go from all None ≡ done None
+unfolding onward
+onward-none go from all = refl
+
+pub onward-some : (go : Onward) (from : ℕ) (all : List (List ℕ)) (t : Track) (l : Lapped) (b : List ℕ × Shared) (s0 s1 : Source) →
+    let m = summed wide.waves t l in
+    Reads (rests (t.to - from) from 0 [] m.sum m.shared) s0 s1 b →
+    walk (onward go from all (Some (t, l))) (place s0) ≡ walk (go t.to (all ++ [ b.0 ]) (record m { shared = b.1 })) (place s1)
+unfolding onward
+onward-some go from all t l b s0 s1 h =
+    let m = summed wide.waves t l in
+    reads-then (rests (t.to - from) from 0 [] m.sum m.shared) (λ b. go t.to (all ++ [ b.0 ]) (record m { shared = b.1 })) s0 s1 b h
+
+pub stretches-next : (r : Stretch) (rs : List Stretch) (short long : Shape) (n at : ℕ) (all : List (List ℕ)) (l : Lapped) → r.skip ≤ n - at →
+    stretches (r ∷ rs) short long n at all l ≡ bind (follow r.count short long n (begun at r) l) (onward (later rs short long n) (at + r.skip) all)
+unfolding stretches
+stretches-next r rs short long n at all l le =
+    ap (λ b. cond b (done None) (bind (follow r.count short long n (begun at r) l) (onward (later rs short long n) (at + r.skip) all))) ((ltb-eq-false_iff (n - at) r.skip).1 le)
+
+pub stretches-out : (r : Stretch) (rs : List Stretch) (short long : Shape) (n at : ℕ) (all : List (List ℕ)) (l : Lapped) → n - at < r.skip →
+    stretches (r ∷ rs) short long n at all l ≡ done None
+unfolding stretches
+stretches-out r rs short long n at all l lt =
+    ap (λ b. cond b (done None) (bind (follow r.count short long n (begun at r) l) (onward (later rs short long n) (at + r.skip) all))) ((ltb-eq-true_iff (n - at) r.skip).1 lt)
+
+pub stretches-none : (short long : Shape) (n at : ℕ) (all : List (List ℕ)) (l : Lapped) → stretches [] short long n at all l ≡ done (Some all)
+unfolding stretches
+stretches-none short long n at all l = refl

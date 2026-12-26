@@ -1,0 +1,526 @@
+-- The other way: sorting. `comes-back` says that for any data, `unsort` undoes it.
+--
+-- A row is an end of the data and a number: 1 more than the byte before that end, or 0 for the whole data, which has none before it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.circle.specs use link, same, smaller, spot, unsort, walk
+from Rattle.circle.specs.Steps use walk-end, walk-next
+from RattleGenerated.Prelude use None, Option, Some, ⊤, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Row : Type 0
+Row = List ℕ × ℕ
+
+-- ---- the order of ends
+
+-- Whether an end stands before another one. The shorter one does if it is how the other one begins.
+abbrev pub before : List ℕ → List ℕ → Bool
+before [] [] = false
+before [] (b ∷ y) = true
+before (a ∷ x) [] = false
+before (a ∷ x) (b ∷ y) = cond (ltb a b) true (cond (eqb a b) (before x y) false)
+
+pub not-itself : (x : List ℕ) → before x x ≡ false
+not-itself [] = refl
+not-itself (a ∷ x) = grind (not-itself x)
+
+pub one-way : (x y : List ℕ) → before x y ≡ true → before y x ≡ false
+one-way [] [] is = refl
+one-way [] (b ∷ y) is = refl
+one-way (a ∷ x) [] is = absurd (cc is)
+one-way (a ∷ x) (b ∷ y) is = grind (one-way x y, is)
+
+pub on : (x y z : List ℕ) → before x y ≡ true → before y z ≡ true → before x z ≡ true
+on [] [] z a b = absurd (cc a)
+on [] (d ∷ y) [] a b = absurd (cc b)
+on [] (d ∷ y) (e ∷ z) a b = refl
+on (c ∷ x) [] z a b = absurd (cc a)
+on (c ∷ x) (d ∷ y) [] a b = absurd (cc b)
+on (c ∷ x) (d ∷ y) (e ∷ z) a b = grind (on x y z, a, b)
+
+pub either : (x y : List ℕ) → before x y ≡ false → (length x ≡ length y → ⊥) → before y x ≡ true
+either [] [] is apart = absurd (apart refl)
+either [] (b ∷ y) is apart = absurd (cc is)
+either (a ∷ x) [] is apart = refl
+either (a ∷ x) (b ∷ y) is apart = grind (either x y, is, λ (e : length x ≡ length y). apart (ap suc e))
+
+-- ---- sorting
+
+abbrev pub insert : Row → List Row → List Row
+insert e [] = [ e ]
+insert e (f ∷ l) = cond (before e.0 f.0) (e ∷ f ∷ l) (f ∷ insert e l)
+
+-- The whole data becomes an end with the byte c before it.
+abbrev pub marked : ℕ → List Row → List Row
+marked c [] = []
+marked c ((e, zero) ∷ l) = (e, suc c) ∷ marked c l
+marked c ((e, suc d) ∷ l) = (e, suc d) ∷ marked c l
+
+-- All ends of the data, sorted.
+abbrev pub rows : List ℕ → List Row
+rows [] = [ ([], 0) ]
+rows (c ∷ s) = insert (c ∷ s, 0) (marked c (rows s))
+
+-- The bytes before them.
+abbrev pub lefts : List Row → List ℕ
+lefts [] = []
+lefts ((e, zero) ∷ l) = lefts l
+lefts ((e, suc c) ∷ l) = c ∷ lefts l
+
+-- The row of the whole data.
+abbrev pub place : List Row → ℕ
+place [] = 0
+place ((e, zero) ∷ l) = 0
+place ((e, suc c) ∷ l) = suc (place l)
+
+abbrev pub transform : List ℕ → List ℕ
+transform s = lefts (rows s)
+
+abbrev pub row : List ℕ → ℕ
+row s = place (rows s)
+
+-- ---- what holds of all rows, and which rows there are
+
+abbrev pub All : (Row → Type 0) → List Row → Type 0
+All P [] = ⊤
+All P (f ∷ l) = P f × All P l
+
+abbrev pub In : Row → List Row → Type 0
+In f [] = ⊥
+In f (g ∷ l) = (f ≡ g) ⊎ In f l
+
+abbrev pub Sorted : List Row → Type 0
+Sorted [] = ⊤
+Sorted (f ∷ l) = All (λ g. before f.0 g.0 ≡ true) l × Sorted l
+
+-- That no row is that of the whole data, and that one row is, namely that of s.
+abbrev pub NoWhole : List Row → Type 0
+NoWhole = All (λ g. g.1 ≡ 0 → ⊥)
+
+abbrev pub OneWhole : List ℕ → List Row → Type 0
+OneWhole s [] = ⊥
+OneWhole s (f ∷ l) = ((f ≡ (s, 0)) × NoWhole l) ⊎ ((f.1 ≡ 0 → ⊥) × OneWhole s l)
+
+pub each : (P Q : Row → Type 0) → ((f : Row) → P f → Q f) → (l : List Row) → All P l → All Q l
+each P Q f [] a = tt
+each P Q f (g ∷ l) a = (f g a.0, each P Q f l a.1)
+
+pub all-insert : (P : Row → Type 0) (e : Row) (l : List Row) → P e → All P l → All P (insert e l)
+all-insert P e [] here a = (here, tt)
+all-insert P e (f ∷ l) here a =
+    elim (before e.0 f.0) as (λ b. All P (cond b (e ∷ f ∷ l) (f ∷ insert e l))) [
+      | true ↦ (here, a)
+      | false ↦ (a.0, all-insert P e l here a.1)
+      ]
+
+pub of-all : (P : Row → Type 0) (l : List Row) (i : ℕ) (f : Row) → All P l → get_elem? l i ≡ Some f → P f
+of-all P [] i f a is = absurd (cc is)
+of-all P (g ∷ l) zero f a is = subst P (cc is) a.0
+of-all P (g ∷ l) (suc i) f a is = of-all P l i f a.1 is
+
+pub in-insert : (f e : Row) (l : List Row) → In f l → In f (insert e l)
+in-insert f e [] here = absurd here
+in-insert f e (g ∷ l) here =
+    elim (before e.0 g.0) as (λ b. In f (cond b (e ∷ g ∷ l) (g ∷ insert e l))) [
+      | true ↦ inr here
+      | false ↦ elim here [ inl p ↦ inl p | inr later ↦ inr (in-insert f e l later) ]
+      ]
+
+pub the-new : (e : Row) (l : List Row) → In e (insert e l)
+the-new e [] = inl refl
+the-new e (g ∷ l) =
+    elim (before e.0 g.0) as (λ b. In e (cond b (e ∷ g ∷ l) (g ∷ insert e l))) [ true ↦ inl refl | false ↦ inr (the-new e l) ]
+
+pub out-insert : (f e : Row) (l : List Row) → In f (insert e l) → (f ≡ e) ⊎ In f l
+out-insert f e [] = λ here. elim here [ inl p ↦ inl p | inr never ↦ absurd never ]
+out-insert f e (g ∷ l) =
+    elim (before e.0 g.0) as (λ b. In f (cond b (e ∷ g ∷ l) (g ∷ insert e l)) → (f ≡ e) ⊎ In f (g ∷ l)) [
+      | true ↦ λ here. here
+      | false ↦ λ here.
+        elim here [
+          | inl p ↦ inr (inl p)
+          | inr later ↦ elim (out-insert f e l later) [ inl p ↦ inl p | inr old ↦ inr (inr old) ]
+          ]
+      ]
+
+-- ---- sums over rows
+
+abbrev pub sum : (Row → ℕ) → List Row → ℕ
+sum w [] = 0
+sum w (f ∷ l) = w f + sum w l
+
+pub sum-insert : (w : Row → ℕ) (e : Row) (l : List Row) → sum w (insert e l) ≡ w e + sum w l
+sum-insert w e [] = refl
+sum-insert w e (f ∷ l) =
+    elim (before e.0 f.0) as (λ b. sum w (cond b (e ∷ f ∷ l) (f ∷ insert e l)) ≡ w e + (w f + sum w l)) [
+      | true ↦ refl
+      | false ↦ omega (sum-insert w e l)
+      ]
+
+pub sum-same : (v w : Row → ℕ) → ((f : Row) → v f ≡ w f) → (l : List Row) → sum v l ≡ sum w l
+sum-same v w e [] = refl
+sum-same v w e (f ∷ l) = omega (e f, sum-same v w e l)
+
+-- A weight that goes by the end and the byte before it, if there is one.
+abbrev pub by : (List ℕ → ℕ → ℕ) → Row → ℕ
+by v (e, zero) = 0
+by v (e, suc c) = v e c
+
+-- That weight for all ends of s but itself, and any weight of ends for all of them.
+abbrev pub shorter : (List ℕ → ℕ → ℕ) → List ℕ → ℕ
+shorter v [] = 0
+shorter v (c ∷ s) = v s c + shorter v s
+
+abbrev pub ends : (List ℕ → ℕ) → List ℕ → ℕ
+ends u [] = u []
+ends u (c ∷ s) = u (c ∷ s) + ends u s
+
+pub still : (v : List ℕ → ℕ → ℕ) (c : ℕ) (l : List Row) → NoWhole l → sum (by v) (marked c l) ≡ sum (by v) l
+still v c [] a = refl
+still v c ((e, zero) ∷ l) a = absurd (a.0 refl)
+still v c ((e, suc d) ∷ l) a = ap (λ n. v e d + n) (still v c l a.1)
+
+pub one-more : (v : List ℕ → ℕ → ℕ) (c : ℕ) (s : List ℕ) (l : List Row) → OneWhole s l → sum (by v) (marked c l) ≡ v s c + sum (by v) l
+one-more v c s [] a = absurd a
+one-more v c s ((e, zero) ∷ l) a =
+    elim a [
+      | inl p ↦ omega (ap (λ (f : Row). v f.0 c) p.0, still v c l p.1)
+      | inr p ↦ absurd (p.0 refl)
+      ]
+one-more v c s ((e, suc d) ∷ l) a =
+    elim a [
+      | inl p ↦ absurd (cc (ap (λ (f : Row). f.1) p.0))
+      | inr p ↦ omega (one-more v c s l p.1)
+      ]
+
+pub all-marked : (c : ℕ) (l : List Row) → NoWhole (marked c l)
+all-marked c [] = tt
+all-marked c ((e, zero) ∷ l) = (λ p. absurd (cc p), all-marked c l)
+all-marked c ((e, suc d) ∷ l) = (λ p. absurd (cc p), all-marked c l)
+
+pub one-new : (s : List ℕ) (l : List Row) → NoWhole l → OneWhole s (insert (s, 0) l)
+one-new s [] a = inl (refl, tt)
+one-new s (f ∷ l) a =
+    elim (before s f.0) as (λ b. OneWhole s (cond b ((s, 0) ∷ f ∷ l) (f ∷ insert (s, 0) l))) [
+      | true ↦ inl (refl, a)
+      | false ↦ inr (a.0, one-new s l a.1)
+      ]
+
+pub one-whole : (s : List ℕ) → OneWhole s (rows s)
+one-whole [] = inl (refl, tt)
+one-whole (c ∷ s) = one-new (c ∷ s) (marked c (rows s)) (all-marked c (rows s))
+
+pub sum-shorter : (v : List ℕ → ℕ → ℕ) (s : List ℕ) → sum (by v) (rows s) ≡ shorter v s
+sum-shorter v [] = refl
+sum-shorter v (c ∷ s) =
+    omega (sum-insert (by v) (c ∷ s, 0) (marked c (rows s)), one-more v c s (rows s) (one-whole s), sum-shorter v s)
+
+pub ends-marked : (u : List ℕ → ℕ) (c : ℕ) (l : List Row) → sum (λ f. u f.0) (marked c l) ≡ sum (λ f. u f.0) l
+ends-marked u c [] = refl
+ends-marked u c ((e, zero) ∷ l) = ap (λ n. u e + n) (ends-marked u c l)
+ends-marked u c ((e, suc d) ∷ l) = ap (λ n. u e + n) (ends-marked u c l)
+
+pub sum-ends : (u : List ℕ → ℕ) (s : List ℕ) → sum (λ f. u f.0) (rows s) ≡ ends u s
+sum-ends u [] = omega
+sum-ends u (c ∷ s) =
+    sum-insert (λ f. u f.0) (c ∷ s, 0) (marked c (rows s)) ∙ ap (λ n. u (c ∷ s) + n) (ends-marked u c (rows s) ∙ sum-ends u s)
+
+abbrev pub is : Bool → ℕ
+is b = cond b 1 0
+
+-- How many ends stand before c ∷ e: the empty one, those that begin with less than c, and those that begin with c and go on with less than e.
+pub in-front :
+    (c : ℕ) (e s : List ℕ) → ends (λ x. is (before x (c ∷ e))) s ≡ 1 + smaller c s + shorter (λ x d. cond (before x e) (is (eqb d c)) 0) s
+in-front c e [] = refl
+in-front c e (d ∷ s) = grind (in-front c e s)
+
+pub by-smaller : (c : ℕ) (l : List Row) → smaller c (lefts l) ≡ sum (by (λ x d. is (ltb d c))) l
+by-smaller c [] = refl
+by-smaller c ((e, zero) ∷ l) = omega (by-smaller c l)
+by-smaller c ((e, suc d) ∷ l) = ap (λ n. is (ltb d c) + n) (by-smaller c l)
+
+pub shorter-smaller : (c : ℕ) (s : List ℕ) → shorter (λ x d. is (ltb d c)) s ≡ smaller c s
+shorter-smaller c [] = refl
+shorter-smaller c (d ∷ s) = ap (λ n. is (ltb d c) + n) (shorter-smaller c s)
+
+pub by-same : (c : ℕ) (l : List Row) → same c (lefts l) ≡ sum (by (λ x d. is (eqb d c))) l
+by-same c [] = refl
+by-same c ((e, zero) ∷ l) = omega (by-same c l)
+by-same c ((e, suc d) ∷ l) = ap (λ n. is (eqb d c) + n) (by-same c l)
+
+pub by-length : (l : List Row) → length (lefts l) ≡ sum (by (λ x d. 1)) l
+by-length [] = refl
+by-length ((e, zero) ∷ l) = omega (by-length l)
+by-length ((e, suc d) ∷ l) = omega (by-length l)
+
+pub shorter-length : (s : List ℕ) → shorter (λ x d. 1) s ≡ length s
+shorter-length [] = refl
+shorter-length (d ∷ s) = omega (shorter-length s)
+
+pub transform-length : (s : List ℕ) → length (transform s) ≡ length s
+transform-length s = by-length (rows s) ∙ sum-shorter (λ x d. 1) s ∙ shorter-length s
+
+-- ---- the rows are in order
+
+pub sorted-insert : (e : Row) (l : List Row) → All (λ g. length g.0 ≡ length e.0 → ⊥) l → Sorted l → Sorted (insert e l)
+sorted-insert e [] apart s = (tt, tt)
+sorted-insert e (f ∷ l) apart s =
+    elim (before e.0 f.0) as (λ b. before e.0 f.0 ≡ b → Sorted (cond b (e ∷ f ∷ l) (f ∷ insert e l))) [
+      | true ↦ λ yes'.
+        ((yes', each (λ g. before f.0 g.0 ≡ true) (λ g. before e.0 g.0 ≡ true) (λ g after. on e.0 f.0 g.0 yes' after) l s.0), s)
+      | false ↦ λ no'.
+        (all-insert (λ g. before f.0 g.0 ≡ true) e l (either e.0 f.0 no' (λ same'. apart.0 (sym same'))) s.0, sorted-insert e l apart.1 s.1)
+      ] refl
+
+pub all-of-marked : (P : List ℕ → Type 0) (c : ℕ) (l : List Row) → All (λ g. P g.0) l → All (λ g. P g.0) (marked c l)
+all-of-marked P c [] a = tt
+all-of-marked P c ((e, zero) ∷ l) a = (a.0, all-of-marked P c l a.1)
+all-of-marked P c ((e, suc d) ∷ l) a = (a.0, all-of-marked P c l a.1)
+
+pub sorted-marked : (c : ℕ) (l : List Row) → Sorted l → Sorted (marked c l)
+sorted-marked c [] s = tt
+sorted-marked c ((e, zero) ∷ l) s = (all-of-marked (λ x. before e x ≡ true) c l s.0, sorted-marked c l s.1)
+sorted-marked c ((e, suc d) ∷ l) s = (all-of-marked (λ x. before e x ≡ true) c l s.0, sorted-marked c l s.1)
+
+pub no-longer : (s : List ℕ) → All (λ g. length g.0 ≤ length s) (rows s)
+no-longer [] = (omega, tt)
+no-longer (c ∷ s) =
+    all-insert (λ g. length g.0 ≤ suc (length s)) (c ∷ s, 0) (marked c (rows s)) omega
+      (all-of-marked (λ x. length x ≤ suc (length s)) c (rows s)
+        (each (λ g. length g.0 ≤ length s) (λ g. length g.0 ≤ suc (length s)) (λ g h. omega h) (rows s) (no-longer s)))
+
+pub in-order : (s : List ℕ) → Sorted (rows s)
+in-order [] = (tt, tt)
+in-order (c ∷ s) =
+    sorted-insert (c ∷ s, 0) (marked c (rows s))
+      (all-of-marked (λ x. length x ≡ suc (length s) → ⊥) c (rows s)
+        (each (λ g. length g.0 ≤ length s) (λ g. length g.0 ≡ suc (length s) → ⊥) (λ g h e. absurd (omega (h, e))) (rows s) (no-longer s)))
+      (sorted-marked c (rows s) (in-order s))
+
+pub none-before : (w : Row → ℕ) (x : List ℕ) (l : List Row) → All (λ g. before x g.0 ≡ true) l → sum (λ g. cond (before g.0 x) (w g) 0) l ≡ 0
+none-before w x [] a = refl
+none-before w x (g ∷ l) a = omega (ap (λ b. cond b (w g) 0) (one-way x g.0 a.0), none-before w x l a.1)
+
+-- The rows before row i are those whose ends stand before its end.
+pub front-sum :
+    (w : Row → ℕ) (l : List Row) (i : ℕ) (f : Row) → Sorted l → get_elem? l i ≡ Some f → sum (λ g. cond (before g.0 f.0) (w g) 0) l ≡ sum w (take i l)
+front-sum w [] i f s at = absurd (cc at)
+front-sum w (g ∷ l) zero f s at =
+    let e : g ≡ f = cc at in
+    omega
+      (ap (λ b. cond b (w g) 0) (ap (before g.0) (sym (ap (λ (f : Row). f.0) e)) ∙ not-itself g.0), ap (λ (f : Row). sum (λ g. cond (before g.0 f.0) (w g) 0) l) (sym e),
+       none-before w g.0 l s.0)
+front-sum w (g ∷ l) (suc i) f s at =
+    omega (ap (λ b. cond b (w g) 0) (of-all (λ h. before g.0 h.0 ≡ true) l i f s.0 at), front-sum w l i f s.1 at)
+
+-- A row stands where the number of ends before its end says.
+pub found : (l : List Row) (f : Row) → Sorted l → In f l → get_elem? l (sum (λ g. is (before g.0 f.0)) l) ≡ Some f
+found [] f s here = absurd here
+found (g ∷ l) f s (inl e) =
+    let nobody : sum (λ g. is (before g.0 f.0)) (g ∷ l) ≡ 0 =
+          omega
+            (ap is (ap (before g.0) (ap (λ (f : Row). f.0) e) ∙ not-itself g.0), ap (λ (f : Row). sum (λ g. is (before g.0 f.0)) l) e, none-before (λ g. 1) g.0 l s.0) in
+    ap (get_elem? (g ∷ l)) nobody ∙ ap Some (sym e)
+found (g ∷ l) f s (inr later) =
+    let first' : is (before g.0 f.0) ≡ 1 = ap is (all-in (λ h. before g.0 h.0 ≡ true) l f s.0 later) in
+    let next : sum (λ g. is (before g.0 f.0)) (g ∷ l) ≡ suc (sum (λ g. is (before g.0 f.0)) l) = omega first' in
+    ap (get_elem? (g ∷ l)) next ∙ found l f s.1 later
+  where
+    all-in : (P : Row → Type 0) (l : List Row) (f : Row) → All P l → In f l → P f
+    all-in P [] f a here = absurd here
+    all-in P (g ∷ l) f a (inl e) = subst P (sym e) a.0
+    all-in P (g ∷ l) f a (inr later) = all-in P l f a.1 later
+
+-- ---- where the bytes before the rows stand
+
+pub plain-left :
+    (l : List Row) (i : ℕ) (e : List ℕ) (c : ℕ) → NoWhole l → get_elem? l i ≡ Some (e, suc c) →
+      (get_elem? (lefts l) i ≡ Some c) × (lefts (take i l) ≡ take i (lefts l))
+plain-left [] i e c a at = absurd (cc at)
+plain-left ((x, zero) ∷ l) i e c a at = absurd (a.0 refl)
+plain-left ((x, suc d) ∷ l) zero e c a at = (cc at, refl)
+plain-left ((x, suc d) ∷ l) (suc i) e c a at =
+    let rest = plain-left l i e c a.1 at in
+    (rest.0, ap (λ l. d ∷ l) rest.1)
+
+pub spot-next : (row r : ℕ) → (r ≡ row → ⊥) → spot (suc row) (suc r) ≡ suc (spot row r)
+spot-next row r apart = grind
+
+pub left-at :
+    (s : List ℕ) (l : List Row) (i : ℕ) (e : List ℕ) (c : ℕ) → OneWhole s l → get_elem? l i ≡ Some (e, suc c) →
+      (i ≡ place l → ⊥) × (get_elem? (lefts l) (spot (place l) i) ≡ Some c) × (lefts (take i l) ≡ take (spot (place l) i) (lefts l))
+left-at s [] i e c a at = absurd a
+left-at s ((x, zero) ∷ l) zero e c a at = absurd (cc at)
+left-at s ((x, zero) ∷ l) (suc i) e c a at =
+    elim a [
+      | inl p ↦
+        let rest = plain-left l i e c p.1 at in
+        let behind : spot 0 (suc i) ≡ i = grind in
+        (λ q. absurd (omega q), ap (get_elem? (lefts l)) behind ∙ rest.0, rest.1 ∙ ap (λ n. take n (lefts l)) (sym behind))
+      | inr p ↦ absurd (p.0 refl)
+      ]
+left-at s ((x, suc d) ∷ l) zero e c a at =
+    let front : spot (suc (place l)) 0 ≡ 0 = grind in
+    (λ q. absurd (omega q), ap (get_elem? (d ∷ lefts l)) front ∙ cc at, ap (λ n. take n (d ∷ lefts l)) (sym front))
+left-at s ((x, suc d) ∷ l) (suc i) e c a at =
+    elim a [
+      | inl p ↦ absurd (cc (ap (λ (f : Row). f.1) p.0))
+      | inr p ↦
+        let rest = left-at s l i e c p.1 at in
+        let next = spot-next (place l) i rest.0 in
+        (λ q. rest.0 (omega q), ap (get_elem? (d ∷ lefts l)) next ∙ rest.1, ap (λ l. d ∷ l) rest.2 ∙ ap (λ n. take n (d ∷ lefts l)) (sym next))
+      ]
+
+pub no-left : (l : List Row) (i : ℕ) (e : List ℕ) → NoWhole l → get_elem? l i ≡ Some (e, 0) → ⊥
+no-left l i e a at = of-all (λ g. g.1 ≡ 0 → ⊥) l i (e, 0) a at refl
+
+pub whole-at : (s : List ℕ) (l : List Row) (i : ℕ) (e : List ℕ) → OneWhole s l → get_elem? l i ≡ Some (e, 0) → (i ≡ place l) × (e ≡ s)
+whole-at s [] i e a at = absurd a
+whole-at s ((x, zero) ∷ l) zero e a at =
+    elim a [ inl p ↦ (refl, cc (at, ap (λ (f : Row). f.0) p.0)) | inr p ↦ absurd (p.0 refl) ]
+whole-at s ((x, zero) ∷ l) (suc i) e a at = elim a [ inl p ↦ absurd (no-left l i e p.1 at) | inr p ↦ absurd (p.0 refl) ]
+whole-at s ((x, suc d) ∷ l) zero e a at = absurd (cc at)
+whole-at s ((x, suc d) ∷ l) (suc i) e a at =
+    elim a [
+      | inl p ↦ absurd (cc (ap (λ (f : Row). f.1) p.0))
+      | inr p ↦
+        let rest = whole-at s l i e p.1 at in
+        (ap suc rest.0, rest.1)
+      ]
+
+-- ---- from an end to the one that is a byte longer
+
+pub whole-in : (s : List ℕ) (l : List Row) (e : List ℕ) → OneWhole s l → In (e, 0) l → e ≡ s
+whole-in s [] e a here = absurd here
+whole-in s (f ∷ l) e a here =
+    elim a [
+      | inl p ↦ elim here [
+        | inl q ↦ ap (λ (f : Row). f.0) (q ∙ p.0)
+        | inr later ↦ absurd (nowhere l p.1 later)
+        ]
+      | inr p ↦ elim here [
+        | inl q ↦ absurd (p.0 (sym (ap (λ (f : Row). f.1) q)))
+        | inr later ↦ whole-in s l e p.1 later
+        ]
+      ]
+  where
+    nowhere : (l : List Row) → NoWhole l → In (e, 0) l → ⊥
+    nowhere [] a here = here
+    nowhere (g ∷ l) a (inl q) = a.0 (sym (ap (λ (f : Row). f.1) q))
+    nowhere (g ∷ l) a (inr later) = nowhere l a.1 later
+
+pub in-marked : (c : ℕ) (l : List Row) (e : List ℕ) (x : ℕ) → In (e, x) l → (y : ℕ) × In (e, y) (marked c l)
+in-marked c [] e x here = absurd here
+in-marked c ((g, zero) ∷ l) e x (inl p) = (suc c, inl (ap (λ (f : Row). (f.0, suc c)) p))
+in-marked c ((g, suc d) ∷ l) e x (inl p) = (x, inl p)
+in-marked c ((g, zero) ∷ l) e x (inr later) =
+    let rest = in-marked c l e x later in
+    (rest.0, inr rest.1)
+in-marked c ((g, suc d) ∷ l) e x (inr later) =
+    let rest = in-marked c l e x later in
+    (rest.0, inr rest.1)
+
+pub out-marked : (c : ℕ) (l : List Row) (e : List ℕ) (b : ℕ) → In (e, suc b) (marked c l) → In (e, suc b) l ⊎ (In (e, 0) l × (b ≡ c))
+out-marked c [] e b here = absurd here
+out-marked c ((g, zero) ∷ l) e b (inl p) = inr (inl (ap (λ (f : Row). (f.0, 0)) p), cc (ap (λ (f : Row). f.1) p))
+out-marked c ((g, suc d) ∷ l) e b (inl p) = inl (inl p)
+out-marked c ((g, zero) ∷ l) e b (inr later) = elim (out-marked c l e b later) [ inl p ↦ inl (inr p) | inr p ↦ inr (inr p.0, p.1) ]
+out-marked c ((g, suc d) ∷ l) e b (inr later) = elim (out-marked c l e b later) [ inl p ↦ inl (inr p) | inr p ↦ inr (inr p.0, p.1) ]
+
+pub grown : (s e : List ℕ) (c : ℕ) → In (e, suc c) (rows s) → (x : ℕ) × In (c ∷ e, x) (rows s)
+grown [] e c here = elim here [ inl p ↦ absurd (cc (ap (λ (f : Row). f.1) p)) | inr never ↦ absurd never ]
+grown (d ∷ s) e c here =
+    elim (out-insert (e, suc c) (d ∷ s, 0) (marked d (rows s)) here) [
+      | inl p ↦ absurd (cc (ap (λ (f : Row). f.1) p))
+      | inr old ↦ elim (out-marked d (rows s) e c old) [
+        | inl p ↦
+          let longer = grown s e c p in
+          let still' = in-marked d (rows s) (c ∷ e) longer.0 longer.1 in
+          (still'.0, in-insert (c ∷ e, still'.0) (d ∷ s, 0) (marked d (rows s)) still'.1)
+        | inr p ↦
+          let all : c ∷ e ≡ d ∷ s = cc (p.1, whole-in s (rows s) e (one-whole s) p.0) in
+          (0, subst (λ x. In (x, 0) (rows (d ∷ s))) (sym all) (the-new (d ∷ s, 0) (marked d (rows s))))
+        ]
+      ]
+
+pub empty-in : (s : List ℕ) → (x : ℕ) × In ([], x) (rows s)
+empty-in [] = (0, inl refl)
+empty-in (d ∷ s) =
+    let old = empty-in s in
+    let still' = in-marked d (rows s) [] old.0 old.1 in
+    (still'.0, in-insert ([], still'.0) (d ∷ s, 0) (marked d (rows s)) still'.1)
+
+pub short-in : (n : ℕ) (l : List Row) (f : Row) → All (λ g. length g.0 ≤ n) l → In f l → length f.0 ≤ n
+short-in n [] f a here = absurd here
+short-in n (g ∷ l) f a (inl p) = subst (λ (f : Row). length f.0 ≤ n) (sym p) a.0
+short-in n (g ∷ l) f a (inr later) = short-in n l f a.1 later
+
+-- An end as long as the data is the data.
+pub all-of-it : (s e : List ℕ) (x : ℕ) → In (e, x) (rows s) → length e ≡ length s → x ≡ 0
+all-of-it [] e x here long = elim here [ inl p ↦ ap (λ (f : Row). f.1) p | inr never ↦ absurd never ]
+all-of-it (d ∷ s) e x here long =
+    elim (out-insert (e, x) (d ∷ s, 0) (marked d (rows s)) here) [
+      | inl p ↦ ap (λ (f : Row). f.1) p
+      | inr old ↦
+        absurd (omega (long, short-in (length s) (marked d (rows s)) (e, x) (all-of-marked (λ x. length x ≤ length s) d (rows s) (no-longer s)) old))
+      ]
+
+-- ---- the way back
+
+abbrev pub rank : List ℕ → List ℕ → ℕ
+rank s e = sum (λ g. is (before g.0 e)) (rows s)
+
+abbrev pub fronts : List ℕ → ℕ → List ℕ → ℕ → ℕ
+fronts e c x d = cond (before x e) (is (eqb d c)) 0
+
+pub same-front : (e : List ℕ) (c : ℕ) (g : Row) → by (fronts e c) g ≡ cond (before g.0 e) (by (λ x d. is (eqb d c)) g) 0
+same-front e c (x, zero) = elim (before x e) as (λ b. ◌≡◌ {A = ℕ} 0 (cond b 0 0)) [ true ↦ refl | false ↦ refl ]
+same-front e c (x, suc d) = refl
+
+-- `link` leads from the row of an end to that of the end that is a byte longer.
+pub link-right :
+    (s e : List ℕ) (c i : ℕ) → get_elem? (rows s) i ≡ Some (e, suc c) → rank s (c ∷ e) ≡ link (transform s) (spot (row s) i) c
+unfolding link
+link-right s e c i at =
+    let l = rows s in
+    let low : smaller c s ≡ smaller c (transform s) =
+          sym (shorter-smaller c s) ∙ sym (sum-shorter (λ x d. is (ltb d c)) s) ∙ sym (by-smaller c l) in
+    let equal : shorter (fronts e c) s ≡ same c (take (spot (row s) i) (transform s)) =
+          sym (sum-shorter (fronts e c) s) ∙ sum-same (by (fronts e c)) (λ g. cond (before g.0 e) (by (λ x d. is (eqb d c)) g) 0) (same-front e c) l
+            ∙ front-sum (by (λ x d. is (eqb d c))) l i (e, suc c) (in-order s) at ∙ sym (by-same c (take i l))
+            ∙ ap (same c) (left-at s l i e c (one-whole s) at).2 in
+    omega (sum-ends (λ x. is (before x (c ∷ e))) s, in-front c e s, low, equal)
+
+pub back-from :
+    (s : List ℕ) (k r : ℕ) (e : List ℕ) (x : ℕ) → In (e, x) (rows s) → r ≡ rank s e → length e + k ≡ length s → walk (transform s) (row s) k r e ≡ Some s
+back-from s zero r e x here is-r long =
+    let whole : x ≡ 0 = all-of-it s e x here (omega long) in
+    let at : get_elem? (rows s) r ≡ Some (e, 0) =
+          ap (get_elem? (rows s)) is-r ∙ found (rows s) (e, x) (in-order s) here ∙ ap (λ x. Some (e, x)) whole in
+    let place' = whole-at s (rows s) r e (one-whole s) at in
+    walk-end (transform s) (row s) r e place'.0 ∙ ap Some place'.1
+back-from s (suc k) r e zero here is-r long = absurd (omega (long, ap length (whole-in s (rows s) e (one-whole s) here)))
+back-from s (suc k) r e (suc c) here is-r long =
+    let at : get_elem? (rows s) r ≡ Some (e, suc c) = ap (get_elem? (rows s)) is-r ∙ found (rows s) (e, suc c) (in-order s) here in
+    let byte = left-at s (rows s) r e c (one-whole s) at in
+    let longer = grown s e c here in
+    walk-next (transform s) (row s) k r e c byte.0 byte.1
+      ∙ back-from s k (link (transform s) (spot (row s) r) c) (c ∷ e) longer.0 longer.1 (sym (link-right s e c r at)) (omega long)
+
+pub first-row : (l : List Row) → sum (λ g. is (before g.0 [])) l ≡ 0
+first-row [] = refl
+first-row (([], x) ∷ l) = omega (first-row l)
+first-row ((a ∷ e, x) ∷ l) = omega (first-row l)
+
+-- Any data comes back from the bytes before its sorted ends and the row of the whole.
+pub comes-back : (s : List ℕ) → unsort (transform s) (row s) ≡ Some s
+unfolding unsort
+comes-back s =
+    let start = empty-in s in
+    ap (λ n. walk (transform s) (row s) n 0 []) (transform-length s)
+      ∙ back-from s (length s) 0 [] start.0 start.1 (sym (first-row (rows s))) omega

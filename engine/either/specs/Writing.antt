@@ -1,0 +1,114 @@
+-- The other way: any fewer than 2^31 bytes have a stream that gives them, in each of the modes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.either.specs use after, ahead, follow, restore, value
+from Rattle.last.specs.Writing use Bytes, bytes-append
+use Rattle.parted.specs as parted
+use Rattle.parted.specs.Writing as parts
+use Rattle.sorted.specs as sorted
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use leb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, reverse, reverse-cons, reverse-reverse, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- turned round
+
+abbrev pub order : Bool → List ℕ → List ℕ
+order back s = cond back (reverse s) s
+
+order-long : (back : Bool) (s : List ℕ) → length (order back s) ≡ length s
+order-long false s = refl
+order-long true [] = refl
+order-long true (x ∷ s) = ap length (reverse-cons x s) ∙ length-append (reverse s) [ x ] ∙ omega (order-long true s)
+
+order-bytes : (back : Bool) (s : List ℕ) → Bytes s → Bytes (order back s)
+order-bytes false s h = h
+order-bytes true [] h = tt
+order-bytes true (x ∷ s) h = subst Bytes (sym (reverse-cons x s)) (bytes-append (reverse s) [ x ] (order-bytes true s h.1) (h.0, tt))
+
+order-back : (back : Bool) (s : List ℕ) → order back (order back s) ≡ s
+order-back false s = refl
+order-back true s = reverse-reverse s
+
+-- ---- by last bytes
+
+abbrev pub mode_of : Bool → ℕ → ℕ
+mode_of back list = cond back 8 3 + list
+
+chosen :
+    (b : Bool) (list : ℕ) → list < 5 → (n : ℕ) (other : Option (List ℕ × List ℕ)) (l : List ℕ) →
+      cond (ltb (mode_of b list) 3) other (cond (ltb 12 (mode_of b list)) None (follow (parted.restore n ((mode_of b list - 3) % 5) l) (ahead (ltb 7 (mode_of b list)))))
+        ≡ follow (parted.restore n list l) (ahead b)
+chosen b list five n other l =
+    let one : ltb (mode_of b list) 3 ≡ false = low b in
+    let two : ltb 12 (mode_of b list) ≡ false = high b in
+    let three : (mode_of b list - 3) % 5 ≡ list = which b in
+    let four : ltb 7 (mode_of b list) ≡ b = way b in
+    let whole = parted.restore n in
+    ap (λ x. cond x other (cond (ltb 12 (mode_of b list)) None (follow (whole ((mode_of b list - 3) % 5) l) (ahead (ltb 7 (mode_of b list)))))) one
+      ∙ ap (λ x. cond x None (follow (whole ((mode_of b list - 3) % 5) l) (ahead (ltb 7 (mode_of b list))))) two ∙ ap (λ x. follow (whole x l) (ahead (ltb 7 (mode_of b list)))) three
+      ∙ ap (λ x. follow (whole list l) (ahead x)) four
+  where
+    low : (b : Bool) → ltb (cond b 8 3 + list) 3 ≡ false
+    low true = grind
+    low false = grind
+    high : (b : Bool) → ltb 12 (cond b 8 3 + list) ≡ false
+    high true = grind only (five)
+    high false = grind only (five)
+    which : (b : Bool) → (cond b 8 3 + list - 3) % 5 ≡ list
+    which true = grind only (five)
+    which false = grind only (five)
+    way : (b : Bool) → ltb 7 (cond b 8 3 + list) ≡ b
+    way true = grind
+    way false = grind only (five)
+
+-- Any fewer than 2^31 bytes have a stream that gives them, by each of the five lists of contexts, from either end, and cut in each way that the
+-- format allows. What stands behind it is left.
+pub comes-back :
+    (back : Bool) (list : ℕ) (w : parts.Way) (s : List ℕ) → list < 5 → Bytes s → parts.Allowed w (length s) → length s < 2147483648 →
+      (c : List ℕ) × ((tail : List ℕ) → restore (length s) (c ++ tail) ≡ Some (s, tail))
+unfolding restore
+comes-back back list w s five h ok big =
+    let n = length s in
+    let t = order back s in
+    let long : length t ≡ n = order-long back s in
+    let mode = mode_of back list in
+    let small : mode < 13 = (let both : (b : Bool) → cond b 8 3 + list < 13 = λ b. grind only (five) in both back) in
+    let r = parts.comes-back w list t (order-bytes back s h) (subst (parts.Allowed w) (sym long) ok) (omega (long, big)) in
+    ( put mode ++ r.0
+    , λ tail.
+      let l = r.0 ++ tail in
+      let e : value (put mode ++ l) ≡ mode = value-put mode l (omega small) in
+      let a : after (put mode ++ l) ≡ l = after-put mode l (omega small) in
+      let got : parted.restore n list l ≡ Some (t, tail) = ap (λ n. parted.restore n list l) (sym long) ∙ r.1 tail in
+      let way : (m : ℕ) (k : List ℕ) → Option (List ℕ × List ℕ) =
+            λ m k. cond (ltb m 3) (sorted.restore n (put mode ++ l)) (cond (ltb 12 m) None (follow (parted.restore n ((m - 3) % 5) k) (ahead (ltb 7 m)))) in
+      ap (restore n) (append_assoc (put mode) r.0 tail) ∙ ap (λ m. way m (after (put mode ++ l))) e ∙ ap (way mode) a ∙ chosen back list five n (sorted.restore n (put mode ++ l)) l
+        ∙ ap (λ o. follow o (ahead back)) got ∙ ap (λ s. Some (s, tail)) (order-back back s) )
+-- ---- sorted
+
+-- Any other number in front, and `sorted` refuses.
+others : (n : ℕ) (l : List ℕ) → ltb (value l) 3 ≡ false → sorted.restore n l ≡ None
+unfolding sorted.restore sorted.read sorted.way sorted.within
+others n l h =
+    let above : (leb 0 (value l) && leb (value l) 2) ≡ false = grind only (h) in
+    let none : sorted.within 0 2 l ≡ None = ap (λ b. sorted.when b (Some (value l, after l))) above in
+    ap (λ r. follow r sorted.with_packed) (reads (ltb n 2147483648) (sorted.within 0 2 l) none)
+  where
+    reads : (b : Bool) (w : Option (ℕ × List ℕ)) → w ≡ None → sorted.when b (follow (follow w (sorted.with_mode n)) (sorted.with_way n)) ≡ None
+    reads false w e = refl
+    reads true w e = ap (λ w. follow (follow w (sorted.with_mode n)) (sorted.with_way n)) e
+
+-- What `sorted` reads is read here as well, so its `comes-back` holds here too.
+pub sorted-back : (n : ℕ) (l : List ℕ) (d : List ℕ × List ℕ) → sorted.restore n l ≡ Some d → restore n l ≡ Some d
+unfolding restore
+sorted-back n l d e = go (ltb (value l) 3) refl
+  where
+    rest : Option (List ℕ × List ℕ)
+    rest = cond (ltb 12 (value l)) None (follow (parted.restore n ((value l - 3) % 5) (after l)) (ahead (ltb 7 (value l))))
+    go : (b : Bool) → ltb (value l) 3 ≡ b → cond (ltb (value l) 3) (sorted.restore n l) rest ≡ Some d
+    go true h = ap (λ b. cond b (sorted.restore n l) rest) h ∙ e
+    go false h = absurd (cc only (others n l h, e))

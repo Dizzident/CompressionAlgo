@@ -1,0 +1,91 @@
+-- The frame around sound as overlapping blocks: `lapped_decode` of prototype/fast/fast.c. `Lengths` says how many samples come out, and `Writing` that what is written comes back. `Steps` is only for proofs.
+
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+pub from Rattle.headers.specs use after, follow, stream, taken, told, value, when, within, Within
+from Rattle.lapped.specs use sound, tree
+pub from Rattle.lapped.specs.Lengths use total
+from Rattle.lapped.types use Shape, Stretch
+from Rattle.sounds.types use Front
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- So many runs of blocks behind `all`, in a sound of `count` samples: how far the first center is behind the last center before it, how many blocks there are, and
+-- the lengths of the first one and of the one before that.
+abbrev pub Runs : Type 0
+Runs = List Stretch → List ℕ → Option (List Stretch × List ℕ)
+
+abbrev pub run_of : ℕ → ℕ → ℕ → Stretch
+run_of skip blocks first = record { skip = skip; count = blocks; long = eqb (first % 2) 1; left = eqb (first / 2) 1 }
+
+abbrev pub with_blocks : Runs → List Stretch → ℕ → ℕ × List ℕ → Option (List Stretch × List ℕ)
+with_blocks go all skip b = follow (within 0 3 b.1) (λ f. go (all ++ [ run_of skip b.0 f.0 ]) f.1)
+
+abbrev pub with_skip : Runs → ℕ → List Stretch → ℕ × List ℕ → Option (List Stretch × List ℕ)
+with_skip go count all s = follow (within 1 (count / 128 + 1) s.1) (with_blocks go all s.0)
+
+unfoldable pub runs : ℕ → ℕ → Runs
+runs zero count all l = Some (all, l)
+runs (suc k) count all l = follow (within 0 count l) (with_skip (runs k count) count all)
+
+-- The trees of the short blocks and of the long ones, 8 bytes each.
+abbrev pub Pair : Type 0
+Pair = (Shape × Shape) × List ℕ
+
+abbrev pub with_long : List ℕ × List ℕ → Shape → Option Pair
+with_long b short = follow (tree b.0) (λ long. Some ((short, long), b.1))
+
+abbrev pub with_short : List ℕ → List ℕ × List ℕ → Option Pair
+with_short a b = follow (tree a) (with_long b)
+
+abbrev pub with_first : List ℕ × List ℕ → Option Pair
+with_first a = follow (taken 8 a.1) (with_short a.0)
+
+unfoldable pub trees : List ℕ → Option Pair
+trees l = follow (taken 8 l) with_first
+
+-- The numbers in front of n bytes, and the samples of all runs. What stands around the samples and between the runs comes after it.
+abbrev pub heard : ℕ → ℕ → Shape × Shape → List Stretch → List ℕ × List ℕ → Option (Front × List ℕ)
+heard n h t rs d = follow (sound t.0 t.1 ((n - h) / 2) rs d.0) (λ s. Some (record { head = h; count = (n - h) / 2; runs = rs; sounds = s }, d.1))
+
+abbrev pub with_runs : ℕ → ℕ → Shape × Shape → List Stretch × List ℕ → Option (Front × List ℕ)
+with_runs n h t rs = follow (stream rs.1) (heard n h t rs.0)
+
+abbrev pub with_trees : ℕ → ℕ → ℕ → (Shape × Shape) × List ℕ → Option (Front × List ℕ)
+with_trees n h m t = follow (runs m ((n - h) / 2) [] t.1) (with_runs n h t.0)
+
+abbrev pub with_many : ℕ → ℕ → ℕ × List ℕ → Option (Front × List ℕ)
+with_many n h m = follow (trees m.1) (with_trees n h m.0)
+
+abbrev pub with_head : ℕ → ℕ × List ℕ → Option (Front × List ℕ)
+with_head n h = follow (within 1 64 h.1) (with_many n h.0)
+
+unfoldable pub front : ℕ → List ℕ → Option (Front × List ℕ)
+front n l = follow (within 0 n l) (with_head n)
+
+-- How many samples no run covers.
+abbrev pub left : Front → ℕ
+left f = f.count - total f.sounds
+
+-- Samples as bytes, the low one first.
+abbrev pub bytes : List ℕ → List ℕ
+bytes [] = []
+bytes (v ∷ l) = v % 256 ∷ v / 256 ∷ bytes l
+
+-- The bytes of all samples in order, of which `more` has those that no run covers.
+unfoldable pub together : List Stretch → List (List ℕ) → List ℕ → List ℕ
+together [] ss more = more
+together (r ∷ rs) [] more = more
+together (r ∷ rs) (s ∷ ss) more = take (2 * r.skip) more ++ (bytes s ++ together rs ss (drop (2 * r.skip) more))
+
+-- ---- for the contracts
+
+abbrev pub Fits : ℕ → Option (Front × ℕ) → Type 0
+Fits n None = ⊤
+Fits n (Some got) = (got.0.head ≤ n) × (2 * got.0.count ≤ n - got.0.head)

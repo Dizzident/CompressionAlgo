@@ -1,0 +1,237 @@
+-- What came before a byte, and what the contexts are made of: `ln_seen` and `ln_features` of prototype/fast/lastcm.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use Rattle.digits.specs as digits
+use Rattle.relations.specs as relations
+from Rattle.lists.specs use get, listed
+from Rattle.past.types use Lines, Looks, Marks, Past, Signs, automaton-MIXED0, automaton-MIXED1, automaton-MIXED2, automaton-MIXED3, automaton-MIXED4, automaton-MIXED5, automaton-MIXED6, automaton-MIXED7
+from RattleGenerated.Prelude use bit_or, bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- a + b and a * b, but no more than fits.
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = min (a + b) (2 ^ 64 - 1)
+
+abbrev pub times : ℕ → ℕ → ℕ
+times a b = min (a * b) (2 ^ 64 - 1)
+
+abbrev pub add : ℕ → ℕ → ℕ
+add a b = (a + b) % 2 ^ 32
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+unfoldable pub nothing : Past
+nothing =
+    record {
+      c4 = 0; c8 = 0; signs = record { word = 0; before = 0; number = 0; kinds = 0; shape = 0; field = 0; marks = 0 };
+      lines = record { began = 0; above = 0; cur = 0; field = 0; count = replicate 2 0; whole = replicate 512 0; at = replicate 512 0 };
+      after = replicate 65536 0; marks = record { form = 0; zeros = 0; twice = 0; word = 0; state = 0; step = 0; into = 0 }; beat = 4;
+      alike = replicate 64 0; steps = []; counts = false; digits = digits.fresh; relates = false; relations = relations.none
+    }
+
+-- ---- the kind of a byte
+
+unfoldable pub is_letter : ℕ → Bool
+is_letter b = (leb 65 b && leb b 90) || ((leb 97 b && leb b 122) || ltb 127 b)
+
+unfoldable pub is_digit : ℕ → Bool
+is_digit b = leb 48 b && leb b 57
+
+unfoldable pub is_cut : ℕ → Bool
+is_cut b = nor (is_letter b || (is_digit b || (eqb b 95 || (eqb b 46 || eqb b 45))))
+
+unfoldable pub kind : ℕ → ℕ
+kind b =
+    cond (eqb b 10) 1
+      (cond (eqb b 32 || eqb b 9) 2
+        (cond (is_digit b) 3
+          (cond (leb 97 b && leb b 122) 4
+            (cond (leb 65 b && leb b 90) 5 (cond (ltb 127 b) 6 (cond (ltb b 32) 7 (8 + b * 2654435761 % 2 ^ 32 / 536870912)))))))
+
+unfoldable pub form : ℕ → ℕ
+form b =
+    cond (eqb b 0) 0
+      (cond (ltb b 8) 1
+        (cond (ltb b 32) 2 (cond (ltb b 127) (cond (ltb (kind b) 8) (kind b) (8 + kind b % 4)) (cond (eqb b 255) 12 (cond (ltb b 192) 13 14)))))
+
+unfoldable pub join : ℕ → ℕ → ℕ
+join a b = add (add (bit_xor a (a / 2 ^ 15) * 2654435761 % 2 ^ 32) (b * 2246822507 % 2 ^ 32)) 2135587861
+
+unfoldable pub mixed : ℕ → ℕ
+mixed i = let j = i % 8192 in cond (eqb (i / 8192) 0) (get automaton-MIXED0 j) (cond (eqb (i / 8192) 1) (get automaton-MIXED1 j) (cond (eqb (i / 8192) 2) (get automaton-MIXED2 j) (cond (eqb (i / 8192) 3) (get automaton-MIXED3 j) (cond (eqb (i / 8192) 4) (get automaton-MIXED4 j) (cond (eqb (i / 8192) 5) (get automaton-MIXED5 j) (cond (eqb (i / 8192) 6) (get automaton-MIXED6 j) (get automaton-MIXED7 j)))))))
+
+unfoldable pub stepped : ℕ → ℕ → ℕ
+stepped state b = mixed (state % 256 * 256 + b)
+
+-- ---- text
+
+unfoldable pub flags : ℕ → ℕ
+flags b = cond (is_letter b) 16 (cond (is_digit b) 32 (cond (is_cut b) 64 0))
+
+unfoldable pub read : Signs → ℕ → Signs
+read s b =
+    let k = kind b in
+    let shape = cond (eqb k (s.kinds % 16)) s.shape (add (add s.shape k) (flags b) * 2654435761 % 2 ^ 32) in
+    record {
+      word = cond (is_letter b) (join s.word (bit_or b 32)) 0; before = cond (nor (is_letter b) && nor (eqb s.word 0)) s.word s.before;
+      number = cond (eqb b 10) 0 (cond (is_digit b) (join (bit_or s.number 1) 3) (join s.number b)); kinds = s.kinds % 268435456 * 16 + k;
+      shape = cond (eqb b 10) 0 shape; field = cond (is_cut b) 0 (join s.field b);
+      marks = cond (is_letter b || is_digit b) s.marks (s.marks % 16777216 * 256 + b)
+    }
+
+unfoldable pub cut : Lines → ℕ → ℕ → ℕ → Lines
+cut y hash end b =
+    let whole = set y.whole (y.cur % 2 * 256 + y.field % 256) hash in
+    let cur = 1 - y.cur % 2 in
+    let field = cond (ltb y.field 255) (y.field + 1) y.field in
+    let new : Lines =
+          record { began = end; above = y.began; cur = cur; field = 0; count = set y.count (y.cur % 2) y.field; whole = whole; at = set y.at (cur % 2 * 256 + 0) end } in
+    let same : Lines =
+          record { began = y.began; above = y.above; cur = y.cur; field = field; count = y.count; whole = whole; at = set y.at (y.cur % 2 * 256 + field % 256) end } in
+    cond (eqb b 10) new same
+
+-- ---- rows
+
+unfoldable pub fade : List ℕ → List ℕ → ℕ → ℕ → ℕ
+fade alike buf b k = let v = get alike k in v - v / 4 + cond (eqb (get buf (length buf - (65 - k))) b) 63 0
+
+unfoldable pub faded : List ℕ → List ℕ → ℕ → List ℕ
+faded alike buf b = listed (fade alike buf b) 64
+
+unfoldable pub held : List ℕ → ℕ → ℕ
+held alike d = get alike (64 - d) + 32 - (d - 1) / 2
+
+-- Of the first n distances, from 2 on, the one that has held best: how well, and which.
+unfoldable pub highest : ℕ → List ℕ → ℕ × ℕ
+highest zero alike = (32, 2)
+highest (suc k) alike =
+    let b = highest k alike in let v = held alike (k + 2) in let new : ℕ × ℕ = (v, k + 2) in cond (ltb b.0 v) new b
+
+unfoldable pub beat : List ℕ → ℕ → ℕ
+beat alike was =
+    let b = highest 63 alike in let here = held alike was in cond (ltb (cond (ltb 32 here) here 32 + 6) b.0) b.1 was
+
+unfoldable pub noted : Marks → List ℕ → ℕ → ℕ → ℕ → Marks
+noted m steps end b four =
+    let zero = cond (eqb b 0) 1 0 in
+    let step = cond (eqb (end % 4096) 0) (get steps (end / 4096)) m.step in
+    let next = add m.into 1 in
+    record {
+      form = m.form % 268435456 * 16 + form b; zeros = m.zeros % 2147483648 * 2 + zero; twice = m.twice % 1073741824 * 4 + cond (eqb four b) 2 0 + zero;
+      word = cond (is_letter b) (join m.word (bit_or b 32)) 0; state = stepped m.state b; step = step;
+      into = cond (eqb (end % 4096) 0) (cond (ltb 0 step) (end % step) 0) (cond (eqb next m.step) 0 next)
+    }
+
+unfoldable pub seen_rows : Past → List ℕ → ℕ → Past
+seen_rows y buf b =
+    let four = y.c4 / 16777216 in
+    let far = leb 65 (length buf) in
+    let alike = cond far (faded y.alike buf b) y.alike in
+    record {
+      c4 = y.c4 % 16777216 * 256 + b; c8 = y.c8 % 16777216 * 256 + four; signs = y.signs; lines = y.lines; after = y.after;
+      marks = noted y.marks y.steps (length buf) b four; beat = cond far (beat alike y.beat) y.beat; alike = alike; steps = y.steps; counts = y.counts;
+      digits = y.digits; relates = y.relates; relations = y.relations
+    }
+
+unfoldable pub seen_text : Past → List ℕ → ℕ → Past
+seen_text y buf b =
+    let c4 = y.c4 % 16777216 * 256 + b in
+    let two = y.c4 % 65536 in
+    record {
+      c4 = c4; c8 = y.c8 % 16777216 * 256 + y.c4 / 16777216; signs = read y.signs b; lines = cond (is_cut b) (cut y.lines y.signs.field (length buf) b) y.lines;
+      after = set y.after two (get y.after two % 256 * 256 + b); marks = y.marks; beat = y.beat; alike = y.alike; steps = y.steps; counts = y.counts;
+      digits = cond y.counts (digits.seen y.digits b c4) y.digits; relates = y.relates;
+      relations = cond y.relates (relations.seen y.relations buf b) y.relations
+    }
+
+unfoldable pub seen : Past → List ℕ → ℕ → ℕ → Past
+seen y buf b list = cond (eqb list 0) (seen_text y buf b) (seen_rows y buf b)
+
+-- ---- before the next byte
+
+unfoldable pub entry : ℕ → ℕ
+entry e = cond (ltb 0 e) (e % 256 + (64 + e / 256 % 32 * 2) * 65536) 0
+
+unfoldable pub looks_at_text : Past → List ℕ → Looks
+looks_at_text y buf =
+    let s = y.signs in
+    let l = y.lines in
+    let field = l.field % 256 in
+    let i = length buf in
+    let into = i - get l.at (l.cur % 2 * 256 + field) in
+    let above = (1 - l.cur % 2) * 256 + field in
+    let up = plus l.above (i - l.began) in
+    let from = plus (get l.at above) into in
+    let line = ltb l.above l.began in
+    let had = leb field (get l.count (1 - l.cur % 2)) && ltb 0 l.began in
+    let a = cond (line && ltb up l.began) (get buf up) 0 in
+    let next = cond (line && ltb (plus up 1) l.began) (get buf (plus up 1)) 0 in
+    let same = cond (had && ltb from l.began) (get buf from) 0 in
+    let whole = cond had (get l.whole above) 0 in
+    let related = cond y.relates (relations.next y.relations buf) 0 in
+    record {
+      f =
+        [
+          add (join s.word s.before) 5, s.number, add s.word 3, add (join whole s.field) 17, add s.shape s.field, add (join s.marks s.word) 21,
+          a * 256 + next + 2621440, 0, same + 458752 + field * 256, add s.kinds 24, 0, get y.after (y.c4 % 65536) + 131072
+        ];
+      rel = replicate 8 0; told = entry (digits.next y.digits); field = entry related; by1 = s.kinds % 256; by2 = field % 16 * 16 + cond (ltb into 15) into 15
+    }
+
+unfoldable pub behind : List ℕ → ℕ → ℕ
+behind buf d = cond (leb d (length buf)) (get buf (length buf - d)) 0
+
+unfoldable pub more : ℕ → ℕ → ℕ
+more a b = (a + 256 - b) % 256
+
+unfoldable pub looks_at_rows : Past → List ℕ → ℕ → Looks
+looks_at_rows y buf list =
+    let m = y.marks in
+    let odd = length buf % 2 + 5 in
+    let t = y.beat in
+    let l = y.c4 % 256 in
+    let l2 = y.c4 / 256 % 256 in
+    let e = behind buf t in
+    let el = behind buf (t + 1) in
+    let less = more l el in
+    let both = less + more l2 (behind buf (t + 2)) * 256 + t * 65536 + 100663296 in
+    let down = less + more e (behind buf (t * 2)) * 256 + t * 65536 + 83886080 in
+    let onward = less + more e 0 * 256 + t * 65536 + 83886080 in
+    let on = (65536 + e * 256 + el + less - cond (leb 128 less) 256 0) / 256 % 256 in
+    let part = length buf % 4 in
+    let w = cond (eqb part 0) 7 (y.c4 % 2 ^ (8 * part) + part * 268435456 + 7) in
+    let a = behind buf m.step in
+    let place = add (add (m.step * 4096 % 2 ^ 32) m.into) 6291456 in
+    let s = m.state % 256 in
+    let even : Looks =
+          record {
+            f = [ odd, m.twice % 65536 + 11534336, odd, both, 0, 0, 0, odd, 0, w, odd, odd ]; rel = [ 0, 0, 0, on, 0, 0, 0, 0 ]; told = 0; field = 0;
+            by1 = part; by2 = m.form / 16 % 256
+          } in
+    let tables : Looks =
+          record {
+            f = [ 0, place, 0, odd, down, place, m.zeros, 0, e + t * 256 + 9437184, 0, a + behind buf (times m.step 2) * 256 + 7340032, 0 ];
+            rel = [ a, 0, 0, 0, on, a, 0, 0 ]; told = 0; field = 0; by1 = m.twice % 256; by2 = m.into % 256
+          } in
+    let code : Looks =
+          record {
+            f = [ onward, 0, 0, m.form, 0, s + 256, add m.word 3, both, 0, s + 256, 0, m.form % 65536 + 14483456 ]; rel = [ on, 0, 0, 0, 0, 0, 0, on ];
+            told = 0; field = 0; by1 = s; by2 = l2
+          } in
+    let rows : Looks =
+          record {
+            f =
+              [
+                m.twice % 256 + t * 256 + 54853632, add m.word 3, down, 0, add (m.form % 16777216) 2852126720, m.twice, add m.zeros 204, 0, m.twice % 256,
+                m.form % 65536, 0, 0
+              ];
+            rel = [ on, 0, on, 0, on, 0, 0, 0 ]; told = 0; field = 0; by1 = m.form % 256; by2 = m.zeros % 256
+          } in
+    cond (eqb list 1) even (cond (eqb list 2) tables (cond (eqb list 3) code rows))
+
+unfoldable pub looks : Past → List ℕ → ℕ → Looks
+looks y buf list = cond (eqb list 0) (looks_at_text y buf) (looks_at_rows y buf list)

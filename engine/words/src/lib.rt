@@ -1,0 +1,150 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 11: `en_decode` of `prototype/fast/words.h`. Common English words were stored as codes of one or two bytes, which are bytes from 128 on that the text
+//! uses least. There are two lists of words, one of prose and one of technical writing; see lists.py.
+
+mod prose;
+mod technical;
+
+use headers::{ahead, within};
+use reading::{next, taken};
+
+ghost { from native.List use drop, replicate };
+
+/// How the words were stored.
+#[derive(Drop)]
+pub struct Way {
+    pub technical: bool, // which list
+    pub mask: Vec<u8>,   // which of the bytes from 128 on are codes, a bit for each
+    pub size: usize,     // how long the text is as it is stored
+}
+
+/// How the words of a text of n bytes were stored, and where the next path begins.
+pub fn way(r: &[u8], at: usize, n: usize) -> Option<(Way, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 1073741824) }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let (list, i) = next(r, at);
+    let (mask, i) = taken(r, i, 16)?;
+    let (size, i) = within(r, i, 0, n as u64)?;
+    Some((Way { technical: list % 2 == 1, mask, size: size as usize }, i))
+}
+
+/// The words of a list.
+fn listed(list: &[u64]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.listed list.now }
+{
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    for &x in list {
+        for k in 0..12u32 {
+            let c = (x >> (5 * k)) % 32;
+            if c > 0 {
+                word.push((96 + c) as u8);
+            } else if word.len() > 0 {
+                all.push(word);
+                word = Vec::new();
+            }
+        }
+    }
+    all
+}
+
+/// For each byte its number among the codes and 1, or 0 if it isn't one. There are at most 118 codes: one that stands before a byte that means itself, one
+/// for a capital, 8 for a word each, and 108 of which two say a word.
+fn codes(mask: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.codes mask.now }
+{
+    let mut all: Vec<u8> = vec![0; 128];
+    let mut n: u8 = 0;
+    for b in 0..128usize {
+        if n < 118 && (ahead(mask, 0, b / 8) >> (b % 8) as u32) % 2 == 1 {
+            n += 1;
+            all.push(n);
+        } else {
+            all.push(0);
+        }
+    }
+    all
+}
+
+/// Puts the word of this number behind `out`, if there is one, and room for it.
+fn say(words: &[Vec<u8>], w: usize, capital: bool, room: usize, out: &mut Vec<u8>) -> bool
+    ensures said { result ≡ true → specs.Said words.now w capital room out.old out.new }
+    ensures none { result ≡ false → specs.fits words.now w room ≡ false }
+{
+    if w >= words.len() {
+        return false;
+    }
+    let word = &words[w];
+    if word.len() > room {
+        return false;
+    }
+    let mut big = capital;
+    for &c in word {
+        out.push(if big { c ^ 32 } else { c });
+        big = false;
+    }
+    true
+}
+
+/// Puts what stands at i behind `out`, and says where the next begins, and whether a capital is to come.
+fn step(words: &[Vec<u8>], is: &[u8], d: &[u8], i: usize, room: usize, capital: bool, out: &mut Vec<u8>) -> Option<(usize, bool)>
+    requires { i < length d.now }
+    ensures given { (j : ℕ × Bool) → result ≡ Some j → specs.Did (specs.step words.now is.now room capital (drop i d.now)) i out.old out.new j }
+    ensures refused { result ≡ None → specs.step words.now is.now room capital (drop i d.now) ≡ None }
+{
+    let c = d[i];
+    let k = ahead(is, 0, c as usize) as usize;
+    if k == 0 {
+        out.push(c);
+        return Some((i + 1, capital));
+    }
+    if k == 1 {
+        if i + 1 < d.len() {
+            out.push(d[i + 1]);
+            return Some((i + 2, capital));
+        }
+        return Some((i + 1, capital));
+    }
+    if k == 2 {
+        return Some((i + 1, true));
+    }
+    if k < 11 {
+        return if say(words, k - 3, capital, room, out) { Some((i + 1, false)) } else { None };
+    }
+    if i + 1 >= d.len() {
+        return None;
+    }
+    let b = ahead(is, 0, d[i + 1] as usize) as usize;
+    if b < 11 {
+        return None;
+    }
+    if say(words, 8 + (k - 11) * 108 + (b - 11), capital, room, out) { Some((i + 2, false)) } else { None }
+}
+
+/// The text of n bytes that was stored as d, with these words.
+fn restore_with(words: &[Vec<u8>], is: &[u8], d: &[u8], n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.restore_with words.now is.now n d.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut capital = false;
+    let mut i = 0;
+    while i < d.len() && out.len() < n {
+        let (j, big) = step(words, is, d, i, n - out.len(), capital, &mut out)?;
+        i = j;
+        capital = big;
+    }
+    if out.len() == n { Some(out) } else { None }
+}
+
+/// The text of n bytes that was stored as d.
+pub fn restore(t: &Way, d: &[u8], n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.restore t.now n d.now }
+{
+    let words = if t.technical { listed(&technical::LIST) } else { listed(&prose::LIST) };
+    restore_with(&words, &codes(&t.mask), d, n)
+}

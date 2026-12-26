@@ -1,0 +1,109 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Reads, Tree, bind, done, ended, number, over, place, reads-bind, reads-done, reads-then, start, walk, walk-done
+from Rattle.choices.types use Source
+from Rattle.numbers.types use Numbers
+from Rattle.repeats.specs use all, copied, finish, follow, from_three, get, grown, none_told, repeat, restore, stream, taken, after, value, when, with_gap, with_numbers
+from Rattle.repeats.types use Repeat, Told
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub through : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+through x f a e = ap (λ x. follow x f) e
+
+pub stopped : {A B : Type 0} (x : Option A) (f : A → Option B) → x ≡ None → follow x f ≡ None
+stopped x f e = ap (λ x. follow x f) e
+
+pub copied-none : (back : ℕ) (out : List ℕ) → copied 0 back out ≡ out
+unfolding copied
+copied-none back out = refl
+
+pub copied-next : (k back : ℕ) (out : List ℕ) → copied (k + 1) back out ≡ copied k back out ++ [ get (copied k back out) (length (copied k back out) - back) ]
+unfolding copied
+copied-next k back out = ap (λ k. copied k back out) (let e : k + 1 ≡ suc k = omega in e)
+
+-- Three numbers are a repeat.
+pub reads-repeat : (t : Told) (s0 s1 s2 s3 : Source) (a b c : ℕ × Numbers) → Reads (number 0 t.gaps) s0 s1 a → Reads (number 0 t.lens) s1 s2 b →
+    Reads (number 0 t.backs) s2 s3 c → Reads (repeat t) s0 s3 (from_three t.last a b c)
+unfolding repeat
+reads-repeat t s0 s1 s2 s3 a b c h i j =
+    let v = from_three t.last a b c in
+    let third = reads-bind (number 0 t.backs) (λ c. done (from_three t.last a b c)) s2 s3 s3 c v j (reads-done v s3) in
+    let second = reads-bind (number 0 t.lens) (λ b. bind (number 0 t.backs) (λ c. done (from_three t.last a b c))) s1 s2 s3 b v i third in
+    reads-bind (number 0 t.gaps) (λ a. bind (number 0 t.lens) (λ b. bind (number 0 t.backs) (λ c. done (from_three t.last a b c)))) s0 s1 s3 a v h second
+
+-- One repeat more.
+pub all-next : (k n : ℕ) (t t' : Told) (o : List ℕ × List ℕ) (q : Repeat) (old new : Source) → 0 < k → Reads (repeat t) old new (q, t') →
+    walk (all k n t (Some o)) (place old) ≡ walk (all (k - 1) n t' (grown n q o)) (place new)
+unfolding all
+all-next zero n t t' o q old new lt h = absurd (omega lt)
+all-next (suc k) n t t' o q old new lt h =
+    reads-then (repeat t) (λ r. all k n r.1 (grown n r.0 o)) old new (q, t') h ∙ ap (λ j. walk (all j n t' (grown n q o)) (place new)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub all-end : (k n : ℕ) (t : Told) (o : Option (List ℕ × List ℕ)) (s : Place) → k ≤ 0 → walk (all k n t o) s ≡ record { value = o; place = s }
+unfolding all
+all-end zero n t o s le = walk-done o s
+all-end (suc k) n t o s le = absurd (omega le)
+
+-- Once a repeat isn't allowed, nothing comes back, whatever else the numbers say.
+pub all-stopped : {B : Type 0} (k n : ℕ) (t : Told) (s : Place) (f : Option (List ℕ × List ℕ) → Option B) → f None ≡ None → follow (ended (walk (all k n t None) s)) f ≡ None
+unfolding all
+all-stopped k n t s f none = either (over s) (whatever k)
+  where
+    whatever : (k : ℕ) → walk (all k n t None) s ≡ record { value = None; place = s }
+    whatever zero = walk-done None s
+    whatever (suc k) = walk-done None s
+    ends : (b : Bool) → follow (cond b None (Some None)) f ≡ None
+    ends true = refl
+    ends false = none
+    either : (b : Bool) → walk (all k n t None) s ≡ record { value = None; place = s } → follow (ended (walk (all k n t None) s)) f ≡ None
+    either b e = ap (λ r. follow (ended r) f) e ∙ ends (over s)
+
+-- What restore says once the number of repeats and their numbers are read.
+pub with-input : (n : ℕ) (l : List ℕ) (d : List ℕ × List ℕ) → leb (value l) n ≡ true → stream (after l) ≡ Some d → restore n l ≡ with_numbers (value l) n d
+unfolding restore
+with-input n l d fits e = ap (λ b. cond b (follow (stream (after l)) (with_numbers (value l) n)) None) fits ∙ through (stream (after l)) (with_numbers (value l) n) d e
+
+-- What is before a repeat, if there is as much left.
+pub grown-on : (n : ℕ) (q : Repeat) (out l : List ℕ) (a : List ℕ × List ℕ) → 1 ≤ q.len → q.len ≤ n - length out → q.gap ≤ n - length out - q.len → taken q.gap l ≡ Some a →
+    grown n q (out, l) ≡ with_gap q out a
+unfolding grown
+grown-on n q out l a some few small e =
+    ap (λ b. when b (follow (taken q.gap l) (with_gap q out))) (let b : (ltb 0 q.len && (leb q.len (n - length out) && leb q.gap (n - length out - q.len))) ≡ true = grind_qf only (some, few, small) in b)
+      ∙ through (taken q.gap l) (with_gap q out) a e
+
+pub gap-on : (q : Repeat) (out : List ℕ) (a : List ℕ × List ℕ) → 1 ≤ q.back → q.back ≤ length (out ++ a.0) → with_gap q out a ≡ Some (copied q.len q.back (out ++ a.0), a.1)
+gap-on q out a some few =
+    ap (λ b. when b (Some (copied q.len q.back (out ++ a.0), a.1))) (let b : (ltb 0 q.back && leb q.back (length (out ++ a.0))) ≡ true = grind_qf only (some, few) in b)
+
+pub gap-off : (q : Repeat) (out : List ℕ) (a : List ℕ × List ℕ) → (1 ≤ q.back → q.back ≤ length (out ++ a.0) → ⊥) → with_gap q out a ≡ None
+gap-off q out a off = ap (λ b. when b (Some (copied q.len q.back (out ++ a.0), a.1))) (go (ltb 0 q.back) (leb q.back (length (out ++ a.0))) refl refl)
+  where
+    go : (x y : Bool) → ltb 0 q.back ≡ x → leb q.back (length (out ++ a.0)) ≡ y → (ltb 0 q.back && leb q.back (length (out ++ a.0))) ≡ false
+    go false y e f = grind_qf only (e)
+    go true false e f = grind_qf only (e, f)
+    go true true e f = absurd (off ((ltb-eq-true_iff 0 q.back).0 e) ((leb-eq-true_iff q.back (length (out ++ a.0))).0 f))
+
+-- What finish says when there is as much left, and when there isn't.
+pub finish-off : {n : ℕ} (o : List ℕ × List ℕ) → taken (n - length o.0) o.1 ≡ None → finish n o ≡ None
+finish-off {n} o e = stopped (taken (n - length o.0) o.1) (λ a. Some (o.0 ++ a.0, a.1)) e
+
+pub finish-on : {n : ℕ} (o a : List ℕ × List ℕ) → taken (n - length o.0) o.1 ≡ Some a → finish n o ≡ Some (o.0 ++ a.0, a.1)
+finish-on {n} o a e = through (taken (n - length o.0) o.1) (λ a. Some (o.0 ++ a.0, a.1)) a e
+
+-- After the last number: nothing, if more was read than there was.
+pub ended-off : {A B : Type 0} (v : A) (p : Place) (f : A → Option B) → over p ≡ true → follow (ended (record { value = v; place = p })) f ≡ None
+ended-off v p f e = ap (λ b. follow (cond b None (Some v)) f) e
+
+pub ended-on : {A B : Type 0} (v : A) (p : Place) (f : A → Option B) → over p ≡ false → follow (ended (record { value = v; place = p })) f ≡ f v
+ended-on v p f e = ap (λ b. follow (cond b None (Some v)) f) e
+
+-- What restore says while the numbers are read, if (o, l) is there after some of them.
+pub so-far : (n count left : ℕ) (l : List ℕ) (d : List ℕ × List ℕ) (t : Told) (o : List ℕ × List ℕ) (p : Place) → leb (value l) n ≡ true → stream (after l) ≡ Some d → count ≡ value l →
+    walk (all left n t (Some o)) p ≡ walk (all count n none_told (Some ([], d.1))) (start d.0) →
+    restore n l ≡ follow (ended (walk (all left n t (Some o)) p)) (λ o. follow o (finish n))
+so-far n count left l d t o p fits e same now =
+    with-input n l d fits e ∙ ap (λ c. with_numbers c n d) (sym same) ∙ ap (λ r. follow (ended r) (λ o. follow o (finish n))) (sym now)

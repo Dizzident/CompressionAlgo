@@ -23,7 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from datasets import DATASETS, load
-from engine.codec import ALL_BACKENDS, ZIP_BACKENDS, candidates, decompress
+from engine.codec import ALL_BACKENDS, ZIP_BACKENDS, candidates, opened
 from engine.predictors import PREDICTORS, analyze
 
 RESULTS = Path(__file__).resolve().parent / "results"
@@ -57,7 +57,7 @@ def run(name: str) -> dict:
                 "size": len(blob),
                 "config": best.predictor.describe(best.cfg),
                 "backends": sorted(best.backends_used(backends)),
-                "verified": decompress(blob) == data,
+                "verified": opened(blob) == data,
             }
         out["predictors"][predictor_name] = entry
     for engine in ENGINES:

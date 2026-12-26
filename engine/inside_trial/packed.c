@@ -8,18 +8,19 @@
 static Buf g_made;                 // the block so far
 static int64_t g_from;             // up to where it has been taken from C's
 static int g_whole = 1;             // whether what is read now is taken as a whole, or not at all
-static int64_t g_count[27];        // how often each path was met
+static int64_t g_count[28];        // how often each path was met, and sound that went through a codec
 static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     const int64_t at = r->i;
     Rd q = *r;
     const int64_t path = (int64_t)get_u64(&q);
     if (!g_whole) g_count[path]++;
-    if (g_whole || path == PATH_TURN || path == PATH_RANKS || path == PATH_UNIT || path == PATH_NUM || path == PATH_GRID) { taken_body(r, out, n, depth); return; }
+    if (g_whole || path == PATH_TURN || path == PATH_RANKS || path == PATH_UNIT || path == PATH_NUM || path == PATH_GRID || path == PATH_REL || path == PATH_JUMPS || path == PATH_LINKS ||
+        path == PATH_DIFF || path == PATH_WORDS || path == PATH_DECIMALS || path == PATH_TEXT) { taken_body(r, out, n, depth); return; }
     put(&g_made, r->p + g_from, (size_t)(at - g_from));
     g_whole = 1;
     taken_body(r, out, n, depth);
     g_whole = 0;
-    if (path == PATH_STORE || path == PATH_FEW || path == PATH_BITS) put(&g_made, r->p + at, (size_t)(r->i - at));
+    if (path == PATH_STORE || path == PATH_BYTES || path == PATH_BWT || path == PATH_FEW || path == PATH_BITS || path == PATH_CM) put(&g_made, r->p + at, (size_t)(r->i - at));
     else { put_u64(&g_made, PATH_STORE); put(&g_made, out, (size_t)n); }
     g_from = r->i;
 }
@@ -46,7 +47,7 @@ int main(int argc, char **argv) {
         g_whole = 1;
         free(in); free(out); free(b.p);
     }
-    for (int k = 0; k < 27; k++) if (g_count[k]) printf("%d:%lld ", k, (long long)g_count[k]);
+    for (int k = 0; k < 28; k++) if (g_count[k]) printf("%d:%lld ", k, (long long)g_count[k]);
     printf("\n");
     return fclose(o) != 0;
 }

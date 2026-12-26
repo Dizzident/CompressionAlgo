@@ -1,0 +1,411 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A byte by its bits, as `prototype/fast/lastcm.h` foretells them: by 8 counters, and by what the remembered bytes have in the same place. Four
+//! sets of weights mix these, and a layer mixes the four.
+
+use asking::trained;
+use choices::Source;
+use contexts::{chances, first, odds_of, often, on, second, Known};
+use lists::{at16, at32, float, near, odds, place, put16, put_real, real, squashed, sum, weight, whole, wrap};
+use matches::{len8, mix};
+use std::num::MaybeNan;
+
+ghost { from Rattle.choices.specs use Reads };
+
+/// How far a counter moves, by how often it was asked, of 32768.
+pub const RATE: [u16; 16] = [23405, 13653, 9637, 7447, 6068, 5120, 4428, 3900, 3485, 3150, 2874, 2642, 2445, 2275, 2127, 1170];
+
+// Where the slots stand: 16 counters each, of which the first is a check. In front those by the last byte, then by the automaton, by the match
+// and by the match before, then four tables of hashes.
+const BY_STATE: usize = 4352;
+const BY_MATCH: usize = 8704;
+const BY_OLD: usize = 43520;
+pub const TABLES: usize = 78336;
+
+/// Counters: 12 bits of chance, and 4 of how often each was asked.
+#[derive(Drop, Clone)]
+pub struct Slots {
+    pub c: Vec<u16>,
+    pub tb: u32, // log2 of the slots of a table
+}
+
+#[derive(Drop, Clone)]
+pub struct Weights {
+    pub bits: Vec<i16>, // by the match, the first half, the node and the input
+    pub more: Vec<i16>, // three more sets: by the last byte and by two features, the half, the bit's place in it, and the input
+    pub layer: Vec<MaybeNan<f32>>, // of their four sums: by the first half, the sum and the node
+    pub barred: Vec<MaybeNan<f32>>, // the same on the way of the byte that was ruled out: by the half, the sum and the bit's place
+    pub speed: MaybeNan<f32>, // how fast they learn
+}
+
+#[derive(Drop, Clone)]
+pub struct Spelling {
+    pub slots: Slots,
+    pub weights: Weights,
+}
+
+/// What the bits of half a byte depend on.
+#[derive(Drop)]
+pub struct Half {
+    pub second: bool,
+    pub first: usize, // the first half, if this is the second
+    pub rows: Vec<usize>, // where 8 slots of counters begin
+    pub bits: usize, // where the weights begin: those by the match, and three more
+    pub m1: usize,
+    pub m2: usize,
+    pub m3: usize,
+    pub x: usize, // 0, or 1 more than the first half
+    pub out: usize, // 16 more than this half of the byte that is ruled out, or 0
+}
+
+/// What is known before a byte: the last one, 256 more than what the match has next or 0, its length, the byte of the match before, the state,
+/// and what else selects weights.
+#[derive(Clone, Copy)]
+pub struct Before {
+    pub last: usize,
+    pub pb: u32,
+    pub len: u32,
+    pub old: usize,
+    pub state: usize,
+    pub by1: usize,
+    pub by2: usize,
+}
+
+/// How many bits of a half byte are known at a node.
+#[inline(always)]
+pub fn depth(k: usize) -> usize
+    ensures value { result ≡ specs.depth k }
+    ensures small { result < 4 }
+{
+    if k < 2 {
+        0
+    } else if k < 4 {
+        1
+    } else if k < 8 {
+        2
+    } else {
+        3
+    }
+}
+
+// ---- the counters
+
+/// 15 counters made fresh, after their check.
+fn renewed(l: &mut Vec<u16>, at: usize, check: u16)
+    requires { at < 268435456 }
+    ensures { l.new ≡ specs.renewed 15 l.old at check }
+{
+    put16(l, at, check);
+    for k in 0..15usize {
+        put16(l, at + k + 1, 32768);
+    }
+}
+
+/// Of two slots, the one with this check; else the one whose first counter has seen less, made fresh.
+fn slot(l: &mut Vec<u16>, a: usize, check: u16) -> usize
+    requires { a < 134217728 }
+    ensures value { (l.new, result) ≡ specs.slot l.old a check }
+    ensures small { result ≤ a + 16 }
+{
+    let c = at16(l, a);
+    let d = at16(l, a + 16);
+    if c == check {
+        a
+    } else if d == check {
+        a + 16
+    } else {
+        let at = if at16(l, a + 1) % 16 > at16(l, a + 17) % 16 { a + 16 } else { a };
+        renewed(l, at, check);
+        at
+    }
+}
+
+/// The slot of table k, for a hash.
+fn found(m: &mut Slots, x: &[u32], k: usize, hi: usize) -> usize
+    requires { specs.Sane m.old × ((k < 4) × (hi < 17)) }
+    ensures value { (m.new, result) ≡ specs.found m.old x.now k hi }
+    ensures small { result < 268435456 }
+    ensures same { m.new.tb ≡ m.old.tb }
+{
+    let h = at32(x, 8 + k);
+    let h = if hi > 0 { mix(h.wrapping_add((hi as u32).wrapping_mul(0xC2B2AE35))) } else { h };
+    let a = TABLES + (h as u64 >> (33 - m.tb)) as usize * 2 + (k << m.tb);
+    slot(&mut m.c, a * 16, (h % 65536) as u16 | 1)
+}
+
+/// The counters for half a byte: hi is 0 for the first, and else 1 more than that.
+fn rows(m: &mut Slots, x: &[u32], hi: usize, b: Before) -> Vec<usize>
+    requires { specs.Sane m.old × (hi < 17) }
+    ensures value { (m.new, result) ≡ specs.rows m.old x.now hi b }
+    ensures same { m.new.tb ≡ m.old.tb }
+{
+    let a = found(m, x, 0, hi);
+    let c = found(m, x, 1, hi);
+    let d = found(m, x, 2, hi);
+    let e = found(m, x, 3, hi);
+    let by = (b.pb % 256) as usize * 8 + len8(if b.pb > 0 { b.len } else { 0 });
+    vec![
+        (b.last % 256 * 17 + hi) * 16, a, c, d, e, (BY_OLD + b.old % 2048 * 17 + hi) * 16, (BY_STATE + b.state % 256 * 17 + hi) * 16,
+        (BY_MATCH + by * 17 + hi) * 16,
+    ]
+}
+
+// ---- one bit
+
+/// What foretells one bit: 16 inputs, the four sums of them, and the chance.
+#[derive(Drop)]
+pub struct Heard {
+    pub inputs: Vec<i16>,
+    pub sums: Vec<i32>,
+    pub p: u32,
+    pub away: bool, // not on the way of the byte that is ruled out
+}
+
+/// What the remembered byte b says at node k: 1 for a 1, -1 for a 0, 0 if that isn't on its way.
+fn says(h: &Half, b: u8, k: usize) -> i32
+    ensures value { result ≡ specs.says h.now b k }
+    ensures small { specs.sign result }
+{
+    let mine = (if h.second { b % 16 } else { b / 16 }) as usize + 16;
+    let d = depth(k);
+    if (!h.second || (b / 16) as usize == h.first) && mine >> (4 - d) == k {
+        if (mine >> (3 - d)) % 2 == 1 { 1 } else { -1 }
+    } else {
+        0
+    }
+}
+
+/// Input j of node k.
+fn input(m: &Slots, runs: &[u16], l: &Known, h: &Half, k: usize, j: usize) -> i16
+    requires { (k < 16) × (j < 16) }
+    ensures { result ≡ specs.input m.now runs.now l.now h.now k j }
+{
+    if j < 8 {
+        let c = at16(&m.c, place(&h.rows, j).saturating_add(k)) as u32 / 16; // of 4096; half more leaves no chance at 0
+        return odds(2 * c + 1, 8191 - 2 * c);
+    }
+    let c = j - 8;
+    let u = chances(l, c);
+    let one = if on(l, c) { says(h, first(l, c), k) } else { 0 };
+    if one != 0 {
+        wrap(one * odds_of(at16(runs, u + 1)) as i32)
+    } else {
+        let two = if often(l, c) % 2 == 1 { says(h, second(l, c), k) } else { 0 };
+        wrap(two * odds_of(at16(runs, u + 2)) as i32)
+    }
+}
+
+fn inputs(m: &Slots, runs: &[u16], l: &Known, h: &Half, k: usize) -> Vec<i16>
+    requires { k < 16 }
+    ensures { result ≡ specs.inputs m.now runs.now l.now h.now k }
+{
+    let mut out: Vec<i16> = Vec::new();
+    for j in 0..16usize {
+        out.push(input(m, runs, l, h, k, j));
+    }
+    out
+}
+
+/// Half of the inputs by their weights, but no more than makes sense.
+fn summed(l: &[i16], from: usize, inputs: &[i16]) -> i32
+    requires { from < 1048576 }
+    ensures { result ≡ specs.summed l.now from inputs.now }
+{
+    let mut a: i32 = 0;
+    for j in 0..16usize {
+        a = a.wrapping_add((weight(l, from + j) as i32).wrapping_mul(weight(inputs, j) as i32));
+    }
+    let a = a >> 1;
+    if a > 96468992 { 96468992 } else if a < -96468992 { -96468992 } else { a }
+}
+
+/// Where the weights of sum s begin, for node k.
+fn base(h: &Half, s: usize, k: usize, away: bool) -> usize
+    requires { (s < 4) × ((k < 16) × specs.Fits h.now) }
+    ensures value { result ≡ specs.base h.now s k away }
+    ensures small { result < 1048576 }
+{
+    if s == 0 {
+        (if away { h.bits } else { h.x * 256 + 13056 }) + k * 16
+    } else {
+        (if s == 1 { h.m1 } else if s == 2 { h.m2 } else { h.m3 }) + depth(k) * 16
+    }
+}
+
+/// Where the weight of sum s stands in the layer, or among the barred.
+fn upper(h: &Half, s: usize, k: usize, away: bool) -> usize
+    requires { (s < 4) × ((k < 16) × (h.now.x < 17)) }
+    ensures { result ≡ specs.upper h.now s k away }
+{
+    if away { (h.x * 4 + s) * 16 + k } else { (if h.second { 4 } else { 0 } + s) * 4 + depth(k) }
+}
+
+fn part(w: &Weights, h: &Half, sum: i32, s: usize, k: usize, away: bool) -> MaybeNan<f32>
+    requires { (s < 4) × ((k < 16) × (h.now.x < 17)) }
+    ensures { result ≡ specs.part w.now h.now sum s k away }
+{
+    let i = upper(h, s, k, away);
+    (if away { real(&w.layer, i) } else { real(&w.barred, i) }) * (whole(sum as i64) * float(0x34000000)) // 2^-23
+}
+
+fn hear(m: &Spelling, runs: &[u16], l: &Known, h: &Half, k: usize) -> Heard
+    requires { (k < 16) × specs.Fits h.now }
+    ensures value { result ≡ specs.hear m.now runs.now l.now h.now k }
+    ensures small { result.p < 4096 }
+{
+    let w = &m.weights;
+    let inputs = inputs(&m.slots, runs, l, h, k);
+    let away = h.out >> (4 - depth(k)) != k;
+    let s0 = summed(&w.bits, base(h, 0, k, away), &inputs);
+    let s1 = summed(&w.more, base(h, 1, k, away), &inputs);
+    let s2 = summed(&w.more, base(h, 2, k, away), &inputs);
+    let s3 = summed(&w.more, base(h, 3, k, away), &inputs);
+    let y = (part(w, h, s0, 0, k, away) + part(w, h, s2, 2, k, away)) + (part(w, h, s1, 1, k, away) + part(w, h, s3, 3, k, away));
+    Heard { inputs, sums: vec![s0, s1, s2, s3], p: squashed(y * float(0x43317218)), away }
+}
+
+/// A counter after a bit: the more often it was asked, the less it moves.
+fn stepped(c: u16, bit: bool) -> u16
+    ensures { result ≡ specs.stepped c bit }
+{
+    let n = c % 16;
+    let o = c as u32 / 16;
+    let rate = at16(&RATE, n as usize) as u32;
+    let o = if bit { o + ((4095 - o) * rate + 16384) / 32768 } else { o.saturating_sub((o * rate + 16383) / 32768) };
+    (o % 4096) as u16 * 16 + if n < 15 { n + 1 } else { 15 }
+}
+
+/// The 8 counters after a bit.
+fn counted(m: &mut Slots, rows: &[usize], k: usize, bit: bool)
+    ensures { m.new ≡ specs.counted 8 m.old rows.now k bit }
+{
+    for j in 0..8usize {
+        let i = place(rows, j).saturating_add(k);
+        let v = stepped(at16(&m.c, i), bit);
+        put16(&mut m.c, i, v);
+    }
+}
+
+/// How wrong a sum was by itself, for its weights.
+fn wrong(sum: i32, bit: bool, speed: MaybeNan<f32>) -> i16
+    ensures { result ≡ specs.wrong sum bit speed }
+{
+    let one = float(0x3f800000);
+    let od = float(sum.wrapping_add(0x3f800000).cast_unsigned());
+    near((whole(if bit { 1 } else { 0 }) - od / (od + one)) * (speed * float(0x49000000)))
+}
+
+/// Sum s of node k after a bit: its weight in the layer, and the weights of the inputs in it.
+fn taught(w: &mut Weights, h: &Half, g: &Heard, s: usize, k: usize, bit: bool)
+    requires { (s < 4) × ((k < 16) × specs.Fits h.now) }
+    ensures { w.new ≡ specs.taught w.old h.now g.now s k bit }
+{
+    let ev = whole((if bit { 4096 } else { 0 }) - g.p as i64) * float(0x3503126f); // 0.002 / 4096
+    let sum = sum(&g.sums, s);
+    let e = wrong(sum, bit, w.speed);
+    let x = whole(sum as i64) * float(0x34000000);
+    let i = upper(h, s, k, g.away);
+    if g.away {
+        let v = x.mul_add(ev, real(&w.layer, i));
+        put_real(&mut w.layer, i, v);
+    } else {
+        let v = x.mul_add(ev, real(&w.barred, i));
+        put_real(&mut w.barred, i, v);
+    }
+    let from = base(h, s, k, g.away);
+    if s == 0 {
+        trained(&mut w.bits, from, &g.inputs, e);
+    } else {
+        trained(&mut w.more, from, &g.inputs, e);
+    }
+}
+
+fn learned(m: &mut Spelling, h: &Half, g: &Heard, k: usize, bit: bool)
+    requires { (k < 16) × specs.Fits h.now }
+    ensures value { m.new ≡ specs.learned m.old h.now g.now k bit }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+{
+    taught(&mut m.weights, h, g, 0, k, bit);
+    taught(&mut m.weights, h, g, 1, k, bit);
+    taught(&mut m.weights, h, g, 2, k, bit);
+    taught(&mut m.weights, h, g, 3, k, bit);
+    counted(&mut m.slots, &h.rows, k, bit);
+}
+
+// ---- a byte
+
+/// The bit at node k, of depth z. The byte that was ruled out can't come again, so where only its last bit is open nothing is sent.
+fn step(s: &mut Source<'_>, m: &mut Spelling, runs: &[u16], l: &Known, h: &Half, k: usize) -> bool
+    requires { (k < 16) × specs.Fits h.now }
+    ensures reads { Reads (specs.step runs.now l.now h.now k m.old) s.old s.new (result, m.new) }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+{
+    if h.second && k >= 8 && h.out / 2 == k {
+        return h.out % 2 == 0;
+    }
+    let g = hear(m, runs, l, h, k);
+    let bit = s.bit(g.p);
+    learned(m, h, &g, k, bit);
+    bit
+}
+
+/// Half a byte.
+fn half(s: &mut Source<'_>, m: &mut Spelling, runs: &[u16], l: &Known, h: &Half) -> usize
+    requires { specs.Fits h.now }
+    ensures reads { Reads (specs.half runs.now l.now h.now m.old) s.old s.new (result, m.new) }
+    ensures small { result < 16 }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+{
+    let a = step(s, m, runs, l, h, 1);
+    let k = 2 + if a { 1 } else { 0 };
+    let b = step(s, m, runs, l, h, k);
+    let k = k * 2 + if b { 1 } else { 0 };
+    let c = step(s, m, runs, l, h, k);
+    let k = k * 2 + if c { 1 } else { 0 };
+    let d = step(s, m, runs, l, h, k);
+    k * 2 + if d { 1 } else { 0 } - 16
+}
+
+/// Where the match's weights begin.
+fn by_match(b: Before) -> usize
+    ensures value { result ≡ specs.by_match b }
+    ensures small { result ≤ 8704 }
+{
+    if b.pb == 0 { 0 } else if b.len >= 7 { 8704 } else { 4352 }
+}
+
+fn upper_half(b: Before, out: usize, rows: Vec<usize>) -> Half
+    ensures value { result ≡ specs.upper_half b out rows }
+    ensures fits { specs.Fits result }
+{
+    Half {
+        second: false, first: 0, rows, bits: by_match(b), m1: b.last % 256 * 128, m2: (256 + b.by1 % 256) * 128, m3: (512 + b.by2 % 256) * 128, x: 0,
+        out: out / 16,
+    }
+}
+
+/// The second half, after a.
+fn lower_half(b: Before, out: usize, a: usize, rows: Vec<usize>) -> Half
+    requires { a < 16 }
+    ensures value { result ≡ specs.lower_half b out a rows }
+    ensures fits { specs.Fits result }
+{
+    Half {
+        second: true, first: a, rows, bits: by_match(b) + (1 + a) * 256, m1: b.last % 256 * 128 + 64, m2: (256 + b.by1 % 256) * 128 + 64,
+        m3: (512 + b.by2 % 256) * 128 + 64, x: 1 + a, out: if out > 0 && out / 16 % 16 == a { 16 + out % 16 } else { 0 },
+    }
+}
+
+/// A byte. `out` is 256 more than the one that is ruled out, or 0.
+pub fn spelled(s: &mut Source<'_>, m: &mut Spelling, runs: &[u16], l: &Known, x: &[u32], b: Before, out: usize) -> u8
+    requires { specs.Sane m.old.slots }
+    ensures reads { Reads (specs.spelled runs.now l.now x.now b out m.old) s.old s.new (result, m.new) }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+{
+    let r = rows(&mut m.slots, x, 0, b);
+    let a = half(s, m, runs, l, &upper_half(b, out, r));
+    let r = rows(&mut m.slots, x, 1 + a, b);
+    let c = half(s, m, runs, l, &lower_half(b, out, a, r));
+    (a * 16 + c) as u8
+}

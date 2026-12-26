@@ -51,6 +51,8 @@ def frame(r, n, head, w, columns, dec, edge, put=u):
     out = put(w) + put(columns) + put(order) + put(parts) + put(head) + put(dec)
     if dec:
         places, last = r.choice([0, 0, 1, 5, 40]) if all_ else 0, 0
+        if 0 < all_ < 100 and r.random() < 0.1:  # as many as there are numbers, or one more
+            places = all_ + r.randrange(2)
         out += put(places)
         for _ in range(places):
             d = min(r.choice([0, 1, 5, all_ // 40, all_ // 3]), all_ - 1 - last)

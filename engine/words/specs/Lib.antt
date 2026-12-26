@@ -1,0 +1,122 @@
+-- Path 11 of prototype/fast/fast.c: `way n l` is how the words of a text of n bytes were stored, and what comes after it; `restore t n d` is the text of n
+-- bytes that was stored as d.
+
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.headers.specs use after, follow, get, taken, told, value, when, within, Within
+from Rattle.words.types use Way, prose-LIST, technical-LIST
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+abbrev pub with_size : ℕ → List ℕ → ℕ × List ℕ → Way'
+with_size list mask size = Some (record { technical = eqb (list % 2) 1; mask = mask; size = size.0 }, size.1)
+
+abbrev pub with_mask : ℕ → ℕ → List ℕ × List ℕ → Way'
+with_mask n list mask = follow (within 0 n mask.1) (with_size list mask.0)
+
+unfoldable pub way : ℕ → List ℕ → Way'
+way n l = follow (taken 16 (after l)) (with_mask n (value l))
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = got.0.size ≤ n
+
+-- ---- the words
+
+-- The words that are whole, and the letters of the next.
+abbrev pub Stock : Type 0
+Stock = List (List ℕ) × List ℕ
+
+-- A letter, or the end of a word.
+unfoldable pub one : Stock → ℕ → Stock
+one s c = cond (ltb 0 c) (s.0, s.1 ++ [ 96 + c ]) (cond (ltb 0 (length s.1)) (s.0 ++ [ s.1 ], []) s)
+
+-- The first k letters of a number.
+unfoldable pub letters : ℕ → ℕ → Stock → Stock
+letters zero x s = s
+letters (suc k) x s = one (letters k x s) (x / 2 ^ (5 * k) % 32)
+
+unfoldable pub every : List ℕ → Stock → Stock
+every [] s = s
+every (x ∷ l) s = every l (letters 12 x s)
+
+unfoldable pub listed : List ℕ → List (List ℕ)
+listed l = (every l ([], [])).0
+
+-- ---- the codes
+
+-- For the first k bytes from 128 on, each one's number, and how many codes there are.
+unfoldable pub numbered : ℕ → List ℕ → List ℕ × ℕ
+numbered zero mask = ([], 0)
+numbered (suc b) mask =
+    let was = numbered b mask in
+    cond (ltb was.1 118 && eqb (get mask (b / 8) / 2 ^ (b % 8) % 2) 1) (was.0 ++ [ was.1 + 1 ], was.1 + 1) (was.0 ++ [ 0 ], was.1)
+
+unfoldable pub codes : List ℕ → List ℕ
+codes mask = replicate 128 0 ++ (numbered 128 mask).0
+
+-- ---- the text
+
+-- A word, with a capital or without.
+unfoldable pub raised : Bool → List ℕ → List ℕ
+raised capital [] = []
+raised capital (c ∷ word) = cond capital (bit_xor c 32) c ∷ word
+
+abbrev pub word : List (List ℕ) → ℕ → List ℕ
+word words w = get_or words w []
+
+unfoldable pub fits : List (List ℕ) → ℕ → ℕ → Bool
+fits words w room = ltb w (length words) && leb (length (word words w)) room
+
+abbrev pub Said : List (List ℕ) → ℕ → Bool → ℕ → List ℕ → List ℕ → Type 0
+Said words w capital room old out = (fits words w room ≡ true) × (out ≡ old ++ raised capital (word words w))
+
+-- What comes out of a step, whether a capital is to come, and how many bytes were read.
+abbrev pub Step : Type 0
+Step = Option (List ℕ × Bool × ℕ)
+
+abbrev pub Did : Step → ℕ → List ℕ → List ℕ → ℕ × Bool → Type 0
+Did None i old out j = ◌≡◌ {A = ℕ} 0 1
+Did (Some s) i old out j = (out ≡ old ++ s.0) × (j.0 ≡ i + s.2) × (j.1 ≡ s.1)
+
+abbrev pub said : List (List ℕ) → ℕ → Bool → ℕ → ℕ → Step
+said words w capital room bytes = when (fits words w room) (Some (raised capital (word words w), false, bytes))
+
+unfoldable pub two : List (List ℕ) → List ℕ → ℕ → Bool → List ℕ → ℕ → Step
+two words is room capital l k =
+    when (ltb 1 (length l) && leb 11 (get is (get l 1))) (said words (8 + (k - 11) * 108 + (get is (get l 1) - 11)) capital room 2)
+
+unfoldable pub by : List (List ℕ) → List ℕ → ℕ → Bool → List ℕ → ℕ → Step
+by words is room capital l k =
+    cond (eqb k 0) (Some ([ get l 0 ], capital, 1))
+      (cond (eqb k 1) (cond (ltb 1 (length l)) (Some ([ get l 1 ], capital, 2)) (Some ([], capital, 1)))
+        (cond (eqb k 2) (Some ([], true, 1))
+          (cond (ltb k 11) (said words (k - 3) capital room 1) (two words is room capital l k))))
+
+abbrev pub step : List (List ℕ) → List ℕ → ℕ → Bool → List ℕ → Step
+step words is room capital l = by words is room capital l (get is (get l 0))
+
+-- The next n bytes. most: more steps than are left.
+unfoldable pub going : ℕ → List (List ℕ) → List ℕ → ℕ → Bool → List ℕ → Option (List ℕ)
+going zero words is n capital l = when (eqb n 0) (Some [])
+going (suc most) words is n capital l =
+    cond (eqb n 0 || eqb (length l) 0) (when (eqb n 0) (Some []))
+      (follow (step words is n capital l) (λ s. follow (going most words is (n - length s.0) s.1 (drop s.2 l)) (λ rest. Some (s.0 ++ rest))))
+
+unfoldable pub restore_with : List (List ℕ) → List ℕ → ℕ → List ℕ → Option (List ℕ)
+restore_with words is n d = going (length d) words is n false d
+
+unfoldable pub restore : Way → ℕ → List ℕ → Option (List ℕ)
+restore t n d = restore_with (cond t.technical (listed technical-LIST) (listed prose-LIST)) (codes t.mask) n d

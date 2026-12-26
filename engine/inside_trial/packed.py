@@ -15,39 +15,22 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FAST = ROOT / "prototype" / "fast"
+sys.path.insert(1, str(ROOT / "engine" / "pieces"))
+from pieces import build, once  # noqa: E402
+
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/inside_trial/inside_trial")
-NAMES = {0: "STORE", 2: "NUM", 3: "GRID", 12: "FEW", 14: "BITS", 15: "UNIT", 16: "TURN", 18: "RANKS"}
+NAMES = {
+    0: "STORE", 1: "BYTES", 2: "NUM", 3: "GRID", 4: "BWT", 5: "TEXT", 6: "CM", 8: "REL", 9: "DIFF", 11: "WORDS", 12: "FEW", 14: "BITS", 15: "UNIT", 16: "TURN", 18: "RANKS",
+    19: "JUMPS", 20: "LINKS", 21: "DECIMALS", 27: "NUM with sound from a codec",
+}
 
 
-def build(to):
-    src = to.parent / "packed_src"
-    shutil.rmtree(src, ignore_errors=True)
-    src.mkdir()
-    for f in [*FAST.glob("*.h"), *FAST.glob("*.c"), Path(__file__).parent / "packed.c"]:
-        shutil.copy(f, src)
-    text = (src / "fast.c").read_text()
+def changed(text):
+    """fast.c, but what is called for each packed part is packed.c's."""
     head = "static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {\n    const int64_t held"
-    assert text.count(head) == 1, "fast.c has changed, so packed.py has to"
-    text = text.replace(head, head.replace("decompress_body", "taken_body"))
-    # The bytes around a table or a picture stand there as they are, and lapped blocks aren't ported yet.
-    for times, old, new in [
-        (3, "    rest_encode(edge, g.o + (n - tail), out);\n", "    put_u64(out, 0); put(out, edge, (size_t)(g.o + (n - tail)));\n"),
-        (2, "    decompress_body(r, edge, g.o + (n - tail), IN_EDGE);\n", "    decompress_body(r, edge, g.o + (n - tail), 4);\n"),
-    ]:
-        assert text.count(old) == times, f"fast.c has changed, so packed.py has to: {old}"
-        text = text.replace(old, new)
-    start, end = text.index("static void num_encode("), text.rindex("static int lapped_encode(")
-    part = text[start:end]
-    for old, new in [
-        ("    if (g.w == 2 && g.c == 1 && !g.dec && !g_trial && lapped_encode(in, n, g, out)) return;\n", ""),
-    ]:
-        assert part.count(old) == 1, f"fast.c has changed, so packed.py has to: {old}"
-        part = part.replace(old, new)
-    (src / "fast.c").write_text(text[:start] + "static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);\n" + part + text[end:])
-    sais = FAST / "lib/libsais"
-    subprocess.run(["nice", "cc", "-O2", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{sais}/include", "-Wno-unknown-pragmas", "-w",
-                    src / "packed.c", sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
+    text = once(text, head, head.replace("decompress_body", "taken_body"))
+    text = once(text, "    lap_init();\n    deeper();", "    lap_init(); g_count[27] += !g_whole;\n    deeper();")
+    return once(text, "static void num_encode(", "static int64_t g_count[28];\nstatic int g_whole;\nstatic void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);\nstatic void num_encode(")
 
 
 def walk(r, n, step):
@@ -59,7 +42,7 @@ def walk(r, n, step):
 
 def made(r):
     """A text of a kind that one of the ported paths is for."""
-    kind, n = r.randrange(5), r.choice([5000, 20000, 60000])
+    kind, n = r.randrange(11), r.choice([5000, 20000, 60000])
     front = r.randbytes(r.choice([0, 0, 1, 3, 8]))
     if kind == 0:  # floats that are whole numbers of a unit, alone or in records
         f, u = r.choice("fd"), r.choice([0.1, 0.01, 1 / 3, 1 / 1024, 2.5e-7, 12.5])
@@ -78,6 +61,34 @@ def made(r):
         return front + b"".join(struct.pack(">" + w, v % 30000) for v in walk(r, n // struct.calcsize(w), 300))
     if kind == 3:
         return bytes(r.choices(b"ACGT"[: r.randrange(3, 5)], k=n * 3))
+    if kind == 4:  # words
+        words = [bytes(r.choices(b"etaoinshrdlu", k=r.randrange(1, 9))) for _ in range(300)]
+        return b"".join(words[int(300 * r.random() ** 3)] + r.choice([b" ", b" ", b" ", b", ", b".\n"]) for _ in range(n // 6))
+    if kind == 5:  # nothing but noise, and parts of it again
+        out = r.randbytes(n // 2)
+        while len(out) < n:
+            at = r.randrange(len(out))
+            out += r.randbytes(r.randrange(200)) + out[at : at + r.randrange(20, 3000)]
+        return out
+    if kind == 6:  # machine code whose calls say how far away one of some functions is, in words of 4 bytes
+        words, calls, big = [r.randrange(1 << 32) for _ in range(300)], sorted(r.randrange(n) for _ in range(40)), r.choice("<>")
+        code = [0x94000000 | (calls[int(40 * r.random() ** 2)] - i) & 0x3FFFFFF if r.random() < 0.15 else words[int(300 * r.random() ** 3)] for i in range(n)]
+        return front[:4] + struct.pack(f"{big}{n}I", *code)
+    if kind == 7:  # lines of numbers as text, each much like the one above it
+        places, gap, columns = r.choice([0, 0, 1, 2, 4]), r.choice([" ", "  ", "\t", ","]), [walk(r, n // 20, 10 ** r.randrange(1, 4)) for _ in range(r.randrange(1, 6))]
+        return "".join(gap.join(f"{(v + 5000) / 10**places:.{places}f}" for v in row) + "\n" for row in zip(*columns)).encode()
+    if kind == 8:  # floats of 32 bits as a program prints them that takes them for 64
+        up, style = r.choice([1, 100, 0.01]), r.choice([".17g", ".9g", ".8f", "r"])
+        numbers = (struct.unpack("f", struct.pack("f", v / 1000 * up))[0] for v in walk(r, n // 12, 400))
+        return "".join((repr(x) if style == "r" else format(x, style)) + r.choice(" ,\n") for x in numbers).encode()
+    if kind == 10:  # records with columns of noise
+        row = r.choice([12, 21, 28, 48, 128])
+        noisy, up = [r.random() < 0.4 for _ in range(row)], [r.choice([0, 0, 1, 3]) for _ in range(row)]
+        above, out = bytearray(r.randbytes(row)), b""
+        while len(out) < 4 * n:
+            above = bytearray(r.randrange(256) if noisy[k] else (above[k] + up[k] + (r.random() < 0.05)) % 256 for k in range(row))
+            out += above
+        return out
     row, line, out = r.choice([20, 33, 100, 216]), 0, b""  # black shapes on white
     while len(out) < n:
         for _ in range(r.choice([0, 0, 0, 1])):
@@ -94,7 +105,7 @@ def main():
     folder = Path(tempfile.mkdtemp())
     c = Path(os.environ.get("C") or folder / "packed")
     if not c.exists():
-        build(c)
+        build(Path(__file__).parent / "packed.c", c, changed, ["-O2"])
     all_paths, total = {}, 0
     for name in ["made up"] + files:
         r = random.Random(name)

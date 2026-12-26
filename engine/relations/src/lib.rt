@@ -1,0 +1,435 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Fields foretold by relations between columns: `prototype/fast/relate.h`. A rule of a column says that its field is the one of column s, in the
+//! last row that had the same in column k as this one; or in this row, or in the one before. Where a field came right by none of its rules, one
+//! is made that would have been right.
+
+use lists::{at32, at8, put32, put8};
+use matches::mix;
+
+const COLUMNS: usize = 200;
+const BEFORE: u8 = 254;
+const HERE: u8 = 255;
+const KEPT: usize = 1048576; // so many fields are remembered, the last ones
+
+/// Where this field is, and what is foretold in it.
+#[derive(Clone, Copy)]
+pub struct Here {
+    pub col: usize,
+    pub cols: usize, // how many the last row had
+    pub row: usize, // the first field of this row
+    pub prev: usize, // 1 more than that of the row before, or 0
+    pub from: usize, // where this field began
+    pub ptr: usize, // 1 more than where the byte is that should come next, or 0
+    pub conf: u32, // how well the rule that foretells it holds
+    pub hit: bool, // whether a byte of it was right
+    pub h: u32, // the hash of what has come
+    pub turn: u32,
+}
+
+/// The last fields: where each began, what it was, in which column. Field f stands at place f % KEPT.
+#[derive(Drop, Clone)]
+pub struct Kept {
+    pub count: usize, // of all fields so far
+    pub start: Vec<u32>,
+    pub hash: Vec<u32>,
+    pub at: Vec<u8>,
+}
+
+/// By column and value 1 more than the last such row; by value, 1 more than the last such field.
+#[derive(Drop, Clone)]
+pub struct Places {
+    pub rows: Vec<u32>,
+    pub seen: Vec<u32>,
+}
+
+/// Four rules for each column: which column they look the row up by, which one the field is of, and how well they hold; `used` is 0 for none.
+#[derive(Drop, Clone)]
+pub struct Rules {
+    pub key: Vec<u8>,
+    pub source: Vec<u8>,
+    pub score: Vec<u8>,
+    pub used: Vec<u8>,
+}
+
+#[derive(Drop, Clone)]
+pub struct Relations {
+    pub end: u8, // what ends a row
+    pub by: u8, // what ends a field, or 0 for a set
+    pub here: Here,
+    pub what: Vec<u32>, // 1 more than the fields that the rules of this column point at, or 0
+    pub kept: Kept,
+    pub places: Places,
+    pub rules: Rules,
+}
+
+/// At the start.
+fn at_first() -> Here
+    ensures { result ≡ specs.at_first }
+{
+    Here { col: 0, cols: 0, row: 0, prev: 0, from: 0, ptr: 0, conf: 0, hit: false, h: 0, turn: 0 }
+}
+
+/// Where nothing is foretold this way.
+pub fn none() -> Relations
+    ensures { result ≡ specs.none }
+{
+    Relations {
+        end: 0, by: 0, here: at_first(), what: Vec::new(), kept: Kept { count: 0, start: Vec::new(), hash: Vec::new(), at: Vec::new() },
+        places: Places { rows: Vec::new(), seen: Vec::new() },
+        rules: Rules { key: Vec::new(), source: Vec::new(), score: Vec::new(), used: Vec::new() },
+    }
+}
+
+pub fn new(end: u8, by: u8) -> Relations
+    ensures { result ≡ specs.new end by }
+{
+    Relations {
+        end, by, here: at_first(), what: vec![0; 4], kept: Kept { count: 0, start: Vec::new(), hash: Vec::new(), at: Vec::new() },
+        places: Places { rows: vec![0; 131072], seen: vec![0; 131072] },
+        rules: Rules { key: vec![0; 800], source: vec![0; 800], score: vec![0; 800], used: vec![0; 800] },
+    }
+}
+
+/// What may end a field, by its number.
+pub fn ender(w: usize) -> u8
+    ensures { result ≡ specs.ender w }
+{
+    if w == 0 {
+        44
+    } else if w == 1 {
+        9
+    } else if w == 2 {
+        59
+    } else if w == 3 {
+        124
+    } else {
+        0
+    }
+}
+
+fn hash(a: u32, b: u32) -> usize
+    ensures { result ≡ specs.hash a b }
+{
+    (mix(mix(a.wrapping_mul(0x9E3779B1).wrapping_add(b).wrapping_add(1)).wrapping_add(b.wrapping_mul(0x85EBCA6B))) / 32768) as usize
+}
+
+/// Whether b ends a field: the byte that does, or for a set all but letters, digits and what often joins them.
+fn ends(b: u8, by: u8) -> bool
+    ensures { result ≡ specs.ends b by }
+{
+    if by != 0 {
+        return b == by;
+    }
+    let word = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b >= 128 || b == 95;
+    !(word || b == 46 || b == 45 || b == 47 || b == 43 || b == 32)
+}
+
+/// The place of field f.
+fn place(f: usize) -> usize
+    ensures { result ≡ specs.place f }
+{
+    f % KEPT
+}
+
+/// Puts v at the end, or once there are KEPT, at place i.
+fn keep32(l: &mut Vec<u32>, i: usize, v: u32)
+    ensures { l.new ≡ specs.keep l.old i v }
+{
+    if l.len() < KEPT {
+        l.push(v);
+    } else {
+        put32(l, i, v);
+    }
+}
+
+fn keep8(l: &mut Vec<u8>, i: usize, v: u8)
+    ensures { l.new ≡ specs.keep l.old i v }
+{
+    if l.len() < KEPT {
+        l.push(v);
+    } else {
+        put8(l, i, v);
+    }
+}
+
+/// Whether the first `have` bytes at p and at q are the same.
+fn begins(buf: &[u8], p: usize, q: usize, have: usize) -> bool
+    ensures { result ≡ specs.begins have buf.now p q }
+{
+    let mut same = true;
+    for k in 0..have {
+        same = same && at8(buf, p.saturating_add(k)) == at8(buf, q.saturating_add(k));
+    }
+    same
+}
+
+/// The rule that holds best so far, and 1 more than the place of the byte that it has next.
+#[derive(Clone, Copy)]
+struct Best {
+    most: u8,
+    ptr: usize,
+}
+
+/// Rule j of column `col`, if it holds better and its field begins with what has come of this one, `have` bytes from `from` on.
+fn better(r: &Relations, buf: &[u8], have: usize, j: usize, was: Best) -> Best
+    requires { j < 4 }
+    ensures { result ≡ specs.better r.now buf.now have j was }
+{
+    let q = at32(&r.what, j) as usize;
+    let s = at8(&r.rules.score, r.here.col.saturating_mul(4).saturating_add(j));
+    if q > 0 && s > was.most {
+        let start = at32(&r.kept.start, place(q - 1)) as usize;
+        if begins(buf, start, r.here.from, have) { Best { most: s, ptr: start.saturating_add(have).saturating_add(1) } } else { was }
+    } else {
+        was
+    }
+}
+
+/// The rule that holds best, of those whose field begins with what has come of this one.
+fn pick(r: &mut Relations, buf: &[u8])
+    ensures { r.new ≡ specs.pick r.old buf.now }
+{
+    let have = buf.len().saturating_sub(r.here.from);
+    let mut b = Best { most: 40, ptr: 0 };
+    for j in 0..4usize {
+        b = better(r, buf, have, j, b);
+    }
+    r.here.ptr = b.ptr;
+    r.here.conf = b.most as u32 / 16;
+}
+
+/// 1 more than the first field of the row that a rule with this key looks at, or 0.
+fn looked(r: &Relations, k: u8) -> usize
+    ensures { result ≡ specs.looked r.now k }
+{
+    if k == HERE {
+        r.here.row.saturating_add(1)
+    } else if k == BEFORE {
+        r.here.prev
+    } else if (k as usize) < r.here.col {
+        let v = at32(&r.kept.hash, place(r.here.row.saturating_add(k as usize)));
+        let row = at32(&r.places.rows, hash(v, k as u32)) as usize;
+        let f = row.saturating_add(k as usize).saturating_sub(1);
+        let there = row > 0 && row.saturating_add(KEPT - 1) > r.kept.count && f < r.kept.count;
+        if there && at8(&r.kept.at, place(f)) == k && at32(&r.kept.hash, place(f)) == v { row } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// 1 more than the field that rule j of this column points at, or 0.
+fn aims(r: &Relations, j: usize) -> u32
+    requires { j < 4 }
+    ensures { result ≡ specs.aims r.now j }
+{
+    let i = r.here.col.saturating_mul(4).saturating_add(j);
+    if at8(&r.rules.used, i) == 0 {
+        return 0;
+    }
+    let s = at8(&r.rules.source, i) as usize;
+    let row = looked(r, at8(&r.rules.key, i));
+    let f = row.saturating_add(s);
+    if row > 0 && f <= r.kept.count && at8(&r.kept.at, place(f.saturating_sub(1))) as usize == s { (f % 4294967296) as u32 } else { 0 }
+}
+
+/// A field begins at the end of the data.
+fn begin(r: &mut Relations, buf: &[u8])
+    ensures { r.new ≡ specs.begin r.old buf.now }
+{
+    r.here.from = buf.len();
+    r.here.h = 0;
+    r.here.hit = false;
+    r.what = vec![aims(r, 0), aims(r, 1), aims(r, 2), aims(r, 3)];
+    pick(r, buf);
+}
+
+// ---- a new rule
+
+/// The search for its place: the worst rule so far, and whether it goes on; `known` if the rule is there already.
+#[derive(Clone, Copy)]
+struct Search {
+    low: usize,
+    live: bool,
+    known: bool,
+}
+
+fn searched(r: &Rules, c: usize, k: u8, s: u8, j: usize, was: Search) -> Search
+    ensures { result ≡ specs.searched r.now c k s j was }
+{
+    let i = c.saturating_add(j);
+    if !was.live {
+        was
+    } else if at8(&r.used, i) == 0 {
+        Search { low: j, live: false, known: false }
+    } else if at8(&r.key, i) == k && at8(&r.source, i) == s {
+        Search { low: was.low, live: false, known: true }
+    } else if at8(&r.score, i) < at8(&r.score, c.saturating_add(was.low)) {
+        Search { low: j, live: true, known: false }
+    } else {
+        was
+    }
+}
+
+/// A rule that would have been right in the column whose rules begin at c: it takes the place of the worst, unless that is firm.
+fn offer(r: &mut Rules, c: usize, k: u8, s: u8)
+    ensures { r.new ≡ specs.offer r.old c k s }
+{
+    let mut w = Search { low: 0, live: true, known: false };
+    for j in 0..4usize {
+        w = searched(r, c, k, s, j, w);
+    }
+    let i = c.saturating_add(w.low);
+    if !w.known && (at8(&r.used, i) == 0 || at8(&r.score, i) <= 60) {
+        put8(&mut r.key, i, k);
+        put8(&mut r.source, i, s);
+        put8(&mut r.score, i, 50);
+        put8(&mut r.used, i, 1);
+    }
+}
+
+/// The search for a column that has the same in both rows: how many had, which one was taken, or 256, and what stands for chance.
+#[derive(Clone, Copy)]
+struct Chosen {
+    m: u32,
+    key: usize,
+    turn: u32,
+}
+
+/// Column k of the rows that begin with fields `here` and `row`: the m-th that fits is taken with a chance of 1 / m.
+fn chosen(l: &Kept, here: usize, row: usize, k: usize, was: Chosen) -> Chosen
+    ensures { result ≡ specs.chosen l.now here row k was }
+{
+    let mine = at32(&l.hash, place(here.saturating_add(k)));
+    let i = place(row.saturating_add(k));
+    if mine != 0 && at32(&l.hash, i) == mine && at8(&l.at, i) as usize == k {
+        let m = was.m.saturating_add(1);
+        let takes = m > 0 && was.turn.wrapping_mul(0x9E3779B1) / 65536 % m == 0;
+        Chosen { m, key: if takes { k } else { was.key }, turn: was.turn.wrapping_add(1) }
+    } else {
+        was
+    }
+}
+
+// ---- a field has ended
+
+/// Rule j after a field of value v: whether it was right, too. It is firmer then, or else less so.
+fn judged(r: &mut Rules, what: &[u32], hashes: &[u32], c: usize, v: u32, j: usize) -> bool
+    ensures { (r.new, result) ≡ specs.judged r.old what.now hashes.now c v j }
+{
+    let q = at32(what, j) as usize;
+    let i = c.saturating_add(j);
+    let s = at8(&r.score, i);
+    if q == 0 {
+        return false;
+    }
+    let right = at32(hashes, place(q - 1)) == v;
+    put8(&mut r.score, i, if right { s + ((262 - s as u32) / 8) as u8 } else { s - ((s as u32 + 3) / 4) as u8 });
+    right
+}
+
+/// None of the rules was right, though the same field was there before, in column s: which rule would have been?
+fn offered(r: &mut Relations, c: usize, row: usize, s: u8)
+    ensures { r.new ≡ specs.offered r.old c row s }
+{
+    let at = c.saturating_mul(4);
+    if row == r.here.row {
+        offer(&mut r.rules, at, HERE, s);
+        return;
+    }
+    if row.saturating_add(1) == r.here.prev {
+        offer(&mut r.rules, at, BEFORE, s);
+    }
+    let mut w = Chosen { m: 0, key: 256, turn: r.here.turn };
+    for k in 0..c {
+        w = chosen(&r.kept, r.here.row, row, k, w);
+    }
+    r.here.turn = w.turn;
+    if w.key < 256 {
+        offer(&mut r.rules, at, w.key as u8, s);
+    }
+}
+
+/// The last n columns of a row that begins with field `row` are looked up by their values from now on, and lead to it.
+fn filed(rows: &mut Vec<u32>, hashes: &[u32], row: usize, n: usize)
+    ensures { rows.new ≡ specs.filed n rows.old hashes.now row }
+{
+    for k in 0..n {
+        let v = at32(hashes, place(row.saturating_add(k)));
+        if v != 0 {
+            put32(rows, hash(v, (k % 4294967296) as u32), ((row % 4294967296) as u32).wrapping_add(1));
+        }
+    }
+}
+
+/// The last byte, b, ended a field.
+fn done(r: &mut Relations, buf: &[u8], b: u8)
+    ensures { r.new ≡ specs.done r.old buf.now b }
+{
+    let c = r.here.col;
+    let me = r.kept.count;
+    let v = r.here.h;
+    let i = place(me);
+    keep32(&mut r.kept.start, i, (r.here.from % 4294967296) as u32);
+    keep32(&mut r.kept.hash, i, v);
+    keep8(&mut r.kept.at, i, (c % 256) as u8);
+    r.kept.count = me.saturating_add(1);
+    let at = c.saturating_mul(4);
+    let r0 = judged(&mut r.rules, &r.what, &r.kept.hash, at, v, 0);
+    let r1 = judged(&mut r.rules, &r.what, &r.kept.hash, at, v, 1);
+    let r2 = judged(&mut r.rules, &r.what, &r.kept.hash, at, v, 2);
+    let r3 = judged(&mut r.rules, &r.what, &r.kept.hash, at, v, 3);
+    if buf.len() > r.here.from.saturating_add(1) {
+        let slot = hash(v, 200);
+        let q = at32(&r.places.seen, slot) as usize;
+        put32(&mut r.places.seen, slot, ((me % 4294967296) as u32).wrapping_add(1));
+        let there = q > 0 && q.saturating_add(KEPT - 1) > me.saturating_add(COLUMNS); // its whole row
+        if !(r0 || r1 || r2 || r3) && there && at32(&r.kept.hash, place(q.saturating_sub(1))) == v {
+            let s = at8(&r.kept.at, place(q.saturating_sub(1)));
+            offered(r, c, q.saturating_sub(1).saturating_sub(s as usize), s);
+        }
+    }
+    if b == r.end || c >= COLUMNS - 1 {
+        filed(&mut r.places.rows, &r.kept.hash, r.here.row, c.saturating_add(1));
+        r.here.prev = r.here.row.saturating_add(1);
+        r.here.cols = c.saturating_add(1);
+        r.here.row = r.kept.count;
+        r.here.col = 0;
+    } else {
+        r.here.col = c.saturating_add(1);
+    }
+    begin(r, buf);
+}
+
+/// Byte b came, the last one of `buf`.
+pub fn seen(r: &mut Relations, buf: &[u8], b: u8)
+    ensures { r.new ≡ specs.seen r.old buf.now b }
+{
+    if ends(b, r.by) || b == r.end {
+        done(r, buf, b);
+        return;
+    }
+    let h = r.here.h.wrapping_add(b as u32).wrapping_add(1).wrapping_mul(0x9E3779B1);
+    r.here.h = h ^ (h >> 15);
+    if r.here.ptr > 0 {
+        if at8(buf, r.here.ptr.saturating_sub(1)) == b {
+            r.here.ptr = r.here.ptr.saturating_add(1);
+            r.here.hit = true;
+        } else {
+            pick(r, buf);
+        }
+    }
+}
+
+/// The byte that should come next, or 0; and above it, how surely.
+pub fn next(r: &Relations, buf: &[u8]) -> u32
+    ensures { result ≡ specs.next r.now buf.now }
+{
+    if r.here.ptr == 0 {
+        return 0;
+    }
+    let b = at8(buf, r.here.ptr.saturating_sub(1));
+    let b = if r.by != 0 && (b == r.by || b == r.end) { if r.here.col.saturating_add(1) == r.here.cols { r.end } else { r.by } } else { b };
+    b as u32 + (r.here.conf % 16 * 2 + if r.here.hit { 1 } else { 0 }) * 256
+}

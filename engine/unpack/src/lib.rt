@@ -18,6 +18,9 @@ mod words;
 
 use reader::Reader;
 
+ghost { from Rattle.core.specs.Numbers.Bits use of_big_endian };
+ghost { from native.List use get_or };
+
 /// Why a blob can't be restored.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fault {
@@ -31,11 +34,13 @@ pub enum Fault {
 const CHECKED: u8 = 128;
 
 /// The CRC-32 of zip and PNG.
-pub fn checksum(data: &[u8]) -> u32 {
+pub fn checksum(data: &[u8]) -> u32
+    ensures { result ≡ specs.checksum data.now }
+{
     let mut table = [0u32; 256];
     for i in 0..256 {
         let mut v = i as u32;
-        for _ in 0..8 {
+        for k in 0..8u32 {
             v = v >> 1 ^ if v & 1 == 1 { 0xEDB88320 } else { 0 };
         }
         table[i] = v;
@@ -54,31 +59,45 @@ pub fn sealed(mut blob: Vec<u8>, data: &[u8]) -> Vec<u8> {
     blob
 }
 
-/// The data that was packed into `blob`. If it has a checksum, no other data is handed out.
-pub fn unpack(blob: &[u8]) -> Result<Vec<u8>, Fault> {
+/// The data that was packed into `blob`, if it has the checksum that ends the blob. Without the mark of a checksum the blob is refused: that is
+/// one bit, and if it were damaged, nothing would be checked.
+pub fn unpack(blob: &[u8]) -> Result<Vec<u8>, Fault>
+    ensures unsealed { get_or blob.now 0 0 < 128 → result ≡ Err types.Damaged }
+    ensures sealed { (d : List ℕ) → result ≡ Ok d → of_big_endian (drop (length blob.now - 4) blob.now) ≡ specs.checksum d }
+{
+    if blob.len() < 5 || blob[0] < CHECKED {
+        return Err(Fault::Damaged);
+    }
+    let end = blob.len() - 4;
+    match held(blob[0] - CHECKED, &blob[1..end]) {
+        Ok(out) => {
+            let sum = u32::from_be_bytes([blob[end], blob[end + 1], blob[end + 2], blob[end + 3]]);
+            if checksum(&out) == sum { Ok(out) } else { Err(Fault::Damaged) }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What a blob holds that has no checksum yet. For tests: nothing says whether it is right.
+pub fn opened(blob: &[u8]) -> Result<Vec<u8>, Fault> {
     if blob.is_empty() {
         return Err(Fault::Damaged);
     }
-    let checked = blob[0] & CHECKED != 0;
-    if checked && blob.len() < 5 {
-        return Err(Fault::Damaged);
-    }
-    let end = if checked { blob.len() - 4 } else { blob.len() };
-    let id = blob[0] & !CHECKED;
-    let out = if id == 0 {                   // stored as it is
-        blob[1..end].to_vec()
+    held(blob[0], &blob[1..])
+}
+
+/// The data that predictor `id` packed into `blob`, or just `blob` for 0.
+fn held(id: u8, blob: &[u8]) -> Result<Vec<u8>, Fault> {
+    if id == 0 {                   // stored as it is
+        Ok(blob.to_vec())
     } else if !predictors::ported(id) {
-        return Err(Fault::Unported(id));
+        Err(Fault::Unported(id))
     } else {
-        match packed(id, &blob[1..end]) {
-            Some(out) => out,
-            None => return Err(Fault::Damaged),
+        match packed(id, blob) {
+            Some(out) => Ok(out),
+            None => Err(Fault::Damaged),
         }
-    };
-    if checked && checksum(&out).to_be_bytes().as_slice() != &blob[end..] {
-        return Err(Fault::Damaged);
     }
-    Ok(out)
 }
 
 fn packed(id: u8, blob: &[u8]) -> Option<Vec<u8>> {

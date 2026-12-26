@@ -1,0 +1,172 @@
+-- The other way: `comes-back` says that any data has a stream for each way to take repeats out of it, which gives the data again and leaves what comes after it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.choices.specs use Place, Tree, bind, decoded, done, ended, number, over, start, walk, walk-bind, walk-done
+from Rattle.choices.specs.Writing use Reach, reach-bind, reach-done, reach-less, reach-number, stream-for
+from Rattle.numbers.types use Numbers
+from Rattle.reading.specs.Writing use put_stream, stream-back, taken-back
+from Rattle.repeats.specs use after, all, back_of, copied, finish, follow, from_three, grown, none_told, repeat, restore, stream, taken, value, with_gap, with_numbers
+from Rattle.repeats.specs.Steps use all-stopped, finish-on, gap-on, grown-on, through, with-input
+from Rattle.repeats.types use Repeat, Told
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the numbers apart from the data
+
+unfoldable pub numbers : ℕ → Told → Tree (List Repeat)
+numbers zero t = done []
+numbers (suc k) t = bind (repeat t) (λ r. bind (numbers k r.1) (λ rs. done (r.0 ∷ rs)))
+
+unfoldable pub grow_all : ℕ → List Repeat → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+grow_all n [] o = o
+grow_all n (q ∷ rs) None = None
+grow_all n (q ∷ rs) (Some o) = grow_all n rs (grown n q o)
+
+none-stays : (n : ℕ) (rs : List Repeat) → grow_all n rs None ≡ None
+unfolding grow_all
+none-stays n [] = refl
+none-stays n (q ∷ rs) = refl
+
+-- All repeats may be read first: it doesn't matter that nothing more is read after one that isn't allowed.
+pub apart : {B : Type 0} (k n : ℕ) (t : Told) (o : Option (List ℕ × List ℕ)) (p : Place) (g : Option (List ℕ × List ℕ) → Option B) → g None ≡ None →
+    follow (ended (walk (all k n t o) p)) g ≡ follow (ended (walk (numbers k t) p)) (λ rs. g (grow_all n rs o))
+unfolding all numbers grow_all
+apart {B} zero n t o p g none =
+    ap (λ r. follow (ended r) g) (walk-done o p) ∙ go (over p) ∙ sym (ap (λ r. follow (ended r) (λ rs. g (grow_all n rs o))) (walk-done {A = List Repeat} [] p))
+  where
+    empty : List Repeat
+    empty = []
+    go : (b : Bool) → follow (cond b None (Some o)) g ≡ follow (cond b None (Some empty)) (λ rs. g (grow_all n rs o))
+    go true = refl
+    go false = refl
+apart {B} (suc k) n t None p g none = all-stopped (suc k) n t p g none ∙ sym (nowhere (ended (walk (numbers (suc k) t) p)))
+  where
+    nowhere : (x : Option (List Repeat)) → follow x (λ rs. g (grow_all n rs None)) ≡ None
+    nowhere None = refl
+    nowhere (Some rs) = ap g (none-stays n rs) ∙ none
+apart {B} (suc k) n t (Some o) p g none =
+    let r = walk (repeat t) p in
+    let w = walk (numbers k r.value.1) r.place in
+    let left = ap (λ x. follow (ended x) g) (walk-bind (repeat t) (λ r. all k n r.1 (grown n r.0 o)) p) in
+    let inner = walk-bind (numbers k r.value.1) (λ rs. done (r.value.0 ∷ rs)) r.place ∙ walk-done (r.value.0 ∷ w.value) w.place in
+    let right = ap (λ x. follow (ended x) (λ rs. g (grow_all n rs (Some o)))) (walk-bind (repeat t) (λ r. bind (numbers k r.1) (λ rs. done (r.0 ∷ rs))) p ∙ inner) in
+    left ∙ apart k n r.value.1 (grown n r.value.0 o) r.place g none ∙ sym (right ∙ go r.value.0 w.value (over w.place))
+  where
+    go : (q : Repeat) (rs : List Repeat) (b : Bool) →
+        follow (cond b None (Some (q ∷ rs))) (λ rs. g (grow_all n rs (Some o))) ≡ follow (cond b None (Some rs)) (λ rs. g (grow_all n rs (grown n q o)))
+    go q rs true = refl
+    go q rs false = refl
+
+-- ---- how repeats may be taken out
+
+-- s, behind `out`: before each repeat come so many bytes, and copying gives the ones that follow.
+abbrev pub Fits : List ℕ → List Repeat → List ℕ → Type 0
+Fits out [] s = ⊤
+Fits out (q ∷ rs) s =
+    (1 ≤ q.len) × (q.gap + q.len ≤ length s) × (1 ≤ q.back) × (q.back ≤ length out + q.gap) × (copied q.len q.back (out ++ take q.gap s) ≡ out ++ take (q.gap + q.len) s)
+      × Fits (out ++ take (q.gap + q.len) s) rs (drop (q.gap + q.len) s)
+
+-- What is left without them.
+abbrev pub without : List Repeat → List ℕ → List ℕ
+without [] s = s
+without (q ∷ rs) s = take q.gap s ++ without rs (drop (q.gap + q.len) s)
+
+cut-length : (m : ℕ) (out s : List ℕ) → m ≤ length s → length (out ++ take m s) + length (drop m s) ≡ length out + length s
+cut-length m out s le = let a = length-append out (take m s) in let b = length-take_of_le m s le in let c = length-drop m s in omega (a, b, c, le)
+
+pub grow-back : (n : ℕ) (rs : List Repeat) (out s tail : List ℕ) → n ≡ length out + length s → Fits out rs s →
+    follow (grow_all n rs (Some (out, without rs s ++ tail))) (finish n) ≡ Some (out ++ s, tail)
+unfolding grow_all
+grow-back n [] out s tail e fits = finish-on (out, s ++ tail) (s, tail) (taken-back s tail (n - length out) (omega e))
+grow-back n (q ∷ rs) out s tail e fits =
+    let m = q.gap + q.len in
+    let l = without rs (drop m s) ++ tail in
+    let long : length (take q.gap s) ≡ q.gap = length-take_of_le q.gap s (omega fits.1) in
+    let one = grown-on n q out (without (q ∷ rs) s ++ tail) (take q.gap s, l) fits.0 (omega (e, fits.1)) (omega (e, fits.1))
+          (ap (taken q.gap) (append_assoc (take q.gap s) (without rs (drop m s)) tail) ∙ taken-back (take q.gap s) l q.gap (sym long)) in
+    let two = gap-on q out (take q.gap s, l) fits.2 (let a = length-append out (take q.gap s) in let b = fits.3 in omega (a, b, long)) in
+    let three : grown n q (out, without (q ∷ rs) s ++ tail) ≡ Some (out ++ take m s, l) = one ∙ two ∙ ap (λ x. Some (x, l)) fits.4 in
+    ap (λ o. follow (grow_all n rs o) (finish n)) three
+      ∙ grow-back n rs (out ++ take m s) (drop m s) tail (e ∙ sym (cut-length m out s fits.1)) fits.5
+      ∙ ap (λ x. Some (x, tail)) (append_assoc out (take m s) (drop m s) ∙ ap (λ x. out ++ x) (take-append-drop m s))
+
+-- ---- the numbers
+
+-- How far back is told as 0 where it is as far as for the one before, as the packer does.
+pub reach-repeat : (t : Told) (q : Repeat) → q.gap < 2147483648 → q.len < 2147483648 → 1 ≤ q.back → q.back < 2147483648 → (t' : Told) × Reach 204 (repeat t) (q, t')
+unfolding repeat
+reach-repeat t q g l some b =
+    let u = cond (eqb q.back t.last) 0 q.back in
+    let x = reach-number 0 q.gap t.gaps (omega g) in
+    let y = reach-number 0 q.len t.lens (omega l) in
+    let z = reach-number 0 u t.backs (small (eqb q.back t.last)) in
+    let v = from_three t.last (q.gap, x.0) (q.len, y.0) (u, z.0) in
+    let third = reach-bind 68 0 (number 0 t.backs) (λ c. done (from_three t.last (q.gap, x.0) (q.len, y.0) c)) (u, z.0) v z.1 (reach-done 0 v) in
+    let second = reach-bind 68 68 (number 0 t.lens) (λ b. bind (number 0 t.backs) (λ c. done (from_three t.last (q.gap, x.0) b c))) (q.len, y.0) v y.1 third in
+    let first = reach-bind 68 136 (number 0 t.gaps) (λ a. bind (number 0 t.lens) (λ b. bind (number 0 t.backs) (λ c. done (from_three t.last a b c)))) (q.gap, x.0) v x.1 second in
+    let same : v.0 ≡ q = ap (λ back. let r : Repeat = record { gap = q.gap; len = q.len; back = back } in r) (far (eqb q.back t.last) refl) in
+    (v.1, subst (λ q. Reach 204 (repeat t) (q, v.1)) same first)
+  where
+    small : (c : Bool) → cond c 0 q.back < 9223372036854775808
+    small true = omega
+    small false = omega b
+    far : (c : Bool) → eqb q.back t.last ≡ c → back_of (cond c 0 q.back) t.last ≡ q.back
+    far true e = sym ((eqb-eq-true_iff q.back t.last).0 e)
+    far false e = go q.back some
+      where
+        go : (b : ℕ) → 1 ≤ b → back_of b t.last ≡ b
+        go b some = ap (λ c. cond c b t.last) ((ltb-eq-true_iff 0 b).1 some)
+
+-- What fits is small, and there are no more repeats than bytes.
+abbrev pub Small : List Repeat → Type 0
+Small [] = ⊤
+Small (q ∷ rs) = (q.gap < 2147483648) × (q.len < 2147483648) × (1 ≤ q.back) × (q.back < 2147483648) × Small rs
+
+fits-small : (rs : List Repeat) (out s : List ℕ) → Fits out rs s → length out + length s < 2147483648 → Small rs
+fits-small [] out s fits lt = tt
+fits-small (q ∷ rs) out s fits lt =
+    let m = q.gap + q.len in
+    (omega (fits.1, lt), omega (fits.1, lt), fits.2, omega (fits.0, fits.1, fits.3, lt), fits-small rs (out ++ take m s) (drop m s) fits.5 (omega (cut-length m out s fits.1, lt)))
+
+fits-few : (rs : List Repeat) (out s : List ℕ) → Fits out rs s → length rs ≤ length s
+fits-few [] out s fits = omega
+fits-few (q ∷ rs) out s fits =
+    let m = q.gap + q.len in let few = fits-few rs (out ++ take m s) (drop m s) fits.5 in let d = length-drop m s in omega (few, d, fits.0, fits.1)
+
+reach-numbers : (rs : List Repeat) (t : Told) → Small rs → Reach (204 * length rs) (numbers (length rs) t) rs
+unfolding numbers
+reach-numbers [] t small = let none : List Repeat = [] in reach-less 0 (204 * 0) (done none) none omega (reach-done 0 none)
+reach-numbers (q ∷ rs) t small =
+    let k = length rs in
+    let one = reach-repeat t q small.0 small.1 small.2 small.3 in
+    let last : (rs' : List Repeat) → Reach 0 (done (q ∷ rs')) (q ∷ rs') = λ rs'. reach-done 0 (q ∷ rs') in
+    let more = reach-bind (204 * k) 0 (numbers k one.0) (λ rs. done (q ∷ rs)) rs (q ∷ rs) (reach-numbers rs one.0 small.4) (last rs) in
+    reach-less (204 + (204 * k + 0)) (204 * suc k) _ (q ∷ rs) omega (reach-bind 204 (204 * k + 0) (repeat t) (λ r. bind (numbers k r.1) (λ rs. done (r.0 ∷ rs))) (q, one.0) (q ∷ rs) one.1 more)
+
+-- ---- all of it
+
+pub comes-back : (rs : List Repeat) (s : List ℕ) → Fits [] rs s → length s < 2147483648 → (c : List ℕ) × ((tail : List ℕ) → restore (length s) (c ++ tail) ≡ Some (s, tail))
+comes-back rs s fits lt =
+    let n = length s in
+    let k = length rs in
+    let few = fits-few rs [] s fits in
+    let d = stream-for (204 * k) (numbers k none_told) rs (reach-numbers rs none_told (fits-small rs [] s fits (omega lt))) in
+    let b = without rs s in
+    let c = put k ++ (put_stream d.0 ++ b) in
+    (c, λ tail.
+      let l = put_stream d.0 ++ (b ++ tail) in
+      let g : Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ) = λ o. follow o (finish n) in
+      let shape : c ++ tail ≡ put k ++ l = append_assoc (put k) (put_stream d.0 ++ b) tail ∙ ap (λ x. put k ++ x) (append_assoc (put_stream d.0) b tail) in
+      let count : value (put k ++ l) ≡ k = value-put k l (omega (few, lt)) in
+      let input : stream (after (put k ++ l)) ≡ Some (d.0, b ++ tail) = ap stream (after-put k l (omega (few, lt))) ∙ stream-back d.0 (b ++ tail) (omega (d.2, few, lt)) in
+      ap (restore n) shape
+        ∙ with-input n (put k ++ l) (d.0, b ++ tail) ((leb-eq-true_iff (value (put k ++ l)) n).1 (omega (count, few))) input
+        ∙ ap (λ k. with_numbers k n (d.0, b ++ tail)) count
+        ∙ apart k n none_told (Some ([], b ++ tail)) (start d.0) g refl
+        ∙ through (decoded (numbers k none_told) d.0) (λ rs. g (grow_all n rs (Some ([], b ++ tail)))) rs d.1
+        ∙ grow-back n rs [] s tail omega fits)

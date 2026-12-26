@@ -1,0 +1,175 @@
+-- The other way: `comes-back` says that a text comes back from any pieces that say it, and `way-back` that what is written of how it was done says that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.decimals.specs use behind, fitting, follow, form, get, going, joins, marks, meant, or_word, reach, restore, step, way, when, with_code, with_mark, with_size, within
+from Rattle.decimals.specs.Lemmas use going-next, joined, through
+from Rattle.decimals.types use Way
+from Rattle.headers.specs.Writing use within-put
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop_left, length, length-append, length-replicate, replicate, take, take_left
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A text is made of words, each behind some marks, and of the bytes between them.
+pub data Piece : Type 0 where
+  between : ℕ → Piece
+  word : ℕ → List ℕ → Piece
+
+mod _ (t : Way) where
+  abbrev pub stored : Piece → List ℕ
+  stored (between c) = [ c ]
+  stored (word k w) = replicate k t.mark ++ w
+
+  -- The text that a piece stands for: a word may be another one written shorter, or itself.
+  abbrev pub told : Piece → List ℕ
+  told (between c) = [ c ]
+  told (word k w) = or_word w (meant t w k)
+
+  abbrev pub all_stored : List Piece → List ℕ
+  all_stored [] = []
+  all_stored (p ∷ ps) = stored p ++ all_stored ps
+
+  abbrev pub all_told : List Piece → List ℕ
+  all_told [] = []
+  all_told (p ∷ ps) = told p ++ all_told ps
+
+  abbrev pub Joined : List ℕ → Type 0
+  Joined [] = ⊤
+  Joined (c ∷ w) = (joins c ≡ true) × Joined w
+
+  -- The bytes of words are in words, and those between them aren't, nor are they the mark. rest: what is stored behind this piece. No word goes on there.
+  abbrev pub Good : Piece → List ℕ → Type 0
+  Good (between c) rest = (joins c ≡ false) × (eqb c t.mark ≡ false)
+  Good (word k w) rest = (k ≤ 9) × (0 < length w) × Joined w × (joins (get rest 0) ≡ false)
+
+  abbrev pub All_good : List Piece → Type 0
+  All_good [] = ⊤
+  All_good (p ∷ ps) = Good p (all_stored ps) × All_good ps
+
+  marks-is : (k : ℕ) (l : List ℕ) → 0 < length l → eqb (get l 0) t.mark ≡ false → marks t.mark (replicate k t.mark ++ l) ≡ k
+  unfolding marks replicate
+  marks-is zero [] some e = absurd omega
+  marks-is zero (c ∷ l) some e = ap (λ b. cond b (suc (marks t.mark l)) 0) e
+  marks-is (suc k) l some e = ap (λ b. cond b (suc (marks t.mark (replicate k t.mark ++ l))) 0) (same t.mark) ∙ ap suc (marks-is k l some e)
+    where
+      same : (c : ℕ) → eqb c c ≡ true
+      same c = grind_qf
+
+  reach-none : (l : List ℕ) → joins (get l 0) ≡ false → reach l ≡ 0
+  unfolding reach
+  reach-none [] e = refl
+  reach-none (c ∷ l) e = ap (λ b. cond b (suc (reach l)) 0) e
+
+  reach-is : (w rest : List ℕ) → Joined w → joins (get rest 0) ≡ false → reach (w ++ rest) ≡ length w
+  unfolding reach
+  reach-is [] rest all end = reach-none rest end
+  reach-is (c ∷ w) rest all end = ap (λ b. cond b (suc (reach (w ++ rest))) 0) all.0 ∙ ap suc (reach-is w rest all.1 end)
+
+  -- The first byte of a word isn't the mark, which is in no word.
+  apart : (w rest : List ℕ) → joins t.mark ≡ false → 0 < length w → Joined w → (joins (get (w ++ rest) 0) ≡ true) × (eqb (get (w ++ rest) 0) t.mark ≡ false)
+  apart [] rest out some all = absurd omega
+  apart (c ∷ w) rest out some all = (all.0, other c all.0)
+    where
+      other : (c : ℕ) → joins c ≡ true → eqb c t.mark ≡ false
+      other c y = go (eqb c t.mark) refl
+        where
+          go : (b : Bool) → eqb c t.mark ≡ b → b ≡ false
+          go false e = refl
+          go true e = let same : c ≡ t.mark = grind_qf only (e) in cc (sym y ∙ ap joins same ∙ out)
+
+  one : (p : Piece) (rest : List ℕ) (room : ℕ) → joins t.mark ≡ false → Good p rest → length (told p) ≤ room → step t room (stored p ++ rest) ≡ Some (told p, length (stored p))
+  unfolding step behind replicate
+  one (between c) rest room out good le =
+      let l = c ∷ rest in
+      let none : marks t.mark l ≡ 0 = marks-is 0 l omega good.1 in
+      let G : ℕ → Option (List ℕ × ℕ) = λ k. when (ltb k (length l) && leb k 9) (behind t room k (drop k l)) in
+      let fits : leb 1 room ≡ true = grind_qf only (le) in
+      let test : (ltb 0 (length l) && leb 0 9) ≡ true = grind_qf in
+      ap G none ∙ ap (λ b. when b (behind t room 0 l)) test ∙ ap (λ b. cond b (fitting room (0 + reach l) (or_word (take (reach l) l) (meant t (take (reach l) l) 0))) (when (leb 1 room) (Some ([ c ], 1)))) good.0
+        ∙ ap (λ b. when b (Some ([ c ], 1))) fits
+  one (word k w) rest room out good le =
+      let l1 = w ++ rest in
+      let l = replicate k t.mark ++ l1 in
+      let first = apart w rest out good.1 good.2 in
+      let some : 0 < length l1 = omega (length-append w rest, good.1) in
+      let is : marks t.mark l ≡ k = marks-is k l1 some first.1 in
+      let G : ℕ → List ℕ → Option (List ℕ × ℕ) = λ k m. when (ltb k (length l) && leb k 9) (behind t room k m) in
+      let after : drop k l ≡ l1 = ap (λ n. drop n l) (sym (length-replicate k t.mark)) ∙ drop_left (replicate k t.mark) l1 in
+      let test : (ltb k (length l) && leb k 9) ≡ true = grind_qf only (good.0, some, length-append (replicate k t.mark) l1, length-replicate k t.mark) in
+      let long : reach l1 ≡ length w = reach-is w rest good.2 good.3 in
+      let W : ℕ → List ℕ → Option (List ℕ × ℕ) = λ r w. fitting room (k + r) (or_word w (meant t w k)) in
+      let same : take (reach l1) l1 ≡ w = ap (λ n. take n l1) long ∙ take_left w rest in
+      let fits : leb (length (told (word k w))) room ≡ true = grind_qf only (le) in
+      ap (λ l. step t room l) (append_assoc (replicate k t.mark) w rest) ∙ ap (λ k. G k (drop k l)) is ∙ ap (G k) after ∙ ap (λ b. when b (behind t room k l1)) test
+        ∙ ap (λ b. cond b (W (reach l1) (take (reach l1) l1)) (when (eqb k 0 && leb 1 room) (Some ([ get l1 0 ], 1)))) first.0
+        ∙ ap (λ r. W r (take (reach l1) l1)) long ∙ ap (W (length w)) same ∙ ap (λ b. when b (Some (told (word k w), k + length w))) fits
+        ∙ ap (λ n. Some (told (word k w), n)) (sym (length-append (replicate k t.mark) w ∙ ap (λ n. n + length w) (length-replicate k t.mark)))
+
+  some_stored : (p : Piece) (rest : List ℕ) → Good p rest → 0 < length (stored p)
+  some_stored (between c) rest good = omega
+  some_stored (word k w) rest good = omega (length-append (replicate k t.mark) w, good.1)
+
+  back : (ps : List Piece) (most : ℕ) → joins t.mark ≡ false → All_good ps → length (all_stored ps) ≤ most → going most t (length (all_told ps)) (all_stored ps) ≡ Some (all_told ps)
+  unfolding going
+  back [] zero out good le = refl
+  back [] (suc m) out good le = refl
+  back (p ∷ ps) zero out good le = absurd (omega (le, length-append (stored p) (all_stored ps), some_stored p (all_stored ps) good.0))
+  back (p ∷ ps) (suc m) out good le =
+      let rest = all_stored ps in
+      let l = stored p ++ rest in
+      let n = length (told p ++ all_told ps) in
+      let long = length-append (told p) (all_told ps) in
+      let size = length-append (stored p) rest in
+      let some = some_stored p rest good.0 in
+      going-next m t n l (told p, length (stored p)) (omega (size, some)) (one p rest n out good.0 (omega long))
+        ∙ ap (λ l. follow (going m t (n - length (told p)) l) (λ rest. Some (told p ++ rest))) (drop_left (stored p) rest)
+        ∙ ap (λ k. follow (going m t k rest) (λ rest. Some (told p ++ rest))) (let e : n - length (told p) ≡ length (all_told ps) = omega long in e)
+        ∙ ap (λ x. follow x (λ rest. Some (told p ++ rest))) (back ps m out good.1 (omega (le, size, some)))
+
+  -- The text that the pieces stand for comes back from what they are stored as, if no word has the mark in it.
+  pub comes-back : (ps : List Piece) → joins t.mark ≡ false → All_good ps → restore t (length (all_told ps)) (all_stored ps) ≡ Some (all_told ps)
+  unfolding restore
+  comes-back ps out good = back ps (length (all_stored ps)) out good omega
+
+-- ---- how
+
+pub put_way : ℕ → Bool → ℕ → ℕ → List ℕ → List ℕ
+put_way code marked mark size rest = put (code * 2 + cond marked 1 0) ++ (put mark ++ (put size ++ rest))
+
+-- What comes behind may be put there later.
+pub put_way-append : (code : ℕ) (marked : Bool) (mark size : ℕ) (a b : List ℕ) → put_way code marked mark size a ++ b ≡ put_way code marked mark size (a ++ b)
+unfolding put_way
+put_way-append code marked mark size a b =
+    append_assoc (put (code * 2 + cond marked 1 0)) (put mark ++ (put size ++ a)) b
+      ∙ ap (λ l. put (code * 2 + cond marked 1 0) ++ l) (append_assoc (put mark) (put size ++ a) b ∙ ap (λ l. put mark ++ l) (append_assoc (put size) a b))
+
+abbrev pub Fits : ℕ → ℕ → ℕ → ℕ → Type 0
+Fits n code mark size = (code < 66) × (mark < 256) × (1 ≤ size) × (size < n) × (n ≤ 1073741824)
+
+pub way-back : (n code : ℕ) (marked : Bool) (mark size : ℕ) (rest : List ℕ) → Fits n code mark size →
+    way n (put_way code marked mark size rest) ≡ Some (record { form = form code; marks = marked; mark = mark; size = size }, rest)
+unfolding way put_way
+way-back n code marked mark size rest fits =
+    let b = cond marked 1 0 in
+    let few : b ≤ 1 = one marked in
+    let c = code * 2 + b in
+    let l2 = put size ++ rest in
+    let l1 = put mark ++ l2 in
+    let half : c / 2 ≡ code = grind only (few) in
+    let odd : c % 2 ≡ b = grind only (few) in
+    through (within 0 131 (put c ++ l1)) (with_code n) (c, l1) (within-put 0 131 c l1 omega (omega (fits.0, few)) (omega (fits.0, few)))
+      ∙ through (within 0 255 l1) (with_mark n c) (mark, l2) (within-put 0 255 mark l2 omega (omega fits.1) (omega fits.1))
+      ∙ through (within 1 (n - 1) l2) (with_size c mark) (size, rest) (within-put 1 (n - 1) size rest fits.2 (omega fits.3) (omega (fits.3, fits.4)))
+      ∙ ap (λ k. let w : Way = record { form = form k; marks = eqb (c % 2) 1; mark = mark; size = size } in Some (w, rest)) half
+      ∙ ap (λ b. let w : Way = record { form = form code; marks = eqb b 1; mark = mark; size = size } in Some (w, rest)) odd
+      ∙ ap (λ b. let w : Way = record { form = form code; marks = b; mark = mark; size = size } in Some (w, rest)) (same marked)
+  where
+    one : (b : Bool) → cond b 1 0 ≤ 1
+    one true = omega
+    one false = omega
+    same : (b : Bool) → eqb (cond b 1 0) 1 ≡ b
+    same true = refl
+    same false = refl

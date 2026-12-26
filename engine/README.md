@@ -28,7 +28,7 @@ arithmetic and no proof obligations, and a twin needs no more than that.
 
 ## Status
 
-All crates build with a verdict. For all but `deflate`, `unpack`, `pack` and `app` it says that their code meets its contracts, which name the spec functions that the
+All crates build with a verdict. For all but `deflate`, `pack`, `app` and most of `unpack` it says that their code meets its contracts, which name the spec functions that the
 round trips are about.
 
 | Crate | What `bazel build` proves |
@@ -47,8 +47,19 @@ round trips are about.
 | `choices` | Reading a stream bit by bit along a tree: what the code reads is what the spec's tree gives for the stream. `there-and-back` in its spec says for every tree that what was written comes back. |
 | `samples`, `derived`, `tables` | Tables of numbers (`PATH_NUM` of `fast.c`): a segment with its three stages of foretelling, columns that a polynomial of others gives (`derive.h`), and the frame around both. |
 | `pixels`, `planes`, `lattice`, `grid` | Pictures (`PATH_GRID` of `fast.c`): a sample from the mixture of four experts (`pixel.h`), a band of rows with the two predictors that know what is nearby (`grid_run`), channels that come from three hidden planes (`lattice.h`), and the frame around them. |
+| `waves`, `lapped`, `sounds` | Sound that a lossy codec made of blocks that lap over each other (`lapped.h`, the other form of `PATH_NUM`): adding up the blocks to the last bit as C does, decoding them and what they leave of the samples, and the frame around them. |
+| `repeats` | Data with its long repeats taken out (`PATH_BYTES`, `repeats.h`). |
+| `circle`, `recent`, `distance`, `sorted` | Sorted data (`PATH_BWT`): undoing the sort and the reading by columns or fields, the two ways to code sorted bytes (`bwtcm.h`, `dc.h`), and the frame around them. |
+| `lists`, `matches`, `digits`, `relations`, `past`, `contexts`, `asking`, `spelling`, `last` | The predictor of last bytes (`lastcm.h`, with `match.h`, `arith.h` and `relate.h`), a crate for each of its parts, and `last` for all of it. |
+| `parted`, `either` | The parts that it cuts long data into, and the choice of `PATH_BWT` between sorting and this predictor, which may also go from the end to the start. |
+| `places`, `jumps`, `links` | Distances that were stored as places (`PATH_REL`, `rel2abs.h`), jumps in the machine code of eleven kinds (`jumps.h`), and chains of records that hold places of each other, with the tables that list them (`links.h`): both directions. |
+| `figures` | Whole numbers and decimals as text, and reading them. |
+| `lines` | Text whose lines hold numbers (`PATH_TEXT`): the text with a mark for each number, and the numbers from their table: the way back. |
+| `columns` | Bytes in records, each foretold by the one above and the one before, where columns of noise are sent as they are (`PATH_CM`, `reccm.h`). |
+| `differences`, `words`, `decimals` | Text that is written another way: numbers as what they differ by from the last one like them (`PATH_DIFF`, `numtext.h`), common words as one or two bytes (`PATH_WORDS`, `words.h`), and long decimals as the short ones that they came from (`PATH_DECIMALS`, `decimals.h`): the way back. |
+| `headers` | Reading a number between limits, as many of these begin, and words of 4 bytes. |
 | `deflate` | Restoring zip-style streams (deflate and LZW) from their texts and notes has no undefined behavior, for any input. It has no contract yet. |
-| `unpack` | The same for restoring what the Python engine packed, with all of its 16 predictors and all three back ends. |
+| `unpack` | The same for restoring what the Python engine packed, with all of its 16 predictors and all three back ends. Two things are proved beyond that: a file without the mark of a checksum is refused (`unsealed`), and what comes out has the checksum that ends the file, which is the CRC-32 of zip (`sealed`). |
 | `pack`, `app` | The same for packing, with 14 of the predictors, and for the application, which does both. |
 
 `deflate` is the decoder's half of `prototype/fast/undeflate.h` and `unlzw.h`. It is in the Rust dialect, where a bad index or an overflow stops the
@@ -123,18 +134,28 @@ but the file that was packed.
 ## What a block holds
 
 `inside` is `unpack` of `prototype/fast/fast.c`: the length of the data, its checksum, and how it was packed, which begins with the number of a path. Paths may hold data
-that another path packed. So far there are 9 of the 27 paths, so `restore` can't yet restore most real files:
+that another path packed. So far there are 19 of the 27 paths. `restore` restores each file whose blocks hold only these:
 
 | Path | What it holds | What comes back |
 |---|---|---|
 | 0, STORE | data as it is | `whole-back` |
-| 2, NUM | rows of numbers, or of floats that are short decimals | `tabled-back`, from `segment-back` in `samples`, `derive-back` in `derived` and `data-back` in `tables` |
+| 1, BYTES | data with its long repeats taken out | `repeated-back`, from `comes-back` in `repeats` |
+| 2, NUM | rows of numbers, or of floats that are short decimals; or sound that a lossy codec made | `tabled-back`, from `segment-back` in `samples`, `derive-back` in `derived` and `data-back` in `tables`; for sound `sound-comes-back`, from `any-lengths` in `lapped` and `front-back` in `sounds` |
 | 3, GRID | pictures: rows of pixels with up to four samples of one or two bytes | `picture-comes-back`, from `sample-reach` in `pixels`, `band-reach` in `planes` and `rows-back` in `grid`; with hidden planes `hidden-comes-back`, from `picture-reach` in `lattice` and `hidden-rows-back` in `grid` |
+| 4, BWT | sorted data, or data foretold by its last bytes | `sorted-back`, from `comes-back` in `sorted`; `foretold-back`, from `comes-back` in `parted` |
+| 5, TEXT | text whose numbers stand in a table | `lined-back`, from `comes-back` and `way-back` in `lines` and `raw-back` in `sorted`; `unlined-back` where no byte is left to mark a number |
+| 6, CM | bytes in records of up to 2^20 bytes | `recorded-back`, from `comes-back` in `columns` |
+| 8, REL | data whose distances were stored as places | `placed-back`, from `there-and-back` and `way-back` in `places` |
+| 9, DIFF | text whose numbers were stored as differences | `differing-back`, from `comes-back` in `differences` |
+| 11, WORDS | text whose words were stored as numbers | `worded-back`, from `text-back` in `words` |
 | 12, FEW | data of at most four byte values, two bits each | `letters-back`, from `few-back` |
 | 14, BITS | rows of bits, such as pages in black and white | `rows-back`, from `bitmaps-back` |
 | 15, UNIT | records with columns of floats that are whole numbers times a unit | `united-back`, from `given-back` and `columns-back` |
 | 16, TURN | words whose bytes were turned around | `turn-back` |
 | 18, RANKS | numbers as ranks among the values that occur | `ranked-back`, from `words-back` and `gaps-back` |
+| 19, JUMPS | machine code whose jumps were stored as places | `jumped-back`, from `comes-back` in `jumps` |
+| 20, LINKS | records that lead to the next, and tables of them | `linked-back`, from `comes-back` in `links` |
+| 21, DECIMALS | text whose long decimals were stored as short ones | `shortened-back`, from `comes-back` in `decimals` |
 | 26, CUT | 2 to 1,024 pieces, each packed by itself | `cut-back` |
 
 What is proved:
@@ -143,8 +164,8 @@ What is proved:
   64 paths may hold each other, and none may give more than 1 GiB. C had neither limit before this port: a made-up file of 3.4 KB, whose paths held each other 780 deep,
   filled its stack, and one of 11 MB went on to fill all of the memory.
 - **What the paths hold for each other stays within a limit:** what the block says that it takes, but at most 1,344 MiB and 8 bytes for each of its first 32 Mi bytes. The code
-  counts as C's `hold` does, and refuses what goes beyond. The limit never changes what comes out, it only refuses (`gives-more`, and `table-more` in `tables`): what a
-  block gives with some memory, it also gives with more. That the memory really taken stays below the limit isn't proved, as neither side counts what a path works with.
+  counts as C's `hold` does, and refuses what goes beyond. Like C, it doesn't count the text with marks and the table of TEXT, which take at most 3 times the text and 512 bytes.
+  The limit never changes what comes out, it only refuses (`gives-more`, and `table-more` in `tables`): what a block gives with some memory, it also gives with more. That the memory really taken stays below the limit isn't proved, as neither side counts what a path works with.
 - **A path gives as many bytes as it is asked for** (`body-exact`, with `table-length` in `tables`, and `pixels-length` in `grid`), and what `unpack` gives has the length and the checksum that the block names (`came-right`).
 - **What is written comes back,** by the theorems in the table. Each is about a writer in the spec. For UNIT it doesn't matter which whole numbers the packer tries: where one
   doesn't give the float, the float is sent as it is. For NUM the packer may choose the lists of values, the columns that others give, the weights and the parts, and with
@@ -152,15 +173,30 @@ What is proved:
   For GRID the packer may choose the ranges of the samples, if all of a picture's have room, the changes of the weights in every row, and into how many bands it cuts. For every
   picture there is such a choice (`picture-can`). Where the channels of a picture come from hidden planes, the packer may choose the map, the planes, the tables and what is
   filled in, as long as the decoder accepts the numbers: every pixel that comes out wrong is mended. `hidden-wholes` and `hidden-halves` give such choices for each of the two kinds.
-  For NUM, GRID, UNIT, RANKS, TURN and CUT the theorem asks that what the inner path holds comes back.
+  For BYTES it may take out any repeats. For BWT it may read the data in any order that the format allows and cut the sorted bytes into any number of segments that it allows, or
+  choose the list of contexts, the end to begin at and the places to learn from. One way isn't proved: sorted bytes that are coded with a tree, which has short codes for common ones.
+  For sound it may choose the blocks, their curves and their numbers, since what they leave of the samples is coded too. There the theorem asks that the stream is shorter than 2^64 bytes.
+  For REL and JUMPS the packer may choose any of the ways that the format can say, for any data. For LINKS it may choose the chains and how each field follows, with three conditions
+  that C's packer keeps: a chain's records hold all of its fields, no field follows from itself in its own record, and a table stands apart from the first 16 bytes of each record that it lists.
+  Chains may lie across each other, since the last step of packing is the first that is undone.
+  For DIFF the packer may choose the three ways to say what the last number in the same place is, from how many digits on numbers count, the bytes behind which they don't, and any mark that is no digit,
+  no minus and no point. Then any text comes back, if storing it takes at most a sixteenth more than the text.
+  For WORDS and DECIMALS the text is given as pieces: words, each said in one of the ways that the format has, and the bytes between them. For any pieces that say a text, that
+  text comes back. That each text has such pieces isn't stated, and for WORDS it isn't so for every choice of codes: a byte that has a code needs the one that says "as it is".
+  For TEXT the text is given as pieces too: numbers, each with the form of its column, the bytes between them, and ends of lines. It comes back from any table that has these numbers
+  at their places, whatever the table has where a line has fewer numbers than others. That each text has such pieces isn't stated.
+  For CM the packer may choose any number of columns from 1 to 2^20 and 1 to 16 parts of at most 2^28 bytes, for any data.
+  NUM, GRID, BYTES, TEXT, CM, FEW and BITS may stand at any depth below 5, since around rows only paths 0 and 4 may, REL, DIFF, JUMPS and LINKS at any below 4,
+  WORDS below 3 and DECIMALS at 0.
+  For NUM, GRID, TEXT, UNIT, RANKS, TURN, REL, DIFF, JUMPS, LINKS, WORDS, DECIMALS and CUT the theorem asks that what the inner path holds comes back.
   `file-back` puts this together with `blocks`: for every packer whose blocks come back within the memory that they claim, so does the whole file. `stores` and `cuts` are two such packers.
 
 - **The floats of NUM and GRID round as the spec's do, for any input.** `samples`, `derived`, `pixels` and `planes` compute in the same order as C, also with what is no
   number, and the contracts say float by float what comes out.
 
-The port still takes more than C in three points. The bytes in front of the rows of NUM and GRID and behind them may be packed by any path here, but in C they are only stored, sorted
-or foretold by the last bytes. A table may name more exceptions here than it has values. And a block may be packed to more than 1 MiB over its length. No packer writes any of these. The comparison builds a C decoder without
-the first two limits. So a real table comes back here if those bytes are stored; where they are packed, that takes path 4, which is ported next. Tables whose blocks overlap (`lapped.h`) are refused so far.
+The port takes nothing that C refuses, as far as the comparisons below can tell. What stands around the rows of NUM and GRID is stored, sorted or foretold by its last bytes. A table
+can't name more exceptions than it has numbers, no block may be packed to more than 1 MiB over its length, and sound may stand within sound 16 times. In one point the port refuses more: if damaged
+bytes are such that no sort gives them, C restores something and finds the wrong checksum, and `circle` says at once that they aren't sorted data. The comparison builds a C decoder that says so too.
 
 What isn't: that C's packers write what the spec's writers do. That is only tested (`packed.py`, below). Nor does a proof notice a wrong number that code and spec
 share: a limit in `units` was 10 times what C has, and all of the proofs passed. The comparison with C showed it on its first block.
@@ -169,6 +205,10 @@ share: a limit in `units` was 10 times what C has, and all of the proofs passed.
 is refused. Where only the checksum is wrong, both get the right one and unpack the block again, so what comes out of damaged data is compared too.
 `python3 engine/inside_trial/packed.py 100 FILE...` lets C pack made-up texts and pieces of files, and restores them with `inside`. Where a path that isn't ported holds a
 part of one, that part stands there as it is instead.
+`python3 engine/either_trial/compare.py 1 30 40` and `python3 engine/repeats_trial/compare.py 1 100 40` do the same for paths 4 and 1 alone, with data that C's own packers packed, and
+`python3 engine/lapped_trial/compare.py 1 100 40` for the blocks of sound. `python3 engine/moves_trial/compare.py 1 100 40` does it for paths 8, 19 and 20, also with chains that lie across each other
+and with a wrong number in what says how the data was changed. `python3 engine/texts_trial/compare.py 1 100 40` does it for paths 9, 11 and 21, and
+`python3 engine/columns_trial/compare.py 1 60 300` for path 6. Path 5 is compared as part of whole blocks; with `LINES=100` in front all of them are such text. With `BIG=1` the pieces are large enough for several parts. `pieces/` has what these trials share.
 `python3 engine/tables_trial/compare.py 1 30 200` and `python3 engine/samples_trial/compare.py 1 40 200` compare whole tables and single segments in the same way, and
 `pixels_trial`, `planes_trial` and `lattice_trial` have such a `compare.py` for single planes, for bands of rows and for hidden planes.
 
@@ -195,7 +235,7 @@ against Python, byte for byte, before anything is proved about it. Restoring com
 | Piece of `prototype/engine` | Restores | Compresses |
 |---|---|---|
 | Arithmetic coder, 32-bit | proved, `coder` | proved, `coder` |
-| Container with its checksum, stored data | runs, `unpack` | runs, `pack` |
+| Container with its checksum, stored data | runs, `unpack`; the checksum is proved | runs, `pack` |
 | Back end: Deflate | runs, `unpack` | not needed: context mixing is always smaller |
 | Back end: context mixing (`native/coder.c`) | runs, `unpack` (order 1 alone: proved, `order1`) | runs, `unpack` (order 1 alone: proved, `order1`) |
 | Predictors: identity, alphabet, records, shuffle, delta, xor | runs, `unpack` | runs, `pack` |
@@ -209,9 +249,10 @@ against Python, byte for byte, before anything is proved about it. Restoring com
 A piece goes through three steps: it runs and agrees with the prototype on every test file, it is proved never to panic, and its round trip is proved. Even at the
 first step, the build proves that it can't misuse memory.
 
-`app` is the application: `app c FILE PACKED` and `app d PACKED OUT`. The two engines are compared in both directions, by `prototype/port.py`:
+`app` is the application: `app c FILE PACKED` and `app d PACKED OUT`. It refuses a file without the mark of a checksum, since that is a single bit, and if it were damaged, nothing
+would be checked. Only `trial d PACKED OUT` restores what has no checksum yet. The two engines are compared in both directions, by `prototype/port.py`:
 
-- **What Python packs, `app` restores.** A piece of each of the 34 datasets, packed with each predictor and back end: all 978 files came back.
+- **What Python packs, the port restores.** A piece of each of the 34 datasets, packed with each predictor and back end: all 978 files came back.
 - **What `app` packs, Python restores.** `trial` packs data in every way that `pack` has, whether it would win or not: the pieces gave 2,526 files, and 1,200 made-up inputs
   72,704 more. All came back. So did the 34 datasets whole and the 101 new files, from both decoders.
 - **The sizes match.** Over the 34 datasets `app` comes to 9,305,289 bytes and Python to 9,306,657. Real files are within 0.5% of each other, but for jena.csv, which
@@ -224,5 +265,5 @@ data and compares it. If that ever failed, it would store the data as it is and 
 
 - `deflate`: turn its checks into proofs, function by function, so that it can't panic. Then its round trip.
 - The fast engine's other paths and their predictors, which are what makes the results in the main README: first the ones that restore. Its coder, its blocks and the
-  frame around the paths are done, and 9 of its 27 paths.
+  frame around the paths are done, and 19 of its 27 paths.
 - Proofs for `unpack`, one predictor at a time: that it can't panic, then its round trip. Each needs only its twin and the proof that its code computes it.

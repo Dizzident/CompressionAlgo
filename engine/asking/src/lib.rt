@@ -1,0 +1,163 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Is the next byte the likeliest of those remembered? How likely that is comes from what each context says of it, and from how often the answer
+//! was yes in the automaton's state and in the same match. From `prototype/fast/lastcm.h`.
+
+use contexts::{chances, first, moved, odds_of, on, Known};
+use lists::{at16, float, near, put16, put_real, put_weight, real, short, squashed, stretched, times, weight, whole, wrap};
+use std::num::MaybeNan;
+
+/// What the question has learned.
+#[derive(Drop, Clone)]
+pub struct Asking {
+    pub asked: Vec<i16>, // weights: by how many agree and by the match; and by the last byte
+    pub also: Vec<i16>,
+    pub shifts: Vec<MaybeNan<f32>>, // what is added, and what the hints count
+    pub shift: Vec<MaybeNan<f32>>, // what is added for each byte
+    pub hints: Vec<u16>, // how often the answer was yes: by the automaton's state and the byte; by the match and the last answers
+    pub hist: u32,
+}
+
+/// What a question was made of: 16 inputs, and where its weights and its hints stand.
+#[derive(Drop)]
+pub struct Question {
+    pub inputs: Vec<i16>,
+    pub set: usize,
+    pub last: usize,
+    pub h0: usize,
+    pub h1: usize,
+    pub s0: MaybeNan<f32>,
+    pub s1: MaybeNan<f32>,
+    pub p: u32,
+}
+
+/// What is known where it is asked: 256 more than the byte that the match has next, or 0; the match's length; the state; the last byte.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub pb: u32,
+    pub len: u32,
+    pub state: usize,
+    pub last: usize,
+}
+
+fn hinted(hints: &[u16], i: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.hinted hints.now i }
+{
+    stretched(at16(hints, i) as u32 / 16) * float(0x3bb8aa3b) // 1/177.445678
+}
+
+/// How many contexts say `cand`.
+fn agreeing(l: &Known, cand: u8) -> usize
+    ensures value { result ≡ specs.agreeing 8 l.now cand }
+    ensures small { result ≤ 8 }
+{
+    let mut n: usize = 0;
+    for k in 0..8usize {
+        if on(l, k) && first(l, k) == cand {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// What context k says: first those that say `cand`, then the others.
+fn input(runs: &[u16], l: &Known, cand: u8, k: usize) -> i16
+    requires { k < 16 }
+    ensures { result ≡ specs.input runs.now l.now cand k }
+{
+    let c = k % 8;
+    let says = first(l, c) == cand;
+    if on(l, c) && says == (k < 8) {
+        let o = odds_of(at16(runs, chances(l, c)));
+        if says { o } else { wrap(o as i32 + 1024) }
+    } else {
+        0
+    }
+}
+
+fn inputs(runs: &[u16], l: &Known, cand: u8) -> Vec<i16>
+    ensures { result ≡ specs.inputs runs.now l.now cand }
+{
+    let mut out: Vec<i16> = Vec::new();
+    for k in 0..16usize {
+        out.push(input(runs, l, cand, k));
+    }
+    out
+}
+
+/// The inputs by their weights, of which there are two for each.
+fn summed(a: &[i16], i: usize, b: &[i16], j: usize, inputs: &[i16]) -> i32
+    requires { (i < 65536) × (j < 65536) }
+    ensures { result ≡ specs.summed 16 a.now i b.now j inputs.now }
+{
+    let mut sum: i32 = 0;
+    for k in 0..16usize {
+        let w = short(weight(a, i + k) as i32 + weight(b, j + k) as i32);
+        sum = sum.wrapping_add((w as i32).wrapping_mul(weight(inputs, k) as i32));
+    }
+    sum
+}
+
+/// Is it `cand`?
+pub fn question(m: &Asking, runs: &[u16], l: &Known, cand: u8, at: Place) -> Question
+    ensures value { result ≡ specs.question m.now runs.now l.now cand at }
+    ensures small { (result.p < 4096) × ((result.set < 1024) × (result.last < 256)) }
+{
+    let hit = at.pb == 256 + cand as u32;
+    let by = if hit { if at.len < 12 { 1 } else if at.len < 32 { 2 } else { 3 } } else { 0 };
+    let set = (agreeing(l, cand) * 4 + by) * 16 + (m.hist % 16) as usize;
+    let last = at.last % 256;
+    let inputs = inputs(runs, l, cand);
+    let sum = summed(&m.asked, set * 16, &m.also, last * 16, &inputs);
+    let h0 = at.state % 256 * 256 + cand as usize;
+    let h1 = 65536 + (matches::len64(if at.pb > 0 { at.len } else { 0 }) * 2 + if hit { 1 } else { 0 }) * 256 + (m.hist % 256) as usize;
+    let s0 = hinted(&m.hints, h0);
+    let s1 = hinted(&m.hints, h1);
+    let y = ((whole(sum as i64) * float(0x33800000) + real(&m.shifts, set * 3)) + real(&m.shift, cand as usize))
+        + (real(&m.shifts, set * 3 + 1) * s0 + real(&m.shifts, set * 3 + 2) * s1);
+    Question { inputs, set, last, h0, h1, s0, s1, p: squashed(y * float(0x43317218)) }
+}
+
+/// 16 weights after an answer: each goes by its input, times how wrong it was.
+pub fn trained(l: &mut Vec<i16>, from: usize, inputs: &[i16], e: i16)
+    requires { from < 1048576 }
+    ensures { l.new ≡ specs.trained 16 l.old from inputs.now e }
+{
+    for k in 0..16usize {
+        let v = short(weight(l, from + k) as i32 + times(weight(inputs, k), e) as i32);
+        put_weight(l, from + k, v);
+    }
+}
+
+fn raised(l: &mut Vec<MaybeNan<f32>>, i: usize, by: MaybeNan<f32>)
+    ensures { l.new ≡ specs.raised l.old i by }
+{
+    let v = real(l, i) + by;
+    put_real(l, i, v);
+}
+
+fn counted(l: &mut Vec<u16>, i: usize, right: bool)
+    ensures { l.new ≡ specs.counted l.old i right }
+{
+    let v = moved(at16(l, i), right, 5);
+    put16(l, i, v);
+}
+
+/// Whether it was.
+pub fn answered(m: &mut Asking, q: &Question, cand: u8, right: bool)
+    requires { (q.now.set < 1024) × (q.now.last < 256) }
+    ensures { m.new ≡ specs.answered m.old q.now cand right }
+{
+    let er = (whole(if right { 1 } else { 0 }) - whole(q.p as i64) * float(0x39800000)) * float(0x3c03126f); // 0.008
+    let e = near(er * float(0x49000000));
+    trained(&mut m.asked, q.set * 16, &q.inputs, e);
+    trained(&mut m.also, q.last * 16, &q.inputs, e);
+    raised(&mut m.shifts, q.set * 3, er);
+    raised(&mut m.shift, cand as usize, er);
+    raised(&mut m.shifts, q.set * 3 + 1, er * q.s0);
+    raised(&mut m.shifts, q.set * 3 + 2, er * q.s1);
+    counted(&mut m.hints, q.h0, right);
+    counted(&mut m.hints, q.h1, right);
+    m.hist = m.hist % 2147483648 * 2 + if right { 1 } else { 0 };
+}

@@ -1,0 +1,68 @@
+-- Each step gives one byte, so there are as many as were asked for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, bit, decoded, done
+from Rattle.choices.specs.Always use Always, always-after, always-bind, always-decoded
+from Rattle.last.specs use all, alone, begin, beside, bytes, get, inside, next, one, other, paced, trusted
+use Rattle.matches.specs as matches
+from Rattle.last.types use Last
+from Rattle.matches.types use Guess
+from RattleGenerated.Prelude use Option, Some
+from native.Bool use eqb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, subst, ◌≡◌
+
+abbrev Are : ℕ → Last × List ℕ → Type 0
+Are n r = length r.1 ≡ n
+
+next-one : (m : Last) (out : List ℕ) (byte : ℕ) → Are (suc (length out)) (next m out byte)
+unfolding next
+next-one m out byte = omega (length-append out [ byte ])
+
+beside-one : (m : Last) (out : List ℕ) (hint : ℕ) (g : Guess) (failed : Bool) → Always (Are (suc (length out))) (beside m out hint g failed)
+unfolding beside
+beside-one m out hint g failed = always-after (Are (suc (length out))) (other m out hint failed) _ (λ r. next-one (trusted r.1 g (eqb r.0 hint)) out r.0)
+
+alone-one : (m : Last) (out : List ℕ) (hint : ℕ) → Always (Are (suc (length out))) (alone m out hint)
+unfolding alone
+alone-one m out hint = always-after (Are (suc (length out))) (other m out hint false) _ (λ r. next-one r.1 out r.0)
+
+inside-one : (m : Last) (out : List ℕ) (hint : ℕ) (g : Guess) → Always (Are (suc (length out))) (inside m out hint g)
+unfolding inside
+inside-one m out hint g = go (ltb g.p 3900)
+  where
+    it : (b : Bool) → Always (Are (suc (length out))) (cond b (done (next (trusted m g true) out hint)) (beside m out hint g true))
+    it true = next-one (trusted m g true) out hint
+    it false = beside-one m out hint g true
+    go : (b : Bool) → Always (Are (suc (length out))) (cond b (beside m out hint g false) (bind (bit g.p) (λ b. cond b (done (next (trusted m g true) out hint)) (beside m out hint g true))))
+    go true = beside-one m out hint g false
+    go false = always-after (Are (suc (length out))) (bit g.p) (λ b. cond b (done (next (trusted m g true) out hint)) (beside m out hint g true)) it
+
+pub one-one : (m : Last) (out : List ℕ) → Always (Are (suc (length out))) (one m out)
+unfolding one
+one-one m out = go (ltb m.matches.held.len 12)
+  where
+    hint : ℕ
+    hint = get out m.matches.held.ptr
+    g : Guess
+    g = matches.guess m.matches.trust m.past.c4 hint m.matches.held.len
+    go : (b : Bool) → Always (Are (suc (length out))) (cond b (alone m out hint) (inside m out hint g))
+    go true = alone-one m out hint
+    go false = inside-one m out hint g
+
+pub all-long : (k i n : ℕ) (r : Last × List ℕ) → length r.1 + k ≡ n → Always (Are n) (all k i r)
+unfolding all
+all-long zero i n r e = omega e
+all-long (suc k) i n r e =
+    always-bind (Are (suc (length r.1))) (Are n) (one (paced r.0 i) r.1) (all k (suc i)) (one-one (paced r.0 i) r.1) (λ a h. all-long k (suc i) n a (omega (h, e)))
+
+goes : (n : ℕ) (m : Last) (out : List ℕ) → length out ≤ n → Always (Are n) (bytes n m out)
+unfolding bytes
+goes n m out le =
+    let left = n - length out in
+    always-after (Are n) (begin m (length out) n) (λ m. all left (length out) (m, out)) (λ m. all-long left (length out) n (m, out) (omega le))
+
+pub bytes-long : (n : ℕ) (m : Last) (out d : List ℕ) (r : Last × List ℕ) → length out ≤ n → decoded (bytes n m out) d ≡ Some r → length r.1 ≡ n
+bytes-long n m out d r le e = always-decoded (Are n) (bytes n m out) d r (goes n m out le) e

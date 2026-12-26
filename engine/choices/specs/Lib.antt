@@ -7,7 +7,7 @@ pub mod Writing
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.choices.types use Source
 from Rattle.coder64.specs use
-    Between, Cut, FULL, Got, Range, bit-undoes, bit-words, cut_bit, end, end-fits, end-length, full-range, num, read_bit
+    Between, Cut, FULL, Got, Range, bit-undoes, bit-words, cut_bit, end, end-fits, end-length, full-range, got_byte, num, read_bit
 from Rattle.numbers.specs use adapt, p_of
 from Rattle.numbers.types use Numbers
 from RattleGenerated.Prelude use None, Option, Some, ⊤
@@ -23,13 +23,19 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 pub data Tree (A : Type 0) : Type 0 where
   done : A → Tree A
   ask : ℕ → (Bool → Tree A) → Tree A
+  -- A byte of which nothing is known: each value has the same chance.
+  whole : (ℕ → Tree A) → Tree A
 
 abbrev pub bind : {A B : Type 0} → Tree A → (A → Tree B) → Tree B
 bind (done a) f = f a
 bind (ask p g) f = ask p (λ b. bind (g b) f)
+bind (whole g) f = whole (λ c. bind (g c) f)
 
 abbrev pub bit : ℕ → Tree Bool
 bit p = ask p done
+
+abbrev pub byte : Tree ℕ
+byte = whole done
 
 -- A bit whose probability is counter i of t, which it then teaches.
 abbrev pub counted : ℕ → ℕ → List ℕ → Tree (Bool × List ℕ)
@@ -58,9 +64,13 @@ start l = record { lo = 0; hi = FULL; pos = 8; rest = l; size = length l }
 abbrev pub went : Place → Cut → Place
 went s c = record { lo = c.lo; hi = c.hi; pos = min (s.pos + 4 * c.words) FULL; rest = drop (4 * c.words) s.rest; size = s.size }
 
+abbrev pub moved : Place → Got → Place
+moved s g = record { lo = g.lo; hi = g.hi; pos = min (s.pos + 4 * g.words) FULL; rest = drop (4 * g.words) s.rest; size = s.size }
+
 unfoldable pub walk : {A : Type 0} → Tree A → Place → Read A
 walk (done a) s = record { value = a; place = s }
 walk (ask p f) s = let b = read_bit s.lo s.hi p s.rest in walk (f b) (went s (cut_bit s.lo s.hi p b))
+walk (whole f) s = let g = got_byte s.lo s.hi s.rest in walk (f g.v) (moved s g)
 
 -- That the source stood where `old` says, and stands where `new` does now, after v was read.
 abbrev pub Reads : {A : Type 0} → Tree A → Source → Source → A → Type 0
@@ -80,6 +90,7 @@ pub walk-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s : Place) → w
 unfolding walk
 walk-bind (done a) f s = refl
 walk-bind (ask p g) f s = let b = read_bit s.lo s.hi p s.rest in walk-bind (g b) f (went s (cut_bit s.lo s.hi p b))
+walk-bind (whole g) f s = let c = got_byte s.lo s.hi s.rest in walk-bind (g c.v) f (moved s c)
 
 -- Whatever a tree reads more, a stream that is over stays over.
 pub stays-over : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → s.size + 8 < s.pos →
@@ -89,6 +100,7 @@ stays-over (done a) s m h = (m, h)
 stays-over (ask p g) s m h =
     let b = read_bit s.lo s.hi p s.rest in
     let c = cut_bit s.lo s.hi p b in stays-over (g b) (went s c) (min-le_right (s.pos + 4 * c.words) FULL) (omega (m, h))
+stays-over (whole g) s m h = let c = got_byte s.lo s.hi s.rest in stays-over (g c.v) (moved s c) (min-le_right (s.pos + 4 * c.words) FULL) (omega (m, h))
 
 -- So nothing comes of it.
 pub over-ends : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → over s ≡ true → ended (walk t s) ≡ None
@@ -139,6 +151,9 @@ reads-then t f old new v h = walk-bind t f (place old) ∙ ap (λ r. walk (f r.v
 pub reads-bit : {B : Type 0} (p : ℕ) (f : Bool → Tree B) (old new : Source) (b : Bool) → Reads (bit p) old new b →
     walk (ask p f) (place old) ≡ walk (f b) (place new)
 reads-bit p f old new b h = reads-then (bit p) f old new b h
+
+pub reads-byte : {B : Type 0} (f : ℕ → Tree B) (old new : Source) (c : ℕ) → Reads byte old new c → walk (whole f) (place old) ≡ walk (f c) (place new)
+reads-byte f old new c h = reads-then byte f old new c h
 
 pub reads-done : {A : Type 0} (a : A) (s : Source) → Reads (done a) s s a
 reads-done a s = walk-done a (place s)

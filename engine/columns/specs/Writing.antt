@@ -1,0 +1,207 @@
+-- The other way: `comes-back` says that any fewer than 2^31 bytes have a stream that gives them, with every number of columns, cut into as many
+-- parts as the format allows.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use when-true
+from Rattle.blocks.specs.Writing use put
+from Rattle.choices.specs use Tree, bind, byte, decoded, done
+from Rattle.choices.specs.Writing use Reach, reach-ask, reach-bind, reach-byte, reach-done, reach-less, stream-for
+from Rattle.columns.specs use
+    all, beside, cost, each_part, fresh, get, half, joined, foretold, lower, mixed, next, next_part, num, one, over_it, piece, restore, said, sixteen, spot, summed, taken, taught, whole_byte, with_columns, with_parts,
+    with_sizes, with_stream, missed
+from Rattle.columns.specs.Steps use filled, filled-all, filled-grows, filled-none, joined-next, joined-none, through
+from Rattle.columns.types use Memory, Spot
+from Rattle.headers.specs use Bytes, bytes-drop, within
+from Rattle.headers.specs.Writing use within-put
+from Rattle.reading.specs use follow, some, when
+from Rattle.reading.specs.Writing use Numbers, puts, some-back, taken-back
+from Rattle.recent.specs use fair, squashed
+from Rattle.recent.types use curves-SQUASH
+from Rattle.steps.specs use digit-num, digits-grow
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ, ⊤
+from RattleIntegers.Integer use positive_part
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, get_or, length, length-append, length-drop, length-take_of_le, take, take-add, take_of_length-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- one byte
+
+squashed-few : (l : ℕ) → squashed l < 4096
+unfolding squashed fair
+squashed-few l = go (positive_part (get_or curves-SQUASH l (pos 0)))
+  where
+    go : (p : ℕ) → cond (ltb p 1) 1 (cond (ltb 4095 p) 4095 p) < 4096
+    go p = grind
+
+one-ways : (a b w : ℕ) (m : Memory) (v : Bool) → (took : ℕ) × (m' : Memory) × Reach 1 (one a b w m) (v, took, m')
+unfolding one
+one-ways a b w m v =
+    let x = said m.counters a in
+    let y = said m.counters b in
+    let p = squashed (summed m w x y) in
+    let r = λ (v : Bool). (let r : Bool × ℕ × Memory = (v, cost p v, taught m a b w x y (missed p v (pos 48)) v) in r) in
+    ((r v).1, (r v).2, reach-ask 0 p (λ v. done (r v)) v (r v) (squashed-few _) (reach-done 0 (r v)))
+
+-- k bits more of v, whatever they are.
+half-ways : (k v a b column node known took : ℕ) (m : Memory) → v / 2 ^ k ≡ known →
+    (t : ℕ) × (m' : Memory) × Reach k (half k a b column node known took m) (v, t, m')
+unfolding half
+half-ways zero v a b column node known took m is =
+    let same : known ≡ v = sym is ∙ omega in
+    (took, m, subst (λ x. Reach {A = ℕ × ℕ × Memory} 0 (done (known, took, m)) (x, took, m)) same (reach-done {A = ℕ × ℕ × Memory} 0 (known, took, m)))
+half-ways (suc k) v a b column node known took m is =
+    let bit = eqb (v / 2 ^ k % 2) 1 in
+    let r = one-ways (a + node) (b + node) ((known * 64 + column) * 3) m bit in
+    let grown : v / 2 ^ k ≡ known * 2 + num bit = sym (digits-grow v k) ∙ ap (λ x. x * 2 + v / 2 ^ k % 2) is ∙ ap (λ x. known * 2 + x) (sym (digit-num (v / 2 ^ k))) in
+    let more = half-ways k v a b column (node * 2 + num bit) (known * 2 + num bit) (took + r.0) r.1 grown in
+    ( more.0, more.1
+    , reach-less (1 + k) (suc k) (half (suc k) a b column node known took m) (v, more.0, more.1) omega (reach-bind 1 k (one (a + node) (b + node) ((known * 64 + column) * 3) m)
+        (λ (r : Bool × ℕ × Memory). half k a b column (node * 2 + num r.0) (known * 2 + num r.0) (took + r.1) r.2) (bit, r.0, r.1) (v, more.0, more.1) r.2 more.2) )
+
+foretold-ways : (p : Spot) (m : Memory) (c : ℕ) → c < 256 → (m' : Memory) × Reach 8 (foretold p m) (c, m')
+unfolding foretold
+foretold-ways p m c small =
+    let v = 256 + c in
+    let high = v / 16 in
+    let one = half-ways 4 high (sixteen m (over_it p)) (sixteen m (beside p)) p.group 1 1 0 m omega in
+    let m1 = one.1 in
+    let two = half-ways 4 v (sixteen m1 (mixed (over_it p) high)) (sixteen m1 (mixed (beside p) high)) p.group 1 high 0 m1 refl in
+    let m2 : Memory = record two.1 { costs = Rattle.columns.specs.charged p.group (one.0 + two.0) two.1.costs } in
+    let same : v % 256 ≡ c = omega small in
+    ( m2
+    , reach-bind 4 4 (half 4 (sixteen m (over_it p)) (sixteen m (beside p)) p.group 1 1 0 m) (lower p) (high, one.0, one.1) (c, m2) one.2
+        (reach-bind 4 0 (half 4 (sixteen m1 (mixed (over_it p) high)) (sixteen m1 (mixed (beside p) high)) p.group 1 high 0 m1) (whole_byte p one.0) (v, two.0, two.1) (c, m2) two.2
+          (subst (λ x. Reach {A = ℕ × Memory} 0 (done (v % 256, m2)) (x, m2)) same (reach-done {A = ℕ × Memory} 0 (v % 256, m2)))) )
+
+next-ways : (p : Spot) (row : ℕ) (m : Memory) (c : ℕ) → c < 256 → (m' : Memory) × Reach 8 (next p row m) (c, m')
+unfolding next
+next-ways p row m c small = go (not (eqb (row % 8) 0) && ltb 2048 (get m.costs p.group))
+  where
+    go : (b : Bool) → (m' : Memory) × Reach 8 (cond b (bind byte (λ c. done (c, m))) (foretold p m)) (c, m')
+    go true = (m, reach-byte 0 c (λ c. done (c, m)) (c, m) small (reach-done 0 (c, m)))
+    go false = foretold-ways p m c small
+
+-- ---- all bytes
+
+pub all-ways : (d : List ℕ) (columns from at row : ℕ) (m : Memory) (out : List ℕ) → Bytes d → Reach (length d * 8) (all (length d) columns from at row m out) (out ++ d)
+unfolding all
+all-ways [] columns from at row m out h = subst (Reach 0 (done out)) (sym (append-nil out)) (reach-done 0 out)
+all-ways (c ∷ d) columns from at row m out h =
+    let r = next-ways (spot columns from at out) row m c h.0 in
+    let last = eqb (at + 1) columns in
+    let more = all-ways d columns from (cond last 0 (at + 1)) (cond last ((row + 1) % 8) row) r.0 (out ++ [ c ]) h.1 in
+    let same : (out ++ [ c ]) ++ d ≡ out ++ (c ∷ d) = append_assoc out [ c ] d in
+    reach-less (8 + length d * 8) (suc (length d) * 8) (all (suc (length d)) columns from at row m out) (out ++ (c ∷ d)) omega
+      (reach-bind 8 (length d * 8) (next (spot columns from at out) row m)
+        (λ (r : ℕ × Memory).
+          let last = eqb (at + 1) columns in
+          all (length d) columns from (cond last 0 (at + 1)) (cond last ((row + 1) % 8) row) r.1 (out ++ [ r.0 ]))
+        (c, r.0) (out ++ (c ∷ d)) r.1
+        (subst (Reach (length d * 8) (all (length d) columns from (cond last 0 (at + 1)) (cond last ((row + 1) % 8) row) r.0 (out ++ [ c ]))) same more))
+
+-- ---- the parts
+
+-- A stream for one part, behind what is there.
+part-back :
+    (columns : ℕ) (out part : List ℕ) → Bytes part → length part < 2147483648 →
+      (d : List ℕ) × (length d < 18446744073709551616) ×
+        ((l : List ℕ) → follow (taken (length d) (d ++ l)) (with_stream (length part) columns out) ≡ Some (out ++ part, l))
+part-back columns out part h big =
+    let t = all (length part) columns (length out) 0 0 (fresh (length part)) out in
+    let r = stream-for (length part * 8) t (out ++ part) (all-ways part columns (length out) 0 0 (fresh (length part)) out h) in
+    let d = r.0 in
+    ( d
+    , omega (r.2, big)
+    , λ l.
+      through (taken (length d) (d ++ l)) (with_stream (length part) columns out) (d, l) (taken-back d l (length d) refl)
+        ∙ through (decoded t d) (λ out. Some (out, l)) (out ++ part) r.1 )
+
+held : (a : List ℕ) (v : ℕ) (b : List ℕ) (k : ℕ) → length a ≡ k → get (a ++ (v ∷ b)) k ≡ v
+held [] v b k e = ap (λ k. get (v ∷ b) k) (sym e)
+held (x ∷ a) v b zero e = absurd (omega e)
+held (x ∷ a) v b (suc k) e = held a v b k (omega e)
+
+bytes-take : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (take n l)
+bytes-take zero l h = tt
+bytes-take (suc n) [] h = tt
+bytes-take (suc n) (x ∷ l) h = (h.0, bytes-take n l h.1)
+
+filled-inside : (n parts each k : ℕ) → filled n parts each k ≤ n
+filled-inside n parts each k = grind
+
+-- All parts from part k on, whatever the sizes of those before.
+rest-back :
+    (j k n columns parts each : ℕ) (s : List ℕ) → k + j ≡ parts → length s ≡ n → Bytes s → n < 2147483648 →
+      (sizes : List ℕ) × (code : List ℕ) × (length sizes ≡ j) × Numbers sizes ×
+        ((front tail : List ℕ) → length front ≡ k → joined j n columns (front ++ sizes) each (take (filled n parts each k) s) (code ++ tail) ≡ Some (s, tail))
+rest-back zero k n columns parts each s sum long h big =
+    ( [], [], refl, tt
+    , λ front tail e.
+      joined-none n columns (front ++ []) each (take (filled n parts each k) s) tail
+        ∙ ap (λ l. Some (l, tail)) (ap (λ i. take i s) (filled-all n parts each k (omega sum) (omega sum)) ∙ take_of_length-le s (omega long)) )
+rest-back (suc j) k n columns parts each s sum long h big =
+    let a = filled n parts each k in
+    let p = piece n parts each k in
+    let part = take p (drop a s) in
+    let grows : a + p ≡ filled n parts each (suc k) = filled-grows n parts each k (omega sum) in
+    let fits : a + p ≤ n = subst (λ x. x ≤ n) (sym grows) (filled-inside n parts each (suc k)) in
+    let lp : length part ≡ p = length-take_of_le p (drop a s) (omega (length-drop a s, long, fits)) in
+    let both : take a s ++ part ≡ take (filled n parts each (suc k)) s = sym (take-add a p s) ∙ ap (λ i. take i s) grows in
+    let one = part-back columns (take a s) part (bytes-take p (drop a s) (bytes-drop a s h)) (omega (lp, fits, big)) in
+    let d = one.0 in
+    let more = rest-back j (suc k) n columns parts each s (omega sum) long h big in
+    ( length d ∷ more.0
+    , d ++ more.1
+    , omega more.2
+    , (one.1, more.3)
+    , λ front tail e.
+      let sizes = front ++ (length d ∷ more.0) in
+      let l = more.1 ++ tail in
+      let out = take a s in
+      let f = λ (r : List ℕ × List ℕ). joined j n columns sizes each r.0 r.1 in
+      let many : length sizes ≡ parts = omega (length-append front (length d ∷ more.0), e, more.2, sum) in
+      let at' : length sizes - suc j ≡ k = omega (many, sum) in
+      let this : next_part (length sizes - suc j) n columns sizes each out ((d ++ more.1) ++ tail) ≡ Some (take (filled n parts each (suc k)) s, l) =
+            ap (λ i. next_part i n columns sizes each out ((d ++ more.1) ++ tail)) at'
+              ∙ ap (λ x. follow (taken x ((d ++ more.1) ++ tail)) (with_stream (piece n (length sizes) each k) columns out)) (held front (length d) more.0 k e)
+              ∙ ap (λ x. follow (taken (length d) ((d ++ more.1) ++ tail)) (with_stream (piece n x each k) columns out)) many
+              ∙ ap (λ x. follow (taken (length d) ((d ++ more.1) ++ tail)) (with_stream x columns out)) (sym lp)
+              ∙ ap (λ x. follow (taken (length d) x) (with_stream (length part) columns out)) (append_assoc d more.1 tail)
+              ∙ one.2 l ∙ ap (λ x. Some (x, l)) both in
+      joined-next j n columns sizes each out ((d ++ more.1) ++ tail)
+        ∙ through (next_part (length sizes - suc j) n columns sizes each out ((d ++ more.1) ++ tail)) f (take (filled n parts each (suc k)) s, l) this
+        ∙ ap (λ z. joined j n columns z each (take (filled n parts each (suc k)) s) l) (sym (append_assoc front [ length d ] more.0))
+        ∙ more.4 (front ++ [ length d ]) tail (omega (length-append front [ length d ], e)) )
+
+-- ---- all
+
+-- Any fewer than 2^31 bytes have a stream that gives them, with so many columns and in so many parts. What stands behind it is left.
+pub comes-back :
+    (columns parts : ℕ) (s : List ℕ) → Bytes s → length s < 2147483648 → 1 ≤ columns → columns ≤ 1048576 → 1 ≤ parts → parts ≤ 16 → length s / parts ≤ 268435456 →
+      (c : List ℕ) × ((tail : List ℕ) → restore (length s) (c ++ tail) ≡ Some (s, tail))
+unfolding restore
+comes-back columns parts s h big some_columns few_columns some_parts few_parts short =
+    let n = length s in
+    let each = each_part n columns parts in
+    let all' = rest-back parts 0 n columns parts each s omega refl h big in
+    let sizes = all'.0 in
+    ( put columns ++ (put parts ++ (puts sizes ++ all'.1))
+    , λ tail.
+      let l3 = all'.1 ++ tail in
+      let l2 = puts sizes ++ l3 in
+      let l1 = put parts ++ l2 in
+      let l : (put columns ++ (put parts ++ (puts sizes ++ all'.1))) ++ tail ≡ put columns ++ l1 =
+            append_assoc (put columns) (put parts ++ (puts sizes ++ all'.1)) tail
+              ∙ ap (λ l. put columns ++ l) (append_assoc (put parts) (puts sizes ++ all'.1) tail ∙ ap (λ l. put parts ++ l) (append_assoc (puts sizes) all'.1 tail)) in
+      let read' : some parts [] l2 ≡ (sizes, l3) = ap (λ k. some k [] l2) (sym all'.2) ∙ some-back sizes [] l3 all'.3 in
+      let none : 0 ≡ filled n parts each 0 = sym (filled-none n parts each some_parts) in
+      ap (λ l. when (ltb n 2147483648) (follow (within 1 1048576 l) (with_columns n))) l
+        ∙ when-true (ltb n 2147483648) (follow (within 1 1048576 (put columns ++ l1)) (with_columns n)) ((ltb-eq-true_iff n 2147483648).1 big)
+        ∙ through (within 1 1048576 (put columns ++ l1)) (with_columns n) (columns, l1) (within-put 1 1048576 columns l1 some_columns few_columns (omega few_columns))
+        ∙ through (within 1 16 (put parts ++ l2)) (with_parts n columns) (parts, l2) (within-put 1 16 parts l2 some_parts few_parts (omega few_parts))
+        ∙ when-true (leb (n / parts) 268435456) (with_sizes n columns parts (some parts [] l2)) ((leb-eq-true_iff (n / parts) 268435456).1 short)
+        ∙ ap (with_sizes n columns parts) read'
+        ∙ ap (λ i. joined parts n columns sizes each (take i s) l3) none
+        ∙ all'.4 [] tail refl )

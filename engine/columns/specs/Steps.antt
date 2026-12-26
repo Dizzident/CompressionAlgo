@@ -1,0 +1,140 @@
+-- What single steps give.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Reads, Tree, bind, bit, byte, done, place, reads-bind, reads-bit, reads-done, reads-then, walk, walk-done
+from Rattle.choices.types use Source
+from Rattle.columns.specs use
+    all, beside, cost, doubled, foretold, fresh, half, joined, lower, missed, next, next_part, num, one, over_it, piece, said, sixteen, spot, summed, taught, trios, whole_byte, with_stream
+from Rattle.columns.types use Memory, Spot
+from Rattle.reading.specs use follow
+from Rattle.recent.specs use fair, squashed
+from Rattle.recent.types use curves-SQUASH
+from RattleIntegers.Integer use positive_part
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub reads-one :
+    (a b w : ℕ) (m : Memory) (x y : ℤ) (p : ℕ) (s0 s1 : Source) (v : Bool) → x ≡ said m.counters a → y ≡ said m.counters b → p ≡ squashed (summed m w x y) →
+      Reads (bit p) s0 s1 v → Reads (one a b w m) s0 s1 (v, cost p v, taught m a b w x y (missed p v (pos 48)) v)
+unfolding one
+reads-one a b w m x y p s0 s1 v ex ey ep read =
+    let X = said m.counters a in
+    let Y = said m.counters b in
+    let P = squashed (summed m w X Y) in
+    let same : p ≡ P = ep ∙ ap (λ x. squashed (summed m w x y)) ex ∙ ap (λ y. squashed (summed m w X y)) ey in
+    let R : ℕ → Bool → Bool × ℕ × Memory = λ p v. (v, cost p v, taught m a b w X Y (missed p v (pos 48)) v) in
+    let main : Reads (one a b w m) s0 s1 (R P v) =
+          reads-bit P (λ v. done (R P v)) s0 s1 v (subst (λ p. Reads (bit p) s0 s1 v) same read) ∙ reads-done (R P v) s1 in
+    subst (λ (r : Bool × ℕ × Memory). Reads (one a b w m) s0 s1 r)
+      (ap (λ p. R p v) (sym same) ∙ ap (λ x. (v, cost p v, taught m a b w x Y (missed p v (pos 48)) v)) (sym ex) ∙ ap (λ y. (v, cost p v, taught m a b w x y (missed p v (pos 48)) v)) (sym ey)) main
+
+pub squashed-counts : (l : ℕ) → 1 ≤ squashed l
+unfolding squashed fair
+squashed-counts l = go (positive_part (get_or curves-SQUASH l (pos 0)))
+  where
+    go : (p : ℕ) → 1 ≤ cond (ltb p 1) 1 (cond (ltb 4095 p) 4095 p)
+    go p = grind
+
+-- ---- one byte
+
+pub half-none : (a b column node known took : ℕ) (m : Memory) → half 0 a b column node known took m ≡ done (known, took, m)
+unfolding half
+half-none a b column node known took m = refl
+
+pub half-next :
+    (k a b column node known took : ℕ) (m : Memory) (s0 s1 : Source) (r : Bool × ℕ × Memory) → Reads (one (a + node) (b + node) ((known * 64 + column) * 3) m) s0 s1 r →
+      walk (half (suc k) a b column node known took m) (place s0) ≡ walk (half k a b column (node * 2 + num r.0) (known * 2 + num r.0) (took + r.1) r.2) (place s1)
+unfolding half
+half-next k a b column node known took m s0 s1 r read =
+    reads-then (one (a + node) (b + node) ((known * 64 + column) * 3) m)
+      (λ (r : Bool × ℕ × Memory). half k a b column (node * 2 + num r.0) (known * 2 + num r.0) (took + r.1) r.2) s0 s1 r read
+
+abbrev pub first_half : Spot → Memory → Tree (ℕ × ℕ × Memory)
+first_half p m = half 4 (sixteen m (over_it p)) (sixteen m (beside p)) p.group 1 1 0 m
+
+abbrev pub second_half : Spot → ℕ → Memory → Tree (ℕ × ℕ × Memory)
+second_half p high m = half 4 (sixteen m (Rattle.columns.specs.mixed (over_it p) high)) (sixteen m (Rattle.columns.specs.mixed (beside p) high)) p.group 1 high 0 m
+
+pub reads-foretold :
+    (p : Spot) (m : Memory) (s0 s1 s2 : Source) (r q : ℕ × ℕ × Memory) → Reads (first_half p m) s0 s1 r → Reads (second_half p r.0 r.2) s1 s2 q →
+      Reads (foretold p m) s0 s2 (q.0 % 256, record q.2 { costs = Rattle.columns.specs.charged p.group (r.1 + q.1) q.2.costs })
+unfolding foretold
+reads-foretold p m s0 s1 s2 r q one two =
+    let v : ℕ × Memory = (q.0 % 256, record q.2 { costs = Rattle.columns.specs.charged p.group (r.1 + q.1) q.2.costs }) in
+    reads-bind (first_half p m) (lower p) s0 s1 s2 r v one (reads-bind (second_half p r.0 r.2) (whole_byte p r.1) s1 s2 s2 q v two (reads-done v s2))
+
+pub next-noise :
+    (p : Spot) (row : ℕ) (m : Memory) (s0 s1 : Source) (c : ℕ) → (not (eqb (row % 8) 0) && ltb 2048 (get_or m.costs p.group 0)) ≡ true → Reads byte s0 s1 c →
+      Reads (next p row m) s0 s1 (c, m)
+unfolding next
+next-noise p row m s0 s1 c is read =
+    ap (λ b. walk (cond b (bind byte (λ c. done (c, m))) (foretold p m)) (place s0)) is ∙ reads-bind byte (λ c. done (c, m)) s0 s1 s1 c (c, m) read (reads-done (c, m) s1)
+
+pub next-foretold :
+    (p : Spot) (row : ℕ) (m : Memory) (s0 s1 : Source) (r : ℕ × Memory) → (not (eqb (row % 8) 0) && ltb 2048 (get_or m.costs p.group 0)) ≡ false →
+      Reads (foretold p m) s0 s1 r → Reads (next p row m) s0 s1 r
+unfolding next
+next-foretold p row m s0 s1 r is read = ap (λ b. walk (cond b (bind byte (λ c. done (c, m))) (foretold p m)) (place s0)) is ∙ read
+
+-- ---- all bytes
+
+pub all-none : (columns from at row : ℕ) (m : Memory) (out : List ℕ) → all 0 columns from at row m out ≡ done out
+unfolding all
+all-none columns from at row m out = refl
+
+pub all-next :
+    (n columns from at row : ℕ) (m : Memory) (out : List ℕ) (s0 s1 : Source) (r : ℕ × Memory) → Reads (next (spot columns from at out) row m) s0 s1 r →
+      walk (all (suc n) columns from at row m out) (place s0)
+        ≡ walk (all n columns from (cond (eqb (at + 1) columns) 0 (at + 1)) (cond (eqb (at + 1) columns) ((row + 1) % 8) row) r.1 (out ++ [ r.0 ])) (place s1)
+unfolding all
+all-next n columns from at row m out s0 s1 r read =
+    reads-then (next (spot columns from at out) row m)
+      (λ (r : ℕ × Memory). all n columns from (cond (eqb (at + 1) columns) 0 (at + 1)) (cond (eqb (at + 1) columns) ((row + 1) % 8) row) r.1 (out ++ [ r.0 ])) s0 s1 r read
+
+-- ---- the parts
+
+pub joined-none : (n columns : ℕ) (sizes : List ℕ) (each : ℕ) (out l : List ℕ) → joined 0 n columns sizes each out l ≡ Some (out, l)
+unfolding joined
+joined-none n columns sizes each out l = refl
+
+pub joined-next :
+    (j n columns : ℕ) (sizes : List ℕ) (each : ℕ) (out l : List ℕ) →
+      joined (suc j) n columns sizes each out l ≡ follow (next_part (length sizes - suc j) n columns sizes each out l) (λ r. joined j n columns sizes each r.0 r.1)
+unfolding joined
+joined-next j n columns sizes each out l = refl
+
+pub joined-at :
+    (k n columns : ℕ) (sizes : List ℕ) (each : ℕ) (out l : List ℕ) → k < length sizes →
+      joined (length sizes - k) n columns sizes each out l ≡ follow (next_part k n columns sizes each out l) (λ r. joined (length sizes - suc k) n columns sizes each r.0 r.1)
+joined-at k n columns sizes each out l lt =
+    let j = length sizes - suc k in
+    ap (λ i. joined i n columns sizes each out l) (let e : length sizes - k ≡ suc j = omega lt in e) ∙ joined-next j n columns sizes each out l
+      ∙ ap (λ i. follow (next_part i n columns sizes each out l) (λ r. joined j n columns sizes each r.0 r.1)) (let e : length sizes - suc j ≡ k = omega lt in e)
+
+pub through : {A B : Type 0} (o : Option A) (f : A → Option B) (a : A) → o ≡ Some a → follow o f ≡ f a
+through o f a e = ap (λ o. follow o f) e
+
+pub stopped : {A B : Type 0} (o : Option A) (f : A → Option B) → o ≡ None → follow o f ≡ None
+stopped o f e = ap (λ o. follow o f) e
+
+-- How long the first k parts are together.
+abbrev pub filled : (n parts each k : ℕ) → ℕ
+filled n parts each k = cond (eqb k parts) n (min (k * each) n)
+
+pub filled-none : (n parts each : ℕ) → 1 ≤ parts → filled n parts each 0 ≡ 0
+filled-none n parts each some = grind
+
+pub filled-all : (n parts each k : ℕ) → k ≤ parts → parts ≤ k → filled n parts each k ≡ n
+filled-all n parts each k le ge = grind
+
+pub filled-grows : (n parts each k : ℕ) → k < parts → filled n parts each k + piece n parts each k ≡ filled n parts each (suc k)
+unfolding piece
+filled-grows n parts each k lt = go (k * each) (suc k * each) (let e : suc k * each ≡ k * each + each = omega in e)
+  where
+    go : (p q : ℕ) → q ≡ p + each →
+        cond (eqb k parts) n (min p n) + cond (leb n p) 0 (cond (ltb (n - p) each || eqb k (parts - 1)) (n - p) each) ≡ cond (eqb (suc k) parts) n (min q n)
+    go p q e = grind

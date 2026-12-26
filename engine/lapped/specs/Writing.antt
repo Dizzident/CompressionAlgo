@@ -1,0 +1,390 @@
+-- That any samples come back, whatever blocks the packer found for them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, ask, bind, counted, decoded, done, ended, number, start, walk, whole
+from Rattle.choices.specs.Writing use Open, Path, open-number, p-below, path-bind, reach-number, there-and-back, written
+from Rattle.lapped.specs use
+    away, begun, bend, bends, block, cell, cells, chance, curve, doubt, ending, far, flat, follow, get, hear, length_of, lower, lowers, missed, moved, noted, odds, off, onward, posts, rest, rests, row,
+    sample, silent, size_of, sizes, sound, spot, step, stretched, stretches, summed, trouble, unwritten, upwards, used, value, vote, eased, bent, learn, halves, num
+from Rattle.lapped.types use Bend, Fork, Kind, Lapped, Leaf, Row, Run, Shape, Shared, Spot, Stretch, Track
+from Rattle.lapped.types use curves-SQUASH
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from Rattle.numbers.specs use adapt, size
+from Rattle.numbers.types use Numbers
+from Rattle.pixels.specs use float, ◌⊕◌, ◌⊗◌
+use Rattle.waves.specs as wide
+from Rattle.waves.types use Block
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- trees that let the packer answer as it likes
+
+abbrev pub Free : {A : Type 0} → Tree A → Type 0
+Free (done a) = ⊤
+Free (ask p f) = (p < 4096) × ((b : Bool) → Free (f b))
+Free (whole f) = (c : ℕ) → c < 256 → Free (f c)
+
+-- That some bits lead to v.
+abbrev pub Comes : {A : Type 0} → Tree A → A → Type 0
+Comes t v = (bs : List Bool) × Path t bs v
+
+pub comes-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (a : A) (b : B) → Comes t a → Comes (f a) b → Comes (bind t f) b
+comes-bind t f a b r s = (r.0 ++ s.0, path-bind t f r.0 s.0 a b r.1 s.1)
+
+pub comes-done : {A : Type 0} (a : A) → Comes (done a) a
+comes-done a = ([], refl)
+
+free-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) → Free t → ((a : A) → Free (f a)) → Free (bind t f)
+free-bind (done a) f h i = i a
+free-bind (ask p g) f h i = (h.0, λ b. free-bind (g b) f (h.1 b) i)
+free-bind (whole g) f h i = λ c small. free-bind (g c) f (h c small) i
+
+free-open : {A : Type 0} (n : ℕ) (t : Tree A) → Open n t → Free t
+free-open n (done a) h = tt
+free-open zero (ask p f) h = absurd h
+free-open (suc n) (ask p f) h = (h.0, λ b. free-open n (f b) (h.1 b))
+free-open n (whole f) h = λ c small. free-open (n - 8) (f c) (h.1 c small)
+
+free-if : {A : Type 0} (c : Bool) (s t : Tree A) → Free s → Free t → Free (cond c s t)
+free-if true s t h i = h
+free-if false s t h i = i
+
+-- Any answers will do.
+some : {A : Type 0} (t : Tree A) → Free t → (a : A) × Comes t a
+some (done a) h = (a, comes-done a)
+some (ask p f) h = let r = some (f false) (h.1 false) in (r.0, (false ∷ r.1.0, (h.0, r.1.1)))
+some (whole f) h = let r = some (f 0) (h 0 omega) in (r.0, (false ∷ false ∷ false ∷ false ∷ false ∷ false ∷ false ∷ false ∷ r.1.0, (omega, r.1.1)))
+
+free-counted : (i rate : ℕ) (t : List ℕ) → Free (counted i rate t)
+free-counted i rate t = (p-below (get_or t i 0), λ b. tt)
+
+free-number : (ctx : ℕ) (c : Numbers) → Free (number ctx c)
+free-number ctx c = free-open 68 (number ctx c) (open-number ctx c)
+
+capped : (p : ℕ) → cond (ltb p 4096) p 4095 < 4096
+capped p = grind
+
+odds-below : (y : Float) → odds y < 4096
+unfolding odds
+odds-below y =
+    let d = float_as_signed 32 (y ⊗ float 1127313944) in
+    let i = cond (ltb_ℤ d (pos 0 -ℤ pos 2047)) 1 (cond (ltb_ℤ (pos 2047) d) 4095 (positive_part (d +ℤ pos 2048))) in capped (get curves-SQUASH i)
+
+free-vote : (s : Spot) (node : ℕ) (k : Kind) → Free (vote s node k)
+unfolding vote chance
+free-vote s node k = let h = hear k s node in (odds-below ((h.xa ⊗ h.wa ⊕ h.xf ⊗ h.wf ⊕ h.xd ⊗ h.wd) ⊕ (h.xb ⊗ h.wb ⊕ float 1069066811 ⊗ h.wg ⊕ h.xe ⊗ h.we)), λ b. tt)
+
+free-used : (long : Bool) (j : ℕ) (k : Kind) → Free (used long j k)
+unfolding used
+free-used long j k =
+    free-bind (cond (eqb j 0 || eqb j (posts long - 1)) (done (true, k.used)) (counted (j * 4 + get k.on j % 4) 4 k.used)) _
+      (free-if (eqb j 0 || eqb j (posts long - 1)) (done (true, k.used)) (counted (j * 4 + get k.on j % 4) 4 k.used) tt (free-counted (j * 4 + get k.on j % 4) 4 k.used)) (λ a. tt)
+
+free-bend : (long : Bool) (j : ℕ) (t : Bend) (k : Kind) (n : Numbers) → Free (bend long j t k n)
+unfolding bend
+free-bend long j t k n =
+    free-bind (used long j k) _ (free-used long j k)
+      (λ u. free-if u.0 (bind (number (cond long (32 + j) j) n) (λ r. done (bent long j t u.1 r.0, u.1, r.1))) (done (t, u.1, n))
+        (free-bind (number (cond long (32 + j) j) n) (λ r. done (bent long j t u.1 r.0, u.1, r.1)) (free-number (cond long (32 + j) j) n) (λ r. tt)) tt)
+
+free-bends : (n j : ℕ) (long : Bool) (t : Bend) (k : Kind) (c : Numbers) → Free (bends n j long t k c)
+unfolding bends
+free-bends zero j long t k c = tt
+free-bends (suc n) j long t k c = free-bind (bend long j t k c) _ (free-bend long j t k c) (λ r. free-bends n (suc j) long r.0 r.1 r.2)
+
+free-curve : (long : Bool) (k : Kind) (c : Numbers) → Free (curve long k c)
+unfolding curve
+free-curve long k c = free-bind (bends (posts long) 0 long (record { from = 0; y = 0; before = 0; level = [] }) k c) _ (free-bends (posts long) 0 long (record { from = 0; y = 0; before = 0; level = [] }) k c) (λ r. tt)
+
+free-length : (shape : Shape) (s : Spot) (k : Kind) → Free (length_of shape s k)
+unfolding length_of
+free-length (Leaf z) s k = tt
+free-length (Fork node fewer more) s k =
+    free-bind (vote s (cond (ltb node 32) node 31) k) _ (free-vote s (cond (ltb node 32) node 31) k)
+      (λ r. free-if r.0 (length_of more s r.1) (length_of fewer s r.1) (free-length more s r.1) (free-length fewer s r.1))
+
+free-lower : (s : Spot) (z i v : ℕ) (k : Kind) → Free (lower s z i v k)
+unfolding lower
+free-lower s z i v k =
+    free-bind (cond (ltb i 4) (vote s (32 + z * 8 + v) k) (ask 2048 (λ b. done (b, k)))) _
+      (free-if (ltb i 4) (vote s (32 + z * 8 + v) k) (ask 2048 (λ b. done (b, k))) (free-vote s (32 + z * 8 + v) k) (omega, λ b. tt)) (λ r. tt)
+
+free-lowers : (n : ℕ) (s : Spot) (z i v : ℕ) (k : Kind) → Free (lowers n s z i v k)
+unfolding lowers
+free-lowers zero s z i v k = tt
+free-lowers (suc n) s z i v k = free-bind (lower s z i v k) _ (free-lower s z i v k) (λ r. free-lowers n s z (suc i) r.0 r.1)
+
+free-value : (s : Spot) (z : ℕ) (k : Kind) → Free (value s z k)
+unfolding value
+free-value s z k =
+    free-if (eqb z 0) (done ((0, false), k)) (bind (lowers (z - 1) s z 1 1 k) (λ r. ask 2048 (λ b. done ((r.0, b), r.1)))) tt
+      (free-bind (lowers (z - 1) s z 1 1 k) (λ r. ask 2048 (λ b. done ((r.0, b), r.1))) (free-lowers (z - 1) s z 1 1 k) (λ r. (omega, λ b. tt)))
+
+free-cell : (shape : Shape) (one two : List ℕ) (long : Bool) (l i : ℕ) (t : Row) (k : Kind) → Free (cell shape one two long l i t k)
+unfolding cell
+free-cell shape one two long l i t k =
+    let s = spot k.usual t.r one two long i (get k.inv l) in
+    free-bind (length_of shape s k) _ (free-length shape s k) (λ z. free-bind (value s z.0 z.1) _ (free-value s z.0 z.1) (λ v. tt))
+
+free-cells : (n i : ℕ) (shape : Shape) (one two : List ℕ) (long : Bool) (level : List ℕ) (t : Row) (k : Kind) → Free (cells n i shape one two long level t k)
+unfolding cells
+free-cells zero i shape one two long level t k = tt
+free-cells (suc n) i shape one two long level t k =
+    free-bind (cell shape one two long (get level i) i t k) _ (free-cell shape one two long (get level i) i t k) (λ r. free-cells n (suc i) shape one two long level r.0 r.1)
+
+free-row : (shape : Shape) (one two : List ℕ) (long : Bool) (level : List ℕ) (end : ℕ) (k : Kind) → Free (row shape one two long level end k)
+unfolding row
+free-row shape one two long level end k =
+    free-bind (cells end 0 shape (sizes one long) (sizes two long) long level (unwritten (sizes one long)) k) _
+      (free-cells end 0 shape (sizes one long) (sizes two long) long level (unwritten (sizes one long)) k) (λ r. tt)
+
+-- ---- blocks
+
+-- The packer may say of each block how long the next one is.
+block-comes : (shape : Shape) (center : ℕ) (long left : Bool) (k : Kind) (x : Shared) (right : Bool) →
+    (r : Block × Kind × Shared) × Comes (block shape center long left k x) r × (r.0.right ≡ right)
+unfolding block
+block-comes shape center long left k x right =
+    let i = cond left 2 0 + cond long 1 0 in
+    let a : Bool × List ℕ = (right, set x.types i (adapt (get_or x.types i 0) right 4)) in
+    let ca : Comes (counted i 4 x.types) a = ([ right ], (p-below (get_or x.types i 0), refl)) in
+    let b = some (curve long k x.post) (free-curve long k x.post) in
+    let c = some (number (cond long 1 0) x.end) (free-number (cond long 1 0) x.end) in
+    let end = ending b.0.1.end c.0.0 long in
+    let R : Tree (Row × Kind) = row shape x.one x.two long b.0.0 (end * 8) (record b.0.1 { end = end }) in
+    let d = some R (free-row shape x.one x.two long b.0.0 (end * 8) (record b.0.1 { end = end })) in
+    let E : (Bool × List ℕ) → (List ℕ × Kind × Numbers) → ℕ × Numbers → Row × Kind → Block × Kind × Shared = λ a b c d.
+          ( record { center = center; long = long; left = left; right = a.0; q = d.0.q; level = b.0 }
+          , d.1
+          , record x { types = a.1; post = b.2; end = c.1; one = stretched d.0.size long; two = x.one } ) in
+    let D : (List ℕ × Kind × Numbers) → ℕ × Numbers → Tree (Row × Kind) = λ b c.
+          row shape x.one x.two long b.0 (ending b.1.end c.0 long * 8) (record b.1 { end = ending b.1.end c.0 long }) in
+    let r = E a b.0 c.0 d.0 in
+    ( r
+    , comes-bind (counted i 4 x.types) (λ a. bind (curve long k x.post) (λ b. bind (number (cond long 1 0) x.end) (λ c. bind (D b c) (λ d. done (E a b c d))))) a r ca
+        (comes-bind (curve long k x.post) (λ b. bind (number (cond long 1 0) x.end) (λ c. bind (D b c) (λ d. done (E a b c d)))) b.0 r b.1
+          (comes-bind (number (cond long 1 0) x.end) (λ c. bind (D b.0 c) (λ d. done (E a b.0 c d))) c.0 r c.1 (comes-bind (D b.0 c.0) (λ d. done (E a b.0 c.0 d)) d.0 r d.1 (comes-done r))))
+    , refl )
+
+step-comes : (short long : Shape) (t : Track) (l : Lapped) (right : Bool) →
+    (r : Track × Lapped) × Comes (step short long t l) r × (r.0.center ≡ t.center + (size_of t.long + size_of right) / 2) × (r.0.long ≡ right) × (r.0.to ≡ t.center)
+unfolding step
+step-comes short long t l right = go t.long
+  where
+    go : (b : Bool) →
+        (r : Track × Lapped)
+          × Comes
+            (cond b (bind (block long t.center true t.left l.long l.shared) (λ r. done (moved t r.0, record l { long = r.1; shared = r.2 })))
+              (bind (block short t.center false t.left l.short l.shared) (λ r. done (moved t r.0, record l { short = r.1; shared = r.2 })))) r
+          × (r.0.center ≡ t.center + (size_of t.long + size_of right) / 2)
+          × (r.0.long ≡ right)
+          × (r.0.to ≡ t.center)
+    go true =
+        let b = block-comes long t.center true t.left l.long l.shared right in
+        let r : Track × Lapped = (moved t b.0.0, record l { long = b.0.1; shared = b.0.2 }) in
+        (r, comes-bind (block long t.center true t.left l.long l.shared) _ b.0 r b.1 (comes-done r), ap (λ b. t.center + (size_of t.long + size_of b) / 2) b.2, b.2, refl)
+    go false =
+        let b = block-comes short t.center false t.left l.short l.shared right in
+        let r : Track × Lapped = (moved t b.0.0, record l { short = b.0.1; shared = b.0.2 }) in
+        (r, comes-bind (block short t.center false t.left l.short l.shared) _ b.0 r b.1 (comes-done r), ap (λ b. t.center + (size_of t.long + size_of b) / 2) b.2, b.2, refl)
+
+-- Where the next block has its center, if this one has it at c.
+abbrev pub onto : ℕ → Bool → Bool → ℕ
+onto c long next = c + (size_of long + size_of next) / 2
+
+-- That the centers of a run's blocks lie in n samples. The first one is at c, and `lengths` says which ones after it are long, up to one beyond the run.
+abbrev pub Fits : ℕ → ℕ → Bool → List Bool → Type 0
+Fits n c long [] = ⊤
+Fits n c long (next ∷ lengths) = (c ≤ n) × Fits n (onto c long next) next lengths
+
+-- The center of the last block of a run, or `before` if it has none.
+abbrev pub last : (before c : ℕ) → Bool → List Bool → ℕ
+last before c long [] = before
+last before c long (next ∷ lengths) = last c (onto c long next) next lengths
+
+follow-comes : (lengths : List Bool) (short long : Shape) (n : ℕ) (t : Track) (l : Lapped) → Fits n t.center t.long lengths →
+    (r : Track × Lapped) × Comes (follow (length lengths) short long n t l) (Some r) × (r.0.to ≡ last t.to t.center t.long lengths)
+unfolding follow
+follow-comes [] short long n t l h = ((t, l), comes-done (Some (t, l)), refl)
+follow-comes (next ∷ lengths) short long n t l h =
+    let s = step-comes short long t l next in
+    let t1 = s.0.0 in
+    let fits : Fits n t1.center t1.long lengths =
+          subst (λ c. Fits n c t1.long lengths) (sym s.2) (subst (λ b. Fits n (onto t.center t.long next) b lengths) (sym s.3) h.1) in
+    let i = follow-comes lengths short long n t1 s.0.1 fits in
+    let F : Tree (Option (Track × Lapped)) = bind (step short long t l) (λ r. follow (length lengths) short long n r.0 r.1) in
+    let on : Comes F (Some i.0) = comes-bind (step short long t l) (λ r. follow (length lengths) short long n r.0 r.1) s.0 (Some i.0) s.1 i.1 in
+    ( i.0
+    , subst (λ b. Comes (cond b (done None) F) (Some i.0)) (sym ((ltb-eq-false_iff n t.center).1 h.0)) on
+    , i.2 ∙ ap (λ c. last c t1.center t1.long lengths) s.4 ∙ ap (λ c. last t.center c t1.long lengths) s.2 ∙ ap (λ b. last t.center (onto t.center t.long next) b lengths) s.3 )
+
+-- ---- samples
+
+counted-comes : (b : Bool) (i rate : ℕ) (t : List ℕ) → (t' : List ℕ) × Comes (counted i rate t) (b, t')
+counted-comes b i rate t = (set t i (adapt (get_or t i 0) b rate), ([ b ], (p-below (get_or t i 0), refl)))
+
+number-comes : (ctx u : ℕ) (c : Numbers) → u < 65536 → (c' : Numbers) × Comes (number ctx c) (u, c')
+number-comes ctx u c few = let r = reach-number ctx u c omega in (r.0, (r.1.0, r.1.1))
+
+sample-small : (y : Float) → sample y < 65536
+unfolding sample
+sample-small y = grind
+
+-- One of the answers says that the sample lies above.
+upward : (by : Float) → (same : Bool) × (upwards by same ≡ true)
+upward by = go (lt (float 0) by)
+  where
+    go : (c : Bool) → (same : Bool) × (cond c same (not same) ≡ true)
+    go true = (true, refl)
+    go false = (false, refl)
+
+round : (s v : ℕ) → s < 65536 → v < 65536 → (s ≡ v → ⊥) → let u = (v + 65535 - s) % 65536 in (u < 65535) × ((s + (u + 1)) % 65536 ≡ v)
+round s v h i apart = (grind, grind)
+
+rest-comes : (y : Float) (recent : ℕ) (x : Shared) (v : ℕ) → v < 65536 → (d : ℕ) × (x' : Shared) × Comes (rest y recent x) ((v, d), x')
+unfolding rest missed
+rest-comes y recent x v few = go (eqb (sample y) v) refl
+  where
+    go : (b : Bool) → eqb (sample y) v ≡ b → (d : ℕ) × (x' : Shared) × Comes (rest y recent x) ((v, d), x')
+    go true e =
+        let i = trouble recent * 8 + doubt (off y) in
+        let z = counted-comes false i 6 x.zero in
+        let x1 : Shared = record x { zero = z.0 } in
+        (0, x1, comes-bind (counted i 6 x.zero) (λ a. cond a.0 (missed y recent (record x { zero = a.1 })) (done ((sample y, 0), record x { zero = a.1 }))) (false, z.0) ((v, 0), x1) z.1 (subst (λ s. Comes {A = (ℕ × ℕ) × Shared} (done ((s, 0), x1)) ((v, 0), x1)) (sym ((eqb-eq-true_iff (sample y) v).0 e)) (comes-done ((v, 0), x1))))
+    go false e =
+        let i = trouble recent * 8 + doubt (off y) in
+        let z = counted-comes true i 6 x.zero in
+        let x1 : Shared = record x { zero = z.0 } in
+        let u = (v + 65535 - sample y) % 65536 in
+        let r = round (sample y) v (sample-small y) few ((eqb-eq-false_iff (sample y) v).0 e) in
+        let s = upward (off y) in
+        let j = cond (ltb (trouble recent) 3) (trouble recent) 3 in
+        let a = counted-comes s.0 j 5 x.sign in
+        let c = size (recent / 8) % 32 + 1 in
+        let b = number-comes c u x.err (omega r.0) in
+        let x2 : Shared = record x1 { sign = a.0; err = b.0 } in
+        let d : far u ≡ u + 1 = ap (λ b. cond b (u + 1) 65536) ((ltb-eq-true_iff u 65535).1 r.0) in
+        let same : away (upwards (off y) s.0) (sample y) (far u) ≡ v = ap (λ b. away b (sample y) (far u)) s.1 ∙ ap (λ d. (sample y + d) % 65536) d ∙ r.1 in
+        let E : (Bool × List ℕ) → ℕ × Numbers → (ℕ × ℕ) × Shared = λ a b.
+              ((away (upwards (off y) a.0) (sample y) (far b.0), far b.0), record x1 { sign = a.1; err = b.1 }) in
+        let to : (ℕ × ℕ) × Shared = ((v, far u), x2) in
+        let end : Comes {A = (ℕ × ℕ) × Shared} (done ((away (upwards (off y) s.0) (sample y) (far u), far u), x2)) to =
+              subst (λ w. Comes {A = (ℕ × ℕ) × Shared} (done ((w, far u), x2)) to) (sym same) (comes-done to) in
+        ( far u
+        , x2
+        , comes-bind (counted i 6 x.zero) (λ a. cond a.0 (missed y recent (record x { zero = a.1 })) (done ((sample y, 0), record x { zero = a.1 }))) (true, z.0) to z.1
+            (comes-bind (counted j 5 x1.sign) (λ a. bind (number c x1.err) (λ b. done (E a b))) (s.0, a.0) to a.1 (comes-bind (number c x1.err) (λ b. done (E (s.0, a.0) b)) (u, b.0) to b.1 end)) )
+
+-- m samples from sample i on.
+abbrev pub taken : (ℕ → ℕ) → (i m : ℕ) → List ℕ
+taken want i zero = []
+taken want i (suc m) = want i ∷ taken want (suc i) m
+
+rests-comes : (want : ℕ → ℕ) → ((i : ℕ) → want i < 65536) → (m i recent : ℕ) (out : List ℕ) (sum : List Float) (x : Shared) →
+    (x' : Shared) × Comes (rests m i recent out sum x) (out ++ taken want i m, x')
+unfolding rests
+rests-comes want few zero i recent out sum x = (x, subst (λ l. Comes {A = List ℕ × Shared} (done (out, x)) (l, x)) (sym (append-nil out)) (comes-done (out, x)))
+rests-comes want few (suc m) i recent out sum x =
+    let r = rest-comes (wide.at sum i) recent x (want i) (few i) in
+    let n = rests-comes want few m (suc i) (eased recent r.0) (out ++ [ want i ]) sum r.1 in
+    let l = out ++ (want i ∷ taken want (suc i) m) in
+    let on : Comes (rests m (suc i) (eased recent r.0) (out ++ [ want i ]) sum r.1) (l, n.0) =
+          subst (λ l. Comes (rests m (suc i) (eased recent r.0) (out ++ [ want i ]) sum r.1) (l, n.0)) (append_assoc out [ want i ] (taken want (suc i) m)) n.1 in
+    (n.0, comes-bind (rest (wide.at sum i) recent x) (λ r. rests m (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1) ((want i, r.0), r.1) (l, n.0) r.2 on)
+
+-- ---- all of it
+
+-- What the packer has to have found before it can write: for each run of blocks, answers that lead through its blocks to a last center at the place that
+-- `ends` says. It may choose the blocks of the later runs by what the decoder has learned up to there.
+abbrev pub Found : Shape → Shape → (n : ℕ) → List Stretch → (ends : List ℕ) → (at : ℕ) → Lapped → Type 0
+Found short long n [] [] at l = ⊤
+Found short long n [] (e ∷ ends) at l = ⊥
+Found short long n (r ∷ rs) [] at l = ⊥
+Found short long n (r ∷ rs) (e ∷ ends) at l =
+    (r.skip ≤ n - at) × (a : Track × Lapped) × Comes (follow r.count short long n (begun at r) l) (Some a) × (a.0.to ≡ e)
+      × ((x : Shared) → Found short long n rs ends e (record (summed wide.waves a.0 a.1) { shared = x }))
+
+-- The samples that lie between the first and the last center of each run.
+abbrev pub parts : (ℕ → ℕ) → List Stretch → (ends : List ℕ) → (at : ℕ) → List (List ℕ)
+parts want [] ends at = []
+parts want (r ∷ rs) [] at = []
+parts want (r ∷ rs) (e ∷ ends) at = taken want (at + r.skip) (e - (at + r.skip)) ∷ parts want rs ends e
+
+stretches-come : (want : ℕ → ℕ) → ((i : ℕ) → want i < 65536) → (short long : Shape) (n : ℕ) (rs : List Stretch) (ends : List ℕ) (at : ℕ) (all : List (List ℕ)) (l : Lapped) →
+    Found short long n rs ends at l → Comes (stretches rs short long n at all l) (Some (all ++ parts want rs ends at))
+unfolding stretches onward
+stretches-come want few short long n [] [] at all l h = subst (λ a. Comes (done (Some all)) (Some a)) (sym (append-nil all)) (comes-done (Some all))
+stretches-come want few short long n [] (e ∷ ends) at all l h = absurd h
+stretches-come want few short long n (r ∷ rs) [] at all l h = absurd h
+stretches-come want few short long n (r ∷ rs) (e ∷ ends) at all l h =
+    let a = h.1 in
+    let from = at + r.skip in
+    let m = summed wide.waves a.0 a.1 in
+    let b = rests-comes want few (a.0.to - from) from 0 [] m.sum m.shared in
+    let row = taken want from (a.0.to - from) in
+    let l1 : Lapped = record m { shared = b.0 } in
+    let whole : Option (List (List ℕ)) = Some (all ++ parts want (r ∷ rs) (e ∷ ends) at) in
+    let go = λ (at : ℕ) (all : List (List ℕ)) (l : Lapped). stretches rs short long n at all l in
+    let i = stretches-come want few short long n rs ends e (all ++ [ row ]) l1 (h.4 b.0) in
+    let v : Some ((all ++ [ row ]) ++ parts want rs ends e) ≡ whole =
+          ap Some (append_assoc all [ row ] (parts want rs ends e) ∙ ap (λ to. all ++ (taken want from (to - from) ∷ parts want rs ends e)) h.3) in
+    let next : Comes (go a.0.to (all ++ [ row ]) l1) whole = subst (λ to. Comes (go to (all ++ [ row ]) l1) whole) (sym h.3) (subst (λ v. Comes (go e (all ++ [ row ]) l1) v) v i) in
+    let on : Comes (onward go from all (Some a)) whole =
+          comes-bind (rests (a.0.to - from) from 0 [] m.sum m.shared) (λ b. go a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 })) (row, b.0) whole b.1 next in
+    let F : Tree (Option (List (List ℕ))) = bind (follow r.count short long n (begun at r) l) (onward go from all) in
+    let all' : Comes F whole = comes-bind (follow r.count short long n (begun at r) l) (onward go from all) (Some a) whole h.2 on in
+    subst (λ b. Comes (cond b (done None) F) whole) (sym ((ltb-eq-false_iff (n - at) r.skip).1 h.0)) all'
+
+-- Whatever blocks the packer found, and whatever 16-bit samples there are: there is a stream from which exactly these samples come back.
+pub comes-back : (want : ℕ → ℕ) → ((i : ℕ) → want i < 65536) → (short long : Shape) (n : ℕ) (rs : List Stretch) (ends : List ℕ) → Found short long n rs ends 0 (silent n) →
+    (d : List ℕ) × (sound short long n rs d ≡ Some (parts want rs ends 0))
+comes-back want few short long n rs ends found =
+    let t = stretches rs short long n 0 [] (silent n) in
+    let r = stretches-come want few short long n rs ends 0 [] (silent n) found in
+    (written t r.0, ap flat (there-and-back t r.0 (Some (parts want rs ends 0)) r.1))
+
+-- ---- the packer may choose the blocks' lengths
+
+-- A run by the lengths of its blocks: `lengths` says for each one whether the next one is long.
+pub record Chosen : Type 0 where
+  pub skip : ℕ
+  pub long : Bool
+  pub left : Bool
+  pub lengths : List Bool
+
+abbrev pub stretch_of : Chosen → Stretch
+stretch_of c = record { skip = c.skip; count = length c.lengths; long = c.long; left = c.left }
+
+abbrev pub stretches_of : List Chosen → List Stretch
+stretches_of [] = []
+stretches_of (c ∷ cs) = stretch_of c ∷ stretches_of cs
+
+abbrev pub end_of : ℕ → Chosen → ℕ
+end_of at c = last (at + c.skip) (at + c.skip) c.long c.lengths
+
+abbrev pub ends_of : ℕ → List Chosen → List ℕ
+ends_of at [] = []
+ends_of at (c ∷ cs) = end_of at c ∷ ends_of (end_of at c) cs
+
+-- That all centers lie in n samples.
+abbrev pub AllFit : ℕ → ℕ → List Chosen → Type 0
+AllFit n at [] = ⊤
+AllFit n at (c ∷ cs) = (c.skip ≤ n - at) × Fits n (at + c.skip) c.long c.lengths × AllFit n (end_of at c) cs
+
+found-any : (short long : Shape) (n : ℕ) (cs : List Chosen) (at : ℕ) (l : Lapped) → AllFit n at cs → Found short long n (stretches_of cs) (ends_of at cs) at l
+found-any short long n [] at l h = tt
+found-any short long n (c ∷ cs) at l h =
+    let a = follow-comes c.lengths short long n (begun at (stretch_of c)) l h.1 in
+    (h.0, a.0, a.1, a.2, λ x. found-any short long n cs (end_of at c) (record (summed wide.waves a.0.0 a.0.1) { shared = x }) h.2)
+
+-- Runs of blocks of any lengths, whose centers lie in the n samples, can be written for any samples.
+pub any-lengths : (want : ℕ → ℕ) → ((i : ℕ) → want i < 65536) → (short long : Shape) (n : ℕ) (cs : List Chosen) → AllFit n 0 cs →
+    (d : List ℕ) × (sound short long n (stretches_of cs) d ≡ Some (parts want (stretches_of cs) (ends_of 0 cs) 0))
+any-lengths want few short long n cs h = comes-back want few short long n (stretches_of cs) (ends_of 0 cs) (found-any short long n cs 0 (silent n) h)

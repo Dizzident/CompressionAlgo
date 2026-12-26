@@ -1,0 +1,67 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What several paths read before they begin: a number between limits. And words of 4 bytes, in either order.
+
+use reading::next;
+
+ghost { from native.List use drop, set };
+
+/// A number between lo and hi, and where the next one begins.
+pub fn within(r: &[u8], at: usize, lo: u64, hi: u64) -> Option<(u64, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.within lo hi (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures between { specs.Between lo hi result }
+{
+    let (v, i) = next(r, at);
+    if v < lo || v > hi {
+        return None;
+    }
+    Some((v, i))
+}
+
+/// The byte so many after the one at i, or 0 where there is none.
+#[inline(always)]
+pub fn ahead(d: &[u8], i: usize, k: usize) -> u8
+    ensures { result ≡ specs.get d.now (i + k) }
+{
+    if i < d.len() && k < d.len() - i { d[i + k] } else { 0 }
+}
+
+/// Writes it, if it is there.
+#[inline(always)]
+pub fn put_ahead(d: &mut Vec<u8>, i: usize, k: usize, v: u8)
+    ensures { d.new ≡ set d.old (i + k) v }
+{
+    if i < d.len() && k < d.len() - i {
+        d[i + k] = v;
+    }
+}
+
+/// The word of 4 bytes at i, where bytes that aren't there count as 0.
+#[inline(always)]
+pub fn word(d: &[u8], i: usize, big: bool) -> u32
+    ensures { result ≡ specs.word d.now i big }
+{
+    let a = ahead(d, i, 0) as u32;
+    let b = ahead(d, i, 1) as u32;
+    let c = ahead(d, i, 2) as u32;
+    let e = ahead(d, i, 3) as u32;
+    if big { a * 16777216 + b * 65536 + c * 256 + e } else { a + b * 256 + c * 65536 + e * 16777216 }
+}
+
+/// Writes it.
+#[inline(always)]
+pub fn put_word(d: &mut Vec<u8>, i: usize, v: u32, big: bool)
+    ensures { d.new ≡ specs.put_word d.old i v big }
+{
+    let a = (v % 256) as u8;
+    let b = (v / 256 % 256) as u8;
+    let c = (v / 65536 % 256) as u8;
+    let e = (v / 16777216) as u8;
+    put_ahead(d, i, 0, if big { e } else { a });
+    put_ahead(d, i, 1, if big { c } else { b });
+    put_ahead(d, i, 2, if big { b } else { c });
+    put_ahead(d, i, 3, if big { a } else { e });
+}

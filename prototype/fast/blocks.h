@@ -30,7 +30,7 @@ static void fb_name(char *to, const char *base, int k) {
     for (int d = digits; d > 0; d--, k /= 10) to[n + d] = (char)('0' + k % 10);
 }
 enum { FB_NAME = 16 };                                   // what it adds
-// The highest part of that name that there is, or 0.
+// The highest part of that name that there is, or 0; -1 if the folder can't be listed. An unrelated file may have such a name: log.2024 beside log.001.
 static int fb_last(const char *base) {
     const char *const slash = strrchr(base, '/'), *const own = slash ? slash + 1 : base;
     char *const dir = slash ? strndup(base, (size_t)(slash - base) + 1) : strdup("."), *const is = got(malloc(strlen(own) + FB_NAME));
@@ -43,7 +43,7 @@ static int fb_last(const char *base) {
         fb_name(is, own, k);
         if (!strcmp(is, e->d_name)) last = k;
     }
-    if (d) closedir(d);
+    if (d) closedir(d); else last = -1;
     free(dir); free(is);
     return last;
 }
@@ -81,19 +81,30 @@ static int fb_open(FbIn *in, const char *name, int joined) {         // joined: 
         in->base = got(strndup(name, first ? len - 4 : len));
         char *const part = got(malloc(len + FB_NAME));
         const int last = fb_last(in->base);
-        if (last > 0) {
-            in->from = got(malloc((size_t)(last + 1) * sizeof *in->from));
-            for (int k = 0; k < last; k++) {
-                fb_name(part, in->base, k + 1);
-                if (stat(part, &st)) { fprintf(stderr, "%s is missing\n", part); return 0; }
-                in->from[k] = in->n;
-                in->n += st.st_size;
-            }
-            in->from[last] = in->n;
-            in->parts = last;
-            free(part);
-            return 1;
+        int64_t longest = 0, some = 0;
+        in->from = got(malloc(sizeof *in->from));
+        for (int k = 0; fb_name(part, in->base, k + 1), !stat(part, &st); k++) {
+            some = st.st_size;
+            if (!k) longest = some;
+            in->from[k] = in->n;
+            in->from = got(realloc(in->from, (size_t)(k + 2) * sizeof *in->from));
+            in->from[k + 1] = in->n += some;
+            in->parts = k + 1;
         }
+        // All parts but the last are as long as the first. So after a shorter one there are no more, and what has a higher number is something else.
+        if (last > in->parts && !(in->parts > 1 && some < longest)) {
+            fprintf(stderr, "%s is missing", part);
+            fb_name(part, in->base, last);
+            fprintf(stderr, ", unless %s is something else. Then it has to be moved away\n", part);
+            return 0;
+        }
+        if (in->parts) { free(part); return 1; }
+        free(part);
+    }
+    if (joined && !first) {
+        char *const part = got(malloc(len + FB_NAME));
+        fb_name(part, name, 1);
+        if (!access(part, F_OK)) fprintf(stderr, "there are parts of a %s too. This is the file itself, and %s stands for the parts\n", name, part);
         free(part);
     }
     in->fd = open(name, O_RDONLY);
@@ -168,12 +179,23 @@ static int fb_add(FbOut *o, const uint8_t *p, int64_t n) {           // behind w
     }
     return 1;
 }
+static int fb_rename(const char *from, const char *to) { // but never over a file that is there
+#ifdef RENAME_NOREPLACE
+    if (!renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE)) return 1;
+    if (errno != EINVAL && errno != ENOSYS) return 0;    // else not every file system has that
+#endif
+    struct stat st;
+    if (!lstat(to, &st)) { errno = EEXIST; return 0; }
+    return !rename(from, to);
+}
 static int fb_finish(FbOut *o, int ok) {
     if (o->fd >= 0 && close(o->fd)) ok = 0;
     if (ok && o->plain && !o->part) ok = !rename(fb_part, o->to);
     if (ok && o->part) {
         char *const name = got(malloc(strlen(o->to) + FB_NAME));
-        for (int k = 1; ok && k <= fb_parts; k++) { fb_name(fb_one, fb_part, k); fb_name(name, o->to, k); ok = !rename(fb_one, name); }
+        int k = 1;
+        for (; ok && k <= fb_parts; k++) { fb_name(fb_one, fb_part, k); fb_name(name, o->to, k); ok = fb_rename(fb_one, name); }
+        if (!ok) { const int e = errno; for (k -= 2; k > 0; k--) { fb_name(name, o->to, k); unlink(name); } errno = e; }      // those that have their name already are of no use alone
         free(name);
     }
     if (ok) fb_part = NULL;
@@ -234,7 +256,7 @@ static void fb_put(FbQueue *q, int64_t k, Buf b) {
     pthread_mutex_lock(&q->lock);
     q->held[k % q->room] = b;
     for (Buf *h; (h = &q->held[q->next % q->room])->p && !q->bad; q->next++) {
-        if (!fb_add(q->to, h->p, h->n)) { q->bad = 1; q->why = errno; }
+        if (!fb_add(q->to, h->p, h->n)) { q->bad = 1; q->why = errno; room_off(); }      // or a block may wait for the turn of one that has given up
         free(h->p); h->p = NULL;
         room_more(-h->n);
     }
@@ -297,7 +319,17 @@ static int pack_file(const char *from, const char *to, const char *parts) {     
     FbIn f;
     const int64_t part = parts ? fb_size(parts) : 0;
     if (parts && part < FILE_PART) { fprintf(stderr, "%s: parts are at least %d bytes long, given as 700M or 4G\n", parts, FILE_PART); return 1; }
-    if (part && fb_last(to)) { fprintf(stderr, "there are parts of an older %s, which have to go first\n", to); return 1; }
+    const int last = part ? fb_last(to) : 0;
+    if (last < 0) { fprintf(stderr, "the folder of %s can't be listed, so nobody knows whether there are older parts in it\n", to); return 1; }
+    if (last) {
+        char *const is = got(malloc(strlen(to) + FB_NAME));
+        fb_name(is, to, last);
+        fprintf(stderr, "there is %s: a part of an older %s, or something else with such a name. It has to be moved away, or the packed file needs another name\n", is, to);
+        free(is);
+        return 1;
+    }
+    struct stat older;
+    if (part && !stat(to, &older)) { fprintf(stderr, "there is an older %s, which has to go first: restoring would take it, and not the parts\n", to); return 1; }
     if (!fb_open(&f, from, 0)) return 1;
     const int64_t n = f.n, size = SWITCH("FILE_BLOCK") ? atoll(SWITCH("FILE_BLOCK")) : FILE_BLOCK, blocks = n < size + size / 2 ? 1 : (n + size / 2) / size;
     FbOut o;

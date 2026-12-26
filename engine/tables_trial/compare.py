@@ -21,7 +21,6 @@ FAST = ROOT / "prototype" / "fast"
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/tables_trial/tables_trial")
 CHANGES = [
     ("    rest_encode(edge, g.o + (n - tail), out);\n", "    put_u64(out, 0); put(out, edge, (size_t)(g.o + (n - tail)));\n"),
-    ("ne = get_in(r, 0, room < words ? room : words);", "ne = get_in(r, 0, room);"),      # the port still takes more
     ("    decompress_body(r, edge, g.o + (n - tail), IN_EDGE);\n", "    must(!get_u64(r)); memcpy(edge, get_bytes(r, g.o + (n - tail)), (size_t)(g.o + (n - tail)));\n"),
     ("    if (!g.w) { lapped_decode(r, out, n); return; }\n", "    must(g.w);\n"),
     ("    if (g.w == 2 && g.c == 1 && !g.dec && !g_trial && lapped_encode(in, n, g, out)) return;\n", ""),

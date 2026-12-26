@@ -1,0 +1,437 @@
+-- Sound as overlapping blocks: `lapped_decode` of prototype/fast/fast.c and the coder of prototype/fast/lapped.h, as the tree of its decisions.
+
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Reads, Tree, ask, bind, bit, counted, done, ended, number, place, reads-bit, reads-bind, reads-done, reads-then, start, walk
+from Rattle.choices.types use Source
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed, float_as_unsigned
+from Rattle.lapped.types use
+    Bend, Fork, Heard, Kind, Lapped, Leaf, Next, Row, Run, Shape, Shared, Spot, Stretch, Track, curves-COARSE, curves-FINE, curves-LONG_POSTS, curves-SHORT_POSTS, curves-SQUASH
+from Rattle.numbers.specs use size, starts
+from Rattle.numbers.types use Numbers
+from Rattle.pixels.specs use as_signed, bits_of, float, whole, ◌⊕◌, ◌⊖◌, ◌⊗◌, ◌⊘◌
+from Rattle.waves.specs use Near, run, run-next, run-none
+use Rattle.waves.specs as wide
+from Rattle.waves.types use Block, Waves
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Arithmetic use add, mul, mul_add, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use rounded as narrowed
+from RattleIeee.Float use Float, binary32, binary64, with_sign
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub num : Bool → ℕ
+num b = cond b 1 0
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get l i = get_or l i 0
+
+abbrev pub at : List Float → ℕ → Float
+at l i = get_or l i (float 0)
+
+abbrev pub below : Float → ℕ
+below x = float_as_unsigned 32 x
+
+-- ---- how many bits a number has: a tree of questions
+
+abbrev pub leaf : Next → Shape × Next
+leaf now = (Leaf (cond (ltb now.leaf 16) now.leaf 15), record { leaf = cond (ltb now.leaf 16) (now.leaf + 1) 16; node = now.node })
+
+-- The tree whose leaves have these depths, from depth d on, and at most n deeper.
+unfoldable pub grown : (n d : ℕ) → List ℕ → Next → Shape × Next
+grown zero d depths now = leaf now
+grown (suc n) d depths now =
+    cond (leb 15 now.leaf || leb (get depths now.leaf) d || leb 31 now.node) (leaf now)
+      ( let a = grown n (suc d) depths (record { leaf = now.leaf; node = now.node + 1 }) in
+        let b = grown n (suc d) depths a.1 in (Fork now.node a.0 b.0, b.1) )
+
+abbrev pub halves_of : List ℕ → List ℕ
+halves_of [] = []
+halves_of (v ∷ l) = (v % 16) ∷ (v / 16) ∷ halves_of l
+
+abbrev pub asks : Shape → Option Shape
+asks (Leaf z) = None
+asks (Fork node fewer more) = Some (Fork node fewer more)
+
+abbrev pub tree : List ℕ → Option Shape
+tree d = asks (grown 15 0 (halves_of d) (record { leaf = 0; node = 1 })).0
+
+-- ---- a decision, by five counters and their weights
+
+unfoldable pub pull : ℕ → Float
+pull c =
+    let p = whole (pos (c / 1024)) ⊕ float 1153138688 in
+    let q = float 1249908592 ⊖ p in whole (as_signed ((bits_of p + 4294967296 - bits_of q) % 4294967296)) ⊗ float 872415232
+
+unfoldable pub odds : Float → ℕ
+odds y =
+    let d = float_as_signed 32 (y ⊗ float 1127313944) in
+    let i = cond (ltb_ℤ d (pos 0 -ℤ pos 2047)) 1 (cond (ltb_ℤ (pos 2047) d) 4095 (positive_part (d +ℤ pos 2048))) in
+    let p = get curves-SQUASH i in cond (ltb p 4096) p 4095
+
+unfoldable pub after : ℕ → Bool → ℕ
+after c bit =
+    let q = c / 1024 in
+    let k = c % 1024 in
+    let by = whole (pos k) ⊕ float 1069547520 in
+    let far = 4194303 - q in
+    let step = below (whole (pos far) ⊘ by) in
+    cond bit (q + cond (ltb step far) step far) (q - below (whole (pos q) ⊘ by)) * 1024 + cond (ltb k 250) (k + 1) 250
+
+-- That a decision's counters are where they can be.
+abbrev pub Low : Spot → Type 0
+Low s = (s.a < 2 ^ 20) × (s.b < 2 ^ 20) × (s.d < 2 ^ 20) × (s.e < 2 ^ 20) × (s.f < 2 ^ 20) × (s.w < 2 ^ 20)
+
+unfoldable pub hear : Kind → Spot → ℕ → Heard
+hear k s node =
+    let w = (s.w + node) * 6 in
+    record {
+      ca = get k.a (s.a + node); cb = get k.b (s.b + node); cd = get k.d (s.d + node); ce = get k.e (s.e + node); cf = get k.f (s.f + node);
+      xa = pull (get k.a (s.a + node)); xb = pull (get k.b (s.b + node)); xd = pull (get k.d (s.d + node)); xe = pull (get k.e (s.e + node));
+      xf = pull (get k.f (s.f + node)); wa = at k.w w; wb = at k.w (w + 1); wd = at k.w (w + 2); we = at k.w (w + 3); wf = at k.w (w + 4); wg = at k.w (w + 5)
+    }
+
+unfoldable pub chance : Heard → ℕ
+chance h = odds ((h.xa ⊗ h.wa ⊕ h.xf ⊗ h.wf ⊕ h.xd ⊗ h.wd) ⊕ (h.xb ⊗ h.wb ⊕ float 1069066811 ⊗ h.wg ⊕ h.xe ⊗ h.we))
+
+-- The weights from w on, after an error e.
+abbrev pub weighed : List Float → ℕ → Heard → Float → List Float
+weighed l w h e =
+    let l1 = set l w (mul_add binary32 h.xa e h.wa) in
+    let l2 = set l1 (w + 1) (mul_add binary32 h.xb e h.wb) in
+    let l3 = set l2 (w + 2) (mul_add binary32 h.xd e h.wd) in
+    let l4 = set l3 (w + 3) (mul_add binary32 h.xe e h.we) in
+    let l5 = set l4 (w + 4) (mul_add binary32 h.xf e h.wf) in set l5 (w + 5) (mul_add binary32 (float 1069066811) e h.wg)
+
+unfoldable pub learn : Kind → Spot → ℕ → Heard → ℕ → Bool → Kind
+learn k s node h p bit =
+    record k {
+      a = set k.a (s.a + node) (after h.ca bit); b = set k.b (s.b + node) (after h.cb bit); d = set k.d (s.d + node) (after h.cd bit);
+      e = set k.e (s.e + node) (after h.ce bit); f = set k.f (s.f + node) (after h.cf bit);
+      w = weighed k.w ((s.w + node) * 6) h (whole (cond bit (pos 4096 -ℤ pos p) (pos 0 -ℤ pos p)) ⊗ float 900821528)
+    }
+
+unfoldable pub vote : Spot → ℕ → Kind → Tree (Bool × Kind)
+vote s node k = let h = hear k s node in ask (chance h) (λ b. done (b, learn k s node h (chance h) b))
+
+-- ---- the curve
+
+-- The levels of a straight line in whole numbers, n of them. y is where it is, and err what was rounded away so far.
+unfoldable pub stair : (n : ℕ) → Bool → (base rest wide y err : ℕ) → List ℕ
+stair zero up base rest wide y err = []
+stair (suc n) up base rest wide y err =
+    let e = err + rest in
+    let by = cond (leb wide e) (base + 1) base in (y % 256) ∷ stair n up base rest wide (cond up ((y + by) % 1024) (y - by)) (cond (leb wide e) (e - wide) e)
+
+abbrev pub line : (from to wide : ℕ) → List ℕ
+line from to wide =
+    let up = leb from to in
+    let far = 2 * cond up (to - from) (from - to) in stair wide up (far / wide) (far % wide) wide (2 * from) 0
+
+unfoldable pub post : Bool → ℕ → ℕ
+post long j =
+    let p = cond long (get curves-LONG_POSTS (cond (ltb j 28) j 28)) (get curves-SHORT_POSTS (cond (ltb j 18) j 18)) in cond (ltb p 1024) p 1024
+
+unfoldable pub expected : (was before now : ℕ) → ℕ
+expected was before now =
+    let v = was + (now - before) * 3 / 4 in cond (leb before now) (cond (ltb v 127) v 127) (was - (before - now) * 3 / 4)
+
+unfoldable pub turned : ℕ → ℕ → ℕ
+turned v u = let by = u / 2 % 128 in cond (eqb (u % 2) 0) ((v + by) % 128) ((v + 127 - by) % 128)
+
+abbrev pub Tame : Bend → Type 0
+Tame t = (t.from ≤ 1024) × (t.y < 128) × (t.before < 128)
+
+abbrev pub posts : Bool → ℕ
+posts long = cond long 29 19
+
+unfoldable pub used : Bool → ℕ → Kind → Tree (Bool × Kind)
+used long j k =
+    bind (cond (eqb j 0 || eqb j (posts long - 1)) (done (true, k.used)) (counted (j * 4 + get k.on j % 4) 4 k.used))
+      (λ u. done (u.0, record k { used = u.1; on = set k.on j (num u.0) }))
+
+-- After post j, which has the change u.
+unfoldable pub bent : Bool → ℕ → Bend → Kind → ℕ → Bend
+bent long j t k u =
+    let p = post long j in
+    let was = get k.curve p % 128 in
+    let v = turned (expected was t.before t.y) u in
+    record { from = p; y = v; before = was; level = cond (ltb 0 j && ltb t.from p) (t.level ++ line t.y v (p - t.from)) t.level }
+
+unfoldable pub bend : Bool → ℕ → Bend → Kind → Numbers → Tree (Bend × Kind × Numbers)
+bend long j t k n =
+    bind (used long j k) (λ u. cond u.0 (bind (number (cond long (32 + j) j) n) (λ r. done (bent long j t u.1 r.0, u.1, r.1))) (done (t, u.1, n)))
+
+unfoldable pub bends : (n j : ℕ) → Bool → Bend → Kind → Numbers → Tree (Bend × Kind × Numbers)
+bends zero j long t k n = done (t, k, n)
+bends (suc m) j long t k n = bind (bend long j t k n) (λ r. bends m (suc j) long r.0 r.1 r.2)
+
+abbrev pub halves : List ℕ → List ℕ
+halves [] = []
+halves (l ∷ ls) = (l / 2) ∷ halves ls
+
+unfoldable pub curve : Bool → Kind → Numbers → Tree (List ℕ × Kind × Numbers)
+curve long k n =
+    bind (bends (posts long) 0 long (record { from = 0; y = 0; before = 0; level = [] }) k n)
+      (λ r. done (r.0.level, record r.1 { curve = halves r.0.level ++ [ r.0.y ] }, r.2))
+
+-- ---- the numbers of a block
+
+unfoldable pub length_of : Shape → Spot → Kind → Tree (ℕ × Kind)
+length_of (Leaf z) s k = done (cond (ltb z 16) z 15, k)
+length_of (Fork node fewer more) s k = bind (vote s (cond (ltb node 32) node 31) k) (λ r. cond r.0 (length_of more s r.1) (length_of fewer s r.1))
+
+unfoldable pub lower : Spot → (z i v : ℕ) → Kind → Tree (ℕ × Kind)
+lower s z i v k =
+    bind (cond (ltb i 4) (vote s (32 + z * 8 + v) k) (ask 2048 (λ b. done (b, k)))) (λ r. done (v % 32768 * 2 + num r.0, r.1))
+
+unfoldable pub lowers : (n : ℕ) → Spot → (z i v : ℕ) → Kind → Tree (ℕ × Kind)
+lowers zero s z i v k = done (v, k)
+lowers (suc n) s z i v k = bind (lower s z i v k) (λ r. lowers n s z (suc i) r.0 r.1)
+
+unfoldable pub value : Spot → ℕ → Kind → Tree ((ℕ × Bool) × Kind)
+value s z k = cond (eqb z 0) (done ((0, false), k)) (bind (lowers (z - 1) s z 1 1 k) (λ r. ask 2048 (λ b. done ((r.0, b), r.1))))
+
+abbrev pub fine : ℕ → ℕ
+fine v = let c = get curves-FINE (cond (ltb v 1023) v 1023) in cond (ltb c 48) c 47
+
+abbrev pub coarse : ℕ → ℕ
+coarse v = let c = get curves-COARSE (cond (ltb v 1023) v 1023) in cond (ltb c 14) c 13
+
+abbrev pub in_steps : ℕ → ℕ → ℕ
+in_steps v inv = v * inv / 1048576
+
+abbrev pub mean : ℕ → ℕ → ℕ → ℕ
+mean a b c = (a + 2 * b + c) / 4
+
+abbrev pub around : List ℕ → ℕ → ℕ
+around l k = mean (cond (ltb 0 k) (get l (k - 1)) 0) (get l k) (get l (k + 1))
+
+unfoldable pub spot : List ℕ → Run → List ℕ → List ℕ → Bool → ℕ → ℕ → Spot
+spot usual r one two long i inv =
+    let n = in_steps ((2 * r.last + r.before) / 3) inv in
+    let p = in_steps (around one i) inv in
+    let o = in_steps (around two i) inv in
+    let w = in_steps r.wide inv in
+    let all = (3 * n + 3 * w + 4 * p + 2 * o) / 12 in
+    let l = mean (get usual i) (get usual (i + 1)) (get usual (i + 2)) in
+    let part = cond long (i / 32) (i / 4 % 32) in
+    record {
+      a = fine all * 288; b = (coarse n * 14 + coarse p) * 288; d = (part * 8 + coarse w / 2) * 288; e = (coarse o * 14 + coarse w) * 288;
+      f = (coarse l * 14 + coarse all) * 288; w = fine all * 288
+    }
+
+abbrev pub drawn : ℕ → ℕ → ℕ
+drawn usual v =
+    let to = 16 * cond (ltb v 255) v 255 in cond (leb usual to) (usual + (to - usual) / 8) (usual - ((usual - to) / 8 + cond (ltb 0 ((usual - to) % 8)) 1 0))
+
+abbrev pub nearer : ℕ → ℕ → ℕ
+nearer wide to = cond (leb wide to) (wide + (to - wide) / 6) (wide - (wide - to) / 6)
+
+unfoldable pub eighth : ℕ → List ℕ → ℕ → ℕ
+eighth zero l k = 0
+eighth (suc i) l k = (eighth i l k + get l (8 * k + i) / 8) % 4294967296
+
+abbrev pub sizes : List ℕ → Bool → List ℕ
+sizes l long = run (λ k. cond long (get l k) (eighth 8 l k)) (cond long 1024 128)
+
+abbrev pub weight : ℕ → ℕ → ℕ
+weight v step = cond (ltb (v * step) 67108864) (v * step) 67108864
+
+-- After number i, which is v.
+unfoldable pub noted : ℕ → ℕ → Row → Kind → ℕ → Bool → Row × Kind
+noted l i t k v minus =
+    let now = weight v (get k.si l) in
+    let usual = cond (ltb 0 i) (set k.usual i t.held) k.usual in
+    ( record {
+        r = record { last = now; before = cond (ltb 0 i) t.r.last now; wide = nearer t.r.wide now }; held = drawn (get usual (i + 1)) v;
+        q = t.q ++ [ cond minus (pos 0 -ℤ pos v) (pos v) ]; size = t.size ++ [ now ]
+      }
+    , record k { usual = usual } )
+
+unfoldable pub cell : Shape → List ℕ → List ℕ → Bool → (l i : ℕ) → Row → Kind → Tree (Row × Kind)
+cell shape one two long l i t k =
+    let s = spot k.usual t.r one two long i (get k.inv l) in
+    bind (length_of shape s k) (λ z. bind (value s z.0 z.1) (λ v. done (noted l i t v.1 v.0.0 v.0.1)))
+
+unfoldable pub cells : (n i : ℕ) → Shape → List ℕ → List ℕ → Bool → List ℕ → Row → Kind → Tree (Row × Kind)
+cells zero i shape one two long level t k = done (t, k)
+cells (suc n) i shape one two long level t k = bind (cell shape one two long (get level i) i t k) (λ r. cells n (suc i) shape one two long level r.0 r.1)
+
+abbrev pub unwritten : List ℕ → Row
+unwritten one = record { r = record { last = get one 0; before = get one 0; wide = 0 }; held = 0; q = []; size = [] }
+
+unfoldable pub row : Shape → List ℕ → List ℕ → Bool → List ℕ → ℕ → Kind → Tree (Row × Kind)
+row shape one two long level end k =
+    bind (cells end 0 shape (sizes one long) (sizes two long) long level (unwritten (sizes one long)) k)
+      (λ r. done (r.0, record r.1 { usual = cond (ltb 0 end) (set r.1.usual end r.0.held) r.1.usual }))
+
+abbrev pub ending : ℕ → ℕ → Bool → ℕ
+ending was u long =
+    let most = cond long 128 16 in
+    let from = cond (ltb was most) was most in
+    let end = cond (eqb (u % 2) 0) (from + u / 2) (from - (u / 2 + 1)) in cond (ltb end most) end most
+
+abbrev pub stretched : List ℕ → Bool → List ℕ
+stretched l long = run (λ i. get l (cond long i (i / 8))) 1024
+
+unfoldable pub block : Shape → ℕ → Bool → Bool → Kind → Shared → Tree (Block × Kind × Shared)
+block shape center long left k x =
+    bind (counted (cond left 2 0 + cond long 1 0) 4 x.types)
+      (λ a. bind (curve long k x.post)
+        (λ b. bind (number (cond long 1 0) x.end)
+          (λ c. let end = ending b.1.end c.0 long in
+            bind (row shape x.one x.two long b.0 (end * 8) (record b.1 { end = end }))
+              (λ d. done
+                ( record { center = center; long = long; left = left; right = a.0; q = d.0.q; level = b.0 }
+                , d.1
+                , record x { types = a.1; post = b.2; end = c.1; one = stretched d.0.size long; two = x.one } )))))
+
+-- ---- before the first block
+
+abbrev pub rounded : Float → Float
+rounded y = sub binary64 (add binary64 y (wide.float 4843621399236968448)) (wide.float 4843621399236968448)
+
+abbrev pub least_step : Float → Float
+least_step x = cond (lt x (wide.whole (pos 1))) (wide.whole (pos 1)) x
+
+unfoldable pub sixteenths : Waves → Bool → ℕ → ℕ
+sixteenths w long i =
+    let step = mul binary64 (mul binary64 (wide.at w.step i) (wide.float (cond long 4607182418800017408 4600040671590431693))) (wide.whole (pos 16)) in
+    let v = float_as_unsigned 32 (rounded (least_step step)) in cond (ltb v 1) 1 v
+
+abbrev pub even_weight : ℕ → Float
+even_weight i = cond (ltb (i % 6) 5) (float 1047904912) (float 0)
+
+unfoldable pub kind : Waves → Bool → Kind
+kind w long =
+    record {
+      a = replicate 13824 2147483648; b = replicate 56448 2147483648; d = replicate 73728 2147483648; e = replicate 56448 2147483648;
+      f = replicate 56448 2147483648; w = run even_weight 82944; usual = replicate 1026 32; used = replicate 116 32768; on = replicate 29 0;
+      curve = replicate 1025 55; end = 0; si = run (sixteenths w long) 256; inv = run (λ i. 16777216 / sixteenths w long i) 256
+    }
+
+abbrev pub fresh : Numbers
+fresh = record { len = starts 4096; top = replicate 16384 30000 }
+
+unfoldable pub shared : Shared
+shared =
+    record {
+      post = fresh; end = fresh; err = fresh; types = replicate 4 32768; zero = replicate 64 32768; sign = replicate 4 32768; one = replicate 1024 0;
+      two = replicate 1024 0
+    }
+
+-- ---- what is left
+
+unfoldable pub doubt : Float → ℕ
+doubt off =
+    let mid = float 1056964608 ⊖ with_sign false off in
+    cond (lt mid (float 998445679)) 0
+      (cond (lt mid (float 1011129254)) 1
+        (cond (lt mid (float 1022739087)) 2
+          (cond (lt mid (float 1032805417)) 3 (cond (lt mid (float 1041194025)) 4 (cond (lt mid (float 1046562734)) 5 (cond (lt mid (float 1051260355)) 6 7))))))
+
+abbrev pub trouble : ℕ → ℕ
+trouble recent =
+    cond (eqb recent 0) 0
+      (cond (ltb recent 3) 1
+        (cond (ltb recent 8) 2 (cond (ltb recent 16) 3 (cond (ltb recent 40) 4 (cond (ltb recent 100) 5 (cond (ltb recent 400) 6 7))))))
+
+abbrev pub eased : ℕ → ℕ → ℕ
+eased recent d =
+    let to = 64 * d in
+    cond (ltb recent to) (recent + (to - recent + 15) / 16) (recent - ((recent - to) / 16 + cond (ltb 0 ((recent - to) % 16)) 1 0))
+
+unfoldable pub sample : Float → ℕ
+sample y =
+    let r = rounded y in
+    let most = wide.whole (pos 32767) in
+    let least = wide.whole (pos 0 -ℤ pos 32768) in
+    let v = cond (lt most r) most (cond (lt r least) least r) in (float_as_unsigned 32 (add binary64 v (wide.whole (pos 32768))) % 65536 + 32768) % 65536
+
+unfoldable pub off : Float → Float
+off y = narrowed binary32 (sub binary64 y (rounded y))
+
+-- A sample that is d away from v, upwards or downwards.
+abbrev pub away : Bool → ℕ → ℕ → ℕ
+away up v d = cond up ((v + d) % 65536) ((v + 65536 - d) % 65536)
+
+abbrev pub far : ℕ → ℕ
+far u = cond (ltb u 65535) (u + 1) 65536
+
+abbrev pub upwards : Float → Bool → Bool
+upwards by same = cond (lt (float 0) by) same (not same)
+
+unfoldable pub missed : Float → ℕ → Shared → Tree ((ℕ × ℕ) × Shared)
+missed y recent x =
+    bind (counted (cond (ltb (trouble recent) 3) (trouble recent) 3) 5 x.sign)
+      (λ a. bind (number (size (recent / 8) % 32 + 1) x.err)
+        (λ b. done ((away (upwards (off y) a.0) (sample y) (far b.0), far b.0), record x { sign = a.1; err = b.1 })))
+
+unfoldable pub rest : Float → ℕ → Shared → Tree ((ℕ × ℕ) × Shared)
+rest y recent x =
+    bind (counted (trouble recent * 8 + doubt (off y)) 6 x.zero)
+      (λ a. cond a.0 (missed y recent (record x { zero = a.1 })) (done ((sample y, 0), record x { zero = a.1 })))
+
+-- n samples from sample i on.
+unfoldable pub rests : (n i recent : ℕ) → List ℕ → List Float → Shared → Tree (List ℕ × Shared)
+rests zero i recent out sum x = done (out, x)
+rests (suc n) i recent out sum x = bind (rest (wide.at sum i) recent x) (λ r. rests n (suc i) (eased recent r.0.1) (out ++ [ r.0.0 ]) sum r.1)
+
+-- ---- all of it
+
+abbrev pub size_of : Bool → ℕ
+size_of long = cond long 1024 128
+
+-- After a block.
+abbrev pub moved : Track → Block → Track
+moved t b =
+    record { center = t.center + (size_of t.long + size_of b.right) / 2; long = b.right; left = t.long; to = t.center; blocks = t.blocks ++ [ b ] }
+
+unfoldable pub step : Shape → Shape → Track → Lapped → Tree (Track × Lapped)
+step short long t l =
+    cond t.long
+      (bind (block long t.center true t.left l.long l.shared) (λ r. done (moved t r.0, record l { long = r.1; shared = r.2 })))
+      (bind (block short t.center false t.left l.short l.shared) (λ r. done (moved t r.0, record l { short = r.1; shared = r.2 })))
+
+-- The next blocks of a run of them, unless one has its center beyond the n samples.
+unfoldable pub follow : (m : ℕ) → Shape → Shape → ℕ → Track → Lapped → Tree (Option (Track × Lapped))
+follow zero short long n t l = done (Some (t, l))
+follow (suc m) short long n t l = cond (ltb n t.center) (done None) (bind (step short long t l) (λ r. follow m short long n r.0 r.1))
+
+abbrev pub begun : ℕ → Stretch → Track
+begun at r = record { center = at + r.skip; long = r.long; left = r.left; to = at + r.skip; blocks = [] }
+
+abbrev pub summed : Waves → Track → Lapped → Lapped
+summed w t l = record l { sum = wide.adds l.sum w t.blocks }
+
+-- What comes after a run of blocks, whose first one had its center at `from`: its samples, and then `go`.
+unfoldable pub onward : (ℕ → List (List ℕ) → Lapped → Tree (Option (List (List ℕ)))) → ℕ → List (List ℕ) → Option (Track × Lapped) → Tree (Option (List (List ℕ)))
+onward go from all None = done None
+onward go from all (Some a) =
+    let m = summed wide.waves a.0 a.1 in
+    bind (rests (a.0.to - from) from 0 [] m.sum m.shared) (λ b. go a.0.to (all ++ [ b.0 ]) (record m { shared = b.1 }))
+
+unfoldable pub stretches : List Stretch → Shape → Shape → (n at : ℕ) → List (List ℕ) → Lapped → Tree (Option (List (List ℕ)))
+stretches [] short long n at all l = done (Some all)
+stretches (r ∷ rs) short long n at all l =
+    cond (ltb (n - at) r.skip) (done None)
+      (bind (follow r.count short long n (begun at r) l) (onward (λ at all l. stretches rs short long n at all l) (at + r.skip) all))
+
+abbrev pub silent : ℕ → Lapped
+silent n = record { short = kind wide.waves false; long = kind wide.waves true; shared = shared; sum = replicate n (wide.float 0) }
+
+abbrev pub flat : {A : Type 0} → Option (Option A) → Option A
+flat None = None
+flat (Some r) = r
+
+abbrev pub sound : Shape → Shape → ℕ → List Stretch → List ℕ → Option (List (List ℕ))
+sound short long n runs input = flat (ended (walk (stretches runs short long n 0 [] (silent n)) (start input)))
