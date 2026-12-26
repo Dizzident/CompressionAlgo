@@ -19,9 +19,6 @@
 #define TK_SIMD 1
 #endif
 #define TK_IN static __attribute__((always_inline)) inline
-// What is inlined goes by the pragma of the function that it lands in. So only functions between this line and the end of the file may call those with floats.
-#pragma GCC push_options
-#pragma GCC optimize ("fp-contract=off")
 
 #ifndef TK_LR
 #define TK_LR 0.0011f
@@ -1097,4 +1094,3 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
 }
 static void tk_encode(Coder *c, uint8_t *b, int64_t n, int sep) { tk_run(c, b, n, sep, 0); }
 static void tk_decode(Coder *c, uint8_t *b, int64_t n, int sep) { tk_run(c, b, n, sep, 1); }
-#pragma GCC pop_options

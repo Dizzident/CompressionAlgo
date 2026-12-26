@@ -1,0 +1,225 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers in increasing order, sent as the gaps between them: the list of the values that occur, for `PATH_RANKS` and `PATH_NUM` of
+//! `prototype/fast/fast.c`. `Res` is `res_code` of `prototype/fast/coder.h`: first comes how many bits a number has, by a tree of
+//! chances, then the two bits below its highest one, each with a chance of its own, and then the others as they are.
+
+use steps::{make, Maker};
+
+/// For each place in the tree, the least length that lies on its side of a 1. There is no place 0.
+pub const MIDDLES: [u8; 64] = [
+    64, 32, 16, 48, 8, 24, 40, 56, 4, 12, 20, 28, 36, 44, 52, 60, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62, 1, 3, 5, 7,
+    9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63,
+];
+
+/// The chance that place j begins with: there are 64 for each context, and context i expects about i bits.
+fn guess(j: usize) -> u16
+    requires { j < 4096 }
+    ensures { result ≡ specs.guess j }
+{
+    let mid = MIDDLES[j % 64] as usize;
+    let i = j / 64;
+    if mid <= i {
+        40000
+    } else if mid <= i + 1 {
+        20000
+    } else {
+        6000
+    }
+}
+
+fn guesses() -> Vec<u16>
+    ensures value { result ≡ specs.guesses 4096 }
+    ensures long { length result ≡ 4096 }
+{
+    let mut all = Vec::new();
+    for j in 0..4096 {
+        all.push(guess(j));
+    }
+    all
+}
+
+/// The chance of a 1, of 4096.
+fn chance_of(s: u16) -> u32
+    ensures value { result ≡ specs.chance_of s }
+    ensures below { result < 4096 }
+{
+    let p = (s / 16) as u32;
+    if p < 1 {
+        1
+    } else if p > 4095 {
+        4095
+    } else {
+        p
+    }
+}
+
+/// A chance after a bit: a part of the way to it, 2^rate.
+fn eased(s: u16, bit: bool, rate: u32) -> u16
+    requires { rate < 16 }
+    ensures { result ≡ specs.eased s bit rate }
+{
+    if bit { s + ((65535 - s) >> rate) } else { s - (s >> rate) }
+}
+
+/// The chance at a place of a table.
+fn look(t: &[u16], at: usize) -> u32
+    requires { at < length t.now }
+    ensures value { result ≡ specs.chance_of (specs.get t.now at) }
+    ensures below { result < 4096 }
+{
+    chance_of(t[at])
+}
+
+/// Teaches the chance at a place of a table.
+fn teach(t: &mut [u16], at: usize, bit: bool, rate: u32)
+    requires at { at < length t.old }
+    requires rate { rate < 16 }
+    ensures { t.new ≡ specs.taught t.old at bit rate }
+{
+    t[at] = eased(t[at], bit, rate);
+}
+
+/// A number whose bits come one by one, and what foretells them.
+#[derive(Drop)]
+pub struct Res {
+    pub len: Vec<u16>, // the chances for how many bits it has
+    pub top: Vec<u16>, // and for the two below the highest one
+    pub ctx: usize,
+    pub at: usize,     // the place in the tree, less 1. From 63 on it says how many bits the number has: at - 63
+    pub i: usize,      // how many are there of those below the highest one
+    pub v: u64,        // what is there of the number
+    ghost sized: { (length len ≡ 4096) × (length top ≡ 16384) },
+    ghost small: { (ctx < 64) × (at < 127) × (i ≤ 62) },
+}
+
+impl Res {
+    fn new() -> Res
+        ensures { result ≡ specs.fresh }
+    {
+        Res { len: guesses(), top: vec![30000; 16384], ctx: 0, at: 0, i: 0, v: 0 }
+    }
+
+    /// The chance that the next bit is a 1.
+    fn chance(&self) -> u32
+        ensures value { result ≡ specs.chance self.now }
+        ensures below { result < 4096 }
+    {
+        if self.at < 63 {
+            look(&self.len, self.ctx * 64 + self.at + 1)
+        } else if self.i < 2 {
+            look(&self.top, self.ctx * 256 + (self.at - 63) * 4 + self.i * 2 + (self.v % 2) as usize)
+        } else {
+            2048
+        }
+    }
+
+    fn learn(&mut self, bit: bool)
+        ensures { self.new ≡ specs.learned self.old bit }
+    {
+        let b = if bit { 1 } else { 0 };
+        if self.at < 63 {
+            teach(&mut self.len, self.ctx * 64 + self.at + 1, bit, 4);
+            self.at = self.at * 2 + 1 + b;
+            self.v = if self.at > 63 { 1 } else { 0 };
+            self.i = 0;
+        } else {
+            if self.i < 2 {
+                teach(&mut self.top, self.ctx * 256 + (self.at - 63) * 4 + self.i * 2 + (self.v % 2) as usize, bit, 5);
+            }
+            self.v = self.v % (1 << 63) * 2 + b as u64;
+            self.i = if self.i < 62 { self.i + 1 } else { 62 };
+        }
+    }
+
+    /// Whether the number is there.
+    fn whole(&self) -> bool
+        ensures { result ≡ specs.whole self.now }
+    {
+        self.at >= 63 && (self.at <= self.i + 64 || self.i >= 62)
+    }
+
+    /// Another number comes.
+    fn again(&mut self, ctx: usize)
+        requires { ctx < 64 }
+        ensures { self.new ≡ specs.again self.old ctx }
+    {
+        self.ctx = ctx;
+        self.at = 0;
+        self.i = 0;
+        self.v = 0;
+    }
+}
+
+/// The numbers so far, and what foretells the next gap.
+#[derive(Drop)]
+pub struct Gaps {
+    pub r: Res,
+    pub left: u64,     // numbers to come
+    pub last: u64,
+    pub a: usize,      // how many bits the gap before had, 7 at most
+    pub out: Vec<u64>,
+    ghost small: { (left ≤ 1099511627776) × (a < 8) },
+}
+
+impl Gaps {
+    fn new(first: u64, more: u64) -> Gaps
+        requires { more ≤ 1099511627776 }
+        ensures { result ≡ specs.start first more }
+    {
+        Gaps { r: Res::new(), left: more, last: first, a: 0, out: vec![first] }
+    }
+
+    /// A gap is there: how much more a number is than the least it could be.
+    fn end(&mut self)
+        requires { 63 ≤ self.old.r.at }
+        ensures { self.new ≡ specs.ended self.old }
+    {
+        self.last = self.last.wrapping_add(1).wrapping_add(self.r.v);
+        self.out.push(self.last);
+        self.left = self.left.saturating_sub(1);
+        let k = self.r.at - 63;
+        let now = if k > 7 { 7 } else { k };
+        self.r.again(now * 8 + self.a);
+        self.a = now;
+    }
+}
+
+impl Maker for Gaps {
+    ghost asks = { specs.asks };
+    ghost after = { specs.after };
+    ghost left = { specs.left };
+    ghost below = { λ it p is. specs.asks-below it p is };
+    ghost less = { λ it p b is. specs.after-less it p b is };
+
+    fn most(&self) -> u64 {
+        let used = if self.r.at < 63 { self.r.at } else { 63 + self.r.i };
+        (self.left * 128).saturating_sub(used as u64)
+    }
+
+    fn next(&self) -> Option<u32> {
+        if self.left == 0 { None } else { Some(self.r.chance()) }
+    }
+
+    fn learn(&mut self, bit: bool) {
+        self.r.learn(bit);
+        if self.r.whole() {
+            self.end();
+        }
+    }
+}
+
+/// The number `first`, and `more` after it, each larger than the one before, unless the stream is damaged.
+pub fn decode(first: u64, more: u64, input: &[u8]) -> Option<Vec<u64>>
+    requires { more ≤ 1099511627776 }
+    ensures { result ≡ specs.decoded first more input.now }
+{
+    match make(Gaps::new(first, more), input) {
+        Some(gaps) => {
+            let Gaps { out, .. } = gaps;
+            Some(out)
+        }
+        None => None,
+    }
+}

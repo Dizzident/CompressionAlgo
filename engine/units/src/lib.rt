@@ -1,0 +1,377 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Floats that are whole numbers of a hidden unit: `prototype/fast/unit.h`. The data is records of so many bytes, and some of their
+//! columns are floats that were sent as whole numbers. A float is that number times a unit, or divided by it, and may be off by some
+//! steps of its last place. Those that are no such number are sent as they are, behind the records.
+
+use blocks::{backwards, join, number};
+use ranks::little;
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from native.List use drop, set, take };
+
+/// A column.
+#[derive(Clone, Copy)]
+pub struct Col {
+    pub at: usize, // where it is in the record
+    pub w: usize,  // how many bytes a float has, 4 or 8
+    pub nb: usize, // and how many its whole number, 1 to 8
+    pub step: bool, // whether each is sent less the one before
+    pub off: bool, // whether a byte says how many steps it is off
+    pub div: bool, // whether the whole number is divided by the unit
+    pub low: u64,  // the least that is sent
+    pub top: u64,  // and how much more the largest is. top + 1 stands for -0.0, and top + 2 for a float that is sent as it is
+    pub u: u64,    // the bits of the unit
+}
+
+/// Where the reading is.
+#[derive(Drop)]
+pub struct State {
+    pub main: usize,    // the place in the data, among the records
+    pub raw: usize,     // and among the floats that are sent as they are
+    pub prev: Vec<u64>, // the last whole number of each column
+    pub out: Vec<u8>,
+}
+
+/// The bits of the float that is nearest to k units.
+pub fn near(c: &Col, k: u64) -> u64
+    requires { specs.IsUnit c.now.u }
+    ensures { result ≡ specs.near c.now k }
+{
+    let x = f64::rounded_from(k.cast_signed());
+    let u = f64::from_bits(c.u);
+    let y = if c.div { x / u } else { x * u };
+    if c.w == 8 {
+        y.to_bits()
+    } else {
+        let f: f32 = FloatCast::cast(y);
+        f.to_bits() as u64
+    }
+}
+
+/// What the next one may be sent less, after a float of these bits that was sent as it is.
+fn past(c: &Col, bits: u64, before: u64) -> u64
+    ensures { result ≡ specs.past c.now bits before }
+{
+    let x: MaybeNan<f64> = if c.w == 8 {
+        MaybeNan::<f64>::new(f64::from_bits(bits))
+    } else {
+        FloatCast::cast(MaybeNan::<f32>::new(f32::from_bits((bits % 4294967296) as u32)))
+    };
+    let u = MaybeNan::<f64>::new(f64::from_bits(c.u));
+    let one = MaybeNan::<f64>::new(f64::rounded_from(1));
+    let r = x * if c.div { u } else { one / u };
+    if r.abs() < MaybeNan::<f64>::new(f64::rounded_from(1000000000000000)) {
+        // Adding 2 ^ 52 * 1.5 rounds it to the nearest whole number, and to an even one from the middle, as C's llrint does.
+        let half = MaybeNan::<f64>::new(f64::rounded_from(6755399441055744));
+        let whole: i64 = FloatCast::cast((r + half) - half);
+        whole.cast_unsigned()
+    } else {
+        before
+    }
+}
+
+/// The number that these bytes are, the highest first.
+fn high_first(d: &[u8]) -> u64
+    requires { length d.now ≤ 8 }
+    ensures { result ≡ specs.big 0 d.now }
+{
+    let mut v: u64 = 0;
+    for &x in d {
+        v = v * 256 + x as u64;
+    }
+    v
+}
+
+/// The same with the lowest first.
+fn low_first(d: &[u8]) -> u64
+    requires { length d.now ≤ 8 }
+    ensures { result ≡ specs.whole d.now }
+{
+    let mut v: u64 = 0;
+    let mut i = d.len();
+    while i > 0 {
+        i -= 1;
+        v = v * 256 + d[i] as u64;
+    }
+    v
+}
+
+/// What stands for a float at a place among the records: its whole number, and how many steps it is off, as 64 bits with a sign.
+fn read(d: &[u8], c: &Col, main: usize) -> (u64, u64)
+    requires good { specs.Good c.now }
+    requires room { main + specs.size c.now ≤ length d.now }
+    ensures whole { result.0 ≡ specs.sent c.now (drop main d.now) }
+    ensures steps { result.1 ≡ specs.steps c.now (drop main d.now) }
+{
+    let end = main + c.nb;
+    let v = high_first(&d[main..end]);
+    if !c.off {
+        return (v, 0);
+    }
+    let e = d[end] as u64;
+    (v, if e >= 128 { e + 18446744073709551360 } else { e })
+}
+
+/// Puts v at place i.
+fn put(l: &mut Vec<u64>, i: usize, v: u64)
+    requires { i < length l.old }
+    ensures { l.new ≡ set l.old i v }
+{
+    l[i] = v;
+}
+
+/// The float of column i in one record.
+fn field(d: &[u8], c: &Col, i: usize, s: &mut State) -> bool
+    requires good { specs.Good c.now }
+    requires one { i < length s.old.prev }
+    requires room { s.old.main + specs.size c.now ≤ length d.now }
+    requires raws { s.old.raw ≤ length d.now }
+    ensures given { result ≡ true → specs.field c.now i (specs.seen d.now s.old) ≡ Some (specs.seen d.now s.new) }
+    ensures refused { result ≡ false → specs.field c.now i (specs.seen d.now s.old) ≡ None }
+    ensures next { result ≡ true → s.new.main ≡ s.old.main + specs.size c.now }
+    ensures kept { result ≡ true → length s.new.prev ≡ length s.old.prev }
+    ensures within { result ≡ true → s.new.raw ≤ length d.now }
+{
+    let (v, e) = read(d, c, s.main);
+    let p = s.prev[i];
+    s.main += if c.off { c.nb + 1 } else { c.nb };
+    if v == c.top.wrapping_add(2) {
+        if c.w > d.len() - s.raw {
+            return false;
+        }
+        let next = s.raw + c.w;
+        let x = &d[s.raw..next];
+        put(&mut s.prev, i, past(c, low_first(x), p));
+        join(&mut s.out, x);
+        s.raw = next;
+        return true;
+    }
+    if v == c.top.wrapping_add(1) {
+        put(&mut s.prev, i, 0);
+        little(if c.w == 8 { 9223372036854775808 } else { 2147483648 }, c.w, &mut s.out);
+        return true;
+    }
+    let k = v.wrapping_add(c.low).wrapping_add(if c.step { p } else { 0 });
+    put(&mut s.prev, i, k);
+    little(near(c, k).wrapping_add(e), c.w, &mut s.out);
+    true
+}
+
+/// A number with a sign, which was sent as 0, -1, 1, -2 and so on, as 64 bits.
+pub fn signed(v: u64) -> u64
+    ensures { result ≡ specs.signed_of v }
+{
+    if v % 2 == 1 { 18446744073709551615 - v / 2 } else { v / 2 }
+}
+
+/// Whether a column can be so: where it is, how wide a float and its whole number are, and the bits of the unit. It begins at `from`
+/// or later, and ends with the record.
+fn can(at: u64, w: u64, nb: u64, u: u64, from: usize, len: usize) -> bool
+    ensures { result ≡ specs.can at w nb u from len }
+{
+    (w == 4 || w == 8) && (from as u64 <= at && (at <= len as u64 && (w <= len as u64 - at && (1 <= nb && (nb <= 8 && (0 < u && u < 9218868437227405312))))))
+}
+
+/// A column: its place, how it is sent, how many bytes a whole number has, the least one and how much more the largest is, and the
+/// bits of its unit.
+fn column(r: &[u8], start: usize, from: usize, len: usize) -> Option<(Col, usize)>
+    requires { start ≤ length r.now }
+    ensures given {
+        (c : types.Col) (e : ℕ) → result ≡ Some (c, e) →
+          (e ≤ length r.now) × (specs.column from len (drop start r.now) ≡ Some (record { col = c; rest = drop e r.now }))
+    }
+    ensures refused { result ≡ None → specs.column from len (drop start r.now) ≡ None }
+{
+    let (at, a) = number(r, start);
+    let (form, b) = number(r, a);
+    let (nb, c) = number(r, b);
+    let (low, d) = number(r, c);
+    let (top, i) = number(r, d);
+    if r.len() - i < 8 {
+        return None;
+    }
+    let u = low_first(&r[i..i + 8]);
+    let w = form / 4 % 4 * 4;
+    let nb = nb % (1 << 32); // C keeps 32 bits of it
+    if !can(at, w, nb, u, from, len) {
+        return None;
+    }
+    let col = Col {
+        at: at as usize,
+        w: w as usize,
+        nb: nb as usize,
+        step: form / 2 % 2 == 1,
+        off: form % 2 == 1,
+        div: form / 16 % 2 == 1,
+        low: signed(low),
+        top: top,
+        u: u,
+    };
+    Some((col, i + 8))
+}
+
+/// `count` columns of records of `len` bytes, in the order of their places.
+pub fn columns(r: &[u8], start: usize, count: usize, len: usize) -> Option<(Vec<Col>, usize)>
+    requires { start ≤ length r.now }
+    ensures given {
+        (c : List types.Col) (e : ℕ) → result ≡ Some (c, e) →
+          (e ≤ length r.now) × (specs.columns count 0 len (drop start r.now) ≡ Some (record { cols = c; rest = drop e r.now }))
+    }
+    ensures refused { result ≡ None → specs.columns count 0 len (drop start r.now) ≡ None }
+{
+    let mut all = Vec::new();
+    let mut from = 0;
+    let mut pos = start;
+    let mut k = count;
+    'more: while k > 0 {
+        let (c, i) = column(r, pos, from, len)?;
+        from = c.at + c.w;
+        all.push(c);
+        pos = i;
+        k -= 1;
+    }
+    Some((all, pos))
+}
+
+/// n bytes that stand among the records as they are.
+fn copy(d: &[u8], n: usize, s: &mut State)
+    requires { s.old.main + n ≤ length d.now }
+    ensures given { specs.seen d.now s.new ≡ specs.passed n (specs.seen d.now s.old) }
+    ensures next { s.new.main ≡ s.old.main + n }
+    ensures raw { s.new.raw ≡ s.old.raw }
+    ensures kept { s.new.prev ≡ s.old.prev }
+{
+    let end = s.main + n;
+    join(&mut s.out, &d[s.main..end]);
+    s.main = end;
+}
+
+/// One record of `len` bytes: its columns, and what stands between them and behind the last.
+fn one_record(d: &[u8], cols: &[Col], len: usize, s: &mut State) -> bool
+    requires good { specs.Fits len 0 cols.now }
+    requires each { length s.old.prev ≡ length cols.now }
+    requires room { s.old.main + specs.per len 0 cols.now ≤ length d.now }
+    requires raws { s.old.raw ≤ length d.now }
+    ensures given { result ≡ true → specs.fields len cols.now 0 0 (specs.seen d.now s.old) ≡ Some (specs.seen d.now s.new) }
+    ensures refused { result ≡ false → specs.fields len cols.now 0 0 (specs.seen d.now s.old) ≡ None }
+    ensures next { result ≡ true → s.new.main ≡ s.old.main + specs.per len 0 cols.now }
+    ensures kept { result ≡ true → length s.new.prev ≡ length cols.now }
+    ensures within { result ≡ true → s.new.raw ≤ length d.now }
+{
+    let mut i = 0;
+    let mut from = 0;
+    'columns: while i < cols.len() {
+        let c = &cols[i];
+        prove! {
+            (specs.fields len (c.now ∷ drop (i + 1) cols.now) i from (specs.seen d.now s.old) ≡ specs.fields len cols.now 0 0 (specs.seen d.now args.s.old))
+              × specs.Fits len from (c.now ∷ drop (i + 1) cols.now)
+              × (s.old.main + specs.per len from (c.now ∷ drop (i + 1) cols.now) ≡ args.s.old.main + specs.per len 0 cols.now)
+        };
+        copy(d, c.at - from, s);
+        if !field(d, c, i, s) {
+            return false;
+        }
+        from = c.at + c.w;
+        i += 1;
+    }
+    copy(d, len - from, s);
+    true
+}
+
+/// How many bytes stand for a record.
+fn per(cols: &[Col], len: usize) -> usize
+    requires good { specs.Fits len 0 cols.now }
+    requires small { (len ≤ 512) × (length cols.now ≤ 32) }
+    ensures value { result ≡ specs.per len 0 cols.now }
+    ensures most { result ≤ 800 }
+{
+    let mut i = 0;
+    let mut from = 0;
+    let mut all = 0;
+    'columns: while i < cols.len() {
+        let c = &cols[i];
+        prove! {
+            specs.Fits len from (c.now ∷ drop (i + 1) cols.now) × (all + specs.per len from (c.now ∷ drop (i + 1) cols.now) ≡ specs.per len 0 cols.now)
+        };
+        all += c.at - from + c.nb + if c.off { 1 } else { 0 };
+        from = c.at + c.w;
+        i += 1;
+    }
+    all + (len - from)
+}
+
+/// `count` numbers of a column that is all of the data stand with the low byte first, and how many steps they are off stands behind
+/// all of them. This puts them where they are in other data.
+fn woven(d: &[u8], c: &Col, count: usize) -> Vec<u8>
+    requires { count * specs.size c.now ≤ length d.now }
+    ensures { result ≡ specs.woven c.now count d.now }
+{
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut side = count * c.nb;
+    let mut left = count;
+    'numbers: while left > 0 {
+        backwards(&d[at..at + c.nb], &mut out);
+        at += c.nb;
+        if c.off {
+            out.push(d[side]);
+            side += 1;
+        }
+        left -= 1;
+    }
+    join(&mut out, &d[side..]);
+    out
+}
+
+/// The n bytes that d stands for: `count` records with `raw` bytes, and then the floats that are sent as they are, `head` bytes that
+/// stood before the first record, and what stood behind the last.
+fn sequel(d: &[u8], cols: &[Col], len: usize, head: usize, rest: usize, count: usize, raw: usize) -> Option<Vec<u8>>
+    requires good { specs.Fits len 0 cols.now }
+    requires all { raw ≡ count * specs.per len 0 cols.now }
+    requires room { raw ≤ length d.now }
+    requires small { (head ≤ 1073741824) × (rest ≤ 1073741824) }
+    ensures { result ≡ specs.sequel len cols.now head rest count d.now }
+{
+    let mut s = State { main: 0, raw: raw, prev: vec![0; cols.len()], out: Vec::new() };
+    let mut left = count;
+    'records: while left > 0 {
+        if !one_record(d, cols, len, &mut s) {
+            return None;
+        }
+        left -= 1;
+    }
+    let a = s.raw + head;
+    let b = a + rest;
+    if b > d.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    join(&mut out, &d[s.raw..a]);
+    join(&mut out, &s.out);
+    join(&mut out, &d[a..b]);
+    Some(out)
+}
+
+/// The n bytes that d stands for: records of `len` bytes with these columns, from `head` on.
+pub fn give(d: &[u8], cols: &[Col], len: usize, head: usize, n: usize) -> Option<Vec<u8>>
+    requires good { specs.Fits len 0 cols.now }
+    requires some { (0 < length cols.now) × (length cols.now ≤ 32) }
+    requires wide { (0 < len) × (len ≤ 512) }
+    requires small { (head ≤ n) × (n ≤ 1073741824) }
+    ensures { result ≡ specs.given len cols.now head n d.now }
+{
+    let count = (n - head) / len;
+    let raw = count * per(cols, len);
+    if raw > d.len() {
+        return None;
+    }
+    let rest = n - head - count * len;
+    if cols.len() == 1 && cols[0].w == len {
+        sequel(&woven(d, &cols[0], count), cols, len, head, rest, count, raw)
+    } else {
+        sequel(d, cols, len, head, rest, count, raw)
+    }
+}

@@ -454,7 +454,7 @@ static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int
 
 static void ch_blob(const uint8_t *p, int64_t n, Buf *out) {
     put_u64(out, n);
-    if (n) encode_plan(p, n, (Plan){n < 4096 ? PATH_BYTES : PATH_BWT}, out);
+    if (n < 4096) { if (n) rest_encode(p, n, out); } else encode_plan(p, n, (Plan){PATH_BWT}, out);
 }
 static uint8_t *ch_unblob(Rd *r, int64_t *n, int64_t most) {
     *n = get_in(r, 0, most);

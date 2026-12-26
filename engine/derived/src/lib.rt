@@ -1,0 +1,264 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Columns of numbers that were computed from others: `prototype/fast/derive.h`. A polynomial of up to three other columns says what a
+//! number is, up to what was sent instead of it. All is computed as C does it, float by float, since both sides have to round alike.
+
+use blocks::join;
+use reading::{fours, taken};
+use samples::wrap;
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from native.List use drop, set, take };
+ghost { from Rattle.samples.specs use w64 };
+
+/// A column, and what gives it.
+#[derive(Drop)]
+pub struct Derived {
+    pub y: usize,      // which one it is
+    pub deg: usize,    // the polynomial's degree
+    pub of: Vec<u8>,   // the columns that it is computed from, 1 to 3
+    pub mid: Vec<u32>, // the middle of each one's numbers,
+    pub inv: Vec<u32>, // and 1 / half their range. These are the bits of floats, as the weights are
+    pub w: Vec<u32>,
+}
+
+/// A small whole number as a float.
+fn whole(v: i64) -> MaybeNan<f64>
+    ensures { result ≡ specs.float v }
+{
+    MaybeNan::<f64>::new(f64::rounded_from(v))
+}
+
+/// The float of 8 bytes that is the one of 4 with these bits.
+fn wide(bits: u32) -> MaybeNan<f64>
+    ensures { result ≡ specs.wide bits }
+{
+    FloatCast::cast(MaybeNan::<f32>::new(f32::from_bits(bits)))
+}
+
+/// Where v is between -1 and 1, the ends of its column's range. It goes up to twice as far.
+fn place(v: i64, mid: u32, inv: u32) -> MaybeNan<f64>
+    ensures { result ≡ specs.place v mid inv }
+{
+    let z = (whole(v) - wide(mid)) * wide(inv);
+    if z < whole(-2) {
+        whole(-2)
+    } else if z > whole(2) {
+        whole(2)
+    } else {
+        z
+    }
+}
+
+/// The Chebyshev polynomials of z, up to degree `deg`.
+fn ladder(z: MaybeNan<f64>, deg: usize) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.ladder z deg }
+{
+    let one = whole(1);
+    let two = whole(2);
+    let mut all = Vec::new();
+    all.push(one);
+    let mut a = one;
+    let mut b = z;
+    let mut k = deg;
+    'up: while k > 0 {
+        all.push(b);
+        let c = two * z * b - a;
+        a = b;
+        b = c;
+        k -= 1;
+    }
+    all
+}
+
+/// The polynomials of the column that is parent number i, or just 1 if there is none.
+fn rungs(d: &Derived, i: usize, row: &[i64]) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.rungs d.now i row.now }
+{
+    if i < d.of.len() && i < d.mid.len() && i < d.inv.len() {
+        let p = d.of[i] as usize;
+        let v = if p < row.len() { row[p] } else { 0 };
+        ladder(place(v, d.mid[i], d.inv[i]), d.deg)
+    } else {
+        ladder(whole(1), 0)
+    }
+}
+
+/// p times each of the first n in z.
+fn third(p: MaybeNan<f64>, z: &[MaybeNan<f64>], n: usize, out: &mut Vec<MaybeNan<f64>>)
+    ensures { out.new ≡ out.old ++ specs.third p z.now n }
+{
+    let mut left = n;
+    for &c in z {
+        if left == 0 {
+            return;
+        }
+        out.push(p * c);
+        left -= 1;
+    }
+}
+
+/// p times each of the first n in y, times those of z whose degree is what is left.
+fn second(p: MaybeNan<f64>, y: &[MaybeNan<f64>], z: &[MaybeNan<f64>], n: usize, out: &mut Vec<MaybeNan<f64>>)
+    ensures { out.new ≡ out.old ++ specs.second p y.now z.now n }
+{
+    let mut left = n;
+    for &b in y {
+        if left == 0 {
+            return;
+        }
+        third(p * b, z, left, out);
+        left -= 1;
+    }
+}
+
+/// The polynomial's terms, up to n - 1 as their degree.
+fn terms(x: &[MaybeNan<f64>], y: &[MaybeNan<f64>], z: &[MaybeNan<f64>], n: usize) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.first x.now y.now z.now n }
+{
+    let mut out = Vec::new();
+    let mut left = n;
+    for &a in x {
+        if left == 0 {
+            return out;
+        }
+        second(a, y, z, left, &mut out);
+        left -= 1;
+    }
+    out
+}
+
+/// Each term times its weight, all together.
+fn sum(t: &[MaybeNan<f64>], w: &[u32]) -> MaybeNan<f64>
+    ensures { result ≡ specs.sum (specs.float (pos 0)) t.now w.now }
+{
+    let mut f = whole(0);
+    let mut i = 0;
+    for &b in t {
+        if i >= w.len() {
+            return f;
+        }
+        f = f + wide(w[i]) * b;
+        i += 1;
+    }
+    f
+}
+
+/// The nearest whole number, an even one from the middle, and 10 ^ 15 at most, also if f is no number.
+fn nearest(f: MaybeNan<f64>) -> i64
+    ensures { result ≡ specs.nearest f }
+{
+    if f < whole(1125899906842624) {
+        if f > whole(-1125899906842624) {
+            // Adding 2 ^ 52 * 1.5 rounds it, as C's nearbyint does.
+            let half = whole(6755399441055744);
+            let v: i64 = FloatCast::cast((f + half) - half);
+            if v > 1000000000000000 {
+                1000000000000000
+            } else if v < -1000000000000000 {
+                -1000000000000000
+            } else {
+                v
+            }
+        } else {
+            -1000000000000000
+        }
+    } else {
+        1000000000000000
+    }
+}
+
+/// What the polynomial says for one row.
+pub fn says(d: &Derived, row: &[i64]) -> i64
+    requires { d.now.deg < 256 }
+    ensures { result ≡ specs.says d.now row.now }
+{
+    let x = rungs(d, 0, row);
+    let y = rungs(d, 1, row);
+    let z = rungs(d, 2, row);
+    nearest(sum(&terms(&x, &y, &z, d.deg + 1), &d.w))
+}
+
+/// Adds it to the number that was sent.
+pub fn derive(d: &Derived, row: &mut Vec<i64>, m: u64)
+    requires deg { d.now.deg < 256 }
+    requires width { (0 < m) × (m ≤ 4611686018427387904) }
+    ensures { row.new ≡ specs.derive m d.now row.old }
+{
+    let s = says(d, row);
+    if d.y < row.len() {
+        let v = row[d.y];
+        row[d.y] = wrap(v.wrapping_add(s), m);
+    }
+}
+
+/// How many terms there are.
+fn count_of(k: usize, deg: usize) -> usize
+    requires { (k < 256) × (deg < 256) }
+    ensures value { result ≡ specs.count_of k deg }
+    ensures most { result ≤ 16777216 }
+{
+    if k == 1 {
+        deg + 1
+    } else if k == 2 {
+        (deg + 1) * (deg + 2) / 2
+    } else {
+        (deg + 1) * (deg + 2) / 2 * (deg + 3) / 3
+    }
+}
+
+/// Whether there can be such a column.
+fn able(y: usize, k: usize, deg: usize, count: usize) -> bool
+    requires { (k < 256) × (deg < 256) }
+    ensures { result ≡ specs.able y k deg count }
+{
+    y < count && (1 <= k && (k <= 3 && (deg <= 8 && count_of(k, deg) <= 45)))
+}
+
+/// Whether all of these are columns.
+fn below(l: &[u8], count: usize) -> bool
+    ensures { result ≡ specs.below count l.now }
+{
+    for &x in l {
+        if x as usize >= count {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first k of d.
+fn front(d: &[u8], k: usize) -> Vec<u8>
+    requires { k ≤ length d.now }
+    ensures { result ≡ take k d.now }
+{
+    let mut out = Vec::new();
+    join(&mut out, &d[..k]);
+    out
+}
+
+/// How a column is computed, as the packer says it: which it is, how many it is computed from, the degree, and then which, and the floats.
+pub fn read(r: &[u8], at: usize, count: usize) -> Option<(Derived, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.read count (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures small { specs.Small result }
+{
+    let (h, i) = taken(r, at, 3)?;
+    let y = h[0] as usize;
+    let k = h[1] as usize;
+    let deg = h[2] as usize;
+    let n = count_of(k, deg);
+    prove! { specs.read count (drop at r.now) ≡ specs.worked count y k deg n (drop i r.now) };
+    if !able(y, k, deg, count) {
+        return None;
+    }
+    let (d, e) = taken(r, i, (9 * k + 4 * n) as u64)?;
+    let of = front(&d, k);
+    if !below(&of, count) {
+        return None;
+    }
+    Some((Derived { y, deg, of, mid: fours(&d[k..], k), inv: fours(&d[5 * k..], k), w: fours(&d[9 * k..], n) }, e))
+}

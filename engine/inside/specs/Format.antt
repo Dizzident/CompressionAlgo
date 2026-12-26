@@ -1,0 +1,264 @@
+-- What a block of the fast engine holds: `unpack` of prototype/fast/fast.c.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+pub from Rattle.blocks.specs.Format use after, value
+from Rattle.blocks.specs.Format use check_sum, follow, four, number, when
+use Rattle.bitmaps.specs as bitmaps
+from Rattle.few.specs use decoded
+use Rattle.gaps.specs as gaps
+use Rattle.grid.specs as grid
+use Rattle.grid.types as grid_types
+use Rattle.ranks.specs as ranks
+use Rattle.tables.specs as tables
+from Rattle.tables.types use Shape
+use Rattle.units.specs as units
+from Rattle.inside.types use Bad, Bits, Cut, Few, Kind, NotOurs, Pictured, Ranked, Refused, Stored, Sum, Tabled, Turned, United
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- What a path gives: the data, and what it leaves of the packed bytes.
+pub record Done : Type 0 where
+  pub bytes : List ℕ
+  pub rest : List ℕ
+
+abbrev pub before : List ℕ → Option Done → Option Done
+before d (Some x) = Some (record { bytes = d ++ x.bytes; rest = x.rest })
+before d None = None
+
+-- ---- path 0: data as it is
+
+abbrev pub stored : ℕ → List ℕ → Option Done
+stored n l = when (leb n (length l)) (Some (record { bytes = take n l; rest = drop n l }))
+
+-- What a coder wrote: how many bytes, and then the bytes.
+abbrev pub stream : List ℕ → Option Done
+stream l = stored (value l) (after l)
+
+-- And what `decode` makes of them.
+abbrev pub coded : (List ℕ → Option (List ℕ)) → List ℕ → Option Done
+coded decode l = follow (stream l) (λ s. follow (decode s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))
+
+-- ---- path 12: at most four byte values
+
+-- After the values comes what the coder wrote.
+abbrev pub lettered : ℕ → Done → Option Done
+lettered n vals = coded (decoded vals.bytes n) vals.rest
+
+abbrev pub letters : ℕ → List ℕ → Option Done
+letters n l = when (leb 1 (value l) && leb (value l) 4) (follow (stored (value l) (after l)) (lettered n))
+
+-- ---- path 14: rows of bits
+
+-- How many bytes a row has, and then what the coder wrote.
+abbrev pub rows : ℕ → List ℕ → Option Done
+rows n l = when (leb 8 (value l) && leb (value l) 1024) (coded (bitmaps.decoded (value l) n) (after l))
+
+-- ---- path 26: pieces
+
+-- So many pieces that are n bytes together. `one` says what unpacks a piece. The last one ends where the data does.
+abbrev pub pieces : (ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+pieces one zero n l = Some (record { bytes = []; rest = l })
+pieces one (suc k) n l =
+    let len = value l in
+    let size = value (after l) in
+    let rest = after (after l) in
+    when (leb 1 len && leb len n)
+      (when (leb size (length rest))
+        (when (leb 1 k || eqb len n)
+          (follow (one len (take size rest)) (λ d. before d.bytes (pieces one k (n - len) (drop size rest))))))
+
+abbrev pub cut : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+cut one n l = when (leb 2 (value l) && leb (value l) 1024) (pieces one (value l) n (after l))
+
+-- ---- path 16: numbers that were moved to where numbers begin, and turned round
+
+-- The first k words of w bytes, each with its bytes the other way round, and what comes after them.
+abbrev pub flipped : ℕ → ℕ → List ℕ → List ℕ
+flipped w zero l = l
+flipped w (suc k) l = reverse (take w l) ++ flipped w k (drop w l)
+
+-- The last `skip` of the bytes stood at the front.
+abbrev pub turned : ℕ → Bool → ℕ → List ℕ → List ℕ
+turned w swap skip d =
+    let m = length d - skip in
+    drop m d ++ cond swap (flipped w (m / w) (take m d)) (take m d)
+
+abbrev pub word : ℕ → Bool
+word w = eqb w 2 || (eqb w 4 || eqb w 8)
+
+-- C keeps 32 bits of these numbers. `room` is how many bytes may be held, and `one` gets what is left of it.
+abbrev pub turn : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+turn one room n l =
+    let w = value l % 4294967296 in
+    let swap = eqb (value (after l) % 2) 1 in
+    let skip = value (after (after l)) % 4294967296 in
+    when (word w && (ltb skip w && (leb skip n && leb n room)))
+      (follow (one (room - n) n (after (after (after l)))) (λ d. Some (record { bytes = turned w swap skip d.bytes; rest = d.rest })))
+
+-- ---- path 18: numbers as their ranks among those that occur
+
+-- So many numbers, as `bytes`, and what comes after them.
+abbrev pub numbers : ℕ → List ℕ → Done
+numbers zero l = record { bytes = []; rest = l }
+numbers (suc c) l = record { bytes = value l ∷ (numbers c (after l)).bytes; rest = (numbers c (after l)).rest }
+
+-- The values that occur, m of them in order: the first, and then the gaps.
+abbrev pub values : ℕ → ℕ → List ℕ → Option Done
+values first m l = coded (gaps.decoded first (m - 1)) l
+
+-- The width of a word is in the bits 1 to 3.
+abbrev pub width : ℕ → ℕ
+width form = form / 2 % 8 * 2
+
+abbrev pub fits : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+fits form head words m n =
+    ltb form 48 && (word (width form) && (leb head n && (leb words ((n - head) / width form) && (leb 1 m && leb m 65536))))
+
+-- The numbers from their ranks t, among the bytes d that stood before and after them.
+abbrev pub amid : ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+amid form head words vals t d = take head d ++ (ranks.words vals (width form) (eqb (form % 2) 1) (form / 16) words t ++ drop head d)
+
+abbrev pub larger : ℕ → ℕ → ℕ
+larger a b = cond (ltb a b) b a
+
+-- How long the ranks are, and what they and the bytes around the words take, one after the other.
+abbrev pub long_of : ℕ → ℕ → ℕ
+long_of words m = cond (leb m 256) words (words * 2)
+
+abbrev pub both_of : ℕ → ℕ → ℕ → ℕ → ℕ
+both_of form words m n = larger (long_of words m) (n - words * width form)
+
+abbrev pub ranked_by : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done
+ranked_by one room n form head words m first l =
+    when (fits form head words m n)
+      (when (leb (both_of form words m n) room)
+        (follow (values first m l) (λ v.
+          follow (one (room - both_of form words m n) (long_of words m) v.rest) (λ t.
+            follow (one (room - both_of form words m n) (n - words * width form) t.rest)
+              (λ d. Some (record { bytes = amid form head words v.bytes t.bytes d.bytes; rest = d.rest }))))))
+
+abbrev pub ranked : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+ranked one room n l =
+    let h = numbers 5 l in
+    ranked_by one room n (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) (get_or h.bytes 4 0) h.rest
+
+-- ---- path 15: floats that are whole numbers of a hidden unit
+
+-- How long a record is, how many bytes stand before the first, how many columns are floats, and how many bytes say all that.
+abbrev pub can : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+can len head count m n =
+    leb 4 len && (leb len 512 && (ltb head len && (leb head n && (leb 1 count && (leb count 32 && leb m (2 * n + 1024))))))
+
+abbrev pub united_by : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done
+united_by one room n len head count m l =
+    when (can len head count m n && leb m room)
+      (follow (units.columns count 0 len l) (λ c.
+        follow (one (room - m) m c.rest) (λ d. follow (units.given len c.cols head n d.bytes) (λ x. Some (record { bytes = x; rest = d.rest })))))
+
+abbrev pub united : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+united one room n l =
+    let h = numbers 4 l in
+    united_by one room n (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) h.rest
+
+-- ---- path 2: tables of numbers, each foretold from those before it and from other columns
+
+-- The rows x among the bytes d that stood before and after them.
+abbrev pub around : ℕ → List ℕ → List ℕ → List ℕ
+around head x d = take head d ++ (x ++ drop head d)
+
+-- First the floats that are no short decimals, then the bytes around the rows, and then the rows, whose lists of values may take `room`.
+abbrev pub tabled_by : (ℕ → List ℕ → Option Done) → ℕ → ℕ → Shape → List ℕ → Option Done
+tabled_by one room n s l =
+    follow (tables.odd s l) (λ o.
+      follow (one (n - s.rows * (s.w * s.count)) o.1) (λ d.
+        follow (tables.table s o.0 room d.rest) (λ x. Some (record { bytes = around s.head x.0 d.bytes; rest = x.1 }))))
+
+abbrev pub tabled : (ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+tabled one room n l = let h = numbers 6 l in follow (tables.shape h.bytes n) (λ s. tabled_by one room n s h.rest)
+
+-- ---- path 3: pictures
+
+abbrev pub pictured_by : (ℕ → List ℕ → Option Done) → ℕ → grid_types.Shape → List ℕ → Option Done
+pictured_by one n s l =
+    follow (one (n - s.rows * (s.w * (s.count * s.wide))) l) (λ d. follow (grid.pixels s d.rest) (λ x. Some (record { bytes = around s.head x.0 d.bytes; rest = x.1 })))
+
+abbrev pub pictured : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option Done
+pictured one n l = let h = numbers 5 l in follow (grid.shape h.bytes n) (λ s. pictured_by one n s h.rest)
+
+-- ---- all paths
+
+-- Which path a number names, if it may stand here: `inner` says whether this is within a piece, and `depth` which paths are allowed.
+unfoldable pub kind : ℕ → Bool → ℕ → Kind
+kind path inner depth =
+    cond (eqb path 0) Stored
+      (cond (eqb path 26 && (eqb depth 0 && not inner)) Cut
+        (cond (eqb path 16 && ltb depth 2) Turned
+          (cond (eqb path 12) Few
+            (cond (eqb path 14) Bits
+              (cond (eqb path 18 && ltb depth 2) Ranked
+                (cond (eqb path 15 && ltb depth 2) United
+                  (cond (eqb path 2) Tabled
+                    (cond (eqb path 3) Pictured
+                      Refused))))))))
+
+-- What a path gives. `ones` unpacks what another path packed within it, and `room` is how many bytes may be held for that.
+abbrev pub by : (Bool → ℕ → ℕ → ℕ → List ℕ → Option Done) → Kind → Bool → ℕ → ℕ → ℕ → List ℕ → Option Done
+by ones Stored inner depth room n l = stored n l
+by ones Cut inner depth room n l = cut (ones true 0 room) n l
+by ones Turned inner depth room n l = turn (ones inner (depth + 1)) room n l
+by ones Few inner depth room n l = letters n l
+by ones Bits inner depth room n l = rows n l
+by ones Ranked inner depth room n l = ranked (ones inner 2) room n l
+by ones United inner depth room n l = united (ones inner 2) room n l
+by ones Tabled inner depth room n l = tabled (ones inner 4 room) room n l
+by ones Pictured inner depth room n l = pictured (ones inner 4 room) n l
+by ones Refused inner depth room n l = None
+
+-- n bytes that were packed as l says. `left` is how many paths may still be opened.
+unfoldable pub body : ℕ → Bool → ℕ → ℕ → ℕ → List ℕ → Option Done
+body zero inner depth room n l = None
+body (suc left) inner depth room n l = when (leb n 1073741824) (by (body left) (kind (value l) inner depth) inner depth room n (after l))
+
+-- How many bytes the paths in n bytes may hold, whatever the block says.
+abbrev pub limit : ℕ → ℕ
+limit n = 8 * cond (ltb n 33554432) n 33554432 + 1409286144
+
+-- And if the block says `most`.
+abbrev pub room_of : ℕ → ℕ → ℕ
+room_of most n = cond (ltb most (limit n)) most (limit n)
+
+-- A block: the length of its data, their checksum, and how they were packed.
+abbrev pub judged : ℕ → Option Done → Result (List ℕ) Bad
+judged sum None = Err NotOurs
+judged sum (Some d) = cond (eqb (check_sum d.bytes) sum) (Ok d.bytes) (Err Sum)
+
+abbrev pub unpack : ℕ → List ℕ → Result (List ℕ) Bad
+unpack most l =
+    cond (leb 5 (length l) && (leb 4 (length (after l)) && leb (value l) 67108864))
+      (judged (four (after l) 0) (body 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l))))
+      (Err NotOurs)
+
+abbrev pub fine : Result (List ℕ) Bad → Option (List ℕ)
+fine (Ok d) = Some d
+fine (Err e) = None
+
+abbrev pub gives : ℕ → List ℕ → Option (List ℕ)
+gives most l = fine (unpack most l)
+
+-- ---- for the contracts
+
+-- A path gave what `is` says, stopped at place e of r, and put the data behind `old`.
+abbrev pub Gave : Option Done → List ℕ → ℕ → List ℕ → List ℕ → Type 0
+Gave is r e old new = (e ≤ length r) × ((d : List ℕ) × (is ≡ Some (record { bytes = d; rest = drop e r })) × (new ≡ old ++ d))
+
+-- The bytes that `is` says are those of r from s to e, and what follows is the rest.
+abbrev pub Found : Option Done → List ℕ → ℕ → ℕ → Type 0
+Found is r s e = (s ≤ e) × (e ≤ length r) × (is ≡ Some (record { bytes = take (e - s) (drop s r); rest = drop e r }))
+
+-- `is` says d, and stops at place e of r.
+abbrev pub Gives : Option Done → List ℕ → List ℕ → ℕ → Type 0
+Gives is r d e = (e ≤ length r) × (is ≡ Some (record { bytes = d; rest = drop e r }))

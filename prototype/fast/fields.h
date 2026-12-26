@@ -146,6 +146,7 @@ static int64_t fd_walk(FdNotes *m, Coder *c, const uint8_t *in, int64_t have, ui
             hole = at; len = 4 * u->n;
             if (dec) {
                 must(!coder_over(c));
+                must((g_held += (int64_t)sizeof **holes) <= g_hold_most);
                 if (*nh == cap) { cap = cap * 2 + 256; *holes = got(realloc(*holes, (size_t)cap * sizeof **holes)); }
                 (*holes)[(*nh)++] = (FdHole){at, w, r};
             }

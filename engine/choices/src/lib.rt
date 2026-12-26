@@ -1,0 +1,121 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What is read from a stream bit by bit. In the spec it is a tree: at each place it asks for a bit with some probability, and either bit
+//! leads on, until something is there. Whoever reads says in its contract which tree it walks, and trees can be put one after the
+//! other. `there-and-back` in the spec says for every tree that what was written comes back.
+
+use coder64::Decoder;
+use numbers::{adapt, p_of, Numbers};
+
+ghost { from native.List use drop, get_or, set };
+ghost { from Rattle.coder64.specs use window };
+
+/// A stream, and how far it was read.
+#[derive(Drop)]
+pub struct Source<'a> {
+    pub d: Decoder,
+    pub input: &'a [u8],
+    ghost ready: { d.x ≡ window (drop (d.pos - 8) input.now) },
+}
+
+impl<'a> Source<'a> {
+    pub fn new(input: &'a [u8]) -> Source<'a>
+        ensures { specs.place result ≡ specs.start input.now }
+    {
+        Source { d: Decoder::new(input), input }
+    }
+
+    /// The next bit, which is a 1 with probability p / 4096.
+    #[inline(always)]
+    pub fn bit(&mut self, p: u32) -> bool
+        requires { p < 4096 }
+        ensures { specs.Reads (specs.bit p) self.old self.new result }
+    {
+        self.d.code(p, self.input)
+    }
+
+    /// Whether it was read so far beyond its end that it has to be damaged.
+    pub fn over(&self) -> bool
+        ensures { result ≡ specs.over (specs.place self.now) }
+    {
+        self.d.over(self.input)
+    }
+}
+
+#[inline(always)]
+fn at16(l: &[u16], i: usize) -> u16
+    ensures { result ≡ get_or l.now i 0 }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn put16(l: &mut Vec<u16>, i: usize, v: u16)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// A bit whose probability is counter i of t, which it then teaches. A counter that isn't there counts as 0.
+#[inline(always)]
+pub fn counted(s: &mut Source<'_>, t: &mut Vec<u16>, i: usize, rate: u32) -> bool
+    requires { rate < 16 }
+    ensures { specs.Reads (specs.counted i rate t.old) s.old s.new (result, t.new) }
+{
+    let c = at16(t, i);
+    let b = s.bit(p_of(c));
+    put16(t, i, adapt(c, b, rate));
+    b
+}
+
+/// n more bits of a number, each with the counter that the bits before it choose. They teach the counters.
+fn climb(s: &mut Source<'_>, t: &mut Vec<u16>, base: usize, n: u32, rate: u32) -> usize
+    requires rate { rate < 16 }
+    requires few { n ≤ 6 }
+    requires room { base + 2 ^ n ≤ length t.old }
+    ensures reads { specs.Reads (specs.climb n base rate 1 t.old) s.old s.new (result, t.new) }
+    ensures bounds { (2 ^ n ≤ result) × (result < 2 * 2 ^ n) }
+    ensures length { length t.new ≡ length t.old }
+{
+    let mut node: usize = 1;
+    let mut k: u32 = n;
+    'climb: while k > 0 {
+        k -= 1;
+        let at = base + node;
+        let c = t[at];
+        let bit = s.bit(p_of(c));
+        t[at] = adapt(c, bit, rate);
+        node = node * 2 + if bit { 1 } else { 0 };
+    }
+    node
+}
+
+/// n bits of which nothing is known, below those of `first`.
+fn even(s: &mut Source<'_>, first: u64, n: u32) -> u64
+    requires { (first + 1) * 2 ^ n ≤ 2 ^ 64 }
+    ensures { specs.Reads (specs.even n first) s.old s.new result }
+{
+    let mut v = first;
+    let mut k = n;
+    'even: while k > 0 {
+        k -= 1;
+        v = v * 2 + if s.bit(2048) { 1 } else { 0 };
+    }
+    v
+}
+
+/// A whole number, in the context ctx: how many bits it has, and then those below the leading one.
+pub fn number(s: &mut Source<'_>, c: &mut Numbers, ctx: usize) -> u64
+    requires { ctx < 64 }
+    ensures { specs.Reads (specs.number ctx c.old) s.old s.new (result, c.new) }
+{
+    let k = climb(s, &mut c.len, ctx * 64, 6, 4) - 64;
+    let below = if k > 0 { k as u32 - 1 } else { 0 };
+    let two = if below < 2 { below } else { 2 };
+    let first = climb(s, &mut c.top, (ctx * 64 + k) * 4, two, 5);
+    let v = even(s, first as u64, below - two);
+    if k == 0 { 0 } else { v }
+}

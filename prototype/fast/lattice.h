@@ -5,6 +5,7 @@
 // peaks at the vectors of the reciprocal lattice. The map is then fitted, and the hidden planes,
 // which carry less, are coded in place of the channels.
 #pragma once
+enum { LT_WIDEST = 1 << 12 };                            // the values of each of the three axes: about 300 at most, as the weights add up to 1.1 or less
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

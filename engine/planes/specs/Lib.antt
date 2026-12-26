@@ -1,0 +1,416 @@
+-- Bands of rows of a picture's planes: grid_run() of prototype/fast/fast.c as the tree of its decisions.
+
+pub mod Writing
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+pub use Rattle.choices.specs as choices
+from Rattle.choices.specs use Reads, Tree, ask, bind, bit, done, number, place, reads-bind, reads-done, reads-then, walk
+from Rattle.choices.types use Source
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.numbers.specs use starts
+from Rattle.numbers.types use Numbers
+pub from Rattle.pixels.specs use as_signed, count
+from Rattle.pixels.specs use ONE, at, bits_of, float, moved, new, sample, whole, ◌⊕◌, ◌⊖◌, ◌⊗◌, ◌⊘◌
+from Rattle.pixels.types use Four, Pixels
+from Rattle.planes.types use Guess, Part, Plane, RIGHT, UP
+from RattleGenerated.Prelude use Some, pos, ⊤, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, with_sign
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from native.List use get_elem?, get_or, length, length-append, length-set, replicate, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- lists
+
+-- That P holds of all.
+abbrev pub All : {A : Type 0} → (A → Type 0) → List A → Type 0
+All P [] = ⊤
+All P (x ∷ l) = P x × All P l
+
+pub all-at : {A : Type 0} (P : A → Type 0) (l : List A) (i : ℕ) (x : A) → All P l → get_elem? l i ≡ Some x → P x
+all-at P [] i x h e = absurd (cc e)
+all-at P (y ∷ l) zero x h e = let s : y ≡ x = cc e in subst P s h.0
+all-at P (y ∷ l) (suc i) x h e = all-at P l i x h.1 e
+
+pub beyond : {A : Type 0} (l : List A) (i : ℕ) (d : A) → length l ≤ i → get_or l i d ≡ d
+beyond [] i d h = refl
+beyond (x ∷ l) zero d h = absurd (omega h)
+beyond (x ∷ l) (suc i) d h = beyond l i d (omega h)
+
+pub all-append : {A : Type 0} (P : A → Type 0) (l m : List A) → All P l → All P m → All P (l ++ m)
+all-append P [] m h i = i
+all-append P (x ∷ l) m h i = (h.0, all-append P l m h.1 i)
+
+-- f of all numbers below n.
+unfoldable pub run : (ℕ → Float) → ℕ → List Float
+run f zero = []
+run f (suc n) = run f n ++ [ f n ]
+
+-- ---- the pixels nearby
+
+-- The pixel dy rows up and right - 8 to the right. What is outside of the band is as at its edge.
+abbrev pub up : List ℕ → (w y x dy right : ℕ) → ℕ
+up vals w y x dy right = count vals ((y - dy) * w + min (x + right - 8) (w - 1))
+
+-- The pixel i to the left. Before the first one the one above it counts.
+abbrev pub west : List ℕ → (w y x i : ℕ) → ℕ
+west vals w y x i = cond (leb i x) (count vals (y * w + x - i)) (cond (ltb 0 y) (count vals ((y - 1) * w)) 0)
+
+-- In 32 bits.
+abbrev pub less : ℕ → ℕ → ℕ
+less a b = (a + 4294967296 - b) % 4294967296
+
+-- What was read of a band: y whole rows and x pixels, and what is kept of this row and of the one above.
+pub record Fits (w y x : ℕ) (p : Part) : Type 0 where
+  pub vals : length p.vals ≡ y * w + x
+  pub left : length p.left ≡ x
+  pub miss : length p.miss ≡ x
+  pub above : length p.above ≡ cond (ltb 0 y) w 0
+  pub missed : length p.missed ≡ cond (ltb 0 y) w 0
+
+-- ---- the first predictor
+
+-- Of a plane before: how this pixel differs from the one to the left (j = 0) and from the one above (1), and the next one from it (2).
+abbrev pub other : List ℕ → (w y x j : ℕ) → ℕ
+other vals w y x j =
+    let i = y * w + x in
+    let v = count vals i in
+    cond (eqb j 0) (less v (count vals (cond (ltb 0 x) (i - 1) (i - w))))
+      (cond (eqb j 1) (less v (count vals (i - w))) (less (cond (ltb (x + 1) w) (count vals (i + 1)) v) v))
+
+abbrev pub samples : List Part → ℕ → List ℕ
+samples [] i = []
+samples (p ∷ l) zero = p.vals
+samples (p ∷ l) (suc i) = samples l i
+
+-- Input k of the first predictor, less the pixel to the left, which is a.
+unfoldable pub input : Part → List Part → (w y x a k : ℕ) → ℕ
+input p before w y x a k =
+    cond (ltb k 4) (less (west p.vals w y x (k + 2)) a)
+      (cond (ltb k 39) (less (up p.vals w y x (count UP k) (count RIGHT k)) a) (other (samples before ((k - 39) / 3)) w y x ((k - 39) % 3)))
+
+-- The first n inputs, each times its weight, in 32 bits.
+unfoldable pub fitted : Part → List Part → (w y x a n : ℕ) → ℕ
+fitted p before w y x a zero = 0
+fitted p before w y x a (suc n) =
+    (fitted p before w y x a n + less (count p.plane.ow n) 32768 * input p before w y x a n % 4294967296) % 4294967296
+
+abbrev pub weights : ℕ → ℕ
+weights before = 39 + 3 * min before 2
+
+-- ---- the second predictor
+
+abbrev pub back : List Float → (x i : ℕ) → Float
+back l x i = cond (leb i x) (at l (x - i)) (float 0)
+
+abbrev pub ahead : List Float → (w x i : ℕ) → Float
+ahead l w x i = cond (eqb (x + i) 0) (float 0) (at l (min (x + i - 1) (w - 1)))
+
+-- What was left of the plane d before this one, in this row or in the one above.
+abbrev pub rest_of : List Part → ℕ → Bool → List Float
+rest_of [] i now = []
+rest_of (p ∷ l) zero now = cond now p.left p.above
+rest_of (p ∷ l) (suc i) now = rest_of l i now
+
+abbrev pub rest : List Part → (w x d : ℕ) → Bool → ℕ → Float
+rest before w x d now i = cond (ltb 2 d) (float 0) (cond (ltb (length before) d) (float 0) (ahead (rest_of before (length before - d) now) w x i))
+
+-- Input i of the second predictor: pixels less the first one's answer ls, and what was left of others.
+unfoldable pub seen : Part → List Part → (w y x : ℕ) → Float → ℕ → Float
+seen p before w y x ls i =
+    let lo = p.plane.lo in
+    let g = i / 4 in
+    let j = i % 4 in
+    cond (ltb g 2) (whole (pos (west p.vals w y x (8 - i)) +ℤ lo) ⊖ ls)
+      (cond (ltb g 4) (whole (pos (up p.vals w y x 1 (i - 3)) +ℤ lo) ⊖ ls)
+        (cond (eqb g 4) (whole (pos (up p.vals w y x 2 (7 + j)) +ℤ lo) ⊖ ls)
+          (cond (eqb g 5) (back p.left x (4 - j))
+            (cond (eqb g 6) (ahead p.above w x j)
+              (rest before w x ((g - 5) / 2) (eqb (g % 2) 1) j)))))
+
+abbrev pub lane : List Float → List Float → ℕ → Float
+lane a b i =
+    let two = at a i ⊗ at b i ⊕ at a (i + 16) ⊗ at b (i + 16) in cond (ltb (i + 32) (length a)) (two ⊕ at a (i + 32) ⊗ at b (i + 32)) two
+
+abbrev pub column : List Float → List Float → ℕ → Float
+column a b i = lane a b i ⊕ lane a b (i + 4) ⊕ lane a b (i + 8) ⊕ lane a b (i + 12)
+
+-- The sum of the products of a and b, in the order in which C takes it.
+unfoldable pub total : List Float → List Float → Float
+total a b = (column a b 0 ⊕ column a b 2) ⊕ (column a b 1 ⊕ column a b 3)
+
+-- ---- a pixel
+
+abbrev pub within : Float → Float → Float → Float
+within x least most = cond (lt x least) least (cond (lt most x) most x)
+
+unfoldable pub busy : Four → ℕ
+busy near = let b = bits_of (near.b ⊕ near.c ⊗ float 1048576000) in cond (leb 2147483648 b) 0 (min (b / 4194304 - 254) 39)
+
+abbrev pub none : Four
+none = record { a = float 0; b = float 0; c = float 0; d = float 0 }
+
+abbrev pub missed : List Four → ℕ → Four
+missed l i = get_or l i none
+
+unfoldable pub around : Part → (w x : ℕ) → Four
+around p w x =
+    let a = cond (ltb 0 x) (missed p.miss (x - 1)) (missed p.miss w) in
+    let b = cond (ltb 0 x) (missed p.missed (x - 1)) (missed p.missed w) in
+    let c = missed p.missed x in
+    let d = missed p.missed (cond (ltb (x + 1) w) (x + 1) x) in
+    record {
+      a = ((a.a ⊕ b.a) ⊕ (c.a ⊕ d.a)) ⊕ ONE;
+      b = ((a.b ⊕ b.b) ⊕ (c.b ⊕ d.b)) ⊕ ONE;
+      c = ((a.c ⊕ b.c) ⊕ (c.c ⊕ d.c)) ⊕ ONE;
+      d = ((a.d ⊕ b.d) ⊕ (c.d ⊕ d.d)) ⊕ ONE;
+    }
+
+abbrev pub med : (a b c : ℕ) → ℤ
+med a b c = cond (leb (max a b) c) (pos (min a b)) (cond (leb c (min a b)) (pos (max a b)) (pos a +ℤ pos b -ℤ pos c))
+
+abbrev pub nearest : Float → ℕ → ℕ
+nearest v hi = min (float_as_unsigned 32 (v ⊕ float 1056964608)) hi
+
+-- What the first predictor says. a is the pixel to the left.
+unfoldable pub first : Part → List Part → (w y x a : ℕ) → Float
+first p before w y x a =
+    let lo = p.plane.lo in
+    let hi = pos p.plane.px.hi in
+    let flat = whole (pos a +ℤ lo) in
+    cond (eqb y 0) flat
+      (within (flat ⊕ whole (as_signed (fitted p before w y x a (weights (length before)))) ⊗ float 964689920) (whole (lo -ℤ hi -ℤ pos 1)) (whole (lo +ℤ hi +ℤ hi +ℤ pos 1)))
+
+abbrev pub inputs_for : (y before : ℕ) → ℕ
+inputs_for y before = cond (eqb y 0) 0 (cond (ltb 0 before) 48 32)
+
+-- The second predictor's inputs, of which there are none in the first row.
+unfoldable pub inputs : Part → List Part → (w y x : ℕ) → Float → List Float
+inputs p before w y x ls = run (seen p before w y x ls) (inputs_for y (length before))
+
+unfoldable pub guess : Part → (w y x a : ℕ) → Float → List Float → Guess
+guess p w y x a ls ins =
+    let lo = p.plane.lo in
+    let hi = p.plane.px.hi in
+    let least = whole lo in
+    let add = cond (ltb 0 y) (total ins p.plane.nw) (float 0) in
+    let norm = cond (ltb 0 y) (ONE ⊕ total ins ins) ONE in
+    let b = cond (ltb 0 y) (up p.vals w y x 1 8) a in
+    let c = cond (ltb 0 y) (up p.vals w y x 1 7) a in
+    let on = within (ls ⊕ add) least (whole (lo +ℤ pos hi)) ⊖ least in
+    record {
+      ls = ls;
+      add = add;
+      norm = norm;
+      center = record { a = ls ⊖ least; b = on; c = whole (med a b c +ℤ lo) ⊖ least; d = whole (pos a +ℤ pos b -ℤ pos c +ℤ lo) ⊖ least };
+      near = around p w x;
+      act = busy (around p w x);
+      pred = nearest on hi;
+    }
+
+-- Moves n weights from weight i on, each by e times what it weighs.
+unfoldable pub bend : (n i : ℕ) → List Float → List Float → Float → List Float
+bend zero i nw ins e = nw
+bend (suc n) i nw ins e = bend n (suc i) (moved nw i e (at ins i)) ins e
+
+abbrev pub off : Float → Four → Four
+off v c = record { a = with_sign false (v ⊖ c.a); b = with_sign false (v ⊖ c.b); c = with_sign false (v ⊖ c.c); d = with_sign false (v ⊖ c.d) }
+
+-- What a pixel leaves behind.
+unfoldable pub after : Part → Guess → List Float → ℕ → Pixels → Part
+after p g ins v px =
+    let it = whole (pos v +ℤ p.plane.lo) in
+    let e = float 1004888130 ⊗ (it ⊖ (g.ls ⊕ g.add)) ⊘ (g.norm ⊕ float 1107296256) in
+    record p {
+      plane = record p.plane { px = px; nw = bend (length ins) 0 p.plane.nw ins e };
+      vals = p.vals ++ [ v ];
+      left = p.left ++ [ it ⊖ g.ls ];
+      miss = p.miss ++ [ off (whole (pos v)) g.center ];
+    }
+
+abbrev pub before_it : List Part → (w y x : ℕ) → Part → Guess × List Float
+before_it before w y x p =
+    let a = west p.vals w y x 1 in
+    let ls = first p before w y x a in
+    let ins = inputs p before w y x ls in (guess p w y x a ls ins, ins)
+
+unfoldable pub cell : List Part → (w y x : ℕ) → Part → Tree Part
+cell before w y x p =
+    let k = before_it before w y x p in
+    bind (sample p.plane.px k.0.center k.0.near k.0.act k.0.pred) (λ r. done (after p k.0 k.1 r.0 r.1))
+
+-- ---- rows
+
+abbrev pub turned : ℕ → ℕ → ℕ
+turned o u = cond (eqb (u % 2) 0) (min (o + u / 2) 65535) (o - 1 - u / 2)
+
+-- The changes of n weights, from weight k on.
+unfoldable pub weigh : (n k : ℕ) → Plane → Tree Plane
+weigh zero k p = done p
+weigh (suc n) k p =
+    bind (number (cond (ltb k 39) (k / 2) (k - 20)) p.res) (λ r. weigh n (suc k) (record p { res = r.1; ow = set p.ow k (turned (count p.ow k) r.0) }))
+
+unfoldable pub cells : (n x : ℕ) → List Part → (w y : ℕ) → Part → Tree Part
+cells zero x before w y p = done p
+cells (suc n) x before w y p = bind (cell before w y x p) (λ q. cells n (suc x) before w y q)
+
+abbrev pub begun : Part → Part
+begun p = record p { left = []; above = p.left; miss = []; missed = p.miss }
+
+-- Every `set` rows the first predictor gets other weights.
+unfoldable pub row : List Part → (w y set : ℕ) → Part → Tree Part
+row before w y set p =
+    bind (cond (eqb (y % set) 0) (weigh (weights (length before)) 0 p.plane) (done p.plane)) (λ q. cells w 0 before w y (record (begun p) { plane = q }))
+
+-- One of each plane. Those that are done come first.
+unfoldable pub turn : (w y set : ℕ) → List Part → List Part → Tree (List Part)
+turn w y set before [] = done before
+turn w y set before (p ∷ rest) = bind (row before w y set p) (λ q. turn w y set (before ++ [ q ]) rest)
+
+-- Before a row: nothing at first, and later all of the row above.
+abbrev pub Ready : (w y : ℕ) → Part → Type 0
+Ready w zero p = Fits w 0 0 p
+Ready w (suc y) p = Fits w y w p
+
+-- What is known of a plane before its first sample.
+unfoldable pub plane : ℤ → (hi samples : ℕ) → Plane
+plane lo hi samples =
+    record { lo = lo; px = new hi samples; res = record { len = starts 4096; top = replicate 16384 30000 }; ow = replicate 45 32768; nw = replicate 48 (float 0) }
+
+abbrev pub set_of : ℕ → ℕ
+set_of w = cond (leb 65536 (w * 64)) 64 ((65535 + w) / w)
+
+unfoldable pub rows_from : (n y w set : ℕ) → List Part → Tree (List Part)
+rows_from zero y w set parts = done parts
+rows_from (suc n) y w set parts = bind (turn w y set [] parts) (λ l. rows_from n (suc y) w set l)
+
+abbrev pub fresh : Plane → Part
+fresh p = record { plane = p; vals = []; left = []; above = []; miss = []; missed = [] }
+
+abbrev pub begin : List Plane → List Part
+begin [] = []
+begin (p ∷ l) = fresh p ∷ begin l
+
+unfoldable pub band : (w rows : ℕ) → List Plane → Tree (List Part)
+band w rows planes = rows_from rows 0 w (set_of w) (begin planes)
+
+-- ---- step by step
+
+pub fitted-next : (p : Part) (before : List Part) (w y x a n : ℕ) →
+    fitted p before w y x a (suc n)
+      ≡ (fitted p before w y x a n + less (count p.plane.ow n) 32768 * input p before w y x a n % 4294967296) % 4294967296
+unfolding fitted
+fitted-next p before w y x a n = refl
+
+pub fitted-none : (p : Part) (before : List Part) (w y x a : ℕ) → fitted p before w y x a 0 ≡ 0
+unfolding fitted
+fitted-none p before w y x a = refl
+
+pub run-next : (f : ℕ → Float) (n : ℕ) → run f (suc n) ≡ run f n ++ [ f n ]
+unfolding run
+run-next f n = refl
+
+pub run-none : (f : ℕ → Float) → run f 0 ≡ []
+unfolding run
+run-none f = refl
+
+pub run-length : (f : ℕ → Float) (n : ℕ) → length (run f n) ≡ n
+unfolding run
+run-length f zero = refl
+run-length f (suc n) = omega (length-append (run f n) [ f n ], run-length f n)
+
+pub inputs-length : (p : Part) (before : List Part) (w y x : ℕ) (ls : Float) → length (inputs p before w y x ls) ≡ inputs_for y (length before)
+unfolding inputs
+inputs-length p before w y x ls = run-length (seen p before w y x ls) _
+
+pub guess-ls : (p : Part) (w y x a : ℕ) (ls : Float) (ins : List Float) → (guess p w y x a ls ins).ls ≡ ls
+unfolding guess
+guess-ls p w y x a ls ins = refl
+
+pub enough : (y before : ℕ) → (inputs_for y before ≤ 48) × (0 < y → 32 ≤ inputs_for y before)
+enough y before = (grind_qf, λ h. grind_qf)
+
+pub bend-next : (n i : ℕ) (nw ins : List Float) (e : Float) → bend (suc n) i nw ins e ≡ bend n (suc i) (moved nw i e (at ins i)) ins e
+unfolding bend
+bend-next n i nw ins e = refl
+
+pub bend-none : (i : ℕ) (nw ins : List Float) (e : Float) → bend 0 i nw ins e ≡ nw
+unfolding bend
+bend-none i nw ins e = refl
+
+pub bend-length : (n i : ℕ) (nw ins : List Float) (e : Float) → length (bend n i nw ins e) ≡ length nw
+unfolding bend
+bend-length zero i nw ins e = refl
+bend-length (suc n) i nw ins e = bend-length n (suc i) (moved nw i e (at ins i)) ins e ∙ length-set nw i (at nw i ⊕ e ⊗ at ins i)
+
+pub reads-cell : (before : List Part) (w y x : ℕ) (p : Part) (s0 s1 : Source) (v : ℕ) (px : Pixels) →
+    Reads (let k = before_it before w y x p in sample p.plane.px k.0.center k.0.near k.0.act k.0.pred) s0 s1 (v, px) →
+    Reads (cell before w y x p) s0 s1 (let k = before_it before w y x p in after p k.0 k.1 v px)
+unfolding cell
+reads-cell before w y x p s0 s1 v px h =
+    let k = before_it before w y x p in
+    reads-bind (sample p.plane.px k.0.center k.0.near k.0.act k.0.pred) (λ r. done (after p k.0 k.1 r.0 r.1)) s0 s1 s1 (v, px) (after p k.0 k.1 v px) h (reads-done _ s1)
+
+abbrev pub weight_at : ℕ → ℕ
+weight_at k = cond (ltb k 39) (k / 2) (k - 20)
+
+pub weigh-next : (n k : ℕ) (p : Plane) (s0 s1 : Source) (u : ℕ) (res : Numbers) → Reads (number (weight_at k) p.res) s0 s1 (u, res) →
+    walk (weigh (suc n) k p) (place s0) ≡ walk (weigh n (suc k) (record p { res = res; ow = set p.ow k (turned (count p.ow k) u) })) (place s1)
+unfolding weigh
+weigh-next n k p s0 s1 u res h =
+    reads-then (number (weight_at k) p.res) (λ r. weigh n (suc k) (record p { res = r.1; ow = set p.ow k (turned (count p.ow k) r.0) })) s0 s1 (u, res) h
+
+pub weigh-none : (k : ℕ) (p : Plane) (s : Source) → Reads (weigh 0 k p) s s p
+unfolding weigh
+weigh-none k p s = reads-done p s
+
+pub cells-next : (n x : ℕ) (before : List Part) (w y : ℕ) (p q : Part) (s0 s1 : Source) → Reads (cell before w y x p) s0 s1 q →
+    walk (cells (suc n) x before w y p) (place s0) ≡ walk (cells n (suc x) before w y q) (place s1)
+unfolding cells
+cells-next n x before w y p q s0 s1 h = reads-then (cell before w y x p) (λ q. cells n (suc x) before w y q) s0 s1 q h
+
+pub cells-none : (x : ℕ) (before : List Part) (w y : ℕ) (p : Part) (s : Source) → Reads (cells 0 x before w y p) s s p
+unfolding cells
+cells-none x before w y p s = reads-done p s
+
+pub row-begins : (before : List Part) (w y set : ℕ) (p : Part) (q : Plane) (s0 s1 : Source) →
+    Reads (cond (eqb (y % set) 0) (weigh (weights (length before)) 0 p.plane) (done p.plane)) s0 s1 q →
+    walk (row before w y set p) (place s0) ≡ walk (cells w 0 before w y (record (begun p) { plane = q })) (place s1)
+unfolding row
+row-begins before w y set p q s0 s1 h =
+    reads-then (cond (eqb (y % set) 0) (weigh (weights (length before)) 0 p.plane) (done p.plane)) (λ q. cells w 0 before w y (record (begun p) { plane = q })) s0 s1 q h
+
+pub begun-fits : (w y : ℕ) (p : Part) (q : Plane) → Ready w y p → Fits w y 0 (record (begun p) { plane = q })
+begun-fits w zero p q h = record { vals = h.vals; left = refl; miss = refl; above = h.left; missed = h.miss }
+begun-fits w (suc y) p q h =
+    let some = (ltb-eq-true_iff 0 (suc y)).1 omega in
+    let m : y * w + w ≡ suc y * w + 0 = omega in
+    let c : w ≡ cond (ltb 0 (suc y)) w 0 = sym (ap (λ b. cond b w 0) some) in
+    record { vals = h.vals ∙ m; left = refl; miss = refl; above = h.left ∙ c; missed = h.miss ∙ c }
+
+pub turn-next : (w y set : ℕ) (before : List Part) (p q : Part) (rest : List Part) (s0 s1 : Source) → Reads (row before w y set p) s0 s1 q →
+    walk (turn w y set before (p ∷ rest)) (place s0) ≡ walk (turn w y set (before ++ [ q ]) rest) (place s1)
+unfolding turn
+turn-next w y set before p q rest s0 s1 h = reads-then (row before w y set p) (λ q. turn w y set (before ++ [ q ]) rest) s0 s1 q h
+
+pub turn-none : (w y set : ℕ) (before : List Part) (s : Source) → Reads (turn w y set before []) s s before
+unfolding turn
+turn-none w y set before s = reads-done before s
+
+pub rows-next : (n y w set : ℕ) (parts l : List Part) (s0 s1 : Source) → Reads (turn w y set [] parts) s0 s1 l →
+    walk (rows_from (suc n) y w set parts) (place s0) ≡ walk (rows_from n (suc y) w set l) (place s1)
+unfolding rows_from
+rows-next n y w set parts l s0 s1 h = reads-then (turn w y set [] parts) (λ l. rows_from n (suc y) w set l) s0 s1 l h
+
+pub rows-none : (y w set : ℕ) (parts : List Part) (s : Source) → Reads (rows_from 0 y w set parts) s s parts
+unfolding rows_from
+rows-none y w set parts s = reads-done parts s
+
+pub band-is : (w rows : ℕ) (planes : List Plane) → band w rows planes ≡ rows_from rows 0 w (set_of w) (begin planes)
+unfolding band
+band-is w rows planes = refl
+
+pub fresh-fits : (w : ℕ) (p : Plane) → Fits w 0 0 (fresh p)
+fresh-fits w p = record { vals = omega; left = refl; miss = refl; above = refl; missed = refl }

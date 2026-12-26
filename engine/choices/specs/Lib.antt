@@ -1,0 +1,185 @@
+-- What is read bit by bit, as a tree. `walk` says what a stream makes of a tree. In `Writing`, `write` says which stream some bits have, and
+-- `there-and-back` that the one undoes the other, for every tree. In `Always` stands what holds for all that a tree may give.
+
+pub mod Always
+pub mod Writing
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.types use Source
+from Rattle.coder64.specs use
+    Between, Cut, FULL, Got, Range, bit-undoes, bit-words, cut_bit, end, end-fits, end-length, full-range, num, read_bit
+from Rattle.numbers.specs use adapt, p_of
+from Rattle.numbers.types use Numbers
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, get_or, length, length-append, set
+from native.Nat use min-le_right, min-le_left, mul-le-mul_right, mul_assoc, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- trees
+
+pub data Tree (A : Type 0) : Type 0 where
+  done : A → Tree A
+  ask : ℕ → (Bool → Tree A) → Tree A
+
+abbrev pub bind : {A B : Type 0} → Tree A → (A → Tree B) → Tree B
+bind (done a) f = f a
+bind (ask p g) f = ask p (λ b. bind (g b) f)
+
+abbrev pub bit : ℕ → Tree Bool
+bit p = ask p done
+
+-- A bit whose probability is counter i of t, which it then teaches.
+abbrev pub counted : ℕ → ℕ → List ℕ → Tree (Bool × List ℕ)
+counted i rate t = ask (p_of (get_or t i 0)) (λ b. done (b, set t i (adapt (get_or t i 0) b rate)))
+
+-- ---- what comes out
+
+-- Where the decoder stands: its bounds, how far it has read, what it still has, and how long the stream is.
+pub record Place : Type 0 where
+  pub lo : ℕ
+  pub hi : ℕ
+  pub pos : ℕ
+  pub rest : List ℕ
+  pub size : ℕ
+
+pub record Read (A : Type 0) : Type 0 where
+  pub value : A
+  pub place : Place
+
+abbrev pub place : Source → Place
+place s = record { lo = s.d.x1; hi = s.d.x2; pos = s.d.pos; rest = drop (s.d.pos - 8) s.input.now; size = length s.input.now }
+
+abbrev pub start : List ℕ → Place
+start l = record { lo = 0; hi = FULL; pos = 8; rest = l; size = length l }
+
+abbrev pub went : Place → Cut → Place
+went s c = record { lo = c.lo; hi = c.hi; pos = min (s.pos + 4 * c.words) FULL; rest = drop (4 * c.words) s.rest; size = s.size }
+
+unfoldable pub walk : {A : Type 0} → Tree A → Place → Read A
+walk (done a) s = record { value = a; place = s }
+walk (ask p f) s = let b = read_bit s.lo s.hi p s.rest in walk (f b) (went s (cut_bit s.lo s.hi p b))
+
+-- That the source stood where `old` says, and stands where `new` does now, after v was read.
+abbrev pub Reads : {A : Type 0} → Tree A → Source → Source → A → Type 0
+Reads t old new v = walk t (place old) ≡ record { value = v; place = place new }
+
+abbrev pub over : Place → Bool
+over s = ltb (s.size + 8) s.pos
+
+-- What a whole stream gives, or nothing if it is damaged in such a way that more is read than it has.
+abbrev pub ended : {A : Type 0} → Read A → Option A
+ended r = cond (over r.place) None (Some r.value)
+
+abbrev pub decoded : {A : Type 0} → Tree A → List ℕ → Option A
+decoded t l = ended (walk t (start l))
+
+pub walk-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s : Place) → walk (bind t f) s ≡ walk (f (walk t s).value) (walk t s).place
+unfolding walk
+walk-bind (done a) f s = refl
+walk-bind (ask p g) f s = let b = read_bit s.lo s.hi p s.rest in walk-bind (g b) f (went s (cut_bit s.lo s.hi p b))
+
+-- Whatever a tree reads more, a stream that is over stays over.
+pub stays-over : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → s.size + 8 < s.pos →
+    ((walk t s).place.pos ≤ FULL) × ((walk t s).place.size + 8 < (walk t s).place.pos)
+unfolding walk
+stays-over (done a) s m h = (m, h)
+stays-over (ask p g) s m h =
+    let b = read_bit s.lo s.hi p s.rest in
+    let c = cut_bit s.lo s.hi p b in stays-over (g b) (went s c) (min-le_right (s.pos + 4 * c.words) FULL) (omega (m, h))
+
+-- So nothing comes of it.
+pub over-ends : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → over s ≡ true → ended (walk t s) ≡ None
+over-ends t s m h =
+    let far = (ltb-eq-true_iff (s.size + 8) s.pos).0 h in
+    ap (λ b. cond b None (Some (walk t s).value)) ((ltb-eq-true_iff ((walk t s).place.size + 8) (walk t s).place.pos).1 (stays-over t s m far).1)
+
+-- ---- numbers
+
+-- n more bits of a number, below those of v, each with the counter that the bits before it choose.
+unfoldable pub climb : ℕ → ℕ → ℕ → ℕ → List ℕ → Tree (ℕ × List ℕ)
+climb zero base rate v t = done (v, t)
+climb (suc n) base rate v t =
+    ask (p_of (get_or t (base + v) 0)) (λ b. climb n base rate (v * 2 + num b) (set t (base + v) (adapt (get_or t (base + v) 0) b rate)))
+
+unfoldable pub even : ℕ → ℕ → Tree ℕ
+even zero v = done v
+even (suc n) v = ask 2048 (λ b. even n (v * 2 + num b))
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb a b) a b
+
+-- k is how many bits it has.
+abbrev pub lower : ℕ → List ℕ → ℕ → List ℕ → Tree (ℕ × Numbers)
+lower ctx len k top =
+    bind (climb (least (k - 1) 2) ((ctx * 64 + k) * 4) 5 1 top)
+      (λ b. bind (even (k - 1 - least (k - 1) 2) b.0) (λ v. done (cond (eqb k 0) 0 v, record { len = len; top = b.1 })))
+
+unfoldable pub number : ℕ → Numbers → Tree (ℕ × Numbers)
+number ctx c = bind (climb 6 (ctx * 64) 4 1 c.len) (λ a. lower ctx a.1 (a.0 - 64) c.top)
+
+pub floor-step : (v b k n m : ℕ) → k ≡ suc n → m ≤ v * 2 ^ k → m ≤ (v * 2 + b) * 2 ^ n
+floor-step v b k n m e h =
+    let up : v * 2 * 2 ^ n ≤ (v * 2 + b) * 2 ^ n = mul-le-mul_right (2 ^ n) omega in
+    omega (up, mul_assoc v 2 (2 ^ n), ap (λ p. v * p) (ap (λ j. 2 ^ j) e ∙ pow-succ' 2 n), h)
+
+-- ---- reading one after the other
+
+pub walk-done : {A : Type 0} (a : A) (s : Place) → walk (done a) s ≡ record { value = a; place = s }
+unfolding walk
+walk-done a s = refl
+
+-- What a tree gave leads on to what comes behind it.
+pub reads-then : {A B : Type 0} (t : Tree A) (f : A → Tree B) (old new : Source) (v : A) → Reads t old new v →
+    walk (bind t f) (place old) ≡ walk (f v) (place new)
+reads-then t f old new v h = walk-bind t f (place old) ∙ ap (λ r. walk (f r.value) r.place) h
+
+pub reads-bit : {B : Type 0} (p : ℕ) (f : Bool → Tree B) (old new : Source) (b : Bool) → Reads (bit p) old new b →
+    walk (ask p f) (place old) ≡ walk (f b) (place new)
+reads-bit p f old new b h = reads-then (bit p) f old new b h
+
+pub reads-done : {A : Type 0} (a : A) (s : Source) → Reads (done a) s s a
+reads-done a s = walk-done a (place s)
+
+pub climb-next : (n base rate v : ℕ) (t : List ℕ) (old new : Source) (b : Bool) → Reads (bit (p_of (get_or t (base + v) 0))) old new b →
+    walk (climb (suc n) base rate v t) (place old)
+      ≡ walk (climb n base rate (v * 2 + num b) (set t (base + v) (adapt (get_or t (base + v) 0) b rate))) (place new)
+unfolding climb
+climb-next n base rate v t old new b h =
+    reads-bit (p_of (get_or t (base + v) 0)) (λ b. climb n base rate (v * 2 + num b) (set t (base + v) (adapt (get_or t (base + v) 0) b rate))) old new b h
+
+pub climb-end : (base rate v : ℕ) (t : List ℕ) (s : Place) → walk (climb 0 base rate v t) s ≡ record { value = (v, t); place = s }
+unfolding climb walk
+climb-end base rate v t s = refl
+
+pub even-next : (n v : ℕ) (old new : Source) (b : Bool) → Reads (bit 2048) old new b →
+    walk (even (suc n) v) (place old) ≡ walk (even n (v * 2 + num b)) (place new)
+unfolding even
+even-next n v old new b h = reads-bit 2048 (λ b. even n (v * 2 + num b)) old new b h
+
+pub even-end : (v : ℕ) (s : Place) → walk (even 0 v) s ≡ record { value = v; place = s }
+unfolding even walk
+even-end v s = refl
+
+pub reads-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s0 s1 s2 : Source) (a : A) (b : B) → Reads t s0 s1 a → Reads (f a) s1 s2 b → Reads (bind t f) s0 s2 b
+reads-bind t f s0 s1 s2 a b h i = reads-then t f s0 s1 a h ∙ i
+
+pub reads-number : (ctx : ℕ) (c : Numbers) (s0 s1 s2 s3 : Source) (a : ℕ) (len top : List ℕ) (k two first left v r : ℕ) → k ≡ a - 64 → two ≡ least (k - 1) 2 →
+    left ≡ k - 1 - least (k - 1) 2 → r ≡ cond (eqb k 0) 0 v → Reads (climb 6 (ctx * 64) 4 1 c.len) s0 s1 (a, len) →
+    Reads (climb two ((ctx * 64 + k) * 4) 5 1 c.top) s1 s2 (first, top) → Reads (even left first) s2 s3 v → Reads (number ctx c) s0 s3 (r, record { len = len; top = top })
+unfolding number
+reads-number ctx c s0 s1 s2 s3 a len top k two first left v r ek e2 el er h1 h2 h3 =
+    let last : Reads (done (cond (eqb k 0) 0 v, record { len = len; top = top })) s3 s3 (r, record { len = len; top = top }) =
+          reads-done _ s3 ∙ ap (λ r. record { value = (r, record { len = len; top = top }); place = place s3 }) (sym er) in
+    let two_bits : Reads (climb (least (k - 1) 2) ((ctx * 64 + k) * 4) 5 1 c.top) s1 s2 (first, top) =
+          ap (λ n. walk (climb n ((ctx * 64 + k) * 4) 5 1 c.top) (place s1)) (sym e2) ∙ h2 in
+    let others : Reads (even (k - 1 - least (k - 1) 2) first) s2 s3 v = ap (λ n. walk (even n first) (place s2)) (sym el) ∙ h3 in
+    let rest : Reads (lower ctx len k c.top) s1 s3 (r, record { len = len; top = top }) =
+          reads-bind _ (λ (b : ℕ × List ℕ). bind (even (k - 1 - least (k - 1) 2) b.0) (λ v. done (cond (eqb k 0) 0 v, record { len = len; top = b.1 })))
+            s1 s2 s3 (first, top) (r, record { len = len; top = top }) two_bits
+            (reads-bind (even (k - 1 - least (k - 1) 2) first) (λ v. done (cond (eqb k 0) 0 v, record { len = len; top = top })) s2 s3 s3 v
+              (r, record { len = len; top = top }) others last) in
+    reads-bind (climb 6 (ctx * 64) 4 1 c.len) (λ (a : ℕ × List ℕ). lower ctx a.1 (a.0 - 64) c.top) s0 s1 s3 (a, len) (r, record { len = len; top = top }) h1
+      (ap (λ k. walk (lower ctx len k c.top) (place s1)) (sym ek) ∙ rest)

@@ -1,0 +1,405 @@
+-- Pictures whose channels come from hidden planes: `lt_side` of prototype/fast/lattice.h, as far as it restores, as the tree of its decisions.
+
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+pub use Rattle.choices.specs as choices
+pub from Prim.Native.Nat use min
+from Rattle.choices.specs use Reads, Tree, bind, counted, done, number, place as stands, reads-bind, reads-done, reads-then, walk, walk-bind
+from Rattle.choices.types use Source
+from Rattle.lattice.types use Fill, Half, Halves, How, Map, Net, Others, Plane, Whole
+from Rattle.numbers.specs use size, starts
+from Rattle.numbers.types use Numbers
+from RattleGenerated.Prelude use not, ⊤
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub count : List ℕ → ℕ → ℕ
+count l i = get_or l i 0
+
+abbrev pub fresh : ⊤ → Numbers
+fresh _ = record { len = starts 4096; top = replicate 16384 30000 }
+
+-- ---- the tables
+
+abbrev pub signed : ℕ → ℕ
+signed v = cond (eqb (v % 2) 1) (18446744073709551615 - v / 2) (v / 2)
+
+-- To the nearest whole number of 16ths, and to the even one of two that are as near.
+abbrev pub rounded : ℕ → ℕ
+rounded t = cond (ltb 8 (t % 16) || (eqb (t % 16) 8 && eqb (t / 16 % 2) 1)) (t / 16 + 1) (t / 16)
+
+abbrev pub word : ℕ
+word = 18446744073709551616
+
+-- The line at the value number v of a plane whose least one is low, less 2^31: 2^56 is added so that it isn't below 0, which the last 32 bits don't show.
+unfoldable pub line : (slope add low v : ℕ) → ℕ
+line slope add low v = rounded (((slope * (((low + word - 2147483648) % word + v) % word) % word + add) % word + 72057594037927936) % word) % 4294967296
+
+abbrev pub bent : ℕ → ℕ
+bent z = let u = signed z % 65536 in cond (ltb u 32768) (u * 64) (u * 64 + 4290772992)
+
+-- n more entries, from the value number v on. The two numbers before had so many bits.
+unfoldable pub table : (n v before last : ℕ) → (ℕ → ℕ) → Numbers → List ℕ → Tree (Numbers × List ℕ)
+table zero v before last f c all = done (c, all)
+table (suc n) v before last f c all =
+    bind (number (min ((before + last + 1) / 2) 63) c) (λ r. table n (suc v) last (size r.0) f r.1 (all ++ [ (f v + bent r.0) % 4294967296 ]))
+
+abbrev pub table_of : Map → ℕ → Numbers → List ℕ → Tree (Numbers × List ℕ)
+table_of map j c all = table (count map.sizes (j % 3)) 0 0 0 (line (count map.slopes j) (cond (eqb (j % 3) 0) (count map.adds (j / 3)) 0) (count map.lows (j % 3))) c all
+
+unfoldable pub tables_from : (n j : ℕ) → Map → Numbers → List ℕ → Tree (List ℕ)
+tables_from zero j map c all = done all
+tables_from (suc n) j map c all = bind (table_of map j c all) (λ r. tables_from n (suc j) map r.0 r.1)
+
+abbrev pub tables : Map → Tree (List ℕ)
+tables map = tables_from 9 0 map (fresh tt) []
+
+abbrev pub place : (v low n : ℕ) → ℕ
+place v low n = min (v - low) (n - 1)
+
+abbrev pub shown : ℕ → ℕ
+shown sum = cond (leb 2147483648 sum) 0 (min (sum / 65536) 255)
+
+-- Channel c for the entries i, j and k, of which each plane has so many.
+unfoldable pub color : List ℕ → List ℕ → (c i j k : ℕ) → ℕ
+color t sizes c i j k =
+    let a = count sizes 0 in
+    let b = a + count sizes 1 in
+    let from = c * (b + count sizes 2) in shown (((count t (from + i) + count t (from + a + j)) % 4294967296 + count t (from + b + k)) % 4294967296)
+
+-- ---- planes that are filled in
+
+abbrev pub half_way : (a b r : ℕ) → ℕ
+half_way a b r = cond (eqb r 2) a ((a + b + r) / 2)
+
+abbrev pub middle : (a b c d r : ℕ) → ℕ
+middle a b c d r =
+    cond (ltb r 4) ((a + b + c + d + r) / 4)
+      (cond (eqb r 20) a
+        (let o = (r - 4) % 8 in half_way (half_way a (cond (ltb r 12) b c) (o % 2)) (half_way (cond (ltb r 12) c b) d (o % 2)) (o / 2 % 2)))
+
+-- That a way of filling in is one of those that there are.
+abbrev pub Known : How → Type 0
+Known how = (how.across ≤ 2) × (how.down ≤ 2) × (how.both ≤ 20)
+
+-- Pixel q of the cell in row cy and column cx: a real one for q = 0, and otherwise what the real ones nearby foretell.
+unfoldable pub foretold : Half → Net → (cy cx q : ℕ) → ℕ
+foretold h net cy cx q =
+    let v = h.plane.vals in
+    let w = (net.w + 1 - net.px) / 2 in
+    let rows = (net.rows + 1 - net.py) / 2 in
+    let up = min (cy - net.py) (rows - 1) * w in
+    let left = min (cx - net.px) (w - 1) in
+    let down = min (cy + 1 - net.py) (rows - 1) * w in
+    let right = min (cx + 1 - net.px) (w - 1) in
+    let a = count v (up + left) in
+    let o = cond (eqb q 0) a
+              (cond (eqb q 1) (half_way a (count v (up + right)) h.how.across)
+                (cond (eqb q 2) (half_way a (count v (down + left)) h.how.down)
+                  (middle a (count v (up + right)) (count v (down + left)) (count v (down + right)) h.how.both))) in
+    (h.plane.from + o) % 4294967296
+
+unfoldable pub inside : Net → (cy cx q : ℕ) → Bool
+inside net cy cx q =
+    let y = cy * 2 + q / 2 in let x = cx * 2 + q % 2 in leb net.py y && leb net.px x && ltb (y - net.py) net.rows && ltb (x - net.px) net.w
+
+unfoldable pub write : Half → Half → Net → (cy cx q d1 d2 : ℕ) → Fill → Fill
+write a b net cy cx q d1 d2 f =
+    let i = (cy * 2 + q / 2 - net.py) * net.w + (cx * 2 + q % 2 - net.px) in
+    cond (inside net cy cx q)
+      (record f {
+        one = set f.one i (place ((foretold a net cy cx q + d1) % 4294967296) a.low a.size);
+        two = set f.two i (place ((foretold b net cy cx q + d2) % 4294967296) b.low b.size);
+      }) f
+
+abbrev pub gap_of : Bool → ℕ → ℕ
+gap_of minus z = let d = (z % 4294967296 + 1) % 4294967296 in cond minus ((4294967296 - d) % 4294967296) d
+
+-- How far it is: a sign, and the number less 1.
+abbrev pub off : (at i n : ℕ) → Fill → List ℕ → Tree (ℕ × ℕ × Fill)
+off at i n f parts = bind (counted (at + i * 8 + 7) 5 parts) (λ m. bind (number i f.miss) (λ z. done (gap_of m.0 z.0, suc n, record f { parts = m.1; miss = z.1 })))
+
+-- How far a pixel is from what is foretold, and how many of the cell are off up to it.
+unfoldable pub miss : (at i : ℕ) → Bool → ℕ → Fill → Tree (ℕ × ℕ × Fill)
+miss at i also n f = bind (counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) (λ h. cond h.0 (off at i n f h.1) (done (0, n, record f { parts = h.1 })))
+
+-- Both planes at one pixel, if any of the cell is off.
+abbrev pub misses : Bool → (j n : ℕ) → Fill → Tree (ℕ × ℕ × ℕ × Fill)
+misses any j n f =
+    cond any (bind (miss (j * 16) 0 false n f) (λ a. bind (miss (j * 16) 1 (not (eqb a.0 0)) a.1 a.2) (λ b. done (a.0, b.0, b.1, b.2)))) (done (0, 0, n, f))
+
+-- k more pixels of a cell from q on, of which j were inside.
+unfoldable pub pixels : (k q : ℕ) → Half → Half → Net → (cy cx : ℕ) → Bool → (j n : ℕ) → Fill → Tree (ℕ × Fill)
+pixels zero q a b net cy cx any j n f = done (n, f)
+pixels (suc k) q a b net cy cx any j n f =
+    cond (inside net cy cx q) (bind (misses any j n f) (λ m. pixels k (suc q) a b net cy cx any (suc j) m.2 (write a b net cy cx q m.0 m.1 m.3)))
+      (pixels k (suc q) a b net cy cx any j n f)
+
+abbrev pub anything : Bool → ℕ → List ℕ → Tree (Bool × List ℕ)
+anything some ctx t = cond some (counted ctx 5 t) (done (false, t))
+
+-- The number of a cell that are off, but at most 3.
+abbrev pub last_of : Tree (ℕ × Fill) → Tree (ℕ × Fill)
+last_of t = bind t (λ r. done (min r.0 3, r.1))
+
+unfoldable pub cell : Half → Half → Net → (cy cx ctx : ℕ) → Fill → Tree (ℕ × Fill)
+cell a b net cy cx ctx f =
+    let g = write a b net cy cx 0 0 0 f in
+    bind (anything (inside net cy cx 1 || (inside net cy cx 2 || inside net cy cx 3)) ctx g.cells) (λ any.
+      last_of (pixels 3 1 a b net cy cx any.0 0 0 (record g { cells = any.1 })))
+
+abbrev pub Threes : List ℕ → Type 0
+Threes l = (i : ℕ) → count l i ≤ 3
+
+unfoldable pub context : List ℕ → List ℕ → ℕ → ℕ
+context now above cx =
+    cond (ltb 0 cx) (count now (cx - 1)) 0 + count above cx * 4 + count above (cx + 1) * 16 + cond (ltb 0 cx) (count above (cx - 1)) 0 * 64
+
+unfoldable pub cells : (n cx : ℕ) → Half → Half → Net → ℕ → List ℕ → List ℕ → Fill → Tree (List ℕ × Fill)
+cells zero cx a b net cy above now f = done (now, f)
+cells (suc n) cx a b net cy above now f = bind (cell a b net cy cx (context now above cx) f) (λ r. cells n (suc cx) a b net cy above (now ++ [ r.0 ]) r.1)
+
+unfoldable pub fill_from : (n cy : ℕ) → Half → Half → Net → List ℕ → Fill → Tree Fill
+fill_from zero cy a b net above f = done f
+fill_from (suc n) cy a b net above f = bind (cells (net.w / 2 + 1) 0 a b net cy above [] f) (λ r. fill_from n (suc cy) a b net r.0 r.1)
+
+abbrev pub fill : Half → Half → Net → Tree Fill
+fill a b net =
+    fill_from (net.rows / 2 + 1) 0 a b net []
+      (record { cells = replicate 256 3000; parts = replicate 48 30000; miss = fresh tt; one = replicate (net.w * net.rows) 0; two = replicate (net.w * net.rows) 0 })
+
+-- ---- the picture
+
+unfoldable pub places : (from low n : ℕ) → List ℕ → List ℕ
+places from low n [] = []
+places from low n (v ∷ l) = place ((from + v) % 4294967296) low n ∷ places from low n l
+
+unfoldable pub colors : (t sizes one two three : List ℕ) → ℕ → List ℕ
+colors t sizes one two three zero = []
+colors t sizes one two three (suc n) =
+    colors t sizes one two three n ++ [
+      color t sizes 0 (count one n) (count two n) (count three n), color t sizes 1 (count one n) (count two n) (count three n), color t sizes 2 (count one n) (count two n) (count three n)
+      ]
+
+unfoldable pub mend : (i k : ℕ) → Numbers → List ℕ → Tree (Numbers × List ℕ)
+mend i k c out = bind (number k c) (λ z. done (z.1, set out i ((count out i + signed z.0 % 256) % 256)))
+
+abbrev pub mend_all : ℕ → Numbers → List ℕ → Tree (Numbers × List ℕ)
+mend_all at c out = bind (mend (at * 3) 0 c out) (λ a. bind (mend (at * 3 + 1) 1 a.0 a.1) (λ b. mend (at * 3 + 2) 2 b.0 b.1))
+
+-- Up to k more pixels that no point makes, from pixel `at` on.
+unfoldable pub mended : (k at n : ℕ) → Numbers → List ℕ → Tree (List ℕ)
+mended zero at n c out = done out
+mended (suc k) at n c out =
+    bind (number 20 c) (λ gap. cond (leb (n - at) gap.0) (done out) (bind (mend_all (at + gap.0) gap.1 out) (λ r. mended k (suc (at + gap.0)) n r.0 r.1)))
+
+abbrev pub Fine : Others → Type 0
+Fine (Whole a b) = ⊤
+Fine (Halves a b) = Known a.how × Known b.how
+
+abbrev pub both : Map → Others → Net → Tree (List ℕ × List ℕ)
+both map (Whole a b) net = done (places a.from (count map.lows 1) (count map.sizes 1) a.vals, places b.from (count map.lows 2) (count map.sizes 2) b.vals)
+both map (Halves a b) net = bind (fill a b net) (λ f. done (f.one, f.two))
+
+unfoldable pub picture : Map → Plane → Others → Net → Tree (List ℕ)
+picture map first others net =
+    bind (tables map) (λ t.
+      bind (both map others net) (λ o.
+        mended (suc (net.w * net.rows)) 0 (net.w * net.rows) (fresh tt)
+          (colors t map.sizes (places first.from (count map.lows 0) (count map.sizes 0) first.vals) o.0 o.1 (net.w * net.rows))))
+
+-- ---- one step after the other
+
+pub table-next : (n v before last : ℕ) (f : ℕ → ℕ) (c d : Numbers) (z : ℕ) (all : List ℕ) (s0 s1 : Source) → Reads (number (min ((before + last + 1) / 2) 63) c) s0 s1 (z, d) →
+    walk (table (suc n) v before last f c all) (stands s0) ≡ walk (table n (suc v) last (size z) f d (all ++ [ (f v + bent z) % 4294967296 ])) (stands s1)
+unfolding table
+table-next n v before last f c d z all s0 s1 h =
+    reads-then (number (min ((before + last + 1) / 2) 63) c) (λ r. table n (suc v) last (size r.0) f r.1 (all ++ [ (f v + bent r.0) % 4294967296 ])) s0 s1 (z, d) h
+
+pub table-none : (v before last : ℕ) (f : ℕ → ℕ) (c : Numbers) (all : List ℕ) (s : Source) → Reads (table 0 v before last f c all) s s (c, all)
+unfolding table
+table-none v before last f c all s = reads-done (c, all) s
+
+pub tables-next : (n j : ℕ) (map : Map) (c d : Numbers) (all new : List ℕ) (s0 s1 : Source) → Reads (table_of map j c all) s0 s1 (d, new) →
+    walk (tables_from (suc n) j map c all) (stands s0) ≡ walk (tables_from n (suc j) map d new) (stands s1)
+unfolding tables_from
+tables-next n j map c d all new s0 s1 h = reads-then (table_of map j c all) (λ r. tables_from n (suc j) map r.0 r.1) s0 s1 (d, new) h
+
+pub tables-none : (j : ℕ) (map : Map) (c : Numbers) (all : List ℕ) (s : Source) → Reads (tables_from 0 j map c all) s s all
+unfolding tables_from
+tables-none j map c all s = reads-done all s
+
+pub cells-next : (n cx : ℕ) (a b : Half) (net : Net) (cy : ℕ) (above now : List ℕ) (f g : Fill) (r : ℕ) (s0 s1 : Source) →
+    Reads (cell a b net cy cx (context now above cx) f) s0 s1 (r, g) →
+    walk (cells (suc n) cx a b net cy above now f) (stands s0) ≡ walk (cells n (suc cx) a b net cy above (now ++ [ r ]) g) (stands s1)
+unfolding cells
+cells-next n cx a b net cy above now f g r s0 s1 h =
+    reads-then (cell a b net cy cx (context now above cx) f) (λ r. cells n (suc cx) a b net cy above (now ++ [ r.0 ]) r.1) s0 s1 (r, g) h
+
+pub cells-none : (cx : ℕ) (a b : Half) (net : Net) (cy : ℕ) (above now : List ℕ) (f : Fill) (s : Source) → Reads (cells 0 cx a b net cy above now f) s s (now, f)
+unfolding cells
+cells-none cx a b net cy above now f s = reads-done (now, f) s
+
+pub fill-next : (n cy : ℕ) (a b : Half) (net : Net) (above now : List ℕ) (f g : Fill) (s0 s1 : Source) → Reads (cells (net.w / 2 + 1) 0 a b net cy above [] f) s0 s1 (now, g) →
+    walk (fill_from (suc n) cy a b net above f) (stands s0) ≡ walk (fill_from n (suc cy) a b net now g) (stands s1)
+unfolding fill_from
+fill-next n cy a b net above now f g s0 s1 h = reads-then (cells (net.w / 2 + 1) 0 a b net cy above [] f) (λ r. fill_from n (suc cy) a b net r.0 r.1) s0 s1 (now, g) h
+
+pub fill-none : (cy : ℕ) (a b : Half) (net : Net) (above : List ℕ) (f : Fill) (s : Source) → Reads (fill_from 0 cy a b net above f) s s f
+unfolding fill_from
+fill-none cy a b net above f s = reads-done f s
+
+pub colors-next : (t sizes one two three : List ℕ) (n : ℕ) →
+    colors t sizes one two three (suc n)
+      ≡ colors t sizes one two three n ++ [
+          color t sizes 0 (count one n) (count two n) (count three n), color t sizes 1 (count one n) (count two n) (count three n), color t sizes 2 (count one n) (count two n) (count three n)
+          ]
+unfolding colors
+colors-next t sizes one two three n = refl
+
+pub colors-none : (t sizes one two three : List ℕ) → colors t sizes one two three 0 ≡ []
+unfolding colors
+colors-none t sizes one two three = refl
+
+-- What is done with a gap: it leads behind the last pixel, or to one that is changed.
+abbrev pub mended_by : (k at n gap : ℕ) → Numbers → List ℕ → Tree (List ℕ)
+mended_by k at n gap c out = cond (leb (n - at) gap) (done out) (bind (mend_all (at + gap) c out) (λ r. mended k (suc (at + gap)) n r.0 r.1))
+
+pub mended-gap : (k at n gap : ℕ) (c d : Numbers) (out : List ℕ) (s0 s1 : Source) → Reads (number 20 c) s0 s1 (gap, d) →
+    walk (mended (suc k) at n c out) (stands s0) ≡ walk (mended_by k at n gap d out) (stands s1)
+unfolding mended
+mended-gap k at n gap c d out s0 s1 h = reads-then (number 20 c) (λ gap. mended_by k at n gap.0 gap.1 out) s0 s1 (gap, d) h
+
+pub mended-ends : (k at n gap : ℕ) (c d : Numbers) (out : List ℕ) (s0 s1 : Source) → Reads (number 20 c) s0 s1 (gap, d) → n - at ≤ gap → Reads (mended (suc k) at n c out) s0 s1 out
+mended-ends k at n gap c d out s0 s1 h e =
+    mended-gap k at n gap c d out s0 s1 h
+      ∙ ap (λ b. walk (cond b (done out) (bind (mend_all (at + gap) d out) (λ r. mended k (suc (at + gap)) n r.0 r.1))) (stands s1)) ((leb-eq-true_iff (n - at) gap).1 e)
+      ∙ reads-done out s1
+
+pub mended-next : (k at n gap : ℕ) (c d e : Numbers) (out new : List ℕ) (s0 s1 s2 : Source) → Reads (number 20 c) s0 s1 (gap, d) → gap < n - at →
+    Reads (mend_all (at + gap) d out) s1 s2 (e, new) → walk (mended (suc k) at n c out) (stands s0) ≡ walk (mended k (suc (at + gap)) n e new) (stands s2)
+mended-next k at n gap c d e out new s0 s1 s2 h lt m =
+    mended-gap k at n gap c d out s0 s1 h
+      ∙ ap (λ b. walk (cond b (done out) (bind (mend_all (at + gap) d out) (λ r. mended k (suc (at + gap)) n r.0 r.1))) (stands s1)) ((leb-eq-false_iff (n - at) gap).1 lt)
+      ∙ reads-then (mend_all (at + gap) d out) (λ r. mended k (suc (at + gap)) n r.0 r.1) s1 s2 (e, new) m
+
+pub mended-none : (at n : ℕ) (c : Numbers) (out : List ℕ) (s : Source) → Reads (mended 0 at n c out) s s out
+unfolding mended
+mended-none at n c out s = reads-done out s
+
+pub miss-none : (at i : ℕ) (also : Bool) (n : ℕ) (f : Fill) (parts : List ℕ) (s0 s1 : Source) →
+    Reads (counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) s0 s1 (false, parts) → Reads (miss at i also n f) s0 s1 (0, n, record f { parts = parts })
+unfolding miss
+miss-none at i also n f parts s0 s1 h =
+    reads-then (counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) (λ h. cond h.0 (off at i n f h.1) (done (0, n, record f { parts = h.1 }))) s0 s1 (false, parts) h
+      ∙ reads-done (0, n, record f { parts = parts }) s1
+
+pub miss-some : (at i : ℕ) (also : Bool) (n : ℕ) (f : Fill) (one two : List ℕ) (m : Bool) (z : ℕ) (c : Numbers) (s0 s1 s2 s3 : Source) →
+    Reads (counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) s0 s1 (true, one) → Reads (counted (at + i * 8 + 7) 5 one) s1 s2 (m, two) → Reads (number i f.miss) s2 s3 (z, c) →
+    Reads (miss at i also n f) s0 s3 (gap_of m z, suc n, record f { parts = two; miss = c })
+unfolding miss
+miss-some at i also n f one two m z c s0 s1 s2 s3 h1 h2 h3 =
+    reads-then (counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) (λ h. cond h.0 (off at i n f h.1) (done (0, n, record f { parts = h.1 }))) s0 s1 (true, one) h1
+      ∙ reads-then (counted (at + i * 8 + 7) 5 one) (λ m. bind (number i f.miss) (λ z. done (gap_of m.0 z.0, suc n, record f { parts = m.1; miss = z.1 }))) s1 s2 (m, two) h2
+      ∙ reads-then (number i f.miss) (λ z. done (gap_of m z.0, suc n, record f { parts = two; miss = z.1 })) s2 s3 (z, c) h3
+      ∙ reads-done (gap_of m z, suc n, record f { parts = two; miss = c }) s3
+
+pub mend-is : (i k : ℕ) (c d : Numbers) (out : List ℕ) (z : ℕ) (s0 s1 : Source) → Reads (number k c) s0 s1 (z, d) →
+    Reads (mend i k c out) s0 s1 (d, set out i ((count out i + signed z % 256) % 256))
+unfolding mend
+mend-is i k c d out z s0 s1 h =
+    reads-then (number k c) (λ z. done (z.1, set out i ((count out i + signed z.0 % 256) % 256))) s0 s1 (z, d) h ∙ reads-done (d, set out i ((count out i + signed z % 256) % 256)) s1
+
+pub mend-all : (at : ℕ) (c0 c1 c2 c3 : Numbers) (l0 l1 l2 l3 : List ℕ) (s0 s1 s2 s3 : Source) → Reads (mend (at * 3) 0 c0 l0) s0 s1 (c1, l1) → Reads (mend (at * 3 + 1) 1 c1 l1) s1 s2 (c2, l2) →
+    Reads (mend (at * 3 + 2) 2 c2 l2) s2 s3 (c3, l3) → Reads (mend_all at c0 l0) s0 s3 (c3, l3)
+mend-all at c0 c1 c2 c3 l0 l1 l2 l3 s0 s1 s2 s3 h1 h2 h3 =
+    reads-then (mend (at * 3) 0 c0 l0) (λ a. bind (mend (at * 3 + 1) 1 a.0 a.1) (λ b. mend (at * 3 + 2) 2 b.0 b.1)) s0 s1 (c1, l1) h1
+      ∙ reads-then (mend (at * 3 + 1) 1 c1 l1) (λ b. mend (at * 3 + 2) 2 b.0 b.1) s1 s2 (c2, l2) h2 ∙ h3
+
+pub misses-none : (j n : ℕ) (f : Fill) (s : Source) → Reads (misses false j n f) s s (0, 0, n, f)
+misses-none j n f s = reads-done (0, 0, n, f) s
+
+pub misses-some : (j n : ℕ) (f g h : Fill) (one two m m2 : ℕ) (s0 s1 s2 : Source) → Reads (miss (j * 16) 0 false n f) s0 s1 (one, m, g) →
+    Reads (miss (j * 16) 1 (not (eqb one 0)) m g) s1 s2 (two, m2, h) → Reads (misses true j n f) s0 s2 (one, two, m2, h)
+misses-some j n f g h one two m m2 s0 s1 s2 h1 h2 =
+    reads-then (miss (j * 16) 0 false n f) (λ a. bind (miss (j * 16) 1 (not (eqb a.0 0)) a.1 a.2) (λ b. done (a.0, b.0, b.1, b.2))) s0 s1 (one, m, g) h1
+      ∙ reads-then (miss (j * 16) 1 (not (eqb one 0)) m g) (λ b. done (one, b.0, b.1, b.2)) s1 s2 (two, m2, h) h2 ∙ reads-done (one, two, m2, h) s2
+
+pub pixels-in : (k q : ℕ) (a b : Half) (net : Net) (cy cx : ℕ) (any : Bool) (j n : ℕ) (f g : Fill) (one two m : ℕ) (s0 s1 : Source) → inside net cy cx q ≡ true →
+    Reads (misses any j n f) s0 s1 (one, two, m, g) →
+    walk (pixels (suc k) q a b net cy cx any j n f) (stands s0) ≡ walk (pixels k (suc q) a b net cy cx any (suc j) m (write a b net cy cx q one two g)) (stands s1)
+unfolding pixels
+pixels-in k q a b net cy cx any j n f g one two m s0 s1 i h =
+    let F : ℕ × ℕ × ℕ × Fill → Tree (ℕ × Fill) = λ m. pixels k (suc q) a b net cy cx any (suc j) m.2 (write a b net cy cx q m.0 m.1 m.3) in
+    ap (λ b'. walk (cond b' (bind (misses any j n f) F) (pixels k (suc q) a b net cy cx any j n f)) (stands s0)) i
+      ∙ reads-then (misses any j n f) F s0 s1 (one, two, m, g) h
+
+pub pixels-out : (k q : ℕ) (a b : Half) (net : Net) (cy cx : ℕ) (any : Bool) (j n : ℕ) (f : Fill) (s : Source) → inside net cy cx q ≡ false →
+    walk (pixels (suc k) q a b net cy cx any j n f) (stands s) ≡ walk (pixels k (suc q) a b net cy cx any j n f) (stands s)
+unfolding pixels
+pixels-out k q a b net cy cx any j n f s i =
+    let F : ℕ × ℕ × ℕ × Fill → Tree (ℕ × Fill) = λ m. pixels k (suc q) a b net cy cx any (suc j) m.2 (write a b net cy cx q m.0 m.1 m.3) in
+    ap (λ b'. walk (cond b' (bind (misses any j n f) F) (pixels k (suc q) a b net cy cx any j n f)) (stands s)) i
+
+pub pixels-none : (q : ℕ) (a b : Half) (net : Net) (cy cx : ℕ) (any : Bool) (j n : ℕ) (f : Fill) (s : Source) → Reads (pixels 0 q a b net cy cx any j n f) s s (n, f)
+unfolding pixels
+pixels-none q a b net cy cx any j n f s = reads-done (n, f) s
+
+pub last-same : (t u : Tree (ℕ × Fill)) (s0 s1 : Source) → walk t (stands s0) ≡ walk u (stands s1) → walk (last_of t) (stands s0) ≡ walk (last_of u) (stands s1)
+last-same t u s0 s1 h =
+    let F : ℕ × Fill → Tree (ℕ × Fill) = λ r. done (min r.0 3, r.1) in walk-bind t F (stands s0) ∙ ap (λ r. walk (F r.value) r.place) h ∙ sym (walk-bind u F (stands s1))
+
+pub last-is : (t : Tree (ℕ × Fill)) (s0 s1 : Source) (n : ℕ) (f : Fill) → Reads t s0 s1 (n, f) → Reads (last_of t) s0 s1 (min n 3, f)
+last-is t s0 s1 n f h = reads-then t (λ r. done (min r.0 3, r.1)) s0 s1 (n, f) h ∙ reads-done (min n 3, f) s1
+
+pub cell-begins : (a b : Half) (net : Net) (cy cx ctx : ℕ) (f : Fill) (any : Bool) (l : List ℕ) (s0 s1 : Source) →
+    Reads (anything (inside net cy cx 1 || (inside net cy cx 2 || inside net cy cx 3)) ctx (write a b net cy cx 0 0 0 f).cells) s0 s1 (any, l) →
+    walk (cell a b net cy cx ctx f) (stands s0) ≡ walk (last_of (pixels 3 1 a b net cy cx any 0 0 (record (write a b net cy cx 0 0 0 f) { cells = l }))) (stands s1)
+unfolding cell
+cell-begins a b net cy cx ctx f any l s0 s1 h =
+    reads-then (anything (inside net cy cx 1 || (inside net cy cx 2 || inside net cy cx 3)) ctx (write a b net cy cx 0 0 0 f).cells)
+      (λ any. last_of (pixels 3 1 a b net cy cx any.0 0 0 (record (write a b net cy cx 0 0 0 f) { cells = any.1 }))) s0 s1 (any, l) h
+
+-- One more that is at most 3.
+pub threes-append : (l : List ℕ) (r : ℕ) → Threes l → r ≤ 3 → Threes (l ++ [ r ])
+threes-append [] r h le zero = le
+threes-append [] r h le (suc i) = omega
+threes-append (x ∷ l) r h le zero = h 0
+threes-append (x ∷ l) r h le (suc i) = threes-append l r (λ i. h (suc i)) le i
+
+pub places-next : (from low n v : ℕ) (l : List ℕ) → places from low n (v ∷ l) ≡ place ((from + v) % 4294967296) low n ∷ places from low n l
+unfolding places
+places-next from low n v l = refl
+
+pub places-none : (from low n : ℕ) → places from low n [] ≡ []
+unfolding places
+places-none from low n = refl
+
+pub picture-begins : (map : Map) (first : Plane) (others : Others) (net : Net) (t two three : List ℕ) (s0 s1 s2 : Source) → Reads (tables map) s0 s1 t → Reads (both map others net) s1 s2 (two, three) →
+    walk (picture map first others net) (stands s0)
+      ≡ walk
+          (mended (suc (net.w * net.rows)) 0 (net.w * net.rows) (fresh tt)
+            (colors t map.sizes (places first.from (count map.lows 0) (count map.sizes 0) first.vals) two three (net.w * net.rows))) (stands s2)
+unfolding picture
+picture-begins map first others net t two three s0 s1 s2 h1 h2 =
+    let F : List ℕ → List ℕ × List ℕ → Tree (List ℕ) = λ t o.
+          mended (suc (net.w * net.rows)) 0 (net.w * net.rows) (fresh tt)
+            (colors t map.sizes (places first.from (count map.lows 0) (count map.sizes 0) first.vals) o.0 o.1 (net.w * net.rows)) in
+    reads-then (tables map) (λ t. bind (both map others net) (F t)) s0 s1 t h1 ∙ reads-then (both map others net) (F t) s1 s2 (two, three) h2
+
+pub both-whole : (map : Map) (others : Others) (net : Net) (a b : Plane) (two three : List ℕ) (s : Source) → others ≡ Whole a b → two ≡ places a.from (count map.lows 1) (count map.sizes 1) a.vals →
+    three ≡ places b.from (count map.lows 2) (count map.sizes 2) b.vals → Reads (both map others net) s s (two, three)
+both-whole map others net a b two three s e h2 h3 =
+    ap (λ o. walk (both map o net) (stands s)) e ∙ reads-done (places a.from (count map.lows 1) (count map.sizes 1) a.vals, places b.from (count map.lows 2) (count map.sizes 2) b.vals) s
+      ∙ ap (λ l. record { value = (l, places b.from (count map.lows 2) (count map.sizes 2) b.vals); place = stands s }) (sym h2)
+      ∙ ap (λ l. record { value = (two, l); place = stands s }) (sym h3)
+
+pub both-halves : (map : Map) (others : Others) (net : Net) (a b : Half) (f : Fill) (s0 s1 : Source) → others ≡ Halves a b → Reads (fill a b net) s0 s1 f →
+    Reads (both map others net) s0 s1 (f.one, f.two)
+both-halves map others net a b f s0 s1 e h =
+    ap (λ o. walk (both map o net) (stands s0)) e ∙ reads-then (fill a b net) (λ f. done (f.one, f.two)) s0 s1 f h ∙ reads-done (f.one, f.two) s1

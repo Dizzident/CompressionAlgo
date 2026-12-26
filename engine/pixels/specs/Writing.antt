@@ -1,0 +1,197 @@
+-- Every sample can be coded: from whatever is known, some bits lead to it.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, ask, bind, done
+from Rattle.choices.specs.Writing use Path, Reach, p-below, reach-ask, reach-bind, reach-done, reach-less
+from Rattle.numbers.specs use p_of
+from Rattle.pixels.specs use
+    HALF, LOW, Same, broad, check, coded, count, entire, farther, first, found, frame, half, is_one, kept, learn, led, led-to, look, most_of, nearby, nearby_step, new, outside, sample, settle, steps-parts, tail, tail_step,
+    teach, teach-same, trail, value, walked, window
+from Rattle.pixels.types use Four, Frame, Look, Pixels, Spot, Step, Trail
+from RattleIeee.Float use Float
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, div-mul-le_self, le-div_iff_mul-le, one-le-pow, pow-add
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+coded-below : (p : Float) → coded p < 4096
+unfolding coded
+coded-below p = grind
+
+look-below : (x : Pixels) (q : Frame) (t : Step) (s : Spot) (d : ℕ) → (look x q t s d).odds < 4096
+unfolding look
+look-below x q t s d = coded-below _
+
+walked-reach : (x : Pixels) (q : Frame) (t : Step) (b b1 b2 b3 : Bool) → Reach 4 (walked x q t) (trail x q t b b1 b2 b3)
+unfolding walked
+walked-reach x q t b b1 b2 b3 = ([ b, b1, b2, b3 ], (look-below x q t _ 0, (look-below x q t _ 1, (look-below x q t _ 2, (look-below x q t _ 3, refl)))), omega)
+
+pub same-then : (x y z : Pixels) → Same x y → Same y z → Same x z
+same-then x y z a b = (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, b.3 ∙ a.3)
+
+learn-same : (x : Pixels) (t : Step) (w : Trail) → Same x (learn x t w)
+learn-same x t w =
+    let x1 = teach x t w.s w.v 0 w.b in
+    let x2 = teach x1 t w.s1 w.v1 1 w.b1 in
+    let x3 = teach x2 t w.s2 w.v2 2 w.b2 in
+    let x4 = teach x3 t w.s3 w.v3 3 w.b3 in
+    same-then x x1 x4 (teach-same x t w.s w.v 0 w.b)
+      (same-then x1 x2 x4 (teach-same x1 t w.s1 w.v1 1 w.b1) (same-then x2 x3 x4 (teach-same x2 t w.s2 w.v2 2 w.b2) (teach-same x3 t w.s3 w.v3 3 w.b3)))
+
+led-reach : (x : Pixels) (q : Frame) (t : Step) (h : ℕ) → Reach 4 (walked x q t) (led x q t h)
+unfolding led
+led-reach x q t h = walked-reach x q t (is_one (h / 8)) (is_one (h / 4)) (is_one (h / 2)) (is_one h)
+
+-- Four bits that aren't more than the largest.
+half-reach : (x : Pixels) (q : Frame) (t : Step) (h : ℕ) → h < 16 → h ≤ t.most → Reach 4 (half x q t) ((led x q t h).end, learn x t (led x q t h))
+unfolding half
+half-reach x q t h few most =
+    let w = led x q t h in
+    let stays : kept x q t w ≡ w = ap (λ b. cond b (led x q t t.most) w) ((ltb-eq-false_iff t.most w.end.lo).1 (omega ((led-to x q t h few).0, most))) in
+    let F : Trail → Tree (Spot × Pixels) = λ w. done ((kept x q t w).end, learn x t (kept x q t w)) in
+    reach-bind 4 0 (walked x q t) F w (w.end, learn x t w) (led-reach x q t h) (subst (λ (u : Trail). Reach {A = Spot × Pixels} 0 (done ((kept x q t w).end, learn x t (kept x q t w))) (u.end, learn x t u)) stays (reach-done 0 _))
+
+-- What a value leads to: itself, and predictors for the same kind of plane.
+abbrev pub Leads : Pixels → ℕ → Tree (ℕ × Pixels) → ℕ → Type 0
+Leads x n t v = (y : Pixels) × Reach n t (v, y) × Same x y
+
+-- That the largest value has no more bits than are asked for.
+abbrev pub Whole : Pixels → Type 0
+Whole x = (x.hi < 2 ^ (4 * x.steps)) × (x.steps ≤ 5)
+
+pub whole-same : (x y : Pixels) → Same x y → Whole x → Whole y
+whole-same x y s h = (subst (λ n. y.hi < 2 ^ (4 * n)) (sym s.1) (subst (λ n. n < 2 ^ (4 * x.steps)) (sym s.0) h.0), omega (h.1, s.1))
+
+over : (v hi p : ℕ) → 0 < p → v ≤ hi → v / p ≤ hi / p
+over v hi p some le = (le-div_iff_mul-le some).1 (omega (div-mul-le_self v p, le))
+
+-- The next four bits of a value that isn't above the largest aren't either.
+bounded : (top at u : ℕ) → at ≡ u / 16 → u ≤ top → u % 16 ≤ most_of top at
+bounded top at u e le = go (eqb at (top / 16)) refl
+  where
+    go : (b : Bool) → eqb at (top / 16) ≡ b → u % 16 ≤ cond b (top % 16) 15
+    go true s = omega ((eqb-eq-true_iff at (top / 16)).0 s, e, le)
+    go false s = omega
+
+tail-reach : (n : ℕ) (x : Pixels) (q : Frame) (act pred row at : ℕ) (low high : Float) (v : ℕ) → v ≤ x.hi → at ≡ v / 2 ^ (4 * n) → Leads x (4 * n) (tail n x q act pred row at low high) v
+unfolding tail
+tail-reach zero x q act pred row at low high v le e =
+    let is : at ≡ v = e ∙ (let d : v / 2 ^ (4 * 0) ≡ v = omega in d) in (x, subst (λ a. Reach 0 (done (at, x)) (a, x)) is (reach-done 0 (at, x)), (refl, refl, refl, refl))
+tail-reach (suc n) x q act pred row at low high v le e =
+    let p = 2 ^ (4 * n) in
+    let some : 0 < p = one-le-pow (4 * n) 2 omega in
+    let top = x.hi / p in
+    let h = v / p % 16 in
+    let t = tail_step n x act pred row at low high in
+    let up : 2 ^ (4 * suc n) ≡ p * 16 = ap (λ k. 2 ^ k) (let e : 4 * suc n ≡ 4 * n + 4 = omega in e) ∙ pow-add 2 (4 * n) 4 in
+    let above : at ≡ v / p / 16 = e ∙ ap (λ m. v / m) up ∙ sym (div-div-eq-div-mul v p 16) in
+    let less : v / p ≤ top = over v x.hi p some le in
+    let most : h ≤ most_of top at = bounded top at (v / p) above less in
+    let w = led x q t h in
+    let y = learn x t w in
+    let s = learn-same x t w in
+    let to = led-to x q t h omega in
+    let i = tail-reach n y q act pred (row + 2 ^ (4 * (x.steps - suc n))) (at * 16 + w.end.lo) w.end.a w.end.c v (omega (le, s.0)) (omega (to.0, above)) in
+    ( i.0
+    , reach-less (4 + 4 * n) (4 * suc n) (tail (suc n) x q act pred row at low high) (v, i.0) omega (reach-bind 4 (4 * n) (half x q t) (λ r. tail n r.1 q act pred (row + 2 ^ (4 * (x.steps - suc n))) (at * 16 + r.0.lo) r.0.a r.0.c) (w.end, y) (v, i.0) (half-reach x q t h omega most) i.1)
+    , same-then x y i.0 s i.2 )
+
+entire-reach : (x : Pixels) (q : Frame) (act pred v : ℕ) → v ≤ x.hi → Whole x → Leads x (4 * x.steps) (entire x q act pred) v
+unfolding entire
+entire-reach x q act pred v le fits = tail-reach x.steps x q act pred 0 0 LOW HALF v le (sym (div-eq_of_lt (omega (le, fits.0))))
+
+-- A value in the window around the prediction.
+nearby-reach : (x : Pixels) (q : Frame) (act pred v : ℕ) → v ≤ x.hi → window x.hi pred * 16 ≤ v → v - window x.hi pred * 16 < 256 → Leads x 8 (nearby x q act pred) v
+unfolding nearby
+nearby-reach x q act pred v le from to =
+    let f = window x.hi pred in
+    let t = nearby_step x act pred in
+    let h = v / 16 - f in
+    let few : h < 16 = omega (from, to) in
+    let w = led x q t h in
+    let y = learn x t w in
+    let s = learn-same x t w in
+    let row = x.near - 2 ^ (4 * (x.steps - 1)) in
+    let at : f + w.end.lo ≡ v / 2 ^ (4 * 1) = omega ((led-to x q t h few).0, from) in
+    let i = tail-reach 1 y q act pred row (f + w.end.lo) w.end.a w.end.c v (omega (le, s.0)) at in
+    ( i.0
+    , reach-bind 4 4 (half x q t) (λ r. tail 1 r.1 q act pred row (f + r.0.lo) r.0.a r.0.c) (w.end, y) (v, i.0) (half-reach x q t h few omega) i.1
+    , same-then x y i.0 s i.2 )
+
+-- The bit b, or none where it is taken for a 1.
+outside-reach : (x : Pixels) (act : ℕ) (b : Bool) → (o : Bool × Pixels) × Reach 1 (outside x act) o × Same x o.1 × ((o.0 ≡ b) ⊎ (o.0 ≡ true))
+unfolding outside
+outside-reach x act b = go (leb 3000 (count x.far act))
+  where
+    go : (c : Bool) →
+        (o : Bool × Pixels) × Reach 1 (cond c (done (true, x)) (ask (p_of (count x.far act)) (λ b. done (b, farther x act b)))) o × Same x o.1 × ((o.0 ≡ b) ⊎ (o.0 ≡ true))
+    go true = ((true, x), reach-done 1 (true, x), (refl, refl, refl, refl), inr refl)
+    go false =
+        ( (b, farther x act b), reach-ask 0 (p_of (count x.far act)) (λ b. done (b, farther x act b)) b (b, farther x act b) (p-below (count x.far act)) (reach-done 0 (b, farther x act b))
+        , (refl, refl, refl, refl), inl refl )
+
+check-same : (x : Pixels) (act pred v : ℕ) → Same x (check x act pred v)
+unfolding check
+check-same x act pred v = go (leb 3000 (count x.far act))
+  where
+    go : (c : Bool) → Same x (cond c (farther x act (ltb v (window x.hi pred * 16) || leb 256 (v - window x.hi pred * 16))) x)
+    go true = (refl, refl, refl, refl)
+    go false = (refl, refl, refl, refl)
+
+broad-reach : (x : Pixels) (q : Frame) (act pred v : ℕ) → v ≤ x.hi → Whole x → Leads x 21 (broad x q act pred) v
+unfolding broad
+broad-reach x q act pred v le fits =
+    let f = window x.hi pred * 16 in
+    let b = ltb v f || leb 256 (v - f) in
+    let o = outside-reach x act b in
+    let y = o.0.1 in
+    let r = which y o.0.0 (omega (le, o.2.0)) (whole-same x y o.2 fits) (known o.0.0 y o.2 o.3) in
+    let z = r.0 in
+    let G : ℕ × Pixels → Tree (ℕ × Pixels) = λ r. done (r.0, check r.1 act pred r.0) in
+    let end = check z act pred v in
+    ( end
+    , reach-bind 1 20 (outside x act) (λ o. bind (found o.1 o.0 q act pred) G) o.0 (v, end) o.1 (reach-bind 20 0 (found y o.0.0 q act pred) G (v, z) (v, end) r.1 (reach-done 0 (v, end)))
+    , same-then x y end o.2 (same-then y z end r.2 (check-same z act pred v)) )
+  where
+    known : (o : Bool) (y : Pixels) → Same x y → (o ≡ (ltb v (window x.hi pred * 16) || leb 256 (v - window x.hi pred * 16))) ⊎ (o ≡ true) →
+        (o ≡ true) ⊎ ((window y.hi pred * 16 ≤ v) × (v - window y.hi pred * 16 < 256))
+    known o y s (inr t) = inl t
+    known o y s (inl t) =
+        subst (λ hi. (o ≡ true) ⊎ ((window hi pred * 16 ≤ v) × (v - window hi pred * 16 < 256))) (sym s.0) (test (window x.hi pred * 16) t)
+      where
+        test : (f : ℕ) → o ≡ (ltb v f || leb 256 (v - f)) → (o ≡ true) ⊎ ((f ≤ v) × (v - f < 256))
+        test f t = pick (ltb v f) (leb 256 (v - f)) refl refl t
+          where
+            pick : (a b : Bool) → ltb v f ≡ a → leb 256 (v - f) ≡ b → o ≡ (a || b) → (o ≡ true) ⊎ ((f ≤ v) × (v - f < 256))
+            pick true b ea eb t = inl t
+            pick false true ea eb t = inl t
+            pick false false ea eb t = inr ((ltb-eq-false_iff v f).0 ea, omega ((leb-eq-false_iff 256 (v - f)).0 eb))
+    which : (y : Pixels) (o : Bool) → v ≤ y.hi → Whole y → (o ≡ true) ⊎ ((window y.hi pred * 16 ≤ v) × (v - window y.hi pred * 16 < 256)) → Leads y 20 (found y o q act pred) v
+    which y true le fits k = let r = entire-reach y q act pred v le fits in (r.0, reach-less (4 * y.steps) 20 (entire y q act pred) (v, r.0) (omega fits.1) r.1, r.2)
+    which y false le fits (inl k) = absurd (cc k)
+    which y false le fits (inr k) = let r = nearby-reach y q act pred v le k.0 k.1 in (r.0, reach-less 8 20 (nearby y q act pred) (v, r.0) omega r.1, r.2)
+
+settle-same : (x : Pixels) (q : Frame) (center near : Four) (act v : ℕ) → Same x (settle x q center near act v)
+unfolding settle
+settle-same x q center near act v = (refl, refl, refl, refl)
+
+-- Whatever is known of the plane, each value that it may have can be coded.
+pub sample-reach : (x : Pixels) (center near : Four) (act pred v : ℕ) → v ≤ x.hi → Whole x → Leads x 21 (sample x center near act pred) v
+unfolding sample
+sample-reach x center near act pred v le fits =
+    let q = frame x center near act in
+    let r = which (leb x.steps 2) q in
+    let end = settle r.0 q center near act v in
+    ( end
+    , reach-bind 21 0 (value x q act pred) (λ r. done (r.0, settle r.1 q center near act r.0)) (v, r.0) (v, end) r.1 (reach-done 0 (v, end))
+    , same-then x r.0 end r.2 (settle-same r.0 q center near act v) )
+  where
+    which : (b : Bool) (q : Frame) → Leads x 21 (cond b (entire x q act pred) (broad x q act pred)) v
+    which true q = let r = entire-reach x q act pred v le fits in (r.0, reach-less (4 * x.steps) 21 (entire x q act pred) (v, r.0) (omega fits.1) r.1, r.2)
+    which false q = broad-reach x q act pred v le fits
+
+pub new-whole : (hi samples : ℕ) → hi < 2 ^ 20 → Whole (new hi samples)
+unfolding new
+new-whole hi samples few = let p = steps-parts hi few in (p.2, p.1)

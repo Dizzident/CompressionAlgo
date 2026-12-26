@@ -1,0 +1,60 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data that is made bit by bit. A `Maker` holds what it has made so far, asks for the next bit until it is done, and learns each
+//! one. `make` gives it the bits of a stream, and `there_and_back` in the spec says that the right bits come back, whatever the maker.
+
+use coder64::Decoder;
+
+ghost { from native.List use drop };
+ghost { from Rattle.coder64.specs use window };
+
+/// What makes data from bits: a predictor, and what it has made so far.
+pub trait Maker {
+    /// The probability of a 1 for the next bit, or nothing once it is done.
+    ghost asks: { Self → Option ℕ };
+    /// What it becomes once it knows the bit.
+    ghost after: { Self → Bool → Self };
+    /// How many bits it asks for at most.
+    ghost left: { Self → ℕ };
+    ghost below: { (it : Self) (p : ℕ) → asks it ≡ Some p → p < 4096 };
+    ghost less: { (it : Self) (p : ℕ) (b : Bool) → asks it ≡ Some p → left (after it b) < left it };
+
+    fn most(&self) -> u64
+        ensures { result ≡ left self.now };
+
+    /// The next bit is a 1 with probability p / 4096.
+    fn next(&self) -> Option<u32>
+        ensures { result ≡ asks self.now };
+
+    fn learn(&mut self, bit: bool)
+        requires { asks self.old ≢ None }
+        ensures { self.new ≡ after self.old bit };
+}
+
+/// How many bits are decoded before the next look at whether the stream is damaged.
+const OFTEN: u32 = 1024;
+
+/// What the maker is once it has all of its bits, or nothing if it needs more of them than the stream has. A damaged stream may lack
+/// a few without being noticed.
+pub fn make<M: Maker + Drop>(m: M, input: &[u8]) -> Option<M>
+    ensures { result ≡ specs.made M-Maker.asks M-Maker.after (M-Maker.left m) m input.now }
+{
+    let mut fuel = m.most();
+    let mut now = m;
+    let mut d = Decoder::new(input);
+    let mut since: u32 = 0;
+    'steps: while let Some(p) = now.next() {
+        if since == OFTEN {
+            since = 0;
+            if d.over(input) {
+                return None;
+            }
+        }
+        since += 1;
+        let bit = d.code(p, input);
+        now.learn(bit);
+        fuel -= 1;
+    }
+    if d.over(input) { None } else { Some(now) }
+}

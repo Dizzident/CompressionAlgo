@@ -1,0 +1,398 @@
+-- What follows if a block is accepted.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌
+from Rattle.blocks.specs.Format use check_sum, follow, four, number, when
+from Rattle.blocks.specs.Steps use and-both, opened, some-same, when-true
+from Rattle.inside.specs.Steps use both-true
+from Rattle.blocks.specs.Theorems use followed
+use Rattle.bitmaps.specs as bitmaps
+use Rattle.ranks.specs as ranks
+use Rattle.grid.specs as grid
+use Rattle.grid.specs.Lengths as grid_lengths
+use Rattle.tables.specs as tables
+from Rattle.tables.types use Odd
+from Rattle.tables.specs.Lengths use shape-fits, table-length, table-more
+use Rattle.units.specs as units
+from Rattle.units.specs.Theorems use columns-fit, given-exact
+from Rattle.few.specs use decoded, decoded-exact
+from Rattle.inside.specs.Format use
+    Done, after, amid, around, before, body, both_of, by, coded, cut, fine, fits, flipped, gives, judged, kind, letters, long_of, numbers, pieces, ranked, ranked_by, room_of, tabled, tabled_by, pictured, pictured_by, united, united_by, can, rows, stored, stream, turn, turned, unpack, value, values, width, word
+from Rattle.inside.types use Bad, Bits, Cut, Few, Kind, NotOurs, Pictured, Ranked, Refused, Stored, Sum, Tabled, Turned, United
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Nat use div-mul-le_self, mul-le-mul_right, mul_comm
+from native.List use drop, get_or, length, length-append, length-reverse, length-take, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `one` gives just as many bytes as it is asked for.
+abbrev pub Exact : (ℕ → List ℕ → Option Done) → Type 0
+Exact one = (n : ℕ) (l : List ℕ) (d : Done) → one n l ≡ Some d → length d.bytes ≡ n
+
+stored-exact : Exact stored
+stored-exact n l d e =
+    let o = opened _ _ d e in
+    let fits : n ≤ length l = (leb-eq-true_iff n (length l)).0 o.0 in
+    sym (ap (λ (d : Done). length d.bytes) (some-same _ d o.1)) ∙ length-take n l ∙ omega fits
+
+before-is : (a : List ℕ) (x : Option Done) (d : Done) → before a x ≡ Some d → (y : Done) × (x ≡ Some y) × (record { bytes = a ++ y.bytes; rest = y.rest } ≡ d)
+before-is a None d e = absurd (cc e)
+before-is a (Some y) d e = (y, refl, some-same _ d e)
+
+pieces-exact : (one : ℕ → List ℕ → Option Done) → Exact one → (k : ℕ) → 0 < k → Exact (pieces one k)
+pieces-exact one ex zero lt n l d e = absurd (omega lt)
+pieces-exact one ex (suc k) lt n l d e =
+    let len = value l in
+    let rest = after (after l) in
+    let size = value (after l) in
+    let a = opened _ _ d e in
+    let b = opened _ _ d a.1 in
+    let c = opened _ _ d b.1 in
+    let f = followed (one len (take size rest)) _ d c.1 in
+    let g = before-is f.0.bytes _ d f.2 in
+    let fits : len ≤ n = (leb-eq-true_iff len n).0 (and-both _ _ a.0).1 in
+    let first : length f.0.bytes ≡ len = ex len (take size rest) f.0 f.1 in
+    let others : length g.0.bytes ≡ n - len = go k (drop size rest) g.0 g.1 c.0 (λ lt. pieces-exact one ex k lt) in
+    sym (ap (λ (d : Done). length d.bytes) g.2) ∙ length-append f.0.bytes g.0.bytes ∙ omega (first, others, fits)
+  where
+    len : ℕ
+    len = value l
+    go : (k : ℕ) (t : List ℕ) (y : Done) → pieces one k (n - len) t ≡ Some y → leb 1 k || eqb len n ≡ true → (0 < k → Exact (pieces one k)) →
+        length y.bytes ≡ n - len
+    go zero t y e last ih =
+        let all : len ≡ n = (eqb-eq-true_iff len n).0 last in
+        sym (ap (λ (d : Done). length d.bytes) (some-same (record { bytes = []; rest = t }) y e)) ∙ (let e : 0 ≡ n - len = omega all in e)
+    go (suc k) t y e last ih = ih omega (n - len) t y e
+
+cut-exact : (one : ℕ → List ℕ → Option Done) → Exact one → Exact (cut one)
+cut-exact one ex n l d e =
+    let o = opened _ _ d e in
+    let some : 2 ≤ value l = (leb-eq-true_iff 2 (value l)).0 (and-both _ _ o.0).0 in
+    pieces-exact one ex (value l) (omega some) n (after l) d o.1
+
+pub flipped-length : (w k : ℕ) (l : List ℕ) → length (flipped w k l) ≡ length l
+flipped-length w zero l = refl
+flipped-length w (suc k) l =
+    length-append (reverse (take w l)) (flipped w k (drop w l))
+      ∙ omega (length-reverse (take w l), flipped-length w k (drop w l), ap length (take-append-drop w l), length-append (take w l) (drop w l))
+
+pub turned-length : (w : ℕ) (swap : Bool) (skip : ℕ) (d : List ℕ) → length (turned w swap skip d) ≡ length d
+turned-length w swap skip d =
+    let m = length d - skip in
+    length-append (drop m d) (cond swap (flipped w (m / w) (take m d)) (take m d))
+      ∙ omega (words swap, ap length (take-append-drop m d), length-append (take m d) (drop m d))
+  where
+    words : (b : Bool) → length (cond b (flipped w ((length d - skip) / w) (take (length d - skip) d)) (take (length d - skip) d)) ≡ length (take (length d - skip) d)
+    words true = flipped-length w ((length d - skip) / w) (take (length d - skip) d)
+    words false = refl
+
+turn-exact : (one : ℕ → ℕ → List ℕ → Option Done) (room : ℕ) → ((room : ℕ) → Exact (one room)) → Exact (turn one room)
+turn-exact one room ex n l d e =
+    let o = opened _ _ d e in
+    let f = followed (one (room - n) n (after (after (after l)))) _ d o.1 in
+    sym (ap (λ (d : Done). length d.bytes) (some-same _ d f.2)) ∙ turned-length _ _ _ f.0.bytes ∙ ex (room - n) n (after (after (after l))) f.0 f.1
+
+coded-exact : (decode : List ℕ → Option (List ℕ)) (n : ℕ) → ((input d : List ℕ) → decode input ≡ Some d → length d ≡ n) → (l : List ℕ) (d : Done) →
+    coded decode l ≡ Some d → length d.bytes ≡ n
+coded-exact decode n exact l d e =
+    let s = followed (stream l) _ d e in
+    let f = followed (decode s.0.bytes) _ d s.2 in
+    sym (ap (λ (d : Done). length d.bytes) (some-same _ d f.2)) ∙ exact s.0.bytes f.0 f.1
+
+letters-exact : Exact letters
+letters-exact n l d e =
+    let o = opened _ _ d e in
+    let v = followed (stored (value l) (after l)) _ d o.1 in
+    coded-exact (decoded v.0.bytes n) n (decoded-exact v.0.bytes n) v.0.rest d v.2
+
+rows-exact : Exact rows
+rows-exact n l d e = let o = opened _ _ d e in coded-exact (bitmaps.decoded (value l) n) n (bitmaps.decoded-exact (value l) n) (after l) d o.1
+
+pub fits-room : (form head words m n : ℕ) → fits form head words m n ≡ true → (head + words * width form ≤ n) × (word (width form) ≡ true) × (form < 48) × (1 ≤ m) × (m ≤ 65536)
+fits-room form head words m n e =
+    let a = and-both _ _ e in
+    let b = and-both _ _ a.1 in
+    let c = and-both _ _ b.1 in
+    let d = and-both _ _ c.1 in
+    let f = and-both _ _ d.1 in
+    let w = width form in
+    let most : words * w ≤ (n - head) / w * w = mul-le-mul_right w ((leb-eq-true_iff words ((n - head) / w)).0 d.0) in
+    (omega (most, div-mul-le_self (n - head) w, (leb-eq-true_iff head n).0 c.0), b.0, (ltb-eq-true_iff form 48).0 a.0, (leb-eq-true_iff 1 m).0 f.0,
+     (leb-eq-true_iff m 65536).0 f.1)
+
+ranked-exact : (one : ℕ → ℕ → List ℕ → Option Done) (room : ℕ) → ((room : ℕ) → Exact (one room)) → Exact (ranked one room)
+ranked-exact one room ex n l d e = go (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) (get_or h.bytes 4 0) e
+  where
+    h : Done
+    h = numbers 5 l
+    go : (form head words m first : ℕ) → ranked_by one room n form head words m first h.rest ≡ Some d → length d.bytes ≡ n
+    go form head words m first e =
+        let o = opened _ _ d e in
+        let p = opened _ _ d o.1 in
+        let v = followed (values first m h.rest) _ d p.1 in
+        let more = room - both_of form words m n in
+        let t = followed (one more (long_of words m) v.0.rest) _ d v.2 in
+        let x = followed (one more (n - words * width form) t.0.rest) _ d t.2 in
+        let w = ranks.words v.0.bytes (width form) (eqb (form % 2) 1) (form / 16) words t.0.bytes in
+        let long : length x.0.bytes ≡ n - words * width form = ex more _ t.0.rest x.0 x.1 in
+        sym (ap (λ (d : Done). length d.bytes) (some-same _ d x.2))
+          ∙ omega
+              (length-append (take head x.0.bytes) (w ++ drop head x.0.bytes), length-append w (drop head x.0.bytes),
+               ap length (take-append-drop head x.0.bytes), length-append (take head x.0.bytes) (drop head x.0.bytes),
+               ranks.words-length v.0.bytes (width form) (eqb (form % 2) 1) (form / 16) words t.0.bytes, long, (fits-room form head words m n o.0).0)
+
+pub can-be : (len head count m n : ℕ) → can len head count m n ≡ true →
+    (4 ≤ len) × (len ≤ 512) × (head < len) × (head ≤ n) × (1 ≤ count) × (count ≤ 32) × (m ≤ 2 * n + 1024)
+can-be len head count m n e =
+    let a = and-both _ _ e in
+    let b = and-both _ _ a.1 in
+    let c = and-both _ _ b.1 in
+    let d = and-both _ _ c.1 in
+    let f = and-both _ _ d.1 in
+    let g = and-both _ _ f.1 in
+    ((leb-eq-true_iff 4 len).0 a.0, (leb-eq-true_iff len 512).0 b.0, (ltb-eq-true_iff head len).0 c.0, (leb-eq-true_iff head n).0 d.0,
+     (leb-eq-true_iff 1 count).0 f.0, (leb-eq-true_iff count 32).0 g.0, (leb-eq-true_iff m (2 * n + 1024)).0 g.1)
+
+united-exact : (one : ℕ → ℕ → List ℕ → Option Done) (room : ℕ) → Exact (united one room)
+united-exact one room n l d e = go (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) e
+  where
+    h : Done
+    h = numbers 4 l
+    go : (len head count m : ℕ) → united_by one room n len head count m h.rest ≡ Some d → length d.bytes ≡ n
+    go len head count m e =
+        let o = opened _ _ d e in
+        let is = can-be len head count m n (and-both _ _ o.0).0 in
+        let c = followed (units.columns count 0 len h.rest) _ d o.1 in
+        let t = followed (one (room - m) m c.0.rest) _ d c.2 in
+        let x = followed (units.given len c.0.cols head n t.0.bytes) _ d t.2 in
+        let fit : units.Fits len 0 c.0.cols = (columns-fit count 0 len h.rest c.0 omega c.1).0 in
+        sym (ap (λ (d : Done). length d.bytes) (some-same _ d x.2)) ∙ given-exact len c.0.cols head n t.0.bytes x.0 fit is.3 x.1
+
+tabled-exact : (one : ℕ → List ℕ → Option Done) (room : ℕ) → Exact one → Exact (tabled one room)
+tabled-exact one room ex n l d e =
+    let h = numbers 6 l in
+    let s = followed (tables.shape h.bytes n) _ d e in
+    let o = followed (tables.odd s.0 h.rest) _ d s.2 in
+    let size = s.0.rows * (s.0.w * s.0.count) in
+    let b = followed (one (n - size) o.0.1) _ d o.2 in
+    let x = followed (tables.table s.0 o.0.0 room b.0.rest) _ d b.2 in
+    let fits = shape-fits h.bytes n s.0 s.1 in
+    let long : length x.0.0 ≡ size = table-length s.0 o.0.0 room b.0.rest x.0 fits.1 x.1 ∙ ap (λ m. s.0.rows * m) (mul_comm s.0.count s.0.w) in
+    let edge = b.0.bytes in
+    let head = s.0.head in
+    sym (ap (λ (d : Done). length d.bytes) (some-same _ d x.2))
+      ∙ omega (length-append (take head edge) (x.0.0 ++ drop head edge), length-append x.0.0 (drop head edge), ap length (take-append-drop head edge), length-append (take head edge) (drop head edge),
+          long, ex (n - size) o.0.1 b.0 b.1, fits.0)
+
+pictured-exact : (one : ℕ → List ℕ → Option Done) → Exact one → Exact (pictured one)
+pictured-exact one ex n l d e =
+    let h = numbers 5 l in
+    let s = followed (grid.shape h.bytes n) _ d e in
+    let size = s.0.rows * (s.0.w * (s.0.count * s.0.wide)) in
+    let b = followed (one (n - size) h.rest) _ d s.2 in
+    let x = followed (grid.pixels s.0 b.0.rest) _ d b.2 in
+    let fits = grid_lengths.shape-fits h.bytes n s.0 s.1 in
+    let long : length x.0.0 ≡ size = grid_lengths.pixels-length s.0 b.0.rest x.0 x.1 in
+    let edge = b.0.bytes in
+    let head = s.0.head in
+    sym (ap (λ (d : Done). length d.bytes) (some-same _ d x.2))
+      ∙ omega (length-append (take head edge) (x.0.0 ++ drop head edge), length-append x.0.0 (drop head edge), ap length (take-append-drop head edge), length-append (take head edge) (drop head edge),
+          long, ex (n - size) h.rest b.0 b.1, fits)
+
+by-exact : (ones : Bool → ℕ → ℕ → ℕ → List ℕ → Option Done) → ((inner : Bool) (depth room : ℕ) → Exact (ones inner depth room)) → (k : Kind) (inner : Bool) (depth room : ℕ) →
+    Exact (by ones k inner depth room)
+by-exact ones ex Stored inner depth room = stored-exact
+by-exact ones ex Cut inner depth room = cut-exact (ones true 0 room) (ex true 0 room)
+by-exact ones ex Turned inner depth room = turn-exact (ones inner (depth + 1)) room (ex inner (depth + 1))
+by-exact ones ex Few inner depth room = letters-exact
+by-exact ones ex Bits inner depth room = rows-exact
+by-exact ones ex Ranked inner depth room = ranked-exact (ones inner 2) room (ex inner 2)
+by-exact ones ex United inner depth room = united-exact (ones inner 2) room
+by-exact ones ex Tabled inner depth room = tabled-exact (ones inner 4 room) room (ex inner 4 room)
+by-exact ones ex Pictured inner depth room = pictured-exact (ones inner 4 room) (ex inner 4 room)
+by-exact ones ex Refused inner depth room = λ n l d e. absurd (cc e)
+
+pub body-exact : (left : ℕ) (inner : Bool) (depth room : ℕ) → Exact (body left inner depth room)
+unfolding body
+body-exact zero inner depth room n l d e = absurd (cc e)
+body-exact (suc left) inner depth room n l d e =
+    by-exact (body left) (λ i k m. body-exact left i k m) (kind (value l) inner depth) inner depth room n (after l) d (opened _ _ d e).1
+
+-- What a block says of its data, and what is so of the data that comes out: its length and its checksum.
+pub came-right : (most : ℕ) (l d : List ℕ) → gives most l ≡ Some d → (length d ≡ value l) × (check_sum d ≡ four (after l) 0) × (value l ≤ 67108864)
+came-right most l d e = go _ refl e
+  where
+    x : Option Done
+    x = body 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l))
+    sum : ℕ
+    sum = four (after l) 0
+    read : (y : Option Done) → x ≡ y → fine (judged sum y) ≡ Some d → (length d ≡ value l) × (check_sum d ≡ sum)
+    read None is e = absurd (cc e)
+    read (Some y) is e = same (eqb (check_sum y.bytes) sum) refl e
+      where
+        same : (b : Bool) → eqb (check_sum y.bytes) sum ≡ b → fine (cond b (Ok y.bytes) (Err Sum)) ≡ Some d → (length d ≡ value l) × (check_sum d ≡ sum)
+        same true t e =
+            let it : y.bytes ≡ d = some-same y.bytes d e in
+            (ap length (sym it) ∙ body-exact 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l)) y is, ap check_sum (sym it) ∙ (eqb-eq-true_iff (check_sum y.bytes) sum).0 t)
+        same false t e = absurd (cc e)
+    go : (b : Bool) → leb 5 (length l) && (leb 4 (length (after l)) && leb (value l) 67108864) ≡ b → fine (cond b (judged sum x) (Err NotOurs)) ≡ Some d →
+        (length d ≡ value l) × (check_sum d ≡ sum) × (value l ≤ 67108864)
+    go true is e =
+        let r = read x refl e in
+        (r.0, r.1, (leb-eq-true_iff (value l) 67108864).0 (and-both _ _ (and-both _ _ is).1).1)
+    go false is e = absurd (cc e)
+
+-- ---- the limit on what is held: with more room, the same comes out
+
+leb-more : (a b c : ℕ) → b ≤ c → leb a b ≡ true → leb a c ≡ true
+leb-more a b c le e = (leb-eq-true_iff a c).1 (omega (le, (leb-eq-true_iff a b).0 e))
+
+-- `other` gives all that `one` gives.
+abbrev pub Covers : (ℕ → List ℕ → Option Done) → (ℕ → List ℕ → Option Done) → Type 0
+Covers one other = (n : ℕ) (l : List ℕ) (d : Done) → one n l ≡ Some d → other n l ≡ Some d
+
+abbrev pub Grows : (ℕ → ℕ → List ℕ → Option Done) → Type 0
+Grows one = (room more : ℕ) → room ≤ more → Covers (one room) (one more)
+
+pieces-more : (one other : ℕ → List ℕ → Option Done) → Covers one other → (k : ℕ) → Covers (pieces one k) (pieces other k)
+pieces-more one other c zero n l d e = e
+pieces-more one other c (suc k) n l d e =
+    let len = value l in
+    let rest = after (after l) in
+    let size = value (after l) in
+    let then : Done → Option Done = λ d. before d.bytes (pieces one k (n - len) (drop size rest)) in
+    let x = follow (one len (take size rest)) then in
+    let last = leb 1 k || eqb len n in
+    let there = leb size (length rest) in
+    let a = opened (leb 1 len && leb len n) (when there (when last x)) d e in
+    let b = opened there (when last x) d a.1 in
+    let o = opened last x d b.1 in
+    let f = followed (one len (take size rest)) then d o.1 in
+    let g = before-is f.0.bytes (pieces one k (n - len) (drop size rest)) d f.2 in
+    when-true _ _ a.0
+      ∙ when-true _ _ b.0
+      ∙ when-true _ _ o.0
+      ∙ ap (λ x. follow x (λ (d : Done). before d.bytes (pieces other k (n - len) (drop size rest)))) (c len (take size rest) f.0 f.1)
+      ∙ ap (before f.0.bytes) (pieces-more one other c k (n - len) (drop size rest) g.0 g.1)
+      ∙ ap Some g.2
+
+turn-more : (one : ℕ → ℕ → List ℕ → Option Done) → Grows one → Grows (turn one)
+turn-more one g room more le n l d e =
+    let w = value l % 4294967296 in
+    let swap = eqb (value (after l) % 2) 1 in
+    let skip = value (after (after l)) % 4294967296 in
+    let k = after (after (after l)) in
+    let o = opened _ _ d e in
+    let a = and-both (word w) _ o.0 in
+    let b = and-both (ltb skip w) _ a.1 in
+    let c = and-both (leb skip n) (leb n room) b.1 in
+    let f = followed (one (room - n) n k) _ d o.1 in
+    when-true _ _ (both-true (word w) _ a.0 (both-true (ltb skip w) _ b.0 (both-true (leb skip n) (leb n more) c.0 (leb-more n room more le c.1))))
+      ∙ ap (λ x. follow x (λ (d : Done). Some (record { bytes = turned w swap skip d.bytes; rest = d.rest }))) (g (room - n) (more - n) (omega le) n k f.0 f.1)
+      ∙ f.2
+
+ranked-more : (one : ℕ → ℕ → List ℕ → Option Done) → Grows one → Grows (ranked one)
+ranked-more one g room more le n l d e = go (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) (get_or h.bytes 4 0) e
+  where
+    h : Done
+    h = numbers 5 l
+    go : (form head words m first : ℕ) → ranked_by one room n form head words m first h.rest ≡ Some d → ranked_by one more n form head words m first h.rest ≡ Some d
+    go form head words m first e =
+        let both = both_of form words m n in
+        let on : room - both ≤ more - both = omega le in
+        let a = opened _ _ d e in
+        let b = opened _ _ d a.1 in
+        let v = followed (values first m h.rest) _ d b.1 in
+        let t = followed (one (room - both) (long_of words m) v.0.rest) _ d v.2 in
+        let x = followed (one (room - both) (n - words * width form) t.0.rest) _ d t.2 in
+        let last : List ℕ → List ℕ → Done → Option Done = λ v t d. Some (record { bytes = amid form head words v t d.bytes; rest = d.rest }) in
+        let next : List ℕ → Done → Option Done = λ v t. follow (one (more - both) (n - words * width form) t.rest) (last v t.bytes) in
+        when-true _ _ a.0
+          ∙ when-true _ _ (leb-more both room more le b.0)
+          ∙ ap (λ y. follow y (λ (v : Done). follow (one (more - both) (long_of words m) v.rest) (next v.bytes))) v.1
+          ∙ ap (λ y. follow y (next v.0.bytes)) (g (room - both) (more - both) on (long_of words m) v.0.rest t.0 t.1)
+          ∙ ap (λ y. follow y (last v.0.bytes t.0.bytes)) (g (room - both) (more - both) on (n - words * width form) t.0.rest x.0 x.1)
+          ∙ x.2
+
+united-more : (one : ℕ → ℕ → List ℕ → Option Done) → Grows one → Grows (united one)
+united-more one g room more le n l d e = go (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) e
+  where
+    h : Done
+    h = numbers 4 l
+    go : (len head count m : ℕ) → united_by one room n len head count m h.rest ≡ Some d → united_by one more n len head count m h.rest ≡ Some d
+    go len head count m e =
+        let o = opened _ _ d e in
+        let a = and-both (can len head count m n) (leb m room) o.0 in
+        let c = followed (units.columns count 0 len h.rest) _ d o.1 in
+        let t = followed (one (room - m) m c.0.rest) _ d c.2 in
+        let last : units.Columns → Done → Option Done = λ c d. follow (units.given len c.cols head n d.bytes) (λ x. Some (record { bytes = x; rest = d.rest })) in
+        when-true _ _ (both-true (can len head count m n) (leb m more) a.0 (leb-more m room more le a.1))
+          ∙ ap (λ y. follow y (λ (c : units.Columns). follow (one (more - m) m c.rest) (last c))) c.1
+          ∙ ap (λ y. follow y (last c.0)) (g (room - m) (more - m) (omega le) m c.0.rest t.0 t.1)
+          ∙ t.2
+
+tabled-more : (one other : ℕ → List ℕ → Option Done) (room more : ℕ) → room ≤ more → Covers one other → Covers (tabled one room) (tabled other more)
+tabled-more one other room more le c n l d e =
+    let h = numbers 6 l in
+    let s = followed (tables.shape h.bytes n) _ d e in
+    let o = followed (tables.odd s.0 h.rest) _ d s.2 in
+    let size = n - s.0.rows * (s.0.w * s.0.count) in
+    let b = followed (one size o.0.1) _ d o.2 in
+    let x = followed (tables.table s.0 o.0.0 room b.0.rest) _ d b.2 in
+    let last : List ℕ → List ℕ × List ℕ → Option Done = λ d x. Some (record { bytes = around s.0.head x.0 d; rest = x.1 }) in
+    let next : Odd → Done → Option Done = λ o d. follow (tables.table s.0 o more d.rest) (last d.bytes) in
+    ap (λ y. follow y (λ s. tabled_by other more n s h.rest)) s.1
+      ∙ ap (λ y. follow y (λ (o : Odd × List ℕ). follow (other size o.1) (next o.0))) o.1
+      ∙ ap (λ y. follow y (next o.0.0)) (c size o.0.1 b.0 b.1)
+      ∙ ap (λ y. follow y (last b.0.bytes)) (table-more s.0 o.0.0 room more b.0.rest x.0 le x.1)
+      ∙ x.2
+
+pictured-more : (one other : ℕ → List ℕ → Option Done) → Covers one other → Covers (pictured one) (pictured other)
+pictured-more one other c n l d e =
+    let h = numbers 5 l in
+    let s = followed (grid.shape h.bytes n) _ d e in
+    let size = n - s.0.rows * (s.0.w * (s.0.count * s.0.wide)) in
+    let b = followed (one size h.rest) _ d s.2 in
+    let next : Done → Option Done = λ d. follow (grid.pixels s.0 d.rest) (λ x. Some (record { bytes = around s.0.head x.0 d.bytes; rest = x.1 })) in
+    ap (λ y. follow y (λ s. pictured_by other n s h.rest)) s.1 ∙ ap (λ y. follow y next) (c size h.rest b.0 b.1) ∙ b.2
+
+by-more : (ones : Bool → ℕ → ℕ → ℕ → List ℕ → Option Done) → ((inner : Bool) (depth : ℕ) → Grows (ones inner depth)) → (k : Kind) (inner : Bool) (depth : ℕ) →
+    Grows (by ones k inner depth)
+by-more ones g Stored inner depth = λ room more le n l d e. e
+by-more ones g Cut inner depth =
+    λ room more le n l d e.
+      let o = opened _ _ d e in
+      when-true _ _ o.0 ∙ pieces-more (ones true 0 room) (ones true 0 more) (g true 0 room more le) (value l) n (after l) d o.1
+by-more ones g Turned inner depth = turn-more (ones inner (depth + 1)) (g inner (depth + 1))
+by-more ones g Few inner depth = λ room more le n l d e. e
+by-more ones g Bits inner depth = λ room more le n l d e. e
+by-more ones g Ranked inner depth = ranked-more (ones inner 2) (g inner 2)
+by-more ones g United inner depth = united-more (ones inner 2) (g inner 2)
+by-more ones g Tabled inner depth = λ room more le. tabled-more (ones inner 4 room) (ones inner 4 more) room more le (g inner 4 room more le)
+by-more ones g Pictured inner depth = λ room more le. pictured-more (ones inner 4 room) (ones inner 4 more) (g inner 4 room more le)
+by-more ones g Refused inner depth = λ room more le n l d e. e
+
+pub body-more : (left : ℕ) (inner : Bool) (depth : ℕ) → Grows (body left inner depth)
+unfolding body
+body-more zero inner depth room more le n l d e = e
+body-more (suc left) inner depth room more le n l d e =
+    let o = opened _ _ d e in
+    when-true _ _ o.0 ∙ by-more (body left) (λ i k. body-more left i k) (kind (value l) inner depth) inner depth room more le n (after l) d o.1
+
+room-more : (most more n : ℕ) → most ≤ more → room_of most n ≤ room_of more n
+room-more most more n le = grind
+
+-- If a block is restored within `most` bytes, then it is with more, and to the same data.
+pub gives-more : (most more : ℕ) (l d : List ℕ) → most ≤ more → gives most l ≡ Some d → gives more l ≡ Some d
+gives-more most more l d le e = go (leb 5 (length l) && (leb 4 (length (after l)) && leb (value l) 67108864)) e
+  where
+    x : ℕ → Option Done
+    x most = body 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l))
+    read : (y : Option Done) → x most ≡ y → fine (judged (four (after l) 0) y) ≡ Some d → fine (judged (four (after l) 0) (x more)) ≡ Some d
+    read None is e = absurd (cc e)
+    read (Some y) is e =
+        ap (λ y. fine (judged (four (after l) 0) y)) (body-more 64 false 0 (room_of most (value l)) (room_of more (value l)) (room-more most more (value l) le) (value l) (drop 4 (after l)) y is) ∙ e
+    go : (b : Bool) → fine (cond b (judged (four (after l) 0) (x most)) (Err NotOurs)) ≡ Some d → fine (cond b (judged (four (after l) 0) (x more)) (Err NotOurs)) ≡ Some d
+    go true e = read (x most) refl e
+    go false e = absurd (cc e)

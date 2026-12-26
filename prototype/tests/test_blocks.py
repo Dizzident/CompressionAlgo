@@ -10,7 +10,7 @@ import subprocess
 import zlib
 
 import pytest
-from test_fast import APART, FAST, archive, build, cosines, deflate, forge, in_passes, prose, sine16
+from test_fast import APART, archive, build, cosines, deflate, forge, in_passes, photo, prose, sine16
 
 BLOCK = 20_000
 
@@ -223,6 +223,54 @@ def test_a_wrong_number_for_the_memory(small, tmp_path):
     assert at + 4 == len(packed)
 
 
+@pytest.mark.parametrize("mib, other, fits", [(0, 80, False), (64, 80, False), (65, 80, False), (67, 80, False), (69, 80, True), (900, 80, True), (900, 0, False), (900, 64, False)])
+def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, fits):
+    """How many blocks are restored at once goes by what they say, so a block that holds more than that is damaged. These are made up: the first holds 68 MiB while it is restored.
+    And no packer says 64 MiB or less for a block of 4 MiB, since it works with that much on each way."""
+    from test_fast import sum_of
+
+    def number(v):
+        out = b""
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    n = 4 << 20
+    data = bytes(n)
+    first, second = b"\x19\0\0\0" * 17 + b"\0" + data, b"\0" + data
+    blocks = [number(n) + sum_of(data) + body for body in (first, second)]
+    table = b"".join(number(len(b)) + number(m) + b for b, m in zip(blocks, (mib, other)))
+    end = sum_of(sum_of(data) * 2 + mib.to_bytes(4, "little") + other.to_bytes(4, "little"))
+    (tmp_path / "packed").write_bytes(b"FSTB" + number(2 * n) + number(2) + table + end)
+    if fits:
+        r = subprocess.run([small, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60)
+        assert r.returncode == 0 and (tmp_path / "out").read_bytes() == data * 2, r
+    else:
+        refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
+
+
+def test_value_lists_count_as_held(small, tmp_path):
+    """The lists of values that a table's columns take didn't count, so a made-up file of 53 MB took 5 GB to restore. This one has 64 lists of a million values,
+    in seven layers of 64 MiB. An older version asks for 960 MiB in all, which it doesn't get here, and says so. Found by the port to Rattle."""
+    from test_fast import sum_of
+
+    def number(v):
+        out = b""
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    n, columns, mib = 64 << 20, 64, 545
+    table = b"\2\1" + number(columns) + b"\0\x40\0\0" + b"\0" + b"\0"
+    table += (number(n // columns) + b"\0" + number(3000) + b"\xff" * 3000) * columns + bytes(1000)
+    block = number(n) + bytes(4) + b"\x19\0\0\0" * 7 + table
+    end = sum_of(bytes(8) + mib.to_bytes(4, "little") * 2)
+    (tmp_path / "packed").write_bytes(b"FSTB" + number(2 * n) + number(2) + (number(len(block)) + number(mib) + block) * 2 + end)
+    r = subprocess.run(["bash", "-c", 'ulimit -v 800000; exec "$0" d "$1" "$2"', small, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert r.returncode == 1 and "checksum" in r.stderr and not (tmp_path / "out").exists(), r
+
+
 def test_into_a_pipe_and_through_a_link(small, tmp_path, mixed):
     there_and_back(small, tmp_path, mixed)
     r = subprocess.run([small, "d", tmp_path / "packed", "/dev/stdout"], stdout=subprocess.PIPE, timeout=300)
@@ -233,13 +281,45 @@ def test_into_a_pipe_and_through_a_link(small, tmp_path, mixed):
     assert (tmp_path / "link").is_symlink() and (tmp_path / "real").read_bytes() == mixed
 
 
+@pytest.mark.parametrize("wide, channels", [(1300, 3), (1400, 3), (3900, 3), (3000, 4), (9000, 1)])
+def test_wide_pictures_are_seen_as_such(usual, tmp_path, wide, channels):
+    """Rows were only looked for up to 4096 values, so that a photo with more than 1365 pixels in three colors was coded as any bytes."""
+    data = photo(wide, 400, channels).astype("u1").tobytes()
+    packed = there_and_back(usual, tmp_path, data)
+    at = 4
+    while packed[at] > 127:
+        at += 1
+    assert packed[at + 5] == 3
+
+
 def test_what_is_no_file(small, tmp_path):
     for name in (tmp_path / "none", tmp_path):
         refused(small, tmp_path, "c", name, tmp_path / "out")
         refused(small, tmp_path, "d", name, tmp_path / "out")
 
 
-CODE = b"".join((FAST / name).read_bytes() for name in ("fast.c", "undeflate.h", "cosines.h", "lastcm.h"))      # text with words that come again
+def chapters(n: int, everywhere: int) -> bytes:
+    """Lines as in a program: most words come again only nearby, and so many everywhere. The engine's own source stood here before, so each change of it changed what these tests saw."""
+    rng = random.Random(8)
+
+    def word() -> str:
+        return "".join(rng.choice("etaoinshrdlucmfwyp") for _ in range(rng.randint(2, 9)))
+
+    common, out = [word() for _ in range(everywhere)], []
+    while sum(map(len, out)) < n:
+        words = common + [word() for _ in range(300)]
+        shapes = [[rng.choice(words) + rng.choice((" ", " ", "(", ", ", " = ", "->")) for _ in range(rng.randint(4, 14))] for _ in range(60)]
+        lines = []
+        for _ in range(500):
+            line = list(shapes[int(60 * rng.random() ** 2)])
+            for _ in range(rng.randint(0, 3)):
+                line[rng.randrange(len(line))] = rng.choice(words) + (" " if rng.random() < 0.5 else str(rng.randrange(1000)))
+            lines.append("    " * rng.randint(0, 3) + "".join(line) + ";\n")
+        out.append("".join(lines))
+    return "".join(out).encode()[:n]
+
+
+CODE = chapters(480_000, 500)
 
 
 @pytest.mark.parametrize("level", [1, 6, 9])
@@ -248,7 +328,7 @@ def test_from_the_middle_of_a_stream(usual, tmp_path, level, start):
     """A file may begin anywhere in a deflate stream, as the parts of a split archive do. It is opened from the next block of the stream on.
 
     Nobody knows the text before, so not much is gained on a short one; but if it weren't opened it would be stored, and it counts as opened only if that saves a 64th."""
-    stream = deflate(CODE, level, mem=6)[start:]
+    stream = deflate(chapters(480_000, 200), level, mem=6)[start:]
     assert len(there_and_back(usual, tmp_path, stream)) < len(stream) - len(stream) // 64
 
 

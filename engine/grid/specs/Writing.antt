@@ -1,0 +1,394 @@
+-- What the packer writes for the rows of a picture whose channels are its planes, whatever it has chosen, and that the rows come back.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Steps use when-true
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.choices.specs.Writing use stream-for
+from Rattle.grid.specs use
+    at, band, blank, channel, cut_at, cuts, decoded, decoded_by, joined, learned, little, more, nothing, nth, pixel, pixels, raised, ranges, seen, hidden, Good, signed, starts, value, woven
+from Rattle.grid.types use Cuts, Range, Shape
+from Rattle.lattice.types use Plane
+use Rattle.planes.specs as planes
+from Rattle.planes.specs.Writing use AllBear, Bears, Changes, Short, Under, band-reach, firsts, firsts-more, of_row, plane-hi, plane-whole
+use Rattle.planes.types as planes_types
+from Rattle.planes.types use Part
+from Rattle.ranks.specs use Bytes, cut-bytes, little-whole, whole, whole-small
+from Rattle.reading.specs use after, follow, stream, value as number, when
+from Rattle.reading.specs.Writing use put_stream, stream-back
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ◌-ℤ◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, drop-drop, get_or, get_or-append, get_or-append_right, length, length-append, length-drop, length-take, take, take-add, take_of_length-le
+from native.Nat use div-add-mod, mod-lt, mul-le-mul, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the ranges
+
+-- What the packer says of plane j: its least value plus 2^18, since it may be below 0, and how far the largest is above it.
+pub record Spans : Type 0 where
+  pub least : ℕ → ℕ
+  pub most : ℕ → ℕ
+
+pub record Sound (c : Spans) : Type 0 where
+  pub fits : (j : ℕ) → c.least j + c.most j ≤ 524288
+
+-- The ranges of n planes from plane j on.
+abbrev pub chosen : Spans → (n j : ℕ) → List Range
+chosen c zero j = []
+chosen c (suc n) j = record { least = c.least j; most = c.most j } ∷ chosen c n (suc j)
+
+-- The number of v - 2^18: twice as much, or below 0 twice as much less 1.
+abbrev pub sent : ℕ → ℕ
+sent v = cond (leb 262144 v) (2 * (v - 262144)) (2 * (262144 - v) - 1)
+
+pub put_ranges : Spans → (n j : ℕ) → List ℕ
+put_ranges c zero j = []
+put_ranges c (suc n) j = put (sent (c.least j)) ++ (put (sent (c.least j + c.most j)) ++ put_ranges c n (suc j))
+
+raised-back : (v : ℕ) → v ≤ 524288 → (raised (sent v) ≡ v) × (sent v < 18446744073709551616)
+raised-back v few = go (leb 262144 v) refl
+  where
+    S : Bool → ℕ → ℕ
+    S b z = (cond b (18446744073709551615 - z / 2) (z / 2) + 262144) % 18446744073709551616
+    go : (b : Bool) → leb 262144 v ≡ b →
+        let z = cond b (2 * (v - 262144)) (2 * (262144 - v) - 1) in (raised z ≡ v) × (z < 18446744073709551616)
+    go true e =
+        let le = (leb-eq-true_iff 262144 v).0 e in
+        let z = 2 * (v - 262144) in
+        (ap (λ b. S b z) ((eqb-eq-false_iff (z % 2) 1).1 omega) ∙ omega (few, le), omega few)
+    go false e =
+        let less = (leb-eq-false_iff 262144 v).0 e in
+        let z = 2 * (262144 - v) - 1 in
+        (ap (λ b. S b z) ((eqb-eq-true_iff (z % 2) 1).1 (omega less)) ∙ omega less, omega)
+
+ranges-back : (c : Spans) → Sound c → (n j : ℕ) (all : List Range) (tail : List ℕ) → ranges n all (put_ranges c n j ++ tail) ≡ Some (all ++ chosen c n j, tail)
+unfolding ranges put_ranges
+ranges-back c h zero j all tail = ap (λ l. Some (l, tail)) (sym (append-nil all))
+ranges-back c h (suc n) j all tail =
+    let lo = c.least j in
+    let top = lo + c.most j in
+    let few = h.fits j in
+    let ra = raised-back lo (omega few) in
+    let rb = raised-back top few in
+    let l2 = put_ranges c n (suc j) ++ tail in
+    let l1 = put (sent top) ++ l2 in
+    let is : put_ranges c (suc n) j ++ tail ≡ put (sent lo) ++ l1 =
+          append_assoc (put (sent lo)) (put (sent top) ++ put_ranges c n (suc j)) tail ∙ ap (λ l. put (sent lo) ++ l) (append_assoc (put (sent top)) (put_ranges c n (suc j)) tail) in
+    let one : number (put (sent lo) ++ l1) ≡ sent lo = value-put (sent lo) l1 ra.1 in
+    let two : after (put (sent lo) ++ l1) ≡ l1 = after-put (sent lo) l1 ra.1 in
+    let three : number l1 ≡ sent top = value-put (sent top) l2 rb.1 in
+    let four : after l1 ≡ l2 = after-put (sent top) l2 rb.1 in
+    let go : ℕ → ℕ → List ℕ → Option (List Range × List ℕ) = λ a b l. when (leb a b && leb b 524288) (ranges n (all ++ [ record { least = a; most = b - a } ]) l) in
+    let r : Range = record { least = lo; most = c.most j } in
+    ap (ranges (suc n) all) is
+      ∙ ap (λ v. go (raised v) (raised (number (after (put (sent lo) ++ l1)))) (after (after (put (sent lo) ++ l1)))) one
+      ∙ ap (λ l. go (raised (sent lo)) (raised (number l)) (after l)) two
+      ∙ ap (λ v. go (raised (sent lo)) (raised v) (after l1)) three
+      ∙ ap (go (raised (sent lo)) (raised (sent top))) four
+      ∙ ap (λ a. go a (raised (sent top)) l2) ra.0
+      ∙ ap (λ b. go lo b l2) rb.0
+      ∙ when-true _ _ (both (leb lo top) (leb top 524288) ((leb-eq-true_iff lo top).1 omega) ((leb-eq-true_iff top 524288).1 few))
+      ∙ ap (λ m. ranges n (all ++ [ record { least = lo; most = m } ]) l2) (let e : top - lo ≡ c.most j = omega in e)
+      ∙ ranges-back c h n (suc j) (all ++ [ r ]) tail
+      ∙ ap (λ l. Some (l, tail)) (append_assoc all [ r ] (chosen c n (suc j)))
+  where
+    both : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+    both a b ea eb = ap (λ a. a && b) ea ∙ eb
+
+-- ---- bands
+
+-- The samples of n planes from plane j on, of which each is a function, and the same from sample m on.
+abbrev pub several : (ℕ → ℕ → ℕ) → (n j : ℕ) → List (ℕ → ℕ)
+several f zero j = []
+several f (suc n) j = f j ∷ several f n (suc j)
+
+abbrev pub later : ℕ → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+later m f j i = f j (m + i)
+
+several-length : (f : ℕ → ℕ → ℕ) (n j : ℕ) → length (several f n j) ≡ n
+several-length f zero j = refl
+several-length f (suc n) j = ap suc (several-length f n (suc j))
+
+-- The first m samples of n planes.
+abbrev pub made : Spans → (ℕ → ℕ → ℕ) → (n j m : ℕ) → List Plane
+made c f zero j m = []
+made c f (suc n) j m = record { from = c.least j + 2147221504; vals = firsts (f j) m } ∷ made c f n (suc j) m
+
+blank-made : (c : Spans) (f : ℕ → ℕ → ℕ) (n j : ℕ) → blank (chosen c n j) ≡ made c f n j 0
+unfolding blank firsts
+blank-made c f zero j = refl
+blank-made c f (suc n) j = ap (λ (l : List Plane). record { from = c.least j + 2147221504; vals = [] } ∷ l) (blank-made c f n (suc j))
+
+joined-made : (c : Spans) (f : ℕ → ℕ → ℕ) (n j m k : ℕ) (parts : List Part) → AllBear (several (later m f) n j) k parts → joined (made c f n j m) parts ≡ made c f n j (m + k)
+unfolding joined
+joined-made c f zero j m k parts h = refl
+joined-made c f (suc n) j m k [] h = absurd h
+joined-made c f (suc n) j m k (p ∷ parts) h =
+    ap (λ v. record { from = c.least j + 2147221504; vals = firsts (f j) m ++ v } ∷ joined (made c f n (suc j) m) parts) h.0.0
+      ∙ ap (λ v. record { from = c.least j + 2147221504; vals = v } ∷ joined (made c f n (suc j) m) parts) (sym (firsts-more (f j) m k))
+      ∙ ap (λ l. record { from = c.least j + 2147221504; vals = firsts (f j) (m + k) } ∷ l) (joined-made c f n (suc j) m k parts h.1)
+
+-- What was learned from the first band suits every other one.
+learned-under : (f : ℕ → ℕ → ℕ) (n j m k : ℕ) (parts : List Part) → AllBear (several (later 0 f) n j) k parts → Under (several (later m f) n j) (learned parts)
+unfolding learned
+learned-under f zero j m k [] h = tt
+learned-under f zero j m k (p ∷ parts) h = absurd h
+learned-under f (suc n) j m k [] h = absurd h
+learned-under f (suc n) j m k (p ∷ parts) h =
+    (λ i. subst (λ a. f j a ≤ p.plane.px.hi) (let e : 0 + (m + i) ≡ m + i = omega in e) (h.0.1 (m + i)), h.0.2, learned-under f n (suc j) m k parts h.1)
+
+starts-under : (c : Spans) → Sound c → (f : ℕ → ℕ → ℕ) → ((j i : ℕ) → f j i ≤ c.most j) → (samples n j : ℕ) → Under (several (later 0 f) n j) (starts samples (chosen c n j))
+unfolding starts
+starts-under c h f under samples zero j = tt
+starts-under c h f under samples (suc n) j =
+    let lo = pos (c.least j) -ℤ pos 262144 in
+    ( λ i. omega (under j (0 + i), plane-hi lo (c.most j) samples)
+    , plane-whole lo (c.most j) samples (omega (h.fits j))
+    , starts-under c h f under samples n (suc j) )
+
+band-stream : (w rows : ℕ) (known : List planes_types.Plane) (c : Changes) → Short c → (fs : List (ℕ → ℕ)) → length fs ≤ 4 → w ≤ 32768 → rows ≤ 1073741824 → Under fs known →
+    (d : List ℕ) × (parts : List Part) × (band w rows known d ≡ Some parts) × AllBear fs (rows * w) parts × (length d < 18446744073709551616)
+band-stream w rows known c few fs four wide long h =
+    let r = band-reach w rows known c few fs h in
+    let n = rows * (length fs * of_row w) in
+    let s = stream-for n (planes.band w rows known) r.0 r.1 in
+    let row : length fs * of_row w ≤ 4 * 22023156 = mul-le-mul four (let e : 3060 + w * 21 ≤ 22023156 = omega wide in e) in
+    let all : n ≤ 1073741824 * (4 * 22023156) = mul-le-mul long row in
+    (s.0, r.0, s.1, r.2, omega (s.2, all))
+
+more-back : (c : Spans) (f : ℕ → ℕ → ℕ) (cs : ℕ → Changes) → ((k : ℕ) → Short (cs k)) → (n k y each w rows : ℕ) (known : List planes_types.Plane) → n ≤ 4 → w ≤ 32768 →
+    rows ≤ 1073741824 → y ≤ rows → rows ≤ y + k * each → ((m : ℕ) → Under (several (later m f) n 0) known) →
+    (l : List ℕ) × ((tail : List ℕ) → more k y each w rows known (made c f n 0 (y * w)) (l ++ tail) ≡ Some (made c f n 0 (rows * w), tail))
+unfolding more
+more-back c f cs few n zero y each w rows known four wide long up enough h =
+    ([], λ tail. ap (λ y. Some (made c f n 0 (y * w), tail)) (let e : y ≡ rows = omega (up, enough) in e))
+more-back c f cs few n (suc k) y each w rows known four wide long up enough h =
+    let some = min each (rows - y) in
+    let fs = several (later (y * w) f) n 0 in
+    let b = band-stream w some known (cs k) (few k) fs (omega (several-length (later (y * w) f) n 0, four)) wide (omega long) (h (y * w)) in
+    let at : y * w + some * w ≡ (y + some) * w = omega in
+    let i = more-back c f cs few n k (y + some) each w rows known four wide long omega (steps k each (rows - y) enough) h in
+    let F : List ℕ × List ℕ → Option (List Plane × List ℕ) =
+          λ d. follow (band w some known d.0) (λ parts. more k (y + some) each w rows known (joined (made c f n 0 (y * w)) parts) d.1) in
+    ( put_stream b.0 ++ i.0
+    , λ tail.
+        ap (λ l. follow (stream l) F) (append_assoc (put_stream b.0) i.0 tail)
+          ∙ ap (λ s. follow s F) (stream-back b.0 (i.0 ++ tail) b.4)
+          ∙ ap (λ p. follow p (λ parts. more k (y + some) each w rows known (joined (made c f n 0 (y * w)) parts) (i.0 ++ tail))) b.2
+          ∙ ap (λ g. more k (y + some) each w rows known g (i.0 ++ tail)) (joined-made c f n 0 (y * w) (some * w) b.1 b.3 ∙ ap (made c f n 0) at)
+          ∙ i.1 tail )
+  where
+    steps : (k each left : ℕ) → rows ≤ y + suc k * each → rows ≤ y + min each (rows - y) + k * each
+    steps k each left enough = omega (up, enough)
+
+ceil : (n p : ℕ) → 1 ≤ p → n ≤ p * ((n + p - 1) / p)
+ceil n p some = omega (some, div-add-mod (n + p - 1) p, mod-lt (n + p - 1) some)
+
+cuts-cover : (w rows parts : ℕ) → 1 ≤ parts → let c = cuts w rows parts in (c.first ≤ rows) × (rows ≤ c.first + c.more * c.each)
+unfolding cuts
+cuts-cover w rows parts some = go (ltb 1 parts) (ltb first rows) refl
+  where
+    first : ℕ
+    first = cut_at w rows
+    go : (a b : Bool) → ltb first rows ≡ b →
+        let c : Cuts = cond (a && b) (record { first = first; each = (rows - first + parts - 1) / parts; more = parts }) (record { first = rows; each = 0; more = 0 }) in
+        (c.first ≤ rows) × (rows ≤ c.first + c.more * c.each)
+    go true true e = let lt = (ltb-eq-true_iff first rows).0 e in (omega lt, omega (lt, ceil (rows - first) parts some))
+    go true false e = (omega, omega)
+    go false b e = (omega, omega)
+
+pub decoded-back : (c : Spans) → Sound c → (f : ℕ → ℕ → ℕ) → ((j i : ℕ) → f j i ≤ c.most j) → (cs : ℕ → Changes) → ((k : ℕ) → Short (cs k)) →
+    (count w rows parts : ℕ) → count ≤ 4 → w ≤ 32768 → rows ≤ 1073741824 → 1 ≤ parts →
+    (l : List ℕ) × ((tail : List ℕ) → decoded count w rows parts (l ++ tail) ≡ Some (made c f count 0 (rows * w), tail))
+unfolding decoded
+decoded-back c h f under cs few count w rows parts four wide long part =
+    let u = cuts w rows parts in
+    let cover = cuts-cover w rows parts part in
+    let rs = chosen c count 0 in
+    let known = starts (w * rows) rs in
+    let fs = several (later 0 f) count 0 in
+    let b = band-stream w u.first known (cs u.more) (few u.more) fs (omega (several-length (later 0 f) count 0, four)) wide (omega (cover.0, long)) (starts-under c h f under (w * rows) count 0) in
+    let at : 0 + u.first * w ≡ u.first * w = omega in
+    let i = more-back c f cs few count u.more u.first u.each w rows (learned b.1) four wide long cover.0 cover.1 (λ m. learned-under f count 0 m (u.first * w) b.1 b.3) in
+    let G : List Plane → List ℕ → Option (List Plane × List ℕ) = λ g l. more u.more u.first u.each w rows (learned b.1) g l in
+    let F : List ℕ × List ℕ → Option (List Plane × List ℕ) =
+          λ d. follow (band w u.first known d.0) (λ first. more u.more u.first u.each w rows (learned first) (joined (blank rs) first) d.1) in
+    ( put_ranges c count 0 ++ (put_stream b.0 ++ i.0)
+    , λ tail.
+        let l = put_stream b.0 ++ (i.0 ++ tail) in
+        ap (λ l. follow (ranges count [] l) (decoded_by w rows u)) (append_assoc (put_ranges c count 0) (put_stream b.0 ++ i.0) tail ∙ ap (λ l. put_ranges c count 0 ++ l) (append_assoc (put_stream b.0) i.0 tail))
+          ∙ ap (λ r. follow r (decoded_by w rows u)) (ranges-back c h count 0 [] l)
+          ∙ ap (λ s. follow s F) (stream-back b.0 (i.0 ++ tail) b.4)
+          ∙ ap (λ p. follow p (λ first. more u.more u.first u.each w rows (learned first) (joined (blank rs) first) (i.0 ++ tail))) b.2
+          ∙ ap (λ g. G g (i.0 ++ tail)) (ap (λ g. joined g b.1) (blank-made c f count 0) ∙ joined-made c f count 0 0 (u.first * w) b.1 b.3 ∙ ap (made c f count 0) at)
+          ∙ i.1 tail )
+
+-- ---- samples and bytes
+
+firsts-length : (f : ℕ → ℕ) (n : ℕ) → length (firsts f n) ≡ n
+unfolding firsts
+firsts-length f zero = refl
+firsts-length f (suc n) = omega (length-append (firsts f n) [ f n ], firsts-length f n)
+
+firsts-at : (f : ℕ → ℕ) (n i : ℕ) → i < n → at (firsts f n) i ≡ f i
+unfolding firsts
+firsts-at f zero i lt = absurd (omega lt)
+firsts-at f (suc n) i lt =
+    let size = firsts-length f n in
+    let cases : (i < n) ⊎ (i ≡ n) = omega lt in
+    elim cases
+      [ inl less ↦ get_or-append (firsts f n) [ f n ] 0 i (omega (less, size)) ∙ firsts-at f n i less
+      | inr e ↦ get_or-append_right (firsts f n) [ f n ] 0 i (omega (e, size)) ∙ ap (λ k. get_or [ f n ] k 0) (let z : i - length (firsts f n) ≡ 0 = omega (e, size) in z) ∙ ap f (sym e)
+      ]
+
+made-nth : (c : Spans) (f : ℕ → ℕ → ℕ) (n j m k : ℕ) → k < n → nth (made c f n j m) k ≡ record { from = c.least (j + k) + 2147221504; vals = firsts (f (j + k)) m }
+made-nth c f zero j m k lt = absurd (omega lt)
+made-nth c f (suc n) j m zero lt = ap (λ j. record { from = c.least j + 2147221504; vals = firsts (f j) m }) (let e : j ≡ j + 0 = omega in e)
+made-nth c f (suc n) j m (suc k) lt =
+    made-nth c f n (suc j) m k (omega lt) ∙ ap (λ j. record { from = c.least j + 2147221504; vals = firsts (f j) m }) (let e : suc j + k ≡ j + suc k = omega in e)
+
+-- Sample i of plane k, in the bytes of the rows.
+abbrev pub sample_of : (count wide : ℕ) → List ℕ → ℕ → ℕ → ℕ
+sample_of count wide xs k i = whole (take wide (drop ((i * count + channel count k) * wide) xs))
+
+-- That the ranges have room for what the planes hold in their first n pixels.
+abbrev pub Suits : Spans → (count wide n : ℕ) → List ℕ → Type 0
+Suits c count wide n xs = (k i : ℕ) → k < count → i < n → (c.least k ≤ sample_of count wide xs k i + 262144) × (sample_of count wide xs k i + 262144 ≤ c.least k + c.most k)
+
+-- What the packer codes: samples above the least of their plane.
+abbrev pub above : Spans → (count wide : ℕ) → List ℕ → ℕ → ℕ → ℕ
+above c count wide xs k i = min (sample_of count wide xs k i + 262144 - c.least k) (c.most k)
+
+low-bytes : (wide v : ℕ) → 1 ≤ wide → wide ≤ 2 → v < 65536 → little wide ((2147483648 + v) % 4294967296) ≡ little wide v
+low-bytes zero v some few small = absurd (omega some)
+low-bytes (suc zero) v some few small = ap (λ b. [ b ]) (let e : (2147483648 + v) % 4294967296 % 256 ≡ v % 256 = omega small in e)
+low-bytes (suc (suc zero)) v some few small =
+    ap (λ b. b ∷ [ (2147483648 + v) % 4294967296 / 256 % 256 ]) (let e : (2147483648 + v) % 4294967296 % 256 ≡ v % 256 = omega small in e)
+      ∙ ap (λ b. v % 256 ∷ [ b ]) (let e : (2147483648 + v) % 4294967296 / 256 % 256 ≡ v / 256 % 256 = omega small in e)
+low-bytes (suc (suc (suc n))) v some few small = absurd (omega few)
+
+channel-twice : (count c : ℕ) → c < count → (channel count (channel count c) ≡ c) × (channel count c < count)
+channel-twice count c lt = grind
+
+-- That a picture's bytes are there.
+pub record Picture (count wide n : ℕ) (xs : List ℕ) : Type 0 where
+  pub some : 1 ≤ wide
+  pub few : wide ≤ 2
+  pub bytes : Bytes xs
+  pub long : length xs ≡ n * (count * wide)
+
+power-small : (m : ℕ) → m ≤ 2 → 256 ^ m ≤ 65536
+power-small zero le = omega
+power-small (suc zero) le = omega
+power-small (suc (suc zero)) le = omega
+power-small (suc (suc (suc m))) le = absurd (omega le)
+
+-- The bytes of a sample are there.
+sample-there : (count wide n : ℕ) (xs : List ℕ) → Picture count wide n xs → (i k : ℕ) → i < n → k < count →
+    let d = take wide (drop ((i * count + k) * wide) xs) in (length d ≡ wide) × Bytes d × (whole d < 65536)
+sample-there count wide n xs p i k li lk =
+    let at = (i * count + k) * wide in
+    let D = drop at xs in
+    let there : at + wide ≤ length xs = subst (λ m. at + wide ≤ m) (sym p.long) room in
+    let size : length (take wide D) ≡ wide = omega (length-take wide D, length-drop at xs, there) in
+    let good : Bytes (take wide D) = (cut-bytes wide D (cut-bytes at xs p.bytes).1).0 in
+    (size, good, omega (whole-small (take wide D) good, power-small (length (take wide D)) (omega (size, p.few))))
+  where
+    room : (i * count + k) * wide + wide ≤ n * (count * wide)
+    room =
+        let a : i * count + k + 1 ≤ n * count = omega (mul-le-mul_right count (let e : suc i ≤ n = li in e), lk) in
+        let b : (i * count + k + 1) * wide ≤ n * count * wide = mul-le-mul_right wide a in omega b
+
+sample-small : (count wide n : ℕ) (xs : List ℕ) → Picture count wide n xs → (k i : ℕ) → k < count → i < n → sample_of count wide xs k i < 65536
+sample-small count wide n xs p k i lk li = (sample-there count wide n xs p i (channel count k) li (channel-twice count k lk).1).2
+
+value-back : (c : Spans) (count wide n : ℕ) (xs : List ℕ) → Picture count wide n xs → Suits c count wide n xs → (i k : ℕ) → i < n → k < count →
+    little wide (value (made c (above c count wide xs) count 0 n) (channel count k) i) ≡ take wide (drop ((i * count + k) * wide) xs)
+value-back c count wide n xs p h i k li lk =
+    let ch = channel-twice count k lk in
+    let j = channel count k in
+    let v = sample_of count wide xs j i in
+    let fit = h j i ch.1 li in
+    let d = take wide (drop ((i * count + k) * wide) xs) in
+    let same : v ≡ whole d = ap (λ k. whole (take wide (drop ((i * count + k) * wide) xs))) ch.0 in
+    let there = sample-there count wide n xs p i k li lk in
+    let small : v < 65536 = sample-small count wide n xs p j i ch.1 li in
+    let is : value (made c (above c count wide xs) count 0 n) j i ≡ (2147483648 + v) % 4294967296 =
+          ap (λ (g : Plane). (g.from + at g.vals i) % 4294967296) (made-nth c (above c count wide xs) count 0 n j ch.1)
+            ∙ ap (λ m. (c.least m + 2147221504 + at (firsts (above c count wide xs m) n) i) % 4294967296) (let e : 0 + j ≡ j = omega in e)
+            ∙ ap (λ a. (c.least j + 2147221504 + a) % 4294967296) (firsts-at (above c count wide xs j) n i li)
+            ∙ ap (λ a. a % 4294967296) (let e : c.least j + 2147221504 + min (v + 262144 - c.least j) (c.most j) ≡ 2147483648 + v = omega fit in e) in
+    ap (little wide) is ∙ low-bytes wide v p.some p.few small ∙ ap (little wide) same ∙ ap (λ w. little w (whole d)) (sym there.0) ∙ little-whole d there.1
+
+pixel-back : (c : Spans) (count wide n : ℕ) (xs : List ℕ) → Picture count wide n xs → Suits c count wide n xs → (i k : ℕ) → i < n → k ≤ count →
+    pixel (made c (above c count wide xs) count 0 n) count wide i k ≡ take (k * wide) (drop (i * (count * wide)) xs)
+unfolding pixel
+pixel-back c count wide n xs p h i zero li lk = ap (λ m. take m (drop (i * (count * wide)) xs)) (let e : 0 ≡ 0 * wide = omega in e)
+pixel-back c count wide n xs p h i (suc k) li lk =
+    let all = made c (above c count wide xs) count 0 n in
+    let D = drop (i * (count * wide)) xs in
+    ap (λ l. l ++ little wide (value all (channel count k) i)) (pixel-back c count wide n xs p h i k li (omega lk))
+      ∙ ap (λ l. take (k * wide) D ++ l) (value-back c count wide n xs p h i k li lk)
+      ∙ ap (λ m. take (k * wide) D ++ take wide (drop m xs)) (let e : (i * count + k) * wide ≡ i * (count * wide) + k * wide = omega in e)
+      ∙ ap (λ l. take (k * wide) D ++ take wide l) (sym (drop-drop (k * wide) (i * (count * wide)) xs))
+      ∙ sym (take-add (k * wide) wide D)
+      ∙ ap (λ m. take m D) (let e : k * wide + wide ≡ suc k * wide = omega in e)
+
+woven-back : (c : Spans) (count wide n : ℕ) (xs : List ℕ) → Picture count wide n xs → Suits c count wide n xs → (i : ℕ) → i ≤ n →
+    woven (made c (above c count wide xs) count 0 n) count wide i ≡ take (i * (count * wide)) xs
+unfolding woven
+woven-back c count wide n xs p h zero le = ap (λ m. take m xs) (let e : 0 ≡ 0 * (count * wide) = omega in e)
+woven-back c count wide n xs p h (suc i) le =
+    let all = made c (above c count wide xs) count 0 n in
+    let size = count * wide in
+    ap (λ l. l ++ pixel all count wide i count) (woven-back c count wide n xs p h i (omega le))
+      ∙ ap (λ l. take (i * size) xs ++ l) (pixel-back c count wide n xs p h i count (omega le) omega)
+      ∙ sym (take-add (i * size) size xs)
+      ∙ ap (λ m. take m xs) (let e : i * size + size ≡ suc i * size = omega in e)
+
+-- ---- the rows of a picture
+
+seen-back : (s : Shape) → Good s → (xs : List ℕ) → Picture s.count s.wide (s.rows * s.w) xs → (c : Spans) → Sound c → Suits c s.count s.wide (s.rows * s.w) xs →
+    (cs : ℕ → Changes) → ((k : ℕ) → Short (cs k)) → (l : List ℕ) × ((tail : List ℕ) → seen s (l ++ tail) ≡ Some (xs, tail))
+seen-back s g xs p c h suits cs few =
+    let n = s.rows * s.w in
+    let f = above c s.count s.wide xs in
+    let d = decoded-back c h f (λ k i. omega) cs few s.count s.w s.rows s.parts g.most g.wide_most g.few g.part in
+    let back : woven (made c f s.count 0 n) s.count s.wide (s.w * s.rows) ≡ xs =
+          ap (woven (made c f s.count 0 n) s.count s.wide) (mul_comm s.w s.rows) ∙ woven-back c s.count s.wide n xs p suits n omega ∙ take_of_length-le xs (omega p.long) in
+    ( d.0
+    , λ tail. ap (λ x. follow x (λ all. Some (woven all.0 s.count s.wide (s.w * s.rows), all.1))) (d.1 tail) ∙ ap (λ x. Some (x, tail)) back )
+
+-- For every picture, whatever ranges with room for it and whatever changes of the weights the packer chooses, there are bytes from which its rows come back.
+pub rows-back : (s : Shape) → Good s → (xs : List ℕ) → Picture s.count s.wide (s.rows * s.w) xs → (c : Spans) → Sound c → Suits c s.count s.wide (s.rows * s.w) xs →
+    (cs : ℕ → Changes) → ((k : ℕ) → Short (cs k)) → (l : List ℕ) × ((tail : List ℕ) → pixels s (l ++ tail) ≡ Some (xs, tail))
+unfolding pixels
+rows-back s g xs p c h suits cs few = go (eqb s.count 3 && eqb s.wide 1)
+  where
+    r : (l : List ℕ) × ((tail : List ℕ) → seen s (l ++ tail) ≡ Some (xs, tail))
+    r = seen-back s g xs p c h suits cs few
+    go : (b : Bool) →
+        (l : List ℕ) × ((tail : List ℕ) →
+          cond b (cond (eqb (number (l ++ tail) % 4294967296) 0) (seen s (after (l ++ tail))) (hidden s.w s.rows s.parts (after (l ++ tail)))) (seen s (l ++ tail)) ≡ Some (xs, tail))
+    go false = r
+    go true =
+        ( put 0 ++ r.0
+        , λ tail.
+            let l1 = r.0 ++ tail in
+            let F : List ℕ → Option (List ℕ × List ℕ) = λ l. cond (eqb (number l % 4294967296) 0) (seen s (after l)) (hidden s.w s.rows s.parts (after l)) in
+            ap F (append_assoc (put 0) r.0 tail)
+              ∙ ap (λ v. cond (eqb (v % 4294967296) 0) (seen s (after (put 0 ++ l1))) (hidden s.w s.rows s.parts (after (put 0 ++ l1)))) (value-put 0 l1 omega)
+              ∙ ap (seen s) (after-put 0 l1 omega)
+              ∙ r.1 tail )
+
+-- One such choice, which suits every picture.
+unfoldable pub widest : Spans
+widest = record { least = λ k. 262144; most = λ k. 65535 }
+
+pub picture-back : (s : Shape) → Good s → (xs : List ℕ) → Picture s.count s.wide (s.rows * s.w) xs → (l : List ℕ) × ((tail : List ℕ) → pixels s (l ++ tail) ≡ Some (xs, tail))
+unfolding widest
+picture-back s g xs p =
+    rows-back s g xs p widest (record { fits = λ j. omega }) (λ k i lk li. (omega, omega (sample-small s.count s.wide (s.rows * s.w) xs p k i lk li))) (λ b y d k. 0)
+      (λ b y d k. omega)

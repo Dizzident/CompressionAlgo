@@ -12,8 +12,6 @@
 #include <immintrin.h>
 #endif
 #include "coder.h"
-#pragma GCC push_options
-#pragma GCC optimize ("fp-contract=off")
 
 typedef float PxF __attribute__((vector_size(64)));
 typedef int32_t PxI __attribute__((vector_size(64)));
@@ -281,4 +279,3 @@ PX_LINE int px_code(Pixels *x, Coder *c, int v, PxF4 center, PxF4 near, int act,
     memcpy(x->share[act], &share, 16); memcpy(x->ratio[act], &ratio, 16);
     return at;
 }
-#pragma GCC pop_options

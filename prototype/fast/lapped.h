@@ -68,33 +68,49 @@ static inline float lap_win(const LapTab *T, int t, int l, int r, int n) {
     n -= (M - h) / 2;
     return n < 0 ? 0 : n >= h ? 1 : T->slope[h == LP_LONG][n];
 }
+// The C library's sin(), cos() and pow() may round differently elsewhere, and restoring has to find the same samples. These use only what every processor rounds alike.
+static double lp_sine(double x) {                        // for x from -pi to pi, to about 1e-16
+    if (x > M_PI / 2) x = M_PI - x;
+    if (x < -M_PI / 2) x = -M_PI - x;
+    double sum = 0;
+    for (int k = 27; k > 1; k -= 2) sum = (1 + sum) * (-x * x / (k * (k - 1)));
+    return x + x * sum;
+}
+static double lp_cosine(double x) { return x < 0 ? lp_sine(x + M_PI / 2) : lp_sine(M_PI / 2 - x); }
+static double lp_tens(int k, int parts) {                // 10^(k / parts), for k / parts from -8 to 8
+    const double x = k * 2.302585092994045684 / parts / 64;
+    double sum = 1;
+    for (int i = 16; i > 0; i--) sum = 1 + sum * x / i;
+    for (int i = 0; i < 6; i++) sum *= sum;
+    return sum;
+}
 static void lap_init(void) {
     if (LAP) return;
     LapTab *T = calloc(1, sizeof *T);
     for (int t = 0; t < 2; t++) {
         int M = lp_m(t);
         for (int n = 0; n < M; n++) {
-            double s = sin(M_PI * (n + 0.5) / (2 * M));
-            T->sloped[t][n] = sin(M_PI / 2 * s * s);
+            double s = lp_sine(M_PI * (n + 0.5) / (2 * M));
+            T->sloped[t][n] = lp_sine(M_PI / 2 * s * s);
             T->slope[t][n] = (float)T->sloped[t][n];
         }
         for (int n = 0; n < M / 2; n++) {
             double a = -M_PI * (8 * n + 1) / (8.0 * M);
-            T->tcd[t][n] = cos(a); T->twd[t][n] = sin(a);
-            T->tcf[t][n] = (float)cos(a); T->twf[t][n] = (float)sin(a);
+            T->tcd[t][n] = lp_cosine(a); T->twd[t][n] = lp_sine(a);
+            T->tcf[t][n] = (float)lp_cosine(a); T->twf[t][n] = (float)lp_sine(a);
             int bits = t ? 9 : 6, r = 0;
             for (int b = 0; b < bits; b++) r |= ((n >> b) & 1) << (bits - 1 - b);
             T->rev[t][n] = r;
         }
     }
     for (int h = 1; h < 512; h *= 2) for (int k = 0; k < h; k++) {
-        T->wd[h + k] = cos(-M_PI * k / h); T->wdi[h + k] = sin(-M_PI * k / h);
+        T->wd[h + k] = lp_cosine(-M_PI * k / h); T->wdi[h + k] = lp_sine(-M_PI * k / h);
         T->wf[h + k] = (float)T->wd[h + k]; T->wfi[h + k] = (float)T->wdi[h + k];
     }
-    for (int i = 0; i < 256; i++) T->step[i] = 32768 * sqrt(LP_LONG / 2.0) * pow(10, 7.0 * (i - 255) / 256);
+    for (int i = 0; i < 256; i++) T->step[i] = 32768 * sqrt(LP_LONG / 2.0) * lp_tens(7 * (i - 255), 256);
     for (int i = 0; i < 256; i++) T->stepf[i] = (float)T->step[i];
     for (int t = 0; t < 2; t++) for (int i = 0; i < 256 + 48; i++) {
-        double v = 32768 * sqrt(lp_m(t) / 2.0) * pow(10, 7.0 * (i - 16 - 255) / 256);
+        double v = 32768 * sqrt(lp_m(t) / 2.0) * lp_tens(7 * (i - 16 - 255), 256);
         T->sst[t][i] = (float)v; T->sin[t][i] = (float)(1 / v);
     }
     for (int t = 0; t < 2; t++) for (int lr = 0; lr < 4; lr++) for (int n = 0; n < 2 * lp_m(t); n++) T->win[t][lr][n] = lap_win(T, t, lr >> 1, lr & 1, n);

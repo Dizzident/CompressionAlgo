@@ -300,8 +300,8 @@ its name or format:
 - **records**: bytes in records of a fixed length, by context mixing with two contexts: the byte
   above in the same column, and the byte before. Each column has its own weights, and a column the
   predictor can't beat is sent as it is.
-- **bytes**: zstd at level 7, for data where nothing else is clearly better, and in place of any
-  plan that zstd beats on the whole input. Data that zstd can't shrink at all is stored.
+- **repeats**: what is noise but for its repeats, such as packed files, is stored without them. Data
+  that has none is stored as it is. This was zstd at level 7 until [2026-12-26](#zstd-has-left-the-format).
 
 Later paths and steps look for the process that made the data, and undo it. None reads a header or
 knows a file type; each is found by trial or from statistics:
@@ -1075,19 +1075,19 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 | File | What it is | MB | Ours | bsc | paq8px -8 | Ours against paq8px |
 |---|---|---:|---:|---:|---:|---:|
 | sao | a star catalog | 7.3 | 2,067,085 | 4,679,764 | 3,726,975 | -44.5% |
-| jena_climate.csv | weather, CSV | 43.2 | 2,589,466 | 8,948,154 | 3,375,034 | -23.3% |
-| mr | MRI pictures | 10.0 | 1,536,500 | 2,206,012 | 1,819,380 | -15.5% |
-| osdb | a database table | 10.1 | 1,796,930 | 2,224,780 | 2,008,025 | -10.5% |
-| x-ray | an X-ray picture | 8.5 | 3,490,563 | 3,756,584 | 3,530,580 | -1.1% |
-| dickens | English prose | 10.2 | 2,044,634 | 2,259,134 | 1,889,651 | +8.2% |
-| reymont | a Polish book in PDF | 6.6 | 828,915 | 982,364 | 716,142 | +15.7% |
-| nci | chemical tables, text | 33.6 | 877,976 | 1,210,336 | 720,985 | +21.8% |
-| webster | a dictionary, HTML | 41.5 | 5,997,444 | 6,448,532 | 4,586,384 | +30.8% |
-| ooffice | a Windows DLL | 6.2 | 1,700,062 | 2,559,108 | 1,259,389 | +35.0% |
-| xml | XML files in a tar | 5.3 | 336,718 | 393,180 | 246,322 | +36.7% |
-| samba | source code in a tar | 21.6 | 2,573,255 | 3,909,928 | 1,597,129 | +61.1% |
-| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,290,776 | 15,907,194 | 6,365,579 | +46.0% |
-| **All** | | 255 | **35,130,324** | 55,485,070 | 31,841,575 | **+10.3%** |
+| jena_climate.csv | weather, CSV | 43.2 | 2,589,381 | 8,948,154 | 3,375,034 | -23.3% |
+| mr | MRI pictures | 10.0 | 1,535,234 | 2,206,012 | 1,819,380 | -15.6% |
+| osdb | a database table | 10.1 | 1,796,884 | 2,224,780 | 2,008,025 | -10.5% |
+| x-ray | an X-ray picture | 8.5 | 3,490,496 | 3,756,584 | 3,530,580 | -1.1% |
+| dickens | English prose | 10.2 | 2,044,593 | 2,259,134 | 1,889,651 | +8.2% |
+| reymont | a Polish book in PDF | 6.6 | 828,879 | 982,364 | 716,142 | +15.7% |
+| nci | chemical tables, text | 33.6 | 877,915 | 1,210,336 | 720,985 | +21.8% |
+| webster | a dictionary, HTML | 41.5 | 5,997,412 | 6,448,532 | 4,586,384 | +30.8% |
+| ooffice | a Windows DLL | 6.2 | 1,698,801 | 2,559,108 | 1,259,389 | +34.9% |
+| xml | XML files in a tar | 5.3 | 328,944 | 393,180 | 246,322 | +33.5% |
+| samba | source code in a tar | 21.6 | 2,563,969 | 3,909,928 | 1,597,129 | +60.5% |
+| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,155,423 | 15,907,194 | 6,365,579 | +43.8% |
+| **All** | | 255 | **34,975,016** | 55,485,070 | 31,841,575 | **+9.8%** |
 
 Of these, `samba` was 1.8% smaller in the version before (commit f19f364), with 12 threads: the lists of contexts for what isn't text were learned anew since, and suit the coded
 parts of its zipped files less. With one thread it is 0.2%. The same lists made `mozilla` 2.1% and `xml` 3.7% smaller.
@@ -1700,6 +1700,33 @@ when it has to. A test build gives all of them 8 bytes at first, and has to pack
 
 The other way round, its proof covers what tests can't: in every table that is accepted, damaged or not, the blocks cover the file exactly once, and no number leads to reading outside of the data. C and Rattle agree on 100,000 made-up tables.
 
+**Moving the tables of numbers and the pictures** showed six more on 2026-12-26. All were in the published version (f9c6af5):
+
+- **A sum that one processor rounds once and another twice.** Many processors have an instruction for `a * b + c` that rounds only at the end, and gcc uses it wherever it finds the pattern. A column that a polynomial of others gives (`derive.h`), or a column of floats in units (`unit.h`), could therefore come out differently
+  in a build for other processors, and the file **couldn't be restored there**. The question came up because Rattle's floats round after each step, as the language says. Now the whole engine is built that way. It costs nothing measurable.
+- **Limits that were kept one by one, but not in sum.** Each path looked at the size of what it holds. Paths that hold paths each did so again, so a small made-up file could make all of them large at once. Now everything that inner layers hold is counted against one limit per block (`hold`), and the packer keeps to the same limit, so that it never writes what can't be restored.
+- **Lists of values weren't counted.** A table may name the values that each of its columns has, up to a million of 8 bytes for each column, and the count above left them out.
+- **Rows wider than any picture.** Restoring a picture works with a few rows at a time, and nothing said how wide a row may be. Made-up files of 490 bytes took over 3 GB, and one of 214 KB more than 7. Now a row has at most 32,768 values, each block has to claim at least the memory that data of its size needs, and all of these files are refused with 75 MB at most.
+- **Numbers of a hidden lattice** (`lattice.h`) could be so large that a sum with them went out of range. They are at most 2^31 now.
+- **A weight that grows for ever.** The coder of ranks (`bwtcm.h`) learns a little from each decision, even from one that was certain, so after 93 million equal ones in a row a weight passes 2^31. The packer cuts long data into pieces that are too short for that, but restoring took it uncut as well. Now it insists on the cuts.
+
+The first loses valid data. The other five need a file that was made on purpose, but the promise of 2 GB is meant for every file.
+
+**Moving sound from lossy codecs, sorting and the last bytes** showed seven more:
+
+- **A file that comes back on 16 threads, but not on 2.** A sorted block told where up to 17 places of the text stand, so that restoring could start at each of them. If one after the first was wrong, libsais noticed with some numbers of threads and not with others. A check right after packing could therefore pass for a file
+  that another computer can't restore. No such file is known, since it takes a wrong place, but the older libsais did have a fault with several threads. Now a block tells the one place that is needed. That is 27 to 43 bytes less for each, and restoring only gets slower below 128 KB.
+- **Rows around rows.** The bytes in front of a table and behind it could be a table again, 60 levels deep, each with memory of its own. The packer never wrote that. Now these bytes are stored, sorted or foretold by the bytes before them.
+- **More exceptions than values.** A table names the values that don't fit its rule, and could name the same one a million times.
+- **A file that was read before it was looked at.** One of 2 GB that says it holds 100 bytes was read whole first. What doesn't get smaller is stored, so a packed file is never much longer than its data, and now one that is gets refused after its first bytes.
+- **A first part as long as the data.** Long data is restored by many threads, and each begins with a copy of what the first part taught. The packer makes that part 2 MiB at most, but restoring took any length, so a made-up block of 48 MB needed 3,007 MiB with 8 threads, where the program counts on 734. Now 2 MiB is the limit on both sides.
+- **Fields that were all remembered.** The predictor that finds relations between columns ([`relate.h`](fast/relate.h)) kept 9 bytes for each field of a table, for good. In a table of mostly empty cells that is 9 times the data, and nothing counted it. No real file did this. Now the last 2^20 fields are kept, in 9 MiB. The 25 datasets, six large
+  files and made-up tables of 40 MB take the same number of bytes as before.
+- **Data that was lost.** Long data is coded in parts, and each thread goes on from what the first part taught. For a new part the table of long matches is made larger, and each entry is copied to several places. Restoring had entered the last byte of the first part by
+  then. The packer works a few bytes ahead and entered it after the copy, in one place only. So the two tables differed in a few places, and now and then only one side found a match. Of 1,000 pieces of 2 to 5 MiB, packed with 3 to 9 threads, 3 couldn't be restored: 1 of 400 from real files, and 2 of 600 made-up ones. The packer
+  reported nothing. With the repair all 1,000 come back. This never was in a published version. Our own tests had missed it, as few of them are over 2 MB. Comparing the C code with the port on made-up data found it. Now a test ([`parts.c`](tests/parts.c)) compares all that both sides have learned, table by
+  table, which shows such a fault on nearly every piece instead of 3 in 1,000.
+
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 
 - The grid coder weighs its twelve predictions by 2^40 / (error^2 + 1), in whole numbers. Next to a few wild numbers in 32-bit data all errors can be over 2^20, so all weights are 0, and
@@ -1710,6 +1737,71 @@ The other way round, its proof covers what tests can't: in every table that is a
 The port restores all 220 made-up pictures, waves and polynomials that Python packed, and
 978 pieces of the 34 datasets, one for each predictor and each back end that takes it, and the 34 datasets whole. The other way round, Python restores everything that the port packs: 2,526 pieces of the datasets in every way that the port has, 72,704 packed files
 of 1,200 made-up inputs, the 34 datasets whole (9,305,289 bytes against Python's 9,306,657), and the 101 new files.
+
+### A crash that came once in 180 runs
+
+One of 578 test files made the packer abort, and a second run on the same file didn't. The file was a plain table, and only one run in 180 failed, never with fewer than 7 threads. Tools that check memory slow a program down so much that it never happened under them. What showed it was an allocator of our own that puts
+known bytes behind each buffer and looks at them when the buffer is given back.
+
+The write came from libsais, the library that sorts for the [sorting path](#a-fast-engine): with 7 threads or more, version 2.9.1 wrote up to 503 bytes behind a buffer of its own, for about one text in 2,000. The buffer mostly has unused space behind it, so mostly nothing happens. Version 2.12.3 doesn't do it, in 17,100
+made-up texts. It packs every file to the same bytes, and the 25 datasets with 1.6% fewer instructions. (The changes below take most of that back.) No packed file was ever wrong. `tests/sorting.c` fails on the old version.
+
+### Repeats that were hidden by nearer ones
+
+The byte predictor follows a match: the latest place where the last 4 bytes were the same. In long data there nearly always is such a place, and it hides an older one where far more was the same. So there is a second table now, for 16 bytes, which is only asked while the match is shorter than 20.
+
+- One place in 4 is entered, chosen by a hash of its last 4 bytes and not by its position. So both occurrences of a repeat enter the same places, wherever they lie.
+- The table has a slot for every 8 bytes of data, 2^22 at most, and is mostly not in the cache. Asked at once, it cost 14% to 29% more time, although the number of instructions was the same. Now a place is computed when it comes up and asked two bytes later, when it has arrived. Four bits of the hash
+  are kept in the slot, so that hardly any place is read in vain.
+
+| Three pieces of 32 MiB, one thread | Size | Packing | Restoring |
+|---|---:|---:|---:|
+| one place in 2 | -2.78% | +4.1% | -0.6% |
+| the same, asked three bytes later | -2.64% | +1.8% | +1.3% |
+| **one place in 4** | **-2.53%** | **+0.6%** | **-1.7%** |
+| one place in 4, 2^20 slots | -2.16% | +0.2% | -2.9% |
+
+Time is in processor cycles, the least of five runs. With 8 threads the gain is 0.75% on seven such pieces, as each thread only sees its own part and the first. Of 400 files of this system, most of about 1 MB, 289 got smaller, by up to 6.6%, and 50 larger, by up to 0.9%. In total they take 0.20% less, the 25 datasets 0.03%
+and the 101 new files 0.02%: it is for long data.
+
+One test stopped this version: a made-up log took 3,236 bytes instead of 2,761, and 6% more with many threads. In a log, the line before is the better guide, and an older one that is the same for a few bytes more took its place. Now both are compared by how much is really the same before them, up to 48 bytes, and a
+match that has held for 14 bytes stays the first. The longer one becomes the second, which the predictor also sees. On 50 files that weren't chosen for this the mean gain rose from 0.46% to 0.56%, and the log takes 2,943 bytes.
+
+### zstd has left the format
+
+zstd coded what nothing else was good for, and the bytes in front of a table and behind it. For the final application that meant a second whole format to port and to prove. So each of its uses was replaced:
+
+- Where data can be packed at all, the predictor of last bytes beats zstd nearly always, since it knows of repeats itself. So it is asked wherever zstd at its fastest finds something, or four small windows do.
+- What is left is noise with repeats: archives and pictures that are packed already. There each repeat is taken out, and the rest stands as it is. One video file with repeated headers got 0.8% smaller by it.
+- Short edges of tables are stored, sorted or foretold by last bytes, whichever is least.
+
+The packer still uses zstd to measure, since nothing else says as quickly how much repeats are worth.
+
+Together 400 files take 0.15% less, and the 25 datasets 0.06%. To ask last bytes about every packed file would have cost up to 60 times the work on those, so there are two short looks before: how evenly the bytes are spread, and the windows.
+
+### A trial that got cheaper by 60 bytes
+
+With one place for each sorted block instead of 17, every set got smaller in the first measurements: the 25 datasets, 400 files of this system, 14 large pieces and 13 whole files. Then the [101 new files](results/WIDE.md) came out 0.07% larger, because one of them took 10.5% more.
+
+Those files are only ever scored, so the cause had to be found elsewhere. 1,100 more files of this system were drawn, this time by first drawing an ending and then a file that has it, so that rare kinds come up as often as common ones. Two of them showed the same: a list of games took 13% more, and an archive of a program's scripts 20%.
+
+The packer chooses between sorting and last bytes by small windows, with margins that were found by experiment. The places had been 1% of what sorting takes there. Without them, sorting won some races that it loses on the whole data. Trials count them again now, though they are no longer written, and both files are as small as before.
+The sample by endings found in one run what 400 files drawn evenly had missed, so it belongs to the measurements from now on.
+
+### What a helper thread didn't know
+
+With the new table for repeats, `nci` as a whole took 1,067,912 bytes instead of 877,976. But with 8 threads instead of 12 it was the older version that took 1,105,830, and the new one 877,976. So the table wasn't the cause.
+
+Text of more than 8 MB is tried on [two windows of a 96th](#two-choices-that-went-wrong-on-large-data), with its numbers taken out as a table and as it is, and several threads share these trials. What the packer knows of the data at that point, such as that it already is a piece of something larger, is kept for each thread, and the helpers
+didn't have it. So a trial gave another size on a helper than on the main thread, and which thread took which trial was chance. For this file the two ways came out equal to three digits. Now each trial begins with what the main thread knows. All runs agree, and the rule picks the smaller way for each of 31 long texts of this
+system, which were also packed both ways to know. The test packs a made-up text eight times: it used to come out as 539,692 or as 624,452 bytes.
+
+The comparison of whole files also showed a rival that nobody asked. Where last bytes beat the plan for a picture, that was the end of it, but on long data sorting may beat both, as for one screenshot of 33 MB (5.6%). Now it is asked.
+
+### Pictures wider than the search
+
+A row was looked for up to 4,096 values, which is 1,365 pixels in color. Most photos of today are wider, and were coded by last bytes, as if they were text. Now rows of up to 32,768 values are found: where data has none that is shorter, 128 spots are compared with what
+follows them at every distance. That takes 0.03% more instructions on data that has no such rows.
 
 ### Choosing better
 

@@ -34,8 +34,9 @@ def build(out, *flags, source=FAST / "fast.c"):
            "-Wno-unknown-pragmas", str(source), str(FAST / "lib/libsais/src/libsais.c"), "-o", str(out),
            "-lzstd", "-lm"]
     built = subprocess.run(cmd, capture_output=True, text=True)
-    if built.returncode:
-        pytest.skip("could not build the fast engine: " + built.stderr[-500:])
+    if built.returncode and "zstd" in built.stderr:
+        pytest.skip("libzstd is missing: " + built.stderr[-500:])
+    assert not built.returncode, "could not build the fast engine: " + built.stderr[-1500:]        # this was skipped once, so that a test which never ran looked fine
     return out
 
 
@@ -60,6 +61,106 @@ def tight_binary(tmp_path_factory):
 def parted_binary(tmp_path_factory):
     """Codes even short data in many parts, which go on from copies of the predictor."""
     return build(tmp_path_factory.mktemp("parted") / "fast", "-march=native", "-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600", "-DCS_BAND=9000")
+
+
+def test_the_sorting_library_keeps_to_its_memory(tmp_path):
+    """Version 2.9.1 didn't, for 4 of these texts, and so the packer broke off about once in 200 runs on one file."""
+    if not (FAST / "lib/libsais/src/libsais.c").exists() or not shutil.which("cc"):
+        pytest.skip("libsais not fetched (fast/fetch.sh) or no C compiler")
+    subprocess.run(["cc", "-O2", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", "-w", f"-I{FAST}/lib/libsais/include", f"-I{FAST}/lib/libsais/src",
+                    str(Path(__file__).with_name("sorting.c")), "-o", str(tmp_path / "sorting")], check=True)
+    sorted_ = subprocess.run([tmp_path / "sorting", "1", "130", "200", "7", "7", "8"], capture_output=True, text=True, timeout=600)
+    assert sorted_.stdout.splitlines()[-1] == "0 wrong, 0 bytes outside"
+
+
+def test_both_sides_know_the_same_when_threads_go_on(tmp_path):
+    """Each thread goes on from what the first part of long data has taught. The packer learned the last byte of that part a little later than the one who restores, after a table of matches
+    had been copied to a larger one. So the two tables differed in a few places, and 3 of 1,000 pieces over 2 MB couldn't be restored. The port to Rattle found it."""
+    if not (FAST / "lib/libsais/src/libsais.c").exists() or not shutil.which("cc"):
+        pytest.skip("libsais not fetched (fast/fetch.sh) or no C compiler")
+    subprocess.run(["cc", "-O2", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", "-w", f"-I{FAST}", f"-I{FAST}/lib/libsais/include", str(Path(__file__).with_name("parts.c")),
+                    str(FAST / "lib/libsais/src/libsais.c"), "-o", str(tmp_path / "parts"), "-lzstd", "-lm"], check=True)
+    compared = subprocess.run([tmp_path / "parts", "40"], capture_output=True, text=True, timeout=600)
+    assert compared.stdout.splitlines()[-1] == "200 pieces, 0 lost, 0 tables differ", compared.stdout
+
+
+def test_threads_judge_a_damaged_file_alike(binary, tmp_path):
+    """A sorted block told where 17 places of the text stand. If one after the first was wrong, some numbers of threads didn't see it and others did, so a check with 16 could pass for a
+    file that 2 can't restore. Now it tells the one place that is needed. Found while sorting was ported to Rattle."""
+    r = random.Random(1)
+    words = [bytes(32 + r.randrange(200) for _ in range(1 + r.randrange(7))) for _ in range(7)]
+    (tmp_path / "in").write_bytes(b"".join(r.choice(words) for _ in range(400_000))[:1_300_000])
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=120)
+    packed = (tmp_path / "packed").read_bytes()
+    assert packed[11:13] == b"\4\0", "this data was to be sorted"
+    for at in range(11, 41, 2):
+        (tmp_path / "damaged").write_bytes(packed[:at] + bytes([packed[at] ^ 1]) + packed[at + 1:])
+        ends = [subprocess.run([binary, "d", tmp_path / "damaged", tmp_path / "out"], capture_output=True, timeout=120, env={**os.environ, "OMP_NUM_THREADS": str(threads)}).returncode
+                for threads in (1, 2, 3, 8)]
+        assert ends == [1] * 4, (at, ends)
+
+
+def molecules(n: int) -> bytes:
+    """Text with tables of numbers in it, as chemical files have them."""
+    r = random.Random(5)
+    out, size = [], 0
+    while size < n:
+        atoms = r.randrange(12, 60)
+        part = [f"{len(out) + 1}\n  made-up 0{r.randrange(10**7):07d}2D\n\n{atoms:3d}{atoms:3d}  0  0  0  0  0  0  0  0999 V2000\n"]
+        part += [f"{r.gauss(4, 2):10.4f}{r.gauss(0, 2):10.4f}    0.0000 {r.choice('CCCCCHHHHNOS')}   0  0  0  0  0  0  0  0  0  0  0  0\n" for _ in range(atoms)]
+        part += [f"{a:3d}{r.randrange(1, atoms + 1):3d}{r.choice((1, 1, 1, 2)):3d}  0  0  0  0\n" for a in range(1, atoms + 1)]
+        part.append(f"M  END\n> <NUMBER>\n{r.randrange(10**6)}\n\n> <WEIGHT>\n{r.uniform(100, 600):.3f}\n\n$$$$\n")
+        out.append("".join(part))
+        size += len(out[-1])
+    return "".join(out).encode()[:n]
+
+
+def noise_with(repeats: list[tuple[int, int, int]], n: int) -> bytes:
+    """n bytes of noise. Each (at, length, back) is a stretch that repeats what was so far back."""
+    out = bytearray(random.Random(11).randbytes(n))
+    for at, length, back in repeats:
+        for i in range(at, min(n, at + length)):
+            out[i] = out[i - back]
+    return bytes(out)
+
+
+@pytest.mark.parametrize("repeats, n", [
+    ([], 200_000), ([(150_000, 900, 149_000)], 200_000), ([(150_000, 900, 1)], 200_000), ([(70_000 + 500 * k, 20, 7_000) for k in range(200)], 200_000),
+    ([(199_000, 1_000, 199_000)], 200_000), ([(40_000, 40_000, 40_000), (80_000, 60_000, 3)], 200_000), ([(900_000 + 1000 * k, 300, 899_999 - 31 * k) for k in range(90)], 1_000_000),
+])
+def test_repeats_in_noise(binary, tmp_path, repeats, n):
+    """Path 1: what is noise but for its repeats, such as files that are packed already, is stored without them. It takes a few bytes to tell of each."""
+    data = noise_with(repeats, n)
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
+    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
+    assert back.read_bytes() == data
+    assert packed.stat().st_size <= n - sum(length for _, length, _ in repeats) + 7 * len(repeats) + 40
+
+
+def test_a_file_far_longer_than_its_data_is_not_read(binary, tmp_path):
+    """What doesn't get smaller is stored, so a packed file is hardly longer than its data. One that says otherwise was read whole before it was looked at: this one has 2 GB."""
+    with open(tmp_path / "packed", "wb") as f:
+        f.write(b"FST5" + bytes([100]) + bytes(5))
+        f.truncate(2 << 30)
+    r = subprocess.run(["bash", "-c", 'ulimit -v 1000000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "out").exists(), r
+
+
+def test_long_text_is_packed_the_same_way_every_time(binary, tmp_path):
+    """Long text is tried in windows on several threads. Helper threads didn't know what the main one knew of the data, so it was chance which way won: this text
+    took 539,692 bytes or 624,452, and one real file 877,976 or 1,105,830."""
+    data = molecules(9_000_000)
+    (tmp_path / "in").write_bytes(data)
+    env, seen = dict(os.environ, OMP_NUM_THREADS="8"), set()
+    for _ in range(8):
+        subprocess.run([str(binary), "c", str(tmp_path / "in"), str(tmp_path / "packed")], check=True, capture_output=True, timeout=120, env=env)
+        seen.add((tmp_path / "packed").read_bytes())
+    assert len(seen) == 1
+    subprocess.run([str(binary), "d", str(tmp_path / "packed"), str(tmp_path / "back")], check=True, capture_output=True, timeout=120, env=env)
+    assert (tmp_path / "back").read_bytes() == data
 
 
 def text(n: int) -> bytes:
@@ -1292,6 +1393,21 @@ def test_other_build(binary, plain_binary, tmp_path, name):
         assert back.read_bytes() == data
 
 
+@pytest.mark.parametrize("size", [1e4, 1e6, 1e7])
+def test_a_computed_column_on_other_builds(binary, plain_binary, tmp_path, size):
+    """The third column is the product of the first two, rounded. Its predictor computes with floats, and a build that rounds a product and a sum only once found other numbers than one that
+    rounds twice: what one had packed couldn't be restored by the other. Found by the port to Rattle, with numbers of about 10^6."""
+    draw = np.random.default_rng(3)
+    a, b = (np.round(size * (1 + 0.3 * np.sin(np.cumsum(draw.normal(0, 0.02, 40_000))) + 0.001 * draw.normal(0, 1, 40_000)), 1) for _ in range(2))
+    data = np.stack([a, b, np.round(a * b, 1)], axis=1).astype("<f8").tobytes()
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    for one, other in ((binary, plain_binary), (plain_binary, binary)):
+        subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
+        subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
+        assert back.read_bytes() == data
+
+
 @pytest.mark.parametrize("name", list(CASES))
 def test_parts(binary, parted_binary, tmp_path, name):
     """How many parts there are is up to the encoder, and how many threads to each machine."""
@@ -1981,6 +2097,99 @@ def test_paths_that_hold_each_other(binary, tmp_path, kind, levels):
         assert r.returncode == 0 and (tmp_path / "out").read_bytes() == bytes(n)
     else:
         assert r.returncode == 1 and not (tmp_path / "out").exists(), r
+
+
+@pytest.mark.parametrize("kind", ["one picture of 1 GiB", "three pictures of 100 MiB", "60 layers of 32 MiB"])
+def test_layers_that_hold_too_much_together(binary, tmp_path, kind):
+    """Each layer of a block was limited by itself, so a made-up file of 1 MB could fill 64 GB with pictures. The packer opens no more than 192 MiB of streams, and all layers together
+    hold about 1.6 GB at the most. Found by the port to Rattle. The limit here is for older versions: they get the memory refused, and say so."""
+    def number(v):
+        out = b""
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    def zeros(n):                                          # as rows of bits
+        return b"\x0e\x08" + number(n // 3000) + bytes(n // 3000)
+
+    n, most = 32 << 20, 1_900_000
+    if kind == "60 layers of 32 MiB":
+        body = b"\x19\0\0\0" * 60 + zeros(n)
+    else:
+        each, count = (1 << 30, 1) if "one" in kind else (100 << 20, 3)
+        most = 1_000_000 if count == 1 else 270_000
+        inner = zeros(each)
+        body = b"\x17\0\0\0" + number(count) + b"\0\0\0\0" + (number(each) + number(len(inner)) + inner) * count
+    (tmp_path / "packed").write_bytes(b"FST5" + number(n) + bytes(4) + body)
+    r = subprocess.run(["bash", "-c", 'ulimit -v "$0"; exec "$1" d "$2" "$3"', str(most), binary, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "out").exists(), r
+
+
+@pytest.mark.parametrize("wide", [1 << 20, (1 << 15) + 1])
+def test_rows_wider_than_any_picture(binary, tmp_path, wide):
+    """What a picture's row takes to work with didn't depend on how much data there is, so a file of 490 bytes with 12 blocks filled 2 GB. Found by the port to Rattle.
+    The limit here is for older versions: they get the memory refused, and say so."""
+    def number(v):
+        out = b""
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    (tmp_path / "packed").write_bytes(b"FST5\5" + sum_of(bytes(5)) + b"\3" + number(wide) + b"\4\1\1\0" + b"\0" + bytes(5) + bytes(8))
+    r = subprocess.run(["bash", "-c", 'ulimit -v 200000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "out").exists(), r
+
+
+def test_the_first_part_is_short(binary, tmp_path):
+    """Long data is restored by many threads, and each begins with what the first part taught. A made-up file could make that part nearly all of a block, and 48 MB then took 3 GB.
+    Found by the port to Rattle. The packer here is built to write a first part of 4 MiB, where 2 are allowed."""
+    other = build(tmp_path / "other", "-march=native", "-DLN_FIRST=2", "-DLN_FIRSTMOST=(4<<20)")
+    (tmp_path / "in").write_bytes(CASES["columns with a key"] * (9_000_000 // len(CASES["columns with a key"])))
+    env = {**os.environ, "OMP_NUM_THREADS": "4"}
+    subprocess.run([other, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=120, env=env)
+    subprocess.run([other, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=120, env=env)
+    assert (tmp_path / "back").read_bytes() == (tmp_path / "in").read_bytes()
+    r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=120, text=True, env=env)
+    assert r.returncode == 1 and "not a stream of ours" in r.stderr, r
+
+
+def test_only_the_last_fields_are_remembered(tmp_path):
+    """The predictor that finds relations between columns kept all fields of a table, at 9 bytes each, which can be 9 times as much as the data. Now it keeps the last million. This build
+    keeps 4,096, so that short data gets beyond them. Found by the port to Rattle."""
+    few = build(tmp_path / "few", "-march=native", "-DRL_KEEP=12")
+    for name in ("columns with a key", "columns with a key, short", "columns with a key, json"):
+        for threads in ("1", "4"):
+            data = CASES[name] * (3_000_000 // len(CASES[name]) if threads == "4" else 1)
+            (tmp_path / "in").write_bytes(data)
+            env = {**os.environ, "OMP_NUM_THREADS": threads}
+            subprocess.run([few, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=120, env=env)
+            subprocess.run([few, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=120, env=env)
+            assert (tmp_path / "back").read_bytes() == data, (name, threads)
+
+
+def test_edges_hold_no_rows(binary, tmp_path):
+    """The bytes around the rows of a picture or a table could be a picture or a table again, 60 levels deep, and each level held its own bytes. The packer never wrote that.
+    Now they are stored, sorted or foretold by the bytes before them. Found by the port to Rattle."""
+    picture = b"\3\x08\4\1\1\0"                # rows of 32 bytes, so that 5 bytes hold none and all are at the edge
+    ends = []
+    for edge in (b"\0" + bytes(5), picture + b"\0" + bytes(5) + bytes(8)):
+        (tmp_path / "packed").write_bytes(b"FST5\5" + sum_of(bytes(5)) + picture + edge + bytes(8))
+        r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True)
+        ends.append((r.returncode, "not a stream of ours" in r.stderr))
+    assert ends == [(0, False), (1, True)] and (tmp_path / "out").read_bytes() == bytes(5)
+
+
+def test_no_more_exceptions_than_values(binary, tmp_path):
+    """A table of numbers with decimals names the values that aren't. All could be the same one, so there could be more of them than values, and each took 12 bytes. Found by the port to Rattle."""
+    says = []
+    for exceptions in (1, 2):
+        table = b"\2\4\1\0\1\0\1" + bytes([exceptions]) + (b"\0" + bytes(4)) * exceptions + b"\0\0d" + bytes(100)
+        (tmp_path / "packed").write_bytes(b"FST5\4" + b"\1\2\3\4" + table)
+        r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True)
+        says.append((r.returncode, "checksum" in r.stderr, "not a stream of ours" in r.stderr))
+    assert says == [(1, True, False), (1, False, True)]
 
 
 @pytest.mark.parametrize("length", [(1 << 30) + 1, 1 << 31, 1 << 34, 1 << 40, (1 << 63) - 1])

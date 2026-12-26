@@ -1,0 +1,202 @@
+-- Hidden planes give every picture: whatever they are, whatever stands in the tables and wherever something is filled in, the pixels that are off can be mended.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, counted, done, number
+from Rattle.choices.specs.Writing use Open, Reach, any-way, open-bind, open-counted, open-more, open-number, reach-bind, reach-done, reach-less, reach-number
+from Rattle.lattice.specs use
+    Fill, both, cell, cells, colors, context, count, fill, fill_from, fresh, gap_of, inside, last_of, line, mend, mend_all, mended, miss, misses, off, picture, pixels, places, signed, table, table_of, tables,
+    tables_from, write
+from Rattle.lattice.specs.Lengths use colors-length
+from Rattle.lattice.types use Half, Halves, Map, Net, Others, Plane, Whole
+from Rattle.numbers.types use Numbers
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, eqb-eq-false_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- pixels are mended
+
+-- That the first m of the numbers in `out` are those of `want`, and that there are as many.
+abbrev pub Agrees : ℕ → List ℕ → List ℕ → Type 0
+Agrees m out want = (length out ≡ length want) × ((i : ℕ) → i < m → count out i ≡ count want i)
+
+lists-same : (a b : List ℕ) → length a ≡ length b → ((i : ℕ) → i < length a → count a i ≡ count b i) → a ≡ b
+lists-same [] [] e h = refl
+lists-same [] (y ∷ b) e h = absurd (omega e)
+lists-same (x ∷ a) [] e h = absurd (omega e)
+lists-same (x ∷ a) (y ∷ b) e h = ap (λ x. x ∷ a) (h 0 omega) ∙ ap (λ l. y ∷ l) (lists-same a b (omega e) (λ i lt. h (suc i) (omega lt)))
+
+agrees-set : (m : ℕ) (out want : List ℕ) → Agrees m out want → m < length want → Agrees (suc m) (set out m (count want m)) want
+agrees-set m out want h lt = (length-set out m (count want m) ∙ h.0, each)
+  where
+    each : (i : ℕ) → i < suc m → count (set out m (count want m)) i ≡ count want i
+    each i less =
+        let cases : (i < m) ⊎ (i ≡ m) = omega less in
+        elim cases
+          [ inl low ↦ get_or-set-ne out m i (count want m) 0 (λ e. omega (e, low)) ∙ h.1 i low
+          | inr e ↦ ap (count (set out m (count want m))) e ∙ get_or-set_same out m (count want m) 0 (omega (lt, h.0)) ∙ ap (count want) (sym e)
+          ]
+
+mend-reach : (i k : ℕ) (c : Numbers) (out : List ℕ) (v : ℕ) → v < 256 → (d : Numbers) × Reach 68 (mend i k c out) (d, set out i v)
+unfolding mend
+mend-reach i k c out v few =
+    let x = count out i in
+    let u = (v + 256 - x % 256) % 256 in
+    let n = reach-number k (2 * u) c omega in
+    let F : ℕ × Numbers → Tree (Numbers × List ℕ) = λ z. done (z.1, set out i ((count out i + signed z.0 % 256) % 256)) in
+    let minus : signed (2 * u) ≡ u = ap (λ b. cond b (18446744073709551615 - 2 * u / 2) (2 * u / 2)) ((eqb-eq-false_iff (2 * u % 2) 1).1 omega) ∙ omega in
+    let right : (x + signed (2 * u) % 256) % 256 ≡ v = ap (λ s. (x + s % 256) % 256) minus ∙ omega few in
+    (n.0, reach-bind 68 0 (number k c) F (2 * u, n.0) (n.0, set out i v) n.1
+      (subst (λ w. Reach {A = Numbers × List ℕ} 0 (done (n.0, set out i ((x + signed (2 * u) % 256) % 256))) (n.0, set out i w)) right (reach-done 0 _)))
+
+abbrev pub Low : List ℕ → Type 0
+Low want = (i : ℕ) → count want i < 256
+
+mend_all-reach : (at : ℕ) (c : Numbers) (out want : List ℕ) → Low want → at * 3 + 3 ≤ length want → Agrees (at * 3) out want →
+    (d : Numbers) × (new : List ℕ) × Reach 204 (mend_all at c out) (d, new) × Agrees (suc at * 3) new want
+mend_all-reach at c out want low room h =
+    let v = count want in
+    let one = set out (at * 3) (v (at * 3)) in
+    let two = set one (at * 3 + 1) (v (at * 3 + 1)) in
+    let three = set two (at * 3 + 2) (v (at * 3 + 2)) in
+    let a = mend-reach (at * 3) 0 c out (v (at * 3)) (low (at * 3)) in
+    let b = mend-reach (at * 3 + 1) 1 a.0 one (v (at * 3 + 1)) (low (at * 3 + 1)) in
+    let d = mend-reach (at * 3 + 2) 2 b.0 two (v (at * 3 + 2)) (low (at * 3 + 2)) in
+    let ha = agrees-set (at * 3) out want h (omega room) in
+    let hb = agrees-set (at * 3 + 1) one want (subst (λ m. Agrees m one want) (let e : suc (at * 3) ≡ at * 3 + 1 = omega in e) ha) (omega room) in
+    let hd = agrees-set (at * 3 + 2) two want (subst (λ m. Agrees m two want) (let e : suc (at * 3 + 1) ≡ at * 3 + 2 = omega in e) hb) (omega room) in
+    let F : Numbers × List ℕ → Tree (Numbers × List ℕ) = λ a. bind (mend (at * 3 + 1) 1 a.0 a.1) (λ b. mend (at * 3 + 2) 2 b.0 b.1) in
+    ( d.0
+    , three
+    , reach-bind 68 136 (mend (at * 3) 0 c out) F (a.0, one) (d.0, three) a.1 (reach-bind 68 68 (mend (at * 3 + 1) 1 a.0 one) (λ b. mend (at * 3 + 2) 2 b.0 b.1) (b.0, two) (d.0, three) b.1 d.1)
+    , subst (λ m. Agrees m three want) (let e : suc (at * 3 + 2) ≡ suc at * 3 = omega in e) hd )
+
+mended-reach : (k at n : ℕ) (c : Numbers) (out want : List ℕ) → Low want → length want ≡ n * 3 → at ≤ n → at + k ≡ n + 1 → Agrees (at * 3) out want → Reach (k * 272) (mended k at n c out) want
+unfolding mended
+mended-reach zero at n c out want low long le e h = absurd (omega (le, e))
+mended-reach (suc k) at n c out want low long le e h =
+    let r = reach-number 20 0 c omega in
+    let F : ℕ × Numbers → Tree (List ℕ) = λ gap. cond (leb (n - at) gap.0) (done out) (bind (mend_all (at + gap.0) gap.1 out) (λ r. mended k (suc (at + gap.0)) n r.0 r.1)) in
+    reach-less (68 + (204 + k * 272)) (suc k * 272) (mended (suc k) at n c out) want omega
+      (reach-bind 68 (204 + k * 272) (number 20 c) F (0, r.0) want r.1 (go r.0 (leb (n - at) 0) refl (λ c out at le e h. mended-reach k at n c out want low long le e h)))
+  where
+    go : (d : Numbers) (b : Bool) → leb (n - at) 0 ≡ b →
+        ((c : Numbers) (out : List ℕ) (at : ℕ) → at ≤ n → at + k ≡ n + 1 → Agrees (at * 3) out want → Reach (k * 272) (mended k at n c out) want) →
+        Reach (204 + k * 272) (cond b (done out) (bind (mend_all (at + 0) d out) (λ r. mended k (suc (at + 0)) n r.0 r.1))) want
+    go d true is then =
+        let all : n ≤ at = omega ((leb-eq-true_iff (n - at) 0).0 is) in
+        let same : out ≡ want = lists-same out want h.0 (λ i lt. h.1 i (omega (lt, h.0, long, all, mul-le-mul_right 3 all))) in
+        subst (λ (l : List ℕ). Reach (204 + k * 272) (done out) l) same (reach-done (204 + k * 272) out)
+    go d false is then =
+        let less : at < n = omega ((leb-eq-false_iff (n - at) 0).0 is) in
+        let here : at ≡ at + 0 = omega in
+        let m = mend_all-reach (at + 0) d out want low (omega (less, long)) (subst (λ a. Agrees (a * 3) out want) here h) in
+        reach-bind 204 (k * 272) (mend_all (at + 0) d out) (λ r. mended k (suc (at + 0)) n r.0 r.1) (m.0, m.1) want m.2 (then m.0 m.1 (suc (at + 0)) (omega less) (omega e) m.3)
+
+-- ---- what stands before may be anything
+
+open-table : (n v before last : ℕ) (f : ℕ → ℕ) (c : Numbers) (all : List ℕ) → Open (n * 68) (table n v before last f c all)
+unfolding table
+open-table zero v before last f c all = tt
+open-table (suc n) v before last f c all =
+    open-more (n * 68 + 68) (suc n * 68) (table (suc n) v before last f c all) omega
+      (open-bind 68 (n * 68) (number (min ((before + last + 1) / 2) 63) c) _ (open-number (min ((before + last + 1) / 2) 63) c) (λ r. open-table n (suc v) last _ f r.1 _))
+
+-- That no plane has more values than C allows.
+abbrev pub Few : Map → Type 0
+Few map = (i : ℕ) → count map.sizes i ≤ 4096
+
+open-tables : (n j : ℕ) (map : Map) (c : Numbers) (all : List ℕ) → Few map → Open (n * 278528) (tables_from n j map c all)
+unfolding tables_from
+open-tables zero j map c all few = tt
+open-tables (suc n) j map c all few =
+    let size = count map.sizes (j % 3) in
+    open-more (n * 278528 + 278528) (suc n * 278528) (tables_from (suc n) j map c all) omega
+      (open-bind 278528 (n * 278528) (table_of map j c all) _ (open-more (size * 68) 278528 (table_of map j c all) (omega (few (j % 3))) (open-table size 0 0 0 _ c all))
+        (λ r. open-tables n (suc j) map r.0 r.1 few))
+
+open-off : (at i n : ℕ) (f : Fill) (parts : List ℕ) → Open 69 (off at i n f parts)
+open-off at i n f parts = open-bind 1 68 (counted (at + i * 8 + 7) 5 parts) _ (open-counted (at + i * 8 + 7) 5 parts) (λ m. open-bind 68 0 (number i f.miss) (λ z. done (gap_of m.0 z.0, suc n, record f { parts = m.1; miss = z.1 })) (open-number i f.miss) (λ z. tt))
+
+open-miss : (at i : ℕ) (also : Bool) (n : ℕ) (f : Fill) → Open 70 (miss at i also n f)
+unfolding miss
+open-miss at i also n f =
+    open-bind 1 69 (counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) _ (open-counted (at + i * 8 + cond also 4 0 + min n 2) 5 f.parts) (λ h. which h.0 h.1)
+  where
+    which : (b : Bool) (parts : List ℕ) → Open 69 (cond b (off at i n f parts) (done (0, n, record f { parts = parts })))
+    which true parts = open-off at i n f parts
+    which false parts = tt
+
+open-misses : (any : Bool) (j n : ℕ) (f : Fill) → Open 140 (misses any j n f)
+open-misses true j n f = open-bind 70 70 (miss (j * 16) 0 false n f) _ (open-miss (j * 16) 0 false n f) (λ a. open-bind 70 0 (miss (j * 16) 1 (not (eqb a.0 0)) a.1 a.2) (λ b. done (a.0, b.0, b.1, b.2)) (open-miss (j * 16) 1 (not (eqb a.0 0)) a.1 a.2) (λ b. tt))
+open-misses false j n f = tt
+
+open-pixels : (k q : ℕ) (a b : Half) (net : Net) (cy cx : ℕ) (any : Bool) (j n : ℕ) (f : Fill) → Open (k * 140) (pixels k q a b net cy cx any j n f)
+unfolding pixels
+open-pixels zero q a b net cy cx any j n f = tt
+open-pixels (suc k) q a b net cy cx any j n f = which (inside net cy cx q) (λ j n f. open-pixels k (suc q) a b net cy cx any j n f)
+  where
+    which : (c : Bool) → ((j n : ℕ) (f : Fill) → Open (k * 140) (pixels k (suc q) a b net cy cx any j n f)) →
+        Open (suc k * 140)
+          (cond c (bind (misses any j n f) (λ m. pixels k (suc q) a b net cy cx any (suc j) m.2 (write a b net cy cx q m.0 m.1 m.3))) (pixels k (suc q) a b net cy cx any j n f))
+    which true then =
+        open-more (k * 140 + 140) (suc k * 140) (bind (misses any j n f) (λ m. pixels k (suc q) a b net cy cx any (suc j) m.2 (write a b net cy cx q m.0 m.1 m.3))) omega
+          (open-bind 140 (k * 140) (misses any j n f) _ (open-misses any j n f) (λ m. then (suc j) m.2 _))
+    which false then = open-more (k * 140) (suc k * 140) (pixels k (suc q) a b net cy cx any j n f) omega (then j n f)
+
+open-cell : (a b : Half) (net : Net) (cy cx ctx : ℕ) (f : Fill) → Open 421 (cell a b net cy cx ctx f)
+unfolding cell
+open-cell a b net cy cx ctx f =
+    let g = write a b net cy cx 0 0 0 f in
+    open-bind 1 420 _ _ (first (inside net cy cx 1 || (inside net cy cx 2 || inside net cy cx 3)) g.cells)
+      (λ any. open-bind 420 0 (pixels 3 1 a b net cy cx any.0 0 0 (record g { cells = any.1 })) (λ r. done (min r.0 3, r.1)) (open-pixels 3 1 a b net cy cx any.0 0 0 (record g { cells = any.1 })) (λ r. tt))
+  where
+    first : (b : Bool) (t : List ℕ) → Open 1 (cond b (counted ctx 5 t) (done (false, t)))
+    first true t = open-counted ctx 5 t
+    first false t = tt
+
+open-cells : (n cx : ℕ) (a b : Half) (net : Net) (cy : ℕ) (above now : List ℕ) (f : Fill) → Open (n * 421) (cells n cx a b net cy above now f)
+unfolding cells
+open-cells zero cx a b net cy above now f = tt
+open-cells (suc n) cx a b net cy above now f =
+    open-more (n * 421 + 421) (suc n * 421) (cells (suc n) cx a b net cy above now f) omega
+      (open-bind 421 (n * 421) (cell a b net cy cx (context now above cx) f) _ (open-cell a b net cy cx (context now above cx) f) (λ r. open-cells n (suc cx) a b net cy above _ r.1))
+
+open-fill : (n cy : ℕ) (a b : Half) (net : Net) (above : List ℕ) (f : Fill) → Open (n * ((net.w / 2 + 1) * 421)) (fill_from n cy a b net above f)
+unfolding fill_from
+open-fill zero cy a b net above f = tt
+open-fill (suc n) cy a b net above f =
+    let row = (net.w / 2 + 1) * 421 in
+    open-more (n * row + row) (suc n * row) (fill_from (suc n) cy a b net above f) omega
+      (open-bind row (n * row) (cells (net.w / 2 + 1) 0 a b net cy above [] f) _ (open-cells (net.w / 2 + 1) 0 a b net cy above [] f) (λ r. open-fill n (suc cy) a b net r.0 r.1))
+
+abbrev pub of_fill : Net → ℕ
+of_fill net = (net.rows / 2 + 1) * ((net.w / 2 + 1) * 421)
+
+open-both : (map : Map) (others : Others) (net : Net) → Open (of_fill net) (both map others net)
+open-both map (Whole a b) net = tt
+open-both map (Halves a b) net =
+    open-more (0 + of_fill net) (of_fill net) (both map (Halves a b) net) omega (open-bind (of_fill net) 0 (fill a b net) (λ f. done (f.one, f.two)) (open-fill (net.rows / 2 + 1) 0 a b net [] _) (λ f. tt))
+
+-- How many bits a picture takes at most.
+abbrev pub bits_of : Net → ℕ
+bits_of net = 9 * 278528 + (of_fill net + suc (net.w * net.rows) * 272)
+
+-- Whatever the map, the planes and the answers up to there are, bits that mend the picture are left.
+pub picture-reach : (map : Map) (first : Plane) (others : Others) (net : Net) → Few map → (tables_way fill_way : ℕ → Bool) (want : List ℕ) → Low want → length want ≡ net.w * net.rows * 3 →
+    Reach (bits_of net) (picture map first others net) want
+unfolding picture
+picture-reach map first others net few tables_way fill_way want low long =
+    let n = net.w * net.rows in
+    let t = any-way (9 * 278528) (tables map) (open-tables 9 0 map (fresh tt) [] few) tables_way in
+    let o = any-way (of_fill net) (both map others net) (open-both map others net) fill_way in
+    let one = places first.from (count map.lows 0) (count map.sizes 0) first.vals in
+    let L : List ℕ × List ℕ → List ℕ = λ o. colors t.0 map.sizes one o.0 o.1 n in
+    let start : Agrees (0 * 3) (L o.0) want = (colors-length t.0 map.sizes one o.0.0 o.0.1 n ∙ sym long, λ i lt. absurd (omega lt)) in
+    reach-bind (9 * 278528) (of_fill net + suc n * 272) (tables map) (λ t. bind (both map others net) (λ o. mended (suc n) 0 n (fresh tt) (colors t map.sizes one o.0 o.1 n))) t.0 want t.1
+      (reach-bind (of_fill net) (suc n * 272) (both map others net) (λ o. mended (suc n) 0 n (fresh tt) (L o)) o.0 want o.1
+        (mended-reach (suc n) 0 n (fresh tt) (L o.0) want low long omega omega start))

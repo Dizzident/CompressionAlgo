@@ -1,7 +1,7 @@
 -- What follows for a packed file whose table is accepted.
 
 from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
-from Rattle.blocks.specs.Format use Found, Heads, Num, behind, block, bytes4, checked, closed, closes, fine, follow, four, four-is, from_k, head, heads, joined, num, number, ours, pieces, pieces_of, sizes, sums, table, takes, walk, when, window
+from Rattle.blocks.specs.Format use Found, Heads, Num, behind, block, bytes4, checked, claims, closed, closes, fine, follow, four, four-is, from_k, head, heads, joined, num, number, ours, pieces, pieces_of, sizes, sums, table, takes, walk, when, window
 from Rattle.blocks.specs.Steps use Placed, block-placed, and-both, closes-long, head-placed, opened, some-same, table-is, walk-next, walk-stop, when-false, when-none, when-true
 from Rattle.blocks.types use Block, Head, Table
 from RattleGenerated.Prelude use None, Option, Some, ⊤
@@ -65,7 +65,7 @@ Each P [] = ⊤
 Each P (b ∷ bs) = P b × Each P bs
 
 abbrev pub Sane : ℕ → Block → Type 0
-Sane len b = (0 < b.length) × (b.length ≤ 1073741824) × (5 ≤ b.size) × (b.at + b.size ≤ len) × (b.mib ≤ 1048576)
+Sane len b = (0 < b.length) × (b.length ≤ 67108864) × (5 ≤ b.size) × (b.at + b.size ≤ len) × (b.mib ≤ 1048576) × (33554432 + 8 * b.length < b.mib * 1048576)
 
 pub record Walked (n count k pos len : ℕ) (f : Found) (left : ℕ) : Type 0 where
   pub chain : Chain (from_k n count k) f.blocks (from_k n count count)
@@ -74,7 +74,7 @@ pub record Walked (n count k pos len : ℕ) (f : Found) (left : ℕ) : Type 0 wh
   pub sane : Each (Sane len) f.blocks
   pub many : length f.blocks ≡ left
 
-pub walked : (n count left k pos : ℕ) (l : List ℕ) (f : Found) → 0 < count → count ≤ n → (n - 1) / count < 1073741824 → k + left ≡ count →
+pub walked : (n count left k pos : ℕ) (l : List ℕ) (f : Found) → 0 < count → count ≤ n → (n - 1) / count < 67108864 → k + left ≡ count →
     pos ≤ length l → walk n count left k pos l ≡ Some f → Walked n count k pos (length l) f left
 walked n count zero k pos l f lt le small e within is =
     let same : record { blocks = []; pos = pos } ≡ f = some-same _ f (sym (walk-stop n count k pos l) ∙ is) in
@@ -95,7 +95,7 @@ walked n count (suc left) k pos l f lt le small e within is =
         chain = (placed.from, subst (λ a. Chain a g.blocks (from_k n count count)) (sym up) rest.chain);
         ordered = (placed.after, rest.ordered);
         within = rest.within;
-        sane = ((omega (placed.whole, grow.0), omega (placed.whole, grow.1, small), placed.size, placed.inside, placed.mib), rest.sane);
+        sane = ((omega (placed.whole, grow.0), omega (placed.whole, grow.1, small), placed.size, placed.inside, placed.mib, placed.claim), rest.sane);
         many = omega rest.many;
       })
 
@@ -124,7 +124,7 @@ steps-of l t e =
 
 -- What the head's numbers have to be.
 pub head-fine : (w : List ℕ) (h : Head) → head w ≡ Some h →
-    (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × ((h.n - 1) / h.count < 1073741824) × (4 ≤ length w)
+    (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × ((h.n - 1) / h.count < 67108864) × (4 ≤ length w)
 head-fine w h e =
     let one = opened _ _ h e in
     let two = opened _ _ h one.1 in
@@ -132,7 +132,7 @@ head-fine w h e =
     let a = and-both _ _ two.0 in
     let b = and-both _ _ a.1 in
     let c = and-both _ _ b.1 in
-    subst (λ h. (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × ((h.n - 1) / h.count < 1073741824) × (4 ≤ length w)) is
+    subst (λ h. (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × ((h.n - 1) / h.count < 67108864) × (4 ≤ length w)) is
       ((leb-eq-true_iff _ _).0 a.0, (leb-eq-true_iff _ _).0 b.0, (ltb-eq-true_iff _ _).0 c.0, (ltb-eq-true_iff _ _).0 c.1,
        (leb-eq-true_iff _ _).0 (and-both _ _ one.0).0)
 
@@ -148,7 +148,7 @@ pub record Whole (l : List ℕ) (t : Table) : Type 0 where
   pub end : ℕ
   pub ordered : Ordered start t.blocks end
   pub last : end + 4 ≡ length l
-  -- Each has a byte at least and 1 GiB at most, lies inside the packed file, and takes 1 TiB of memory at most.
+  -- Each has a byte at least and 64 MiB at most, lies inside the packed file, and takes 1 TiB of memory at most.
   pub sane : Each (Sane (length l)) t.blocks
 
 pub accepted : (l : List ℕ) (t : Table) → table l ≡ Some t → Whole l t
@@ -251,15 +251,16 @@ judge n count k pos len h lw sum =
         (when (leb h.size (len - (pos + h.inner)))
           (when (eqb h.whole (from_k n count (k + 1) - from_k n count k))
             (when (leb 4 (lw - h.next))
-              (Some
-                (record {
-                  from = from_k n count k;
-                  length = h.whole;
-                  at = pos + h.inner;
-                  size = h.size;
-                  sum = sum;
-                  mib = h.mib;
-                }))))))
+              (when (claims h.mib h.whole)
+                (Some
+                  (record {
+                    from = from_k n count k;
+                    length = h.whole;
+                    at = pos + h.inner;
+                    size = h.size;
+                    sum = sum;
+                    mib = h.mib;
+                  })))))))
 
 judge-more : (n count k pos len len' : ℕ) (h : Heads) (lw lw' sum : ℕ) (b : Block) → len ≤ len' → lw ≤ lw' →
     judge n count k pos len h lw sum ≡ Some b → (h.next + 4 ≤ lw) × (judge n count k pos len' h lw' sum ≡ Some b)

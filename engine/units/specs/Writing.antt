@@ -1,0 +1,631 @@
+-- What a packer writes for records with columns of floats, and that it comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Format use after, follow, value, when
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.blocks.specs.Steps use and-both, when-true
+from Rattle.units.specs use
+    Column, Columns, IsWide, behind, can, column, column_of, columns, made, signed_of, width, Fits, Good, Seen, big, ended, field, fields, fits-end, float_of, given, laid, little, meant, minus, number_of, passed, past, per, rows, sent, sequel, size, steps, stretched, weave,
+    whole, woven
+from Rattle.units.specs.Theorems use little-length, meant-minus, meant-number, meant-raw, took
+from Rattle.units.types use Col
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, get_or, length, length-append, length-drop, length-reverse, length-take, replicate, set, take, take-add, take-append-drop, take_left, take_of_length-le
+from native.Nat use div-mul-le_self, mul-le-mul_left, pow-le-pow_right, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-cons, reverse-reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (y ∷ b) = false
+same (x ∷ a) [] = false
+same (x ∷ a) (y ∷ b) = eqb x y && same a b
+
+pub same-is : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same-is [] [] e = refl
+same-is [] (y ∷ b) e = absurd (cc e)
+same-is (x ∷ a) [] e = absurd (cc e)
+same-is (x ∷ a) (y ∷ b) e =
+    let both = and-both _ _ e in
+    ap (λ x. x ∷ a) ((eqb-eq-true_iff x y).0 both.0) ∙ ap (λ l. y ∷ l) (same-is a b both.1)
+
+-- v as nb bytes, the highest first.
+abbrev pub high : ℕ → ℕ → List ℕ
+high nb v = reverse (little nb v)
+
+-- What stands for a float among the records: a number, and how many steps the float is off.
+abbrev pub sent_as : Col → ℕ → ℕ → List ℕ
+sent_as c v e = high c.nb v ++ cond c.off [ e ] []
+
+-- Whether these give the float back whose bytes are x. The packer sends them only then.
+abbrev pub fine : Col → ℕ → List ℕ → ℕ → ℕ → Bool
+fine c p x v e = leb v c.top && (ltb e 256 && ((c.off || eqb e 0) && same (little c.w (float_of c (number_of c p v) (cond c.off (stretched e) 0))) x))
+
+-- What was written, among the records and behind them, and the last whole number of each column.
+pub record Sent : Type 0 where
+  pub main : List ℕ
+  pub raws : List ℕ
+  pub prev : List ℕ
+
+-- `guess` says what the packer tries for a float: the number, and the byte for the steps.
+abbrev pub Guess : Type 0
+Guess = Col → ℕ → List ℕ → ℕ × ℕ
+
+abbrev pub send_as : Col → ℕ → List ℕ → List ℕ → ℕ × ℕ → Sent
+send_as c i x prev g =
+    let p = get_or prev i 0 in
+    cond (fine c p x g.0 g.1) (record { main = sent_as c g.0 g.1; raws = []; prev = set prev i (number_of c p g.0) })
+      (cond (same (little c.w (minus c.w)) x) (record { main = sent_as c (c.top + 1) 0; raws = []; prev = set prev i 0 })
+        (record { main = sent_as c (c.top + 2) 0; raws = x; prev = set prev i (past c (whole x) p) }))
+
+abbrev pub send_field : Guess → Col → ℕ → List ℕ → List ℕ → Sent
+send_field guess c i x prev = send_as c i x prev (guess c (get_or prev i 0) x)
+
+-- r is what is left of the record, from the place `from` on.
+abbrev pub send_fields : Guess → List Col → ℕ → ℕ → List ℕ → List ℕ → Sent
+send_fields guess [] i from r prev = record { main = r; raws = []; prev = prev }
+send_fields guess (c ∷ cs) i from r prev =
+    let gap = c.at - from in
+    let a = send_field guess c i (take c.w (drop gap r)) prev in
+    let b = send_fields guess cs (i + 1) (c.at + c.w) (drop c.w (drop gap r)) a.prev in
+    record { main = take gap r ++ (a.main ++ b.main); raws = a.raws ++ b.raws; prev = b.prev }
+
+abbrev pub send_rows : Guess → ℕ → List Col → ℕ → List ℕ → List ℕ → Sent
+send_rows guess len cs zero r prev = record { main = []; raws = []; prev = prev }
+send_rows guess len cs (suc count) r prev =
+    let a = send_fields guess cs 0 0 (take len r) prev in
+    let b = send_rows guess len cs count (drop len r) a.prev in
+    record { main = a.main ++ b.main; raws = a.raws ++ b.raws; prev = b.prev }
+
+-- For a column that is all of the data, the numbers with the low byte first, and then how many steps they are off.
+abbrev pub numbers_of : Col → ℕ → List ℕ → List ℕ
+numbers_of c zero m = []
+numbers_of c (suc k) m = reverse (take c.nb m) ++ numbers_of c k (drop (size c) m)
+
+abbrev pub sides_of : Col → ℕ → List ℕ → List ℕ
+sides_of c zero m = []
+sides_of c (suc k) m = cond c.off (take 1 (drop c.nb m)) [] ++ sides_of c k (drop (size c) m)
+
+abbrev pub unlaid : ℕ → List Col → ℕ → List ℕ → List ℕ
+unlaid len [] count m = m
+unlaid len (c ∷ []) count m = cond (eqb c.w len) (numbers_of c count m ++ sides_of c count m) m
+unlaid len (c ∷ b ∷ cs) count m = m
+
+-- The data d, whose records begin at `head`.
+abbrev pub sends : Guess → ℕ → List Col → ℕ → List ℕ → List ℕ
+sends guess len cs head d =
+    let count = (length d - head) / len in
+    let s = send_rows guess len cs count (drop head d) (replicate (length cs) 0) in
+    unlaid len cs count s.main ++ (s.raws ++ (take head d ++ drop (count * len) (drop head d)))
+
+-- top + 1 and top + 2 are sent too.
+abbrev pub Roomy : List Col → Type 0
+Roomy [] = ⊤
+Roomy (c ∷ cs) = (c.top + 2 < 256 ^ c.nb) × Roomy cs
+
+-- ---- a float
+
+big-more : (v : ℕ) (l : List ℕ) (x : ℕ) → big v (l ++ [ x ]) ≡ big v l * 256 + x
+big-more v [] x = refl
+big-more v (y ∷ l) x = big-more (v * 256 + y) l x
+
+high-back : (nb v : ℕ) → v < 256 ^ nb → big 0 (high nb v) ≡ v
+high-back zero v lt = omega lt
+high-back (suc nb) v lt =
+    ap (big 0) (reverse-cons (v % 256) (little nb (v / 256)))
+      ∙ big-more 0 (high nb (v / 256)) (v % 256)
+      ∙ ap (λ q. q * 256 + v % 256) (high-back nb (v / 256) (omega (lt, pow-suc 256 nb)))
+      ∙ omega
+
+high-length : (nb v : ℕ) → length (high nb v) ≡ nb
+high-length nb v = length-reverse (little nb v) ∙ little-length nb v
+
+pub take-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → take n (a ++ b) ≡ a
+take-front a b n e = ap (λ k. take k (a ++ b)) (sym e) ∙ take_left a b
+
+pub drop-front : (a b : List ℕ) (n : ℕ) → length a ≡ n → drop n (a ++ b) ≡ b
+drop-front a b n e = ap (λ k. drop k (a ++ b)) (sym e) ∙ drop_left a b
+
+sent-length : (c : Col) (v e : ℕ) → length (sent_as c v e) ≡ size c
+sent-length c v e = length-append (high c.nb v) (cond c.off [ e ] []) ∙ omega (high-length c.nb v, by c.off)
+  where
+    by : (b : Bool) → length (cond b [ e ] []) ≡ cond b 1 0
+    by true = refl
+    by false = refl
+
+sent-back : (c : Col) (v e : ℕ) (m : List ℕ) → v < 256 ^ c.nb → sent c (sent_as c v e ++ m) ≡ v
+sent-back c v e m lt =
+    ap (λ l. big 0 (take c.nb l)) (append_assoc (high c.nb v) (cond c.off [ e ] []) m)
+      ∙ ap (big 0) (take-front (high c.nb v) (cond c.off [ e ] [] ++ m) c.nb (high-length c.nb v))
+      ∙ high-back c.nb v lt
+
+steps-back : (c : Col) (v e : ℕ) (m : List ℕ) → steps c (sent_as c v e ++ m) ≡ cond c.off (stretched e) 0
+steps-back c v e m =
+    ap (λ l. cond c.off (stretched (get_or l 0 0)) 0)
+        (ap (drop c.nb) (append_assoc (high c.nb v) (cond c.off [ e ] []) m) ∙ drop-front (high c.nb v) (cond c.off [ e ] [] ++ m) c.nb (high-length c.nb v))
+      ∙ by c.off
+  where
+    by : (b : Bool) → cond b (stretched (get_or (cond b [ e ] [] ++ m) 0 0)) 0 ≡ cond b (stretched e) 0
+    by true = refl
+    by false = refl
+
+-- What a float is sent as comes back, whatever the packer guessed.
+field-back : (guess : Guess) (c : Col) (i : ℕ) (x prev m q o : List ℕ) → c.top + 2 < 256 ^ c.nb → c.nb ≤ 8 → length x ≡ c.w →
+    let s = send_field guess c i x prev in
+    field c i (record { main = s.main ++ m; raws = s.raws ++ q; prev = prev; out = o }) ≡ Some (record { main = m; raws = q; prev = s.prev; out = o ++ x })
+field-back guess c i x prev m q o room few long = go (fine c p x g.0 g.1) (same (little c.w (minus c.w)) x) refl refl
+  where
+    p : ℕ
+    p = get_or prev i 0
+    g : ℕ × ℕ
+    g = guess c p x
+    small : 256 ^ c.nb ≤ 18446744073709551616
+    small = pow-le-pow_right {n = 256} omega {i = c.nb} {j = 8} few
+    -- The numbers are read back, whatever follows from them.
+    read : (v e : ℕ) (r : List ℕ) → v < 256 ^ c.nb →
+        field c i (record { main = sent_as c v e ++ m; raws = r; prev = prev; out = o }) ≡
+          meant c i v (cond c.off (stretched e) 0) p (record { main = m; raws = r; prev = prev; out = o })
+    read v e r lt =
+        ap (λ v'. meant c i v' (steps c (sent_as c v e ++ m)) p (record { main = drop (size c) (sent_as c v e ++ m); raws = r; prev = prev; out = o })) (sent-back c v e m lt)
+          ∙ ap (λ e'. meant c i v e' p (record { main = drop (size c) (sent_as c v e ++ m); raws = r; prev = prev; out = o })) (steps-back c v e m)
+          ∙ ap (λ m'. meant c i v (cond c.off (stretched e) 0) p (record { main = m'; raws = r; prev = prev; out = o })) (drop-front (sent_as c v e) m (size c) (sent-length c v e))
+    A : Sent
+    A = record { main = sent_as c g.0 g.1; raws = []; prev = set prev i (number_of c p g.0) }
+    B : Sent
+    B = record { main = sent_as c (c.top + 1) 0; raws = []; prev = set prev i 0 }
+    C : Sent
+    C = record { main = sent_as c (c.top + 2) 0; raws = x; prev = set prev i (past c (whole x) p) }
+    Back : Sent → Type 0
+    Back s = field c i (record { main = s.main ++ m; raws = s.raws ++ q; prev = prev; out = o }) ≡ Some (record { main = m; raws = q; prev = s.prev; out = o ++ x })
+    one : (c.top + 1) % 18446744073709551616 ≡ c.top + 1
+    one = omega (room, small)
+    two : (c.top + 2) % 18446744073709551616 ≡ c.top + 2
+    two = omega (room, small)
+    go : (a b : Bool) → fine c p x g.0 g.1 ≡ a → same (little c.w (minus c.w)) x ≡ b → Back (cond a A (cond b B C))
+    go true b is _ =
+        let f = and-both _ _ is in
+        let v : g.0 ≤ c.top = (leb-eq-true_iff g.0 c.top).0 f.0 in
+        let e = cond c.off (stretched g.1) 0 in
+        let same_bytes = same-is (little c.w (float_of c (number_of c p g.0) e)) x (and-both _ _ (and-both _ _ f.1).1).1 in
+        read g.0 g.1 q (omega (v, room))
+          ∙ meant-number c i g.0 e p (record { main = m; raws = q; prev = prev; out = o }) (λ is. absurd (omega (is, two, v))) (λ is. absurd (omega (is, one, v)))
+          ∙ ap (λ x. Some (record { main = m; raws = q; prev = set prev i (number_of c p g.0); out = o ++ x })) same_bytes
+    go false true _ is =
+        read (c.top + 1) 0 q (omega room)
+          ∙ meant-minus c i (c.top + 1) (cond c.off (stretched 0) 0) p (record { main = m; raws = q; prev = prev; out = o }) (λ is. absurd (omega (is, two))) (sym one)
+          ∙ ap (λ x. Some (record { main = m; raws = q; prev = set prev i 0; out = o ++ x })) (same-is (little c.w (minus c.w)) x is)
+    go false false _ _ =
+        read (c.top + 2) 0 (x ++ q) room
+          ∙ meant-raw c i (c.top + 2) (cond c.off (stretched 0) 0) p (record { main = m; raws = x ++ q; prev = prev; out = o }) (sym two) (omega (length-append x q, long))
+          ∙ ap (λ r. Some (record { main = m; raws = r; prev = set prev i (past c (whole (take c.w (x ++ q))) p); out = o ++ take c.w (x ++ q) })) (drop-front x q c.w long)
+          ∙ ap (λ y. Some (record { main = m; raws = q; prev = set prev i (past c (whole y) p); out = o ++ y })) (take-front x q c.w long)
+
+-- ---- a record, and many
+
+abbrev pub at_ : List ℕ → List ℕ → List ℕ → List ℕ → Seen
+at_ m q prev o = record { main = m; raws = q; prev = prev; out = o }
+
+send-field-length : (guess : Guess) (c : Col) (i : ℕ) (x prev : List ℕ) → length (send_field guess c i x prev).main ≡ size c
+send-field-length guess c i x prev = go (fine c p x g.0 g.1) (same (little c.w (minus c.w)) x)
+  where
+    p : ℕ
+    p = get_or prev i 0
+    g : ℕ × ℕ
+    g = guess c p x
+    go : (a b : Bool) →
+        length
+            (cond {A = Sent} a (record { main = sent_as c g.0 g.1; raws = []; prev = set prev i (number_of c p g.0) })
+              (cond b (record { main = sent_as c (c.top + 1) 0; raws = []; prev = set prev i 0 })
+                (record { main = sent_as c (c.top + 2) 0; raws = x; prev = set prev i (past c (whole x) p) }))).main ≡ size c
+    go true b = sent-length c g.0 g.1
+    go false true = sent-length c (c.top + 1) 0
+    go false false = sent-length c (c.top + 2) 0
+
+fields-back : (guess : Guess) (len : ℕ) (cs : List Col) (i from : ℕ) (r prev m q o : List ℕ) → Fits len from cs → Roomy cs → length r ≡ len - from →
+    let s = send_fields guess cs i from r prev in
+    fields len cs i from (at_ (s.main ++ m) (s.raws ++ q) prev o) ≡ Some (at_ m q s.prev (o ++ r))
+fields-back guess len [] i from r prev m q o fits room long =
+    ap (λ m'. Some (at_ m' q prev (o ++ take (len - from) (r ++ m)))) (drop-front r m (len - from) long)
+      ∙ ap (λ r'. Some (at_ m q prev (o ++ r'))) (take-front r m (len - from) long)
+fields-back guess len (c ∷ cs) i from r prev m q o fits room long =
+    let gap = c.at - from in
+    let r1 = drop gap r in
+    let r2 = drop c.w r1 in
+    let x = take c.w r1 in
+    let a = send_field guess c i x prev in
+    let b = send_fields guess cs (i + 1) (c.at + c.w) r2 a.prev in
+    let end = fits-end len (c.at + c.w) cs fits.2 in
+    let front : length (take gap r) ≡ gap = took gap r (omega (long, end, fits.1)) in
+    let left : length r1 ≡ len - c.at = omega (length-drop gap r, long, end, fits.1) in
+    let wide : length x ≡ c.w = took c.w r1 (omega (left, end)) in
+    let then : Seen → Option Seen = fields len cs (i + 1) (c.at + c.w) in
+    let Q = b.raws ++ q in
+    let whole_main : (take gap r ++ (a.main ++ b.main)) ++ m ≡ take gap r ++ (a.main ++ (b.main ++ m)) =
+          append_assoc (take gap r) (a.main ++ b.main) m ∙ ap (λ l. take gap r ++ l) (append_assoc a.main b.main m) in
+    let F : List ℕ → List ℕ → List ℕ → Option Seen = λ mm rr oo. follow (field c i (at_ mm rr prev oo)) then in
+    ap (λ l. F (drop gap l) ((a.raws ++ b.raws) ++ q) (o ++ take gap l)) whole_main
+      ∙ ap (λ l. F l ((a.raws ++ b.raws) ++ q) (o ++ take gap (take gap r ++ (a.main ++ (b.main ++ m))))) (drop-front (take gap r) (a.main ++ (b.main ++ m)) gap front)
+      ∙ ap (λ l. F (a.main ++ (b.main ++ m)) ((a.raws ++ b.raws) ++ q) (o ++ l)) (take-front (take gap r) (a.main ++ (b.main ++ m)) gap front)
+      ∙ ap (λ l. F (a.main ++ (b.main ++ m)) l (o ++ take gap r)) (append_assoc a.raws b.raws q)
+      ∙ ap (λ s. follow s then) (field-back guess c i x prev (b.main ++ m) Q (o ++ take gap r) room.0 fits.0.3 wide)
+      ∙ fields-back guess len cs (i + 1) (c.at + c.w) r2 a.prev m q ((o ++ take gap r) ++ x) fits.2 room.1 (omega (length-drop c.w r1, left, end))
+      ∙ ap (λ o'. Some (at_ m q b.prev o'))
+          (append_assoc (o ++ take gap r) x r2 ∙ ap (λ l. (o ++ take gap r) ++ l) (take-append-drop c.w r1) ∙ append_assoc o (take gap r) r1
+            ∙ ap (λ l. o ++ l) (take-append-drop gap r))
+
+send-fields-length : (guess : Guess) (len : ℕ) (cs : List Col) (i from : ℕ) (r prev : List ℕ) → Fits len from cs → length r ≡ len - from →
+    length (send_fields guess cs i from r prev).main ≡ per len from cs
+send-fields-length guess len [] i from r prev fits long = long
+send-fields-length guess len (c ∷ cs) i from r prev fits long =
+    let gap = c.at - from in
+    let r1 = drop gap r in
+    let a = send_field guess c i (take c.w r1) prev in
+    let b = send_fields guess cs (i + 1) (c.at + c.w) (drop c.w r1) a.prev in
+    let end = fits-end len (c.at + c.w) cs fits.2 in
+    length-append (take gap r) (a.main ++ b.main)
+      ∙ omega
+          (length-append a.main b.main, took gap r (omega (long, end, fits.1)), send-field-length guess c i (take c.w r1) prev,
+           send-fields-length guess len cs (i + 1) (c.at + c.w) (drop c.w r1) a.prev fits.2
+             (omega (length-drop c.w r1, length-drop gap r, long, end, fits.1)))
+
+rows-back : (guess : Guess) (len : ℕ) (cs : List Col) (count : ℕ) (r prev m q o : List ℕ) → Fits len 0 cs → Roomy cs → count * len ≤ length r →
+    let s = send_rows guess len cs count r prev in
+    rows len cs count (at_ (s.main ++ m) (s.raws ++ q) prev o) ≡ Some (at_ m q s.prev (o ++ take (count * len) r))
+rows-back guess len cs zero r prev m q o fits room long =
+    ap (λ o'. Some (at_ m q prev o')) (sym (append-nil o) ∙ ap (λ n. o ++ take n r) (let e : 0 ≡ 0 * len = omega in e))
+rows-back guess len cs (suc count) r prev m q o fits room long =
+    let more : suc count * len ≡ len + count * len = omega in
+    let x = take len r in
+    let r2 = drop len r in
+    let a = send_fields guess cs 0 0 x prev in
+    let b = send_rows guess len cs count r2 a.prev in
+    let wide : length x ≡ len - 0 = omega (took len r (omega (long, more))) in
+    let then : Seen → Option Seen = rows len cs count in
+    ap (λ l. follow (fields len cs 0 0 (at_ l ((a.raws ++ b.raws) ++ q) prev o)) then) (append_assoc a.main b.main m)
+      ∙ ap (λ l. follow (fields len cs 0 0 (at_ (a.main ++ (b.main ++ m)) l prev o)) then) (append_assoc a.raws b.raws q)
+      ∙ ap (λ s. follow s then) (fields-back guess len cs 0 0 x prev (b.main ++ m) (b.raws ++ q) o fits room wide)
+      ∙ rows-back guess len cs count r2 a.prev m q (o ++ x) fits room (omega (length-drop len r, long, more))
+      ∙ ap (λ o'. Some (at_ m q b.prev o'))
+          (append_assoc o x (take (count * len) r2) ∙ ap (λ l. o ++ l) (sym (take-add len (count * len) r) ∙ ap (λ n. take n r) (sym more)))
+
+send-rows-length : (guess : Guess) (len : ℕ) (cs : List Col) (count : ℕ) (r prev : List ℕ) → Fits len 0 cs → count * len ≤ length r →
+    length (send_rows guess len cs count r prev).main ≡ count * per len 0 cs
+send-rows-length guess len cs zero r prev fits long = omega
+send-rows-length guess len cs (suc count) r prev fits long =
+    let more : suc count * len ≡ len + count * len = omega in
+    let a = send_fields guess cs 0 0 (take len r) prev in
+    let b = send_rows guess len cs count (drop len r) a.prev in
+    length-append a.main b.main
+      ∙ omega
+          (send-fields-length guess len cs 0 0 (take len r) prev fits (omega (took len r (omega (long, more)))),
+           send-rows-length guess len cs count (drop len r) a.prev fits (omega (length-drop len r, long, more)))
+
+-- ---- a column that is all of the data
+
+numbers-length : (c : Col) (k : ℕ) (m : List ℕ) → length m ≡ k * size c → length (numbers_of c k m) ≡ k * c.nb
+numbers-length c zero m e = omega
+numbers-length c (suc k) m e =
+    let more : suc k * size c ≡ size c + k * size c = omega in
+    length-append (reverse (take c.nb m)) (numbers_of c k (drop (size c) m))
+      ∙ omega (length-reverse (take c.nb m), took c.nb m (omega (e, more)), numbers-length c k (drop (size c) m) (omega (length-drop (size c) m, e, more)))
+
+weave-back : (c : Col) (k : ℕ) (m y z : List ℕ) → length m ≡ k * size c → weave c k (numbers_of c k m ++ y) (sides_of c k m ++ z) ≡ m ++ z
+weave-back c zero m y z e = none m (omega e)
+  where
+    none : (m : List ℕ) → length m ≡ 0 → z ≡ m ++ z
+    none [] e = refl
+    none (x ∷ m) e = absurd (omega e)
+weave-back c (suc k) m y z e =
+    let more : suc k * size c ≡ size c + k * size c = omega in
+    let n = reverse (take c.nb m) in
+    let N = numbers_of c k (drop (size c) m) in
+    let S = sides_of c k (drop (size c) m) in
+    let side = cond c.off (take 1 (drop c.nb m)) [] in
+    let front : length n ≡ c.nb = length-reverse (take c.nb m) ∙ took c.nb m (omega (e, more)) in
+    let W : List ℕ → List ℕ → List ℕ = λ numbers sides.
+          reverse (take c.nb numbers) ++ (cond c.off (take 1 sides) [] ++ weave c k (drop c.nb numbers) (cond c.off (drop 1 sides) sides)) in
+    ap (λ l. W l ((side ++ S) ++ z)) (append_assoc n N y)
+      ∙ ap (λ l. W (n ++ (N ++ y)) l) (append_assoc side S z)
+      ∙ ap (λ l. reverse l ++ (cond c.off (take 1 (side ++ (S ++ z))) [] ++ weave c k (drop c.nb (n ++ (N ++ y))) (cond c.off (drop 1 (side ++ (S ++ z))) (side ++ (S ++ z)))))
+          (take-front n (N ++ y) c.nb front)
+      ∙ ap (λ l. l ++ (cond c.off (take 1 (side ++ (S ++ z))) [] ++ weave c k (drop c.nb (n ++ (N ++ y))) (cond c.off (drop 1 (side ++ (S ++ z))) (side ++ (S ++ z)))))
+          (reverse-reverse (take c.nb m))
+      ∙ ap (λ l. take c.nb m ++ (cond c.off (take 1 (side ++ (S ++ z))) [] ++ weave c k l (cond c.off (drop 1 (side ++ (S ++ z))) (side ++ (S ++ z)))))
+          (drop-front n (N ++ y) c.nb front)
+      ∙ ap (λ l. take c.nb m ++ l) (sides c.off (drop c.nb m) (S ++ z) (λ s. weave c k (N ++ y) s) (λ on. omega (length-drop c.nb m, e, more, ap {B = ℕ} (λ b. cond b 1 0) on)))
+      ∙ ap (λ l. take c.nb m ++ (side ++ l)) (weave-back c k (drop (size c) m) y z (omega (length-drop (size c) m, e, more)))
+      ∙ ap (λ l. take c.nb m ++ l) (sym (append_assoc side (drop (size c) m) z) ∙ ap (λ l. l ++ z) (ap (λ l. side ++ l) (sym (drop-more c.off)) ∙ parts c.off (drop c.nb m)))
+      ∙ sym (append_assoc (take c.nb m) (drop c.nb m) z)
+      ∙ ap (λ l. l ++ z) (take-append-drop c.nb m)
+  where
+    sides : (b : Bool) (l s : List ℕ) (f : List ℕ → List ℕ) → (b ≡ true → 1 ≤ length l) →
+        cond b (take 1 (cond b (take 1 l) [] ++ s)) [] ++ f (cond b (drop 1 (cond b (take 1 l) [] ++ s)) (cond b (take 1 l) [] ++ s)) ≡ cond b (take 1 l) [] ++ f s
+    sides true [] s f some = absurd (omega (some refl))
+    sides true (x ∷ l) s f some = refl
+    sides false l s f some = refl
+    drop-more : (b : Bool) → drop (cond b 1 0) (drop c.nb m) ≡ drop (c.nb + cond b 1 0) m
+    drop-more b = drop-drop (cond b 1 0) c.nb m
+    parts : (b : Bool) (l : List ℕ) → cond b (take 1 l) [] ++ drop (cond b 1 0) l ≡ l
+    parts true l = take-append-drop 1 l
+    parts false [] = refl
+    parts false (x ∷ l) = refl
+
+laid-back : (len : ℕ) (cs : List Col) (count : ℕ) (m z : List ℕ) → Fits len 0 cs → length m ≡ count * per len 0 cs → laid len cs count (unlaid len cs count m ++ z) ≡ m ++ z
+laid-back len [] count m z fits long = refl
+laid-back len (c ∷ b ∷ cs) count m z fits long = refl
+laid-back len (c ∷ []) count m z fits long = by (eqb c.w len) refl
+  where
+    by : (b : Bool) → eqb c.w len ≡ b →
+        cond b (woven c count (cond b (numbers_of c count m ++ sides_of c count m) m ++ z)) (cond b (numbers_of c count m ++ sides_of c count m) m ++ z) ≡ m ++ z
+    by false e = refl
+    by true e =
+        let all : c.w ≡ len = (eqb-eq-true_iff c.w len).0 e in
+        let one : per len 0 (c ∷ []) ≡ size c = omega (all, fits.2) in
+        let short : length m ≡ count * size c = long ∙ ap (λ n. count * n) one in
+        let N = numbers_of c count m in
+        let S = sides_of c count m in
+        ap (woven c count) (append_assoc N S z)
+          ∙ ap (weave c count (N ++ (S ++ z))) (drop-front N (S ++ z) (count * c.nb) (numbers-length c count m short))
+          ∙ weave-back c count m (S ++ z) z short
+
+sides-length : (c : Col) (k : ℕ) (m : List ℕ) → length m ≡ k * size c → length (sides_of c k m) ≡ k * cond c.off 1 0
+sides-length c zero m e = omega
+sides-length c (suc k) m e =
+    let more : suc k * size c ≡ size c + k * size c = omega in
+    length-append (cond c.off (take 1 (drop c.nb m)) []) (sides_of c k (drop (size c) m))
+      ∙ omega (one c.off (drop c.nb m) (omega (length-drop c.nb m, e, more)), sides-length c k (drop (size c) m) (omega (length-drop (size c) m, e, more)))
+  where
+    one : (b : Bool) (l : List ℕ) → cond b 1 0 ≤ length l → length (cond b (take 1 l) []) ≡ cond b 1 0
+    one true l some = took 1 l some
+    one false l some = refl
+
+unlaid-length : (len : ℕ) (cs : List Col) (count : ℕ) (m : List ℕ) → Fits len 0 cs → length m ≡ count * per len 0 cs → length (unlaid len cs count m) ≡ length m
+unlaid-length len [] count m fits long = refl
+unlaid-length len (c ∷ b ∷ cs) count m fits long = refl
+unlaid-length len (c ∷ []) count m fits long = by (eqb c.w len) refl
+  where
+    by : (b : Bool) → eqb c.w len ≡ b → length (cond b (numbers_of c count m ++ sides_of c count m) m) ≡ length m
+    by false e = refl
+    by true e =
+        let one : per len 0 (c ∷ []) ≡ size c = omega ((eqb-eq-true_iff c.w len).0 e, fits.2) in
+        let short : length m ≡ count * size c = long ∙ ap (λ n. count * n) one in
+        length-append (numbers_of c count m) (sides_of c count m) ∙ omega (numbers-length c count m short, sides-length c count m short, short)
+
+-- ---- all of it
+
+-- Records with columns of floats come back, whatever whole numbers the packer tries for them: it sends only those that give the same
+-- bytes again, and sends the others as they are.
+pub given-back : (guess : Guess) (len : ℕ) (cs : List Col) (head : ℕ) (d : List ℕ) → Fits len 0 cs → Roomy cs → head ≤ length d →
+    given len cs head (length d) (sends guess len cs head d) ≡ Some d
+given-back guess len cs head d fits room inside =
+    let count = (length d - head) / len in
+    let raw = count * per len 0 cs in
+    let r = drop head d in
+    let first = replicate (length cs) 0 in
+    let s = send_rows guess len cs count r first in
+    let tail = drop (count * len) r in
+    let edge = take head d ++ tail in
+    let Q = s.raws ++ edge in
+    let full : count * len ≤ length r = omega (div-mul-le_self (length d - head) len, length-drop head d) in
+    let long : length s.main ≡ raw = send-rows-length guess len cs count r first fits full in
+    let U = unlaid len cs count s.main in
+    let rest = length d - head - count * len in
+    let front : length (take head d) ≡ head = took head d inside in
+    let back : length tail ≡ rest = omega (length-drop (count * len) r, length-drop head d) in
+    when-true _ _ ((leb-eq-true_iff raw (length (U ++ Q))).1 (omega (length-append U Q, unlaid-length len cs count s.main fits long, long)))
+      ∙ ap (λ l. sequel len cs head rest count l) (laid-back len cs count s.main Q fits long)
+      ∙ ap (λ l. follow (rows len cs count (at_ (s.main ++ Q) l first [])) (ended head rest)) (drop-front s.main Q raw long)
+      ∙ ap (λ s. follow s (ended head rest)) (rows-back guess len cs count r first Q edge [] fits room full)
+      ∙ when-true _ _ ((leb-eq-true_iff (head + rest) (length edge)).1 (omega (length-append (take head d) tail, front, back)))
+      ∙ ap (λ l. Some (l ++ (take (count * len) r ++ take rest (drop head edge)))) (take-front (take head d) tail head front)
+      ∙ ap (λ l. Some (take head d ++ (take (count * len) r ++ take rest l))) (drop-front (take head d) tail head front)
+      ∙ ap (λ l. Some (take head d ++ (take (count * len) r ++ l))) (take_of_length-le tail (omega back))
+      ∙ ap (λ l. Some (take head d ++ l)) (take-append-drop (count * len) r)
+      ∙ ap Some (take-append-drop head d)
+
+-- ---- the columns
+
+-- A number of 64 bits that has a sign, small if it is near 0.
+abbrev pub zigzag : ℕ → ℕ
+zigzag v = cond (ltb v 9223372036854775808) (2 * v) (2 * (18446744073709551615 - v) + 1)
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub form_of : Col → ℕ
+form_of c = bit c.div * 16 + c.w + bit c.step * 2 + bit c.off
+
+-- Numbers of 64 bits.
+abbrev pub Words : List Col → Type 0
+Words [] = ⊤
+Words (c ∷ cs) = (c.low < 18446744073709551616) × (c.top < 18446744073709551616) × Words cs
+
+pub put_column : Col → List ℕ
+put_column c = put c.at ++ (put (form_of c) ++ (put c.nb ++ (put (zigzag c.low) ++ (put c.top ++ little 8 c.u))))
+
+pub put_columns : List Col → List ℕ
+put_columns [] = []
+put_columns (c ∷ cs) = put_column c ++ put_columns cs
+
+pub signed-zigzag : (v : ℕ) → v < 18446744073709551616 → (signed_of (zigzag v) ≡ v) × (zigzag v < 18446744073709551616)
+signed-zigzag v lt = go (ltb v 9223372036854775808) refl
+  where
+    even : (n : ℕ) → signed_of (2 * n) ≡ n
+    even n = ap (λ b. cond b (18446744073709551615 - 2 * n / 2) (2 * n / 2)) ((eqb-eq-false_iff (2 * n % 2) 1).1 omega) ∙ omega
+    odd : (n : ℕ) → signed_of (2 * n + 1) ≡ 18446744073709551615 - n
+    odd n = ap (λ b. cond b (18446744073709551615 - (2 * n + 1) / 2) ((2 * n + 1) / 2)) ((eqb-eq-true_iff ((2 * n + 1) % 2) 1).1 omega) ∙ omega
+    go : (b : Bool) → ltb v 9223372036854775808 ≡ b →
+        (signed_of (cond b (2 * v) (2 * (18446744073709551615 - v) + 1)) ≡ v) × (cond b (2 * v) (2 * (18446744073709551615 - v) + 1) < 18446744073709551616)
+    go true is = (even v, omega ((ltb-eq-true_iff v 9223372036854775808).0 is))
+    go false is = (odd (18446744073709551615 - v) ∙ omega, omega ((ltb-eq-false_iff v 9223372036854775808).0 is))
+
+whole-little : (w v : ℕ) → v < 256 ^ w → whole (little w v) ≡ v
+whole-little zero v lt = omega lt
+whole-little (suc w) v lt = ap (λ x. v % 256 + x * 256) (whole-little w (v / 256) (omega (lt, pow-suc 256 w))) ∙ omega
+
+-- The flags of a column come back from its form.
+flags-back : (c : Col) → IsWide c.w → (width (form_of c) ≡ c.w) × (eqb (form_of c / 2 % 2) 1 ≡ c.step) × (eqb (form_of c % 2) 1 ≡ c.off) × (eqb (form_of c / 16 % 2) 1 ≡ c.div) × (form_of c < 32)
+flags-back c wide = go c.w c.div c.step c.off wide
+  where
+    F : ℕ → Bool → Bool → Bool → ℕ
+    F w d s o = bit d * 16 + w + bit s * 2 + bit o
+    go : (w : ℕ) (d s o : Bool) → IsWide w →
+        (width (F w d s o) ≡ w) × (eqb (F w d s o / 2 % 2) 1 ≡ s) × (eqb (F w d s o % 2) 1 ≡ o) × (eqb (F w d s o / 16 % 2) 1 ≡ d) × (F w d s o < 32)
+    go w d s o (inl is) = subst (λ w. (width (F w d s o) ≡ w) × (eqb (F w d s o / 2 % 2) 1 ≡ s) × (eqb (F w d s o % 2) 1 ≡ o) × (eqb (F w d s o / 16 % 2) 1 ≡ d) × (F w d s o < 32)) (sym is) (four d s o)
+      where
+        four : (d s o : Bool) → (width (F 4 d s o) ≡ 4) × (eqb (F 4 d s o / 2 % 2) 1 ≡ s) × (eqb (F 4 d s o % 2) 1 ≡ o) × (eqb (F 4 d s o / 16 % 2) 1 ≡ d) × (F 4 d s o < 32)
+        four true true true = (refl, refl, refl, refl, omega)
+        four true true false = (refl, refl, refl, refl, omega)
+        four true false true = (refl, refl, refl, refl, omega)
+        four true false false = (refl, refl, refl, refl, omega)
+        four false true true = (refl, refl, refl, refl, omega)
+        four false true false = (refl, refl, refl, refl, omega)
+        four false false true = (refl, refl, refl, refl, omega)
+        four false false false = (refl, refl, refl, refl, omega)
+    go w d s o (inr is) = subst (λ w. (width (F w d s o) ≡ w) × (eqb (F w d s o / 2 % 2) 1 ≡ s) × (eqb (F w d s o % 2) 1 ≡ o) × (eqb (F w d s o / 16 % 2) 1 ≡ d) × (F w d s o < 32)) (sym is) (eight d s o)
+      where
+        eight : (d s o : Bool) → (width (F 8 d s o) ≡ 8) × (eqb (F 8 d s o / 2 % 2) 1 ≡ s) × (eqb (F 8 d s o % 2) 1 ≡ o) × (eqb (F 8 d s o / 16 % 2) 1 ≡ d) × (F 8 d s o < 32)
+        eight true true true = (refl, refl, refl, refl, omega)
+        eight true true false = (refl, refl, refl, refl, omega)
+        eight true false true = (refl, refl, refl, refl, omega)
+        eight true false false = (refl, refl, refl, refl, omega)
+        eight false true true = (refl, refl, refl, refl, omega)
+        eight false true false = (refl, refl, refl, refl, omega)
+        eight false false true = (refl, refl, refl, refl, omega)
+        eight false false false = (refl, refl, refl, refl, omega)
+
+-- A number that was put is read.
+one-back : {A : Type 0} (F : ℕ → List ℕ → A) (v : ℕ) (l tail : List ℕ) → v < 18446744073709551616 →
+    F (value ((put v ++ l) ++ tail)) (after ((put v ++ l) ++ tail)) ≡ F v (l ++ tail)
+one-back F v l tail lt =
+    ap (λ x. F (value x) (after x)) (append_assoc (put v) l tail) ∙ ap (λ x. F x (after (put v ++ (l ++ tail)))) (value-put v (l ++ tail) lt)
+      ∙ ap (F v) (after-put v (l ++ tail) lt)
+
+can-is : (c : Col) (from len : ℕ) → Good c → from ≤ c.at → c.at + c.w ≤ len → can c.at c.w c.nb c.u from len ≡ true
+can-is c from len good start end =
+    both-true _ _ (wide good.1)
+      (both-true _ _ ((leb-eq-true_iff from c.at).1 start)
+        (both-true _ _ ((leb-eq-true_iff c.at len).1 (omega end))
+          (both-true _ _ ((leb-eq-true_iff c.w (len - c.at)).1 (omega end))
+            (both-true _ _ ((leb-eq-true_iff 1 c.nb).1 good.2)
+              (both-true _ _ ((leb-eq-true_iff c.nb 8).1 good.3) (both-true _ _ ((ltb-eq-true_iff 0 c.u).1 good.0.0) ((ltb-eq-true_iff c.u 9218868437227405312).1 good.0.1)))))))
+  where
+    both-true : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+    both-true a b p q = ap (λ x. x && b) p ∙ q
+    wide : IsWide c.w → eqb c.w 4 || eqb c.w 8 ≡ true
+    wide (inl is) = ap (λ b. b || eqb c.w 8) ((eqb-eq-true_iff c.w 4).1 is)
+    wide (inr is) = ap (λ w. eqb w 4 || eqb w 8) is
+
+column-back : (c : Col) (from len : ℕ) (tail : List ℕ) → Good c → from ≤ c.at → c.at + c.w ≤ len → len ≤ 512 → c.low < 18446744073709551616 → c.top < 18446744073709551616 →
+    column from len (put_column c ++ tail) ≡ Some (record { col = c; rest = tail })
+unfolding put_column
+column-back c from len tail good start end short low top =
+    let f = flags-back c good.1 in
+    let z = signed-zigzag c.low low in
+    let form = form_of c in
+    let zig = zigzag c.low in
+    let u8 = little 8 c.u in
+    let l4 = put c.top ++ u8 in
+    let l3 = put zig ++ l4 in
+    let l2 = put c.nb ++ l3 in
+    let l1 = put form ++ l2 in
+    let few : c.nb % 4294967296 ≡ c.nb = omega good.3 in
+    let unit : whole (take 8 (u8 ++ tail)) ≡ c.u =
+          ap whole (take-front u8 tail 8 (little-length 8 c.u)) ∙ whole-little 8 c.u (omega good.0.1) in
+    let M : ℕ → ℕ → Bool → Bool → Bool → ℕ → ℕ → Col = λ w nb s o d low u.
+          record { at = c.at; w = w; nb = nb; step = s; off = o; div = d; low = low; top = c.top; u = u } in
+    let col : made c.at form c.nb zig c.top (whole (take 8 (u8 ++ tail))) ≡ c =
+          ap (λ u. M (width form) (c.nb % 4294967296) (eqb (form / 2 % 2) 1) (eqb (form % 2) 1) (eqb (form / 16 % 2) 1) (signed_of zig) u) unit
+            ∙ ap (λ w. M w (c.nb % 4294967296) (eqb (form / 2 % 2) 1) (eqb (form % 2) 1) (eqb (form / 16 % 2) 1) (signed_of zig) c.u) f.0
+            ∙ ap (λ n. M c.w n (eqb (form / 2 % 2) 1) (eqb (form % 2) 1) (eqb (form / 16 % 2) 1) (signed_of zig) c.u) few
+            ∙ ap (λ b. M c.w c.nb b (eqb (form % 2) 1) (eqb (form / 16 % 2) 1) (signed_of zig) c.u) f.1
+            ∙ ap (λ b. M c.w c.nb c.step b (eqb (form / 16 % 2) 1) (signed_of zig) c.u) f.2
+            ∙ ap (λ b. M c.w c.nb c.step c.off b (signed_of zig) c.u) f.3
+            ∙ ap (λ v. M c.w c.nb c.step c.off c.div v c.u) z.0 in
+    one-back (λ at l. column_of from len at (value l) (value (after l)) (value (after (after l))) (value (after (after (after l)))) (after (after (after (after l))))) c.at l1 tail (omega (end, short))
+      ∙ one-back (λ form l. column_of from len c.at form (value l) (value (after l)) (value (after (after l))) (after (after (after l)))) form l2 tail (omega f.4)
+      ∙ one-back (λ nb l. column_of from len c.at form nb (value l) (value (after l)) (after (after l))) c.nb l3 tail (omega good.3)
+      ∙ one-back (λ low l. column_of from len c.at form c.nb low (value l) (after l)) zig l4 tail z.1
+      ∙ one-back (λ top l. column_of from len c.at form c.nb zig top l) c.top u8 tail top
+      ∙ when-true _ _ ((leb-eq-true_iff 8 (length (u8 ++ tail))).1 (omega (length-append u8 tail, little-length 8 c.u)))
+      ∙ when-true _ _
+          (ap (λ u. can c.at (width form) (c.nb % 4294967296) u from len) unit ∙ ap (λ w. can c.at w (c.nb % 4294967296) c.u from len) f.0
+            ∙ ap (λ n. can c.at c.w n c.u from len) few ∙ can-is c from len good start end)
+      ∙ ap (λ c. Some (record { col = c; rest = drop 8 (u8 ++ tail) })) col
+      ∙ ap (λ l. Some (record { col = c; rest = l })) (drop-front u8 tail 8 (little-length 8 c.u))
+
+-- The columns come back.
+pub columns-back : (cs : List Col) (from len : ℕ) (tail : List ℕ) → Fits len from cs → len ≤ 512 → Words cs →
+    columns (length cs) from len (put_columns cs ++ tail) ≡ Some (record { cols = cs; rest = tail })
+unfolding put_columns
+columns-back [] from len tail fits short small = refl
+columns-back (c ∷ cs) from len tail fits short small =
+    let then : Column → Option Columns = λ x. behind [ x.col ] (columns (length cs) (x.col.at + x.col.w) len x.rest) in
+    ap (λ l. follow (column from len l) then) (append_assoc (put_column c) (put_columns cs) tail)
+      ∙ ap (λ x. follow x then) (column-back c from len (put_columns cs ++ tail) fits.0 fits.1 (fits-end len (c.at + c.w) cs fits.2) short small.0 small.1)
+      ∙ ap (behind [ c ]) (columns-back cs (c.at + c.w) len tail fits.2 short small.2)
+
+-- ---- how long it is
+
+-- Each column takes less than the floats did.
+abbrev pub Saves : List Col → Type 0
+Saves [] = ⊤
+Saves (c ∷ cs) = (size c ≤ c.w) × Saves cs
+
+pub per-less : (len from : ℕ) (cs : List Col) → Fits len from cs → Saves cs → per len from cs ≤ len - from
+per-less len from [] fits saves = omega
+per-less len from (c ∷ cs) fits saves = omega (per-less len (c.at + c.w) cs fits.2 saves.1, saves.0, fits.1, fits-end len (c.at + c.w) cs fits.2)
+
+raws-field : (guess : Guess) (c : Col) (i : ℕ) (x prev : List ℕ) → length (send_field guess c i x prev).raws ≤ length x
+raws-field guess c i x prev = go (fine c p x g.0 g.1) (same (little c.w (minus c.w)) x)
+  where
+    p : ℕ
+    p = get_or prev i 0
+    g : ℕ × ℕ
+    g = guess c p x
+    go : (a b : Bool) →
+        length
+            (cond {A = Sent} a (record { main = sent_as c g.0 g.1; raws = []; prev = set prev i (number_of c p g.0) })
+              (cond b (record { main = sent_as c (c.top + 1) 0; raws = []; prev = set prev i 0 })
+                (record { main = sent_as c (c.top + 2) 0; raws = x; prev = set prev i (past c (whole x) p) }))).raws ≤ length x
+    go true b = omega
+    go false true = omega
+    go false false = omega
+
+raws-fields : (guess : Guess) (cs : List Col) (i from : ℕ) (r prev : List ℕ) → length (send_fields guess cs i from r prev).raws ≤ length r
+raws-fields guess [] i from r prev = omega
+raws-fields guess (c ∷ cs) i from r prev =
+    let gap = c.at - from in
+    let r1 = drop gap r in
+    let a = send_field guess c i (take c.w r1) prev in
+    let b = send_fields guess cs (i + 1) (c.at + c.w) (drop c.w r1) a.prev in
+    omega
+      (length-append a.raws b.raws, raws-field guess c i (take c.w r1) prev, raws-fields guess cs (i + 1) (c.at + c.w) (drop c.w r1) a.prev, length-take c.w r1,
+       length-drop c.w r1, length-drop gap r)
+
+raws-rows : (guess : Guess) (len : ℕ) (cs : List Col) (count : ℕ) (r prev : List ℕ) → length (send_rows guess len cs count r prev).raws ≤ count * len
+raws-rows guess len cs zero r prev = omega
+raws-rows guess len cs (suc count) r prev =
+    let more : suc count * len ≡ len + count * len = omega in
+    let a = send_fields guess cs 0 0 (take len r) prev in
+    let b = send_rows guess len cs count (drop len r) a.prev in
+    omega (length-append a.raws b.raws, raws-fields guess cs 0 0 (take len r) prev, raws-rows guess len cs count (drop len r) a.prev, length-take len r, more)
+
+-- What is sent is at most twice as long as the data.
+pub sends-short : (guess : Guess) (len : ℕ) (cs : List Col) (head : ℕ) (d : List ℕ) → Fits len 0 cs → Saves cs → head ≤ length d →
+    length (sends guess len cs head d) ≤ 2 * length d
+sends-short guess len cs head d fits saves inside =
+    let count = (length d - head) / len in
+    let r = drop head d in
+    let first = replicate (length cs) 0 in
+    let s = send_rows guess len cs count r first in
+    let tail = drop (count * len) r in
+    let all : count * len ≤ length d - head = div-mul-le_self (length d - head) len in
+    let long : length s.main ≡ count * per len 0 cs = send-rows-length guess len cs count r first fits (omega (all, length-drop head d)) in
+    let less : count * per len 0 cs ≤ count * len = mul-le-mul_left count (let e : per len 0 cs ≤ len = omega (per-less len 0 cs fits saves) in e) in
+    omega
+      (length-append (unlaid len cs count s.main) (s.raws ++ (take head d ++ tail)), length-append s.raws (take head d ++ tail), length-append (take head d) tail,
+       unlaid-length len cs count s.main fits long, long, less, raws-rows guess len cs count r first, took head d inside, length-drop (count * len) r, length-drop head d, all, inside)

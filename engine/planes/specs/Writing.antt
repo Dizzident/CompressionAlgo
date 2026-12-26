@@ -1,0 +1,162 @@
+-- Every band can be coded: whatever its samples are, and whichever changes the packer gives the weights, some bits lead to them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, done, number
+from Rattle.choices.specs.Writing use Reach, reach-bind, reach-done, reach-less, reach-number
+from Rattle.numbers.types use Numbers
+from Rattle.pixels.specs use Same, count, sample
+from Rattle.pixels.specs.Writing use Whole, new-whole, sample-reach, whole-same
+from Rattle.pixels.types use Pixels
+from Rattle.planes.specs use after, band, before_it, begin, begun, cell, cells, plane, row, rows_from, set_of, turn, turned, weigh, weight_at, weights
+from Rattle.planes.types use Part, Plane
+from RattleGenerated.Prelude use ⊤, ℤ
+from native.Bool use eqb
+from native.List use length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The first n values of f.
+unfoldable pub firsts : (ℕ → ℕ) → ℕ → List ℕ
+firsts f zero = []
+firsts f (suc n) = firsts f n ++ [ f n ]
+
+pub firsts-more : (f : ℕ → ℕ) (m n : ℕ) → firsts f (m + n) ≡ firsts f m ++ firsts (λ i. f (m + i)) n
+unfolding firsts
+firsts-more f m zero = ap (firsts f) (let e : m + 0 ≡ m = omega in e) ∙ sym (append-nil (firsts f m))
+firsts-more f m (suc n) =
+    ap (firsts f) (let e : m + suc n ≡ suc (m + n) = omega in e) ∙ ap (λ l. l ++ [ f (m + n) ]) (firsts-more f m n) ∙ append_assoc (firsts f m) (firsts (λ i. f (m + i)) n) [ f (m + n) ]
+
+-- That n samples of a plane are there, that they are f's, and that f has none above the largest.
+abbrev pub Bears : (ℕ → ℕ) → ℕ → Part → Type 0
+Bears f n p = (p.vals ≡ firsts f n) × ((i : ℕ) → f i ≤ p.plane.px.hi) × Whole p.plane.px
+
+-- The packer's changes of the weights: number k of plane d in row y.
+abbrev pub Changes : Type 0
+Changes = (y d k : ℕ) → ℕ
+
+abbrev pub Short : Changes → Type 0
+Short c = (y d k : ℕ) → c y d k < 9223372036854775808
+
+cell-reach : (before : List Part) (w y x : ℕ) (p : Part) (f : ℕ → ℕ) (n : ℕ) → Bears f n p → (q : Part) × Reach 21 (cell before w y x p) q × Bears f (suc n) q
+unfolding cell after firsts
+cell-reach before w y x p f n h =
+    let k = before_it before w y x p in
+    let t = sample p.plane.px k.0.center k.0.near k.0.act k.0.pred in
+    let r = sample-reach p.plane.px k.0.center k.0.near k.0.act k.0.pred (f n) (h.1 n) h.2 in
+    let q = after p k.0 k.1 (f n) r.0 in
+    ( q
+    , reach-bind 21 0 t (λ r. done (after p k.0 k.1 r.0 r.1)) (f n, r.0) q r.1 (reach-done 0 q)
+    , (ap (λ l. l ++ [ f n ]) h.0, λ i. omega (h.1 i, r.2.0), whole-same p.plane.px r.0 r.2 h.2) )
+
+weigh-reach : (n k : ℕ) (p : Plane) (c : ℕ → ℕ) → ((k : ℕ) → c k < 9223372036854775808) → (q : Plane) × Reach (n * 68) (weigh n k p) q × (q.px ≡ p.px)
+unfolding weigh
+weigh-reach zero k p c few = (p, reach-done (0 * 68) p, refl)
+weigh-reach (suc n) k p c few =
+    let r = reach-number (weight_at k) (c k) p.res (few k) in
+    let next : ℕ × Numbers → Plane = λ r. record p { res = r.1; ow = set p.ow k (turned (count p.ow k) r.0) } in
+    let i = weigh-reach n (suc k) (next (c k, r.0)) c few in
+    ( i.0
+    , reach-less (68 + n * 68) (suc n * 68) (weigh (suc n) k p) i.0 omega (reach-bind 68 (n * 68) (number (weight_at k) p.res) (λ r. weigh n (suc k) (next r)) (c k, r.0) i.0 r.1 i.1)
+    , i.2 )
+
+cells-reach : (n x : ℕ) (before : List Part) (w y : ℕ) (p : Part) (f : ℕ → ℕ) (m : ℕ) → Bears f m p →
+    (q : Part) × Reach (n * 21) (cells n x before w y p) q × Bears f (m + n) q
+unfolding cells
+cells-reach zero x before w y p f m h = (p, reach-done (0 * 21) p, subst (λ k. Bears f k p) (let e : m ≡ m + 0 = omega in e) h)
+cells-reach (suc n) x before w y p f m h =
+    let one = cell-reach before w y x p f m h in
+    let i = cells-reach n (suc x) before w y one.0 f (suc m) one.2 in
+    ( i.0
+    , reach-less (21 + n * 21) (suc n * 21) (cells (suc n) x before w y p) i.0 omega (reach-bind 21 (n * 21) (cell before w y x p) (λ q. cells n (suc x) before w y q) one.0 i.0 one.1 i.1)
+    , subst (λ k. Bears f k i.0) (let e : suc m + n ≡ m + suc n = omega in e) i.2 )
+
+-- Bits of a row, at most: 45 weights and w samples.
+abbrev pub of_row : ℕ → ℕ
+of_row w = 3060 + w * 21
+
+weights-few : (n : ℕ) → weights n * 68 ≤ 3060
+weights-few n = grind
+
+row-reach : (before : List Part) (w y set : ℕ) (p : Part) (c : Changes) → Short c → (f : ℕ → ℕ) (m : ℕ) → Bears f m p →
+    (q : Part) × Reach (of_row w) (row before w y set p) q × Bears f (m + w) q
+unfolding row
+row-reach before w y set p c few f m h =
+    let d = length before in
+    let first = which (eqb (y % set) 0) in
+    let begins : Bears f m (record (begun p) { plane = first.0 }) = (h.0, λ i. subst (λ (x : Pixels). f i ≤ x.hi) (sym first.2) (h.1 i), subst Whole (sym first.2) h.2) in
+    let i = cells-reach w 0 before w y (record (begun p) { plane = first.0 }) f m begins in
+    ( i.0
+    , reach-bind 3060 (w * 21) (cond (eqb (y % set) 0) (weigh (weights d) 0 p.plane) (done p.plane)) (λ q. cells w 0 before w y (record (begun p) { plane = q })) first.0 i.0 first.1 i.1
+    , i.2 )
+  where
+    which : (b : Bool) → (q : Plane) × Reach 3060 (cond b (weigh (weights (length before)) 0 p.plane) (done p.plane)) q × (q.px ≡ p.plane.px)
+    which true =
+        let r = weigh-reach (weights (length before)) 0 p.plane (c y (length before)) (few y (length before)) in
+        (r.0, reach-less (weights (length before) * 68) 3060 (weigh (weights (length before)) 0 p.plane) r.0 (weights-few (length before)) r.1, r.2)
+    which false = (p.plane, reach-done 3060 p.plane, refl)
+
+-- The same of planes that belong together.
+abbrev pub AllBear : List (ℕ → ℕ) → ℕ → List Part → Type 0
+AllBear [] n [] = ⊤
+AllBear [] n (p ∷ ps) = ⊥
+AllBear (f ∷ fs) n [] = ⊥
+AllBear (f ∷ fs) n (p ∷ ps) = Bears f n p × AllBear fs n ps
+
+turn-reach : (w y set : ℕ) (before ps : List Part) (c : Changes) → Short c → (fs : List (ℕ → ℕ)) (m : ℕ) → AllBear fs m ps →
+    (qs : List Part) × Reach (length fs * of_row w) (turn w y set before ps) (before ++ qs) × AllBear fs (m + w) qs
+unfolding turn
+turn-reach w y set before [] c few [] m h = ([], subst (λ l. Reach (0 * of_row w) (done before) l) (sym (append-nil before)) (reach-done (0 * of_row w) before), tt)
+turn-reach w y set before [] c few (f ∷ fs) m h = absurd h
+turn-reach w y set before (p ∷ ps) c few [] m h = absurd h
+turn-reach w y set before (p ∷ ps) c few (f ∷ fs) m h =
+    let r = row-reach before w y set p c few f m h.0 in
+    let i = turn-reach w y set (before ++ [ r.0 ]) ps c few fs m h.1 in
+    let n = length fs * of_row w in
+    let on : Reach n (turn w y set (before ++ [ r.0 ]) ps) (before ++ (r.0 ∷ i.0)) = subst (λ l. Reach n (turn w y set (before ++ [ r.0 ]) ps) l) (append_assoc before [ r.0 ] i.0) i.1 in
+    ( r.0 ∷ i.0
+    , reach-less (of_row w + n) (length (f ∷ fs) * of_row w) (turn w y set before (p ∷ ps)) (before ++ (r.0 ∷ i.0)) omega
+        (reach-bind (of_row w) n (row before w y set p) (λ q. turn w y set (before ++ [ q ]) ps) r.0 (before ++ (r.0 ∷ i.0)) r.1 on)
+    , (r.2, i.2) )
+
+rows-reach : (n y w set : ℕ) (ps : List Part) (c : Changes) → Short c → (fs : List (ℕ → ℕ)) (m : ℕ) → AllBear fs m ps →
+    (qs : List Part) × Reach (n * (length fs * of_row w)) (rows_from n y w set ps) qs × AllBear fs (m + n * w) qs
+unfolding rows_from
+rows-reach zero y w set ps c few fs m h =
+    (ps, reach-done (0 * (length fs * of_row w)) ps, subst (λ k. AllBear fs k ps) (let e : m ≡ m + 0 * w = omega in e) h)
+rows-reach (suc n) y w set ps c few fs m h =
+    let one = turn-reach w y set [] ps c few fs m h in
+    let i = rows-reach n (suc y) w set one.0 c few fs (m + w) one.2 in
+    let k = length fs * of_row w in
+    ( i.0
+    , reach-less (k + n * k) (suc n * k) (rows_from (suc n) y w set ps) i.0 omega (reach-bind k (n * k) (turn w y set [] ps) (λ l. rows_from n (suc y) w set l) one.0 i.0 one.1 i.1)
+    , subst (λ k. AllBear fs k i.0) (let e : m + w + n * w ≡ m + suc n * w = omega in e) i.2 )
+
+-- That no sample is above its plane's largest.
+abbrev pub Under : List (ℕ → ℕ) → List Plane → Type 0
+Under [] [] = ⊤
+Under [] (p ∷ ps) = ⊥
+Under (f ∷ fs) [] = ⊥
+Under (f ∷ fs) (p ∷ ps) = ((i : ℕ) → f i ≤ p.px.hi) × Whole p.px × Under fs ps
+
+begin-bears : (fs : List (ℕ → ℕ)) (ps : List Plane) → Under fs ps → AllBear fs 0 (begin ps)
+unfolding firsts
+begin-bears [] [] h = tt
+begin-bears [] (p ∷ ps) h = absurd h
+begin-bears (f ∷ fs) [] h = absurd h
+begin-bears (f ∷ fs) (p ∷ ps) h = ((refl, h.0, h.1), begin-bears fs ps h.2)
+
+pub band-reach : (w rows : ℕ) (planes : List Plane) (c : Changes) → Short c → (fs : List (ℕ → ℕ)) → Under fs planes →
+    (qs : List Part) × Reach (rows * (length fs * of_row w)) (band w rows planes) qs × AllBear fs (rows * w) qs
+unfolding band
+band-reach w rows planes c few fs h =
+    let r = rows-reach rows 0 w (set_of w) (begin planes) c few fs 0 (begin-bears fs planes h) in
+    (r.0, r.1, subst (λ k. AllBear fs k r.0) (let e : 0 + rows * w ≡ rows * w = omega in e) r.2)
+
+pub plane-whole : (lo : ℤ) (hi samples : ℕ) → hi < 2 ^ 20 → Whole (plane lo hi samples).px
+unfolding plane
+plane-whole lo hi samples few = new-whole hi samples few
+
+pub plane-hi : (lo : ℤ) (hi samples : ℕ) → (plane lo hi samples).px.hi ≡ hi
+unfolding plane Rattle.pixels.specs.new
+plane-hi lo hi samples = refl

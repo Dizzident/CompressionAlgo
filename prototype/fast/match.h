@@ -12,6 +12,21 @@
 #if defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(DC_PLAIN)
 #define MX_SIMD 1
 #endif
+#ifndef MX_FAR
+#define MX_FAR 16             // that many bytes have to be the same
+#endif
+#ifndef MX_SPARSE
+#define MX_SPARSE 3           // one place in 4 is noted, chosen by its last 4 bytes
+#endif
+#ifndef MX_LATE
+#define MX_LATE 2
+#endif
+#ifndef MX_MOST
+#define MX_MOST 22
+#endif
+#ifndef MX_SURE
+#define MX_SURE 20
+#endif
 enum { MX_LEN = 4, MX_KEEP = 8, MX_MISS = 8, MX_COOL = 16384 };   // a match begins with 4 bytes; one of 8 is kept when it fails, until it has failed 8 times
 #include "auto.h"
 static uint8_t MX_NEXT[3][256][256];         // the first two learned from programs and text, and from programs; the third from text whose words are codes
@@ -22,7 +37,9 @@ typedef struct { int32_t at[12]; uint8_t is[12], spare[4]; } MxPlaces;
 typedef struct {                                      // the longest recent match, and whether its next byte is to be trusted
     MxPlaces *at, *line;                              // where each hash of MX_LEN bytes was last; the line for the next, by all but the newest of them
     int64_t ptr, ptr2;                                // ptr2: the last one that failed, as often only a name or a number was another
-    int len, ab, len2, miss;
+    int len, ab, len2, miss, fb;
+    uint32_t *far;                                    // where some hashes of MX_FAR bytes were last: 28 bits, and 4 more of the hash
+    uint64_t late[4];                                 // the hashes that are asked for MX_LATE bytes later, as the table takes long to come; 0: none
     Ctr e1[64 * 2], e2[65536], e3[256 * 64];
     float ew[64 * 4];
     uint32_t ehist;
@@ -38,9 +55,11 @@ static void mx_tables(void) {
     }
 }
 
-static void mx_match_init(MxMatch *m, int ab, void *at) {   // at: 2^ab places, all 0
+static void mx_match_init(MxMatch *m, int ab, void *at, int fb, void *far) {   // at: 2^ab places, all 0; far: 2^fb
     m->ab = ab;
     m->at = at;
+    m->fb = fb;
+    m->far = far;
     for (int i = 0; i < 128; i++) m->e1[i] = CTR_INIT;
     for (int i = 0; i < 65536; i++) m->e2[i] = CTR_INIT;
     for (int i = 0; i < 256 * 64; i++) m->e3[i] = CTR_INIT;
@@ -94,6 +113,38 @@ static __attribute__((always_inline)) inline void mx_learned(MxMatch *m, const M
 
 // The byte that the match before would have next, and how sure that is.
 static __attribute__((always_inline)) inline int mx_old(const MxMatch *m, const uint8_t *buf) { return m->len2 > 0 ? buf[m->ptr2] * 8 + 1 + (m->len2 >= 3) + (m->len2 >= 8) + (m->len2 >= 16) + (m->len2 >= 32) : 0; }
+// A match is with the latest place where the last 4 bytes were the same. In text there nearly always is one, and it hides an older place where far more is the same.
+#ifndef MX_YIELD
+#define MX_YIELD 14           // a match that has held for so long stays the first one, and a longer one becomes the second
+#endif
+#ifndef MX_TOLD
+#define MX_TOLD 48            // how far back two matches are compared
+#endif
+static int mx_same(const uint8_t *buf, int64_t p, int64_t end) {        // so many bytes before both are the same, up to MX_TOLD
+    const int most = p < MX_TOLD ? (int)p : MX_TOLD;
+    int k = 0;
+    while (k < most && buf[p - 1 - k] == buf[end - 1 - k]) k++;
+    return k;
+}
+static __attribute__((always_inline)) inline void mx_farther(MxMatch *m, const uint8_t *buf, int64_t end, uint64_t h) {
+    uint32_t *const place = &m->far[h >> (64 - m->fb)];
+    const uint32_t was = *place, check = (uint32_t)(h >> 4) << 28;
+    const int64_t p = was & ((1u << 28) - 1);
+    *place = check | (uint32_t)(end - MX_LATE);
+    if (!p || (was ^ check) >> 28 || m->len >= MX_FAR || memcmp(buf + p + MX_LATE - MX_FAR, buf + end - MX_FAR, MX_FAR)) return;
+    const int len = mx_same(buf, p + MX_LATE, end), now = m->len ? mx_same(buf, m->ptr, end) : 0;
+    if (now >= len) { m->len = now; return; }              // the match is as good, but was only counted from where it was found
+    if (m->len >= MX_YIELD) { if (m->len2 < len) { m->ptr2 = p + MX_LATE; m->len2 = len; m->miss = 0; } return; }
+    if (m->len >= MX_KEEP) { m->ptr2 = m->ptr; m->len2 = m->len; m->miss = 0; }
+    m->ptr = p + MX_LATE; m->len = len;
+}
+static __attribute__((always_inline)) inline uint64_t mx_farhash(const uint8_t *end) {
+    uint64_t v[2];
+    memcpy(v, end - 16, 16);
+    v[0] *= 0x9E3779B97F4A7C15ull;
+    v[1] = (v[0] ^ v[0] >> 32 ^ v[1]) * 0xC2B2AE3D27D4EB4Full;
+    return (v[1] ^ v[1] >> 29) * 0x165667B19E3779F9ull | 1;
+}
 // The matches after byte i, which was `byte`; c4 holds the last four bytes.
 static __attribute__((always_inline)) inline void mx_follow(MxMatch *m, const uint8_t *buf, int64_t i, int byte, uint32_t c4) {
     if (m->len2 > 0) {                                // the one before goes on after a wrong byte, until there are too many
@@ -111,6 +162,11 @@ static __attribute__((always_inline)) inline void mx_follow(MxMatch *m, const ui
         MxPlaces *const to = m->line;
         if (!m->len && to->is[k] == is && to->at[k] && !memcmp(buf + to->at[k] - MX_LEN, buf + i + 1 - MX_LEN, MX_LEN)) { m->len = MX_LEN; m->ptr = to->at[k]; }
         to->at[k] = (int32_t)(i + 1); to->is[k] = is;
+        const uint64_t due = m->late[(i - MX_LATE) & 3];
+        if (due && m->len < MX_SURE) mx_farther(m, buf, i + 1, due);
+        uint64_t soon = 0;
+        if (!(h >> 16 & MX_SPARSE) && i + 1 >= MX_FAR && i < 1 << 28 && m->len < MX_SURE) { soon = mx_farhash(buf + i + 1); __builtin_prefetch(&m->far[soon >> (64 - m->fb)], 1); }
+        m->late[i & 3] = soon;
     }
     m->line = &m->at[mx_mix((c4 & 0xffffff) * 0x9E3779B1u) >> (32 - m->ab + 4)];
     __builtin_prefetch(m->line, 1);

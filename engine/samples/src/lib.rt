@@ -1,0 +1,950 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers in columns, each foretold from those before it: a segment of `PATH_NUM` of `prototype/fast/fast.c`, as its decoder reads it.
+//! Three stages foretell a number, each from what the one before left over: weights that come with every 4096 rows; for numbers of at
+//! most 16 bits, two filters that learn as they go; and 16 more weights that learn from signs alone. What is left is coded bit by bit:
+//! how many bits it has, against how many the last ones had, and then those bits.
+
+mod curves;
+
+use curves::{RECIP, SQUASH, STRETCH};
+use steps::{make, Maker};
+
+/// So many rows have the same weights.
+pub const BLOCK: usize = 4096;
+
+// ---- whole numbers with a sign
+
+/// v as a number with a sign that has m values, half of them below 0.
+pub fn wrap(v: i64, m: u64) -> i64
+    requires { (0 < m) × (m ≤ 4611686018427387904) }
+    ensures { result ≡ specs.wrap v m }
+{
+    let u = v.cast_unsigned() % m;
+    if u < m / 2 { u as i64 } else { u as i64 - m as i64 }
+}
+
+/// How many bits v has.
+fn bits_of(v: u64) -> u32
+    ensures value { result ≡ specs.bits_of v }
+    ensures few { result ≤ 64 }
+{
+    64 - v.leading_zeros()
+}
+
+/// 1, 0 or -1.
+fn sign(v: i64) -> i32
+    ensures { result ≡ specs.sign v }
+{
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+/// v, but within 16 bits.
+fn short(v: i64) -> i16
+    ensures { result ≡ specs.short v }
+{
+    if v > 32767 {
+        32767
+    } else if v < -32768 {
+        -32768
+    } else {
+        v as i16
+    }
+}
+
+/// Half of 2 to the power of `shift`.
+fn half(shift: u32) -> i32
+    requires { shift < 16 }
+    ensures { result ≡ pos (2 ^ shift / 2) }
+{
+    ((1u32 << shift) / 2) as i32
+}
+
+// ---- a filter that learns
+
+/// The sum of what the last inputs say, each times its weight.
+fn heard(seen: &[i16], w: &[i16]) -> i32
+    requires { length seen.now ≡ length w.now }
+    ensures { result ≡ specs.heard seen.now w.now (length w.now) }
+{
+    let mut s: i32 = 0;
+    for k in 0..w.len() {
+        s = s.wrapping_add((seen[k] as i32).wrapping_mul(w[k] as i32));
+    }
+    s
+}
+
+/// Moves every weight by its step, times s.
+fn turn(w: &mut [i16], step: &[i16], s: i16)
+    requires { length step.now ≡ length w.old }
+    ensures value { w.new ≡ specs.turned w.old step.now s (length w.old) }
+    ensures long { length w.new ≡ length w.old }
+{
+    for k in 0..w.len() {
+        w[k] = w[k].wrapping_add(step[k].wrapping_mul(s));
+    }
+}
+
+/// How far a weight moves by an input of that size, where they were `avg` large.
+fn stride(far: u64, avg: u32) -> i16
+    ensures value { result ≡ specs.stride far avg }
+    ensures range { (pos 0 ≤ℤ result) × (result ≤ℤ pos 32) }
+{
+    let avg = avg as u64;
+    if far > avg * 3 {
+        32
+    } else if far > avg * 4 / 3 {
+        16
+    } else if far > 0 {
+        8
+    } else {
+        0
+    }
+}
+
+/// How large the inputs are, once there is one of size `far`.
+fn closer(avg: u32, far: u64) -> u32
+    requires { avg ≤ 16777216 }
+    ensures value { result ≡ specs.closer avg far }
+    ensures range { result ≤ 16777216 }
+{
+    let a = if far > 16777216 { 16777216 } else { far as u32 };
+    if a < avg { avg - (avg - a) / 16 } else { avg + (a - avg) / 16 }
+}
+
+/// Everything one place to the front, and v at the end.
+fn shove(l: &mut Vec<i16>, v: i16)
+    requires { 0 < length l.old }
+    ensures value { l.new ≡ specs.shoved l.old v }
+    ensures long { length l.new ≡ length l.old }
+{
+    l.remove(0);
+    l.push(v);
+}
+
+/// Halves what is at a place, rounding down.
+fn halve(l: &mut Vec<i16>, at: usize)
+    requires { at < length l.old }
+    ensures value { l.new ≡ specs.halved l.old at }
+    ensures long { length l.new ≡ length l.old }
+{
+    l[at] = l[at] >> 1;
+}
+
+/// Which way the weights go, if the filter was off by that.
+fn way(off: i64) -> i16
+    ensures { result ≡ specs.way off }
+{
+    if off > 0 { -1 } else if off < 0 { 1 } else { 0 }
+}
+
+/// The step of the newest input comes in, up or down by d, and three of the others get smaller.
+fn stepped(step: &mut Vec<i16>, v: i64, d: i16)
+    requires long { 16 ≤ length step.old }
+    requires small { (pos 0 ≤ℤ d) × (d ≤ℤ pos 32) }
+    ensures value { step.new ≡ specs.stepped step.old v d }
+    ensures long { length step.new ≡ length step.old }
+{
+    let n = step.len();
+    shove(step, if v < 0 { d } else { -d });
+    halve(step, n - 2);
+    halve(step, n - 3);
+    halve(step, n - 9);
+}
+
+/// Foretells its input from the last ones, each cut off at 16 bits, and moves every weight by a small step that depends on signs.
+#[derive(Drop)]
+pub struct Filter {
+    pub w: Vec<i16>,
+    pub seen: Vec<i16>,
+    pub step: Vec<i16>, // what each input adds to its weight, or takes from it
+    pub shift: u32,
+    pub avg: u32,       // how large the inputs are
+    ghost sized: { (length seen ≡ length w) × (length step ≡ length w) × (16 ≤ length w) },
+    ghost small: { (shift < 16) × (avg ≤ 16777216) },
+}
+
+impl Filter {
+    fn new(order: usize, shift: u32) -> Filter
+        requires { (16 ≤ order) × (shift < 16) }
+        ensures { result ≡ specs.deaf order shift }
+    {
+        Filter { w: vec![0; order], seen: vec![0; order], step: vec![0; order], shift, avg: 0 }
+    }
+
+    fn says(&self) -> i32
+        ensures { result ≡ specs.says self.now }
+    {
+        heard(&self.seen, &self.w).wrapping_add(half(self.shift)) >> self.shift
+    }
+
+    /// The input was v, and what the filter said was off by `off`.
+    fn learn(&mut self, v: i64, off: i64)
+        ensures { self.new ≡ specs.taught self.old v off }
+    {
+        turn(&mut self.w, &self.step, way(off));
+        let far = v.unsigned_abs();
+        stepped(&mut self.step, v, stride(far, self.avg));
+        self.avg = closer(self.avg, far);
+        shove(&mut self.seen, short(v));
+    }
+}
+
+// ---- the bits of what is left over
+
+/// What the next bit says of the number that is coded.
+#[derive(Clone, Copy)]
+pub enum Ask {
+    /// Nothing: the number is there.
+    Done,
+    /// Whether it has as many bits as expected.
+    Same,
+    /// Whether it has more, if not.
+    More,
+    /// Whether it has more or fewer by more than this.
+    Beyond(bool, u32),
+    /// A bit of it: how many it has, how many of those below the highest one are known, and what is there.
+    Below(u32, u32, u64),
+    /// Whether it is below 0.
+    Minus(u64),
+}
+
+/// A chance of 22 bits, and how often it was used, after a bit.
+fn eased(s: u32, bit: bool) -> u32
+    ensures { result ≡ specs.eased s bit }
+{
+    let n = s % 1024;
+    let p = (s / 1024) as u64;
+    let r = RECIP[if n < 255 { n as usize } else { 255 }] as u64;
+    let p = if bit { p + (4194303 - p) * r / 65536 } else { p.saturating_sub((p * r + 65535) / 65536) };
+    (if p > 4194303 { 4194303 } else { p as u32 }) * 1024 + if n < 255 { n + 1 } else { n }
+}
+
+/// A chance of 16 bits after a bit: a part of the way to it, 2^rate.
+fn drawn(s: u16, bit: bool, rate: u32) -> u16
+    requires { rate < 16 }
+    ensures { result ≡ specs.drawn s bit rate }
+{
+    if bit { s + ((65535 - s) >> rate) } else { s - (s >> rate) }
+}
+
+/// Teaches the counter at a place of a table.
+fn ease(t: &mut Vec<u32>, at: usize, bit: bool)
+    requires { at < length t.old }
+    ensures value { t.new ≡ specs.easier t.old at bit }
+    ensures long { length t.new ≡ length t.old }
+{
+    t[at] = eased(t[at], bit);
+}
+
+/// Teaches the chance at a place of a table.
+fn draw(t: &mut Vec<u16>, at: usize, bit: bool, rate: u32)
+    requires at { at < length t.old }
+    requires rate { rate < 16 }
+    ensures value { t.new ≡ specs.nudged t.old at bit rate }
+    ensures long { length t.new ≡ length t.old }
+{
+    t[at] = drawn(t[at], bit, rate);
+}
+
+/// The chance of a 1, of 4096.
+fn chance_of(s: u16) -> u32
+    ensures value { result ≡ specs.chance_of s }
+    ensures below { result < 4096 }
+{
+    let p = (s / 16) as u32;
+    if p < 1 {
+        1
+    } else if p > 4095 {
+        4095
+    } else {
+        p
+    }
+}
+
+/// What a counter says: a logarithm of how many times as likely a 1 is as a 0.
+fn pull(t: &[u32], at: usize) -> i32
+    requires { at < length t.now }
+    ensures { result ≡ specs.pull t.now at }
+{
+    STRETCH[(t[at] / 1048576) as usize] as i32
+}
+
+/// What two counters say together: s and t are what each says, and three weights stand from `at` on.
+fn balance(w: &[i32], at: usize, s: i32, t: i32) -> i64
+    requires { at + 2 < length w.now }
+    ensures { result ≡ specs.balance w.now at s t }
+{
+    let a = (w[at] as i64).wrapping_mul(s as i64);
+    let b = (w[at + 1] as i64).wrapping_mul(t as i64);
+    let c = (w[at + 2] as i64).wrapping_mul(256);
+    a.wrapping_add(b).wrapping_add(c)
+}
+
+/// The place of d in the table of chances.
+fn bound(d: i64) -> usize
+    ensures value { result ≡ specs.bound d }
+    ensures range { result < 4096 }
+{
+    if d < -2047 {
+        1
+    } else if d > 2047 {
+        4095
+    } else {
+        (d + 2048) as usize
+    }
+}
+
+/// The chance that two counters give together.
+fn mixed(w: &[i32], at: usize, s: i32, t: i32) -> u32
+    requires { at + 2 < length w.now }
+    ensures value { result ≡ specs.mixed w.now at s t }
+    ensures below { result < 4096 }
+{
+    let p = SQUASH[bound(balance(w, at, s, t) >> 16)];
+    if p < 1 {
+        1
+    } else if p > 4095 {
+        4095
+    } else {
+        p as u32
+    }
+}
+
+/// How far off a chance was, times how fast the weights learn.
+fn missed(p: u32, bit: bool) -> i32
+    requires { p < 4096 }
+    ensures { result ≡ specs.missed p bit }
+{
+    ((if bit { 4096 } else { 0 }) - p as i32) * 24
+}
+
+/// Moves a weight by what its counter said, times how far off the chance was.
+fn weigh(w: &mut [i32], at: usize, said: i32, e: i32)
+    requires { at < length w.old }
+    ensures value { w.new ≡ specs.weighed w.old at said e }
+    ensures long { length w.new ≡ length w.old }
+{
+    w[at] = w[at].wrapping_add(said.wrapping_mul(e) >> 16);
+}
+
+/// A number whose bits come one by one, and what foretells them.
+#[derive(Drop)]
+pub struct Rest {
+    pub a: Vec<u32>,   // chances by how large the numbers are
+    pub b: Vec<u32>,   // and by that, roughly, and by how far apart the two ways to foretell are
+    pub w: Vec<i32>,
+    pub top: Vec<u16>, // of the two bits below the highest one
+    pub sg: Vec<u16>,  // of the sign
+    pub last: i64,     // the number, once it is there, and until then the one before
+    pub at: usize,     // how large it is expected to be: 2 bits less than this
+    pub bt: usize,
+    pub side: usize,
+    pub ask: Ask,
+    ghost sized: { (length a ≡ 4096) × (length b ≡ 8192) × (length w ≡ 192) × (length top ≡ 16384) × (length sg ≡ 64) },
+    ghost small: { (at < 64) × (bt < 128) × (side < 64) },
+}
+
+/// The node of the tree that says how many bits the number has. The first two are for `Same` and `More`.
+fn node(up: bool, step: u32) -> usize
+    ensures value { result ≡ specs.node up step }
+    ensures range { result < 64 }
+{
+    (if up { 26 } else { 2 }) + if step < 23 { step as usize } else { 23 }
+}
+
+/// What to ask when the number has more bits than k0, or fewer, by `step` at least.
+fn beyond(k0: u32, up: bool, step: u32) -> Ask
+    requires { k0 ≤ 62 }
+    ensures { result ≡ specs.beyond k0 up step }
+{
+    if step < (if up { 63 - k0 } else { k0 }) {
+        Ask::Beyond(up, step)
+    } else {
+        known(if up { 63 } else { 0 })
+    }
+}
+
+/// What to ask when it has k bits.
+fn known(k: u32) -> Ask
+    ensures { result ≡ specs.known k }
+{
+    if k == 0 { Ask::Done } else { below(k, 0, 1) }
+}
+
+/// What to ask when i of its bits below the highest one are there.
+fn below(k: u32, i: u32, v: u64) -> Ask
+    ensures { result ≡ specs.below k i v }
+{
+    let k = if k < 63 { k } else { 63 };
+    if i < k.saturating_sub(1) { Ask::Below(k, i, v) } else { Ask::Minus(v) }
+}
+
+/// What comes after the first question, where k0 bits are expected.
+fn after_same(k0: u32, bit: bool) -> Ask
+    requires { k0 ≤ 61 }
+    ensures { result ≡ specs.after_same k0 bit }
+{
+    if bit { known(k0) } else if k0 == 0 { beyond(0, true, 1) } else { Ask::More }
+}
+
+/// What comes after the question whether the number has more bits than expected, or fewer, by more than `step`.
+fn after_beyond(k0: u32, up: bool, step: u32, bit: bool) -> Ask
+    requires { k0 ≤ 61 }
+    ensures { result ≡ specs.after_beyond k0 up step bit }
+{
+    let step = if step < 63 { step } else { 63 };
+    if bit { beyond(k0, up, step + 1) } else { known(if up { k0 + step } else { k0.saturating_sub(step) }) }
+}
+
+impl Rest {
+    /// How many bits are expected.
+    fn expected(&self) -> u32
+        ensures value { result ≡ specs.expected self.now }
+        ensures range { result ≤ 61 }
+    {
+        let k = self.at.saturating_sub(2);
+        if k < 61 { k as u32 } else { 61 }
+    }
+
+    /// The chance of one of the questions about how many bits there are.
+    fn asked(&self, node: usize) -> u32
+        requires { node < 64 }
+        ensures value { result ≡ specs.asked self.now node }
+        ensures below { result < 4096 }
+    {
+        mixed(&self.w, node * 3, pull(&self.a, self.at * 64 + node), pull(&self.b, self.bt * 64 + node))
+    }
+
+    /// And its answer.
+    fn answer(&mut self, node: usize, bit: bool)
+        requires { node < 64 }
+        ensures { self.new ≡ specs.answered self.old node bit }
+    {
+        let p = self.asked(node);
+        let e = missed(p, bit);
+        let i = self.at * 64 + node;
+        let j = self.bt * 64 + node;
+        weigh(&mut self.w, node * 3, pull(&self.a, i), e);
+        weigh(&mut self.w, node * 3 + 1, pull(&self.b, j), e);
+        weigh(&mut self.w, node * 3 + 2, 256, e);
+        ease(&mut self.a, i, bit);
+        ease(&mut self.b, j, bit);
+    }
+
+    fn new() -> Rest
+        ensures { result ≡ specs.fresh }
+    {
+        Rest {
+            a: vec![2147483648; 4096], b: vec![2147483648; 8192], w: evens(), top: vec![30000; 16384], sg: vec![32768; 64], last: 0, at: 0,
+            bt: 0, side: 0, ask: Ask::Done,
+        }
+    }
+
+    /// Where the chance of a bit below the highest one is.
+    fn spot(&self, k: u32, i: u32, v: u64) -> usize
+        ensures value { result ≡ specs.spot self.now k i v }
+        ensures range { result < 16384 }
+    {
+        self.at * 256 + (k % 64) as usize * 4 + (i % 2) as usize * 2 + (v % 2) as usize
+    }
+
+    /// Another number comes. at says how large it should be, and `apart` how far apart the two ways to foretell it are.
+    fn begin(&mut self, at: usize, apart: i64)
+        requires { at < 64 }
+        ensures { self.new ≡ specs.begun self.old at apart }
+    {
+        let far = bits_of(apart.unsigned_abs()) as usize;
+        let q = at / 4;
+        self.at = at;
+        self.bt = q * 8 + if far > 7 { 7 } else { far };
+        self.side = third(apart) * 3 + third(self.last) + 9 * if q < 6 { q } else { 6 };
+        self.ask = Ask::Same;
+    }
+
+    /// The chance that the next bit is a 1, or nothing if the number is there.
+    fn chance(&self) -> Option<u32>
+        ensures value { result ≡ specs.chance self.now }
+        ensures below { (p : ℕ) → result ≡ Some p → p < 4096 }
+    {
+        match self.ask {
+            Ask::Done => None,
+            Ask::Same => Some(self.asked(0)),
+            Ask::More => Some(self.asked(1)),
+            Ask::Beyond(up, step) => Some(self.asked(node(up, step))),
+            Ask::Below(k, i, v) => Some(if i < 2 { chance_of(self.top[self.spot(k, i, v)]) } else { 2048 }),
+            Ask::Minus(_) => Some(chance_of(self.sg[self.side])),
+        }
+    }
+
+    /// The next question. If there is none, the number is 0, since any other ends with its sign.
+    fn go(&mut self, ask: Ask)
+        ensures { self.new ≡ specs.gone self.old ask }
+    {
+        if is_done(ask) {
+            self.last = 0;
+        }
+        self.ask = ask;
+    }
+
+    /// One of its bits below the highest one is there.
+    fn deeper(&mut self, k: u32, i: u32, v: u64, bit: bool)
+        ensures { self.new ≡ specs.deeper self.old k i v bit }
+    {
+        if i < 2 {
+            let spot = self.spot(k, i, v);
+            draw(&mut self.top, spot, bit, 5);
+        }
+        self.ask = below(k, if i < 62 { i + 1 } else { 63 }, longer(v, bit));
+    }
+
+    /// Its sign is there.
+    fn signed(&mut self, v: u64, bit: bool)
+        ensures { self.new ≡ specs.signed self.old v bit }
+    {
+        draw(&mut self.sg, self.side, bit, 6);
+        self.last = with_sign(v, bit);
+        self.ask = Ask::Done;
+    }
+
+    fn learn(&mut self, bit: bool)
+        ensures { self.new ≡ specs.learned self.old bit }
+    {
+        let k0 = self.expected();
+        match self.ask {
+            Ask::Done => {}
+            Ask::Same => {
+                self.answer(0, bit);
+                self.go(after_same(k0, bit));
+            }
+            Ask::More => {
+                self.answer(1, bit);
+                self.go(beyond(k0, bit, 1));
+            }
+            Ask::Beyond(up, step) => {
+                self.answer(node(up, step), bit);
+                self.go(after_beyond(k0, up, step, bit));
+            }
+            Ask::Below(k, i, v) => self.deeper(k, i, v, bit),
+            Ask::Minus(v) => self.signed(v, bit),
+        }
+    }
+}
+
+/// v and one bit more.
+fn longer(v: u64, bit: bool) -> u64
+    ensures { result ≡ specs.longer v bit }
+{
+    v % 4611686018427387904 * 2 + if bit { 1 } else { 0 }
+}
+
+/// v, or that below 0.
+fn with_sign(v: u64, bit: bool) -> i64
+    ensures { result ≡ specs.with_sign v bit }
+{
+    let v = (v % 9223372036854775808) as i64;
+    if bit { -v } else { v }
+}
+
+fn is_done(ask: Ask) -> bool
+    ensures { result ≡ specs.is_done ask }
+{
+    match ask {
+        Ask::Done => true,
+        _ => false,
+    }
+}
+
+/// 0 for what is below 0, 1 for 0, and 2 for the rest.
+fn third(v: i64) -> usize
+    ensures value { result ≡ specs.third v }
+    ensures range { result ≤ 2 }
+{
+    if v < 0 { 0 } else if v == 0 { 1 } else { 2 }
+}
+
+/// The weights that every number begins with: both counters count half.
+fn evens() -> Vec<i32>
+    ensures value { result ≡ specs.evens 64 }
+    ensures long { length result ≡ 192 }
+{
+    let mut w = Vec::new();
+    for j in 0..64usize {
+        w.push(32768);
+        w.push(32768);
+        w.push(0);
+    }
+    w
+}
+
+// ---- a column
+
+/// The weights of a block of rows, for one column.
+#[derive(Drop)]
+pub struct Weights {
+    pub shift: u32,
+    pub own: Vec<i16>,    // those of the numbers before
+    pub others: Vec<i16>, // and those of the errors in the columns before
+    ghost small: { shift < 64 },
+}
+
+/// The sum of the first k numbers before the next, each times its weight.
+fn behind(own: &[i16], x: &[i64], k: usize) -> i64
+    requires { (k ≤ length own.now) × (k ≤ length x.now) }
+    ensures { result ≡ specs.behind own.now x.now k }
+{
+    let mut s: i64 = 0;
+    for j in 0..k {
+        s = s.wrapping_add((own[j] as i64).wrapping_mul(x[x.len() - 1 - j]));
+    }
+    s
+}
+
+/// The sum of the last errors of the first stage, each times its weight.
+fn leaned(lw: &[i32], le: &[i64]) -> i64
+    requires { (length lw.now ≡ 16) × (length le.now ≡ 16) }
+    ensures { result ≡ specs.leaned lw.now le.now 16 }
+{
+    let mut s: i64 = 0;
+    for k in 0..16 {
+        s = s.wrapping_add((lw[k] as i64).wrapping_mul(le[k]));
+    }
+    s
+}
+
+/// Moves each of those weights by 8, one way or the other: s is the sign of what was left over.
+fn swayed(lw: &mut [i32], le: &[i64], s: i32)
+    requires { (length lw.old ≡ 16) × (length le.now ≡ 16) }
+    ensures value { lw.new ≡ specs.swayed lw.old le.now s 16 }
+    ensures long { length lw.new ≡ 16 }
+{
+    for k in 0..16 {
+        lw[k] = lw[k].wrapping_add(s.wrapping_mul(8).wrapping_mul(sign(le[k])));
+    }
+}
+
+/// How far off a way to foretell was lately, once it was off by d.
+fn nearer(far: i64, d: i64) -> i64
+    ensures { result ≡ specs.nearer far d }
+{
+    let d = if d < 0 { 0i64.wrapping_sub(d) } else { d };
+    far.wrapping_add(d.wrapping_mul(16).wrapping_sub(far) >> 5)
+}
+
+/// How large the numbers are that are left over, once there is one of size `mag`.
+fn larger(avg: u32, mag: u64) -> u32
+    requires { avg ≤ 1073741824 }
+    ensures value { result ≡ specs.larger avg mag }
+    ensures range { result ≤ 1073741824 }
+{
+    let a = if mag > 67108864 { 67108864 } else { mag as u32 };
+    avg - avg / 8 + a * 2
+}
+
+/// What a number is taken to be before its bits come: by the first stage, what the filters add, and with the last stage's weights,
+/// without the filters and with them.
+#[derive(Clone, Copy)]
+pub struct Guess {
+    pub one: i64,
+    pub a: i32,
+    pub b: i32,
+    pub without: i64,
+    pub with: i64,
+    pub says: i64,
+}
+
+/// What it would be the other way.
+fn other(g: Guess) -> i64
+    ensures { result ≡ specs.other g }
+{
+    if g.says == g.with { g.without } else { g.with }
+}
+
+/// How many bits a number is expected to have, where the last ones were `avg` large.
+fn scale(avg: u32) -> usize
+    ensures value { result ≡ specs.scale avg }
+    ensures range { result < 64 }
+{
+    let at = bits_of((avg / 4) as u64) as usize;
+    if at > 63 { 63 } else { at }
+}
+
+/// A column: its numbers so far, and what foretells the next one.
+#[derive(Drop)]
+pub struct Column {
+    pub x: Vec<i64>,
+    pub weights: Vec<Weights>, // for each block of rows
+    pub long: Filter,
+    pub brief: Filter,
+    pub lw: Vec<i32>,          // the last stage's weights
+    pub le: Vec<i64>,          // and the last errors of the first one, the latest first
+    pub far: i64,              // how far off it was lately without the filters
+    pub far_with: i64,         // and with them
+    pub avg: u32,              // how large the numbers were lately that were left over, times 16
+    pub guess: Guess,
+    pub rest: Rest,
+    ghost sized: { (length lw ≡ 16) × (length le ≡ 16) × (avg ≤ 1073741824) },
+}
+
+impl Column {
+    fn new() -> Column
+        ensures { result ≡ specs.empty }
+    {
+        Column {
+            x: Vec::new(), weights: Vec::new(), long: Filter::new(256, 13), brief: Filter::new(32, 10), lw: vec![0; 16], le: vec![0; 16], far: 0, far_with: 0, avg: 256,
+            guess: Guess { one: 0, a: 0, b: 0, without: 0, with: 0, says: 0 }, rest: Rest::new(),
+        }
+    }
+
+    /// What the next number is taken to be, if the first stage says `one`.
+    fn guessed(&self, one: i64, filters: bool) -> Guess
+        ensures { result ≡ specs.guessed self.now one filters }
+    {
+        let without = one.wrapping_add(leaned(&self.lw, &self.le).wrapping_add(8192) >> 14);
+        let a = if filters { self.long.says() } else { 0 };
+        let b = if filters { self.brief.says() } else { 0 };
+        let with = without.wrapping_add(a as i64 + b as i64);
+        Guess { one, a, b, without, with, says: if filters && self.far_with <= self.far { with } else { without } }
+    }
+
+    /// Another number comes, which the first stage takes to be `one`.
+    fn begin(&mut self, one: i64, filters: bool)
+        ensures { self.new ≡ specs.expects self.old one filters }
+    {
+        let g = self.guessed(one, filters);
+        self.guess = g;
+        self.rest.begin(scale(self.avg), other(g).wrapping_sub(g.says));
+    }
+
+    /// The filters learn: the number was x, and the first stage was off by e.
+    fn tune(&mut self, x: i64, e: i64)
+        ensures { self.new ≡ specs.tuned self.old x e }
+    {
+        let d = e.wrapping_sub(self.guess.a as i64);
+        self.far = nearer(self.far, x.wrapping_sub(self.guess.without));
+        self.far_with = nearer(self.far_with, x.wrapping_sub(self.guess.with));
+        self.long.learn(e, d);
+        self.brief.learn(d, d.wrapping_sub(self.guess.b as i64));
+    }
+
+    /// What is left over of the number is known, and so is the number.
+    fn end(&mut self, m: u64, filters: bool)
+        requires { (0 < m) × (m ≤ 4611686018427387904) }
+        ensures { self.new ≡ specs.settled self.old m filters }
+    {
+        let r = self.rest.last;
+        let x = wrap(self.guess.says.wrapping_add(r), m);
+        let e = x.wrapping_sub(self.guess.one);
+        let avg = larger(self.avg, r.unsigned_abs());
+        if filters {
+            self.tune(x, e);
+        }
+        self.x.push(x);
+        self.avg = avg;
+        swayed(&mut self.lw, &self.le, sign(r));
+        self.le.remove(15);
+        self.le.insert(0, e);
+    }
+}
+
+// ---- all of them
+
+/// How many columns before column i it may lean on.
+fn before(i: usize) -> usize
+    ensures { result ≡ specs.before i }
+{
+    if i < 15 { i } else { 15 }
+}
+
+/// The numbers of a segment, row by row, and what foretells the next one.
+#[derive(Drop)]
+pub struct Table {
+    pub columns: Vec<Column>,
+    pub m: u64,        // how many values a number has
+    pub filters: bool, // whether the filters are used
+    pub col: usize,    // the next number's column
+    pub left: u64,     // how many numbers are to come
+    ghost there: { col < length columns },
+    ghost small: { (0 < m) × (m ≤ 4611686018427387904) × (left ≤ 1099511627776) },
+}
+
+/// The sum of the last errors of the first k columns before column i, each times its weight.
+fn beside(others: &[i16], columns: &[Column], i: usize, k: usize) -> i64
+    requires { (k ≤ length others.now) × (k ≤ i) × (i ≤ length columns.now) }
+    ensures { result ≡ specs.beside others.now columns.now i k }
+{
+    let mut s: i64 = 0;
+    for j in 0..k {
+        s = s.wrapping_add((others[j] as i64).wrapping_mul(columns[i - 1 - j].le[0]));
+    }
+    s
+}
+
+/// What the first stage takes the next number of column i to be.
+fn first(columns: &[Column], i: usize) -> i64
+    requires { i < length columns.now }
+    ensures { result ≡ specs.first columns.now i }
+{
+    let c = &columns[i];
+    let t = c.x.len();
+    if t / BLOCK >= c.weights.len() {
+        return 0;
+    }
+    let w = &c.weights[t / BLOCK];
+    let own = behind(&w.own, &c.x, if t < w.own.len() { t } else { w.own.len() });
+    let all = own.wrapping_add(beside(&w.others, columns, i, if i < w.others.len() { i } else { w.others.len() }));
+    all.wrapping_add(((1u64 << w.shift) / 2) as i64) >> w.shift
+}
+
+impl Table {
+    /// Finds out what the next number is taken to be.
+    fn look(&mut self)
+        ensures { self.new ≡ specs.looked self.old }
+    {
+        let one = first(&self.columns, self.col);
+        self.columns[self.col].begin(one, self.filters);
+    }
+
+    /// A number is there.
+    fn advance(&mut self)
+        ensures { self.new ≡ specs.advanced self.old }
+    {
+        self.columns[self.col].end(self.m, self.filters);
+        self.left = self.left.saturating_sub(1);
+        self.col = if self.col + 1 < self.columns.len() { self.col + 1 } else { 0 };
+        self.look();
+    }
+}
+
+impl Maker for Table {
+    ghost asks = { specs.asks };
+    ghost after = { specs.after };
+    ghost left = { specs.left };
+    ghost below = { λ it p is. specs.asks-below it p is };
+    ghost less = { λ it p b is. specs.after-less it p b is };
+
+    fn most(&self) -> u64 {
+        if self.left == 0 { 0 } else { (self.left - 1) * 133 + few(self.columns[self.col].rest.ask) }
+    }
+
+    fn next(&self) -> Option<u32> {
+        if self.left == 0 { None } else { self.columns[self.col].rest.chance() }
+    }
+
+    fn learn(&mut self, bit: bool) {
+        self.columns[self.col].rest.learn(bit);
+        if is_done(self.columns[self.col].rest.ask) {
+            self.advance();
+        }
+    }
+}
+
+/// How many bits a number may still take.
+fn few(ask: Ask) -> u64
+    ensures value { result ≡ specs.few ask }
+    ensures range { result ≤ 132 }
+{
+    match ask {
+        Ask::Done => 0,
+        Ask::Same => 132,
+        Ask::More => 131,
+        Ask::Beyond(_, step) => 66 + 64u64.saturating_sub(step as u64),
+        Ask::Below(k, i, _) => 2 + (if k < 63 { k as u64 } else { 63 }).saturating_sub(i as u64),
+        Ask::Minus(_) => 1,
+    }
+}
+
+/// So many weights of two bytes each, from `at` on.
+fn weights(d: &[u8], at: usize, count: usize) -> Vec<i16>
+    requires { (at + 2 * count ≤ length d.now) }
+    ensures value { result ≡ specs.weights (drop at d.now) count }
+{
+    let mut q = Vec::new();
+    for k in 0..count {
+        q.push((d[at + 2 * k] as u16 + d[at + 2 * k + 1] as u16 * 256).cast_signed());
+    }
+    q
+}
+
+/// The weights of a block for column i, and where they end. A byte that is missing counts as 0.
+fn head(d: &[u8], at: usize, order: usize, i: usize) -> Option<(Weights, usize)>
+    requires { (at ≤ length d.now) × (order ≤ 1073741824) }
+    ensures given { (w : types.Weights) (e : ℕ) → result ≡ Some (w, e) → (specs.headed order i (drop at d.now) ≡ Some (w, drop e d.now)) × (e ≤ length d.now) }
+    ensures refused { result ≡ None → specs.headed order i (drop at d.now) ≡ None }
+{
+    let v = if at < d.len() { d[at] } else { 0 };
+    let start = if at < d.len() { at + 1 } else { at };
+    let others = if v / 64 % 2 == 1 { before(i) } else { 0 };
+    prove! { specs.headed order i (drop at d.now) ≡ specs.placed d.now start order others v };
+    if order + others > (d.len() - start) / 2 {
+        return None;
+    }
+    let own = weights(d, start, order);
+    let more = weights(d, start + 2 * order, others);
+    Some((Weights { shift: (v % 64) as u32, own, others: more }, start + 2 * (order + others)))
+}
+
+/// The weights at the start of a segment, one after the other for `count` of the columns, from the first one on and round and round, and
+/// where they end.
+fn heads(d: &[u8], columns: &mut Vec<Column>, order: usize, count: usize) -> Option<usize>
+    requires { (0 < length columns.old) × (order ≤ 1073741824) }
+    ensures given {
+        (e : ℕ) → result ≡ Some e → (specs.lined order count columns.old 0 d.now ≡ Some (columns.new, drop e d.now)) × (e ≤ length d.now) × (0 < length columns.new)
+    }
+    ensures refused { result ≡ None → specs.lined order count columns.old 0 d.now ≡ None }
+{
+    let mut at = 0;
+    let mut i = 0;
+    let mut k = count;
+    'heads: while k > 0 {
+        let (w, e) = head(d, at, order, i)?;
+        columns[i].weights.push(w);
+        at = e;
+        i = if i + 1 < columns.len() { i + 1 } else { 0 };
+        k -= 1;
+    }
+    Some(at)
+}
+
+fn blank(count: usize) -> Vec<Column>
+    ensures { result ≡ specs.blank count }
+{
+    let mut columns = Vec::new();
+    for j in 0..count {
+        columns.push(Column::new());
+    }
+    columns
+}
+
+/// The numbers of each column.
+fn numbers(columns: Vec<Column>) -> Vec<Vec<i64>>
+    ensures { result ≡ specs.numbers columns }
+{
+    let mut all = Vec::new();
+    for c in columns {
+        let Column { x, .. } = c;
+        all.push(x);
+    }
+    all
+}
+
+/// `rows` rows of numbers that have m values, a list for each column. `order` says how many numbers before it each
+/// is foretold from.
+pub fn segment(d: &[u8], count: usize, order: usize, m: u64, rows: usize) -> Option<Vec<Vec<i64>>>
+    requires few { (1 ≤ count) × (count ≤ 64) × (order ≤ 64) × (rows ≤ 1073741824) }
+    requires width { (0 < m) × (m ≤ 4611686018427387904) }
+    ensures { result ≡ specs.segment count order m rows d.now }
+{
+    let mut columns = blank(count);
+    let at = heads(d, &mut columns, order, (rows + 4095) / BLOCK * count)?;
+    let mut table = Table { columns, m, filters: m <= 65536, col: 0, left: (rows * count) as u64 };
+    table.look();
+    match make(table, &d[at..]) {
+        Some(done) => {
+            let Table { columns, .. } = done;
+            Some(numbers(columns))
+        }
+        None => None,
+    }
+}

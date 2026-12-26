@@ -1,0 +1,227 @@
+-- Pictures whose channels come from hidden planes: whatever the packer says of these, the rows come back, as every pixel that is off can be mended.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use and-both, opened, some-same, when-true
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.choices.specs.Writing use stream-for
+from Rattle.grid.specs use
+    Good, Planes, at, decoded, filled, halves, halves_by, held, hidden, hidden_by, map, mapped, net_of, nth, pixels, planes_by, seen, small_ones, straight, ways, whichever, wholes
+from Rattle.grid.specs.Writing use Picture, Sound, Spans, decoded-back, made, widest
+from Rattle.grid.types use Shape
+use Rattle.lattice.specs as lattice
+from Rattle.lattice.specs.Writing use Few, Low, bits_of, picture-reach
+from Rattle.lattice.types use Halves, Map, Net, Others, Plane, Whole
+from Rattle.planes.specs.Writing use Changes, Short
+from Rattle.ranks.specs use Bytes
+from Rattle.reading.specs use after, follow, some, stream, value as number, when
+from Rattle.reading.specs.Writing use Numbers, put_stream, puts, some-back, stream-back
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.List use length
+from native.Nat use mul-le-mul, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the planes
+
+-- Planes as a packer may choose them: their ranges, their samples in these, and the changes of the predictor's weights in each band.
+pub record Drawn : Type 0 where
+  pub spans : Spans
+  pub sound : Sound spans
+  pub sample : ℕ → ℕ → ℕ
+  pub under : (j i : ℕ) → sample j i ≤ spans.most j
+  pub changes : ℕ → Changes
+  pub short : (k : ℕ) → Short (changes k)
+
+-- Bytes that tell of planes, and which ones.
+pub record Told (half : Bool) (m : Map) (w rows parts : ℕ) : Type 0 where
+  pub first : Plane
+  pub others : Others
+  pub net : Net
+  pub bytes : List ℕ
+  pub back : (tail : List ℕ) → whichever half m w rows parts (bytes ++ tail) ≡ Some (first, others, net, tail)
+  pub wide : net.w ≡ w
+  pub high : net.rows ≡ rows
+
+told-by : (d : Drawn) (count w rows parts : ℕ) → count ≤ 4 → w ≤ 32768 → rows ≤ 1073741824 → 1 ≤ parts →
+    (l : List ℕ) × ((tail : List ℕ) → decoded count w rows parts (l ++ tail) ≡ Some (made d.spans d.sample count 0 (rows * w), tail))
+told-by d count w rows parts few wide long part = decoded-back d.spans d.sound d.sample d.under d.changes d.short count w rows parts few wide long part
+
+-- Three whole planes.
+pub wholes-told : (d : Drawn) (m : Map) (w rows parts : ℕ) → w ≤ 32768 → rows ≤ 1073741824 → 1 ≤ parts → Told false m w rows parts
+unfolding wholes
+wholes-told d m w rows parts wide long part =
+    let t = told-by d 3 w rows parts omega wide long part in
+    let all = made d.spans d.sample 3 0 (rows * w) in
+    record {
+      first = nth all 0;
+      others = Whole (nth all 1) (nth all 2);
+      net = record { w = w; rows = rows; py = 0; px = 0 };
+      bytes = t.0;
+      back = λ tail. ap (λ x. follow x (λ all. Some (nth all.0 0, Whole (nth all.0 1) (nth all.0 2), record { w = w; rows = rows; py = 0; px = 0 }, all.1))) (t.1 tail);
+      wide = refl;
+      high = refl;
+    }
+
+-- One whole plane, and two of half the width and height. The seven numbers h say where these stand and how they are filled in.
+pub halves-told : (one two : Drawn) (h : List ℕ) → length h ≡ 7 → Numbers h → at h 0 ≤ 3 → ways h 1 ≡ true → ways h 4 ≡ true →
+    (m : Map) (w rows parts : ℕ) → 16 ≤ w → 32 ≤ rows → w ≤ 32768 → rows ≤ 1073741824 → 1 ≤ parts → Told true m w rows parts
+unfolding halves
+halves-told one two h seven small corner across down m w rows parts broad tall wide long part =
+    let cw = (w + 1 - at h 0 % 2) / 2 in
+    let ch = (rows + 1 - at h 0 / 2) / 2 in
+    let some_parts = cond (ltb 1 parts) ((parts + 1) / 2) 1 in
+    let a = told-by one 1 w rows parts omega wide long part in
+    let b = told-by two 2 cw ch some_parts omega (omega wide) (omega long) (some_part (ltb 1 parts)) in
+    let A = made one.spans one.sample 1 0 (rows * w) in
+    let B = made two.spans two.sample 2 0 (ch * cw) in
+    let net = net_of w rows (at h 0) in
+    let all = filled m h A B net in
+    let F : List Plane × List ℕ → Option Planes = λ one. follow (small_ones w rows parts h one.1) (λ two. Some (filled m h one.0 two.0 net two.1)) in
+    record {
+      first = (all []).0;
+      others = (all []).1;
+      net = net;
+      bytes = puts h ++ (a.0 ++ b.0);
+      back = λ tail.
+        ap (λ l. when (leb 16 w && leb 32 rows) (halves_by m w rows parts (some 7 [] l)))
+            (append_assoc (puts h) (a.0 ++ b.0) tail ∙ ap (λ l. puts h ++ l) (append_assoc a.0 b.0 tail))
+          ∙ when-true _ _ (both _ _ ((leb-eq-true_iff 16 w).1 broad) ((leb-eq-true_iff 32 rows).1 tall))
+          ∙ ap (λ k. halves_by m w rows parts (some k [] (puts h ++ (a.0 ++ (b.0 ++ tail))))) (sym seven)
+          ∙ ap (halves_by m w rows parts) (some-back h [] (a.0 ++ (b.0 ++ tail)) small)
+          ∙ when-true _ _ (both _ _ ((leb-eq-true_iff (at h 0) 3).1 corner) (both _ _ across down))
+          ∙ ap (λ x. follow x F) (a.1 (b.0 ++ tail))
+          ∙ ap (λ x. follow x (λ two. Some (filled m h A two.0 net two.1))) (b.1 tail);
+      wide = refl;
+      high = refl;
+    }
+  where
+    both : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+    both a b ea eb = ap (λ a. a && b) ea ∙ eb
+    some_part : (b : Bool) → 1 ≤ cond b ((parts + 1) / 2) 1
+    some_part true = omega part
+    some_part false = omega
+
+-- ---- the picture
+
+-- A map that is accepted has at most 4096 values for each plane.
+map-few : (h : List ℕ) (m : Map) → map h ≡ Some m → Few m
+unfolding map
+map-few h m e =
+    let one = opened _ _ m e in
+    let a = and-both _ _ one.0 in
+    let b = and-both _ _ a.1 in
+    let c = and-both _ _ b.1 in
+    let x = leb-eq-true_iff (at h 13) 4096 in
+    let y = leb-eq-true_iff (at h 15) 4096 in
+    let z = leb-eq-true_iff (at h 17) 4096 in
+    subst Few (some-same _ m one.1) (each (x.0 (last b.0)) (y.0 (last c.0)) (z.0 (last c.1)))
+  where
+    last : {p q r : Bool} → (p && (q && r)) ≡ true → r ≡ true
+    last {p} {q} {r} e = (and-both q r (and-both p (q && r) e).1).1
+    each : at h 13 ≤ 4096 → at h 15 ≤ 4096 → at h 17 ≤ 4096 → Few (mapped h)
+    each x y z zero = x
+    each x y z (suc zero) = y
+    each x y z (suc (suc zero)) = z
+    each x y z (suc (suc (suc i))) = omega
+
+bytes-low : (l : List ℕ) → Bytes l → Low l
+bytes-low [] h i = omega
+bytes-low (b ∷ l) h zero = h.0
+bytes-low (b ∷ l) h (suc i) = bytes-low l h.1 i
+
+hidden-back : (w rows parts : ℕ) → w ≤ 32768 → rows ≤ 1073741824 → (h : List ℕ) → length h ≡ 19 → Numbers h → (m : Map) → map h ≡ Some m → at h 18 ≤ 1 →
+    Told (eqb (at h 18) 1) m w rows parts → (tables_way fill_way : ℕ → Bool) (xs : List ℕ) → Low xs → length xs ≡ w * rows * 3 →
+    (l : List ℕ) × ((tail : List ℕ) → hidden w rows parts (l ++ tail) ≡ Some (xs, tail))
+unfolding hidden
+hidden-back w rows parts wide long h all small m good kind t tables_way fill_way xs low size =
+    let tree = lattice.picture m t.first t.others t.net in
+    let area : t.net.w * t.net.rows ≡ w * rows = ap (λ x. x * t.net.rows) t.wide ∙ ap (λ x. w * x) t.high in
+    let r = picture-reach m t.first t.others t.net (map-few h m good) tables_way fill_way xs low (size ∙ ap (λ n. n * 3) (sym area)) in
+    let s = stream-for (bits_of t.net) tree xs r in
+    let tall : t.net.rows ≤ 1073741824 = omega (t.high, long) in
+    let broad : t.net.w ≤ 32768 = omega (t.wide, wide) in
+    let half : t.net.rows / 2 + 1 ≤ 536870913 = omega tall in
+    let row : (t.net.w / 2 + 1) * 421 ≤ 6898085 = omega broad in
+    let cells : (t.net.rows / 2 + 1) * ((t.net.w / 2 + 1) * 421) ≤ 536870913 * 6898085 = mul-le-mul {n₂ = 536870913} {m₂ = 6898085} half row in
+    let pixels : t.net.w * t.net.rows ≤ 32768 * 1073741824 = mul-le-mul {n₂ = 32768} {m₂ = 1073741824} broad tall in
+    let short : length s.0 < 18446744073709551616 = omega (s.2, cells, pixels) in
+    let D : Planes → Option (List ℕ × List ℕ) =
+          λ p. follow (stream p.3) (λ d. follow (lattice.choices.decoded (lattice.picture m p.0 p.1 p.2) d.0) (λ out. Some (out, d.1))) in
+    ( puts h ++ (t.bytes ++ put_stream s.0)
+    , λ tail.
+        let l1 = t.bytes ++ (put_stream s.0 ++ tail) in
+        ap (λ l. hidden_by w rows parts (some 19 [] l)) (append_assoc (puts h) (t.bytes ++ put_stream s.0) tail ∙ ap (λ l. puts h ++ l) (append_assoc t.bytes (put_stream s.0) tail))
+          ∙ ap (λ k. hidden_by w rows parts (some k [] (puts h ++ l1))) (sym all)
+          ∙ ap (hidden_by w rows parts) (some-back h [] l1 small)
+          ∙ ap (λ x. follow x (λ m. when (leb (at h 18) 1) (planes_by w rows parts (h, l1) m))) good
+          ∙ when-true _ _ ((leb-eq-true_iff (at h 18) 1).1 kind)
+          ∙ ap (λ x. follow x D) (t.back (put_stream s.0 ++ tail))
+          ∙ ap (λ x. follow x (λ d. follow (lattice.choices.decoded tree d.0) (λ out. Some (out, d.1)))) (stream-back s.0 tail short)
+          ∙ ap (λ x. follow x (λ out. Some (out, tail))) s.1 )
+
+-- The rows of a picture come back from hidden planes, whatever the packer says that the decoder accepts: the map and how many values each plane has (h), the
+-- planes, what stands in the tables, and where pixels that were filled in are off.
+pub hidden-rows-back : (s : Shape) → Good s → s.count ≡ 3 → s.wide ≡ 1 → (xs : List ℕ) → Picture s.count s.wide (s.rows * s.w) xs → (h : List ℕ) → length h ≡ 19 → Numbers h →
+    (m : Map) → map h ≡ Some m → at h 18 ≤ 1 → Told (eqb (at h 18) 1) m s.w s.rows s.parts → (tables_way fill_way : ℕ → Bool) →
+    (l : List ℕ) × ((tail : List ℕ) → pixels s (l ++ tail) ≡ Some (xs, tail))
+unfolding pixels
+hidden-rows-back s g three byte xs p h all small m good kind t tables_way fill_way =
+    let size : length xs ≡ s.w * s.rows * 3 =
+          p.long ∙ ap (λ c. s.rows * s.w * (c * s.wide)) three ∙ ap (λ b. s.rows * s.w * (3 * b)) byte ∙ ap (λ n. n * 3) (mul_comm s.rows s.w) in
+    let r = hidden-back s.w s.rows s.parts g.wide_most g.few h all small m good kind t tables_way fill_way xs (bytes-low xs p.bytes) size in
+    let H : Bool → Bool → List ℕ → Option (List ℕ × List ℕ) =
+          λ a b l. cond (a && b) (cond (eqb (number l % 4294967296) 0) (seen s (after l)) (hidden s.w s.rows s.parts (after l))) (seen s l) in
+    ( put 1 ++ r.0
+    , λ tail.
+        let l1 = r.0 ++ tail in
+        let l = put 1 ++ l1 in
+        ap (H (eqb s.count 3) (eqb s.wide 1)) (append_assoc (put 1) r.0 tail)
+          ∙ ap (λ a. H a (eqb s.wide 1) l) ((eqb-eq-true_iff s.count 3).1 three)
+          ∙ ap (λ b. H true b l) ((eqb-eq-true_iff s.wide 1).1 byte)
+          ∙ ap (λ v. cond (eqb (v % 4294967296) 0) (seen s (after l)) (hidden s.w s.rows s.parts (after l))) (value-put 1 l1 omega)
+          ∙ ap (hidden s.w s.rows s.parts) (after-put 1 l1 omega)
+          ∙ r.1 tail )
+
+-- ---- that there are such choices
+
+-- Planes of zeros.
+flat : Drawn
+unfolding widest
+flat =
+    record {
+      spans = widest;
+      sound = record { fits = λ j. omega };
+      sample = λ j i. 0;
+      under = λ j i. omega;
+      changes = λ b y d k. 0;
+      short = λ b y d k. omega;
+    }
+
+-- A map to nothing but one value for each plane, and which kind of planes there is.
+plain : ℕ → List ℕ
+plain kind = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, kind ]
+
+plain-small : (kind : ℕ) → kind ≤ 1 → Numbers (plain kind)
+unfolding plain
+plain-small kind few =
+    (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega, (omega few, tt)))))))))))))))))))
+
+-- Every picture of three channels comes back from three whole planes.
+pub hidden-wholes : (s : Shape) → Good s → s.count ≡ 3 → s.wide ≡ 1 → (xs : List ℕ) → Picture s.count s.wide (s.rows * s.w) xs →
+    (l : List ℕ) × ((tail : List ℕ) → pixels s (l ++ tail) ≡ Some (xs, tail))
+unfolding plain map straight
+hidden-wholes s g three byte xs p =
+    let m = mapped (plain 0) in
+    hidden-rows-back s g three byte xs p (plain 0) refl (plain-small 0 omega) m refl omega (wholes-told flat m s.w s.rows s.parts g.wide_most g.few g.part) (λ i. true) (λ i. true)
+
+-- And every one that is large enough from one whole plane and two of half its width and height.
+pub hidden-halves : (s : Shape) → Good s → s.count ≡ 3 → s.wide ≡ 1 → 16 ≤ s.w → 32 ≤ s.rows → (xs : List ℕ) → Picture s.count s.wide (s.rows * s.w) xs →
+    (l : List ℕ) × ((tail : List ℕ) → pixels s (l ++ tail) ≡ Some (xs, tail))
+unfolding plain map straight
+hidden-halves s g three byte broad tall xs p =
+    let m = mapped (plain 1) in
+    let h = [ 0, 0, 0, 0, 0, 0, 0 ] in
+    hidden-rows-back s g three byte xs p (plain 1) refl (plain-small 1 omega) m refl omega
+      (halves-told flat flat h refl (omega, (omega, (omega, (omega, (omega, (omega, (omega, tt))))))) omega refl refl m s.w s.rows s.parts broad tall g.wide_most g.few g.part) (λ i. true) (λ i. true)

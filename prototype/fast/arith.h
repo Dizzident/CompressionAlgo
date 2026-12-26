@@ -140,7 +140,7 @@ AR_IN uint32_t ar_next(const Arith *m) { return m->at < m->len ? (uint32_t)(uint
 // other contexts know as well? Two windows tell.
 static int ar_share(const uint8_t *in, int64_t n) {
     enum { W = 1 << 13 };
-    Arith *m = malloc(sizeof *m);
+    Arith *m = got(aligned_alloc(64, (sizeof *m + 63) / 64 * 64));
     int64_t right = 0, all = 0;
     for (int k = 0; k < 2 && (!k || n >= 4 * W); k++) {
         const int64_t w = n < W ? n : W;

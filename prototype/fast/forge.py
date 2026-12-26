@@ -104,6 +104,19 @@ def noise(g, size: int) -> bytes:
     return g.bytes(size)
 
 
+def repeated(g, size: int) -> bytes:
+    """Noise in which some stretches come again, near or far, short or long. Some of them run into themselves."""
+    out = bytearray(noise(g, max(64, size // 4)))
+    while len(out) < size:
+        if g.random() < 0.5:
+            out += noise(g, int(2 ** g.uniform(0, 12)))
+        else:
+            start = len(out) - int(2 ** g.uniform(0, np.log2(len(out))))
+            for i in range(int(2 ** g.uniform(2, 11))):
+                out.append(out[start + i])
+    return bytes(out)
+
+
 def runs(g, size: int) -> bytes:
     return b"".join(bytes([int(g.integers(0, 256))]) * int(g.integers(1, 400)) for _ in range(size // 200 + 1))
 
@@ -759,7 +772,7 @@ def cosines(g, size: int) -> bytes:
     return out
 
 
-KINDS = [rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines]
+KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines]
 
 
 def make(seed: int, number: int, kind: str = "") -> bytes:

@@ -1,0 +1,262 @@
+-- The bits of what is left over of a number, as `numres_code` of prototype/fast/fast.c writes them, and that they come back.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.coder64.specs use num
+from Rattle.samples.specs use
+    after_beyond, after_same, asked, below, beyond, chance_on, deeper, expected, gone, answered, is_done, known, learned, learned_on, longer, node, signed, with_sign
+from Rattle.samples.types use Ask, Below, Beyond, Done, Minus, More, Rest, Same
+from Rattle.steps.specs use digit-num, digits, digits-grow, final, final-append, size, size-most, size-top
+from RattleGenerated.Prelude use ⊤, inl, inr, pos, ℤ, ◌⊎◌
+from RattleIntegers.Integer use neg_ℤ
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use div-le_self, div-div-eq-div-mul, mod-eq_of_lt, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what is written
+
+-- The bits of v below its highest one, where it has k, and whether it is below 0. Of a 0 nothing.
+abbrev pub low_bits : ℕ → ℕ → Bool → List Bool
+low_bits k v neg = cond (eqb k 0) [] (digits v (k - 1) ++ [ neg ])
+
+-- That it is not `step` bits off, one more, and so on up to the d that it is off. If that is as much as there is, the last question isn't asked.
+abbrev pub far_bits : ℕ → ℕ → ℕ → List Bool
+far_bits zero d step = []
+far_bits (suc f) d step = ltb step d ∷ cond (ltb step d) (far_bits f d (step + 1)) []
+
+-- Which way it is off, unless that is clear, and how far.
+abbrev pub off_bits : ℕ → ℕ → List Bool
+off_bits k0 k =
+    let up = ltb k0 k in
+    let far = far_bits (cond up (63 - k0) k0 - 1) (cond up (k - k0) (k0 - k)) 1 in
+    cond (eqb k0 0) far (up ∷ far)
+
+abbrev pub size_bits : ℕ → ℕ → List Bool
+size_bits k0 k = eqb k k0 ∷ cond (eqb k k0) [] (off_bits k0 k)
+
+-- The number is v, or that below 0.
+unfoldable pub residue_bits : ℕ → ℕ → Bool → List Bool
+residue_bits k0 v neg = size_bits k0 (size 63 v) ++ low_bits (size 63 v) v neg
+
+pub residue-some : (k0 v : ℕ) (neg : Bool) → (b : Bool) × (bs : List Bool) × (residue_bits k0 v neg ≡ b ∷ bs)
+unfolding residue_bits
+residue-some k0 v neg = (eqb (size 63 v) k0, cond (eqb (size 63 v) k0) [] (off_bits k0 (size 63 v)) ++ low_bits (size 63 v) v neg, refl)
+
+-- ---- that it is asked for, and comes back
+
+-- Before each of these bits the number isn't there yet.
+abbrev pub Goes : Rest → List Bool → Type 0
+Goes r [] = ⊤
+Goes r (b ∷ bs) = (is_done r.ask ≡ false) × Goes (learned r b) bs
+
+goes-append : (cs bs : List Bool) (r : Rest) → Goes r cs → Goes (final learned r cs) bs → Goes r (cs ++ bs)
+goes-append [] bs r c g = g
+goes-append (x ∷ cs) bs r c g = (c.0, goes-append cs bs (learned r x) c.1 g)
+
+abbrev pub Ended : Rest → ℕ → Bool → Type 0
+Ended r v neg = (is_done r.ask ≡ true) × (r.last ≡ cond neg (neg_ℤ (pos v)) (pos v))
+
+-- Nothing is left over of a number that needs no more bits after its size.
+Quiet : Rest → Type 0
+Quiet r = is_done r.ask ≡ true → r.last ≡ pos 0
+
+Both : Rest → List Bool → ℕ → Bool → Type 0
+Both r bs v neg = Goes r bs × Ended (final learned r bs) v neg
+
+both-append : (cs bs : List Bool) (r : Rest) (v : ℕ) (neg : Bool) → Goes r cs → Both (final learned r cs) bs v neg → Both r (cs ++ bs) v neg
+unfolding Both
+both-append cs bs r v neg g h =
+    (goes-append cs bs r g h.0, subst (λ (r : Rest). Ended r v neg) (sym (final-append learned cs bs r)) h.1)
+
+-- What comes next hangs on the question only.
+next-ask : (r : Rest) (b : Bool) (a : Ask) → r.ask ≡ a → (learned r b).ask ≡ (learned_on r b a).ask
+next-ask r b a e = ap (λ a. (learned_on r b a).ask) e
+
+next-at : (r : Rest) (b : Bool) → (learned r b).at ≡ r.at
+unfolding answered deeper learned_on signed
+next-at r b = go r.ask
+  where
+    go : (a : Ask) → (learned_on r b a).at ≡ r.at
+    go Done = refl
+    go Same = refl
+    go More = refl
+    go (Beyond up step) = refl
+    go (Below k i v) = refl
+    go (Minus v) = refl
+
+next-expected : (r : Rest) (b : Bool) (k0 : ℕ) → expected r ≡ k0 → expected (learned r b) ≡ k0
+next-expected r b k0 e = ap (λ at. min (at - 2) 61) (next-at r b) ∙ e
+
+-- ---- the bits below the highest one, and the sign
+
+low-back : (m : ℕ) (r : Rest) (v k : ℕ) (neg : Bool) → k ≤ 63 → v < 9223372036854775808 → m + 1 ≤ k → r.ask ≡ below k (k - 1 - m) (v / 2 ^ m) →
+    Both r (digits v m ++ [ neg ]) v neg
+unfolding Both deeper learned_on signed
+low-back zero r v k neg few small some e =
+    let k' : min k 63 ≡ k = omega few in
+    let last' : ltb (k - 1 - 0) (min k 63 - 1) ≡ false = (ltb-eq-false_iff (k - 1 - 0) (min k 63 - 1)).1 (omega k') in
+    let ask : r.ask ≡ Minus v = e ∙ ap (λ b. cond b (Below (min k 63) (k - 1 - 0) (v / 1)) (Minus (v / 1))) last' ∙ ap Minus omega in
+    let same : v % 9223372036854775808 ≡ v = mod-eq_of_lt small in
+    ((ap is_done ask, tt), (ap is_done (next-ask r neg (Minus v) ask),
+     ap (λ a. (learned_on r neg a).last) ask ∙ ap (λ v. cond neg (neg_ℤ (pos v)) (pos v)) same))
+low-back (suc m) r v k neg few small some e =
+    let i = k - 1 - suc m in
+    let u = v / 2 ^ suc m in
+    let b = eqb (v / 2 ^ m % 2) 1 in
+    let k' : min k 63 ≡ k = omega few in
+    let more : ltb i (min k 63 - 1) ≡ true = (ltb-eq-true_iff i (min k 63 - 1)).1 (omega (k', some)) in
+    let ask : r.ask ≡ Below k i u = e ∙ ap (λ b. cond b (Below (min k 63) i u) (Minus u)) more ∙ ap (λ k. Below k i u) k' in
+    let half : u < 4611686018427387904 =
+          let two : u ≡ v / 2 / 2 ^ m = ap (λ x. v / x) omega ∙ sym (div-div-eq-div-mul v 2 (2 ^ m)) in omega (two, div-le_self (v / 2) (2 ^ m), small) in
+    let i' : min (i + 1) 63 ≡ k - 1 - m = omega (few, some) in
+    let u' : longer u b ≡ v / 2 ^ m =
+          ap (λ x. x * 2 + num b) (mod-eq_of_lt half) ∙ ap (λ x. u * 2 + x) (digit-num (v / 2 ^ m)) ∙ digits-grow v m in
+    let next : (learned r b).ask ≡ below k (k - 1 - m) (v / 2 ^ m) = next-ask r b (Below k i u) ask ∙ ap (λ i. below k i (longer u b)) i' ∙ ap (below k (k - 1 - m)) u' in
+    let h = low-back m (learned r b) v k neg few small (omega some) next in
+    ((ap is_done ask, h.0), h.1)
+
+-- What is known of v and k.
+Sized : ℕ → ℕ → Type 0
+Sized v k = ((v ≡ 0) × (k ≡ 0)) ⊎ ((m : ℕ) × (k ≡ suc m) × (v / 2 ^ m ≡ 1))
+
+known-back : (r : Rest) (v k : ℕ) (neg : Bool) → k ≤ 63 → v < 9223372036854775808 → Sized v k → (v ≡ 0 → neg ≡ false) → Quiet r → r.ask ≡ known k →
+    Both r (low_bits k v neg) v neg
+unfolding Both Quiet Sized
+known-back r v k neg few small (inl h) none quiet e =
+    let ask : r.ask ≡ Done = e ∙ ap known h.1 in
+    let done : is_done r.ask ≡ true = ap is_done ask in
+    let bits : low_bits k v neg ≡ [] = ap (λ k. low_bits k v neg) h.1 in
+    subst (λ bs. Both r bs v neg) (sym bits)
+      (tt, (done, quiet done ∙ ap (λ v. pos v) (sym h.0) ∙ ap (λ b. cond b (neg_ℤ (pos v)) (pos v)) (sym (none h.0))))
+known-back r v k neg few small (inr (m, ek, top)) none quiet e =
+    let some = (eqb-eq-false_iff k 0).1 (λ z. omega (z, ek)) in
+    let bits : low_bits k v neg ≡ digits v m ++ [ neg ] =
+          ap (λ b. cond b [] (digits v (k - 1) ++ [ neg ])) some ∙ ap (λ m. digits v m ++ [ neg ]) (let z : k - 1 ≡ m = omega ek in z) in
+    let ask : r.ask ≡ below k (k - 1 - m) (v / 2 ^ m) =
+          e ∙ ap (λ b. cond b Done (below k 0 1)) some ∙ ap (λ i. below k i 1) (let z : 0 ≡ k - 1 - m = omega ek in z)
+            ∙ ap (below k (k - 1 - m)) (sym top) in
+    subst (λ bs. Both r bs v neg) (sym bits) (low-back m r v k neg few small (omega ek) ask)
+
+-- ---- how many bits it has
+
+quiet-gone : (r : Rest) (a : Ask) → Quiet (gone r a)
+unfolding Quiet
+quiet-gone r a h = ap (λ b. cond b (pos 0) r.last) h
+
+quiet-same : (r : Rest) (b : Bool) → r.ask ≡ Same → Quiet (learned r b)
+unfolding learned_on
+quiet-same r b e = subst Quiet (sym (ap (learned_on r b) e)) (quiet-gone (answered r 0 b) (after_same (expected r) b))
+
+quiet-more : (r : Rest) (b : Bool) → r.ask ≡ More → Quiet (learned r b)
+unfolding learned_on
+quiet-more r b e = subst Quiet (sym (ap (learned_on r b) e)) (quiet-gone (answered r 1 b) (beyond (expected r) b 1))
+
+quiet-beyond : (r : Rest) (b up : Bool) (step : ℕ) → r.ask ≡ Beyond up step → Quiet (learned r b)
+unfolding learned_on
+quiet-beyond r b up step e = subst Quiet (sym (ap (learned_on r b) e)) (quiet-gone (answered r (node up step) b) (after_beyond (expected r) up step b))
+
+-- One bit more in front.
+one-more : (r : Rest) (b : Bool) (bs : List Bool) (v : ℕ) (neg : Bool) → is_done r.ask ≡ false → Both (learned r b) bs v neg → Both r (b ∷ bs) v neg
+unfolding Both
+one-more r b bs v neg wait h = ((wait, h.0), h.1)
+
+-- What a number of bits is off by at most.
+abbrev room : ℕ → Bool → ℕ
+room k0 up = cond up (63 - k0) k0
+
+room-most : (k0 : ℕ) (up : Bool) → k0 ≤ 61 → room k0 up ≤ 63
+room-most k0 true h = omega
+room-most k0 false h = omega h
+
+farthest : (k0 d : ℕ) (up : Bool) → k0 ≤ 61 → d ≡ room k0 up → cond up 63 0 ≡ cond up (k0 + d) (k0 - d)
+farthest k0 d true h e = omega (h, e)
+farthest k0 d false h e = omega (h, e)
+
+far-back : (f : ℕ) (r : Rest) (v k : ℕ) (neg up : Bool) (step d k0 : ℕ) → k ≤ 63 → v < 9223372036854775808 → Sized v k → (v ≡ 0 → neg ≡ false) → Quiet r →
+    expected r ≡ k0 → k0 ≤ 61 → step ≤ d → step + f ≡ room k0 up → d ≤ room k0 up → k ≡ cond up (k0 + d) (k0 - d) → r.ask ≡ beyond k0 up step →
+    Both r (far_bits f d step ++ low_bits k v neg) v neg
+unfolding learned_on
+far-back zero r v k neg up step d k0 few small sized none quiet ek0 low le all most is e =
+    let last' : ltb step (room k0 up) ≡ false = (ltb-eq-false_iff step (room k0 up)).1 (omega all) in
+    known-back r v k neg few small sized none quiet
+      (e ∙ ap (λ b. cond b (Beyond up step) (known (cond up 63 0))) last' ∙ ap known (farthest k0 d up low (omega (le, all, most)) ∙ sym is))
+far-back (suc f) r v k neg up step d k0 few small sized none quiet ek0 low le all most is e =
+    go (ltb step d) refl (λ s. far-back f s v k neg up (step + 1) d k0 few small sized none)
+  where
+    ask : r.ask ≡ Beyond up step
+    ask = e ∙ ap (λ b. cond b (Beyond up step) (known (cond up 63 0))) ((ltb-eq-true_iff step (room k0 up)).1 (omega all))
+    step' : min step 63 ≡ step
+    step' = omega (all, room-most k0 up low)
+    go : (b : Bool) → ltb step d ≡ b →
+        ((s : Rest) → Quiet s → expected s ≡ k0 → k0 ≤ 61 → step + 1 ≤ d → step + 1 + f ≡ room k0 up → d ≤ room k0 up → k ≡ cond up (k0 + d) (k0 - d) →
+          s.ask ≡ beyond k0 up (step + 1) → Both s (far_bits f d (step + 1) ++ low_bits k v neg) v neg) →
+        Both r ((b ∷ cond b (far_bits f d (step + 1)) []) ++ low_bits k v neg) v neg
+    go true on back =
+        one-more r true (far_bits f d (step + 1) ++ low_bits k v neg) v neg (ap is_done ask)
+          (back (learned r true) (quiet-beyond r true up step ask) (next-expected r true k0 ek0) low
+            (omega ((ltb-eq-true_iff step d).0 on)) (omega all) most is
+            (next-ask r true (Beyond up step) ask ∙ ap (λ k0. beyond k0 up (min step 63 + 1)) ek0 ∙ ap (λ s. beyond k0 up (s + 1)) step'))
+    go false on back =
+        let same : step ≡ d = omega (le, (ltb-eq-false_iff step d).0 on) in
+        one-more r false (low_bits k v neg) v neg (ap is_done ask)
+          (known-back (learned r false) v k neg few small sized none (quiet-beyond r false up step ask)
+            (next-ask r false (Beyond up step) ask ∙ ap (λ k0. known (cond up (k0 + min step 63) (k0 - min step 63))) ek0
+              ∙ ap (λ s. known (cond up (k0 + s) (k0 - s))) (step' ∙ same) ∙ ap known (sym is)))
+
+size-back : (r : Rest) (v k : ℕ) (neg : Bool) (k0 : ℕ) → k ≤ 63 → v < 9223372036854775808 → Sized v k → (v ≡ 0 → neg ≡ false) → expected r ≡ k0 → r.ask ≡ Same →
+    Both r (size_bits k0 k ++ low_bits k v neg) v neg
+unfolding learned_on
+size-back r v k neg k0 few small sized none ek0 ask = go (eqb k k0) refl
+  where
+    low : k0 ≤ 61
+    low = omega ek0
+    up : Bool
+    up = ltb k0 k
+    d : ℕ
+    d = cond up (k - k0) (k0 - k)
+    far : List Bool
+    far = far_bits (room k0 up - 1) d 1
+    facts : (u : Bool) → ltb k0 k ≡ u → k ≢ k0 →
+        (1 ≤ cond u (k - k0) (k0 - k)) × (1 + (room k0 u - 1) ≡ room k0 u) × (cond u (k - k0) (k0 - k) ≤ room k0 u)
+          × (k ≡ cond u (k0 + cond u (k - k0) (k0 - k)) (k0 - cond u (k - k0) (k0 - k)))
+    facts true is other = let lt = (ltb-eq-true_iff k0 k).0 is in (omega lt, omega low, omega few, omega lt)
+    facts false is other = let le = (ltb-eq-false_iff k0 k).0 is in (omega (le, other), omega (le, other), omega, omega le)
+    -- From the first question on that is about how far it is off.
+    on : (s : Rest) → k ≢ k0 → Quiet s → expected s ≡ k0 → s.ask ≡ beyond k0 up 1 → Both s (far ++ low_bits k v neg) v neg
+    on s other quiet es e =
+        let h = facts up refl other in
+        far-back (room k0 up - 1) s v k neg up 1 d k0 few small sized none quiet es low h.0 h.1 h.2 h.3 e
+    go : (b : Bool) → eqb k k0 ≡ b → Both r ((b ∷ cond b [] (off_bits k0 k)) ++ low_bits k v neg) v neg
+    go true is =
+        one-more r true (low_bits k v neg) v neg (ap is_done ask)
+          (known-back (learned r true) v k neg few small sized none (quiet-same r true ask)
+            (next-ask r true Same ask ∙ ap known (ek0 ∙ sym ((eqb-eq-true_iff k k0).0 is))))
+    go false is = one-more r false (off_bits k0 k ++ low_bits k v neg) v neg (ap is_done ask) (way (eqb k0 0) refl)
+      where
+        other : k ≢ k0
+        other = (eqb-eq-false_iff k k0).0 is
+        s : Rest
+        s = learned r false
+        es : expected s ≡ k0
+        es = next-expected r false k0 ek0
+        next : s.ask ≡ cond (eqb k0 0) (beyond 0 true 1) More
+        next = next-ask r false Same ask ∙ ap (λ k0. cond (eqb k0 0) (beyond 0 true 1) More) ek0
+        way : (z : Bool) → eqb k0 0 ≡ z → Both s (cond z far (up ∷ far) ++ low_bits k v neg) v neg
+        way true z =
+            let none' : k0 ≡ 0 = (eqb-eq-true_iff k0 0).0 z in
+            let up' : up ≡ true = (ltb-eq-true_iff k0 k).1 (omega (none', other)) in
+            on s other (quiet-same r false ask) es
+              (next ∙ ap (λ z. cond z (beyond 0 true 1) More) z ∙ ap (λ k. beyond k true 1) (sym none') ∙ ap (λ u. beyond k0 u 1) (sym up'))
+        way false z =
+            let more : s.ask ≡ More = next ∙ ap (λ z. cond z (beyond 0 true 1) More) z in
+            one-more s up (far ++ low_bits k v neg) v neg (ap is_done more)
+              (on (learned s up) other (quiet-more s up more) (next-expected s up k0 es) (next-ask s up More more ∙ ap (λ k. beyond k up 1) es))
+
+-- A number's bits are all taken, and then the number is there.
+pub residue-back : (r : Rest) (v : ℕ) (neg : Bool) → v < 9223372036854775808 → (v ≡ 0 → neg ≡ false) → r.ask ≡ Same →
+    let bs = residue_bits (expected r) v neg in Goes r bs × Ended (final learned r bs) v neg
+unfolding Both Sized residue_bits
+residue-back r v neg small none ask = size-back r v (size 63 v) neg (expected r) (size-most 63 v) small (size-top 63 v small) none refl ask
+

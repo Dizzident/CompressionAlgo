@@ -1,0 +1,212 @@
+-- What `given` promises: as many bytes come out as are asked for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Format use after, follow, number, value, when
+from Rattle.blocks.specs.Steps use after-at, and-both, opened, some-same, when-true
+from Rattle.blocks.specs.Theorems use followed
+from Rattle.units.specs use Column, Columns, IsWide, behind, can, column, column_of, columns, made, width, Fits, Good, Seen, ended, field, fields, fits-end, float_of, given, laid, little, meant, minus, number_of, passed, past, per, rows, sent, size, steps, whole, woven, woven-length
+from Rattle.units.types use Col
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use drop, get_or, length, length-append, length-drop, length-take, replicate, set, take
+from native.Nat use div-mul-le_self
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌≢◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- exactly as many bytes come out as are asked for
+
+pub little-length : (w v : ℕ) → length (little w v) ≡ w
+little-length zero v = refl
+little-length (suc w) v = ap suc (little-length w (v / 256))
+
+pub took : (n : ℕ) (l : List ℕ) → n ≤ length l → length (take n l) ≡ n
+took n l room = omega (length-take n l, room)
+
+pub joined-length : (a b : List ℕ) (n : ℕ) → length b ≡ n → length (a ++ b) ≡ length a + n
+joined-length a b n e = length-append a b ∙ ap (λ m. length a + m) e
+
+-- After a step, `more` bytes more came out, and `less` bytes less are left.
+abbrev pub Moved : ℕ → ℕ → Seen → Seen → Type 0
+Moved more less s t = (length t.out ≡ length s.out + more) × (length s.main ≡ length t.main + less)
+
+pub meant-raw : (c : Col) (i v e p : ℕ) (s : Seen) → v ≡ (c.top + 2) % 18446744073709551616 → c.w ≤ length s.raws →
+    meant c i v e p s ≡
+      Some
+        (record {
+          main = s.main;
+          raws = drop c.w s.raws;
+          prev = set s.prev i (past c (whole (take c.w s.raws)) p);
+          out = s.out ++ take c.w s.raws;
+        })
+meant-raw c i v e p s is room =
+    rw ((eqb-eq-true_iff v ((c.top + 2) % 18446744073709551616)).1 is) (when-true _ _ ((leb-eq-true_iff c.w (length s.raws)).1 room))
+
+pub meant-minus : (c : Col) (i v e p : ℕ) (s : Seen) → v ≢ (c.top + 2) % 18446744073709551616 → v ≡ (c.top + 1) % 18446744073709551616 →
+    meant c i v e p s ≡ Some (record { main = s.main; raws = s.raws; prev = set s.prev i 0; out = s.out ++ little c.w (minus c.w) })
+meant-minus c i v e p s other is =
+    rw ((eqb-eq-false_iff v ((c.top + 2) % 18446744073709551616)).1 other, (eqb-eq-true_iff v ((c.top + 1) % 18446744073709551616)).1 is) refl
+
+pub meant-number : (c : Col) (i v e p : ℕ) (s : Seen) → v ≢ (c.top + 2) % 18446744073709551616 → v ≢ (c.top + 1) % 18446744073709551616 →
+    meant c i v e p s ≡
+      Some
+        (record {
+          main = s.main;
+          raws = s.raws;
+          prev = set s.prev i (number_of c p v);
+          out = s.out ++ little c.w (float_of c (number_of c p v) e);
+        })
+meant-number c i v e p s other none =
+    rw ((eqb-eq-false_iff v ((c.top + 2) % 18446744073709551616)).1 other, (eqb-eq-false_iff v ((c.top + 1) % 18446744073709551616)).1 none) refl
+
+pub meant-moves : (c : Col) (i v e p : ℕ) (s t : Seen) → meant c i v e p s ≡ Some t → Moved c.w 0 s t
+meant-moves c i v e p s t = by (eqb v ((c.top + 2) % 18446744073709551616)) (eqb v ((c.top + 1) % 18446744073709551616)) (leb c.w (length s.raws)) refl
+  where
+    A : Seen
+    A = record { main = s.main; raws = drop c.w s.raws; prev = set s.prev i (past c (whole (take c.w s.raws)) p); out = s.out ++ take c.w s.raws }
+    B : Seen
+    B = record { main = s.main; raws = s.raws; prev = set s.prev i 0; out = s.out ++ little c.w (minus c.w) }
+    C : Seen
+    C =
+      record { main = s.main; raws = s.raws; prev = set s.prev i (number_of c p v); out = s.out ++ little c.w (float_of c (number_of c p v) e) }
+    done : (r : Seen) → Moved c.w 0 s r → Some r ≡ Some t → Moved c.w 0 s t
+    done r m e = subst (λ r. Moved c.w 0 s r) (some-same r t e) m
+    by : (raw none room : Bool) → leb c.w (length s.raws) ≡ room → cond raw (when room (Some A)) (cond none (Some B) (Some C)) ≡ Some t → Moved c.w 0 s t
+    by true none true enough e = done A (joined-length s.out _ c.w (took c.w s.raws ((leb-eq-true_iff c.w (length s.raws)).0 enough)), omega) e
+    by true none false enough e = absurd (cc e)
+    by false true room enough e = done B (joined-length s.out _ c.w (little-length c.w (minus c.w)), omega) e
+    by false false room enough is = done C (joined-length s.out _ c.w (little-length c.w (float_of c (number_of c p v) e)), omega) is
+
+pub passed-moves : (n : ℕ) (s : Seen) → n ≤ length s.main → Moved n n s (passed n s)
+passed-moves n s room = (joined-length s.out (take n s.main) n (took n s.main room), omega (length-drop n s.main, room))
+
+pub field-moves : (c : Col) (i : ℕ) (s t : Seen) → size c ≤ length s.main → field c i s ≡ Some t → Moved c.w (size c) s t
+field-moves c i s t room e =
+    let m = meant-moves c i (sent c s.main) (steps c s.main) (get_or s.prev i 0) (record { main = drop (size c) s.main; raws = s.raws; prev = s.prev; out = s.out }) t e in
+    (m.0, omega (m.1, length-drop (size c) s.main, room))
+
+pub fields-moves : (len i from : ℕ) (cs : List Col) (s t : Seen) → Fits len from cs → per len from cs ≤ length s.main → fields len cs i from s ≡ Some t →
+    Moved (len - from) (per len from cs) s t
+fields-moves len i from [] s t fits room e = subst (λ t. Moved (len - from) (len - from) s t) (some-same _ t e) (passed-moves (len - from) s room)
+fields-moves len i from (c ∷ cs) s t fits room e =
+    let a = passed (c.at - from) s in
+    let one = passed-moves (c.at - from) s (omega room) in
+    let next = followed (field c i a) (fields len cs (i + 1) (c.at + c.w)) t e in
+    let two = field-moves c i a next.0 (omega (one.1, room)) next.1 in
+    let three = fields-moves len (i + 1) (c.at + c.w) cs next.0 t fits.2 (omega (one.1, two.1, room)) next.2 in
+    (omega (one.0, two.0, three.0, fits.1, fits-end len (c.at + c.w) cs fits.2), omega (one.1, two.1, three.1))
+
+pub rows-moves : (len : ℕ) (cs : List Col) (count : ℕ) (s t : Seen) → Fits len 0 cs → count * per len 0 cs ≤ length s.main → rows len cs count s ≡ Some t →
+    Moved (count * len) (count * per len 0 cs) s t
+rows-moves len cs zero s t fits room e = subst (λ t. Moved (0 * len) (0 * per len 0 cs) s t) (some-same s t e) (omega, omega)
+rows-moves len cs (suc count) s t fits room e =
+    let next = followed (fields len cs 0 0 s) (rows len cs count) t e in
+    let one = fields-moves len 0 0 cs s next.0 fits (omega room) next.1 in
+    let two = rows-moves len cs count next.0 t fits (omega (one.1, room)) next.2 in
+    (omega (one.0, two.0), omega (one.1, two.1))
+
+pub ended-length : (head rest : ℕ) (s : Seen) (x : List ℕ) → ended head rest s ≡ Some x → length x ≡ head + length s.out + rest
+ended-length head rest s x e =
+    let o = opened _ _ x e in
+    let room : head + rest ≤ length s.raws = (leb-eq-true_iff (head + rest) (length s.raws)).0 o.0 in
+    ap length (sym (some-same _ x o.1))
+      ∙ length-append (take head s.raws) (s.out ++ take rest (drop head s.raws))
+      ∙ omega (took head s.raws (omega room), joined-length s.out _ rest (took rest (drop head s.raws) (omega (length-drop head s.raws, room))))
+
+pub laid-length : (len : ℕ) (cs : List Col) (count : ℕ) (d : List ℕ) → Fits len 0 cs → count * per len 0 cs ≤ length d → length (laid len cs count d) ≡ length d
+laid-length len [] count d fits room = refl
+laid-length len (c ∷ b ∷ cs) count d fits room = refl
+laid-length len (c ∷ []) count d fits room = by (eqb c.w len) refl
+  where
+    by : (b : Bool) → eqb c.w len ≡ b → length (cond b (woven c count d) d) ≡ length d
+    by false e = refl
+    by true e =
+        let all : c.w ≡ len = (eqb-eq-true_iff c.w len).0 e in
+        let one : per len 0 (c ∷ []) ≡ size c = omega (all, fits.2) in
+        woven-length c count d (omega (ap (λ n. count * n) one, room))
+
+-- Exactly as many bytes come out as are asked for.
+pub given-exact : (len : ℕ) (cs : List Col) (head n : ℕ) (d x : List ℕ) → Fits len 0 cs → head ≤ n → given len cs head n d ≡ Some x → length x ≡ n
+given-exact len cs head n d x fits inside e =
+    let count = (n - head) / len in
+    let raw = count * per len 0 cs in
+    let l = laid len cs count d in
+    let o = opened _ _ x e in
+    let room : raw ≤ length d = (leb-eq-true_iff raw (length d)).0 o.0 in
+    let first : Seen = record { main = l; raws = drop raw l; prev = replicate (length cs) 0; out = [] } in
+    let next = followed (rows len cs count first) (ended head (n - head - count * len)) x o.1 in
+    let moved = rows-moves len cs count first next.0 fits (omega (laid-length len cs count d fits room, room)) next.1 in
+    omega (ended-length head (n - head - count * len) next.0 x next.2, moved.0, div-mul-le_self (n - head) len, inside)
+
+-- ---- the columns, as they are written
+
+-- One number more has been read.
+pub one-read : {A : Type 0} (F : ℕ → List ℕ → A) (r : List ℕ) (i v i' : ℕ) → v ≡ value (drop i r) → i' ≡ i + (number (drop i r)).used →
+    F (value (drop i r)) (after (drop i r)) ≡ F v (drop i' r)
+one-read F r i v i' ev ei = ap (λ v. F v (after (drop i r))) (sym ev) ∙ ap (F v) (after-at r i i' ei)
+
+-- The five numbers of a column have been read.
+pub column-is : (from len : ℕ) (r : List ℕ) (i at a form b nb c low d top e : ℕ) → at ≡ value (drop i r) → a ≡ i + (number (drop i r)).used →
+    form ≡ value (drop a r) → b ≡ a + (number (drop a r)).used → nb ≡ value (drop b r) → c ≡ b + (number (drop b r)).used →
+    low ≡ value (drop c r) → d ≡ c + (number (drop c r)).used → top ≡ value (drop d r) → e ≡ d + (number (drop d r)).used →
+    column from len (drop i r) ≡ column_of from len at form nb low top (drop e r)
+column-is from len r i at a form b nb c low d top e ea ia eb ib ec ic ed id ee ie =
+    one-read (λ at l. column_of from len at (value l) (value (after l)) (value (after (after l))) (value (after (after (after l)))) (after (after (after (after l))))) r i at a ea ia
+      ∙ one-read (λ form l. column_of from len at form (value l) (value (after l)) (value (after (after l))) (after (after (after l)))) r a form b eb ib
+      ∙ one-read (λ nb l. column_of from len at form nb (value l) (value (after l)) (after (after l))) r b nb c ec ic
+      ∙ one-read (λ low l. column_of from len at form nb low (value l) (after l)) r c low d ed id
+      ∙ one-read (λ top l. column_of from len at form nb low top l) r d top e ee ie
+
+pub behind-behind : (a b : List Col) (x : Option Columns) → behind a (behind b x) ≡ behind (a ++ b) x
+behind-behind a b None = refl
+behind-behind a b (Some x) = ap (λ c. Some (record { cols = c; rest = x.rest })) (sym (append_assoc a b x.cols))
+
+pub behind-none : (a : List Col) (x : Option Columns) → x ≡ None → behind a x ≡ None
+behind-none a x e = ap (behind a) e
+
+-- Columns that were accepted are in order, and as many as were asked for.
+pub can-good : (at form nb low top u from len : ℕ) → can at (width form) (nb % 4294967296) u from len ≡ true →
+    Good (made at form nb low top u) × (from ≤ at) × (at + width form ≤ len)
+can-good at form nb low top u from len e =
+    let a = and-both _ _ e in
+    let b = and-both _ _ a.1 in
+    let c = and-both _ _ b.1 in
+    let d = and-both _ _ c.1 in
+    let f = and-both _ _ d.1 in
+    let g = and-both _ _ f.1 in
+    let h = and-both _ _ g.1 in
+    ((((ltb-eq-true_iff 0 u).0 h.0, (ltb-eq-true_iff u 9218868437227405312).0 h.1), wide (width form) a.0, (leb-eq-true_iff 1 (nb % 4294967296)).0 f.0,
+      (leb-eq-true_iff (nb % 4294967296) 8).0 g.0),
+     (leb-eq-true_iff from at).0 b.0,
+     omega ((leb-eq-true_iff at len).0 c.0, (leb-eq-true_iff (width form) (len - at)).0 d.0))
+  where
+    wide : (w : ℕ) → eqb w 4 || eqb w 8 ≡ true → IsWide w
+    wide w = by (eqb w 4) (eqb w 8) refl refl
+      where
+        by : (a b : Bool) → eqb w 4 ≡ a → eqb w 8 ≡ b → a || b ≡ true → IsWide w
+        by true b ea eb e = inl ((eqb-eq-true_iff w 4).0 ea)
+        by false true ea eb e = inr ((eqb-eq-true_iff w 8).0 eb)
+        by false false ea eb e = absurd (cc e)
+
+pub column-good : (from len : ℕ) (l : List ℕ) (x : Column) → column from len l ≡ Some x → Good x.col × (from ≤ x.col.at) × (x.col.at + x.col.w ≤ len)
+column-good from len l x e =
+    let one = opened _ _ x e in
+    let two = opened _ _ x one.1 in
+    let l5 = after (after (after (after (after l)))) in
+    subst (λ x. Good x.col × (from ≤ x.col.at) × (x.col.at + x.col.w ≤ len)) (some-same _ x two.1)
+      (can-good (value l) (value (after l)) (value (after (after l))) (value (after (after (after l)))) (value (after (after (after (after l))))) (whole (take 8 l5)) from len two.0)
+
+pub behind-some : (a : List Col) (x : Option Columns) (y : Columns) → behind a x ≡ Some y → (z : Columns) × (x ≡ Some z) × (a ++ z.cols ≡ y.cols)
+behind-some a None y e = absurd (cc e)
+behind-some a (Some z) y e = (z, refl, ap (λ y. y.cols) (some-same _ y e))
+
+pub columns-fit : (k from len : ℕ) (l : List ℕ) (x : Columns) → from ≤ len → columns k from len l ≡ Some x → Fits len from x.cols × (length x.cols ≡ k)
+columns-fit zero from len l x inside e = subst (λ x. Fits len from x.cols × (length x.cols ≡ 0)) (some-same _ x e) (inside, refl)
+columns-fit (suc k) from len l x inside e =
+    let next = followed (column from len l) (λ c. behind [ c.col ] (columns k (c.col.at + c.col.w) len c.rest)) x e in
+    let c = next.0 in
+    let good = column-good from len l c next.1 in
+    let more = behind-some [ c.col ] (columns k (c.col.at + c.col.w) len c.rest) x next.2 in
+    let rest = columns-fit k (c.col.at + c.col.w) len c.rest more.0 good.2 more.1 in
+    (subst (Fits len from) more.2 (good.0, good.1, rest.0), ap length (sym more.2) ∙ ap suc rest.1)

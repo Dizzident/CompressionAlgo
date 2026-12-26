@@ -1,0 +1,75 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Reading packed bytes from a place on: a number, so many bytes, and bytes whose number stands in front. That is `get_u64` and
+//! `get_bytes` of `prototype/fast/fast.c`. Each says at which place it stopped, or that the bytes aren't there.
+
+use blocks::{join, number};
+
+ghost { from native.List use drop, take };
+
+/// The number at place `at`, and the place after it.
+pub fn next(r: &[u8], at: usize) -> (u64, usize)
+    requires { at ≤ length r.now }
+    ensures value { result.0 ≡ specs.value (drop at r.now) }
+    ensures rest { drop result.1 r.now ≡ specs.after (drop at r.now) }
+    ensures within { result.1 ≤ length r.now }
+{
+    number(r, at)
+}
+
+/// n bytes from place `at` on, and the place after them.
+pub fn taken(r: &[u8], at: usize, n: u64) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.taken n (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    if n > (r.len() - at) as u64 {
+        return None;
+    }
+    let end = at + n as usize;
+    let mut out = Vec::new();
+    join(&mut out, &r[at..end]);
+    Some((out, end))
+}
+
+/// How many bytes, and then the bytes.
+pub fn stream(r: &[u8], at: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.stream (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let (n, i) = next(r, at);
+    taken(r, i, n)
+}
+
+/// 4 bytes at a time as numbers, the lowest byte first: `count` of them.
+pub fn fours(d: &[u8], count: usize) -> Vec<u32>
+    requires { 4 * count ≤ length d.now }
+    ensures { result ≡ specs.fours count d.now }
+{
+    let mut all = Vec::new();
+    for k in 0..count {
+        let a = d[4 * k] as u32 + d[4 * k + 1] as u32 * 256;
+        all.push(a + d[4 * k + 2] as u32 * 65536 + d[4 * k + 3] as u32 * 16777216);
+    }
+    all
+}
+
+/// The next `count` numbers from place `at` on, and the place after them.
+pub fn some(r: &[u8], at: usize, count: usize) -> (Vec<u64>, usize)
+    requires { at ≤ length r.now }
+    ensures all { specs.some count [] (drop at r.now) ≡ (result.0, drop result.1 r.now) }
+    ensures within { result.1 ≤ length r.now }
+    ensures long { length result.0 ≡ count }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    for k in 0..count {
+        let (v, i) = next(r, pos);
+        all.push(v);
+        pos = i;
+    }
+    (all, pos)
+}

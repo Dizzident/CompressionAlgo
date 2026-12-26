@@ -1,0 +1,446 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Pictures whose three channels were computed from three hidden planes and then rounded, as when brightness and two colors become red,
+//! green and blue: `lt_side` of `prototype/fast/lattice.h`, as far as it restores. Each channel is a sum of three table entries, one for
+//! each plane. The stream brings what the tables differ from straight lines. Where two of the planes were stored at half the width and
+//! height and filled in between, it brings the pixels in between that aren't as foretold. Last come the pixels that no point of the hidden
+//! planes makes.
+//!
+//! Numbers with a sign are kept with 2^31 added to them, so they are never below 0 and keep their order. Lists give 0 for places that
+//! they don't have.
+
+use choices::{counted, number, Source};
+use numbers::{size, Numbers};
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.choices.specs use Reads };
+ghost { from native.List use set };
+
+/// A plane's samples, as how far each is above `from`.
+#[derive(Drop)]
+pub struct Plane {
+    pub from: u32,
+    pub vals: Vec<u32>,
+}
+
+/// The way from the hidden planes to the channels.
+#[derive(Drop)]
+pub struct Map {
+    pub slopes: Vec<u64>, // three for each channel, in 2^-20, and modulo 2^64
+    pub adds: Vec<u64>,   // one for each channel, in the same way
+    pub lows: Vec<u32>,   // the least value of each hidden plane
+    pub sizes: Vec<usize>, // and how many it may have
+    ghost few: { (i : ℕ) → specs.count sizes i ≤ 4096 },
+}
+
+/// How pixels in between were filled in: those between two in a row, between two in a column, and between four.
+#[derive(Clone, Copy)]
+pub struct How {
+    pub across: u32,
+    pub down: u32,
+    pub both: u32,
+}
+
+/// A plane that was stored at half the width and height.
+#[derive(Drop)]
+pub struct Half {
+    pub plane: Plane,
+    pub how: How,
+    pub low: u32,
+    pub size: usize,
+}
+
+/// The size of the picture, and the row and column of the first pixel that both halves have.
+#[derive(Clone, Copy)]
+pub struct Net {
+    pub w: usize,
+    pub rows: usize,
+    pub py: usize,
+    pub px: usize,
+    ghost small: { (w ≤ 32768) × (rows ≤ 1073741824) × (py ≤ 1) × (px ≤ 1) },
+}
+
+/// What is learned and made while the two halves are filled in.
+#[derive(Drop)]
+pub struct Fill {
+    pub cells: Vec<u16>,
+    pub parts: Vec<u16>,
+    pub miss: Numbers,
+    pub one: Vec<u32>,
+    pub two: Vec<u32>,
+}
+
+#[derive(Drop)]
+pub enum Others {
+    Whole(Plane, Plane),
+    Halves(Half, Half),
+}
+
+// ---- lists
+
+/// Entry i of a list, or 0.
+#[inline(always)]
+pub fn at32(l: &[u32], i: usize) -> u32
+    ensures { result ≡ specs.count l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn at64(l: &[u64], i: usize) -> u64
+    ensures { result ≡ specs.count l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn many(l: &[usize], i: usize) -> usize
+    ensures { result ≡ specs.count l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[inline(always)]
+fn put(l: &mut Vec<u32>, i: usize, v: u32)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+// ---- the tables
+
+/// A number with a sign, which was sent as 0, -1, 1, -2 and so on, modulo 2^64.
+#[inline(always)]
+pub fn signed(v: u64) -> u64
+    ensures { result ≡ specs.signed v }
+{
+    if v % 2 == 1 { 18446744073709551615 - v / 2 } else { v / 2 }
+}
+
+/// The line at the plane's value number v, in 2^-16, rounded to the nearest one, and to the even one of two that are as near.
+fn line(slope: u64, add: u64, low: u32, v: u64) -> u32
+    ensures { result ≡ specs.line slope add low v }
+{
+    let x = (low as u64).wrapping_sub(2147483648).wrapping_add(v);
+    let t = slope.wrapping_mul(x).wrapping_add(add).wrapping_add(72057594037927936); // 2^56, so that it isn't below 0
+    let q = t / 16;
+    let r = t % 16;
+    let more = if r > 8 || (r == 8 && q % 2 == 1) { q + 1 } else { q };
+    (more % 4294967296) as u32
+}
+
+/// How far an entry is from the line: the lowest 16 bits count, as a number with a sign, in 2^-10.
+fn bent(z: u64) -> u32
+    ensures { result ≡ specs.bent z }
+{
+    let u = (signed(z) % 65536) as u32;
+    if u < 32768 { u * 64 } else { u * 64 + 4290772992 }
+}
+
+#[inline(always)]
+fn least(a: usize, b: usize) -> usize
+    ensures { result ≡ specs.min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// A table with n entries, behind those that are there.
+fn table(s: &mut Source<'_>, c: &mut Numbers, slope: u64, add: u64, low: u32, n: usize, all: &mut Vec<u32>)
+    ensures { Reads (specs.table n 0 0 0 (specs.line slope add low) c.old all.old) s.old s.new (c.new, all.new) }
+{
+    let mut before = 0;
+    let mut last = 0;
+    for v in 0..n {
+        let z = number(s, c, least((before + last + 1) / 2, 63));
+        all.push(line(slope, add, low, v as u64).wrapping_add(bent(z)));
+        before = last;
+        last = size(z) as usize;
+    }
+}
+
+/// The nine tables, one behind the other: for each channel, one for each plane.
+fn tables(s: &mut Source<'_>, map: &Map) -> Vec<u32>
+    ensures { Reads (specs.tables map.now) s.old s.new result }
+{
+    let mut c = Numbers::new();
+    let mut all = Vec::new();
+    for j in 0..9 {
+        let add = if j % 3 == 0 { at64(&map.adds, j / 3) } else { 0 };
+        table(s, &mut c, at64(&map.slopes, j), add, at32(&map.lows, j % 3), many(&map.sizes, j % 3), &mut all);
+    }
+    all
+}
+
+/// Which entry a value has. One that is outside of the table takes the nearest.
+fn place(v: u32, low: u32, n: usize) -> u32
+    ensures { result ≡ specs.place v low n }
+{
+    let i = if v < low { 0 } else { (v - low) as usize };
+    if i < n { i as u32 } else if n > 0 { (n - 1) as u32 } else { 0 }
+}
+
+/// Channel c for the entries i, j and k: they are added up, and the 16 bits behind the point left out. It is from 0 to 255.
+fn color(t: &[u32], map: &Map, c: usize, i: u32, j: u32, k: u32) -> u8
+    requires { c < 3 }
+    ensures { result ≡ specs.color t.now map.now.sizes c i j k }
+{
+    let a = many(&map.sizes, 0);
+    let b = a + many(&map.sizes, 1);
+    let from = c * (b + many(&map.sizes, 2));
+    let two = at32(t, from + i as usize).wrapping_add(at32(t, from + a + j as usize));
+    let sum = two.wrapping_add(at32(t, from + b + k as usize));
+    if sum >= 2147483648 { 0 } else if sum >= 16777216 { 255 } else { (sum / 65536) as u8 }
+}
+
+// ---- planes that are filled in
+
+/// About half way from a to b.
+fn half_way(a: u32, b: u32, r: u32) -> u32
+    requires { r ≤ 2 }
+    ensures { result ≡ specs.half_way a b r }
+{
+    if r == 2 { a } else { ((a as u64 + b as u64 + r as u64) / 2) as u32 }
+}
+
+/// About the middle of four, of which a and b are above c and d.
+fn middle(a: u32, b: u32, c: u32, d: u32, r: u32) -> u32
+    requires { r ≤ 20 }
+    ensures { result ≡ specs.middle a b c d r }
+{
+    if r < 4 {
+        return ((a as u64 + b as u64 + c as u64 + d as u64 + r as u64) / 4) as u32;
+    }
+    if r == 20 {
+        return a;
+    }
+    let o = (r - 4) % 8;
+    let (e, f) = if r < 12 { (b, c) } else { (c, b) };
+    half_way(half_way(a, e, o % 2), half_way(f, d, o % 2), o / 2 % 2)
+}
+
+/// c - p, but from 0 to n - 1.
+fn near(c: usize, p: usize, n: usize) -> usize
+    ensures { result ≡ specs.min (c - p) (n - 1) }
+{
+    let i = if c < p { 0 } else { c - p };
+    if i < n { i } else if n > 0 { n - 1 } else { 0 }
+}
+
+/// Pixel q of the cell in row cy and column cx, of which each has two rows and two columns: a real one for q = 0, and otherwise what the real
+/// ones nearby foretell.
+fn foretold(h: &Half, net: &Net, cy: usize, cx: usize, q: usize) -> u32
+    requires { (cy < 2 ^ 31) × (cx < 2 ^ 32) × specs.Known h.now.how }
+    ensures { result ≡ specs.foretold h.now net.now cy cx q }
+{
+    let v = &h.plane.vals;
+    let w = (net.w + 1 - net.px) / 2;
+    let rows = (net.rows + 1 - net.py) / 2;
+    let up = near(cy, net.py, rows) * w;
+    let left = near(cx, net.px, w);
+    let down = near(cy + 1, net.py, rows) * w;
+    let right = near(cx + 1, net.px, w);
+    let a = at32(v, up + left);
+    let o = if q == 0 {
+        a
+    } else if q == 1 {
+        half_way(a, at32(v, up + right), h.how.across)
+    } else if q == 2 {
+        half_way(a, at32(v, down + left), h.how.down)
+    } else {
+        middle(a, at32(v, up + right), at32(v, down + left), at32(v, down + right), h.how.both)
+    };
+    h.plane.from.wrapping_add(o)
+}
+
+/// Whether the picture has pixel q of a cell.
+fn inside(net: &Net, cy: usize, cx: usize, q: usize) -> bool
+    requires { (cy < 2 ^ 31) × (cx < 2 ^ 32) × (q < 4) }
+    ensures { result ≡ specs.inside net.now cy cx q }
+{
+    let y = cy * 2 + q / 2;
+    let x = cx * 2 + q % 2;
+    net.py <= y && (net.px <= x && (y - net.py < net.rows && x - net.px < net.w))
+}
+
+/// Writes pixel q of a cell in both planes. It is d1 and d2 above what is foretold.
+fn write(f: &mut Fill, a: &Half, b: &Half, net: &Net, cy: usize, cx: usize, q: usize, d1: u32, d2: u32)
+    requires { (cy < 2 ^ 31) × (cx < 2 ^ 32) × (q < 4) × specs.Known a.now.how × specs.Known b.now.how }
+    ensures { f.new ≡ specs.write a.now b.now net.now cy cx q d1 d2 f.old }
+{
+    if inside(net, cy, cx, q) {
+        let i = (cy * 2 + q / 2 - net.py) * net.w + (cx * 2 + q % 2 - net.px);
+        put(&mut f.one, i, place(foretold(a, net, cy, cx, q).wrapping_add(d1), a.low, a.size));
+        put(&mut f.two, i, place(foretold(b, net, cy, cx, q).wrapping_add(d2), b.low, b.size));
+    }
+}
+
+/// How far a pixel is from what is foretold, and how many of the cell are off up to this one. `at` is where its counters are, and `also` whether the
+/// other plane is off here.
+fn miss(f: &mut Fill, s: &mut Source<'_>, at: usize, i: usize, also: bool, n: usize) -> (u32, usize)
+    requires { (at < 1000) × (i < 2) × (n < 1000) }
+    ensures reads { Reads (specs.miss at i also n f.old) s.old s.new (result.0, result.1, f.new) }
+    ensures few { result.1 ≤ suc n }
+{
+    if !counted(s, &mut f.parts, at + i * 8 + (if also { 4 } else { 0 }) + least(n, 2), 5) {
+        return (0, n);
+    }
+    let minus = counted(s, &mut f.parts, at + i * 8 + 7, 5);
+    let z = ((number(s, &mut f.miss, i) % 4294967296) as u32).wrapping_add(1);
+    (if minus { 0u32.wrapping_sub(z) } else { z }, n + 1)
+}
+
+/// Decodes a cell. ctx says how many pixels were off in those before, and the result is how many are here, but at most 3.
+fn cell(f: &mut Fill, s: &mut Source<'_>, a: &Half, b: &Half, net: &Net, cy: usize, cx: usize, ctx: usize) -> usize
+    requires { (cy < 2 ^ 31) × (cx < 2 ^ 32) × specs.Known a.now.how × specs.Known b.now.how }
+    ensures reads { Reads (specs.cell a.now b.now net.now cy cx ctx f.old) s.old s.new (result, f.new) }
+    ensures few { result ≤ 3 }
+{
+    write(f, a, b, net, cy, cx, 0, 0, 0);
+    let some = inside(net, cy, cx, 1) || (inside(net, cy, cx, 2) || inside(net, cy, cx, 3));
+    let any = if some { counted(s, &mut f.cells, ctx, 5) } else { false };
+    let mut j = 0;
+    let mut n = 0;
+    for q in 1..4 {
+        if inside(net, cy, cx, q) {
+            let mut one = 0;
+            let mut two = 0;
+            if any {
+                let m = miss(f, s, j * 16, 0, false, n);
+                one = m.0;
+                let m = miss(f, s, j * 16, 1, one != 0, m.1);
+                two = m.0;
+                n = m.1;
+            }
+            write(f, a, b, net, cy, cx, q, one, two);
+            j += 1;
+        }
+    }
+    least(n, 3)
+}
+
+/// The context of a cell: how many pixels were off in the cell before, in the one above it, and in those to the right and left of that.
+fn context(now: &[usize], above: &[usize], cx: usize) -> usize
+    requires { specs.Threes now.now × specs.Threes above.now × (cx < 2 ^ 32) }
+    ensures { result ≡ specs.context now.now above.now cx }
+{
+    let (left, corner) = if cx > 0 { (many(now, cx - 1), many(above, cx - 1)) } else { (0, 0) };
+    left + many(above, cx) * 4 + many(above, cx + 1) * 16 + corner * 64
+}
+
+/// Decodes a row of cells. `above` says how many pixels were off in each of the row above.
+fn cells(f: &mut Fill, s: &mut Source<'_>, a: &Half, b: &Half, net: &Net, cy: usize, above: &[usize]) -> Vec<usize>
+    requires { (cy < 2 ^ 31) × specs.Known a.now.how × specs.Known b.now.how × specs.Threes above.now }
+    ensures reads { Reads (specs.cells (net.now.w / 2 + 1) 0 a.now b.now net.now cy above.now [] f.old) s.old s.new (result, f.new) }
+    ensures few { specs.Threes result }
+{
+    let mut now = Vec::new();
+    for cx in 0..net.w / 2 + 1 {
+        let ctx = context(&now, above, cx);
+        now.push(cell(f, s, a, b, net, cy, cx, ctx));
+    }
+    now
+}
+
+/// Fills in both planes.
+fn fill(s: &mut Source<'_>, a: &Half, b: &Half, net: &Net) -> Fill
+    requires { specs.Known a.now.how × specs.Known b.now.how }
+    ensures { Reads (specs.fill a.now b.now net.now) s.old s.new result }
+{
+    let all = net.w * net.rows;
+    let mut f = Fill { cells: vec![3000; 256], parts: vec![30000; 48], miss: Numbers::new(), one: vec![0; all], two: vec![0; all] };
+    let mut above = Vec::new();
+    for cy in 0..net.rows / 2 + 1 {
+        above = cells(&mut f, s, a, b, net, cy, &above);
+    }
+    f
+}
+
+// ---- the picture
+
+/// The entries that a plane's samples have.
+fn places(p: Plane, low: u32, n: usize) -> Vec<u32>
+    ensures { result ≡ specs.places p.from low n p.vals }
+{
+    let mut out = Vec::with_capacity(p.vals.len());
+    for &v in &p.vals {
+        out.push(place(p.from.wrapping_add(v), low, n));
+    }
+    out
+}
+
+/// The channels of the first n pixels.
+fn colors(t: &[u32], map: &Map, one: &[u32], two: &[u32], three: &[u32], n: usize) -> Vec<u8>
+    requires { n ≤ 1125899906842624 }
+    ensures { result ≡ specs.colors t.now map.now.sizes one.now two.now three.now n }
+{
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = at32(one, i);
+        let b = at32(two, i);
+        let c = at32(three, i);
+        out.push(color(t, map, 0, a, b, c));
+        out.push(color(t, map, 1, a, b, c));
+        out.push(color(t, map, 2, a, b, c));
+    }
+    out
+}
+
+/// Changes channel i of all by a number from the stream.
+fn mend(s: &mut Source<'_>, c: &mut Numbers, out: &mut Vec<u8>, i: usize, k: usize)
+    requires { k < 64 }
+    ensures { Reads (specs.mend i k c.old out.old) s.old s.new (c.new, out.new) }
+{
+    let z = signed(number(s, c, k)) % 256;
+    if i < out.len() {
+        out[i] = ((out[i] as u64 + z) % 256) as u8;
+    }
+}
+
+/// The pixels that no point of the hidden planes makes, by the gaps between them.
+fn mended(s: &mut Source<'_>, out: Vec<u8>, n: usize) -> Vec<u8>
+    requires { n ≤ 1125899906842624 }
+    ensures { Reads (specs.mended (suc n) 0 n (specs.fresh tt) out) s.old s.new result }
+{
+    let mut out = out;
+    let mut c = Numbers::new();
+    let mut at = 0;
+    for more in 0..n + 1 {
+        let gap = number(s, &mut c, 20);
+        if gap >= (n - at) as u64 {
+            return out;
+        }
+        at += gap as usize;
+        mend(s, &mut c, &mut out, at * 3, 0);
+        mend(s, &mut c, &mut out, at * 3 + 1, 1);
+        mend(s, &mut c, &mut out, at * 3 + 2, 2);
+        at += 1;
+    }
+    out
+}
+
+/// Restores a picture from its brightness, the two other planes and the stream. It gives nothing if more would have to be read than there is.
+pub fn picture(input: &[u8], map: &Map, first: Plane, others: Others, net: &Net) -> Option<Vec<u8>>
+    requires { specs.Fine others }
+    ensures { result ≡ specs.choices.decoded (specs.picture map.now first others net.now) input.now }
+{
+    let mut s = Source::new(input);
+    let t = tables(&mut s, map);
+    let (two, three) = match others {
+        Others::Whole(b, c) => (places(b, at32(&map.lows, 1), many(&map.sizes, 1)), places(c, at32(&map.lows, 2), many(&map.sizes, 2))),
+        Others::Halves(b, c) => {
+            let f = fill(&mut s, &b, &c, net);
+            (f.one, f.two)
+        }
+    };
+    if s.over() {
+        return None;
+    }
+    let one = places(first, at32(&map.lows, 0), many(&map.sizes, 0));
+    let n = net.w * net.rows;
+    let out = colors(&t, map, &one, &two, &three, n);
+    let out = mended(&mut s, out, n);
+    if s.over() { None } else { Some(out) }
+}

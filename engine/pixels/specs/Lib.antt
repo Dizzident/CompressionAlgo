@@ -1,0 +1,606 @@
+-- Samples of pictures: `px_code` of prototype/fast/pixel.h, as the tree of its decisions.
+
+pub mod Writing
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Reads, Tree, ask, bind, bit, done, reads-bit, reads-bind, reads-done
+from Rattle.choices.types use Source
+from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.numbers.specs use adapt, p_of, size
+from Rattle.pixels.types use Four, Frame, Look, Pixels, Spot, Step, Trail, curves-RATE, curves-SLOPE, curves-START
+from RattleGenerated.Prelude use pos, ℤ, ◌-ℤ◌
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, canonicalize, is_nan, with_sign
+from native.Nat use pow-le-pow_right
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length, length-append, replicate, length-set, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- floats
+
+abbrev pub float : ℕ → Float
+float bits = canonicalize (to_f32 bits)
+
+abbrev pub whole : ℤ → Float
+whole v = of_int binary32 v
+
+abbrev pub bits_of : Float → ℕ
+bits_of x = cond (is_nan x) 2143289344 (of_f32 x)
+
+abbrev pub below : Float → ℕ
+below x = float_as_unsigned 32 x
+
+infixl 65 ◌⊕◌ ◌⊖◌
+infixl 70 ◌⊗◌ ◌⊘◌
+
+abbrev pub ◌⊕◌ : Float → Float → Float
+a ⊕ b = add binary32 a b
+
+abbrev pub ◌⊖◌ : Float → Float → Float
+a ⊖ b = sub binary32 a b
+
+abbrev pub ◌⊗◌ : Float → Float → Float
+a ⊗ b = mul binary32 a b
+
+abbrev pub ◌⊘◌ : Float → Float → Float
+a ⊘ b = div binary32 a b
+
+abbrev pub less : Float → Float → Float
+less a b = cond (lt a b) a b
+
+abbrev pub more : Float → Float → Float
+more a b = cond (lt b a) a b
+
+abbrev pub ONE : Float
+ONE = float 1065353216
+
+abbrev pub at : List Float → ℕ → Float
+at l i = get_or l i ONE
+
+abbrev pub count : List ℕ → ℕ → ℕ
+count l i = get_or l i 0
+
+-- The 32 bits of n as a number with a sign.
+abbrev pub as_signed : ℕ → ℤ
+as_signed n = cond (ltb n 2147483648) (pos n) (pos n -ℤ pos 4294967296)
+
+unfoldable pub pull : Float → Float → Float
+pull a b =
+    let m = float (bits_of a % 8388608 + 1065353216) in
+    let n = float (bits_of b % 8388608 + 1065353216) in
+    whole (as_signed ((bits_of a + 4294967296 - bits_of b) % 4294967296)) ⊗ float 872415232 ⊕ (m ⊖ n) ⊗ (float 1077936128 ⊖ (m ⊕ n)) ⊗ float 1051721728
+
+unfoldable pub power : Float → Float
+power d =
+    let w = below (d ⊕ float 1115684864) in
+    let f = d ⊖ whole (pos w -ℤ pos 64) in
+    let t = (f ⊗ float 1051721728 ⊕ float 1059586048) ⊗ f ⊕ ONE in
+    float ((bits_of t + (w + 4294967296 - 64) % 4294967296 * 8388608 % 4294967296) % 4294967296)
+
+unfoldable pub piece : Float → Float
+piece y = let i = bits_of y / 2097152 % 32 in float (count curves-START i) ⊕ float (count curves-SLOPE i) ⊗ y
+
+unfoldable pub cut : Float → Float
+cut u = let z = piece (less (with_sign false u ⊕ ONE) (float 1132461425)) in float (bit_or (bits_of z) (bit_and (bits_of u) 2147483648))
+
+-- ---- what is known of a sample
+
+-- How much of the mixture lies below e: one expert's part, and all of them.
+abbrev pub part : Float → Float → Float → Float → Float
+part e inv mid share = cut (e ⊗ inv ⊖ mid) ⊗ share
+
+unfoldable pub mass : Frame → Float → Float
+mass q e = (part e q.inv.a q.mid.a q.part.a ⊕ part e q.inv.b q.mid.b q.part.b) ⊕ (part e q.inv.c q.mid.c q.part.c ⊕ part e q.inv.d q.mid.d q.part.d)
+
+abbrev pub below_cut : Frame → Step → ℕ → Float
+below_cut q t j = cond (eqb j 0) t.low (cond (ltb t.most j) t.high (mass q (whole (pos j) ⊗ t.size ⊕ t.base)))
+
+abbrev pub common_odds : ℕ → Float
+common_odds c = whole (pos (c / 32)) ⊗ float 838860800
+
+abbrev pub given_odds : ℕ → Float
+given_odds g = whole (pos (g / 16)) ⊗ float 964689920 ⊕ float 956301312
+
+-- 0.0001 of what lies between the two cuts, or 0.0000001.
+abbrev pub least : Float → Float → Float
+least up dn = more ((up ⊕ dn) ⊗ float 953267991) (float 869711765)
+
+-- What the three say together.
+abbrev pub joined : List Float → ℕ → Float → Float → Float → Float
+joined w i x y z = (x ⊗ at w i ⊕ y ⊗ at w (i + 4)) ⊕ z ⊗ at w (i + 8)
+
+unfoldable pub chance : Float → Float
+chance v = let e = power (more (less v (float 1096810496)) (float 3244294144)) in e ⊘ (e ⊕ ONE)
+
+unfoldable pub coded : Float → ℕ
+coded p = let o = below (p ⊗ float 1166008320) in cond (ltb o 4095) (o + 1) 4095
+
+unfoldable pub look : Pixels → Frame → Step → Spot → ℕ → Look
+look px q t s d =
+    let m = below_cut q t (s.lo + 8 / 2 ^ d) in
+    let up = s.c ⊖ m in
+    let dn = m ⊖ s.a in
+    let c = common_odds (count px.common (t.common + s.k)) in
+    let g = given_odds (count px.given (t.given + s.k)) in
+    let x = pull (more up (least up dn)) (more dn (least up dn)) in
+    let y = pull c (ONE ⊖ c) in
+    let z = pull g (ONE ⊖ g) in
+    let p = chance (joined px.mix (t.mix + d) x y z) in record { m = m; x = x; y = y; z = z; p = p; odds = coded p }
+
+abbrev pub next : Spot → Look → ℕ → Bool → Spot
+next s v d bit = cond bit (record { k = s.k * 2 + 1; lo = s.lo + 8 / 2 ^ d; a = v.m; c = s.c }) (record { k = s.k * 2; lo = s.lo; a = s.a; c = v.m })
+
+-- ---- what a sample teaches
+
+abbrev pub toward : Float → Float → ℕ → Float
+toward c aim n = c ⊕ (aim ⊖ c) ⊗ float (count curves-RATE n)
+
+unfoldable pub common_after : ℕ → Float → ℕ
+common_after v aim =
+    bit_or (below (more (less (toward (common_odds v) aim (v % 32) ⊗ float 1291845632) (float 1291845624)) (float 1115684864)) * 32 % 4294967296)
+      (cond (ltb (v % 32) 29) (v % 32 + 1) 30)
+
+unfoldable pub given_after : ℕ → Float → ℕ
+given_after v aim =
+    bit_or (below (less (toward (given_odds v) aim (v % 16) ⊗ float 1166016512) (float 1166012416)) * 16 % 4294967296) (cond (ltb (v % 16) 14) (v % 16 + 1) 15)
+      % 65536
+
+abbrev pub aim_of : Bool → Float
+aim_of bit = cond bit ONE (float 0)
+
+-- A weight, moved by e times what it weighs.
+abbrev pub moved : List Float → ℕ → Float → Float → List Float
+moved w i e x = set w i (at w i ⊕ e ⊗ x)
+
+unfoldable pub teach : Pixels → Step → Spot → Look → ℕ → Bool → Pixels
+teach px t s v d bit =
+    let e = (aim_of bit ⊖ v.p) ⊗ float 996499522 in
+    let i = t.mix + d in
+    record px {
+      mix = moved (moved (moved px.mix i e v.x) (i + 4) e v.y) (i + 8) e v.z;
+      common = set px.common (t.common + s.k) (common_after (count px.common (t.common + s.k)) (aim_of bit));
+      given = set px.given (t.given + s.k) (given_after (count px.given (t.given + s.k)) (aim_of bit));
+    }
+
+-- ---- four bits
+
+abbrev pub first : Step → Spot
+first t = record { k = 1; lo = 0; a = t.low; c = t.high }
+
+-- The way through the four decisions that these bits lead.
+abbrev pub trail : Pixels → Frame → Step → Bool → Bool → Bool → Bool → Trail
+trail x q t b b1 b2 b3 =
+    let s = first t in
+    let v = look x q t s 0 in
+    let s1 = next s v 0 b in
+    let v1 = look x q t s1 1 in
+    let s2 = next s1 v1 1 b1 in
+    let v2 = look x q t s2 2 in
+    let s3 = next s2 v2 2 b2 in
+    let v3 = look x q t s3 3 in
+    record { s = s; v = v; b = b; s1 = s1; v1 = v1; b1 = b1; s2 = s2; v2 = v2; b2 = b2; s3 = s3; v3 = v3; b3 = b3; end = next s3 v3 3 b3 }
+
+-- What each decision asks, once the bits before it are known.
+abbrev pub odds0 : Pixels → Frame → Step → ℕ
+odds0 x q t = (look x q t (first t) 0).odds
+
+abbrev pub odds1 : Pixels → Frame → Step → Bool → ℕ
+odds1 x q t b = (trail x q t b false false false).v1.odds
+
+abbrev pub odds2 : Pixels → Frame → Step → Bool → Bool → ℕ
+odds2 x q t b b1 = (trail x q t b b1 false false).v2.odds
+
+abbrev pub odds3 : Pixels → Frame → Step → Bool → Bool → Bool → ℕ
+odds3 x q t b b1 b2 = (trail x q t b b1 b2 false).v3.odds
+
+unfoldable pub walked : Pixels → Frame → Step → Tree Trail
+walked x q t = ask (odds0 x q t) (λ b. ask (odds1 x q t b) (λ b1. ask (odds2 x q t b b1) (λ b2. ask (odds3 x q t b b1 b2) (λ b3. done (trail x q t b b1 b2 b3)))))
+
+pub reads-walked : (x : Pixels) (q : Frame) (t : Step) (s0 s1 s2 s3 s4 : Source) (b b1 b2 b3 : Bool) → Reads (bit (odds0 x q t)) s0 s1 b → Reads (bit (odds1 x q t b)) s1 s2 b1 →
+    Reads (bit (odds2 x q t b b1)) s2 s3 b2 → Reads (bit (odds3 x q t b b1 b2)) s3 s4 b3 → Reads (walked x q t) s0 s4 (trail x q t b b1 b2 b3)
+unfolding walked
+reads-walked x q t s0 s1 s2 s3 s4 b b1 b2 b3 h0 h1 h2 h3 =
+    reads-bit (odds0 x q t) (λ b. ask (odds1 x q t b) (λ b1. ask (odds2 x q t b b1) (λ b2. ask (odds3 x q t b b1 b2) (λ b3. done (trail x q t b b1 b2 b3))))) s0 s1 b h0
+      ∙ reads-bit (odds1 x q t b) (λ b1. ask (odds2 x q t b b1) (λ b2. ask (odds3 x q t b b1 b2) (λ b3. done (trail x q t b b1 b2 b3)))) s1 s2 b1 h1
+      ∙ reads-bit (odds2 x q t b b1) (λ b2. ask (odds3 x q t b b1 b2) (λ b3. done (trail x q t b b1 b2 b3))) s2 s3 b2 h2
+      ∙ reads-bit (odds3 x q t b b1 b2) (λ b3. done (trail x q t b b1 b2 b3)) s3 s4 b3 h3 ∙ reads-done (trail x q t b b1 b2 b3) s4
+
+abbrev pub is_one : ℕ → Bool
+is_one n = eqb (n % 2) 1
+
+unfoldable pub led : Pixels → Frame → Step → ℕ → Trail
+led x q t h = trail x q t (is_one (h / 8)) (is_one (h / 4)) (is_one (h / 2)) (is_one h)
+
+abbrev pub learn : Pixels → Step → Trail → Pixels
+learn x t w = teach (teach (teach (teach x t w.s w.v 0 w.b) t w.s1 w.v1 1 w.b1) t w.s2 w.v2 2 w.b2) t w.s3 w.v3 3 w.b3
+
+-- A value above the largest is taken for that one, which happens only if the stream is damaged.
+abbrev pub kept : Pixels → Frame → Step → Trail → Trail
+kept x q t w = cond (ltb t.most w.end.lo) (led x q t t.most) w
+
+unfoldable pub half : Pixels → Frame → Step → Tree (Spot × Pixels)
+half x q t = bind (walked x q t) (λ w. done ((kept x q t w).end, learn x t (kept x q t w)))
+
+-- ---- a sample
+
+-- Which counters the predicted value chooses for this place.
+unfoldable pub chosen : Pixels → ℕ → ℕ → ℕ
+chosen x pred place =
+    cond (leb x.steps 2) (pred * 17 + place)
+      (bit_xor (pred * 2654435761 % 2 ^ 32) ((place + 1) * 2246822507 % 2 ^ 32) * 739982445 % 2 ^ 32 / 2 ^ (32 - x.gbits))
+
+abbrev pub HALF : Float
+HALF = float 1056964608
+
+abbrev pub step : Pixels → (way pred place size base most : ℕ) → Float → Float → Step
+step x way pred place size base most low high =
+    record {
+      size = whole (pos size);
+      base = whole (pos base) ⊖ HALF;
+      most = most;
+      low = low;
+      high = high;
+      common = place * 16;
+      given = chosen x pred place * 16;
+      mix = way * 12;
+    }
+
+-- What is beyond the largest value never comes.
+abbrev pub most_of : ℕ → ℕ → ℕ
+most_of top at = cond (eqb at (top / 16)) (top % 16) 15
+
+-- The four bits that n times four more follow. The bits before them are `at`.
+abbrev pub tail_step : ℕ → Pixels → (act pred row at : ℕ) → Float → Float → Step
+tail_step n x act pred row at = step x (act * 5 + (x.steps - suc n)) pred (row + at) (2 ^ (4 * n)) (at * 16 * 2 ^ (4 * n)) (most_of (x.hi / 2 ^ (4 * n)) at)
+
+-- The last n times four bits of a value that begins with `at`.
+unfoldable pub tail : ℕ → Pixels → Frame → (act pred row at : ℕ) → Float → Float → Tree (ℕ × Pixels)
+tail zero x q act pred row at low high = done (at, x)
+tail (suc n) x q act pred row at low high =
+    bind (half x q (tail_step n x act pred row at low high)) (λ r. tail n r.1 q act pred (row + 2 ^ (4 * (x.steps - suc n))) (at * 16 + r.0.lo) r.0.a r.0.c)
+
+pub reads-end : (x : Pixels) (q : Frame) (act pred row at : ℕ) (low high : Float) (s : Source) → Reads (tail 0 x q act pred row at low high) s s (at, x)
+unfolding tail
+reads-end x q act pred row at low high s = reads-done (at, x) s
+
+pub reads-tail : (n : ℕ) (x x1 x2 : Pixels) (q : Frame) (act pred row at : ℕ) (low high : Float) (s0 s1 s2 : Source) (e : Spot) (v : ℕ) →
+    Reads (half x q (tail_step n x act pred row at low high)) s0 s1 (e, x1) → Reads (tail n x1 q act pred (row + 2 ^ (4 * (x.steps - suc n))) (at * 16 + e.lo) e.a e.c) s1 s2 (v, x2) →
+    Reads (tail (suc n) x q act pred row at low high) s0 s2 (v, x2)
+unfolding tail
+reads-tail n x x1 x2 q act pred row at low high s0 s1 s2 e v h i =
+    reads-bind (half x q (tail_step n x act pred row at low high)) (λ r. tail n r.1 q act pred (row + 2 ^ (4 * (x.steps - suc n))) (at * 16 + r.0.lo) r.0.a r.0.c) s0 s1 s2 (e, x1) (v, x2) h i
+
+abbrev pub WIDER : Float
+WIDER = float 1068289229
+
+-- One over a width, from the errors nearby and what they have meant so far.
+abbrev pub inverse : Float → Float → Float → Float
+inverse near ratio wider = ONE ⊘ (near ⊗ ratio ⊗ wider)
+
+abbrev pub four : List Float → ℕ → Four
+four l i = record { a = at l i; b = at l (i + 1); c = at l (i + 2); d = at l (i + 3) }
+
+unfoldable pub frame : Pixels → Four → Four → ℕ → Frame
+frame x center near act =
+    let r = four x.ratio (act * 4) in
+    let inv : Four = record { a = inverse near.a r.a WIDER; b = inverse near.b r.b WIDER; c = inverse near.c r.c ONE; d = inverse near.d r.d ONE } in
+    record { inv = inv; mid = record { a = center.a ⊗ inv.a; b = center.b ⊗ inv.b; c = center.c ⊗ inv.c; d = center.d ⊗ inv.d }; part = four x.share (act * 4) }
+
+-- Of more than a byte: where the window of 256 values around the prediction begins, in units of 16.
+abbrev pub window : ℕ → ℕ → ℕ
+window hi pred = min ((pred + 8) / 16 - 8) (hi / 16 - 15)
+
+abbrev pub LOW : Float
+LOW = float 3204448256
+
+abbrev pub nearby_step : Pixels → (act pred : ℕ) → Step
+nearby_step x act pred = step x (act * 5 + 4) pred (x.near + window x.hi pred) 16 (window x.hi pred * 16) 15 LOW HALF
+
+unfoldable pub nearby : Pixels → Frame → (act pred : ℕ) → Tree (ℕ × Pixels)
+nearby x q act pred =
+    bind (half x q (nearby_step x act pred)) (λ r. tail 1 r.1 q act pred (x.near - 2 ^ (4 * (x.steps - 1))) (window x.hi pred + r.0.lo) r.0.a r.0.c)
+
+unfoldable pub entire : Pixels → Frame → (act pred : ℕ) → Tree (ℕ × Pixels)
+entire x q act pred = tail x.steps x q act pred 0 0 LOW HALF
+
+abbrev pub farther : Pixels → ℕ → Bool → Pixels
+farther x act b = record x { far = set x.far act (adapt (count x.far act) b 5) }
+
+unfoldable pub check : Pixels → (act pred v : ℕ) → Pixels
+check x act pred v = cond (leb 3000 (count x.far act)) (farther x act (ltb v (window x.hi pred * 16) || leb 256 (v - window x.hi pred * 16))) x
+
+-- Whether a value is outside of the window. Nothing is asked if that is likely.
+unfoldable pub outside : Pixels → ℕ → Tree (Bool × Pixels)
+outside x act = cond (leb 3000 (count x.far act)) (done (true, x)) (ask (p_of (count x.far act)) (λ b. done (b, farther x act b)))
+
+abbrev pub found : Pixels → Bool → Frame → (act pred : ℕ) → Tree (ℕ × Pixels)
+found x out q act pred = cond out (entire x q act pred) (nearby x q act pred)
+
+unfoldable pub broad : Pixels → Frame → (act pred : ℕ) → Tree (ℕ × Pixels)
+broad x q act pred = bind (outside x act) (λ o. bind (found o.1 o.0 q act pred) (λ r. done (r.0, check r.1 act pred r.0)))
+
+unfoldable pub right : Float → Float → Float → Float → Float
+right v center inv share = share ⊗ ((cut ((v ⊖ center ⊕ HALF) ⊗ inv) ⊖ cut ((v ⊖ center ⊖ HALF) ⊗ inv)) ⊕ float 869711765)
+
+abbrev pub share_after : Float → Float → Float → Float
+share_after share mass k = share ⊕ (mass ⊗ k ⊕ float 990057071 ⊖ share) ⊗ float 1027101164
+
+abbrev pub ratio_after : Float → Float → Float → Float → Float
+ratio_after ratio v center near = ratio ⊕ (with_sign false (v ⊖ center) ⊕ float 1028443341 ⊖ ratio ⊗ near) ⊘ (near ⊕ ONE) ⊗ float 1036831949
+
+abbrev pub put : List Float → ℕ → Four → List Float
+put l i v = set (set (set (set l i v.a) (i + 1) v.b) (i + 2) v.c) (i + 3) v.d
+
+unfoldable pub settle : Pixels → Frame → Four → Four → (act v : ℕ) → Pixels
+settle x q center near act v =
+    let w = whole (pos v) in
+    let a = right w center.a q.inv.a q.part.a in
+    let b = right w center.b q.inv.b q.part.b in
+    let c = right w center.c q.inv.c q.part.c in
+    let d = right w center.d q.inv.d q.part.d in
+    let k = float 1065218998 ⊘ ((a ⊕ b) ⊕ (c ⊕ d)) in
+    let r = four x.ratio (act * 4) in
+    record x {
+      share =
+        put x.share (act * 4)
+          (record { a = share_after q.part.a a k; b = share_after q.part.b b k; c = share_after q.part.c c k; d = share_after q.part.d d k });
+      ratio =
+        put x.ratio (act * 4)
+          (record {
+            a = ratio_after r.a w center.a near.a;
+            b = ratio_after r.b w center.b near.b;
+            c = ratio_after r.c w center.c near.c;
+            d = ratio_after r.d w center.d near.d;
+          });
+    }
+
+abbrev pub value : Pixels → Frame → (act pred : ℕ) → Tree (ℕ × Pixels)
+value x q act pred = cond (leb x.steps 2) (entire x q act pred) (broad x q act pred)
+
+-- One sample, and what is known after it.
+unfoldable pub sample : Pixels → Four → Four → (act pred : ℕ) → Tree (ℕ × Pixels)
+sample x center near act pred =
+    bind (value x (frame x center near act) act pred) (λ r. done (r.0, settle r.1 (frame x center near act) center near act r.0))
+
+pub reads-entire : (x x1 : Pixels) (q : Frame) (act pred : ℕ) (s0 s1 : Source) (v : ℕ) → Reads (tail x.steps x q act pred 0 0 LOW HALF) s0 s1 (v, x1) →
+    Reads (entire x q act pred) s0 s1 (v, x1)
+unfolding entire
+reads-entire x x1 q act pred s0 s1 v h = h
+
+pub reads-nearby : (x x1 x2 : Pixels) (q : Frame) (act pred : ℕ) (s0 s1 s2 : Source) (e : Spot) (v : ℕ) → Reads (half x q (nearby_step x act pred)) s0 s1 (e, x1) →
+    Reads (tail 1 x1 q act pred (x.near - 2 ^ (4 * (x.steps - 1))) (window x.hi pred + e.lo) e.a e.c) s1 s2 (v, x2) → Reads (nearby x q act pred) s0 s2 (v, x2)
+unfolding nearby
+reads-nearby x x1 x2 q act pred s0 s1 s2 e v h i =
+    reads-bind (half x q (nearby_step x act pred)) (λ r. tail 1 r.1 q act pred (x.near - 2 ^ (4 * (x.steps - 1))) (window x.hi pred + r.0.lo) r.0.a r.0.c) s0 s1 s2 (e, x1)
+      (v, x2) h i
+
+pub reads-likely : (x : Pixels) (act : ℕ) (s : Source) → 3000 ≤ count x.far act → Reads (outside x act) s s (true, x)
+unfolding outside
+reads-likely x act s far =
+    subst (λ b. Reads {A = Bool × Pixels} (cond b (done (true, x)) (ask (p_of (count x.far act)) (λ b. done (b, farther x act b)))) s s (true, x)) (sym ((leb-eq-true_iff 3000 (count x.far act)).1 far))
+      (reads-done (true, x) s)
+
+pub reads-asked : (x : Pixels) (act : ℕ) (s0 s1 : Source) (b : Bool) → count x.far act < 3000 → Reads (bit (p_of (count x.far act))) s0 s1 b →
+    Reads (outside x act) s0 s1 (b, farther x act b)
+unfolding outside
+reads-asked x act s0 s1 b near h =
+    subst (λ c. Reads {A = Bool × Pixels} (cond c (done (true, x)) (ask (p_of (count x.far act)) (λ b. done (b, farther x act b)))) s0 s1 (b, farther x act b))
+      (sym ((leb-eq-false_iff 3000 (count x.far act)).1 near))
+      (reads-bit (p_of (count x.far act)) (λ b. done (b, farther x act b)) s0 s1 b h ∙ reads-done (b, farther x act b) s1)
+
+pub reads-broad : (x x1 x2 : Pixels) (q : Frame) (act pred : ℕ) (s0 s1 s2 : Source) (out : Bool) (v : ℕ) → Reads (outside x act) s0 s1 (out, x1) →
+    Reads (found x1 out q act pred) s1 s2 (v, x2) → Reads (broad x q act pred) s0 s2 (v, check x2 act pred v)
+unfolding broad
+reads-broad x x1 x2 q act pred s0 s1 s2 out v h i =
+    let F : ℕ × Pixels → Tree (ℕ × Pixels) = λ r. done (r.0, check r.1 act pred r.0) in
+    reads-bind (outside x act) (λ o. bind (found o.1 o.0 q act pred) F) s0 s1 s2 (out, x1) (v, check x2 act pred v) h
+      (reads-bind (found x1 out q act pred) F s1 s2 s2 (v, x2) (v, check x2 act pred v) i (reads-done (v, check x2 act pred v) s2))
+
+pub reads-sample : (x x1 : Pixels) (center near : Four) (act pred : ℕ) (s0 s1 : Source) (v : ℕ) → Reads (value x (frame x center near act) act pred) s0 s1 (v, x1) →
+    Reads (sample x center near act pred) s0 s1 (v, settle x1 (frame x center near act) center near act v)
+unfolding sample
+reads-sample x x1 center near act pred s0 s1 v h =
+    let q = frame x center near act in
+    reads-bind (value x q act pred) (λ r. done (r.0, settle r.1 q center near act r.0)) s0 s1 s1 (v, x1) (v, settle x1 q center near act v) h
+      (reads-done (v, settle x1 q center near act v) s1)
+
+-- ---- what fits
+
+-- How many counters the first s steps have, 16 at a time: one for each value of the bits before.
+abbrev pub starts : ℕ → ℕ
+starts zero = 0
+starts (suc s) = starts s + 2 ^ (4 * s)
+
+-- What teaching leaves as it is.
+abbrev pub Same : Pixels → Pixels → Type 0
+Same x y = (y.hi ≡ x.hi) × (y.steps ≡ x.steps) × (y.near ≡ x.near) × (y.gbits ≡ x.gbits)
+
+-- For up to 8 bits each predicted value has 17 rows of its own. Else they share a table.
+pub record Sized (hi steps near gbits common given : ℕ) : Type 0 where
+  pub some : 1 ≤ steps
+  pub few : steps ≤ 5
+  pub fits : hi < 2 ^ (4 * steps)
+  pub near_is : near ≡ starts steps
+  pub bits : (6 ≤ gbits) × (gbits ≤ 14)
+  pub room : (steps ≤ 2) × (common ≡ near * 16) × (given ≡ (hi + 1) * 17 * 16) ⊎ ((2 < steps) × (256 ≤ hi) × (common ≡ (near + hi / 16 + 1) * 16) × (given ≡ 2 ^ gbits * 16))
+
+-- ---- before the first sample
+
+unfoldable pub weights : ℕ → List Float
+weights zero = []
+weights (suc n) = weights n ++ [ cond (ltb (n % 12) 4) ONE (float 1028443341) ]
+
+-- How many times four bits the numbers up to hi have.
+abbrev pub steps_of : ℕ → ℕ
+steps_of hi = cond (ltb hi 16) 1 (cond (ltb hi 256) 2 (cond (ltb hi 4096) 3 (cond (ltb hi 65536) 4 5)))
+
+abbrev pub gbits_of : ℕ → ℕ
+gbits_of samples = max 6 (min 14 (size (samples / 4)))
+
+abbrev pub rows_of : ℕ → ℕ
+rows_of hi = cond (ltb 2 (steps_of hi)) (starts (steps_of hi) + hi / 16 + 1) (starts (steps_of hi))
+
+abbrev pub given_of : ℕ → ℕ → ℕ
+given_of hi samples = cond (ltb 2 (steps_of hi)) (2 ^ gbits_of samples) ((hi + 1) * 17)
+
+unfoldable pub new : (hi samples : ℕ) → Pixels
+new hi samples =
+    record {
+      hi = hi;
+      steps = steps_of hi;
+      near = starts (steps_of hi);
+      gbits = gbits_of samples;
+      mix = weights 2400;
+      share = replicate 160 (float 1048576000);
+      ratio = replicate 160 (float 1050253722);
+      common = replicate (rows_of hi * 16) 2147483648;
+      given = replicate (given_of hi samples * 16) 32768;
+      far = replicate 40 2000;
+    }
+
+pub length-weights : (n : ℕ) → length (weights n) ≡ n
+unfolding weights
+length-weights zero = refl
+length-weights (suc n) = omega (length-append (weights n) [ cond (ltb (n % 12) 4) ONE (float 1028443341) ], length-weights n)
+
+-- That a step's weights and counters are there.
+pub record Within (px : Pixels) (t : Step) : Type 0 where
+  pub common : t.common + 16 ≤ length px.common
+  pub given : t.given + 16 ≤ length px.given
+  pub mix : t.mix + 12 ≤ length px.mix
+
+-- Teaching changes no length.
+pub teach-within : (x : Pixels) (t t' : Step) (s : Spot) (v : Look) (d : ℕ) (b : Bool) → Within x t → Within (teach x t' s v d b) t
+unfolding teach
+teach-within x t t' s v d b h =
+    record {
+      common = omega (h.common, length-set x.common (t'.common + s.k) (common_after (count x.common (t'.common + s.k)) (aim_of b)));
+      given = omega (h.given, length-set x.given (t'.given + s.k) (given_after (count x.given (t'.given + s.k)) (aim_of b)));
+      mix = subst (λ n. t.mix + 12 ≤ n) (sym (three x.mix (t'.mix + d) ((aim_of b ⊖ v.p) ⊗ float 996499522) v.x v.y v.z)) h.mix;
+    }
+  where
+    three : (w : List Float) (i : ℕ) (e x y z : Float) → length (moved (moved (moved w i e x) (i + 4) e y) (i + 8) e z) ≡ length w
+    three w i e x y z =
+        length-set (moved (moved w i e x) (i + 4) e y) (i + 8) _ ∙ length-set (moved w i e x) (i + 4) _ ∙ length-set w i _
+
+abbrev pub Spots : Trail → Type 0
+Spots w = (w.s.k < 16) × (w.s1.k < 16) × (w.s2.k < 16) × (w.s3.k < 16)
+
+pub trail-spots : (x : Pixels) (q : Frame) (t : Step) (b b1 b2 b3 : Bool) → Spots (trail x q t b b1 b2 b3)
+trail-spots x q t true true true b3 = (omega, omega, omega, omega)
+trail-spots x q t true true false b3 = (omega, omega, omega, omega)
+trail-spots x q t true false true b3 = (omega, omega, omega, omega)
+trail-spots x q t true false false b3 = (omega, omega, omega, omega)
+trail-spots x q t false true true b3 = (omega, omega, omega, omega)
+trail-spots x q t false true false b3 = (omega, omega, omega, omega)
+trail-spots x q t false false true b3 = (omega, omega, omega, omega)
+trail-spots x q t false false false b3 = (omega, omega, omega, omega)
+
+-- The way led to where it was to lead.
+pub led-to : (x : Pixels) (q : Frame) (t : Step) (h : ℕ) → h < 16 → ((led x q t h).end.lo ≡ h) × ((led x q t h).end.k ≡ 16 + h)
+unfolding led
+led-to x q t h lt = go (is_one (h / 8)) (is_one (h / 4)) (is_one (h / 2)) (is_one h) (one (h / 8)) (one (h / 4)) (one (h / 2)) (one h)
+  where
+    of : Bool → ℕ
+    of b = cond b 1 0
+    one : (n : ℕ) → n % 2 ≡ of (is_one n)
+    one n = pick (is_one n) refl
+      where
+        pick : (b : Bool) → is_one n ≡ b → n % 2 ≡ of b
+        pick true e = (eqb-eq-true_iff (n % 2) 1).0 e
+        pick false e = omega ((eqb-eq-false_iff (n % 2) 1).0 e)
+    go : (b b1 b2 b3 : Bool) → h / 8 % 2 ≡ of b → h / 4 % 2 ≡ of b1 → h / 2 % 2 ≡ of b2 → h % 2 ≡ of b3 →
+        ((trail x q t b b1 b2 b3).end.lo ≡ h) × ((trail x q t b b1 b2 b3).end.k ≡ 16 + h)
+    go true true true true e e1 e2 e3 = (omega, omega)
+    go true true true false e e1 e2 e3 = (omega, omega)
+    go true true false true e e1 e2 e3 = (omega, omega)
+    go true true false false e e1 e2 e3 = (omega, omega)
+    go true false true true e e1 e2 e3 = (omega, omega)
+    go true false true false e e1 e2 e3 = (omega, omega)
+    go true false false true e e1 e2 e3 = (omega, omega)
+    go true false false false e e1 e2 e3 = (omega, omega)
+    go false true true true e e1 e2 e3 = (omega, omega)
+    go false true true false e e1 e2 e3 = (omega, omega)
+    go false true false true e e1 e2 e3 = (omega, omega)
+    go false true false false e e1 e2 e3 = (omega, omega)
+    go false false true true e e1 e2 e3 = (omega, omega)
+    go false false true false e e1 e2 e3 = (omega, omega)
+    go false false false true e e1 e2 e3 = (omega, omega)
+    go false false false false e e1 e2 e3 = (omega, omega)
+
+pub teach-same : (x : Pixels) (t : Step) (s : Spot) (v : Look) (d : ℕ) (b : Bool) → Same x (teach x t s v d b)
+unfolding teach
+teach-same x t s v d b = (refl, refl, refl, refl)
+
+pub no-weights : weights 0 ≡ []
+unfolding weights
+no-weights = refl
+
+pub next-weights : (n : ℕ) → weights (suc n) ≡ weights n ++ [ cond (ltb (n % 12) 4) ONE (float 1028443341) ]
+unfolding weights
+next-weights n = refl
+
+steps-parts : (hi : ℕ) → hi < 2 ^ 20 → (1 ≤ steps_of hi) × (steps_of hi ≤ 5) × (hi < 2 ^ (4 * steps_of hi)) × ((steps_of hi ≤ 2) ⊎ ((2 < steps_of hi) × (256 ≤ hi)))
+steps-parts hi lt = one (ltb hi 16) (ltb hi 256) (ltb hi 4096) (ltb hi 65536) refl refl refl refl
+  where
+    S : Bool → Bool → Bool → Bool → ℕ
+    S a b c d = cond a 1 (cond b 2 (cond c 3 (cond d 4 5)))
+    one : (a b c d : Bool) → ltb hi 16 ≡ a → ltb hi 256 ≡ b → ltb hi 4096 ≡ c → ltb hi 65536 ≡ d →
+        (1 ≤ S a b c d) × (S a b c d ≤ 5) × (hi < 2 ^ (4 * S a b c d)) × ((S a b c d ≤ 2) ⊎ ((2 < S a b c d) × (256 ≤ hi)))
+    one true b c d e f g h = (omega, omega, (ltb-eq-true_iff hi 16).0 e, inl omega)
+    one false true c d e f g h = (omega, omega, (ltb-eq-true_iff hi 256).0 f, inl omega)
+    one false false true d e f g h = (omega, omega, (ltb-eq-true_iff hi 4096).0 g, inr (omega, (ltb-eq-false_iff hi 256).0 f))
+    one false false false true e f g h = (omega, omega, (ltb-eq-true_iff hi 65536).0 h, inr (omega, (ltb-eq-false_iff hi 256).0 f))
+    one false false false false e f g h = (omega, omega, lt, inr (omega, (ltb-eq-false_iff hi 256).0 f))
+
+pub new-sized : (hi samples : ℕ) → hi < 2 ^ 20 → Sized hi (steps_of hi) (starts (steps_of hi)) (gbits_of samples) (rows_of hi * 16) (given_of hi samples * 16)
+new-sized hi samples lt =
+    let p = steps-parts hi lt in
+    record {
+      some = p.0;
+      few = p.1;
+      fits = p.2;
+      near_is = refl;
+      bits = (omega, omega);
+      room =
+        elim p.3 [
+          | inl small ↦
+              let no = (ltb-eq-false_iff 2 (steps_of hi)).1 small in
+              inl
+                (small, ap (λ b. cond b (starts (steps_of hi) + hi / 16 + 1) (starts (steps_of hi)) * 16) no,
+                  ap (λ b. cond b (2 ^ gbits_of samples) ((hi + 1) * 17) * 16) no)
+          | inr large ↦
+              let yes = (ltb-eq-true_iff 2 (steps_of hi)).1 large.0 in
+              inr
+                (large.0, large.1, ap (λ b. cond b (starts (steps_of hi) + hi / 16 + 1) (starts (steps_of hi)) * 16) yes,
+                  ap (λ b. cond b (2 ^ gbits_of samples) ((hi + 1) * 17) * 16) yes)
+        ];
+    }
+
+pub starts-few : (s : ℕ) → s ≤ 5 → starts s ≤ 69905
+starts-few zero le = omega
+starts-few (suc zero) le = omega
+starts-few (suc (suc zero)) le = omega
+starts-few (suc (suc (suc zero))) le = omega
+starts-few (suc (suc (suc (suc zero)))) le = omega
+starts-few (suc (suc (suc (suc (suc zero))))) le = omega
+starts-few (suc (suc (suc (suc (suc (suc s)))))) le = absurd omega
+
+-- How much a plane's counters take at most.
+pub few-counters : (hi samples : ℕ) → hi < 2 ^ 20 → (rows_of hi ≤ 135441) × (given_of hi samples ≤ 16384)
+few-counters hi samples lt =
+    let z = new-sized hi samples lt in
+    let S = steps_of hi in
+    let s = starts-few S z.few in
+    let g : 2 ^ gbits_of samples ≤ 2 ^ 14 = pow-le-pow_right {n = 2} omega {i = gbits_of samples} {j = 14} z.bits.1 in
+    elim z.room [
+      | inl small ↦
+          let h : 2 ^ (4 * S) ≤ 2 ^ 8 = pow-le-pow_right {n = 2} omega {i = 4 * S} {j = 8} (omega small.0) in (omega (small.1, s), omega (small.2, h, z.fits))
+      | inr large ↦ (omega (large.2, s, lt), omega (large.3, g))
+    ]

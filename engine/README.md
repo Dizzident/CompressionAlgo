@@ -28,8 +28,8 @@ arithmetic and no proof obligations, and a twin needs no more than that.
 
 ## Status
 
-All crates build with a verdict. For `coder`, `order1`, `coder64`, `numbers`, `predicted` and `blocks` it says that their code meets its contracts, which
-name the spec functions that the round trips are about.
+All crates build with a verdict. For all but `deflate`, `unpack`, `pack` and `app` it says that their code meets its contracts, which name the spec functions that the
+round trips are about.
 
 | Crate | What `bazel build` proves |
 |---|---|
@@ -39,6 +39,14 @@ name the spec functions that the round trips are about.
 | `numbers` | Its adaptive bits and whole numbers (`res_code`), the same way. |
 | `predicted` | `there_and_back(m, m, values) ≡ Some values`: whatever the predictor `m`, what `coder64` encodes comes back, and isn't called damaged. |
 | `blocks` | Restoring files that the fast engine cut into blocks, and archives in parts: `table` and `restore` give what the spec gives, or refuse what it refuses. What unpacks the inside of a block is a parameter. |
+| `inside` | What a block holds: `unpack(packed) ≡ specs.unpack packed`, for the paths of the fast engine that are ported so far. It refuses blocks of any other path. |
+| `steps` | `there_and_back`: whatever is made bit by bit, by a predictor that depends only on what is there so far, comes out of the bits that `coder64` wrote for it. |
+| `few`, `bitmaps`, `gaps` | Three such predictors: for data of at most four byte values (`few.h`), for rows of bits (`bitcm.h`), and for numbers in increasing order (`fast.c`). |
+| `ranks`, `units` | Data from ranks among the values that occur (`rank.h`), and records with columns of floats from whole numbers (`unit.h`). |
+| `reading` | Reading a number, some numbers, so many bytes, or bytes behind their number, from a place on, or saying that they aren't there. |
+| `choices` | Reading a stream bit by bit along a tree: what the code reads is what the spec's tree gives for the stream. `there-and-back` in its spec says for every tree that what was written comes back. |
+| `samples`, `derived`, `tables` | Tables of numbers (`PATH_NUM` of `fast.c`): a segment with its three stages of foretelling, columns that a polynomial of others gives (`derive.h`), and the frame around both. |
+| `pixels`, `planes`, `lattice`, `grid` | Pictures (`PATH_GRID` of `fast.c`): a sample from the mixture of four experts (`pixel.h`), a band of rows with the two predictors that know what is nearby (`grid_run`), channels that come from three hidden planes (`lattice.h`), and the frame around them. |
 | `deflate` | Restoring zip-style streams (deflate and LZW) from their texts and notes has no undefined behavior, for any input. It has no contract yet. |
 | `unpack` | The same for restoring what the Python engine packed, with all of its 16 predictors and all three back ends. |
 | `pack`, `app` | The same for packing, with 14 of the predictors, and for the application, which does both. |
@@ -86,17 +94,19 @@ damaged streams. Three of its eight kinds of scripts steer the bounds to a multi
 
 ## Files in blocks, and archives in parts
 
-`blocks` is the restoring half of `prototype/fast/blocks.h`, without its memory limit and its threads. `specs/Format.antt` says what is accepted and what it means, in
+`blocks` is the restoring half of `prototype/fast/blocks.h`, without its threads. How much memory a block may take is read here and enforced in `inside`. `specs/Format.antt` says what is accepted and what it means, in
 the steps of the C code. What is proved, in `specs/Theorems.antt` and `specs/Writing.antt`:
 
+- **Each block claims more memory than 32 MiB and 8 bytes for each of its own** (`accepted`), since none takes less. C goes by these claims when it restores many
+  blocks at once, so it refuses smaller ones too.
 - **The blocks cover the file exactly once,** in order and without a gap (`accepted`, `covered`), for every table that is accepted, damaged or not. Each has at least one
-  byte and at most 1 GiB, stands inside the packed file, and begins where the one before has ended or later. After the last come 4 bytes, and then the end.
+  byte and at most 64 MiB, stands inside the packed file, and begins where the one before has ended or later. After the last come 4 bytes, and then the end.
 - **No number in the file leads to an overflow or to reading outside of the data.** The code is total and its contracts ask nothing of the bytes.
 - **Joined parts are the packed file** (`slices-joined`, `pieces-hold`, and the contract of `Parts::get`): reading across parts gives what reading the joined file gives, and
   never asks a part for bytes that it doesn't have (`pieces-in`).
 - **Every cut is refused** (`cut-refused`), whether in a number, a block or the last checksum, and so is every file with something behind its end (`longer-refused`).
 - **What is written comes back** (`round_trip`): for every packer of block insides that can be undone, whatever it is, `restore` gives the file. This holds for 2 blocks or
-  more of up to 1 GiB each, written as the spec's `written` does it. The packing half of `blocks.h` isn't ported, so that C writes the same is only tested.
+  more of up to 64 MiB each, written as the spec's `written` does it. The packing half of `blocks.h` isn't ported, so that C writes the same is only tested.
   `stored-back` is an example of such a packer.
 - **"It couldn't be read" is only said of a source that can't be read.** Which of the other reasons is given isn't proved, but compared with C.
 
@@ -104,8 +114,63 @@ the steps of the C code. What is proved, in `specs/Theorems.antt` and `specs/Wri
   checksums and all their numbers of MiB. That is so since this port. Before, nothing covered how much memory a block takes, and with a wrong number there C restored
   too many blocks at once and ran out of memory.
 
-No proof can say that all damage is noticed, since a checksum of 4 bytes may fit by chance. The C code and this one were compared on 100,000 made-up archives, whole, damaged,
-cut and swapped: they found the same blocks, or refused for the same reason.
+No proof can say that all damage is noticed, since a checksum of 4 bytes may fit by chance.
+
+`python3 engine/blocks_trial/compare.py 1 5 2000` makes up archives, whole, damaged, cut and swapped, and compares the tables, or the reasons for refusing, with
+those of `blocks.h`. Then both restore archives whose blocks hold their data as it is or in pieces, whole and damaged: they have to write the same files, and nothing
+but the file that was packed.
+
+## What a block holds
+
+`inside` is `unpack` of `prototype/fast/fast.c`: the length of the data, its checksum, and how it was packed, which begins with the number of a path. Paths may hold data
+that another path packed. So far there are 9 of the 27 paths, so `restore` can't yet restore most real files:
+
+| Path | What it holds | What comes back |
+|---|---|---|
+| 0, STORE | data as it is | `whole-back` |
+| 2, NUM | rows of numbers, or of floats that are short decimals | `tabled-back`, from `segment-back` in `samples`, `derive-back` in `derived` and `data-back` in `tables` |
+| 3, GRID | pictures: rows of pixels with up to four samples of one or two bytes | `picture-comes-back`, from `sample-reach` in `pixels`, `band-reach` in `planes` and `rows-back` in `grid`; with hidden planes `hidden-comes-back`, from `picture-reach` in `lattice` and `hidden-rows-back` in `grid` |
+| 12, FEW | data of at most four byte values, two bits each | `letters-back`, from `few-back` |
+| 14, BITS | rows of bits, such as pages in black and white | `rows-back`, from `bitmaps-back` |
+| 15, UNIT | records with columns of floats that are whole numbers times a unit | `united-back`, from `given-back` and `columns-back` |
+| 16, TURN | words whose bytes were turned around | `turn-back` |
+| 18, RANKS | numbers as ranks among the values that occur | `ranked-back`, from `words-back` and `gaps-back` |
+| 26, CUT | 2 to 1,024 pieces, each packed by itself | `cut-back` |
+
+What is proved:
+
+- **Nothing in a block leads to an overflow, to reading outside of the data or to going on for ever.** The code is total, and `unpack` asks nothing of the bytes. At most
+  64 paths may hold each other, and none may give more than 1 GiB. C had neither limit before this port: a made-up file of 3.4 KB, whose paths held each other 780 deep,
+  filled its stack, and one of 11 MB went on to fill all of the memory.
+- **What the paths hold for each other stays within a limit:** what the block says that it takes, but at most 1,344 MiB and 8 bytes for each of its first 32 Mi bytes. The code
+  counts as C's `hold` does, and refuses what goes beyond. The limit never changes what comes out, it only refuses (`gives-more`, and `table-more` in `tables`): what a
+  block gives with some memory, it also gives with more. That the memory really taken stays below the limit isn't proved, as neither side counts what a path works with.
+- **A path gives as many bytes as it is asked for** (`body-exact`, with `table-length` in `tables`, and `pixels-length` in `grid`), and what `unpack` gives has the length and the checksum that the block names (`came-right`).
+- **What is written comes back,** by the theorems in the table. Each is about a writer in the spec. For UNIT it doesn't matter which whole numbers the packer tries: where one
+  doesn't give the float, the float is sent as it is. For NUM the packer may choose the lists of values, the columns that others give, the weights and the parts, and with
+  floats also the numbers, as those that don't give the float are corrected. `numbered-back` is the simplest such choice, for any data.
+  For GRID the packer may choose the ranges of the samples, if all of a picture's have room, the changes of the weights in every row, and into how many bands it cuts. For every
+  picture there is such a choice (`picture-can`). Where the channels of a picture come from hidden planes, the packer may choose the map, the planes, the tables and what is
+  filled in, as long as the decoder accepts the numbers: every pixel that comes out wrong is mended. `hidden-wholes` and `hidden-halves` give such choices for each of the two kinds.
+  For NUM, GRID, UNIT, RANKS, TURN and CUT the theorem asks that what the inner path holds comes back.
+  `file-back` puts this together with `blocks`: for every packer whose blocks come back within the memory that they claim, so does the whole file. `stores` and `cuts` are two such packers.
+
+- **The floats of NUM and GRID round as the spec's do, for any input.** `samples`, `derived`, `pixels` and `planes` compute in the same order as C, also with what is no
+  number, and the contracts say float by float what comes out.
+
+The port still takes more than C in three points. The bytes in front of the rows of NUM and GRID and behind them may be packed by any path here, but in C they are only stored, sorted
+or foretold by the last bytes. A table may name more exceptions here than it has values. And a block may be packed to more than 1 MiB over its length. No packer writes any of these. The comparison builds a C decoder without
+the first two limits. So a real table comes back here if those bytes are stored; where they are packed, that takes path 4, which is ported next. Tables whose blocks overlap (`lapped.h`) are refused so far.
+
+What isn't: that C's packers write what the spec's writers do. That is only tested (`packed.py`, below). Nor does a proof notice a wrong number that code and spec
+share: a limit in `units` was 10 times what C has, and all of the proofs passed. The comparison with C showed it on its first block.
+
+`python3 engine/inside_trial/compare.py 1 60 5000` makes up blocks that hold each other in these ways, whole and damaged, and compares with C what comes out, or why it
+is refused. Where only the checksum is wrong, both get the right one and unpack the block again, so what comes out of damaged data is compared too.
+`python3 engine/inside_trial/packed.py 100 FILE...` lets C pack made-up texts and pieces of files, and restores them with `inside`. Where a path that isn't ported holds a
+part of one, that part stands there as it is instead.
+`python3 engine/tables_trial/compare.py 1 30 200` and `python3 engine/samples_trial/compare.py 1 40 200` compare whole tables and single segments in the same way, and
+`pixels_trial`, `planes_trial` and `lattice_trial` have such a `compare.py` for single planes, for bands of rows and for hidden planes.
 
 ## Checking
 
@@ -158,6 +223,6 @@ data and compares it. If that ever failed, it would store the data as it is and 
 ## Next
 
 - `deflate`: turn its checks into proofs, function by function, so that it can't panic. Then its round trip.
-- The fast engine's other paths and their predictors, which are what makes the results in the main README: first the ones that restore. Its coder and the reading of its blocks
-  are done.
+- The fast engine's other paths and their predictors, which are what makes the results in the main README: first the ones that restore. Its coder, its blocks and the
+  frame around the paths are done, and 9 of its 27 paths.
 - Proofs for `unpack`, one predictor at a time: that it can't panic, then its round trip. Each needs only its twin and the proof that its code computes it.

@@ -12,7 +12,7 @@ There are three parts, all lossless:
 |---|---|---|
 | **The fast engine**, [`prototype/fast/`](prototype/FINDINGS.md#a-fast-engine) | C, built for 100 MB/s each way. All results below are its | Works, and is well tested, but isn't proved |
 | **The Python engine**, [`prototype/`](prototype/README.md) | Slow, for trying predictors quickly | Works. It met the first goal, below |
-| **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, and an application that packs and restores as the Python engine does, to the same size |
+| **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, the restoring half of 9 of the fast engine's 27 ways to pack, proved, and an application that packs and restores as the Python engine does, to the same size |
 
 Most compressors use one method for everything. This one looks for the process that made the data:
 
@@ -41,8 +41,8 @@ fast/fast d PACKED FILE           # restore, also from the parts
 
 A file may be of any size. Restoring one needs room for it on the disk and no more than 2 GB of memory. If a part is missing or anything is damaged, it says so and leaves no file behind.
 
-**There is no release yet, and the format still changes: an archive can only be restored by the version that made it.** So don't use it to keep anything. Versions up to commit cfc401f also have
-faults by which some files don't come back at all ([what happened](prototype/FINDINGS.md#faults-that-the-benchmark-could-not-show)).
+**There is no release yet, and the format still changes: an archive can only be restored by the version that made it.** So don't use it to keep anything. Versions up to commit f9c6af5 also have
+faults by which some files don't come back on another kind of processor, and up to cfc401f some don't come back at all ([what happened](prototype/FINDINGS.md#faults-that-the-benchmark-could-not-show)).
 
 ## How well it compresses
 
@@ -52,20 +52,20 @@ two thirds of its lead on the 25. paq8px, the strongest compressor that we could
 Against it:
 
 - **In total ours are 0.6% larger, but that figure flatters us.** Two of the 100 files carry it: `kodim04.png`, a photo that is zipped inside, and `taxi.parquet`,
-  whose columns are. paq8px gained next to nothing on either. Without those two, ours are 6.1% larger. The photo is also from the same series as two of the 25, and `taxi.parquet`
+  whose columns are. paq8px gained next to nothing on either. Without those two, ours are 6.0% larger. The photo is also from the same series as two of the 25, and `taxi.parquet`
   once showed us a wrong choice of the engine, which was then mended, so neither is as new to the engine as the others.
 - **A typical file is larger**: by 13% for the one in the middle, and 85 of 100 are.
 
-**On whole files** (13 of them, 255 MB) it is 37% smaller than bsc and 10.2% larger than paq8px. It is far ahead on numbers (a star catalog 45% smaller, weather data 23%, MRI pictures 16%) and
+**On whole files** (13 of them, 255 MB) it is 37% smaller than bsc and 9.8% larger than paq8px. It is far ahead on numbers (a star catalog 45% smaller, weather data 23%, MRI pictures 16%) and
 far behind on programs and source code (up to 61% larger), where paq8px goes on learning for much longer ([the table](prototype/FINDINGS.md#whole-files-not-slices)).
 
 - Each file is its first MiB at most. Ours and every fast compressor restored every file exactly. Of paq8px's, only those of the 25 datasets were restored.
-- On one file, paper.pdf, paq8px was stopped after 52 minutes with 24 KB written. The file counts in every comparison but that one. The last change made it 17% smaller, which the comparison with paq8px therefore doesn't show
+- On one file, paper.pdf, paq8px was stopped after 52 minutes with 24 KB written. The file counts in every comparison but that one. A later change made it 17% smaller, which the comparison with paq8px therefore doesn't show
   ([how](prototype/FINDINGS.md#a-choice-that-is-checked-afterwards)).
 - Sizes are with one thread for each file. With several, long files are coded in parts side by side: with 16 threads 20 of the 101 files get larger, and all of them together 0.6%.
 - In the grids, bsc is the better of its two settings here, and "the best fast one" is the smallest of the five for that file.
 - **Speed**: the [table below](#speed-for-each-kind-of-file) has it for each kind of file. It was measured while other programs kept the machine busy, and this machine has done twice as much in quieter minutes: 74 to 86 MB/s compressing and
-  123 to 153 decompressing over all files, 16 threads at once. Compared at the same moment, the version before this one packs about 19% slower than commit cfc401f and unpacks 4% slower: that is the price of smaller files. This one takes another 2.5% of work to pack the 25 datasets, and none to unpack
+  123 to 153 decompressing over all files, 16 threads at once. Compared at the same moment, commit a9dfc0b packs about 19% slower than cfc401f and unpacks 4% slower: that is the price of smaller files. Since then it takes another 2.4% of work to pack the 25 datasets, and 1% to unpack
   ([where the time goes](prototype/FINDINGS.md#what-the-smaller-files-cost-in-packing-time)). Files with zipped pictures in them take about twice as long as in that version, both ways.
 - **Memory**: 2 GB are enough to restore a file of any size ([how](prototype/FINDINGS.md#files-of-any-size-in-2-gb-of-memory)). Where more is free, up to three quarters of it are used, both ways, to work on more blocks of a large file at once.
   A file of 1 MiB takes 14 to 75 MiB to compress on one thread and 13 to 30 to restore, and one PDF full of packed streams 230 and 161. The 13 whole files of 5 to 51 MB take up to 333 MiB to compress and 226 to restore on one thread, and 771 and 551 on 16.
@@ -80,13 +80,13 @@ far behind on programs and source code (up to 61% larger), where paq8px goes on 
 | | 101 new files, bytes | Ours against it | The 25 it was built on, bytes | Ours against it | Compress, MB/s | Decompress, MB/s |
 |---|---:|---:|---:|---:|---:|---:|
 | Original | 72,370,629 | | 24,442,398 | | | |
-| **Ours** (fast engine) | **16,558,014** | | **4,896,157** | | 74-86 | 123-153 |
+| **Ours** (fast engine) | **16,534,914** | | **4,891,324** | | 74-86 | 123-153 |
 | paq8px -9L | 16,217,162 (without paper.pdf) | +0.6% | 5,917,203 | -17.3% | 0.008 | 0.008 |
-| bsc -e2 -r -s | 23,582,179 | -29.8% | 8,807,352 | -44.4% | 142 | 192 |
-| bsc -e2 | 23,830,819 | -30.5% | 8,945,396 | -45.3% | 175 | 197 |
-| xz -9e | 24,713,660 | -33.0% | 9,532,108 | -48.6% | 41 | 742 |
-| brotli -q 11 | 25,087,229 | -34.0% | 9,590,220 | -48.9% | 7 | 1,323 |
-| bzip2 -9 | 25,446,547 | -34.9% | 9,530,876 | -48.6% | 165 | 348 |
+| bsc -e2 -r -s | 23,582,179 | -29.9% | 8,807,352 | -44.5% | 142 | 192 |
+| bsc -e2 | 23,830,819 | -30.6% | 8,945,396 | -45.3% | 175 | 197 |
+| xz -9e | 24,713,660 | -33.1% | 9,532,108 | -48.7% | 41 | 742 |
+| brotli -q 11 | 25,087,229 | -34.1% | 9,590,220 | -49.0% | 7 | 1,323 |
+| bzip2 -9 | 25,446,547 | -35.0% | 9,530,876 | -48.7% | 165 | 348 |
 | zstd -19 | 26,473,008 | -37.5% | 10,243,311 | -52.2% | 56 | 2,631 |
 
 ### Speed for each kind of file
@@ -133,139 +133,139 @@ One large file, on 16 threads:
 
 | File | What it is | Original | **Ours** | zstd | brotli | xz | bzip2 | bsc | paq8px | Ours against the best fast one | Ours against paq8px |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| kodim04.png | compressed: PNG | 637,432 | **217,045** | 637,463 | 637,437 | 635,660 | 637,432 | 630,604 | 617,261 | -65.6% | -64.8% |
-| lua.tar.gz | compressed: tar.gz | 363,329 | **198,260** | 363,351 | 363,334 | 363,404 | 365,347 | 363,375 | 362,683 | -45.4% | -45.3% |
-| taxi.parquet | table: Parquet | 1,048,576 | **644,675** | 1,045,566 | 1,048,581 | 1,047,804 | 1,052,637 | 1,047,270 | 1,024,836 | -38.3% | -37.1% |
-| flask.tar | code: Python project (tar) | 1,048,576 | **303,894** | 510,128 | 502,966 | 509,004 | 518,571 | 497,304 | 444,046 | -38.9% | -31.6% |
-| kodim19.ppm | picture: photo | 1,048,576 | **209,833** | 556,299 | 568,223 | 535,284 | 483,216 | 457,696 | 305,138 | -54.2% | -31.2% |
-| kodim13.ppm | picture: photo | 1,048,576 | **298,570** | 727,573 | 750,808 | 708,444 | 665,729 | 628,164 | 428,243 | -52.5% | -30.3% |
-| kodim07.ppm | picture: photo | 1,048,576 | **168,965** | 497,480 | 479,521 | 473,440 | 425,260 | 394,208 | 241,744 | -57.1% | -30.1% |
-| piano.wav | sound: piano | 1,048,576 | **304,615** | 869,998 | 795,630 | 790,620 | 775,900 | 566,016 | 418,983 | -46.2% | -27.3% |
-| air.nc | grid: netCDF air temperature | 1,048,576 | **297,532** | 596,979 | 570,992 | 542,092 | 419,803 | 400,730 | 336,131 | -25.8% | -11.5% |
+| kodim04.png | compressed: PNG | 637,432 | **217,036** | 637,463 | 637,437 | 635,660 | 637,432 | 630,604 | 617,261 | -65.6% | -64.8% |
+| lua.tar.gz | compressed: tar.gz | 363,329 | **197,999** | 363,351 | 363,334 | 363,404 | 365,347 | 363,375 | 362,683 | -45.5% | -45.4% |
+| taxi.parquet | table: Parquet | 1,048,576 | **644,676** | 1,045,566 | 1,048,581 | 1,047,804 | 1,052,637 | 1,047,270 | 1,024,836 | -38.3% | -37.1% |
+| flask.tar | code: Python project (tar) | 1,048,576 | **303,385** | 510,128 | 502,966 | 509,004 | 518,571 | 497,304 | 444,046 | -39.0% | -31.7% |
+| kodim19.ppm | picture: photo | 1,048,576 | **209,636** | 556,299 | 568,223 | 535,284 | 483,216 | 457,696 | 305,138 | -54.2% | -31.3% |
+| kodim13.ppm | picture: photo | 1,048,576 | **298,518** | 727,573 | 750,808 | 708,444 | 665,729 | 628,164 | 428,243 | -52.5% | -30.3% |
+| kodim07.ppm | picture: photo | 1,048,576 | **168,919** | 497,480 | 479,521 | 473,440 | 425,260 | 394,208 | 241,744 | -57.1% | -30.1% |
+| piano.wav | sound: piano | 1,048,576 | **304,606** | 869,998 | 795,630 | 790,620 | 775,900 | 566,016 | 418,983 | -46.2% | -27.3% |
+| air.nc | grid: netCDF air temperature | 1,048,576 | **297,270** | 596,979 | 570,992 | 542,092 | 419,803 | 400,730 | 336,131 | -25.8% | -11.6% |
 | photo.jpg | compressed: JPEG | 9,022 | **7,753** | 8,782 | 8,731 | 8,868 | 9,220 | 9,058 | 8,579 | -11.2% | -9.6% |
-| cacert.pem | base64: certificates | 228,633 | **109,236** | 124,016 | 122,090 | 124,420 | 130,152 | 126,972 | 114,233 | -10.5% | -4.4% |
-| ripgrep.tar | code: Rust project (tar) | 1,048,576 | **73,269** | 126,979 | 116,542 | 120,660 | 124,619 | 115,470 | 76,548 | -36.5% | -4.3% |
-| calgary-paper1 | Calgary: troff paper | 53,161 | **11,964** | 17,622 | 15,457 | 17,292 | 16,558 | 15,772 | 12,286 | -22.6% | -2.6% |
-| example4d.nii | medical: functional MRI | 1,048,576 | **197,045** | 288,446 | 250,688 | 247,480 | 233,121 | 223,578 | 200,674 | -11.9% | -1.8% |
-| anatomy.nii | medical: MRI volume | 68,002 | **51,549** | 61,856 | 56,793 | 58,856 | 58,432 | 57,730 | 52,380 | -9.2% | -1.6% |
-| esc50-engine.wav | sound: engine | 441,044 | **182,909** | 358,611 | 309,805 | 326,344 | 292,008 | 261,226 | 179,343 | -30.0% | +2.0% |
-| hubble.fits | telescope: FITS floats | 699,840 | **520,678** | 592,568 | 582,653 | 584,488 | 612,723 | 580,230 | 510,231 | -10.3% | +2.0% |
-| speech.wav | sound: speech, 8 kHz | 538,014 | **269,905** | 412,990 | 347,603 | 367,152 | 352,923 | 317,614 | 264,429 | -15.0% | +2.1% |
-| eeg.edf | signal: brain waves | 1,048,576 | **346,379** | 531,669 | 477,526 | 471,740 | 435,116 | 410,762 | 339,207 | -15.7% | +2.1% |
-| minilm | neural network: float32 weights | 1,048,576 | **521,807** | 647,291 | 585,483 | 581,320 | 600,350 | 543,270 | 510,364 | -4.0% | +2.2% |
-| calgary-progc | Calgary: C | 39,611 | **9,024** | 12,794 | 11,619 | 12,572 | 12,544 | 11,992 | 8,746 | -22.3% | +3.2% |
-| busybox-armv7l | program: ELF armv7l | 1,048,576 | **405,759** | 569,028 | 520,948 | 497,872 | 577,973 | 529,332 | 391,205 | -18.5% | +3.7% |
-| calgary-obj1 | Calgary: VAX object | 21,504 | **7,176** | 9,833 | 9,341 | 9,456 | 10,787 | 10,402 | 6,911 | -23.2% | +3.8% |
+| ripgrep.tar | code: Rust project (tar) | 1,048,576 | **72,876** | 126,979 | 116,542 | 120,660 | 124,619 | 115,470 | 76,548 | -36.9% | -4.8% |
+| cacert.pem | base64: certificates | 228,633 | **109,214** | 124,016 | 122,090 | 124,420 | 130,152 | 126,972 | 114,233 | -10.5% | -4.4% |
+| calgary-paper1 | Calgary: troff paper | 53,161 | **11,965** | 17,622 | 15,457 | 17,292 | 16,558 | 15,772 | 12,286 | -22.6% | -2.6% |
+| example4d.nii | medical: functional MRI | 1,048,576 | **197,036** | 288,446 | 250,688 | 247,480 | 233,121 | 223,578 | 200,674 | -11.9% | -1.8% |
+| anatomy.nii | medical: MRI volume | 68,002 | **51,540** | 61,856 | 56,793 | 58,856 | 58,432 | 57,730 | 52,380 | -9.2% | -1.6% |
+| ct.dcm | medical: CT slice | 39,206 | **15,180** | 23,086 | 19,983 | 20,156 | 19,893 | 19,174 | 15,043 | -20.8% | +0.9% |
+| esc50-engine.wav | sound: engine | 441,044 | **182,900** | 358,611 | 309,805 | 326,344 | 292,008 | 261,226 | 179,343 | -30.0% | +2.0% |
+| hubble.fits | telescope: FITS floats | 699,840 | **520,674** | 592,568 | 582,653 | 584,488 | 612,723 | 580,230 | 510,231 | -10.3% | +2.0% |
+| speech.wav | sound: speech, 8 kHz | 538,014 | **269,896** | 412,990 | 347,603 | 367,152 | 352,923 | 317,614 | 264,429 | -15.0% | +2.1% |
+| eeg.edf | signal: brain waves | 1,048,576 | **346,370** | 531,669 | 477,526 | 471,740 | 435,116 | 410,762 | 339,207 | -15.7% | +2.1% |
+| minilm | neural network: float32 weights | 1,048,576 | **521,567** | 647,291 | 585,483 | 581,320 | 600,350 | 543,270 | 510,364 | -4.0% | +2.2% |
+| calgary-progc | Calgary: C | 39,611 | **9,022** | 12,794 | 11,619 | 12,572 | 12,544 | 11,992 | 8,746 | -22.4% | +3.2% |
+| busybox-armv7l | program: ELF armv7l | 1,048,576 | **405,741** | 569,028 | 520,948 | 497,872 | 577,973 | 529,332 | 391,205 | -18.5% | +3.7% |
+| calgary-obj1 | Calgary: VAX object | 21,504 | **7,173** | 9,833 | 9,341 | 9,456 | 10,787 | 10,402 | 6,911 | -23.2% | +3.8% |
 | simple.las | laser scan: LAS | 36,437 | **16,283** | 25,746 | 21,909 | 21,748 | 25,133 | 23,364 | 15,677 | -25.1% | +3.9% |
-| calgary-bib | Calgary: bibliography | 111,261 | **20,447** | 31,940 | 28,380 | 30,604 | 27,467 | 26,002 | 19,506 | -21.4% | +4.8% |
-| ct.dcm | medical: CT slice | 39,206 | **15,787** | 23,086 | 19,983 | 20,156 | 19,893 | 19,174 | 15,043 | -17.7% | +4.9% |
-| yeast.fasta | DNA: yeast chromosome IV | 1,048,576 | **256,358** | 282,771 | 279,564 | 283,140 | 297,975 | 269,408 | 244,224 | -4.8% | +5.0% |
+| calgary-bib | Calgary: bibliography | 111,261 | **20,435** | 31,940 | 28,380 | 30,604 | 27,467 | 26,002 | 19,506 | -21.4% | +4.8% |
+| yeast.fasta | DNA: yeast chromosome IV | 1,048,576 | **256,312** | 282,771 | 279,564 | 283,140 | 297,975 | 269,408 | 244,224 | -4.9% | +4.9% |
 | wine.csv | CSV: measurements | 264,426 | **36,921** | 62,007 | 58,396 | 57,328 | 52,098 | 47,940 | 35,027 | -23.0% | +5.4% |
-| euve.fits | telescope: FITS | 1,048,576 | **62,244** | 79,745 | 77,506 | 72,812 | 77,909 | 63,894 | 58,838 | -2.6% | +5.8% |
-| calgary-book1 | Calgary: novel | 768,771 | **192,658** | 264,769 | 256,323 | 261,376 | 232,598 | 212,598 | 181,179 | -9.4% | +6.3% |
-| kodim20.pgm | picture: gray photo | 393,231 | **140,974** | 196,004 | 179,612 | 173,020 | 177,541 | 163,516 | 132,502 | -13.8% | +6.4% |
-| calgary-geo | Calgary: seismic floats | 102,400 | **44,443** | 63,055 | 52,915 | 53,168 | 56,921 | 53,954 | 41,759 | -16.0% | +6.4% |
+| euve.fits | telescope: FITS | 1,048,576 | **62,475** | 79,745 | 77,506 | 72,812 | 77,909 | 63,894 | 58,838 | -2.2% | +6.2% |
+| calgary-book1 | Calgary: novel | 768,771 | **192,615** | 264,769 | 256,323 | 261,376 | 232,598 | 212,598 | 181,179 | -9.4% | +6.3% |
+| kodim20.pgm | picture: gray photo | 393,231 | **140,973** | 196,004 | 179,612 | 173,020 | 177,541 | 163,516 | 132,502 | -13.8% | +6.4% |
+| calgary-geo | Calgary: seismic floats | 102,400 | **44,439** | 63,055 | 52,915 | 53,168 | 56,921 | 53,954 | 41,759 | -16.0% | +6.4% |
+| fashion | pictures: clothes | 1,048,576 | **436,266** | 576,281 | 515,141 | 508,984 | 545,616 | 508,068 | 405,981 | -14.1% | +7.5% |
 | diamonds.csv | CSV: prices | 1,048,576 | **89,781** | 191,416 | 185,271 | 179,400 | 152,242 | 140,992 | 83,343 | -36.3% | +7.7% |
 | organ.wav | sound: organ | 1,048,576 | **625,067** | 873,870 | 815,483 | 754,728 | 818,543 | 775,428 | 579,332 | -17.2% | +7.9% |
-| quakes.csv | CSV: earthquakes | 833,523 | **125,630** | 223,050 | 215,706 | 213,836 | 188,156 | 176,638 | 116,177 | -28.9% | +8.1% |
-| jq-macos-arm64 | program: Mach-O ARM64 | 807,984 | **160,750** | 248,030 | 228,283 | 214,852 | 305,256 | 248,046 | 148,442 | -25.2% | +8.3% |
-| northwind.sqlite | database: SQLite | 1,048,576 | **286,635** | 364,394 | 342,190 | 341,772 | 363,576 | 341,842 | 264,135 | -16.1% | +8.5% |
-| requests.whl | compressed: Python wheel | 62,574 | **33,038** | 60,778 | 60,577 | 61,500 | 61,698 | 61,434 | 30,352 | -45.5% | +8.8% |
-| yeast.gb | gene record: GenBank | 294,650 | **42,424** | 58,847 | 52,196 | 53,708 | 53,334 | 50,402 | 38,765 | -15.8% | +9.4% |
-| calgary-trans | Calgary: terminal session | 93,695 | **11,958** | 17,298 | 15,402 | 16,692 | 17,899 | 16,214 | 10,922 | -22.4% | +9.5% |
-| fashion | pictures: clothes | 1,048,576 | **445,151** | 576,281 | 515,141 | 508,984 | 545,616 | 508,068 | 405,981 | -12.4% | +9.6% |
+| jq-macos-arm64 | program: Mach-O ARM64 | 807,984 | **160,345** | 248,030 | 228,283 | 214,852 | 305,256 | 248,046 | 148,442 | -25.4% | +8.0% |
+| quakes.csv | CSV: earthquakes | 833,523 | **125,626** | 223,050 | 215,706 | 213,836 | 188,156 | 176,638 | 116,177 | -28.9% | +8.1% |
+| northwind.sqlite | database: SQLite | 1,048,576 | **286,631** | 364,394 | 342,190 | 341,772 | 363,576 | 341,842 | 264,135 | -16.1% | +8.5% |
+| requests.whl | compressed: Python wheel | 62,574 | **33,034** | 60,778 | 60,577 | 61,500 | 61,698 | 61,434 | 30,352 | -45.5% | +8.8% |
+| calgary-trans | Calgary: terminal session | 93,695 | **11,932** | 17,298 | 15,402 | 16,692 | 17,899 | 16,214 | 10,922 | -22.5% | +9.2% |
+| yeast.gb | gene record: GenBank | 294,650 | **42,399** | 58,847 | 52,196 | 53,708 | 53,334 | 50,402 | 38,765 | -15.9% | +9.4% |
+| adult.csv | CSV: census | 1,048,576 | **50,481** | 84,950 | 82,820 | 82,732 | 63,531 | 56,102 | 45,990 | -10.0% | +9.8% |
+| calgary-news | Calgary: Usenet | 377,109 | **91,255** | 122,704 | 112,968 | 118,908 | 118,600 | 110,410 | 82,407 | -17.3% | +10.7% |
 | covtype.csv | CSV: forest cover, whole numbers | 1,048,576 | **81,767** | 134,788 | 126,216 | 126,092 | 115,863 | 109,178 | 73,797 | -25.1% | +10.8% |
-| calgary-news | Calgary: Usenet | 377,109 | **91,326** | 122,704 | 112,968 | 118,908 | 118,600 | 110,410 | 82,407 | -17.3% | +10.8% |
-| log-BGL | log: supercomputer | 317,150 | **23,599** | 43,627 | 40,058 | 39,324 | 44,779 | 41,982 | 21,251 | -40.0% | +11.0% |
-| adult.csv | CSV: census | 1,048,576 | **51,087** | 84,950 | 82,820 | 82,732 | 63,531 | 56,102 | 45,990 | -8.9% | +11.1% |
-| calgary-progl | Calgary: Lisp | 71,646 | **10,378** | 15,157 | 14,003 | 14,968 | 15,579 | 14,682 | 9,327 | -25.9% | +11.3% |
-| busybox-powerpc | program: ELF powerpc | 1,048,576 | **373,396** | 543,711 | 502,999 | 469,248 | 528,072 | 477,408 | 334,904 | -20.4% | +11.5% |
-| calgary-book2 | Calgary: troff book | 610,856 | **125,886** | 173,853 | 165,262 | 169,864 | 157,443 | 145,334 | 112,695 | -13.4% | +11.7% |
-| shakespeare | text: English plays | 1,048,576 | **249,586** | 333,818 | 327,153 | 330,280 | 296,209 | 264,862 | 223,094 | -5.8% | +11.9% |
+| calgary-progl | Calgary: Lisp | 71,646 | **10,367** | 15,157 | 14,003 | 14,968 | 15,579 | 14,682 | 9,327 | -26.0% | +11.2% |
+| log-BGL | log: supercomputer | 317,150 | **23,661** | 43,627 | 40,058 | 39,324 | 44,779 | 41,982 | 21,251 | -39.8% | +11.3% |
+| busybox-powerpc | program: ELF powerpc | 1,048,576 | **373,261** | 543,711 | 502,999 | 469,248 | 528,072 | 477,408 | 334,904 | -20.5% | +11.5% |
+| calgary-book2 | Calgary: troff book | 610,856 | **125,890** | 173,853 | 165,262 | 169,864 | 157,443 | 145,334 | 112,695 | -13.4% | +11.7% |
+| shakespeare | text: English plays | 1,048,576 | **249,553** | 333,818 | 327,153 | 330,280 | 296,209 | 264,862 | 223,094 | -5.8% | +11.9% |
 | tiger.svg | SVG drawing | 68,630 | **14,853** | 20,670 | 19,658 | 19,972 | 20,453 | 18,854 | 13,228 | -21.2% | +12.3% |
-| airports.csv | CSV: airports | 1,048,576 | **145,303** | 267,967 | 241,001 | 239,680 | 242,988 | 219,146 | 128,880 | -33.7% | +12.7% |
+| airports.csv | CSV: airports | 1,048,576 | **145,274** | 267,967 | 241,001 | 239,680 | 242,988 | 219,146 | 128,880 | -33.7% | +12.7% |
 | log-HDFS | log: Hadoop | 287,848 | **28,892** | 42,811 | 41,027 | 42,348 | 42,132 | 40,324 | 25,620 | -28.4% | +12.8% |
-| chinook.sql | SQL script | 611,447 | **62,369** | 117,435 | 105,065 | 102,088 | 131,209 | 109,440 | 55,130 | -38.9% | +13.1% |
+| chinook.sql | SQL script | 611,447 | **62,354** | 117,435 | 105,065 | 102,088 | 131,209 | 109,440 | 55,130 | -38.9% | +13.1% |
+| rgb.tif | satellite: GeoTIFF | 1,048,576 | **326,822** | 493,379 | 447,167 | 440,512 | 436,171 | 408,676 | 288,072 | -20.0% | +13.5% |
 | bunny.obj | 3D shape: text | 1,048,576 | **175,964** | 258,451 | 237,338 | 244,808 | 288,989 | 265,572 | 154,956 | -25.9% | +13.6% |
-| quijote | text: Spanish | 1,048,576 | **242,547** | 313,611 | 309,513 | 310,888 | 286,572 | 252,628 | 213,465 | -4.0% | +13.6% |
-| rgb.tif | satellite: GeoTIFF | 1,048,576 | **328,101** | 493,379 | 447,167 | 440,512 | 436,171 | 408,676 | 288,072 | -19.7% | +13.9% |
-| busybox-sh4 | program: ELF sh4 | 1,048,576 | **546,822** | 680,626 | 645,655 | 634,832 | 670,826 | 625,345 | 477,999 | -12.6% | +14.4% |
-| mnist | pictures: digits | 1,048,576 | **151,702** | 191,022 | 178,541 | 182,452 | 186,489 | 170,384 | 132,348 | -11.0% | +14.6% |
-| enwik | text: Wikipedia XML | 1,048,576 | **229,833** | 312,752 | 293,057 | 302,792 | 294,143 | 265,536 | 200,390 | -13.4% | +14.7% |
-| miserables | text: French | 690,645 | **166,915** | 216,212 | 212,953 | 213,860 | 191,608 | 174,208 | 144,820 | -4.2% | +15.3% |
-| groel.pdb | protein structure: PDB | 1,048,576 | **80,582** | 167,010 | 154,455 | 141,516 | 168,356 | 147,524 | 69,868 | -43.1% | +15.3% |
-| commedia | text: Italian verse | 606,220 | **156,140** | 195,017 | 192,403 | 192,760 | 169,179 | 156,126 | 135,170 | +0.0% | +15.5% |
-| honglou | text: Chinese | 1,048,576 | **308,957** | 376,811 | 373,330 | 371,360 | 336,980 | 308,840 | 267,226 | +0.0% | +15.6% |
-| faust | text: German verse | 198,615 | **56,859** | 70,658 | 69,298 | 69,664 | 61,280 | 56,826 | 48,943 | +0.1% | +16.2% |
-| log-Linux | log: syslog | 216,485 | **6,039** | 11,330 | 10,253 | 10,004 | 14,236 | 12,228 | 5,150 | -39.6% | +17.3% |
-| ecg.dat | signal: heart, packed 12-bit | 1,048,576 | **317,242** | 532,720 | 480,007 | 451,364 | 373,017 | 314,986 | 269,290 | +0.7% | +17.8% |
-| redis.tar | code: C project (tar) | 1,048,576 | **125,918** | 182,872 | 174,024 | 177,536 | 181,849 | 165,732 | 106,857 | -24.0% | +17.8% |
-| busybox-x86_64 | program: ELF x86_64 | 1,048,576 | **445,834** | 609,329 | 595,600 | 588,112 | 626,026 | 568,257 | 376,693 | -21.5% | +18.4% |
-| busybox-i686 | program: ELF i686 | 996,488 | **428,387** | 584,760 | 569,220 | 560,968 | 608,365 | 545,842 | 361,539 | -21.5% | +18.5% |
-| sql.wasm | program: WebAssembly | 613,426 | **215,818** | 272,824 | 262,591 | 258,080 | 273,370 | 243,302 | 179,763 | -11.3% | +20.1% |
-| calgary-progp | Calgary: Pascal | 49,379 | **7,472** | 10,454 | 9,880 | 10,348 | 10,710 | 9,890 | 6,206 | -24.4% | +20.4% |
-| roboto.ttf | font: TrueType | 515,100 | **166,307** | 223,645 | 206,888 | 202,272 | 239,448 | 208,652 | 137,889 | -17.8% | +20.6% |
-| log-Windows | log: Windows | 285,433 | **5,150** | 9,147 | 7,533 | 8,524 | 9,798 | 9,126 | 4,227 | -31.6% | +21.8% |
-| helmet.bin | 3D shape: glTF floats | 558,504 | **167,316** | 244,009 | 215,578 | 199,848 | 335,891 | 296,074 | 137,168 | -16.3% | +22.0% |
+| quijote | text: Spanish | 1,048,576 | **242,502** | 313,611 | 309,513 | 310,888 | 286,572 | 252,628 | 213,465 | -4.0% | +13.6% |
+| mnist | pictures: digits | 1,048,576 | **151,410** | 191,022 | 178,541 | 182,452 | 186,489 | 170,384 | 132,348 | -11.1% | +14.4% |
+| groel.pdb | protein structure: PDB | 1,048,576 | **80,038** | 167,010 | 154,455 | 141,516 | 168,356 | 147,524 | 69,868 | -43.4% | +14.6% |
+| enwik | text: Wikipedia XML | 1,048,576 | **229,800** | 312,752 | 293,057 | 302,792 | 294,143 | 265,536 | 200,390 | -13.5% | +14.7% |
+| miserables | text: French | 690,645 | **166,884** | 216,212 | 212,953 | 213,860 | 191,608 | 174,208 | 144,820 | -4.2% | +15.2% |
+| commedia | text: Italian verse | 606,220 | **156,114** | 195,017 | 192,403 | 192,760 | 169,179 | 156,126 | 135,170 | -0.0% | +15.5% |
+| honglou | text: Chinese | 1,048,576 | **308,911** | 376,811 | 373,330 | 371,360 | 336,980 | 308,840 | 267,226 | +0.0% | +15.6% |
+| busybox-sh4 | program: ELF sh4 | 1,048,576 | **553,322** | 680,626 | 645,655 | 634,832 | 670,826 | 625,345 | 477,999 | -11.5% | +15.8% |
+| faust | text: German verse | 198,615 | **56,823** | 70,658 | 69,298 | 69,664 | 61,280 | 56,826 | 48,943 | -0.0% | +16.1% |
+| log-Linux | log: syslog | 216,485 | **6,062** | 11,330 | 10,253 | 10,004 | 14,236 | 12,228 | 5,150 | -39.4% | +17.7% |
+| redis.tar | code: C project (tar) | 1,048,576 | **125,792** | 182,872 | 174,024 | 177,536 | 181,849 | 165,732 | 106,857 | -24.1% | +17.7% |
+| ecg.dat | signal: heart, packed 12-bit | 1,048,576 | **317,233** | 532,720 | 480,007 | 451,364 | 373,017 | 314,986 | 269,290 | +0.7% | +17.8% |
+| busybox-x86_64 | program: ELF x86_64 | 1,048,576 | **445,801** | 609,329 | 595,600 | 588,112 | 626,026 | 568,257 | 376,693 | -21.5% | +18.3% |
+| busybox-i686 | program: ELF i686 | 996,488 | **428,376** | 584,760 | 569,220 | 560,968 | 608,365 | 545,842 | 361,539 | -21.5% | +18.5% |
+| sql.wasm | program: WebAssembly | 613,426 | **215,754** | 272,824 | 262,591 | 258,080 | 273,370 | 243,302 | 179,763 | -11.3% | +20.0% |
+| calgary-progp | Calgary: Pascal | 49,379 | **7,462** | 10,454 | 9,880 | 10,348 | 10,710 | 9,890 | 6,206 | -24.5% | +20.2% |
+| roboto.ttf | font: TrueType | 515,100 | **166,090** | 223,645 | 206,888 | 202,272 | 239,448 | 208,652 | 137,889 | -17.9% | +20.5% |
+| helmet.bin | 3D shape: glTF floats | 558,504 | **167,282** | 244,009 | 215,578 | 199,848 | 335,891 | 296,074 | 137,168 | -16.3% | +22.0% |
+| log-Windows | log: Windows | 285,433 | **5,165** | 9,147 | 7,533 | 8,524 | 9,798 | 9,126 | 4,227 | -31.4% | +22.2% |
 | spike.cif | protein structure: mmCIF | 1,048,576 | **64,799** | 155,624 | 137,133 | 129,016 | 186,710 | 150,916 | 52,899 | -49.8% | +22.5% |
-| 7zr.exe | program: Windows x86 | 584,704 | **204,180** | 299,293 | 285,361 | 280,176 | 317,926 | 285,356 | 165,453 | -27.1% | +23.4% |
-| bible | text: English Bible | 1,048,576 | **172,147** | 247,202 | 239,702 | 240,348 | 222,312 | 197,274 | 139,481 | -12.7% | +23.4% |
-| busybox-mips | program: ELF mips | 1,048,576 | **316,172** | 436,556 | 406,674 | 375,880 | 432,243 | 383,186 | 255,618 | -15.9% | +23.7% |
-| log-Android | log: phone | 279,076 | **9,053** | 16,430 | 15,300 | 15,384 | 16,701 | 16,256 | 7,304 | -40.8% | +23.9% |
-| calgary-obj2 | Calgary: Mac object | 246,814 | **49,264** | 70,228 | 65,203 | 61,456 | 76,441 | 70,568 | 39,620 | -19.8% | +24.3% |
-| log-Apache | log: web server | 171,239 | **3,074** | 7,165 | 6,705 | 6,744 | 7,119 | 6,886 | 2,455 | -54.2% | +25.2% |
-| jq-windows | program: Windows x64 | 985,088 | **223,413** | 339,146 | 321,604 | 311,760 | 387,016 | 319,152 | 178,137 | -28.3% | +25.4% |
-| gson.tar | code: Java project (tar) | 1,048,576 | **102,233** | 152,165 | 144,784 | 148,848 | 148,315 | 134,740 | 81,362 | -24.1% | +25.7% |
-| words.txt | sorted word list | 1,048,576 | **126,956** | 234,158 | 227,309 | 225,800 | 322,669 | 285,056 | 100,580 | -43.8% | +26.2% |
-| twitter.json | JSON: tweets | 631,515 | **24,909** | 37,707 | 33,339 | 34,100 | 34,267 | 31,814 | 19,573 | -21.7% | +27.3% |
-| routes.csv | CSV: flight routes | 1,048,576 | **57,098** | 130,756 | 129,498 | 122,740 | 133,924 | 126,132 | 44,497 | -53.5% | +28.3% |
-| bootstrap | code: CSS | 280,812 | **13,509** | 27,221 | 24,374 | 25,884 | 26,150 | 23,438 | 10,523 | -42.4% | +28.4% |
-| srtm.hgt | heights: SRTM, 16-bit | 1,048,576 | **100,087** | 160,429 | 139,137 | 129,760 | 111,336 | 99,054 | 77,363 | +1.0% | +29.4% |
-| world192 | text: CIA fact book | 1,048,576 | **162,492** | 230,722 | 214,105 | 221,136 | 212,627 | 184,738 | 125,445 | -12.0% | +29.5% |
-| chinook.sqlite | database: SQLite | 1,048,576 | **141,736** | 317,567 | 262,206 | 238,812 | 368,119 | 293,550 | 109,012 | -40.6% | +30.0% |
-| github-api.yaml | YAML: API description | 1,048,576 | **13,896** | 24,093 | 22,041 | 23,340 | 24,606 | 22,102 | 10,657 | -37.0% | +30.4% |
-| kalevala | text: Finnish verse | 638,579 | **144,467** | 167,142 | 164,606 | 165,620 | 154,965 | 143,652 | 109,803 | +0.6% | +31.6% |
-| three.min | code: minified JavaScript | 651,651 | **97,695** | 138,759 | 131,420 | 131,944 | 140,036 | 130,314 | 73,349 | -25.0% | +33.2% |
-| covid.csv | CSV: cases by day | 1,048,576 | **90,198** | 150,293 | 126,089 | 125,620 | 196,341 | 178,636 | 66,335 | -28.2% | +36.0% |
-| unicode.txt | table: Unicode characters | 1,048,576 | **50,154** | 123,946 | 112,879 | 108,264 | 144,829 | 120,866 | 36,636 | -53.7% | +36.9% |
+| 7zr.exe | program: Windows x86 | 584,704 | **204,072** | 299,293 | 285,361 | 280,176 | 317,926 | 285,356 | 165,453 | -27.2% | +23.3% |
+| bible | text: English Bible | 1,048,576 | **172,116** | 247,202 | 239,702 | 240,348 | 222,312 | 197,274 | 139,481 | -12.8% | +23.4% |
+| log-Apache | log: web server | 171,239 | **3,031** | 7,165 | 6,705 | 6,744 | 7,119 | 6,886 | 2,455 | -54.8% | +23.5% |
+| busybox-mips | program: ELF mips | 1,048,576 | **315,903** | 436,556 | 406,674 | 375,880 | 432,243 | 383,186 | 255,618 | -16.0% | +23.6% |
+| log-Android | log: phone | 279,076 | **9,041** | 16,430 | 15,300 | 15,384 | 16,701 | 16,256 | 7,304 | -40.9% | +23.8% |
+| calgary-obj2 | Calgary: Mac object | 246,814 | **49,185** | 70,228 | 65,203 | 61,456 | 76,441 | 70,568 | 39,620 | -20.0% | +24.1% |
+| jq-windows | program: Windows x64 | 985,088 | **222,433** | 339,146 | 321,604 | 311,760 | 387,016 | 319,152 | 178,137 | -28.7% | +24.9% |
+| gson.tar | code: Java project (tar) | 1,048,576 | **101,908** | 152,165 | 144,784 | 148,848 | 148,315 | 134,740 | 81,362 | -24.4% | +25.3% |
+| twitter.json | JSON: tweets | 631,515 | **24,579** | 37,707 | 33,339 | 34,100 | 34,267 | 31,814 | 19,573 | -22.7% | +25.6% |
+| words.txt | sorted word list | 1,048,576 | **126,977** | 234,158 | 227,309 | 225,800 | 322,669 | 285,056 | 100,580 | -43.8% | +26.2% |
+| bootstrap | code: CSS | 280,812 | **13,408** | 27,221 | 24,374 | 25,884 | 26,150 | 23,438 | 10,523 | -42.8% | +27.4% |
+| routes.csv | CSV: flight routes | 1,048,576 | **56,995** | 130,756 | 129,498 | 122,740 | 133,924 | 126,132 | 44,497 | -53.6% | +28.1% |
+| world192 | text: CIA fact book | 1,048,576 | **161,670** | 230,722 | 214,105 | 221,136 | 212,627 | 184,738 | 125,445 | -12.5% | +28.9% |
+| srtm.hgt | heights: SRTM, 16-bit | 1,048,576 | **100,078** | 160,429 | 139,137 | 129,760 | 111,336 | 99,054 | 77,363 | +1.0% | +29.4% |
+| chinook.sqlite | database: SQLite | 1,048,576 | **141,413** | 317,567 | 262,206 | 238,812 | 368,119 | 293,550 | 109,012 | -40.8% | +29.7% |
+| github-api.yaml | YAML: API description | 1,048,576 | **13,899** | 24,093 | 22,041 | 23,340 | 24,606 | 22,102 | 10,657 | -36.9% | +30.4% |
+| kalevala | text: Finnish verse | 638,579 | **144,439** | 167,142 | 164,606 | 165,620 | 154,965 | 143,652 | 109,803 | +0.5% | +31.5% |
+| three.min | code: minified JavaScript | 651,651 | **97,417** | 138,759 | 131,420 | 131,944 | 140,036 | 130,314 | 73,349 | -25.2% | +32.8% |
+| covid.csv | CSV: cases by day | 1,048,576 | **90,593** | 150,293 | 126,089 | 125,620 | 196,341 | 178,636 | 66,335 | -27.9% | +36.6% |
+| unicode.txt | table: Unicode characters | 1,048,576 | **50,147** | 123,946 | 112,879 | 108,264 | 144,829 | 120,866 | 36,636 | -53.7% | +36.9% |
 | esc50-dog.wav | sound: dog | 441,044 | **18,357** | 25,494 | 22,027 | 24,568 | 25,770 | 23,330 | 13,278 | -16.7% | +38.3% |
-| typescript | code: TypeScript compiler | 1,048,576 | **84,675** | 154,618 | 144,926 | 144,552 | 156,013 | 139,726 | 59,390 | -39.4% | +42.6% |
-| guava.jar | program: Java archive | 1,048,576 | **336,472** | 986,060 | 981,802 | 993,652 | 991,425 | 984,964 | 219,380 | -65.7% | +53.4% |
-| canada.json | JSON: map outlines | 1,048,576 | **157,789** | 208,683 | 209,927 | 186,380 | 192,239 | 176,470 | 96,290 | -10.6% | +63.9% |
+| typescript | code: TypeScript compiler | 1,048,576 | **84,879** | 154,618 | 144,926 | 144,552 | 156,013 | 139,726 | 59,390 | -39.3% | +42.9% |
+| guava.jar | program: Java archive | 1,048,576 | **332,819** | 986,060 | 981,802 | 993,652 | 991,425 | 984,964 | 219,380 | -66.1% | +51.7% |
+| canada.json | JSON: map outlines | 1,048,576 | **157,746** | 208,683 | 209,927 | 186,380 | 192,239 | 176,470 | 96,290 | -10.6% | +63.8% |
 | citm.json | JSON: concert catalog | 1,048,576 | **4,981** | 7,657 | 7,119 | 7,268 | 7,102 | 8,260 | 2,955 | -29.9% | +68.6% |
-| paper.pdf | compressed: PDF paper | 1,048,576 | **235,470** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -57.3% |  |
-| **All** | 101 files | 72,370,629 | **16,558,014** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -27.4% | +0.6% |
+| paper.pdf | compressed: PDF paper | 1,048,576 | **228,328** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -58.5% |  |
+| **All** | 101 files | 72,370,629 | **16,534,914** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -27.5% | +0.6% |
 
 ### The 25 datasets that it was built on
 
 | File | What it is | Original | **Ours** | zstd | brotli | xz | bzip2 | bsc | paq8px | Ours against the best fast one | Ours against paq8px |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| audio-noisy | audio: rain, fire, sea | 1,048,576 | **222,949** | 885,288 | 770,698 | 830,280 | 810,376 | 704,636 | 457,026 | -68.4% | -51.2% |
+| audio-noisy | audio: rain, fire, sea | 1,048,576 | **222,922** | 885,288 | 770,698 | 830,280 | 810,376 | 704,636 | 457,026 | -68.4% | -51.2% |
 | sao | floats: star catalog | 1,048,576 | **299,762** | 732,079 | 674,615 | 650,276 | 717,160 | 679,014 | 541,232 | -53.9% | -44.6% |
-| audio-tonal | audio: bells, siren, birds | 1,048,576 | **269,879** | 963,620 | 842,893 | 913,348 | 860,465 | 688,322 | 452,875 | -60.8% | -40.4% |
-| dickens.zip | already compressed | 1,048,576 | **627,481** | 1,048,613 | 1,048,581 | 1,048,688 | 1,053,665 | 1,048,622 | 1,048,528 | -40.2% | -40.2% |
-| weather-14ch | sensor: 14 int32 channels | 1,048,576 | **105,782** | 341,031 | 321,711 | 286,320 | 399,226 | 324,664 | 172,482 | -63.1% | -38.7% |
-| jena.csv | table: weather CSV | 1,048,576 | **59,487** | 234,345 | 205,829 | 197,820 | 234,820 | 216,408 | 80,181 | -69.9% | -25.8% |
-| kodim23 | image: RGB photo | 1,048,576 | **169,265** | 611,884 | 563,524 | 560,120 | 563,550 | 530,866 | 217,251 | -68.1% | -22.1% |
-| kodim01 | image: RGB photo | 1,048,576 | **244,126** | 596,896 | 626,858 | 577,328 | 528,008 | 495,072 | 280,082 | -50.7% | -12.8% |
-| osdb | database: MySQL binary | 1,048,576 | **194,276** | 343,458 | 312,387 | 314,072 | 300,815 | 259,964 | 216,998 | -25.3% | -10.5% |
-| mr | image: 16-bit MRI (DICOM) | 1,048,576 | **161,590** | 302,150 | 271,989 | 264,592 | 229,405 | 217,434 | 179,744 | -25.7% | -10.1% |
-| pressure-f64 | floats: measured, f64 | 1,048,576 | **78,712** | 203,705 | 175,935 | 160,556 | 117,382 | 103,474 | 82,609 | -23.9% | -4.7% |
-| x-ray | image: 12-bit X-ray | 1,048,576 | **422,944** | 630,303 | 576,209 | 536,956 | 487,012 | 465,840 | 423,152 | -9.2% | -0.0% |
-| temperature | sensor: int16 series | 841,102 | **312,080** | 533,394 | 463,417 | 435,268 | 384,902 | 357,762 | 308,801 | -12.8% | +1.1% |
+| audio-tonal | audio: bells, siren, birds | 1,048,576 | **269,739** | 963,620 | 842,893 | 913,348 | 860,465 | 688,322 | 452,875 | -60.8% | -40.4% |
+| dickens.zip | already compressed | 1,048,576 | **627,440** | 1,048,613 | 1,048,581 | 1,048,688 | 1,053,665 | 1,048,622 | 1,048,528 | -40.2% | -40.2% |
+| weather-14ch | sensor: 14 int32 channels | 1,048,576 | **105,773** | 341,031 | 321,711 | 286,320 | 399,226 | 324,664 | 172,482 | -63.1% | -38.7% |
+| jena.csv | table: weather CSV | 1,048,576 | **59,442** | 234,345 | 205,829 | 197,820 | 234,820 | 216,408 | 80,181 | -70.0% | -25.9% |
+| kodim23 | image: RGB photo | 1,048,576 | **169,162** | 611,884 | 563,524 | 560,120 | 563,550 | 530,866 | 217,251 | -68.1% | -22.1% |
+| kodim01 | image: RGB photo | 1,048,576 | **244,068** | 596,896 | 626,858 | 577,328 | 528,008 | 495,072 | 280,082 | -50.7% | -12.9% |
+| mr | image: 16-bit MRI (DICOM) | 1,048,576 | **160,398** | 302,150 | 271,989 | 264,592 | 229,405 | 217,434 | 179,744 | -26.2% | -10.8% |
+| osdb | database: MySQL binary | 1,048,576 | **194,242** | 343,458 | 312,387 | 314,072 | 300,815 | 259,964 | 216,998 | -25.3% | -10.5% |
+| pressure-f64 | floats: measured, f64 | 1,048,576 | **78,703** | 203,705 | 175,935 | 160,556 | 117,382 | 103,474 | 82,609 | -23.9% | -4.7% |
+| x-ray | image: 12-bit X-ray | 1,048,576 | **421,837** | 630,303 | 576,209 | 536,956 | 487,012 | 465,840 | 423,152 | -9.4% | -0.3% |
+| temperature | sensor: int16 series | 841,102 | **312,071** | 533,394 | 463,417 | 435,268 | 384,902 | 357,762 | 308,801 | -12.8% | +1.1% |
 | ecoli | DNA: E. coli genome | 1,048,576 | **253,738** | 261,596 | 258,569 | 273,716 | 282,604 | 256,754 | 246,578 | -1.2% | +2.9% |
-| dickens | text: English | 1,048,576 | **219,872** | 313,519 | 305,265 | 310,240 | 285,604 | 252,422 | 201,434 | -12.9% | +9.2% |
-| mozilla | executables (tar) | 1,048,576 | **275,809** | 640,566 | 635,440 | 641,444 | 664,085 | 650,096 | 244,176 | -56.6% | +13.0% |
-| reymont | document: PDF | 1,048,576 | **144,100** | 231,506 | 228,207 | 226,704 | 196,068 | 171,036 | 119,263 | -15.7% | +20.8% |
-| xml | markup: XML | 1,048,576 | **89,627** | 124,864 | 119,727 | 122,044 | 108,056 | 97,172 | 73,154 | -7.8% | +22.5% |
-| sum | executable: SPARC | 38,240 | **8,235** | 11,111 | 10,144 | 9,500 | 12,909 | 11,748 | 6,469 | -13.3% | +27.3% |
-| nci | database: chemistry text | 1,048,576 | **41,489** | 70,522 | 65,459 | 64,580 | 64,824 | 56,222 | 32,528 | -26.2% | +27.5% |
-| samba | source code (tar) | 1,048,576 | **145,631** | 296,625 | 282,533 | 288,656 | 309,227 | 287,836 | 113,955 | -48.5% | +27.8% |
-| ooffice | executable: DLL | 1,048,576 | **334,559** | 507,986 | 488,479 | 481,080 | 518,883 | 469,010 | 258,824 | -28.7% | +29.3% |
+| dickens | text: English | 1,048,576 | **219,845** | 313,519 | 305,265 | 310,240 | 285,604 | 252,422 | 201,434 | -12.9% | +9.1% |
+| mozilla | executables (tar) | 1,048,576 | **275,090** | 640,566 | 635,440 | 641,444 | 664,085 | 650,096 | 244,176 | -56.7% | +12.7% |
+| reymont | document: PDF | 1,048,576 | **144,058** | 231,506 | 228,207 | 226,704 | 196,068 | 171,036 | 119,263 | -15.8% | +20.8% |
+| xml | markup: XML | 1,048,576 | **89,585** | 124,864 | 119,727 | 122,044 | 108,056 | 97,172 | 73,154 | -7.8% | +22.5% |
+| nci | database: chemistry text | 1,048,576 | **41,016** | 70,522 | 65,459 | 64,580 | 64,824 | 56,222 | 32,528 | -27.0% | +26.1% |
+| sum | executable: SPARC | 38,240 | **8,230** | 11,111 | 10,144 | 9,500 | 12,909 | 11,748 | 6,469 | -13.4% | +27.2% |
+| samba | source code (tar) | 1,048,576 | **145,505** | 296,625 | 282,533 | 288,656 | 309,227 | 287,836 | 113,955 | -48.5% | +27.7% |
+| ooffice | executable: DLL | 1,048,576 | **334,252** | 507,986 | 488,479 | 481,080 | 518,883 | 469,010 | 258,824 | -28.7% | +29.1% |
 | ptt5 | image: 1-bit fax | 513,216 | **22,061** | 43,644 | 40,939 | 39,860 | 49,759 | 46,642 | 16,907 | -44.7% | +30.5% |
-| webster | text: dictionary | 1,048,576 | **179,755** | 249,777 | 239,314 | 246,792 | 221,791 | 197,826 | 135,273 | -9.1% | +32.9% |
-| kennedy.xls | spreadsheet: Excel | 1,029,744 | **12,948** | 64,829 | 61,498 | 51,868 | 130,280 | 72,902 | 7,681 | -75.0% | +68.6% |
-| **All** | 25 files | 24,442,398 | **4,896,157** | 10,243,311 | 9,590,220 | 9,532,108 | 9,530,876 | 8,661,744 | 5,917,203 | -42.6% | -17.3% |
+| webster | text: dictionary | 1,048,576 | **179,715** | 249,777 | 239,314 | 246,792 | 221,791 | 197,826 | 135,273 | -9.2% | +32.9% |
+| kennedy.xls | spreadsheet: Excel | 1,029,744 | **12,670** | 64,829 | 61,498 | 51,868 | 130,280 | 72,902 | 7,681 | -75.6% | +65.0% |
+| **All** | 25 files | 24,442,398 | **4,891,324** | 10,243,311 | 9,590,220 | 9,532,108 | 9,530,876 | 8,661,744 | 5,917,203 | -42.6% | -17.3% |
 <!-- end of grid -->
 
 ## Lossless video
@@ -318,7 +318,7 @@ Clips that it may be tuned on:
 
 Rattle refuses code that could misuse memory, and checks arithmetic that C lets overflow in silence. The first real piece to move there was the code
 that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), because that is where new test files had just shown two bugs. The port,
-1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, and moving what reads large archives three more in the fast engine:
+1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, moving what reads large archives three more in the fast engine, moving tables and pictures another six there, and moving sound, sorting and the last bytes seven more:
 
 | What the port showed | How it was found | What fixing it did |
 |---|---|---|
@@ -330,6 +330,13 @@ that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), becaus
 | A large archive says how much memory each of its blocks takes, and **no checksum covered that number**. | The port had to say what happens for every value that a field may have. | With a damaged one, restoring **could need more than the 2 GB** that we promise. Now it is refused. |
 | Some ways of packing may hold another one, and **nothing counted how deep**. | By reading the C code to write it in Rattle. | A made-up file of 15 KB **crashed the program that restores**. Now there is one limit for all. |
 | Restoring believed **any length up to 2^40 bytes**, though nothing over 1 GiB is ever packed at once. | The port had to give a limit for everything that it writes. | A made-up file of 1 MB **filled the memory** until the system stopped the program. Now it is refused at once. |
+| For `a * b + c` the C compiler uses an instruction that **rounds once instead of twice**, where the processor has one. | Rattle's floats round after each step, so the port asked which of the two was meant. | A table with a column that follows from others **couldn't be restored** by a build for other processors. Now all of them round alike. |
+| Limits on memory were kept for each layer, but **not for all of them together**, not for lists of values, and not for the width of a row. | The port had to state one limit for a whole block, and prove that it is kept. | Made-up files of 490 bytes to 214 KB **took 3 to more than 7 GB**. Now they are refused with 75 MB at most. |
+| A sorted block named 17 places of its text, and **with some numbers of threads a wrong one went unseen**. | The library that sorts was tried with damaged blocks on 1 to 8 threads, before anything was ported. | A file could have passed the check on one computer and **failed to come back on another**. Now one place is named, and all agree. |
+| The bytes around a table **could be a table again**, 60 levels deep, and a table could name **more exceptions than it has values**. | The port had to say how much memory each layer takes at most. | It took a made-up file, and more memory than we promise. Now both are refused. |
+| Each thread that restores begins with a copy of what the first part of the data taught, and **that part could be as long as the data**. One predictor also remembered every field of a table for good. | The port had to say how much memory a block takes at most, whatever is in it. | A made-up block of 48 MB **took 3 GB**. Now it is refused, and only the last million fields are kept. |
+| Threads go on from what the first part of long data taught. The packer learned **the last byte of that part a moment later** than the decoder, after a table had been copied. | C and the port were compared on 1,000s of made-up pieces, and one of 2 MB didn't come back. | Of 1,000 pieces of 2 to 5 MiB, **3 were lost, without a word** from the packer. Now all come back. This was found before it was published. A new test compares all that both sides have learned. |
+| In the coder that follows sorting, a weight **grows with every decision that was certain**, without an end. | The port had to show that the sum stays in range. | It took a made-up file, and 93 million equal decisions. Now such a file is refused. |
 
 What Rattle guarantees by now:
 
@@ -340,7 +347,9 @@ What Rattle guarantees by now:
   proved for the Rattle version of it (`engine/coder64`), for any mix of its steps, and for whole numbers by themselves. The C version wrote the same bytes
   as the Rattle one in each of 1.8 billion made-up steps.
 - **In a large archive, the blocks cover the file exactly once,** and no number in it leads outside of the data. A cut archive is always refused. That is proved for the Rattle version of the part that reads the archive (`engine/blocks`), which agrees
-  with the C version on 100,000 made-up archives. What stands inside the blocks is being ported now.
+  with the C version on 100,000 made-up archives.
+- **For 9 of the 27 ways to pack a block, what was written comes back,** tables of numbers and pictures among them (`engine/inside`). Whatever is in such a block, restoring it reads nothing outside of the data, ends, and keeps to a limit for what its layers hold. That is proved for the Rattle version, and it
+  gave the same as C on thousands of made-up blocks, whole and damaged. That the C packer writes what the proof is about is only tested. The other 18 ways are being ported.
 
 What it doesn't:
 

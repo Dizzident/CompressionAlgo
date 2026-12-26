@@ -1,0 +1,394 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Pictures: `grid_decode` of `prototype/fast/fast.c`, and with it `planes_decode` and `lattice_decode`. A picture has rows of pixels, and a pixel has up
+//! to four samples of one or two bytes. Its planes are cut into bands of rows, and each is packed by itself: the first one is short, and
+//! the others go on from what was learned in it. Instead of the three channels there may be three hidden planes (see `lattice`).
+
+use lattice::{at32, picture, signed, Half, How, Map, Net, Others, Plane};
+use planes::{band, plane, Part};
+use ranks::little;
+use reading::{next, some, stream};
+use std::mem;
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use drop, set };
+
+/// How the picture is.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub w: usize,     // how many pixels a row has
+    pub count: usize, // how many samples a pixel has
+    pub wide: usize,  // how many bytes a sample has
+    pub parts: usize, // how many bands may come behind the first
+    pub head: usize,  // how many bytes stand before the first row
+    pub rows: usize,
+}
+
+/// What is known of a plane's samples: the least one, plus 2^18, and how far above it the largest one is.
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub least: u64,
+    pub most: u32,
+}
+
+/// How the rows are cut: into a first band, and more of `each` rows, of which there may be fewer in the end.
+#[derive(Clone, Copy)]
+pub struct Cuts {
+    pub first: usize,
+    pub each: usize,
+    pub more: usize,
+}
+
+// ---- the numbers in front
+
+/// Whether there can be such a picture in n bytes.
+fn good(w: u64, count: u64, wide: u64, parts: u64, head: u64, n: u64) -> bool
+    ensures { result ≡ specs.good w count wide parts head n }
+{
+    1 <= w && (w <= 32768 && (1 <= count && (count <= 4 && (1 <= wide && (wide <= 2 && (1 <= parts && (parts <= 64 && head <= n)))))))
+}
+
+/// The five numbers that it begins with, for n bytes.
+pub fn shape(h: &[u64], n: u64) -> Option<Shape>
+    requires { (length h.now ≡ 5) × (n ≤ 1073741824) }
+    ensures all { result ≡ specs.shape h.now n }
+    ensures good { specs.Fine n result }
+{
+    let w = h[0];
+    let count = h[1];
+    let wide = h[2];
+    let parts = h[3];
+    let head = h[4];
+    if !good(w, count, wide, parts, head, n) {
+        return None;
+    }
+    let rows = (n - head) / (w * (count * wide));
+    Some(Shape { w: w as usize, count: count as usize, wide: wide as usize, parts: parts as usize, head: head as usize, rows: rows as usize })
+}
+
+// ---- planes
+
+/// The least and the largest sample of each plane.
+fn ranges(r: &[u8], at: usize, count: usize) -> Option<(Vec<Range>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.ranges count [] (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures small { specs.AllSmall result }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    for k in 0..count {
+        let (a, i) = next(r, pos);
+        let (b, j) = next(r, i);
+        let least = signed(a).wrapping_add(262144);
+        let most = signed(b).wrapping_add(262144);
+        if least > most || most > 524288 {
+            return None;
+        }
+        all.push(Range { least, most: (most - least) as u32 });
+        pos = j;
+    }
+    Some((all, pos))
+}
+
+/// Which rows the bands get.
+fn cuts(w: usize, rows: usize, parts: usize) -> Cuts
+    requires { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (0 < parts) × (parts ≤ 64) }
+    ensures value { result ≡ specs.cuts w rows parts }
+    ensures small { (result.first ≤ rows) × (result.each ≤ 1073741824) }
+{
+    let few = (16383 + w) / w;
+    let first = if rows / 32 < few { few } else { rows / 32 };
+    if parts > 1 && first < rows {
+        Cuts { first, each: (rows - first + parts - 1) / parts, more: parts }
+    } else {
+        Cuts { first: rows, each: 0, more: 0 }
+    }
+}
+
+/// What is known of the planes before their first samples.
+fn starts(all: &[Range], samples: u64) -> Vec<planes::Plane>
+    requires { specs.EachSmall all.now }
+    ensures { result ≡ specs.starts samples all.now }
+{
+    let mut out = Vec::new();
+    for &x in all {
+        out.push(plane(x.least as i64 - 262144, x.most, samples));
+    }
+    out
+}
+
+/// The planes with no samples yet, and room for so many. Their values begin at 0, plus 2^31.
+fn blank(all: &[Range], samples: usize) -> Vec<Plane>
+    requires { specs.EachSmall all.now }
+    ensures { result ≡ specs.blank all.now }
+{
+    let mut out = Vec::new();
+    for &x in all {
+        out.push(Plane { from: (x.least + 2147221504) as u32, vals: Vec::with_capacity(samples) });
+    }
+    out
+}
+
+/// Adds the samples of a band to those above it.
+fn joined(got: Vec<Plane>, parts: Vec<Part>) -> Vec<Plane>
+    ensures { result ≡ specs.joined got parts }
+{
+    let mut out = Vec::new();
+    let mut from = parts.into_iter();
+    for g in got {
+        let mut g = g;
+        if let Some(p) = from.next() {
+            join(&mut g.vals, &p.vals);
+        }
+        out.push(g);
+    }
+    out
+}
+
+/// Adds l at the end.
+fn join(out: &mut Vec<u32>, l: &[u32])
+    ensures { out.new ≡ out.old ++ l.now }
+{
+    out.extend_from_slice(l);
+}
+
+/// What was learned in a band.
+fn learned(parts: &[Part]) -> Vec<planes::Plane>
+    ensures { result ≡ specs.learned parts.now }
+{
+    let mut out = Vec::new();
+    for p in parts {
+        out.push(p.plane.clone());
+    }
+    out
+}
+
+fn copied(all: &[planes::Plane]) -> Vec<planes::Plane>
+    ensures { result ≡ all.now }
+{
+    let mut out = Vec::new();
+    for p in all {
+        out.push(p.clone());
+    }
+    out
+}
+
+/// The bands behind the first one.
+fn more(r: &[u8], at: usize, c: &Cuts, w: usize, rows: usize, known: &[planes::Plane], got: Vec<Plane>) -> Option<(Vec<Plane>, usize)>
+    requires place { at ≤ length r.now }
+    requires some { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (c.now.first ≤ rows) }
+    ensures all { specs.more c.now.more c.now.first c.now.each w rows known.now got (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let mut got = got;
+    let mut pos = at;
+    let mut y = c.first;
+    for k in 0..c.more {
+        let (d, e) = stream(r, pos)?;
+        let some = if c.each < rows - y { c.each } else { rows - y };
+        got = joined(got, band(copied(known), w, some, &d)?);
+        y += some;
+        pos = e;
+    }
+    Some((got, pos))
+}
+
+/// So many planes of the same size.
+fn decoded(r: &[u8], at: usize, count: usize, w: usize, rows: usize, parts: usize) -> Option<(Vec<Plane>, usize)>
+    requires place { at ≤ length r.now }
+    requires some { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (0 < parts) × (parts ≤ 64) }
+    ensures all { specs.decoded count w rows parts (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let (all, i) = ranges(r, at, count)?;
+    let c = cuts(w, rows, parts);
+    let (d, j) = stream(r, i)?;
+    let first = band(starts(&all, (w * rows) as u64), w, c.first, &d)?;
+    let known = learned(&first);
+    more(r, j, &c, w, rows, &known, joined(blank(&all, w * rows), first))
+}
+
+/// Takes plane i.
+fn out_of(all: &mut Vec<Plane>, i: usize) -> Plane
+    ensures value { result ≡ specs.nth all.old i }
+    ensures rest { all.new ≡ set all.old i (specs.nothing tt) }
+{
+    if i < all.len() {
+        mem::replace(&mut all[i], Plane { from: 0, vals: Vec::new() })
+    } else {
+        Plane { from: 0, vals: Vec::new() }
+    }
+}
+
+// ---- hidden planes
+
+/// A number with a sign that isn't below -2^20 nor above 2^20, plus 2^31.
+fn lifted(z: u64) -> u32
+    requires { z ≤ 2097152 }
+    ensures { result ≡ specs.lifted z }
+{
+    (signed(z).wrapping_add(2147483648) % 4294967296) as u32
+}
+
+/// Whether the numbers can be that say how the channels come from hidden planes: three slopes and what is added, for each channel. Beyond the limit
+/// C's doubles would no longer be exact.
+fn straight(h: &[u64]) -> bool
+    requires { length h.now ≡ 19 }
+    ensures { result ≡ specs.straight h.now 12 0 }
+{
+    for i in 0..12 {
+        if h[i] > 4294967296 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the least value and the size of hidden plane i can be.
+fn held(h: &[u64], i: usize) -> bool
+    requires { (length h.now ≡ 19) × (i < 3) }
+    ensures { result ≡ specs.held h.now i }
+{
+    let low = h[12 + 2 * i];
+    let size = h[13 + 2 * i];
+    low <= 2097152 && (1 <= size && size <= 4096)
+}
+
+/// The way from the hidden planes to the channels.
+fn map(h: &[u64]) -> Option<Map>
+    requires { length h.now ≡ 19 }
+    ensures value { result ≡ specs.map h.now }
+    ensures three { specs.Three result }
+{
+    if !(straight(h) && (held(h, 0) && (held(h, 1) && held(h, 2)))) {
+        return None;
+    }
+    Some(Map {
+        slopes: vec![signed(h[0]), signed(h[1]), signed(h[2]), signed(h[4]), signed(h[5]), signed(h[6]), signed(h[8]), signed(h[9]), signed(h[10])],
+        adds: vec![signed(h[3]), signed(h[7]), signed(h[11])],
+        lows: vec![lifted(h[12]), lifted(h[14]), lifted(h[16])],
+        sizes: vec![h[13] as usize, h[15] as usize, h[17] as usize],
+    })
+}
+
+/// How a plane was filled in, from the numbers from place i on.
+fn how(h: &[u64], i: usize) -> How
+    requires { (length h.now ≡ 7) × (i ≤ 4) × (specs.ways h.now i ≡ true) }
+    ensures { result ≡ specs.how h.now i }
+{
+    How { across: h[i] as u32, down: h[i + 1] as u32, both: h[i + 2] as u32 }
+}
+
+/// Whether it can be filled in so.
+fn ways(h: &[u64], i: usize) -> bool
+    requires { (length h.now ≡ 7) × (i ≤ 4) }
+    ensures { result ≡ specs.ways h.now i }
+{
+    h[i] <= 2 && (h[i + 1] <= 2 && h[i + 2] <= 20)
+}
+
+/// The planes of a picture of which two were stored at half the width and height.
+fn halves(r: &[u8], at: usize, m: &Map, w: usize, rows: usize, parts: usize) -> Option<(Plane, Others, Net, usize)>
+    requires place { at ≤ length r.now }
+    requires some { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (0 < parts) × (parts ≤ 64) }
+    requires map { (length m.now.lows ≡ 3) × (length m.now.sizes ≡ 3) }
+    ensures all { specs.halves m.now w rows parts (drop at r.now) ≡ specs.told4 r.now result }
+    ensures within { specs.Within4 r.now result }
+    ensures fine { specs.Fine4 result }
+{
+    if w < 16 || rows < 32 {
+        return None;
+    }
+    let (h, i) = some(r, at, 7);
+    if !(h[0] <= 3 && (ways(&h, 1) && ways(&h, 4))) {
+        return None;
+    }
+    let net = Net { w, rows, py: (h[0] / 2) as usize, px: (h[0] % 2) as usize };
+    let (mut one, j) = decoded(r, i, 1, w, rows, parts)?;
+    let (mut two, k) = decoded(r, j, 2, (w + 1 - net.px) / 2, (rows + 1 - net.py) / 2, if parts > 1 { (parts + 1) / 2 } else { 1 })?;
+    let a = Half { plane: out_of(&mut two, 0), how: how(&h, 1), low: m.lows[1], size: m.sizes[1] };
+    let b = Half { plane: out_of(&mut two, 1), how: how(&h, 4), low: m.lows[2], size: m.sizes[2] };
+    Some((out_of(&mut one, 0), Others::Halves(a, b), net, k))
+}
+
+/// The planes of a picture of which all have its size.
+fn wholes(r: &[u8], at: usize, w: usize, rows: usize, parts: usize) -> Option<(Plane, Others, Net, usize)>
+    requires place { at ≤ length r.now }
+    requires some { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (0 < parts) × (parts ≤ 64) }
+    ensures all { specs.wholes w rows parts (drop at r.now) ≡ specs.told4 r.now result }
+    ensures within { specs.Within4 r.now result }
+    ensures fine { specs.Fine4 result }
+{
+    let (mut all, i) = decoded(r, at, 3, w, rows, parts)?;
+    let a = out_of(&mut all, 0);
+    let b = out_of(&mut all, 1);
+    Some((a, Others::Whole(b, out_of(&mut all, 2)), Net { w, rows, py: 0, px: 0 }, i))
+}
+
+/// A picture whose channels come from hidden planes.
+fn hidden(r: &[u8], at: usize, w: usize, rows: usize, parts: usize) -> Option<(Vec<u8>, usize)>
+    requires place { at ≤ length r.now }
+    requires some { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (0 < parts) × (parts ≤ 64) }
+    ensures all { specs.hidden w rows parts (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let (h, i) = some(r, at, 19);
+    let m = map(&h)?;
+    if h[18] > 1 {
+        return None;
+    }
+    let (first, others, net, j) = if h[18] == 1 { halves(r, i, &m, w, rows, parts)? } else { wholes(r, i, w, rows, parts)? };
+    let (d, e) = stream(r, j)?;
+    let out = picture(&d, &m, first, others, &net)?;
+    Some((out, e))
+}
+
+// ---- the picture
+
+/// Which plane channel c is. Of three the second one is coded first.
+fn channel(count: usize, c: usize) -> usize
+    ensures { result ≡ specs.channel count c }
+{
+    if count == 3 && c < 2 { 1 - c } else { c }
+}
+
+/// Sample i of plane k.
+fn value(all: &[Plane], k: usize, i: usize) -> u32
+    ensures { result ≡ specs.value all.now k i }
+{
+    if k < all.len() { all[k].from.wrapping_add(at32(&all[k].vals, i)) } else { 0 }
+}
+
+/// The bytes of the first n pixels.
+fn woven(all: &[Plane], count: usize, wide: usize, n: usize) -> Vec<u8>
+    ensures { result ≡ specs.woven all.now count wide n }
+{
+    let mut out = Vec::new();
+    for i in 0..n {
+        for c in 0..count {
+            little(value(all, channel(count, c), i) as u64, wide, &mut out);
+        }
+    }
+    out
+}
+
+/// The bytes of all rows.
+pub fn pixels(r: &[u8], at: usize, s: &Shape) -> Option<(Vec<u8>, usize)>
+    requires place { at ≤ length r.now }
+    requires good { specs.Good s.now }
+    ensures all { specs.pixels s.now (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let mut pos = at;
+    if s.count == 3 && s.wide == 1 {
+        let (h, i) = next(r, at);
+        if h % 4294967296 != 0 {
+            return hidden(r, i, s.w, s.rows, s.parts);
+        }
+        pos = i;
+    }
+    let (all, e) = decoded(r, pos, s.count, s.w, s.rows, s.parts)?;
+    Some((woven(&all, s.count, s.wide, s.w * s.rows), e))
+}

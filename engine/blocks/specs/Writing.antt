@@ -2,7 +2,7 @@
 
 from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
 from Rattle.blocks.specs.Format use
-    Found, Heads, Num, behind, block, bytes4, check_sum, checked, closed, closes, eight, ended, few, fine, follow, four, four-is, from_k, head, heads, joined, many, mix, num, number, ours, restored, sums, table, takes, unpacked, walk, when, window
+    after, value, Found, Heads, Num, behind, block, bytes4, check_sum, checked, closed, closes, eight, ended, few, fine, follow, four, four-is, from_k, head, heads, joined, many, mix, num, number, ours, restored, sums, table, takes, unpacked, walk, when, window
 from Rattle.blocks.specs.Steps use closes-window, four-drop, restored-is, table-is, walk-next, walk-stop, when-true
 from Rattle.blocks.specs.Theorems use four-cut, from-first, from-last, from-next, judge, judge_head, letters, num-used
 from Rattle.blocks.types use Block, Head, Table
@@ -114,6 +114,12 @@ unfolding put
 number-put v rest lt =
     num-put 10 0 v rest (omega lt) (omega lt) ∙ ap (λ x. it x (length (put_in 10 v))) (let e : v * 2 ^ 0 ≡ v = omega in e)
 
+pub value-put : (v : ℕ) (l : List ℕ) → v < 18446744073709551616 → value (put v ++ l) ≡ v
+value-put v l lt = ap (λ (x : Num). x.v) (number-put v l lt)
+
+pub after-put : (v : ℕ) (l : List ℕ) → v < 18446744073709551616 → after (put v ++ l) ≡ l
+after-put v l lt = ap (λ (x : Num). drop x.used (put v ++ l)) (number-put v l lt) ∙ drop_left (put v) l
+
 pub put-size : (g v : ℕ) → v < 128 ^ g → 1 ≤ g → length (put v) ≤ g
 unfolding put
 put-size g v lt le = put_in-size 10 g v lt le
@@ -166,7 +172,7 @@ written n cs = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ (put (length cs) ++ (cells 
 abbrev pub Fit : ℕ → ℕ → ℕ → List Cell → Type 0
 Fit n count k [] = ⊤
 Fit n count k (c ∷ cs) =
-    ((c.long ≡ from_k n count (k + 1) - from_k n count k) × (c.sum < 4294967296) × (c.mib ≤ 1048576) × (length (body c) < 9223372036854775808))
+    ((c.long ≡ from_k n count (k + 1) - from_k n count k) × (c.sum < 4294967296) × (c.mib ≤ 1048576) × (length (body c) < 9223372036854775808) × (33554432 + 8 * c.long < c.mib * 1048576))
       × Fit n count (k + 1) cs
 
 -- Where the blocks then are.
@@ -238,8 +244,8 @@ four-bytes s rest lt = four-is (bytes4 s ++ rest) 0 ∙ (let e : s % 256 + s / 2
 
 block-written : (n count k pos len : ℕ) (c : Cell) (tail : List ℕ) →
     c.long ≡ from_k n count (k + 1) - from_k n count k → c.long < 34359738368 → c.sum < 4294967296 → c.mib ≤ 1048576 → length (body c) < 9223372036854775808 →
-    length (cell c) ≤ len - pos → block n count k pos len (take 32 (cell c ++ tail)) ≡ Some (place n count k pos c)
-block-written n count k pos len c tail share ll ls lm lb room =
+    33554432 + 8 * c.long < c.mib * 1048576 → length (cell c) ≤ len - pos → block n count k pos len (take 32 (cell c ++ tail)) ≡ Some (place n count k pos c)
+block-written n count k pos len c tail share ll ls lm lb claim room =
     let l = cell c ++ tail in
     let w = take 32 l in
     let h = heads_of c in
@@ -276,10 +282,11 @@ block-written n count k pos len c tail share ll ls lm lb room =
       ∙ when-true _ _ ((leb-eq-true_iff h.size (len - (pos + h.inner))).1 (omega (room, size_cell)))
       ∙ when-true _ _ ((eqb-eq-true_iff h.whole (from_k n count (k + 1) - from_k n count k)).1 share)
       ∙ when-true _ _ ((leb-eq-true_iff 4 (length w - h.next)).1 (omega long))
+      ∙ when-true _ _ ((ltb-eq-true_iff (33554432 + 8 * h.whole) (h.mib * 1048576)).1 claim)
 
 -- ---- all blocks, and the file
 
-pub walk-written : (n count k pos : ℕ) (l : List ℕ) (cs : List Cell) (tail : List ℕ) → 0 < count → count ≤ n → (n - 1) / count < 1073741824 →
+pub walk-written : (n count k pos : ℕ) (l : List ℕ) (cs : List Cell) (tail : List ℕ) → 0 < count → count ≤ n → (n - 1) / count < 67108864 →
     drop pos l ≡ cells cs ++ tail → pos ≤ length l → Fit n count k cs →
     walk n count (length cs) k pos l ≡ Some (record { blocks = places n count k pos cs; pos = pos + length (cells cs) })
 unfolding cells places
@@ -298,7 +305,7 @@ walk-written n count k pos l (c ∷ cs) tail lt le small e within fit =
     let next : b.at + b.size ≡ pos + length (cell c) = omega size_cell in
     let is : block n count k pos (length l) (window pos l) ≡ Some b =
           ap (λ x. block n count k pos (length l) (take 32 x)) here
-            ∙ block-written n count k pos (length l) c rest fit.0.0 (omega (fit.0.0, from-next n count k lt le, small)) fit.0.1 fit.0.2 fit.0.3 (omega room) in
+            ∙ block-written n count k pos (length l) c rest fit.0.0 (omega (fit.0.0, from-next n count k lt le, small)) fit.0.1 fit.0.2 fit.0.3 fit.0.4 (omega room) in
     let after : drop (pos + length (cell c)) l ≡ rest =
           sym (drop-drop (length (cell c)) pos l) ∙ ap (drop (length (cell c))) here ∙ drop_left (cell c) rest in
     let ih = walk-written n count (k + 1) (pos + length (cell c)) l cs tail lt le small after (omega (room, within)) fit.1 in
@@ -354,7 +361,7 @@ written-from n cs =
           sym (drop-drop (length (put n)) 4 l) ∙ ap (drop (length (put n))) d4 ∙ drop_left (put n) (put count ++ more) in
     sym (drop-drop (length (put count)) (4 + length (put n)) l) ∙ ap (drop (length (put count))) d5 ∙ drop_left (put count) more
 
-pub table-written : (n : ℕ) (cs : List Cell) → 2 ≤ length cs → length cs ≤ n → n < 9223372036854775808 → (n - 1) / length cs < 1073741824 →
+pub table-written : (n : ℕ) (cs : List Cell) → 2 ≤ length cs → length cs ≤ n → n < 9223372036854775808 → (n - 1) / length cs < 67108864 →
     Fit n (length cs) 0 cs →
     table (written n cs) ≡ Some (record { n = n; blocks = places n (length cs) 0 (4 + length (put n) + length (put (length cs))) cs })
 unfolding written
@@ -381,10 +388,10 @@ table-written n cs two le ln small fit =
           number-wide 32 (4 + length (put n)) l (omega (ap (λ (x : Num). x.used) nb, sn, sc)) ∙ nb in
     let own : ours w ≡ true = ap (λ b. b && true) ((leb-eq-true_iff 4 (length w)).1 (omega (length-take 32 l, size))) in
     let good : fine n count ≡ true =
-          ap (λ b. b && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 1073741824))) ((leb-eq-true_iff 2 count).1 two)
-            ∙ ap (λ b. b && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 1073741824)) ((leb-eq-true_iff count n).1 le)
-            ∙ ap (λ b. b && ltb ((n - 1) / count) 1073741824) ((ltb-eq-true_iff n 9223372036854775808).1 ln)
-            ∙ (ltb-eq-true_iff ((n - 1) / count) 1073741824).1 small in
+          ap (λ b. b && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 67108864))) ((leb-eq-true_iff 2 count).1 two)
+            ∙ ap (λ b. b && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 67108864)) ((leb-eq-true_iff count n).1 le)
+            ∙ ap (λ b. b && ltb ((n - 1) / count) 67108864) ((ltb-eq-true_iff n 9223372036854775808).1 ln)
+            ∙ (ltb-eq-true_iff ((n - 1) / count) 67108864).1 small in
     let hd : head (window 0 l) ≡ Some h =
           ap (λ a. judge_head (ours w) a (number (drop (4 + a.used) w))) wa
             ∙ ap (judge_head (ours w) (it n (length (put n)))) wb
@@ -425,11 +432,12 @@ cells_of pack memory (d ∷ ds) = cell_of pack memory d ∷ cells_of pack memory
 abbrev pub packed : (List ℕ → List ℕ) → (List ℕ → ℕ) → ℕ → List ℕ → List ℕ
 packed pack memory count file = written (length file) (cells_of pack memory (shares count (length file) count 0 file))
 
--- That each block's data comes back from what `pack` makes of it, for data of up to 1 GiB.
-pub record Undoes (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) : Type 0 where
-  pub back : (d : List ℕ) → length d ≤ 1073741824 → gives (body (cell_of pack memory d)) ≡ Some d
-  pub least : (d : List ℕ) → memory d ≤ 1048576
-  pub short : (d : List ℕ) → length d ≤ 1073741824 → length (body (cell_of pack memory d)) < 9223372036854775808
+-- That each block's data comes back from what `pack` makes of it, for data of up to 64 MiB.
+pub record Undoes (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) : Type 0 where
+  pub back : (d : List ℕ) → length d ≤ 67108864 → gives (memory d * 1048576) (body (cell_of pack memory d)) ≡ Some d
+  pub least : (d : List ℕ) → length d ≤ 67108864 → memory d ≤ 1048576
+  pub claim : (d : List ℕ) → length d ≤ 67108864 → 33554432 + 8 * length d < memory d * 1048576
+  pub short : (d : List ℕ) → length d ≤ 67108864 → length (body (cell_of pack memory d)) < 9223372036854775808
 
 from-in : (n count k : ℕ) → 0 < count → k ≤ count → from_k n count k ≤ n
 from-in n count k lt le = div-le_of_le-mul count (omega (mul-le-mul_left n le, mul_comm n count))
@@ -449,16 +457,16 @@ cells_of-length pack memory zero n count k file = refl
 cells_of-length pack memory (suc left) n count k file =
     omega (cells_of-length pack memory left n count (k + 1) file)
 
-shares-fit : (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (left count k : ℕ) (file : List ℕ) →
-    Undoes gives pack memory → 0 < count → count ≤ length file → (length file - 1) / count < 1073741824 → k + left ≡ count →
+shares-fit : (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (left count k : ℕ) (file : List ℕ) →
+    Undoes gives pack memory → 0 < count → count ≤ length file → (length file - 1) / count < 67108864 → k + left ≡ count →
     Fit (length file) count k (cells_of pack memory (shares left (length file) count k file))
 unfolding cells_of shares
 shares-fit gives pack memory zero count k file u lt le small e = tt
 shares-fit gives pack memory (suc left) count k file u lt le small e =
     let d = share (length file) count k file in
     let size = share-size count k file lt (omega e) in
-    let few : length d ≤ 1073741824 = omega (size, from-next (length file) count k lt le, small) in
-    ((size, sum-small (length d) (length d) 1 2 3 d, u.least d, u.short d few), shares-fit gives pack memory left count (k + 1) file u lt le small (omega e))
+    let few : length d ≤ 67108864 = omega (size, from-next (length file) count k lt le, small) in
+    ((size, sum-small (length d) (length d) 1 2 3 d, u.least d few, u.short d few, u.claim d few), shares-fit gives pack memory left count (k + 1) file u lt le small (omega e))
 
 shares-joined : (left count k : ℕ) (file : List ℕ) → 0 < count → count ≤ length file → k + left ≡ count →
     joined (shares left (length file) count k file) ≡ drop (from_k (length file) count k) file
@@ -478,16 +486,16 @@ shares-joined (suc left) count k file lt le e =
 -- What `restore` finds in the blocks that were written.
 abbrev Small : List (List ℕ) → Type 0
 Small [] = ⊤
-Small (d ∷ ds) = (length d ≤ 1073741824) × Small ds
+Small (d ∷ ds) = (length d ≤ 67108864) × Small ds
 
-shares-small : (left count k : ℕ) (file : List ℕ) → 0 < count → count ≤ length file → (length file - 1) / count < 1073741824 → k + left ≡ count →
+shares-small : (left count k : ℕ) (file : List ℕ) → 0 < count → count ≤ length file → (length file - 1) / count < 67108864 → k + left ≡ count →
     Small (shares left (length file) count k file)
 unfolding shares
 shares-small zero count k file lt le small e = tt
 shares-small (suc left) count k file lt le small e =
     (omega (share-size count k file lt (omega e), from-next (length file) count k lt le, small), shares-small left count (k + 1) file lt le small (omega e))
 
-unpacked-written : (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (n count k pos : ℕ) (l : List ℕ) (ds : List (List ℕ))
+unpacked-written : (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (n count k pos : ℕ) (l : List ℕ) (ds : List (List ℕ))
     (tail : List ℕ) → Undoes gives pack memory → Small ds → drop pos l ≡ cells (cells_of pack memory ds) ++ tail →
     unpacked gives l (places n count k pos (cells_of pack memory ds)) ≡ Some (joined ds)
 unfolding unpacked places cells cells_of joined
@@ -507,8 +515,8 @@ unpacked-written gives pack memory n count k pos l (d ∷ ds) tail u small e =
             ∙ sym (drop-drop (length B) (length A) (A ++ (B ++ (body c ++ rest))))
             ∙ ap (drop (length B)) (drop_left A (B ++ (body c ++ rest)))
             ∙ drop_left B (body c ++ rest) in
-    let back : gives (take (length (body c)) (drop (pos + (length A + length B)) l)) ≡ Some d =
-          ap (λ x. gives (take (length (body c)) x)) inner ∙ ap gives (take_left (body c) rest) ∙ u.back d small.0 in
+    let back : gives (memory d * 1048576) (take (length (body c)) (drop (pos + (length A + length B)) l)) ≡ Some d =
+          ap (λ x. gives (memory d * 1048576) (take (length (body c)) x)) inner ∙ ap (gives (memory d * 1048576)) (take_left (body c) rest) ∙ u.back d small.0 in
     let after : drop (pos + length (cell c)) l ≡ rest =
           sym (drop-drop (length (cell c)) pos l) ∙ ap (drop (length (cell c))) here ∙ drop_left (cell c) rest in
     let ih = unpacked-written gives pack memory n count (k + 1) (pos + length (cell c)) l ds tail u small.1 after in
@@ -518,8 +526,8 @@ unpacked-written gives pack memory n count k pos l (d ∷ ds) tail u small e =
           (ap (λ t. t && eqb (check_sum d) (check_sum d)) ((eqb-eq-true_iff (length d) (length d)).1 refl) ∙ (eqb-eq-true_iff (check_sum d) (check_sum d)).1 refl)
       ∙ ap (λ x. follow x (λ r. Some (d ++ r))) ih
 
-pub round_trip : (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (count : ℕ) (file : List ℕ) →
-    Undoes gives pack memory → 2 ≤ count → count ≤ length file → length file < 9223372036854775808 → (length file - 1) / count < 1073741824 →
+pub round_trip : (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (count : ℕ) (file : List ℕ) →
+    Undoes gives pack memory → 2 ≤ count → count ≤ length file → length file < 9223372036854775808 → (length file - 1) / count < 67108864 →
     restored gives (packed pack memory count file) ≡ Some file
 round_trip gives pack memory count file u two le long small =
     let n = length file in
@@ -532,30 +540,35 @@ round_trip gives pack memory count file u two le long small =
     let start = 4 + length (put n) + length (put (length cs)) in
     let t : Table = record { n = n; blocks = places n (length cs) 0 start cs } in
     let tw : table (written n cs) ≡ Some t =
-          table-written n cs (omega (two, same)) (omega (le, same)) long (subst (λ m. (n - 1) / m < 1073741824) (sym same) small) fit in
+          table-written n cs (omega (two, same)) (omega (le, same)) long (subst (λ m. (n - 1) / m < 67108864) (sym same) small) fit in
     restored-is gives (written n cs) t tw
       ∙ unpacked-written gives pack memory n (length cs) 0 start (written n cs) ds (bytes4 (check_sum (checked_of cs))) u
           (shares-small count count 0 file lt le small (let e : 0 + count ≡ count = omega in e)) (written-from n cs)
       ∙ ap Some
           (shares-joined count count 0 file lt le (let e : 0 + count ≡ count = omega in e) ∙ ap (λ i. drop i file) (from-first n count))
 
--- An example: data that is stored as it is.
-pub stored : List ℕ → Option (List ℕ)
-stored w = Some (drop ((number w).used + 4) w)
+-- The least that a block may claim.
+abbrev pub claimed : List ℕ → ℕ
+claimed d = 33 + length d / 131072
 
-pub stored-back : Undoes stored (λ d. d) (λ d. 1)
+-- An example: data that is stored as it is.
+pub stored : ℕ → List ℕ → Option (List ℕ)
+stored most w = Some (drop ((number w).used + 4) w)
+
+pub stored-back : Undoes stored (λ d. d) claimed
 unfolding stored
 stored-back =
     record {
       back = λ d le.
-        let w = body (cell_of (λ d. d) (λ d. 1) d) in
+        let w = body (cell_of (λ d. d) claimed d) in
         let size : (number w).used ≡ length (put (length d)) =
               ap (λ (x : Num). x.used) (number-put (length d) (bytes4 (check_sum d) ++ d) (omega le)) in
         ap Some
           (ap (λ n. drop (n + 4) w) size
             ∙ sym (drop-drop 4 (length (put (length d))) w)
             ∙ ap (drop 4) (drop_left (put (length d)) (bytes4 (check_sum d) ++ d)));
-      least = λ d. omega;
+      least = λ d le. omega le;
+      claim = λ d le. omega;
       short = λ d le.
         omega (le, length-append (put (length d)) (bytes4 (check_sum d) ++ d), put-size 10 (length d) (omega le) omega);
     }

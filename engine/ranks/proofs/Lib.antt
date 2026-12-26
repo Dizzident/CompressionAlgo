@@ -1,0 +1,114 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.ranks.crate.needs use little-bytes-preserved-goal, little-returns-goal, words-returns-goal, words-words-preserved-goal
+use Rattle.ranks.specs as specs
+from Rattle.ranks.specs use half, little, rank, step, stored, unkey, word
+from Prim.Native.Nat use min, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], cond, drop, eqb, inl, inr, leb, length, refl, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop-drop, get_elem?, get_or, get_or-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+pub held : {A : Type 0} (l : List A) (i : ℕ) (d v : A) → get_elem? l i ≡ Some v → get_or l i d ≡ v
+held [] i d v e = absurd (cc e)
+held (x ∷ l) zero d v e = cc e
+held (x ∷ l) (suc i) d v e = held l i d v e
+
+little-next : (k v : ℕ) → 0 < k → little k v ≡ v % 256 ∷ little (k - 1) (v / 256)
+little-next zero v lt = absurd (omega lt)
+little-next (suc k) v lt = ap (λ k. v % 256 ∷ little k (v / 256)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub little-bytes-preserved {𝓁} : little-bytes-preserved-goal {𝓁}
+little-bytes-preserved known =
+    let out = known.bytes.out in
+    let v = known.bytes.left in
+    let k = known.bytes.k in
+    ap (λ o. o ++ little known.k.result known.left.result) known.push.ensures.value
+      ∙ append_assoc out [ v % 256 ] (little known.k.result known.left.result)
+      ∙ ap (λ k. out ++ (v % 256 ∷ little k known.left.result)) known.k.is ∙ ap (λ x. out ++ (v % 256 ∷ little (k - 1) x)) known.left.is
+      ∙ ap (λ l. out ++ l) (sym (little-next k v known.bytes-test.is))
+      ∙ known.bytes.invariant
+
+pub little-returns {𝓁} : little-returns-goal {𝓁}
+little-returns known =
+    known.end-out ∙ sym (append-nil known.bytes.out)
+      ∙ ap (λ k. known.bytes.out ++ little k known.bytes.left) (let e : 0 ≡ known.bytes.k = omega known.bytes-test.is in e) ∙ known.bytes.invariant
+
+words-next : (vals : List ℕ) (w : ℕ) (swap : Bool) (order c : ℕ) (t : List ℕ) → 0 < c →
+    specs.words vals w swap order c t ≡ word vals w swap order (rank vals t) ++ specs.words vals w swap order (c - 1) (drop (step vals) t)
+words-next vals w swap order zero t lt = absurd (omega lt)
+words-next vals w swap order (suc c) t lt =
+    ap (λ c. word vals w swap order (rank vals t) ++ specs.words vals w swap order c (drop (step vals) t)) (let e : c ≡ suc c - 1 = omega in e)
+
+-- Where a rank stands, and what it is, by how many values there are.
+rank-one : (vals t : List ℕ) (i k a : ℕ) → length vals ≤ 256 → get_elem? t i ≡ Some a → k ≡ a → k ≡ rank vals (drop i t)
+rank-one vals t i k a few ea ek =
+    ek ∙ sym (held t i 0 a ea) ∙ ap (λ j. get_or t j 0) (let e : i ≡ i + 0 = omega in e) ∙ sym (get_or-drop i t 0 0)
+      ∙ ap (λ b. cond b (get_or (drop i t) 0 0) (get_or (drop i t) 0 0 + get_or (drop i t) 1 0 * 256)) (sym ((leb-eq-true_iff (length vals) 256).1 few))
+
+rank-two : (vals t : List ℕ) (i k a b : ℕ) → 256 < length vals → get_elem? t i ≡ Some a → get_elem? t (i + 1) ≡ Some b → k ≡ a + b * 256 → k ≡ rank vals (drop i t)
+rank-two vals t i k a b many ea eb ek =
+    let first : a ≡ get_or (drop i t) 0 0 = sym (held t i 0 a ea) ∙ ap (λ j. get_or t j 0) (let e : i ≡ i + 0 = omega in e) ∙ sym (get_or-drop i t 0 0) in
+    let second : b ≡ get_or (drop i t) 1 0 = sym (held t (i + 1) 0 b eb) ∙ sym (get_or-drop i t 1 0) in
+    ek ∙ ap (λ a. a + b * 256) first ∙ ap (λ b. get_or (drop i t) 0 0 + b * 256) second
+      ∙ ap (λ b. cond b (get_or (drop i t) 0 0) (get_or (drop i t) 0 0 + get_or (drop i t) 1 0 * 256)) (sym ((leb-eq-false_iff (length vals) 256).1 many))
+
+stepped : (i i' c c' s n : ℕ) → 0 < c → i' ≡ i + s → c' ≡ c - 1 → i + c * s ≡ n → i' + c' * s ≡ n
+stepped i i' zero c' s n lt ei ec e = absurd (omega lt)
+stepped i i' (suc c) c' s n lt ei ec e = ap (λ x. i' + x * s) (let e : c' ≡ c = omega ec in e) ∙ omega (ei, e)
+
+pub words-words-preserved {𝓁} : words-words-preserved-goal {𝓁}
+words-words-preserved known =
+    let t = known.args.t.now in
+    let vals = known.args.vals.now in
+    let w = known.args.w in
+    let swap = known.args.swap in
+    let order = known.args.order in
+    let now = known.words in
+    let W = specs.words vals w swap order in
+    let some = known.words-test.is in
+    let stp : known.if-len-le256-2.value ≡ step vals =
+          elim known.if-len-le256-2.branch [
+            | inl way ↦
+                way.value-is ∙ ap (λ b. cond b 1 2) (sym ((leb-eq-true_iff (length vals) 256).1 (omega (way.if-len-le256-2.is, known.len-3.ensures.value))))
+            | inr way ↦
+                way.value-is ∙ ap (λ b. cond b 1 2) (sym ((leb-eq-false_iff (length vals) 256).1 (omega (way.if-len-le256-2.is, known.len-3.ensures.value))))
+            ] in
+    let i : known.i.result ≡ now.i + step vals = known.i.is ∙ ap (λ s. now.i + s) stp in
+    let k : known.if-len-le256.k ≡ rank vals (drop now.i t) =
+          elim known.if-len-le256.branch [
+            | inl way ↦
+                rank-one vals t now.i known.if-len-le256.k way.element-t.value (omega (way.if-len-le256.is, known.len-2.ensures.value)) way.element-t.is (way.k-is ∙ way.k.is)
+            | inr way ↦
+                rank-two vals t now.i known.if-len-le256.k way.element-t.value way.element-t-2.value (omega (way.if-len-le256.is, known.len-2.ensures.value)) way.element-t.is
+                  way.element-t-2.is (way.k-is ∙ way.k.is)
+            ] in
+    let last : known.last.result ≡ length vals - 1 = known.last.is ∙ ap (λ n. n - 1) known.len.ensures.value in
+    let at : known.if-k-last.value ≡ min (rank vals (drop now.i t)) (length vals - 1) =
+          (let least : known.if-k-last.value ≡ min known.if-len-le256.k known.last.result = grind_qf only (known.if-k-last) in least)
+            ∙ ap (λ k. min k known.last.result) k ∙ ap (min (rank vals (drop now.i t))) last in
+    let v : known.element-vals.value ≡ get_or vals (min (rank vals (drop now.i t)) (length vals - 1)) 0 =
+          sym (held vals known.if-k-last.value 0 known.element-vals.value known.element-vals.is) ∙ ap (λ j. get_or vals j 0) at in
+    let one : known.unkey.result ≡ unkey (half w) order (get_or vals (min (rank vals (drop now.i t)) (length vals - 1)) 0) =
+          known.unkey.ensures.value ∙ ap (λ h. unkey h order known.element-vals.value) known.half-h.ensures.value ∙ ap (unkey (half w) order) v in
+    let rest = W (now.c - 1) (drop (step vals) (drop now.i t)) in
+    (stepped now.i known.i.result now.c known.c.result (step vals) (length t) some i known.c.is now.invariant.0,
+     ap (λ o. o ++ W known.c.result (drop known.i.result t)) (known.stored.ensures.value ∙ ap (λ u. now.out ++ stored w swap u) one)
+       ∙ append_assoc now.out (word vals w swap order (rank vals (drop now.i t))) (W known.c.result (drop known.i.result t))
+       ∙ ap (λ c. now.out ++ (word vals w swap order (rank vals (drop now.i t)) ++ W c (drop known.i.result t))) known.c.is
+       ∙ ap (λ i. now.out ++ (word vals w swap order (rank vals (drop now.i t)) ++ W (now.c - 1) (drop i t))) i
+       ∙ ap (λ x. now.out ++ (word vals w swap order (rank vals (drop now.i t)) ++ W (now.c - 1) x)) (sym (drop-drop (step vals) now.i t))
+       ∙ ap (λ x. now.out ++ x) (sym (words-next vals w swap order now.c (drop now.i t) some))
+       ∙ now.invariant.1)
+
+pub words-returns {𝓁} : words-returns-goal {𝓁}
+words-returns known =
+    let W = specs.words known.args.vals.now known.args.w known.args.swap known.args.order in
+    let now = known.words in
+    sym (append-nil now.out) ∙ ap (λ c. now.out ++ W c (drop now.i known.args.t.now)) (let e : 0 ≡ now.c = omega known.words-test.is in e) ∙ now.invariant.1

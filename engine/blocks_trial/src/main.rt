@@ -1,0 +1,181 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `blocks_trial PACKED..` prints, for each archive or the parts PACKED.001 and so on, its table of blocks or why it is refused.
+//! `blocks_trial -r PACKED OUT PACKED OUT ..` restores archives, from the disk and once more from memory, and prints "ok" or why they
+//! are refused.
+
+use blocks::{pieces, restore, table, Fault, Parts, Source};
+use inside::Packed;
+use std::env;
+use std::fs;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+struct Files {
+    names: Vec<String>,
+    lengths: Vec<u64>,
+}
+
+fn part_name(base: &str, k: usize) -> String {
+    format!("{}.{:03}", base, k)
+}
+
+fn length(name: &str) -> Option<u64> {
+    match fs::metadata(name) {
+        Ok(m) => Some(m.len()),
+        Err(_) => None,
+    }
+}
+
+/// The highest number that a part of `base` has, or 0.
+fn highest(base: &str) -> usize {
+    let (folder, own) = match base.rfind('/') {
+        Some(i) => (&base[..i + 1], &base[i + 1..]),
+        None => (".", base),
+    };
+    let mut last = 0;
+    if let Ok(names) = fs::read_dir(folder) {
+        for e in names {
+            let e = match e {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let name = e.file_name();
+            let name = match name.to_str() {
+                Some(n) => n,
+                None => continue,
+            };
+            if name.len() > own.len() + 1 && name.len() <= own.len() + 10 && name.starts_with(own) {
+                if let Ok(k) = name[own.len() + 1..].parse::<usize>() {
+                    if k > last && part_name(own, k) == name {
+                        last = k;
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
+/// The file, or its parts: up to the highest number that there is, and none may be missing.
+fn open(name: &str) -> Result<Files, String> {
+    let first = name.len() > 4 && name.ends_with(".001");
+    let there = length(name);
+    if first || there.is_none() {
+        let base = if first { &name[..name.len() - 4] } else { name };
+        let last = highest(base);
+        if last > 0 {
+            let mut f = Files { names: Vec::new(), lengths: Vec::new() };
+            for k in 1..last + 1 {
+                let part = part_name(base, k);
+                match length(&part) {
+                    Some(n) => f.lengths.push(n),
+                    None => return Err(format!("missing {}", k)),
+                }
+                f.names.push(part);
+            }
+            return Ok(f);
+        }
+    }
+    match there {
+        Some(n) => Ok(Files { names: vec![String::from(name)], lengths: vec![n] }),
+        None => Err(String::from("no such file")),
+    }
+}
+
+impl Source for Files {
+    fn len(&self) -> u64 {
+        let mut n = 0;
+        for k in &self.lengths {
+            n += *k;
+        }
+        n
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        for p in pieces(&self.lengths, at, n as u64) {
+            let mut b = vec![0u8; p.n as usize];
+            let mut f = File::open(&self.names[p.part]).ok()?;
+            f.seek(SeekFrom::Start(p.at)).ok()?;
+            f.read_exact(&mut b).ok()?;
+            for c in b {
+                out.push(c);
+            }
+        }
+        Some(out)
+    }
+}
+
+fn kind(f: Fault) -> &'static str {
+    match f {
+        Fault::Unread => "unread",
+        Fault::NotOurs => "-1",
+        Fault::Short => "-4",
+        Fault::Damaged => "-2",
+    }
+}
+
+fn restored(name: &str, out: &str) -> String {
+    let f = match open(name) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for n in &f.names {
+        match fs::read(n) {
+            Ok(b) => parts.push(b),
+            Err(_) => return String::from("unread"),
+        }
+    }
+    let parts = match Parts::new(parts) {
+        Some(p) => p,
+        None => return String::from("too long"),
+    };
+    match (restore(&f, &Packed), restore(&parts, &Packed)) {
+        (Ok(a), Ok(b)) => {
+            if a != b {
+                return String::from("the disk and the memory DIFFER");
+            }
+            match fs::write(out, &a) {
+                Ok(_) => String::from("ok"),
+                Err(_) => String::from("unwritten"),
+            }
+        }
+        (Err(a), Err(b)) => {
+            if a != b {
+                return String::from("the disk and the memory DIFFER");
+            }
+            String::from(kind(a))
+        }
+        _ => String::from("the disk and the memory DIFFER"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() > 1 && args[1] == "-r" {
+        let mut k = 2;
+        while k + 1 < args.len() {
+            println!("{}", restored(&args[k], &args[k + 1]));
+            k += 2;
+        }
+        return;
+    }
+    for name in &args[1..] {
+        match open(name) {
+            Err(e) => println!("{}", e),
+            Ok(f) => match table(&f) {
+                Err(f) => println!("{}", kind(f)),
+                Ok(t) => {
+                    let mut line = format!("{} bytes in {} blocks:", t.n, t.blocks.len());
+                    for b in &t.blocks {
+                        line.push_str(&format!(" {}+{} at {}+{} sum {} mib {}", b.from, b.length, b.at, b.size, b.sum, b.mib));
+                    }
+                    println!("{}", line);
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,944 @@
+-- What is written into a block comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
+from Rattle.blocks.specs.Format use Num, bytes4, check_sum, follow, four, number, restored, when
+from Rattle.blocks.specs.Steps use when-true
+from Rattle.blocks.specs.Writing use Undoes, after-put, value-put, cell_of, claimed, four-bytes, it, number-put, packed, put, put-size, put-some, sum-small
+use Rattle.blocks.specs.Writing as blocks
+use Rattle.bitmaps.specs as bitmaps
+use Rattle.gaps.specs as gaps
+use Rattle.ranks.specs as ranks
+from Rattle.units.specs use Columns, Fits, given
+from Rattle.units.types use Col
+use Rattle.units.specs.Writing as units
+use Rattle.grid.specs as grid
+use Rattle.grid.specs.Hidden as hidden
+use Rattle.grid.specs.Writing as gridded
+use Rattle.planes.specs.Writing as drawn
+use Rattle.grid.types as grid_types
+use Rattle.lattice.types as lattice_types
+use Rattle.reading.specs.Writing as reading
+use Rattle.tables.specs as numbered
+use Rattle.tables.specs.Writing as tables
+from Rattle.tables.types use Odd, Shape
+from Rattle.derived.types use Derived
+from Rattle.samples.types use Weights
+from Rattle.bitmaps.specs use Bytes, bitmaps-back
+use Rattle.inside.specs.Format as Format
+from Rattle.few.specs use Within, coded, coded-short, decoded, few-back
+from Rattle.inside.specs.Format use
+    Done, after, amid, around, tabled, tabled_by, pictured, pictured_by, before, body, by, cut, fine, fits, flipped, numbers, can, larger, long_of, ranked, ranked_by, room_of, united, united_by, values, width, gives, judged, kind, lettered, letters, pieces, rows, stored, stream, turn, turned, unpack, value, word
+from Rattle.inside.specs.Steps use both-true, kind-ranked, kind-turned, kind-united, or-true
+from Rattle.inside.specs.Theorems use flipped-length
+from Rattle.inside.types use Bad, Bits, Cut, Few, Kind, NotOurs, Stored, Sum, Turned
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ⊤, ℤ
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Nat use div-le_self, div-mul-le_self, le-div_iff_mul-le, mul-le-mul_left
+from native.List use drop, drop_left, get_or, length, length-append, length-drop, length-reverse, length-take, take, take-append-drop, take_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- data as it is
+
+pub whole : List ℕ → List ℕ
+whole d = put 0 ++ d
+
+-- `packs` is what a packer writes for `d`, if `one` gives d for it, whatever follows.
+abbrev pub Packs : (ℕ → List ℕ → Option Done) → List ℕ → List ℕ → Type 0
+Packs one d packs = (tail : List ℕ) → one (length d) (packs ++ tail) ≡ Some (record { bytes = d; rest = tail })
+
+pub stored-back : (d : List ℕ) → Packs stored d d
+stored-back d tail =
+    when-true _ _ ((leb-eq-true_iff (length d) (length (d ++ tail))).1 (omega (length-append d tail)))
+      ∙ ap (λ x. Some (record { bytes = x; rest = drop (length d) (d ++ tail) })) (take_left d tail)
+      ∙ ap (λ x. Some (record { bytes = d; rest = x })) (drop_left d tail)
+
+-- A path's number opens it, if it may stand here.
+pub path-back : (left : ℕ) (inner : Bool) (depth room n path : ℕ) (rest tail : List ℕ) → n ≤ 1073741824 → path < 18446744073709551616 →
+    body (suc left) inner depth room n ((put path ++ rest) ++ tail) ≡ by (body left) (kind path inner depth) inner depth room n (rest ++ tail)
+unfolding body
+path-back left inner depth room n path rest tail le lt =
+    ap (body (suc left) inner depth room n) (append_assoc (put path) rest tail)
+      ∙ when-true _ _ ((leb-eq-true_iff n 1073741824).1 le)
+      ∙ ap (λ p. by (body left) (kind p inner depth) inner depth room n (after (put path ++ (rest ++ tail)))) (value-put path (rest ++ tail) lt)
+      ∙ ap (by (body left) (kind path inner depth) inner depth room n) (after-put path (rest ++ tail) lt)
+
+pub whole-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (d : List ℕ) → length d ≤ 1073741824 → Packs (body (suc left) inner depth room) d (whole d)
+unfolding whole kind
+whole-back left inner depth room d le tail = path-back left inner depth room (length d) 0 d tail le omega ∙ stored-back d tail
+
+-- ---- numbers turned round
+
+-- What the packer makes of the data: the first bytes go to the end, and the words are turned round.
+pub moved : ℕ → Bool → ℕ → List ℕ → List ℕ
+moved w swap skip d = cond swap (flipped w (length (drop skip d) / w) (drop skip d)) (drop skip d) ++ take skip d
+
+-- Turning the words round twice changes nothing.
+flipped-twice : (w k : ℕ) (l : List ℕ) → k * w ≤ length l → flipped w k (flipped w k l) ≡ l
+flipped-twice w zero l le = refl
+flipped-twice w (suc k) l le =
+    let a = take w l in
+    let b = drop w l in
+    let long : length a ≡ w = omega (length-take w l, le) in
+    let back : length (reverse a) ≡ w = omega (length-reverse a, long) in
+    let more : k * w ≤ length b = omega (length-drop w l, le) in
+    let x = reverse a ++ flipped w k b in
+    ap (λ m. reverse (take m x) ++ flipped w k (drop m x)) (sym back)
+      ∙ ap (λ y. reverse y ++ flipped w k (drop (length (reverse a)) x)) (take_left (reverse a) (flipped w k b))
+      ∙ ap (λ y. reverse (reverse a) ++ flipped w k y) (drop_left (reverse a) (flipped w k b))
+      ∙ ap (λ y. y ++ flipped w k (flipped w k b)) (reverse-reverse a)
+      ∙ ap (λ y. a ++ y) (flipped-twice w k b more)
+      ∙ take-append-drop w l
+
+turned-moved : (w : ℕ) (swap : Bool) (skip : ℕ) (d : List ℕ) → 0 < w → skip ≤ length d → turned w swap skip (moved w swap skip d) ≡ d
+unfolding moved
+turned-moved w swap skip d pos le =
+    let t = drop skip d in
+    let h = take skip d in
+    let x = cond swap (flipped w (length t / w) t) t in
+    let same : length x ≡ length t = words swap in
+    let at : length (x ++ h) - skip ≡ length x = omega (length-append x h, length-take skip d, le) in
+    ap (λ m. drop m (x ++ h) ++ cond swap (flipped w (m / w) (take m (x ++ h))) (take m (x ++ h))) at
+      ∙ ap (λ y. y ++ cond swap (flipped w (length x / w) (take (length x) (x ++ h))) (take (length x) (x ++ h))) (drop_left x h)
+      ∙ ap (λ y. h ++ cond swap (flipped w (length x / w) y) y) (take_left x h)
+      ∙ ap (λ n. h ++ cond swap (flipped w (n / w) x) x) same
+      ∙ ap (λ y. h ++ y) (twice swap)
+      ∙ take-append-drop skip d
+  where
+    words : (b : Bool) → length (cond b (flipped w (length (drop skip d) / w) (drop skip d)) (drop skip d)) ≡ length (drop skip d)
+    words true = flipped-length w (length (drop skip d) / w) (drop skip d)
+    words false = refl
+    twice : (b : Bool) → cond b (flipped w (length (drop skip d) / w) (cond b (flipped w (length (drop skip d) / w) (drop skip d)) (drop skip d)))
+        (cond b (flipped w (length (drop skip d) / w) (drop skip d)) (drop skip d)) ≡ drop skip d
+    twice true = flipped-twice w (length (drop skip d) / w) (drop skip d) (let e : length (drop skip d) / w * w ≤ length (drop skip d) = grind in e)
+    twice false = refl
+
+moved-length : (w : ℕ) (swap : Bool) (skip : ℕ) (d : List ℕ) → length (moved w swap skip d) ≡ length d
+unfolding moved
+moved-length w swap skip d =
+    length-append (cond swap (flipped w (length (drop skip d) / w) (drop skip d)) (drop skip d)) (take skip d)
+      ∙ omega (words swap, length-append (take skip d) (drop skip d), ap length (take-append-drop skip d))
+  where
+    words : (b : Bool) → length (cond b (flipped w (length (drop skip d) / w) (drop skip d)) (drop skip d)) ≡ length (drop skip d)
+    words true = flipped-length w (length (drop skip d) / w) (drop skip d)
+    words false = refl
+
+abbrev pub bit_of : Bool → ℕ
+bit_of true = 1
+bit_of false = 0
+
+pub turn_of : ℕ → Bool → ℕ → List ℕ → List ℕ
+turn_of w swap skip inside = put 16 ++ (put w ++ (put (bit_of swap) ++ (put skip ++ inside)))
+
+-- It comes back, if what holds the turned data does.
+pub turn-back : (left : ℕ) (inner : Bool) (depth room w : ℕ) (swap : Bool) (skip : ℕ) (d inside : List ℕ) → depth < 2 → word w ≡ true → skip < w → w ≤ 8 → skip ≤ length d →
+    length d ≤ 1073741824 → length d ≤ room → Packs (body left inner (depth + 1) (room - length d)) (moved w swap skip d) inside →
+    Packs (body (suc left) inner depth room) d (turn_of w swap skip inside)
+unfolding turn_of kind
+turn-back left inner depth room w swap skip d inside top wide lt small le long has p tail =
+    let one = body left inner (depth + 1) (room - length d) in
+    let n = length d in
+    let s = bit_of swap in
+    let rest = put w ++ (put s ++ (put skip ++ inside)) in
+    let l3 = inside ++ tail in
+    let l2 = put skip ++ l3 in
+    let l1 = put s ++ l2 in
+    let l0 = put w ++ l1 in
+    let bit : s < 2 = bit-small swap in
+    let is : rest ++ tail ≡ l0 =
+          append_assoc (put w) (put s ++ (put skip ++ inside)) tail
+            ∙ ap (λ x. put w ++ x) (append_assoc (put s) (put skip ++ inside) tail ∙ ap (λ x. put s ++ x) (append_assoc (put skip) inside tail)) in
+    let e1 : after l0 ≡ l1 = after-put w l1 (omega small) in
+    let e2 : after (after l0) ≡ l2 = ap after e1 ∙ after-put s l2 (omega bit) in
+    let e3 : after (after (after l0)) ≡ l3 = ap after e2 ∙ after-put skip l3 (omega (lt, small)) in
+    let go : ℕ → ℕ → ℕ → List ℕ → Option Done = λ a b c l.
+          when (word (a % 4294967296) && (ltb (c % 4294967296) (a % 4294967296) && (leb (c % 4294967296) n && leb n room)))
+            (follow (one n l) (λ d. Some (record { bytes = turned (a % 4294967296) (eqb (b % 2) 1) (c % 4294967296) d.bytes; rest = d.rest }))) in
+    let m = moved w swap skip d in
+    path-back left inner depth room n 16 rest tail long omega
+      ∙ ap (λ k. by (body left) k inner depth room n (rest ++ tail)) (kind-turned 16 depth inner refl top)
+      ∙ ap (turn (body left inner (depth + 1)) room n) is
+      ∙ ap (λ a. go a (value (after l0)) (value (after (after l0))) (after (after (after l0)))) (value-put w l1 (omega small))
+      ∙ ap (λ b. go w b (value (after (after l0))) (after (after (after l0)))) (ap value e1 ∙ value-put s l2 (omega bit))
+      ∙ ap (λ c. go w s c (after (after (after l0)))) (ap value e2 ∙ value-put skip l3 (omega (lt, small)))
+      ∙ ap (go w s skip) e3
+      ∙ ap (λ a. when (word a && (ltb (skip % 4294967296) a && (leb (skip % 4294967296) n && leb n room)))
+          (follow (one n l3) (λ d. Some (record { bytes = turned a (eqb (s % 2) 1) (skip % 4294967296) d.bytes; rest = d.rest }))))
+          (let e : w % 4294967296 ≡ w = omega small in e)
+      ∙ ap (λ c. when (word w && (ltb c w && (leb c n && leb n room)))
+          (follow (one n l3) (λ d. Some (record { bytes = turned w (eqb (s % 2) 1) c d.bytes; rest = d.rest }))))
+          (let e : skip % 4294967296 ≡ skip = omega (lt, small) in e)
+      ∙ when-true _ _ (both-true (word w) _ wide (both-true (ltb skip w) _ ((ltb-eq-true_iff skip w).1 lt) (both-true (leb skip n) (leb n room) ((leb-eq-true_iff skip n).1 le) ((leb-eq-true_iff n room).1 has))))
+      ∙ ap (λ b. follow (one n l3) (λ d. Some (record { bytes = turned w b skip d.bytes; rest = d.rest }))) (bit-back swap)
+      ∙ ap (λ m. follow (one m l3) (λ d. Some (record { bytes = turned w swap skip d.bytes; rest = d.rest }))) (sym (moved-length w swap skip d))
+      ∙ ap (λ x. follow x (λ d. Some (record { bytes = turned w swap skip d.bytes; rest = d.rest }))) (p tail)
+      ∙ ap (λ x. Some (record { bytes = x; rest = tail })) (turned-moved w swap skip d (omega lt) le)
+  where
+    bit-small : (b : Bool) → bit_of b < 2
+    bit-small true = omega
+    bit-small false = omega
+    bit-back : (b : Bool) → eqb (bit_of b % 2) 1 ≡ b
+    bit-back true = refl
+    bit-back false = refl
+
+-- ---- pieces
+
+pub record Part : Type 0 where
+  pub data' : List ℕ
+  pub inside : List ℕ
+
+abbrev pub part : Part → List ℕ
+part p = put (length p.data') ++ (put (length p.inside) ++ p.inside)
+
+pub parts : List Part → List ℕ
+parts [] = []
+parts (p ∷ ps) = part p ++ parts ps
+
+pub all_data : List Part → List ℕ
+all_data [] = []
+all_data (p ∷ ps) = p.data' ++ all_data ps
+
+-- Each has data, its lengths are numbers, and it comes back from what was written for it.
+abbrev pub Fine : (ℕ → List ℕ → Option Done) → List Part → Type 0
+Fine one [] = ⊤
+Fine one (p ∷ ps) =
+    ((0 < length p.data') × (length p.data' < 18446744073709551616) × (length p.inside < 18446744073709551616) × Packs one p.data' p.inside) × Fine one ps
+
+-- The last one ends where the data does.
+last-piece : (d : List ℕ) (ps : List Part) → (leb 1 (length ps) ≡ true) ⊎ (eqb (length d) (length (d ++ all_data ps)) ≡ true)
+unfolding all_data
+last-piece d [] = inr ((eqb-eq-true_iff (length d) (length (d ++ []))).1 (omega (length-append d [])))
+last-piece d (q ∷ ps) = inl ((leb-eq-true_iff 1 (length (q ∷ ps))).1 omega)
+
+pieces-back : (one : ℕ → List ℕ → Option Done) (ps : List Part) (tail : List ℕ) → Fine one ps →
+    pieces one (length ps) (length (all_data ps)) (parts ps ++ tail) ≡ Some (record { bytes = all_data ps; rest = tail })
+unfolding parts all_data
+pieces-back one [] tail f = refl
+pieces-back one (p ∷ ps) tail f =
+    let d = p.data' in
+    let w = p.inside in
+    let more = parts ps ++ tail in
+    let n = length (d ++ all_data ps) in
+    let size : n ≡ length d + length (all_data ps) = length-append d (all_data ps) in
+    let is : (part p ++ parts ps) ++ tail ≡ put (length d) ++ (put (length w) ++ (w ++ more)) =
+          append_assoc (part p) (parts ps) tail
+            ∙ append_assoc (put (length d)) (put (length w) ++ w) more
+            ∙ ap (λ x. put (length d) ++ x) (append_assoc (put (length w)) w more) in
+    let one_more : after (put (length d) ++ (put (length w) ++ (w ++ more))) ≡ put (length w) ++ (w ++ more) =
+          after-put (length d) (put (length w) ++ (w ++ more)) f.0.1 in
+    let go : ℕ → List ℕ → Option Done = λ len t.
+          when (leb 1 len && leb len n)
+            (when (leb (value t) (length (after t)))
+              (when (leb 1 (length ps) || eqb len n)
+                (follow (one len (take (value t) (after t))) (λ d. before d.bytes (pieces one (length ps) (n - len) (drop (value t) (after t))))))) in
+    let last : leb 1 (length ps) || eqb (length d) n ≡ true = or-true (leb 1 (length ps)) (eqb (length d) n) (last-piece d ps) in
+    let room : length (w ++ more) ≡ length w + length more = length-append w more in
+    let on : List ℕ → Done → Option Done = λ u x. before x.bytes (pieces one (length ps) (n - length d) u) in
+    let read : ℕ → List ℕ → Option Done = λ s u.
+          when (leb s (length u)) (when (leb 1 (length ps) || eqb (length d) n) (follow (one (length d) (take s u)) (on (drop s u)))) in
+    ap (pieces one (suc (length ps)) n) is
+      ∙ ap (λ len. go len (after (put (length d) ++ (put (length w) ++ (w ++ more))))) (value-put (length d) (put (length w) ++ (w ++ more)) f.0.1)
+      ∙ ap (go (length d)) one_more
+      ∙ when-true _ _ (both-true (leb 1 (length d)) (leb (length d) n) ((leb-eq-true_iff 1 (length d)).1 f.0.0) ((leb-eq-true_iff (length d) n).1 (omega size)))
+      ∙ ap (λ s. read s (after (put (length w) ++ (w ++ more)))) (value-put (length w) (w ++ more) f.0.2)
+      ∙ ap (read (length w)) (after-put (length w) (w ++ more) f.0.2)
+      ∙ when-true _ _ ((leb-eq-true_iff (length w) (length (w ++ more))).1 (omega room))
+      ∙ when-true _ _ last
+      ∙ ap (λ x. follow (one (length d) x) (on (drop (length w) (w ++ more)))) (take_left w more ∙ sym (append-nil w))
+      ∙ ap (λ x. follow x (on (drop (length w) (w ++ more)))) (f.0.3 [])
+      ∙ ap (λ m. before d (pieces one (length ps) m (drop (length w) (w ++ more)))) (let e : n - length d ≡ length (all_data ps) = omega size in e)
+      ∙ ap (λ u. before d (pieces one (length ps) (length (all_data ps)) u)) (drop_left w more)
+      ∙ ap (before d) (pieces-back one ps tail f.1)
+
+-- What is written for pieces.
+pub cut_of : List Part → List ℕ
+cut_of ps = put 26 ++ (put (length ps) ++ parts ps)
+
+-- Pieces give all of their data, if each gives its own: 2 to 1024 of them, and not within another piece.
+pub cut-back : (left room : ℕ) (ps : List Part) → 2 ≤ length ps → length ps ≤ 1024 → Fine (body left true 0 room) ps →
+    length (all_data ps) ≤ 1073741824 → Packs (body (suc left) false 0 room) (all_data ps) (cut_of ps)
+unfolding cut_of kind
+cut-back left room ps two most f long tail =
+    let n = length (all_data ps) in
+    let one = body left true 0 room in
+    let r = put (length ps) ++ (parts ps ++ tail) in
+    let small : length ps < 18446744073709551616 = omega most in
+    path-back left false 0 room n 26 (put (length ps) ++ parts ps) tail long omega
+      ∙ ap (cut one n) (append_assoc (put (length ps)) (parts ps) tail)
+      ∙ ap (λ v. when (leb 2 v && leb v 1024) (pieces one v n (after r))) (value-put (length ps) (parts ps ++ tail) small)
+      ∙ when-true _ _ (both-true (leb 2 (length ps)) (leb (length ps) 1024) ((leb-eq-true_iff 2 (length ps)).1 two) ((leb-eq-true_iff (length ps) 1024).1 most))
+      ∙ ap (pieces one (length ps) n) (after-put (length ps) (parts ps ++ tail) small)
+      ∙ pieces-back one ps tail f
+
+-- ---- at most four byte values
+
+-- What the packer writes for the data d, whose bytes are all among `vals`.
+pub letters_of : List ℕ → List ℕ → List ℕ
+letters_of vals d = put 12 ++ (put (length vals) ++ (vals ++ (put (length (coded vals d)) ++ coded vals d)))
+
+stream-back : (s tail : List ℕ) → length s < 18446744073709551616 → stream ((put (length s) ++ s) ++ tail) ≡ Some (record { bytes = s; rest = tail })
+stream-back s tail lt =
+    ap stream (append_assoc (put (length s)) s tail)
+      ∙ ap (λ n. stored n (after (put (length s) ++ (s ++ tail)))) (value-put (length s) (s ++ tail) lt)
+      ∙ ap (stored (length s)) (after-put (length s) (s ++ tail) lt)
+      ∙ stored-back s tail
+
+-- It comes back, at any depth.
+pub letters-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (vals d : List ℕ) → 1 ≤ length vals → length vals ≤ 4 → Within vals d → length d ≤ 1073741824 →
+    Packs (body (suc left) inner depth room) d (letters_of vals d)
+unfolding letters_of kind
+letters-back left inner depth room vals d some few w long tail =
+    let n = length d in
+    let k = length vals in
+    let c = coded vals d in
+    let short : length c < 18446744073709551616 = omega (coded-short vals d few w, long) in
+    let s = put (length c) ++ c in
+    let rest = put k ++ (vals ++ s) in
+    let l1 = vals ++ (s ++ tail) in
+    let l0 = put k ++ l1 in
+    path-back left inner depth room n 12 rest tail long omega
+      ∙ ap (letters n) (append_assoc (put k) (vals ++ s) tail ∙ ap (λ x. put k ++ x) (append_assoc vals s tail))
+      ∙ ap (λ k. when (leb 1 k && leb k 4) (follow (stored k (after l0)) (lettered n))) (value-put k l1 (omega few))
+      ∙ ap (λ x. when (leb 1 k && leb k 4) (follow (stored k x) (lettered n))) (after-put k l1 (omega few))
+      ∙ when-true _ _ (both-true (leb 1 k) (leb k 4) ((leb-eq-true_iff 1 k).1 some) ((leb-eq-true_iff k 4).1 few))
+      ∙ ap (λ x. follow x (lettered n)) (stored-back vals (s ++ tail))
+      ∙ ap (λ x. follow x (λ s. follow (decoded vals n s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))) (stream-back c tail short)
+      ∙ ap (λ x. follow x (λ d. Some (record { bytes = d; rest = tail }))) (few-back vals d few w)
+
+-- ---- rows of bits
+
+pub rows_of : ℕ → List ℕ → List ℕ
+rows_of l d = put 14 ++ (put l ++ (put (length (bitmaps.coded l d)) ++ bitmaps.coded l d))
+
+-- It comes back, at any depth.
+pub rows-back : (left : ℕ) (inner : Bool) (depth room l : ℕ) (d : List ℕ) → 8 ≤ l → l ≤ 1024 → Bytes d → length d ≤ 1073741824 →
+    Packs (body (suc left) inner depth room) d (rows_of l d)
+unfolding rows_of kind
+rows-back left inner depth room l d lo hi small long tail =
+    let n = length d in
+    let c = bitmaps.coded l d in
+    let short : length c < 18446744073709551616 = omega (bitmaps.coded-short l d small, long) in
+    let s = put (length c) ++ c in
+    let l0 = put l ++ (s ++ tail) in
+    let D = bitmaps.decoded in
+    path-back left inner depth room n 14 (put l ++ s) tail long omega
+      ∙ ap (rows n) (append_assoc (put l) s tail)
+      ∙ ap (λ k. when (leb 8 k && leb k 1024) (Format.coded (D k n) (after l0))) (value-put l (s ++ tail) (omega hi))
+      ∙ ap (λ x. when (leb 8 l && leb l 1024) (Format.coded (D l n) x)) (after-put l (s ++ tail) (omega hi))
+      ∙ when-true _ _ (both-true (leb 8 l) (leb l 1024) ((leb-eq-true_iff 8 l).1 lo) ((leb-eq-true_iff l 1024).1 hi))
+      ∙ ap (λ x. follow x (λ s. follow (D l n s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))) (stream-back c tail short)
+      ∙ ap (λ x. follow x (λ d. Some (record { bytes = d; rest = tail }))) (bitmaps-back l d small)
+
+-- ---- numbers as their ranks
+
+pub puts : List ℕ → List ℕ
+puts [] = []
+puts (v ∷ vs) = put v ++ puts vs
+
+abbrev pub Small : List ℕ → Type 0
+Small [] = ⊤
+Small (v ∷ vs) = (v < 18446744073709551616) × Small vs
+
+numbers-back : (vs tail : List ℕ) → Small vs → numbers (length vs) (puts vs ++ tail) ≡ record { bytes = vs; rest = tail }
+unfolding puts
+numbers-back [] tail s = refl
+numbers-back (v ∷ vs) tail s =
+    let k = length vs in
+    let l = puts vs ++ tail in
+    ap (numbers (suc k)) (append_assoc (put v) (puts vs) tail)
+      ∙ ap (λ x. record { bytes = x ∷ (numbers k (after (put v ++ l))).bytes; rest = (numbers k (after (put v ++ l))).rest }) (value-put v l s.0)
+      ∙ ap (λ x. record { bytes = v ∷ (numbers k x).bytes; rest = (numbers k x).rest }) (after-put v l s.0)
+      ∙ ap (λ (x : Done). record { bytes = v ∷ x.bytes; rest = x.rest }) (numbers-back vs tail s.1)
+
+-- How the words are, in one number: their width, whether the high byte comes first, and the order.
+abbrev pub form_of : ℕ → Bool → ℕ → ℕ
+form_of w swap order = w + bit_of swap + order * 16
+
+abbrev pub Formed : ℕ → Bool → ℕ → Type 0
+Formed w swap order =
+    (width (form_of w swap order) ≡ w) × (eqb (form_of w swap order % 2) 1 ≡ swap) × (form_of w swap order / 16 ≡ order) × (form_of w swap order < 48) × (word w ≡ true)
+
+form-two : (swap : Bool) (order : ℕ) → order < 3 → Formed 2 swap order
+form-two true zero few = (refl, refl, refl, omega, refl)
+form-two true (suc zero) few = (refl, refl, refl, omega, refl)
+form-two true (suc (suc zero)) few = (refl, refl, refl, omega, refl)
+form-two false zero few = (refl, refl, refl, omega, refl)
+form-two false (suc zero) few = (refl, refl, refl, omega, refl)
+form-two false (suc (suc zero)) few = (refl, refl, refl, omega, refl)
+form-two swap (suc (suc (suc order))) few = absurd (omega few)
+
+form-four : (swap : Bool) (order : ℕ) → order < 3 → Formed 4 swap order
+form-four true zero few = (refl, refl, refl, omega, refl)
+form-four true (suc zero) few = (refl, refl, refl, omega, refl)
+form-four true (suc (suc zero)) few = (refl, refl, refl, omega, refl)
+form-four false zero few = (refl, refl, refl, omega, refl)
+form-four false (suc zero) few = (refl, refl, refl, omega, refl)
+form-four false (suc (suc zero)) few = (refl, refl, refl, omega, refl)
+form-four swap (suc (suc (suc order))) few = absurd (omega few)
+
+form-eight : (swap : Bool) (order : ℕ) → order < 3 → Formed 8 swap order
+form-eight true zero few = (refl, refl, refl, omega, refl)
+form-eight true (suc zero) few = (refl, refl, refl, omega, refl)
+form-eight true (suc (suc zero)) few = (refl, refl, refl, omega, refl)
+form-eight false zero few = (refl, refl, refl, omega, refl)
+form-eight false (suc zero) few = (refl, refl, refl, omega, refl)
+form-eight false (suc (suc zero)) few = (refl, refl, refl, omega, refl)
+form-eight swap (suc (suc (suc order))) few = absurd (omega few)
+
+form-back : (w : ℕ) (swap : Bool) (order : ℕ) → ranks.Wide w → order < 3 → Formed w swap order
+form-back w swap order (inl e) few = subst (λ w. Formed w swap order) (sym e) (form-two swap order few)
+form-back w swap order (inr (inl e)) few = subst (λ w. Formed w swap order) (sym e) (form-four swap order few)
+form-back w swap order (inr (inr e)) few = subst (λ w. Formed w swap order) (sym e) (form-eight swap order few)
+
+wide-some : (w : ℕ) → ranks.Wide w → 0 < w
+wide-some w (inl e) = omega e
+wide-some w (inr (inl e)) = omega e
+wide-some w (inr (inr e)) = omega e
+
+fits-is : (form w head words m n : ℕ) → width form ≡ w → word w ≡ true → 0 < w → form < 48 → head + words * w ≤ n → 1 ≤ m → m ≤ 65536 → fits form head words m n ≡ true
+fits-is form w head words m n is wide some small room one most =
+    let less : words ≤ (n - head) / w = (le-div_iff_mul-le some).1 (let e : words * w ≤ n - head = omega room in e) in
+    both-true _ _ ((ltb-eq-true_iff form 48).1 small)
+      (both-true _ _ (ap word is ∙ wide)
+        (both-true _ _ ((leb-eq-true_iff head n).1 (omega room))
+          (both-true _ _ (ap (λ w. leb words ((n - head) / w)) is ∙ (leb-eq-true_iff words ((n - head) / w)).1 less)
+            (both-true _ _ ((leb-eq-true_iff 1 m).1 one) ((leb-eq-true_iff m 65536).1 most)))))
+
+-- The words of d, and what stands around them.
+abbrev pub middle : ℕ → ℕ → List ℕ → List ℕ
+middle head long d = take long (drop head d)
+
+abbrev pub edge : ℕ → ℕ → List ℕ → List ℕ
+edge head long d = take head d ++ drop long (drop head d)
+
+larger-least : (a b c : ℕ) → a ≤ c → b ≤ c → larger a b ≤ c
+larger-least a b c la lb = go (ltb a b)
+  where
+    go : (s : Bool) → cond s b a ≤ c
+    go true = lb
+    go false = la
+
+-- What the packer writes, whose values are x and then vs. The ranks and the edge were packed as `ts` and `es`.
+pub ranked_of : ℕ → Bool → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+ranked_of w swap order head words x vs ts es =
+    put 18 ++ (puts [ form_of w swap order, head, words, suc (length vs), x ] ++ ((put (length (gaps.coded x vs)) ++ gaps.coded x vs) ++ (ts ++ es)))
+
+-- They come back, if what holds the ranks and what holds the edge do.
+pub ranked-back : (left : ℕ) (inner : Bool) (depth room w : ℕ) (swap : Bool) (order head words x : ℕ) (vs d ts es : List ℕ) → depth < 2 → ranks.Wide w → order < 3 →
+    head + words * w ≤ length d → length d ≤ 1073741824 → gaps.Rising x vs → length vs < 65536 → ranks.Bytes d →
+    ranks.Known (x ∷ vs) w swap order words (middle head (words * w) d) →
+    long_of words (suc (length vs)) ≤ room → length d - words * w ≤ room →
+    Packs (body left inner 2 (room - larger (long_of words (suc (length vs))) (length d - words * w))) (ranks.ranks_of (x ∷ vs) w swap order words (middle head (words * w) d)) ts →
+    Packs (body left inner 2 (room - larger (long_of words (suc (length vs))) (length d - words * w))) (edge head (words * w) d) es →
+    Packs (body (suc left) inner depth room) d (ranked_of w swap order head words x vs ts es)
+unfolding ranked_of
+ranked-back left inner depth room w swap order head words x vs d ts es top wide few inside long up most bytes known has_ranks has_edge pt pe tail =
+    let n = length d in
+    let both = larger (long_of words (suc (length vs))) (n - words * w) in
+    let one = body left inner 2 (room - both) in
+    let c = gaps.coded x vs in
+    let vals = x ∷ vs in
+    let m = suc (length vs) in
+    let s = put (length c) ++ c in
+    let form = form_of w swap order in
+    let hs = [ form, head, words, m, x ] in
+    let l1 = s ++ (ts ++ (es ++ tail)) in
+    let f = form-back w swap order wide few in
+    let wordy : words ≤ words * w = omega (mul-le-mul_left words (wide-some w wide)) in
+    let short : length c < 18446744073709551616 = omega (gaps.coded-short x vs up, most) in
+    let mid = middle head (words * w) d in
+    let e = edge head (words * w) d in
+    let R = ranks.ranks_of vals w swap order words mid in
+    let front : length (take head d) ≡ head = omega (length-take head d, inside) in
+    let size : length mid ≡ words * w = omega (length-take (words * w) (drop head d), length-drop head d, inside) in
+    let after_mid = drop (words * w) (drop head d) in
+    let part : ranks.Bytes mid = (ranks.cut-bytes (words * w) (drop head d) (ranks.cut-bytes head d bytes).1).0 in
+    let back : amid form head words vals R e ≡ d =
+          ap (λ w. take head e ++ (ranks.words vals w (eqb (form % 2) 1) (form / 16) words R ++ drop head e)) f.0
+            ∙ ap (λ b. take head e ++ (ranks.words vals w b (form / 16) words R ++ drop head e)) f.1
+            ∙ ap (λ o. take head e ++ (ranks.words vals w swap o words R ++ drop head e)) f.2
+            ∙ ap (λ m. take head e ++ (m ++ drop head e)) (ranks.words-back vals w swap order words mid wide few (omega most) size part known)
+            ∙ ap (λ k. take k e ++ (mid ++ drop k e)) (sym front)
+            ∙ ap (λ a. a ++ (mid ++ drop (length (take head d)) e)) (take_left (take head d) after_mid)
+            ∙ ap (λ z. take head d ++ (mid ++ z)) (drop_left (take head d) after_mid)
+            ∙ ap (λ z. take head d ++ z) (take-append-drop (words * w) (drop head d))
+            ∙ take-append-drop head d in
+    let is : (puts hs ++ (s ++ (ts ++ es))) ++ tail ≡ puts hs ++ l1 =
+          append_assoc (puts hs) (s ++ (ts ++ es)) tail
+            ∙ ap (λ y. puts hs ++ y) (append_assoc s (ts ++ es) tail ∙ ap (λ y. s ++ y) (append_assoc ts es tail)) in
+    let heads : numbers 5 (puts hs ++ l1) ≡ record { bytes = hs; rest = l1 } =
+          numbers-back hs l1 (omega f.3, (omega (inside, long), (omega (wordy, inside, long), (omega most, (gaps.rising-first x vs up, tt))))) in
+    let last : List ℕ → List ℕ → Done → Option Done = λ v t x. Some (record { bytes = amid form head words v t x.bytes; rest = x.rest }) in
+    let next : List ℕ → Done → Option Done = λ v x. follow (one (n - words * width form) x.rest) (last v x.bytes) in
+    let then : Done → Option Done = λ v. follow (one (long_of words m) v.rest) (next v.bytes) in
+    let rest_of : ℕ → Option Done = λ w.
+          let one = body left inner 2 (room - larger (long_of words m) (n - words * w)) in
+          follow (values x m l1) (λ v. follow (one (long_of words m) v.rest) (λ t. follow (one (n - words * width form) t.rest) (last v.bytes t.bytes))) in
+    path-back left inner depth room n 18 (puts hs ++ (s ++ (ts ++ es))) tail long omega
+      ∙ ap (λ k. by (body left) k inner depth room n ((puts hs ++ (s ++ (ts ++ es))) ++ tail)) (kind-ranked 18 depth inner refl top)
+      ∙ ap (ranked (body left inner 2) room n) is
+      ∙ ap (λ (h : Done). ranked_by (body left inner 2) room n (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) (get_or h.bytes 4 0) h.rest) heads
+      ∙ when-true _ _ (fits-is form w head words m n f.0 f.4 (wide-some w wide) f.3 inside omega (omega most))
+      ∙ ap (λ w. when (leb (larger (long_of words m) (n - words * w)) room) (rest_of w)) f.0
+      ∙ when-true _ _ ((leb-eq-true_iff both room).1 (larger-least (long_of words m) (n - words * w) room has_ranks has_edge))
+      ∙ ap (λ y. follow (follow y (λ s. follow (gaps.decoded x (m - 1) s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))) then) (stream-back c (ts ++ (es ++ tail)) short)
+      ∙ ap (λ k. follow (follow (gaps.decoded x k c) (λ d. Some (record { bytes = d; rest = ts ++ (es ++ tail) }))) then) (let e : m - 1 ≡ length vs = omega in e)
+      ∙ ap (λ y. follow (follow y (λ d. Some (record { bytes = d; rest = ts ++ (es ++ tail) }))) then) (gaps.gaps-back x vs up)
+      ∙ ap (λ k. follow (one k (ts ++ (es ++ tail))) (next vals)) (times (leb m 256) ∙ sym (ranks.ranks-length vals w swap order words mid))
+      ∙ ap (λ y. follow y (next vals)) (pt (es ++ tail))
+      ∙ ap (λ k. follow (one k (es ++ tail)) (last vals R))
+          (ap (λ w. n - words * w) f.0
+            ∙ (let e : n - words * w ≡ length e = omega (length-append (take head d) (drop (words * w) (drop head d)), front, length-drop (words * w) (drop head d), length-drop head d, inside) in e))
+      ∙ ap (λ y. follow y (last vals R)) (pe tail)
+      ∙ ap (λ b. Some (record { bytes = b; rest = tail })) back
+  where
+    times : (b : Bool) → cond b words (words * 2) ≡ words * cond b 1 2
+    times true = omega
+    times false = refl
+
+-- ---- floats that are whole numbers of a hidden unit
+
+-- What the packer writes for records of `len` bytes from `head` on, whose columns are cs. Another path packed what is sent, m bytes,
+-- as `inside`.
+pub united_of : ℕ → List Col → ℕ → ℕ → List ℕ → List ℕ
+united_of len cs head m inside = put 15 ++ (puts [ len, head, length cs, m ] ++ (units.put_columns cs ++ inside))
+
+can-is : (len head count m n : ℕ) → 4 ≤ len → len ≤ 512 → head < len → head ≤ n → 1 ≤ count → count ≤ 32 → m ≤ 2 * n + 1024 → can len head count m n ≡ true
+can-is len head count m n a b c d e f g =
+    both-true _ _ ((leb-eq-true_iff 4 len).1 a)
+      (both-true _ _ ((leb-eq-true_iff len 512).1 b)
+        (both-true _ _ ((ltb-eq-true_iff head len).1 c)
+          (both-true _ _ ((leb-eq-true_iff head n).1 d)
+            (both-true _ _ ((leb-eq-true_iff 1 count).1 e) (both-true _ _ ((leb-eq-true_iff count 32).1 f) ((leb-eq-true_iff m (2 * n + 1024)).1 g))))))
+
+-- They come back if what holds the numbers does, whatever whole numbers the packer tries.
+pub united-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (guess : units.Guess) (len : ℕ) (cs : List Col) (head : ℕ) (d inside : List ℕ) → depth < 2 →
+    4 ≤ len → len ≤ 512 → head < len → head ≤ length d → length d ≤ 1073741824 → 1 ≤ length cs → length cs ≤ 32 →
+    Fits len 0 cs → units.Roomy cs → units.Words cs → units.Saves cs →
+    length (units.sends guess len cs head d) ≤ room → Packs (body left inner 2 (room - length (units.sends guess len cs head d))) (units.sends guess len cs head d) inside →
+    Packs (body (suc left) inner depth room) d (united_of len cs head (length (units.sends guess len cs head d)) inside)
+unfolding united_of
+united-back left inner depth room guess len cs head d inside top four wide before within long some few fits roomy small saves has p tail =
+    let n = length d in
+    let one = body left inner 2 (room - length (units.sends guess len cs head d)) in
+    let x = units.sends guess len cs head d in
+    let m = length x in
+    let count = length cs in
+    let hs = [ len, head, count, m ] in
+    let C = units.put_columns cs in
+    let l1 = C ++ (inside ++ tail) in
+    let short : m ≤ 2 * n = units.sends-short guess len cs head d fits saves within in
+    let is : (puts hs ++ (C ++ inside)) ++ tail ≡ puts hs ++ l1 = append_assoc (puts hs) (C ++ inside) tail ∙ ap (λ y. puts hs ++ y) (append_assoc C inside tail) in
+    let heads : numbers 4 (puts hs ++ l1) ≡ record { bytes = hs; rest = l1 } =
+          numbers-back hs l1 (omega wide, (omega (before, wide), (omega few, (omega (short, long), tt)))) in
+    let last : Done → Option Done = λ t. follow (given len cs head n t.bytes) (λ x. Some (record { bytes = x; rest = t.rest })) in
+    let then : Columns → Option Done =
+          λ c. follow (one m c.rest) (λ t. follow (given len c.cols head n t.bytes) (λ x. Some (record { bytes = x; rest = t.rest }))) in
+    path-back left inner depth room n 15 (puts hs ++ (C ++ inside)) tail long omega
+      ∙ ap (λ k. by (body left) k inner depth room n ((puts hs ++ (C ++ inside)) ++ tail)) (kind-united 15 depth inner refl top)
+      ∙ ap (united (body left inner 2) room n) is
+      ∙ ap (λ (h : Done). united_by (body left inner 2) room n (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) h.rest) heads
+      ∙ when-true _ _ (both-true _ (leb m room) (can-is len head count m n four wide before within some few (omega short)) ((leb-eq-true_iff m room).1 has))
+      ∙ ap (λ c. follow c then) (units.columns-back cs 0 len (inside ++ tail) fits wide small)
+      ∙ ap (λ t. follow t last) (p tail)
+      ∙ ap (λ x. follow x (λ x. Some (record { bytes = x; rest = tail }))) (units.given-back guess len cs head d fits roomy within)
+
+-- ---- tables of numbers
+
+-- What the packer writes for rows as s says, in d. Another path packed the bytes around the rows as `es`. The rest is its choice: lists of
+-- values, columns that others give, weights, and for floats also the numbers `rs` themselves.
+pub table_of : Shape → List (List ℕ) → List Derived → List (List Weights) → List (List ℤ) → List ℕ → List ℕ → List ℕ
+table_of s ls all wss rs d es =
+    put 2
+      ++ (puts [ s.w, s.count, s.order, s.parts, s.head, s.dec ]
+            ++ (tables.put_odd s (tables.odd_of s rs (middle s.head (s.rows * (s.w * s.count)) d)) ++ (es ++ tables.put_table ls all s wss rs)))
+
+-- That n bytes can hold such a table.
+pub record Shaped (s : Shape) (n : ℕ) : Type 0 where
+  pub wide : ((s.dec ≡ 0) × tables.Plain s.w) ⊎ ((1 ≤ s.dec) × ((s.w ≡ 4) ⊎ (s.w ≡ 8)))
+  pub some : 1 ≤ s.count
+  pub most : s.count ≤ 64
+  pub order : s.order ≤ 48
+  pub part : 1 ≤ s.parts
+  pub parts : s.parts ≤ 64
+  pub dec : s.dec ≤ 7
+  pub head : s.head ≤ n
+  pub rows : s.rows ≡ (n - s.head) / (s.w * s.count)
+  pub enough : numbered.fewest (s.rows * s.count) ≤ s.parts
+
+shaped-wide : (s : Shape) (n : ℕ) → Shaped s n → (numbered.wide s.w s.dec ≡ true) × (1 ≤ s.w) × (s.w ≤ 8)
+shaped-wide s n h = go s.w s.dec h.wide
+  where
+    whole_ones : (w : ℕ) → tables.Plain w → (cond (eqb 0 0) (eqb w 1 || (eqb w 2 || eqb w 4)) (eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)
+    whole_ones w (inl e) = subst (λ w. ((eqb w 1 || (eqb w 2 || eqb w 4)) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym e) (refl, omega, omega)
+    whole_ones w (inr (inl e)) = subst (λ w. ((eqb w 1 || (eqb w 2 || eqb w 4)) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym e) (refl, omega, omega)
+    whole_ones w (inr (inr e)) = subst (λ w. ((eqb w 1 || (eqb w 2 || eqb w 4)) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym e) (refl, omega, omega)
+    floats : (w : ℕ) → (w ≡ 4) ⊎ (w ≡ 8) → ((eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)
+    floats w (inl e) = subst (λ w. ((eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym e) (refl, omega, omega)
+    floats w (inr e) = subst (λ w. ((eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym e) (refl, omega, omega)
+    go : (w d : ℕ) → ((d ≡ 0) × tables.Plain w) ⊎ ((1 ≤ d) × ((w ≡ 4) ⊎ (w ≡ 8))) →
+        (cond (eqb d 0) (eqb w 1 || (eqb w 2 || eqb w 4)) (eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)
+    go w d (inl h) = subst (λ d. (cond (eqb d 0) (eqb w 1 || (eqb w 2 || eqb w 4)) (eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym h.0) (whole_ones w h.1)
+    go w d (inr h) =
+        subst (λ b. (cond b (eqb w 1 || (eqb w 2 || eqb w 4)) (eqb w 4 || eqb w 8) ≡ true) × (1 ≤ w) × (w ≤ 8)) (sym ((eqb-eq-false_iff d 0).1 (λ e. omega (e, h.0)))) (floats w h.1)
+
+shape-back : (s : Shape) (n : ℕ) → Shaped s n → numbered.shape [ s.w, s.count, s.order, s.parts, s.head, s.dec ] n ≡ Some s
+unfolding numbered.shape
+shape-back s n h =
+    let S : ℕ → Shape = λ rows. record { w = s.w; count = s.count; order = s.order; parts = s.parts; head = s.head; dec = s.dec; rows = rows } in
+    let all =
+          both-true _ _ (shaped-wide s n h).0
+            (both-true _ _ ((leb-eq-true_iff 1 s.count).1 h.some)
+              (both-true _ _ ((leb-eq-true_iff s.count 64).1 h.most)
+                (both-true _ _ ((leb-eq-true_iff s.order 48).1 h.order)
+                  (both-true _ _ ((leb-eq-true_iff 1 s.parts).1 h.part)
+                    (both-true _ _ ((leb-eq-true_iff s.parts 64).1 h.parts)
+                      (both-true _ _ ((leb-eq-true_iff s.head n).1 h.head) ((leb-eq-true_iff s.dec 7).1 h.dec))))))) in
+    let enough = (leb-eq-true_iff (numbered.fewest ((n - s.head) / (s.w * s.count) * s.count)) s.parts).1 (subst (λ r. numbered.fewest (r * s.count) ≤ s.parts) h.rows h.enough) in
+    when-true _ _ (ap (λ b. cond b (leb (numbered.fewest ((n - s.head) / (s.w * s.count) * s.count)) s.parts) false) all ∙ enough) ∙ ap (λ r. Some (S r)) (sym h.rows)
+
+-- The table comes back if the bytes around it do. Where it holds floats, whatever numbers the packer has tried for them.
+pub tabled-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (s : Shape) (ls : List (List ℕ)) (all : List Derived) (wss : List (List Weights)) (rs : List (List ℤ)) (d es : List ℕ) →
+    length d ≤ 1073741824 → Shaped s (length d) → length rs ≡ s.rows → (s.dec ≡ 0 → tables.words_all s rs ≡ middle s.head (s.rows * (s.w * s.count)) d) →
+    tables.Choice s room ls all wss rs → Packs (body left inner 4 room) (edge s.head (s.rows * (s.w * s.count)) d) es →
+    Packs (body (suc left) inner depth room) d (table_of s ls all wss rs d es)
+unfolding kind table_of
+tabled-back left inner depth room s ls all wss rs d es long h many whole_is c pe tail =
+    let n = length d in
+    let size = s.rows * (s.w * s.count) in
+    let one = body left inner 4 room in
+    let mid = middle s.head size d in
+    let e = edge s.head size d in
+    let o = tables.odd_of s rs mid in
+    let O = tables.put_odd s o in
+    let T = tables.put_table ls all s wss rs in
+    let hs = [ s.w, s.count, s.order, s.parts, s.head, s.dec ] in
+    let l1 = O ++ (es ++ (T ++ tail)) in
+    let w = shaped-wide s n h in
+    let within : size ≤ n - s.head = subst (λ r. r * (s.w * s.count) ≤ n - s.head) (sym h.rows) (div-mul-le_self (n - s.head) (s.w * s.count)) in
+    let part : size ≡ s.rows * s.count * s.w = omega in
+    let few : s.rows * s.count ≤ 1073741824 = omega (mul-le-mul_left (s.rows * s.count) w.1, part, within, long) in
+    let front : length (take s.head d) ≡ s.head = omega (length-take s.head d, h.head) in
+    let mid_long : length mid ≡ s.rows * s.count * s.w = omega (length-take size (drop s.head d), length-drop s.head d, within, part) in
+    let after_mid = drop size (drop s.head d) in
+    let is : (puts hs ++ (O ++ (es ++ T))) ++ tail ≡ puts hs ++ l1 =
+          append_assoc (puts hs) (O ++ (es ++ T)) tail
+            ∙ ap (λ y. puts hs ++ y) (append_assoc O (es ++ T) tail ∙ ap (λ y. O ++ y) (append_assoc es T tail)) in
+    let heads : numbers 6 (puts hs ++ l1) ≡ record { bytes = hs; rest = l1 } =
+          numbers-back hs l1 (omega w, (omega h.most, (omega h.order, (omega h.parts, (omega (h.head, long), (omega h.dec, tt)))))) in
+    let ended : List ℕ → (List ℕ × List ℕ) → Option Done = λ e x. Some (record { bytes = around s.head x.0 e; rest = x.1 }) in
+    let last : Odd → Done → Option Done = λ o d. follow (numbered.table s o room d.rest) (ended d.bytes) in
+    let then : (Odd × List ℕ) → Option Done = λ o. follow (one (n - size) o.1) (last o.0) in
+    path-back left inner depth room n 2 (puts hs ++ (O ++ (es ++ T))) tail long omega
+      ∙ ap (tabled one room n) is
+      ∙ ap (λ (h : Done). follow (numbered.shape h.bytes n) (λ s. tabled_by one room n s h.rest)) heads
+      ∙ ap (λ x. follow x (λ s. tabled_by one room n s l1)) (shape-back s n h)
+      ∙ ap (λ x. follow x then) (tables.odd-back s o (es ++ (T ++ tail)) few (tables.odd-apt s rs mid mid_long))
+      ∙ ap (λ k. follow (one k (es ++ (T ++ tail))) (last o))
+          (let q : n - size ≡ length e = omega (length-append (take s.head d) after_mid, front, length-drop size (drop s.head d), length-drop s.head d, within, h.head) in q)
+      ∙ ap (λ x. follow x (last o)) (pe (T ++ tail))
+      ∙ ap (λ x. follow x (ended e)) (tables.data-back s room ls all wss rs mid tail h.some h.most h.order h.part few many mid_long whole_is c)
+      ∙ ap (λ b. Some (record { bytes = b; rest = tail }))
+          (ap (λ k. take k e ++ (mid ++ drop k e)) (sym front) ∙ ap (λ a. a ++ (mid ++ drop (length (take s.head d)) e)) (take_left (take s.head d) after_mid)
+             ∙ ap (λ z. take s.head d ++ (mid ++ z)) (drop_left (take s.head d) after_mid) ∙ ap (λ z. take s.head d ++ z) (take-append-drop size (drop s.head d))
+             ∙ take-append-drop s.head d)
+
+-- The simplest such writer: a column of numbers of two bytes, foretold without weights, and the last byte of an odd length as it is.
+abbrev pub pairs : ℕ → Shape
+pairs n = record { w = 2; count = 1; order = 0; parts = 64; head = 0; dec = 0; rows = n / 2 }
+
+pub numbered_of : List ℕ → List ℕ
+numbered_of d =
+    let s = pairs (length d) in
+    let rs = tables.rows_of 2 1 s.rows (middle 0 (s.rows * (s.w * s.count)) d) in
+    table_of s (tables.no_lists 1) [] (tables.lights_for 1 (numbered.per s) (length rs) 64) rs d (whole (edge 0 (s.rows * (s.w * s.count)) d))
+
+pub numbered-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (d : List ℕ) → length d ≤ 1073741824 → ranks.Bytes d → Packs (body (suc (suc left)) inner depth room) d (numbered_of d)
+unfolding numbered_of
+numbered-back left inner depth room d long bytes =
+    let n = length d in
+    let s = pairs n in
+    let size = s.rows * (s.w * s.count) in
+    let mid = middle 0 size d in
+    let e = edge 0 size d in
+    let rs = tables.rows_of 2 1 s.rows mid in
+    let part : ranks.Bytes mid = (ranks.cut-bytes size d bytes).0 in
+    let half : length mid ≡ s.rows * (s.w * s.count) = omega (length-take size d) in
+    let plain : tables.Plain 2 = inr (inl refl) in
+    let back = tables.rows-back s s.rows mid refl plain part half in
+    let h : Shaped s n =
+          record {
+            wide = inl (refl, plain); some = omega; most = omega; order = omega; part = omega; parts = omega; dec = omega; head = omega;
+            rows = omega; enough = least-of (s.rows * s.count / 4194304);
+          } in
+    tabled-back (suc left) inner depth room s (tables.no_lists 1) [] (tables.lights_for 1 (numbered.per s) (length rs) 64) rs d (whole e) long h back.1 (λ z. back.0)
+      (tables.simple s room rs refl (tables.rows-fit s s.rows mid refl plain part half)) (whole-back left inner 4 room e (omega (length-drop size d, long)))
+  where
+    least-of : (k : ℕ) → cond (ltb k 64) k 64 ≤ 64
+    least-of k = go (ltb k 64) refl
+      where
+        go : (b : Bool) → ltb k 64 ≡ b → cond b k 64 ≤ 64
+        go true e = omega ((ltb-eq-true_iff k 64).0 e)
+        go false e = omega
+
+-- ---- pictures
+
+-- `xs` is what the packer writes for the rows x, if they come of it whatever follows.
+abbrev pub Shows : grid_types.Shape → List ℕ → List ℕ → Type 0
+Shows s x xs = (tail : List ℕ) → grid.pixels s (xs ++ tail) ≡ Some (x, tail)
+
+pub picture_of : grid_types.Shape → (es xs : List ℕ) → List ℕ
+picture_of s es xs = put 3 ++ (puts [ s.w, s.count, s.wide, s.parts, s.head ] ++ (es ++ xs))
+
+-- That n bytes can hold such a picture.
+pub record Pictures (s : grid_types.Shape) (n : ℕ) : Type 0 where
+  pub wide_some : 1 ≤ s.w
+  pub wide_most : s.w ≤ 32768
+  pub some : 1 ≤ s.count
+  pub most : s.count ≤ 4
+  pub byte : 1 ≤ s.wide
+  pub bytes : s.wide ≤ 2
+  pub part : 1 ≤ s.parts
+  pub parts : s.parts ≤ 64
+  pub head : s.head ≤ n
+  pub rows : s.rows ≡ (n - s.head) / (s.w * (s.count * s.wide))
+
+picture-shape : (s : grid_types.Shape) (n : ℕ) → Pictures s n → grid.shape [ s.w, s.count, s.wide, s.parts, s.head ] n ≡ Some s
+unfolding grid.shape
+picture-shape s n h =
+    let S : ℕ → grid_types.Shape = λ rows. record { w = s.w; count = s.count; wide = s.wide; parts = s.parts; head = s.head; rows = rows } in
+    when-true _ _
+        (both-true _ _ ((leb-eq-true_iff 1 s.w).1 h.wide_some)
+          (both-true _ _ ((leb-eq-true_iff s.w 32768).1 h.wide_most)
+            (both-true _ _ ((leb-eq-true_iff 1 s.count).1 h.some)
+              (both-true _ _ ((leb-eq-true_iff s.count 4).1 h.most)
+                (both-true _ _ ((leb-eq-true_iff 1 s.wide).1 h.byte)
+                  (both-true _ _ ((leb-eq-true_iff s.wide 2).1 h.bytes)
+                    (both-true _ _ ((leb-eq-true_iff 1 s.parts).1 h.part) (both-true _ _ ((leb-eq-true_iff s.parts 64).1 h.parts) ((leb-eq-true_iff s.head n).1 h.head)))))))))
+      ∙ ap (λ r. Some (S r)) (sym h.rows)
+
+-- The data comes back if its rows do, and the bytes around them.
+pub pictured-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (s : grid_types.Shape) (d es xs : List ℕ) → length d ≤ 1073741824 → Pictures s (length d) →
+    Packs (body left inner 4 room) (edge s.head (s.rows * (s.w * (s.count * s.wide))) d) es → Shows s (middle s.head (s.rows * (s.w * (s.count * s.wide))) d) xs →
+    Packs (body (suc left) inner depth room) d (picture_of s es xs)
+unfolding kind picture_of
+pictured-back left inner depth room s d es xs long h pe shows tail =
+    let n = length d in
+    let size = s.rows * (s.w * (s.count * s.wide)) in
+    let one = body left inner 4 room in
+    let mid = middle s.head size d in
+    let e = edge s.head size d in
+    let hs = [ s.w, s.count, s.wide, s.parts, s.head ] in
+    let l1 = es ++ (xs ++ tail) in
+    let within : size ≤ n - s.head = subst (λ r. r * (s.w * (s.count * s.wide)) ≤ n - s.head) (sym h.rows) (div-mul-le_self (n - s.head) (s.w * (s.count * s.wide))) in
+    let front : length (take s.head d) ≡ s.head = omega (length-take s.head d, h.head) in
+    let after_mid = drop size (drop s.head d) in
+    let is : (puts hs ++ (es ++ xs)) ++ tail ≡ puts hs ++ l1 = append_assoc (puts hs) (es ++ xs) tail ∙ ap (λ y. puts hs ++ y) (append_assoc es xs tail) in
+    let heads : numbers 5 (puts hs ++ l1) ≡ record { bytes = hs; rest = l1 } =
+          numbers-back hs l1 (omega h.wide_most, (omega h.most, (omega h.bytes, (omega h.parts, (omega (h.head, long), tt))))) in
+    let ended : List ℕ → (List ℕ × List ℕ) → Option Done = λ e x. Some (record { bytes = around s.head x.0 e; rest = x.1 }) in
+    let last : Done → Option Done = λ d. follow (grid.pixels s d.rest) (ended d.bytes) in
+    path-back left inner depth room n 3 (puts hs ++ (es ++ xs)) tail long omega
+      ∙ ap (pictured one n) is
+      ∙ ap (λ (h : Done). follow (grid.shape h.bytes n) (λ s. pictured_by one n s h.rest)) heads
+      ∙ ap (λ x. follow x (λ s. pictured_by one n s l1)) (picture-shape s n h)
+      ∙ ap (λ k. follow (one k l1) last)
+          (let q : n - size ≡ length e = omega (length-append (take s.head d) after_mid, front, length-drop size (drop s.head d), length-drop s.head d, within, h.head) in q)
+      ∙ ap (λ x. follow x last) (pe (xs ++ tail))
+      ∙ ap (λ x. follow x (ended e)) (shows tail)
+      ∙ ap (λ b. Some (record { bytes = b; rest = tail }))
+          (ap (λ k. take k e ++ (mid ++ drop k e)) (sym front) ∙ ap (λ a. a ++ (mid ++ drop (length (take s.head d)) e)) (take_left (take s.head d) after_mid)
+             ∙ ap (λ z. take s.head d ++ (mid ++ z)) (drop_left (take s.head d) after_mid) ∙ ap (λ z. take s.head d ++ z) (take-append-drop size (drop s.head d))
+             ∙ take-append-drop s.head d)
+
+-- That the rows of a picture are there, and are pictures' rows.
+picture-rows : (s : grid_types.Shape) (d : List ℕ) → length d ≤ 1073741824 → Pictures s (length d) → ranks.Bytes d →
+    let xs = middle s.head (s.rows * (s.w * (s.count * s.wide))) d in grid.Good s × gridded.Picture s.count s.wide (s.rows * s.w) xs
+picture-rows s d long h bytes =
+    let n = length d in
+    let row = s.w * (s.count * s.wide) in
+    let size = s.rows * row in
+    let within : size ≤ n - s.head = subst (λ r. r * row ≤ n - s.head) (sym h.rows) (div-mul-le_self (n - s.head) row) in
+    let few : s.rows ≤ n = subst (λ r. r ≤ n) (sym h.rows) (omega (div-le_self (n - s.head) row)) in
+    ( record {
+        wide_some = h.wide_some;
+        wide_most = h.wide_most;
+        some = h.some;
+        most = h.most;
+        byte = h.byte;
+        bytes = h.bytes;
+        part = h.part;
+        parts = h.parts;
+        few = omega (few, long);
+      }
+    , record {
+        some = h.byte;
+        few = h.bytes;
+        bytes = (ranks.cut-bytes size (drop s.head d) (ranks.cut-bytes s.head d bytes).1).0;
+        long = omega (length-take size (drop s.head d), length-drop s.head d, within);
+      } )
+
+-- Every picture comes back, if the bytes around its rows do: whatever ranges the packer names that have room for the samples, and whatever changes of the
+-- weights it chooses, there are bytes xs that tell the rows.
+pub picture-comes-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (s : grid_types.Shape) (d es : List ℕ) → length d ≤ 1073741824 → Pictures s (length d) → ranks.Bytes d →
+    Packs (body left inner 4 room) (edge s.head (s.rows * (s.w * (s.count * s.wide))) d) es →
+    (c : gridded.Spans) → gridded.Sound c → gridded.Suits c s.count s.wide (s.rows * s.w) (middle s.head (s.rows * (s.w * (s.count * s.wide))) d) →
+    (cs : ℕ → drawn.Changes) → ((k : ℕ) → drawn.Short (cs k)) → (xs : List ℕ) × Packs (body (suc left) inner depth room) d (picture_of s es xs)
+picture-comes-back left inner depth room s d es long h bytes pe c sound suits cs few =
+    let r = picture-rows s d long h bytes in
+    let x = gridded.rows-back s r.0 (middle s.head (s.rows * (s.w * (s.count * s.wide))) d) r.1 c sound suits cs few in
+    (x.0, pictured-back left inner depth room s d es x.0 long h pe x.1)
+
+-- For every picture there are such ranges and changes.
+pub picture-can : (left : ℕ) (inner : Bool) (depth room : ℕ) (s : grid_types.Shape) (d es : List ℕ) → length d ≤ 1073741824 → Pictures s (length d) → ranks.Bytes d →
+    Packs (body left inner 4 room) (edge s.head (s.rows * (s.w * (s.count * s.wide))) d) es →
+    (xs : List ℕ) × Packs (body (suc left) inner depth room) d (picture_of s es xs)
+picture-can left inner depth room s d es long h bytes pe =
+    let r = picture-rows s d long h bytes in
+    let x = gridded.picture-back s r.0 (middle s.head (s.rows * (s.w * (s.count * s.wide))) d) r.1 in
+    (x.0, pictured-back left inner depth room s d es x.0 long h pe x.1)
+
+-- A picture of three channels also comes back from hidden planes, whatever the packer says of them that the decoder accepts: the map and how many values each
+-- plane has (h), the planes (t), what stands in the tables, and where pixels that were filled in are off.
+pub hidden-comes-back : (left : ℕ) (inner : Bool) (depth room : ℕ) (s : grid_types.Shape) (d es : List ℕ) → length d ≤ 1073741824 → Pictures s (length d) → ranks.Bytes d →
+    Packs (body left inner 4 room) (edge s.head (s.rows * (s.w * (s.count * s.wide))) d) es → s.count ≡ 3 → s.wide ≡ 1 →
+    (h : List ℕ) → length h ≡ 19 → reading.Numbers h → (m : lattice_types.Map) → grid.map h ≡ Some m → grid.at h 18 ≤ 1 →
+    hidden.Told (eqb (grid.at h 18) 1) m s.w s.rows s.parts → (tables_way fill_way : ℕ → Bool) → (xs : List ℕ) × Packs (body (suc left) inner depth room) d (picture_of s es xs)
+hidden-comes-back left inner depth room s d es long p bytes pe three byte h all small m good kind t tables_way fill_way =
+    let r = picture-rows s d long p bytes in
+    let x = hidden.hidden-rows-back s r.0 three byte (middle s.head (s.rows * (s.w * (s.count * s.wide))) d) r.1 h all small m good kind t tables_way fill_way in
+    (x.0, pictured-back left inner depth room s d es x.0 long p pe x.1)
+
+-- ---- a block, and a file of many
+
+pub block-back : (most : ℕ) (d inside : List ℕ) → Packs (body 64 false 0 (room_of most (length d))) d inside → length d ≤ 67108864 →
+    unpack most (put (length d) ++ (bytes4 (check_sum d) ++ inside)) ≡ Ok d
+block-back most d inside p le =
+    let s = check_sum d in
+    let r = bytes4 s ++ inside in
+    let l = put (length d) ++ r in
+    let v : value l ≡ length d = value-put (length d) r (omega le) in
+    let a : after l ≡ r = after-put (length d) r (omega le) in
+    let small : s < 4294967296 = sum-small (length d) (length d) 1 2 3 d in
+    let four_is : four (after l) 0 ≡ s = ap (λ x. four x 0) a ∙ four-bytes s inside small in
+    let size : length l ≡ length (put (length d)) + (4 + length inside) = omega (length-append (put (length d)) r) in
+    let read : ℕ → List ℕ → Result (List ℕ) Bad = λ v r. judged (four r 0) (body 64 false 0 (room_of most v) v (drop 4 r)) in
+    ap (λ b. cond b (read (value l) (after l)) (Err NotOurs))
+        (both-true (leb 5 (length l)) _ ((leb-eq-true_iff 5 (length l)).1 (omega (size, put-some (length d))))
+          (both-true (leb 4 (length (after l))) _ ((leb-eq-true_iff 4 (length (after l))).1 (omega (ap length a)))
+            ((leb-eq-true_iff (value l) 67108864).1 (omega (v, le)))))
+      ∙ ap (λ v. read v (after l)) v
+      ∙ ap (λ x. judged x (body 64 false 0 (room_of most (length d)) (length d) (drop 4 (after l)))) four_is
+      ∙ ap (λ x. judged s (body 64 false 0 (room_of most (length d)) (length d) (drop 4 x))) a
+      ∙ ap (λ x. judged s (body 64 false 0 (room_of most (length d)) (length d) x)) (sym (append-nil inside))
+      ∙ ap (judged s) (p [])
+      ∙ ap (λ b. cond b (Ok d) (Err Sum)) ((eqb-eq-true_iff s s).1 refl)
+
+-- A packer whose data comes back, block for block, and that doesn't make it longer than numbers can say.
+pub record Packer (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) : Type 0 where
+  pub back : (d : List ℕ) → length d ≤ 67108864 → Packs (body 64 false 0 (room_of (memory d * 1048576) (length d))) d (pack d)
+  pub least : (d : List ℕ) → length d ≤ 67108864 → memory d ≤ 1048576
+  pub claim : (d : List ℕ) → length d ≤ 67108864 → 33554432 + 8 * length d < memory d * 1048576
+  pub short : (d : List ℕ) → length d ≤ 67108864 → length (pack d) < 4611686018427387904
+
+pub undoes : (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) → Packer pack memory → Undoes gives pack memory
+undoes pack memory p =
+    record {
+      back = λ d le. ap fine (block-back (memory d * 1048576) d (pack d) (p.back d le) (omega le));
+      least = p.least;
+      claim = p.claim;
+      short = λ d le.
+        omega
+          (length-append (put (length d)) (bytes4 (check_sum d) ++ pack d), put-size 10 (length d) (omega le) omega, p.short d le);
+    }
+
+-- So a file comes back from its blocks, whatever such a packer writes into them.
+pub file-back : (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (count : ℕ) (file : List ℕ) → Packer pack memory → 2 ≤ count → count ≤ length file →
+    length file < 9223372036854775808 → (length file - 1) / count < 67108864 → restored gives (packed pack memory count file) ≡ Some file
+file-back pack memory count file p two le long small = blocks.round_trip gives pack memory count file (undoes pack memory p) two le long small
+
+-- Two such packers: one that stores the data, and one that stores it in two pieces.
+pub stores : Packer whole claimed
+unfolding whole
+stores =
+    record {
+      back = λ d le. whole-back 63 false 0 _ d (omega le);
+      least = λ d le. omega le;
+      claim = λ d le. omega;
+      short = λ d le. omega (length-append (put 0) d, put-size 1 0 omega omega, le);
+    }
+
+pub halves : List ℕ → List Part
+halves d =
+    let h = length d / 2 in
+    [ record { data' = take h d; inside = whole (take h d) }, record { data' = drop h d; inside = whole (drop h d) } ]
+
+pub in_two : List ℕ → List ℕ
+in_two d = cond (leb 2 (length d)) (cut_of (halves d)) (whole d)
+
+halves-two : (d : List ℕ) → 2 ≤ length (halves d)
+unfolding halves
+halves-two d = omega
+
+halves-few : (d : List ℕ) → length (halves d) ≤ 1024
+unfolding halves
+halves-few d = omega
+
+halves-fine : (room : ℕ) (d : List ℕ) → 2 ≤ length d → length d ≤ 1073741824 → Fine (body 63 true 0 room) (halves d)
+unfolding halves whole
+halves-fine room d two le =
+    let h = length d / 2 in
+    let a : length (take h d) ≡ h = omega (length-take h d) in
+    let b : length (drop h d) ≡ length d - h = length-drop h d in
+    let zero_long : length (put 0) ≤ 1 = put-size 1 0 omega omega in
+    ((omega (a, two), omega (a, le), omega (length-append (put 0) (take h d), zero_long, a, le), whole-back 62 true 0 room (take h d) (omega (a, le))),
+     ((omega (b, two), omega (b, le), omega (length-append (put 0) (drop h d), zero_long, b, le), whole-back 62 true 0 room (drop h d) (omega (b, le))), tt))
+
+halves-data : (d : List ℕ) → all_data (halves d) ≡ d
+unfolding halves all_data
+halves-data d = let h = length d / 2 in ap (λ x. take h d ++ x) (append-nil (drop h d)) ∙ take-append-drop h d
+
+halves-long : (d : List ℕ) → length d ≤ 1073741824 → length (cut_of (halves d)) < 4611686018427387904
+unfolding cut_of parts halves whole
+halves-long d le =
+    let h = length d / 2 in
+    let a = take h d in
+    let b = drop h d in
+    let wa = put 0 ++ a in
+    let wb = put 0 ++ b in
+    let la : length a ≤ length d = omega (length-take h d) in
+    let lb : length b ≤ length d = omega (length-drop h d) in
+    let one = put (length a) ++ (put (length wa) ++ wa) in
+    let two = put (length b) ++ (put (length wb) ++ wb) in
+    let zero_long : length (put 0) ≤ 1 = put-size 1 0 omega omega in
+    let long_a : length wa ≤ 1 + length d = omega (length-append (put 0) a, zero_long, la) in
+    let long_b : length wb ≤ 1 + length d = omega (length-append (put 0) b, zero_long, lb) in
+    omega
+      (length-append (put 26) (put 2 ++ (one ++ (two ++ []))), length-append (put 2) (one ++ (two ++ [])), length-append one (two ++ []), length-append two [],
+       length-append (put (length a)) (put (length wa) ++ wa), length-append (put (length wa)) wa, length-append (put (length b)) (put (length wb) ++ wb),
+       length-append (put (length wb)) wb, put-size 1 26 omega omega, put-size 1 2 omega omega, put-size 10 (length a) (omega (la, le)) omega,
+       put-size 10 (length b) (omega (lb, le)) omega, put-size 10 (length wa) (omega (long_a, le)) omega, put-size 10 (length wb) (omega (long_b, le)) omega,
+       long_a, long_b, le)
+
+pub cuts : Packer in_two claimed
+unfolding in_two
+cuts =
+    record {
+      back = λ d le. back d le (leb 2 (length d)) refl;
+      least = λ d le. omega le;
+      claim = λ d le. omega;
+      short = λ d le. short d le (leb 2 (length d));
+    }
+  where
+    back : (d : List ℕ) → length d ≤ 67108864 → (b : Bool) → leb 2 (length d) ≡ b → Packs (body 64 false 0 (room_of (claimed d * 1048576) (length d))) d (cond b (cut_of (halves d)) (whole d))
+    back d le true is =
+        let room = room_of (claimed d * 1048576) (length d) in
+        subst (λ x. Packs (body 64 false 0 room) x (cut_of (halves d))) (halves-data d)
+          (cut-back 63 room (halves d) (halves-two d) (halves-few d) (halves-fine room d ((leb-eq-true_iff 2 (length d)).0 is) (omega le))
+            (omega (ap length (halves-data d), le)))
+    back d le false is = whole-back 63 false 0 _ d (omega le)
+    short : (d : List ℕ) → length d ≤ 67108864 → (b : Bool) → length (cond b (cut_of (halves d)) (whole d)) < 4611686018427387904
+    short d le true = halves-long d (omega le)
+    short d le false = stores.short d le

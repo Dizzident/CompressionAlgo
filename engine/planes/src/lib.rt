@@ -1,0 +1,508 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Bands of rows of a picture's planes, as `grid_run` of `prototype/fast/fast.c` restores them. In each row one plane comes after the other, so the
+//! later ones know the whole row of those before. Two predictors give a sample's center: one adds up pixels nearby with weights that the
+//! stream brings, and a second one learns from pixel to pixel what the first one leaves. How the sample is coded around that is the
+//! crate `pixels`. Samples are kept as numbers from 0, less the plane's least value.
+
+use choices::{number, Source};
+use numbers::Numbers;
+use pixels::{at, at32, bits_of, float, sample, shift, whole, Four, Pixels};
+use std::mem;
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.choices.specs use Reads };
+
+/// Of the pixels that the first predictor adds up, how many rows up they are, and how many to the right, plus 8. The first four are in this row.
+const UP: [u8; 39] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5,
+];
+const RIGHT: [u8; 39] = [
+    6, 5, 4, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9, 10, 11, 12, 5, 6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 7, 8, 9,
+];
+
+/// What is known of a plane.
+#[derive(Drop, Clone)]
+pub struct Plane {
+    pub lo: i64,                  // the least value
+    pub px: Pixels,
+    pub res: Numbers,             // codes the changes of the first predictor's weights
+    pub ow: Vec<u32>,             // these, with 12 fractional bits, plus 32768
+    pub nw: Vec<MaybeNan<f32>>,   // the second predictor's
+    ghost sized: { (length ow ≡ 45) × (length nw ≡ 48) },
+    ghost near: { (pos 0 -ℤ pos 262144 ≤ℤ lo) × (lo ≤ℤ pos 262144) },
+}
+
+/// A band of a plane: its samples so far, and what the predictors missed in this row and in the one above.
+#[derive(Drop)]
+pub struct Part {
+    pub plane: Plane,
+    pub vals: Vec<u32>,
+    pub left: Vec<MaybeNan<f32>>,  // what the first predictor left
+    pub above: Vec<MaybeNan<f32>>,
+    pub miss: Vec<Four>,           // how far off each expert was
+    pub missed: Vec<Four>,
+}
+
+#[inline(always)]
+fn at8(l: &[u8], i: usize) -> usize
+    requires { i < length l.now }
+    ensures value { result ≡ specs.count l.now i }
+    ensures small { result < 256 }
+{
+    l[i] as usize
+}
+
+// ---- the pixels nearby
+
+/// The pixel `dy` rows up and `right - 8` to the right. What is outside of the band is as at its edge.
+#[inline(always)]
+fn up(vals: &[u32], w: usize, y: usize, x: usize, dy: usize, right: usize) -> u32
+    requires { (0 < y) × (0 < dy) × (x < w) × (y * w ≤ length vals.now) × (right < 32) }
+    ensures { result ≡ specs.up vals.now w y x dy right }
+{
+    let row = if dy < y { y - dy } else { 0 };
+    let col = if x + right < 8 { 0 } else { x + right - 8 };
+    let col = if col < w { col } else { w - 1 };
+    at32(vals, row * w + col)
+}
+
+/// The pixel i to the left. Before the first one the one above it counts.
+#[inline(always)]
+fn west(vals: &[u32], w: usize, y: usize, x: usize, i: usize) -> u32
+    requires { (0 < i) × (x < w) × (length vals.now ≡ y * w + x) }
+    ensures { result ≡ specs.west vals.now w y x i }
+{
+    if i <= x {
+        at32(vals, y * w + x - i)
+    } else if y > 0 {
+        at32(vals, (y - 1) * w)
+    } else {
+        0
+    }
+}
+
+// ---- the first predictor
+
+/// Of a plane before: how this pixel differs from the one to the left (j = 0) and from the one above (1), and the next one from it (2).
+#[inline(always)]
+fn other(vals: &[u32], w: usize, y: usize, x: usize, j: usize) -> u32
+    requires { (0 < y) × (x < w) × (length vals.now ≡ suc y * w) }
+    ensures { result ≡ specs.other vals.now w y x j }
+{
+    let i = y * w + x;
+    let v = at32(vals, i);
+    if j == 0 {
+        v.wrapping_sub(at32(vals, if x > 0 { i - 1 } else { i - w }))
+    } else if j == 1 {
+        v.wrapping_sub(at32(vals, i - w))
+    } else {
+        (if x + 1 < w { at32(vals, i + 1) } else { v }).wrapping_sub(v)
+    }
+}
+
+/// Input k of the first predictor, less the pixel to the left, which is a.
+fn input(p: &Part, before: &[Part], w: usize, y: usize, x: usize, a: u32, k: usize) -> u32
+    requires place { (0 < y) × (x < w) × specs.Fits w y x p.now × specs.All (specs.Fits w y w) before.now }
+    requires k { (k < 45) × (39 ≤ k → (k - 39) / 3 < length before.now) }
+    ensures { result ≡ specs.input p.now before.now w y x a k }
+{
+    if k < 4 {
+        west(&p.vals, w, y, x, k + 2).wrapping_sub(a)
+    } else if k < 39 {
+        up(&p.vals, w, y, x, at8(&UP, k), at8(&RIGHT, k)).wrapping_sub(a)
+    } else {
+        other(&before[(k - 39) / 3].vals, w, y, x, (k - 39) % 3)
+    }
+}
+
+/// The sum of the first n inputs, each times its weight.
+fn fitted(p: &Part, before: &[Part], w: usize, y: usize, x: usize, a: u32, n: usize) -> u32
+    requires place { (0 < y) × (x < w) × specs.Fits w y x p.now × specs.All (specs.Fits w y w) before.now }
+    requires n { (n ≤ 45) × (39 < n → (n - 40) / 3 < length before.now) }
+    ensures { result ≡ specs.fitted p.now before.now w y x a n }
+{
+    let mut sum: u32 = 0;
+    for k in 0..n {
+        let weight = at32(&p.plane.ow, k).wrapping_sub(32768);
+        sum = sum.wrapping_add(weight.wrapping_mul(input(p, before, w, y, x, a, k)));
+    }
+    sum
+}
+
+/// How many weights the first predictor has if so many planes were before.
+#[inline(always)]
+fn weights(before: usize) -> usize
+    ensures { result ≡ specs.weights before }
+{
+    39 + 3 * if before < 2 { before } else { 2 }
+}
+
+// ---- the second predictor
+
+/// What was left of the pixel i to the left.
+#[inline(always)]
+fn back(l: &[MaybeNan<f32>], x: usize, i: usize) -> MaybeNan<f32>
+    requires { (length l.now ≡ x) × (0 < i) }
+    ensures { result ≡ specs.back l.now x i }
+{
+    if i <= x { at(l, x - i) } else { float(0) }
+}
+
+/// In a whole row: what was left of the pixel i to the right of the one before x.
+#[inline(always)]
+fn ahead(l: &[MaybeNan<f32>], w: usize, x: usize, i: usize) -> MaybeNan<f32>
+    requires { (length l.now ≡ w) × (x < w) × (i < 4) }
+    ensures { result ≡ specs.ahead l.now w x i }
+{
+    if x + i == 0 {
+        float(0)
+    } else {
+        let j = x + i - 1;
+        at(l, if j < w { j } else { w - 1 })
+    }
+}
+
+/// What was left of the plane d before this one, in this row or in the one above. Only two planes count.
+fn rest(before: &[Part], w: usize, y: usize, x: usize, d: usize, now: bool, i: usize) -> MaybeNan<f32>
+    requires { (0 < y) × (x < w) × (0 < d) × (i < 4) × specs.All (specs.Fits w y w) before.now }
+    ensures { result ≡ specs.rest before.now w x d now i }
+{
+    if d > 2 || before.len() < d {
+        return float(0);
+    }
+    let q = &before[before.len() - d];
+    if now { ahead(&q.left, w, x, i) } else { ahead(&q.above, w, x, i) }
+}
+
+/// Input i of the second predictor: pixels less the first one's answer ls, and what was left of others.
+fn seen(p: &Part, before: &[Part], w: usize, y: usize, x: usize, ls: MaybeNan<f32>, i: usize) -> MaybeNan<f32>
+    requires { (0 < y) × (x < w) × specs.Fits w y x p.now × specs.All (specs.Fits w y w) before.now × (i < 48) }
+    ensures { result ≡ specs.seen p.now before.now w y x ls i }
+{
+    let g = i / 4;
+    let j = i % 4;
+    let lo = p.plane.lo;
+    if g < 2 {
+        whole(west(&p.vals, w, y, x, 8 - i) as i64 + lo) - ls
+    } else if g < 4 {
+        whole(up(&p.vals, w, y, x, 1, i - 3) as i64 + lo) - ls
+    } else if g == 4 {
+        whole(up(&p.vals, w, y, x, 2, 7 + j) as i64 + lo) - ls
+    } else if g == 5 {
+        back(&p.left, x, 4 - j)
+    } else if g == 6 {
+        ahead(&p.above, w, x, j)
+    } else {
+        // of the plane before this row's and those of the row above, then the same of the one before that
+        rest(before, w, y, x, (g - 5) / 2, g % 2 == 1, j)
+    }
+}
+
+/// Lane i of the products of a and b.
+#[inline(always)]
+fn lane(a: &[MaybeNan<f32>], b: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    requires { (i < 16) × (32 ≤ length a.now) × (length a.now ≤ length b.now) }
+    ensures { result ≡ specs.lane a.now b.now i }
+{
+    let two = at(a, i) * at(b, i) + at(a, i + 16) * at(b, i + 16);
+    if i + 32 < a.len() { two + at(a, i + 32) * at(b, i + 32) } else { two }
+}
+
+#[inline(always)]
+fn column(a: &[MaybeNan<f32>], b: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    requires { (i < 4) × (32 ≤ length a.now) × (length a.now ≤ length b.now) }
+    ensures { result ≡ specs.column a.now b.now i }
+{
+    lane(a, b, i) + lane(a, b, i + 4) + lane(a, b, i + 8) + lane(a, b, i + 12)
+}
+
+/// The sum of the products of a and b, in the order in which C takes it.
+fn total(a: &[MaybeNan<f32>], b: &[MaybeNan<f32>]) -> MaybeNan<f32>
+    requires { (32 ≤ length a.now) × (length a.now ≤ length b.now) }
+    ensures { result ≡ specs.total a.now b.now }
+{
+    (column(a, b, 0) + column(a, b, 2)) + (column(a, b, 1) + column(a, b, 3))
+}
+
+// ---- a pixel
+
+#[inline(always)]
+fn within(x: MaybeNan<f32>, least: MaybeNan<f32>, most: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.within x least most }
+{
+    if x < least { least } else if x > most { most } else { x }
+}
+
+/// What is known of a pixel before it: the first predictor's answer, what the second one adds and how it is to learn, and what
+/// `pixels::sample` wants.
+#[derive(Clone, Copy)]
+pub struct Guess {
+    pub ls: MaybeNan<f32>,
+    pub add: MaybeNan<f32>,
+    pub norm: MaybeNan<f32>,
+    pub center: Four,
+    pub near: Four,
+    pub act: usize,
+    pub pred: u32,
+}
+
+/// How much goes on nearby, by the errors of the last two experts but one: two classes to each doubling.
+#[inline(always)]
+fn busy(near: &Four) -> usize
+    ensures value { result ≡ specs.busy near.now }
+    ensures few { result < 40 }
+{
+    let b = bits_of(near.b + near.c * float(0x3e800000)); // 0.25
+    if b >= 0x80000000 {
+        return 0;
+    }
+    let act = (b >> 22) as usize;
+    if act < 254 { 0 } else if act > 293 { 39 } else { act - 254 }
+}
+
+/// How far off the experts were at place i, or 0 where nothing is.
+#[inline(always)]
+fn missed(l: &[Four], i: usize) -> Four
+    ensures { result ≡ specs.missed l.now i }
+{
+    if i < l.len() { l[i] } else { Four { a: float(0), b: float(0), c: float(0), d: float(0) } }
+}
+
+/// The errors around: those to the left in both rows, and above and to the right.
+fn around(p: &Part, w: usize, x: usize) -> Four
+    requires { x < w }
+    ensures { result ≡ specs.around p.now w x }
+{
+    let (a, b) = if x > 0 { (missed(&p.miss, x - 1), missed(&p.missed, x - 1)) } else { (missed(&p.miss, w), missed(&p.missed, w)) };
+    let c = missed(&p.missed, x);
+    let d = missed(&p.missed, if x + 1 < w { x + 1 } else { x });
+    let one = float(0x3f800000);
+    Four {
+        a: ((a.a + b.a) + (c.a + d.a)) + one,
+        b: ((a.b + b.b) + (c.b + d.b)) + one,
+        c: ((a.c + b.c) + (c.c + d.c)) + one,
+        d: ((a.d + b.d) + (c.d + d.d)) + one,
+    }
+}
+
+/// Where a pixel lies by the ones to its left (a), above (b) and between them (c), as PNG and others have it.
+#[inline(always)]
+fn med(a: u32, b: u32, c: u32) -> i64
+    ensures { result ≡ specs.med a b c }
+{
+    let most = if a > b { a } else { b };
+    let least = if a < b { a } else { b };
+    if c >= most { least as i64 } else if c <= least { most as i64 } else { a as i64 + b as i64 - c as i64 }
+}
+
+/// The value next to v, up to hi.
+#[inline(always)]
+fn nearest(v: MaybeNan<f32>, hi: u32) -> u32
+    ensures value { result ≡ specs.nearest v hi }
+    ensures below { result ≤ hi }
+{
+    let at: u32 = FloatCast::cast(v + float(0x3f000000)); // 0.5
+    if at < hi { at } else { hi }
+}
+
+/// The 32 bits of n as a number with a sign.
+#[inline(always)]
+fn signed(n: u32) -> i64
+    ensures { result ≡ specs.as_signed n }
+{
+    if n < 0x80000000 { n as i64 } else { n as i64 - 0x100000000 }
+}
+
+/// What the first predictor says. a is the pixel to the left.
+fn first(p: &Part, before: &[Part], w: usize, y: usize, x: usize, a: u32) -> MaybeNan<f32>
+    requires { (x < w) × specs.Fits w y x p.now × specs.All (specs.Fits w y w) before.now }
+    ensures { result ≡ specs.first p.now before.now w y x a }
+{
+    let lo = p.plane.lo;
+    let hi = p.plane.px.hi as i64;
+    let flat = whole(a as i64 + lo);
+    if y == 0 {
+        return flat;
+    }
+    let sum = fitted(p, before, w, y, x, a, weights(before.len()));
+    within(flat + whole(signed(sum)) * float(0x39800000), whole(lo - hi - 1), whole(lo + hi + hi + 1)) // 2^-12
+}
+
+/// The second predictor's inputs, of which there are none in the first row.
+fn inputs(p: &Part, before: &[Part], w: usize, y: usize, x: usize, ls: MaybeNan<f32>, ins: &mut Vec<MaybeNan<f32>>)
+    requires { (x < w) × specs.Fits w y x p.now × specs.All (specs.Fits w y w) before.now }
+    ensures { ins.new ≡ specs.inputs p.now before.now w y x ls }
+{
+    ins.clear();
+    let n = if y == 0 { 0 } else if before.len() > 0 { 48 } else { 32 };
+    prove! { (n ≡ specs.inputs_for y (length before.now)) × (n ≤ 48) };
+    for i in 0..n {
+        ins.push(seen(p, before, w, y, x, ls, i));
+    }
+}
+
+/// All that is known of a pixel before it, from the two predictors and what is nearby. `ins` are the second one's inputs.
+fn guess(p: &Part, w: usize, y: usize, x: usize, a: u32, ls: MaybeNan<f32>, ins: &[MaybeNan<f32>]) -> Guess
+    requires place { (x < w) × specs.Fits w y x p.now }
+    requires ins { (length ins.now ≤ 48) × (0 < y → 32 ≤ length ins.now) }
+    ensures value { result ≡ specs.guess p.now w y x a ls ins.now }
+    ensures small { (result.act < 40) × (result.pred ≤ p.now.plane.px.hi) }
+{
+    let lo = p.plane.lo;
+    let hi = p.plane.px.hi;
+    let least = whole(lo);
+    let one = float(0x3f800000);
+    let (add, norm) = if y > 0 { (total(ins, &p.plane.nw), one + total(ins, ins)) } else { (float(0), one) };
+    let (b, c) = if y > 0 { (up(&p.vals, w, y, x, 1, 8), up(&p.vals, w, y, x, 1, 7)) } else { (a, a) };
+    let on = within(ls + add, least, whole(lo + hi as i64)) - least;
+    let center = Four { a: ls - least, b: on, c: whole(med(a, b, c) + lo) - least, d: whole(a as i64 + b as i64 - c as i64 + lo) - least };
+    let near = around(p, w, x);
+    let act = busy(&near);
+    Guess { ls, add, norm, center, near, act, pred: nearest(on, hi) }
+}
+
+/// Teaches the second predictor: moves each weight by e times what it weighs.
+fn bend(nw: &mut Vec<MaybeNan<f32>>, ins: &[MaybeNan<f32>], e: MaybeNan<f32>)
+    requires { length ins.now ≤ length nw.old }
+    ensures { nw.new ≡ specs.bend (length ins.now) 0 nw.old ins.now e }
+{
+    for i in 0..ins.len() {
+        shift(nw, i, e, at(ins, i));
+    }
+}
+
+/// How far off an expert was.
+#[inline(always)]
+fn off(v: MaybeNan<f32>, center: &Four) -> Four
+    ensures { result ≡ specs.off v center.now }
+{
+    Four { a: (v - center.a).abs(), b: (v - center.b).abs(), c: (v - center.c).abs(), d: (v - center.d).abs() }
+}
+
+/// Decodes a pixel.
+fn cell(p: &mut Part, s: &mut Source<'_>, before: &[Part], w: usize, y: usize, x: usize, ins: &mut Vec<MaybeNan<f32>>)
+    requires { (x < w) × specs.Fits w y x p.old × specs.All (specs.Fits w y w) before.now }
+    ensures reads { Reads (specs.cell before.now w y x p.old) s.old s.new p.new }
+    ensures fits { specs.Fits w y (suc x) p.new }
+{
+    let a = west(&p.vals, w, y, x, 1);
+    let ls = first(p, before, w, y, x, a);
+    inputs(p, before, w, y, x, ls, ins);
+    let g = guess(p, w, y, x, a, ls, ins);
+    let v = sample(&mut p.plane.px, s, &g.center, &g.near, g.act, g.pred);
+    let it = whole(v as i64 + p.plane.lo);
+    let e = float(0x3be56042) * (it - (ls + g.add)) / (g.norm + float(0x42000000)); // 0.007, 32
+    bend(&mut p.plane.nw, ins, e);
+    p.vals.push(v);
+    p.left.push(it - ls);
+    p.miss.push(off(whole(v as i64), &g.center));
+}
+
+// ---- rows
+
+/// A weight after a change, which is coded as an even number if it isn't below 0 and as an odd one otherwise.
+#[inline(always)]
+fn turned(o: u32, u: u64) -> u32
+    ensures { result ≡ specs.turned o u }
+{
+    let by = u / 2;
+    if u % 2 == 0 {
+        let v = o as u64 + by;
+        if v < 65536 { v as u32 } else { 65535 }
+    } else if by < o as u64 {
+        o - 1 - by as u32
+    } else {
+        0
+    }
+}
+
+/// Decodes the changes of n weights of the first predictor, from weight k on.
+fn weigh(p: &mut Plane, s: &mut Source<'_>, n: usize)
+    requires { n ≤ 45 }
+    ensures reads { Reads (specs.weigh n 0 p.old) s.old s.new p.new }
+    ensures same { (p.new.px ≡ p.old.px) × (p.new.lo ≡ p.old.lo) }
+{
+    for k in 0..n {
+        let u = number(s, &mut p.res, if k < 39 { k / 2 } else { k - 20 });
+        let v = turned(at32(&p.ow, k), u);
+        p.ow[k] = v;
+    }
+}
+
+/// Decodes a row of a plane. `before` are those that were already. Every `set` rows the first predictor gets other weights.
+fn row(p: &mut Part, s: &mut Source<'_>, before: &[Part], w: usize, y: usize, set: usize, ins: &mut Vec<MaybeNan<f32>>)
+    requires { (0 < set) × specs.Ready w y p.old × specs.All (specs.Fits w y w) before.now }
+    ensures reads { Reads (specs.row before.now w y set p.old) s.old s.new p.new }
+    ensures fits { specs.Fits w y w p.new }
+{
+    mem::swap(&mut p.left, &mut p.above);
+    p.left.clear();
+    mem::swap(&mut p.miss, &mut p.missed);
+    p.miss.clear();
+    if y % set == 0 {
+        weigh(&mut p.plane, s, weights(before.len()));
+    }
+    for x in 0..w {
+        cell(p, s, before, w, y, x, ins);
+    }
+}
+
+/// Decodes a row of each plane.
+fn turn(parts: Vec<Part>, s: &mut Source<'_>, w: usize, y: usize, set: usize, ins: &mut Vec<MaybeNan<f32>>) -> Vec<Part>
+    requires { (0 < set) × specs.All (specs.Ready w y) parts }
+    ensures reads { Reads (specs.turn w y set [] parts) s.old s.new result }
+    ensures fits { specs.All (specs.Fits w y w) result }
+{
+    let mut done = Vec::with_capacity(parts.len());
+    for part in parts {
+        let mut p = part;
+        row(&mut p, s, &done, w, y, set, ins);
+        done.push(p);
+    }
+    done
+}
+
+/// What is known of a plane before its first sample. Its values are from lo to lo + hi, and it has so many samples.
+pub fn plane(lo: i64, hi: u32, samples: u64) -> Plane
+    requires { (pos 0 -ℤ pos 262144 ≤ℤ lo) × (lo ≤ℤ pos 262144) × (hi < 2 ^ 20) }
+    ensures { result ≡ specs.plane lo hi samples }
+{
+    let ow = vec![32768; 45];
+    let nw = vec![float(0); 48];
+    Plane { lo, px: pixels::new(hi, samples), res: Numbers::new(), ow, nw }
+}
+
+/// How many rows share the first predictor's weights.
+pub fn set_of(w: usize) -> usize
+    requires { (0 < w) × (w < 2 ^ 32) }
+    ensures value { result ≡ specs.set_of w }
+    ensures some { 0 < result }
+{
+    if w * 64 >= 65536 { 64 } else { (65535 + w) / w }
+}
+
+/// Decodes a band of `rows` rows, each w wide, of planes that begin with what is known of them already. It gives nothing if more would
+/// have to be read than there is.
+pub fn band(planes: Vec<Plane>, w: usize, rows: usize, input: &[u8]) -> Option<Vec<Part>>
+    requires { (0 < w) × (w < 2 ^ 32) × (rows < 2 ^ 31) }
+    ensures value { result ≡ specs.choices.decoded (specs.band w rows planes) input.now }
+{
+    let mut parts = Vec::with_capacity(planes.len());
+    for plane in planes {
+        parts.push(Part { plane, vals: Vec::with_capacity(w * rows), left: Vec::new(), above: Vec::new(), miss: Vec::new(), missed: Vec::new() });
+    }
+    let set = set_of(w);
+    let mut s = Source::new(input);
+    let mut ins = Vec::with_capacity(48);
+    for y in 0..rows {
+        if s.over() {
+            return None;
+        }
+        parts = turn(parts, &mut s, w, y, set, &mut ins);
+    }
+    if s.over() { None } else { Some(parts) }
+}

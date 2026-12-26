@@ -371,13 +371,16 @@ static int unpack_file(const char *from, const char *to) {
     FbOut o;
     if (!fb_get(&f, first, len < 32 ? len : 32, 0)) return fb_say(from);
     if (len < 4 || memcmp(first, "FSTB", 4)) {
-        uint8_t *const in = got(malloc((size_t)len + 1)), *out;
+        uint8_t *out;
         int64_t n;
+        if (len < 9 || memcmp(first, "FST5", 4)) return fb_fault(decompress(first, len < 32 ? len : 32, &out, &n));      // says why not, from the beginning alone
+        Rd h = {first, len < 32 ? len : 32, 4};
+        const int64_t is = (int64_t)get_u64(&h);                               // it doesn't say what it takes, so for the worst case
+        if (is < 0 || is > LONGEST_BLOCK || len > is + (1 << 20)) return fb_fault(-1);        // before all of it is read: what doesn't get smaller is stored
+        uint8_t *const in = got(malloc((size_t)len + 1));
         if (!fb_get(&f, in, len, 0)) return fb_say(from);
         fb_close(&f);
-        Rd h = {in, len, 4};
-        const int64_t is = len > 4 ? (int64_t)get_u64(&h) : 0;                 // it doesn't say what it takes, so for the worst case
-        if (is > 0 && is <= LONGEST) g_threads = fb_threads(g_threads, fb_memory() / 4 * 3, 3 * is + 6 * least(open_most(is), OPEN_CAP));
+        if (is > 0 && is <= LONGEST_BLOCK) g_threads = fb_threads(g_threads, fb_memory() / 4 * 3, 3 * is + 6 * least(open_most(is), OPEN_CAP));
         const int fault = decompress(in, len, &out, &n);
         free(in);
         if (fault) return fb_fault(fault);
@@ -388,7 +391,7 @@ static int unpack_file(const char *from, const char *to) {
     // Where the blocks are, how long they get and whether all are there, before any is restored.
     Rd r = {first, len < 32 ? len : 32, 4};
     const int64_t n = (int64_t)get_u64(&r), blocks = (int64_t)get_u64(&r);
-    if (n < 0 || blocks < 2 || blocks > n || (n - 1) / blocks >= LONGEST) return fb_fault(-1);
+    if (n < 0 || blocks < 2 || blocks > n || (n - 1) / blocks >= LONGEST_BLOCK) return fb_fault(-1);
     if (blocks > len / 6) return fb_fault(-4);
     int64_t *const place = got(malloc((size_t)blocks * 3 * sizeof *place)), *const size = place + blocks, *const takes = size + blocks, pos = r.i;
     uint32_t *const sums = got(malloc((size_t)blocks * 8)), sum;
@@ -401,7 +404,10 @@ static int unpack_file(const char *from, const char *to) {
         const int64_t m = (int64_t)get_u64(&h), mib = (int64_t)get_u64(&h), at = h.i;
         if (m < 5 || mib < 0 || mib > 1 << 20) return fb_fault(-2);
         if (m > len - pos - at) return fb_fault(-4);
-        if ((int64_t)get_u64(&h) != fb_from(n, blocks, k + 1) - fb_from(n, blocks, k) || h.n - h.i < 4) return fb_fault(-2);
+        const int64_t is = (int64_t)get_u64(&h);
+        if (is != fb_from(n, blocks, k + 1) - fb_from(n, blocks, k) || h.n - h.i < 4) return fb_fault(-2);
+        if (m > is + (1 << 20)) return fb_fault(-2);      // the claim counts as much for the packed form as for the data, and what doesn't get smaller is stored
+        if (mib << 20 <= NEED_LEAST + 2 * is + need_of(is)) return fb_fault(-2);        // no block takes less, and by this goes how many are restored at once
         memcpy(&sums[k], b + h.i, 4);
         place[k] = pos + at; size[k] = m; takes[k] = mib; sums[blocks + k] = (uint32_t)mib;
         pos += at + m;
@@ -424,7 +430,7 @@ static int unpack_file(const char *from, const char *to) {
         room_enter(room, k);
         uint8_t *const in = got(malloc((size_t)m + 1)), *out = NULL;
         int64_t is = 0;
-        const int there = fb_get(&f, in, m, place[k]), fault = there ? unpack(in, m, &out, &is) : 0;
+        const int there = fb_get(&f, in, m, place[k]), fault = there ? unpack(in, m, takes[k] << 20, &out, &is) : 0;
         free(in);
         if (!there) fb_fail(&q, 2);
         else if (fault || is != want) fb_fail(&q, fault == -5 ? 4 : 3);

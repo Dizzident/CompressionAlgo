@@ -1,0 +1,359 @@
+-- Pictures: `grid_decode` of prototype/fast/fast.c, with `planes_decode` and `lattice_decode`.
+
+pub mod Hidden
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.grid.types use Cuts, Range, Shape
+pub use Rattle.lattice.specs as lattice
+pub from Rattle.lattice.specs use signed
+from Rattle.lattice.types use Half, Halves, How, Map, Net, Others, Plane, Whole
+use Rattle.planes.specs as planes
+use Rattle.planes.types as planes_types
+from Rattle.planes.types use Part
+pub from Rattle.ranks.specs use little
+pub from Rattle.reading.specs use told, Within
+from Rattle.reading.specs use after, follow, some, stream, value as number, when
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub at : List ℕ → ℕ → ℕ
+at l i = get_or l i 0
+
+-- ---- the numbers in front
+
+abbrev pub good : (w count wide parts head n : ℕ) → Bool
+good w count wide parts head n =
+    leb 1 w && (leb w 32768 && (leb 1 count && (leb count 4 && (leb 1 wide && (leb wide 2 && (leb 1 parts && (leb parts 64 && leb head n)))))))
+
+abbrev pub shaped : (w count wide parts head n : ℕ) → Option Shape
+shaped w count wide parts head n =
+    when (good w count wide parts head n) (Some (record { w = w; count = count; wide = wide; parts = parts; head = head; rows = (n - head) / (w * (count * wide)) }))
+
+unfoldable pub shape : List ℕ → ℕ → Option Shape
+shape h n = shaped (at h 0) (at h 1) (at h 2) (at h 3) (at h 4) n
+
+pub record Good (s : Shape) : Type 0 where
+  pub wide_some : 1 ≤ s.w
+  pub wide_most : s.w ≤ 32768
+  pub some : 1 ≤ s.count
+  pub most : s.count ≤ 4
+  pub byte : 1 ≤ s.wide
+  pub bytes : s.wide ≤ 2
+  pub part : 1 ≤ s.parts
+  pub parts : s.parts ≤ 64
+  pub few : s.rows ≤ 1073741824
+
+abbrev pub Fine : ℕ → Option Shape → Type 0
+Fine n None = ⊤
+Fine n (Some s) = Good s × (s.head + s.rows * (s.w * (s.count * s.wide)) ≤ n)
+
+-- ---- planes
+
+-- A number with a sign, plus 2^18, modulo 2^64.
+abbrev pub raised : ℕ → ℕ
+raised z = (signed z + 262144) % 18446744073709551616
+
+unfoldable pub ranges : ℕ → List Range → List ℕ → Option (List Range × List ℕ)
+ranges zero all l = Some (all, l)
+ranges (suc k) all l =
+    let least = raised (number l) in
+    let most = raised (number (after l)) in
+    when (leb least most && leb most 524288) (ranges k (all ++ [ record { least = least; most = most - least } ]) (after (after l)))
+
+abbrev pub Small : Range → Type 0
+Small x = (x.least ≤ 524288) × (x.most ≤ 524288)
+
+abbrev pub EachSmall : List Range → Type 0
+EachSmall l = planes.All Small l
+
+abbrev pub AllSmall : Option (List Range × ℕ) → Type 0
+AllSmall None = ⊤
+AllSmall (Some got) = EachSmall got.0
+
+-- A first band is a 32nd of the rows, or enough for 16384 pixels.
+abbrev pub cut_at : (w rows : ℕ) → ℕ
+cut_at w rows = let few = (16383 + w) / w in cond (ltb (rows / 32) few) few (rows / 32)
+
+unfoldable pub cuts : (w rows parts : ℕ) → Cuts
+cuts w rows parts =
+    let first = cut_at w rows in
+    cond (ltb 1 parts && ltb first rows) (record { first = first; each = (rows - first + parts - 1) / parts; more = parts }) (record { first = rows; each = 0; more = 0 })
+
+unfoldable pub starts : ℕ → List Range → List planes_types.Plane
+starts samples [] = []
+starts samples (x ∷ l) = planes.plane (pos x.least -ℤ pos 262144) x.most samples ∷ starts samples l
+
+unfoldable pub blank : List Range → List Plane
+blank [] = []
+blank (x ∷ l) = record { from = x.least + 2147221504; vals = [] } ∷ blank l
+
+unfoldable pub joined : List Plane → List Part → List Plane
+joined [] parts = []
+joined (g ∷ got) [] = g ∷ joined got []
+joined (g ∷ got) (p ∷ parts) = record g { vals = g.vals ++ p.vals } ∷ joined got parts
+
+unfoldable pub learned : List Part → List planes_types.Plane
+learned [] = []
+learned (p ∷ l) = p.plane ∷ learned l
+
+abbrev pub band : (w rows : ℕ) → List planes_types.Plane → List ℕ → Option (List Part)
+band w rows known d = planes.choices.decoded (planes.band w rows known) d
+
+-- k more bands, from row y on.
+unfoldable pub more : (k y each w rows : ℕ) → List planes_types.Plane → List Plane → List ℕ → Option (List Plane × List ℕ)
+more zero y each w rows known got l = Some (got, l)
+more (suc k) y each w rows known got l =
+    let some = min each (rows - y) in
+    follow (stream l) (λ d. follow (band w some known d.0) (λ parts. more k (y + some) each w rows known (joined got parts) d.1))
+
+abbrev pub decoded_by : (w rows : ℕ) → Cuts → List Range × List ℕ → Option (List Plane × List ℕ)
+decoded_by w rows c all =
+    follow (stream all.1) (λ d.
+      follow (band w c.first (starts (w * rows) all.0) d.0) (λ first. more c.more c.first c.each w rows (learned first) (joined (blank all.0) first) d.1))
+
+unfoldable pub decoded : (count w rows parts : ℕ) → List ℕ → Option (List Plane × List ℕ)
+decoded count w rows parts l = follow (ranges count [] l) (decoded_by w rows (cuts w rows parts))
+
+abbrev pub nothing : ⊤ → Plane
+nothing _ = record { from = 0; vals = [] }
+
+abbrev pub nth : List Plane → ℕ → Plane
+nth l i = get_or l i (nothing tt)
+
+-- ---- hidden planes
+
+abbrev pub lifted : ℕ → ℕ
+lifted z = (signed z + 2147483648) % 18446744073709551616 % 4294967296
+
+-- That k numbers from number i on aren't too large.
+unfoldable pub straight : List ℕ → (k i : ℕ) → Bool
+straight h zero i = true
+straight h (suc k) i = leb (at h i) 4294967296 && straight h k (suc i)
+
+abbrev pub held : List ℕ → ℕ → Bool
+held h i = leb (at h (12 + 2 * i)) 2097152 && (leb 1 (at h (13 + 2 * i)) && leb (at h (13 + 2 * i)) 4096)
+
+abbrev pub mapped : List ℕ → Map
+mapped h =
+    record {
+      slopes =
+        [ signed (at h 0), signed (at h 1), signed (at h 2), signed (at h 4), signed (at h 5), signed (at h 6), signed (at h 8), signed (at h 9), signed (at h 10) ];
+      adds = [ signed (at h 3), signed (at h 7), signed (at h 11) ];
+      lows = [ lifted (at h 12), lifted (at h 14), lifted (at h 16) ];
+      sizes = [ at h 13, at h 15, at h 17 ];
+    }
+
+unfoldable pub map : List ℕ → Option Map
+map h = when (straight h 12 0 && (held h 0 && (held h 1 && held h 2))) (Some (mapped h))
+
+abbrev pub Three : Option Map → Type 0
+Three None = ⊤
+Three (Some m) = (length m.lows ≡ 3) × (length m.sizes ≡ 3)
+
+abbrev pub how : List ℕ → ℕ → How
+how h i = record { across = at h i; down = at h (i + 1); both = at h (i + 2) }
+
+abbrev pub ways : List ℕ → ℕ → Bool
+ways h i = leb (at h i) 2 && (leb (at h (i + 1)) 2 && leb (at h (i + 2)) 20)
+
+abbrev pub Planes : Type 0
+Planes = Plane × Others × Net × List ℕ
+
+abbrev pub told4 : List ℕ → Option (Plane × Others × Net × ℕ) → Option Planes
+told4 r None = None
+told4 r (Some got) = Some (got.0, got.1, got.2, drop got.3 r)
+
+abbrev pub Within4 : List ℕ → Option (Plane × Others × Net × ℕ) → Type 0
+Within4 r None = ⊤
+Within4 r (Some got) = got.3 ≤ length r
+
+abbrev pub Fine4 : Option (Plane × Others × Net × ℕ) → Type 0
+Fine4 None = ⊤
+Fine4 (Some got) = lattice.Fine got.1
+
+abbrev pub net_of : (w rows parity : ℕ) → Net
+net_of w rows parity = record { w = w; rows = rows; py = parity / 2; px = parity % 2 }
+
+abbrev pub filled : Map → List ℕ → List Plane → List Plane → Net → List ℕ → Planes
+filled m h one two net l =
+    ( nth one 0
+    , Halves (record { plane = nth two 0; how = how h 1; low = at m.lows 1; size = at m.sizes 1 })
+        (record { plane = nth two 1; how = how h 4; low = at m.lows 2; size = at m.sizes 2 })
+    , net
+    , l )
+
+-- The two smaller planes, by the numbers h.
+abbrev pub small_ones : (w rows parts : ℕ) → List ℕ → List ℕ → Option (List Plane × List ℕ)
+small_ones w rows parts h l = decoded 2 ((w + 1 - at h 0 % 2) / 2) ((rows + 1 - at h 0 / 2) / 2) (cond (ltb 1 parts) ((parts + 1) / 2) 1) l
+
+abbrev pub halves_by : Map → (w rows parts : ℕ) → List ℕ × List ℕ → Option Planes
+halves_by m w rows parts h =
+    when (leb (at h.0 0) 3 && (ways h.0 1 && ways h.0 4))
+      (follow (decoded 1 w rows parts h.1) (λ one. follow (small_ones w rows parts h.0 one.1) (λ two. Some (filled m h.0 one.0 two.0 (net_of w rows (at h.0 0)) two.1))))
+
+unfoldable pub halves : Map → (w rows parts : ℕ) → List ℕ → Option Planes
+halves m w rows parts l = when (leb 16 w && leb 32 rows) (halves_by m w rows parts (some 7 [] l))
+
+unfoldable pub wholes : (w rows parts : ℕ) → List ℕ → Option Planes
+wholes w rows parts l =
+    follow (decoded 3 w rows parts l) (λ all. Some (nth all.0 0, Whole (nth all.0 1) (nth all.0 2), record { w = w; rows = rows; py = 0; px = 0 }, all.1))
+
+abbrev pub whichever : Bool → Map → (w rows parts : ℕ) → List ℕ → Option Planes
+whichever half m w rows parts l = cond half (halves m w rows parts l) (wholes w rows parts l)
+
+-- What follows the numbers h, when the channels come from the planes by m.
+abbrev pub planes_by : (w rows parts : ℕ) → List ℕ × List ℕ → Map → Option (List ℕ × List ℕ)
+planes_by w rows parts h m =
+    follow (whichever (eqb (at h.0 18) 1) m w rows parts h.1) (λ p.
+      follow (stream p.3) (λ d. follow (lattice.choices.decoded (lattice.picture m p.0 p.1 p.2) d.0) (λ out. Some (out, d.1))))
+
+abbrev pub hidden_by : (w rows parts : ℕ) → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+hidden_by w rows parts h =
+    follow (map h.0) (λ m. when (leb (at h.0 18) 1) (planes_by w rows parts h m))
+
+-- First how the channels come from the planes, then these, and last what they leave out.
+unfoldable pub hidden : (w rows parts : ℕ) → List ℕ → Option (List ℕ × List ℕ)
+hidden w rows parts l = hidden_by w rows parts (some 19 [] l)
+
+-- ---- the picture
+
+abbrev pub channel : (count c : ℕ) → ℕ
+channel count c = cond (eqb count 3 && ltb c 2) (1 - c) c
+
+abbrev pub value : List Plane → (k i : ℕ) → ℕ
+value all k i = ((nth all k).from + at (nth all k).vals i) % 4294967296
+
+-- The first c channels of pixel i.
+unfoldable pub pixel : List Plane → (count wide i c : ℕ) → List ℕ
+pixel all count wide i zero = []
+pixel all count wide i (suc c) = pixel all count wide i c ++ little wide (value all (channel count c) i)
+
+unfoldable pub woven : List Plane → (count wide n : ℕ) → List ℕ
+woven all count wide zero = []
+woven all count wide (suc n) = woven all count wide n ++ pixel all count wide n count
+
+abbrev pub seen : Shape → List ℕ → Option (List ℕ × List ℕ)
+seen s l = follow (decoded s.count s.w s.rows s.parts l) (λ all. Some (woven all.0 s.count s.wide (s.w * s.rows), all.1))
+
+unfoldable pub pixels : Shape → List ℕ → Option (List ℕ × List ℕ)
+pixels s l =
+    cond (eqb s.count 3 && eqb s.wide 1) (cond (eqb (number l % 4294967296) 0) (seen s (after l)) (hidden s.w s.rows s.parts (after l))) (seen s l)
+
+-- ---- one step after the other
+
+pub ranges-next : (k : ℕ) (all : List Range) (l : List ℕ) →
+    ranges (suc k) all l
+      ≡ when (leb (raised (number l)) (raised (number (after l))) && leb (raised (number (after l))) 524288)
+          (ranges k (all ++ [ record { least = raised (number l); most = raised (number (after l)) - raised (number l) } ]) (after (after l)))
+unfolding ranges
+ranges-next k all l = refl
+
+pub ranges-none : (all : List Range) (l : List ℕ) → ranges 0 all l ≡ Some (all, l)
+unfolding ranges
+ranges-none all l = refl
+
+pub small-append : (l : List Range) (x : Range) → EachSmall l → Small x → EachSmall (l ++ [ x ])
+small-append [] x h s = (s, tt)
+small-append (y ∷ l) x h s = (h.0, small-append l x h.1 s)
+
+pub starts-next : (samples : ℕ) (x : Range) (l : List Range) → starts samples (x ∷ l) ≡ planes.plane (pos x.least -ℤ pos 262144) x.most samples ∷ starts samples l
+unfolding starts
+starts-next samples x l = refl
+
+pub starts-none : (samples : ℕ) → starts samples [] ≡ []
+unfolding starts
+starts-none samples = refl
+
+pub blank-next : (x : Range) (l : List Range) → blank (x ∷ l) ≡ record { from = x.least + 2147221504; vals = [] } ∷ blank l
+unfolding blank
+blank-next x l = refl
+
+pub blank-none : blank [] ≡ []
+unfolding blank
+blank-none = refl
+
+pub joined-next : (g : Plane) (got : List Plane) (p : Part) (parts : List Part) → joined (g ∷ got) (p ∷ parts) ≡ record g { vals = g.vals ++ p.vals } ∷ joined got parts
+unfolding joined
+joined-next g got p parts = refl
+
+pub joined-alone : (g : Plane) (got : List Plane) → joined (g ∷ got) [] ≡ g ∷ joined got []
+unfolding joined
+joined-alone g got = refl
+
+pub joined-none : (parts : List Part) → joined [] parts ≡ []
+unfolding joined
+joined-none parts = refl
+
+pub learned-next : (p : Part) (l : List Part) → learned (p ∷ l) ≡ p.plane ∷ learned l
+unfolding learned
+learned-next p l = refl
+
+pub learned-none : learned [] ≡ []
+unfolding learned
+learned-none = refl
+
+pub straight-next : (h : List ℕ) (k i : ℕ) → straight h (suc k) i ≡ leb (at h i) 4294967296 && straight h k (suc i)
+unfolding straight
+straight-next h k i = refl
+
+pub straight-none : (h : List ℕ) (i : ℕ) → straight h 0 i ≡ true
+unfolding straight
+straight-none h i = refl
+
+pub pixel-next : (all : List Plane) (count wide i c : ℕ) → pixel all count wide i (suc c) ≡ pixel all count wide i c ++ little wide (value all (channel count c) i)
+unfolding pixel
+pixel-next all count wide i c = refl
+
+pub pixel-none : (all : List Plane) (count wide i : ℕ) → pixel all count wide i 0 ≡ []
+unfolding pixel
+pixel-none all count wide i = refl
+
+pub woven-next : (all : List Plane) (count wide n : ℕ) → woven all count wide (suc n) ≡ woven all count wide n ++ pixel all count wide n count
+unfolding woven
+woven-next all count wide n = refl
+
+pub woven-none : (all : List Plane) (count wide : ℕ) → woven all count wide 0 ≡ []
+unfolding woven
+woven-none all count wide = refl
+
+pub more-next : (k y each w rows : ℕ) (known : List planes_types.Plane) (got : List Plane) (l : List ℕ) →
+    more (suc k) y each w rows known got l
+      ≡ follow (stream l) (λ d. follow (band w (min each (rows - y)) known d.0) (λ parts. more k (y + min each (rows - y)) each w rows known (joined got parts) d.1))
+unfolding more
+more-next k y each w rows known got l = refl
+
+pub more-none : (y each w rows : ℕ) (known : List planes_types.Plane) (got : List Plane) (l : List ℕ) → more 0 y each w rows known got l ≡ Some (got, l)
+unfolding more
+more-none y each w rows known got l = refl
+
+pub decoded-is : (count w rows parts : ℕ) (l : List ℕ) → decoded count w rows parts l ≡ follow (ranges count [] l) (decoded_by w rows (cuts w rows parts))
+unfolding decoded
+decoded-is count w rows parts l = refl
+
+pub map-is : (h : List ℕ) → map h ≡ when (straight h 12 0 && (held h 0 && (held h 1 && held h 2))) (Some (mapped h))
+unfolding map
+map-is h = refl
+
+pub halves-is : (m : Map) (w rows parts : ℕ) (l : List ℕ) → halves m w rows parts l ≡ when (leb 16 w && leb 32 rows) (halves_by m w rows parts (some 7 [] l))
+unfolding halves
+halves-is m w rows parts l = refl
+
+pub wholes-is : (w rows parts : ℕ) (l : List ℕ) →
+    wholes w rows parts l ≡ follow (decoded 3 w rows parts l) (λ all. Some (nth all.0 0, Whole (nth all.0 1) (nth all.0 2), record { w = w; rows = rows; py = 0; px = 0 }, all.1))
+unfolding wholes
+wholes-is w rows parts l = refl
+
+pub hidden-is : (w rows parts : ℕ) (l : List ℕ) → hidden w rows parts l ≡ hidden_by w rows parts (some 19 [] l)
+unfolding hidden
+hidden-is w rows parts l = refl
+
+pub pixels-is : (s : Shape) (l : List ℕ) →
+    pixels s l ≡ cond (eqb s.count 3 && eqb s.wide 1) (cond (eqb (number l % 4294967296) 0) (seen s (after l)) (hidden s.w s.rows s.parts (after l))) (seen s l)
+unfolding pixels
+pixels-is s l = refl

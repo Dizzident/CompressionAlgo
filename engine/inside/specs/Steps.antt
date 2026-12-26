@@ -1,0 +1,569 @@
+-- What the code's loops keep, and what the spec says at each of the code's exits.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌
+from Rattle.blocks.specs.Format use check_sum, follow, four, number, when
+from Rattle.blocks.specs.Steps use after-at, four-drop, when-false, when-none, when-true
+use Rattle.bitmaps.specs as bitmaps
+use Rattle.grid.specs as grid
+use Rattle.grid.types as grid_types
+use Rattle.tables.specs as tables
+from Rattle.tables.types use Odd, Shape
+from Rattle.few.specs use decoded
+from Rattle.inside.specs.Format use
+    Done, Found, Gave, Gives, after, amid, both_of, limit, long_of, room_of, fits, numbers, ranked, ranked_by, tabled, tabled_by, pictured, pictured_by, around, united, united_by, can, values, width, before, body, by, coded, cut, flipped, judged, kind, lettered, letters, pieces, rows, stored, stream, turn, turned, unpack, value, word
+from Rattle.inside.types use Bad, Bits, Cut, Few, Kind, NotOurs, Pictured, Ranked, Refused, Stored, Sum, Tabled, Turned, United
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-drop, drop-take, get_or, length, length-drop, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- tests that fail or hold
+
+pub both-true : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+both-true a b p q = ap (λ x. x && b) p ∙ q
+
+pub left-false : (a b : Bool) → a ≡ false → a && b ≡ false
+left-false a b p = ap (λ x. x && b) p
+
+pub right-false : (a b : Bool) → b ≡ false → a && b ≡ false
+right-false true b q = q
+right-false false b q = refl
+
+pub before-before : (a b : List ℕ) (x : Option Done) → before a (before b x) ≡ before (a ++ b) x
+before-before a b None = refl
+before-before a b (Some x) = ap (λ l. Some (record { bytes = l; rest = x.rest })) (sym (append_assoc a b x.bytes))
+
+pub before-nothing : (x : Option Done) → before [] x ≡ x
+before-nothing None = refl
+before-nothing (Some x) = refl
+
+-- ---- reading on
+
+-- The bytes of r from i up to end.
+pub sliced : (r got : List ℕ) (i end n : ℕ) → got ≡ drop i (take end r) → end ≡ i + n → got ≡ take n (drop i r)
+sliced r got i end n eg ee = eg ∙ drop-take i end r ∙ ap (λ m. take m (drop i r)) (let e : end - i ≡ n = omega ee in e)
+
+-- ---- path 0
+
+pub stored-gave : (r : List ℕ) (at n e : ℕ) (old new slice : List ℕ) → at ≤ length r → n ≤ length r - at → e ≡ at + n →
+    slice ≡ take n (drop at r) → new ≡ old ++ slice → Gave (stored n (drop at r)) r e old new
+stored-gave r at n e old new slice le fits is es en =
+    (omega (le, fits, is), (take n (drop at r),
+     when-true _ _ ((leb-eq-true_iff n (length (drop at r))).1 (omega (length-drop at r, fits)))
+       ∙ ap (λ x. Some (record { bytes = take n (drop at r); rest = x })) (drop-drop n at r ∙ ap (λ i. drop i r) (sym is)),
+     en ∙ ap (λ x. old ++ x) es))
+
+pub stored-none : (r : List ℕ) (at n : ℕ) → length r - at < n → stored n (drop at r) ≡ None
+stored-none r at n lt = when-false _ _ ((leb-eq-false_iff n (length (drop at r))).1 (omega (length-drop at r, lt)))
+
+pub stored-found : (r : List ℕ) (at n e : ℕ) → at ≤ length r → n ≤ length r - at → e ≡ at + n → Found (stored n (drop at r)) r at e
+stored-found r at n e le fits is =
+    (omega is, omega (le, fits, is),
+     when-true _ _ ((leb-eq-true_iff n (length (drop at r))).1 (omega (length-drop at r, fits)))
+       ∙ ap (λ m. Some (record { bytes = take m (drop at r); rest = drop n (drop at r) })) (let e : n ≡ e - at = omega is in e)
+       ∙ ap (λ x. Some (record { bytes = take (e - at) (drop at r); rest = x })) (drop-drop n at r ∙ ap (λ i. drop i r) (sym is)))
+
+-- A number of bytes, and then so many.
+pub stream-is : (r : List ℕ) (at size s : ℕ) → size ≡ value (drop at r) → s ≡ at + (number (drop at r)).used → stream (drop at r) ≡ stored size (drop s r)
+stream-is r at size s ev es = ap (λ n. stored n (after (drop at r))) (sym ev) ∙ ap (stored size) (after-at r at s es)
+
+pub coded-short : (decode : List ℕ → Option (List ℕ)) (l : List ℕ) → stream l ≡ None → coded decode l ≡ None
+coded-short decode l none = ap (λ x. follow x (λ s. follow (decode s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))) none
+
+-- The coder's bytes, from s to e.
+pub coded-is : (decode : List ℕ → Option (List ℕ)) (r input : List ℕ) (at s e : ℕ) → Found (stream (drop at r)) r s e → input ≡ take (e - s) (drop s r) →
+    coded decode (drop at r) ≡ follow (decode input) (λ d. Some (record { bytes = d; rest = drop e r }))
+coded-is decode r input at s e f en =
+    ap (λ x. follow x (λ s. follow (decode s.bytes) (λ d. Some (record { bytes = d; rest = s.rest })))) f.2
+      ∙ ap (λ x. follow (decode x) (λ d. Some (record { bytes = d; rest = drop e r }))) (sym en)
+
+pub coded-bad : (decode : List ℕ → Option (List ℕ)) (r input : List ℕ) (at s e : ℕ) → Found (stream (drop at r)) r s e → input ≡ take (e - s) (drop s r) →
+    decode input ≡ None → coded decode (drop at r) ≡ None
+coded-bad decode r input at s e f en none =
+    coded-is decode r input at s e f en ∙ ap (λ x. follow x (λ d. Some (record { bytes = d; rest = drop e r }))) none
+
+pub coded-gave : (decode : List ℕ → Option (List ℕ)) (r input d old new : List ℕ) (at s e : ℕ) → Found (stream (drop at r)) r s e →
+    input ≡ take (e - s) (drop s r) → decode input ≡ Some d → new ≡ old ++ d → Gave (coded decode (drop at r)) r e old new
+coded-gave decode r input d old new at s e f en given added =
+    (f.1, (d, coded-is decode r input at s e f en ∙ ap (λ x. follow x (λ d. Some (record { bytes = d; rest = drop e r }))) given, added))
+
+-- ---- path 12
+
+pub letters-is : (r : List ℕ) (at k i n : ℕ) → k ≡ value (drop at r) → i ≡ at + (number (drop at r)).used →
+    letters n (drop at r) ≡ when (leb 1 k && leb k 4) (follow (stored k (drop i r)) (lettered n))
+letters-is r at k i n ek ei =
+    ap (λ k. when (leb 1 k && leb k 4) (follow (stored k (after (drop at r))) (lettered n))) (sym ek)
+      ∙ ap (λ x. when (leb 1 k && leb k 4) (follow (stored k x) (lettered n))) (after-at r at i ei)
+
+pub letters-bad : (r : List ℕ) (at k i n : ℕ) → k ≡ value (drop at r) → i ≡ at + (number (drop at r)).used → (k < 1) ⊎ (4 < k) → letters n (drop at r) ≡ None
+letters-bad r at k i n ek ei why =
+    letters-is r at k i n ek ei
+      ∙ when-false _ _
+          (elim why [
+            | inl none ↦ left-false (leb 1 k) (leb k 4) ((leb-eq-false_iff 1 k).1 none)
+            | inr many ↦ right-false (leb 1 k) (leb k 4) ((leb-eq-false_iff k 4).1 many)
+            ])
+
+pub letters-short : (r : List ℕ) (at k i n : ℕ) → k ≡ value (drop at r) → i ≡ at + (number (drop at r)).used → stored k (drop i r) ≡ None →
+    letters n (drop at r) ≡ None
+letters-short r at k i n ek ei none =
+    letters-is r at k i n ek ei ∙ ap (λ x. when (leb 1 k && leb k 4) (follow x (lettered n))) none ∙ when-none (leb 1 k && leb k 4)
+
+-- The values are there, up to j.
+pub letters-open : (r vals : List ℕ) (at k i j n : ℕ) → k ≡ value (drop at r) → i ≡ at + (number (drop at r)).used → 1 ≤ k → k ≤ 4 →
+    Found (stored k (drop i r)) r i j → vals ≡ take (j - i) (drop i r) → letters n (drop at r) ≡ coded (decoded vals n) (drop j r)
+letters-open r vals at k i j n ek ei some few f ev =
+    letters-is r at k i n ek ei
+      ∙ when-true _ _ (both-true (leb 1 k) (leb k 4) ((leb-eq-true_iff 1 k).1 some) ((leb-eq-true_iff k 4).1 few))
+      ∙ ap (λ x. follow x (lettered n)) f.2
+      ∙ ap (λ v. coded (decoded v n) (drop j r)) (sym ev)
+
+-- ---- path 18
+
+pub kind-ranked : (path depth : ℕ) (inner : Bool) → path ≡ 18 → depth < 2 → kind path inner depth ≡ Ranked
+unfolding kind
+kind-ranked path depth inner is top =
+    ap (λ p. kind p inner depth) is ∙ ap (λ b. cond b Ranked (cond false United (cond false Tabled Refused))) ((ltb-eq-true_iff depth 2).1 top)
+
+pub numbers-next : (r all : List ℕ) (pos next k v : ℕ) → 0 < k → v ≡ value (drop pos r) → next ≡ pos + (number (drop pos r)).used →
+    (all ++ (numbers k (drop pos r)).bytes ≡ (all ++ [ v ]) ++ (numbers (k - 1) (drop next r)).bytes) × ((numbers k (drop pos r)).rest ≡ (numbers (k - 1) (drop next r)).rest)
+numbers-next r all pos next zero v lt ev en = absurd (omega lt)
+numbers-next r all pos next (suc k) v lt ev en =
+    let less : k ≡ suc k - 1 = omega in
+    let on : after (drop pos r) ≡ drop next r = after-at r pos next en in
+    (ap (λ v. all ++ (v ∷ (numbers k (after (drop pos r))).bytes)) (sym ev)
+       ∙ ap (λ l. all ++ (v ∷ (numbers k l).bytes)) on
+       ∙ ap (λ k. all ++ (v ∷ (numbers k (drop next r)).bytes)) less
+       ∙ sym (append_assoc all [ v ] (numbers (suc k - 1) (drop next r)).bytes),
+     ap (λ l. (numbers k l).rest) on ∙ ap (λ k. (numbers k (drop next r)).rest) less)
+
+-- The numbers that `ranked` begins with, one by one.
+pub ranked-is : (one : ℕ → ℕ → List ℕ → Option Done) (r l h : List ℕ) (room n i form head words m first : ℕ) → h ≡ (numbers 5 l).bytes → (numbers 5 l).rest ≡ drop i r →
+    get_or h 0 0 ≡ form → get_or h 1 0 ≡ head → get_or h 2 0 ≡ words → get_or h 3 0 ≡ m → get_or h 4 0 ≡ first → ranked one room n l ≡ ranked_by one room n form head words m first (drop i r)
+ranked-is one r l h room n i form head words m first eh er a b c d e =
+    ap (λ h. ranked_by one room n (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (get_or h 4 0) (numbers 5 l).rest) (sym eh)
+      ∙ ap (ranked_by one room n (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (get_or h 4 0)) er
+      ∙ ap (λ x. ranked_by one room n x (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (get_or h 4 0) (drop i r)) a
+      ∙ ap (λ x. ranked_by one room n form x (get_or h 2 0) (get_or h 3 0) (get_or h 4 0) (drop i r)) b
+      ∙ ap (λ x. ranked_by one room n form head x (get_or h 3 0) (get_or h 4 0) (drop i r)) c
+      ∙ ap (λ x. ranked_by one room n form head words x (get_or h 4 0) (drop i r)) d
+      ∙ ap (λ x. ranked_by one room n form head words m x (drop i r)) e
+
+pub ranked-gave : (one : ℕ → ℕ → List ℕ → Option Done) (r v t d old new : List ℕ) (room n i j k e form head words m first many both : ℕ) → fits form head words m n ≡ true →
+    Gives (values first m (drop i r)) r v j → many ≡ long_of words m → both ≡ both_of form words m n → both ≤ room → Gives (one (room - both) many (drop j r)) r t k →
+    Gives (one (room - both) (n - words * width form) (drop k r)) r d e → new ≡ old ++ amid form head words v t d → Gave (ranked_by one room n form head words m first (drop i r)) r e old new
+ranked-gave one r v t d old new room n i j k e form head words m first many both fit gv em eb has gt gd added =
+    let last : Done → List ℕ → List ℕ → Option Done = λ x v t. Some (record { bytes = amid form head words v t x.bytes; rest = x.rest }) in
+    let next : ℕ → Done → List ℕ → Option Done = λ b x v. follow (one (room - b) (n - words * width form) x.rest) (λ d. last d v x.bytes) in
+    (gd.0, (amid form head words v t d,
+     when-true _ _ fit
+       ∙ ap (λ b. when (leb b room) (follow (values first m (drop i r)) (λ v. follow (one (room - b) (long_of words m) v.rest) (λ t. next b t v.bytes)))) (sym eb)
+       ∙ when-true _ _ ((leb-eq-true_iff both room).1 has)
+       ∙ ap (λ x. follow x (λ v. follow (one (room - both) (long_of words m) v.rest) (λ t. next both t v.bytes))) gv.1
+       ∙ ap (λ n. follow (one (room - both) n (drop j r)) (λ t. next both t v)) (sym em)
+       ∙ ap (λ x. follow x (λ t. next both t v)) gt.1
+       ∙ ap (λ x. follow x (λ d. last d v t)) gd.1, added))
+
+-- ---- path 15
+
+pub kind-united : (path depth : ℕ) (inner : Bool) → path ≡ 15 → depth < 2 → kind path inner depth ≡ United
+unfolding kind
+kind-united path depth inner is top = ap (λ p. kind p inner depth) is ∙ ap (λ b. cond b United (cond false Tabled Refused)) ((ltb-eq-true_iff depth 2).1 top)
+
+-- The numbers that `united` begins with, one by one.
+pub united-is : (one : ℕ → ℕ → List ℕ → Option Done) (r l h : List ℕ) (room n i len head count m : ℕ) → h ≡ (numbers 4 l).bytes → (numbers 4 l).rest ≡ drop i r →
+    get_or h 0 0 ≡ len → get_or h 1 0 ≡ head → get_or h 2 0 ≡ count → get_or h 3 0 ≡ m → united one room n l ≡ united_by one room n len head count m (drop i r)
+united-is one r l h room n i len head count m eh er a b c d =
+    ap (λ h. united_by one room n (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (numbers 4 l).rest) (sym eh)
+      ∙ ap (united_by one room n (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0)) er
+      ∙ ap (λ x. united_by one room n x (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (drop i r)) a
+      ∙ ap (λ x. united_by one room n len x (get_or h 2 0) (get_or h 3 0) (drop i r)) b
+      ∙ ap (λ x. united_by one room n len head x (get_or h 3 0) (drop i r)) c
+      ∙ ap (λ x. united_by one room n len head count x (drop i r)) d
+
+-- ---- path 2
+
+pub kind-tabled : (path depth : ℕ) (inner : Bool) → path ≡ 2 → kind path inner depth ≡ Tabled
+unfolding kind
+kind-tabled path depth inner is = ap (λ p. kind p inner depth) is
+
+pub tabled-is : (one : ℕ → List ℕ → Option Done) (r l h : List ℕ) (room n i : ℕ) → h ≡ (numbers 6 l).bytes → (numbers 6 l).rest ≡ drop i r →
+    tabled one room n l ≡ follow (tables.shape h n) (λ s. tabled_by one room n s (drop i r))
+tabled-is one r l h room n i eh er =
+    ap (λ h. follow (tables.shape h n) (λ s. tabled_by one room n s (numbers 6 l).rest)) (sym eh) ∙ ap (λ l. follow (tables.shape h n) (λ s. tabled_by one room n s l)) er
+
+pub tabled-gave : (one : ℕ → List ℕ → Option Done) (r d x old new : List ℕ) (room n i j k e : ℕ) (s : Shape) (o : Odd) →
+    tables.odd s (drop i r) ≡ Some (o, drop j r) → Gives (one (n - s.rows * (s.w * s.count)) (drop j r)) r d k → tables.table s o room (drop k r) ≡ Some (x, drop e r) →
+    e ≤ length r → new ≡ old ++ around s.head x d → Gave (tabled_by one room n s (drop i r)) r e old new
+tabled-gave one r d x old new room n i j k e s o eo gd ex within added =
+    let last : List ℕ → List ℕ × List ℕ → Option Done = λ d x. Some (record { bytes = around s.head x.0 d; rest = x.1 }) in
+    (within, (around s.head x d,
+     ap (λ x. follow x (λ o. follow (one (n - s.rows * (s.w * s.count)) o.1) (λ d. follow (tables.table s o.0 room d.rest) (last d.bytes)))) eo
+       ∙ ap (λ x. follow x (λ d. follow (tables.table s o room d.rest) (last d.bytes))) gd.1 ∙ ap (λ x. follow x (last d)) ex, added))
+
+-- ---- path 3
+
+pub kind-pictured : (path depth : ℕ) (inner : Bool) → path ≡ 3 → kind path inner depth ≡ Pictured
+unfolding kind
+kind-pictured path depth inner is = ap (λ p. kind p inner depth) is
+
+pub pictured-is : (one : ℕ → List ℕ → Option Done) (r l h : List ℕ) (n i : ℕ) → h ≡ (numbers 5 l).bytes → (numbers 5 l).rest ≡ drop i r →
+    pictured one n l ≡ follow (grid.shape h n) (λ s. pictured_by one n s (drop i r))
+pictured-is one r l h n i eh er =
+    ap (λ h. follow (grid.shape h n) (λ s. pictured_by one n s (numbers 5 l).rest)) (sym eh) ∙ ap (λ l. follow (grid.shape h n) (λ s. pictured_by one n s l)) er
+
+pub pictured-gave : (one : ℕ → List ℕ → Option Done) (r d x old new : List ℕ) (n i k e : ℕ) (s : grid_types.Shape) →
+    Gives (one (n - s.rows * (s.w * (s.count * s.wide))) (drop i r)) r d k → grid.pixels s (drop k r) ≡ Some (x, drop e r) → e ≤ length r → new ≡ old ++ around s.head x d →
+    Gave (pictured_by one n s (drop i r)) r e old new
+pictured-gave one r d x old new n i k e s gd ex within added =
+    let last : List ℕ → List ℕ × List ℕ → Option Done = λ d x. Some (record { bytes = around s.head x.0 d; rest = x.1 }) in
+    (within, (around s.head x d, ap (λ x. follow x (λ d. follow (grid.pixels s d.rest) (last d.bytes))) gd.1 ∙ ap (λ x. follow x (last d)) ex, added))
+
+-- ---- path 14
+
+pub rows-is : (r : List ℕ) (at l i n : ℕ) → l ≡ value (drop at r) → i ≡ at + (number (drop at r)).used →
+    rows n (drop at r) ≡ when (leb 8 l && leb l 1024) (coded (bitmaps.decoded l n) (drop i r))
+rows-is r at l i n el ei =
+    ap (λ l. when (leb 8 l && leb l 1024) (coded (bitmaps.decoded l n) (after (drop at r)))) (sym el)
+      ∙ ap (λ x. when (leb 8 l && leb l 1024) (coded (bitmaps.decoded l n) x)) (after-at r at i ei)
+
+pub rows-bad : (r : List ℕ) (at l i n : ℕ) → l ≡ value (drop at r) → i ≡ at + (number (drop at r)).used → (l < 8) ⊎ (1024 < l) → rows n (drop at r) ≡ None
+rows-bad r at l i n el ei why =
+    rows-is r at l i n el ei
+      ∙ when-false _ _
+          (elim why [
+            | inl less ↦ left-false (leb 8 l) (leb l 1024) ((leb-eq-false_iff 8 l).1 less)
+            | inr more ↦ right-false (leb 8 l) (leb l 1024) ((leb-eq-false_iff l 1024).1 more)
+            ])
+
+pub rows-open : (r : List ℕ) (at l i n : ℕ) → l ≡ value (drop at r) → i ≡ at + (number (drop at r)).used → 8 ≤ l → l ≤ 1024 →
+    rows n (drop at r) ≡ coded (bitmaps.decoded l n) (drop i r)
+rows-open r at l i n el ei lo hi =
+    rows-is r at l i n el ei ∙ when-true _ _ (both-true (leb 8 l) (leb l 1024) ((leb-eq-true_iff 8 l).1 lo) ((leb-eq-true_iff l 1024).1 hi))
+
+-- ---- path 26
+
+-- After some pieces: `some` is what they gave, k are left, `rest` bytes together, and the next one is at pos.
+pub record Cutting (one : ℕ → List ℕ → Option Done) (r : List ℕ) (n count start : ℕ) (old out : List ℕ) (k pos rest : ℕ) : Type 0 where
+  pub within : pos ≤ length r
+  pub some : List ℕ
+  pub added : out ≡ old ++ some
+  pub same : before some (pieces one k rest (drop pos r)) ≡ pieces one count n (drop start r)
+
+pub cutting-start : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (n count start : ℕ) (old : List ℕ) → start ≤ length r →
+    Cutting one r n count start old old count start n
+cutting-start one r n count start old le =
+    record { within = le; some = []; added = sym (append-nil old); same = before-nothing (pieces one count n (drop start r)) }
+
+-- What the next piece is, by the numbers that the code reads.
+pub record Piece (r : List ℕ) (pos len i size j : ℕ) : Type 0 where
+  pub long : len ≡ value (drop pos r)
+  pub first : i ≡ pos + (number (drop pos r)).used
+  pub packed : size ≡ value (drop i r)
+  pub second : j ≡ i + (number (drop i r)).used
+
+pub piece-next : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (pos len i size j k rest : ℕ) → Piece r pos len i size j → 0 < k →
+    pieces one k rest (drop pos r) ≡
+      when (leb 1 len && leb len rest)
+        (when (leb size (length r - j))
+          (when (leb 1 (k - 1) || eqb len rest)
+            (follow (one len (take size (drop j r))) (λ d. before d.bytes (pieces one (k - 1) (rest - len) (drop (j + size) r))))))
+piece-next one r pos len i size j k rest p lt =
+    let q = k - 1 in
+    let go : (a s : ℕ) (t : List ℕ) → List ℕ → Option Done = λ a s t u.
+          when (leb 1 a && leb a rest)
+            (when (leb s (length t))
+              (when (leb 1 q || eqb a rest) (follow (one a (take s t)) (λ d. before d.bytes (pieces one q (rest - a) u))))) in
+    let one_more : after (drop pos r) ≡ drop i r = after-at r pos i p.first in
+    let two_more : after (after (drop pos r)) ≡ drop j r = ap after one_more ∙ after-at r i j p.second in
+    ap (λ m. pieces one m rest (drop pos r)) (let e : k ≡ suc q = omega lt in e)
+      ∙ ap (λ a. go a (value (after (drop pos r))) (after (after (drop pos r))) (drop (value (after (drop pos r))) (after (after (drop pos r))))) (sym p.long)
+      ∙ ap (λ s. go len s (after (after (drop pos r))) (drop s (after (after (drop pos r))))) (ap value one_more ∙ sym p.packed)
+      ∙ ap (λ t. go len size t (drop size t)) two_more
+      ∙ ap (go len size (drop j r)) (drop-drop size j r)
+      ∙ ap (λ m. when (leb 1 len && leb len rest)
+          (when (leb size m) (when (leb 1 q || eqb len rest) (follow (one len (take size (drop j r))) (λ d. before d.bytes (pieces one q (rest - len) (drop (j + size) r)))))))
+          (length-drop j r)
+
+-- Where the code stops in the middle, there is nothing.
+pub cutting-none : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (n count start : ℕ) (old out : List ℕ) (k pos rest : ℕ) →
+    Cutting one r n count start old out k pos rest → pieces one k rest (drop pos r) ≡ None → pieces one count n (drop start r) ≡ None
+cutting-none one r n count start old out k pos rest c e = sym c.same ∙ ap (before c.some) e
+
+pub piece-length : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (pos len i size j k rest : ℕ) → Piece r pos len i size j → 0 < k →
+    (len < 1) ⊎ (rest < len) → pieces one k rest (drop pos r) ≡ None
+piece-length one r pos len i size j k rest p lt why =
+    piece-next one r pos len i size j k rest p lt
+      ∙ when-false _ _
+          (elim why [
+            | inl few ↦ left-false (leb 1 len) (leb len rest) ((leb-eq-false_iff 1 len).1 few)
+            | inr more ↦ right-false (leb 1 len) (leb len rest) ((leb-eq-false_iff len rest).1 more)
+            ])
+
+pub piece-size : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (pos len i size j k rest : ℕ) → Piece r pos len i size j → 0 < k →
+    length r - j < size → pieces one k rest (drop pos r) ≡ None
+piece-size one r pos len i size j k rest p lt more =
+    piece-next one r pos len i size j k rest p lt
+      ∙ ap (when (leb 1 len && leb len rest)) (when-false _ _ ((leb-eq-false_iff size (length r - j)).1 more))
+      ∙ when-none (leb 1 len && leb len rest)
+
+pub piece-last : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (pos len i size j k rest : ℕ) → Piece r pos len i size j → k ≡ 1 →
+    len ≢ rest → pieces one k rest (drop pos r) ≡ None
+piece-last one r pos len i size j k rest p last ne =
+    let no : leb 1 (k - 1) || eqb len rest ≡ false =
+          ap (λ b. b || eqb len rest) ((leb-eq-false_iff 1 (k - 1)).1 (omega last)) ∙ (eqb-eq-false_iff len rest).1 ne in
+    piece-next one r pos len i size j k rest p (omega last)
+      ∙ ap (when (leb 1 len && leb len rest)) (ap (when (leb size (length r - j))) (when-false _ _ no) ∙ when-none (leb size (length r - j)))
+      ∙ when-none (leb 1 len && leb len rest)
+
+pub piece-bad : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (pos len i size j k rest : ℕ) → Piece r pos len i size j → 0 < k →
+    one len (take size (drop j r)) ≡ None → pieces one k rest (drop pos r) ≡ None
+piece-bad one r pos len i size j k rest p lt none =
+    let last = leb 1 (k - 1) || eqb len rest in
+    piece-next one r pos len i size j k rest p lt
+      ∙ ap (when (leb 1 len && leb len rest))
+          (ap (when (leb size (length r - j)))
+              (ap (λ x. when last (follow x (λ d. before d.bytes (pieces one (k - 1) (rest - len) (drop (j + size) r))))) none ∙ when-none last)
+            ∙ when-none (leb size (length r - j)))
+      ∙ when-none (leb 1 len && leb len rest)
+
+pub or-true : (a b : Bool) → (a ≡ true) ⊎ (b ≡ true) → a || b ≡ true
+or-true true b w = refl
+or-true false b (inl p) = absurd (cc p)
+or-true false b (inr p) = p
+
+pub cutting-step : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (n count start : ℕ) (old out : List ℕ) (k pos rest len i size j e : ℕ)
+    (slice out' : List ℕ) (k' pos' rest' : ℕ) →
+    Cutting one r n count start old out k pos rest → Piece r pos len i size j → 0 < k → 1 ≤ len → len ≤ rest → j ≤ length r → size ≤ length r - j →
+    (k ≢ 1) ⊎ (len ≡ rest) → slice ≡ take size (drop j r) → Gave (one len slice) slice e out out' →
+    k' ≡ k - 1 → pos' ≡ j + size → rest' ≡ rest - len → Cutting one r n count start old out' k' pos' rest'
+cutting-step one r n count start old out k pos rest len i size j e slice out' k' pos' rest' c p lt some fits at room last es gave ek ep er =
+    let d = gave.1.0 in
+    let ok : leb 1 (k - 1) || eqb len rest ≡ true =
+          or-true (leb 1 (k - 1)) (eqb len rest)
+            (elim last [
+              | inl ne ↦ inl ((leb-eq-true_iff 1 (k - 1)).1 (omega (ne, lt)))
+              | inr is ↦ inr ((eqb-eq-true_iff len rest).1 is)
+              ]) in
+    let next : pieces one k rest (drop pos r) ≡ before d (pieces one k' rest' (drop pos' r)) =
+          piece-next one r pos len i size j k rest p lt
+            ∙ when-true _ _ (both-true (leb 1 len) (leb len rest) ((leb-eq-true_iff 1 len).1 some) ((leb-eq-true_iff len rest).1 fits))
+            ∙ when-true _ _ ((leb-eq-true_iff size (length r - j)).1 room)
+            ∙ when-true _ _ ok
+            ∙ ap (λ x. follow x (λ d. before d.bytes (pieces one (k - 1) (rest - len) (drop (j + size) r)))) (ap (one len) (sym es) ∙ gave.1.1)
+            ∙ ap (λ m. before d (pieces one m (rest - len) (drop (j + size) r))) (sym ek)
+            ∙ ap (λ m. before d (pieces one k' m (drop (j + size) r))) (sym er)
+            ∙ ap (λ m. before d (pieces one k' rest' (drop m r))) (sym ep) in
+    record {
+      within = omega (ep, at, room);
+      some = c.some ++ d;
+      added = gave.1.2 ∙ ap (λ x. x ++ d) c.added ∙ append_assoc old c.some d;
+      same = sym (before-before c.some d (pieces one k' rest' (drop pos' r))) ∙ ap (before c.some) (sym next) ∙ c.same;
+    }
+
+pub cut-is : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (at count start n : ℕ) → count ≡ value (drop at r) →
+    start ≡ at + (number (drop at r)).used → cut one n (drop at r) ≡ when (leb 2 count && leb count 1024) (pieces one count n (drop start r))
+cut-is one r at count start n ec es =
+    ap (λ c. when (leb 2 c && leb c 1024) (pieces one c n (after (drop at r)))) (sym ec)
+      ∙ ap (λ x. when (leb 2 count && leb count 1024) (pieces one count n x)) (after-at r at start es)
+
+pub cut-count : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (at count start n : ℕ) → count ≡ value (drop at r) →
+    start ≡ at + (number (drop at r)).used → (count < 2) ⊎ (1024 < count) → cut one n (drop at r) ≡ None
+cut-count one r at count start n ec es why =
+    cut-is one r at count start n ec es
+      ∙ when-false _ _
+          (elim why [
+            | inl few ↦ left-false (leb 2 count) (leb count 1024) ((leb-eq-false_iff 2 count).1 few)
+            | inr more ↦ right-false (leb 2 count) (leb count 1024) ((leb-eq-false_iff count 1024).1 more)
+            ])
+
+pub cut-none : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (at count start n : ℕ) → count ≡ value (drop at r) →
+    start ≡ at + (number (drop at r)).used → pieces one count n (drop start r) ≡ None → cut one n (drop at r) ≡ None
+cut-none one r at count start n ec es none =
+    cut-is one r at count start n ec es ∙ ap (when (leb 2 count && leb count 1024)) none ∙ when-none (leb 2 count && leb count 1024)
+
+pub cutting-end : (one : ℕ → List ℕ → Option Done) (r : List ℕ) (at n count start : ℕ) (old out : List ℕ) (k pos rest : ℕ) →
+    Cutting one r n count start old out k pos rest → k ≤ 0 → count ≡ value (drop at r) → start ≡ at + (number (drop at r)).used →
+    2 ≤ count → count ≤ 1024 → Gave (cut one n (drop at r)) r pos old out
+cutting-end one r at n count start old out k pos rest c none ec es few most =
+    (c.within, (c.some,
+     cut-is one r at count start n ec es
+       ∙ when-true _ _ (both-true (leb 2 count) (leb count 1024) ((leb-eq-true_iff 2 count).1 few) ((leb-eq-true_iff count 1024).1 most))
+       ∙ sym c.same
+       ∙ ap (λ m. before c.some (pieces one m rest (drop pos r))) (let e : k ≡ 0 = omega none in e)
+       ∙ ap (λ x. Some (record { bytes = x; rest = drop pos r })) (append-nil c.some),
+     c.added))
+
+-- ---- path 16
+
+-- Its three numbers, and where the packed data begins.
+pub record Turning (r : List ℕ) (at a i b j c k : ℕ) : Type 0 where
+  pub wide : a ≡ value (drop at r)
+  pub first : i ≡ at + (number (drop at r)).used
+  pub way : b ≡ value (drop i r)
+  pub second : j ≡ i + (number (drop i r)).used
+  pub over : c ≡ value (drop j r)
+  pub third : k ≡ j + (number (drop j r)).used
+
+pub turn-is : (one : ℕ → ℕ → List ℕ → Option Done) (r : List ℕ) (at a i b j c k n room : ℕ) → Turning r at a i b j c k → turn one room n (drop at r) ≡
+    when (word (a % 4294967296) && (ltb (c % 4294967296) (a % 4294967296) && (leb (c % 4294967296) n && leb n room)))
+      (follow (one (room - n) n (drop k r)) (λ d. Some (record { bytes = turned (a % 4294967296) (eqb (b % 2) 1) (c % 4294967296) d.bytes; rest = d.rest })))
+turn-is one r at a i b j c k n room t =
+    let go : ℕ → ℕ → ℕ → List ℕ → Option Done = λ a b c l.
+          when (word (a % 4294967296) && (ltb (c % 4294967296) (a % 4294967296) && (leb (c % 4294967296) n && leb n room)))
+            (follow (one (room - n) n l) (λ d. Some (record { bytes = turned (a % 4294967296) (eqb (b % 2) 1) (c % 4294967296) d.bytes; rest = d.rest }))) in
+    let l = drop at r in
+    let one_more : after l ≡ drop i r = after-at r at i t.first in
+    let two_more : after (after l) ≡ drop j r = ap after one_more ∙ after-at r i j t.second in
+    let three_more : after (after (after l)) ≡ drop k r = ap after two_more ∙ after-at r j k t.third in
+    ap (λ a. go a (value (after l)) (value (after (after l))) (after (after (after l)))) (sym t.wide)
+      ∙ ap (λ b. go a b (value (after (after l))) (after (after (after l)))) (ap value one_more ∙ sym t.way)
+      ∙ ap (λ c. go a b c (after (after (after l)))) (ap value two_more ∙ sym t.over)
+      ∙ ap (go a b c) three_more
+
+pub turn-refused : (one : ℕ → ℕ → List ℕ → Option Done) (r : List ℕ) (at a i b j c k n room w skip : ℕ) → Turning r at a i b j c k → w ≡ a % 4294967296 →
+    skip ≡ c % 4294967296 → (word w ≡ false) ⊎ ((w ≤ skip) ⊎ ((n < skip) ⊎ (room < n))) → turn one room n (drop at r) ≡ None
+turn-refused one r at a i b j c k n room w skip t ew es why =
+    turn-is one r at a i b j c k n room t
+      ∙ when-false _ _
+          (ap (λ w. word w && (ltb (c % 4294967296) w && (leb (c % 4294967296) n && leb n room))) (sym ew)
+            ∙ ap (λ s. word w && (ltb s w && (leb s n && leb n room))) (sym es)
+            ∙ elim why [
+              | inl other ↦ left-false (word w) (ltb skip w && (leb skip n && leb n room)) other
+              | inr (inl far) ↦ right-false (word w) (ltb skip w && (leb skip n && leb n room)) (left-false (ltb skip w) (leb skip n && leb n room) ((ltb-eq-false_iff skip w).1 far))
+              | inr (inr (inl long)) ↦
+                  right-false (word w) (ltb skip w && (leb skip n && leb n room))
+                    (right-false (ltb skip w) (leb skip n && leb n room) (left-false (leb skip n) (leb n room) ((leb-eq-false_iff skip n).1 long)))
+              | inr (inr (inr much)) ↦
+                  right-false (word w) (ltb skip w && (leb skip n && leb n room))
+                    (right-false (ltb skip w) (leb skip n && leb n room) (right-false (leb skip n) (leb n room) ((leb-eq-false_iff n room).1 much)))
+              ])
+
+pub turn-goes : (one : ℕ → ℕ → List ℕ → Option Done) (r : List ℕ) (at a i b j c k n room w skip : ℕ) → Turning r at a i b j c k → w ≡ a % 4294967296 →
+    skip ≡ c % 4294967296 → word w ≡ true → skip < w → skip ≤ n → n ≤ room → turn one room n (drop at r) ≡
+      follow (one (room - n) n (drop k r)) (λ d. Some (record { bytes = turned w (eqb (b % 2) 1) skip d.bytes; rest = d.rest }))
+turn-goes one r at a i b j c k n room w skip t ew es wide lt le has =
+    let go : ℕ → ℕ → Option Done = λ w s.
+          when (word w && (ltb s w && (leb s n && leb n room))) (follow (one (room - n) n (drop k r)) (λ d. Some (record { bytes = turned w (eqb (b % 2) 1) s d.bytes; rest = d.rest }))) in
+    turn-is one r at a i b j c k n room t
+      ∙ ap (λ w. go w (c % 4294967296)) (sym ew)
+      ∙ ap (go w) (sym es)
+      ∙ when-true _ _ (both-true (word w) _ wide (both-true (ltb skip w) _ ((ltb-eq-true_iff skip w).1 lt) (both-true (leb skip n) (leb n room) ((leb-eq-true_iff skip n).1 le) ((leb-eq-true_iff n room).1 has))))
+
+pub turn-gave : (one : ℕ → ℕ → List ℕ → Option Done) (r : List ℕ) (at a i b j c k n room w skip e : ℕ) (swap : Bool) (old new d : List ℕ) →
+    Turning r at a i b j c k → w ≡ a % 4294967296 → skip ≡ c % 4294967296 → word w ≡ true → skip < w → skip ≤ n → n ≤ room → swap ≡ eqb (b % 2) 1 →
+    Gave (one (room - n) n (drop k r)) r e [] d → new ≡ old ++ turned w swap skip d → Gave (turn one room n (drop at r)) r e old new
+turn-gave one r at a i b j c k n room w skip e swap old new d t ew es wide lt le has eb gave en =
+    let same : d ≡ gave.1.0 = gave.1.2 in
+    (gave.0, (turned w swap skip d,
+     turn-goes one r at a i b j c k n room w skip t ew es wide lt le has
+       ∙ ap (λ x. follow x (λ d. Some (record { bytes = turned w (eqb (b % 2) 1) skip d.bytes; rest = d.rest }))) gave.1.1
+       ∙ ap (λ s. Some (record { bytes = turned w s skip gave.1.0; rest = drop e r })) (sym eb)
+       ∙ ap (λ x. Some (record { bytes = turned w swap skip x; rest = drop e r })) (sym same),
+     en))
+
+pub turn-none : (one : ℕ → ℕ → List ℕ → Option Done) (r : List ℕ) (at a i b j c k n room w skip : ℕ) → Turning r at a i b j c k → w ≡ a % 4294967296 →
+    skip ≡ c % 4294967296 → word w ≡ true → skip < w → skip ≤ n → n ≤ room → one (room - n) n (drop k r) ≡ None → turn one room n (drop at r) ≡ None
+turn-none one r at a i b j c k n room w skip t ew es wide lt le has none =
+    turn-goes one r at a i b j c k n room w skip t ew es wide lt le has
+      ∙ ap (λ x. follow x (λ d. Some (record { bytes = turned w (eqb (b % 2) 1) skip d.bytes; rest = d.rest }))) none
+
+pub flipped-step : (w m i : ℕ) (l : List ℕ) → 0 < w → w ≤ m - i → flipped w ((m - i) / w) (drop i l) ≡
+    reverse (take w (drop i l)) ++ flipped w ((m - (i + w)) / w) (drop (i + w) l)
+flipped-step w m i l pos le =
+    ap (λ k. flipped w k (drop i l)) (let e : (m - i) / w ≡ suc ((m - (i + w)) / w) = grind in e)
+      ∙ ap (λ x. reverse (take w (drop i l)) ++ flipped w ((m - (i + w)) / w) x) (drop-drop w i l)
+
+pub flipped-end : (w m i : ℕ) (l : List ℕ) → m - i < w → flipped w ((m - i) / w) (drop i l) ≡ drop i l
+flipped-end w m i l lt = ap (λ k. flipped w k (drop i l)) (let e : (m - i) / w ≡ 0 = grind in e)
+
+pub word-wide : (w : ℕ) → word w ≡ true → (0 < w) × (w ≤ 8)
+word-wide w e = grind
+
+-- ---- all paths
+
+pub body-out : (inner : Bool) (depth room n : ℕ) (l : List ℕ) → body 0 inner depth room n l ≡ None
+unfolding body
+body-out inner depth room n l = refl
+
+pub body-long : (left : ℕ) (inner : Bool) (depth room n : ℕ) (l : List ℕ) → 1073741824 < n → body left inner depth room n l ≡ None
+unfolding body
+body-long zero inner depth room n l lt = refl
+body-long (suc left) inner depth room n l lt = when-false _ _ ((leb-eq-false_iff n 1073741824).1 lt)
+
+pub body-is : (left : ℕ) (inner : Bool) (depth room n : ℕ) (r : List ℕ) (at path i : ℕ) (k : Kind) → left ≢ 0 → n ≤ 1073741824 →
+    path ≡ value (drop at r) → i ≡ at + (number (drop at r)).used → kind path inner depth ≡ k →
+    body left inner depth room n (drop at r) ≡ by (body (left - 1)) k inner depth room n (drop i r)
+unfolding body
+body-is left inner depth room n r at path i k ne le ep ei ek =
+    let q = left - 1 in
+    ap (λ m. body m inner depth room n (drop at r)) (let e : left ≡ suc q = omega ne in e)
+      ∙ when-true _ _ ((leb-eq-true_iff n 1073741824).1 le)
+      ∙ ap (λ p. by (body q) (kind p inner depth) inner depth room n (after (drop at r))) (sym ep)
+      ∙ ap (λ k. by (body q) k inner depth room n (after (drop at r))) ek
+      ∙ ap (by (body q) k inner depth room n) (after-at r at i ei)
+
+pub kind-turned : (path depth : ℕ) (inner : Bool) → path ≡ 16 → depth < 2 → kind path inner depth ≡ Turned
+unfolding kind
+kind-turned path depth inner e top = ap (λ p. kind p inner depth) e ∙ ap (λ b. cond b Turned Refused) ((ltb-eq-true_iff depth 2).1 top)
+
+-- Numbers are turned round at the first two depths only.
+pub kind-top : (path depth : ℕ) (inner : Bool) → kind path inner depth ≡ Turned → depth < 2
+unfolding kind
+kind-top path depth inner e = go (eqb path 0) (eqb path 26 && (eqb depth 0 && not inner)) (eqb path 16) (ltb depth 2) refl e
+  where
+    last : (a b c d f g : Bool) → cond a Few (cond b Bits (cond c Ranked (cond d United (cond f Tabled (cond g Pictured Refused))))) ≡ Turned → depth < 2
+    last true b c d f g e = absurd (cc e)
+    last false true c d f g e = absurd (cc e)
+    last false false true d f g e = absurd (cc e)
+    last false false false true f g e = absurd (cc e)
+    last false false false false true g e = absurd (cc e)
+    last false false false false false true e = absurd (cc e)
+    last false false false false false false e = absurd (cc e)
+    go : (a b c d : Bool) → ltb depth 2 ≡ d →
+        cond a Stored (cond b Cut (cond (c && d) Turned (cond (eqb path 12) Few (cond (eqb path 14) Bits (cond (eqb path 18 && ltb depth 2) Ranked (cond (eqb path 15 && ltb depth 2) United (cond (eqb path 2) Tabled (cond (eqb path 3) Pictured Refused)))))))) ≡ Turned →
+        depth < 2
+    go true b c d is e = absurd (cc e)
+    go false true c d is e = absurd (cc e)
+    go false false true true is e = (ltb-eq-true_iff depth 2).0 is
+    go false false true false is e = last (eqb path 12) (eqb path 14) (eqb path 18 && ltb depth 2) (eqb path 15 && ltb depth 2) (eqb path 2) (eqb path 3) e
+    go false false false d is e = last (eqb path 12) (eqb path 14) (eqb path 18 && ltb depth 2) (eqb path 15 && ltb depth 2) (eqb path 2) (eqb path 3) e
+
+-- ---- a block
+
+pub unpack-short : (most : ℕ) (l : List ℕ) (n at : ℕ) → n ≡ value l → at ≡ (number l).used →
+    (length l < 5) ⊎ ((length l - at < 4) ⊎ (67108864 < n)) → unpack most l ≡ Err NotOurs
+unpack-short most l n at en ea why =
+    ap (λ b. cond b (judged (four (after l) 0) (body 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l)))) (Err NotOurs))
+      (elim why [
+        | inl few ↦ left-false (leb 5 (length l)) _ ((leb-eq-false_iff 5 (length l)).1 few)
+        | inr (inl less) ↦
+            right-false (leb 5 (length l)) _
+              (left-false (leb 4 (length (after l))) _ ((leb-eq-false_iff 4 (length (after l))).1 (omega (length-drop (number l).used l, ea, less))))
+        | inr (inr more) ↦
+            right-false (leb 5 (length l)) _ (right-false (leb 4 (length (after l))) _ ((leb-eq-false_iff (value l) 67108864).1 (omega (en, more))))
+        ])
+
+pub unpack-is : (most : ℕ) (l : List ℕ) (n at sum room : ℕ) → n ≡ value l → at ≡ (number l).used → 5 ≤ length l → 4 ≤ length l - at → n ≤ 67108864 →
+    sum ≡ four l at → room ≡ room_of most n → unpack most l ≡ judged sum (body 64 false 0 room n (drop (at + 4) l))
+unpack-is most l n at sum room en ea big left few es er =
+    let four_is : four (after l) 0 ≡ sum =
+          four-drop l (number l).used 0 ∙ ap (four l) (let e : (number l).used + 0 ≡ at = omega ea in e) ∙ sym es in
+    let rest_is : drop 4 (after l) ≡ drop (at + 4) l = drop-drop 4 (number l).used l ∙ ap (λ i. drop (i + 4) l) (sym ea) in
+    ap (λ b. cond b (judged (four (after l) 0) (body 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l)))) (Err NotOurs))
+        (both-true (leb 5 (length l)) _ ((leb-eq-true_iff 5 (length l)).1 big)
+          (both-true (leb 4 (length (after l))) _ ((leb-eq-true_iff 4 (length (after l))).1 (omega (length-drop (number l).used l, ea, left)))
+            ((leb-eq-true_iff (value l) 67108864).1 (omega (en, few)))))
+      ∙ ap (λ s. judged s (body 64 false 0 (room_of most (value l)) (value l) (drop 4 (after l)))) four_is
+      ∙ ap (λ m. judged sum (body 64 false 0 (room_of most m) m (drop 4 (after l)))) (sym en)
+      ∙ ap (λ x. judged sum (body 64 false 0 (room_of most n) n x)) rest_is
+      ∙ ap (λ m. judged sum (body 64 false 0 m n (drop (at + 4) l))) (sym er)
+
+pub judged-sum : (sum : ℕ) (d rest : List ℕ) → check_sum d ≢ sum → judged sum (Some (record { bytes = d; rest = rest })) ≡ Err Sum
+judged-sum sum d rest ne = ap (λ b. cond b (Ok d) (Err Sum)) ((eqb-eq-false_iff (check_sum d) sum).1 ne)
+
+pub judged-ok : (sum : ℕ) (d rest : List ℕ) → check_sum d ≡ sum → judged sum (Some (record { bytes = d; rest = rest })) ≡ Ok d
+judged-ok sum d rest e = ap (λ b. cond b (Ok d) (Err Sum)) ((eqb-eq-true_iff (check_sum d) sum).1 e)

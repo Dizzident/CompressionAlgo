@@ -21,6 +21,7 @@ _Noreturn static __attribute__((cold, noinline)) void bad_stream(void) {
 static inline void must(int ok) { if (__builtin_expect(!ok, 0)) bad_stream(); }
 static inline void deeper(void) { must(++g_nested <= 16); }         // no encoder nests more than a few
 static int g_short;                   // 1 if there wasn't enough memory
+static __thread int64_t g_held, g_hold_most;             // bytes for what paths hold within a block, see hold()
 static inline void *got(void *p) { if (__builtin_expect(!p, 0)) { g_short = 1; bad_stream(); } return p; }     // for sizes that the stream names
 
 // Sums that damaged or odd data may take out of range: they wrap, the same way everywhere.

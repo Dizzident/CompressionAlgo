@@ -22,9 +22,12 @@
 #ifndef RL_FROM
 #define RL_FROM 4096
 #endif
+#ifndef RL_KEEP
+#define RL_KEEP 20           // log2 of how many fields are remembered, the last ones: 9 MiB. All of them could take 9 times as much as the data, and that for each thread
+#endif
 #define RL_IN static __attribute__((always_inline)) inline
 
-enum { RL_COLS = 200, RL_C = 4, RL_PREV = 254, RL_THIS = 255, RL_BITS = 17, RL_LEAST = 40, RL_NEW = 50, RL_FIRM = 60, RL_WAYS = 5 };
+enum { RL_COLS = 200, RL_C = 4, RL_PREV = 254, RL_THIS = 255, RL_BITS = 17, RL_LEAST = 40, RL_NEW = 50, RL_FIRM = 60, RL_WAYS = 5, RL_KEPT = 1 << RL_KEEP, RL_IN_KEPT = RL_KEPT - 1 };
 typedef struct { uint8_t k, s, score, used; } RlRule;    // the field is that of column s, in the last row with the same in column k; or in this row, or the one before
 typedef struct {
     int on, end, by;                           // what ends a row, and a field
@@ -32,7 +35,7 @@ typedef struct {
     int32_t cnt, row, prev, who;               // fields so far; the first of this row, and of the one before, or -1; the one that this one should be
     int64_t from, ptr;                         // where this field began; where the byte is that should come next, or -1
     uint32_t h, turn;
-    uint32_t *start, *hash; uint8_t *at;       // each field: where it began, what it was, in which column
+    uint32_t *start, *hash; uint8_t *at;       // each of the last RL_KEPT fields: where it began, what it was, in which column
     int32_t *rows, *seen;                      // by column and value: the last such row; by value: the last such field; + 1
     int32_t what[RL_C];                        // the fields that the rules of this column point at, or -1
     RlRule rule[RL_COLS][RL_C];
@@ -44,11 +47,13 @@ RL_IN int rl_ends(int b, int by) {             // does b end a field? by: the by
     const int word = (uint32_t)((b | 32) - 'a') < 26 || (uint32_t)(b - '0') < 10 || b >= 128 || b == '_';
     return !word && b != '.' && b != '-' && b != '/' && b != '+' && b != ' ';
 }
+RL_IN int32_t rl_place(int32_t field) { return field & RL_IN_KEPT; }
+RL_IN size_t rl_room(int64_t n) { return (size_t)(n + 1 < RL_KEPT ? n + 1 : RL_KEPT); }      // for data of n bytes
 static int rl_way(int w) { return w < RL_WAYS - 1 ? ",\t;|"[w] : 0; }
 static void rl_new(Relate *r, int64_t n, int end, int by) {
     memset(r, 0, sizeof *r);
     r->on = 1; r->end = end; r->by = by; r->ptr = -1; r->prev = -1;
-    r->start = got(malloc(4 * (size_t)(n + 1))); r->hash = got(malloc(4 * (size_t)(n + 1))); r->at = got(malloc((size_t)(n + 1)));
+    r->start = got(malloc(4 * rl_room(n))); r->hash = got(malloc(4 * rl_room(n))); r->at = got(malloc(rl_room(n)));
     r->rows = got(calloc(1 << RL_BITS, 4)); r->seen = got(calloc(1 << RL_BITS, 4));
     for (int j = 0; j < RL_C; j++) r->what[j] = -1;
 }
@@ -56,7 +61,7 @@ static void rl_free(Relate *r) { if (r->on) { free(r->start); free(r->hash); fre
 // Goes on from a on its own, for data that ends at n.
 static void rl_fork(Relate *r, const Relate *a, int64_t n) {
     if (!a->on) return;
-    const size_t have = (size_t)a->cnt + 1, all = (size_t)n + 1;
+    const size_t all = rl_room(n), have = rl_room(a->cnt) < all ? rl_room(a->cnt) : all;
     #define COPY(to, size, count, all) r->to = got(malloc((size) * (all))); memcpy(r->to, a->to, (size) * (count))
     COPY(start, 4, have, all); COPY(hash, 4, have, all); COPY(at, 1, have, all); COPY(rows, 4, 1 << RL_BITS, 1 << RL_BITS); COPY(seen, 4, 1 << RL_BITS, 1 << RL_BITS);
     #undef COPY
@@ -66,9 +71,9 @@ static void rl_fork(Relate *r, const Relate *a, int64_t n) {
 static void rl_pick(Relate *r, const uint8_t *buf, int64_t i) {
     const size_t have = (size_t)(i - r->from);
     int best = -1, most = RL_LEAST;
-    for (int j = 0; j < RL_C; j++) if (r->what[j] >= 0 && r->rule[r->col][j].score > most && (!have || !memcmp(buf + r->start[r->what[j]], buf + r->from, have))) { most = r->rule[r->col][j].score; best = j; }
+    for (int j = 0; j < RL_C; j++) if (r->what[j] >= 0 && r->rule[r->col][j].score > most && (!have || !memcmp(buf + r->start[rl_place(r->what[j])], buf + r->from, have))) { most = r->rule[r->col][j].score; best = j; }
     r->who = best < 0 ? -1 : r->what[best];
-    r->ptr = best < 0 ? -1 : (int64_t)r->start[r->who] + (int64_t)have;
+    r->ptr = best < 0 ? -1 : (int64_t)r->start[rl_place(r->who)] + (int64_t)have;
     r->conf = most >> 4;
 }
 static void rl_begin(Relate *r, const uint8_t *buf, int64_t i) {     // a field begins at i
@@ -81,11 +86,11 @@ static void rl_begin(Relate *r, const uint8_t *buf, int64_t i) {     // a field 
         if (q.k == RL_THIS) row = r->row;
         else if (q.k == RL_PREV) row = r->prev;
         else if (q.k < r->col) {
-            const uint32_t v = r->hash[r->row + q.k];
+            const uint32_t v = r->hash[rl_place(r->row + q.k)];
             row = r->rows[rl_hash(v, q.k) >> (32 - RL_BITS)] - 1;
-            if (row >= 0 && (row + q.k >= r->cnt || r->at[row + q.k] != q.k || r->hash[row + q.k] != v)) row = -1;
+            if (row >= 0 && (row <= r->cnt - RL_KEPT || row + q.k >= r->cnt || r->at[rl_place(row + q.k)] != q.k || r->hash[rl_place(row + q.k)] != v)) row = -1;
         }
-        if (row >= 0 && row + q.s < r->cnt && r->at[row + q.s] == q.s) r->what[j] = row + q.s;
+        if (row >= 0 && row + q.s < r->cnt && r->at[rl_place(row + q.s)] == q.s) r->what[j] = row + q.s;
     }
     rl_pick(r, buf, i);
 }
@@ -102,31 +107,31 @@ static void rl_offer(Relate *r, int k, int s) {     // a rule that would have be
 static __attribute__((noinline)) void rl_done(Relate *r, const uint8_t *buf, int64_t i, int b) {     // byte i, b, ended a field
     const int c = r->col, me = r->cnt++;
     const uint32_t v = r->h;
-    r->start[me] = (uint32_t)r->from; r->hash[me] = v; r->at[me] = (uint8_t)c;
+    r->start[rl_place(me)] = (uint32_t)r->from; r->hash[rl_place(me)] = v; r->at[rl_place(me)] = (uint8_t)c;
     int right = 0;
     for (int j = 0; j < RL_C; j++) if (r->what[j] >= 0) {
         uint8_t *const s = &r->rule[c][j].score;
-        if (r->hash[r->what[j]] == v) { *s = (uint8_t)(*s + ((255 - *s + 7) >> 3)); right = 1; }
+        if (r->hash[rl_place(r->what[j])] == v) { *s = (uint8_t)(*s + ((255 - *s + 7) >> 3)); right = 1; }
         else *s = (uint8_t)(*s - ((*s + 3) >> 2));
     }
     if (i > r->from) {
         int32_t *const slot = &r->seen[rl_hash(v, RL_COLS) >> (32 - RL_BITS)];
         const int32_t q = *slot - 1;
         *slot = me + 1;
-        if (!right && q >= 0 && r->hash[q] == v) {
-            const int s = r->at[q];
+        if (!right && q >= 0 && q - RL_COLS > me - RL_KEPT && r->hash[rl_place(q)] == v) {      // its whole row is remembered
+            const int s = r->at[rl_place(q)];
             const int32_t row = q - s;
             if (row == r->row) rl_offer(r, RL_THIS, s);
             else {
                 if (row == r->prev) rl_offer(r, RL_PREV, s);
                 int m = 0, key = -1;                      // one of the columns that agree, each as likely
-                for (int k = 0; k < c; k++) if (r->hash[r->row + k] && r->hash[row + k] == r->hash[r->row + k] && r->at[row + k] == k) { m++; if ((r->turn++ * 0x9E3779B1u >> 16) % (unsigned)m == 0) key = k; }
+                for (int k = 0; k < c; k++) if (r->hash[rl_place(r->row + k)] && r->hash[rl_place(row + k)] == r->hash[rl_place(r->row + k)] && r->at[rl_place(row + k)] == k) { m++; if ((r->turn++ * 0x9E3779B1u >> 16) % (unsigned)m == 0) key = k; }
                 if (key >= 0) rl_offer(r, key, s);
             }
         }
     }
     if (b == r->end || c == RL_COLS - 1) {
-        for (int k = 0; k <= c; k++) if (r->hash[r->row + k]) r->rows[rl_hash(r->hash[r->row + k], (uint32_t)k) >> (32 - RL_BITS)] = r->row + 1;
+        for (int k = 0; k <= c; k++) if (r->hash[rl_place(r->row + k)]) r->rows[rl_hash(r->hash[rl_place(r->row + k)], (uint32_t)k) >> (32 - RL_BITS)] = r->row + 1;
         r->prev = r->row; r->cols = c + 1; r->row = r->cnt; r->col = 0;
     } else r->col++;
     rl_begin(r, buf, i + 1);

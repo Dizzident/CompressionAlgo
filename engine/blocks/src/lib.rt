@@ -10,6 +10,7 @@
 //! first, and all bytes but the last have 128 added.
 
 ghost { from native.List use drop, take };
+ghost { from std.List use reverse };
 
 /// Where the packed file is read from.
 pub trait Source {
@@ -150,7 +151,8 @@ fn block(w: &[u8], n: u64, count: u64, k: u64, pos: u64, len: u64) -> Result<Blo
     }
     let (length, i) = number(w, i);
     let from_k = from(n, count, k);
-    if length != from(n, count, k + 1) - from_k || w.len() - i < 4 {
+    // No block takes less than 32 MiB and 8 bytes for each of its own.
+    if length != from(n, count, k + 1) - from_k || w.len() - i < 4 || mib <= 32 || length >= (mib - 32) * 131072 {
         return Err(Fault::Damaged);
     }
     Ok(Block { from: from_k, length, at, size, sum: four(w, i), mib: mib as u32 })
@@ -173,7 +175,7 @@ fn head(w: &[u8]) -> Option<Head>
     }
     let (n, i) = number(w, 4);
     let (count, i) = number(w, i);
-    if count < 2 || count > n || n >= 1 << 63 || (n - 1) / count >= 1 << 30 {
+    if count < 2 || count > n || n >= 1 << 63 || (n - 1) / count >= 1 << 26 {
         return None;
     }
     Some(Head { n, count, pos: i as u64 })
@@ -195,6 +197,17 @@ pub fn join(all: &mut Vec<u8>, more: &[u8])
 {
     for &x in more {
         all.push(x);
+    }
+}
+
+/// Puts the bytes of d behind those of `out`, in the other order.
+pub fn backwards(d: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ reverse d.now }
+{
+    let mut j = d.len();
+    'back: while j > 0 {
+        j -= 1;
+        out.push(d[j]);
     }
 }
 
@@ -263,11 +276,11 @@ pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
 
 /// What unpacks the inside of a block.
 pub trait Inside {
-    ghost gives: { Self → List ℕ → Option (List ℕ) };
+    ghost gives: { Self → ℕ → List ℕ → Option (List ℕ) };
 
-    /// `None` if it can't be unpacked.
-    fn unpack(&self, packed: &[u8]) -> Option<Vec<u8>>
-        ensures { result ≡ gives self.now packed.now };
+    /// `None` if it can't be unpacked, or not while holding at most `most` bytes besides what comes out.
+    fn unpack(&self, packed: &[u8], most: u64) -> Option<Vec<u8>>
+        ensures { result ≡ gives self.now most packed.now };
 }
 
 /// The file that was packed. Nothing comes out unless all of it is there, and each block is as long as it should be and has its checksum.
@@ -286,7 +299,7 @@ pub fn restore<S: Source, I: Inside>(s: &S, inside: &I) -> Result<Vec<u8>, Fault
             Some(p) => p,
             None => return Err(Fault::Unread),
         };
-        let piece = match inside.unpack(&packed) {
+        let piece = match inside.unpack(&packed, b.mib as u64 * 1048576) {
             Some(d) => d,
             None => return Err(Fault::Damaged),
         };

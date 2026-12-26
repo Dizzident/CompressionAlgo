@@ -2,7 +2,7 @@
 
 from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
 from Rattle.blocks.specs.Format use
-    AllIn, behind, block, byte_at, bytes4, check_sum, checked, closed, closes, eight, eight-is, ended, few, fine, follow, Found, four, four-is, from_k, head, heads, Heads, In, joined, many, mix, mix-is, mixed, Num, num, number, ours, piece_of, pieces, pieces_of, sizes, sums, restored, table, takes, unpacked, walk, when, window
+    AllIn, after, behind, block, byte_at, bytes4, check_sum, checked, closed, closes, eight, eight-is, ended, few, fine, follow, Found, four, four-is, from_k, head, heads, Heads, In, joined, many, mix, mix-is, mixed, Num, num, number, ours, piece_of, pieces, pieces_of, sizes, sums, restored, table, takes, unpacked, walk, when, window
 from Rattle.blocks.types use Block, Head, Piece, Table
 from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
@@ -267,6 +267,10 @@ number-inside (suc f) s (c ∷ l) = go (number-inside f (s + 7) l) (leb 128 c)
     go ih true = omega ih
     go ih false = omega
 
+-- After the number at `at` comes what is at `next`.
+pub after-at : (r : List ℕ) (at next : ℕ) → next ≡ at + (number (drop at r)).used → after (drop at r) ≡ drop next r
+after-at r at next e = drop-drop (number (drop at r)).used at r ∙ ap (λ i. drop i r) (sym e)
+
 pub opened : {A : Type 0} (b : Bool) (x : Option A) (v : A) → when b x ≡ Some v → (b ≡ true) × (x ≡ Some v)
 opened true x v e = (refl, e)
 opened false x v e = absurd (cc e)
@@ -286,6 +290,7 @@ pub record Placed (b : Block) (n count k pos len : ℕ) : Type 0 where
   pub inside : b.at + b.size ≤ len
   pub size : 5 ≤ b.size
   pub mib : b.mib ≤ 1048576
+  pub claim : 33554432 + 8 * b.length < b.mib * 1048576
 
 pub block-placed : (n count k pos len : ℕ) (w : List ℕ) (b : Block) → length w ≤ len - pos → pos ≤ len →
     block n count k pos len w ≡ Some b → Placed b n count k pos len
@@ -296,7 +301,8 @@ block-placed n count k pos len w b lw lp e =
     let two = opened _ _ b small.1 in
     let three = opened _ _ b two.1 in
     let four' = opened _ _ b three.1 in
-    let is = some-same _ b four'.1 in
+    let five = opened _ _ b four'.1 in
+    let is = some-same _ b five.1 in
     let big : 5 ≤ h.size = (leb-eq-true_iff 5 h.size).0 (and-both _ _ one.0).0 in
     let fits : h.size ≤ len - (pos + h.inner) = (leb-eq-true_iff h.size (len - (pos + h.inner))).0 two.0 in
     let exact : h.whole ≡ from_k n count (k + 1) - from_k n count k = (eqb-eq-true_iff h.whole _).0 three.0 in
@@ -310,6 +316,7 @@ block-placed n count k pos len w b lw lp e =
       inside = omega (ap (λ b. b.at) is, ap (λ b. b.size) is, fits, in_a, in_b, lw, lp, big);
       size = omega (ap (λ b. b.size) is, big);
       mib = omega (ap (λ b. b.mib) is, (leb-eq-true_iff h.mib 1048576).0 small.0);
+      claim = omega (ap (λ b. b.mib) is, ap (λ b. b.length) is, (ltb-eq-true_iff (33554432 + 8 * h.whole) (h.mib * 1048576)).0 five.0);
     }
 
 pub when-true : {A : Type 0} (b : Bool) (x : Option A) → b ≡ true → when b x ≡ x
@@ -672,8 +679,8 @@ pub before-nothing : (x : Option (List ℕ)) → before [] x ≡ x
 before-nothing None = refl
 before-nothing (Some r) = refl
 
-pub unpacked-step : (gives : List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) (d : List ℕ) → bl ≡ b ∷ rest →
-    gives (take b.size (drop b.at l)) ≡ Some d → length d ≡ b.length → check_sum d ≡ b.sum →
+pub unpacked-step : (gives : ℕ → List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) (d : List ℕ) → bl ≡ b ∷ rest →
+    gives (b.mib * 1048576) (take b.size (drop b.at l)) ≡ Some d → length d ≡ b.length → check_sum d ≡ b.sum →
     before (out ++ d) (unpacked gives l rest) ≡ before out (unpacked gives l bl)
 unfolding unpacked
 unpacked-step gives l out bl b rest d e is long sum =
@@ -685,8 +692,8 @@ unpacked-step gives l out bl b rest d e is long sum =
               ∙ when-true _ _
                   (ap (λ t. t && eqb (check_sum d) b.sum) ((eqb-eq-true_iff (length d) b.length).1 long) ∙ (eqb-eq-true_iff (check_sum d) b.sum).1 sum)))
 
-pub unpacked-stuck : (gives : List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) → bl ≡ b ∷ rest →
-    (gives (take b.size (drop b.at l)) ≡ None) ⊎ ((d : List ℕ) × (gives (take b.size (drop b.at l)) ≡ Some d) × ((length d ≢ b.length) ⊎ (check_sum d ≢ b.sum))) →
+pub unpacked-stuck : (gives : ℕ → List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) → bl ≡ b ∷ rest →
+    (gives (b.mib * 1048576) (take b.size (drop b.at l)) ≡ None) ⊎ ((d : List ℕ) × (gives (b.mib * 1048576) (take b.size (drop b.at l)) ≡ Some d) × ((length d ≢ b.length) ⊎ (check_sum d ≢ b.sum))) →
     before out (unpacked gives l bl) ≡ None
 unfolding unpacked
 unpacked-stuck gives l out bl b rest e (inl none) =
@@ -707,14 +714,14 @@ unpacked-stuck gives l out bl b rest e (inr (d, is, why)) =
     and-false true = refl
     and-false false = refl
 
-pub unpacked-end : (gives : List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) → bl ≡ [] → before out (unpacked gives l bl) ≡ Some out
+pub unpacked-end : (gives : ℕ → List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) → bl ≡ [] → before out (unpacked gives l bl) ≡ Some out
 unfolding unpacked
 unpacked-end gives l out bl e = ap (λ x. before out (unpacked gives l x)) e ∙ ap Some (append-nil out)
 
-pub restored-is : (gives : List ℕ → Option (List ℕ)) (l : List ℕ) (t : Table) → table l ≡ Some t → restored gives l ≡ unpacked gives l t.blocks
+pub restored-is : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) (t : Table) → table l ≡ Some t → restored gives l ≡ unpacked gives l t.blocks
 unfolding restored
 restored-is gives l t e = ap (λ x. follow x (λ t. unpacked gives l t.blocks)) e
 
-pub restored-none : (gives : List ℕ → Option (List ℕ)) (l : List ℕ) → table l ≡ None → restored gives l ≡ None
+pub restored-none : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) → table l ≡ None → restored gives l ≡ None
 unfolding restored
 restored-none gives l e = ap (λ x. follow x (λ t. unpacked gives l t.blocks)) e

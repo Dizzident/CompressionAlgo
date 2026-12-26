@@ -1,0 +1,597 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next as drop-next
+from Rattle.units.crate.needs use
+    column-returns-clause-given-goal, column-returns-then-len-lt8-clause-refused-goal, column-returns-then-not-can-clause-refused-goal,
+    columns-more-preserved-goal, columns-returns-clause-given-goal,
+    copy-returns-clause-given-goal, one_record-overflow_add-from-goal, one_record-prove-goal, one_record-returns-clause-given-goal, per-prove-goal,
+    give-sequel-requires-clause-room-goal, per-overflow_add-all-goal, per-overflow_add-all-2-goal, per-overflow_add-all-3-goal, per-overflow_add-from-goal, per-overflow_add-result-goal, per-returns-clause-most-goal, sequel-returns-goal, woven-numbers-preserved-goal,
+    field-returns-clause-given-goal, field-returns-then-v-wrapping_add-2-clause-given-goal, field-returns-then-v-wrapping_add-clause-given-goal,
+    read-returns-clause-steps-goal, read-returns-clause-whole-goal, read-returns-then-not-off-clause-whole-goal, near-not_nan_div-y-goal, near-not_nan_mul-y-goal, near-returns-goal, past-returns-goal
+use Rattle.units.specs as specs
+from Rattle.units.specs use HALF, LIMIT, ONE
+use Rattle.units.types as types
+from Rattle.units.specs use IsUnit, float, loaded, narrow, near, past, ratio, times
+from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Prim.Native.Nat use min, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, not, refl, take, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from RattleIeee.Arithmetic use add, div, mul, sub, unlike
+from RattleIeee.Bits use hid, of_bits, to_bits
+from RattleIeee.Round use size
+from RattleTriples.Tests use T
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary32, binary64, canonical_nan, canonicalize, down, fin, inf, is_nan, low, nan, up, with_sign
+from RattleSep.Proofs.Ieee.Class use IsFinite, NotNan, NotZero, finite_no_nan, is_finite, is_zero
+from RattleSep.Proofs.Ieee.Nan use div_finite_nonzero, finite_mul_finite, is_nan-of_int, is_nan-round
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use zero-div, zero-mul
+from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
+from Rattle.blocks.specs.Format use follow
+from Rattle.blocks.specs.Steps use when-false, when-true
+from Rattle.units.specs.Theorems use behind-behind, column-is, meant-minus, meant-number, meant-raw
+from native.List use drop_of_length-le, length-drop, drop-drop, drop-take, get_elem?, get_or, get_or-drop, set
+from std.List use append-nil, append_assoc, reverse
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+not-zero : (m : ℕ) → eqb (suc m) 0 ≡ false
+not-zero m = (eqb-eq-false_iff (suc m) 0).1 (λ e. absurd (omega e))
+
+bits-of-zero : (x : ℤ) → to_bits binary64 (fin false 0 x) ≡ 0
+bits-of-zero x =
+    let digits : ℕ → ℕ = λ n. 0 + (size n - 53) * hid binary64 + n / 2 ^ (size n - 53) in
+    let none : 0 * up x * 2 ^ low binary64 / down x ≡ 0 =
+          ap (λ a. a * 2 ^ low binary64 / down x) (zero-mul (up x)) ∙ ap (λ a. a / down x) (zero-mul (2 ^ low binary64)) ∙ zero-div (down x) in
+    ap digits none
+
+-- A finite float has these bits, and is no zero if they aren't those of one.
+finite-by : (u : ℕ) → IsUnit u → (v : Float) → to_bits binary64 v ≡ u → IsFinite v × NotZero v
+unfolding is_finite is_zero
+finite-by u h (nan s q p) e = absurd (omega (e, h.1))
+finite-by u h (inf s) e = absurd (omega (e, h.1))
+finite-by u h (fin true zero x) e = absurd (omega (e, h.1))
+finite-by u h (fin false zero x) e = absurd (omega (h.0, sym e ∙ bits-of-zero x))
+finite-by u h (fin s (suc m) x) e = (tt, subst (λ b. T (not b)) (sym (not-zero m)) tt)
+
+unit-finite : (u : ℕ) → IsUnit u → IsFinite (float u) × NotZero (float u)
+unit-finite u h = finite-by u h (float u) (to_bits-of_bits binary64 u (omega h.1))
+
+-- Times such a float, what is no NaN is none.
+no-nan-mul : (x y : Float) → NotNan x → IsFinite y → NotZero y → NotNan (mul binary64 x y)
+unfolding is_finite is_zero
+no-nan-mul (nan s q p) y never _ _ = absurd never
+no-nan-mul (inf s) (nan _ _ _) _ never _ = absurd never
+no-nan-mul (inf s) (inf _) _ never _ = absurd never
+no-nan-mul (inf s) (fin _ zero _) _ _ never = absurd never
+no-nan-mul (inf s) (fin t (suc m) _) _ _ _ = subst (λ b. NotNan (cond b canonical_nan (inf (unlike s t)))) (sym (not-zero m)) tt
+no-nan-mul (fin s m e) y _ finite _ = finite_mul_finite binary64 (fin s m e) y tt finite
+
+pub near-not_nan_div-y {𝓁} : near-not_nan_div-y-goal {𝓁}
+near-not_nan_div-y known =
+    let u = unit-finite known.args.c.now.u known.requires in
+    subst (λ x. NotNan (div binary64 x known.from_bits-u.result)) (sym known.rounded_from-x.ensures.value)
+      (subst (λ y. NotNan (div binary64 (of_int binary64 known.cast_signed.result) y)) (sym known.from_bits-u.ensures.value)
+        (div_finite_nonzero binary64 _ (float known.args.c.now.u) (rw (is_nan-of_int binary64 known.cast_signed.result) tt) u.0 u.1))
+
+pub near-not_nan_mul-y {𝓁} : near-not_nan_mul-y-goal {𝓁}
+near-not_nan_mul-y known =
+    let u = unit-finite known.args.c.now.u known.requires in
+    subst (λ x. NotNan (mul binary64 x known.from_bits-u.result)) (sym known.rounded_from-x.ensures.value)
+      (subst (λ y. NotNan (mul binary64 (of_int binary64 known.cast_signed.result) y)) (sym known.from_bits-u.ensures.value)
+        (no-nan-mul _ (float known.args.c.now.u) (rw (is_nan-of_int binary64 known.cast_signed.result) tt) u.0 u.1))
+
+times-no-nan : (d : Bool) (x y : Float) → NotNan x → IsFinite y → NotZero y → NotNan (times d x y)
+times-no-nan true x y a b c = div_finite_nonzero binary64 x y a b c
+times-no-nan false x y a b c = no-nan-mul x y a b c
+
+rounded-no-nan : (x : Float) → NotNan x → NotNan (rounded binary32 x)
+rounded-no-nan (nan s q p) never = absurd never
+rounded-no-nan (inf s) _ = tt
+rounded-no-nan (fin s m e) _ = subst (λ b. T (not b)) (sym (is_nan-round binary32 s (m * up e) (down e))) tt
+
+same-float : (x y : Float) → canonicalize x ≡ y → NotNan y → x ≡ y
+same-float (nan s q p) y e some = absurd (subst NotNan (sym e) some)
+same-float (inf s) y e some = e
+same-float (fin s m x) y e some = e
+
+pub near-returns {𝓁} : near-returns-goal {𝓁}
+unfolding near
+near-returns known =
+    let c = known.args.c.now in
+    let x : known.rounded_from-x.result ≡ of_int binary64 (signed 64 known.args.k) = known.rounded_from-x.ensures.value ∙ ap (of_int binary64) known.cast_signed.ensures.value in
+    let y : known.if-div.y ≡ times c.div (of_int binary64 (signed 64 known.args.k)) (float c.u) =
+          elim known.if-div.branch [
+            | inl way ↦
+                way.y-is ∙ way.y.is ∙ ap (λ x. div binary64 x known.from_bits-u.result) x ∙ ap (div binary64 (of_int binary64 (signed 64 known.args.k))) known.from_bits-u.ensures.value
+                  ∙ ap (λ b. times b (of_int binary64 (signed 64 known.args.k)) (float c.u)) (sym way.if-div.is)
+            | inr way ↦
+                way.y-is ∙ way.y.is ∙ ap (λ x. mul binary64 x known.from_bits-u.result) x ∙ ap (mul binary64 (of_int binary64 (signed 64 known.args.k))) known.from_bits-u.ensures.value
+                  ∙ ap (λ b. times b (of_int binary64 (signed 64 known.args.k)) (float c.u)) (sym way.if-div.is)
+            ] in
+    let u = unit-finite c.u known.requires in
+    let number : NotNan (times c.div (of_int binary64 (signed 64 known.args.k)) (float c.u)) =
+          times-no-nan c.div _ (float c.u) (rw (is_nan-of_int binary64 (signed 64 known.args.k)) tt) u.0 u.1 in
+    elim known.if-w-eq8.branch [
+      | inl way ↦
+          way.value-is ∙ way.to_bits.ensures.value ∙ ap (to_bits binary64) y
+            ∙ ap (λ b. cond b (to_bits binary64 (times c.div (of_int binary64 (signed 64 known.args.k)) (float c.u)))
+                (of_f32 (rounded binary32 (times c.div (of_int binary64 (signed 64 known.args.k)) (float c.u))))) (sym ((eqb-eq-true_iff c.w 8).1 way.if-w-eq8.is))
+      | inr way ↦
+          way.value-is ∙ way.to_bits-else-w-eq8.ensures.value
+            ∙ ap of_f32 (same-float way.cast-f.result _ (way.cast-f.ensures.value ∙ ap (rounded binary32) y) (rounded-no-nan _ number))
+            ∙ ap (λ b. cond b (to_bits binary64 (times c.div (of_int binary64 (signed 64 known.args.k)) (float c.u)))
+                (of_f32 (rounded binary32 (times c.div (of_int binary64 (signed 64 known.args.k)) (float c.u))))) (sym ((eqb-eq-false_iff c.w 8).1 way.if-w-eq8.is))
+      ]
+
+pub past-returns {𝓁} : past-returns-goal {𝓁}
+unfolding past
+past-returns known =
+    let c = known.args.c.now in
+    let bits = known.args.bits in
+    let L : Bool → Float = λ b. cond b (canonicalize (float bits)) (rounded binary64 (canonicalize (to_f32 (bits % 4294967296)))) in
+    let x : known.if-w-eq8.x ≡ loaded c.w bits =
+          elim known.if-w-eq8.branch [
+            | inl way ↦
+                way.x-is ∙ way.new-x.ensures.value ∙ ap canonicalize way.from_bits.ensures.value ∙ ap L (sym ((eqb-eq-true_iff c.w 8).1 way.if-w-eq8.is))
+            | inr way ↦
+                way.x-is ∙ way.cast-x-else-w-eq8.ensures.value ∙ ap (rounded binary64) (way.new.ensures.value ∙ ap canonicalize way.from_bits-else-w-eq8.ensures.value)
+                  ∙ ap L (sym ((eqb-eq-false_iff c.w 8).1 way.if-w-eq8.is))
+            ] in
+    let u : known.new-u.result ≡ canonicalize (float c.u) = known.new-u.ensures.value ∙ ap canonicalize known.from_bits-2.ensures.value in
+    let one : known.new-one.result ≡ ONE = known.new-one.ensures.value ∙ ap canonicalize known.rounded_from.ensures.value in
+    let D : Bool → Float = λ b. cond b (canonicalize (float c.u)) (div binary64 ONE (canonicalize (float c.u))) in
+    let by : known.if-div.value ≡ D c.div =
+          elim known.if-div.branch [
+            | inl way ↦ way.value-is ∙ u ∙ ap D (sym way.if-div.is)
+            | inr way ↦ way.value-is ∙ ap (λ o. div binary64 o known.new-u.result) one ∙ ap (div binary64 ONE) u ∙ ap D (sym way.if-div.is)
+            ] in
+    let r : known.r.result ≡ ratio c bits = known.r.is ∙ ap (λ x. mul binary64 x known.if-div.value) x ∙ ap (mul binary64 (loaded c.w bits)) by in
+    let limit : known.new-2.result ≡ LIMIT = known.new-2.ensures.value ∙ ap canonicalize known.rounded_from-2.ensures.value in
+    let test : lt known.abs.result known.new-2.result ≡ lt (with_sign false (ratio c bits)) LIMIT =
+          ap (λ a. lt a known.new-2.result) (known.abs.ensures.value ∙ ap (with_sign false) r) ∙ ap (lt (with_sign false (ratio c bits))) limit in
+    let W : Float → ℕ = λ r. unsigned 64 (float_as_signed 64 (sub binary64 (add binary64 r HALF) HALF)) in
+    elim known.if-abs-new.branch [
+      | inl way ↦
+          let half : way.new-half.result ≡ HALF = way.new-half.ensures.value ∙ ap canonicalize way.rounded_from-then-abs-new.ensures.value in
+          way.value-is ∙ way.cast_unsigned.ensures.value
+            ∙ ap (unsigned 64)
+                (way.cast-whole.ensures.value ∙ ap (λ h. float_as_signed 64 (sub binary64 (add binary64 known.r.result h) h)) half
+                  ∙ ap (λ r. float_as_signed 64 (sub binary64 (add binary64 r HALF) HALF)) r)
+            ∙ ap (λ b. cond b (W (ratio c bits)) known.args.before) (sym way.if-abs-new.is ∙ test)
+      | inr way ↦ way.value-is ∙ ap (λ b. cond b (W (ratio c bits)) known.args.before) (sym way.if-abs-new.is ∙ test)
+      ]
+
+-- ---- a float of a record
+
+-- The bytes of d from i up to end.
+sliced : (d got : List ℕ) (i end n : ℕ) → got ≡ drop i (take end d) → end ≡ i + n → got ≡ take n (drop i d)
+sliced d got i end n eg ee = eg ∙ drop-take i end d ∙ ap (λ m. take m (drop i d)) (let e : end - i ≡ n = omega ee in e)
+
+held : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+held [] i v e = absurd (cc e)
+held (x ∷ l) zero v e = cc e
+held (x ∷ l) (suc i) v e = held l i v e
+
+pub read-returns-then-not-off-clause-whole {𝓁} : read-returns-then-not-off-clause-whole-goal {𝓁}
+read-returns-then-not-off-clause-whole known =
+    known.high_first-v.ensures.value
+      ∙ ap (specs.big 0) (sliced known.args.d.now known.index.result.now known.args.main known.end.result known.args.c.now.nb known.index.ensures.value known.end.is)
+
+pub read-returns-clause-whole {𝓁} : read-returns-clause-whole-goal {𝓁}
+read-returns-clause-whole known =
+    known.high_first-v.ensures.value
+      ∙ ap (specs.big 0) (sliced known.args.d.now known.index.result.now known.args.main known.end.result known.args.c.now.nb known.index.ensures.value known.end.is)
+
+pub read-returns-clause-steps {𝓁} : read-returns-clause-steps-goal {𝓁}
+read-returns-clause-steps known =
+    let c = known.args.c.now in
+    let d = known.args.d.now in
+    let main = known.args.main in
+    let is : known.e.result ≡ get_or (drop c.nb (drop main d)) 0 0 =
+          known.e.is ∙ sym (held d known.end.result known.element-d.value known.element-d.is)
+            ∙ ap (λ i. get_or d i 0) (let e : known.end.result ≡ main + (c.nb + 0) = omega known.end.is in e)
+            ∙ sym (get_or-drop main d (c.nb + 0) 0) ∙ sym (get_or-drop c.nb (drop main d) 0 0) in
+    let value : known.if-e-ge128.value ≡ specs.stretched known.e.result =
+          elim known.if-e-ge128.branch [
+            | inl way ↦ way.value-is ∙ ap (λ b. cond b (known.e.result + 18446744073709551360) known.e.result) (sym ((leb-eq-true_iff 128 known.e.result).1 way.if-e-ge128.is))
+            | inr way ↦ way.value-is ∙ ap (λ b. cond b (known.e.result + 18446744073709551360) known.e.result) (sym ((leb-eq-false_iff 128 known.e.result).1 way.if-e-ge128.is))
+            ] in
+    value ∙ ap specs.stretched is ∙ ap (λ b. cond b (specs.stretched (get_or (drop c.nb (drop main d)) 0 0)) 0) (sym known.if-not-off.is)
+
+-- What was read, in place of what the spec reads.
+field-is : (c : types.Col) (d prev out : List ℕ) (i main raw main' v e p : ℕ) → v ≡ specs.sent c (drop main d) → e ≡ specs.steps c (drop main d) → get_or prev i 0 ≡ p →
+    main' ≡ main + specs.size c →
+    specs.field c i (record { main = drop main d; raws = drop raw d; prev = prev; out = out }) ≡
+      specs.meant c i v e p (record { main = drop main' d; raws = drop raw d; prev = prev; out = out })
+field-is c d prev out i main raw main' v e p ev ee ep em =
+    let l = drop main d in
+    let S : List ℕ → specs.Seen = λ m. record { main = m; raws = drop raw d; prev = prev; out = out } in
+    ap (λ v. specs.meant c i v (specs.steps c l) (get_or prev i 0) (S (drop (specs.size c) l))) (sym ev)
+      ∙ ap (λ e. specs.meant c i v e (get_or prev i 0) (S (drop (specs.size c) l))) (sym ee)
+      ∙ ap (λ p. specs.meant c i v e p (S (drop (specs.size c) l))) ep
+      ∙ ap (λ m. specs.meant c i v e p (S m)) (drop-drop (specs.size c) main d ∙ ap (λ k. drop k d) (sym em))
+
+size-is : (c : types.Col) (v : ℕ) → ((c.off ≡ true) × (v ≡ c.nb + 1)) ⊎ ((c.off ≡ false) × (v ≡ c.nb)) → v ≡ specs.size c
+size-is c v (inl way) = way.1 ∙ ap (λ b. c.nb + cond b 1 0) (sym way.0)
+size-is c v (inr way) = way.1 ∙ (let e : c.nb ≡ c.nb + 0 = omega in e) ∙ ap (λ b. c.nb + cond b 1 0) (sym way.0)
+
+pub field-returns-then-v-wrapping_add-clause-given {𝓁} : field-returns-then-v-wrapping_add-clause-given-goal {𝓁}
+field-returns-then-v-wrapping_add-clause-given known is =
+    let c = known.args.c.now in
+    let d = known.args.d.now in
+    let i = known.args.i in
+    let old = known.args.s.old in
+    let v = known.read-v in
+    let main' = old.main + known.if-off.value in
+    let p : get_or old.prev i 0 ≡ known.element-value.value =
+          ap (λ l. get_or l i 0) (sym known.deref-p.ensures.value) ∙ held known.deref-p.result.now i known.element-value.value known.element-value.is in
+    let long : known.if-off.value ≡ specs.size c =
+          size-is c known.if-off.value
+            (elim known.if-off.branch [ | inl way ↦ inl (way.if-off.is, way.value-is) | inr way ↦ inr (way.if-off.is, way.value-is) ]) in
+    let x = take c.w (drop old.raw d) in
+    let slice : known.index-x.result.now ≡ x = sliced d known.index-x.result.now old.raw known.next.result c.w known.index-x.ensures.value known.next.is in
+    let S : List ℕ → List ℕ → List ℕ → Option specs.Seen = λ r p o. Some (record { main = drop main' d; raws = r; prev = p; out = o }) in
+    field-is c d old.prev old.out i old.main old.raw main' v.result.0 v.result.1 known.element-value.value v.ensures.whole v.ensures.steps p
+        (ap (λ n. old.main + n) long)
+      ∙ meant-raw c i v.result.0 v.result.1 known.element-value.value (record { main = drop main' d; raws = drop old.raw d; prev = old.prev; out = old.out })
+          (known.if-v-wrapping_add.is ∙ known.wrapping_add.ensures.value) (omega (known.if-w-len.is, known.len.ensures.value, length-drop old.raw d))
+      ∙ ap (λ r. S r (set old.prev i (past c (specs.whole x) known.element-value.value)) (old.out ++ x)) (drop-drop c.w old.raw d ∙ ap (λ k. drop k d) (sym known.next.is))
+      ∙ ap (λ p. S (drop known.next.result d) p (old.out ++ x))
+          (sym (known.put.ensures.value
+            ∙ ap (set old.prev i) (known.past.ensures.value ∙ ap (λ b. past c b known.element-value.value) (known.low_first.ensures.value ∙ ap specs.whole slice))))
+      ∙ ap (S (drop known.next.result d) known.borrow-put.new) (sym (known.join.ensures.value ∙ ap (λ x. old.out ++ x) slice))
+      ∙ ap (λ s. Some (specs.seen d s)) (sym known.end-s)
+
+pub field-returns-then-v-wrapping_add-2-clause-given {𝓁} : field-returns-then-v-wrapping_add-2-clause-given-goal {𝓁}
+field-returns-then-v-wrapping_add-2-clause-given known is =
+    let c = known.args.c.now in
+    let d = known.args.d.now in
+    let i = known.args.i in
+    let old = known.args.s.old in
+    let v = known.read-v in
+    let main' = old.main + known.if-off.value in
+    let p : get_or old.prev i 0 ≡ known.element-value.value =
+          ap (λ l. get_or l i 0) (sym known.deref-p.ensures.value) ∙ held known.deref-p.result.now i known.element-value.value known.element-value.is in
+    let long : known.if-off.value ≡ specs.size c =
+          size-is c known.if-off.value
+            (elim known.if-off.branch [ | inl way ↦ inl (way.if-off.is, way.value-is) | inr way ↦ inr (way.if-off.is, way.value-is) ]) in
+    let least : known.if-w-eq8.value ≡ specs.minus c.w =
+          elim known.if-w-eq8.branch [
+            | inl way ↦ way.value-is ∙ ap (λ b. cond b 9223372036854775808 2147483648) (sym ((eqb-eq-true_iff c.w 8).1 way.if-w-eq8.is))
+            | inr way ↦ way.value-is ∙ ap (λ b. cond b 9223372036854775808 2147483648) (sym ((eqb-eq-false_iff c.w 8).1 way.if-w-eq8.is))
+            ] in
+    let S : List ℕ → List ℕ → Option specs.Seen = λ p o. Some (record { main = drop main' d; raws = drop old.raw d; prev = p; out = o }) in
+    field-is c d old.prev old.out i old.main old.raw main' v.result.0 v.result.1 known.element-value.value v.ensures.whole v.ensures.steps p
+        (ap (λ n. old.main + n) long)
+      ∙ meant-minus c i v.result.0 v.result.1 known.element-value.value (record { main = drop main' d; raws = drop old.raw d; prev = old.prev; out = old.out })
+          (λ e. known.if-v-wrapping_add.is (e ∙ sym known.wrapping_add.ensures.value)) (known.if-v-wrapping_add-2.is ∙ known.wrapping_add-2.ensures.value)
+      ∙ ap (λ p. S p (old.out ++ specs.little c.w (specs.minus c.w))) (sym known.put-then-v-wrapping_add.ensures.value)
+      ∙ ap (S known.borrow-put-then-v-wrapping_add.new) (sym (known.little.ensures.value ∙ ap (λ n. old.out ++ specs.little c.w n) least))
+      ∙ ap (λ s. Some (specs.seen d s)) (sym known.end-s)
+
+pub field-returns-clause-given {𝓁} : field-returns-clause-given-goal {𝓁}
+field-returns-clause-given known is =
+    let c = known.args.c.now in
+    let d = known.args.d.now in
+    let i = known.args.i in
+    let old = known.args.s.old in
+    let v = known.read-v in
+    let main' = old.main + known.if-off.value in
+    let was = known.element-value.value in
+    let p : get_or old.prev i 0 ≡ was = ap (λ l. get_or l i 0) (sym known.deref-p.ensures.value) ∙ held known.deref-p.result.now i was known.element-value.is in
+    let long : known.if-off.value ≡ specs.size c =
+          size-is c known.if-off.value
+            (elim known.if-off.branch [ | inl way ↦ inl (way.if-off.is, way.value-is) | inr way ↦ inr (way.if-off.is, way.value-is) ]) in
+    let from : known.if-step.value ≡ cond c.step was 0 =
+          elim known.if-step.branch [
+            | inl way ↦ way.value-is ∙ ap (λ b. cond b was 0) (sym way.if-step.is)
+            | inr way ↦ way.value-is ∙ ap (λ b. cond b was 0) (sym way.if-step.is)
+            ] in
+    let k : known.wrapping_add-k.result ≡ specs.number_of c was v.result.0 =
+          known.wrapping_add-k.ensures.value ∙ ap (λ n. (n + known.if-step.value) % 18446744073709551616) known.wrapping_add-3.ensures.value
+            ∙ ap (λ n. ((v.result.0 + c.low) % 18446744073709551616 + n) % 18446744073709551616) from in
+    let f : known.wrapping_add-4.result ≡ specs.float_of c (specs.number_of c was v.result.0) v.result.1 =
+          known.wrapping_add-4.ensures.value ∙ ap (λ n. (n + v.result.1) % 18446744073709551616) (known.near.ensures.value ∙ ap (near c) k) in
+    let S : List ℕ → List ℕ → Option specs.Seen = λ p o. Some (record { main = drop main' d; raws = drop old.raw d; prev = p; out = o }) in
+    field-is c d old.prev old.out i old.main old.raw main' v.result.0 v.result.1 was v.ensures.whole v.ensures.steps p (ap (λ n. old.main + n) long)
+      ∙ meant-number c i v.result.0 v.result.1 was (record { main = drop main' d; raws = drop old.raw d; prev = old.prev; out = old.out })
+          (λ e. known.if-v-wrapping_add.is (e ∙ sym known.wrapping_add.ensures.value)) (λ e. known.if-v-wrapping_add-2.is (e ∙ sym known.wrapping_add-2.ensures.value))
+      ∙ ap (λ p. S p (old.out ++ specs.little c.w (specs.float_of c (specs.number_of c was v.result.0) v.result.1)))
+          (sym (known.put-2.ensures.value ∙ ap (set old.prev i) k))
+      ∙ ap (S known.borrow-put-2.new) (sym (known.little-2.ensures.value ∙ ap (λ n. old.out ++ specs.little c.w n) f))
+      ∙ ap (λ s. Some (specs.seen d s)) (sym known.end-s)
+
+-- ---- a record
+
+pub copy-returns-clause-given {𝓁} : copy-returns-clause-given-goal {𝓁}
+copy-returns-clause-given known =
+    let d = known.args.d.now in
+    let old = known.args.s.old in
+    let n = known.args.n in
+    ap (specs.seen d) known.end-s
+      ∙ ap (λ o. record { main = drop known.end.result d; raws = drop old.raw d; prev = old.prev; out = o })
+          (known.join.ensures.value ∙ ap (λ x. old.out ++ x) (sliced d known.index.result.now old.main known.end.result n known.index.ensures.value known.end.is))
+      ∙ ap (λ m. record { main = m; raws = drop old.raw d; prev = old.prev; out = old.out ++ take n (drop old.main d) })
+          (ap (λ k. drop k d) known.end.is ∙ sym (drop-drop n old.main d))
+
+pub one_record-prove {𝓁} : one_record-prove-goal {𝓁}
+one_record-prove known =
+    let now = known.columns in
+    let i = now.invariant in
+    let len = known.args.len in
+    let l = drop-next known.args.cols.now now.i known.element-cols.is in
+    (ap (λ l. specs.fields len l now.i now.from (specs.seen known.args.d.now now.s)) (sym l) ∙ i.0, subst (specs.Fits len now.from) l i.1.0,
+     ap (λ l. now.s.main + specs.per len now.from l) (sym l) ∙ i.1.1)
+
+pub one_record-overflow_add-from {𝓁} : one_record-overflow_add-from-goal {𝓁}
+one_record-overflow_add-from known =
+    let c = known.element-cols.value in
+    omega (specs.fits-end known.args.len (c.at + c.w) (drop (known.columns.i + 1) known.args.cols.now) known.prove.1.2, known.ranges.len)
+
+pub one_record-returns-clause-given {𝓁} : one_record-returns-clause-given-goal {𝓁}
+one_record-returns-clause-given known is =
+    let now = known.columns in
+    let len = known.args.len in
+    let none : drop now.i known.args.cols.now ≡ [] = drop_of_length-le known.args.cols.now (omega (known.columns-test.is, known.len.ensures.value)) in
+    sym now.invariant.0 ∙ ap (λ l. specs.fields len l now.i now.from (specs.seen known.args.d.now now.s)) none ∙ ap Some (sym known.copy-2.ensures.given)
+
+pub per-prove {𝓁} : per-prove-goal {𝓁}
+per-prove known =
+    let now = known.columns in
+    let i = now.invariant in
+    let len = known.args.len in
+    let l = drop-next known.args.cols.now now.i known.element-cols.is in
+    (subst (specs.Fits len now.from) l i.0, ap (λ l. now.all + specs.per len now.from l) (sym l) ∙ i.1)
+
+per-top : (len : ℕ) (cols : List types.Col) → specs.Fits len 0 cols → (len ≤ 512) × (length cols ≤ 32) → specs.per len 0 cols ≤ 800
+per-top len cols good small = omega (specs.per-most len 0 cols good, small.0, small.1)
+
+flag : (b : Bool) (v : ℕ) → ((b ≡ true) × (v ≡ 1)) ⊎ ((b ≡ false) × (v ≡ 0)) → v ≡ cond b 1 0
+flag b v (inl way) = way.1 ∙ ap (λ b. cond b 1 0) (sym way.0)
+flag b v (inr way) = way.1 ∙ ap (λ b. cond b 1 0) (sym way.0)
+
+pub per-overflow_add-all {𝓁} : per-overflow_add-all-goal {𝓁}
+per-overflow_add-all known =
+    omega (known.prove.1, per-top known.args.len known.args.cols.now known.requires.good known.requires.small, known.wide_words.address_space)
+
+pub per-overflow_add-all-2 {𝓁} : per-overflow_add-all-2-goal {𝓁}
+per-overflow_add-all-2 known =
+    let f : known.if-off.value ≡ cond known.element-cols.value.off 1 0 =
+          flag known.element-cols.value.off known.if-off.value
+            (elim known.if-off.branch [ | inl way ↦ inl (way.if-off.is, way.value-is) | inr way ↦ inr (way.if-off.is, way.value-is) ]) in
+    omega (f, known.prove.1, per-top known.args.len known.args.cols.now known.requires.good known.requires.small, known.wide_words.address_space)
+
+pub per-overflow_add-all-3 {𝓁} : per-overflow_add-all-3-goal {𝓁}
+per-overflow_add-all-3 known =
+    let f : known.if-off.value ≡ cond known.element-cols.value.off 1 0 =
+          flag known.element-cols.value.off known.if-off.value
+            (elim known.if-off.branch [ | inl way ↦ inl (way.if-off.is, way.value-is) | inr way ↦ inr (way.if-off.is, way.value-is) ]) in
+    omega (f, known.prove.1, per-top known.args.len known.args.cols.now known.requires.good known.requires.small, known.wide_words.address_space)
+
+pub per-overflow_add-from {𝓁} : per-overflow_add-from-goal {𝓁}
+per-overflow_add-from known =
+    let c = known.element-cols.value in
+    omega (specs.fits-end known.args.len (c.at + c.w) (drop (known.columns.i + 1) known.args.cols.now) known.prove.0.2, known.ranges.len)
+
+per-over : (len : ℕ) (cols : List types.Col) (i from all : ℕ) → length cols ≤ i → all + specs.per len from (drop i cols) ≡ specs.per len 0 cols →
+    all + (len - from) ≡ specs.per len 0 cols
+per-over len cols i from all over is = ap (λ l. all + specs.per len from l) (sym (drop_of_length-le cols over)) ∙ is
+
+pub per-overflow_add-result {𝓁} : per-overflow_add-result-goal {𝓁}
+per-overflow_add-result known =
+    let now = known.columns in
+    let e = per-over known.args.len known.args.cols.now now.i now.from now.all (omega (known.columns-test.is, known.len.ensures.value)) now.invariant.1 in
+    omega (e, per-top known.args.len known.args.cols.now known.requires.good known.requires.small, known.wide_words.address_space)
+
+pub per-returns-clause-most {𝓁} : per-returns-clause-most-goal {𝓁}
+per-returns-clause-most known =
+    let now = known.columns in
+    let e = per-over known.args.len known.args.cols.now now.i now.from now.all (omega (known.columns-test.is, known.len.ensures.value)) now.invariant.1 in
+    omega (e, per-top known.args.len known.args.cols.now known.requires.good known.requires.small)
+
+-- One number of a column that is all of the data.
+woven-on : (c : types.Col) (d out : List ℕ) (at side left left' : ℕ) → left ≡ suc left' →
+    out ++ specs.weave c left (drop at d) (drop side d) ≡
+      ((out ++ reverse (take c.nb (drop at d))) ++ cond c.off (take 1 (drop side d)) []) ++ specs.weave c left' (drop (at + c.nb) d) (cond c.off (drop (side + 1) d) (drop side d))
+woven-on c d out at side left left' is =
+    let numbers = drop at d in
+    let sides = drop side d in
+    let side' : (b : Bool) → cond b (drop 1 sides) sides ≡ cond b (drop (side + 1) d) sides =
+          λ b. on b in
+    ap (λ n. out ++ specs.weave c n numbers sides) is
+      ∙ sym (append_assoc out (reverse (take c.nb numbers)) _)
+      ∙ sym (append_assoc (out ++ reverse (take c.nb numbers)) (cond c.off (take 1 sides) []) _)
+      ∙ ap (λ l. ((out ++ reverse (take c.nb numbers)) ++ cond c.off (take 1 sides) []) ++ specs.weave c left' l (cond c.off (drop 1 sides) sides)) (drop-drop c.nb at d)
+      ∙ ap (λ l. ((out ++ reverse (take c.nb numbers)) ++ cond c.off (take 1 sides) []) ++ specs.weave c left' (drop (at + c.nb) d) l) (side' c.off)
+  where
+    on : (b : Bool) → cond b (drop 1 (drop side d)) (drop side d) ≡ cond b (drop (side + 1) d) (drop side d)
+    on true = drop-drop 1 side d
+    on false = refl
+
+one-less : (a n m : ℕ) → a ≡ suc n → a * m ≡ m + n * m
+one-less a n m is = ap (λ k. k * m) is ∙ (let e : suc n * m ≡ m + n * m = omega in e)
+
+pub woven-numbers-preserved {𝓁} : woven-numbers-preserved-goal {𝓁}
+woven-numbers-preserved known =
+    let now = known.numbers in
+    let c = known.args.c.now in
+    let d = known.args.d.now in
+    let sides = drop now.side d in
+    let n = known.left.result in
+    let is : now.left ≡ suc n = omega (known.left.is, known.numbers-test.is) in
+    let x : known.index.result.now ≡ take c.nb (drop now.at d) =
+          sliced d known.index.result.now now.at (now.at + c.nb) c.nb known.index.ensures.value refl in
+    let turned : known.borrow-backwards.new ≡ now.out ++ reverse (take c.nb (drop now.at d)) =
+          known.backwards.ensures.value ∙ ap (λ l. now.out ++ reverse l) x in
+    let W = now.out ++ reverse (take c.nb (drop now.at d)) in
+    let step : (known.if-off.out ≡ W ++ cond c.off (take 1 sides) []) × (drop known.if-off.side d ≡ cond c.off (drop (now.side + 1) d) sides) × (known.if-off.side ≡ now.side + cond c.off 1 0) =
+          elim known.if-off.branch [
+            | inl way ↦
+              let next : sides ≡ way.element-d.value ∷ drop (now.side + 1) d = drop-next d now.side way.element-d.is in
+              (way.out-is ∙ way.push.ensures.value ∙ ap (λ l. l ++ [ way.element-d.value ]) turned ∙ ap (λ l. W ++ l) (sym (ap (take 1) next))
+                 ∙ ap (λ b. W ++ cond b (take 1 sides) []) (sym way.if-off.is),
+               ap (λ k. drop k d) (way.side-is ∙ way.side-2.is) ∙ ap (λ b. cond b (drop (now.side + 1) d) sides) (sym way.if-off.is),
+               way.side-is ∙ way.side-2.is ∙ ap (λ b. now.side + cond b 1 0) (sym way.if-off.is))
+            | inr way ↦
+              (way.out-is ∙ turned ∙ sym (append-nil W) ∙ ap (λ b. W ++ cond b (take 1 sides) []) (sym way.if-off.is),
+               ap (λ k. drop k d) way.side-is ∙ ap (λ b. cond b (drop (now.side + 1) d) sides) (sym way.if-off.is),
+               way.side-is ∙ (let e : now.side ≡ now.side + 0 = omega in e) ∙ ap (λ b. now.side + cond b 1 0) (sym way.if-off.is))
+            ] in
+    (ap (λ o. o ++ specs.weave c n (drop known.at.result d) (drop known.if-off.side d)) step.0
+       ∙ ap (λ k. (W ++ cond c.off (take 1 sides) []) ++ specs.weave c n (drop k d) (drop known.if-off.side d)) known.at.is
+       ∙ ap (λ l. (W ++ cond c.off (take 1 sides) []) ++ specs.weave c n (drop (now.at + c.nb) d) l) step.1
+       ∙ sym (woven-on c d now.out now.at now.side now.left n is)
+       ∙ now.invariant.0,
+     (omega (known.at.is, one-less now.left n c.nb is, now.invariant.1.0), omega (step.2, one-less now.left n (cond c.off 1 0) is, now.invariant.1.1), omega (is, now.invariant.1.2)))
+
+-- What `sequel` puts together.
+pub sequel-returns {𝓁} : sequel-returns-goal {𝓁}
+sequel-returns known =
+    let now = known.records in
+    let d = known.args.d.now in
+    let head = known.args.head in
+    let rest = known.args.rest in
+    let raws = drop now.s.raw d in
+    let none : now.left ≡ 0 = omega known.records-test.is in
+    let one : known.index.result.now ≡ take head raws = sliced d known.index.result.now now.s.raw known.a.result head known.index.ensures.value known.a.is in
+    let two : known.index-2.result.now ≡ take rest (drop head raws) =
+          sliced d known.index-2.result.now known.a.result known.b.result rest known.index-2.ensures.value known.b.is
+            ∙ ap (take rest) (ap (λ k. drop k d) known.a.is ∙ sym (drop-drop head now.s.raw d)) in
+    let all : known.borrow-join-3.new ≡ take head raws ++ (now.s.out ++ take rest (drop head raws)) =
+          known.join-3.ensures.value
+            ∙ ap (λ l. l ++ known.index-2.result.now)
+                (known.join-2.ensures.value
+                  ∙ ap (λ l. l ++ known.deref.result.now) (known.join.ensures.value ∙ ap (λ l. l ++ known.index.result.now) known.new-out.ensures.value ∙ one)
+                  ∙ ap (λ l. take head raws ++ l) known.deref.ensures.value)
+            ∙ append_assoc (take head raws) now.s.out known.index-2.result.now
+            ∙ ap (λ l. take head raws ++ (now.s.out ++ l)) two in
+    ap Some all
+      ∙ sym (when-true _ _ ((leb-eq-true_iff (head + rest) (length raws)).1 (omega (length-drop now.s.raw d, known.if-b-len.is, known.b.is, known.a.is, known.len.ensures.value))))
+      ∙ ap (λ n. follow (specs.rows known.args.len known.args.cols.now n (specs.seen d now.s)) (specs.ended head rest)) (sym none)
+      ∙ now.invariant.0
+
+-- One column that is all of a record.
+alone-per : (len : ℕ) (cols : List types.Col) (c : types.Col) → length cols ≡ 1 → get_elem? cols 0 ≡ Some c → c.w ≡ len → specs.Fits len 0 cols →
+    specs.per len 0 cols ≡ specs.size c
+alone-per len cols c one is all good =
+    let next : cols ≡ c ∷ drop 1 cols = sym (drop-none cols) ∙ drop-next cols 0 is in
+    let whole : cols ≡ c ∷ [] = next ∙ ap (λ l. c ∷ l) (drop_of_length-le cols {i = 1} (omega one)) in
+    let g : specs.Fits len 0 (c ∷ []) = subst (specs.Fits len 0) whole good in
+    ap (specs.per len 0) whole ∙ (let e : specs.per len 0 (c ∷ []) ≡ specs.size c = omega (all, g.2) in e)
+  where
+    drop-none : (l : List types.Col) → drop 0 l ≡ l
+    drop-none [] = refl
+    drop-none (x ∷ l) = refl
+
+pub give-sequel-requires-clause-room {𝓁} : give-sequel-requires-clause-room-goal {𝓁}
+give-sequel-requires-clause-room known =
+    let c = known.element-cols.value in
+    let count = known.count.result in
+    let cols = known.args.cols.now in
+    let one : specs.per known.args.len 0 cols ≡ specs.size c =
+          alone-per known.args.len cols c (sym known.len-2.ensures.value ∙ known.if-len-eq1.is) known.element-cols.is known.if-w-len.is known.requires.good in
+    let all : known.raw.result ≡ count * specs.size c = known.raw.is ∙ ap (λ n. count * n) (known.per.ensures.value ∙ one) in
+    let room : count * specs.size c ≤ length known.args.d.now = omega (all, known.if-raw-len.is, known.len.ensures.value) in
+    let long : length known.deref.result.now ≡ length known.args.d.now =
+          ap length (known.deref.ensures.value ∙ known.woven.ensures.value) ∙ specs.woven-length c count known.args.d.now room in
+    omega (long, known.if-raw-len.is, known.len.ensures.value)
+
+-- ---- the columns
+
+pair-is : {A B : Type 0} (a a' : A) (b b' : B) → ◌≡◌ {A = Option (A × B)} (Some (a, b)) (Some (a', b')) → (a ≡ a') × (b ≡ b')
+pair-is a a' b b' e = (cc e, cc e)
+
+pub column-returns-then-len-lt8-clause-refused {𝓁} : column-returns-then-len-lt8-clause-refused-goal {𝓁}
+column-returns-then-len-lt8-clause-refused known is =
+    let r = known.args.r.now in
+    let at = known.number-at in let form = known.number-form in let nb = known.number-nb in let low = known.number-low in let top = known.number-top in
+    column-is known.args.from known.args.len r known.args.start at.result.0 at.result.1 form.result.0 form.result.1 nb.result.0 nb.result.1 low.result.0 low.result.1
+        top.result.0 top.result.1 at.ensures.value at.ensures.next form.ensures.value form.ensures.next nb.ensures.value nb.ensures.next low.ensures.value low.ensures.next
+        top.ensures.value top.ensures.next
+      ∙ when-false _ _ ((leb-eq-false_iff 8 (length (drop top.result.1 r))).1 (omega (length-drop top.result.1 r, known.if-len-lt8.is, known.len.ensures.value)))
+
+pub column-returns-then-not-can-clause-refused {𝓁} : column-returns-then-not-can-clause-refused-goal {𝓁}
+column-returns-then-not-can-clause-refused known is =
+    let r = known.args.r.now in
+    let at = known.number-at in let form = known.number-form in let nb = known.number-nb in let low = known.number-low in let top = known.number-top in
+    let i = top.result.1 in
+    let unit : known.low_first-u.result ≡ specs.whole (take 8 (drop i r)) =
+          known.low_first-u.ensures.value ∙ ap specs.whole (sliced r known.index.result.now i (i + 8) 8 known.index.ensures.value refl) in
+    column-is known.args.from known.args.len r known.args.start at.result.0 at.result.1 form.result.0 form.result.1 nb.result.0 nb.result.1 low.result.0 low.result.1
+        top.result.0 i at.ensures.value at.ensures.next form.ensures.value form.ensures.next nb.ensures.value nb.ensures.next low.ensures.value low.ensures.next
+        top.ensures.value top.ensures.next
+      ∙ when-true _ _ ((leb-eq-true_iff 8 (length (drop i r))).1 (omega (length-drop i r, known.if-len-lt8.is, known.len.ensures.value)))
+      ∙ when-false _ _
+          (ap (λ u. specs.can at.result.0 (specs.width form.result.0) (nb.result.0 % 4294967296) u known.args.from known.args.len) (sym unit)
+            ∙ ap (λ w. specs.can at.result.0 w (nb.result.0 % 4294967296) known.low_first-u.result known.args.from known.args.len) (sym known.w.is)
+            ∙ ap (λ nb. specs.can at.result.0 known.w.result nb known.low_first-u.result known.args.from known.args.len) (sym known.nb.is)
+            ∙ sym known.can.ensures.value ∙ known.if-not-can.is)
+
+pub column-returns-clause-given {𝓁} : column-returns-clause-given-goal {𝓁}
+column-returns-clause-given known c e is =
+    let r = known.args.r.now in
+    let at = known.number-at in let form = known.number-form in let nb = known.number-nb in let low = known.number-low in let top = known.number-top in
+    let i = top.result.1 in
+    let unit : known.low_first-u.result ≡ specs.whole (take 8 (drop i r)) =
+          known.low_first-u.ensures.value ∙ ap specs.whole (sliced r known.index.result.now i (i + 8) 8 known.index.ensures.value refl) in
+    let M : ℕ → ℕ → ℕ → ℕ → types.Col =
+          λ w nb low u.
+            record {
+              at = at.result.0; w = w; nb = nb; step = eqb (form.result.0 / 2 % 2) 1; off = eqb (form.result.0 % 2) 1; div = eqb (form.result.0 / 16 % 2) 1;
+              low = low; top = top.result.0; u = u;
+            } in
+    let col : M (specs.width form.result.0) (nb.result.0 % 4294967296) (specs.signed_of low.result.0) (specs.whole (take 8 (drop i r))) ≡
+          M known.w.result known.nb.result known.signed.result known.low_first-u.result =
+          ap (λ w. M w (nb.result.0 % 4294967296) (specs.signed_of low.result.0) (specs.whole (take 8 (drop i r)))) (sym known.w.is)
+            ∙ ap (λ n. M known.w.result n (specs.signed_of low.result.0) (specs.whole (take 8 (drop i r)))) (sym known.nb.is)
+            ∙ ap (λ s. M known.w.result known.nb.result s (specs.whole (take 8 (drop i r)))) (sym known.signed.ensures.value)
+            ∙ ap (M known.w.result known.nb.result known.signed.result) (sym unit) in
+    let same = pair-is _ _ _ _ is in
+    let enough : 8 ≤ length (drop i r) = omega (length-drop i r, known.if-len-lt8.is, known.len.ensures.value) in
+    (omega (same.1, length-drop i r, enough),
+     column-is known.args.from known.args.len r known.args.start at.result.0 at.result.1 form.result.0 form.result.1 nb.result.0 nb.result.1 low.result.0 low.result.1
+         top.result.0 i at.ensures.value at.ensures.next form.ensures.value form.ensures.next nb.ensures.value nb.ensures.next low.ensures.value low.ensures.next
+         top.ensures.value top.ensures.next
+       ∙ when-true _ _ ((leb-eq-true_iff 8 (length (drop i r))).1 enough)
+       ∙ when-true _ _
+           (ap (λ u. specs.can at.result.0 (specs.width form.result.0) (nb.result.0 % 4294967296) u known.args.from known.args.len) (sym unit)
+             ∙ ap (λ w. specs.can at.result.0 w (nb.result.0 % 4294967296) known.low_first-u.result known.args.from known.args.len) (sym known.w.is)
+             ∙ ap (λ nb. specs.can at.result.0 known.w.result nb known.low_first-u.result known.args.from known.args.len) (sym known.nb.is)
+             ∙ sym known.can.ensures.value ∙ known.if-not-can.is)
+       ∙ ap (λ c. Some (record { col = c; rest = drop 8 (drop i r) })) (col ∙ same.0)
+       ∙ ap (λ l. Some (record { col = c; rest = l })) (drop-drop 8 i r ∙ ap (λ k. drop k r) same.1))
+
+pub columns-more-preserved {𝓁} : columns-more-preserved-goal {𝓁}
+columns-more-preserved known =
+    let r = known.args.r.now in
+    let len = known.args.len in
+    let now = known.more in
+    let c = known.in_ok-c.field-0 in
+    let gave = known.column-c.ensures.given c.0 c.1 known.in_ok-c.is in
+    let k' = known.k.result in
+    let rest = drop c.1 r in
+    (gave.0,
+     ap (λ a. specs.behind a (specs.columns k' known.from.result len rest)) known.push.ensures.value
+       ∙ ap (λ f. specs.behind (now.all ++ [ c.0 ]) (specs.columns k' f len rest)) known.from.is
+       ∙ sym (behind-behind now.all [ c.0 ] (specs.columns k' (c.0.at + c.0.w) len rest))
+       ∙ ap (λ x. specs.behind now.all (follow x (λ c. specs.behind [ c.col ] (specs.columns k' (c.col.at + c.col.w) len c.rest)))) (sym gave.1)
+       ∙ ap (λ k. specs.behind now.all (specs.columns k now.from len (drop now.pos r))) (let e : suc k' ≡ now.k = omega (known.k.is, known.more-test.is) in e)
+       ∙ now.invariant.1)
+
+pub columns-returns-clause-given {𝓁} : columns-returns-clause-given-goal {𝓁}
+columns-returns-clause-given known c e is =
+    let r = known.args.r.now in
+    let len = known.args.len in
+    let now = known.more in
+    let same = pair-is _ _ _ _ is in
+    (omega (same.1, now.invariant.0),
+     sym now.invariant.1 ∙ ap (λ k. specs.behind now.all (specs.columns k now.from len (drop now.pos r))) (let e : now.k ≡ 0 = omega known.more-test.is in e)
+       ∙ ap (λ a. Some (record { cols = a; rest = drop now.pos r })) (append-nil now.all ∙ same.0)
+       ∙ ap (λ i. Some (record { cols = c; rest = drop i r })) same.1)

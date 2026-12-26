@@ -11,5 +11,5 @@ fetch() {  # name url commit
     git -C "lib/$1" fetch -q --depth 1 origin "$3"
     git -C "lib/$1" checkout -q FETCH_HEAD
 }
-# libsais 2.9.1: suffix arrays and the Burrows-Wheeler transform, both ways
-fetch libsais https://github.com/IlyaGrebnov/libsais 1aae6344b8a58f00626f001b1fe33bdbecd5e469
+# libsais 2.12.3: suffix arrays and the Burrows-Wheeler transform, both ways. Not 2.9.1, which wrote outside of its memory with several threads (tests/sorting.c)
+fetch libsais https://github.com/IlyaGrebnov/libsais 9dfb327003f4fd62a649ff31e5538e7f7b734cba

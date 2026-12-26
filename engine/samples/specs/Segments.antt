@@ -1,0 +1,376 @@
+-- A whole segment as the packer writes it, whatever weights it has chosen, and that its numbers come back.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.samples.specs use
+    after, after-less, asks, asks-below, before, blank, coded_by, column, empty, follow, get, headed, left, lined, looked, few, now, numbers, numbers_of, ready, segment, w16, weightier, weights, word
+from Rattle.samples.specs.Tables use AllFit, all-back, bits_of_all, dealt, looked-ask, looked-length, looked-numbers, numbers-get, numbers-length, numbers-set
+from Rattle.samples.specs.Wrapping use Fits, Width
+from Rattle.samples.types use Ask, Below, Beyond, Column, Done, Minus, More, Same, Table, Weights
+from Rattle.coder64.specs use FULL, full-range
+from Rattle.steps.specs use Asked, asked-length, final, made, there_and_back, write-short, written
+from RattleGenerated.Prelude use None, Option, Some, ⊤, inl, inr, pos, ℤ, ◌⊎◌
+from RattleIntegers.Integer use difference, negsuc
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-append, drop-drop, drop_left, get_or, length, length-append, length-set, replicate, set, set-get_or, take, take-suc, take_of_length-le
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the weights in front
+
+abbrev pub Short : ℤ → Type 0
+Short (pos n) = n < 32768
+Short (negsuc n) = n < 32768
+
+abbrev pub AllShort : List ℤ → Type 0
+AllShort [] = ⊤
+AllShort (v ∷ vs) = Short v × AllShort vs
+
+abbrev pub words : List ℤ → List ℕ
+words [] = []
+words (v ∷ vs) = unsigned 16 v % 256 ∷ unsigned 16 v / 256 ∷ words vs
+
+words-length : (vs : List ℤ) → length (words vs) ≡ 2 * length vs
+words-length [] = refl
+words-length (v ∷ vs) = omega (words-length vs)
+
+short-back : (v : ℤ) → Short v → signed 16 (unsigned 16 v) ≡ v
+short-back (pos n) h =
+    let e : n % 65536 ≡ n = mod-eq_of_lt (omega h) in
+    ap (signed 16) e ∙ ap (λ b. cond b (pos n) (difference n 65536)) ((ltb-eq-true_iff n 32768).1 h)
+short-back (negsuc n) h =
+    let u = 65535 - n in
+    let e : 65536 - suc (n % 65536) ≡ u = ap (λ n. 65536 - suc n) (mod-eq_of_lt (omega h)) ∙ omega in
+    ap (signed 16) e ∙ ap (λ b. cond b (pos u) (difference u 65536)) ((ltb-eq-false_iff u 32768).1 (omega h)) ∙ eq_of_parts (difference u 65536) (negsuc n) (omega (integers, h))
+
+word-back : (v : ℤ) (d : List ℕ) → Short v → word (unsigned 16 v % 256 ∷ unsigned 16 v / 256 ∷ d) 0 ≡ v
+unfolding word
+word-back v d h =
+    let u = unsigned 16 v in
+    let e : u % 256 + u / 256 * 256 ≡ u = omega in
+    ap (λ n. w16 (pos n)) e ∙ ap (signed 16) (mod-eq_of_lt (modulo-lt 65536 omega v)) ∙ short-back v h
+
+word-next : (a b : ℕ) (d : List ℕ) (k : ℕ) → word (a ∷ b ∷ d) (suc k) ≡ word d k
+unfolding word
+word-next a b d k =
+    let e : 2 * suc k ≡ suc (suc (2 * k)) = omega in
+    let f : 2 * suc k + 1 ≡ suc (suc (2 * k + 1)) = omega in
+    ap (λ i. w16 (pos (get (a ∷ b ∷ d) i + get (a ∷ b ∷ d) (2 * suc k + 1) * 256))) e ∙ ap (λ i. w16 (pos (get d (2 * k) + get (a ∷ b ∷ d) i * 256))) f
+
+weights-next : (a b : ℕ) (d : List ℕ) (n : ℕ) → weights (a ∷ b ∷ d) (suc n) ≡ word (a ∷ b ∷ d) 0 ∷ weights d n
+unfolding weights
+weights-next a b d zero = refl
+weights-next a b d (suc n) = ap (λ l. l ++ [ word (a ∷ b ∷ d) (suc n) ]) (weights-next a b d n) ∙ ap (λ x. word (a ∷ b ∷ d) 0 ∷ (weights d n ++ [ x ])) (word-next a b d n)
+
+weights-back : (vs : List ℤ) (d : List ℕ) → AllShort vs → weights (words vs ++ d) (length vs) ≡ vs
+unfolding weights
+weights-back [] d h = refl
+weights-back (v ∷ vs) d h =
+    weights-next (unsigned 16 v % 256) (unsigned 16 v / 256) (words vs ++ d) (length vs) ∙ ap (λ x. x ∷ weights (words vs ++ d) (length vs)) (word-back v (words vs ++ d) h.0)
+      ∙ ap (λ l. v ∷ l) (weights-back vs d h.1)
+
+-- What a block's weights for column i have to be.
+pub record Weighed (order i : ℕ) (w : Weights) : Type 0 where
+  pub few : w.shift < 64
+  pub own : length w.own ≡ order
+  pub own_short : AllShort w.own
+  pub others : (length w.others ≡ 0) ⊎ ((0 < length w.others) × (length w.others ≡ before i))
+  pub others_short : AllShort w.others
+
+abbrev pub head_bytes : Weights → List ℕ
+head_bytes w = (w.shift + cond (ltb 0 (length w.others)) 64 0) ∷ (words w.own ++ words w.others)
+
+-- `headed` with its parts given.
+abbrev head_of : ℕ → ℕ → ℕ → List ℕ → Option (Weights × List ℕ)
+head_of order shift more r =
+    cond (ltb (length r / 2) (order + more)) None
+      (Some (record { shift = shift; own = weights r order; others = weights (drop (2 * order) r) more }, drop (2 * (order + more)) r))
+
+flagged : (shift i n : ℕ) → shift < 64 → (n ≡ 0) ⊎ ((0 < n) × (n ≡ before i)) →
+    ((shift + cond (ltb 0 n) 64 0) % 64 ≡ shift) × (cond (eqb ((shift + cond (ltb 0 n) 64 0) / 64 % 2) 1) (before i) 0 ≡ n)
+flagged shift i n few (inl e) =
+    let z : (shift + cond (ltb 0 n) 64 0) ≡ shift = ap (λ b. shift + cond b 64 0) ((ltb-eq-false_iff 0 n).1 (omega e)) ∙ omega in
+    (ap (λ f. f % 64) z ∙ mod-eq_of_lt few,
+     ap (λ b. cond b (before i) 0) ((eqb-eq-false_iff ((shift + cond (ltb 0 n) 64 0) / 64 % 2) 1).1 (λ o. omega (o, z, few))) ∙ sym e)
+flagged shift i n few (inr h) =
+    let z : (shift + cond (ltb 0 n) 64 0) ≡ shift + 64 = ap (λ b. shift + cond b 64 0) ((ltb-eq-true_iff 0 n).1 h.0) in
+    (ap (λ f. f % 64) z ∙ omega few,
+     ap (λ b. cond b (before i) 0) ((eqb-eq-true_iff ((shift + cond (ltb 0 n) 64 0) / 64 % 2) 1).1 (omega (z, few))) ∙ sym h.1)
+
+pub headed-back : (order i : ℕ) (w : Weights) (d : List ℕ) → Weighed order i w → headed order i (head_bytes w ++ d) ≡ Some (w, d)
+unfolding headed
+headed-back order i w d h =
+    let own = words w.own in
+    let others = words w.others in
+    let first' = w.shift + cond (ltb 0 (length w.others)) 64 0 in
+    let more = cond (eqb (first' / 64 % 2) 1) (before i) 0 in
+    let r = (own ++ others) ++ d in
+    let flag : (first' % 64 ≡ w.shift) × (more ≡ length w.others) = flagged w.shift i (length w.others) h.few h.others in
+    let apart : r ≡ own ++ (others ++ d) = append_assoc own others d in
+    let long : length r ≡ 2 * (order + length w.others) + length d =
+          omega (length-append (own ++ others) d, length-append own others, words-length w.own, words-length w.others, h.own) in
+    let ours : weights r order ≡ w.own = ap (λ r. weights r order) apart ∙ ap (weights (own ++ (others ++ d))) (sym h.own) ∙ weights-back w.own (others ++ d) h.own_short in
+    let from : drop (2 * order) r ≡ others ++ d =
+          ap (drop (2 * order)) apart ∙ ap (λ n. drop n (own ++ (others ++ d))) (let e : 2 * order ≡ length own = omega (words-length w.own, h.own) in e) ∙ drop_left own (others ++ d) in
+    let theirs : weights (drop (2 * order) r) (length w.others) ≡ w.others = ap (λ l. weights l (length w.others)) from ∙ weights-back w.others d h.others_short in
+    let rest : drop (2 * (order + length w.others)) r ≡ d =
+          ap (λ n. drop n r) (let e : 2 * (order + length w.others) ≡ length (own ++ others) = omega (length-append own others, words-length w.own, words-length w.others, h.own) in e)
+            ∙ drop_left (own ++ others) d in
+    let W : ℕ → List ℤ → List ℤ → Weights = λ shift own others. record { shift = shift; own = own; others = others } in
+    ap (λ shift. head_of order shift more r) flag.0 ∙ ap (λ more. head_of order w.shift more r) flag.1
+      ∙ ap (λ b. cond b None (Some (W w.shift (weights r order) (weights (drop (2 * order) r) (length w.others)), drop (2 * (order + length w.others)) r)))
+          ((ltb-eq-false_iff (length r / 2) (order + length w.others)).1 (omega long))
+      ∙ ap (λ o. Some (W w.shift o (weights (drop (2 * order) r) (length w.others)), drop (2 * (order + length w.others)) r)) ours
+      ∙ ap (λ o. Some (W w.shift w.own o, drop (2 * (order + length w.others)) r)) theirs ∙ ap (λ d. Some (w, d)) rest
+
+-- The columns with these weights, given to them in turn from column i on.
+abbrev pub laden : List Column → ℕ → List Weights → List Column
+laden l i [] = l
+laden l i (w ∷ ws) = laden (weightier l i w) (follow i (length l)) ws
+
+abbrev pub AllWeighed : ℕ → ℕ → ℕ → List Weights → Type 0
+AllWeighed order n i [] = ⊤
+AllWeighed order n i (w ∷ ws) = Weighed order i w × AllWeighed order n (follow i n) ws
+
+abbrev pub heads_bytes : List Weights → List ℕ
+heads_bytes [] = []
+heads_bytes (w ∷ ws) = head_bytes w ++ heads_bytes ws
+
+lined-back : (order n : ℕ) (ws : List Weights) (l : List Column) (i : ℕ) (d : List ℕ) → length l ≡ n → AllWeighed order n i ws →
+    lined order (length ws) l i (heads_bytes ws ++ d) ≡ Some (laden l i ws, d)
+unfolding lined
+lined-back order n [] l i d long h = refl
+lined-back order n (w ∷ ws) l i d long h =
+    let on : Option (Weights × List ℕ) → Option (List Column × List ℕ) = λ o.
+          elim o [ None ↦ None | Some got ↦ lined order (length ws) (weightier l i got.0) (follow i (length l)) got.1 ] in
+    let next = weightier l i w in
+    ap (λ d. on (headed order i d)) (append_assoc (head_bytes w) (heads_bytes ws) d) ∙ ap on (headed-back order i w (heads_bytes ws ++ d) h.0)
+      ∙ lined-back order n ws next (follow i (length l)) d (length-set l i (record (column l i) { weights = (column l i).weights ++ [ w ] }) ∙ long)
+          (subst (λ m. AllWeighed order n (follow i m) ws) (sym long) h.1)
+
+-- Weights change no number.
+laden-numbers : (ws : List Weights) (l : List Column) (i : ℕ) → (numbers (laden l i ws) ≡ numbers l) × (length (laden l i ws) ≡ length l)
+laden-numbers [] l i = (refl, refl)
+laden-numbers (w ∷ ws) l i =
+    let c = record (column l i) { weights = (column l i).weights ++ [ w ] } in
+    let h = laden-numbers ws (weightier l i w) (follow i (length l)) in
+    (h.0 ∙ numbers-set l i c ∙ ap (set (numbers l) i) (sym (numbers-get l i)) ∙ set-get_or (numbers l) i [], h.1 ∙ length-set l i c)
+
+-- ---- the order of the numbers
+
+-- Row t.
+abbrev pub row : List (List ℤ) → ℕ → List ℤ
+row [] t = []
+row (x ∷ l) t = get_or x t (pos 0) ∷ row l t
+
+-- The rows from t on, n of them, one after the other.
+abbrev pub rows_from : List (List ℤ) → ℕ → ℕ → List ℤ
+rows_from l t zero = []
+rows_from l t (suc n) = row l t ++ rows_from l (suc t) n
+
+-- Each column's first t numbers.
+abbrev firsts : List (List ℤ) → ℕ → List (List ℤ)
+firsts [] t = []
+firsts (x ∷ l) t = take t x ∷ firsts l t
+
+abbrev pub AllLong : ℕ → List (List ℤ) → Type 0
+AllLong n [] = ⊤
+AllLong n (x ∷ l) = (length x ≡ n) × AllLong n l
+
+row-length : (l : List (List ℤ)) (t : ℕ) → length (row l t) ≡ length l
+row-length [] t = refl
+row-length (x ∷ l) t = ap suc (row-length l t)
+
+firsts-length : (l : List (List ℤ)) (t : ℕ) → length (firsts l t) ≡ length l
+firsts-length [] t = refl
+firsts-length (x ∷ l) t = ap suc (firsts-length l t)
+
+at-length : {A : Type 0} (done : List A) (a d : A) (l : List A) → get_or (done ++ a ∷ l) (length done) d ≡ a
+at-length [] a d l = refl
+at-length (x ∷ done) a d l = at-length done a d l
+
+put-length : {A : Type 0} (done : List A) (a b : A) (l : List A) → set (done ++ a ∷ l) (length done) b ≡ (done ++ [ b ]) ++ l
+put-length [] a b l = refl
+put-length (x ∷ done) a b l = ap (λ l. x ∷ l) (put-length done a b l)
+
+-- One number of a row.
+deal-one : (n t : ℕ) (x : List ℤ) (l done : List (List ℤ)) → t < n → length x ≡ n →
+    set (done ++ take t x ∷ l) (length done) (get_or (done ++ take t x ∷ l) (length done) [] ++ [ get_or x t (pos 0) ]) ≡ (done ++ [ take (suc t) x ]) ++ l
+deal-one n t x l done lt long =
+    ap (λ a. set (done ++ take t x ∷ l) (length done) (a ++ [ get_or x t (pos 0) ])) (at-length done (take t x) [] l)
+      ∙ put-length done (take t x) (take t x ++ [ get_or x t (pos 0) ]) l ∙ ap (λ a. (done ++ [ a ]) ++ l) (sym (take-suc x t (pos 0) (omega (lt, long))))
+
+-- A row goes to the columns that it is still to come to, and then it is the first one's turn again.
+deal-row : (n t : ℕ) (l : List (List ℤ)) (x : List ℤ) (done : List (List ℤ)) (xs : List ℤ) → t < n → AllLong n (x ∷ l) →
+    dealt (length done) (done ++ firsts (x ∷ l) t) (row (x ∷ l) t ++ xs) ≡ dealt 0 (done ++ firsts (x ∷ l) (suc t)) xs
+deal-row n t [] x done xs lt long =
+    let all = length-append done [ take t x ] in
+    let turn : follow (length done) (length (done ++ [ take t x ])) ≡ 0 =
+          ap (λ b. cond b (length done + 1) 0) ((ltb-eq-false_iff (length done + 1) (length (done ++ [ take t x ]))).1 (omega all)) in
+    ap (λ i. dealt i (set (done ++ [ take t x ]) (length done) (get_or (done ++ [ take t x ]) (length done) [] ++ [ get_or x t (pos 0) ])) xs) turn
+      ∙ ap (λ l. dealt 0 l xs) (deal-one n t x [] done lt long.0 ∙ append-nil (done ++ [ take (suc t) x ]))
+deal-row n t (y ∷ l) x done xs lt long =
+    let rest = firsts (y ∷ l) t in
+    let done' = done ++ [ take (suc t) x ] in
+    let ys = row (y ∷ l) t ++ xs in
+    let all = length-append done (take t x ∷ rest) in
+    let turn : follow (length done) (length (done ++ take t x ∷ rest)) ≡ length done' =
+          ap (λ b. cond b (length done + 1) 0) ((ltb-eq-true_iff (length done + 1) (length (done ++ take t x ∷ rest))).1 (omega all)) ∙ sym (length-append done [ take (suc t) x ]) in
+    ap (λ i. dealt i (set (done ++ take t x ∷ rest) (length done) (get_or (done ++ take t x ∷ rest) (length done) [] ++ [ get_or x t (pos 0) ])) ys) turn
+      ∙ ap (λ l. dealt (length done') l ys) (deal-one n t x rest done lt long.0) ∙ deal-row n t l y done' xs lt long.1
+      ∙ ap (λ l. dealt 0 l xs) (append_assoc done [ take (suc t) x ] (firsts (y ∷ l) (suc t)))
+
+deal-rows : (n t : ℕ) (x : List ℤ) (l : List (List ℤ)) (todo : ℕ) → t + todo ≡ n → AllLong n (x ∷ l) →
+    dealt 0 (firsts (x ∷ l) t) (rows_from (x ∷ l) t todo) ≡ firsts (x ∷ l) n
+deal-rows n t x l zero e long = ap (firsts (x ∷ l)) (omega e)
+deal-rows n t x l (suc todo) e long =
+    deal-row n t l x [] (rows_from (x ∷ l) (suc t) todo) (omega e) long ∙ deal-rows n (suc t) x l todo (omega e) long
+
+firsts-all : (n : ℕ) (l : List (List ℤ)) → AllLong n l → firsts l n ≡ l
+firsts-all n [] h = refl
+firsts-all n (x ∷ l) h = ap (λ x. x ∷ firsts l n) (take_of_length-le x {i = n} (omega h.0)) ∙ ap (λ l. x ∷ l) (firsts-all n l h.1)
+
+-- ---- the whole segment
+
+abbrev pub Each : ℕ → List (List ℤ) → Type 0
+Each m [] = ⊤
+Each m (x ∷ l) = AllFit m x × Each m l
+
+fit-at : (m : ℕ) (x : List ℤ) (t : ℕ) → AllFit m x → t < length x → Fits m (get_or x t (pos 0))
+fit-at m [] t h lt = absurd omega
+fit-at m (a ∷ x) zero h lt = h.0
+fit-at m (a ∷ x) (suc t) h lt = fit-at m x t h.1 (omega lt)
+
+fit-row : (m n t : ℕ) (l : List (List ℤ)) → Each m l → AllLong n l → t < n → AllFit m (row l t)
+fit-row m n t [] h long lt = tt
+fit-row m n t (x ∷ l) h long lt = (fit-at m x t h.0 (omega (long.0, lt)), fit-row m n t l h.1 long.1 lt)
+
+fit-append : (m : ℕ) (xs ys : List ℤ) → AllFit m xs → AllFit m ys → AllFit m (xs ++ ys)
+fit-append m [] ys a b = b
+fit-append m (x ∷ xs) ys a b = (a.0, fit-append m xs ys a.1 b)
+
+fit-rows : (m n t todo : ℕ) (l : List (List ℤ)) → Each m l → AllLong n l → t + todo ≡ n → AllFit m (rows_from l t todo)
+fit-rows m n t zero l h long e = tt
+fit-rows m n t (suc todo) l h long e =
+    fit-append m (row l t) (rows_from l (suc t) todo) (fit-row m n t l h long (omega e)) (fit-rows m n (suc t) todo l h long (omega e))
+
+rows-length : (l : List (List ℤ)) (t n : ℕ) → length (rows_from l t n) ≡ n * length l
+rows-length l t zero = omega
+rows-length l t (suc n) = omega (length-append (row l t) (rows_from l (suc t) n), row-length l t, rows-length l (suc t) n)
+
+numbers-append : (a b : List Column) → numbers (a ++ b) ≡ numbers a ++ numbers b
+unfolding numbers
+numbers-append [] b = refl
+numbers-append (c ∷ a) b = ap (λ l. c.x ∷ l) (numbers-append a b)
+
+replicate-next : (n : ℕ) → replicate {A = List ℤ} n [] ++ [ [] ] ≡ replicate (suc n) []
+unfolding replicate
+replicate-next zero = refl
+replicate-next (suc n) = ap (λ l. [] ∷ l) (replicate-next n)
+
+blank-numbers : (n : ℕ) → (length (blank n) ≡ n) × (numbers (blank n) ≡ replicate n [])
+unfolding blank empty numbers replicate
+blank-numbers zero = (refl, refl)
+blank-numbers (suc n) =
+    let h = blank-numbers n in
+    (length-append (blank n) [ empty ] ∙ omega h.0, numbers-append (blank n) [ empty ] ∙ ap (λ l. l ++ [ [] ]) h.1 ∙ replicate-next n)
+
+firsts-none : (l : List (List ℤ)) → firsts l 0 ≡ replicate (length l) []
+unfolding replicate
+firsts-none [] = refl
+firsts-none (x ∷ l) = ap (λ r. [] ∷ r) (firsts-none l)
+
+-- What the packer writes: the weights, and then the numbers row by row.
+unfoldable pub coded : ℕ → ℕ → List Weights → List (List ℤ) → List ℕ
+coded m rows ws l =
+    let it = ready m (rows * length l) (laden (blank (length l)) 0 ws) in
+    heads_bytes ws ++ written asks after it (bits_of_all it (rows_from l 0 rows))
+
+-- The columns `x ∷ l`, `rows` numbers each, come back, whatever weights were chosen for them.
+pub segment-back : (order m rows : ℕ) (ws : List Weights) (x : List ℤ) (l : List (List ℤ)) → Width m → m ≤ 4611686018427387904 →
+    AllLong rows (x ∷ l) → Each m (x ∷ l) → AllWeighed order (length (x ∷ l)) 0 ws → length ws ≡ (rows + 4095) / 4096 * length (x ∷ l) →
+    segment (length (x ∷ l)) order m rows (coded m rows ws (x ∷ l)) ≡ Some (x ∷ l)
+unfolding coded looked ready segment
+segment-back order m rows ws x l w few long fits weighed count =
+    let all = x ∷ l in
+    let c = length all in
+    let columns = laden (blank c) 0 ws in
+    let xs = rows_from all 0 rows in
+    let t : Table = record { columns = columns; m = m; filters = leb m 65536; col = 0; left = rows * c } in
+    let it = looked t in
+    let bs = bits_of_all it xs in
+    let stream = written asks after it bs in
+    let same = laden-numbers ws (blank c) 0 in
+    let inside : 0 < length columns = omega (same.1, (blank-numbers c).0) in
+    let h =
+          all-back xs it w few (fit-rows m rows 0 rows all fits long omega) (sym (rows-length all 0 rows)) (omega (looked-length t, inside)) (looked-ask t inside) in
+    let start : numbers it.columns ≡ firsts all 0 = looked-numbers t ∙ same.0 ∙ (blank-numbers c).1 ∙ sym (firsts-none all) in
+    let head' : lined order ((rows + 4095) / 4096 * c) (blank c) 0 (heads_bytes ws ++ stream) ≡ Some (columns, stream) =
+          ap (λ k. lined order k (blank c) 0 (heads_bytes ws ++ stream)) (sym count) ∙ lined-back order c ws (blank c) 0 stream (blank-numbers c).0 weighed in
+    ap (coded_by m (rows * c)) head' ∙ ap numbers_of (there_and_back asks after bs it (left it) h.0 (asked-length asks after left after-less bs it h.0))
+      ∙ ap Some (h.1 ∙ ap (λ ls. dealt 0 ls xs) start ∙ deal-rows rows 0 x l rows omega long ∙ firsts-all rows all long)
+
+
+-- ---- how long it is
+
+few-most : (a : Ask) → few a ≤ 133
+few-most Done = omega
+few-most Same = omega
+few-most More = omega
+few-most (Beyond up step) = omega
+few-most (Below k i v) = grind
+few-most (Minus v) = omega
+
+left-most : (it : Table) → left it ≤ it.left * 133
+unfolding left
+left-most it = go (eqb it.left 0) refl
+  where
+    go : (b : Bool) → eqb it.left 0 ≡ b → cond b 0 ((it.left - 1) * 133 + few (now it).ask) ≤ it.left * 133
+    go true e = omega
+    go false e = omega (few-most (now it).ask, (eqb-eq-false_iff it.left 0).0 e)
+
+heads-length : (order n i : ℕ) (ws : List Weights) → AllWeighed order n i ws →
+    ((1 + 2 * order) * length ws ≤ length (heads_bytes ws)) × (length (heads_bytes ws) ≤ (31 + 2 * order) * length ws)
+heads-length order n i [] h = (omega, omega)
+heads-length order n i (w ∷ ws) h =
+    let next = heads-length order n (follow i n) ws h.1 in
+    let own = words w.own in
+    let others = words w.others in
+    let at : length (head_bytes w ++ heads_bytes ws) ≡ 1 + 2 * order + 2 * length w.others + length (heads_bytes ws) =
+          omega (length-append (head_bytes w) (heads_bytes ws), length-append own others, words-length w.own, words-length w.others, h.0.own) in
+    let some : length w.others ≤ 15 = least h.0.others in
+    (omega (at, next.0), omega (at, some, next.1))
+  where
+    least : (length w.others ≡ 0) ⊎ ((0 < length w.others) × (length w.others ≡ before i)) → length w.others ≤ 15
+    least (inl e) = omega e
+    least (inr e) = go (ltb i 15) refl
+      where
+        go : (b : Bool) → ltb i 15 ≡ b → length w.others ≤ 15
+        go true l = omega (e.1 ∙ ap (λ b. cond b i 15) l, (ltb-eq-true_iff i 15).0 l)
+        go false l = omega (e.1 ∙ ap (λ b. cond b i 15) l)
+
+-- It has room for the weights, and takes at most so many bytes.
+pub coded-length : (order m rows : ℕ) (ws : List Weights) (x : List ℤ) (l : List (List ℤ)) → Width m → m ≤ 4611686018427387904 →
+    AllLong rows (x ∷ l) → Each m (x ∷ l) → AllWeighed order (length (x ∷ l)) 0 ws →
+    ((1 + 2 * order) * length ws ≤ length (coded m rows ws (x ∷ l))) × (length (coded m rows ws (x ∷ l)) ≤ (31 + 2 * order) * length ws + 1064 * (rows * length (x ∷ l)) + 8)
+unfolding coded looked ready
+coded-length order m rows ws x l w few long fits weighed =
+    let all = x ∷ l in
+    let c = length all in
+    let columns = laden (blank c) 0 ws in
+    let xs = rows_from all 0 rows in
+    let t : Table = record { columns = columns; m = m; filters = leb m 65536; col = 0; left = rows * c } in
+    let it = looked t in
+    let bs = bits_of_all it xs in
+    let same = laden-numbers ws (blank c) 0 in
+    let inside : 0 < length columns = omega (same.1, (blank-numbers c).0) in
+    let h =
+          all-back xs it w few (fit-rows m rows 0 rows all fits long omega) (sym (rows-length all 0 rows)) (omega (looked-length t, inside)) (looked-ask t inside) in
+    let heads = heads-length order c 0 ws weighed in
+    let all_bits : length bs ≤ rows * c * 133 = omega (asked-length asks after left after-less bs it h.0, left-most it) in
+    let size = length-append (heads_bytes ws) (written asks after it bs) in
+    (omega (size, heads.0), omega (size, heads.1, all_bits, write-short asks after bs it 0 FULL full-range h.0))

@@ -213,8 +213,9 @@ static int mi_encode(const uint8_t *in, int64_t n, const MiPlace *place, Buf *ou
     put_u64(out, (uint64_t)k);
     g_texts = m;                                         // the copy with the made-up block
     need(need_of(m));
+    g_held = m;
     compress_pieces(x, m, out, chosen);
-    g_texts = 0;
+    g_texts = g_held = 0;
     free(x);
     if (out->n - was < n - n / 64) return 1;
     out->n = was;
@@ -223,7 +224,7 @@ static int mi_encode(const uint8_t *in, int64_t n, const MiPlace *place, Buf *ou
 static void mi_decode(Rd *r, uint8_t *out, int64_t n) {
     const int64_t b = get_in(r, 0, 8 * n - 1), at = b >> 3;
     const int to = (int)(b & 7), low = (int)get_in(r, 0, (1 << to) - 1), k = (int)get_in(r, 0, MI_BLOCK);
-    uint8_t *const x = got(malloc((size_t)(n + k) + 1));
+    uint8_t *const x = hold(n + k);
     decompress_body(r, x, n + k, 0);
     memcpy(out, x, (size_t)at);
     memcpy(out + at, x + at + k, (size_t)(n - at));

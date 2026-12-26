@@ -1,0 +1,121 @@
+-- Columns of numbers that were computed from others: prototype/fast/derive.h. `Steps` is only for proofs.
+
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use to_f32
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.derived.types use Derived
+pub from Rattle.reading.specs use told, Within
+from Rattle.reading.specs use follow, fours, taken, when
+from Rattle.samples.specs use w64, wrap
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ℤ, ◌+ℤ◌
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary64, canonicalize
+from RattleIntegers.Integer use ltb_ℤ, negsuc
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, set, take
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub float : ℤ → Float
+float v = canonicalize (of_int binary64 v)
+
+-- The float of 8 bytes that is the one of 4 with these bits.
+unfoldable pub wide : ℕ → Float
+wide bits = rounded binary64 (canonicalize (to_f32 bits))
+
+-- Where v is between -1 and 1, the ends of its column's range. It goes up to twice as far.
+unfoldable pub place : ℤ → ℕ → ℕ → Float
+place v mid inv =
+    let z = mul binary64 (sub binary64 (float v) (wide mid)) (wide inv) in
+    cond (lt z (float (negsuc 1))) (float (negsuc 1)) (cond (lt (float (pos 2)) z) (float (pos 2)) z)
+
+-- The Chebyshev polynomials of z: each is 2 z times the one before, less the one before that.
+unfoldable pub climb : Float → Float → Float → ℕ → List Float
+climb z a b zero = []
+climb z a b (suc k) = b ∷ climb z b (sub binary64 (mul binary64 (mul binary64 (float (pos 2)) z) b) a) k
+
+abbrev pub ladder : Float → ℕ → List Float
+ladder z deg = float (pos 1) ∷ climb z (float (pos 1)) z deg
+
+abbrev pub rungs : Derived → ℕ → List ℤ → List Float
+rungs d i row =
+    cond (ltb i (length d.of) && (ltb i (length d.mid) && ltb i (length d.inv)))
+      (ladder (place (get_or row (get_or d.of i 0) (pos 0)) (get_or d.mid i 0) (get_or d.inv i 0)) d.deg)
+      (ladder (float (pos 1)) 0)
+
+-- The products of three polynomials, with a degree below n together.
+abbrev pub third : Float → List Float → ℕ → List Float
+third p [] n = []
+third p (c ∷ z) zero = []
+third p (c ∷ z) (suc n) = mul binary64 p c ∷ third p z n
+
+abbrev pub second : Float → List Float → List Float → ℕ → List Float
+second p [] z n = []
+second p (b ∷ y) z zero = []
+second p (b ∷ y) z (suc n) = third (mul binary64 p b) z (suc n) ++ second p y z n
+
+abbrev pub first : List Float → List Float → List Float → ℕ → List Float
+first [] y z n = []
+first (a ∷ x) y z zero = []
+first (a ∷ x) y z (suc n) = second a y z (suc n) ++ first x y z n
+
+-- Each term times its weight.
+abbrev pub sum : Float → List Float → List ℕ → Float
+sum f [] w = f
+sum f (b ∷ t) [] = f
+sum f (b ∷ t) (x ∷ w) = sum (add binary64 f (mul binary64 (wide x) b)) t w
+
+abbrev pub MOST : ℤ
+MOST = pos 1000000000000000
+
+-- The nearest whole number, and 10 ^ 15 at most, also for what is no number. Adding 2 ^ 52 * 1.5 and taking it away again rounds.
+unfoldable pub nearest : Float → ℤ
+nearest f =
+    let v = float_as_signed 64 (sub binary64 (add binary64 f (float (pos 6755399441055744))) (float (pos 6755399441055744))) in
+    cond (lt f (float (pos 1125899906842624)))
+      (cond (lt (float (negsuc 1125899906842623)) f) (cond (ltb_ℤ MOST v) MOST (cond (ltb_ℤ v (negsuc 999999999999999)) (negsuc 999999999999999) v))
+        (negsuc 999999999999999))
+      MOST
+
+-- What the polynomial says for one row.
+unfoldable pub says : Derived → List ℤ → ℤ
+says d row = nearest (sum (float (pos 0)) (first (rungs d 0 row) (rungs d 1 row) (rungs d 2 row) (d.deg + 1)) d.w)
+
+unfoldable pub derive : ℕ → Derived → List ℤ → List ℤ
+derive m d row = cond (ltb d.y (length row)) (set row d.y (wrap (w64 (get_or row d.y (pos 0) +ℤ says d row)) m)) row
+
+-- ---- as the packer says it
+
+abbrev pub count_of : ℕ → ℕ → ℕ
+count_of k deg = cond (eqb k 1) (deg + 1) (cond (eqb k 2) ((deg + 1) * (deg + 2) / 2) ((deg + 1) * (deg + 2) / 2 * (deg + 3) / 3))
+
+abbrev pub able : ℕ → ℕ → ℕ → ℕ → Bool
+able y k deg count = ltb y count && (leb 1 k && (leb k 3 && (leb deg 8 && leb (count_of k deg) 45)))
+
+abbrev pub below : ℕ → List ℕ → Bool
+below count [] = true
+below count (x ∷ l) = ltb x count && below count l
+
+-- The columns it is computed from and the floats, which stand together, for n terms.
+abbrev pub made_of : ℕ → ℕ → ℕ → ℕ → List ℕ → Derived
+made_of y k deg n d = record { y = y; deg = deg; of = take k d; mid = fours k (drop k d); inv = fours k (drop (5 * k) d); w = fours n (drop (9 * k) d) }
+
+abbrev pub worked : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option (Derived × List ℕ)
+worked count y k deg n l =
+    when (able y k deg count) (follow (taken (9 * k + 4 * n) l) (λ got. when (below count (take k got.0)) (Some (made_of y k deg n got.0, got.1))))
+
+-- Which column it is, how many it is computed from, and the degree, and then the rest.
+abbrev pub of_head : ℕ → (List ℕ × List ℕ) → Option (Derived × List ℕ)
+of_head count got = worked count (get_or got.0 0 0) (get_or got.0 1 0) (get_or got.0 2 0) (count_of (get_or got.0 1 0) (get_or got.0 2 0)) got.1
+
+unfoldable pub read : ℕ → List ℕ → Option (Derived × List ℕ)
+read count l = follow (taken 3 l) (of_head count)
+
+abbrev pub Small : Option (Derived × ℕ) → Type 0
+Small None = ⊤
+Small (Some got) = got.0.deg < 256

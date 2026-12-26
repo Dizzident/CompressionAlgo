@@ -20,8 +20,6 @@
 #include "match.h"
 #include "arith.h"
 #include "relate.h"
-#pragma GCC push_options
-#pragma GCC optimize ("fp-contract=off")
 #define LN_IN static __attribute__((always_inline)) inline
 
 #ifndef LN_TB
@@ -242,13 +240,15 @@ static int ln_depth(int c0) { return ilog2u((uint64_t)(c0 | 1)) - 1; }
 #ifndef LN_UNBORN
 #include "born_ln.h"
 #endif
-static Ln *ln_new(int64_t n, int list) {
+static int ln_fb(int64_t n) { const int b = ilog2u((uint64_t)n) - 3; return b < 10 ? 10 : b > MX_MOST ? MX_MOST : b; }      // an entry for every 8 bytes
+static Ln *ln_new(int64_t n, int64_t own, int list) {     // own: how much of the n bytes it sees itself
     const int b = ilog2u((uint64_t)n) - 1, more = n >= 2 << 20 ? LN_MORE : 0;
     const int tb = b < 10 ? 10 : b > LN_TB + more ? LN_TB + more : b, lb = b < 10 ? 10 : b > LN_LB + more ? LN_LB + more : b;
     const size_t slots = (size_t)LN_D << tb;
-    void *part[4];
-    #define LN_SIZES(tb, lb) (const size_t[]){sizeof(Ln), ((size_t)LN_D << (tb)) * sizeof(MxSlot), (sizeof(uint32_t) * LN_L << (lb)) + 64, sizeof(int32_t) << ((tb) + 3)}
-    Ln *m = tables_new(4, LN_SIZES(tb, lb), part);
+    void *part[5];
+    const int fb = ln_fb(own);
+    #define LN_SIZES(tb, lb, fb) (const size_t[]){sizeof(Ln), ((size_t)LN_D << (tb)) * sizeof(MxSlot), (sizeof(uint32_t) * LN_L << (lb)) + 64, sizeof(int32_t) << ((tb) + 3), sizeof(int32_t) << (fb)}
+    Ln *m = tables_new(5, LN_SIZES(tb, lb, fb), part);
     m->most = m->pause = INT64_MAX;
     m->tb = tb;
     m->ts = 33 - tb;
@@ -286,7 +286,7 @@ static Ln *ln_new(int64_t n, int list) {
         for (int x = 0; x < 17; x++) for (int k = 0; k < 16; k++) m->v[x][q][k] = BORN_NV1((x ? 4 : 0) + ln_depth(k), q);
         for (int x = 0; x < 2; x++) for (int k = 0; k < 4; k++) m->vn[x][q][k] = BORN_NV1(8 + x * 4 + k, q);
     }
-    mx_match_init(&m->f, m->tb + 3, part[3]);
+    mx_match_init(&m->f, m->tb + 3, part[3], fb, part[4]);
     ar_new(&m->y.nums);
     for (int r = 0; r < 64; r++) m->run[LN_FIELD][64 + r] = (LnRun){(uint16_t)(65536 * (1 - 1.0 / (1.5 + (r >> 1)))), 55000, 45000, 0};
     return m;
@@ -294,10 +294,14 @@ static Ln *ln_new(int64_t n, int list) {
 static void ln_free(Ln *m) { free(m->y.steps); rl_free(&m->y.rel); free(m); }
 // Goes on from what a has learned of `from` bytes on its own, for data that ends at n.
 static Ln *ln_fork(const Ln *a, int64_t from, int64_t n) {
-    void *part[4];
-    const size_t *const size = LN_SIZES(a->tb, a->lb);
-    Ln *const m = tables_new(4, size, part);
-    memcpy(m, a, sizeof *m); memcpy(part[1], a->t, size[1]); memcpy(part[2], a->last, size[2]); memcpy(part[3], a->f.at, size[3]);
+    void *part[5];
+    const size_t *const size = LN_SIZES(a->tb, a->lb, ln_fb(n) > a->f.fb ? ln_fb(n) : a->f.fb);
+    Ln *const m = tables_new(5, size, part);
+    memcpy(m, a, sizeof *m); memcpy(part[1], a->t, size[1]); memcpy(part[2], a->last, size[2]); memcpy(part[3], a->f.at, size[3]); 
+    m->f.far = part[4];                                  // a larger one: each entry goes to all places that its hash may have there
+    while (sizeof(int32_t) << m->f.fb < size[4]) m->f.fb++;
+    for (int64_t i = 0; i < 1ll << m->f.fb; i++) m->f.far[i] = a->f.far[i >> (m->f.fb - a->f.fb)];
+   
     m->t = part[1]; m->last = part[2]; m->f.at = part[3]; m->f.line = m->f.at + (a->f.line - a->f.at);
     if (a->y.steps) { m->y.steps = got(calloc((size_t)(n >> LN_STEP) + 2, sizeof(uint16_t))); memcpy(m->y.steps, a->y.steps, (size_t)(from >> LN_STEP) * sizeof(uint16_t)); }
     rl_fork(&m->y.rel, &a->y.rel, n);
@@ -808,9 +812,10 @@ LN_IN void ln_remember(Ln *m, const LnSoon *q, const LnKnown *l, int byte, uint3
 #endif
 }
 
-// The encoder, some bytes ahead: the match before byte j, and what leads to its contexts, unless the match will settle it.
-LN_IN void ln_ready(Ln *m, const uint8_t *buf, int64_t j, LnSoon *q, const int list) {
-    if (j) mx_follow(&m->f, buf, j - 1, buf[j - 1], m->y.c4);
+// The encoder, some bytes ahead: the match before byte j, and what leads to its contexts, unless the match will settle it. begins: byte j is the
+// first of a part, and the match knows the one before already.
+LN_IN void ln_ready(Ln *m, const uint8_t *buf, int64_t j, LnSoon *q, const int begins, const int list) {
+    if (!begins) mx_follow(&m->f, buf, j - 1, buf[j - 1], m->y.c4);
     q->ptr = m->f.ptr; q->len = m->f.len; q->old = mx_old(&m->f, buf);
     ln_features(&m->y, buf, j, q, list);
     q->set = q->len < LN_LONG || buf[q->ptr] != buf[j];
@@ -888,9 +893,10 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
     }
     LnSoon soon[LN_AHEAD];
     if (again) { memcpy(soon, m->held, sizeof soon); m->paused = 0; }
-    else if (!dec) for (int64_t i = from; i < from + LN_AHEAD - 1 && i < n; i++) ln_ready(m, buf, i, &soon[i % LN_AHEAD], list);
+    else if (!dec) for (int64_t i = from; i < from + LN_AHEAD - 1 && i < n; i++) ln_ready(m, buf, i, &soon[i % LN_AHEAD], i == from, list);
     else soon[from & 1].set = 0;
-    for (int64_t i = again ? again : from; i < n; i++) {
+    int64_t i = again ? again : from;
+    for (; i < n; i++) {
         if (!(i & 255)) {
             if (dec ? coder_over(c) : c->o > m->most) break;
             if (!dec && i >= m->pause) { memcpy(m->held, soon, sizeof soon); m->paused = i; break; }
@@ -898,7 +904,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
             m->lr = (list == LN_TEXT ? LN_LR : LN_LRB) + more;
         }
         LnSoon *const q = &soon[i % (dec ? 2 : LN_AHEAD)], *const after = &soon[(i + 1) & 1];
-        if (!dec && i + LN_AHEAD - 1 < n) ln_ready(m, buf, i + LN_AHEAD - 1, &soon[(i + LN_AHEAD - 1) % LN_AHEAD], list);
+        if (!dec && i + LN_AHEAD - 1 < n) ln_ready(m, buf, i + LN_AHEAD - 1, &soon[(i + LN_AHEAD - 1) % LN_AHEAD], 0, list);
         const int64_t ptr = dec ? m->f.ptr : q->ptr;
         const int len = dec ? m->f.len : q->len, old = dec ? mx_old(&m->f, buf) : q->old, far = len >= LN_LONG;
         int pb = len > 0 ? buf[ptr] | 256 : 0, byte = dec ? 0 : buf[i];
@@ -958,6 +964,9 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
         else if (!(++m->turn & 3)) ln_runs(&l, byte, ok, 0);
         ln_remember(m, q, &l, byte, ok, list);
     }
+    // The last byte is learned here, as the decoder does it, and not with the next part's first one: ln_fork() copies entries of the table of matches to
+    // several places, and those that are written after it get to one only.
+    if (!dec && i == n && n > from) mx_follow(&m->f, buf, n - 1, buf[n - 1], m->y.c4);
 #ifdef LN_TRAIN
     if (!dec && n >= 1 << 15 && getenv("LN_DUMP")) ln_dump(m, list);
 #endif
@@ -973,4 +982,3 @@ static void ln_code(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int 
     static void (*const way[2][LN_LISTS])(Coder *, uint8_t *, int64_t, int64_t, Ln *) = {{ln_pack_text, ln_pack_even, ln_pack_tables, ln_pack_code, ln_pack_rows}, {ln_unpack_text, ln_unpack_even, ln_unpack_tables, ln_unpack_code, ln_unpack_rows}};
     way[c->dec != 0][list](c, buf, from, n, m);
 }
-#pragma GCC pop_options

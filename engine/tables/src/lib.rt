@@ -1,0 +1,424 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Tables of numbers: `num_decode` of `prototype/fast/fast.c`. Rows of up to 64 numbers of 1, 2 or 4 bytes, or of floats that are
+//! short decimals, sent as whole numbers. The rows are cut into parts, each packed by itself (see `samples`). In front of them stand
+//! the floats that are no short decimals, the columns that others give, and lists of the values that a column has, where its numbers
+//! were sent as their ranks among those.
+
+use blocks::join;
+use derived::{derive, read, Derived};
+use ranks::little;
+use reading::{next, stream, taken};
+use units::{near, signed, Col};
+
+ghost { from native.List use drop, get_or, take };
+
+/// 1, 10, 100 and so on up to 10 ^ 6, as the bits of floats.
+const POWERS: [u64; 7] = [
+    4607182418800017408, 4621819117588971520, 4636737291354636288, 4652007308841189376, 4666723172467343360, 4681608360884174848, 4696837146684686336,
+];
+
+/// How the table is.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub w: usize,     // how many bytes a number has
+    pub count: usize, // how many columns there are
+    pub order: usize, // how many of a column's own numbers foretell the next
+    pub parts: usize,
+    pub head: usize,  // how many bytes stand before the first row
+    pub dec: usize,   // 0 for whole numbers, and k + 1 for floats that are whole numbers divided by 10 ^ k
+    pub rows: usize,
+}
+
+/// Floats that are no such decimals, as they are: their places, and all of their bytes.
+#[derive(Drop)]
+pub struct Odd {
+    pub places: Vec<usize>,
+    pub raws: Vec<u8>,
+}
+
+/// How many parts there have to be at least, for so many numbers.
+fn fewest(all: u64) -> u64
+    ensures { result ≡ specs.fewest all }
+{
+    if all / 4194304 < 64 { all / 4194304 } else { 64 }
+}
+
+/// Whether there can be such a table in n bytes.
+fn good(w: u64, count: u64, order: u64, parts: u64, head: u64, dec: u64, n: u64) -> bool
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.good w count order parts head dec n }
+{
+    let wide = if dec == 0 { w == 1 || (w == 2 || w == 4) } else { w == 4 || w == 8 };
+    let all = 1 <= count && (count <= 64 && (order <= 48 && (1 <= parts && (parts <= 64 && (head <= n && dec <= 7)))));
+    if wide && all { fewest((n - head) / (w * count) * count) <= parts } else { false }
+}
+
+/// The six numbers that it begins with, for n bytes.
+pub fn shape(h: &[u64], n: u64) -> Option<Shape>
+    requires { (length h.now ≡ 6) × (n ≤ 1073741824) }
+    ensures all { result ≡ specs.shape h.now n }
+    ensures good { specs.Fine n result }
+{
+    let w = h[0];
+    let count = h[1];
+    let order = h[2];
+    let parts = h[3];
+    let head = h[4];
+    let dec = h[5];
+    if !good(w, count, order, parts, head, dec, n) {
+        return None;
+    }
+    let rows = (n - head) / (w * count);
+    Some(Shape {
+        w: w as usize,
+        count: count as usize,
+        order: order as usize,
+        parts: parts as usize,
+        head: head as usize,
+        dec: dec as usize,
+        rows: rows as usize,
+    })
+}
+
+/// How many numbers there are of the width that the predictors reckon with.
+fn width(s: &Shape) -> u64
+    ensures value { result ≡ specs.width s.now }
+    ensures some { (0 < result) × (result ≤ 4611686018427387904) }
+{
+    if s.dec > 0 {
+        4503599627370496
+    } else if s.w == 1 {
+        256
+    } else if s.w == 2 {
+        65536
+    } else {
+        4294967296
+    }
+}
+
+/// So many of the floats, each with its distance from the one before it, in a table of `all` numbers.
+fn odds(r: &[u8], at: usize, count: u64, w: usize, all: usize) -> Option<(Odd, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.odds count w all 0 [] [] (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures placed { specs.Placed all count result }
+{
+    let mut places = Vec::new();
+    let mut raws = Vec::new();
+    let mut last = 0;
+    let mut pos = at;
+    let mut k = count;
+    'each: while k > 0 {
+        let (d, i) = next(r, pos);
+        if d >= (all - last) as u64 {
+            return None;
+        }
+        last += d as usize;
+        let (b, e) = taken(r, i, w as u64)?;
+        places.push(last);
+        join(&mut raws, &b);
+        pos = e;
+        k -= 1;
+    }
+    Some((Odd { places, raws }, pos))
+}
+
+/// The floats that are no short decimals.
+pub fn odd(r: &[u8], at: usize, s: &Shape) -> Option<(Odd, usize)>
+    requires place { at ≤ length r.now }
+    requires good { specs.Good s.now }
+    ensures all { specs.odd s.now (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures near { specs.AllNear s.now.w result }
+{
+    if s.dec == 0 {
+        return Some((Odd { places: Vec::new(), raws: Vec::new() }, at));
+    }
+    let most = ((r.len() - at) / (1 + s.w)) as u64;
+    let (count, i) = next(r, at);
+    if count > most {
+        return None;
+    }
+    odds(r, i, count, s.w, s.rows * s.count)
+}
+
+/// The columns that others give, k of them.
+fn helped(r: &[u8], at: usize, k: u64, count: usize) -> Option<(Vec<Derived>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.helped k count [] (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures small { specs.AllSmall result }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    let mut left = k;
+    'each: while left > 0 {
+        let (d, e) = read(r, pos, count)?;
+        all.push(d);
+        pos = e;
+        left -= 1;
+    }
+    Some((all, pos))
+}
+
+/// The same, with their number in front. There are none with fewer than three columns.
+fn helpers(r: &[u8], at: usize, count: usize) -> Option<(Vec<Derived>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.helpers count (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures small { specs.AllSmall result }
+{
+    if count < 3 {
+        return Some((Vec::new(), at));
+    }
+    let (k, i) = next(r, at);
+    if k > 32 {
+        return None;
+    }
+    helped(r, i, k, count)
+}
+
+/// The values that a column has, at most so many. None means that its numbers were sent as they are.
+fn list(r: &[u8], at: usize, most: u64) -> Option<(Vec<u64>, usize)>
+    requires place { at ≤ length r.now }
+    requires few { most ≤ 1048577 }
+    ensures all { specs.list most (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures long { (v : List ℕ) (e : ℕ) → result ≡ Some (v, e) → length v ≤ most }
+{
+    let (count, i) = next(r, at);
+    if count > most {
+        return None;
+    }
+    if count == 0 {
+        return Some((Vec::new(), i));
+    }
+    let (first, j) = next(r, i);
+    let (d, e) = stream(r, j)?;
+    let v = gaps::decode(signed(first), count - 1, &d)?;
+    Some((v, e))
+}
+
+/// The most values that a list may have, of 8 bytes each, if they may take so many.
+fn few(most: u64, rest: u64) -> u64
+    ensures { result ≡ specs.least most (rest / 8) }
+{
+    if most < rest / 8 { most } else { rest / 8 }
+}
+
+/// The lists of k columns. All together may take `room` bytes.
+fn lists(r: &[u8], at: usize, k: usize, most: u64, room: u64) -> Option<(Vec<Vec<u64>>, usize)>
+    requires place { at ≤ length r.now }
+    requires few { most ≤ 1048577 }
+    ensures all { specs.lists k most room [] (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    let mut left = k;
+    let mut rest = room;
+    'each: while left > 0 {
+        let (v, e) = list(r, pos, few(most, rest))?;
+        rest -= 8 * v.len() as u64;
+        all.push(v);
+        pos = e;
+        left -= 1;
+    }
+    Some((all, pos))
+}
+
+/// Number t of column i, or 0.
+fn one(x: &[Vec<i64>], i: usize, t: usize) -> i64
+    ensures { result ≡ specs.one x.now i t }
+{
+    if i < x.len() && t < x[i].len() { x[i][t] } else { 0 }
+}
+
+/// Which value 0 stands for: the middle one, where there are many.
+fn middle(count: usize, m: u64) -> u64
+    ensures { result ≡ specs.middle count m }
+{
+    if m < 4294967296 && m / 2 < count as u64 { m / 2 } else { 0 }
+}
+
+/// Value k, or the first or the last one where there is none.
+fn looked(l: &[u64], k: i64) -> i64
+    requires { 0 < length l.now }
+    ensures { result ≡ specs.looked l.now (length l.now - 1) k }
+{
+    let last = l.len() - 1;
+    let u = k.cast_unsigned();
+    let i = if k < 0 {
+        0
+    } else if u > last as u64 {
+        last
+    } else {
+        u as usize
+    };
+    l[i].cast_signed()
+}
+
+/// The value for a rank. Without a list, the number is as it was sent.
+fn valued(l: &[u64], m: u64, v: i64) -> i64
+    ensures { result ≡ specs.valued l.now m v }
+{
+    if l.len() == 0 {
+        return v;
+    }
+    looked(l, v.wrapping_add(middle(l.len(), m).cast_signed()))
+}
+
+/// The same with the list of column i.
+fn known(lists: &[Vec<u64>], i: usize, m: u64, v: i64) -> i64
+    ensures { result ≡ specs.valued (get_or lists.now i []) m v }
+{
+    if i < lists.len() { valued(&lists[i], m, v) } else { v }
+}
+
+/// Row t of k columns, with values for ranks.
+fn picked(x: &[Vec<i64>], lists: &[Vec<u64>], m: u64, t: usize, k: usize) -> Vec<i64>
+    ensures { result ≡ specs.picked x.now lists.now m t 0 k }
+{
+    let mut row = Vec::new();
+    let mut i = 0;
+    'columns: while i < k {
+        row.push(known(lists, i, m, one(x, i, t)));
+        i += 1;
+    }
+    row
+}
+
+/// Adds to each column what others say of it, in this order.
+fn help(all: &[Derived], row: &mut Vec<i64>, m: u64)
+    requires small { specs.EachSmall all.now }
+    requires width { (0 < m) × (m ≤ 4611686018427387904) }
+    ensures { row.new ≡ specs.help m all.now row.old }
+{
+    for d in all {
+        derive(d, row, m);
+    }
+}
+
+/// The bytes of a number.
+fn word(v: i64, s: &Shape, out: &mut Vec<u8>)
+    requires { specs.Good s.now }
+    ensures { out.new ≡ out.old ++ specs.word s.now v }
+{
+    if s.dec > 0 {
+        let c = Col { at: 0, w: s.w, nb: 1, step: false, off: false, div: true, low: 0, top: 0, u: POWERS[s.dec - 1] };
+        little(near(&c, v.cast_unsigned()), s.w, out);
+    } else {
+        little(v.cast_unsigned(), s.w, out);
+    }
+}
+
+fn words(row: &[i64], s: &Shape, out: &mut Vec<u8>)
+    requires { specs.Good s.now }
+    ensures { out.new ≡ out.old ++ specs.words s.now row.now }
+{
+    for &v in row {
+        word(v, s, out);
+    }
+}
+
+/// The bytes of a part, row by row.
+fn woven(x: &[Vec<i64>], lists: &[Vec<u64>], all: &[Derived], s: &Shape, rows: usize) -> Vec<u8>
+    requires good { specs.Good s.now }
+    requires small { specs.EachSmall all.now }
+    ensures { result ≡ specs.woven x.now lists.now all.now s.now 0 rows }
+{
+    let m = width(s);
+    let mut out = Vec::new();
+    let mut t = 0;
+    'rows: while t < rows {
+        let mut row = picked(x, lists, m, t, s.count);
+        help(all, &mut row, m);
+        words(&row, s, &mut out);
+        t += 1;
+    }
+    out
+}
+
+/// A part of so many rows. It has to have room for the weights.
+fn part(d: &[u8], lists: &[Vec<u64>], all: &[Derived], s: &Shape, rows: usize) -> Option<Vec<u8>>
+    requires good { specs.Good s.now }
+    requires small { specs.EachSmall all.now }
+    requires few { rows ≤ 1073741824 }
+    ensures { result ≡ specs.part d.now lists.now all.now s.now rows }
+{
+    if (rows + 4095) / 4096 * s.count * (1 + 2 * s.order) > d.len() {
+        return None;
+    }
+    let x = samples::segment(d, s.count, s.order, width(s), rows)?;
+    Some(woven(&x, lists, all, s, rows))
+}
+
+/// All parts.
+fn parts(r: &[u8], at: usize, lists: &[Vec<u64>], all: &[Derived], s: &Shape) -> Option<(Vec<u8>, usize)>
+    requires place { at ≤ length r.now }
+    requires good { specs.Good s.now }
+    requires small { specs.EachSmall all.now }
+    ensures all { specs.parts lists.now all.now s.now (specs.per s.now) s.now.parts s.now.rows [] (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let per = (s.rows + s.parts - 1) / s.parts;
+    let mut out = Vec::new();
+    let mut pos = at;
+    let mut left = s.rows;
+    let mut k = s.parts;
+    'each: while k > 0 {
+        let some = if left < per { left } else { per };
+        let (d, e) = stream(r, pos)?;
+        let b = part(&d, lists, all, s, some)?;
+        join(&mut out, &b);
+        left -= some;
+        pos = e;
+        k -= 1;
+    }
+    Some((out, pos))
+}
+
+/// Puts the first w of b over those of d from place i on.
+fn over(d: &mut Vec<u8>, i: usize, b: &[u8], from: usize, w: usize)
+    requires { (i + w < 18446744073709551616) × (from + w < 18446744073709551616) }
+    ensures { d.new ≡ specs.over w i (drop from b.now) d.old }
+{
+    let mut k = 0;
+    'bytes: while k < w {
+        let x = if from + k < b.len() { b[from + k] } else { 0 };
+        if i + k < d.len() {
+            d[i + k] = x;
+        }
+        k += 1;
+    }
+}
+
+/// The floats that are no short decimals take their places.
+fn patch(d: &mut Vec<u8>, odd: &Odd, w: usize)
+    requires { specs.Near w odd.now }
+    ensures { d.new ≡ specs.patched w odd.now.places odd.now.raws d.old }
+{
+    let mut from = 0;
+    for &p in &odd.places {
+        over(d, p * w, &odd.raws, from, w);
+        from += w;
+    }
+}
+
+/// The rows' bytes, from what stands behind the bytes around them. The lists of values may take `room` bytes.
+pub fn table(r: &[u8], at: usize, s: &Shape, odd: &Odd, room: u64) -> Option<(Vec<u8>, usize)>
+    requires place { at ≤ length r.now }
+    requires good { specs.Good s.now }
+    requires near { specs.Near s.now.w odd.now }
+    ensures all { specs.table s.now odd.now room (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+{
+    let (all, i) = helpers(r, at, s.count)?;
+    let most = if s.rows < 1048577 { s.rows } else { 1048577 };
+    let (lists, j) = lists(r, i, s.count, most as u64, room)?;
+    let (mut out, e) = parts(r, j, &lists, &all, s)?;
+    patch(&mut out, odd, s.w);
+    Some((out, e))
+}

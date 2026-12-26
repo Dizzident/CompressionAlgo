@@ -1,0 +1,230 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data of at most four byte values with little order in it, such as the letters of DNA: `prototype/fast/few.h`. A symbol is two
+//! bits. Three counters foretell each, by the last 2, 5 and 9 symbols, and weights that learn mix them.
+
+mod curves;
+
+use curves::{SQUASH, STRETCH};
+use steps::{make, Maker};
+
+ghost { from native.List use replicate };
+
+/// The weights stop here. C's have 32 bits, and nothing keeps them within that, but no data is known that brings them near.
+const MOST: i64 = 2147483647;
+
+/// x, but at most `most` from 0.
+fn bound(x: i64, most: i64) -> i64
+    requires { pos 0 ≤ℤ most }
+    ensures { result ≡ specs.bound x most }
+{
+    if x > most {
+        most
+    } else if x < -most {
+        -most
+    } else {
+        x
+    }
+}
+
+/// A weight after a bit: `st` is what its counter said, and e how far the chance was off.
+fn taught(w: i64, st: i64, e: i64) -> i64
+    requires weight { (pos 0 -ℤ pos 2147483649 <ℤ w) × (w <ℤ pos 2147483648) }
+    requires said { (pos 0 -ℤ pos 32769 <ℤ st) × (st <ℤ pos 32768) }
+    requires off { (pos 0 -ℤ pos 8193 <ℤ e) × (e <ℤ pos 8193) }
+    ensures value { result ≡ specs.taught w st e }
+    ensures range { (pos 0 -ℤ pos 2147483648 <ℤ result) × (result <ℤ pos 2147483648) }
+{
+    bound(w + ((st * e) >> 12), MOST)
+}
+
+/// How a counter's chance is put for the mixing.
+fn said(s: u16) -> i64
+    ensures value { result ≡ specs.said s }
+    ensures range { (pos 0 -ℤ pos 32769 <ℤ result) × (result <ℤ pos 32768) }
+{
+    STRETCH[(s >> 4) as usize] as i64
+}
+
+/// The chance of a 1 for the sum of the weighted counters.
+fn chance(sum: i64) -> u32
+    ensures value { result ≡ specs.chance sum }
+    ensures below { result < 4096 }
+{
+    let p = SQUASH[(bound(sum >> 16, 2047) + 2048) as usize];
+    if p < 1 {
+        1
+    } else if p > 4095 {
+        4095
+    } else {
+        p as u32
+    }
+}
+
+/// A counter after a bit: a part of the way to it, 2^rate.
+fn eased(s: u16, bit: bool, rate: u32) -> u16
+    requires { rate < 16 }
+    ensures { result ≡ specs.eased s bit rate }
+{
+    if bit {
+        s + ((65535 - s) >> rate)
+    } else {
+        let q = s.saturating_sub(1); // C rounds away from s here
+        q - (q >> rate)
+    }
+}
+
+/// Where the counters are, after the symbols h: r is 1 for a symbol's first bit, and 2 or 3 for its second one, after a 0 or a 1.
+fn near(h: u32, r: u32) -> usize
+    requires { r < 4 }
+    ensures value { result ≡ specs.near h r }
+    ensures room { result < 1052736 }
+{
+    (h % 16 * 4 + r) as usize
+}
+
+fn wider(h: u32, r: u32) -> usize
+    requires { r < 4 }
+    ensures value { result ≡ specs.wider h r }
+    ensures room { result < 1052736 }
+{
+    (64 + h % 1024 * 4 + r) as usize
+}
+
+fn widest(h: u32, r: u32) -> usize
+    requires { r < 4 }
+    ensures value { result ≡ specs.widest h r }
+    ensures room { result < 1052736 }
+{
+    (4160 + h % 262144 * 4 + r) as usize
+}
+
+/// What a counter says, times its weight.
+fn weighed(w: i32, s: u16) -> i64
+    ensures value { result ≡ w *ℤ specs.said s }
+    ensures range { (pos 0 -ℤ pos 140737488355328 <ℤ result) × (result <ℤ pos 140737488355328) }
+{
+    w as i64 * said(s)
+}
+
+/// The chance that the next bit is a 1.
+fn mixed(t: &[u16], w: &[i32], h: u32, r: u32) -> u32
+    requires counters { length t.now ≡ 1052736 }
+    requires weights { length w.now ≡ 12 }
+    requires part { r < 4 }
+    ensures value { result ≡ specs.mixed t.now w.now h r }
+    ensures below { result < 4096 }
+{
+    let k = r as usize * 3;
+    let a = weighed(w[k], t[near(h, r)]);
+    let b = weighed(w[k + 1], t[wider(h, r)]);
+    let c = weighed(w[k + 2], t[widest(h, r)]);
+    chance(a + b + c)
+}
+
+/// Teaches a counter, and before it the weight that it has.
+fn teach(t: &mut Vec<u16>, w: &mut Vec<i32>, at: usize, k: usize, bit: bool, e: i64, rate: u32)
+    requires counter { at < length t.old }
+    requires weight { k < length w.old }
+    requires off { (pos 0 -ℤ pos 8193 <ℤ e) × (e <ℤ pos 8193) }
+    requires rate { rate < 16 }
+    ensures counters { t.new ≡ specs.taught_counters t.old at bit rate }
+    ensures weights { w.new ≡ specs.taught_weights t.old w.old at k e }
+{
+    let s = t[at];
+    w[k] = taught(w[k] as i64, said(s), e) as i32;
+    t[at] = eased(s, bit, rate);
+}
+
+/// The symbols so far, and what foretells the next bit.
+#[derive(Drop)]
+pub struct Few {
+    pub vals: Vec<u8>, // the byte for each symbol
+    pub left: u64,     // symbols to come
+    pub out: Vec<u8>,
+    pub h: u32,        // the last 9 symbols
+    pub r: u32,
+    pub t: Vec<u16>,
+    pub w: Vec<i32>,
+    pub p: u32,
+    ghost sized: { (length vals ≡ 4) × (length t ≡ 1052736) × (length w ≡ 12) },
+    ghost small: { (left ≤ 4611686018427387904) × (0 < r) × (r < 4) × (h < 262144) × (p < 4096) },
+}
+
+impl Few {
+    fn new(vals: Vec<u8>, n: u64) -> Few
+        requires four { length vals ≡ 4 }
+        requires small { n ≤ 4611686018427387904 }
+        ensures { result ≡ specs.start vals n }
+    {
+        let t: Vec<u16> = vec![32768; 1052736];
+        let w: Vec<i32> = vec![22000; 12];
+        let p = mixed(&t, &w, 0, 1);
+        Few { vals, left: n, out: Vec::new(), h: 0, r: 1, t, w, p }
+    }
+}
+
+impl Maker for Few {
+    ghost asks = { specs.asks };
+    ghost after = { specs.after };
+    ghost left = { specs.left };
+    ghost below = { λ it p is. specs.asks-below it p is };
+    ghost less = { λ it p b is. specs.after-less it p b is };
+
+    fn most(&self) -> u64 {
+        if self.r > 1 { (self.left * 2).saturating_sub(1) } else { self.left * 2 }
+    }
+
+    fn next(&self) -> Option<u32> {
+        if self.left == 0 {
+            None
+        } else if self.p > 4095 {
+            Some(4095)
+        } else {
+            Some(self.p)
+        }
+    }
+
+    fn learn(&mut self, bit: bool) {
+        let e = ((if bit { 4096 } else { 0 }) - self.p as i64) * 2;
+        let k = self.r as usize * 3;
+        teach(&mut self.t, &mut self.w, near(self.h, self.r), k, bit, e, 7);
+        teach(&mut self.t, &mut self.w, wider(self.h, self.r), k + 1, bit, e, 6);
+        teach(&mut self.t, &mut self.w, widest(self.h, self.r), k + 2, bit, e, 4);
+        if self.r < 2 {
+            self.r = if bit { 3 } else { 2 };
+        } else {
+            let s = (self.r * 2 + if bit { 1 } else { 0 }) % 4;
+            self.out.push(self.vals[s as usize]);
+            self.h = (self.h * 4 + s) % 262144;
+            self.left -= 1;
+            self.r = 1;
+        }
+        self.p = mixed(&self.t, &self.w, self.h, self.r);
+    }
+}
+
+/// The value of symbol i, or that of symbol 0 if there is none.
+fn value(vals: &[u8], i: usize) -> u8
+    requires { 0 < length vals.now }
+    ensures { result ≡ specs.value vals.now i }
+{
+    if i < vals.len() { vals[i] } else { vals[0] }
+}
+
+/// n bytes that `few_code` packed. Symbol s stands for `vals[s]`.
+pub fn decode(vals: &[u8], n: u64, input: &[u8]) -> Option<Vec<u8>>
+    requires some { 0 < length vals.now }
+    requires small { n ≤ 4611686018427387904 }
+    ensures { result ≡ specs.decoded vals.now n input.now }
+{
+    let all = vec![value(vals, 0), value(vals, 1), value(vals, 2), value(vals, 3)];
+    match make(Few::new(all, n), input) {
+        Some(few) => {
+            let Few { out, .. } = few;
+            Some(out)
+        }
+        None => None,
+    }
+}

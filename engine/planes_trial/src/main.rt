@@ -1,0 +1,58 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `planes_trial CASES OUT` decodes the bands in CASES. Each has six numbers of 4 bytes in front: how long its stream is, how wide it is, how many planes
+//! and rows there are, how many samples the tables are made for, and whether what was learned is to be used for the band behind it. Then come 4 bytes for
+//! the least value of each plane, plus 262144, and 4 for how much larger the largest one is. The stream is last. OUT gets, for each, a 0, or a 1 and the
+//! samples, plane by plane, 4 bytes each.
+
+use planes::{band, plane, Plane};
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> u32 {
+    d[i] as u32 + ((d[i + 1] as u32) << 8) + ((d[i + 2] as u32) << 16) + ((d[i + 3] as u32) << 24)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cases = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut known: Vec<Plane> = Vec::new();
+    let mut i = 0;
+    while i + 24 <= cases.len() {
+        let size = four(&cases, i) as usize;
+        let count = four(&cases, i + 8) as usize;
+        let keep = four(&cases, i + 20) != 0;
+        let mut now: Vec<Plane> = Vec::new();
+        for c in 0..count {
+            let at = i + 24 + 8 * c;
+            now.push(plane(four(&cases, at) as i64 - 262144, four(&cases, at + 4), four(&cases, i + 16) as u64));
+        }
+        if known.len() > 0 {
+            now = known.clone();
+        }
+        let from = i + 24 + 8 * count;
+        let got = band(now, four(&cases, i + 4) as usize, four(&cases, i + 12) as usize, &cases[from..from + size]);
+        i = from + size;
+        known = Vec::new();
+        match got {
+            None => out.push(0),
+            Some(parts) => {
+                out.push(1);
+                for p in parts {
+                    for v in &p.vals {
+                        let v = (*v as i64 + p.plane.lo) as u32;
+                        for b in 0..4 {
+                            out.push((v >> (8 * b)) as u8);
+                        }
+                    }
+                    if keep {
+                        known.push(p.plane);
+                    }
+                }
+            }
+        }
+    }
+    fs::write(&args[2], &out).unwrap();
+}

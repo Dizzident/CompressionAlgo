@@ -1,0 +1,71 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `tables_trial CASES OUT` restores the tables in CASES. Each has two numbers of 4 bytes in front: how many bytes it had, and how many it was
+//! packed into. Then come 8 bytes for how many the lists of its values may take. The bytes around the rows stand in it as they are, behind a 0. OUT gets, for each, a 0, or a 1, where the reading stopped, in 4
+//! bytes, and the bytes.
+
+use reading::{next, taken};
+use std::env;
+use std::fs;
+use tables::{odd, shape, table};
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
+}
+
+fn restored(r: &[u8], n: u64, room: u64) -> Option<(Vec<u8>, usize)> {
+    let mut h: Vec<u64> = Vec::new();
+    let mut at = 0;
+    for _ in 0..6 {
+        let (v, i) = next(r, at);
+        h.push(v);
+        at = i;
+    }
+    let s = shape(&h, n)?;
+    let (o, i) = odd(r, at, &s)?;
+    let (path, i) = next(r, i);
+    if path != 0 {
+        return None;
+    }
+    let (edge, i) = taken(r, i, n - (s.rows * s.w * s.count) as u64)?;
+    let (x, e) = table(r, i, &s, &o, room)?;
+    let mut out: Vec<u8> = Vec::new();
+    for &b in &edge[..s.head] {
+        out.push(b);
+    }
+    for &b in &x {
+        out.push(b);
+    }
+    for &b in &edge[s.head..] {
+        out.push(b);
+    }
+    Some((out, e))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cases = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 16 <= cases.len() {
+        let n = four(&cases, i);
+        let size = four(&cases, i + 4);
+        let room = four(&cases, i + 8) as u64 + ((four(&cases, i + 12) as u64) << 32);
+        let got = restored(&cases[i + 16..i + 16 + size], n as u64, room);
+        i += 16 + size;
+        match got {
+            None => out.push(0),
+            Some((x, e)) => {
+                out.push(1);
+                for b in 0..4 {
+                    out.push((e >> (8 * b)) as u8);
+                }
+                for &b in &x {
+                    out.push(b);
+                }
+            }
+        }
+    }
+    fs::write(&args[2], &out).unwrap();
+}

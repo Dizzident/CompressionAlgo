@@ -1,0 +1,378 @@
+-- A maker as a state: `asks` gives the probability of its next bit, or nothing once it is done, and `after` what it becomes. `made` is
+-- what it has made of a stream, `written` the stream of some bits, and `there_and_back` that the one undoes the other.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.coder64.specs use
+    Between, Cut, FULL, Got, Range, Undoes, bit-undoes, bit-words, cut_bit, end, end-fits, end-length, full-range, got_bit, num, read_bit
+from RattleGenerated.Prelude use None, Option, Some, ⊤, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop, length, length-append
+from native.Nat use div-div-eq-div-mul, pow-suc, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what comes out
+
+-- The state in the end, and how many times 4 bytes the decoder has moved on by.
+pub record Ran (S : Type 0) : Type 0 where
+  pub state : S
+  pub words : ℕ
+
+abbrev pub more : {S : Type 0} → ℕ → Ran S → Ran S
+more w r = record { state = r.state; words = w + r.words }
+
+-- The bits that a maker reads from the stream l between the bounds x1 and x2, at most `fuel` of them.
+pub run : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → ℕ → S → ℕ → ℕ → List ℕ → Ran S
+run asks after zero s x1 x2 l = record { state = s; words = 0 }
+run {S} asks after (suc f) s x1 x2 l =
+    elim (asks s) [
+      | None ↦ record { state = s; words = 0 }
+      | Some p ↦
+          more (cut_bit x1 x2 p (read_bit x1 x2 p l)).words
+            (run asks after f (after s (read_bit x1 x2 p l)) (cut_bit x1 x2 p (read_bit x1 x2 p l)).lo (cut_bit x1 x2 p (read_bit x1 x2 p l)).hi
+              (drop (4 * (cut_bit x1 x2 p (read_bit x1 x2 p l)).words) l))
+      ]
+
+-- A stream that is too short by 4 bytes or more is damaged: after an undamaged one, the decoder has looked at 7 bytes beyond the end at most.
+abbrev pub whole : {S : Type 0} → ℕ → Ran S → Option S
+whole n r = cond (leb (4 * r.words) n) (Some r.state) None
+
+pub made : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → ℕ → S → List ℕ → Option S
+made asks after fuel s l = whole (length l) (run asks after fuel s 0 FULL l)
+
+-- ---- what goes in
+
+-- The state after some bits.
+abbrev pub final : {S : Type 0} → (S → Bool → S) → S → List Bool → S
+final after s [] = s
+final after s (b ∷ bs) = final after (after s b) bs
+
+-- That these are all bits that a maker asks for.
+abbrev pub Asked : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → S → List Bool → Type 0
+Asked asks after s [] = asks s ≡ None
+Asked asks after s (b ∷ bs) = ((p : ℕ) × (asks s ≡ Some p) × (p < 4096)) × Asked asks after (after s b) bs
+
+-- The stream of the bits, from the bounds x1 and x2 on.
+pub write : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → S → ℕ → ℕ → List Bool → List ℕ
+write asks after s x1 x2 [] = end x1 x2
+write asks after s x1 x2 (b ∷ bs) =
+    elim (asks s) [
+      | None ↦ []
+      | Some p ↦ (cut_bit x1 x2 p b).out ++ write asks after (after s b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi bs
+      ]
+
+abbrev pub written : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → S → List Bool → List ℕ
+written asks after s bs = write asks after s 0 FULL bs
+
+-- ---- the steps
+
+pub run-done : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (f : ℕ) (s : S) (x1 x2 : ℕ) (l : List ℕ) → asks s ≡ None →
+    run asks after f s x1 x2 l ≡ record { state = s; words = 0 }
+unfolding run
+run-done asks after zero s x1 x2 l e = refl
+run-done {S} asks after (suc f) s x1 x2 l e =
+    ap (λ o. elim o as (λ (o : Option ℕ). Ran S) [
+      | None ↦ record { state = s; words = 0 }
+      | Some p ↦
+          more (cut_bit x1 x2 p (read_bit x1 x2 p l)).words
+            (run asks after f (after s (read_bit x1 x2 p l)) (cut_bit x1 x2 p (read_bit x1 x2 p l)).lo (cut_bit x1 x2 p (read_bit x1 x2 p l)).hi
+              (drop (4 * (cut_bit x1 x2 p (read_bit x1 x2 p l)).words) l))
+      ]) e
+
+pub run-next : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (f : ℕ) (s : S) (x1 x2 p : ℕ) (b : Bool) (l : List ℕ) → asks s ≡ Some p →
+    read_bit x1 x2 p l ≡ b → run asks after (suc f) s x1 x2 l ≡
+      more (cut_bit x1 x2 p b).words
+        (run asks after f (after s b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi (drop (4 * (cut_bit x1 x2 p b).words) l))
+unfolding run
+run-next {S} asks after f s x1 x2 p b l e eb =
+    ap (λ o. elim o as (λ (o : Option ℕ). Ran S) [
+      | None ↦ record { state = s; words = 0 }
+      | Some p ↦
+          more (cut_bit x1 x2 p (read_bit x1 x2 p l)).words
+            (run asks after f (after s (read_bit x1 x2 p l)) (cut_bit x1 x2 p (read_bit x1 x2 p l)).lo (cut_bit x1 x2 p (read_bit x1 x2 p l)).hi
+              (drop (4 * (cut_bit x1 x2 p (read_bit x1 x2 p l)).words) l))
+      ]) e
+      ∙ ap (λ b. more (cut_bit x1 x2 p b).words
+          (run asks after f (after s b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi (drop (4 * (cut_bit x1 x2 p b).words) l))) eb
+
+pub write-next : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (s : S) (x1 x2 p : ℕ) (b : Bool) (bs : List Bool) → asks s ≡ Some p →
+    write asks after s x1 x2 (b ∷ bs) ≡
+      (cut_bit x1 x2 p b).out ++ write asks after (after s b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi bs
+unfolding write
+write-next asks after s x1 x2 p b bs e =
+    ap (λ o. elim o as (λ (o : Option ℕ). List ℕ) [
+      | None ↦ []
+      | Some p ↦ (cut_bit x1 x2 p b).out ++ write asks after (after s b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi bs
+      ]) e
+
+pub write-end : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (s : S) (x1 x2 : ℕ) → write asks after s x1 x2 [] ≡ end x1 x2
+unfolding write
+write-end asks after s x1 x2 = refl
+
+num-same : (a b : Bool) → num a ≡ num b → a ≡ b
+num-same true true e = refl
+num-same true false e = absurd (omega e)
+num-same false true e = absurd (omega e)
+num-same false false e = refl
+
+-- ---- the round trip
+
+pub write-fits : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (bs : List Bool) (s : S) (x1 x2 : ℕ) → Range x1 x2 →
+    Asked asks after s bs → Between x1 x2 (write asks after s x1 x2 bs)
+unfolding write
+write-fits asks after [] s x1 x2 r a = end-fits x1 x2 r
+write-fits asks after (b ∷ bs) s x1 x2 r a =
+    let p = a.0.0 in
+    let u = bit-undoes x1 x2 p b r a.0.2 in
+    let i = write-fits asks after bs (after s b) (cut_bit x1 x2 p b).lo (cut_bit x1 x2 p b).hi u.range a.1 in
+    subst (Between x1 x2) (sym (write-next asks after s x1 x2 p b bs a.0.1)) (u.fits _ i.0 i.1)
+
+-- The maker gets the bits that were written for it, and needs no more words than there are.
+pub run-writes : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (bs : List Bool) (s : S) (x1 x2 f : ℕ) → Range x1 x2 →
+    Asked asks after s bs → length bs ≤ f →
+    ((run asks after f s x1 x2 (write asks after s x1 x2 bs)).state ≡ final after s bs)
+      × (4 * (run asks after f s x1 x2 (write asks after s x1 x2 bs)).words + 1 ≤ length (write asks after s x1 x2 bs))
+run-writes asks after [] s x1 x2 f r a le =
+    let l = write asks after s x1 x2 [] in
+    let is = run-done asks after f s x1 x2 l a in
+    let long : 1 ≤ length l = subst (λ l. 1 ≤ length l) (sym (write-end asks after s x1 x2)) (end-length x1 x2).0 in
+    (ap (λ r. r.state) is, omega (ap (λ r. r.words) is, long))
+run-writes asks after (b ∷ bs) s x1 x2 zero r a le = absurd omega
+run-writes asks after (b ∷ bs) s x1 x2 (suc f) r a le =
+    let p = a.0.0 in
+    let c = cut_bit x1 x2 p b in
+    let u = bit-undoes x1 x2 p b r a.0.2 in
+    let t = write asks after (after s b) c.lo c.hi bs in
+    let l = c.out ++ t in
+    let at = write-fits asks after bs (after s b) c.lo c.hi u.range a.1 in
+    let i = run-writes asks after bs (after s b) c.lo c.hi f u.range a.1 (omega le) in
+    let bit : read_bit x1 x2 p l ≡ b = num-same _ _ (ap (λ (g : Got). g.v) (u.gets t at.0 at.1)) in
+    let e = write-next asks after s x1 x2 p b bs a.0.1 in
+    let is : run asks after (suc f) s x1 x2 (write asks after s x1 x2 (b ∷ bs)) ≡ more c.words (run asks after f (after s b) c.lo c.hi t) =
+          ap (run asks after (suc f) s x1 x2) e
+            ∙ run-next asks after f s x1 x2 p b l a.0.1 bit
+            ∙ ap (λ l. more c.words (run asks after f (after s b) c.lo c.hi l)) (u.moves t) in
+    (ap (λ r. r.state) is ∙ i.0,
+     omega (ap (λ r. r.words) is, i.1, u.long, length-append c.out t, ap length e))
+
+-- What was written for a maker makes it what the bits say, and is never called damaged.
+pub there_and_back : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (bs : List Bool) (s : S) (fuel : ℕ) → Asked asks after s bs → length bs ≤ fuel →
+    made asks after fuel s (written asks after s bs) ≡ Some (final after s bs)
+unfolding made
+there_and_back asks after bs s fuel a le =
+    let l = written asks after s bs in
+    let r = run-writes asks after bs s 0 FULL fuel full-range a le in
+    ap (λ b. cond b (Some (run asks after fuel s 0 FULL l).state) None) ((leb-eq-true_iff _ _).1 (omega r.1)) ∙ ap Some r.0
+
+-- ---- bits in parts
+
+-- The last m bits of a number, the highest first.
+abbrev pub digits : ℕ → ℕ → List Bool
+digits b zero = []
+digits b (suc m) = eqb (b / 2 ^ m % 2) 1 ∷ digits b m
+
+-- How many bits u has, if it has f at most.
+abbrev pub size : ℕ → ℕ → ℕ
+size zero u = 0
+size (suc f) u = cond (eqb u 0) 0 (suc (size f (u / 2)))
+
+pub size-most : (f u : ℕ) → size f u ≤ f
+size-most zero u = omega
+size-most (suc f) u = go (eqb u 0) (size-most f (u / 2))
+  where
+    go : (b : Bool) → size f (u / 2) ≤ f → cond b 0 (suc (size f (u / 2))) ≤ suc f
+    go true h = omega
+    go false h = omega h
+
+halves : (u m : ℕ) → u / 2 / 2 ^ m ≡ u / 2 ^ suc m
+halves u m = div-div-eq-div-mul u 2 (2 ^ m) ∙ ap (λ x. u / x) (sym (pow-succ' 2 m))
+
+-- Its highest bit is a 1.
+pub size-top : (f u : ℕ) → u < 2 ^ f → ((u ≡ 0) × (size f u ≡ 0)) ⊎ ((m : ℕ) × (size f u ≡ suc m) × (u / 2 ^ m ≡ 1))
+size-top zero u lt = inl (omega lt, refl)
+size-top (suc f) u lt = go (eqb u 0) refl (size-top f (u / 2) (omega (lt, pow-succ' 2 f)))
+  where
+    Top : ℕ → ℕ → Type 0
+    Top u k = ((u ≡ 0) × (k ≡ 0)) ⊎ ((m : ℕ) × (k ≡ suc m) × (u / 2 ^ m ≡ 1))
+    go : (b : Bool) → eqb u 0 ≡ b → Top (u / 2) (size f (u / 2)) → Top u (cond b 0 (suc (size f (u / 2))))
+    go true e h = inl ((eqb-eq-true_iff u 0).0 e, refl)
+    go false e (inl h) = let some = (eqb-eq-false_iff u 0).0 e in inr (0, ap suc h.1, omega (h.0, some))
+    go false e (inr h) = inr (suc h.0, ap suc h.1, sym (halves u h.0) ∙ h.2)
+
+pub digit-num : (x : ℕ) → num (eqb (x % 2) 1) ≡ x % 2
+digit-num x = grind
+
+-- One digit more.
+pub digits-grow : (u m : ℕ) → u / 2 ^ suc m * 2 + u / 2 ^ m % 2 ≡ u / 2 ^ m
+digits-grow u m =
+    let e : u / 2 ^ suc m ≡ u / 2 ^ m / 2 = ap (λ x. u / x) (pow-suc 2 m) ∙ sym (div-div-eq-div-mul u (2 ^ m) 2) in
+    ap (λ x. x * 2 + u / 2 ^ m % 2) e ∙ omega
+
+-- That these are bits that a maker asks for, whether or not it asks for more.
+abbrev pub Takes : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → S → List Bool → Type 0
+Takes asks after s [] = ⊤
+Takes asks after s (b ∷ bs) = ((p : ℕ) × (asks s ≡ Some p) × (p < 4096)) × Takes asks after (after s b) bs
+
+pub asked-append : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (cs bs : List Bool) (s : S) → Takes asks after s cs →
+    Asked asks after (final after s cs) bs → Asked asks after s (cs ++ bs)
+asked-append asks after [] bs s t a = a
+asked-append asks after (x ∷ cs) bs s t a = (t.0, asked-append asks after cs bs (after s x) t.1 a)
+
+pub final-append : {S : Type 0} (after : S → Bool → S) (cs bs : List Bool) (s : S) → final after s (cs ++ bs) ≡ final after (final after s cs) bs
+final-append after [] bs s = refl
+final-append after (x ∷ cs) bs s = final-append after cs bs (after s x)
+
+-- A maker never asks for more bits than `left` says.
+pub asked-length : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) →
+    ((s : S) (p : ℕ) (b : Bool) → asks s ≡ Some p → left (after s b) < left s) → (bs : List Bool) (s : S) → Asked asks after s bs → length bs ≤ left s
+asked-length asks after left less [] s a = omega
+asked-length asks after left less (b ∷ bs) s a = omega (asked-length asks after left less bs (after s b) a.1, less s a.0.0 b a.0.1)
+
+-- ---- how long the stream is
+
+-- A bit takes 8 bytes at most, and the end 8.
+pub write-short : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (bs : List Bool) (s : S) (x1 x2 : ℕ) → Range x1 x2 →
+    Asked asks after s bs → length (write asks after s x1 x2 bs) ≤ 8 * length bs + 8
+write-short asks after [] s x1 x2 r a = omega (ap length (write-end asks after s x1 x2), (end-length x1 x2).1)
+write-short asks after (b ∷ bs) s x1 x2 r a =
+    let p = a.0.0 in
+    let c = cut_bit x1 x2 p b in
+    let u = bit-undoes x1 x2 p b r a.0.2 in
+    omega
+      (ap length (write-next asks after s x1 x2 p b bs a.0.1), length-append c.out (write asks after (after s b) c.lo c.hi bs), u.long, bit-words x1 x2 p b,
+       write-short asks after bs (after s b) c.lo c.hi u.range a.1)
+
+-- ---- what holds of whatever comes out, for any stream
+
+-- A step, or none, for a claim about the state in the end.
+run-case : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (Q : S → Type 0) (f : ℕ) (s : S) (x1 x2 : ℕ) (l : List ℕ) (o : Option ℕ) → asks s ≡ o →
+    (asks s ≡ None → Q s) → ((p : ℕ) (b : Bool) (y1 y2 : ℕ) (t : List ℕ) → asks s ≡ Some p → Q (run asks after f (after s b) y1 y2 t).state) →
+    Q (run asks after (suc f) s x1 x2 l).state
+run-case {S} asks after Q f s x1 x2 l None e none next =
+    subst (λ (r : Ran S). Q r.state) (sym (run-done asks after (suc f) s x1 x2 l e)) (none e)
+run-case {S} asks after Q f s x1 x2 l (Some p) e none next =
+    let b = read_bit x1 x2 p l in
+    let c = cut_bit x1 x2 p b in
+    subst (λ (r : Ran S). Q r.state) (sym (run-next asks after f s x1 x2 p b l e refl)) (next p b c.lo c.hi (drop (4 * c.words) l) e)
+
+-- What every bit keeps true is true in the end.
+pub run-keeps : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (P : S → Type 0) →
+    ((s : S) (p : ℕ) (b : Bool) → asks s ≡ Some p → P s → P (after s b)) → (f : ℕ) (s : S) (x1 x2 : ℕ) (l : List ℕ) → P s →
+    P (run asks after f s x1 x2 l).state
+unfolding run
+run-keeps asks after P keeps zero s x1 x2 l h = h
+run-keeps asks after P keeps (suc f) s x1 x2 l h =
+    run-case asks after P f s x1 x2 l (asks s) refl (λ e. h) (λ p b y1 y2 t e. run-keeps asks after P keeps f (after s b) y1 y2 t (keeps s p b e h))
+
+-- It is done: `left` says how many bits are enough.
+pub run-ends : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) →
+    ((s : S) (p : ℕ) (b : Bool) → asks s ≡ Some p → left (after s b) < left s) → (f : ℕ) (s : S) (x1 x2 : ℕ) (l : List ℕ) → left s ≤ f →
+    asks (run asks after f s x1 x2 l).state ≡ None
+unfolding run
+run-ends asks after left less zero s x1 x2 l le = go (asks s) refl
+  where
+    go : (o : Option ℕ) → asks s ≡ o → asks s ≡ None
+    go None e = e
+    go (Some p) e = absurd (omega (less s p true e, le))
+run-ends asks after left less (suc f) s x1 x2 l le =
+    run-case asks after (λ s. asks s ≡ None) f s x1 x2 l (asks s) refl (λ e. e)
+      (λ p b y1 y2 t e. run-ends asks after left less f (after s b) y1 y2 t (omega (less s p b e, le)))
+
+-- So a maker that is accepted is done, and everything that its bits keep true is true of it.
+pub made-holds : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) (P : S → Type 0) →
+    ((s : S) (p : ℕ) (b : Bool) → asks s ≡ Some p → left (after s b) < left s) → ((s : S) (p : ℕ) (b : Bool) → asks s ≡ Some p → P s → P (after s b)) →
+    (m : S) (l : List ℕ) (s : S) → P m → made asks after (left m) m l ≡ Some s → (asks s ≡ None) × P s
+unfolding made
+made-holds {S} asks after left P less keeps m l s h e = go (leb (4 * all.words) (length l)) e
+  where
+    all : Ran S
+    all = run asks after (left m) m 0 FULL l
+    go : (b : Bool) → cond b (Some all.state) None ≡ Some s → (asks s ≡ None) × P s
+    go false e = absurd (cc e)
+    go true e =
+        let is : all.state ≡ s = cc e in
+        (subst (λ s. asks s ≡ None) is (run-ends asks after left less (left m) m 0 FULL l omega),
+         subst P is (run-keeps asks after P keeps (left m) m 0 FULL l h))
+
+-- ---- where the code is between two steps
+
+more-none : {S : Type 0} (r : Ran S) → more 0 r ≡ r
+more-none r = ap (λ w. record { state = r.state; words = w }) (let e : 0 + r.words ≡ r.words = omega in e)
+
+more-more : {S : Type 0} (a b : ℕ) (r : Ran S) → more (a + b) r ≡ more a (more b r)
+more-more a b r = ap (λ w. record { state = r.state; words = w }) (let e : (a + b) + r.words ≡ a + (b + r.words) = omega in e)
+
+-- The decoder stands `gone` words behind its start, unless that is beyond all numbers, and what follows makes the whole.
+pub record Making {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) (m : S) (input : List ℕ) (s : S) (x1 x2 pos : ℕ) : Type 0 where
+  pub fuel : ℕ
+  pub enough : left s ≤ fuel
+  pub gone : ℕ
+  pub at : pos ≡ min (8 + 4 * gone) FULL
+  pub same : more gone (run asks after fuel s x1 x2 (drop (pos - 8) input)) ≡ run asks after (left m) m 0 FULL input
+
+pub making-start : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) (m : S) (input : List ℕ) (x1 x2 pos : ℕ) →
+    x1 ≡ 0 → x2 ≡ FULL → pos ≡ 8 → Making asks after left m input m x1 x2 pos
+making-start asks after left m input x1 x2 pos e1 e2 ep =
+    let go : ℕ → ℕ → ℕ → Ran _ = λ a b p. more 0 (run asks after (left m) m a b (drop (p - 8) input)) in
+    record {
+      fuel = left m;
+      enough = omega;
+      gone = 0;
+      at = omega ep;
+      same = ap (λ a. go a x2 pos) e1 ∙ ap (λ b. go 0 b pos) e2 ∙ ap (go 0 FULL) ep ∙ more-none (run asks after (left m) m 0 FULL input);
+    }
+
+pub making-step : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) (m : S) (input : List ℕ) (s : S) (x1 x2 pos p : ℕ) (b : Bool)
+    (s' : S) (y1 y2 pos' : ℕ) → Making asks after left m input s x1 x2 pos → left (after s b) < left s → asks s ≡ Some p →
+    b ≡ read_bit x1 x2 p (drop (pos - 8) input) → s' ≡ after s b → y1 ≡ (cut_bit x1 x2 p b).lo → y2 ≡ (cut_bit x1 x2 p b).hi →
+    drop (pos' - 8) input ≡ drop (4 * (cut_bit x1 x2 p b).words) (drop (pos - 8) input) → pos' ≡ min (pos + 4 * (cut_bit x1 x2 p b).words) FULL →
+    Making asks after left m input s' y1 y2 pos'
+making-step {S} asks after left m input s x1 x2 pos p b s' y1 y2 pos' c lt e eb es e1 e2 ed ep = go c.fuel refl
+  where
+    go : (f : ℕ) → c.fuel ≡ f → Making asks after left m input s' y1 y2 pos'
+    go zero ef = absurd (omega (c.enough, lt, ef))
+    go (suc f) ef =
+        let w = (cut_bit x1 x2 p b).words in
+        let g = c.gone in
+        let here = drop (pos - 8) input in
+        let R : S → ℕ → ℕ → List ℕ → Ran S = λ s a z l. more (g + w) (run asks after f s a z l) in
+        let next = after s b in
+        let lo = (cut_bit x1 x2 p b).lo in
+        let hi = (cut_bit x1 x2 p b).hi in
+        record {
+          fuel = f;
+          enough = omega (ap left es, lt, c.enough, ef);
+          gone = g + w;
+          at = (let was = c.at in grind only (was, ep));
+          same =
+            ap (λ s. R s y1 y2 (drop (pos' - 8) input)) es ∙ ap (λ a. R next a y2 (drop (pos' - 8) input)) e1 ∙ ap (λ z. R next lo z (drop (pos' - 8) input)) e2
+              ∙ ap (R next lo hi) ed
+              ∙ more-more g w (run asks after f next lo hi (drop (4 * w) here))
+              ∙ ap (more g) (sym (run-next asks after f s x1 x2 p b here e (sym eb)))
+              ∙ ap (λ f. more g (run asks after f s x1 x2 here)) (sym ef)
+              ∙ c.same;
+        }
+
+pub making-end : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) (m : S) (input : List ℕ) (s : S) (x1 x2 pos : ℕ) →
+    Making asks after left m input s x1 x2 pos → asks s ≡ None → length input + 8 < FULL → pos ≤ length input + 8 →
+    made asks after (left m) m input ≡ Some s
+unfolding made
+making-end asks after left m input s x1 x2 pos c e short le =
+    let all = run asks after (left m) m 0 FULL input in
+    let is : more c.gone (record { state = s; words = 0 }) ≡ all = ap (more c.gone) (sym (run-done asks after c.fuel s x1 x2 (drop (pos - 8) input) e)) ∙ c.same in
+    let w : c.gone + 0 ≡ all.words = ap (λ r. r.words) is in
+    let at = c.at in
+    let few : 4 * c.gone ≤ length input = grind only (at, short, le) in
+    ap (λ b. cond b (Some all.state) None) ((leb-eq-true_iff (4 * all.words) (length input)).1 (omega (w, few))) ∙ ap (λ r. Some r.state) (sym is)
+
+pub making-over : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (left : S → ℕ) (m : S) (input : List ℕ) (s : S) (x1 x2 pos : ℕ) →
+    Making asks after left m input s x1 x2 pos → length input + 8 < pos → made asks after (left m) m input ≡ None
+unfolding made
+making-over asks after left m input s x1 x2 pos c lt =
+    let all = run asks after (left m) m 0 FULL input in
+    let rest = run asks after c.fuel s x1 x2 (drop (pos - 8) input) in
+    let w : c.gone + rest.words ≡ all.words = ap (λ r. r.words) c.same in
+    let at = c.at in
+    let far : length input < 4 * c.gone = grind only (at, lt) in
+    ap (λ b. cond b (Some all.state) None) ((leb-eq-false_iff (4 * all.words) (length input)).1 (omega (w, far)))

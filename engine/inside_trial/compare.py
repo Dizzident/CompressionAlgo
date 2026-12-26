@@ -1,0 +1,436 @@
+"""compare.py FROM TO COUNT: tests engine/inside with COUNT made-up blocks for each seed from FROM to TO. Stops at the first difference.
+
+Blocks that hold each other in all the ways that are ported, whole and damaged, go through `unpack` of prototype/fast/fast.c and of engine/inside. Both
+have to give the same data, or refuse the block for the same reason. Where only the checksum is wrong, the block gets the right one and goes through
+both once more, so what comes out of damaged data is compared too. Some blocks may take only so much memory.
+
+Set TMPDIR if /tmp is small, and C to a program that an earlier run left there, to save the minutes that building it takes.
+CFLAGS adds to C's options: with -DFAST_SWITCHES, C heeds its switches for experiments, such as FAST_DEBUG=1.
+RATTLE may name a driver that is there already, and FAST the folder of another version of the C code.
+HIDDEN is how many of 100 blocks hold a picture whose colors come from hidden planes (see lattice.h), which is slow to pack; without it, that is 3.
+The last line says how often a part was packed in each way, and how many pictures C did find such planes in."""
+
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+FAST = Path(os.environ.get("FAST") or ROOT / "prototype" / "fast")
+RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/inside_trial/inside_trial")
+sys.path.insert(1, str(ROOT / "engine" / "tables_trial"))
+from frames import frame, width  # noqa: E402
+
+M = (1 << 64) - 1
+PORTED = ["STORE", "NUM", "GRID", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT"]
+coders = None  # the C program, which waits for data to code
+reached = {}  # how often a part was packed in each way
+
+
+def put(v, r=None):
+    out = bytearray()
+    while v > 127:
+        out.append(v & 127 | 128)
+        v >>= 7
+    out.append(v)
+    if r and r.random() < 0.01:  # longer than it has to be
+        out[-1] |= 128
+        out += bytes([128] * r.randrange(3)) + b"\0"
+    return bytes(out)
+
+
+def odd(r, v):
+    """Mostly v, but now and then another number: one beside it, or one at the edge of what fits."""
+    if r.random() < 0.997:
+        return v
+    return r.choice([0, 1, max(v - 1, 0), v + 1, 2 * v, 127, 128, (1 << 26) - 1, 1 << 26, (1 << 26) + 1, (1 << 30) - 1, 1 << 30, (1 << 30) + 1, 1 << 31, 1 << 32, (1 << 32) + v, 1 << 40, (1 << 63) - 1, 1 << 63, M, r.randrange(1 << 64)])
+
+
+def stored(r, data, depth, inner):
+    return data if r.random() < 0.997 else data[: r.randrange(len(data) + 1)]
+
+
+def cut(r, data, depth, inner):
+    n = len(data)
+    count = min(r.choice([1, 2, 2, 3, 5, 9, 1023, 1024, 1025]), n) if r.random() < 0.98 else 0
+    ends = sorted(r.sample(range(1, n), count - 1)) + [n] if count else []
+    out, at = [put(odd(r, count), r)], 0
+    for end in ends:
+        piece = packed(r, data[at:end], 0, True)
+        out += [put(odd(r, end - at), r), put(odd(r, len(piece)), r), piece]
+        at = end
+    return b"".join(out)
+
+
+def turn(r, data, depth, inner):
+    w, swap, skip = r.choice([2, 4, 8]), r.randrange(2), 0
+    if r.random() < 0.7:
+        skip = r.randrange(min(w, len(data) + 1))
+    front, d = data[:skip], bytearray(data[skip:])
+    if swap:
+        for i in range(0, len(d) - w + 1, w):
+            d[i : i + w] = d[i : i + w][::-1]
+    return put(odd(r, w), r) + put(odd(r, swap | (r.random() < 0.01) << 1), r) + put(odd(r, skip), r) + packed(r, bytes(d) + front, depth + 1, inner)
+
+
+def coded(r, path, parameter, data):
+    """What a coder of fast.c makes of the data, or now and then anything."""
+    if r.random() < 0.1:
+        return r.randbytes(r.randrange(len(data) + 9))
+    coders.stdin.write(struct.pack("<III", path, parameter, len(data)) + data)
+    coders.stdin.flush()
+    return coders.stdout.read(struct.unpack("<I", coders.stdout.read(4))[0])
+
+
+def few(r, data, depth, inner):
+    values = sorted(set(data))[:4] or [65]
+    if r.random() < 0.03:
+        values = values[: r.randrange(1, len(values) + 1)] + [7] * r.randrange(3)
+    stream = coded(r, 12, 0, data if len(set(data)) <= 4 else bytes(values[b % len(values)] for b in data))
+    return put(odd(r, len(values)), r) + bytes(values) + put(odd(r, len(stream)), r) + stream
+
+
+def bits(r, data, depth, inner):
+    row = r.choice([8, 9, 1024, r.randrange(8, 1025), r.choice([20, 33, 100])])
+    stream = coded(r, 14, row, data)
+    return put(r.choice([0, 7, 1025]) if r.random() < 0.003 else odd(r, row), r) + put(odd(r, len(stream)), r) + stream
+
+
+def ranks(r, data, depth, inner):
+    n, w = len(data), r.choice([2, 2, 4, 8])
+    swap, order, head = r.randrange(2), r.randrange(3), r.randrange(min(n, 12) + 1)
+    words = (n - head) // w if r.random() < 0.7 else r.randrange((n - head) // w + 1)
+    top = 1 << (8 * w - 1)
+
+    def key(at):
+        x = int.from_bytes(data[at : at + w], "big" if swap else "little")
+        return x if order == 0 else x ^ top if order == 1 or not x & top else 2 * top - 1 - x
+
+    keys = [key(head + i * w) for i in range(words)]
+    values = sorted(set(keys)) or [r.randrange(1 << 64)]
+    if r.random() < 0.02:  # some ranks have no value then
+        del values[r.randrange(1, len(values) + 1) :]
+    place = {v: i for i, v in enumerate(values)}
+    many = len(values) > 256
+    t = b"".join(place.get(k, r.randrange(1 << 16 if many else 256)).to_bytes(2 if many else 1, "little") for k in keys)
+    stream = coded(r, 18, 0, b"".join(struct.pack("<Q", b - a - 1) for a, b in zip(values, values[1:])))
+    numbers = [w | swap | order << 4, head, words, len(values), values[0] if r.random() < 0.98 else r.randrange(1 << 64), len(stream)]
+    if r.random() < 0.003:
+        numbers[0] = r.randrange(65)
+    edge = data[:head] + data[head + words * w :]
+    return b"".join(put(odd(r, v), r) for v in numbers) + stream + packed(r, t, 2, inner) + packed(r, edge, 2, inner)
+
+
+def bits_of(u):
+    return int.from_bytes(struct.pack("<d", u), "little")
+
+
+def unit(r):
+    """The bits of a unit: an everyday one, one at the edge of what floats are, or now and then no unit at all."""
+    if r.random() < 0.002:
+        return r.choice([0, 1 << 63, bits_of(-0.5), 0x7FF << 52, (0x7FF << 52) + 1, M, 1 << 51 | 0x7FF << 52])
+    if r.random() < 0.2:
+        return r.choice([1, 2, (1 << 52) - 1, 1 << 52, (0x7FF << 52) - 1, r.randrange(1, 0x7FF << 52)])
+    return bits_of(r.choice([1.0, 0.1, 0.01, 0.001, 100.0, 1000.0, 1 / 3, 1 / 1024, 1e-300, 1e300, 1e-45, 1e38, 2.0 ** r.randrange(-1074, 1024), r.random() + 1e-9]))
+
+
+def units(r, data, depth, inner):
+    """Records with columns of floats. The whole numbers are made up, so what comes out has little to do with the data."""
+    n = len(data)
+    alone = r.random() < 0.3
+    size = r.choice([4, 8]) if alone else r.choice([4, 5, 8, 12, 16, 17, 24, 32, 511, 512, r.randrange(4, 513)])
+    head = r.choice([0, 0, r.randrange(min(n + 1, size))])
+    cols, at = [], 0
+    while not cols or (not alone and len(cols) < 33 and r.random() < 0.8):
+        w = size if alone else r.choice([4, 4, 8])
+        gap = 0 if alone else r.choice([0, 0, 0, 1, 4, r.randrange(9)])
+        if at + gap + w > size:
+            if not cols:
+                size, cols, at = 8, [], 0
+                continue
+            break
+        nb = r.choice([1, 1, 2, 2, 3, 4, 8, r.randrange(1, 9)])
+        top = r.randrange(max((1 << (8 * r.randrange(1, nb + 1))) - 2, 1))
+        low = r.choice([0, r.randrange(1000), r.randrange(1 << r.randrange(1, 65))])  # as it is sent: 0, -1, 1, -2, ...
+        cols.append((at + gap, w, nb, r.randrange(2), r.randrange(2), r.randrange(2), low, top, unit(r)))
+        at += gap + w
+    main, raws, sides = [], [], []
+    for _ in range((n - head) // size):
+        at = 0
+        for c in cols:
+            main.append(r.randbytes(c[0] - at))
+            v = r.randrange(1 << (8 * c[2])) if r.random() < 0.02 else c[7] + r.choice([1, 2, 2]) if r.random() < 0.2 else r.randrange(min(c[7] + 1, r.choice([100, 1 << 64])))
+            v &= (1 << (8 * c[2])) - 1
+            main.append(v.to_bytes(c[2], "little" if alone else "big"))
+            if c[4]:
+                (sides if alone else main).append(bytes([r.choice([0, 0, 1, 255, r.randrange(256)])]))
+            if v == c[7] + 2:
+                x = r.choice([0.0, 1.0, r.random(), r.random() * 1e6, r.random() * 1e16, 1e15, -1e15, 0.5, 1.5, 2.5, float("inf"), float("nan")])
+                raws.append(r.randbytes(c[1]) if r.random() < 0.3 else struct.pack("<f" if c[1] == 4 else "<d", x))
+            at = c[0] + c[1]
+        main.append(r.randbytes(size - at))
+    d = b"".join(main + sides + raws) + data[:head] + data[head + (n - head) // size * size :]
+    if r.random() < 0.01:
+        d = d[: r.randrange(len(d) + 1)] if r.random() < 0.5 else d + b"more"
+    out = [put(odd(r, v), r) for v in (size, head, len(cols), len(d))]
+    for at, w, nb, step, off, div, low, top, u in cols:
+        form = div << 4 | w | step << 1 | off
+        if r.random() < 0.002:
+            form = r.randrange(1 << 40)
+        out += [put(odd(r, v), r) for v in (at, form, nb, low, top)] + [u.to_bytes(8, "little")]
+    return b"".join(out) + packed(r, d, 2, inner)
+
+
+def numbers(r, data, depth, inner):
+    """A table. Its rows are made up, so only the bytes around them are those of the data."""
+    n, columns, (dec, w) = len(data), r.choice([1, 1, 2, 3, 4, 5, 8, 33, 64]), width(r)
+    head = min(r.choice([0, 0, 1, 50]), n)
+    rows = (n - head) // (w * columns) * w * columns
+    edge = data[:head] + data[head + rows :]
+    return frame(r, n, head, w, columns, dec, lambda m: packed(r, edge, 4, inner), lambda v: put(odd(r, v) if r.random() < 0.05 else v, r))
+
+
+def other_map(r, rows):
+    """The same hidden planes with another number in front, near the largest or the least that is allowed."""
+    found, i = [], 1
+    for _ in range(18):  # 12 of the map, and for each plane the least value and how many there are
+        v = s = 0
+        while rows[i] >= 128:
+            v, s, i = v | (rows[i] & 127) << s, s + 7, i + 1
+        v, i = v | rows[i] << s, i + 1
+        found.append(v)
+    k = r.randrange(18)
+    if k < 12:
+        found[k] = (1 << 32) + r.choice([-2, -1, 0, 0, 1, 2])
+    elif k % 2:
+        found[k] = r.choice([0, 1, 4095, 4096, 4096, 4097])
+    else:
+        found[k] = (1 << 21) + r.choice([-2, -1, 0, 0, 1, 2])
+    reached["other maps"] = reached.get("other maps", 0) + 1
+    return rows[:1] + b"".join(map(put, found)) + rows[i:]
+
+
+def pictures(r, data, depth, inner):
+    """A picture of the data, whatever it is."""
+    n, wide, count = len(data), r.choice([1, 1, 2]), r.choice([1, 2, 3, 3, 3, 4])
+    if HIDDEN in data:
+        at = data.index(HIDDEN) + len(HIDDEN)
+        wide, count, head, width = 1, 3, at + 2, int.from_bytes(data[at : at + 2], "little")
+    else:
+        head = min(r.choice([0, 0, 1, 50]), n)
+        width = r.choice([1, 2, 7, 16, 33, 64, 200, max((n - head) // (wide * count), 1), 5000]) if r.random() < 0.95 else r.choice([32768, 32769])
+    parts, row = r.choice([1, 1, 2, 5, 64]), width * count * wide
+    end = head + (n - head) // row * row
+    edge = data[:head] + data[end:]
+    rows = coded(r, 3, width - 1 | count - 1 << 20 | wide - 1 << 22 | parts - 1 << 23, data[head:end])
+    if HIDDEN in data and rows[:1] == b"\1":
+        reached["pictures with hidden planes"] = reached.get("pictures with hidden planes", 0) + 1
+        if r.random() < 0.3:
+            rows = other_map(r, rows)
+    return b"".join(put(odd(r, v), r) for v in (width, count, wide, parts, head)) + packed(r, edge, 4, inner) + rows
+
+
+def packed(r, data, depth=0, inner=False):
+    """One of the ways to pack the data, by a path that is allowed here, or now and then one that isn't."""
+    ways = [(0, stored)]
+    if r.random() < min(0.7, len(data) / 5000 + 0.002):  # its tables take 2 MB, and there may be a thousand pieces
+        ways += [(12, few)] * (3 if len(set(data)) <= 4 else 1) + [(14, bits)] * 2 + [(2, numbers)] * 3 + [(3, pictures)] * (30 if HIDDEN in data else 3)
+    if (depth == 0 and not inner and data) or r.random() < 0.01:
+        ways += [(26, cut)] * 3
+    if depth < 2 or r.random() < 0.01:
+        ways += [(16, turn)]
+        if r.random() < min(0.7, len(data) / 5000 + 0.002):
+            ways += [(18, ranks), (15, units)] * 2
+    path, way = r.choice(ways if data else [w for w in ways if w[1] is not cut])
+    reached[way.__name__] = reached.get(way.__name__, 0) + 1
+    return put(path if r.random() < 0.997 else r.choice([26, 27, 0, 1, 200, r.randrange(1 << 64)]), r) + way(r, data, depth, inner)
+
+
+def forged(r):
+    data = hidden(r) if 100 * r.random() < float(os.environ.get("HIDDEN") or 3) else noise(r, r.choice([0, 1, 2, 3, 30, 31, 32, 33, 100, 1000, 5000, r.randrange(20000)]))
+    n = len(data)
+    block = put(odd(r, n), r) + r.randbytes(4) + packed(r, data)
+    if r.random() < 0.3:
+        block = hurt(r, bytearray(block))
+    most = (1 << 63) - 1
+    if r.random() < 0.4:  # what the paths that hold another one take is near these
+        most = r.choice([0, n, n + 1, max(n - 1, 0), 2 * n, 2 * n + 1, max(2 * n - 1, 0), 3 * n, r.randrange(4 * n + 100), r.randrange(4 * n + 100), 8 * r.randrange(n + 1)])
+    return struct.pack("<Q", most) + block
+
+
+def noise(r, n):
+    kind = r.randrange(4)
+    if kind == 0:
+        return r.randbytes(n)
+    if kind == 1:
+        return bytes(r.choices(b"ACGT"[: r.randrange(1, 5)], k=n))
+    if kind == 2:
+        return bytes((i * 7 >> 3) & 255 for i in range(n))
+    row, line, out = r.choice([20, 33, 100, r.randrange(8, 300)]), 0, b""
+    while len(out) < n:  # a picture of black and white, each row much like the one above it
+        for _ in range(r.randrange(3)):
+            a, b = sorted(r.randrange(8 * row + 1) for _ in range(2))
+            line ^= (1 << b) - (1 << a)
+        out += line.to_bytes(row, "big")
+    return out[:n]
+
+
+HIDDEN = b"a picture with hidden planes"
+
+
+def hidden(r):
+    """Red, green and blue as they come from brightness and two colors, which may have been stored at half the width and height. C sees that from 16384 pixels on."""
+    width, rows = r.choice([129, 160, 200]), r.randrange(130, 150)
+    half, sharp, tint = r.random() < 0.6, r.choice([0.7, 1, 2]), r.choice([0.15, 0.25, 0.4])
+    kr, kb = r.choice([(0.299, 0.114), (0.2126, 0.0722)])
+
+    def plane(step, spread):
+        above, all_of_it = [r.gauss(0, spread) for _ in range(width)], []
+        for _ in range(rows):
+            left, line = above[0], []
+            for x in range(width):
+                left = (left + above[x]) / 2 + r.gauss(0, step)
+                line.append(min(max(left, -110), 110))
+            all_of_it.append(line)
+            above = line
+        return [[round(v) for v in line] for line in all_of_it]
+
+    py, px, one, four = r.randrange(2), r.randrange(2), r.randrange(3), r.randrange(4)
+
+    def between(p, i, x):
+        """A color's value where only every other row and column was stored: at the others, a mean of the nearest ones."""
+        i0, x0 = max(i - (i ^ py & 1) % 2, 0), max(x - (x ^ px & 1) % 2, 0)
+        i1, x1 = min(i + (i ^ py & 1) % 2, rows - 1), min(x + (x ^ px & 1) % 2, width - 1)
+        if one == 2:
+            return p[i0][x0]
+        if i0 == i1 or x0 == x1:
+            return p[i0][x0] + p[i1][x1] + one >> 1
+        return p[i0][x0] + p[i0][x1] + p[i1][x0] + p[i1][x1] + four >> 2
+
+    y, b, d = plane(sharp, 30), plane(tint, 20), plane(tint, 20)
+    out = bytearray(HIDDEN + width.to_bytes(2, "little"))
+    for i in range(rows):
+        for x in range(width):
+            light, u, v = y[i][x] + 128, *((between(b, i, x), between(d, i, x)) if half else (b[i][x], d[i][x]))
+            red, blue = light + 2 * (1 - kr) * v, light + 2 * (1 - kb) * u
+            green = light - (2 * kr * (1 - kr) * v + 2 * kb * (1 - kb) * u) / (1 - kr - kb)
+            out += bytes(min(max(round(c), 0), 255) for c in (red, green, blue))
+    return bytes(out)
+
+
+def hurt(r, out):
+    at, way = r.randrange(len(out)), r.randrange(5)
+    if r.random() < 0.5:  # near the front, where the numbers are
+        at = r.randrange(min(len(out), 24))
+    if way == 0:
+        out[at] ^= 1 << r.randrange(8)
+    if way == 1:
+        del out[at:]
+    if way == 2:
+        out += r.randbytes(r.randrange(1, 12))
+    if way == 3:
+        del out[at : at + r.choice([1, 2, 8, 50])]
+    if way == 4:
+        out[at:at] = r.randbytes(r.choice([1, 2, 8, 50]))
+    return bytes(out)
+
+
+def build(to):
+    """`unpack` of the present fast.c, which refuses the paths that aren't ported, with checks for memory and undefined behavior."""
+    src = to.parent / "src"
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir()
+    for f in [*FAST.glob("*.h"), *FAST.glob("*.c")]:
+        shutil.copy(f, src)
+    text = (src / "fast.c").read_text()
+
+    def change(old, new):
+        nonlocal text
+        assert text.count(old) == 1, f"fast.c has changed, so compare.py has to: {old}"
+        text = text.replace(old, new)
+
+    head = "static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {\n    const int64_t held = g_held;\n    must(++g_deep <= DEEPEST && n <= LONGEST);\n    const int64_t path = (int64_t)get_u64(r);\n"
+    allowed = " || ".join(f"path == PATH_{p}" for p in PORTED)
+    change(head, head + f"    must({allowed});\n")
+    # C refuses two things that the port still takes: other paths than STORE and BWT for the bytes around a table, and more exceptions than values. And lapped blocks aren't here yet.
+    change("ne = get_in(r, 0, room < words ? room : words);", "ne = get_in(r, 0, room);")
+    edge = "    decompress_body(r, edge, g.o + (n - tail), IN_EDGE);\n"
+    assert text.count(edge) == 2, "fast.c has changed, so compare.py has to"
+    text = text.replace(edge, "    decompress_body(r, edge, g.o + (n - tail), 4);\n")
+    change("    if (!g.w) { lapped_decode(r, out, n); return; }\n", "    must(g.w);\n")
+    start = text.index("static void num_encode(")
+    text = text[:start] + "static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);\n" + text[start:]
+    change("    if (check_sum(out, n) != sum) { free(out); return -2; }\n", "    if (check_sum(out, n) != sum) { g_sum = check_sum(out, n); free(out); return -2; }\n")
+    change("static int unpack(", "static uint32_t g_sum;\nstatic int unpack(")
+    (src / "fast.c").write_text(text)
+    shutil.copy(Path(__file__).parent / "inside.c", src)
+    sais = FAST / "lib/libsais"
+    subprocess.run(["nice", "cc", "-O1", "-fsanitize=address,undefined", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{sais}/include", "-Wno-unknown-pragmas", "-w", *os.environ.get("CFLAGS", "").split(),
+                    src / "inside.c", sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
+
+
+def run(command, cases, folder):
+    (folder / "cases").write_bytes(b"".join(struct.pack("<I", len(c) - 8) + c for c in cases))
+    options = {"ASAN_OPTIONS": "detect_leaks=0:allocator_may_return_null=1"}  # what a decoder holds is lost where the data is damaged
+    p = subprocess.run([command, folder / "cases", folder / "out"], capture_output=True, text=True, env={**os.environ, **options})
+    assert p.returncode == 0 and "runtime error" not in p.stderr, (command, p.returncode, p.stderr[-3000:])
+    out, i, got = (folder / "out").read_bytes(), 0, []
+    while i < len(out):
+        code, n = struct.unpack_from("<iI", out, i)
+        got.append((code, out[i + 8 : i + 8 + n]))
+        i += 8 + n
+    assert len(got) == len(cases)
+    return got
+
+
+def number_end(d):
+    i = 0
+    while i < min(len(d), 9) and d[i] >= 128:
+        i += 1
+    return i + 1
+
+
+def both(c, cases, folder, tally):
+    """Compares the two on these blocks, and returns those that lack only the right checksum, with it."""
+    again = []
+    for case, (code, data), (code2, data2) in zip(cases, run(c, cases, folder), run(RATTLE, cases, folder)):
+        same = code == code2 and (code == -2 or data == data2)
+        if not (same or (code == -5 and code2 == -1)):  # C asks for all of the memory at once, and is told that there isn't as much
+            (folder.parent / "different").write_bytes(case)
+            raise SystemExit(f"C says {code}, {len(data)} bytes, and Rattle {code2}, {len(data2)} bytes: {case[:8].hex()} {case[8:60].hex(' ')}, {len(case)} bytes, in {folder.parent}/different")
+        tally[code] = tally.get(code, 0) + 1
+        if code == -2:
+            i = 8 + number_end(case[8:])
+            again.append(case[:i] + data + case[i + 4 :])
+    return again
+
+
+def main():
+    first, last, count = map(int, sys.argv[1:])
+    if "RATTLE" not in os.environ:
+        subprocess.run(["nice", "bazel", "build", "--jobs=4", "//engine/inside_trial"], cwd=ROOT, check=True, stderr=subprocess.DEVNULL)
+    with tempfile.TemporaryDirectory(delete=False) as tmp:
+        folder = Path(tmp) / "run"
+        folder.mkdir()
+        c = Path(os.environ.get("C") or Path(tmp) / "inside")
+        if not c.exists():
+            build(c)
+        global coders
+        coders = subprocess.Popen([c, "code"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+        one, two = {}, {}
+        for seed in range(first, last + 1):
+            r = random.Random(seed)
+            again = both(c, [forged(r) for _ in range(count)], folder, one)
+            assert not both(c, again, folder, two)
+        coders.stdin.close()
+        assert coders.wait() == 0
+    shutil.rmtree(tmp)
+    print(f"C and Rattle agree on {sum(one.values())} blocks: {one.get(-1, 0) + one.get(-5, 0)} refused, and {one.get(-2, 0)} that needed only the right checksum; with it they give the same {two.get(0, 0)}")
+    print("Parts: " + ", ".join(f"{k} {reached[k]}" for k in sorted(reached)))
+
+
+main()

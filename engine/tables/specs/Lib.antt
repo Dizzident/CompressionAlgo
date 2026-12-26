@@ -1,0 +1,209 @@
+-- Tables of numbers: `num_decode` of prototype/fast/fast.c. `Lengths` says how long what they give is, and `Steps` is only for proofs.
+
+pub mod Lengths
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.derived.specs use derive, read
+from Rattle.derived.types use Derived
+use Rattle.gaps.specs as gaps
+from Rattle.ranks.specs use little
+pub from Rattle.reading.specs use told, Within
+from Rattle.reading.specs use after, follow, stream, taken, value, when
+from Rattle.samples.specs use segment, w64
+from Rattle.tables.types use Odd, Shape
+from Rattle.units.specs use near, signed_of
+from Rattle.units.types use Col
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ℤ, ◌+ℤ◌
+from RattleIntegers.Integer use ltb_ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- 1, 10, 100 and so on up to 10 ^ 6, as the bits of floats.
+abbrev pub POWERS : List ℕ
+POWERS =
+    [ 4607182418800017408, 4621819117588971520, 4636737291354636288, 4652007308841189376, 4666723172467343360, 4681608360884174848, 4696837146684686336 ]
+
+-- ---- the numbers in front
+
+abbrev pub fewest : ℕ → ℕ
+fewest all = cond (ltb (all / 4194304) 64) (all / 4194304) 64
+
+-- The width of a number, of whole ones and of floats.
+abbrev pub wide : ℕ → ℕ → Bool
+wide w dec = cond (eqb dec 0) (eqb w 1 || (eqb w 2 || eqb w 4)) (eqb w 4 || eqb w 8)
+
+abbrev pub good : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+good w count order parts head dec n =
+    cond (wide w dec && (leb 1 count && (leb count 64 && (leb order 48 && (leb 1 parts && (leb parts 64 && (leb head n && leb dec 7)))))))
+      (leb (fewest ((n - head) / (w * count) * count)) parts) false
+
+abbrev pub shaped : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option Shape
+shaped w count order parts head dec n =
+    when (good w count order parts head dec n)
+      (Some (record { w = w; count = count; order = order; parts = parts; head = head; dec = dec; rows = (n - head) / (w * count) }))
+
+unfoldable pub shape : List ℕ → ℕ → Option Shape
+shape h n = shaped (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (get_or h 4 0) (get_or h 5 0) n
+
+-- What is so of every shape that `shape` gives.
+pub record Good (s : Shape) : Type 0 where
+  pub wide_some : 1 ≤ s.w
+  pub wide_most : s.w ≤ 8
+  pub float : (s.dec ≡ 0 → ⊥) → (eqb s.w 4 || eqb s.w 8) ≡ true
+  pub some : 1 ≤ s.count
+  pub most : s.count ≤ 64
+  pub order : s.order ≤ 48
+  pub part : 1 ≤ s.parts
+  pub parts : s.parts ≤ 64
+  pub dec : s.dec ≤ 7
+  pub few : s.rows * s.count ≤ 1073741824
+
+abbrev pub Fine : ℕ → Option Shape → Type 0
+Fine n None = ⊤
+Fine n (Some s) = Good s × (s.head + s.rows * (s.w * s.count) ≤ n)
+
+-- How many numbers there are of the width that the predictors reckon with.
+abbrev pub width : Shape → ℕ
+width s = cond (ltb 0 s.dec) 4503599627370496 (cond (eqb s.w 1) 256 (cond (eqb s.w 2) 65536 4294967296))
+
+-- ---- floats that are no short decimals
+
+-- So many of them, each with its distance from the one before it, in a table of `all` numbers.
+unfoldable pub odds : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Option (Odd × List ℕ)
+odds zero w all last places raws l = Some (record { places = places; raws = raws }, l)
+odds (suc k) w all last places raws l =
+    when (ltb (value l) (all - last)) (follow (taken w (after l)) (λ got. odds k w all (last + value l) (places ++ [ last + value l ]) (raws ++ got.0) got.1))
+
+unfoldable pub odd : Shape → List ℕ → Option (Odd × List ℕ)
+odd s l =
+    cond (eqb s.dec 0) (Some (record { places = []; raws = [] }, l))
+      (when (leb (value l) (length l / (1 + s.w))) (odds (value l) s.w (s.rows * s.count) 0 [] [] (after l)))
+
+-- ---- columns that others give
+
+unfoldable pub helped : ℕ → ℕ → List Derived → List ℕ → Option (List Derived × List ℕ)
+helped zero count all l = Some (all, l)
+helped (suc k) count all l = follow (read count l) (λ got. helped k count (all ++ [ got.0 ]) got.1)
+
+unfoldable pub helpers : ℕ → List ℕ → Option (List Derived × List ℕ)
+helpers count l = cond (ltb count 3) (Some ([], l)) (when (leb (value l) 32) (helped (value l) count [] (after l)))
+
+abbrev pub EachSmall : List Derived → Type 0
+EachSmall [] = ⊤
+EachSmall (d ∷ l) = (d.deg < 256) × EachSmall l
+
+abbrev pub AllSmall : Option (List Derived × ℕ) → Type 0
+AllSmall None = ⊤
+AllSmall (Some got) = EachSmall got.0
+
+-- ---- lists of the values that a column has
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb a b) a b
+
+-- The first, and then the gaps between them, as a coder wrote them.
+abbrev pub listed : ℕ → List ℕ → Option (List ℕ × List ℕ)
+listed count l = follow (stream (after l)) (λ got. follow (gaps.decoded (signed_of (value l)) (count - 1) got.0) (λ v. Some (v, got.1)))
+
+unfoldable pub list : ℕ → List ℕ → Option (List ℕ × List ℕ)
+list most l = when (leb (value l) most) (cond (eqb (value l) 0) (Some ([], after l)) (listed (value l) (after l)))
+
+-- Of k columns. Each value takes 8 bytes, and all of them may take `room`.
+unfoldable pub lists : ℕ → ℕ → ℕ → List (List ℕ) → List ℕ → Option (List (List ℕ) × List ℕ)
+lists zero most room all l = Some (all, l)
+lists (suc k) most room all l = follow (list (least most (room / 8)) l) (λ got. lists k most (room - 8 * length got.0) (all ++ [ got.0 ]) got.1)
+
+-- ---- from what was sent to bytes
+
+abbrev pub one : List (List ℤ) → ℕ → ℕ → ℤ
+one x i t = get_or (get_or x i []) t (pos 0)
+
+-- Which value a rank stands for, where 0 stands for number `zero`.
+abbrev pub looked : List ℕ → ℕ → ℤ → ℤ
+looked l last k = signed 64 (get_or l (cond (ltb_ℤ k (pos 0)) 0 (cond (ltb last (unsigned 64 k)) last (unsigned 64 k))) 0)
+
+abbrev pub middle : ℕ → ℕ → ℕ
+middle count m = cond (ltb m 4294967296 && ltb (m / 2) count) (m / 2) 0
+
+unfoldable pub valued : List ℕ → ℕ → ℤ → ℤ
+valued l m v = cond (eqb (length l) 0) v (looked l (length l - 1) (w64 (v +ℤ signed 64 (middle (length l) m))))
+
+-- Row t of k columns, from column i on.
+unfoldable pub picked : List (List ℤ) → List (List ℕ) → ℕ → ℕ → ℕ → ℕ → List ℤ
+picked x lists m t i zero = []
+picked x lists m t i (suc k) = valued (get_or lists i []) m (one x i t) ∷ picked x lists m t (i + 1) k
+
+unfoldable pub help : ℕ → List Derived → List ℤ → List ℤ
+help m [] row = row
+help m (d ∷ all) row = help m all (derive m d row)
+
+abbrev pub decimal : Shape → Col
+decimal s =
+    record { at = 0; w = s.w; nb = 1; step = false; off = false; div = true; low = 0; top = 0; u = get_or POWERS (s.dec - 1) 0 }
+
+unfoldable pub word : Shape → ℤ → List ℕ
+word s v = little s.w (cond (ltb 0 s.dec) (near (decimal s) (unsigned 64 v)) (unsigned 64 v))
+
+unfoldable pub words : Shape → List ℤ → List ℕ
+words s [] = []
+words s (v ∷ row) = word s v ++ words s row
+
+-- So many rows from row t on.
+unfoldable pub woven : List (List ℤ) → List (List ℕ) → List Derived → Shape → ℕ → ℕ → List ℕ
+woven x lists all s t zero = []
+woven x lists all s t (suc k) = words s (help (width s) all (picked x lists (width s) t 0 s.count)) ++ woven x lists all s (t + 1) k
+
+abbrev pub wove : List (List ℕ) → List Derived → Shape → ℕ → Option (List (List ℤ)) → Option (List ℕ)
+wove lists all s rows None = None
+wove lists all s rows (Some x) = Some (woven x lists all s 0 rows)
+
+-- A part of so many rows. It has to have room for the weights.
+unfoldable pub part : List ℕ → List (List ℕ) → List Derived → Shape → ℕ → Option (List ℕ)
+part d lists all s rows =
+    when (leb ((rows + 4095) / 4096 * s.count * (1 + 2 * s.order)) (length d)) (wove lists all s rows (segment s.count s.order (width s) rows d))
+
+abbrev pub per : Shape → ℕ
+per s = (s.rows + s.parts - 1) / s.parts
+
+-- k parts, for `left` rows.
+unfoldable pub parts : List (List ℕ) → List Derived → Shape → ℕ → ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+parts lists all s each zero left out l = Some (out, l)
+parts lists all s each (suc k) left out l =
+    follow (stream l) (λ got. follow (part got.0 lists all s (least left each)) (λ b. parts lists all s each k (left - least left each) (out ++ b) got.1))
+
+-- The first w of b over those of d from place i on.
+unfoldable pub over : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+over zero i b d = d
+over (suc w) i b d = over w (i + 1) (drop 1 b) (set d i (get_or b 0 0))
+
+unfoldable pub patched : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+patched w [] raws d = d
+patched w (p ∷ places) raws d = patched w places (drop w raws) (over w (p * w) raws d)
+
+abbrev pub EachBelow : ℕ → List ℕ → Type 0
+EachBelow n [] = ⊤
+EachBelow n (p ∷ l) = (p < n) × EachBelow n l
+
+abbrev pub Near : ℕ → Odd → Type 0
+Near w o = (w ≤ 8) × EachBelow 1073741824 o.places × (w * length o.places ≤ 9223372036854775808)
+
+abbrev pub AllNear : ℕ → Option (Odd × ℕ) → Type 0
+AllNear w None = ⊤
+AllNear w (Some got) = Near w got.0
+
+-- So many places, each below n.
+abbrev pub Placed : ℕ → ℕ → Option (Odd × ℕ) → Type 0
+Placed n count None = ⊤
+Placed n count (Some got) = EachBelow n got.0.places × (length got.0.places ≡ count)
+
+unfoldable pub table : Shape → Odd → ℕ → List ℕ → Option (List ℕ × List ℕ)
+table s o room l =
+    follow (helpers s.count l) (λ all.
+      follow (lists s.count (cond (ltb s.rows 1048577) s.rows 1048577) room [] all.1) (λ of_columns.
+        follow (parts of_columns.0 all.0 s (per s) s.parts s.rows [] of_columns.1) (λ got. Some (patched s.w o.places o.raws got.0, got.1))))

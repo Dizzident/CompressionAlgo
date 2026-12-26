@@ -1,0 +1,86 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers that are sent as their ranks among the values that occur: `prototype/fast/rank.h`. The list of the values is in order, as
+//! keys, which are in the order that the numbers have with or without a sign, or as floats.
+
+use blocks::join;
+
+/// The highest bit of w bytes.
+fn half(w: usize) -> u64
+    ensures value { result ≡ specs.half w }
+    ensures some { 0 < result }
+    ensures most { result ≤ 9223372036854775808 }
+{
+    if w == 2 {
+        32768
+    } else if w == 4 {
+        2147483648
+    } else {
+        9223372036854775808
+    }
+}
+
+/// The number that has this key. Order 0 is that without a sign, 1 with one, and 2 that of floats.
+fn unkey(h: u64, order: u64, k: u64) -> u64
+    requires { (0 < h) × (h ≤ 9223372036854775808) }
+    ensures { result ≡ specs.unkey h order k }
+{
+    let top = k / h % 2 == 1;
+    let rest = k % h;
+    if order == 0 {
+        if top { h + rest } else { rest }
+    } else if top {
+        rest
+    } else {
+        h + if order == 1 { rest } else { h - 1 - rest }
+    }
+}
+
+/// The w lowest bytes of v, the lowest first.
+pub fn little(v: u64, w: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.little w v }
+{
+    let mut k = w;
+    let mut left = v;
+    'bytes: while k > 0 {
+        out.push((left % 256) as u8);
+        left /= 256;
+        k -= 1;
+    }
+}
+
+/// v as it stands in the data: with the high byte first if `swap`.
+fn stored(v: u64, w: usize, swap: bool, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.stored w swap v }
+{
+    if swap {
+        let mut d = Vec::new();
+        little(v, w, &mut d);
+        d.reverse();
+        join(out, &d);
+    } else {
+        little(v, w, out);
+    }
+}
+
+/// `count` words of w bytes from their ranks in t, which take a byte each if at most 256 values occur, and else two. Damaged data may
+/// hold ranks that there are no values for; they stand for the last one.
+pub fn words(t: &[u8], vals: &[u64], w: usize, swap: bool, order: u64, count: usize) -> Vec<u8>
+    requires some { 0 < length vals.now }
+    requires long { length t.now ≡ count * specs.step vals.now }
+    ensures { result ≡ specs.words vals.now w swap order count t.now }
+{
+    let h = half(w);
+    let last = vals.len() - 1;
+    let mut out = Vec::new();
+    let mut c = count;
+    let mut i = 0;
+    'words: while c > 0 {
+        let k = if vals.len() <= 256 { t[i] as usize } else { t[i] as usize + t[i + 1] as usize * 256 };
+        stored(unkey(h, order, vals[if k < last { k } else { last }]), w, swap, &mut out);
+        i += if vals.len() <= 256 { 1 } else { 2 };
+        c -= 1;
+    }
+    out
+}

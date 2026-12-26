@@ -1,0 +1,90 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `lattice_trial CASES OUT` restores the pictures in CASES. Each begins with numbers of 4 bytes: how long its stream is, how wide and high the picture is,
+//! whether two of the planes are halves, the row and column of the first pixel that those have, and for each of the two how it was filled in: across, down
+//! and between four. Then come the nine slopes and the three numbers that are added, 8 bytes each, the three least values and the three sizes, 4 bytes
+//! each, and the planes: the value from which each one's samples count, and these, 4 bytes each. The stream is last. OUT gets, for each, a 0, or a 1 and
+//! the channels.
+
+use lattice::{picture, Half, How, Map, Net, Others, Plane};
+use std::env;
+use std::fs;
+
+struct Cases {
+    d: Vec<u8>,
+    i: usize,
+}
+
+impl Cases {
+    fn four(&mut self) -> u32 {
+        let i = self.i;
+        self.i = i + 4;
+        self.d[i] as u32 + ((self.d[i + 1] as u32) << 8) + ((self.d[i + 2] as u32) << 16) + ((self.d[i + 3] as u32) << 24)
+    }
+
+    fn eight(&mut self) -> u64 {
+        let low = self.four() as u64;
+        low + ((self.four() as u64) << 32)
+    }
+
+    fn how(&mut self) -> How {
+        let across = self.four();
+        let down = self.four();
+        How { across, down, both: self.four() }
+    }
+
+    fn plane(&mut self, n: usize) -> Plane {
+        let from = self.four();
+        let mut vals = Vec::new();
+        for _ in 0..n {
+            vals.push(self.four());
+        }
+        Plane { from, vals }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut c = Cases { d: fs::read(&args[1]).unwrap(), i: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    while c.i + 4 <= c.d.len() {
+        let size = c.four() as usize;
+        let w = c.four() as usize;
+        let rows = c.four() as usize;
+        let on = c.four() != 0;
+        let py = c.four() as usize;
+        let px = c.four() as usize;
+        let one = c.how();
+        let two = c.how();
+        let mut slopes = Vec::new();
+        for _ in 0..9 {
+            slopes.push(c.eight());
+        }
+        let mut adds = Vec::new();
+        for _ in 0..3 {
+            adds.push(c.eight());
+        }
+        let lows = vec![c.four(), c.four(), c.four()];
+        let sizes = vec![c.four() as usize, c.four() as usize, c.four() as usize];
+        let first = c.plane(w * rows);
+        let others = if on {
+            let n = (w + 1 - px) / 2 * ((rows + 1 - py) / 2);
+            let a = Half { plane: c.plane(n), how: one, low: lows[1], size: sizes[1] };
+            Others::Halves(a, Half { plane: c.plane(n), how: two, low: lows[2], size: sizes[2] })
+        } else {
+            let a = c.plane(w * rows);
+            Others::Whole(a, c.plane(w * rows))
+        };
+        let from = c.i;
+        c.i = from + size;
+        match picture(&c.d[from..from + size], &Map { slopes, adds, lows, sizes }, first, others, &Net { w, rows, py, px }) {
+            None => out.push(0),
+            Some(p) => {
+                out.push(1);
+                out.extend_from_slice(&p);
+            }
+        }
+    }
+    fs::write(&args[2], &out).unwrap();
+}

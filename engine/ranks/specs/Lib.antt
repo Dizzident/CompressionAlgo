@@ -1,0 +1,249 @@
+-- Numbers from their ranks among those that occur: `rk_give` of prototype/fast/rank.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from RattleGenerated.Prelude use ⊤
+from native.List use drop, get_or, length, length-append, length-drop, length-reverse, length-take, take, take-append-drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, reverse-cons, reverse-reverse, ◌++◌, ◌∷◌
+from native.Nat use div-eq_of_lt, mod-eq_of_lt, pow-suc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The highest bit of w bytes.
+abbrev pub half : ℕ → ℕ
+half w = cond (eqb w 2) 32768 (cond (eqb w 4) 2147483648 9223372036854775808)
+
+-- The number that has this key: h is the highest bit. Order 0 is that without a sign, 1 with one, and 2 that of floats.
+abbrev pub unkey : ℕ → ℕ → ℕ → ℕ
+unkey h order k =
+    let top = eqb (k / h % 2) 1 in
+    cond (eqb order 0) (cond top (h + k % h) (k % h)) (cond top (k % h) (h + cond (eqb order 1) (k % h) (h - 1 - k % h)))
+
+-- The w lowest bytes of v, the lowest first.
+abbrev pub little : ℕ → ℕ → List ℕ
+little zero v = []
+little (suc w) v = v % 256 ∷ little w (v / 256)
+
+abbrev pub stored : ℕ → Bool → ℕ → List ℕ
+stored w swap v = cond swap (reverse (little w v)) (little w v)
+
+-- A rank takes a byte if at most 256 values occur, and else two.
+abbrev pub step : List ℕ → ℕ
+step vals = cond (leb (length vals) 256) 1 2
+
+abbrev pub rank : List ℕ → List ℕ → ℕ
+rank vals t = cond (leb (length vals) 256) (get_or t 0 0) (get_or t 0 0 + get_or t 1 0 * 256)
+
+abbrev pub word : List ℕ → ℕ → Bool → ℕ → ℕ → List ℕ
+word vals w swap order k = stored w swap (unkey (half w) order (get_or vals (min k (length vals - 1)) 0))
+
+abbrev pub words : List ℕ → ℕ → Bool → ℕ → ℕ → List ℕ → List ℕ
+words vals w swap order zero t = []
+words vals w swap order (suc c) t = word vals w swap order (rank vals t) ++ words vals w swap order c (drop (step vals) t)
+
+-- ---- so many words come out
+
+pub little-length : (w v : ℕ) → length (little w v) ≡ w
+little-length zero v = refl
+little-length (suc w) v = ap suc (little-length w (v / 256))
+
+stored-length : (w : ℕ) (swap : Bool) (v : ℕ) → length (stored w swap v) ≡ w
+stored-length w true v = length-reverse (little w v) ∙ little-length w v
+stored-length w false v = little-length w v
+
+pub words-length : (vals : List ℕ) (w : ℕ) (swap : Bool) (order c : ℕ) (t : List ℕ) → length (words vals w swap order c t) ≡ c * w
+words-length vals w swap order zero t = omega
+words-length vals w swap order (suc c) t =
+    let v = unkey (half w) order (get_or vals (min (rank vals t) (length vals - 1)) 0) in
+    length-append (stored w swap v) (words vals w swap order c (drop (step vals) t))
+      ∙ omega (stored-length w swap v, words-length vals w swap order c (drop (step vals) t))
+
+-- ---- what is written comes back
+
+abbrev pub key : ℕ → ℕ → ℕ → ℕ
+key h order x =
+    let top = eqb (x / h % 2) 1 in
+    cond (eqb order 0) x (cond (eqb order 1) (cond top (x % h) (h + x % h)) (cond top (h - 1 - x % h) (h + x % h)))
+
+-- A number of w bytes, the lowest first.
+abbrev pub whole : List ℕ → ℕ
+whole [] = 0
+whole (b ∷ l) = b + whole l * 256
+
+abbrev pub loaded : Bool → List ℕ → ℕ
+loaded swap l = cond swap (whole (reverse l)) (whole l)
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ l) = (b < 256) × Bytes l
+
+-- Where x stands in a list.
+abbrev pub place : List ℕ → ℕ → ℕ
+place [] x = 0
+place (v ∷ vals) x = cond (eqb v x) 0 (suc (place vals x))
+
+abbrev pub put_rank : List ℕ → ℕ → List ℕ
+put_rank vals k = cond (leb (length vals) 256) [ k ] [ k % 256, k / 256 ]
+
+abbrev pub rank_of : List ℕ → ℕ → Bool → ℕ → List ℕ → ℕ
+rank_of vals w swap order l = place vals (key (half w) order (loaded swap l))
+
+-- The ranks of the first c words of d.
+pub ranks_of : List ℕ → ℕ → Bool → ℕ → ℕ → List ℕ → List ℕ
+ranks_of vals w swap order zero d = []
+ranks_of vals w swap order (suc c) d = put_rank vals (rank_of vals w swap order (take w d)) ++ ranks_of vals w swap order c (drop w d)
+
+-- That all of their keys are among the values.
+abbrev pub Known : List ℕ → ℕ → Bool → ℕ → ℕ → List ℕ → Type 0
+Known vals w swap order zero d = ⊤
+Known vals w swap order (suc c) d = (rank_of vals w swap order (take w d) < length vals) × Known vals w swap order c (drop w d)
+
+pub placed : (vals : List ℕ) (x z : ℕ) → place vals x < length vals → get_or vals (place vals x) z ≡ x
+placed [] x z lt = absurd omega
+placed (v ∷ vals) x z lt = go (eqb v x) refl lt (placed vals x z)
+  where
+    go : (c : Bool) → eqb v x ≡ c → cond c 0 (suc (place vals x)) < suc (length vals) → (place vals x < length vals → get_or vals (place vals x) z ≡ x) →
+        get_or (v ∷ vals) (cond c 0 (suc (place vals x))) z ≡ x
+    go true e lt ih = (eqb-eq-true_iff v x).0 e
+    go false e lt ih = ih (omega lt)
+
+bytes-append : (a b : List ℕ) → Bytes a → Bytes b → Bytes (a ++ b)
+bytes-append [] b p q = q
+bytes-append (x ∷ a) b p q = (p.0, bytes-append a b p.1 q)
+
+bytes-parts : (a b : List ℕ) → Bytes (a ++ b) → Bytes a × Bytes b
+bytes-parts [] b p = (tt, p)
+bytes-parts (x ∷ a) b p = let i = bytes-parts a b p.1 in ((p.0, i.0), i.1)
+
+pub cut-bytes : (n : ℕ) (d : List ℕ) → Bytes d → Bytes (take n d) × Bytes (drop n d)
+cut-bytes n d p = bytes-parts (take n d) (drop n d) (subst Bytes (sym (take-append-drop n d)) p)
+
+bytes-reverse : (l : List ℕ) → Bytes l → Bytes (reverse l)
+bytes-reverse [] p = tt
+bytes-reverse (b ∷ l) p = subst Bytes (sym (reverse-cons b l)) (bytes-append (reverse l) [ b ] (bytes-reverse l p.1) (p.0, tt))
+
+pub little-whole : (l : List ℕ) → Bytes l → little (length l) (whole l) ≡ l
+little-whole [] p = refl
+little-whole (b ∷ l) p =
+    ap (λ x. x ∷ little (length l) ((b + whole l * 256) / 256)) (let e : (b + whole l * 256) % 256 ≡ b = omega p.0 in e)
+      ∙ ap (λ x. b ∷ little (length l) x) (let e : (b + whole l * 256) / 256 ≡ whole l = omega p.0 in e) ∙ ap (λ l. b ∷ l) (little-whole l p.1)
+
+pub whole-small : (l : List ℕ) → Bytes l → whole l < 256 ^ length l
+whole-small [] p = omega
+whole-small (b ∷ l) p = omega (whole-small l p.1, p.0, pow-suc 256 (length l))
+
+stored-loaded : (l : List ℕ) (swap : Bool) (w : ℕ) → Bytes l → length l ≡ w → stored w swap (loaded swap l) ≡ l
+stored-loaded l true w p e =
+    ap (λ n. reverse (little n (whole (reverse l)))) (sym e ∙ sym (length-reverse l)) ∙ ap reverse (little-whole (reverse l) (bytes-reverse l p)) ∙ reverse-reverse l
+stored-loaded l false w p e = ap (λ n. little n (whole l)) (sym e) ∙ little-whole l p
+
+loaded-small : (l : List ℕ) (swap : Bool) (w : ℕ) → Bytes l → length l ≡ w → loaded swap l < 256 ^ w
+loaded-small l true w p e = subst (λ n. whole (reverse l) < 256 ^ n) (length-reverse l ∙ e) (whole-small (reverse l) (bytes-reverse l p))
+loaded-small l false w p e = subst (λ n. whole l < 256 ^ n) e (whole-small l p)
+
+abbrev pub Wide : ℕ → Type 0
+Wide w = (w ≡ 2) ⊎ ((w ≡ 4) ⊎ (w ≡ 8))
+
+halves : (w : ℕ) → Wide w → (0 < half w) × (256 ^ w ≡ 2 * half w)
+halves w (inl e) = subst (λ w. (0 < half w) × (256 ^ w ≡ 2 * half w)) (sym e) (omega, refl)
+halves w (inr (inl e)) = subst (λ w. (0 < half w) × (256 ^ w ≡ 2 * half w)) (sym e) (omega, refl)
+halves w (inr (inr e)) = subst (λ w. (0 < half w) × (256 ^ w ≡ 2 * half w)) (sym e) (omega, refl)
+
+-- Whether the highest bit is set, and the others.
+Parts : ℕ → ℕ → Bool → ℕ → Type 0
+Parts h x top rest = (eqb (x / h % 2) 1 ≡ top) × (x % h ≡ rest)
+
+low-parts : (h r : ℕ) → r < h → Parts h r false r
+unfolding Parts
+low-parts h r lt = (ap (λ q. eqb (q % 2) 1) (div-eq_of_lt lt), mod-eq_of_lt lt)
+
+high-parts : (h r : ℕ) → r < h → Parts h (h + r) true r
+unfolding Parts
+high-parts h r lt =
+    (ap (λ q. eqb (q % 2) 1) (let e : (h + r) / h ≡ 1 = grind in e), (let e : (h + r) % h ≡ r = grind in e))
+
+unkey-by : (h order k rest : ℕ) (top : Bool) → Parts h k top rest →
+    unkey h order k ≡ cond (eqb order 0) (cond top (h + rest) rest) (cond top rest (h + cond (eqb order 1) rest (h - 1 - rest)))
+unfolding Parts
+unkey-by h order k rest top p =
+    let f : Bool → ℕ → ℕ = λ t r. cond (eqb order 0) (cond t (h + r) r) (cond t r (h + cond (eqb order 1) r (h - 1 - r))) in
+    ap (λ t. f t (k % h)) p.0 ∙ ap (f top) p.1
+
+key-by : (h order x rest : ℕ) (top : Bool) → Parts h x top rest →
+    key h order x ≡ cond (eqb order 0) x (cond (eqb order 1) (cond top rest (h + rest)) (cond top (h - 1 - rest) (h + rest)))
+unfolding Parts
+key-by h order x rest top p =
+    let f : Bool → ℕ → ℕ = λ t r. cond (eqb order 0) x (cond (eqb order 1) (cond t r (h + r)) (cond t (h - 1 - r) (h + r))) in
+    ap (λ t. f t (x % h)) p.0 ∙ ap (f top) p.1
+
+unkey-low : (h order r : ℕ) → r < h → order < 3 → unkey h order (key h order r) ≡ r
+unkey-low h zero r lt few = ap (unkey h 0) (key-by h 0 r r false (low-parts h r lt)) ∙ unkey-by h 0 r r false (low-parts h r lt)
+unkey-low h (suc zero) r lt few = ap (unkey h 1) (key-by h 1 r r false (low-parts h r lt)) ∙ unkey-by h 1 (h + r) r true (high-parts h r lt)
+unkey-low h (suc (suc zero)) r lt few = ap (unkey h 2) (key-by h 2 r r false (low-parts h r lt)) ∙ unkey-by h 2 (h + r) r true (high-parts h r lt)
+unkey-low h (suc (suc (suc order))) r lt few = absurd (omega few)
+
+unkey-high : (h order r : ℕ) → r < h → order < 3 → unkey h order (key h order (h + r)) ≡ h + r
+unkey-high h zero r lt few = ap (unkey h 0) (key-by h 0 (h + r) r true (high-parts h r lt)) ∙ unkey-by h 0 (h + r) r true (high-parts h r lt)
+unkey-high h (suc zero) r lt few = ap (unkey h 1) (key-by h 1 (h + r) r true (high-parts h r lt)) ∙ unkey-by h 1 r r false (low-parts h r lt)
+unkey-high h (suc (suc zero)) r lt few =
+    let less : h - 1 - r < h = omega lt in
+    ap (unkey h 2) (key-by h 2 (h + r) r true (high-parts h r lt)) ∙ unkey-by h 2 (h - 1 - r) (h - 1 - r) false (low-parts h (h - 1 - r) less) ∙ omega lt
+unkey-high h (suc (suc (suc order))) r lt few = absurd (omega few)
+
+pub unkey-key : (h order x : ℕ) → 0 < h → x < 2 * h → order < 3 → unkey h order (key h order x) ≡ x
+unkey-key h order x some lt few =
+    let sides : (x < h) ⊎ (h ≤ x) = omega in
+    elim sides [
+      | inl low ↦ unkey-low h order x low few
+      | inr high ↦
+          let e : h + (x - h) ≡ x = omega high in
+          subst (λ x. unkey h order (key h order x) ≡ x) e (unkey-high h order (x - h) (omega (lt, high, some)) few)
+      ]
+
+ranks-read : (vals rest : List ℕ) (k : ℕ) → k < length vals → length vals ≤ 65536 →
+    (rank vals (put_rank vals k ++ rest) ≡ k) × (drop (step vals) (put_rank vals k ++ rest) ≡ rest)
+ranks-read vals rest k lt most = go (leb (length vals) 256)
+  where
+    go : (b : Bool) → (cond b (get_or (cond b [ k ] [ k % 256, k / 256 ] ++ rest) 0 0) (get_or (cond b [ k ] [ k % 256, k / 256 ] ++ rest) 0 0 + get_or (cond b [ k ] [ k % 256, k / 256 ] ++ rest) 1 0 * 256) ≡ k)
+        × (drop (cond b 1 2) (cond b [ k ] [ k % 256, k / 256 ] ++ rest) ≡ rest)
+    go true = (refl, refl)
+    go false = (omega, refl)
+
+pub words-back : (vals : List ℕ) (w : ℕ) (swap : Bool) (order c : ℕ) (d : List ℕ) → Wide w → order < 3 → length vals ≤ 65536 → length d ≡ c * w → Bytes d →
+    Known vals w swap order c d → words vals w swap order c (ranks_of vals w swap order c d) ≡ d
+unfolding ranks_of
+words-back vals w swap order zero d wide few most long p known = nothing d (omega long)
+  where
+    nothing : (d : List ℕ) → length d ≡ 0 → [] ≡ d
+    nothing [] e = refl
+    nothing (x ∷ d) e = absurd (omega e)
+words-back vals w swap order (suc c) d wide few most long p known =
+    let l = take w d in
+    let b = cut-bytes w d p in
+    let size : length l ≡ w = omega (length-take w d, long) in
+    let x = loaded swap l in
+    let k = rank_of vals w swap order l in
+    let rest = ranks_of vals w swap order c (drop w d) in
+    let h = halves w wide in
+    let q = ranks-read vals rest k known.0 most in
+    let i = words-back vals w swap order c (drop w d) wide few most (omega (length-drop w d, long)) b.1 known.1 in
+    let one : word vals w swap order (rank vals (put_rank vals k ++ rest)) ≡ l =
+          ap (word vals w swap order) q.0
+            ∙ ap (λ j. stored w swap (unkey (half w) order (get_or vals j 0))) (let least : min k (length vals - 1) ≡ k = omega known.0 in least)
+            ∙ ap (λ v. stored w swap (unkey (half w) order v)) (placed vals (key (half w) order x) 0 known.0)
+            ∙ ap (stored w swap) (unkey-key (half w) order x h.0 (omega (loaded-small l swap w b.0 size, h.1)) few)
+            ∙ stored-loaded l swap w b.0 size in
+    ap (λ a. a ++ words vals w swap order c (drop (step vals) (put_rank vals k ++ rest))) one ∙ ap (λ t. l ++ words vals w swap order c t) q.1 ∙ ap (λ m. l ++ m) i
+      ∙ take-append-drop w d
+
+pub ranks-length : (vals : List ℕ) (w : ℕ) (swap : Bool) (order c : ℕ) (d : List ℕ) → length (ranks_of vals w swap order c d) ≡ c * step vals
+unfolding ranks_of
+ranks-length vals w swap order zero d = omega
+ranks-length vals w swap order (suc c) d =
+    let k = rank_of vals w swap order (take w d) in
+    length-append (put_rank vals k) (ranks_of vals w swap order c (drop w d)) ∙ omega (size (leb (length vals) 256) k, ranks-length vals w swap order c (drop w d))
+  where
+    size : (b : Bool) (k : ℕ) → length (cond b [ k ] [ k % 256, k / 256 ]) ≡ cond b 1 2
+    size true k = refl
+    size false k = refl

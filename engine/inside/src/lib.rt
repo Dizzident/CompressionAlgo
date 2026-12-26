@@ -1,0 +1,474 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What a block of the fast engine holds: the data's length, its checksum, and how it was packed. That is `unpack` of
+//! `prototype/fast/fast.c`. How it was packed begins with a number, the path, and each path reads the rest in its own way. Some hold
+//! data that was packed by another path.
+//!
+//! The paths that are here so far: 0, data as it is; 2, tables of numbers, but not those of sound frames that lap over each other; 3,
+//! pictures; 12, data of at most four byte values; 14, rows of bits; 15, floats that are whole numbers of a hidden unit; 16, numbers turned round;
+//! 18, numbers as their ranks among those that occur; and 26, pieces that were packed each by itself. Data of any other path is
+//! refused.
+
+use blocks::{backwards, check_sum, four, join, number, Inside};
+
+ghost { from native.List use drop, take };
+ghost { from std.List use reverse };
+
+/// How deep paths may hold each other.
+pub const DEEPEST: u32 = 64;
+
+/// The most bytes that are packed at once.
+pub const LONGEST_BLOCK: u64 = 1 << 26;
+
+/// The most bytes that any path within them gives.
+pub const LONGEST: u64 = 1 << 30;
+
+/// The most bytes that the paths within n bytes hold together, whatever the block says that it takes.
+fn limit(n: u64) -> u64
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.limit n }
+{
+    8 * (if n < 33554432 { n } else { 33554432 }) + 1409286144
+}
+
+/// And if the block says `most`.
+fn room_of(most: u64, n: u64) -> u64
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.room_of most n }
+{
+    let all = limit(n);
+    if most < all { most } else { all }
+}
+
+/// The most pieces.
+pub const PIECES: u64 = 1024;
+
+/// Why a block is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bad {
+    /// No packer writes this, or not with a path that is here.
+    NotOurs,
+    /// What came out hasn't its checksum.
+    Sum,
+}
+
+/// The paths that are here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Stored,
+    Cut,
+    Turned,
+    Few,
+    Bits,
+    Ranked,
+    United,
+    Tabled,
+    Pictured,
+    Refused,
+}
+
+/// Which path a number names, if it may stand here: `inner` says whether this is within a piece, and `depth` which paths are allowed,
+/// all of them at 0.
+fn kind(path: u64, inner: bool, depth: u32) -> Kind
+    ensures { result ≡ specs.kind path inner depth }
+{
+    if path == 0 {
+        Kind::Stored
+    } else if path == 26 && depth == 0 && !inner {
+        Kind::Cut
+    } else if path == 16 && depth < 2 {
+        Kind::Turned
+    } else if path == 12 {
+        Kind::Few
+    } else if path == 14 {
+        Kind::Bits
+    } else if path == 18 && depth < 2 {
+        Kind::Ranked
+    } else if path == 15 && depth < 2 {
+        Kind::United
+    } else if path == 2 {
+        Kind::Tabled
+    } else if path == 3 {
+        Kind::Pictured
+    } else {
+        Kind::Refused
+    }
+}
+
+/// The next `count` numbers of r, from `at` on, and the place after them.
+fn numbers(r: &[u8], at: usize, count: usize) -> (Vec<u64>, usize)
+    requires { at ≤ length r.now }
+    ensures all { result.0 ≡ (specs.numbers count (drop at r.now)).bytes }
+    ensures next { (specs.numbers count (drop at r.now)).rest ≡ drop result.1 r.now }
+    ensures within { result.1 ≤ length r.now }
+    ensures long { length result.0 ≡ count }
+{
+    let mut all = Vec::new();
+    let mut k = count;
+    let mut pos = at;
+    'more: while k > 0 {
+        let (v, i) = number(r, pos);
+        all.push(v);
+        pos = i;
+        k -= 1;
+    }
+    (all, pos)
+}
+
+/// Where n bytes of r end that begin at `at`, if there are so many.
+fn end_of(r: &[u8], at: usize, n: u64) -> Option<usize>
+    requires { at ≤ length r.now }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Found (specs.stored n (drop at r.now)) r.now at e }
+    ensures refused { result ≡ None → specs.stored n (drop at r.now) ≡ None }
+{
+    if n > (r.len() - at) as u64 { None } else { Some(at + n as usize) }
+}
+
+/// What a coder wrote: how many bytes, and then the bytes. Says where they begin and end.
+fn stream(r: &[u8], at: usize) -> Option<(usize, usize)>
+    requires { at ≤ length r.now }
+    ensures given { (s e : ℕ) → result ≡ Some (s, e) → specs.Found (specs.stream (drop at r.now)) r.now s e }
+    ensures refused { result ≡ None → specs.stream (drop at r.now) ≡ None }
+{
+    let (size, s) = number(r, at);
+    let e = end_of(r, s, size)?;
+    Some((s, e))
+}
+
+/// Data as it is: n bytes of r, from `at` on. Like all paths, it puts them behind `out` and says where it stopped reading.
+fn stored(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
+    requires { at ≤ length r.now }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.stored n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.stored n (drop at r.now) ≡ None }
+{
+    if n > (r.len() - at) as u64 {
+        return None;
+    }
+    let end = at + n as usize;
+    join(out, &r[at..end]);
+    Some(end)
+}
+
+/// Pieces, one after the other: their number, 2 or more, and for each its length, its packed length, and how it was packed.
+fn cut(r: &[u8], at: usize, n: u64, room: u64, left: u32, out: &mut Vec<u8>) -> Option<usize>
+    requires { at ≤ length r.now }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.cut (specs.body left true 0 room) n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.cut (specs.body left true 0 room) n (drop at r.now) ≡ None }
+{
+    let (count, start) = number(r, at);
+    if count < 2 || count > PIECES {
+        return None;
+    }
+    let mut k = count;
+    let mut pos = start;
+    let mut rest = n;
+    'pieces: while k > 0 {
+        let (len, i) = number(r, pos);
+        if len < 1 || len > rest {
+            return None;
+        }
+        let (size, i) = number(r, i);
+        if size > (r.len() - i) as u64 {
+            return None;
+        }
+        if k == 1 && len != rest {
+            return None;
+        }
+        let end = i + size as usize;
+        if body(&r[i..end], 0, len, room, left, true, 0, out).is_none() {
+            return None;
+        }
+        pos = end;
+        rest -= len;
+        k -= 1;
+    }
+    Some(pos)
+}
+
+/// Whether numbers of w bytes are turned round.
+fn is_word(w: u64) -> bool
+    ensures { result ≡ specs.word w }
+{
+    w == 2 || w == 4 || w == 8
+}
+
+/// d, whose last `skip` bytes belong to the front. The others are words of w bytes, which are turned round if `swap`.
+fn turned(d: &[u8], w: usize, swap: bool, skip: usize, out: &mut Vec<u8>)
+    requires wide { 0 < w }
+    requires front { skip ≤ length d.now }
+    ensures { out.new ≡ out.old ++ specs.turned w swap skip d.now }
+{
+    let m = d.len() - skip;
+    join(out, &d[m..]);
+    let mut i = 0;
+    if swap {
+        'words: while m - i >= w {
+            backwards(&d[i..i + w], out);
+            i += w;
+        }
+    }
+    join(out, &d[i..m]);
+}
+
+/// Numbers that began at another place, or had their high byte first: how many bytes one has, whether to turn it round, how many
+/// bytes stood before the first, and then all of it as another path packed it.
+fn turn(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, depth: u32, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires outer { depth < 2 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.turn (specs.body left inner (depth + 1)) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.turn (specs.body left inner (depth + 1)) room n (drop at r.now) ≡ None }
+{
+    let (a, i) = number(r, at);
+    let (b, j) = number(r, i);
+    let (c, k) = number(r, j);
+    let w = a % (1 << 32); // C keeps 32 bits of both
+    let skip = c % (1 << 32);
+    if !is_word(w) || skip >= w || skip > n || n > room {
+        return None;
+    }
+    let mut d: Vec<u8> = Vec::new();
+    let end = body(r, k, n, room - n, left, inner, depth + 1, &mut d)?;
+    turned(&d, w as usize, b % 2 == 1, skip as usize, out);
+    Some(end)
+}
+
+/// Data of at most four byte values: how many, which, and then what `few_code` wrote.
+fn letters(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.letters n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.letters n (drop at r.now) ≡ None }
+{
+    let (k, i) = number(r, at);
+    if k < 1 || k > 4 {
+        return None;
+    }
+    let j = end_of(r, i, k)?;
+    let (s, e) = stream(r, j)?;
+    let d = few::decode(&r[i..j], n, &r[s..e])?;
+    join(out, &d);
+    Some(e)
+}
+
+/// Rows of bits: how many bytes a row has, and then what `bi_code` wrote.
+fn rows(r: &[u8], at: usize, n: u64, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.rows n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.rows n (drop at r.now) ≡ None }
+{
+    let (l, i) = number(r, at);
+    if l < 8 || l > 1024 {
+        return None;
+    }
+    let (s, e) = stream(r, i)?;
+    let d = bitmaps::decode(l as usize, n, &r[s..e])?;
+    join(out, &d);
+    Some(e)
+}
+
+/// What `body` gives, by itself.
+fn held(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, depth: u32) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures given { (d : List ℕ) (e : ℕ) → result ≡ Some (d, e) → specs.Gives (specs.body left inner depth room n (drop at r.now)) r.now d e × (length d ≡ n) }
+    ensures refused { result ≡ None → specs.body left inner depth room n (drop at r.now) ≡ None }
+{
+    let mut d: Vec<u8> = Vec::new();
+    let e = body(r, at, n, room, left, inner, depth, &mut d)?;
+    Some((d, e))
+}
+
+/// The values that occur, m of them in order: `first`, and then the gaps between them.
+fn values(r: &[u8], at: usize, first: u64, m: u64) -> Option<(Vec<u64>, usize)>
+    requires start { at ≤ length r.now }
+    requires some { (1 ≤ m) × (m ≤ 1048577) }
+    ensures given { (v : List ℕ) (e : ℕ) → result ≡ Some (v, e) → specs.Gives (specs.values first m (drop at r.now)) r.now v e × (length v ≡ m) }
+    ensures refused { result ≡ None → specs.values first m (drop at r.now) ≡ None }
+{
+    let (s, e) = stream(r, at)?;
+    let v = gaps::decode(first, m - 1, &r[s..e])?;
+    Some((v, e))
+}
+
+/// Whether the numbers that `ranked` begins with can be: how the words are, how many bytes stand before the first, how many words
+/// there are, and how many values.
+fn fits(form: u64, head: u64, words: u64, m: u64, n: u64) -> bool
+    ensures { result ≡ specs.fits form head words m n }
+{
+    let w = form / 2 % 8 * 2;
+    form < 48 && (is_word(w) && (head <= n && (words <= (n - head) / w && (1 <= m && m <= 65536))))
+}
+
+/// How long the ranks are: a byte each, or two if there are more than 256 values.
+fn long_of(words: u64, m: u64) -> u64
+    requires { words ≤ 1073741824 }
+    ensures { result ≡ specs.long_of words m }
+{
+    if m <= 256 { words } else { words * 2 }
+}
+
+/// The larger one.
+fn larger(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.larger a b }
+{
+    if a < b { b } else { a }
+}
+
+/// Numbers as their ranks among the values that occur. The ranks and what stands around the numbers are packed by other paths. Both are
+/// held one after the other, so the longer one counts.
+fn ranked(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.ranked (specs.body left inner 2) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.ranked (specs.body left inner 2) room n (drop at r.now) ≡ None }
+{
+    let (h, i) = numbers(r, at, 5);
+    let form = h[0];
+    let head = h[1];
+    let words = h[2];
+    let m = h[3];
+    if !fits(form, head, words, m, n) {
+        return None;
+    }
+    let w = form / 2 % 8 * 2;
+    let long = long_of(words, m);
+    let both = larger(long, n - words * w);
+    if both > room {
+        return None;
+    }
+    let (vals, j) = values(r, i, h[4], m)?;
+    let (t, k) = held(r, j, long, room - both, left, inner, 2)?;
+    let (d, e) = held(r, k, n - words * w, room - both, left, inner, 2)?;
+    join(out, &d[..head as usize]);
+    join(out, &ranks::words(&t, &vals, w as usize, form % 2 == 1, form / 16, words as usize));
+    join(out, &d[head as usize..]);
+    Some(e)
+}
+
+/// Whether the numbers that `united` begins with can be: how long a record is, how many bytes stand before the first, how many columns
+/// are floats, and how many bytes say all that.
+fn can(len: u64, head: u64, count: u64, m: u64, n: u64) -> bool
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.can len head count m n }
+{
+    4 <= len && (len <= 512 && (head < len && (head <= n && (1 <= count && (count <= 32 && m <= 2 * n + 1024)))))
+}
+
+/// Records with columns of floats, which are sent as whole numbers of a unit. Another path packed what is sent.
+fn united(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.united (specs.body left inner 2) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.united (specs.body left inner 2) room n (drop at r.now) ≡ None }
+{
+    let (h, i) = numbers(r, at, 4);
+    let len = h[0];
+    let head = h[1];
+    let count = h[2];
+    let m = h[3];
+    if !can(len, head, count, m, n) || m > room {
+        return None;
+    }
+    let (cols, j) = units::columns(r, i, count as usize, len as usize)?;
+    let (d, e) = held(r, j, m, room - m, left, inner, 2)?;
+    let x = units::give(&d, &cols, len as usize, head as usize, n as usize)?;
+    join(out, &x);
+    Some(e)
+}
+
+/// A table of numbers. Another path packed the bytes that stand around its rows. The lists of the values that its columns have take room.
+fn tabled(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.tabled (specs.body left inner 4 room) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.tabled (specs.body left inner 4 room) room n (drop at r.now) ≡ None }
+{
+    let (h, i) = numbers(r, at, 6);
+    let s = tables::shape(&h, n)?;
+    let (o, j) = tables::odd(r, i, &s)?;
+    let (d, k) = held(r, j, n - (s.rows * (s.w * s.count)) as u64, room, left, inner, 4)?;
+    let (x, e) = tables::table(r, k, &s, &o, room)?;
+    join(out, &d[..s.head]);
+    join(out, &x);
+    join(out, &d[s.head..]);
+    Some(e)
+}
+
+/// A picture. Another path packed the bytes that stand around its rows.
+fn pictured(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.pictured (specs.body left inner 4 room) n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.pictured (specs.body left inner 4 room) n (drop at r.now) ≡ None }
+{
+    let (h, i) = numbers(r, at, 5);
+    let s = grid::shape(&h, n)?;
+    let (d, k) = held(r, i, n - (s.rows * (s.w * (s.count * s.wide))) as u64, room, left, inner, 4)?;
+    let (x, e) = grid::pixels(r, k, &s)?;
+    join(out, &d[..s.head]);
+    join(out, &x);
+    join(out, &d[s.head..]);
+    Some(e)
+}
+
+/// n bytes that were packed as r says from `at` on. `room` is how many bytes the paths in it may hold, `left` how many paths may still
+/// be opened, `inner` whether this is within a piece, and `depth` which paths are allowed: all of them at 0.
+fn body(r: &[u8], at: usize, n: u64, room: u64, left: u32, inner: bool, depth: u32, out: &mut Vec<u8>) -> Option<usize>
+    requires { at ≤ length r.now }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.body left inner depth room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.body left inner depth room n (drop at r.now) ≡ None }
+{
+    if left == 0 || n > LONGEST {
+        return None;
+    }
+    let (path, i) = number(r, at);
+    match kind(path, inner, depth) {
+        Kind::Stored => stored(r, i, n, out),
+        Kind::Cut => cut(r, i, n, room, left - 1, out),
+        Kind::Turned => turn(r, i, n, room, left - 1, inner, depth, out),
+        Kind::Few => letters(r, i, n, out),
+        Kind::Bits => rows(r, i, n, out),
+        Kind::Ranked => ranked(r, i, n, room, left - 1, inner, out),
+        Kind::United => united(r, i, n, room, left - 1, inner, out),
+        Kind::Tabled => tabled(r, i, n, room, left - 1, inner, out),
+        Kind::Pictured => pictured(r, i, n, room, left - 1, inner, out),
+        Kind::Refused => None,
+    }
+}
+
+/// The data of a block, if the paths in it hold at most `most` bytes together.
+pub fn unpack(packed: &[u8], most: u64) -> Result<Vec<u8>, Bad>
+    ensures { result ≡ specs.unpack most packed.now }
+{
+    if packed.len() < 5 {
+        return Err(Bad::NotOurs);
+    }
+    let (n, at) = number(packed, 0);
+    if packed.len() - at < 4 || n > LONGEST_BLOCK {
+        return Err(Bad::NotOurs);
+    }
+    let sum = four(packed, at);
+    let mut out: Vec<u8> = Vec::new();
+    if body(packed, at + 4, n, room_of(most, n), DEEPEST, false, 0, &mut out).is_none() {
+        return Err(Bad::NotOurs);
+    }
+    if check_sum(&out) != sum {
+        return Err(Bad::Sum);
+    }
+    Ok(out)
+}
+
+/// What the fast engine writes into its blocks.
+pub struct Packed;
+
+impl Inside for Packed {
+    ghost gives = { λ (p : types.Packed). specs.gives };
+
+    fn unpack(&self, packed: &[u8], most: u64) -> Option<Vec<u8>> {
+        match unpack(packed, most) {
+            Ok(d) => Some(d),
+            Err(_) => None,
+        }
+    }
+}

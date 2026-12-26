@@ -1,0 +1,588 @@
+-- Numbers in columns, each foretold from those before it: `num_run` of prototype/fast/fast.c, as what it knows after each bit.
+
+pub mod Residues
+pub mod Segments
+pub mod Tables
+pub mod Wrapping
+
+from Prim.Native.Nat use log2, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.coder64.specs use num
+from Rattle.core.specs.Numbers.Int use unsigned, wrapped
+from Rattle.samples.types use
+    Ask, Below, Beyond, Column, Done, Filter, Guess, Minus, More, Rest, Same, Table, Weights, curves-RECIP, curves-SQUASH, curves-STRETCH
+from Rattle.steps.specs use Asked, Takes, asked-append, asked-length, digits, final, final-append, made, made-holds, there_and_back, write-short, written
+from RattleGenerated.Prelude use None, Option, Some, ⊤, drop, inl, inr, pos, take, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, ◌⊎◌
+from RattleIntegers.Integer use eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, magnitude, negsuc, neg_ℤ, positive_part
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-eq_default, get_or-set_same, length, length-append, length-set, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub w16 : ℤ → ℤ
+w16 = wrapped 16
+
+abbrev pub w32 : ℤ → ℤ
+w32 = wrapped 32
+
+abbrev pub w64 : ℤ → ℤ
+w64 = wrapped 64
+
+abbrev pub minus : ℕ → ℤ
+minus n = neg_ℤ (pos n)
+
+-- u of m values, the upper half of them below 0.
+abbrev pub centered : ℕ → ℕ → ℤ
+centered u m = cond (ltb u (m / 2)) (pos u) (pos u -ℤ pos m)
+
+-- v as a number with a sign that has m values, half of them below 0.
+abbrev pub wrap : ℤ → ℕ → ℤ
+wrap v m = centered (unsigned 64 v % m) m
+
+abbrev pub bits_of : ℕ → ℕ
+bits_of v = cond (eqb v 0) 0 (log2 v + 1)
+
+abbrev pub sign : ℤ → ℤ
+sign v = cond (ltb_ℤ (pos 0) v) (pos 1) (cond (ltb_ℤ v (pos 0)) (minus 1) (pos 0))
+
+abbrev pub short : ℤ → ℤ
+short v = cond (ltb_ℤ (pos 32767) v) (pos 32767) (cond (ltb_ℤ v (minus 32768)) (minus 32768) v)
+
+abbrev pub geti : List ℤ → ℕ → ℤ
+geti l i = get_or l i (pos 0)
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get l i = get_or l i 0
+
+-- ---- a filter that learns
+
+-- After k of them.
+unfoldable pub heard : List ℤ → List ℤ → ℕ → ℤ
+heard seen w zero = pos 0
+heard seen w (suc k) = w32 (heard seen w k +ℤ w32 (geti seen k *ℤ geti w k))
+
+unfoldable pub turned : List ℤ → List ℤ → ℤ → ℕ → List ℤ
+turned w step s zero = w
+turned w step s (suc k) = set (turned w step s k) k (w16 (geti (turned w step s k) k +ℤ w16 (geti step k *ℤ s)))
+
+pub turned-length : (w step : List ℤ) (s : ℤ) (k : ℕ) → length (turned w step s k) ≡ length w
+unfolding turned
+turned-length w step s zero = refl
+turned-length w step s (suc k) =
+    length-set (turned w step s k) k (w16 (geti (turned w step s k) k +ℤ w16 (geti step k *ℤ s))) ∙ turned-length w step s k
+
+abbrev pub stride : ℕ → ℕ → ℤ
+stride far avg = cond (ltb (avg * 3) far) (pos 32) (cond (ltb (avg * 4 / 3) far) (pos 16) (cond (ltb 0 far) (pos 8) (pos 0)))
+
+abbrev pub closer : ℕ → ℕ → ℕ
+closer avg far =
+    let a = cond (ltb 16777216 far) 16777216 far in
+    cond (ltb a avg) (avg - (avg - a) / 16) (avg + (a - avg) / 16)
+
+abbrev pub shoved : List ℤ → ℤ → List ℤ
+shoved l v = drop 1 l ++ [ v ]
+
+abbrev pub halved : List ℤ → ℕ → List ℤ
+halved l at = set l at (floor_div (geti l at) 2)
+
+abbrev pub deaf : ℕ → ℕ → Filter
+deaf order shift = record { w = replicate order (pos 0); seen = replicate order (pos 0); step = replicate order (pos 0); shift = shift; avg = 0 }
+
+abbrev pub says : Filter → ℤ
+says f = floor_div (w32 (heard f.seen f.w (length f.w) +ℤ pos (2 ^ f.shift / 2))) (2 ^ f.shift)
+
+-- Which way the weights go, if the filter was off by that.
+abbrev pub way : ℤ → ℤ
+way off = cond (ltb_ℤ (pos 0) off) (minus 1) (cond (ltb_ℤ off (pos 0)) (pos 1) (pos 0))
+
+abbrev pub stepped : List ℤ → ℤ → ℤ → List ℤ
+stepped step v d =
+    let n = length step in
+    halved (halved (halved (shoved step (cond (ltb_ℤ v (pos 0)) d (neg_ℤ d))) (n - 2)) (n - 3)) (n - 9)
+
+unfoldable pub taught : Filter → ℤ → ℤ → Filter
+taught f v off =
+    record {
+      w = turned f.w f.step (way off) (length f.w); seen = shoved f.seen (short v); step = stepped f.step v (stride (magnitude v) f.avg); shift = f.shift;
+      avg = closer f.avg (magnitude v)
+    }
+
+-- ---- the chances
+
+abbrev pub eased_by : ℕ → ℕ → ℕ → Bool → ℕ
+eased_by p n r bit =
+    min (cond bit (p + (4194303 - p) * r / 65536) (p - (p * r + 65535) / 65536)) 4194303 * 1024 + cond (ltb n 255) (n + 1) n
+
+abbrev pub eased : ℕ → Bool → ℕ
+eased s bit = eased_by (s / 1024) (s % 1024) (positive_part (geti curves-RECIP (cond (ltb (s % 1024) 255) (s % 1024) 255))) bit
+
+abbrev pub drawn : ℕ → Bool → ℕ → ℕ
+drawn s bit rate = cond bit (s + (65535 - s) / 2 ^ rate) (s - s / 2 ^ rate)
+
+abbrev pub chance_of : ℕ → ℕ
+chance_of s = cond (ltb (s / 16) 1) 1 (min (s / 16) 4095)
+
+abbrev pub pull : List ℕ → ℕ → ℤ
+pull t at = geti curves-STRETCH (get t at / 1048576)
+
+abbrev pub bound : ℤ → ℕ
+bound d = cond (ltb_ℤ d (minus 2047)) 1 (cond (ltb_ℤ (pos 2047) d) 4095 (positive_part (d +ℤ pos 2048)))
+
+abbrev pub within : ℤ → ℕ
+within p = cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p))
+
+unfoldable pub balance : List ℤ → ℕ → ℤ → ℤ → ℤ
+balance w at s t = w64 (w64 (w64 (geti w at *ℤ s) +ℤ w64 (geti w (at + 1) *ℤ t)) +ℤ w64 (geti w (at + 2) *ℤ pos 256))
+
+abbrev pub mixed : List ℤ → ℕ → ℤ → ℤ → ℕ
+mixed w at s t = within (geti curves-SQUASH (bound (floor_div (balance w at s t) 65536)))
+
+abbrev pub weighed : List ℤ → ℕ → ℤ → ℤ → List ℤ
+weighed w at said e = set w at (w32 (geti w at +ℤ floor_div (w32 (said *ℤ e)) 65536))
+
+abbrev pub node : Bool → ℕ → ℕ
+node up step = cond up 26 2 + cond (ltb step 23) step 23
+
+-- ---- which question comes next
+
+abbrev pub below : ℕ → ℕ → ℕ → Ask
+below k i v = cond (ltb i (min k 63 - 1)) (Below (min k 63) i v) (Minus v)
+
+abbrev pub known : ℕ → Ask
+known k = cond (eqb k 0) Done (below k 0 1)
+
+abbrev pub beyond : ℕ → Bool → ℕ → Ask
+beyond k0 up step = cond (ltb step (cond up (63 - k0) k0)) (Beyond up step) (known (cond up 63 0))
+
+abbrev pub is_done : Ask → Bool
+is_done Done = true
+is_done Same = false
+is_done More = false
+is_done (Beyond up step) = false
+is_done (Below k i v) = false
+is_done (Minus v) = false
+
+-- ---- a number, bit by bit
+
+abbrev pub expected : Rest → ℕ
+expected r = min (r.at - 2) 61
+
+abbrev pub asked : Rest → ℕ → ℕ
+asked r node = mixed r.w (node * 3) (pull r.a (r.at * 64 + node)) (pull r.b (r.bt * 64 + node))
+
+-- How far off a chance was, times how fast the weights learn.
+abbrev pub missed : ℕ → Bool → ℤ
+missed p bit = (cond bit (pos 4096) (pos 0) -ℤ pos p) *ℤ pos 24
+
+abbrev pub easier : List ℕ → ℕ → Bool → List ℕ
+easier t at bit = set t at (eased (get t at) bit)
+
+abbrev pub nudged : List ℕ → ℕ → Bool → ℕ → List ℕ
+nudged t at bit rate = set t at (drawn (get t at) bit rate)
+
+abbrev pub reweighed : List ℤ → ℕ → ℤ → ℤ → ℤ → List ℤ
+reweighed w at s t e = weighed (weighed (weighed w at s e) (at + 1) t e) (at + 2) (pos 256) e
+
+unfoldable pub answered : Rest → ℕ → Bool → Rest
+answered r node bit =
+    let i = r.at * 64 + node in
+    let j = r.bt * 64 + node in
+    record r { a = easier r.a i bit; b = easier r.b j bit; w = reweighed r.w (node * 3) (pull r.a i) (pull r.b j) (missed (asked r node) bit) }
+
+unfoldable pub evens : ℕ → List ℤ
+evens zero = []
+evens (suc j) = ((evens j ++ [ pos 32768 ]) ++ [ pos 32768 ]) ++ [ pos 0 ]
+
+unfoldable pub fresh : Rest
+fresh =
+    record {
+      a = replicate 4096 2147483648; b = replicate 8192 2147483648; w = evens 64; top = replicate 16384 30000; sg = replicate 64 32768; last = pos 0; at = 0;
+      bt = 0; side = 0; ask = Done
+    }
+
+abbrev pub spot : Rest → ℕ → ℕ → ℕ → ℕ
+spot r k i v = r.at * 256 + k % 64 * 4 + i % 2 * 2 + v % 2
+
+abbrev pub third : ℤ → ℕ
+third v = cond (ltb_ℤ v (pos 0)) 0 (cond (leb_ℤ v (pos 0)) 1 2)
+
+abbrev pub begun : Rest → ℕ → ℤ → Rest
+begun r at apart =
+    record r {
+      at = at; bt = at / 4 * 8 + min (bits_of (magnitude apart)) 7; side = third apart * 3 + third r.last + 9 * cond (ltb (at / 4) 6) (at / 4) 6; ask = Same;
+    }
+
+unfoldable pub chance_on : Rest → Ask → Option ℕ
+chance_on r Done = None
+chance_on r Same = Some (asked r 0)
+chance_on r More = Some (asked r 1)
+chance_on r (Beyond up step) = Some (asked r (node up step))
+chance_on r (Below k i v) = Some (cond (ltb i 2) (chance_of (get r.top (spot r k i v))) 2048)
+chance_on r (Minus v) = Some (chance_of (get r.sg r.side))
+
+abbrev pub chance : Rest → Option ℕ
+chance r = chance_on r r.ask
+
+abbrev pub gone : Rest → Ask → Rest
+gone r ask = record r { last = cond (is_done ask) (pos 0) r.last; ask = ask }
+
+-- What comes after the first question, where k0 bits are expected.
+abbrev pub after_same : ℕ → Bool → Ask
+after_same k0 bit = cond bit (known k0) (cond (eqb k0 0) (beyond 0 true 1) More)
+
+abbrev pub after_beyond : ℕ → Bool → ℕ → Bool → Ask
+after_beyond k0 up step bit = cond bit (beyond k0 up (min step 63 + 1)) (known (cond up (k0 + min step 63) (k0 - min step 63)))
+
+abbrev pub longer : ℕ → Bool → ℕ
+longer v bit = v % 4611686018427387904 * 2 + num bit
+
+abbrev pub with_sign : ℕ → Bool → ℤ
+with_sign v bit = cond bit (neg_ℤ (pos (v % 9223372036854775808))) (pos (v % 9223372036854775808))
+
+unfoldable pub deeper : Rest → ℕ → ℕ → ℕ → Bool → Rest
+deeper r k i v bit =
+    record r { top = cond (ltb i 2) (nudged r.top (spot r k i v) bit 5) r.top; ask = below k (min (i + 1) 63) (longer v bit) }
+
+unfoldable pub signed : Rest → ℕ → Bool → Rest
+signed r v bit = record r { sg = nudged r.sg r.side bit 6; last = with_sign v bit; ask = Done }
+
+unfoldable pub learned_on : Rest → Bool → Ask → Rest
+learned_on r bit Done = r
+learned_on r bit Same = gone (answered r 0 bit) (after_same (expected r) bit)
+learned_on r bit More = gone (answered r 1 bit) (beyond (expected r) bit 1)
+learned_on r bit (Beyond up step) = gone (answered r (node up step) bit) (after_beyond (expected r) up step bit)
+learned_on r bit (Below k i v) = deeper r k i v bit
+learned_on r bit (Minus v) = signed r v bit
+
+abbrev pub learned : Rest → Bool → Rest
+learned r bit = learned_on r bit r.ask
+
+-- ---- a column
+
+unfoldable pub behind : List ℤ → List ℤ → ℕ → ℤ
+behind own x zero = pos 0
+behind own x (suc j) = w64 (behind own x j +ℤ w64 (geti own j *ℤ geti x (length x - 1 - j)))
+
+unfoldable pub leaned : List ℤ → List ℤ → ℕ → ℤ
+leaned lw le zero = pos 0
+leaned lw le (suc k) = w64 (leaned lw le k +ℤ w64 (geti lw k *ℤ geti le k))
+
+unfoldable pub swayed : List ℤ → List ℤ → ℤ → ℕ → List ℤ
+swayed lw le s zero = lw
+swayed lw le s (suc k) = set (swayed lw le s k) k (w32 (geti (swayed lw le s k) k +ℤ w32 (w32 (s *ℤ pos 8) *ℤ sign (geti le k))))
+
+pub swayed-length : (lw le : List ℤ) (s : ℤ) (k : ℕ) → length (swayed lw le s k) ≡ length lw
+unfolding swayed
+swayed-length lw le s zero = refl
+swayed-length lw le s (suc k) =
+    length-set (swayed lw le s k) k (w32 (geti (swayed lw le s k) k +ℤ w32 (w32 (s *ℤ pos 8) *ℤ sign (geti le k)))) ∙ swayed-length lw le s k
+
+abbrev pub nearer : ℤ → ℤ → ℤ
+nearer far d =
+    let d = cond (ltb_ℤ d (pos 0)) (w64 (pos 0 -ℤ d)) d in
+    w64 (far +ℤ floor_div (w64 (w64 (d *ℤ pos 16) -ℤ far)) 32)
+
+abbrev pub larger : ℕ → ℕ → ℕ
+larger avg mag = avg - avg / 8 + cond (ltb 67108864 mag) 67108864 mag * 2
+
+unfoldable pub empty : Column
+empty =
+    record {
+      x = []; weights = []; long = deaf 256 13; brief = deaf 32 10; lw = replicate 16 (pos 0); le = replicate 16 (pos 0); far = pos 0; far_with = pos 0; avg = 256;
+      guess = record { one = pos 0; a = pos 0; b = pos 0; without = pos 0; with = pos 0; says = pos 0 }; rest = fresh
+    }
+
+unfoldable pub guessed : Column → ℤ → Bool → Guess
+guessed c one filters =
+    let without = w64 (one +ℤ floor_div (w64 (leaned c.lw c.le 16 +ℤ pos 8192)) 16384) in
+    let a = cond filters (says c.long) (pos 0) in
+    let b = cond filters (says c.brief) (pos 0) in
+    let with = w64 (without +ℤ (a +ℤ b)) in
+    record { one = one; a = a; b = b; without = without; with = with; says = cond (filters && leb_ℤ c.far_with c.far) with without }
+
+-- What it would be the other way.
+abbrev pub other : Guess → ℤ
+other g = cond (eqb_ℤ g.says g.with) g.without g.with
+
+abbrev pub scale : ℕ → ℕ
+scale avg = min (bits_of (avg / 4)) 63
+
+unfoldable pub expects : Column → ℤ → Bool → Column
+expects c one filters =
+    let g = guessed c one filters in
+    record c { guess = g; rest = begun c.rest (scale c.avg) (w64 (other g -ℤ g.says)) }
+
+-- The number itself.
+abbrev pub came : Column → ℕ → ℤ
+came c m = wrap (w64 (c.guess.says +ℤ c.rest.last)) m
+
+-- Once the filters have learned: the number was x, and the first stage was off by e.
+unfoldable pub tuned : Column → ℤ → ℤ → Column
+tuned c x e =
+    let g = c.guess in
+    let d = w64 (e -ℤ g.a) in
+    record c {
+      long = taught c.long e d; brief = taught c.brief d (w64 (d -ℤ g.b)); far = nearer c.far (w64 (x -ℤ g.without)); far_with = nearer c.far_with (w64 (x -ℤ g.with))
+    }
+
+abbrev pub tuned_if : Bool → Column → ℤ → ℤ → Column
+tuned_if filters c x e = cond filters (tuned c x e) c
+
+unfoldable pub settled : Column → ℕ → Bool → Column
+settled c m filters =
+    let x = came c m in
+    let e = w64 (x -ℤ c.guess.one) in
+    let t = tuned_if filters c x e in
+    record t { x = t.x ++ [ x ]; lw = swayed t.lw t.le (sign c.rest.last) 16; le = e ∷ take 15 t.le; avg = larger c.avg (magnitude c.rest.last) }
+
+-- ---- all of them
+
+abbrev pub before : ℕ → ℕ
+before i = cond (ltb i 15) i 15
+
+abbrev pub column : List Column → ℕ → Column
+column l i = get_or l i empty
+
+unfoldable pub beside : List ℤ → List Column → ℕ → ℕ → ℤ
+beside others l i zero = pos 0
+beside others l i (suc j) = w64 (beside others l i j +ℤ w64 (geti others j *ℤ geti (column l (i - 1 - j)).le 0))
+
+abbrev pub weightless : Weights
+weightless = record { shift = 0; own = []; others = [] }
+
+unfoldable pub first : List Column → ℕ → ℤ
+first l i =
+    let c = column l i in
+    let t = length c.x in
+    let w = get_or c.weights (t / 4096) weightless in
+    let all = w64 (behind w.own c.x (min t (length w.own)) +ℤ beside w.others l i (min i (length w.others))) in
+    cond (leb (length c.weights) (t / 4096)) (pos 0) (floor_div (w64 (all +ℤ pos (2 ^ w.shift / 2))) (2 ^ w.shift))
+
+unfoldable pub looked : Table → Table
+looked it = record it { columns = set it.columns it.col (expects (column it.columns it.col) (first it.columns it.col) it.filters) }
+
+unfoldable pub advanced : Table → Table
+advanced it =
+    looked
+      (record it {
+        columns = set it.columns it.col (settled (column it.columns it.col) it.m it.filters); left = it.left - 1;
+        col = cond (ltb (it.col + 1) (length it.columns)) (it.col + 1) 0;
+      })
+
+-- How many bits a number may still take.
+abbrev pub few : Ask → ℕ
+few Done = 0
+few Same = 132
+few More = 131
+few (Beyond up step) = 66 + (64 - step)
+few (Below k i v) = 2 + (min k 63 - i)
+few (Minus v) = 1
+
+abbrev pub now : Table → Rest
+now it = (column it.columns it.col).rest
+
+unfoldable pub asks : Table → Option ℕ
+asks it = cond (eqb it.left 0) None (chance (now it))
+
+unfoldable pub left : Table → ℕ
+left it = cond (eqb it.left 0) 0 ((it.left - 1) * 133 + few (now it).ask)
+
+-- Once the bit is learned, but before the number is seen to be there.
+abbrev pub heeded : Table → Bool → Table
+heeded it b = record it { columns = set it.columns it.col (record (column it.columns it.col) { rest = learned (now it) b }) }
+
+unfoldable pub after : Table → Bool → Table
+after it b = cond (is_done (learned (now it) b).ask) (advanced (heeded it b)) (heeded it b)
+
+-- ---- it asks for so many bits at most
+
+within-most : (p : ℤ) → within p < 4096
+within-most p = go (ltb_ℤ p (pos 1)) (ltb_ℤ (pos 4095) p) refl
+  where
+    go : (a b : Bool) → ltb_ℤ (pos 4095) p ≡ b → cond a 1 (cond b 4095 (positive_part p)) < 4096
+    go true b e = omega
+    go false true e = omega
+    go false false e = few p e
+      where
+        few : (p : ℤ) → ltb_ℤ (pos 4095) p ≡ false → positive_part p < 4096
+        few (pos n) e = let le = (ltb-eq-false_iff (4095 + 0) (n + 0)).0 e in omega le
+        few (negsuc n) e = omega
+
+mixed-below : (w : List ℤ) (at : ℕ) (s t : ℤ) → mixed w at s t < 4096
+mixed-below w at s t = within-most (geti curves-SQUASH (bound (floor_div (balance w at s t) 65536)))
+
+chance_of-below : (s : ℕ) → chance_of s < 4096
+chance_of-below s = grind
+
+chance-below : (r : Rest) (a : Ask) (p : ℕ) → chance_on r a ≡ Some p → p < 4096
+unfolding chance_on
+chance-below r Done p e = absurd (cc e)
+chance-below r Same p e = subst (λ p. p < 4096) (cc e) (mixed-below r.w 0 (pull r.a (r.at * 64 + 0)) (pull r.b (r.bt * 64 + 0)))
+chance-below r More p e = subst (λ p. p < 4096) (cc e) (mixed-below r.w 3 (pull r.a (r.at * 64 + 1)) (pull r.b (r.bt * 64 + 1)))
+chance-below r (Beyond up step) p e =
+    let n = node up step in subst (λ p. p < 4096) (cc e) (mixed-below r.w (n * 3) (pull r.a (r.at * 64 + n)) (pull r.b (r.bt * 64 + n)))
+chance-below r (Below k i v) p e = subst (λ p. p < 4096) (cc e) (go (ltb i 2))
+  where
+    go : (b : Bool) → cond b (chance_of (get r.top (spot r k i v))) 2048 < 4096
+    go true = chance_of-below (get r.top (spot r k i v))
+    go false = omega
+chance-below r (Minus v) p e = subst (λ p. p < 4096) (cc e) (chance_of-below (get r.sg r.side))
+
+pub asks-below : (it : Table) (p : ℕ) → asks it ≡ Some p → p < 4096
+unfolding asks
+asks-below it p e = go (eqb it.left 0) e
+  where
+    go : (b : Bool) → cond b None (chance (now it)) ≡ Some p → p < 4096
+    go true e = absurd (cc e)
+    go false e = chance-below (now it) (now it).ask p e
+
+few-below : (k i v : ℕ) → ((few (below k i v) ≡ 1) ⊎ ((i < min k 63 - 1) × (few (below k i v) ≡ 2 + (min k 63 - i))))
+few-below k i v = go (ltb i (min k 63 - 1)) refl
+  where
+    go : (b : Bool) → ltb i (min k 63 - 1) ≡ b →
+        ((few (cond b (Below (min k 63) i v) (Minus v)) ≡ 1) ⊎ ((i < min k 63 - 1) × (few (cond b (Below (min k 63) i v) (Minus v)) ≡ 2 + (min k 63 - i))))
+    go true e = let lt = (ltb-eq-true_iff i (min k 63 - 1)).0 e in inr (lt, ap (λ m. 2 + (m - i)) (let same : min (min k 63) 63 ≡ min k 63 = grind in same))
+    go false e = inl refl
+
+few-known : (k : ℕ) → few (known k) ≤ 65
+few-known k = go (eqb k 0)
+  where
+    go : (b : Bool) → few (cond b Done (below k 0 1)) ≤ 65
+    go true = omega
+    go false = elim (few-below k 0 1) [ inl one ↦ omega one | inr h ↦ omega h.1 ]
+
+few-beyond : (k0 : ℕ) (up : Bool) (step : ℕ) → k0 ≤ 61 → (few (beyond k0 up step) ≤ 65) ⊎ ((step < 63) × (few (beyond k0 up step) ≡ 66 + (64 - step)))
+few-beyond k0 up step small = go (ltb step (cond up (63 - k0) k0)) refl
+  where
+    most : (up : Bool) → cond up (63 - k0) k0 ≤ 63
+    most true = omega
+    most false = omega small
+    go : (b : Bool) → ltb step (cond up (63 - k0) k0) ≡ b → (few (cond b (Beyond up step) (known (cond up 63 0))) ≤ 65) ⊎
+        ((step < 63) × (few (cond b (Beyond up step) (known (cond up 63 0))) ≡ 66 + (64 - step)))
+    go true e = inr (omega ((ltb-eq-true_iff step (cond up (63 - k0) k0)).0 e, most up), refl)
+    go false e = inl (few-known (cond up 63 0))
+
+few-learned : (r : Rest) (b : Bool) (a : Ask) (p : ℕ) → chance_on r a ≡ Some p → few (learned_on r b a).ask < few a
+unfolding chance_on learned_on deeper signed
+few-learned r b Done p e = absurd (cc e)
+few-learned r true Same p e = omega (few-known (expected r))
+few-learned r false Same p e = go (eqb (expected r) 0)
+  where
+    go : (z : Bool) → few (cond z (beyond 0 true 1) More) < 132
+    go true = elim (few-beyond 0 true 1 omega) [ inl h ↦ omega h | inr h ↦ omega h.1 ]
+    go false = omega
+few-learned r b More p e = elim (few-beyond (expected r) b 1 omega) [ inl h ↦ omega h | inr h ↦ omega h.1 ]
+few-learned r true (Beyond up step) p e =
+    elim (few-beyond (expected r) up (min step 63 + 1) omega) [ inl h ↦ omega h | inr h ↦ omega (h.0, h.1) ]
+few-learned r false (Beyond up step) p e = omega (few-known (cond up (expected r + min step 63) (expected r - min step 63)))
+few-learned r b (Below k i v) p e =
+    elim (few-below k (min (i + 1) 63) (v % 4611686018427387904 * 2 + num b)) [ inl h ↦ omega h | inr h ↦ omega (h.0, h.1) ]
+few-learned r b (Minus v) p e = omega
+
+few-most : (a : Ask) → few a ≤ 132
+few-most Done = omega
+few-most Same = omega
+few-most More = omega
+few-most (Beyond up step) = omega
+few-most (Below k i v) = omega
+few-most (Minus v) = omega
+
+-- What is asked is asked of a column that is there.
+column-there : (it : Table) (p : ℕ) → chance (now it) ≡ Some p → it.col < length it.columns
+unfolding chance_on empty fresh
+column-there it p e =
+    let sides : (it.col < length it.columns) ⊎ (length it.columns ≤ it.col) = omega in
+    elim sides [
+      | inl lt ↦ lt
+      | inr le ↦ absurd (none (sym (ap (λ (c : Column). chance c.rest) (get_or-eq_default it.columns empty le)) ∙ e))
+      ]
+  where
+    none : None ≡ Some p → ⊥
+    none e = cc e
+
+pub after-less : (it : Table) (p : ℕ) (b : Bool) → asks it ≡ Some p → left (after it b) < left it
+unfolding asks left after advanced looked
+after-less it p b e = go (eqb it.left 0) refl e
+  where
+    goes : (z d : Bool) → chance (now it) ≡ Some p → 0 < it.left → is_done (learned (now it) b).ask ≡ d →
+        left (cond d (advanced (heeded it b)) (heeded it b)) < (it.left - 1) * 133 + few (now it).ask
+    goes z true e some done =
+        omega (few-learned (now it) b (now it).ask p e, some, go2 (eqb (it.left - 1) 0) refl)
+      where
+        it' : Table
+        it' = advanced (heeded it b)
+        go2 : (z : Bool) → eqb (it.left - 1) 0 ≡ z → cond z 0 ((it.left - 1 - 1) * 133 + few (now it').ask) < (it.left - 1) * 133 + 1
+        go2 true z = omega
+        go2 false z = let ne = (eqb-eq-false_iff (it.left - 1) 0).0 z in omega (ne, few-most (now it').ask)
+    goes z false e some done =
+        let same = ap (λ (c : Column). few c.rest.ask) (get_or-set_same it.columns it.col (record (column it.columns it.col) { rest = learned (now it) b }) empty (column-there it p e)) in
+        go2 (eqb it.left 0) refl same
+      where
+        go2 : (z : Bool) → eqb it.left 0 ≡ z → few (now (heeded it b)).ask ≡ few (learned (now it) b).ask →
+            cond z 0 ((it.left - 1) * 133 + few (now (heeded it b)).ask) < (it.left - 1) * 133 + few (now it).ask
+        go2 true z same = absurd (omega ((eqb-eq-true_iff it.left 0).0 z, some))
+        go2 false z same = omega (same, few-learned (now it) b (now it).ask p e)
+    go : (z : Bool) → eqb it.left 0 ≡ z → cond z None (chance (now it)) ≡ Some p →
+        left (after it b) < cond z 0 ((it.left - 1) * 133 + few (now it).ask)
+    go true z e = absurd (cc e)
+    go false z e = goes false (is_done (learned (now it) b).ask) e (let ne = (eqb-eq-false_iff it.left 0).0 z in omega ne) refl
+
+-- ---- the weights in front
+
+unfoldable pub word : List ℕ → ℕ → ℤ
+word d k = wrapped 16 (pos (get d (2 * k) + get d (2 * k + 1) * 256))
+
+unfoldable pub weights : List ℕ → ℕ → List ℤ
+weights d zero = []
+weights d (suc k) = weights d k ++ [ word d k ]
+
+-- The weights of a block for column i, and what is behind them. A byte that is missing counts as 0.
+unfoldable pub headed : ℕ → ℕ → List ℕ → Option (Weights × List ℕ)
+headed order i d =
+    let v = get d 0 in
+    let r = drop 1 d in
+    let more = cond (eqb (v / 64 % 2) 1) (before i) 0 in
+    cond (ltb (length r / 2) (order + more)) None
+      (Some (record { shift = v % 64; own = weights r order; others = weights (drop (2 * order) r) more }, drop (2 * (order + more)) r))
+
+-- The same where the rest starts at a place of d, for so many weights of other columns.
+abbrev pub placed : List ℕ → ℕ → ℕ → ℕ → ℕ → Option (Weights × List ℕ)
+placed d start order more v =
+    cond (ltb ((length d - start) / 2) (order + more)) None
+      (Some
+        (record { shift = v % 64; own = weights (drop start d) order; others = weights (drop (start + 2 * order) d) more }, drop (start + 2 * (order + more)) d))
+
+abbrev pub follow : ℕ → ℕ → ℕ
+follow i n = cond (ltb (i + 1) n) (i + 1) 0
+
+abbrev pub weightier : List Column → ℕ → Weights → List Column
+weightier l i w = set l i (record (column l i) { weights = (column l i).weights ++ [ w ] })
+
+-- After the weights of k more columns, from column i on.
+unfoldable pub lined : ℕ → ℕ → List Column → ℕ → List ℕ → Option (List Column × List ℕ)
+lined order zero l i d = Some (l, d)
+lined order (suc k) l i d =
+    elim (headed order i d) [ None ↦ None | Some got ↦ lined order k (weightier l i got.0) (follow i (length l)) got.1 ]
+
+unfoldable pub blank : ℕ → List Column
+blank zero = []
+blank (suc j) = blank j ++ [ empty ]
+
+unfoldable pub numbers : List Column → List (List ℤ)
+numbers [] = []
+numbers (c ∷ l) = c.x ∷ numbers l
+
+-- What the first number of a segment waits for.
+unfoldable pub ready : ℕ → ℕ → List Column → Table
+ready m n l = looked (record { columns = l; m = m; filters = leb m 65536; col = 0; left = n })
+
+abbrev pub numbers_of : Option Table → Option (List (List ℤ))
+numbers_of None = None
+numbers_of (Some it) = Some (numbers it.columns)
+
+abbrev pub coded_by : ℕ → ℕ → Option (List Column × List ℕ) → Option (List (List ℤ))
+coded_by m n None = None
+coded_by m n (Some got) = numbers_of (made asks after (left (ready m n got.0)) (ready m n got.0) got.1)
+
+unfoldable pub segment : ℕ → ℕ → ℕ → ℕ → List ℕ → Option (List (List ℤ))
+segment count order m rows d = coded_by m (rows * count) (lined order ((rows + 4095) / 4096 * count) (blank count) 0 d)

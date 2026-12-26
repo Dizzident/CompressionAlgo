@@ -1,0 +1,433 @@
+-- Numbers in increasing order, by the gaps between them: `res_code` of prototype/fast/coder.h, and the lists of values that are sent with it.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.coder64.specs use FULL, full-range, num
+from Rattle.gaps.types use Gaps, MIDDLES, Res
+from Rattle.steps.specs use Asked, Takes, asked-append, asked-length, digit-num, digits, digits-grow, final, final-append, made, made-holds, size, size-most, size-top, there_and_back, write-short, written
+from RattleGenerated.Prelude use None, Option, Some, ⊤, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length, length-append, length-set, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from native.Nat use div-div-eq-div-mul, div-le_self, mod-eq_of_lt, pow-suc, pow-succ'
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub guess : ℕ → ℕ
+guess j = cond (leb (get_or MIDDLES (j % 64) 0) (j / 64)) 40000 (cond (leb (get_or MIDDLES (j % 64) 0) (j / 64 + 1)) 20000 6000)
+
+unfoldable pub guesses : ℕ → List ℕ
+guesses zero = []
+guesses (suc j) = guesses j ++ [ guess j ]
+
+abbrev pub chance_of : ℕ → ℕ
+chance_of s = cond (ltb (s / 16) 1) 1 (min (s / 16) 4095)
+
+abbrev pub eased : ℕ → Bool → ℕ → ℕ
+eased s bit rate = cond bit (s + (65535 - s) / 2 ^ rate) (s - s / 2 ^ rate)
+
+abbrev pub get : List ℕ → ℕ → ℕ
+get t at = get_or t at 0
+
+abbrev pub taught : List ℕ → ℕ → Bool → ℕ → List ℕ
+taught t at b rate = set t at (eased (get t at) b rate)
+
+unfoldable pub fresh : Res
+fresh = record { len = guesses 4096; top = replicate 16384 30000; ctx = 0; at = 0; i = 0; v = 0 }
+
+-- ---- one number
+
+abbrev pub len_at : Res → ℕ
+len_at r = r.ctx * 64 + r.at + 1
+
+abbrev pub top_at : Res → ℕ
+top_at r = r.ctx * 256 + (r.at - 63) * 4 + r.i * 2 + r.v % 2
+
+abbrev pub chance : Res → ℕ
+chance r = cond (ltb r.at 63) (chance_of (get r.len (len_at r))) (cond (ltb r.i 2) (chance_of (get r.top (top_at r))) 2048)
+
+-- After a bit of its length.
+abbrev pub longer : Res → Bool → Res
+longer r b =
+    record r {
+      len = taught r.len (len_at r) b 4; at = r.at * 2 + 1 + num b;
+      v = cond (ltb 63 (r.at * 2 + 1 + num b)) 1 0; i = 0;
+    }
+
+-- After one of its own bits.
+abbrev pub nearer : Res → Bool → Res
+nearer r b =
+    record r {
+      top = cond (ltb r.i 2) (taught r.top (top_at r) b 5) r.top; v = r.v % 9223372036854775808 * 2 + num b;
+      i = cond (ltb r.i 62) (r.i + 1) 62;
+    }
+
+unfoldable pub learned : Res → Bool → Res
+learned r b = cond (ltb r.at 63) (longer r b) (nearer r b)
+
+abbrev pub whole : Res → Bool
+whole r = leb 63 r.at && (leb r.at (r.i + 64) || leb 62 r.i)
+
+abbrev pub again : Res → ℕ → Res
+again r ctx = record r { ctx = ctx; at = 0; i = 0; v = 0 }
+
+-- ---- all of them
+
+unfoldable pub start : ℕ → ℕ → Gaps
+start first more = record { r = fresh; left = more; last = first; a = 0; out = [ first ] }
+
+abbrev pub asks : Gaps → Option ℕ
+asks it = cond (eqb it.left 0) None (Some (chance it.r))
+
+abbrev pub used : Res → ℕ
+used r = cond (ltb r.at 63) r.at (63 + min r.i 62)
+
+abbrev pub left : Gaps → ℕ
+left it = it.left * 128 - used it.r
+
+abbrev pub ended : Gaps → Gaps
+ended it =
+    let last = ((it.last + 1) % 18446744073709551616 + it.r.v) % 18446744073709551616 in
+    let now = min (it.r.at - 63) 7 in
+    record { r = again it.r (now * 8 + it.a); left = it.left - 1; last = last; a = now; out = it.out ++ [ last ] }
+
+unfoldable pub after : Gaps → Bool → Gaps
+after it b =
+    let now = record it { r = learned it.r b } in
+    cond (whole now.r) (ended now) now
+
+chance-below : (r : Res) → chance r < 4096
+chance-below r = grind
+
+pub asks-below : (it : Gaps) (p : ℕ) → asks it ≡ Some p → p < 4096
+asks-below it p e = go (eqb it.left 0) e
+  where
+    go : (b : Bool) → cond b None (Some (chance it.r)) ≡ Some p → p < 4096
+    go true e = absurd (cc e)
+    go false e = let is : chance it.r ≡ p = cc e in omega (is, chance-below it.r)
+
+some-left : (it : Gaps) (p : ℕ) → asks it ≡ Some p → 0 < it.left
+some-left it p e = go (eqb it.left 0) refl e
+  where
+    go : (b : Bool) → eqb it.left 0 ≡ b → cond b None (Some (chance it.r)) ≡ Some p → 0 < it.left
+    go true is e = absurd (cc e)
+    go false is e = let ne = (eqb-eq-false_iff it.left 0).0 is in omega ne
+
+used-few : (r : Res) → used r ≤ 125
+used-few r = grind
+
+pub as-longer : (r : Res) (b : Bool) → r.at < 63 → learned r b ≡ longer r b
+unfolding learned
+as-longer r b lt = ap (λ c. cond c (longer r b) (nearer r b)) ((ltb-eq-true_iff r.at 63).1 lt)
+
+pub as-nearer : (r : Res) (b : Bool) → 63 ≤ r.at → learned r b ≡ nearer r b
+unfolding learned
+as-nearer r b le = ap (λ c. cond c (longer r b) (nearer r b)) ((ltb-eq-false_iff r.at 63).1 le)
+
+-- `used` and `whole` by just the two numbers that they look at.
+used_by : ℕ → ℕ → ℕ
+used_by at i = cond (ltb at 63) at (63 + min i 62)
+
+more-long : (at i b : ℕ) → at < 63 → used_by at i < used_by (at * 2 + 1 + b) 0
+unfolding used_by
+more-long at i b lt = grind
+
+more-near : (at i : ℕ) → 63 ≤ at → (leb 63 at && (leb at (cond (ltb i 62) (i + 1) 62 + 64) || leb 62 (cond (ltb i 62) (i + 1) 62))) ≡ false →
+    used_by at i < used_by at (cond (ltb i 62) (i + 1) 62)
+unfolding used_by
+more-near at i le e = grind
+
+used-more : (r : Res) (b : Bool) → whole (learned r b) ≡ false → used r < used (learned r b)
+unfolding used_by
+used-more r b e =
+    let sides : (63 ≤ r.at) ⊎ (r.at < 63) = omega in
+    elim sides [
+      | inl le ↦
+          let is = as-nearer r b le in
+          subst (λ s. used r < used s) (sym is) (more-near r.at r.i le (sym (ap whole is) ∙ e))
+      | inr lt ↦
+          subst (λ s. used r < used s) (sym (as-longer r b lt)) (more-long r.at r.i (num b) lt)
+      ]
+
+pub after-less : (it : Gaps) (p : ℕ) (b : Bool) → asks it ≡ Some p → left (after it b) < left it
+unfolding after
+after-less it p b e = go (whole (learned it.r b)) refl
+  where
+    some : 0 < it.left
+    some = some-left it p e
+    now : Gaps
+    now = record it { r = learned it.r b }
+    go : (w : Bool) → whole (learned it.r b) ≡ w → left (cond w (ended now) now) < left it
+    go true is = omega (some, used-few it.r)
+    go false is = omega (some, used-few it.r, used-few (learned it.r b), used-more it.r b is)
+
+abbrev pub out_of : Option Gaps → Option (List ℕ)
+out_of (Some it) = Some it.out
+out_of None = None
+
+unfoldable pub decoded : ℕ → ℕ → List ℕ → Option (List ℕ)
+decoded first more input = out_of (made asks after (left (start first more)) (start first more) input)
+
+-- ---- however damaged the stream is, so many numbers come out
+
+Enough : ℕ → Gaps → Type 0
+Enough n it = it.left + length it.out ≡ n
+
+enough-keeps : (n : ℕ) (it : Gaps) (p : ℕ) (b : Bool) → asks it ≡ Some p → Enough n it → Enough n (after it b)
+unfolding after Enough
+enough-keeps n it p b e h = go (whole (learned it.r b))
+  where
+    now : Gaps
+    now = record it { r = learned it.r b }
+    go : (w : Bool) → (cond w (ended now) now).left + length (cond w (ended now) now).out ≡ n
+    go true = omega (some-left it p e, h, length-append it.out [ (ended now).last ])
+    go false = h
+
+pub decoded-exact : (first more : ℕ) (input d : List ℕ) → decoded first more input ≡ Some d → length d ≡ more + 1
+unfolding decoded Enough start
+decoded-exact first more input d e = go (made asks after (left s) s input) refl e
+  where
+    s : Gaps
+    s = start first more
+    go : (o : Option Gaps) → made asks after (left s) s input ≡ o → out_of o ≡ Some d → length d ≡ more + 1
+    go None is e = absurd (cc e)
+    go (Some it) is e =
+        let h = made-holds asks after left (Enough (more + 1)) after-less (enough-keeps (more + 1)) s input it refl is in
+        none (eqb it.left 0) refl h.0 h.1 (cc e)
+      where
+        none : (b : Bool) → eqb it.left 0 ≡ b → cond b None (Some (chance it.r)) ≡ None → it.left + length it.out ≡ more + 1 → it.out ≡ d → length d ≡ more + 1
+        none true z ask all same = let zero_left = (eqb-eq-true_iff it.left 0).0 z in omega (zero_left, all, ap length same)
+        none false z ask all same = absurd (cc ask)
+
+-- ---- what is written comes back
+
+-- The number is there only after the last of these bits, or not even then.
+abbrev pub Near : Res → List Bool → Type 0
+Near r [] = ⊤
+Near r (b ∷ []) = ⊤
+Near r (b ∷ c ∷ bs) = (whole (learned r b) ≡ false) × Near (learned r b) (c ∷ bs)
+
+near-append : (cs ds : List Bool) (b : Bool) (r : Res) → Near r (b ∷ cs) → whole (final learned r (b ∷ cs)) ≡ false → Near (final learned r (b ∷ cs)) ds →
+    Near r ((b ∷ cs) ++ ds)
+near-append [] [] b r n w d = tt
+near-append [] (x ∷ ds) b r n w d = (w, d)
+near-append (c ∷ cs) ds b r n w d = (n.0, near-append cs ds c (learned r b) n.1 w d)
+
+wants : (it : Gaps) → 0 < it.left → (p : ℕ) × (asks it ≡ Some p) × (p < 4096)
+wants it lt = (chance it.r, ap (λ b. cond b None (Some (chance it.r))) ((eqb-eq-false_iff it.left 0).1 (λ e. omega (e, lt))), chance-below it.r)
+
+-- So the maker of all takes them, and is at the next number after the last.
+lifted : (bs : List Bool) (b : Bool) (it : Gaps) → 0 < it.left → Near it.r (b ∷ bs) → whole (final learned it.r (b ∷ bs)) ≡ true →
+    Takes asks after it (b ∷ bs) × (final after it (b ∷ bs) ≡ ended (record it { r = final learned it.r (b ∷ bs) }))
+unfolding after
+lifted [] b it some n w = ((wants it some, tt), (let now = record it { r = learned it.r b } in ap (λ c. cond c (ended now) now) w))
+lifted (c ∷ bs) b it some n w =
+    let now = record it { r = learned it.r b } in
+    let e : after it b ≡ now = ap (λ c. cond c (ended now) now) n.0 in
+    let i = lifted bs c now some n.1 w in
+    ((wants it some, subst (λ s. Takes asks after s (c ∷ bs)) (sym e) i.0), ap (λ s. final after s (c ∷ bs)) e ∙ i.1)
+
+-- After the bits that say how many it has.
+Sized : ℕ → Res → Type 0
+Sized k s = (s.at ≡ 63 + k) × (s.i ≡ 0) × (s.v ≡ cond (ltb 0 k) 1 0)
+
+whole-yes : (r : Res) → 63 ≤ r.at → r.at ≤ r.i + 64 → whole r ≡ true
+whole-yes r a b = grind
+
+whole-no : (r : Res) → r.i + 64 < r.at → r.i < 62 → whole r ≡ false
+whole-no r a b = grind
+
+not-yet : (r : Res) → r.at < 63 → whole r ≡ false
+not-yet r lt = grind
+
+tree-grow : (m at k : ℕ) → m ≤ 5 → k < 64 → (at + 1) * 2 ^ suc m + k % 2 ^ suc m ≡ 64 + k → (at * 2 + 1 + k / 2 ^ m % 2 + 1) * 2 ^ m + k % 2 ^ m ≡ 64 + k
+tree-grow zero at k few lt h = omega (lt, h)
+tree-grow (suc zero) at k few lt h = omega (lt, h)
+tree-grow (suc (suc zero)) at k few lt h = omega (lt, h)
+tree-grow (suc (suc (suc zero))) at k few lt h = omega (lt, h)
+tree-grow (suc (suc (suc (suc zero)))) at k few lt h = omega (lt, h)
+tree-grow (suc (suc (suc (suc (suc zero))))) at k few lt h = omega (lt, h)
+tree-grow (suc (suc (suc (suc (suc (suc m)))))) at k few lt h = absurd (omega few)
+
+tree-low : (m at k : ℕ) → m ≤ 5 → k < 64 → (at + 1) * 2 ^ suc m + k % 2 ^ suc m ≡ 64 + k → at < 63
+tree-low zero at k few lt h = omega (lt, h)
+tree-low (suc zero) at k few lt h = omega (lt, h)
+tree-low (suc (suc zero)) at k few lt h = omega (lt, h)
+tree-low (suc (suc (suc zero))) at k few lt h = omega (lt, h)
+tree-low (suc (suc (suc (suc zero)))) at k few lt h = omega (lt, h)
+tree-low (suc (suc (suc (suc (suc zero))))) at k few lt h = omega (lt, h)
+tree-low (suc (suc (suc (suc (suc (suc m)))))) at k few lt h = absurd (omega few)
+
+tree-step : (m : ℕ) (r : Res) (k : ℕ) → m ≤ 5 → k < 64 → (r.at + 1) * 2 ^ suc m + k % 2 ^ suc m ≡ 64 + k →
+    let s = learned r (eqb (k / 2 ^ m % 2) 1) in ((s.at + 1) * 2 ^ m + k % 2 ^ m ≡ 64 + k) × (s.i ≡ 0) × (s.v ≡ cond (ltb 63 s.at) 1 0)
+tree-step m r k few lt h =
+    let b = eqb (k / 2 ^ m % 2) 1 in
+    let e = as-longer r b (tree-low m r.at k few lt h) in
+    let at : (learned r b).at ≡ r.at * 2 + 1 + k / 2 ^ m % 2 = ap (λ (r : Res). r.at) e ∙ ap (λ x. r.at * 2 + 1 + x) (digit-num (k / 2 ^ m)) in
+    (ap (λ a. (a + 1) * 2 ^ m + k % 2 ^ m) at ∙ tree-grow m r.at k few lt h, ap (λ (r : Res). r.i) e,
+     ap (λ (r : Res). r.v) e ∙ ap (λ a. cond (ltb 63 a) 1 0) (sym (ap (λ (r : Res). r.at) e)))
+
+tree-back : (m : ℕ) (r : Res) (k : ℕ) → m ≤ 5 → k < 64 → (r.at + 1) * 2 ^ suc m + k % 2 ^ suc m ≡ 64 + k →
+    Near r (digits k (suc m)) × Sized k (final learned r (digits k (suc m)))
+unfolding Sized
+tree-back zero r k few lt h =
+    let s = tree-step 0 r k few lt h in
+    let now = learned r (eqb (k / 2 ^ 0 % 2) 1) in
+    let at : now.at ≡ 63 + k = omega s.0 in
+    (tt, (at, s.1, s.2 ∙ ap (λ a. cond (ltb 63 a) 1 0) at ∙ grind))
+tree-back (suc m) r k few lt h =
+    let s = tree-step (suc m) r k few lt h in
+    let now = learned r (eqb (k / 2 ^ suc m % 2) 1) in
+    let i = tree-back m now k (omega few) lt s.0 in
+    ((not-yet now (tree-low m now.at k (omega few) lt s.0), i.0), i.1)
+
+value-step : (m : ℕ) (r : Res) (u k : ℕ) → u < 9223372036854775808 → k ≤ 63 → r.at ≡ 63 + k → r.i + suc m + 1 ≡ k → r.v ≡ u / 2 ^ suc m →
+    let s = learned r (eqb (u / 2 ^ m % 2) 1) in (s.at ≡ 63 + k) × (s.i ≡ r.i + 1) × (s.v ≡ u / 2 ^ m)
+value-step m r u k small few at i v =
+    let b = eqb (u / 2 ^ m % 2) 1 in
+    let e = as-nearer r b (omega at) in
+    let less : r.v < 9223372036854775808 = omega (v, div-le_self u (2 ^ suc m), small) in
+    let same : r.v % 9223372036854775808 ≡ u / 2 ^ suc m = mod-eq_of_lt less ∙ v in
+    (ap (λ (r : Res). r.at) e ∙ at,
+     ap (λ (r : Res). r.i) e ∙ ap (λ c. cond c (r.i + 1) 62) ((ltb-eq-true_iff r.i 62).1 (omega (i, few))),
+     ap (λ (r : Res). r.v) e ∙ ap (λ x. x * 2 + num b) same ∙ ap (λ x. u / 2 ^ suc m * 2 + x) (digit-num (u / 2 ^ m)) ∙ digits-grow u m)
+
+value-back : (m : ℕ) (r : Res) (u k : ℕ) → u < 9223372036854775808 → k ≤ 63 → r.at ≡ 63 + k → r.i + suc m + 1 ≡ k → r.v ≡ u / 2 ^ suc m →
+    let s = final learned r (digits u (suc m)) in Near r (digits u (suc m)) × (63 ≤ s.at) × (whole s ≡ true) × (s.v ≡ u)
+value-back zero r u k small few at i v =
+    let s = value-step 0 r u k small few at i v in
+    let now = learned r (eqb (u / 2 ^ 0 % 2) 1) in
+    (tt, omega s.0, whole-yes now (omega s.0) (omega (s.0, s.1, i)), s.2 ∙ omega)
+value-back (suc m) r u k small few at i v =
+    let s = value-step (suc m) r u k small few at i v in
+    let now = learned r (eqb (u / 2 ^ suc m % 2) 1) in
+    let next = value-back m now u k small few s.0 (omega (s.1, i)) s.2 in
+    ((whole-no now (omega (s.0, s.1, i)) (omega (s.1, i, few)), next.0), next.1, next.2, next.3)
+
+-- The bits of a number: how many it has, in 6 bits, and then those below its highest one.
+abbrev pub bits_by : ℕ → ℕ → List Bool
+bits_by k u = digits k 6 ++ digits u (k - 1)
+
+abbrev pub number_bits : ℕ → List Bool
+number_bits u = bits_by (size 63 u) u
+
+number-by : (r : Res) (u k : ℕ) → u < 9223372036854775808 → k ≤ 63 → r.at ≡ 0 → ((u ≡ 0) × (k ≡ 0)) ⊎ ((m : ℕ) × (k ≡ suc m) × (u / 2 ^ m ≡ 1)) →
+    let s = final learned r (bits_by k u) in Near r (bits_by k u) × (whole s ≡ true) × (s.v ≡ u)
+unfolding Sized
+number-by r u k small few first why = go why
+  where
+    tree : Near r (digits k 6) × Sized k (final learned r (digits k 6))
+    tree = tree-back 5 r k omega (omega few) (ap (λ a. (a + 1) * 64 + k % 64) first ∙ omega few)
+    s : Res
+    s = final learned r (digits k 6)
+    short : k ≤ 1 → u ≡ cond (ltb 0 k) 1 0 → Near r (bits_by k u) × (whole (final learned r (bits_by k u)) ≡ true) × ((final learned r (bits_by k u)).v ≡ u)
+    short one is =
+        let e : bits_by k u ≡ digits k 6 = ap (λ n. digits k 6 ++ digits u n) (let z : k - 1 ≡ 0 = omega one in z) in
+        subst (λ bs. Near r bs × (whole (final learned r bs) ≡ true) × ((final learned r bs).v ≡ u)) (sym e)
+          (tree.0, whole-yes s (omega tree.1.0) (omega (tree.1.0, tree.1.1, one)), tree.1.2 ∙ sym is)
+    go : ((u ≡ 0) × (k ≡ 0)) ⊎ ((m : ℕ) × (k ≡ suc m) × (u / 2 ^ m ≡ 1)) →
+        Near r (bits_by k u) × (whole (final learned r (bits_by k u)) ≡ true) × ((final learned r (bits_by k u)).v ≡ u)
+    go (inl h) = short (omega h.1) (h.0 ∙ ap (λ k. cond (ltb 0 k) 1 0) (sym h.1))
+    go (inr (zero, ek, one)) = short (omega ek) ((let e : u ≡ 1 = omega one in e) ∙ ap (λ k. cond (ltb 0 k) 1 0) (sym ek))
+    go (inr (suc m, ek, one)) =
+        let v = value-back m s u k small few tree.1.0 (omega (tree.1.1, ek)) (tree.1.2 ∙ ap (λ c. cond c 1 0) ((ltb-eq-true_iff 0 k).1 (omega ek)) ∙ sym one) in
+        let e : bits_by k u ≡ digits k 6 ++ digits u (suc m) = ap (λ n. digits k 6 ++ digits u n) (let z : k - 1 ≡ suc m = omega ek in z) in
+        let f = final-append learned (digits k 6) (digits u (suc m)) r in
+        subst (λ bs. Near r bs × (whole (final learned r bs) ≡ true) × ((final learned r bs).v ≡ u)) (sym e)
+          (near-append (digits k 5) (digits u (suc m)) (eqb (k / 2 ^ 5 % 2) 1) r tree.0 (whole-no s (omega (tree.1.0, tree.1.1, ek)) (omega tree.1.1)) v.0,
+           ap whole f ∙ v.2, ap (λ (s : Res). s.v) f ∙ v.3)
+
+-- The next number, u more than it could be at least.
+abbrev pub next : ℕ → ℕ → ℕ
+next last u = ((last + 1) % 18446744073709551616 + u) % 18446744073709551616
+
+Moved : Gaps → ℕ → Gaps → Type 0
+Moved it u s = (s.left ≡ it.left - 1) × (s.out ≡ it.out ++ [ next it.last u ]) × (s.last ≡ next it.last u) × (s.r.at ≡ 0)
+
+number-back : (it : Gaps) (u : ℕ) → u < 9223372036854775808 → it.r.at ≡ 0 → 0 < it.left →
+    Takes asks after it (number_bits u) × Moved it u (final after it (number_bits u))
+unfolding Moved
+number-back it u small first some =
+    let k = size 63 u in
+    let n = number-by it.r u k small (size-most 63 u) first (size-top 63 u small) in
+    let i = lifted (digits k 5 ++ digits u (k - 1)) (eqb (k / 2 ^ 5 % 2) 1) it some n.0 n.1 in
+    (i.0,
+     (ap (λ (s : Gaps). s.left) i.1, ap (λ (s : Gaps). s.out) i.1 ∙ ap (λ v. it.out ++ [ next it.last v ]) n.2,
+      ap (λ (s : Gaps). s.last) i.1 ∙ ap (next it.last) n.2, ap (λ (s : Gaps). s.r.at) i.1))
+
+pub bits_of : List ℕ → List Bool
+bits_of [] = []
+bits_of (u ∷ us) = number_bits u ++ bits_of us
+
+abbrev pub Small : List ℕ → Type 0
+Small [] = ⊤
+Small (u ∷ us) = (u < 9223372036854775808) × Small us
+
+abbrev pub sums : ℕ → List ℕ → List ℕ
+sums last [] = []
+sums last (u ∷ us) = next last u ∷ sums (next last u) us
+
+all-back : (us : List ℕ) (it : Gaps) → Small us → it.r.at ≡ 0 → it.left ≡ length us →
+    Asked asks after it (bits_of us) × ((final after it (bits_of us)).out ≡ it.out ++ sums it.last us)
+unfolding bits_of Moved
+all-back [] it small first el = (ap (λ b. cond b None (Some (chance it.r))) ((eqb-eq-true_iff it.left 0).1 el), sym (append-nil it.out))
+all-back (u ∷ us) it small first el =
+    let bs = number_bits u in
+    let h = number-back it u small.0 first (omega el) in
+    let s = final after it bs in
+    let x = next it.last u in
+    let i = all-back us s small.1 h.1.3 (omega (h.1.0, el)) in
+    (asked-append asks after bs (bits_of us) it h.0 i.0,
+     ap (λ (s : Gaps). s.out) (final-append after bs (bits_of us) it) ∙ i.1 ∙ ap (λ o. o ++ sums s.last us) h.1.1
+       ∙ ap (λ l. (it.out ++ [ x ]) ++ sums l us) h.1.2 ∙ append_assoc it.out [ x ] (sums x us))
+
+-- How far it is from x up to v, less 1. Below 0 are the numbers from 2^63 on, so from there it may go on to 0 and above.
+abbrev pub gap : ℕ → ℕ → ℕ
+gap x v = (v + (18446744073709551616 - x) - 1) % 18446744073709551616
+
+abbrev pub gaps_of : ℕ → List ℕ → List ℕ
+gaps_of x [] = []
+gaps_of x (v ∷ vs) = gap x v ∷ gaps_of v vs
+
+-- Each is above the one before, but not by more than 2^63.
+abbrev pub Rising : ℕ → List ℕ → Type 0
+Rising x [] = x < 18446744073709551616
+Rising x (v ∷ vs) = (x < 18446744073709551616) × (gap x v < 9223372036854775808) × Rising v vs
+
+pub rising-first : (x : ℕ) (vs : List ℕ) → Rising x vs → x < 18446744073709551616
+rising-first x [] h = h
+rising-first x (v ∷ vs) h = h.0
+
+-- So numbers without a sign that become larger.
+pub rises-plain : (x v : ℕ) → x < v → v ≤ x + 9223372036854775808 → v < 18446744073709551616 → gap x v < 9223372036854775808
+rises-plain x v a b c = omega (a, b, c)
+
+rises : (x : ℕ) (vs : List ℕ) → Rising x vs → Small (gaps_of x vs) × (sums x (gaps_of x vs) ≡ vs) × (length (gaps_of x vs) ≡ length vs)
+rises x [] h = (tt, refl, refl)
+rises x (v ∷ vs) h =
+    let i = rises v vs h.2 in
+    let e : next x (gap x v) ≡ v = omega (h.0, rising-first v vs h.2) in
+    ((h.1, i.0), ap (λ n. n ∷ sums n (gaps_of v vs)) e ∙ ap (λ l. v ∷ l) i.1, ap suc i.2)
+
+-- What fast.c writes for the numbers after x.
+unfoldable pub coded : ℕ → List ℕ → List ℕ
+coded x vs = written asks after (start x (length vs)) (bits_of (gaps_of x vs))
+
+-- Rising numbers come back.
+pub gaps-back : (x : ℕ) (vs : List ℕ) → Rising x vs → decoded x (length vs) (coded x vs) ≡ Some (x ∷ vs)
+unfolding decoded coded start fresh
+gaps-back x vs up =
+    let s = start x (length vs) in
+    let g = rises x vs up in
+    let us = gaps_of x vs in
+    let h = all-back us s g.0 refl (sym g.2) in
+    ap out_of (there_and_back asks after (bits_of us) s (left s) h.0 (asked-length asks after left after-less (bits_of us) s h.0))
+      ∙ ap Some (h.1 ∙ ap (λ l. x ∷ l) g.1)
+
+pub coded-short : (x : ℕ) (vs : List ℕ) → Rising x vs → length (coded x vs) ≤ 1024 * length vs + 8
+unfolding coded start fresh
+coded-short x vs up =
+    let s = start x (length vs) in
+    let g = rises x vs up in
+    let us = gaps_of x vs in
+    let h = all-back us s g.0 refl (sym g.2) in
+    omega (write-short asks after (bits_of us) s 0 FULL full-range h.0, asked-length asks after left after-less (bits_of us) s h.0)

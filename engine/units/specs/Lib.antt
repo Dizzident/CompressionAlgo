@@ -1,0 +1,283 @@
+-- Floats that are whole numbers of a hidden unit: `un_give` of prototype/fast/unit.h.
+
+pub mod Theorems
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Format use after, follow, value, when
+from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+pub from Rattle.ranks.specs use little, whole
+from Rattle.units.types use Col, State
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary32, binary64, canonicalize, with_sign
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, length-append, length-drop, length-reverse, length-take, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bits of a finite float above 0.
+abbrev pub IsUnit : ℕ → Type 0
+IsUnit u = (0 < u) × (u < 9218868437227405312)
+
+abbrev pub IsWide : ℕ → Type 0
+IsWide w = (w ≡ 4) ⊎ (w ≡ 8)
+
+abbrev pub Good : Col → Type 0
+Good c = IsUnit c.u × IsWide c.w × (1 ≤ c.nb) × (c.nb ≤ 8)
+
+abbrev pub float : ℕ → Float
+float = of_bits binary64
+
+-- The bits of the float that is nearest to k units. It is rounded once, then once more for a float of 4 bytes.
+abbrev pub times : Bool → Float → Float → Float
+times div' x u = cond div' (div binary64 x u) (mul binary64 x u)
+
+abbrev pub narrow : ℕ → Float → ℕ
+narrow w y = cond (eqb w 8) (to_bits binary64 y) (of_f32 (rounded binary32 y))
+
+unfoldable pub near : Col → ℕ → ℕ
+near c k = narrow c.w (times c.div (of_int binary64 (signed 64 k)) (float c.u))
+
+-- What the next one may be sent less, after a float of these bits that was sent as it is.
+abbrev pub loaded : ℕ → ℕ → Float
+loaded w bits = cond (eqb w 8) (canonicalize (float bits)) (rounded binary64 (canonicalize (to_f32 (bits % 4294967296))))
+
+abbrev pub ONE : Float
+ONE = canonicalize (of_int binary64 (pos 1))
+
+abbrev pub ratio : Col → ℕ → Float
+ratio c bits =
+    let u = canonicalize (float c.u) in
+    mul binary64 (loaded c.w bits) (cond c.div u (div binary64 ONE u))
+
+-- Adding 2 ^ 52 * 1.5 and taking it away again leaves the nearest whole number of anything below 2 ^ 51.
+abbrev pub HALF : Float
+HALF = canonicalize (of_int binary64 (pos 6755399441055744))
+
+abbrev pub LIMIT : Float
+LIMIT = canonicalize (of_int binary64 (pos 1000000000000000))
+
+unfoldable pub past : Col → ℕ → ℕ → ℕ
+past c bits before =
+    let r = ratio c bits in
+    cond (lt (with_sign false r) LIMIT) (unsigned 64 (float_as_signed 64 (sub binary64 (add binary64 r HALF) HALF))) before
+
+-- The number that l is, the highest byte first, after v.
+abbrev pub big : ℕ → List ℕ → ℕ
+big v [] = v
+big v (x ∷ l) = big (v * 256 + x) l
+
+-- What is left to read, the last whole number of each column, and what came out.
+pub record Seen : Type 0 where
+  pub main : List ℕ
+  pub raws : List ℕ
+  pub prev : List ℕ
+  pub out : List ℕ
+
+abbrev pub seen : List ℕ → State → Seen
+seen d s = record { main = drop s.main d; raws = drop s.raw d; prev = s.prev; out = s.out }
+
+-- How many bytes stand for the float in a record.
+abbrev pub size : Col → ℕ
+size c = c.nb + cond c.off 1 0
+
+-- A byte with a sign, as 64 bits.
+abbrev pub stretched : ℕ → ℕ
+stretched e = cond (leb 128 e) (e + 18446744073709551360) e
+
+abbrev pub minus : ℕ → ℕ
+minus w = cond (eqb w 8) 9223372036854775808 2147483648
+
+-- The whole number of v, and the float of k with e steps of its last place added.
+abbrev pub number_of : Col → ℕ → ℕ → ℕ
+number_of c p v = ((v + c.low) % 18446744073709551616 + cond c.step p 0) % 18446744073709551616
+
+abbrev pub float_of : Col → ℕ → ℕ → ℕ
+float_of c k e = (near c k + e) % 18446744073709551616
+
+-- What v stands for. `p` is the last whole number of the column.
+abbrev pub meant : Col → ℕ → ℕ → ℕ → ℕ → Seen → Option Seen
+meant c i v e p s =
+    cond (eqb v ((c.top + 2) % 18446744073709551616))
+      (when (leb c.w (length s.raws))
+        (Some
+          (record {
+            main = s.main;
+            raws = drop c.w s.raws;
+            prev = set s.prev i (past c (whole (take c.w s.raws)) p);
+            out = s.out ++ take c.w s.raws;
+          })))
+      (cond (eqb v ((c.top + 1) % 18446744073709551616))
+        (Some (record { main = s.main; raws = s.raws; prev = set s.prev i 0; out = s.out ++ little c.w (minus c.w) }))
+        (Some
+          (record {
+            main = s.main;
+            raws = s.raws;
+            prev = set s.prev i (number_of c p v);
+            out = s.out ++ little c.w (float_of c (number_of c p v) e);
+          })))
+
+-- What stands for the float at the beginning of the list: a whole number, and how many steps it is off.
+abbrev pub sent : Col → List ℕ → ℕ
+sent c l = big 0 (take c.nb l)
+
+abbrev pub steps : Col → List ℕ → ℕ
+steps c l = cond c.off (stretched (get_or (drop c.nb l) 0 0)) 0
+
+abbrev pub field : Col → ℕ → Seen → Option Seen
+field c i s =
+    meant c i (sent c s.main) (steps c s.main) (get_or s.prev i 0) (record { main = drop (size c) s.main; raws = s.raws; prev = s.prev; out = s.out })
+
+-- n bytes that stand among the records as they are.
+abbrev pub passed : ℕ → Seen → Seen
+passed n s = record { main = drop n s.main; raws = s.raws; prev = s.prev; out = s.out ++ take n s.main }
+
+-- What is left of a record of `len` bytes, from the place `from` on: columns, of which the first is column i of all.
+abbrev pub fields : ℕ → List Col → ℕ → ℕ → Seen → Option Seen
+fields len [] i from s = Some (passed (len - from) s)
+fields len (c ∷ cs) i from s = follow (field c i (passed (c.at - from) s)) (fields len cs (i + 1) (c.at + c.w))
+
+abbrev pub rows : ℕ → List Col → ℕ → Seen → Option Seen
+rows len cols zero s = Some s
+rows len cols (suc count) s = follow (fields len cols 0 0 s) (rows len cols count)
+
+-- The columns are in order, and end where the record does or before.
+abbrev pub Fits : ℕ → ℕ → List Col → Type 0
+Fits len from [] = from ≤ len
+Fits len from (c ∷ cs) = Good c × (from ≤ c.at) × Fits len (c.at + c.w) cs
+
+-- How many bytes stand for a record, from the place `from` of it on.
+abbrev pub per : ℕ → ℕ → List Col → ℕ
+per len from [] = len - from
+per len from (c ∷ cs) = c.at - from + size c + per len (c.at + c.w) cs
+
+-- The numbers of a column that is all of the data, with the low byte first, and how many steps they are off, become as others are.
+abbrev pub weave : Col → ℕ → List ℕ → List ℕ → List ℕ
+weave c zero numbers sides = sides
+weave c (suc left) numbers sides =
+    reverse (take c.nb numbers) ++ (cond c.off (take 1 sides) [] ++ weave c left (drop c.nb numbers) (cond c.off (drop 1 sides) sides))
+
+abbrev pub woven : Col → ℕ → List ℕ → List ℕ
+woven c count d = weave c count d (drop (count * c.nb) d)
+
+-- What the records, the floats that are sent as they are, and the bytes around the records give together.
+abbrev pub ended : ℕ → ℕ → Seen → Option (List ℕ)
+ended head rest s = when (leb (head + rest) (length s.raws)) (Some (take head s.raws ++ (s.out ++ take rest (drop head s.raws))))
+
+abbrev pub sequel : ℕ → List Col → ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+sequel len cols head rest count d =
+    follow (rows len cols count (record { main = d; raws = drop (count * per len 0 cols) d; prev = replicate (length cols) 0; out = [] })) (ended head rest)
+
+abbrev pub laid : ℕ → List Col → ℕ → List ℕ → List ℕ
+laid len [] count d = d
+laid len (c ∷ []) count d = cond (eqb c.w len) (woven c count d) d
+laid len (c ∷ b ∷ cs) count d = d
+
+-- The n bytes that d stands for: records of `len` bytes with these columns, from `head` on.
+abbrev pub given : ℕ → List Col → ℕ → ℕ → List ℕ → Option (List ℕ)
+given len cols head n d =
+    let count = (n - head) / len in
+    when (leb (count * per len 0 cols) (length d)) (sequel len cols head (n - head - count * len) count (laid len cols count d))
+
+-- ---- how long these are
+
+pub fits-end : (len from : ℕ) (cs : List Col) → Fits len from cs → from ≤ len
+fits-end len from [] f = f
+fits-end len from (c ∷ cs) f = omega (f.1, fits-end len (c.at + c.w) cs f.2)
+
+pub per-most : (len from : ℕ) (cs : List Col) → Fits len from cs → per len from cs + from ≤ len + 9 * length cs
+per-most len from [] f = omega f
+per-most len from (c ∷ cs) f = omega (f.1, f.0, per-most len (c.at + c.w) cs f.2, few c.off)
+  where
+    few : (b : Bool) → cond b 1 0 ≤ 1
+    few true = omega
+    few false = omega
+
+pub weave-length : (c : Col) (left : ℕ) (numbers sides : List ℕ) → left * c.nb ≤ length numbers → left * cond c.off 1 0 ≤ length sides →
+    length (weave c left numbers sides) ≡ left * c.nb + length sides
+weave-length c zero numbers sides a b = omega
+weave-length c (suc left) numbers sides a b =
+    let i = weave-length c left (drop c.nb numbers) (cond c.off (drop 1 sides) sides) (omega (length-drop c.nb numbers, a)) (more c.off b) in
+    length-append (reverse (take c.nb numbers)) (cond c.off (take 1 sides) [] ++ weave c left (drop c.nb numbers) (cond c.off (drop 1 sides) sides))
+      ∙ omega
+          (length-reverse (take c.nb numbers), length-take c.nb numbers, a, i,
+           length-append (cond c.off (take 1 sides) []) (weave c left (drop c.nb numbers) (cond c.off (drop 1 sides) sides)), same c.off b)
+  where
+    more : (b : Bool) → suc left * cond b 1 0 ≤ length sides → left * cond b 1 0 ≤ length (cond b (drop 1 sides) sides)
+    more true h = omega (h, length-drop 1 sides)
+    more false h = omega
+    same : (b : Bool) → suc left * cond b 1 0 ≤ length sides → length (cond b (take 1 sides) []) + length (cond b (drop 1 sides) sides) ≡ length sides
+    same true h = omega (h, length-take 1 sides, length-drop 1 sides)
+    same false h = omega
+
+pub woven-length : (c : Col) (count : ℕ) (d : List ℕ) → count * size c ≤ length d → length (woven c count d) ≡ length d
+woven-length c count d room =
+    let part : count * size c ≡ count * c.nb + count * cond c.off 1 0 = omega in
+    weave-length c count d (drop (count * c.nb) d) (omega (room, part)) (omega (length-drop (count * c.nb) d, room, part))
+      ∙ omega (length-drop (count * c.nb) d, room, part)
+
+-- ---- the columns, as they are written
+
+-- A number with a sign, which was sent as 0, -1, 1, -2 and so on, as 64 bits.
+abbrev pub signed_of : ℕ → ℕ
+signed_of v = cond (eqb (v % 2) 1) (18446744073709551615 - v / 2) (v / 2)
+
+abbrev pub can : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+can at w nb u from len =
+    (eqb w 4 || eqb w 8) && (leb from at && (leb at len && (leb w (len - at) && (leb 1 nb && (leb nb 8 && (ltb 0 u && ltb u 9218868437227405312))))))
+
+-- A column, or columns, and what comes after them.
+pub record Column : Type 0 where
+  pub col : Col
+  pub rest : List ℕ
+
+pub record Columns : Type 0 where
+  pub cols : List Col
+  pub rest : List ℕ
+
+-- `form` says whether the whole numbers are divided, how wide the floats are, whether each is sent less the one before, and whether
+-- they may be off by some steps.
+abbrev pub width : ℕ → ℕ
+width form = form / 4 % 4 * 4
+
+abbrev pub made : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Col
+made at form nb low top u =
+    record {
+      at = at;
+      w = width form;
+      nb = nb % 4294967296;
+      step = eqb (form / 2 % 2) 1;
+      off = eqb (form % 2) 1;
+      div = eqb (form / 16 % 2) 1;
+      low = signed_of low;
+      top = top;
+      u = u;
+    }
+
+-- After five numbers come the 8 bytes of the unit.
+abbrev pub column_of : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Column
+column_of from len at form nb low top l =
+    when (leb 8 (length l))
+      (when (can at (width form) (nb % 4294967296) (whole (take 8 l)) from len) (Some (record { col = made at form nb low top (whole (take 8 l)); rest = drop 8 l })))
+
+abbrev pub column : ℕ → ℕ → List ℕ → Option Column
+column from len l =
+    column_of from len (value l) (value (after l)) (value (after (after l))) (value (after (after (after l)))) (value (after (after (after (after l)))))
+      (after (after (after (after (after l)))))
+
+abbrev pub behind : List Col → Option Columns → Option Columns
+behind a None = None
+behind a (Some x) = Some (record { cols = a ++ x.cols; rest = x.rest })
+
+-- So many columns, of which the first begins at `from` or later.
+abbrev pub columns : ℕ → ℕ → ℕ → List ℕ → Option Columns
+columns zero from len l = Some (record { cols = []; rest = l })
+columns (suc k) from len l = follow (column from len l) (λ c. behind [ c.col ] (columns k (c.col.at + c.col.w) len c.rest))

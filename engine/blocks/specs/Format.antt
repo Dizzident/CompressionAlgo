@@ -37,6 +37,13 @@ num (suc f) s (c ∷ l) =
 abbrev pub number : List ℕ → Num
 number l = num 10 0 l
 
+-- The number that l begins with, and what comes after it.
+abbrev pub value : List ℕ → ℕ
+value l = (number l).v
+
+abbrev pub after : List ℕ → List ℕ
+after l = drop (number l).used l
+
 -- ---- the checksum
 
 abbrev pub byte_at : List ℕ → ℕ → ℕ
@@ -114,6 +121,10 @@ heads w =
     let c = number (drop (a.used + b.used) w) in
     record { size = a.v; mib = b.v; inner = a.used + b.used; whole = c.v; next = a.used + b.used + c.used }
 
+-- That so many MiB are more than 32 and 8 bytes for each byte of a block. None takes less, and by this goes how many are restored at once.
+abbrev pub claims : ℕ → ℕ → Bool
+claims mib long = ltb (33554432 + 8 * long) (mib * 1048576)
+
 -- Block k, whose head w stands at `pos` of a packed file of `len` bytes.
 abbrev pub block : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Block
 block n count k pos len w =
@@ -123,15 +134,16 @@ block n count k pos len w =
         (when (leb h.size (len - (pos + h.inner)))
           (when (eqb h.whole (from_k n count (k + 1) - from_k n count k))
             (when (leb 4 (length w - h.next))
-              (Some
-                (record {
-                  from = from_k n count k;
-                  length = h.whole;
-                  at = pos + h.inner;
-                  size = h.size;
-                  sum = four w h.next;
-                  mib = h.mib;
-                }))))))
+              (when (claims h.mib h.whole)
+                (Some
+                  (record {
+                    from = from_k n count k;
+                    length = h.whole;
+                    at = pos + h.inner;
+                    size = h.size;
+                    sum = four w h.next;
+                    mib = h.mib;
+                  })))))))
 
 pub record Found : Type 0 where
   pub blocks : List Block
@@ -171,7 +183,7 @@ abbrev pub ours : List ℕ → Bool
 ours w = leb 4 (length w) && (eqb (byte_at w 0) 70 && (eqb (byte_at w 1) 83 && (eqb (byte_at w 2) 84 && eqb (byte_at w 3) 66)))
 
 abbrev pub fine : ℕ → ℕ → Bool
-fine n count = leb 2 count && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 1073741824))
+fine n count = leb 2 count && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 67108864))
 
 -- What stands before the blocks, from the packed file's first bytes.
 abbrev pub head : List ℕ → Option Head
@@ -195,15 +207,15 @@ table l =
 
 -- ---- what the blocks hold
 
--- The data of these blocks, one after the other, if `gives` says what unpacks a block.
-unfoldable pub unpacked : (List ℕ → Option (List ℕ)) → List ℕ → List Block → Option (List ℕ)
+-- The data of these blocks, one after the other, if `gives` says what unpacks a block that may take so many bytes of memory.
+unfoldable pub unpacked : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List Block → Option (List ℕ)
 unpacked gives l [] = Some []
 unpacked gives l (b ∷ bs) =
-    follow (gives (take b.size (drop b.at l)))
+    follow (gives (b.mib * 1048576) (take b.size (drop b.at l)))
       (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (follow (unpacked gives l bs) (λ r. Some (d ++ r))))
 
 -- The file that was packed.
-unfoldable pub restored : (List ℕ → Option (List ℕ)) → List ℕ → Option (List ℕ)
+unfoldable pub restored : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → Option (List ℕ)
 restored gives l = follow (table l) (λ t. unpacked gives l t.blocks)
 
 -- ---- parts that count as one file

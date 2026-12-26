@@ -1,0 +1,240 @@
+-- The bits of a table's numbers, row by row, and that they come back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.samples.specs use
+    advanced, after, asks, came, chance, chance-below, chance_on, column, empty, expected, expects, first, follow, heeded, is_done, learned, left, looked, now, numbers, settled, tuned, tuned_if,
+    w64, wrap
+from Rattle.samples.specs.Residues use Ended, Goes, residue-back, residue-some, residue_bits
+from Rattle.samples.specs.Wrapping use Fits, Width, wrap-back
+from Rattle.samples.types use Ask, Below, Beyond, Column, Done, Minus, More, Rest, Same, Table
+from Rattle.steps.specs use Asked, Takes, asked-append, final, final-append
+from RattleGenerated.Prelude use None, Option, Some, ⊤, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from Rattle.core.specs.Numbers.Int use unsigned
+from RattleIntegers.Integer use ltb_ℤ, magnitude, neg_ℤ, negsuc
+from RattleIntegers.Proofs.Integer use integers
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set_same, length, length-set, set, set-get_or, set-set
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- one column's bits are the table's
+
+-- The table, with another state of the number that is being read.
+abbrev with_rest : Table → Rest → Table
+with_rest it r = record it { columns = set it.columns it.col (record (column it.columns it.col) { rest = r }) }
+
+mod _ (it : Table) (inside : it.col < length it.columns) where
+  same-column : (r : Rest) → column (with_rest it r).columns it.col ≡ record (column it.columns it.col) { rest = r }
+  same-column r = get_or-set_same it.columns it.col (record (column it.columns it.col) { rest = r }) empty inside
+
+  heeds : (r : Rest) (b : Bool) → heeded (with_rest it r) b ≡ with_rest it (learned r b)
+  heeds r b =
+      let C : Column → Column = λ c. record c { rest = learned c.rest b } in
+      ap (λ c. record it { columns = set (with_rest it r).columns it.col (C c) }) (same-column r)
+        ∙ ap (λ l. record it { columns = l }) (set-set it.columns it.col (record (column it.columns it.col) { rest = r }) (record (column it.columns it.col) { rest = learned r b }))
+
+  -- A bit after which the number isn't there yet, and one after which it is.
+  goes-on : (r : Rest) (b : Bool) → is_done (learned r b).ask ≡ false → after (with_rest it r) b ≡ with_rest it (learned r b)
+  unfolding after
+  goes-on r b e =
+      ap (λ (c : Column). cond (is_done (learned c.rest b).ask) (advanced (heeded (with_rest it r) b)) (heeded (with_rest it r) b)) (same-column r)
+        ∙ ap (λ d. cond d (advanced (heeded (with_rest it r) b)) (heeded (with_rest it r) b)) e ∙ heeds r b
+
+  ends : (r : Rest) (b : Bool) → is_done (learned r b).ask ≡ true → after (with_rest it r) b ≡ advanced (with_rest it (learned r b))
+  unfolding after
+  ends r b e =
+      ap (λ (c : Column). cond (is_done (learned c.rest b).ask) (advanced (heeded (with_rest it r) b)) (heeded (with_rest it r) b)) (same-column r)
+        ∙ ap (λ d. cond d (advanced (heeded (with_rest it r) b)) (heeded (with_rest it r) b)) e ∙ ap advanced (heeds r b)
+
+  wants : (r : Rest) → 0 < it.left → is_done r.ask ≡ false → (p : ℕ) × (asks (with_rest it r) ≡ Some p) × (p < 4096)
+  unfolding asks chance_on
+  wants r some wait = go r.ask refl
+    where
+      is : (o : Option ℕ) → chance r ≡ o → asks (with_rest it r) ≡ o
+      is o e =
+          ap (λ b. cond b None (chance (now (with_rest it r)))) ((eqb-eq-false_iff it.left 0).1 (λ z. omega (z, some)))
+            ∙ ap (λ (c : Column). chance c.rest) (same-column r) ∙ e
+      with_some : (p : ℕ) → chance r ≡ Some p → (p : ℕ) × (asks (with_rest it r) ≡ Some p) × (p < 4096)
+      with_some p e = (p, is (Some p) e, chance-below r r.ask p e)
+      go : (a : Ask) → r.ask ≡ a → (p : ℕ) × (asks (with_rest it r) ≡ Some p) × (p < 4096)
+      go Done e = absurd (cc (wait, ap is_done e))
+      go Same e = with_some _ (ap (chance_on r) e)
+      go More e = with_some _ (ap (chance_on r) e)
+      go (Beyond up step) e = with_some _ (ap (chance_on r) e)
+      go (Below k i v) e = with_some _ (ap (chance_on r) e)
+      go (Minus v) e = with_some _ (ap (chance_on r) e)
+
+  -- So the table takes all bits of a number, and goes on to the next one.
+  lifted : (bs : List Bool) (b : Bool) (r : Rest) → 0 < it.left → Goes r (b ∷ bs) → is_done (final learned r (b ∷ bs)).ask ≡ true →
+      Takes asks after (with_rest it r) (b ∷ bs) × (final after (with_rest it r) (b ∷ bs) ≡ advanced (with_rest it (final learned r (b ∷ bs))))
+  lifted [] b r some g e = ((wants r some g.0, tt), ends r b e)
+  lifted (c ∷ bs) b r some g e =
+      let next = goes-on r b g.1.0 in
+      let i = lifted bs c (learned r b) some g.1 e in
+      ((wants r some g.0, subst (λ s. Takes asks after s (c ∷ bs)) (sym next) i.0), ap (λ s. final after s (c ∷ bs)) next ∙ i.1)
+
+-- ---- what the next state is
+
+Reads : Table → Table → ℤ → Type 0
+Reads it s x =
+    (s.left ≡ it.left - 1) × (s.m ≡ it.m) × (s.col ≡ follow it.col (length it.columns)) × (length s.columns ≡ length it.columns) × ((now s).ask ≡ Same)
+      × (numbers s.columns ≡ set (numbers it.columns) it.col (get_or (numbers it.columns) it.col [] ++ [ x ]))
+
+pub numbers-set : (l : List Column) (i : ℕ) (c : Column) → numbers (set l i c) ≡ set (numbers l) i c.x
+unfolding numbers
+numbers-set [] i c = refl
+numbers-set (a ∷ l) zero c = refl
+numbers-set (a ∷ l) (suc i) c = ap (λ l. a.x ∷ l) (numbers-set l i c)
+
+pub numbers-get : (l : List Column) (i : ℕ) → get_or (numbers l) i [] ≡ (column l i).x
+unfolding empty numbers
+numbers-get [] i = refl
+numbers-get (a ∷ l) zero = refl
+numbers-get (a ∷ l) (suc i) = numbers-get l i
+
+pub numbers-length : (l : List Column) → length (numbers l) ≡ length l
+unfolding numbers
+numbers-length [] = refl
+numbers-length (a ∷ l) = ap suc (numbers-length l)
+
+-- Looking at the next number changes no number.
+pub looked-numbers : (it : Table) → numbers (looked it).columns ≡ numbers it.columns
+unfolding expects looked
+looked-numbers it =
+    let c = column it.columns it.col in
+    numbers-set it.columns it.col (expects c (first it.columns it.col) it.filters) ∙ ap (set (numbers it.columns) it.col) (sym (numbers-get it.columns it.col))
+      ∙ set-get_or (numbers it.columns) it.col []
+
+pub looked-ask : (it : Table) → it.col < length it.columns → (now (looked it)).ask ≡ Same
+unfolding expects looked
+looked-ask it inside = ap (λ (c : Column). c.rest.ask) (get_or-set_same it.columns it.col (expects (column it.columns it.col) (first it.columns it.col) it.filters) empty inside)
+
+pub looked-length : (it : Table) → length (looked it).columns ≡ length it.columns
+unfolding looked
+looked-length it = length-set it.columns it.col (expects (column it.columns it.col) (first it.columns it.col) it.filters)
+
+settled-x : (c : Column) (m : ℕ) (filters : Bool) → (settled c m filters).x ≡ c.x ++ [ came c m ]
+unfolding settled tuned
+settled-x c m true = refl
+settled-x c m false = refl
+
+follow-less : (i n : ℕ) → i < n → follow i n < n
+follow-less i n lt = go (ltb (i + 1) n) refl
+  where
+    go : (b : Bool) → ltb (i + 1) n ≡ b → cond b (i + 1) 0 < n
+    go true e = (ltb-eq-true_iff (i + 1) n).0 e
+    go false e = omega lt
+
+advanced-reads : (it : Table) → it.col < length it.columns → Reads it (advanced it) (came (column it.columns it.col) it.m)
+unfolding advanced looked Reads
+advanced-reads it inside =
+    let c = column it.columns it.col in
+    let l = set it.columns it.col (settled c it.m it.filters) in
+    let n = length it.columns in
+    let t : Table = record it { columns = l; left = it.left - 1; col = follow it.col n } in
+    let long : length l ≡ n = length-set it.columns it.col (settled c it.m it.filters) in
+    (refl, refl, refl, looked-length t ∙ long, looked-ask t (subst (λ m. follow it.col n < m) (sym long) (follow-less it.col n inside)),
+     looked-numbers t ∙ numbers-set it.columns it.col (settled c it.m it.filters)
+       ∙ ap (set (numbers it.columns) it.col) (settled-x c it.m it.filters ∙ ap (λ x. x ++ [ came c it.m ]) (sym (numbers-get it.columns it.col))))
+
+-- ---- what is written
+
+-- What is left over of x.
+abbrev pub left_over : Column → ℕ → ℤ → ℤ
+left_over c m x = wrap (w64 (x -ℤ c.guess.says)) m
+
+unfoldable pub number_bits : Column → ℕ → ℤ → List Bool
+number_bits c m x = residue_bits (expected c.rest) (magnitude (left_over c m x)) (ltb_ℤ (left_over c m x) (pos 0))
+
+abbrev pub bits_for : Table → ℤ → List Bool
+bits_for it x = number_bits (column it.columns it.col) it.m x
+
+-- The numbers from this one on, row by row.
+unfoldable pub bits_of_all : Table → List ℤ → List Bool
+bits_of_all it [] = []
+bits_of_all it (x ∷ xs) = bits_for it x ++ bits_of_all (final after it (bits_for it x)) xs
+
+left-small : (v : ℤ) (m : ℕ) → 0 < m → m ≤ 4611686018427387904 → magnitude (wrap v m) < 9223372036854775808
+left-small v m some few = go (ltb u (m / 2))
+  where
+    u : ℕ
+    u = unsigned 64 v % m
+    lt : u < m
+    lt = mod-lt (unsigned 64 v) some
+    go : (b : Bool) → magnitude (cond b (pos u) (pos u -ℤ pos m)) < 9223372036854775808
+    go true = omega (lt, few)
+    go false = omega (integers, lt, few)
+
+not-below : (l : ℤ) → magnitude l ≡ 0 → ltb_ℤ l (pos 0) ≡ false
+not-below (pos n) e = (ltb-eq-false_iff (n + 0) (0 + 0)).1 omega
+not-below (negsuc n) e = absurd (omega e)
+
+signed-back : (l : ℤ) → cond (ltb_ℤ l (pos 0)) (neg_ℤ (pos (magnitude l))) (pos (magnitude l)) ≡ l
+signed-back (pos n) = ap (λ b. cond b (neg_ℤ (pos n)) (pos n)) ((ltb-eq-false_iff (n + 0) (0 + 0)).1 omega)
+signed-back (negsuc n) = ap (λ b. cond b (neg_ℤ (pos (suc n))) (pos (suc n))) ((ltb-eq-true_iff (0 + 0) (0 + suc n)).1 omega)
+
+number-back : (it : Table) (x : ℤ) → Width it.m → it.m ≤ 4611686018427387904 → Fits it.m x → 0 < it.left → it.col < length it.columns → (now it).ask ≡ Same →
+    Takes asks after it (bits_for it x) × Reads it (final after it (bits_for it x)) x
+unfolding Reads number_bits
+number-back it x w few fits some inside ask =
+    let c = column it.columns it.col in
+    let l = left_over c it.m x in
+    let v = magnitude l in
+    let neg = ltb_ℤ l (pos 0) in
+    let k0 = expected c.rest in
+    let bs = residue_bits k0 v neg in
+    let back = residue-back c.rest v neg (left-small (w64 (x -ℤ c.guess.says)) it.m w.some few) (not-below l) ask in
+    let head' = residue-some k0 v neg in
+    let e = head'.2 in
+    let goes : Goes c.rest (head'.0 ∷ head'.1) = subst (Goes c.rest) e back.0 in
+    let s = final learned c.rest bs in
+    let done = ap (λ bs. is_done (final learned c.rest bs).ask) (sym e) ∙ back.1.0 in
+    let up = lifted it inside head'.1 head'.0 c.rest some goes done in
+    let start : with_rest it c.rest ≡ it = ap (λ l. record it { columns = l }) (set-get_or it.columns it.col empty) in
+    let t = with_rest it s in
+    let long : length t.columns ≡ length it.columns = length-set it.columns it.col (record c { rest = s }) in
+    let end' : final after it bs ≡ advanced t =
+          ap (λ i. final after i bs) (sym start) ∙ ap (final after (with_rest it c.rest)) e ∙ up.1 ∙ ap (λ bs. advanced (with_rest it (final learned c.rest bs))) (sym e) in
+    let r = advanced-reads t (subst (λ n. it.col < n) (sym long) inside) in
+    let same : numbers t.columns ≡ numbers it.columns =
+          numbers-set it.columns it.col (record c { rest = s }) ∙ ap (set (numbers it.columns) it.col) (sym (numbers-get it.columns it.col)) ∙ set-get_or (numbers it.columns) it.col [] in
+    let number : came (column t.columns it.col) it.m ≡ x =
+          ap (λ c. came c it.m) (same-column it inside s) ∙ ap (λ r. wrap (w64 (c.guess.says +ℤ r)) it.m) (back.1.1 ∙ signed-back l) ∙ wrap-back it.m w c.guess.says x fits in
+    (subst (λ i. Takes asks after i bs) start (subst (Takes asks after (with_rest it c.rest)) (sym e) up.0),
+     subst (λ s. Reads it s x) (sym end')
+       (r.0, r.1, r.2 ∙ ap (follow it.col) long, r.3 ∙ long, r.4,
+        r.5 ∙ ap (λ l. set l it.col (get_or l it.col [] ++ [ came (column t.columns it.col) it.m ])) same
+          ∙ ap (λ x. set (numbers it.columns) it.col (get_or (numbers it.columns) it.col [] ++ [ x ])) number))
+
+-- ---- all numbers
+
+abbrev pub AllFit : ℕ → List ℤ → Type 0
+AllFit m [] = ⊤
+AllFit m (x ∷ xs) = Fits m x × AllFit m xs
+
+-- The numbers go to the columns in turn, from column i on.
+abbrev pub dealt : ℕ → List (List ℤ) → List ℤ → List (List ℤ)
+dealt i ls [] = ls
+dealt i ls (x ∷ xs) = dealt (follow i (length ls)) (set ls i (get_or ls i [] ++ [ x ])) xs
+
+pub all-back : (xs : List ℤ) (it : Table) → Width it.m → it.m ≤ 4611686018427387904 → AllFit it.m xs → it.left ≡ length xs → it.col < length it.columns →
+    (now it).ask ≡ Same →
+    Asked asks after it (bits_of_all it xs) × (numbers (final after it (bits_of_all it xs)).columns ≡ dealt it.col (numbers it.columns) xs)
+unfolding asks bits_of_all Reads
+all-back [] it w few fits el inside ask = (ap (λ b. cond b None (chance (now it))) ((eqb-eq-true_iff it.left 0).1 el), refl)
+all-back (x ∷ xs) it w few fits el inside ask =
+    let bs = bits_for it x in
+    let h = number-back it x w few fits.0 (omega el) inside ask in
+    let s = final after it bs in
+    let r = h.1 in
+    let i =
+          all-back xs s (subst Width (sym r.1) w) (omega (r.1, few)) (subst (λ m. AllFit m xs) (sym r.1) fits.1) (omega (r.0, el))
+            (omega (r.2, r.3, follow-less it.col (length it.columns) inside)) r.4 in
+    let ls = numbers it.columns in
+    let next = set ls it.col (get_or ls it.col [] ++ [ x ]) in
+    (asked-append asks after bs (bits_of_all s xs) it h.0 i.0,
+     ap (λ (s : Table). numbers s.columns) (final-append after bs (bits_of_all s xs) it) ∙ i.1 ∙ ap (λ l. dealt s.col l xs) r.5
+       ∙ ap (λ i. dealt i next xs) (r.2 ∙ ap (follow it.col) (sym (numbers-length it.columns))))
+

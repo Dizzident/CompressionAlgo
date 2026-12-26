@@ -1,0 +1,734 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Samples of pictures and other grids, each coded by the bits of its value, four at a time: `prototype/fast/pixel.h`. Four experts each
+//! give a whole distribution in closed form, by a center and a width. Two sets of counters say what the experts can't know, and a small
+//! mixer joins the three. C computes the odds of all 15 decisions of a half byte at once. Here only the four on the way are, which gives
+//! the same numbers.
+
+mod curves;
+
+use choices::Source;
+use curves::{RATE, SLOPE, START};
+use numbers::{adapt, p_of, size};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from native.List use replicate };
+ghost { from Rattle.choices.specs use Reads };
+
+// ---- floats
+
+/// The float that has these bits. They are named by their bits, so that nothing is left to how a decimal is read.
+#[inline(always)]
+pub fn float(bits: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.float bits }
+{
+    MaybeNan::<f32>::new(f32::from_bits(bits))
+}
+
+/// The float next to v.
+#[inline(always)]
+pub fn whole(v: i64) -> MaybeNan<f32>
+    ensures { result ≡ specs.whole v }
+{
+    FloatCast::cast(v)
+}
+
+/// The bits of a float. All that is no number has the same ones.
+#[inline(always)]
+pub fn bits_of(x: MaybeNan<f32>) -> u32
+    ensures { result ≡ specs.bits_of x }
+{
+    if x.is_nan() { 0x7fc00000 } else { x.to_bits() }
+}
+
+/// The whole number below x, or the nearest one that there is.
+#[inline(always)]
+fn below(x: MaybeNan<f32>) -> u32
+    ensures { result ≡ specs.below x }
+{
+    FloatCast::cast(x)
+}
+
+#[inline(always)]
+fn less(a: MaybeNan<f32>, b: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.less a b }
+{
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn more(a: MaybeNan<f32>, b: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.more a b }
+{
+    if a > b { a } else { b }
+}
+
+// ---- lists
+
+/// Element i.
+#[inline(always)]
+pub fn at(l: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    requires { i < length l.now }
+    ensures { result ≡ specs.at l.now i }
+{
+    l[i]
+}
+
+#[inline(always)]
+pub fn at32(l: &[u32], i: usize) -> u32
+    requires { i < length l.now }
+    ensures { result ≡ specs.count l.now i }
+{
+    l[i]
+}
+
+#[inline(always)]
+fn at16(l: &[u16], i: usize) -> u16
+    requires { i < length l.now }
+    ensures { result ≡ specs.count l.now i }
+{
+    l[i]
+}
+
+/// Moves a weight by e times what it weighs.
+#[inline(always)]
+pub fn shift(w: &mut Vec<MaybeNan<f32>>, i: usize, e: MaybeNan<f32>, x: MaybeNan<f32>)
+    requires { i < length w.old }
+    ensures { w.new ≡ specs.moved w.old i e x }
+{
+    let v = at(w, i) + e * x;
+    w[i] = v;
+}
+
+// ---- curves
+
+/// About log2(a / b): a float's bits are nearly its logarithm.
+fn pull(a: MaybeNan<f32>, b: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.pull a b }
+{
+    let x = bits_of(a);
+    let y = bits_of(b);
+    let m = float(x % 8388608 + 0x3f800000);
+    let n = float(y % 8388608 + 0x3f800000);
+    let apart = whole(x.wrapping_sub(y).cast_signed() as i64);
+    apart * float(0x34000000) + (m - n) * (float(0x40400000) - (m + n)) * float(0x3eb00000) // 2^-23, 3, 0.34375
+}
+
+/// About 2^d, for d from -14 to 14.
+fn power(d: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.power d }
+{
+    let w = below(d + float(0x42800000)); // 64
+    let f = d - whole(w as i64 - 64);
+    let t = (f * float(0x3eb00000) + float(0x3f280000)) * f + float(0x3f800000); // 0.34375, 0.65625
+    float(bits_of(t).wrapping_add(w.wrapping_sub(64) << 23))
+}
+
+/// The straight piece of the curve for y, the distance and 1.
+fn piece(y: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.piece y }
+{
+    let i = (bits_of(y) >> 21) as usize % 32;
+    float(at32(&START, i)) + float(at32(&SLOPE, i)) * y
+}
+
+/// How much of an expert's distribution lies between its center and u, in units of its width: half of all at most.
+fn cut(u: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.cut u }
+{
+    let z = piece(less(u.abs() + float(0x3f800000), float(0x437ffd71))); // 1, 255.99
+    float(bits_of(z) | bits_of(u) & 0x80000000)
+}
+
+/// The odds of a 1, from their logarithm.
+fn chance(v: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.chance v }
+{
+    let e = power(more(less(v, float(0x41600000)), float(0xc1600000))); // 14
+    e / (e + float(0x3f800000))
+}
+
+/// The same of 4096, and never 0 nor all of them.
+fn coded(p: MaybeNan<f32>) -> u32
+    ensures value { result ≡ specs.coded p }
+    ensures below { result < 4096 }
+{
+    let o = below(p * float(0x457fe000)); // 4094
+    if o < 4095 { o + 1 } else { 4095 }
+}
+
+// ---- what is known of a sample
+
+/// Something of each of the four experts.
+#[derive(Clone, Copy)]
+pub struct Four {
+    pub a: MaybeNan<f32>,
+    pub b: MaybeNan<f32>,
+    pub c: MaybeNan<f32>,
+    pub d: MaybeNan<f32>,
+}
+
+/// The experts' distributions: one over each width, each center in units of it, and how much each expert counts.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub inv: Four,
+    pub mid: Four,
+    pub part: Four,
+}
+
+/// Four bits of the value. What is below a cut is known for the first and for all above `most`.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub size: MaybeNan<f32>, // how far the cuts are apart
+    pub base: MaybeNan<f32>, // where the first one is
+    pub most: u32,
+    pub low: MaybeNan<f32>,
+    pub high: MaybeNan<f32>,
+    pub common: usize,       // where its counters begin, and those that the predicted value chooses,
+    pub given: usize,
+    pub mix: usize,          // and its weights
+}
+
+/// Between which cuts the value lies after some of the bits, and which decision is next.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub k: usize,
+    pub lo: u32,
+    pub a: MaybeNan<f32>,
+    pub c: MaybeNan<f32>,
+}
+
+/// A decision: what is below the cut, what the three say, and the odds of a 1 that come from them.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub m: MaybeNan<f32>,
+    pub x: MaybeNan<f32>,
+    pub y: MaybeNan<f32>,
+    pub z: MaybeNan<f32>,
+    pub p: MaybeNan<f32>,
+    pub odds: u32,
+    ghost coded: { odds < 4096 },
+}
+
+/// What foretells a plane's samples.
+#[derive(Drop, Clone)]
+pub struct Pixels {
+    pub hi: u32,                    // the largest value
+    pub steps: usize,               // how many times four bits it has
+    pub near: usize,                // where the counters of a window's first step begin
+    pub gbits: u32,
+    pub mix: Vec<MaybeNan<f32>>,    // the mixer's weights
+    pub share: Vec<MaybeNan<f32>>,  // how much each expert counts
+    pub ratio: Vec<MaybeNan<f32>>,  // and its errors by those nearby
+    pub common: Vec<u32>,           // counters: 27 bits of odds, and how often each was used
+    pub given: Vec<u16>,            // the same by the predicted value, with 12 bits
+    pub far: Vec<u16>,              // the odds of lying outside of the window around the prediction
+    ghost sized: { specs.Sized hi steps near gbits (length common) (length given) },
+    ghost fixed: { (length mix ≡ 2400) × (length share ≡ 160) × (length ratio ≡ 160) × (length far ≡ 40) },
+}
+
+/// How much of the mixture lies below e.
+fn mass(q: &Frame, e: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.mass q.now e }
+{
+    (cut(e * q.inv.a - q.mid.a) * q.part.a + cut(e * q.inv.b - q.mid.b) * q.part.b)
+        + (cut(e * q.inv.c - q.mid.c) * q.part.c + cut(e * q.inv.d - q.mid.d) * q.part.d)
+}
+
+/// The same for cut j.
+fn below_cut(q: &Frame, t: &Step, j: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.below_cut q.now t.now j }
+{
+    if j == 0 {
+        t.low
+    } else if j > t.most {
+        t.high
+    } else {
+        mass(q, whole(j as i64) * t.size + t.base)
+    }
+}
+
+/// A counter's odds.
+fn common_odds(c: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.common_odds c }
+{
+    whole((c >> 5) as i64) * float(0x32000000) // 2^-27
+}
+
+fn given_odds(g: u16) -> MaybeNan<f32>
+    ensures { result ≡ specs.given_odds g }
+{
+    whole((g >> 4) as i64) * float(0x39800000) + float(0x39000000) // 2^-12, 2^-13
+}
+
+/// The decision at depth d.
+fn look(x: &Pixels, q: &Frame, t: &Step, s: &Spot, d: usize) -> Look
+    requires { specs.Within x.now t.now × (d < 4) × (s.now.k < 16) × (s.now.lo ≤ 16) }
+    ensures { result ≡ specs.look x.now q.now t.now s.now d }
+{
+    let m = below_cut(q, t, s.lo + (8u32 >> d as u32));
+    let up = s.c - m;
+    let dn = m - s.a;
+    // far out both are only what the sums were rounded by, and may be below 0
+    let least = more((up + dn) * float(0x38d1b717), float(0x33d6bf95)); // 0.0001, 0.0000001
+    let c = common_odds(at32(&x.common, t.common + s.k));
+    let g = given_odds(at16(&x.given, t.given + s.k));
+    let one = float(0x3f800000);
+    let w = t.mix + d;
+    let i = pull(more(up, least), more(dn, least));
+    let j = pull(c, one - c);
+    let k = pull(g, one - g);
+    let p = chance((i * at(&x.mix, w) + j * at(&x.mix, w + 4)) + k * at(&x.mix, w + 8));
+    Look { m, x: i, y: j, z: k, p, odds: coded(p) }
+}
+
+/// Where a bit leads from the decision at depth d.
+fn next(s: &Spot, v: &Look, d: usize, bit: bool) -> Spot
+    requires { (d < 4) × (s.now.k < 16) × (s.now.lo ≤ 16) }
+    ensures { result ≡ specs.next s.now v.now d bit }
+{
+    if bit {
+        Spot { k: s.k * 2 + 1, lo: s.lo + (8u32 >> d as u32), a: v.m, c: s.c }
+    } else {
+        Spot { k: s.k * 2, lo: s.lo, a: s.a, c: v.m }
+    }
+}
+
+// ---- what a sample teaches
+
+/// A counter after a decision, whose odds were c.
+fn common_after(v: u32, aim: MaybeNan<f32>) -> u32
+    ensures { result ≡ specs.common_after v aim }
+{
+    let c = common_odds(v);
+    let n = v % 32;
+    let t = (c + (aim - c) * float(at32(&RATE, n as usize))) * float(0x4d000000); // 2^27
+    let t = more(less(t, float(0x4cfffff8)), float(0x42800000)); // 2^27 - 64, 64
+    below(t) << 5 | if n < 29 { n + 1 } else { 30 }
+}
+
+fn given_after(v: u16, aim: MaybeNan<f32>) -> u16
+    ensures { result ≡ specs.given_after v aim }
+{
+    let g = given_odds(v);
+    let n = v % 16;
+    let t = less((g + (aim - g) * float(at32(&RATE, n as usize))) * float(0x45800000), float(0x457ff000)); // 4096, 4095
+    ((below(t) << 4 | if n < 14 { n as u32 + 1 } else { 15 }) % 65536) as u16
+}
+
+/// Teaches the weights and counters of the decision at depth d.
+fn teach(x: &mut Pixels, t: &Step, s: &Spot, v: &Look, d: usize, bit: bool)
+    requires { specs.Within x.old t.now × (d < 4) × (s.now.k < 16) }
+    ensures value { x.new ≡ specs.teach x.old t.now s.now v.now d bit }
+    ensures same { specs.Same x.old x.new }
+{
+    let aim = if bit { float(0x3f800000) } else { float(0) };
+    let e = (aim - v.p) * float(0x3b656042); // 0.0035
+    let i = t.mix + d;
+    shift(&mut x.mix, i, e, v.x);
+    shift(&mut x.mix, i + 4, e, v.y);
+    shift(&mut x.mix, i + 8, e, v.z);
+    let c = common_after(at32(&x.common, t.common + s.k), aim);
+    x.common[t.common + s.k] = c;
+    let g = given_after(at16(&x.given, t.given + s.k), aim);
+    x.given[t.given + s.k] = g;
+}
+
+// ---- four bits
+
+/// The way through four decisions: each of them, where it was, and its bit.
+#[derive(Clone, Copy)]
+pub struct Trail {
+    pub s: Spot,
+    pub v: Look,
+    pub b: bool,
+    pub s1: Spot,
+    pub v1: Look,
+    pub b1: bool,
+    pub s2: Spot,
+    pub v2: Look,
+    pub b2: bool,
+    pub s3: Spot,
+    pub v3: Look,
+    pub b3: bool,
+    pub end: Spot,
+}
+
+/// Where each half byte begins.
+#[inline(always)]
+fn first(t: &Step) -> Spot
+    ensures { result ≡ specs.first t.now }
+{
+    Spot { k: 1, lo: 0, a: t.low, c: t.high }
+}
+
+/// Decodes four bits.
+fn walked(x: &Pixels, s: &mut Source<'_>, q: &Frame, t: &Step) -> Trail
+    requires { specs.Within x.now t.now }
+    ensures reads { Reads (specs.walked x.now q.now t.now) s.old s.new result }
+    ensures spots { specs.Spots result }
+{
+    let s0 = first(t);
+    let v0 = look(x, q, t, &s0, 0);
+    let b0 = s.bit(v0.odds);
+    let s1 = next(&s0, &v0, 0, b0);
+    let v1 = look(x, q, t, &s1, 1);
+    let b1 = s.bit(v1.odds);
+    let s2 = next(&s1, &v1, 1, b1);
+    let v2 = look(x, q, t, &s2, 2);
+    let b2 = s.bit(v2.odds);
+    let s3 = next(&s2, &v2, 2, b2);
+    let v3 = look(x, q, t, &s3, 3);
+    let b3 = s.bit(v3.odds);
+    let end = next(&s3, &v3, 3, b3);
+    let w = Trail { s: s0, v: v0, b: b0, s1, v1, b1, s2, v2, b2, s3, v3, b3, end };
+    prove! { w ≡ specs.trail x.now q.now t.now b0 b1 b2 b3 };
+    w
+}
+
+/// The way that leads to h, whatever was read.
+fn led(x: &Pixels, q: &Frame, t: &Step, h: u32) -> Trail
+    requires { specs.Within x.now t.now }
+    ensures value { result ≡ specs.led x.now q.now t.now h }
+    ensures spots { specs.Spots result }
+    ensures there { h < 16 → result.end.lo ≡ h }
+{
+    let b0 = h / 8 % 2 == 1;
+    let b1 = h / 4 % 2 == 1;
+    let b2 = h / 2 % 2 == 1;
+    let b3 = h % 2 == 1;
+    let s0 = first(t);
+    let v0 = look(x, q, t, &s0, 0);
+    let s1 = next(&s0, &v0, 0, b0);
+    let v1 = look(x, q, t, &s1, 1);
+    let s2 = next(&s1, &v1, 1, b1);
+    let v2 = look(x, q, t, &s2, 2);
+    let s3 = next(&s2, &v2, 2, b2);
+    let v3 = look(x, q, t, &s3, 3);
+    let end = next(&s3, &v3, 3, b3);
+    let w = Trail { s: s0, v: v0, b: b0, s1, v1, b1, s2, v2, b2, s3, v3, b3, end };
+    prove! { w ≡ specs.trail x.now q.now t.now b0 b1 b2 b3 };
+    w
+}
+
+/// Teaches all that foretold the four decisions.
+fn learn(x: &mut Pixels, t: &Step, w: &Trail)
+    requires within { specs.Within x.old t.now }
+    requires spots { specs.Spots w.now }
+    ensures value { x.new ≡ specs.learn x.old t.now w.now }
+    ensures same { specs.Same x.old x.new }
+{
+    teach(x, t, &w.s, &w.v, 0, w.b);
+    teach(x, t, &w.s1, &w.v1, 1, w.b1);
+    teach(x, t, &w.s2, &w.v2, 2, w.b2);
+    teach(x, t, &w.s3, &w.v3, 3, w.b3);
+}
+
+/// Decodes four bits of a value, and learns from them. It gives them, and what lies below the cuts on both sides of them.
+fn half(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, t: &Step) -> Spot
+    requires { specs.Within x.old t.now × (t.now.most < 16) }
+    ensures reads { Reads (specs.half x.old q.now t.now) s.old s.new (result, x.new) }
+    ensures below { result.lo ≤ t.now.most }
+    ensures same { specs.Same x.old x.new }
+{
+    let w = walked(x, s, q, t);
+    let w = if w.end.lo > t.most { led(x, q, t, t.most) } else { w }; // only if it is damaged
+    learn(x, t, &w);
+    w.end
+}
+
+// ---- a sample
+
+/// Which counters the predicted value chooses for this place.
+fn chosen(x: &Pixels, pred: u32, place: usize) -> usize
+    requires { (pred ≤ x.now.hi) × (place < 2 ^ 21) × (x.now.steps ≤ 2 → place < 17) }
+    ensures value { result ≡ specs.chosen x.now pred place }
+    ensures room { result * 16 + 16 ≤ length x.now.given }
+{
+    if x.steps <= 2 {
+        pred as usize * 17 + place
+    } else {
+        let h = (pred.wrapping_mul(0x9e3779b1) ^ (place as u32 + 1).wrapping_mul(0x85ebca6b)).wrapping_mul(0x2c1b3c6d);
+        (h >> (32 - x.gbits)) as usize
+    }
+}
+
+/// Four bits whose cuts are `size` apart, from `base` on.
+fn step(x: &Pixels, way: usize, pred: u32, place: usize, size: u32, base: u32, most: u32, low: MaybeNan<f32>, high: MaybeNan<f32>) -> Step
+    requires { (pred ≤ x.now.hi) × (place < 2 ^ 21) × (x.now.steps ≤ 2 → place < 17) × (way < 200) × (place * 16 + 16 ≤ length x.now.common) }
+    ensures value { result ≡ specs.step x.now way pred place size base most low high }
+    ensures within { specs.Within x.now result }
+{
+    Step {
+        size: whole(size as i64),
+        base: whole(base as i64) - float(0x3f000000), // 0.5
+        most,
+        low,
+        high,
+        common: place * 16,
+        given: chosen(x, pred, place) * 16,
+        mix: way * 12,
+    }
+}
+
+/// Decodes the last n times four bits of a value that begins with `at`.
+fn tail(
+    x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32, n: usize, row: usize, at: u32, low: MaybeNan<f32>, high: MaybeNan<f32>,
+) -> u32
+    requires { (act < 40) × (pred ≤ x.old.hi) × (n ≤ x.old.steps) × (row ≡ specs.starts (x.old.steps - n)) × (at ≤ x.old.hi / 2 ^ (4 * n)) }
+    ensures reads { Reads (specs.tail n x.old q.now act pred row at low high) s.old s.new (result, x.new) }
+    ensures below { result ≤ x.old.hi }
+    ensures same { specs.Same x.old x.new }
+{
+    if n == 0 {
+        return at;
+    }
+    let left = n - 1;
+    let sh = 4 * left as u32;
+    let top = x.hi >> sh;
+    let most = if at == top / 16 { top % 16 } else { 15 }; // what is beyond the largest value never comes
+    let depth = x.steps - n;
+    let t = step(x, act * 5 + depth, pred, row + at as usize, 1 << sh, (at * 16) << sh, most, low, high);
+    let e = half(x, s, q, &t);
+    tail(x, s, q, act, pred, left, row + (1usize << (4 * depth as u32)), at * 16 + e.lo, e.a, e.c)
+}
+
+/// The experts' distributions for a sample.
+fn frame(x: &Pixels, center: &Four, near: &Four, act: usize) -> Frame
+    requires { act < 40 }
+    ensures { result ≡ specs.frame x.now center.now near.now act }
+{
+    let one = float(0x3f800000);
+    let more = float(0x3faccccd); // 1.35
+    let i = act * 4;
+    let inv = Four {
+        a: one / (near.a * at(&x.ratio, i) * more),
+        b: one / (near.b * at(&x.ratio, i + 1) * more),
+        c: one / (near.c * at(&x.ratio, i + 2) * one),
+        d: one / (near.d * at(&x.ratio, i + 3) * one),
+    };
+    let mid = Four { a: center.a * inv.a, b: center.b * inv.b, c: center.c * inv.c, d: center.d * inv.d };
+    let part = Four { a: at(&x.share, i), b: at(&x.share, i + 1), c: at(&x.share, i + 2), d: at(&x.share, i + 3) };
+    Frame { inv, mid, part }
+}
+
+/// Of more than a byte: where the window of 256 values around the prediction begins, in units of 16.
+fn window(hi: u32, pred: u32) -> u32
+    requires { (256 ≤ hi) × (pred ≤ hi) × (hi < 2 ^ 20) }
+    ensures value { result ≡ specs.window hi pred }
+    ensures room { result + 15 ≤ hi / 16 }
+{
+    let at = (pred + 8) / 16;
+    let last = hi / 16 - 15;
+    if at < 8 {
+        0
+    } else if at - 8 > last {
+        last
+    } else {
+        at - 8
+    }
+}
+
+/// Decodes a value in the window: which 16 values it is among, and which one it is.
+fn nearby(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32) -> u32
+    requires { (act < 40) × (pred ≤ x.old.hi) × (2 < x.old.steps) }
+    ensures reads { Reads (specs.nearby x.old q.now act pred) s.old s.new (result, x.new) }
+    ensures below { result ≤ x.old.hi }
+    ensures same { specs.Same x.old x.new }
+{
+    let first = window(x.hi, pred);
+    let t = step(x, act * 5 + 4, pred, x.near + first as usize, 16, first * 16, 15, float(0xbf000000), float(0x3f000000)); // -0.5, 0.5
+    let e = half(x, s, q, &t);
+    tail(x, s, q, act, pred, 1, x.near - (1usize << (4 * (x.steps - 1) as u32)), first + e.lo, e.a, e.c)
+}
+
+/// Decodes a value from its first four bits on.
+fn entire(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32) -> u32
+    requires { (act < 40) × (pred ≤ x.old.hi) }
+    ensures reads { Reads (specs.entire x.old q.now act pred) s.old s.new (result, x.new) }
+    ensures below { result ≤ x.old.hi }
+    ensures same { specs.Same x.old x.new }
+{
+    tail(x, s, q, act, pred, x.steps, 0, 0, float(0xbf000000), float(0x3f000000)) // -0.5, 0.5
+}
+
+/// Whether a value is outside of the window. Nothing is asked if that is likely.
+fn outside(x: &mut Pixels, s: &mut Source<'_>, act: usize) -> bool
+    requires { act < 40 }
+    ensures reads { Reads (specs.outside x.old act) s.old s.new (result, x.new) }
+    ensures same { specs.Same x.old x.new }
+{
+    let far = at16(&x.far, act);
+    if far >= 3000 {
+        return true;
+    }
+    let b = s.bit(p_of(far));
+    x.far[act] = adapt(far, b, 5);
+    b
+}
+
+/// Decodes a value of more than a byte.
+fn broad(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32) -> u32
+    requires { (act < 40) × (pred ≤ x.old.hi) × (2 < x.old.steps) }
+    ensures reads { Reads (specs.broad x.old q.now act pred) s.old s.new (result, x.new) }
+    ensures below { result ≤ x.old.hi }
+    ensures same { specs.Same x.old x.new }
+{
+    let v = if outside(x, s, act) { entire(x, s, q, act, pred) } else { nearby(x, s, q, act, pred) };
+    check(x, act, pred, v);
+    v
+}
+
+/// Where nothing was asked, or no longer would be: learns whether the value was outside of the window.
+fn check(x: &mut Pixels, act: usize, pred: u32, v: u32)
+    requires { (act < 40) × (pred ≤ x.old.hi) × (2 < x.old.steps) }
+    ensures value { x.new ≡ specs.check x.old act pred v }
+    ensures same { specs.Same x.old x.new }
+{
+    let far = at16(&x.far, act);
+    if far >= 3000 {
+        let first = window(x.hi, pred) * 16;
+        x.far[act] = adapt(far, v < first || v - first >= 256, 5);
+    }
+}
+
+/// How much of an expert's distribution lay where the value v was, times how much it counts.
+fn right(v: MaybeNan<f32>, center: MaybeNan<f32>, inv: MaybeNan<f32>, share: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.right v center inv share }
+{
+    let off = v - center;
+    let half = float(0x3f000000); // 0.5
+    share * ((cut((off + half) * inv) - cut((off - half) * inv)) + float(0x33d6bf95)) // 0.0000001
+}
+
+/// An expert's share after a sample, whose mass is all of theirs times k.
+#[inline(always)]
+fn share_after(share: MaybeNan<f32>, mass: MaybeNan<f32>, k: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.share_after share mass k }
+{
+    share + (mass * k + float(0x3b03126f) - share) * float(0x3d3851ec) // 0.002, 0.045
+}
+
+/// Its error by those nearby.
+#[inline(always)]
+fn ratio_after(ratio: MaybeNan<f32>, v: MaybeNan<f32>, center: MaybeNan<f32>, near: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.ratio_after ratio v center near }
+{
+    let off = (v - center).abs();
+    ratio + (off + float(0x3d4ccccd) - ratio * near) / (near + float(0x3f800000)) * float(0x3dcccccd) // 0.05, 0.1
+}
+
+/// Sets four elements.
+#[inline(always)]
+fn put(l: &mut Vec<MaybeNan<f32>>, i: usize, v: &Four)
+    requires { i + 4 ≤ length l.old }
+    ensures { l.new ≡ specs.put l.old i v.now }
+{
+    l[i] = v.a;
+    l[i + 1] = v.b;
+    l[i + 2] = v.c;
+    l[i + 3] = v.d;
+}
+
+/// Learns which experts were right.
+fn settle(x: &mut Pixels, q: &Frame, center: &Four, near: &Four, act: usize, v: u32)
+    requires { act < 40 }
+    ensures value { x.new ≡ specs.settle x.old q.now center.now near.now act v }
+    ensures same { specs.Same x.old x.new }
+{
+    let i = act * 4;
+    let v = whole(v as i64);
+    let a = right(v, center.a, q.inv.a, q.part.a);
+    let b = right(v, center.b, q.inv.b, q.part.b);
+    let c = right(v, center.c, q.inv.c, q.part.c);
+    let d = right(v, center.d, q.inv.d, q.part.d);
+    let k = float(0x3f7df3b6) / ((a + b) + (c + d)); // 1 - 4 * 0.002
+    let share = Four {
+        a: share_after(q.part.a, a, k),
+        b: share_after(q.part.b, b, k),
+        c: share_after(q.part.c, c, k),
+        d: share_after(q.part.d, d, k),
+    };
+    let ratio = Four {
+        a: ratio_after(at(&x.ratio, i), v, center.a, near.a),
+        b: ratio_after(at(&x.ratio, i + 1), v, center.b, near.b),
+        c: ratio_after(at(&x.ratio, i + 2), v, center.c, near.c),
+        d: ratio_after(at(&x.ratio, i + 3), v, center.d, near.d),
+    };
+    put(&mut x.share, i, &share);
+    put(&mut x.ratio, i, &ratio);
+}
+
+/// Decodes one sample. `center`: the experts' values, `near`: their errors nearby, `act`: how much goes on here, `pred`: the best single
+/// prediction.
+pub fn sample(x: &mut Pixels, s: &mut Source<'_>, center: &Four, near: &Four, act: usize, pred: u32) -> u32
+    requires { (act < 40) × (pred ≤ x.old.hi) }
+    ensures reads { Reads (specs.sample x.old center.now near.now act pred) s.old s.new (result, x.new) }
+    ensures below { result ≤ x.old.hi }
+    ensures same { specs.Same x.old x.new }
+{
+    let q = frame(x, center, near, act);
+    let v = if x.steps <= 2 { entire(x, s, &q, act, pred) } else { broad(x, s, &q, act, pred) };
+    settle(x, &q, center, near, act, v);
+    v
+}
+
+// ---- before the first sample
+
+/// The mixer's first n weights.
+fn weights(n: usize) -> Vec<MaybeNan<f32>>
+    requires { n < 2 ^ 32 }
+    ensures { result ≡ specs.weights n }
+{
+    let one = float(0x3f800000);
+    let little = float(0x3d4ccccd); // 0.05
+    let mut l = Vec::new();
+    for i in 0..n {
+        l.push(if i % 12 < 4 { one } else { little });
+    }
+    l
+}
+
+/// How many times four bits the numbers up to hi have, and how many different values all but the last of them can have, at each length.
+fn parts(hi: u32) -> (usize, usize)
+    ensures { result ≡ (specs.steps_of hi, specs.starts (specs.steps_of hi)) }
+{
+    if hi < 16 {
+        (1, 1)
+    } else if hi < 256 {
+        (2, 17)
+    } else if hi < 4096 {
+        (3, 273)
+    } else if hi < 65536 {
+        (4, 4369)
+    } else {
+        (5, 69905)
+    }
+}
+
+fn gbits(samples: u64) -> u32
+    ensures { result ≡ specs.gbits_of samples }
+{
+    let bits = size(samples / 4);
+    if bits < 6 { 6 } else if bits > 14 { 14 } else { bits }
+}
+
+/// What is foretold of a plane whose values are from 0 to hi, and which has so many samples.
+pub fn new(hi: u32, samples: u64) -> Pixels
+    requires { hi < 2 ^ 20 }
+    ensures { result ≡ specs.new hi samples }
+{
+    let (steps, near) = parts(hi);
+    let gbits = gbits(samples);
+    // for one byte each predicted value has its own rows; else they share a table, about four counters to a sample
+    let rows = if steps > 2 { near + (hi as usize >> 4) + 1 } else { near };
+    let given = if steps > 2 { 1usize << gbits } else { (hi as usize + 1) * 17 };
+    prove! { (rows ≡ specs.rows_of hi) × (given ≡ specs.given_of hi samples) × (rows ≤ 135441) × (given ≤ 16384) };
+    let common = vec![1u32 << 31; rows * 16];
+    let given = vec![1u16 << 15; given * 16];
+    let share = vec![float(0x3e800000); 160]; // 0.25
+    let ratio = vec![float(0x3e99999a); 160]; // 0.3
+    Pixels { hi, steps, near, gbits, mix: weights(2400), share, ratio, common, given, far: vec![2000; 40] }
+}
