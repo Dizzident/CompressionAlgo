@@ -127,6 +127,15 @@ pub record Settles (y1 y2 : ℕ) (c : Cut) : Type 0 where
   pub fits : (t : List ℕ) → c.lo ≤ window t → window t ≤ c.hi → (y1 ≤ window (c.out ++ t)) × (window (c.out ++ t) ≤ y2)
   pub long : length c.out ≡ 4 * c.words
 
+pub settle-words : (f y1 y2 : ℕ) → (settle f y1 y2).words ≤ f
+unfolding settle
+settle-words zero y1 y2 = omega
+settle-words (suc f) y1 y2 = go (eqb (top y1) (top y2)) (settle-words f (low_in y1) (high_in y2))
+  where
+    go : (b : Bool) → (settle f (low_in y1) (high_in y2)).words ≤ f → (cond b (after (top y2) (settle f (low_in y1) (high_in y2))) (stay y1 y2)).words ≤ suc f
+    go true ih = omega ih
+    go false ih = omega
+
 pub settle-settles : (f y1 y2 : ℕ) → y1 ≤ y2 → y2 ≤ FULL → bound f ≤ y2 - y1 → Settles y1 y2 (settle f y1 y2)
 unfolding settle
 settle-settles zero y1 y2 le lt bd =
@@ -172,6 +181,10 @@ hi_of x1 x2 p b = cond b (mid x1 x2 p) x2
 
 abbrev pub cut_bit : ℕ → ℕ → ℕ → Bool → Cut
 cut_bit x1 x2 p b = cut (lo_of x1 x2 p b) (hi_of x1 x2 p b)
+
+-- A bit is no more than two words long, whatever its probability.
+pub bit-words : (x1 x2 p : ℕ) (b : Bool) → (cut_bit x1 x2 p b).words ≤ 2
+bit-words x1 x2 p b = settle-words 2 (lo_of x1 x2 p b) (hi_of x1 x2 p b)
 
 pub mid-bounds : (x1 x2 p : ℕ) → x1 < x2 → p < 4096 → (x1 ≤ mid x1 x2 p) × (mid x1 x2 p < x2)
 mid-bounds x1 x2 p lt pl =
@@ -379,6 +392,300 @@ byte-undoes x1 x2 v r lt = go (eqb (part x1 x2) 0) refl
           long = s.long;
         }
 
+-- ---- the steps of token.h: a bit whose probability has 16 bits, a digit of which nothing is known, and one of 16 with shares
+
+-- The same as above for a probability of p / 65536, which `tk_code` takes.
+abbrev pub mid16 : ℕ → ℕ → ℕ → ℕ
+mid16 x1 x2 p = x1 + (x2 - x1) / 65536 * p
+
+abbrev pub lo_of16 : ℕ → ℕ → ℕ → Bool → ℕ
+lo_of16 x1 x2 p b = cond b x1 (suc (mid16 x1 x2 p))
+
+abbrev pub hi_of16 : ℕ → ℕ → ℕ → Bool → ℕ
+hi_of16 x1 x2 p b = cond b (mid16 x1 x2 p) x2
+
+abbrev pub cut_bit16 : ℕ → ℕ → ℕ → Bool → Cut
+cut_bit16 x1 x2 p b = cut (lo_of16 x1 x2 p b) (hi_of16 x1 x2 p b)
+
+pub mid-bounds16 : (x1 x2 p : ℕ) → x1 < x2 → p < 65536 → (x1 ≤ mid16 x1 x2 p) × (mid16 x1 x2 p < x2)
+mid-bounds16 x1 x2 p lt pl =
+    let q : (x2 - x1) / 65536 * p ≤ (x2 - x1) / 65536 * 65535 = grind in
+    omega (q, lt)
+
+pub bit-bounds16 : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 65536 →
+    (x1 ≤ lo_of16 x1 x2 p b) × (lo_of16 x1 x2 p b ≤ hi_of16 x1 x2 p b) × (hi_of16 x1 x2 p b ≤ x2)
+bit-bounds16 x1 x2 p true r pl = let mb = mid-bounds16 x1 x2 p (omega r) pl in omega mb
+bit-bounds16 x1 x2 p false r pl = let mb = mid-bounds16 x1 x2 p (omega r) pl in omega mb
+
+abbrev pub read_bit16 : ℕ → ℕ → ℕ → List ℕ → Bool
+read_bit16 x1 x2 p s = leb (window s) (mid16 x1 x2 p)
+
+abbrev pub got_bit16 : ℕ → ℕ → ℕ → List ℕ → Got
+got_bit16 x1 x2 p s = got (num (read_bit16 x1 x2 p s)) (cut_bit16 x1 x2 p (read_bit16 x1 x2 p s))
+
+pub bit-reads16 : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 65536 → (s : List ℕ) →
+    lo_of16 x1 x2 p b ≤ window s → window s ≤ hi_of16 x1 x2 p b → read_bit16 x1 x2 p s ≡ b
+bit-reads16 x1 x2 p true r pl s a z = (leb-eq-true_iff _ _).1 z
+bit-reads16 x1 x2 p false r pl s a z = (leb-eq-false_iff _ _).1 a
+
+pub bit-undoes16 : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 65536 →
+    Undoes x1 x2 (cut_bit16 x1 x2 p b) (num b) (got_bit16 x1 x2 p)
+bit-undoes16 x1 x2 p b r pl =
+    let bb = bit-bounds16 x1 x2 p b r pl in
+    let c = cut_bit16 x1 x2 p b in
+    let s : Settles (lo_of16 x1 x2 p b) (hi_of16 x1 x2 p b) c = cut-settles _ _ bb.1 (omega (bb.2, r.1)) in
+    record {
+      range = s.range;
+      fits = λ t a z. let w = s.fits t a z in omega (w.0, w.1, bb.0, bb.2);
+      gets = λ t a z.
+        let w = s.fits t a z in
+        ap (λ e. got (num e) (cut_bit16 x1 x2 p e)) (bit-reads16 x1 x2 p b r pl (c.out ++ t) w.0 w.1);
+      moves = moves _ _ c s;
+      long = s.long;
+    }
+
+pub cut_bits16 : ℕ → ℕ → ℕ → ℕ → Cut
+cut_bits16 zero v x1 x2 = stay x1 x2
+cut_bits16 (suc n) v x1 x2 =
+    join (cut_bit16 x1 x2 32768 (bit_of v n))
+      (cut_bits16 n v (cut_bit16 x1 x2 32768 (bit_of v n)).lo (cut_bit16 x1 x2 32768 (bit_of v n)).hi)
+
+pub got_bits16 : ℕ → ℕ → ℕ → ℕ → List ℕ → Got
+got_bits16 zero acc x1 x2 s = record { v = acc; words = 0; lo = x1; hi = x2 }
+got_bits16 (suc n) acc x1 x2 s =
+    on (got_bit16 x1 x2 32768 s)
+      (got_bits16 n (acc * 2 + (got_bit16 x1 x2 32768 s).v) (got_bit16 x1 x2 32768 s).lo (got_bit16 x1 x2 32768 s).hi
+        (drop (4 * (got_bit16 x1 x2 32768 s).words) s))
+
+pub bits-undoes16 : (n v acc x1 x2 : ℕ) → Range x1 x2 → Undoes x1 x2 (cut_bits16 n v x1 x2) (value n v acc) (got_bits16 n acc x1 x2)
+unfolding cut_bits16 got_bits16 value
+bits-undoes16 zero v acc x1 x2 r =
+    record { range = r; fits = λ t a z. (a, z); gets = λ t a z. refl; moves = λ t. refl; long = refl }
+bits-undoes16 (suc n) v acc x1 x2 r =
+    let b = bit_of v n in
+    let c = cut_bit16 x1 x2 32768 b in
+    let u : Undoes x1 x2 c (num b) (got_bit16 x1 x2 32768) = bit-undoes16 x1 x2 32768 b r omega in
+    let d = cut_bits16 n v c.lo c.hi in
+    let i : Undoes c.lo c.hi d (value n v (acc * 2 + num b)) (got_bits16 n (acc * 2 + num b) c.lo c.hi) =
+          bits-undoes16 n v (acc * 2 + num b) c.lo c.hi u.range in
+    record {
+      range = i.range;
+      fits = λ t a z.
+        let w = i.fits t a z in
+        rw (append_assoc c.out d.out t) (u.fits (d.out ++ t) w.0 w.1);
+      gets = λ t a z.
+        let w = i.fits t a z in
+        let s = c.out ++ (d.out ++ t) in
+        ap (λ k. got_bits16 (suc n) acc x1 x2 k) (append_assoc c.out d.out t)
+          ∙ ap (λ g. on g (got_bits16 n (acc * 2 + g.v) g.lo g.hi (drop (4 * g.words) s))) (u.gets (d.out ++ t) w.0 w.1)
+          ∙ ap (λ k. on (got (num b) c) (got_bits16 n (acc * 2 + num b) c.lo c.hi k)) (u.moves (d.out ++ t))
+          ∙ ap (λ g. on (got (num b) c) g) (i.gets t a z);
+      moves = λ t.
+        rw (append_assoc c.out d.out t)
+          (ap (λ k. drop k (c.out ++ (d.out ++ t))) (let e : 4 * (c.words + d.words) ≡ 4 * c.words + 4 * d.words = omega in e)
+            ∙ sym (drop-drop (4 * d.words) (4 * c.words) (c.out ++ (d.out ++ t)))
+            ∙ ap (λ s. drop (4 * d.words) s) (u.moves (d.out ++ t))
+            ∙ i.moves t);
+      long = omega (length-append c.out d.out, u.long, i.long);
+    }
+
+-- A step that gives the part [lo v, hi v] of the bounds to each value v, and finds whose part the window lies in.
+pub record Splits (x1 x2 v : ℕ) (lo hi who : ℕ → ℕ) : Type 0 where
+  pub inside : (x1 ≤ lo v) × (lo v ≤ hi v) × (hi v ≤ x2)
+  pub found : (x : ℕ) → lo v ≤ x → x ≤ hi v → who x ≡ v
+
+pub splits-undoes : (x1 x2 v : ℕ) (lo hi who : ℕ → ℕ) → Range x1 x2 → Splits x1 x2 v lo hi who →
+    Undoes x1 x2 (cut (lo v) (hi v)) v (λ s. got (who (window s)) (cut (lo (who (window s))) (hi (who (window s)))))
+splits-undoes x1 x2 v lo hi who r p =
+    let c = cut (lo v) (hi v) in
+    let s : Settles (lo v) (hi v) c = cut-settles (lo v) (hi v) p.inside.1 (omega (p.inside, r.1)) in
+    record {
+      range = s.range;
+      fits = λ t a z. let w = s.fits t a z in omega (w.0, w.1, p.inside);
+      gets = λ t a z. let w = s.fits t a z in ap (λ n. got n (cut (lo n) (hi n))) (p.found (window (c.out ++ t)) w.0 w.1);
+      moves = moves _ _ c s;
+      long = s.long;
+    }
+
+-- That four bits stand for a value, of which the decoder keeps `keep`.
+abbrev pub kept : (ℕ → ℕ) → Got → Got
+kept keep g = record g { v = keep g.v }
+
+pub value-four : (v : ℕ) → v < 16 → value 4 v 0 ≡ v
+unfolding value
+value-four v lt = omega (lt, num-bit (v / 8), num-bit (v / 4), num-bit (v / 2), num-bit (v / 1))
+
+pub four-undoes : (keep : ℕ → ℕ) (v x1 x2 : ℕ) → v < 16 → keep v ≡ v → Range x1 x2 →
+    Undoes x1 x2 (cut_bits16 4 v x1 x2) v (λ s. kept keep (got_bits16 4 0 x1 x2 s))
+four-undoes keep v x1 x2 lt k r =
+    let u : Undoes x1 x2 (cut_bits16 4 v x1 x2) v (got_bits16 4 0 x1 x2) =
+          subst (λ w. Undoes x1 x2 (cut_bits16 4 v x1 x2) w (got_bits16 4 0 x1 x2)) (value-four v lt) (bits-undoes16 4 v 0 x1 x2 r) in
+    record {
+      range = u.range;
+      fits = u.fits;
+      gets = λ t a z. ap (kept keep) (u.gets t a z) ∙ ap (λ w. got w (cut_bits16 4 v x1 x2)) k;
+      moves = u.moves;
+      long = u.long;
+    }
+
+-- A digit: a tenth of the range is each one's. If that is less than 2^20, it goes bit by bit.
+abbrev pub tenth : ℕ → ℕ → ℕ
+tenth x1 x2 = (x2 - x1) / 10
+
+abbrev pub digit_lo : ℕ → ℕ → ℕ → ℕ
+digit_lo x1 x2 d = x1 + tenth x1 x2 * d
+
+abbrev pub digit_hi : ℕ → ℕ → ℕ → ℕ
+digit_hi x1 x2 d = x1 + tenth x1 x2 * d + (tenth x1 x2 - 1)
+
+abbrev pub digit_at : ℕ → ℕ → ℕ → ℕ
+digit_at x1 x2 x = cond (ltb x x1) 9 (min 9 ((x - x1) / tenth x1 x2))
+
+pub cut_digit : ℕ → ℕ → ℕ → Cut
+cut_digit d x1 x2 = cond (ltb (tenth x1 x2) 1048576) (cut_bits16 4 d x1 x2) (cut (digit_lo x1 x2 d) (digit_hi x1 x2 d))
+
+pub got_digit : ℕ → ℕ → List ℕ → Got
+got_digit x1 x2 s =
+    cond (ltb (tenth x1 x2) 1048576) (kept (min 9) (got_bits16 4 0 x1 x2 s))
+      (got (digit_at x1 x2 (window s)) (cut (digit_lo x1 x2 (digit_at x1 x2 (window s))) (digit_hi x1 x2 (digit_at x1 x2 (window s)))))
+
+pub digit-splits : (x1 x2 d : ℕ) → d < 10 → 0 < tenth x1 x2 → x1 ≤ x2 → Splits x1 x2 d (digit_lo x1 x2) (digit_hi x1 x2) (digit_at x1 x2)
+digit-splits x1 x2 d lt ps le =
+    let t = tenth x1 x2 in
+    let up : t * d ≤ t * 9 = mul-le-mul_left t (omega lt) in
+    record {
+      inside = omega (up, ps, le);
+      found = λ x a z.
+        let q : (x - x1) / t ≡ d = quotient (x - x1) t d ps (omega a) (omega (a, z, ps)) in
+        rw ((ltb-eq-false_iff x x1).1 (omega a), q) (omega lt);
+    }
+
+pub digit-undoes : (x1 x2 d : ℕ) → Range x1 x2 → d < 10 → Undoes x1 x2 (cut_digit d x1 x2) d (got_digit x1 x2)
+unfolding cut_digit got_digit
+digit-undoes x1 x2 d r lt = go (ltb (tenth x1 x2) 1048576) refl
+  where
+    go : (e : Bool) → ltb (tenth x1 x2) 1048576 ≡ e →
+        Undoes x1 x2 (cond e (cut_bits16 4 d x1 x2) (cut (digit_lo x1 x2 d) (digit_hi x1 x2 d))) d
+          (λ s. cond e (kept (min 9) (got_bits16 4 0 x1 x2 s))
+            (got (digit_at x1 x2 (window s)) (cut (digit_lo x1 x2 (digit_at x1 x2 (window s))) (digit_hi x1 x2 (digit_at x1 x2 (window s))))))
+    go true h = four-undoes (min 9) d x1 x2 (omega lt) (omega lt) r
+    go false h =
+        splits-undoes x1 x2 d (digit_lo x1 x2) (digit_hi x1 x2) (digit_at x1 x2) r
+          (digit-splits x1 x2 d lt (omega ((ltb-eq-false_iff (tenth x1 x2) 1048576).0 h)) (omega r))
+
+-- One of 16. `below` says for each how much of 65536 lies below its share, so the shares rise from 0. The last one takes the rest.
+pub record Shares (below : List ℕ) : Type 0 where
+  pub many : 16 ≤ length below
+  pub first : get_or below 0 0 ≡ 0
+  pub rise : (k : ℕ) → k < 15 → get_or below k 0 < get_or below (k + 1) 0
+  pub last : get_or below 15 0 < 65536
+
+abbrev pub share : ℕ → ℕ → ℕ
+share x1 x2 = (x2 - x1) / 65536
+
+abbrev pub share_lo : List ℕ → ℕ → ℕ → ℕ → ℕ
+share_lo below x1 x2 v = x1 + share x1 x2 * get_or below v 0
+
+abbrev pub share_hi : List ℕ → ℕ → ℕ → ℕ → ℕ
+share_hi below x1 x2 v = cond (eqb v 15) x2 (x1 + share x1 x2 * get_or below (v + 1) 0 - 1)
+
+-- The last of the first k + 1 that begins at q or before.
+pub holder : List ℕ → ℕ → ℕ → ℕ
+holder below q zero = 0
+holder below q (suc k) = cond (leb (get_or below (suc k) 0) q) (suc k) (holder below q k)
+
+abbrev pub share_at : ℕ → ℕ → ℕ → ℕ
+share_at x1 x2 x = cond (ltb x x1) 65535 (min 65535 ((x - x1) / share x1 x2))
+
+abbrev pub held : List ℕ → ℕ → ℕ → ℕ → ℕ
+held below x1 x2 x = holder below (share_at x1 x2 x) 15
+
+pub cut_share : List ℕ → ℕ → ℕ → ℕ → Cut
+cut_share below v x1 x2 = cond (ltb (share x1 x2) 16) (cut_bits16 4 v x1 x2) (cut (share_lo below x1 x2 v) (share_hi below x1 x2 v))
+
+pub got_share : List ℕ → ℕ → ℕ → List ℕ → Got
+got_share below x1 x2 s =
+    cond (ltb (share x1 x2) 16) (kept (λ v. v) (got_bits16 4 0 x1 x2 s))
+      (got (held below x1 x2 (window s))
+        (cut (share_lo below x1 x2 (held below x1 x2 (window s))) (share_hi below x1 x2 (held below x1 x2 (window s)))))
+
+pub rises : (below : List ℕ) → Shares below → (j k : ℕ) → j ≤ k → k ≤ 15 → get_or below j 0 ≤ get_or below k 0
+rises below sh j zero le lt = omega (ap (λ i. get_or below i 0) (let e : j ≡ 0 = omega le in e))
+rises below sh j (suc k) le lt = elim (let cases : (j ≤ k) ⊎ (j ≡ suc k) = omega in cases) [
+      | inl less ↦
+          let next : get_or below (k + 1) 0 ≡ get_or below (suc k) 0 = ap (λ i. get_or below i 0) (let e : k + 1 ≡ suc k = omega in e) in
+          omega (rises below sh j k less (omega lt), sh.rise k (omega lt), next)
+      | inr same ↦ omega (ap (λ i. get_or below i 0) same)
+      ]
+
+pub holder-is : (below : List ℕ) → Shares below → (q v k : ℕ) → v ≤ k → k ≤ 15 → get_or below v 0 ≤ q →
+    (v < 15 → q < get_or below (v + 1) 0) → holder below q k ≡ v
+unfolding holder
+holder-is below sh q v zero le lt a z = omega le
+holder-is below sh q v (suc k) le lt a z = elim (let cases : (v ≤ k) ⊎ (v ≡ suc k) = omega in cases) [
+      | inl less ↦
+          let far : get_or below (v + 1) 0 ≤ get_or below (suc k) 0 = rises below sh (v + 1) (suc k) (omega less) lt in
+          rw ((leb-eq-false_iff (get_or below (suc k) 0) q).1 (omega (z (omega (less, lt)), far))) (holder-is below sh q v k less (omega lt) a z)
+      | inr same ↦ rw ((leb-eq-true_iff (get_or below (suc k) 0) q).1 (omega (a, ap (λ i. get_or below i 0) same))) (sym same)
+      ]
+
+pub share-splits : (below : List ℕ) → Shares below → (x1 x2 v : ℕ) → v < 16 → 0 < share x1 x2 → x1 ≤ x2 →
+    Splits x1 x2 v (share_lo below x1 x2) (share_hi below x1 x2) (held below x1 x2)
+share-splits below sh x1 x2 v lt ps le =
+    elim (let cases : (v < 15) ⊎ (v ≡ 15) = omega in cases) [
+      | inl less ↦
+          let next = get_or below (v + 1) 0 in
+          let up : t * suc here ≤ t * next = mul-le-mul_left t (sh.rise v less) in
+          let top-of : t * next ≤ t * 65535 = mul-le-mul_left t (omega (rises below sh (v + 1) 15 (omega less) omega, sh.last)) in
+          let one : t * suc here ≡ t * here + t = omega in
+          let is : share_hi below x1 x2 v ≡ x1 + t * next - 1 = rw ((eqb-eq-false_iff v 15).1 (λ e. absurd (omega (e, less)))) refl in
+          record {
+            inside = omega (up, top-of, one, is, ps, le);
+            found = λ x a z.
+              let low : here ≤ (x - x1) / t = (le-div_iff_mul-le {k = t} {x = here} {y = x - x1} ps).1 (omega (a, mul_comm here t)) in
+              let high : (x - x1) / t < next = under (x - x1) t next ps (omega (a, z, is, up, one, ps)) in
+              let q : share_at x1 x2 x ≡ (x - x1) / t =
+                    rw ((ltb-eq-false_iff x x1).1 (omega a)) (omega (high, rises below sh (v + 1) 15 (omega less) omega, sh.last)) in
+              holder-is below sh (share_at x1 x2 x) v 15 (omega lt) omega (omega (low, q)) (λ l. omega (high, q));
+          }
+      | inr same ↦
+          let is : share_hi below x1 x2 v ≡ x2 = rw ((eqb-eq-true_iff v 15).1 same) refl in
+          let h15 : here ≤ 65535 = omega (ap (λ i. get_or below i 0) same, sh.last) in
+          let up : t * here ≤ t * 65535 = mul-le-mul_left t h15 in
+          record {
+            inside = omega (up, is, le);
+            found = λ x a z.
+              let low : here ≤ (x - x1) / t = (le-div_iff_mul-le {k = t} {x = here} {y = x - x1} ps).1 (omega (a, mul_comm here t)) in
+              let q : here ≤ share_at x1 x2 x = rw ((ltb-eq-false_iff x x1).1 (omega a)) (omega (low, h15)) in
+              holder-is below sh (share_at x1 x2 x) v 15 (omega lt) omega q (λ l. absurd (omega (l, same)));
+          }
+      ]
+  where
+    t : ℕ
+    t = share x1 x2
+    here : ℕ
+    here = get_or below v 0
+    under : (a d n : ℕ) → 0 < d → a < d * n → a / d < n
+    under a d n pd h = elim (let cases : (a / d < n) ⊎ (n ≤ a / d) = omega in cases) [
+          | inl l ↦ l
+          | inr g ↦ absurd (omega ((le-div_iff_mul-le {k = d} {x = n} {y = a} pd).0 g, h, mul_comm n d))
+          ]
+
+pub share-undoes : (below : List ℕ) → Shares below → (x1 x2 v : ℕ) → Range x1 x2 → v < 16 →
+    Undoes x1 x2 (cut_share below v x1 x2) v (got_share below x1 x2)
+unfolding cut_share got_share
+share-undoes below sh x1 x2 v r lt = go (ltb (share x1 x2) 16) refl
+  where
+    go : (e : Bool) → ltb (share x1 x2) 16 ≡ e →
+        Undoes x1 x2 (cond e (cut_bits16 4 v x1 x2) (cut (share_lo below x1 x2 v) (share_hi below x1 x2 v))) v
+          (λ s. cond e (kept (λ w. w) (got_bits16 4 0 x1 x2 s))
+            (got (held below x1 x2 (window s))
+              (cut (share_lo below x1 x2 (held below x1 x2 (window s))) (share_hi below x1 x2 (held below x1 x2 (window s))))))
+    go true h = four-undoes (λ w. w) v x1 x2 lt refl r
+    go false h =
+        splits-undoes x1 x2 v (share_lo below x1 x2) (share_hi below x1 x2) (held below x1 x2) r
+          (share-splits below sh x1 x2 v lt (omega ((ltb-eq-false_iff (share x1 x2) 16).0 h)) (omega r))
+
 -- ---- the end of a stream
 
 -- The least multiple of u that isn't below x, or a small one if that is beyond 64 bits.
@@ -458,34 +765,55 @@ end-length x1 x2 = grind
 
 -- ---- any steps, for any predictor
 
--- What the next step is: a bit that is 1 with probability p / 4096, or a byte of which nothing is known.
+-- What the next step is: a bit that is 1 with probability p / 4096 or p / 65536, a byte or a digit of which nothing is known, or one of 16
+-- with these shares.
 pub data Kind : Type 0 where
   bit : ℕ → Kind
   byte : Kind
+  bit16 : ℕ → Kind
+  digit : Kind
+  shared : List ℕ → Kind
 
 -- p = 4096 isn't allowed: see `no-room`.
 abbrev pub Sound : Kind → Type 0
 Sound (bit p) = p < 4096
 Sound byte = Unit {0}
+Sound (bit16 p) = p < 65536
+Sound digit = Unit {0}
+Sound (shared below) = Shares below
 
 -- The values that a step can have.
 abbrev pub Holds : Kind → ℕ → Type 0
 Holds (bit p) v = v < 2
 Holds byte v = v < 256
+Holds (bit16 p) v = v < 2
+Holds digit v = v < 10
+Holds (shared below) v = v < 16
 
 abbrev pub cut_of : Kind → ℕ → ℕ → ℕ → Cut
 cut_of (bit p) v x1 x2 = cut_bit x1 x2 p (eqb v 1)
 cut_of byte v x1 x2 = cut_byte v x1 x2
+cut_of (bit16 p) v x1 x2 = cut_bit16 x1 x2 p (eqb v 1)
+cut_of digit v x1 x2 = cut_digit v x1 x2
+cut_of (shared below) v x1 x2 = cut_share below v x1 x2
 
 abbrev pub got_of : Kind → ℕ → ℕ → List ℕ → Got
 got_of (bit p) x1 x2 s = got_bit x1 x2 p s
 got_of byte x1 x2 s = got_byte x1 x2 s
+got_of (bit16 p) x1 x2 s = got_bit16 x1 x2 p s
+got_of digit x1 x2 s = got_digit x1 x2 s
+got_of (shared below) x1 x2 s = got_share below x1 x2 s
 
 pub undoes : (k : Kind) (v x1 x2 : ℕ) → Sound k → Holds k v → Range x1 x2 → Undoes x1 x2 (cut_of k v x1 x2) v (got_of k x1 x2)
 undoes (bit p) v x1 x2 pl lt r =
     let e : num (eqb v 1) ≡ v = grind in
     subst (λ w. Undoes x1 x2 (cut_bit x1 x2 p (eqb v 1)) w (got_bit x1 x2 p)) e (bit-undoes x1 x2 p (eqb v 1) r pl)
 undoes byte v x1 x2 pl lt r = byte-undoes x1 x2 v r lt
+undoes (bit16 p) v x1 x2 pl lt r =
+    let e : num (eqb v 1) ≡ v = grind in
+    subst (λ w. Undoes x1 x2 (cut_bit16 x1 x2 p (eqb v 1)) w (got_bit16 x1 x2 p)) e (bit-undoes16 x1 x2 p (eqb v 1) r pl)
+undoes digit v x1 x2 pl lt r = digit-undoes x1 x2 v r lt
+undoes (shared below) v x1 x2 pl lt r = share-undoes below pl x1 x2 v r lt
 
 -- A predictor says what the next step is, from the values of the steps before.
 abbrev pub Predictor : Type 0
@@ -967,10 +1295,13 @@ byte-loses x1 x2 v r lt = go (eqb (part x1 x2) 0) refl
         cut-loses 65536 x1 x2 (x1 + part x1 x2 * v) (x1 + part x1 x2 * v + (part x1 x2 - 1)) omega
           (omega (byte-bounds x1 x2 v r lt ps, r.1)) (omega ps)
 
--- p = 0 is left out here: a 1 with that probability takes 8 bytes by itself.
+-- p = 0 is left out here: a 1 with that probability takes 8 bytes by itself. The size is only proved for bits and bytes, not for token.h's steps.
 abbrev pub Fair : Kind → Type 0
 Fair (bit p) = (1 ≤ p) × (p < 4096)
 Fair byte = Unit {0}
+Fair (bit16 p) = ⊥
+Fair digit = ⊥
+Fair (shared below) = ⊥
 
 abbrev pub AllFair : Predictor → Type 0
 AllFair m = (h : List ℕ) → Fair (m h)
@@ -978,19 +1309,31 @@ AllFair m = (h : List ℕ) → Fair (m h)
 pub fair-sound : (k : Kind) → Fair k → Sound k
 fair-sound (bit p) f = f.1
 fair-sound byte f = f
+fair-sound (bit16 p) f = absurd f
+fair-sound digit f = absurd f
+fair-sound (shared below) f = absurd f
 
 abbrev pub worst : Kind → ℕ
 worst (bit p) = 4097
 worst byte = 65536
+worst (bit16 p) = 65536
+worst digit = 65536
+worst (shared below) = 65536
 
 pub loses : (k : Kind) (v x1 x2 : ℕ) → Fair k → Holds k v → Range x1 x2 → Loses (worst k) x1 x2 (cut_of k v x1 x2)
 loses (bit p) v x1 x2 f h r = bit-loses x1 x2 p (eqb v 1) r f.0 f.1
 loses byte v x1 x2 f h r = byte-loses x1 x2 v r h
+loses (bit16 p) v x1 x2 f h r = absurd f
+loses digit v x1 x2 f h r = absurd f
+loses (shared below) v x1 x2 f h r = absurd f
 
 -- The number of steps of each kind.
 abbrev pub is_bit : Kind → ℕ
 is_bit (bit p) = 1
 is_bit byte = 0
+is_bit (bit16 p) = 0
+is_bit digit = 0
+is_bit (shared below) = 0
 
 pub bits : Predictor → List ℕ → List ℕ → ℕ
 bits m h [] = 0
@@ -1028,13 +1371,19 @@ all-range m ms (v ∷ vs) h x1 x2 r f =
 abbrev pub costs : ℕ → ℕ → ℕ
 costs b y = 4097 ^ b * 65536 ^ y
 
+pub other-cost : (b y : ℕ) → 65536 * costs b y ≡ costs (0 + b) (1 + y)
+other-cost b y =
+    mul_left_comm 65536 (4097 ^ b) (65536 ^ y) ∙ ap (λ q. 4097 ^ b * q) (sym (pow-succ' 65536 y))
+      ∙ ap (λ n. 4097 ^ n * 65536 ^ suc y) (let e : b ≡ 0 + b = omega in e) ∙ ap (λ n. 4097 ^ (0 + b) * 65536 ^ n) (let e : suc y ≡ 1 + y = omega in e)
+
 pub cost-more : (k : Kind) (b y : ℕ) → worst k * costs b y ≡ costs (is_bit k + b) (1 - is_bit k + y)
 cost-more (bit p) b y =
     sym (mul_assoc 4097 (4097 ^ b) (65536 ^ y)) ∙ ap (λ q. q * 65536 ^ y) (sym (pow-succ' 4097 b))
       ∙ ap (λ n. 4097 ^ n * 65536 ^ y) (let e : suc b ≡ 1 + b = omega in e) ∙ ap (λ n. 4097 ^ (1 + b) * 65536 ^ n) (let e : y ≡ 0 + y = omega in e)
-cost-more byte b y =
-    mul_left_comm 65536 (4097 ^ b) (65536 ^ y) ∙ ap (λ q. 4097 ^ b * q) (sym (pow-succ' 65536 y))
-      ∙ ap (λ n. 4097 ^ n * 65536 ^ suc y) (let e : b ≡ 0 + b = omega in e) ∙ ap (λ n. 4097 ^ (0 + b) * 65536 ^ n) (let e : suc y ≡ 1 + y = omega in e)
+cost-more byte b y = other-cost b y
+cost-more (bit16 p) b y = other-cost b y
+cost-more digit b y = other-cost b y
+cost-more (shared below) b y = other-cost b y
 
 pub all-loses : (m : Predictor) → AllFair m → (vs h : List ℕ) (x1 x2 : ℕ) → Range x1 x2 → Follows m h vs →
     Loses (costs (bits m h vs) (bytes m h vs)) x1 x2 (all m h vs x1 x2)
@@ -1215,3 +1564,108 @@ pub moved-next : (m : Predictor) (h : List ℕ) (n x1 x2 : ℕ) (s : List ℕ) �
             (drop (4 * (got_of (m h) x1 x2 s).words) s)
 unfolding moved
 moved-next m h n x1 x2 s = refl
+
+-- ---- the same for token.h's steps
+
+pub cut_bits16-stop : (v x1 x2 : ℕ) → cut_bits16 0 v x1 x2 ≡ stay x1 x2
+unfolding cut_bits16
+cut_bits16-stop v x1 x2 = refl
+
+pub cut_bits16-next : (n v x1 x2 : ℕ) → cut_bits16 (suc n) v x1 x2
+    ≡ join (cut_bit16 x1 x2 32768 (bit_of v n)) (cut_bits16 n v (cut_bit16 x1 x2 32768 (bit_of v n)).lo (cut_bit16 x1 x2 32768 (bit_of v n)).hi)
+unfolding cut_bits16
+cut_bits16-next n v x1 x2 = refl
+
+pub got_bits16-stop : (acc x1 x2 : ℕ) (s : List ℕ) → got_bits16 0 acc x1 x2 s ≡ record { v = acc; words = 0; lo = x1; hi = x2 }
+unfolding got_bits16
+got_bits16-stop acc x1 x2 s = refl
+
+pub got_bits16-next : (n acc x1 x2 : ℕ) (s : List ℕ) → got_bits16 (suc n) acc x1 x2 s
+    ≡ on (got_bit16 x1 x2 32768 s)
+        (got_bits16 n (acc * 2 + (got_bit16 x1 x2 32768 s).v) (got_bit16 x1 x2 32768 s).lo (got_bit16 x1 x2 32768 s).hi
+          (drop (4 * (got_bit16 x1 x2 32768 s).words) s))
+unfolding got_bits16
+got_bits16-next n acc x1 x2 s = refl
+
+pub got_bits16-small : (n acc x1 x2 : ℕ) (s : List ℕ) → suc (got_bits16 n acc x1 x2 s).v ≤ (acc + 1) * 2 ^ n
+unfolding got_bits16
+got_bits16-small zero acc x1 x2 s = omega
+got_bits16-small (suc n) acc x1 x2 s =
+    let g = got_bit16 x1 x2 32768 s in
+    let i = got_bits16-small n (acc * 2 + g.v) g.lo g.hi (drop (4 * g.words) s) in
+    let b : num (read_bit16 x1 x2 32768 s) ≤ 1 = grind in
+    let up : (acc * 2 + g.v + 1) * 2 ^ n ≤ (acc + 1) * 2 * 2 ^ n = mul-le-mul_right (2 ^ n) (omega b) in
+    omega (i, up, mul_assoc (acc + 1) 2 (2 ^ n), ap (λ p. (acc + 1) * p) (pow-succ' 2 n))
+
+pub cut_digit-close : (d x1 x2 : ℕ) → tenth x1 x2 < 1048576 → cut_digit d x1 x2 ≡ cut_bits16 4 d x1 x2
+unfolding cut_digit
+cut_digit-close d x1 x2 lt = rw ((ltb-eq-true_iff (tenth x1 x2) 1048576).1 lt) refl
+
+pub cut_digit-wide : (d x1 x2 : ℕ) → 1048576 ≤ tenth x1 x2 → cut_digit d x1 x2 ≡ cut (digit_lo x1 x2 d) (digit_hi x1 x2 d)
+unfolding cut_digit
+cut_digit-wide d x1 x2 ge = rw ((ltb-eq-false_iff (tenth x1 x2) 1048576).1 ge) refl
+
+pub got_digit-close : (x1 x2 : ℕ) (s : List ℕ) → tenth x1 x2 < 1048576 → got_digit x1 x2 s ≡ kept (min 9) (got_bits16 4 0 x1 x2 s)
+unfolding got_digit
+got_digit-close x1 x2 s lt = rw ((ltb-eq-true_iff (tenth x1 x2) 1048576).1 lt) refl
+
+pub got_digit-wide : (x1 x2 : ℕ) (s : List ℕ) → 1048576 ≤ tenth x1 x2 → got_digit x1 x2 s
+    ≡ got (digit_at x1 x2 (window s)) (cut (digit_lo x1 x2 (digit_at x1 x2 (window s))) (digit_hi x1 x2 (digit_at x1 x2 (window s))))
+unfolding got_digit
+got_digit-wide x1 x2 s ge = rw ((ltb-eq-false_iff (tenth x1 x2) 1048576).1 ge) refl
+
+pub cut_share-close : (below : List ℕ) (v x1 x2 : ℕ) → share x1 x2 < 16 → cut_share below v x1 x2 ≡ cut_bits16 4 v x1 x2
+unfolding cut_share
+cut_share-close below v x1 x2 lt = rw ((ltb-eq-true_iff (share x1 x2) 16).1 lt) refl
+
+pub cut_share-wide : (below : List ℕ) (v x1 x2 : ℕ) → 16 ≤ share x1 x2 →
+    cut_share below v x1 x2 ≡ cut (share_lo below x1 x2 v) (share_hi below x1 x2 v)
+unfolding cut_share
+cut_share-wide below v x1 x2 ge = rw ((ltb-eq-false_iff (share x1 x2) 16).1 ge) refl
+
+pub got_share-close : (below : List ℕ) (x1 x2 : ℕ) (s : List ℕ) → share x1 x2 < 16 → got_share below x1 x2 s ≡ got_bits16 4 0 x1 x2 s
+unfolding got_share
+got_share-close below x1 x2 s lt = rw ((ltb-eq-true_iff (share x1 x2) 16).1 lt) refl
+
+pub got_share-wide : (below : List ℕ) (x1 x2 : ℕ) (s : List ℕ) → 16 ≤ share x1 x2 → got_share below x1 x2 s
+    ≡ got (held below x1 x2 (window s))
+        (cut (share_lo below x1 x2 (held below x1 x2 (window s))) (share_hi below x1 x2 (held below x1 x2 (window s))))
+unfolding got_share
+got_share-wide below x1 x2 s ge = rw ((ltb-eq-false_iff (share x1 x2) 16).1 ge) refl
+
+-- What the code finds for x, where `most` is the last there is and `p` what each has, in the code's own terms.
+pub found-code : (most x1 x p q y : ℕ) → ((x < x1) × (q ≡ most)) ⊎ ((x1 ≤ x) × (q ≡ (x - x1) / p)) →
+    ((most < q) × (y ≡ most)) ⊎ ((q ≤ most) × (y ≡ q)) → y ≡ cond (ltb x x1) most (min most ((x - x1) / p))
+found-code most x1 x p q y (inl f) g =
+    rw ((ltb-eq-true_iff x x1).1 f.0) (elim g [ | inl h ↦ h.1 | inr h ↦ omega (h, f.1) ])
+found-code most x1 x p q y (inr f) g =
+    rw ((ltb-eq-false_iff x x1).1 f.0) (elim g [ | inl h ↦ omega (h, f.1) | inr h ↦ omega (h, f.1) ])
+
+-- The upper bound of a share, as the code finds it: `b` is where the next one begins.
+abbrev pub High : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+High below x1 x2 p v hi = ((v ≡ 15) × (hi ≡ x2)) ⊎ ((v ≢ 15) × (hi ≡ x1 + p * get_or below (v + 1) 0 - 1))
+
+pub high-code : (below : List ℕ) (x1 x2 v hi : ℕ) → High below x1 x2 (share x1 x2) v hi → hi ≡ share_hi below x1 x2 v
+high-code below x1 x2 v hi (inl h) = rw ((eqb-eq-true_iff v 15).1 h.0) h.1
+high-code below x1 x2 v hi (inr h) = rw ((eqb-eq-false_iff v 15).1 h.0) h.1
+
+-- A share lies within the bounds, and so does where it begins.
+pub share-room : (below : List ℕ) → Shares below → (x1 x2 k : ℕ) → k ≤ 15 → share x1 x2 * get_or below k 0 ≤ x2 - x1
+share-room below sh x1 x2 k le =
+    let up : share x1 x2 * get_or below k 0 ≤ share x1 x2 * 65535 =
+          mul-le-mul_left (share x1 x2) (omega (rises below sh k 15 le omega, sh.last)) in
+    omega up
+
+pub share-some : (below : List ℕ) → Shares below → (x1 x2 k : ℕ) → k < 15 → 16 ≤ share x1 x2 → 1 ≤ share x1 x2 * get_or below (k + 1) 0
+share-some below sh x1 x2 k lt ge =
+    let up : share x1 x2 * 1 ≤ share x1 x2 * get_or below (k + 1) 0 = mul-le-mul_left (share x1 x2) (omega (sh.rise k lt)) in
+    omega (up, ge)
+
+pub holder-stop : (below : List ℕ) → Shares below → (q k : ℕ) → k ≤ 15 → get_or below k 0 ≤ q → holder below q k ≡ k
+unfolding holder
+holder-stop below sh q zero lt le = refl
+holder-stop below sh q (suc k) lt le = rw ((leb-eq-true_iff (get_or below (suc k) 0) q).1 le) refl
+
+pub holder-next : (below : List ℕ) (q k : ℕ) → q < get_or below (suc k) 0 → holder below q (suc k) ≡ holder below q k
+unfolding holder
+holder-next below q k lt = rw ((leb-eq-false_iff (get_or below (suc k) 0) q).1 lt) refl

@@ -33,6 +33,12 @@ def capped(tmp_path_factory):
     return build(tmp_path_factory.mktemp("capped") / "fast", "-march=native", "-DOPEN_CAP=60000", "-DCS_ROOM=4000")
 
 
+@pytest.fixture(scope="session")
+def pieces(tmp_path_factory):
+    """Holds as little, but begins a new piece where that is used up."""
+    return build(tmp_path_factory.mktemp("pieces") / "fast", "-march=native", "-DOPEN_CAP=60000", "-DOPEN_PIECE=5000", "-DMI_FROM=8192")
+
+
 def run(binary, *args, threads: int = 3, **how):
     return subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=300,
                           env=dict(os.environ, OMP_NUM_THREADS=str(threads)), **how)
@@ -187,6 +193,36 @@ def test_blocks_in_another_order(small, tmp_path):
     refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
 
 
+def test_a_wrong_number_for_the_memory(small, tmp_path):
+    """Each block says how much memory it takes, and by that it is decided how many are restored at once. Restoring keeps to its limit only if the number is right, so
+    a changed one is refused. Found by the port to Rattle: no checksum covered it."""
+    data = random.Random(6).randbytes(BLOCK * 3)
+    packed = there_and_back(small, tmp_path, data)
+
+    def number(at):
+        v = s = 0
+        while True:
+            v |= (packed[at] & 127) << s
+            s += 7
+            at += 1
+            if packed[at - 1] < 128:
+                return v, at
+
+    _, at = number(4)
+    count, at = number(at)
+    assert count == 3
+    for _ in range(count):
+        size, at = number(at)
+        mib, end = number(at)
+        assert mib > 0
+        for wrong in (b"\0", b"\1", b"\x7f", b"\xff\x7f", b"\x80\x80\x40", b"\xff" * 8 + b"\x7f"):
+            if wrong != packed[at:end]:
+                (tmp_path / "packed").write_bytes(packed[:at] + wrong + packed[end:])
+                refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
+        at = end + size
+    assert at + 4 == len(packed)
+
+
 def test_into_a_pipe_and_through_a_link(small, tmp_path, mixed):
     there_and_back(small, tmp_path, mixed)
     r = subprocess.run([small, "d", tmp_path / "packed", "/dev/stdout"], stdout=subprocess.PIPE, timeout=300)
@@ -254,6 +290,63 @@ def test_much_is_opened_only_up_to_a_limit(capped, usual, tmp_path):
     assert len(there_and_back(capped, a, data)) > len(there_and_back(usual, b, data)) * 1.2
 
 
+def streams(many: int, long: int = 40_000) -> bytes:
+    return b"".join(b"%06d" % k + deflate(prose(long, seed=k), 6) for k in range(many))
+
+
+def parts_of(packed: bytes) -> int:
+    """How many pieces the only block has: after the marker, the length, the checksum and the path."""
+    at = 4
+    while packed[at] > 127:
+        at += 1
+    return packed[at + 6] if packed[at + 5] == 26 else 1
+
+
+def test_pieces_open_what_one_could_not(capped, pieces, usual, tmp_path):
+    """Where the texts take all the room that they may, a new piece begins, with all of the room."""
+    data = streams(6)
+    size = {}
+    for name, binary in {"capped": capped, "pieces": pieces, "usual": usual}.items():
+        (tmp_path / name).mkdir()
+        packed = there_and_back(binary, tmp_path / name, data)
+        size[name] = len(packed)
+        assert parts_of(packed) == (6 if name == "pieces" else 1)
+    assert size["pieces"] < size["capped"] * 0.85
+    assert there_and_back(pieces, tmp_path, streams(1)) == there_and_back(usual, tmp_path, streams(1))
+
+
+@pytest.mark.parametrize("start", [3000, 3001, 20_000])
+def test_pieces_from_the_middle_of_a_stream(pieces, tmp_path, start):
+    """The first piece may begin within a stream."""
+    there_and_back(pieces, tmp_path, streams(5)[start:])
+
+
+def test_streams_too_long_for_any_piece(pieces, tmp_path):
+    """They stay closed, and must not keep it busy."""
+    there_and_back(pieces, tmp_path, streams(4, 90_000) + streams(4, 30_000))
+
+
+def test_pieces_with_faults(pieces, tmp_path):
+    """Pieces within pieces, none at all, and every sort of damage: refused, never followed."""
+    packed = there_and_back(pieces, tmp_path, streams(6))
+    at = 4
+    while packed[at] > 127:
+        at += 1
+    body = at + 5
+    assert packed[body] == 26
+    inner = packed[body + 2 :]
+    for hurt in (packed[:body] + bytes([26, 2]) + packed[body:], packed[:body] + bytes([26, 0]) + inner, packed[:body] + bytes([26, 1]) + inner, packed[:body] + bytes([26, 7]) + inner,
+                 packed[:body] + bytes([26]) * 3000):
+        (tmp_path / "packed").write_bytes(hurt)
+        refused(pieces, tmp_path, "d", tmp_path / "packed", tmp_path / "out")
+    rng = random.Random(9)
+    for k in range(60):
+        some = bytearray(packed)
+        some[rng.randrange(body, len(some)) if k % 2 else rng.randrange(body, body + 12)] ^= 1 << rng.randrange(8)
+        (tmp_path / "packed").write_bytes(some)
+        refused(pieces, tmp_path, "d", tmp_path / "packed", tmp_path / "out")
+
+
 @pytest.mark.parametrize("kind", ["rows", "passes"])
 def test_large_pictures_are_left(capped, usual, tmp_path, kind):
     data = cosines(80, 90) if kind == "rows" else in_passes(80, 90, script=APART)
@@ -283,3 +376,7 @@ def test_made_up_files(small):
     """Every kind of made-up data, in blocks. `python fast/forge.py` runs far more of it."""
     assert forge.run(str(small), 150, 501, limit=60) == []
     assert forge.run(str(small), 60, 502, limit=60, kind="archives") == []
+
+
+def test_made_up_archives_in_pieces(pieces):
+    assert forge.run(str(pieces), 120, 503, limit=60, kind="archives") == []

@@ -1,0 +1,386 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The outside of what the fast engine packs: a file that was cut into blocks, and an archive that was split into parts. This is
+//! what `prototype/fast/blocks.h` checks before it restores any block. What a block holds isn't looked at here.
+//!
+//! The format: "FSTB", the file's length and the number of blocks; for each block its packed length, how many MiB of memory
+//! restoring it takes, and the block, which begins with its length and a checksum of its data; and at the end a checksum of all
+//! those checksums and then of all those numbers of MiB, 4 bytes each. The other numbers have 7 bits in each byte, the lowest
+//! first, and all bytes but the last have 128 added.
+
+ghost { from native.List use drop, take };
+
+/// Where the packed file is read from.
+pub trait Source {
+    /// Its bytes.
+    ghost bytes: { Self → List ℕ };
+    /// Whether nothing can go wrong while it is read.
+    ghost readable: { Self → Bool };
+
+    fn len(&self) -> u64
+        ensures { result ≡ length (bytes self.now) };
+
+    /// The n bytes from `at` on, or as many as there are. `None` if they can't be read.
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>>
+        ensures read { (v : List ℕ) → result ≡ Some v → v ≡ take n (drop at (bytes self.now)) }
+        ensures unread { result ≡ None → readable self.now ≡ false };
+}
+
+/// Why a file is refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// It couldn't be read.
+    Unread,
+    /// It isn't a file in blocks.
+    NotOurs,
+    /// The end is missing.
+    Short,
+    Damaged,
+}
+
+/// Where a block is.
+#[derive(Clone, Copy)]
+pub struct Block {
+    /// Its place in the file that was packed, and how many bytes it has there.
+    pub from: u64,
+    pub length: u64,
+    /// Its place in the packed file, and how many bytes it has there.
+    pub at: u64,
+    pub size: u64,
+    pub sum: u32,
+    /// How many MiB of memory restoring it takes, 2^20 at most.
+    pub mib: u32,
+}
+
+#[derive(Drop)]
+pub struct Table {
+    /// The length of the file that was packed.
+    pub n: u64,
+    pub blocks: Vec<Block>,
+}
+
+/// Where block k begins in a file of n bytes, if it is cut into `count` blocks.
+pub fn from(n: u64, count: u64, k: u64) -> u64
+    requires { (0 < count) × (k ≤ count) }
+    ensures { result ≡ specs.from_k n count k }
+{
+    (n as u128 * k as u128 / count as u128) as u64
+}
+
+/// The number at place `start` of w, and the place after it.
+pub fn number(w: &[u8], start: usize) -> (u64, usize)
+    requires { start ≤ length w.now }
+    ensures value { result.0 ≡ (specs.number (drop start w.now)).v }
+    ensures next { result.1 ≡ start + (specs.number (drop start w.now)).used }
+    ensures within { result.1 ≤ length w.now }
+{
+    let mut v: u64 = 0;
+    let mut s: u32 = 0;
+    let mut i = start;
+    let mut more = true;
+    'bytes: while more && i < w.len() && s < 64 {
+        let c = w[i];
+        v = v + (((c % 128) as u64) << s);
+        s += 7;
+        i += 1;
+        more = c >= 128;
+    }
+    (v, i)
+}
+
+/// 4 bytes as a number, the lowest first.
+pub fn four(w: &[u8], i: usize) -> u32
+    requires { i + 4 ≤ length w.now }
+    ensures { result ≡ specs.four w.now i }
+{
+    (w[i] as u32) + ((w[i + 1] as u32) << 8) + ((w[i + 2] as u32) << 16) + ((w[i + 3] as u32) << 24)
+}
+
+fn mix(h: u64, w: u64) -> u64
+    ensures { result ≡ specs.mix h w }
+{
+    let x = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^ (x >> 32)
+}
+
+fn eight(p: &[u8], i: usize) -> u64
+    requires { i + 8 ≤ length p.now }
+    ensures { result ≡ specs.eight p.now i }
+{
+    (four(p, i) as u64) + ((four(p, i + 4) as u64) << 32)
+}
+
+/// The checksum of the data.
+pub fn check_sum(p: &[u8]) -> u32
+    ensures { result ≡ specs.check_sum p.now }
+{
+    let (mut a, mut b, mut c, mut d) = (p.len() as u64, 1u64, 2u64, 3u64);
+    let mut i: usize = 0;
+    'many: while p.len() - i >= 32 {
+        a = mix(a, eight(p, i));
+        b = mix(b, eight(p, i + 8));
+        c = mix(c, eight(p, i + 16));
+        d = mix(d, eight(p, i + 24));
+        i += 32;
+    }
+    'few: while i < p.len() {
+        a = mix(a, p[i] as u64);
+        i += 1;
+    }
+    (mix(mix(mix(a, b), c), d) % 4294967296) as u32
+}
+
+/// Block k, whose head is the window w at `pos` of a packed file of `len` bytes.
+fn block(w: &[u8], n: u64, count: u64, k: u64, pos: u64, len: u64) -> Result<Block, Fault>
+    requires there { (length w.now ≤ len - pos) × (pos ≤ len) }
+    requires one { k < count }
+    ensures ok { (b : types.Block) → result ≡ Ok b → specs.block n count k pos len w.now ≡ Some b }
+    ensures refused { (f : types.Fault) → result ≡ Err f → specs.block n count k pos len w.now ≡ None }
+    ensures judged { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread }
+{
+    let (size, i) = number(w, 0);
+    let (mib, i) = number(w, i);
+    let at = pos + i as u64;
+    if size < 5 || size >= 1 << 63 || mib > 1 << 20 {
+        return Err(Fault::Damaged);
+    }
+    if size > len - at {
+        return Err(Fault::Short);
+    }
+    let (length, i) = number(w, i);
+    let from_k = from(n, count, k);
+    if length != from(n, count, k + 1) - from_k || w.len() - i < 4 {
+        return Err(Fault::Damaged);
+    }
+    Ok(Block { from: from_k, length, at, size, sum: four(w, i), mib: mib as u32 })
+}
+
+/// What stands before the blocks.
+#[derive(Clone, Copy)]
+struct Head {
+    n: u64,
+    count: u64,
+    /// Where the first block's head begins.
+    pos: u64,
+}
+
+fn head(w: &[u8]) -> Option<Head>
+    ensures { result ≡ specs.head w.now }
+{
+    if w.len() < 4 || w[0] != 70 || w[1] != 83 || w[2] != 84 || w[3] != 66 {
+        return None;
+    }
+    let (n, i) = number(w, 4);
+    let (count, i) = number(w, i);
+    if count < 2 || count > n || n >= 1 << 63 || (n - 1) / count >= 1 << 30 {
+        return None;
+    }
+    Some(Head { n, count, pos: i as u64 })
+}
+
+/// Adds a number to the bytes that the last checksum is made of.
+fn add(sums: &mut Vec<u8>, sum: u32)
+    ensures { sums.new ≡ sums.old ++ specs.bytes4 sum }
+{
+    sums.push((sum % 256) as u8);
+    sums.push((sum / 256 % 256) as u8);
+    sums.push((sum / 65536 % 256) as u8);
+    sums.push((sum / 16777216) as u8);
+}
+
+/// Puts the bytes of `more` behind those of `all`.
+pub fn join(all: &mut Vec<u8>, more: &[u8])
+    ensures { all.new ≡ all.old ++ more.now }
+{
+    for &x in more {
+        all.push(x);
+    }
+}
+
+/// Whether w is just the checksum of `checked`.
+fn closes(w: &[u8], checked: &[u8]) -> bool
+    ensures { result ≡ specs.closes w.now checked.now }
+{
+    w.len() == 4 && four(w, 0) == check_sum(checked)
+}
+
+/// The table of the blocks, if all of them are there, each as long as it should be, and their checksums and numbers of MiB give the
+/// last checksum.
+pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
+    ensures ok { (t : types.Table) → result ≡ Ok t → specs.table (S-Source.bytes s.now) ≡ Some t }
+    ensures refused { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread → specs.table (S-Source.bytes s.now) ≡ None }
+    ensures unread { result ≡ Err types.Unread → S-Source.readable s.now ≡ false }
+{
+    let len = s.len();
+    let w = match s.get(0, 32) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    let h = match head(&w) {
+        Some(h) => h,
+        None => return Err(Fault::NotOurs),
+    };
+    if h.count > len / 6 {
+        return Err(Fault::Short);
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut sums: Vec<u8> = Vec::new();
+    let mut takes: Vec<u8> = Vec::new();
+    let mut pos = h.pos;
+    let mut k: u64 = 0;
+    'blocks: while k < h.count {
+        if len - pos < 6 {
+            return Err(Fault::Short);
+        }
+        let w = match s.get(pos, 32) {
+            Some(w) => w,
+            None => return Err(Fault::Unread),
+        };
+        let b = match block(&w, h.n, h.count, k, pos, len) {
+            Ok(b) => b,
+            Err(f) => return Err(f),
+        };
+        add(&mut sums, b.sum);
+        add(&mut takes, b.mib);
+        blocks.push(b);
+        pos = b.at + b.size;
+        k += 1;
+    }
+    if len - pos < 4 {
+        return Err(Fault::Short);
+    }
+    join(&mut sums, &takes);
+    let w = match s.get(pos, 5) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    if !closes(&w, &sums) {
+        return Err(Fault::Damaged);
+    }
+    Ok(Table { n: h.n, blocks })
+}
+
+/// What unpacks the inside of a block.
+pub trait Inside {
+    ghost gives: { Self → List ℕ → Option (List ℕ) };
+
+    /// `None` if it can't be unpacked.
+    fn unpack(&self, packed: &[u8]) -> Option<Vec<u8>>
+        ensures { result ≡ gives self.now packed.now };
+}
+
+/// The file that was packed. Nothing comes out unless all of it is there, and each block is as long as it should be and has its checksum.
+pub fn restore<S: Source, I: Inside>(s: &S, inside: &I) -> Result<Vec<u8>, Fault>
+    ensures ok { (v : List ℕ) → result ≡ Ok v → specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now) ≡ Some v }
+    ensures refused { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread → specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now) ≡ None }
+    ensures unread { result ≡ Err types.Unread → S-Source.readable s.now ≡ false }
+{
+    let t = match table(s) {
+        Ok(t) => t,
+        Err(f) => return Err(f),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    for &b in &t.blocks {
+        let packed = match s.get(b.at, b.size as usize) {
+            Some(p) => p,
+            None => return Err(Fault::Unread),
+        };
+        let piece = match inside.unpack(&packed) {
+            Some(d) => d,
+            None => return Err(Fault::Damaged),
+        };
+        if piece.len() as u64 != b.length || check_sum(&piece) != b.sum {
+            return Err(Fault::Damaged);
+        }
+        for &x in &piece {
+            out.push(x);
+        }
+    }
+    Ok(out)
+}
+
+/// Some bytes of one part.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub part: usize,
+    pub at: u64,
+    pub n: u64,
+}
+
+/// Where the n bytes from `at` on are, or as many as there are, if parts of these lengths count as one file.
+pub fn pieces(lengths: &[u64], at: u64, n: u64) -> Vec<Piece>
+    ensures { result ≡ specs.pieces 0 lengths.now at n }
+{
+    let mut out: Vec<Piece> = Vec::new();
+    let mut from = at;
+    let mut left = n;
+    let mut part: usize = 0;
+    'parts: while part < lengths.len() {
+        let has = lengths[part];
+        if from >= has {
+            from -= has;
+        } else {
+            let some = if left < has - from { left } else { has - from };
+            if some > 0 {
+                out.push(Piece { part, at: from, n: some });
+            }
+            from = 0;
+            left -= some;
+        }
+        part += 1;
+    }
+    out
+}
+
+/// An archive in parts, in memory, read as one file.
+#[derive(Drop)]
+pub struct Parts {
+    pub parts: Vec<Vec<u8>>,
+    pub lengths: Vec<u64>,
+    pub total: u64,
+    ghost known: { (lengths ≡ specs.sizes parts) × (total ≡ length (specs.joined parts)) },
+}
+
+impl Parts {
+    /// `None` if all parts together are too long for a file.
+    pub fn new(parts: Vec<Vec<u8>>) -> Option<Parts>
+        ensures all { (p : types.Parts) → result ≡ Some p → p.parts ≡ parts }
+        ensures long { result ≡ None → 2 ^ 64 ≤ length (specs.joined parts) }
+    {
+        let mut lengths: Vec<u64> = Vec::new();
+        let mut total: u64 = 0;
+        let mut k: usize = 0;
+        'parts: while k < parts.len() {
+            let n = parts[k].len() as u64;
+            if n > u64::MAX - total {
+                return None;
+            }
+            total += n;
+            lengths.push(n);
+            k += 1;
+        }
+        Some(Parts { parts, lengths, total })
+    }
+}
+
+impl Source for Parts {
+    ghost bytes = { λ (p : types.Parts). specs.joined p.parts };
+    ghost readable = { λ (p : types.Parts). true };
+
+    fn len(&self) -> u64 {
+        self.total
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = Vec::new();
+        let all = pieces(&self.lengths, at, n as u64);
+        for &p in &all {
+            let from = p.at as usize;
+            for &b in &self.parts[p.part][from..from + p.n as usize] {
+                out.push(b);
+            }
+        }
+        Some(out)
+    }
+}

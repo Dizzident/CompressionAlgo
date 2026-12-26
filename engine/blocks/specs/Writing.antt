@@ -1,0 +1,561 @@
+-- What is written in this format is accepted, and the table says what was written.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from Rattle.blocks.specs.Format use
+    Found, Heads, Num, behind, block, bytes4, check_sum, checked, closed, closes, eight, ended, few, fine, follow, four, four-is, from_k, head, heads, joined, many, mix, num, number, ours, restored, sums, table, takes, unpacked, walk, when, window
+from Rattle.blocks.specs.Steps use closes-window, four-drop, restored-is, table-is, walk-next, walk-stop, when-true
+from Rattle.blocks.specs.Theorems use four-cut, from-first, from-last, from-next, judge, judge_head, letters, num-used
+from Rattle.blocks.types use Block, Head, Table
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, drop-append, drop-drop, drop-take, drop_left, drop_of_length-le, get_or, get_or-take, length, length-append, length-drop, length-take, take, take-append, take-append-drop, take_left, take_of_length-le
+from native.Nat use add-mul, div-le_of_le-mul, div-lt_iff_lt-mul, mod-add-div, pow-succ', mul-add, mul-le-mul_left, mul-le-mul_right, mul_assoc, mul_comm, pow-add, zero-mul
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+digit : 0 < 128
+digit = omega
+
+-- A number in at most `fuel` bytes.
+put_in : ℕ → ℕ → List ℕ
+put_in zero v = []
+put_in (suc f) v = cond (leb 128 v) ((v % 128 + 128) ∷ put_in f (v / 128)) [ v ]
+
+pub put : ℕ → List ℕ
+put v = put_in 10 v
+
+picked-true : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+picked-true true x y e = refl
+picked-true false x y e = absurd (cc e)
+
+picked-false : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+picked-false false x y e = refl
+picked-false true x y e = absurd (cc e)
+
+abbrev pub it : ℕ → ℕ → Num
+it v used = record { v = v; used = used }
+
+same-num : (v v' u u' : ℕ) → v ≡ v' → u ≡ u' → it v u ≡ it v' u'
+same-num v v' u u' ev eu = ap (λ x. it x u) ev ∙ ap (it v') eu
+
+num-put : (f s v : ℕ) (rest : List ℕ) → v < 128 ^ f → v * 2 ^ s < 18446744073709551616 →
+    num f s (put_in f v ++ rest) ≡ record { v = v * 2 ^ s; used = length (put_in f v) }
+unfolding num put_in
+num-put zero s v rest lv ls = same-num 0 (v * 2 ^ s) 0 0 (sym (zero-mul (2 ^ s)) ∙ ap (λ x. x * 2 ^ s) (let e : 0 ≡ v = omega lv in e)) refl
+num-put (suc f) s v rest lv ls = go (leb 128 v) refl (λ v lv ls. num-put f (s + 7) v rest lv ls)
+  where
+    go : (b : Bool) → leb 128 v ≡ b →
+        ((v : ℕ) → v < 128 ^ f → v * 2 ^ (s + 7) < 18446744073709551616 → num f (s + 7) (put_in f v ++ rest) ≡ record { v = v * 2 ^ (s + 7); used = length (put_in f v) }) →
+        num (suc f) s (cond b ((v % 128 + 128) ∷ put_in f (v / 128)) [ v ] ++ rest)
+          ≡ record { v = v * 2 ^ s; used = length (cond b ((v % 128 + 128) ∷ put_in f (v / 128)) [ v ]) }
+    go false e ih =
+        let low : v < 128 = (leb-eq-false_iff 128 v).0 e in
+        picked-false (leb 128 v) _ _ e
+          ∙ same-num _ _ 1 1 (ap (λ x. x * 2 ^ s % 18446744073709551616) (let e' : v % 128 ≡ v = omega low in e') ∙ (let e' : v * 2 ^ s % 18446744073709551616 ≡ v * 2 ^ s = omega ls in e')) refl
+    go true e ih =
+        let up : 2 ^ (s + 7) ≡ 2 ^ s * 128 = pow-add 2 s 7 in
+        let digits : v % 128 + 128 * (v / 128) ≡ v = mod-add-div v 128 in
+        let whole : v % 128 * 2 ^ s + v / 128 * (2 ^ s * 128) ≡ v * 2 ^ s =
+              (let e' : v % 128 * 2 ^ s + v / 128 * (2 ^ s * 128) ≡ (v % 128 + 128 * (v / 128)) * 2 ^ s = omega in e') ∙ ap (λ x. x * 2 ^ s) digits in
+        let high : v / 128 * 2 ^ (s + 7) ≡ v / 128 * (2 ^ s * 128) = ap (λ x. v / 128 * x) up in
+        let less : v / 128 < 128 ^ f = (div-lt_iff_lt-mul {x = v} {y = 128 ^ f} digit).1 (omega (lv, pow-succ' 128 f)) in
+        let r = ih (v / 128) less (omega (whole, high, ls)) in
+        let c : (v % 128 + 128) % 128 ≡ v % 128 = omega in
+        picked-true (leb 128 (v % 128 + 128)) _ _ ((leb-eq-true_iff 128 (v % 128 + 128)).1 omega)
+          ∙ same-num _ _ _ _
+              (ap (λ x. x * 2 ^ s % 18446744073709551616 + (num f (s + 7) (put_in f (v / 128) ++ rest)).v) c
+                ∙ ap (λ x. x + (num f (s + 7) (put_in f (v / 128) ++ rest)).v) (let e' : v % 128 * 2 ^ s % 18446744073709551616 ≡ v % 128 * 2 ^ s = omega (whole, ls) in e')
+                ∙ ap (λ x. v % 128 * 2 ^ s + x) (ap (λ (x : Num). x.v) r ∙ high)
+                ∙ whole)
+              (ap (λ (x : Num). 1 + x.used) r ∙ (let e' : 1 + length (put_in f (v / 128)) ≡ suc (length (put_in f (v / 128))) = omega in e'))
+
+put_in-size : (f g v : ℕ) → v < 128 ^ g → 1 ≤ g → length (put_in f v) ≤ g
+unfolding put_in
+put_in-size zero g v lt le = omega
+put_in-size (suc f) g v lt le = go (leb 128 v) refl (λ g v lt le. put_in-size f g v lt le)
+  where
+    go : (b : Bool) → leb 128 v ≡ b → ((g v : ℕ) → v < 128 ^ g → 1 ≤ g → length (put_in f v) ≤ g) →
+        length (cond b ((v % 128 + 128) ∷ put_in f (v / 128)) [ v ]) ≤ g
+    go false e ih = omega le
+    go true e ih = more g lt
+      where
+        more : (g : ℕ) → v < 128 ^ g → suc (length (put_in f (v / 128))) ≤ g
+        more zero lt = absurd (omega (lt, (leb-eq-true_iff 128 v).0 e))
+        more (suc zero) lt = absurd (omega (lt, (leb-eq-true_iff 128 v).0 e))
+        more (suc (suc g)) lt =
+            omega (ih (suc g) (v / 128) ((div-lt_iff_lt-mul {x = v} {y = 128 ^ suc g} digit).1 (omega (lt, pow-succ' 128 (suc g)))) omega)
+
+-- A number that is all there is the same in a window.
+num-wide : (f s m : ℕ) (l : List ℕ) → (num f s l).used ≤ m → num f s (take m l) ≡ num f s l
+unfolding num
+num-wide zero s m l le = refl
+num-wide (suc f) s zero [] le = refl
+num-wide (suc f) s (suc m) [] le = refl
+num-wide (suc f) s zero (c ∷ l) le = absurd (go (leb 128 c) le)
+  where
+    go : (b : Bool) →
+        (cond {A = Num} b (it (c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) l).v) (1 + (num f (s + 7) l).used)) (it (c % 128 * 2 ^ s % 18446744073709551616) 1)).used ≤ 0 → ⊥
+    go true le = omega le
+    go false le = omega le
+num-wide (suc f) s (suc m) (c ∷ l) le = go (leb 128 c) le (num-wide f (s + 7) m l)
+  where
+    go : (b : Bool) →
+        (cond {A = Num} b (it (c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) l).v) (1 + (num f (s + 7) l).used)) (it (c % 128 * 2 ^ s % 18446744073709551616) 1)).used ≤ suc m →
+        ((num f (s + 7) l).used ≤ m → num f (s + 7) (take m l) ≡ num f (s + 7) l) →
+        cond {A = Num} b (it (c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) (take m l)).v) (1 + (num f (s + 7) (take m l)).used)) (it (c % 128 * 2 ^ s % 18446744073709551616) 1)
+          ≡ cond {A = Num} b (it (c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) l).v) (1 + (num f (s + 7) l).used)) (it (c % 128 * 2 ^ s % 18446744073709551616) 1)
+    go true le ih = ap (λ (r : Num). it (c % 128 * 2 ^ s % 18446744073709551616 + r.v) (1 + r.used)) (ih (omega le))
+    go false le ih = refl
+
+pub number-put : (v : ℕ) (rest : List ℕ) → v < 18446744073709551616 → number (put v ++ rest) ≡ it v (length (put v))
+unfolding put
+number-put v rest lt =
+    num-put 10 0 v rest (omega lt) (omega lt) ∙ ap (λ x. it x (length (put_in 10 v))) (let e : v * 2 ^ 0 ≡ v = omega in e)
+
+pub put-size : (g v : ℕ) → v < 128 ^ g → 1 ≤ g → length (put v) ≤ g
+unfolding put
+put-size g v lt le = put_in-size 10 g v lt le
+
+pub put-some : (v : ℕ) → 1 ≤ length (put v)
+unfolding put put_in
+put-some v = go (leb 128 v)
+  where
+    go : (b : Bool) → 1 ≤ length (cond b ((v % 128 + 128) ∷ put_in 9 (v / 128)) [ v ])
+    go true = omega
+    go false = omega
+
+number-wide : (m i : ℕ) (l : List ℕ) → i + (number (drop i l)).used ≤ m → number (drop i (take m l)) ≡ number (drop i l)
+number-wide m i l le = ap number (drop-take i m l) ∙ num-wide 10 0 (m - i) (drop i l) (omega le)
+
+-- ---- what is written
+
+-- A block: how long its data is, their checksum, how much memory it takes, and what packs its data.
+pub record Cell : Type 0 where
+  pub long : ℕ
+  pub sum : ℕ
+  pub mib : ℕ
+  pub inside : List ℕ
+
+abbrev pub body : Cell → List ℕ
+body c = put c.long ++ (bytes4 c.sum ++ c.inside)
+
+abbrev pub cell : Cell → List ℕ
+cell c = put (length (body c)) ++ (put c.mib ++ body c)
+
+pub cells : List Cell → List ℕ
+cells [] = []
+cells (c ∷ cs) = cell c ++ cells cs
+
+pub sums_of : List Cell → List ℕ
+sums_of [] = []
+sums_of (c ∷ cs) = bytes4 c.sum ++ sums_of cs
+
+pub takes_of : List Cell → List ℕ
+takes_of [] = []
+takes_of (c ∷ cs) = bytes4 c.mib ++ takes_of cs
+
+abbrev pub checked_of : List Cell → List ℕ
+checked_of cs = sums_of cs ++ takes_of cs
+
+pub written : ℕ → List Cell → List ℕ
+written n cs = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ (put (length cs) ++ (cells cs ++ bytes4 (check_sum (checked_of cs)))))
+
+-- What a writer has to keep: each block is as long as its share of the file, and its numbers are those of a checksum and of a memory.
+abbrev pub Fit : ℕ → ℕ → ℕ → List Cell → Type 0
+Fit n count k [] = ⊤
+Fit n count k (c ∷ cs) =
+    ((c.long ≡ from_k n count (k + 1) - from_k n count k) × (c.sum < 4294967296) × (c.mib ≤ 1048576) × (length (body c) < 9223372036854775808))
+      × Fit n count (k + 1) cs
+
+-- Where the blocks then are.
+abbrev pub place : ℕ → ℕ → ℕ → ℕ → Cell → Block
+place n count k pos c =
+    record {
+      from = from_k n count k;
+      length = c.long;
+      at = pos + (length (put (length (body c))) + length (put c.mib));
+      size = length (body c);
+      sum = c.sum;
+      mib = c.mib;
+    }
+
+pub places : ℕ → ℕ → ℕ → ℕ → List Cell → List Block
+places n count k pos [] = []
+places n count k pos (c ∷ cs) = place n count k pos c ∷ places n count (k + 1) (pos + length (cell c)) cs
+
+-- The heads of a written block, as far as the window goes.
+abbrev heads_of : Cell → Heads
+heads_of c =
+    record {
+      size = length (body c);
+      mib = c.mib;
+      inner = length (put (length (body c))) + length (put c.mib);
+      whole = c.long;
+      next = length (put (length (body c))) + length (put c.mib) + length (put c.long);
+    }
+
+abbrev three : Num → Num → Num → Heads
+three a b c = record { size = a.v; mib = b.v; inner = a.used + b.used; whole = c.v; next = a.used + b.used + c.used }
+
+heads-wide : (m : ℕ) (l : List ℕ) → (heads l).next ≤ m → heads (take m l) ≡ heads l
+heads-wide m l le =
+    let w = take m l in
+    let a = number l in
+    let b = number (drop a.used l) in
+    ap (λ a. three a (number (drop a.used w)) (number (drop (a.used + (number (drop a.used w)).used) w))) (number-wide m 0 l (omega le))
+      ∙ ap (λ b. three a b (number (drop (a.used + b.used) w))) (number-wide m a.used l (omega le))
+      ∙ ap (three a b) (number-wide m (a.used + b.used) l (omega le))
+
+heads-three : (x y z : ℕ) (r : List ℕ) → x < 18446744073709551616 → y < 18446744073709551616 → z < 18446744073709551616 →
+    heads (put x ++ (put y ++ (put z ++ r))) ≡ three (it x (length (put x))) (it y (length (put y))) (it z (length (put z)))
+heads-three x y z r lx ly lz =
+    let l = put x ++ (put y ++ (put z ++ r)) in
+    let one : drop (length (put x)) l ≡ put y ++ (put z ++ r) = drop_left (put x) (put y ++ (put z ++ r)) in
+    let two : drop (length (put x) + length (put y)) l ≡ put z ++ r =
+          sym (drop-drop (length (put y)) (length (put x)) l) ∙ ap (drop (length (put y))) one ∙ drop_left (put y) (put z ++ r) in
+    ap (λ a. three a (number (drop a.used l)) (number (drop (a.used + (number (drop a.used l)).used) l))) (number-put x (put y ++ (put z ++ r)) lx)
+      ∙ ap (λ b. three (it x (length (put x))) b (number (drop (length (put x) + b.used) l))) (ap number one ∙ number-put y (put z ++ r) ly)
+      ∙ ap (three (it x (length (put x))) (it y (length (put y)))) (ap number two ∙ number-put z r lz)
+
+cell-is : (c : Cell) (tail : List ℕ) →
+    cell c ++ tail ≡ put (length (body c)) ++ (put c.mib ++ (put c.long ++ (bytes4 c.sum ++ (c.inside ++ tail))))
+cell-is c tail =
+    append_assoc (put (length (body c))) (put c.mib ++ body c) tail
+      ∙ ap (λ x. put (length (body c)) ++ x)
+          (append_assoc (put c.mib) (body c) tail
+            ∙ ap (λ x. put c.mib ++ x)
+                (append_assoc (put c.long) (bytes4 c.sum ++ c.inside) tail ∙ ap (λ x. put c.long ++ x) (append_assoc (bytes4 c.sum) c.inside tail)))
+
+heads-written : (c : Cell) (tail : List ℕ) → c.long < 18446744073709551616 → c.mib ≤ 1048576 → length (body c) < 9223372036854775808 →
+    heads (cell c ++ tail) ≡ heads_of c
+heads-written c tail ll lm lb =
+    ap heads (cell-is c tail) ∙ heads-three (length (body c)) c.mib c.long (bytes4 c.sum ++ (c.inside ++ tail)) (omega lb) (omega lm) ll
+
+pub four-bytes : (s : ℕ) (rest : List ℕ) → s < 4294967296 → four (bytes4 s ++ rest) 0 ≡ s
+four-bytes s rest lt = four-is (bytes4 s ++ rest) 0 ∙ (let e : s % 256 + s / 256 % 256 * 256 + s / 65536 % 256 * 65536 + s / 16777216 * 16777216 ≡ s = omega lt in e)
+
+block-written : (n count k pos len : ℕ) (c : Cell) (tail : List ℕ) →
+    c.long ≡ from_k n count (k + 1) - from_k n count k → c.long < 34359738368 → c.sum < 4294967296 → c.mib ≤ 1048576 → length (body c) < 9223372036854775808 →
+    length (cell c) ≤ len - pos → block n count k pos len (take 32 (cell c ++ tail)) ≡ Some (place n count k pos c)
+block-written n count k pos len c tail share ll ls lm lb room =
+    let l = cell c ++ tail in
+    let w = take 32 l in
+    let h = heads_of c in
+    let sa : length (put (length (body c))) ≤ 9 = put-size 9 (length (body c)) (omega lb) omega in
+    let sb : length (put c.mib) ≤ 3 = put-size 3 c.mib (omega lm) omega in
+    let sc : length (put c.long) ≤ 5 = put-size 5 c.long (omega ll) omega in
+    let known : heads l ≡ h = heads-written c tail (omega ll) lm lb in
+    let hw : heads w ≡ h = heads-wide 32 l (omega (ap (λ h. h.next) known, sa, sb, sc)) ∙ known in
+    let size_body : length (body c) ≡ length (put c.long) + (4 + length c.inside) = omega (length-append (put c.long) (bytes4 c.sum ++ c.inside)) in
+    let size_cell : length (cell c) ≡ length (put (length (body c))) + (length (put c.mib) + length (body c)) =
+          length-append (put (length (body c))) (put c.mib ++ body c) ∙ ap (λ n. length (put (length (body c))) + n) (length-append (put c.mib) (body c)) in
+    let size_l : length l ≡ length (cell c) + length tail = length-append (cell c) tail in
+    let long : h.next + 4 ≤ length w = omega (length-take 32 l, size_l, size_cell, size_body, sa, sb, sc) in
+    let behind_heads : drop h.next l ≡ bytes4 c.sum ++ (c.inside ++ tail) =
+          ap (drop h.next) (cell-is c tail)
+            ∙ sym (drop-drop (length (put c.long)) (length (put (length (body c))) + length (put c.mib)) _)
+            ∙ ap (drop (length (put c.long)))
+                (sym (drop-drop (length (put c.mib)) (length (put (length (body c)))) _)
+                  ∙ ap (drop (length (put c.mib))) (drop_left (put (length (body c))) _)
+                  ∙ drop_left (put c.mib) _)
+            ∙ drop_left (put c.long) _ in
+    let summed : four w h.next ≡ c.sum =
+          four-cut 32 h.next l long
+            ∙ ap (four l) (let e : h.next ≡ h.next + 0 = omega in e)
+            ∙ sym (four-drop l h.next 0)
+            ∙ ap (λ x. four x 0) behind_heads
+            ∙ four-bytes c.sum (c.inside ++ tail) ls in
+    let one = put-some c.long in
+    ap (λ h. judge n count k pos len h (length w) (four w h.next)) hw
+      ∙ ap (judge n count k pos len h (length w)) summed
+      ∙ when-true (leb 5 h.size && ltb h.size 9223372036854775808) _
+          (ap (λ b. b && ltb h.size 9223372036854775808) ((leb-eq-true_iff 5 h.size).1 (omega (size_body, one))) ∙ (ltb-eq-true_iff h.size 9223372036854775808).1 lb)
+      ∙ when-true _ _ ((leb-eq-true_iff h.mib 1048576).1 lm)
+      ∙ when-true _ _ ((leb-eq-true_iff h.size (len - (pos + h.inner))).1 (omega (room, size_cell)))
+      ∙ when-true _ _ ((eqb-eq-true_iff h.whole (from_k n count (k + 1) - from_k n count k)).1 share)
+      ∙ when-true _ _ ((leb-eq-true_iff 4 (length w - h.next)).1 (omega long))
+
+-- ---- all blocks, and the file
+
+pub walk-written : (n count k pos : ℕ) (l : List ℕ) (cs : List Cell) (tail : List ℕ) → 0 < count → count ≤ n → (n - 1) / count < 1073741824 →
+    drop pos l ≡ cells cs ++ tail → pos ≤ length l → Fit n count k cs →
+    walk n count (length cs) k pos l ≡ Some (record { blocks = places n count k pos cs; pos = pos + length (cells cs) })
+unfolding cells places
+walk-written n count k pos l [] tail lt le small e within fit =
+    walk-stop n count k pos l ∙ ap (λ p. Some (record { blocks = []; pos = p })) (let e : pos ≡ pos + 0 = omega in e)
+walk-written n count k pos l (c ∷ cs) tail lt le small e within fit =
+    let rest = cells cs ++ tail in
+    let here : drop pos l ≡ cell c ++ rest = e ∙ append_assoc (cell c) (cells cs) tail in
+    let room : length l - pos ≡ length (cell c) + length rest =
+          sym (length-drop pos l) ∙ ap length here ∙ length-append (cell c) rest in
+    let size_body : length (body c) ≡ length (put c.long) + (4 + length c.inside) = omega (length-append (put c.long) (bytes4 c.sum ++ c.inside)) in
+    let size_cell : length (cell c) ≡ length (put (length (body c))) + (length (put c.mib) + length (body c)) =
+          length-append (put (length (body c))) (put c.mib ++ body c) ∙ ap (λ n. length (put (length (body c))) + n) (length-append (put c.mib) (body c)) in
+    let least = put-some c.long in
+    let b = place n count k pos c in
+    let next : b.at + b.size ≡ pos + length (cell c) = omega size_cell in
+    let is : block n count k pos (length l) (window pos l) ≡ Some b =
+          ap (λ x. block n count k pos (length l) (take 32 x)) here
+            ∙ block-written n count k pos (length l) c rest fit.0.0 (omega (fit.0.0, from-next n count k lt le, small)) fit.0.1 fit.0.2 fit.0.3 (omega room) in
+    let after : drop (pos + length (cell c)) l ≡ rest =
+          sym (drop-drop (length (cell c)) pos l) ∙ ap (drop (length (cell c))) here ∙ drop_left (cell c) rest in
+    let ih = walk-written n count (k + 1) (pos + length (cell c)) l cs tail lt le small after (omega (room, within)) fit.1 in
+    walk-next n count (length cs) k pos l
+      ∙ when-true _ _ ((leb-eq-true_iff 6 (length l - pos)).1 (omega (room, size_cell, size_body, least, put-some c.mib, put-some (length (body c)))))
+      ∙ ap (λ x. follow x (λ b. behind [ b ] (walk n count (length cs) (k + 1) (b.at + b.size) l))) is
+      ∙ ap (λ p. behind [ b ] (walk n count (length cs) (k + 1) p l)) next
+      ∙ ap (behind [ b ]) ih
+      ∙ ap (λ p. Some (record { blocks = b ∷ places n count (k + 1) (pos + length (cell c)) cs; pos = p }))
+          (let e : pos + length (cell c) + length (cells cs) ≡ pos + length (cell c ++ cells cs) = omega (length-append (cell c) (cells cs)) in e)
+
+cells-size : (cs : List Cell) → 6 * length cs ≤ length (cells cs)
+unfolding cells
+cells-size [] = omega
+cells-size (c ∷ cs) =
+    omega
+      (cells-size cs, length-append (cell c) (cells cs), length-append (put (length (body c))) (put c.mib ++ body c), length-append (put c.mib) (body c),
+       length-append (put c.long) (bytes4 c.sum ++ c.inside), put-some c.long, put-some c.mib, put-some (length (body c)))
+
+sums-written : (n count k pos : ℕ) (cs : List Cell) → sums (places n count k pos cs) ≡ sums_of cs
+unfolding places sums_of
+sums-written n count k pos [] = refl
+sums-written n count k pos (c ∷ cs) = ap (λ x. bytes4 c.sum ++ x) (sums-written n count (k + 1) (pos + length (cell c)) cs)
+
+takes-written : (n count k pos : ℕ) (cs : List Cell) → takes (places n count k pos cs) ≡ takes_of cs
+unfolding places takes_of
+takes-written n count k pos [] = refl
+takes-written n count k pos (c ∷ cs) = ap (λ x. bytes4 c.mib ++ x) (takes-written n count (k + 1) (pos + length (cell c)) cs)
+
+checked-written : (n count k pos : ℕ) (cs : List Cell) → checked (places n count k pos cs) ≡ checked_of cs
+checked-written n count k pos cs =
+    ap (λ x. x ++ takes (places n count k pos cs)) (sums-written n count k pos cs) ∙ ap (λ x. sums_of cs ++ x) (takes-written n count k pos cs)
+
+pub sum-small : (f a b c d : ℕ) (l : List ℕ) → many f a b c d l < 4294967296
+unfolding many
+sum-small zero a b c d l = omega
+sum-small (suc f) a b c d l = go (leb 32 (length l)) (sum-small f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l))
+  where
+    go : (t : Bool) → many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l) < 4294967296 →
+        cond t (many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l)) (ended (few a l) b c d) < 4294967296
+    go true ih = ih
+    go false ih = omega
+
+written-from : (n : ℕ) (cs : List Cell) →
+    drop (4 + length (put n) + length (put (length cs))) (written n cs) ≡ cells cs ++ bytes4 (check_sum (checked_of cs))
+unfolding written
+written-from n cs =
+    let count = length cs in
+    let more = cells cs ++ bytes4 (check_sum (checked_of cs)) in
+    let l = written n cs in
+    let d4 : drop 4 l ≡ put n ++ (put count ++ more) = refl in
+    let d5 : drop (4 + length (put n)) l ≡ put count ++ more =
+          sym (drop-drop (length (put n)) 4 l) ∙ ap (drop (length (put n))) d4 ∙ drop_left (put n) (put count ++ more) in
+    sym (drop-drop (length (put count)) (4 + length (put n)) l) ∙ ap (drop (length (put count))) d5 ∙ drop_left (put count) more
+
+pub table-written : (n : ℕ) (cs : List Cell) → 2 ≤ length cs → length cs ≤ n → n < 9223372036854775808 → (n - 1) / length cs < 1073741824 →
+    Fit n (length cs) 0 cs →
+    table (written n cs) ≡ Some (record { n = n; blocks = places n (length cs) 0 (4 + length (put n) + length (put (length cs))) cs })
+unfolding written
+table-written n cs two le ln small fit =
+    let count = length cs in
+    let chk = check_sum (checked_of cs) in
+    let more = cells cs ++ bytes4 chk in
+    let l = written n cs in
+    let start = 4 + length (put n) + length (put count) in
+    let h : Head = record { n = n; count = count; pos = start } in
+    let d4 : drop 4 l ≡ put n ++ (put count ++ more) = refl in
+    let d5 : drop (4 + length (put n)) l ≡ put count ++ more =
+          sym (drop-drop (length (put n)) 4 l) ∙ ap (drop (length (put n))) d4 ∙ drop_left (put n) (put count ++ more) in
+    let here : drop start l ≡ more = written-from n cs in
+    let size : length l ≡ start + length (cells cs) + 4 =
+          omega (length-append (put n) (put count ++ more), length-append (put count) more, length-append (cells cs) (bytes4 chk)) in
+    let w = take 32 l in
+    let sn : length (put n) ≤ 9 = put-size 9 n (omega ln) omega in
+    let sc : length (put count) ≤ 9 = put-size 9 count (omega (le, ln)) omega in
+    let na : number (drop 4 l) ≡ it n (length (put n)) = number-put n (put count ++ more) (omega ln) in
+    let nb : number (drop (4 + length (put n)) l) ≡ it count (length (put count)) = ap number d5 ∙ number-put count more (omega (le, ln)) in
+    let wa : number (drop 4 w) ≡ it n (length (put n)) = number-wide 32 4 l (omega (ap (λ (x : Num). x.used) na, sn)) ∙ na in
+    let wb : number (drop (4 + length (put n)) w) ≡ it count (length (put count)) =
+          number-wide 32 (4 + length (put n)) l (omega (ap (λ (x : Num). x.used) nb, sn, sc)) ∙ nb in
+    let own : ours w ≡ true = ap (λ b. b && true) ((leb-eq-true_iff 4 (length w)).1 (omega (length-take 32 l, size))) in
+    let good : fine n count ≡ true =
+          ap (λ b. b && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 1073741824))) ((leb-eq-true_iff 2 count).1 two)
+            ∙ ap (λ b. b && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 1073741824)) ((leb-eq-true_iff count n).1 le)
+            ∙ ap (λ b. b && ltb ((n - 1) / count) 1073741824) ((ltb-eq-true_iff n 9223372036854775808).1 ln)
+            ∙ (ltb-eq-true_iff ((n - 1) / count) 1073741824).1 small in
+    let hd : head (window 0 l) ≡ Some h =
+          ap (λ a. judge_head (ours w) a (number (drop (4 + a.used) w))) wa
+            ∙ ap (judge_head (ours w) (it n (length (put n)))) wb
+            ∙ when-true (ours w) _ own
+            ∙ when-true (fine n count) _ good in
+    let found : Found = record { blocks = places n count 0 start cs; pos = start + length (cells cs) } in
+    let wk : walk n count count 0 start l ≡ Some found =
+          walk-written n count 0 start l cs (bytes4 chk) (omega two) le small here (omega size) fit in
+    let shut : closes (drop found.pos l) (checked found.blocks) ≡ true =
+          ap (λ x. closes x (checked found.blocks))
+              (sym (drop-drop (length (cells cs)) start l) ∙ ap (drop (length (cells cs))) here ∙ drop_left (cells cs) (bytes4 chk))
+            ∙ ap (closes (bytes4 chk)) (checked-written n count 0 start cs)
+            ∙ (eqb-eq-true_iff (four (bytes4 chk) 0) chk).1 (four-bytes chk [] (sum-small (length (checked_of cs)) (length (checked_of cs)) 1 2 3 (checked_of cs))) in
+    table-is l h hd
+      ∙ when-true _ _ ((leb-eq-true_iff count (length l / 6)).1 (omega (size, cells-size cs)))
+      ∙ ap (λ x. follow x (closed n l)) wk
+      ∙ when-true _ _ shut
+
+-- ---- the whole way there and back, for whatever packs the inside of a block
+
+-- `pack` packs a block's data, and `memory` says how many MiB restoring it takes.
+abbrev pub cell_of : (List ℕ → List ℕ) → (List ℕ → ℕ) → List ℕ → Cell
+cell_of pack memory d = record { long = length d; sum = check_sum d; mib = memory d; inside = pack d }
+
+abbrev pub share : ℕ → ℕ → ℕ → List ℕ → List ℕ
+share n count k file = take (from_k n count (k + 1) - from_k n count k) (drop (from_k n count k) file)
+
+-- Block k and those behind it, as many as `left`.
+pub shares : ℕ → ℕ → ℕ → ℕ → List ℕ → List (List ℕ)
+shares zero n count k file = []
+shares (suc left) n count k file = share n count k file ∷ shares left n count (k + 1) file
+
+pub cells_of : (List ℕ → List ℕ) → (List ℕ → ℕ) → List (List ℕ) → List Cell
+cells_of pack memory [] = []
+cells_of pack memory (d ∷ ds) = cell_of pack memory d ∷ cells_of pack memory ds
+
+-- A file in `count` blocks.
+abbrev pub packed : (List ℕ → List ℕ) → (List ℕ → ℕ) → ℕ → List ℕ → List ℕ
+packed pack memory count file = written (length file) (cells_of pack memory (shares count (length file) count 0 file))
+
+-- That each block's data comes back from what `pack` makes of it, for data of up to 1 GiB.
+pub record Undoes (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) : Type 0 where
+  pub back : (d : List ℕ) → length d ≤ 1073741824 → gives (body (cell_of pack memory d)) ≡ Some d
+  pub least : (d : List ℕ) → memory d ≤ 1048576
+  pub short : (d : List ℕ) → length d ≤ 1073741824 → length (body (cell_of pack memory d)) < 9223372036854775808
+
+from-in : (n count k : ℕ) → 0 < count → k ≤ count → from_k n count k ≤ n
+from-in n count k lt le = div-le_of_le-mul count (omega (mul-le-mul_left n le, mul_comm n count))
+
+share-size : (count k : ℕ) (file : List ℕ) → 0 < count → k < count →
+    length (share (length file) count k file) ≡ from_k (length file) count (k + 1) - from_k (length file) count k
+share-size count k file lt less =
+    let n = length file in
+    omega
+      (from-in n count (k + 1) lt (omega less), length-take (from_k n count (k + 1) - from_k n count k) (drop (from_k n count k) file),
+       length-drop (from_k n count k) file)
+
+cells_of-length : (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (left n count k : ℕ) (file : List ℕ) →
+    length (cells_of pack memory (shares left n count k file)) ≡ left
+unfolding cells_of shares
+cells_of-length pack memory zero n count k file = refl
+cells_of-length pack memory (suc left) n count k file =
+    omega (cells_of-length pack memory left n count (k + 1) file)
+
+shares-fit : (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (left count k : ℕ) (file : List ℕ) →
+    Undoes gives pack memory → 0 < count → count ≤ length file → (length file - 1) / count < 1073741824 → k + left ≡ count →
+    Fit (length file) count k (cells_of pack memory (shares left (length file) count k file))
+unfolding cells_of shares
+shares-fit gives pack memory zero count k file u lt le small e = tt
+shares-fit gives pack memory (suc left) count k file u lt le small e =
+    let d = share (length file) count k file in
+    let size = share-size count k file lt (omega e) in
+    let few : length d ≤ 1073741824 = omega (size, from-next (length file) count k lt le, small) in
+    ((size, sum-small (length d) (length d) 1 2 3 d, u.least d, u.short d few), shares-fit gives pack memory left count (k + 1) file u lt le small (omega e))
+
+shares-joined : (left count k : ℕ) (file : List ℕ) → 0 < count → count ≤ length file → k + left ≡ count →
+    joined (shares left (length file) count k file) ≡ drop (from_k (length file) count k) file
+unfolding joined shares
+shares-joined zero count k file lt le e =
+    let all : from_k (length file) count k ≡ length file = ap (from_k (length file) count) (let e' : k ≡ count = omega e in e') ∙ from-last (length file) count lt in
+    sym (drop_of_length-le file (let e' : length file ≤ from_k (length file) count k = omega all in e'))
+shares-joined (suc left) count k file lt le e =
+    let a = from_k (length file) count k in
+    let b = from_k (length file) count (k + 1) in
+    ap (λ x. share (length file) count k file ++ x)
+        (shares-joined left count (k + 1) file lt le (omega e)
+          ∙ ap (λ i. drop i file) (let e' : b ≡ a + (b - a) = omega (from-next (length file) count k lt le) in e')
+          ∙ sym (drop-drop (b - a) a file))
+      ∙ take-append-drop (b - a) (drop a file)
+
+-- What `restore` finds in the blocks that were written.
+abbrev Small : List (List ℕ) → Type 0
+Small [] = ⊤
+Small (d ∷ ds) = (length d ≤ 1073741824) × Small ds
+
+shares-small : (left count k : ℕ) (file : List ℕ) → 0 < count → count ≤ length file → (length file - 1) / count < 1073741824 → k + left ≡ count →
+    Small (shares left (length file) count k file)
+unfolding shares
+shares-small zero count k file lt le small e = tt
+shares-small (suc left) count k file lt le small e =
+    (omega (share-size count k file lt (omega e), from-next (length file) count k lt le, small), shares-small left count (k + 1) file lt le small (omega e))
+
+unpacked-written : (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (n count k pos : ℕ) (l : List ℕ) (ds : List (List ℕ))
+    (tail : List ℕ) → Undoes gives pack memory → Small ds → drop pos l ≡ cells (cells_of pack memory ds) ++ tail →
+    unpacked gives l (places n count k pos (cells_of pack memory ds)) ≡ Some (joined ds)
+unfolding unpacked places cells cells_of joined
+unpacked-written gives pack memory n count k pos l [] tail u small e = refl
+unpacked-written gives pack memory n count k pos l (d ∷ ds) tail u small e =
+    let c = cell_of pack memory d in
+    let cs = cells_of pack memory ds in
+    let rest = cells cs ++ tail in
+    let A = put (length (body c)) in
+    let B = put c.mib in
+    let here : drop pos l ≡ cell c ++ rest = e ∙ append_assoc (cell c) (cells cs) tail in
+    let apart : cell c ++ rest ≡ A ++ (B ++ (body c ++ rest)) =
+          append_assoc A (B ++ body c) rest ∙ ap (λ x. A ++ x) (append_assoc B (body c) rest) in
+    let inner : drop (pos + (length A + length B)) l ≡ body c ++ rest =
+          sym (drop-drop (length A + length B) pos l)
+            ∙ ap (drop (length A + length B)) (here ∙ apart)
+            ∙ sym (drop-drop (length B) (length A) (A ++ (B ++ (body c ++ rest))))
+            ∙ ap (drop (length B)) (drop_left A (B ++ (body c ++ rest)))
+            ∙ drop_left B (body c ++ rest) in
+    let back : gives (take (length (body c)) (drop (pos + (length A + length B)) l)) ≡ Some d =
+          ap (λ x. gives (take (length (body c)) x)) inner ∙ ap gives (take_left (body c) rest) ∙ u.back d small.0 in
+    let after : drop (pos + length (cell c)) l ≡ rest =
+          sym (drop-drop (length (cell c)) pos l) ∙ ap (drop (length (cell c))) here ∙ drop_left (cell c) rest in
+    let ih = unpacked-written gives pack memory n count (k + 1) (pos + length (cell c)) l ds tail u small.1 after in
+    ap (λ x. follow x (λ d'. when (eqb (length d') (length d) && eqb (check_sum d') (check_sum d))
+          (follow (unpacked gives l (places n count (k + 1) (pos + length (cell c)) cs)) (λ r. Some (d' ++ r))))) back
+      ∙ when-true _ _
+          (ap (λ t. t && eqb (check_sum d) (check_sum d)) ((eqb-eq-true_iff (length d) (length d)).1 refl) ∙ (eqb-eq-true_iff (check_sum d) (check_sum d)).1 refl)
+      ∙ ap (λ x. follow x (λ r. Some (d ++ r))) ih
+
+pub round_trip : (gives : List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (count : ℕ) (file : List ℕ) →
+    Undoes gives pack memory → 2 ≤ count → count ≤ length file → length file < 9223372036854775808 → (length file - 1) / count < 1073741824 →
+    restored gives (packed pack memory count file) ≡ Some file
+round_trip gives pack memory count file u two le long small =
+    let n = length file in
+    let ds = shares count n count 0 file in
+    let cs = cells_of pack memory ds in
+    let same : length cs ≡ count = cells_of-length pack memory count n count 0 file in
+    let lt : 0 < count = omega two in
+    let fit : Fit n (length cs) 0 cs =
+          subst (λ m. Fit n m 0 cs) (sym same) (shares-fit gives pack memory count count 0 file u lt le small (let e : 0 + count ≡ count = omega in e)) in
+    let start = 4 + length (put n) + length (put (length cs)) in
+    let t : Table = record { n = n; blocks = places n (length cs) 0 start cs } in
+    let tw : table (written n cs) ≡ Some t =
+          table-written n cs (omega (two, same)) (omega (le, same)) long (subst (λ m. (n - 1) / m < 1073741824) (sym same) small) fit in
+    restored-is gives (written n cs) t tw
+      ∙ unpacked-written gives pack memory n (length cs) 0 start (written n cs) ds (bytes4 (check_sum (checked_of cs))) u
+          (shares-small count count 0 file lt le small (let e : 0 + count ≡ count = omega in e)) (written-from n cs)
+      ∙ ap Some
+          (shares-joined count count 0 file lt le (let e : 0 + count ≡ count = omega in e) ∙ ap (λ i. drop i file) (from-first n count))
+
+-- An example: data that is stored as it is.
+pub stored : List ℕ → Option (List ℕ)
+stored w = Some (drop ((number w).used + 4) w)
+
+pub stored-back : Undoes stored (λ d. d) (λ d. 1)
+unfolding stored
+stored-back =
+    record {
+      back = λ d le.
+        let w = body (cell_of (λ d. d) (λ d. 1) d) in
+        let size : (number w).used ≡ length (put (length d)) =
+              ap (λ (x : Num). x.used) (number-put (length d) (bytes4 (check_sum d) ++ d) (omega le)) in
+        ap Some
+          (ap (λ n. drop (n + 4) w) size
+            ∙ sym (drop-drop 4 (length (put (length d))) w)
+            ∙ ap (drop 4) (drop_left (put (length d)) (bytes4 (check_sum d) ++ d)));
+      least = λ d. omega;
+      short = λ d le.
+        omega (le, length-append (put (length d)) (bytes4 (check_sum d) ++ d), put-size 10 (length d) (omega le) omega);
+    }

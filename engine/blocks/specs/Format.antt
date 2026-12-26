@@ -1,0 +1,242 @@
+-- The outside of what the fast engine packs, prototype/fast/blocks.h: where the blocks of a file are, and where the parts of an
+-- archive are.
+
+from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from Rattle.blocks.types use Block, Head, Piece, Table
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use
+    add-mul, div-mul-le_self, le_trans, mod-add-div, mod-lt, mul-add, mul-le-mul_left, mul-le-mul_right, mul_assoc, mul_comm, pow-add, pow-le-pow_right, pow-succ'
+from native.List use drop, drop-append, drop-eq-get_or-cons, drop-append_of_le, drop-drop, drop-nil, drop-take, drop_of_length-le, get_or, length, length-append, length-drop, length-take, take, take-append, take-nil, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the blocks of a file
+
+-- Where block k begins in a file of n bytes that is cut into `count`.
+abbrev pub from_k : ℕ → ℕ → ℕ → ℕ
+from_k n count k = n * k / count
+
+-- ---- numbers of 7 bits a byte
+
+pub record Num : Type 0 where
+  pub v : ℕ
+  pub used : ℕ
+
+-- At most `fuel` bytes, of which the first counts 2^s.
+unfoldable pub num : ℕ → ℕ → List ℕ → Num
+num zero s l = record { v = 0; used = 0 }
+num (suc f) s [] = record { v = 0; used = 0 }
+num (suc f) s (c ∷ l) =
+    cond (leb 128 c)
+      (record { v = c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) l).v; used = 1 + (num f (s + 7) l).used })
+      (record { v = c % 128 * 2 ^ s % 18446744073709551616; used = 1 })
+
+abbrev pub number : List ℕ → Num
+number l = num 10 0 l
+
+-- ---- the checksum
+
+abbrev pub byte_at : List ℕ → ℕ → ℕ
+byte_at l i = get_or l i 0
+
+-- 4 bytes at i as a number, the lowest first.
+pub four : List ℕ → ℕ → ℕ
+four l i = byte_at l i + byte_at l (i + 1) * 256 + byte_at l (i + 2) * 65536 + byte_at l (i + 3) * 16777216
+
+pub four-is : (l : List ℕ) (i : ℕ) →
+    four l i ≡ byte_at l i + byte_at l (i + 1) * 256 + byte_at l (i + 2) * 65536 + byte_at l (i + 3) * 16777216
+unfolding four
+four-is l i = refl
+
+pub eight : List ℕ → ℕ → ℕ
+eight l i = four l i + four l (i + 4) * 4294967296
+
+pub eight-is : (l : List ℕ) (i : ℕ) → eight l i ≡ four l i + four l (i + 4) * 4294967296
+unfolding eight
+eight-is l i = refl
+
+abbrev pub mixed : ℕ → ℕ
+mixed x = bit_xor x (x / 4294967296)
+
+pub mix : ℕ → ℕ → ℕ
+mix h w = mixed (bit_xor h w * 11400714819323198485 % 18446744073709551616)
+
+pub mix-is : (h w : ℕ) → mix h w ≡ mixed (bit_xor h w * 11400714819323198485 % 18446744073709551616)
+unfolding mix
+mix-is h w = refl
+
+unfoldable pub few : ℕ → List ℕ → ℕ
+few a [] = a
+few a (x ∷ l) = few (mix a x) l
+
+abbrev pub ended : ℕ → ℕ → ℕ → ℕ → ℕ
+ended a b c d = mix (mix (mix a b) c) d % 4294967296
+
+-- 32 bytes at a time, as long as there are as many, then byte by byte.
+unfoldable pub many : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ
+many zero a b c d l = ended (few a l) b c d
+many (suc f) a b c d l =
+    cond (leb 32 (length l))
+      (many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l))
+      (ended (few a l) b c d)
+
+abbrev pub check_sum : List ℕ → ℕ
+check_sum l = many (length l) (length l) 1 2 3 l
+
+-- ---- the table
+
+abbrev pub when {ℓ} : {A : Type ℓ} → Bool → Option A → Option A
+when b x = cond b x None
+
+abbrev pub follow {ℓ} : {A B : Type ℓ} → Option A → (A → Option B) → Option B
+follow (Some a) f = f a
+follow None f = None
+
+-- What is read at once.
+abbrev pub window : ℕ → List ℕ → List ℕ
+window pos l = take 32 (drop pos l)
+
+-- The three numbers before a block's checksum, and where the block and the checksum begin.
+pub record Heads : Type 0 where
+  pub size : ℕ
+  pub mib : ℕ
+  pub inner : ℕ
+  pub whole : ℕ
+  pub next : ℕ
+
+abbrev pub heads : List ℕ → Heads
+heads w =
+    let a = number w in
+    let b = number (drop a.used w) in
+    let c = number (drop (a.used + b.used) w) in
+    record { size = a.v; mib = b.v; inner = a.used + b.used; whole = c.v; next = a.used + b.used + c.used }
+
+-- Block k, whose head w stands at `pos` of a packed file of `len` bytes.
+abbrev pub block : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Block
+block n count k pos len w =
+    let h = heads w in
+    when (leb 5 h.size && ltb h.size 9223372036854775808)
+      (when (leb h.mib 1048576)
+        (when (leb h.size (len - (pos + h.inner)))
+          (when (eqb h.whole (from_k n count (k + 1) - from_k n count k))
+            (when (leb 4 (length w - h.next))
+              (Some
+                (record {
+                  from = from_k n count k;
+                  length = h.whole;
+                  at = pos + h.inner;
+                  size = h.size;
+                  sum = four w h.next;
+                  mib = h.mib;
+                }))))))
+
+pub record Found : Type 0 where
+  pub blocks : List Block
+  pub pos : ℕ
+
+-- After the blocks `done`.
+abbrev pub behind : List Block → Option Found → Option Found
+behind done (Some f) = Some (record { blocks = done ++ f.blocks; pos = f.pos })
+behind done None = None
+
+-- The next blocks, as many as `left`, from block k and the place `pos` on.
+unfoldable pub walk : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Found
+walk n count zero k pos l = Some (record { blocks = []; pos = pos })
+walk n count (suc left) k pos l =
+    when (leb 6 (length l - pos))
+      (follow (block n count k pos (length l) (window pos l))
+        (λ b. behind [ b ] (walk n count left (k + 1) (b.at + b.size) l)))
+
+abbrev pub bytes4 : ℕ → List ℕ
+bytes4 w = w % 256 ∷ w / 256 % 256 ∷ w / 65536 % 256 ∷ w / 16777216 ∷ []
+
+-- The checksums of the blocks, one after the other.
+abbrev pub sums : List Block → List ℕ
+sums [] = []
+sums (b ∷ bs) = bytes4 b.sum ++ sums bs
+
+-- And how many MiB they take.
+abbrev pub takes : List Block → List ℕ
+takes [] = []
+takes (b ∷ bs) = bytes4 b.mib ++ takes bs
+
+-- What the last checksum is made of.
+abbrev pub checked : List Block → List ℕ
+checked bs = sums bs ++ takes bs
+
+abbrev pub ours : List ℕ → Bool
+ours w = leb 4 (length w) && (eqb (byte_at w 0) 70 && (eqb (byte_at w 1) 83 && (eqb (byte_at w 2) 84 && eqb (byte_at w 3) 66)))
+
+abbrev pub fine : ℕ → ℕ → Bool
+fine n count = leb 2 count && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 1073741824))
+
+-- What stands before the blocks, from the packed file's first bytes.
+abbrev pub head : List ℕ → Option Head
+head w =
+    let n = number (drop 4 w) in
+    let count = number (drop (4 + n.used) w) in
+    when (ours w) (when (fine n.v count.v) (Some (record { n = n.v; count = count.v; pos = 4 + n.used + count.used })))
+
+-- The end: nothing but the checksum of those bytes.
+abbrev pub closes : List ℕ → List ℕ → Bool
+closes w s = eqb (length w) 4 && eqb (four w 0) (check_sum s)
+
+abbrev pub closed : ℕ → List ℕ → Found → Option Table
+closed n l f = when (closes (drop f.pos l) (checked f.blocks)) (Some (record { n = n; blocks = f.blocks }))
+
+-- The table of a packed file, or nothing if the file is refused.
+unfoldable pub table : List ℕ → Option Table
+table l =
+    follow (head (window 0 l))
+      (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l)))
+
+-- ---- what the blocks hold
+
+-- The data of these blocks, one after the other, if `gives` says what unpacks a block.
+unfoldable pub unpacked : (List ℕ → Option (List ℕ)) → List ℕ → List Block → Option (List ℕ)
+unpacked gives l [] = Some []
+unpacked gives l (b ∷ bs) =
+    follow (gives (take b.size (drop b.at l)))
+      (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (follow (unpacked gives l bs) (λ r. Some (d ++ r))))
+
+-- The file that was packed.
+unfoldable pub restored : (List ℕ → Option (List ℕ)) → List ℕ → Option (List ℕ)
+restored gives l = follow (table l) (λ t. unpacked gives l t.blocks)
+
+-- ---- parts that count as one file
+
+unfoldable pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (p ∷ ps) = p ++ joined ps
+
+unfoldable pub sizes : List (List ℕ) → List ℕ
+sizes [] = []
+sizes (p ∷ ps) = length p ∷ sizes ps
+
+-- Where the n bytes from `at` on are, if the first of these lengths is that of part k.
+unfoldable pub pieces : ℕ → List ℕ → ℕ → ℕ → List Piece
+pieces k [] at n = []
+pieces k (has ∷ more) at n =
+    cond (leb has at)
+      (pieces (suc k) more (at - has) n)
+      (cond (eqb (min n (has - at)) 0) [] [ record { part = k; at = at; n = min n (has - at) } ]
+        ++ pieces (suc k) more 0 (n - min n (has - at)))
+
+-- What a piece holds, and what all of them hold together.
+abbrev pub piece_of : List (List ℕ) → Piece → List ℕ
+piece_of ps p = take p.n (drop p.at (get_or ps p.part []))
+
+unfoldable pub pieces_of : List (List ℕ) → List Piece → List ℕ
+pieces_of ps [] = []
+pieces_of ps (p ∷ rest) = piece_of ps p ++ pieces_of ps rest
+
+-- A piece lies inside its part.
+abbrev pub In : List (List ℕ) → Piece → Type 0
+In ps p = (p.part < length ps) × (p.at + p.n ≤ length (get_or ps p.part []))
+
+abbrev pub AllIn : List (List ℕ) → List Piece → Type 0
+AllIn ps [] = ⊤
+AllIn ps (p ∷ rest) = In ps p × AllIn ps rest

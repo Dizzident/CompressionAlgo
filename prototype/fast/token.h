@@ -19,6 +19,7 @@
 #define TK_SIMD 1
 #endif
 #define TK_IN static __attribute__((always_inline)) inline
+// What is inlined goes by the pragma of the function that it lands in. So only functions between this line and the end of the file may call those with floats.
 #pragma GCC push_options
 #pragma GCC optimize ("fp-contract=off")
 

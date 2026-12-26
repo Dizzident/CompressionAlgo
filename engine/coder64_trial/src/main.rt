@@ -1,13 +1,14 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-//! Runs scripts of coder steps, for comparing with prototype/fast/coder.h.
+//! Runs scripts of coder steps, for comparing with prototype/fast/coder.h and token.h.
 //!
 //!     coder64_trial e OPS STREAMS           codes each script: a stream for each
 //!     coder64_trial d OPS STREAMS VALUES    decodes them, without looking at the values in OPS
 //!
 //! OPS holds scripts, one after the other: how many steps (4 bytes), then for each step 12 bytes: what it is (0 a bit, 1 a byte,
-//! 2 a number), its context, its probability (2 bytes), and its value (8 bytes). STREAMS holds a length (4 bytes) and a stream for each script.
+//! 2 a number, 3 a bit whose probability has 16 bits, 4 a digit, 5 one of 16), its context, its probability (2 bytes), and its value (8 bytes).
+//! After one of 16 stand its shares: for each, how much of 65536 lies below it (2 bytes). STREAMS holds a length (4 bytes) and a stream for each script.
 //! VALUES gets 8 bytes for each step: the value, plus 2^63 if the decoder has read too far by then. All numbers have their lowest byte first.
 
 use numbers::Numbers;
@@ -27,6 +28,14 @@ fn put(out: &mut Vec<u8>, v: u64, bytes: usize) {
     for k in 0..bytes {
         out.push((v >> (8 * k as u32) & 255) as u8);
     }
+}
+
+fn shares(b: &[u8], at: usize) -> Vec<u32> {
+    let mut below: Vec<u32> = Vec::new();
+    for k in 0..16 {
+        below.push(number(b, at + 2 * k, 2) as u32);
+    }
+    below
 }
 
 fn main() {
@@ -49,6 +58,13 @@ fn main() {
                     e.code(v != 0, p);
                 } else if kind == 1 {
                     e.code_byte((v & 255) as u8);
+                } else if kind == 3 {
+                    e.code16(v != 0, p);
+                } else if kind == 4 {
+                    e.code_digit(v as u8);
+                } else if kind == 5 {
+                    e.code_share(v as usize, &shares(&ops, i));
+                    i += 32;
                 } else {
                     assert!(ctx < 64 && v < 1u64 << 63);
                     r.encode(&mut e, ctx, v);
@@ -85,6 +101,13 @@ fn main() {
                     if d.code(p, s) { 1 } else { 0 }
                 } else if kind == 1 {
                     d.code_byte(s) as u64
+                } else if kind == 3 {
+                    if d.code16(p, s) { 1 } else { 0 }
+                } else if kind == 4 {
+                    d.code_digit(s) as u64
+                } else if kind == 5 {
+                    i += 32;
+                    d.code_share(&shares(&ops, i - 32), s) as u64
                 } else {
                     assert!(ctx < 64);
                     used = true;

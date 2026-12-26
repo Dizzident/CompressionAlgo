@@ -1042,7 +1042,31 @@ Measuring block sizes showed blocks that took up to 63% more than their two halv
 
 Five large archives (1 GB) are 6.0% smaller by the first alone, and take as long as before. A third was found with these: a whole packed stream could be taken for one [cut into pieces](#pictures-inside-packed-streams), of which only half was then opened.
 
-What is left: some blocks still take 5% to 13% more than their halves, because one way of coding has to serve data of several kinds. Cutting where the data changes would help there.
+What is left: some blocks still take 5% to 13% more than their halves, because one way of coding has to serve data of several kinds.
+
+### A choice that is checked afterwards
+
+Trials choose by small windows, and windows can lie where the data isn't typical. A picture of 300 KB with 700 KB of something else behind it was coded as a picture altogether: in 30 of 108 made-up files, which then took 3.1 to 3.8 times as much as they had to. It
+also happened to real data. A megabyte of `pictures.tar` took 389,413 bytes, and one block of 8 MB of a Linux kernel 2,459,582. The version before the [rule for long data](#two-choices-that-went-wrong-on-large-data) had packed that block to 1,562,228, so that rule had made it 57% larger.
+
+More or larger windows cost time on all data. But a wrong choice shows once everything is packed: it takes more than the windows had promised. So now the packer compares the two. If the data took at least 0.8 of what one could expect from a bad choice, and isn't close to noise,
+eight other windows are coded by last bytes, and only if they do better, all of it is (`last_after_all`). That repairs both cases (54,159 and 1,562,228 bytes) and all 30 of the made-up ones. On 400 random pieces of system files one got smaller and none larger.
+Of the 101 new files, which were only scored, one changed: `paper.pdf` went from 282,831 bytes to 235,470 (-17%).
+
+It has a price. On the 25 datasets packing takes 2.5% more instructions, all on five files of pictures and numbers where the check finds nothing (10% to 21% there), and on 90 random pieces 0.45%. Restoring takes the same. A sharper condition wouldn't help: the real cases begin at 0.84 of what was promised,
+and the needless ones go up to 1.06.
+
+### Where opening has to stop
+
+No more than 192 MiB of packed streams are [opened for a block](#files-of-any-size-in-2-gb-of-memory). A block that holds more used to be opened up to there, and the rest of it stayed packed. Now the block is cut at the stream that no longer fits, and what follows is packed as a piece of its own,
+with room of its own (`pieces.h`). The pieces are restored one after the other, so the limit on memory holds. One block of an archive of manuals went from 16,298,068 bytes to 14,724,308 (-9.7%), in the same time.
+
+### Three ideas for large data that didn't pay
+
+- **Cutting blocks where the data changes.** Over 210 blocks that could be halved, neither a change in the pairs of bytes nor different choices for the two halves told where a cut pays. Always halving costs 0.4%. The best cuts, known only after trying all, would save 2.3%, and most of that came from
+  the two faults above.
+- **Another rule for sorting or last bytes.** On 154 cases from 13 files the present rule loses 0.02% to always choosing right. Last bytes everywhere would be 0.2% to 0.5% smaller, but take four times as long to restore.
+- **A better trial for codes for words.** Coding windows by last bytes made 9 of 371 pieces smaller and 11 larger: 0.06% smaller in total, for 1.07% more work.
 
 ### Whole files, not slices
 
@@ -1664,6 +1688,17 @@ the first one made, for the second kind. No proof was needed for either: checked
 had an answer: each left as much room as had always been enough. For the notes on how the rows of a [packed picture](#pictures-inside-packed-streams) are stored, the room went by the length of the packed stream, but there is a note for each row of what it unpacks to, which may be 256
 times as long. A stream of 21,123 bytes with 284,000 rows of one pixel each made the packer write past the end, and crash. No packed file came out, so no data was lost, but such a file can be made on purpose. Now the coder has its own buffer, which gets longer
 when it has to. A test build gives all of them 8 bytes at first, and has to pack every test case to the same bytes as the normal one: that shows a caller that keeps to the old place. It costs 0.5% more instructions.
+
+**Moving what reads an archive in blocks, and then the blocks,** showed three more on the same night, all in the published version:
+
+- **A number that no checksum covered.** Each block says how much memory restoring it takes, and by that the program decides how many are restored at once. The question for the port was what happens for each value that a field may have, and for this one the answer was: anything. The data
+  stays right, but the [2 GB](#files-of-any-size-in-2-gb-of-memory) don't hold. With 12 blocks that take 1.1 GB each and all these numbers set to 1, the program was stopped for using more. Now the last checksum covers them too, at no cost in size.
+- **Paths that hold each other for ever.** A path may hold another one, and three of them didn't count how deep that goes. A made-up file of 15 KB with 3,000 of them filled the stack, and restoring crashed. A check that a path doesn't hold itself was there, but it looked at the next byte, and a number can be
+  written in more than one way. Now there is one count for all, and the limit is 64. In 175 pieces of real files the deepest was 5.
+- **A length that nothing is as long as.** The packer never packs more than 1 GiB at once, but restoring accepted 2^40 bytes. Some coders go on after their data has ended or say thousands of symbols with one byte of zeros, so a made-up file of 1 MB that claimed 16 GB filled the memory until the system stopped
+  the program. Now 1 GiB is the limit for each block and for all that it holds, and such a file is refused at once.
+
+The other way round, its proof covers what tests can't: in every table that is accepted, damaged or not, the blocks cover the file exactly once, and no number leads to reading outside of the data. C and Rattle agree on 100,000 made-up tables.
 
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 

@@ -1912,3 +1912,89 @@ def test_damaged_streams_are_refused(binary, tmp_path):
     plan = {name: [(rng.random(), rng.randrange(256), rng.randrange(10)) for _ in range(6)] for name in CASES}
     with ThreadPoolExecutor(4) as pool:
         assert sum(pool.map(one, enumerate(CASES)), []) == []
+
+
+@pytest.mark.parametrize("wide, sixteenths, seed", [(2304, 4, 1), (2304, 5, 7), (2304, 6, 10), (3000, 4, 2), (3000, 5, 3), (3000, 6, 2), (2500, 4, 8), (2500, 6, 11), (2304, 8, 1)])
+def test_a_picture_followed_by_something_else(binary, tmp_path, wide, sixteenths, seed):
+    """Small windows may show only the picture. What is chosen by them must not cost several times what both parts take by themselves. One way for both does cost up to 27% more here,
+    and the picture's way for both, which was chosen in all but the last of these, 3.3 times as much."""
+    rng = random.Random(seed)
+    long = (1 << 20) * sixteenths // 16
+    picture = drawing(long // (wide * 2) + 1, wide, 2, 0.3).astype(np.uint8).tobytes()[:long]
+    words = [bytes(rng.choices(range(100, 108), k=rng.randrange(5, 30))) for _ in range(300)]
+    rest = bytearray()
+    while len(rest) < (1 << 20) - long:
+        rest += rng.choice(words) + bytes([rng.randrange(4)])
+    size = {}
+    for name, data in {"picture": picture, "rest": bytes(rest), "both": picture + rest}.items():
+        (tmp_path / "in").write_bytes(data)
+        subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True)
+        subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], check=True, capture_output=True)
+        assert (tmp_path / "out").read_bytes() == data
+        size[name] = (tmp_path / "packed").stat().st_size
+    assert size["both"] < 1.5 * (size["picture"] + size["rest"]), size
+
+
+def sum_of(data):
+    """check_sum() of fast.c"""
+    k, most = 0x9E3779B97F4A7C15, (1 << 64) - 1
+
+    def step(a, w):
+        a = (a ^ w) * k & most
+        return a ^ a >> 32
+
+    h, whole = [len(data), 1, 2, 3], len(data) // 32 * 32
+    for i in range(0, whole, 8):
+        h[i // 8 % 4] = step(h[i // 8 % 4], int.from_bytes(data[i:i + 8], "little"))
+    for b in data[whole:]:
+        h[0] = step(h[0], b)
+    for other in h[1:]:
+        h[0] = step(h[0], other)
+    return (h[0] & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+@pytest.mark.parametrize("levels", [1, 63, 64, 3000, 100_000])
+@pytest.mark.parametrize("kind", ["middle", "middle, 25 in two bytes", "middle and decimals", "decimals, 21 in two bytes", "links, 20 in two bytes"])
+def test_paths_that_hold_each_other(binary, tmp_path, kind, levels):
+    """Made-up files in which each path holds the next. Only so many may do that: 3000 of them filled the stack, and the program crashed. Found by the port to Rattle."""
+    def number(v):
+        out = b""
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    n = 64
+    if kind.startswith("middle and"):                      # each pair makes a text of one byte more
+        n = levels + 10
+        body = b"".join(b"\x19\0\0\0" + b"\x15\0\0" + number(n - 1 - i) for i in range(levels)) + b"\0" + bytes(n - levels)
+    elif kind.startswith("middle"):
+        body = (b"\x99\0" if "two" in kind else b"\x19") + b"\0\0\0"
+        body = body * levels + b"\0" + bytes(n)
+    elif kind.startswith("decimals"):
+        n = levels + 10
+        body = b"".join(b"\x95\0" + b"\0\0" + number(n - 1 - i) for i in range(levels)) + b"\0" + bytes(n - levels)
+    else:
+        body = (b"\x94\0" + b"\1\0\1\2\0") * levels + b"\0" + bytes(n)
+    (tmp_path / "packed").write_bytes(b"FST5" + number(n) + sum_of(bytes(n)) + body)
+    r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60)
+    if "decimals" not in kind and levels < 64:         # and the one that they hold in the end makes 64
+        assert r.returncode == 0 and (tmp_path / "out").read_bytes() == bytes(n)
+    else:
+        assert r.returncode == 1 and not (tmp_path / "out").exists(), r
+
+
+@pytest.mark.parametrize("length", [(1 << 30) + 1, 1 << 31, 1 << 34, 1 << 40, (1 << 63) - 1])
+@pytest.mark.parametrize("path", [b"\x0c\4ACGT", b"\x0e\x08"], ids=["few values", "rows of bits"])
+def test_lengths_that_no_block_has(binary, tmp_path, path, length):
+    """A byte of zeros may stand for thousands of symbols, so a made-up file of 1 MB that said it holds 16 GB went on until the memory was full. Nothing over 1 GiB is ever packed
+    at once. Found by the port to Rattle. The limit here keeps an older version from doing that to the machine of whoever runs this."""
+    def number(v):
+        out = b""
+        while v > 127:
+            out, v = out + bytes([v & 127 | 128]), v >> 7
+        return out + bytes([v])
+
+    (tmp_path / "packed").write_bytes(b"FST5" + number(length) + bytes(4) + path + number(1_000_000) + bytes(1_000_000))
+    r = subprocess.run(["bash", "-c", 'ulimit -v 4000000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=30, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "out").exists(), r

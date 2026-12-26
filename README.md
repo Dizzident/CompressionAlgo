@@ -60,11 +60,12 @@ Against it:
 far behind on programs and source code (up to 61% larger), where paq8px goes on learning for much longer ([the table](prototype/FINDINGS.md#whole-files-not-slices)).
 
 - Each file is its first MiB at most. Ours and every fast compressor restored every file exactly. Of paq8px's, only those of the 25 datasets were restored.
-- On one file, paper.pdf, paq8px was stopped after 52 minutes with 24 KB written. The file counts in every comparison but that one. It is also 6.6% larger than with the
-  version before (commit f19f364), which the comparison with paq8px therefore doesn't show ([why](prototype/FINDINGS.md#the-price-of-a-fixed-limit)).
+- On one file, paper.pdf, paq8px was stopped after 52 minutes with 24 KB written. The file counts in every comparison but that one. The last change made it 17% smaller, which the comparison with paq8px therefore doesn't show
+  ([how](prototype/FINDINGS.md#a-choice-that-is-checked-afterwards)).
+- Sizes are with one thread for each file. With several, long files are coded in parts side by side: with 16 threads 20 of the 101 files get larger, and all of them together 0.6%.
 - In the grids, bsc is the better of its two settings here, and "the best fast one" is the smallest of the five for that file.
 - **Speed**: the [table below](#speed-for-each-kind-of-file) has it for each kind of file. It was measured while other programs kept the machine busy, and this machine has done twice as much in quieter minutes: 74 to 86 MB/s compressing and
-  123 to 153 decompressing over all files, 16 threads at once. Compared at the same moment, this version packs about 19% slower than commit cfc401f and unpacks 4% slower: that is the price of smaller files
+  123 to 153 decompressing over all files, 16 threads at once. Compared at the same moment, the version before this one packs about 19% slower than commit cfc401f and unpacks 4% slower: that is the price of smaller files. This one takes another 2.5% of work to pack the 25 datasets, and none to unpack
   ([where the time goes](prototype/FINDINGS.md#what-the-smaller-files-cost-in-packing-time)). Files with zipped pictures in them take about twice as long as in that version, both ways.
 - **Memory**: 2 GB are enough to restore a file of any size ([how](prototype/FINDINGS.md#files-of-any-size-in-2-gb-of-memory)). Where more is free, up to three quarters of it are used, both ways, to work on more blocks of a large file at once.
   A file of 1 MiB takes 14 to 75 MiB to compress on one thread and 13 to 30 to restore, and one PDF full of packed streams 230 and 161. The 13 whole files of 5 to 51 MB take up to 333 MiB to compress and 226 to restore on one thread, and 771 and 551 on 16.
@@ -79,14 +80,14 @@ far behind on programs and source code (up to 61% larger), where paq8px goes on 
 | | 101 new files, bytes | Ours against it | The 25 it was built on, bytes | Ours against it | Compress, MB/s | Decompress, MB/s |
 |---|---:|---:|---:|---:|---:|---:|
 | Original | 72,370,629 | | 24,442,398 | | | |
-| **Ours** (fast engine) | **16,605,375** | | **4,896,157** | | 74-86 | 123-153 |
+| **Ours** (fast engine) | **16,558,014** | | **4,896,157** | | 74-86 | 123-153 |
 | paq8px -9L | 16,217,162 (without paper.pdf) | +0.6% | 5,917,203 | -17.3% | 0.008 | 0.008 |
-| bsc -e2 -r -s | 23,582,179 | -29.6% | 8,807,352 | -44.4% | 142 | 192 |
-| bsc -e2 | 23,830,819 | -30.3% | 8,945,396 | -45.3% | 175 | 197 |
-| xz -9e | 24,713,660 | -32.8% | 9,532,108 | -48.6% | 41 | 742 |
-| brotli -q 11 | 25,087,229 | -33.8% | 9,590,220 | -48.9% | 7 | 1,323 |
-| bzip2 -9 | 25,446,547 | -34.7% | 9,530,876 | -48.6% | 165 | 348 |
-| zstd -19 | 26,473,008 | -37.3% | 10,243,311 | -52.2% | 56 | 2,631 |
+| bsc -e2 -r -s | 23,582,179 | -29.8% | 8,807,352 | -44.4% | 142 | 192 |
+| bsc -e2 | 23,830,819 | -30.5% | 8,945,396 | -45.3% | 175 | 197 |
+| xz -9e | 24,713,660 | -33.0% | 9,532,108 | -48.6% | 41 | 742 |
+| brotli -q 11 | 25,087,229 | -34.0% | 9,590,220 | -48.9% | 7 | 1,323 |
+| bzip2 -9 | 25,446,547 | -34.9% | 9,530,876 | -48.6% | 165 | 348 |
+| zstd -19 | 26,473,008 | -37.5% | 10,243,311 | -52.2% | 56 | 2,631 |
 
 ### Speed for each kind of file
 
@@ -232,8 +233,8 @@ One large file, on 16 threads:
 | guava.jar | program: Java archive | 1,048,576 | **336,472** | 986,060 | 981,802 | 993,652 | 991,425 | 984,964 | 219,380 | -65.7% | +53.4% |
 | canada.json | JSON: map outlines | 1,048,576 | **157,789** | 208,683 | 209,927 | 186,380 | 192,239 | 176,470 | 96,290 | -10.6% | +63.9% |
 | citm.json | JSON: concert catalog | 1,048,576 | **4,981** | 7,657 | 7,119 | 7,268 | 7,102 | 8,260 | 2,955 | -29.9% | +68.6% |
-| paper.pdf | compressed: PDF paper | 1,048,576 | **282,831** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -48.7% |  |
-| **All** | 101 files | 72,370,629 | **16,605,375** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -27.2% | +0.6% |
+| paper.pdf | compressed: PDF paper | 1,048,576 | **235,470** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -57.3% |  |
+| **All** | 101 files | 72,370,629 | **16,558,014** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -27.4% | +0.6% |
 
 ### The 25 datasets that it was built on
 
@@ -317,7 +318,7 @@ Clips that it may be tuned on:
 
 Rattle refuses code that could misuse memory, and checks arithmetic that C lets overflow in silence. The first real piece to move there was the code
 that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), because that is where new test files had just shown two bugs. The port,
-1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, and porting the last predictors of the Python engine another two there:
+1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, and moving what reads large archives three more in the fast engine:
 
 | What the port showed | How it was found | What fixing it did |
 |---|---|---|
@@ -326,6 +327,9 @@ that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), becaus
 | Nobody knew **how many bytes the arithmetic coder can write**, so each caller left as much room as had always been enough. For the notes on pictures in zip-style streams it wasn't. | Porting the coder raised the question, and a file of 21 KB made for it answered it. | Such a file **crashed the packer**. Now every buffer gets longer when it has to. |
 | In the Python engine's coder for pictures, all twelve predictions can be so far off that none counts, and the next line **divides by zero**. | By reading the C code line by line to write it in Rattle. | Packing such data (32-bit numbers with a few wild ones side by side) **crashed**. Now it works. |
 | Two predictors used `cos`, `sin` and `pow`, which **round differently from one machine to another**. | Rattle's library makes no promise about their last bit, so the port had to do without them. | Such a file could have come back changed on another computer. Now both sides use sums and products alone. |
+| A large archive says how much memory each of its blocks takes, and **no checksum covered that number**. | The port had to say what happens for every value that a field may have. | With a damaged one, restoring **could need more than the 2 GB** that we promise. Now it is refused. |
+| Some ways of packing may hold another one, and **nothing counted how deep**. | By reading the C code to write it in Rattle. | A made-up file of 15 KB **crashed the program that restores**. Now there is one limit for all. |
+| Restoring believed **any length up to 2^40 bytes**, though nothing over 1 GiB is ever packed at once. | The port had to give a limit for everything that it writes. | A made-up file of 1 MB **filled the memory** until the system stopped the program. Now it is refused at once. |
 
 What Rattle guarantees by now:
 
@@ -333,8 +337,10 @@ What Rattle guarantees by now:
   shown: a write outside of a buffer, and a choice by memory that was never filled in, which had made some files impossible to restore.
 - **The small order-1 compressor gives back every input.** `engine/order1` has the theorem.
 - **The fast engine's arithmetic coder gives back what it was given,** whatever the predictor says, as long as both sides use the same one. That is
-  proved for the Rattle version of it (`engine/coder64`), for its bits and bytes together and for its whole numbers. The C version wrote the same bytes
+  proved for the Rattle version of it (`engine/coder64`), for any mix of its steps, and for whole numbers by themselves. The C version wrote the same bytes
   as the Rattle one in each of 1.8 billion made-up steps.
+- **In a large archive, the blocks cover the file exactly once,** and no number in it leads outside of the data. A cut archive is always refused. That is proved for the Rattle version of the part that reads the archive (`engine/blocks`), which agrees
+  with the C version on 100,000 made-up archives. What stands inside the blocks is being ported now.
 
 What it doesn't:
 

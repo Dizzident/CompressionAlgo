@@ -1,0 +1,720 @@
+-- What the code's loops keep, and what the spec says at each of the code's exits.
+
+from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from Rattle.blocks.specs.Format use
+    AllIn, behind, block, byte_at, bytes4, check_sum, checked, closed, closes, eight, eight-is, ended, few, fine, follow, Found, four, four-is, from_k, head, heads, Heads, In, joined, many, mix, mix-is, mixed, Num, num, number, ours, piece_of, pieces, pieces_of, sizes, sums, restored, table, takes, unpacked, walk, when, window
+from Rattle.blocks.types use Block, Head, Piece, Table
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use
+    add-mul, div-mul-le_self, le_trans, mod-add-div, mod-lt, mul-add, mul-le-mul_left, mul-le-mul_right, mul_assoc, mul_comm, pow-add, pow-le-pow_right, pow-succ'
+from native.List use drop, drop-append, drop-eq-get_or-cons, drop-append_of_le, drop-drop, drop-nil, drop-take, drop_of_length-le, get_or, length, length-append, length-drop, length-take, take, take-append, take-nil, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the steps of the code's loops, in the code's own terms
+
+pub drop-cons : (l : List ℕ) (i : ℕ) → i < length l → drop i l ≡ get_or l i 0 ∷ drop (suc i) l
+drop-cons [] i lt = absurd omega
+drop-cons (x ∷ l) zero lt = refl
+drop-cons (x ∷ l) (suc i) lt = drop-cons l i (omega lt)
+
+pub drop-end : (l : List ℕ) (i : ℕ) → length l ≤ i → drop i l ≡ []
+drop-end [] zero le = refl
+drop-end [] (suc i) le = refl
+drop-end (x ∷ l) zero le = absurd omega
+drop-end (x ∷ l) (suc i) le = drop-end l i (omega le)
+
+abbrev pub nothing : Num
+nothing = record { v = 0; used = 0 }
+
+abbrev pub added : ℕ → Num → Num
+added t r = record { v = t + r.v; used = 1 + r.used }
+
+pub num-next : (f s i : ℕ) (l : List ℕ) → i < length l → num (suc f) s (drop i l)
+    ≡ added (get_or l i 0 % 128 * 2 ^ s % 18446744073709551616)
+        (cond (leb 128 (get_or l i 0)) (num f (s + 7) (drop (suc i) l)) nothing)
+unfolding num
+num-next f s i l lt = ap (num (suc f) s) (drop-cons l i lt) ∙ go (leb 128 (get_or l i 0))
+  where
+    go : (b : Bool) →
+        cond b
+          (record { v = get_or l i 0 % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) (drop (suc i) l)).v;
+                    used = 1 + (num f (s + 7) (drop (suc i) l)).used })
+          (record { v = get_or l i 0 % 128 * 2 ^ s % 18446744073709551616; used = 1 })
+        ≡ added (get_or l i 0 % 128 * 2 ^ s % 18446744073709551616) (cond b (num f (s + 7) (drop (suc i) l)) nothing)
+    go true = refl
+    go false =
+        ap (λ x. record { v = x; used = 1 })
+          (let e : get_or l i 0 % 128 * 2 ^ s % 18446744073709551616 ≡ get_or l i 0 % 128 * 2 ^ s % 18446744073709551616 + 0 = omega in e)
+
+pub nothing-left : (more : Bool) (fuel s : ℕ) (l : List ℕ) → (more ≡ false) ⊎ ((l ≡ []) ⊎ (fuel ≡ 0)) → cond more (num fuel s l) nothing ≡ nothing
+unfolding num
+nothing-left false fuel s l why = refl
+nothing-left true zero s l why = refl
+nothing-left true (suc f) s [] why = refl
+nothing-left true (suc f) s (x ∷ l) (inl e) = absurd (cc e)
+nothing-left true (suc f) s (x ∷ l) (inr (inl e)) = absurd (cc e)
+nothing-left true (suc f) s (x ∷ l) (inr (inr e)) = absurd (omega e)
+
+-- What is left of a number of which s bits are read, and whether there is more.
+pub record Reading (l : List ℕ) (start v s i : ℕ) (more : Bool) : Type 0 where
+  pub fuel : ℕ
+  pub shift : 7 * fuel + s ≡ 70
+  pub small : v < 2 ^ s
+  pub within : i ≤ length l
+  pub rest : Num
+  pub rest-is : rest ≡ cond more (num fuel s (drop i l)) nothing
+  pub value : v + rest.v ≡ (number (drop start l)).v
+  pub place : i + rest.used ≡ start + (number (drop start l)).used
+
+pub reading-start : (l : List ℕ) (start : ℕ) → start ≤ length l → Reading l start 0 0 start true
+reading-start l start le =
+    record {
+      fuel = 10; shift = refl; small = omega; within = le; rest = num 10 0 (drop start l); rest-is = refl;
+      value = omega; place = refl;
+    }
+
+-- A digit of 7 bits at bit s doesn't reach beyond what is above the bits that are read.
+pub digit-fits : (d s v : ℕ) → s < 64 → v < 2 ^ s → v + d * 2 ^ s % 18446744073709551616 < 18446744073709551616
+digit-fits d s v ls lv =
+    let p = 2 ^ s in
+    let q = 2 ^ (64 - s) in
+    let full : q * p ≡ 18446744073709551616 = sym (pow-add 2 (64 - s) s) ∙ ap (λ n. 2 ^ n) (let e : 64 - s + s ≡ 64 = omega ls in e) in
+    let r = d % q in
+    let small : r < q = mod-lt d (pow-le-pow_right {n = 2} omega {i = 0} {j = 64 - s} omega) in
+    let split : d * p ≡ d / q * 18446744073709551616 + r * p =
+          ap (λ x. x * p) (sym (mod-add-div d q)) ∙ parts d q p full in
+    let up : (r + 1) * p ≤ q * p = mul-le-mul_right p (omega small) in
+    let rest : d * p % 18446744073709551616 ≡ r * p % 18446744073709551616 = omega split in
+    omega (rest, up, full, lv, add-mul r 1 p)
+  where
+    parts : (d q p : ℕ) → q * p ≡ 18446744073709551616 → (d % q + q * (d / q)) * p ≡ d / q * 18446744073709551616 + d % q * p
+    parts d q p e =
+        add-mul (d % q) (q * (d / q)) p
+          ∙ ap (λ x. d % q * p + x) (ap (λ x. x * p) (mul_comm q (d / q)) ∙ mul_assoc (d / q) q p ∙ ap (λ x. d / q * x) e)
+          ∙ (let e' : d % q * p + d / q * 18446744073709551616 ≡ d / q * 18446744073709551616 + d % q * p = omega in e')
+
+pub reading-step : (l : List ℕ) (start v s i : ℕ) (c : ℕ) (v' s' i' : ℕ) (more : Bool) → Reading l start v s i true → i < length l → s < 64 →
+    c ≡ get_or l i 0 → c < 256 → v' ≡ v + c % 128 * 2 ^ s % 18446744073709551616 → s' ≡ s + 7 → i' ≡ i + 1 → more ≡ leb 128 c →
+    Reading l start v' s' i' more
+reading-step l start v s i c v' s' i' more r li ls ec lc ev es ei em = go r.fuel refl
+  where
+    go : (g : ℕ) → r.fuel ≡ g → Reading l start v' s' i' more
+    go zero e = absurd (omega (r.shift, e, ls))
+    go (suc f) e =
+        let t = c % 128 * 2 ^ s % 18446744073709551616 in
+        let now = cond more (num f s' (drop i' l)) nothing in
+        let same : now ≡ cond (leb 128 (get_or l i 0)) (num f (s + 7) (drop (suc i) l)) nothing =
+              ap (λ b. cond b (num f s' (drop i' l)) nothing) (em ∙ ap (leb 128) ec)
+                ∙ ap (λ n. cond (leb 128 (get_or l i 0)) (num f n (drop i' l)) nothing) es
+                ∙ ap (λ n. cond (leb 128 (get_or l i 0)) (num f (s + 7) (drop n l)) nothing) (let e' : i' ≡ suc i = omega ei in e') in
+        let was : r.rest ≡ added t now =
+              r.rest-is ∙ ap (λ g. num g s (drop i l)) e ∙ num-next f s i l li
+                ∙ ap (λ x. added (x % 128 * 2 ^ s % 18446744073709551616) (cond (leb 128 (get_or l i 0)) (num f (s + 7) (drop (suc i) l)) nothing)) (sym ec)
+                ∙ ap (added t) (sym same) in
+        let top : c % 128 * 2 ^ s ≤ 127 * 2 ^ s = mul-le-mul_right (2 ^ s) (let le : c % 128 ≤ 127 = omega in le) in
+        let up : 2 ^ s' ≡ 2 ^ s * 128 = ap (λ n. 2 ^ n) es ∙ pow-add 2 s 7 in
+        record {
+          fuel = f;
+          shift = omega (r.shift, e, es);
+          small = omega (ev, r.small, top, up);
+          within = omega (li, ei);
+          rest = now;
+          rest-is = refl;
+          value = omega (ev, r.value, ap (λ q. q.v) was);
+          place = omega (ei, r.place, ap (λ q. q.used) was);
+        }
+
+pub reading-end : (l : List ℕ) (start v s i : ℕ) (more : Bool) → Reading l start v s i more →
+    (more ≡ false) ⊎ ((length l ≤ i) ⊎ (64 ≤ s)) →
+    (v ≡ (number (drop start l)).v) × (i ≡ start + (number (drop start l)).used) × (i ≤ length l)
+reading-end l start v s i more r why =
+    let none : r.rest ≡ nothing =
+          r.rest-is
+            ∙ nothing-left more r.fuel s (drop i l)
+                (elim why [
+                  | inl e ↦ inl e
+                  | inr (inl le) ↦ inr (inl (drop-end l i le))
+                  | inr (inr le) ↦ inr (inr (omega (r.shift, le)))
+                  ]) in
+    (omega (r.value, ap (λ q. q.v) none), omega (r.place, ap (λ q. q.used) none), r.within)
+
+-- The checksum of l, of which i bytes are read, 32 at a time.
+pub record Summing (l : List ℕ) (a b c d i : ℕ) : Type 0 where
+  pub fuel : ℕ
+  pub enough : length l ≤ fuel + i
+  pub within : i ≤ length l
+  pub same : many fuel a b c d (drop i l) ≡ check_sum l
+
+pub summing-start : (l : List ℕ) → Summing l (length l) 1 2 3 0
+summing-start l = record { fuel = length l; enough = omega; within = omega; same = refl }
+
+pub at-drop : (l : List ℕ) (i k : ℕ) → get_or (drop i l) k 0 ≡ get_or l (i + k) 0
+at-drop [] zero k = refl
+at-drop [] (suc i) k = refl
+at-drop (x ∷ l) zero k = ap (λ n. get_or (x ∷ l) n 0) (let e : k ≡ 0 + k = omega in e)
+at-drop (x ∷ l) (suc i) k = at-drop l i k ∙ ap (λ n. get_or (x ∷ l) n 0) (let e : suc (i + k) ≡ suc i + k = omega in e)
+
+pub four-drop : (l : List ℕ) (i k : ℕ) → four (drop i l) k ≡ four l (i + k)
+four-drop l i k =
+    four-is (drop i l) k
+      ∙ rw (at-drop l i k, at-drop l i (k + 1), at-drop l i (k + 2), at-drop l i (k + 3), four-is l (i + k)) (omega
+        (ap (λ n. get_or l n 0) (let e : i + (k + 1) ≡ i + k + 1 = omega in e),
+         ap (λ n. get_or l n 0) (let e : i + (k + 2) ≡ i + k + 2 = omega in e),
+         ap (λ n. get_or l n 0) (let e : i + (k + 3) ≡ i + k + 3 = omega in e)))
+
+pub eight-drop : (l : List ℕ) (i k : ℕ) → eight (drop i l) k ≡ eight l (i + k)
+eight-drop l i k =
+    eight-is (drop i l) k
+      ∙ rw (four-drop l i k, four-drop l i (k + 4), eight-is l (i + k)) (omega
+        (ap (four l) (let e : i + (k + 4) ≡ i + k + 4 = omega in e)))
+
+many-next : (f a b c d : ℕ) (l : List ℕ) → 32 ≤ length l →
+    many (suc f) a b c d l ≡ many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l)
+unfolding many
+many-next f a b c d l le = go (leb 32 (length l)) ((leb-eq-true_iff 32 (length l)).1 le)
+  where
+    go : (t : Bool) → t ≡ true →
+        cond t (many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l)) (ended (few a l) b c d)
+        ≡ many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l)
+    go true e = refl
+    go false e = absurd (cc e)
+
+many-stop : (f a b c d : ℕ) (l : List ℕ) → length l < 32 → many f a b c d l ≡ ended (few a l) b c d
+unfolding many
+many-stop zero a b c d l lt = refl
+many-stop (suc f) a b c d l lt = go (leb 32 (length l)) ((leb-eq-false_iff 32 (length l)).1 lt)
+  where
+    go : (t : Bool) → t ≡ false →
+        cond t (many f (mix a (eight l 0)) (mix b (eight l 8)) (mix c (eight l 16)) (mix d (eight l 24)) (drop 32 l)) (ended (few a l) b c d)
+        ≡ ended (few a l) b c d
+    go false e = refl
+    go true e = absurd (cc e)
+
+pub summing-step : (l : List ℕ) (a b c d i : ℕ) → Summing l a b c d i → 32 ≤ length l - i →
+    Summing l (mix a (eight l i)) (mix b (eight l (i + 8))) (mix c (eight l (i + 16))) (mix d (eight l (i + 24))) (i + 32)
+summing-step l a b c d i s le = go s.fuel refl
+  where
+    now : length (drop i l) ≡ length l - i
+    now = length-drop i l
+    go : (g : ℕ) → s.fuel ≡ g →
+        Summing l (mix a (eight l i)) (mix b (eight l (i + 8))) (mix c (eight l (i + 16))) (mix d (eight l (i + 24))) (i + 32)
+    go zero e = absurd (omega (s.enough, e, le))
+    go (suc f) e =
+        record {
+          fuel = f;
+          enough = omega (s.enough, e);
+          within = omega le;
+          same =
+            sym
+              (many-next f a b c d (drop i l) (omega (now, le))
+                ∙ rw (eight-drop l i 0, eight-drop l i 8, eight-drop l i 16, eight-drop l i 24)
+                    (ap (λ n. many f (mix a (eight l n)) (mix b (eight l (i + 8))) (mix c (eight l (i + 16))) (mix d (eight l (i + 24))) (drop 32 (drop i l)))
+                      (let e0 : i + 0 ≡ i = omega in e0))
+                ∙ ap (many f (mix a (eight l i)) (mix b (eight l (i + 8))) (mix c (eight l (i + 16))) (mix d (eight l (i + 24)))) (drop-drop 32 i l))
+              ∙ ap (λ g. many g a b c d (drop i l)) (sym e)
+              ∙ s.same;
+        }
+
+pub summing-end : (l : List ℕ) (a b c d i : ℕ) → Summing l a b c d i → length l - i < 32 →
+    ended (few a (drop i l)) b c d ≡ check_sum l
+summing-end l a b c d i s lt = sym (many-stop s.fuel a b c d (drop i l) (omega (length-drop i l, lt))) ∙ s.same
+
+pub few-step : (l : List ℕ) (a i : ℕ) → i < length l → few a (drop i l) ≡ few (mix a (get_or l i 0)) (drop (suc i) l)
+unfolding few
+few-step l a i lt = ap (few a) (drop-cons l i lt)
+
+pub few-end : (l : List ℕ) (a i : ℕ) → length l ≤ i → few a (drop i l) ≡ a
+unfolding few
+few-end l a i le = ap (few a) (drop-end l i le)
+
+-- The same steps as the code takes them, each result under its own name.
+pub summing-on : (l : List ℕ) (a b c d i a' b' c' d' i' wa wb wc wd : ℕ) → Summing l a b c d i → 32 ≤ length l - i →
+    wa ≡ eight l i → wb ≡ eight l (i + 8) → wc ≡ eight l (i + 16) → wd ≡ eight l (i + 24) →
+    a' ≡ mix a wa → b' ≡ mix b wb → c' ≡ mix c wc → d' ≡ mix d wd → i' ≡ i + 32 → Summing l a' b' c' d' i'
+summing-on l a b c d i a' b' c' d' i' wa wb wc wd s le ea eb ec ed qa qb qc qd qi =
+    rw (qa, qb, qc, qd, qi, ea, eb, ec, ed) (summing-step l a b c d i s le)
+
+pub few-on : (l : List ℕ) (a i x a' i' b c d t : ℕ) → i < length l → x ≡ get_or l i 0 → a' ≡ mix a x → i' ≡ i + 1 →
+    ended (few a (drop i l)) b c d ≡ t → ended (few a' (drop i' l)) b c d ≡ t
+few-on l a i x a' i' b c d t lt ex ea ei e =
+    ap (λ s. ended s b c d)
+      (ap (λ q. few q (drop i' l)) (ea ∙ ap (mix a) ex)
+        ∙ ap (λ n. few (mix a (get_or l i 0)) (drop n l)) (let e' : i' ≡ suc i = omega ei in e')
+        ∙ sym (few-step l a i lt))
+      ∙ e
+
+pub few-over : (l : List ℕ) (a i b c d r1 r2 r3 t : ℕ) → length l ≤ i → r1 ≡ mix a b → r2 ≡ mix r1 c → r3 ≡ mix r2 d →
+    ended (few a (drop i l)) b c d ≡ t → r3 % 4294967296 ≡ t
+few-over l a i b c d r1 r2 r3 t le e1 e2 e3 e =
+    ap (λ x. x % 4294967296) (e3 ∙ ap (λ x. mix x d) (e2 ∙ ap (λ x. mix x c) (e1 ∙ ap (λ x. mix x b) (sym (few-end l a i le))))) ∙ e
+
+-- ---- the walk through the blocks
+
+pub number-inside : (f s : ℕ) (l : List ℕ) → (num f s l).used ≤ length l
+unfolding num
+number-inside zero s l = omega
+number-inside (suc f) s [] = omega
+number-inside (suc f) s (c ∷ l) = go (number-inside f (s + 7) l) (leb 128 c)
+  where
+    go : (num f (s + 7) l).used ≤ length l → (b : Bool) →
+        (cond {A = Num} b
+          (record { v = c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) l).v; used = 1 + (num f (s + 7) l).used })
+          (record { v = c % 128 * 2 ^ s % 18446744073709551616; used = 1 })).used ≤ suc (length l)
+    go ih true = omega ih
+    go ih false = omega
+
+pub opened : {A : Type 0} (b : Bool) (x : Option A) (v : A) → when b x ≡ Some v → (b ≡ true) × (x ≡ Some v)
+opened true x v e = (refl, e)
+opened false x v e = absurd (cc e)
+
+pub and-both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-both true b e = (refl, e)
+and-both false b e = absurd (cc e)
+
+pub some-same : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
+some-same x y e = cc e
+
+-- What an accepted block says of its places.
+pub record Placed (b : Block) (n count k pos len : ℕ) : Type 0 where
+  pub from : b.from ≡ from_k n count k
+  pub whole : b.length ≡ from_k n count (k + 1) - from_k n count k
+  pub after : pos ≤ b.at
+  pub inside : b.at + b.size ≤ len
+  pub size : 5 ≤ b.size
+  pub mib : b.mib ≤ 1048576
+
+pub block-placed : (n count k pos len : ℕ) (w : List ℕ) (b : Block) → length w ≤ len - pos → pos ≤ len →
+    block n count k pos len w ≡ Some b → Placed b n count k pos len
+block-placed n count k pos len w b lw lp e =
+    let h = heads w in
+    let one = opened _ _ b e in
+    let small = opened _ _ b one.1 in
+    let two = opened _ _ b small.1 in
+    let three = opened _ _ b two.1 in
+    let four' = opened _ _ b three.1 in
+    let is = some-same _ b four'.1 in
+    let big : 5 ≤ h.size = (leb-eq-true_iff 5 h.size).0 (and-both _ _ one.0).0 in
+    let fits : h.size ≤ len - (pos + h.inner) = (leb-eq-true_iff h.size (len - (pos + h.inner))).0 two.0 in
+    let exact : h.whole ≡ from_k n count (k + 1) - from_k n count k = (eqb-eq-true_iff h.whole _).0 three.0 in
+    let in_a : (number w).used ≤ length w = number-inside 10 0 w in
+    let in_b : (number (drop (number w).used w)).used ≤ length w - (number w).used =
+          omega (number-inside 10 0 (drop (number w).used w), length-drop (number w).used w) in
+    record {
+      from = sym (ap (λ b. b.from) is);
+      whole = sym (ap (λ b. b.length) is) ∙ exact;
+      after = omega (ap (λ b. b.at) is);
+      inside = omega (ap (λ b. b.at) is, ap (λ b. b.size) is, fits, in_a, in_b, lw, lp, big);
+      size = omega (ap (λ b. b.size) is, big);
+      mib = omega (ap (λ b. b.mib) is, (leb-eq-true_iff h.mib 1048576).0 small.0);
+    }
+
+pub when-true : {A : Type 0} (b : Bool) (x : Option A) → b ≡ true → when b x ≡ x
+when-true true x e = refl
+when-true false x e = absurd (cc e)
+
+pub when-false : {A : Type 0} (b : Bool) (x : Option A) → b ≡ false → when b x ≡ None
+when-false false x e = refl
+when-false true x e = absurd (cc e)
+
+pub when-none : {A : Type 0} (b : Bool) → when {A = A} b None ≡ None
+when-none true = refl
+when-none false = refl
+
+pub behind-append : (a b : List Block) (f : Option Found) → behind a (behind b f) ≡ behind (a ++ b) f
+behind-append a b None = refl
+behind-append a b (Some f) = ap (λ x. Some (record { blocks = x; pos = f.pos })) (sym (append_assoc a b f.blocks))
+
+pub sums-append : (a : List Block) (b : Block) → sums (a ++ [ b ]) ≡ sums a ++ bytes4 b.sum
+sums-append [] b = append-nil (bytes4 b.sum)
+sums-append (x ∷ a) b = ap (λ y. bytes4 x.sum ++ y) (sums-append a b) ∙ sym (append_assoc (bytes4 x.sum) (sums a) (bytes4 b.sum))
+
+pub takes-append : (a : List Block) (b : Block) → takes (a ++ [ b ]) ≡ takes a ++ bytes4 b.mib
+takes-append [] b = append-nil (bytes4 b.mib)
+takes-append (x ∷ a) b = ap (λ y. bytes4 x.mib ++ y) (takes-append a b) ∙ sym (append_assoc (bytes4 x.mib) (takes a) (bytes4 b.mib))
+
+pub walk-stop : (n count k pos : ℕ) (l : List ℕ) → walk n count 0 k pos l ≡ Some (record { blocks = []; pos = pos })
+unfolding walk
+walk-stop n count k pos l = refl
+
+pub walk-next : (n count left k pos : ℕ) (l : List ℕ) → walk n count (suc left) k pos l ≡
+    when (leb 6 (length l - pos))
+      (follow (block n count k pos (length l) (window pos l))
+        (λ b. behind [ b ] (walk n count left (k + 1) (b.at + b.size) l)))
+unfolding walk
+walk-next n count left k pos l = refl
+
+-- k blocks are read, and the next one stands at pos.
+pub record Walking (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) : Type 0 where
+  pub few : k ≤ count
+  pub within : pos ≤ length l
+  pub summed : added ≡ sums blocks
+  pub held : taken ≡ takes blocks
+  pub same : behind blocks (walk n count (count - k) k pos l) ≡ walk n count count 0 start l
+
+pub walking-start : (l : List ℕ) (n count start : ℕ) → start ≤ length l → Walking l n count start [] [] [] start 0
+walking-start l n count start le = record { few = omega; within = le; summed = refl; held = refl; same = ap (λ c. behind [] (walk n count c 0 start l)) (let e : count - 0 ≡ count = omega in e) ∙ go (walk n count count 0 start l) }
+  where
+    go : (f : Option Found) → behind [] f ≡ f
+    go None = refl
+    go (Some f) = refl
+
+pub walking-step : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) (b : Block)
+    (blocks' : List Block) (added' taken' : List ℕ) (pos' k' : ℕ) →
+    Walking l n count start blocks added taken pos k → k < count → 6 ≤ length l - pos → block n count k pos (length l) (window pos l) ≡ Some b →
+    blocks' ≡ blocks ++ [ b ] → added' ≡ added ++ bytes4 b.sum → taken' ≡ taken ++ bytes4 b.mib → pos' ≡ b.at + b.size → k' ≡ k + 1 →
+    Walking l n count start blocks' added' taken' pos' k'
+walking-step l n count start blocks added taken pos k b blocks' added' taken' pos' k' w lt room e eb ea et ep ek =
+    let placed = block-placed n count k pos (length l) (window pos l) b (omega (length-take 32 (drop pos l), length-drop pos l)) w.within e in
+    let left : count - k ≡ suc (count - k') = omega (lt, ek) in
+    let next : walk n count (count - k) k pos l ≡ behind [ b ] (walk n count (count - k') k' pos' l) =
+          ap (λ c. walk n count c k pos l) left
+            ∙ walk-next n count (count - k') k pos l
+            ∙ when-true _ _ ((leb-eq-true_iff 6 (length l - pos)).1 room)
+            ∙ ap (λ x. follow x (λ b. behind [ b ] (walk n count (count - k') (k + 1) (b.at + b.size) l))) e
+            ∙ ap (λ q. behind [ b ] (walk n count (count - k') q (b.at + b.size) l)) (sym ek)
+            ∙ ap (λ q. behind [ b ] (walk n count (count - k') k' q l)) (sym ep) in
+    record {
+      few = omega (lt, ek);
+      within = omega (placed.inside, ep);
+      summed = ea ∙ ap (λ x. x ++ bytes4 b.sum) w.summed ∙ sym (sums-append blocks b) ∙ ap sums (sym eb);
+      held = et ∙ ap (λ x. x ++ bytes4 b.mib) w.held ∙ sym (takes-append blocks b) ∙ ap takes (sym eb);
+      same =
+        ap (λ x. behind x (walk n count (count - k') k' pos' l)) eb
+          ∙ sym (behind-append blocks [ b ] (walk n count (count - k') k' pos' l))
+          ∙ ap (behind blocks) (sym next)
+          ∙ w.same;
+    }
+
+-- Where no block can be, there is no table.
+pub walking-cut : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) →
+    Walking l n count start blocks added taken pos k → k < count →
+    (length l - pos < 6) ⊎ (block n count k pos (length l) (window pos l) ≡ None) → walk n count count 0 start l ≡ None
+walking-cut l n count start blocks added taken pos k w lt why =
+    let left : count - k ≡ suc (count - k - 1) = omega lt in
+    sym w.same
+      ∙ ap (λ c. behind blocks (walk n count c k pos l)) left
+      ∙ ap (behind blocks)
+          (walk-next n count (count - k - 1) k pos l
+            ∙ elim why [
+                | inl room ↦ when-false _ _ ((leb-eq-false_iff 6 (length l - pos)).1 room)
+                | inr none ↦
+                    ap (λ x. when (leb 6 (length l - pos)) (follow x (λ b. behind [ b ] (walk n count (count - k - 1) (k + 1) (b.at + b.size) l)))) none
+                      ∙ when-none (leb 6 (length l - pos))
+                ])
+
+pub walking-end : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) →
+    Walking l n count start blocks added taken pos k → count ≤ k → walk n count count 0 start l ≡ Some (record { blocks = blocks; pos = pos })
+walking-end l n count start blocks added taken pos k w le =
+    sym w.same
+      ∙ ap (λ c. behind blocks (walk n count c k pos l)) (let e : count - k ≡ 0 = omega le in e)
+      ∙ ap (behind blocks) (walk-stop n count k pos l)
+      ∙ ap (λ b. Some (record { blocks = b; pos = pos })) (append-nil blocks)
+
+-- ---- the exits of the code, each with what the spec says there
+
+pub table-is : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → table l ≡
+    when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l))
+unfolding table
+table-is l h e = ap (λ x. follow x (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l)))) e
+
+pub table-not_ours : (l : List ℕ) → head (window 0 l) ≡ None → table l ≡ None
+unfolding table
+table-not_ours l e = ap (λ x. follow x (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l)))) e
+
+pub table-many : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → length l / 6 < h.count → table l ≡ None
+table-many l h e lt = table-is l h e ∙ when-false _ _ ((leb-eq-false_iff h.count (length l / 6)).1 lt)
+
+pub table-cut : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → walk h.n h.count h.count 0 h.pos l ≡ None → table l ≡ None
+table-cut l h e none =
+    table-is l h e
+      ∙ ap (λ x. when (leb h.count (length l / 6)) (follow x (closed h.n l))) none
+      ∙ when-none (leb h.count (length l / 6))
+
+pub table-all : (l : List ℕ) (h : Head) (f : Found) → head (window 0 l) ≡ Some h → h.count ≤ length l / 6 →
+    walk h.n h.count h.count 0 h.pos l ≡ Some f → table l ≡ closed h.n l f
+table-all l h f e le some =
+    table-is l h e
+      ∙ when-true _ _ ((leb-eq-true_iff h.count (length l / 6)).1 le)
+      ∙ ap (λ x. follow x (closed h.n l)) some
+
+pub head-placed : (w : List ℕ) (h : Head) → head w ≡ Some h → h.pos ≤ length w
+head-placed w h e =
+    let one = opened _ _ h e in
+    let two = opened _ _ h one.1 in
+    let is = some-same _ h two.1 in
+    let enough : 4 ≤ length w = (leb-eq-true_iff 4 (length w)).0 (and-both _ _ one.0).0 in
+    let a : (number (drop 4 w)).used ≤ length w - 4 = omega (number-inside 10 0 (drop 4 w), length-drop 4 w) in
+    let b : (number (drop (4 + (number (drop 4 w)).used) w)).used ≤ length w - (4 + (number (drop 4 w)).used) =
+          omega (number-inside 10 0 (drop (4 + (number (drop 4 w)).used) w), length-drop (4 + (number (drop 4 w)).used) w) in
+    omega (ap (λ h. h.pos) is, a, b, enough)
+
+pub closes-long : (w s : List ℕ) → length w ≢ 4 → closes w s ≡ false
+closes-long w s ne = ap (λ b. b && eqb (four w 0) (check_sum s)) ((eqb-eq-false_iff (length w) 4).1 ne)
+
+pub take-all : (n : ℕ) (l : List ℕ) → length l ≤ n → take n l ≡ l
+take-all zero [] le = refl
+take-all zero (x ∷ l) le = absurd omega
+take-all (suc n) [] le = refl
+take-all (suc n) (x ∷ l) le = ap (λ t. x ∷ t) (take-all n l (omega le))
+
+-- 5 bytes are enough to see whether 4 are left.
+pub closes-window : (l s : List ℕ) → closes (take 5 l) s ≡ closes l s
+closes-window l s = elim (let cases : (length l ≤ 5) ⊎ (5 < length l) = omega in cases) [
+      | inl le ↦ ap (λ w. closes w s) (take-all 5 l le)
+      | inr lt ↦ closes-long (take 5 l) s (λ e. omega (e, length-take 5 l, lt)) ∙ sym (closes-long l s (λ e. omega (e, lt)))
+      ]
+
+pub drop-first : {A : Type 0} (all : List A) (k : ℕ) (p : A) (ps : List A) (d : A) → drop k all ≡ p ∷ ps →
+    (k < length all) × (get_or all k d ≡ p) × (drop (suc k) all ≡ ps)
+drop-first [] zero p ps d e = absurd (cc e)
+drop-first [] (suc k) p ps d e = absurd (cc e)
+drop-first (x ∷ all) zero p ps d e = (omega, cc e, cc e)
+drop-first (x ∷ all) (suc k) p ps d e = let r = drop-first all k p ps d e in (omega r.0, r.1, r.2)
+
+pub take-none : {A : Type 0} (l : List A) (n : ℕ) → n ≡ 0 → take n l ≡ []
+take-none l zero e = refl
+take-none l (suc n) e = absurd (omega e)
+
+pieces_of-one : (all : List (List ℕ)) (k at m : ℕ) (rest : List Piece) →
+    pieces_of all (cond (eqb m 0) [] [ record { part = k; at = at; n = m } ] ++ rest) ≡ take m (drop at (get_or all k [])) ++ pieces_of all rest
+unfolding pieces_of
+pieces_of-one all k at m rest = go (eqb m 0) refl
+  where
+    go : (b : Bool) → eqb m 0 ≡ b →
+        pieces_of all (cond b [] [ record { part = k; at = at; n = m } ] ++ rest) ≡ take m (drop at (get_or all k [])) ++ pieces_of all rest
+    go true e = ap (λ x. x ++ pieces_of all rest) (sym (take-none (drop at (get_or all k [])) m ((eqb-eq-true_iff m 0).0 e)))
+    go false e = refl
+
+-- The pieces hold what the joined parts hold there.
+pub pieces-hold : (all : List (List ℕ)) (k : ℕ) (ps : List (List ℕ)) (at n : ℕ) → drop k all ≡ ps →
+    pieces_of all (pieces k (sizes ps) at n) ≡ take n (drop at (joined ps))
+unfolding pieces pieces_of sizes joined
+pieces-hold all k [] at n e = sym (ap (take n) (drop-nil at) ∙ take-nil n)
+pieces-hold all k (p ∷ ps) at n e =
+    go (leb (length p) at) refl (drop-first all k p ps [] e) (λ at n e. pieces-hold all (suc k) ps at n e)
+  where
+    go : (b : Bool) → leb (length p) at ≡ b → (k < length all) × (get_or all k [] ≡ p) × (drop (suc k) all ≡ ps) →
+        ((at n : ℕ) → drop (suc k) all ≡ ps → pieces_of all (pieces (suc k) (sizes ps) at n) ≡ take n (drop at (joined ps))) →
+        pieces_of all
+          (cond b
+            (pieces (suc k) (sizes ps) (at - length p) n)
+            (cond (eqb (min n (length p - at)) 0) [] [ record { part = k; at = at; n = min n (length p - at) } ]
+              ++ pieces (suc k) (sizes ps) 0 (n - min n (length p - at))))
+        ≡ take n (drop at (p ++ joined ps))
+    go true b f ih =
+        let le : length p ≤ at = (leb-eq-true_iff (length p) at).0 b in
+        ih (at - length p) n f.2
+          ∙ sym (ap (take n) (drop-append at p (joined ps) ∙ ap (λ x. x ++ drop (at - length p) (joined ps)) (drop_of_length-le p le)))
+    go false b f ih =
+        let lt : at < length p = (leb-eq-false_iff (length p) at).0 b in
+        let m = min n (length p - at) in
+        let size : length (drop at p) ≡ length p - at = length-drop at p in
+        pieces_of-one all k at m (pieces (suc k) (sizes ps) 0 (n - m))
+          ∙ ap (λ x. take m (drop at x) ++ pieces_of all (pieces (suc k) (sizes ps) 0 (n - m))) f.1
+          ∙ ap (λ x. take m (drop at p) ++ x) (ih 0 (n - m) f.2)
+          ∙ ap (λ x. take m (drop at p) ++ take x (joined ps)) (let e : n - m ≡ n - length (drop at p) = omega size in e)
+          ∙ ap (λ x. x ++ take (n - length (drop at p)) (joined ps)) (same n (drop at p) m (omega size))
+          ∙ sym (ap (take n) (drop-append_of_le at p (joined ps) (omega lt)) ∙ take-append n (drop at p) (joined ps))
+      where
+        same : (n : ℕ) (l : List ℕ) (m : ℕ) → m ≡ min n (length l) → take m l ≡ take n l
+        same n l m e = elim (let cases : (n ≤ length l) ⊎ (length l < n) = omega in cases) [
+              | inl le ↦ ap (λ x. take x l) (let e' : m ≡ n = omega (e, le) in e')
+              | inr lt ↦ take_of_length-le l (let e' : length l ≤ m = omega (e, lt) in e') ∙ sym (take_of_length-le l (let e' : length l ≤ n = omega lt in e'))
+              ]
+
+AllIn-append : (ps : List (List ℕ)) (a b : List Piece) → AllIn ps a → AllIn ps b → AllIn ps (a ++ b)
+AllIn-append ps [] b ha hb = hb
+AllIn-append ps (p ∷ a) b ha hb = (ha.0, AllIn-append ps a b ha.1 hb)
+
+-- And each lies inside its part.
+pub pieces-in : (all : List (List ℕ)) (k : ℕ) (ps : List (List ℕ)) (at n : ℕ) → drop k all ≡ ps → AllIn all (pieces k (sizes ps) at n)
+unfolding pieces sizes
+pieces-in all k [] at n e = tt
+pieces-in all k (p ∷ ps) at n e = go (leb (length p) at) refl (drop-first all k p ps [] e) (λ at n e. pieces-in all (suc k) ps at n e)
+  where
+    go : (b : Bool) → leb (length p) at ≡ b → (k < length all) × (get_or all k [] ≡ p) × (drop (suc k) all ≡ ps) →
+        ((at n : ℕ) → drop (suc k) all ≡ ps → AllIn all (pieces (suc k) (sizes ps) at n)) →
+        AllIn all
+          (cond b
+            (pieces (suc k) (sizes ps) (at - length p) n)
+            (cond (eqb (min n (length p - at)) 0) [] [ record { part = k; at = at; n = min n (length p - at) } ]
+              ++ pieces (suc k) (sizes ps) 0 (n - min n (length p - at))))
+    go true b f ih = ih (at - length p) n f.2
+    go false b f ih = AllIn-append all _ _ (one (eqb (min n (length p - at)) 0)) (ih 0 (n - min n (length p - at)) f.2)
+      where
+        one : (b : Bool) → AllIn all (cond b [] [ record { part = k; at = at; n = min n (length p - at) } ])
+        one true = tt
+        one false =
+            let fits : at + min n (length p - at) ≤ length (get_or all k []) = omega (ap length f.1, (leb-eq-false_iff (length p) at).0 b) in
+            ((f.0, fits), tt)
+
+-- ---- the steps of the code that finds the pieces
+
+pub pieces-stop : (k : ℕ) (ls : List ℕ) (at n : ℕ) → length ls ≤ k → pieces k (drop k ls) at n ≡ []
+unfolding pieces
+pieces-stop k ls at n le = ap (λ l. pieces k l at n) (drop_of_length-le ls le)
+
+pub pieces-skip : (k : ℕ) (ls : List ℕ) (at n has : ℕ) → k < length ls → has ≡ get_or ls k 0 → has ≤ at →
+    pieces k (drop k ls) at n ≡ pieces (suc k) (drop (suc k) ls) (at - has) n
+unfolding pieces
+pieces-skip k ls at n has lt eh le =
+    ap (λ l. pieces k l at n) (drop-cons ls k lt ∙ ap (λ h. h ∷ drop (suc k) ls) (sym eh)) ∙ go (leb has at) ((leb-eq-true_iff has at).1 le)
+  where
+    go : (b : Bool) → b ≡ true →
+        cond b (pieces (suc k) (drop (suc k) ls) (at - has) n)
+          (cond (eqb (min n (has - at)) 0) [] [ record { part = k; at = at; n = min n (has - at) } ] ++ pieces (suc k) (drop (suc k) ls) 0 (n - min n (has - at)))
+        ≡ pieces (suc k) (drop (suc k) ls) (at - has) n
+    go true e = refl
+    go false e = absurd (cc e)
+
+pub pieces-take : (k : ℕ) (ls : List ℕ) (at n has some : ℕ) → k < length ls → has ≡ get_or ls k 0 → at < has → some ≡ min n (has - at) →
+    pieces k (drop k ls) at n
+      ≡ cond (eqb some 0) [] [ record { part = k; at = at; n = some } ] ++ pieces (suc k) (drop (suc k) ls) 0 (n - some)
+unfolding pieces
+pieces-take k ls at n has some lt eh la es =
+    ap (λ l. pieces k l at n) (drop-cons ls k lt ∙ ap (λ h. h ∷ drop (suc k) ls) (sym eh))
+      ∙ go (leb has at) ((leb-eq-false_iff has at).1 la)
+      ∙ ap (λ m. cond (eqb m 0) [] [ record { part = k; at = at; n = m } ] ++ pieces (suc k) (drop (suc k) ls) 0 (n - m)) (sym es)
+  where
+    go : (b : Bool) → b ≡ false →
+        cond b (pieces (suc k) (drop (suc k) ls) (at - has) n)
+          (cond (eqb (min n (has - at)) 0) [] [ record { part = k; at = at; n = min n (has - at) } ] ++ pieces (suc k) (drop (suc k) ls) 0 (n - min n (has - at)))
+        ≡ cond (eqb (min n (has - at)) 0) [] [ record { part = k; at = at; n = min n (has - at) } ] ++ pieces (suc k) (drop (suc k) ls) 0 (n - min n (has - at))
+    go false e = refl
+    go true e = absurd (cc e)
+
+-- Of all parts, the first k are measured.
+pub record Measuring (parts : List (List ℕ)) (lengths : List ℕ) (total k : ℕ) : Type 0 where
+  pub few : k ≤ length parts
+  pub sized : lengths ++ sizes (drop k parts) ≡ sizes parts
+  pub summed : total + length (joined (drop k parts)) ≡ length (joined parts)
+
+pub measuring-start : (parts : List (List ℕ)) → Measuring parts [] 0 0
+measuring-start parts = record { few = omega; sized = refl; summed = omega }
+
+pub measuring-room : (parts : List (List ℕ)) (lengths : List ℕ) (total k n : ℕ) → Measuring parts lengths total k → k < length parts →
+    n ≡ length (get_or parts k []) → total + n + length (joined (drop (suc k) parts)) ≡ length (joined parts)
+unfolding joined
+measuring-room parts lengths total k n m lt en =
+    omega
+      (en, m.summed, ap (λ l. length (joined l)) (drop-eq-get_or-cons parts k [] lt),
+       length-append (get_or parts k []) (joined (drop (suc k) parts)))
+
+pub measuring-step : (parts : List (List ℕ)) (lengths : List ℕ) (total k n : ℕ) (lengths' : List ℕ) (total' k' : ℕ) → Measuring parts lengths total k →
+    k < length parts → n ≡ length (get_or parts k []) → lengths' ≡ lengths ++ [ n ] → total' ≡ total + n → k' ≡ k + 1 →
+    Measuring parts lengths' total' k'
+unfolding sizes
+measuring-step parts lengths total k n lengths' total' k' m lt en el et ek =
+    let next : k' ≡ suc k = omega ek in
+    record {
+      few = omega (lt, ek);
+      sized =
+        ap (λ l. l ++ sizes (drop k' parts)) el
+          ∙ append_assoc lengths [ n ] (sizes (drop k' parts))
+          ∙ ap (λ i. lengths ++ n ∷ sizes (drop i parts)) next
+          ∙ ap (λ x. lengths ++ x ∷ sizes (drop (suc k) parts)) en
+          ∙ ap (λ l. lengths ++ sizes l) (sym (drop-eq-get_or-cons parts k [] lt))
+          ∙ m.sized;
+      summed = omega (et, measuring-room parts lengths total k n m lt en, ap (λ i. length (joined (drop i parts))) next);
+    }
+
+pub measuring-end : (parts : List (List ℕ)) (lengths : List ℕ) (total k : ℕ) → Measuring parts lengths total k → length parts ≤ k →
+    (lengths ≡ sizes parts) × (total ≡ length (joined parts))
+unfolding sizes joined
+measuring-end parts lengths total k m le =
+    let none = drop_of_length-le parts le in
+    (sym (append-nil lengths) ∙ ap (λ l. lengths ++ sizes l) (sym none) ∙ m.sized, omega (m.summed, ap (λ l. length (joined l)) none))
+
+-- ---- the steps of the code that reads the pieces
+
+pub piece-read : (part got : List ℕ) (from n at : ℕ) (ps : List (List ℕ)) (p : Piece) → part ≡ get_or ps p.part [] → from ≡ p.at → n ≡ p.n →
+    got ≡ drop from (take (from + n) part) → got ≡ piece_of ps p
+piece-read part got from n at ps p ep ef en eg =
+    eg
+      ∙ drop-take from (from + n) part
+      ∙ ap (λ m. take m (drop from part)) (let e : from + n - from ≡ p.n = omega en in e)
+      ∙ ap (λ f. take p.n (drop f part)) ef
+      ∙ ap (λ q. take p.n (drop p.at q)) ep
+
+pub AllIn-first : (ps : List (List ℕ)) (l : List Piece) (p : Piece) (rest : List Piece) → l ≡ p ∷ rest → AllIn ps l → In ps p × AllIn ps rest
+AllIn-first ps l p rest e h = subst (AllIn ps) e h
+
+pub pieces_of-first : (ps : List (List ℕ)) (l : List Piece) (p : Piece) (rest : List Piece) → l ≡ p ∷ rest →
+    pieces_of ps l ≡ piece_of ps p ++ pieces_of ps rest
+unfolding pieces_of
+pieces_of-first ps l p rest e = ap (pieces_of ps) e
+
+pub pieces_of-none : (ps : List (List ℕ)) (l : List Piece) → l ≡ [] → pieces_of ps l ≡ []
+unfolding pieces_of
+pieces_of-none ps l e = ap (pieces_of ps) e
+
+pub pushed : (out out' : List Piece) (p : Piece) (some : ℕ) → ((0 < some) × (out' ≡ out ++ [ p ])) ⊎ ((some ≤ 0) × (out' ≡ out)) →
+    out' ≡ out ++ cond (eqb some 0) [] [ p ]
+pushed out out' p some (inl h) = h.1 ∙ ap (λ b. out ++ cond b [] [ p ]) (sym ((eqb-eq-false_iff some 0).1 (λ e. omega (e, h.0))))
+pushed out out' p some (inr h) = h.1 ∙ sym (append-nil out) ∙ ap (λ b. out ++ cond b [] [ p ]) (sym ((eqb-eq-true_iff some 0).1 (omega h.0)))
+
+
+-- ---- the steps of `restore`
+
+-- What comes out if `out` is there already.
+abbrev pub before : List ℕ → Option (List ℕ) → Option (List ℕ)
+before out x = follow x (λ r. Some (out ++ r))
+
+pub before-append : (a b : List ℕ) (x : Option (List ℕ)) → before a (before b x) ≡ before (a ++ b) x
+before-append a b None = refl
+before-append a b (Some r) = ap Some (sym (append_assoc a b r))
+
+pub before-nothing : (x : Option (List ℕ)) → before [] x ≡ x
+before-nothing None = refl
+before-nothing (Some r) = refl
+
+pub unpacked-step : (gives : List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) (d : List ℕ) → bl ≡ b ∷ rest →
+    gives (take b.size (drop b.at l)) ≡ Some d → length d ≡ b.length → check_sum d ≡ b.sum →
+    before (out ++ d) (unpacked gives l rest) ≡ before out (unpacked gives l bl)
+unfolding unpacked
+unpacked-step gives l out bl b rest d e is long sum =
+    sym (before-append out d (unpacked gives l rest))
+      ∙ ap (before out)
+          (sym
+            (ap (unpacked gives l) e
+              ∙ ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (follow (unpacked gives l rest) (λ r. Some (d ++ r))))) is
+              ∙ when-true _ _
+                  (ap (λ t. t && eqb (check_sum d) b.sum) ((eqb-eq-true_iff (length d) b.length).1 long) ∙ (eqb-eq-true_iff (check_sum d) b.sum).1 sum)))
+
+pub unpacked-stuck : (gives : List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) → bl ≡ b ∷ rest →
+    (gives (take b.size (drop b.at l)) ≡ None) ⊎ ((d : List ℕ) × (gives (take b.size (drop b.at l)) ≡ Some d) × ((length d ≢ b.length) ⊎ (check_sum d ≢ b.sum))) →
+    before out (unpacked gives l bl) ≡ None
+unfolding unpacked
+unpacked-stuck gives l out bl b rest e (inl none) =
+    ap (before out)
+      (ap (unpacked gives l) e
+        ∙ ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (follow (unpacked gives l rest) (λ r. Some (d ++ r))))) none)
+unpacked-stuck gives l out bl b rest e (inr (d, is, why)) =
+    ap (before out)
+      (ap (unpacked gives l) e
+        ∙ ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (follow (unpacked gives l rest) (λ r. Some (d ++ r))))) is
+        ∙ when-false _ _
+            (elim why [
+              | inl long ↦ ap (λ t. t && eqb (check_sum d) b.sum) ((eqb-eq-false_iff (length d) b.length).1 long)
+              | inr sum ↦ ap (λ t. eqb (length d) b.length && t) ((eqb-eq-false_iff (check_sum d) b.sum).1 sum) ∙ and-false (eqb (length d) b.length)
+              ]))
+  where
+    and-false : (t : Bool) → (t && false) ≡ false
+    and-false true = refl
+    and-false false = refl
+
+pub unpacked-end : (gives : List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) → bl ≡ [] → before out (unpacked gives l bl) ≡ Some out
+unfolding unpacked
+unpacked-end gives l out bl e = ap (λ x. before out (unpacked gives l x)) e ∙ ap Some (append-nil out)
+
+pub restored-is : (gives : List ℕ → Option (List ℕ)) (l : List ℕ) (t : Table) → table l ≡ Some t → restored gives l ≡ unpacked gives l t.blocks
+unfolding restored
+restored-is gives l t e = ap (λ x. follow x (λ t. unpacked gives l t.blocks)) e
+
+pub restored-none : (gives : List ℕ → Option (List ℕ)) (l : List ℕ) → table l ≡ None → restored gives l ≡ None
+unfolding restored
+restored-none gives l e = ap (λ x. follow x (λ t. unpacked gives l t.blocks)) e

@@ -17,13 +17,13 @@ paq8px is v218 at `-9L`; on the 25 datasets it is the better one of `-9L` and `-
 
 | | Size | Ours is | We are smaller on |
 |---|---:|---:|---:|
-| bsc -e2 -r -s | 23,582,179 | -29.6% | 96 |
-| bsc -e2 | 23,830,819 | -30.3% | 96 |
-| xz -9e | 24,713,660 | -32.8% | 101 |
-| brotli -q 11 | 25,087,229 | -33.8% | 101 |
-| bzip2 -9 | 25,446,547 | -34.7% | 101 |
-| zstd -19 | 26,473,008 | -37.3% | 101 |
-| the best of them for each file | 22,798,811 | -27.2% | 95 |
+| bsc -e2 -r -s | 23,582,179 | -29.8% | 96 |
+| bsc -e2 | 23,830,819 | -30.5% | 96 |
+| xz -9e | 24,713,660 | -33.0% | 101 |
+| brotli -q 11 | 25,087,229 | -34.0% | 101 |
+| bzip2 -9 | 25,446,547 | -34.9% | 101 |
+| zstd -19 | 26,473,008 | -37.5% | 101 |
+| the best of them for each file | 22,798,811 | -27.4% | 95 |
 
 ## Memory
 
@@ -31,7 +31,7 @@ The most that a process had at any time, in MiB, on one thread. Each file is 1 M
 
 | | Compress, middle file | most | on | Decompress, middle file | most | on |
 |---|---:|---:|---|---:|---:|---|
-| **Ours** | 33 | 230 | paper.pdf | 24 | 161 | paper.pdf |
+| **Ours** | 36 | 232 | paper.pdf | 24 | 55 | paper.pdf |
 | zstd -19 | 22 | 23 | busybox-x86_64 | 4 | 5 | guava.jar |
 | xz -9e | 78 | 80 | flask.tar | 5 | 5 | requests.whl |
 | brotli -q 11 | 27 | 64 | chinook.sqlite | 4 | 4 | busybox-armv7l |
@@ -54,7 +54,7 @@ The most that a process had at any time, in MiB, on one thread. Each file is 1 M
 | sound and signals | 7 | 2,064,474 | -22.0% | +0.0% |
 | biology | 4 | 444,163 | -24.8% | +9.5% |
 | shapes, fonts, weights | 5 | 1,047,677 | -13.0% | +9.6% |
-| already compressed | 5 | 738,927 | -54.2% | -55.2% |
+| already compressed | 5 | 691,566 | -57.2% | -55.2% |
 
 ## Every file
 
@@ -160,4 +160,4 @@ The most that a process had at any time, in MiB, on one thread. Each file is 1 M
 | guava.jar | program: Java archive | 1,048,576 | 336,472 | 981,802 | brotli -q 11 | -65.7% | 219,380 | +53.4% |
 | canada.json | JSON: map outlines | 1,048,576 | 157,789 | 176,470 | bsc -e2 | -10.6% | 96,290 | +63.9% |
 | citm.json | JSON: concert catalog | 1,048,576 | 4,981 | 7,102 | bzip2 -9 | -29.9% | 2,955 | +68.6% |
-| paper.pdf | compressed: PDF paper | 1,048,576 | 282,831 | 550,837 | brotli -q 11 | -48.7% | too slow |  |
+| paper.pdf | compressed: PDF paper | 1,048,576 | 235,470 | 550,837 | brotli -q 11 | -57.3% | too slow |  |

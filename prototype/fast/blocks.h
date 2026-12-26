@@ -2,7 +2,7 @@
 // many are packed at once, and not on the file. Blocks are read, packed and written while others still are, and each has its own checksum.
 //
 // The format: "FSTB", the file's length and the number of blocks; for each block its packed length, how many MiB of memory restoring it takes, and the block, as after the "FST5" of a
-// small file: length, checksum, data; and at the end a checksum of all their checksums, in order. The blocks are all as long as each other, up to a byte. A file that is one block is packed as "FST5", as ever.
+// small file: length, checksum, data; and at the end a checksum of all their checksums, in order, and then of all these numbers of MiB. The blocks are all as long as each other, up to a byte. A file that is one block is packed as "FST5", as ever.
 //
 // Either may be split into parts, OUT.001 and so on, all of the same size but the last. They are slices and nothing more: joined, they are the packed file.
 #include <dirent.h>
@@ -18,7 +18,6 @@
 #ifndef FILE_PART
 #define FILE_PART 1024                                   // the smallest part
 #endif
-enum { FB_LONGEST = 1 << 30 };                           // of a block. Places in the data have 32 bits, with a sign
 static int64_t fb_from(int64_t n, int64_t blocks, int64_t k) { return (int64_t)((__int128)n * k / blocks); }
 
 // The name of a part. No printf, since a signal may ask for it.
@@ -276,6 +275,7 @@ static int64_t fb_memory(void) {
 }
 // How many blocks at once, if one takes so many bytes. Threads that are left over work within the blocks.
 static int fb_at_once(int64_t blocks, int64_t one) {
+    g_room.used = g_room.next = 0; g_room.busy = g_room.waiting = g_room.off = 0;       // a file before this one may have ended early
     g_room.most = fb_memory() / 4 * 3;
     const int64_t fit = g_room.most / one, most = g_threads < blocks ? g_threads : blocks;
     const int k = (int)(fit < 1 ? 1 : fit < most ? fit : most);
@@ -319,7 +319,7 @@ static int pack_file(const char *from, const char *to, const char *parts) {     
     put_u64(&head, (uint64_t)blocks);
     if (!fb_create(&o, to, part)) return fb_say(to);
     FbQueue q = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, got(calloc((size_t)at_once * 2, sizeof(Buf))), 0, at_once * 2, &o, 0, 0, got(calloc((size_t)blocks, sizeof(MiPlace *)))};
-    uint32_t *const sums = got(malloc((size_t)blocks * 4));
+    uint32_t *const sums = got(malloc((size_t)blocks * 8)), *const takes = sums + blocks;
     if (!fb_add(&o, head.p, head.n)) { fb_finish(&o, 0); return fb_say(to); }
 #pragma omp parallel for num_threads(at_once) schedule(dynamic, 1)
     for (int64_t k = 0; k < blocks; k++) {
@@ -337,14 +337,14 @@ static int pack_file(const char *from, const char *to, const char *parts) {     
         free(in);
         if (there) {
             put_u64(&all, (uint64_t)b.n);
-            put_u64(&all, (uint64_t)(g_need >> 20) + 1);
+            put_u64(&all, takes[k] = (uint32_t)(g_need >> 20) + 1);
             put(&all, b.p, b.n);
             free(b.p);
         } else fb_fail(&q, 2);
         room_leave(room, all.n);
         if (there) fb_put(&q, k, all);
     }
-    const uint32_t sum = check_sum((const uint8_t *)sums, blocks * 4);
+    const uint32_t sum = check_sum((const uint8_t *)sums, blocks * 8);
     if (!q.bad && !fb_add(&o, (const uint8_t *)&sum, 4)) { q.bad = 1; q.why = errno; }
     const int ok = fb_finish(&o, !q.bad);
     if (q.bad) errno = q.why;
@@ -377,7 +377,7 @@ static int unpack_file(const char *from, const char *to) {
         fb_close(&f);
         Rd h = {in, len, 4};
         const int64_t is = len > 4 ? (int64_t)get_u64(&h) : 0;                 // it doesn't say what it takes, so for the worst case
-        if (is > 0 && is < (int64_t)1 << 40) g_threads = fb_threads(g_threads, fb_memory() / 4 * 3, 3 * is + 6 * least(open_most(is), OPEN_CAP));
+        if (is > 0 && is <= LONGEST) g_threads = fb_threads(g_threads, fb_memory() / 4 * 3, 3 * is + 6 * least(open_most(is), OPEN_CAP));
         const int fault = decompress(in, len, &out, &n);
         free(in);
         if (fault) return fb_fault(fault);
@@ -388,10 +388,10 @@ static int unpack_file(const char *from, const char *to) {
     // Where the blocks are, how long they get and whether all are there, before any is restored.
     Rd r = {first, len < 32 ? len : 32, 4};
     const int64_t n = (int64_t)get_u64(&r), blocks = (int64_t)get_u64(&r);
-    if (n < 0 || blocks < 2 || blocks > n || (n - 1) / blocks >= FB_LONGEST) return fb_fault(-1);
+    if (n < 0 || blocks < 2 || blocks > n || (n - 1) / blocks >= LONGEST) return fb_fault(-1);
     if (blocks > len / 6) return fb_fault(-4);
     int64_t *const place = got(malloc((size_t)blocks * 3 * sizeof *place)), *const size = place + blocks, *const takes = size + blocks, pos = r.i;
-    uint32_t *const sums = got(malloc((size_t)blocks * 4)), sum;
+    uint32_t *const sums = got(malloc((size_t)blocks * 8)), sum;
     for (int64_t k = 0; k < blocks; k++) {
         uint8_t b[32] = {0};
         if (pos + 6 > len) return fb_fault(-4);
@@ -399,16 +399,16 @@ static int unpack_file(const char *from, const char *to) {
         if (!fb_get(&f, b, some, pos)) return fb_say(from);
         Rd h = {b, some, 0};
         const int64_t m = (int64_t)get_u64(&h), mib = (int64_t)get_u64(&h), at = h.i;
-        if (m < 5) return fb_fault(-2);
+        if (m < 5 || mib < 0 || mib > 1 << 20) return fb_fault(-2);
         if (m > len - pos - at) return fb_fault(-4);
         if ((int64_t)get_u64(&h) != fb_from(n, blocks, k + 1) - fb_from(n, blocks, k) || h.n - h.i < 4) return fb_fault(-2);
         memcpy(&sums[k], b + h.i, 4);
-        place[k] = pos + at; size[k] = m; takes[k] = mib < 0 || mib > 1 << 20 ? 1 << 20 : mib;
+        place[k] = pos + at; size[k] = m; takes[k] = mib; sums[blocks + k] = (uint32_t)mib;
         pos += at + m;
     }
     if (len - pos < 4) return fb_fault(-4);
     if (!fb_get(&f, (uint8_t *)&sum, 4, pos)) return fb_say(from);
-    if (len - pos != 4 || sum != check_sum((const uint8_t *)sums, blocks * 4)) return fb_fault(-2);
+    if (len - pos != 4 || sum != check_sum((const uint8_t *)sums, blocks * 8)) return fb_fault(-2);
     int64_t middle = 0;
     for (int64_t k = 0; k < blocks; k++) middle += (takes[k] << 20) / blocks;
     const int at_once = fb_at_once(blocks, middle + 1);

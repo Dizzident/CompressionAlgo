@@ -64,8 +64,8 @@
 #include "libsais.h"
 
 #define MAXJOBS 64
-enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16, PATH_TOKENS = 17, PATH_RANKS = 18, PATH_JUMPS = 19, PATH_LINKS = 20, PATH_DECIMALS = 21, PATH_SPELLED = 22, PATH_PIECES = 23, PATH_COSINES = 24, PATH_MIDDLE = 25 };
-static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned", "tokens", "ranks", "places in words", "linked records", "decimals", "spelled bytes", "pieces", "pictures of cosines", "from the middle of a stream"};
+enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16, PATH_TOKENS = 17, PATH_RANKS = 18, PATH_JUMPS = 19, PATH_LINKS = 20, PATH_DECIMALS = 21, PATH_SPELLED = 22, PATH_PIECES = 23, PATH_COSINES = 24, PATH_MIDDLE = 25, PATH_CUT = 26 };
+static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned", "tokens", "ranks", "places in words", "linked records", "decimals", "spelled bytes", "pieces", "pictures of cosines", "from the middle of a stream", "cut where streams end"};
 static int g_threads = 1;   // threads for one file
 // For sorting, whose threads wait for each other very often: with as many as the processor has, on one that also runs other programs, one of them is
 // always waiting for its turn, and sorting took eight times as long.
@@ -2958,6 +2958,7 @@ static int64_t bwt_proxy(const uint8_t *in, int64_t n, int mode, int L, int R, i
 
 double g_stage[6];
 static __thread int g_no_bits, g_no_turn;   // 1 if the next call to compress_body isn't to try rows of bits, or to turn words round
+static __thread double g_promise;     // bits a byte that the way chosen last took in the windows of its trial
 static __thread double g_best_cost;   // of the plan that analyze chose, in bits a byte in its trials
 static double now(void);
 
@@ -3408,7 +3409,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             if (sizes[order[x]] * 25 > sizes[order[0]] * 26) continue;
             const int t = order[0]; order[0] = order[x]; order[x] = t;
         }
-        g_best_cost = (double)sizes[order[0]] * 8 / (double)(WINDOWS * half);
+        g_promise = g_best_cost = (double)sizes[order[0]] * 8 / (double)(WINDOWS * half);
         // Of short data, windows hold too few rows to tell how a picture goes on, and numbers begin anew in each. So plans that come close code all of it.
         // The cost stays that of the windows, since it is compared with others of windows.
         if (round == 1 && n <= TRIAL_WHOLE && trials[order[0]].path == PATH_GRID) {
@@ -3510,6 +3511,7 @@ static double long_share(const LongRun *r) {           // what way 0 takes of al
         g_trial = before;
     }
     for (int k = 0; k < RUNS; k++) (k < 2 * PLACES ? all : cut)[k & 1] += size[k];
+    g_promise = (double)all[0] * 8 / (double)(PLACES * w);
     const double a = (double)cut[0] / (double)cut[1], b = (double)all[0] / (double)all[1], end = b + (b - a) / 2 * 6.6 * 0.4;
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "long: %.3f on quarters of a 96th, %.3f on all of it, so %.3f in the end\n", a, b, end);
     return end;
@@ -3565,6 +3567,7 @@ static int mix_pays(const uint8_t *in, int64_t n, const Plan *pl) {
     if (limit == LN_PROSE && (other[0] + other[1] - last[0] - last[1]) * 1000 < seen * WINDOW * LN_SAVES) limit = LN_DENSE;
     g_far = far;
     int pays = !far && (last[0] + last[1]) * 1000 < (other[0] + other[1]) * limit;
+    g_promise = (double)(other[0] + other[1]) * 8 / (double)(seen * (WINDOW / stride * stride) + !seen);
     // On long data a 32nd of it tells more than two windows. Those only spare text the time: 32 KB out of 42 MB had once cost a sixth of the size.
     if (!pl && n >= LN_LONGDATA && (pays || (!text && !far))) pays = long_share(&(LongRun){in, n, list, 0, NULL}) * (text ? limit : LN_PAYS) > 1000;
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "mixing: %s %lld, by last bytes %.3f of it with list %d, for %lld bytes\n", pl ? "the plan" : "sorting", (long long)(other[0] + other[1]), (double)(last[0] + last[1]) / (double)(other[0] + other[1] + 1), list, (long long)n);
@@ -3605,9 +3608,51 @@ static int mix_beats(const uint8_t *in, int64_t n, int64_t size, int look, Buf *
     return wins;
 }
 
+// Data that isn't the same all over can fool the few windows that the choice was made by. But whatever is coded, all of it takes less than the same number of windows would, since more
+// is learned. So if windows by last bytes, from all over the data, take less than the plan has taken for all of it, the choice was wrong, and last bytes are tried on all of it.
+// To code such windows takes time, so there have to be signs of it: all of the data took nearly as much, by the byte, as the windows that the choice was made by, or more.
+#ifndef SU_PART
+#define SU_PART 256                                       // each window is so many-th of the data
+#endif
+#define SU_NOISE 6.5                                      // bits a byte: nothing helps there
+#define SU_NEAR 0.8
+enum { SU_WINDOWS = 8, SU_LEAST = 1 << 12, SU_FROM = 1 << 18 };
+static int last_after_all(const uint8_t *in, int64_t n, int64_t size, double promise, int limit, Buf *b, Plan *pl) {
+    const double took = (double)size * 8 / (double)n;
+    if (n < SU_FROM || took > SU_NOISE || took < SU_NEAR * promise || promise <= 0 || SWITCH("NO_SURPRISE")) return 0;
+    const int64_t w = (n / SU_PART > SU_LEAST ? n / SU_PART : SU_LEAST) / 4096 * 4096, most = g_most;
+    const int list = mix_list(in, n), before = g_trial;
+    int64_t part[SU_WINDOWS], sum = 0;
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
+    for (int k = 0; k < SU_WINDOWS; k++) {
+        const int outer = g_trial;
+        Buf a = {0};
+        g_trial = 1;
+        mix_encode(in + (n - w) * (2 * k + 1) / (2 * SU_WINDOWS) / 4096 * 4096, w, list, &a);
+        g_trial = outer;
+        part[k] = a.n;
+        free(a.p);
+    }
+    g_trial = before;
+    for (int k = 0; k < SU_WINDOWS; k++) sum += part[k];
+    const double windows = (double)sum * (double)n / (double)(w * SU_WINDOWS);
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "surprise: %lld of %lld bytes, and by windows of last bytes %.3f of that\n", (long long)size, (long long)n, windows / (double)size);
+    if (windows * 1000 > (double)size * limit) return 0;
+    *pl = (Plan){PATH_BWT, .mode = READ_LAST + list};
+    g_most = size * limit / 1000;
+    encode_plan(in, n, *pl, b);
+    const int wins = b->n <= g_most;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "surprise: %lld by last bytes, so %s\n", (long long)b->n, wins ? "these" : "no change");
+    g_most = most;
+    return wins;
+}
+
 #include "room.h"
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth);
 static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);
+enum { LONGEST = 1 << 30 };                             // of what is packed at once, and of all that it holds. Places in the data have 32 bits, with a sign
+enum { DEEPEST = 64 };                                  // the packer needs about a dozen
+static __thread int g_deep;                              // how many paths hold the one that is restored now
 static __thread int g_no_tokens, g_no_decimals;
 
 // Data that holds packed streams, opened: what lies between them, the texts of the deflated ones and
@@ -3615,6 +3660,9 @@ static __thread int g_no_tokens, g_no_decimals;
 // packer's choices differ from the expected ones. Returns 0 if there are none.
 #ifndef OPEN_CAP
 #define OPEN_CAP (192ll << 20)
+#endif
+#ifndef OPEN_PIECE
+#define OPEN_PIECE (4ll << 20)             // the shortest piece that may end because of it: such a piece can take as long as a whole block
 #endif
 enum { OPEN_MOST = 16, OPEN_FLAT = 256, OPEN_ROOM = 1 << 26 };
 // As much text is unpacked as this many times the input, and more from a small one, since drawings pack to almost nothing. But no more than OPEN_CAP in all: whoever restores the
@@ -3742,7 +3790,9 @@ static void cut_notes(FlNotes *m, Coder *c, Cut *cut, int *how) {     // cut->n 
 // The pictures: those with rows of the same length are one, each below the last.
 enum { FL_MOST = 64 };
 typedef struct { int64_t w, took; int pix; Buf b; } FlPart;
-static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
+static __thread int g_may_end;             // for the next call of compress_body() only: it may take less than all of the data,
+static __thread int64_t g_ends;            // and says here where that ends, if not at the end
+static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int may_end) {
     DfStream s = {0};
     LzStream z = {0};
     DfPred *P = NULL;
@@ -3782,6 +3832,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
                 if (!joined) { cut.n = 0; df_unpack(in + i, n - i, &s, room); }
                 opened |= joined;
             }
+            if (!opened && s.n > room && may_end && room < OPEN_CAP / 4 * 3 && i >= OPEN_PIECE && n - i >= OPEN_PIECE) { n = g_ends = i; break; }
             const int64_t to = i + (s.bits >> 3);
             if (to > refused) refused = to;                // unless it is used
             waste += s.n + 1000 * (int64_t)s.nb;
@@ -4258,16 +4309,17 @@ static uint32_t check_sum(const uint8_t *p, int64_t n) {
     return (uint32_t)h[0];
 }
 
+#include "pieces.h"
 #include "middle.h"
 // Length, checksum and data. Returns the checksum.
 static uint32_t pack(const uint8_t *in, int64_t n, const MiPlace *place, Buf *out, Plan *chosen) {        // place: see middle.h; NULL: not looked for yet
-    if (n > 1 << 30) { fprintf(stderr, "more than 1 GiB at once can't be restored\n"); exit(1); }        // blocks.h cuts files before they get here
+    if (n > LONGEST) { fprintf(stderr, "more than 1 GiB at once can't be restored\n"); exit(1); }        // blocks.h cuts files before they get here
     g_block = n; g_texts = 0; g_need = 0;
     need(need_of(n));
     put_u64(out, n);
     const uint32_t sum = check_sum(in, n);
     put(out, &sum, 4);
-    if (!mi_encode(in, n, place, out, chosen)) compress_body(in, n, out, chosen, 0);
+    if (!mi_encode(in, n, place, out, chosen)) compress_pieces(in, n, out, chosen);
     return sum;
 }
 static int64_t compress(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
@@ -4917,6 +4969,8 @@ static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
     g_nested--;
 }
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
+    const int may_end = g_may_end;
+    g_may_end = 0;
     if (depth == 0 && !g_no_tokens && !g_no_decimals && spelled_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_SPELLED};
         return;
@@ -5053,13 +5107,14 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         if (chosen) *chosen = (Plan){PATH_COSINES};
         return;
     }
-    if (depth < 2 && open_encode(in, n, out, depth)) {
-        if (out->n - start <= n) {
+    if (depth < 2 && open_encode(in, n, out, depth, may_end)) {
+        if (out->n - start <= (g_ends ? g_ends : n)) {
             if (chosen) *chosen = (Plan){PATH_OPEN};
             return;
         }
         out->n = start;   // undone for nothing: as it was is smaller
     }
+    if (may_end) g_ends = 0;
     {   // records that say how long they are, if that is well below an estimate of the bwt path
         Buf b = {0};
         if (depth < 2 && ch_encode(in, n, &b)) {
@@ -5310,6 +5365,7 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
             return;
         }
     }
+    g_promise = as_is.have ? as_is.cost : 0;
     Plan pl = depth == 4 || g_prose ? (Plan){PATH_BWT} : as_is.have ? as_is.p : analyze(in, n);   // 4: known to be text
     g_known.n = 0;
     g_analysis_s += now() - t0;
@@ -5398,6 +5454,7 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
     const int no_rival = read_as && g_far;
     const int64_t begun = out->n;
     encode_plan(in, n, pl, out);
+    const double promise = g_promise;
     g_prose = prose;
     int look = n >= 4096 && (pl.path == PATH_BYTES || (pl.path == PATH_BWT && pl.mode != READ_BYTES && pl.mode < READ_LAST));
     if (!g_trial && n >= 4096 && (out->n - begun) * 10 < n * 3 && (pl.path == PATH_GRID || (look && no_rival))) {
@@ -5430,6 +5487,14 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
         Buf b = {0};                                      // longer data was compared before, in windows
         Plan p;
         if (mix_beats(in, n, out->n - begun, 1, &b, &p)) { out->n = begun; put(out, b.p, b.n); pl = p; if (chosen) *chosen = pl; }
+        free(b.p);
+    }
+    if (!g_trial && !(out->p[begun] == PATH_BWT && out->p[begun + 1] >= READ_LAST)) {
+        Buf b = {0};
+        Plan p;
+        if (last_after_all(in, n, out->n - begun, promise, pl.path == PATH_BWT && pl.mode == READ_BYTES ? (prose || looks_like_text(in, n) ? LN_PROSE : LN_PAYS) : LN_TABLE, &b, &p)) {
+            out->n = begun; put(out, b.p, b.n); pl = p; if (chosen) *chosen = pl;
+        }
         free(b.p);
     }
     if (out->n - start > n / 2 && pl.path != PATH_BYTES && pl.path != PATH_STORE) {
@@ -5467,7 +5532,7 @@ static int unpack(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *np) {
     *np = 0;
     if (len < 5) return -1;
     const int64_t n = (int64_t)get_u64(&r);
-    if (r.n - r.i < 4 || n < 0 || n > (int64_t)1 << 40) return -1;
+    if (r.n - r.i < 4 || n < 0 || n > LONGEST) return -1;
     uint32_t sum;
     memcpy(&sum, in + r.i, 4);
     r.i += 4;
@@ -5476,7 +5541,7 @@ static int unpack(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *np) {
     jmp_buf fault;                       // where damaged data leads: what the decoders held is lost, and nothing is given
     if (setjmp(fault)) { g_fault = NULL; free(out); return g_short ? -5 : -1; }
     g_fault = &fault;
-    g_nested = 0; g_spelled = 0;
+    g_nested = 0; g_deep = 0; g_spelled = 0; g_piece = 0;
     decompress_body(&r, out, n, 0);
     g_fault = NULL;
     if (check_sum(out, n) != sum) { free(out); return -2; }
@@ -5491,8 +5556,10 @@ static int decompress(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *n
     if (len < 9 || memcmp(in, "FST5", 4)) return -1;
     return unpack(in + 4, len - 4, outp, np);
 }
-// `depth` is as in compress_body(), and 4 within a path that holds what encode_plan() wrote.
+// `depth` is as in compress_body(), and 4 within a path that holds what encode_plan() wrote. It doesn't grow with every path, so how many hold each other is counted too: a made-up file
+// could otherwise go on until the stack is full.
 static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
+    must(++g_deep <= DEEPEST && n <= LONGEST);
     const int64_t path = (int64_t)get_u64(r);
     if (path == PATH_STORE) memcpy(out, get_bytes(r, n), n);
     else if (path == PATH_BYTES) bytes_decode(r, out, n);
@@ -5504,6 +5571,7 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     else if ((path == PATH_OPEN || path == PATH_PIECES) && depth < 2) open_decode(r, out, n, depth, path == PATH_PIECES);
     else if (path == PATH_COSINES && depth < 2) cosines_decode(r, out, n, depth);
     else if (path == PATH_MIDDLE && !depth) mi_decode(r, out, n);
+    else if (path == PATH_CUT && !depth) pieces_decode(r, out, n);
     else if (path == PATH_CHAIN && depth < 4) ch_decode(r, out, n);
     else if (path == PATH_TOKENS) tokens_decode(r, out, n);
     else if (path == PATH_BITS) {
@@ -5655,7 +5723,6 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
             if (c[i].rows) { c[i].table = get_in(r, 0, n - 8 * c[i].rows); c[i].by = (int)get_in(r, 0, LK_FIELDS - 1); c[i].to = (uint32_t)get_in(r, 0, UINT32_MAX); c[i].from = (uint32_t)get_in(r, 0, UINT32_MAX); }
             must((count += c[i].count) <= n / 8 + 1 && (rows += c[i].rows) <= n / 8);
         }
-        must(r->i < r->n && r->p[r->i] != PATH_LINKS);          // not one in the other for ever
         decompress_body(r, out, n, 3);
         for (int i = 0; i < chains; i++) { must(lk_sound(out, n, &c[i])); lk_chain(out, &c[i], 1); }
         for (int i = 0; i < chains; i++) if (c[i].rows) { must(lk_sound(out, n, &c[i])); lk_table(out, &c[i], 1); }
@@ -5666,12 +5733,12 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
         const int code = (int)get_in(r, 0, 2 * DC_FORMS - 1), mark = (int)get_in(r, 0, 255);
         const int64_t m = get_in(r, 1, n - 1);
         uint8_t *const t = got(malloc((size_t)m + 1));
-        must(r->i < r->n && r->p[r->i] != PATH_DECIMALS);       // not one in the other for ever
         decompress_body(r, t, m, 0);
         must(dc_lengthen(t, m, (DcWay){code >> 1, code & 1}, (uint8_t)mark, out, n));
         free(t);
     }
     else bad_stream();
+    g_deep--;
 }
 
 // ---------------------------------------------------------------- command line

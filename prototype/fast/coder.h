@@ -58,7 +58,7 @@ typedef struct {
 } Coder;
 
 // Has the decoder read further than any encoder's output has it read? One reads 8 bytes at first and then as many as the
-// encoder had written, which ends with 1 to 8 more. Asked now and then, so that what is damaged doesn't go on for long.
+// encoder had written, which ends with 1 to 4 more. Asked now and then, so that what is damaged doesn't go on for long.
 static inline int coder_over(const Coder *c) { return c->ip > c->inlen + 8; }
 
 // How much odd data takes at the worst isn't known, so `room` is only what it should take. When that is used up, it gets more. A build with -DCODER_SMALL gives too little every time,

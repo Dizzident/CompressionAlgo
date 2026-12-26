@@ -95,6 +95,73 @@ impl Encoder {
         }
     }
 
+    /// Codes `bit`, which is 1 with probability p / 65536: `tk_code` of token.h.
+    #[inline(always)]
+    pub fn code16(&mut self, bit: bool, p: u32)
+        requires { p < 65536 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_bit16 self.old.x1 self.old.x2 p bit).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_bit16 self.old.x1 self.old.x2 p bit).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bit16 self.old.x1 self.old.x2 p bit).hi }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x1 + ((x2 - x1) >> 16) * p as u64;
+        let y1 = if bit { x1 } else { xmid + 1 };
+        let y2 = if bit { xmid } else { x2 };
+        self.settle(y1, y2);
+    }
+
+    /// Codes the lowest n bits of v as `code_bits` does, but with `code16`, which splits the bounds at other places.
+    pub fn code_bits16(&mut self, v: u64, n: u32)
+        requires { n ≤ 64 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_bits16 n v self.old.x1 self.old.x2).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_bits16 n v self.old.x1 self.old.x2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bits16 n v self.old.x1 self.old.x2).hi }
+    {
+        let mut k: u32 = n;
+        'bits: while k > 0 {
+            k -= 1;
+            let bit = (v >> k) % 2 == 1;
+            self.code16(bit, 32768);
+        }
+    }
+
+    /// Codes a digit of which nothing is known at once: `tk_even` of token.h.
+    pub fn code_digit(&mut self, d: u8)
+        requires { d < 10 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_digit d self.old.x1 self.old.x2).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_digit d self.old.x1 self.old.x2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_digit d self.old.x1 self.old.x2).hi }
+    {
+        let tenth = (self.x2 - self.x1) / 10;
+        if tenth < 1048576 {
+            // the bounds lie close on both sides of a multiple of 2^32: bit by bit, which always works
+            self.code_bits16(d as u64, 4);
+        } else {
+            let lo = self.x1 + tenth * d as u64;
+            self.settle(lo, lo + (tenth - 1));
+        }
+    }
+
+    /// Codes v, one of 16, at once: what `tk_symbol` of token.h does once its predictor has given the shares. `below[k]` says how much
+    /// of 65536 lies below the share of k.
+    pub fn code_share(&mut self, v: usize, below: &[u32])
+        requires value { v < 16 }
+        requires shares { specs.Shares below.now }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_share below.now v self.old.x1 self.old.x2).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_share below.now v self.old.x1 self.old.x2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_share below.now v self.old.x1 self.old.x2).hi }
+    {
+        let part = (self.x2 - self.x1) >> 16;
+        if part < 16 {
+            self.code_bits16(v as u64, 4);
+        } else {
+            let lo = self.x1 + part * below[v] as u64;
+            let hi = if v == 15 { self.x2 } else { self.x1 + part * below[v + 1] as u64 - 1 };
+            self.settle(lo, hi);
+        }
+    }
+
     /// The stream: what was written, and as few bytes more as leave the decoder, which reads zeros after them, within the bounds.
     /// Four always do, so C's loop up to eight never gets further.
     pub fn finish(self) -> Vec<u8>
@@ -163,6 +230,20 @@ fn read(input: &[u8], pos: usize) -> u64
     } else {
         0
     }
+}
+
+/// The last of 16 whose share begins at q or before.
+#[inline(always)]
+fn holder(below: &[u32], q: u64) -> usize
+    requires { specs.Shares below.now }
+    ensures value { result ≡ specs.holder below.now q 15 }
+    ensures small { result < 16 }
+{
+    let mut v = 15;
+    'find: while below[v] as u64 > q {
+        v -= 1;
+    }
+    v
 }
 
 impl Decoder {
@@ -265,6 +346,98 @@ impl Decoder {
             let lo = self.x1 + part * byte;
             self.settle(lo, lo + (part - 1), input);
             byte as u8
+        }
+    }
+
+    /// Decodes a bit that is 1 with probability p / 65536.
+    #[inline(always)]
+    pub fn code16(&mut self, p: u32, input: &[u8]) -> bool
+        requires coded { p < 65536 }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures bit { result ≡ specs.read_bit16 self.old.x1 self.old.x2 p (drop (self.old.pos - 8) input.now) }
+        ensures lo { self.new.x1 ≡ (specs.cut_bit16 self.old.x1 self.old.x2 p result).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bit16 self.old.x1 self.old.x2 p result).hi }
+        ensures stream { drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.cut_bit16 self.old.x1 self.old.x2 p result).words) (drop (self.old.pos - 8) input.now) }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.cut_bit16 self.old.x1 self.old.x2 p result).words) specs.FULL }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x1 + ((x2 - x1) >> 16) * p as u64;
+        let bit = self.x <= xmid;
+        let y1 = if bit { x1 } else { xmid + 1 };
+        let y2 = if bit { xmid } else { x2 };
+        self.settle(y1, y2, input);
+        bit
+    }
+
+    /// Decodes what `code_bits16` coded, and puts it after the bits of `first`.
+    pub fn code_bits16(&mut self, n: u32, first: u64, input: &[u8]) -> u64
+        requires room { (first + 1) * 2 ^ n ≤ 2 ^ 64 }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures value { result ≡ (specs.got_bits16 n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).v }
+        ensures lo { self.new.x1 ≡ (specs.got_bits16 n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).lo }
+        ensures hi { self.new.x2 ≡ (specs.got_bits16 n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).hi }
+        ensures stream { drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.got_bits16 n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) (drop (self.old.pos - 8) input.now) }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.got_bits16 n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) specs.FULL }
+    {
+        let mut v = first;
+        let mut k: u32 = n;
+        'bits: while k > 0 {
+            k -= 1;
+            let bit = self.code16(32768, input);
+            v = v * 2 + if bit { 1 } else { 0 };
+        }
+        v
+    }
+
+    /// Decodes a digit that was coded at once.
+    pub fn code_digit(&mut self, input: &[u8]) -> u8
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures digit { result ≡ (specs.got_digit self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).v }
+        ensures lo { self.new.x1 ≡ (specs.got_digit self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).lo }
+        ensures hi { self.new.x2 ≡ (specs.got_digit self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).hi }
+        ensures stream { drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.got_digit self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) (drop (self.old.pos - 8) input.now) }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.got_digit self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) specs.FULL }
+    {
+        let tenth = (self.x2 - self.x1) / 10;
+        if tenth < 1048576 {
+            let v = self.code_bits16(4, 0, input);
+            (if v > 9 { 9 } else { v }) as u8
+        } else {
+            // in a damaged stream, x may be anything
+            let q = if self.x < self.x1 { 9 } else { (self.x - self.x1) / tenth };
+            let d = if q > 9 { 9 } else { q };
+            let lo = self.x1 + tenth * d;
+            self.settle(lo, lo + (tenth - 1), input);
+            d as u8
+        }
+    }
+
+    /// Decodes one of 16 that was coded with the same shares.
+    pub fn code_share(&mut self, below: &[u32], input: &[u8]) -> usize
+        requires shares { specs.Shares below.now }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures value { result ≡ (specs.got_share below.now self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).v }
+        ensures lo { self.new.x1 ≡ (specs.got_share below.now self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).lo }
+        ensures hi { self.new.x2 ≡ (specs.got_share below.now self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).hi }
+        ensures stream { drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.got_share below.now self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) (drop (self.old.pos - 8) input.now) }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.got_share below.now self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) specs.FULL }
+    {
+        let part = (self.x2 - self.x1) >> 16;
+        if part < 16 {
+            self.code_bits16(4, 0, input) as usize
+        } else {
+            let q = if self.x < self.x1 { 65535 } else { (self.x - self.x1) / part };
+            let at = if q > 65535 { 65535 } else { q };
+            let v = holder(below, at);
+            let lo = self.x1 + part * below[v] as u64;
+            let hi = if v == 15 { self.x2 } else { self.x1 + part * below[v + 1] as u64 - 1 };
+            self.settle(lo, hi, input);
+            v
         }
     }
 
