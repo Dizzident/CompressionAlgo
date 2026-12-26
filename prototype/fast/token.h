@@ -195,7 +195,7 @@ TK_IN int tk_code(Coder *c, int bit, uint32_t p) {
     uint64_t lo = bit ? x1 : xmid + 1, hi = bit ? xmid : x2;
     while (__builtin_expect((lo ^ hi) >> 32 == 0, 0)) {
         if (c->dec) c->x = c->x << 32 | coder_read(c);
-        else { const uint32_t v = __builtin_bswap32((uint32_t)(hi >> 32)); memcpy(c->out + c->o, &v, 4); c->o += 4; }
+        else coder_write(c, (uint32_t)(hi >> 32));
         lo <<= 32;
         hi = hi << 32 | 0xffffffffu;
     }
@@ -233,7 +233,7 @@ TK_IN int tk_even(Coder *c, int d) {
     uint64_t lo = c->x1 + part * (uint64_t)d, hi = lo + part - 1;
     while ((lo ^ hi) >> 32 == 0) {
         if (c->dec) c->x = c->x << 32 | coder_read(c);
-        else { const uint32_t v = __builtin_bswap32((uint32_t)(hi >> 32)); memcpy(c->out + c->o, &v, 4); c->o += 4; }
+        else coder_write(c, (uint32_t)(hi >> 32));
         lo <<= 32;
         hi = hi << 32 | 0xffffffffu;
     }
@@ -420,7 +420,7 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
         uint64_t lo = c->x1 + part * below[v], hi = v == 15 ? c->x2 : c->x1 + part * below[v + 1] - 1;
         while ((lo ^ hi) >> 32 == 0) {
             if (c->dec) c->x = c->x << 32 | coder_read(c);
-            else { const uint32_t o = __builtin_bswap32((uint32_t)(hi >> 32)); memcpy(c->out + c->o, &o, 4); c->o += 4; }
+            else coder_write(c, (uint32_t)(hi >> 32));
             lo <<= 32;
             hi = hi << 32 | 0xffffffffu;
         }

@@ -1,0 +1,617 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.numbers.crate.needs use
+    untree-known-15,
+    impl-Numbers-decode-known-10,
+    impl-Numbers-decode-code_bits-v-requires-clause-room-goal,
+    impl-Numbers-decode-returns-clause-hi-goal,
+    impl-Numbers-decode-returns-clause-len-goal,
+    impl-Numbers-decode-returns-clause-lo-goal,
+    impl-Numbers-decode-returns-clause-moved-goal,
+    impl-Numbers-decode-returns-clause-stream-goal,
+    impl-Numbers-decode-returns-clause-top-goal,
+    impl-Numbers-decode-returns-goal,
+    impl-Numbers-encode-code_bits-requires-goal,
+    impl-Numbers-encode-overflow_shr-u-goal,
+    impl-Numbers-encode-returns-clause-hi-goal,
+    impl-Numbers-encode-returns-clause-len-goal,
+    impl-Numbers-encode-returns-clause-lo-goal,
+    impl-Numbers-encode-returns-clause-out-goal,
+    impl-Numbers-encode-returns-clause-top-goal,
+    impl-Numbers-encode-tree-2-requires-clause-room-goal,
+    impl-Numbers-new-invariant_of-result-goal,
+    impl-Numbers-new-loop-at-init-goal,
+    impl-Numbers-new-loop-at-preserved-goal,
+    impl-Numbers-new-returns-goal,
+    start-overflow_sub-mid-2-goal,
+    start-overflow_sub-mid-3-goal,
+    start-overflow_sub-mid-goal,
+    start-returns-goal,
+    start-returns-then-node-eq0-goal,
+    tree-returns-clause-counters-goal,
+    tree-returns-clause-hi-goal,
+    tree-returns-clause-lo-goal,
+    tree-returns-clause-out-goal,
+    tree-tree-preserved-goal,
+    untree-returns-clause-bounds-goal,
+    untree-returns-clause-counters-goal,
+    untree-returns-clause-hi-goal,
+    untree-returns-clause-lo-goal,
+    untree-returns-clause-moved-goal,
+    untree-returns-clause-stream-goal,
+    untree-returns-goal,
+    untree-tree-preserved-goal
+from Rattle.coder64.specs use
+    Cut, FULL, Got, Range, bit_of, cut_bit, cut_bits, got_bits, drop-more, got, join, num, read_bit, room-step, stay, window
+from Rattle.numbers.specs use
+    Number, Took, starts, starts-length, starts-next, starts-none, two, rest, size-small, len_after-is, top_after-is, in_all, depths, start-none, start-code, untree-bounds, cut_number-code, got_number-code, adapt, learn, on, p_at, p_of, taught, taught-next, tree-next, tree-stop, untree-next, untree-stop
+use Rattle.numbers.specs as specs
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Prim.Native.Nat use log2, suc, zero
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌, ◌≢◌, cond, eqb, inl, inr, min, refl
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length, length-set, set
+from native.Nat use mul-le-mul_right, mul_assoc, pow-add, pow-le-pow_right
+from RattleLanguage.Target use address_space
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+-- ---- a counter in its list
+
+pub found : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → v ≡ get_or l i 0
+found l i v e = elim (let cases : (i < length l) ⊎ (length l ≤ i) = omega in cases) [
+      | inl lt ↦ cc (e, get_elem?-eq-get_or l 0 lt)
+      | inr le ↦ absurd (grind (get_elem?-eq-none l le, e))
+      ]
+
+-- The counter that was read, and the counters after it was taught.
+pub read-one : (t l : List ℕ) (at i s : ℕ) → t ≡ l → at ≡ i → get_elem? l at ≡ Some s → s ≡ get_or t i 0
+read-one t l at i s et ei e = found l at s e ∙ ap (λ k. get_or k at 0) (sym et) ∙ ap (λ j. get_or t j 0) ei
+
+pub taught-one : (t new before after : List ℕ) (at i s v : ℕ) (b : Bool) (rate : ℕ) → t ≡ before → new ≡ after → after ≡ set before at v →
+    at ≡ i → v ≡ adapt s b rate → s ≡ get_or t i 0 → new ≡ learn t i b rate
+taught-one t new before after at i s v b rate eb ea es ei ev eg =
+    ea ∙ es ∙ ap (λ k. set k at v) (sym eb) ∙ ap (λ j. set t j v) ei ∙ ap (λ x. set t i x) (ev ∙ ap (λ g. adapt g b rate) eg)
+
+pub num-small : (b : Bool) → num b ≤ 1
+num-small true = omega
+num-small false = omega
+
+-- ---- the encoder
+
+pub tree-tree-preserved {𝓁} : tree-tree-preserved-goal {𝓁}
+tree-tree-preserved known =
+    let inv = known.tree.invariant in
+    let old = known.tree.e in
+    let new = known.borrow-code.new in
+    let t = known.tree.t in
+    let t' = known.borrow-deref_mut.new in
+    let n = known.k.result in
+    let v = known.args.v in
+    let base = known.args.base in
+    let rate = known.args.rate in
+    let node = known.tree.node in
+    let i = base + node in
+    let bit = known.bit.result in
+    let p = known.p_of.result in
+    let c = cut_bit old.x1 old.x2 p bit in
+    let left = specs.tree n v base rate known.node.result t' new.x1 new.x2 in
+    let ke : known.tree.k ≡ suc n = omega (known.k.is, known.tree-test.is) in
+    let be : bit_of v n ≡ bit = sym known.bit.is in
+    let se : known.element-value.value ≡ get_or t i 0 =
+          read-one t known.deref-s.result.now known.at.result i known.element-value.value (sym known.deref-s.ensures.value) known.at.is known.element-value.is in
+    let te : t' ≡ learn t i bit rate =
+          taught-one t t' known.deref_mut.result.old known.deref_mut.result.new known.at.result i known.element-value.value
+            known.adapt-deref_mut.result bit rate (sym known.deref_mut.ensures.before) (sym known.deref_mut.ensures.after) known.end-value known.at.is
+            known.adapt-deref_mut.ensures.value se in
+    let pe : p_at t i ≡ p = sym (known.p_of.ensures.value ∙ ap p_of se) in
+    let num-is : known.if-bit.value ≡ num bit =
+          elim known.if-bit.branch [
+            | inl way ↦ way.value-is ∙ ap num (sym way.if-bit.is)
+            | inr way ↦ way.value-is ∙ ap num (sym way.if-bit.is)
+            ] in
+    let ne : node * 2 + num bit ≡ known.node.result = ap (λ b. node * 2 + b) (sym num-is) ∙ sym known.node.is in
+    let one : specs.tree known.tree.k v base rate node t old.x1 old.x2 ≡ join c left =
+          ap (λ k. specs.tree k v base rate node t old.x1 old.x2) ke
+            ∙ tree-next n v base rate node t old.x1 old.x2
+            ∙ ap (λ b. join (cut_bit old.x1 old.x2 (p_at t i) b)
+                  (specs.tree n v base rate (node * 2 + num b) (learn t i b rate) (cut_bit old.x1 old.x2 (p_at t i) b).lo
+                    (cut_bit old.x1 old.x2 (p_at t i) b).hi)) be
+            ∙ ap (λ q. join (cut_bit old.x1 old.x2 q bit)
+                  (specs.tree n v base rate (node * 2 + num bit) (learn t i bit rate) (cut_bit old.x1 old.x2 q bit).lo
+                    (cut_bit old.x1 old.x2 q bit).hi)) pe
+            ∙ ap (λ m. join c (specs.tree n v base rate m (learn t i bit rate) c.lo c.hi)) ne
+            ∙ ap (λ l. join c (specs.tree n v base rate known.node.result l c.lo c.hi)) (sym te)
+            ∙ ap (λ z. join c (specs.tree n v base rate known.node.result t' z c.hi)) (sym known.code.ensures.lo)
+            ∙ ap (λ z. join c (specs.tree n v base rate known.node.result t' new.x1 z)) (sym known.code.ensures.hi) in
+    let counters : taught known.tree.k v base rate node t ≡ taught n v base rate known.node.result t' =
+          ap (λ k. taught k v base rate node t) ke
+            ∙ taught-next n v base rate node t
+            ∙ ap (λ b. taught n v base rate (node * 2 + num b) (learn t i b rate)) be
+            ∙ ap (λ m. taught n v base rate m (learn t i bit rate)) ne
+            ∙ ap (λ l. taught n v base rate known.node.result l) (sym te) in
+    ( omega (inv.0, known.k.is)
+    , subst (λ m. (m + 1) * 2 ^ n ≤ 2 * 2 ^ known.args.n) ne (room-step node (num bit) known.tree.k n _ ke (num-small bit) inv.1)
+    , ap length te ∙ length-set t i _ ∙ inv.2
+    , known.ranges-returned-e.e-invariant.range
+    , sym counters ∙ inv.4
+    , ap (λ l. l ++ left.out) known.code.ensures.out
+        ∙ append_assoc old.out c.out left.out
+        ∙ ap (λ d. old.out ++ d.out) (sym one)
+        ∙ inv.5
+    , ap (λ d. d.lo) (sym one) ∙ inv.6
+    , ap (λ d. d.hi) (sym one) ∙ inv.7
+    )
+
+pub done : (k v base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) → k ≤ 0 →
+    (specs.tree k v base rate node t x1 x2 ≡ stay x1 x2) × (taught k v base rate node t ≡ t)
+done k v base rate node t x1 x2 le =
+    let e : k ≡ 0 = omega le in
+    let s = tree-stop v base rate node t x1 x2 in
+    (ap (λ j. specs.tree j v base rate node t x1 x2) e ∙ s.0, ap (λ j. taught j v base rate node t) e ∙ s.1)
+
+pub tree-returns-clause-counters {𝓁} : tree-returns-clause-counters-goal {𝓁}
+tree-returns-clause-counters known =
+    let l = known.tree in
+    let d = done l.k known.args.v known.args.base known.args.rate l.node l.t l.e.x1 l.e.x2 known.tree-test.is in
+    known.end-t ∙ sym d.1 ∙ l.invariant.4
+
+pub tree-returns-clause-out {𝓁} : tree-returns-clause-out-goal {𝓁}
+tree-returns-clause-out known =
+    let l = known.tree in
+    let d = done l.k known.args.v known.args.base known.args.rate l.node l.t l.e.x1 l.e.x2 known.tree-test.is in
+    ap (λ e. e.out) known.end-e ∙ sym (append-nil l.e.out) ∙ ap (λ c. l.e.out ++ c.out) (sym d.0) ∙ l.invariant.5
+
+pub tree-returns-clause-lo {𝓁} : tree-returns-clause-lo-goal {𝓁}
+tree-returns-clause-lo known =
+    let l = known.tree in
+    let d = done l.k known.args.v known.args.base known.args.rate l.node l.t l.e.x1 l.e.x2 known.tree-test.is in
+    ap (λ e. e.x1) known.end-e ∙ ap (λ c. c.lo) (sym d.0) ∙ l.invariant.6
+
+pub tree-returns-clause-hi {𝓁} : tree-returns-clause-hi-goal {𝓁}
+tree-returns-clause-hi known =
+    let l = known.tree in
+    let d = done l.k known.args.v known.args.base known.args.rate l.node l.t l.e.x1 l.e.x2 known.tree-test.is in
+    ap (λ e. e.x2) known.end-e ∙ ap (λ c. c.hi) (sym d.0) ∙ l.invariant.7
+
+-- ---- the decoder
+
+pub untree-tree-preserved {𝓁} : untree-tree-preserved-goal {𝓁}
+untree-tree-preserved known =
+    let inv = known.tree.invariant in
+    let old = known.tree.d in
+    let new = known.borrow-code.new in
+    let input = known.args.input.now in
+    let here = drop (old.pos - 8) input in
+    let there = drop (new.pos - 8) input in
+    let t = known.tree.t in
+    let t' = known.borrow-deref_mut.new in
+    let n = known.k.result in
+    let base = known.args.base in
+    let rate = known.args.rate in
+    let node = known.tree.node in
+    let i = base + node in
+    let bit = known.code-bit.result in
+    let p = known.p_of.result in
+    let c = cut_bit old.x1 old.x2 p bit in
+    let left = specs.untree n base rate known.node.result t' new.x1 new.x2 there in
+    let ke : known.tree.k ≡ suc n = omega (known.k.is, known.tree-test.is) in
+    let se : known.element-value.value ≡ get_or t i 0 =
+          read-one t known.deref-s.result.now known.at.result i known.element-value.value (sym known.deref-s.ensures.value) known.at.is known.element-value.is in
+    let te : t' ≡ learn t i bit rate =
+          taught-one t t' known.deref_mut.result.old known.deref_mut.result.new known.at.result i known.element-value.value
+            known.adapt-deref_mut.result bit rate (sym known.deref_mut.ensures.before) (sym known.deref_mut.ensures.after) known.end-value known.at.is
+            known.adapt-deref_mut.ensures.value se in
+    let pe : p_at t i ≡ p = sym (known.p_of.ensures.value ∙ ap p_of se) in
+    let num-is : known.if-bit.value ≡ num bit =
+          elim known.if-bit.branch [
+            | inl way ↦ way.value-is ∙ ap num (sym way.if-bit.is)
+            | inr way ↦ way.value-is ∙ ap num (sym way.if-bit.is)
+            ] in
+    let ne : node * 2 + num bit ≡ known.node.result = ap (λ b. node * 2 + b) (sym num-is) ∙ sym known.node.is in
+    let one : specs.untree known.tree.k base rate node t old.x1 old.x2 here ≡ on (got (num bit) c) left =
+          ap (λ k. specs.untree k base rate node t old.x1 old.x2 here) ke
+            ∙ untree-next n base rate node t old.x1 old.x2 here bit (known.code-bit.ensures.bit ∙ ap (λ q. read_bit old.x1 old.x2 q here) (sym pe))
+            ∙ ap (λ q. on (got (num bit) (cut_bit old.x1 old.x2 q bit))
+                  (specs.untree n base rate (node * 2 + num bit) (learn t i bit rate) (cut_bit old.x1 old.x2 q bit).lo
+                    (cut_bit old.x1 old.x2 q bit).hi (drop (4 * (cut_bit old.x1 old.x2 q bit).words) here))) pe
+            ∙ ap (λ m. on (got (num bit) c) (specs.untree n base rate m (learn t i bit rate) c.lo c.hi (drop (4 * c.words) here))) ne
+            ∙ ap (λ l. on (got (num bit) c) (specs.untree n base rate known.node.result l c.lo c.hi (drop (4 * c.words) here))) (sym te)
+            ∙ ap (λ z. on (got (num bit) c) (specs.untree n base rate known.node.result t' z c.hi (drop (4 * c.words) here))) (sym known.code-bit.ensures.lo)
+            ∙ ap (λ z. on (got (num bit) c) (specs.untree n base rate known.node.result t' new.x1 z (drop (4 * c.words) here))) (sym known.code-bit.ensures.hi)
+            ∙ ap (λ s. on (got (num bit) c) (specs.untree n base rate known.node.result t' new.x1 new.x2 s)) (sym known.code-bit.ensures.stream) in
+    ( omega (inv.0, known.k.is)
+    , subst (λ m. (m + 1) * 2 ^ n ≤ 2 * 2 ^ known.args.n) ne (room-step node (num bit) known.tree.k n _ ke (num-small bit) inv.1)
+    , ap length te ∙ length-set t i _ ∙ inv.2
+    , known.ranges-returned-d.d-invariant.range
+    , known.ranges-returned-d.d-invariant.ahead
+    , known.code-bit.ensures.window
+    , ap (λ g. g.t) (sym one) ∙ inv.6
+    , ap (λ g. g.g.v) (sym one) ∙ inv.7
+    , ap (λ g. g.g.lo) (sym one) ∙ inv.8
+    , ap (λ g. g.g.hi) (sym one) ∙ inv.9
+    , ap (λ s. drop (4 * left.g.words) s) known.code-bit.ensures.stream
+        ∙ drop-more c.words left.g.words here
+        ∙ ap (λ g. drop (4 * g.g.words) here) (sym one)
+        ∙ inv.10
+    , omega (known.code-bit.ensures.moved, ap (λ g. g.g.words) one, inv.11)
+    )
+
+-- What the decoder has done, from the position `pos`: it is what `g` says.
+pub record Learned (s : List ℕ) (pos : ℕ) (g : Took) (v : ℕ) (t : List ℕ) (lo hi next : ℕ) : Type 0 where
+  pub value : v ≡ g.g.v
+  pub counters : t ≡ g.t
+  pub lower : lo ≡ g.g.lo
+  pub higher : hi ≡ g.g.hi
+  pub stream : drop (next - 8) s ≡ drop (4 * g.g.words) (drop (pos - 8) s)
+  pub moved : next ≡ min (pos + 4 * g.g.words) FULL
+
+-- All that `untree` promises.
+pub untree-did {𝓁} : (known : untree-known-15 {𝓁}) →
+    Learned known.args.input.now known.args.d.old.pos
+      (specs.untree known.args.n known.args.base known.args.rate 1 known.args.t.old known.args.d.old.x1 known.args.d.old.x2
+        (drop (known.args.d.old.pos - 8) known.args.input.now))
+      known.tree.node known.args.t.new known.args.d.new.x1 known.args.d.new.x2 known.args.d.new.pos
+untree-did known =
+    let input = known.args.input.now in
+    let l = known.tree in
+    let inv = l.invariant in
+    let there = drop (l.d.pos - 8) input in
+    let stop : specs.untree l.k known.args.base known.args.rate l.node l.t l.d.x1 l.d.x2 there
+            ≡ record { g = record { v = l.node; words = 0; lo = l.d.x1; hi = l.d.x2 }; t = l.t } =
+          ap (λ k. specs.untree k known.args.base known.args.rate l.node l.t l.d.x1 l.d.x2 there)
+              (let e : l.k ≡ 0 = omega known.tree-test.is in e)
+            ∙ untree-stop known.args.base known.args.rate l.node l.t l.d.x1 l.d.x2 there in
+    record {
+      value = ap (λ g. g.g.v) (sym stop) ∙ inv.7;
+      counters = known.end-t ∙ ap (λ g. g.t) (sym stop) ∙ inv.6;
+      lower = ap (λ d. d.x1) known.end-d ∙ ap (λ g. g.g.lo) (sym stop) ∙ inv.8;
+      higher = ap (λ d. d.x2) known.end-d ∙ ap (λ g. g.g.hi) (sym stop) ∙ inv.9;
+      stream = ap (λ d. drop (d.pos - 8) input) known.end-d ∙ ap (λ g. drop (4 * g.g.words) there) (sym stop) ∙ inv.10;
+      moved =
+        omega (ap (λ d. d.pos) known.end-d, ap (λ g. g.g.words) stop, inv.11, known.ranges-tree.d-pos, known.wide_words.address_space);
+    }
+
+pub untree-returns {𝓁} : untree-returns-goal {𝓁}
+untree-returns known = (untree-did known).value
+
+pub untree-returns-clause-counters {𝓁} : untree-returns-clause-counters-goal {𝓁}
+untree-returns-clause-counters known = (untree-did known).counters
+
+pub untree-returns-clause-lo {𝓁} : untree-returns-clause-lo-goal {𝓁}
+untree-returns-clause-lo known = (untree-did known).lower
+
+pub untree-returns-clause-hi {𝓁} : untree-returns-clause-hi-goal {𝓁}
+untree-returns-clause-hi known = (untree-did known).higher
+
+pub untree-returns-clause-stream {𝓁} : untree-returns-clause-stream-goal {𝓁}
+untree-returns-clause-stream known = (untree-did known).stream
+
+pub untree-returns-clause-moved {𝓁} : untree-returns-clause-moved-goal {𝓁}
+untree-returns-clause-moved known = (untree-did known).moved
+
+pub untree-returns-clause-bounds {𝓁} : untree-returns-clause-bounds-goal {𝓁}
+untree-returns-clause-bounds known =
+    let b = untree-bounds known.args.n known.args.base known.args.rate 1 known.args.t.old known.args.d.old.x1 known.args.d.old.x2
+          (drop (known.args.d.old.pos - 8) known.args.input.now) in
+    omega ((untree-did known).value, b.0, b.1)
+
+-- ---- the counters at the start
+
+-- What fits a word stays as it is.
+pub stays : (x w : ℕ) → w ≡ 2 ^ 64 → x < 2 ^ 64 → x % w ≡ x
+stays x w e lt = rw e (omega lt)
+
+pub depth-is : (n z : ℕ) → 0 < n → LeadingZeros 64 n z → 63 - z ≡ log2 n
+depth-is n z ps h = omega (h.above_one ps)
+
+pub start-returns-then-node-eq0 {𝓁} : start-returns-then-node-eq0-goal {𝓁}
+start-returns-then-node-eq0 known = start-none known.args.at (sym known.node.is ∙ known.if-node-eq0.is)
+
+-- What the depth of a node is worth, from what the code knows of it.
+pub depth-facts : (at node z d : ℕ) → node ≡ at % 64 → node ≢ 0 → LeadingZeros 64 node z → d ≡ 63 - z →
+    (d ≡ log2 node) × (d ≤ 5) × (64 ≤ node * 2 ^ (6 - d)) × (node * 2 ^ (6 - d) ≤ 4096) × (1 ≤ 2 ^ (5 - d)) × (2 ^ (5 - d) ≤ 32)
+depth-facts at node z d en ne lz ed =
+    let ps : 0 < node = omega ne in
+    let e : d ≡ log2 node = ed ∙ depth-is node z ps lz in
+    let h = depths node d ps (omega en) e in
+    (e, h.0, h.1, h.2, h.3, h.4)
+
+pub start-overflow_sub-mid {𝓁} : start-overflow_sub-mid-goal {𝓁}
+start-overflow_sub-mid known =
+    let h = depth-facts known.args.at known.node.result known.leading_zeros.result known.depth.result known.node.is known.if-node-eq0.is known.leading_zeros.ensures.value known.depth.is in
+    omega h.1
+
+pub start-overflow_sub-mid-2 {𝓁} : start-overflow_sub-mid-2-goal {𝓁}
+start-overflow_sub-mid-2 known =
+    let h = depth-facts known.args.at known.node.result known.leading_zeros.result known.depth.result known.node.is known.if-node-eq0.is known.leading_zeros.ensures.value known.depth.is in
+    omega
+      ( h.2
+      , stays (known.node.result * 2 ^ (6 - known.depth.result)) (address_space known.target) known.wide_words.address_space (omega h.3) )
+
+pub start-overflow_sub-mid-3 {𝓁} : start-overflow_sub-mid-3-goal {𝓁}
+start-overflow_sub-mid-3 known =
+    let h = depth-facts known.args.at known.node.result known.leading_zeros.result known.depth.result known.node.is known.if-node-eq0.is known.leading_zeros.ensures.value known.depth.is in
+    h.1
+
+pub start-returns {𝓁} : start-returns-goal {𝓁}
+start-returns known =
+    let h = depth-facts known.args.at known.node.result known.leading_zeros.result known.depth.result known.node.is known.if-node-eq0.is known.leading_zeros.ensures.value known.depth.is in
+    let at = known.args.at in
+    let d = known.depth.result in
+    let node-is : known.node.result * 2 ^ (6 - d) ≡ at % 64 * 2 ^ (6 - d) = ap (λ n. n * 2 ^ (6 - d)) known.node.is in
+    start-code at d known.mid.result known.if-mid-ctx.value
+      (λ z. known.if-node-eq0.is (known.node.is ∙ z))
+      (h.0 ∙ ap log2 known.node.is)
+      (omega
+        ( known.mid.is
+        , node-is
+        , stays (known.node.result * 2 ^ (6 - d)) (address_space known.target) known.wide_words.address_space (omega h.3)
+        , stays (1 * 2 ^ (5 - d)) (address_space known.target) known.wide_words.address_space (omega h.5) ))
+      (elim known.if-mid-ctx.branch [
+        | inl way ↦ inl (omega (way.if-mid-ctx.is, known.ctx.is), way.value-is)
+        | inr way ↦
+            inr
+              ( omega (way.if-mid-ctx.is, known.ctx.is)
+              , elim way.if-mid-ctx-else-mid-ctx.branch [
+                  | inl f ↦ inl (omega (f.if-mid-ctx-else-mid-ctx.is, known.ctx.is), way.value-is ∙ f.value-is)
+                  | inr f ↦ inr (omega (f.if-mid-ctx-else-mid-ctx.is, known.ctx.is), way.value-is ∙ f.value-is)
+                  ] )
+        ])
+
+pub impl-Numbers-new-loop-at-init {𝓁} : impl-Numbers-new-loop-at-init-goal {𝓁}
+impl-Numbers-new-loop-at-init known = (omega, refl, known.new-len.ensures.value ∙ sym starts-none)
+
+pub impl-Numbers-new-loop-at-preserved {𝓁} : impl-Numbers-new-loop-at-preserved-goal {𝓁}
+impl-Numbers-new-loop-at-preserved known =
+    let at = known.loop-at.at in
+    let next : (at + 1) % address_space known.target ≡ suc at =
+          omega (stays (at + 1) (address_space known.target) known.wide_words.address_space (omega known.loop-at-test.is)) in
+    ( omega (next, known.loop-at-test.is)
+    , refl
+    , known.push.ensures.value
+        ∙ ap (λ l. l ++ [ known.start.result ]) known.loop-at.invariant.2
+        ∙ ap (λ v. starts at ++ [ v ]) known.start.ensures.value
+        ∙ sym (starts-next at)
+        ∙ ap starts (sym next) )
+
+pub impl-Numbers-new-invariant_of-result {𝓁} : impl-Numbers-new-invariant_of-result-goal {𝓁}
+impl-Numbers-new-invariant_of-result known =
+    let at-is : known.loop-at.at ≡ 4096 = omega (known.loop-at-test.is, known.loop-at.invariant.0) in
+    record {
+      sized =
+        ( ap length known.loop-at.invariant.2 ∙ starts-length known.loop-at.at ∙ at-is
+        , known.vec!from_zero.ensures.len );
+    }
+
+pub impl-Numbers-new-returns {𝓁} : impl-Numbers-new-returns-goal {𝓁}
+impl-Numbers-new-returns known =
+    let at-is : known.loop-at.at ≡ 4096 = omega (known.loop-at-test.is, known.loop-at.invariant.0) in
+    (known.loop-at.invariant.2 ∙ ap starts at-is, known.vec!from_zero.ensures.elements)
+
+-- ---- whole numbers
+
+-- How long the parts of a number of up to 63 bits are, and that its counters are there.
+pub parts-fit : (ctx k n r : ℕ) → ctx < 64 → k ≤ 63 → n ≡ two k → r ≡ rest k →
+    (n ≤ 2) × (r < 64) × ((ctx * 64 + k) * 4 + 2 ^ n ≤ 16384)
+parts-fit ctx k n r lc lk en er =
+    let le : n ≤ 2 = omega en in
+    (le, omega (er, lk), omega (lc, lk, pow-le-pow_right {n = 2} omega {i = n} {j = 2} le))
+
+pub impl-Numbers-encode-overflow_shr-u {𝓁} : impl-Numbers-encode-overflow_shr-u-goal {𝓁}
+impl-Numbers-encode-overflow_shr-u known =
+    let h = parts-fit known.args.ctx known.size-k.result known.below-two.result.0 known.below-two.result.1 known.requires.context
+      (omega (known.size-k.ensures.value, size-small known.args.u known.requires.short)) known.below-two.ensures.value.0 known.below-two.ensures.value.1 in
+    h.1
+
+pub impl-Numbers-encode-tree-2-requires-clause-room {𝓁} : impl-Numbers-encode-tree-2-requires-clause-room-goal {𝓁}
+impl-Numbers-encode-tree-2-requires-clause-room known =
+    let h = parts-fit known.args.ctx known.size-k.result known.below-two.result.0 known.below-two.result.1 known.requires.context
+      (omega (known.size-k.ensures.value, size-small known.args.u known.requires.short)) known.below-two.ensures.value.0 known.below-two.ensures.value.1 in
+    omega (h.2, known.ranges.self-invariant.sized)
+
+pub impl-Numbers-encode-code_bits-requires {𝓁} : impl-Numbers-encode-code_bits-requires-goal {𝓁}
+impl-Numbers-encode-code_bits-requires known =
+    let h = parts-fit known.args.ctx known.size-k.result known.below-two.result.0 known.below-two.result.1 known.requires.context
+      (omega (known.size-k.ensures.value, size-small known.args.u known.requires.short)) known.below-two.ensures.value.0 known.below-two.ensures.value.1 in
+    omega h.1
+
+pub impl-Numbers-encode-returns-clause-len {𝓁} : impl-Numbers-encode-returns-clause-len-goal {𝓁}
+impl-Numbers-encode-returns-clause-len known =
+    ap (λ s. s.len) known.end-self ∙ known.tree.ensures.counters
+      ∙ ap (λ k. taught 6 k (known.args.ctx * 64) 4 1 known.args.self.old.len) known.size-k.ensures.value
+      ∙ sym (len_after-is known.args.ctx known.args.u known.args.self.old.len)
+
+pub impl-Numbers-encode-returns-clause-top {𝓁} : impl-Numbers-encode-returns-clause-top-goal {𝓁}
+impl-Numbers-encode-returns-clause-top known =
+    let u = known.args.u in
+    let top = known.args.self.old.top in
+    let ctx = known.args.ctx in
+    let after : ℕ → ℕ → ℕ → List ℕ = λ k n r. taught n (u / 2 ^ r) ((ctx * 64 + k) * 4) 5 1 top in
+    let k = known.size-k.result in
+    ap (λ s. s.top) known.end-self ∙ known.tree-2.ensures.counters
+      ∙ ap (λ n. after k n known.below-two.result.1) known.below-two.ensures.value.0
+      ∙ ap (λ r. after k (two k) r) known.below-two.ensures.value.1
+      ∙ ap (λ j. after j (two j) (rest j)) known.size-k.ensures.value
+      ∙ sym (top_after-is ctx u top)
+
+pub impl-Numbers-encode-returns-clause-out {𝓁} : impl-Numbers-encode-returns-clause-out-goal {𝓁}
+impl-Numbers-encode-returns-clause-out known =
+    let len = known.args.self.old.len in
+    let top = known.args.self.old.top in
+    let u = known.args.u in
+    let k = known.size-k.result in
+    let n = known.below-two.result.0 in
+    let r = known.below-two.result.1 in
+    let old = known.args.e.old in
+    let one = known.borrow-tree-2.new in
+    let two' = known.borrow-tree-4.new in
+    let a = specs.tree 6 k (known.args.ctx * 64) 4 1 len old.x1 old.x2 in
+    let b = specs.tree n (u / 2 ^ r) ((known.args.ctx * 64 + k) * 4) 5 1 top one.x1 one.x2 in
+    let c = cut_bits r u two'.x1 two'.x2 in
+    let whole : specs.cut_number known.args.ctx u len top old.x1 old.x2 ≡ join a (join b c) =
+          cut_number-code known.args.ctx u len top old.x1 old.x2 k n r known.size-k.ensures.value known.below-two.ensures.value.0
+            known.below-two.ensures.value.1 one.x1 one.x2 two'.x1 two'.x2 known.tree.ensures.lo known.tree.ensures.hi
+            known.tree-2.ensures.lo known.tree-2.ensures.hi in
+    known.code_bits.ensures.out
+      ∙ ap (λ l. l ++ c.out) (known.tree-2.ensures.out ∙ ap (λ l. l ++ b.out) known.tree.ensures.out)
+      ∙ three old.out a.out b.out c.out
+      ∙ ap (λ d. old.out ++ d.out) (sym whole)
+  where
+    three : (l x y z : List ℕ) → ((l ++ x) ++ y) ++ z ≡ l ++ (x ++ (y ++ z))
+    three l x y z = append_assoc (l ++ x) y z ∙ append_assoc l x (y ++ z)
+
+pub impl-Numbers-encode-returns-clause-lo {𝓁} : impl-Numbers-encode-returns-clause-lo-goal {𝓁}
+impl-Numbers-encode-returns-clause-lo known =
+    let len = known.args.self.old.len in
+    let top = known.args.self.old.top in
+    let u = known.args.u in
+    let k = known.size-k.result in
+    let n = known.below-two.result.0 in
+    let r = known.below-two.result.1 in
+    let old = known.args.e.old in
+    let one = known.borrow-tree-2.new in
+    let two' = known.borrow-tree-4.new in
+    let a = specs.tree 6 k (known.args.ctx * 64) 4 1 len old.x1 old.x2 in
+    let b = specs.tree n (u / 2 ^ r) ((known.args.ctx * 64 + k) * 4) 5 1 top one.x1 one.x2 in
+    let c = cut_bits r u two'.x1 two'.x2 in
+    let whole : specs.cut_number known.args.ctx u len top old.x1 old.x2 ≡ join a (join b c) =
+          cut_number-code known.args.ctx u len top old.x1 old.x2 k n r known.size-k.ensures.value known.below-two.ensures.value.0
+            known.below-two.ensures.value.1 one.x1 one.x2 two'.x1 two'.x2 known.tree.ensures.lo known.tree.ensures.hi
+            known.tree-2.ensures.lo known.tree-2.ensures.hi in
+    known.code_bits.ensures.lo ∙ ap (λ d. d.lo) (sym whole)
+
+pub impl-Numbers-encode-returns-clause-hi {𝓁} : impl-Numbers-encode-returns-clause-hi-goal {𝓁}
+impl-Numbers-encode-returns-clause-hi known =
+    let len = known.args.self.old.len in
+    let top = known.args.self.old.top in
+    let u = known.args.u in
+    let k = known.size-k.result in
+    let n = known.below-two.result.0 in
+    let r = known.below-two.result.1 in
+    let old = known.args.e.old in
+    let one = known.borrow-tree-2.new in
+    let two' = known.borrow-tree-4.new in
+    let a = specs.tree 6 k (known.args.ctx * 64) 4 1 len old.x1 old.x2 in
+    let b = specs.tree n (u / 2 ^ r) ((known.args.ctx * 64 + k) * 4) 5 1 top one.x1 one.x2 in
+    let c = cut_bits r u two'.x1 two'.x2 in
+    let whole : specs.cut_number known.args.ctx u len top old.x1 old.x2 ≡ join a (join b c) =
+          cut_number-code known.args.ctx u len top old.x1 old.x2 k n r known.size-k.ensures.value known.below-two.ensures.value.0
+            known.below-two.ensures.value.1 one.x1 one.x2 two'.x1 two'.x2 known.tree.ensures.lo known.tree.ensures.hi
+            known.tree-2.ensures.lo known.tree-2.ensures.hi in
+    known.code_bits.ensures.hi ∙ ap (λ d. d.hi) (sym whole)
+
+pub first-fits : (k n r first : ℕ) → k ≤ 63 → n ≡ two k → r ≡ rest k → first < 2 * 2 ^ n → (first + 1) * 2 ^ r ≤ 2 ^ 64
+first-fits k n r first lk en er lt =
+    let p = 2 ^ r in
+    let up : (first + 1) * p ≤ 2 * 2 ^ n * p = mul-le-mul_right p (omega lt) in
+    let e : 2 * 2 ^ n * p ≡ 2 * 2 ^ (n + r) = mul_assoc 2 (2 ^ n) p ∙ ap (λ x. 2 * x) (sym (pow-add 2 n r)) in
+    omega (up, e, pow-le-pow_right {n = 2} omega {i = n + r} {j = 63} (omega (en, er, lk)))
+
+pub impl-Numbers-decode-code_bits-v-requires-clause-room {𝓁} : impl-Numbers-decode-code_bits-v-requires-clause-room-goal {𝓁}
+impl-Numbers-decode-code_bits-v-requires-clause-room known =
+    first-fits known.k.result known.below-two.result.0 known.below-two.result.1 known.untree-first.result
+      (omega (known.k.is, known.untree.ensures.bounds)) known.below-two.ensures.value.0 known.below-two.ensures.value.1
+      known.untree-first.ensures.bounds.1
+
+-- All that `decode` promises, but for the words: what it did is what `n` says.
+pub record Decoded (s : List ℕ) (pos : ℕ) (n : Number) (v : ℕ) (len top : List ℕ) (lo hi next : ℕ) : Type 0 where
+  pub value : v ≡ n.g.v
+  pub longer : len ≡ n.len
+  pub first : top ≡ n.top
+  pub lower : lo ≡ n.g.lo
+  pub higher : hi ≡ n.g.hi
+  pub stream : drop (next - 8) s ≡ drop (4 * n.g.words) (drop (pos - 8) s)
+  pub moved : next ≡ min (pos + 4 * n.g.words) FULL
+
+-- Three steps through the stream are one.
+pub drop-thrice : (a b c : ℕ) (s s1 s2 s3 : List ℕ) → s1 ≡ drop (4 * a) s → s2 ≡ drop (4 * b) s1 → s3 ≡ drop (4 * c) s2 →
+    s3 ≡ drop (4 * (a + (b + c))) s
+drop-thrice a b c s s1 s2 s3 e1 e2 e3 =
+    e3 ∙ ap (λ l. drop (4 * c) l) e2 ∙ drop-more b c s1 ∙ ap (λ l. drop (4 * (b + c)) l) e1 ∙ drop-more a (b + c) s
+
+pub moved-thrice : (a b c p p1 p2 p3 : ℕ) → p1 ≡ min (p + 4 * a) FULL → p2 ≡ min (p1 + 4 * b) FULL → p3 ≡ min (p2 + 4 * c) FULL →
+    p3 ≡ min (p + 4 * (a + (b + c))) FULL
+moved-thrice a b c p p1 p2 p3 e1 e2 e3 = omega
+
+pub zero-or : (k v r : ℕ) → ((k ≡ 0) × (r ≡ 0)) ⊎ ((k ≢ 0) × (r ≡ v)) → r ≡ cond (eqb k 0) 0 v
+zero-or k v r (inl h) = rw ((eqb-eq-true_iff k 0).1 h.0) h.1
+zero-or k v r (inr h) = rw ((eqb-eq-false_iff k 0).1 h.0) h.1
+
+pub decode-did {𝓁} : (known : impl-Numbers-decode-known-10 {𝓁}) →
+    Decoded known.args.input.now known.args.d.old.pos
+      (specs.got_number known.args.ctx known.args.self.old.len known.args.self.old.top known.args.d.old.x1 known.args.d.old.x2
+        (drop (known.args.d.old.pos - 8) known.args.input.now))
+      known.if-k-eq0.value known.args.self.new.len known.args.self.new.top known.args.d.new.x1 known.args.d.new.x2 known.args.d.new.pos
+decode-did known =
+    let input = known.args.input.now in
+    let ctx = known.args.ctx in
+    let len = known.args.self.old.len in
+    let top = known.args.self.old.top in
+    let old = known.args.d.old in
+    let one = known.borrow-untree-2.new in
+    let second = known.borrow-untree-4.new in
+    let k = known.k.result in
+    let n = known.below-two.result.0 in
+    let r = known.below-two.result.1 in
+    let v = known.untree-first.result in
+    let s = drop (old.pos - 8) input in
+    let s1 = drop (one.pos - 8) input in
+    let s2 = drop (second.pos - 8) input in
+    let a = specs.untree 6 (ctx * 64) 4 1 len old.x1 old.x2 s in
+    let b = specs.untree n ((ctx * 64 + k) * 4) 5 1 top one.x1 one.x2 s1 in
+    let c = got_bits r v second.x1 second.x2 s2 in
+    let ek : k ≡ a.g.v - 64 = known.k.is ∙ ap (λ x. x - 64) known.untree.ensures.value in
+    let whole : specs.got_number ctx len top old.x1 old.x2 s ≡ in_all a b c =
+          got_number-code ctx len top old.x1 old.x2 s k n r ek known.below-two.ensures.value.0 known.below-two.ensures.value.1
+            one.x1 one.x2 s1 known.untree.ensures.lo known.untree.ensures.hi known.untree.ensures.stream
+            v second.x1 second.x2 s2 known.untree-first.ensures.value known.untree-first.ensures.lo known.untree-first.ensures.hi
+            known.untree-first.ensures.stream in
+    let v-is : known.if-k-eq0.value ≡ cond (eqb k 0) 0 c.v =
+          zero-or k c.v known.if-k-eq0.value
+            (elim known.if-k-eq0.branch [
+              | inl way ↦ inl (way.if-k-eq0.is, way.value-is)
+              | inr way ↦ inr (way.if-k-eq0.is, way.value-is ∙ known.code_bits-v.ensures.value)
+              ]) in
+    record {
+      value = v-is ∙ ap (λ j. cond (eqb j 0) 0 c.v) ek ∙ ap (λ m. m.g.v) (sym whole);
+      longer = ap (λ o. o.len) known.end-self ∙ known.untree.ensures.counters ∙ ap (λ m. m.len) (sym whole);
+      first = ap (λ o. o.top) known.end-self ∙ known.untree-first.ensures.counters ∙ ap (λ m. m.top) (sym whole);
+      lower = known.code_bits-v.ensures.lo ∙ ap (λ m. m.g.lo) (sym whole);
+      higher = known.code_bits-v.ensures.hi ∙ ap (λ m. m.g.hi) (sym whole);
+      stream =
+        drop-thrice a.g.words b.g.words c.words s s1 s2 (drop (known.args.d.new.pos - 8) input) known.untree.ensures.stream
+          known.untree-first.ensures.stream known.code_bits-v.ensures.stream
+          ∙ ap (λ m. drop (4 * m.g.words) s) (sym whole);
+      moved =
+        moved-thrice a.g.words b.g.words c.words old.pos one.pos second.pos known.args.d.new.pos known.untree.ensures.moved
+          known.untree-first.ensures.moved known.code_bits-v.ensures.moved
+          ∙ ap (λ m. min (old.pos + 4 * m.g.words) FULL) (sym whole);
+    }
+
+pub impl-Numbers-decode-returns {𝓁} : impl-Numbers-decode-returns-goal {𝓁}
+impl-Numbers-decode-returns known = (decode-did known).value
+
+pub impl-Numbers-decode-returns-clause-len {𝓁} : impl-Numbers-decode-returns-clause-len-goal {𝓁}
+impl-Numbers-decode-returns-clause-len known = (decode-did known).longer
+
+pub impl-Numbers-decode-returns-clause-top {𝓁} : impl-Numbers-decode-returns-clause-top-goal {𝓁}
+impl-Numbers-decode-returns-clause-top known = (decode-did known).first
+
+pub impl-Numbers-decode-returns-clause-lo {𝓁} : impl-Numbers-decode-returns-clause-lo-goal {𝓁}
+impl-Numbers-decode-returns-clause-lo known = (decode-did known).lower
+
+pub impl-Numbers-decode-returns-clause-hi {𝓁} : impl-Numbers-decode-returns-clause-hi-goal {𝓁}
+impl-Numbers-decode-returns-clause-hi known = (decode-did known).higher
+
+pub impl-Numbers-decode-returns-clause-stream {𝓁} : impl-Numbers-decode-returns-clause-stream-goal {𝓁}
+impl-Numbers-decode-returns-clause-stream known = (decode-did known).stream
+
+pub impl-Numbers-decode-returns-clause-moved {𝓁} : impl-Numbers-decode-returns-clause-moved-goal {𝓁}
+impl-Numbers-decode-returns-clause-moved known = (decode-did known).moved

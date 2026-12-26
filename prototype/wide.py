@@ -3,8 +3,9 @@
     uv run python wide.py fetch             # the files of wide_list.py, up to the first MiB of each, into corpus/wide
     uv run python wide.py overlap           # which share text with data that the engine was tuned, trained or tested on
     uv run python wide.py run [-j JOBS]     # sizes with the fast engine and general compressors, all restored and compared,
-                                            # and for the 25 datasets too (fast/bench.py writes those files)
+                                            # and for the 25 datasets too (fast/bench.py writes those files); also each one's peak memory
     uv run python wide.py paq [-j JOBS]     # sizes with paq8px -9L: two minutes and 4 GB for each file, compressed only
+    uv run python wide.py speed             # how fast ours is on each kind of file, after fast/bench.py. Best on a machine that does nothing else
     uv run python wide.py report            # results/WIDE.md, and the grid of all files in the README
 
 The list was written before anything was measured. The SHA-256 of each file is pinned in wide.lock.
@@ -16,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -39,6 +41,7 @@ README = HERE.parent / "README.md"
 SLICE = 1 << 20
 MOST = 80 << 20                 # of a download
 ENGINE = HERE / "fast" / "fast"
+PEAK = HERE / "fast" / "lib" / "bin" / "peak"     # fast/bench.py builds it
 SLICES = HERE / "fast" / "slices"
 BSC = HERE / "opponents" / "libbsc" / "out" / "bsc"
 PAQ = HERE / "opponents" / "paq8px" / "out" / "paq8px"
@@ -160,25 +163,28 @@ def store(more: dict) -> None:
     r = load()
     for tool, sizes in more.items():
         r.setdefault(tool, {}).update(sizes)
-    RESULTS.write_text(json.dumps(r, indent=1, sort_keys=True) + "\n")
+    text = json.dumps(r, indent=1, sort_keys=True)
+    RESULTS.write_text(re.sub(r"\[\s+([\d.]+),\s+([\d.]+)\s+\]", r"[\1, \2]", text) + "\n")     # the two figures for memory on one line
 
 
-def measure(job: tuple[str, str]) -> tuple[str, str, int | str]:
-    """The size, or what went wrong."""
+def measure(job: tuple[str, str]) -> tuple[str, int | str, list[float]]:
+    """The size, or what went wrong, and the peak memory in MiB for packing and for restoring."""
     tool, name = job
+    memory = []
     env = dict(os.environ, OMP_NUM_THREADS="1")
     with tempfile.TemporaryDirectory() as d:
         paths = {"i": place(name), "o": f"{d}/o", "b": f"{d}/b", "engine": ENGINE, "bsc": BSC}
         for step, command in zip(("compress", "restore"), TOOLS[tool]):
             try:
-                code = subprocess.run(command.format(**paths), shell=True, capture_output=True, env=env, timeout=600).returncode
+                done = subprocess.run(f"{PEAK} {command.format(**paths)}", shell=True, capture_output=True, env=env, timeout=600)
             except subprocess.TimeoutExpired:
-                code = "no end"
-            if code:
-                return tool, name, f"{step}: exit {code}"
+                return name, f"{step}: no end", []
+            if done.returncode:
+                return name, f"{step}: exit {done.returncode}", []
+            memory.append(round(int(re.findall(rb"peak (\d+) KiB", done.stderr)[-1]) / 1024, 1))
         if Path(f"{d}/b").read_bytes() != place(name).read_bytes():
-            return tool, name, "wrong bytes"
-        return tool, name, Path(f"{d}/o").stat().st_size
+            return name, "wrong bytes", []
+        return name, Path(f"{d}/o").stat().st_size, memory
 
 
 # paq8px unpacks every stream inside this PDF. It was stopped after 52 minutes, with 24 KB written.
@@ -199,6 +205,66 @@ GROUPS = {
     "sound and signals": ("sound", "signal"), "biology": ("DNA", "gene", "protein"),
     "shapes, fonts, weights": ("3D", "laser", "font", "neural"), "already compressed": ("compressed",),
 }
+
+
+# For the speeds, by what people would call the files. The first that fits counts. Both sets are in it, since what a file is made of decides, and not who has seen it.
+SPEED_KINDS = {
+    "Text, books": ("text", "Calgary: b", "Calgary: n", "Calgary: t", "Calgary: U", "sorted"),
+    "Source code": ("code", "source code", "Calgary: C", "Calgary: L", "Calgary: P", "SQL"),
+    "JSON, YAML, XML, SVG": ("JSON", "YAML", "markup", "SVG", "base64"),
+    "Logs": ("log",),
+    "CSV and other tables as text": ("CSV", "table: Unicode", "table: weather"),
+    "Databases, spreadsheets": ("database", "table: Parquet", "grid", "spreadsheet"),
+    "Programs": ("program", "executable", "Calgary: V", "Calgary: M"),
+    "Photos and pictures, not packed": ("picture", "image", "satellite", "telescope", "medical", "heights"),
+    "Pictures, packed (PNG, JPEG)": ("compressed: PNG", "compressed: JPEG"),
+    "Archives, documents (zip, tar.gz, PDF)": ("compressed", "already compressed", "document"),
+    "Sound": ("sound", "audio"),
+    "Measurements, signals": ("sensor", "floats", "signal", "Calgary: seismic", "laser"),
+    "DNA, genes, proteins": ("DNA", "gene", "protein"),
+    "3D shapes, fonts, neural weights": ("3D", "font", "neural"),
+}
+
+
+def speed(threads: int, runs: int, times: int = 8) -> None:
+    """How fast our engine is on each kind of file: one file after the other on one thread, and many at once. The fastest run counts, since other programs only slow it."""
+    kind = {f[0]: f[1] for f in FILES} | {n: datasets.DATASETS[n][0] for n in old_names()}
+    every = {n: next(k for k, starts in SPEED_KINDS.items() if kind[n].startswith(starts)) for n in names() + old_names()}
+    before, rows = os.getloadavg()[0], {}
+    for k in [*SPEED_KINDS, "All"]:
+        files = [str(place(n)) for n in every if k in (every[n], "All")]
+        row = {"files": len(files)}
+        for t, many in ((1, files), (threads, files * max(times, -(-4 * threads // len(files))))):
+            best = [0.0, 0.0]
+            for _ in range(runs):
+                last = subprocess.run([ENGINE, "batch", str(t), *many], env=dict(os.environ, OMP_WAIT_POLICY="passive"), check=True, capture_output=True, text=True).stdout.splitlines()[-1]
+                m = re.search(r": (\d+) -> (\d+) bytes, compress ([\d.]+) MB/s, decompress ([\d.]+) MB/s, all ok", last)
+                best = [max(best[0], float(m[3])), max(best[1], float(m[4]))]
+                if t == 1:
+                    row |= {"input": int(m[1]), "size": int(m[2])}
+            row["one" if t == 1 else "many"] = best
+        rows[k] = row
+        print(k, row, flush=True)
+    store({"speed": {"threads": threads, "load": [round(before, 1), round(os.getloadavg()[0], 1)], "kinds": rows}})
+
+
+def speed_table(r: dict) -> list[str]:
+    """For the README: our own speeds, by kind of file, and on large files."""
+    s, whole = r["speed"], json.loads((HERE / "results" / "fast.json").read_text())["memory"]["whole"]
+    t = s["threads"]
+    md = ["### Speed for each kind of file", "",
+          f"In MB/s (millions of bytes of the original for each second), for the 126 files of the tables below, of up to 1 MiB each. \"One at a time\" is on one thread, \"many at once\" on {t}. "
+          f"Measured by `wide.py speed` on a Ryzen 7 9800X3D, while other programs used it too (its load was {s['load'][0]:.0f} before and {s['load'][1]:.0f} at the end; ours alone make it 16).", "",
+          "| Kind of file | Files | Packed to | Compress, one at a time | Restore, one at a time | Compress, many at once | Restore, many at once |", "|---|---:|---:|---:|---:|---:|---:|"]
+    for k in [*SPEED_KINDS, "All"]:
+        v = s["kinds"][k]
+        md.append(f"| {k if k != 'All' else '**All**'} | {v['files']} | {100 * v['size'] / v['input']:.0f}% | " + " | ".join(f"{x:.0f}" if x >= 10 else f"{x:.1f}" for x in v["one"] + v["many"]) + " |")
+    md += ["", f"One large file, on {t} threads:", "", "| File | What it is | Size, MB | Packed to | Compress, MB/s | Restore, MB/s |", "|---|---|---:|---:|---:|---:|"]
+    for n, v in whole.items():
+        v = v[f"fast, {t}"]
+        md.append(f"| {n} | {datasets.DATASETS[n if n in datasets.DATASETS else 'jena.csv'][0]} | {v['input'] / 1e6:.0f} | {100 * v['size'] / v['input']:.0f}% | "
+                  f"{v['input'] / 1e6 / v['compress_s']:.0f} | {v['input'] / 1e6 / v['decompress_s']:.0f} |")
+    return md + [""]
 
 
 def group(kind: str) -> str:
@@ -247,14 +313,28 @@ def report() -> None:
     for n in sorted(every, key=lambda n: ours[n] / best.get(n, 1)):
         them = f"{best[n]:,} | {pct(ours[n], best[n])}" if n in best else "too slow | "
         md.append(f"| {n} | {kind[n]} | {(WIDE / n / 'data').stat().st_size:,} | {ours[n]:,} | {least[n][0]:,} | {least[n][1]} | {pct(ours[n], least[n][0])} | {them} |")
+    at = md.index("## By kind")
+    md[at:at] = memory_table(every, r)
     REPORT.write_text("\n".join(md) + "\n")
     olds = [n for n in old_names() if n in opp]
     text, start, end = README.read_text(), "<!-- grid: written by prototype/wide.py report -->\n", "<!-- end of grid -->"
     if start in text:
-        tables = summary(every, olds, r, opp) + grid(f"New files: {len(every)} that the engine never saw while it was built", every, kind, r, best)
+        tables = summary(every, olds, r, opp) + speed_table(r) + grid(f"New files: {len(every)} that the engine never saw while it was built", every, kind, r, best)
         tables += grid(f"The {len(olds)} datasets that it was built on", olds, {n: datasets.DATASETS[n][0] for n in olds}, r, opp)
         README.write_text(text[: text.index(start) + len(start)] + "\n" + "\n".join(tables) + text[text.index(end):])
     print("\n".join(md[: md.index("## Every file")]))
+
+
+def memory_table(files: list[str], r: dict) -> list[str]:
+    """Peak memory of each tool: the middle file, and the one that needs most."""
+    md = ["## Memory", "", "The most that a process had at any time, in MiB, on one thread. Each file is 1 MiB at most; [FAST.md](FAST.md) has whole files, and more threads.", "",
+          "| | Compress, middle file | most | on | Decompress, middle file | most | on |", "|---|---:|---:|---|---:|---:|---|"]
+    for t in TOOLS:
+        m = {n: v for n, v in r.get("memory", {}).get(t, {}).items() if n in files}
+        if len(m) == len(files):
+            top = [max(m, key=lambda n: m[n][i]) for i in (0, 1)]
+            md.append(f"| {'**Ours**' if t == 'fast' else t} | " + " | ".join(f"{statistics.median(v[i] for v in m.values()):.0f} | {m[top[i]][i]:.0f} | {top[i]}" for i in (0, 1)) + " |")
+    return md + [""]
 
 
 # MB/s compressing and decompressing, all measured alike: the 25 datasets sixteen times over, as single-thread processes on 16 threads,
@@ -302,9 +382,10 @@ def grid(title: str, files: list[str], kind: dict, r: dict, best: dict) -> list[
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["fetch", "overlap", "run", "paq", "report"])
+    p.add_argument("what", choices=["fetch", "overlap", "run", "paq", "speed", "report"])
     p.add_argument("-j", type=int, default=4)
     p.add_argument("--only", help="a tool of `run`")
+    p.add_argument("--runs", type=int, default=3, help="of `speed`")
     a = p.parse_args()
     if a.what == "fetch":
         fetch()
@@ -315,8 +396,9 @@ def main() -> None:
             for tool in TOOLS:
                 if a.only and tool != a.only:
                     continue
-                sizes = {n: s for _, n, s in pool.map(measure, [(tool, n) for n in names() + old_names()])}
-                store({tool: sizes})
+                all_ = list(pool.map(measure, [(tool, n) for n in names() + old_names()]))
+                sizes = {n: s for n, s, _ in all_}
+                store({tool: sizes, "memory": {tool: {n: m for n, _, m in all_ if m}}})
                 print(f"{tool:16} {sum(s for s in sizes.values() if isinstance(s, int)):>12,}", {n: s for n, s in sizes.items() if isinstance(s, str)} or "", flush=True)
     elif a.what == "paq":
         have = load().get("paq8px -9L", {})
@@ -325,6 +407,8 @@ def main() -> None:
                 name, size = job.result()
                 store({"paq8px -9L": {name: size}})
                 print(f"{name:20} {size:>9,}", flush=True)
+    elif a.what == "speed":
+        speed(os.cpu_count(), a.runs)
     else:
         report()
 

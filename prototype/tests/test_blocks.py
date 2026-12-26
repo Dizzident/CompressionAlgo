@@ -1,0 +1,285 @@
+"""Files of any size (fast/blocks.h): cut into blocks, split into parts, and restored by whoever has room for them.
+
+The engine is built with tiny blocks here, so that small files go the way of large ones.
+"""
+
+import os
+import random
+import shutil
+import subprocess
+import zlib
+
+import pytest
+from test_fast import APART, FAST, archive, build, cosines, deflate, forge, in_passes, prose, sine16
+
+BLOCK = 20_000
+
+
+@pytest.fixture(scope="session")
+def small(tmp_path_factory):
+    """Blocks of 20 KB, parts from 100 bytes on, and streams are entered in their middle from 8 KB on."""
+    return build(tmp_path_factory.mktemp("small") / "fast", "-march=native", f"-DFILE_BLOCK={BLOCK}", "-DFILE_PART=100", "-DMI_FROM=8192")
+
+
+@pytest.fixture(scope="session")
+def usual(tmp_path_factory):
+    """As it is, but streams are entered in their middle from 8 KB on, and not only from 4 MB on."""
+    return build(tmp_path_factory.mktemp("usual") / "fast", "-march=native", "-DMI_FROM=8192")
+
+
+@pytest.fixture(scope="session")
+def capped(tmp_path_factory):
+    """Holds little: 60 KB of opened streams, and 4,000 blocks of a picture."""
+    return build(tmp_path_factory.mktemp("capped") / "fast", "-march=native", "-DOPEN_CAP=60000", "-DCS_ROOM=4000")
+
+
+def run(binary, *args, threads: int = 3, **how):
+    return subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=300,
+                          env=dict(os.environ, OMP_NUM_THREADS=str(threads)), **how)
+
+
+def there_and_back(binary, folder, data: bytes, *size, threads: int = 3) -> bytes:
+    """Packs and restores data in this folder. Returns the packed file, joined if it has parts."""
+    (folder / "in").write_bytes(data)
+    packed = run(binary, "c", folder / "in", folder / "packed", *size, threads=threads)
+    assert packed.returncode == 0, packed.stderr
+    again = run(binary, "d", folder / "packed", folder / "out", threads=threads)
+    assert again.returncode == 0, again.stderr
+    assert (folder / "out").read_bytes() == data
+    return b"".join(p.read_bytes() for p in sorted(folder.glob("packed*")))
+
+
+@pytest.fixture(scope="session")
+def mixed() -> bytes:
+    rng = random.Random(1)
+    return prose(70_000) + rng.randbytes(45_000) + sine16(30_000) + archive([6, 9]) + bytes(50_000)
+
+
+@pytest.mark.parametrize("size", [0, 1, BLOCK - 1, BLOCK, BLOCK * 3 // 2 - 1, BLOCK * 3 // 2, BLOCK * 2, BLOCK * 5 // 2, BLOCK * 4 + 1])
+def test_sizes_about_a_block(small, tmp_path, size):
+    packed = there_and_back(small, tmp_path, prose(100_000)[:size])
+    assert packed[:4] == (b"FST5" if size < BLOCK * 3 // 2 else b"FSTB")
+
+
+def test_blocks_are_as_with_one_thread(small, tmp_path, mixed):
+    """What is written must not depend on which block is done first."""
+    kept = {}
+    for threads in (1, 2, 5, 16):
+        folder = tmp_path / str(threads)
+        folder.mkdir()
+        kept[threads] = there_and_back(small, folder, mixed, threads=threads)
+    assert len(set(kept.values())) == 1
+
+
+@pytest.mark.parametrize("size", [100, 999, 4096, "10K", "1M"])
+def test_parts(small, tmp_path, mixed, size):
+    whole, split = tmp_path / "whole", tmp_path / "split"
+    whole.mkdir(), split.mkdir()
+    packed = there_and_back(small, whole, mixed)
+    assert there_and_back(small, split, mixed, size) == packed
+    parts = sorted(split.glob("packed.*"))
+    most = {"10K": 10 << 10, "1M": 1 << 20}.get(size, size)
+    assert len(parts) == -(-len(packed) // most) and parts[0].name == "packed.001"
+    assert {p.stat().st_size for p in parts[:-1]} <= {most}
+    assert run(small, "d", split / "packed.001", split / "out2").returncode == 0           # by the name of the first part
+    assert (split / "out2").read_bytes() == mixed
+    (split / "joined").write_bytes(packed)                                      # joined by hand
+    assert run(small, "d", split / "joined", split / "out3").returncode == 0
+    assert (split / "out3").read_bytes() == mixed
+
+
+def test_a_small_file_in_parts(small, tmp_path):
+    there_and_back(small, tmp_path, random.Random(2).randbytes(3000), 1000)
+    assert len(list(tmp_path.glob("packed.*"))) == 4
+
+
+def test_more_than_999_parts(small, tmp_path):
+    there_and_back(small, tmp_path, random.Random(3).randbytes(110_000), 100)
+    names = {p.name for p in tmp_path.glob("packed.*")}
+    assert {"packed.999", "packed.1000"} <= names
+
+
+def refused(binary, folder, *args, says: str = ""):
+    """It says so, writes nothing, leaves no other files behind, and an older file stays."""
+    old = folder / "out"
+    old.write_bytes(b"older")
+    before = sorted(p.name for p in folder.iterdir())
+    r = run(binary, *args)
+    assert r.returncode == 1 and says in r.stderr, r.stderr
+    assert old.read_bytes() == b"older"
+    assert sorted(p.name for p in folder.iterdir()) == before
+
+
+def test_faulty_parts(small, tmp_path, mixed):
+    there_and_back(small, tmp_path, mixed, 9000)
+    parts = sorted(tmp_path.glob("packed.*"))
+    assert len(parts) > 6
+    go = lambda says: refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says=says)  # noqa: E731
+    third, fourth, last = parts[2].read_bytes(), parts[3].read_bytes(), parts[-1].read_bytes()
+    parts[2].unlink()
+    go("packed.003 is missing")
+    parts[2].write_bytes(fourth)
+    parts[3].write_bytes(third)                                                  # the wrong way round
+    go("")
+    parts[2].write_bytes(third)
+    parts[3].write_bytes(fourth)
+    parts[-1].unlink()
+    go("last part")
+    parts[-1].write_bytes(last)
+    broken = bytearray(third)
+    broken[4000] ^= 16
+    parts[2].write_bytes(broken)
+    go("checksum")
+    parts[2].write_bytes(third)
+    assert run(small, "d", tmp_path / "packed", tmp_path / "out").returncode == 0
+
+
+def test_older_parts_are_not_mixed_in(small, tmp_path, mixed):
+    there_and_back(small, tmp_path, mixed, 9000)
+    refused(small, tmp_path, "c", tmp_path / "in", tmp_path / "packed", 20000, says="older")
+
+
+@pytest.mark.parametrize("size", ["0", "99", "-5", "12X", "K", "5MM", "99999999999T"])
+def test_sizes_that_are_none(small, tmp_path, size):
+    (tmp_path / "in").write_bytes(b"text")
+    refused(small, tmp_path, "c", tmp_path / "in", tmp_path / "packed", size, says="parts")
+
+
+def test_every_end_and_every_damage(small, tmp_path, mixed):
+    packed = there_and_back(small, tmp_path, mixed)
+    rng = random.Random(4)
+    for k in range(60):
+        some = bytearray(packed)
+        if k % 2:
+            some[rng.randrange(4, len(some)) if k % 4 == 1 else rng.randrange(4, 40)] ^= 1 << rng.randrange(8)
+        else:
+            del some[rng.randrange(len(some)):]
+        (tmp_path / "packed").write_bytes(some)
+        refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out")
+
+
+def test_blocks_in_another_order(small, tmp_path):
+    """Two blocks change places, checksums and all: each is sound, but the file isn't."""
+    data = random.Random(5).randbytes(BLOCK * 3)
+    packed = there_and_back(small, tmp_path, data)
+
+    def number(at):
+        v = s = 0
+        while True:
+            v |= (packed[at] & 127) << s
+            s += 7
+            at += 1
+            if packed[at - 1] < 128:
+                return v, at
+
+    _, at = number(4)
+    count, at = number(at)
+    blocks = []
+    for _ in range(count):
+        start = at
+        size, at = number(at)
+        _, at = number(at)
+        at += size
+        blocks.append(packed[start:at])
+    head = packed[:len(packed) - 4 - sum(map(len, blocks))]
+    assert head + b"".join(blocks) + packed[-4:] == packed
+    (tmp_path / "packed").write_bytes(head + blocks[1] + blocks[0] + blocks[2] + packed[-4:])
+    refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
+
+
+def test_into_a_pipe_and_through_a_link(small, tmp_path, mixed):
+    there_and_back(small, tmp_path, mixed)
+    r = subprocess.run([small, "d", tmp_path / "packed", "/dev/stdout"], stdout=subprocess.PIPE, timeout=300)
+    assert r.returncode == 0 and r.stdout == mixed
+    (tmp_path / "real").write_bytes(b"old")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    assert run(small, "d", tmp_path / "packed", tmp_path / "link").returncode == 0
+    assert (tmp_path / "link").is_symlink() and (tmp_path / "real").read_bytes() == mixed
+
+
+def test_what_is_no_file(small, tmp_path):
+    for name in (tmp_path / "none", tmp_path):
+        refused(small, tmp_path, "c", name, tmp_path / "out")
+        refused(small, tmp_path, "d", name, tmp_path / "out")
+
+
+CODE = b"".join((FAST / name).read_bytes() for name in ("fast.c", "undeflate.h", "cosines.h", "lastcm.h"))      # text with words that come again
+
+
+@pytest.mark.parametrize("level", [1, 6, 9])
+@pytest.mark.parametrize("start", [5000, 5001, 9999])
+def test_from_the_middle_of_a_stream(usual, tmp_path, level, start):
+    """A file may begin anywhere in a deflate stream, as the parts of a split archive do. It is opened from the next block of the stream on.
+
+    Nobody knows the text before, so not much is gained on a short one; but if it weren't opened it would be stored, and it counts as opened only if that saves a 64th."""
+    stream = deflate(CODE, level, mem=6)[start:]
+    assert len(there_and_back(usual, tmp_path, stream)) < len(stream) - len(stream) // 64
+
+
+@pytest.fixture(scope="session")
+def long_blocks(tmp_path_factory):
+    return build(tmp_path_factory.mktemp("long") / "fast", "-march=native", "-DFILE_BLOCK=40000", "-DMI_FROM=8192")
+
+
+@pytest.mark.parametrize("how", ["1", "6", "9", "long blocks", "flushed", "fixed", "stored", "two", "many", "broken"])
+def test_blocks_within_a_stream(long_blocks, tmp_path, how):
+    """The packer follows the stream from one block of the file into the next, and so knows the text that the next one refers to."""
+    if how == "flushed":
+        data = deflate(CODE, 6, mem=6, flush=30_000)
+    elif how == "fixed":
+        data = deflate(CODE, 6, mem=6, strategy=zlib.Z_FIXED)
+    elif how == "stored":
+        data = b"".join(deflate(CODE[k : k + 90_000] + random.Random(k).randbytes(20_000), 6, mem=6) for k in range(0, 400_000, 90_000))
+    elif how == "two":
+        data = deflate(CODE[:300_000], 9, mem=5) + b"between" * 50 + deflate(CODE[300_000:], 1, mem=5)
+    elif how == "many":
+        data = b"".join(b"%07d" % k + deflate(CODE[k : k + 25_000], 6, mem=4) for k in range(0, 600_000, 25_000))
+    elif how == "broken":
+        data = bytearray(deflate(CODE, 6, mem=6))
+        data[60_000] ^= 255
+        data = bytes(data)
+    else:
+        data = deflate(CODE, int(how), mem=6) if how.isdigit() else deflate(CODE, 6)
+    packed = there_and_back(long_blocks, tmp_path, data, threads=4)
+    assert packed[:4] == b"FSTB"
+    if how in ("1", "6", "9", "two"):
+        assert len(packed) < len(data) * 0.8
+
+
+def test_much_is_opened_only_up_to_a_limit(capped, usual, tmp_path):
+    """Whoever restores a file has to hold what its streams unpack to."""
+    data = b"".join(b"%06d" % k + deflate(prose(40_000, seed=k), 6) for k in range(6))
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    assert len(there_and_back(capped, a, data)) > len(there_and_back(usual, b, data)) * 1.2
+
+
+@pytest.mark.parametrize("kind", ["rows", "passes"])
+def test_large_pictures_are_left(capped, usual, tmp_path, kind):
+    data = cosines(80, 90) if kind == "rows" else in_passes(80, 90, script=APART)
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    assert len(there_and_back(capped, a, data)) > len(there_and_back(usual, b, data))
+
+
+@pytest.mark.skipif(not shutil.which("systemd-run"), reason="needs systemd to limit the memory")
+def test_restored_in_little_memory(usual, tmp_path):
+    """16 threads must not take what 16 blocks need if there isn't that much."""
+    try_ = ["systemd-run", "--user", "--scope", "-q", "-p", "MemorySwapMax=0", "-p"]
+    if subprocess.run([*try_, "MemoryMax=100M", "true"], capture_output=True).returncode:
+        pytest.skip("no limits here")
+    rng = random.Random(6)
+    words = [rng.randbytes(rng.randrange(3, 9)) for _ in range(5000)]
+    data = b"".join(rng.choices(words, k=26_000_000 // 6)) * 8
+    (tmp_path / "in").write_bytes(data)
+    assert run(usual, "c", tmp_path / "in", tmp_path / "packed", threads=8).returncode == 0
+    r = subprocess.run([*try_, "MemoryMax=700M", usual, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, text=True,
+                       env=dict(os.environ, OMP_NUM_THREADS="16"), timeout=600)
+    assert r.returncode == 0, r.stderr
+    assert zlib.crc32((tmp_path / "out").read_bytes()) == zlib.crc32(data)
+
+
+def test_made_up_files(small):
+    """Every kind of made-up data, in blocks. `python fast/forge.py` runs far more of it."""
+    assert forge.run(str(small), 150, 501, limit=60) == []
+    assert forge.run(str(small), 60, 502, limit=60, kind="archives") == []

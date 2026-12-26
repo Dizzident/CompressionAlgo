@@ -1,0 +1,176 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Bits whose probabilities adapt, and whole numbers of up to 63 bits, as `code_p` and `res_code` of `prototype/fast/coder.h` code them,
+//! to the same bytes. `specs/Lib.antt` proves in `number_round_trip` that a number comes back, and with it the counters.
+
+use coder64::{Decoder, Encoder};
+
+ghost { from native.List use drop, replicate };
+ghost { from Rattle.coder64.specs use FULL, window };
+
+/// The 12-bit probability of a 16-bit counter, never 0 nor 4096.
+#[inline(always)]
+pub fn p_of(s: u16) -> u32
+    ensures { result ≡ specs.p_of s }
+{
+    let p = (s >> 4) as u32;
+    if p < 1 { 1 } else { p }
+}
+
+/// The counter after a bit: a part of the way to it.
+#[inline(always)]
+pub fn adapt(s: u16, bit: bool, rate: u32) -> u16
+    requires { rate < 16 }
+    ensures { result ≡ specs.adapt s bit rate }
+{
+    if bit { s + ((65535 - s) >> rate) } else { s - (s >> rate) }
+}
+
+/// How many bits a number has.
+pub fn size(u: u64) -> u32
+    ensures { result ≡ specs.size u }
+{
+    64 - u.leading_zeros()
+}
+
+/// Of a number of k bits, how many bits below the leading one have counters, and how many are left after them.
+fn below(k: u32) -> (u32, u32)
+    ensures { (result.0 ≡ specs.two k) × (result.1 ≡ specs.rest k) }
+{
+    let below = if k > 0 { k - 1 } else { 0 };
+    let two = if below < 2 { below } else { 2 };
+    (two, below - two)
+}
+
+/// Codes the lowest n bits of v, the highest first, each with the counter that the bits before it choose, and teaches the counters.
+fn tree(t: &mut Vec<u16>, e: &mut Encoder, base: usize, n: u32, rate: u32, v: u64)
+    requires rate { rate < 16 }
+    requires few { n ≤ 6 }
+    requires room { base + 2 ^ n ≤ length t.old }
+    ensures length { length t.new ≡ length t.old }
+    ensures counters { t.new ≡ specs.taught n v base rate 1 t.old }
+    ensures out { e.new.out ≡ e.old.out ++ (specs.tree n v base rate 1 t.old e.old.x1 e.old.x2).out }
+    ensures lo { e.new.x1 ≡ (specs.tree n v base rate 1 t.old e.old.x1 e.old.x2).lo }
+    ensures hi { e.new.x2 ≡ (specs.tree n v base rate 1 t.old e.old.x1 e.old.x2).hi }
+{
+    let mut node: usize = 1;
+    let mut k: u32 = n;
+    'tree: while k > 0 {
+        k -= 1;
+        let bit = (v >> k) % 2 == 1;
+        let at = base + node;
+        let s = t[at];
+        e.code(bit, p_of(s));
+        t[at] = adapt(s, bit, rate);
+        node = node * 2 + if bit { 1 } else { 0 };
+    }
+}
+
+/// Decodes n such bits, and gives them after a 1.
+fn untree(t: &mut Vec<u16>, d: &mut Decoder, base: usize, n: u32, rate: u32, input: &[u8]) -> usize
+    requires rate { rate < 16 }
+    requires few { n ≤ 6 }
+    requires room { base + 2 ^ n ≤ length t.old }
+    requires window { d.old.x ≡ window (drop (d.old.pos - 8) input.now) }
+    ensures bounds { (2 ^ n ≤ result) × (result < 2 * 2 ^ n) }
+    ensures length { length t.new ≡ length t.old }
+    ensures value { result ≡ (specs.untree n base rate 1 t.old d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.v }
+    ensures counters { t.new ≡ (specs.untree n base rate 1 t.old d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).t }
+    ensures lo { d.new.x1 ≡ (specs.untree n base rate 1 t.old d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.lo }
+    ensures hi { d.new.x2 ≡ (specs.untree n base rate 1 t.old d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.hi }
+    ensures stream {
+        drop (d.new.pos - 8) input.now
+          ≡ drop (4 * (specs.untree n base rate 1 t.old d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.words) (drop (d.old.pos - 8) input.now)
+    }
+    ensures window { d.new.x ≡ window (drop (d.new.pos - 8) input.now) }
+    ensures moved {
+        d.new.pos ≡ min (d.old.pos + 4 * (specs.untree n base rate 1 t.old d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.words) FULL
+    }
+{
+    let mut node: usize = 1;
+    let mut k: u32 = n;
+    'tree: while k > 0 {
+        k -= 1;
+        let at = base + node;
+        let s = t[at];
+        let bit = d.code(p_of(s), input);
+        t[at] = adapt(s, bit, rate);
+        node = node * 2 + if bit { 1 } else { 0 };
+    }
+    node
+}
+
+/// The counters that code whole numbers.
+#[derive(Drop)]
+pub struct Numbers {
+    pub len: Vec<u16>,
+    pub top: Vec<u16>,
+    ghost sized: { (length len ≡ 4096) × (length top ≡ 16384) },
+}
+
+/// A counter at the start: contexts expect numbers that are about as long as their own number.
+fn start(at: usize) -> u16
+    requires { at < 4096 }
+    ensures { result ≡ specs.start at }
+{
+    let node = at % 64;
+    if node == 0 {
+        return 0;
+    }
+    let depth = 63 - (node as u64).leading_zeros();
+    let mid = (node << (6 - depth)) - 64 + (1usize << (5 - depth)); // the smallest length that this node's 1 stands for
+    let ctx = at / 64;
+    if mid <= ctx { 40000 } else if mid <= ctx + 1 { 20000 } else { 6000 }
+}
+
+impl Numbers {
+    pub fn new() -> Numbers
+        ensures { (result.len ≡ specs.starts 4096) × (result.top ≡ replicate 16384 30000) }
+    {
+        let mut len: Vec<u16> = Vec::new();
+        for at in 0..4096 {
+            len.push(start(at));
+        }
+        Numbers { len, top: vec![30000; 16384] }
+    }
+
+    /// Codes u in the context ctx.
+    pub fn encode(&mut self, e: &mut Encoder, ctx: usize, u: u64)
+        requires context { ctx < 64 }
+        requires short { u < 9223372036854775808 }
+        ensures len { self.new.len ≡ specs.len_after ctx u self.old.len }
+        ensures top { self.new.top ≡ specs.top_after ctx u self.old.top }
+        ensures out { e.new.out ≡ e.old.out ++ (specs.cut_number ctx u self.old.len self.old.top e.old.x1 e.old.x2).out }
+        ensures lo { e.new.x1 ≡ (specs.cut_number ctx u self.old.len self.old.top e.old.x1 e.old.x2).lo }
+        ensures hi { e.new.x2 ≡ (specs.cut_number ctx u self.old.len self.old.top e.old.x1 e.old.x2).hi }
+    {
+        let k = size(u);
+        let (two, rest) = below(k);
+        tree(&mut self.len, e, ctx * 64, 6, 4, k as u64);
+        tree(&mut self.top, e, (ctx * 64 + k as usize) * 4, two, 5, u >> rest);
+        e.code_bits(u, rest);
+    }
+
+    /// Decodes a number that was coded in the context ctx.
+    pub fn decode(&mut self, d: &mut Decoder, ctx: usize, input: &[u8]) -> u64
+        requires context { ctx < 64 }
+        requires window { d.old.x ≡ window (drop (d.old.pos - 8) input.now) }
+        ensures value { result ≡ (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.v }
+        ensures len { self.new.len ≡ (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).len }
+        ensures top { self.new.top ≡ (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).top }
+        ensures lo { d.new.x1 ≡ (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.lo }
+        ensures hi { d.new.x2 ≡ (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.hi }
+        ensures stream {
+            drop (d.new.pos - 8) input.now ≡ drop (4 * (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.words) (drop (d.old.pos - 8) input.now)
+        }
+        ensures window { d.new.x ≡ window (drop (d.new.pos - 8) input.now) }
+        ensures moved { d.new.pos ≡ min (d.old.pos + 4 * (specs.got_number ctx self.old.len self.old.top d.old.x1 d.old.x2 (drop (d.old.pos - 8) input.now)).g.words) FULL }
+    {
+        let k = untree(&mut self.len, d, ctx * 64, 6, 4, input) - 64;
+        let (two, rest) = below(k as u32);
+        let first = untree(&mut self.top, d, (ctx * 64 + k) * 4, two, 5, input);
+        let v = d.code_bits(rest, first as u64, input);
+        if k == 0 { 0 } else { v }
+    }
+}

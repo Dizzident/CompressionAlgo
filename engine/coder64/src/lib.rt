@@ -1,0 +1,277 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The binary arithmetic coder of the fast engine, which writes the same bytes as `prototype/fast/coder.h`. Its bounds have
+//! 64 bits, it settles 32 of them at a time, and it has no carries. The functions of `specs/Lib.antt` say what each call writes
+//! and reads, and `round_trip` there proves that the decoder gives back every bit and byte, for any predictor that depends only
+//! on what was coded before.
+
+ghost { from native.List use drop, get_or };
+ghost { from native.Bool use leb, ltb };
+
+/// The encoder: the bounds, and the bytes written so far.
+#[derive(Drop)]
+pub struct Encoder {
+    pub x1: u64,
+    pub x2: u64,
+    pub out: Vec<u8>,
+    ghost range: { specs.Range x1 x2 },
+}
+
+impl Encoder {
+    pub fn new() -> Encoder
+        ensures { (result.x1 ≡ 0) × (result.x2 ≡ specs.FULL) × (result.out ≡ []) }
+    {
+        Encoder { x1: 0, x2: 0xffff_ffff_ffff_ffff, out: Vec::new() }
+    }
+
+    /// Goes on from the bounds y1 and y2, once the 32 bits that they share, if any, are written.
+    #[inline(always)]
+    fn settle(&mut self, y1: u64, y2: u64)
+        requires { y1 ≤ y2 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut y1 y2).out }
+        ensures lo { self.new.x1 ≡ (specs.cut y1 y2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut y1 y2).hi }
+    {
+        let mut y1 = y1;
+        let mut y2 = y2;
+        'settle: while y1 >> 32 == y2 >> 32 {
+            let w = y2 >> 32;
+            self.out.push((w / 16777216 % 256) as u8);
+            self.out.push((w / 65536 % 256) as u8);
+            self.out.push((w / 256 % 256) as u8);
+            self.out.push((w % 256) as u8);
+            y1 = y1 << 32;
+            y2 = (y2 << 32) + 0xffff_ffff;
+        }
+        self.x1 = y1;
+        self.x2 = y2;
+    }
+
+    /// Codes `bit`, which is 1 with probability p / 4096.
+    #[inline(always)]
+    pub fn code(&mut self, bit: bool, p: u32)
+        requires { p < 4096 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_bit self.old.x1 self.old.x2 p bit).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_bit self.old.x1 self.old.x2 p bit).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bit self.old.x1 self.old.x2 p bit).hi }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x1 + ((x2 - x1) >> 12) * p as u64;
+        let y1 = if bit { x1 } else { xmid + 1 };
+        let y2 = if bit { xmid } else { x2 };
+        self.settle(y1, y2);
+    }
+
+    /// Codes the lowest n bits of v, the highest of them first, as bits of which nothing is known.
+    pub fn code_bits(&mut self, v: u64, n: u32)
+        requires { n ≤ 64 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_bits n v self.old.x1 self.old.x2).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_bits n v self.old.x1 self.old.x2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bits n v self.old.x1 self.old.x2).hi }
+    {
+        let mut k: u32 = n;
+        'bits: while k > 0 {
+            k -= 1;
+            let bit = (v >> k) % 2 == 1;
+            self.code(bit, 2048);
+        }
+    }
+
+    /// Codes 8 bits of which nothing is known at once.
+    pub fn code_byte(&mut self, byte: u8)
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_byte byte self.old.x1 self.old.x2).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_byte byte self.old.x1 self.old.x2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_byte byte self.old.x1 self.old.x2).hi }
+    {
+        let part = (self.x2 - self.x1) >> 8;
+        if part == 0 {
+            // the bounds lie close on both sides of a multiple of 2^32: bit by bit, which always works
+            self.code_bits(byte as u64, 8);
+        } else {
+            let lo = self.x1 + part * byte as u64;
+            self.settle(lo, lo + (part - 1));
+        }
+    }
+
+    /// The stream: what was written, and as few bytes more as leave the decoder, which reads zeros after them, within the bounds.
+    /// Four always do, so C's loop up to eight never gets further.
+    pub fn finish(self) -> Vec<u8>
+        ensures { result ≡ self.out ++ specs.end self.x1 self.x2 }
+    {
+        let Encoder { x1, x2, mut out } = self;
+        let one = up_to(x1, 56);
+        let two = up_to(x1, 48);
+        let three = up_to(x1, 40);
+        let four = up_to(x1, 32);
+        if x1 <= one && one <= x2 {
+            out.push((one >> 56) as u8);
+        } else if x1 <= two && two <= x2 {
+            out.push((two >> 56) as u8);
+            out.push(((two >> 48) % 256) as u8);
+        } else if x1 <= three && three <= x2 {
+            out.push((three >> 56) as u8);
+            out.push(((three >> 48) % 256) as u8);
+            out.push(((three >> 40) % 256) as u8);
+        } else {
+            out.push((four >> 56) as u8);
+            out.push(((four >> 48) % 256) as u8);
+            out.push(((four >> 40) % 256) as u8);
+            out.push(((four >> 32) % 256) as u8);
+        }
+        out
+    }
+}
+
+/// The least multiple of 2^shift that isn't below x, or a small one if that is beyond 64 bits.
+fn up_to(x: u64, shift: u32) -> u64
+    requires { shift < 64 }
+    ensures { result ≡ specs.up_to x (2 ^ shift) }
+{
+    (x.wrapping_add((1 << shift) - 1) >> shift) << shift
+}
+
+/// The decoder: the bounds, the 8 bytes that it looks at, and where in the stream the next ones are. The stream is passed to each
+/// call, and reads as zeros after its end. No stream, however damaged, stops the decoder.
+#[derive(Drop)]
+pub struct Decoder {
+    pub x1: u64,
+    pub x2: u64,
+    pub x: u64,
+    pub pos: usize,
+    ghost range: { specs.Range x1 x2 },
+    ghost ahead: { 8 ≤ pos },
+}
+
+/// The byte at `i`, or 0 after the end.
+#[inline(always)]
+fn byte_at(input: &[u8], i: usize) -> u64
+    ensures value { result ≡ get_or input.now i 0 }
+    ensures byte { result < 256 }
+{
+    if i < input.len() { input[i] as u64 } else { 0 }
+}
+
+/// The next 4 bytes as a number, the highest first, with zeros after the end.
+#[inline(always)]
+fn read(input: &[u8], pos: usize) -> u64
+    ensures { result ≡ specs.word (drop pos input.now) }
+{
+    if pos < input.len() {
+        (byte_at(input, pos) << 24) + (byte_at(input, pos + 1) << 16) + (byte_at(input, pos + 2) << 8) + byte_at(input, pos + 3)
+    } else {
+        0
+    }
+}
+
+impl Decoder {
+    pub fn new(input: &[u8]) -> Decoder
+        ensures { (result.x1 ≡ 0) × (result.x2 ≡ specs.FULL) × (result.pos ≡ 8) × (result.x ≡ specs.window input.now) }
+    {
+        let x = (read(input, 0) << 32) + read(input, 4);
+        Decoder { x1: 0, x2: 0xffff_ffff_ffff_ffff, x, pos: 8 }
+    }
+
+    #[inline(always)]
+    fn settle(&mut self, y1: u64, y2: u64, input: &[u8])
+        requires bounds { y1 ≤ y2 }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures lo { self.new.x1 ≡ (specs.cut y1 y2).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut y1 y2).hi }
+        ensures stream { drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.cut y1 y2).words) (drop (self.old.pos - 8) input.now) }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.cut y1 y2).words) specs.FULL }
+    {
+        let mut y1 = y1;
+        let mut y2 = y2;
+        'settle: while y1 >> 32 == y2 >> 32 {
+            self.x = (self.x << 32) + read(input, self.pos);
+            self.pos = self.pos.saturating_add(4);
+            y1 = y1 << 32;
+            y2 = (y2 << 32) + 0xffff_ffff;
+        }
+        self.x1 = y1;
+        self.x2 = y2;
+    }
+
+    /// Decodes a bit that is 1 with probability p / 4096.
+    #[inline(always)]
+    pub fn code(&mut self, p: u32, input: &[u8]) -> bool
+        requires coded { p < 4096 }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures bit { result ≡ specs.read_bit self.old.x1 self.old.x2 p (drop (self.old.pos - 8) input.now) }
+        ensures lo { self.new.x1 ≡ (specs.cut_bit self.old.x1 self.old.x2 p result).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bit self.old.x1 self.old.x2 p result).hi }
+        ensures stream {
+            drop (self.new.pos - 8) input.now
+              ≡ drop (4 * (specs.cut_bit self.old.x1 self.old.x2 p result).words) (drop (self.old.pos - 8) input.now)
+        }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.cut_bit self.old.x1 self.old.x2 p result).words) specs.FULL }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x1 + ((x2 - x1) >> 12) * p as u64;
+        let bit = self.x <= xmid;
+        let y1 = if bit { x1 } else { xmid + 1 };
+        let y2 = if bit { xmid } else { x2 };
+        self.settle(y1, y2, input);
+        bit
+    }
+
+    /// Decodes n bits of which nothing is known, and puts them after the bits of `first`.
+    pub fn code_bits(&mut self, n: u32, first: u64, input: &[u8]) -> u64
+        requires room { (first + 1) * 2 ^ n ≤ 2 ^ 64 }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures value { result ≡ (specs.got_bits n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).v }
+        ensures lo { self.new.x1 ≡ (specs.got_bits n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).lo }
+        ensures hi { self.new.x2 ≡ (specs.got_bits n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).hi }
+        ensures stream {
+            drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.got_bits n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) (drop (self.old.pos - 8) input.now)
+        }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.got_bits n first self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) specs.FULL }
+    {
+        let mut v = first;
+        let mut k: u32 = n;
+        'bits: while k > 0 {
+            k -= 1;
+            let bit = self.code(2048, input);
+            v = v * 2 + if bit { 1 } else { 0 };
+        }
+        v
+    }
+
+    /// Decodes 8 bits that were coded at once.
+    pub fn code_byte(&mut self, input: &[u8]) -> u8
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures byte { result ≡ (specs.got_byte self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).v }
+        ensures lo { self.new.x1 ≡ (specs.got_byte self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).lo }
+        ensures hi { self.new.x2 ≡ (specs.got_byte self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).hi }
+        ensures stream {
+            drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.got_byte self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) (drop (self.old.pos - 8) input.now)
+        }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.got_byte self.old.x1 self.old.x2 (drop (self.old.pos - 8) input.now)).words) specs.FULL }
+    {
+        let part = (self.x2 - self.x1) >> 8;
+        if part == 0 {
+            (self.code_bits(8, 0, input) % 256) as u8
+        } else {
+            // in a damaged stream, x may be anything
+            let b = if self.x < self.x1 { 255 } else { (self.x - self.x1) / part };
+            let byte = if b > 255 { 255 } else { b };
+            let lo = self.x1 + part * byte;
+            self.settle(lo, lo + (part - 1), input);
+            byte as u8
+        }
+    }
+
+    /// Has it read further than any encoder's output has it read?
+    pub fn over(&self, input: &[u8]) -> bool
+        ensures { result ≡ ltb (length input.now + 8) self.now.pos }
+    {
+        self.pos > input.len() + 8
+    }
+}

@@ -1,0 +1,499 @@
+-- Bits whose probabilities adapt, and whole numbers of up to 63 bits, as `code_p` and `res_code` of prototype/fast/coder.h code them,
+-- and the round trip of a number.
+--
+-- A number is sent as how many bits it has, by a binary tree of counters that a context chooses. Then come the two bits below its
+-- leading one, by a tree that this length chooses too, and the bits below those as they are.
+
+from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from Rattle.coder64.specs use
+    Cut, Got, Range, Undoes, bit-reads-back, bit-undoes, mod-product, quotient, value-is, value-next, value-stop, bit_of, bits-undoes, cut_bit, cut_bits, got, got_bit, got_bits, join, num, read_bit, stay, value, window
+from native.Bits use log2_self-le, lt-log2_self
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop, drop-drop, get_or, length, length-append, length-set, set
+from native.Nat use mod-add-div, mul-add, mul-le-mul_right, mul_assoc, mul_comm, mul-one, pow-add, pow-le-pow_right, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- a counter
+
+-- The 12-bit probability of a 16-bit counter, never 0 nor 4096.
+abbrev pub p_of : ℕ → ℕ
+p_of s = max 1 (min 4095 (s / 16))
+
+-- The counter after a bit: a part of the way to it.
+abbrev pub adapt : ℕ → Bool → ℕ → ℕ
+adapt s b rate = cond b (s + (65535 - s) / 2 ^ rate) (s - s / 2 ^ rate)
+
+abbrev pub p_at : List ℕ → ℕ → ℕ
+p_at t i = p_of (get_or t i 0)
+
+abbrev pub learn : List ℕ → ℕ → Bool → ℕ → List ℕ
+learn t i b rate = set t i (adapt (get_or t i 0) b rate)
+
+-- ---- a tree of them
+
+-- The lowest n bits of v, the highest first. Each has the counter at `base` plus the bits before it, which `node` holds after a 1.
+pub tree : (n v base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) → Cut
+tree zero v base rate node t x1 x2 = stay x1 x2
+tree (suc n) v base rate node t x1 x2 =
+    join (cut_bit x1 x2 (p_at t (base + node)) (bit_of v n))
+      (tree n v base rate (node * 2 + num (bit_of v n)) (learn t (base + node) (bit_of v n) rate)
+        (cut_bit x1 x2 (p_at t (base + node)) (bit_of v n)).lo (cut_bit x1 x2 (p_at t (base + node)) (bit_of v n)).hi)
+
+-- The counters after that.
+pub taught : (n v base rate node : ℕ) (t : List ℕ) → List ℕ
+taught zero v base rate node t = t
+taught (suc n) v base rate node t =
+    taught n v base rate (node * 2 + num (bit_of v n)) (learn t (base + node) (bit_of v n) rate)
+
+-- What the decoder gets, and its counters.
+pub record Took : Type 0 where
+  pub g : Got
+  pub t : List ℕ
+
+abbrev pub on : Got → Took → Took
+on a b = record { g = record { v = b.g.v; words = a.words + b.g.words; lo = b.g.lo; hi = b.g.hi }; t = b.t }
+
+pub untree : (n base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) → List ℕ → Took
+untree zero base rate node t x1 x2 s = record { g = record { v = node; words = 0; lo = x1; hi = x2 }; t = t }
+untree (suc n) base rate node t x1 x2 s =
+    on (got_bit x1 x2 (p_at t (base + node)) s)
+      (untree n base rate (node * 2 + (got_bit x1 x2 (p_at t (base + node)) s).v)
+        (learn t (base + node) (read_bit x1 x2 (p_at t (base + node)) s) rate)
+        (got_bit x1 x2 (p_at t (base + node)) s).lo (got_bit x1 x2 (p_at t (base + node)) s).hi
+        (drop (4 * (got_bit x1 x2 (p_at t (base + node)) s).words) s))
+
+-- That a step of the decoder undoes one of the encoder, counters and all.
+pub record Recovers (x1 x2 : ℕ) (c : Cut) (v : ℕ) (t : List ℕ) (f : List ℕ → Took) : Type 0 where
+  pub range : Range c.lo c.hi
+  pub fits : (s : List ℕ) → c.lo ≤ window s → window s ≤ c.hi → (x1 ≤ window (c.out ++ s)) × (window (c.out ++ s) ≤ x2)
+  pub gets : (s : List ℕ) → c.lo ≤ window s → window s ≤ c.hi → f (c.out ++ s) ≡ record { g = got v c; t = t }
+  pub moves : (s : List ℕ) → drop (4 * c.words) (c.out ++ s) ≡ s
+  pub long : length c.out ≡ 4 * c.words
+
+pub moves-join : (c d : Cut) → ((s : List ℕ) → drop (4 * c.words) (c.out ++ s) ≡ s) → ((s : List ℕ) → drop (4 * d.words) (d.out ++ s) ≡ s) →
+    (s : List ℕ) → drop (4 * (c.words + d.words)) ((c.out ++ d.out) ++ s) ≡ s
+moves-join c d f g s =
+    rw (append_assoc c.out d.out s)
+      (ap (λ k. drop k (c.out ++ (d.out ++ s))) (let e : 4 * (c.words + d.words) ≡ 4 * c.words + 4 * d.words = omega in e)
+        ∙ sym (drop-drop (4 * d.words) (4 * c.words) (c.out ++ (d.out ++ s)))
+        ∙ ap (λ l. drop (4 * d.words) l) (f (d.out ++ s))
+        ∙ g s)
+
+pub p-sound : (s : ℕ) → p_of s < 4096
+p-sound s = omega
+
+pub tree-recovers : (n v base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) → Range x1 x2 →
+    Recovers x1 x2 (tree n v base rate node t x1 x2) (value n v node) (taught n v base rate node t) (untree n base rate node t x1 x2)
+unfolding tree taught untree
+tree-recovers zero v base rate node t x1 x2 r =
+    record {
+      range = r;
+      fits = λ s a z. (a, z);
+      gets = λ s a z. ap (λ v'. record { g = record { v = v'; words = 0; lo = x1; hi = x2 }; t = t }) (sym (value-stop v node));
+      moves = λ s. refl;
+      long = refl;
+    }
+tree-recovers (suc n) v base rate node t x1 x2 r =
+    let b = bit_of v n in
+    let p = p_at t (base + node) in
+    let c = cut_bit x1 x2 p b in
+    let u : Undoes x1 x2 c (num b) (got_bit x1 x2 p) = bit-undoes x1 x2 p b r (p-sound (get_or t (base + node) 0)) in
+    let next = node * 2 + num b in
+    let t' = learn t (base + node) b rate in
+    let d = tree n v base rate next t' c.lo c.hi in
+    let i = tree-recovers n v base rate next t' c.lo c.hi u.range in
+    let step : Bool → List ℕ → Took =
+          λ e l. on (got (num e) (cut_bit x1 x2 p e))
+            (untree n base rate (node * 2 + num e) (learn t (base + node) e rate) (cut_bit x1 x2 p e).lo (cut_bit x1 x2 p e).hi
+              (drop (4 * (cut_bit x1 x2 p e).words) l)) in
+    record {
+      range = i.range;
+      fits = λ s a z.
+        let w = i.fits s a z in
+        rw (append_assoc c.out d.out s) (u.fits (d.out ++ s) w.0 w.1);
+      gets = λ s a z.
+        let w = i.fits s a z in
+        let l = c.out ++ (d.out ++ s) in
+        ap (λ k. untree (suc n) base rate node t x1 x2 k) (append_assoc c.out d.out s)
+          ∙ ap (λ e. step e l) (bit-reads-back x1 x2 p b r (p-sound (get_or t (base + node) 0)) (d.out ++ s) w.0 w.1)
+          ∙ ap (λ k. on (got (num b) c) (untree n base rate next t' c.lo c.hi k)) (u.moves (d.out ++ s))
+          ∙ ap (λ g. on (got (num b) c) g) (i.gets s a z)
+          ∙ ap (λ v'. record { g = record { v = v'; words = c.words + d.words; lo = d.lo; hi = d.hi }; t = taught n v base rate next t' })
+              (sym (value-next n v node));
+      moves = moves-join c d u.moves i.moves;
+      long = omega (length-append c.out d.out, u.long, i.long);
+    }
+
+pub taught-length : (n v base rate node : ℕ) (t : List ℕ) → length (taught n v base rate node t) ≡ length t
+unfolding taught
+taught-length zero v base rate node t = refl
+taught-length (suc n) v base rate node t = taught-length n v base rate _ _ ∙ length-set t (base + node) _
+
+-- ---- a number
+
+-- How many bits u has.
+abbrev pub size : ℕ → ℕ
+size u = cond (eqb u 0) 0 (log2 u + 1)
+
+-- Of k bits, how many below the leading one adapt, and how many are left after them.
+abbrev pub two : ℕ → ℕ
+two k = min 2 (k - 1)
+
+abbrev pub rest : ℕ → ℕ
+rest k = k - 1 - two k
+
+-- The number u of k bits, in the context ctx.
+abbrev pub cut_len : (ctx k : ℕ) (len : List ℕ) (x1 x2 : ℕ) → Cut
+cut_len ctx k len x1 x2 = tree 6 k (ctx * 64) 4 1 len x1 x2
+
+abbrev pub cut_top : (ctx k u : ℕ) (top : List ℕ) (x1 x2 : ℕ) → Cut
+cut_top ctx k u top x1 x2 = tree (two k) (u / 2 ^ rest k) ((ctx * 64 + k) * 4) 5 1 top x1 x2
+
+pub cut_number : (ctx u : ℕ) (len top : List ℕ) (x1 x2 : ℕ) → Cut
+cut_number ctx u len top x1 x2 =
+    let a = cut_len ctx (size u) len x1 x2 in
+    let b = cut_top ctx (size u) u top a.lo a.hi in
+    join a (join b (cut_bits (rest (size u)) u b.lo b.hi))
+
+pub len_after : (ctx u : ℕ) (len : List ℕ) → List ℕ
+len_after ctx u len = taught 6 (size u) (ctx * 64) 4 1 len
+
+pub top_after : (ctx u : ℕ) (top : List ℕ) → List ℕ
+top_after ctx u top = taught (two (size u)) (u / 2 ^ rest (size u)) ((ctx * 64 + size u) * 4) 5 1 top
+
+-- What the decoder gets: a number, and both sets of counters.
+pub record Number : Type 0 where
+  pub g : Got
+  pub len : List ℕ
+  pub top : List ℕ
+
+abbrev pub in_all : Took → Took → Got → Number
+in_all a b c =
+    record {
+      g = record { v = cond (eqb (a.g.v - 64) 0) 0 c.v; words = a.g.words + (b.g.words + c.words); lo = c.lo; hi = c.hi };
+      len = a.t;
+      top = b.t;
+    }
+
+abbrev pub got_top : (ctx k : ℕ) (top : List ℕ) (x1 x2 : ℕ) → List ℕ → Took
+got_top ctx k top x1 x2 s = untree (two k) ((ctx * 64 + k) * 4) 5 1 top x1 x2 s
+
+pub got_number : (ctx : ℕ) (len top : List ℕ) (x1 x2 : ℕ) → List ℕ → Number
+got_number ctx len top x1 x2 s =
+    let a = untree 6 (ctx * 64) 4 1 len x1 x2 s in
+    let s1 = drop (4 * a.g.words) s in
+    let b = got_top ctx (a.g.v - 64) top a.g.lo a.g.hi s1 in
+    in_all a b (got_bits (rest (a.g.v - 64)) b.g.v b.g.lo b.g.hi (drop (4 * b.g.words) s1))
+
+pub size-bounds : (u : ℕ) → 0 < u → (2 ^ (size u - 1) ≤ u) × (u < 2 ^ size u) × (1 ≤ size u)
+size-bounds u ps =
+    rw ((eqb-eq-false_iff u 0).1 (omega ps))
+      ( subst (λ n. 2 ^ n ≤ u) (let e : log2 u ≡ log2 u + 1 - 1 = omega in e) (log2_self-le u ps)
+      , subst (λ n. u < 2 ^ n) (let e : suc (log2 u) ≡ log2 u + 1 = omega in e) (lt-log2_self u)
+      , omega )
+
+pub size-small : (u : ℕ) → u < 9223372036854775808 → size u ≤ 63
+size-small zero lt = omega
+size-small (suc m) lt =
+    let b = size-bounds (suc m) omega in
+    let cases : (size (suc m) ≤ 63) ⊎ (63 ≤ size (suc m) - 1) = omega in
+    elim cases [
+      | inl le ↦ le
+      | inr more ↦ absurd (omega (pow-le-pow_right {n = 2} omega {i = 63} {j = size (suc m) - 1} more, b.0, lt))
+      ]
+
+-- The three parts of a number put it together again.
+pub put-together : (u k : ℕ) → 1 ≤ k → 2 ^ (k - 1) ≤ u → u < 2 ^ k → value (rest k) u (value (two k) (u / 2 ^ rest k) 1) ≡ u
+put-together u k pk low high =
+    let p = 2 ^ rest k in
+    let q = 2 ^ two k in
+    let h = 2 ^ (k - 1) in
+    let m = u / p % q in
+    let x = value (two k) (u / p) 1 in
+    let e0 : p * q ≡ h = sym (pow-add 2 (rest k) (two k)) ∙ ap (λ n. 2 ^ n) (let e : rest k + two k ≡ k - 1 = omega in e) in
+    let ph : 1 ≤ h = pow-le-pow_right {n = 2} omega {i = 0} {j = k - 1} omega in
+    let dbl : 2 ^ k ≡ 2 * h = ap (λ n. 2 ^ n) (let e : k ≡ suc (k - 1) = omega pk in e) ∙ pow-succ' 2 (k - 1) in
+    let one : u / h ≡ 1 = quotient u h 1 ph (omega low) (omega (high, dbl)) in
+    let left : h * (u / h) ≡ h = ap (λ n. h * n) one ∙ mul-one h in
+    let e1 : value (rest k) u x ≡ x * p + u % p = value-is (rest k) u x in
+    let e2 : x ≡ 1 * q + m = value-is (two k) (u / p) 1 in
+    let e3 : u % h ≡ u % p + p * m = ap (λ n. u % n) (sym e0) ∙ mod-product u p q in
+    let e4 : x * p ≡ p * q + p * m =
+          mul_comm x p ∙ ap (λ n. p * n) e2 ∙ mul-add p (1 * q) m ∙ ap (λ n. p * n + p * m) (let e : 1 * q ≡ q = omega in e) in
+    omega (e1, e4, e0, e3, mod-add-div u h, left)
+
+pub length-back : (u : ℕ) → u < 9223372036854775808 → value 6 (size u) 1 - 64 ≡ size u
+length-back u lt = omega (value-is 6 (size u) 1, size-small u lt)
+
+pub value-back : (u : ℕ) → u < 9223372036854775808 →
+    cond (eqb (value 6 (size u) 1 - 64) 0) 0 (value (rest (size u)) u (value (two (size u)) (u / 2 ^ rest (size u)) 1)) ≡ u
+value-back zero lt = rw (length-back zero lt) refl
+value-back (suc m) lt =
+    let b = size-bounds (suc m) omega in
+    rw (length-back (suc m) lt, (eqb-eq-false_iff (size (suc m)) 0).1 (omega b.2)) (put-together (suc m) (size (suc m)) b.2 b.0 b.1)
+
+-- The round trip of a number: the decoder gets it back, and both ends have the same counters after it.
+pub record Numbered (x1 x2 : ℕ) (c : Cut) (u : ℕ) (len top : List ℕ) (f : List ℕ → Number) : Type 0 where
+  pub range : Range c.lo c.hi
+  pub fits : (s : List ℕ) → c.lo ≤ window s → window s ≤ c.hi → (x1 ≤ window (c.out ++ s)) × (window (c.out ++ s) ≤ x2)
+  pub gets : (s : List ℕ) → c.lo ≤ window s → window s ≤ c.hi → f (c.out ++ s) ≡ record { g = got u c; len = len; top = top }
+  pub moves : (s : List ℕ) → drop (4 * c.words) (c.out ++ s) ≡ s
+  pub long : length c.out ≡ 4 * c.words
+
+pub number_round_trip : (ctx u : ℕ) (len top : List ℕ) (x1 x2 : ℕ) → Range x1 x2 → u < 9223372036854775808 →
+    Numbered x1 x2 (cut_number ctx u len top x1 x2) u (len_after ctx u len) (top_after ctx u top) (got_number ctx len top x1 x2)
+unfolding cut_number len_after top_after got_number
+number_round_trip ctx u len top x1 x2 r lt =
+    let k = size u in
+    let a = cut_len ctx k len x1 x2 in
+    let ra = tree-recovers 6 k (ctx * 64) 4 1 len x1 x2 r in
+    let b = cut_top ctx k u top a.lo a.hi in
+    let rb = tree-recovers (two k) (u / 2 ^ rest k) ((ctx * 64 + k) * 4) 5 1 top a.lo a.hi ra.range in
+    let first = value (two k) (u / 2 ^ rest k) 1 in
+    let c = cut_bits (rest k) u b.lo b.hi in
+    let rc = bits-undoes (rest k) u first b.lo b.hi rb.range in
+    let bc = join b c in
+    let bc-moves = moves-join b c rb.moves rc.moves in
+    let len' = taught 6 k (ctx * 64) 4 1 len in
+    let top' = taught (two k) (u / 2 ^ rest k) ((ctx * 64 + k) * 4) 5 1 top in
+    let after-len : Took → List ℕ → Number =
+          λ t l. let s1 = drop (4 * t.g.words) l in
+            let b' = got_top ctx (t.g.v - 64) top t.g.lo t.g.hi s1 in
+            in_all t b' (got_bits (rest (t.g.v - 64)) b'.g.v b'.g.lo b'.g.hi (drop (4 * b'.g.words) s1)) in
+    let ta : Took = record { g = got (value 6 k 1) a; t = len' } in
+    let after-moves : List ℕ → ℕ → Number =
+          λ l n. let b' = got_top ctx n top a.lo a.hi l in
+            in_all ta b' (got_bits (rest n) b'.g.v b'.g.lo b'.g.hi (drop (4 * b'.g.words) l)) in
+    let after-top : Took → List ℕ → Number =
+          λ b' l. in_all ta b' (got_bits (rest k) b'.g.v b'.g.lo b'.g.hi (drop (4 * b'.g.words) l)) in
+    let tb : Took = record { g = got first b; t = top' } in
+    record {
+      range = rc.range;
+      fits = λ s y z.
+        let wc = rc.fits s y z in
+        let wb = rb.fits (c.out ++ s) wc.0 wc.1 in
+        let w = ra.fits (b.out ++ (c.out ++ s)) wb.0 wb.1 in
+        rw (append_assoc a.out (b.out ++ c.out) s, append_assoc b.out c.out s) w;
+      gets = λ s y z.
+        let wc = rc.fits s y z in
+        let wb = rb.fits (c.out ++ s) wc.0 wc.1 in
+        let l3 = c.out ++ s in
+        let l2 = b.out ++ l3 in
+        ap (λ l. got_number ctx len top x1 x2 l) (append_assoc a.out (b.out ++ c.out) s ∙ ap (λ l. a.out ++ l) (append_assoc b.out c.out s))
+          ∙ ap (λ t. after-len t (a.out ++ l2)) (ra.gets l2 wb.0 wb.1)
+          ∙ ap (λ l. after-moves l (value 6 k 1 - 64)) (ra.moves l2)
+          ∙ ap (λ n. after-moves l2 n) (length-back u lt)
+          ∙ ap (λ t. after-top t l2) (rb.gets l3 wc.0 wc.1)
+          ∙ ap (λ l. in_all ta tb (got_bits (rest k) first b.lo b.hi l)) (rb.moves l3)
+          ∙ ap (λ g. in_all ta tb g) (rc.gets s y z)
+          ∙ ap (λ v. record { g = record { v = v; words = a.words + (b.words + c.words); lo = c.lo; hi = c.hi }; len = len'; top = top' })
+              (value-back u lt);
+      moves = moves-join a bc ra.moves bc-moves;
+      long = omega (length-append a.out bc.out, length-append b.out c.out, ra.long, rb.long, rc.long);
+    }
+
+-- ---- the counters at the start
+
+-- The counter at a place: contexts expect numbers that are about as long as their own number.
+pub start : ℕ → ℕ
+start at =
+    let node = at % 64 in
+    let d = log2 node in
+    let mid = node * 2 ^ (6 - d) - 64 + 2 ^ (5 - d) in
+    cond (eqb node 0) 0 (cond (leb mid (at / 64)) 40000 (cond (leb mid (at / 64 + 1)) 20000 6000))
+
+pub starts : ℕ → List ℕ
+starts zero = []
+starts (suc n) = starts n ++ [ start n ]
+
+pub starts-length : (n : ℕ) → length (starts n) ≡ n
+unfolding starts
+starts-length zero = refl
+starts-length (suc n) = omega (length-append (starts n) [ start n ], starts-length n)
+
+-- ---- for the code's loops
+
+pub tree-stop : (v base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) →
+    (tree 0 v base rate node t x1 x2 ≡ stay x1 x2) × (taught 0 v base rate node t ≡ t)
+unfolding tree taught
+tree-stop v base rate node t x1 x2 = (refl, refl)
+
+pub tree-next : (n v base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) → tree (suc n) v base rate node t x1 x2
+    ≡ join (cut_bit x1 x2 (p_at t (base + node)) (bit_of v n))
+        (tree n v base rate (node * 2 + num (bit_of v n)) (learn t (base + node) (bit_of v n) rate)
+          (cut_bit x1 x2 (p_at t (base + node)) (bit_of v n)).lo (cut_bit x1 x2 (p_at t (base + node)) (bit_of v n)).hi)
+unfolding tree
+tree-next n v base rate node t x1 x2 = refl
+
+pub taught-next : (n v base rate node : ℕ) (t : List ℕ) →
+    taught (suc n) v base rate node t ≡ taught n v base rate (node * 2 + num (bit_of v n)) (learn t (base + node) (bit_of v n) rate)
+unfolding taught
+taught-next n v base rate node t = refl
+
+pub untree-stop : (base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) (s : List ℕ) →
+    untree 0 base rate node t x1 x2 s ≡ record { g = record { v = node; words = 0; lo = x1; hi = x2 }; t = t }
+unfolding untree
+untree-stop base rate node t x1 x2 s = refl
+
+-- One step of the decoder, once it has read the bit e.
+pub untree-next : (n base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) (s : List ℕ) (e : Bool) → e ≡ read_bit x1 x2 (p_at t (base + node)) s →
+    untree (suc n) base rate node t x1 x2 s
+      ≡ on (got (num e) (cut_bit x1 x2 (p_at t (base + node)) e))
+          (untree n base rate (node * 2 + num e) (learn t (base + node) e rate)
+            (cut_bit x1 x2 (p_at t (base + node)) e).lo (cut_bit x1 x2 (p_at t (base + node)) e).hi
+            (drop (4 * (cut_bit x1 x2 (p_at t (base + node)) e).words) s))
+unfolding untree
+untree-next n base rate node t x1 x2 s e h =
+    ap (λ b. on (got (num b) (cut_bit x1 x2 (p_at t (base + node)) b))
+          (untree n base rate (node * 2 + num b) (learn t (base + node) b rate)
+            (cut_bit x1 x2 (p_at t (base + node)) b).lo (cut_bit x1 x2 (p_at t (base + node)) b).hi
+            (drop (4 * (cut_bit x1 x2 (p_at t (base + node)) b).words) s))) (sym h)
+
+pub starts-next : (n : ℕ) → starts (suc n) ≡ starts n ++ [ start n ]
+unfolding starts
+starts-next n = refl
+
+-- What a number's three parts do, one after the other, in the code's own terms.
+pub cut_number-is : (ctx u : ℕ) (len top : List ℕ) (x1 x2 : ℕ) → cut_number ctx u len top x1 x2
+    ≡ (let a = cut_len ctx (size u) len x1 x2 in
+       let b = cut_top ctx (size u) u top a.lo a.hi in
+       join a (join b (cut_bits (rest (size u)) u b.lo b.hi)))
+unfolding cut_number
+cut_number-is ctx u len top x1 x2 = refl
+
+pub len_after-is : (ctx u : ℕ) (len : List ℕ) → len_after ctx u len ≡ taught 6 (size u) (ctx * 64) 4 1 len
+unfolding len_after
+len_after-is ctx u len = refl
+
+pub top_after-is : (ctx u : ℕ) (top : List ℕ) →
+    top_after ctx u top ≡ taught (two (size u)) (u / 2 ^ rest (size u)) ((ctx * 64 + size u) * 4) 5 1 top
+unfolding top_after
+top_after-is ctx u top = refl
+
+pub got_number-is : (ctx : ℕ) (len top : List ℕ) (x1 x2 : ℕ) (s : List ℕ) → got_number ctx len top x1 x2 s
+    ≡ (let a = untree 6 (ctx * 64) 4 1 len x1 x2 s in
+       let s1 = drop (4 * a.g.words) s in
+       let b = got_top ctx (a.g.v - 64) top a.g.lo a.g.hi s1 in
+       in_all a b (got_bits (rest (a.g.v - 64)) b.g.v b.g.lo b.g.hi (drop (4 * b.g.words) s1)))
+unfolding got_number
+got_number-is ctx len top x1 x2 s = refl
+
+-- What a tree of n bits gives lies between 2^n and 2^(n + 1), and it leaves as many counters.
+pub untree-bounds : (n base rate node : ℕ) (t : List ℕ) (x1 x2 : ℕ) (s : List ℕ) →
+    (node * 2 ^ n ≤ (untree n base rate node t x1 x2 s).g.v) × (suc (untree n base rate node t x1 x2 s).g.v ≤ (node + 1) * 2 ^ n)
+      × (length (untree n base rate node t x1 x2 s).t ≡ length t)
+unfolding untree
+untree-bounds zero base rate node t x1 x2 s = (omega, omega, refl)
+untree-bounds (suc n) base rate node t x1 x2 s =
+    let i = base + node in
+    let e = read_bit x1 x2 (p_at t i) s in
+    let c = cut_bit x1 x2 (p_at t i) e in
+    let h = untree-bounds n base rate (node * 2 + num e) (learn t i e rate) c.lo c.hi (drop (4 * c.words) s) in
+    let p = 2 ^ n in
+    let b : num e ≤ 1 = grind in
+    let up : (node * 2 + num e + 1) * p ≤ (node + 1) * 2 * p = mul-le-mul_right p (omega b) in
+    let down : node * 2 * p ≤ (node * 2 + num e) * p = mul-le-mul_right p omega in
+    let e1 : node * 2 ^ suc n ≡ node * 2 * p = ap (λ q. node * q) (pow-succ' 2 n) ∙ sym (mul_assoc node 2 p) in
+    let e2 : (node + 1) * 2 ^ suc n ≡ (node + 1) * 2 * p = ap (λ q. (node + 1) * q) (pow-succ' 2 n) ∙ sym (mul_assoc (node + 1) 2 p) in
+    (omega (h.0, down, e1), omega (h.1, up, e2), h.2 ∙ length-set t i _)
+
+-- The same, by the steps of the code: each part under the names that the code gives to what it starts from.
+pub cut_number-code : (ctx u : ℕ) (len top : List ℕ) (x1 x2 k n r : ℕ) → k ≡ size u → n ≡ two k → r ≡ rest k →
+    (lo hi lo' hi' : ℕ) → lo ≡ (tree 6 k (ctx * 64) 4 1 len x1 x2).lo → hi ≡ (tree 6 k (ctx * 64) 4 1 len x1 x2).hi →
+    lo' ≡ (tree n (u / 2 ^ r) ((ctx * 64 + k) * 4) 5 1 top lo hi).lo → hi' ≡ (tree n (u / 2 ^ r) ((ctx * 64 + k) * 4) 5 1 top lo hi).hi →
+    cut_number ctx u len top x1 x2
+      ≡ join (tree 6 k (ctx * 64) 4 1 len x1 x2) (join (tree n (u / 2 ^ r) ((ctx * 64 + k) * 4) 5 1 top lo hi) (cut_bits r u lo' hi'))
+cut_number-code ctx u len top x1 x2 k n r ek en er lo hi lo' hi' el eh el' eh' =
+    let whole : ℕ → ℕ → ℕ → Cut =
+          λ k' n' r'. let a = tree 6 k' (ctx * 64) 4 1 len x1 x2 in
+            let b = tree n' (u / 2 ^ r') ((ctx * 64 + k') * 4) 5 1 top a.lo a.hi in
+            join a (join b (cut_bits r' u b.lo b.hi)) in
+    let a = tree 6 k (ctx * 64) 4 1 len x1 x2 in
+    let second : ℕ → ℕ → Cut =
+          λ l h. let b = tree n (u / 2 ^ r) ((ctx * 64 + k) * 4) 5 1 top l h in join a (join b (cut_bits r u b.lo b.hi)) in
+    let b = tree n (u / 2 ^ r) ((ctx * 64 + k) * 4) 5 1 top lo hi in
+    cut_number-is ctx u len top x1 x2
+      ∙ ap (λ j. whole j (two j) (rest j)) (sym ek)
+      ∙ ap (λ j. whole k j (rest k)) (sym en)
+      ∙ ap (λ j. whole k n j) (sym er)
+      ∙ ap (λ l. second l a.hi) (sym el)
+      ∙ ap (λ h. second lo h) (sym eh)
+      ∙ ap (λ l. join a (join b (cut_bits r u l b.hi))) (sym el')
+      ∙ ap (λ h. join a (join b (cut_bits r u lo' h))) (sym eh')
+
+pub got_number-code : (ctx : ℕ) (len top : List ℕ) (x1 x2 : ℕ) (s : List ℕ) (k n r : ℕ) →
+    k ≡ (untree 6 (ctx * 64) 4 1 len x1 x2 s).g.v - 64 → n ≡ two k → r ≡ rest k →
+    (lo hi : ℕ) (s1 : List ℕ) → lo ≡ (untree 6 (ctx * 64) 4 1 len x1 x2 s).g.lo → hi ≡ (untree 6 (ctx * 64) 4 1 len x1 x2 s).g.hi →
+    s1 ≡ drop (4 * (untree 6 (ctx * 64) 4 1 len x1 x2 s).g.words) s →
+    (v lo' hi' : ℕ) (s2 : List ℕ) → v ≡ (untree n ((ctx * 64 + k) * 4) 5 1 top lo hi s1).g.v →
+    lo' ≡ (untree n ((ctx * 64 + k) * 4) 5 1 top lo hi s1).g.lo → hi' ≡ (untree n ((ctx * 64 + k) * 4) 5 1 top lo hi s1).g.hi →
+    s2 ≡ drop (4 * (untree n ((ctx * 64 + k) * 4) 5 1 top lo hi s1).g.words) s1 →
+    got_number ctx len top x1 x2 s
+      ≡ in_all (untree 6 (ctx * 64) 4 1 len x1 x2 s) (untree n ((ctx * 64 + k) * 4) 5 1 top lo hi s1) (got_bits r v lo' hi' s2)
+got_number-code ctx len top x1 x2 s k n r ek en er lo hi s1 el eh es v lo' hi' s2 ev el' eh' es' =
+    let a = untree 6 (ctx * 64) 4 1 len x1 x2 s in
+    let mid : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Number =
+          λ k' n' r' l h z. let b = untree n' ((ctx * 64 + k') * 4) 5 1 top l h z in
+            in_all a b (got_bits r' b.g.v b.g.lo b.g.hi (drop (4 * b.g.words) z)) in
+    let z = drop (4 * a.g.words) s in
+    let b = untree n ((ctx * 64 + k) * 4) 5 1 top lo hi s1 in
+    got_number-is ctx len top x1 x2 s
+      ∙ ap (λ j. mid j (two j) (rest j) a.g.lo a.g.hi z) (sym ek)
+      ∙ ap (λ j. mid k j (rest k) a.g.lo a.g.hi z) (sym en)
+      ∙ ap (λ j. mid k n j a.g.lo a.g.hi z) (sym er)
+      ∙ ap (λ l. mid k n r l a.g.hi z) (sym el)
+      ∙ ap (λ h. mid k n r lo h z) (sym eh)
+      ∙ ap (λ y. mid k n r lo hi y) (sym es)
+      ∙ ap (λ w. in_all a b (got_bits r w b.g.lo b.g.hi (drop (4 * b.g.words) s1))) (sym ev)
+      ∙ ap (λ l. in_all a b (got_bits r v l b.g.hi (drop (4 * b.g.words) s1))) (sym el')
+      ∙ ap (λ h. in_all a b (got_bits r v lo' h (drop (4 * b.g.words) s1))) (sym eh')
+      ∙ ap (λ y. in_all a b (got_bits r v lo' hi' y)) (sym es')
+
+-- A node of the first tree has one of six depths.
+pub depths : (node d : ℕ) → 0 < node → node < 64 → d ≡ log2 node →
+    (d ≤ 5) × (64 ≤ node * 2 ^ (6 - d)) × (node * 2 ^ (6 - d) ≤ 4096) × (1 ≤ 2 ^ (5 - d)) × (2 ^ (5 - d) ≤ 32)
+depths node d ps lt e =
+    let low : 2 ^ d ≤ node = subst (λ n. 2 ^ n ≤ node) (sym e) (log2_self-le node ps) in
+    let cases : (d ≤ 5) ⊎ (6 ≤ d) = omega in
+    let few : d ≤ 5 = elim cases [
+          | inl le ↦ le
+          | inr more ↦ absurd (omega (pow-le-pow_right {n = 2} omega {i = 6} {j = d} more, low, lt))
+          ] in
+    let p = 2 ^ (6 - d) in
+    let split : 2 ^ d * p ≡ 64 = sym (pow-add 2 d (6 - d)) ∙ ap (λ n. 2 ^ n) (let f : d + (6 - d) ≡ 6 = omega few in f) in
+    let up : 2 ^ d * p ≤ node * p = mul-le-mul_right p low in
+    let small : p ≤ 64 = pow-le-pow_right {n = 2} omega {i = 6 - d} {j = 6} omega in
+    let most : node * p ≤ 64 * p = mul-le-mul_right p (omega lt) in
+    ( few, omega (up, split), omega (most, small)
+    , pow-le-pow_right {n = 2} omega {i = 0} {j = 5 - d} omega
+    , pow-le-pow_right {n = 2} omega {i = 5 - d} {j = 5} omega )
+
+pub start-none : (at : ℕ) → at % 64 ≡ 0 → 0 ≡ start at
+unfolding start
+start-none at e = rw ((eqb-eq-true_iff (at % 64) 0).1 e) refl
+
+pub start-code : (at d mid v : ℕ) → at % 64 ≢ 0 → d ≡ log2 (at % 64) → mid ≡ at % 64 * 2 ^ (6 - d) - 64 + 2 ^ (5 - d) →
+    ((mid ≤ at / 64) × (v ≡ 40000)) ⊎ ((at / 64 < mid) × (((mid ≤ at / 64 + 1) × (v ≡ 20000)) ⊎ ((at / 64 + 1 < mid) × (v ≡ 6000)))) →
+    v ≡ start at
+unfolding start
+start-code at d mid v ne ed em way =
+    let m : ℕ → ℕ = λ d'. at % 64 * 2 ^ (6 - d') - 64 + 2 ^ (5 - d') in
+    let choice : ℕ → ℕ = λ x. cond (leb x (at / 64)) 40000 (cond (leb x (at / 64 + 1)) 20000 6000) in
+    let e : mid ≡ m (log2 (at % 64)) = em ∙ ap m ed in
+    let v-is : v ≡ choice mid = pick way in
+    rw ((eqb-eq-false_iff (at % 64) 0).1 ne) (v-is ∙ ap choice e)
+  where
+    pick : ((mid ≤ at / 64) × (v ≡ 40000)) ⊎ ((at / 64 < mid) × (((mid ≤ at / 64 + 1) × (v ≡ 20000)) ⊎ ((at / 64 + 1 < mid) × (v ≡ 6000)))) →
+        v ≡ cond (leb mid (at / 64)) 40000 (cond (leb mid (at / 64 + 1)) 20000 6000)
+    pick (inl h) = rw ((leb-eq-true_iff mid (at / 64)).1 h.0) h.1
+    pick (inr h) = rw ((leb-eq-false_iff mid (at / 64)).1 h.0) (elim h.1 [
+          | inl f ↦ rw ((leb-eq-true_iff mid (at / 64 + 1)).1 f.0) f.1
+          | inr f ↦ rw ((leb-eq-false_iff mid (at / 64 + 1)).1 f.0) f.1
+          ])
+
+pub starts-none : starts 0 ≡ []
+unfolding starts
+starts-none = refl

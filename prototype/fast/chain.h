@@ -589,15 +589,14 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
             put(&other, in + at[nr], n - at[nr]);
             ch_blob(words.p, words.n, out); ch_blob(strs.p, strs.n, out); ch_blob(other.p, other.n, out);
             Coder c;
-            uint8_t *b = malloc(m * t->nc * 5 + 64);
-            coder_init_enc(&c, b);
+            coder_init_enc(&c, m * t->nc * 5);
             int lag = 0;
             for (int64_t i = 0; i < m; i++) ix[i] = (uint8_t)(E[i] & 7);
             ch_columns(t, &g, &c, ix, m, &lag);
             const int64_t size = coder_finish(&c);
             if (SWITCH("FAST_DEBUG")) fprintf(stderr, "chain: %lld records, %d columns; words %lld, strings %lld, others %lld raw; head %lld, columns %lld, lag %d\n", (long long)m, t->nc, (long long)words.n, (long long)strs.n, (long long)other.n, (long long)(out->n - start), (long long)size, lag);
-            put_u64(out, size); put(out, b, size);
-            free(b); free(words.p); free(other.p);
+            put_u64(out, size); put(out, c.out, size);
+            free(c.out); free(words.p); free(other.p);
         }
         ch_free(t); free(sp); free(ix); free(strs.p);
     }

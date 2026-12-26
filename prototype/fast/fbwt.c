@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
             for (int s = 0; s < S; s++) {
                 int64_t st = s * per, len = st >= n ? 0 : (n - st < per ? n - st : per);
                 Coder c;
-                coder_init_enc(&c, segbuf[s]);
+                coder_init_behind(&c, segbuf[s], 0, per * 2 + 64);
 #ifdef RANK
                 Rank *m = malloc(sizeof *m);
                 rank_init(m);
@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
                 predictor_init(m);
                 predictor_code(m, &c, bwt + st, len);
 #endif
-                segsize[s] = coder_finish(&c);
+                segsize[s] = coder_finish(&c); segbuf[s] = c.out;
                 free(m);
             }
             double t2 = now();

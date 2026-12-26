@@ -1,0 +1,179 @@
+-- What a predictor in code is: a state that gives the next step, and that learns each value. The predictor of `Rattle.coder64.specs`,
+-- a function of the values before, follows from it.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.coder64.specs use
+    AllSound, FULL, Follows, Got, Kind, Predictor, Sound, bit, byte, cut_of, dec, dec-next, dec-stop, decode, enc, enc-next, enc-stop, encode, end,
+    got_of, moved, moved-next
+from Rattle.numbers.specs use p-sound, p_of
+from native.List use drop
+from std.List use append-nil, append_assoc
+from RattleGenerated.Prelude use List, None, Option, Some, [], refl, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The step that `next` asks for: a bit that is 1 with probability p / 4096, or a byte.
+abbrev pub kind : Option ℕ → Kind
+kind (Some p) = bit p
+kind None = byte
+
+-- The state after the values h.
+abbrev pub state : {S : Type 0} → (S → ℕ → S) → S → List ℕ → S
+state after s [] = s
+state after s (v ∷ h) = state after (after s v) h
+
+abbrev pub rule : {S : Type 0} → (S → Option ℕ) → (S → ℕ → S) → S → Predictor
+rule next after s h = kind (next (state after s h))
+
+pub state-snoc : {S : Type 0} (after : S → ℕ → S) (s : S) (h : List ℕ) (v : ℕ) → state after s (h ++ [ v ]) ≡ after (state after s h) v
+state-snoc after s [] v = refl
+state-snoc after s (w ∷ h) v = state-snoc after (after s w) h v
+
+pub kind-sound : (o : Option ℕ) → ((p : ℕ) → o ≡ Some p → p < 4096) → Sound (kind o)
+kind-sound (Some p) f = f p refl
+kind-sound None f = tt
+
+pub rule-sound : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) → ((s : S) (p : ℕ) → next s ≡ Some p → p < 4096) →
+    (s : S) → AllSound (rule next after s)
+rule-sound next after law s h = kind-sound (next (state after s h)) (law (state after s h))
+
+-- ---- where the encoder is between two steps
+
+-- After some values h, with `vs` still to come: the predictor's state follows from h, and what is written so far, with what `enc` says
+-- of the rest, is the whole stream.
+pub record Coding {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (all : List ℕ) (s : S) (out : List ℕ) (x1 x2 : ℕ)
+    (vs : List ℕ) : Type 0 where
+  pub h : List ℕ
+  pub now : s ≡ state after s0 h
+  pub fits : Follows (rule next after s0) h vs
+  pub whole : out ++ enc (rule next after s0) h vs x1 x2 ≡ encode (rule next after s0) all
+
+pub coding-start : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (all out : List ℕ) (x1 x2 : ℕ) →
+    Follows (rule next after s0) [] all → out ≡ [] → x1 ≡ 0 → x2 ≡ FULL → Coding next after s0 all s0 out x1 x2 all
+coding-start next after s0 all out x1 x2 f eo e1 e2 =
+    record {
+      h = [];
+      now = refl;
+      fits = f;
+      whole =
+        ap (λ l. l ++ enc (rule next after s0) [] all x1 x2) eo ∙ ap (λ a. enc (rule next after s0) [] all a x2) e1
+          ∙ ap (λ a. enc (rule next after s0) [] all 0 a) e2;
+    }
+
+pub coding-step : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (all : List ℕ) (s : S) (out : List ℕ) (x1 x2 v : ℕ)
+    (vs : List ℕ) (s' : S) (out' : List ℕ) (y1 y2 : ℕ) → Coding next after s0 all s out x1 x2 (v ∷ vs) →
+    out' ≡ out ++ (cut_of (kind (next s)) v x1 x2).out → y1 ≡ (cut_of (kind (next s)) v x1 x2).lo →
+    y2 ≡ (cut_of (kind (next s)) v x1 x2).hi → s' ≡ after s v → Coding next after s0 all s' out' y1 y2 vs
+coding-step next after s0 all s out x1 x2 v vs s' out' y1 y2 c eo e1 e2 es =
+    let R = rule next after s0 in
+    let k : kind (next s) ≡ R c.h = ap (λ t. kind (next t)) c.now in
+    let d = cut_of (R c.h) v x1 x2 in
+    let to : out' ≡ out ++ d.out = eo ∙ ap (λ j. out ++ (cut_of j v x1 x2).out) k in
+    let l1 : y1 ≡ d.lo = e1 ∙ ap (λ j. (cut_of j v x1 x2).lo) k in
+    let l2 : y2 ≡ d.hi = e2 ∙ ap (λ j. (cut_of j v x1 x2).hi) k in
+    let after-h = c.h ++ [ v ] in
+    record {
+      h = after-h;
+      now = es ∙ ap (λ t. after t v) c.now ∙ sym (state-snoc after s0 c.h v);
+      fits = c.fits.1;
+      whole =
+        ap (λ l. l ++ enc R after-h vs y1 y2) to ∙ ap (λ a. (out ++ d.out) ++ enc R after-h vs a y2) l1
+          ∙ ap (λ a. (out ++ d.out) ++ enc R after-h vs d.lo a) l2 ∙ append_assoc out d.out (enc R after-h vs d.lo d.hi)
+          ∙ ap (λ l. out ++ l) (sym (enc-next R c.h v vs x1 x2)) ∙ c.whole;
+    }
+
+pub coding-end : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (all : List ℕ) (s : S) (out : List ℕ) (x1 x2 : ℕ) →
+    Coding next after s0 all s out x1 x2 [] → out ++ end x1 x2 ≡ encode (rule next after s0) all
+coding-end next after s0 all s out x1 x2 c = ap (λ l. out ++ l) (sym (enc-stop (rule next after s0) c.h x1 x2)) ∙ c.whole
+
+-- ---- where the decoder is between two steps
+
+-- After the values `out`, at the position `pos` of the input.
+pub record Decoding {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (input : List ℕ) (n : ℕ) (s : S) (out : List ℕ)
+    (x1 x2 pos i : ℕ) : Type 0 where
+  pub left : ℕ
+  pub count : i + left ≡ n
+  pub now : s ≡ state after s0 out
+  pub whole : out ++ dec (rule next after s0) out left x1 x2 (drop (pos - 8) input) ≡ decode (rule next after s0) n input
+  pub far : pos + 4 * moved (rule next after s0) out left x1 x2 (drop (pos - 8) input) ≤ 8 + 4 * moved (rule next after s0) [] n 0 FULL input
+
+pub decoding-start : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (input : List ℕ) (n : ℕ) (out : List ℕ) (x1 x2 pos : ℕ) →
+    out ≡ [] → x1 ≡ 0 → x2 ≡ FULL → pos ≡ 8 → Decoding next after s0 input n s0 out x1 x2 pos 0
+decoding-start next after s0 input n out x1 x2 pos eo e1 e2 ep =
+    let R = rule next after s0 in
+    let D : List ℕ → ℕ → ℕ → ℕ → List ℕ = λ o a b p. o ++ dec R o n a b (drop (p - 8) input) in
+    let M : List ℕ → ℕ → ℕ → ℕ → ℕ = λ o a b p. p + 4 * moved R o n a b (drop (p - 8) input) in
+    record {
+      left = n;
+      count = omega;
+      now = ap (λ o. state after s0 o) (sym eo);
+      whole = ap (λ o. D o x1 x2 pos) eo ∙ ap (λ a. D [] a x2 pos) e1 ∙ ap (λ b. D [] 0 b pos) e2 ∙ ap (λ p. D [] 0 FULL p) ep;
+      far = omega (ap (λ o. M o x1 x2 pos) eo ∙ ap (λ a. M [] a x2 pos) e1 ∙ ap (λ b. M [] 0 b pos) e2 ∙ ap (λ p. M [] 0 FULL p) ep);
+    }
+
+pub decoding-step : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (input : List ℕ) (n : ℕ) (s : S) (out : List ℕ)
+    (x1 x2 pos i : ℕ) (g : Got) (v : ℕ) (s' : S) (out' : List ℕ) (y1 y2 pos' i' : ℕ) → Decoding next after s0 input n s out x1 x2 pos i → i < n →
+    g ≡ got_of (kind (next s)) x1 x2 (drop (pos - 8) input) → v ≡ g.v → y1 ≡ g.lo → y2 ≡ g.hi →
+    drop (pos' - 8) input ≡ drop (4 * g.words) (drop (pos - 8) input) → pos' ≡ min (pos + 4 * g.words) FULL →
+    s' ≡ after s v → out' ≡ out ++ [ v ] → i' ≡ i + 1 → Decoding next after s0 input n s' out' y1 y2 pos' i'
+decoding-step next after s0 input n s out x1 x2 pos i g v s' out' y1 y2 pos' i' c lt eg ev e1 e2 ed ep es eo ei =
+    go c.left refl
+  where
+    go : (left : ℕ) → c.left ≡ left → Decoding next after s0 input n s' out' y1 y2 pos' i'
+    go zero e = absurd (omega (c.count, e, lt))
+    go (suc left) e =
+      let R = rule next after s0 in
+      let here = drop (pos - 8) input in
+      let g' = got_of (R out) x1 x2 here in
+      let eg' : g ≡ g' = eg ∙ ap (λ t. got_of (kind (next t)) x1 x2 here) c.now in
+      let v-is : v ≡ g'.v = ev ∙ ap (λ q. q.v) eg' in
+      let l1 : y1 ≡ g'.lo = e1 ∙ ap (λ q. q.lo) eg' in
+      let l2 : y2 ≡ g'.hi = e2 ∙ ap (λ q. q.hi) eg' in
+      let there : drop (pos' - 8) input ≡ drop (4 * g'.words) here = ed ∙ ap (λ q. drop (4 * q.words) here) eg' in
+      let o-is : out' ≡ out ++ [ g'.v ] = eo ∙ ap (λ w. out ++ [ w ]) v-is in
+      let D : List ℕ → ℕ → ℕ → List ℕ → List ℕ = λ o a b l. dec R o left a b l in
+      let M : List ℕ → ℕ → ℕ → List ℕ → ℕ = λ o a b l. moved R o left a b l in
+      let same-d : D out' y1 y2 (drop (pos' - 8) input) ≡ D (out ++ [ g'.v ]) g'.lo g'.hi (drop (4 * g'.words) here) =
+            ap (λ o. D o y1 y2 (drop (pos' - 8) input)) o-is ∙ ap (λ a. D (out ++ [ g'.v ]) a y2 (drop (pos' - 8) input)) l1
+              ∙ ap (λ b. D (out ++ [ g'.v ]) g'.lo b (drop (pos' - 8) input)) l2 ∙ ap (λ l. D (out ++ [ g'.v ]) g'.lo g'.hi l) there in
+      let same-m : M out' y1 y2 (drop (pos' - 8) input) ≡ M (out ++ [ g'.v ]) g'.lo g'.hi (drop (4 * g'.words) here) =
+            ap (λ o. M o y1 y2 (drop (pos' - 8) input)) o-is ∙ ap (λ a. M (out ++ [ g'.v ]) a y2 (drop (pos' - 8) input)) l1
+              ∙ ap (λ b. M (out ++ [ g'.v ]) g'.lo b (drop (pos' - 8) input)) l2 ∙ ap (λ l. M (out ++ [ g'.v ]) g'.lo g'.hi l) there in
+      let before-d : dec R out c.left x1 x2 here ≡ g'.v ∷ D (out ++ [ g'.v ]) g'.lo g'.hi (drop (4 * g'.words) here) =
+            ap (λ k. dec R out k x1 x2 here) e ∙ dec-next R out left x1 x2 here in
+      let before-m : moved R out c.left x1 x2 here ≡ g'.words + M (out ++ [ g'.v ]) g'.lo g'.hi (drop (4 * g'.words) here) =
+            ap (λ k. moved R out k x1 x2 here) e ∙ moved-next R out left x1 x2 here in
+      record {
+        left = left;
+        count = omega (c.count, e, ei);
+        now = es ∙ ap (λ w. after s w) v-is ∙ ap (λ t. after t g'.v) c.now ∙ sym (state-snoc after s0 out g'.v) ∙ ap (λ o. state after s0 o) (sym o-is);
+        whole =
+          ap (λ l. out' ++ l) same-d ∙ ap (λ o. o ++ D (out ++ [ g'.v ]) g'.lo g'.hi (drop (4 * g'.words) here)) o-is
+            ∙ append_assoc out [ g'.v ] (D (out ++ [ g'.v ]) g'.lo g'.hi (drop (4 * g'.words) here)) ∙ ap (λ l. out ++ l) (sym before-d) ∙ c.whole;
+        far = omega (c.far, same-m, before-m, ep, ap (λ q. q.words) eg');
+      }
+
+pub decoding-end : {S : Type 0} (next : S → Option ℕ) (after : S → ℕ → S) (s0 : S) (input : List ℕ) (n : ℕ) (s : S) (out : List ℕ) (x1 x2 pos i : ℕ) →
+    Decoding next after s0 input n s out x1 x2 pos i → n ≤ i →
+    (out ≡ decode (rule next after s0) n input) × (pos ≤ 8 + 4 * moved (rule next after s0) [] n 0 FULL input)
+decoding-end next after s0 input n s out x1 x2 pos i c le =
+    let R = rule next after s0 in
+    let here = drop (pos - 8) input in
+    let e : c.left ≡ 0 = omega (c.count, le) in
+    ( sym (append-nil out) ∙ ap (λ l. out ++ l) (sym (ap (λ k. dec R out k x1 x2 here) e ∙ dec-stop R out x1 x2 here)) ∙ c.whole
+    , omega c.far )
+
+-- ---- an example
+
+pub counter-below : (s p : ℕ) → Some (p_of s) ≡ Some p → p < 4096
+counter-below s p is =
+    let or0 : Option ℕ → ℕ = elim [ Some q ↦ q | None ↦ 0 ] in
+    subst (λ q. q < 4096) (ap or0 is) (p-sound s)
+
+abbrev pub AllBits : List ℕ → Type 0
+AllBits [] = ⊤
+AllBits (b ∷ bs) = (b < 2) × AllBits bs
+
+pub counter-follows : {S : Type 0} (p : S → ℕ) (after : S → ℕ → S) (s : S) (h bs : List ℕ) → AllBits bs →
+    Follows (rule (λ t. Some (p t)) after s) h bs
+counter-follows p after s h [] a = tt
+counter-follows p after s h (b ∷ bs) a = (a.0, counter-follows p after s (h ++ [ b ]) bs a.1)

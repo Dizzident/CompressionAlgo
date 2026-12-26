@@ -1,0 +1,101 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! Runs scripts of coder steps, for comparing with prototype/fast/coder.h.
+//!
+//!     coder64_trial e OPS STREAMS           codes each script: a stream for each
+//!     coder64_trial d OPS STREAMS VALUES    decodes them, without looking at the values in OPS
+//!
+//! OPS holds scripts, one after the other: how many steps (4 bytes), then for each step 12 bytes: what it is (0 a bit, 1 a byte,
+//! 2 a number), its context, its probability (2 bytes), and its value (8 bytes). STREAMS holds a length (4 bytes) and a stream for each script.
+//! VALUES gets 8 bytes for each step: the value, plus 2^63 if the decoder has read too far by then. All numbers have their lowest byte first.
+
+use numbers::Numbers;
+use coder64::{Decoder, Encoder};
+use std::env;
+use std::fs;
+
+fn number(b: &[u8], at: usize, bytes: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..bytes {
+        v |= (b[at + k] as u64) << (8 * k as u32);
+    }
+    v
+}
+
+fn put(out: &mut Vec<u8>, v: u64, bytes: usize) {
+    for k in 0..bytes {
+        out.push((v >> (8 * k as u32) & 255) as u8);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let ops = fs::read(&args[2]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let mut r = Numbers::new();
+    if args[1] == "e" {
+        while i < ops.len() {
+            let n = number(&ops, i, 4) as usize;
+            i += 4;
+            let mut e = Encoder::new();
+            let mut used = false;
+            for _ in 0..n {
+                let (kind, ctx, p, v) = (ops[i], ops[i + 1] as usize, number(&ops, i + 2, 2) as u32, number(&ops, i + 4, 8));
+                i += 12;
+                if kind == 0 {
+                    assert!(p < 4096);
+                    e.code(v != 0, p);
+                } else if kind == 1 {
+                    e.code_byte((v & 255) as u8);
+                } else {
+                    assert!(ctx < 64 && v < 1u64 << 63);
+                    r.encode(&mut e, ctx, v);
+                    used = true;
+                }
+            }
+            let s = e.finish();
+            put(&mut out, s.len() as u64, 4);
+            for &b in &s {
+                out.push(b);
+            }
+            if used {
+                r = Numbers::new();
+            }
+        }
+        fs::write(&args[3], &out).unwrap();
+    } else {
+        let streams = fs::read(&args[3]).unwrap();
+        let mut j: usize = 0;
+        while i < ops.len() {
+            let n = number(&ops, i, 4) as usize;
+            i += 4;
+            let len = number(&streams, j, 4) as usize;
+            j += 4;
+            let s = &streams[j..j + len];
+            j += len;
+            let mut d = Decoder::new(s);
+            let mut used = false;
+            for _ in 0..n {
+                let (kind, ctx, p) = (ops[i], ops[i + 1] as usize, number(&ops, i + 2, 2) as u32);
+                i += 12;
+                let v = if kind == 0 {
+                    assert!(p < 4096);
+                    if d.code(p, s) { 1 } else { 0 }
+                } else if kind == 1 {
+                    d.code_byte(s) as u64
+                } else {
+                    assert!(ctx < 64);
+                    used = true;
+                    r.decode(&mut d, ctx, s)
+                };
+                put(&mut out, if d.over(s) { v | 1u64 << 63 } else { v }, 8);
+            }
+            if used {
+                r = Numbers::new();
+            }
+        }
+        fs::write(&args[4], &out).unwrap();
+    }
+}

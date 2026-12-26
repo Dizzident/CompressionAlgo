@@ -1001,6 +1001,49 @@ For pictures the same gave 0.05%, so it isn't used there.
 Not worth it: choosing among the lists for binary data on smaller samples, or with less in doubt (3% fewer instructions on binary files and 0.005% more bytes, but 21% more on one test's wide table); and searching
 for rules between columns in two steps, or their degree on fewer rows (at most 0.5% fewer instructions, and up to 15% more bytes on 6 of 99 made-up tables that follow physical laws).
 
+### Files of any size, in 2 GB of memory
+
+Until now a file was packed and restored as a whole, in memory. So the memory for restoring grew with the file, and **above 2 GiB a file could be packed that nobody could restore**: places in the data have 31 bits, and nothing checked that.
+Now whoever has the disk space for a file can restore it, and 2 GB of memory are enough (`blocks.h`, `room.h`).
+
+- **A file is cut into blocks of 32 MiB**, each packed by itself, with its own checksum. A file below 48 MiB stays one piece, as before.
+- **Every path has a limit.** Packed streams unpack to many times their size, so no more than 192 MiB of them are opened for a block. Pictures of more than about 250 megapixels are left as they are. Columns of numbers are restored part by part.
+  On files of 100 MB made from each of the 25 datasets, and coded in one block, nothing took more than about six times the block.
+- **The packer notes for each block how much memory restoring takes**, and as many are restored at once as there is room for. Threads that are left over work within the blocks.
+- **It can be packed into parts** (`fast c FILE PACKED 700M` gives `PACKED.001`, `PACKED.002` and so on). They are plain slices, so joined they are the packed file. A missing, damaged or swapped part is reported, and then nothing is written.
+
+A file of 6,088,559,367 bytes, packed into five parts of 200 MiB, came back exactly under a hard limit of 2 GB, with 878 MiB at the most on 16 threads and 577 on two. So did 36 files of 3 to 201 MB; the most was 1.3 GiB.
+
+How large should a block be? Nine files, 1.4 GB, in bytes:
+
+| 8 MiB | 16 MiB | 32 MiB | 64 MiB |
+|---:|---:|---:|---:|
+| 236,795,661 | 236,994,947 | 237,115,004 | 243,666,184 |
+
+The totals hide that large archives don't care, or do better in small blocks, as each is coded in the way that suits it, while one long table or text wants large ones: `nci` is 27% larger in blocks of 8 MiB, and 7% in blocks of 16.
+
+**A block may begin in the middle of a packed stream.** Of a large `.tar.gz`, all but the first do. Such a stream goes on to copy from the 32 KB of text before it, which the block doesn't have. But the packer has the whole file: it follows the stream from where it starts, which is
+much faster than packing, and puts the 32 KB into the block. The rest is then a stream as any other (`middle.h`). If they can't be known, as when somebody packs the second half of an archive alone, a text is made up in which nothing repeats: it is wrong,
+but equally wrong on the way back.
+
+| In blocks of 5 MB | Stored as it is | With a text made up | With the true one | In one piece |
+|---|---:|---:|---:|---:|
+| `web.gz`, a dictionary | 12,047,906 | 7,127,351 | 6,146,983 | 5,923,042 |
+| `docs9.gz`, manuals | 12,352,899 | 5,510,756 | 5,454,561 | 5,400,787 |
+
+### Two choices that went wrong on large data
+
+Measuring block sizes showed blocks that took up to 63% more than their two halves. Both reasons had been there before, for every file of 8 MB or more:
+
+- **A step was carried on too far.** For [long data](#one-file-on-many-threads) sorting and the predictor each code a 128th and a 32nd of it, and the step between them was carried on for five doublings. But the two samples lay in different places, so
+  what differed was often the data and not the length. For one block it foretold 0.16 where 1.48 was true. Now two windows of a 96th are compared with their own quarters, and 0.4 of the step is taken for each doubling. Over 74 blocks of 16 MB, where both ways were coded in
+  full to know, the old rule lost 7.4% to the right choices and this one 0.04%, for the same work. All variants near it do as well.
+- **Two samples decided for 27 MB** whether data is made of rows of bits. Now it is one for every 2 MB, up to 16. That block went from 7,128,941 bytes to 3,962,140.
+
+Five large archives (1 GB) are 6.0% smaller by the first alone, and take as long as before. A third was found with these: a whole packed stream could be taken for one [cut into pieces](#pictures-inside-packed-streams), of which only half was then opened.
+
+What is left: some blocks still take 5% to 13% more than their halves, because one way of coding has to serve data of several kinds. Cutting where the data changes would help there.
+
 ### Whole files, not slices
 
 The benchmark holds the first MiB of each file or less, as paq8px takes a minute per MiB. On the whole files the comparison is a different one. paq8px -8 (one thread, 17 to 25 KB/s) against ours on 12 threads:
@@ -1505,6 +1548,26 @@ Of the 101 new files, which were only scored, seven changed. `kodim04.png` went 
 That moves the total against paq8px from +3.7% to +0.7%, and the total says little here. `kodim04.png` is one photo, from the same series as two of the 25 datasets, and paq8px left it nearly as long as it was. Without it and
 `taxi.parquet` the step is from +7.0% to +6.1%. The file in the middle stays at +12.5%, and 86 of 100 are larger than with paq8px, as before. **So this is a gain for files with pictures in them, and none for the typical file.**
 
+### Pictures from cameras and the web
+
+A JPEG picture is already packed: blocks of 8 by 8 pixels are turned into 64 numbers for cosines, rounded, and written in Huffman codes. No general compressor gets anything out of it. Yet Huffman codes give each
+number a whole number of bits, and look at no other block. So the codes are undone, and the numbers coded anew, each foretold from the blocks above and to the left (`cosines.h`). Pictures that load in several passes, first rough and then finer, are put together
+from their passes and coded in the same way (`passes.h`). Going back is exact, as the codes leave a packer no choice.
+
+Like deflate, JPEG's way of coding is built in as an algorithm. **Where one is, and how it is laid out, isn't read from a header.** A table of codes is known by its shape. Where the codes start and the order of the colors are found by trial,
+as any other gives an impossible code soon; the width by how alike the rows are; the steps of the rounding by how well the blocks then fit together. What was found is only used if writing it again gives the same bytes.
+
+| | paq8px -6 | Ours | |
+|---|---:|---:|---:|
+| 39 pictures in several passes | 1,725,562 | 1,399,228 | **-18.9%**, and 38 of them are smaller |
+| 38 small ordinary pictures of the system's manuals | 877,003 | 951,958 | **+8.5%**, and none is smaller |
+
+- paq8px has a coder for ordinary JPEG pictures, and none for those in passes. That is all there is to the first line. On the second its coder is the better one: by 1% to 4% on photos, and by 10% to 30% on drawings.
+- Of 50 larger ordinary pictures ours takes 21% off. Before, it stored them.
+- Of the 101 new files this changes one, `photo.jpg`: from 8,874 bytes to 7,753.
+- The first start that fits isn't always right. If each color has its own first pass, one that begins a byte early may fit all three, with two blocks too many, and then nothing behind them did. A third of such pictures were missed. Now each start is
+  asked how many of the later passes fit, too.
+
 ### 32 KB decided for 42 MB
 
 The manual of Ghostscript, a PDF, was 17.8% larger with the new lists of contexts than before them, though its text of 42 MB takes less with any of them. Two windows of 16 KB are packed by sorting and by the predictor, and the predictor has to win by
@@ -1596,6 +1659,11 @@ same day, that all tests and 92,000 made-up inputs had missed:
 
 The first changes what the notes say, so the stream's marker became FST3, and older streams are refused (it is FST5 now). forge.py takes a second build that restores what
 the first one made, for the second kind. No proof was needed for either: checked arithmetic and a second, independent decoder were enough.
+
+**Moving the arithmetic coder** showed a third on 2026-12-25, in the published version and all before it that open pictures. The question that came with the port was how many bytes a coder may write for so many bits, and no caller
+had an answer: each left as much room as had always been enough. For the notes on how the rows of a [packed picture](#pictures-inside-packed-streams) are stored, the room went by the length of the packed stream, but there is a note for each row of what it unpacks to, which may be 256
+times as long. A stream of 21,123 bytes with 284,000 rows of one pixel each made the packer write past the end, and crash. No packed file came out, so no data was lost, but such a file can be made on purpose. Now the coder has its own buffer, which gets longer
+when it has to. A test build gives all of them 8 bytes at first, and has to pack every test case to the same bytes as the normal one: that shows a caller that keeps to the old place. It costs 0.5% more instructions.
 
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 

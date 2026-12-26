@@ -978,13 +978,20 @@ static int df_code_stream(DfPredictor *m, Coder *c, DfPred *P, DfStream *s, cons
     return 1;
 }
 
+// How many of the first tokens are those of the block that middle.h puts before a stream. They say nothing about its habit.
+static inline int64_t df_made(const DfStream *s) {
+    const int64_t n = s->nb > 1 && s->blk[0].type == 2 ? s->blk[0].n : 0;
+    if (n < 1 << 15 || n > (1 << 15) + 7 || s->blk[0].end != n) return 0;
+    const uint8_t *const t = s->text + n - (1 << 15);
+    return t[0] == 0 && t[1] == 128 && t[2] == 1 && t[256] == 0 && t[257] == 129 && t[32766] == 127 && t[32767] == 255 ? n : 0;
+}
 // How many of the stream's first tokens this habit gets wrong, up to `bound`.
 static int df_trial(DfPred *P, DfStream *s, int mode, int most, int bound) {
     int wrong = 0, seen = 0;
     df_start(P, s->text, s->n, mode);
     for (int b = 0; b < s->nb && seen < most; b++) {
         DfBlk *k = &s->blk[b];
-        if (k->type == 0) { df_skip(P, k->n); continue; }
+        if (k->type == 0 || (!b && df_made(s))) { df_skip(P, k->n); continue; }
         if (k->type == 1) df_fixed(k->len);
         for (int i = 0; i < k->n && seen < most && P->p < k->end;) {
             int64_t end = k->end;
@@ -1017,9 +1024,11 @@ static int df_level(DfPred *P, DfStream *s, int mode) {
 // The habit that fits the stream best, starting from the last one, or -1 if none does. Leaves the strategy in P->how.
 static int df_choose(DfPred *P, DfStream *s, int last) {
     static const uint8_t order[DF_MODES - 1] = {6, 10, 9, 1, 13, 5, 8, 7, 4, 3, 2, 11, 12};
-    int most = s->nt < 3000 ? (int)s->nt : 3000, best = most * (s->nt < 30000 ? 2 : 3) / 5, mode = -1, how = P->how;   // the start is the hardest part of a long one
+    const int64_t from = df_made(s), have = s->nt - from;
+    const uint32_t *const tok = s->tok + from;
+    int most = have < 3000 ? (int)have : 3000, best = most * (have < 30000 ? 2 : 3) / 5, mode = -1, how = P->how;   // the start is the hardest part of a long one
     int matches = 0, brief = 0;
-    for (int i = 0; i < most; i++) { matches += s->tok[i] >> 16 != 0; brief += s->tok[i] >> 16 && s->tok[i] >> 16 <= 5; }
+    for (int i = 0; i < most; i++) { matches += tok[i] >> 16 != 0; brief += tok[i] >> 16 && tok[i] >> 16 <= 5; }
     const int longer = brief * 16 < matches;             // hardly any of 5 bytes or less: then try zlib's setting for that first, else not at all
     const int was = P->how == DF_LONGER && !longer ? DF_PLAIN : P->how;
     if (longer && P->how != DF_LONGER) {

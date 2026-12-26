@@ -1,0 +1,1217 @@
+-- The binary arithmetic coder of the fast engine, prototype/fast/coder.h, and its round trip.
+--
+-- The coder keeps two bounds of 64 bits. A step, which is a bit with a probability or a byte of which nothing is known, narrows
+-- them to the part that belongs to what comes. While the two share their upper 32 bits, those are written and leave. The decoder
+-- reads the same stream into a window of 64 bits, and keeps the same bounds. There are no carries: what was written stays.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use
+    add-mul, div-div-eq-div-mul, le-div_iff_mul-le, le_trans, mod-add-div, mul-add, mul_left_comm, mul-le-mul, mul-le-mul_left, mul-le-mul_right, mul-sub, mul_assoc, mul_comm, pow-add, pow-le-pow_left, pow-le-pow_right, pow-suc, pow-succ', pow-zero
+from native.List use drop, drop-drop, drop_left, drop_of_length-le, get_or, get_or-drop, length, length-append
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the bounds
+
+-- The upper 32 bits of a bound.
+abbrev pub top : ℕ → ℕ
+top x = x / 4294967296
+
+-- The bounds after their upper 32 bits have left: zeros come in below, and ones above.
+abbrev pub low_in : ℕ → ℕ
+low_in x = x % 4294967296 * 4294967296
+
+abbrev pub high_in : ℕ → ℕ
+high_in x = x % 4294967296 * 4294967296 + 4294967295
+
+abbrev pub FULL : ℕ
+FULL = 18446744073709551615
+
+-- The bounds between steps: they differ in their upper 32 bits.
+abbrev pub Range : ℕ → ℕ → Type 0
+Range x1 x2 = (top x1 < top x2) × (x2 ≤ FULL)
+
+-- 32 bits as bytes, the highest first.
+abbrev pub bytes4 : ℕ → List ℕ
+bytes4 w = w / 16777216 % 256 ∷ w / 65536 % 256 ∷ w / 256 % 256 ∷ w % 256 ∷ []
+
+-- What a step does: the bytes that it writes, how many times 32 bits that is, and the bounds after it.
+pub record Cut : Type 0 where
+  pub out : List ℕ
+  pub words : ℕ
+  pub lo : ℕ
+  pub hi : ℕ
+
+abbrev pub stay : ℕ → ℕ → Cut
+stay y1 y2 = record { out = []; words = 0; lo = y1; hi = y2 }
+
+abbrev pub after : ℕ → Cut → Cut
+after w c = record { out = bytes4 w ++ c.out; words = suc c.words; lo = c.lo; hi = c.hi }
+
+-- Settles the bounds [y1, y2], at most f times.
+pub settle : ℕ → ℕ → ℕ → Cut
+settle zero y1 y2 = stay y1 y2
+settle (suc f) y1 y2 = cond (eqb (top y1) (top y2)) (after (top y2) (settle f (low_in y1) (high_in y2))) (stay y1 y2)
+
+-- Twice is always enough, see `settle-range`.
+abbrev pub cut : ℕ → ℕ → Cut
+cut y1 y2 = settle 2 y1 y2
+
+-- ---- the stream
+
+abbrev pub at : List ℕ → ℕ → ℕ
+at s k = get_or s k 0 % 256
+
+-- The first 4 bytes of a stream as a number, and the first 8, with zeros after its end.
+pub word : List ℕ → ℕ
+word s = at s 0 * 16777216 + at s 1 * 65536 + at s 2 * 256 + at s 3
+
+pub window : List ℕ → ℕ
+window s = word s * 4294967296 + word (drop 4 s)
+
+pub word-lt : (s : List ℕ) → word s < 4294967296
+unfolding word
+word-lt s = omega
+
+pub word-bytes4 : (w : ℕ) (t : List ℕ) → w < 4294967296 → word (bytes4 w ++ t) ≡ w
+unfolding word
+word-bytes4 w t lt = omega
+
+pub window-bytes4 : (w : ℕ) (t : List ℕ) → w < 4294967296 → window (bytes4 w ++ t) ≡ w * 4294967296 + window t / 4294967296
+unfolding window
+window-bytes4 w t lt = omega (word-bytes4 w t lt, word-lt (drop 4 t))
+
+pub window-lt : (s : List ℕ) → window s ≤ FULL
+unfolding window
+window-lt s = omega (word-lt s, word-lt (drop 4 s))
+
+-- The window after 4 bytes have left.
+pub window-drop : (s : List ℕ) → window (drop 4 s) ≡ window s % 4294967296 * 4294967296 + word (drop 4 (drop 4 s))
+unfolding window
+window-drop s = omega (word-lt s, word-lt (drop 4 s))
+
+-- ---- settling
+
+-- How far apart the bounds are at least, with f rounds left. A round makes the gap 2^32 times wider and 2^32 - 1 more, so after two
+-- of them the bounds are as far apart as they can be.
+pub bound : ℕ → ℕ
+bound zero = 18446744073709551615
+bound (suc zero) = 4294967295
+bound (suc (suc f)) = 0
+
+pub bound-step : (f : ℕ) → bound f ≤ bound (suc f) * 4294967296 + 4294967295
+unfolding bound
+bound-step zero = omega
+bound-step (suc zero) = omega
+bound-step (suc (suc f)) = omega
+
+pub bound-zero : bound 0 ≡ FULL
+unfolding bound
+bound-zero = refl
+
+pub bound-two : bound 2 ≡ 0
+unfolding bound
+bound-two = refl
+
+pub shift-keeps : (y1 y2 : ℕ) → y1 ≤ y2 → top y1 ≡ top y2 →
+    (low_in y1 ≤ high_in y2) × (high_in y2 ≤ FULL) × (high_in y2 - low_in y1 ≡ (y2 - y1) * 4294967296 + 4294967295)
+shift-keeps y1 y2 le eq = omega
+
+-- What a cut has to do with the bounds that it came from: whatever stream has its window within the new bounds has it within the old
+-- ones once the bytes that left are put before it, and the decoder finds it again by moving on by as many.
+pub record Settles (y1 y2 : ℕ) (c : Cut) : Type 0 where
+  pub range : Range c.lo c.hi
+  pub fits : (t : List ℕ) → c.lo ≤ window t → window t ≤ c.hi → (y1 ≤ window (c.out ++ t)) × (window (c.out ++ t) ≤ y2)
+  pub long : length c.out ≡ 4 * c.words
+
+pub settle-settles : (f y1 y2 : ℕ) → y1 ≤ y2 → y2 ≤ FULL → bound f ≤ y2 - y1 → Settles y1 y2 (settle f y1 y2)
+unfolding settle
+settle-settles zero y1 y2 le lt bd =
+    record { range = omega bound-zero; fits = λ t a b. (a, b); long = refl }
+settle-settles (suc f) y1 y2 le lt bd =
+    go (eqb (top y1) (top y2)) refl (settle f (low_in y1) (high_in y2)) (settle-settles f (low_in y1) (high_in y2))
+  where
+    go : (e : Bool) → eqb (top y1) (top y2) ≡ e → (c : Cut) →
+        (low_in y1 ≤ high_in y2 → high_in y2 ≤ FULL → bound f ≤ high_in y2 - low_in y1 → Settles (low_in y1) (high_in y2) c) →
+        Settles y1 y2 (cond e (after (top y2) c) (stay y1 y2))
+    go true h c ih =
+        let eq : top y1 ≡ top y2 = (eqb-eq-true_iff (top y1) (top y2)).0 h in
+        let sk = shift-keeps y1 y2 le eq in
+        let i = ih sk.0 sk.1 (omega (bound-step f, sk.2, bd)) in
+        record {
+          range = i.range;
+          fits = λ t a b.
+            let w = i.fits t a b in
+            omega (window-bytes4 (top y2) (c.out ++ t) (omega lt), w.0, w.1, eq);
+          long = omega i.long;
+        }
+    go false h c ih =
+        let ne : top y1 ≢ top y2 = (eqb-eq-false_iff (top y1) (top y2)).0 h in
+        record { range = omega ne; fits = λ t a b. (a, b); long = refl }
+
+pub cut-settles : (y1 y2 : ℕ) → y1 ≤ y2 → y2 ≤ FULL → Settles y1 y2 (cut y1 y2)
+cut-settles y1 y2 le lt = settle-settles 2 y1 y2 le lt (omega bound-two)
+
+pub moves : (y1 y2 : ℕ) (c : Cut) → Settles y1 y2 c → (t : List ℕ) → drop (4 * c.words) (c.out ++ t) ≡ t
+moves y1 y2 c s t = ap (λ n. drop n (c.out ++ t)) (sym s.long) ∙ drop_left c.out t
+
+-- ---- a bit
+
+-- The bound that splits [x1, x2] in the proportion p / 4096: a 1 takes [x1, mid].
+abbrev pub mid : ℕ → ℕ → ℕ → ℕ
+mid x1 x2 p = x1 + (x2 - x1) / 4096 * p
+
+abbrev pub lo_of : ℕ → ℕ → ℕ → Bool → ℕ
+lo_of x1 x2 p b = cond b x1 (suc (mid x1 x2 p))
+
+abbrev pub hi_of : ℕ → ℕ → ℕ → Bool → ℕ
+hi_of x1 x2 p b = cond b (mid x1 x2 p) x2
+
+abbrev pub cut_bit : ℕ → ℕ → ℕ → Bool → Cut
+cut_bit x1 x2 p b = cut (lo_of x1 x2 p b) (hi_of x1 x2 p b)
+
+pub mid-bounds : (x1 x2 p : ℕ) → x1 < x2 → p < 4096 → (x1 ≤ mid x1 x2 p) × (mid x1 x2 p < x2)
+mid-bounds x1 x2 p lt pl =
+    let q : (x2 - x1) / 4096 * p ≤ (x2 - x1) / 4096 * 4095 = grind in
+    omega (q, lt)
+
+pub bit-bounds : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 4096 →
+    (x1 ≤ lo_of x1 x2 p b) × (lo_of x1 x2 p b ≤ hi_of x1 x2 p b) × (hi_of x1 x2 p b ≤ x2)
+bit-bounds x1 x2 p true r pl = let mb = mid-bounds x1 x2 p (omega r) pl in omega mb
+bit-bounds x1 x2 p false r pl = let mb = mid-bounds x1 x2 p (omega r) pl in omega mb
+
+-- What the decoder gets from a step: a value, how many times 4 bytes it moves on by, and the bounds after it.
+pub record Got : Type 0 where
+  pub v : ℕ
+  pub words : ℕ
+  pub lo : ℕ
+  pub hi : ℕ
+
+abbrev pub num : Bool → ℕ
+num b = cond b 1 0
+
+abbrev pub got : ℕ → Cut → Got
+got v c = record { v = v; words = c.words; lo = c.lo; hi = c.hi }
+
+abbrev pub read_bit : ℕ → ℕ → ℕ → List ℕ → Bool
+read_bit x1 x2 p s = leb (window s) (mid x1 x2 p)
+
+abbrev pub got_bit : ℕ → ℕ → ℕ → List ℕ → Got
+got_bit x1 x2 p s = got (num (read_bit x1 x2 p s)) (cut_bit x1 x2 p (read_bit x1 x2 p s))
+
+-- That the decoder's step `g`, from the bounds [x1, x2], undoes the encoder's step `c`, which coded v: whatever stream has its window
+-- within the new bounds, the bytes of the step before it make one with its window in the old ones, and from that one the decoder gets v,
+-- the same bounds, and the stream that followed.
+pub record Undoes (x1 x2 : ℕ) (c : Cut) (v : ℕ) (g : List ℕ → Got) : Type 0 where
+  pub range : Range c.lo c.hi
+  pub fits : (t : List ℕ) → c.lo ≤ window t → window t ≤ c.hi → (x1 ≤ window (c.out ++ t)) × (window (c.out ++ t) ≤ x2)
+  pub gets : (t : List ℕ) → c.lo ≤ window t → window t ≤ c.hi → g (c.out ++ t) ≡ got v c
+  pub moves : (t : List ℕ) → drop (4 * c.words) (c.out ++ t) ≡ t
+  pub long : length c.out ≡ 4 * c.words
+
+pub bit-reads : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 4096 → (s : List ℕ) →
+    lo_of x1 x2 p b ≤ window s → window s ≤ hi_of x1 x2 p b → read_bit x1 x2 p s ≡ b
+bit-reads x1 x2 p true r pl s a z = (leb-eq-true_iff _ _).1 z
+bit-reads x1 x2 p false r pl s a z = (leb-eq-false_iff _ _).1 a
+
+pub bit-undoes : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 4096 →
+    Undoes x1 x2 (cut_bit x1 x2 p b) (num b) (got_bit x1 x2 p)
+bit-undoes x1 x2 p b r pl =
+    let bb = bit-bounds x1 x2 p b r pl in
+    let c = cut_bit x1 x2 p b in
+    let s : Settles (lo_of x1 x2 p b) (hi_of x1 x2 p b) c = cut-settles _ _ bb.1 (omega (bb.2, r.1)) in
+    record {
+      range = s.range;
+      fits = λ t a z. let w = s.fits t a z in omega (w.0, w.1, bb.0, bb.2);
+      gets = λ t a z.
+        let w = s.fits t a z in
+        ap (λ e. got (num e) (cut_bit x1 x2 p e)) (bit-reads x1 x2 p b r pl (c.out ++ t) w.0 w.1);
+      moves = moves _ _ c s;
+      long = s.long;
+    }
+
+-- ---- several bits in a row, each with p = 2048
+
+abbrev pub join : Cut → Cut → Cut
+join a b = record { out = a.out ++ b.out; words = a.words + b.words; lo = b.lo; hi = b.hi }
+
+-- Bit n of v.
+abbrev pub bit_of : ℕ → ℕ → Bool
+bit_of v n = eqb (v / 2 ^ n % 2) 1
+
+-- The lowest n bits of v, the highest of them first.
+pub cut_bits : ℕ → ℕ → ℕ → ℕ → Cut
+cut_bits zero v x1 x2 = stay x1 x2
+cut_bits (suc n) v x1 x2 =
+    join (cut_bit x1 x2 2048 (bit_of v n))
+      (cut_bits n v (cut_bit x1 x2 2048 (bit_of v n)).lo (cut_bit x1 x2 2048 (bit_of v n)).hi)
+
+abbrev pub on : Got → Got → Got
+on a b = record { v = b.v; words = a.words + b.words; lo = b.lo; hi = b.hi }
+
+-- n bits more, after those that made `acc`.
+pub got_bits : ℕ → ℕ → ℕ → ℕ → List ℕ → Got
+got_bits zero acc x1 x2 s = record { v = acc; words = 0; lo = x1; hi = x2 }
+got_bits (suc n) acc x1 x2 s =
+    on (got_bit x1 x2 2048 s)
+      (got_bits n (acc * 2 + (got_bit x1 x2 2048 s).v) (got_bit x1 x2 2048 s).lo (got_bit x1 x2 2048 s).hi
+        (drop (4 * (got_bit x1 x2 2048 s).words) s))
+
+-- What the lowest n bits of v make after `acc`.
+pub value : ℕ → ℕ → ℕ → ℕ
+value zero v acc = acc
+value (suc n) v acc = value n v (acc * 2 + num (bit_of v n))
+
+pub bits-undoes : (n v acc x1 x2 : ℕ) → Range x1 x2 → Undoes x1 x2 (cut_bits n v x1 x2) (value n v acc) (got_bits n acc x1 x2)
+unfolding cut_bits got_bits value
+bits-undoes zero v acc x1 x2 r =
+    record { range = r; fits = λ t a z. (a, z); gets = λ t a z. refl; moves = λ t. refl; long = refl }
+bits-undoes (suc n) v acc x1 x2 r =
+    let b = bit_of v n in
+    let c = cut_bit x1 x2 2048 b in
+    let u : Undoes x1 x2 c (num b) (got_bit x1 x2 2048) = bit-undoes x1 x2 2048 b r omega in
+    let d = cut_bits n v c.lo c.hi in
+    let i : Undoes c.lo c.hi d (value n v (acc * 2 + num b)) (got_bits n (acc * 2 + num b) c.lo c.hi) =
+          bits-undoes n v (acc * 2 + num b) c.lo c.hi u.range in
+    record {
+      range = i.range;
+      fits = λ t a z.
+        let w = i.fits t a z in
+        rw (append_assoc c.out d.out t) (u.fits (d.out ++ t) w.0 w.1);
+      gets = λ t a z.
+        let w = i.fits t a z in
+        let s = c.out ++ (d.out ++ t) in
+        ap (λ k. got_bits (suc n) acc x1 x2 k) (append_assoc c.out d.out t)
+          ∙ ap (λ g. on g (got_bits n (acc * 2 + g.v) g.lo g.hi (drop (4 * g.words) s))) (u.gets (d.out ++ t) w.0 w.1)
+          ∙ ap (λ k. on (got (num b) c) (got_bits n (acc * 2 + num b) c.lo c.hi k)) (u.moves (d.out ++ t))
+          ∙ ap (λ g. on (got (num b) c) g) (i.gets t a z);
+      moves = λ t.
+        rw (append_assoc c.out d.out t)
+          (ap (λ k. drop k (c.out ++ (d.out ++ t))) (let e : 4 * (c.words + d.words) ≡ 4 * c.words + 4 * d.words = omega in e)
+            ∙ sym (drop-drop (4 * d.words) (4 * c.words) (c.out ++ (d.out ++ t)))
+            ∙ ap (λ s. drop (4 * d.words) s) (u.moves (d.out ++ t))
+            ∙ i.moves t);
+      long = omega (length-append c.out d.out, u.long, i.long);
+    }
+
+-- ---- a byte of which nothing is known
+
+abbrev pub part : ℕ → ℕ → ℕ
+part x1 x2 = (x2 - x1) / 256
+
+-- A 256th of the range is each value's. If the bounds are closer than that, on both sides of a multiple of 2^32, it goes bit by bit.
+pub cut_byte : ℕ → ℕ → ℕ → Cut
+cut_byte v x1 x2 =
+    cond (eqb (part x1 x2) 0) (cut_bits 8 v x1 x2)
+      (cut (x1 + part x1 x2 * v) (x1 + part x1 x2 * v + (part x1 x2 - 1)))
+
+-- Whose part x lies in. In damaged streams x may lie anywhere, and that is somebody's too.
+abbrev pub whose : ℕ → ℕ → ℕ → ℕ
+whose x1 x2 x = cond (ltb x x1) 255 (min 255 ((x - x1) / part x1 x2))
+
+pub got_byte : ℕ → ℕ → List ℕ → Got
+got_byte x1 x2 s =
+    cond (eqb (part x1 x2) 0) (got_bits 8 0 x1 x2 s)
+      (got (whose x1 x2 (window s))
+        (cut (x1 + part x1 x2 * whose x1 x2 (window s)) (x1 + part x1 x2 * whose x1 x2 (window s) + (part x1 x2 - 1))))
+
+pub num-bit : (x : ℕ) → num (eqb (x % 2) 1) ≡ x % 2
+num-bit x = grind
+
+pub value-byte : (v : ℕ) → v < 256 → value 8 v 0 ≡ v
+unfolding value
+value-byte v lt =
+    omega (lt, num-bit (v / 128), num-bit (v / 64), num-bit (v / 32), num-bit (v / 16), num-bit (v / 8), num-bit (v / 4),
+           num-bit (v / 2), num-bit (v / 1))
+
+pub quotient : (q d v : ℕ) → 0 < d → d * v ≤ q → q < d * v + d → q / d ≡ v
+quotient q d v ps a z =
+    let lower : v ≤ q / d = (le-div_iff_mul-le {k = d} {x = v} {y = q} ps).1 (omega a) in
+    let cases : (q / d < suc v) ⊎ (suc v ≤ q / d) = omega in
+    let upper : q / d < suc v = elim cases [
+          | inl h ↦ h
+          | inr h ↦
+              let more : suc v * d ≤ q = (le-div_iff_mul-le {k = d} {x = suc v} {y = q} ps).0 h in
+              absurd (omega (more, z))
+          ] in
+    omega (lower, upper)
+
+pub byte-bounds : (x1 x2 v : ℕ) → Range x1 x2 → v < 256 → 0 < part x1 x2 →
+    x1 + part x1 x2 * v + (part x1 x2 - 1) ≤ x2
+byte-bounds x1 x2 v r lt ps =
+    let q : part x1 x2 * v ≤ part x1 x2 * 255 = grind in
+    omega (q, ps, r)
+
+pub whose-is : (x1 x2 v x : ℕ) → v < 256 → 0 < part x1 x2 → x1 + part x1 x2 * v ≤ x → x ≤ x1 + part x1 x2 * v + (part x1 x2 - 1) →
+    whose x1 x2 x ≡ v
+whose-is x1 x2 v x lt ps a z =
+    let q : (x - x1) / part x1 x2 ≡ v = quotient (x - x1) (part x1 x2) v ps (omega a) (omega (a, z, ps)) in
+    let e : ltb x x1 ≡ false = (ltb-eq-false_iff x x1).1 (omega a) in
+    rw (e, q) (omega lt)
+
+pub byte-undoes : (x1 x2 v : ℕ) → Range x1 x2 → v < 256 → Undoes x1 x2 (cut_byte v x1 x2) v (got_byte x1 x2)
+unfolding cut_byte got_byte
+byte-undoes x1 x2 v r lt = go (eqb (part x1 x2) 0) refl
+  where
+    go : (e : Bool) → eqb (part x1 x2) 0 ≡ e →
+        Undoes x1 x2 (cond e (cut_bits 8 v x1 x2) (cut (x1 + part x1 x2 * v) (x1 + part x1 x2 * v + (part x1 x2 - 1)))) v
+          (λ s. cond e (got_bits 8 0 x1 x2 s)
+            (got (whose x1 x2 (window s))
+              (cut (x1 + part x1 x2 * whose x1 x2 (window s)) (x1 + part x1 x2 * whose x1 x2 (window s) + (part x1 x2 - 1)))))
+    go true h = subst (λ w. Undoes x1 x2 (cut_bits 8 v x1 x2) w (got_bits 8 0 x1 x2)) (value-byte v lt) (bits-undoes 8 v 0 x1 x2 r)
+    go false h =
+        let ps : 0 < part x1 x2 = omega ((eqb-eq-false_iff (part x1 x2) 0).0 h) in
+        let lo = x1 + part x1 x2 * v in
+        let hi = x1 + part x1 x2 * v + (part x1 x2 - 1) in
+        let bb : hi ≤ x2 = byte-bounds x1 x2 v r lt ps in
+        let s : Settles lo hi (cut lo hi) = cut-settles lo hi omega (omega (bb, r.1)) in
+        record {
+          range = s.range;
+          fits = λ t a z. let w = s.fits t a z in omega (w.0, w.1, bb);
+          gets = λ t a z.
+            let w = s.fits t a z in
+            ap (λ n. got n (cut (x1 + part x1 x2 * n) (x1 + part x1 x2 * n + (part x1 x2 - 1))))
+              (whose-is x1 x2 v (window ((cut lo hi).out ++ t)) lt ps w.0 w.1);
+          moves = moves _ _ (cut lo hi) s;
+          long = s.long;
+        }
+
+-- ---- the end of a stream
+
+-- The least multiple of u that isn't below x, or a small one if that is beyond 64 bits.
+abbrev pub up_to : ℕ → ℕ → ℕ
+up_to x u = (x + (u - 1)) % 18446744073709551616 / u * u
+
+abbrev pub within : ℕ → ℕ → ℕ → Bool
+within x1 x2 u = cond (leb x1 (up_to x1 u)) (leb (up_to x1 u) x2) false
+
+abbrev pub upper : ℕ → ℕ → ℕ
+upper v u = v / u % 256
+
+-- As few bytes as leave the decoder, which reads zeros after them, within the bounds.
+pub end : ℕ → ℕ → List ℕ
+end x1 x2 =
+    cond (within x1 x2 72057594037927936) (upper (up_to x1 72057594037927936) 72057594037927936 ∷ [])
+      (cond (within x1 x2 281474976710656)
+        (upper (up_to x1 281474976710656) 72057594037927936 ∷ upper (up_to x1 281474976710656) 281474976710656 ∷ [])
+        (cond (within x1 x2 1099511627776)
+          (upper (up_to x1 1099511627776) 72057594037927936 ∷ upper (up_to x1 1099511627776) 281474976710656
+            ∷ upper (up_to x1 1099511627776) 1099511627776 ∷ [])
+          (upper (up_to x1 4294967296) 72057594037927936 ∷ upper (up_to x1 4294967296) 281474976710656
+            ∷ upper (up_to x1 4294967296) 1099511627776 ∷ upper (up_to x1 4294967296) 4294967296 ∷ [])))
+
+-- Four bytes always do, since the bounds differ in their upper 32 bits. So C's loop, which would go on to 8, never gets beyond 4.
+pub four-do : (x1 x2 : ℕ) → Range x1 x2 → (x1 ≤ up_to x1 4294967296) × (up_to x1 4294967296 ≤ x2)
+four-do x1 x2 r = omega r
+
+pub within-is : (x1 x2 u : ℕ) → within x1 x2 u ≡ true → (x1 ≤ up_to x1 u) × (up_to x1 u ≤ x2)
+within-is x1 x2 u h = go (leb x1 (up_to x1 u)) refl h
+  where
+    go : (e : Bool) → leb x1 (up_to x1 u) ≡ e → cond e (leb (up_to x1 u) x2) false ≡ true → (x1 ≤ up_to x1 u) × (up_to x1 u ≤ x2)
+    go true l h' = ((leb-eq-true_iff x1 (up_to x1 u)).0 l, (leb-eq-true_iff (up_to x1 u) x2).0 h')
+    go false l h' = absurd (false≢true h')
+
+abbrev pub Between : ℕ → ℕ → List ℕ → Type 0
+Between x1 x2 s = (x1 ≤ window s) × (window s ≤ x2)
+
+pub choose : (x1 x2 : ℕ) (e : Bool) (s t : List ℕ) → (e ≡ true → Between x1 x2 s) → Between x1 x2 t → Between x1 x2 (cond e s t)
+choose x1 x2 true s t f g = f refl
+choose x1 x2 false s t f g = g
+
+pub window-one : (v : ℕ) → v ≤ FULL → v % 72057594037927936 ≡ 0 → window (upper v 72057594037927936 ∷ []) ≡ v
+unfolding window word
+window-one v lt m = omega
+
+pub window-two : (v : ℕ) → v ≤ FULL → v % 281474976710656 ≡ 0 →
+    window (upper v 72057594037927936 ∷ upper v 281474976710656 ∷ []) ≡ v
+unfolding window word
+window-two v lt m = omega
+
+pub window-three : (v : ℕ) → v ≤ FULL → v % 1099511627776 ≡ 0 →
+    window (upper v 72057594037927936 ∷ upper v 281474976710656 ∷ upper v 1099511627776 ∷ []) ≡ v
+unfolding window word
+window-three v lt m = omega
+
+pub window-four : (v : ℕ) → v ≤ FULL → v % 4294967296 ≡ 0 →
+    window (upper v 72057594037927936 ∷ upper v 281474976710656 ∷ upper v 1099511627776 ∷ upper v 4294967296 ∷ []) ≡ v
+unfolding window word
+window-four v lt m = omega
+
+-- The decoder gets everything back from as few bytes as `end` writes: its window lies within the bounds.
+pub end-fits : (x1 x2 : ℕ) → Range x1 x2 → Between x1 x2 (end x1 x2)
+unfolding end
+end-fits x1 x2 r =
+    choose x1 x2 _ _ _
+      (λ h. let w = within-is x1 x2 72057594037927936 h in omega (w, window-one (up_to x1 72057594037927936) omega omega))
+      (choose x1 x2 _ _ _
+        (λ h. let w = within-is x1 x2 281474976710656 h in omega (w, window-two (up_to x1 281474976710656) omega omega))
+        (choose x1 x2 _ _ _
+          (λ h. let w = within-is x1 x2 1099511627776 h in omega (w, window-three (up_to x1 1099511627776) omega omega))
+          (omega (four-do x1 x2 r, window-four (up_to x1 4294967296) omega omega))))
+
+pub end-length : (x1 x2 : ℕ) → (1 ≤ length (end x1 x2)) × (length (end x1 x2) ≤ 4)
+unfolding end
+end-length x1 x2 = grind
+
+-- ---- any steps, for any predictor
+
+-- What the next step is: a bit that is 1 with probability p / 4096, or a byte of which nothing is known.
+pub data Kind : Type 0 where
+  bit : ℕ → Kind
+  byte : Kind
+
+-- p = 4096 isn't allowed: see `no-room`.
+abbrev pub Sound : Kind → Type 0
+Sound (bit p) = p < 4096
+Sound byte = Unit {0}
+
+-- The values that a step can have.
+abbrev pub Holds : Kind → ℕ → Type 0
+Holds (bit p) v = v < 2
+Holds byte v = v < 256
+
+abbrev pub cut_of : Kind → ℕ → ℕ → ℕ → Cut
+cut_of (bit p) v x1 x2 = cut_bit x1 x2 p (eqb v 1)
+cut_of byte v x1 x2 = cut_byte v x1 x2
+
+abbrev pub got_of : Kind → ℕ → ℕ → List ℕ → Got
+got_of (bit p) x1 x2 s = got_bit x1 x2 p s
+got_of byte x1 x2 s = got_byte x1 x2 s
+
+pub undoes : (k : Kind) (v x1 x2 : ℕ) → Sound k → Holds k v → Range x1 x2 → Undoes x1 x2 (cut_of k v x1 x2) v (got_of k x1 x2)
+undoes (bit p) v x1 x2 pl lt r =
+    let e : num (eqb v 1) ≡ v = grind in
+    subst (λ w. Undoes x1 x2 (cut_bit x1 x2 p (eqb v 1)) w (got_bit x1 x2 p)) e (bit-undoes x1 x2 p (eqb v 1) r pl)
+undoes byte v x1 x2 pl lt r = byte-undoes x1 x2 v r lt
+
+-- A predictor says what the next step is, from the values of the steps before.
+abbrev pub Predictor : Type 0
+Predictor = List ℕ → Kind
+
+abbrev pub AllSound : Predictor → Type 0
+AllSound m = (h : List ℕ) → Sound (m h)
+
+-- That each value is one that its step can have.
+abbrev pub Follows : Predictor → List ℕ → List ℕ → Type 0
+Follows m h [] = Unit {0}
+Follows m h (v ∷ vs) = Holds (m h) v × Follows m (h ++ [ v ]) vs
+
+-- What the encoder writes from the bounds [x1, x2] on, for the values vs after those in h.
+pub enc : Predictor → List ℕ → List ℕ → ℕ → ℕ → List ℕ
+enc m h [] x1 x2 = end x1 x2
+enc m h (v ∷ vs) x1 x2 =
+    (cut_of (m h) v x1 x2).out ++ enc m (h ++ [ v ]) vs (cut_of (m h) v x1 x2).lo (cut_of (m h) v x1 x2).hi
+
+-- The next n values from the bounds [x1, x2], with the stream s at the window.
+pub dec : Predictor → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+dec m h zero x1 x2 s = []
+dec m h (suc n) x1 x2 s =
+    (got_of (m h) x1 x2 s).v
+      ∷ dec m (h ++ [ (got_of (m h) x1 x2 s).v ]) n (got_of (m h) x1 x2 s).lo (got_of (m h) x1 x2 s).hi
+          (drop (4 * (got_of (m h) x1 x2 s).words) s)
+
+abbrev pub encode : Predictor → List ℕ → List ℕ
+encode m vs = enc m [] vs 0 FULL
+
+abbrev pub decode : Predictor → ℕ → List ℕ → List ℕ
+decode m n s = dec m [] n 0 FULL s
+
+-- ---- the round trip
+
+pub enc-fits : (m : Predictor) → AllSound m → (vs h : List ℕ) (x1 x2 : ℕ) → Range x1 x2 → Follows m h vs →
+    Between x1 x2 (enc m h vs x1 x2)
+unfolding enc
+enc-fits m ms [] h x1 x2 r f = end-fits x1 x2 r
+enc-fits m ms (v ∷ vs) h x1 x2 r f =
+    let c = cut_of (m h) v x1 x2 in
+    let u : Undoes x1 x2 c v (got_of (m h) x1 x2) = undoes (m h) v x1 x2 (ms h) f.0 r in
+    let i = enc-fits m ms vs (h ++ [ v ]) c.lo c.hi u.range f.1 in
+    u.fits (enc m (h ++ [ v ]) vs c.lo c.hi) i.0 i.1
+
+pub round : (m : Predictor) → AllSound m → (vs h : List ℕ) (x1 x2 : ℕ) → Range x1 x2 → Follows m h vs →
+    dec m h (length vs) x1 x2 (enc m h vs x1 x2) ≡ vs
+unfolding enc dec
+round m ms [] h x1 x2 r f = refl
+round m ms (v ∷ vs) h x1 x2 r f =
+    let c = cut_of (m h) v x1 x2 in
+    let u : Undoes x1 x2 c v (got_of (m h) x1 x2) = undoes (m h) v x1 x2 (ms h) f.0 r in
+    let t = enc m (h ++ [ v ]) vs c.lo c.hi in
+    let i = enc-fits m ms vs (h ++ [ v ]) c.lo c.hi u.range f.1 in
+    ap (λ g. g.v ∷ dec m (h ++ [ g.v ]) (length vs) g.lo g.hi (drop (4 * g.words) (c.out ++ t))) (u.gets t i.0 i.1)
+      ∙ ap (λ s. v ∷ dec m (h ++ [ v ]) (length vs) c.lo c.hi s) (u.moves t)
+      ∙ ap (λ l. v ∷ l) (round m ms vs (h ++ [ v ]) c.lo c.hi u.range f.1)
+
+pub full-range : Range 0 FULL
+full-range = omega
+
+-- The round trip: decoding as many steps as were encoded gives back their values, for any predictor and any mix of bits and bytes.
+pub round_trip : (m : Predictor) → AllSound m → (vs : List ℕ) → Follows m [] vs → decode m (length vs) (encode m vs) ≡ vs
+round_trip m ms vs f = round m ms vs [] 0 FULL full-range f
+
+-- ---- an undamaged stream is never called damaged
+
+-- How many times 4 bytes the decoder moves on by in n steps.
+pub moved : Predictor → List ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ
+moved m h zero x1 x2 s = 0
+moved m h (suc n) x1 x2 s =
+    (got_of (m h) x1 x2 s).words
+      + moved m (h ++ [ (got_of (m h) x1 x2 s).v ]) n (got_of (m h) x1 x2 s).lo (got_of (m h) x1 x2 s).hi
+          (drop (4 * (got_of (m h) x1 x2 s).words) s)
+
+pub moved-less : (m : Predictor) → AllSound m → (vs h : List ℕ) (x1 x2 n : ℕ) → Range x1 x2 → Follows m h vs → n ≤ length vs →
+    4 * moved m h n x1 x2 (enc m h vs x1 x2) + 1 ≤ length (enc m h vs x1 x2)
+unfolding enc moved
+moved-less m ms [] h x1 x2 zero r f le = omega (end-length x1 x2)
+moved-less m ms [] h x1 x2 (suc n) r f le = absurd omega
+moved-less m ms (v ∷ vs) h x1 x2 zero r f le =
+    let c = cut_of (m h) v x1 x2 in
+    let u : Undoes x1 x2 c v (got_of (m h) x1 x2) = undoes (m h) v x1 x2 (ms h) f.0 r in
+    let i = moved-less m ms vs (h ++ [ v ]) c.lo c.hi zero u.range f.1 omega in
+    omega (i, length-append c.out (enc m (h ++ [ v ]) vs c.lo c.hi))
+moved-less m ms (v ∷ vs) h x1 x2 (suc n) r f le =
+    let c = cut_of (m h) v x1 x2 in
+    let u : Undoes x1 x2 c v (got_of (m h) x1 x2) = undoes (m h) v x1 x2 (ms h) f.0 r in
+    let t = enc m (h ++ [ v ]) vs c.lo c.hi in
+    let i = moved-less m ms vs (h ++ [ v ]) c.lo c.hi n u.range f.1 (omega le) in
+    let b = enc-fits m ms vs (h ++ [ v ]) c.lo c.hi u.range f.1 in
+    let e : moved m h (suc n) x1 x2 (c.out ++ t) ≡ c.words + moved m (h ++ [ v ]) n c.lo c.hi t =
+          ap (λ g. g.words + moved m (h ++ [ g.v ]) n g.lo g.hi (drop (4 * g.words) (c.out ++ t))) (u.gets t b.0 b.1)
+            ∙ ap (λ s. c.words + moved m (h ++ [ v ]) n c.lo c.hi s) (u.moves t) in
+    omega (i, e, u.long, length-append c.out t)
+
+-- The decoder looks at 8 bytes at first, and calls a stream damaged once it has read more than 8 bytes beyond the end. In a stream
+-- as the encoder wrote it, it never gets further than 7 beyond.
+pub never_over : (m : Predictor) → AllSound m → (vs : List ℕ) (n : ℕ) → Follows m [] vs → n ≤ length vs →
+    8 + 4 * moved m [] n 0 FULL (encode m vs) ≤ length (encode m vs) + 7
+never_over m ms vs n f le = omega (moved-less m ms vs [] 0 FULL n full-range f le)
+
+-- p = 4096 would leave no room for a 0 where the bounds are a multiple of 4096 apart: the decoder would always see a 1.
+pub no-room : (x1 x2 : ℕ) → x1 < x2 → (x2 - x1) % 4096 ≡ 0 →
+    (hi_of x1 x2 4096 false < lo_of x1 x2 4096 false) × ((s : List ℕ) → window s ≤ x2 → read_bit x1 x2 4096 s ≡ true)
+no-room x1 x2 lt e =
+    let m : mid x1 x2 4096 ≡ x2 = omega in
+    (omega m, λ s le. (leb-eq-true_iff (window s) (mid x1 x2 4096)).1 (omega (m, le)))
+
+-- ---- the steps of the code's loops, in the code's own terms
+
+pub cut-next : (y1 y2 : ℕ) → y1 ≤ y2 → y2 ≤ FULL → top y1 ≡ top y2 → cut y1 y2 ≡ after (top y2) (cut (low_in y1) (high_in y2))
+unfolding settle
+cut-next y1 y2 le lt eq =
+    rw ((eqb-eq-true_iff (top y1) (top y2)).1 eq)
+      (ap (λ c. after (top y2) c) (once (low_in y1) (high_in y2) (omega (shift-keeps y1 y2 le eq)) (omega (shift-keeps y1 y2 le eq))))
+  where
+    once : (z1 z2 : ℕ) → 4294967295 ≤ z2 - z1 → z2 ≤ FULL → settle 1 z1 z2 ≡ settle 2 z1 z2
+    once z1 z2 gap lt' = go (eqb (top z1) (top z2)) refl
+      where
+        go : (e : Bool) → eqb (top z1) (top z2) ≡ e →
+            cond e (after (top z2) (stay (low_in z1) (high_in z2))) (stay z1 z2)
+              ≡ cond e (after (top z2) (settle 1 (low_in z1) (high_in z2))) (stay z1 z2)
+        go true h =
+            let t : top z1 ≡ top z2 = (eqb-eq-true_iff (top z1) (top z2)).0 h in
+            let ne : top (low_in z1) ≢ top (high_in z2) = λ t'. absurd (omega (t, gap, t')) in
+            rw ((eqb-eq-false_iff (top (low_in z1)) (top (high_in z2))).1 ne) refl
+        go false h = refl
+
+pub cut-stop : (y1 y2 : ℕ) → top y1 ≢ top y2 → cut y1 y2 ≡ stay y1 y2
+unfolding settle
+cut-stop y1 y2 ne = rw ((eqb-eq-false_iff (top y1) (top y2)).1 ne) refl
+
+pub cut_bits-stop : (v x1 x2 : ℕ) → cut_bits 0 v x1 x2 ≡ stay x1 x2
+unfolding cut_bits
+cut_bits-stop v x1 x2 = refl
+
+pub cut_bits-next : (n v x1 x2 : ℕ) → cut_bits (suc n) v x1 x2
+    ≡ join (cut_bit x1 x2 2048 (bit_of v n)) (cut_bits n v (cut_bit x1 x2 2048 (bit_of v n)).lo (cut_bit x1 x2 2048 (bit_of v n)).hi)
+unfolding cut_bits
+cut_bits-next n v x1 x2 = refl
+
+pub got_bits-stop : (acc x1 x2 : ℕ) (s : List ℕ) → got_bits 0 acc x1 x2 s ≡ record { v = acc; words = 0; lo = x1; hi = x2 }
+unfolding got_bits
+got_bits-stop acc x1 x2 s = refl
+
+pub got_bits-next : (n acc x1 x2 : ℕ) (s : List ℕ) → got_bits (suc n) acc x1 x2 s
+    ≡ on (got_bit x1 x2 2048 s)
+        (got_bits n (acc * 2 + (got_bit x1 x2 2048 s).v) (got_bit x1 x2 2048 s).lo (got_bit x1 x2 2048 s).hi
+          (drop (4 * (got_bit x1 x2 2048 s).words) s))
+unfolding got_bits
+got_bits-next n acc x1 x2 s = refl
+
+pub cut_byte-close : (v x1 x2 : ℕ) → part x1 x2 ≡ 0 → cut_byte v x1 x2 ≡ cut_bits 8 v x1 x2
+unfolding cut_byte
+cut_byte-close v x1 x2 e = rw ((eqb-eq-true_iff (part x1 x2) 0).1 e) refl
+
+pub cut_byte-wide : (v x1 x2 : ℕ) → part x1 x2 ≢ 0 →
+    cut_byte v x1 x2 ≡ cut (x1 + part x1 x2 * v) (x1 + part x1 x2 * v + (part x1 x2 - 1))
+unfolding cut_byte
+cut_byte-wide v x1 x2 ne = rw ((eqb-eq-false_iff (part x1 x2) 0).1 ne) refl
+
+pub got_byte-close : (x1 x2 : ℕ) (s : List ℕ) → part x1 x2 ≡ 0 → got_byte x1 x2 s ≡ got_bits 8 0 x1 x2 s
+unfolding got_byte
+got_byte-close x1 x2 s e = rw ((eqb-eq-true_iff (part x1 x2) 0).1 e) refl
+
+pub got_byte-wide : (x1 x2 : ℕ) (s : List ℕ) → part x1 x2 ≢ 0 → got_byte x1 x2 s
+    ≡ got (whose x1 x2 (window s))
+        (cut (x1 + part x1 x2 * whose x1 x2 (window s)) (x1 + part x1 x2 * whose x1 x2 (window s) + (part x1 x2 - 1)))
+unfolding got_byte
+got_byte-wide x1 x2 s ne = rw ((eqb-eq-false_iff (part x1 x2) 0).1 ne) refl
+
+pub within-true : (x1 x2 u : ℕ) → x1 ≤ up_to x1 u → up_to x1 u ≤ x2 → within x1 x2 u ≡ true
+within-true x1 x2 u a z = rw ((leb-eq-true_iff x1 (up_to x1 u)).1 a) ((leb-eq-true_iff (up_to x1 u) x2).1 z)
+
+pub within-false : (x1 x2 u : ℕ) → (up_to x1 u < x1) ⊎ (x2 < up_to x1 u) → within x1 x2 u ≡ false
+within-false x1 x2 u (inl l) = rw ((leb-eq-false_iff x1 (up_to x1 u)).1 l) refl
+within-false x1 x2 u (inr g) = go (leb x1 (up_to x1 u))
+  where
+    go : (e : Bool) → cond e (leb (up_to x1 u) x2) false ≡ false
+    go true = (leb-eq-false_iff (up_to x1 u) x2).1 g
+    go false = refl
+
+pub end-one : (x1 x2 : ℕ) → within x1 x2 72057594037927936 ≡ true →
+    end x1 x2 ≡ upper (up_to x1 72057594037927936) 72057594037927936 ∷ []
+unfolding end
+end-one x1 x2 a = rw a refl
+
+pub end-two : (x1 x2 : ℕ) → within x1 x2 72057594037927936 ≡ false → within x1 x2 281474976710656 ≡ true →
+    end x1 x2 ≡ upper (up_to x1 281474976710656) 72057594037927936 ∷ upper (up_to x1 281474976710656) 281474976710656 ∷ []
+unfolding end
+end-two x1 x2 a b = rw (a, b) refl
+
+pub end-three : (x1 x2 : ℕ) → within x1 x2 72057594037927936 ≡ false → within x1 x2 281474976710656 ≡ false →
+    within x1 x2 1099511627776 ≡ true →
+    end x1 x2 ≡ upper (up_to x1 1099511627776) 72057594037927936 ∷ upper (up_to x1 1099511627776) 281474976710656
+      ∷ upper (up_to x1 1099511627776) 1099511627776 ∷ []
+unfolding end
+end-three x1 x2 a b c = rw (a, b, c) refl
+
+pub end-four : (x1 x2 : ℕ) → within x1 x2 72057594037927936 ≡ false → within x1 x2 281474976710656 ≡ false →
+    within x1 x2 1099511627776 ≡ false →
+    end x1 x2 ≡ upper (up_to x1 4294967296) 72057594037927936 ∷ upper (up_to x1 4294967296) 281474976710656
+      ∷ upper (up_to x1 4294967296) 1099511627776 ∷ upper (up_to x1 4294967296) 4294967296 ∷ []
+unfolding end
+end-four x1 x2 a b c = rw (a, b, c) refl
+
+-- ---- the stream as the decoder reads it
+
+pub word-past : (pos : ℕ) (s : List ℕ) → length s ≤ pos → word (drop pos s) ≡ 0
+unfolding word
+word-past pos s le = rw (drop_of_length-le s le) refl
+
+pub word-is : (pos : ℕ) (s : List ℕ) (a b c d : ℕ) → a ≡ get_or s pos 0 → a < 256 → b ≡ get_or s (pos + 1) 0 → b < 256 →
+    c ≡ get_or s (pos + 2) 0 → c < 256 → d ≡ get_or s (pos + 3) 0 → d < 256 →
+    word (drop pos s) ≡ a * 16777216 + b * 65536 + c * 256 + d
+unfolding word
+word-is pos s a b c d ea la eb lb ec lc ed ld =
+    omega (get_or-drop pos s 0 0, ap (λ n. get_or s n 0) (let e : pos + 0 ≡ pos = omega in e), get_or-drop pos s 1 0, get_or-drop pos s 2 0, get_or-drop pos s 3 0,
+           ea, la, eb, lb, ec, lc, ed, ld)
+
+pub window-start : (s : List ℕ) → window s ≡ word (drop 0 s) * 4294967296 + word (drop 4 s)
+unfolding window
+window-start s = refl
+
+-- The window once 4 bytes have left, by the position of the byte after it.
+pub window-ahead : (pos : ℕ) (s : List ℕ) → 8 ≤ pos →
+    window (drop 4 (drop (pos - 8) s)) ≡ window (drop (pos - 8) s) % 4294967296 * 4294967296 + word (drop pos s)
+window-ahead pos s le =
+    window-drop (drop (pos - 8) s)
+      ∙ ap (λ l. window (drop (pos - 8) s) % 4294967296 * 4294967296 + word l)
+          (ap (λ l. drop 4 l) (drop-drop 4 (pos - 8) s) ∙ drop-drop 4 (pos - 8 + 4) s
+            ∙ ap (λ n. drop n s) (let e : pos - 8 + 4 + 4 ≡ pos = omega le in e))
+
+-- The position stops at the largest number of 64 bits, which lies beyond the end of every stream.
+pub drop-ahead : (pos next : ℕ) (s : List ℕ) → 8 ≤ pos → length s + 16 ≤ FULL → next ≡ min (pos + 4) FULL →
+    drop (next - 8) s ≡ drop 4 (drop (pos - 8) s)
+drop-ahead pos next s le short e =
+    let cases : (pos + 4 ≤ FULL) ⊎ (FULL < pos + 4) = omega in
+    elim cases [
+      | inl inside ↦
+          ap (λ n. drop n s) (let f : next - 8 ≡ pos - 8 + 4 = omega (e, inside, le) in f) ∙ sym (drop-drop 4 (pos - 8) s)
+      | inr out ↦
+          drop_of_length-le s (omega (e, out, short)) ∙ sym (drop_of_length-le s (omega (out, short))) ∙ sym (drop-drop 4 (pos - 8) s)
+      ]
+
+pub drop-suc : (w : ℕ) (s : List ℕ) → drop (4 * w) (drop 4 s) ≡ drop (4 * suc w) s
+drop-suc w s = drop-drop (4 * w) 4 s ∙ ap (λ n. drop n s) (let e : 4 + 4 * w ≡ 4 * suc w = omega in e)
+
+pub drop-more : (a b : ℕ) (s : List ℕ) → drop (4 * b) (drop (4 * a) s) ≡ drop (4 * (a + b)) s
+drop-more a b s = drop-drop (4 * b) (4 * a) s ∙ ap (λ n. drop n s) (let e : 4 * a + 4 * b ≡ 4 * (a + b) = omega in e)
+
+-- What the code finds for a byte, in the code's own terms.
+pub whose-code : (x1 x2 x p b y : ℕ) → p ≡ part x1 x2 → ((x < x1) × (b ≡ 255)) ⊎ ((x1 ≤ x) × (b ≡ (x - x1) / p)) →
+    ((255 < b) × (y ≡ 255)) ⊎ ((b ≤ 255) × (y ≡ b)) → y ≡ whose x1 x2 x
+whose-code x1 x2 x p b y e (inl f) g =
+    rw ((ltb-eq-true_iff x x1).1 f.0) (elim g [ | inl h ↦ h.1 | inr h ↦ omega (h, f.1) ])
+whose-code x1 x2 x p b y e (inr f) g =
+    let q : b ≡ (x - x1) / part x1 x2 = f.1 ∙ ap (λ d. (x - x1) / d) e in
+    rw ((ltb-eq-false_iff x x1).1 f.0) (elim g [ | inl h ↦ omega (h, q) | inr h ↦ omega (h, q) ])
+
+pub got_byte-code : (x1 x2 p y lo : ℕ) (s : List ℕ) → p ≡ part x1 x2 → p ≢ 0 → y ≡ whose x1 x2 (window s) → lo ≡ x1 + p * y →
+    got_byte x1 x2 s ≡ got y (cut lo (lo + (p - 1)))
+got_byte-code x1 x2 p y lo s ep ne eb el =
+    got_byte-wide x1 x2 s (λ z. ne (ep ∙ z))
+      ∙ ap (λ b. got b (cut (x1 + part x1 x2 * b) (x1 + part x1 x2 * b + (part x1 x2 - 1)))) (sym eb)
+      ∙ ap (λ q. got y (cut (x1 + q * y) (x1 + q * y + (q - 1)))) (sym ep)
+      ∙ ap (λ l. got y (cut l (l + (p - 1)))) (sym el)
+
+-- What the decoder has done, from the bounds x1 and x2 and the position `pos`: it is what `g` says.
+pub record Did (s : List ℕ) (pos : ℕ) (g : Got) (v lo hi next : ℕ) : Type 0 where
+  pub byte : v ≡ g.v
+  pub lower : lo ≡ g.lo
+  pub higher : hi ≡ g.hi
+  pub stream : drop (next - 8) s ≡ drop (4 * g.words) (drop (pos - 8) s)
+  pub moved : next ≡ min (pos + 4 * g.words) FULL
+
+-- ---- how many bytes a stream has at most
+
+-- That a cut takes at most a factor F of the width of the bounds [x1, x2], once the bits that left are counted in.
+abbrev pub Loses : ℕ → ℕ → ℕ → Cut → Type 0
+Loses F x1 x2 c = suc (x2 - x1) * 4294967296 ^ c.words ≤ F * suc (c.hi - c.lo)
+
+-- Settling itself loses nothing.
+pub settle-exact : (f y1 y2 : ℕ) → y1 ≤ y2 → y2 ≤ FULL →
+    suc ((settle f y1 y2).hi - (settle f y1 y2).lo) ≡ suc (y2 - y1) * 4294967296 ^ (settle f y1 y2).words
+unfolding settle
+settle-exact zero y1 y2 le lt = omega
+settle-exact (suc f) y1 y2 le lt =
+    go (eqb (top y1) (top y2)) refl (settle f (low_in y1) (high_in y2)) (settle-exact f (low_in y1) (high_in y2))
+  where
+    go : (e : Bool) → eqb (top y1) (top y2) ≡ e → (c : Cut) →
+        (low_in y1 ≤ high_in y2 → high_in y2 ≤ FULL → suc (c.hi - c.lo) ≡ suc (high_in y2 - low_in y1) * 4294967296 ^ c.words) →
+        suc ((cond e (after (top y2) c) (stay y1 y2)).hi - (cond e (after (top y2) c) (stay y1 y2)).lo)
+          ≡ suc (y2 - y1) * 4294967296 ^ (cond e (after (top y2) c) (stay y1 y2)).words
+    go true h c ih =
+        let sk = shift-keeps y1 y2 le ((eqb-eq-true_iff (top y1) (top y2)).0 h) in
+        ih sk.0 sk.1
+          ∙ ap (λ g. g * 4294967296 ^ c.words) (let e : suc (high_in y2 - low_in y1) ≡ suc (y2 - y1) * 4294967296 = omega sk.2 in e)
+          ∙ mul_assoc (suc (y2 - y1)) 4294967296 (4294967296 ^ c.words)
+          ∙ ap (λ p. suc (y2 - y1) * p) (sym (pow-succ' 4294967296 c.words))
+    go false h c ih = omega
+
+pub cut-loses : (F x1 x2 y1 y2 : ℕ) → y1 ≤ y2 → y2 ≤ FULL → suc (x2 - x1) ≤ F * suc (y2 - y1) → Loses F x1 x2 (cut y1 y2)
+cut-loses F x1 x2 y1 y2 le lt h =
+    let P = 4294967296 ^ (cut y1 y2).words in
+    let up : suc (x2 - x1) * P ≤ F * suc (y2 - y1) * P = mul-le-mul_right P h in
+    let same : F * suc (y2 - y1) * P ≡ F * suc ((cut y1 y2).hi - (cut y1 y2).lo) =
+          mul_assoc F (suc (y2 - y1)) P ∙ ap (λ w. F * w) (sym (settle-exact 2 y1 y2 le lt)) in
+    subst (λ r. suc (x2 - x1) * P ≤ r) same up
+
+pub chain : (w a b f g u v : ℕ) → w * a ≤ f * u → u * b ≤ g * v → w * (a * b) ≤ f * g * v
+chain w a b f g u v h k =
+    let one : w * a * b ≤ f * u * b = mul-le-mul_right b h in
+    let two : f * (u * b) ≤ f * (g * v) = mul-le-mul_left f k in
+    subst (λ l. l ≤ f * g * v) (mul_assoc w a b)
+      (subst (λ r. w * a * b ≤ r) (sym (mul_assoc f g v))
+        (le_trans one (subst (λ l. l ≤ f * (g * v)) (sym (mul_assoc f u b)) two)))
+
+pub join-loses : (F G x1 x2 : ℕ) (a b : Cut) → Loses F x1 x2 a → Loses G a.lo a.hi b → Loses (F * G) x1 x2 (join a b)
+join-loses F G x1 x2 a b h k =
+    subst (λ p. suc (x2 - x1) * p ≤ F * G * suc (b.hi - b.lo)) (sym (pow-add 4294967296 a.words b.words))
+      (chain (suc (x2 - x1)) (4294967296 ^ a.words) (4294967296 ^ b.words) F G (suc (a.hi - a.lo)) (suc (b.hi - b.lo)) h k)
+
+-- A bit with a probability from 1 to 4095 takes a 4097th of the width at worst: 12.0004 bits.
+pub bit-loses : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → 1 ≤ p → p < 4096 → Loses 4097 x1 x2 (cut_bit x1 x2 p b)
+bit-loses x1 x2 p b r pp pl =
+    let bb = bit-bounds x1 x2 p b r pl in
+    cut-loses 4097 x1 x2 (lo_of x1 x2 p b) (hi_of x1 x2 p b) bb.1 (omega (bb.2, r.1)) (narrow b)
+  where
+    q : ℕ
+    q = (x2 - x1) / 4096
+    least : q ≤ q * p
+    least = grind
+    most : q * p ≤ q * 4095
+    most = grind
+    narrow : (b' : Bool) → suc (x2 - x1) ≤ 4097 * suc (hi_of x1 x2 p b' - lo_of x1 x2 p b')
+    narrow true = omega (least, r)
+    narrow false = omega (most, r)
+
+pub power-pos : (w : ℕ) → 1 ≤ 4294967296 ^ w
+power-pos w = pow-le-pow_right {n = 4294967296} omega {i = 0} {j = w} omega
+
+pub power-large : (w : ℕ) → 1 ≤ w → 4294967296 ≤ 4294967296 ^ w
+power-large w le = pow-le-pow_right {n = 4294967296} omega {i = 1} {j = w} le
+
+-- What n bits with p = 2048 lose beyond a factor of 2^n, as long as the bounds are wide.
+pub spare : ℕ → ℕ
+spare zero = 0
+spare (suc n) = 2 * spare n + 4096
+
+pub spare-is : (n : ℕ) → spare n + 4096 ≡ 4096 * 2 ^ n
+unfolding spare
+spare-is zero = refl
+spare-is (suc n) = omega (spare-is n, pow-suc 2 n)
+
+pub spare-small : (n : ℕ) → n ≤ 8 → spare n ≤ 1044480
+spare-small n le = omega (spare-is n, pow-le-pow_right {n = 2} omega {i = n} {j = 8} le)
+
+pub take-out : (w s a : ℕ) → 1 ≤ a → (w - s) * a ≤ w * a - s
+take-out w s a pa =
+    let e : (w - s) * a ≡ w * a - s * a = mul_comm (w - s) a ∙ mul-sub a w s ∙ ap (λ x. x - a * s) (mul_comm a w) ∙ ap (λ x. w * a - x) (mul_comm a s) in
+    let g : s ≤ s * a = grind in
+    omega (e, g)
+
+-- The width before a bit of p = 2048, by the width of its part.
+pub half : (x1 x2 : ℕ) (b : Bool) → Range x1 x2 → suc (x2 - x1) ≤ 2 * suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b) + 4094
+half x1 x2 true r = omega r
+half x1 x2 false r = omega r
+
+pub bit-exact : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 4096 →
+    suc ((cut_bit x1 x2 p b).hi - (cut_bit x1 x2 p b).lo)
+      ≡ suc (hi_of x1 x2 p b - lo_of x1 x2 p b) * 4294967296 ^ (cut_bit x1 x2 p b).words
+bit-exact x1 x2 p b r pl =
+    let bb = bit-bounds x1 x2 p b r pl in
+    settle-exact 2 (lo_of x1 x2 p b) (hi_of x1 x2 p b) bb.1 (omega (bb.2, r.1))
+
+-- One bit more before others: W is the width, V that of the bit's part, A and B the powers of 2^32 that leave.
+pub wide-step : (w v a b s n z : ℕ) → 1 ≤ a → w ≤ 2 * v + 4094 → (v * a - s) * b ≤ 2 ^ n * z →
+    (w - (2 * s + 4096)) * (a * b) ≤ 2 ^ suc n * z
+wide-step w v a b s n z pa h k =
+    let one : (w - (2 * s + 4096)) * a ≤ 2 * (v - s) * a = mul-le-mul_right a (omega h) in
+    let two : 2 * (v - s) * a ≤ 2 * (v * a - s) =
+          omega (mul_assoc 2 (v - s) a, take-out v s a pa) in
+    let three : (w - (2 * s + 4096)) * a * b ≤ 2 * (v * a - s) * b = mul-le-mul_right b (le_trans one two) in
+    let e1 : (w - (2 * s + 4096)) * a * b ≡ (w - (2 * s + 4096)) * (a * b) = mul_assoc _ a b in
+    let e2 : 2 * (v * a - s) * b ≡ 2 * ((v * a - s) * b) = mul_assoc 2 _ b in
+    let e3 : 2 ^ suc n * z ≡ 2 * (2 ^ n * z) = ap (λ p. p * z) (pow-succ' 2 n) ∙ mul_assoc 2 (2 ^ n) z in
+    omega (three, e1, e2, e3, k)
+
+pub bits-wide : (n v x1 x2 : ℕ) → Range x1 x2 →
+    (suc (x2 - x1) - spare n) * 4294967296 ^ (cut_bits n v x1 x2).words
+      ≤ 2 ^ n * suc ((cut_bits n v x1 x2).hi - (cut_bits n v x1 x2).lo)
+unfolding cut_bits spare
+bits-wide zero v x1 x2 r = omega
+bits-wide (suc n) v x1 x2 r =
+    let b = bit_of v n in
+    let c = cut_bit x1 x2 2048 b in
+    let u = bit-undoes x1 x2 2048 b r omega in
+    let d = cut_bits n v c.lo c.hi in
+    let part = suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b) in
+    let i : (suc (c.hi - c.lo) - spare n) * 4294967296 ^ d.words ≤ 2 ^ n * suc (d.hi - d.lo) = bits-wide n v c.lo c.hi u.range in
+    let i' : (part * 4294967296 ^ c.words - spare n) * 4294967296 ^ d.words ≤ 2 ^ n * suc (d.hi - d.lo) =
+          subst (λ g. (g - spare n) * 4294967296 ^ d.words ≤ 2 ^ n * suc (d.hi - d.lo)) (bit-exact x1 x2 2048 b r omega) i in
+    subst (λ p. (suc (x2 - x1) - (2 * spare n + 4096)) * p ≤ 2 ^ suc n * suc (d.hi - d.lo)) (sym (pow-add 4294967296 c.words d.words))
+      (wide-step (suc (x2 - x1)) part (4294967296 ^ c.words) (4294967296 ^ d.words) (spare n) n (suc (d.hi - d.lo))
+        (power-pos c.words) (half x1 x2 b r) i')
+
+-- The width of a bit's part, where the bounds are closer than 256.
+pub close-part : (x1 x2 : ℕ) (b : Bool) → Range x1 x2 → suc (x2 - x1) ≤ 256 →
+    (suc (x2 - x1) ≤ 256 * suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b))
+      × ((2 ≤ suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b)) →
+          (suc (x2 - x1) ≤ 2 * suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b)) × (suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b) ≤ 256))
+close-part x1 x2 true r le = omega r
+close-part x1 x2 false r le = omega r
+
+-- Such a bit loses up to 8 bits of width, and then the bounds are wide: the bits after it lose next to nothing.
+pub close-settles : (w u b s n z : ℕ) → w ≤ 256 * u → 4294967296 ≤ u → s ≤ 1044480 → (u - s) * b ≤ 2 ^ n * z →
+    w * b ≤ 256 * 2 ^ suc n * z
+close-settles w u b s n z h large sp k =
+    let one : w * b ≤ 512 * (u - s) * b = mul-le-mul_right b (omega (h, large, sp)) in
+    let e1 : 512 * (u - s) * b ≡ 512 * ((u - s) * b) = mul_assoc 512 (u - s) b in
+    let e2 : 256 * 2 ^ suc n * z ≡ 512 * (2 ^ n * z) =
+          ap (λ p. 256 * p * z) (pow-succ' 2 n) ∙ ap (λ q. q * z) (sym (mul_assoc 256 2 (2 ^ n))) ∙ mul_assoc 512 (2 ^ n) z in
+    omega (one, e1, e2, k)
+
+pub close-stays : (w u b n z : ℕ) → w ≤ 2 * u → u * b ≤ 256 * 2 ^ n * z → w * b ≤ 256 * 2 ^ suc n * z
+close-stays w u b n z h k =
+    let one : w * b ≤ 2 * u * b = mul-le-mul_right b h in
+    let e1 : 2 * u * b ≡ 2 * (u * b) = mul_assoc 2 u b in
+    let e2 : 256 * 2 ^ suc n * z ≡ 2 * (256 * 2 ^ n * z) =
+          ap (λ p. 256 * p * z) (pow-succ' 2 n) ∙ ap (λ q. q * z) (sym (mul_assoc 256 2 (2 ^ n)) ∙ mul_assoc 2 256 (2 ^ n))
+            ∙ mul_assoc 2 (256 * 2 ^ n) z in
+    omega (one, e1, e2, k)
+
+pub close-step : (words w part g b s n z : ℕ) → g ≡ part * 4294967296 ^ words → 1 ≤ part → 2 ≤ g → s ≤ 1044480 →
+    w ≤ 256 * part → (2 ≤ part → (w ≤ 2 * part) × (part ≤ 256)) →
+    (g ≤ 256 → g * b ≤ 256 * 2 ^ n * z) → (g - s) * b ≤ 2 ^ n * z → w * 4294967296 ^ words * b ≤ 256 * 2 ^ suc n * z
+close-step zero w part g b s n z e pp two sp h h' close wide =
+    let same : g ≡ part = omega e in
+    let hh = h' (omega (same, two)) in
+    let k = close-stays w g b n z (omega (hh.0, same)) (close (omega (hh.1, same))) in
+    subst (λ x. x * b ≤ 256 * 2 ^ suc n * z) (let o : w ≡ w * 4294967296 ^ 0 = omega in o) k
+close-step (suc m) w part g b s n z e pp two sp h h' close wide =
+    let P = 4294967296 ^ suc m in
+    let big : 4294967296 ≤ P = power-large (suc m) omega in
+    let more : P ≤ part * P = grind in
+    let up : w * P ≤ 256 * part * P = mul-le-mul_right P h in
+    let e1 : 256 * part * P ≡ 256 * g = mul_assoc 256 part P ∙ ap (λ x. 256 * x) (sym e) in
+    close-settles (w * P) g b s n z (omega (up, e1)) (omega (big, more, e)) sp wide
+
+pub bits-close : (n v x1 x2 : ℕ) → Range x1 x2 → n ≤ 8 → suc (x2 - x1) ≤ 256 → Loses (256 * 2 ^ n) x1 x2 (cut_bits n v x1 x2)
+unfolding cut_bits
+bits-close zero v x1 x2 r le cl = omega
+bits-close (suc n) v x1 x2 r le cl =
+    let b = bit_of v n in
+    let c = cut_bit x1 x2 2048 b in
+    let u = bit-undoes x1 x2 2048 b r omega in
+    let d = cut_bits n v c.lo c.hi in
+    let part = suc (hi_of x1 x2 2048 b - lo_of x1 x2 2048 b) in
+    let cp = close-part x1 x2 b r cl in
+    let ex : suc (c.hi - c.lo) ≡ part * 4294967296 ^ c.words = bit-exact x1 x2 2048 b r omega in
+    subst (λ p. suc (x2 - x1) * p ≤ 256 * 2 ^ suc n * suc (d.hi - d.lo)) (sym (pow-add 4294967296 c.words d.words))
+      (subst (λ q. q ≤ 256 * 2 ^ suc n * suc (d.hi - d.lo)) (mul_assoc (suc (x2 - x1)) (4294967296 ^ c.words) (4294967296 ^ d.words))
+        (close-step c.words (suc (x2 - x1)) part (suc (c.hi - c.lo)) (4294967296 ^ d.words) (spare n) n (suc (d.hi - d.lo)) ex omega
+          (omega u.range) (spare-small n (omega le)) cp.0 cp.1 (λ h. bits-close n v c.lo c.hi u.range (omega le) h)
+          (bits-wide n v c.lo c.hi u.range)))
+
+-- A byte takes a 2^16th of the width at worst: two bytes.
+pub byte-loses : (x1 x2 v : ℕ) → Range x1 x2 → v < 256 → Loses 65536 x1 x2 (cut_byte v x1 x2)
+unfolding cut_byte
+byte-loses x1 x2 v r lt = go (eqb (part x1 x2) 0) refl
+  where
+    go : (e : Bool) → eqb (part x1 x2) 0 ≡ e →
+        Loses 65536 x1 x2 (cond e (cut_bits 8 v x1 x2) (cut (x1 + part x1 x2 * v) (x1 + part x1 x2 * v + (part x1 x2 - 1))))
+    go true h = bits-close 8 v x1 x2 r omega (omega ((eqb-eq-true_iff (part x1 x2) 0).0 h))
+    go false h =
+        let ps : 0 < part x1 x2 = omega ((eqb-eq-false_iff (part x1 x2) 0).0 h) in
+        cut-loses 65536 x1 x2 (x1 + part x1 x2 * v) (x1 + part x1 x2 * v + (part x1 x2 - 1)) omega
+          (omega (byte-bounds x1 x2 v r lt ps, r.1)) (omega ps)
+
+-- p = 0 is left out here: a 1 with that probability takes 8 bytes by itself.
+abbrev pub Fair : Kind → Type 0
+Fair (bit p) = (1 ≤ p) × (p < 4096)
+Fair byte = Unit {0}
+
+abbrev pub AllFair : Predictor → Type 0
+AllFair m = (h : List ℕ) → Fair (m h)
+
+pub fair-sound : (k : Kind) → Fair k → Sound k
+fair-sound (bit p) f = f.1
+fair-sound byte f = f
+
+abbrev pub worst : Kind → ℕ
+worst (bit p) = 4097
+worst byte = 65536
+
+pub loses : (k : Kind) (v x1 x2 : ℕ) → Fair k → Holds k v → Range x1 x2 → Loses (worst k) x1 x2 (cut_of k v x1 x2)
+loses (bit p) v x1 x2 f h r = bit-loses x1 x2 p (eqb v 1) r f.0 f.1
+loses byte v x1 x2 f h r = byte-loses x1 x2 v r h
+
+-- The number of steps of each kind.
+abbrev pub is_bit : Kind → ℕ
+is_bit (bit p) = 1
+is_bit byte = 0
+
+pub bits : Predictor → List ℕ → List ℕ → ℕ
+bits m h [] = 0
+bits m h (v ∷ vs) = is_bit (m h) + bits m (h ++ [ v ]) vs
+
+pub bytes : Predictor → List ℕ → List ℕ → ℕ
+bytes m h [] = 0
+bytes m h (v ∷ vs) = (1 - is_bit (m h)) + bytes m (h ++ [ v ]) vs
+
+-- The whole stream as one cut: the bytes but those of `end`.
+pub all : Predictor → List ℕ → List ℕ → ℕ → ℕ → Cut
+all m h [] x1 x2 = stay x1 x2
+all m h (v ∷ vs) x1 x2 =
+    join (cut_of (m h) v x1 x2) (all m (h ++ [ v ]) vs (cut_of (m h) v x1 x2).lo (cut_of (m h) v x1 x2).hi)
+
+pub enc-all : (m : Predictor) (vs h : List ℕ) (x1 x2 : ℕ) →
+    enc m h vs x1 x2 ≡ (all m h vs x1 x2).out ++ end (all m h vs x1 x2).lo (all m h vs x1 x2).hi
+unfolding enc all
+enc-all m [] h x1 x2 = refl
+enc-all m (v ∷ vs) h x1 x2 =
+    let c = cut_of (m h) v x1 x2 in
+    ap (λ l. c.out ++ l) (enc-all m vs (h ++ [ v ]) c.lo c.hi) ∙ sym (append_assoc c.out _ _)
+
+pub all-range : (m : Predictor) → AllSound m → (vs h : List ℕ) (x1 x2 : ℕ) → Range x1 x2 → Follows m h vs →
+    Range (all m h vs x1 x2).lo (all m h vs x1 x2).hi × (length (all m h vs x1 x2).out ≡ 4 * (all m h vs x1 x2).words)
+unfolding all
+all-range m ms [] h x1 x2 r f = (r, refl)
+all-range m ms (v ∷ vs) h x1 x2 r f =
+    let c = cut_of (m h) v x1 x2 in
+    let u : Undoes x1 x2 c v (got_of (m h) x1 x2) = undoes (m h) v x1 x2 (ms h) f.0 r in
+    let i = all-range m ms vs (h ++ [ v ]) c.lo c.hi u.range f.1 in
+    (i.0, omega (i.1, u.long, length-append c.out (all m (h ++ [ v ]) vs c.lo c.hi).out))
+
+-- The most that the steps can cost, as a factor of the width.
+abbrev pub costs : ℕ → ℕ → ℕ
+costs b y = 4097 ^ b * 65536 ^ y
+
+pub cost-more : (k : Kind) (b y : ℕ) → worst k * costs b y ≡ costs (is_bit k + b) (1 - is_bit k + y)
+cost-more (bit p) b y =
+    sym (mul_assoc 4097 (4097 ^ b) (65536 ^ y)) ∙ ap (λ q. q * 65536 ^ y) (sym (pow-succ' 4097 b))
+      ∙ ap (λ n. 4097 ^ n * 65536 ^ y) (let e : suc b ≡ 1 + b = omega in e) ∙ ap (λ n. 4097 ^ (1 + b) * 65536 ^ n) (let e : y ≡ 0 + y = omega in e)
+cost-more byte b y =
+    mul_left_comm 65536 (4097 ^ b) (65536 ^ y) ∙ ap (λ q. 4097 ^ b * q) (sym (pow-succ' 65536 y))
+      ∙ ap (λ n. 4097 ^ n * 65536 ^ suc y) (let e : b ≡ 0 + b = omega in e) ∙ ap (λ n. 4097 ^ (0 + b) * 65536 ^ n) (let e : suc y ≡ 1 + y = omega in e)
+
+pub all-loses : (m : Predictor) → AllFair m → (vs h : List ℕ) (x1 x2 : ℕ) → Range x1 x2 → Follows m h vs →
+    Loses (costs (bits m h vs) (bytes m h vs)) x1 x2 (all m h vs x1 x2)
+unfolding all bits bytes
+all-loses m mf [] h x1 x2 r f = omega
+all-loses m mf (v ∷ vs) h x1 x2 r f =
+    let c = cut_of (m h) v x1 x2 in
+    let u : Undoes x1 x2 c v (got_of (m h) x1 x2) = undoes (m h) v x1 x2 (fair-sound (m h) (mf h)) f.0 r in
+    let rest = all m (h ++ [ v ]) vs c.lo c.hi in
+    let b = bits m (h ++ [ v ]) vs in
+    let y = bytes m (h ++ [ v ]) vs in
+    subst (λ F. Loses F x1 x2 (join c rest)) (cost-more (m h) b y)
+      (join-loses (worst (m h)) (costs b y) x1 x2 c rest (loses (m h) v x1 x2 (mf h) f.0 r)
+        (all-loses m mf vs (h ++ [ v ]) c.lo c.hi u.range f.1))
+
+-- 32 bits leave no more often than what the steps cost at worst allows.
+pub words-cost : (m : Predictor) → AllFair m → (vs : List ℕ) → Follows m [] vs →
+    4294967296 ^ (all m [] vs 0 FULL).words ≤ costs (bits m [] vs) (bytes m [] vs)
+words-cost m mf vs f =
+    let a = all m [] vs 0 FULL in
+    let l = all-loses m mf vs [] 0 FULL full-range f in
+    let g = (all-range m (λ h. fair-sound (m h) (mf h)) vs [] 0 FULL full-range f).0 in
+    let top-is : suc (a.hi - a.lo) ≤ 18446744073709551616 = omega g in
+    let up = mul-le-mul_left (costs (bits m [] vs) (bytes m [] vs)) top-is in
+    omega (l, up)
+
+pub pow-times : (a m n : ℕ) → a ^ (m * n) ≡ (a ^ m) ^ n
+pow-times a m zero = ap (λ k. a ^ k) (let e : m * 0 ≡ 0 = omega in e) ∙ pow-zero a ∙ sym (pow-zero (a ^ m))
+pow-times a m (suc n) =
+    ap (λ k. a ^ k) (let e : m * suc n ≡ m * n + m = omega in e) ∙ pow-add a (m * n) m ∙ ap (λ x. x * a ^ m) (pow-times a m n)
+      ∙ sym (pow-suc (a ^ m) n)
+
+pub pow-swap : (a m n : ℕ) → (a ^ m) ^ n ≡ (a ^ n) ^ m
+pow-swap a m n = sym (pow-times a m n) ∙ ap (λ k. a ^ k) (mul_comm m n) ∙ pow-times a n m
+
+pub pow-both : (a b n : ℕ) → (a * b) ^ n ≡ a ^ n * b ^ n
+pow-both a b zero = pow-zero (a * b) ∙ ap (λ x. x * 1) (sym (pow-zero a)) ∙ ap (λ x. a ^ 0 * x) (sym (pow-zero b))
+pow-both a b (suc n) =
+    pow-suc (a * b) n ∙ ap (λ x. x * (a * b)) (pow-both a b n) ∙ shuffle (a ^ n) (b ^ n) a b
+      ∙ ap (λ x. x * (b ^ n * b)) (sym (pow-suc a n)) ∙ ap (λ x. a ^ suc n * x) (sym (pow-suc b n))
+  where
+    shuffle : (p q c d : ℕ) → p * q * (c * d) ≡ p * c * (q * d)
+    shuffle p q c d =
+        mul_assoc p q (c * d) ∙ ap (λ x. p * x) (mul_left_comm q c d) ∙ sym (mul_assoc p c (q * d))
+
+pub power-up : (a b : ℕ) → 4294967296 ^ a ≤ 4294967296 ^ b → a ≤ b
+power-up a b h = elim (let cases : (a ≤ b) ⊎ (suc b ≤ a) = omega in cases) [
+      | inl le ↦ le
+      | inr more ↦
+          let up : 4294967296 ^ suc b ≤ 4294967296 ^ a = pow-le-pow_right {n = 4294967296} omega more in
+          absurd (omega (h, up, pow-suc 4294967296 b, power-pos b))
+      ]
+
+-- 85 bits cost no more than 32 words, and two bytes one word.
+pub bit-price : 4097 ^ 170 ≤ 4294967296 ^ 64
+bit-price = (leb-eq-true_iff (4097 ^ 170) (4294967296 ^ 64)).0 refl
+
+pub byte-price : 65536 ^ 170 ≤ 4294967296 ^ 85
+byte-price = (leb-eq-true_iff (65536 ^ 170) (4294967296 ^ 85)).0 refl
+
+pub price : (w b y : ℕ) → 4294967296 ^ w ≤ costs b y → w * 170 ≤ 64 * b + 85 * y
+price w b y h =
+    let one : (4294967296 ^ w) ^ 170 ≤ (4097 ^ b * 65536 ^ y) ^ 170 = pow-le-pow_left h 170 in
+    let two : (4097 ^ b * 65536 ^ y) ^ 170 ≡ (4097 ^ 170) ^ b * (65536 ^ 170) ^ y =
+          pow-both (4097 ^ b) (65536 ^ y) 170 ∙ ap (λ x. x * (65536 ^ y) ^ 170) (pow-swap 4097 b 170)
+            ∙ ap (λ x. (4097 ^ 170) ^ b * x) (pow-swap 65536 y 170) in
+    let three : (4097 ^ 170) ^ b * (65536 ^ 170) ^ y ≤ (4294967296 ^ 64) ^ b * (4294967296 ^ 85) ^ y =
+          mul-le-mul (pow-le-pow_left bit-price b) (pow-le-pow_left byte-price y) in
+    let four : (4294967296 ^ 64) ^ b * (4294967296 ^ 85) ^ y ≡ 4294967296 ^ (64 * b + 85 * y) =
+          ap (λ x. x * (4294967296 ^ 85) ^ y) (sym (pow-times 4294967296 64 b))
+            ∙ ap (λ x. 4294967296 ^ (64 * b) * x) (sym (pow-times 4294967296 85 y)) ∙ sym (pow-add 4294967296 (64 * b) (85 * y)) in
+    power-up (w * 170) (64 * b + 85 * y)
+      (subst (λ l. l ≤ 4294967296 ^ (64 * b + 85 * y)) (sym (pow-times 4294967296 w 170))
+        (le_trans one (subst (λ l. l ≤ 4294967296 ^ (64 * b + 85 * y)) (sym two)
+          (subst (λ r. (4097 ^ 170) ^ b * (65536 ^ 170) ^ y ≤ r) four three))))
+
+-- The size of a stream, for any predictor whose p lies from 1 to 4095: at most 128 bytes for every 85 bits, two for each byte, and four at
+-- the end.
+pub size : (m : Predictor) → AllFair m → (vs : List ℕ) → Follows m [] vs →
+    85 * length (encode m vs) ≤ 128 * bits m [] vs + 170 * bytes m [] vs + 340
+size m mf vs f =
+    let a = all m [] vs 0 FULL in
+    let g = all-range m (λ h. fair-sound (m h) (mf h)) vs [] 0 FULL full-range f in
+    let p = price a.words (bits m [] vs) (bytes m [] vs) (words-cost m mf vs f) in
+    omega (ap length (enc-all m vs [] 0 FULL), length-append a.out (end a.lo a.hi), g.1, (end-length a.lo a.hi).1, p)
+
+-- What n bits make after `acc` has n bits more than it.
+pub got_bits-small : (n acc x1 x2 : ℕ) (s : List ℕ) → suc (got_bits n acc x1 x2 s).v ≤ (acc + 1) * 2 ^ n
+unfolding got_bits
+got_bits-small zero acc x1 x2 s = omega
+got_bits-small (suc n) acc x1 x2 s =
+    let g = got_bit x1 x2 2048 s in
+    let i = got_bits-small n (acc * 2 + g.v) g.lo g.hi (drop (4 * g.words) s) in
+    let b : num (read_bit x1 x2 2048 s) ≤ 1 = grind in
+    let up : (acc * 2 + g.v + 1) * 2 ^ n ≤ (acc + 1) * 2 * 2 ^ n = mul-le-mul_right (2 ^ n) (omega b) in
+    omega (i, up, mul_assoc (acc + 1) 2 (2 ^ n), ap (λ p. (acc + 1) * p) (pow-succ' 2 n))
+
+pub room-step : (v b k n m : ℕ) → k ≡ suc n → b ≤ 1 → (v + 1) * 2 ^ k ≤ m → (v * 2 + b + 1) * 2 ^ n ≤ m
+room-step v b k n m e lb h =
+    let up : (v * 2 + b + 1) * 2 ^ n ≤ (v + 1) * 2 * 2 ^ n = mul-le-mul_right (2 ^ n) (omega lb) in
+    omega (up, mul_assoc (v + 1) 2 (2 ^ n), ap (λ p. (v + 1) * p) (ap (λ j. 2 ^ j) e ∙ pow-succ' 2 n), h)
+
+pub room-left : (v n m : ℕ) → (v + 1) * 2 ^ n ≤ m → v + 1 ≤ m
+room-left v n m h =
+    let p : 1 ≤ 2 ^ n = pow-le-pow_right {n = 2} omega {i = 0} {j = n} omega in
+    let g : v + 1 ≤ (v + 1) * 2 ^ n = grind in
+    le_trans g h
+
+pub value-stop : (v acc : ℕ) → value 0 v acc ≡ acc
+unfolding value
+value-stop v acc = refl
+
+pub value-next : (n v acc : ℕ) → value (suc n) v acc ≡ value n v (acc * 2 + num (bit_of v n))
+unfolding value
+value-next n v acc = refl
+
+pub mod-product : (v p q : ℕ) → v % (p * q) ≡ v % p + p * (v / p % q)
+mod-product v p q =
+    let h = v / p / q in
+    let b = v / p % q in
+    let parts : v / p ≡ q * h + b = omega (mod-add-div (v / p) q) in
+    let e1 : p * (v / p) ≡ p * q * h + p * b = ap (λ x. p * x) parts ∙ mul-add p (q * h) b ∙ ap (λ x. x + p * b) (sym (mul_assoc p q h)) in
+    let e2 : p * q * (v / (p * q)) ≡ p * q * h = ap (λ x. p * q * x) (sym (div-div-eq-div-mul v p q)) in
+    omega (mod-add-div v p, mod-add-div v (p * q), e1, e2)
+
+-- The lowest bits of v, after `acc`.
+pub value-is : (n v acc : ℕ) → value n v acc ≡ acc * 2 ^ n + v % 2 ^ n
+unfolding value
+value-is zero v acc = omega
+value-is (suc n) v acc =
+    let p = 2 ^ n in
+    let b = num (bit_of v n) in
+    let e1 : (acc * 2 + b) * p ≡ acc * (2 * p) + p * b = add-mul (acc * 2) b p ∙ ap (λ x. x + b * p) (mul_assoc acc 2 p) ∙ ap (λ x. acc * (2 * p) + x) (mul_comm b p) in
+    let e2 : v % 2 ^ suc n ≡ v % p + p * b =
+          ap (λ q. v % q) (pow-suc 2 n) ∙ mod-product v p 2 ∙ ap (λ x. v % p + p * x) (sym (num-bit (v / p))) in
+    let e3 : acc * 2 ^ suc n ≡ acc * (2 * p) = ap (λ q. acc * q) (pow-succ' 2 n) in
+    omega (value-is n v (acc * 2 + b), e1, e2, e3)
+
+-- The bit that the decoder reads after a bit's cut is that bit.
+pub bit-reads-back : (x1 x2 p : ℕ) (b : Bool) → Range x1 x2 → p < 4096 → (t : List ℕ) →
+    (cut_bit x1 x2 p b).lo ≤ window t → window t ≤ (cut_bit x1 x2 p b).hi → read_bit x1 x2 p ((cut_bit x1 x2 p b).out ++ t) ≡ b
+bit-reads-back x1 x2 p b r pl t a z =
+    let bb = bit-bounds x1 x2 p b r pl in
+    let c = cut_bit x1 x2 p b in
+    let s : Settles (lo_of x1 x2 p b) (hi_of x1 x2 p b) c = cut-settles _ _ bb.1 (omega (bb.2, r.1)) in
+    let w = s.fits t a z in
+    bit-reads x1 x2 p b r pl (c.out ++ t) w.0 w.1
+
+-- ---- whole streams, step by step, for code that runs through them
+
+pub enc-stop : (m : Predictor) (h : List ℕ) (x1 x2 : ℕ) → enc m h [] x1 x2 ≡ end x1 x2
+unfolding enc
+enc-stop m h x1 x2 = refl
+
+pub enc-next : (m : Predictor) (h : List ℕ) (v : ℕ) (vs : List ℕ) (x1 x2 : ℕ) → enc m h (v ∷ vs) x1 x2
+    ≡ (cut_of (m h) v x1 x2).out ++ enc m (h ++ [ v ]) vs (cut_of (m h) v x1 x2).lo (cut_of (m h) v x1 x2).hi
+unfolding enc
+enc-next m h v vs x1 x2 = refl
+
+pub dec-stop : (m : Predictor) (h : List ℕ) (x1 x2 : ℕ) (s : List ℕ) → dec m h 0 x1 x2 s ≡ []
+unfolding dec
+dec-stop m h x1 x2 s = refl
+
+pub dec-next : (m : Predictor) (h : List ℕ) (n x1 x2 : ℕ) (s : List ℕ) → dec m h (suc n) x1 x2 s
+    ≡ (got_of (m h) x1 x2 s).v
+        ∷ dec m (h ++ [ (got_of (m h) x1 x2 s).v ]) n (got_of (m h) x1 x2 s).lo (got_of (m h) x1 x2 s).hi
+            (drop (4 * (got_of (m h) x1 x2 s).words) s)
+unfolding dec
+dec-next m h n x1 x2 s = refl
+
+pub moved-stop : (m : Predictor) (h : List ℕ) (x1 x2 : ℕ) (s : List ℕ) → moved m h 0 x1 x2 s ≡ 0
+unfolding moved
+moved-stop m h x1 x2 s = refl
+
+pub moved-next : (m : Predictor) (h : List ℕ) (n x1 x2 : ℕ) (s : List ℕ) → moved m h (suc n) x1 x2 s
+    ≡ (got_of (m h) x1 x2 s).words
+        + moved m (h ++ [ (got_of (m h) x1 x2 s).v ]) n (got_of (m h) x1 x2 s).lo (got_of (m h) x1 x2 s).hi
+            (drop (4 * (got_of (m h) x1 x2 s).words) s)
+unfolding moved
+moved-next m h n x1 x2 s = refl

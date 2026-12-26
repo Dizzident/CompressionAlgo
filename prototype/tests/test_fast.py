@@ -51,9 +51,15 @@ def plain_binary(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def tight_binary(tmp_path_factory):
+    """Every buffer for coded data begins with next to nothing, so each has to get longer, and whoever keeps to its old place reads what was freed."""
+    return build(tmp_path_factory.mktemp("tight") / "fast", "-march=native", "-DCODER_SMALL")
+
+
+@pytest.fixture(scope="session")
 def parted_binary(tmp_path_factory):
     """Codes even short data in many parts, which go on from copies of the predictor."""
-    return build(tmp_path_factory.mktemp("parted") / "fast", "-march=native", "-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600")
+    return build(tmp_path_factory.mktemp("parted") / "fast", "-march=native", "-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600", "-DCS_BAND=9000")
 
 
 def text(n: int) -> bytes:
@@ -447,6 +453,67 @@ CASES["picture, almost nothing in it"] = zlib.compress(as_differences(np.repeat(
 CASES["pictures, several"] = b"".join(zlib.compress(as_differences(drawing(r, w, c, seed=r), c, EVERY_WAY), 6) + b"next" for r, w, c in ((120, 200, 3), (90, 200, 3), (100, 128, 4), (64, 300, 1)))
 CASES["text in pieces"] = in_pieces(zlib.compress(CASES["text"] + CASES["csv numbers"], 6), [3000])
 CASES["pieces of nothing"] = in_pieces(random.Random(8).randbytes(60_000), [4096])
+def cosines(rows: int, across: int, kind: int = 0, every: int = 0, seed: int = 5, grain: float = 3, least: int = 3, fill: int = 1, lists: int = 2, cut: int = 0, **how) -> bytes:
+    """A picture as cameras store them: blocks of cosines, rounded to steps, in Huffman codes. `rows` and `across` count its groups of blocks."""
+    group = forge.GROUPS[kind]
+    planes = [drawing(8 * rows * (group[1] if not k else 1), 8 * across * (group[0] if not k else 1), 1, grain, seed + k).astype(float) for k in range(max(group[2]) + 1)]
+    rough = np.add.outer(np.arange(8), np.arange(8)).ravel()[forge.ORDER]
+    steps = np.array([least + 2 * rough, least + 1 + 4 * rough])
+    blocks = forge.cosine_blocks(planes, group, steps)
+    tables, codes = forge.cosine_codes(blocks[: len(blocks) - cut * len(group[2])], group, every, fill)
+    return forge.with_tables(tables, codes, steps[:lists], **how)
+
+
+CASES["cosines"] = cosines(20, 24)
+CASES["cosines, colors as fine"] = cosines(24, 30, 1)
+CASES["cosines, colors half as wide"] = cosines(24, 30, 2, fill=0)
+CASES["cosines, colors half as high"] = cosines(24, 30, 3, seed=6)
+CASES["cosines, gray"] = b"some words before it" + cosines(40, 50, 4) + b"and after it"
+CASES["cosines, one pair of tables"] = cosines(20, 24, 5) + cosines(20, 24, 6)
+CASES["cosines, tables in another order"] = cosines(20, 24, in_turns=False, apart=0, between=b"")
+CASES["cosines, with marks"] = cosines(20, 24, every=24) + cosines(12, 20, 1, every=7)
+CASES["cosines, a mark after each group"] = cosines(12, 20, 1, every=1)
+CASES["cosines, last row not full"] = cosines(20, 24, cut=11)
+CASES["cosines, steps not there"] = cosines(20, 24, lists=0) + cosines(20, 24, lists=1, seed=8)
+CASES["cosines, steps of one"] = cosines(10, 12, least=1, grain=30)
+CASES["cosines, cut off"] = cosines(20, 24)[:-900]
+CASES["cosines, damaged"] = (lambda d: d[:-3000] + b"\xff\xff\xff" + d[-2997:])(cosines(20, 24))
+CASES["cosines, twice"] = cosines(20, 24) + b"the same again" + cosines(20, 24) + cosines(18, 24, seed=9)
+CASES["cosines, in several bands"] = cosines(96, 60, 1, grain=9, least=1)
+CASES["cosines, almost nothing in it"] = cosines(60, 60, grain=0, least=60)
+CASES["cosines, very small"] = cosines(4, 4) + cosines(2, 5, 1)
+CASES["cosines, in an archive"] = (lambda f: (lambda z: [z.writestr("a%d" % k, d, k % 2 * 8) for k, d in enumerate((cosines(20, 24), cosines(20, 30, 1), CASES["text"], cosines(9, 24)))] and z.close() or f.getvalue())(zipfile.ZipFile(f, "w")))(io.BytesIO())
+CASES["cosines, two after the same tables"] = (lambda a, b, t: a + b[b.index(t) + len(t):])(*[cosines(20, 24, seed=s) for s in (5, 5)], b"\xff\xda\0\x0c\3\1\0\2\x11\3\x11\0\x3f\0")    # without the first, the rest looks like a picture again
+CASES["cosines, tables of nothing"] = (b"\0\1\5" + bytes(13) + bytes(range(6)) + bytes(9)) * 3000
+USUAL_PASSES = [(3, 0, 0, 1, 0), (0, 1, 5, 2, 0), (2, 1, 63, 1, 0), (1, 1, 63, 1, 0), (0, 6, 63, 2, 0), (0, 1, 63, 1, 1), (3, 0, 0, 0, 1), (2, 1, 63, 0, 1), (1, 1, 63, 0, 1), (0, 1, 63, 0, 1)]
+APART = [(0, 0, 0, 1, 0), (1, 0, 0, 1, 0), (2, 0, 0, 1, 0), (0, 1, 63, 1, 0), (0, 1, 63, 0, 1), (0, 0, 0, 0, 1), (1, 0, 0, 0, 1), (2, 0, 0, 0, 1), (1, 1, 2, 0, 0), (1, 3, 63, 0, 0), (2, 1, 2, 0, 0), (2, 3, 63, 0, 0)]
+def in_passes(rows: int, across: int, kind: int = 0, script=USUAL_PASSES, cut=(0, 0), seed: int = 5, grain: float = 3, least: int = 3, change=lambda b: b) -> bytes:
+    """The same kind of picture, but stored in several passes: first a rough one, then more of it. See forge.cosine_passes."""
+    group = forge.GROUPS[kind]
+    planes = [drawing(8 * rows * (group[1] if not k else 1), 8 * across * (group[0] if not k else 1), 1, grain, seed + k).astype(float) for k in range(max(group[2]) + 1)]
+    rough = np.add.outer(np.arange(8), np.arange(8)).ravel()[forge.ORDER]
+    steps = np.array([least + 2 * rough, least + 1 + 4 * rough])
+    colors = [p for p in script if p[0] in (3, *group[2])]
+    lists = b"".join(b"\xff\xdb\0\x43" + bytes([i]) + bytes(s.astype(np.uint8)) for i, s in enumerate(steps))
+    return lists + forge.cosine_passes(change(forge.cosine_blocks(planes, group, steps)), group, across, colors, cut)
+
+
+CASES["cosines in passes"] = in_passes(20, 24)
+CASES["cosines in passes, colors as fine"] = in_passes(24, 30, 1)
+CASES["cosines in passes, last groups not full"] = in_passes(20, 24, cut=(1, 1)) + in_passes(20, 25, 2, cut=(1, 0), seed=6) + in_passes(21, 24, 3, cut=(0, 1), seed=7)
+CASES["cosines in passes, gray"] = b"some words before it" + in_passes(40, 50, 4) + b"and after it"
+CASES["cosines in passes, one table"] = in_passes(20, 24, 6) + in_passes(20, 24, 5)
+CASES["cosines in passes, each color apart"] = in_passes(20, 24, script=APART) + in_passes(20, 25, script=APART, cut=(1, 1), seed=8) + in_passes(24, 30, 1, script=APART)
+CASES["cosines in passes, starts that nearly fit"] = in_passes(40, 50, script=APART, seed=90) + in_passes(30, 40, 1, script=APART, seed=70)
+CASES["cosines in passes, almost nothing in it"] = in_passes(50, 60, 1, grain=0, least=60)
+CASES["cosines in passes, long runs of empty blocks"] = in_passes(190, 180, 4, grain=0, least=60, change=lambda b: b * (np.arange(len(b))[:, None] % 33_000 < 40))
+CASES["cosines in passes, bits that wait"] = in_passes(24, 30, 1, least=2, grain=6, change=lambda b: b * 2)     # no number is 1, so nothing is new in the last passes
+CASES["cosines in passes, numbers too large"] = in_passes(20, 24, change=lambda b: np.where(np.arange(64) == 1, np.sign(b) * 1500, b))
+CASES["cosines in passes, cut off"] = in_passes(20, 24)[:-1500]
+CASES["cosines in passes, damaged"] = (lambda d: d[:-3000] + b"\xff\xff\xff" + d[-2997:])(in_passes(20, 24))
+CASES["cosines in passes, twice"] = in_passes(20, 24) + b"the same again" + in_passes(20, 24) + cosines(18, 24, seed=9)
+CASES["cosines in passes, in several bands"] = in_passes(60, 60, 1, grain=9, least=1)
+CASES["cosines in passes, very small"] = in_passes(6, 6) + in_passes(3, 12, 1)
 CASES["relative fields"] = relative_fields(20_000, 0xC3, 4, "little")
 CASES["relative fields, high byte first"] = relative_fields(20_000, 0x11, 4, "big")
 def spaced_lines(n: int) -> bytes:
@@ -1028,6 +1095,7 @@ MOST = {
     "samples of 12 bits": 0.26,      # 0.332 while it was taken for text
     "prose, 3 KB": 0.38, "prose, 20 KB": 0.315, "wrapped, 20 KB": 0.325, "csv, 3 KB": 0.14, "csv, 20 KB": 0.104, "code, 20 KB": 0.26, "code, 48 KB": 0.23,
     "zeros, then code": 0.31,
+    "cosines in passes, starts that nearly fit": 0.60,      # 0.89 while the first start was taken that fits the first passes
     "values, sums": 0.096, "values, sums, short": 0.122,      # 0.110 and 0.131 without arith.h
     "values, table": 0.118, "values, log": 0.06, "values, json": 0.06, "values, floats": 0.17, "values, floats, short": 0.18,
     "chained records": 0.39, "chained records, low byte first": 0.39,
@@ -1162,20 +1230,21 @@ def test_coder_between_close_bounds(tmp_path):
 #include "coder.h"
 int main(void) {
     for (int r = 1; r < 2048; r++) for (int byte = 0; byte < 256; byte += 5) {
-        uint8_t b[256] = {0};
         const uint64_t x1 = (7ull << 32) - 1 - r / 2, x2 = x1 + r;
         if ((x1 ^ x2) >> 32 == 0) continue;
         Coder c, d;
-        coder_init_enc(&c, b);
+        coder_init_enc(&c, 256);
         c.x1 = x1; c.x2 = x2;
         code_byte(&c, byte);
         for (int k = 0; k < 6; k++) code_byte(&c, 37 * k);
         code(&c, 1, 900);
-        coder_init_dec(&d, b, coder_finish(&c));
+        const int64_t n = coder_finish(&c);
+        coder_init_dec(&d, c.out, n);
         d.x1 = x1; d.x2 = x2;
         if (code_byte(&d, 0) != byte) return 1;
         for (int k = 0; k < 6; k++) if (code_byte(&d, 0) != 37 * k) return 2;
         if (!code(&d, 0, 900)) return 3;
+        free(c.out);
     }
     return 0;
 }""")
@@ -1667,6 +1736,32 @@ def test_streams_of_no_use(binary, tmp_path):
     assert forge.fault(str(binary), tmp_path / "in", 8) == ""
 
 
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_no_buffer_is_too_short(binary, tight_binary, tmp_path, name):
+    """How much room odd data takes when coded isn't known, so each buffer for it gets longer when it has to. Whether all do shows if they have to every time."""
+    src = tmp_path / "in"
+    src.write_bytes(CASES[name])
+    for b in (binary, tight_binary):
+        subprocess.run([str(b), "c", str(src), str(tmp_path / b.parent.name)], check=True, capture_output=True, timeout=120)
+    assert (tmp_path / binary.parent.name).read_bytes() == (tmp_path / tight_binary.parent.name).read_bytes()
+    subprocess.run([str(binary), "d", str(tmp_path / binary.parent.name), str(tmp_path / "back")], check=True, capture_output=True, timeout=120)
+    assert (tmp_path / "back").read_bytes() == CASES[name]
+
+
+def test_long_narrow_picture_in_a_short_stream(binary, tmp_path):
+    """300,000 rows of one pixel each, in a stream of 22 KB, whose ways to store a row follow each other in every order. The notes on them take four times the stream, and were
+    written past the end of their buffer. Found by the port to Rattle, which asked how much a coder may write."""
+    order = [0, 0, 1, 0, 2, 0, 3, 0, 4, 1, 1, 2, 1, 3, 1, 4, 2, 2, 3, 2, 4, 3, 3, 4, 4]       # each pair once
+    assert len({(a, b) for a, b in zip(order, order[1:] + order[:1])}) == 25
+    data = zlib.compress(b"".join(bytes([w]) + bytes(16) for w in order) * 12000, 9)
+    assert len(data) < 1 << 15
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=60)
+    subprocess.run([str(binary), "d", str(packed), str(back)], check=True, capture_output=True, timeout=60)
+    assert back.read_bytes() == data
+
+
 def test_streams_on_other_builds(binary, plain_binary, tmp_path):
     """Runs that begin right before a block's end, in streams packed without matches. There the vector code could take a match that
     doesn't exist, and the plain code didn't, so 1 in 7 of these didn't come back on a processor of the other kind. Found by the port to Rattle."""
@@ -1715,7 +1810,7 @@ def test_variations(binary, plain_binary):
     assert forge.run(str(binary), 100, 102, limit=30, kind="varied") == []
     assert forge.run(str(binary), 60, 103, limit=30, other=str(plain_binary), kind="chained") == []
     assert forge.run(str(binary), 120, 81, limit=30, other=str(plain_binary), kind="linked") == []
-    for kind in "printed", "spelled", "two_bytes":
+    for kind in "printed", "spelled", "two_bytes", "cosines":
         assert forge.run(str(binary), 80, 33, limit=30, other=str(plain_binary), kind=kind) == []
     # An early version changed words that lie across each other in an order that couldn't be undone, and lost two of these.
     assert forge.run(str(binary), 120, 71, limit=30, other=str(plain_binary), kind="calls") == []

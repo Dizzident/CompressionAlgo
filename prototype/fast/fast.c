@@ -3,7 +3,8 @@
 //   ./fetch.sh
 //   cc -O3 -march=native -fopenmp -DLIBSAIS_OPENMP -Ilib/libsais/include fast.c lib/libsais/src/libsais.c -o fast -lzstd -lm
 //   ./fast c IN OUT          compress
-//   ./fast d IN OUT          decompress
+//   ./fast c IN OUT 700M     the same into parts of that size at most: OUT.001, OUT.002, ..
+//   ./fast d IN OUT          decompress. IN may also be the first part, or the name without its number
 //   ./fast bench FILE...     both, in memory, on all threads, with the round trip checked
 //   ./fast bench1 FILE...    the same on one thread
 //   ./fast batch T FILE...   all files at once, T at a time, each on one thread: the throughput
@@ -15,6 +16,10 @@
 //   bwt      the Burrows-Wheeler transform, then a rank and context-mixing coder (bwtcm.h)
 //   bytes    zstd at a level that keeps 100 MB/s
 // Every path splits its work into independent segments, which run on their own threads.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <inttypes.h>
 #include <math.h>
 #include <omp.h>
 // Switches for experiments, read from the environment only in a build with -DFAST_SWITCHES.
@@ -59,8 +64,8 @@
 #include "libsais.h"
 
 #define MAXJOBS 64
-enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16, PATH_TOKENS = 17, PATH_RANKS = 18, PATH_JUMPS = 19, PATH_LINKS = 20, PATH_DECIMALS = 21, PATH_SPELLED = 22, PATH_PIECES = 23 };
-static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned", "tokens", "ranks", "places in words", "linked records", "decimals", "spelled bytes"};
+enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16, PATH_TOKENS = 17, PATH_RANKS = 18, PATH_JUMPS = 19, PATH_LINKS = 20, PATH_DECIMALS = 21, PATH_SPELLED = 22, PATH_PIECES = 23, PATH_COSINES = 24, PATH_MIDDLE = 25 };
+static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned", "tokens", "ranks", "places in words", "linked records", "decimals", "spelled bytes", "pieces", "pictures of cosines", "from the middle of a stream"};
 static int g_threads = 1;   // threads for one file
 // For sorting, whose threads wait for each other very often: with as many as the processor has, on one that also runs other programs, one of them is
 // always waiting for its turn, and sorting took eight times as long.
@@ -154,7 +159,7 @@ static void bytes_decode(Rd *r, uint8_t *out, int64_t n) {
 typedef struct {
     uint8_t *x;              // the segment of the transform
     int64_t n;
-    uint8_t *buf;
+    uint8_t *buf;            // when packing, the job makes it, and whoever takes it frees it
     int64_t size;
     int dec;
     const Tree *tree;
@@ -168,10 +173,10 @@ static void *bwt_job(void *a) {
         DC *d = dc_new();
         Coder c;
         if (j->dec) coder_init_dec(&c, j->buf, j->size);
-        else coder_init_enc(&c, j->buf);
+        else coder_init_enc(&c, 2 * j->n);
         dc_code(d, &c, j->x, j->n);
         j->bad = coder_over(&c);
-        if (!j->dec) j->size = coder_finish(&c);
+        if (!j->dec) { j->size = coder_finish(&c); j->buf = c.out; }
         dc_free(d);
         return NULL;
     }
@@ -180,10 +185,10 @@ static void *bwt_job(void *a) {
     m->tree = j->tree;
     Coder c;
     if (j->dec) coder_init_dec(&c, j->buf, j->size);
-    else coder_init_enc(&c, j->buf);
+    else coder_init_enc(&c, 2 * j->n);
     rank_code(m, &c, j->x, j->n);
     j->bad = coder_over(&c);
-    if (!j->dec) j->size = coder_finish(&c);
+    if (!j->dec) { j->size = coder_finish(&c); j->buf = c.out; }
     free(m);
     return NULL;
 }
@@ -204,10 +209,10 @@ static void *bwt_job2(void *a) {
     Coder c[2];
     for (int k = 0; k < 2; k++) {
         if (j[k].dec) coder_init_dec(&c[k], j[k].buf, j[k].size);
-        else coder_init_enc(&c[k], j[k].buf);
+        else coder_init_enc(&c[k], 2 * j[k].n);
     }
     rank_code2(&m[0], &c[0], j[0].x, j[0].n, &m[1], &c[1], j[1].x, j[1].n);
-    for (int k = 0; k < 2; k++) { j[k].bad = coder_over(&c[k]); if (!j[k].dec) j[k].size = coder_finish(&c[k]); }
+    for (int k = 0; k < 2; k++) { j[k].bad = coder_over(&c[k]); if (!j[k].dec) { j[k].size = coder_finish(&c[k]); j[k].buf = c[k].out; } }
     free(m);
     return NULL;
 }
@@ -233,16 +238,15 @@ double g_bwt_s[2];
 static double now(void);
 // The code lengths of the tree, each coded in the context of the one before.
 static void tree_put(const uint8_t *len, Buf *out) {
-    uint8_t tmp[1024];
     Res *r = malloc(sizeof *r);
     res_init(r);
     Coder c;
-    coder_init_enc(&c, tmp);
+    coder_init_enc(&c, 1024);
     for (int i = 0, prev = 0; i < 256; i++) { res_code(r, &c, prev, len[i]); prev = len[i]; }
     int64_t size = coder_finish(&c);
     put_u64(out, size);
-    put(out, tmp, size);
-    free(r);
+    put(out, c.out, size);
+    free(c.out); free(r);
 }
 
 static void tree_get(Rd *rd, uint8_t *len) {
@@ -285,16 +289,15 @@ static int bwt_choose(const uint8_t *t, int64_t n, int S, int64_t per, const Tre
     if (k == 1) len[0] = n;
     else for (int i = 0; i < 2; i++) len[i] = at[i] + DC_SAMPLE <= n ? DC_SAMPLE : n - at[i];
     int64_t size[2] = {0, 0};
-    uint8_t *buf = malloc((size_t)(2 * (k == 1 ? n : DC_SAMPLE) + 64));
     uint8_t *x = malloc((size_t)(k == 1 ? n : DC_SAMPLE) + 1);
     for (int i = 0; i < k; i++)
         for (int coder = 0; coder < 2; coder++) {
             memcpy(x, t + at[i], (size_t)len[i]);
-            BwtJob j = {x, len[i], buf, 0, 0, tree, coder};
+            BwtJob j = {x, len[i], NULL, 0, 0, tree, coder};
             bwt_job(&j);
             size[coder] += j.size;
+            free(j.buf);
         }
-    free(buf);
     free(x);
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "choose: n %lld ranks %lld dc %lld\n", (long long)n, (long long)size[0], (long long)size[1]);
     return size[1] * 4 <= size[0] * 5 + 64;   // 16 bytes say nothing: the samples may be all but empty
@@ -341,7 +344,7 @@ static void bwt_encode_raw(const uint8_t *in, int64_t n, Buf *out) {
     if (use_tree && !dc) tree_put(lens, out);
     for (int s = 0; s < S; s++) {
         int64_t st = s * per, len = st >= n ? 0 : (n - st < per ? n - st : per);
-        jobs[s] = (BwtJob){t + st, len, malloc(len * 2 + 64), 0, 0, dc ? NULL : tree, dc};
+        jobs[s] = (BwtJob){t + st, len, NULL, 0, 0, dc ? NULL : tree, dc};
     }
     tb0 = now();
     bwt_run(jobs, S);
@@ -577,8 +580,8 @@ static void ln_encode(const uint8_t *in, int64_t n, int list, Buf *out) {
     Buf b[MAXJOBS + 1] = {{0}};
     const int64_t most = g_most;
     #define PART(k, m, buf, from, to) do { \
-        Coder c; b[k].p = got(malloc(2 * (size_t)((to) - (from)) + 64)); \
-        coder_init_enc(&c, b[k].p); ln_code(&c, buf, from, to, m, list); b[k].n = coder_finish(&c); } while (0)
+        Coder c; coder_init_enc(&c, 2 * ((to) - (from))); \
+        ln_code(&c, buf, from, to, m, list); b[k].n = coder_finish(&c); b[k].p = c.out; } while (0)
     uint8_t *const x = got(malloc((size_t)first + 1)), *const gathered = places > 1 ? got(malloc((size_t)n + 1)) : NULL;
     const uint8_t *const as_is = in;
     if (places > 1) { ln_gather(gathered, in, n, first, places, 0); in = gathered; }
@@ -733,7 +736,7 @@ enum { MIX_WAYS = 2 * LN_LISTS };
 // Lets the ways in `left` code the m bytes of t[0], or t[1] for those that go backward. Returns who is left, and the best. If that is all the data (`all`),
 // what the best one made of it is kept, so it needn't be coded again.
 static unsigned mix_race(uint8_t *const t[2], int64_t m, int64_t tables, const MixDrop *drop, int drops, int back_by, unsigned left, int *best, const uint8_t *all) {
-    struct { Ln *m; Coder c; uint8_t *out; int64_t takes; int done; } way[MIX_WAYS] = {{0}};
+    struct { Ln *m; Coder c; int64_t takes; int done; } way[MIX_WAYS] = {{0}};
     for (int d = 0; d < drops; d++) {
         const int64_t to = m * drop[d].after / 16;
         const int end = d == drops - 1;
@@ -741,7 +744,7 @@ static unsigned mix_race(uint8_t *const t[2], int64_t m, int64_t tables, const M
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
         for (int k = 0; k < MIX_WAYS; k++) if (left >> k & 1) {
             const int list = k % LN_LISTS;
-            if (!way[k].m) { way[k].m = ln_new(tables, list); way[k].out = got(malloc(2 * (size_t)m + 64)); coder_init_enc(&way[k].c, way[k].out); }
+            if (!way[k].m) { way[k].m = ln_new(tables, list); coder_init_enc(&way[k].c, 2 * m); }
             if (!way[k].done) {                                          // short data ends before the first pause
                 way[k].m->pause = to < 1 ? 1 : to < m ? to : INT64_MAX;
                 ln_code(&way[k].c, t[k / LN_LISTS], 0, m, way[k].m, list);
@@ -754,7 +757,7 @@ static unsigned mix_race(uint8_t *const t[2], int64_t m, int64_t tables, const M
                 if (k < LN_LISTS && way[k].takes < first) first = way[k].takes;
                 gone = way[k].takes * 1000 > first * (1000 + (k < LN_LISTS ? drop[d].behind : 0));
             }
-            if (gone) { ln_free(way[k].m); free(way[k].out); way[k].m = NULL; }
+            if (gone) { ln_free(way[k].m); free(way[k].c.out); way[k].m = NULL; }
         }
         for (int k = 0; k < MIX_WAYS; k++) if (!way[k].m) left &= ~(1u << k);
         int64_t ahead = INT64_MAX;                                       // the best forward one, which always goes on, and the best of all
@@ -772,17 +775,17 @@ static unsigned mix_race(uint8_t *const t[2], int64_t m, int64_t tables, const M
         }
         for (int k = 0; k < MIX_WAYS; k++) if (way[k].m && k != lead && !(k < LN_LISTS ? way[k].takes * 1000 <= least * (1000 + drop[d].behind) : back >> k & 1)) {
             left &= ~(1u << k);
-            ln_free(way[k].m); free(way[k].out); way[k].m = NULL;
+            ln_free(way[k].m); free(way[k].c.out); way[k].m = NULL;
         }
         if (!(left & (left - 1)) && !all) break;
     }
     if (all) {
         Buf b = {0};
-        put_u64(&b, way[*best].c.o); put(&b, way[*best].out, way[*best].c.o);   // as ln_encode() writes one part
+        put_u64(&b, way[*best].c.o); put(&b, way[*best].c.out, way[*best].c.o);   // as ln_encode() writes one part
         mix_keep(all, m, *best, b.p, b.n);
         free(b.p);
     }
-    for (int k = 0; k < MIX_WAYS; k++) if (way[k].m) { ln_free(way[k].m); free(way[k].out); }
+    for (int k = 0; k < MIX_WAYS; k++) if (way[k].m) { ln_free(way[k].m); free(way[k].c.out); }
     return left;
 }
 // Where the pieces lie, in order: evenly, not by the bytes but by how many of them differ from the one before. Half of some programs is
@@ -924,6 +927,7 @@ typedef struct {
     uint8_t *buf;            // coefficients, then the coded residuals
     int64_t size;
     int bad;                 // set if there was too little to decode from
+    int64_t room;            // of buf, when packing. It may move when it gets longer
 } NumJob;
 
 // A channel leans on the prediction errors, at the same moment, of up to NXMAX channels before it.
@@ -1302,7 +1306,6 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
         head = h - j->buf;
         if (j->bad) j->n = 0;
     }
-    uint8_t *body = j->buf + head;
     Res *r = malloc(C * sizeof *r);
     for (int ch = 0; ch < C; ch++) res_init(&r[ch]);
     // Analysis codes small windows many times, and only measures them: there the plain coder,
@@ -1311,8 +1314,8 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
     NumRes *nr = plain ? NULL : malloc(C * sizeof *nr);
     if (!plain) for (int ch = 0; ch < C; ch++) numres_init(&nr[ch]);
     Coder c;
-    if (dec) coder_init_dec(&c, body, j->size - head);
-    else coder_init_enc(&c, body);
+    if (dec) coder_init_dec(&c, j->buf + head, j->size - head);
+    else coder_init_behind(&c, j->buf, head, j->room);
     c.dec = dec;
     int32_t (*lw)[LMS] = calloc(C, sizeof *lw);
     int64_t (*e1)[LMS] = calloc(C, sizeof *e1);
@@ -1391,7 +1394,7 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
             e1[ch][0] = err1;
         }
     }
-    if (!dec) j->size = head + coder_finish(&c);
+    if (!dec) { j->size = coder_finish(&c); j->buf = c.out; }
     else j->bad |= coder_over(&c);
     for (int ch = 0; ch < C; ch++) free(E[ch]);
     if (use_nn) for (int ch = 0; ch < C; ch++) { nnf_free(&nn[ch][0]); nnf_free(&nn[ch][1]); }
@@ -1616,17 +1619,16 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
             if (!m) continue;
             put_u64(out, zigzag(v[0]));
             Res *res = malloc(sizeof *res);
-            uint8_t *b = malloc(m * 12 + 16);
             Coder c;
             res_init(res);
-            coder_init_enc(&c, b);
+            coder_init_enc(&c, m * 12);
             for (int64_t i = 1, a = 0, z = 0; i < m; i++) {
                 res_code(res, &c, (int)(a * 8 + z), (uint64_t)(v[i] - v[i - 1] - 1));
                 z = a; a = ilog2u((uint64_t)(v[i] - v[i - 1] - 1)); a = a > 7 ? 7 : a;
             }
             int64_t size = coder_finish(&c);
-            put_u64(out, size); put(out, b, size);
-            free(b); free(res); free(v);
+            put_u64(out, size); put(out, c.out, size);
+            free(c.out); free(res); free(v);
         }
     }
     int nj = g.S;
@@ -1637,8 +1639,9 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
         NumJob *j = &jobs[s];
         int64_t **xs = malloc(g.c * sizeof *xs);
         for (int ch = 0; ch < g.c; ch++) xs[ch] = X[ch] + st;
-        *j = (NumJob){g.p, g.dec ? 64 : 8 * g.w, 0, g.c, xs, len,
-                      malloc(g.c * (len * (8 + 3) + (len / BLOCK + 1) * (2 * (g.p + NXMAX) + 1)) + 64), 0};
+        const int64_t room = g.c * (len * (8 + 3) + (len / BLOCK + 1) * (2 * (g.p + NXMAX) + 1)) + 64;     // what comes before the coded part takes no more than its share of it
+        *j = (NumJob){g.p, g.dec ? 64 : 8 * g.w, 0, g.c, xs, len, got(malloc((size_t)room)), 0};
+        j->room = room;
     }
     run_all(num_job, jobs, sizeof *jobs, nj);
     for (int i = 0; i < nj; i++) {
@@ -1652,6 +1655,33 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     free(jobs);
 }
 
+// A segment, back to bytes. Its values take 8 bytes each and as much again while they are coded, so each segment gets its room only while it is worked on.
+typedef struct { NumJob j; const NumCfg *g; int64_t **vals; const int64_t *nv; const Derived *dv; int nd; uint8_t *out; } NumBack;
+static void *num_back(void *a) {
+    NumBack *const b = a;
+    const NumCfg g = *b->g;
+    const int64_t len = b->j.n;
+    const int bits = g.dec ? 64 : 8 * g.w;
+    int64_t *X[64];
+    for (int ch = 0; ch < g.c; ch++) if (!(X[ch] = malloc((size_t)(len + 1) * sizeof(int64_t)))) b->j.bad = 1;
+    b->j.x = X;
+    if (!b->j.bad) num_run(&b->j);
+    if (!b->j.bad) {
+        for (int ch = 0; ch < g.c; ch++) if (b->nv[ch]) {
+            const int64_t zero = dv_rank0(b->nv[ch], bits), last = b->nv[ch] - 1;
+            for (int64_t t = 0; t < len; t++) { const int64_t k = add64(X[ch][t], zero); X[ch][t] = b->vals[ch][k < 0 ? 0 : k > last ? last : k]; }
+        }
+        for (int i = 0; i < b->nd; i++) dv_apply(&b->dv[i], X, 0, len, 1, bits);
+        for (int ch = 0; ch < g.c; ch++) for (int64_t t = 0; t < len; t++) {
+            const uint64_t u = (uint64_t)X[ch][t];
+            uint8_t *const d = b->out + (t * g.c + ch) * g.w;
+            if (g.dec) dec_to(X[ch][t], g.w, g.dec - 1, d);
+            else for (int k = 0; k < g.w; k++) d[k] = (uint8_t)(u >> (8 * k));
+        }
+    }
+    for (int ch = 0; ch < g.c; ch++) free(X[ch]);
+    return NULL;
+}
 static void num_decode(Rd *r, uint8_t *out, int64_t n) {
     NumCfg g;
     g.w = (int)get_in(r, 0, 8);
@@ -1713,48 +1743,20 @@ static void num_decode(Rd *r, uint8_t *out, int64_t n) {
         must(!coder_over(&c));
         free(res);
     }
-    int nj = g.S;
-    NumJob *jobs = calloc(nj, sizeof *jobs);
-    int64_t **X = malloc(g.c * sizeof *X);
-    for (int ch = 0; ch < g.c; ch++) X[ch] = got(malloc((rows + 1) * sizeof(int64_t)));
-    int64_t per = (rows + g.S - 1) / g.S;
+    NumBack *const jobs = got(calloc((size_t)g.S, sizeof *jobs));
+    const int64_t per = (rows + g.S - 1) / g.S;
     for (int s = 0; s < g.S; s++) {
-        int64_t st = s * per, len = st >= rows ? 0 : (rows - st < per ? rows - st : per);
-        NumJob *j = &jobs[s];
-        int64_t size = get_u64(r);
-        int64_t **xs = malloc(g.c * sizeof *xs);
-        for (int ch = 0; ch < g.c; ch++) xs[ch] = X[ch] + (len ? st : 0);
-        *j = (NumJob){g.p, g.dec ? 64 : 8 * g.w, 1, g.c, xs, len, (uint8_t *)get_bytes(r, size), size};
+        const int64_t st = s * per, len = st >= rows ? 0 : (rows - st < per ? rows - st : per), size = (int64_t)get_u64(r);
+        jobs[s] = (NumBack){{g.p, g.dec ? 64 : 8 * g.w, 1, g.c, NULL, len, (uint8_t *)get_bytes(r, size), size}, &g, vals, nv, dv, nd, out + g.o + (len ? st : 0) * g.c * g.w};
         must((len + BLOCK - 1) / BLOCK * g.c * (1 + 2 * g.p) <= size);   // the weights
     }
-    run_all(num_job, jobs, sizeof *jobs, nj);
-    for (int i = 0; i < nj; i++) must(!jobs[i].bad);
-    for (int i = 0; i < nj; i++) free(jobs[i].x);
-    for (int ch = 0; ch < g.c; ch++) {
-        if (nv[ch]) {
-            const int64_t zero = dv_rank0(nv[ch], g.dec ? 64 : 8 * g.w);
-            for (int64_t t = 0; t < rows; t++) {
-                const int64_t k = add64(X[ch][t], zero);
-                X[ch][t] = vals[ch][k < 0 ? 0 : k >= nv[ch] ? nv[ch] - 1 : k];
-            }
-        }
-        free(vals[ch]);
-    }
+    run_all(num_back, jobs, sizeof *jobs, g.S);
+    for (int s = 0; s < g.S; s++) must(!jobs[s].j.bad);
+    free(jobs);
+    for (int ch = 0; ch < g.c; ch++) free(vals[ch]);
     free(vals); free(nv);
-    for (int i = 0; i < nd; i++) dv_apply(&dv[i], X, 0, rows, 1, g.dec ? 64 : 8 * g.w);
-    for (int ch = 0; ch < g.c; ch++) {
-        for (int64_t t = 0; t < rows; t++) {
-            uint64_t u = (uint64_t)X[ch][t];
-            uint8_t *d = out + g.o + (t * g.c + ch) * g.w;
-            if (g.dec) { dec_to(X[ch][t], g.w, g.dec - 1, d); continue; }
-            for (int b = 0; b < g.w; b++) d[b] = (uint8_t)(u >> (8 * b));
-        }
-        free(X[ch]);
-    }
     for (int64_t e = 0; e < ne; e++) memcpy(out + g.o + epos[e] * g.w, eraw + e * g.w, g.w);
     free(epos); free((void *)eraw);
-    free(X);
-    free(jobs);
 }
 
 // Samples that are a lossy codec's output, as the blocks that they came from, then what the blocks
@@ -1792,9 +1794,8 @@ static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
         ztree_build(&m->zt[t], depth[t], &leaf, &node, 0, 16);
         for (int i = 0; i < 16; i += 2) { uint8_t v = (uint8_t)(depth[t][i] | depth[t][i + 1] << 4); put(out, &v, 1); }
     }
-    uint8_t *buf = malloc(total * 3 + cnt * 200 + N * 5 + 64);
     Coder c;
-    coder_init_enc(&c, buf);
+    coder_init_enc(&c, total * 3 + cnt * 200 + N * 5);
     int64_t at = 0, left = 0;
     qq = q;
     int16_t *ll = lev;
@@ -1814,7 +1815,7 @@ static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     memmove(x + left, x + at, 2 * (N - at));
     left += N - at;
     int64_t size = coder_finish(&c);
-    put_u64(out, size); put(out, buf, size);
+    put_u64(out, size); put(out, c.out, size);
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "lapped: %d runs, %d blocks, %ld of %ld samples in %ld bytes\n", runs, cnt, (long)got, (long)N, (long)size);
     // the bytes around the samples, then the samples left over
     int64_t tail = g.o + 2 * N;
@@ -1825,7 +1826,7 @@ static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     inside = 1;
     num_encode((uint8_t *)x, 2 * left, (NumCfg){2, 1, g.p, left > 65536 ? g.S : 1, 0, 0}, out);
     inside = 0;
-    free(edge); free(buf); free(m); free(sum); free(q); free(lev); free(y); free(blk); free(x);
+    free(edge); free(c.out); free(m); free(sum); free(q); free(lev); free(y); free(blk); free(x);
     return 1;
 }
 
@@ -2034,7 +2035,7 @@ static __attribute__((always_inline)) inline void grid_run_way(GridJob *g, const
     }
     Coder c;
     if (dec) coder_init_dec(&c, g->buf, g->size);
-    else coder_init_enc(&c, g->buf);
+    else coder_init_enc(&c, g->rows * W * C * 4);
     c.dec = dec;
     const int64_t set = grid_set(W);
     for (int64_t y = 0; y < g->rows; y++)
@@ -2165,11 +2166,14 @@ static __attribute__((always_inline)) inline void grid_run_way(GridJob *g, const
             m0[W] = m0[W - 1];
         }
 over:
-    if (!dec) g->size = coder_finish(&c);
+    if (!dec) { g->size = coder_finish(&c); g->buf = c.out; }
     else g->bad = coder_over(&c);
     if (g->keep) { memcpy(g->keep, ps, (size_t)C * sizeof *ps); free(ps); } else planes_free(ps, C);
 }
-static void grid_run(GridJob *g) { if (g->dec) grid_run_way(g, 1); else grid_run_way(g, 0); }
+// Two functions, as in one the calls that only packing makes take registers from restoring: 10% more instructions.
+static __attribute__((noinline)) void grid_pack(GridJob *g) { grid_run_way(g, 0); }
+static __attribute__((noinline)) void grid_restore(GridJob *g) { grid_run_way(g, 1); }
+static void grid_run(GridJob *g) { if (g->dec) grid_restore(g); else grid_pack(g); }
 #pragma GCC pop_options
 
 // The planes P, each W to a row, in S bands that each have their own coder. Before them comes a first one, and they all start with what was learned
@@ -2220,7 +2224,7 @@ static void planes_encode(int32_t **P, int C, int W, int64_t rows, int S, Buf *o
     const int nj = first < rows ? S + 1 : 1;
     GridJob *jobs = got(calloc(nj, sizeof *jobs));
     for (int s = 0; s < nj; s++) {
-        jobs[s] = (GridJob){.W = W, .C = C, .all = px, .rows = first, .buf = got(malloc((size_t)((s ? per : first) * W * C * 4 + 64)))};
+        jobs[s] = (GridJob){.W = W, .C = C, .all = px, .rows = first};
         memcpy(jobs[s].lo, lo, sizeof lo); memcpy(jobs[s].hi, hi, sizeof hi);
     }
     planes_bands(P, jobs, S, rows);
@@ -2295,14 +2299,13 @@ static int lattice_encode(const uint8_t *rgb, int W, int64_t rows, int S, Buf *o
             if (SWITCH("FAST_DEBUG")) fprintf(stderr, "lattice: first plane %lld, small planes %lld\n", (long long)(at2 - at), (long long)(out->n - at2));
         } else planes_encode(K, 3, W, rows, S, out);
         Coder c;
-        uint8_t *side = malloc(px * 24 + 65536);
-        coder_init_enc(&c, side);
+        coder_init_enc(&c, px * 24 + 65536);
         lt_side(&c, &L, (uint8_t *)rgb, K, Q, u, W, rows);
         int64_t sn = coder_finish(&c);
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "lattice: the rest %lld\n", (long long)sn);
         put_u64(out, sn);
-        put(out, side, sn);
-        free(side);
+        put(out, c.out, sn);
+        free(c.out);
     }
     for (int i = 0; i < 3; i++) { free(K[i]); free(Q[i]); }
     lt_free(&L);
@@ -2800,11 +2803,10 @@ static void cm_encode(const uint8_t *in, int64_t n, int R, Buf *out) {
         int64_t st = k * per, len = st >= n ? 0 : (n - st < per || k == S - 1 ? n - st : per);
         uint8_t *work = malloc(len + 1);
         memcpy(work, in + st, len);
-        buf[k] = malloc(2 * len + 64);
         Coder c;
-        coder_init_enc(&c, buf[k]);
+        coder_init_enc(&c, 2 * len);
         reccm_run(&c, work, len, R);
-        size[k] = coder_finish(&c);
+        size[k] = coder_finish(&c); buf[k] = c.out;
         free(work);
     }
     put_u64(out, R);
@@ -3476,6 +3478,8 @@ static void encode_plan(const uint8_t *in, int64_t n, Plan pl, Buf *out) {
     else if (pl.path == PATH_NUM) {
         int64_t rows = (n - pl.num.o) / (pl.num.w * pl.num.c);
         pl.num.S = segments(rows, pl.num.c);
+        const int64_t few = rows * pl.num.c >> 22;           // so that each takes 130 MB of memory at most to restore
+        if (pl.num.S < few) pl.num.S = few < MAXJOBS ? (int)few : MAXJOBS;
         num_encode(in, n, pl.num, out);
     } else {
         int64_t rows = (n - pl.grid.o) / ((int64_t)pl.grid.W * pl.grid.C * pl.grid.sb);
@@ -3488,23 +3492,27 @@ static void encode_plan(const uint8_t *in, int64_t n, Plan pl, Buf *out) {
 static double now(void);
 double g_analysis_s = 0;
 // What wins on short windows may not on long data: sorting sees all of it, and gets better with every doubling, while the predictor has learned most early.
-// So long data is tried on a 128th and on a 32nd of it, and the same step for each doubling that is left tells what comes in the end. For nci,
-// 1.44 and 1.31 at 512 KB and 2 MB gave 1.04 for all 33 MB, as it was.
+// So long data is tried on two windows of a 96th of it, and on the quarters of the same windows. Two doublings of the same data show the step, and 6.6 more are left up to all of it.
+// A step shrinks on the way, so 0.4 of it is taken for each. Over 74 blocks of 16 MB this loses 0.04% to the right choices.
+// Before, the two lengths were taken from different places and the whole step was taken five times: where the data changed between them that went far off, and lost 7%.
 typedef struct { const uint8_t *in; int64_t n; int list, text; const void *codes; } LongRun;
 static int64_t long_takes(const LongRun *r, int way, const uint8_t *in, int64_t n);
 static double long_share(const LongRun *r) {           // what way 0 takes of all, as a part of what way 1 does
-    int64_t size[4];
+    enum { PLACES = 2, RUNS = PLACES * 2 * 5 };
+    const int64_t w = r->n / 96 / 4096 * 4096;
+    int64_t size[RUNS], all[2] = {0}, cut[2] = {0};
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
-    for (int k = 3; k >= 0; k--) {                     // the long ones first
-        const int before = g_trial;
-        const int64_t w = r->n / (k & 2 ? 32 : 128) / 4096 * 4096;
+    for (int k = 0; k < RUNS; k++) {                   // the whole windows first
+        const int before = g_trial, way = k & 1, place = k / 2 % PLACES, part = k / (2 * PLACES);
+        const uint8_t *const x = r->in + (r->n - w) * (4 * place + 1) / 8 / 4096 * 4096;
         g_trial = r->list >= 0;
-        size[k] = long_takes(r, k & 1, r->in + (r->n - w) / 2 / 4096 * 4096, w);
+        size[k] = part ? long_takes(r, way, x + w / 4 * (part - 1), w / 4) : long_takes(r, way, x, w);
         g_trial = before;
     }
-    const double a = (double)size[0] / (double)size[1], b = (double)size[2] / (double)size[3];
-    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "long: %.3f on a 128th, %.3f on a 32nd, so %.3f in the end\n", a, b, b + (b - a) / 2 * 5);
-    return b + (b - a) / 2 * 5;
+    for (int k = 0; k < RUNS; k++) (k < 2 * PLACES ? all : cut)[k & 1] += size[k];
+    const double a = (double)cut[0] / (double)cut[1], b = (double)all[0] / (double)all[1], end = b + (b - a) / 2 * 6.6 * 0.4;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "long: %.3f on quarters of a 96th, %.3f on all of it, so %.3f in the end\n", a, b, end);
+    return end;
 }
 // Is the predictor so much smaller that it pays for its time? The rival is sorting, or the plan pl for numbers, records or a picture.
 static __thread int g_far;                             // 1 if mix_pays() found the predictor far behind
@@ -3597,6 +3605,7 @@ static int mix_beats(const uint8_t *in, int64_t n, int64_t size, int look, Buf *
     return wins;
 }
 
+#include "room.h"
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth);
 static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth);
 static __thread int g_no_tokens, g_no_decimals;
@@ -3604,9 +3613,14 @@ static __thread int g_no_tokens, g_no_decimals;
 // Data that holds packed streams, opened: what lies between them, the texts of the deflated ones and
 // the symbols of the LZW ones are coded apart, each as data of its own, with a note of how each
 // packer's choices differ from the expected ones. Returns 0 if there are none.
+#ifndef OPEN_CAP
+#define OPEN_CAP (192ll << 20)
+#endif
 enum { OPEN_MOST = 16, OPEN_FLAT = 256, OPEN_ROOM = 1 << 26 };
-// As much text is unpacked as this many times the input, and more from a small one, since drawings pack to almost nothing.
+// As much text is unpacked as this many times the input, and more from a small one, since drawings pack to almost nothing. But no more than OPEN_CAP in all: whoever restores the
+// file has to hold it, and gets by with 2 GB of memory.
 static inline int64_t open_most(int64_t n) { return OPEN_MOST * n >= OPEN_ROOM ? OPEN_MOST * n : OPEN_FLAT * n < OPEN_ROOM ? OPEN_FLAT * n : OPEN_ROOM; }
+static inline int64_t least(int64_t a, int64_t b) { return a < b ? a : b; }
 #define OPEN_WASTE(i) (32 * (i) + (16 << 20)) // how much may be unpacked for nothing up to byte i, or a stream of many blocks that
                                            // no habit fits is unpacked anew from each block. Real files stay under 8 i + 11 MB.
                                            // Beyond it, no stream is tried from its middle; far beyond it, none at all
@@ -3671,7 +3685,8 @@ static int cut_join(const uint8_t *in, int64_t n, int64_t i, DfStream *s, int64_
                     if (at >= 0) next = cut_next(in, n, at, mark);
                 }
                 const int opened = df_unpack(c->whole.p, c->whole.n, s, most);
-                if (opened && (s->whole || (at < 0 && !close))) {
+                const int all = c->p[c->n - 1].at + c->p[c->n - 1].n == n;       // a stream may stop before its end only where the data does
+                if (opened && (s->whole || (at < 0 && !close && all))) {
                     int64_t left = (s->bits + 7) >> 3;            // now only the pieces that it is made of
                     int k = 0;
                     while (left > c->p[k].n) left -= c->p[k++].n;
@@ -3753,12 +3768,12 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
         int mode = -1;
         if (a >= 2 && a <= 8 && in[i + 1] && ((in[i + 2] | in[i + 3] << 8) & ((2 << a) - 1)) == 1 << a) {
             // a symbol size, a block's length and the code for a fresh start
-            if (lz_unpack(in + i + 1, n - i - 1, a, &z, OPEN_MOST * n - part[2].n)) { mode = OPEN_LZW; i++; }
+            if (lz_unpack(in + i + 1, n - i - 1, a, &z, least(OPEN_MOST * n, OPEN_CAP - part[1].n - pixels) - part[2].n)) { mode = OPEN_LZW; i++; }
         }
         if (mode < 0) {
             if (!df_likely(in, n, i, near_one)) continue;
             if (waste > OPEN_WASTE(i) && (i < refused || waste > 16 * OPEN_WASTE(i))) continue;
-            const int64_t room = open_most(n) - part[1].n - pixels;
+            const int64_t room = least(open_most(n), OPEN_CAP - part[2].n) - part[1].n - pixels;
             int opened = df_unpack(in + i, n - i, &s, room);
             cut.n = 0;
             // Bytes from between two pieces often pass for codes, so a stream that seems whole is looked at too, if what stands before it comes again within it.
@@ -3775,8 +3790,8 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
         if (!m) {
             P = calloc(1, sizeof *P); m = malloc(sizeof *m); kept = malloc(sizeof *m);
             df_predictor(m);
-            coder_init_enc(&c, malloc(2 * n + 65536));
-            coder_init_enc(&fc, got(malloc((size_t)n + 65536)));
+            coder_init_enc(&c, 2 * n + 65536);
+            coder_init_enc(&fc, n + 65536);
         }
         if (mode < 0 && (mode = df_choose(P, &s, habit)) < 0) { waste += 200000; continue; }
         const Coder was = c;
@@ -3791,7 +3806,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
         } else {
             df_num(m, &c, 5, (uint64_t)s.n);
             df_start(P, s.text, s.n, mode);
-            if (!df_code_stream(m, &c, P, &s, cut.n ? cut.whole.p : in + i, cut.n ? cut.whole.n : n - i, NULL)) { c = was; *m = *kept; continue; }
+            if (!df_code_stream(m, &c, P, &s, cut.n ? cut.whole.p : in + i, cut.n ? cut.whole.n : n - i, NULL)) { coder_back(&c, &was); *m = *kept; continue; }
             len = cut.n ? cut.p[cut.n - 1].at + cut.p[cut.n - 1].n - i : (s.bits + 7) >> 3;
             int how = P->how;
             cut_notes(&fm, &fc, &cut, &how);
@@ -3848,7 +3863,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
                 if (rules) {
                     FdNotes gm;
                     for (size_t i = 0; i < sizeof gm / 2; i++) ((uint16_t *)&gm)[i] = 32768;
-                    coder_init_enc(&gc, got(malloc((size_t)rest + 65536)));
+                    coder_init_enc(&gc, rest + 65536);
                     uint8_t *const less = got(malloc((size_t)rest + 32));
                     const int64_t left = fd_walk(&gm, &gc, part[0].p, rest, less, rest, stream, streams, &x, rule, rules, NULL, NULL);
                     gn = coder_finish(&gc);
@@ -3880,6 +3895,12 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
                 fclose(f);
                 if (k == 3) printf("opened %d %lld %d\n", depth, (long long)n, found);
             }
+            int64_t texts = 0, longest = 0;
+            for (int k = 0; k < 3 + pics; k++) { const int64_t l = k < 3 ? part[k].n : pic[k - 3].b.n; texts += l; longest = l > longest ? l : longest; }
+            g_texts += texts;
+            need(need_of(longest));
+            const int64_t room = texts + 10 * longest - 10 * n;
+            if (room > 0) room_more(room);
             for (int k = 0; k < 3; k++) {
                 put_u64(out, part[k].n);
                 if (!part[k].n) continue;
@@ -3897,6 +3918,8 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
                 put_u64(out, coded.n);
                 put(out, coded.p, coded.n);
             }
+            if (room > 0) room_more(-room);
+            g_texts -= texts;
         }
     }
     if (m) { df_done(P); free(m); free(kept); free(c.out); free(fc.out); }
@@ -4127,7 +4150,7 @@ static int spelled_encode(const uint8_t *in, int64_t n, Buf *out) {
         DfPredictor *const m = got(malloc(sizeof *m));
         Coder c;
         df_predictor(m);
-        coder_init_enc(&c, got(malloc((size_t)many * 512 + 1024)));
+        coder_init_enc(&c, many * 512 + 1024);
         SpRun was = {0};
         int64_t at = 0;
         for (int64_t k = 0; k < many; k++) {
@@ -4235,16 +4258,27 @@ static uint32_t check_sum(const uint8_t *p, int64_t n) {
     return (uint32_t)h[0];
 }
 
-static int64_t compress(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
-    put(out, "FST5", 4);
+#include "middle.h"
+// Length, checksum and data. Returns the checksum.
+static uint32_t pack(const uint8_t *in, int64_t n, const MiPlace *place, Buf *out, Plan *chosen) {        // place: see middle.h; NULL: not looked for yet
+    if (n > 1 << 30) { fprintf(stderr, "more than 1 GiB at once can't be restored\n"); exit(1); }        // blocks.h cuts files before they get here
+    g_block = n; g_texts = 0; g_need = 0;
+    need(need_of(n));
     put_u64(out, n);
     const uint32_t sum = check_sum(in, n);
     put(out, &sum, 4);
-    compress_body(in, n, out, chosen, 0);
+    if (!mi_encode(in, n, place, out, chosen)) compress_body(in, n, out, chosen, 0);
+    return sum;
+}
+static int64_t compress(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
+    put(out, "FST5", 4);
+    pack(in, n, NULL, out, chosen);
     return out->n;
 }
 static void encode_plan(const uint8_t *in, int64_t n, Plan p, Buf *out);
 #include "chain.h"
+#include "cosines.h"
+#include "passes.h"
 #include "words.h"
 #include "wrap.h"
 #include "rank.h"
@@ -4256,14 +4290,14 @@ static int few_encode(const uint8_t *in, int64_t n, Buf *out) {
     const int k = n >= 1 << 15 ? few_values(in, n, val) : 0;
     if (k < 3) return 0;
     enum { WINDOW = 1 << 14 };
-    uint8_t *x = malloc(n + 1), *b = malloc(n + 64);
+    uint8_t *x = malloc(n + 1);
     memcpy(x, in, n);
     Coder c;
-    coder_init_enc(&c, b);
+    coder_init_enc(&c, n);
     few_code(&c, x + (n - WINDOW) / 2, WINDOW, val, k);
     int ok = coder_finish(&c) * 5 > WINDOW;           // 1.6 bits each or more
     if (ok) {
-        coder_init_enc(&c, b);
+        coder_again(&c);
         few_code(&c, x, n, val, k);
         const int64_t size = coder_finish(&c);
         const size_t cap = ZSTD_compressBound(n);
@@ -4271,13 +4305,13 @@ static int few_encode(const uint8_t *in, int64_t n, Buf *out) {
         const size_t zn = ZSTD_compress(z, cap, in, n, 1);   // sees repeats that lie far apart
         free(z);
         ok = ZSTD_isError(zn) || (int64_t)zn > size;
-        if (ok) { put_u64(out, PATH_FEW); put_u64(out, k); put(out, val, k); put_u64(out, size); put(out, b, size); }
+        if (ok) { put_u64(out, PATH_FEW); put_u64(out, k); put(out, val, k); put_u64(out, size); put(out, c.out, size); }
     }
-    free(x); free(b);
+    free(x); free(c.out);
     return ok;
 }
 
-// Rows of bits, if two samples of them are smaller than sorted, by columns or not. Returns whether it coded them.
+// Rows of bits, if samples of them are smaller than sorted, by columns or not: two, and more of long data, which may change on the way. Returns whether it coded them.
 #ifndef BI_PAYS
 #define BI_PAYS 92
 #endif
@@ -4285,15 +4319,17 @@ static int bits_encode(const uint8_t *in, int64_t n, Buf *out) {
     const int L = bi_find(in, n);
     if (!L) return 0;
     const int64_t window = n < 1 << 16 ? n / 2 : 1 << 15;
-    uint8_t *x = malloc(n + 1), *b = malloc(2 * n + 64);
+    uint8_t *x = malloc(n + 1);
     Coder c;
+    coder_init_enc(&c, 2 * n);
     int64_t bits = 0, sorted[2] = {0, 0};
     const int before = g_trial;
     g_trial = 1;
-    for (int k = 0; k < 2; k++) {
-        const uint8_t *p = in + (n - window) * (1 + 2 * k) / 4;
+    const int places = n < 4 << 20 ? 2 : n < 32 << 20 ? (int)(n >> 21) : 16;
+    for (int k = 0; k < places; k++) {
+        const uint8_t *p = in + (n - window) * (1 + 2 * k) / (2 * places);
         memcpy(x, p, window);
-        coder_init_enc(&c, b);
+        coder_again(&c);
         bi_code(&c, x, window, L);
         bits += coder_finish(&c);
         for (int j = 0; j < 2; j++) {
@@ -4309,12 +4345,12 @@ static int bits_encode(const uint8_t *in, int64_t n, Buf *out) {
     const int ok = bits * 100 < least * BI_PAYS;
     if (ok) {
         memcpy(x, in, n);
-        coder_init_enc(&c, b);
+        coder_again(&c);
         bi_code(&c, x, n, L);
         const int64_t size = coder_finish(&c);
-        put_u64(out, PATH_BITS); put_u64(out, L); put_u64(out, size); put(out, b, size);
+        put_u64(out, PATH_BITS); put_u64(out, L); put_u64(out, size); put(out, c.out, size);
     }
-    free(x); free(b);
+    free(x); free(c.out);
     return ok;
 }
 
@@ -4368,18 +4404,17 @@ static uint8_t *diff_encode(const uint8_t *in, int64_t n, Plan pl, NumText *best
 // The values that occur, as the distances between them.
 static void ranks_list(const Ranks *k, Buf *out) {
     Res *res = malloc(sizeof *res);
-    uint8_t *b = malloc(k->m * 12 + 16);
     Coder c;
     res_init(res);
-    coder_init_enc(&c, b);
+    coder_init_enc(&c, k->m * 12);
     for (int64_t i = 1, a = 0, z = 0; i < k->m; i++) {
         const uint64_t d = k->v[i] - k->v[i - 1] - 1;
         res_code(res, &c, (int)(a * 8 + z), d);
         z = a; a = ilog2u(d); a = a > 7 ? 7 : a;
     }
     const int64_t size = coder_finish(&c);
-    put_u64(out, k->v[0]); put_u64(out, size); put(out, b, size);
-    free(b); free(res);
+    put_u64(out, k->v[0]); put_u64(out, size); put(out, c.out, size);
+    free(c.out); free(res);
 }
 typedef struct { Plan p; double cost; int have; } Found;
 static __thread Found g_given;   // what the trials chose, for the next call to compress_body only
@@ -4423,16 +4458,16 @@ static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best,
 
 // ---- tokens (token.h)
 static void tokens_encode(const uint8_t *in, int64_t n, Buf *out) {
-    uint8_t *x = malloc(n + 1), *b = malloc(2 * n + 4096);
+    uint8_t *x = malloc(n + 1);
     memcpy(x, in, n);
     const int sep = tk_separator(in, n);
     Coder c;
-    coder_init_enc(&c, b);
+    coder_init_enc(&c, 2 * n + 4096);
     tk_encode(&c, x, n, sep);
     const int64_t size = coder_finish(&c);
     put_u64(out, sep); put_u64(out, size);
-    put(out, b, size);
-    free(x); free(b);
+    put(out, c.out, size);
+    free(x); free(c.out);
 }
 static void tokens_decode(Rd *r, uint8_t *out, int64_t n) {
     const int sep = (int)get_in(r, 0, 255);
@@ -4721,6 +4756,166 @@ static int64_t long_takes(const LongRun *r, int way, const uint8_t *in, int64_t 
 #ifndef LOOK_ZSTD
 #define LOOK_ZSTD 2.1
 #endif
+// ---------------------------------------------------------------- pictures of cosines
+// Their codes are taken out of the data and coded anew. The rest is packed as if they had never been there.
+static __thread int g_rest;                             // bit d: what is packed at depth d is such a rest. Without its codes it may look as if there were more, but none is taken from it
+static int cosines_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
+    if (g_rest >> depth & 1) return 0;
+    typedef struct { int64_t at, raw; } Seen;
+    CsFinder f = cs_finder(n);
+    CsNotes c;
+    Buf rest = {0}, notes = {0};
+    Seen *seen = NULL;
+    int64_t found = 0, done = 0;
+    for (int64_t from = 0; cs_find(&f, in, n, from, &c); from = c.at + c.raw) {
+        int64_t same = 0;                                  // the same picture as one before?
+        for (int64_t k = found; k-- > 0 && !same;) if (seen[k].raw == c.raw && !memcmp(in + seen[k].at, in + c.at, (size_t)c.raw)) same = found - k;
+        const int64_t was = notes.n;
+        put_u64(&notes, (uint64_t)(c.at - done));
+        put_u64(&notes, (uint64_t)same);
+        if (!same) {
+            const int bands = cs_bands(&c);
+            CsBand *const b = got(calloc((size_t)bands, sizeof *b));
+            put_u64(&notes, (uint64_t)(c.order + CS_KINDS * c.passes)); put_u64(&notes, (uint64_t)c.groups); put_u64(&notes, (uint64_t)c.across);
+            if (c.passes) {
+                put_u64(&notes, (uint64_t)(c.cut[0] * 2 + c.cut[1]));
+                int64_t at = c.at;
+                for (int k = 0; k < c.passes; k++) {
+                    const CsPass *const p = &c.pass[k];
+                    put_u64(&notes, (uint64_t)(p->at - at)); put_u64(&notes, (uint64_t)(p->from * 64 + p->to)); put_u64(&notes, (uint64_t)(p->color * 2 + p->more));
+                    put_u64(&notes, (uint64_t)p->back[0]); put_u64(&notes, (uint64_t)p->back[1]);
+                    at = p->at + p->raw;
+                }
+            } else {
+                put_u64(&notes, (uint64_t)c.every); put_u64(&notes, (uint64_t)c.spare);
+                for (int k = 0; k < 4; k++) put_u64(&notes, (uint64_t)c.back[k]);
+            }
+            for (int k = 4; k < 6; k++) put_u64(&notes, (uint64_t)c.back[k]);
+            put_u64(&notes, (uint64_t)bands);
+            need(n + 130 * (c.groups * CS_ORDERS[c.order].n) * (bands + 1) / bands);        // the numbers, and once more for those of the band that is coded
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && bands > 1)
+            for (int k = 0; k < bands; k++) {
+                cs_band(&b[k], &c, bands, k, f.x.x, in + c.at);
+                coder_init_enc(&b[k].coder, b[k].c.groups * CS_ORDERS[c.order].n * 1200);
+                cs_band_code(&b[k]);
+                coder_finish(&b[k].coder);
+                cs_band_done(&b[k]);
+            }
+            for (int k = 0; k < bands; k++) { put_u64(&notes, (uint64_t)b[k].coder.o); put(&notes, b[k].coder.out, (size_t)b[k].coder.o); free(b[k].coder.out); }
+            free(b);
+        }
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  cosines at %lld: %lld groups, %lld in a row, order %d, %d passes, %lld -> %lld\n", (long long)c.at, (long long)c.groups, (long long)c.across, c.order, c.passes, (long long)c.raw, (long long)(notes.n - was));
+        if (notes.n - was + 8 > c.raw - c.raw / 16) { notes.n = was; continue; }        // the usual way takes a twentieth off
+        put(&rest, in + done, (size_t)(c.at - done));
+        for (int k = 1; k < c.passes && !same; k++) { const int64_t end = c.pass[k - 1].at + c.pass[k - 1].raw; put(&rest, in + end, (size_t)(c.pass[k].at - end)); }      // what lies between them
+        done = c.at + c.raw;
+        if (!(found & (found + 1))) seen = got(realloc(seen, (size_t)(2 * found + 2) * sizeof *seen));
+        seen[found++] = (Seen){c.at, c.raw};
+    }
+    cs_finder_done(&f); free(seen);
+    if (found) {
+        put(&rest, in + done, (size_t)(n - done));
+        put_u64(out, PATH_COSINES);
+        put_u64(out, (uint64_t)rest.n);
+        Buf b = {0};
+        g_rest |= 1 << depth;
+        compress_body(rest.p, rest.n, &b, NULL, depth);
+        g_rest &= ~(1 << depth);
+        put_u64(out, (uint64_t)b.n); put(out, b.p, (size_t)b.n);
+        put_u64(out, (uint64_t)found); put(out, notes.p, (size_t)notes.n);
+        free(b.p);
+    }
+    free(rest.p); free(notes.p);
+    return found > 0;
+}
+static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
+    typedef struct { int64_t at, raw; } Seen;
+    const int64_t left = get_in(r, 1, n), size = (int64_t)get_u64(r);
+    Rd q = {get_bytes(r, size), size, 0};
+    must(size > 0 && q.p[0] != PATH_COSINES);              // not one in the other for ever
+    deeper();
+    uint8_t *const rest = got(malloc((size_t)left + 32));
+    decompress_body(&q, rest, left, depth);
+    const int64_t found = get_in(r, 1, n / 64);
+    Seen *const seen = got(malloc((size_t)found * sizeof *seen));
+    int64_t at = 0, took = 0;
+    for (int64_t i = 0; i < found; i++) {
+        const int64_t gap = get_in(r, 0, left - took);
+        must(gap <= n - at);
+        memcpy(out + at, rest + took, (size_t)gap);
+        at += gap; took += gap;
+        const int64_t same = get_in(r, 0, i);
+        if (same) {
+            seen[i] = seen[i - same];
+            must(seen[i].raw <= n - at);
+            memcpy(out + at, out + seen[i].at, (size_t)seen[i].raw);
+        } else {
+            const int first = (int)get_in(r, 0, CS_KINDS * (CS_PASSES + 1) - 1);
+            CsNotes c = {.at = at, .order = first % CS_KINDS, .passes = first / CS_KINDS};
+            const CsOrder *const o = &CS_ORDERS[c.order];
+            int64_t gaps[CS_PASSES] = {0};
+            c.groups = get_in(r, 1, cs_most(n - at, o->n)); c.across = get_in(r, 2, CS_WIDEST);
+            if (c.passes) {
+                const int cut = (int)get_in(r, 0, 3);
+                c.cut[0] = cut >> 1; c.cut[1] = cut & 1;
+                must(c.groups % c.across == 0 && c.cut[0] < o->wide && c.cut[1] < o->high);
+                for (int k = 0; k < c.passes; k++) {
+                    CsPass *const p = &c.pass[k];
+                    gaps[k] = get_in(r, 0, k ? n : 0);
+                    const int span = (int)get_in(r, 0, 4095), of = (int)get_in(r, 0, 7);
+                    p->from = span >> 6; p->to = span & 63; p->color = of >> 1; p->more = of & 1;
+                    must((p->color < o->colors || (!p->from && p->color == 3)) && (p->from ? p->from <= p->to : !p->to));
+                    p->back[0] = get_in(r, 0, n); p->back[1] = get_in(r, 0, n);
+                }
+            } else {
+                c.every = get_in(r, 0, c.groups); c.spare = (int)get_in(r, 0, 127);
+                for (int k = 0; k < 4; k++) c.back[k] = get_in(r, 0, at);
+            }
+            for (int k = 4; k < 6; k++) { c.back[k] = get_in(r, 0, at); must(!c.back[k] || (c.back[k] >= 64 && !memchr(out + at - c.back[k], 0, 64))); }
+            CsTable t[4];
+            CsCodes codes;
+            must(c.passes || cs_codes(out + at, at, &c, t, &codes));
+            const int bands = (int)get_in(r, 1, cs_down(&c) < CS_BANDS ? cs_down(&c) : CS_BANDS);
+            CsBand *const b = got(calloc((size_t)bands, sizeof *b));
+            int16_t *const x = got(malloc((size_t)(c.groups * o->n) * 64 * sizeof *x));
+            const uint8_t *from[CS_BANDS];
+            int64_t long_[CS_BANDS];
+            for (int k = 0; k < bands; k++) { long_[k] = (int64_t)get_u64(r); from[k] = get_bytes(r, long_[k]); }
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && bands > 1)
+            for (int k = 0; k < bands; k++) {
+                cs_band(&b[k], &c, bands, k, x, out + at);
+                coder_init_dec(&b[k].coder, from[k], long_[k]);
+                cs_band_code(&b[k]);
+                cs_band_done(&b[k]);
+            }
+            int bad = 0;
+            for (int k = 0; k < bands; k++) bad |= b[k].bad;
+            must(!bad);
+            free(b);
+            int64_t end = at;
+            if (!c.passes) {
+                const int64_t raw = cs_write(out + at, n - at, &codes, x, c.groups, c.every, c.spare);
+                must(raw > 0);
+                end += raw;
+            } else for (int k = 0; k < c.passes; k++) {
+                must(gaps[k] <= left - took && gaps[k] <= n - end);
+                memcpy(out + end, rest + took, (size_t)gaps[k]);
+                end += gaps[k]; took += gaps[k];
+                must(cp_tables(out + end, end, &c, k, t));
+                const int64_t raw = cp_write(out + end, n - end, &c, k, t, x);
+                must(raw > 0);
+                end += raw;
+            }
+            seen[i] = (Seen){at, end - at};
+            free(x);
+        }
+        at += seen[i].raw;
+    }
+    must(left - took == n - at);
+    memcpy(out + at, rest + took, (size_t)(n - at));
+    free(seen); free(rest);
+    g_nested--;
+}
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
     if (depth == 0 && !g_no_tokens && !g_no_decimals && spelled_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_SPELLED};
@@ -4852,6 +5047,10 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
             }
             free(b.p);
         }
+        return;
+    }
+    if (depth < 2 && cosines_encode(in, n, out, depth)) {
+        if (chosen) *chosen = (Plan){PATH_COSINES};
         return;
     }
     if (depth < 2 && open_encode(in, n, out, depth)) {
@@ -5262,22 +5461,20 @@ static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, 
 }
 
 // Returns 0, or -1 if this is no stream of ours, -2 if what comes out isn't what went in, or -3 if an older version made it. Then *outp is NULL.
-static int decompress(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *np) {
+static int unpack(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *np) {        // what pack() wrote
     Rd r = {in, len, 0};
     *outp = NULL;
     *np = 0;
-    if (len >= 9 && !memcmp(in, "FST", 3) && in[3] >= '1' && in[3] <= '4') return -3;
-    if (len < 9 || memcmp(in, "FST5", 4)) return -1;
-    r.i = 4;
+    if (len < 5) return -1;
     const int64_t n = (int64_t)get_u64(&r);
     if (r.n - r.i < 4 || n < 0 || n > (int64_t)1 << 40) return -1;
     uint32_t sum;
     memcpy(&sum, in + r.i, 4);
     r.i += 4;
     uint8_t *const out = malloc(n + 32);
-    if (!out) return -1;
+    if (!out) return -5;
     jmp_buf fault;                       // where damaged data leads: what the decoders held is lost, and nothing is given
-    if (setjmp(fault)) { g_fault = NULL; free(out); return -1; }
+    if (setjmp(fault)) { g_fault = NULL; free(out); return g_short ? -5 : -1; }
     g_fault = &fault;
     g_nested = 0; g_spelled = 0;
     decompress_body(&r, out, n, 0);
@@ -5286,6 +5483,13 @@ static int decompress(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *n
     *outp = out;
     *np = n;
     return 0;
+}
+static int decompress(const uint8_t *in, int64_t len, uint8_t **outp, int64_t *np) {
+    *outp = NULL;
+    *np = 0;
+    if (len >= 9 && !memcmp(in, "FST", 3) && in[3] >= '1' && in[3] <= '4') return -3;
+    if (len < 9 || memcmp(in, "FST5", 4)) return -1;
+    return unpack(in + 4, len - 4, outp, np);
 }
 // `depth` is as in compress_body(), and 4 within a path that holds what encode_plan() wrote.
 static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
@@ -5298,6 +5502,8 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     else if (path == PATH_NUM) num_decode(r, out, n);
     else if (path == PATH_GRID) grid_decode(r, out, n);
     else if ((path == PATH_OPEN || path == PATH_PIECES) && depth < 2) open_decode(r, out, n, depth, path == PATH_PIECES);
+    else if (path == PATH_COSINES && depth < 2) cosines_decode(r, out, n, depth);
+    else if (path == PATH_MIDDLE && !depth) mi_decode(r, out, n);
     else if (path == PATH_CHAIN && depth < 4) ch_decode(r, out, n);
     else if (path == PATH_TOKENS) tokens_decode(r, out, n);
     else if (path == PATH_BITS) {
@@ -5487,11 +5693,7 @@ static uint8_t *slurp(const char *path, int64_t *n) {
     return b;
 }
 
-static void spit(const char *path, const uint8_t *b, int64_t n) {
-    FILE *f = fopen(path, "wb");
-    if (!f || fwrite(b, 1, n, f) != (size_t)n) { perror(path); exit(1); }
-    fclose(f);
-}
+#include "blocks.h"
 
 void describe(Plan p, char *s) {
     if (p.path == PATH_NUM && p.num.dec) sprintf(s, "decimals %d-bit x%d, %d places, order %d%s", 8 * p.num.w, p.num.c, p.num.dec - 1, p.num.p, p.num.o ? " +header" : "");
@@ -5531,28 +5733,10 @@ int main(int argc, char **argv) {
     reccm_tables();
     grid_tables();
     df_init();
+    cs_tables();
     g_threads = omp_get_max_threads();
-    if (argc >= 4 && !strcmp(argv[1], "c")) {
-        int64_t n;
-        uint8_t *in = slurp(argv[2], &n);
-        Buf out = {0};
-        compress(in, n, &out, NULL);
-        spit(argv[3], out.p, out.n);
-        free(in); free(out.p);
-        return 0;
-    }
-    if (argc >= 4 && !strcmp(argv[1], "d")) {
-        int64_t len, n;
-        uint8_t *in = slurp(argv[2], &len), *out;
-        const int fault = decompress(in, len, &out, &n);
-        if (fault) {
-            fprintf(stderr, fault == -1 ? "not a stream of ours\n" : fault == -3 ? "made by an older version, which has to restore it\n" : "the data doesn't match its checksum, so nothing was written\n");
-            return 1;
-        }
-        spit(argv[3], out, n);
-        free(in); free(out);
-        return 0;
-    }
+    if (argc >= 4 && !strcmp(argv[1], "c")) return pack_file(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
+    if (argc >= 4 && !strcmp(argv[1], "d")) return unpack_file(argv[2], argv[3]);
     if (argc >= 3 && (!strcmp(argv[1], "bench") || !strcmp(argv[1], "bench1"))) {
         if (!strcmp(argv[1], "bench1")) g_threads = 1;
         int bad = 0;
@@ -5625,6 +5809,6 @@ int main(int argc, char **argv) {
                bad ? "SOME BAD" : "all ok");
         return bad;
     }
-    fprintf(stderr, "usage: fast c IN OUT | fast d IN OUT | fast bench FILE... | fast bench1 FILE... | fast batch T FILE...\n");
+    fprintf(stderr, "usage: fast c IN OUT [SIZE OF PARTS] | fast d IN OUT | fast bench FILE... | fast bench1 FILE... | fast batch T FILE...\n");
     return 2;
 }

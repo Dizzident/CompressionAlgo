@@ -3,7 +3,7 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
+`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines` or `varied`. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
 import base64
@@ -543,7 +543,223 @@ def two_bytes(g, size: int) -> bytes:
     return b"".join(out)
 
 
-KINDS = [rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives]
+# How the colors of a picture of cosines take turns: blocks of the first color across and down in each group, then for each block its color and its pair of tables.
+GROUPS = [(2, 2, (0, 0, 0, 0, 1, 2), (0, 0, 0, 0, 1, 1)), (1, 1, (0, 1, 2), (0, 1, 1)), (2, 1, (0, 0, 1, 2), (0, 0, 1, 1)), (1, 2, (0, 0, 1, 2), (0, 0, 1, 1)),
+          (1, 1, (0,), (0,)), (1, 1, (0, 1, 2), (0, 0, 0)), (2, 2, (0, 0, 0, 0, 1, 2), (0, 0, 0, 0, 0, 0))]
+ORDER = sorted(range(64), key=lambda i: (i // 8 + i % 8, i // 8 if (i // 8 + i % 8) % 2 else -(i // 8)))
+
+
+def code_table(symbols) -> tuple[bytes, dict]:
+    """Codes for symbols by how often each comes: the table as it is stored, and the code and length of each."""
+    values, count = np.unique(np.asarray(symbols), return_counts=True)
+    share = count / (count.sum() + 1)
+    length = np.clip(np.ceil(-np.log2(share)), 1, 16).astype(int)
+    while (2.0 ** -length).sum() >= 1:                       # the code of all ones stays free
+        length[np.argmin(length + (length == 16) * 99)] += 1
+    codes, code, at = {}, 0, 0
+    for i in np.lexsort((-count, length)):
+        code <<= int(length[i]) - at
+        at = int(length[i])
+        codes[int(values[i])] = (code, at)
+        code += 1
+    return bytes(np.bincount(length, minlength=17)[1:17].astype(np.uint8)) + bytes(codes), codes
+
+
+def cosine_codes(blocks: np.ndarray, kind, every: int = 0, fill: int = 1) -> tuple[list[bytes], bytes]:
+    """Blocks of 64 whole numbers, in the order of ORDER and of the stream, as Huffman codes; with a mark after `every` groups. Gives the tables and the codes."""
+    n, last, items = len(kind[2]), [0, 0, 0], []
+    for i, b in enumerate(blocks.tolist()):
+        if i % n == 0 and every and i and i // n % every == 0:
+            items.append(None)
+            last = [0, 0, 0]
+        color, table = kind[2][i % n], kind[3][i % n]
+        d, last[color] = b[0] - last[color], b[0]
+        items.append((2 * table, abs(d).bit_length(), d))
+        run = 0
+        for v in b[1:]:
+            if v:
+                while run > 15:
+                    items.append((2 * table + 1, 0xF0, 0))
+                    run -= 16
+                items.append((2 * table + 1, run << 4 | abs(v).bit_length(), v))
+                run = 0
+            else:
+                run += 1
+        if run:
+            items.append((2 * table + 1, 0, 0))
+    made = [code_table([x[1] for x in items if x and x[0] == t] or [0]) for t in range(4 if kind[3][-1] else 2)]
+    out, bits, marks = b"", [], 0
+    for x in items + [None]:
+        if x:
+            code, long = made[x[0]][1][x[1]]
+            bits.append(format(code, f"0{long}b"))
+            if size := x[1] & 15:
+                bits.append(format(x[2] if x[2] > 0 else x[2] + (1 << size) - 1, f"0{size}b"))
+            continue
+        whole = "".join(bits)
+        end = marks == (len(blocks) // n - 1) // every if every else True
+        whole += (str(fill) if end else "1") * (-len(whole) % 8)
+        out += int("1" + whole, 2).to_bytes(len(whole) // 8 + 1, "big")[1:].replace(b"\xff", b"\xff\0")
+        if not end:
+            out += bytes([255, 0xD0 + marks % 8])
+        bits, marks = [], marks + 1
+    return [t for t, _ in made], out
+
+
+def cosine_passes(blocks: np.ndarray, kind, across: int, script, cut: tuple[int, int] = (0, 0), head: bytes = b"\xff\xda\0\x08\1\1\0\1\5\2") -> bytes:
+    """The same blocks in several passes, each with its own table before it. script: the color (3: all by turns), the first and the last number, the bits that come later, and whether
+    it is a further bit of numbers that were there. cut: how many of the first color's columns and rows only fill up a group."""
+    n, down = len(kind[2]), len(blocks) // len(kind[2]) // across
+    first = [[] for _ in range(max(kind[2]) + 1)]
+    for c in range(len(first)):
+        w, h = (kind[0], kind[1]) if not c else (1, 1)
+        for y in range(down * h - (cut[1] if not c else 0)):
+            for x in range(across * w - (cut[0] if not c else 0)):
+                first[c].append((y // h * across + x // w) * n + kind[2].index(c) + (y % h * w + x % w if not c else 0))
+    all_of = blocks.tolist()
+    out = b""
+    for color, low_at, high_at, low, more in script:
+        items: list = []                                     # the table, the symbol and what comes behind it
+        if not low_at:
+            last = [0, 0, 0]
+            for i in range(len(all_of)) if color == 3 else first[color]:
+                v, c = all_of[i][0] >> low, kind[2][i % n]
+                if more:
+                    items.append((None, 0, str(v & 1)))
+                    continue
+                d, last[c] = v - last[c], v
+                size = abs(d).bit_length()
+                items.append((kind[3][i % n] if color == 3 else 0, size, format(d if d > 0 else d + (1 << size) - 1, f"0{size}b") if size else ""))
+        else:
+            run, waiting = 0, ""
+
+            def flush():
+                nonlocal run, waiting
+                if run:
+                    size = run.bit_length() - 1
+                    items.append((0, size << 4, (format(run - (1 << size), f"0{size}b") if size else "") + waiting))
+                run, waiting = 0, ""
+
+            for i in first[color]:
+                b = [(abs(v) >> low, v < 0) for v in all_of[i][low_at : high_at + 1]]
+                new = [k for k, (a, _) in enumerate(b) if (a == 1 if more else a)]
+                zeros, mine = 0, ""
+                for k, (a, minus) in enumerate(b):
+                    if not a:
+                        zeros += 1
+                        continue
+                    while zeros > 15 and new and k <= new[-1]:
+                        flush()
+                        items.append((0, 0xF0, mine))
+                        zeros, mine = zeros - 16, ""
+                    if more and a > 1:
+                        mine += str(a & 1)
+                        continue
+                    flush()
+                    size = a.bit_length()
+                    items.append((0, zeros << 4 | size, (str(int(not minus)) if more else format((1 << size) - 1 - a if minus else a, f"0{size}b")) + mine))
+                    zeros, mine = 0, ""
+                if zeros or mine:
+                    run, waiting = run + 1, waiting + mine
+                    if run == 0x7FFF or len(waiting) > 937:
+                        flush()
+            flush()
+        made = {t: code_table([x[1] for x in items if x[0] == t]) for t in sorted({x[0] for x in items if x[0] is not None})}
+        whole = "".join((format(made[t][1][s][0], f"0{made[t][1][s][1]}b") if t is not None else "") + bits for t, s, bits in items)
+        whole += "1" * (-len(whole) % 8)
+        codes = int("1" + whole, 2).to_bytes(len(whole) // 8 + 1, "big")[1:].replace(b"\xff", b"\xff\0")
+        out += b"".join(b"\xff\xc4\0" + bytes([len(t) + 3 & 255, k]) + t for k, (t, _) in made.items()) + head + codes
+    return out + b"\xff\xd9"
+
+
+def pass_script(g, colors: int) -> list[tuple[int, int, int, int, int]]:
+    """A sequence of passes as encoders use them."""
+    low = int(g.integers(0, 2))
+    script = [(c, 0, 0, low, 0) for c in ([3] if colors == 1 or g.random() < 0.6 else range(colors))]
+    fine, turns = [], [0] + [int(c) for c in g.permutation(range(1, colors))]
+    parts: list = []
+    for c in turns:
+        bits, split = int(g.integers(0, 4)), int(g.choice([0, 0, 2, 5, 8]))
+        parts.append([(c, a, b, bits, 0) for a, b in ([(1, split), (split + 1, 63)] if split else [(1, 63)])])
+        fine += [(c, 1, 63, k, 1) for k in reversed(range(bits))]
+    if g.random() < 0.5 and len(parts[0]) > 1:
+        parts.append([parts[0].pop()])                       # the rest of the first color comes behind the others
+    script += [p for part in parts for p in part]
+    if low:
+        fine[int(g.integers(0, len(fine) + 1)) : 0] = [(s[0], 0, 0, 0, 1) for s in script if not s[1]]
+    return script + fine
+
+
+def cosine_blocks(planes: list[np.ndarray], kind, steps: np.ndarray) -> np.ndarray:
+    """Pictures, one for each color with sides that are multiples of 8, as rounded cosines in the order of the stream."""
+    m = np.cos((2 * np.arange(8) + 1) * np.arange(8)[:, None] * np.pi / 16) * np.where(np.arange(8) == 0, np.sqrt(1 / 8), 0.5)[:, None]
+    done = []
+    for k, px in enumerate(planes):
+        high, wide = px.shape[0] // 8, px.shape[1] // 8
+        b = m @ (px.reshape(high, 8, wide, 8).swapaxes(1, 2) - 128.0) @ m.T
+        done.append(np.rint(b.reshape(high, wide, 64)[:, :, ORDER] / steps[min(k, 1)]).astype(int))
+    across, down = done[0].shape[1] // kind[0], done[0].shape[0] // kind[1]
+    y, x = np.mgrid[0:down, 0:across]
+    turns = [done[c][y * kind[1] + j // kind[0], x * kind[0] + j % kind[0]] if c == 0 else done[c][y, x] for j, c in enumerate(kind[2])]
+    v = np.stack(turns, axis=2).reshape(-1, 64)
+    return np.concatenate([np.clip(v[:, :1], -1023, 1023), np.clip(v[:, 1:], -1023, 1023)], axis=1)
+
+
+def with_tables(tables: list[bytes], codes: bytes, steps, apart: int = 5, between: bytes = b"\xff\xda\0\x0c\3\1\0\2\x11\3\x11\0\x3f\0", in_turns: bool = True) -> bytes:
+    """Steps, tables and codes one after the other, much as in a JPEG file."""
+    order = range(len(tables)) if in_turns or len(tables) < 4 else (0, 2, 1, 3)
+    lists = b"".join(b"\xff\xdb\0\x43" + bytes([i]) + bytes(np.asarray(s, dtype=np.uint8)) for i, s in enumerate(steps))
+    return lists + b"".join((b"\xff\xc4\0" + bytes([len(tables[t]) & 255, t])[:apart])[-apart:] + tables[t] for t in order) + between + codes + b"\xff\xd9"
+
+
+def cosines(g, size: int) -> bytes:
+    """Pictures as cameras and web pages have them: blocks of cosines, rounded and in Huffman codes. Now and then cut off, damaged, without the steps, or twice."""
+    out = b""
+    for _ in range(int(g.choice([1, 1, 2]))):
+        kind = GROUPS[int(g.integers(0, len(GROUPS)))]
+        groups = max(int(size * 2 ** g.uniform(-1, 1)) // (40 * len(kind[2])), 4)
+        across = int(g.integers(2, max(3, min(groups // 2, 90))))
+        down = max(groups // across, 1)
+        planes = []
+        for k in range(max(kind[2]) + 1):
+            high, wide = 8 * down * (kind[1] if not k else 1), 8 * across * (kind[0] if not k else 1)
+            y, x = np.mgrid[0:high, 0:wide]
+            px = 128 + g.uniform(0, 90) * np.sin(y / g.uniform(5, 200) + k) + g.uniform(0, 90) * np.cos(x / g.uniform(5, 200) - k) + g.normal(0, g.uniform(0.1, 20), y.shape)
+            for _ in range(int(g.integers(0, 12))):
+                px[int(g.integers(0, high)):, int(g.integers(0, wide)):][:int(g.integers(1, 90)), :int(g.integers(1, 90))] = g.integers(0, 256)
+            planes.append(np.clip(px, 0, 255))
+        rough = np.add.outer(np.arange(8), np.arange(8)).ravel()[ORDER]
+        steps = np.clip(np.rint((g.uniform(1, 16, (2, 1)) + g.uniform(0, 8, (2, 1)) * rough + g.uniform(0, 3, (2, 64)))), 1, 255)
+        blocks = cosine_blocks(planes, kind, steps)
+        if g.random() < 0.15:
+            blocks = blocks[:len(blocks) - int(g.integers(0, across)) * len(kind[2])]      # the last row isn't full
+        if g.random() < 0.1:
+            blocks = np.where(g.random(blocks.shape) < 0.02, g.integers(-1023, 1024, blocks.shape), blocks)
+        if g.random() < 0.4 and len(blocks) % (across * len(kind[2])) == 0:
+            cut = (int(g.integers(0, kind[0])), int(g.integers(0, kind[1])))
+            lists = b"".join(b"\xff\xdb\0\x43" + bytes([i]) + bytes(s.astype(np.uint8)) for i, s in enumerate(steps))
+            one = lists + cosine_passes(blocks, kind, across, pass_script(g, max(kind[2]) + 1), cut)
+            if g.random() < 0.15:
+                one = bytearray(one)
+                one[int(g.integers(0, len(one)))] = int(g.integers(0, 256))
+            out += bytes(one[: int(g.integers(1, len(one)))] if g.random() < 0.15 else one) + g.bytes(int(g.integers(0, 40)))
+            continue
+        tables, codes = cosine_codes(blocks, kind, int(g.choice([0, 0, 0, across, 1, int(g.integers(1, 60))])), int(g.integers(0, 2)))
+        if g.random() < 0.15:
+            steps = steps[:int(g.integers(0, 2))] if g.random() < 0.5 else g.integers(0, 256, (2, 64))    # not there, or others
+        one = with_tables(tables, codes, steps, int(g.choice([5, 5, 1, 0])), g.bytes(int(g.integers(0, 30))) if g.random() < 0.3 else b"\xff\xda\0\x08\1\1\0\0\x3f\0", bool(g.integers(0, 2)))
+        if g.random() < 0.15:
+            one = one[:int(g.integers(len(one) // 2, len(one)))]
+        if g.random() < 0.15:
+            damaged = bytearray(one)
+            for at in g.integers(0, len(one), int(g.integers(1, 9))):
+                damaged[at] ^= int(g.integers(1, 256))
+            one = bytes(damaged)
+        out += (words(g, 300) if g.random() < 0.3 else g.bytes(int(g.integers(0, 60)))) + one * int(g.choice([1, 1, 1, 2]))
+    return out
+
+
+KINDS = [rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines]
 
 
 def make(seed: int, number: int, kind: str = "") -> bytes:

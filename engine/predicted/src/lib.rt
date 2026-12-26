@@ -1,0 +1,104 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Streams of bits and bytes under any predictor. `there_and_back` is the round trip as a program: its contract says that what
+//! was encoded comes back, whatever the predictor, and that such a stream is never called damaged.
+
+use coder64::{Decoder, Encoder};
+use numbers::{adapt, p_of};
+
+ghost { from Rattle.numbers.specs use adapt, p_of };
+ghost { from Rattle.coder64.specs use FULL, Follows, encode as encoded, decode as decoded, moved };
+
+/// What foretells the next step from the values before it. Both ways through a stream use the same one from the same start.
+pub trait Predictor {
+    /// What `next` gives.
+    ghost gives: { Self → Option ℕ };
+    /// What it becomes once it knows the next value.
+    ghost after: { Self → ℕ → Self };
+    /// The coder needs p < 4096: at 4096, a 0 could have no room between the bounds.
+    ghost below: { (it : Self) (p : ℕ) → gives it ≡ Some p → p < 4096 };
+
+    /// The next step: a bit that is 1 with probability p / 4096, or a byte of which nothing is known.
+    fn next(&self) -> Option<u32>
+        ensures { result ≡ gives self.now };
+
+    fn learn(&mut self, value: u8)
+        ensures { self.new ≡ after self.old value };
+}
+
+/// The stream of the values, each coded as the predictor says at that point.
+pub fn encode<P: Predictor + Drop>(m: P, values: &[u8]) -> Vec<u8>
+    requires { Follows (specs.rule P-Predictor.gives P-Predictor.after m) [] values.now }
+    ensures { result ≡ encoded (specs.rule P-Predictor.gives P-Predictor.after m) values.now }
+{
+    let mut now = m;
+    let mut e = Encoder::new();
+    for &v in values {
+        match now.next() {
+            Some(p) => e.code(v == 1, p),
+            None => e.code_byte(v),
+        }
+        now.learn(v);
+    }
+    e.finish()
+}
+
+/// The n values of a stream, or `None` if it is damaged in such a way that the decoder reads far beyond its end.
+pub fn decode<P: Predictor + Drop>(m: P, n: usize, input: &[u8]) -> Option<Vec<u8>>
+    ensures some { (vs : List ℕ) → result ≡ Some vs → vs ≡ decoded (specs.rule P-Predictor.gives P-Predictor.after m) n input.now }
+    ensures none {
+        result ≡ None → length input.now + 8 < 8 + 4 * moved (specs.rule P-Predictor.gives P-Predictor.after m) [] n 0 FULL input.now
+    }
+{
+    let mut now = m;
+    let mut d = Decoder::new(input);
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..n {
+        let v = match now.next() {
+            Some(p) => if d.code(p, input) { 1 } else { 0 },
+            None => d.code_byte(input),
+        };
+        out.push(v);
+        now.learn(v);
+    }
+    if d.over(input) { None } else { Some(out) }
+}
+
+/// Encodes the values and decodes them again.
+pub fn there_and_back<P: Predictor + Drop>(m: P, again: P, values: &[u8]) -> Option<Vec<u8>>
+    requires same { again ≡ m }
+    requires fits { Follows (specs.rule P-Predictor.gives P-Predictor.after m) [] values.now }
+    ensures { result ≡ Some values.now }
+{
+    let stream = encode(m, values);
+    decode(again, values.len(), &stream)
+}
+
+/// The simplest predictor that learns: every step is a bit, and one counter goes a part of the way to each.
+#[derive(Drop)]
+pub struct Counter {
+    pub s: u16,
+}
+
+impl Predictor for Counter {
+    ghost gives = { λ it. Some (p_of it.s) };
+    ghost after = { λ it value. record { s = adapt it.s (eqb value 1) 4 } };
+    ghost below = { λ it p is. specs.counter-below it.s p is };
+
+    fn next(&self) -> Option<u32> {
+        Some(p_of(self.s))
+    }
+
+    fn learn(&mut self, value: u8) {
+        self.s = adapt(self.s, value == 1, 4);
+    }
+}
+
+/// Bits, one in each byte, under such a counter: they come back, so what `there_and_back` asks for can be met.
+pub fn bits_back(bits: &[u8]) -> Option<Vec<u8>>
+    requires { specs.AllBits bits.now }
+    ensures { result ≡ Some bits.now }
+{
+    there_and_back(Counter { s: 32768 }, Counter { s: 32768 }, bits)
+}

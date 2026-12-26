@@ -21,18 +21,23 @@ decoder's predictor to give the same probabilities as the encoder's, so the proo
    counters, indexed by the byte before and the bits of this byte so far. It proves
    `round_trip_bytes : (input : List ℕ) → Bytes input → decompress (length input) (compress input) ≡ input`.
 
+The fast engine's coder has the same split, with 64-bit bounds: see [below](#the-fast-engines-coder).
+
 The floating-point least squares of the grid coder ports as it is: `MaybeNan<f64>` has deterministic
 arithmetic and no proof obligations, and a twin needs no more than that.
 
 ## Status
 
-All crates build with a verdict. For `coder` and `order1` it says that their code meets its contracts, which name the spec
-functions that the round trips are about.
+All crates build with a verdict. For `coder`, `order1`, `coder64`, `numbers` and `predicted` it says that their code meets its contracts, which
+name the spec functions that the round trips are about.
 
 | Crate | What `bazel build` proves |
 |---|---|
 | `coder` | `Encoder::code` and `finish` write what `specs.enc` writes, and `Decoder::code` reads what `specs.dec` reads: the same bit, range and position in the stream. |
 | `order1` | `compress(input) ≡ specs.compress input`, `decompress(stream, n) ≡ specs.decompress n stream`, and `round_trip(input) ≡ input` for every slice of bytes. |
+| `coder64` | The fast engine's arithmetic coder: each call of `code`, `code_bits`, `code_byte` and `finish` writes, and each of the decoder's reads, what the spec says, for undamaged and damaged streams. |
+| `numbers` | Its adaptive bits and whole numbers (`res_code`), the same way. |
+| `predicted` | `there_and_back(m, m, values) ≡ Some values`: whatever the predictor `m`, what `coder64` encodes comes back, and isn't called damaged. |
 | `deflate` | Restoring zip-style streams (deflate and LZW) from their texts and notes has no undefined behavior, for any input. It has no contract yet. |
 | `unpack` | The same for restoring what the Python engine packed, with all of its 16 predictors and all three back ends. |
 | `pack`, `app` | The same for packing, with 14 of the predictors, and for the application, which does both. |
@@ -50,6 +55,27 @@ codes about 45 MB/s each way. An order-1 predictor alone is far from the prototy
 comes to 465,829 bytes against zip's 388,841, and x-ray to 632,078 against 710,919.
 
 `prototype/native/coder.c` writes the same format as `coder/specs`, including the one-byte end.
+
+## The fast engine's coder
+
+`coder64` and `numbers` write the same bytes as `prototype/fast/coder.h`. What is proved, by the name in `coder64/specs/Lib.antt` if no other is given:
+
+- **What was coded comes back.** `round_trip` says it of the spec, for any mix of bits and bytes and any predictor that depends only on the values before
+  and gives p < 4096. `there_and_back` in `predicted` is a program with that contract. It is generic, and a trait asks three things of a predictor: what it gives
+  next, how it learns, and that p stays below 4096.
+- **A whole number and its counters come back** (`number_round_trip` in `numbers`), for numbers below 2^63, in each of the 64 contexts. The steps of `predicted` are bits
+  and bytes only, so a stream that mixes in whole numbers isn't yet one theorem.
+- **Settling always ends,** after at most two rounds (`cut-settles`), and neither half of the range is ever empty for p from 0 to 4095 (`bit-bounds`). For
+  p = 4096 that is false: `no-room` shows bounds between which a 0 has no room, and there the decoder always reads a 1. No caller passes 4096.
+- **The end takes 1 to 4 bytes** (`end-length`), and zeros after them keep the decoder within the bounds (`end-fits`).
+- **An undamaged stream is never called damaged** (`never_over`). The decoder gets at most 7 bytes beyond the end, and `coder_over` allows 8.
+- **How long a stream can get** (`size`): at most 128/85 = 1.506 bytes for each bit, 2 for each byte and 4 for the end, for p from 1 to 4095.
+- **Damaged data stops nothing.** The decoder's contracts hold for any input, so it can't divide by zero, overflow or read outside the input.
+
+Not proved: the speed, the fast engine's predictors, and the three coding steps that `prototype/fast/token.h` has of its own.
+
+`coder64_trial/compare.sh 1 5 3000` runs made-up steps through C and through the proved code, and compares the streams, the values, and what both make of
+damaged streams. Two of its seven kinds of scripts steer the bounds to a multiple of 2^32, which is where such a coder can go wrong.
 
 ## Checking
 
@@ -102,5 +128,5 @@ data and compares it. If that ever failed, it would store the data as it is and 
 ## Next
 
 - `deflate`: turn its checks into proofs, function by function, so that it can't panic. Then its round trip.
-- The fast engine's coders, which are what makes the results in the main README: first the ones that restore.
+- The fast engine's predictors, which are what makes the results in the main README: first the ones that restore. Its coder is done.
 - Proofs for `unpack`, one predictor at a time: that it can't panic, then its round trip. Each needs only its twin and the proof that its code computes it.

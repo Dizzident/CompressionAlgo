@@ -20,7 +20,8 @@ _Noreturn static __attribute__((cold, noinline)) void bad_stream(void) {
 }
 static inline void must(int ok) { if (__builtin_expect(!ok, 0)) bad_stream(); }
 static inline void deeper(void) { must(++g_nested <= 16); }         // no encoder nests more than a few
-static inline void *got(void *p) { must(p != NULL); return p; }   // for sizes that the stream names
+static int g_short;                   // 1 if there wasn't enough memory
+static inline void *got(void *p) { if (__builtin_expect(!p, 0)) { g_short = 1; bad_stream(); } return p; }     // for sizes that the stream names
 
 // Sums that damaged or odd data may take out of range: they wrap, the same way everywhere.
 static inline int64_t add64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
@@ -46,9 +47,13 @@ static inline int ilog2u(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
 
 typedef struct {
     uint64_t x1, x2, x;      // the bounds, and when decoding, what was read
-    uint8_t *out;
+    uint8_t *out;            // from malloc(). It moves when it gets longer, so it is to be taken from here once all is coded, and freed
     const uint8_t *in;
-    int64_t o, ip, inlen;
+    int64_t o, ip;
+    union {
+        int64_t inlen;       // when decoding
+        int64_t room;        // when coding, of `out`: always 8 bytes more than are written, for the end. With a place of its own, restoring pictures took 10% more instructions
+    };
     int dec;
 } Coder;
 
@@ -56,8 +61,27 @@ typedef struct {
 // encoder had written, which ends with 1 to 8 more. Asked now and then, so that what is damaged doesn't go on for long.
 static inline int coder_over(const Coder *c) { return c->ip > c->inlen + 8; }
 
-static inline void coder_init_enc(Coder *c, uint8_t *out) {
-    *c = (Coder){0, ~0ull, 0, out, NULL, 0, 0, 0, 0};
+// How much odd data takes at the worst isn't known, so `room` is only what it should take. When that is used up, it gets more. A build with -DCODER_SMALL gives too little every time,
+// which shows whoever keeps to an old place.
+static __attribute__((cold, noinline)) uint8_t *coder_more(uint8_t *out, int64_t room) { return got(realloc(out, (size_t)room)); }
+static inline void coder_init_behind(Coder *c, uint8_t *out, int64_t o, int64_t room) {       // behind the first o bytes of what malloc() gave
+#ifdef CODER_SMALL
+    room = o + 8; out = coder_more(out, room);
+#endif
+    *c = (Coder){.x2 = ~0ull, .out = out, .o = o, .room = room};
+}
+static inline void coder_init_enc(Coder *c, int64_t room) { coder_init_behind(c, got(malloc((size_t)room + 64)), 0, room + 64); }
+static inline void coder_again(Coder *c) { *c = (Coder){.x2 = ~0ull, .out = c->out, .room = c->room}; }        // from the start, in the same place
+static inline void coder_back(Coder *c, const Coder *was) {                                   // to where it was
+    uint8_t *const out = c->out;
+    const int64_t room = c->room;
+    *c = *was; c->out = out; c->room = room;
+}
+static inline void coder_write(Coder *c, uint32_t v) {
+    if (__builtin_expect(c->o + 12 > c->room, 0)) { c->room = 2 * c->room + 64; c->out = coder_more(c->out, c->room); }
+    v = __builtin_bswap32(v);
+    memcpy(c->out + c->o, &v, 4);
+    c->o += 4;
 }
 
 // The next 4 bytes, with zeros after the end.
@@ -69,7 +93,7 @@ static inline uint32_t coder_read(Coder *c) {
     return v;
 }
 static inline void coder_init_dec(Coder *c, const uint8_t *in, int64_t len) {
-    *c = (Coder){0, ~0ull, 0, NULL, in, 0, 0, len, 1};
+    *c = (Coder){.x2 = ~0ull, .in = in, .inlen = len, .dec = 1};
     c->x = coder_read(c);
     c->x = c->x << 32 | coder_read(c);
 }
@@ -97,11 +121,7 @@ static inline int code(Coder *c, int bit, int p) {
     } else { lo = bit ? x1 : xmid + 1; hi = bit ? xmid : x2; }        // here the bit is known, so no jump, which could be mispredicted
     while (__builtin_expect((lo ^ hi) >> 32 == 0, 0)) {
         if (c->dec) c->x = c->x << 32 | coder_read(c);
-        else {
-            const uint32_t v = __builtin_bswap32((uint32_t)(hi >> 32));
-            memcpy(c->out + c->o, &v, 4);
-            c->o += 4;
-        }
+        else coder_write(c, (uint32_t)(hi >> 32));
         lo <<= 32;
         hi = hi << 32 | 0xffffffffu;
     }
@@ -122,11 +142,7 @@ static inline int code_byte(Coder *c, int byte) {
     uint64_t lo = c->x1 + part * (uint64_t)byte, hi = lo + part - 1;
     while ((lo ^ hi) >> 32 == 0) {
         if (c->dec) c->x = c->x << 32 | coder_read(c);
-        else {
-            const uint32_t v = __builtin_bswap32((uint32_t)(hi >> 32));
-            memcpy(c->out + c->o, &v, 4);
-            c->o += 4;
-        }
+        else coder_write(c, (uint32_t)(hi >> 32));
         lo <<= 32;
         hi = hi << 32 | 0xffffffffu;
     }
