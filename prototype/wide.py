@@ -21,6 +21,7 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 import tempfile
 import urllib.request
 import zipfile
@@ -226,12 +227,22 @@ SPEED_KINDS = {
 }
 
 
-def speed(threads: int, runs: int, times: int = 8) -> None:
-    """How fast our engine is on each kind of file: one file after the other on one thread, and many at once. The fastest run counts, since other programs only slow it."""
+def used_by_others(seconds: float = 5) -> float:
+    """How much of the processor other programs use, in percent, while this one waits. The system's load says less: it remembers what ran minutes ago."""
+    read = lambda: [int(v) for v in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    a = read()
+    time.sleep(seconds)
+    d = [y - x for x, y in zip(a, read())]
+    return round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)         # neither idle nor waiting for a disk
+
+
+def speed(threads: int, runs: int, times: int = 8, only: str = "") -> None:
+    """How fast our engine is on each kind of file: one file after the other on one thread, and many at once. The fastest run counts, since other programs only slow it.
+    `only` names one kind to measure again, or "All"."""
     kind = {f[0]: f[1] for f in FILES} | {n: datasets.DATASETS[n][0] for n in old_names()}
     every = {n: next(k for k, starts in SPEED_KINDS.items() if kind[n].startswith(starts)) for n in names() + old_names()}
-    before, rows = os.getloadavg()[0], {}
-    for k in [*SPEED_KINDS, "All"]:
+    others, rows = used_by_others(), load()["speed"]["kinds"] if only else {}
+    for k in [only] if only else [*SPEED_KINDS, "All"]:
         files = [str(place(n)) for n in every if k in (every[n], "All")]
         row = {"files": len(files)}
         for t, many in ((1, files), (threads, files * max(times, -(-4 * threads // len(files))))):
@@ -245,7 +256,7 @@ def speed(threads: int, runs: int, times: int = 8) -> None:
             row["one" if t == 1 else "many"] = best
         rows[k] = row
         print(k, row, flush=True)
-    store({"speed": {"threads": threads, "load": [round(before, 1), round(os.getloadavg()[0], 1)], "kinds": rows}})
+    store({"speed": {"threads": threads, "runs": runs, "others": others, "kinds": rows}})
 
 
 def speed_table(r: dict) -> list[str]:
@@ -254,7 +265,7 @@ def speed_table(r: dict) -> list[str]:
     t = s["threads"]
     md = ["### Speed for each kind of file", "",
           f"In MB/s (millions of bytes of the original for each second), for the 126 files of the tables below, of up to 1 MiB each. \"One at a time\" is on one thread, \"many at once\" on {t}. "
-          f"Measured by `wide.py speed` on a Ryzen 7 9800X3D, while other programs used it too (its load was {s['load'][0]:.0f} before and {s['load'][1]:.0f} at the end; ours alone make it 16).", "",
+          f"Measured by `wide.py speed` on a Ryzen 7 9800X3D, the fastest of {s['runs']} runs. Other programs used {s['others']:.0f}% of the processor when it began.", "",
           "| Kind of file | Files | Packed to | Compress, one at a time | Restore, one at a time | Compress, many at once | Restore, many at once |", "|---|---:|---:|---:|---:|---:|---:|"]
     for k in [*SPEED_KINDS, "All"]:
         v = s["kinds"][k]
@@ -386,6 +397,7 @@ def main() -> None:
     p.add_argument("-j", type=int, default=4)
     p.add_argument("--only", help="a tool of `run`")
     p.add_argument("--runs", type=int, default=3, help="of `speed`")
+    p.add_argument("--again", default="", help="of `speed`: one kind, or All, to be measured again")
     a = p.parse_args()
     if a.what == "fetch":
         fetch()
@@ -408,7 +420,7 @@ def main() -> None:
                 store({"paq8px -9L": {name: size}})
                 print(f"{name:20} {size:>9,}", flush=True)
     elif a.what == "speed":
-        speed(os.cpu_count(), a.runs)
+        speed(os.cpu_count(), a.runs, only=a.again)
     else:
         report()
 

@@ -64,11 +64,11 @@ far behind on programs and source code (up to 61% larger), where paq8px goes on 
   ([how](prototype/FINDINGS.md#a-choice-that-is-checked-afterwards)).
 - Sizes are with one thread for each file. With several, long files are coded in parts side by side: with 16 threads 20 of the 101 files get larger, and all of them together 0.6%.
 - In the grids, bsc is the better of its two settings here, and "the best fast one" is the smallest of the five for that file.
-- **Speed**: the [table below](#speed-for-each-kind-of-file) has it for each kind of file. It was measured while other programs kept the machine busy, and this machine has done twice as much in quieter minutes: 74 to 86 MB/s compressing and
-  123 to 153 decompressing over all files, 16 threads at once. Compared at the same moment, commit a9dfc0b packs about 19% slower than cfc401f and unpacks 4% slower: that is the price of smaller files. Since then it takes another 2.4% of work to pack the 25 datasets, and 1% to unpack
+- **Speed**: the [table below](#speed-for-each-kind-of-file) has it for each kind of file. It was measured while other programs used next to nothing of the machine. With many files at once on 16 threads, all 126 files are compressed at
+  61 MB/s and restored at 100, and the 25 datasets that the engine was built on at 105 and 185. Text, JSON, measurements and DNA reach 100 MB/s both ways; programs, source code and archives are far from it. Compared at the same moment, commit a9dfc0b packs about 19% slower than cfc401f and unpacks 4% slower: that is the price of smaller files. Since then it takes another 2.4% of work to pack the 25 datasets, and 1% to unpack
   ([where the time goes](prototype/FINDINGS.md#what-the-smaller-files-cost-in-packing-time)). Files with zipped pictures in them take about twice as long as in that version, both ways.
 - **Memory**: 2 GB are enough to restore a file of any size ([how](prototype/FINDINGS.md#files-of-any-size-in-2-gb-of-memory)). Where more is free, up to three quarters of it are used, both ways, to work on more blocks of a large file at once.
-  A file of 1 MiB takes 14 to 75 MiB to compress on one thread and 13 to 30 to restore, and one PDF full of packed streams 230 and 161. The 13 whole files of 5 to 51 MB take up to 333 MiB to compress and 226 to restore on one thread, and 771 and 551 on 16.
+  A file of 1 MiB takes 14 to 77 MiB to compress on one thread and 12 to 30 to restore, and one PDF full of packed streams 230 and 161. The 13 whole files of 5 to 51 MB take up to 333 MiB to compress and 213 to restore on one thread, and 820 and 572 on 16.
   zstd and xz restore in much less, 14 and 53 MiB on the largest of them ([the tables](prototype/results/FAST.md#memory)).
 - **JPEG pictures** get smaller by about a fifth: 21% over 50 larger ones. On 38 small ones of a system's manuals ours are 8.5% larger than paq8px's, which has a coder made for them; on 39 that load in several passes, for which it has none, ours are 18.9% smaller
   ([how](prototype/FINDINGS.md#pictures-from-cameras-and-the-web)).
@@ -91,43 +91,43 @@ far behind on programs and source code (up to 61% larger), where paq8px goes on 
 
 ### Speed for each kind of file
 
-In MB/s (millions of bytes of the original for each second), for the 126 files of the tables below, of up to 1 MiB each. "One at a time" is on one thread, "many at once" on 16. Measured by `wide.py speed` on a Ryzen 7 9800X3D, while other programs used it too (its load was 18 before and 34 at the end; ours alone make it 16).
+In MB/s (millions of bytes of the original for each second), for the 126 files of the tables below, of up to 1 MiB each. "One at a time" is on one thread, "many at once" on 16. Measured by `wide.py speed` on a Ryzen 7 9800X3D, the fastest of 5 runs. Other programs used 2% of the processor when it began.
 
 | Kind of file | Files | Packed to | Compress, one at a time | Restore, one at a time | Compress, many at once | Restore, many at once |
 |---|---:|---:|---:|---:|---:|---:|
-| Text, books | 19 | 21% | 11 | 14 | 75 | 107 |
-| Source code | 12 | 13% | 4.0 | 6.0 | 26 | 36 |
-| JSON, YAML, XML, SVG | 7 | 8% | 13 | 30 | 83 | 211 |
-| Logs | 6 | 5% | 10 | 16 | 64 | 105 |
-| CSV and other tables as text | 10 | 8% | 7.7 | 9.7 | 53 | 71 |
-| Databases, spreadsheets | 7 | 22% | 5.9 | 9.2 | 41 | 64 |
-| Programs | 16 | 34% | 4.1 | 4.4 | 30 | 32 |
-| Photos and pictures, not packed | 18 | 24% | 7.1 | 12 | 52 | 103 |
-| Pictures, packed (PNG, JPEG) | 2 | 35% | 2.1 | 3.0 | 15 | 23 |
-| Archives, documents (zip, tar.gz, PDF) | 5 | 36% | 1.8 | 3.7 | 11 | 26 |
-| Sound | 7 | 34% | 7.6 | 13 | 54 | 85 |
-| Measurements, signals | 8 | 24% | 12 | 24 | 75 | 169 |
-| DNA, genes, proteins | 5 | 16% | 10 | 14 | 64 | 87 |
-| 3D shapes, fonts, neural weights | 4 | 33% | 5.1 | 7.3 | 36 | 53 |
-| **All** | 126 | 22% | 5.9 | 8.3 | 36 | 54 |
+| Text, books | 19 | 21% | 12 | 17 | 115 | 170 |
+| Source code | 12 | 13% | 4.5 | 6.9 | 36 | 54 |
+| JSON, YAML, XML, SVG | 7 | 8% | 14 | 34 | 113 | 314 |
+| Logs | 6 | 5% | 11 | 18 | 88 | 151 |
+| CSV and other tables as text | 10 | 8% | 8.5 | 11 | 78 | 112 |
+| Databases, spreadsheets | 7 | 22% | 7.0 | 11 | 59 | 92 |
+| Programs | 16 | 34% | 4.8 | 5.4 | 44 | 51 |
+| Photos and pictures, not packed | 18 | 24% | 7.9 | 14 | 72 | 145 |
+| Pictures, packed (PNG, JPEG) | 2 | 35% | 2.3 | 3.1 | 26 | 39 |
+| Archives, documents (zip, tar.gz, PDF) | 5 | 34% | 1.7 | 3.0 | 14 | 26 |
+| Sound | 7 | 34% | 8.8 | 15 | 76 | 132 |
+| Measurements, signals | 8 | 24% | 13 | 26 | 110 | 246 |
+| DNA, genes, proteins | 5 | 16% | 12 | 17 | 112 | 157 |
+| 3D shapes, fonts, neural weights | 4 | 33% | 5.8 | 8.4 | 53 | 84 |
+| **All** | 126 | 22% | 6.7 | 9.8 | 61 | 100 |
 
 One large file, on 16 threads:
 
 | File | What it is | Size, MB | Packed to | Compress, MB/s | Restore, MB/s |
 |---|---|---:|---:|---:|---:|
-| mozilla | executables (tar) | 51 | 18% | 18 | 22 |
-| jena_climate.csv | table: weather CSV | 43 | 6% | 23 | 69 |
-| webster | text: dictionary | 41 | 14% | 33 | 65 |
-| nci | database: chemistry text | 34 | 3% | 32 | 107 |
-| samba | source code (tar) | 22 | 12% | 15 | 19 |
-| dickens | text: English | 10 | 20% | 22 | 47 |
-| osdb | database: MySQL binary | 10 | 18% | 15 | 33 |
-| mr | image: 16-bit MRI (DICOM) | 10 | 15% | 29 | 57 |
-| x-ray | image: 12-bit X-ray | 8 | 41% | 36 | 47 |
-| sao | floats: star catalog | 7 | 29% | 33 | 60 |
-| reymont | document: PDF | 7 | 13% | 18 | 59 |
-| ooffice | executable: DLL | 6 | 28% | 14 | 14 |
-| xml | markup: XML | 5 | 6% | 18 | 21 |
+| mozilla | executables (tar) | 51 | 18% | 30 | 40 |
+| jena_climate.csv | table: weather CSV | 43 | 6% | 46 | 98 |
+| webster | text: dictionary | 41 | 14% | 83 | 134 |
+| nci | database: chemistry text | 34 | 3% | 68 | 254 |
+| samba | source code (tar) | 22 | 12% | 21 | 30 |
+| dickens | text: English | 10 | 20% | 55 | 67 |
+| osdb | database: MySQL binary | 10 | 18% | 27 | 44 |
+| mr | image: 16-bit MRI (DICOM) | 10 | 15% | 50 | 101 |
+| x-ray | image: 12-bit X-ray | 8 | 41% | 59 | 81 |
+| sao | floats: star catalog | 7 | 29% | 65 | 93 |
+| reymont | document: PDF | 7 | 13% | 41 | 100 |
+| ooffice | executable: DLL | 6 | 28% | 29 | 29 |
+| xml | markup: XML | 5 | 6% | 34 | 41 |
 
 ### New files: 101 that the engine never saw while it was built
 
@@ -368,7 +368,7 @@ Met by the fast engine, on Linux ([how](prototype/FINDINGS.md#files-of-any-size-
 2. **One generic engine within 0.5% of the best specialist** (xz, zstd, brotli, 7-Zip's PPMd, FLAC, lossless JPEG XL) on every real-world dataset of
    the benchmark. Met by the Python engine, on 25 of 25 ([`SPECIALISTS.md`](prototype/results/SPECIALISTS.md)).
 3. **100 MB/s each way, and 8% smaller than paq8px.** **Not met.** On the 25 datasets it is 17% smaller, though most of its lead is one zip file, a star
-   catalog and two sound clips: without those it is 1.7% larger. On new files it is larger, as the tables above show. Unpacking many files at once is above 100 MB/s, and packing is at 74 to 86 while the machine is shared.
+   catalog and two sound clips: without those it is 1.6% larger. On new files it is larger, as the tables above show. With many files at once, the 25 datasets reach 105 MB/s packing and 185 restoring, but all 126 files only 61 and 100.
 4. **The final application in Rattle**, which does what the prototype does. Started.
 5. **The best lossless video compressor, fast enough to deliver video.** Uncompressed frames and sound go in as one file, and come back exactly and in real time. The marks are the lossless modes of FFV1, H.264, H.265, VP9 and AV1,
    with FLAC for the sound. Started: so far each frame is coded without a look at the one before ([where it stands](#lossless-video)).

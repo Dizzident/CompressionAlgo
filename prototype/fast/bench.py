@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -39,7 +40,18 @@ BSC = ROOT / "opponents" / "libbsc" / "out" / "bsc"
 RESULTS = ROOT / "results"
 ZSTD_JSON = RESULTS / "zstd_levels.json"
 FLOOR = 100.0  # MB/s, both ways
-load = os.getloadavg()[0]
+
+
+def used_by_others(seconds: float = 5) -> float:
+    """How much of the processor other programs use, in percent, while this one waits. The system's load says less: it remembers what ran minutes ago."""
+    read = lambda: [int(v) for v in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    a = read()
+    time.sleep(seconds)
+    d = [y - x for x, y in zip(a, read())]
+    return round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)         # neither idle nor waiting for a disk
+
+
+others = used_by_others()
 
 
 def build():
@@ -211,7 +223,7 @@ def main():
           f"of {through['runs']} runs: "
           f"compress {through['compress_mbs']:.1f} MB/s, decompress {through['decompress_mbs']:.1f} MB/s"
           f"{'' if through['verified'] else ', SOME ROUND TRIPS FAILED'}. "
-          f"Other programs were running too: the machine's load was {load:.0f} before the benchmark began.", "",
+          f"Other programs used {others:.0f}% of the processor before the benchmark began.", "",
           "| Dataset | fast | path | zstd@100 | best known | ours | fast vs zstd@100 | fast vs best | "
           "compress MB/s, 1 thread | decompress MB/s, 1 thread | compress, MiB of memory | decompress, MiB |",
           "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]

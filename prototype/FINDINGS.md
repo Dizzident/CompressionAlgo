@@ -1092,7 +1092,7 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 Of these, `samba` was 1.8% smaller in the version before (commit f19f364), with 12 threads: the lists of contexts for what isn't text were learned anew since, and suit the coded
 parts of its zipped files less. With one thread it is 0.2%. The same lists made `mozilla` 2.1% and `xml` 3.7% smaller.
 
-**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file is packed at 17 to 52 MB/s with 12 threads and restored at 18 to 140 (with other programs running).
+**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 21 to 83 MB/s with 16 threads and restored at 29 to 254 (on a quiet machine).
 The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs 1% to 5% in size.
 
 **Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60% (+49% since it is coded [backward](#from-the-end-to-the-start)). About 90% of the
