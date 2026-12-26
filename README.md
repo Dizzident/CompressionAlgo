@@ -14,16 +14,7 @@ There are three parts, all lossless:
 | **The Python engine**, [`prototype/`](prototype/README.md) | Slow, for trying predictors quickly | Works. It met the first goal, below |
 | **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, the restoring half of 9 of the fast engine's 27 ways to pack, proved, and an application that packs and restores as the Python engine does, to the same size |
 
-Most compressors use one method for everything. This one looks for the process that made the data:
-
-1. **It tries ways to read the data** on small samples: as text, as tables of records, as columns of numbers, as rows of a picture, as sound, as
-   program code, or as streams that were already zipped or packed as JPEG. It never looks at a file's name, type or header.
-2. **It keeps the one that codes smallest**, with its settings: a row's length, a table's columns, a wave's recurrence, a formula between
-   columns, or the habits of the program that zipped a stream.
-3. **It codes only what that doesn't predict**, with adaptive arithmetic coding.
-4. **It adds a checksum.** The decoder writes nothing if the result doesn't match.
-
-Files of more than 48 MiB are cut into blocks of 32 MiB, and each goes through this by itself.
+Most compressors use one method for everything. This one looks for the process that made the data, and never at a file's name, type or header: [how it works](#how-it-works).
 
 [The findings](prototype/FINDINGS.md) say which ideas worked on which data, and which didn't.
 
@@ -43,6 +34,60 @@ A file may be of any size. Restoring one needs room for it on the disk and no mo
 
 **There is no release yet, and the format still changes: an archive can only be restored by the version that made it.** So don't use it to keep anything. Versions up to commit f9c6af5 also have
 faults by which some files don't come back on another kind of processor, and up to cfc401f some don't come back at all ([what happened](prototype/FINDINGS.md#faults-that-the-benchmark-could-not-show)).
+
+## How it works
+
+What can be foretold needn't be stored. So a compressor needs a good predictor, which says what probably comes next, and a coder, which stores only how that differs from what really comes.
+The program that restores makes the same predictions, corrects them with what was stored, and so gets every byte back.
+
+How well that goes depends on finding out what the data is. This is what happens to a file:
+
+```mermaid
+flowchart TD
+    file(["A file"]) --> cut["<b>1. Cut</b><br/>Large files: into blocks<br/>of about 32 MiB"]
+    cut --> hidden{"Is something<br/>packed inside, or<br/>spelled out?"}
+    hidden -- "yes" --> undo["<b>2. Undo</b><br/>Unpack it, and look<br/>at what comes out"]
+    undo --> hidden
+    hidden -- "no" ---> trial["<b>3. Try</b><br/>Code small samples in<br/>each way that fits, and<br/>keep the smallest"]
+    trial --> text["<b>Text, code, logs</b><br/>What followed<br/>here before?"]
+    trial --> numbers["<b>Numbers, sound</b><br/>How does the<br/>curve go on?"]
+    trial --> pictures["<b>Pictures</b><br/>What do the pixels<br/>around it say?"]
+    trial --> tables["<b>Tables, records</b><br/>What stands above it,<br/>and in other columns?"]
+    trial --> noise["<b>Noise</b><br/>Has this stretch<br/>been here before?"]
+    text & numbers & pictures & tables & noise --> code["<b>4. Code</b><br/>Store only what<br/>wasn't foretold"]
+    code --> check["<b>5. Check</b><br/>Add a checksum"]
+    check --> packed(["The packed file"])
+```
+
+**Step 1: cut.** Files of more than 48 MiB become blocks, and each is packed by itself. That is why 2 GB of memory are enough to restore a file of any size.
+
+**Step 2: undo.** Data often hides what would be easy to foretell. The engine finds such places by trying and by statistics, and keeps what it needs to make exactly the same bytes again:
+
+| Found in the data | What is coded instead |
+|---|---|
+| Zipped streams, as in ZIP, gzip, PNG and PDF files | What is inside, and notes of where the program that zipped it chose something unexpected |
+| JPEG pictures | The numbers that the picture is made of, without JPEG's own packing |
+| Bytes spelled in base64 or hexadecimal digits | The bytes |
+| Calls in programs, which say how far away their target is | Where the target is, which is the same for every call of it |
+| Line breaks that a program put in where the next word didn't fit | The width of the lines |
+
+**Step 3: try.** There are 27 ways to pack, most of them for something special. These do most of the work:
+
+| Data | How the next value is foretold |
+|---|---|
+| Text, source code, logs, programs | Eight contexts, such as the word so far or what stood above in the line before, remember which byte came after them and how often that was right. Often one question settles a byte: "is it this one?" Some data is sorted instead, so that bytes with the same surroundings stand together (the Burrows-Wheeler transform) |
+| Numbers, measurements, sound | From the last values and the other channels, by a weighted sum whose weights are fitted again as the data goes on |
+| Pictures | From the pixels to the left and above, by several predictors. The ones that were right nearby count for more |
+| Tables and records | From the same column in the rows before and from the other columns, sometimes by a formula that the engine finds |
+| DNA and other data of at most four letters | From the last 2, 5 and 9 letters |
+| Noise, and what can't be opened | Not at all. Only stretches that come again are left out |
+
+**Step 4: code.** An arithmetic coder turns predictions into bits. The surer a prediction was, the less it costs when it comes true: a byte that was 95% certain takes 0.07 bits instead of 8,
+and one that was given 5% takes 4.3. The predictor learns from each byte. As both sides learn the same, nothing of that has to be stored.
+
+**Restoring** tries nothing, since the packed file says which way was taken and with what settings. It foretells, corrects, and then does step 2 backward. If the checksum doesn't match, it says so and leaves no file.
+
+This is the fast engine. [The findings](prototype/FINDINGS.md#a-fast-engine) describe each way in detail, with what it gained and what didn't work.
 
 ## How well it compresses
 
