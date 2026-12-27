@@ -203,7 +203,7 @@ static int df_unpack(const uint8_t *in, int64_t n, DfStream *s, int64_t most) {
             b += 32;
             if ((b >> 3) + len > n) return s->nb > 0;
             if (s->n + len > s->cap) { s->cap = (s->n + len) * 2 + 65536; s->text = got(realloc(s->text, s->cap + 32)); }
-            memcpy(s->text + s->n, in + (b >> 3), len);
+            if (len) memcpy(s->text + s->n, in + (b >> 3), len);
             s->n += len; b += 8 * len;
             k->body = b; k->n = (int32_t)len; k->end = s->n;
             s->nb++; s->bits = b;
@@ -475,8 +475,22 @@ static void df_chain_took(DfPred *P, uint32_t tok, int right) {
     P->p += l;
 }
 
+#if defined(__AVX2__) && !defined(__AVX512VBMI2__) && !defined(DC_PLAIN)
+#define DF_HALF 1
+#define DF_M(k) {(k) > -1 ? -1 : 0, (k) > -1 ? -1 : 1, (k) > 0 ? 0 : 2, (k) > 0 ? 1 : 3, (k) > 1 ? 2 : 4, (k) > 1 ? 3 : 5, (k) > 2 ? 4 : 6, (k) > 2 ? 5 : 7, \
+    (k) > 3 ? 6 : 8, (k) > 3 ? 7 : 9, (k) > 4 ? 8 : 10, (k) > 4 ? 9 : 11, (k) > 5 ? 10 : 12, (k) > 5 ? 11 : 13, (k) > 6 ? 12 : 14, (k) > 6 ? 13 : 15}
+static const int8_t DF_UP[8][16] __attribute__((aligned(16))) = {DF_M(0), DF_M(1), DF_M(2), DF_M(3), DF_M(4), DF_M(5), DF_M(6), DF_M(7)};    // moves numbers up to the k-th one place on, over it
+#undef DF_M
+#endif
 #define DF_SWEEP 16384                  // after so many places, strings that are out of reach are taken out
 static void df_sweep(DfPred *P, int64_t p) {
+#ifdef DF_HALF
+    for (int64_t i = 0; i < (int64_t)DF_LV << DF_SB; i++) {
+        __m256i *const at = (__m256i *)&P->sets[i];
+        const __m256i v = _mm256_load_si256(at), age = _mm256_sub_epi16(_mm256_set1_epi16((short)p), v), old = _mm256_cmpeq_epi16(_mm256_max_epu16(age, _mm256_set1_epi16((short)(DF_WIN + 1))), age);
+        _mm256_store_si256(at, _mm256_andnot_si256(_mm256_permute2x128_si256(old, old, 0x11), v));
+    }
+#else
     typedef uint16_t v32h __attribute__((vector_size(64)));
     for (int64_t i = 0; i < (int64_t)DF_LV << DF_SB; i += 2) {
         v32h v, age;
@@ -488,6 +502,7 @@ static void df_sweep(DfPred *P, int64_t p) {
         v &= ~__builtin_shuffle(old, zero, by);
         memcpy(&P->sets[i], &v, 64);
     }
+#endif
 }
 
 // Finds the matches at every place up to `to`. Nothing here depends on a guess of the processor's
@@ -556,6 +571,20 @@ static __attribute__((noinline)) void df_find(DfPred *P, int64_t to) {
 #undef DF_BACK
 #undef DF_TAG
 #undef DF_DISTS
+#elif defined DF_HALF
+            const __m128i here = _mm_cvtsi32_si128((int)(p & 65535));
+#pragma GCC unroll 6
+            for (int j = 0; j < DF_LV; j++) {
+                __m256i *const e = (__m256i *)&S[at[j]];
+                const __m256i v = _mm256_load_si256(e);
+                const __m128i tag = _mm_cvtsi32_si128(tags[i][j]);
+                const uint32_t is = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi16(_mm256_castsi256_si128(v), _mm_broadcastw_epi16(tag)));
+                const int k = __builtin_ctz(is | 0x4000) >> 1;          // the find, or the last
+                const uint32_t d = is ? (uint16_t)((uint32_t)p - S[at[j]].at[k]) : 0;
+                r->d[j] = d <= DF_WIN ? (uint16_t)d : 0;
+                _mm256_store_si256(e, _mm256_or_si256(_mm256_shuffle_epi8(v, _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)DF_UP[k]))), _mm256_set_m128i(here, tag)));
+            }
+            r->d[6] = r->d[7] = 0;
 #else
             for (int j = 0; j < DF_LV; j++) {
                 DfSet *e = &S[at[j]];
@@ -574,6 +603,13 @@ static __attribute__((noinline)) void df_find(DfPred *P, int64_t to) {
                 const __m256i x = _mm256_cvtepu16_epi32(_mm_sub_epi16(_mm_load_si128((const __m128i *)r->d), _mm_set1_epi16(1)));
                 const __m256i e = _mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(x)), 22), _mm256_set1_epi32(254));
                 _mm_storel_epi64((__m128i *)r->slot, _mm256_cvtepi32_epi8(_mm256_max_epi32(e, _mm256_min_epi32(x, _mm256_set1_epi32(1)))));
+            }
+#elif defined DF_HALF
+            {
+                const __m256i x = _mm256_cvtepu16_epi32(_mm_sub_epi16(_mm_loadu_si128((const __m128i *)r->d), _mm_set1_epi16(1)));
+                const __m256i e = _mm256_max_epi32(_mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(x)), 22), _mm256_set1_epi32(254)), _mm256_min_epi32(x, _mm256_set1_epi32(1)));
+                const __m128i w = _mm_packs_epi32(_mm256_castsi256_si128(e), _mm256_extracti128_si256(e, 1));
+                _mm_storel_epi64((__m128i *)r->slot, _mm_packus_epi16(w, w));
             }
 #else
             for (int j = 0; j < 8; j++) r->slot[j] = r->d[j] ? (uint8_t)df_dslot(r->d[j] - 1) : 31;
@@ -1107,6 +1143,23 @@ static int64_t df_scan(const uint8_t *in, int64_t i, int64_t end) {
         }
         if (m | z) { i += __builtin_ctz(m | z); return i < end ? i : end; }
     }
+    return end;
+#elif defined(__AVX2__) && !defined(DC_PLAIN)
+    // the same tests for 32 places at once, but for the lengths of the codes: those are only added up where the rest is right
+    const __m256i start_ = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0)), mask_ = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 7, 15, 31, 63, 127, -1, -1, 0, 0, 0, 0, 0, 0, 0));
+    #define UPTO(x, most) ({ const __m256i x_ = (x); _mm256_cmpeq_epi8(_mm256_min_epu8(x_, _mm256_set1_epi8((char)(most))), x_); })
+    for (; i < end; i += 32) {
+        const __m256i a = _mm256_loadu_si256((const __m256i *)(in + i)), b = _mm256_loadu_si256((const __m256i *)(in + i + 1)), c = _mm256_loadu_si256((const __m256i *)(in + i + 2));
+        const __m256i two = _mm256_cmpeq_epi8(_mm256_and_si256(a, _mm256_set1_epi8(6)), _mm256_set1_epi8(4));
+        const __m256i few = _mm256_and_si256(UPTO(a, 0xef), UPTO(_mm256_and_si256(b, _mm256_set1_epi8(31)), 29));
+        const __m256i lzw = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(c, _mm256_shuffle_epi8(mask_, a)), _mm256_shuffle_epi8(start_, a)), UPTO(_mm256_sub_epi8(a, _mm256_set1_epi8(2)), 6));
+        const uint32_t z = (uint32_t)_mm256_movemask_epi8(lzw);
+        for (uint32_t m = z | (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(two, few)); m; m &= m - 1) {
+            const int k = __builtin_ctz(m);
+            if ((z >> k & 1) || df_likely(in, end + 80, i + k, 0)) return i + k < end ? i + k : end;
+        }
+    }
+    #undef UPTO
     return end;
 #else
     for (; i < end; i++) {

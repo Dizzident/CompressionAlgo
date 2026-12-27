@@ -1,0 +1,361 @@
+//! Numbers between the streams that follow from them (`fields.h` of prototype/fast, and `holes`, which puts them back). The checksums of all texts are looked for in these bytes. Where
+//! some are found, a rule says which four bytes stand how far before such a place, and which lengths come behind the checksum. The numbers at these places are taken out.
+
+use holes::Rules;
+use lists::{at32, at8, put32};
+use mirror::Target;
+use wishes::{counted, even};
+
+/// What may stand there: 1 is the checksum of a text, 2 how long its stream is, 3 how long the text is.
+#[derive(Clone, Copy)]
+pub struct Known {
+    pub sum: u32,
+    pub packed: u32,
+    pub text: u32,
+}
+
+const MOST: usize = 6;
+const FEWEST: usize = 3;
+const FAR: usize = 40;
+
+fn is(k: &Known, kind: u8) -> u32 {
+    if kind == 1 { k.sum } else if kind == 2 { k.packed } else { k.text }
+}
+
+fn word(d: &[u8], i: usize) -> u32 {
+    if d.len() < 4 || i > d.len() - 4 {
+        return 0;
+    }
+    d[i] as u32 | (d[i + 1] as u32) << 8 | (d[i + 2] as u32) << 16 | (d[i + 3] as u32) << 24
+}
+
+// ---- which stream has which checksum
+
+/// Places by checksum. Each has the number of a stream, less 1.
+#[derive(Drop)]
+struct Index {
+    slots: Vec<u32>,
+    bits: u32,
+}
+
+fn slot(x: &Index, sum: u32) -> usize {
+    (sum.wrapping_mul(2654435761) >> ((32 - x.bits % 32) % 32)) as usize
+}
+
+fn index(all: &[Known]) -> Index {
+    let mut bits: u32 = 4;
+    'bits: while bits < 30 && 1usize << bits < all.len().saturating_mul(4) {
+        bits += 1;
+    }
+    let mut x = Index { slots: vec![0; 1usize << bits], bits };
+    let size = 1usize << bits;
+    let mut k = all.len();
+    // of streams with the same text, all are in, the first of them last
+    'index: while k > 0 {
+        k -= 1;
+        let mut h = slot(&x, all[k].sum);
+        let mut f = size;
+        'free: while f > 0 && at32(&x.slots, h) > 0 {
+            f -= 1;
+            h = h.saturating_add(1) % size;
+        }
+        put32(&mut x.slots, h, (k % 4294967295) as u32 + 1);
+    }
+    x
+}
+
+/// The stream whose text has this checksum.
+fn which(x: &Index, all: &[Known], sum: u32) -> Option<usize> {
+    let size = x.slots.len();
+    if size == 0 {
+        return None;
+    }
+    let mut h = slot(x, sum);
+    let mut f = size;
+    'which: while f > 0 {
+        f -= 1;
+        let k = at32(&x.slots, h) as usize;
+        if k == 0 || k > all.len() {
+            return None;
+        }
+        if all[k - 1].sum == sum {
+            return Some(k - 1);
+        }
+        h = h.saturating_add(1) % size;
+    }
+    None
+}
+
+// ---- the rules
+
+/// A rule: the mark, how far behind its start the numbers stand, and which they are.
+#[derive(Drop)]
+struct Rule {
+    mark: u32,
+    ahead: usize,
+    kinds: Vec<u8>,
+}
+
+/// A checksum that was found, and whose it is.
+#[derive(Clone, Copy)]
+struct Hit {
+    at: usize,
+    stream: usize,
+}
+
+fn hits(d: &[u8], all: &[Known], x: &Index) -> Vec<Hit> {
+    let mut out: Vec<Hit> = Vec::new();
+    let mut i: usize = 0;
+    'hits: while i < d.len() {
+        let v = word(d, i);
+        let found = if v == 0 { None } else { which(x, all, v) };
+        match found {
+            Some(stream) => {
+                out.push(Hit { at: i, stream });
+                i = i.saturating_add(4);
+            }
+            None => {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// How many of the first places have this mark so far before them.
+fn alike(d: &[u8], hits: &[Hit], mark: u32, ahead: usize) -> usize {
+    let mut n: usize = 0;
+    'alike: for k in 0..hits.len() {
+        if k >= 256 {
+            break;
+        }
+        let at = hits[k].at;
+        if at >= ahead && word(d, at - ahead) == mark {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// The mark that most of the first few places have in common, and how far before them.
+fn mark(d: &[u8], hits: &[Hit]) -> Option<(u32, usize)> {
+    let mut most: usize = 2;
+    let mut best: Option<(u32, usize)> = None;
+    'marks: for h in 0..hits.len() {
+        if h >= 8 {
+            break;
+        }
+        let at = hits[h].at;
+        'ahead: for ahead in 4..FAR + 1 {
+            if ahead <= at {
+                let m = word(d, at - ahead);
+                let n = alike(d, hits, m, ahead);
+                if n > most {
+                    most = n;
+                    best = Some((m, ahead));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// How often the number f behind the checksum is of this kind.
+fn behind(d: &[u8], hits: &[Hit], all: &[Known], f: usize, kind: u8) -> usize {
+    let mut n: usize = 0;
+    'behind: for &h in hits {
+        let at = h.at.saturating_add(4 * (f % 4));
+        if h.stream < all.len() && d.len() >= 4 && at <= d.len() - 4 && word(d, at) == is(&all[h.stream], kind) {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+/// The places with this mark before them, and those without.
+fn split(d: &[u8], hits: &[Hit], mark: u32, ahead: usize) -> (Vec<Hit>, Vec<Hit>) {
+    let mut own: Vec<Hit> = Vec::new();
+    let mut left: Vec<Hit> = Vec::new();
+    'split: for &h in hits {
+        if h.at >= ahead && word(d, h.at - ahead) == mark {
+            own.push(h);
+        } else {
+            left.push(h);
+        }
+    }
+    (own, left)
+}
+
+fn times(d: &[u8], mark: u32) -> usize {
+    let mut n: usize = 0;
+    for i in 0..d.len().saturating_sub(3) {
+        if word(d, i) == mark {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+fn rules(d: &[u8], all: &[Known], x: &Index) -> Vec<Rule> {
+    let mut left = hits(d, all, x);
+    let mut out: Vec<Rule> = Vec::new();
+    'rules: for _ in 0..64u32 {
+        if left.len() < FEWEST || out.len() >= MOST {
+            break;
+        }
+        let (m, ahead) = match mark(d, &left) {
+            None => break,
+            Some(best) => best,
+        };
+        let (own, others) = split(d, &left, m, ahead);
+        left = others;
+        let mut kinds: Vec<u8> = vec![1];
+        'kinds: for f in 1..3usize {
+            let packed = behind(d, &own, all, f, 2);
+            let text = behind(d, &own, all, f, 3);
+            let (kind, n) = if packed >= text { (2, packed) } else { (3, text) };
+            if n.saturating_mul(10) < own.len().saturating_mul(9) {
+                break;
+            }
+            kinds.push(kind);
+        }
+        if times(d, m) <= own.len().saturating_mul(4) {
+            out.push(Rule { mark: m, ahead, kinds });
+        }
+    }
+    out
+}
+
+// ---- taking them out
+
+/// The bytes without the numbers that follow, and where these stood.
+#[derive(Drop)]
+pub struct Closed {
+    pub rules: Rules,
+    pub size: usize, // how many bytes there were
+    pub notes: Vec<u8>,
+    pub left: Vec<u8>,
+}
+
+/// Whether the numbers of a rule at place i are those of this stream.
+fn fits(d: &[u8], i: usize, r: &Rule, k: &Known) -> bool {
+    let mut same = true;
+    for f in 0..r.kinds.len() {
+        if word(d, i.saturating_add(f.saturating_mul(4))) != is(k, r.kinds[f]) {
+            same = false;
+        }
+    }
+    same
+}
+
+/// Which stream has the numbers of a rule at place i: `next`, or another one.
+fn whose(d: &[u8], i: usize, r: &Rule, all: &[Known], x: &Index, next: usize) -> Option<usize> {
+    if i.saturating_add(r.kinds.len().saturating_mul(4)) > d.len() {
+        return None;
+    }
+    if next < all.len() && fits(d, i, r, &all[next]) {
+        return Some(next);
+    }
+    let k = which(x, all, word(d, i))?;
+    if k < all.len() && fits(d, i, r, &all[k]) { Some(k) } else { None }
+}
+
+fn of_mark(all: &[Rule], mark: u32) -> Option<usize> {
+    for r in 0..all.len() {
+        if all[r].mark == mark {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn as_rules(all: &[Rule]) -> Rules {
+    let mut out = Rules { marks: Vec::new(), ahead: Vec::new(), counts: Vec::new(), kinds: Vec::new() };
+    'as_rules: for r in 0..all.len() {
+        let one = &all[r];
+        out.marks.push(one.mark);
+        out.ahead.push((one.ahead % 256) as u32);
+        out.counts.push((one.kinds.len() % 4) as u32);
+        out.kinds.push(at8(&one.kinds, 0));
+        out.kinds.push(at8(&one.kinds, 1));
+        out.kinds.push(at8(&one.kinds, 2));
+    }
+    out
+}
+
+/// Goes through the bytes and leaves the numbers out. Whoever reads sees the same bytes before each mark, so only whether it is one is noted.
+fn walk(d: &[u8], rules: &[Rule], all: &[Known], x: &Index) -> (Vec<u8>, Vec<u8>) {
+    let mut c = Target::new();
+    let mut counters: Vec<u16> = vec![32768; 54];
+    let mut next: Vec<u32> = vec![0; 6];
+    let mut out: Vec<u8> = Vec::new();
+    let mut hole: Option<(usize, usize)> = None; // where the next one begins, and how long it is
+    let mut clean: usize = 0;
+    let mut was: usize = 0;
+    let mut i: usize = 0;
+    let mut f = d.len();
+    'walk: while f > 0 {
+        f -= 1;
+        if i >= d.len() {
+            break;
+        }
+        match hole {
+            Some((at, long)) => {
+                if i == at {
+                    i = i.saturating_add(long);
+                    hole = None;
+                    clean = 0;
+                    continue;
+                }
+            }
+            None => {}
+        }
+        out.push(d[i]);
+        i = i.saturating_add(1);
+        clean = clean.saturating_add(1);
+        if clean < 4 || i < 4 || hole.is_some() {
+            continue;
+        }
+        let r = match of_mark(rules, word(d, i - 4)) {
+            None => continue,
+            Some(r) => r,
+        };
+        if r >= rules.len() || r >= MOST {
+            continue;
+        }
+        let at = (i - 4).saturating_add(rules[r].ahead);
+        let expected = at32(&next, r) as usize;
+        let whose = whose(d, at, &rules[r], all, x, expected);
+        counted(&mut c, &mut counters, r * 8 + was % 8, 4, whose.is_some());
+        was = was % 8 * 2 % 8 + if whose.is_some() { 1 } else { 0 };
+        match whose {
+            None => {}
+            Some(k) => {
+                if counted(&mut c, &mut counters, 48 + r, 4, k != expected) {
+                    even(&mut c, 0, 32, k as u64);
+                }
+                put32(&mut next, r, (k % 4294967295) as u32 + 1);
+                hole = Some((at, rules[r].kinds.len().saturating_mul(4)));
+            }
+        }
+    }
+    (c.finish(), out)
+}
+
+/// Closes the gaps, if there are enough streams for a rule, and if it is worth it.
+pub fn close(d: &[u8], all: &[Known]) -> Option<Closed> {
+    if all.len() < FEWEST || all.len() > 268435456 {
+        return None;
+    }
+    let x = index(all);
+    let rules = rules(d, all, &x);
+    if rules.len() == 0 {
+        return None;
+    }
+    let (notes, left) = walk(d, &rules, all, &x);
+    // the rules take some bytes too
+    if d.len().saturating_sub(left.len()) < notes.len().saturating_add(48) {
+        return None;
+    }
+    Some(Closed { rules: as_rules(&rules), size: d.len(), notes, left })
+}

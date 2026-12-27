@@ -1,0 +1,584 @@
+-- The samples of a film, step by step as v_band_dec of prototype/fast/vid.h and vk_block_plain of prototype/fast/vkern.h give them. A step says of each line by
+-- itself what it has, so another way to do all lines at once can be held against this.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lists.specs use get, geti, listed, short, w32, wrap
+from Rattle.shapes.specs use find, high, level, low
+from Rattle.sides.specs.Loops use each
+from Rattle.sides.types use Plane, Side, Sizes
+from Rattle.strips.types use
+    ABOVE, AROUND, BACK, Band, CARE, COLUMN, Drawn, Entry, FILTER, Frame, Known, LANE, Lines, Past, Plan, Scene, Stand, Taken, Unit, Words
+from RattleGenerated.Prelude use None, Some, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≡◌, ◌≤ℤ◌
+from RattleIntegers.Integer use floor_div, leb_ℤ, ltb_ℤ, magnitude, modulo, neg_ℤ, positive_part
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+
+abbrev pub u32 : ℕ → ℕ
+u32 v = v % 4294967296
+
+-- ---- where things are
+
+unfoldable pub cell : Plane → ℕ → ℕ → ℕ
+cell p y x = p.from * 32 + y * (p.row * 32) + x
+
+unfoldable pub row_of : Plane → ℤ → ℕ
+row_of p y = cond (leb_ℤ y (pos 0)) 0 (cond (ltb_ℤ y (pos p.high)) (positive_part y) (p.high - 1))
+
+unfoldable pub column_of : ℤ → ℕ → ℕ → ℕ
+column_of x least most = cond (ltb_ℤ x (pos least)) least (cond (ltb_ℤ (pos most) x) most (positive_part x))
+
+unfoldable pub long : ℕ → ℕ
+long half = cond (ltb 0 half) 8 16
+
+unfoldable pub unit_at : ℕ → ℕ → ℕ
+unit_at v half = cond (ltb 0 half) (v / 8) (v / 16)
+
+unfoldable pub plane_at : ℕ → ℕ → ℕ
+plane_at k q = (k + q) % 4
+
+unfoldable pub seen : ℤ → ℕ
+seen e = cond (ltb (magnitude e) 1023) (magnitude e) 1023
+
+unfoldable pub line_of : Bool → ℕ → ℕ
+line_of two l = cond two (l % 16) l
+
+unfoldable pub part_of : Bool → ℕ → ℕ
+part_of two l = cond two (l / 16) 0
+
+unfoldable pub lag : Bool → ℕ → ℕ
+lag two l = cond two (4 * (l % 16) + 4 * (l / 16)) (4 * l)
+
+unfoldable pub plus : ℤ → ℤ → ℤ → ℤ
+plus t a b = w32 (t +ℤ w32 (a *ℤ b))
+
+unfoldable pub no_plane : Plane
+no_plane = record { wide = 0; high = 0; half = 0; low = 0; row = 0; from = 0 }
+
+unfoldable pub plane_of : Sizes → ℕ → Plane
+plane_of z k = elim (get_elem? z.planes k) [ | None ↦ no_plane | Some p ↦ p ]
+
+-- ---- how a unit is foretold from the frame before
+
+unfoldable pub filtered : ℤ → ℕ → ℕ → ℕ → ℤ
+filtered first fx fy n = w32 (w32 (first *ℤ w32 (geti FILTER (fy * 4 + n / 4) *ℤ geti FILTER (fx * 4 + n % 4))) +ℤ pos 32)
+
+unfoldable pub add : ℕ → ℤ → List ℤ → List ℤ
+add i v l = set l i (w32 (geti l i +ℤ v))
+
+unfoldable pub share : ℤ → ℕ → ℕ → ℤ
+share v a b = w32 (v *ℤ pos (16 * a * b))
+
+unfoldable pub spread_one : List ℤ → ℕ → ℕ → ℕ → ℕ → List ℤ → List ℤ
+spread_one w at fx fy q t =
+    let v = geti w (at + 1 + q) in
+    let n = get AROUND q in
+    let x = fx % 8 in
+    let y = fy % 8 in
+    add (n + 5) (share v y x) (add (n + 4) (share v y (8 - x)) (add (n + 1) (share v (8 - y) x) (add n (share v (8 - y) (8 - x)) t)))
+
+unfoldable pub spread : List ℤ → ℕ → ℕ → ℕ → List ℤ → List ℤ
+spread w at fx fy t = each (spread_one w at fx fy) 8 t
+
+unfoldable pub total_one : List ℤ → ℕ → ℕ → ℤ → ℤ
+total_one w at i all = w32 (all +ℤ geti w (at + i))
+
+unfoldable pub total : List ℤ → ℕ → ℕ → ℤ
+total w at n = each (total_one w at) n (pos 0)
+
+unfoldable pub thinned_one : List ℤ → ℕ → ℤ → ℤ
+thinned_one t i all = w32 (all +ℤ floor_div (geti t i) 64)
+
+unfoldable pub thinned : List ℤ → ℕ → ℤ
+thinned t n = each (thinned_one t) n (pos 0)
+
+unfoldable pub cut : List ℤ → ℤ → ℕ → ℕ → ℤ
+cut t more near n = let v = floor_div (geti t n) 64 in short (cond (eqb n near) (w32 (v +ℤ more)) v)
+
+unfoldable pub sixteen : List ℤ → ℕ → ℕ → ℕ → List ℤ
+sixteen w at fx fy =
+    let t = spread w at fx fy (listed (filtered (geti w at) fx fy) 16) in
+    listed (cut t (w32 (w32 (total w at 9 *ℤ pos 16) -ℤ thinned t 16)) (cond (ltb 3 fy) 8 4 + cond (ltb 3 fx) 2 1)) 16
+
+unfoldable pub set_at : Sizes → Side → ℕ → ℕ → ℕ
+set_at z f k i = (k * 64 + get f.set (k * z.units + i)) * 32
+
+unfoldable pub quarters : ℤ → ℕ → ℤ
+quarters m half = cond (ltb 0 half) (floor_div m 2) m
+
+unfoldable pub eighths : ℤ → ℕ → ℤ
+eighths m half = cond (ltb 0 half) m (m *ℤ pos 2)
+
+unfoldable pub last_column : Plane → ℕ
+last_column p = min (p.wide + 128) 4294967295 - long p.half
+
+unfoldable pub unit : Sizes → Side → ℕ → ℕ → ℕ → Unit
+unit z f k row u =
+    let p = plane_of z k in
+    let i = row * z.across + u in
+    let y = row * long p.low in
+    let x = u * long p.half in
+    let y8 = (pos y *ℤ pos 8) +ℤ eighths (geti f.down i) p.low in
+    let x8 = (pos x *ℤ pos 8) +ℤ eighths (geti f.right i) p.half in
+    record {
+      k = k;
+      p = p;
+      y = y;
+      x = x;
+      set = set_at z f k i;
+      top = floor_div y8 8 -ℤ pos 1;
+      left = column_of (floor_div x8 8 +ℤ pos 64) 1 (last_column p - 2) - 1;
+      fy = modulo y8 (2 ^ 64) % 8;
+      fx = modulo x8 (2 ^ 64) % 8;
+      ey = (pos y +ℤ floor_div (quarters (geti f.down i) p.low +ℤ pos 2) 4) -ℤ pos 1;
+      ex = column_of ((pos x +ℤ floor_div (quarters (geti f.right i) p.half +ℤ pos 2) 4) +ℤ pos 64) 1 (last_column p - 1) - 1;
+    }
+
+-- So far from the first row that nothing overflows.
+abbrev pub Near : ℤ → Type 0
+Near y = (neg_ℤ (pos 1099511627776) ≤ℤ y) × (y ≤ℤ pos 1099511627776)
+
+abbrev pub Lies : Unit → Type 0
+Lies o = (o.set ≤ 16352) × (neg_ℤ (pos 549755813888) ≤ℤ o.top) × (o.top ≤ℤ pos 549755813888) × (neg_ℤ (pos 549755813888) ≤ℤ o.ey) × (o.ey ≤ℤ pos 549755813888)
+
+unfoldable pub double : ℕ → ℕ → ℕ
+double v half = cond (ltb 0 half) (u32 (v * 2)) v
+
+unfoldable pub first_error : Sizes → List ℤ → Plane → ℕ → ℕ → ℤ
+first_error z errors p y x =
+    let o = plane_of z 0 in
+    let a = double y p.low in
+    let c = cond (ltb 0 p.low && ltb a (o.high - 1)) (u32 (a + 1)) a in
+    let at = u32 (double x p.half + 64) in
+    let e = geti errors (cell o a at) +ℤ geti errors (cell o c at) in
+    cond (ltb 0 p.half) (wrap (floor_div (((e +ℤ geti errors (cell o a (u32 (at + 1)))) +ℤ geti errors (cell o c (u32 (at + 1)))) +ℤ pos 2) 4))
+      (wrap (floor_div (e +ℤ pos 1) 2))
+
+unfoldable pub taps_one : List ℕ → Plane → List ℤ → ℤ → ℕ → ℕ → ℤ → ℤ
+taps_one samples p of y x n t = plus t (geti of n) (wrap (pos (get samples (cell p (row_of p (y +ℤ pos (n / 4))) (u32 (x + n % 4))))))
+
+unfoldable pub taps : List ℕ → Plane → List ℤ → ℤ → ℕ → ℤ
+taps samples p of y x = each (taps_one samples p of y x) 16 (pos 8)
+
+unfoldable pub scaled : ℤ → ℕ → ℤ
+scaled w point = short (w32 (w *ℤ pos (16 / 2 ^ (point % 8))))
+
+unfoldable pub weighed : ℤ → ℤ → ℕ → ℤ
+weighed w e point = floor_div (w32 (w32 (w *ℤ e) +ℤ pos (2 ^ (point % 8) / 2))) (2 ^ (point % 8))
+
+unfoldable pub before : Sizes → Frame → Frame → Bool → Unit → List ℤ → ℕ → ℕ → ℤ
+before z now was two o of j i =
+    let w = now.side.weights in
+    let first = now.side.first in
+    let y = u32 (o.y + j) in
+    let x = u32 (o.x + i) in
+    let next = o.set + cond first 16 26 in
+    let t = cond first (pos 8)
+          (plus (taps was.samples o.p of (o.top +ℤ pos j) (u32 (o.left + i))) (scaled (geti w (o.set + 25)) z.point)
+            (geti was.errors (cell o.p (row_of o.p ((o.ey +ℤ pos 1) +ℤ pos j)) (u32 (u32 (o.ex + 1) + i))))) in
+    let t2 = floor_div (cond (ltb 0 o.k) (plus t (scaled (geti w next) z.point) (first_error z now.errors o.p y x)) t) 16 in
+    cond (ltb 1 o.k && not two) (w32 (t2 +ℤ weighed (geti w (next + 1)) (geti now.errors (cell (plane_of z 1) y (u32 (x + 64)))) z.point)) t2
+
+unfoldable pub around_one : Frame → Unit → ℕ → ℕ → ℕ → ℕ → ℕ
+around_one was o j i n s =
+    let e = seen (geti was.errors (cell o.p (row_of o.p ((o.ey +ℤ pos j) +ℤ pos (n / 3))) (u32 (u32 (o.ex + i) + n % 3)))) in
+    u32 (s + e * cond (eqb (n / 3) 1) (cond (eqb (n % 3) 1) 4 2) (cond (eqb (n % 3) 1) 2 1))
+
+unfoldable pub around : Frame → Unit → ℕ → ℕ → ℕ
+around was o j i = each (around_one was o j i) 9 0
+
+-- ---- what is known of a band before its samples are decoded
+
+unfoldable pub copied : Frame → Plane → ℕ → ℕ → ℕ → ℕ → Known → Known
+copied was p y x at i w =
+    let s = get was.samples (cell p y (u32 (x + i))) in
+    record { base = set w.base (at + i) (pos s *ℤ pos 256); near = set w.near (at + i) 4; samples = set w.samples (at + i) s }
+
+unfoldable pub copied_row : Frame → Band → Unit → ℤ → ℕ → ℕ → ℕ → Known → Known
+copied_row was b o y x l j w = each (copied was o.p (row_of o.p (y +ℤ pos j)) x ((l + j) * b.all + o.x)) (long o.p.half) w
+
+unfoldable pub coded : Sizes → Frame → Frame → Band → Unit → List ℤ → ℕ → ℕ → ℕ → ℕ → Known → Known
+coded z now was b o of care at j i w =
+    record w { base = set w.base (at + i) (before z now was b.two o of j i); near = set w.near (at + i) ((cond now.side.first 0 (around was o j i) * care / 16 + 4) % 65536) }
+
+unfoldable pub coded_row : Sizes → Frame → Frame → Band → Unit → List ℤ → ℕ → ℕ → ℕ → Known → Known
+coded_row z now was b o of care l j w = each (coded z now was b o of care ((l + j) * b.all + o.x) j) (long o.p.half) w
+
+unfoldable pub rows_of : Plane → ℕ → ℕ
+rows_of p y = cond (ltb (p.high - y) (long p.low)) (p.high - y) (long p.low)
+
+unfoldable pub copied_unit : Frame → Side → Band → Unit → ℕ → ℕ → Known → Known
+copied_unit was f b o at l w =
+    let x = column_of ((pos o.x +ℤ floor_div (quarters (geti f.right at) o.p.half) 4) +ℤ pos 64) 0 (last_column o.p) in
+    let y = pos o.y +ℤ floor_div (quarters (geti f.down at) o.p.low) 4 in
+    each (copied_row was b o y x l) (rows_of o.p o.y) w
+
+unfoldable pub coded_unit : Sizes → Frame → Frame → Band → Unit → ℕ → ℕ → Known → Known
+coded_unit z now was b o care l w =
+    each (coded_row z now was b o (cond now.side.first [] (sixteen now.side.weights (o.set + 16) o.fx o.fy)) care l) (rows_of o.p o.y) w
+
+unfoldable pub one_unit : Sizes → Frame → Frame → Band → ℕ → ℕ → ℕ → ℕ → ℕ → Known → Known
+one_unit z now was b care k row l u w =
+    let o = unit z now.side k row u in
+    let i = row * z.across + u in
+    cond (ltb 0 (get now.side.copy i)) (copied_unit was now.side b o i l w) (coded_unit z now was b o care l w)
+
+unfoldable pub unit_row : Sizes → Frame → Frame → Band → ℕ → ℕ → ℕ → ℕ → Known → Known
+unit_row z now was b care k row l w = cond (ltb row z.down) (each (one_unit z now was b care k row l) z.across w) w
+
+unfoldable pub unit_rows : Sizes → Frame → Frame → Band → ℕ → ℕ → Known → Known
+unit_rows z now was b care q w =
+    let k = plane_at b.k q in
+    unit_row z now was b care k (b.row + 1) (q * 16 + long b.p.low) (unit_row z now was b care k b.row (q * 16) w)
+
+unfoldable pub unknown : ℕ → Known
+unknown n = record { base = replicate n (pos 0); near = replicate n 4; samples = replicate n 0 }
+
+unfoldable pub known : Sizes → Frame → Frame → Band → ℕ → Known
+known z now was b care =
+    let w = unit_rows z now was b care 0 (unknown (32 * b.all)) in
+    cond b.two (unit_rows z now was b care 1 w) w
+
+unfoldable pub mark_one : ℕ → ℕ → List ℕ → List ℕ
+mark_one at i all = set all (at + i) 1
+
+unfoldable pub mark : ℕ → ℕ → List ℕ → List ℕ
+mark at n all = each (mark_one at) n all
+
+unfoldable pub busy_unit : Sizes → Side → Band → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+busy_unit z f b row from_ to more u all =
+    let x = u * long b.p.half in
+    let end = cond (ltb (x + long b.p.half) b.p.wide) (x + long b.p.half) b.p.wide in
+    let first = (x + 4 * from_) / 16 in
+    cond (eqb (get f.copy (row * z.across + u)) 0 && ltb x b.p.wide) (mark first ((end - 1 + 4 * (to - 1) + more) / 16 + 1 - first) all) all
+
+unfoldable pub busy_row : Sizes → Side → Band → ℕ → List ℕ → List ℕ
+busy_row z f b i all =
+    let tall = long b.p.low in
+    let from_ = i * tall in
+    let to = cond (ltb (b.p.high - b.y) (from_ + tall)) (b.p.high - b.y) (from_ + tall) in
+    cond (ltb (b.row + i) z.down && ltb from_ to) (each (busy_unit z f b (b.row + i) from_ to (cond b.two 4 0)) z.across all) all
+
+unfoldable pub busy : Sizes → Side → Band → ℕ → List ℕ
+busy z f b many = busy_row z f b 1 (busy_row z f b 0 (replicate many 0))
+
+-- ---- the lines above a band
+
+unfoldable pub over : Scene → ℕ → ℕ → ℕ → ℕ
+over g q i x =
+    let p = plane_of g.z.now (plane_at g.b.k q) in
+    cond (ltb i g.b.y) (get g.now.now.samples (cell p (g.b.y - 1 - i) x)) (cond g.b.follows (get g.was.now.samples (cell p 0 x)) (2 ^ (g.z.now.bits % 16) / 2))
+
+unfoldable pub over_error : Scene → ℕ → ℕ → ℕ → ℕ
+over_error g q i x =
+    let p = plane_of g.z.now (plane_at g.b.k q) in
+    cond (ltb i g.b.y) (seen (geti g.now.now.errors (cell p (g.b.y - 1 - i) x))) (cond g.b.follows (seen (geti g.was.now.errors (cell p 0 x))) (4 * 2 ^ (g.z.now.point % 8)))
+
+unfoldable pub over_run : Scene → ℕ → ℕ → ℕ → ℕ
+over_run g q i x =
+    let k = plane_at g.b.k q in
+    cond (ltb 0 g.b.y) (get g.runs.now ((k * 2 + i) * ((plane_of g.z.now 0).row * 32) + x))
+      (cond g.b.follows (4 * seen (geti g.was.now.errors (cell (plane_of g.z.now k) 0 x))) (16 * 2 ^ (g.z.now.point % 8)))
+
+-- ---- the steps
+
+unfoldable pub nothing : Past
+nothing = record { v = replicate 512 0; a = replicate 512 0; r = replicate 512 0; e = replicate 512 (pos 0) }
+
+unfoldable pub ago : ℕ → ℕ → ℕ → ℕ
+ago t back l = (t % 16 + 16 - back % 16) % 16 * 32 + l
+
+unfoldable pub unit_of : Scene → ℕ → ℕ → ℕ
+unit_of g l x = (g.b.row + unit_at (line_of g.b.two l) g.b.p.low) * g.z.now.across + unit_at x g.b.p.half
+
+unfoldable pub stand : Scene → ℕ → ℕ → Stand
+stand g t l =
+    let from_ = 16 + lag g.b.two l in
+    cond (leb (g.b.p.high - g.b.y) (line_of g.b.two l)) (record { kind = 0; x = 0 })
+      (cond (ltb t from_) (record { kind = 3; x = 0 })
+        (cond (leb g.b.p.wide (t - from_)) (record { kind = 4; x = 0 })
+          (record { kind = cond (ltb 0 (get g.now.now.side.copy (unit_of g l (t - from_)))) 2 1; x = t - from_ })))
+
+unfoldable pub nearby : Scene → Past → ℕ → ℕ → ℕ → ℕ → ℕ
+nearby g w t l x i =
+    let up = get ABOVE i in
+    let line = line_of g.b.two l in
+    cond (leb up line) (get w.v (ago t (get BACK i) (l - up))) (over g (part_of g.b.two l) (up - line - 1) (u32 (x + get COLUMN i)))
+
+unfoldable pub nearby_one : Scene → Past → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ → ℤ
+nearby_one g w t l x s i p = plus p (geti g.now.now.side.weights (s + i)) (wrap (pos (nearby g w t l x i)))
+
+unfoldable pub all_nearby : Scene → Past → ℕ → ℕ → ℕ → ℕ → ℤ → ℤ
+all_nearby g w t l x s p = each (nearby_one g w t l x s) 16 p
+
+unfoldable pub capped : ℕ → ℤ → ℤ
+capped bits p = let top = pos ((2 ^ (bits % 16) - 1) * 256) in cond (ltb_ℤ p (pos 0)) (pos 0) (cond (ltb_ℤ top p) top p)
+
+unfoldable pub guess : Scene → Past → ℕ → ℕ → ℕ → ℤ
+guess g w t l x =
+    let q = part_of g.b.two l in
+    let s = set_at g.z.now g.now.now.side (plane_at g.b.k q) (unit_of g l x) in
+    let p = all_nearby g w t l x s (geti g.base.now (l * g.b.all + x)) in
+    cond (eqb q 0) (capped g.z.now.bits p)
+      (capped g.z.now.bits (w32 (p +ℤ weighed (geti g.now.now.side.weights (s + cond g.now.now.side.first 17 27)) (geti w.e (ago t 4 (l - 16))) g.z.now.point)))
+
+unfoldable pub care : Scene → ℕ → ℕ
+care g i = get CARE (g.care % 8 * 9 + i)
+
+unfoldable pub most : ℕ → ℕ
+most v = cond (ltb v 65535) v 65535
+
+unfoldable pub outside : Scene → ℕ → ℕ → ℕ
+outside g l x =
+    let line = line_of g.b.two l in
+    let q = part_of g.b.two l in
+    cond (eqb line 0)
+      (most
+        (care g 3 * over_error g q 0 (u32 (x + 64)) + care g 4 * over_error g q 0 (u32 (x + 63)) + care g 4 * over_error g q 0 (u32 (x + 65)) + care g 5 * over_run g q 0 (u32 (x + 66))
+          + care g 6 * over_error g q 1 (u32 (x + 64)) + care g 7 * over_run g q 1 (u32 (x + 68))))
+      (cond (eqb line 1) (most (care g 6 * over_error g q 0 (u32 (x + 64)) + care g 7 * over_run g q 0 (u32 (x + 68)))) 0)
+
+unfoldable pub inside : Scene → Past → ℕ → ℕ → ℕ
+inside g w t l =
+    let line = line_of g.b.two l in
+    care g 0 * get w.a (ago t 1 l) + care g 1 * get w.a (ago t 2 l) + care g 2 * get w.r (ago t 1 l)
+      + cond (leb 1 line)
+          (most (care g 5 * get w.r (ago t 2 (l - 1)) + care g 4 * get w.a (ago t 3 (l - 1)) + care g 4 * get w.a (ago t 5 (l - 1)) + care g 3 * get w.a (ago t 4 (l - 1)))) 0
+      + cond (leb 2 line) (most (care g 7 * get w.r (ago t 4 (l - 2)) + care g 6 * get w.a (ago t 8 (l - 2)))) 0
+
+unfoldable pub breadth : Scene → Past → ℕ → ℕ → ℕ → ℕ
+breadth g w t l x =
+    let near = get g.near.now (l * g.b.all + x) in
+    get g.now.now.side.widths (g.b.k * 128 + level (most (cond (ltb (line_of g.b.two l) 2) (most (near + outside g l x)) near + inside g w t l)))
+
+unfoldable pub plan_one : Scene → Past → ℕ → ℕ → Plan → Plan
+plan_one g w t l a =
+    let s = stand g t l in
+    let c = eqb s.kind 1 in
+    record {
+      kinds = set a.kinds l s.kind;
+      columns = set a.columns l s.x;
+      guesses = cond c (set a.guesses l (guess g w t l s.x)) a.guesses;
+      widths = cond c (set a.widths l (breadth g w t l s.x)) a.widths;
+    }
+
+unfoldable pub no_plan : Plan
+no_plan = record { kinds = replicate 32 0; columns = replicate 32 0; guesses = replicate 32 (pos 0); widths = replicate 32 0 }
+
+unfoldable pub plan : Scene → Past → ℕ → Plan
+plan g w t = each (plan_one g w t) 32 no_plan
+
+unfoldable pub next_word : List ℕ → ℕ → ℕ × ℕ
+next_word d at = cond (leb (length d) at) (0, length d + 1) (get d at + get d (at + 1) * 256, cond (leb (at + 2) (length d)) (at + 2) (length d + 1))
+
+unfoldable pub taken : ℕ → ℕ → ℕ → ℤ → ℕ → Taken
+taken state shape id p bits =
+    let u = pos (state % 32768) in
+    let raw = ltb_ℤ u (low shape) || leb_ℤ (high shape) u in
+    let f = cond (ltb_ℤ u (low shape)) (record { value = pos 0; from = pos 0; room = low shape })
+          (cond (leb_ℤ (high shape) u) (record { value = pos 0; from = high shape; room = w32 (pos 32768 -ℤ high shape) }) (find shape id p u)) in
+    record { value = modulo f.value 4294967296 % 2 ^ (bits % 16); raw = raw; state = u32 (u32 (modulo f.room 4294967296 * (state / 32768)) + modulo (w32 (u -ℤ f.from)) 4294967296) }
+
+unfoldable pub lane : ℕ → ℕ
+lane j = get LANE j % 32
+
+abbrev pub Coming : Type 0
+Coming = Words × Drawn
+
+unfoldable pub draw_one : Scene → Plan → ℕ → ℕ → Coming → Coming
+draw_one g a from_ i (s, o) =
+    let l = lane (from_ + i) in
+    let v = taken (get s.states i) g.shape (get a.widths l) (geti a.guesses l) g.z.now.bits in
+    cond (eqb (get a.kinds l) 1) (record s { states = set s.states i v.state }, record { values = set o.values l v.value; raws = set o.raws l v.raw }) (s, o)
+
+unfoldable pub draw : Scene → Plan → ℕ → ℕ → Coming → Coming
+draw g a from_ many s = each (draw_one g a from_) many s
+
+unfoldable pub fill_one : List ℕ → Plan → ℕ → ℕ → Words → Words
+fill_one d a from_ i s =
+    let state = get s.states i in
+    let v = next_word d s.at in
+    cond (eqb (get a.kinds (lane (from_ + i))) 1 && ltb state 65536) (record { states = set s.states i (state * 65536 + v.0); at = v.1 }) s
+
+unfoldable pub fill : List ℕ → Plan → ℕ → ℕ → Words → Words
+fill d a from_ many s = each (fill_one d a from_) many s
+
+unfoldable pub raw_one : Scene → ℕ → ℕ → Coming → Coming
+raw_one g from_ i (s, o) =
+    let l = lane (from_ + i) in
+    let v = next_word g.d.now s.at in
+    cond (get_or o.raws l false) (record s { at = v.1 }, record o { values = set o.values l (v.0 % 2 ^ (g.z.now.bits % 16)) }) (s, o)
+
+unfoldable pub raws : Scene → ℕ → ℕ → Coming → Coming
+raws g from_ many s = each (raw_one g from_) many s
+
+unfoldable pub turn : Scene → Plan → ℕ → ℕ → Coming → Coming
+turn g a many n s =
+    let d = draw g a (n * many) many s in
+    raws g (n * many) many (fill g.d.now a (n * many) many d.0, d.1)
+
+unfoldable pub no_values : Drawn
+no_values = record { values = replicate 32 0; raws = replicate 32 false }
+
+unfoldable pub values_of : Scene → Plan → Words → List ℕ × Words
+values_of g a s =
+    let many = g.now.now.side.states in
+    let r = cond (eqb many 32) (turn g a 32 0 (s, no_values)) (cond (eqb many 8) (each (turn g a 8) 4 (s, no_values)) (each (turn g a 1) 32 (s, no_values))) in
+    (r.1.values, r.0)
+
+unfoldable pub error_of : ℕ → ℤ → ℕ → ℤ
+error_of v p point =
+    let n = point % 8 in
+    wrap (w32 (pos (v * 2 ^ n) +ℤ floor_div (w32 (pos (2 ^ (7 - n)) -ℤ p)) (2 ^ (8 - n))))
+
+unfoldable pub entry : Scene → Past → ℕ → ℕ → Stand → ℤ → ℕ → Entry
+entry g w t l s p v =
+    let e = error_of v p g.z.now.point in
+    let r = get w.r (ago t 1 l) in
+    let q = part_of g.b.two l in
+    let x = (u32 (t + 51) + 4294967296 - lag g.b.two l) % 4294967296 in
+    let i = ago t 1 (cond (eqb s.kind 3) (l - 1) l) in
+    cond (eqb s.kind 1) (record { v = v; a = seen e; r = r - r / 4 + seen e; e = e })
+      (cond (eqb s.kind 2) (record { v = positive_part (capped g.z.now.bits (geti g.base.now (l * g.b.all + s.x))) / 256; a = 0; r = 0; e = pos 0 })
+        (cond (eqb s.kind 3 && eqb (line_of g.b.two l) 0) (record { v = over g q 0 x; a = over_error g q 0 x; r = over_run g q 0 x; e = pos 0 })
+          (cond (leb 3 s.kind) (record { v = get w.v i; a = get w.a i; r = get w.r i; e = pos 0 }) (record { v = 0; a = 0; r = 0; e = pos 0 }))))
+
+abbrev pub Kept : Type 0
+Kept = Past × Lines
+
+unfoldable pub store : Scene → ℕ → ℕ → Stand → Entry → Kept → Kept
+store g t l s o (w, out) =
+    let i = ago t 0 l in
+    let at = l * g.b.all + s.x in
+    let line = line_of g.b.two l in
+    ( record { v = set w.v i o.v; a = set w.a i o.a; r = set w.r i o.r; e = set w.e i o.e }
+    , cond (eqb s.kind 1 || eqb s.kind 2)
+        (record {
+          samples = set out.samples at o.v;
+          errors = set out.errors at o.e;
+          runs = cond (ltb line g.b.lines && leb g.b.lines (line + 2)) (set out.runs ((part_of g.b.two l * 2 + (g.b.lines - 1 - line)) * g.b.all + s.x) o.r) out.runs;
+        })
+        out
+    )
+
+unfoldable pub settle_one : Scene → Plan → List ℕ → ℕ → ℕ → Kept → Kept
+settle_one g a v t l (w, out) =
+    let s : Stand = record { kind = get a.kinds l; x = get a.columns l } in
+    store g t l s (entry g w t l s (geti a.guesses l) (get v l)) (w, out)
+
+unfoldable pub settle : Scene → Plan → List ℕ → ℕ → Kept → Kept
+settle g a v t s = each (settle_one g a v t) 32 s
+
+abbrev pub Running : Type 0
+Running = Past × Words × Lines
+
+unfoldable pub step : Scene → ℕ → Running → Running
+step g t (w, s, out) =
+    let a = plan g w t in
+    let v = values_of g a s in
+    let k = settle g a v.0 t (w, out) in
+    (k.0, v.1, k.1)
+
+unfoldable pub step_of : Scene → ℕ → ℕ → Running → Running
+step_of g n i s = step g (u32 (u32 (n * 16) + i)) s
+
+unfoldable pub stretch : Scene → ℕ → Running → Running
+stretch g n s = each (step_of g n) 16 s
+
+abbrev pub Gone : Type 0
+Gone = Bool × Past × Words × Lines
+
+unfoldable pub stretch_of : Scene → List ℕ → ℕ → Gone → Gone
+stretch_of g busy n (gap, w, s, out) =
+    cond (eqb (get busy n) 0 && (eqb n 0 || eqb (get busy (n - 1)) 0)) (true, w, s, out)
+      (let r = stretch g n (cond gap nothing w, s, out) in (false, r.0, r.1, r.2))
+
+unfoldable pub steps : Scene → List ℕ → ℕ → Words × Lines → Words × Lines
+steps g busy many (s, out) = let r = each (stretch_of g busy) many (false, nothing, s, out) in (r.2, r.3)
+
+-- ---- into the frame
+
+unfoldable pub column : ℕ → ℕ → ℕ
+column x wide = cond (ltb x 64) 0 (cond (ltb (x - 64) wide) (x - 64) (wide - 1))
+
+unfoldable pub keep_one : Plane → Lines → ℕ → ℕ → ℕ → Frame → Frame
+keep_one p l from_ to x f =
+    let i = from_ + column x p.wide in
+    record f { samples = set f.samples (to + x) (get l.samples i); errors = set f.errors (to + x) (geti l.errors i) }
+
+unfoldable pub keep_row : Plane → Lines → ℕ → ℕ → Frame → Frame
+keep_row p l from_ to f = each (keep_one p l from_ to) (p.row * 32) f
+
+unfoldable pub keep_line : Band → Plane → ℕ → Lines → ℕ → Frame → Frame
+keep_line b p q l j f = cond (ltb j (p.high - b.y)) (keep_row p l ((q * 16 + j) * b.all + 0) (cell p (b.y + j) 0) f) f
+
+unfoldable pub keep_run : Plane → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+keep_run p from_ at to x runs = set runs (to + x) (get from_ (at + column x p.wide))
+
+unfoldable pub keep_runs : Plane → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+keep_runs p from_ at to runs = each (keep_run p from_ at to) (p.row * 32) runs
+
+unfoldable pub keep : Sizes → Band → ℕ → Lines → Frame × List ℕ → Frame × List ℕ
+keep z b q l (f, runs) =
+    let k = plane_at b.k q in
+    let p = plane_of z k in
+    let row = (plane_of z 0).row * 32 in
+    ( each (keep_line b p q l) b.lines f
+    , keep_runs p l.runs ((q * 2 + 1) * b.all + 0) ((k * 2 + 1) * row) (keep_runs p l.runs (q * 2 * b.all + 0) (k * 2 * row) runs)
+    )
+
+unfoldable pub lines_of : Sizes → Frame → Frame → List ℕ → Band → List ℕ → Words → Lines × Words
+lines_of z now was runs b d s =
+    let care = get now.side.care b.k in
+    let w = known z now was b (get CARE (care % 8 * 9 + 8)) in
+    let many = (b.p.wide + (4 * (b.lines - 1) + cond b.two 4 0) + 15) / 16 + 1 in
+    let g : Scene = record {
+      z = record { now = z };
+      now = record { now = now };
+      was = record { now = was };
+      runs = record { now = runs };
+      b = b;
+      base = record { now = w.base };
+      near = record { now = w.near };
+      care = care;
+      shape = get now.side.shape b.k % 8;
+      d = record { now = d };
+    } in
+    let r = steps g (busy z now.side b (many + 1)) many (s, record { samples = w.samples; errors = replicate (32 * b.all) (pos 0); runs = replicate (4 * b.all) 0 }) in
+    (r.1, r.0)
+
+abbrev pub Going : Type 0
+Going = Frame × List ℕ × Words
+
+unfoldable pub band_of : Sizes → Bool → ℕ → ℕ → Band
+band_of z first n k =
+    let p = plane_of z k in
+    record {
+      k = k;
+      two = z.two && ltb 0 k;
+      follows = not first;
+      row = 2 * n;
+      y = 2 * n * long p.low;
+      lines = 2 * long p.low;
+      all = z.across * long p.half;
+      p = p;
+    }
+
+unfoldable pub band : Sizes → Frame → List ℕ → ℕ → ℕ → Going → Going
+band z was d n k (now, runs, s) =
+    let b = band_of z now.side.first n k in
+    let l = lines_of z now was runs b d s in
+    let one = keep z b 0 l.0 (now, runs) in
+    let r = cond b.two (keep z b 1 l.0 one) one in
+    cond ((z.two && eqb k 2) || leb b.p.high b.y) (now, runs, s) (r.0, r.1, l.1)
+
+unfoldable pub bands : Sizes → Frame → List ℕ → ℕ → Going → Going
+bands z was d n s = each (band z was d n) z.count s
+
+unfoldable pub frame : Sizes → Frame → List ℕ → Frame × Words → Frame × Words
+frame z was d (now, s) =
+    let r = each (bands z was d) (z.down / 2 + z.down % 2) (now, replicate (8 * ((plane_of z 0).row * 32)) 0, s) in
+    (r.0, r.2)

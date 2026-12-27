@@ -1,0 +1,626 @@
+//! Path 15: floats that are whole numbers of a hidden unit become these numbers, as prototype/fast/unit.h has it. A table may hold angles in radians that were read in seconds of arc: each is k * u
+//! for a whole number k and one u for the column, but looks like noise. The gaps between sorted values are whole numbers of the unit too, and Euclid's algorithm, stopped where only rounding is
+//! left, gives what two gaps have in common. Longer and longer spans then sharpen it.
+
+use blocks::{join, put_number};
+use lists::{at64, at8};
+use super::floats::{abs, as_real, below, bits, bits_of, dice, exponent, float, load, of, round, rounded, small, sorted, whole, Real, BIG, FIFTH, HALF, LEAST, MOST, TWENTIETH};
+use super::{periods, window, Rewritten};
+
+const COLUMNS: usize = 32;
+const LONGEST: usize = 512;
+const LOOK: usize = 2048;
+/// So many steps of its last place a float may be off.
+const FAR: i64 = 100;
+
+/// A column: its place in the record, 4 or 8 bytes, whether each number is sent less the one before, whether a byte says how many steps it is off, whether it is divided by the unit, the bytes of
+/// a whole number, the least that is sent and how much more the largest is, the unit, and how large a value may be.
+#[derive(Clone, Copy)]
+struct Column {
+    at: usize,
+    w: usize,
+    step: bool,
+    off: bool,
+    div: bool,
+    nb: usize,
+    low: i64,
+    top: i64,
+    u: Real,
+    far: Real,
+}
+
+/// The bits of the float for k.
+fn near(k: i64, u: Real, w: usize, div: bool) -> i64 {
+    let x = whole(k);
+    bits_of(if div { x / u } else { x * u }, w)
+}
+
+fn difference(a: i64, b: i64) -> i64 {
+    a.wrapping_sub(b)
+}
+
+/// Where value i of a column stands.
+fn spot(from: usize, len: usize, i: usize) -> usize {
+    i.saturating_mul(len).saturating_add(from)
+}
+
+/// Whether these could be measurements. Most data that isn't floats fails within a few values.
+fn likely(d: &[u8], from: usize, len: usize, rows: usize, w: usize) -> bool {
+    let mut lo: i64 = 100000;
+    let mut hi: i64 = -100000;
+    let mut some: u32 = 0;
+    let mut seen: Vec<bool> = vec![false; 256];
+    let mut kinds: u32 = 0;
+    for i in 0..48usize {
+        // 24 in a row, then 24 from all over
+        let k = if i < 24 { (rows / 2).saturating_add(i) } else { (rows / 48).saturating_mul(2 * i - 47) };
+        let p = spot(from, len, k);
+        let x = abs(load(d, p, w).0);
+        if x == float(0) {
+            continue;
+        }
+        if !(x > float(LEAST) && x < float(MOST)) {
+            return false;
+        }
+        let e = exponent(x);
+        lo = if e < lo { e } else { lo };
+        hi = if e > hi { e } else { hi };
+        if hi.saturating_sub(lo) > 40 {
+            return false;
+        }
+        some = some.saturating_add(1);
+        let b = at8(d, p) as usize;
+        if b < seen.len() && !seen[b] {
+            seen[b] = true;
+            kinds = kinds.saturating_add(1);
+        }
+        if i == 23 && kinds.saturating_mul(3) < some {
+            return false; // the last bits of a unit's multiples are anything; a text's are its letters
+        }
+    }
+    some >= 24 && kinds >= 16
+}
+
+/// What two gaps have in common, which may be off by so much, or 0.
+fn common(p: Real, q: Real, eps: Real) -> Real {
+    let mut p = p;
+    let mut q = q;
+    if p < q {
+        let x = p;
+        p = q;
+        q = x;
+    }
+    let mut ep = eps + eps;
+    let mut eq = eps + eps;
+    for _ in 0..64 {
+        if q > whole(4) * eq {
+            let k = round(p / q);
+            let r = abs(p - q * k);
+            let er = ep + k * eq;
+            p = q;
+            ep = eq;
+            q = r;
+            eq = er;
+        }
+    }
+    if ep > p / whole(16) { float(0) } else { p }
+}
+
+/// The unit of values that are sorted, above 0 and all different, and hold so many bits each, or 0.
+fn unit(a: &[u64], most: u32) -> Real {
+    let m = a.len();
+    let eps = of(a, m.saturating_sub(1)) * small(most.saturating_sub(4));
+    let mut gaps: Vec<Real> = Vec::new();
+    for i in 1..m {
+        let g = of(a, i) - of(a, i.saturating_sub(1));
+        if g > whole(16) * eps {
+            gaps.push(g);
+        }
+    }
+    let mut best = float(0);
+    if gaps.len() < 8 {
+        return best;
+    }
+    let g = sorted(&gaps);
+    let near = if g.len() / 4 > 8 { g.len() / 4 } else { 8 };
+    let mut seed = dice();
+    let mut good: u32 = 0;
+    for _ in 0..20 {
+        if good >= 5 {
+            break;
+        }
+        let one = below(&mut seed, near);
+        let two = below(&mut seed, near);
+        let u = common(of(&g, one), of(&g, two), eps);
+        if !(u > float(0)) {
+            continue;
+        }
+        let mut spans: Vec<Real> = Vec::new();
+        for i in 0..256 {
+            let x = below(&mut seed, if i < 48 { g.len() } else { m });
+            let y = below(&mut seed, m);
+            spans.push(if i < 48 { of(&g, x) } else if i < 176 { abs(of(a, x) - of(a, y)) } else { of(a, x) });
+        }
+        let u = sharpened(&sorted(&spans), u);
+        let mut ok: u32 = 0;
+        for _ in 0..256 {
+            let x = of(a, below(&mut seed, m));
+            if abs(x - round(x / u) * u) <= eps {
+                ok = ok.saturating_add(1);
+            }
+        }
+        // by chance one is this near to a multiple with a probability of 2 eps / u
+        if ok >= 250 && (eps + eps) / u <= float(TWENTIETH) {
+            good = good.saturating_add(1);
+            best = if u + u > best * whole(3) { u } else { best };
+        }
+    }
+    best
+}
+
+/// The unit near u by longer and longer spans.
+fn sharpened(spans: &[u64], u: Real) -> Real {
+    let mut u = u;
+    let mut far = float(0);
+    for i in 0..spans.len() {
+        let s = of(spans, i);
+        let k = round(s / u);
+        if k > far && abs(s - k * u) < float(FIFTH) * u {
+            u = s / k;
+            far = k;
+        }
+    }
+    u
+}
+
+/// How many steps the floats for these numbers are off in all.
+fn missed(bits: &[i64], ks: &[i64], u: Real, w: usize, div: bool) -> i64 {
+    let mut sum: i64 = 0;
+    for i in 0..bits.len() {
+        if i < bits.len() && i < ks.len() {
+            let e = difference(bits[i], near(ks[i], u, w, div)).unsigned_abs();
+            sum = sum.saturating_add(if e < 16 { (e % 16) as i64 } else { 16 });
+        }
+    }
+    sum
+}
+
+/// The unit near u, to multiply or to divide by, for which the values are off by the least.
+fn exact(x: &[Real], u: Real, c: &mut Column) {
+    let mut xx = float(0);
+    let mut xk = float(0);
+    for &v in x {
+        let k = round(v / u);
+        xx = xx + k * k;
+        xk = xk + k * v;
+    }
+    let u = if xx > float(0) { xk / xx } else { u };
+    let by = x.len() / 512 + 1;
+    let mut of_these: Vec<i64> = Vec::new();
+    let mut ks: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    for &v in x {
+        if i % by == 0 {
+            of_these.push(bits_of(v, c.w));
+            ks.push(rounded(v / u));
+        }
+        i = i.saturating_add(1);
+    }
+    let first: u32 = if c.w == 4 { 26 } else { 50 };
+    let last: u32 = if c.w == 4 { 40 } else { 53 };
+    let mut least: i64 = i64::MAX;
+    for way in 0..2 {
+        let mut from = if way == 1 { whole(1) / u } else { u };
+        let mut mine = missed(&of_these, &ks, from, c.w, way == 1);
+        // a whole number, if it is near one
+        let near_one = round(from);
+        if near_one > float(0) && abs(from / near_one - whole(1)) * whole(1000000) <= whole(1) {
+            let sum = missed(&of_these, &ks, near_one, c.w, way == 1);
+            if sum <= mine {
+                mine = sum;
+                from = near_one;
+            }
+        }
+        for e in first..last + 1 {
+            if mine == 0 {
+                break;
+            }
+            let start = from;
+            for j in 0..13i64 {
+                let v = start * (whole(1) + whole(j - 6) * small(e));
+                let sum = missed(&of_these, &ks, v, c.w, way == 1);
+                if sum < mine {
+                    mine = sum;
+                    from = v;
+                }
+            }
+        }
+        if mine < least {
+            least = mine;
+            c.u = from;
+            c.div = way == 1;
+        }
+    }
+}
+
+/// The column at `from`, one value in each record, if it is made of a unit. `tries` counts those that seemed to be and weren't.
+fn column(d: &[u8], from: usize, len: usize, rows: usize, w: usize, tries: &mut u32) -> Option<Column> {
+    if *tries == 0 || !likely(d, from, len, rows, w) {
+        return None;
+    }
+    let m = if rows < LOOK { rows } else { LOOK };
+    let mut x: Vec<Real> = Vec::new();
+    let mut a: Vec<Real> = Vec::new();
+    let mut plain: usize = 0;
+    for i in 0..m {
+        // not the first row, which may be a header
+        let k = (rows as u64 % 4294967296 * (2 * i as u64 + 1) / (2 * m as u64)) as usize;
+        let (v, b) = load(d, spot(from, len, k), w);
+        let y = abs(v);
+        if y > float(LEAST) && y < float(MOST) {
+            if b.cast_unsigned() % if w == 8 { 16777216 } else { 256 } == 0 {
+                plain = plain.saturating_add(1); // short in binary already
+            }
+            x.push(v);
+            a.push(y);
+        }
+    }
+    if x.len() < m / 4 || plain >= x.len() / 4 {
+        return None;
+    }
+    let s = sorted(&a);
+    let mut all: Vec<u64> = Vec::new();
+    let mut last: u64 = 0;
+    for &b in &s {
+        if b != last {
+            all.push(b);
+        }
+        last = b;
+    }
+    // no measurements, by the look of it
+    let mut n = all.len();
+    let most = of(&all, n - n / 10 - if n > 0 { 1 } else { 0 }) * whole(4096);
+    for _ in 0..all.len() {
+        if n >= 24 && of(&all, n - 1) > most {
+            n -= 1;
+        }
+    }
+    if n < 24 {
+        return None;
+    }
+    all.truncate(n);
+    let u = unit(&all, if w == 8 { 53 } else { 24 });
+    if !(u > float(0)) {
+        *tries -= 1;
+        return None;
+    }
+    let mut c = Column { at: from, w, step: false, off: false, div: false, nb: 0, low: 0, top: 0, u, far: whole(4) * of(&all, n - 1) };
+    exact(&x, u, &mut c);
+    Some(c)
+}
+
+/// The whole number for a value, how many steps the float for it is off, and whether that holds.
+fn number(d: &[u8], p: usize, c: &Column, inverse: Real) -> (i64, i64, bool) {
+    let (x, b) = load(d, p, c.w);
+    let q = x * inverse;
+    if !(abs(q) < float(BIG)) {
+        return (0, 0, false);
+    }
+    let k = rounded(q);
+    (k, difference(b, near(k, c.u, c.w, c.div)), true)
+}
+
+fn inverse(c: &Column) -> Real {
+    if c.div { c.u } else { whole(1) / c.u }
+}
+
+/// The least and the largest of some numbers, and a few of them.
+#[derive(Drop)]
+struct Seen {
+    least: i64,
+    most: i64,
+    some: Vec<i64>,
+}
+
+fn see(s: &mut Seen, v: i64, take: bool) {
+    s.least = if v < s.least { v } else { s.least };
+    s.most = if v > s.most { v } else { s.most };
+    if take {
+        s.some.push(v);
+    }
+}
+
+fn one(l: &[i64], i: usize) -> i64 {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// How many bits these take, roughly, less what is the same for all of them.
+fn spread(l: &[i64]) -> i64 {
+    let middle = one(l, l.len() / 2);
+    let mut sum: i64 = 0;
+    for &v in l {
+        sum = sum.saturating_add(bits(difference(v, middle).unsigned_abs()));
+    }
+    sum
+}
+
+/// How the column is sent, from all its values, or nothing if too many don't fit.
+fn planned(d: &[u8], from: usize, len: usize, rows: usize, only: bool, c: &mut Column) -> bool {
+    let inverse = inverse(c);
+    let by = rows / 4095 + 1;
+    let mut plain = Seen { least: i64::MAX, most: i64::MIN, some: Vec::new() };
+    let mut steps = Seen { least: i64::MAX, most: i64::MIN, some: Vec::new() };
+    let mut before: i64 = 0;
+    let mut odd: usize = 0;
+    let mut off: usize = 0;
+    for t in 0..rows {
+        let p = spot(from, len, t);
+        let (k, e, fits) = number(d, p, c, inverse);
+        if !fits || !(abs(load(d, p, c.w).0) <= c.far) {
+            odd = odd.saturating_add(1);
+            continue;
+        }
+        if e < -100 || e > FAR {
+            odd = odd.saturating_add(if k == 0 { 0 } else { 1 }); // -0.0 is far from 0
+            continue;
+        }
+        off = off.saturating_add(if e == 0 { 0 } else { 1 });
+        let take = t % by == by / 2;
+        see(&mut plain, k, take);
+        see(&mut steps, difference(k, before), take);
+        before = k;
+    }
+    if odd.saturating_mul(50) > rows || plain.least > plain.most || plain.some.len() < 64 {
+        return false;
+    }
+    plain.some.sort_unstable();
+    steps.some.sort_unstable();
+    let m = plain.some.len();
+    c.off = off.saturating_mul(100) > rows; // few are sent as they are
+    c.step = !only && spread(&steps.some).saturating_add((m % 1048576) as i64 * 512) < spread(&plain.some); // by more than two bits each
+    let s = if c.step { &steps } else { &plain };
+    // As many bytes as nearly all of them need: a few that jump far are sent as they are too.
+    let within = m - 1 - m / 400;
+    let range = s.most.saturating_sub(s.least);
+    c.nb = 8;
+    c.low = s.least;
+    c.top = range;
+    for nb in 1..8usize {
+        let span = (1i64 << (8 * nb as u32)) - 3;
+        if range <= span {
+            c.nb = nb;
+            break;
+        }
+        let mut at: usize = 0;
+        let mut least = i64::MAX;
+        for i in 0..m - within {
+            let w = one(&s.some, i.saturating_add(within)).saturating_sub(one(&s.some, i));
+            if w < least {
+                least = w;
+                at = i;
+            }
+        }
+        if least > span {
+            continue;
+        }
+        let low = one(&s.some, at).saturating_sub(span.saturating_sub(least) / 8);
+        c.low = if low < s.least { s.least } else { low };
+        let rest = s.most.saturating_sub(c.low);
+        c.top = if rest < span { rest } else { span };
+        c.nb = nb;
+        break;
+    }
+    if only {
+        // columns of nothing else stay numbers for the predictors of numbers
+        c.nb = if c.nb == 3 { 4 } else if c.nb > 4 { 8 } else { c.nb };
+    }
+    c.nb + (if c.off { 1 } else { 0 }) < c.w
+}
+
+/// The columns of records of `len` bytes, in the order of their places, and how many bytes they save in each.
+fn scanned(d: &[u8], len: usize, tries: &mut u32) -> (Vec<Column>, usize) {
+    let mut out: Vec<Column> = Vec::new();
+    let mut save: usize = 0;
+    let mut used: Vec<bool> = vec![false; len];
+    if len == 0 || d.len() / len < 256 {
+        return (out, 0);
+    }
+    let rows = d.len() / len - 1;
+    for wide in 0..2 {
+        let w: usize = if wide == 0 { 8 } else { 4 };
+        for o in 0..len {
+            let mut open = w <= len && out.len() < COLUMNS;
+            for i in 0..w {
+                let k = o.saturating_add(i) % len;
+                open = open && k < used.len() && !used[k];
+            }
+            if !open {
+                continue;
+            }
+            if let Some(found) = column(d, o, len, rows, w, tries) {
+                let mut c = found;
+                if planned(d, o, len, rows, len == w, &mut c) {
+                    save = save.saturating_add(w.saturating_sub(c.nb.saturating_add(if c.off { 1 } else { 0 })));
+                    out.push(c);
+                    for i in 0..w {
+                        let k = o.saturating_add(i) % len;
+                        if k < used.len() {
+                            used[k] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (out, save)
+}
+
+/// Whether a unit is one that decimals have.
+fn is_ten(u: Real) -> bool {
+    let mut t = whole(1);
+    for _ in 0..18 {
+        if u == t {
+            return true;
+        }
+        t = t * whole(10);
+    }
+    false
+}
+
+/// The columns for the length of records that saves most, that length, and where the first record begins.
+fn found(d: &[u8]) -> Option<(Vec<Column>, usize, usize)> {
+    let mut ask: Vec<bool> = vec![false; LONGEST + 1];
+    for p in periods(d) {
+        for len in 4..LONGEST + 1 {
+            if len < ask.len() && p % len == 0 {
+                ask[len] = true;
+            }
+        }
+    }
+    let mut best: Option<(Vec<Column>, usize)> = None;
+    let mut most: usize = 0; // bytes saved in 100,000
+    let mut tens: usize = 0;
+    let mut had: usize = 0;
+    let mut tries: u32 = 12; // searches that may fail before it gives up
+    for len in 4..LONGEST + 1 {
+        if !(len == 4 || len == 8 || (len < ask.len() && ask[len])) || (had > 0 && len % had == 0) || (tens > 0 && len % tens == 0) {
+            continue;
+        }
+        let (c, save) = scanned(d, len, &mut tries);
+        // plain decimals in a column of their own have predictors already
+        if c.len() == 1 && c[0].w == len && c[0].div && !c[0].off && is_ten(c[0].u) {
+            tens = len;
+            continue;
+        }
+        let part = save.saturating_mul(100000) / len;
+        if c.len() == 0 || part <= 10000 || part <= (most / 20).saturating_mul(21) {
+            continue;
+        }
+        most = part;
+        had = len;
+        best = Some((c, len));
+    }
+    let (columns, len) = best?;
+    // a record begins where a column does: no other column is cut there
+    let mut head: usize = len;
+    for c in &columns {
+        head = if c.at < head { c.at } else { head };
+    }
+    let mut out: Vec<Column> = Vec::new();
+    for at in 0..len {
+        for c in &columns {
+            if c.at.saturating_sub(head) == at {
+                let mut c = *c;
+                c.at = at;
+                out.push(c);
+            }
+        }
+    }
+    Some((out, len, head))
+}
+
+/// A whole number of nb bytes, the high one first, where predictors look at the byte before.
+fn put(out: &mut Vec<u8>, v: u64, nb: usize, low_first: bool) {
+    for i in 0..nb {
+        let k = (if low_first { i } else { nb - 1 - i }) % 8;
+        out.push((v >> (8 * k as u32) & 255) as u8);
+    }
+}
+
+/// The records as they are sent, how many steps the numbers of a column alone are off, and the values that are none.
+#[derive(Drop)]
+struct Sent {
+    main: Vec<u8>,
+    off: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+/// Puts the value at p, and gives the number that the next one may be sent less.
+fn put_value(d: &[u8], p: usize, c: &Column, before: i64, only: bool, to: &mut Sent) -> i64 {
+    let (k, e, fits) = number(d, p, c, inverse(c));
+    let s = difference(difference(k, if c.step { before } else { 0 }), c.low);
+    let mut v = c.top.cast_unsigned().wrapping_add(2);
+    let mut steps: i64 = 0;
+    if fits && e >= -100 && e <= FAR && s >= 0 && s <= c.top && (c.off || e == 0) {
+        v = s.cast_unsigned();
+        steps = e;
+    } else if fits && k == 0 && load(d, p, c.w).1 == if c.w == 8 { i64::MIN } else { -2147483648 } {
+        v = c.top.cast_unsigned().wrapping_add(1);
+    }
+    put(&mut to.main, v, c.nb, only);
+    if c.off {
+        let b = (steps.cast_unsigned() % 256) as u8;
+        if only {
+            to.off.push(b);
+        } else {
+            to.main.push(b);
+        }
+    }
+    if v == c.top.cast_unsigned().wrapping_add(2) {
+        to.raw.extend_from_slice(window(d, p, c.w));
+    }
+    if fits { k } else { before }
+}
+
+fn sent(d: &[u8], columns: &[Column], len: usize, head: usize, rows: usize) -> Vec<u8> {
+    let only = columns.len() == 1 && columns[0].w == len;
+    let mut to = Sent { main: Vec::with_capacity(d.len()), off: Vec::new(), raw: Vec::new() };
+    let mut before: Vec<i64> = vec![0; columns.len()];
+    for t in 0..rows {
+        let p = spot(head, len, t);
+        let mut from: usize = 0;
+        for i in 0..columns.len() {
+            if i < columns.len() && i < before.len() {
+                let c = &columns[i];
+                to.main.extend_from_slice(window(d, p.saturating_add(from), c.at.saturating_sub(from)));
+                before[i] = put_value(d, p.saturating_add(c.at), c, before[i], only, &mut to);
+                from = c.at.saturating_add(c.w);
+            }
+        }
+        to.main.extend_from_slice(window(d, p.saturating_add(from), len.saturating_sub(from)));
+    }
+    let mut out = to.main;
+    join(&mut out, &to.off);
+    join(&mut out, &to.raw);
+    out.extend_from_slice(window(d, 0, head));
+    out.extend_from_slice(window(d, spot(head, len, rows), d.len()));
+    out
+}
+
+fn folded(v: i64) -> u64 {
+    v.cast_unsigned() << 1 ^ (v >> 63).cast_unsigned()
+}
+
+fn flag(b: bool, v: u64) -> u64 {
+    if b { v } else { 0 }
+}
+
+pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+    if d.len() < 4096 {
+        return None;
+    }
+    let (columns, len, head) = found(d)?;
+    if len == 0 || head > d.len() || columns.len() == 0 {
+        return None;
+    }
+    let rows = (d.len() - head) / len;
+    let inner = sent(d, &columns, len, head, rows);
+    if inner.len() > d.len() {
+        return None; // many values that are none
+    }
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 15);
+    put_number(&mut front, len as u64);
+    put_number(&mut front, head as u64);
+    put_number(&mut front, columns.len() as u64);
+    put_number(&mut front, inner.len() as u64);
+    for c in &columns {
+        put_number(&mut front, c.at as u64);
+        put_number(&mut front, flag(c.div, 16) | flag(c.step, 2) | flag(c.off, 1) | if c.w == 8 { 8 } else { 4 });
+        put_number(&mut front, c.nb as u64);
+        put_number(&mut front, folded(c.low));
+        put_number(&mut front, c.top.cast_unsigned());
+        put(&mut front, c.u.to_bits(), 8, true);
+    }
+    Some(Rewritten { front, inner, rest: None, sure: true })
+}

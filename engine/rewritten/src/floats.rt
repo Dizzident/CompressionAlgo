@@ -1,0 +1,111 @@
+//! What the search for a hidden unit needs of floats of 64 bits.
+
+use lists::at64;
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+pub use waves::{float, whole};
+
+pub type Real = MaybeNan<f64>;
+
+pub const HALF: u64 = 0x3fe0000000000000;
+pub const FIFTH: u64 = 0x3fc999999999999a; // 0.2
+pub const TWENTIETH: u64 = 0x3fa999999999999a; // 0.05
+pub const LEAST: u64 = 0x3c32725dd1d243ac; // 1e-18
+pub const MOST: u64 = 0x43abc16d674ec800; // 1e18
+pub const BIG: u64 = 0x430c6bf526340000; // 1e15
+const HALVES: u64 = 0x4338000000000000; // 2^52 * 1.5
+
+pub fn abs(x: Real) -> Real {
+    x.abs()
+}
+
+/// The whole number next to x, and the even one from the middle, if x is below 2^51.
+pub fn round(x: Real) -> Real {
+    (x + float(HALVES)) - float(HALVES)
+}
+
+/// The same as a number.
+pub fn rounded(x: Real) -> i64 {
+    FloatCast::cast(round(x))
+}
+
+/// 2^-e.
+pub fn small(e: u32) -> Real {
+    float(((1023 - (e % 1000)) as u64) << 52)
+}
+
+/// The number whose least 4 or 8 bytes stand at i, and its bits, as a number with a sign.
+pub fn load(d: &[u8], i: usize, w: usize) -> (Real, i64) {
+    let mut v: u64 = 0;
+    if i <= d.len() && d.len() - i >= 8 && w == 8 {
+        for k in 0..8usize {
+            v = v << 8 | d[i + 7 - k] as u64;
+        }
+        return (float(v), v.cast_signed());
+    }
+    if i <= d.len() && d.len() - i >= 4 && w == 4 {
+        for k in 0..4usize {
+            v = v << 8 | d[i + 3 - k] as u64;
+        }
+        let v = (v % 4294967296) as u32;
+        return (FloatCast::cast(MaybeNan::<f32>::new(f32::from_bits(v))), v.cast_signed() as i64);
+    }
+    (float(0), 0)
+}
+
+/// The bits of x as a float of 4 or 8 bytes, as a number with a sign.
+pub fn bits_of(x: Real, w: usize) -> i64 {
+    if w == 8 {
+        return x.to_bits().cast_signed();
+    }
+    let f: MaybeNan<f32> = FloatCast::cast(x);
+    f.to_bits().cast_signed() as i64
+}
+
+/// Floats that aren't below 0, by their bits, which are in the same order.
+pub fn sorted(l: &[Real]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(l.len());
+    for &x in l {
+        out.push(x.to_bits());
+    }
+    out.sort_unstable();
+    out
+}
+
+pub fn of(l: &[u64], i: usize) -> Real {
+    float(at64(l, i))
+}
+
+/// The power of 2 that x is made of, for an x above 0.
+pub fn exponent(x: Real) -> i64 {
+    (x.to_bits() >> 52 & 2047) as i64 - 1023
+}
+
+/// The logarithm of v + 1 to the base 2, in 256ths, with straight lines between the powers of 2.
+pub fn bits(v: u64) -> i64 {
+    let v = v.saturating_add(1);
+    let k = 63 - v.leading_zeros() % 64;
+    let below = if k >= 8 { v >> (k - 8) } else { v << (8 - k) };
+    k as i64 * 256 + (below % 256) as i64
+}
+
+/// Numbers that follow no order.
+#[derive(Drop)]
+pub struct Dice {
+    s: u32,
+}
+
+pub fn dice() -> Dice {
+    Dice { s: 1 }
+}
+
+/// One below n.
+pub fn below(d: &mut Dice, n: usize) -> usize {
+    d.s = d.s.wrapping_mul(1664525).wrapping_add(1013904223);
+    let v = (d.s >> 8) as usize;
+    if n == 0 { 0 } else { v % n }
+}
+
+pub fn as_real(v: usize) -> Real {
+    whole((v % 1099511627776) as i64)
+}

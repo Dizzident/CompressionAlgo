@@ -1,0 +1,2030 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Tables, logs, JSON and code hold values, and most of them have been there before: this guesses whole tokens. `prototype/fast/token.h`, the
+//! decoder. A token is a run of letters, a number, or a run of other bytes up to the end of the line, of at most 40 bytes. Contexts such as "the
+//! column and the value above" each remember the last two tokens that came after them. They vote, and one decision says whether the winner is right.
+//! What no context knows is spelled: letters in halves, by a predictor that sees the token's place, and numbers digit by digit, where each digit
+//! is told where the number expected would lie.
+
+mod born;
+
+use choices::Source;
+use forecast::{bits_of as long_bits, longer, settled, single, ten, Row, Said, Spot};
+use lists::{at32, at64, at8, float, put32, put64, put_real, real, weight, whole};
+use relations::Relations;
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use symbols::{decided, level, stretched, symbol, total, Bank};
+use waves::float as long;
+use waves::whole as whole64;
+
+ghost { from Rattle.choices.specs use Reads };
+
+const LONGEST: usize = 40;
+const A: u32 = 0x9E3779B1;
+const B: u32 = 0x85EBCA6B;
+const C: u32 = 0xC2B2AE35;
+const D: u32 = 0x27D4EB2F;
+const E: u32 = 0x165667B1;
+const F: u32 = 0x2545F491;
+const FULL: u32 = 0x47800000; // 65536
+
+// ---- what is remembered
+
+/// A token: where it began; 1 more than its place among the tokens, the last time; its length; its kind: 1 for letters, 2 for a number, 0 for all
+/// else; how many of its bytes part fields; and a number's digits before the point, or whether the line ends with it.
+#[derive(Clone, Copy)]
+pub struct Word {
+    pub off: u32,
+    pub last: u32,
+    pub len: u8,
+    pub kind: u8,
+    pub parts: u8,
+    pub more: u8,
+}
+
+/// All tokens that there were, from 1 on, and their hashes, each with its number.
+#[derive(Drop)]
+pub struct Words {
+    pub hashes: Vec<u64>,
+    pub list: Vec<Word>,
+    pub room: usize, // for so many the list has been given room
+}
+
+/// A place in a line: the last token there, how many tokens before that one the same stood, how often that held, and the last times.
+#[derive(Clone, Copy)]
+pub struct Column {
+    pub above: u32,
+    pub back: u32,
+    pub right: u32,
+    pub was: u32,
+}
+
+/// Of the numbers at a place: how often a float of 32 bits told the digits, and how often not; how many digits the last one had before the point
+/// and after it, and how many times in a row; and the last answers to two questions.
+#[derive(Clone, Copy)]
+pub struct Number {
+    pub yes: u32,
+    pub no: u32,
+    pub points: u32,
+    pub before: u32,
+    pub form0: u32,
+    pub form1: u32,
+    pub same: u32,
+    pub rest: u32,
+}
+
+/// Where the decoder is, among the tokens: where this line and the last one began and end; 1 more than the token above this one, and than the one
+/// that follows where the last four stood before; the numbers of the first words, of fields, and of numbers in this one; how the last guesses went.
+#[derive(Clone, Copy)]
+pub struct Where {
+    pub line: usize,
+    pub ended: usize,
+    pub over: usize,
+    pub again: usize,
+    pub first: u32,
+    pub before: u32,
+    pub field: u32,
+    pub inside: u32,
+    pub numbers: u32,
+    pub v0: u32,
+    pub v1: u32,
+    pub v2: u32,
+    pub again_run: u32,
+    pub again_was: u32,
+    pub over_run: u32,
+    pub over_was: u32,
+    pub row: usize,
+}
+
+#[derive(Drop)]
+pub struct Tokens {
+    pub words: Words,
+    pub ids: Vec<u32>,
+    pub seen: Vec<u32>, // by the last four: 1 more than the last place that they led to
+    pub at: Where,
+    pub past: Vec<u32>, // the last k + 1 tokens as one hash
+    pub columns: Vec<Column>,
+    pub runs: Vec<u32>, // for a place in a line, how many times in a row its token was the one above
+    pub numeric: Vec<u32>, // and how many times in a row what was spelled there was a number
+    pub sure: Vec<u32>, // what came after the last two, and how many times in a row
+    pub sure_run: Vec<u32>,
+    pub quick: Vec<MaybeNan<f32>>, // how often such a run goes on: five kinds of runs, of up to 63
+    pub guesses: Vec<u32>, // by context: the last two tokens, how often the first came, and what the context was
+    pub bits: u32,
+    pub right: Vec<MaybeNan<f32>>, // how often a context is right, by what it remembers
+    pub g0: Vec<MaybeNan<f32>>, // what each context counts
+    pub g1: Vec<MaybeNan<f32>>,
+    pub g2: Vec<MaybeNan<f32>>,
+    pub smooth: Vec<MaybeNan<f32>>,
+    pub text: Bank,
+    pub digits: Bank,
+    pub start: Vec<u32>, // the last word that began with these letters, and whether that was right
+    pub start_was: Vec<u32>,
+    pub finish: Vec<MaybeNan<f32>>,
+    pub finishes: Vec<MaybeNan<f32>>,
+    pub numbers: Vec<Number>,
+    pub which: Vec<u32>, // their forecasts, in the order in which they first came
+    pub spots: Vec<Spot>,
+    pub row: Row,
+    pub noise: Vec<MaybeNan<f32>>, // what a digit cost lately, by where it is, and how many there were
+    pub noises: Vec<u32>,
+    pub began: Vec<u32>, // the last number that began with these digits before its point
+    pub alike: Vec<MaybeNan<f32>>,
+    pub alikes: Vec<MaybeNan<f32>>,
+    pub fields: Vec<u32>, // which token each field began with
+    pub relations: Relations,
+}
+
+const NONE: Word = Word { off: 0, last: 0, len: 0, kind: 0, parts: 0, more: 0 };
+const NOWHERE: Column = Column { above: 0, back: 0, right: 0, was: 0 };
+const UNSEEN: Number = Number { yes: 0, no: 0, points: 0, before: 0, form0: 0, form1: 0, same: 0, rest: 0 };
+
+#[inline(always)]
+fn word(l: &[Word], i: u32) -> Word
+    ensures { result ≡ specs.word l.now i }
+{
+    if (i as usize) < l.len() { l[i as usize] } else { NONE }
+}
+
+#[inline(always)]
+fn column(l: &[Column], i: usize) -> Column
+    ensures { result ≡ specs.column l.now i }
+{
+    if i < l.len() { l[i] } else { NOWHERE }
+}
+
+#[inline(always)]
+fn number_at(l: &[Number], i: usize) -> Number
+    ensures { result ≡ specs.number_at l.now i }
+{
+    if i < l.len() { l[i] } else { UNSEEN }
+}
+
+// ---- hashes
+
+#[inline(always)]
+fn hash(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.hash a b }
+{
+    let h = a.wrapping_mul(A) ^ b.wrapping_add(0x7F4A7C15).wrapping_mul(B);
+    let h = (h ^ (h >> 15)).wrapping_mul(C);
+    h ^ (h >> 13)
+}
+
+#[inline(always)]
+fn hash3(a: u32, b: u32, c: u32) -> u32
+    ensures { result ≡ specs.hash (specs.hash a b) c }
+{
+    hash(hash(a, b), c)
+}
+
+#[inline(always)]
+fn mixed(h: u32) -> u32
+    ensures { result ≡ specs.mixed h }
+{
+    let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B3C6D);
+    h ^ (h >> 13)
+}
+
+#[inline(always)]
+fn salt(i: u32) -> u32
+    ensures { result ≡ specs.salt i }
+{
+    i.wrapping_add(1).wrapping_mul(A)
+}
+
+// ---- tokens by their bytes
+
+/// 1 for letters, 2 for digits, 0 for all else.
+fn kind_of(b: u8) -> u8
+    ensures value { result ≡ specs.kind_of b }
+    ensures small { result ≤ 2 }
+{
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128 || b == 95 {
+        1
+    } else if b >= 48 && b <= 57 {
+        2
+    } else {
+        0
+    }
+}
+
+/// The hash of the n bytes from `at` on: 8 at a time, the first one lowest, and what is left with the first one highest.
+fn named(d: &[u8], at: usize, n: usize) -> u32
+    requires { (at ≤ 4294967296) × (n ≤ 4294967296) }
+    ensures { result ≡ specs.named d.now at n }
+{
+    let mut h = (n as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    let mut i = 0;
+    let mut f = n / 8;
+    'named: while f > 0 {
+        f -= 1;
+        let low = at8(d, at + i) as u64 + at8(d, at + i + 1) as u64 * 256 + at8(d, at + i + 2) as u64 * 65536 + at8(d, at + i + 3) as u64 * 16777216;
+        let high = at8(d, at + i + 4) as u64 + at8(d, at + i + 5) as u64 * 256 + at8(d, at + i + 6) as u64 * 65536 + at8(d, at + i + 7) as u64 * 16777216;
+        h = (h ^ (low + high * 4294967296)).wrapping_mul(0x9FB21C651E98DF25);
+        h = h ^ (h >> 32);
+        i += 8;
+    }
+    let mut v: u64 = 0;
+    let mut g = n % 8;
+    'rest: while g > 0 {
+        g -= 1;
+        v = v % 72057594037927936 * 256 + at8(d, at + i) as u64;
+        i += 1;
+    }
+    h = (h ^ v).wrapping_mul(0x9FB21C651E98DF25);
+    ((h ^ (h >> 32)) % 4294967296) as u32
+}
+
+/// Whether the n bytes at a and at b are the same.
+fn same(d: &[u8], a: usize, b: usize, n: usize) -> bool
+    requires { ((a ≤ 2 ^ 62) × (b ≤ 2 ^ 63)) × (n ≤ 2 ^ 62) }
+    ensures { result ≡ specs.same n d.now a b }
+{
+    let mut k = n;
+    'same: while k > 0 {
+        k -= 1;
+        if at8(d, a + k) != at8(d, b + k) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many of the n bytes from `at` on are b.
+fn count(d: &[u8], at: usize, n: usize, b: u8) -> u8
+    requires { (at ≤ 4294967296) × (n ≤ 40) }
+    ensures value { result ≡ specs.count n d.now at b }
+    ensures small { result ≤ n }
+{
+    let mut c = 0;
+    let mut k = 0;
+    'count: while k < n {
+        if at8(d, at + k) == b {
+            c += 1;
+        }
+        k += 1;
+    }
+    c
+}
+
+/// How many digits stand before the point, or n.
+fn ahead(d: &[u8], at: usize, n: usize) -> u8
+    requires { (at ≤ 4294967296) × (n ≤ 40) }
+    ensures value { result ≡ specs.ahead n d.now at }
+    ensures small { result ≤ n }
+{
+    let mut k = 0;
+    'ahead: while k < n {
+        if at8(d, at + k) == 46 {
+            return k as u8;
+        }
+        k += 1;
+    }
+    n as u8
+}
+
+/// The number of the token with this hash that has these bytes, or 0; and the free place that the search ended at.
+fn sought(w: &Words, d: &[u8], at: usize, n: usize, key: u32) -> (u32, usize)
+    requires { (at ≤ 4294967296) × (n ≤ 40) }
+    ensures { result ≡ specs.sought w.now d.now at n key }
+{
+    let slots = w.hashes.len();
+    if slots == 0 {
+        return (0, 0);
+    }
+    let mut p = key as usize % slots;
+    let mut f = slots;
+    'sought: while f > 0 {
+        f -= 1;
+        let e = at64(&w.hashes, p);
+        if e == 0 {
+            return (0, p);
+        }
+        let k = (e % 4294967296) as u32;
+        if (e >> 32) as u32 == key {
+            let t = word(&w.list, k);
+            if t.len as usize == n && same(d, t.off as usize, at, n) {
+                return (k, p);
+            }
+        }
+        p = if p + 1 < slots { p + 1 } else { 0 };
+    }
+    (0, p)
+}
+
+/// The next free place for this hash.
+fn free(l: &[u64], key: u32) -> usize
+    ensures { result ≡ specs.free l.now key }
+{
+    let slots = l.len();
+    if slots == 0 {
+        return 0;
+    }
+    let mut p = key as usize % slots;
+    let mut f = slots;
+    'free: while f > 0 {
+        f -= 1;
+        if at64(l, p) == 0 {
+            return p;
+        }
+        p = if p + 1 < slots { p + 1 } else { 0 };
+    }
+    p
+}
+
+/// The hashes in a list twice as long.
+fn grown(l: &[u64]) -> Vec<u64>
+    requires { 2 * length l.now < 2 ^ 64 }
+    ensures { result ≡ specs.grown l.now }
+{
+    let mut out: Vec<u64> = vec![0; l.len() * 2];
+    for &e in l {
+        if e != 0 {
+            let p = free(&out, (e >> 32) as u32);
+            put64(&mut out, p, e);
+        }
+    }
+    out
+}
+
+/// The number of the token of n bytes from `at` on, which is a new one if it wasn't there yet.
+fn known(w: &mut Words, d: &[u8], at: usize, n: usize, sep: u8) -> u32
+    requires { (at ≤ 4294967295) × (n ≤ 40) }
+    ensures { (w.new, result) ≡ specs.known w.old d.now at n sep }
+{
+    let key = named(d, at, n);
+    let (k, p) = sought(w, d, at, n, key);
+    if k > 0 {
+        return k;
+    }
+    let k = (w.list.len() % 4294967296) as u32;
+    put64(&mut w.hashes, p, key as u64 * 4294967296 + k as u64);
+    let kind = kind_of(at8(d, at));
+    let parts = if kind == 0 { count(d, at, n, sep) } else { 0 };
+    let more = if kind == 0 { if n > 0 && at8(d, at + n - 1) == 10 { 1 } else { 0 } } else if kind == 2 { ahead(d, at, n) } else { 0 };
+    w.list.push(Word { off: at as u32, last: 0, len: n as u8, kind, parts, more });
+    k
+}
+
+/// Whether the room for words and their hashes, and the numbers of the tokens and of the fields, are in `most` bytes.
+fn holds(room: usize, slots: usize, tokens: usize, fields: usize, most: usize) -> bool
+    ensures { result ≡ specs.holds room slots tokens fields most }
+{
+    let all = most / 4;
+    let third = all / 3;
+    if slots > third || room > third - slots {
+        return false;
+    }
+    let left = all - 3 * (room + slots);
+    tokens <= left && fields <= left - tokens
+}
+
+/// After a token: gives the words and their hashes twice the room where they need it. It says no, before it takes any, if that comes to more than `most` bytes.
+fn widened(m: &mut Tokens, relates: bool, most: usize) -> bool
+    ensures value { (m.new, result) ≡ specs.widened m.old relates most }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let len = m.words.list.len();
+    let slots = m.words.hashes.len();
+    let room = if len >= m.words.room { m.words.room * 2 } else { m.words.room };
+    let more = len > slots / 2 + 1;
+    let wide = if more { slots * 2 } else { slots };
+    let fields = if relates { m.relations.kept.count } else { 0 };
+    if !holds(room, wide, m.ids.len(), fields, most) {
+        return false;
+    }
+    if room > len {
+        m.words.list.reserve(room - len);
+    }
+    m.words.room = room;
+    if more {
+        m.words.hashes = grown(&m.words.hashes);
+    }
+    true
+}
+
+// ---- how it starts
+
+/// The floats f(0) .. f(n - 1) that the tables begin with.
+fn rights() -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.rights }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..4096usize {
+        out.push(whole(at8(&born::RIGHT, i) as i64) * whole(256) + whole(128));
+    }
+    out
+}
+
+/// What each context counts in the end: z is 0 by the kind of the guess, 1 by the place, 2 by the token before; for each of 2 guesses 1024 kinds.
+fn votes(z: usize) -> Vec<MaybeNan<f32>>
+    requires { z < 3 }
+    ensures { result ≡ specs.votes z }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..32768usize {
+        let s = i / 16 % 1024;
+        let kind = if z > 0 { 50 + z } else if s < 51 { s } else { 50 };
+        out.push(whole(weight(&born::VOTES, (i / 16384 * 53 + kind) * 16 + i % 16) as i64) / whole(512));
+    }
+    out
+}
+
+fn quicks() -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.quicks }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..320usize {
+        let k = whole((i % 64) as i64);
+        out.push(float(FULL) * (k + float(0x3f000000)) / (k + float(0x3fc00000))); // 1/2, 3/2
+    }
+    out
+}
+
+fn finishes() -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.finishes }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..1280usize {
+        out.push(whole(if i < 1024 { 32768 } else { 49152 }));
+    }
+    out
+}
+
+/// How many bits n takes, but at least 1.
+fn bits_for(n: usize) -> u32
+    ensures value { result ≡ specs.bits_for n }
+    ensures small { result ≤ 64 }
+{
+    let mut l = 0;
+    for k in 0..64u32 {
+        if n >> k > 0 {
+            l += 1;
+        }
+    }
+    if l == 0 { 1 } else { l }
+}
+
+fn between(v: u32, low: u32, high: u32) -> u32
+    requires { low ≤ high }
+    ensures value { result ≡ specs.between v low high }
+    ensures within { (low ≤ result) × (result ≤ high) }
+{
+    if v < low { low } else if v > high { high } else { v }
+}
+
+fn floats(n: usize, v: MaybeNan<f32>) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.floats n v }
+{
+    vec![v; n]
+}
+
+/// For n bytes of text; `end` and `by` say what ends rows and fields, if these are foretold by relations.
+pub fn new(n: usize, relations: Relations) -> Tokens
+    ensures value { result ≡ specs.new n relations }
+    ensures fit { specs.Fit result }
+{
+    let b = bits_for(n);
+    let tb = between(b.saturating_sub(4), 8, 14);
+    let gb = between(b.saturating_sub(4), 8, 13);
+    let sb = if b < 12 { 10 } else if b > 20 { 18 } else { b - 2 };
+    Tokens {
+        words: Words { hashes: vec![0; 4096], list: vec![NONE], room: 2048 },
+        ids: Vec::new(),
+        seen: vec![0; 1 << sb],
+        at: Where { line: 0, ended: 0, over: 0, again: 0, first: 0, before: 0, field: 0, inside: 0, numbers: 0, v0: 0, v1: 0, v2: 0, again_run: 0, again_was: 0, over_run: 0, over_was: 0, row: 0 },
+        past: vec![0; 16],
+        columns: vec![NOWHERE; 16384],
+        runs: vec![0; 16384],
+        numeric: vec![0; 16384],
+        sure: vec![0; 8192],
+        sure_run: vec![0; 8192],
+        quick: quicks(),
+        guesses: vec![0; 52 << gb],
+        bits: gb,
+        right: rights(),
+        g0: votes(0),
+        g1: votes(1),
+        g2: votes(2),
+        smooth: floats(67584, float(0)),
+        text: symbols::new(false, tb),
+        digits: symbols::new(true, tb - 1),
+        start: vec![0; 16384],
+        start_was: vec![0; 16384],
+        finish: finishes(),
+        finishes: floats(8448, float(0)),
+        numbers: vec![UNSEEN; 4096],
+        which: vec![0; 4096],
+        spots: Vec::new(),
+        row: forecast::fresh(),
+        noise: floats(8192, float(0)),
+        noises: vec![0; 8192],
+        began: vec![0; 4096],
+        alike: floats(1024, whole(32768)),
+        alikes: floats(2112, float(0)),
+        fields: vec![0],
+        relations,
+    }
+}
+
+// ---- where the token stands
+
+/// What is known before a token.
+#[derive(Clone, Copy)]
+pub struct Here {
+    pub most: usize, // so long may it be
+    pub col: u32,
+    pub cc: usize,
+    pub above: u32,
+    pub back: u32,
+    pub over: u32, // the token above, by fields
+    pub again: u32, // the one that followed where the last ones stood before
+    pub t1: u32,
+    pub t2: u32,
+    pub t3: u32,
+    pub kin: u32, // what relations say
+    pub two: usize,
+    pub run1: u32,
+    pub run2: u32,
+    pub sure: u32,
+}
+
+/// The k-th token before the next one, or 0.
+fn ago(ids: &[u32], k: usize) -> u32
+    requires { 0 < k }
+    ensures { result ≡ specs.ago ids.now k }
+{
+    if k <= ids.len() { at32(ids, ids.len() - k) } else { 0 }
+}
+
+fn few(v: u32, most: u32) -> u32
+    ensures value { result ≡ specs.few v most }
+    ensures small { result ≤ most }
+{
+    if v < most { v } else { most }
+}
+
+/// The token that relations between fields lead to.
+fn related(m: &Tokens) -> u32
+    ensures { result ≡ specs.related m.now }
+{
+    if m.relations.here.ptr == 0 || m.relations.here.who == 0 {
+        return 0;
+    }
+    let from = at32(&m.fields, (m.relations.here.who - 1) as usize) as usize;
+    let since = m.ids.len().saturating_sub(at32(&m.fields, m.relations.kept.count) as usize);
+    let k = from.saturating_add(since);
+    if k < m.ids.len() { at32(&m.ids, k) } else { 0 }
+}
+
+fn here(m: &Tokens, left: usize) -> Here
+    ensures value { result ≡ specs.here m.now left }
+    ensures small { (result.cc < 16384) × (result.most ≤ 40) }
+{
+    let a = m.at;
+    let i = m.ids.len();
+    let col = a.field.wrapping_mul(16).wrapping_add(few(a.inside, 15));
+    let cc = hash(col, 77) as usize % 16384;
+    let c = column(&m.columns, cc);
+    let t1 = ago(&m.ids, 1);
+    let t2 = ago(&m.ids, 2);
+    let two = hash(t1, t2) as usize / 524288;
+    Here {
+        most: if left < LONGEST { left } else { LONGEST },
+        col,
+        cc,
+        above: c.above,
+        back: if c.back > 0 && c.back as usize <= i { at32(&m.ids, i - c.back as usize) } else { 0 },
+        over: if a.over > 0 && a.over <= a.ended { at32(&m.ids, a.over - 1) } else { 0 },
+        again: if a.again > 0 { at32(&m.ids, a.again - 1) } else { 0 },
+        t1,
+        t2,
+        t3: ago(&m.ids, 3),
+        kin: related(m),
+        two,
+        run1: few(at32(&m.runs, cc), 63),
+        run2: few(at32(&m.sure_run, two), 63),
+        sure: at32(&m.sure, two),
+    }
+}
+
+// ---- what is all but certain
+
+/// Moves entry i towards `high`, or else towards `low`.
+fn moved(l: &mut Vec<MaybeNan<f32>>, i: usize, up: bool, high: u32, low: u32, rate: u32)
+    ensures { l.new ≡ specs.moved l.old i up high low rate }
+{
+    let v = real(l, i);
+    put_real(l, i, v + (float(if up { high } else { low }) - v) * float(rate));
+}
+
+/// A chance for a decision that is all but certain.
+fn sure_chance(p: MaybeNan<f32>) -> u32
+    ensures value { result ≡ specs.sure_chance p }
+    ensures small { result < 65536 }
+{
+    level(p, 65500)
+}
+
+/// Is it the token above, or what came after the last two before? The token, or 0; and one that it isn't, or 0.
+fn quickly(m: &Tokens, s: &mut Source<'_>, h: &Here) -> (u32, u32)
+    ensures { Reads (specs.quickly m.now h.now) s.old s.new result }
+{
+    let q1 = if h.above > 0 { real(&m.quick, h.run1 as usize) } else { float(0) };
+    let q2 = if h.sure > 0 { real(&m.quick, 64 + h.run2 as usize) } else { float(0) };
+    let first = q1 > q2;
+    let top = if first { q1 } else { q2 };
+    let who = if first { h.above } else { h.sure };
+    if top > float(0x477c28f6) && word(&m.words.list, who).len as usize <= h.most { // 0.985
+        if s.bit16(sure_chance(top)) { (who, 0) } else { (0, who) }
+    } else {
+        (0, 0)
+    }
+}
+
+// ---- the guess
+
+/// What the 16 contexts say: their hashes; for the first 13, which slot each has; the last two tokens, and how often the first came.
+#[derive(Drop)]
+pub struct Votes {
+    pub hashes: Vec<u32>,
+    pub slots: Vec<usize>,
+    pub a: Vec<u32>,
+    pub b: Vec<u32>,
+    pub n: Vec<u32>,
+}
+
+/// What three values and some hash of tokens make of context i.
+#[inline(always)]
+fn context(i: u32, x: u32, y: u32, z: u32, last: u32) -> u32
+    ensures { result ≡ specs.context i x y z last }
+{
+    let h = x.wrapping_mul(A).wrapping_add(y.wrapping_mul(B)).wrapping_add(z.wrapping_mul(C));
+    mixed((h ^ (h >> 16)).wrapping_mul(E).wrapping_add(last).wrapping_add(salt(i)))
+}
+
+fn contexts(m: &Tokens, h: &Here) -> Vec<u32>
+    ensures { result ≡ specs.contexts m.now h.now }
+{
+    let a = m.at;
+    vec![
+        context(0, h.t1, h.again, 0, 0),
+        context(1, 0, 0, 0, at32(&m.past, 1)),
+        context(2, h.t2, h.again, 0, 0),
+        context(3, 0, 0, 0, at32(&m.past, 4)),
+        context(4, h.col, a.first, 0, 0),
+        context(5, h.col, a.v1, 0, 0),
+        context(6, h.t1, a.v1, h.again, 0),
+        context(7, 0, 0, 0, at32(&m.past, 8)),
+        context(8, h.t2, a.v2, h.again, 0),
+        context(9, h.over, a.v1, h.t1, 0),
+        context(10, h.t1, a.first, a.v0, 0),
+        context(11, a.first, a.v0, 0, 0),
+        context(12, a.v0, a.v2, 0, 0),
+    ]
+}
+
+/// Which slot context k has: the one of its hash, or its neighbour, if that is the one or was right less often.
+fn slot_of(t: &[u32], bits: u32, k: usize, h: u32) -> usize
+    requires { (k < 13) × (bits ≤ 16) }
+    ensures value { result ≡ specs.slot_of t.now bits k h }
+    ensures small { result < 1048576 }
+{
+    let to = (h as u64 >> (32 - bits)) as usize + (k << bits);
+    let other = if to % 2 == 0 { to + 1 } else { to - 1 };
+    let mine = at32(t, to * 4 + 3) == h;
+    if !mine && (at32(t, other * 4 + 3) == h || at32(t, other * 4 + 2) < at32(t, to * 4 + 2)) { other } else { to }
+}
+
+/// A token, unless it's the one that it isn't.
+#[inline(always)]
+fn unless(v: u32, bad: u32) -> u32
+    ensures { result ≡ specs.unless v bad }
+{
+    if v == bad { 0 } else { v }
+}
+
+/// The three that aren't kept in tables: what the place in the line says, or relations; the one that followed before; the one above.
+fn asked(m: &Tokens, h: &Here, bad: u32, v: &mut Votes)
+    ensures { v.new ≡ specs.asked m.now h.now bad v.old }
+{
+    let c = column(&m.columns, h.cc);
+    let r = m.relations.here;
+    if h.kin > 0 {
+        v.a.push(unless(h.kin, bad));
+        v.b.push(unless(if h.back != h.kin { h.back } else { 0 }, bad));
+        v.n.push(few(r.conf, 15) * 4 + few(r.hit, 3));
+    } else {
+        v.a.push(unless(h.back, bad));
+        v.b.push(0);
+        v.n.push(few(c.right, 15) * 4 + c.was % 4);
+    }
+    v.a.push(unless(h.again, bad));
+    v.b.push(0);
+    v.n.push(few(m.at.again_run, 15) * 4 + m.at.again_was % 4);
+    v.a.push(unless(h.over, bad));
+    v.b.push(0);
+    v.n.push(few(m.at.over_run, 15) * 4 + m.at.over_was % 4);
+}
+
+fn recalled(m: &Tokens, h: &Here, bad: u32) -> Votes
+    requires { m.now.bits ≤ 16 }
+    ensures { result ≡ specs.recalled m.now h.now bad }
+{
+    let hashes = contexts(m, h);
+    let mut v = Votes { hashes, slots: Vec::with_capacity(13), a: Vec::with_capacity(16), b: Vec::with_capacity(16), n: Vec::with_capacity(16) };
+    for k in 0..13usize {
+        let x = at32(&v.hashes, k);
+        let p = slot_of(&m.guesses, m.bits, k, x);
+        let mine = at32(&m.guesses, p * 4 + 3) == x;
+        v.slots.push(p);
+        v.a.push(if mine { unless(at32(&m.guesses, p * 4), bad) } else { 0 });
+        v.b.push(if mine { unless(at32(&m.guesses, p * 4 + 1), bad) } else { 0 });
+        v.n.push(if mine { at32(&m.guesses, p * 4 + 2) } else { 0 });
+    }
+    asked(m, h, bad, &mut v);
+    v
+}
+
+/// How much context i speaks for its token, the first one or the second.
+fn voice(right: &[MaybeNan<f32>], l: &[u32], n: &[u32], i: usize, second: bool) -> MaybeNan<f32>
+    requires { i < 16 }
+    ensures { result ≡ specs.voice right.now l.now n.now second i }
+{
+    if at32(l, i) == 0 {
+        float(0)
+    } else {
+        stretched(real(right, i * 256 + few(at32(n, i), 63) as usize + if second { 64 } else { 0 })) + whole(3)
+    }
+}
+
+fn voices(right: &[MaybeNan<f32>], l: &[u32], n: &[u32], second: bool) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.voices right.now l.now n.now second }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for i in 0..16usize {
+        out.push(voice(right, l, n, i, second));
+    }
+    out
+}
+
+/// All that speaks for `who`.
+fn backed(v: &Votes, v1: &[MaybeNan<f32>], v2: &[MaybeNan<f32>], who: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.backed v.now v1.now v2.now who }
+{
+    let mut x: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let one = if at32(&v.a, i) == who { real(v1, i) } else { float(0) };
+        let two = if at32(&v.b, i) == who { real(v2, i) } else { float(0) };
+        x.push(one + two);
+    }
+    total(&x)
+}
+
+/// Whether all 16 are the same token.
+fn agree(l: &[u32]) -> bool
+    ensures { result ≡ specs.agree 16 l.now }
+{
+    let mut all = at32(l, 0) > 0;
+    for i in 0..16usize {
+        all = all && at32(l, i) == at32(l, 0);
+    }
+    all
+}
+
+/// The two tokens with the most votes so far.
+#[derive(Clone, Copy)]
+struct Top {
+    first: u32,
+    second: u32,
+    high: MaybeNan<f32>,
+    next: MaybeNan<f32>,
+}
+
+fn counted(t: Top, who: u32, v: MaybeNan<f32>) -> Top
+    ensures { result ≡ specs.counted t who v }
+{
+    if v > t.high {
+        Top { first: who, second: t.first, high: v, next: t.high }
+    } else if v > t.next {
+        Top { first: t.first, second: who, high: t.high, next: v }
+    } else {
+        t
+    }
+}
+
+/// Entry j of both lists, one behind the other.
+fn vote(v: &Votes, j: usize) -> u32
+    ensures { result ≡ specs.vote v.now j }
+{
+    if j < 16 { at32(&v.a, j) } else { at32(&v.b, j - 16) }
+}
+
+/// Whether the token at j is one that wasn't counted before.
+fn fresh(v: &Votes, j: usize, known: u32) -> bool
+    ensures { result ≡ specs.fresh v.now j known }
+{
+    let who = vote(v, j);
+    let mut new = who > 0 && who != known;
+    for i in 0..j {
+        new = new && vote(v, i) != who;
+    }
+    new
+}
+
+/// The tokens with the most votes. Where all contexts agree, theirs is the first.
+fn winners(m: &Tokens, v: &Votes) -> (u32, u32)
+    ensures { result ≡ specs.winners m.now v.now }
+{
+    let v1 = voices(&m.right, &v.a, &v.n, false);
+    let v2 = voices(&m.right, &v.b, &v.n, true);
+    let known = if agree(&v.a) { at32(&v.a, 0) } else { 0 };
+    let low = float(0xce6e6b28); // -10^9
+    let mut t = Top { first: known, second: 0, high: if known > 0 { float(0x4e6e6b28) } else { low }, next: low };
+    for j in 0..32usize {
+        if fresh(v, j, known) {
+            let who = vote(v, j);
+            t = counted(t, who, backed(v, &v1, &v2, who));
+        }
+    }
+    (t.first, t.second)
+}
+
+/// Which entry says how often context i is right, given that it says this of the token.
+fn standing(v: &Votes, i: usize, who: u32) -> usize
+    requires { i < 16 }
+    ensures value { result ≡ specs.standing v.now who i }
+    ensures small { result < 4096 }
+{
+    let a = at32(&v.a, i);
+    let n = few(at32(&v.n, i), 63) as usize;
+    i * 256 + if a == 0 { 192 } else if a == who { n } else if at32(&v.b, i) == who { n + 64 } else { n + 128 }
+}
+
+/// How many contexts have it as their last token.
+fn agreeing(l: &[u32], who: u32) -> usize
+    ensures value { result ≡ specs.agreeing 16 l.now who }
+    ensures small { result ≤ 16 }
+{
+    let mut n = 0;
+    for i in 0..16usize {
+        if at32(l, i) == who {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Is it `who`, the token with the most votes, or if k is 1 the next?
+fn guessed(m: &mut Tokens, s: &mut Source<'_>, h: &Here, v: &Votes, k: usize, who: u32) -> bool
+    requires fit { specs.Fit m.old }
+    requires here { (k < 2) × (h.now.cc < 16384) }
+    ensures value { Reads (specs.guessed m.old h.now v.now k who) s.old s.new (result, m.new) }
+    ensures fit { specs.Fit m.new }
+{
+    let s0 = (k * 1024 + word(&m.words.list, who).kind as usize * 17 + agreeing(&v.a, who)) * 16;
+    let s1 = (k * 1024 + h.cc % 1024) * 16;
+    let s2 = (k * 1024 + h.t1 as usize % 1024) * 16;
+    let mut x: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    let mut y: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let a = stretched(real(&m.right, standing(v, i, who)));
+        x.push(a);
+        y.push(((real(&m.g0, s0 + i) + real(&m.g1, s1 + i)) + real(&m.g2, s2 + i)) * a);
+    }
+    let (yes, e) = decided(s, &mut m.smooth, (k * 1024 + hash(who, h.col) as usize % 1024) * 33, total(&y), float(0x3cf5c28f)); // 0.03
+    let e = e * float(0x3c088889); // 0.025 / 3
+    for i in 0..16usize {
+        let u = real(&x, i) * e;
+        raised(&mut m.g0, s0 + i, u);
+        raised(&mut m.g1, s1 + i, u);
+        raised(&mut m.g2, s2 + i, u);
+        moved(&mut m.right, standing(v, i, who), yes, 0x477ff900, 0x40e00000, 0x3c088889); // 65529, 7, 1 / 120
+    }
+    yes
+}
+
+fn raised(l: &mut Vec<MaybeNan<f32>>, i: usize, u: MaybeNan<f32>)
+    ensures { l.new ≡ specs.raised l.old i u }
+{
+    let v = real(l, i) + u;
+    put_real(l, i, v);
+}
+
+/// What the guesses came to: the token, or 0; and the two that it isn't, or 0.
+#[derive(Clone, Copy)]
+pub struct Guess {
+    pub me: u32,
+    pub no0: u32,
+    pub no1: u32,
+}
+
+/// Whether it's one of the two with the most votes. One that doesn't fit before the end isn't asked for, nor what comes after it.
+fn guess(m: &mut Tokens, s: &mut Source<'_>, h: &Here, v: &Votes) -> Guess
+    requires fit { specs.Fit m.old }
+    requires here { h.now.cc < 16384 }
+    ensures value { Reads (specs.guess m.old h.now v.now) s.old s.new (result, m.new) }
+    ensures fit { specs.Fit m.new }
+{
+    let (first, second) = winners(m, v);
+    if first == 0 || word(&m.words.list, first).len as usize > h.most {
+        return Guess { me: 0, no0: first, no1: 0 };
+    }
+    if guessed(m, s, h, v, 0, first) {
+        return Guess { me: first, no0: 0, no1: 0 };
+    }
+    if second == 0 || word(&m.words.list, second).len as usize > h.most {
+        return Guess { me: 0, no0: first, no1: second };
+    }
+    if guessed(m, s, h, v, 1, second) {
+        return Guess { me: second, no0: first, no1: 0 };
+    }
+    Guess { me: 0, no0: first, no1: second }
+}
+
+// ---- copying a token
+
+/// Adds the bytes of a token from number k on.
+fn add_word(out: &mut Vec<u8>, w: Word, k: usize)
+    ensures value { out.new ≡ specs.add_word w out.old k }
+    ensures grown { length out.new ≡ length out.old + (w.len - k) }
+{
+    let mut i = k;
+    'adding: while i < w.len as usize {
+        let b = at8(out, w.off as usize + i);
+        out.push(b);
+        i += 1;
+    }
+}
+
+// ---- letters
+
+/// How far a word is spelled: the hash of its letters, whether all were as above, and as in the guess that failed; the token above, and that guess.
+#[derive(Clone, Copy)]
+struct Letters {
+    hash: u32,
+    eq: bool,
+    ceq: bool,
+    up: Word,
+    no: Word,
+}
+
+/// The hashes of the 8 contexts of letter j.
+fn letter(out: &[u8], l: &Letters, h: &Here, j: usize) -> Vec<u32>
+    requires { j ≤ 40 }
+    ensures { result ≡ specs.letter out.now l.now h.now j }
+{
+    let up = j < l.up.len as usize;
+    let no = j < l.no.len as usize;
+    let ub = if up { at8(out, l.up.off as usize + j) as u32 } else { 0 };
+    let nb = if no { at8(out, l.no.off as usize + j) as u32 } else { 0 };
+    let u = (ub + if l.eq { 256 } else { 0 } + if up { 512 } else { 0 }).wrapping_mul(B);
+    let n = (nb + if l.ceq { 256 } else { 0 } + if no { 512 } else { 0 }).wrapping_mul(C);
+    let g = (j as u32).wrapping_mul(D);
+    let x = l.hash.wrapping_mul(A);
+    let z = out.len();
+    let last = back_by(out, z, 1) + back_by(out, z, 2) * 256;
+    let three = last + back_by(out, z, 3) * 65536;
+    let four = three + back_by(out, z, 4) * 16777216;
+    vec![
+        mixed(salt(0).wrapping_add(x)),
+        mixed(h.col.wrapping_mul(F).wrapping_add(salt(1)).wrapping_add(u).wrapping_add(g)),
+        mixed(salt(2).wrapping_add(g).wrapping_add(last.wrapping_mul(E))),
+        mixed(salt(3).wrapping_add((three & 0xdfdfdf).wrapping_mul(E))),
+        mixed(salt(4).wrapping_add((last % 256).wrapping_mul(E))),
+        mixed(salt(5).wrapping_add(four.wrapping_mul(E))),
+        mixed(salt(6).wrapping_add(x).wrapping_add(n)),
+        mixed(h.t2.wrapping_mul(F).wrapping_add(salt(7)).wrapping_add(x)),
+    ]
+}
+
+/// The byte k before place z, or 0.
+fn back_by(d: &[u8], z: usize, k: usize) -> u32
+    ensures value { result ≡ specs.back_by d.now z k }
+    ensures small { result < 256 }
+{
+    if k <= z { at8(d, z - k) as u32 } else { 0 }
+}
+
+/// What kind of token it is, and the first half of its first letter, or 15 for a number.
+fn begun(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], l: &Letters, h: &Here, g: Guess) -> (bool, u32)
+    requires fit { specs.Fit m.old }
+    requires here { h.now.cc < 16384 }
+    ensures value { Reads (specs.begun m.old out.now l.now h.now g) s.old s.new (result, m.new) }
+    ensures small { result.1 < 16 }
+    ensures fit { specs.Fit m.new }
+{
+    let run = at32(&m.numeric, h.cc);
+    let q = 128 + few(run, 63) as usize;
+    let p = real(&m.quick, q);
+    let mut top = 15;
+    let mut digits = p > float(0x47733333) && s.bit16(sure_chance(p)); // 0.95
+    if !digits {
+        let c = letter(out, l, h, 0);
+        top = symbol(&mut m.text, s, &c, if g.no0 > 0 { l.no.kind as usize } else { 3 }, 1024 + h.cc % 1024);
+        digits = top == 15;
+    }
+    moved(&mut m.quick, q, digits, FULL, 0, 0x3c23d70a); // 0.01
+    put32(&mut m.numeric, h.cc, if digits { run.wrapping_add(1) } else { 0 });
+    (digits, top)
+}
+
+/// How a word goes on: whether it is the last one that began like this. After 2, 3, 4 and 6 letters this is asked. `last` was asked for before.
+fn finished(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], h: &Here, g: Guess, j: usize, round: usize, k: usize, last: u32) -> (bool, u32)
+    requires fit { specs.Fit m.old }
+    requires here { (j ≤ 40) × (j ≤ length out.now) × (round ≤ 40) × (k < 16384) }
+    ensures value { Reads (specs.finished m.old out.now h.now g j round k last) s.old s.new (result, m.new) }
+    ensures fits { result.0 ≡ true → (specs.word m.new.words.list result.1).len ≤ h.now.most }
+    ensures fit { specs.Fit m.new }
+{
+    let who = at32(&m.start, k);
+    let w = word(&m.words.list, who);
+    let known = who == 0 || who == last || who == g.no0 || who == g.no1;
+    if known || (w.len as usize) < j || w.len as usize > h.most || !same(out, w.off as usize, out.len() - j, j) {
+        return (false, last);
+    }
+    let p = real(&m.finish, round * 256 + at32(&m.start_was, k) as usize % 256);
+    if !(p > whole(32768)) {
+        return (false, last);
+    }
+    let (yes, _) = decided(s, &mut m.finishes, h.t1 as usize % 256 * 33, stretched(p), float(0x3cf5c28f)); // 0.03
+    (yes, who)
+}
+
+/// The first half of letter j, or its end: 0 in letters, and else 15.
+fn upper(m: &mut Tokens, s: &mut Source<'_>, c: &[u32], out: &[u8], l: &Letters, letters: bool, j: usize) -> u32
+    requires fit { specs.Fit m.old }
+    requires here { (j ≤ 40) }
+    ensures value { Reads (specs.upper m.old c.now out.now l.now letters j) s.old s.new (result, m.new) }
+    ensures small { result < 16 }
+    ensures fit { specs.Fit m.new }
+{
+    let kind = if letters { 1 } else { 0 };
+    let ends = j == l.up.len as usize;
+    let s0 = 16 + (if ends { 8 } else { 0 } + if j < 7 { j } else { 7 }) + 16 * kind;
+    let s1 = if l.eq && j < l.up.len as usize { at8(out, l.up.off as usize + j) as usize / 16 } else if ends && l.eq { 16 } else { 17 };
+    symbol(&mut m.text, s, c, s0, s1 + 32 * kind)
+}
+
+/// The other half, behind the half `hi`.
+fn lower(m: &mut Tokens, s: &mut Source<'_>, c: &[u32], out: &[u8], l: &Letters, j: usize, hi: u32) -> u32
+    requires fit { specs.Fit m.old }
+    requires here { (j ≤ 40) × (hi < 16) }
+    ensures value { Reads (specs.lower m.old c.now out.now l.now j hi) s.old s.new (result, m.new) }
+    ensures small { result < 16 }
+    ensures fit { specs.Fit m.new }
+{
+    let mut d: Vec<u32> = Vec::with_capacity(8);
+    for i in 0..8usize {
+        d.push(mixed(at32(c, i).wrapping_add((hi + 1).wrapping_mul(C))));
+    }
+    let up = if j < l.up.len as usize { at8(out, l.up.off as usize + j) as usize } else { 0 };
+    let s1 = if l.eq && j < l.up.len as usize && up / 16 == hi as usize { 256 + up % 16 } else { 272 + hi as usize };
+    symbol(&mut m.text, s, &d, 128 + (if j > 0 { 16 } else { 0 }) + hi as usize, s1)
+}
+
+/// Spells a token that is no number. `top` is the first half of its first letter. Also which places of `start` were looked at.
+fn lettered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, first: Letters, h: &Here, g: Guess, top: u32) -> Vec<u32>
+    requires fit { specs.Fit m.old }
+    requires here { (top < 16) × (h.now.most ≤ 40) }
+    ensures value { Reads (specs.lettered m.old out.old first h.now g top) s.old s.new (result, m.new, out.new) }
+    ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
+    ensures fit { specs.Fit m.new }
+{
+    let mut l = first;
+    let mut tried: Vec<u32> = Vec::new();
+    let mut letters = false;
+    let mut last = 0;
+    let mut j = 0;
+    let mut f = h.most;
+    'letters: while f > 0 {
+        f -= 1;
+        if letters && (j == 2 || j == 3 || j == 4 || j == 6) {
+            let k = hash(l.hash, 11) as usize % 16384;
+            let (yes, who) = finished(m, s, out, h, g, j, tried.len(), k, last);
+            tried.push(k as u32);
+            last = who;
+            if yes {
+                add_word(out, word(&m.words.list, who), j);
+                return tried;
+            }
+        }
+        let c = letter(out, &l, h, j);
+        let mut hi = top;
+        if j > 0 {
+            hi = upper(m, s, &c, out, &l, letters, j);
+            if hi == if letters { 0 } else { 15 } {
+                return tried;
+            }
+        } else if hi == 14 && s.bit16(32768) {
+            hi = 15;
+        }
+        let lo = lower(m, s, &c, out, &l, j, hi);
+        let v = (hi * 16 + lo) as u8;
+        if j == 0 {
+            letters = kind_of(v) == 1;
+        }
+        l.eq = l.eq && v == if j < l.up.len as usize { at8(out, l.up.off as usize + j) } else { 0 };
+        l.ceq = l.ceq && v == if j < l.no.len as usize { at8(out, l.no.off as usize + j) } else { 0 };
+        l.hash = hash(l.hash, v as u32 + 1);
+        out.push(v);
+        if v == 10 {
+            return tried;
+        }
+        j += 1;
+    }
+    tried
+}
+
+// ---- numbers
+
+const ONE: u64 = 0x3ff0000000000000;
+
+/// 4 log2(v), roughly, for v > 0, and at least 0.
+fn log(v: MaybeNan<f64>) -> u32
+    ensures { result ≡ specs.log v }
+{
+    ((long_bits(v) >> 50) as u32).saturating_sub(4092)
+}
+
+/// Where the expected number lies, seen from the digit that comes next: in quarters of that digit's worth.
+fn where_in(left: MaybeNan<f64>, per: MaybeNan<f64>) -> u32
+    ensures value { result ≡ specs.where_in left per }
+    ensures small { result ≤ 47 }
+{
+    let v: u32 = FloatCast::cast((left * per + long(ONE)) * whole64(4));
+    if v > 47 { 47 } else { v }
+}
+
+/// How sure that is.
+fn doubt(error: MaybeNan<f32>, per: MaybeNan<f64>) -> u32
+    ensures value { result ≡ specs.doubt error per }
+    ensures small { result ≤ 14 }
+{
+    let v = ((long_bits(longer(error) * per + long(0x3e112e0be826d695)) >> 52) as u32).saturating_sub(1018); // 1e-9
+    if v > 14 { 14 } else { v }
+}
+
+/// A number's place, and what is expected there: which it is among its kind, the two best forecasts and how far off they were, if the second counts,
+/// and the last token above and the guess that failed.
+#[derive(Clone, Copy)]
+struct Expected {
+    slot: u32,
+    mu0: MaybeNan<f64>,
+    mu1: MaybeNan<f64>,
+    e0: MaybeNan<f32>,
+    e1: MaybeNan<f32>,
+    second: bool,
+    up: Word,
+    no: Word,
+}
+
+/// How many digits a token has before its point, or if f is 1 after it.
+fn part(w: Word, f: u32) -> usize
+    ensures value { result ≡ specs.part w f }
+    ensures small { result < 256 }
+{
+    if w.kind != 2 {
+        0
+    } else if f == 0 {
+        w.more as usize
+    } else {
+        (w.len as usize).saturating_sub(w.more as usize).saturating_sub(1)
+    }
+}
+
+/// How far a number is spelled.
+#[derive(Drop)]
+struct Spelt {
+    value: MaybeNan<f64>,
+    digits: Vec<u8>,
+    told: Vec<u8>,  // the digits after the point, if it's a float of 32 bits
+    asked: bool,    // whether these are all that remain
+    big: u32,       // the digits since the first that isn't 0
+    all: u32,       // the hash of the digits
+    before: usize,  // the digits before the point
+    eq: bool,
+    ceq: bool,
+}
+
+/// Contexts from 8 values.
+fn salted(v: &[u32], more: u32) -> Vec<u32>
+    ensures { result ≡ specs.salted v.now more }
+{
+    let mut out: Vec<u32> = Vec::with_capacity(8);
+    for i in 0..8usize {
+        out.push(at32(v, i).wrapping_mul(F).wrapping_add(salt(i as u32)).wrapping_add(more));
+    }
+    out
+}
+
+fn all_mixed(v: &[u32]) -> Vec<u32>
+    ensures { result ≡ specs.all_mixed v.now }
+{
+    let mut out: Vec<u32> = Vec::with_capacity(8);
+    for i in 0..8usize {
+        out.push(mixed(at32(v, i)));
+    }
+    out
+}
+
+/// How many digits come, from what they were above and in the guess that failed: up to three symbols.
+fn amount(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number, before: usize, f: u32) -> usize
+    requires fit { specs.Fit m.old }
+    requires here { (f < 2) × (before ≤ 40) }
+    ensures value { Reads (specs.amount m.old h.now x.now n before f) s.old s.new (result, m.new) }
+    ensures small { result ≤ 45 }
+    ensures fit { specs.Fit m.new }
+{
+    let sl = x.slot.wrapping_mul(2).wrapping_add(f);
+    let one = x.mu0.abs() + long(ONE);
+    let x0 = if f == 1 { before as u32 } else { log(one) };
+    let x1 = part(x.up, f) as u32;
+    let x2 = part(x.no, f) as u32;
+    let v = vec![
+        hash(sl, x1),
+        if f == 1 { hash3(sl, n.points, 9) } else { hash(x0, doubt(x.e0, long(ONE) / one)) },
+        hash3(sl, x0, 1),
+        sl,
+        hash3(x1, x2, f),
+        hash3(sl, h.t1, h.t2),
+        hash3(sl, m.at.v0, 2),
+        hash3(x.slot, word(&m.words.list, h.t2).len as u32, f + 3),
+    ];
+    let mut c = all_mixed(&salted(&v, 0x51ED270B));
+    let mut sum = 0;
+    let mut k: usize = 0;
+    'amount: while k < 3 {
+        let d = symbol(&mut m.digits, s, &c, 1024 + if k > 0 { 2 } else { f as usize }, 1024 + sl as usize % 1024) as usize;
+        sum += d;
+        if d < 15 {
+            break;
+        }
+        for i in 0..8usize {
+            let y = mixed(at32(&c, i).wrapping_add(0x1000193));
+            put32(&mut c, i, y);
+        }
+        k += 1;
+    }
+    sum
+}
+
+/// How many digits come before the point, or after it. So many as the last time, mostly.
+fn many(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number, before: usize, f: u32) -> usize
+    requires fit { specs.Fit m.old }
+    requires here { (f < 2) × (before ≤ 40) × (h.now.most ≤ 40) }
+    ensures value { Reads (specs.many m.old h.now x.now n before f) s.old s.new (result, m.new) }
+    ensures small { (result ≤ 40) × (result ≤ h.now.most - specs.cond (specs.eqb f 1) (before + 1) 0) }
+    ensures fit { specs.Fit m.new }
+{
+    let usual = if f == 1 { n.points } else { n.before } as usize;
+    let runs = if f == 1 { n.form1 } else { n.form0 };
+    let form = real(&m.quick, 192 + 64 * f as usize + few(runs, 63) as usize);
+    let taken = if f == 1 { before + 1 } else { 0 };
+    let room = h.most.saturating_sub(taken);
+    if form > float(0x47733333) && (f == 1 || usual > 0) && usual.saturating_add(taken) <= h.most && s.bit16(sure_chance(form)) { // 0.95
+        return usual;
+    }
+    let sum = amount(m, s, h, x, n, before, f) + if f == 1 { 0 } else { 1 };
+    if sum > room { room } else { sum }
+}
+
+/// Is it the last number that began with these digits before its point? The token, or 0.
+fn alike(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], h: &Here, x: &Expected, n: &mut Number, t: &Spelt, g: Guess) -> u32
+    requires fit { specs.Fit m.old }
+    requires here { t.now.before ≤ length out.now }
+    ensures value { Reads (specs.alike m.old out.now h.now x.now n.old t.now g) s.old s.new (result, m.new, n.new) }
+    ensures fits { 0 < result → (specs.word m.new.words.list result).len ≤ h.now.most }
+    ensures fit { specs.Fit m.new }
+{
+    let who = at32(&m.began, t.all as usize % 4096);
+    let w = word(&m.words.list, who);
+    if who == 0 || w.more as usize != t.before || w.len as usize > h.most || who == g.no0 || who == g.no1 || !same(out, w.off as usize, out.len() - t.before, t.before) {
+        return 0;
+    }
+    let longer = w.len > w.more;
+    let last = longer && (w.len - w.more) as u32 == n.points.saturating_add(1);
+    let k = n.same % 32 * 32 + few(t.before as u32, 7) * 4 + if longer { 2 } else { 0 } + if last { 1 } else { 0 };
+    let p = stretched(real(&m.alike, k as usize));
+    let (yes, _) = decided(s, &mut m.alikes, x.slot as usize % 64 * 33, p, float(0x3d4ccccd)); // 0.05
+    moved(&mut m.alike, k as usize, yes, 0x477de800, 0x44060000, 0x3d75c28f); // 65000, 536, 0.06
+    n.same = n.same % 2147483648 * 2 + if yes { 1 } else { 0 };
+    if yes { who } else { 0 }
+}
+
+/// Digit j that a float of 32 bits would have after the point, or 10 if that isn't known.
+fn told(t: &Spelt, j: usize) -> u32
+    ensures value { result ≡ specs.told t.now j }
+    ensures small { result ≤ 10 }
+{
+    if t.told.len() == 0 { 10 } else { few(at8(&t.told, j) as u32, 9) }
+}
+
+/// Are all digits that remain those of the float of 32 bits?
+fn settles(m: &mut Tokens, s: &mut Source<'_>, slot: u32, n: &mut Number) -> bool
+    requires fit { specs.Fit m.old }
+    ensures value { Reads (specs.settles m.old slot n.old) s.old s.new (result, m.new, n.new) }
+    ensures fit { specs.Fit m.new }
+{
+    let i = 1024 + n.rest as usize % 256;
+    let p = stretched(real(&m.finish, i));
+    let (yes, _) = decided(s, &mut m.finishes, slot as usize % 256 * 33, p, float(0x3cf5c28f)); // 0.03
+    moved(&mut m.finish, i, yes, 0x477f7800, 0x43080000, 0x3cf5c28f); // 65400, 136, 0.03
+    n.rest = n.rest % 2147483648 * 2 + if yes { 1 } else { 0 };
+    yes
+}
+
+/// Where digit j of n stands, before the point or after it: how much one of it is worth, and one part of that.
+#[derive(Clone, Copy)]
+struct Digit {
+    f: u32,
+    j: usize,
+    n: usize,
+    up: u32, // the digit above, and that of the guess that failed
+    no: u32,
+}
+
+/// The digit, whose contexts begin as c says. `line` is the hash of the part's digits so far.
+fn digit(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], x: &Expected, n: Number, t: &Spelt, c: &[u32], q: Digit, line: u32) -> u32
+    requires fit { specs.Fit m.old }
+    requires here { (q.n ≤ 40) × (q.j < q.n) × (q.up < 256) }
+    ensures value { Reads (specs.digit_at m.old out.now x.now n t.now c.now q line) s.old s.new (result, m.new) }
+    ensures small { result < 16 }
+    ensures fit { specs.Fit m.new }
+{
+    let per = if q.f == 1 { ten(q.j + 1) } else { long(ONE) / ten(q.n - 1 - q.j) };
+    let d0 = doubt(x.e0, per);
+    let q0 = (where_in(x.mu0 - t.value, per) + d0 * 64).wrapping_mul(E);
+    let a = (q.up + if t.eq { 256 } else { 0 }).wrapping_mul(B);
+    let g = (q.j as u32).wrapping_mul(D);
+    let z = out.len();
+    let one = if q.j > 0 { back_by(out, z, 1) } else { 0 };
+    let two = if q.j > 1 { back_by(out, z, 2) } else { 0 };
+    let last = (one + two * 256 + (q.n - q.j) as u32 * 65536).wrapping_mul(0xFD7046C5);
+    let float_says = if q.f == 1 { told(t, q.j) } else { 10 };
+    let sure = few(n.yes, 7);
+    let wrong = few(n.no, 3);
+    let next = if float_says == 10 && x.second { (where_in(x.mu1 - t.value, per) + 1 + doubt(x.e1, per) * 64).wrapping_mul(A) } else { 0 };
+    let say = (float_says + sure * 16 + wrong * 256 + few(t.big, 11) * 4096).wrapping_mul(0xB5297A4D).wrapping_add(next);
+    let sl = x.slot.wrapping_mul(2).wrapping_add(q.f);
+    let place = (sl.wrapping_mul(A).wrapping_add(few(q.j as u32, 15).wrapping_mul(B)) >> 19) as usize;
+    if real(&m.noise, place) > float(0x4059999a) && float_says == 10 { // 3.4
+        let k = at32(&m.noises, place).wrapping_add(1);
+        put32(&mut m.noises, place, k);
+        if k % 16 != 0 {
+            return s.digit() as u32;
+        }
+    }
+    let c = vec![
+        mixed(at32(c, 0).wrapping_add(line.wrapping_mul(A))),
+        mixed(at32(c, 1).wrapping_add(a).wrapping_add(g)),
+        mixed(at32(c, 2).wrapping_add(a).wrapping_add(g)),
+        mixed(at32(c, 3).wrapping_add(q0)),
+        mixed(at32(c, 4).wrapping_add(say)),
+        mixed(at32(c, 5).wrapping_add(q0).wrapping_add(g)),
+        mixed(at32(c, 6).wrapping_add(t.all.wrapping_mul(A))),
+        mixed(at32(c, 7).wrapping_add(last)),
+    ];
+    let known = t.eq && q.j < part(x.up, q.f);
+    let s0 = if q.j > 0 { 1 } else { 0 } + if known { 2 } else { 0 } + if sure > 2 && float_says < 10 && wrong == 0 { 60 } else { 4 * d0 as usize };
+    m.digits.spent = float(0);
+    let v = symbol(&mut m.digits, s, &c, s0, sl as usize % 1024);
+    let was = real(&m.noise, place);
+    put_real(&mut m.noise, place, was + (m.digits.spent - was) * float(0x3d4ccccd)); // 0.05
+    v
+}
+
+/// What digit d is worth, and whether the float of 32 bits said so.
+fn took(t: &mut Spelt, n: &mut Number, q: Digit, d: u32)
+    requires { (d ≤ 9) × (q.n ≤ 40) × (q.j < q.n) }
+    ensures { (t.new, n.new) ≡ specs.took t.old n.old q d }
+{
+    let worth = if q.f == 1 { long(ONE) / ten(q.j + 1) } else { ten(q.n - 1 - q.j) };
+    let says = if q.f == 1 { told(t, q.j) } else { 10 };
+    t.value = t.value + whole64(d as i64) * worth;
+    t.digits.push(48 + d as u8);
+    if t.big > 0 || d > 0 {
+        t.big = t.big.saturating_add(1);
+    }
+    if says < 10 && says != d {
+        t.told = Vec::new();
+    }
+    if says < 10 && t.big > 9 { // the last digits of a double are rounded in more than one way
+        if says == d {
+            if n.yes < 100 {
+                n.yes += 1;
+            }
+            if n.yes > 20 {
+                n.no = 0;
+            }
+        } else if t.big < 15 {
+            n.no = n.no.saturating_add(1);
+            n.yes = n.yes / 4;
+        }
+    }
+    t.eq = t.eq && 48 + d == q.up;
+    t.ceq = t.ceq && 48 + d == q.no;
+    t.all = hash(t.all, d + 1);
+}
+
+/// Digit j of a part of a token, or 0.
+fn digit_of(out: &[u8], w: Word, f: u32, j: usize) -> u32
+    requires { j ≤ 40 }
+    ensures value { result ≡ specs.digit_of out.now w f j }
+    ensures small { result < 256 }
+{
+    if j < part(w, f) { at8(out, w.off as usize + (if f == 1 { w.more as usize + 1 } else { 0 }) + j) as u32 } else { 0 }
+}
+
+/// The digits before the point, or after it: k of them.
+fn spelt(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, x: &Expected, n: &mut Number, t: &mut Spelt, f: u32, k: usize)
+    requires fit { specs.Fit m.old }
+    requires here { (k ≤ 40) × (t.old.before ≤ length t.old.digits) × (length t.old.digits ≤ 100) }
+    ensures value { Reads (specs.spelt m.old out.old x.now n.old t.old f k) s.old s.new (m.new, out.new, n.new, t.new) }
+    ensures grown { length out.new ≡ length out.old + k }
+    ensures held { (t.new.before ≡ t.old.before) × (length t.new.digits ≤ length t.old.digits + k) × (f ≡ 0 → length t.new.digits ≡ length t.old.digits + k) }
+    ensures fit { specs.Fit m.new }
+{
+    let up = part(x.up, f);
+    let no = part(x.no, f);
+    if f == 0 {
+        t.eq = k == up;
+        t.ceq = k == no;
+    }
+    let sl = x.slot.wrapping_mul(2).wrapping_add(f);
+    let c = salted(&[sl, hash((k as u32).wrapping_sub(up as u32), f), sl, 1, 15, hash(sl, k as u32), hash3(m.at.v0, sl, 5), 6], 0);
+    let mut line = k as u32;
+    let mut j = 0;
+    'digits: while j < k {
+        if f == 1 && t.told.len() == 0 && t.big >= 8 && n.no < 4 {
+            t.told = settled(&t.digits, t.before);
+        }
+        if f == 1 && t.told.len() > 0 && n.no == 0 && n.yes > 2 && !t.asked {
+            t.asked = true;
+            if settles(m, s, x.slot, n) {
+                rest(out, t, j, k);
+                if n.yes < 100 {
+                    n.yes += 1;
+                }
+                return;
+            }
+        }
+        let q = Digit { f, j, n: k, up: digit_of(out, x.up, f, j), no: digit_of(out, x.no, f, j) };
+        let v = digit(m, s, out, x, *n, t, &c, q, line);
+        let d = few(v, 9);
+        took(t, n, q, d);
+        out.push(48 + d as u8);
+        line = hash(line, d + 1);
+        j += 1;
+    }
+}
+
+/// The digits that remain, from j on to k, as the float of 32 bits has them.
+fn rest(out: &mut Vec<u8>, t: &Spelt, from: usize, k: usize)
+    ensures value { out.new ≡ specs.rest (k - from) out.old t.now from }
+    ensures grown { length out.new ≡ length out.old + (k - from) }
+{
+    let mut j = from;
+    'rest: while j < k {
+        out.push((48 + told(t, j)) as u8);
+        j += 1;
+    }
+}
+
+/// Spells a number.
+fn amounts(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, h: &Here, x: &Expected, n: &mut Number, g: Guess)
+    requires fit { specs.Fit m.old }
+    requires here { (h.now.most ≤ 40) }
+    ensures value { Reads (specs.amounts m.old out.old h.now x.now n.old g) s.old s.new (m.new, out.new, n.new) }
+    ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
+    ensures fit { specs.Fit m.new }
+{
+    let mut t = Spelt { value: long(0), digits: Vec::new(), told: Vec::new(), asked: false, big: 0, all: 0, before: 0, eq: false, ceq: false };
+    let k = many(m, s, h, x, *n, 0, 0);
+    spelt(m, s, out, x, n, &mut t, 0, k);
+    t.before = k;
+    if k > 1 {
+        let who = alike(m, s, out, h, x, n, &t, g);
+        if who > 0 {
+            add_word(out, word(&m.words.list, who), k);
+            return;
+        }
+    }
+    let after = many(m, s, h, x, *n, k, 1);
+    if after > 0 {
+        out.push(46);
+        spelt(m, s, out, x, n, &mut t, 1, after);
+    }
+}
+
+/// A number that was read: its value without the sign, the hash of its digits before the point, and how many come after it.
+#[derive(Clone, Copy)]
+struct Value {
+    v: MaybeNan<f64>,
+    begin: u32,
+    points: usize,
+}
+
+/// One more byte of it, the j-th of n.
+fn valued(a: Value, b: u8, j: usize, n: usize) -> Value
+    requires { j < n }
+    ensures value { result ≡ specs.valued a b j n }
+{
+    let d = whole64(b as i64 - 48);
+    if b == 46 {
+        Value { v: a.v, begin: a.begin, points: n - 1 - j }
+    } else {
+        Value {
+            v: if j < 19 { a.v * whole64(10) + d } else if a.points == 0 { a.v * whole64(10) } else { a.v },
+            begin: if a.points == 0 { hash(a.begin, (b as u32).wrapping_sub(47)) } else { a.begin },
+            points: a.points,
+        }
+    }
+}
+
+/// The value of the bytes from `at` on.
+fn value(d: &[u8], at: usize) -> Value
+    ensures { result ≡ specs.value d.now at }
+{
+    let n = d.len().saturating_sub(at);
+    let mut a = Value { v: long(0), begin: 0, points: 0 };
+    let mut j = 0;
+    'value: while j < n {
+        a = valued(a, at8(d, at + j), j, n);
+        j += 1;
+    }
+    let over = n.saturating_sub(19);
+    let cut = if over < a.points { over } else { a.points };
+    Value { v: a.v / ten(a.points - cut), begin: a.begin, points: a.points }
+}
+
+/// Whether the last token is a minus sign of the number that comes.
+fn below_zero(m: &Tokens, out: &[u8], h: &Here) -> bool
+    ensures { result ≡ specs.below_zero m.now out.now h.now }
+{
+    back_by(out, out.len(), 1) == 45 && (word(&m.words.list, h.t1).len > 1 || m.ids.len() < 2 || word(&m.words.list, h.t2).kind != 2)
+}
+
+/// The forecasts of a place.
+fn spot(m: &mut Tokens, slot: usize) -> usize
+    ensures value { (m.new, result) ≡ specs.spot m.old slot }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let i = at32(&m.which, slot) as usize;
+    if i > 0 {
+        return i - 1;
+    }
+    m.spots.push(forecast::empty());
+    put32(&mut m.which, slot, (m.spots.len() % 4294967296) as u32);
+    m.spots.len() - 1
+}
+
+/// What is said of the next number at a place.
+fn said(m: &mut Tokens, i: usize) -> Said
+    ensures value { (m.new, result) ≡ specs.said m.old i }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    if i < m.spots.len() { forecast::say(&mut m.spots[i], &m.row) } else { forecast::say(&mut forecast::empty(), &m.row) }
+}
+
+/// The number there was v. If it was guessed, no forecast was asked for.
+fn learned(m: &mut Tokens, i: usize, guessed: bool, s: &Said, v: MaybeNan<f64>)
+    ensures value { m.new ≡ specs.learned m.old i guessed s.now v }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    if i < m.spots.len() {
+        if guessed {
+            forecast::passed(&mut m.spots[i], &mut m.row, v);
+        } else {
+            forecast::seen(&mut m.spots[i], &mut m.row, s, v);
+        }
+    }
+}
+
+/// How many digits the number had, for the next one there.
+fn formed(m: &mut Tokens, n: Number, len: usize, points: usize) -> Number
+    ensures value { (m.new, result) ≡ specs.formed m.old n len points }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let before = if points > 0 { len.saturating_sub(1).saturating_sub(points) } else { len };
+    let is0 = before == n.before as usize;
+    let is1 = points == n.points as usize;
+    moved(&mut m.quick, 192 + few(n.form0, 63) as usize, is0, FULL, 0, 0x3c23d70a); // 0.01
+    moved(&mut m.quick, 256 + few(n.form1, 63) as usize, is1, FULL, 0, 0x3c23d70a);
+    Number {
+        form0: if is0 { n.form0.wrapping_add(1) } else { 0 },
+        form1: if is1 { n.form1.wrapping_add(1) } else { 0 },
+        before: (before % 4294967296) as u32,
+        points: (points % 4294967296) as u32,
+        ..n
+    }
+}
+
+/// A number: `out` has it if it was guessed, or else it is spelled. Gives the place of `began` that it belongs to.
+fn numbered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, h: &Here, start: usize, guessed: bool, g: Guess) -> usize
+    requires fit { specs.Fit m.old }
+    requires here { (h.now.most ≤ 40) × (start ≤ length out.old) }
+    ensures value { Reads (specs.numbered m.old out.old h.now start guessed g) s.old s.new (result, m.new, out.new) }
+    ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
+    ensures fit { specs.Fit m.new }
+{
+    let minus = below_zero(m, &out[..start], h);
+    let slot = hash3(m.at.field, m.at.numbers, 1) % 4096;
+    m.at.numbers = m.at.numbers.wrapping_add(1);
+    let i = spot(m, slot as usize);
+    let line = m.at.line.wrapping_add(1);
+    if m.at.row != line {
+        m.at.row = line;
+        m.row = forecast::fresh();
+    }
+    let mut n = number_at(&m.numbers, slot as usize);
+    let say = if guessed { Said { say: Vec::new(), best: 0, next: 0 } } else { said(m, i) };
+    if !guessed {
+        let up = word(&m.words.list, if h.over > 0 { h.over } else { h.above });
+        let no = word(&m.words.list, g.no0);
+        let mu0 = waves::at(&say.say, say.best);
+        let mu1 = waves::at(&say.say, say.next);
+        let x = Expected {
+            slot,
+            mu0: if minus { -mu0 } else { mu0 },
+            mu1: if minus { -mu1 } else { mu1 },
+            e0: err(m, i, say.best),
+            e1: err(m, i, say.next),
+            second: i < m.spots.len() && m.spots[i].n >= 8,
+            up,
+            no,
+        };
+        amounts(m, s, out, h, &x, &mut n, g);
+    }
+    let a = value(out, start);
+    learned(m, i, guessed, &say, if minus { -a.v } else { a.v });
+    let n = formed(m, n, out.len() - start, a.points);
+    if (slot as usize) < m.numbers.len() {
+        m.numbers[slot as usize] = n;
+    }
+    a.begin as usize % 4096
+}
+
+/// How far off forecast k was lately at place i.
+fn err(m: &Tokens, i: usize, k: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.err m.now i k }
+{
+    if i < m.spots.len() { single(&m.spots[i].err, k) } else { float(0) }
+}
+
+// ---- what is learned from a token
+
+/// The words that begin like this one: were they right?
+fn started(m: &mut Tokens, tried: &[u32], me: u32)
+    ensures value { m.new ≡ specs.started m.old tried.now me }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let mut round: usize = 0;
+    for &k in tried {
+        let k = k as usize;
+        let yes = at32(&m.start, k) == me;
+        let was = at32(&m.start_was, k);
+        moved(&mut m.finish, (round % 4) * 256 + was as usize % 256, yes, 0x477de800, 0x44060000, 0x3ca3d70a); // 65000, 536, 0.02
+        put32(&mut m.start_was, k, was % 2147483648 * 2 + if yes { 1 } else { 0 });
+        put32(&mut m.start, k, me);
+        round += 1;
+    }
+}
+
+/// Did the runs go on?
+fn ran(m: &mut Tokens, h: &Here, me: u32)
+    requires here { h.now.cc < 16384 }
+    ensures value { m.new ≡ specs.ran m.old h.now me }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    if h.above > 0 {
+        let yes = h.above == me;
+        moved(&mut m.quick, h.run1 as usize, yes, FULL, 0, 0x3c23d70a); // 0.01
+        let r = at32(&m.runs, h.cc);
+        put32(&mut m.runs, h.cc, if yes { r.wrapping_add(1) } else { r / 8 });
+    }
+    let yes = h.sure == me;
+    if h.sure > 0 {
+        moved(&mut m.quick, 64 + h.run2 as usize, yes, FULL, 0, 0x3c23d70a);
+    }
+    let r = at32(&m.sure_run, h.two);
+    put32(&mut m.sure_run, h.two, if yes { r.wrapping_add(1) } else { r / 8 });
+    put32(&mut m.sure, h.two, me);
+}
+
+/// The contexts of the guess learn what came.
+fn voted(m: &mut Tokens, v: &Votes, me: u32)
+    ensures value { m.new ≡ specs.voted m.old v.now me }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    for k in 0..13usize {
+        let a = at32(&v.a, k);
+        let b = at32(&v.b, k);
+        let n = at32(&v.n, k);
+        let yes = a == me;
+        let stays = n > 7 && a != 0 && b != me;
+        let c = n / 4;
+        let times = if yes { if c < 15 { c + 1 } else { c } } else if stays { c / 2 } else { 1 };
+        let p = place(&v.slots, k).saturating_mul(4);
+        put32(&mut m.guesses, p, if yes || stays { a } else { me });
+        put32(&mut m.guesses, p.saturating_add(1), if yes { b } else if stays { me } else { a });
+        put32(&mut m.guesses, p.saturating_add(2), times % 1073741824 * 4 + n % 2 * 2 + if yes { 1 } else { 0 });
+        put32(&mut m.guesses, p.saturating_add(3), at32(&v.hashes, k));
+    }
+}
+
+fn place(l: &[usize], i: usize) -> usize
+    ensures { result ≡ specs.place l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// The last tokens as hashes, once more.
+fn passed(m: &mut Tokens, me: u32)
+    ensures value { m.new ≡ specs.passed m.old me }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let mut out: Vec<u32> = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let h = (if i > 0 { at32(&m.past, i - 1).wrapping_mul(F) } else { 0 }).wrapping_add(me);
+        out.push((h ^ (h >> 15)).wrapping_mul(B));
+    }
+    m.past = out;
+}
+
+/// Was it the one that followed before, and the one above?
+fn followed(a: &mut Where, h: &Here, me: u32)
+    ensures { a.new ≡ specs.followed a.old h.now me }
+{
+    if a.again > 0 {
+        let yes = h.again == me;
+        a.again_was = a.again_was % 2147483648 * 2 + if yes { 1 } else { 0 };
+        a.again_run = if yes { a.again_run.wrapping_add(1) } else { 0 };
+        a.again = if !yes && a.again_was % 16 == 0 { 0 } else { a.again.wrapping_add(1) };
+    }
+    if h.over > 0 {
+        let yes = h.over == me;
+        a.over_was = a.over_was % 2147483648 * 2 + if yes { 1 } else { 0 };
+        a.over_run = if yes { a.over_run.wrapping_add(1) } else { 0 };
+    }
+}
+
+/// Goes on above, by as many fields as this token parts, or else by one token of the same field.
+fn over(m: &mut Tokens, w: Word)
+    ensures value { m.new ≡ specs.over m.old w }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    if m.at.over == 0 {
+        return;
+    }
+    if w.parts > 0 {
+        let mut k = w.parts as u32;
+        let mut f = m.at.ended.saturating_add(1).saturating_sub(m.at.over);
+        'over: while f > 0 && k > 0 {
+            f -= 1;
+            k = k.saturating_sub(word(&m.words.list, at32(&m.ids, m.at.over.saturating_sub(1))).parts as u32);
+            m.at.over = m.at.over.wrapping_add(1);
+        }
+    } else if m.at.over <= m.at.ended && word(&m.words.list, at32(&m.ids, m.at.over - 1)).parts == 0 {
+        m.at.over = m.at.over.wrapping_add(1);
+    }
+}
+
+/// The place in the line learns what stood there. `last` is 1 more than where the token was before.
+fn stood(m: &mut Tokens, h: &Here, me: u32, last: u32)
+    ensures value { m.new ≡ specs.stood m.old h.now me last }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let c = column(&m.columns, h.cc);
+    let yes = h.back > 0 && h.back == me;
+    let was = c.was % 2147483648 * 2 + if yes { 1 } else { 0 };
+    let far = if last > 0 { ((m.ids.len() % 4294967296) as u32).wrapping_sub(last) } else { 0 };
+    let new = if yes {
+        Column { above: me, back: c.back, right: if c.right < 15 { c.right + 1 } else { c.right }, was }
+    } else if c.right > 1 && h.back > 0 {
+        Column { above: me, back: c.back, right: c.right / 2, was }
+    } else {
+        Column { above: me, back: far, right: 0, was }
+    };
+    if h.cc < m.columns.len() {
+        m.columns[h.cc] = new;
+    }
+}
+
+/// Goes on in the line.
+fn stepped(m: &mut Tokens, w: Word, me: u32)
+    ensures value { m.new ≡ specs.stepped m.old w me }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let mut e = 1; // an empty field may have had a number
+    'empty: while e < w.parts && e < 15 {
+        forecast::push(&mut m.row, long(0), long(0));
+        e += 1;
+    }
+    if w.parts > 0 {
+        m.at.field = m.at.field.wrapping_add(w.parts as u32);
+        m.at.inside = 0;
+        m.at.numbers = 0;
+    } else {
+        m.at.inside = m.at.inside.wrapping_add(1);
+    }
+    if w.kind > 0 {
+        if m.at.first == 0 {
+            m.at.first = me;
+        }
+        m.at.v2 = m.at.v1;
+        m.at.v1 = m.at.v0;
+        m.at.v0 = me;
+    }
+}
+
+/// A line has ended.
+fn ended(a: &mut Where, next: usize)
+    ensures { a.new ≡ specs.ended_at a.old next }
+{
+    a.over = a.line.wrapping_add(1);
+    a.ended = next;
+    a.line = next;
+    a.field = 0;
+    a.inside = 0;
+    a.numbers = 0;
+    a.over_run = 0;
+    a.before = a.first;
+    a.first = 0;
+    a.v0 = 0;
+    a.v1 = 0;
+    a.v2 = 0;
+}
+
+/// Where the last four tokens stood before, the ones after them may come again.
+fn again(m: &mut Tokens, h: &Here, me: u32)
+    ensures value { m.new ≡ specs.again m.old h.now me }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let n = m.seen.len();
+    if n == 0 || n > 4294967296 {
+        return;
+    }
+    let k = hash(hash3(me, h.t1, h.t2), h.t3) as usize / (4294967296 / n);
+    let v = at32(&m.seen, k);
+    if m.at.again == 0 && v > 0 {
+        m.at.again = v as usize + 1;
+        m.at.again_run = 0;
+        m.at.again_was = 0;
+    }
+    let i = (m.ids.len() % 4294967296) as u32;
+    put32(&mut m.seen, k, i);
+}
+
+/// The relations see the bytes of the token.
+fn related_to(m: &mut Tokens, out: &[u8], start: usize)
+    ensures value { m.new ≡ specs.related_to m.old out.now start }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let mut k = start;
+    'relating: while k < out.len() {
+        let was = m.relations.kept.count;
+        relations::seen(&mut m.relations, &out[..k + 1], out[k]);
+        if m.relations.kept.count != was {
+            m.fields.push((m.ids.len() % 4294967296) as u32);
+        }
+        k += 1;
+    }
+}
+
+/// Token `me` has come.
+fn learns(m: &mut Tokens, out: &[u8], h: &Here, start: usize, me: u32, relates: bool)
+    requires here { h.now.cc < 16384 }
+    ensures value { m.new ≡ specs.learns m.old out.now h.now start me relates }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    let w = word(&m.words.list, me);
+    ran(m, h, me);
+    passed(m, me);
+    m.ids.push(me);
+    let next = (m.ids.len() % 4294967296) as u32;
+    if (me as usize) < m.words.list.len() {
+        m.words.list[me as usize].last = next;
+    }
+    followed(&mut m.at, h, me);
+    if w.kind == 0 && w.more > 0 {
+        ended(&mut m.at, m.ids.len());
+    } else {
+        over(m, w);
+        stood(m, h, me, w.last);
+        stepped(m, w, me);
+    }
+    again(m, h, me);
+    if relates {
+        related_to(m, out, start);
+    }
+}
+
+// ---- all of it
+
+/// The next token.
+fn token(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, left: usize, sep: u8, relates: bool)
+    requires fit { specs.Fit m.old }
+    requires here { length out.old ≤ 1073741824 }
+    ensures value { Reads (specs.token m.old out.old left sep relates) s.old s.new (m.new, out.new) }
+    ensures fit { specs.Fit m.new }
+{
+    let h = here(m, left);
+    let start = out.len();
+    let (sure, bad) = quickly(m, s, &h);
+    if sure > 0 {
+        let w = word(&m.words.list, sure);
+        add_word(out, w, 0);
+        if w.kind == 2 {
+            let b = numbered(m, s, out, &h, start, true, Guess { me: sure, no0: 0, no1: 0 });
+            put32(&mut m.began, b, sure);
+        }
+        learns(m, out, &h, start, sure, relates);
+        return;
+    }
+    let v = recalled(m, &h, bad);
+    let g = guess(m, s, &h, &v);
+    let mut me = g.me;
+    let mut kind = 0;
+    let mut tried: Vec<u32> = Vec::new();
+    let mut began = 4096;
+    if me > 0 {
+        let w = word(&m.words.list, me);
+        add_word(out, w, 0);
+        kind = w.kind;
+    } else {
+        let up = word(&m.words.list, if h.over > 0 { h.over } else { h.above });
+        let no = word(&m.words.list, g.no0);
+        let l = Letters { hash: 0, eq: true, ceq: true, up, no };
+        let (digits, top) = begun(m, s, out, &l, &h, g);
+        if digits {
+            kind = 2;
+        } else {
+            tried = lettered(m, s, out, l, &h, g, top);
+        }
+    }
+    if kind == 2 {
+        began = numbered(m, s, out, &h, start, me > 0, g);
+    }
+    if me == 0 {
+        me = known(&mut m.words, out, start, out.len() - start, sep);
+    }
+    put32(&mut m.began, began, me);
+    started(m, &tried, me);
+    voted(m, &v, me);
+    learns(m, out, &h, start, me, relates);
+}
+
+/// How the fields are parted, if relations between them are of use: what ends a row, and what a field.
+fn related_by(s: &mut Source<'_>) -> Option<(u8, u8)>
+    ensures { Reads specs.related_by s.old s.new result }
+{
+    if !s.bit(1024) {
+        return None;
+    }
+    let end = if s.bit(3072) { 10 } else { 125 };
+    let mut w: usize = 0;
+    w = w * 2 + if s.bit(2048) { 1 } else { 0 };
+    w = w * 2 + if s.bit(2048) { 1 } else { 0 };
+    w = w * 2 + if s.bit(2048) { 1 } else { 0 };
+    Some((end, relations::ender(w)))
+}
+
+/// n bytes, or nothing if the stream is damaged in such a way that more is read than it has, or that its tokens don't come to n bytes, or if that takes
+/// more than `most` bytes.
+pub fn restore(input: &[u8], sep: u8, n: usize, most: usize) -> Option<Vec<u8>>
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.restore input.now sep n most }
+{
+    if most < 73728 {
+        return None;
+    }
+    let mut s = Source::new(input);
+    let by = related_by(&mut s);
+    let relates = by.is_some();
+    let r = match by {
+        Some((end, by)) => relations::new(end, by),
+        None => relations::none(),
+    };
+    let mut m = new(n, r);
+    let mut out: Vec<u8> = Vec::new();
+    let mut f = n;
+    'tokens: while f > 0 && out.len() < n {
+        f -= 1;
+        if s.over() {
+            return None;
+        }
+        let left = n - out.len();
+        token(&mut m, &mut s, &mut out, left, sep, relates);
+        if !widened(&mut m, relates, most) {
+            return None;
+        }
+    }
+    if s.over() {
+        return None;
+    }
+    if out.len() == n { Some(out) } else { None }
+}

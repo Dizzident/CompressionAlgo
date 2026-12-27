@@ -1,0 +1,399 @@
+//! Path 19: distances that are only some of the bits of a word, as most processors but x86 have them, become places. What the shapes of such words are is known (see the crate `jumps`), and as
+//! `jp_discover` of prototype/fast/jumps.h does, one is taken if value and place added up repeat far more often than the value, for the words whose other bits, their class, have shown that.
+
+use blocks::{join, put_number};
+use jumps::{shape, Shape};
+use lists::{at32, at8};
+use super::{window, Rewritten};
+
+const SAMPLE: usize = 131072;
+const WINDOWS: usize = 8;
+const CLASSES: usize = 4096;
+/// Two words, of which one has 20 bits of the value and the other 12.
+const PAIR: u64 = 9;
+/// Pages of 4 KB.
+const PAGES: u64 = 10;
+/// A shape that is tried only if the one before, by so many, gave a hint.
+const AFTER: [usize; 11] = [0, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0];
+
+#[inline(always)]
+fn part(v: u32, at: u32, len: u32) -> u32 {
+    if len == 0 { 0 } else { v >> (at % 32) & (4294967295u32 >> (32 - (len - 1) % 32 - 1)) }
+}
+
+#[inline(always)]
+fn word(d: &[u8], i: usize, big: bool) -> u32 {
+    if i >= d.len() || d.len() - i < 4 {
+        return 0;
+    }
+    let a = d[i] as u32;
+    let b = d[i + 1] as u32;
+    let c = d[i + 2] as u32;
+    let e = d[i + 3] as u32;
+    if big { a << 24 | b << 16 | c << 8 | e } else { e << 24 | c << 16 | b << 8 | a }
+}
+
+/// The low bits of x, with their sign.
+#[inline(always)]
+fn signed(x: u32, bits: u32) -> u32 {
+    let by = 32u32.saturating_sub(bits) % 32;
+    ((x << by).cast_signed() >> by).cast_unsigned()
+}
+
+/// The class of the word at i, or CLASSES if it has none.
+#[inline(always)]
+fn class(d: &[u8], i: usize, k: u64, s: &Shape) -> usize {
+    let v = word(d, i, s.big);
+    if k != PAIR {
+        let one = at32(&s.class, 1);
+        let c = part(v, at32(&s.class, 0), one) | part(v, at32(&s.class, 2), at32(&s.class, 3)) << (one % 32);
+        return (c % 4096) as usize;
+    }
+    let w = word(d, i.saturating_add(4), false);
+    let register = v >> 7 & 31;
+    if v & w & 3 == 3 && register > 0 && register == w >> 15 & 31 { ((v >> 2 & 31) | (w >> 2 & 31) << 5) as usize } else { CLASSES }
+}
+
+#[inline(always)]
+fn value(d: &[u8], i: usize, k: u64, s: &Shape) -> u32 {
+    let v = word(d, i, s.big);
+    if k == PAIR {
+        return (v & 0xfffff000).wrapping_add(signed(word(d, i.saturating_add(4), false) >> 20, 12));
+    }
+    let mut x: u32 = 0;
+    let mut to: u32 = 0;
+    for p in 0..4usize {
+        let len = at32(&s.len, p);
+        x |= part(v, at32(&s.at, p), len) << (to % 32);
+        to = to.wrapping_add(len);
+    }
+    x
+}
+
+fn width(s: &Shape) -> u32 {
+    at32(&s.len, 0).wrapping_add(at32(&s.len, 1)).wrapping_add(at32(&s.len, 2)).wrapping_add(at32(&s.len, 3))
+}
+
+/// Parts of the data, and where each stands.
+#[derive(Drop)]
+struct Sample<'a> {
+    parts: Vec<&'a [u8]>,
+    from: Vec<usize>,
+    len: usize,
+}
+
+fn sampled<'a>(d: &'a [u8]) -> Sample<'a> {
+    let mut out = Sample { parts: Vec::new(), from: Vec::new(), len: 0 };
+    let many = if d.len() > SAMPLE { WINDOWS } else { 1 };
+    let len = if d.len() > SAMPLE { SAMPLE / WINDOWS } else { d.len() };
+    for w in 0..many {
+        let from = if many < 2 { 0 } else { (d.len() - len) / 7 / 4 * 4 }.saturating_mul(w);
+        let p = window(d, from, len);
+        out.len = out.len.saturating_add(p.len());
+        out.parts.push(p);
+        out.from.push(from);
+    }
+    out
+}
+
+/// Notes that this one was there, and says whether it was before.
+#[inline(always)]
+fn known(seen: &mut Vec<u64>, key: u64) -> i32 {
+    let x = key.wrapping_mul(0x9e3779b97f4a7c15);
+    let h = (x ^ x >> 29).wrapping_mul(0xbf58476d1ce4e5b9) >> 46;
+    let k = (h / 64) as usize;
+    if k >= seen.len() {
+        return 0;
+    }
+    let was = seen[k] >> (h % 64) & 1;
+    seen[k] |= 1 << (h % 64);
+    if was == 1 { 1 } else { 0 }
+}
+
+/// A shape with its classes, for values of so many bits, and how many more repeat.
+#[derive(Drop)]
+struct Jump {
+    shape: u64,
+    bits: u32,
+    is: Vec<usize>,
+    gain: i64,
+}
+
+fn at(l: &[i32], i: usize) -> i32 {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+fn add(l: &mut Vec<i32>, i: usize, v: i32) {
+    if i < l.len() {
+        l[i] = l[i].saturating_add(v);
+    }
+}
+
+/// The classes with enough words to tell: a number for each of them, or -1.
+fn frequent(x: &Sample, k: u64, s: &Shape) -> (Vec<i32>, Vec<usize>) {
+    let mut count: Vec<i32> = vec![0; CLASSES];
+    let mut words: i64 = 0;
+    let size: usize = if k == PAIR { 8 } else { 4 };
+    let step = if s.step == 2 { 2 } else { 4 };
+    'parts: for &p in &x.parts {
+        for q in 0..p.len() / step {
+            let i = q.saturating_mul(step);
+            if i <= p.len() && p.len() - i >= size {
+                add(&mut count, class(p, i, k, s), 1);
+                words = words.saturating_add(1);
+            }
+        }
+    }
+    let mut ids: Vec<usize> = Vec::new();
+    for c in 0..CLASSES {
+        let n = at(&count, c);
+        let enough = n >= 24 && (n as i64) * 500 >= words && ids.len() < 511;
+        if c < count.len() {
+            count[c] = if enough { ids.len() as i32 } else { -1 };
+        }
+        if enough {
+            ids.push(c);
+        }
+    }
+    (count, ids)
+}
+
+/// Adds for each of the frequent classes, in 17 ranges, how many more values repeat with their place, and in `all` how many there are.
+fn counted(x: &Sample, k: u64, s: &Shape, number: &[i32], gain: &mut Vec<i32>, all: &mut Vec<i32>) {
+    let mut seen: Vec<u64> = vec![0; 4096];
+    let size: usize = if k == PAIR { 8 } else { 4 };
+    let step = if s.step == 2 { 2 } else { 4 };
+    let wide = width(s);
+    let mask: u32 = if wide < 32 { (1 << (wide % 32)) - 1 } else { 4294967295 };
+    let mut w: usize = 0;
+    'parts: for &p in &x.parts {
+        let from = lists::place(&x.from, w);
+        w = w.saturating_add(1);
+        let mut next: usize = 0; // words don't overlap here
+        for q in 0..p.len() / step {
+            let i = q.saturating_mul(step);
+            if i < next || i > p.len() || p.len() - i < size {
+                continue;
+            }
+            let c = at(number, class(p, i, k, s));
+            if c < 0 || c > 511 {
+                continue;
+            }
+            next = i.saturating_add(size);
+            let v = signed(value(p, i, k, s), wide);
+            let place = (from.saturating_add(i) as u64 >> (s.unit % 32)) % 4294967296;
+            let a = v.wrapping_add(place as u32) & mask;
+            let has = v ^ (v.cast_signed() >> 31).cast_unsigned();
+            let range = if has == 0 { 0 } else { (33 - has.leading_zeros() % 33) / 2 };
+            let key = (c as u64) << 33;
+            let before = known(&mut seen, key | v as u64);
+            let after = known(&mut seen, key | 1 << 32 | a as u64);
+            add(all, c as usize, 1);
+            add(gain, (c as usize * 17).saturating_add(range as usize), if after == before { 0 } else if after > before { 1 } else { -1 });
+        }
+    }
+}
+
+/// How well a shape does, if it does anything.
+fn tried(x: &Sample, k: u64) -> Option<Jump> {
+    let s = shape(k);
+    let (number, ids) = frequent(x, k, &s);
+    if ids.len() == 0 {
+        return None;
+    }
+    let mut gain: Vec<i32> = vec![0; ids.len().saturating_mul(17)];
+    let mut all: Vec<i32> = vec![0; ids.len()];
+    counted(x, k, &s, &number, &mut gain, &mut all);
+    let mut by: Vec<i32> = vec![0; 17];
+    let mut is: Vec<usize> = Vec::new();
+    for c in 0..ids.len() {
+        let mut sum: i32 = 0;
+        for r in 0..17usize {
+            sum = sum.saturating_add(at(&gain, c.saturating_mul(17).saturating_add(r)));
+        }
+        // a clear gain, for a good share of the class
+        if sum >= 16 && sum.saturating_mul(3) >= at(&all, c) {
+            is.push(lists::place(&ids, c));
+            for r in 0..17usize {
+                add(&mut by, r, at(&gain, c.saturating_mul(17).saturating_add(r)));
+            }
+        }
+    }
+    let mut top: i32 = 0;
+    let mut sum: i32 = 0;
+    for r in 0..17usize {
+        sum = sum.saturating_add(at(&by, r));
+        top = if sum > top { sum } else { top };
+        if r < by.len() {
+            by[r] = sum;
+        }
+    }
+    let wide = width(&s);
+    for r in 0..17u32 {
+        // the smallest range with nearly all of it: fewer words are changed that only look like one
+        if at(&by, r as usize) as i64 * 100 >= top as i64 * 98 {
+            return Some(Jump { shape: k, bits: if 2 * r + 2 < wide { 2 * r + 2 } else { wide }, is, gain: top as i64 });
+        }
+    }
+    None
+}
+
+/// How many bits telling the values of a class apart takes, about: as they are, and with their places.
+#[derive(Clone, Copy)]
+struct Cost {
+    count: i64,
+    plain: i64,
+    placed: i64,
+}
+
+/// What it costs to say a value that was seen so often among so many.
+fn cost(seen: &mut Vec<u16>, i: usize, count: i64) -> i64 {
+    if i >= seen.len() {
+        return 0;
+    }
+    let was = seen[i];
+    seen[i] = was.saturating_add(1);
+    let of = (count.unsigned_abs() % 4294967296) as u32;
+    let bits = if was > 0 { 32 - (of / was as u32).saturating_add(1).leading_zeros() % 33 } else { 40 - of.saturating_add(1).leading_zeros() % 33 };
+    bits as i64
+}
+
+/// Pages are named again and again either way, but with fewer names if the place is added. So here the classes count for which that takes a tenth less.
+fn pages(x: &Sample) -> Option<Jump> {
+    let s = shape(PAGES);
+    let wide = width(&s);
+    let mask: u32 = if wide < 32 { (1 << (wide % 32)) - 1 } else { 4294967295 };
+    let mut seen: Vec<u16> = vec![0; 65536];
+    let mut with: Vec<u16> = vec![0; 65536];
+    let mut costs: Vec<Cost> = vec![Cost { count: 0, plain: 0, placed: 0 }; 64];
+    let mut w: usize = 0;
+    'parts: for &p in &x.parts {
+        let from = lists::place(&x.from, w);
+        w = w.saturating_add(1);
+        for q in 0..p.len() / 4 {
+            let i = q.saturating_mul(4);
+            let c = class(p, i, PAGES, &s);
+            let v = value(p, i, PAGES, &s);
+            let a = v.wrapping_add(((from.saturating_add(i) as u64 >> 12) % 4294967296) as u32) & mask;
+            if c < costs.len() {
+                let by = ((c % 64) as u32).wrapping_mul(0x85ebca6b);
+                let count = costs[c].count;
+                let plain = cost(&mut seen, ((v.wrapping_mul(0x9e3779b1) ^ by) >> 16) as usize, count);
+                let placed = cost(&mut with, ((a.wrapping_mul(0x9e3779b1) ^ by) >> 16) as usize, count);
+                costs[c].count = count.saturating_add(1);
+                costs[c].plain = costs[c].plain.saturating_add(plain);
+                costs[c].placed = costs[c].placed.saturating_add(placed);
+            }
+        }
+    }
+    let mut is: Vec<usize> = Vec::new();
+    let mut all: i64 = 0;
+    let len = (x.len % 1073741824) as i64;
+    let mut c: usize = 0;
+    for k in &costs {
+        if k.count.saturating_mul(200) >= len / 4 && k.placed.saturating_mul(10) < k.plain.saturating_mul(9) {
+            is.push(c);
+            all = all.saturating_add(k.plain.saturating_sub(k.placed));
+        }
+        c = c.saturating_add(1);
+    }
+    if all.saturating_mul(100) > len && is.len() > 0 { Some(Jump { shape: PAGES, bits: wide, is, gain: 0 }) } else { None }
+}
+
+fn put(out: &mut Vec<u8>, j: &Jump) {
+    put_number(out, j.shape);
+    put_number(out, j.bits as u64);
+    put_number(out, j.is.len() as u64);
+    let mut next: usize = 0;
+    for &c in &j.is {
+        put_number(out, c.saturating_sub(next) as u64);
+        next = c.saturating_add(1);
+    }
+}
+
+fn has(l: &[i64], i: usize) -> i64 {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// The best of the shapes that are left. Those that don't help now won't help later.
+fn best(x: &Sample, left: &mut Vec<bool>, first: bool) -> Option<Jump> {
+    let least: i64 = if x.len > 16000 { (x.len / 1000) as u64 as i64 } else { 16 };
+    let mut hint: Vec<i64> = vec![0; 11];
+    let mut best: Option<Jump> = None;
+    let mut most: i64 = 0;
+    for k in 0..10usize {
+        if !(k < left.len() && left[k]) {
+            continue;
+        }
+        let after = if k < AFTER.len() { AFTER[k] } else { 0 };
+        if first && after > 0 && has(&hint, k.saturating_sub(after)).saturating_mul(3) < least {
+            left[k] = false;
+            continue;
+        }
+        let j = tried(x, k as u64);
+        let gain = match &j {
+            None => 0,
+            Some(j) => j.gain,
+        };
+        if k < hint.len() {
+            hint[k] = gain;
+        }
+        if gain < least {
+            if k < left.len() {
+                left[k] = false;
+            }
+        } else if gain > most {
+            most = gain;
+            best = j;
+        }
+    }
+    best
+}
+
+/// The data with places for distances in up to four shapes, and how many more values repeat for a million bytes.
+pub fn rewrite(d: &[u8]) -> Option<(Rewritten, i64)> {
+    if d.len() < 4096 {
+        return None;
+    }
+    let mut now: Option<Vec<u8>> = None;
+    let mut left: Vec<bool> = vec![true; 11];
+    let mut all: Vec<u8> = Vec::new();
+    let mut many: u64 = 0;
+    let mut rate: i64 = 0;
+    for k in 0..4 {
+        let next = {
+            let x = sampled(match &now { None => d, Some(l) => l });
+            let next = best(&x, &mut left, many == 0);
+            if next.is_none() && many > 0 { pages(&x) } else { next }
+        };
+        let j = match next {
+            None => break,
+            Some(j) => j,
+        };
+        let mut one: Vec<u8> = Vec::new();
+        put_number(&mut one, 1);
+        put(&mut one, &j);
+        let (way, _) = jumps::jumps(&one, 0)?;
+        let mut to = match now {
+            None => d.to_vec(),
+            Some(l) => l,
+        };
+        jumps::forth(&mut to, &way);
+        now = Some(to);
+        put(&mut all, &j);
+        many = many.saturating_add(1);
+        rate = rate.saturating_add(j.gain.saturating_mul(1000000) / (if d.len() < SAMPLE { d.len() as i64 + 1 } else { 131072 }));
+        if (j.shape as usize) < left.len() {
+            left[j.shape as usize] = false;
+        }
+        if j.shape == PAGES {
+            break;
+        }
+    }
+    let inner = now?;
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 19);
+    put_number(&mut front, many);
+    join(&mut front, &all);
+    Some((Rewritten { front, inner, rest: None, sure: true }, rate))
+}

@@ -1,4 +1,5 @@
 // Data that repeats_encode() of prototype/fast/repeats.h packs, and repeats made up by chance that no search would find, with bytes behind it.
+// With PLAIN=1 only what repeats_encode() writes, and nothing behind it, for writes.py.
 #define main fast_main
 #include "fast.c"
 #undef main
@@ -41,13 +42,13 @@ static void strange(uint8_t *t, int64_t n, Buf *out, int wrong) {
     free(c.out); free(m); free(rest.p);
 }
 static void make(Buf *all, Buf *right, int big) {
-    const int size = below(100);
+    const int size = below(100), plain = getenv("PLAIN") != NULL;
     int64_t n = big ? (1 << 20) + below(8 << 20) : size < 8 ? below(120000) : size < 40 ? below(20000) : below(1 + below(3000));
     uint8_t *t = malloc((size_t)n + 1);
     Buf b = {0};
-    if (!big && below(2)) { memset(t, 0, (size_t)n + 1); strange(t, n, &b, 0); }
+    if (!plain && !big && below(2)) { memset(t, 0, (size_t)n + 1); strange(t, n, &b, 0); }
     else { data(t, n); if (!below(3) && n) { const int64_t at = below(n); data(t + at, n - at); } repeats_encode(t, n, &b); }
-    for (int k = below(3) * below(9); k > 0; k--) { const uint8_t c = (uint8_t)rnd(); put(&b, &c, 1); }
+    for (int k = plain ? 0 : below(3) * below(9); k > 0; k--) { const uint8_t c = (uint8_t)rnd(); put(&b, &c, 1); }
     piece(all, &b, n);
     w4(right, (uint32_t)n); put(right, t, (size_t)n);
     free(b.p);

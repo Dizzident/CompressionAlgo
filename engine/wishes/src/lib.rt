@@ -1,0 +1,75 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What `choices` reads, for both ways: a bit that a counter foretells, some of them in a row, bits of which nothing is known, and numbers. Whoever asks says what a packer
+//! wants there. `Reading` in the spec is for contracts of code that writes too, but promises only what it reads: then what was written has to be read again to know that it is right.
+
+use choices::Source;
+use lists::{at16, put16};
+use mirror::Side;
+use numbers::{adapt, p_of, size, Numbers};
+
+ghost { from Rattle.mirror.specs use Goes };
+
+/// A bit whose probability is counter i of t, which it then teaches. A counter that isn't there counts as 0.
+#[inline(always)]
+pub fn counted<S: Side>(s: &mut S, t: &mut Vec<u16>, i: usize, rate: u32, want: bool) -> bool
+    requires { rate < 16 }
+    ensures goes { Goes S-Side.writes (specs.counted i rate t.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, t.new) }
+    ensures length { length t.new ≡ length t.old }
+{
+    let c = at16(t, i);
+    let b = s.bit(p_of(c), want);
+    put16(t, i, adapt(c, b, rate));
+    b
+}
+
+/// Bit k of a number.
+#[inline(always)]
+fn digit(v: u64, k: u32) -> bool {
+    v >> (k % 64) & 1 == 1
+}
+
+/// n more bits of a number, each with the counter that the bits before it choose, behind a 1. They teach the counters.
+pub fn several<S: Side>(s: &mut S, t: &mut Vec<u16>, base: usize, n: u32, rate: u32, want: usize) -> usize
+    requires { (rate < 16) × (n ≤ 16) × (base < 2 ^ 32) }
+    ensures goes { Goes S-Side.writes (specs.climb n base rate 1 t.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, t.new) }
+    ensures bounds { (2 ^ n ≤ result) × (result < 2 * 2 ^ n) }
+    ensures length { length t.new ≡ length t.old }
+{
+    let mut node: usize = 1;
+    let mut k: u32 = n;
+    'several: while k > 0 {
+        k -= 1;
+        let bit = counted(s, t, base + node, rate, digit(want as u64, k));
+        node = node * 2 + if bit { 1 } else { 0 };
+    }
+    node
+}
+
+/// n bits of which nothing is known, below those of `first`.
+pub fn even<S: Side>(s: &mut S, first: u64, n: u32, want: u64) -> u64
+    requires { (first + 1) * 2 ^ n ≤ 2 ^ 64 }
+    ensures goes { Goes S-Side.writes (specs.even n first) (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    let mut v = first;
+    let mut k = n;
+    'even: while k > 0 {
+        k -= 1;
+        v = v * 2 + if s.bit(2048, digit(want, k)) { 1 } else { 0 };
+    }
+    v
+}
+
+/// A whole number below 2^63, in the context ctx: how many bits it has, and then those below the leading one.
+pub fn number<S: Side>(s: &mut S, c: &mut Numbers, ctx: usize, want: u64) -> u64
+    requires { ctx < 64 }
+    ensures goes { Goes S-Side.writes (specs.number ctx c.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, c.new) }
+{
+    let k = several(s, &mut c.len, ctx * 64, 6, 4, size(want) as usize) - 64;
+    let below = if k > 0 { k as u32 - 1 } else { 0 };
+    let two = if below < 2 { below } else { 2 };
+    let first = several(s, &mut c.top, (ctx * 64 + k) * 4, two, 5, (want >> (below - two)) as usize);
+    let v = even(s, first as u64, below - two, want);
+    if k == 0 { 0 } else { v }
+}

@@ -1,0 +1,40 @@
+-- What a packed file holds, whether it is one block or several: `restored gives l`, where `gives` says what unpacks the inside of a block.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs use byte_at, check_sum, follow, four, number, table, unpacked, when, window
+from Rattle.blocks.types use Block, Table
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub marked : List ℕ → ℕ → Bool
+marked w last = leb 4 (length w) && (eqb (byte_at w 0) 70 && (eqb (byte_at w 1) 83 && (eqb (byte_at w 2) 84 && eqb (byte_at w 3) last)))
+
+-- How long a block may be that begins with this byte: 512 MiB if it is a video.
+abbrev pub longest : ℕ → ℕ
+longest path = cond (eqb path 27) 536870912 67108864
+
+-- The only block of a file of `len` bytes that begins with w. What doesn't get smaller is stored, so it is no more than 1 MiB longer than what it holds.
+abbrev pub lone : List ℕ → ℕ → Option Table
+lone w len =
+    let n = number (drop 4 w) in
+    when (leb 9 len && marked w 53)
+      (when (leb n.v (longest (byte_at w (4 + n.used + 4))) && (leb len (n.v + 1048576) && leb 4 (length w - (4 + n.used))))
+        (Some (record { n = n.v; blocks = [ record { from = 0; length = n.v; at = 4; size = len - 4; sum = four w (4 + n.used); mib = 1048576 } ] })))
+
+unfoldable pub layout : List ℕ → Option Table
+layout l = cond (marked (window 0 l) 66) (table l) (lone (window 0 l) (length l))
+
+unfoldable pub held : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → Block → Option (List ℕ)
+held gives l b =
+    follow (gives (b.mib * 1048576) (take b.size (drop b.at l))) (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (Some d))
+
+unfoldable pub each : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List Block → Option (List ℕ)
+each gives l [] = Some []
+each gives l (b ∷ bs) = follow (held gives l b) (λ d. follow (each gives l bs) (λ r. Some (d ++ r)))
+
+unfoldable pub restored : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → Option (List ℕ)
+restored gives l = follow (layout l) (λ t. each gives l t.blocks)

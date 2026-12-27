@@ -1,0 +1,511 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A stream of deflate taken apart: its text, the tokens that it was made of, and the blocks that these stand in, as `streams::Stream` wants them. The rules for what is a stream are those
+//! of `df_unpack` in prototype/fast. Nothing is promised of what comes out. Whoever uses it packs the stream again and compares.
+
+use lists::{at16, at32, at8, put16, put32, put8};
+use prefix::{codes, said, DISTANCE, DISTANCE_EXTRA, LENGTH, LENGTH_EXTRA, ORDER};
+use streams::Block;
+
+/// So many bits of a stream are looked up at once.
+const QUICK: u32 = 10;
+/// Stands for a code that is longer.
+const LONGER: u16 = 15;
+
+/// A stream that was taken apart, or what there was of it up to where it couldn't be one.
+#[derive(Drop)]
+pub struct Parsed {
+    pub text: Vec<u8>,
+    pub tokens: Vec<u32>, // a byte, or a length * 65536 + a distance less 1
+    pub blocks: Vec<Block>,
+    pub bits: usize, // how many of its bits this takes
+    pub whole: bool, // the last block has ended
+    pub fine: bool, // it is one, whole or up to where the data ends
+}
+
+/// The next bits of the data, at least 57 of them. Behind the end there are zeros.
+#[inline(always)]
+pub fn peek(d: &[u8], bit: usize) -> u64 {
+    let i = bit / 8;
+    let shift = (bit % 8) as u32;
+    if d.len() >= 8 && i <= d.len() - 8 {
+        let p = &d[i..i + 8];
+        let v = p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16 | (p[3] as u64) << 24 | (p[4] as u64) << 32 | (p[5] as u64) << 40 | (p[6] as u64) << 48 | (p[7] as u64) << 56;
+        return v >> shift;
+    }
+    let mut v: u64 = 0;
+    for k in 0..8u32 {
+        v = v | (at8(d, i.saturating_add(k as usize)) as u64) << (8 * k);
+    }
+    v >> shift
+}
+
+/// The lowest n bits of v.
+#[inline(always)]
+fn low(v: u64, n: u32) -> usize
+    ensures { result < 2 ^ (n % 64) }
+{
+    (v % (1u64 << (n % 64))) as usize
+}
+
+// ---- codes
+
+/// What says which symbol a code stands for.
+#[derive(Drop)]
+struct Table {
+    quick: Vec<u16>, // by the next bits: symbol * 16 + length, or LONGER
+    symbols: Vec<u16>, // by their codes
+    first: Vec<u32>, // the first code of each length
+    at: Vec<u32>, // and where its symbol stands
+}
+
+/// The next 15 bits, the first of them on top.
+fn turned(v: u64) -> u32 {
+    let mut r: u32 = 0;
+    let mut k: u32 = 0;
+    'turned: while k < 15 {
+        r = r % 1048576 * 2 + ((v >> k) % 2) as u32;
+        k += 1;
+    }
+    r
+}
+
+/// Writes e wherever the lowest l bits are r.
+fn enter(quick: &mut Vec<u16>, r: u32, l: u32, e: u16) {
+    let step = 1usize << (l % 32);
+    let mut k = r as usize;
+    'enter: while k < 1024 {
+        put16(quick, k, e);
+        k = k.saturating_add(step);
+    }
+}
+
+/// How often each length occurs, and `None` if there are more codes than fit, or fewer than would fill the room. One code alone is allowed, as deflate has it.
+fn counted(lengths: &[u8]) -> Option<Vec<u32>> {
+    let mut many: Vec<u32> = vec![0; 17];
+    let mut share: u64 = 0;
+    let mut used: u64 = 0;
+    'counts: for &l in lengths {
+        if l > 0 && l < 16 {
+            let c = at32(&many, l as usize);
+            put32(&mut many, l as usize, c.saturating_add(1));
+            share = share.saturating_add(32768u64 >> (l as u32 % 64));
+            used = used.saturating_add(1);
+        }
+    }
+    if share > 32768 || (share < 32768 && used > 1) { None } else { Some(many) }
+}
+
+fn table(lengths: &[u8]) -> Option<Table> {
+    let many = counted(lengths)?;
+    let mut first: Vec<u32> = vec![0; 17];
+    let mut at: Vec<u32> = vec![0; 17];
+    let mut code: u32 = 0;
+    let mut sum: u32 = 0;
+    'lengths: for l in 1..16usize {
+        code = code.saturating_add(at32(&many, l - 1)).saturating_mul(2);
+        put32(&mut first, l, code);
+        put32(&mut at, l, sum);
+        sum = sum.saturating_add(at32(&many, l));
+    }
+    put32(&mut at, 16, sum);
+    let turned = codes(lengths);
+    let mut next = at.clone();
+    let mut quick: Vec<u16> = vec![0; 1024];
+    let mut symbols: Vec<u16> = vec![0; 288];
+    'symbols: for i in 0..lengths.len() {
+        let l = lengths[i];
+        if l > 0 && i < 4096 {
+            let k = at32(&next, l as usize);
+            put16(&mut symbols, k as usize, i as u16);
+            put32(&mut next, l as usize, k.saturating_add(1));
+            let r = at32(&turned, i);
+            if l as u32 <= QUICK {
+                enter(&mut quick, r, l as u32, i as u16 * 16 + l as u16 % 16);
+            } else {
+                put16(&mut quick, r as usize % 1024, LONGER);
+            }
+        }
+    }
+    Some(Table { quick, symbols, first, at })
+}
+
+/// The next symbol and how long its code is, or 0 if there is none.
+#[inline(always)]
+fn symbol(t: &Table, v: u64) -> (usize, usize)
+    ensures { (result.0 < 65536) × (result.1 < 16) }
+{
+    let e = at16(&t.quick, (v % 1024) as usize);
+    if e % 16 != LONGER {
+        return ((e / 16) as usize, (e % 16) as usize);
+    }
+    longer(t, v)
+}
+
+/// The same for a code that is longer than what is looked up.
+fn longer(t: &Table, v: u64) -> (usize, usize)
+    ensures { (result.0 < 65536) × (result.1 < 16) }
+{
+    let r = turned(v);
+    for l in 11..16usize {
+        let c = r >> (15 - l as u32);
+        let first = at32(&t.first, l);
+        let from = at32(&t.at, l);
+        if c >= first && c - first < at32(&t.at, l + 1).saturating_sub(from) {
+            return (at16(&t.symbols, (from.saturating_add(c - first)) as usize) as usize, l);
+        }
+    }
+    (0, 0)
+}
+
+// ---- the header of a block
+
+fn no_block() -> Block {
+    Block { own: false, common: false, last: false, cut: false, count: 0, first: 0, end: 0, near: Vec::new(), far: Vec::new(), ops: Vec::new(), code: Vec::new(), sent: 0 }
+}
+
+/// Whether the lengths of a header's own code, `sent` of them with 3 bits each, make a code that fills the room.
+#[inline(always)]
+fn full(v: u64, sent: u32) -> bool {
+    let mut share: u32 = 0;
+    let mut k: u32 = 0;
+    'full: while k < 19 {
+        let l = (v >> (3 * k) & 7) as u32;
+        if k < sent && l > 0 {
+            share = share.saturating_add(128u32 >> l);
+        }
+        k += 1;
+    }
+    share == 128
+}
+
+/// The symbols of a header's own code by the next 7 bits: symbol * 8 + length.
+fn own_table(own: &[u8]) -> Vec<u8> {
+    let turned = codes(own);
+    let mut t: Vec<u8> = vec![0; 128];
+    'own: for i in 0..own.len() {
+        let l = own[i];
+        if l > 0 && l < 8 && i < 19 {
+            let step = 1usize << (l as u32);
+            let mut k = at32(&turned, i) as usize;
+            'fill: while k < 128 {
+                put8(&mut t, k, i as u8 * 8 + l);
+                k = k.saturating_add(step);
+            }
+        }
+    }
+    t
+}
+
+/// Reads the runs that say the lengths of `all` codes. Returns the bit behind them, or `None` if they can't be right.
+fn runs(d: &[u8], bit: usize, own: &[u8], all: usize, ops: &mut Vec<(u8, u8)>, lengths: &mut Vec<u8>) -> Option<usize> {
+    let t = own_table(own);
+    let mut b = bit;
+    let mut f = all;
+    'runs: while f > 0 {
+        f -= 1;
+        if lengths.len() >= all {
+            break;
+        }
+        let v = peek(d, b);
+        let e = at8(&t, (v % 128) as usize);
+        let l = (e % 8) as usize;
+        let s = e / 8;
+        let v = v >> l as u32;
+        b = b.wrapping_add(l);
+        let n: u32 = if s < 16 { 0 } else if s == 16 { 2 } else if s == 17 { 3 } else { 7 };
+        let op = (s, (low(v, n) % 256) as u8);
+        b = b.wrapping_add(n as usize);
+        let before = if lengths.len() > 0 { lengths[lengths.len() - 1] } else { 0 };
+        if s == 16 && lengths.len() == 0 {
+            return None;
+        }
+        let many = said(op);
+        if many > all - lengths.len() {
+            return None;
+        }
+        let x = if s < 16 { s } else if s == 16 { before } else { 0 };
+        for _ in 0..many {
+            lengths.push(x);
+        }
+        ops.push(op);
+    }
+    if lengths.len() == all { Some(b) } else { None }
+}
+
+/// The header of a block with codes of its own, from the bit behind its type on. Returns the bit behind it.
+fn header(d: &[u8], bit: usize, k: &mut Block) -> Option<usize> {
+    let v = peek(d, bit);
+    let near = low(v, 5) + 257;
+    let far = low(v >> 5, 5) + 1;
+    let sent = low(v >> 10, 4) + 4;
+    if near > 286 || far > 30 {
+        return None;
+    }
+    let b = bit.wrapping_add(14);
+    let v = peek(d, b);
+    if !full(v, sent as u32) {
+        return None;
+    }
+    let mut own: Vec<u8> = vec![0; 19];
+    'sent: for i in 0..19usize {
+        if i < sent {
+            put8(&mut own, at8(&ORDER, i) as usize, (v >> (3 * i as u32) & 7) as u8);
+        }
+    }
+    let mut lengths: Vec<u8> = Vec::new();
+    let b = runs(d, b.wrapping_add(3 * sent), &own, near + far, &mut k.ops, &mut lengths)?;
+    if b / 8 > d.len() || (b / 8 == d.len() && b % 8 > 0) || at8(&lengths, 256) == 0 || near > lengths.len() {
+        return None;
+    }
+    k.near.extend_from_slice(&lengths[..near]);
+    k.far.extend_from_slice(&lengths[near..]);
+    k.code = own;
+    k.sent = sent;
+    Some(b)
+}
+
+// ---- the tokens of a block
+
+/// How a block ends.
+#[derive(Clone, Copy)]
+enum End {
+    Whole,
+    Cut,
+    Wrong,
+}
+
+/// Adds the l bytes from `far` back on.
+#[inline(always)]
+fn copied(text: &mut Vec<u8>, far: usize, l: usize) {
+    let from = text.len().saturating_sub(far);
+    for i in 0..l {
+        let x = at8(text, from.saturating_add(i));
+        text.push(x);
+    }
+}
+
+/// Reads tokens up to the end of the block or of the data, which has `size` bits.
+fn tokens(d: &[u8], bit: usize, size: usize, near: &Table, far: &Table, p: &mut Parsed, most: usize) -> (End, usize) {
+    let mut b = bit;
+    let mut f = size;
+    'tokens: while f > 0 {
+        f -= 1;
+        let v = peek(d, b);
+        let (y, l) = symbol(near, v);
+        if l == 0 {
+            return (End::Wrong, b);
+        }
+        if y <= 256 {
+            let to = b.wrapping_add(l);
+            if to > size {
+                return (End::Cut, b);
+            }
+            b = to;
+            if y == 256 {
+                return (End::Whole, b);
+            }
+            p.text.push(y as u8);
+            p.tokens.push(y as u32);
+            continue;
+        }
+        let y = y - 257;
+        if y > 28 {
+            return (End::Wrong, b);
+        }
+        let v = v >> l as u32;
+        let more = at8(&LENGTH_EXTRA, y) as u32;
+        let long = (at16(&LENGTH, y) as usize).saturating_add(low(v, more));
+        if y == 27 && long == 258 {
+            return (End::Wrong, b); // a second way to write 258, which no packer uses
+        }
+        let v = v >> (more % 64);
+        let (z, m) = symbol(far, v);
+        if m == 0 || z > 29 {
+            return (End::Wrong, b);
+        }
+        let v = v >> m as u32;
+        let rest = at8(&DISTANCE_EXTRA, z) as u32;
+        let back = (at16(&DISTANCE, z) as usize).saturating_add(low(v, rest));
+        let to = b.wrapping_add(l).wrapping_add(more as usize).wrapping_add(m).wrapping_add(rest as usize);
+        if to > size {
+            return (End::Cut, b);
+        }
+        if back > p.text.len() || p.text.len() > most {
+            return (End::Wrong, b);
+        }
+        copied(&mut p.text, back, long);
+        p.tokens.push((long as u32).wrapping_mul(65536).wrapping_add(back.wrapping_sub(1) as u32 % 65536));
+        b = to;
+    }
+    (End::Wrong, b)
+}
+
+// ---- the stream
+
+/// The codes that need no header.
+fn plain() -> (Vec<u8>, Vec<u8>) {
+    streams::plain()
+}
+
+/// What a block says about whether the stream goes on.
+#[derive(Clone, Copy)]
+enum Step {
+    On(usize), // at this bit
+    Done, // it was the last one, or the data ends
+    Not, // this is no stream
+}
+
+/// A stored block, whose type ends at this bit.
+fn stored(d: &[u8], bit: usize, size: usize, k: Block, p: &mut Parsed) -> Step {
+    let mut k = k;
+    let spare = (8 - bit % 8) % 8;
+    if low(peek(d, bit), spare as u32) != 0 {
+        return Step::Not; // these bits are 0 in every packer
+    }
+    let b = bit.wrapping_add(spare);
+    let v = peek(d, b);
+    let there = p.blocks.len() > 0;
+    if b.wrapping_add(32) > size {
+        return if there { Step::Done } else { Step::Not };
+    }
+    let long = low(v, 16);
+    if low(v >> 16, 16) != 65535 - long {
+        return Step::Not;
+    }
+    let from = b.wrapping_add(32) / 8;
+    if from > d.len() || long > d.len() - from {
+        return if there { Step::Done } else { Step::Not };
+    }
+    p.text.extend_from_slice(&d[from..from + long]);
+    k.count = long;
+    k.end = p.text.len();
+    let last = k.last;
+    p.blocks.push(k);
+    let to = b.wrapping_add(32).wrapping_add(8 * long);
+    p.bits = to;
+    if last {
+        p.whole = true;
+        return Step::Done;
+    }
+    Step::On(to)
+}
+
+/// A block of tokens that starts at this bit with codes that are known.
+fn coded(d: &[u8], bit: usize, size: usize, near: &Table, far: &Table, k: Block, p: &mut Parsed, most: usize) -> Step {
+    let mut k = k;
+    let (end, to) = tokens(d, bit, size, near, far, p, most);
+    k.count = p.tokens.len().saturating_sub(k.first);
+    k.end = p.text.len();
+    let last = k.last;
+    let cut = match end {
+        End::Cut => true,
+        _ => false,
+    };
+    k.cut = cut;
+    p.blocks.push(k);
+    match end {
+        End::Wrong => Step::Not,
+        End::Cut => {
+            p.bits = to;
+            Step::Done
+        }
+        End::Whole => {
+            p.bits = to;
+            if last {
+                p.whole = true;
+                Step::Done
+            } else {
+                Step::On(to)
+            }
+        }
+    }
+}
+
+/// The block that starts at this bit.
+fn block(d: &[u8], bit: usize, size: usize, common: &(Table, Table), p: &mut Parsed, most: usize) -> Step {
+    let there = p.blocks.len() > 0;
+    if bit.wrapping_add(3) > size {
+        return if there { Step::Done } else { Step::Not };
+    }
+    let v = peek(d, bit);
+    let mut k = no_block();
+    k.last = v % 2 == 1;
+    k.first = p.tokens.len();
+    let kind = v / 2 % 4;
+    let b = bit.wrapping_add(3);
+    if kind == 3 {
+        return Step::Not;
+    }
+    if kind == 0 {
+        return stored(d, b, size, k, p);
+    }
+    if kind == 1 {
+        k.common = true;
+        return coded(d, b, size, &common.0, &common.1, k, p, most);
+    }
+    k.own = true;
+    match header(d, b, &mut k) {
+        None => if there && bit.wrapping_add(2300) > size { Step::Done } else { Step::Not },
+        Some(b) => {
+            let near = match table(&k.near) {
+                None => return Step::Not,
+                Some(t) => t,
+            };
+            let far = match table(&k.far) {
+                None => return Step::Not,
+                Some(t) => t,
+            };
+            coded(d, b, size, &near, &far, k, p, most)
+        }
+    }
+}
+
+/// The codes that need no header, ready to read. They are the same for every stream.
+#[derive(Drop)]
+pub struct Common {
+    tables: (Table, Table),
+}
+
+fn empty() -> Table {
+    Table { quick: Vec::new(), symbols: Vec::new(), first: Vec::new(), at: Vec::new() }
+}
+
+pub fn common() -> Common {
+    let (near, far) = plain();
+    let near = match table(&near) {
+        Some(t) => t,
+        None => empty(),
+    };
+    let far = match table(&far) {
+        Some(t) => t,
+        None => empty(),
+    };
+    Common { tables: (near, far) }
+}
+
+/// Takes the stream apart that starts with the first byte. A text may have `most` bytes, and a few more.
+pub fn parse(d: &[u8], common: &Common, most: usize) -> Parsed {
+    let mut p = Parsed { text: Vec::new(), tokens: Vec::new(), blocks: Vec::new(), bits: 0, whole: false, fine: false };
+    if d.len() > 4294967296 {
+        return p;
+    }
+    let size = d.len() * 8;
+    let mut bit = 0;
+    let mut f = size;
+    'blocks: while f > 0 {
+        f -= 1;
+        match block(d, bit, size, &common.tables, &mut p, most) {
+            Step::On(to) => {
+                bit = to;
+            }
+            Step::Done => {
+                p.fine = true;
+                return p;
+            }
+            Step::Not => return p,
+        }
+    }
+    p
+}

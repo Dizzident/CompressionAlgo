@@ -1,0 +1,453 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Packs tables of numbers, as `num_encode` of prototype/fast/fast.c does: rows of up to 64 numbers of 1, 2 or 4 bytes, or of floats that are short decimals. `find` finds out which
+//! numbers stand in the data, by a simpler rule than C's `analyze`, and `write` packs them. Nothing is promised of what comes out. Whoever uses it restores it and compares.
+
+mod shapes;
+
+pub use shapes::{find, known};
+
+use blocks::{join, put_four, put_number};
+use coder64::Encoder;
+use derived::Derived;
+use numbers::{size, Numbers};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{at, float, whole};
+
+/// How the numbers stand in the data.
+#[derive(Clone, Copy)]
+pub struct Plan {
+    pub w: usize, // how many bytes a number has
+    pub count: usize, // how many of them a row has
+    pub order: usize, // from how many of its last ones each is foretold
+    pub head: usize, // how many bytes stand before the first row
+    pub dec: usize, // 0 for whole numbers, and k + 1 for floats that are whole numbers divided by 10 ^ k
+}
+
+/// 1, 10, 100 and so on up to 10 ^ 6, as the bits of floats.
+const POWERS: [u64; 7] = [
+    4607182418800017408, 4621819117588971520, 4636737291354636288, 4652007308841189376, 4666723172467343360, 4681608360884174848, 4696837146684686336,
+];
+const HALF: u64 = 0x3fe0000000000000;
+const FAR: u64 = 0x430c6bf526340000; // 10 ^ 15
+
+// ---- numbers from bytes
+
+/// The number of w bytes at place i. What isn't there counts as 0.
+#[inline(always)]
+fn word(d: &[u8], i: usize, w: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut k = if w < 8 { w } else { 8 };
+    'word: while k > 0 {
+        k -= 1;
+        let p = i.saturating_add(k);
+        v = v % 72057594037927936 * 256 + if p < d.len() { d[p] as u64 } else { 0 };
+    }
+    v
+}
+
+/// How many values a whole number of w bytes has.
+fn values(w: usize) -> u64
+    ensures { (0 < result) × (result ≤ 4611686018427387904) }
+{
+    if w == 1 {
+        256
+    } else if w == 2 {
+        65536
+    } else {
+        4294967296
+    }
+}
+
+/// The number of w bytes with a sign.
+#[inline(always)]
+fn signed(v: u64, w: usize) -> i64 {
+    let unused = 64u32.wrapping_sub(((w % 16) as u32).wrapping_mul(8)) % 64;
+    (v << unused).cast_signed() >> unused
+}
+
+fn power(k: usize) -> u64 {
+    POWERS[k % 7]
+}
+
+/// The bits of the float of w bytes that is nearest to v / 10 ^ k.
+fn divided(v: i64, k: usize, w: usize) -> u64 {
+    let y = whole(v) / float(power(k));
+    if w == 8 {
+        y.to_bits()
+    } else {
+        let f: MaybeNan<f32> = FloatCast::cast(y);
+        f.to_bits() as u64
+    }
+}
+
+/// The whole number that a float of w bytes is times 10 ^ k, if dividing it by that gives the same bits.
+fn decimal(bits: u64, w: usize, k: usize) -> Option<i64> {
+    let v: MaybeNan<f64> = if w == 8 { float(bits) } else { FloatCast::cast(MaybeNan::<f32>::new(f32::from_bits((bits % 4294967296) as u32))) };
+    let v = v * float(power(k));
+    if !(-v < float(FAR) && v < float(FAR)) {
+        return None;
+    }
+    let i: i64 = FloatCast::cast(if v < float(0) { v - float(HALF) } else { v + float(HALF) });
+    if divided(i, k, w) == bits { Some(i) } else { None }
+}
+
+/// A number of the table, or `None` for a float that is no short decimal.
+#[inline(always)]
+fn number(d: &[u8], i: usize, p: &Plan) -> Option<i64> {
+    let v = word(d, i, p.w);
+    if p.dec > 0 {
+        return decimal(v, p.w, p.dec - 1);
+    }
+    Some(signed(v, p.w))
+}
+
+/// Number t of column c.
+fn one(x: &[Vec<i64>], c: usize, t: usize) -> i64 {
+    if c < x.len() && t < x[c].len() { x[c][t] } else { 0 }
+}
+
+/// The numbers of each column. A float that is no short decimal counts as the number before it in its column, and stands in the second list: its place, and its bytes.
+fn columns(d: &[u8], p: &Plan, rows: usize) -> (Vec<Vec<i64>>, Vec<usize>) {
+    let mut x: Vec<Vec<i64>> = Vec::new();
+    for _ in 0..p.count {
+        x.push(Vec::new());
+    }
+    let mut odd: Vec<usize> = Vec::new();
+    let mut i = p.head;
+    let mut k: usize = 0;
+    for t in 0..rows {
+        for c in 0..x.len() {
+            let v = match number(d, i, p) {
+                Some(v) => v,
+                None => {
+                    odd.push(k);
+                    if t > 0 { one(&x, c, t - 1) } else { 0 }
+                }
+            };
+            if c < x.len() {
+                x[c].push(v);
+            }
+            i = i.saturating_add(p.w);
+            k = k.saturating_add(1);
+        }
+    }
+    (x, odd)
+}
+
+// ---- columns with few of the values between their least and their greatest
+
+/// The values that a column has, if it saves something to send its numbers as their ranks among these.
+fn list(x: &[i64]) -> Option<Vec<i64>> {
+    if x.len() < 256 {
+        return None;
+    }
+    let mut low = x[0];
+    let mut high = x[0];
+    for i in 0..x.len() {
+        if x[i] < low {
+            low = x[i];
+        }
+        if x[i] > high {
+            high = x[i];
+        }
+    }
+    let span = high.wrapping_sub(low).cast_unsigned();
+    if high < low {
+        return None;
+    }
+    if span < 16 || span > 1048576 {
+        return None;
+    }
+    let mut there: Vec<bool> = vec![false; span as usize + 1];
+    for i in 0..x.len() {
+        let k = x[i].wrapping_sub(low).cast_unsigned() as usize;
+        if k < there.len() {
+            there[k] = true;
+        }
+    }
+    let mut out: Vec<i64> = Vec::new();
+    let mut before: Vec<u32> = Vec::new(); // how many values are less than each
+    for k in 0..there.len() {
+        before.push((out.len() % 4294967296) as u32);
+        if there[k] {
+            out.push(low.wrapping_add(k as i64));
+        }
+    }
+    // the ranks lie closer together than the numbers
+    let step = if x.len() < 1024 { 1 } else { x.len() / 1024 };
+    let mut saved: i64 = 0; // in 256ths of a bit
+    let mut looked: u64 = 0;
+    let mut i = step;
+    'saved: while i < x.len() {
+        let a = x[i].wrapping_sub(low).cast_unsigned() as usize;
+        let b = x[i - 1].wrapping_sub(low).cast_unsigned() as usize;
+        let r = lists::at32(&before, a).abs_diff(lists::at32(&before, b));
+        saved = saved.saturating_add(bits(a.abs_diff(b) as u64)).saturating_sub(bits(r as u64));
+        looked = looked.saturating_add(1);
+        i = i.saturating_add(step);
+    }
+    let all = (saved as i128).wrapping_mul(x.len() as i128) / (if looked > 0 { looked as i128 } else { 1 });
+    let m = if out.len() > 0 { out.len() as u64 } else { 1 };
+    // each value takes about the logarithm of how far apart they are
+    let costs = (m as i128).wrapping_mul(bits((span / m).saturating_mul(2).saturating_add(1)) as i128).wrapping_mul(6) / 5;
+    let costs = costs.wrapping_add((x.len() as i128).wrapping_mul(13));
+    if all < costs { None } else { Some(out) }
+}
+
+/// The logarithm of v + 1 to the base 2, in 256ths, with straight lines between the powers of 2.
+fn bits(v: u64) -> i64 {
+    let v = v.saturating_add(1);
+    let k = 63 - v.leading_zeros() % 64;
+    let below = if k >= 8 { v >> (k - 8) } else { v << (8 - k) };
+    k as i64 * 256 + (below % 256) as i64
+}
+
+/// Which value 0 stands for: the middle one, where there are many.
+fn middle(count: usize, m: u64) -> i64 {
+    if m < 4294967296 && m / 2 < count as u64 { (m / 2) as i64 } else { 0 }
+}
+
+/// The place of v among the values.
+fn rank(list: &[i64], v: i64) -> i64 {
+    let mut low: usize = 0;
+    let mut high = list.len();
+    'rank: while low < high {
+        let middle = low + (high - low) / 2;
+        if list[middle] < v {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low as i64
+}
+
+/// The places of the numbers x among the values, less `zero`.
+fn ranked(x: &[i64], list: &[i64], zero: i64) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for t in 0..x.len() {
+        out.push(rank(list, x[t]).wrapping_sub(zero));
+    }
+    out
+}
+
+/// v with a sign as a number without one.
+fn folded(v: i64) -> u64 {
+    let u = v.cast_unsigned();
+    if v < 0 { (18446744073709551615 - u) % 9223372036854775808 * 2 + 1 } else { u % 9223372036854775808 * 2 }
+}
+
+/// A stream behind its length.
+fn put_stream(out: &mut Vec<u8>, s: &[u8]) {
+    put_number(out, s.len() as u64);
+    join(out, s);
+}
+
+/// Numbers in order, all different and less than 2^63 apart, as the gaps between them. The first isn't there.
+pub fn spaced(list: &[u64]) -> Vec<u8> {
+    let mut e = Encoder::new();
+    let mut m = Numbers::new();
+    let mut a: usize = 0;
+    let mut z: usize = 0;
+    for i in 1..list.len() {
+        let gap = list[i].wrapping_sub(list[i - 1]).wrapping_sub(1) % 9223372036854775808;
+        m.encode(&mut e, a % 8 * 8 + z % 8, gap);
+        z = a;
+        a = size(gap) as usize;
+        if a > 7 {
+            a = 7;
+        }
+    }
+    e.finish()
+}
+
+/// The values of a column, as the gaps between them.
+fn put_list(out: &mut Vec<u8>, list: &[i64]) {
+    put_number(out, list.len() as u64);
+    if list.len() == 0 {
+        return;
+    }
+    put_number(out, folded(list[0]));
+    let mut all: Vec<u64> = Vec::with_capacity(list.len());
+    for &v in list {
+        all.push(v.cast_unsigned());
+    }
+    put_stream(out, &spaced(&all));
+}
+
+// ---- all of it
+
+/// How many rows there are.
+pub fn rows(n: usize, p: &Plan) -> usize {
+    let row = p.w.saturating_mul(p.count);
+    if row == 0 || p.head > n { 0 } else { (n - p.head) / row }
+}
+
+/// The bytes around the rows: those before the first one, and those behind the last.
+pub fn around(d: &[u8], p: &Plan) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if p.head <= d.len() {
+        join(&mut out, &d[..p.head]);
+    }
+    let end = rows(d.len(), p).saturating_mul(p.w).saturating_mul(p.count).saturating_add(p.head);
+    if end <= d.len() {
+        join(&mut out, &d[end..]);
+    }
+    out
+}
+
+/// The numbers from row `from` on, at most so many rows.
+fn part(x: &[Vec<i64>], from: usize, most: usize) -> Vec<Vec<i64>> {
+    let mut out: Vec<Vec<i64>> = Vec::new();
+    for c in 0..x.len() {
+        let mut some: Vec<i64> = Vec::new();
+        let n = x[c].len();
+        if from < n {
+            let end = if n - from > most { from + most } else { n };
+            some.extend_from_slice(&x[c][from..end]);
+        }
+        out.push(some);
+    }
+    out
+}
+
+/// The rows of a segment, with the weights that suit them.
+fn segment(x: &[Vec<i64>], order: usize, m: u64, rows: usize) -> Vec<u8> {
+    if x.len() == 0 || x.len() > 64 || order > 64 || rows > 1073741824 || m == 0 || m > 4611686018427387904 {
+        return Vec::new();
+    }
+    samples::writes::write(x, fitted::weights(x, order, rows), order, m, rows)
+}
+
+/// How many numbers there are of the width that the predictors reckon with.
+fn width(p: &Plan) -> u64
+    ensures { (0 < result) × (result ≤ 4611686018427387904) }
+{
+    if p.dec > 0 { 4503599627370496 } else { values(p.w) }
+}
+
+/// How many bytes the weights of the rows of this data take, and how many the rest does, to choose between plans.
+fn takes(d: &[u8], p: &Plan) -> Option<(usize, usize)> {
+    let some = rows(d.len(), p);
+    if some == 0 || some > 1073741824 || p.count == 0 || p.count > 64 || p.order > 64 {
+        return None;
+    }
+    let (x, odd) = columns(d, p, some);
+    if x.len() == 0 || x.len() > 64 {
+        return None;
+    }
+    let head = fitted::weights(&x, p.order, some);
+    let front = head.len();
+    let all = samples::writes::write(&x, head, p.order, width(p), some).len();
+    Some((front, all.saturating_sub(front).saturating_add(odd.len().saturating_mul(p.w.saturating_add(1)))))
+}
+
+/// Which columns follow from others, as `tables` reads it: the column, from how many it is computed, the degree, which these are, and the floats.
+fn put_derived(out: &mut Vec<u8>, all: &[Derived]) {
+    put_number(out, all.len() as u64);
+    for i in 0..all.len() {
+        let d = &all[i];
+        out.push((d.y % 256) as u8);
+        out.push((d.of.len() % 256) as u8);
+        out.push((d.deg % 256) as u8);
+        join(out, &d.of);
+        put_floats(out, &d.mid);
+        put_floats(out, &d.inv);
+        put_floats(out, &d.w);
+    }
+}
+
+fn put_floats(out: &mut Vec<u8>, l: &[u32]) {
+    for i in 0..l.len() {
+        put_four(out, l[i]);
+    }
+}
+
+/// Leaves only what is left of these columns. The last one comes first, while all that it is computed from is still there.
+fn take_off(x: &mut Vec<Vec<i64>>, all: &[Derived], rows: usize, m: u64)
+    requires { (0 < m) × (m ≤ 4611686018427387904) }
+{
+    let mut i = all.len();
+    'follow: while i > 0 {
+        i -= 1;
+        let left = fitted::less_says(&all[i], x, rows, m);
+        let y = all[i].y;
+        if y < x.len() {
+            x[y] = left;
+        }
+    }
+}
+
+/// d as a table, in so many parts at least. `edges` is what the bytes `around` were packed to.
+pub fn write(d: &[u8], p: &Plan, parts: usize, edges: &[u8]) -> Vec<u8> {
+    let plain = written(d, p, parts, edges, false);
+    if p.count < 3 {
+        return plain;
+    }
+    let other = written(d, p, parts, edges, true);
+    if other.len() < plain.len() { other } else { plain }
+}
+
+/// The same, with columns that follow from others or without them.
+fn written(d: &[u8], p: &Plan, parts: usize, edges: &[u8], follow: bool) -> Vec<u8> {
+    let some = rows(d.len(), p);
+    let all = some.saturating_mul(p.count);
+    let fewest = if all / 4194304 < 64 { all / 4194304 } else { 64 };
+    let parts = if parts < fewest { fewest } else if parts > 64 { 64 } else { parts };
+    let parts = if parts == 0 { 1 } else { parts };
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, p.w as u64);
+    put_number(&mut out, p.count as u64);
+    put_number(&mut out, p.order as u64);
+    put_number(&mut out, parts as u64);
+    put_number(&mut out, p.head as u64);
+    put_number(&mut out, p.dec as u64);
+    let (mut x, odd) = columns(d, p, some);
+    if p.dec > 0 {
+        put_number(&mut out, odd.len() as u64);
+        let mut last: usize = 0;
+        for i in 0..odd.len() {
+            let k = odd[i];
+            put_number(&mut out, k.saturating_sub(last) as u64);
+            last = k;
+            let from = k.saturating_mul(p.w).saturating_add(p.head);
+            for b in 0..p.w {
+                let i = from.saturating_add(b);
+                out.push(if i < d.len() { d[i] } else { 0 });
+            }
+        }
+    }
+    join(&mut out, edges);
+    if p.count >= 3 {
+        let all = if follow { fitted::find(&x, some) } else { Vec::new() };
+        put_derived(&mut out, &all);
+        take_off(&mut x, &all, some, width(p));
+    }
+    let m = width(p);
+    for c in 0..x.len() {
+        if c >= x.len() {
+            break;
+        }
+        match list(&x[c]) {
+            None => put_number(&mut out, 0),
+            Some(l) => {
+                put_list(&mut out, &l);
+                let ranks = ranked(&x[c], &l, middle(l.len(), m));
+                if c < x.len() {
+                    x[c] = ranks;
+                }
+            }
+        }
+    }
+    let per = some.saturating_add(parts - 1) / parts;
+    let mut from: usize = 0;
+    for _ in 0..parts {
+        let most = if from < some { if some - from < per { some - from } else { per } } else { 0 };
+        put_stream(&mut out, &segment(&part(&x, from, most), p.order, m, most));
+        from = from.saturating_add(most);
+    }
+    out
+}

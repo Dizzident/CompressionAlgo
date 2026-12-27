@@ -126,7 +126,7 @@ static inline int cooled(int last, int more, int64_t half, int64_t i) { return l
 #endif
 #define DC_BIAS 1.442695f
 static __attribute__((always_inline)) inline int dc_bit_at(Coder *c, int bit, Ctr *a, Ctr *b, Ctr *d, Ctr *e, float *w, float rate, int la, int lb, int ld, int le) {
-#if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
+#if defined(__AVX2__) && defined(__FMA__) && !defined(DC_PLAIN)
     const __m128i s = _mm_set_epi32((int)*e, (int)*d, (int)*b, (int)*a), prob = _mm_srli_epi32(s, 10);
     const __m128 pf = _mm_cvtepi32_ps(prob), p1 = _mm_add_ps(pf, _mm_set1_ps(DC_EDGE)), p0 = _mm_sub_ps(_mm_set1_ps((1 << 22) + 2 * DC_EDGE), p1);
     const __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(_mm_sub_epi32(_mm_castps_si128(p1), _mm_castps_si128(p0))), _mm_set1_ps(0x1p-23f)), wv = _mm_loadu_ps(w);
@@ -140,7 +140,12 @@ static __attribute__((always_inline)) inline int dc_bit_at(Coder *c, int bit, Ct
     _mm_storeu_ps(w, _mm_fmadd_ps(x, _mm_set1_ps(err), wv));
     w[4] = fmaf(DC_BIAS * DC_BIAS, err, w[4]);
     const __m128i cnt = _mm_and_si128(s, _mm_set1_epi32(1023));
+#if defined(__AVX512F__) && defined(__AVX512VL__)
     const __m128 r = _mm512_castps512_ps128(_mm512_permutex2var_ps(_mm512_load_ps(DC_RATE), _mm512_castsi128_si512(cnt), _mm512_load_ps(DC_RATE + 16)));
+#else
+    const uint64_t n1 = (uint64_t)_mm_cvtsi128_si64(cnt), n2 = (uint64_t)_mm_extract_epi64(cnt, 1);
+    const __m128 r = _mm_setr_ps(DC_RATE[(uint32_t)n1], DC_RATE[n1 >> 32], DC_RATE[(uint32_t)n2], DC_RATE[n2 >> 32]);
+#endif
     const __m128i np = _mm_add_epi32(prob, _mm_cvttps_epi32(_mm_mul_ps(_mm_sub_ps(_mm_set1_ps(bit ? (1 << 22) - 1 : 0), pf), r)));
     const __m128i nn = _mm_min_epi32(_mm_add_epi32(cnt, _mm_set1_epi32(1)), _mm_setr_epi32(la, lb, ld, le));
     const __m128i o = _mm_or_si128(_mm_slli_epi32(np, 10), nn);

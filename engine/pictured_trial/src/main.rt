@@ -1,0 +1,63 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `pictured_trial CASES` packs the data in CASES as pictures, restores them, and compares. Before each stand its length in 4 bytes and five numbers of 4 bytes: how many pixels a row has, how
+//! many samples a pixel, how many bytes a sample, how many bytes stand in front, and a 0; if the first is 0, `find` has to tell them. For each it prints a line: these four, how many rows
+//! there are, what a trial of pieces says that it would take, and what it takes. `pictured_trial - FILE...` does so with whole files, of which it takes 32 MiB at most.
+
+use blocks::{check_sum, join, put_four, put_number};
+use pictured::{around, find, shaped, takes, write, Shape};
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
+}
+
+fn pack(d: &[u8], name: &str, told: Option<Shape>) {
+    let (s, guess) = match told {
+        Some(s) => (s, takes(d, &s)),
+        None => match find(d) {
+            None => {
+                println!("{} no picture", name);
+                return;
+            }
+            Some(x) => x,
+        },
+    };
+    let mut edges: Vec<u8> = vec![0];
+    join(&mut edges, &around(d, &s));
+    let mut block: Vec<u8> = Vec::new();
+    put_number(&mut block, d.len() as u64);
+    put_four(&mut block, check_sum(d));
+    put_number(&mut block, 3);
+    let inside = write(d, &s, &edges);
+    join(&mut block, &inside);
+    match inside::unpack(&block, 2147483648) {
+        Err(_) => panic!("{}: refused", name),
+        Ok(back) => assert!(back[..] == d[..], "{}: other bytes came back", name),
+    }
+    println!("{} {} {} {} {} {} {} {}", name, s.w, s.count, s.wide, s.head, s.rows, guess, inside.len());
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args[1] == "-" {
+        for i in 2..args.len() {
+            let d = fs::read(&args[i]).unwrap();
+            let n = if d.len() > 33554432 { 33554432 } else { d.len() };
+            pack(&d[..n], &args[i], None);
+        }
+        return;
+    }
+    let cases = fs::read(&args[1]).unwrap();
+    let mut i = 0;
+    let mut k = 0;
+    while i + 24 <= cases.len() {
+        let n = four(&cases, i);
+        let told = if four(&cases, i + 4) == 0 { None } else { shaped(n, four(&cases, i + 4), four(&cases, i + 8), four(&cases, i + 12), four(&cases, i + 16)) };
+        pack(&cases[i + 24..i + 24 + n], &format!("{}", k), told);
+        i += 24 + n;
+        k += 1;
+    }
+}

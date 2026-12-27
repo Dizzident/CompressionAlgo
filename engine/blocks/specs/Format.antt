@@ -13,12 +13,6 @@ from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- ---- the blocks of a file
-
--- Where block k begins in a file of n bytes that is cut into `count`.
-abbrev pub from_k : ℕ → ℕ → ℕ → ℕ
-from_k n count k = n * k / count
-
 -- ---- numbers of 7 bits a byte
 
 pub record Num : Type 0 where
@@ -121,24 +115,29 @@ heads w =
     let c = number (drop (a.used + b.used) w) in
     record { size = a.v; mib = b.v; inner = a.used + b.used; whole = c.v; next = a.used + b.used + c.used }
 
--- That so many MiB are more than 32 and 8 bytes for each byte of a block. None takes less, and by this goes how many are restored at once.
-abbrev pub claims : ℕ → ℕ → Bool
-claims mib long = ltb (33554432 + 8 * long) (mib * 1048576)
+-- What a block takes at least: 32 MiB, itself and its packed form, and 6 bytes more for each byte. One of more than 64 MiB is a video, whose frames take a part of that.
+abbrev pub least : ℕ → ℕ
+least long = 33554432 + 2 * long + cond (ltb 67108864 long) 0 (6 * long)
 
--- Block k, whose head w stands at `pos` of a packed file of `len` bytes. It is packed to no more than 1 MiB over what it holds.
-abbrev pub block : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Block
-block n count k pos len w =
+-- That so many MiB are more than that. By them goes how many blocks are restored at once.
+abbrev pub claims : ℕ → ℕ → Bool
+claims mib long = ltb (least long) (mib * 1048576)
+
+-- The block that holds what comes from `from` on in a file of n bytes, and whose head w stands at `pos` of a packed file of `len` bytes. It holds between a byte and 512 MiB, and
+-- is packed to no more than 1 MiB over that.
+abbrev pub block : ℕ → ℕ → ℕ → ℕ → List ℕ → Option Block
+block n from pos len w =
     let h = heads w in
     when (leb 5 h.size && ltb h.size 9223372036854775808)
       (when (leb h.mib 1048576)
         (when (leb h.size (len - (pos + h.inner)))
           (when (leb h.size (h.whole + 1048576))
-            (when (eqb h.whole (from_k n count (k + 1) - from_k n count k))
+            (when (leb 1 h.whole && (leb h.whole 536870912 && leb h.whole (n - from)))
               (when (leb 4 (length w - h.next))
                 (when (claims h.mib h.whole)
                   (Some
                     (record {
-                      from = from_k n count k;
+                      from = from;
                       length = h.whole;
                       at = pos + h.inner;
                       size = h.size;
@@ -155,13 +154,13 @@ abbrev pub behind : List Block → Option Found → Option Found
 behind done (Some f) = Some (record { blocks = done ++ f.blocks; pos = f.pos })
 behind done None = None
 
--- The next blocks, as many as `left`, from block k and the place `pos` on.
-unfoldable pub walk : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Found
-walk n count zero k pos l = Some (record { blocks = []; pos = pos })
-walk n count (suc left) k pos l =
+-- The next blocks, as many as `left`, from the place `pos` of the packed file and the place `from` of the other one on. The last one has to end where that ends.
+unfoldable pub walk : ℕ → ℕ → ℕ → ℕ → List ℕ → Option Found
+walk n zero from pos l = when (eqb from n) (Some (record { blocks = []; pos = pos }))
+walk n (suc left) from pos l =
     when (leb 6 (length l - pos))
-      (follow (block n count k pos (length l) (window pos l))
-        (λ b. behind [ b ] (walk n count left (k + 1) (b.at + b.size) l)))
+      (follow (block n from pos (length l) (window pos l))
+        (λ b. behind [ b ] (walk n left (from + b.length) (b.at + b.size) l)))
 
 abbrev pub bytes4 : ℕ → List ℕ
 bytes4 w = w % 256 ∷ w / 256 % 256 ∷ w / 65536 % 256 ∷ w / 16777216 ∷ []
@@ -184,7 +183,7 @@ abbrev pub ours : List ℕ → Bool
 ours w = leb 4 (length w) && (eqb (byte_at w 0) 70 && (eqb (byte_at w 1) 83 && (eqb (byte_at w 2) 84 && eqb (byte_at w 3) 66)))
 
 abbrev pub fine : ℕ → ℕ → Bool
-fine n count = leb 2 count && (leb count n && (ltb n 9223372036854775808 && ltb ((n - 1) / count) 67108864))
+fine n count = leb 2 count && (leb count n && ltb n 9223372036854775808)
 
 -- What stands before the blocks, from the packed file's first bytes.
 abbrev pub head : List ℕ → Option Head
@@ -204,7 +203,7 @@ closed n l f = when (closes (drop f.pos l) (checked f.blocks)) (Some (record { n
 unfoldable pub table : List ℕ → Option Table
 table l =
     follow (head (window 0 l))
-      (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l)))
+      (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count 0 h.pos l) (closed h.n l)))
 
 -- ---- what the blocks hold
 

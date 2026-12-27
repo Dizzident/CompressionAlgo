@@ -84,6 +84,8 @@ static int ln_alike(const uint8_t *b, int64_t s, int64_t e, int L) {   // how ma
     int64_t i = s > L ? s : L;
 #ifdef MX_SIMD
     for (; i + 64 <= e; i += 64) q += (int)_mm_popcnt_u64(_mm512_cmpeq_epi8_mask(_mm512_loadu_si512(b + i), _mm512_loadu_si512(b + i - L)));
+#elif defined MX_HALF
+    for (; i + 32 <= e; i += 32) q += __builtin_popcount((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(b + i)), _mm256_loadu_si256((const __m256i *)(b + i - L)))));
 #endif
     for (; i < e; i++) q += b[i] == b[i - L];
     return q;
@@ -104,6 +106,14 @@ static struct {                                              // for each half by
     uint32_t pick[16][16], node[16][4];                      // its 4 nodes, for lanes from two registers; and alone
     uint16_t way[16], yes[16], bits[16];                     // a mask of its nodes; of those where the next bit is 1; and of its bits, 4 times
 } LN_WAY __attribute__((aligned(64)));
+#ifdef MX_HALF
+static struct {                                              // the same without masks: each node's lane is all ones if it is on the way
+    int32_t way[16][16], pick[16][8];                        // pick: its nodes, the last less 8, twice
+    int16_t way2[16][16], aim[16][16];                       // aim: 4095 where the next bit is 1
+    float is[16][4];                                         // the bits
+} LN_LANE __attribute__((aligned(64)));
+static uint8_t LN_RATE2[2][32] __attribute__((aligned(32)));  // LN_RATE's lower bytes and its upper ones, for a lookup of 16 at once
+#endif
 static uint16_t LN_RATE[16] __attribute__((aligned(32))); // how far a counter moves, by how often it was asked
 static uint8_t LN_FORM[256];                                 // the kind of a byte where the data isn't text: 0 has its own, and so have 255, small numbers, and those with the highest bit
 static uint8_t LN_KIND[256];                                 // the kind of a byte, 1 to 15; whether it is a letter or a digit; whether a field ends there
@@ -115,8 +125,15 @@ static void ln_tables(void) {
         LN_WAY.node[h][k] = (uint32_t)at;
         for (int i = 0; i < 4; i++) LN_WAY.pick[h][i * 4 + k] = (uint32_t)(at + 16 * (i & 1));
         LN_WAY.way[h] |= (uint16_t)(1 << at); LN_WAY.yes[h] |= (uint16_t)(bit << at); LN_WAY.bits[h] |= (uint16_t)(bit * 0x1111 << k);
+#ifdef MX_HALF
+        LN_LANE.way[h][at] = -1; LN_LANE.way2[h][at] = -1; LN_LANE.aim[h][at] = (int16_t)(bit * 4095); LN_LANE.is[h][k] = (float)bit;
+        LN_LANE.pick[h][k] = LN_LANE.pick[h][4 + k] = k < 3 ? at : at - 8;
+#endif
     }
     for (int i = 0; i < 16; i++) LN_RATE[i] = (uint16_t)(32768.0 / (i < 15 ? i + 1.4 : 28));
+#ifdef MX_HALF
+    for (int i = 0; i < 32; i++) for (int k = 0; k < 2; k++) LN_RATE2[k][i] = (uint8_t)(LN_RATE[i & 15] >> 8 * k);
+#endif
     for (int b = 0; b < 256; b++) {
         const int low = b >= 'a' && b <= 'z', high = b >= 'A' && b <= 'Z', digit = b >= '0' && b <= '9';
         const uint32_t k = b == '\n' ? 1 : b == ' ' || b == '\t' ? 2 : digit ? 3 : low ? 4 : high ? 5 : b > 127 ? 6 : b < 32 ? 7 : 8 + ((uint32_t)b * 0x9E3779B1u >> 29);
@@ -149,9 +166,11 @@ enum { LN_BEAT = 6 };
 LN_IN void ln_beat(LnPast *y, int64_t i, int b) {
     if (i < 64) return;
     const uint32_t was = y->beat;
-#ifdef MX_SIMD
+#ifdef MX_ANY
     static const uint8_t FAR[64] __attribute__((aligned(64))) = {31, 31, 30, 30, 29, 29, 28, 28, 27, 27, 26, 26, 25, 25, 24, 24, 23, 23, 22, 22, 21, 21, 20, 20, 19, 19, 18, 18, 17, 17, 16, 16,
         15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 255};
+#endif
+#ifdef MX_SIMD
     const __m512i o = _mm512_load_si512(y->alike), rest = _mm512_sub_epi8(o, _mm512_and_si512(_mm512_srli_epi16(o, 2), _mm512_set1_epi8(63)));
     const __m512i c = _mm512_mask_add_epi8(rest, _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(y->buf + i - 64), _mm512_set1_epi8((char)b)), rest, _mm512_set1_epi8(63));
     _mm512_store_si512(y->alike, c);
@@ -160,6 +179,22 @@ LN_IN void ln_beat(LnPast *y, int64_t i, int b) {
     const __m128i q = _mm_xor_si128(_mm_max_epu8(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)), _mm_set1_epi8(-1));
     const int top = 255 - (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_min_epu8(q, _mm_srli_epi16(q, 8)))) & 255);
     const uint32_t at = 1 + (uint32_t)__builtin_clzll(_mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8((char)top)));
+#elif defined MX_HALF
+    __m256i v[2];
+#pragma GCC unroll 2
+    for (int k = 0; k < 2; k++) {
+        __m256i *const to = (__m256i *)y->alike + k;
+        const __m256i o = _mm256_load_si256(to), rest = _mm256_sub_epi8(o, _mm256_and_si256(_mm256_srli_epi16(o, 2), _mm256_set1_epi8(63)));
+        const __m256i is = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(y->buf + i - 64 + 32 * k)), _mm256_set1_epi8((char)b));
+        const __m256i c = _mm256_add_epi8(rest, _mm256_and_si256(is, _mm256_set1_epi8(63)));
+        _mm256_store_si256(to, c);
+        v[k] = _mm256_subs_epu8(c, _mm256_load_si256((const __m256i *)FAR + k));
+    }
+    const __m256i h = _mm256_max_epu8(v[0], v[1]);
+    const __m128i q = _mm_xor_si128(_mm_max_epu8(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)), _mm_set1_epi8(-1));
+    const int top = 255 - (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_min_epu8(q, _mm_srli_epi16(q, 8)))) & 255);
+    const __m256i top32 = _mm256_set1_epi8((char)top);
+    const uint32_t at = 1 + (uint32_t)__builtin_clzll((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v[1], top32)) << 32 | (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v[0], top32)));
 #else
     int top = 0;
     uint32_t at = 2;
@@ -292,6 +327,14 @@ static Ln *ln_new(int64_t n, int64_t own, int list) {     // own: how much of th
     return m;
 }
 static void ln_free(Ln *m) { free(m->y.steps); rl_free(&m->y.rel); free(m); }
+// The bytes that one takes which sees `own` of the n bytes, at most
+static int64_t ln_takes(int64_t n, int64_t own) {
+    const int b = ilog2u((uint64_t)n) - 1, more = n >= 2 << 20 ? LN_MORE : 0, tb = b < 10 ? 10 : b > LN_TB + more ? LN_TB + more : b, lb = b < 10 ? 10 : b > LN_LB + more ? LN_LB + more : b;
+    const size_t *const size = LN_SIZES(tb, lb, ln_fb(own));
+    int64_t all = 2 << 20;                               // whole pages
+    for (int i = 0; i < 5; i++) all += (int64_t)size[i];
+    return all + (int64_t)(9 * rl_room(own)) + (8ll << RL_BITS) + (own >> LN_STEP) * 2;
+}
 // Goes on from what a has learned of `from` bytes on its own, for data that ends at n.
 static Ln *ln_fork(const Ln *a, int64_t from, int64_t n) {
     void *part[5];
@@ -326,11 +369,14 @@ LN_IN void ln_features(const LnPast *y, const uint8_t *buf, int64_t i, LnSoon *s
         #define PUT(...) do { const uint32_t f_[16] __attribute__((aligned(64))) = {__VA_ARGS__}; LN_PUT(s->f, f_); } while (0)
 #ifdef MX_SIMD
         #define LN_PUT(to, f) _mm512_store_si512(to, _mm512_setr_epi32((int)f[0], (int)f[1], (int)f[2], (int)f[3], (int)f[4], (int)f[5], (int)f[6], (int)f[7], (int)f[8], (int)f[9], (int)f[10], (int)f[11], 0, 0, 0, 0))
+#elif defined MX_HALF
+        #define LN_PUT(to, f) do { _mm256_store_si256((__m256i *)(to), _mm256_setr_epi32((int)f[0], (int)f[1], (int)f[2], (int)f[3], (int)f[4], (int)f[5], (int)f[6], (int)f[7])); \
+            _mm256_store_si256((__m256i *)(to) + 1, _mm256_setr_epi32((int)f[8], (int)f[9], (int)f[10], (int)f[11], 0, 0, 0, 0)); } while (0)
 #else
         #define LN_PUT(to, f) memcpy(to, f, 64)
 #endif
         #define REL(...) do { const uint32_t b_[8] __attribute__((aligned(32))) = {__VA_ARGS__}; LN_REL(s->rel, b_); } while (0)
-#ifdef MX_SIMD
+#ifdef MX_ANY
         #define LN_REL(to, b) _mm256_store_si256((__m256i *)(to), _mm256_mullo_epi32(_mm256_setr_epi32((int)b[0], (int)b[1], (int)b[2], (int)b[3], (int)b[4], (int)b[5], (int)b[6], (int)b[7]), _mm256_set1_epi32(0x101)))
 #else
         #define LN_REL(to, b) for (int k_ = 0; k_ < 8; k_++) (to)[k_] = b[k_] * 0x101u
@@ -358,6 +404,9 @@ LN_IN void ln_features(const LnPast *y, const uint8_t *buf, int64_t i, LnSoon *s
     const __m512i f = _mm512_setr_epi32((int)(ln_2(y->let, y->l1) + 5), (int)y->num, (int)(y->let + 3), (int)(ln_2(whole, y->fhash) + 17), (int)(y->shape + y->fhash), (int)(ln_2(y->signs, y->let) + 21),
         (int)((above << 8 | next) + 0x280000), 0, (int)(bf + 0x70000 + (field << 8)), (int)(y->cls + 24), 0, (int)two, 0, 0, 0, 0);
     _mm512_store_si512(s->f, f);
+#elif defined MX_HALF
+    _mm256_store_si256((__m256i *)s->f, _mm256_setr_epi32((int)(ln_2(y->let, y->l1) + 5), (int)y->num, (int)(y->let + 3), (int)(ln_2(whole, y->fhash) + 17), (int)(y->shape + y->fhash), (int)(ln_2(y->signs, y->let) + 21), (int)((above << 8 | next) + 0x280000), 0));
+    _mm256_store_si256((__m256i *)s->f + 1, _mm256_setr_epi32((int)(bf + 0x70000 + (field << 8)), (int)(y->cls + 24), 0, (int)two, 0, 0, 0, 0));
 #else
     const uint32_t f[16] = {ln_2(y->let, y->l1) + 5, y->num, y->let + 3, ln_2(whole, y->fhash) + 17, y->shape + y->fhash, ln_2(y->signs, y->let) + 21, (above << 8 | next) + 0x280000, 0, bf + 0x70000 + (field << 8), y->cls + 24, 0, two};
     memcpy(s->f, f, 64);
@@ -380,6 +429,18 @@ LN_IN void ln_where(const Ln *m, LnSoon *s, const int list) {
     const __m256i at = _mm256_add_epi32(_mm256_srl_epi32(lo, _mm_cvtsi32_si128(32 - m->lb)), _mm256_sll_epi32(n8, _mm_cvtsi32_si128(m->lb)));
     const __m256i to = _mm256_add_epi32(_mm256_slli_epi32(_mm256_srl_epi32(hi, _mm_cvtsi32_si128(m->ts)), 6), _mm256_sll_epi32(n8, _mm_cvtsi32_si128(m->tb + 5)));
     _mm512_store_si512(s->o[0], _mm512_inserti64x4(_mm512_castsi256_si512(at), to, 1));
+#elif defined MX_HALF
+    const __m256i n8 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+#pragma GCC unroll 2
+    for (int k = 0; k < 2; k++) {
+        __m256i x = _mm256_mullo_epi32(_mm256_and_si256(_mm256_set1_epi32((int)s->c4), _mm256_load_si256((const __m256i *)LN_A[list] + k)), _mm256_set1_epi32((int)0x9E3779B1u));
+        x = _mm256_add_epi32(x, _mm256_mullo_epi32(_mm256_and_si256(_mm256_set1_epi32((int)s->c8), _mm256_load_si256((const __m256i *)LN_B[list] + k)), _mm256_set1_epi32((int)0x85EBCA6Bu)));
+        x = _mm256_add_epi32(x, _mm256_mullo_epi32(_mm256_load_si256((const __m256i *)s->f + k), _mm256_set1_epi32((int)0xC2B2AE35u)));
+        x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 15)); x = _mm256_mullo_epi32(x, _mm256_set1_epi32(0x2C1B3C6D)); x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 13));
+        _mm256_store_si256((__m256i *)s->x + k, x);
+        _mm256_store_si256((__m256i *)s->o[0] + k, k ? _mm256_add_epi32(_mm256_slli_epi32(_mm256_srl_epi32(x, _mm_cvtsi32_si128(m->ts)), 6), _mm256_sll_epi32(n8, _mm_cvtsi32_si128(m->tb + 5)))
+            : _mm256_add_epi32(_mm256_srl_epi32(x, _mm_cvtsi32_si128(32 - m->lb)), _mm256_sll_epi32(n8, _mm_cvtsi32_si128(m->lb))));
+    }
 #else
     for (int k = 0; k < LN_L + LN_D; k++) s->x[k] = mx_mix((s->c4 & LN_A[list][k]) * 0x9E3779B1u + (s->c8 & LN_B[list][k]) * 0x85EBCA6Bu + s->f[k] * 0xC2B2AE35u);
     for (int k = 0; k < LN_L; k++) s->o[0][k] = (s->x[k] >> (32 - m->lb)) + ((uint32_t)k << m->lb);
@@ -392,7 +453,7 @@ LN_IN void ln_where(const Ln *m, LnSoon *s, const int list) {
 }
 // The slots for the second nibble, once the first is known.
 LN_IN void ln_second(const Ln *m, LnSoon *s, uint32_t nib) {
-#ifdef MX_SIMD
+#ifdef MX_ANY
     __m128i h = _mm_add_epi32(_mm_load_si128((const __m128i *)(s->x + LN_L)), _mm_set1_epi32((int)((nib + 1) * 0xC2B2AE35u)));
     h = _mm_xor_si128(h, _mm_srli_epi32(h, 15)); h = _mm_mullo_epi32(h, _mm_set1_epi32(0x2C1B3C6D)); h = _mm_xor_si128(h, _mm_srli_epi32(h, 13));
     _mm_store_si128((__m128i *)s->h2, h);
@@ -409,22 +470,37 @@ LN_IN void ln_rows(Ln *m, const uint32_t *h, const uint32_t *at, int hi, int pb,
     m->row[5] = &m->mo[old * 17 + hi]; m->row[6] = &m->st[m->as * 17 + (uint32_t)hi];
     m->row[7] = &m->mm[((pb & 255) * 8 + mx_len8(pb ? len : 0)) * 17 + hi];
     MxSlot **const row = m->row + 1;
-#ifdef MX_SIMD
+#ifdef MX_ANY
     char *const t = (char *)m->t;                            // for each what mx_slot does
     #define FOUR(d) _mm_insert_epi32(_mm_insert_epi32(_mm_insert_epi32(_mm_loadu_si32(t + at[0] + d), *(const int *)(t + at[1] + d), 1), *(const int *)(t + at[2] + d), 2), *(const int *)(t + at[3] + d), 3)
     const __m128i x = FOUR(0), y = FOUR(32), low = _mm_set1_epi32(0xffff), i15 = _mm_set1_epi32(15 << 16);
     #undef FOUR
     const __m128i chk = _mm_or_si128(_mm_and_si128(_mm_load_si128((const __m128i *)h), low), _mm_set1_epi32(1)), place = _mm_load_si128((const __m128i *)at);
+#ifdef MX_SIMD
     const __mmask8 is0 = _mm_cmpeq_epi32_mask(_mm_and_si128(x, low), chk), is1 = _mm_cmpeq_epi32_mask(_mm_and_si128(y, low), chk);
     const __mmask8 two = (__mmask8)(~is0 & (is1 | _mm_cmpgt_epu32_mask(_mm_and_si128(x, i15), _mm_and_si128(y, i15))));
+#else
+    const __m128i is0 = _mm_cmpeq_epi32(_mm_and_si128(x, low), chk), is1 = _mm_cmpeq_epi32(_mm_and_si128(y, low), chk);
+    const __m128i two = _mm_andnot_si128(is0, _mm_or_si128(is1, _mm_cmpgt_epi32(_mm_and_si128(x, i15), _mm_and_si128(y, i15))));
+#endif
     uint32_t to[4] __attribute__((aligned(16))), checks[4] __attribute__((aligned(16))), miss[4] __attribute__((aligned(16)));
-    _mm_store_si128((__m128i *)to, _mm_mask_add_epi32(place, two, place, _mm_set1_epi32(32)));
     _mm_store_si128((__m128i *)checks, chk);
+#ifdef MX_SIMD
+    _mm_store_si128((__m128i *)to, _mm_mask_add_epi32(place, two, place, _mm_set1_epi32(32)));
     _mm_store_si128((__m128i *)miss, _mm_maskz_set1_epi32((__mmask8)~(is0 | is1), -1));
+#else
+    _mm_store_si128((__m128i *)to, _mm_add_epi32(place, _mm_and_si128(two, _mm_set1_epi32(32))));
+    _mm_store_si128((__m128i *)miss, _mm_xor_si128(_mm_or_si128(is0, is1), _mm_set1_epi32(-1)));
+#endif
 #pragma GCC unroll 4
     for (int k = 0; k < LN_D; k++) {
         __m256i *const p = (__m256i *)(t + to[k]);
+#ifdef MX_SIMD
         _mm256_store_si256(p, _mm256_mask_set1_epi16(_mm256_mask_mov_epi16(_mm256_load_si256(p), (__mmask16)miss[k], _mm256_set1_epi16((short)(2048 << 4))), 1, (short)checks[k]));
+#else
+        const __m256i was = _mm256_blendv_epi8(_mm256_load_si256(p), _mm256_set1_epi16((short)(2048 << 4)), _mm256_set1_epi32((int)miss[k]));
+        _mm256_store_si256(p, _mm256_blend_epi32(was, _mm256_blend_epi16(was, _mm256_set1_epi16((short)checks[k]), 1), 1));
+#endif
         row[k] = (MxSlot *)p;
     }
 #else
@@ -433,8 +509,12 @@ LN_IN void ln_rows(Ln *m, const uint32_t *h, const uint32_t *at, int hi, int pb,
 }
 
 // ---- what the 8 contexts remember
+#ifdef MX_HALF
+LN_IN __m128i ln_lanes(uint32_t of) { const __m128i b = _mm_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128); return _mm_cmpeq_epi16(_mm_and_si128(_mm_set1_epi16((short)of), b), b); }     // a mask's bits, as lanes
+LN_IN __m256i ln_lanes32(uint32_t of) { const __m256i b = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128); return _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_set1_epi32((int)of), b), b); }
+#endif
 typedef struct {
-#ifdef MX_SIMD
+#ifdef MX_ANY
     __m256i e, check;                                        // the entries, without the bits to check, or 0; and those bits
     __m128i b1, b2, whole, one, two, y1, y2;                 // the last bytes, and those before; how likely; y: as log2 of the odds, for their bits
     __m256i in;                                              // the question's inputs: from the contexts that say so, and from the others
@@ -449,10 +529,15 @@ typedef struct {
 } LnKnown;
 // log2 of the odds, for probabilities of 16 bits: a float's bits, read as an integer, are its logarithm with straight lines between the
 // powers of 2. 1024 is 1.
-#ifdef MX_SIMD
+#ifdef MX_ANY
 LN_IN __m128i ln_odds(__m128i p) {
     const __m256 a = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(p));
-    return _mm256_cvtepi32_epi16(_mm256_srai_epi32(_mm256_sub_epi32(_mm256_castps_si256(_mm256_add_ps(a, _mm256_set1_ps(16.0f))), _mm256_castps_si256(_mm256_sub_ps(_mm256_set1_ps(65552.0f), a))), 13));
+    const __m256i r = _mm256_srai_epi32(_mm256_sub_epi32(_mm256_castps_si256(_mm256_add_ps(a, _mm256_set1_ps(16.0f))), _mm256_castps_si256(_mm256_sub_ps(_mm256_set1_ps(65552.0f), a))), 13);
+#ifdef MX_SIMD
+    return _mm256_cvtepi32_epi16(r);
+#else
+    return _mm_packs_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1));
+#endif
 }
 LN_IN int ln_sum8(__m256i x) {
     const __m128i a = _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1)), b = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4e));
@@ -468,13 +553,23 @@ LN_IN void ln_known(Ln *m, LnSoon *q, LnKnown *l, const int list) {
     uint32_t *const at = q->o[0];
     if (q->field) { at[LN_FIELD] = ((uint32_t)LN_L << m->lb) + 1; m->last[at[LN_FIELD]] = q->field | q->x[LN_FIELD] << 24; }
     if (q->told) { at[LN_TOLD] = (uint32_t)LN_L << m->lb; m->last[at[LN_TOLD]] = q->told | q->x[LN_TOLD] << 24; }   // an entry of its own
-#ifdef MX_SIMD
+#ifdef MX_ANY
     #define FOUR(j) _mm_insert_epi32(_mm_insert_epi32(_mm_insert_epi32(_mm_cvtsi32_si128((int)m->last[at[j]]), (int)m->last[at[j + 1]], 1), (int)m->last[at[j + 2]], 2), (int)m->last[at[j + 3]], 3)
     const __m256i e0 = _mm256_set_m128i(FOUR(4), FOUR(0)), H = _mm256_slli_epi32(_mm256_load_si256((const __m256i *)q->x), 24);
     #undef FOUR
+#ifdef MX_SIMD
     __m256i e = _mm256_maskz_and_epi32(_mm256_testn_epi32_mask(_mm256_xor_si256(e0, H), _mm256_set1_epi32((int)0xff000000)), e0, _mm256_set1_epi32(0xffffff)), r = _mm256_srli_epi32(e, 16);
     if (list != LN_TEXT) e = _mm256_mask_add_epi8(e, 0x33333333, e, _mm256_load_si256((const __m256i *)q->rel));
     l->e = e; l->check = H; l->b1 = _mm256_cvtepi32_epi8(e); l->b2 = _mm256_cvtepi32_epi8(_mm256_srli_epi32(e, 8));
+#else
+    const __m256i alike = _mm256_cmpeq_epi32(_mm256_srli_epi32(_mm256_xor_si256(e0, H), 24), _mm256_setzero_si256());
+    __m256i e = _mm256_and_si256(_mm256_and_si256(e0, alike), _mm256_set1_epi32(0xffffff)), r = _mm256_srli_epi32(e, 16);
+    if (list != LN_TEXT) e = _mm256_add_epi8(e, _mm256_load_si256((const __m256i *)q->rel));      // which has only the two lower bytes
+    l->e = e; l->check = H;
+    const __m256i by = _mm256_shuffle_epi8(e, _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, -1, -1, -1, -1, -1, -1, -1, -1)));
+    const __m128i both = _mm_unpacklo_epi32(_mm256_castsi256_si128(by), _mm256_extracti128_si256(by, 1));
+    l->b1 = _mm_move_epi64(both); l->b2 = _mm_srli_si128(both, 8);
+#endif
     uint32_t place[8] __attribute__((aligned(32)));
     _mm256_store_si256((__m256i *)place, _mm256_add_epi32(r, _mm256_setr_epi32(0, 128, 256, 384, 512, 640, 768, 896)));
     LnRun *const runs = (LnRun *)m->run;                     // all of them, one context's after the other's
@@ -484,7 +579,11 @@ LN_IN void ln_known(Ln *m, LnSoon *q, LnKnown *l, const int list) {
     const __m128i a = _mm_unpacklo_epi16(u[0], u[1]), b = _mm_unpacklo_epi16(u[2], u[3]), c = _mm_unpacklo_epi16(u[4], u[5]), d = _mm_unpacklo_epi16(u[6], u[7]);
     const __m128i a2 = _mm_unpacklo_epi32(a, b), b2 = _mm_unpackhi_epi32(a, b), c2 = _mm_unpacklo_epi32(c, d), d2 = _mm_unpackhi_epi32(c, d);
     l->whole = _mm_unpacklo_epi64(a2, c2); l->one = _mm_unpackhi_epi64(a2, c2); l->two = _mm_unpacklo_epi64(b2, d2);
+#ifdef MX_SIMD
     l->any = _mm256_test_epi32_mask(r, r); l->on2 = _mm256_test_epi32_mask(r, _mm256_set1_epi32(1));
+#else
+    l->any = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(r, _mm256_setzero_si256()))); l->on2 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(r, 31)));
+#endif
 #else
     l->any = l->on2 = 0;
     for (int k = 0; k < 8; k++) {
@@ -501,15 +600,22 @@ LN_IN void ln_known(Ln *m, LnSoon *q, LnKnown *l, const int list) {
 LN_IN uint32_t ln_who(const LnKnown *l, int byte) {          // the contexts whose last byte this is
 #ifdef MX_SIMD
     return _mm_cmpeq_epi8_mask(l->b1, _mm_set1_epi8((char)byte)) & l->any;
+#elif defined MX_HALF
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(l->b1, _mm_set1_epi8((char)byte))) & l->any;
 #else
     uint32_t is = 0;
     for (int k = 0; k < 8; k++) is |= (uint32_t)(l->b1[k] == byte) << k;
     return is & l->any;
 #endif
 }
-LN_IN int ln_likeliest(const LnKnown *l) {                   // the last byte of the context that is surest; the first if several are
 #ifdef MX_SIMD
-    const uint32_t at = (uint32_t)_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(_mm_maskz_mov_epi16((__mmask8)l->on1, l->whole), _mm_set1_epi16(-1)))) >> 16 & 7;
+#define LN_ONLY(of, x) _mm_maskz_mov_epi16((__mmask8)(of), x)     // the lanes of a mask, and 0 in the others
+#elif defined MX_HALF
+#define LN_ONLY(of, x) _mm_and_si128(ln_lanes(of), x)
+#endif
+LN_IN int ln_likeliest(const LnKnown *l) {                   // the last byte of the context that is surest; the first if several are
+#ifdef MX_ANY
+    const uint32_t at = (uint32_t)_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(LN_ONLY(l->on1, l->whole), _mm_set1_epi16(-1)))) >> 16 & 7;
     return (int)((uint64_t)_mm_cvtsi128_si64(l->b1) >> (8 * at) & 255);
 #else
     int at = 0, most = -1;
@@ -520,9 +626,9 @@ LN_IN int ln_likeliest(const LnKnown *l) {                   // the last byte of
 // The question's inputs, times its weights.
 LN_IN int ln_ask(LnKnown *l, uint32_t yes, const int16_t *a0, const int16_t *a1) {
     const uint32_t no = l->on1 & ~yes;
-#ifdef MX_SIMD
-    const __m128i st = ln_odds(_mm_maskz_mov_epi16((__mmask8)l->on1, l->whole));
-    l->in = _mm256_set_m128i(_mm_maskz_add_epi16((__mmask8)no, st, _mm_set1_epi16(1024)), _mm_maskz_mov_epi16((__mmask8)yes, st));
+#ifdef MX_ANY
+    const __m128i st = ln_odds(LN_ONLY(l->on1, l->whole));
+    l->in = _mm256_set_m128i(LN_ONLY(no, _mm_add_epi16(st, _mm_set1_epi16(1024))), LN_ONLY(yes, st));
     return ln_sum8(_mm256_madd_epi16(_mm256_adds_epi16(_mm256_load_si256((const __m256i *)a0), _mm256_load_si256((const __m256i *)a1)), l->in));
 #else
     uint32_t sum = 0;
@@ -532,7 +638,7 @@ LN_IN int ln_ask(LnKnown *l, uint32_t yes, const int16_t *a0, const int16_t *a1)
 #endif
 }
 LN_IN void ln_answered(const LnKnown *l, float error, int16_t *a0, int16_t *a1) {
-#ifdef MX_SIMD
+#ifdef MX_ANY
     const __m256i by = _mm256_mulhrs_epi16(l->in, _mm256_set1_epi16((short)_mm_cvtss_si32(_mm_set_ss(error * 524288))));
     _mm256_store_si256((__m256i *)a0, _mm256_adds_epi16(_mm256_load_si256((const __m256i *)a0), by)); _mm256_store_si256((__m256i *)a1, _mm256_adds_epi16(_mm256_load_si256((const __m256i *)a1), by));
 #else
@@ -548,7 +654,7 @@ LN_IN void ln_answered(const LnKnown *l, float error, int16_t *a0, int16_t *a1) 
 #define LN_ADD(sum, a, b) _mm512_add_epi32(sum, _mm512_madd_epi16(a, b))
 #endif
 typedef struct { int byte, lq, out; uint32_t kinds, col; } LnBits;    // the byte, when encoding; how far the match is to be trusted; 256 + the byte that is ruled out, or 0; what else selects weights
-#ifdef MX_SIMD
+#ifdef MX_ANY
 #define N16(f) {f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8), f(9), f(10), f(11), f(12), f(13), f(14), f(15)}
 #define DEEP(k) ((k) < 2 ? 0 : (k) < 4 ? 1 : (k) < 8 ? 2 : 3)
 #define TWICE(k) (0x0101 * (k))
@@ -645,6 +751,85 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
     #undef VV
     const __m512 to = _mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(sum, _mm512_set1_ps(177.445678f)), _mm512_set1_ps(2047.0f)), _mm512_set1_ps(-2047.0f));      // as mx_squash
     _mm512_store_si512(place, _mm512_add_epi32(_mm512_cvttps_epi32(to), _mm512_set1_epi32(2048)));
+#elif defined MX_HALF
+    // As above, each vector in two halves: the first has the nodes of the first three bits, the second those of the last. [2]: which half.
+    const __m256i one32 = _mm256_castps_si256(_mm256_set1_ps(1.0f));
+    const __m256i *const PLACE = (const __m256i *)LN_PLACE, *const DEEP = (const __m256i *)LN_DEEP, *const not = (const __m256i *)LN_LANE.way[no];
+    __m256i in[8][2];
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; i++) {
+#pragma GCC unroll 2
+        for (int f = 0; f < 2; f++) {
+            __m256i y[2];
+#pragma GCC unroll 2
+            for (int j = 0; j < 2; j++) {
+                const __m256 p1 = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(_mm256_cvtepu16_epi32(_mm_load_si128((const __m128i *)m->row[2 * i + j] + f)), 4)), _mm256_set1_ps(0.5f));
+                y[j] = _mm256_srai_epi32(_mm256_sub_epi32(_mm256_castps_si256(p1), _mm256_castps_si256(_mm256_sub_ps(_mm256_set1_ps(4096.0f), p1))), 13);
+            }
+            in[i][f] = _mm256_blend_epi16(y[0], _mm256_slli_epi32(y[1], 16), 0xaa);
+        }
+    }
+    const __m128i i15 = _mm_set1_epi8(15), i16 = _mm_set1_epi8(16), of1 = _mm_packs_epi16(ln_lanes(l->on1), _mm_setzero_si128()), of2 = _mm_packs_epi16(ln_lanes(l->on2), _mm_setzero_si128());
+    __m128i n1, n2;
+    if (!half) {
+        n1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(l->b1, 4), i15), i16); n2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(l->b2, 4), i15), i16);
+        n1 = _mm_and_si128(n1, of1); n2 = _mm_and_si128(n2, of2);
+    } else {
+        const __m128i h = _mm_set1_epi8((char)(first << 4)), hi = _mm_set1_epi8((char)0xf0);
+        n1 = _mm_and_si128(_mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(l->b1, hi), h), of1), _mm_or_si128(_mm_and_si128(l->b1, i15), i16));
+        n2 = _mm_and_si128(_mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(l->b2, hi), h), of2), _mm_or_si128(_mm_and_si128(l->b2, i15), i16));
+    }
+    int32_t y1[4] __attribute__((aligned(16))), y2[4] __attribute__((aligned(16)));
+    _mm_store_si128((__m128i *)y1, l->y1); _mm_store_si128((__m128i *)y2, l->y2);
+    int16_t of[2][8] __attribute__((aligned(16)));           // two contexts' half bytes in each
+    _mm_store_si128((__m128i *)of[0], n1); _mm_store_si128((__m128i *)of[1], n2);
+    const __m256i alike = _mm256_load_si256((const __m256i *)LN_ALIKE), start = _mm256_load_si256((const __m256i *)LN_START), next = _mm256_load_si256((const __m256i *)LN_NEXT), none = _mm256_setzero_si256();
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; i++) {
+        const __m256i B1 = _mm256_set1_epi16(of[0][i]), B2 = _mm256_set1_epi16(of[1][i]);
+        const __m256i k1 = _mm256_cmpeq_epi8(_mm256_and_si256(B1, alike), start), k2 = _mm256_andnot_si256(k1, _mm256_cmpeq_epi8(_mm256_and_si256(B2, alike), start));
+        const __m256i neg = _mm256_or_si256(_mm256_and_si256(k1, _mm256_cmpeq_epi8(_mm256_and_si256(B1, next), none)), _mm256_and_si256(k2, _mm256_cmpeq_epi8(_mm256_and_si256(B2, next), none)));
+        const __m256i Y1 = _mm256_set1_epi32(y1[i]), Y2 = _mm256_set1_epi32(y2[i]);
+#pragma GCC unroll 2
+        for (int f = 0; f < 2; f++) {
+            #define WIDE(x) _mm256_cvtepi8_epi16(f ? _mm256_extracti128_si256(x, 1) : _mm256_castsi256_si128(x))
+            const __m256i y = _mm256_or_si256(_mm256_and_si256(WIDE(k1), Y1), _mm256_and_si256(WIDE(k2), Y2)), sign = WIDE(neg);
+            #undef WIDE
+            in[4 + i][f] = _mm256_sub_epi16(_mm256_xor_si256(y, sign), sign);
+        }
+    }
+    __m256i W[8][2], q[4][2];
+    __m256 d[4][2], V[4][2];
+#pragma GCC unroll 2
+    for (int f = 0; f < 2; f++) {
+        __m256i to[4], to2[4];                               // two sums of each, as the processor adds several at once
+#pragma GCC unroll 8
+        for (int i = 0; i < 8; i++) {
+            W[i][f] = _mm256_load_si256((const __m256i *)w[i] + f);
+            if (near) W[i][f] = _mm256_blendv_epi8(W[i][f], _mm256_load_si256((const __m256i *)wn[i] + f), not[f]);
+            __m256i *const t = i & 1 ? to2 : to;
+            const __m256i a = _mm256_madd_epi16(in[i][f], W[i][f]);
+            t[0] = i < 2 ? a : _mm256_add_epi32(t[0], a);
+#pragma GCC unroll 3
+            for (int s = 1; s < 4; s++) {
+                const __m256i b4 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)u[s - 1][i]));
+                const __m256i e = _mm256_madd_epi16(in[i][f], f ? _mm256_shuffle_epi32(b4, 0xff) : _mm256_shuffle_epi8(b4, PLACE[0]));
+                t[s] = i < 2 ? e : _mm256_add_epi32(t[s], e);
+            }
+        }
+#pragma GCC unroll 4
+        for (int s = 0; s < 4; s++) {
+            const __m256i a = _mm256_srai_epi32(_mm256_add_epi32(to[s], to2[s]), 1);
+            q[s][f] = _mm256_max_epi32(_mm256_min_epi32(a, _mm256_set1_epi32(96468992)), _mm256_set1_epi32(-96468992));
+            d[s][f] = _mm256_mul_ps(_mm256_cvtepi32_ps(q[s][f]), _mm256_set1_ps(0x1p-23f));
+            V[s][f] = _mm256_load_ps(v[s] + 8 * f);
+        }
+        #define VV(s) _mm256_mul_ps(near ? _mm256_blendv_ps(V[s][f], _mm256_permutevar_ps(_mm256_broadcast_ps((const __m128 *)vn[s]), DEEP[f]), _mm256_castsi256_ps(not[f])) : V[s][f], d[s][f])
+        const __m256 sum = _mm256_add_ps(_mm256_add_ps(VV(0), VV(2)), _mm256_add_ps(VV(1), VV(3)));
+        #undef VV
+        const __m256 most = _mm256_max_ps(_mm256_min_ps(_mm256_mul_ps(sum, _mm256_set1_ps(177.445678f)), _mm256_set1_ps(2047.0f)), _mm256_set1_ps(-2047.0f));
+        _mm256_store_si256((__m256i *)place + f, _mm256_add_epi32(_mm256_cvttps_epi32(most), _mm256_set1_epi32(2048)));
+    }
 #else
     int16_t in[16][16];
     int32_t dq[4][16];
@@ -731,6 +916,72 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
         const __m512i t3 = _mm512_mask_mov_epi16(t, on, t2);
         _mm256_store_si256((__m256i *)m->row[2 * i], _mm512_castsi512_si256(t3)); _mm256_store_si256((__m256i *)m->row[2 * i + 1], _mm512_extracti64x4_epi64(t3, 1));
     }
+#elif defined MX_HALF
+    (void)way;
+    const __m256i pick = _mm256_load_si256((const __m256i *)LN_LANE.pick[h]);
+    #define PICK(x) _mm256_blend_epi32(_mm256_permutevar8x32_epi32((x)[0], pick), _mm256_permutevar8x32_epi32((x)[1], pick), 0x88)      // the numbers of its 4 nodes, twice
+    #define PAIR(a, b) _mm256_blend_epi32(PICK(a), PICK(b), 0xf0)
+    const __m256i twice = _mm256_broadcastsi128_si256(coded == 7 ? _mm_setr_epi8(0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, -1, -1, -1, -1) : _mm_setr_epi8(0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13));
+    const __m256 one = _mm256_set1_ps(1.0f), is = _mm256_broadcast_ps((const __m128 *)LN_LANE.is[h]);
+    const __m128 evs = _mm_setr_ps(ev[0], ev[1], ev[2], ev[3]);
+    __m256i dq[2], er[2];                                    // of the first two sets of weights, and of the others
+#pragma GCC unroll 2
+    for (int g = 0; g < 2; g++) {
+        dq[g] = PAIR(q[2 * g], q[2 * g + 1]);
+        const __m256 od = _mm256_castsi256_ps(_mm256_add_epi32(dq[g], one32)), pq = _mm256_div_ps(od, _mm256_add_ps(od, one));
+        er[g] = _mm256_shuffle_epi8(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_sub_ps(is, pq), _mm256_set1_ps(rate))), twice);
+    }
+    const __m256i first4 = _mm256_permute2x128_si256(er[0], er[0], 0), ways[2] = {_mm256_load_si256((const __m256i *)LN_LANE.way[h]), coded == 7 ? _mm256_setzero_si256() : _mm256_load_si256((const __m256i *)LN_LANE.way[h] + 1)};
+    const __m256 ev8 = _mm256_set_m128(evs, evs);
+#pragma GCC unroll 2
+    for (int f = 0; f < 2; f++) {
+        const __m256i e0 = _mm256_and_si256(f ? _mm256_shuffle_epi32(first4, 0xff) : _mm256_permutevar8x32_epi32(first4, DEEP[0]), ways[f]);
+        const __m256 eV = _mm256_and_ps(_mm256_permutevar_ps(ev8, DEEP[f]), _mm256_castsi256_ps(ways[f]));
+        if (near) {
+            const __m256i far = _mm256_andnot_si256(not[f], e0), by = _mm256_and_si256(not[f], e0);
+#pragma GCC unroll 8
+            for (int i = 0; i < 8; i++) {
+                __m256i *const a = (__m256i *)w[i] + f, *const b = (__m256i *)wn[i] + f;
+                _mm256_store_si256(a, _mm256_adds_epi16(_mm256_load_si256(a), _mm256_mulhrs_epi16(in[i][f], far))); _mm256_store_si256(b, _mm256_adds_epi16(_mm256_load_si256(b), _mm256_mulhrs_epi16(in[i][f], by)));
+            }
+            const __m256 eF = _mm256_andnot_ps(_mm256_castsi256_ps(not[f]), eV);
+#pragma GCC unroll 4
+            for (int s = 0; s < 4; s++) _mm256_store_ps(v[s] + 8 * f, _mm256_fmadd_ps(d[s][f], eF, V[s][f]));
+        } else {
+#pragma GCC unroll 8
+            for (int i = 0; i < 8; i++) _mm256_store_si256((__m256i *)w[i] + f, _mm256_adds_epi16(W[i][f], _mm256_mulhrs_epi16(in[i][f], e0)));
+#pragma GCC unroll 4
+            for (int s = 0; s < 4; s++) _mm256_store_ps(v[s] + 8 * f, _mm256_fmadd_ps(d[s][f], eV, V[s][f]));
+        }
+    }
+    if (near) {
+        const __m256i same = _mm256_broadcastsi128_si256(_mm_cmpgt_epi32(_mm_set1_epi32(__builtin_popcount(way & notway)), _mm_setr_epi32(0, 1, 2, 3)));      // its first nodes
+#pragma GCC unroll 2
+        for (int g = 0; g < 2; g++) {
+            float *const to = vn[0] + 8 * g;
+            const __m256 a = _mm256_load_ps(to);
+            _mm256_store_ps(to, _mm256_blendv_ps(a, _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(dq[g]), _mm256_set1_ps(0x1p-23f)), ev8, a), _mm256_castsi256_ps(same)));
+        }
+    }
+    const __m256i errs[3] = {_mm256_permute2x128_si256(er[0], er[0], 0x11), _mm256_permute2x128_si256(er[1], er[1], 0), _mm256_permute2x128_si256(er[1], er[1], 0x11)};
+#pragma GCC unroll 4
+    for (int i = 0; i < 4; i++) {
+        const __m256i x2 = PAIR(in[2 * i], in[2 * i + 1]);
+#pragma GCC unroll 3
+        for (int s = 0; s < 3; s++) { __m256i *const a = (__m256i *)u[s][2 * i]; _mm256_store_si256(a, _mm256_adds_epi16(_mm256_load_si256(a), _mm256_mulhrs_epi16(x2, errs[s]))); }
+    }
+    #undef PAIR
+    #undef PICK
+    const __m256i lower = _mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0), all2 = _mm256_load_si256((const __m256i *)LN_LANE.way2[h]), on = coded == 7 ? _mm256_and_si256(all2, lower) : all2;
+    const __m256i aim = _mm256_load_si256((const __m256i *)LN_LANE.aim[h]), i15w = _mm256_set1_epi16(15), low = _mm256_load_si256((const __m256i *)LN_RATE2[0]), high = _mm256_load_si256((const __m256i *)LN_RATE2[1]);
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; i++) {
+        __m256i *const at = (__m256i *)m->row[i];
+        const __m256i t = _mm256_load_si256(at), n = _mm256_and_si256(t, i15w), o = _mm256_srli_epi16(t, 4);
+        const __m256i r = _mm256_or_si256(_mm256_shuffle_epi8(low, _mm256_or_si256(n, _mm256_set1_epi16((short)0x8000))), _mm256_shuffle_epi8(high, _mm256_or_si256(_mm256_slli_epi16(n, 8), _mm256_set1_epi16(0x80))));
+        const __m256i to2 = _mm256_add_epi16(o, _mm256_mulhrs_epi16(_mm256_sub_epi16(aim, o), r));
+        _mm256_store_si256(at, _mm256_blendv_epi8(t, _mm256_or_si256(_mm256_slli_epi16(to2, 4), _mm256_min_epi16(_mm256_add_epi16(n, _mm256_set1_epi16(1)), i15w)), on));
+    }
 #else
     for (int z = 0; z < 4; z++) {
         const int at = (16 | h) >> (4 - z), is = h >> (3 - z) & 1, by = notway >> at & 1;
@@ -755,13 +1006,22 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
 }
 
 // ---- what is learned
-#ifdef MX_SIMD
+#ifdef MX_ANY
 // The probabilities of these bytes' bits, after `byte`: each bit up to the first that differs was right, and that one was wrong.
 LN_IN __m128i ln_judge(__m128i p, __m128i b, __m256i byte, uint32_t on) {
+#ifdef MX_SIMD
     const __m256i P = _mm256_cvtepu16_epi32(p), j = _mm256_min_epi32(_mm256_lzcnt_epi32(_mm256_slli_epi32(_mm256_xor_si256(_mm256_cvtepu8_epi32(b), byte), 24)), _mm256_set1_epi32(8));   // bits alike
     __m256i q = _mm256_add_epi32(P, _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(_mm256_set1_epi32(65535), P), j), 6));
     q = _mm256_mask_sub_epi32(q, _mm256_cmplt_epi32_mask(j, _mm256_set1_epi32(8)), q, _mm256_srli_epi32(q, 6));
     return _mm256_cvtepi32_epi16(_mm256_mask_mov_epi32(P, (__mmask8)on, q));
+#else
+    const __m256i P = _mm256_cvtepu16_epi32(p), x = _mm256_xor_si256(_mm256_cvtepu8_epi32(b), byte);
+    const __m256i top = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_add_epi32(x, x), _mm256_set1_epi32(1)))), 23), j = _mm256_sub_epi32(_mm256_set1_epi32(135), top);     // bits alike
+    __m256i q = _mm256_add_epi32(P, _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(_mm256_set1_epi32(65535), P), j), 6));
+    q = _mm256_sub_epi32(q, _mm256_and_si256(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), j), _mm256_srli_epi32(q, 6)));
+    q = _mm256_blendv_epi8(P, q, ln_lanes32(on));
+    return _mm_packus_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+#endif
 }
 #else
 static uint16_t ln_judge(uint32_t p, int b, int byte) {
@@ -773,10 +1033,15 @@ static uint16_t ln_judge(uint32_t p, int b, int byte) {
 #endif
 // How far each context was right with `byte`; spelled: whether its bits were coded, for which the bits' probabilities count.
 LN_IN void ln_runs(const LnKnown *l, int byte, uint32_t ok, const int spelled) {
-#ifdef MX_SIMD
+#ifdef MX_ANY
     const __m256i B = _mm256_set1_epi32(byte);
+#ifdef MX_SIMD
     const __m128i by = _mm_srli_epi16(_mm_xor_si128(l->whole, _mm_maskz_set1_epi16((__mmask8)ok, -1)), LN_WR);   // to 65535, or to 0
     const __m128i w = _mm_mask_mov_epi16(l->whole, (__mmask8)l->any, _mm_mask_add_epi16(_mm_sub_epi16(l->whole, by), (__mmask8)ok, l->whole, by));
+#else
+    const __m128i good = ln_lanes(ok), by = _mm_srli_epi16(_mm_xor_si128(l->whole, good), LN_WR);
+    const __m128i w = _mm_blendv_epi8(l->whole, _mm_blendv_epi8(_mm_sub_epi16(l->whole, by), _mm_add_epi16(l->whole, by), good), ln_lanes(l->any));
+#endif
     const __m128i o = spelled ? ln_judge(l->one, l->b1, B, l->on1) : l->one, t = spelled ? ln_judge(l->two, l->b2, B, l->on2) : l->two;
     const __m128i a = _mm_unpacklo_epi16(w, o), b = _mm_unpackhi_epi16(w, o), e = _mm_unpacklo_epi16(t, t), f = _mm_unpackhi_epi16(t, t);
     const __m128i g[4] = {_mm_unpacklo_epi32(a, e), _mm_unpackhi_epi32(a, e), _mm_unpacklo_epi32(b, f), _mm_unpackhi_epi32(b, f)};
@@ -794,10 +1059,17 @@ LN_IN void ln_runs(const LnKnown *l, int byte, uint32_t ok, const int spelled) {
 // The entries after `byte`: once more the same, or else it takes the last one's place.
 LN_IN void ln_remember(Ln *m, const LnSoon *q, const LnKnown *l, int byte, uint32_t ok, const int list) {
     const uint32_t *const at = q->o[0];
+#ifdef MX_ANY
 #ifdef MX_SIMD
     __m256i e = _mm256_or_si256(_mm256_or_si256(_mm256_set1_epi32(byte), _mm256_slli_epi32(_mm256_and_si256(l->e, _mm256_set1_epi32(255)), 8)), _mm256_mask_mov_epi32(_mm256_set1_epi32(2 << 16), (__mmask8)l->any, _mm256_set1_epi32(3 << 16)));
     e = _mm256_mask_add_epi32(e, (__mmask8)ok, l->e, _mm256_maskz_set1_epi32(_mm256_cmplt_epi32_mask(l->e, _mm256_set1_epi32(30 << 16)), 2 << 16));
     if (list != LN_TEXT) e = _mm256_mask_sub_epi8(e, 0x33333333, e, _mm256_load_si256((const __m256i *)q->rel));
+#else
+    const __m256i two = _mm256_set1_epi32(2 << 16);
+    __m256i e = _mm256_or_si256(_mm256_or_si256(_mm256_set1_epi32(byte), _mm256_slli_epi32(_mm256_and_si256(l->e, _mm256_set1_epi32(255)), 8)), _mm256_add_epi32(two, _mm256_and_si256(ln_lanes32(l->any), _mm256_set1_epi32(1 << 16))));
+    e = _mm256_blendv_epi8(e, _mm256_add_epi32(l->e, _mm256_and_si256(_mm256_cmpgt_epi32(_mm256_set1_epi32(30 << 16), l->e), two)), ln_lanes32(ok));
+    if (list != LN_TEXT) e = _mm256_sub_epi8(e, _mm256_load_si256((const __m256i *)q->rel));
+#endif
     e = _mm256_or_si256(e, l->check);
     #define FOUR(j, v) do { const __m128i u_ = v; m->last[at[j]] = (uint32_t)_mm_cvtsi128_si32(u_); m->last[at[j + 1]] = (uint32_t)_mm_extract_epi32(u_, 1); m->last[at[j + 2]] = (uint32_t)_mm_extract_epi32(u_, 2); m->last[at[j + 3]] = (uint32_t)_mm_extract_epi32(u_, 3); } while (0)
     FOUR(0, _mm256_castsi256_si128(e)); FOUR(4, _mm256_extracti128_si256(e, 1));
@@ -865,7 +1137,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
     Coder local = *coder, *const c = &local;
     local.dec = dec;
     m->y.buf = buf;
-    const int64_t again = dec ? 0 : m->paused;
+    const int64_t again = m->paused;
     if (!from && !again) m->y.beat = 4;
     if (list == LN_TEXT && !from && !again) {
         m->y.count = code(c, !dec && ar_share(buf, n) >= LN_COUNT, 2048);
@@ -899,7 +1171,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
     for (; i < n; i++) {
         if (!(i & 255)) {
             if (dec ? coder_over(c) : c->o > m->most) break;
-            if (!dec && i >= m->pause) { memcpy(m->held, soon, sizeof soon); m->paused = i; break; }
+            if (i >= m->pause && i > from) { memcpy(m->held, soon, sizeof soon); m->paused = i; break; }
             const volatile float part = MX_COOL / (float)(MX_COOL + i), more = LN_LR1 * part;   // rounded step by step (volatile): fused, they would differ from one build to another
             m->lr = (list == LN_TEXT ? LN_LR : LN_LRB) + more;
         }
@@ -937,7 +1209,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
         else {
             if (hit == 0) { if (hint == cand) pb = 0; l.on1 &= ~yes; }
             const LnBits bits = {byte, pb ? 1 + (len >= 7) : 0, hit == 0 ? cand | 256 : 0, q->by1, q->by2};
-#ifdef MX_SIMD
+#ifdef MX_ANY
             l.y1 = ln_odds(l.one); l.y2 = ln_odds(l.two);
 #else
             for (int k = 0; k < 8; k++) { l.y1[k] = ln_odds(l.one[k]); l.y2[k] = ln_odds(l.two[k]); }

@@ -1,0 +1,365 @@
+-- What a number in a table should be: prototype/fast/forecast.h, float by float, and the digits of floats: `tk_float` of token.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.forecast.types use Parts, Row, Said, Spot, Squares, TENS
+from Rattle.lists.specs use by, get, getf, listed, minus, per, plus
+use Rattle.lists.specs as lists
+pub from Rattle.waves.specs use put
+from Rattle.waves.specs use O, ONE, at, float, whole, ◌⊕◌, ◌⊖◌, ◌⊗◌, ◌⊘◌
+use Rattle.waves.specs as waves
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Bits use to_bits
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary32, binary64, is_nan, with_sign
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub abs : Float → Float
+abs = with_sign false
+
+abbrev pub TINY : Float
+TINY = float 118622047889322841
+
+abbrev pub ROOT : Float
+ROOT = float 4609047870845172685
+
+abbrev pub LN_2 : Float
+LN_2 = float 4604418534313441775
+
+abbrev pub PER_LN_2 : Float
+PER_LN_2 = float 4609176140021203710
+
+abbrev pub HALF : Float
+HALF = float 4602678819172646912
+
+abbrev pub KEEP : Float
+KEEP = float 4607092346807469998
+
+abbrev pub HUGE : Float
+HUGE = float 5055640609639927018
+
+abbrev pub LARGE : Float
+LARGE = float 4936209963552724370
+
+abbrev pub FAR : Float
+FAR = float 4831355200913801216
+
+abbrev pub QUARTER : Float
+QUARTER = float 4598175219545276416
+
+abbrev pub SIXTEENTH : Float
+SIXTEENTH = float 4589168020290535424
+
+abbrev pub HAIR : Float
+HAIR = float 4472406533629990549
+
+-- ---- numbers
+
+unfoldable pub single : List Float → ℕ → Float
+single l i = getf l i
+
+unfoldable pub longer : Float → Float
+longer x = rounded binary64 x
+
+unfoldable pub shorter : Float → Float
+shorter x = rounded binary32 x
+
+-- All that is no number has the same bits.
+unfoldable pub bits_of : Float → ℕ
+bits_of x = cond (is_nan x) 9221120237041090560 (to_bits binary64 x)
+
+unfoldable pub short_bits : Float → ℕ
+short_bits x = cond (is_nan x) 2143289344 (to_bits binary32 x)
+
+-- The first terms of the series that gives a logarithm.
+unfoldable pub logs : ℕ → Float → Float
+logs zero s = ONE ⊘ whole (pos 17)
+logs (suc i) s = logs i s ⊗ s ⊕ ONE ⊘ whole (pos 15 -ℤ pos 2 *ℤ pos i)
+
+unfoldable pub logarithm : Float → ℤ → Float
+logarithm m e = let t = (m ⊖ ONE) ⊘ (m ⊕ ONE) in whole e ⊗ LN_2 ⊕ whole (pos 2) ⊗ t ⊗ logs 8 (t ⊗ t)
+
+unfoldable pub log : Float → Float
+log v =
+    let b = bits_of (abs v) in
+    let m = float (b % 4503599627370496 + 4607182418800017408) in
+    let e = pos (b / 4503599627370496) -ℤ pos 1023 in
+    cond (not (lt TINY (abs v))) O (cond (lt ROOT m) (logarithm (m ⊗ HALF) (e +ℤ pos 1)) (logarithm m e))
+
+-- 11! over 11, over 10 and so on, i times.
+unfoldable pub over : ℕ → ℕ
+over zero = 39916800
+over (suc i) = over i / (11 - i)
+
+unfoldable pub exps : ℕ → Float → Float
+exps zero r = ONE ⊘ whole (pos 39916800)
+exps (suc i) r = exps i r ⊗ r ⊕ ONE ⊘ of_int binary64 (pos (over (suc i)))
+
+unfoldable pub exp : Float → Float
+exp x =
+    let k = float_as_signed 32 (x ⊗ PER_LN_2 ⊕ cond (lt x O) (waves.minus HALF) HALF) in
+    exps 11 (x ⊖ whole k ⊗ LN_2) ⊗ float (unsigned 64 (k +ℤ pos 1023) % 2048 * 4503599627370496)
+
+-- ---- least squares
+
+unfoldable pub zeros : ℕ → List Float
+zeros n = replicate n O
+
+unfoldable pub both : List Float → List Float → ℕ → Float
+both a b k = at a k ⊗ at b k ⊕ at a (k + 8) ⊗ at b (k + 8)
+
+unfoldable pub dot : List Float → List Float → Float
+dot a b = ((both a b 0 ⊕ both a b 4) ⊕ (both a b 1 ⊕ both a b 5)) ⊕ ((both a b 2 ⊕ both a b 6) ⊕ (both a b 3 ⊕ both a b 7))
+
+unfoldable pub ask : Squares → Float
+ask q = dot q.w q.x
+
+unfoldable pub gained : ℕ → List Float → List Float → ℕ → Float → List Float
+gained zero g p i x = g
+gained (suc k) g p i x = let h = gained k g p i x in put h k (at h k ⊕ at p (i * 16 + k) ⊗ x)
+
+-- An input that is there for the first time knows nothing yet.
+unfoldable pub met : Squares → ℕ → Squares
+met q i =
+    let x = at q.x i in cond (eq (at q.p (i * 17)) O && ne x O) (record q { p = put q.p (i * 17) (whole (pos 1000) ⊘ (x ⊗ x)) }) q
+
+unfoldable pub gains_to : ℕ → ℕ → Squares → Squares × List Float
+gains_to zero used q = (q, zeros 16)
+gains_to (suc i) used q = let r = gains_to i used q in let m = met r.0 i in (m, gained used r.1 m.p i (at r.0.x i))
+
+unfoldable pub gains : ℕ → Squares → Squares × List Float
+gains used q = gains_to used used q
+
+unfoldable pub shifted : ℕ → List Float → List Float → Float → List Float
+shifted zero w g e = w
+shifted (suc k) w g e = let h = shifted k w g e in put h k (at h k ⊕ at g k ⊗ e)
+
+unfoldable pub narrowed : ℕ → List Float → List Float → ℕ → Float → Float → List Float
+narrowed zero p g i up over = p
+narrowed (suc k) p g i up over = let h = narrowed k p g i up over in put h (i * 16 + k) (at h (i * 16 + k) ⊗ up ⊖ at g k ⊗ over ⊗ at g i)
+
+unfoldable pub all_narrowed : ℕ → ℕ → List Float → List Float → Float → Float → List Float
+all_narrowed zero used p g up over = p
+all_narrowed (suc i) used p g up over = narrowed used (all_narrowed i used p g up over) g i up over
+
+unfoldable pub ready : Squares → Squares
+ready q =
+    let r = cond (eqb q.n 0) (record q { p = zeros 256; w = zeros 16 }) q in record r { n = min (r.n + 1) 4294967295 }
+
+unfoldable pub lesson : ℕ → Squares → List Float → Float → Squares
+lesson used q g y =
+    let d = KEEP ⊕ dot q.x g in
+    let e = (y ⊖ ask q) ⊘ d in
+    let up = ONE ⊘ KEEP in
+    cond ((not (lt O d) || not (lt d HUGE)) || not (lt (abs e) HUGE)) (record q { n = 0 })
+      (record q { w = shifted 16 q.w g e; p = all_narrowed used used q.p g up (up ⊘ d) })
+
+unfoldable pub learn : ℕ → Squares → Float → Squares
+learn used q y = let r = gains used (ready q) in lesson used r.0 r.1 y
+
+-- ---- the forecasts
+
+unfoldable pub unlearned : Squares
+unlearned = record { p = zeros 256; w = zeros 16; x = zeros 16; n = 0 }
+
+unfoldable pub empty : Spot
+empty =
+    record { sums = unlearned; logs = unlearned; v0 = O; v1 = O; v2 = O; mean = O; err = replicate 5 (lists.float 0); n = 0; wide = false }
+
+unfoldable pub fresh : Row
+fresh = record { change = zeros 14; log = zeros 14; n = 0 }
+
+unfoldable pub inputs : Float → Float → List Float → List Float
+inputs a b l = ([ a ] ++ [ b ]) ++ listed (at l) 14
+
+unfoldable pub sane : Float → Float → Float
+sane v last = cond (lt (abs v) LARGE) v last
+
+unfoldable pub grown : Spot → Float
+grown p =
+    let y = ask p.logs in
+    cond ((ltb 2 p.logs.n && ne p.v0 O) && le (abs y) (whole (pos 60))) (cond (lt p.v0 O) (waves.minus (exp y)) (exp y)) p.v0
+
+-- The best of the first k.
+unfoldable pub bests : ℕ → List Float → ℕ
+bests zero err = 0
+bests (suc k) err =
+    let b = bests k err in cond (ltb 0 k && lt (single err k) (by (single err b) (lists.float 1063675494))) k b
+
+unfoldable pub best_of : Spot → ℕ
+best_of p = cond (ltb 3 p.n) (bests 5 p.err) 0
+
+unfoldable pub nexts : ℕ → List Float → ℕ → ℕ
+nexts zero err best = cond (eqb best 0) 1 0
+nexts (suc k) err best =
+    let n = nexts k err best in cond ((ltb 0 k && not (eqb k best)) && lt (single err k) (single err n)) k n
+
+unfoldable pub next_to : Spot → ℕ → ℕ
+next_to p best = cond (ltb 3 p.n) (nexts 5 p.err best) (nexts 0 p.err best)
+
+unfoldable pub asked : Spot → Row → Spot
+asked p r =
+    record p {
+      sums = record p.sums { x = inputs (p.v0 ⊖ p.v1) (p.mean ⊖ p.v0) r.change }; logs = record p.logs { x = inputs (log p.v0) ONE r.log }
+    }
+
+unfoldable pub five : Spot → List Float
+five p =
+    let v0 = p.v0 in
+    let line = whole (pos 2) ⊗ v0 ⊖ p.v1 in
+    let curve = whole (pos 3) ⊗ v0 ⊖ whole (pos 3) ⊗ p.v1 ⊕ p.v2 in
+    let sum = cond (ltb 2 p.sums.n) (v0 ⊕ ask p.sums) v0 in
+    [ v0, sane line v0, sane curve v0, sane sum v0, sane (grown p) v0 ]
+
+unfoldable pub say : Spot → Row → Spot × Said
+say p r = let q = asked p r in (q, record { say = five q; best = best_of q; next = next_to q (best_of q) })
+
+unfoldable pub pushed : Float → List Float → List Float
+pushed v l = [ v ] ++ listed (at l) 13
+
+unfoldable pub push : Row → Float → Float → Row
+push r change log = record { change = pushed change r.change; log = pushed log r.log; n = min (r.n + 1) 4294967295 }
+
+unfoldable pub next : Spot → Float → Spot
+next p v =
+    let some = cond (ltb 0 p.n) ((v ⊖ p.mean) ⊗ float (cond (ltb p.n 8) 4598175219545276416 4589168020290535424)) v in
+    record p {
+      mean = p.mean ⊕ some; v2 = cond (ltb 1 p.n) p.v1 v; v1 = cond (ltb 0 p.n) p.v0 v; v0 = v; n = cond (ltb p.n 1000) (p.n + 1) p.n
+    }
+
+unfoldable pub passed : Spot → Row → Float → Spot × Row
+passed p r v = (next p v, push r (cond (ltb 0 p.n) (v ⊖ p.v0) O) (log v))
+
+unfoldable pub erred : Float → Float → ℕ → Float
+erred err off n =
+    let rate = cond (ltb n 2) (lists.float 1065353216) (cond (ltb n 7) (per (lists.float 1065353216) (lists.whole (pos n))) (lists.float 1041865114)) in
+    let t = shorter (cond (lt off FAR) off FAR) in
+    let most = plus (by (lists.whole (pos 8)) err) (lists.float 897988541) in
+    plus err (by (minus (cond (ltb 8 n && lt most t) most t) err) rate)
+
+unfoldable pub off_by : Spot → Said → Float → ℕ → Float
+off_by p s v k = erred (single p.err k) (abs (v ⊖ at s.say k)) p.n
+
+unfoldable pub errors : Spot → Said → Float → List Float
+errors p s v = listed (off_by p s v) 5
+
+unfoldable pub widened : Spot → Row → Said → Float → Spot
+widened p r s v = record p { err = errors p s v; wide = p.wide || ltb 6 r.n }
+
+unfoldable pub taught_sums : ℕ → Spot → Float → Spot
+taught_sums used p y =
+    cond (ltb p.n 12 || lt (abs y) (whole (pos 10) ⊗ (longer (single p.err 0) ⊕ HAIR))) (record p { sums = learn used p.sums y }) p
+
+unfoldable pub taught_logs : ℕ → Spot → Float → Float → Spot
+taught_logs used p v log = cond (ne v O && ne p.v0 O) (record p { logs = learn used p.logs log }) p
+
+unfoldable pub taught : Spot → Float → Float → Float → Spot
+taught p v y log =
+    let used = cond p.wide 16 8 in cond (ltb 2 p.n) (taught_logs used (taught_sums used p y) v log) p
+
+unfoldable pub seen : Spot → Row → Said → Float → Spot × Row
+seen p r s v =
+    let y = cond (ltb 0 p.n) (v ⊖ p.v0) O in (next (taught (widened p r s v) v y (log v)) v, push r y (log v))
+
+-- ---- floats of 32 bits
+
+unfoldable pub ten : ℕ → Float
+ten i = float (get TENS i)
+
+abbrev pub led : List ℕ → ℕ
+led [] = 0
+led (d ∷ ds) = cond (eqb d 48) (suc (led ds)) 0
+
+unfoldable pub amount_on : List ℕ → ℕ → ℕ
+amount_on [] v = v
+amount_on (d ∷ ds) v = amount_on ds (((v * 10 % 2 ^ 64 + d) % 2 ^ 64 + (2 ^ 64 - 48)) % 2 ^ 64)
+
+unfoldable pub amount : List ℕ → ℕ → ℕ
+amount digits from = amount_on (drop from digits) 0
+
+unfoldable pub taken_apart : List ℕ → ℕ → ℕ → Option Parts
+taken_apart digits from whole =
+    let v = (amount digits from * 100 % 2 ^ 64 + 49) % 2 ^ 64 in
+    let bits = short_bits (shorter (of_int binary64 (pos v) ⊘ ten (length digits - whole + 2))) in
+    let e = bits / 8388608 % 256 in
+    cond (ltb e 110 || ltb 183 e) None (Some (record { m = bits % 8388608 + 8388608; up = e - 150; down = 150 - e }))
+
+abbrev pub Fits : Parts → Type 0
+Fits p = (p.m < 16777216) × (p.up ≤ 33) × (p.down ≤ 40)
+
+unfoldable pub scaled : Parts → ℕ → ℕ
+scaled p k = p.m * 10 ^ k * 2 ^ p.up
+
+-- What x / unit, or q, is next to if its last digits, which `ten` cuts off, are 0. At the same distance, the even one.
+unfoldable pub nearest : ℕ → ℕ → ℕ → ℕ → ℕ
+nearest q ten x unit =
+    let rest = q % ten * unit + x % unit in
+    let middle = ten * unit in
+    cond (ltb middle (rest * 2) || eqb (rest * 2) middle && eqb (q / ten % 2) 1) (q / ten + 1) (q / ten)
+
+unfoldable pub beyond : ℕ → ℕ → ℕ → Bool → Bool
+beyond y x half whole = ltb (cond (whole && ltb y x) (half / 2) half) (cond (ltb x y) (y - x) (x - y))
+
+unfoldable pub fewest_on : ℕ → Parts → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ → ℕ × ℕ
+fewest_on zero p q half x j best = best
+fewest_on (suc f) p q half x j best =
+    let unit = 2 ^ p.down in
+    let c = nearest q (10 ^ j) x unit in
+    cond (ltb 0 j && beyond (c * 10 ^ j * unit) x half (eqb p.m 8388608)) best (fewest_on f p q half x (suc j) (c % 2 ^ 64, 17 - j))
+
+unfoldable pub fewest : Parts → ℕ → ℕ → ℕ × ℕ
+fewest p k x = let q = x / 2 ^ p.down % 2 ^ 64 in fewest_on 9 p q (10 ^ k * 2 ^ p.up / 2 ^ 30) x 0 (q, 17)
+
+unfoldable pub laid_on : ℕ → ℕ → List ℕ → List ℕ
+laid_on zero v out = out
+laid_on (suc i) v out = laid_on i (v / 10) (set out i (v % 10))
+
+unfoldable pub laid : ℕ → ℕ → List ℕ
+laid size v = laid_on size v (replicate size 0)
+
+unfoldable pub fitted : ℕ → ℕ → Option ℕ
+fitted q k =
+    cond (leb 100000000000000000 q) (cond (eqb k 0) None (Some (k - 1)))
+      (cond (ltb q 10000000000000000) (cond (eqb k 21) None (Some (k + 1))) (Some k))
+
+unfoldable pub trimmed : ℕ → ℕ → ℕ × ℕ
+trimmed zero v = (v, 0)
+trimmed (suc d) v = cond (eqb (v % 10) 0) (trimmed d (v / 10)) (v, suc d)
+
+unfoldable pub follows : List ℕ → List ℕ → Bool
+follows out [] = true
+follows [] (d ∷ ds) = false
+follows (o ∷ os) (d ∷ ds) = cond (eqb (o + 48) d) (follows os ds) false
+
+unfoldable pub after_point : Parts → ℕ → List ℕ
+after_point p k =
+    let r = fewest p k (scaled p k) in
+    let more = leb (10 ^ r.1) r.0 in
+    let t = trimmed r.1 (cond more (r.0 / 10) r.0) in
+    let high = cond more 18 17 in
+    cond ((ltb (high + 3) k || leb (t.1 + k) high) || ltb (17 + k) high) [] (laid (t.1 + k - high) t.0)
+
+unfoldable pub far : ℕ → ℕ → ℕ → Bool
+far n first before =
+    (((ltb 17 (n - first) || ltb 20 (n - before)) || eqb first n) || ltb (first + 17) before) || ltb (before + 4) first
+
+unfoldable pub agreed : List ℕ → List ℕ → List ℕ
+agreed out digits = cond (follows out digits) out []
+
+unfoldable pub refitted : Parts → Option ℕ → List ℕ → List ℕ
+refitted p None digits = []
+refitted p (Some k) digits = agreed (after_point p k) digits
+
+unfoldable pub settled_as : Option Parts → ℕ → List ℕ → List ℕ
+settled_as None k digits = []
+settled_as (Some p) k digits = refitted p (fitted (scaled p k / 2 ^ p.down % 2 ^ 64) k) digits
+
+unfoldable pub settled : List ℕ → ℕ → List ℕ
+settled digits before =
+    let first = led digits in
+    cond (far (length digits) first before) [] (settled_as (taken_apart digits first before) (17 + first - before) (drop before digits))

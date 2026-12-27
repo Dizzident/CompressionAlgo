@@ -101,7 +101,7 @@ static __attribute__((always_inline)) inline void bi_run(Coder *coder, uint8_t *
             float *w = m->w[near];
             uint32_t at[BI_N] __attribute__((aligned(32)));
             int dx;
-#ifdef MX_SIMD
+#ifdef MX_ANY
             __m256i h = _mm256_setzero_si256();
 #pragma GCC unroll 10
             for (int r = 0; r < BI_ROWS; r++) h = _mm256_add_epi32(h, _mm256_mullo_epi32(_mm256_and_si256(_mm256_set1_epi32((int)v[r]), _mm256_load_si256((const __m256i *)BI_MASK[r])), _mm256_set1_epi32((int)BI_MUL[r])));
@@ -133,7 +133,7 @@ static __attribute__((always_inline)) inline void bi_run(Coder *coder, uint8_t *
             dx = dx < -2047 ? -2047 : dx > 2047 ? 2047 : dx;
             const int p = squash(dx), bit = code(c, byte >> (7 - k) & 1, p);
             const float e = (float)((bit << 12) - p) * lr;
-#ifdef MX_SIMD
+#ifdef MX_ANY
             _mm256_store_ps(w, _mm256_fmadd_ps(x, _mm256_set1_ps(e), vw));
             const __m256i d = _mm256_mullo_epi32(_mm256_sub_epi32(_mm256_set1_epi32(bit ? 65535 : 0), p16), _mm256_i32gather_epi32(m->rate, cnt, 4));
             __m256i np = _mm256_add_epi32(p16, _mm256_srai_epi32(_mm256_add_epi32(d, _mm256_set1_epi32(1 << 14)), 15));

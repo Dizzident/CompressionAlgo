@@ -1,0 +1,87 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `films_trial CASES OUT` restores the films in CASES. Each has in front how many bytes it gives and how many its notes have, in 4 bytes each, and how much
+//! memory it may take, in 8. What lies between the frames, and frames that were packed in another way, may only be stored as they are.
+//! OUT gets a byte 1, how many bytes of the notes were read, in 4 bytes, and the bytes for each, or a byte 0 if it's refused.
+
+use films::{film, frames, gaps, part, planes, put_frame, takes, woven};
+use reading::next;
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize | (d[i + 1] as usize) << 8 | (d[i + 2] as usize) << 16 | (d[i + 3] as usize) << 24
+}
+
+/// n bytes that are stored.
+fn stored(r: &[u8], n: usize) -> Option<Vec<u8>> {
+    let (path, i) = next(r, 0);
+    if path != 0 || i > r.len() || r.len() - i < n {
+        return None;
+    }
+    Some(r[i..i + n].to_vec())
+}
+
+/// What lies between the frames.
+fn rest(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)> {
+    if n == 0 {
+        return Some((Vec::new(), at));
+    }
+    let (m, i) = next(r, at);
+    if m == 0 || i > r.len() || m > (r.len() - i) as u64 {
+        return None;
+    }
+    let e = i + m as usize;
+    Some((stored(&r[i..e], n)?, e))
+}
+
+fn restore(r: &[u8], n: usize, most: u64) -> Option<(Vec<u8>, usize)> {
+    let (count, i) = planes(r, 0)?;
+    if count == 0 {
+        return rest(r, i, n);
+    }
+    let (f, i) = film(r, i, count, n)?;
+    if takes(&f.sizes) > most {
+        return None;
+    }
+    let end = i + f.order.packed;
+    let d = &r[i..end];
+    let mut out = vec![0u8; n];
+    for t in 0..f.order.coded.len() {
+        let c = f.order.coded[t];
+        if c.other {
+            let b = stored(part(d, c.at, c.end), f.bytes as usize)?;
+            put_frame(&f, t, &b, &mut out);
+        }
+    }
+    if !frames(&f, d, &mut out) {
+        return None;
+    }
+    let (g, i) = gaps(r, end, &f, n as u32)?;
+    let (a, i) = rest(r, i, g.other as usize)?;
+    let (b, i) = if g.sound { rest(r, i, g.heard as usize)? } else { (Vec::new(), i) };
+    woven(&f, &g, &a, &b, n as u32, &mut out);
+    Some((out, i))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let d = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        let (n, notes) = (four(&d, i), four(&d, i + 4));
+        let most = four(&d, i + 8) as u64 + ((four(&d, i + 12) as u64) << 32);
+        match restore(&d[i + 16..i + 16 + notes], n, most) {
+            None => out.push(0),
+            Some((b, e)) => {
+                out.push(1);
+                out.extend_from_slice(&(e as u32).to_le_bytes());
+                out.extend_from_slice(&b);
+            }
+        }
+        i += 16 + notes;
+    }
+    fs::write(&args[2], &out).unwrap();
+}

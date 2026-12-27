@@ -1,0 +1,820 @@
+-- The tree over the bytes that `shape` makes of the lengths of their codes: `tree-named` says that each byte that has a code can be told by it, if the codes
+-- take up all that there is, or if there is only one, or none.
+--
+-- The codes come in order, so the tree fills up from the left. That is said of trees without places (`Twig`); then the arrays of `shape` are such a tree.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, done
+from Rattle.choices.specs.Writing use Reach, reach-bind, reach-done, reach-less
+from Rattle.recent.specs use
+    Growing, barred, by_three, deeper, down, first, get, grew, grow, hashed, layers, leaf, leaves, num, seed, shape, shut, sprout, tree_spot, turn
+from Rattle.recent.specs.Writing use Gives, Named, reach-three
+from Rattle.recent.types use Memory, Past, Shape, Shut
+from RattleGenerated.Prelude use Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from native.Decide use ℕ_discrete
+from native.Nat use add-mul, div-add-mod, div-div-eq-div-mul, le_of_mul-le-mul_right, mod-eq_of_lt, mod-lt, mul_assoc, pow-add, pow-le-pow_right, pow-suc, pow-succ'
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- trees that fill up from the left
+
+pub data Twig : Type 0 where
+  hole : Twig
+  tip : ℕ → Twig
+  fork : Twig → Twig → Twig
+
+abbrev pub forks : Twig → ℕ
+forks hole = 0
+forks (tip b) = 0
+forks (fork y z) = suc (forks y + forks z)
+
+abbrev pub tips : Twig → ℕ
+tips hole = 0
+tips (tip b) = 1
+tips (fork y z) = tips y + tips z
+
+abbrev pub In : ℕ → Twig → Type 0
+In b hole = ⊥
+In b (tip c) = b ≡ c
+In b (fork y z) = In b y ⊎ In b z
+
+-- How many places r levels down are under tips.
+abbrev pub much : ℕ → Twig → ℕ
+much r hole = 0
+much r (tip b) = 2 ^ r
+much zero (fork y z) = 0
+much (suc r) (fork y z) = much r y + much r z
+
+-- That there are no more than r levels, and that nothing stands to the right of a hole.
+abbrev pub Left : ℕ → Twig → Type 0
+Left r hole = ⊤
+Left r (tip b) = ⊤
+Left zero (fork y z) = ⊥
+Left (suc r) (fork y z) = Left r y × Left r z × ((much r y ≡ 2 ^ r) ⊎ (z ≡ hole))
+
+pub twice : (r : ℕ) → 2 ^ suc r ≡ 2 ^ r + 2 ^ r
+twice r = omega (pow-suc 2 r)
+
+pub some-room : (r : ℕ) → 0 < 2 ^ r
+some-room zero = omega
+some-room (suc r) = omega (twice r, some-room r)
+
+pub much-most : (r : ℕ) (x : Twig) → much r x ≤ 2 ^ r
+much-most r hole = omega
+much-most r (tip b) = omega
+much-most zero (fork y z) = omega
+much-most (suc r) (fork y z) = omega (twice r, much-most r y, much-most r z)
+
+-- A tree that is full has one tip more than forks.
+pub full-forks : (r : ℕ) (x : Twig) → much r x ≡ 2 ^ r → Left r x → suc (forks x) ≡ tips x
+full-forks r hole e h = absurd (omega (e, some-room r))
+full-forks r (tip b) e h = refl
+full-forks zero (fork y z) e h = absurd h
+full-forks (suc r) (fork y z) e h =
+    let ey : much r y ≡ 2 ^ r = omega (e, twice r, much-most r y, much-most r z) in
+    let ez : much r z ≡ 2 ^ r = omega (e, twice r, much-most r y, much-most r z) in
+    omega (full-forks r y ey h.0, full-forks r z ez h.1)
+
+-- One level further down.
+pub deeper-much : (r : ℕ) (x : Twig) → Left r x → much (suc r) x ≡ much r x * 2
+deeper-much r hole h = omega
+deeper-much r (tip b) h = omega (twice r)
+deeper-much zero (fork y z) h = absurd h
+deeper-much (suc r) (fork y z) h = omega (deeper-much r y h.0, deeper-much r z h.1)
+
+pub deeper-left : (r : ℕ) (x : Twig) → Left r x → Left (suc r) x
+deeper-left r hole h = tt
+deeper-left r (tip b) h = tt
+deeper-left zero (fork y z) h = absurd h
+deeper-left (suc r) (fork y z) h =
+    ( deeper-left r y h.0
+    , deeper-left r z h.1
+    , elim h.2 [ inl e ↦ inl (let e' : much (suc r) y ≡ 2 ^ suc r = omega (deeper-much r y h.0, e, twice r) in e') | inr e ↦ inr e ] )
+
+-- Bit r of a code.
+abbrev pub way : ℕ → ℕ → ℕ
+way r c = c / 2 ^ r % 2
+
+-- The tree with byte b where the lower r bits of c lead.
+abbrev pub graft : ℕ → ℕ → ℕ → Twig → Twig
+graft zero c b x = tip b
+graft (suc r) c b hole = cond (eqb (way r c) 0) (fork (graft r c b hole) hole) (fork hole (graft r c b hole))
+graft (suc r) c b (tip a) = tip a
+graft (suc r) c b (fork y z) = cond (eqb (way r c) 0) (fork (graft r c b y) z) (fork y (graft r c b z))
+
+pub lower-bits : (c r : ℕ) → c % 2 ^ suc r ≡ way r c * 2 ^ r + c % 2 ^ r
+lower-bits c r =
+    let q = c / 2 ^ r in
+    let half : c / 2 ^ suc r ≡ q / 2 = ap (λ x. c / x) (pow-suc 2 r) ∙ sym (div-div-eq-div-mul c (2 ^ r) 2) in
+    let all : 2 ^ suc r * (q / 2) + c % 2 ^ suc r ≡ c = ap (λ x. 2 ^ suc r * x + c % 2 ^ suc r) (sym half) ∙ div-add-mod c (2 ^ suc r) in
+    let two : 2 ^ suc r * (q / 2) ≡ 2 ^ r * (q / 2) + 2 ^ r * (q / 2) = ap (λ x. x * (q / 2)) (twice r) ∙ omega in
+    let parts : 2 ^ r * q ≡ 2 ^ r * (q / 2) + 2 ^ r * (q / 2) + 2 ^ r * (q % 2) = ap (λ x. 2 ^ r * x) (let e : q ≡ q / 2 + q / 2 + q % 2 = omega in e) ∙ omega in
+    omega (all, two, parts, div-add-mod c (2 ^ r))
+
+-- Where the next code goes: to the left, where nothing is on the right yet, or to the right of what is full.
+pub sides :
+    (r c : ℕ) (y z : Twig) → ((much r y ≡ 2 ^ r) ⊎ (z ≡ hole)) → much r y + much r z ≡ c % 2 ^ suc r →
+      ((way r c ≡ 0) × (much r y ≡ c % 2 ^ r) × (z ≡ hole)) ⊎ ((way r c ≡ 1) × (much r y ≡ 2 ^ r) × (much r z ≡ c % 2 ^ r))
+sides r c y z alt e = go (way r c) refl
+  where
+    P : ℕ
+    P = 2 ^ r
+    low : c % P < P
+    low = mod-lt c (some-room r)
+    go : (w : ℕ) → way r c ≡ w → ((way r c ≡ 0) × (much r y ≡ c % P) × (z ≡ hole)) ⊎ ((way r c ≡ 1) × (much r y ≡ P) × (much r z ≡ c % P))
+    go zero is =
+        let sum : c % 2 ^ suc r ≡ c % P = lower-bits c r ∙ ap (λ w. w * P + c % P) is ∙ omega in
+        elim alt [
+          | inl full ↦ absurd (omega (e, sum, full, low))
+          | inr none ↦ let nil : much r z ≡ 0 = ap (much r) none in inl (is, omega (e, sum, nil), none)
+          ]
+    go (suc zero) is =
+        let sum : c % 2 ^ suc r ≡ P + c % P = lower-bits c r ∙ ap (λ w. w * P + c % P) is ∙ omega in
+        elim alt [
+          | inl full ↦ inr (is, full, omega (e, sum, full))
+          | inr none ↦ let nil : much r z ≡ 0 = ap (much r) none in inr (is, omega (e, sum, nil, much-most r y), omega (e, sum, nil, much-most r y))
+          ]
+    go (suc (suc w)) is = absurd (omega (is, mod-lt (c / P) {m = 2} omega))
+
+-- What a graft leaves and adds.
+abbrev pub Grown : ℕ → ℕ → Twig → Twig → Type 0
+Grown r b x x' =
+    (much r x' ≡ suc (much r x)) × Left r x' × (tips x' ≡ suc (tips x)) × (forks x ≤ forks x') × (forks x' ≤ forks x + r) × ((a : ℕ) → In a x' → In a x ⊎ (a ≡ b)) × In b x'
+      × ((a : ℕ) → In a x → In a x')
+
+grown-fork :
+    (r c b : ℕ) (y z : Twig) → Left (suc r) (fork y z) → much r y + much r z ≡ c % 2 ^ suc r →
+      ((x : Twig) → Left r x → much r x ≡ c % 2 ^ r → Grown r b x (graft r c b x)) →
+      Grown (suc r) b (fork y z) (cond (eqb (way r c) 0) (fork (graft r c b y) z) (fork y (graft r c b z)))
+        × (forks (cond (eqb (way r c) 0) (fork (graft r c b y) z) (fork y (graft r c b z))) ≤ forks (fork y z) + r)
+grown-fork r c b y z h e one = go (sides r c y z h.2 e)
+  where
+    To : Bool → Twig
+    To t = cond t (fork (graft r c b y) z) (fork y (graft r c b z))
+    go : ((way r c ≡ 0) × (much r y ≡ c % 2 ^ r) × (z ≡ hole)) ⊎ ((way r c ≡ 1) × (much r y ≡ 2 ^ r) × (much r z ≡ c % 2 ^ r)) → Grown (suc r) b (fork y z) (To (eqb (way r c) 0)) × (forks (To (eqb (way r c) 0)) ≤ forks (fork y z) + r)
+    go (inl at) =
+        let g = one y h.0 at.1 in
+        let t : true ≡ eqb (way r c) 0 = grind only (at.0) in
+        subst (λ t. Grown (suc r) b (fork y z) (To t) × (forks (To t) ≤ forks (fork y z) + r)) t
+          (( omega g.0, (g.1, h.1, inr at.2), omega g.2, omega g.3, omega g.4
+          , λ a i. elim i [ inl i ↦ elim (g.5 a i) [ inl i ↦ inl (inl i) | inr e ↦ inr e ] | inr i ↦ inl (inr i) ], inl g.6, λ a i. elim i [ inl i ↦ inl (g.7 a i) | inr i ↦ inr i ] ), omega g.4)
+    go (inr at) =
+        let g = one z h.1 at.2 in
+        let t : false ≡ eqb (way r c) 0 = grind only (at.0) in
+        subst (λ t. Grown (suc r) b (fork y z) (To t) × (forks (To t) ≤ forks (fork y z) + r)) t
+          (( omega g.0, (h.0, g.1, inl at.1), omega g.2, omega g.3, omega g.4
+          , λ a i. elim i [ inl i ↦ inl (inl i) | inr i ↦ elim (g.5 a i) [ inl i ↦ inl (inr i) | inr e ↦ inr e ] ], inr g.6, λ a i. elim i [ inl i ↦ inl i | inr i ↦ inr (g.7 a i) ] ), omega g.4)
+
+pub grown : (r c b : ℕ) (x : Twig) → Left r x → much r x ≡ c % 2 ^ r → Grown r b x (graft r c b x)
+grown zero c b hole h e = (omega, tt, omega, omega, omega, λ a i. inr i, refl, λ a i. absurd i)
+grown zero c b (tip a) h e = absurd (omega e)
+grown zero c b (fork y z) h e = absurd h
+grown (suc r) c b hole h e =
+    let all = grown-fork r c b hole hole (tt, tt, inr refl) e (grown r c b) in
+    let g = all.0 in
+    (g.0, g.1, g.2, omega, omega all.1, λ a i. elim (g.5 a i) [ inl i ↦ elim i [ inl i ↦ inl i | inr i ↦ inl i ] | inr e ↦ inr e ], g.6, λ a i. absurd i)
+grown (suc r) c b (tip a) h e = absurd (omega (e, mod-lt c (some-room (suc r))))
+grown (suc r) c b (fork y z) h e = (grown-fork r c b y z h e (grown r c b)).0
+
+-- ---- trees in arrays
+
+-- That place i of the kids leads to such a tree, whose forks are the nodes from `lo` on, the left ones first.
+abbrev pub Is : Shape → ℕ → ℕ → Twig → Type 0
+Is t i lo hole = 256 ≤ get t.kids i
+Is t i lo (tip b) = (get t.kids i ≡ 256 + b) × (get t.over b ≡ i / 2)
+Is t i lo (fork y z) = (get t.kids i ≡ lo) × (get t.above lo ≡ i / 2) × Is t (lo * 2) (suc lo) y × Is t (lo * 2 + 1) (suc lo + forks y) z
+
+abbrev pub Below : Shape → ℕ → Twig → Twig → Type 0
+Below t lo y z = Is t (lo * 2) (suc lo) y × Is t (lo * 2 + 1) (suc lo + forks y) z
+
+abbrev pub Sized : Shape → Type 0
+Sized t = (length t.kids ≡ 512) × (length t.above ≡ 256) × (length t.over ≡ 256)
+
+-- That nothing stands in node m yet or in any after it.
+abbrev pub Blank : Shape → ℕ → Type 0
+Blank t m = (j : ℕ) → m * 2 ≤ j → j < 512 → 256 ≤ get t.kids j
+
+-- That the nodes before `top` stay as they are, but for the kid in place s and the place of byte b.
+abbrev pub Same : Shape → Shape → ℕ → ℕ → ℕ → Type 0
+Same t u s top b =
+    ((j : ℕ) → (j ≡ s → ⊥) → j < top * 2 → get u.kids j ≡ get t.kids j) × ((j : ℕ) → j < top → get u.above j ≡ get t.above j)
+      × ((a : ℕ) → (a ≡ b → ⊥) → get u.over a ≡ get t.over a)
+
+pub kept :
+    (x : Twig) (t u : Shape) (s top b i lo : ℕ) → Same t u s top b → (In b x → ⊥) → (i ≡ s → ⊥) → s < lo * 2 → i < top * 2 → lo + forks x ≤ top → Is t i lo x → Is u i lo x
+kept hole t u s top b i lo same new other before in' le is = omega (is, same.0 i other in')
+kept (tip a) t u s top b i lo same new other before in' le is = (same.0 i other in' ∙ is.0, same.2 a (λ e. new (sym e)) ∙ is.1)
+kept (fork y z) t u s top b i lo same new other before in' le is =
+    ( same.0 i other in' ∙ is.0
+    , same.1 lo (omega le) ∙ is.1
+    , kept y t u s top b (lo * 2) (suc lo) same (λ h. new (inl h)) (λ e. absurd (omega (e, before))) (omega before) (omega le) (omega le) is.2
+    , kept z t u s top b (lo * 2 + 1) (suc lo + forks y) same (λ h. new (inr h)) (λ e. absurd (omega (e, before))) (omega before) (omega le) (omega le) is.3 )
+
+-- ---- one step
+
+pub turn-way : (code l d k : ℕ) → d + suc k ≡ l → l ≤ 15 → turn code l d ≡ way k code
+unfolding turn
+turn-way code l d k e le =
+    let left : l - d - 1 ≡ k = omega e in
+    let small : cond (ltb k 31) k 31 ≡ k = grind only (e, le) in ap (λ x. code / 2 ^ cond (ltb x 31) x 31 % 2) left ∙ ap (λ x. code / 2 ^ x % 2) small
+
+-- `grew` with the bit and the two questions apart.
+stepped : (d b n w : ℕ) → Bool → Bool → Shape × ℕ → (Shape × ℕ) × ℕ
+stepped d b n w new last t =
+    let i = n * 2 + w in
+    let u : Shape × ℕ = cond new (sprout t.0 n w (d + 1) t.1, t.1 % 65536 + 1) t in
+    cond last ((record t.0 { kids = set t.0.kids i (256 + b); over = set t.0.over b n }, t.1), n) (u, get u.0.kids i)
+
+grew-is :
+    (d b code l n w : ℕ) (new last : Bool) (t : Shape × ℕ) → turn code l d ≡ w → leb 256 (get t.0.kids (n * 2 + w)) ≡ new → eqb (d + 1) l ≡ last →
+      grew d b code l n t ≡ stepped d b n w new last t
+unfolding grew stepped
+grew-is d b code l n w new last t e e' e'' =
+    ap (λ w. stepped d b n w (leb 256 (get t.0.kids (n * 2 + w))) (eqb (d + 1) l) t) e ∙ ap (λ x. stepped d b n w x (eqb (d + 1) l) t) e' ∙ ap (λ x. stepped d b n w new x t) e''
+
+-- What a graft makes of a tree that is in place i.
+abbrev pub After : Shape → ℕ → ℕ → ℕ → Twig → Shape × ℕ → Type 0
+After t i lo b x u = Is u.0 i lo x × (u.1 ≡ lo + forks x) × Sized u.0 × Blank u.0 u.1 × Same t u.0 i lo b
+
+abbrev pub SlotSim : ℕ → Type 0
+SlotSim k =
+    (d b code l n m : ℕ) (t : Shape) (lo : ℕ) (x : Twig) → d + suc k ≡ l → l ≤ 15 → b < 256 → n < lo → m ≡ lo + forks x → lo + forks (graft k code b x) ≤ 255 → Left k x →
+      much k x ≡ code % 2 ^ k → Is t (n * 2 + way k code) lo x → Sized t → Blank t m → (In b x → ⊥) →
+      After t (n * 2 + way k code) lo b (graft k code b x) (grow (suc k) d b code l n (t, m))
+
+slot-last : SlotSim zero
+unfolding grow stepped
+slot-last d b code l n m t lo hole e le low in' is few h full at sized blank new =
+    let w = way zero code in
+    let i = n * 2 + w in
+    let g = grew-is d b code l n w (leb 256 (get t.kids i)) true (t, m) (turn-way code l d zero e le) refl (let q : eqb (d + 1) l ≡ true = grind only (e) in q) in
+    let u : Shape = record t { kids = set t.kids i (256 + b); over = set t.over b n } in
+    let r : grow 1 d b code l n (t, m) ≡ (u, m) = ap (λ (g : (Shape × ℕ) × ℕ). g.0) g in
+    let w2 : w < 2 = mod-lt (code / 2 ^ zero) {m = 2} omega in
+    let i5 : i < lo * 2 = omega (in', w2) in
+    subst (λ v. After t i lo b (tip b) v) (sym r)
+      ( (get_or-set_same t.kids i (256 + b) 0 (omega (sized.0, i5, few)), get_or-set_same t.over b n 0 (omega (sized.2, low)) ∙ omega w2)
+      , omega is
+      , (length-set t.kids i (256 + b) ∙ sized.0, sized.1, length-set t.over b n ∙ sized.2)
+      , λ j from to. omega (blank j from to, get_or-set-ne t.kids i j (256 + b) 0 (λ e. omega (e, from, is, i5)))
+      , (λ j other to. get_or-set-ne t.kids i j (256 + b) 0 (λ e. other (sym e)), λ j to. refl, λ a other. get_or-set-ne t.over b a n 0 (λ e. other (sym e))) )
+slot-last d b code l n m t lo (tip a) e le low in' is few h full at sized blank new = absurd (omega full)
+slot-last d b code l n m t lo (fork y z) e le low in' is few h full at sized blank new = absurd h
+
+wider : (t v : Shape) (s top b i lo : ℕ) → lo * 2 ≤ s → lo < top → Same t v s top b → Same t v i lo b
+wider t v s top b i lo far more same = (λ j other to. same.0 j (λ e. omega (e, far, to)) (omega (to, more)), λ j to. same.1 j (omega (to, more)), same.2)
+
+chained : (t u v : Shape) (s top b : ℕ) → Same t u s top b → Same u v s top b → Same t v s top b
+chained t u v s top b one two = (λ j other to. two.0 j other to ∙ one.0 j other to, λ j to. two.1 j to ∙ one.1 j to, λ a other. two.2 a other ∙ one.2 a other)
+
+-- One more bit below a fork. The first one is in place 512, where there is nothing.
+inner :
+    (k : ℕ) → SlotSim k → (d b code l i m : ℕ) (t : Shape) (lo : ℕ) (y z : Twig) → d + suc k ≡ l → l ≤ 15 → b < 256 → (i < lo * 2) ⊎ (512 ≤ i) → m ≡ lo + forks (fork y z) →
+      lo + forks (graft (suc k) code b (fork y z)) ≤ 255 → Left (suc k) (fork y z) → much (suc k) (fork y z) ≡ code % 2 ^ suc k → Is t i lo (fork y z) → Sized t → Blank t m →
+      (In b (fork y z) → ⊥) → After t i lo b (graft (suc k) code b (fork y z)) (grow (suc k) d b code l lo (t, m))
+inner k one d b code l i m t lo y z e le low in' is few h full at sized blank new = go (sides k code y z h.2 full)
+  where
+    V : Shape × ℕ
+    V = grow (suc k) d b code l lo (t, m)
+    To : Bool → Twig
+    To t = cond t (fork (graft k code b y) z) (fork y (graft k code b z))
+    stay : Sized V.0 → (s top : ℕ) → lo * 2 ≤ s → lo < top → ((i ≡ s → ⊥) → i < top * 2 → get V.0.kids i ≡ get t.kids i) → get V.0.kids i ≡ get t.kids i
+    stay size s top far more same = elim in' [
+      | inl lt ↦ same (λ e. omega (e, lt, far)) (omega (lt, more))
+      | inr ge ↦ get_or-eq_default V.0.kids 0 (omega (size.0, ge)) ∙ sym (get_or-eq_default t.kids 0 (omega (sized.0, ge)))
+      ]
+    go : ((way k code ≡ 0) × (much k y ≡ code % 2 ^ k) × (z ≡ hole)) ⊎ ((way k code ≡ 1) × (much k y ≡ 2 ^ k) × (much k z ≡ code % 2 ^ k)) → After t i lo b (To (eqb (way k code) 0)) V
+    go (inl to) =
+        let q : true ≡ eqb (way k code) 0 = grind only (to.0) in
+        let few' : lo + forks (To true) ≤ 255 = subst (λ q. lo + forks (To q) ≤ 255) (sym q) few in
+        let none : forks z ≡ 0 = ap forks to.2 in
+        let s : lo * 2 + way k code ≡ lo * 2 = omega to.0 in
+        let r : After t (lo * 2) (suc lo) b (graft k code b y) V =
+              subst (λ s. After t s (suc lo) b (graft k code b y) V) s
+                (one d b code l lo m t (suc lo) y e le low omega (omega (is, none)) (omega few') h.0 to.1 (subst (λ s. Is t s (suc lo) y) (sym s) at.2) sized blank (λ i. new (inl i))) in
+        let right : Is V.0 (lo * 2 + 1) (suc lo + forks (graft k code b y)) z =
+              subst (Is V.0 (lo * 2 + 1) (suc lo + forks (graft k code b y))) (sym to.2)
+                (let was : 256 ≤ get t.kids (lo * 2 + 1) = subst (Is t (lo * 2 + 1) (suc lo + forks y)) to.2 at.3 in omega (was, r.4.0 (lo * 2 + 1) (λ e. omega e) omega)) in
+        subst (λ q. After t i lo b (To q) V) q
+          ( (stay r.2 (lo * 2) (suc lo) omega omega (r.4.0 i) ∙ at.0, r.4.1 lo omega ∙ at.1, r.0, right), omega (r.1, none), r.2, r.3
+          , wider t V.0 (lo * 2) (suc lo) b i lo omega omega r.4 )
+    go (inr to) =
+        let q : false ≡ eqb (way k code) 0 = grind only (to.0) in
+        let few' : lo + forks (To false) ≤ 255 = subst (λ q. lo + forks (To q) ≤ 255) (sym q) few in
+        let s : lo * 2 + way k code ≡ lo * 2 + 1 = omega to.0 in
+        let r : After t (lo * 2 + 1) (suc lo + forks y) b (graft k code b z) V =
+              subst (λ s. After t s (suc lo + forks y) b (graft k code b z) V) s
+                (one d b code l lo m t (suc lo + forks y) z e le low omega (omega is) (omega few') h.1 to.2 (subst (λ s. Is t s (suc lo + forks y) z) (sym s) at.3) sized blank
+                  (λ i. new (inr i))) in
+        subst (λ q. After t i lo b (To q) V) q
+          ( ( stay r.2 (lo * 2 + 1) (suc lo + forks y) omega omega (r.4.0 i) ∙ at.0, r.4.1 lo omega ∙ at.1
+            , kept y t V.0 (lo * 2 + 1) (suc lo + forks y) b (lo * 2) (suc lo) r.4 (λ i. new (inl i)) (λ e. omega e) omega omega omega at.2, r.0 )
+          , omega r.1, r.2, r.3, wider t V.0 (lo * 2 + 1) (suc lo + forks y) b i lo omega omega r.4 )
+
+slot-more : (k : ℕ) → SlotSim k → SlotSim (suc k)
+unfolding grow stepped sprout
+slot-more k one d b code l n m t lo hole e le low in' is few h full at sized blank new =
+    let w = way (suc k) code in
+    let i = n * 2 + w in
+    let w2 : w < 2 = mod-lt (code / 2 ^ suc k) {m = 2} omega in
+    let i5 : i < lo * 2 = omega (in', w2) in
+    let some : 1 ≤ forks (graft (suc k) code b hole) = grind in
+    let low' : lo ≤ 254 = omega (few, some) in
+    let m' : m % 65536 ≡ lo = grind only (is, low') in
+    let g = grew-is d b code l n w true false (t, m) (turn-way code l d (suc k) e le) (let q : leb 256 (get t.kids i) ≡ true = grind only (at) in q)
+              (let q : eqb (d + 1) l ≡ false = grind only (e) in q) in
+    let u = sprout t n w (d + 1) m in
+    let kid : get u.kids i ≡ lo = get_or-set_same t.kids i (m % 65536) 0 (omega (sized.0, i5, low')) ∙ m' in
+    let blank' : Blank u (suc lo) = λ j from to. omega (blank j (omega (is, from)) to, get_or-set-ne t.kids i j (m % 65536) 0 (λ e. omega (e, from, i5))) in
+    let above : get u.above lo ≡ i / 2 =
+          (let is' : m ≡ lo = omega is in ap (λ x. get (set t.above x n) lo) is') ∙ get_or-set_same t.above lo n 0 (omega (sized.1, low')) ∙ omega w2 in
+    let holes : Blank t lo = λ j from to. blank j (omega (is, from)) to in
+    let fork' : Is u i lo (fork hole hole) =
+          ( kid, above, omega (holes (lo * 2) omega (omega low'), get_or-set-ne t.kids i (lo * 2) (m % 65536) 0 (λ e. omega (e, i5)))
+          , omega (holes (lo * 2 + 1) omega (omega low'), get_or-set-ne t.kids i (lo * 2 + 1) (m % 65536) 0 (λ e. omega (e, i5))) ) in
+    let sized' : Sized u = (length-set t.kids i (m % 65536) ∙ sized.0, length-set t.above m n ∙ sized.1, sized.2) in
+    let same' : Same t u i lo b =
+          (λ j other to. get_or-set-ne t.kids i j (m % 65536) 0 (λ e. other (sym e)), λ j to. get_or-set-ne t.above m j n 0 (λ e. omega (e, to, is)), λ a other. refl) in
+    let r = inner k one (suc d) b code l i (suc lo) u lo hole hole (omega e) le low (inl i5) omega few (tt, tt, inr refl) full fork' sized' blank' (λ i. elim i [ inl i ↦ i | inr i ↦ i ]) in
+    let step : (grew d b code l n (t, m)) ≡ ((u, suc lo), lo) =
+          g ∙ ap (λ x. ((u, x), get u.kids i)) (let q : m % 65536 + 1 ≡ suc lo = omega m' in q) ∙ ap (λ x. ((u, suc lo), x)) kid in
+    subst (λ (g : (Shape × ℕ) × ℕ). After t i lo b (graft (suc k) code b hole) (grow (suc k) (suc d) b code l g.1 g.0)) (sym step)
+      (r.0, r.1, r.2, r.3, chained t u (grow (suc k) (suc d) b code l lo (u, suc lo)).0 i lo b same' r.4)
+slot-more k one d b code l n m t lo (tip a) e le low in' is few h full at sized blank new = absurd (omega (full, mod-lt code (some-room (suc k))))
+slot-more k one d b code l n m t lo (fork y z) e le low in' is few h full at sized blank new =
+    let w = way (suc k) code in
+    let i = n * 2 + w in
+    let w2 : w < 2 = mod-lt (code / 2 ^ suc k) {m = 2} omega in
+    let some : 1 ≤ forks (graft (suc k) code b (fork y z)) = grind in
+    let g = grew-is d b code l n w false false (t, m) (turn-way code l d (suc k) e le) (let q : leb 256 (get t.kids i) ≡ false = grind only (at.0, few, some) in q)
+              (let q : eqb (d + 1) l ≡ false = grind only (e) in q) in
+    let r = inner k one (suc d) b code l i m t lo y z (omega e) le low (inl (omega (in', w2))) is few h full at sized blank new in
+    let step : grew d b code l n (t, m) ≡ ((t, m), lo) = g ∙ ap (λ x. ((t, m), x)) at.0 in
+    subst (λ (g : (Shape × ℕ) × ℕ). After t i lo b (graft (suc k) code b (fork y z)) (grow (suc k) (suc d) b code l g.1 g.0)) (sym step) r
+
+pub slot : (k : ℕ) → SlotSim k
+slot zero = slot-last
+slot (suc k) = slot-more k (slot k)
+
+-- ---- all the codes, on trees without places
+
+abbrev pub one : ℕ → ℕ → ℕ
+one x l = cond (eqb x l) 1 0
+
+-- How many of k bytes from b on have a code of l bits.
+abbrev pub some : List ℕ → (k b l : ℕ) → ℕ
+some len zero b l = 0
+some len (suc k) b l = one (get len b) l + some len k (suc b) l
+
+abbrev pub leaf' : List ℕ → (l b : ℕ) → Twig × ℕ → Twig × ℕ
+leaf' len l b s = cond (eqb (get len b) l) (graft l s.1 b s.0, suc s.1) s
+
+abbrev pub leaves' : List ℕ → (k b l : ℕ) → Twig × ℕ → Twig × ℕ
+leaves' len zero b l s = s
+leaves' len (suc k) b l s = leaves' len k (suc b) l (leaf' len l b s)
+
+abbrev pub layers' : List ℕ → (k l : ℕ) → Twig × ℕ → Twig × ℕ
+layers' len zero l s = s
+layers' len (suc k) l s = layers' len k (suc l) (leaves' len 256 0 l (s.0, s.1 * 2))
+
+-- That a byte's turn was before byte b at length l.
+abbrev pub Past' : List ℕ → (l b a : ℕ) → Type 0
+Past' len l b a = (a < 256) × (1 ≤ get len a) × ((get len a < l) ⊎ ((get len a ≡ l) × (a < b)))
+
+abbrev pub Held : List ℕ → (l b : ℕ) → Twig × ℕ → Type 0
+Held len l b s =
+    Left l s.0 × (much l s.0 ≡ s.1) × (forks s.0 ≤ 1 + 15 * tips s.0) × ((a : ℕ) → In a s.0 → Past' len l b a) × ((a : ℕ) → Past' len l b a → In a s.0)
+
+leaf-held :
+    (len : List ℕ) (l b : ℕ) (s : Twig × ℕ) → 1 ≤ l → l ≤ 15 → b < 256 → Held len l b s → s.1 + one (get len b) l ≤ 2 ^ l →
+      Held len l (suc b) (leaf' len l b s) × ((leaf' len l b s).1 ≡ s.1 + one (get len b) l) × (tips (leaf' len l b s).0 ≡ tips s.0 + one (get len b) l)
+        × (forks s.0 ≤ forks (leaf' len l b s).0)
+leaf-held len l b s from to low h room = go (eqb (get len b) l) refl
+  where
+    To : Bool → Twig × ℕ
+    To t = cond t (graft l s.1 b s.0, suc s.1) s
+    go :
+        (t : Bool) → eqb (get len b) l ≡ t →
+          Held len l (suc b) (To (eqb (get len b) l)) × ((To (eqb (get len b) l)).1 ≡ s.1 + one (get len b) l) × (tips (To (eqb (get len b) l)).0 ≡ tips s.0 + one (get len b) l)
+            × (forks s.0 ≤ forks (To (eqb (get len b) l)).0)
+    go true is =
+        let its : get len b ≡ l = grind only (is) in
+        let small : s.1 < 2 ^ l = omega (ap (λ (t : Bool). s.1 + cond t 1 0) is, room) in
+        let g = grown l s.1 b s.0 h.0 (h.1 ∙ sym (mod-eq_of_lt small)) in
+        subst (λ t. Held len l (suc b) (To t) × ((To t).1 ≡ s.1 + cond t 1 0) × (tips (To t).0 ≡ tips s.0 + cond t 1 0) × (forks s.0 ≤ forks (To t).0)) (sym is)
+          ( ( g.1, omega (g.0, h.1), omega (g.4, g.2, h.2, to)
+            , λ a i. elim (g.5 a i) [ inl i ↦ (let was = h.3 a i in (was.0, was.1, elim was.2 [ inl lt ↦ inl lt | inr eq ↦ inr (eq.0, omega eq.1) ]))
+                                    | inr e ↦ (omega (e, low), subst (λ a. 1 ≤ get len a) (sym e) (omega (its, from)), inr (ap (get len) e ∙ its, omega e)) ]
+            , λ a was. elim was.2 [
+                | inl lt ↦ g.7 a (h.4 a (was.0, was.1, inl lt))
+                | inr eq ↦ elim (ℕ_discrete a b) [ yes e ↦ subst (λ a. In a (graft l s.1 b s.0)) (sym e) g.6 | no ne ↦ g.7 a (h.4 a (was.0, was.1, inr (eq.0, omega (eq.1, ne)))) ]
+                ] )
+          , omega, omega g.2, g.3 )
+    go false is =
+        let not' : get len b ≡ l → ⊥ = λ e. grind only (is, e) in
+        subst (λ t. Held len l (suc b) (To t) × ((To t).1 ≡ s.1 + cond t 1 0) × (tips (To t).0 ≡ tips s.0 + cond t 1 0) × (forks s.0 ≤ forks (To t).0)) (sym is)
+          ( ( h.0, h.1, h.2
+            , λ a i. (let was = h.3 a i in (was.0, was.1, elim was.2 [ inl lt ↦ inl lt | inr eq ↦ inr (eq.0, omega eq.1) ]))
+            , λ a was. elim was.2 [
+                | inl lt ↦ h.4 a (was.0, was.1, inl lt)
+                | inr eq ↦ elim (ℕ_discrete a b) [ yes e ↦ absurd (not' (ap (get len) (sym e) ∙ eq.0)) | no ne ↦ h.4 a (was.0, was.1, inr (eq.0, omega (eq.1, ne))) ]
+                ] )
+          , omega, omega, omega )
+
+pub leaves-held :
+    (len : List ℕ) (k b l : ℕ) (s : Twig × ℕ) → 1 ≤ l → l ≤ 15 → k + b ≡ 256 → Held len l b s → s.1 + some len k b l ≤ 2 ^ l →
+      Held len l 256 (leaves' len k b l s) × ((leaves' len k b l s).1 ≡ s.1 + some len k b l) × (tips (leaves' len k b l s).0 ≡ tips s.0 + some len k b l)
+        × (forks s.0 ≤ forks (leaves' len k b l s).0)
+leaves-held len zero b l s from to all h room = (subst (λ b. Held len l b s) (let e : b ≡ 256 = omega all in e) h, omega, omega, omega)
+leaves-held len (suc k) b l s from to all h room =
+    let o = leaf-held len l b s from to (omega all) h (omega room) in
+    let r = leaves-held len k (suc b) l (leaf' len l b s) from to (omega all) o.0 (omega (o.1, room)) in
+    (r.0, omega (r.1, o.1), omega (r.2, o.2), omega (r.3, o.3))
+
+-- What k levels from l on take up, where 2^15 is all; and how many codes these are.
+abbrev pub rest : List ℕ → (k l : ℕ) → ℕ
+rest len zero l = 0
+rest len (suc k) l = some len 256 0 l * 2 ^ k + rest len k (suc l)
+
+abbrev pub count : List ℕ → (k l : ℕ) → ℕ
+count len zero l = 0
+count len (suc k) l = some len 256 0 l + count len k (suc l)
+
+-- That all codes of fewer than l bits are in.
+abbrev pub Ready : List ℕ → ℕ → Twig × ℕ → Type 0
+Ready len l s = Held len l 0 (s.0, s.1 * 2)
+
+ready-next : (len : List ℕ) (l : ℕ) (s : Twig × ℕ) → Held len l 256 s → Ready len (suc l) s
+ready-next len l s h =
+    ( deeper-left l s.0 h.0, omega (deeper-much l s.0 h.0, h.1), h.2
+    , λ a i. (let was = h.3 a i in (was.0, was.1, elim was.2 [ inl lt ↦ inl (omega lt) | inr eq ↦ inl (omega eq.0) ]))
+    , λ a was. h.4 a (was.0, was.1, elim was.2 [ inl lt ↦ elim (ℕ_discrete (get len a) l) [ yes e ↦ inr (e, was.0) | no ne ↦ inl (omega (lt, ne)) ] | inr eq ↦ absurd (omega eq.1) ]) )
+
+-- A code of the level before counts for two.
+doubled : (c n k : ℕ) → (c * 2 + n) * 2 ^ k ≡ c * 2 ^ suc k + n * 2 ^ k
+doubled c n k = add-mul (c * 2) n (2 ^ k) ∙ ap (λ x. x + n * 2 ^ k) (mul_assoc c 2 (2 ^ k) ∙ ap (λ x. c * x) (sym (pow-succ' 2 k)))
+
+-- What is left is room enough for this level.
+level-room : (len : List ℕ) (k l c : ℕ) → suc k + l ≡ 16 → c * 2 ^ suc k + rest len (suc k) l ≤ 2 ^ 15 → c * 2 + some len 256 0 l ≤ 2 ^ l
+level-room len k l c all room =
+    let n = some len 256 0 l in
+    let whole : 2 ^ l * 2 ^ k ≡ 2 ^ 15 = sym (pow-add 2 l k) ∙ ap (λ x. 2 ^ x) (let e : l + k ≡ 15 = omega all in e) in
+    let to : (c * 2 + n) * 2 ^ k ≤ 2 ^ l * 2 ^ k = omega (whole, doubled c n k, room) in
+    le_of_mul-le-mul_right to (some-room k)
+
+pub layers-held :
+    (len : List ℕ) (k l : ℕ) (s : Twig × ℕ) → 1 ≤ l → k + l ≡ 16 → Ready len l s → s.1 * 2 ^ k + rest len k l ≤ 2 ^ 15 →
+      Ready len 16 (layers' len k l s) × ((layers' len k l s).1 ≡ s.1 * 2 ^ k + rest len k l) × (tips (layers' len k l s).0 ≡ tips s.0 + count len k l)
+        × (forks s.0 ≤ forks (layers' len k l s).0)
+layers-held len zero l s from all h room = (subst (λ l. Ready len l s) (let e : l ≡ 16 = omega all in e) h, omega, omega, omega)
+layers-held len (suc k) l s from all h room =
+    let n = some len 256 0 l in
+    let o = leaves-held len 256 0 l (s.0, s.1 * 2) from (omega all) refl h (level-room len k l s.1 all room) in
+    let t = leaves' len 256 0 l (s.0, s.1 * 2) in
+    let sum : t.1 * 2 ^ k ≡ s.1 * 2 ^ suc k + n * 2 ^ k = ap (λ x. x * 2 ^ k) o.1 ∙ doubled s.1 n k in
+    let r = layers-held len k (suc l) t omega (omega all) (ready-next len l t o.0) (omega (sum, room)) in
+    (r.0, omega (r.1, sum), omega (r.2, o.2), omega (r.3, o.3))
+
+-- ---- the same in arrays
+
+grow-len : (k d b code l n : ℕ) (t : Shape × ℕ) → (grow k d b code l n t).0.len ≡ t.0.len
+unfolding grow grew sprout
+grow-len zero d b code l n t = refl
+grow-len (suc k) d b code l n t =
+    grow-len k (suc d) b code l (grew d b code l n t).1 (grew d b code l n t).0 ∙ split (eqb (d + 1) l) (leb 256 (get t.0.kids (n * 2 + turn code l d)))
+  where
+    i : ℕ
+    i = n * 2 + turn code l d
+    U : Bool → Shape × ℕ
+    U new = cond new (sprout t.0 n (turn code l d) (d + 1) t.1, t.1 % 65536 + 1) t
+    G : Bool → Bool → (Shape × ℕ) × ℕ
+    G last new = cond last ((record t.0 { kids = set t.0.kids i (256 + b); over = set t.0.over b n }, t.1), n) (U new, get (U new).0.kids i)
+    split : (last new : Bool) → (G last new).0.0.len ≡ t.0.len
+    split true new = refl
+    split false true = refl
+    split false false = refl
+
+abbrev pub Sim : List ℕ → Growing → Twig × ℕ → Type 0
+Sim len T s =
+    Is T.0.0 512 0 s.0 × (T.0.1 ≡ forks s.0) × (1 ≤ forks s.0) × Sized T.0.0 × Blank T.0.0 T.0.1 × (T.1 ≡ s.1) × (T.0.0.len ≡ len)
+      × ((a : ℕ) → a < 256 → (In a s.0 → ⊥) → get T.0.0.over a ≡ 256)
+
+leaf-sim :
+    (len : List ℕ) (l b : ℕ) (T : Growing) (s : Twig × ℕ) → 1 ≤ l → l ≤ 15 → b < 256 → Held len l b s → s.1 + one (get len b) l ≤ 2 ^ l → forks (leaf' len l b s).0 ≤ 255 →
+      Sim len T s → Sim len (leaf l b T) (leaf' len l b s)
+unfolding leaf
+leaf-sim len l b T s from to low h room few sim = go (eqb (get len b) l) refl
+  where
+    T' : Bool → Growing
+    T' t = cond t (grow l 0 b T.1 l 0 (record T.0.0 { code = set T.0.0.code b T.1 }, T.0.1), (T.1 + 1) % 2 ^ 32) T
+    To : Bool → Twig × ℕ
+    To t = cond t (graft l s.1 b s.0, suc s.1) s
+    here : eqb (get T.0.0.len b) l ≡ eqb (get len b) l
+    here = ap (λ (len : List ℕ). eqb (get len b) l) sim.6
+    planted : (l : ℕ) (x : Twig) → 1 ≤ l → l ≤ 15 → Left l x → much l x ≡ s.1 % 2 ^ l → (In b x → ⊥) → forks (graft l s.1 b x) ≤ 255 → Is T.0.0 512 0 x → T.0.1 ≡ forks x → 1 ≤ forks x →
+                After T.0.0 512 0 b (graft l s.1 b x) (grow l 0 b s.1 l 0 (record T.0.0 { code = set T.0.0.code b T.1 }, T.0.1))
+    planted zero x from to h full new few at is some = absurd (omega from)
+    planted (suc k) hole from to h full new few at is some = absurd (omega some)
+    planted (suc k) (tip a) from to h full new few at is some = absurd (omega some)
+    planted (suc k) (fork y z) from to h full new few at is some =
+        inner k (slot k) 0 b s.1 (suc k) 512 T.0.1 (record T.0.0 { code = set T.0.0.code b T.1 }) 0 y z omega to low (inr omega) (omega is) (omega few) h full at sim.3 sim.4 new
+    go : (t : Bool) → eqb (get len b) l ≡ t → Sim len (T' (eqb (get T.0.0.len b) l)) (To (eqb (get len b) l))
+    go false is = subst (λ t. Sim len (T' t) (To (eqb (get len b) l))) (sym (here ∙ is)) (subst (λ t. Sim len T (To t)) (sym is) sim)
+    go true is =
+        let its : get len b ≡ l = grind only (is) in
+        let small : s.1 < 2 ^ l = omega (ap (λ (t : Bool). s.1 + cond t 1 0) is, room) in
+        let most : 2 ^ l ≤ 32768 = pow-le-pow_right {n = 2} omega to in
+        let new : In b s.0 → ⊥ = λ i. elim (h.3 b i).2 [ inl lt ↦ omega (lt, its) | inr eq ↦ omega eq.1 ] in
+        let full : much l s.0 ≡ s.1 % 2 ^ l = h.1 ∙ sym (mod-eq_of_lt small) in
+        let few' : forks (graft l s.1 b s.0) ≤ 255 = subst (λ t. forks (To t).0 ≤ 255) is few in
+        let a = planted l s.0 from to h.0 full new few' sim.0 sim.1 sim.2 in
+        let g = grown l s.1 b s.0 h.0 full in
+        let t0 : Shape × ℕ = (record T.0.0 { code = set T.0.0.code b T.1 }, T.0.1) in
+        let U = grow l 0 b s.1 l 0 t0 in
+        let r : Sim len (U, suc s.1) (graft l s.1 b s.0, suc s.1) =
+              ( a.0, omega a.1, omega (g.3, sim.2), a.2, a.3, refl, grow-len l 0 b s.1 l 0 t0 ∙ sim.6
+              , λ c in' out. a.4.2 c (λ e. out (subst (λ c. In c (graft l s.1 b s.0)) (sym e) g.6)) ∙ sim.7 c in' (λ i. out (g.7 c i)) ) in
+        let e : (grow l 0 b T.1 l 0 t0, (T.1 + 1) % 2 ^ 32) ≡ (U, suc s.1) =
+              ap (λ c. (grow l 0 b c l 0 t0, (c + 1) % 2 ^ 32)) sim.5 ∙ ap (λ x. (U, x)) (let q : (s.1 + 1) % 2 ^ 32 ≡ suc s.1 = omega (small, most) in q) in
+        subst (λ t. Sim len (T' t) (To (eqb (get len b) l))) (sym (here ∙ is)) (subst (λ t. Sim len (T' true) (To t)) (sym is) (subst (λ V. Sim len V (graft l s.1 b s.0, suc s.1)) (sym e) r))
+
+pub leaves-sim :
+    (len : List ℕ) (k b l : ℕ) (T : Growing) (s : Twig × ℕ) → 1 ≤ l → l ≤ 15 → k + b ≡ 256 → Held len l b s → s.1 + some len k b l ≤ 2 ^ l →
+      forks (leaves' len k b l s).0 ≤ 255 → Sim len T s → Sim len (leaves k b l T) (leaves' len k b l s)
+unfolding leaves
+leaves-sim len zero b l T s from to all h room few sim = sim
+leaves-sim len (suc k) b l T s from to all h room few sim =
+    let o = leaf-held len l b s from to (omega all) h (omega room) in
+    let room' : (leaf' len l b s).1 + some len k (suc b) l ≤ 2 ^ l = omega (o.1, room) in
+    let r = leaves-held len k (suc b) l (leaf' len l b s) from to (omega all) o.0 room' in
+    leaves-sim len k (suc b) l (leaf l b T) (leaf' len l b s) from to (omega all) o.0 room' few (leaf-sim len l b T s from to (omega all) h (omega room) (omega (r.3, few)) sim)
+
+pub layers-sim :
+    (len : List ℕ) (k l : ℕ) (T : Growing) (s : Twig × ℕ) → 1 ≤ l → k + l ≡ 16 → Ready len l s → s.1 * 2 ^ k + rest len k l ≤ 2 ^ 15 →
+      forks (layers' len k l s).0 ≤ 255 → Sim len T s → Sim len (layers k l T) (layers' len k l s)
+unfolding layers
+layers-sim len zero l T s from all h room few sim = sim
+layers-sim len (suc k) l T s from all h room few sim =
+    let n = some len 256 0 l in
+    let room' = level-room len k l s.1 all room in
+    let o = leaves-held len 256 0 l (s.0, s.1 * 2) from (omega all) refl h room' in
+    let t = leaves' len 256 0 l (s.0, s.1 * 2) in
+    let sum : t.1 * 2 ^ k ≡ s.1 * 2 ^ suc k + n * 2 ^ k = ap (λ x. x * 2 ^ k) o.1 ∙ doubled s.1 n k in
+    let next = ready-next len l t o.0 in
+    let r = layers-held len k (suc l) t omega (omega all) next (omega (sum, room)) in
+    let most : 2 ^ l ≤ 32768 = pow-le-pow_right {n = 2} omega (let e : l ≤ 15 = omega all in e) in
+    let c : T.1 * 2 % 2 ^ 32 ≡ s.1 * 2 = omega (sim.5, room', most) in
+    layers-sim len k (suc l) (leaves 256 0 l (T.0, T.1 * 2 % 2 ^ 32)) t omega (omega all) next (omega (sum, room)) few
+      (leaves-sim len 256 0 l (T.0, T.1 * 2 % 2 ^ 32) (s.0, s.1 * 2) from (omega all) refl h room' (omega (r.3, few)) (sim.0, sim.1, sim.2, sim.3, sim.4, c, sim.6, sim.7))
+
+-- That the whole tree stands in the arrays, and bytes that aren't in it have no place.
+abbrev pub Whole : Shape → Twig → Twig → Type 0
+Whole t y z = Is t 512 0 (fork y z) × Left 16 (fork y z) × (forks (fork y z) ≤ 255) × ((a : ℕ) → a < 256 → (In a (fork y z) → ⊥) → get t.over a ≡ 256)
+
+seed-sim : (len : List ℕ) → Sim len (seed len) (fork hole hole, 0)
+unfolding seed
+seed-sim len =
+    let v = 256 + first 256 len 0 in
+    let at : (j : ℕ) → j < 512 → 256 ≤ get (replicate 512 v) j = λ j to. omega (get_or-replicate v 0 512 to) in
+    ( (get_or-eq_default (replicate 512 v) 0 (omega (length-replicate 512 v)), get_or-replicate 256 0 256 omega, at 0 omega, at 1 omega), refl, omega
+    , (length-replicate 512 v, length-replicate 256 256, length-replicate 256 256), λ j from to. at j to, refl, refl, λ a in' out. get_or-replicate 256 0 256 in' )
+
+is-fork : (x : Twig) → 1 ≤ forks x → (y z : Twig) × (x ≡ fork y z)
+is-fork hole h = absurd (omega h)
+is-fork (tip b) h = absurd (omega h)
+is-fork (fork y z) h = (y, z, refl)
+
+-- `shape` makes such a tree, with each byte in it that has a code, if the codes take up all that there is, or if there is no more than one.
+pub shape-whole :
+    (len : List ℕ) → rest len 15 1 ≤ 2 ^ 15 → count len 15 1 ≤ 256 → ((rest len 15 1 ≡ 2 ^ 15) ⊎ (count len 15 1 ≤ 1)) →
+      (y z : Twig) × Whole (shape len) y z × ((a : ℕ) → a < 256 → 1 ≤ get len a → get len a ≤ 15 → In a (fork y z))
+unfolding shape
+shape-whole len room many alt =
+    let s : Twig × ℕ = (fork hole hole, 0) in
+    let ready : Ready len 1 s =
+          ( (tt, tt, inr refl), refl, omega, λ a i. elim i [ inl i ↦ absurd i | inr i ↦ absurd i ]
+          , λ a was. elim was.2 [ inl lt ↦ absurd (omega (lt, was.1)) | inr eq ↦ absurd (omega eq.1) ] ) in
+    let room' : 0 * 2 ^ 15 + rest len 15 1 ≤ 2 ^ 15 = omega room in
+    let h = layers-held len 15 1 s omega refl ready room' in
+    let e = layers' len 15 1 s in
+    let few : forks e.0 ≤ 255 = elim alt [
+          | inl all ↦ (let f = full-forks 16 e.0 (let q : much 16 e.0 ≡ 2 ^ 16 = omega (h.0.1, h.1, all) in q) h.0.0 in omega (f, h.2, many))
+          | inr one ↦ omega (h.0.2, h.2, one)
+          ] in
+    let sim = layers-sim len 15 1 (seed len) s omega refl ready room' few (seed-sim len) in
+    let f = is-fork e.0 sim.2 in
+    let T = (layers 15 1 (seed len)).0.0 in
+    ( f.0, f.1
+    , ( subst (Is T 512 0) f.2 sim.0, subst (Left 16) f.2 h.0.0, subst (λ x. forks x ≤ 255) f.2 few
+      , subst (λ x. (a : ℕ) → a < 256 → (In a x → ⊥) → get T.over a ≡ 256) f.2 sim.7 )
+    , λ a low from to. subst (In a) f.2 (h.0.4 a (low, from, inl (omega to))) )
+
+-- ---- the way down
+
+abbrev pub Found : Shape → ℕ → Type 0
+Found t a = (j j' : ℕ) × (get t.kids j ≡ 256 + a) × (get t.over a ≡ j / 2) × (get t.kids j' ≡ j / 2) × (get t.above (j / 2) ≡ j' / 2)
+
+found : (x : Twig) (t : Shape) (a i lo j' : ℕ) → get t.kids j' ≡ i / 2 → get t.above (i / 2) ≡ j' / 2 → Is t i lo x → In a x → Found t a
+found hole t a i lo j' up up' is in' = absurd in'
+found (tip b) t a i lo j' up up' is in' = (i, j', is.0 ∙ omega in', ap (get t.over) in' ∙ is.1, up, up')
+found (fork y z) t a i lo j' up up' is in' =
+    let l0 : lo ≡ lo * 2 / 2 = omega in
+    let l1 : lo ≡ (lo * 2 + 1) / 2 = omega in
+    elim in' [
+      | inl i' ↦ found y t a (lo * 2) (suc lo) i (is.0 ∙ l0) (ap (get t.above) (sym l0) ∙ is.1) is.2 i'
+      | inr i' ↦ found z t a (lo * 2 + 1) (suc lo + forks y) i (is.0 ∙ l1) (ap (get t.above) (sym l1) ∙ is.1) is.3 i'
+      ]
+
+bool-split {𝓁} : {A : Type 𝓁} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+bool-split true yes' no' = yes' refl
+bool-split false yes' no' = no' refl
+
+in-dec : (a : ℕ) (x : Twig) → (In a x) ⊎ (In a x → ⊥)
+in-dec a hole = inr (λ i. i)
+in-dec a (tip b) = elim (ℕ_discrete a b) [ yes e ↦ inl e | no ne ↦ inr ne ]
+in-dec a (fork y z) =
+    elim (in-dec a y) [ inl i ↦ inl (inl i) | inr ny ↦ elim (in-dec a z) [ inl i ↦ inl (inr i) | inr nz ↦ inr (λ i. elim i [ inl i ↦ ny i | inr i ↦ nz i ]) ] ]
+
+-- A byte's node, if it has one, leads to it.
+where-is : (t : Shape) (y z : Twig) (a : ℕ) → Whole t y z → a < 256 → get t.over a < 256 → Found t a
+where-is t y z a w low has = elim (in-dec a (fork y z)) [
+      | inl in' ↦ (elim in' [
+          | inl i ↦ found y t a 0 1 512 (w.0.0 ∙ omega) w.0.1 w.0.2 i
+          | inr i ↦ found z t a 1 (1 + forks y) 512 (w.0.0 ∙ omega) w.0.1 w.0.3 i
+          ])
+      | inr out ↦ absurd (omega (w.3 a low out, has))
+      ]
+
+-- Nothing but the byte a is in a place that leads to it.
+only-one : (x : Twig) (t : Shape) (b a i lo : ℕ) → lo + forks x ≤ 256 → Is t i lo x → get t.kids i ≡ 256 + a → (b ≡ a → ⊥) → In b x → ⊥
+only-one hole t b a i lo few is e ne in' = in'
+only-one (tip c) t b a i lo few is e ne in' = ne (omega (in', is.0, e))
+only-one (fork y z) t b a i lo few is e ne in' = omega (is.0, e, few)
+
+abbrev pub Either : ℕ → ℕ → ℕ → Type 0
+Either k x y = (k ≡ 256 + x) ⊎ (k ≡ 256 + y)
+
+abbrev pub Barred : List ℕ → ℕ → ℕ → ℕ → Type 0
+Barred kids kid x y = Either kid x y ⊎ ((kid < 256) × Either (get kids (kid * 2)) x y × Either (get kids (kid * 2 + 1)) x y)
+
+barred-yes : (kids : List ℕ) (kid x y : ℕ) → barred kids kid x y ≡ true → Barred kids kid x y
+unfolding barred
+barred-yes kids kid x y h = grind
+
+barred-so : (kids : List ℕ) (kid x y : ℕ) → Barred kids kid x y → barred kids kid x y ≡ true
+unfolding barred
+barred-so kids kid x y h = grind
+
+neither : (x : Twig) (t : Shape) (b i lo p q : ℕ) → lo + forks x ≤ 256 → Is t i lo x → Barred t.kids (get t.kids i) p q → (b ≡ p → ⊥) → (b ≡ q → ⊥) → In b x → ⊥
+neither x t b i lo p q few is (inl (inl e)) np nq = only-one x t b p i lo few is e np
+neither x t b i lo p q few is (inl (inr e)) np nq = only-one x t b q i lo few is e nq
+neither hole t b i lo p q few is (inr both) np nq = λ i. i
+neither (tip c) t b i lo p q few is (inr both) np nq = absurd (omega (is.0, both.0))
+neither (fork y z) t b i lo p q few is (inr both) np nq =
+    let e0 : get t.kids (get t.kids i * 2) ≡ get t.kids (lo * 2) = ap (λ k. get t.kids (k * 2)) is.0 in
+    let e1 : get t.kids (get t.kids i * 2 + 1) ≡ get t.kids (lo * 2 + 1) = ap (λ k. get t.kids (k * 2 + 1)) is.0 in
+    λ in'. elim in' [
+      | inl i' ↦ (elim both.1 [ inl e ↦ only-one y t b p (lo * 2) (suc lo) (omega few) is.2 (sym e0 ∙ e) np i' | inr e ↦ only-one y t b q (lo * 2) (suc lo) (omega few) is.2 (sym e0 ∙ e) nq i' ])
+      | inr i' ↦ (elim both.2 [ inl e ↦ only-one z t b p (lo * 2 + 1) (suc lo + forks y) (omega few) is.3 (sym e1 ∙ e) np i'
+                              | inr e ↦ only-one z t b q (lo * 2 + 1) (suc lo + forks y) (omega few) is.3 (sym e1 ∙ e) nq i' ])
+      ]
+
+halves : (j n : ℕ) → n ≡ j / 2 → (j ≡ n * 2) ⊎ (j ≡ n * 2 + 1)
+halves j n e = omega
+
+abbrev pub Asked : Shape → (n p q : ℕ) → Bool
+Asked t n p q = eqb n (shut t p q).f || eqb n (shut t p q).g || eqb n (shut t p q).both
+
+-- At a node that isn't asked about, the left side has nothing else to it, or the right side doesn't have the byte.
+shut-side :
+    (t : Shape) (y' z' : Twig) (n p q b : ℕ) (y z : Twig) → Whole t y' z' → n + forks (fork y z) ≤ 255 → Is t (n * 2 + 1) (suc n + forks y) z → p < 256 → q < 256 → (p ≡ q → ⊥) →
+      (b ≡ p → ⊥) → (b ≡ q → ⊥) → Asked t n p q ≡ true → (Barred t.kids (get t.kids (n * 2)) p q → ⊥) → In b z → ⊥
+unfolding shut
+shut-side t y' z' n p q b y z w few is lp lq apart np nq asked not' in' = go (ltb f 256 && eqb f g) refl
+  where
+    f : ℕ
+    f = get t.over p
+    g : ℕ
+    g = get t.over q
+    S : Bool → Shut
+    S c = cond c (record { f = 256; g = 256; both = get t.above f }) (record { f = f; g = g; both = 256 })
+    alone : (a : ℕ) → a < 256 → n ≡ get t.over a → (b ≡ a → ⊥) → (get t.kids (n * 2) ≡ 256 + a → ⊥) → ⊥
+    alone a low e ne left =
+        let F = where-is t y' z' a w low (omega (e, few)) in
+        elim (halves F.0 n (e ∙ F.3)) [
+          | inl j ↦ left (ap (get t.kids) (sym j) ∙ F.2)
+          | inr j ↦ only-one z t b a (n * 2 + 1) (suc n + forks y) (omega few) is (ap (get t.kids) (sym j) ∙ F.2) ne in'
+          ]
+    both : f < 256 → f ≡ g → n ≡ get t.above f → ⊥
+    both low same e =
+        let P = where-is t y' z' p w lp low in
+        let Q = where-is t y' z' q w lq (omega (same, low)) in
+        let differ : P.0 ≡ Q.0 → ⊥ = λ e. apart (omega (sym P.2 ∙ ap (get t.kids) e ∙ Q.2)) in
+        let sides' : Either (get t.kids (f * 2)) p q × Either (get t.kids (f * 2 + 1)) p q =
+              elim (halves P.0 f P.3) [
+                | inl i ↦ (elim (halves Q.0 f (same ∙ Q.3)) [
+                    | inl j ↦ absurd (differ (i ∙ sym j))
+                    | inr j ↦ (inl (ap (get t.kids) (sym i) ∙ P.2), inr (ap (get t.kids) (sym j) ∙ Q.2))
+                    ])
+                | inr i ↦ (elim (halves Q.0 f (same ∙ Q.3)) [
+                    | inl j ↦ (inr (ap (get t.kids) (sym j) ∙ Q.2), inl (ap (get t.kids) (sym i) ∙ P.2))
+                    | inr j ↦ absurd (differ (i ∙ sym j))
+                    ])
+                ] in
+        let bar : (k : ℕ) → k ≡ f → Barred t.kids k p q = λ k e. inr (omega (e, low), subst (λ k. Either (get t.kids (k * 2)) p q) (sym e) sides'.0, subst (λ k. Either (get t.kids (k * 2 + 1)) p q) (sym e) sides'.1) in
+        elim (halves P.1 n (e ∙ ap (get t.above) P.3 ∙ P.5)) [
+          | inl j ↦ not' (bar (get t.kids (n * 2)) (ap (get t.kids) (sym j) ∙ P.4 ∙ sym P.3))
+          | inr j ↦ neither z t b (n * 2 + 1) (suc n + forks y) p q (omega few) is (bar (get t.kids (n * 2 + 1)) (ap (get t.kids) (sym j) ∙ P.4 ∙ sym P.3)) np nq in'
+          ]
+    go : (c : Bool) → (ltb f 256 && eqb f g) ≡ c → ⊥
+    go true is' =
+        let a : (eqb n 256 || eqb n 256 || eqb n (get t.above f)) ≡ true = ap (λ c. eqb n (S c).f || eqb n (S c).g || eqb n (S c).both) (sym is') ∙ asked in
+        both (grind only (is')) (grind only (is')) (let e : n ≡ get t.above f = grind only (a, few) in e)
+    go false is' =
+        let a : (eqb n f || eqb n g || eqb n 256) ≡ true = ap (λ c. eqb n (S c).f || eqb n (S c).g || eqb n (S c).both) (sym is') ∙ asked in
+        let which : (n ≡ f) ⊎ (n ≡ g) = grind only (a, few) in
+        elim which [ inl e ↦ alone p lp e np (λ k. not' (inl (inl k))) | inr e ↦ alone q lq e nq (λ k. not' (inl (inr k))) ]
+
+-- ---- the byte's own way
+
+abbrev pub Way : Shape → Past → ℕ → ℕ → Type 0
+Way t p b r =
+    (d n : ℕ) (as_last : Bool) (m : Memory) (y z : Twig) → Left r (fork y z) → n + forks (fork y z) ≤ 255 → Is t (n * 2) (suc n) y → Is t (n * 2 + 1) (suc n + forks y) z → In b (fork y z) →
+      (m' : Memory) × Gives r (deeper r d t p n as_last m) b m'
+
+-- What follows from the kid that the bit names.
+abbrev pub Then : Shape → Past → (r d n : ℕ) → (as_last : Bool) → ℕ → Bool × Memory → Tree (ℕ × Memory)
+Then t p r d n as_last on u =
+    let kid = get t.kids (n * 2 + num u.0) in
+    cond (leb 256 kid) (done (kid % 256, u.1)) (deeper r (suc d) t p kid (as_last && ltb (d + 1) (get t.len p.last) && eqb on (num u.0)) u.1)
+
+then-way :
+    (t : Shape) (p : Past) (b r d n : ℕ) (as_last : Bool) (on : ℕ) (w : Bool) (m : Memory) (x : Twig) (lo : ℕ) → b < 256 → Way t p b r → Left r x → lo + forks x ≤ 255 → n < lo →
+      Is t (n * 2 + num w) lo x → In b x → (m' : Memory) × Gives r (Then t p r d n as_last on (w, m)) b m'
+then-way t p b r d n as_last on w m hole lo low way left few in' is i = absurd i
+then-way t p b r d n as_last on w m (tip c) lo low way left few in' is i =
+    let kid = get t.kids (n * 2 + num w) in
+    let e : kid ≡ 256 + b = omega (is.0, i) in
+    let c' : leb 256 kid ≡ true = grind only (e) in
+    let v : kid % 256 ≡ b = omega (e, low) in
+    ( m, subst (λ c. Gives r (cond c (done (kid % 256, m)) (deeper r (suc d) t p kid (as_last && ltb (d + 1) (get t.len p.last) && eqb on (num w)) m)) b m) (sym c')
+           (subst (λ v. Gives r (done (kid % 256, m)) v m) v (reach-done r (kid % 256, m))) )
+then-way t p b r d n as_last on w m (fork y z) lo low way left few in' is i =
+    let kid = get t.kids (n * 2 + num w) in
+    let e : kid ≡ lo = is.0 in
+    let c' : leb 256 kid ≡ false = grind only (e, few) in
+    let al = as_last && ltb (d + 1) (get t.len p.last) && eqb on (num w) in
+    let r' = way (suc d) lo al m y z left (omega few) is.2 is.3 i in
+    ( r'.0, subst (λ c. Gives r (cond c (done (kid % 256, m)) (deeper r (suc d) t p kid al m)) b r'.0) (sym c')
+              (subst (λ k. Gives r (deeper r (suc d) t p k al m) b r'.0) (sym e) r'.1) )
+
+ways :
+    (t : Shape) (y' z' : Twig) (p : Past) (b : ℕ) → Whole t y' z' → b < 256 → p.last < 256 → p.before < 256 → (p.last ≡ p.before → ⊥) → (b ≡ p.last → ⊥) → (b ≡ p.before → ⊥) →
+      (r : ℕ) → Way t p b r
+unfolding deeper
+ways t y' z' p b w low lp lq apart np nq zero = λ d n as_last m y z left few iy iz in'. absurd left
+ways t y' z' p b w low lp lq apart np nq (suc r) = λ d n as_last m y z left few iy iz in'.
+    let on = turn (get t.code p.last) (get t.len p.last) d in
+    let B = barred t.kids (get t.kids (n * 2)) p.last p.before in
+    let spot = tree_spot t p (hashed p.last p.third) n as_last on in
+    let T : Bool → Tree (Bool × Memory) = λ s. cond s (done (B, m)) (by_three spot m) in
+    let bit : (v : Bool) → (Asked t n p.last p.before ≡ true → B ≡ v) → (m1 : Memory) × Reach 1 (T (Asked t n p.last p.before)) (v, m1) = λ v so.
+          bool-split (Asked t n p.last p.before)
+            (λ is. (m, subst (λ s. Reach 1 (T s) (v, m)) (sym is) (subst (λ x. Reach 1 (done (B, m)) (x, m)) (so is) (reach-done 1 (B, m)))))
+            (λ is. (let one' = reach-three spot m v in (one'.0, subst (λ s. Reach 1 (T s) (v, one'.0)) (sym is) one'.1))) in
+    let end : (v : Bool) (x : Twig) (lo : ℕ) → (Asked t n p.last p.before ≡ true → B ≡ v) → Left r x → lo + forks x ≤ 255 → n < lo → Is t (n * 2 + num v) lo x → In b x →
+                (m' : Memory) × Gives (suc r) (deeper (suc r) d t p n as_last m) b m' = λ v x lo so left few more is i.
+          let one' = bit v so in
+          let next = then-way t p b r d n as_last on v one'.0 x lo low (ways t y' z' p b w low lp lq apart np nq r) left few more is i in
+          let all : Gives (1 + r) (deeper (suc r) d t p n as_last m) b next.0 =
+                reach-bind 1 r (T (Asked t n p.last p.before)) (Then t p r d n as_last on) (v, one'.0) (b, next.0) one'.1 next.1 in
+          (next.0, reach-less (1 + r) (suc r) (deeper (suc r) d t p n as_last m) (b, next.0) omega all) in
+    elim in' [
+      | inl i ↦ end false y (suc n)
+                  (λ asked. bool-split B (λ yes'. absurd (neither y t b (n * 2) (suc n) p.last p.before (omega few) iy (barred-yes t.kids (get t.kids (n * 2)) p.last p.before yes') np nq i)) (λ no'. no'))
+                  left.0 (omega few) omega (subst (λ s. Is t s (suc n) y) (let e : n * 2 ≡ n * 2 + num false = omega in e) iy) i
+      | inr i ↦ end true z (suc n + forks y)
+                  (λ asked. bool-split B (λ yes'. yes')
+                    (λ no'. absurd (shut-side t y' z' n p.last p.before b y z w few iz lp lq apart np nq asked
+                                      (λ bar. absurd (grind only (no', barred-so t.kids (get t.kids (n * 2)) p.last p.before bar))) i)))
+                  left.1 (omega few) omega iz i
+      ]
+
+-- The byte's bits lead to it, whatever the two bytes before are.
+pub reach-down :
+    (t : Shape) (y z : Twig) (p : Past) (m : Memory) (b : ℕ) → Whole t y z → In b (fork y z) → b < 256 → p.last < 256 → p.before < 256 → (p.last ≡ p.before → ⊥) → (b ≡ p.last → ⊥) →
+      (b ≡ p.before → ⊥) → (m' : Memory) × Gives 16 (down t p m) b m'
+unfolding down
+reach-down t y z p m b w in' low lp lq apart np nq =
+    ways t y z p b w low lp lq apart np nq 16 0 0 (ltb 0 (get t.len p.last)) m y z w.1 (omega w.2) w.0.2 w.0.3 in'
+
+-- Each byte with a code can be told by the tree of these lengths, if the codes take up all that there is, or if there is no more than one.
+pub tree-named :
+    (len : List ℕ) → rest len 15 1 ≤ 2 ^ 15 → count len 15 1 ≤ 256 → ((rest len 15 1 ≡ 2 ^ 15) ⊎ (count len 15 1 ≤ 1)) →
+      (b : ℕ) → b < 256 → 1 ≤ get len b → get len b ≤ 15 → Named (Some (shape len)) b
+tree-named len room many alt b low from to =
+    let w = shape-whole len room many alt in
+    (low, λ p apart np nq m. reach-down (shape len) w.0 w.1 p m b w.2 (w.3 b low from to) low apart.0 apart.1 apart.2 np nq)

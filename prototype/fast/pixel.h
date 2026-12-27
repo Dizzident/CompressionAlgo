@@ -8,7 +8,7 @@
 // Everything is written with the compiler's own vectors, with no fused operation, so that every build does the same arithmetic.
 #pragma once
 #include <math.h>
-#ifdef __AVX512F__
+#ifdef __AVX2__
 #include <immintrin.h>
 #endif
 #include "coder.h"
@@ -118,24 +118,71 @@ static void px_fork(Pixels *x, const Pixels *from) {      // the same once more,
     memcpy(x->common, from->common, from->size[0]); memcpy(x->given, from->given, from->size[1]);
 }
 
-// The sums of a and of b.
-PX_LINE PxF4 px_sums(PxF a, PxF b) {
-    const PxF8 t = __builtin_shufflevector(a, b, 0, 1, 2, 3, 16, 17, 18, 19) + __builtin_shufflevector(a, b, 4, 5, 6, 7, 20, 21, 22, 23)
-        + __builtin_shufflevector(a, b, 8, 9, 10, 11, 24, 25, 26, 27) + __builtin_shufflevector(a, b, 12, 13, 14, 15, 28, 29, 30, 31);
-    const PxF4 lo = __builtin_shufflevector(t, t, 0, 1, 2, 3), hi = __builtin_shufflevector(t, t, 4, 5, 6, 7);
-    const PxF4 u = __builtin_shufflevector(lo, hi, 0, 1, 4, 5) + __builtin_shufflevector(lo, hi, 2, 3, 6, 7);
-    return u + __builtin_shufflevector(u, u, 1, 0, 3, 2);
-}
 #ifdef __AVX512F__
 PX_LINE PxF px_min(PxF a, PxF b) { return (PxF)_mm512_min_ps((__m512)a, (__m512)b); }          // a < b ? a : b
 PX_LINE PxF px_max(PxF a, PxF b) { return (PxF)_mm512_max_ps((__m512)a, (__m512)b); }          // a > b ? a : b
 PX_LINE PxI px_least(PxI a, PxI b) { return (PxI)_mm512_min_epi32((__m512i)a, (__m512i)b); }
+#elif defined(__AVX2__)
+// The compiler takes what compares or moves 64 bytes apart number by number if the processor has only 32, and also what cuts them in halves. So that is written out here. The rest it does
+// in halves by itself.
+PX_LINE __m256 px_half(PxF v, int k) { union { PxF v; __m256 h[2]; } u; u.v = v; return u.h[k]; }
+PX_LINE PxF px_two(__m256 a, __m256 b) { union { PxF v; __m256 h[2]; } u; u.h[0] = a; u.h[1] = b; return u.v; }
+PX_LINE __m256i px_ihalf(PxI v, int k) { union { PxI v; __m256i h[2]; } u; u.v = v; return u.h[k]; }
+PX_LINE PxI px_itwo(__m256i a, __m256i b) { union { PxI v; __m256i h[2]; } u; u.h[0] = a; u.h[1] = b; return u.v; }
+PX_LINE PxF px_spread(float v) { const __m256 a = _mm256_set1_ps(v); return px_two(a, a); }
+PX_LINE PxF px_min(PxF a, PxF b) { return px_two(_mm256_min_ps(px_half(a, 0), px_half(b, 0)), _mm256_min_ps(px_half(a, 1), px_half(b, 1))); }
+PX_LINE PxF px_max(PxF a, PxF b) { return px_two(_mm256_max_ps(px_half(a, 0), px_half(b, 0)), _mm256_max_ps(px_half(a, 1), px_half(b, 1))); }
+PX_LINE PxI px_least(PxI a, PxI b) { return px_itwo(_mm256_min_epi32(px_ihalf(a, 0), px_ihalf(b, 0)), _mm256_min_epi32(px_ihalf(a, 1), px_ihalf(b, 1))); }
 #else
 PX_LINE PxF px_min(PxF a, PxF b) { const PxI m = a < b; return (PxF)(((PxI)a & m) | ((PxI)b & ~m)); }
 PX_LINE PxF px_max(PxF a, PxF b) { const PxI m = a > b; return (PxF)(((PxI)a & m) | ((PxI)b & ~m)); }
 PX_LINE PxI px_least(PxI a, PxI b) { const PxI m = a < b; return (a & m) | (b & ~m); }
 #endif
+// Two halves as one.
+#if defined(__AVX2__) && !defined(__AVX512F__)
+#define PX_JOIN(a, b) px_two((__m256)(a), (__m256)(b))
+#else
+#define PX_JOIN(a, b) __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+#endif
+// The sums of a and of b.
+PX_LINE PxF4 px_sums(PxF a, PxF b) {
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    const __m256 a0 = px_half(a, 0), a1 = px_half(a, 1), b0 = px_half(b, 0), b1 = px_half(b, 1);
+    const PxF8 t = (PxF8)_mm256_permute2f128_ps(a0, b0, 0x20) + (PxF8)_mm256_permute2f128_ps(a0, b0, 0x31) + (PxF8)_mm256_permute2f128_ps(a1, b1, 0x20) + (PxF8)_mm256_permute2f128_ps(a1, b1, 0x31);
+#else
+    const PxF8 t = __builtin_shufflevector(a, b, 0, 1, 2, 3, 16, 17, 18, 19) + __builtin_shufflevector(a, b, 4, 5, 6, 7, 20, 21, 22, 23)
+        + __builtin_shufflevector(a, b, 8, 9, 10, 11, 24, 25, 26, 27) + __builtin_shufflevector(a, b, 12, 13, 14, 15, 28, 29, 30, 31);
+#endif
+    const PxF4 lo = __builtin_shufflevector(t, t, 0, 1, 2, 3), hi = __builtin_shufflevector(t, t, 4, 5, 6, 7);
+    const PxF4 u = __builtin_shufflevector(lo, hi, 0, 1, 4, 5) + __builtin_shufflevector(lo, hi, 2, 3, 6, 7);
+    return u + __builtin_shufflevector(u, u, 1, 0, 3, 2);
+}
+#if defined(__AVX2__) && !defined(__AVX512F__)
+#define PX_ALL(v) px_spread(v)
+#define PX_BY(v) px_spread(v)       // one number that all of a vector meets
+#else
 #define PX_ALL(v) ((PxF){0} + (v))
+#define PX_BY(v) (v)
+#endif
+// The numbers of a, or of a and then b, at the places i.
+#if defined(__AVX2__) && !defined(__AVX512F__)
+PX_LINE __m256 px_pick8(__m256 a, __m256 b, __m256i i) {
+    return _mm256_blendv_ps(_mm256_permutevar8x32_ps(a, i), _mm256_permutevar8x32_ps(b, i), _mm256_castsi256_ps(_mm256_slli_epi32(i, 28)));
+}
+PX_LINE PxF px_pick(PxF a, PxI i) {
+    const __m256 lo = px_half(a, 0), hi = px_half(a, 1);
+    return px_two(px_pick8(lo, hi, px_ihalf(i, 0)), px_pick8(lo, hi, px_ihalf(i, 1)));
+}
+PX_LINE __m256 px_pick28(PxF a, PxF b, __m256i i) {
+    return _mm256_blendv_ps(px_pick8(px_half(a, 0), px_half(a, 1), i), px_pick8(px_half(b, 0), px_half(b, 1), i), _mm256_castsi256_ps(_mm256_slli_epi32(i, 27)));
+}
+PX_LINE PxF px_pick2(PxF a, PxF b, PxI i) { return px_two(px_pick28(a, b, px_ihalf(i, 0)), px_pick28(a, b, px_ihalf(i, 1))); }
+PX_LINE PxF px_lohi(PxF a, PxF b) { return px_two(px_half(a, 0), px_half(b, 1)); }
+#else
+PX_LINE PxF px_pick(PxF a, PxI i) { return __builtin_shuffle(a, i); }
+PX_LINE PxF px_pick2(PxF a, PxF b, PxI i) { return __builtin_shuffle(a, b, i); }
+PX_LINE PxF px_lohi(PxF a, PxF b) { return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31); }      // the first half of a, the second of b
+#endif
 // log2(a / b), within 0.01
 PX_LINE PxF px_logit(PxF a, PxF b) {
     const PxI low = (PxI)(PxU){0} + 0x7fffff, one = (PxI)(PxU){0} + 0x3f800000;
@@ -153,13 +200,18 @@ PX_LINE PxF px_cut(PxF u) {
     const PxI sign = (PxI)(PxU){0} + (int32_t)0x80000000;
     const PxF y = px_min((PxF)((PxI)u & ~sign) + 1.0f, PX_ALL(255.99f));
     const PxI i = (PxI)y >> 21;
-    return (PxF)((PxI)(__builtin_shuffle(PX.cut[0][0], PX.cut[0][1], i) + __builtin_shuffle(PX.cut[1][0], PX.cut[1][1], i) * y) | ((PxI)u & sign));
+    return (PxF)((PxI)(px_pick2(PX.cut[0][0], PX.cut[0][1], i) + px_pick2(PX.cut[1][0], PX.cut[1][1], i) * y) | ((PxI)u & sign));
 }
 
 // The cuts M with the first and those above the largest value set.
 PX_LINE PxF px_most(PxF M, PxF T, int most, float low) {
 #ifdef __AVX512F__
     return (PxF)_mm512_mask_mov_ps(_mm512_mask_mov_ps((__m512)M, (__mmask16)(0xfffe << most), (__m512)T), 1, _mm512_set1_ps(low));
+#elif defined(__AVX2__)
+    const __m256i n = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), k = _mm256_set1_epi32(most);
+    const __m256 a = _mm256_blendv_ps(px_half(M, 0), px_half(T, 0), _mm256_castsi256_ps(_mm256_cmpgt_epi32(n, k)));
+    const __m256 b = _mm256_blendv_ps(px_half(M, 1), px_half(T, 1), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_add_epi32(n, _mm256_set1_epi32(8)), k)));
+    return px_two(_mm256_blend_ps(a, _mm256_set1_ps(low), 1), b);
 #else
     for (int i = most + 1; i < 16; i++) M[i] = T[i];
     M[0] = low;
@@ -168,8 +220,12 @@ PX_LINE PxF px_most(PxF M, PxF T, int most, float low) {
 }
 
 PX_LINE PxF8 px_cut8(PxF8 u) {                      // for 8 at once
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    return (PxF8)px_half(px_cut(px_two((__m256)u, (__m256)u)), 0);
+#else
     const PxF t = px_cut(__builtin_shufflevector(u, u, 0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1));
     return __builtin_shufflevector(t, t, 0, 1, 2, 3, 4, 5, 6, 7);
+#endif
 }
 typedef int32_t PxI4 __attribute__((vector_size(16)));
 typedef uint32_t PxU4 __attribute__((vector_size(16)));
@@ -186,7 +242,11 @@ PX_LINE int px_code(Pixels *x, Coder *c, int v, PxF4 center, PxF4 near, int act,
     memcpy(&share, x->share[act], 16); memcpy(&ratio, x->ratio[act], 16);
     const PxF4 inv = 1.0f / (near * ratio * WIDE);
     const PxF4 ci = center * inv;
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    #define SPREAD(v, k) px_spread(v[k])
+#else
     #define SPREAD(v, k) __builtin_shufflevector(v, v, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k, k)
+#endif
     const PxF inv0 = SPREAD(inv, 0), inv1 = SPREAD(inv, 1), inv2 = SPREAD(inv, 2), inv3 = SPREAD(inv, 3);
     const PxF ci0 = SPREAD(ci, 0), ci1 = SPREAD(ci, 1), ci2 = SPREAD(ci, 2), ci3 = SPREAD(ci, 3);
     #undef SPREAD
@@ -208,16 +268,16 @@ PX_LINE int px_code(Pixels *x, Coder *c, int v, PxF4 center, PxF4 near, int act,
     for (; s < steps; s++) {
         const int sh = 4 * (steps - 1 - s), base = at << (window ? 4 : sh + 4);
         // the mixture's mass below each of the 16 cuts
-        const PxF e = J * (float)(1 << sh) + ((float)base - 0.5f);
-        #define PART(k) px_cut(e * inv##k - ci##k) * part[k]
+        const PxF e = J * PX_BY((float)(1 << sh)) + PX_BY((float)base - 0.5f);
+        #define PART(k) px_cut(e * inv##k - ci##k) * PX_BY(part[k])
         PxF M = (PART(0) + PART(1)) + (PART(2) + PART(3));
         #undef PART
         // what is beyond the largest value never comes; and the outermost cuts are known
         const int most = !window && at == x->hi >> (sh + 4) ? x->hi >> sh & 15 : 15;
         const PxF T = PX_ALL(high);
         M = px_most(M, T, most, low);
-        const PxF mid = __builtin_shuffle(M, MID);
-        PxF up = __builtin_shuffle(M, T, HI) - mid, dn = mid - __builtin_shuffle(M, LO);
+        const PxF mid = px_pick(M, MID);
+        PxF up = px_pick2(M, T, HI) - mid, dn = mid - px_pick(M, LO);
         const PxF least = px_max((up + dn) * 1e-4f, PX_ALL(PX_NOISE));  // far out both are only what the sums were rounded by, and may be below 0
         up = px_max(up, least); dn = px_max(dn, least);
         // the counters
@@ -233,7 +293,7 @@ PX_LINE int px_code(Pixels *x, Coder *c, int v, PxF4 center, PxF4 near, int act,
         PxF w;
         float *const wp = x->mix[act][window ? 4 : s];
         memcpy(&w, wp, 64);
-        PxF d = (i0 * __builtin_shuffle(w, D0) + i1 * __builtin_shuffle(w, D0 + 4)) + i2 * __builtin_shuffle(w, D0 + 8);
+        PxF d = (i0 * px_pick(w, D0) + i1 * px_pick(w, D0 + 4)) + i2 * px_pick(w, D0 + 8);
         d = px_max(px_min(d, PX_ALL(14.0f)), PX_ALL(-14.0f));
         const PxF od = px_exp(d), p = od / (od + 1.0f);
         int32_t odds[16] __attribute__((aligned(64)));
@@ -249,12 +309,12 @@ PX_LINE int px_code(Pixels *x, Coder *c, int v, PxF4 center, PxF4 near, int act,
         h = h > most ? most : h;                    // only if it is damaged
         // what they teach
         const PxI path = PX.path[h], way = PX.way[h];
-        const PxF er = (PX.was[h] - __builtin_shuffle(p, path)) * PX_MIXES;
-        w += er * __builtin_shufflevector(__builtin_shuffle(i0, i1, path), __builtin_shuffle(i2, path), 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31);
+        const PxF er = (PX.was[h] - px_pick(p, path)) * PX_MIXES;
+        w += er * px_lohi(px_pick2(i0, i1, path), px_pick(i2, path));
         memcpy(wp, &w, 64);
         const PxF aim = PX.aim[h];
         const PxI nc = (PxI)(cv & 31), ng = (PxI)(gv & 15);
-        PxF tc = (pc + (aim - pc) * __builtin_shuffle(PX.rate[0], PX.rate[1], nc)) * 0x1p27f, tg = (pg + (aim - pg) * __builtin_shuffle(PX.rate[0], ng)) * 0x1p12f;
+        PxF tc = (pc + (aim - pc) * px_pick2(PX.rate[0], PX.rate[1], nc)) * 0x1p27f, tg = (pg + (aim - pg) * px_pick(PX.rate[0], ng)) * 0x1p12f;
         tc = px_max(px_min(tc, PX_ALL(0x1p27f - 64)), PX_ALL(64.0f)); tg = px_min(tg, PX_ALL(4095.0f));
         const PxI cn = __builtin_convertvector(tc, PxI) << 5 | px_least(nc + 1, (PxI){0} + PX_FULL), gn = __builtin_convertvector(tg, PxI) << 4 | px_least(ng + 1, (PxI){0} + 15);
         cv = (PxU)((cn & way) | ((PxI)cv & ~way));

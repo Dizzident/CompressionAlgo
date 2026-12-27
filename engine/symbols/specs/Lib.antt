@@ -1,0 +1,271 @@
+-- One of 16 symbols at once: `tk_symbol` of prototype/fast/token.h, float by float; and yes or no from a sum of logarithms: `tk_judge`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, bit16, done, share
+from Rattle.core.specs.Numbers.Bits use of_f32
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed, float_as_unsigned
+from Rattle.lists.specs use by, float, get, geti, getf, listed, minus, per, plus, whole
+from Rattle.symbols.types use Bank, Found, Rows, born-SQUASH, born-TRUST, born-WEIGHTS
+from RattleGenerated.Prelude use pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Float use Float, canonicalize, is_nan, neg
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub ONE : Float
+ONE = float 1065353216
+
+-- 65536
+abbrev pub FULL : Float
+FULL = float 1199570944
+
+abbrev pub HALF : Float
+HALF = float 1056964608
+
+-- ---- floats
+
+unfoldable pub bits_of : Float → ℕ
+bits_of x = cond (is_nan x) 2143289344 (of_f32 x)
+
+unfoldable pub cut : Float → ℤ
+cut x = float_as_signed 32 x
+
+unfoldable pub level : Float → ℕ → ℕ
+level x most = let v = float_as_unsigned 32 x in cond (ltb most v) most v
+
+abbrev pub opposite : Float → Float
+opposite x = canonicalize (neg x)
+
+unfoldable pub within : Float → Float → Float
+within x most = cond (lt x (opposite most)) (opposite most) (cond (lt most x) most x)
+
+unfoldable pub stretched : Float → Float
+stretched p = by (whole (pos (bits_of p) -ℤ pos (bits_of (minus FULL p)))) (float 867267096)
+
+unfoldable pub squashed : Float → Float
+squashed d = whole (pos (get born-SQUASH (level (by (plus d (float 1094713344)) (float 1126869675)) 4095)))
+
+unfoldable pub cost : ℕ → Float
+cost k = by (whole (pos 1199570944 -ℤ pos (bits_of (whole (pos k))))) (float 872415232)
+
+-- ---- yes or no
+
+-- The first i of the 33 floats at `at`, as they start.
+unfoldable pub opening : ℕ → List Float → ℕ → List Float
+opening zero a at = a
+opening (suc i) a at = set (opening i a at) (at + i) (squashed (by (whole (pos i -ℤ pos 16)) HALF))
+
+unfoldable pub opened : List Float → ℕ → List Float
+opened a at = cond (eq (getf a (at + 32)) (float 0)) (opening 33 a at) a
+
+-- Where a sum is among the 33, and the chance that they and the sum itself give.
+unfoldable pub spot : Float → Float
+spot d = plus (by (within d (float 1090498068)) (whole (pos 2))) (whole (pos 16))
+
+unfoldable pub odds : List Float → ℕ → Float → ℕ
+odds a at d =
+    let z = spot d in
+    let j = level z 31 in
+    let right = minus z (whole (pos j)) in
+    let k = level (by (plus (plus (by (getf a (at + j)) (minus ONE right)) (by (getf a (at + j + 1)) right)) (squashed d)) HALF) 65530 in
+    cond (ltb k 6) 6 k
+
+unfoldable pub judged : List Float → ℕ → Float → Float → Bool → (Bool × Float) × List Float
+judged a at d learn so =
+    let z = spot d in
+    let j = level z 31 in
+    let right = minus z (whole (pos j)) in
+    let low = getf a (at + j) in
+    let high = getf a (at + j + 1) in
+    let aim = cond so FULL (float 0) in
+    ((so, by (minus aim (squashed d)) (float 931135488)),
+      set (set a (at + j) (plus low (by (minus aim low) (by learn (minus ONE right))))) (at + j + 1) (plus high (by (minus aim high) (by learn right))))
+
+unfoldable pub decided : List Float → ℕ → Float → Float → Tree ((Bool × Float) × List Float)
+decided a at d learn =
+    let e = within d (float 1094702858) in let b = opened a at in bind (bit16 (odds b at e)) (λ so. done (judged b at e learn so))
+
+-- ---- how it starts
+
+unfoldable pub alike : Bool → Bool → ℕ → ℕ
+alike digits second place =
+    cond digits
+      (cond second (cond (ltb place 1024) 516 517)
+        (cond (ltb place 64) (449 + place) (cond (leb 1024 place && ltb place 1027) (449 + (place - 960)) 449)))
+      (cond second (cond (ltb place 288) (160 + place) 448) (cond (ltb place 160) place 0))
+
+unfoldable pub part : ℤ → Float
+part v = per (whole v) (whole (pos 1024))
+
+unfoldable pub weight_at : Bool → Bool → ℕ → Float
+weight_at digits second i = part (geti born-WEIGHTS (alike digits second (i / 8) * 8 + i % 8))
+
+unfoldable pub weights : Bool → Bool → List Float
+weights digits second = listed (weight_at digits second) 16384
+
+unfoldable pub trust_at : Bool → ℕ → Float
+trust_at digits i = part (geti born-TRUST (cond digits (2048 + i) i))
+
+unfoldable pub trust : Bool → List Float
+trust digits = listed (trust_at digits) 2048
+
+unfoldable pub new : Bool → ℕ → Bank
+new digits bits =
+    record {
+      t = replicate (128 * 2 ^ bits) 2048; bits = bits; w0 = weights digits false; w1 = weights digits true; trust = trust digits; spent = float 0
+    }
+
+-- ---- the rows
+
+-- The highest bits of k numbers from `from` on, the last one's first, after m.
+unfoldable pub tops_on : ℕ → List ℕ → ℕ → ℕ → ℕ
+tops_on zero t from m = m
+tops_on (suc k) t from m = tops_on k t from (m * 2 + get t (from + k) / 32768)
+
+unfoldable pub tops : List ℕ → ℕ → ℕ
+tops t row = tops_on 16 t (row * 16) 0
+
+unfoldable pub other : ℕ → ℕ → ℕ → Bool
+other m0 m1 check = not (eqb (m0 / 256) check) && (eqb (m1 / 256) check || ltb (m1 % 16) (m0 % 16))
+
+unfoldable pub place_of : Bank → ℕ → ℕ → ℕ
+place_of b i h = i * 2 ^ b.bits + h / 2 ^ (32 - b.bits) / 2 * 2
+
+unfoldable pub chosen : ℕ → ℕ → ℕ → ℕ → Found
+chosen at m0 m1 check =
+    let o = other m0 m1 check in
+    let known = eqb (m0 / 256) check || eqb (m1 / 256) check in
+    record { to = cond o (at + 1) at; meta = cond known (cond o m1 m0 % 256) 0; known = known; check = check }
+
+unfoldable pub found : Bank → ℕ → ℕ → Found
+found b i h = let at = place_of b i h in chosen at (tops b.t at) (tops b.t (at + 1)) (h % 256)
+
+unfoldable pub chance : List ℕ → Found → ℕ → ℕ
+chance t f k = cond f.known (get t (f.to * 16 + k) % 32768) 2048
+
+unfoldable pub log : ℕ → Float
+log p = whole (pos (bits_of (whole (pos p))) -ℤ pos 1157627904)
+
+unfoldable pub row : List Found → ℕ → Found
+row l i = get_or l i (record { to = 0; meta = 0; known = false; check = 0 })
+
+-- That every row lies in the table, and was there less than 16 times.
+abbrev pub Rowed : List Found → Type 0
+Rowed l = (i : ℕ) → ((row l i).meta < 256) × ((row l i).to < 1048576)
+
+unfoldable pub found_at : Bank → List ℕ → ℕ → Found
+found_at b h i = found b i (get h i)
+
+unfoldable pub log_at : Bank → List ℕ → ℕ → ℕ → Float
+log_at b h i k = log (chance b.t (found_at b h i) k)
+
+unfoldable pub logs_to : ℕ → Bank → List ℕ → List Float
+logs_to zero b h = []
+logs_to (suc i) b h = logs_to i b h ++ listed (log_at b h i) 16
+
+unfoldable pub sure_at : Bank → List ℕ → ℕ → Float
+sure_at b h i = getf b.trust ((found_at b h i).meta * 8 + i)
+
+unfoldable pub weighed : Bank → List ℕ → ℕ → ℕ → ℕ → Float
+weighed b h s0 s1 i = plus (plus (getf b.w0 (s0 * 8 + i)) (getf b.w1 (s1 * 8 + i))) (sure_at b h i)
+
+unfoldable pub rows : Bank → List ℕ → ℕ → ℕ → Rows
+rows b h s0 s1 = record { rows = listed (found_at b h) 8; logs = logs_to 8 b h; sure = listed (sure_at b h) 8; w = listed (weighed b h s0 s1) 8 }
+
+unfoldable pub said : Rows → ℕ → ℕ → Float
+said r i k = by (getf r.w i) (getf r.logs (i * 16 + k))
+
+unfoldable pub raw : Rows → ℕ → Float
+raw r k =
+    let d = plus (plus (plus (said r 0 k) (said r 1 k)) (plus (said r 2 k) (said r 3 k))) (plus (plus (said r 4 k) (said r 5 k)) (plus (said r 6 k) (said r 7 k))) in
+    float (unsigned 64 (cut (within d (float 1304952832)) +ℤ pos 1157627904) % 2 ^ 32)
+
+unfoldable pub pair : List Float → ℕ → Float
+pair x i = plus (getf x i) (getf x (i + 8))
+
+unfoldable pub total : List Float → Float
+total x = plus (plus (plus (pair x 0) (pair x 4)) (plus (pair x 2) (pair x 6))) (plus (plus (pair x 1) (pair x 5)) (plus (pair x 3) (pair x 7)))
+
+unfoldable pub scaled : List Float → Float → ℕ → Float
+scaled x to k = by (getf x k) to
+
+unfoldable pub chances : Rows → List Float
+chances r = let x = listed (raw r) 16 in listed (scaled x (per ONE (total x))) 16
+
+-- How much of 65536 lies below the share of symbol k. Each has 2 at least.
+unfoldable pub under : List Float → ℕ → ℕ
+under p zero = 0
+under p (suc k) = ((under p k + level (by (getf p k) (float 1199562752)) 65536) % 2 ^ 32 + 2) % 2 ^ 32
+
+unfoldable pub below : List Float → List ℕ
+below p = listed (under p) 16
+
+abbrev pub LEVEL : List ℕ
+LEVEL = [ 0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056, 49152, 53248, 57344, 61440 ]
+
+unfoldable pub shares : List Float → List ℕ
+shares p = cond (ltb (get (below p) 15) 65536) (below p) LEVEL
+
+-- ---- what is learned
+
+unfoldable pub missed : List Float → ℕ → ℕ → Float
+missed p v k = minus (cond (eqb k v) ONE (float 0)) (getf p k)
+
+unfoldable pub off : List Float → ℕ → Rows → ℕ → ℕ → Float
+off p v r i k = by (missed p v k) (getf r.logs (i * 16 + k))
+
+unfoldable pub quarter : List Float → ℕ → Rows → ℕ → ℕ → Float
+quarter p v r i j = plus (plus (off p v r i (j * 4)) (off p v r i (j * 4 + 2))) (plus (off p v r i (j * 4 + 1)) (off p v r i (j * 4 + 3)))
+
+unfoldable pub topped : Found → ℕ → ℕ
+topped f was =
+    let n = f.meta % 16 in
+    let same = f.meta / 16 in
+    let now = cond (ltb 10000 was || eqb n 0) (cond (ltb same 15) (same + 1) same) (same / 4) in
+    cond (ltb n 15) (n + 1) n + now * 16 + f.check % 256 * 256
+
+unfoldable pub pace : ℕ → ℕ
+pace n = cond (ltb n 15) (let r = 131072 / (2 * n + 3) in cond (ltb 2184 r) r 2184) 2184
+
+unfoldable pub cell : List ℕ → Found → ℕ → ℕ → ℕ → ℕ → ℕ
+cell t f top rate v k =
+    let p = chance t f k in
+    let q = p - p * rate / 65536 + cond (eqb k v) (rate / 2) 0 in
+    cond (ltb 32767 q) 32767 q + top / 2 ^ k % 2 * 32768
+
+unfoldable pub came_to : ℕ → List ℕ → Found → ℕ → ℕ → ℕ → List ℕ
+came_to zero t f top rate v = t
+came_to (suc k) t f top rate v = let u = came_to k t f top rate v in set u (f.to * 16 + k) (cell u f top rate v k)
+
+unfoldable pub came : List ℕ → Found → ℕ → List ℕ
+came t f v = came_to 16 t f (topped f (chance t f v)) (pace (f.meta % 16)) v
+
+unfoldable pub fault : List Float → ℕ → Rows → ℕ → Float
+fault p v r i = plus (plus (quarter p v r i 0) (quarter p v r i 1)) (plus (quarter p v r i 2) (quarter p v r i 3))
+
+unfoldable pub wiser : Rows → List Float → ℕ → ℕ → ℕ → ℕ → Bank → Bank
+wiser r p v s0 s1 i b =
+    let g = fault p v r i in
+    let u = by g (float 789589472) in
+    let f = row r.rows i in
+    record b {
+      t = came b.t f v; w0 = set b.w0 (s0 * 8 + i) (plus (getf b.w0 (s0 * 8 + i)) u);
+      w1 = set b.w1 (s1 * 8 + i) (plus (getf b.w1 (s1 * 8 + i)) u);
+      trust = set b.trust (f.meta * 8 + i) (plus (getf r.sure i) (by g (float 780341871)))
+    }
+
+unfoldable pub learned : ℕ → Rows → List Float → ℕ → ℕ → ℕ → Bank → Bank
+learned zero r p v s0 s1 b = b
+learned (suc i) r p v s0 s1 b = wiser r p v s0 s1 i (learned i r p v s0 s1 b)
+
+unfoldable pub paid : Bank → List ℕ → ℕ → Bank
+paid b l v = record b { spent = plus b.spent (cost (cond (ltb v 15) (get l (v + 1)) 65536 - get l v)) }
+
+unfoldable pub answered : Bank → Rows → ℕ → ℕ → ℕ → ℕ × Bank
+answered b r s0 s1 v = let p = chances r in (v, learned 8 r p v s0 s1 (paid b (shares p) v))
+
+unfoldable pub symbol : Bank → List ℕ → ℕ → ℕ → Tree (ℕ × Bank)
+symbol b h s0 s1 = let r = rows b h s0 s1 in bind (share (shares (chances r))) (λ v. done (answered b r s0 s1 v))

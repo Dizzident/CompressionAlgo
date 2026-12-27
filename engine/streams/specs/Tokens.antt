@@ -1,0 +1,367 @@
+-- That the notes can say every token that a stream may have, whatever is foretold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.chains.specs as chains
+use Rattle.cheapest.specs as cheapest
+from Rattle.chains.specs.Foretold use Sound, There, nearest-sound, next-honest, skip-sound, took-sound
+from Rattle.cheapest.specs.Foretold use block-honest
+from Rattle.choices.specs use Tree, bind, done
+from Rattle.lists.specs use get
+from Rattle.prefix.specs use distance_slot
+from Rattle.prefix.types use DISTANCE, DISTANCE_EXTRA
+from Rattle.streams.specs use
+    Next, Now, after, ask, bits, climb, distance, farther, is_long, kind, length, lengths, long, look, looking, match_of, nearest, next, other, proper, right, skip, step, stepping, token, tokens, took,
+    up_to_29
+from Rattle.streams.specs.Reaching use Leads, leads-ask, leads-bind, leads-bits, leads-climb, leads-done, leads-if, leads-is
+from Rattle.streams.types use Course, Least, Notes, Packer, Quick
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length as size_of
+from native.Nat use div-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- tokens
+
+-- What a block says about its text: the byte that is there, or that the next l bytes are those d back.
+pub data Piece : Type 0 where
+  byte : Piece
+  copy : ℕ → ℕ → Piece
+
+abbrev pub covers : Piece → ℕ
+covers byte = 1
+covers (copy l d) = l
+
+abbrev pub coded : List ℕ → ℕ → Piece → ℕ
+coded t p byte = get t p
+coded t p (copy l d) = l * 65536 + (d - 1)
+
+-- That a piece may stand at p.
+abbrev pub Fits : List ℕ → ℕ → Piece → Type 0
+Fits t p byte = p < size_of t
+Fits t p (copy l d) = (3 ≤ l) × (l ≤ 258) × (1 ≤ d) × (d ≤ 32768) × (p + l ≤ size_of t)
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes t = (i : ℕ) → get t i < 256
+
+-- ---- a distance
+
+abbrev pub above : ℕ → ℕ
+above z = get DISTANCE z + 2 ^ get DISTANCE_EXTRA z
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (false-true h)
+  where
+    false-true : false ≡ true → ⊥
+    false-true e = subst (λ b. cond b ⊥ (ℕ)) e 0
+
+-- Each slot goes on where the one before it ends.
+joins : ℕ → Bool
+joins zero = true
+joins (suc z) = eqb (get DISTANCE (suc z)) (above z) && joins z
+
+all-join : joins 29 ≡ true
+unfolding joins
+all-join = refl
+
+joined-at : (n z : ℕ) → z < n → joins n ≡ true → get DISTANCE (suc z) ≡ above z
+unfolding joins
+joined-at zero z lt h = absurd omega
+joined-at (suc n) z lt h =
+    let two = both (eqb (get DISTANCE (suc n)) (above n)) (joins n) h in go (eqb z n) refl two (λ lt. joined-at n z lt two.1)
+  where
+    less : z < suc n → (z ≡ n → ⊥) → z < n
+    less lt other = grind
+    go : (b : Bool) → eqb z n ≡ b → (eqb (get DISTANCE (suc n)) (above n) ≡ true) × (joins n ≡ true) → (z < n → get DISTANCE (suc z) ≡ above z) → get DISTANCE (suc z) ≡ above z
+    go true e two i = subst (λ z. get DISTANCE (suc z) ≡ above z) (sym ((eqb-eq-true_iff z n).0 e)) ((eqb-eq-true_iff _ _).0 two.0)
+    go false e two i = i (less lt ((eqb-eq-false_iff z n).0 e))
+
+abbrev pub Slot : ℕ → Type 0
+Slot d = (z : ℕ) × (z < 30) × (get DISTANCE z ≤ d + 1) × (d + 1 < above z)
+
+slot-below : (d z : ℕ) → z < 30 → d + 1 < above z → Slot d
+slot-below d zero few lt = (zero, omega, omega, lt)
+slot-below d (suc z) few lt = go (leb (get DISTANCE (suc z)) (d + 1)) refl (slot-below d z (omega few))
+  where
+    go : (b : Bool) → leb (get DISTANCE (suc z)) (d + 1) ≡ b → (d + 1 < above z → Slot d) → Slot d
+    go true e i = (suc z, few, (leb-eq-true_iff _ _).0 e, lt)
+    go false e i = i (omega ((leb-eq-false_iff (get DISTANCE (suc z)) (d + 1)).0 e, joined-at 29 z (omega few) all-join))
+
+-- Every distance has its slot, and its place in there.
+pub slot-of : (d : ℕ) → d < 32768 → Slot d
+slot-of d few = slot-below d 29 omega omega
+
+extra-few : (z : ℕ) → z < 30 → get DISTANCE_EXTRA z < 16
+extra-few z few = grind
+
+leads-distance : (kind d : ℕ) (m : Notes) → d < 32768 → (m' : Notes) × Leads (distance kind m) (d, m')
+leads-distance kind d m few =
+    let s = slot-of d few in
+    let z = s.0 in
+    let one = leads-climb (516 + kind * 32) 5 4 (32 + z) m (let e : (32 + z) / 2 ^ 5 ≡ 1 = omega s.1 in e) in
+    let x = d + 1 - get DISTANCE z in
+    let same : up_to_29 (32 + z - 32) ≡ z = grind only (s.1) in
+    let whole : get DISTANCE_EXTRA z % 16 ≡ get DISTANCE_EXTRA z = omega (extra-few z s.1) in
+    let room : x < 2 ^ (get DISTANCE_EXTRA z % 16) = subst (λ n. x < 2 ^ n) (sym whole) (omega (s.2, s.3)) in
+    let v : (get DISTANCE z + 65535 + x % 65536) % 65536 ≡ d = omega (s.2, few) in
+    (one.0,
+     leads-bind (climb (516 + kind * 32) 5 4 m)
+       (λ (r : ℕ × Notes). let z = up_to_29 (r.0 - 32) in bind (bits 0 (get DISTANCE_EXTRA z % 16)) (λ x. done ((get DISTANCE z + 65535 + x % 65536) % 65536, r.1))) (32 + z, one.0) (d, one.0) one.1
+       (subst (λ z'. Leads {A = ℕ × Notes} (bind (bits 0 (get DISTANCE_EXTRA z' % 16)) (λ x. done ((get DISTANCE z' + 65535 + x % 65536) % 65536, one.0))) (d, one.0)) (sym same)
+         (leads-bind (bits 0 (get DISTANCE_EXTRA z % 16)) (λ x. done ((get DISTANCE z + 65535 + x % 65536) % 65536, one.0)) x (d, one.0)
+           (leads-bits 0 (get DISTANCE_EXTRA z % 16) x (div-eq_of_lt room)) (leads-is _ (d, one.0) (ap (λ v. (v, one.0)) v)))))
+
+-- ---- one token
+
+leads-lengths : (kind long l : ℕ) (m : Notes) → 3 ≤ l → l ≤ 258 → (m' : Notes) × Leads (lengths kind long m) (l, m')
+leads-lengths kind long l m low high =
+    let one = leads-climb (580 + kind * 512 + long * 256) 8 4 (l + 253) m (let e : (l + 253) / 2 ^ 8 ≡ 1 = omega (low, high) in e) in
+    (one.0,
+     leads-bind (climb (580 + kind * 512 + long * 256) 8 4 m) (λ (r : ℕ × Notes). done (r.0 - 253, r.1)) (l + 253, one.0) (l, one.0) one.1
+       (leads-is (l + 253 - 253, one.0) (l, one.0) (ap (λ v. (v, one.0)) (let e : l + 253 - 253 ≡ l = omega in e))))
+
+-- The length of a match, or 0 where one was foretold and a byte comes.
+leads-length : (kind long l : ℕ) (m : Notes) → ((3 ≤ l) × (l ≤ 258)) ⊎ ((l ≡ 0) × (long ≡ 1)) → (m' : Notes) × Leads (length kind long m) (l, m')
+leads-length kind long l m (inl h) = go (ltb 0 long)
+  where
+    go : (b : Bool) → (m' : Notes) × Leads {A = ℕ × Notes} (cond b (bind (ask (512 + kind) 4 m) (λ (r : Bool × Notes). cond r.0 (done (0, r.1)) (lengths kind long r.1))) (lengths kind long m)) (l, m')
+    go true =
+        let a = leads-ask (512 + kind) 4 m false in
+        let b = leads-lengths kind long l a.0 h.0 h.1 in
+        (b.0, leads-bind (ask (512 + kind) 4 m) (λ (r : Bool × Notes). cond r.0 (done (0, r.1)) (lengths kind long r.1)) (false, a.0) (l, b.0) a.1 b.1)
+    go false = leads-lengths kind long l m h.0 h.1
+leads-length kind long l m (inr h) =
+    let a = leads-ask (512 + kind) 4 m true in
+    (a.0,
+     subst (λ long. Leads (length kind long m) (l, a.0)) (sym h.1)
+       (leads-bind (ask (512 + kind) 4 m) (λ (r : Bool × Notes). cond r.0 (done (0, r.1)) (lengths kind 1 r.1)) (true, a.0) (l, a.0) a.1 (leads-is (0, a.0) (l, a.0) (ap (λ v. (v, a.0)) (sym h.0)))))
+
+leads-farther : (kind l d : ℕ) (m : Notes) (k : Packer) → l ≤ 258 → 1 ≤ d → d ≤ 32768 → (m' : Notes) × Leads (farther kind l m k) (l * 65536 + (d - 1), m', k)
+leads-farther kind l d m k few some near =
+    let r = leads-distance kind (d - 1) m (omega (some, near)) in
+    (r.0,
+     leads-bind (distance kind m) (λ (r : ℕ × Notes). done (match_of l r.0, r.1, k)) (d - 1, r.0) (l * 65536 + (d - 1), r.0, k) r.1
+       (leads-is (match_of l (d - 1), r.0, k) (l * 65536 + (d - 1), r.0, k) (ap {B = Next} (λ v. (v, r.0, k)) (let e : l % 65536 * 65536 + (d - 1) % 65536 ≡ l * 65536 + (d - 1) = omega (few, near) in e))))
+
+-- A match that wasn't foretold.
+leads-match : (t : List ℕ) (p long l d : ℕ) (m : Notes) (k : Packer) → Fits t p (copy l d) → (m' : Notes) × Leads (other t p long m k) (l * 65536 + (d - 1), m', (nearest k t p l).0)
+leads-match t p long l d m k h =
+    let a = leads-length (kind k) long l m (inl (h.0, h.1)) in
+    let v : ℕ → Next = λ e. (e, a.0, k) in
+    let b = said (ltb 0 (nearest k t p l).1) a.0 in
+    (b.0,
+     leads-bind (length (kind k) long m) _ (l, a.0) (l * 65536 + (d - 1), b.0, (nearest k t p l).0) a.1
+       (leads-if (eqb l 0) false _ _ _ ((eqb-eq-false_iff l 0).1 (λ e. omega (e, h.0)))
+         (leads-if (leb (size_of t) p || ltb (size_of t - p) l) false _ _ _ (grind only (h.4, h.0)) b.1)))
+  where
+    said : (b : Bool) (m1 : Notes) → (m' : Notes) × Leads {A = Next}
+        (cond b (bind (ask (514 + kind k) 4 m1) (λ (r : Bool × Notes). cond r.0 (done (match_of l ((nearest k t p l).1 - 1), r.1, (nearest k t p l).0)) (farther (kind k) l r.1 (nearest k t p l).0)))
+          (farther (kind k) l m1 (nearest k t p l).0)) (l * 65536 + (d - 1), m', (nearest k t p l).0)
+    said true m1 =
+        let a = leads-ask (514 + kind k) 4 m1 false in
+        let f = leads-farther (kind k) l d a.0 (nearest k t p l).0 h.1 h.2 h.3 in
+        (f.0, leads-bind (ask (514 + kind k) 4 m1) _ (false, a.0) (l * 65536 + (d - 1), f.0, (nearest k t p l).0) a.1 f.1)
+    said false m1 = leads-farther (kind k) l d m1 (nearest k t p l).0 h.1 h.2 h.3
+
+leads-right : (kind long : ℕ) (m : Notes) (b : Bool) → (m' : Notes) × Leads (right kind long m) (b, m')
+leads-right kind long m b =
+    let a = leads-ask (kind * 256 + m.missed % 64 * 2 + long) 5 m b in
+    (_, leads-bind (ask (kind * 256 + m.missed % 64 * 2 + long) 5 m) _ (b, a.0) _ a.1 (leads-done _))
+
+-- Who foretells looks for a match at most.
+abbrev pub Asked : List ℕ → ℕ → Packer → Packer → Type 0
+Asked t p k k' = (k' ≡ k) ⊎ ((l : ℕ) × (k' ≡ (nearest k t p l).0))
+
+-- Any piece can be said, if a byte is only foretold where it stands.
+pub leads-token : (t : List ℕ) (p e : ℕ) (m : Notes) (k : Packer) (x : Piece) → There t p e → Fits t p x →
+    (m' : Notes) × (k' : Packer) × Leads (token t p e m k) (coded t p x, m', k') × Asked t p k k'
+leads-token t p e m k (copy l d) there h =
+    let a = leads-right (kind k) (is_long e) m false in
+    let b = leads-match t p (is_long e) l d a.0 k h in
+    (b.0, (nearest k t p l).0, leads-bind (right (kind k) (is_long e) m) _ (false, a.0) (l * 65536 + (d - 1), b.0, (nearest k t p l).0) a.1 b.1, inr (l, refl))
+leads-token t p e m k byte there h = go (ltb e 65536) refl
+  where
+    go : (b : Bool) → ltb e 65536 ≡ b → (m' : Notes) × (k' : Packer) × Leads (token t p e m k) (get t p, m', k') × Asked t p k k'
+    go true is =
+        let a = leads-right (kind k) (is_long e) m true in
+        let v : cond (proper e p (size_of t)) e 4294967295 ≡ get t p = ap (λ b. cond (b || (((leb (e / 65536) 258 && ltb (e % 65536) 32768) && ltb p (size_of t)) && leb (e / 65536) (size_of t - p))) e 4294967295) is ∙ there ((ltb-eq-true_iff e 65536).0 is) in
+        (a.0, k, leads-bind (right (kind k) (is_long e) m) _ (true, a.0) (get t p, a.0, k) a.1 (leads-is _ (get t p, a.0, k) (ap {B = Next} (λ v. (v, a.0, k)) v)), inl refl)
+    go false is =
+        let a = leads-right (kind k) (is_long e) m false in
+        let b = leads-length (kind k) (is_long e) 0 a.0 (inr (refl, ap (λ b. cond b 0 1) is)) in
+        (b.0, k,
+         leads-bind (right (kind k) (is_long e) m) _ (false, a.0) (get t p, b.0, k) a.1 (leads-bind (length (kind k) (is_long e) a.0) _ (0, b.0) (get t p, b.0, k) b.1 (leads-done _)), inl refl)
+
+-- ---- between two tokens
+
+-- For the packers of least cost, a block is looked at up to `seen`, and only from a place where that was reached.
+abbrev pub Rested : ℕ → ℕ → Packer → Type 0
+Rested p seen (Quick c) = Sound c
+Rested p seen (Least c) = (seen ≤ p) × (c.entered ≤ p)
+
+abbrev pub Ready : List ℕ → ℕ → ℕ → ℕ → Packer → Type 0
+Ready t p seen end (Quick c) = Sound c
+Ready t p seen end (Least c) = (p < seen) × (seen ≤ end) × (c.entered ≡ seen) × ((q : ℕ) → p ≤ q → q < seen → There t q (cheapest.next c q))
+
+abbrev pub Honest : List ℕ → ℕ → ℕ → ℕ → Packer → Type 0
+Honest t p seen end k = Rested p seen k ⊎ Ready t p seen end k
+
+look-ready : (t : List ℕ) (p seen to end : ℕ) (near far : List ℕ) (k : Packer) → Rested p seen k → p < to → to ≤ end → end ≤ size_of t → Ready t p to end (look k t p to near far)
+look-ready t p seen to end near far (Quick c) h lt le within = h
+look-ready t p seen to end near far (Least c) h lt le within =
+    let b = block-honest c t p to near far h.1 (omega (lt, le, within)) (omega lt) in
+    let all : cheapest.block_end p to (size_of t) ≡ to = grind only (lt, le, within) in
+    (lt, le, b.0 ∙ all, λ q low top. b.3 q low (subst (λ x. q < x) (sym all) top))
+
+next-there : (t : List ℕ) (p seen end : ℕ) (k : Packer) → Ready t p seen end k → p < size_of t → There t p (next k t p).1 × Ready t p seen end (next k t p).0
+next-there t p seen end (Quick c) h lt = let n = next-honest c t p h lt in (n.1, n.0)
+next-there t p seen end (Least c) h lt = (h.3 p omega h.0, h)
+
+asked-ready : (t : List ℕ) (p seen end : ℕ) (k k' : Packer) → Ready t p seen end k → Asked t p k k' → Ready t p seen end k'
+asked-ready t p seen end k k' h (inl e) = subst (λ k. Ready t p seen end k) (sym e) h
+asked-ready t p seen end (Quick c) k' h (inr a) = subst (λ k. Ready t p seen end k) (sym a.1) (nearest-sound c t p a.0 h)
+asked-ready t p seen end (Least c) k' h (inr a) = subst (λ k. Ready t p seen end k) (sym a.1) h
+
+took-honest : (t : List ℕ) (p seen end l : ℕ) (right : Bool) (k : Packer) → Ready t p seen end k → Honest t (p + l) seen end (took k t p l right)
+took-honest t p seen end l right (Quick c) h = inr (took-sound c t p l right h)
+took-honest t p seen end l right (Least c) h = go (ltb (p + l) seen) refl
+  where
+    go : (b : Bool) → ltb (p + l) seen ≡ b → Honest t (p + l) seen end (Least c)
+    go true e = inr ((ltb-eq-true_iff (p + l) seen).0 e, h.1, h.2, λ q low top. h.3 q (omega low) top)
+    go false e = let le = (ltb-eq-false_iff (p + l) seen).0 e in inl (le, omega (h.2, le))
+
+abbrev pub going : List ℕ → ℕ → ℕ → Course
+going ts p seen = record { tokens = ts; p = p; seen = seen; fine = true }
+
+after-fits : (t : List ℕ) (seen e : ℕ) (ts : List ℕ) (p old : ℕ) (x : Piece) (m : Notes) (k : Packer) → Bytes t → Fits t p x →
+    after t seen (going ts p old) e (coded t p x) m k ≡ (m, took k t p (covers x) (eqb (coded t p x) e), going (ts ++ [ coded t p x ]) (p + covers x) seen)
+after-fits t seen e ts p old byte m k bytes h =
+    let small = bytes p in
+    let one : long (get t p) ≡ 1 = grind only (small) in
+    let off : ((eqb (get t p) 4294967295 || leb (size_of t) p) || ltb (size_of t - p) (long (get t p))) ≡ false = grind only (small, h, one) in grind only (off, one)
+after-fits t seen e ts p old (copy l d) m k bytes h =
+    let v = l * 65536 + (d - 1) in
+    let one : long v ≡ l = grind only (h.0, h.2, h.3) in
+    let off : ((eqb v 4294967295 || leb (size_of t) p) || ltb (size_of t - p) (long v)) ≡ false = grind only (h.0, h.1, h.2, h.3, h.4, one) in grind only (off, one)
+
+-- ---- the tokens of a block
+
+abbrev pub Said : List ℕ → ℕ → ℕ → Tree Now → List ℕ → ℕ → ℕ → Type 0
+Said t end one tree ts p seen = (m' : Notes) × (k' : Packer) × Leads tree (m', k', going ts p seen) × Honest t p seen end k' × (kind k' ≡ one)
+
+-- A packer stays of its kind.
+next-kind : (t : List ℕ) (p : ℕ) (k : Packer) → kind (next k t p).0 ≡ kind k
+next-kind t p (Quick c) = refl
+next-kind t p (Least c) = refl
+
+asked-kind : (t : List ℕ) (p : ℕ) (k k' : Packer) → Asked t p k k' → kind k' ≡ kind k
+asked-kind t p k k' (inl e) = ap kind e
+asked-kind t p (Quick c) k' (inr a) = ap kind a.1
+asked-kind t p (Least c) k' (inr a) = ap kind a.1
+
+took-kind : (t : List ℕ) (p l : ℕ) (right : Bool) (k : Packer) → kind (took k t p l right) ≡ kind k
+took-kind t p l right (Quick c) = refl
+took-kind t p l right (Least c) = refl
+
+look-kind : (t : List ℕ) (p end : ℕ) (near far : List ℕ) (k : Packer) → kind (look k t p end near far) ≡ kind k
+look-kind t p end near far (Quick c) = refl
+look-kind t p end near far (Least c) = refl
+
+said-of : (t : List ℕ) (end one two : ℕ) (tree : Tree Now) (ts : List ℕ) (p seen : ℕ) → one ≡ two → Said t end one tree ts p seen → Said t end two tree ts p seen
+said-of t end one two tree ts p seen e h = (h.0, h.1, h.2, h.3, h.4 ∙ e)
+
+leads-stepping : (t : List ℕ) (seen end : ℕ) (ts : List ℕ) (p old : ℕ) (x : Piece) (m : Notes) (k : Packer) → Bytes t → Fits t p x → p < size_of t → Ready t p seen end k →
+    Said t end (kind k) (stepping t seen m k (going ts p old)) (ts ++ [ coded t p x ]) (p + covers x) seen
+leads-stepping t seen end ts p old x m k bytes h lt ready =
+    let e = next k t p in
+    let n = next-there t p seen end k ready lt in
+    let r = leads-token t p e.1 m e.0 x n.0 h in
+    let is = after-fits t seen e.1 ts p old x r.0 r.1 bytes h in
+    (r.0, took r.1 t p (covers x) (eqb (coded t p x) e.1),
+     leads-bind (token t p e.1 m e.0) (λ (r : Next). done (after t seen (going ts p old) e.1 r.0 r.1 r.2)) (coded t p x, r.0, r.1) _ r.2 (leads-is _ _ is),
+     took-honest t p seen end (covers x) (eqb (coded t p x) e.1) r.1 (asked-ready t p seen end e.0 r.1 n.1 r.3),
+     took-kind t p (covers x) (eqb (coded t p x) e.1) r.1 ∙ asked-kind t p e.0 r.1 r.3 ∙ next-kind t p k)
+
+rested-now : (t : List ℕ) (p seen end : ℕ) (k : Packer) → Honest t p seen end k → seen ≤ p → Rested p seen k
+rested-now t p seen end k (inl h) le = h
+rested-now t p seen end (Quick c) (inr h) le = h
+rested-now t p seen end (Least c) (inr h) le = absurd (omega (h.0, le))
+
+ready-now : (t : List ℕ) (p seen end : ℕ) (k : Packer) → Honest t p seen end k → p < seen → Ready t p seen end k
+ready-now t p seen end k (inr h) lt = h
+ready-now t p seen end (Quick c) (inl h) lt = h
+ready-now t p seen end (Least c) (inl h) lt = absurd (omega (h.0, lt))
+
+leads-step : (t : List ℕ) (end : ℕ) (near far ts : List ℕ) (p seen : ℕ) (x : Piece) (m : Notes) (k : Packer) → Bytes t → Fits t p x → p < end → end ≤ size_of t → Honest t p seen end k →
+    (seen' : ℕ) × Said t end (kind k) (step t end near far m k (going ts p seen)) (ts ++ [ coded t p x ]) (p + covers x) seen'
+leads-step t end near far ts p seen x m k bytes h lt within honest = go (leb seen p) refl
+  where
+    go : (b : Bool) → leb seen p ≡ b →
+        (seen' : ℕ) × Said t end (kind k) (cond b (stepping t (looking (going ts p seen) end) m (look k t p (looking (going ts p seen) end) near far) (going ts p seen)) (stepping t seen m k (going ts p seen)))
+          (ts ++ [ coded t p x ]) (p + covers x) seen'
+    go true e =
+        let to = looking (going ts p seen) end in
+        let some : p < to = grind only (lt) in
+        let le : to ≤ end = grind only (lt) in
+        (to,
+         said-of t end (kind (look k t p to near far)) (kind k) (stepping t to m (look k t p to near far) (going ts p seen)) (ts ++ [ coded t p x ]) (p + covers x) to (look-kind t p to near far k)
+           (leads-stepping t to end ts p seen x m (look k t p to near far) bytes h (omega (lt, within)) (look-ready t p seen to end near far k (rested-now t p seen end k honest ((leb-eq-true_iff seen p).0 e)) some le within)))
+    go false e = (seen, leads-stepping t seen end ts p seen x m k bytes h (omega (lt, within)) (ready-now t p seen end k honest (omega ((leb-eq-false_iff seen p).0 e))))
+
+abbrev pub AllFit : List ℕ → ℕ → List Piece → Type 0
+AllFit t p [] = ⊤
+AllFit t p (x ∷ xs) = Fits t p x × AllFit t (p + covers x) xs
+
+abbrev pub total : List Piece → ℕ
+total [] = 0
+total (x ∷ xs) = covers x + total xs
+
+abbrev pub all_coded : List ℕ → ℕ → List Piece → List ℕ
+all_coded t p [] = []
+all_coded t p (x ∷ xs) = coded t p x ∷ all_coded t (p + covers x) xs
+
+-- A block ends with its last piece, as they are counted, or as its text is.
+abbrev pub Stops : ℕ → ℕ → ℕ → List Piece → Type 0
+Stops f p end xs = (f ≡ size_of xs) ⊎ ((p + total xs ≡ end) × (size_of xs ≤ f))
+
+covers-some : (t : List ℕ) (p : ℕ) (x : Piece) → Fits t p x → 1 ≤ covers x
+covers-some t p byte h = omega
+covers-some t p (copy l d) h = omega h.0
+
+pub total-counts : (t : List ℕ) (p : ℕ) (xs : List Piece) → AllFit t p xs → size_of xs ≤ total xs
+total-counts t p [] h = omega
+total-counts t p (x ∷ xs) h = omega (covers-some t p x h.0, total-counts t (p + covers x) xs h.1)
+
+said-is : (t : List ℕ) (end one : ℕ) (tree : Tree Now) (ts ts' : List ℕ) (p p' seen : ℕ) → ts ≡ ts' → p ≡ p' → Said t end one tree ts p seen → Said t end one tree ts' p' seen
+said-is t end one tree ts ts' p p' seen e i h = subst (λ ts. Said t end one tree ts p' seen) e (subst (λ p. Said t end one tree ts p seen) i h)
+
+-- The notes can say all pieces of a block, whatever is foretold.
+pub leads-tokens : (xs : List Piece) (f : ℕ) (t : List ℕ) (end : ℕ) (near far ts : List ℕ) (p seen : ℕ) (m : Notes) (k : Packer) →
+    Bytes t → AllFit t p xs → p + total xs ≤ end → end ≤ size_of t → Stops f p end xs → Honest t p seen end k →
+    (seen' : ℕ) × Said t end (kind k) (tokens f t end near far m k (going ts p seen)) (ts ++ all_coded t p xs) (p + total xs) seen'
+leads-tokens [] zero t end near far ts p seen m k bytes h le within stop honest =
+    (seen, said-is t end (kind k) (tokens zero t end near far m k (going ts p seen)) ts (ts ++ []) p (p + 0) seen (sym (append-nil ts)) omega (m, k, leads-done {A = Now} (m, k, going ts p seen), honest, refl))
+leads-tokens [] (suc f) t end near far ts p seen m k bytes h le within (inl e) honest = absurd (omega e)
+leads-tokens [] (suc f) t end near far ts p seen m k bytes h le within (inr e) honest =
+    let on : (leb end p || false) ≡ true = grind only (e.0) in
+    (seen, said-is t end (kind k) (tokens (suc f) t end near far m k (going ts p seen)) ts (ts ++ []) p (p + 0) seen (sym (append-nil ts)) omega (m, k, leads-if (leb end p || false) true _ _ _ on (leads-done {A = Now} (m, k, going ts p seen)), honest, refl))
+leads-tokens (x ∷ xs) zero t end near far ts p seen m k bytes h le within (inl e) honest = absurd (omega e)
+leads-tokens (x ∷ xs) zero t end near far ts p seen m k bytes h le within (inr e) honest = absurd (omega e.1)
+leads-tokens (x ∷ xs) (suc f) t end near far ts p seen m k bytes h le within stop honest =
+    let some = covers-some t p x h.0 in
+    let on : (leb end p || false) ≡ false = grind only (some, le) in
+    let a = leads-step t end near far ts p seen x m k bytes h.0 (omega (some, le)) within honest in
+    let one = a.1 in
+    let stop' : Stops f (p + covers x) end xs = elim stop [ inl e ↦ inl (omega e) | inr e ↦ inr (omega e.0, omega e.1) ] in
+    let b = leads-tokens xs f t end near far (ts ++ [ coded t p x ]) (p + covers x) a.0 one.0 one.1 bytes h.1 (omega le) within stop' one.3 in
+    let two = b.1 in
+    (b.0,
+     said-is t end (kind k) (tokens (suc f) t end near far m k (going ts p seen)) ((ts ++ [ coded t p x ]) ++ all_coded t (p + covers x) xs) (ts ++ coded t p x ∷ all_coded t (p + covers x) xs)
+       (p + covers x + total xs) (p + (covers x + total xs)) b.0 (append_assoc ts [ coded t p x ] (all_coded t (p + covers x) xs)) omega
+       (two.0, two.1,
+        leads-if (leb end p || false) false _ _ _ on
+          (leads-bind (step t end near far m k (going ts p seen)) (λ (r : Now). tokens f t end near far r.0 r.1 r.2) (one.0, one.1, going (ts ++ [ coded t p x ]) (p + covers x) a.0) _ one.2 two.2),
+        two.3, two.4 ∙ one.4))

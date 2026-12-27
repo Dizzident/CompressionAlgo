@@ -1,0 +1,140 @@
+-- What a packer like zlib would send next. Each function does what the code does, step for step, and what isn't there counts as 0.
+
+pub mod Foretold
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.chains.types use Chains, Level, FAR, WINDOW
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+
+abbrev pub levels : ℕ → ℕ → ℕ → ℕ → Level
+levels good lazy nice chain = record { good = good; lazy = lazy; nice = nice; chain = chain }
+
+abbrev pub level : ℕ → Level
+level m =
+    cond (eqb m 1) (levels 4 4 8 4)
+      (cond (eqb m 2) (levels 4 5 16 8)
+        (cond (eqb m 3) (levels 4 6 32 32)
+          (cond (eqb m 4) (levels 4 4 16 16)
+            (cond (eqb m 5) (levels 8 16 32 32)
+              (cond (eqb m 6) (levels 8 16 128 128)
+                (cond (eqb m 7) (levels 8 32 128 256) (cond (eqb m 8) (levels 32 128 258 1024) (levels 32 258 258 4096))))))))
+
+abbrev pub fresh : ℕ → ℕ → Chains
+fresh mode how = record { mode = mode; how = how; head = replicate 32768 0; before = replicate 32768 0; entered = 0; known = 0; distance = 0 }
+
+abbrev pub hash : List ℕ → ℕ → ℕ
+hash t i = bit_xor (bit_xor (get t i * 1024) (get t (i + 1) * 32)) (get t (i + 2)) % 32768
+
+abbrev pub alike : ℕ → List ℕ → ℕ → ℕ → ℕ
+alike zero t a b = 0
+alike (suc f) t a b = cond (eqb (get t a) (get t b)) (suc (alike f t (a + 1) (b + 1))) 0
+
+pub alike-most : (f : ℕ) (t : List ℕ) (a b : ℕ) → alike f t a b ≤ f
+alike-most zero t a b = omega
+alike-most (suc f) t a b = go (eqb (get t a) (get t b)) (alike-most f t (a + 1) (b + 1))
+  where
+    go : (e : Bool) → alike f t (a + 1) (b + 1) ≤ f → cond e (suc (alike f t (a + 1) (b + 1))) 0 ≤ suc f
+    go true h = omega h
+    go false h = omega
+
+abbrev pub entering : ℕ → List ℕ → Chains → Chains
+entering zero t c = c
+entering (suc f) t c =
+    let i = c.entered in
+    let h = hash t i in
+    entering f t
+      (record {
+        mode = c.mode;
+        how = c.how;
+        head = set c.head h ((i + 1) % 4294967296);
+        before = set c.before (i % 32768) (get c.head h);
+        entered = i + 1;
+        known = c.known;
+        distance = c.distance
+      })
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb a b) a b
+
+abbrev pub enter : Chains → List ℕ → ℕ → Chains
+enter c t to = entering (least to (length t - 2) - c.entered) t c
+
+-- Along the chain, at most f places.
+abbrev pub search : ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+search zero before t p most nice at got distance = (got, distance)
+search (suc f) before t p most nice at got distance =
+    let from = at - 1 in
+    let l = cond (eqb (get t (from + got)) (get t (p + got)) && eqb (get t from) (get t p)) (alike most t from p) 0 in
+    let next = get before (from % 32768) in
+    let got' = cond (ltb got l) l got in
+    let distance' = cond (ltb got l) (p - at) distance in
+    cond (ltb got l && leb nice l) (got', distance')
+      (cond ((ltb next 2 || ltb p next) || leb 32506 (p + 1 - next)) (got', distance') (search f before t p most nice next got' distance'))
+
+abbrev pub longest : Chains → List ℕ → ℕ → ℕ → Chains × (ℕ × ℕ)
+longest c t p best =
+    let left = length t - p in
+    let e = enter c t p in
+    let v = level e.mode in
+    let most = least left 258 in
+    let first = get e.head (hash t p) in
+    cond (ltb left 3) (c, (2, 0))
+      (cond (((ltb first 2 || ltb p first) || ltb 32506 (p + 1 - first)) || leb most best) (e, (best, 0))
+        (e, search (cond (leb v.good best) (v.chain / 4) v.chain) e.before t p most (least v.nice most) first best 0))
+
+abbrev pub matched : ℕ → ℕ → ℕ
+matched l d = l % 65536 * 65536 + d % 65536
+
+abbrev pub knowing : Chains → ℕ → ℕ → Chains
+knowing c l d = record { mode = c.mode; how = c.how; head = c.head; before = c.before; entered = c.entered; known = l; distance = d }
+
+-- A match of length l at p, unless the one after this byte is longer.
+abbrev pub lazily : Chains → List ℕ → ℕ → ℕ → ℕ → Chains × ℕ
+lazily c t p l d =
+    let r = longest c t (p + 1) l in
+    cond (ltb l 3) (c, get t p) (cond (leb (level c.mode).lazy l || ltb (length t - p) 2) (c, matched l d) (cond (leb r.1.0 l) (r.0, matched l d) (knowing r.0 r.1.0 r.1.1, get t p)))
+
+abbrev pub worth : ℕ → ℕ → ℕ → ℕ
+worth how l d = cond ((eqb l 3 && leb 4096 d) || (leb l 5 && eqb how 1)) 2 l
+
+abbrev pub again : List ℕ → ℕ → ℕ
+again t p = let l = alike (least (length t - p) 258) t p (p - 1) in cond (eqb p 0) (get t p) (cond (leb 3 l) (matched l 0) (get t p))
+
+abbrev pub next : Chains → List ℕ → ℕ → Chains × ℕ
+next c t p =
+    let r = longest c t p 2 in
+    cond (leb (length t) p) (c, 0)
+      (cond (eqb c.how 2) (c, again t p)
+        (cond (ltb 3 c.mode && ltb 0 c.known) (lazily (knowing c 0 c.distance) t p c.known c.distance)
+          (cond (ltb 3 r.0.mode) (lazily r.0 t p (worth r.0.how r.1.0 r.1.1) r.1.1) (r.0, cond (leb 3 r.1.0) (matched r.1.0 r.1.1) (get t p)))))
+
+abbrev pub entered_to : Chains → ℕ → Chains
+entered_to c i = record { mode = c.mode; how = c.how; head = c.head; before = c.before; entered = i; known = c.known; distance = c.distance }
+
+abbrev pub passed : Chains → List ℕ → ℕ → ℕ → Chains
+passed c t p l =
+    let e = enter c t (p + 1) in
+    cond ((((eqb c.how 2 || ltb 3 c.mode) || leb l 1) || leb 65536 l) || leb (length t) p) c (cond (ltb (level e.mode).lazy l) (entered_to e (p + l)) e)
+
+abbrev pub took : Chains → List ℕ → ℕ → ℕ → Bool → Chains
+took c t p l right = passed (cond right c (knowing c 0 c.distance)) t p l
+
+abbrev pub skip : Chains → Chains
+skip c = knowing c 0 c.distance
+
+abbrev pub nearing : ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+nearing zero before t p l at = 0
+nearing (suc f) before t p l at =
+    let e = get before ((at - 1) % 32768) in
+    cond (eqb at 0 || (leb at p && ltb 32768 (p + 1 - at))) 0
+      (cond (leb at p && eqb (alike l t (at - 1) p) l) (p + 1 - at) (nearing f before t p l (cond (ltb e at) e 0)))
+
+abbrev pub nearest : Chains → List ℕ → ℕ → ℕ → Chains × ℕ
+nearest c t p l =
+    let e = enter c t p in
+    let first = get e.head (hash t p) in cond (leb (length t) p || ltb (length t - p) l) (c, 0) (e, nearing first e.before t p l first)

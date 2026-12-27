@@ -1,0 +1,54 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `found_trial FILE...` takes each file apart where it holds packed streams, says what they are, and restores the file from the parts. It has to be the same.
+
+use std::env;
+use std::fs;
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    for name in &args[1..] {
+        let d = fs::read(name).unwrap();
+        let start = Instant::now();
+        let x = match found::find(&d) {
+            None => {
+                println!("{}: nothing in {} bytes, {} ms", name, d.len(), start.elapsed().as_millis());
+                continue;
+            }
+            Some(x) => x,
+        };
+        let took = start.elapsed().as_millis();
+        for s in &x.seen {
+            println!("  stream at {}: {} bytes, text {}, habit {} {}", s.at, s.long, s.text, s.by.mode, s.by.how);
+        }
+        let count = x.seen.len() as u64;
+        let pictures: usize = x.drawn.iter().map(|p| p.pixels.len()).sum();
+        println!("{}: {} streams of {} bytes in {}; notes {} and {}, rest {}, texts {}, symbols {}, {} pictures of {}; {} ms", name, count, x.packed, d.len(), x.notes.len(), x.more.as_ref().map_or(0, |m| m.len()), x.rest.len(), x.texts.len(), x.symbols.len(), x.drawn.len(), pictures, took);
+        let more = x.more.is_some();
+        let mut rest = x.rest;
+        let mut gone = opened::Gone { size: 0, rules: holes::Rules { marks: Vec::new(), ahead: Vec::new(), counts: Vec::new(), kinds: Vec::new() }, numbers: Vec::new() };
+        let mut holes: Vec<u32> = Vec::new();
+        if let Some(c) = x.closed {
+            println!("  numbers: {} rules, notes {}, {} -> {}", c.rules.marks.len(), c.notes.len(), c.size, c.left.len());
+            let (all, places) = holes::walk(&c.left, &c.rules, &c.notes, c.size, 1 << 30).unwrap();
+            rest = all;
+            holes = places;
+            gone = opened::Gone { size: c.size, rules: c.rules, numbers: c.notes };
+        }
+        let mut drawn: Vec<u8> = Vec::new();
+        let mut ends: Vec<u32> = Vec::new();
+        for p in &x.drawn {
+            drawn.extend_from_slice(&p.pixels);
+            ends.push(drawn.len() as u32);
+        }
+        let noted = gone.rules.marks.len() > 0;
+        let front = opened::Front { count, notes: x.notes, more: x.more.unwrap_or(Vec::new()), pictures: ends.len() as u64, gone };
+        let parts = opened::Parts { rest, texts: x.texts, symbols: x.symbols, drawn, ends };
+        match opened::restore(&front, parts, more, noted, &holes, d.len(), 1 << 30) {
+            Some(back) => assert!(back[..] == d[..], "it isn't the same"),
+            None => panic!("it is refused"),
+        }
+    }
+}

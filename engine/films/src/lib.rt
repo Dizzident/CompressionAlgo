@@ -1,0 +1,851 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 27: `video_decode` of `prototype/fast/video.h`. Frames that lay in the data as they are were taken out and coded by themselves. What is left, so the
+//! headers, the marks between frames and the sound, was packed as if they had never been there.
+
+use choices::Source;
+use headers::{within, word};
+use lists::{at16, at32, at8, put16, put8, put_weight, wrap};
+use sides::{fresh, given, side, Plane, Side, Sizes};
+use strips::{cell, column, frame, Frame, Words};
+use std::mem;
+
+ghost { from native.List use drop };
+ghost { from Prim.Native.Nat use suc };
+
+/// Where the samples of a plane are within the bytes of a frame: the first one, how far it is to the next row, and to the next one beside it.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub at: u32,
+    pub line: u32,
+    pub step: u8,
+}
+
+/// A frame that isn't the same as the one before: where it begins, which of the packed bytes are its own, and whether it was packed in another way.
+#[derive(Clone, Copy)]
+pub struct Coded {
+    pub from: u32,
+    pub at: usize,
+    pub end: usize,
+    pub other: bool,
+}
+
+/// Of each frame: where it begins, and which of the coded ones it is.
+#[derive(Drop)]
+pub struct Order {
+    pub starts: Vec<u32>,
+    pub same: Vec<usize>,
+    pub coded: Vec<Coded>,
+    /// How long the coded ones are packed, and where the last frame ends.
+    pub packed: usize,
+    pub end: usize,
+}
+
+/// What stands in front of the frames.
+#[derive(Drop)]
+pub struct Film {
+    pub sizes: Sizes,
+    /// Bytes of a sample, of a frame, and of what stands at the end of each row and is no sample.
+    pub deep: u8,
+    pub bytes: u32,
+    pub spare: u8,
+    pub places: [Place; 4],
+    pub group: usize,
+    pub order: Order,
+}
+
+/// The same before it is known where the samples are.
+#[derive(Clone, Copy)]
+struct Form {
+    bits: u8,
+    deep: u8,
+    half: u8,
+    low: u8,
+    wide: u32,
+    high: u32,
+    bytes: u32,
+    spare: u8,
+}
+
+fn no_place() -> Place
+    ensures { result ≡ specs.no_place }
+{
+    Place { at: 0, line: 0, step: 0 }
+}
+
+fn not_coded() -> Coded
+    ensures { result ≡ specs.not_coded }
+{
+    Coded { from: 0, at: 0, end: 0, other: false }
+}
+
+// ---- how large everything is
+
+/// A plane, whose rows begin at `from`.
+fn plane(wide: u32, high: u32, half: u8, low: u8, from: u32) -> Plane
+    requires { (0 < wide) × (wide ≤ 65536) × (0 < high) × (high ≤ 65536) }
+    ensures value { result ≡ specs.plane wide high half low from }
+    ensures small { specs.Small result × (result.row ≤ 2053) }
+{
+    let w = if half > 0 { (wide + 1) / 2 } else { wide };
+    let h = if low > 0 { (high + 1) / 2 } else { high };
+    Plane { wide: w, high: h, half, low, row: ((w + 159) / 32) as u16, from }
+}
+
+/// Where the rows of the next plane begin.
+fn behind(p: &Plane) -> u32
+    requires { specs.Small p.now × (p.now.row ≤ 2053) × (p.now.from ≤ 269090816) }
+    ensures value { result ≡ p.now.from + p.now.row * p.now.high }
+    ensures small { result ≤ p.now.from + 134545408 }
+{
+    p.from + p.row as u32 * p.high
+}
+
+/// The planes of a picture, of which all but the first may have half as many columns or rows.
+fn sizes_of(count: usize, bits: u8, wide: u32, high: u32, half: u8, low: u8) -> Sizes
+    requires { (0 < wide) × (wide ≤ 65536) × (0 < high) × (high ≤ 65536) }
+    ensures value { result ≡ specs.sizes_of count bits wide high half low }
+    ensures good { specs.Sized result }
+{
+    let a = plane(wide, high, 0, 0, 0);
+    let b = plane(wide, high, half, low, behind(&a));
+    let c = plane(wide, high, half, low, behind(&b));
+    let d = plane(wide, high, half, low, behind(&c));
+    let across = ((wide + 15) / 16) as u16;
+    let down = ((high + 15) / 16) as u16;
+    Sizes {
+        count,
+        planes: [a, b, c, d],
+        bits,
+        across,
+        down,
+        units: across as u32 * down as u32,
+        two: count == 3 && low > 0,
+        point: if bits < 10 { 4 } else { 14u8.saturating_sub(bits) },
+    }
+}
+
+/// How many bytes C takes for a plane in one frame.
+fn plane_takes(p: &Plane, units: u32) -> u64
+    ensures value { result ≡ specs.plane_takes p.now units }
+    ensures small { result < 2 ^ 57 }
+{
+    (p.row as u64 * 32) * (p.high as u64 + 8) * 4 + 256 + units as u64 + 64
+}
+
+/// How many bytes C takes for it, beside what goes in and out: two frames, and room for one thread.
+pub fn takes(z: &Sizes) -> u64
+    requires { z.now.count ≤ 4 }
+    ensures { result ≡ specs.takes z.now }
+{
+    let mut n = z.units as u64 * 5 + (z.down as u64 + 1) / 2 * 4 + 320;
+    for k in 0..z.count {
+        n += plane_takes(&z.planes[k], z.units);
+    }
+    let w = z.across as u64 * 16 + 192;
+    2 * n + (127040 + w / 2 + w * 10) / 64 * 64 + 63
+}
+
+// ---- the notes in front of the frames
+
+/// The first notes: 0 planes stand for data without frames.
+pub fn planes(r: &[u8], at: usize) -> Option<(usize, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.planes (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures few { specs.Few result }
+{
+    let (n, i) = within(r, at, 0, 4)?;
+    Some((n as usize, i))
+}
+
+/// The form of frames of so many planes in n bytes.
+fn form(r: &[u8], at: usize, count: usize, n: usize) -> Option<(Form, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967296) }
+    ensures all { specs.form count n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Formed result }
+{
+    let (bits, i) = within(r, at, 8, 14)?;
+    let (kind, i) = within(r, i, 4, 11)?;
+    let (wide, i) = within(r, i, 16, 65536)?;
+    let (high, i) = within(r, i, 16, 65536)?;
+    let (bytes, i) = within(r, i, 256, n as u64 / 2)?;
+    let (spare, i) = within(r, i, 0, 15)?;
+    let f = Form {
+        bits: bits as u8,
+        deep: (kind / 4) as u8,
+        half: (kind / 2 % 2) as u8,
+        low: (kind % 2) as u8,
+        wide: wide as u32,
+        high: high as u32,
+        bytes: bytes as u32,
+        spare: spare as u8,
+    };
+    if fits(&f, count) { Some((f, i)) } else { None }
+}
+
+/// Whether a sample has room for its bits, and a frame for its samples. Only the second and third plane of three may be smaller.
+fn fits(f: &Form, count: usize) -> bool
+    requires { (f.now.wide ≤ 65536) × (f.now.high ≤ 65536) }
+    ensures { result ≡ specs.fits f.now count }
+{
+    let all = f.wide as u64 * f.high as u64;
+    let more = (f.wide as u64 + 256) * (f.high as u64 + 8);
+    f.bits as u32 <= 8 * f.deep as u32 && (count == 3 || f.half as u32 + f.low as u32 == 0) && all <= f.bytes as u64 && more <= 16 * f.bytes as u64
+}
+
+/// Where a sample is within a frame.
+#[inline(always)]
+fn spot(l: &Place, y: u32, x: u32) -> usize
+    requires { (y ≤ 65536) × (x ≤ 65536) }
+    ensures value { result ≡ specs.spot l.now y x }
+    ensures small { result < 2 ^ 50 }
+{
+    l.at as usize + y as usize * l.line as usize + x as usize * l.step as usize
+}
+
+/// Where a plane is within a frame.
+fn placed(r: &[u8], at: usize, p: &Plane, bytes: u32, deep: u8) -> Option<(Place, usize)>
+    requires { (at ≤ length r.now) × specs.Small p.now }
+    ensures all { specs.placed p.now bytes deep (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (first, i) = within(r, at, 0, bytes as u64)?;
+    let (line, i) = within(r, i, 1, bytes as u64)?;
+    let (step, i) = within(r, i, deep as u64, 16)?;
+    let l = Place { at: first as u32, line: line as u32, step: step as u8 };
+    let row = (p.wide as u64 - 1) * l.step as u64 + deep as u64;
+    if (l.line as u64) < row || spot(&l, p.high - 1, p.wide - 1) + deep as usize > bytes as usize {
+        return None;
+    }
+    Some((l, i))
+}
+
+/// Where plane k is, beside those before it.
+fn next_place(r: &[u8], at: usize, z: &Sizes, bytes: u32, deep: u8, k: usize, places: [Place; 4]) -> Option<([Place; 4], usize)>
+    requires { (at ≤ length r.now) × (k < 4) × specs.Sized z.now }
+    ensures all { specs.next_place z.now bytes deep k (places, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (l, i) = placed(r, at, &z.planes[k], bytes, deep)?;
+    let mut places = places;
+    places[k] = l;
+    Some((places, i))
+}
+
+fn all_placed(r: &[u8], at: usize, z: &Sizes, bytes: u32, deep: u8) -> Option<([Place; 4], usize)>
+    requires { (at ≤ length r.now) × (z.now.count ≤ 4) × specs.Sized z.now }
+    ensures all { specs.all_placed z.now bytes deep (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut places = [no_place(); 4];
+    let mut i = at;
+    for k in 0..z.count {
+        let (l, j) = next_place(r, i, z, bytes, deep, k, places)?;
+        places = l;
+        i = j;
+    }
+    Some((places, i))
+}
+
+/// Counts `many` bytes from `at` on as seen. Says no if one of them was before.
+fn see(seen: &mut Vec<u8>, at: usize, many: u8) -> bool
+    requires { at < 2 ^ 62 }
+    ensures { (result, seen.new) ≡ specs.see at many seen.old }
+{
+    let mut new = true;
+    for i in 0..many {
+        new = new && at8(seen, at + i as usize) == 0;
+        put8(seen, at + i as usize, 1);
+    }
+    new
+}
+
+fn see_row(seen: &mut Vec<u8>, l: &Place, wide: u32, deep: u8, y: u32) -> bool
+    requires { (y ≤ 65536) × (wide ≤ 65536) }
+    ensures { (result, seen.new) ≡ specs.see_row l.now wide deep y seen.old }
+{
+    let mut new = true;
+    for x in 0..wide {
+        let one = see(seen, spot(l, y, x), deep);
+        new = new && one;
+    }
+    new
+}
+
+fn see_plane(seen: &mut Vec<u8>, l: &Place, p: &Plane, deep: u8) -> bool
+    requires { specs.Small p.now }
+    ensures { (result, seen.new) ≡ specs.see_plane l.now p.now deep seen.old }
+{
+    let mut new = true;
+    for y in 0..p.high {
+        let one = see_row(seen, l, p.wide, deep, y);
+        new = new && one;
+    }
+    new
+}
+
+/// Where what is no sample begins in a row.
+#[inline(always)]
+fn end_of(l: &Place, spare: u8, y: u32) -> usize
+    requires { y ≤ 65536 }
+    ensures value { result ≡ specs.end_of l.now spare y }
+    ensures small { result < 2 ^ 50 }
+{
+    ((y as usize + 1) * l.line as usize).saturating_sub(spare as usize)
+}
+
+fn see_spare(seen: &mut Vec<u8>, l: &Place, high: u32, spare: u8) -> bool
+    requires { high ≤ 65536 }
+    ensures { (result, seen.new) ≡ specs.see_spare l.now high spare seen.old }
+{
+    let mut new = true;
+    for y in 0..high {
+        let one = see(seen, end_of(l, spare, y), spare);
+        new = new && one;
+    }
+    new
+}
+
+/// How many bytes the samples of a plane have.
+fn area(p: &Plane, deep: u8) -> u64
+    requires { specs.Small p.now }
+    ensures value { result ≡ p.now.high * p.now.wide * deep }
+    ensures small { result ≤ 2 ^ 40 }
+{
+    p.high as u64 * p.wide as u64 * deep as u64
+}
+
+/// Whether each byte of a frame belongs to one sample, or to what stands at the end of a row, and to nothing else.
+fn covered(z: &Sizes, places: &[Place; 4], spare: u8, bytes: u32, deep: u8) -> bool
+    requires { (z.now.count ≤ 4) × specs.Sized z.now }
+    ensures { result ≡ specs.covered z.now places.now spare bytes deep }
+{
+    let mut seen = vec![0u8; bytes as usize];
+    let mut new = true;
+    let mut all: u64 = 0;
+    for k in 0..z.count {
+        let one = see_plane(&mut seen, &places[k], &z.planes[k], deep);
+        new = new && one;
+        all += area(&z.planes[k], deep);
+    }
+    let high = z.planes[0].high;
+    let one = see_spare(&mut seen, &places[0], high, spare);
+    let wide = places[0].line;
+    let good = spare == 0 || (high as u64 * wide as u64 <= bytes as u64 && wide >= spare as u32);
+    good && new && one && all + high as u64 * spare as u64 == bytes as u64
+}
+
+/// Where the next frame begins, and how long it is packed. One that is the same as the one before it takes nothing.
+fn start(r: &[u8], at: usize, n: usize, bytes: u32, w: Order) -> Option<(Order, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967296) × (0 < bytes) × (w.end ≤ n) × (w.packed ≤ length r.now) }
+    ensures all { specs.start n bytes (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Ordered n r.now (suc (length w.starts)) result }
+{
+    let (gap, i) = within(r, at, 0, (n - w.end) as u64)?;
+    let from = w.end + gap as usize;
+    let (long, i) = within(r, i, 0, (r.len() - i) as u64 * 2 + 1)?;
+    if n - from < bytes as usize {
+        return None;
+    }
+    let packed = w.packed + (long / 2) as usize;
+    if long == 1 || packed > r.len() - i {
+        return None;
+    }
+    let mut w = w;
+    if long > 0 {
+        w.coded.push(Coded { from: from as u32, at: w.packed, end: packed, other: long % 2 == 1 });
+        w.packed = packed;
+    } else if w.coded.len() == 0 {
+        return None;
+    }
+    w.same.push(w.coded.len() - 1);
+    w.starts.push(from as u32);
+    w.end = from + bytes as usize;
+    Some((w, i))
+}
+
+fn order(r: &[u8], at: usize, frames: usize, n: usize, bytes: u32) -> Option<(Order, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967296) × (0 < bytes) }
+    ensures all { specs.order frames n bytes (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Ordered n r.now frames result }
+{
+    let mut w = Order { starts: Vec::new(), same: Vec::new(), coded: Vec::new(), packed: 0, end: 0 };
+    let mut i = at;
+    for t in 0..frames {
+        let (a, j) = start(r, i, n, bytes, w)?;
+        w = a;
+        i = j;
+    }
+    Some((w, i))
+}
+
+/// The other ones, for n bytes with frames of so many planes.
+pub fn film(r: &[u8], at: usize, count: usize, n: usize) -> Option<(Film, usize)>
+    requires { (at ≤ length r.now) × (0 < count) × (count ≤ 4) × (n ≤ 4294967296) }
+    ensures all { specs.film count n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Filmed r.now result }
+{
+    let (f, i) = form(r, at, count, n)?;
+    let sizes = sizes_of(count, f.bits, f.wide, f.high, f.half, f.low);
+    let (places, i) = all_placed(r, i, &sizes, f.bytes, f.deep)?;
+    if !covered(&sizes, &places, f.spare, f.bytes, f.deep) {
+        return None;
+    }
+    let (frames, i) = within(r, i, 2, (n / f.bytes as usize) as u64)?;
+    let (group, i) = within(r, i, 1, frames)?;
+    let (order, i) = order(r, i, frames as usize, n, f.bytes)?;
+    Some((Film { sizes, deep: f.deep, bytes: f.bytes, spare: f.spare, places, group: group as usize, order }, i))
+}
+
+// ---- a frame's samples and its bytes
+
+/// The bytes of d from one place to another, as far as they are there.
+#[inline(always)]
+pub fn part(d: &[u8], at: usize, end: usize) -> &[u8]
+    ensures { result.now ≡ specs.part d.now at end }
+{
+    let end = if end < d.len() { end } else { d.len() };
+    if at < end { &d[at..end] } else { &d[0..0] }
+}
+
+/// The sample whose bytes begin at i.
+#[inline(always)]
+fn sample(d: &[u8], i: usize, deep: u8) -> u16
+    requires { i < 2 ^ 62 }
+    ensures { result ≡ specs.sample d.now i deep }
+{
+    if deep == 2 { at8(d, i) as u16 + at8(d, i + 1) as u16 * 256 } else { at8(d, i) as u16 }
+}
+
+#[inline(always)]
+fn put_sample(d: &mut Vec<u8>, i: usize, deep: u8, v: u16)
+    requires { i < 2 ^ 62 }
+    ensures { d.new ≡ specs.put_sample i deep v d.old }
+{
+    put8(d, i, (v % 256) as u8);
+    if deep == 2 {
+        put8(d, i + 1, (v / 256) as u8);
+    }
+}
+
+/// Puts row y of a plane of a frame that begins at `from` where it was.
+fn lay_row(p: &Plane, l: &Place, deep: u8, samples: &[u16], from: u32, y: u32, out: &mut Vec<u8>)
+    requires { (y ≤ 65536) × specs.Small p.now }
+    ensures { out.new ≡ specs.lay_row p.now l.now deep samples.now from y out.old }
+{
+    for x in 0..p.wide {
+        put_sample(out, from as usize + spot(l, y, x), deep, at16(samples, cell(p, y, x + 64)));
+    }
+}
+
+fn lay_plane(p: &Plane, l: &Place, deep: u8, samples: &[u16], from: u32, out: &mut Vec<u8>)
+    requires { specs.Small p.now }
+    ensures { out.new ≡ specs.lay_plane p.now l.now deep samples.now from out.old }
+{
+    for y in 0..p.high {
+        lay_row(p, l, deep, samples, from, y, out);
+    }
+}
+
+/// Puts the samples of a frame where they were.
+fn lay(f: &Film, samples: &[u16], from: u32, out: &mut Vec<u8>)
+    requires { specs.Good f.now }
+    ensures { out.new ≡ specs.lay f.now samples.now from out.old }
+{
+    for k in 0..f.sizes.count {
+        lay_plane(&f.sizes.planes[k], &f.places[k], f.deep, samples, from, out);
+    }
+}
+
+/// The nearest to what the samples around it say: those to the left, above, and between the two.
+#[inline(always)]
+fn simple(l: u16, u: u16, c: u16) -> i32
+    ensures value { result ≡ specs.simple l u c }
+    ensures small { (pos 0 ≤ℤ result) × (result <ℤ pos 65536) }
+{
+    let (least, most) = if l < u { (l as i32, u as i32) } else { (u as i32, l as i32) };
+    let g = l as i32 + u as i32 - c as i32;
+    if g < least { least } else if g > most { most } else { g }
+}
+
+/// Row y of a plane, from the bytes of a frame that begins at `from`.
+fn read_row(p: &Plane, l: &Place, deep: u8, d: &[u8], from: u32, y: u32, samples: &mut Vec<u16>)
+    requires { (y ≤ 65536) × specs.Small p.now }
+    ensures { samples.new ≡ specs.read_row p.now l.now deep d.now from y samples.old }
+{
+    for x in 0..p.row as u32 * 32 {
+        put16(samples, cell(p, y, x), sample(d, from as usize + spot(l, y, column(x, p.wide)), deep));
+    }
+}
+
+/// How far off that is for the sample in column x of row y.
+fn off(p: &Plane, point: u8, samples: &[u16], y: u32, x: u32) -> i16
+    requires { specs.Small p.now }
+    ensures { result ≡ specs.off p.now point samples.now y x }
+{
+    let i = column(x, p.wide) + 64;
+    let s = at16(samples, cell(p, y, i));
+    let left = at16(samples, cell(p, y, i - 1));
+    let (up, corner) = if y > 0 { (at16(samples, cell(p, y - 1, i)), at16(samples, cell(p, y - 1, i - 1))) } else { (left, left) };
+    wrap((s as i32 - simple(left, up, corner)) << (point % 8) as u32)
+}
+
+fn off_row(p: &Plane, point: u8, samples: &[u16], y: u32, errors: &mut Vec<i16>)
+    requires { specs.Small p.now }
+    ensures { errors.new ≡ specs.off_row p.now point samples.now y errors.old }
+{
+    for x in 0..p.row as u32 * 32 {
+        put_weight(errors, cell(p, y, x), off(p, point, samples, y, x));
+    }
+}
+
+fn plane_in(p: &Plane, l: &Place, deep: u8, point: u8, d: &[u8], from: u32, w: &mut Frame)
+    requires { specs.Small p.now }
+    ensures { w.new ≡ specs.plane_in p.now l.now deep point d.now from w.old }
+{
+    for y in 0..p.high {
+        read_row(p, l, deep, d, from, y, &mut w.samples);
+        off_row(p, point, &w.samples, y, &mut w.errors);
+    }
+}
+
+/// A frame that was packed in another way, from its bytes. The next one looks at errors, so they are those of a simple predictor.
+fn taken_in(f: &Film, d: &[u8], from: u32, w: &mut Frame)
+    requires { specs.Good f.now }
+    ensures { w.new ≡ specs.taken_in f.now d.now from w.old }
+{
+    w.side = given(f.sizes.units);
+    for k in 0..f.sizes.count {
+        plane_in(&f.sizes.planes[k], &f.places[k], f.deep, f.sizes.point, d, from, w);
+    }
+}
+
+// ---- all frames
+
+/// The states at the front of the words.
+fn states(d: &[u8], at: usize, many: usize) -> Vec<u32>
+    requires { (at < 2 ^ 62) × (many ≤ 32) }
+    ensures { result ≡ specs.states d.now at many }
+{
+    let mut all = Vec::new();
+    for i in 0..many {
+        all.push(word(d, at + 4 * i, false));
+    }
+    all
+}
+
+/// Whether the states are where the packer began.
+fn begun(s: &[u32], many: usize) -> bool
+    ensures { result ≡ specs.begun s.now many }
+{
+    let mut good = true;
+    for i in 0..many {
+        good = good && at32(s, i) == 65536;
+    }
+    good
+}
+
+/// One frame from its packed bytes: what is known beside its samples, the states, and the words. All of it has to be used up, and to end where the packer began.
+fn one(z: &Sizes, d: &[u8], was: &Frame, follows: bool, odds: &mut Vec<u16>, now: &mut Frame) -> bool
+    requires { (0 < z.now.across) × (z.now.count ≤ 4) }
+    ensures { specs.when result (Some (odds.new, now.new)) ≡ specs.one z.now d.now was.now follows (odds.old, now.old) }
+{
+    let long = word(d, 0, false) as usize;
+    if d.len() < 4 || long > d.len() - 4 {
+        return false;
+    }
+    let at = 4 + long;
+    let mut s = Source::new(part(d, 4, at));
+    now.side = match side(&mut s, odds, &was.side, follows, z) {
+        Some(x) => x,
+        None => return false,
+    };
+    let many = now.side.states;
+    if d.len() - at < 4 * many {
+        return false;
+    }
+    let mut w = Words { states: states(d, at, many), at: at + 4 * many };
+    frame(z, now, was, &mut w, d);
+    w.at == d.len() && begun(&w.states, many)
+}
+
+/// What the frame after the last one needs: the last one, one whose memory it takes, and what stands beside the samples of all.
+#[derive(Drop)]
+struct Run {
+    was: Frame,
+    now: Frame,
+    odds: Vec<u16>,
+}
+
+fn blank(z: &Sizes) -> Frame
+    requires { (0 < z.now.count) × (z.now.count ≤ 4) }
+    ensures { result ≡ specs.blank z.now }
+{
+    let p = &z.planes[z.count - 1];
+    let all = cell(p, p.high, 0);
+    Frame { samples: vec![0u16; all], errors: vec![0i16; all], side: given(z.units) }
+}
+
+/// How frame t is packed.
+pub fn coded(f: &Film, t: usize) -> Coded
+    ensures { result ≡ specs.coded f.now t }
+{
+    if t < f.order.coded.len() { f.order.coded[t] } else { not_coded() }
+}
+
+/// Coded frame t. d has them all, one after the other.
+fn next_frame(f: &Film, d: &[u8], t: usize, w: &mut Run, out: &mut Vec<u8>) -> bool
+    requires { specs.Good f.now }
+    ensures all { specs.when result (Some (w.new, out.new)) ≡ specs.next_frame f.now d.now t (w.old, out.old) }
+    ensures long { length out.new ≡ length out.old }
+{
+    let c = coded(f, t);
+    let follows = t % f.group > 0;
+    if !follows {
+        w.odds = fresh();
+    }
+    if c.other {
+        taken_in(f, out, c.from, &mut w.now);
+    } else {
+        if !one(&f.sizes, part(d, c.at, c.end), &w.was, follows, &mut w.odds, &mut w.now) {
+            return false;
+        }
+        lay(f, &w.now.samples, c.from, out);
+    }
+    mem::swap(&mut w.was, &mut w.now);
+    true
+}
+
+/// Puts all frames into `out`, in which those are already that were packed in another way.
+pub fn frames(f: &Film, d: &[u8], out: &mut Vec<u8>) -> bool
+    requires { specs.Good f.now }
+    ensures all { specs.when result (Some out.new) ≡ specs.frames f.now d.now out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    let mut w = Run { was: blank(&f.sizes), now: blank(&f.sizes), odds: fresh() };
+    for t in 0..f.order.coded.len() {
+        if !next_frame(f, d, t, &mut w, out) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Puts so many bytes of b to where `at` says.
+fn put_bytes(b: &[u8], at: u32, many: u32, out: &mut Vec<u8>)
+    ensures all { out.new ≡ specs.put_bytes b.now at many out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    for i in 0..many {
+        put8(out, at as usize + i as usize, at8(b, i as usize));
+    }
+}
+
+/// Puts the bytes of coded frame t, which was packed in another way, where it was.
+pub fn put_frame(f: &Film, t: usize, b: &[u8], out: &mut Vec<u8>)
+    ensures all { out.new ≡ specs.put_frame f.now t b.now out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    put_bytes(b, coded(f, t).from, f.bytes, out);
+}
+
+// ---- what lies between them
+
+/// Of what stands before a frame, or behind the last one: where sound begins in it and ends.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub from: u32,
+    pub to: u32,
+}
+
+fn no_piece() -> Piece
+    ensures { result ≡ specs.no_piece }
+{
+    Piece { from: 0, to: 0 }
+}
+
+/// Where the sound is, and how many bytes there are of all else and of it.
+#[derive(Drop)]
+pub struct Gaps {
+    pub pieces: Vec<Piece>,
+    pub sound: bool,
+    pub other: u64,
+    pub heard: u64,
+}
+
+/// How far these are known: how many places of sound are still to be read, and before which frame the next one is; and what stands before the sound and
+/// behind it in a gap that is `long`.
+#[derive(Drop)]
+struct Look {
+    g: Gaps,
+    left: usize,
+    next: usize,
+    before: u32,
+    behind: u32,
+    long: u64,
+}
+
+/// Where the gap before frame t begins, and how long it is.
+fn gap(f: &Film, t: usize, n: u32) -> (usize, u32)
+    ensures value { result ≡ specs.gap f.now t n }
+    ensures small { result.0 < 2 ^ 33 }
+{
+    let from = if t > 0 { at32(&f.order.starts, t - 1) as u64 + f.bytes as u64 } else { 0 };
+    let to = if t < f.order.starts.len() { at32(&f.order.starts, t) } else { n };
+    (from as usize, (to as u64).saturating_sub(from) as u32)
+}
+
+/// Before which frame the next place of sound is, if there is another one.
+fn sought(r: &[u8], at: usize, left: usize, least: usize, frames: usize) -> Option<(usize, usize)>
+    requires { (at ≤ length r.now) × (frames ≤ 16777216) }
+    ensures all { specs.sought left least frames (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    if left == 0 {
+        return Some((frames.saturating_add(1), at));
+    }
+    let (t, i) = within(r, at, least as u64, frames as u64)?;
+    Some((t as usize, i))
+}
+
+/// Where the sound is in the gap before frame t, which has `long` bytes: as in the last one of the same length, unless something else is said.
+fn heard_in(r: &[u8], at: usize, t: usize, long: u32, frames: usize, w: Look) -> Option<((Piece, Look), usize)>
+    requires { (at ≤ length r.now) × (t ≤ frames) × (frames ≤ 16777216) }
+    ensures all { specs.heard_in t long frames (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures same { specs.Same w.g result }
+{
+    if t != w.next {
+        let p = if long as u64 == w.long { Piece { from: w.before, to: long.saturating_sub(w.behind) } } else { no_piece() };
+        return Some(((p, w), at));
+    }
+    let (from, i) = within(r, at, 0, long as u64)?;
+    let (more, i) = within(r, i, 0, long as u64 - from)?;
+    let mut w = w;
+    w.left = w.left.saturating_sub(1);
+    let (next, i) = sought(r, i, w.left, t + 1, frames)?;
+    w.next = next;
+    Some(((Piece { from: from as u32, to: (from + more) as u32 }, w), i))
+}
+
+/// The gap before frame t.
+fn look(r: &[u8], at: usize, f: &Film, n: u32, t: usize, w: Look) -> Option<(Look, usize)>
+    requires { (at ≤ length r.now) × (t ≤ length f.now.order.starts) × (length f.now.order.starts ≤ 16777216) × (w.g.other ≤ 2 ^ 56 + t * 2 ^ 32) × (w.g.heard ≤ t * 2 ^ 32) }
+    ensures all { specs.look f.now n t (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures small { specs.Below (suc t) result }
+{
+    let (_, long) = gap(f, t, n);
+    let ((p, w), i) = if w.g.sound && long > 0 { heard_in(r, at, t, long, f.order.starts.len(), w)? } else { ((no_piece(), w), at) };
+    let mut w = w;
+    if p.to > 0 {
+        w.long = long as u64;
+        w.before = p.from;
+        w.behind = long.saturating_sub(p.to);
+    }
+    let sound = p.to.saturating_sub(p.from);
+    w.g.heard += sound as u64;
+    w.g.other += long.saturating_sub(sound) as u64;
+    w.g.pieces.push(p);
+    Some((w, i))
+}
+
+/// Where the sound is in all of them.
+pub fn gaps(r: &[u8], at: usize, f: &Film, n: u32) -> Option<(Gaps, usize)>
+    requires { (at ≤ length r.now) × specs.Good f.now }
+    ensures all { specs.gaps f.now n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let frames = f.order.starts.len();
+    let (odds, i) = within(r, at, 0, frames as u64 + 2)?;
+    let left = (odds as usize).saturating_sub(1);
+    let (next, i) = sought(r, i, left, 0, frames)?;
+    let g = Gaps { pieces: Vec::new(), sound: odds > 0, other: f.spare as u64 * f.sizes.planes[0].high as u64 * frames as u64, heard: 0 };
+    let mut w = Look { g, left, next, before: 0, behind: 0, long: n as u64 + 1 };
+    let mut i = i;
+    for t in 0..frames + 1 {
+        let (a, j) = look(r, i, f, n, t, w)?;
+        w = a;
+        i = j;
+    }
+    if w.left > 0 { None } else { Some((w.g, i)) }
+}
+
+/// Puts the next bytes of `from` into `out`, and gives what is left of them.
+fn fill<'a>(from: &'a [u8], at: usize, many: u32, out: &mut Vec<u8>) -> &'a [u8]
+    requires { at < 2 ^ 62 }
+    ensures all { (result.now, out.new) ≡ specs.fill at many (from.now, out.old) }
+    ensures long { length out.new ≡ length out.old }
+{
+    for i in 0..many {
+        put8(out, at + i as usize, at8(from, i as usize));
+    }
+    part(from, many as usize, from.len())
+}
+
+/// A frame that is the same as the one before it, from there.
+fn again(f: &Film, t: usize, out: &mut Vec<u8>)
+    ensures all { out.new ≡ specs.again f.now t out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    let from = coded(f, if t < f.order.same.len() { f.order.same[t] } else { 0 }).from;
+    let to = at32(&f.order.starts, t);
+    if from != to {
+        for i in 0..f.bytes {
+            let v = at8(out, from as usize + i as usize);
+            put8(out, to as usize + i as usize, v);
+        }
+    }
+}
+
+/// What stands at the ends of the rows of frame t.
+fn ends<'a>(f: &Film, t: usize, from: &'a [u8], out: &mut Vec<u8>) -> &'a [u8]
+    requires { specs.Good f.now }
+    ensures all { (result.now, out.new) ≡ specs.ends f.now t (from.now, out.old) }
+    ensures long { length out.new ≡ length out.old }
+{
+    let at = at32(&f.order.starts, t) as usize;
+    let mut from = from;
+    for y in 0..f.sizes.planes[0].high {
+        from = fill(from, at + end_of(&f.places[0], f.spare, y), f.spare as u32, out);
+    }
+    from
+}
+
+/// What lies before frame t: something else, sound, and something else.
+fn between<'a>(f: &Film, g: &Gaps, n: u32, t: usize, other: &'a [u8], heard: &'a [u8], out: &mut Vec<u8>) -> (&'a [u8], &'a [u8])
+    ensures all { ((result.0.now, result.1.now), out.new) ≡ specs.between f.now g.now n t ((other.now, heard.now), out.old) }
+    ensures long { length out.new ≡ length out.old }
+{
+    let (at, long) = gap(f, t, n);
+    let p = if t < g.pieces.len() { g.pieces[t] } else { no_piece() };
+    let a = fill(other, at, p.from, out);
+    let b = fill(heard, at + p.from as usize, p.to.saturating_sub(p.from), out);
+    let a = fill(a, at + p.to as usize, long.saturating_sub(p.to), out);
+    (a, b)
+}
+
+/// Frames that are the same as an earlier one, and all that lies between them.
+pub fn woven(f: &Film, g: &Gaps, other: &[u8], heard: &[u8], n: u32, out: &mut Vec<u8>)
+    requires { specs.Good f.now }
+    ensures all { out.new ≡ specs.woven f.now g.now other.now heard.now n out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    let frames = f.order.starts.len();
+    for t in 0..frames {
+        again(f, t, out);
+    }
+    let (mut a, mut b) = (other, heard);
+    for t in 0..frames {
+        let (c, e) = between(f, g, n, t, a, b, out);
+        b = e;
+        a = ends(f, t, c, out);
+    }
+    between(f, g, n, frames, a, b, out);
+}

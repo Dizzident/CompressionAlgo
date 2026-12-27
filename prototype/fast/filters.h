@@ -72,10 +72,12 @@ static int64_t fl_find(const uint8_t *t, int64_t n, int whole, int *pixel) {
         int64_t y = 0, some = 0;
         while (y < rows && t[y * row] < FL_WAYS) some += t[y++ * row] != 0;
         if (y < rows) continue;
-        if (some * 16 < rows) return 0;                   // where nearly all are as they are there is nothing to undo
         const int64_t tall = FL_LOOK / row < rows ? FL_LOOK / row + 1 : rows;
         uint8_t *const undone = got(malloc((size_t)(tall * w + w))), *const none = undone + tall * w;
-        int64_t least = fl_takes(t, tall * row, 0, 0) / 4 * 5;    // of 44 pictures the pixels took 1.05 times as much at most, and what is none takes far more
+        // Of 44 pictures the pixels took 1.05 times as much at most, and what is none takes far more. Many programs leave all rows as they are (way 0), so that there is nothing to undo.
+        // Mostly those are drawings, which take less among all other texts: as pictures of their own, an archive of manuals took 5% more. But for a photo it made 2.4 times as much
+        // not to see that it is one, so it has to save a quarter
+        int64_t least = fl_takes(t, tall * row, 0, 0) / 4 * (some * 16 < rows ? 3 : 5);
         memset(none, 0, (size_t)w);
         *pixel = 0;
         for (int pix = 1; pix <= 8; pix++) if (w % pix == 0) {

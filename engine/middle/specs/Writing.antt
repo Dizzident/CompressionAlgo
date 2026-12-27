@@ -1,0 +1,119 @@
+-- The other way: `comes-back` says that data comes back, whatever block was put into it, and at whatever bit.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.core.specs.Lemmas.Auto use with_powers
+from Rattle.headers.specs.Writing use within-put
+from Rattle.middle.specs use Way, follow, get, made, mended, possible, restore, way, when, with_bit, with_front, with_low, within
+from Rattle.middle.specs.Lengths use through, way-is
+from RattleGenerated.Prelude use None, Option, Some, ◌≢◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, elements, length, length-append, length-drop, length-take, lengths, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The byte in which the stream's block begins, once the made-up block ends in it: `last` are the made-up block's bits.
+abbrev pub shared : ℕ → ℕ → ℕ → ℕ
+shared unit last b = b / unit * unit + last
+
+-- What the packer makes of the data d: `front` is the made-up block up to its last whole byte.
+pub longer : ℕ → List ℕ → ℕ → List ℕ → List ℕ
+longer bit front last d = take (bit / 8) d ++ (front ++ (shared (2 ^ (bit % 8)) last (get d (bit / 8)) ∷ drop (bit / 8 + 1) d))
+
+abbrev pub way_of : ℕ → List ℕ → List ℕ → Way
+way_of bit front d = made (length d) bit (get d (bit / 8) % 2 ^ (bit % 8)) (length front)
+
+pub longer-length : (bit : ℕ) (front : List ℕ) (last : ℕ) (d : List ℕ) → bit < 8 * length d → length (longer bit front last d) ≡ length d + length front
+unfolding longer
+longer-length bit front last d lt =
+    let at = bit / 8 in
+    let far : at < length d = grind only (lt) in
+    let x = shared (2 ^ (bit % 8)) last (get d at) in
+    length-append (take at d) (front ++ (x ∷ drop (at + 1) d))
+      ∙ (let a : length (take at d) ≡ at = grind only (lengths, far) in
+         let b : length (front ++ (x ∷ drop (at + 1) d)) ≡ length front + suc (length (drop (at + 1) d)) = length-append front (x ∷ drop (at + 1) d) in
+         let c : length (drop (at + 1) d) ≡ length d - (at + 1) = grind only (lengths) in
+         let all : length (take at d) + length (front ++ (x ∷ drop (at + 1) d)) ≡ length d + length front = omega (a, b, c, far) in all)
+
+-- The high bits stay, and the low ones come back.
+mends : (k b last : ℕ) → k < 8 → b < 256 → last < 2 ^ k → (shared (2 ^ k) last b - shared (2 ^ k) last b % 2 ^ k + b % 2 ^ k % 256) % 256 ≡ b
+mends zero b last lt small low = grind
+mends (suc zero) b last lt small low = grind
+mends (suc (suc zero)) b last lt small low = grind
+mends (suc (suc (suc zero))) b last lt small low = grind
+mends (suc (suc (suc (suc zero)))) b last lt small low = grind
+mends (suc (suc (suc (suc (suc zero))))) b last lt small low = grind
+mends (suc (suc (suc (suc (suc (suc zero)))))) b last lt small low = grind
+mends (suc (suc (suc (suc (suc (suc (suc zero))))))) b last lt small low = grind
+mends (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) b last lt small low = absurd omega
+
+get-join : (x y : List ℕ) (i : ℕ) → get (x ++ y) (length x + i) ≡ get y i
+get-join x y i = grind (elements, lengths)
+
+drop-join : (x y : List ℕ) (i : ℕ) → drop (length x + i) (x ++ y) ≡ drop i y
+drop-join [] y i = ap (λ i. drop i y) omega
+drop-join (a ∷ x) y i = let e : suc (length x) + i ≡ suc (length x + i) = omega in ap (λ i. drop i (a ∷ (x ++ y))) e ∙ drop-join x y i
+
+take-join : (x y : List ℕ) → take (length x) (x ++ y) ≡ x
+take-join [] y = refl
+take-join (a ∷ x) y = ap (λ l. a ∷ l) (take-join x y)
+
+around-suc : (i : ℕ) (d : List ℕ) → i < length d → take i d ++ (get d i ∷ drop (suc i) d) ≡ d
+around-suc i [] lt = absurd omega
+around-suc zero (a ∷ d) lt = refl
+around-suc (suc i) (a ∷ d) lt = ap (λ l. a ∷ l) (around-suc i d omega)
+
+around : (i : ℕ) (d : List ℕ) → i < length d → take i d ++ (get d i ∷ drop (i + 1) d) ≡ d
+around i d lt = let e : i + 1 ≡ suc i = omega in ap (λ k. take i d ++ (get d i ∷ drop k d)) e ∙ around-suc i d lt
+
+pub comes-back : (bit : ℕ) (front : List ℕ) (last : ℕ) (d : List ℕ) → bit < 8 * length d → get d (bit / 8) < 256 → last < 2 ^ (bit % 8) →
+    restore (way_of bit front d) (length d) (longer bit front last d) ≡ Some d
+unfolding restore longer
+comes-back bit front last d lt small low =
+    let t = way_of bit front d in
+    let at = bit / 8 in
+    let far : at < length d = grind only (lt) in
+    let x = shared (2 ^ (bit % 8)) last (get d at) in
+    let long = longer bit front last d in
+    let head = take at d in
+    let size : length head ≡ at = grind only (lengths, far) in
+    let place : at + length front ≡ length head + (length front + 0) = omega (size) in
+    let next : at + length front + 1 ≡ length head + (length front + 1) = omega (size) in
+    let byte : get long (at + length front) ≡ x =
+          ap (get long) place ∙ get-join head (front ++ (x ∷ drop (at + 1) d)) (length front + 0) ∙ get-join front (x ∷ drop (at + 1) d) 0 in
+    let end : drop (at + length front + 1) long ≡ drop (at + 1) d =
+          ap (λ i. drop i long) next ∙ drop-join head (front ++ (x ∷ drop (at + 1) d)) (length front + 1) ∙ drop-join front (x ∷ drop (at + 1) d) 1 in
+    let begin : take at long ≡ head = ap (λ i. take i long) (sym size) ∙ take-join head (front ++ (x ∷ drop (at + 1) d)) in
+    let mid : mended t long ≡ get d at =
+          ap (λ b. (b - b % 2 ^ (bit % 8) + get d at % 2 ^ (bit % 8) % 256) % 256) byte ∙ mends (bit % 8) (get d at) last grind small low in
+    let can : possible t (length d) long ≡ true = grind only (far, longer-length bit front last d lt, low) in
+    ap (λ b. when b (Some (take at long ++ (mended t long ∷ drop (at + length front + 1) long)))) can
+      ∙ ap (λ h. Some (h ++ (mended t long ∷ drop (at + length front + 1) long))) begin
+      ∙ ap (λ m. Some (head ++ (m ∷ drop (at + length front + 1) long))) mid
+      ∙ ap (λ e. Some (head ++ (get d at ∷ e))) end
+      ∙ ap Some (around at d far)
+
+-- ---- what says so
+
+pub put_way : ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_way bit low front rest = put bit ++ (put low ++ (put front ++ rest))
+
+-- What comes behind may be put there later.
+pub put_way-append : (bit low front : ℕ) (a b : List ℕ) → put_way bit low front a ++ b ≡ put_way bit low front (a ++ b)
+unfolding put_way
+put_way-append bit low front a b =
+    append_assoc (put bit) (put low ++ (put front ++ a)) b
+      ∙ ap (λ l. put bit ++ l) (append_assoc (put low) (put front ++ a) b ∙ ap (λ l. put low ++ l) (append_assoc (put front) a b))
+
+pub way-back : (n bit low front : ℕ) (rest : List ℕ) → n ≤ 1073741824 → bit < 8 * n → low < 2 ^ (bit % 8) → front ≤ 33792 →
+    way n (put_way bit low front rest) ≡ Some (made n bit low front, rest)
+unfolding put_way
+way-back n bit low front rest small lt fits le =
+    let l2 = put front ++ rest in
+    let l1 = put low ++ l2 in
+    let unit : 2 ^ (bit % 8) ≤ 128 = grind (with_powers) in
+    way-is n (put bit ++ l1) (λ e. absurd (omega (e, lt)))
+      ∙ through (within 0 (8 * n - 1) (put bit ++ l1)) (with_bit n) (bit, l1) (within-put 0 (8 * n - 1) bit l1 omega (omega lt) (omega (lt, small)))
+      ∙ through (within 0 (2 ^ (bit % 8) - 1) l1) (with_low n bit) (low, l2) (within-put 0 (2 ^ (bit % 8) - 1) low l2 omega (omega fits) (omega (fits, unit)))
+      ∙ through (within 0 33792 l2) (with_front n bit low) (front, rest) (within-put 0 33792 front rest omega le (omega le))

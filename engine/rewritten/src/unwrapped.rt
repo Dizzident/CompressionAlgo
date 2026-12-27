@@ -1,0 +1,316 @@
+//! Path 13: text that a program wrapped to a width loses the line breaks that follow from that, as `wr_take` of prototype/fast/wrap.h does it. A break stands where the next word would not have
+//! fitted, so where the rule says "break", there is a plain space instead. A break where the rule has none stays, and a space where the rule wants a break becomes a byte that the data doesn't
+//! have. There is a rule for each 65,536 bytes, which is counted from a part in its middle.
+
+use blocks::put_number;
+use lists::{at32, at64, put32};
+use super::{counted, window, Rewritten};
+
+/// How a break is written (1: a space before the newline, 2: a carriage return, 4: the width counts characters of UTF-8), and the width, or 0 for no rule.
+#[derive(Clone, Copy)]
+struct Rule {
+    form: u8,
+    width: u8,
+}
+
+const PART: usize = 65536;
+const LOOK: usize = 16384;
+
+/// How many bytes a break takes.
+fn long(form: u8) -> usize {
+    match form % 4 {
+        0 => 1,
+        3 => 3,
+        _ => 2,
+    }
+}
+
+fn at(d: &[u8], i: usize) -> u8 {
+    if i < d.len() { d[i] } else { 0 }
+}
+
+/// Whether there is a gap at i between two words of a line (1) or of a paragraph (2).
+fn gap(d: &[u8], i: usize, form: u8) -> u8 {
+    if at(d, i) == 32 && at(d, i.saturating_add(1)) > 32 {
+        return 1;
+    }
+    let l = long(form);
+    if at(d, i.saturating_add(l)) <= 32 {
+        return 0;
+    }
+    let mut j = i;
+    if form % 2 == 1 {
+        if at(d, j) != 32 {
+            return 0;
+        }
+        j = j.saturating_add(1);
+    }
+    if form / 2 % 2 == 1 {
+        if at(d, j) != 13 {
+            return 0;
+        }
+        j = j.saturating_add(1);
+    }
+    if at(d, j) == 10 { 2 } else { 0 }
+}
+
+/// Where the word at i ends, and how many characters it has.
+fn word(d: &[u8], i: usize) -> (usize, usize) {
+    let mut wide: usize = 0;
+    let rest = window(d, i, d.len());
+    let mut k: usize = 0;
+    for &c in rest {
+        if c <= 32 {
+            break;
+        }
+        k = k.saturating_add(1);
+        if c / 64 != 2 {
+            wide = wide.saturating_add(1);
+        }
+    }
+    (i.saturating_add(k), wide)
+}
+
+/// The most frequent form of a break before a word, if there are enough.
+fn form_of(d: &[u8]) -> Option<(u8, u32)> {
+    let mut forms: Vec<u32> = vec![0; 4];
+    let mut breaks: u32 = 0;
+    for i in 0..d.len() {
+        if at(d, i) == 10 && at(d, i.saturating_add(1)) > 32 {
+            let cr = i > 0 && at(d, i.saturating_sub(1)) == 13;
+            let before = i.saturating_sub(if cr { 2 } else { 1 });
+            let space = i > before && at(d, before) == 32;
+            let f: usize = (if cr { 2 } else { 0 }) + (if space { 1 } else { 0 });
+            let n = at32(&forms, f).saturating_add(1);
+            put32(&mut forms, f, n);
+            breaks = breaks.saturating_add(1);
+        }
+    }
+    if breaks < 8 || (breaks as usize).saturating_mul(1000) < d.len() {
+        return None;
+    }
+    let mut best: u8 = 0;
+    for f in 1..4u8 {
+        if at32(&forms, f as usize) > at32(&forms, best as usize) {
+            best = f;
+        }
+    }
+    Some((best, breaks))
+}
+
+/// Gaps by where the next word would end: for each width in bytes and then in characters, how many spaces and how many breaks.
+#[derive(Drop)]
+struct Gaps {
+    spaces: Vec<u32>,
+    breaks: Vec<u32>,
+}
+
+fn more(l: &mut Vec<u32>, characters: bool, end: usize) {
+    let i = (if end < 255 { end } else { 255 }) + if characters { 256 } else { 0 };
+    let n = at32(l, i).saturating_add(1);
+    put32(l, i, n);
+}
+
+/// Where a text stands: the place, and how many bytes and characters the line has so far.
+#[derive(Clone, Copy)]
+struct Now {
+    i: usize,
+    bytes: usize,
+    wide: usize,
+}
+
+/// One word or one byte further.
+fn further(d: &[u8], n: &mut Now, form: u8, g: &mut Gaps) {
+    let c = at(d, n.i);
+    let kind = if c > 32 { 0 } else { gap(d, n.i, form) };
+    if kind == 0 && c <= 32 {
+        n.bytes = if c == 10 { 0 } else { n.bytes.saturating_add(1) };
+        n.wide = if c == 10 { 0 } else { n.wide.saturating_add(1) };
+        n.i = n.i.saturating_add(1);
+        return;
+    }
+    let from = n.i.saturating_add(if kind == 0 { 0 } else if kind == 1 { 1 } else { long(form) });
+    let (end, wide) = word(d, from);
+    let bytes = end.saturating_sub(from);
+    let before: usize = if kind == 0 { 0 } else { 1 };
+    let to = n.bytes.saturating_add(before).saturating_add(bytes);
+    let there = n.wide.saturating_add(before).saturating_add(wide);
+    if kind == 1 {
+        more(&mut g.spaces, false, to);
+        more(&mut g.spaces, true, there);
+    } else if kind == 2 {
+        more(&mut g.breaks, false, to);
+        more(&mut g.breaks, true, there);
+    }
+    n.bytes = if kind == 2 { bytes } else { to };
+    n.wide = if kind == 2 { wide } else { there };
+    n.i = if end > n.i { end } else { n.i.saturating_add(1) };
+}
+
+/// How many there are, by bytes.
+fn total(l: &[u32]) -> u64 {
+    let mut sum: u64 = 0;
+    for i in 0..256usize {
+        sum = sum.saturating_add(at32(l, i) as u64);
+    }
+    sum
+}
+
+/// The rule for a stretch, and how many breaks it saves there.
+fn rule(d: &[u8]) -> (Rule, u64) {
+    let none = Rule { form: 0, width: 0 };
+    let (form, breaks) = match form_of(d) {
+        None => return (none, 0),
+        Some(x) => x,
+    };
+    let mut g = Gaps { spaces: vec![0; 512], breaks: vec![0; 512] };
+    let mut n = Now { i: 0, bytes: 0, wide: 0 };
+    for _ in 0..d.len() {
+        if n.i < d.len() {
+            further(d, &mut n, form, &mut g);
+        }
+    }
+    if total(&g.spaces) < breaks as u64 * 4 {
+        return (none, 0); // lines of a table, not of words
+    }
+    let mut best = (none, 0);
+    for k in 0..2usize {
+        let mut right: u64 = 0;
+        let mut wrong: u64 = 0;
+        for j in 0..235usize {
+            let end = 255 - j;
+            right = right.saturating_add(at32(&g.breaks, k * 256 + end) as u64);
+            wrong = wrong.saturating_add(at32(&g.spaces, k * 256 + end) as u64 * 2);
+            if right.saturating_sub(wrong) > best.1 {
+                best = (Rule { form: form % 4 + if k == 1 { 4 } else { 0 }, width: (end - 1) as u8 }, right - wrong);
+            }
+        }
+    }
+    best
+}
+
+/// A part of d from its middle that begins with a line.
+fn sample(d: &[u8]) -> &[u8] {
+    let from = if d.len() > LOOK { (d.len() - LOOK) / 2 } else { 0 };
+    let part = window(d, from, LOOK);
+    if from == 0 {
+        return part;
+    }
+    let mut k: usize = 0;
+    for &c in part {
+        k = k.saturating_add(1);
+        if c == 10 {
+            return window(part, k, LOOK);
+        }
+    }
+    &part[..0]
+}
+
+fn rule_at(rules: &[Rule], i: usize) -> Rule {
+    let k = i / PART;
+    if k < rules.len() { rules[k] } else { Rule { form: 0, width: 0 } }
+}
+
+/// Where the taking out stands: in the text, and how wide the line is.
+#[derive(Clone, Copy)]
+struct Place {
+    i: usize,
+    col: usize,
+}
+
+fn step(rules: &[Rule], mark: u8, d: &[u8], p: &mut Place, out: &mut Vec<u8>) {
+    let c = at(d, p.i);
+    let r = rule_at(rules, p.i);
+    let kind = if c > 32 || r.width == 0 { 0 } else { gap(d, p.i, r.form) };
+    if kind == 0 {
+        if c == 10 {
+            p.col = 0;
+        } else if r.form < 4 || c / 64 != 2 {
+            p.col = p.col.saturating_add(1);
+        }
+        out.push(c);
+        p.i = p.i.saturating_add(1);
+        return;
+    }
+    let l = if kind == 1 { 1 } else { long(r.form) };
+    let from = p.i.saturating_add(l);
+    let (end, characters) = word(d, from);
+    let wide = if r.form < 4 { end.saturating_sub(from) } else { characters };
+    let there = p.col.saturating_add(1).saturating_add(wide);
+    let breaks = there > r.width as usize;
+    if kind == 2 && !breaks {
+        out.extend_from_slice(window(d, p.i, l));
+    } else {
+        out.push(if kind == 1 && breaks { mark } else { 32 });
+    }
+    out.extend_from_slice(window(d, from, end.saturating_sub(from)));
+    p.col = if kind == 1 { there } else { wide };
+    p.i = if end > p.i { end } else { p.i.saturating_add(1) };
+}
+
+/// The text without the breaks that follow from the rules.
+fn taken(rules: &[Rule], mark: u8, d: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(d.len());
+    let mut p = Place { i: 0, col: 0 };
+    for _ in 0..d.len() {
+        if p.i >= d.len() {
+            break;
+        }
+        step(rules, mark, d, &mut p, &mut out);
+    }
+    out
+}
+
+/// A byte below a space that the data doesn't have.
+fn free(d: &[u8]) -> Option<u8> {
+    let count = counted(d);
+    for b in 1..32usize {
+        if b != 9 && b != 10 && b != 13 && at64(&count, b) == 0 {
+            return Some(b as u8);
+        }
+    }
+    None
+}
+
+/// Whether more than a third of the bytes are digits.
+fn digits(d: &[u8]) -> bool {
+    let mut n: usize = 0;
+    let part = window(d, 0, PART);
+    for &c in part {
+        if c >= 48 && c <= 57 {
+            n = n.saturating_add(1);
+        }
+    }
+    n > part.len() / 3
+}
+
+pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+    if d.len() < 4096 || digits(d) {
+        return None; // the rows of a table may be about as long as each other
+    }
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut saved: u64 = 0;
+    let mut seen: u64 = 0;
+    for k in 0..(d.len() - 1) / PART + 1 {
+        let part = sample(window(d, k.saturating_mul(PART), PART));
+        let (r, s) = rule(part);
+        let pays = s.saturating_mul(1000) >= part.len() as u64;
+        rules.push(if pays { r } else { Rule { form: 0, width: 0 } });
+        saved = saved.saturating_add(if pays { s } else { 0 });
+        seen = seen.saturating_add(part.len() as u64);
+    }
+    if saved < 8 || saved.saturating_mul(1000) < seen {
+        return None;
+    }
+    let mark = free(d)?;
+    let inner = taken(&rules, mark, d);
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 13);
+    put_number(&mut front, mark as u64);
+    put_number(&mut front, inner.len() as u64);
+    for r in &rules {
+        front.push(r.form);
+        front.push(r.width);
+    }
+    Some(Rewritten { front, inner, rest: None, sure: true })
+}

@@ -5,8 +5,9 @@
 //! number of repeats and their coded numbers, three for each: how many bytes come before it, how long it is, and how far back it was, or 0 if
 //! that is as far as for the one before.
 
-use blocks::join;
+use blocks::{join, put_number};
 use choices::{number, Source};
+use coder64::Encoder;
 use numbers::Numbers;
 use reading::{next, stream};
 
@@ -98,4 +99,128 @@ pub fn restore(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)>
     let to = at + left;
     join(&mut out, &r[at..to]);
     Some((out, to))
+}
+
+// ---- packing, which promises nothing: `fill` restores what comes out, and takes it only if that is the data
+
+/// The shortest repeat that is looked for.
+const LEAST: usize = 8;
+
+/// The 8 bytes from place i on.
+fn eight(d: &[u8], i: usize) -> u64 {
+    if d.len() < 8 || i > d.len() - 8 {
+        return 0;
+    }
+    let p = &d[i..i + 8];
+    p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16 | (p[3] as u64) << 24 | (p[4] as u64) << 32 | (p[5] as u64) << 40 | (p[6] as u64) << 48 | (p[7] as u64) << 56
+}
+
+/// Where a word was last, by its hash. Places count from 1, and 0 is none.
+fn place(v: u64, bits: u32) -> usize {
+    (v.wrapping_mul(0x9E3779B97F4A7C15) >> ((64 - bits % 64) % 64)) as usize
+}
+
+fn seen(at: &[u32], k: usize) -> usize {
+    if k < at.len() { at[k] as usize } else { 0 }
+}
+
+fn note(at: &mut Vec<u32>, k: usize, i: usize) {
+    if k < at.len() && i < 4294967295 {
+        at[k] = i as u32 + 1;
+    }
+}
+
+/// Whether the bytes at a and b are there and the same.
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    a < d.len() && b < d.len() && d[a] == d[b]
+}
+
+/// What a repeat costs is about 3 bytes and what says how far back it was.
+fn pays(len: usize, back: usize, again: bool) -> bool {
+    len.saturating_mul(8) > (if again { 14 } else if back > 0 { back.ilog2() as usize + 21 } else { 20 })
+}
+
+/// The repeats that are worth it, one after the other, each as long as it can be.
+fn find(d: &[u8]) -> Vec<Repeat> {
+    let n = d.len();
+    let mut out: Vec<Repeat> = Vec::new();
+    if n < 2 * LEAST {
+        return out;
+    }
+    let log = n.ilog2();
+    let bits = if log < 8 { 8 } else if log > 20 { 20 } else { log };
+    let mut at: Vec<u32> = vec![0; 1usize << bits];
+    let mut from: usize = 0;
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    'words: while i < n && LEAST <= n - i {
+        let v = eight(d, i);
+        let k = place(v, bits);
+        let p = seen(&at, k);
+        note(&mut at, k, i);
+        if p == 0 || p > i || eight(d, p - 1) != v {
+            i += 1;
+            continue;
+        }
+        let back = i - (p - 1);
+        let mut a = i;
+        'before: while a > from && a > back && same(d, a - 1, a - 1 - back) {
+            a -= 1;
+        }
+        let mut e = i + LEAST;
+        'after: while e < n && same(d, e, e - back) {
+            e += 1;
+        }
+        if !pays(e - a, back, back == last) {
+            i += 1;
+            continue;
+        }
+        last = back;
+        out.push(Repeat { gap: (a - from) as u64, len: (e - a) as u64, back: back as u64 });
+        let step = if e - i > 64 { 4 } else { 1 };
+        let mut j = i + 1;
+        'notes: while j < e && LEAST <= n - j {
+            note(&mut at, place(eight(d, j), bits), j);
+            j += step;
+        }
+        from = e;
+        i = e;
+    }
+    out
+}
+
+fn put_repeat(e: &mut Encoder, t: &mut Told, q: Repeat) {
+    t.gaps.encode(e, 0, q.gap % 9223372036854775808);
+    t.lens.encode(e, 0, q.len % 9223372036854775808);
+    t.backs.encode(e, 0, if q.back == t.last { 0 } else { q.back % 9223372036854775808 });
+    t.last = q.back;
+}
+
+/// The bytes of d from a to b, or those of them that are there.
+fn put_part(out: &mut Vec<u8>, d: &[u8], a: usize, b: usize) {
+    if a <= b && b <= d.len() {
+        join(out, &d[a..b]);
+    }
+}
+
+/// d without its repeats, behind the numbers that say where they were.
+pub fn write(d: &[u8]) -> Vec<u8> {
+    let found = find(d);
+    let mut e = Encoder::new();
+    let mut t = Told { gaps: Numbers::new(), lens: Numbers::new(), backs: Numbers::new(), last: 0 };
+    'numbers: for q in &found {
+        put_repeat(&mut e, &mut t, *q);
+    }
+    let numbers = e.finish();
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, found.len() as u64);
+    put_number(&mut out, numbers.len() as u64);
+    join(&mut out, &numbers);
+    let mut from: usize = 0;
+    'rest: for q in &found {
+        put_part(&mut out, d, from, from.saturating_add(q.gap as usize));
+        from = from.saturating_add(q.gap as usize).saturating_add(q.len as usize);
+    }
+    put_part(&mut out, d, from, d.len());
+    out
 }

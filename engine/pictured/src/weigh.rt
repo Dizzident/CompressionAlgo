@@ -1,0 +1,228 @@
+//! The weights of the first predictor of a plane, which are sent for every few rows: `grid_fit` of prototype/fast/fast.c. They are found by least squares, held to those before, so that what
+//! doesn't matter stays as it is and costs nothing to send. The inputs are whole numbers, and so are the sums of their products. Only the weights themselves are found in floats.
+
+use fitted::{root, solved};
+use lists::at32;
+use planes::{RIGHT, UP};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{at, float, whole};
+
+/// How many pixels nearby count, and how many weights are sent for any plane.
+const NEAR: usize = 39;
+const ALL: usize = 45;
+/// So many pixels are taken at once.
+const RUN: usize = 256;
+/// Only every so many rows count.
+const STEP: usize = 4;
+
+const RIDGE: u64 = 0x3eb0c6f7a0b5ed8d; // 1e-6
+const FLOOR: u64 = 0x3f50624dd2f1a9fc; // 1e-3
+const ONE: u64 = 0x40b0000000000000; // 4096
+const HALF: u64 = 0x3fe0000000000000;
+
+/// So many elements of l from `from` on.
+#[inline(always)]
+fn part(l: &[i32], from: usize, n: usize) -> &[i32] {
+    if from <= l.len() && n <= l.len() - from { &l[from..from + n] } else { &l[l.len()..] }
+}
+
+/// The sum of the products of a and b.
+#[inline(always)]
+fn dot(a: &[i32], b: &[i32]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut sum: i64 = 0;
+    for i in 0..n {
+        sum = sum.wrapping_add((a[i] as i64).wrapping_mul(b[i] as i64));
+    }
+    sum
+}
+
+/// a less b, one by one.
+fn less(a: &[i32], b: &[i32], out: &mut Vec<i32>) {
+    out.clear();
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        out.push(a[i].wrapping_sub(b[i]));
+    }
+}
+
+/// Row y of a plane between 8 more pixels on each side, as the predictor sees it: on the left stand those that it takes for them, on the right the last one.
+fn lengthened(x: &[u32], w: usize, y: usize, first: u32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::with_capacity(w.saturating_add(16));
+    let from = y.saturating_mul(w);
+    for _ in 0..8 {
+        out.push(first.cast_signed());
+    }
+    if from <= x.len() && w <= x.len() - from {
+        for &v in &x[from..from + w] {
+            out.push(v.cast_signed());
+        }
+    }
+    let last = at32(x, from.saturating_add(w).saturating_sub(1)).cast_signed();
+    for _ in 0..8 {
+        out.push(last);
+    }
+    out
+}
+
+/// Row y and the five above it. Where there is none, it is the first one.
+fn around(x: &[u32], w: usize, y: usize) -> Vec<Vec<i32>> {
+    let mut out: Vec<Vec<i32>> = Vec::new();
+    let above = at32(x, y.saturating_sub(1).saturating_mul(w));
+    out.push(lengthened(x, w, y, above));
+    for k in 1..6 {
+        let up = y.saturating_sub(k);
+        out.push(lengthened(x, w, up, at32(x, up.saturating_mul(w))));
+    }
+    out
+}
+
+/// What a plane before this one says: the steps to its pixels from those to the left and from those above, and the steps to the next ones.
+fn beside(x: &[u32], w: usize, y: usize) -> Vec<Vec<i32>> {
+    let own = around(x, w, y);
+    let mut out: Vec<Vec<i32>> = Vec::new();
+    if own.len() < 2 {
+        return out;
+    }
+    let row = &own[0];
+    for k in 0..3 {
+        let mut now: Vec<i32> = Vec::new();
+        if k == 0 {
+            less(part(row, 8, w), part(row, 7, w), &mut now);
+        } else if k == 1 {
+            less(part(row, 8, w), part(&own[1], 8, w), &mut now);
+        } else {
+            less(part(row, 9, w), part(row, 8, w), &mut now);
+        }
+        out.push(now);
+    }
+    out
+}
+
+/// Adds the products of the inputs with each other, the last of which is what is to be foretold.
+fn add(sums: &mut Vec<i64>, z: &[Vec<i32>]) {
+    let mut at: usize = 0;
+    for i in 0..z.len() {
+        for j in 0..i + 1 {
+            if at < sums.len() {
+                sums[at] = sums[at].wrapping_add(dot(&z[i], &z[j]));
+            }
+            at = at.saturating_add(1);
+        }
+    }
+}
+
+fn row_of<'a>(l: &'a [Vec<i32>], i: usize) -> &'a [i32] {
+    if i < l.len() { &l[i] } else { &[] }
+}
+
+/// Input k of n pixels from the one at `from` on, or those themselves.
+fn input(out: &mut Vec<i32>, own: &[Vec<i32>], others: &[Vec<i32>], k: usize, from: usize, n: usize) {
+    let left = part(row_of(own, 0), from.saturating_add(7), n);
+    if k < NEAR {
+        less(part(row_of(own, UP[k] as usize), from.saturating_add(RIGHT[k] as usize), n), left, out);
+    } else if k - NEAR < others.len() {
+        out.clear();
+        out.extend_from_slice(part(row_of(others, k - NEAR), from, n));
+    } else {
+        less(part(row_of(own, 0), from.saturating_add(8), n), left, out);
+    }
+}
+
+fn run(z: &mut Vec<Vec<i32>>, own: &[Vec<i32>], others: &[Vec<i32>], from: usize, n: usize) {
+    for k in 0..z.len() {
+        if k < z.len() {
+            input(&mut z[k], own, others, k, from, n);
+        }
+    }
+}
+
+/// The inputs of a row, and the pixels themselves, all less the pixel to the left.
+fn one_row(sums: &mut Vec<i64>, z: &mut Vec<Vec<i32>>, all: &[Vec<u32>], which: usize, w: usize, y: usize) {
+    if which >= all.len() {
+        return;
+    }
+    let own = around(&all[which], w, y);
+    let mut others: Vec<Vec<i32>> = Vec::new();
+    for p in 0..2 {
+        if p < which && p < all.len() {
+            let mut l = beside(&all[p], w, y);
+            others.append(&mut l);
+        }
+    }
+    for r in 0..w / RUN + 1 {
+        let from = r.saturating_mul(RUN);
+        if from < w {
+            run(z, &own, &others, from, if w - from < RUN { w - from } else { RUN });
+            add(sums, z);
+        }
+    }
+}
+
+/// Element j of row i, of a list that has only those up to the diagonal.
+fn sum_at(sums: &[i64], i: usize, j: usize) -> i64 {
+    let (i, j) = if i < j { (j, i) } else { (i, j) };
+    let k = (i.saturating_mul(i.saturating_add(1)) / 2).saturating_add(j);
+    if k < sums.len() { sums[k] } else { 0 }
+}
+
+/// The weight nearest to `was` and so much more, plus 32768.
+fn moved(was: u32, by: MaybeNan<f64>) -> u32 {
+    let v = by * float(ONE) + whole(was as i64) + float(HALF);
+    let v: u32 = FloatCast::cast(v);
+    if v > 65535 { 65535 } else { v }
+}
+
+/// The weights for some rows. `was` are those before.
+fn some(all: &[Vec<u32>], which: usize, w: usize, from: usize, end: usize, was: &[u32]) -> Vec<u32> {
+    let n = NEAR + 3 * if which < 2 { which } else { 2 };
+    let mut sums: Vec<i64> = vec![0i64; (n + 1) * (n + 2) / 2];
+    let mut z: Vec<Vec<i32>> = Vec::new();
+    for _ in 0..n + 1 {
+        z.push(Vec::with_capacity(RUN));
+    }
+    let step = if end.saturating_sub(from).saturating_mul(w) < 8192 { 1 } else { STEP };
+    for k in 0..(end.saturating_sub(from) / step).saturating_add(1) {
+        let y = k.saturating_mul(step).saturating_add(if from > 0 { from } else { 1 });
+        if y < end {
+            one_row(&mut sums, &mut z, all, which, w, y);
+        }
+    }
+    let mut p: Vec<MaybeNan<f64>> = Vec::with_capacity(n * n);
+    let mut t: Vec<MaybeNan<f64>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut rest = whole(sum_at(&sums, n, i));
+        for j in 0..n {
+            let v = whole(sum_at(&sums, i, j));
+            p.push(v);
+            rest = rest - v * whole(at32(was, j) as i64 - 32768) / float(ONE);
+        }
+        t.push(rest);
+    }
+    let by = solved(&root(&p, n, float(RIDGE), float(FLOOR)), n, &t);
+    let mut out: Vec<u32> = Vec::with_capacity(ALL);
+    for i in 0..ALL {
+        let old = at32(was, i);
+        out.push(if i < by.len() { moved(old, at(&by, i)) } else { old });
+    }
+    out
+}
+
+/// The weights of a plane for each set of rows, 45 each, plus 32768. `all` has its samples and those of the planes before it.
+pub fn weights(all: &[Vec<u32>], which: usize, w: usize, rows: usize, set: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut was: Vec<u32> = vec![32768u32; ALL];
+    if set == 0 {
+        return out;
+    }
+    for s in 0..(rows / set).saturating_add(1) {
+        let y = s.saturating_mul(set);
+        if y < rows {
+            let now = some(all, which, w, y, if rows - y < set { rows } else { y + set }, &was);
+            out.extend_from_slice(&now);
+            was = now;
+        }
+    }
+    out
+}

@@ -5,7 +5,12 @@ from Prim.Native.Nat use suc, zero
 from Rattle.circle.crate.needs use 
     columns-cells-preserved-goal, columns-rest-init-goal, columns-rest-preserved-goal, columns-returns-goal, counts-loop-b-init-goal, counts-loop-b-preserved-goal,
     fields-loop-i-init-goal, fields-loop-i-preserved-goal, fields-returns-then-j-n-goal, links-loop-b-init-goal, links-loop-b-preserved-goal, links-returns-goal,
-    starts-loop-k-init-goal, starts-loop-k-preserved-goal, unsort-returns-then-i-n-goal, unsort-walk-init-goal, unsort-walk-preserved-goal
+    starts-loop-k-init-goal, starts-loop-k-preserved-goal, unsort-returns-then-i-n-goal, unsort-walk-init-goal, unsort-walk-preserved-goal,
+    joined-returns-goal, joined-whole-init-goal, joined-whole-preserved-goal, stride-returns-clause-ran-goal, stride-returns-clause-walks-goal, stride-returns-then-r-ne0-clause-walks-goal,
+    unsort-joined-out-requires-clause-unnamed-1-goal, unsort-walks-requires-clause-unnamed-2-goal, walks-begin-preserved-goal, walks-in_bounds-value-2-goal,
+    walks-in_bounds-value-goal, walks-loop-runs-preserved-goal, walks-loop-w-preserved-goal
+from Rattle.circle.types use Lane, Run
+from Rattle.circle.specs.Walking use Goes, Going, Leads, Linked, Ran, around, behind, further, going-more, going-set, nowhere, ran-more, ran-set
 from Rattle.circle.specs use every, follow, link, merged, records, same, smaller, spot, walk
 use Rattle.circle.specs as specs
 from Rattle.circle.specs.Steps use
@@ -15,9 +20,11 @@ from Rattle.core.specs.Lemmas.Auto use auto
 from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 from RattleLanguage.Target use address_space
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from native.List use drop, drop-eq-get_or-cons, get_elem?, get_or, get_or-eq_default, get_or-replicate, length-set, set, take
-from native.Nat use div-mul-le_self, mod-eq_of_lt
-from std.List use append-nil, append_assoc
+from native.List use drop, drop-eq-get_or-cons, get_elem?, get_or, get_or-eq_default, get_or-replicate, length-append, length-set, set, take
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Nat use div-mul-le_self, mod-eq_of_lt, mod-lt
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from std.List use append-nil, append_assoc, reverse
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 pub ruleset default_tactic = (auto)
@@ -125,6 +132,159 @@ links-returns known =
     let far = nothing-left t (length known.loop-b.out) (sym known.loop-b.invariant.1 ∙ none) in
     λ i c at. known.loop-b.invariant.4 i c (omega (far, inside t i c at)) at
 
+counting : (c n space : ℕ) → n ≡ c → c + 1 < space → n + 1 ≡ (c + 1) % space
+counting c n space e low = ap (λ n. n + 1) e ∙ sym (mod-eq_of_lt low)
+
+-- What a step adds.
+stepped : (t to l new : List ℕ) (row from r i c next : ℕ) → Linked t to → Leads t row from l r → (r ≡ row → ⊥) → i ≡ spot row r → get_elem? t i ≡ Some c → get_elem? to i ≡ Some next →
+    new ≡ l ++ [ c ] → Leads t row from new next
+stepped t to l new row from r i c next links so on where-is at goes is =
+    let there : get_elem? t (spot row r) ≡ Some c = ap (get_elem? t) (sym where-is) ∙ at in
+    let to-is : link t (spot row r) c ≡ next =
+          sym (links.1 (spot row r) c there) ∙ ap (λ i. get_or to i 0) (sym where-is) ∙ held to i 0 next goes in
+    subst (Leads t row from new) to-is (subst (λ b. Leads t row from b (link t (spot row r) c)) (sym is) (further t row from r c l so on there))
+
+pub stride-returns-then-r-ne0-clause-walks {𝓁} : stride-returns-then-r-ne0-clause-walks-goal {𝓁}
+stride-returns-then-r-ne0-clause-walks known low = 
+    let l = known.args.l.old in
+    let new = stepped known.args.t.now known.args.to.now l.bytes known.borrow-push.new known.args.row (l.mark * known.args.apart) l.r known.if-r-row.i known.element-t.value
+          known.element-to.value known.requires.links (known.requires.walks known.requires.is) known.if-r-row-2.is (grind_qf only (known.if-r-row.branch)) known.element-t.is known.element-to.is
+          known.push.ensures.value in
+    subst (λ l. Leads known.args.t.now known.args.row (l.mark * known.args.apart) l.bytes l.r) (sym known.end-l) new
+
+pub stride-returns-clause-walks {𝓁} : stride-returns-clause-walks-goal {𝓁}
+stride-returns-clause-walks known low =
+    let t = known.args.t.now in
+    let row = known.args.row in
+    let wide = known.args.apart in
+    let mark : known.args.l.new.mark ≡ known.args.next.old = ap (λ l. l.mark) known.end-l in
+    let long : known.len-2.result ≡ length known.args.runs.old =
+          known.len-2.ensures.value ∙ ap length (sym known.deref_mut.ensures.after) ∙ known.deref_mut.range-last_length ∙ ap length known.deref_mut.ensures.before in
+    let r : known.args.l.new.r ≡ known.args.l.new.mark * wide =
+          ap (λ l. l.r) known.end-l ∙ elim known.if-next-len.branch [
+            | inl way ↦ way.l-r-is
+            | inr way ↦ absurd (omega (way.if-next-len.is, low, mark, long))
+          ] ∙ ap (λ m. m * wide) (sym mark) in
+    subst (λ b. Leads t row (known.args.l.new.mark * wide) b known.args.l.new.r) (sym (ap (λ l. l.bytes) known.end-l ∙ known.replace-bytes.ensures.unnamed-2 ∙ known.with_capacity.ensures.value))
+      (subst (λ m. Leads t row m [] known.args.l.new.r) r (nowhere t row known.args.l.new.r))
+
+pub stride-returns-clause-ran {𝓁} : stride-returns-clause-ran-goal {𝓁}
+stride-returns-clause-ran known =
+    let t = known.args.t.now in
+    let row = known.args.row in
+    let wide = known.args.apart in
+    let l = known.args.l.old in
+    let from = l.mark * wide in
+    let old = known.requires.walks known.requires.is in
+    let so : Leads t row from known.after-if-r-row.l-bytes known.after-if-r-row.l-r =
+          elim known.after-if-r-row.branch [
+            | inl way ↦
+              subst (λ b. Leads t row from b known.after-if-r-row.l-r) (sym way.l-bytes-is)
+                (subst (Leads t row from way.borrow-push.new) (sym way.l-r-is)
+                  (stepped t known.args.to.now l.bytes way.borrow-push.new row from l.r known.if-r-row.i way.element-t.value way.element-to.value known.requires.links old
+                    way.if-r-row-2.is (grind_qf only (known.if-r-row.branch)) way.element-t.is way.element-to.is way.push.ensures.value))
+            | inr way ↦ subst (λ b. Leads t row from b known.after-if-r-row.l-r) (sym way.l-bytes-is) (subst (Leads t row from l.bytes) (sym way.l-r-is) old)
+          ] in
+    let run : Run = record { bytes = known.replace-bytes.result; end = known.after-if-r-row.l-r } in
+    let ends : Leads t row from run.bytes run.end = subst (λ b. Leads t row from b run.end) (sym known.replace-bytes.ensures.value) so in
+    let new : known.args.runs.new ≡ set known.args.runs.old l.mark (Some run) =
+          known.end-runs ∙ sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ r. set r l.mark (Some run)) known.deref_mut.ensures.before in
+    subst (Ran t row wide) (sym new) (ran-set t row wide l.mark known.args.runs.old run known.requires.ran known.requires.is ends)
+
+pub walks-loop-runs-preserved {𝓁} : walks-loop-runs-preserved-goal {𝓁}
+walks-loop-runs-preserved known =
+    let runs = known.loop-runs.runs in
+    let new : known.borrow-push.new ≡ runs ++ [ None ] = known.push.ensures.value in
+    let count : length known.borrow-push.new ≡ (known.loop-runs.for-counter + 1) % address_space known.target =
+          ap length new ∙ length-append runs [ None ] ∙ counting known.loop-runs.for-counter (length runs) (address_space known.target) known.loop-runs.invariant.0 (omega (known.loop-runs-test.is, known.ranges-loop-runs.for-end)) in
+    (count, subst (Ran known.args.t.now known.args.row known.args.apart) (sym new) (ran-more known.args.t.now known.args.row known.args.apart runs known.loop-runs.invariant.1))
+
+pub walks-begin-preserved {𝓁} : walks-begin-preserved-goal {𝓁}
+walks-begin-preserved known =
+    let t = known.args.t.now in
+    let row = known.args.row in
+    let wide = known.args.apart in
+    let count = length known.loop-runs.runs in
+    let l : Lane = record { mark = known.begin.w; r = known.if-w-len.value; bytes = known.with_capacity.result } in
+    let goes : Goes t row wide count l = λ low.
+          let r : known.if-w-len.value ≡ known.begin.w * wide =
+                elim known.if-w-len.branch [ inl way ↦ way.value-is | inr way ↦ absurd (omega (low, way.if-w-len.is, known.len-2.ensures.value)) ] in
+          subst (λ b. Leads t row (known.begin.w * wide) b known.if-w-len.value) (sym known.with_capacity.ensures.value)
+            (subst (λ r. Leads t row r [] known.if-w-len.value) r (nowhere t row known.if-w-len.value)) in
+    subst (Going t row wide count) (sym known.push-2.ensures.value) (going-more t row wide count known.begin.lanes l known.begin.invariant goes)
+
+pub walks-in_bounds-value {𝓁} : walks-in_bounds-value-goal {𝓁}
+walks-in_bounds-value known = omega (known.loop-w-test.is, known.loop-w.invariant.0, ap length known.deref.ensures.value)
+
+pub walks-in_bounds-value-2 {𝓁} : walks-in_bounds-value-2-goal {𝓁}
+walks-in_bounds-value-2 known = omega (known.loop-w-test.is, known.loop-w.invariant.0, ap length known.deref_mut.ensures.before)
+
+pub walks-loop-w-preserved {𝓁} : walks-loop-w-preserved-goal {𝓁}
+walks-loop-w-preserved known =
+    let t = known.args.t.now in
+    let row = known.args.row in
+    let wide = known.args.apart in
+    let old = known.loop-w.invariant in
+    elim known.if-mark-len.branch [
+      | inl way ↦
+        let same : length way.borrow-stride-then-mark-len.new ≡ length known.loop-w.runs = way.stride.ensures.same in
+        let lanes : way.borrow-deref_mut.new ≡ set known.loop-w.lanes known.loop-w.w way.borrow-stride.new =
+              sym way.deref_mut.ensures.after ∙ way.end-value ∙ ap (λ l. set l known.loop-w.w way.borrow-stride.new) way.deref_mut.ensures.before in
+        let runs = way.runs-is in
+        let count : length known.if-mark-len.runs ≡ length known.loop-w.runs = ap length runs ∙ same in
+        let goes : Going t row wide (length known.loop-w.runs) way.borrow-deref_mut.new =
+              subst (Going t row wide (length known.loop-w.runs)) (sym lanes)
+                (going-set t row wide (length known.loop-w.runs) known.loop-w.w known.loop-w.lanes way.borrow-stride.new old.3 (omega (known.loop-w-test.is, old.0)) way.stride.ensures.walks) in
+        (old.0 ∙ sym (ap length way.lanes-is ∙ ap length lanes ∙ length-set known.loop-w.lanes known.loop-w.w way.borrow-stride.new),
+         count ∙ old.1,
+         subst (Ran t row wide) (sym runs) way.stride.ensures.ran,
+         subst (λ c. Going t row wide c known.if-mark-len.lanes) (sym count) (subst (Going t row wide (length known.loop-w.runs)) (sym way.lanes-is) goes))
+      | inr way ↦
+        (old.0 ∙ ap length (sym way.lanes-is), ap length way.runs-is ∙ old.1, subst (Ran t row wide) (sym way.runs-is) old.2,
+         subst (λ r. Going t row wide (length r) known.if-mark-len.lanes) (sym way.runs-is) (subst (Going t row wide (length known.loop-w.runs)) (sym way.lanes-is) old.3))
+    ]
+
+pub joined-whole-init {𝓁} : joined-whole-init-goal {𝓁}
+joined-whole-init known =
+    (omega (ap length known.with_capacity-out.ensures.value),
+     subst (λ b. Leads known.args.t.now known.args.row 0 b 0) (sym known.with_capacity-out.ensures.value) (nowhere known.args.t.now known.args.row 0))
+
+pub joined-whole-preserved {𝓁} : joined-whole-preserved-goal {𝓁}
+joined-whole-preserved known =
+    let t = known.args.t.now in
+    let row = known.args.row in
+    let run = known.in-Some.field-0 in
+    let m : known.m.result * known.args.apart ≡ known.whole.r = omega (known.if-m-r.is, known.m.is) in
+    let here : Leads t row known.whole.r run.bytes run.end =
+          subst (λ r. Leads t row r run.bytes run.end) m (known.requires.ran known.m.result run (known.element-runs.is ∙ ap Some known.in-Some.is)) in
+    let new : known.borrow-extend_from_slice.new ≡ known.whole.out ++ run.bytes =
+          let copied = equal_clones known.deref.result.now known.extend_from_slice.ensures.value.0 known.extend_from_slice.ensures.value.1 in
+          known.extend_from_slice.ensures.value.2 ∙ ap (λ m. known.whole.out ++ m) (copied ∙ known.deref.ensures.value) in
+    (omega (ap length new, length-append known.whole.out run.bytes, known.if-len-n.is, known.len-else-len-eq0.ensures.value, known.len-else-len-eq0-2.ensures.value, known.len-n.ensures.value, known.whole.invariant.0),
+     subst (λ b. Leads t row 0 b run.end) (sym new) (behind t row 0 known.whole.r run.end known.whole.out run.bytes known.whole.invariant.1 here))
+
+pub joined-returns {𝓁} : joined-returns-goal {𝓁}
+joined-returns known out is =
+    let t = known.args.t.now in
+    let long : length known.whole.out ≡ length t = omega (known.whole.invariant.0, known.whole-test.is, known.len-n.ensures.value, known.len.ensures.value) in
+    let new : known.borrow-deref_mut.new ≡ reverse known.whole.out =
+          sym known.deref_mut.ensures.after ∙ known.reverse.ensures.value ∙ ap reverse known.deref_mut.ensures.before in
+    around t known.args.row known.whole.r known.whole.out known.whole.invariant.1 long known.if-r-row.is ∙ ap Some (sym new) ∙ is
+
+-- A power of 2 that has room is one.
+powerful : (k space p : ℕ) → space ≡ 2 ^ 64 → p ≡ (1 * 2 ^ (k % 32)) % space → 0 < p
+powerful k space p wide is =
+    let low : 2 ^ (k % 32) ≤ 2 ^ 32 = two-pow-le-two-pow (k % 32) 32 (omega (mod-lt k {m = 32} omega)) in
+    let some = two-pow-pos (k % 32) in
+    let same : (1 * 2 ^ (k % 32)) % space ≡ 1 * 2 ^ (k % 32) = mod-eq_of_lt (omega (low, wide)) in
+    omega (is, same, some)
+
+pub unsort-walks-requires-clause-unnamed-2 {𝓁} : unsort-walks-requires-clause-unnamed-2-goal {𝓁}
+unsort-walks-requires-clause-unnamed-2 known = (powerful known.saturating_sub.result (address_space known.target) known.apart.result known.wide_words.address_space known.apart.is, known.requires)
+
+pub unsort-joined-out-requires-clause-unnamed-1 {𝓁} : unsort-joined-out-requires-clause-unnamed-1-goal {𝓁}
+unsort-joined-out-requires-clause-unnamed-1 known = powerful known.saturating_sub.result (address_space known.target) known.apart.result known.wide_words.address_space known.apart.is
+
 pub unsort-walk-init {𝓁} : unsort-walk-init-goal {𝓁}
 unfolding specs.unsort
 unsort-walk-init known =
@@ -161,8 +321,8 @@ unsort-walk-preserved known =
           sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l k c) known.deref_mut.ensures.before in
     let low : k < length known.walk.out = omega (some, known.walk.invariant.0, known.walk.invariant.1) in
     let to : known.element-value-2.value ≡ link t (spot row r) c =
-          sym (held known.deref.result.now known.if-r-row-2.i 0 known.element-value-2.value known.element-value-2.is)
-            ∙ ap (λ l. get_or l known.if-r-row-2.i 0) known.deref.ensures.value ∙ ap (λ i. get_or known.links-to.result i 0) i
+          sym (held known.deref-2.result.now known.if-r-row-2.i 0 known.element-value-2.value known.element-value-2.is)
+            ∙ ap (λ l. get_or l known.if-r-row-2.i 0) known.deref-2.ensures.value ∙ ap (λ i. get_or known.links-to.result i 0) i
             ∙ known.links-to.ensures.value (spot row r) c there in
     let after : drop k known.borrow-deref_mut.new ≡ c ∷ out =
           ap (drop k) new ∙ wrote known.walk.out k c low ∙ ap (λ n. c ∷ drop n known.walk.out) (sym some) in

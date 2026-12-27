@@ -1,0 +1,166 @@
+//! LZW taken apart, as `lz_unpack` of prototype/fast does it: codes of 3 to 12 bits, in blocks that say their length.
+
+use lists::{at16, at8, put16, put8};
+use parsed::peek;
+use streams::Habits;
+
+/// A stream of LZW: its symbols, what else tells it, and how many bytes its blocks have, without the 0 that ends them.
+#[derive(Drop)]
+pub struct Spelled {
+    pub symbols: Vec<u8>,
+    pub habits: Habits,
+    pub long: usize,
+}
+
+/// The blocks one behind the other.
+#[derive(Drop)]
+struct Joined {
+    data: Vec<u8>,
+    block: u8, // how long each is but the last
+    long: usize,
+}
+
+/// `None` if they don't end in a 0, or vary in length.
+fn joined(d: &[u8]) -> Option<Joined> {
+    let block = at8(d, 0);
+    let mut data: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let mut f = d.len();
+    'joined: while f > 0 {
+        f -= 1;
+        let l = at8(d, i);
+        if l == 0 {
+            break;
+        }
+        let to = i.saturating_add(l as usize).saturating_add(1);
+        if i >= d.len() || to >= d.len() || l > block || (l != block && d[to] != 0) {
+            return None;
+        }
+        data.extend_from_slice(&d[i + 1..to]);
+        i = to;
+    }
+    if i >= d.len() || data.len() < 16 { None } else { Some(Joined { data, block, long: i }) }
+}
+
+/// The strings that have a code: the code of all but the last symbol, that symbol, the first one, and how long each is.
+#[derive(Drop)]
+struct Strings {
+    before: Vec<u16>,
+    last: Vec<u8>,
+    head: Vec<u8>,
+    size: Vec<u16>,
+}
+
+fn strings() -> Strings {
+    let mut all = Strings { before: vec![0; 4096], last: vec![0; 4096], head: vec![0; 4096], size: vec![1; 4096] };
+    for i in 0..256usize {
+        put8(&mut all.last, i, i as u8);
+        put8(&mut all.head, i, i as u8);
+    }
+    all
+}
+
+/// Appends the string of code c.
+fn spell(t: &Strings, c: usize, out: &mut Vec<u8>) {
+    let l = at16(&t.size, c) as usize;
+    let from = out.len();
+    for _ in 0..l {
+        out.push(0);
+    }
+    let mut x = c;
+    let mut k = l;
+    'spell: while k > 0 {
+        k -= 1;
+        put8(out, from.saturating_add(k), at8(&t.last, x));
+        x = at16(&t.before, x) as usize;
+    }
+}
+
+/// The symbols, how many codes stand between two fresh starts, and whether a byte of 0 follows the last code. `bits`: how many a symbol has.
+fn read(j: &Joined, bits: u32, most: usize) -> Option<(Vec<u8>, u64, bool)>
+    requires { bits ≤ 8 }
+{
+    let clear = 1usize << bits;
+    let size = j.data.len().saturating_mul(8);
+    let mut t = strings();
+    let mut out: Vec<u8> = Vec::new();
+    let mut every: u64 = 0;
+    let mut codes: u64 = 0;
+    let mut wide: u32 = bits + 1;
+    let mut next = clear + 2;
+    let mut old: Option<usize> = None;
+    let mut at: usize = 0;
+    let mut f = size;
+    'read: while f > 0 {
+        f -= 1;
+        let to = at.saturating_add(wide as usize);
+        if to > size {
+            return None;
+        }
+        let c = (peek(&j.data, at) % (1u64 << (wide % 16))) as usize;
+        at = to;
+        if c == clear {
+            if codes > 0 {
+                if every > 0 && every != codes {
+                    return None;
+                }
+                every = codes;
+            }
+            wide = bits + 1;
+            next = clear + 2;
+            old = None;
+            codes = 0;
+            continue;
+        }
+        if c == clear + 1 {
+            let spare = j.data.len().saturating_sub(at.saturating_add(7) / 8);
+            return if spare < 2 && out.len() > 0 { Some((out, every, spare == 1)) } else { None };
+        }
+        match old {
+            None => if c >= clear {
+                return None;
+            },
+            Some(old) => {
+                if c > next || (c == next && next >= 4096) {
+                    return None;
+                }
+                if next < 4096 {
+                    put16(&mut t.before, next, (old % 65536) as u16);
+                    let long = at16(&t.size, old).saturating_add(1);
+                    put16(&mut t.size, next, long);
+                    let head = at8(&t.head, old);
+                    put8(&mut t.head, next, head);
+                    let last = if c == next { head } else { at8(&t.head, c) };
+                    put8(&mut t.last, next, last);
+                    next = next.saturating_add(1);
+                    if wide < 12 && next == 1usize << (wide % 16) {
+                        wide = wide.saturating_add(1);
+                    }
+                } else if c >= next {
+                    return None;
+                }
+            }
+        }
+        if out.len().saturating_add(at16(&t.size, c) as usize) > most {
+            return None;
+        }
+        spell(&t, c, &mut out);
+        codes = codes.saturating_add(1);
+        old = Some(c);
+    }
+    None
+}
+
+/// The stream whose first block d begins with, if packing it again gives the same bytes. `bits` is how many a symbol has.
+pub fn parse(d: &[u8], bits: u32, most: usize) -> Option<Spelled>
+    requires { bits ≤ 8 }
+{
+    let j = joined(d)?;
+    let (symbols, every, spare) = read(&j, bits, most)?;
+    let again = lzw::pack(&symbols, bits, every, j.block, spare, j.long)?;
+    if again.len() != j.long || j.long > d.len() || again[..] != d[..j.long] {
+        return None;
+    }
+    let size = symbols.len() as u64;
+    Some(Spelled { symbols, habits: Habits { size, every, less: 255 - j.block as u64, spare }, long: j.long })
+}

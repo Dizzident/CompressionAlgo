@@ -12,7 +12,7 @@ There are three parts, all lossless:
 |---|---|---|
 | **The fast engine**, [`prototype/fast/`](prototype/FINDINGS.md#a-fast-engine) | C, built for 100 MB/s each way. All results below are its | Works, and is well tested, but isn't proved |
 | **The Python engine**, [`prototype/`](prototype/README.md) | Slow, for trying predictors quickly | Works. It met the first goal, below |
-| **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, the restoring half of 20 of the fast engine's 27 ways to pack, with proofs, and an application that packs and restores as the Python engine does, to the same size |
+| **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, a program that restores what the fast engine packs, by all of its 28 ways, 23 of them with a proof that the data comes back, and that packs by 18 of them itself, with a proof for all; and an application that packs and restores as the Python engine does, to the same size |
 
 Most compressors use one method for everything. This one looks for the process that made the data, and never at a file's name, type or header: [how it works](#how-it-works).
 
@@ -27,13 +27,15 @@ uv run python fetch_corpus.py     # the 25 datasets that the benchmark needs
 uv run python fast/bench.py       # builds fast/fast, and measures it
 fast/fast c FILE PACKED           # compress
 fast/fast c FILE PACKED 700M      # the same into parts of that size: PACKED.001, PACKED.002, ...
+fast/fast c --check FILE PACKED   # the same, and it is restored and compared with FILE before it is kept. Takes about 60% longer
 fast/fast d PACKED FILE           # restore, also from the parts
 ```
 
 A file may be of any size. Restoring one needs room for it on the disk and no more than 2 GB of memory. If a part is missing or anything is damaged, it says so and leaves no file behind.
 
 **There is no release yet, and the format still changes: an archive can only be restored by the version that made it.** So don't use it to keep anything. Versions up to commit f9c6af5 also have
-faults by which some files don't come back on another kind of processor, and up to cfc401f some don't come back at all ([what happened](prototype/FINDINGS.md#faults-that-the-benchmark-could-not-show)).
+faults by which some files don't come back on another kind of processor, and **up to d23bd23 a few rare kinds of files don't come back at all**: the last ones found are large scanned pages with little on them
+([what happened](prototype/FINDINGS.md#what-the-port-to-rattle-found)). `c --check` finds such a file while you still have the original.
 
 ## How it works
 
@@ -59,7 +61,7 @@ flowchart TD
     check --> packed(["The packed file"])
 ```
 
-**Step 1: cut.** Files of more than 48 MiB become blocks, and each is packed by itself. That is why 2 GB of memory are enough to restore a file of any size.
+**Step 1: cut.** Files of more than 48 MiB become blocks, and each is packed by itself. That is why 2 GB of memory are enough to restore a file of any size. Raw video is cut where a frame begins, into blocks of about 256 MiB.
 
 **Step 2: undo.** Data often hides what would be easy to foretell. The engine finds such places by trying and by statistics, and keeps what it needs to make exactly the same bytes again:
 
@@ -71,13 +73,14 @@ flowchart TD
 | Calls in programs, which say how far away their target is | Where the target is, which is the same for every call of it |
 | Line breaks that a program put in where the next word didn't fit | The width of the lines |
 
-**Step 3: try.** There are 27 ways to pack, most of them for something special. These do most of the work:
+**Step 3: try.** There are 28 ways to pack, most of them for something special. These do most of the work:
 
 | Data | How the next value is foretold |
 |---|---|
 | Text, source code, logs, programs | Eight contexts, such as the word so far or what stood above in the line before, remember which byte came after them and how often that was right. Often one question settles a byte: "is it this one?" Some data is sorted instead, so that bytes with the same surroundings stand together (the Burrows-Wheeler transform) |
 | Numbers, measurements, sound | From the last values and the other channels, by a weighted sum whose weights are fitted again as the data goes on |
 | Pictures | From the pixels to the left and above, by several predictors. The ones that were right nearby count for more |
+| Raw video | From the pixels around it, and from those of the frame before at the place that this part of the picture came from |
 | Tables and records | From the same column in the rows before and from the other columns, sometimes by a formula that the engine finds |
 | DNA and other data of at most four letters | From the last 2, 5 and 9 letters |
 | Noise, and what can't be opened | Not at all. Only stretches that come again are left out |
@@ -92,26 +95,30 @@ This is the fast engine. [The findings](prototype/FINDINGS.md#a-fast-engine) des
 ## How well it compresses
 
 **New files are the fair test.** The engine was tuned on 25 datasets. So 101 other files were picked by kind, before any was measured, and are
-only scored, never tuned on. There it makes files 30% smaller than bsc, the best of the fast compressors, and 37% smaller than zstd. That is about
+only scored, never tuned on. There it makes files 30% smaller than bsc, the best of the fast compressors, and 38% smaller than zstd. That is about
 two thirds of its lead on the 25. paq8px, the strongest compressor that we could run, takes about two minutes for each MiB, each way, and 4 GB of memory.
 Against it:
 
-- **In total ours are 0.6% larger, but that figure flatters us.** Two of the 100 files carry it: `kodim04.png`, a photo that is zipped inside, and `taxi.parquet`,
-  whose columns are. paq8px gained next to nothing on either. Without those two, ours are 6.0% larger. The photo is also from the same series as two of the 25, and `taxi.parquet`
+- **In total ours are 0.4% larger, but that figure flatters us.** Two of the 100 files carry it: `kodim04.png`, a photo that is zipped inside, and `taxi.parquet`,
+  whose columns are. paq8px gained next to nothing on either. Without those two, ours are 5.8% larger. The photo is also from the same series as two of the 25, and `taxi.parquet`
   once showed us a wrong choice of the engine, which was then mended, so neither is as new to the engine as the others.
 - **A typical file is larger**: by 13% for the one in the middle, and 85 of 100 are.
 
-**On whole files** (13 of them, 255 MB) it is 37% smaller than bsc and 9.8% larger than paq8px. It is far ahead on numbers (a star catalog 45% smaller, weather data 23%, MRI pictures 16%) and
-far behind on programs and source code (up to 61% larger), where paq8px goes on learning for much longer ([the table](prototype/FINDINGS.md#whole-files-not-slices)).
+**On whole files** (13 of them, 255 MB) it is 37% smaller than bsc and 9.5% larger than paq8px. It is far ahead on numbers (a star catalog 45% smaller, weather data 23%, MRI pictures 16%) and
+far behind on programs and source code (up to 55% larger), where paq8px goes on learning for much longer ([the table](prototype/FINDINGS.md#whole-files-not-slices)).
 
 - Each file is its first MiB at most. Ours and every fast compressor restored every file exactly. Of paq8px's, only those of the 25 datasets were restored.
 - On one file, paper.pdf, paq8px was stopped after 52 minutes with 24 KB written. The file counts in every comparison but that one. A later change made it 17% smaller, which the comparison with paq8px therefore doesn't show
   ([how](prototype/FINDINGS.md#a-choice-that-is-checked-afterwards)).
-- Sizes are with one thread for each file. With several, long files are coded in parts side by side: with 16 threads 20 of the 101 files get larger, and all of them together 0.6%.
+- Sizes are with one thread for each file. With several, long files are coded in parts side by side: with 16 threads 19 of the 101 files get larger, and all of them together 0.7%. For whole files it is 1.0%, and most for `xml`, 11.5%.
+  Large archives took up to 28% more that way. Now each part is told what others have too, which makes them 5% to 6% smaller ([how](prototype/FINDINGS.md#one-file-on-many-threads)).
 - In the grids, bsc is the better of its two settings here, and "the best fast one" is the smallest of the five for that file.
+- The speeds in the first grid are for many files at once on 16 threads, except paq8px's, which is for one file at a time. On one thread each, it takes about 800 times as long as ours.
 - **Speed**: the [table below](#speed-for-each-kind-of-file) has it for each kind of file. It was measured while other programs used next to nothing of the machine. With many files at once on 16 threads, all 126 files are compressed at
-  61 MB/s and restored at 100, and the 25 datasets that the engine was built on at 105 and 185. Text, JSON, measurements and DNA reach 100 MB/s both ways; programs, source code and archives are far from it. Compared at the same moment, commit a9dfc0b packs about 19% slower than cfc401f and unpacks 4% slower: that is the price of smaller files. Since then it takes another 2.4% of work to pack the 25 datasets, and 1% to unpack
+  61 MB/s and restored at 100, and the 25 datasets that the engine was built on at 105 and 185. Text, JSON, measurements and DNA reach 100 MB/s both ways; programs, source code and archives are far from it. Compared at the same moment, commit a9dfc0b packs about 19% slower than cfc401f and unpacks 4% slower: that is the price of smaller files. Since then it takes another 3.1% of work to pack the 25 datasets, and 1.2% to unpack
   ([where the time goes](prototype/FINDINGS.md#what-the-smaller-files-cost-in-packing-time)). Files with zipped pictures in them take about twice as long as in that version, both ways.
+- **Speed on other processors**: the numbers here come from a processor with AVX-512. A build for AVX2 only, which most computers have, was measured on the same machine: it takes 1.29 times the cycles for packing the 25 datasets and
+  1.21 times for restoring them, and 1.17 and 1.11 times on the 101 new files. The packed files are the same, but for one of the 25, whose fit differs in its last digits. An actual processor of that kind hasn't been tried.
 - **Memory**: 2 GB are enough to restore a file of any size ([how](prototype/FINDINGS.md#files-of-any-size-in-2-gb-of-memory)). Where more is free, up to three quarters of it are used, both ways, to work on more blocks of a large file at once.
   A file of 1 MiB takes 14 to 77 MiB to compress on one thread and 12 to 30 to restore, and one PDF full of packed streams 230 and 161. The 13 whole files of 5 to 51 MB take up to 333 MiB to compress and 213 to restore on one thread, and 820 and 572 on 16.
   zstd and xz restore in much less, 14 and 53 MiB on the largest of them ([the tables](prototype/results/FAST.md#memory)).
@@ -125,14 +132,14 @@ far behind on programs and source code (up to 61% larger), where paq8px goes on 
 | | 101 new files, bytes | Ours against it | The 25 it was built on, bytes | Ours against it | Compress, MB/s | Decompress, MB/s |
 |---|---:|---:|---:|---:|---:|---:|
 | Original | 72,370,629 | | 24,442,398 | | | |
-| **Ours** (fast engine) | **16,534,914** | | **4,891,324** | | 74-86 | 123-153 |
-| paq8px -9L | 16,217,162 (without paper.pdf) | +0.6% | 5,917,203 | -17.3% | 0.008 | 0.008 |
-| bsc -e2 -r -s | 23,582,179 | -29.9% | 8,807,352 | -44.5% | 142 | 192 |
-| bsc -e2 | 23,830,819 | -30.6% | 8,945,396 | -45.3% | 175 | 197 |
-| xz -9e | 24,713,660 | -33.1% | 9,532,108 | -48.7% | 41 | 742 |
-| brotli -q 11 | 25,087,229 | -34.1% | 9,590,220 | -49.0% | 7 | 1,323 |
-| bzip2 -9 | 25,446,547 | -35.0% | 9,530,876 | -48.7% | 165 | 348 |
-| zstd -19 | 26,473,008 | -37.5% | 10,243,311 | -52.2% | 56 | 2,631 |
+| **Ours** (fast engine) | **16,509,544** | | **4,891,324** | | 74-86 | 123-153 |
+| paq8px -9L | 16,217,162 (without paper.pdf) | +0.4% | 5,917,203 | -17.3% | 0.008 | 0.008 |
+| bsc -e2 -r -s | 23,582,179 | -30.0% | 8,807,352 | -44.5% | 142 | 192 |
+| bsc -e2 | 23,830,819 | -30.7% | 8,945,396 | -45.3% | 175 | 197 |
+| xz -9e | 24,713,660 | -33.2% | 9,532,108 | -48.7% | 41 | 742 |
+| brotli -q 11 | 25,087,229 | -34.2% | 9,590,220 | -49.0% | 7 | 1,323 |
+| bzip2 -9 | 25,446,547 | -35.1% | 9,530,876 | -48.7% | 165 | 348 |
+| zstd -19 | 26,473,008 | -37.6% | 10,243,311 | -52.2% | 56 | 2,631 |
 
 ### Speed for each kind of file
 
@@ -181,7 +188,7 @@ One large file, on 16 threads:
 | kodim04.png | compressed: PNG | 637,432 | **217,036** | 637,463 | 637,437 | 635,660 | 637,432 | 630,604 | 617,261 | -65.6% | -64.8% |
 | lua.tar.gz | compressed: tar.gz | 363,329 | **197,999** | 363,351 | 363,334 | 363,404 | 365,347 | 363,375 | 362,683 | -45.5% | -45.4% |
 | taxi.parquet | table: Parquet | 1,048,576 | **644,676** | 1,045,566 | 1,048,581 | 1,047,804 | 1,052,637 | 1,047,270 | 1,024,836 | -38.3% | -37.1% |
-| flask.tar | code: Python project (tar) | 1,048,576 | **303,385** | 510,128 | 502,966 | 509,004 | 518,571 | 497,304 | 444,046 | -39.0% | -31.7% |
+| flask.tar | code: Python project (tar) | 1,048,576 | **281,830** | 510,128 | 502,966 | 509,004 | 518,571 | 497,304 | 444,046 | -43.3% | -36.5% |
 | kodim19.ppm | picture: photo | 1,048,576 | **209,636** | 556,299 | 568,223 | 535,284 | 483,216 | 457,696 | 305,138 | -54.2% | -31.3% |
 | kodim13.ppm | picture: photo | 1,048,576 | **298,518** | 727,573 | 750,808 | 708,444 | 665,729 | 628,164 | 428,243 | -52.5% | -30.3% |
 | kodim07.ppm | picture: photo | 1,048,576 | **168,919** | 497,480 | 479,521 | 473,440 | 425,260 | 394,208 | 241,744 | -57.1% | -30.1% |
@@ -199,9 +206,9 @@ One large file, on 16 threads:
 | speech.wav | sound: speech, 8 kHz | 538,014 | **269,896** | 412,990 | 347,603 | 367,152 | 352,923 | 317,614 | 264,429 | -15.0% | +2.1% |
 | eeg.edf | signal: brain waves | 1,048,576 | **346,370** | 531,669 | 477,526 | 471,740 | 435,116 | 410,762 | 339,207 | -15.7% | +2.1% |
 | minilm | neural network: float32 weights | 1,048,576 | **521,567** | 647,291 | 585,483 | 581,320 | 600,350 | 543,270 | 510,364 | -4.0% | +2.2% |
+| calgary-obj1 | Calgary: VAX object | 21,504 | **7,121** | 9,833 | 9,341 | 9,456 | 10,787 | 10,402 | 6,911 | -23.8% | +3.0% |
 | calgary-progc | Calgary: C | 39,611 | **9,022** | 12,794 | 11,619 | 12,572 | 12,544 | 11,992 | 8,746 | -22.4% | +3.2% |
 | busybox-armv7l | program: ELF armv7l | 1,048,576 | **405,741** | 569,028 | 520,948 | 497,872 | 577,973 | 529,332 | 391,205 | -18.5% | +3.7% |
-| calgary-obj1 | Calgary: VAX object | 21,504 | **7,173** | 9,833 | 9,341 | 9,456 | 10,787 | 10,402 | 6,911 | -23.2% | +3.8% |
 | simple.las | laser scan: LAS | 36,437 | **16,283** | 25,746 | 21,909 | 21,748 | 25,133 | 23,364 | 15,677 | -25.1% | +3.9% |
 | calgary-bib | Calgary: bibliography | 111,261 | **20,435** | 31,940 | 28,380 | 30,604 | 27,467 | 26,002 | 19,506 | -21.4% | +4.8% |
 | yeast.fasta | DNA: yeast chromosome IV | 1,048,576 | **256,312** | 282,771 | 279,564 | 283,140 | 297,975 | 269,408 | 244,224 | -4.9% | +4.9% |
@@ -245,7 +252,7 @@ One large file, on 16 threads:
 | log-Linux | log: syslog | 216,485 | **6,062** | 11,330 | 10,253 | 10,004 | 14,236 | 12,228 | 5,150 | -39.4% | +17.7% |
 | redis.tar | code: C project (tar) | 1,048,576 | **125,792** | 182,872 | 174,024 | 177,536 | 181,849 | 165,732 | 106,857 | -24.1% | +17.7% |
 | ecg.dat | signal: heart, packed 12-bit | 1,048,576 | **317,233** | 532,720 | 480,007 | 451,364 | 373,017 | 314,986 | 269,290 | +0.7% | +17.8% |
-| busybox-x86_64 | program: ELF x86_64 | 1,048,576 | **445,801** | 609,329 | 595,600 | 588,112 | 626,026 | 568,257 | 376,693 | -21.5% | +18.3% |
+| busybox-x86_64 | program: ELF x86_64 | 1,048,576 | **444,253** | 609,329 | 595,600 | 588,112 | 626,026 | 568,257 | 376,693 | -21.8% | +17.9% |
 | busybox-i686 | program: ELF i686 | 996,488 | **428,376** | 584,760 | 569,220 | 560,968 | 608,365 | 545,842 | 361,539 | -21.5% | +18.5% |
 | sql.wasm | program: WebAssembly | 613,426 | **215,754** | 272,824 | 262,591 | 258,080 | 273,370 | 243,302 | 179,763 | -11.3% | +20.0% |
 | calgary-progp | Calgary: Pascal | 49,379 | **7,462** | 10,454 | 9,880 | 10,348 | 10,710 | 9,890 | 6,206 | -24.5% | +20.2% |
@@ -257,9 +264,9 @@ One large file, on 16 threads:
 | bible | text: English Bible | 1,048,576 | **172,116** | 247,202 | 239,702 | 240,348 | 222,312 | 197,274 | 139,481 | -12.8% | +23.4% |
 | log-Apache | log: web server | 171,239 | **3,031** | 7,165 | 6,705 | 6,744 | 7,119 | 6,886 | 2,455 | -54.8% | +23.5% |
 | busybox-mips | program: ELF mips | 1,048,576 | **315,903** | 436,556 | 406,674 | 375,880 | 432,243 | 383,186 | 255,618 | -16.0% | +23.6% |
+| jq-windows | program: Windows x64 | 985,088 | **220,262** | 339,146 | 321,604 | 311,760 | 387,016 | 319,152 | 178,137 | -29.3% | +23.6% |
 | log-Android | log: phone | 279,076 | **9,041** | 16,430 | 15,300 | 15,384 | 16,701 | 16,256 | 7,304 | -40.9% | +23.8% |
 | calgary-obj2 | Calgary: Mac object | 246,814 | **49,185** | 70,228 | 65,203 | 61,456 | 76,441 | 70,568 | 39,620 | -20.0% | +24.1% |
-| jq-windows | program: Windows x64 | 985,088 | **222,433** | 339,146 | 321,604 | 311,760 | 387,016 | 319,152 | 178,137 | -28.7% | +24.9% |
 | gson.tar | code: Java project (tar) | 1,048,576 | **101,908** | 152,165 | 144,784 | 148,848 | 148,315 | 134,740 | 81,362 | -24.4% | +25.3% |
 | twitter.json | JSON: tweets | 631,515 | **24,579** | 37,707 | 33,339 | 34,100 | 34,267 | 31,814 | 19,573 | -22.7% | +25.6% |
 | words.txt | sorted word list | 1,048,576 | **126,977** | 234,158 | 227,309 | 225,800 | 322,669 | 285,056 | 100,580 | -43.8% | +26.2% |
@@ -278,8 +285,8 @@ One large file, on 16 threads:
 | guava.jar | program: Java archive | 1,048,576 | **332,819** | 986,060 | 981,802 | 993,652 | 991,425 | 984,964 | 219,380 | -66.1% | +51.7% |
 | canada.json | JSON: map outlines | 1,048,576 | **157,746** | 208,683 | 209,927 | 186,380 | 192,239 | 176,470 | 96,290 | -10.6% | +63.8% |
 | citm.json | JSON: concert catalog | 1,048,576 | **4,981** | 7,657 | 7,119 | 7,268 | 7,102 | 8,260 | 2,955 | -29.9% | +68.6% |
-| paper.pdf | compressed: PDF paper | 1,048,576 | **228,328** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -58.5% |  |
-| **All** | 101 files | 72,370,629 | **16,534,914** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -27.5% | +0.6% |
+| paper.pdf | compressed: PDF paper | 1,048,576 | **228,284** | 555,355 | 550,837 | 553,508 | 584,909 | 569,312 | too slow | -58.6% |  |
+| **All** | 101 files | 72,370,629 | **16,509,544** | 26,473,008 | 25,087,229 | 24,713,660 | 25,446,547 | 23,316,913 | 16,217,162 (without paper.pdf) | -27.6% | +0.4% |
 
 ### The 25 datasets that it was built on
 
@@ -315,55 +322,72 @@ One large file, on 16 threads:
 
 ## Lossless video
 
-Goal 5 is new, and this is where it starts from. The engine codes a clip as one tall picture so far, and learns nothing from the frame before. That is enough to be the smallest on five of the 21 clips: three of the four in 4K, boats in a harbour, and trees against the sky.
-Where little moves, as with a newsreader or in one of the drawn films, the best video format takes less than half of what ours takes. Ours is also too slow to deliver video of 576p and more. For scale: H.265 and AV1 at the quality of streaming services
-took 0.4% to 4% of the raw size on five of these clips, but they aren't lossless then.
+Uncompressed video goes in as one file, with its sound if it has any, and comes back exactly. Each frame is told from the one before it, and nothing in the file has to say that it is a video ([how](prototype/FINDINGS.md#films-a-look-at-the-frame-before)).
+
+- **Size**: on 21 clips that were only scored, 48 GB of raw video, ours is 10.7% smaller than the best of five other lossless formats for each clip. It is the smallest on 20 of them. The lead is 12% to 34% on six clips
+  in 4K and 10 bits by Swedish television, and next to nothing on a computer game.
+- **Against the original files**: the two camera masters are published as lossless JPEG 2000. The same 125 frames take 2.75 and 2.78 GB there, and 1.86 and 2.54 GB in ours: 33% and 8% less.
+- **Where it loses**: on one camera master by 1.1% to VP9, since its frames weren't recognized, so it was packed like any other data. And on `sintel`, a drawn film, H.264 is 35% smaller: there our search takes two frames for one.
+- **Speed**: up to 1080p, clips restore 4 to 100 times as fast as they play. 4K is at the edge or below: 80 frames per second for one clip that needs 50, 50 for one that needs 60, 18 to 39 for those in 10 bits of Swedish television,
+  which need 50, and 13 for a camera master with 12 bits. These were measured while other programs used the machine. **Packing is slower**: 27 to 51 frames per second in 1080p, 5 to 10 in 4K, and less for the masters, so it can't record 4K in real time.
+- **Exact**: every result, ours and theirs, was restored and compared frame by frame.
+- Not recognized yet: the packed forms that capture cards write, such as v210.
+
+For scale: H.265 and AV1 at the quality of streaming services took 0.4% to 4% of the raw size on five of these clips, but they aren't lossless then.
 
 <!-- video: written by prototype/video.py report -->
 
-Sizes in percent of the raw clip, so less is better. All of them are lossless, and every frame was compared. Speeds are on 8 threads of a Ryzen 7 9800X3D, whose load from other programs too was 17 to 36.
+Sizes in percent of the raw clip, so less is better. All of them are lossless, and every frame was compared. Speeds are on 8 threads of a Ryzen 7 9800X3D, whose load from other programs too was 0 to 70.
 
 Clips that were only scored, and never tuned on:
 
 | Clip | What it shows | Raw, MB | Ours | FFV1 | H.264 | H.265 | VP9 | AV1 | Ours against the best | Frames/s: needed | Ours restores |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| akiyo | a newsreader, 288p | 23 | **31.0%** | 27.4% | 12.5% | 12.2% | 13.6% | 12.7% | +154.3% | 30 | 254 |
-| bus | a bus in traffic, 288p | 23 | **46.1%** | 49.0% | 42.4% | 41.2% | 41.4% | 40.0% | +15.3% | 30 | 186 |
-| harbour | boats, 576p | 55 | **37.0%** | 39.0% | 43.8% | 44.6% | 42.5% | 41.2% | -5.1% | 60 | 48 |
-| mobcal | a toy train and a calendar, 720p | 55 | **54.1%** | 56.6% | 46.8% | 46.1% | 48.6% | 44.9% | +20.7% | 50 | 24 |
-| four_people | a video call, 720p | 55 | **31.4%** | 31.3% | 29.6% | 30.5% | 32.8% | 29.5% | +6.6% | 60 | 25 |
-| ducks-422 | ducks on water, 720p, 4:2:2 | 55 | **52.0%** | 53.2% | 53.1% | 53.1% | 54.9% | 50.8% | +2.5% | 50 | 19 |
-| blue_sky | trees against the sky, 1080p | 62 | **27.6%** | 29.5% | 29.9% | 29.8% | 35.4% | 28.5% | -2.9% | 25 | 9.9 |
-| crowd_run | a crowd running, 1080p | 62 | **53.4%** | 55.5% | 51.1% | 51.3% | 57.1% | 50.6% | +5.4% | 50 | 15 |
-| in_to_tree | a flight towards a tree, 1080p | 62 | **48.8%** | 51.2% | 47.6% | 47.5% | 51.5% | 46.0% | +6.1% | 50 | 16 |
-| minecraft | a computer game, 1080p | 62 | **24.4%** | 21.3% | 20.9% | 23.1% | 31.0% | 27.5% | +16.5% | 60 | 13 |
-| ducks-2160 | ducks on water, 4K | 100 | **56.9%** | 59.4% | 61.6% | 62.0% | 60.1% | 59.7% | -4.1% | 50 | 3.2 |
-| boat-10bit | a boat, 4K, 10 bits | 106 | **29.7%** | 28.1% | 29.1% | 29.6% | 30.2% | not exact | +5.5% | 60 | 1.9 |
-| bunny | drawn film with stereo sound, 360p | 85 | **36.0%** | 33.4% | 16.0% | 15.5% | 19.4% | 18.2% | +133.2% | 24 | 78 |
-| **All** | | 806 | **40.8%** | 41.2% | 38.1% | 38.3% | 40.8% | – | **+11.3%** | | |
+| akiyo | a newsreader, 288p | 46 | **9.9%** | 27.1% | 12.5% | 12.1% | 13.5% | 12.6% | -18.2% | 30 | 2959 |
+| bus | a bus in traffic, 288p | 23 | **36.2%** | 49.0% | 42.4% | 41.2% | 41.4% | 40.0% | -9.4% | 30 | 2089 |
+| harbour | boats, 576p | 182 | **32.2%** | 39.1% | 43.7% | 44.4% | 42.3% | 41.1% | -17.5% | 60 | 1841 |
+| mobcal | a toy train and a calendar, 720p | 346 | **42.3%** | 53.7% | 46.7% | 45.8% | 55.0% | 44.6% | -5.2% | 50 | 533 |
+| four_people | a video call, 720p | 415 | **25.7%** | 31.0% | 30.5% | 31.6% | 33.8% | 30.4% | -15.3% | 60 | 659 |
+| ducks-422 | ducks on water, 720p, 4:2:2 | 461 | **49.4%** | 56.1% | 56.7% | 56.5% | 58.1% | 54.5% | -9.2% | 50 | 687 |
+| blue_sky | trees against the sky, 1080p | 675 | **27.2%** | 34.0% | 34.7% | 34.4% | 41.7% | 32.6% | -16.5% | 25 | 345 |
+| crowd_run | a crowd running, 1080p | 778 | **45.9%** | 54.4% | 50.3% | 50.4% | 57.0% | 49.5% | -7.4% | 50 | 336 |
+| in_to_tree | a flight towards a tree, 1080p | 778 | **43.4%** | 51.4% | 47.1% | 46.8% | 52.4% | 45.6% | -4.7% | 50 | 289 |
+| minecraft | a computer game, 1080p | 933 | **13.0%** | 13.0% | 14.1% | 14.6% | 19.4% | 17.1% | -0.5% | 60 | 301 |
+| ducks-2160 | ducks on water, 4K | 3110 | **56.5%** | 59.6% | 62.9% | 63.3% | 61.2% | 61.0% | -5.3% | 50 | 80 |
+| boat-10bit | a boat, 4K, 10 bits | 7963 | **24.0%** | 28.3% | 28.5% | 28.3% | 30.6% | 29.7% | -14.9% | 60 | 50 |
+| svt-smithy | a smith at work, 4K, 10 bits | 3235 | **15.2%** | 30.8% | 17.7% | 17.3% | 18.8% | 18.4% | -12.2% | 50 | 28 |
+| svt-sauna | smoke, 4K, 10 bits | 3235 | **10.9%** | 15.8% | 13.7% | 13.6% | 15.2% | 13.6% | -19.6% | 50 | 18 |
+| svt-waterfall | a waterfall, 4K, 10 bits | 3235 | **19.2%** | 28.0% | 23.9% | 24.7% | 25.4% | 24.8% | -19.5% | 50 | 27 |
+| svt-forest | a forest by a lake, 4K, 10 bits | 3235 | **15.8%** | 22.6% | 20.3% | 21.4% | 23.2% | 22.5% | -22.3% | 50 | 39 |
+| svt-sun | low sun, 4K, 10 bits | 3235 | **16.9%** | 21.9% | 21.7% | 21.7% | 24.2% | 23.6% | -22.1% | 50 | 18 |
+| svt-flyover | a flight over water, 4K, 10 bits | 3235 | **12.0%** | 18.1% | 18.8% | 18.5% | 23.8% | 19.8% | -33.9% | 50 | 22 |
+| master-smithy | a smith at work, 4K camera master, 12 bits, 4:4:4 | 6221 | **29.8%** | 43.6% | – | 32.9% | 32.2% | 33.7% | -7.3% | 50 | 13 |
+| master-waterfall | a waterfall, 4K camera master, 12 bits, 4:4:4 | 6221 | **40.9%** | 43.3% | – | 43.0% | 40.4% | 44.8% | +1.1% | 50 | 1.4 |
+| bunny | drawn film with stereo sound, 360p | 85 | **11.9%** | 33.4% | 16.0% | 15.5% | 19.4% | 18.2% | -23.3% | 24 | 1379 |
+| **All** | | 47644 | **26.3%** | 33.2% | – | 30.5% | 31.7% | 31.2% | **-10.7%** | | |
 
 Clips that it may be tuned on:
 
 | Clip | What it shows | Raw, MB | Ours | FFV1 | H.264 | H.265 | VP9 | AV1 | Ours against the best | Frames/s: needed | Ours restores |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| foreman | a face, 288p | 23 | **38.8%** | 38.7% | 33.8% | 33.5% | 35.0% | 33.7% | +15.7% | 30 | 207 |
-| park_joy-720 | people running by a river, 720p | 55 | **49.3%** | 51.5% | 46.0% | 45.5% | 54.7% | 45.5% | +8.4% | 50 | 34 |
-| park_joy-1080 | the same, 1080p | 62 | **46.3%** | 48.8% | 46.5% | 46.7% | 51.4% | 45.6% | +1.6% | 50 | 11 |
-| park_joy-2160 | the same, 4K | 100 | **44.5%** | 45.9% | 47.3% | 48.2% | 48.6% | 45.9% | -3.0% | 50 | 2.5 |
-| old_town-720 | a city from the air, 720p | 55 | **48.3%** | 50.2% | 44.7% | 44.5% | 50.0% | 43.2% | +11.6% | 50 | 25 |
-| old_town-1080 | the same, 1080p | 62 | **50.8%** | 53.1% | 50.7% | 50.9% | 53.4% | 49.3% | +3.0% | 50 | 9.4 |
-| old_town-2160 | the same, 4K | 100 | **55.3%** | 57.3% | 58.3% | 58.9% | 57.6% | 56.9% | -2.8% | 50 | 2.1 |
-| sintel | drawn film with stereo sound, 545p | 76 | **7.8%** | 15.3% | – | – | 5.8% | not exact | +35.4% | 24 | 120 |
-| **All** | | 533 | **42.9%** | 45.6% | – | – | 45.3% | – | **+2.7%** | | |
+| foreman | a face, 288p | 23 | **30.2%** | 38.7% | 33.8% | 33.5% | 35.0% | 33.7% | -9.8% | 30 | 2087 |
+| park_joy-720 | people running by a river, 720p | 55 | **41.3%** | 51.5% | 46.0% | 45.5% | 54.7% | 45.5% | -9.1% | 50 | 555 |
+| park_joy-1080 | the same, 1080p | 62 | **41.8%** | 48.8% | 46.5% | 46.7% | 51.4% | 45.6% | -8.3% | 50 | 217 |
+| park_joy-2160 | the same, 4K | 100 | **42.5%** | 45.9% | 47.3% | 48.2% | 48.6% | 45.9% | -7.5% | 50 | 52 |
+| old_town-720 | a city from the air, 720p | 55 | **41.8%** | 50.2% | 44.7% | 44.5% | 50.0% | 43.2% | -3.4% | 50 | 512 |
+| old_town-1080 | the same, 1080p | 62 | **47.3%** | 53.1% | 50.7% | 50.9% | 53.4% | 49.3% | -4.1% | 50 | 210 |
+| old_town-2160 | the same, 4K | 100 | **54.4%** | 57.3% | 58.3% | 58.9% | 57.6% | 56.9% | -4.4% | 50 | 49 |
+| sintel | drawn film with stereo sound, 545p | 76 | **6.4%** | 15.4% | 4.2% | 4.5% | 5.7% | 5.2% | +53.3% | 24 | 281 |
+| **All** | | 533 | **39.3%** | 45.6% | 42.5% | 42.8% | 45.3% | 41.7% | **-5.3%** | | |
 
-"Not exact": the format was asked for lossless, but some frames came out changed, so its size doesn't count. "–": it can't take the clip, as H.264 and H.265 want an even height, or a total would lack a clip. [`VIDEO.md`](prototype/results/VIDEO.md) has the speeds of all formats.
+"Not exact": the format was asked for lossless, but some frames came out changed, so its size doesn't count. "–": it can't take the clip, or a total would lack a clip. [`VIDEO.md`](prototype/results/VIDEO.md) has the speeds of all formats.
 <!-- end of video -->
 
 ## How Rattle helped
 
 Rattle refuses code that could misuse memory, and checks arithmetic that C lets overflow in silence. The first real piece to move there was the code
 that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), because that is where new test files had just shown two bugs. The port,
-1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, moving what reads large archives three more in the fast engine, moving tables and pictures another six there, moving sound, sorting and the last bytes seven more, moving numbers in text, word codes and linked records another six, and reading the ways that are still to be moved another seven:
+1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, moving what reads large archives three more in the fast engine, moving tables and pictures another six there, moving sound, sorting and the last bytes seven more, moving numbers in text, word codes and linked records another six, reading and moving the last ones another twelve, and the video code and the packing half two more:
 
 | What the port showed | How it was found | What fixing it did |
 |---|---|---|
@@ -386,6 +410,10 @@ that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), becaus
 | Text that is wrapped to a width loses its line breaks, by a rule for each 64 KiB. The packer kept to one rule for a whole word, and **the decoder changed to the next one within it**. | By reading the C code to write it in Rattle, and asking whether both halves decide by the same thing. | Some texts with accents, followed by plain text, **couldn't be restored, without a word** from the packer. Now they can, also those that older versions packed. |
 | An archive is opened until 192 MiB of text have come out, and a piece of it may end there. The packer had gone by the length of the whole file, and **the decoder by that of the piece**. | By the same question, after the one before had been found. | Some large archives of files that repeat a lot **couldn't be restored either**. Now they can, also those that older versions packed. |
 | The packer and the decoder both look for the cheapest way through **a whole block of a zip-style stream at once**, however long it is. | By reading the C code, with the question how much memory each step takes. | A gzip file of 294 KB **took 2.2 GB to restore**, more than we promise. Now it takes 0.24. |
+| A JPEG picture may store its colors in passes of their own. **The packer counted the first color against a limit, and the decoder all three.** | By reading the C code to write it in Rattle, with the same question. | Large scanned pages with little on them **couldn't be restored, without a word** from the packer. Now they can. |
+| A block said how much memory its layers hold, or how much they work with, **whichever is larger**. Restoring needs both. | The port measured one path that took more than its block said. | Many such blocks at once could have needed **more than the 2 GB** that we promise. Now a block says the sum, and restoring keeps to it. |
+| PNG files may leave the rows of a picture as they are, instead of changing them first. The packer took that for "nothing to undo" and **never saw that it had a picture**. | The port gave a size that looked odd for a photo. | One such photo: 726,182 to 297,452 bytes, **59% smaller**. Of the 2,695 PNG files on one system, half are made like that, though most are drawings, which this doesn't help. |
+| In a film, a number says which of a few sets of counts comes next, and **nothing checked that it is one of them**. | By reading the video code, before it was moved. | A damaged film could have made the program that restores **write outside of its memory**. It was found before the video code was published. |
 
 What Rattle guarantees by now:
 
@@ -397,15 +425,20 @@ What Rattle guarantees by now:
   as the Rattle one in each of 1.8 billion made-up steps.
 - **In a large archive, the blocks cover the file exactly once,** and no number in it leads outside of the data. A cut archive is always refused. That is proved for the Rattle version of the part that reads the archive (`engine/blocks`), which agrees
   with the C version on 100,000 made-up archives.
-- **For 19 of the 27 ways to pack a block, what was written comes back,** tables of numbers, pictures and text among them (`engine/inside`). A 20th, for sorted data, is ported too, but one of its variants still lacks that proof. Whatever is in such a block, restoring it reads nothing outside of the data, ends, and keeps to a limit for what its layers hold. That is proved for the Rattle version, and it
-  gave the same as C on thousands of made-up blocks, whole and damaged. That the C packer writes what the proof is about is only tested. The other 7 ways are being ported. For line breaks in wrapped text, where some files had been lost, taking them out is proved too, and not only putting them back.
+- **A whole file comes back from its blocks, or is refused** (`engine/whole`), if each block comes back within the memory that it may take. The program built on this (`engine/fast`) restored all 126 files of the tables above and 9 more, as the C engine had
+  packed them. On 7,400 archives, most of them damaged, it came to the same result as C. How it opens and writes files isn't proved, and on one thread it takes up to 6.5 times the cycles of C so far.
+- **For 23 of the 28 ways to pack a block, what was written comes back,** tables of numbers, pictures, text and sorted data among them (`engine/inside`). The other five are ported without that proof: archives with zip-style streams (two ways), text as tokens, JPEG pictures, and video. Whatever is in such a block, restoring it reads nothing outside of the data, ends, and keeps to a limit for what its layers hold. That is proved for the Rattle version, and it
+  gave the same as C on thousands of made-up blocks, whole and damaged. That the C packer writes what the proof is about is only tested. For line breaks in wrapped text, where some files had been lost, taking them out is proved too, and not only putting them back.
+
+- **What the Rattle engine packs, it can restore.** It packs by 18 of the 28 ways so far, and one theorem covers them all: if packing says that all went well, then the proved restorer makes the file of what was written, within the memory that
+  each block states. Where nothing is proved of how a way of packing works, the packer restores what it wrote and compares, which can cost size but not data. On the 34 test pieces its files are 5% larger than C's, and it runs on one thread.
+  C's format has changed again since 27 December, 10:10, the state that the port is compared with. So it can't restore yet what the present C engine packs on two threads or more by the last bytes, from 2 MiB on. It says that such a file is damaged.
 
 What it doesn't:
 
 - The fast engine is still C, so its predictors have no proof, and for its coder there is only the comparison. It gains the fixes. In a part that isn't ported, a C build with memory checks found one more
   fault on the same day: some small files of a rare kind didn't come back. That is fixed too, and is one more reason to port the rest.
-- The restoring code can still stop with an error, and isn't yet proved to give the right bytes. It gives the same bytes as the C decoder on all 1,519
-  zip-style streams in the 126 files above, and on thousands of made-up ones.
+- For the five ways without a round-trip proof there are only comparisons: the port gives the same bytes as the C decoder on all 1,519 zip-style streams in the 126 files above, on all films, and on thousands of made-up blocks.
 - Nothing is proved about speed, and proofs don't make files smaller. They only show where the code isn't doing what we meant.
 
 ## Goals
@@ -420,7 +453,7 @@ Met by the fast engine, on Linux ([how](prototype/FINDINGS.md#files-of-any-size-
    catalog and two sound clips: without those it is 1.6% larger. On new files it is larger, as the tables above show. With many files at once, the 25 datasets reach 105 MB/s packing and 185 restoring, but all 126 files only 61 and 100.
 4. **The final application in Rattle**, which does what the prototype does. Started.
 5. **The best lossless video compressor, fast enough to deliver video.** Uncompressed frames and sound go in as one file, and come back exactly and in real time. The marks are the lossless modes of FFV1, H.264, H.265, VP9 and AV1,
-   with FLAC for the sound. Started: so far each frame is coded without a look at the one before ([where it stands](#lossless-video)).
+   with FLAC for the sound. The smallest on 20 of 21 scored clips; restoring keeps up to 1080p, but not yet in all of 4K ([where it stands](#lossless-video)).
 
 No predictor may depend on a file's type, extension or format headers. Predictors describe general structure, such as grids, recurrences and records,
 and the engine finds it.
@@ -452,6 +485,7 @@ cd third_party/rattle/rattle
 | `third_party/rattle` | Rattle, as a pinned submodule |
 | `engine/` | The engine in Rattle, with its proofs |
 | `prototype/` | The Python and C engines, the benchmarks, and what we learned |
+| [`papers/`](papers/README.md) | Drafts of two papers: what the port to Rattle found, and how the engine works and compares |
 
 ## Prior art to start from
 

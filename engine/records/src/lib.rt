@@ -1,0 +1,1221 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 10: `ch_decode` of `prototype/fast/chain.h`. Records stand one behind the other: a few bytes, how long the record is, and its fields. They were taken
+//! apart into columns, each with one value for every record: a byte, a word of a short list, a word that another column decides, a number on a hidden step, or
+//! a string. The columns of bytes are coded, those of which strings need to know first; the strings are packed by another path.
+
+use blocks::join;
+use choices::{even, Source};
+use distance::{chance, eased, learn_weights, mixed, said, Heard};
+use headers::{ahead, within};
+use lists::{at32, at64, at8, place, put32, put8, put_place, real};
+use pixels::{float, whole};
+use reading::next;
+use std::num::MaybeNan;
+
+ghost { from Rattle.choices.specs use Reads };
+ghost { from native.List use drop, set };
+
+// ---- how the records are built
+
+/// What stands in front of a record's fields.
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub before: usize, // bytes before the length
+    pub wide: usize,   // the length's bytes
+    pub big: bool,     // whether its high byte comes first
+    pub round: usize,  // what a record's length is rounded up to a multiple of
+    pub less: usize,   // the length is where the fields end, less this
+}
+
+// The kinds of columns.
+pub const BYTE: u64 = 0;
+pub const WORD: u64 = 1; // of a list
+pub const DECIDED: u64 = 2; // a word of a list, which another column's word decides
+pub const STEP: u64 = 3; // a number of 4 bytes on a hidden step
+pub const TEXT: u64 = 4;
+
+/// A column.
+#[derive(Clone, Copy)]
+pub struct Column {
+    pub kind: u64,
+    pub field: usize, // 0 for the bytes before the length, else the number of its field, from 1 on
+    pub len: usize,   // how long each word of its list is, or 0 if each begins with how long it is
+    pub count: usize, // how many words the list has
+    pub by: usize,    // the column that decides it
+    pub step: u64,    // of a number on a hidden step: the step, and where it begins, times 2^24
+    pub from: u64,
+}
+
+/// How records were taken apart.
+#[derive(Drop)]
+pub struct Way {
+    pub head: Head,
+    pub fields: Vec<u64>, // how many bytes each has, or 0 for a string
+    pub lacks: Vec<u8>,   // by a record's first byte: how many bytes this kind lacks behind the length
+    pub odd: Vec<u8>,     // for each record: 1 if it isn't built so
+    pub built: usize,     // how many are
+    pub columns: Vec<Column>,
+}
+
+fn head(r: &[u8], at: usize) -> Option<(Head, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.head (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.GoodHead result }
+{
+    let (before, i) = within(r, at, 1, 4)?;
+    let (wide, i) = within(r, i, 1, 3)?;
+    let (big, i) = within(r, i, 0, 1)?;
+    let (round, i) = within(r, i, 1, 8)?;
+    let (less, i) = within(r, i, 0, 63)?;
+    Some((Head { before: before as usize, wide: wide as usize, big: big == 1, round: round as usize, less: less as usize }, i))
+}
+
+/// So many numbers below 256.
+fn sizes(r: &[u8], at: usize, count: usize) -> Option<(Vec<u64>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.sizes count [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut all = Vec::new();
+    let mut pos = at;
+    let mut k = count;
+    'sizes: while k > 0 {
+        k -= 1;
+        let (v, i) = within(r, pos, 0, 255)?;
+        all.push(v);
+        pos = i;
+    }
+    Some((all, pos))
+}
+
+/// So many kinds of records, and what each lacks.
+fn lacking(r: &[u8], at: usize, count: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.lacking count (specs.zeros 256) (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut all: Vec<u8> = vec![0; 256];
+    let mut pos = at;
+    let mut k = count;
+    'lacking: while k > 0 {
+        k -= 1;
+        let (b, i) = within(r, pos, 0, 255)?;
+        let (d, i) = within(r, i, 0, 255)?;
+        put8(&mut all, b as usize, (d % 256) as u8);
+        pos = i;
+    }
+    Some((all, pos))
+}
+
+/// Which of the records aren't built so: `count` of them, each by how far it is behind the one before.
+fn odds(r: &[u8], at: usize, records: usize, count: usize) -> Option<(Vec<u8>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.odds count records 0 (specs.zeros records) (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long records result }
+{
+    let mut all: Vec<u8> = vec![0; records];
+    let mut last = 0;
+    let mut pos = at;
+    let mut k = count;
+    'odds: while k > 0 {
+        k -= 1;
+        let (gap, i) = within(r, pos, 0, records.saturating_sub(last).saturating_sub(1) as u64)?;
+        last += gap as usize;
+        put8(&mut all, last, 1);
+        pos = i;
+    }
+    Some((all, pos))
+}
+
+/// Whether this is a string: `field` counts from 1 on.
+fn stringy(fields: &[u64], field: usize) -> bool
+    ensures { result ≡ specs.stringy fields.now field }
+{
+    field > 0 && field <= fields.len() && at64(fields, field - 1) == 0
+}
+
+const NONE: Column = Column { kind: 4, field: 0, len: 0, count: 0, by: 0, step: 0, from: 0 };
+
+/// Column j, if there is one.
+#[inline(always)]
+fn column(l: &[Column], j: usize) -> Column
+    ensures { result ≡ specs.column l.now j }
+{
+    if j < l.len() { l[j] } else { NONE }
+}
+
+/// The number that z stands for, as the bits of one with a sign.
+fn signed(z: u64) -> u64
+    ensures { result ≡ specs.signed z }
+{
+    if z % 2 == 1 { 0xFFFF_FFFF_FFFF_FFFF - z / 2 } else { z / 2 }
+}
+
+/// How many words the column's list has, if it has one.
+fn listed(r: &[u8], at: usize, kind: u64) -> Option<(usize, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.listed kind (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    if kind == WORD || kind == DECIDED {
+        let (count, i) = within(r, at, 1, 255)?;
+        return Some((count as usize, i));
+    }
+    Some((0, at))
+}
+
+/// Which column decides this one, if one does: one of those before it that have a list.
+fn decided(r: &[u8], at: usize, kind: u64, had: &[Column]) -> Option<(usize, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.decided kind had.now (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    if kind != DECIDED {
+        return Some((0, at));
+    }
+    if had.len() == 0 {
+        return None;
+    }
+    let last = had.len() - 1;
+    let (by, i) = within(r, at, 0, if last < 255 { last as u64 } else { 255 })?;
+    if column(had, by as usize).kind != WORD {
+        return None;
+    }
+    Some((by as usize, i))
+}
+
+/// The hidden step, if there is one.
+fn stepped(r: &[u8], at: usize, kind: u64) -> ((u64, u64), usize)
+    requires { at ≤ length r.now }
+    ensures all { specs.stepped kind (drop at r.now) ≡ (result.0, drop result.1 r.now) }
+    ensures inside { result.1 ≤ length r.now }
+{
+    if kind == STEP {
+        let (a, i) = next(r, at);
+        let (b, i) = next(r, i);
+        return ((signed(a), signed(b)), i);
+    }
+    ((0, 0), at)
+}
+
+/// The rest of a column of this kind, this field, and words so long.
+fn rest(r: &[u8], at: usize, had: &[Column], kind: u64, field: usize, len: usize) -> Option<(Column, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.rest had.now kind field len (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (count, i) = listed(r, at, kind)?;
+    let (by, i) = decided(r, i, kind, had)?;
+    let ((step, from), i) = stepped(r, i, kind);
+    Some((Column { kind, field, len, count, by, step, from }, i))
+}
+
+/// The next column.
+fn one(r: &[u8], at: usize, fields: &[u64], had: &[Column]) -> Option<(Column, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.one fields.now had.now (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (kind, i) = within(r, at, 0, 4)?;
+    let (field, i) = within(r, i, 0, fields.len() as u64)?;
+    let (_, i) = next(r, i); // where it begins within its field, which tells nothing here
+    let (len, i) = within(r, i, 0, 255)?;
+    if stringy(fields, field as usize) && (kind == BYTE || kind == STEP) {
+        return None;
+    }
+    rest(r, i, had, kind, field as usize, len as usize)
+}
+
+/// So many columns, which take at most `most` bytes together. Each counts as a byte for each record, or 4.
+fn columns(r: &[u8], at: usize, count: usize, fields: &[u64], built: usize, most: usize) -> Option<(Vec<Column>, usize)>
+    requires { (at ≤ length r.now) × (count ≤ 512) × (built ≤ 1073741824) }
+    ensures all { specs.columns count fields.now built most 0 [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long count result }
+{
+    let mut all: Vec<Column> = Vec::new();
+    let mut taken = 0;
+    let mut pos = at;
+    let mut k = count;
+    'columns: while k > 0 {
+        k -= 1;
+        let (c, i) = one(r, pos, fields, &all)?;
+        taken += if c.kind == STEP { 4 } else { 1 };
+        if taken * built > most {
+            return None;
+        }
+        all.push(c);
+        pos = i;
+    }
+    Some((all, pos))
+}
+
+/// How the records are built: what stands in front, the fields, and what some kinds lack.
+fn shape(r: &[u8], at: usize) -> Option<((Head, Vec<u64>, Vec<u8>), usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.shape (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.GoodShape result }
+{
+    let (head, i) = head(r, at)?;
+    let (count, i) = within(r, i, 0, 96)?;
+    let (fields, i) = sizes(r, i, count as usize)?;
+    let (kinds, i) = within(r, i, 0, 256)?;
+    let (lacks, i) = lacking(r, i, kinds as usize)?;
+    Some(((head, fields, lacks), i))
+}
+
+/// How n bytes were taken apart, and where the next path begins.
+pub fn way(r: &[u8], at: usize, n: usize) -> Option<(Way, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 1073741824) }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let ((head, fields, lacks), i) = shape(r, at)?;
+    let (records, i) = within(r, i, 0, n as u64)?;
+    let (built, i) = within(r, i, 0, records)?;
+    if records - built > (r.len() - i) as u64 {
+        return None;
+    }
+    let (odd, i) = odds(r, i, records as usize, (records - built) as usize)?;
+    let (count, i) = within(r, i, 0, 512)?;
+    let (columns, i) = columns(r, i, count as usize, &fields, built as usize, n + 4 * records as usize)?;
+    Some((Way { head, fields, lacks, odd, built: built as usize, columns }, i))
+}
+
+// ---- the lists of words
+
+/// For each column where its words begin, and where the last one ends; and which word each word of the column that decides it stands for.
+#[derive(Drop)]
+struct Lists {
+    marks: Vec<Vec<usize>>,
+    maps: Vec<Vec<u8>>,
+}
+
+/// Where words begin that stand from `at` on, and where the last one ends.
+fn marked(words: &[u8], at: usize, len: usize, count: usize) -> Option<Vec<usize>>
+    ensures { result ≡ specs.marked count words.now len at [ at ] }
+{
+    let mut all: Vec<usize> = Vec::new();
+    all.push(at);
+    let mut a = at;
+    let mut k = count;
+    'marked: while k > 0 {
+        k -= 1;
+        let size = if len > 0 { len } else { 1 + at8(words, a) as usize };
+        if a > words.len() || size > words.len() - a {
+            return None;
+        }
+        a += size;
+        all.push(a);
+    }
+    Some(all)
+}
+
+/// Whether all of them are below `most`.
+fn below(l: &[u8], most: usize) -> bool
+    ensures { result ≡ specs.below l.now most }
+{
+    for &v in l {
+        if v as usize >= most {
+            return false;
+        }
+    }
+    true
+}
+
+/// `count` bytes from `at` on, if there are so many, and all are below `most`.
+fn mapped(words: &[u8], at: usize, count: usize, most: usize) -> Option<Vec<u8>>
+    ensures all { result ≡ specs.mapped words.now at count most }
+    ensures room { result ≡ None ⊎ (at + count ≤ length words.now) }
+{
+    if at > words.len() || count > words.len() - at {
+        return None;
+    }
+    let end = at + count;
+    let mut all: Vec<u8> = Vec::new();
+    join(&mut all, &words[at..end]);
+    if below(&all, most) { Some(all) } else { None }
+}
+
+/// The lists of column c, which stand from `at` on, and where the next ones begin.
+fn list(columns: &[Column], c: &Column, words: &[u8], at: usize) -> Option<((Vec<usize>, Vec<u8>), usize)>
+    ensures { result ≡ specs.list columns.now c.now words.now at }
+{
+    if c.kind != WORD && c.kind != DECIDED {
+        return Some(((Vec::new(), Vec::new()), at));
+    }
+    let marks = marked(words, at, c.len, c.count)?;
+    let end = place(&marks, c.count);
+    if c.kind == WORD {
+        return Some(((marks, Vec::new()), end));
+    }
+    let count = column(columns, c.by).count;
+    let map = mapped(words, end, count, c.count)?;
+    Some(((marks, map), end + count))
+}
+
+fn lists(columns: &[Column], words: &[u8]) -> Option<Lists>
+    ensures { result ≡ specs.lists columns.now columns.now words.now 0 [] [] }
+{
+    let mut marks: Vec<Vec<usize>> = Vec::new();
+    let mut maps: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    for c in columns {
+        let ((a, b), end) = list(columns, c, words, at)?;
+        marks.push(a);
+        maps.push(b);
+        at = end;
+    }
+    Some(Lists { marks, maps })
+}
+
+// ---- the strings
+
+/// Adds to `sums` how long the strings from `at` on are, one for each, of which only the last three bits count; and says where the last one ends.
+fn measured(texts: &[u8], at: usize, sums: Vec<u8>) -> Option<(usize, Vec<u8>)>
+    ensures { result ≡ specs.measured (length sums) texts.now at 0 sums }
+{
+    let mut sums = sums;
+    let mut a = at;
+    let mut i = 0;
+    let mut f = sums.len();
+    'measured: while f > 0 {
+        f -= 1;
+        let size = 1 + at8(texts, a) as usize;
+        if a > texts.len() || size > texts.len() - a {
+            return None;
+        }
+        a += size;
+        let v = ((at8(&sums, i) as usize + size) % 8) as u8;
+        put8(&mut sums, i, v);
+        i += 1;
+    }
+    Some((a, sums))
+}
+
+/// Where the strings of each column of them begin, and how much each record has of them, the last three bits.
+fn starts(columns: &[Column], texts: &[u8], built: usize) -> Option<(Vec<usize>, Vec<u8>)>
+    ensures { result ≡ specs.starts columns.now texts.now 0 [] (specs.zeros built) }
+{
+    let mut sums: Vec<u8> = vec![0; built];
+    let mut all: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for c in columns {
+        if c.kind == TEXT {
+            if all.len() >= 96 {
+                return None;
+            }
+            all.push(at);
+            let (end, s) = measured(texts, at, sums)?;
+            at = end;
+            sums = s;
+        }
+    }
+    Some((all, sums))
+}
+
+// ---- a column of bytes
+
+/// Three tables of counters and the weights with which they are mixed.
+#[derive(Drop)]
+struct Set {
+    a: Vec<u32>,
+    b: Vec<u32>,
+    c: Vec<u32>,
+    weights: Vec<MaybeNan<f32>>,
+}
+
+/// Where a decision finds its counters, the fourth of them in a table of its own, and its weights.
+#[derive(Clone, Copy)]
+struct Spot {
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    w: usize,
+}
+
+/// What foretells a column: tables for the bits of a byte, those for whether it is the same as the last time, a table for both, and what came the last time,
+/// and how often in a row.
+#[derive(Drop)]
+struct Mind {
+    bits: Set,
+    same: Set,
+    d: Vec<u32>,
+    last: Vec<u8>,
+    sure: Vec<u8>,
+}
+
+/// How a column is foretold.
+#[derive(Clone, Copy)]
+struct Look {
+    keyed: bool, // whether a key column says more than the byte before
+    two: bool,   // whether there is a column beside its partner
+    lag: usize,  // how many rows before one is much like this one, or 0
+}
+
+/// What is known where a byte is to be read.
+#[derive(Clone, Copy)]
+struct Known {
+    keyed: bool,
+    hint: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    slot: usize,
+}
+
+/// n times the same first weights.
+fn even_weights(n: usize) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.even_weights n [] }
+{
+    let mut all: Vec<MaybeNan<f32>> = Vec::new();
+    let mut f = n;
+    'even: while f > 0 {
+        f -= 1;
+        all.push(float(0x3E80_0000));
+        all.push(float(0x3E80_0000));
+        all.push(float(0x3E80_0000));
+        all.push(float(0x3E80_0000));
+        all.push(float(0));
+    }
+    all
+}
+
+fn set_of(a: usize, b: usize, c: usize, weights: usize) -> Set
+    ensures { result ≡ specs.set_of a b c weights }
+{
+    Set { a: vec![2147483648; a], b: vec![2147483648; b], c: vec![2147483648; c], weights: even_weights(weights) }
+}
+
+fn fresh() -> Mind
+    ensures { result ≡ specs.fresh }
+{
+    Mind { bits: set_of(65536, 65536, 65536, 256), same: set_of(256, 1024, 4096, 16), d: vec![2147483648; 65536], last: vec![0; 65536], sure: vec![0; 65536] }
+}
+
+/// The byte so many rows above, or 0 where there is none.
+#[inline(always)]
+fn above(x: &[u8], far: usize) -> u32
+    ensures value { result ≡ specs.above x.now far }
+    ensures small { result < 256 }
+{
+    if far > 0 && far <= x.len() { at8(x, x.len() - far) as u32 } else { 0 }
+}
+
+/// What is known of the byte behind x. `left` is the column to its left, or the partner that the packer named; then `beside` is the column to its left.
+#[inline(always)]
+fn know(x: &[u8], left: &[u8], beside: &[u8], ends: &[u8], key: &[u8], o: Look) -> Known
+    ensures { result ≡ specs.know x.now left.now beside.now ends.now key.now o }
+{
+    let i = x.len();
+    let before = above(x, 1);
+    let l = at8(left, i) as u32;
+    if o.keyed {
+        let k = at8(key, i) as u32;
+        let a = mixed(k + l * 256, 1);
+        let b = mixed(before + l * 256, if o.two { 2 + at8(beside, i) as u32 } else { 1 });
+        let c = mixed(k + (before * 256 + above(x, 2)) * 256, l);
+        Known { keyed: true, hint: k, a, b, c, slot: (a / 65536) as usize }
+    } else {
+        let c = mixed(before + l * 256 + above(x, o.lag) * 65536, at8(ends, i) as u32);
+        Known { keyed: false, hint: l, a: before * 256, b: l * 256, c, slot: (c / 65536) as usize }
+    }
+}
+
+/// Where the next bit of a byte finds its counters, if r is what is known of the byte, with a 1 in front.
+#[inline(always)]
+fn spot(k: &Known, r: u32) -> Spot
+    requires { r < 256 }
+    ensures value { result ≡ specs.spot k.now r }
+    ensures low { result.w < 2 ^ 40 }
+{
+    let far = r.wrapping_mul(0x9E3779B1);
+    let d = (k.c.wrapping_add(far) / 65536) as usize;
+    let w = r as usize * 5;
+    if k.keyed {
+        Spot { a: k.hint as usize * 256 + r as usize, b: (k.a.wrapping_add(far) / 65536) as usize, c: (k.b.wrapping_add(far) / 65536) as usize, d, w }
+    } else {
+        Spot { a: r as usize, b: k.a as usize + r as usize, c: k.b as usize + r as usize, d, w }
+    }
+}
+
+/// And where the decision does whether the byte is the same as the last time.
+#[inline(always)]
+fn same_spot(k: &Known, sure: u8, past: u32) -> Spot
+    ensures value { result ≡ specs.same_spot k.now sure past }
+    ensures low { result.w < 2 ^ 40 }
+{
+    let e = sure as usize % 16;
+    Spot { a: e, b: past as usize % 64 * 16 + e, c: k.hint as usize * 16 + e, d: (k.c.wrapping_add(0x51ED27) / 65536) as usize, w: e * 5 }
+}
+
+/// What the counters of a decision say. The order of the sums is C's.
+#[inline(always)]
+fn hear(t: &Set, d: &[u32], at: &Spot) -> Heard
+    requires { at.now.w < 2 ^ 40 }
+    ensures value { result ≡ specs.hear t.now d.now at.now }
+    ensures small { result.p < 4096 }
+{
+    let (ca, cb, cc, cd) = (at32(&t.a, at.a), at32(&t.b, at.b), at32(&t.c, at.c), at32(d, at.d));
+    let (xa, xb, xc, xd) = (said(ca), said(cb), said(cc), said(cd));
+    let sum = ((xa * real(&t.weights, at.w) + xc * real(&t.weights, at.w + 2)) + (xb * real(&t.weights, at.w + 1) + xd * real(&t.weights, at.w + 3))) + real(&t.weights, at.w + 4);
+    Heard { ca, cb, cc, cd, xa, xb, xc, xd, p: chance(sum) }
+}
+
+/// Three of the counters learn from the bit, and the weights.
+#[inline(always)]
+fn learn(t: &mut Set, at: &Spot, h: &Heard, bit: bool)
+    requires { (at.now.w < 2 ^ 40) × (h.now.p < 4096) }
+    ensures { t.new ≡ specs.learn t.old at.now h.now bit }
+{
+    let e = whole(if bit { 4096 - h.p as i64 } else { 0 - h.p as i64 }) * float(0x365D_CE9E);
+    learn_weights(&mut t.weights, at.w, h, e);
+    put32(&mut t.a, at.a, eased(h.ca, bit, 31));
+    put32(&mut t.b, at.b, eased(h.cb, bit, 31));
+    put32(&mut t.c, at.c, eased(h.cc, bit, 31));
+}
+
+/// The next bit, from which all that spoke learn.
+#[inline(always)]
+fn decide(s: &mut Source<'_>, t: &mut Set, d: &mut Vec<u32>, at: &Spot) -> bool
+    requires { at.now.w < 2 ^ 40 }
+    ensures { Reads (specs.decide at.now t.old d.old) s.old s.new (result, t.new, d.new) }
+{
+    let h = hear(t, d, at);
+    let bit = s.bit(h.p);
+    learn(t, at, &h, bit);
+    put32(d, at.d, eased(h.cd, bit, 31));
+    bit
+}
+
+/// A byte, bit by bit.
+fn spelled(s: &mut Source<'_>, m: &mut Mind, k: &Known) -> u8
+    ensures { Reads (specs.spelled 8 k.now 1 m.old) s.old s.new (result, m.new) }
+{
+    let mut r: u32 = 1;
+    let mut f: u32 = 8;
+    'spelled: while f > 0 {
+        f -= 1;
+        let at = spot(k, r % 256);
+        let bit = decide(s, &mut m.bits, &mut m.d, &at);
+        r = r % 256 * 2 + if bit { 1 } else { 0 };
+    }
+    (r % 256) as u8
+}
+
+/// How often in a row a byte came, once more, up to 15.
+#[inline(always)]
+fn surer(sure: u8) -> u8
+    ensures { result ≡ specs.surer sure }
+{
+    if sure < 15 { sure + 1 } else { sure }
+}
+
+/// v came at this place: once more, or for the first time.
+fn came(m: &mut Mind, slot: usize, v: u8)
+    ensures { m.new ≡ specs.came m.old slot v }
+{
+    if at8(&m.last, slot) == v {
+        let sure = surer(at8(&m.sure, slot));
+        put8(&mut m.sure, slot, sure);
+    } else {
+        put8(&mut m.last, slot, v);
+        put8(&mut m.sure, slot, 1);
+    }
+}
+
+/// The next byte, bit by bit; and what came the last time is this now.
+fn taught(s: &mut Source<'_>, m: &mut Mind, k: &Known) -> u8
+    ensures { Reads (specs.taught k.now m.old) s.old s.new (result, m.new) }
+{
+    let v = spelled(s, m, k);
+    came(m, k.slot, v);
+    v
+}
+
+/// The next byte. Where the same came six times in a row, one decision may do for it; `past` has how the last six of these came out.
+fn cell(s: &mut Source<'_>, m: &mut Mind, k: &Known, past: &mut u32) -> u8
+    ensures { Reads (specs.cell k.now past.old m.old) s.old s.new (result, past.new, m.new) }
+{
+    let sure = at8(&m.sure, k.slot);
+    if sure < 6 {
+        return taught(s, m, k);
+    }
+    let at = same_spot(k, sure, *past);
+    let yes = decide(s, &mut m.same, &mut m.d, &at);
+    *past = *past % 64 * 2 + if yes { 1 } else { 0 };
+    if yes {
+        let v = at8(&m.last, k.slot);
+        put8(&mut m.sure, k.slot, surer(sure));
+        return v;
+    }
+    taught(s, m, k)
+}
+
+/// n bytes of which nothing is known.
+fn plain(s: &mut Source<'_>, n: usize) -> Vec<u8>
+    ensures { Reads (specs.plain n []) s.old s.new result }
+{
+    let mut x: Vec<u8> = Vec::new();
+    let mut f = n;
+    'plain: while f > 0 {
+        f -= 1;
+        x.push((even(s, 0, 8) % 256) as u8);
+    }
+    x
+}
+
+/// n bytes, each foretold by what is around it.
+fn foretold(s: &mut Source<'_>, left: &[u8], beside: &[u8], ends: &[u8], key: &[u8], o: Look, n: usize) -> Vec<u8>
+    ensures { Reads (specs.foretold n left.now beside.now ends.now key.now o specs.fresh 0 []) s.old s.new result }
+{
+    let mut m = fresh();
+    let mut past: u32 = 0;
+    let mut x: Vec<u8> = Vec::new();
+    let mut f = n;
+    'foretold: while f > 0 {
+        f -= 1;
+        let known = know(&x, left, beside, ends, key, o);
+        let v = cell(s, &mut m, &known, &mut past);
+        x.push(v);
+    }
+    x
+}
+
+/// A column of n bytes.
+fn coded(s: &mut Source<'_>, left: &[u8], beside: &[u8], ends: &[u8], key: &[u8], o: Look, n: usize) -> Vec<u8>
+    ensures { Reads (specs.coded left.now beside.now ends.now key.now o n) s.old s.new result }
+{
+    if s.bit(2048) { plain(s, n) } else { foretold(s, left, beside, ends, key, o, n) }
+}
+
+// ---- the columns
+
+/// How many bytes of a record a column of this kind has in the stream.
+fn width(kind: u64) -> usize
+    ensures value { result ≡ specs.width kind }
+    ensures small { result ≤ 4 }
+{
+    if kind == STEP {
+        4
+    } else if kind == BYTE || kind == WORD {
+        1
+    } else {
+        0
+    }
+}
+
+/// The same number, if it names a column with one byte a record, from 1 on; else 0.
+fn pointed(columns: &[Column], named: usize) -> usize
+    ensures value { result ≡ specs.pointed columns.now named }
+    ensures there { result ≤ length columns.now }
+{
+    if named > 0 && named <= columns.len() && width(column(columns, named - 1).kind) == 1 { named } else { 0 }
+}
+
+/// Is column j needed to know where a record ends? Those of strings are, and those that decide one.
+fn early(t: &Way, j: usize) -> bool
+    ensures { result ≡ specs.early t.now j }
+{
+    if stringy(&t.fields, column(&t.columns, j).field) {
+        return true;
+    }
+    for c in &t.columns {
+        if c.kind == DECIDED && c.by == j && stringy(&t.fields, c.field) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The bytes of a plane, or none. Column j has the planes from 4 j on.
+#[inline(always)]
+fn plane(planes: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ specs.plane planes.now i }
+{
+    if i < planes.len() { &planes[i] } else { &[] }
+}
+
+/// The plane before number i, if i isn't 0.
+#[inline(always)]
+fn before(planes: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ specs.before planes.now i }
+{
+    if i > 0 { plane(planes, i - 1) } else { &[] }
+}
+
+/// Puts a plane where it belongs.
+fn put_plane(planes: &mut Vec<Vec<u8>>, i: usize, x: Vec<u8>)
+    ensures { planes.new ≡ set planes.old i x }
+{
+    if i < planes.len() {
+        planes[i] = x;
+    }
+}
+
+/// What holds for all columns that are read in the same pass.
+#[derive(Clone, Copy)]
+struct Pass {
+    late: bool, // whether it is the second one
+    lag: usize,
+    key: usize, // the key column, from 1 on, or 0
+}
+
+/// One plane: a column of bytes, or a byte of each number. `left` is the plane that was read before, from 1 on, or 0; `by` is the partner that was named, likewise.
+fn shown(s: &mut Source<'_>, planes: &[Vec<u8>], ends: &[u8], p: Pass, by: usize, left: usize, n: usize) -> Vec<u8>
+    requires { (by ≤ 512) × (p.key ≤ 512) }
+    ensures { Reads (specs.shown planes.now ends.now p by left n) s.old s.new result }
+{
+    let near = before(planes, left);
+    if by > 0 {
+        let o = Look { keyed: true, two: left > 0, lag: p.lag };
+        coded(s, plane(planes, 4 * (by - 1)), near, ends, plane(planes, 4 * p.key.saturating_sub(1)), o, n)
+    } else {
+        coded(s, near, &[], ends, &[], Look { keyed: false, two: false, lag: p.lag }, n)
+    }
+}
+
+/// Which partner is named, if any may be.
+fn partner(s: &mut Source<'_>, columns: &[Column], keyed: bool) -> usize
+    ensures value { Reads (specs.partner columns.now keyed) s.old s.new result }
+    ensures there { result ≤ length columns.now }
+{
+    if keyed { pointed(columns, even(s, 0, 8) as usize) } else { 0 }
+}
+
+/// Reads the planes of column j, and says which one was the last to be read.
+fn planed(s: &mut Source<'_>, t: &Way, planes: &mut Vec<Vec<u8>>, ends: &[u8], p: Pass, j: usize, keyed: bool, left: usize) -> usize
+    requires { (length t.now.columns ≤ 512) × (j < 512) × (p.key ≤ 512) }
+    ensures { Reads (specs.planed (specs.width (specs.column t.now.columns j).kind) t.now ends.now p keyed (4 * j) planes.old left) s.old s.new (result, planes.new) }
+{
+    let mut left = left;
+    let mut i = 4 * j;
+    let mut f = width(column(&t.columns, j).kind);
+    'planed: while f > 0 {
+        f -= 1;
+        let by = partner(s, &t.columns, keyed);
+        let x = shown(s, planes, ends, p, by, left, t.built);
+        put_plane(planes, i, x);
+        i += 1;
+        left = i;
+    }
+    left
+}
+
+/// Whether column j is one of the others that this pass reads.
+fn due(t: &Way, p: Pass, j: usize) -> bool
+    requires { j < 512 }
+    ensures { result ≡ specs.due t.now p j }
+{
+    j + 1 != p.key && early(t, j) != p.late
+}
+
+/// Reads the columns of a pass: the key first, then the others.
+fn pass(s: &mut Source<'_>, t: &Way, planes: &mut Vec<Vec<u8>>, ends: &[u8], p: Pass)
+    requires { (length t.now.columns ≤ 512) × (p.key ≤ 512) }
+    ensures { Reads (specs.pass t.now ends.now p planes.old) s.old s.new planes.new }
+{
+    let mut left = 0;
+    if p.key > 0 && early(t, p.key - 1) != p.late {
+        left = planed(s, t, planes, ends, p, p.key - 1, false, 0);
+    }
+    let mut j = 0;
+    let mut f = t.columns.len();
+    'pass: while f > 0 {
+        f -= 1;
+        if due(t, p, j) {
+            left = planed(s, t, planes, ends, p, j, p.key > 0, left);
+        }
+        j += 1;
+    }
+}
+
+/// The words' marks of column j.
+#[inline(always)]
+fn marks(l: &Lists, j: usize) -> &[usize]
+    ensures { result.now ≡ specs.marks l.now j }
+{
+    if j < l.marks.len() { &l.marks[j] } else { &[] }
+}
+
+/// Which word of its list column j has in record i.
+fn number(l: &Lists, planes: &[Vec<u8>], c: Column, j: usize, i: usize) -> usize
+    requires { j < 512 }
+    ensures value { result ≡ specs.number l.now planes.now c j i }
+    ensures small { result < 256 }
+{
+    if c.kind == DECIDED {
+        at8(plane(&l.maps, j), at8(plane(planes, 4 * (c.by % 512)), i) as usize) as usize
+    } else {
+        at8(plane(planes, 4 * j), i) as usize
+    }
+}
+
+/// How many bytes all fields have that aren't strings, with what is in front: the last three bits.
+fn fixed(t: &Way) -> usize
+    ensures value { result ≡ specs.fixed t.now.fields (t.now.head.before % 8 + t.now.head.wide % 8) }
+    ensures small { result < 16 }
+{
+    let mut e = t.head.before % 8 + t.head.wide % 8;
+    for &f in &t.fields {
+        e = (e + f as usize % 8) % 8;
+    }
+    e
+}
+
+/// Where record i ends, the last three bits of it, if all but its words that are strings take `taken`.
+fn ending(t: &Way, l: &Lists, planes: &[Vec<u8>], i: usize, taken: usize) -> u8
+    requires { (length t.now.columns ≤ 512) × (taken < 1024) }
+    ensures { result ≡ specs.ending t.now.columns t.now.fields l.now planes.now i 0 taken }
+{
+    let mut e = taken;
+    let mut j = 0;
+    for c in &t.columns {
+        if stringy(&t.fields, c.field) && c.kind != TEXT {
+            let v = number(l, planes, *c, j, i);
+            e = (e % 8 + place(marks(l, j), v + 1).saturating_sub(place(marks(l, j), v)) % 8) % 8;
+        }
+        j += 1;
+    }
+    (e % 8) as u8
+}
+
+/// Where all of them end.
+fn endings(t: &Way, l: &Lists, planes: &[Vec<u8>], sums: &[u8]) -> Vec<u8>
+    requires { length t.now.columns ≤ 512 }
+    ensures { result ≡ specs.endings t.now.built t.now l.now planes.now sums.now 0 [] }
+{
+    let first = fixed(t);
+    let mut all: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut f = t.built;
+    'endings: while f > 0 {
+        f -= 1;
+        all.push(ending(t, l, planes, i, first + at8(sums, i) as usize));
+        i += 1;
+    }
+    all
+}
+
+/// n planes with nothing in them.
+fn empty(n: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.empty n [] }
+{
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    let mut f = n;
+    'empty: while f > 0 {
+        f -= 1;
+        all.push(Vec::new());
+    }
+    all
+}
+
+/// All columns of bytes.
+fn planes(s: &mut Source<'_>, t: &Way, l: &Lists, sums: &[u8]) -> Vec<Vec<u8>>
+    requires { length t.now.columns ≤ 512 }
+    ensures { Reads (specs.planes t.now l.now sums.now) s.old s.new result }
+{
+    let mut all = empty(4 * t.columns.len());
+    pass(s, t, &mut all, &[], Pass { late: false, lag: 0, key: 0 });
+    let ends = endings(t, l, &all, sums);
+    let lag = even(s, 0, 10) as usize;
+    let key = pointed(&t.columns, even(s, 0, 8) as usize);
+    pass(s, t, &mut all, &ends, Pass { late: true, lag, key });
+    all
+}
+
+/// Whether each word that is named is there.
+fn named(columns: &[Column], planes: &[Vec<u8>]) -> bool
+    requires { length columns.now ≤ 512 }
+    ensures { result ≡ specs.named columns.now planes.now 0 }
+{
+    let mut j = 0;
+    for c in columns {
+        if c.kind == WORD && !below(plane(planes, 4 * j), c.count) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// ---- the records
+
+/// The length that a record says of itself, if the record begins at `at`.
+fn told(d: &[u8], at: usize, h: &Head) -> usize
+    requires { specs.Good h.now }
+    ensures value { result ≡ specs.said d.now at h.now }
+    ensures small { result < 2 ^ 24 }
+{
+    let a = ahead(d, at, h.before) as usize;
+    let b = ahead(d, at, h.before + 1) as usize;
+    let c = ahead(d, at, h.before + 2) as usize;
+    if h.wide == 1 {
+        a
+    } else if h.wide == 2 {
+        if h.big { a * 256 + b } else { a + b * 256 }
+    } else {
+        if h.big { a * 65536 + b * 256 + c } else { a + b * 256 + c * 65536 }
+    }
+}
+
+/// How long a record is that says `len`.
+fn total(len: usize, h: &Head) -> usize
+    requires { specs.Good h.now × (len ≤ 2 ^ 32) }
+    ensures value { result ≡ specs.total len h.now }
+    ensures room { (h.now.before + h.now.wide ≤ result) × (result ≤ 2 ^ 32 + 16) }
+{
+    let rows = (h.before + h.wide + len + h.round - 1) / h.round;
+    rows * h.round
+}
+
+/// The number in record i that lies on a hidden step.
+fn stepped_to(c: Column, planes: &[Vec<u8>], j: usize, i: usize) -> u32
+    requires { j < 512 }
+    ensures { result ≡ specs.stepped_to c planes.now j i }
+{
+    let k = at8(plane(planes, 4 * j), i) as u64 * 65536 + at8(plane(planes, 4 * j + 1), i) as u64 * 256 + at8(plane(planes, 4 * j + 2), i) as u64;
+    let off = at8(plane(planes, 4 * j + 3), i) as u32;
+    let v = (k.wrapping_mul(c.step).wrapping_add(c.from) / 16777216 % 4294967296) as u32;
+    v.wrapping_add(if off < 128 { off } else { off + 0xFFFF_FF00 })
+}
+
+/// Adds a number's 4 bytes, the lowest first.
+fn push_four(v: &mut Vec<u8>, z: u32)
+    ensures { v.new ≡ v.old ++ specs.four z }
+{
+    v.push((z % 256) as u8);
+    v.push((z / 256 % 256) as u8);
+    v.push((z / 65536 % 256) as u8);
+    v.push((z / 16777216) as u8);
+}
+
+/// Adds the bytes from a to b, if they are there and the record doesn't get too long.
+fn add(v: &mut Vec<u8>, d: &[u8], a: usize, b: usize) -> bool
+    ensures given { result ≡ true → specs.add v.old d.now a b ≡ Some v.new }
+    ensures refused { result ≡ false → specs.add v.old d.now a b ≡ None }
+{
+    if a > b || b > d.len() || v.len() > 6136 || b - a > 6136 - v.len() {
+        return false;
+    }
+    join(v, &d[a..b]);
+    true
+}
+
+/// Where the string ends that begins at a.
+#[inline(always)]
+fn behind(texts: &[u8], a: usize) -> usize
+    ensures { result ≡ specs.behind texts.now a }
+{
+    if a < texts.len() { a + 1 + texts[a] as usize } else { a }
+}
+
+/// Adds what column j has of record i. If it is a string, that begins at a.
+fn piece(l: &Lists, planes: &[Vec<u8>], words: &[u8], texts: &[u8], c: Column, j: usize, i: usize, a: usize, v: &mut Vec<u8>) -> bool
+    requires { j < 512 }
+    ensures given { result ≡ true → specs.piece l.now planes.now words.now texts.now c j i a v.old ≡ Some v.new }
+    ensures refused { result ≡ false → specs.piece l.now planes.now words.now texts.now c j i a v.old ≡ None }
+{
+    if c.kind == BYTE {
+        v.push(at8(plane(planes, 4 * j), i));
+        return true;
+    }
+    if c.kind == STEP {
+        push_four(v, stepped_to(c, planes, j, i));
+        return true;
+    }
+    if c.kind == TEXT {
+        return add(v, texts, a, behind(texts, a));
+    }
+    let w = number(l, planes, c, j, i);
+    add(v, words, place(marks(l, j), w), place(marks(l, j), w + 1))
+}
+
+/// Leaves room for the length, where it belongs in front of the first field.
+fn gap(v: &mut Vec<u8>, h: &Head, field: usize)
+    requires { specs.Good h.now }
+    ensures { v.new ≡ specs.gap v.old h.now field }
+{
+    if field == 1 && v.len() == h.before {
+        pad(v, h.wide);
+    }
+}
+
+/// Record i as its columns have it, with zeros where the length belongs. `used` says how far each column's strings were used.
+fn rebuilt(t: &Way, l: &Lists, planes: &[Vec<u8>], words: &[u8], texts: &[u8], used: &mut Vec<usize>, i: usize) -> Option<Vec<u8>>
+    requires { specs.Good t.now.head × (length t.now.columns ≤ 512) }
+    ensures given { (v : List ℕ) → result ≡ Some v → specs.record_of t.now.columns t.now.head l.now planes.now words.now texts.now i 0 0 used.old [] ≡ Some (v, used.new) }
+    ensures refused { result ≡ None → specs.record_of t.now.columns t.now.head l.now planes.now words.now texts.now i 0 0 used.old [] ≡ None }
+{
+    let mut v: Vec<u8> = Vec::new();
+    let mut k = 0;
+    let mut j = 0;
+    for c in &t.columns {
+        gap(&mut v, &t.head, c.field);
+        let a = place(used, k);
+        if !piece(l, planes, words, texts, *c, j, i, a, &mut v) {
+            return None;
+        }
+        if c.kind == TEXT {
+            put_place(used, k, behind(texts, a));
+            k += 1;
+        }
+        j += 1;
+    }
+    Some(v)
+}
+
+/// Adds a and b, or b and a if the high one comes first.
+fn two(out: &mut Vec<u8>, a: u8, b: u8, big: bool)
+    ensures { out.new ≡ out.old ++ specs.two a b big }
+{
+    if big {
+        out.push(b);
+        out.push(a);
+    } else {
+        out.push(a);
+        out.push(b);
+    }
+}
+
+/// Adds a, b and c, or c, b and a if the high one comes first.
+fn three(out: &mut Vec<u8>, a: u8, b: u8, c: u8, big: bool)
+    ensures { out.new ≡ out.old ++ specs.three a b c big }
+{
+    if big {
+        out.push(c);
+        out.push(b);
+        out.push(a);
+    } else {
+        out.push(a);
+        out.push(b);
+        out.push(c);
+    }
+}
+
+/// Adds the length in as many bytes as it has.
+fn say(out: &mut Vec<u8>, len: usize, h: &Head)
+    requires { specs.Good h.now }
+    ensures value { out.new ≡ out.old ++ specs.length_of len h.now }
+    ensures wide { length (specs.length_of len h.now) ≡ h.now.wide }
+{
+    let (a, b, c) = ((len % 256) as u8, (len / 256 % 256) as u8, (len / 65536 % 256) as u8);
+    if h.wide == 1 {
+        out.push(a);
+    } else if h.wide == 2 {
+        two(out, a, b, h.big);
+    } else {
+        three(out, a, b, c, h.big);
+    }
+}
+
+/// Adds so many zeros.
+fn pad(out: &mut Vec<u8>, n: usize)
+    ensures { out.new ≡ out.old ++ specs.zeros n }
+{
+    let mut f = n;
+    'pad: while f > 0 {
+        f -= 1;
+        out.push(0);
+    }
+}
+
+/// Where the fields of record v end.
+fn end_of(t: &Way, v: &[u8]) -> usize
+    requires { specs.Good t.now.head }
+    ensures { result ≡ specs.end_of t.now v.now }
+{
+    if t.fields.len() == 0 { t.head.before + t.head.wide } else { v.len() }
+}
+
+/// Adds what v has from `from` to `to`, and n zeros.
+fn fill(out: &mut Vec<u8>, v: &[u8], from: usize, to: usize, n: usize)
+    requires { from < to → to ≤ length v.now }
+    ensures { out.new ≡ (out.old ++ take (to - from) (drop from v.now)) ++ specs.zeros n }
+{
+    if from < to {
+        join(out, &v[from..to]);
+    }
+    pad(out, n);
+}
+
+/// Adds the record v to what is there, with its length, and without what its kind lacks.
+fn store(t: &Way, v: &[u8], room: usize, out: &mut Vec<u8>) -> bool
+    requires { specs.Good t.now.head × (room ≤ 1073741824) }
+    ensures value { result ≡ specs.storable t.now v.now room }
+    ensures given { result ≡ true → out.new ≡ out.old ++ specs.stored t.now v.now }
+    ensures room { result ≡ true → length out.new ≤ length out.old + room }
+{
+    let front = t.head.before + t.head.wide;
+    let end = end_of(t, v);
+    let lack = at8(&t.lacks, at8(v, 0) as usize) as usize;
+    if v.len() < t.head.before || end < t.head.less || end < front + lack || end - t.head.less > room {
+        return false;
+    }
+    let len = end - t.head.less;
+    let all = total(len, &t.head);
+    if all > room || end - lack > all {
+        return false;
+    }
+    join(out, &v[0..t.head.before]);
+    say(out, len, &t.head);
+    fill(out, v, front + lack, end, all - (end - lack));
+    true
+}
+
+/// The records one behind the other, and what is left of `other` behind the last one.
+fn assembled(t: &Way, l: &Lists, planes: &[Vec<u8>], words: &[u8], texts: &[u8], used: Vec<usize>, other: &[u8], n: usize) -> Option<Vec<u8>>
+    requires { specs.Good t.now.head × (length t.now.columns ≤ 512) × (n ≤ 1073741824) }
+    ensures { result ≡ specs.assembled t.now.odd t.now l.now planes.now words.now texts.now other.now n 0 0 used [] }
+{
+    let mut used = used;
+    let mut out: Vec<u8> = Vec::new();
+    let mut o = 0;
+    let mut i = 0;
+    for &x in &t.odd {
+        if x == 1 {
+            let all = total(told(other, o, &t.head), &t.head);
+            if all > n - out.len() || all > other.len() - o {
+                return None;
+            }
+            join(&mut out, &other[o..o + all]);
+            o += all;
+        } else {
+            if i >= t.built {
+                return None;
+            }
+            let v = rebuilt(t, l, planes, words, texts, &mut used, i)?;
+            if !store(t, &v, n - out.len(), &mut out) {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    if out.len() + (other.len() - o) != n {
+        return None;
+    }
+    join(&mut out, &other[o..]);
+    Some(out)
+}
+
+/// The n bytes whose records were taken apart as t says, into words, strings, what isn't built so, and the coded columns.
+pub fn restore(t: &Way, words: &[u8], texts: &[u8], other: &[u8], code: &[u8], n: usize) -> Option<Vec<u8>>
+    requires { specs.Fine t.now × (n ≤ 1073741824) }
+    ensures { result ≡ specs.restore t.now words.now texts.now other.now code.now n }
+{
+    let l = lists(&t.columns, words)?;
+    let (used, sums) = starts(&t.columns, texts, t.built)?;
+    let mut s = Source::new(code);
+    let all = planes(&mut s, t, &l, &sums);
+    if s.over() || !named(&t.columns, &all) {
+        return None;
+    }
+    assembled(t, &l, &all, words, texts, used, other, n)
+}

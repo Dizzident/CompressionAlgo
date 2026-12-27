@@ -1,0 +1,360 @@
+-- Whatever a packer foretells, some notes give exactly the stream that was written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.cheapest.specs as cheapest
+use Rattle.prefix.specs as prefix
+from Rattle.chains.specs.Foretold use Sound, skip-sound
+from Rattle.cheapest.specs.Foretold use block-honest
+from Rattle.choices.specs use Tree, bind, decoded, done
+from Rattle.choices.specs.Writing use there-and-back, written as noted_as
+from Rattle.lists.specs use get
+from Rattle.prefix.types use Bits
+from Rattle.streams.specs use
+    Codes, Now, Opening, W, WC, WK, adding, bits, block, blocks, codes_after, codes_before, code_lengths, coding, common_type, cutting, early, ending, extent, extent_said, filled, flag, going, header,
+    kind, last_bits, late, least, number, of_kind, opening, over, packer, plain, read_tokens, remember, skip, start, stored, storing, stream, tokens, unmissed, with_header
+from Rattle.streams.specs.Headers use Head, HeadFits, leads-codes, leads-header, own_code, shown
+from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-bits, leads-done, leads-flag, leads-if, leads-is, leads-number
+from Rattle.streams.specs.Tokens use AllFit, Bytes, Honest, Piece, Ready, Rested, Stops, all_coded, covers, leads-tokens, total, total-counts
+from Rattle.streams.specs.Writing use
+    Block, BlockFits, Grows, Part, PartsFit, body, body-same, common, empty, fill-grows, finished, finished-grows, has_codes, headed, opened, owned, put-grows, spans, stream_of, text-same, with_text, wrote,
+    wrote-grows, wrote_all, wrote_all-grows
+use Rattle.streams.specs.Writing as writing
+from Rattle.streams.types use Codes as Code, Course, Least, Notes, Packer, Quick, Written
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length as size_of
+from native.Nat use div-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the tokens of a block
+
+all-within : (t : List ℕ) (p : ℕ) (xs : List Piece) → AllFit t p xs → p ≤ size_of t → p + total xs ≤ size_of t
+all-within t p [] h le = omega le
+all-within t p (x ∷ xs) h le = omega (all-within t (p + covers x) xs h.1 (one x h.0))
+  where
+    one : (x : Piece) → Rattle.streams.specs.Tokens.Fits t p x → p + covers x ≤ size_of t
+    one Rattle.streams.specs.Tokens.byte h = omega h
+    one (Rattle.streams.specs.Tokens.copy l d) h = h.4
+
+-- Where a block ends: the notes say it for the packer that has to know it.
+leads-extent : (t : List ℕ) (p : ℕ) (xs : List Piece) (opt : Bool) (m : Notes) → AllFit t p xs → p ≤ size_of t → size_of t ≤ 4294967296 →
+    (most : ℕ) × (end : ℕ) × (m' : Notes) × Leads (extent p (size_of t) opt m) (most, end, m') × Stops most p end xs × (p + total xs ≤ end) × (end ≤ size_of t) × (opt ≡ true → end ≡ p + total xs)
+leads-extent t p xs opt m h le small = go opt
+  where
+    within : p + total xs ≤ size_of t
+    within = all-within t p xs h le
+    count : size_of xs ≤ total xs
+    count = total-counts t p xs h
+    said : (opt : Bool) (v : ℕ) (m : Notes) → v ≤ size_of t - p → (m' : Notes) × Leads (extent_said p (size_of t) opt m) (cond opt (size_of t) v, cond opt (p + v) (size_of t), m')
+    said opt v m few =
+        let a = leads-flag 5 m false in
+        let b = leads-number 3 v a.0 (omega (few, small)) in
+        let same : least v (size_of t - p) ≡ v = grind only (few) in
+        (b.0,
+         leads-bind (flag 5 m) _ (false, a.0) _ a.1
+           (leads-bind (number 3 a.0) _ (v, b.0) _ b.1 (leads-is _ _ (ap {B = ℕ × ℕ × Notes} (λ v. (cond opt (size_of t) v, cond opt (p + v) (size_of t), b.0)) same))))
+    go : (opt : Bool) →
+        (most : ℕ) × (end : ℕ) × (m' : Notes) × Leads (extent p (size_of t) opt m) (most, end, m') × Stops most p end xs × (p + total xs ≤ end) × (end ≤ size_of t) × (opt ≡ true → end ≡ p + total xs)
+    go true = let a = said true (total xs) m (omega within) in (size_of t, p + total xs, a.0, a.1, inr (refl, omega (count, within)), omega, within, λ _. refl)
+    go false =
+        let a = leads-flag 4 m false in
+        let b = said false (size_of xs) a.0 (omega (count, within)) in
+        (size_of xs, size_of t, b.0, leads-bind (flag 4 m) _ (false, a.0) _ a.1 b.1, inl refl, within, omega, λ e. absurd (false-true e))
+      where
+        false-true : false ≡ true → ⊥
+        false-true e = subst (λ b. cond b ⊥ ℕ) e 0
+
+-- What a packer knows from one block to the next.
+abbrev pub Between : ℕ → Packer → Type 0
+Between p k = Rested p 0 k
+
+ready-between : (t : List ℕ) (p seen end : ℕ) (k : Packer) → Honest t p seen end k → (kind k ≡ 1 → end ≡ p) → Between p k
+ready-between t p seen end (Quick c) (inl h) e = h
+ready-between t p seen end (Quick c) (inr h) e = h
+ready-between t p seen end (Least c) (inl h) e = (omega, h.1)
+ready-between t p seen end (Least c) (inr h) e = absurd (omega (h.0, h.1, e refl))
+
+between-honest : (t : List ℕ) (p end : ℕ) (k : Packer) → Between p k → Honest t p (cond (eqb (kind k) 1) p 1152921504606846976) end k
+between-honest t p end (Quick c) h = inl h
+between-honest t p end (Least c) h = inl (omega, h.1)
+
+pub leads-read : (t : List ℕ) (p : ℕ) (xs : List Piece) (c : Code) (m : Notes) (k : Packer) → Bytes t → AllFit t p xs → p ≤ size_of t → size_of t ≤ 4294967296 → Between p k →
+    (m' : Notes) × (k' : Packer) × (seen : ℕ) × Leads (read_tokens p t c m k) (m', k', Rattle.streams.specs.Tokens.going (all_coded t p xs) (p + total xs) seen) × Between (p + total xs) k'
+leads-read t p xs c m k bytes h le small rest =
+    let opt = eqb (kind k) 1 in
+    let e = leads-extent t p xs opt m h le small in
+    let r = leads-tokens xs e.0 t e.1 c.near c.far [] p (cond opt p 1152921504606846976) e.2 k bytes h e.5 e.6 e.4 (between-honest t p e.1 k rest) in
+    let s = r.1 in
+    (s.0, s.1, r.0, leads-bind (extent p (size_of t) opt m) _ (e.0, e.1, e.2) _ e.3 s.2,
+     ready-between t (p + total xs) r.0 e.1 s.1 s.3 (λ one. e.7 (ap (λ k. eqb k 1) (sym s.4 ∙ one))))
+
+-- ---- a block
+
+abbrev pub so_far : Bits → ℕ → Bool → Written
+so_far b p ended = record { bits = b; p = p; fine = true; ended = ended }
+
+leads-with : (h : Head) (m : Notes) (b : Bits) (p : ℕ) → HeadFits h → (m' : Notes) × Leads (with_header h.near h.far m (so_far b p false)) (m', so_far (headed b h) p false, coding h.near h.far)
+leads-with h m b p fits =
+    let w = so_far b p false in
+    let a = leads-header h m fits in
+    let m' = remember a.0 h.near h.far in
+    (m',
+     leads-bind (Rattle.streams.specs.headed (coding h.near h.far) m w) _ (m', so_far (headed b h) p false) _
+       (leads-bind (header h.near h.far m) _ (a.0, shown h) _ a.1 (leads-done {A = W} (m', so_far (headed b h) p false))) (leads-done {A = WC} (m', so_far (headed b h) p false, coding h.near h.far)))
+
+leads-before : (h : Head) (m : Notes) (b : Bits) (p : ℕ) → HeadFits h → (m' : Notes) × Leads (codes_before true m (so_far b p false)) (m', so_far (headed b h) p false, coding h.near h.far)
+leads-before h m b p fits =
+    let a = leads-codes h.near h.far m fits.0 in let c = leads-with h a.0 b p fits in (c.0, leads-bind (code_lengths m) _ (h.near, h.far, a.0) _ a.1 c.1)
+
+leads-after : (h : Head) (ts : List ℕ) (m : Notes) (b : Bits) (p : ℕ) → HeadFits h → (m' : Notes) × Leads (codes_after ts m (so_far b p false)) (m', so_far (headed b h) p false, coding h.near h.far)
+leads-after h ts m b p fits =
+    let f = leads-flag 7 m false in
+    let a = leads-codes h.near h.far f.0 fits.0 in
+    let c = leads-with h a.0 b p fits in (c.0, leads-bind (flag 7 m) _ (false, f.0) _ f.1 (leads-bind (code_lengths f.0) _ (h.near, h.far, a.0) _ a.1 c.1))
+
+leads-cutting : (p size : ℕ) (m : Notes) (cut : Bool) → (cut ≡ true → size ≤ p) → (m' : Notes) × Leads (cutting p size m) (cut, m')
+leads-cutting p size m cut h = go (leb size p) refl cut h
+  where
+    go : (b : Bool) → leb size p ≡ b → (cut : Bool) → (cut ≡ true → size ≤ p) → (m' : Notes) × Leads (cond b (flag 6 m) (done (false, m))) (cut, m')
+    go true e cut h = leads-flag 6 m cut
+    go false e true h = absurd (omega (h refl, (leb-eq-false_iff size p).0 e))
+    go false e false h = (m, leads-done {A = Bool × Notes} (false, m))
+
+-- The tokens are written as they are, if there is room for them.
+written-is : (b : Bits) (near far ts : List ℕ) (q p seen : ℕ) (last cut : Bool) (room : ℕ) → size_of (body b near far ts (not cut)).out ≤ room →
+    Rattle.streams.specs.written (so_far b q false) (coding near far) (Rattle.streams.specs.Tokens.going ts p seen) last cut room ≡ so_far (body b near far ts (not cut)) p (last || cut)
+written-is b near far ts q p seen last cut room h =
+    ap {B = Written} (λ (x : Bits). record { bits = x; p = p; fine = leb (size_of x.out) room; ended = last || cut }) (body-same b near far ts (not cut) room h)
+      ∙ ap {B = Written} (λ x. record { bits = body b near far ts (not cut); p = p; fine = x; ended = last || cut }) ((leb-eq-true_iff (size_of (body b near far ts (not cut)).out) room).1 h)
+
+-- What comes out of a block: it was said, and what the packer knows is still in order.
+abbrev pub Wrote : Tree WK → Bits → ℕ → Bool → Type 0
+Wrote tree b p ended = (m' : Notes) × (k' : Packer) × Leads tree (m', k', so_far b p ended) × Between p k'
+
+leads-early : (t : List ℕ) (p : ℕ) (xs : List Piece) (own last cut : Bool) (near far : List ℕ) (b b' : Bits) (m m0 : Notes) (k : Packer) (room : ℕ) →
+    Bytes t → AllFit t p xs → p ≤ size_of t → size_of t ≤ 4294967296 → Between p k → (cut ≡ true → size_of t ≤ p + total xs) →
+    Leads (codes_before own m (so_far b p false)) (m0, so_far b' p false, coding near far) → size_of (body b' near far (all_coded t p xs) (not cut)).out ≤ room →
+    Wrote (early t last own room m k (so_far b p false)) (body b' near far (all_coded t p xs) (not cut)) (p + total xs) (last || cut)
+leads-early t p xs own last cut near far b b' m m0 k room bytes h le small rest ends codes few =
+    let r = leads-read t p xs (coding near far) m0 k bytes h le small rest in
+    let c = leads-cutting (p + total xs) (size_of t) r.0 cut ends in
+    let is = written-is b' near far (all_coded t p xs) p (p + total xs) r.2 last cut room few in
+    (c.0, r.1,
+     leads-bind (codes_before own m (so_far b p false)) _ (m0, so_far b' p false, coding near far) _ codes
+       (leads-bind (read_tokens p t (coding near far) m0 k) _ (r.0, r.1, Rattle.streams.specs.Tokens.going (all_coded t p xs) (p + total xs) r.2) _ r.3
+         (leads-bind (cutting (p + total xs) (size_of t) r.0) _ (cut, c.0) _ c.1 (leads-is _ _ (ap {B = WK} (λ w. (c.0, r.1, w)) is)))),
+     r.4)
+
+leads-late : (t : List ℕ) (p : ℕ) (h : Head) (xs : List Piece) (last cut : Bool) (b : Bits) (m : Notes) (k : Packer) (room : ℕ) →
+    Bytes t → HeadFits h → AllFit t p xs → p ≤ size_of t → size_of t ≤ 4294967296 → Between p k → (cut ≡ true → size_of t ≤ p + total xs) →
+    size_of (body (headed b h) h.near h.far (all_coded t p xs) (not cut)).out ≤ room →
+    Wrote (late t last room m k (so_far b p false)) (body (headed b h) h.near h.far (all_coded t p xs) (not cut)) (p + total xs) (last || cut)
+leads-late t p h xs last cut b m k room bytes head fits le small rest ends few =
+    let r = leads-read t p xs (coding [] []) m k bytes fits le small rest in
+    let c = leads-cutting (p + total xs) (size_of t) r.0 cut ends in
+    let a = leads-after h (all_coded t p xs) c.0 b p head in
+    let is = written-is (headed b h) h.near h.far (all_coded t p xs) p (p + total xs) r.2 last cut room few in
+    (a.0, r.1,
+     leads-bind (read_tokens p t (coding [] []) m k) _ (r.0, r.1, Rattle.streams.specs.Tokens.going (all_coded t p xs) (p + total xs) r.2) _ r.3
+       (leads-bind (cutting (p + total xs) (size_of t) r.0) _ (cut, c.0) _ c.1
+         (leads-bind (codes_after (all_coded t p xs) c.0 (so_far b p false)) _ (a.0, so_far (headed b h) p false, coding h.near h.far) _ a.1 (leads-is _ _ (ap {B = WK} (λ w. (a.0, r.1, w)) is)))),
+     r.4)
+
+skip-between : (t : List ℕ) (p l : ℕ) (k : Packer) → p + l ≤ size_of t → Between p k → Between (p + l) (skip k t p (p + l))
+skip-between t p l (Quick c) le h = skip-sound c
+skip-between t p l (Least c) le h =
+    let b = block-honest c t p (p + l) plain.0 plain.1 h.1 (omega le) omega in
+    let all : cheapest.block_end p (p + l) (size_of t) ≡ p + l = grind only (le) in (omega, omega (b.0, all))
+
+leads-stored : (t : List ℕ) (p l : ℕ) (last : Bool) (b : Bits) (m : Notes) (k : Packer) (room : ℕ) → l ≤ 65535 → p + l ≤ size_of t → Between p k → size_of (wrote t p b (writing.stored l) last false).out ≤ room →
+    Wrote (stored t last room m k (so_far b p false)) (wrote t p b (writing.stored l) last false) (p + l) last
+leads-stored t p l last b m k room few le rest fits =
+    let a = leads-number 2 l m (omega few) in
+    let c = Rattle.streams.specs.stored_bits b last l in
+    let all : least l (size_of t - p) ≡ l = grind only (le) in
+    let off : (ltb 65535 l || ltb 65535 l) ≡ false = grind only (few) in
+    let is : storing t last room l a.0 k (so_far b p false) ≡ (a.0, skip k t p (p + l), so_far (with_text c t p l) (p + l) last) =
+          ap {B = WK}
+            (λ x.
+              cond (ltb 65535 l || ltb 65535 x) (a.0, k, record { bits = b; p = p; fine = false; ended = false })
+                (a.0, skip k t p (p + x), record { bits = adding (Rattle.streams.specs.stored_bits b last x) t p x; p = p + x; fine = leb (size_of (adding (Rattle.streams.specs.stored_bits b last x) t p x).out) room; ended = last })) all
+            ∙ ap {B = WK}
+              (λ x.
+                cond x (a.0, k, record { bits = b; p = p; fine = false; ended = false })
+                  (a.0, skip k t p (p + l), record { bits = adding c t p l; p = p + l; fine = leb (size_of (adding c t p l).out) room; ended = last })) off
+            ∙ ap {B = WK} (λ (x : Bits). (a.0, skip k t p (p + l), record { bits = x; p = p + l; fine = leb (size_of x.out) room; ended = last })) (text-same c t p l le)
+            ∙ ap {B = WK} (λ x. (a.0, skip k t p (p + l), record { bits = with_text c t p l; p = p + l; fine = x; ended = last })) ((leb-eq-true_iff (size_of (with_text c t p l).out) room).1 fits) in
+    (a.0, skip k t p (p + l), leads-bind (number 2 m) _ (l, a.0) _ a.1 (leads-is _ _ is), skip-between t p l k le rest)
+
+abbrev pub is_owned : Block → Bool
+is_owned (writing.stored l) = false
+is_owned (writing.common xs) = false
+is_owned (writing.owned h xs) = true
+
+abbrev pub is_common : Block → Bool
+is_common (writing.stored l) = false
+is_common (writing.common xs) = true
+is_common (writing.owned h xs) = false
+
+leads-kind : (t : List ℕ) (p : ℕ) (x : Block) (last cut : Bool) (b : Bits) (m : Notes) (k : Packer) (room : ℕ) →
+    Bytes t → BlockFits t p x → p ≤ size_of t → size_of t ≤ 4294967296 → Between p k → (cut ≡ true → (has_codes x ≡ true) × (size_of t ≤ p + spans x)) → size_of (wrote t p b x last cut).out ≤ room →
+    Wrote (of_kind t last (is_owned x) (is_common x) room m k (so_far b p false)) (wrote t p b x last cut) (p + spans x) (last || cut)
+leads-kind t p (writing.stored l) last true b m k room bytes h le small rest ends few = absurd (false-true (ends refl).0)
+  where
+    false-true : false ≡ true → ⊥
+    false-true e = subst (λ b. cond b ⊥ ℕ) e 0
+leads-kind t p (writing.stored l) true false b m k room bytes h le small rest ends few = leads-stored t p l true b m k room h.0 h.1 rest few
+leads-kind t p (writing.stored l) false false b m k room bytes h le small rest ends few = leads-stored t p l false b m k room h.0 h.1 rest few
+leads-kind t p (writing.common xs) last cut b m k room bytes h le small rest ends few =
+    leads-early t p xs false last cut plain.0 plain.1 (opened b last 2) (opened b last 2) m m k room bytes h le small rest (λ e. (ends e).1) (leads-done (m, so_far (opened b last 2) p false, coding plain.0 plain.1)) few
+leads-kind t p (writing.owned h xs) last cut b m (Quick c) room bytes fits le small rest ends few =
+    leads-late t p h xs last cut (opened b last 4) m (Quick c) room bytes fits.0 fits.1 le small rest (λ e. (ends e).1) few
+leads-kind t p (writing.owned h xs) last cut b m (Least c) room bytes fits le small rest ends few =
+    let a = leads-before h m (opened b last 4) p fits.0 in
+    leads-early t p xs true last cut h.near h.far (opened b last 4) (headed (opened b last 4) h) m a.0 (Least c) room bytes fits.1 le small rest (λ e. (ends e).1) a.1 few
+
+leads-opening : (x : Block) (last there : Bool) (m : Notes) → (m' : Notes) × Leads (opening there m) (is_owned x, is_common x, last, m')
+leads-opening x last there m =
+    let a = leads-flag 0 m (is_owned x) in
+    let b = said x a.0 in
+    let c = leads-flag (cond there 3 2) b.0 last in
+    (c.0,
+     leads-bind (flag 0 m) _ (is_owned x, a.0) _ a.1
+       (leads-bind (common_type (is_owned x) a.0) _ (is_common x, b.0) _ b.1 (leads-bind (flag (cond there 3 2) b.0) _ (last, c.0) _ c.1 (leads-done {A = Opening} (is_owned x, is_common x, last, c.0)))))
+  where
+    said : (x : Block) (m : Notes) → (m' : Notes) × Leads (common_type (is_owned x) m) (is_common x, m')
+    said (writing.stored l) m = leads-flag 1 m false
+    said (writing.common xs) m = leads-flag 1 m true
+    said (writing.owned h xs) m = (m, leads-done {A = Bool × Notes} (false, m))
+
+-- Once all of the text is there, the notes say whether another block follows.
+leads-going : (size : ℕ) (m : Notes) (b : Bits) (p : ℕ) (ended more : Bool) → (ended ≡ false → more ≡ false → size ≤ p) → (ended ≡ true → more ≡ false) →
+    (m' : Notes) × Leads (going size m (so_far b p ended)) (m', so_far b p (not more))
+leads-going size m b p true true h i = absurd (true-false (i refl))
+  where
+    true-false : true ≡ false → ⊥
+    true-false e = subst (λ b. cond b ℕ ⊥) e 0
+leads-going size m b p true false h i = (m, leads-done {A = W} (m, so_far b p true))
+leads-going size m b p false more h i = go (leb size p) refl more (h refl)
+  where
+    go : (x : Bool) → leb size p ≡ x → (more : Bool) → (more ≡ false → size ≤ p) →
+        (m' : Notes) × Leads {A = W} (cond x (bind (flag 9 m) (λ (a : Bool × Notes). done (a.1, cond a.0 (so_far b p false) (ending (so_far b p false))))) (done (m, so_far b p false))) (m', so_far b p (not more))
+    go true e true h = let a = leads-flag 9 m true in (a.0, leads-bind (flag 9 m) _ (true, a.0) (a.0, so_far b p false) a.1 (leads-done {A = W} (a.0, so_far b p false)))
+    go true e false h = let a = leads-flag 9 m false in (a.0, leads-bind (flag 9 m) _ (false, a.0) (a.0, so_far b p true) a.1 (leads-done {A = W} (a.0, so_far b p true)))
+    go false e true h = (m, leads-done {A = W} (m, so_far b p false))
+    go false e false h = absurd (omega (h refl, (leb-eq-false_iff size p).0 e))
+
+leads-block : (t : List ℕ) (p : ℕ) (x : Block) (last cut more : Bool) (b : Bits) (m : Notes) (k : Packer) (room : ℕ) →
+    Bytes t → BlockFits t p x → p ≤ size_of t → size_of t ≤ 4294967296 → Between p k → (cut ≡ true → (has_codes x ≡ true) × (size_of t ≤ p + spans x)) → size_of (wrote t p b x last cut).out ≤ room →
+    (more ≡ false → size_of t ≤ p + spans x) → (last || cut ≡ true → more ≡ false) → Wrote (block t room m k (so_far b p false)) (wrote t p b x last cut) (p + spans x) (not more)
+unfolding block
+leads-block t p x last cut more b m k room bytes h le small rest ends few all one =
+    let o = leads-opening x last (ltb p (size_of t)) m in
+    let r = leads-kind t p x last cut b o.0 k room bytes h le small rest ends few in
+    let g = leads-going (size_of t) r.0 (wrote t p b x last cut) (p + spans x) (last || cut) more (λ _. all) one in
+    (g.0, r.1,
+     leads-bind (opening (ltb p (size_of t)) m) _ (is_owned x, is_common x, last, o.0) _ o.1
+       (leads-bind (of_kind t last (is_owned x) (is_common x) room o.0 k (so_far b p false)) _ (r.0, r.1, so_far (wrote t p b x last cut) (p + spans x) (last || cut)) _ r.2
+         (leads-bind (going (size_of t) r.0 (so_far (wrote t p b x last cut) (p + spans x) (last || cut))) _ (g.0, so_far (wrote t p b x last cut) (p + spans x) (not more)) _ g.1
+           (leads-done {A = WK} (g.0, r.1, so_far (wrote t p b x last cut) (p + spans x) (not more))))),
+     r.3)
+
+-- ---- all blocks
+
+block-within : (t : List ℕ) (p : ℕ) (x : Block) → BlockFits t p x → p ≤ size_of t → p + spans x ≤ size_of t
+block-within t p (writing.stored l) h le = h.1
+block-within t p (writing.common xs) h le = all-within t p xs h le
+block-within t p (writing.owned o xs) h le = all-within t p xs h.1 le
+
+leads-over : (f : ℕ) (t : List ℕ) (room : ℕ) (m : Notes) (k : Packer) (b : Bits) (p : ℕ) → Leads (blocks f t room m k (so_far b p true)) (m, k, so_far b p true)
+leads-over zero t room m k b p = leads-done {A = WK} (m, k, so_far b p true)
+leads-over (suc f) t room m k b p = leads-done {A = WK} (m, k, so_far b p true)
+
+pub leads-blocks : (xs : List Part) (f : ℕ) (t : List ℕ) (p : ℕ) (b : Bits) (m : Notes) (k : Packer) (room : ℕ) →
+    Bytes t → PartsFit t p xs → size_of xs ≤ f → p ≤ size_of t → size_of t ≤ 4294967296 → Between p k → size_of (wrote_all t p b xs).out ≤ room →
+    (m' : Notes) × (k' : Packer) × Leads (blocks f t room m k (so_far b p false)) (m', k', so_far (wrote_all t p b xs) (size_of t) true)
+leads-blocks [] f t p b m k room bytes h few le small rest fits = absurd h
+leads-blocks (x ∷ xs) zero t p b m k room bytes h few le small rest fits = absurd (omega few)
+leads-blocks (x ∷ []) (suc f) t p b m k room bytes h few le small rest fits =
+    let r = leads-block t p x.block x.last x.cut false b m k room bytes h.0 le small rest (λ e. (h.2 e, omega h.1)) fits (λ _. omega h.1) (λ _. refl) in
+    let on : over t (so_far b p false) ≡ false = (ltb-eq-false_iff (size_of t) p).1 le in
+    (r.0, r.1,
+     leads-if (over t (so_far b p false)) false _ _ _ on
+       (leads-bind (block t room m k (so_far b p false)) (λ (r : WK). blocks f t room r.0 r.1 r.2) (r.0, r.1, so_far (wrote t p b x.block x.last x.cut) (p + spans x.block) true) _ r.2
+         (subst (λ q. Leads (blocks f t room r.0 r.1 (so_far (wrote t p b x.block x.last x.cut) (p + spans x.block) true)) (r.0, r.1, so_far (wrote t p b x.block x.last x.cut) q true)) h.1
+           (leads-over f t room r.0 r.1 (wrote t p b x.block x.last x.cut) (p + spans x.block)))))
+leads-blocks (x ∷ y ∷ xs) (suc f) t p b m k room bytes h few le small rest fits =
+    let c = wrote t p b x.block x.last x.cut in
+    let less : size_of c.out ≤ room = omega (fits, wrote_all-grows t (p + spans x.block) c (y ∷ xs)) in
+    let r =
+          leads-block t p x.block x.last x.cut true b m k room bytes h.0 le small rest (λ e. absurd (true-false (sym e ∙ h.2))) less (λ e. absurd (true-false e))
+            (λ e. absurd (true-false (sym e ∙ ap (λ a. a || x.cut) h.1 ∙ h.2))) in
+    let on : over t (so_far b p false) ≡ false = (ltb-eq-false_iff (size_of t) p).1 le in
+    let i = leads-blocks (y ∷ xs) f t (p + spans x.block) c r.0 r.1 room bytes h.3 (omega few) (block-within t p x.block h.0 le) small r.3 fits in
+    (i.0, i.1,
+     leads-if (over t (so_far b p false)) false _ _ _ on
+       (leads-bind (block t room m k (so_far b p false)) (λ (r : WK). blocks f t room r.0 r.1 r.2) (r.0, r.1, so_far c (p + spans x.block) false) _ r.2 i.2))
+  where
+    true-false : true ≡ false → ⊥
+    true-false e = subst (λ b. cond b ℕ ⊥) e 0
+
+-- ---- the stream
+
+leads-last : (m : Notes) (b : Bits) (p v : ℕ) → v < 2 ^ prefix.spare b → (m' : Notes) × (w : Written) × Leads (last_bits m (so_far b p true)) (m', w) × (w.bits.out ≡ finished b v) × (w.fine ≡ true) × (w.ended ≡ true)
+leads-last m b p v h = go (ltb 0 (prefix.spare b))
+  where
+    few : prefix.spare b < 8
+    few = omega
+    kept : v % 256 ≡ v
+    kept = omega (h, most (prefix.spare b) few)
+      where
+        most : (n : ℕ) → n < 8 → 2 ^ n ≤ 128
+        most n lt = grind
+    whole : v < 2 ^ (prefix.spare b % 8)
+    whole = subst (λ n. v < 2 ^ n) (let e : prefix.spare b ≡ prefix.spare b % 8 = omega in e) h
+    go : (x : Bool) → (m' : Notes) × (w : Written) × Leads {A = W}
+        (cond x (bind (flag 10 m) (λ (a : Bool × Notes). cond a.0 (bind (bits 0 (prefix.spare b % 8)) (λ v. done (a.1, filled (so_far b p true) v))) (done (a.1, filled (so_far b p true) 0))))
+          (done (m, record { bits = prefix.fill b; p = p; fine = true; ended = true }))) (m', w)
+        × (w.bits.out ≡ (cond x (prefix.fill (prefix.put b v (prefix.spare b))) (prefix.fill b)).out) × (w.fine ≡ true) × (w.ended ≡ true)
+    go true =
+        let a = leads-flag 10 m true in
+        (a.0, filled (so_far b p true) v,
+         leads-bind (flag 10 m) _ (true, a.0) _ a.1 (leads-bind (bits 0 (prefix.spare b % 8)) _ v _ (leads-bits 0 (prefix.spare b % 8) v (div-eq_of_lt whole)) (leads-done {A = W} (a.0, filled (so_far b p true) v))),
+         ap (λ v. (prefix.fill (prefix.put b v (prefix.spare b))).out) kept, refl, refl)
+    go false = (m, record { bits = prefix.fill b; p = p; fine = true; ended = true }, leads-done {A = W} (m, record { bits = prefix.fill b; p = p; fine = true; ended = true }), refl, refl, refl)
+
+-- Some notes give exactly the bytes of these blocks, with v in the bits that are left in the last byte.
+pub leads-stream : (t : List ℕ) (parts : List Part) (v : ℕ) (k : Packer) (room most : ℕ) (m : Notes) →
+    Bytes t → size_of t ≤ 4294967296 → PartsFit t 0 parts → v < 2 ^ prefix.spare (wrote_all t 0 empty parts) → size_of (stream_of t parts v) ≤ room → size_of parts ≤ most → Between 0 k →
+    (m' : Notes) × Leads (stream t k room most m) (Some (stream_of t parts v), m')
+leads-stream t parts v k room most m bytes small fits few fit count rest =
+    let b = wrote_all t 0 empty parts in
+    let r = leads-blocks parts most t 0 empty (unmissed m) k room bytes fits count omega small rest (omega (fit, finished-grows b v)) in
+    let e = leads-last r.0 b (size_of t) v few in
+    let w = e.1 in
+    let is : Rattle.streams.specs.result room w ≡ Some (stream_of t parts v) =
+          ap (λ (o : List ℕ). cond ((w.fine && w.ended) && leb (size_of o) room) (Some o) None) e.3
+            ∙ ap (λ x. cond ((x && w.ended) && leb (size_of (stream_of t parts v)) room) (Some (stream_of t parts v)) None) e.4
+            ∙ ap (λ x. cond (x && leb (size_of (stream_of t parts v)) room) (Some (stream_of t parts v)) None) e.5
+            ∙ ap (λ x. cond x (Some (stream_of t parts v)) None) ((leb-eq-true_iff (size_of (stream_of t parts v)) room).1 fit) in
+    (e.0,
+     leads-bind (blocks most t room (unmissed m) k (so_far empty 0 false)) _ (r.0, r.1, so_far b (size_of t) true) _ r.2
+       (leads-bind (last_bits r.0 (so_far b (size_of t) true)) _ (e.0, w) _ e.2 (leads-is _ _ (ap {B = Option (List ℕ) × Notes} (λ o. (o, e.0)) is))))
+
+packer-between : (mode how : ℕ) → Between 0 (packer mode how)
+packer-between mode how = go (ltb mode 10)
+  where
+    go : (b : Bool) → Between 0 (cond b (Quick (Rattle.chains.specs.fresh mode how)) (Least (cheapest.fresh mode)))
+    go true = omega
+    go false = (omega, omega)
+
+-- Any stream comes back: for every text, all blocks that it may be sent in, and each packer that the notes may name, there are bytes from which the stream is read as it was.
+pub any-stream : (t : List ℕ) (parts : List Part) (v mode how room most : ℕ) (m : Notes) →
+    Bytes t → size_of t ≤ 4294967296 → PartsFit t 0 parts → v < 2 ^ prefix.spare (wrote_all t 0 empty parts) → size_of (stream_of t parts v) ≤ room → size_of parts ≤ most →
+    (d : List ℕ) × (m' : Notes) × (decoded (stream t (packer mode how) room most m) d ≡ Some (Some (stream_of t parts v), m'))
+any-stream t parts v mode how room most m bytes small fits few fit count =
+    let r = leads-stream t parts v (packer mode how) room most m bytes small fits few fit count (packer-between mode how) in
+    (noted_as (stream t (packer mode how) room most m) r.1.0, r.0, there-and-back (stream t (packer mode how) room most m) r.1.0 (Some (stream_of t parts v), r.0) r.1.1)

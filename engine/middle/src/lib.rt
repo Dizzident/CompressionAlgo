@@ -1,0 +1,55 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 25: `mi_decode` of `prototype/fast/middle.h`. The data begins within a deflate stream, and the packer put a made-up block before the place where the
+//! stream's first whole block begins, so that all from there on is a stream like any other. That place may lie within a byte: the byte's low bits belong to what
+//! came before, so in the longer data they are those of the made-up block, and the right ones stand here.
+
+use blocks::join;
+use headers::within;
+
+/// How many bytes the made-up block may have.
+pub const FRONT: u64 = 33792;
+
+/// Where the made-up block was put.
+#[derive(Drop)]
+pub struct Way {
+    pub at: usize,    // the byte in which the stream's block begins
+    pub unit: usize,  // 2 to the power of how many of its bits come before the block
+    pub low: usize,   // and what these are
+    pub front: usize, // how many bytes were put before it
+    pub size: usize,  // how long the data is with them
+}
+
+/// Where that is in data of n bytes, and where the next path begins.
+pub fn way(r: &[u8], at: usize, n: usize) -> Option<(Way, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 1073741824) }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    if n == 0 {
+        return None;
+    }
+    let (bit, i) = within(r, at, 0, 8 * n as u64 - 1)?;
+    let unit = 1u64 << (bit % 8);
+    let (low, i) = within(r, i, 0, unit - 1)?;
+    let (front, i) = within(r, i, 0, FRONT)?;
+    Some((Way { at: (bit / 8) as usize, unit: unit as usize, low: low as usize, front: front as usize, size: n + front as usize }, i))
+}
+
+/// The n bytes that became d.
+pub fn restore(t: &Way, d: &[u8], n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.restore t.now n d.now }
+{
+    if t.at >= n || t.unit == 0 || d.len() < n || d.len() - n != t.front {
+        return None;
+    }
+    let i = t.at + t.front;
+    let b = d[i] as usize;
+    let mut out: Vec<u8> = Vec::new();
+    join(&mut out, &d[..t.at]);
+    out.push(((b - b % t.unit + t.low % 256) % 256) as u8);
+    join(&mut out, &d[i + 1..]);
+    Some(out)
+}

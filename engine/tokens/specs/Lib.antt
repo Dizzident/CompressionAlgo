@@ -1,0 +1,1156 @@
+-- Text as tokens, most of which were there before: the decoder of prototype/fast/token.h, step by step.
+
+pub from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub mod Lengths
+
+use Rattle.forecast.specs as forecast
+use Rattle.relations.specs as relations
+use Rattle.symbols.specs as symbols
+from Rattle.choices.specs use Tree, bind, bit, bit16, digit, done, ended, start, walk
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_unsigned
+from Rattle.forecast.types use Said, Spot
+from Rattle.lists.specs use by, float, get, getf, geti, listed, minus, per, plus, whole
+from Rattle.relations.types use Relations
+from Rattle.tokens.types use
+    Column, Digit, Expected, Guess, Here, Letters, Number, Spelt, Tokens, Top, Value, Votes, Where, Word, Words, born-RIGHT, born-VOTES
+from Rattle.waves.specs use O, ONE, at, ◌⊕◌, ◌⊖◌, ◌⊗◌, ◌⊘◌
+use Rattle.waves.specs as waves
+from RattleGenerated.Prelude use None, Option, Some, bit_and, bit_xor, pos, ◌-ℤ◌
+pub from RattleIeee.Compare use lt
+from RattleIeee.Float use Float
+pub from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set, take
+pub from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub FULL : ℕ
+FULL = 1199570944
+
+-- What holds of a predictor from the start on.
+abbrev pub Fit : Tokens → Type 0
+Fit m = (m.text.bits ≤ 16) × (m.digits.bits ≤ 16) × (m.bits ≤ 16)
+
+abbrev pub one : Bool → ℕ
+one b = cond b 1 0
+
+-- ---- what is remembered
+
+unfoldable pub word : List Word → ℕ → Word
+word l i = get_or l i (record { off = 0; last = 0; len = 0; kind = 0; parts = 0; more = 0 })
+
+unfoldable pub column : List Column → ℕ → Column
+column l i = get_or l i (record { above = 0; back = 0; right = 0; was = 0 })
+
+unfoldable pub number_at : List Number → ℕ → Number
+number_at l i = get_or l i (record { yes = 0; no = 0; points = 0; before = 0; form0 = 0; form1 = 0; same = 0; rest = 0 })
+
+-- ---- hashes
+
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 a b = (a + b) % 2 ^ 32
+
+abbrev pub mul32 : ℕ → ℕ → ℕ
+mul32 a b = a * b % 2 ^ 32
+
+unfoldable pub hash : ℕ → ℕ → ℕ
+hash a b =
+    let g = bit_xor (mul32 a 2654435761) (mul32 (add32 b 2135587861) 2246822507) in
+    let h = mul32 (bit_xor g (g / 2 ^ 15)) 3266489909 in
+    bit_xor h (h / 2 ^ 13)
+
+abbrev pub hash3 : ℕ → ℕ → ℕ → ℕ
+hash3 a b c = hash (hash a b) c
+
+unfoldable pub mixed : ℕ → ℕ
+mixed h = let g = mul32 (bit_xor h (h / 2 ^ 15)) 739982445 in bit_xor g (g / 2 ^ 13)
+
+unfoldable pub salt : ℕ → ℕ
+salt i = mul32 (add32 i 1) 2654435761
+
+-- ---- tokens by their bytes
+
+unfoldable pub kind_of : ℕ → ℕ
+kind_of b = cond ((((leb 65 b && leb b 90) || (leb 97 b && leb b 122)) || leb 128 b) || eqb b 95) 1 (cond (leb 48 b && leb b 57) 2 0)
+
+unfoldable pub eight : List ℕ → ℕ → ℕ
+eight d at =
+    (((get d at + get d (at + 1) * 256) + get d (at + 2) * 65536) + get d (at + 3) * 16777216)
+      + (((get d (at + 4) + get d (at + 5) * 256) + get d (at + 6) * 65536) + get d (at + 7) * 16777216) * 4294967296
+
+unfoldable pub stirred : ℕ → ℕ → ℕ
+stirred h v = let g = bit_xor h v * 11507291218515648293 % 2 ^ 64 in bit_xor g (g / 2 ^ 32)
+
+unfoldable pub eights : ℕ → List ℕ → ℕ → ℕ → ℕ
+eights zero d at h = h
+eights (suc f) d at h = eights f d (at + 8) (stirred h (eight d at))
+
+unfoldable pub lasts : ℕ → List ℕ → ℕ → ℕ → ℕ
+lasts zero d at v = v
+lasts (suc g) d at v = lasts g d (at + 1) (v % 72057594037927936 * 256 + get d at)
+
+unfoldable pub named : List ℕ → ℕ → ℕ → ℕ
+named d at n = stirred (eights (n / 8) d at (n * 11400714819323198485 % 2 ^ 64)) (lasts (n % 8) d (at + n / 8 * 8) 0) % 4294967296
+
+unfoldable pub same : ℕ → List ℕ → ℕ → ℕ → Bool
+same zero d a b = true
+same (suc k) d a b = eqb (get d (a + k)) (get d (b + k)) && same k d a b
+
+unfoldable pub count : ℕ → List ℕ → ℕ → ℕ → ℕ
+count zero d at b = 0
+count (suc k) d at b = count k d at b + one (eqb (get d (at + k)) b)
+
+unfoldable pub ahead_from : ℕ → List ℕ → ℕ → ℕ → ℕ
+ahead_from zero d at k = k
+ahead_from (suc f) d at k = cond (eqb (get d (at + k)) 46) k (ahead_from f d at (suc k))
+
+unfoldable pub ahead : ℕ → List ℕ → ℕ → ℕ
+ahead n d at = ahead_from n d at 0
+
+unfoldable pub onward : ℕ → ℕ → ℕ
+onward p slots = cond (ltb (p + 1) slots) (p + 1) 0
+
+unfoldable pub is_it : Words → List ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+is_it w d at n key e = let t = word w.list (e % 4294967296) in eqb (e / 2 ^ 32) key && (eqb t.len n && same n d t.off at)
+
+unfoldable pub seek : ℕ → Words → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+seek zero w d at n key p = (0, p)
+seek (suc f) w d at n key p =
+    let e = get w.hashes p in
+    cond (eqb e 0) (0, p) (cond (is_it w d at n key e) (e % 4294967296, p) (seek f w d at n key (onward p (length w.hashes))))
+
+unfoldable pub sought : Words → List ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+sought w d at n key = cond (eqb (length w.hashes) 0) (0, 0) (seek (length w.hashes) w d at n key (key % length w.hashes))
+
+unfoldable pub free_from : ℕ → List ℕ → ℕ → ℕ
+free_from zero l p = p
+free_from (suc f) l p = cond (eqb (get l p) 0) p (free_from f l (onward p (length l)))
+
+unfoldable pub free : List ℕ → ℕ → ℕ
+free l key = cond (eqb (length l) 0) 0 (free_from (length l) l (key % length l))
+
+unfoldable pub moved_in : List ℕ → List ℕ → List ℕ
+moved_in [] out = out
+moved_in (e ∷ l) out = moved_in l (cond (eqb e 0) out (set out (free out (e / 2 ^ 32)) e))
+
+unfoldable pub grown : List ℕ → List ℕ
+grown l = moved_in l (replicate (length l * 2) 0)
+
+unfoldable pub described : List ℕ → ℕ → ℕ → ℕ → Word
+described d at n sep =
+    let kind = kind_of (get d at) in
+    record {
+      off = at; last = 0; len = n; kind = kind; parts = cond (eqb kind 0) (count n d at sep) 0;
+      more = cond (eqb kind 0) (one (ltb 0 n && eqb (get d (at + n - 1)) 10)) (cond (eqb kind 2) (ahead n d at) 0)
+    }
+
+unfoldable pub known : Words → List ℕ → ℕ → ℕ → ℕ → Words × ℕ
+known w d at n sep =
+    let key = named d at n in
+    let r = sought w d at n key in
+    let k = length w.list % 4294967296 in
+    cond (ltb 0 r.0) (w, r.0) (record { hashes = set w.hashes r.1 (key * 4294967296 + k); list = w.list ++ [ described d at n sep ]; room = w.room }, k)
+
+-- ---- what it takes
+
+-- 12 bytes for each word that there is room for and for each hash, which is that much while they are moved, and 4 for each token and each field.
+unfoldable pub holds : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+holds room slots tokens fields most = leb (12 * (room + slots) + 4 * (tokens + fields)) most
+
+unfoldable pub widened : Tokens → Bool → ℕ → Tokens × Bool
+widened m relates most =
+    let len = length m.words.list in
+    let slots = length m.words.hashes in
+    let room = cond (leb m.words.room len) (m.words.room * 2) m.words.room in
+    let more = ltb (slots / 2 + 1) len in
+    cond (holds room (cond more (slots * 2) slots) (length m.ids) (cond relates m.relations.kept.count 0) most)
+      (record m { words = record { hashes = cond more (grown m.words.hashes) m.words.hashes; list = m.words.list; room = room } }, true) (m, false)
+
+-- ---- how it starts
+
+unfoldable pub right_at : ℕ → Float
+right_at i = plus (by (whole (pos (get born-RIGHT i))) (whole (pos 256))) (whole (pos 128))
+
+unfoldable pub rights : List Float
+rights = listed right_at 4096
+
+unfoldable pub vote_at : ℕ → ℕ → Float
+vote_at z i =
+    let s = i / 16 % 1024 in
+    per (whole (geti born-VOTES ((i / 16384 * 53 + cond (ltb 0 z) (50 + z) (cond (ltb s 51) s 50)) * 16 + i % 16))) (whole (pos 512))
+
+unfoldable pub votes : ℕ → List Float
+votes z = listed (vote_at z) 32768
+
+unfoldable pub quick_at : ℕ → Float
+quick_at i = let k = whole (pos (i % 64)) in per (by (float FULL) (plus k (float 1056964608))) (plus k (float 1069547520))
+
+unfoldable pub quicks : List Float
+quicks = listed quick_at 320
+
+unfoldable pub finish_at : ℕ → Float
+finish_at i = whole (pos (cond (ltb i 1024) 32768 49152))
+
+unfoldable pub finishes : List Float
+finishes = listed finish_at 1280
+
+-- How many of the first k powers of 2 are no more than n.
+unfoldable pub long : ℕ → ℕ → ℕ
+long zero n = 0
+long (suc k) n = cond (ltb 0 (n / 2 ^ k)) (long k n + 1) (long k n)
+
+unfoldable pub bits_for : ℕ → ℕ
+bits_for n = let l = long 64 n in cond (eqb l 0) 1 l
+
+unfoldable pub between : ℕ → ℕ → ℕ → ℕ
+between v low high = cond (ltb v low) low (cond (ltb high v) high v)
+
+unfoldable pub floats : ℕ → Float → List Float
+floats n v = replicate n v
+
+unfoldable pub nowhere : Where
+nowhere =
+    record {
+      line = 0; ended = 0; over = 0; again = 0; first = 0; before = 0; field = 0; inside = 0; numbers = 0; v0 = 0; v1 = 0; v2 = 0; again_run = 0; again_was = 0;
+      over_run = 0; over_was = 0; row = 0
+    }
+
+unfoldable pub new : ℕ → Relations → Tokens
+new n r =
+    let b = bits_for n in
+    let tb = between (b - 4) 8 14 in
+    let gb = between (b - 4) 8 13 in
+    let sb = cond (ltb b 12) 10 (cond (ltb 20 b) 18 (b - 2)) in
+    record {
+      words = record { hashes = replicate 4096 0; list = [ word [] 0 ]; room = 2048 }; ids = []; seen = replicate (2 ^ sb) 0; at = nowhere; past = replicate 16 0;
+      columns = replicate 16384 (column [] 0); runs = replicate 16384 0; numeric = replicate 16384 0; sure = replicate 8192 0; sure_run = replicate 8192 0; quick = quicks;
+      guesses = replicate (52 * 2 ^ gb) 0; bits = gb; right = rights; g0 = votes 0; g1 = votes 1; g2 = votes 2; smooth = floats 67584 (float 0);
+      text = symbols.new false tb; digits = symbols.new true (tb - 1); start = replicate 16384 0; start_was = replicate 16384 0; finish = finishes; finishes = floats 8448 (float 0);
+      numbers = replicate 4096 (number_at [] 0); which = replicate 4096 0; spots = []; row = forecast.fresh; noise = floats 8192 (float 0); noises = replicate 8192 0;
+      began = replicate 4096 0; alike = floats 1024 (whole (pos 32768)); alikes = floats 2112 (float 0); fields = [ 0 ]; relations = r
+    }
+
+-- ---- where the token stands
+
+unfoldable pub ago : List ℕ → ℕ → ℕ
+ago ids k = cond (leb k (length ids)) (get ids (length ids - k)) 0
+
+unfoldable pub few : ℕ → ℕ → ℕ
+few v most = cond (ltb v most) v most
+
+unfoldable pub related : Tokens → ℕ
+related m =
+    let r = m.relations.here in
+    let k = min (get m.fields (r.who - 1) + (length m.ids - get m.fields m.relations.kept.count)) (2 ^ 64 - 1) in
+    cond (eqb r.ptr 0 || eqb r.who 0) 0 (cond (ltb k (length m.ids)) (get m.ids k) 0)
+
+unfoldable pub col_of : Where → ℕ
+col_of a = add32 (mul32 a.field 16) (few a.inside 15)
+
+unfoldable pub here : Tokens → ℕ → Here
+here m left =
+    let a = m.at in
+    let i = length m.ids in
+    let col = col_of a in
+    let cc = hash col 77 % 16384 in
+    let c = column m.columns cc in
+    let t1 = ago m.ids 1 in
+    let t2 = ago m.ids 2 in
+    let two = hash t1 t2 / 524288 in
+    record {
+      most = cond (ltb left 40) left 40; col = col; cc = cc; above = c.above; back = cond (ltb 0 c.back && leb c.back i) (get m.ids (i - c.back)) 0;
+      over = cond (ltb 0 a.over && leb a.over a.ended) (get m.ids (a.over - 1)) 0; again = cond (ltb 0 a.again) (get m.ids (a.again - 1)) 0; t1 = t1; t2 = t2;
+      t3 = ago m.ids 3; kin = related m; two = two; run1 = few (get m.runs cc) 63; run2 = few (get m.sure_run two) 63; sure = get m.sure two
+    }
+
+-- ---- what is all but certain
+
+unfoldable pub moved : List Float → ℕ → Bool → ℕ → ℕ → ℕ → List Float
+moved l i up high low rate = let v = getf l i in set l i (plus v (by (minus (float (cond up high low)) v) (float rate)))
+
+unfoldable pub sure_chance : Float → ℕ
+sure_chance p = symbols.level p 65500
+
+-- From the higher chance, the token that has it, and that token's length.
+unfoldable pub quickly_from : ℕ → Float → ℕ → ℕ → Tree (ℕ × ℕ)
+quickly_from most top who len = cond (lt (float 1199319286) top && leb len most) (bind (bit16 (sure_chance top)) (λ so. done (cond so (who, 0) (0, who)))) (done (0, 0))
+
+unfoldable pub quickly_of : Tokens → Here → Bool → Float → Float → Tree (ℕ × ℕ)
+quickly_of m h first q1 q2 = let who = cond first h.above h.sure in quickly_from h.most (cond first q1 q2) who (word m.words.list who).len
+
+unfoldable pub quickly : Tokens → Here → Tree (ℕ × ℕ)
+quickly m h =
+    let q1 = cond (ltb 0 h.above) (getf m.quick h.run1) (float 0) in
+    let q2 = cond (ltb 0 h.sure) (getf m.quick (64 + h.run2)) (float 0) in
+    quickly_of m h (lt q2 q1) q1 q2
+
+-- ---- the guess
+
+unfoldable pub context : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+context i x y z last =
+    let h = add32 (add32 (mul32 x 2654435761) (mul32 y 2246822507)) (mul32 z 3266489909) in
+    mixed (add32 (add32 (mul32 (bit_xor h (h / 2 ^ 16)) 374761393) last) (salt i))
+
+unfoldable pub contexts : Tokens → Here → List ℕ
+contexts m h =
+    let a = m.at in
+    [ context 0 h.t1 h.again 0 0, context 1 0 0 0 (get m.past 1), context 2 h.t2 h.again 0 0, context 3 0 0 0 (get m.past 4), context 4 h.col a.first 0 0,
+      context 5 h.col a.v1 0 0, context 6 h.t1 a.v1 h.again 0, context 7 0 0 0 (get m.past 8), context 8 h.t2 a.v2 h.again 0, context 9 h.over a.v1 h.t1 0,
+      context 10 h.t1 a.first a.v0 0, context 11 a.first a.v0 0 0, context 12 a.v0 a.v2 0 0 ]
+
+unfoldable pub beside : ℕ → ℕ
+beside to = cond (eqb (to % 2) 0) (to + 1) (to - 1)
+
+unfoldable pub slot_of : List ℕ → ℕ → ℕ → ℕ → ℕ
+slot_of t bits k h =
+    let to = h / 2 ^ (32 - bits) + k * 2 ^ bits in
+    let other = beside to in
+    cond (not (eqb (get t (to * 4 + 3)) h) && (eqb (get t (other * 4 + 3)) h || ltb (get t (other * 4 + 2)) (get t (to * 4 + 2)))) other to
+
+unfoldable pub unless : ℕ → ℕ → ℕ
+unless v bad = cond (eqb v bad) 0 v
+
+unfoldable pub asked : Tokens → Here → ℕ → Votes → Votes
+asked m h bad v =
+    let c = column m.columns h.cc in
+    let r = m.relations.here in
+    let a = m.at in
+    let kin = ltb 0 h.kin in
+    record v {
+      a = ((v.a ++ [ unless (cond kin h.kin h.back) bad ]) ++ [ unless h.again bad ]) ++ [ unless h.over bad ];
+      b = ((v.b ++ [ cond kin (unless (cond (eqb h.back h.kin) 0 h.back) bad) 0 ]) ++ [ 0 ]) ++ [ 0 ];
+      n =
+        ((v.n ++ [ cond kin (few r.conf 15 * 4 + few r.hit 3) (few c.right 15 * 4 + c.was % 4) ]) ++ [ few a.again_run 15 * 4 + a.again_was % 4 ])
+          ++ [ few a.over_run 15 * 4 + a.over_was % 4 ]
+    }
+
+unfoldable pub slot_at : Tokens → List ℕ → ℕ → ℕ
+slot_at m hashes k = slot_of m.guesses m.bits k (get hashes k)
+
+-- What the slot of context k holds, if it's its own.
+unfoldable pub held_at : Tokens → List ℕ → ℕ → ℕ → ℕ
+held_at m hashes i k = let p = slot_at m hashes k in cond (eqb (get m.guesses (p * 4 + 3)) (get hashes k)) (get m.guesses (p * 4 + i)) 0
+
+unfoldable pub token_at : Tokens → List ℕ → ℕ → ℕ → ℕ → ℕ
+token_at m hashes bad i k =
+    let p = slot_at m hashes k in cond (eqb (get m.guesses (p * 4 + 3)) (get hashes k)) (unless (get m.guesses (p * 4 + i)) bad) 0
+
+unfoldable pub recalled_to : ℕ → Tokens → List ℕ → ℕ → Votes
+recalled_to k m hashes bad =
+    record {
+      hashes = hashes; slots = listed (slot_at m hashes) k; a = listed (token_at m hashes bad 0) k; b = listed (token_at m hashes bad 1) k; n = listed (held_at m hashes 2) k
+    }
+
+unfoldable pub recalled : Tokens → Here → ℕ → Votes
+recalled m h bad = asked m h bad (recalled_to 13 m (contexts m h) bad)
+
+unfoldable pub voice : List Float → List ℕ → List ℕ → Bool → ℕ → Float
+voice right l n second i =
+    cond (eqb (get l i) 0) (float 0) (plus (symbols.stretched (getf right (i * 256 + few (get n i) 63 + cond second 64 0))) (whole (pos 3)))
+
+unfoldable pub voices : List Float → List ℕ → List ℕ → Bool → List Float
+voices right l n second = listed (voice right l n second) 16
+
+unfoldable pub speaks : Votes → List Float → List Float → ℕ → ℕ → Float
+speaks v v1 v2 who i = plus (cond (eqb (get v.a i) who) (getf v1 i) (float 0)) (cond (eqb (get v.b i) who) (getf v2 i) (float 0))
+
+unfoldable pub backed : Votes → List Float → List Float → ℕ → Float
+backed v v1 v2 who = symbols.total (listed (speaks v v1 v2 who) 16)
+
+unfoldable pub agree : ℕ → List ℕ → Bool
+agree zero l = ltb 0 (get l 0)
+agree (suc i) l = agree i l && eqb (get l i) (get l 0)
+
+unfoldable pub counted : Top → ℕ → Float → Top
+counted t who v =
+    cond (lt t.high v) (record { first = who; second = t.first; high = v; next = t.high })
+      (cond (lt t.next v) (record { first = t.first; second = who; high = t.high; next = v }) t)
+
+unfoldable pub vote : Votes → ℕ → ℕ
+vote v j = cond (ltb j 16) (get v.a j) (get v.b (j - 16))
+
+unfoldable pub fresh_to : ℕ → Votes → ℕ → ℕ → Bool
+fresh_to zero v who known = ltb 0 who && not (eqb who known)
+fresh_to (suc i) v who known = fresh_to i v who known && not (eqb (vote v i) who)
+
+unfoldable pub fresh : Votes → ℕ → ℕ → Bool
+fresh v j known = fresh_to j v (vote v j) known
+
+unfoldable pub tops : ℕ → Votes → List Float → List Float → ℕ → Top
+tops zero v v1 v2 known =
+    record { first = known; second = 0; high = cond (ltb 0 known) (float 1315859240) (float 3463342888); next = float 3463342888 }
+tops (suc j) v v1 v2 known = let t = tops j v v1 v2 known in cond (fresh v j known) (counted t (vote v j) (backed v v1 v2 (vote v j))) t
+
+unfoldable pub winners : Tokens → Votes → ℕ × ℕ
+winners m v =
+    let t = tops 32 v (voices m.right v.a v.n false) (voices m.right v.b v.n true) (cond (agree 16 v.a) (get v.a 0) 0) in
+    (t.first, t.second)
+
+unfoldable pub standing : Votes → ℕ → ℕ → ℕ
+standing v who i =
+    let a = get v.a i in
+    let n = few (get v.n i) 63 in
+    i * 256 + cond (eqb a 0) 192 (cond (eqb a who) n (cond (eqb (get v.b i) who) (n + 64) (n + 128)))
+
+unfoldable pub agreeing : ℕ → List ℕ → ℕ → ℕ
+agreeing zero l who = 0
+agreeing (suc i) l who = agreeing i l who + one (eqb (get l i) who)
+
+unfoldable pub raised : List Float → ℕ → Float → List Float
+raised l i u = set l i (plus (getf l i) u)
+
+unfoldable pub held_for : Tokens → Votes → ℕ → ℕ → Float
+held_for m v who i = symbols.stretched (getf m.right (standing v who i))
+
+unfoldable pub weighed : Tokens → Votes → ℕ → ℕ → ℕ → ℕ → ℕ → Float
+weighed m v who s0 s1 s2 i = by (plus (plus (getf m.g0 (s0 + i)) (getf m.g1 (s1 + i))) (getf m.g2 (s2 + i))) (held_for m v who i)
+
+-- What the contexts learn from an answer.
+unfoldable pub taught_one : ℕ → Votes → ℕ → ℕ → ℕ → ℕ → List Float → Float → Bool → Tokens → Tokens
+taught_one i v who s0 s1 s2 x e so t =
+    let u = by (getf x i) e in
+    record t {
+      g0 = raised t.g0 (s0 + i) u; g1 = raised t.g1 (s1 + i) u; g2 = raised t.g2 (s2 + i) u;
+      right = moved t.right (standing v who i) so 1199569152 1088421888 1007192201
+    }
+
+unfoldable pub taught : ℕ → Votes → ℕ → ℕ → ℕ → ℕ → List Float → Float → Bool → Tokens → Tokens
+taught zero v who s0 s1 s2 x e so m = m
+taught (suc i) v who s0 s1 s2 x e so m = taught_one i v who s0 s1 s2 x e so (taught i v who s0 s1 s2 x e so m)
+
+unfoldable pub judged : Tokens → Votes → ℕ → ℕ → ℕ → ℕ → (Bool × Float) × List Float → Bool × Tokens
+judged m v who s0 s1 s2 r = (r.0.0, taught 16 v who s0 s1 s2 (listed (held_for m v who) 16) (by r.0.1 (float 1007192201)) r.0.0 (record m { smooth = r.1 }))
+
+unfoldable pub guessed_from : Tokens → Here → Votes → ℕ → ℕ → ℕ → ℕ → ℕ → Tree (Bool × Tokens)
+guessed_from m h v k who s0 s1 s2 =
+    bind (symbols.decided m.smooth ((k * 1024 + hash who h.col % 1024) * 33) (symbols.total (listed (weighed m v who s0 s1 s2) 16)) (float 1022739087))
+      (λ r. done (judged m v who s0 s1 s2 r))
+
+unfoldable pub guessed : Tokens → Here → Votes → ℕ → ℕ → Tree (Bool × Tokens)
+guessed m h v k who =
+    guessed_from m h v k who ((k * 1024 + (word m.words.list who).kind * 17 + agreeing 16 v.a who) * 16) ((k * 1024 + h.cc % 1024) * 16) ((k * 1024 + h.t1 % 1024) * 16)
+
+unfoldable pub unfit : Tokens → Here → ℕ → Bool
+unfit m h who = eqb who 0 || ltb h.most (word m.words.list who).len
+
+unfoldable pub second_guess : Here → Votes → ℕ → ℕ → Tokens → Tree (Guess × Tokens)
+second_guess h v first second m =
+    cond (unfit m h second) (done (record { me = 0; no0 = first; no1 = second }, m))
+      (bind (guessed m h v 1 second) (λ r. done (cond r.0 (record { me = second; no0 = first; no1 = 0 }) (record { me = 0; no0 = first; no1 = second }), r.1)))
+
+unfoldable pub guess_from : Tokens → Here → Votes → ℕ × ℕ → Tree (Guess × Tokens)
+guess_from m h v w =
+    cond (unfit m h w.0) (done (record { me = 0; no0 = w.0; no1 = 0 }, m))
+      (bind (guessed m h v 0 w.0) (λ r. cond r.0 (done (record { me = w.0; no0 = 0; no1 = 0 }, r.1)) (second_guess h v w.0 w.1 r.1)))
+
+unfoldable pub guess : Tokens → Here → Votes → Tree (Guess × Tokens)
+guess m h v = guess_from m h v (winners m v)
+
+-- ---- copying a token
+
+unfoldable pub copied : ℕ → ℕ → List ℕ → List ℕ
+copied zero from out = out
+copied (suc f) from out = copied f (from + 1) (out ++ [ get out from ])
+
+unfoldable pub add_word : Word → List ℕ → ℕ → List ℕ
+add_word w out k = copied (w.len - k) (w.off + k) out
+
+-- ---- letters
+
+unfoldable pub back_by : List ℕ → ℕ → ℕ → ℕ
+back_by d z k = cond (leb k z) (get d (z - k)) 0
+
+unfoldable pub byte_of : List ℕ → Word → ℕ → ℕ
+byte_of out w j = cond (ltb j w.len) (get out (w.off + j)) 0
+
+unfoldable pub letter : List ℕ → Letters → Here → ℕ → List ℕ
+letter out l h j =
+    let u = mul32 (byte_of out l.up j + cond l.eq 256 0 + cond (ltb j l.up.len) 512 0) 2246822507 in
+    let n = mul32 (byte_of out l.no j + cond l.ceq 256 0 + cond (ltb j l.no.len) 512 0) 3266489909 in
+    let g = mul32 j 668265263 in
+    let x = mul32 l.hash 2654435761 in
+    let z = length out in
+    let last = back_by out z 1 + back_by out z 2 * 256 in
+    let three = last + back_by out z 3 * 65536 in
+    let four = three + back_by out z 4 * 16777216 in
+    [ mixed (add32 (salt 0) x), mixed (add32 (add32 (add32 (mul32 h.col 625341585) (salt 1)) u) g), mixed (add32 (add32 (salt 2) g) (mul32 last 374761393)),
+      mixed (add32 (salt 3) (mul32 (bit_and three 14671839) 374761393)), mixed (add32 (salt 4) (mul32 (last % 256) 374761393)),
+      mixed (add32 (salt 5) (mul32 four 374761393)), mixed (add32 (add32 (salt 6) x) n), mixed (add32 (add32 (mul32 h.t2 625341585) (salt 7)) x) ]
+
+unfoldable pub began_so : ℕ → ℕ → Tokens → Bool → Tokens
+began_so cc run m digits =
+    record m { quick = moved m.quick (128 + few run 63) digits FULL 0 1008981770; numeric = set m.numeric cc (cond digits (add32 run 1) 0) }
+
+unfoldable pub begun_plainly : Tokens → List ℕ → Letters → Here → Guess → Tree ((Bool × ℕ) × Tokens)
+begun_plainly m out l h g =
+    bind (symbols.symbol m.text (letter out l h 0) (cond (ltb 0 g.no0) l.no.kind 3) (1024 + h.cc % 1024))
+      (λ r. done ((eqb r.0 15, r.0), began_so h.cc (get m.numeric h.cc) (record m { text = r.1 }) (eqb r.0 15)))
+
+unfoldable pub begun : Tokens → List ℕ → Letters → Here → Guess → Tree ((Bool × ℕ) × Tokens)
+begun m out l h g =
+    let run = get m.numeric h.cc in
+    let p = getf m.quick (128 + few run 63) in
+    cond (lt (float 1198732083) p) (bind (bit16 (sure_chance p)) (λ so. cond so (done ((true, 15), began_so h.cc run m true)) (begun_plainly m out l h g)))
+      (begun_plainly m out l h g)
+
+unfoldable pub hopeless : Tokens → List ℕ → Here → Guess → ℕ → ℕ → ℕ → Bool
+hopeless m out h g j last who =
+    let w = word m.words.list who in
+    (((((eqb who 0 || eqb who last) || eqb who g.no0) || eqb who g.no1) || ltb w.len j) || ltb h.most w.len) || not (same j out w.off (length out - j))
+
+unfoldable pub finished : Tokens → List ℕ → Here → Guess → ℕ → ℕ → ℕ → ℕ → Tree ((Bool × ℕ) × Tokens)
+finished m out h g j round k last =
+    let who = get m.start k in
+    let p = getf m.finish (round * 256 + get m.start_was k % 256) in
+    cond (hopeless m out h g j last who || not (lt (whole (pos 32768)) p)) (done ((false, last), m))
+      (bind (symbols.decided m.finishes (h.t1 % 256 * 33) (symbols.stretched p) (float 1022739087)) (λ r. done ((r.0.0, who), record m { finishes = r.1 })))
+
+unfoldable pub upper : Tokens → List ℕ → List ℕ → Letters → Bool → ℕ → Tree (ℕ × Tokens)
+upper m c out l letters j =
+    let ends = eqb j l.up.len in
+    bind
+      (symbols.symbol m.text c (16 + (cond ends 8 0 + cond (ltb j 7) j 7) + 16 * one letters)
+        (cond (l.eq && ltb j l.up.len) (get out (l.up.off + j) / 16) (cond (ends && l.eq) 16 17) + 32 * one letters)) (λ r. done (r.0, record m { text = r.1 }))
+
+unfoldable pub lowered : List ℕ → ℕ → ℕ → ℕ
+lowered c hi i = mixed (add32 (get c i) (mul32 (hi + 1) 3266489909))
+
+unfoldable pub lower : Tokens → List ℕ → List ℕ → Letters → ℕ → ℕ → Tree (ℕ × Tokens)
+lower m c out l j hi =
+    let up = byte_of out l.up j in
+    bind
+      (symbols.symbol m.text (listed (lowered c hi) 8) (128 + cond (ltb 0 j) 16 0 + hi) (cond ((l.eq && ltb j l.up.len) && eqb (up / 16) hi) (256 + up % 16) (272 + hi)))
+      (λ r. done (r.0, record m { text = r.1 }))
+
+-- How far a word is spelled.
+pub record Spelling : Type 0 where
+  pub m : Tokens
+  pub out : List ℕ
+  pub l : Letters
+  pub tried : List ℕ
+  pub letters : Bool
+  pub last : ℕ
+  pub j : ℕ
+
+unfoldable pub tries : Spelling → Bool
+tries t = t.letters && (((eqb t.j 2 || eqb t.j 3) || eqb t.j 4) || eqb t.j 6)
+
+unfoldable pub tried_so : Spelling → (Bool × ℕ) × Tokens → Spelling
+tried_so t r =
+    record t {
+      m = r.1; tried = t.tried ++ [ hash t.l.hash 11 % 16384 ]; last = r.0.1; out = cond r.0.0 (add_word (word r.1.words.list r.0.1) t.out t.j) t.out
+    }
+
+unfoldable pub ending : Here → Guess → Spelling → Tree (Bool × Spelling)
+ending h g t = bind (finished t.m t.out h g t.j (length t.tried) (hash t.l.hash 11 % 16384) t.last) (λ r. done (r.0.0, tried_so t r))
+
+unfoldable pub half : Here → ℕ → Spelling → Tree (Bool × ℕ × Tokens)
+half h top t =
+    cond (ltb 0 t.j) (bind (upper t.m (letter t.out t.l h t.j) t.out t.l t.letters t.j) (λ r. done (eqb r.0 (cond t.letters 0 15), r.0, r.1)))
+      (cond (eqb top 14) (bind (bit16 32768) (λ so. done (false, cond so 15 top, t.m))) (done (false, top, t.m)))
+
+-- With one more byte: is it the end of a line?
+unfoldable pub added_as : Spelling → ℕ → Tokens → Bool × Spelling
+added_as t v m =
+    (eqb v 10,
+      record t {
+        m = m; out = t.out ++ [ v ]; letters = cond (eqb t.j 0) (eqb (kind_of v) 1) t.letters; j = t.j + 1;
+        l =
+          record t.l {
+            hash = hash t.l.hash (v + 1); eq = t.l.eq && eqb v (byte_of t.out t.l.up t.j); ceq = t.l.ceq && eqb v (byte_of t.out t.l.no t.j)
+          }
+      })
+
+abbrev pub added : Spelling → ℕ → ℕ × Tokens → Bool × Spelling
+added t hi r = added_as t (hi * 16 + r.0) r.1
+
+unfoldable pub spelled : Here → ℕ → Spelling → Tree (Bool × Spelling)
+spelled h top t =
+    bind (half h top t)
+      (λ r. cond r.0 (done (true, record t { m = r.2 })) (bind (lower r.2 (letter t.out t.l h t.j) t.out t.l t.j r.1) (λ q. done (added t r.1 q))))
+
+unfoldable pub spells : Here → Guess → ℕ → Spelling → Tree (Bool × Spelling)
+spells h g top t = cond (tries t) (bind (ending h g t) (λ r. cond r.0 (done r) (spelled h top r.1))) (spelled h top t)
+
+abbrev pub spelling_of : Spelling → List ℕ × Tokens × List ℕ
+spelling_of t = (t.tried, t.m, t.out)
+
+unfoldable pub spelling : ℕ → Here → Guess → ℕ → Spelling → Tree (List ℕ × Tokens × List ℕ)
+spelling zero h g top t = done (spelling_of t)
+spelling (suc f) h g top t = bind (spells h g top t) (λ r. cond r.0 (done (spelling_of r.1)) (spelling f h g top r.1))
+
+unfoldable pub lettered : Tokens → List ℕ → Letters → Here → Guess → ℕ → Tree (List ℕ × Tokens × List ℕ)
+lettered m out l h g top = spelling h.most h g top (record { m = m; out = out; l = l; tried = []; letters = false; last = 0; j = 0 })
+
+-- ---- numbers
+
+unfoldable pub log : Float → ℕ
+log v = forecast.bits_of v / 2 ^ 50 - 4092
+
+unfoldable pub where_in : Float → Float → ℕ
+where_in left per = let v = float_as_unsigned 32 ((left ⊗ per ⊕ ONE) ⊗ waves.whole (pos 4)) in cond (ltb 47 v) 47 v
+
+unfoldable pub doubt : Float → Float → ℕ
+doubt error per = let v = forecast.bits_of (forecast.longer error ⊗ per ⊕ waves.float 4472406533629990549) / 2 ^ 52 - 1018 in cond (ltb 14 v) 14 v
+
+unfoldable pub part : Word → ℕ → ℕ
+part w f = cond (eqb w.kind 2) (cond (eqb f 0) w.more (w.len - w.more - 1)) 0
+
+unfoldable pub salted_at : List ℕ → ℕ → ℕ → ℕ
+salted_at v more i = add32 (add32 (mul32 (get v i) 625341585) (salt i)) more
+
+unfoldable pub salted : List ℕ → ℕ → List ℕ
+salted v more = listed (salted_at v more) 8
+
+unfoldable pub mixed_at : List ℕ → ℕ → ℕ
+mixed_at v i = mixed (get v i)
+
+unfoldable pub all_mixed : List ℕ → List ℕ
+all_mixed v = listed (mixed_at v) 8
+
+unfoldable pub turned : ℕ → List ℕ → List ℕ
+turned zero c = c
+turned (suc i) c = let t = turned i c in set t i (mixed (add32 (get t i) 16777619))
+
+unfoldable pub slot_for : ℕ → ℕ → ℕ
+slot_for slot f = add32 (mul32 slot 2) f
+
+unfoldable pub amount_by : Tokens → Here → Expected → Number → ℕ → ℕ → List ℕ
+amount_by m h x n before f =
+    let sl = slot_for x.slot f in
+    let size = forecast.abs x.mu0 ⊕ ONE in
+    let x0 = cond (eqb f 1) before (log size) in
+    let x1 = part x.up f in
+    let x2 = part x.no f in
+    [ hash sl x1, cond (eqb f 1) (hash3 sl n.points 9) (hash x0 (doubt x.e0 (ONE ⊘ size))), hash3 sl x0 1, sl, hash3 x1 x2 f, hash3 sl h.t1 h.t2, hash3 sl m.at.v0 2,
+      hash3 x.slot (word m.words.list h.t2).len (f + 3) ]
+
+unfoldable pub amount_on : ℕ → ℕ → ℕ → List ℕ → ℕ → Tokens → Tree (ℕ × Tokens)
+amount_on zero f sl c sum m = done (sum, m)
+amount_on (suc left) f sl c sum m =
+    bind (symbols.symbol m.digits c (1024 + cond (ltb left 2) 2 f) (1024 + sl % 1024))
+      (λ r. cond (ltb r.0 15) (done (sum + r.0, record m { digits = r.1 })) (amount_on left f sl (turned 8 c) (sum + r.0) (record m { digits = r.1 })))
+
+unfoldable pub amount : Tokens → Here → Expected → Number → ℕ → ℕ → Tree (ℕ × Tokens)
+amount m h x n before f = amount_on 3 f (slot_for x.slot f) (all_mixed (salted (amount_by m h x n before f) 1374496523)) 0 m
+
+unfoldable pub many_plainly : Tokens → Here → Expected → Number → ℕ → ℕ → Tree (ℕ × Tokens)
+many_plainly m h x n before f =
+    let room = h.most - cond (eqb f 1) (before + 1) 0 in
+    bind (amount m h x n before f) (λ r. let sum = r.0 + cond (eqb f 1) 0 1 in done (cond (ltb room sum) room sum, r.1))
+
+unfoldable pub many : Tokens → Here → Expected → Number → ℕ → ℕ → Tree (ℕ × Tokens)
+many m h x n before f =
+    let usual = cond (eqb f 1) n.points n.before in
+    let form = getf m.quick (192 + 64 * f + few (cond (eqb f 1) n.form1 n.form0) 63) in
+    let taken = cond (eqb f 1) (before + 1) 0 in
+    cond ((lt (float 1198732083) form && (eqb f 1 || ltb 0 usual)) && leb (usual + taken) h.most)
+      (bind (bit16 (sure_chance form)) (λ so. cond so (done (usual, m)) (many_plainly m h x n before f))) (many_plainly m h x n before f)
+
+unfoldable pub unlike : List ℕ → Here → ℕ → Guess → ℕ → Word → Bool
+unlike out h before g who w =
+    ((((eqb who 0 || not (eqb w.more before)) || ltb h.most w.len) || eqb who g.no0) || eqb who g.no1) || not (same before out w.off (length out - before))
+
+unfoldable pub alike_so : ℕ → ℕ → Tokens → Number → (Bool × Float) × List Float → ℕ × Tokens × Number
+alike_so k who m n r =
+    (cond r.0.0 who 0, record m { alikes = r.1; alike = moved m.alike k r.0.0 1199433728 1141243904 1031127695 }, record n { same = n.same % 2147483648 * 2 + one r.0.0 })
+
+unfoldable pub alike : Tokens → List ℕ → Here → Expected → Number → Spelt → Guess → Tree (ℕ × Tokens × Number)
+alike m out h x n t g =
+    let who = get m.began (t.all % 4096) in
+    let w = word m.words.list who in
+    let longer = ltb w.more w.len in
+    let last = longer && eqb (w.len - w.more) (min (n.points + 1) (2 ^ 32 - 1)) in
+    let k = n.same % 32 * 32 + few t.before 7 * 4 + cond longer 2 0 + one last in
+    cond (unlike out h t.before g who w) (done (0, m, n))
+      (bind (symbols.decided m.alikes (x.slot % 64 * 33) (symbols.stretched (getf m.alike k)) (float 1028443341)) (λ r. done (alike_so k who m n r)))
+
+unfoldable pub told : Spelt → ℕ → ℕ
+told t j = cond (eqb (length t.told) 0) 10 (few (get t.told j) 9)
+
+unfoldable pub settled_so : ℕ → Tokens → Number → (Bool × Float) × List Float → Bool × Tokens × Number
+settled_so i m n r =
+    (r.0.0, record m { finishes = r.1; finish = moved m.finish i r.0.0 1199536128 1124597760 1022739087 }, record n { rest = n.rest % 2147483648 * 2 + one r.0.0 })
+
+unfoldable pub settles : Tokens → ℕ → Number → Tree (Bool × Tokens × Number)
+settles m slot n =
+    let i = 1024 + n.rest % 256 in
+    bind (symbols.decided m.finishes (slot % 256 * 33) (symbols.stretched (getf m.finish i)) (float 1022739087)) (λ r. done (settled_so i m n r))
+
+-- What the contexts of a digit know besides `c`.
+unfoldable pub digit_by : List ℕ → Expected → Number → Spelt → List ℕ → Digit → ℕ → List ℕ
+digit_by out x n t c q line =
+    let per = cond (eqb q.f 1) (forecast.ten (q.j + 1)) (ONE ⊘ forecast.ten (q.n - 1 - q.j)) in
+    let q0 = mul32 (where_in (x.mu0 ⊖ t.value) per + doubt x.e0 per * 64) 374761393 in
+    let a = mul32 (q.up + cond t.eq 256 0) 2246822507 in
+    let g = mul32 q.j 668265263 in
+    let z = length out in
+    let last = mul32 (cond (ltb 0 q.j) (back_by out z 1) 0 + cond (ltb 1 q.j) (back_by out z 2) 0 * 256 + (q.n - q.j) * 65536) 4251993797 in
+    let says = cond (eqb q.f 1) (told t q.j) 10 in
+    let next = cond (eqb says 10 && x.second) (mul32 (where_in (x.mu1 ⊖ t.value) per + 1 + doubt x.e1 per * 64) 2654435761) 0 in
+    let say = add32 (mul32 (says + few n.yes 7 * 16 + few n.no 3 * 256 + few t.big 11 * 4096) 3039394381) next in
+    [ mixed (add32 (get c 0) (mul32 line 2654435761)), mixed (add32 (add32 (get c 1) a) g), mixed (add32 (add32 (get c 2) a) g), mixed (add32 (get c 3) q0),
+      mixed (add32 (get c 4) say), mixed (add32 (add32 (get c 5) q0) g), mixed (add32 (get c 6) (mul32 t.all 2654435761)), mixed (add32 (get c 7) last) ]
+
+unfoldable pub digit_in : Expected → Number → Spelt → Digit → ℕ
+digit_in x n t q =
+    let per = cond (eqb q.f 1) (forecast.ten (q.j + 1)) (ONE ⊘ forecast.ten (q.n - 1 - q.j)) in
+    let says = cond (eqb q.f 1) (told t q.j) 10 in
+    cond (ltb 0 q.j) 1 0 + cond (t.eq && ltb q.j (part x.up q.f)) 2 0
+      + cond ((ltb 2 (few n.yes 7) && ltb says 10) && eqb (few n.no 3) 0) 60 (4 * doubt x.e0 per)
+
+unfoldable pub noted : ℕ → Tokens → ℕ × Rattle.symbols.types.Bank → ℕ × Tokens
+noted place m r =
+    let was = getf m.noise place in (r.0, record m { digits = r.1; noise = set m.noise place (plus was (by (minus r.1.spent was) (float 1028443341))) })
+
+unfoldable pub digit_plainly : Tokens → List ℕ → Expected → Number → Spelt → List ℕ → Digit → ℕ → ℕ → Tree (ℕ × Tokens)
+digit_plainly m out x n t c q line place =
+    bind (symbols.symbol (record m.digits { spent = float 0 }) (digit_by out x n t c q line) (digit_in x n t q) (slot_for x.slot q.f % 1024)) (λ r. done (noted place m r))
+
+unfoldable pub digit_at : Tokens → List ℕ → Expected → Number → Spelt → List ℕ → Digit → ℕ → Tree (ℕ × Tokens)
+digit_at m out x n t c q line =
+    let place = add32 (mul32 (slot_for x.slot q.f) 2654435761) (mul32 (few q.j 15) 2246822507) / 2 ^ 19 in
+    let says = cond (eqb q.f 1) (told t q.j) 10 in
+    let k = add32 (get m.noises place) 1 in
+    let noisy = record m { noises = set m.noises place k } in
+    cond (lt (float 1079613850) (getf m.noise place) && eqb says 10)
+      (cond (eqb (k % 16) 0) (digit_plainly noisy out x n t c q line place) (bind digit (λ v. done (v, noisy)))) (digit_plainly m out x n t c q line place)
+
+unfoldable pub took_told : ℕ → ℕ → ℕ → Number → Number
+took_told says d big n =
+    let yes = cond (ltb n.yes 100) (n.yes + 1) n.yes in
+    cond (ltb says 10 && ltb 9 big)
+      (cond (eqb says d) (record n { yes = yes; no = cond (ltb 20 yes) 0 n.no }) (cond (ltb big 15) (record n { no = min (n.no + 1) (2 ^ 32 - 1); yes = n.yes / 4 }) n)) n
+
+unfoldable pub took : Spelt → Number → Digit → ℕ → Spelt × Number
+took t n q d =
+    let worth = cond (eqb q.f 1) (ONE ⊘ forecast.ten (q.j + 1)) (forecast.ten (q.n - 1 - q.j)) in
+    let says = cond (eqb q.f 1) (told t q.j) 10 in
+    let big = cond (ltb 0 t.big || ltb 0 d) (min (t.big + 1) (2 ^ 32 - 1)) t.big in
+    (record {
+        value = t.value ⊕ waves.whole (pos d) ⊗ worth; digits = t.digits ++ [ 48 + d ]; told = cond (ltb says 10 && not (eqb says d)) [] t.told; asked = t.asked; big = big;
+        all = hash t.all (d + 1); before = t.before; eq = t.eq && eqb (48 + d) q.up; ceq = t.ceq && eqb (48 + d) q.no
+      }, took_told says d big n)
+
+unfoldable pub digit_of : List ℕ → Word → ℕ → ℕ → ℕ
+digit_of out w f j = cond (ltb j (part w f)) (get out (w.off + cond (eqb f 1) (w.more + 1) 0 + j)) 0
+
+-- The digits that remain, as the float of 32 bits has them.
+unfoldable pub rest : ℕ → List ℕ → Spelt → ℕ → List ℕ
+rest zero out t j = out
+rest (suc f) out t j = rest f (out ++ [ 48 + told t j ]) t (j + 1)
+
+pub record Digits : Type 0 where
+  pub m : Tokens
+  pub out : List ℕ
+  pub n : Number
+  pub t : Spelt
+  pub line : ℕ
+  pub j : ℕ
+
+unfoldable pub fitted : ℕ → Number → Spelt → Spelt
+fitted f n t = cond (((eqb f 1 && eqb (length t.told) 0) && leb 8 t.big) && ltb n.no 4) (record t { told = forecast.settled t.digits t.before }) t
+
+unfoldable pub trusts : ℕ → Number → Spelt → Bool
+trusts f n t = (((eqb f 1 && ltb 0 (length t.told)) && eqb n.no 0) && ltb 2 n.yes) && not t.asked
+
+unfoldable pub trusted : ℕ → Digits → Bool × Tokens × Number → Bool × Digits
+trusted k a r =
+    let t = record a.t { asked = true } in
+    (r.0, record a { m = r.1; t = t; n = cond (r.0 && ltb r.2.yes 100) (record r.2 { yes = r.2.yes + 1 }) r.2; out = cond r.0 (rest (k - a.j) a.out t a.j) a.out })
+
+unfoldable pub which : Expected → ℕ → ℕ → Digits → Digit
+which x f k a = record { f = f; j = a.j; n = k; up = digit_of a.out x.up f a.j; no = digit_of a.out x.no f a.j }
+
+unfoldable pub took_one : Expected → ℕ → ℕ → Digits → ℕ × Tokens → Digits
+took_one x f k a r =
+    let d = few r.0 9 in
+    let u = took a.t a.n (which x f k a) d in
+    record { m = r.1; out = a.out ++ [ 48 + d ]; n = u.1; t = u.0; line = hash a.line (d + 1); j = a.j + 1 }
+
+unfoldable pub one_digit : Expected → ℕ → ℕ → List ℕ → Digits → Tree (Bool × Digits)
+one_digit x f k c a = bind (digit_at a.m a.out x a.n a.t c (which x f k a) a.line) (λ r. done (false, took_one x f k a r))
+
+unfoldable pub spelt_from : Expected → ℕ → ℕ → List ℕ → Digits → Spelt → Tree (Bool × Digits)
+spelt_from x f k c was t =
+    let a = record was { t = t } in
+    cond (trusts f a.n a.t) (bind (settles a.m x.slot a.n) (λ r. let b = trusted k a r in cond b.0 (done b) (one_digit x f k c b.1))) (one_digit x f k c a)
+
+unfoldable pub spelt_next : Expected → ℕ → ℕ → List ℕ → Digits → Tree (Bool × Digits)
+spelt_next x f k c was = spelt_from x f k c was (fitted f was.n was.t)
+
+abbrev pub digits_of : Digits → Tokens × List ℕ × Number × Spelt
+digits_of a = (a.m, a.out, a.n, a.t)
+
+unfoldable pub spelt_on : ℕ → Expected → ℕ → ℕ → List ℕ → Digits → Tree (Tokens × List ℕ × Number × Spelt)
+spelt_on zero x f k c a = done (digits_of a)
+spelt_on (suc left) x f k c a = bind (spelt_next x f k c a) (λ r. cond r.0 (done (digits_of r.1)) (spelt_on left x f k c r.1))
+
+unfoldable pub spelt_by : Tokens → Expected → ℕ → ℕ → List ℕ
+spelt_by m x f k =
+    let sl = slot_for x.slot f in
+    salted [ sl, hash ((k + 2 ^ 32 - part x.up f) % 2 ^ 32) f, sl, 1, 15, hash sl k, hash3 m.at.v0 sl 5, 6 ] 0
+
+unfoldable pub spelt : Tokens → List ℕ → Expected → Number → Spelt → ℕ → ℕ → Tree (Tokens × List ℕ × Number × Spelt)
+spelt m out x n t f k =
+    spelt_on k x f k (spelt_by m x f k)
+      (record { m = m; out = out; n = n; t = cond (eqb f 0) (record t { eq = eqb k (part x.up f); ceq = eqb k (part x.no f) }) t; line = k; j = 0 })
+
+unfoldable pub amounts_after : Here → Expected → ℕ → Tokens → List ℕ → Number → Spelt → Tree (Tokens × List ℕ × Number)
+amounts_after h x k m out n t =
+    bind (many m h x n k 1) (λ r. cond (ltb 0 r.0) (bind (spelt r.1 (out ++ [ 46 ]) x n t 1 r.0) (λ q. done (q.0, q.1, q.2))) (done (r.1, out, n)))
+
+unfoldable pub amounts_then : Here → Expected → Guess → ℕ → Tokens × List ℕ × Number × Spelt → Tree (Tokens × List ℕ × Number)
+amounts_then h x g k r =
+    let t = record r.3 { before = k } in
+    cond (ltb 1 k)
+      (bind (alike r.0 r.1 h x r.2 t g)
+        (λ q. cond (ltb 0 q.0) (done (q.1, add_word (word q.1.words.list q.0) r.1 k, q.2)) (amounts_after h x k q.1 r.1 q.2 t))) (amounts_after h x k r.0 r.1 r.2 t)
+
+unfoldable pub unspelt : Spelt
+unspelt = record { value = O; digits = []; told = []; asked = false; big = 0; all = 0; before = 0; eq = false; ceq = false }
+
+unfoldable pub amounts : Tokens → List ℕ → Here → Expected → Number → Guess → Tree (Tokens × List ℕ × Number)
+amounts m out h x n g = bind (many m h x n 0 0) (λ r. bind (spelt r.1 out x n unspelt 0 r.0) (amounts_then h x g r.0))
+
+unfoldable pub valued : Value → ℕ → ℕ → ℕ → Value
+valued a b j n =
+    cond (eqb b 46) (record { v = a.v; begin = a.begin; points = n - 1 - j })
+      (record {
+        v = cond (ltb j 19) (a.v ⊗ waves.whole (pos 10) ⊕ waves.whole (pos b -ℤ pos 48)) (cond (eqb a.points 0) (a.v ⊗ waves.whole (pos 10)) a.v);
+        begin = cond (eqb a.points 0) (hash a.begin ((b + 2 ^ 32 - 47) % 2 ^ 32)) a.begin; points = a.points
+      })
+
+unfoldable pub value_to : ℕ → List ℕ → ℕ → ℕ → Value
+value_to zero d at n = record { v = O; begin = 0; points = 0 }
+value_to (suc j) d at n = valued (value_to j d at n) (get d (at + j)) j n
+
+unfoldable pub value : List ℕ → ℕ → Value
+value d at =
+    let n = length d - at in
+    let a = value_to n d at n in
+    let over = n - 19 in
+    record { v = a.v ⊘ forecast.ten (a.points - cond (ltb over a.points) over a.points); begin = a.begin; points = a.points }
+
+unfoldable pub below_zero : Tokens → List ℕ → Here → Bool
+below_zero m out h =
+    eqb (back_by out (length out) 1) 45
+      && ((ltb 1 (word m.words.list h.t1).len || ltb (length m.ids) 2) || not (eqb (word m.words.list h.t2).kind 2))
+
+unfoldable pub spot_at : List Spot → ℕ → Spot
+spot_at l i = get_or l i forecast.empty
+
+unfoldable pub spot : Tokens → ℕ → Tokens × ℕ
+spot m slot =
+    let i = get m.which slot in
+    let spots = m.spots ++ [ forecast.empty ] in
+    cond (ltb 0 i) (m, i - 1) (record m { spots = spots; which = set m.which slot (length spots % 4294967296) }, length spots - 1)
+
+unfoldable pub said : Tokens → ℕ → Tokens × Said
+said m i =
+    let r = forecast.say (spot_at m.spots i) m.row in
+    cond (ltb i (length m.spots)) (record m { spots = set m.spots i r.0 }, r.1) (m, (forecast.say forecast.empty m.row).1)
+
+unfoldable pub learned : Tokens → ℕ → Bool → Said → Float → Tokens
+learned m i guessed s v =
+    let r = cond guessed (forecast.passed (spot_at m.spots i) m.row v) (forecast.seen (spot_at m.spots i) m.row s v) in
+    cond (ltb i (length m.spots)) (record m { spots = set m.spots i r.0; row = r.1 }) m
+
+unfoldable pub formed : Tokens → Number → ℕ → ℕ → Tokens × Number
+formed m n len points =
+    let before = cond (ltb 0 points) (len - 1 - points) len in
+    let is0 = eqb before n.before in
+    let is1 = eqb points n.points in
+    (record m { quick = moved (moved m.quick (192 + few n.form0 63) is0 FULL 0 1008981770) (256 + few n.form1 63) is1 FULL 0 1008981770 },
+      record n {
+        form0 = cond is0 (add32 n.form0 1) 0; form1 = cond is1 (add32 n.form1 1) 0; before = before % 4294967296; points = points % 4294967296
+      })
+
+unfoldable pub err : Tokens → ℕ → ℕ → Float
+err m i k = cond (ltb i (length m.spots)) (forecast.single (spot_at m.spots i).err k) (float 0)
+
+unfoldable pub signed : Bool → Float → Float
+signed below v = cond below (waves.minus v) v
+
+unfoldable pub expected : Tokens → Here → Guess → ℕ → ℕ → Bool → Said → Expected
+expected m h g i slot below say =
+    record {
+      slot = slot; mu0 = signed below (at say.say say.best); mu1 = signed below (at say.say say.next); e0 = err m i say.best; e1 = err m i say.next;
+      second = ltb i (length m.spots) && leb 8 (spot_at m.spots i).n; up = word m.words.list (cond (ltb 0 h.over) h.over h.above); no = word m.words.list g.no0
+    }
+
+unfoldable pub rowed : Tokens → Tokens
+rowed m =
+    let line = (m.at.line + 1) % 2 ^ 64 in
+    cond (eqb m.at.row line) m (record m { at = record m.at { row = line }; row = forecast.fresh })
+
+unfoldable pub slot_now : Tokens → ℕ
+slot_now m = hash3 m.at.field m.at.numbers 1 % 4096
+
+unfoldable pub placed : Tokens → Tokens × ℕ
+placed m = let r = spot (record m { at = record m.at { numbers = add32 m.at.numbers 1 } }) (slot_now m) in (rowed r.0, r.1)
+
+unfoldable pub number_ends : ℕ → ℕ → ℕ → Bool → Bool → Said → Tokens → List ℕ → Number → ℕ × Tokens × List ℕ
+number_ends start slot i below guessed say m out n =
+    let a = value out start in
+    let r = formed (learned m i guessed say (signed below a.v)) n (length out - start) a.points in
+    (a.begin % 4096, record r.0 { numbers = set r.0.numbers slot r.1 }, out)
+
+unfoldable pub numbered_on : Bool → ℕ → ℕ → Tokens × Said → List ℕ → Here → ℕ → Guess → Number → Tree (ℕ × Tokens × List ℕ)
+numbered_on below slot i r out h start g n =
+    bind (amounts r.0 out h (expected r.0 h g i slot below r.1) n g) (λ q. done (number_ends start slot i below false r.1 q.0 q.1 q.2))
+
+unfoldable pub numbered_at : Bool → ℕ → Tokens × ℕ → List ℕ → Here → ℕ → Bool → Guess → Tree (ℕ × Tokens × List ℕ)
+numbered_at below slot p out h start guessed g =
+    let n = number_at p.0.numbers slot in
+    cond guessed (done (number_ends start slot p.1 below true (record { say = []; best = 0; next = 0 }) p.0 out n))
+      (numbered_on below slot p.1 (said p.0 p.1) out h start g n)
+
+unfoldable pub numbered : Tokens → List ℕ → Here → ℕ → Bool → Guess → Tree (ℕ × Tokens × List ℕ)
+numbered m out h start guessed g = numbered_at (below_zero m (take start out) h) (slot_now m) (placed m) out h start guessed g
+
+-- ---- what is learned from a token
+
+unfoldable pub started_one : Tokens → ℕ → ℕ → ℕ → Tokens
+started_one m round me k =
+    let so = eqb (get m.start k) me in
+    let was = get m.start_was k in
+    record m {
+      finish = moved m.finish (round % 4 * 256 + was % 256) so 1199433728 1141243904 1017370378; start_was = set m.start_was k (was % 2147483648 * 2 + one so);
+      start = set m.start k me
+    }
+
+unfoldable pub started_on : List ℕ → ℕ → Tokens → ℕ → Tokens
+started_on [] round m me = m
+started_on (k ∷ l) round m me = started_on l (round + 1) (started_one m round me k) me
+
+unfoldable pub started : Tokens → List ℕ → ℕ → Tokens
+started m tried me = started_on tried 0 m me
+
+unfoldable pub run_on : List ℕ → ℕ → Bool → List ℕ
+run_on l i so = let r = get l i in set l i (cond so (add32 r 1) (r / 8))
+
+unfoldable pub ran_above : Tokens → Here → ℕ → Tokens
+ran_above m h me =
+    let so = eqb h.above me in cond (ltb 0 h.above) (record m { quick = moved m.quick h.run1 so FULL 0 1008981770; runs = run_on m.runs h.cc so }) m
+
+unfoldable pub ran : Tokens → Here → ℕ → Tokens
+ran was h me =
+    let m = ran_above was h me in
+    let so = eqb h.sure me in
+    record m {
+      quick = cond (ltb 0 h.sure) (moved m.quick (64 + h.run2) so FULL 0 1008981770) m.quick; sure_run = run_on m.sure_run h.two so; sure = set m.sure h.two me
+    }
+
+unfoldable pub place : List ℕ → ℕ → ℕ
+place l i = get_or l i 0
+
+unfoldable pub voted_one : List ℕ → Votes → ℕ → ℕ → List ℕ
+voted_one l v me k =
+    let a = get v.a k in
+    let b = get v.b k in
+    let n = get v.n k in
+    let so = eqb a me in
+    let stays = (ltb 7 n && not (eqb a 0)) && not (eqb b me) in
+    let c = n / 4 in
+    let times = cond so (cond (ltb c 15) (c + 1) c) (cond stays (c / 2) 1) in
+    let p = min (place v.slots k * 4) (2 ^ 64 - 1) in
+    let next : ℕ → ℕ = λ i. min (p + i) (2 ^ 64 - 1) in
+    set
+      (set (set (set l p (cond (so || stays) a me)) (next 1) (cond so b (cond stays me a))) (next 2) (times % 1073741824 * 4 + n % 2 * 2 + one so)) (next 3) (get v.hashes k)
+
+unfoldable pub voted_to : ℕ → List ℕ → Votes → ℕ → List ℕ
+voted_to zero l v me = l
+voted_to (suc k) l v me = voted_one (voted_to k l v me) v me k
+
+unfoldable pub voted : Tokens → Votes → ℕ → Tokens
+voted m v me = record m { guesses = voted_to 13 m.guesses v me }
+
+unfoldable pub passed_at : List ℕ → ℕ → ℕ → ℕ
+passed_at past me i =
+    let h = add32 (cond (ltb 0 i) (mul32 (get past (i - 1)) 625341585) 0) me in mul32 (bit_xor h (h / 2 ^ 15)) 2246822507
+
+unfoldable pub passed : Tokens → ℕ → Tokens
+passed m me = record m { past = listed (passed_at m.past me) 16 }
+
+unfoldable pub followed_again : Where → Here → ℕ → Where
+followed_again a h me =
+    let so = eqb h.again me in
+    let was = a.again_was % 2147483648 * 2 + one so in
+    cond (ltb 0 a.again)
+      (record a { again_was = was; again_run = cond so (add32 a.again_run 1) 0; again = cond (not so && eqb (was % 16) 0) 0 ((a.again + 1) % 2 ^ 64) }) a
+
+unfoldable pub followed : Where → Here → ℕ → Where
+followed was h me =
+    let a = followed_again was h me in
+    let so = eqb h.over me in
+    cond (ltb 0 h.over) (record a { over_was = a.over_was % 2147483648 * 2 + one so; over_run = cond so (add32 a.over_run 1) 0 }) a
+
+unfoldable pub over_on : ℕ → List Word → List ℕ → ℕ → ℕ → ℕ
+over_on zero list ids k over = over
+over_on (suc f) list ids k over = cond (ltb 0 k) (over_on f list ids (k - (word list (get ids (over - 1))).parts) ((over + 1) % 2 ^ 64)) over
+
+unfoldable pub over_to : Tokens → Word → ℕ
+over_to m w =
+    let over = m.at.over in
+    cond (ltb 0 w.parts) (over_on (min (m.at.ended + 1) (2 ^ 64 - 1) - over) m.words.list m.ids w.parts over)
+      (cond (leb over m.at.ended && eqb (word m.words.list (get m.ids (over - 1))).parts 0) ((over + 1) % 2 ^ 64) over)
+
+unfoldable pub over : Tokens → Word → Tokens
+over m w = cond (eqb m.at.over 0) m (record m { at = record m.at { over = over_to m w } })
+
+unfoldable pub stood : Tokens → Here → ℕ → ℕ → Tokens
+stood m h me last =
+    let c = column m.columns h.cc in
+    let so = ltb 0 h.back && eqb h.back me in
+    let was = c.was % 2147483648 * 2 + one so in
+    let far = cond (ltb 0 last) ((length m.ids % 4294967296 + 2 ^ 32 - last) % 2 ^ 32) 0 in
+    let new =
+      cond so (record { above = me; back = c.back; right = cond (ltb c.right 15) (c.right + 1) c.right; was = was })
+        (cond (ltb 1 c.right && ltb 0 h.back) (record { above = me; back = c.back; right = c.right / 2; was = was }) (record { above = me; back = far; right = 0; was = was })) in
+    record m { columns = set m.columns h.cc new }
+
+unfoldable pub empties : ℕ → Rattle.forecast.types.Row → Rattle.forecast.types.Row
+empties zero r = r
+empties (suc k) r = empties k (forecast.push r O O)
+
+unfoldable pub stepped_field : Where → Word → Where
+stepped_field a w = cond (ltb 0 w.parts) (record a { field = add32 a.field w.parts; inside = 0; numbers = 0 }) (record a { inside = add32 a.inside 1 })
+
+unfoldable pub stepped_at : Where → Word → ℕ → Where
+stepped_at was w me =
+    let a = stepped_field was w in cond (ltb 0 w.kind) (record a { first = cond (eqb a.first 0) me a.first; v2 = a.v1; v1 = a.v0; v0 = me }) a
+
+unfoldable pub stepped : Tokens → Word → ℕ → Tokens
+stepped m w me = record m { row = empties (min w.parts 15 - 1) m.row; at = stepped_at m.at w me }
+
+unfoldable pub ended_at : Where → ℕ → Where
+ended_at a next =
+    record a {
+      over = (a.line + 1) % 2 ^ 64; ended = next; line = next; field = 0; inside = 0; numbers = 0; over_run = 0; before = a.first; first = 0; v0 = 0; v1 = 0; v2 = 0
+    }
+
+unfoldable pub again_at : Where → ℕ → Where
+again_at a v = cond (eqb a.again 0 && ltb 0 v) (record a { again = v + 1; again_run = 0; again_was = 0 }) a
+
+unfoldable pub again : Tokens → Here → ℕ → Tokens
+again m h me =
+    let n = length m.seen in
+    let k = hash (hash3 me h.t1 h.t2) h.t3 / (4294967296 / n) in
+    cond (eqb n 0 || ltb 4294967296 n) m (record m { at = again_at m.at (get m.seen k); seen = set m.seen k (length m.ids % 4294967296) })
+
+unfoldable pub related_one : Tokens → List ℕ → ℕ → Tokens
+related_one m out k =
+    let r = relations.seen m.relations (take (k + 1) out) (get out k) in
+    record m { relations = r; fields = cond (eqb r.kept.count m.relations.kept.count) m.fields (m.fields ++ [ length m.ids % 4294967296 ]) }
+
+unfoldable pub related_on : ℕ → Tokens → List ℕ → ℕ → Tokens
+related_on zero m out k = m
+related_on (suc f) m out k = related_on f (related_one m out k) out (k + 1)
+
+unfoldable pub related_to : Tokens → List ℕ → ℕ → Tokens
+related_to m out start = related_on (length out - start) m out start
+
+unfoldable pub entered : Tokens → ℕ → Tokens
+entered m me =
+    let ids = m.ids ++ [ me ] in
+    record m { ids = ids; words = record m.words { list = set m.words.list me (record (word m.words.list me) { last = length ids % 4294967296 }) } }
+
+unfoldable pub went : Tokens → Word → Here → ℕ → Tokens
+went m w h me =
+    cond (eqb w.kind 0 && ltb 0 w.more) (record m { at = ended_at m.at (length m.ids) }) (stepped (stood (over m w) h me w.last) w me)
+
+unfoldable pub learns : Tokens → List ℕ → Here → ℕ → ℕ → Bool → Tokens
+learns m out h start me relates =
+    let w = word m.words.list me in
+    let a = entered (passed (ran m h me) me) me in
+    let b = again (went (record a { at = followed a.at h me }) w h me) h me in
+    cond relates (related_to b out start) b
+
+-- ---- all of it
+
+unfoldable pub begins : Tokens → ℕ → ℕ → Tokens
+begins m b me = record m { began = set m.began b me }
+
+unfoldable pub quick_token : Tokens → List ℕ → Here → Bool → ℕ → Tree (Tokens × List ℕ)
+quick_token m was h relates me =
+    let w = word m.words.list me in
+    let out = add_word w was 0 in
+    let start = length was in
+    cond (eqb w.kind 2)
+      (bind (numbered m out h start true (record { me = me; no0 = 0; no1 = 0 })) (λ r. done (learns (begins r.1 r.0 me) r.2 h start me relates, r.2)))
+      (done (learns m out h start me relates, out))
+
+-- What was spelled, or copied: its kind, if that is 2, and which places of `start` were looked at.
+unfoldable pub plain_token : Tokens → List ℕ → Here → Guess → Tree (ℕ × List ℕ × Tokens × List ℕ)
+plain_token m out h g =
+    let w = word m.words.list g.me in
+    let l : Letters = record { hash = 0; eq = true; ceq = true; up = word m.words.list (cond (ltb 0 h.over) h.over h.above); no = word m.words.list g.no0 } in
+    cond (ltb 0 g.me) (done (w.kind, [], m, add_word w out 0))
+      (bind (begun m out l h g)
+        (λ r. cond r.0.0 (done (2, [], r.1, out)) (bind (lettered r.1 out l h g r.0.1) (λ q. done (0, q.0, q.1, q.2)))))
+
+unfoldable pub came : List ℕ → Here → Votes → ℕ → Bool → ℕ → List ℕ → ℕ × Tokens × List ℕ → Tokens × List ℕ
+came was h v sep relates who tried r =
+    let start = length was in
+    let k = known r.1.words r.2 start (length r.2 - start) sep in
+    let me = cond (eqb who 0) k.1 who in
+    let m = cond (eqb who 0) (record r.1 { words = k.0 }) r.1 in
+    (learns (voted (started (begins m r.0 me) tried me) v me) r.2 h start me relates, r.2)
+
+unfoldable pub told_token : List ℕ → Here → Votes → ℕ → Bool → Guess → ℕ × List ℕ × Tokens × List ℕ → Tree (Tokens × List ℕ)
+told_token was h v sep relates g r =
+    cond (eqb r.0 2) (bind (numbered r.2 r.3 h (length was) (ltb 0 g.me) g) (λ q. done (came was h v sep relates g.me r.1 q)))
+      (done (came was h v sep relates g.me r.1 (4096, r.2, r.3)))
+
+unfoldable pub slow_token : Tokens → List ℕ → Here → ℕ → ℕ → Bool → Tree (Tokens × List ℕ)
+slow_token m out h bad sep relates =
+    let v = recalled m h bad in bind (guess m h v) (λ r. bind (plain_token r.1 out h r.0) (told_token out h v sep relates r.0))
+
+unfoldable pub token_here : Here → Tokens → List ℕ → ℕ → Bool → Tree (Tokens × List ℕ)
+token_here h m out sep relates = bind (quickly m h) (λ r. cond (ltb 0 r.0) (quick_token m out h relates r.0) (slow_token m out h r.1 sep relates))
+
+unfoldable pub token : Tokens → List ℕ → ℕ → ℕ → Bool → Tree (Tokens × List ℕ)
+token m out left sep relates = token_here (here m left) m out sep relates
+
+unfoldable pub related_by : Tree (Option (ℕ × ℕ))
+related_by =
+    bind (bit 1024)
+      (λ so. cond so
+        (bind (bit 3072) (λ line. bind (bit 2048) (λ a. bind (bit 2048) (λ b. bind (bit 2048)
+          (λ c. done (Some (cond line 10 125, relations.ender (((0 * 2 + one a) * 2 + one b) * 2 + one c))))))))
+        (done None))
+
+abbrev pub nothing : Tree (Option (List ℕ))
+nothing = done None
+
+-- After each token there has to be enough room for the next one, or nothing comes out.
+unfoldable pub after : (Tokens → List ℕ → Tree (Option (List ℕ))) → Bool → ℕ → Tokens × List ℕ → Tree (Option (List ℕ))
+after rest relates most r = let q = widened r.0 relates most in cond q.1 (rest q.0 r.1) nothing
+
+unfoldable pub tokens : ℕ → ℕ → ℕ → Bool → ℕ → Tokens → List ℕ → Tree (Option (List ℕ))
+tokens zero n sep relates most m out = done (Some out)
+tokens (suc f) n sep relates most m out =
+    cond (ltb (length out) n)
+      (bind (token m out (n - length out) sep relates) (after (tokens f n sep relates most) relates most))
+      (done (Some out))
+
+unfoldable pub relating : Option (ℕ × ℕ) → Relations
+relating None = relations.none
+relating (Some r) = relations.new r.0 r.1
+
+unfoldable pub relates : Option (ℕ × ℕ) → Bool
+relates None = false
+relates (Some r) = true
+
+unfoldable pub all_tokens : ℕ → ℕ → ℕ → Tree (Option (List ℕ))
+all_tokens sep n most = bind related_by (λ r. tokens n n sep (relates r) most (new n (relating r)) [])
+
+-- Only n bytes will do.
+unfoldable pub sized : ℕ → Option (Option (List ℕ)) → Option (List ℕ)
+sized n None = None
+sized n (Some None) = None
+sized n (Some (Some d)) = cond (eqb (length d) n) (Some d) None
+
+-- The first words and hashes take 73728 bytes.
+unfoldable pub restore : List ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+restore input sep n most = cond (ltb most 73728) None (sized n (ended (walk (all_tokens sep n most) (start input))))

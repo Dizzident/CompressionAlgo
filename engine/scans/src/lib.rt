@@ -1,0 +1,740 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The Huffman codes of pictures of cosines, written again from the numbers: `cs_table` and `cs_write` of `prototype/fast/cosines.h`, and `cp_tables` and
+//! `cp_write` of `passes.h`. A picture is a row of blocks of 64 numbers each, in groups: in most, some blocks for the brightness and two for the colors.
+
+use blocks::join;
+use lists::{at16, at8, put16, put8, put_weight, weight, wrap};
+use numbers::size;
+
+ghost { from native.List use replicate };
+
+/// Where the numbers of a block are, in the order in which they are written.
+pub const ORDER: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Where number z of a block is in it.
+#[inline(always)]
+pub fn spot(z: usize) -> usize
+    ensures value { result ≡ specs.spot z }
+    ensures small { result < 64 }
+{
+    at8(&ORDER, z) as usize % 64
+}
+
+// ---- how blocks stand in groups
+
+const MANY: [u8; 7] = [6, 3, 4, 4, 1, 3, 6];
+const COLORS: [u8; 7] = [3, 3, 3, 3, 1, 3, 3];
+const WIDE: [u8; 7] = [2, 1, 2, 1, 1, 1, 2];
+const HIGH: [u8; 7] = [2, 1, 1, 2, 1, 1, 2];
+
+/// A group: so many blocks of so many colors, of which the first color's stand in a rectangle, and then one of each other color.
+#[derive(Clone, Copy)]
+pub struct Group {
+    pub many: usize,
+    pub colors: usize,
+    pub wide: usize,
+    pub high: usize,
+    pub apart: bool, // whether the other colors have tables of their own
+}
+
+/// The seven kinds of groups.
+pub fn group(kind: usize) -> Group
+    ensures value { result ≡ specs.group kind }
+    ensures small { specs.Small result }
+    ensures colors { (0 < result.colors) × (result.colors ≤ 3) }
+{
+    let many = at8(&MANY, kind) as usize;
+    let colors = at8(&COLORS, kind) as usize;
+    let wide = at8(&WIDE, kind) as usize;
+    let high = at8(&HIGH, kind) as usize;
+    Group {
+        many: if many < 1 { 1 } else if many > 6 { 6 } else { many },
+        colors: if colors > 1 { 3 } else { 1 },
+        wide: if wide > 1 { 2 } else { 1 },
+        high: if high > 1 { 2 } else { 1 },
+        apart: kind < 4,
+    }
+}
+
+/// The color of block j of a group.
+#[inline(always)]
+pub fn color(g: &Group, j: usize) -> usize
+    requires { j < 64 }
+    ensures value { result ≡ specs.color g.now j }
+    ensures small { result < 3 }
+{
+    if g.colors > 1 && j + 1 == g.many {
+        2
+    } else if g.colors > 1 && j + 2 == g.many {
+        1
+    } else {
+        0
+    }
+}
+
+// ---- tables of codes
+
+/// How many bits the code of each symbol has, or 0 if it has none, and the bits.
+#[derive(Clone, Drop)]
+pub struct Table {
+    pub len: Vec<u8>,
+    pub code: Vec<u16>,
+}
+
+pub fn empty() -> Table
+    ensures { result ≡ specs.empty }
+{
+    Table { len: Vec::new(), code: Vec::new() }
+}
+
+/// How many codes there are, if the 16 bytes from `at` on can say how many there are of each length; else 0.
+fn count(d: &[u8], at: usize, have: usize) -> usize
+    requires { at < 2 ^ 60 }
+    ensures value { result ≡ specs.count d.now at have }
+    ensures few { result ≤ 4080 }
+{
+    let mut n: usize = 0;
+    let mut code: u32 = 0;
+    let mut good = have >= 18 && at8(d, at) < 2 && at8(d, at + 1) < 4 && at8(d, at + 2) < 8;
+    for l in 0..16 {
+        let k = at8(d, at + l);
+        n += k as usize;
+        code = 2 * code + k as u32;
+        good = good && n <= 256 && code < 2 << l; // the code of all ones stays free
+    }
+    if good && have >= 16 + n && code >= 32768 { n } else { 0 }
+}
+
+/// What a table of these symbols can be for.
+#[derive(Drop)]
+struct Uses {
+    seen: Vec<u8>,
+    twice: bool,
+    sizes: bool, // sizes alone
+    runs: bool,  // runs of zeros with a size
+    blocks: bool, // these, and runs of blocks without any
+}
+
+fn used(u: &mut Uses, s: u8)
+    ensures { u.new ≡ specs.used u.old s }
+{
+    let low = s % 16;
+    let again = at8(&u.seen, s as usize) > 0;
+    put8(&mut u.seen, s as usize, 1);
+    u.twice = u.twice || again;
+    u.sizes = u.sizes && s < 12;
+    u.runs = u.runs && low < 11 && (low > 0 || s == 0 || s == 240);
+    u.blocks = u.blocks && low < 11;
+}
+
+/// Whether n symbols from `at` on can be for `want`: 1 for sizes, 2 for runs, 4 for runs of blocks too.
+fn can(d: &[u8], at: usize, n: usize, want: u32) -> bool
+    requires { (at < 2 ^ 61) × (n < 2 ^ 60) }
+    ensures { result ≡ specs.can d.now at n want }
+{
+    let mut u = Uses { seen: vec![0u8; 256], twice: false, sizes: true, runs: true, blocks: true };
+    for i in 0..n {
+        used(&mut u, at8(d, at + i));
+    }
+    !u.twice && if want == 1 { u.sizes && n < 13 } else if want == 2 { u.runs && at8(&u.seen, 0) > 0 } else { u.blocks }
+}
+
+/// Codes that were given out, the place of the next symbol and its code.
+#[derive(Drop)]
+struct Given {
+    t: Table,
+    i: usize,
+    code: u32,
+}
+
+/// The next symbol gets a code of l bits.
+fn give(g: &mut Given, d: &[u8], l: u8)
+    ensures { g.new ≡ specs.give g.old d.now l }
+{
+    let s = at8(d, g.i) as usize;
+    put8(&mut g.t.len, s, l);
+    put16(&mut g.t.code, s, (g.code % 65536) as u16);
+    g.i = g.i.wrapping_add(1);
+    g.code = g.code.wrapping_add(1);
+}
+
+/// So many symbols get one.
+fn given(g: &mut Given, d: &[u8], l: u8, many: u8)
+    ensures { g.new ≡ specs.given many g.old d.now l }
+{
+    for _ in 0..many {
+        give(g, d, l);
+    }
+}
+
+/// The codes: those of a length follow each other, and the shorter come first.
+fn codes(d: &[u8], at: usize) -> Table
+    requires { at < 2 ^ 60 }
+    ensures { result ≡ specs.codes d.now at }
+{
+    let mut g = Given { t: Table { len: vec![0u8; 256], code: vec![0u16; 256] }, i: at + 16, code: 0 };
+    for l in 0..16 {
+        given(&mut g, d, l as u8 + 1, at8(d, at + l));
+        g.code = g.code.wrapping_mul(2);
+    }
+    g.t
+}
+
+/// The table that stands `back` bytes before the end of d, if there is one, and if it can be for `want`.
+pub fn table(d: &[u8], back: usize, want: u32) -> Option<Table>
+    requires { length d.now < 2 ^ 60 }
+    ensures { result ≡ specs.table d.now back want }
+{
+    if back < 1 || back > d.len() {
+        return None;
+    }
+    let at = d.len() - back;
+    let n = count(d, at, back);
+    if n > 0 && can(d, at + 16, n, want) { Some(codes(d, at)) } else { None }
+}
+
+// ---- bits, the high one first
+
+/// Bytes, of which there may be n, and the bits after them that don't make one yet. `good` says whether all could be written so far.
+#[derive(Drop)]
+pub struct Ink {
+    pub out: Vec<u8>,
+    pub n: usize,
+    pub bits: u64,
+    pub have: u32,
+    pub good: bool,
+}
+
+/// Writes a byte, and a 0 after a 255.
+fn byte(w: &mut Ink, b: u8)
+    ensures { w.new ≡ specs.byte w.old b }
+{
+    if w.good && w.out.len() < w.n && (b != 255 || w.n - w.out.len() >= 2) {
+        w.out.push(b);
+        if b == 255 {
+            w.out.push(0);
+        }
+    } else {
+        w.good = false;
+    }
+}
+
+/// Writes the l lower bits of `bits`, up to 32.
+fn put(w: &mut Ink, bits: u32, l: u32)
+    ensures { w.new ≡ specs.put w.old bits l }
+{
+    let l = if l < 32 { l } else { 32 };
+    let mut have = w.have % 8 + l;
+    w.bits = w.bits << l | bits as u64 % (1u64 << l);
+    while have >= 8 {
+        have -= 8;
+        byte(w, ((w.bits >> have) % 256) as u8);
+    }
+    w.have = have;
+}
+
+/// Fills up the byte that was begun with bits of `with`.
+fn fill(w: &mut Ink, with: u32)
+    ensures { w.new ≡ specs.fill w.old with }
+{
+    let had = w.have % 8;
+    if had > 0 {
+        put(w, with, 8 - had);
+    }
+}
+
+/// Writes the code of a symbol, if it has one.
+#[inline(always)]
+fn symbol(w: &mut Ink, t: &Table, s: usize)
+    ensures { w.new ≡ specs.symbol w.old t.now s }
+{
+    let l = at8(&t.len, s);
+    if l == 0 {
+        w.good = false;
+    }
+    put(w, at16(&t.code, s) as u32, l as u32);
+}
+
+/// How many bits v has without its sign.
+#[inline(always)]
+fn wide(v: i32) -> u32
+    ensures { result ≡ specs.wide v }
+{
+    size(v.unsigned_abs() as u64)
+}
+
+/// A number of z bits: a negative one less 1, without its sign.
+#[inline(always)]
+fn number(w: &mut Ink, v: i32, z: u32)
+    ensures { w.new ≡ specs.number w.old v z }
+{
+    put(w, (if v < 0 { v.wrapping_sub(1) } else { v }).cast_unsigned(), z);
+}
+
+// ---- all numbers of a block together
+
+/// The tables: those of the first numbers and of the others, for the first color and for the rest.
+#[derive(Drop)]
+pub struct Four {
+    pub first: Table,
+    pub others: Table,
+    pub first2: Table,
+    pub others2: Table,
+}
+
+/// The number after which only zeros come, in the order in which they are written.
+fn last(x: &[i16], at: usize) -> usize
+    requires { at < 2 ^ 60 }
+    ensures value { result ≡ specs.last x.now at }
+    ensures small { result ≤ 63 }
+{
+    let mut k: usize = 63;
+    while k > 0 && weight(x, at + spot(k)) == 0 {
+        k -= 1;
+    }
+    k
+}
+
+/// So many times the code for 16 zeros.
+fn zeros(w: &mut Ink, t: &Table, many: usize)
+    ensures { w.new ≡ specs.zeros many w.old t.now }
+{
+    for _ in 0..many {
+        symbol(w, t, 240);
+    }
+}
+
+/// A number after a run of zeros, or one more of these. Returns how long the run is now.
+fn other(w: &mut Ink, t: &Table, y: i16, run: usize) -> usize
+    requires { run < 64 }
+    ensures value { (w.new, result) ≡ specs.other (w.old, run) t.now y }
+    ensures small { result ≤ run + 1 }
+{
+    if y == 0 {
+        return run + 1;
+    }
+    let z = wide(y as i32);
+    if z > 10 {
+        w.good = false;
+    }
+    zeros(w, t, run / 16);
+    symbol(w, t, run % 16 * 16 + z as usize);
+    number(w, y as i32, z);
+    0
+}
+
+/// All numbers of a block but the first.
+fn others(w: &mut Ink, t: &Table, x: &[i16], at: usize)
+    requires { at < 2 ^ 60 }
+    ensures { w.new ≡ specs.others w.old t.now x.now at }
+{
+    let past = last(x, at);
+    let mut run: usize = 0;
+    for k in 0..past {
+        run = other(w, t, weight(x, at + spot(k + 1)), run);
+    }
+    if past < 63 {
+        symbol(w, t, 0);
+    }
+}
+
+/// The first number of a block, as the difference to the one before.
+fn first(w: &mut Ink, t: &Table, d: i32)
+    ensures { w.new ≡ specs.first w.old t.now d }
+{
+    let z = wide(d);
+    if z > 11 {
+        w.good = false;
+    }
+    symbol(w, t, z as usize);
+    number(w, d, z);
+}
+
+/// The mark between two parts, of which each starts anew.
+fn mark(w: &mut Ink, nth: usize)
+    ensures { w.new ≡ specs.mark w.old nth }
+{
+    fill(w, 255);
+    if w.good && w.out.len() < w.n && w.n - w.out.len() >= 2 {
+        w.out.push(255);
+        w.out.push((208 + nth % 8) as u8);
+    } else {
+        w.good = false;
+    }
+}
+
+/// Block j of a group, whose numbers begin at `at`. `before` has the last first number of each color.
+fn block(w: &mut Ink, before: &mut Vec<i16>, g: &Group, t: &Four, x: &[i16], at: usize, j: usize)
+    requires { (at < 2 ^ 60) × (j < 64) }
+    ensures { (w.new, before.new) ≡ specs.block (w.old, before.old) g.now t.now x.now at j }
+{
+    let c = color(g, j);
+    let own = c > 0 && g.apart;
+    let y = weight(x, at);
+    first(w, if own { &t.first2 } else { &t.first }, y as i32 - weight(before, c) as i32);
+    put_weight(before, c, y);
+    others(w, if own { &t.others2 } else { &t.others }, x, at);
+}
+
+fn blocks(w: &mut Ink, before: &mut Vec<i16>, g: &Group, t: &Four, x: &[i16], at: usize)
+    requires { (at < 2 ^ 59) × specs.Small g.now }
+    ensures { (w.new, before.new) ≡ specs.blocks g.now.many (w.old, before.old) g.now t.now x.now at }
+{
+    for j in 0..g.many {
+        block(w, before, g, t, x, at + j * 64, j);
+    }
+}
+
+/// Writes the numbers of all groups. A mark comes after each `every` groups, if that isn't 0; `spare` fills up the last byte.
+pub fn write(w: &mut Ink, g: &Group, t: &Four, x: &[i16], groups: usize, every: usize, spare: u32)
+    requires { (groups < 2 ^ 32) × specs.Small g.now }
+    ensures { w.new ≡ specs.write w.old g.now t.now x.now groups every spare }
+{
+    let mut before = vec![0i16; 3];
+    for i in 0..groups {
+        if every > 0 && i > 0 && i % every == 0 {
+            mark(w, i / every - 1);
+            before = vec![0i16; 3];
+        }
+        blocks(w, &mut before, g, t, x, i * (g.many * 64));
+    }
+    fill(w, spare);
+}
+
+// ---- in several passes
+
+/// A pass: the numbers from..to of a color, or if color is 3 the first ones of all. `more` says that it has a further bit of numbers that came before.
+/// The tables are so many bytes before it.
+#[derive(Clone, Copy)]
+pub struct Pass {
+    pub from: usize,
+    pub to: usize,
+    pub color: usize,
+    pub more: bool,
+    pub back: usize,
+    pub back2: usize,
+}
+
+/// How a picture in passes is laid out: how many groups are in a row and how many rows there are, and by how many blocks the first color is narrower and lower
+/// than its groups.
+#[derive(Clone, Copy)]
+pub struct Lay {
+    pub g: Group,
+    pub across: usize,
+    pub down: usize,
+    pub cut: usize,
+    pub cut2: usize,
+}
+
+/// The tables of a pass, from the bytes before it.
+fn tables(d: &[u8], p: &Pass) -> Option<(Table, Table)>
+    requires { length d.now < 2 ^ 60 }
+    ensures { result ≡ specs.tables d.now p.now }
+{
+    if p.from > 0 {
+        let t = table(d, p.back, 4)?;
+        return if p.back2 == 0 { Some((t, empty())) } else { None };
+    }
+    if p.more {
+        return if p.back == 0 && p.back2 == 0 { Some((empty(), empty())) } else { None };
+    }
+    let t = table(d, p.back, 1)?;
+    let u = table(d, if p.back2 == 0 { p.back } else { p.back2 }, 1)?;
+    Some((t, u))
+}
+
+/// Whether pass q has a further bit of what p has.
+fn refines(q: &Pass, p: &Pass) -> bool
+    ensures { result ≡ specs.refines q.now p.now }
+{
+    q.more && (q.from == 0) == (p.from == 0) && q.color == p.color
+}
+
+/// How many bits of what a pass holds come in these.
+fn later(rest: &[Pass], p: &Pass) -> u32
+    ensures value { result ≡ specs.later rest.now p.now }
+    ensures small { result ≤ 31 }
+{
+    let mut low: u32 = 0;
+    for q in rest {
+        if refines(q, p) && low < 31 {
+            low += 1;
+        }
+    }
+    low
+}
+
+/// How many blocks of a color are in a row.
+fn row(l: &Lay, color: usize) -> usize
+    requires { specs.Lies l.now }
+    ensures value { result ≡ specs.row l.now color }
+    ensures small { result ≤ 8192 }
+{
+    if color > 0 { l.across } else { (l.across * l.g.wide).saturating_sub(l.cut) }
+}
+
+/// And how many rows there are.
+fn rows(l: &Lay, color: usize) -> usize
+    requires { specs.Lies l.now }
+    ensures value { result ≡ specs.rows l.now color }
+    ensures small { result ≤ 2 ^ 33 }
+{
+    if color > 0 { l.down } else { (l.down * l.g.high).saturating_sub(l.cut2) }
+}
+
+/// Where the numbers of a color's block begin.
+#[inline(always)]
+fn begin(l: &Lay, color: usize, bx: usize, by: usize) -> usize
+    requires { specs.Lies l.now × (color < 3) × (bx < 2 ^ 13) × (by < 2 ^ 33) }
+    ensures value { result ≡ specs.begin l.now color bx by }
+    ensures small { result < 2 ^ 60 }
+{
+    let g = l.g;
+    if color > 0 {
+        ((by * l.across + bx) * g.many + (g.many + color).saturating_sub(3)) * 64
+    } else {
+        ((by / g.high * l.across + bx / g.wide) * g.many + by % g.high * g.wide + bx % g.wide) * 64
+    }
+}
+
+/// One first number: the difference to the one before, or a further bit.
+fn one_first(w: &mut Ink, t: &Table, more: bool, y: i16, before: i16)
+    ensures { w.new ≡ specs.one_first w.old t.now more y before }
+{
+    if more {
+        put(w, (y as i32).cast_unsigned(), 1);
+    } else {
+        first(w, t, y as i32 - before as i32);
+    }
+}
+
+/// A number without its lower bits.
+#[inline(always)]
+fn less(y: i16, low: u32) -> i16
+    requires { low < 32 }
+    ensures { result ≡ specs.less y low }
+{
+    wrap(y as i32 >> low)
+}
+
+/// The first numbers of one color.
+fn firsts(w: &mut Ink, t: &Table, l: &Lay, color: usize, more: bool, low: u32, x: &[i16])
+    requires { specs.Lies l.now × (color < 3) × (low < 32) }
+    ensures { w.new ≡ specs.firsts w.old t.now l.now color more low x.now }
+{
+    let wide = row(l, color);
+    let mut before: i16 = 0;
+    for i in 0..wide * rows(l, color) {
+        let y = less(weight(x, begin(l, color, i % wide, i / wide)), low);
+        one_first(w, t, more, y, before);
+        before = y;
+    }
+}
+
+/// That of block j of a group, whose numbers begin at `at`.
+fn first_of(w: &mut Ink, before: &mut Vec<i16>, g: &Group, t: &Table, u: &Table, more: bool, y: i16, j: usize)
+    requires { j < 64 }
+    ensures { (w.new, before.new) ≡ specs.first_of (w.old, before.old) g.now t.now u.now more y j }
+{
+    let c = color(g, j);
+    one_first(w, if c > 0 && g.apart { u } else { t }, more, y, weight(before, c));
+    put_weight(before, c, y);
+}
+
+/// Those of all colors, group by group.
+fn all_firsts(w: &mut Ink, t: &Table, u: &Table, l: &Lay, more: bool, low: u32, x: &[i16])
+    requires { specs.Lies l.now × (low < 32) }
+    ensures { w.new ≡ specs.all_firsts w.old t.now u.now l.now more low x.now }
+{
+    let mut before = vec![0i16; 3];
+    let many = l.g.many;
+    for i in 0..l.across * l.down * many {
+        first_of(w, &mut before, &l.g, t, u, more, less(weight(x, i * 64), low), i % many);
+    }
+}
+
+/// Blocks without anything new that weren't written yet, and the further bits of what they have. Then of the block at hand: how many zeros there were since the
+/// last number, and further bits, which are behind the next symbol.
+#[derive(Drop)]
+struct Run {
+    blocks: u32,
+    bits: Vec<u8>,
+    zeros: u32,
+    later: Vec<u8>,
+}
+
+fn write_bits(w: &mut Ink, bits: &[u8])
+    ensures { w.new ≡ specs.write_bits w.old bits.now }
+{
+    for &b in bits {
+        put(w, b as u32, 1);
+    }
+}
+
+/// Writes the blocks that wait.
+fn flush(w: &mut Ink, t: &Table, r: &mut Run)
+    ensures { (w.new, r.new) ≡ specs.flush (w.old, r.old) t.now }
+{
+    if r.blocks > 0 {
+        let l = size(r.blocks as u64).saturating_sub(1);
+        symbol(w, t, l as usize * 16);
+        put(w, r.blocks, l);
+        write_bits(w, &r.bits);
+        r.blocks = 0;
+        r.bits = Vec::new();
+    }
+}
+
+/// The further bits of the block at hand.
+fn catch_up(w: &mut Ink, r: &mut Run)
+    ensures { (w.new, r.new) ≡ specs.catch_up (w.old, r.old) }
+{
+    write_bits(w, &r.later);
+    r.later = Vec::new();
+}
+
+/// The runs of 16 zeros before a number.
+fn long_runs(w: &mut Ink, t: &Table, r: &mut Run)
+    ensures { (w.new, r.new) ≡ specs.long_runs (w.old, r.old) t.now }
+{
+    for _ in 0..r.zeros / 16 {
+        flush(w, t, r);
+        symbol(w, t, 240);
+        catch_up(w, r);
+    }
+    r.zeros = r.zeros % 16;
+}
+
+/// A number's size without its lower bits.
+#[inline(always)]
+fn left(y: i16, low: u32) -> u32
+    requires { low < 32 }
+    ensures { result ≡ specs.left y low }
+{
+    (y as i32).unsigned_abs() >> low
+}
+
+/// Whether this pass has a number of this size first.
+#[inline(always)]
+fn fresh(more: bool, a: u32) -> bool
+    ensures { result ≡ specs.fresh more a }
+{
+    a == 1 || a > 1 && !more
+}
+
+/// The last number that this pass has first, or 0.
+fn newest(x: &[i16], at: usize, p: &Pass, low: u32) -> usize
+    requires { (at < 2 ^ 60) × (low < 32) × (p.now.to < 64) }
+    ensures { result ≡ specs.newest x.now at p.now low }
+{
+    let mut end: usize = 0;
+    for z in p.from..p.to + 1 {
+        if fresh(p.more, left(weight(x, at + spot(z)), low)) {
+            end = z;
+        }
+    }
+    end
+}
+
+/// A number that this pass has first: its size after the zeros, and its lower bits, or if it is 1 only its sign.
+fn new_number(w: &mut Ink, t: &Table, r: &mut Run, more: bool, a: u32, minus: bool)
+    ensures { (w.new, r.new) ≡ specs.new_number (w.old, r.old) t.now more a minus }
+{
+    let k = size(a as u64);
+    if k > 10 {
+        w.good = false;
+    }
+    flush(w, t, r);
+    symbol(w, t, r.zeros as usize % 16 * 16 + k as usize);
+    if more {
+        put(w, if minus { 0 } else { 1 }, 1);
+    } else {
+        put(w, if minus { !a } else { a }, k);
+    }
+    catch_up(w, r);
+    r.zeros = 0;
+}
+
+/// A number y whose size without its lower bits is a. `last` says whether nothing new comes from here on.
+fn pass_number(w: &mut Ink, t: &Table, r: &mut Run, more: bool, a: u32, minus: bool, last: bool)
+    ensures { (w.new, r.new) ≡ specs.pass_number (w.old, r.old) t.now more a minus last }
+{
+    if a == 0 {
+        r.zeros = r.zeros.wrapping_add(1);
+        return;
+    }
+    if !last {
+        long_runs(w, t, r);
+    }
+    if fresh(more, a) {
+        new_number(w, t, r, more, a, minus);
+    } else {
+        r.later.push((a % 2) as u8);
+    }
+}
+
+/// Behind the numbers of a block: if some are left over, it waits.
+fn block_ends(w: &mut Ink, t: &Table, r: &mut Run)
+    ensures { (w.new, r.new) ≡ specs.block_ends (w.old, r.old) t.now }
+{
+    if r.zeros > 0 || r.later.len() > 0 {
+        join(&mut r.bits, &r.later);
+        r.blocks = r.blocks.wrapping_add(1);
+        if r.blocks == 32767 || r.bits.len() > 937 {
+            flush(w, t, r);
+        }
+    }
+    r.zeros = 0;
+    r.later = Vec::new();
+}
+
+/// The numbers that a pass has of one block.
+fn pass_block(w: &mut Ink, t: &Table, r: &mut Run, p: &Pass, low: u32, x: &[i16], at: usize)
+    requires { (at < 2 ^ 60) × (low < 32) × (p.now.to < 64) }
+    ensures { (w.new, r.new) ≡ specs.pass_block (w.old, r.old) t.now p.now low x.now at }
+{
+    let end = newest(x, at, p, low);
+    for z in p.from..p.to + 1 {
+        let y = weight(x, at + spot(z));
+        pass_number(w, t, r, p.more, left(y, low), y < 0, z > end);
+    }
+    block_ends(w, t, r);
+}
+
+/// All blocks of a color.
+fn rest(w: &mut Ink, t: &Table, l: &Lay, p: &Pass, low: u32, x: &[i16])
+    requires { specs.Lies l.now × (low < 32) × (p.now.to < 64) × (p.now.color < 3) }
+    ensures { w.new ≡ specs.rest w.old t.now l.now p.now low x.now }
+{
+    let wide = row(l, p.color);
+    let mut r = Run { blocks: 0, bits: Vec::new(), zeros: 0, later: Vec::new() };
+    for i in 0..wide * rows(l, p.color) {
+        pass_block(w, t, &mut r, p, low, x, begin(l, p.color, i % wide, i / wide));
+    }
+    flush(w, t, &mut r);
+}
+
+/// Writes a pass, after which these come.
+pub fn write_pass(w: &mut Ink, l: &Lay, p: &Pass, after: &[Pass], x: &[i16])
+    requires { specs.Lies l.now × (p.now.to < 64) × (p.now.color < 4) × ((0 < p.now.from) → p.now.color < 3) × (length w.old.out < 2 ^ 60) }
+    ensures { w.new ≡ specs.write_pass w.old l.now p.now after.now x.now }
+{
+    let Some((t, u)) = tables(&w.out, p) else {
+        w.good = false;
+        return;
+    };
+    let low = later(after, p);
+    if p.from > 0 {
+        rest(w, &t, l, p, low, x);
+    } else if p.color < 3 {
+        firsts(w, &t, l, p.color, p.more, low, x);
+    } else {
+        all_firsts(w, &t, &u, l, p.more, low, x);
+    }
+    fill(w, 255);
+}

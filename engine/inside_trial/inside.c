@@ -2,6 +2,7 @@
 // With `code` as the only argument, it writes what fast.c's coders make of data: it reads a path's number, a parameter and the data's length, 4 bytes
 // each, and the data, until there is no more, and answers each with a length and the bytes.
 static int unsort_checked(const unsigned char *t, unsigned char *out, int *A, int n, const int *f, int row, int threads);
+#define V_WILD                   // see filmed.h
 #define main fast_main
 #include "fast.c"
 #undef main
@@ -12,6 +13,10 @@ static int unsort_checked(const unsigned char *t, unsigned char *out, int *A, in
 #include "texts.h"
 #include "lines.h"
 #include "records.h"
+#include "spelt.h"
+#include "chained.h"
+#include "waved.h"
+#include "filmed.h"
 static uint32_t g_sum;           // set by the changed `unpack`, see compare.py
 static void answer(const Buf *b, int64_t from) {
     const uint32_t size = (uint32_t)(b->n - from);
@@ -101,6 +106,116 @@ static int serve(void) {
             if (t.n) put(&b, t.p, (size_t)t.n); else b.n = 0;
             answer(&b, 0);
             free(b.p); free(t.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_TOKENS) {                                      // what C's packer makes of the data
+            Buf b = {0};
+            tokens_encode(in, q[2], &b);
+            answer(&b, 0);
+            free(b.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_SPELLED) {                                     // no data: runs of any style, behind how many bytes they make. Data: what C's packer makes of it, or any stretches of it
+            Buf b = {0}, a = {0};
+            seed(q[1]);
+            g_parts_stored = 1; g_spelled = 0; g_block = q[2]; g_held = 0; g_hold_most = hold_limit(q[2]);
+            if (!q[2]) spell_any(&a);
+            else if (below(2) && spelled_encode(in, q[2], &b)) {
+                Rd rd = {b.p, b.n, 0};
+                const uint32_t path = (uint32_t)get_u64(&rd);
+                const int64_t from = rd.i;
+                get_u64(&rd); get_bytes(&rd, (int64_t)get_u64(&rd)); get_u64(&rd);
+                const uint32_t head = (uint32_t)(rd.i - from);
+                put(&a, &path, 4); put(&a, &head, 4); put(&a, b.p + from, head);
+                for (int k = 0; k < 3; k++) {
+                    const uint32_t len = (uint32_t)get_u64(&rd);
+                    put(&a, &len, 4);
+                    if (len) put(&a, get_bytes(&rd, (int64_t)get_u64(&rd)), len);
+                }
+            } else spell_wide(in, q[2], &a);
+            answer(&a, 0);
+            free(a.p); free(b.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_CHAIN) {                                       // no data: any table of columns, behind how many bytes it makes. Data: what C's packer makes of it, or nothing
+            Buf a = {0};
+            seed(q[1]);
+            if (q[2]) chain_data(in, q[2], &a); else chain_any(&a);
+            answer(&a, 0);
+            free(a.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_COSINES) {                                     // data with made-up pictures, what is left without them, and their notes, the first two behind their lengths
+            Buf a = {0}, rest = {0}, notes = {0}, all = {0};
+            seed(q[1]);
+            g_odd = below(4) ? 0 : 1 + below(60);
+            const uint32_t n = (uint32_t)waved(&rest, &notes, &all), left = (uint32_t)rest.n;
+            put(&a, &n, 4); put(&a, all.p, n); put(&a, &left, 4); put(&a, rest.p, left); put(&a, notes.p, (size_t)notes.n);
+            answer(&a, 0);
+            free(a.p); free(rest.p); free(notes.p); free(all.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_VIDEO) {                                       // a made-up film, with the data in front of its frames if there are any: all of it, what unpacking it takes, the first notes,
+            Buf a = {0}, form = {0}, odd = {0};                         // of each frame how far it is from the one before it and how it is coded, and the bytes of that, and then what lies between them
+            seed(q[1]);
+            Film f = film_made(q[2] ? 8 : below(4) ? 20 : 70, in, q[2]);
+            film_form(&f, &form);
+            put_u64(&odd, (uint64_t)(f.sound ? f.odds + 1 : 0)); put(&odd, f.odd.p, (size_t)f.odd.n);
+            const uint32_t head[] = {(uint32_t)f.n, (uint32_t)f.need, (uint32_t)form.n, (uint32_t)odd.n, (uint32_t)f.frames};
+            put(&a, head, sizeof head); put(&a, f.in, (size_t)f.n); put(&a, form.p, (size_t)form.n); put(&a, odd.p, (size_t)odd.n);
+            for (int t = 0, i = 0; t < f.frames; t++) {
+                const uint32_t kind = f.again[t] ? 0 : 2 + f.given[i], at = kind == 3 ? 1 : 0, say[] = {(uint32_t)f.len[t], kind, kind ? (uint32_t)(f.at[i + 1] - f.at[i]) - at : 0};
+                put(&a, say, sizeof say);
+                if (kind) put(&a, f.v.p + f.at[i++] + at, say[2]);     // one that is packed in another way is there as it is
+            }
+            for (int i = 0; i < 2; i++) { const uint32_t m = (uint32_t)f.part[i].n; put(&a, &m, 4); put(&a, f.part[i].p, m); }
+            answer(&a, 0);
+            film_free(&f); free(a.p); free(form.p); free(odd.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_MIDDLE) {                                      // how long the made-up block is, and the data with it, as if a stream's block began at bit q[1]
+            MiPlace *const p = calloc(1, sizeof *p);
+            const int64_t at = q[1] >> 3;
+            seed(q[1] ^ q[2] << 7);
+            *p = (MiPlace){.bit = q[1], .have = below(3) ? (int)below((1 << 15) + 1) : -1};
+            for (int i = 0; i < p->have; i++) p->text[i] = in[below(q[2])];
+            uint8_t *const x = calloc(1, 4 + (size_t)q[2] + MI_BLOCK);
+            memcpy(x + 4, in, (size_t)at);
+            const uint32_t k = (uint32_t)mi_put(x + 4 + at, in, q[2] - at, p);
+            memcpy(x, &k, 4);
+            Buf b = {0};
+            put(&b, x, 4 + (size_t)q[2] + k);
+            answer(&b, 0);
+            free(b.p); free(x); free(p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_OPEN) {                                        // which path it is, what stands in front of the parts, and the parts as they are; or nothing
+            Buf b = {0}, a = {0};
+            g_parts_stored = 1; g_block = q[2]; g_held = 0; g_hold_most = hold_limit(q[2]);
+            if (open_encode(in, q[2], &b, 0, 0)) {
+                Rd rd = {b.p, b.n, 0};
+                const uint32_t path = (uint32_t)get_u64(&rd);
+                const int64_t from = rd.i;
+                int64_t pics = 0;
+                get_u64(&rd); get_bytes(&rd, (int64_t)get_u64(&rd));
+                if (path == PATH_PIECES) {
+                    get_bytes(&rd, (int64_t)get_u64(&rd));
+                    pics = (int64_t)get_u64(&rd);
+                    const int64_t rules = (int64_t)get_u64(&rd);
+                    if (rules) get_u64(&rd);
+                    for (int64_t k = 0; k < rules; k++) { get_bytes(&rd, 4); get_u64(&rd); get_bytes(&rd, (int64_t)get_u64(&rd)); }
+                    if (rules) get_bytes(&rd, (int64_t)get_u64(&rd));
+                }
+                const uint32_t head = (uint32_t)(rd.i - from);
+                put(&a, &path, 4); put(&a, &head, 4); put(&a, b.p + from, head);
+                for (int64_t k = 0; k < 3 + pics; k++) {
+                    const uint32_t len = (uint32_t)get_u64(&rd);
+                    put(&a, &len, 4);
+                    if (len) put(&a, get_bytes(&rd, (int64_t)get_u64(&rd)), len);
+                }
+            }
+            answer(&a, 0);
+            free(a.p); free(b.p); free(in);
             continue;
         }
         Coder c;

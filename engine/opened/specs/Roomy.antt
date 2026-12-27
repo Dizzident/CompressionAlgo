@@ -1,0 +1,407 @@
+-- With more room for its notes, the same data comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Read, Tree, bind, counted, done, even, over, start, walk, walk-bind
+from Rattle.lists.specs use get
+from Rattle.opened.specs use
+    Both, Cutting, Drawn, Illustrated, Sheeted, all, all_of_them, amount, bad, behind, between, bits_of, blank, charged, closed, counts, cuts, deflate_next, deflated, drawn_to, ended, fresh, gapped, illustrated,
+    in_notes, in_pieces, laid, last_rest, longer, lzw_next, made_by, marking, next, no_lzw, no_picture, no_pieces, no_rows, no_sheet, note, noting, of_deflate, of_lzw, packed, picture, piece, pieces,
+    reached, restore, room_for, rows, sheet, sheeted, shown, split, strategy, texted, total, whole, with_flag, with_lzw, with_picture, with_rows, with_sheet, with_stream, with_text
+from Rattle.opened.types use Cuts, Now, Parts, Sheet, header-Front as Front
+use Rattle.lzw.specs as lzw
+use Rattle.streams.specs as streams
+from Rattle.streams.types use Habits, Notes
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub roomed : ℕ → Now → Now
+roomed r w =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = r; fine = w.fine }
+
+-- What has a state in it, and how another one is put there.
+record Held (A : Type 0) : Type 0 where
+  now : A → Now
+  put : Now → A → A
+
+abbrev self : Held Now
+self = record { now = λ w. w; put = λ v w. v }
+
+abbrev second : Held (Place × Now)
+second = record { now = λ p. p.1; put = λ v p. (p.0, v) }
+
+abbrev middle : (X : Type 0) → Held (Place × Now × X)
+middle X = record { now = λ p. p.1; put = λ v p. (p.0, v, p.2) }
+
+abbrev third : Held Both
+third = record { now = λ p. p.2; put = λ v p. (p.0, p.1, v) }
+
+-- If all is well after the step f, then it was before, and with more room f does the same.
+abbrev Keeps : {A B : Type 0} → Held A → Held B → (A → B) → Type 0
+Keeps {A} {B} a b f =
+    (x : A) → (b.now (f x)).fine ≡ true →
+      ((a.now x).fine ≡ true) × ((r : ℕ) → (a.now x).room ≤ r → (q : ℕ) × ((b.now (f x)).room ≤ q) × (f (a.put (roomed r (a.now x)) x) ≡ b.put (roomed q (b.now (f x))) (f x)))
+
+then : {A B C : Type 0} (a : Held A) (b : Held B) (c : Held C) (f : A → B) (g : B → C) → Keeps a b f → Keeps b c g → Keeps a c (λ x. g (f x))
+then a b c f g first last x e =
+    let u = last (f x) e in
+    let v = first x u.0 in
+    (v.0, λ r le. let p = v.1 r le in let q = u.1 p.0 p.1 in (q.0, q.1, ap g p.2 ∙ q.2))
+
+-- A step that is refused if t says so.
+unless : {A B : Type 0} (a : Held A) (b : Held B) (t : A → Bool) (z f : A → B) → ((x : A) → (b.now (z x)).fine ≡ true → ⊥) →
+    ((x : A) (r : ℕ) → (a.now x).room ≤ r → t x ≡ false → t (a.put (roomed r (a.now x)) x) ≡ false) → Keeps a b f → Keeps a b (λ x. cond (t x) (z x) (f x))
+unless {A} {B} a b t z f shut still keeps x = go (t x) refl
+  where
+    on : ℕ → A
+    on r = a.put (roomed r (a.now x)) x
+    go : (b' : Bool) → t x ≡ b' → (b.now (cond b' (z x) (f x))).fine ≡ true →
+        ((a.now x).fine ≡ true)
+          × ((r : ℕ) → (a.now x).room ≤ r → (q : ℕ) × ((b.now (cond b' (z x) (f x))).room ≤ q) × (cond (t (on r)) (z (on r)) (f (on r)) ≡ b.put (roomed q (b.now (cond b' (z x) (f x)))) (cond b' (z x) (f x))))
+    go true is e = absurd (shut x e)
+    go false is e = let k = keeps x e in (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ s. cond s (z (on r)) (f (on r))) (still x r le is) ∙ u.2))
+
+-- One of two steps, whatever the room is.
+either : {A B : Type 0} (a : Held A) (b : Held B) (t : A → Bool) (f g : A → B) → ((x : A) (r : ℕ) → t (a.put (roomed r (a.now x)) x) ≡ t x) → Keeps a b f → Keeps a b g →
+    Keeps a b (λ x. cond (t x) (f x) (g x))
+either {A} {B} a b t f g same one other x = go (t x) refl
+  where
+    on : ℕ → A
+    on r = a.put (roomed r (a.now x)) x
+    go : (b' : Bool) → t x ≡ b' → (b.now (cond b' (f x) (g x))).fine ≡ true →
+        ((a.now x).fine ≡ true)
+          × ((r : ℕ) → (a.now x).room ≤ r → (q : ℕ) × ((b.now (cond b' (f x) (g x))).room ≤ q) × (cond (t (on r)) (f (on r)) (g (on r)) ≡ b.put (roomed q (b.now (cond b' (f x) (g x)))) (cond b' (f x) (g x))))
+    go true is e = let k = one x e in (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ s. cond s (f (on r)) (g (on r))) (same x r ∙ is) ∙ u.2))
+    go false is e = let k = other x e in (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ s. cond s (f (on r)) (g (on r))) (same x r ∙ is) ∙ u.2))
+
+-- A step that is only taken as long as all is well.
+going : {A : Type 0} (a : Held A) (f : A → A) → ((x : A) (r : ℕ) → (a.now (a.put (roomed r (a.now x)) x)).fine ≡ (a.now x).fine) → Keeps a a f → Keeps a a (λ x. cond (a.now x).fine (f x) x)
+going {A} a f same keeps x = go (a.now x).fine refl
+  where
+    on : ℕ → A
+    on r = a.put (roomed r (a.now x)) x
+    go : (b : Bool) → (a.now x).fine ≡ b → (a.now (cond b (f x) x)).fine ≡ true →
+        ((a.now x).fine ≡ true)
+          × ((r : ℕ) → (a.now x).room ≤ r → (q : ℕ) × ((a.now (cond b (f x) x)).room ≤ q) × (cond (a.now (on r)).fine (f (on r)) (on r) ≡ a.put (roomed q (a.now (cond b (f x) x))) (cond b (f x) x)))
+    go true is e = let k = keeps x e in (is, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ s. cond s (f (on r)) (on r)) (same x r ∙ is) ∙ u.2))
+    go false is e = absurd (let clash : false ≡ true = sym is ∙ e in cc clash)
+
+alike : {A B : Type 0} (a : Held A) (b : Held B) (f g : A → B) → ((x : A) → f x ≡ g x) → Keeps a b g → Keeps a b f
+alike a b f g same keeps = subst (λ h. Keeps a b h) (sym (fun_ext same)) keeps
+
+never : (w : Now) → (bad w).fine ≡ true → ⊥
+never w e = cc e
+
+-- ---- the bytes that are put behind each other
+
+-- A test of several parts, of which only the last asks for room.
+still : (a noted : Bool) (m r : ℕ) → m ≤ r → (a || (noted && ltb m 24)) ≡ false → (a || (noted && ltb r 24)) ≡ false
+still true noted m r le e = absurd (cc e)
+still false true m r le e = grind only (le, e)
+still false false m r le e = refl
+
+or : (a b c : Bool) → (a || (b || c)) ≡ ((a || b) || c)
+or true b c = refl
+or false b c = refl
+
+between-keeps : (rest : List ℕ) (gap n : ℕ) (noted : Bool) → Keeps self self (between rest gap n noted)
+unfolding between
+between-keeps rest gap n noted =
+    unless self self _ bad _ never
+      (λ w r le is. grind_qf only (le, is))
+      (λ w e. (e, λ r le. (cond noted (r - 24) r, less noted w.room r le, refl)))
+  where
+    less : (b : Bool) (m r : ℕ) → m ≤ r → cond b (m - 24) m ≤ cond b (r - 24) r
+    less true m r le = omega le
+    less false m r le = le
+
+plain : (f : Now → Now) → ((w : Now) → (f w).fine ≡ w.fine) → ((w : Now) → (f w).room ≡ w.room) → ((w : Now) (r : ℕ) → f (roomed r w) ≡ roomed r (f w)) → Keeps self self f
+plain f fine room same w e = (sym (fine w) ∙ e, λ r le. (r, subst (λ m. m ≤ r) (sym (room w)) le, same w r))
+
+piece-keeps : (x : List ℕ) (from size n : ℕ) → Keeps self self (piece x from size n)
+piece-keeps x from size n = unless self self _ bad _ never (λ w r le is. is) (plain (λ w. longer w (drop from (take (from + size) x))) (λ w. refl) (λ w. refl) (λ w r. refl))
+
+itself : Keeps self self (λ w. w)
+itself w e = (e, λ r le. (r, le, refl))
+
+gapped-keeps : (k : ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) → Keeps self self (gapped k c rest n noted)
+gapped-keeps k c rest n noted = either self self (λ w. ltb 0 k) _ _ (λ w r. refl) (between-keeps rest c.gap n noted) itself
+
+pieces-keeps : (f k from : ℕ) (x : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) → Keeps self self (pieces f k from x c rest n noted)
+unfolding pieces
+pieces-keeps zero k from x c rest n noted = itself
+pieces-keeps (suc f) k from x c rest n noted =
+    going self _ (λ w r. refl)
+      (then self self self (gapped k c rest n noted) _ (gapped-keeps k c rest n noted)
+        (then self self self (piece x from (get c.sizes k) n) _ (piece-keeps x from (get c.sizes k) n) (pieces-keeps f (k + 1) ((from + get c.sizes k) % 2 ^ 64) x c rest n noted)))
+
+laid-keeps : (x : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) → Keeps self self (laid x c rest n noted)
+laid-keeps x c rest n noted =
+    unless self self (λ w. ltb (length x) 48) bad _ never (λ w r le is. is)
+      (either self self (λ w. eqb (length c.sizes) 0) _ _ (λ w r. refl) (plain (λ w. longer w x) (λ w. refl) (λ w. refl) (λ w r. refl))
+        (unless self self (λ w. not (eqb (length x) (total 0 c.sizes))) bad _ never (λ w r le is. is) (pieces-keeps (length c.sizes) 0 0 x c rest n noted)))
+
+note-keeps : (text : List ℕ) (long : ℕ) → Keeps self self (note text long)
+note-keeps text long w e = (e, λ r le. (r - 24, omega le, refl))
+
+stream-keeps : (text : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (x : Option (List ℕ)) (m : Notes) → Keeps self self (λ w. with_stream text c rest n noted x (noting w m))
+stream-keeps text c rest n noted None m = λ w e. absurd (cc e)
+stream-keeps text c rest n noted (Some x) m =
+    then self self self (λ w. noting w m) _ (plain (λ w. noting w m) (λ w. refl) (λ w. refl) (λ w r. refl))
+      (then self self self (λ w. cond noted (note text (length x) w) w) _ (either self self (λ w. noted) _ _ (λ w r. refl) (note-keeps text (length x)) itself) (laid-keeps x c rest n noted))
+
+-- What the notes tell of a stream.
+abbrev told : List ℕ → Cuts → ℕ → Place → Now → Read (Option (List ℕ) × Notes)
+told text c n s w = walk (streams.stream text (streams.packer w.last c.how) (room_for c n w) 1099511627776 w.notes) s
+
+packed-walk : (text : List ℕ) (c : Cuts) (n : ℕ) (s : Place) (w : Now) →
+    walk (packed text c.how (room_for c n w) w) s ≡ record { value = ((told text c n s w).value.0, noting w (told text c n s w).value.1); place = (told text c n s w).place }
+unfolding packed walk
+packed-walk text c n s w = walk-bind (streams.stream text (streams.packer w.last c.how) (room_for c n w) 1099511627776 w.notes) (λ (r : Option (List ℕ) × Notes). done (r.0, noting w r.1)) s
+
+deflate-keeps : (text : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (s : Place) → Keeps self second (of_deflate text c rest n noted s)
+unfolding of_deflate
+deflate-keeps text c rest n noted s =
+    unless self second _ (λ w. (s, bad w)) _ never
+      (λ w r le is. grind_qf only (le, is))
+      (alike self second _ (λ w. let t = told text c n s w in (t.place, with_stream text c rest n noted t.value.0 (noting w t.value.1)))
+        (λ w. ap (λ (r : Read (Option (List ℕ) × Now)). (r.place, with_stream text c rest n noted r.value.0 r.value.1)) (packed-walk text c n s w))
+        (λ w e.
+          let t = told text c n s w in
+          let k = stream-keeps text c rest n noted t.value.0 t.value.1 w e in
+          (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ (v : Now). (t.place, v)) u.2))))
+
+-- ---- pictures
+
+-- Which picture the notes name, how wide it is and how many bytes a pixel has, and the notes behind that.
+abbrev seen : Place → Now → Place × ℕ × ℕ × ℕ × List ℕ
+seen f w =
+    let k = walk (amount 3 w.marks) f in
+    let v = walk (amount 2 k.value.1) k.place in
+    let p = walk (amount 0 v.value.1) v.place in
+    cond (ltb 0 (get w.wides k.value.0)) (k.place, k.value.0, get w.wides k.value.0, get w.pixels k.value.0, k.value.1) (p.place, k.value.0, v.value.0, p.value.0 % 4294967296, p.value.1)
+
+abbrev Named : Type 0
+Named = ℕ × ℕ × ℕ × Now
+
+picture-walk : (f : Place) (w : Now) → walk (picture w) f ≡ record { value = ((seen f w).1, (seen f w).2, (seen f w).3, marking w (seen f w).4); place = (seen f w).0 }
+unfolding picture walk
+picture-walk f w = walk-bind (amount 3 w.marks) by_name f ∙ go (ltb 0 (get w.wides k.value.0))
+  where
+    k : Read (ℕ × List ℕ)
+    k = walk (amount 3 w.marks) f
+    v : Read (ℕ × List ℕ)
+    v = walk (amount 2 k.value.1) k.place
+    p : Read (ℕ × List ℕ)
+    p = walk (amount 0 v.value.1) v.place
+    by_pixel : ℕ → ℕ × List ℕ → Tree Named
+    by_pixel wide p = done (k.value.0, wide, p.0 % 4294967296, marking w p.1)
+    by_width : ℕ × List ℕ → Tree Named
+    by_width v = bind (amount 0 v.1) (by_pixel v.0)
+    by_name : ℕ × List ℕ → Tree Named
+    by_name k =
+        cond (ltb 0 (get w.wides k.0)) (done (k.0, get w.wides k.0, get w.pixels k.0, marking w k.1))
+          (bind (amount 2 k.1) (λ (v : ℕ × List ℕ). bind (amount 0 v.1) (λ (p : ℕ × List ℕ). done (k.0, v.0, p.0 % 4294967296, marking w p.1))))
+    given : Place × ℕ × ℕ × ℕ × List ℕ → Read Named
+    given s = record { value = (s.1, s.2, s.3, marking w s.4); place = s.0 }
+    go : (b : Bool) → walk (cond b (done (k.value.0, get w.wides k.value.0, get w.pixels k.value.0, marking w k.value.1)) (bind (amount 2 k.value.1) by_width)) k.place
+        ≡ given (cond b (k.place, k.value.0, get w.wides k.value.0, get w.pixels k.value.0, k.value.1) (p.place, k.value.0, v.value.0, p.value.0 % 4294967296, p.value.1))
+    go true = refl
+    go false = walk-bind (amount 2 k.value.1) by_width k.place ∙ walk-bind (amount 0 v.value.1) (by_pixel v.value.0) v.place
+
+sheeted-keeps : (ends : List ℕ) (rows : ℕ) (f : Place) (k wide pixel : ℕ) → Keeps self (middle Sheet) (sheeted ends rows f k wide pixel)
+sheeted-keeps ends rows f k wide pixel =
+    either self (middle Sheet) (λ w. no_picture ends k wide pixel rows) _ _ (λ w r. refl) none
+      (either self (middle Sheet) (λ w. no_rows ends w k wide rows) _ _ (λ w r. refl) none (λ w e. (e, λ r le. (r, le, refl))))
+  where
+    none : Keeps self (middle Sheet) (λ w. (f, w, no_sheet k))
+    none w e = (e, λ r le. (r, le, refl))
+
+sheet-keeps : (ends : List ℕ) (size : ℕ) (f : Place) → Keeps self (middle Sheet) (sheet ends size f)
+sheet-keeps ends size f =
+    alike self (middle Sheet) _ (λ w. let s = seen f w in sheeted ends (size / (s.2 % 2199023255552 + 1)) s.0 s.1 s.2 s.3 (marking w s.4))
+      (λ w. ap (λ (p : Read Named). let v = p.value in sheeted ends (size / (v.1 % 2199023255552 + 1)) p.place v.0 v.1 v.2 v.3) (picture-walk f w))
+      (λ w e. sheeted-keeps ends (size / ((seen f w).2 % 2199023255552 + 1)) (seen f w).0 (seen f w).1 (seen f w).2 (seen f w).3 (marking w (seen f w).4) e)
+
+behind-keeps : (texts : List ℕ) (size : ℕ) (text : List ℕ) (f : Place) → Keeps self (middle (List ℕ)) (λ w. let e = behind texts size w text in (f, e.0, e.1))
+behind-keeps texts size text f w e = go (ltb (length texts) w.b || ltb (length texts - w.b) size) e
+  where
+    made : Bool → Now → Illustrated
+    made b w = let e : Now × List ℕ = cond b (bad w, text) (texted w (w.b + size), text ++ drop w.b (take (w.b + size) texts)) in (f, e.0, e.1)
+    go : (b : Bool) → (made b w).1.fine ≡ true → (w.fine ≡ true) × ((r : ℕ) → w.room ≤ r → (q : ℕ) × ((made b w).1.room ≤ q) × (made b (roomed r w) ≡ ((made b w).0, roomed q (made b w).1, (made b w).2)))
+    go true e = absurd (cc e)
+    go false e = (e, λ r le. (r, le, refl))
+
+rows-keeps : (parts : Parts) (size : ℕ) (k : Sheet) (d : Drawn) → Keeps self (middle (List ℕ)) (λ w. with_rows parts size k w d)
+rows-keeps parts size k d =
+    unless self (middle (List ℕ)) (λ w. not d.2.fine) (λ w. (d.0, bad (marking w d.1), [])) _ (λ w e. cc e) (λ w r le is. is)
+      (then self self (middle (List ℕ)) (λ w. drawn_to w d.1 k.which d.2.at) _ (plain (λ w. drawn_to w d.1 k.which d.2.at) (λ w. refl) (λ w. refl) (λ w r. refl))
+        (behind-keeps parts.texts (size % (k.wide + 1)) d.2.text d.0))
+
+sheet-then-keeps : (parts : Parts) (size : ℕ) → Keeps (middle Sheet) (middle (List ℕ)) (with_sheet parts size)
+sheet-then-keeps parts size =
+    unless (middle Sheet) (middle (List ℕ)) (λ k. not k.2.fine) (λ k. (k.0, bad k.1, [])) _ (λ k e. cc e) (λ k r le is. is)
+      (λ k e. rows-keeps parts size k.2 (rows k.2.rows parts.drawn (replicate k.2.wide 0) k.2.wide k.2.pixel k.0 k.1.marks (blank (get k.1.places k.2.which))) k.1 e)
+
+illustrated-keeps : (parts : Parts) (size : ℕ) (f : Place) → Keeps self (middle (List ℕ)) (illustrated parts size f)
+unfolding illustrated
+illustrated-keeps parts size f = then self (middle Sheet) (middle (List ℕ)) (sheet parts.ends size f) _ (sheet-keeps parts.ends size f) (sheet-then-keeps parts size)
+
+-- ---- one stream after the other
+
+picture-then-keeps : (parts : Parts) (c : Cuts) (n : ℕ) (noted : Bool) (s : Place) → Keeps (middle (List ℕ)) third (with_picture parts c n noted s)
+picture-then-keeps parts c n noted s =
+    unless (middle (List ℕ)) third (λ i. not i.1.fine || over i.0) (λ i. (s, i.0, bad i.1)) _ (λ i e. cc e) (λ i r le is. is)
+      (λ i e.
+        let k = deflate-keeps i.2 c parts.rest n noted s i.1 e in
+        (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ (r : Place × Now). let b : Both = (r.0, i.0, r.1) in b) u.2)))
+
+text-keeps : (parts : Parts) (c : Cuts) (size n : ℕ) (noted : Bool) (s f : Place) → Keeps self third (with_text parts c size n noted s f)
+text-keeps parts c size n noted s f =
+    unless self third (λ w. over f || (ltb (length parts.texts) w.b || ltb (length parts.texts - w.b) size)) (λ w. (s, f, bad w)) _ (λ w e. cc e) (λ w r le is. is)
+      (λ w e.
+        let k = deflate-keeps (drop w.b (take (w.b + size) parts.texts)) c parts.rest n noted s w e in
+        (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ (r : Place × Now). let b : Both = (r.0, f, texted r.1 (w.b + size)) in b) u.2)))
+
+marking-keeps : (t : List ℕ) → Keeps self self (λ w. marking w t)
+marking-keeps t = plain (λ w. marking w t) (λ w. refl) (λ w. refl) (λ w r. refl)
+
+flag-keeps : (parts : Parts) (c : Cuts) (size n : ℕ) (noted : Bool) (s f : Place) (a : Bool × List ℕ) → Keeps self third (with_flag parts c size n noted s f a)
+flag-keeps parts c size n noted s f a =
+    either self third (λ w. a.0) _ _ (λ w r. refl)
+      (then self (middle (List ℕ)) third (λ w. illustrated parts size f (marking w a.1)) _
+        (then self self (middle (List ℕ)) (λ w. marking w a.1) _ (marking-keeps a.1) (illustrated-keeps parts size f)) (picture-then-keeps parts c n noted s))
+      (then self self third (λ w. marking w a.1) _ (marking-keeps a.1) (text-keeps parts c size n noted s f))
+
+charged-keeps : (took : ℕ) → Keeps self self (λ w. charged w took)
+charged-keeps took w e = (e, λ r le. (r - took, omega le, refl))
+
+notes-keep : (parts : Parts) (size n : ℕ) (noted : Bool) (s : Place) (c : Cutting) → Keeps self third (in_notes parts size n noted s c)
+notes-keep parts size n noted s c =
+    let a = walk (counted 4 4 c.1) c.0 in
+    unless self third (λ w. not c.2.fine) (λ w. (s, c.0, bad (marking w c.1))) _ (λ w e. cc e) (λ w r le is. is)
+      (then self self third (λ w. marking w c.1) _ (marking-keeps c.1)
+        (then self self third (λ w. charged w (length c.2.sizes % 67108864 * 16)) _ (charged-keeps (length c.2.sizes % 67108864 * 16)) (flag-keeps parts c.2 size n noted s a.place a.value)))
+
+notes-fine : (parts : Parts) (size n : ℕ) (noted : Bool) (s : Place) (c : Cutting) (w : Now) → (in_notes parts size n noted s c w).2.fine ≡ true → c.2.fine ≡ true
+notes-fine parts size n noted s c w = go c.2.fine
+  where
+    rest : Both
+    rest = let a = walk (counted 4 4 c.1) c.0 in with_flag parts c.2 size n noted s a.place a.value (charged (marking w c.1) (length c.2.sizes % 67108864 * 16))
+    refused : Both
+    refused = (s, c.0, bad (marking w c.1))
+    go : (b : Bool) → (cond (not b) refused rest).2.fine ≡ true → b ≡ true
+    go true e = refl
+    go false e = absurd (cc e)
+
+-- Pieces that had room have it still.
+fewer : (a b c d e : Bool) (room more x : ℕ) → room ≤ more → (a || (b || (c || (d || (e || ltb room x))))) ≡ false → (a || (b || (c || (d || (e || ltb more x))))) ≡ false
+fewer a b c d e room more x le is = grind_qf only (le, is)
+
+cuts-more : (most room more : ℕ) (f : Place) (t : List ℕ) → room ≤ more → (cuts most room f t).2.fine ≡ true → cuts most more f t ≡ cuts most room f t
+cuts-more most room more f t le = go v.0 (no_pieces most room v.1 v.2) refl
+  where
+    h : Read (ℕ × List ℕ)
+    h = walk (strategy t) f
+    s : Read (Bool × ℕ × ℕ × List ℕ)
+    s = walk (split h.value.1) h.place
+    v : Bool × ℕ × ℕ × List ℕ
+    v = s.value
+    one : Cutting
+    one = (s.place, v.3, record { how = h.value.0; gap = 0; sizes = []; fine = true })
+    none : Cutting
+    none = (s.place, v.3, record { how = h.value.0; gap = 0; sizes = []; fine = false })
+    many : Cutting
+    many = in_pieces h.value.0 v.1 v.2 s.place v.3
+    go : (a b : Bool) → no_pieces most room v.1 v.2 ≡ b → (cond (not a) one (cond b none many)).2.fine ≡ true → cond (not a) one (cond (no_pieces most more v.1 v.2) none many) ≡ cond (not a) one (cond b none many)
+    go false b is e = refl
+    go true true is e = absurd (cc e)
+    go true false is e = ap (λ (b : Bool). cond b none many) (fewer (ltb v.2 2) (ltb 67108863 v.2) (ltb v.1 4) (ltb 32 v.1) (ltb most ((v.2 - 1) * v.1)) room more (v.2 * 16) le is)
+
+deflated-keeps : (parts : Parts) (more : Bool) (size n : ℕ) (noted : Bool) (s f : Place) → Keeps self third (deflated parts more size n noted s f)
+unfolding deflated
+deflated-keeps parts true size n noted s f = λ w e.
+    let c : ℕ → Cutting = λ room. cuts (n - length w.out) room f w.marks in
+    let k = notes-keep parts size n noted s (c w.room) w e in
+    let fine = notes-fine parts size n noted s (c w.room) w e in
+    (k.0, λ r le. let u = k.1 r le in (u.0, u.1, ap (λ c. in_notes parts size n noted s c (roomed r w)) (cuts-more (n - length w.out) w.room r f w.marks le fine) ∙ u.2))
+deflated-keeps parts false size n noted s f =
+    then self self third (λ w. charged w (length whole.sizes % 67108864 * 16)) _ (charged-keeps (length whole.sizes % 67108864 * 16)) (text-keeps parts whole size n noted s f)
+
+noting-keeps : (m : Notes) → Keeps self self (λ w. noting w m)
+noting-keeps m = plain (λ w. noting w m) (λ w. refl) (λ w. refl) (λ w r. refl)
+
+reached-keeps : (rest : List ℕ) (n : ℕ) (noted : Bool) (s : Place) → Keeps self second (reached rest n noted s)
+unfolding reached
+reached-keeps rest n noted s w e =
+    let g = walk (streams.number 4 w.notes) s in
+    unless self second (λ w. over g.place) (λ w. (g.place, bad (noting w g.value.1))) _ (λ w e. cc e) (λ w r le is. is)
+      (then self self second (λ w. noting w g.value.1) _ (noting-keeps g.value.1)
+        (then self self second (between rest g.value.0 n noted) (λ u. let k = walk (streams.mode u.last u.notes) g.place in (k.place, made_by u k.value.0 k.value.1)) (between-keeps rest g.value.0 n noted)
+          (λ u e. (e, λ r le. (r, le, refl)))))
+      w e
+
+lzw-given : (end : ℕ) (x : Option (List ℕ)) → Keeps self self (with_lzw end x)
+lzw-given end None = λ w e. absurd (cc e)
+lzw-given end (Some x) = λ w e. (go (ltb (length x) 16) w.fine e, λ r le. (r, le, refl))
+  where
+    go : (a b : Bool) → cond a false b ≡ true → b ≡ true
+    go true b e = absurd (cc e)
+    go false b e = e
+
+lzw-keeps : (symbols : List ℕ) (h : Habits) (n : ℕ) → Keeps self self (of_lzw symbols h n)
+unfolding of_lzw
+lzw-keeps symbols h n =
+    unless self self (no_lzw symbols h n) bad _ never (λ w r le is. is)
+      (λ w e. lzw-given (w.c + h.size) (lzw.pack (drop w.c (take (w.c + h.size) symbols)) (bits_of w.out) h.every (255 - h.less % 4294967296) h.spare (n - length w.out)) w e)
+
+next-keeps : (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (s f : Place) → Keeps self third (next parts more n noted s f)
+unfolding next
+next-keeps parts more n noted s f =
+    then self second third (reached parts.rest n noted s) _ (reached-keeps parts.rest n noted s)
+      (unless second third (λ r. not r.1.fine || ltb 13 r.1.last) (λ r. (r.0, f, bad r.1)) _ (λ r e. cc e) (λ r q le is. is)
+        (either second third (λ r. eqb r.1.last 0) _ _ (λ r q. refl)
+          (λ r e.
+            let h = walk (streams.habits r.1.notes) r.0 in
+            let k = lzw-keeps parts.symbols h.value.0 n (noting r.1 h.value.1) e in
+            (k.0, λ q le. let u = k.1 q le in (u.0, u.1, ap (λ (w : Now). let b : Both = (h.place, f, w) in b) u.2)))
+          (λ r e. let z = walk (streams.number 5 r.1.notes) r.0 in deflated-keeps parts more z.value.0 n noted z.place f (noting r.1 z.value.1) e)))
+
+all-keeps : (k : ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) → Keeps third third (λ x. all_of_them k parts more n noted x.0 x.1 x.2)
+unfolding all_of_them
+all-keeps zero parts more n noted = λ x e. (e, λ r le. (r, le, refl))
+all-keeps (suc k) parts more n noted =
+    going third _ (λ x r. refl)
+      (then third third third (λ x. next parts more n noted x.0 x.1 x.2) _ (λ x e. next-keeps parts more n noted x.0 x.1 x.2 e) (all-keeps k parts more n noted))
+
+pub restore-more : (front : Front) (parts : Parts) (more noted : Bool) (holes : List ℕ) (n room most : ℕ) (x : List ℕ) → room ≤ most → restore front parts more noted holes n room ≡ Some x →
+    restore front parts more noted holes n most ≡ Some x
+unfolding restore
+restore-more front parts more noted holes n room most x le e = go (before r) refl e
+  where
+    r : Both
+    r = all front parts more n noted room
+    before : Both → Bool
+    before r = not r.2.fine || (over r.0 || ltb (length parts.rest) r.2.a)
+    last : Now → Now
+    last = between parts.rest (length parts.rest - r.2.a) n noted
+    was-fine : (a b : Bool) → (not a || b) ≡ false → a ≡ true
+    was-fine true b e = refl
+    was-fine false b e = absurd (cc e)
+    end-fine : (a : Bool) (y : Option (List ℕ)) (b : Bool) → cond (not a || b) None y ≡ Some x → a ≡ true
+    end-fine true y b e = refl
+    end-fine false y b e = absurd (cc e)
+    go : (b : Bool) → before r ≡ b → cond b None (ended front parts noted holes n (last r.2)) ≡ Some x →
+        cond (before (all front parts more n noted most)) None (ended front parts noted holes n (last_rest parts n noted (all front parts more n noted most).2)) ≡ Some x
+    go true is e = absurd (cc e)
+    go false is e =
+        let k = all-keeps (counts front) parts more n noted (start front.notes, start front.more, fresh parts.ends room) (was-fine r.2.fine (over r.0 || ltb (length parts.rest) r.2.a) is) in
+        let u = k.1 most le in
+        let l = between-keeps parts.rest (length parts.rest - r.2.a) n noted r.2 (end-fine (last r.2).fine (cond noted (closed (last r.2) parts.rest holes front.gone.rules) (Some (last r.2).out)) (not (eqb (length (last r.2).out) n)) e) in
+        let v = l.1 u.0 u.1 in
+        ap (λ (r : Both). cond (before r) None (ended front parts noted holes n (last_rest parts n noted r.2))) u.2
+          ∙ ap (λ b. cond b None (ended front parts noted holes n (last (roomed u.0 r.2)))) is
+          ∙ ap (λ w. ended front parts noted holes n w) v.2 ∙ e

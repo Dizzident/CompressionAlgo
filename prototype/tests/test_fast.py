@@ -45,10 +45,10 @@ def binary(tmp_path_factory):
     return build(tmp_path_factory.mktemp("fast") / "fast", "-march=native")
 
 
-@pytest.fixture(scope="session")
-def plain_binary(tmp_path_factory):
-    """Without the vector code, for an older processor, and without fused multiply-add: it must round alike."""
-    return build(tmp_path_factory.mktemp("plain") / "fast", "-march=x86-64-v3", "-ffp-contract=off", "-DDC_PLAIN")
+@pytest.fixture(scope="session", params=["halves", "plain"])
+def other_binary(request, tmp_path_factory):
+    """For an older processor, once with vectors of half the length, and once without the vector code and without fused multiply-add: both must round and choose alike."""
+    return build(tmp_path_factory.mktemp(request.param) / "fast", "-march=x86-64-v3", *(["-ffp-contract=off", "-DDC_PLAIN"] if request.param == "plain" else []))
 
 
 @pytest.fixture(scope="session")
@@ -61,6 +61,12 @@ def tight_binary(tmp_path_factory):
 def parted_binary(tmp_path_factory):
     """Codes even short data in many parts, which go on from copies of the predictor."""
     return build(tmp_path_factory.mktemp("parted") / "fast", "-march=native", "-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600", "-DCS_BAND=9000")
+
+
+@pytest.fixture(scope="session")
+def cutting_binary(tmp_path_factory):
+    """Cuts blocks of 24 KB on, for next to nothing, where the packer would do so from 3 MB on and to save 64 KB."""
+    return build(tmp_path_factory.mktemp("cutting") / "fast", "-march=native", "-DCU_EACH=(24<<10)", "-DCU_SURE=200")
 
 
 def test_the_sorting_library_keeps_to_its_memory(tmp_path):
@@ -1426,18 +1432,18 @@ def test_bwt_coders(binary, tmp_path, name, coder):
 
 # A file that one build made must come back from another, in both directions.
 @pytest.mark.parametrize("name", list(CASES))
-def test_other_build(binary, plain_binary, tmp_path, name):
+def test_other_build(binary, other_binary, tmp_path, name):
     data = CASES[name]
     src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
     src.write_bytes(data)
-    for one, other in ((binary, plain_binary), (plain_binary, binary)):
+    for one, other in ((binary, other_binary), (other_binary, binary)):
         subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
         subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
         assert back.read_bytes() == data
 
 
 @pytest.mark.parametrize("size", [1e4, 1e6, 1e7])
-def test_a_computed_column_on_other_builds(binary, plain_binary, tmp_path, size):
+def test_a_computed_column_on_other_builds(binary, other_binary, tmp_path, size):
     """The third column is the product of the first two, rounded. Its predictor computes with floats, and a build that rounds a product and a sum only once found other numbers than one that
     rounds twice: what one had packed couldn't be restored by the other. Found by the port to Rattle, with numbers of about 10^6."""
     draw = np.random.default_rng(3)
@@ -1445,7 +1451,7 @@ def test_a_computed_column_on_other_builds(binary, plain_binary, tmp_path, size)
     data = np.stack([a, b, np.round(a * b, 1)], axis=1).astype("<f8").tobytes()
     src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
     src.write_bytes(data)
-    for one, other in ((binary, plain_binary), (plain_binary, binary)):
+    for one, other in ((binary, other_binary), (other_binary, binary)):
         subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120)
         subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120)
         assert back.read_bytes() == data
@@ -1463,13 +1469,298 @@ def test_parts(binary, parted_binary, tmp_path, name):
         assert back.read_bytes() == data
 
 
-def test_long_program(binary, plain_binary, tmp_path):
+def files_that_come_again(size: int, seed: int = 4) -> bytes:
+    """Like an archive of programs: 60 files of 2 to 90 KB in any order, most of them several times, with a few bytes changed here and there."""
+    rng = random.Random(seed)
+    program = part_of_a_program("code") + part_of_a_program("a table")
+    files, out, length = [], [], 0
+    for _ in range(60):
+        n = rng.randrange(2000, 90_000)
+        at = rng.randrange(len(program) - n)
+        files.append(program[at:at + n])
+    while length < size:
+        f = bytearray(rng.choice(files))
+        for _ in range(rng.randrange(4)):
+            at = rng.randrange(len(f) - 40)
+            f[at:at + rng.randrange(1, 40)] = rng.randbytes(rng.randrange(1, 40))
+        out.append(bytes(f))
+        length += len(f)
+    return b"".join(out)[:size]
+
+
+def on(threads: int, *command) -> int:
+    return subprocess.run([str(c) for c in command], capture_output=True, timeout=300, env={**os.environ, "OMP_NUM_THREADS": str(threads)}).returncode
+
+
+def test_parts_are_told_of_each_other(binary, other_binary, tmp_path):
+    """Threads code long data in parts, and none sees what the others have, so what came again in another part was learned anew: this took 3.4 times as much on 16 threads as on
+    one, and 1.8 times on 3. Now the packer names those places. Any number of threads restores them."""
+    data = files_that_come_again(12_000_000)
+    (tmp_path / "in").write_bytes(data)
+    sizes = {}
+    for threads in (1, 3, 16):
+        assert not on(threads, binary, "c", tmp_path / "in", tmp_path / f"by {threads}")
+        sizes[threads] = (tmp_path / f"by {threads}").stat().st_size
+        for by, back in ((binary, 1), (other_binary, 2), (binary, 7), (other_binary, 16)):
+            assert not on(back, by, "d", tmp_path / f"by {threads}", tmp_path / "back")
+            assert (tmp_path / "back").read_bytes() == data, (threads, back)
+    assert sizes[3] < 1.02 * sizes[1] and sizes[16] < 1.2 * sizes[1], sizes
+    assert not on(16, other_binary, "c", tmp_path / "in", tmp_path / "other")
+    assert (tmp_path / "other").read_bytes() == (tmp_path / "by 16").read_bytes(), "another processor names other places"
+
+
+def test_damage_to_what_parts_are_told(parted_binary, tmp_path):
+    """A place that isn't there yet would make threads wait for each other for good, and one outside of all parts would be read. So each is looked at, and all numbers of threads
+    come to the same end."""
+    data = files_that_come_again(400_000)
+    (tmp_path / "in").write_bytes(data)
+    assert not on(16, parted_binary, "c", tmp_path / "in", tmp_path / "packed")
+    packed = (tmp_path / "packed").read_bytes()
+    rng = random.Random(9)
+    for _ in range(60):
+        bad = bytearray(packed)
+        for _ in range(rng.choice((1, 1, 3))):
+            bad[rng.randrange(12, len(bad))] ^= 1 << rng.randrange(8)
+        (tmp_path / "damaged").write_bytes(bad)
+        ends = [on(threads, parted_binary, "d", tmp_path / "damaged", tmp_path / "out") for threads in (1, 3, 16)]
+        assert ends == [1] * 3, ends
+
+
+def test_parts_take_the_memory_that_the_block_names(binary, tmp_path):
+    """All parts that are told of each other are open at once, each with a predictor of its own, even on one thread. That isn't within the 6 bytes for each byte that all paths may take."""
+    (tmp_path / "in").write_bytes(files_that_come_again(66_000_000))                       # 3 blocks, of 22 MB
+    assert not on(16, binary, "c", tmp_path / "in", tmp_path / "packed")
+    packed, at, named = (tmp_path / "packed").read_bytes(), 4, []
+
+    def number():
+        nonlocal at
+        v = shift = 0
+        while True:
+            at += 1
+            v |= (packed[at - 1] & 127) << shift
+            shift += 7
+            if packed[at - 1] < 128:
+                return v
+
+    number()
+    for _ in range(number()):
+        size, mib = number(), number()
+        named.append(mib)
+        at += size
+    ask = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
+    r = subprocess.run([sys.executable, "-I", "-c", ask, binary, "d", tmp_path / "packed", tmp_path / "back"], env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True,
+                       check=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == (tmp_path / "in").read_bytes()
+    assert int(r.stdout) >> 10 <= max(named) <= 700, (r.stdout, named)
+
+
+def test_a_cut_stream_that_comes_twice(binary, tmp_path):
+    """Packed streams are opened where they are whole, and what lies between them is packed by itself. Here the first copy lacks its beginning, so only the second was opened, and nobody
+    saw that it was the first one again: 1,206,662 bytes, for 1,300,000. Found while the packer was ported to Rattle."""
+    stream = zlib.compress(some_words(random.Random(5), 400_000), 6)[:700_000]
+    data = (stream * 2)[100_000:]
+    (tmp_path / "in").write_bytes(data)
+    assert not on(4, binary, "c", tmp_path / "in", tmp_path / "packed") and not on(1, binary, "d", tmp_path / "packed", tmp_path / "back")
+    assert (tmp_path / "back").read_bytes() == data
+    assert (tmp_path / "packed").stat().st_size < 705_000
+
+
+def test_curves_that_come_again_far_away(binary, tmp_path):
+    """Numbers and pictures are foretold from what is next to them. Tables of curves in a program came again some 100 KB away, which the windows that chose didn't show, and took twice what they do as bytes."""
+    draw = np.random.default_rng(12)
+    def table():
+        rows = int(draw.integers(200, 400))                  # all of the same height would be a film
+        steps = np.cumsum(draw.normal(0, 3, (rows, 256)), axis=1) + np.cumsum(draw.normal(0, 2, (rows, 1)), axis=0)
+        return np.clip(128 + steps, 0, 255).astype(np.uint8).tobytes()
+    tables = [table() for _ in range(5)]
+    data = b"".join(tables[k] for k in (0, 1, 2, 3, 4, 2, 0, 4, 1, 3, 0, 2))
+    (tmp_path / "in").write_bytes(data)
+    assert not on(4, binary, "c", tmp_path / "in", tmp_path / "packed") and not on(1, binary, "d", tmp_path / "packed", tmp_path / "back")
+    assert (tmp_path / "back").read_bytes() == data
+    (tmp_path / "in").write_bytes(b"".join(tables))
+    assert not on(4, binary, "c", tmp_path / "in", tmp_path / "once")
+    once, all_ = (tmp_path / "once").stat().st_size, (tmp_path / "packed").stat().st_size
+    assert all_ < once * 1.3, (once, all_)
+
+
+def test_a_picture_whose_rows_are_as_they_are(binary, tmp_path):
+    """Half of the PNG files on one system undo nothing: way 0 before each row. Those weren't taken for pictures, so the photo inside was packed like any bytes. Found by the port to Rattle."""
+    draw, wide, high = np.random.default_rng(6), 480, 360
+    y, x = np.mgrid[:high, :wide]
+    photo = np.stack([128 + 60 * np.sin(x / (31 + 7 * c)) * np.cos(y / (23 + 5 * c)) + 25 * np.sin((x + y) / 11) for c in range(3)], axis=2) + draw.normal(0, 1.5, (high, wide, 1))
+    pixels = np.clip(photo, 0, 255).astype(np.uint8).reshape(high, -1)
+    (tmp_path / "bare").write_bytes(pixels.tobytes())
+    (tmp_path / "in").write_bytes(b"before" + zlib.compress(np.concatenate([np.zeros((high, 1), np.uint8), pixels], axis=1).tobytes(), 9) + b"behind")
+    size = {}
+    for name in ("bare", "in"):
+        assert not on(4, binary, "c", tmp_path / name, tmp_path / "packed") and not on(1, binary, "d", tmp_path / "packed", tmp_path / "back")
+        assert (tmp_path / "back").read_bytes() == (tmp_path / name).read_bytes()
+        size[name] = (tmp_path / "packed").stat().st_size
+    assert size["in"] < size["bare"] + 2000, size
+
+
+@pytest.mark.parametrize("name", [n for n in CASES if len(CASES[n]) >= 24 << 10])
+def test_cut_into_pieces(binary, cutting_binary, tmp_path, name):
+    """Where a block is cut is up to the packer: any other version restores it."""
+    (tmp_path / "in").write_bytes(CASES[name])
+    subprocess.run([cutting_binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == CASES[name]
+
+
+def number_at(b: bytes, at: int):
+    v = shift = 0
+    while True:
+        v, shift, at = v | (b[at] & 127) << shift, shift + 7, at + 1
+        if b[at - 1] < 128:
+            return v, at
+
+
+def way(packed: Path):
+    """The first way that a file of one block was packed in, and what follows."""
+    b = packed.read_bytes()
+    assert b[:4] == b"FST5"
+    _, at = number_at(b, 4)
+    return b[at + 4], b[at + 5:]
+
+
+def part_of_a_program(kind: str) -> bytes:
+    rng = random.Random(3)
+    if kind == "code":
+        return calls("arm64", 1_600_000)
+    if kind == "a table":
+        return b"".join(struct.pack("<IIHH", i * 24 + rng.randrange(20), rng.randrange(1 << 14) * 8, rng.randrange(40), 1 << rng.randrange(5)) for i in range(140_000))
+    words = [bytes(rng.choice(b"etaoinshrdlu") for _ in range(rng.randrange(4, 12))) for _ in range(3000)]
+    return b"".join(b"_ZN%d%s%d%sEv\0" % (len(a), a, len(b), b) for a, b in ((rng.choice(words), rng.choice(words)) for _ in range(70_000)))
+
+
+@pytest.mark.parametrize("first, second", [("code", "a table"), ("a table", "names"), ("names", "code")])
+def test_unlike_parts_are_packed_apart(binary, other_binary, tmp_path, first, second):
+    """As one block they got one predictor for both. Every build cuts at the same place.
+    Pieces come one after the other, so on several threads they would take longer than one block does: there it isn't cut."""
+    alone_on = {t: {**os.environ, "OMP_NUM_THREADS": str(t)} for t in (1, 8)}
+    parts = [part_of_a_program(first), part_of_a_program(second)]
+    alone = 0
+    for part in parts:
+        (tmp_path / "in").write_bytes(part)
+        subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300, env=alone_on[1])
+        alone += (tmp_path / "packed").stat().st_size
+    (tmp_path / "in").write_bytes(b"".join(parts))
+    for b, name in ((binary, "packed"), (other_binary, "other")):
+        subprocess.run([b, "c", tmp_path / "in", tmp_path / name], check=True, capture_output=True, timeout=600, env=alone_on[1])
+    assert (tmp_path / "packed").read_bytes() == (tmp_path / "other").read_bytes()
+    assert way(tmp_path / "packed")[0] == 26, "packed as one"
+    assert (tmp_path / "packed").stat().st_size < alone * 1.005
+    subprocess.run([other_binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=600)
+    assert (tmp_path / "back").read_bytes() == b"".join(parts)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=600, env=alone_on[8])
+    assert way(tmp_path / "packed")[0] != 26, "cut, though eight threads have to wait for each other then"
+    subprocess.run([other_binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=600)
+    assert (tmp_path / "back").read_bytes() == b"".join(parts)
+
+
+def some_words(rng, n: int, words=[]) -> bytes:
+    if not words:
+        words += [bytes(rng.choice(b"etaoinshrdlu") for _ in range(rng.randrange(3, 9))) for _ in range(4000)]
+    return b" ".join(rng.choice(words) for _ in range(n))
+
+
+def test_unlike_parts_with_packed_streams_are_packed_apart(binary, tmp_path):
+    """Streams are opened piece by piece. When that came first, one stream in 32 MB was enough, and nothing was cut: a part of an archive took 20% more."""
+    rng = random.Random(8)
+    data = part_of_a_program("names") + b"".join(zlib.compress(some_words(rng, 3000), 6) for _ in range(6)) + part_of_a_program("code")
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert way(tmp_path / "packed")[0] == 26 and (tmp_path / "packed").stat().st_size < 805_877 * .93       # that is what it took as one
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+
+
+@pytest.mark.parametrize("before, behind", [(0, 0), (0, 40_000), (40_000, 0)])
+def test_no_cut_within_a_packed_stream(binary, cutting_binary, tmp_path, before, behind):
+    """The first part of the stream is one line over and over, so its bytes are unlike those that follow. Cut there, the rest couldn't be opened, and all took up to 54% more."""
+    rng = random.Random(8)
+    table = part_of_a_program("a table")[:40_000]
+    data = table[:before] + zlib.compress((some_words(rng, 150) + b"\n") * 2000 + some_words(rng, 30_000), 6) + table[:behind]
+    (tmp_path / "in").write_bytes(data)
+    for b, name in ((binary, "whole"), (cutting_binary, "cut")):
+        subprocess.run([b, "c", tmp_path / "in", tmp_path / name], check=True, capture_output=True, timeout=300)
+        subprocess.run([binary, "d", tmp_path / name, tmp_path / "back"], check=True, capture_output=True, timeout=300)
+        assert (tmp_path / "back").read_bytes() == data
+    assert (tmp_path / "cut").stat().st_size < (tmp_path / "whole").stat().st_size * 1.01
+
+
+def test_two_windows_do_not_decide_for_long_data(binary, tmp_path):
+    """From 8 MB on, two windows were coded both ways to foresee what suits all of it. Here they lie in lists of names, and the rest is records: those made sorting look better, and one
+    archive of 32 MB took 25% more. What isn't text goes to the predictor now, which did better on 110 of 110 long files and parts of archives."""
+    names, records = part_of_a_program("names"), part_of_a_program("a table")
+    data = bytearray((records * 6)[:9_000_000])
+    for k in (1, 5):
+        at = len(data) * k // 8 - 60_000
+        data[at:at + 230_000] = names[k // 5 * 230_000:][:230_000]
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "packed").stat().st_size < 1_027_560 * .95                    # what it took by sorting
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+
+
+def test_a_stream_right_behind_a_cut_is_opened(binary, tmp_path):
+    """The bytes change where the stream begins, and the best cut by them was a few bytes behind that. Then the stream couldn't be opened, and one archive took 23% more."""
+    rng = random.Random(8)
+    stream = zlib.compress(some_words(rng, 900_000), 6)
+    data = part_of_a_program("a table") + b"\x1f\x8b\x08\0\0\0\0\0\2\3" + stream[2:-4] + bytes(8)
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "packed").stat().st_size < len(stream) * .9
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+
+
+def test_sentences_that_come_back_are_not_parted(binary, tmp_path):
+    """What the messages of a program say in four languages, each behind the English ones. The letters of each language are others, and that made a cut look good. But then all the
+    English was learned twice: such archives took up to 35% more."""
+    rng = random.Random(8)
+    english = [some_words(rng, rng.randrange(5, 30)) for _ in range(9000)]
+    data = bytearray()
+    for first in (0x80, 0xA0, 0xC0, 0xE0):
+        words = [bytes(rng.randrange(first, first + 12) for _ in range(rng.randrange(3, 9))) for _ in range(2000)]
+        for e in english:
+            data += e + b"\0" + b" ".join(rng.choice(words) for _ in range(rng.randrange(2, 9))) + b"\0"
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    assert way(tmp_path / "packed")[0] != 26, "cut"
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+
+
+@pytest.mark.parametrize("stray", [0, .6])
+def test_targets_called_from_far_apart_are_found(binary, tmp_path, stray):
+    """20,000 functions, each called two or three times from anywhere in 3 MB. A sample of windows saw nearly all of them once, so nothing seemed to repeat. And no other
+    byte may be taken for one that stands before a distance, though by chance some look a little like it."""
+    rng = random.Random(5)
+    n = 3_000_000
+    b = bytearray(program(n, 5, 4).replace(b"\xe8", b"\xe9"))
+    starts = [rng.randrange(n) for _ in range(20_000)]
+    at = 0
+    while (at := at + 5 + rng.randrange(80)) + 5 <= n:
+        b[at:at + 5] = b"\xe8" + (rng.randbytes(4) if rng.random() < stray else struct.pack("<i", rng.choice(starts) - at - 5))
+    (tmp_path / "in").write_bytes(b)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    path, rest = way(tmp_path / "packed")
+    assert path == 8 and rest[:4] == bytes([4, 0, 1, 0])                   # 4 bytes, the low one first
+    assert [c for c in range(256) if rest[5 + (c >> 3)] >> (c & 7) & 1] == [0xE8]
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == b
+
+
+def test_long_program(binary, other_binary, tmp_path):
     """Over 2 MB the byte predictor has larger tables, and is coded in parts. Programs are what it is for: here, the two builds themselves."""
-    data = binary.read_bytes() + plain_binary.read_bytes()
+    data = binary.read_bytes() + other_binary.read_bytes()
     assert len(data) > 3 << 20
     src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
     src.write_bytes(data)
-    for one, other, pack, unpack in ((binary, plain_binary, 1, 16), (plain_binary, binary, 16, 1)):
+    for one, other, pack, unpack in ((binary, other_binary, 1, 16), (other_binary, binary, 16, 1)):
         subprocess.run([str(one), "c", str(src), str(packed)], check=True, capture_output=True, timeout=120, env=dict(os.environ, OMP_NUM_THREADS=str(pack)))
         subprocess.run([str(other), "d", str(packed), str(back)], check=True, capture_output=True, timeout=120, env=dict(os.environ, OMP_NUM_THREADS=str(unpack)))
         assert back.read_bytes() == data
@@ -1968,7 +2259,7 @@ def test_long_narrow_picture_in_a_short_stream(binary, tmp_path):
     assert back.read_bytes() == data
 
 
-def test_streams_on_other_builds(binary, plain_binary, tmp_path):
+def test_streams_on_other_builds(binary, other_binary, tmp_path):
     """Runs that begin right before a block's end, in streams packed without matches. There the vector code could take a match that
     doesn't exist, and the plain code didn't, so 1 in 7 of these didn't come back on a processor of the other kind. Found by the port to Rattle."""
     for seed in range(80):
@@ -1977,8 +2268,8 @@ def test_streams_on_other_builds(binary, plain_binary, tmp_path):
             plain += bytes(min(255, int(rng.expovariate(0.03))) for _ in range(rng.randint(60, 300))) + bytes([rng.randrange(256)]) * rng.randint(40, 90)
         packer = zlib.compressobj(9, zlib.DEFLATED, -15, rng.randint(1, 3), zlib.Z_HUFFMAN_ONLY)
         (tmp_path / "in").write_bytes(packer.compress(plain) + packer.flush())
-        assert forge.fault(str(binary), tmp_path / "in", 20, str(plain_binary)) == "", seed
-        assert forge.fault(str(plain_binary), tmp_path / "in", 20, str(binary)) == "", seed
+        assert forge.fault(str(binary), tmp_path / "in", 20, str(other_binary)) == "", seed
+        assert forge.fault(str(other_binary), tmp_path / "in", 20, str(binary)) == "", seed
 
 
 def test_nearest_match_is_not_itself(binary, tmp_path):
@@ -2011,15 +2302,15 @@ def test_records_of_a_head_alone(binary, tmp_path):
         assert forge.fault(str(binary), tmp_path / "in", 20) == "", n
 
 
-def test_variations(binary, plain_binary):
+def test_variations(binary, other_binary):
     """Pieces of all the cases above, cut and damaged, on both builds. `python fast/forge.py` runs far more of them."""
     assert forge.run(str(binary), 100, 102, limit=30, kind="varied") == []
-    assert forge.run(str(binary), 60, 103, limit=30, other=str(plain_binary), kind="chained") == []
-    assert forge.run(str(binary), 120, 81, limit=30, other=str(plain_binary), kind="linked") == []
+    assert forge.run(str(binary), 60, 103, limit=30, other=str(other_binary), kind="chained") == []
+    assert forge.run(str(binary), 120, 81, limit=30, other=str(other_binary), kind="linked") == []
     for kind in "printed", "spelled", "two_bytes", "cosines":
-        assert forge.run(str(binary), 80, 33, limit=30, other=str(plain_binary), kind=kind) == []
+        assert forge.run(str(binary), 80, 33, limit=30, other=str(other_binary), kind=kind) == []
     # An early version changed words that lie across each other in an order that couldn't be undone, and lost two of these.
-    assert forge.run(str(binary), 120, 71, limit=30, other=str(plain_binary), kind="calls") == []
+    assert forge.run(str(binary), 120, 71, limit=30, other=str(other_binary), kind="calls") == []
 
 
 @pytest.mark.parametrize("after", [False, True])
@@ -2501,6 +2792,110 @@ def test_pieces_that_no_stream_has(binary, tmp_path, what):
         assert r.returncode == 0 and (tmp_path / "back").read_bytes() == (tmp_path / "in").read_bytes(), r
     else:
         assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "back").exists(), r
+
+
+@pytest.mark.parametrize("size", [3_000, 300_000], ids=["one block", "several"])
+def test_check_after_packing(tmp_path, size):
+    """`c --check` restores what it packed in another process, and keeps it only if that gives the file again. The second packer here has a fault: it packs one wrong byte."""
+    data = (sentences(size) * 2)[:size].encode()
+    (tmp_path / "in").write_bytes(data)
+    good = build(tmp_path / "good", "-march=native", "-w", "-DFILE_BLOCK=65536")
+    text = (FAST / "blocks.h").read_text()
+    for old, new in [("        compress(in, n, &out, NULL);\n", "        in[n / 2] ^= 1;\n        compress(in, n, &out, NULL);\n"),
+                     ("            sums[k] = pack(in, m, p, &b, NULL);\n", "            in[m / 2] ^= k == 2;\n            sums[k] = pack(in, m, p, &b, NULL);\n")]:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    shutil.copytree(FAST, tmp_path / "src", ignore=lambda d, names: [n for n in names if not n.endswith((".c", ".h"))])
+    (tmp_path / "src" / "blocks.h").write_text(text)
+    bad = build(tmp_path / "bad", "-march=native", "-w", "-DFILE_BLOCK=65536", source=tmp_path / "src" / "fast.c")
+
+    def pack(engine, *args):
+        return subprocess.run([engine, "c", *args], capture_output=True, timeout=120, text=True, cwd=tmp_path)
+
+    assert pack(good, "in", "plain").returncode == 0 and pack(good, "--check", "in", "packed").returncode == 0
+    packed = (tmp_path / "packed").read_bytes()
+    assert packed == (tmp_path / "plain").read_bytes()
+    assert pack(good, "--check", "in", "split", "1024").returncode == 0
+    names = sorted(tmp_path.glob("split.*"))
+    assert b"".join(n.read_bytes() for n in names) == packed
+    before = set(tmp_path.iterdir())
+    assert pack(bad, "in", "wrong").returncode == 0                # it says that all is well
+    assert (tmp_path / "wrong").read_bytes() != packed
+    for args in [("packed",), ("new",), ("other", "1024")]:
+        r = pack(bad, "--check", "in", *args)
+        assert r.returncode == 1 and "doesn't give this file again" in r.stderr, r
+    assert (tmp_path / "packed").read_bytes() == packed            # the older one is still there, and nothing else is left
+    assert set(tmp_path.iterdir()) == before | {tmp_path / "wrong"}
+    assert "can be checked" in pack(good, "--check", "in", "/dev/null").stderr
+
+
+def test_records_with_empty_strings(binary, tmp_path):
+    """An empty string of a record takes one byte, and restoring took another 12 for it, which nobody counted: a block of 32 MiB that said 224 MiB took 283. No made-up packed file is
+    needed for that. Found by reading for the port to Rattle."""
+    rng = random.Random(1)
+    fields = 94
+    pool = [bytes([k]) + bytes(rng.choices(range(97, 123), k=k)) for k in (1, 2, 3) for _ in range(300)]
+    own = [rng.sample(pool, 60) for _ in range(fields)]
+    block = bytearray()
+    while len(block) < 1 << 24:
+        kind = 7 if rng.random() < 0.45 else 8 + rng.randrange(2)
+        if kind == 7:
+            body = b"".join(o[int(60 * rng.random() ** 2)] if rng.random() < 0.93 else rng.choice(pool) for o in own)
+        else:
+            body = bytes(kind % 2 * (fields - 1)) + rng.choice(pool) + bytes((1 - kind % 2) * (fields - 1))
+        block += bytes([kind]) + struct.pack("<H", len(body)) + body
+    (tmp_path / "in").write_bytes(block)
+    # On one thread, since each part more takes a predictor of its own, which is counted and has a test of its own
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300, env={**os.environ, "OMP_NUM_THREADS": "1"})
+    # the version before needs 194,000 here, and this one 120,000
+    r = subprocess.run(["bash", "-c", 'ulimit -v 155000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "back"], capture_output=True, timeout=300, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    assert r.returncode == 0 and (tmp_path / "back").read_bytes() == block, r
+
+
+def test_large_picture_that_is_nearly_empty(binary, tmp_path):
+    """The packer held the squares of the first color against a limit, and restoring those of all three. The limit went by the bytes, so a scanned page of 22 million pixels, whose colors
+    begin in passes of their own, was packed without a complaint and never came back. Found by the port to Rattle."""
+    picture = in_passes(330, 330, script=APART, grain=0, least=60, change=lambda b: b * (np.arange(len(b))[:, None] % 33_000 < 40))
+    assert 4 * 330 * 330 < len(picture) / 2 + (1 << 19) < 6 * 330 * 330
+    (tmp_path / "in").write_bytes(picture)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "packed").stat().st_size < len(picture) / 50              # as numbers, so that it says something
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "out").read_bytes() == picture
+
+
+def test_pieces_count_as_memory(binary, tmp_path):
+    """Each block says how much memory it takes, and as many are restored at once as fit into 2 GB together. A stream in pieces of one byte takes 40 bytes for each of them, and these
+    weren't counted: such a block said 289 MiB and took 427. Found by reading for the port to Rattle. The packer here is built to write such a file, as the one before did."""
+    text = (FAST / "fast.c").read_text()
+    for old, new in [("CUT_MEAN = 64", "CUT_MEAN = 0"), ("+ pieces * (int64_t)sizeof(CutPiece) + (rules ? ", "+ (0 ? ")]:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    (tmp_path / "other.c").write_text(text)
+    other = build(tmp_path / "other", "-march=native", "-w", f"-I{FAST}", source=tmp_path / "other.c")
+    rng = random.Random(5)
+    words = [bytes(rng.randrange(97, 123) for _ in range(rng.randrange(3, 9))) for _ in range(5000)]
+    block = bytearray()
+    for k in range(40):                                            # with numbers that follow from the streams, so that each run between them is noted
+        body = b" ".join(rng.choice(words) for _ in range(300))
+        s = deflate(body, 6)
+        block += b"entry %d" % k + s + b"PK\x07\x08" + struct.pack("<III", zlib.crc32(body), len(s), len(body))
+    long = deflate(b" ".join(rng.choice(words) for _ in range(2_100_000)), 6)
+    mark, first = bytes([1, 0xAB, 0xCD, 0xEF]), 8000
+    pieces = np.empty((len(long) - first, 5), dtype=np.uint8)
+    pieces[:, :4], pieces[:, 4] = list(mark), np.frombuffer(long[first:], dtype=np.uint8)
+    block += b"a long one" + mark + long[:first] + pieces.tobytes()
+    assert 30 << 20 < len(block) < 1 << 25
+    block += rng.randbytes((1 << 25) - len(block))
+    (tmp_path / "in").write_bytes(bytes(block) * 2)
+    subprocess.run([other, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "packed").stat().st_size < 10_000_000       # so the pieces were joined
+    r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], capture_output=True, timeout=300, text=True)
+    assert r.returncode == 1 and not (tmp_path / "back").exists(), r
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == (tmp_path / "in").read_bytes()
 
 
 @pytest.mark.parametrize("length", [(1 << 30) + 1, 1 << 31, 1 << 34, 1 << 40, (1 << 63) - 1])

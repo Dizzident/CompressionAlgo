@@ -2,8 +2,11 @@
 #![total]
 
 //! Path 4: `bwt_decode` of `prototype/fast/fast.c`. A number in front says whether the data was sorted (0 to 2), or coded by its last bytes with
-//! one of five lists of contexts (3 to 7), or that from the end to the start (8 to 12).
+//! one of five lists of contexts (3 to 7), or that from the end to the start (8 to 12). `by_last` writes what is coded by last bytes, and
+//! `by_sorting` sorted data.
 
+use arranged::Order;
+use blocks::{join, put_number};
 use reading::next;
 
 ghost { from native.List use drop };
@@ -35,4 +38,29 @@ pub fn restore(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)>
     }
     let (d, i) = parted::restore(r, i, n, (mode as usize - 3) % 5)?;
     Some((if mode > 7 { turned(d) } else { d }, i))
+}
+
+/// d sorted, read as it is, by columns or by fields. `None` if the order can't be: columns of no width, or wider than 64 KB and the data.
+pub fn by_sorting(d: &[u8], order: Order) -> Option<Vec<u8>>
+    ensures { (w : List ℕ) → result ≡ Some w → (tail : List ℕ) → specs.restore (length d.now) (w ++ tail) ≡ Some (d.now, tail) }
+{
+    arranged::pack(d, order)
+}
+
+/// d by its last bytes, in one of 10 ways: with one of the five lists of contexts from the start, or from the end. In parts for so many threads
+/// that restore it.
+pub fn by_last(d: &[u8], way: usize, jobs: usize) -> Vec<u8>
+    requires { (length d.now < 2147483648) × (way < 10) }
+    ensures back { (tail : List ℕ) → specs.restore (length d.now) (result ++ tail) ≡ Some (d.now, tail) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, way as u64 + 3);
+    if way < 5 {
+        join(&mut out, &parted::pack(d, way, jobs));
+    } else {
+        let mut t: Vec<u8> = Vec::new();
+        join(&mut t, d);
+        join(&mut out, &parted::pack(&turned(t), way - 5, jobs));
+    }
+    out
 }

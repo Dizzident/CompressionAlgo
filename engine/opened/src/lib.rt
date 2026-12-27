@@ -1,0 +1,594 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data that holds packed streams, as `open_decode` of `prototype/fast/fast.c` restores it. What lies between the streams, the texts of those of deflate, and the symbols of
+//! those of LZW were packed by other paths, each by itself, and so were the pictures whose rows a program had stored as differences. Here the streams are packed again from their
+//! texts and from notes, and everything is put where it was.
+
+mod header;
+
+use blocks::join;
+use choices::{counted, even, several, Source};
+use holes::{fill, Rules};
+use lists::{at32, at8, put32, put8};
+use streams::reads::{habits, mode, number, stream};
+use streams::{packer, Habits, Notes};
+use sums::checksum;
+
+pub use header::{front, Front, Gone};
+
+ghost { from Rattle.choices.specs use Reads, place };
+ghost { from native.List use length, replicate };
+
+/// No amount is so large, so each limit refuses it.
+pub const NONE: u64 = 1099511627776;
+/// More than the blocks of any stream.
+pub const BLOCKS: usize = 1099511627776;
+
+/// What other paths packed. The pictures stand one behind the other.
+#[derive(Drop)]
+pub struct Parts {
+    pub rest: Vec<u8>, // what stands between the streams
+    pub texts: Vec<u8>, // of deflate's streams, but without the pictures
+    pub symbols: Vec<u8>, // of LZW's
+    pub drawn: Vec<u8>, // the pictures
+    pub ends: Vec<u32>, // where each picture ends
+}
+
+/// What is there so far.
+#[derive(Drop)]
+pub struct Now {
+    pub out: Vec<u8>,
+    pub a: usize, // how much of the rest was taken
+    pub b: usize, // of the texts
+    pub c: usize, // of the symbols
+    pub last: u32, // which packer made the last stream
+    pub notes: Notes,
+    pub marks: Vec<u16>, // counters: 5 for flags, 4 times 64 for amounts, 6 times 8 for the ways of rows
+    pub places: Vec<u32>, // how far each picture was taken
+    pub wides: Vec<u32>, // how long its rows are, or 0 while that isn't known
+    pub pixels: Vec<u32>, // how many bytes a pixel has
+    pub known: Vec<u32>, // of each stream the checksum of its text, its length, and that of its text
+    pub runs: Vec<u32>, // where the rest went: from, to, and how much
+    pub room: u64, // how many bytes such notes may still take, by what they take in C
+    pub fine: bool,
+}
+
+/// How a stream lies in the data.
+#[derive(Drop)]
+pub struct Cuts {
+    pub how: u32, // the strategy of its packer
+    pub gap: usize, // what stands between two of its pieces
+    pub sizes: Vec<u32>, // of its pieces, or none if it is whole
+    pub fine: bool,
+}
+
+/// Which picture comes next, and how many rows of it.
+#[derive(Drop)]
+pub struct Sheet {
+    pub which: usize,
+    pub wide: usize,
+    pub pixel: usize,
+    pub rows: usize,
+    pub fine: bool,
+}
+
+/// The rows of a picture as they were stored.
+#[derive(Drop)]
+pub struct Drawing {
+    pub text: Vec<u8>,
+    pub last: usize, // the way of the last row
+    pub at: usize, // the next row
+    pub fine: bool,
+}
+
+// ---- the notes about pieces and pictures
+
+/// A number below 2^33.
+fn amount(f: &mut Source<'_>, t: &mut Vec<u16>, ctx: usize) -> u64
+    requires { ctx < 4 }
+    ensures { Reads (specs.amount ctx t.old) f.old f.new (result, t.new) }
+{
+    let k = several(f, t, 5 + ctx * 64, 6, 4) - 64;
+    if k > 33 {
+        NONE
+    } else if k == 0 {
+        0
+    } else {
+        even(f, 1, k as u32 - 1)
+    }
+}
+
+/// The strategy of the packer.
+fn strategy(f: &mut Source<'_>, t: &mut Vec<u16>) -> u32
+    ensures { Reads (specs.strategy t.old) f.old f.new (result, t.new) }
+{
+    if counted(f, t, 2, 4) {
+        if counted(f, t, 3, 4) { 2 } else { 1 }
+    } else {
+        0
+    }
+}
+
+/// Whether the stream lies in pieces, and then what is between them, and how many there are.
+fn split(f: &mut Source<'_>, t: &mut Vec<u16>) -> (bool, u64, u64)
+    ensures { Reads (specs.split t.old) f.old f.new (result.0, result.1, result.2, t.new) }
+{
+    if !counted(f, t, 0, 4) {
+        return (false, 0, 0);
+    }
+    let gap = amount(f, t, 0);
+    let count = amount(f, t, 1);
+    (true, gap % 4294967296, count)
+}
+
+/// How long the next piece is.
+fn size(f: &mut Source<'_>, t: &mut Vec<u16>, last: u64) -> u64
+    ensures { Reads (specs.size last t.old) f.old f.new (result, t.new) }
+{
+    if counted(f, t, 1, 4) { last } else { amount(f, t, 2) }
+}
+
+/// How long the pieces are, or `false` if that can't be.
+fn sizes(f: &mut Source<'_>, t: &mut Vec<u16>, all: &mut Vec<u32>, count: usize) -> bool
+    ensures { (place f.new, t.new, all.new, result) ≡ specs.sizes count types.NONE (place f.old) t.old all.old }
+{
+    let mut last = NONE;
+    let mut k = count;
+    while k > 0 {
+        k -= 1;
+        if f.over() {
+            return false;
+        }
+        last = size(f, t, last);
+        if last >= 4294967296 {
+            return false;
+        }
+        all.push(last as u32);
+    }
+    true
+}
+
+/// `most` is how many bytes are left for the stream and what stands between its pieces, and `room` how many the notes of pieces may take, 16 for each.
+fn cuts(f: &mut Source<'_>, t: &mut Vec<u16>, most: usize, room: u64) -> Cuts
+    ensures { (place f.new, t.new, result) ≡ specs.cuts most room (place f.old) t.old }
+{
+    let how = strategy(f, t);
+    let (many, gap, count) = split(f, t);
+    let mut all = Vec::new();
+    if !many {
+        return Cuts { how, gap: 0, sizes: all, fine: true };
+    }
+    if count < 2 || count > 67108863 || gap < 4 || gap > 32 || (count - 1) * gap > most as u64 || count * 16 > room {
+        return Cuts { how, gap: 0, sizes: all, fine: false };
+    }
+    let fine = sizes(f, t, &mut all, count as usize);
+    Cuts { how, gap: gap as usize, sizes: all, fine }
+}
+
+/// Which picture, how long its rows are, and how many bytes a pixel has. A picture says the latter two only when it comes for the first time.
+fn picture(f: &mut Source<'_>, w: &mut Now) -> (u64, u64, u64)
+    ensures { Reads (specs.picture w.old) f.old f.new (result.0, result.1, result.2, w.new) }
+{
+    let k = amount(f, &mut w.marks, 3);
+    let wide = at32(&w.wides, k as usize) as u64;
+    if wide > 0 {
+        return (k, wide, at32(&w.pixels, k as usize) as u64);
+    }
+    let wide = amount(f, &mut w.marks, 2);
+    let pixel = amount(f, &mut w.marks, 0);
+    (k, wide, pixel % 4294967296)
+}
+
+/// How many rows of it the next text of `size` bytes has.
+fn sheet(f: &mut Source<'_>, w: &mut Now, ends: &[u32], size: u64) -> Sheet
+    ensures { (place f.new, w.new, result) ≡ specs.sheet ends.now size (place f.old) w.old }
+{
+    let (k, wide, pixel) = picture(f, w);
+    let rows = size / (wide % 2199023255552 + 1);
+    let which = k as usize;
+    if which >= ends.len() || wide < 1 || wide >= 4294967296 || pixel < 1 || pixel > 8 || rows < 8 {
+        return Sheet { which, wide: 0, pixel: 0, rows: 0, fine: false };
+    }
+    let from = at32(&w.places, which);
+    let end = at32(ends, which);
+    if from > end || rows > (end - from) as u64 / wide {
+        return Sheet { which, wide: 0, pixel: 0, rows: 0, fine: false };
+    }
+    put32(&mut w.wides, which, wide as u32);
+    put32(&mut w.pixels, which, pixel as u32);
+    Sheet { which, wide: wide as usize, pixel: pixel as usize, rows: rows as usize, fine: true }
+}
+
+/// How the next row is stored.
+fn way(f: &mut Source<'_>, t: &mut Vec<u16>, last: usize) -> usize
+    requires { last < 6 }
+    ensures reads { Reads (specs.way last t.old) f.old f.new (result, t.new) }
+    ensures small { result < 8 }
+{
+    several(f, t, 261 + last * 8, 3, 4) - 8
+}
+
+/// The next row. Above the first one there are zeros.
+fn row(f: &mut Source<'_>, t: &mut Vec<u16>, d: &mut Drawing, drawn: &[u8], none: &[u8], wide: usize, pixel: usize)
+    ensures { (place f.new, t.new, d.new) ≡ specs.row drawn.now none.now wide pixel (place f.old) t.old d.old }
+{
+    if d.last > 5 || d.at > drawn.len() || wide > drawn.len() - d.at {
+        d.fine = false;
+        return;
+    }
+    let way = way(f, t, d.last);
+    if way > 4 || (d.last < 5 && d.at < wide) {
+        d.fine = false;
+        return;
+    }
+    d.text.push(way as u8);
+    let now = &drawn[d.at..d.at + wide];
+    if d.last == 5 {
+        rows::store(&mut d.text, now, none, pixel, way as u8, wide);
+    } else {
+        rows::store(&mut d.text, now, &drawn[d.at - wide..d.at], pixel, way as u8, wide);
+    }
+    d.last = way;
+    d.at += wide;
+}
+
+fn drawing(f: &mut Source<'_>, t: &mut Vec<u16>, drawn: &[u8], at: usize, wide: usize, pixel: usize, rows: usize) -> Drawing
+    ensures { (place f.new, t.new, result) ≡ specs.rows rows drawn.now (replicate wide 0) wide pixel (place f.old) t.old (specs.blank at) }
+{
+    let none = vec![0; wide];
+    let mut d = Drawing { text: Vec::new(), last: 5, at, fine: true };
+    let mut k = rows;
+    while k > 0 {
+        k -= 1;
+        if !d.fine {
+            return d;
+        }
+        row(f, t, &mut d, drawn, &none, wide, pixel);
+    }
+    d
+}
+
+// ---- putting it together
+
+/// The next bytes of the rest. Where they went is noted only if holes have to be closed later. That takes 24 bytes.
+fn between(w: &mut Now, rest: &[u8], gap: u64, n: usize, noted: bool)
+    ensures { w.new ≡ specs.between rest.now gap n noted w.old }
+{
+    let at = w.out.len();
+    if w.a > rest.len() || gap > (rest.len() - w.a) as u64 || at > n || gap > (n - at) as u64 || (noted && w.room < 24) {
+        w.fine = false;
+        return;
+    }
+    if noted {
+        w.room = w.room.saturating_sub(24);
+        w.runs.push((w.a % 4294967296) as u32);
+        w.runs.push((at % 4294967296) as u32);
+        w.runs.push((gap % 4294967296) as u32);
+    }
+    join(&mut w.out, &rest[w.a..w.a + gap as usize]);
+    w.a += gap as usize;
+}
+
+/// The next stream of LZW. The byte before it says how many bits a symbol has.
+fn of_lzw(w: &mut Now, symbols: &[u8], h: &Habits, n: usize)
+    ensures { w.new ≡ specs.of_lzw symbols.now h.now n w.old }
+{
+    let at = w.out.len();
+    let bits = if at > 0 { at8(&w.out, at - 1) as u32 } else { 0 };
+    let less = h.less % 4294967296;
+    if bits < 2 || bits > 8 || at > n || w.c > symbols.len() || h.size > (symbols.len() - w.c) as u64 || less > 254 {
+        w.fine = false;
+        return;
+    }
+    let end = w.c + h.size as usize;
+    match lzw::pack(&symbols[w.c..end], bits, h.every, 255 - less as u8, h.spare, n - at) {
+        None => {
+            w.fine = false;
+        }
+        Some(x) => {
+            if x.len() < 16 {
+                w.fine = false;
+            }
+            join(&mut w.out, &x);
+            w.c = end;
+        }
+    }
+}
+
+/// The next piece of a stream x, `size` bytes from place `from` on.
+fn piece(w: &mut Now, x: &[u8], from: usize, size: usize, n: usize)
+    ensures { w.new ≡ specs.piece x.now from size n w.old }
+{
+    let at = w.out.len();
+    if from > x.len() || size > x.len() - from || at > n || size > n - at {
+        w.fine = false;
+        return;
+    }
+    join(&mut w.out, &x[from..from + size]);
+}
+
+/// All the pieces, with bytes of the rest between them.
+fn pieces(w: &mut Now, x: &[u8], c: &Cuts, rest: &[u8], n: usize, noted: bool)
+    ensures { w.new ≡ specs.pieces (length c.now.sizes) 0 0 x.now c.now rest.now n noted w.old }
+{
+    let mut k = 0;
+    let mut from: usize = 0;
+    let mut f = c.sizes.len();
+    while f > 0 {
+        f -= 1;
+        if !w.fine {
+            return;
+        }
+        if k > 0 {
+            between(w, rest, c.gap as u64, n, noted);
+        }
+        let size = at32(&c.sizes, k) as usize;
+        piece(w, x, from, size, n);
+        from = from.wrapping_add(size);
+        k += 1;
+    }
+}
+
+fn total(sizes: &[u32]) -> usize
+    ensures { result ≡ specs.total 0 sizes.now }
+{
+    let mut all: usize = 0;
+    for &x in sizes {
+        all = all.wrapping_add(x as usize);
+    }
+    all
+}
+
+/// The stream of deflate that has this text.
+fn packed(s: &mut Source<'_>, w: &mut Now, text: &[u8], how: u32, room: usize) -> Option<Vec<u8>>
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reads (specs.packed text.now how room w.old) s.old s.new (result, w.new) }
+{
+    stream(s, &mut w.notes, packer(w.last, how), text, room, BLOCKS)
+}
+
+/// What the holes may ask of a stream. That takes 24 bytes.
+fn note(w: &mut Now, text: &[u8], long: usize)
+    ensures { w.new ≡ specs.note text.now long w.old }
+{
+    w.room = w.room.saturating_sub(24);
+    w.known.push(checksum(text));
+    w.known.push((long % 4294967296) as u32);
+    w.known.push((text.len() % 4294967296) as u32);
+}
+
+/// The next stream of deflate, from its text.
+fn of_deflate(s: &mut Source<'_>, w: &mut Now, text: &[u8], c: &Cuts, rest: &[u8], n: usize, noted: bool)
+    ensures { (place s.new, w.new) ≡ specs.of_deflate text.now c.now rest.now n noted (place s.old) w.old }
+{
+    let at = w.out.len();
+    let all = total(&c.sizes);
+    if text.len() > 4294967296 || at > n || all > n - at || (noted && w.room < 24) {
+        w.fine = false;
+        return;
+    }
+    let room = if c.sizes.len() == 0 { n - at } else { all.wrapping_add(8) };
+    match packed(s, w, text, c.how, room) {
+        None => {
+            w.fine = false;
+        }
+        Some(x) => {
+            if noted {
+                note(w, text, x.len());
+            }
+            if x.len() < 48 {
+                w.fine = false;
+                return;
+            }
+            if c.sizes.len() == 0 {
+                join(&mut w.out, &x);
+                return;
+            }
+            if x.len() != all {
+                w.fine = false;
+                return;
+            }
+            pieces(w, &x, c, rest, n, noted);
+        }
+    }
+}
+
+/// The next bytes of the texts, behind the rows of a picture. Says where they end.
+fn behind(w: &mut Now, texts: &[u8], size: usize, text: &mut Vec<u8>)
+    ensures { (w.new, text.new) ≡ specs.behind texts.now size w.old text.old }
+{
+    if w.b > texts.len() || size > texts.len() - w.b {
+        w.fine = false;
+        return;
+    }
+    join(text, &texts[w.b..w.b + size]);
+    w.b += size;
+}
+
+/// The text of a stream that is a picture: its rows as they were stored, and what comes behind them.
+fn illustrated(f: &mut Source<'_>, w: &mut Now, parts: &Parts, size: u64) -> Vec<u8>
+    ensures { (place f.new, w.new, result) ≡ specs.illustrated parts.now size (place f.old) w.old }
+{
+    let k = sheet(f, w, &parts.ends, size);
+    if !k.fine {
+        w.fine = false;
+        return Vec::new();
+    }
+    let d = drawing(f, &mut w.marks, &parts.drawn, at32(&w.places, k.which) as usize, k.wide, k.pixel, k.rows);
+    if !d.fine {
+        w.fine = false;
+        return Vec::new();
+    }
+    put32(&mut w.places, k.which, (d.at % 4294967296) as u32);
+    let mut text = d.text;
+    behind(w, &parts.texts, (size % (k.wide as u64 + 1)) as usize, &mut text);
+    text
+}
+
+/// The next stream of deflate, which has a text of `size` bytes and may lie in pieces.
+fn deflated(s: &mut Source<'_>, f: &mut Source<'_>, w: &mut Now, parts: &Parts, more: bool, size: u64, n: usize, noted: bool)
+    ensures { (place s.new, place f.new, w.new) ≡ specs.deflated parts.now more size n noted (place s.old) (place f.old) w.old }
+{
+    let c = if more { cuts(f, &mut w.marks, if w.out.len() > n { 0 } else { n - w.out.len() }, w.room) } else { Cuts { how: 0, gap: 0, sizes: Vec::new(), fine: true } };
+    if !c.fine {
+        w.fine = false;
+        return;
+    }
+    w.room = w.room.saturating_sub((c.sizes.len() % 67108864) as u64 * 16);
+    let drawn = more && counted(f, &mut w.marks, 4, 4);
+    if drawn {
+        let text = illustrated(f, w, parts, size);
+        if !w.fine || f.over() {
+            w.fine = false;
+            return;
+        }
+        of_deflate(s, w, &text, &c, &parts.rest, n, noted);
+        return;
+    }
+    if f.over() || w.b > parts.texts.len() || size > (parts.texts.len() - w.b) as u64 {
+        w.fine = false;
+        return;
+    }
+    let end = w.b + size as usize;
+    of_deflate(s, w, &parts.texts[w.b..end], &c, &parts.rest, n, noted);
+    w.b = end;
+}
+
+/// The bytes up to the next stream, and which packer made it.
+fn reached(s: &mut Source<'_>, w: &mut Now, rest: &[u8], n: usize, noted: bool)
+    ensures { (place s.new, w.new) ≡ specs.reached rest.now n noted (place s.old) w.old }
+{
+    let gap = number(s, &mut w.notes, 4);
+    if s.over() {
+        w.fine = false;
+        return;
+    }
+    between(w, rest, gap, n, noted);
+    w.last = mode(s, &mut w.notes, w.last);
+}
+
+/// The next stream, and what stands before it.
+fn next(s: &mut Source<'_>, f: &mut Source<'_>, w: &mut Now, parts: &Parts, more: bool, n: usize, noted: bool)
+    ensures { (place s.new, place f.new, w.new) ≡ specs.next parts.now more n noted (place s.old) (place f.old) w.old }
+{
+    reached(s, w, &parts.rest, n, noted);
+    if !w.fine || w.last > 13 {
+        w.fine = false;
+        return;
+    }
+    if w.last == 0 {
+        let h = habits(s, &mut w.notes);
+        of_lzw(w, &parts.symbols, &h, n);
+        return;
+    }
+    let size = number(s, &mut w.notes, 5);
+    deflated(s, f, w, parts, more, size, n, noted);
+}
+
+fn all_of_them(s: &mut Source<'_>, f: &mut Source<'_>, w: &mut Now, parts: &Parts, more: bool, n: usize, noted: bool, count: u64)
+    ensures { (place s.new, place f.new, w.new) ≡ specs.all_of_them count parts.now more n noted (place s.old) (place f.old) w.old }
+{
+    let mut k = count;
+    while k > 0 {
+        k -= 1;
+        if !w.fine {
+            return;
+        }
+        next(s, f, w, parts, more, n, noted);
+    }
+}
+
+/// One run of the rest again, now that its holes are closed.
+fn again(out: &mut Vec<u8>, rest: &[u8], from: usize, to: usize, size: usize)
+    requires { (from < 2 ^ 32) × (to < 2 ^ 32) × (size < 2 ^ 32) }
+    ensures { out.new ≡ specs.again size 0 from to rest.now out.old }
+{
+    let mut k = 0;
+    let mut f = size;
+    while f > 0 {
+        f -= 1;
+        put8(out, to + k, at8(rest, from + k));
+        k += 1;
+    }
+}
+
+fn runs(out: &mut Vec<u8>, rest: &[u8], all: &[u32])
+    ensures { out.new ≡ specs.runs (length all.now / 3) 0 all.now rest.now out.old }
+{
+    let mut k = 0;
+    let mut f = all.len() / 3;
+    while f > 0 {
+        f -= 1;
+        again(out, rest, at32(all, k) as usize, at32(all, k + 1) as usize, at32(all, k + 2) as usize);
+        k += 3;
+    }
+}
+
+/// Where each picture begins.
+fn starts(ends: &[u32]) -> Vec<u32>
+    ensures { result ≡ specs.starts 0 ends.now }
+{
+    let mut all = Vec::new();
+    let mut last = 0;
+    for &x in ends {
+        all.push(last);
+        last = x;
+    }
+    all
+}
+
+fn fresh(ends: &[u32], room: u64) -> Now
+    ensures { result ≡ specs.fresh ends.now room }
+{
+    Now {
+        out: Vec::new(),
+        a: 0,
+        b: 0,
+        c: 0,
+        last: 6,
+        notes: streams::notes(),
+        marks: vec![32768; 309],
+        places: starts(ends),
+        wides: vec![0; ends.len()],
+        pixels: vec![0; ends.len()],
+        known: Vec::new(),
+        runs: Vec::new(),
+        room,
+        fine: true,
+    }
+}
+
+/// The holes are closed, both in the rest and in what was made of it.
+fn closed(w: Now, rest: Vec<u8>, holes: &[u32], rules: &Rules) -> Option<Vec<u8>>
+    ensures { result ≡ specs.closed w rest holes.now rules.now }
+{
+    let mut rest = rest;
+    let mut out = w.out;
+    if !fill(&mut rest, holes, rules, &w.known) {
+        return None;
+    }
+    runs(&mut out, &rest, &w.runs);
+    Some(out)
+}
+
+/// The n bytes, from the parts and the notes. `noted` says whether there are holes in the rest, which follow from the streams. What is noted about pieces, and for the holes, may take
+/// `room` bytes.
+pub fn restore(front: &Front, parts: Parts, more: bool, noted: bool, holes: &[u32], n: usize, room: u64) -> Option<Vec<u8>>
+    ensures { result ≡ specs.restore front.now parts more noted holes.now n room }
+{
+    let mut s = Source::new(&front.notes);
+    let mut f = Source::new(&front.more);
+    let mut w = fresh(&parts.ends, room);
+    let count = if front.count >= 9223372036854775808 { 0 } else { front.count }; // C counts with a sign
+    all_of_them(&mut s, &mut f, &mut w, &parts, more, n, noted, count);
+    if !w.fine || s.over() || w.a > parts.rest.len() {
+        return None;
+    }
+    let left = (parts.rest.len() - w.a) as u64;
+    between(&mut w, &parts.rest, left, n, noted);
+    if !w.fine || w.out.len() != n {
+        return None;
+    }
+    if noted { closed(w, parts.rest, holes, &front.gone.rules) } else { Some(w.out) }
+}

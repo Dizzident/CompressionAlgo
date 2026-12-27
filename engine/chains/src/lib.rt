@@ -1,0 +1,275 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What a packer like zlib would send next, as `df_chain_next` of `prototype/fast/undeflate.h` has it. It looks for the longest match along a chain of
+//! places whose next three bytes have the same hash, and one of zlib's levels says how long. A token is a byte, or length << 16 | distance less 1.
+
+use lists::{at32, at8, put32};
+
+pub const WINDOW: usize = 32768;
+/// zlib's farthest match.
+pub const FAR: usize = 32506;
+
+/// What a level of zlib allows. Up to level 3 a match is taken as soon as it is found.
+#[derive(Clone, Copy)]
+pub struct Level {
+    pub good: usize,
+    pub lazy: usize,
+    pub nice: usize,
+    pub chain: usize,
+}
+
+pub fn level(mode: u32) -> Level
+    ensures { result ≡ specs.level mode }
+{
+    if mode == 1 {
+        Level { good: 4, lazy: 4, nice: 8, chain: 4 }
+    } else if mode == 2 {
+        Level { good: 4, lazy: 5, nice: 16, chain: 8 }
+    } else if mode == 3 {
+        Level { good: 4, lazy: 6, nice: 32, chain: 32 }
+    } else if mode == 4 {
+        Level { good: 4, lazy: 4, nice: 16, chain: 16 }
+    } else if mode == 5 {
+        Level { good: 8, lazy: 16, nice: 32, chain: 32 }
+    } else if mode == 6 {
+        Level { good: 8, lazy: 16, nice: 128, chain: 128 }
+    } else if mode == 7 {
+        Level { good: 8, lazy: 32, nice: 128, chain: 256 }
+    } else if mode == 8 {
+        Level { good: 32, lazy: 128, nice: 258, chain: 1024 }
+    } else {
+        Level { good: 32, lazy: 258, nice: 258, chain: 4096 }
+    }
+}
+
+/// The places are stored plus 1, and 0 stands for none.
+#[derive(Drop)]
+pub struct Chains {
+    pub mode: u32,
+    pub how: u32, // 0: all matches, 1: none of 5 bytes or less, 2: only runs of one byte
+    pub head: Vec<u32>, // where a hash was last
+    pub before: Vec<u32>, // and before that, for each place in the window
+    pub entered: usize, // every string before this place is in the chains
+    pub known: usize, // the length of the match here, if it was found already, or 0
+    pub distance: usize, // and its distance less 1
+}
+
+pub fn fresh(mode: u32, how: u32) -> Chains
+    ensures { result ≡ specs.fresh mode how }
+{
+    Chains { mode, how, head: vec![0; 32768], before: vec![0; 32768], entered: 0, known: 0, distance: 0 }
+}
+
+#[inline(always)]
+fn hash(text: &[u8], i: usize) -> usize
+    requires { i < 2 ^ 63 }
+    ensures { result ≡ specs.hash text.now i }
+{
+    (((at8(text, i) as usize * 1024) ^ (at8(text, i + 1) as usize * 32)) ^ at8(text, i + 2) as usize) % 32768
+}
+
+/// How many bytes are the same from a and from b on, up to `most`.
+pub fn alike(text: &[u8], a: usize, b: usize, most: usize) -> usize
+    requires { a + most < 2 ^ 64 × b + most < 2 ^ 64 }
+    ensures { result ≡ specs.alike most text.now a b }
+{
+    let mut f = most;
+    while f > 0 {
+        let l = most - f;
+        if at8(text, a + l) != at8(text, b + l) {
+            return l;
+        }
+        f -= 1;
+    }
+    most
+}
+
+/// Enters every string before `to`.
+fn enter(c: &mut Chains, text: &[u8], to: usize)
+    ensures { c.new ≡ specs.enter c.old text.now to }
+{
+    let end = if text.len() >= 2 { text.len() - 2 } else { 0 };
+    let end = if to < end { to } else { end };
+    while c.entered < end {
+        let i = c.entered;
+        let h = hash(text, i);
+        let was = at32(&c.head, h);
+        put32(&mut c.before, i % WINDOW, was);
+        put32(&mut c.head, h, ((i as u64 + 1) % 4294967296) as u32);
+        c.entered = i + 1;
+    }
+}
+
+/// Along the chain from place `first`, less 1, for something longer than `best`: at most f places.
+fn search(before: &[u32], text: &[u8], p: usize, most: usize, nice: usize, first: usize, best: usize, chain: usize) -> (usize, usize)
+    requires { (2 ≤ first) × (first ≤ p) × (best ≤ most) × (most ≤ 258) × (p < 2 ^ 63) }
+    ensures { result ≡ specs.search chain before.now text.now p most nice first best 0 }
+{
+    let mut at = first;
+    let mut got = best;
+    let mut distance = 0;
+    let mut f = chain;
+    while f > 0 {
+        f -= 1;
+        let from = at - 1;
+        let l = if at8(text, from + got) == at8(text, p + got) && at8(text, from) == at8(text, p) { alike(text, from, p, most) } else { 0 };
+        if l > got {
+            got = l;
+            distance = p - at;
+            if l >= nice {
+                return (got, distance);
+            }
+        }
+        at = at32(before, from % WINDOW) as usize;
+        if at < 2 || at > p || p + 1 - at >= FAR {
+            return (got, distance);
+        }
+    }
+    (got, distance)
+}
+
+/// zlib's search at p for something longer than `best`: its length, and its distance less 1.
+fn longest(c: &mut Chains, text: &[u8], p: usize, best: usize) -> (usize, usize)
+    ensures { (c.new, result) ≡ specs.longest c.old text.now p best }
+{
+    let left = if p < text.len() { text.len() - p } else { 0 };
+    if left < 3 {
+        return (2, 0);
+    }
+    enter(c, text, p);
+    let v = level(c.mode);
+    let most = if left < 258 { left } else { 258 };
+    let first = at32(&c.head, hash(text, p)) as usize;
+    // zlib takes place 0, here 1, for none
+    if first < 2 || first > p || p + 1 - first > FAR || best >= most {
+        return (best, 0);
+    }
+    search(&c.before, text, p, most, if v.nice < most { v.nice } else { most }, first, best, if best >= v.good { v.chain / 4 } else { v.chain })
+}
+
+#[inline(always)]
+fn matched(l: usize, d: usize) -> u32
+    ensures { result ≡ specs.matched l d }
+{
+    (l % 65536) as u32 * 65536 + (d % 65536) as u32
+}
+
+/// A match of length l at p, unless the one after this byte is longer.
+fn lazily(c: &mut Chains, text: &[u8], p: usize, l: usize, d: usize) -> u32
+    requires { p < length text.now }
+    ensures { (c.new, result) ≡ specs.lazily c.old text.now p l d }
+{
+    if l < 3 {
+        return at8(text, p) as u32;
+    }
+    if l >= level(c.mode).lazy || text.len() - p < 2 {
+        return matched(l, d);
+    }
+    let (l2, d2) = longest(c, text, p + 1, l);
+    if l2 <= l {
+        return matched(l, d);
+    }
+    c.known = l2; // the match after this byte is better
+    c.distance = d2;
+    at8(text, p) as u32
+}
+
+/// zlib leaves a short match that is far away, and all short ones if it was asked to.
+#[inline(always)]
+fn worth(how: u32, l: usize, d: usize) -> usize
+    ensures { result ≡ specs.worth how l d }
+{
+    if (l == 3 && d >= 4096) || (l <= 5 && how == 1) { 2 } else { l }
+}
+
+/// The same byte again, from p on.
+fn again(text: &[u8], p: usize) -> u32
+    requires { p < length text.now }
+    ensures { result ≡ specs.again text.now p }
+{
+    if p == 0 {
+        return at8(text, p) as u32;
+    }
+    let left = text.len() - p;
+    let l = alike(text, p, p - 1, if left < 258 { left } else { 258 });
+    if l >= 3 { matched(l, 0) } else { at8(text, p) as u32 }
+}
+
+/// What the packer would send at place p.
+pub fn next(c: &mut Chains, text: &[u8], p: usize) -> u32
+    ensures { (c.new, result) ≡ specs.next c.old text.now p }
+{
+    if p >= text.len() {
+        return 0;
+    }
+    if c.how == 2 {
+        return again(text, p);
+    }
+    if c.mode > 3 && c.known > 0 {
+        let l = c.known;
+        c.known = 0;
+        return lazily(c, text, p, l, c.distance);
+    }
+    let (l, d) = longest(c, text, p, 2);
+    if c.mode > 3 {
+        return lazily(c, text, p, worth(c.how, l, d), d);
+    }
+    if l >= 3 { matched(l, d) } else { at8(text, p) as u32 }
+}
+
+/// The strings inside a long match are not entered up to level 3.
+fn passed(c: &mut Chains, text: &[u8], p: usize, l: usize)
+    ensures { c.new ≡ specs.passed c.old text.now p l }
+{
+    if c.how == 2 || c.mode > 3 || l <= 1 || l >= 65536 || p >= text.len() {
+        return;
+    }
+    enter(c, text, p + 1);
+    if l > level(c.mode).lazy {
+        c.entered = p + l;
+    }
+}
+
+/// The packer sent a token for the next l bytes at p, and `right` says whether it was the one that was expected.
+pub fn took(c: &mut Chains, text: &[u8], p: usize, l: usize, right: bool)
+    ensures { c.new ≡ specs.took c.old text.now p l right }
+{
+    if !right {
+        c.known = 0;
+    }
+    passed(c, text, p, l);
+}
+
+/// Some bytes were stored.
+pub fn skip(c: &mut Chains)
+    ensures { c.new ≡ specs.skip c.old }
+{
+    c.known = 0;
+}
+
+/// The distance of the nearest match of l bytes at p, or 0.
+pub fn nearest(c: &mut Chains, text: &[u8], p: usize, l: usize) -> usize
+    ensures { (c.new, result) ≡ specs.nearest c.old text.now p l }
+{
+    if p >= text.len() || l > text.len() - p {
+        return 0;
+    }
+    enter(c, text, p);
+    let first = at32(&c.head, hash(text, p)) as usize;
+    let mut at = first;
+    let mut f = first;
+    while f > 0 {
+        f -= 1;
+        if at == 0 || (at <= p && p + 1 - at > WINDOW) {
+            return 0;
+        }
+        // the search for a better match after this byte may have entered the string here already
+        if at <= p && alike(text, at - 1, p, l) == l {
+            return p + 1 - at;
+        }
+        let e = at32(&c.before, (at - 1) % WINDOW) as usize;
+        at = if e < at { e } else { 0 };
+    }
+    0
+}

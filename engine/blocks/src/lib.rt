@@ -9,6 +9,7 @@
 //! those checksums and then of all those numbers of MiB, 4 bytes each. The other numbers have 7 bits in each byte, the lowest
 //! first, and all bytes but the last have 128 added.
 
+ghost { from Rattle.blocks.specs.Writing use put };
 ghost { from native.List use drop, take };
 ghost { from std.List use reverse };
 
@@ -61,14 +62,6 @@ pub struct Table {
     pub blocks: Vec<Block>,
 }
 
-/// Where block k begins in a file of n bytes, if it is cut into `count` blocks.
-pub fn from(n: u64, count: u64, k: u64) -> u64
-    requires { (0 < count) × (k ≤ count) }
-    ensures { result ≡ specs.from_k n count k }
-{
-    (n as u128 * k as u128 / count as u128) as u64
-}
-
 /// The number at place `start` of w, and the place after it.
 pub fn number(w: &[u8], start: usize) -> (u64, usize)
     requires { start ≤ length w.now }
@@ -96,6 +89,28 @@ pub fn four(w: &[u8], i: usize) -> u32
     ensures { result ≡ specs.four w.now i }
 {
     (w[i] as u32) + ((w[i + 1] as u32) << 8) + ((w[i + 2] as u32) << 16) + ((w[i + 3] as u32) << 24)
+}
+
+/// Writes a number behind what is there.
+pub fn put_number(out: &mut Vec<u8>, v: u64)
+    ensures { out.new ≡ out.old ++ put v }
+{
+    let mut v = v;
+    while v >= 128 {
+        out.push((v % 128 + 128) as u8);
+        v = v / 128;
+    }
+    out.push(v as u8);
+}
+
+/// And one as 4 bytes, the lowest first.
+pub fn put_four(out: &mut Vec<u8>, v: u32)
+    ensures { out.new ≡ out.old ++ specs.bytes4 v }
+{
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216) as u8);
 }
 
 fn mix(h: u64, w: u64) -> u64
@@ -132,12 +147,12 @@ pub fn check_sum(p: &[u8]) -> u32
     (mix(mix(mix(a, b), c), d) % 4294967296) as u32
 }
 
-/// Block k, whose head is the window w at `pos` of a packed file of `len` bytes.
-fn block(w: &[u8], n: u64, count: u64, k: u64, pos: u64, len: u64) -> Result<Block, Fault>
+/// The block that holds what comes from `from` on in a file of n bytes, and whose head is the window w at `pos` of a packed file of `len` bytes.
+fn block(w: &[u8], n: u64, from: u64, pos: u64, len: u64) -> Result<Block, Fault>
     requires there { (length w.now ≤ len - pos) × (pos ≤ len) }
-    requires one { k < count }
-    ensures ok { (b : types.Block) → result ≡ Ok b → specs.block n count k pos len w.now ≡ Some b }
-    ensures refused { (f : types.Fault) → result ≡ Err f → specs.block n count k pos len w.now ≡ None }
+    requires before { from ≤ n }
+    ensures ok { (b : types.Block) → result ≡ Ok b → specs.block n from pos len w.now ≡ Some b }
+    ensures refused { (f : types.Fault) → result ≡ Err f → specs.block n from pos len w.now ≡ None }
     ensures judged { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread }
 {
     let (size, i) = number(w, 0);
@@ -150,16 +165,19 @@ fn block(w: &[u8], n: u64, count: u64, k: u64, pos: u64, len: u64) -> Result<Blo
         return Err(Fault::Short);
     }
     let (length, i) = number(w, i);
-    let from_k = from(n, count, k);
+    if length < 1 || length > 536870912 || length > n - from || w.len() - i < 4 {
+        return Err(Fault::Damaged);
+    }
     // What doesn't get smaller is stored, so no block is packed to much more than it holds: the claim counts as much for the packed form as for the data.
-    if size > 1048576 && size - 1048576 > length {
+    if size > length + 1048576 {
         return Err(Fault::Damaged);
     }
-    // No block takes less than 32 MiB and 8 bytes for each of its own.
-    if length != from(n, count, k + 1) - from_k || w.len() - i < 4 || mib <= 32 || length >= (mib - 32) * 131072 {
+    // No block takes less than 32 MiB, itself and its packed form, and most take 6 bytes more for each of their own. One of more than 64 MiB is a video.
+    let more = if length > 67108864 { 0 } else { 6 * length };
+    if mib * 1048576 <= 33554432 + 2 * length + more {
         return Err(Fault::Damaged);
     }
-    Ok(Block { from: from_k, length, at, size, sum: four(w, i), mib: mib as u32 })
+    Ok(Block { from, length, at, size, sum: four(w, i), mib: mib as u32 })
 }
 
 /// What stands before the blocks.
@@ -179,7 +197,7 @@ fn head(w: &[u8]) -> Option<Head>
     }
     let (n, i) = number(w, 4);
     let (count, i) = number(w, i);
-    if count < 2 || count > n || n >= 1 << 63 || (n - 1) / count >= 1 << 26 {
+    if count < 2 || count > n || n >= 1 << 63 {
         return None;
     }
     Some(Head { n, count, pos: i as u64 })
@@ -222,7 +240,7 @@ fn closes(w: &[u8], checked: &[u8]) -> bool
     w.len() == 4 && four(w, 0) == check_sum(checked)
 }
 
-/// The table of the blocks, if all of them are there, each as long as it should be, and their checksums and numbers of MiB give the
+/// The table of the blocks, if all of them are there and hold all of the file, and their checksums and numbers of MiB give the
 /// last checksum.
 pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
     ensures ok { (t : types.Table) → result ≡ Ok t → specs.table (S-Source.bytes s.now) ≡ Some t }
@@ -245,6 +263,7 @@ pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
     let mut sums: Vec<u8> = Vec::new();
     let mut takes: Vec<u8> = Vec::new();
     let mut pos = h.pos;
+    let mut from: u64 = 0;
     let mut k: u64 = 0;
     'blocks: while k < h.count {
         if len - pos < 6 {
@@ -254,7 +273,7 @@ pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
             Some(w) => w,
             None => return Err(Fault::Unread),
         };
-        let b = match block(&w, h.n, h.count, k, pos, len) {
+        let b = match block(&w, h.n, from, pos, len) {
             Ok(b) => b,
             Err(f) => return Err(f),
         };
@@ -262,7 +281,11 @@ pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
         add(&mut takes, b.mib);
         blocks.push(b);
         pos = b.at + b.size;
+        from += b.length;
         k += 1;
+    }
+    if from != h.n {
+        return Err(Fault::Damaged);
     }
     if len - pos < 4 {
         return Err(Fault::Short);

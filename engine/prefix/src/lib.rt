@@ -1,0 +1,537 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The codes of deflate, as `prototype/fast/undeflate.h` writes them: bits from the lowest up, the codes that go with their lengths, the lengths that
+//! zlib gives the symbols by how often they occur, and lengths written as runs.
+
+use lists::{at16, at32, at8, place, put32, put8, put_place};
+use numbers::size;
+
+ghost { from native.List use drop, length, replicate, set, take };
+
+/// The shortest match of each slot, and how many bits say which of the slot it is.
+pub const LENGTH: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+pub const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+pub const LENGTH_SLOT: [u8; 259] = [
+    0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16,
+    16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22,
+    22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 25,
+    25, 25, 25, 25, 25, 25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26,
+    26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 28,
+];
+pub const DISTANCE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+pub const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+/// The order in which a header has the lengths of its own code.
+pub const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// The slot of a match's length, up to 258.
+#[inline(always)]
+pub fn length_slot(length: usize) -> usize
+    ensures { result ≡ specs.length_slot length }
+    ensures small { result < 256 }
+{
+    at8(&LENGTH_SLOT, length) as usize
+}
+
+/// The slot of a distance less 1.
+#[inline(always)]
+pub fn distance_slot(d: u32) -> usize
+    ensures { result ≡ specs.distance_slot d }
+{
+    if d < 4 {
+        d as usize
+    } else {
+        let s = size(d as u64);
+        let e = if s >= 2 && s <= 32 { s - 2 } else { 0 }; // it is at least 3
+        2 * (e as usize + 1) + (d >> e) as usize % 2
+    }
+}
+
+/// Bytes, and the bits after them that don't make one yet, the lowest first.
+#[derive(Drop)]
+pub struct Bits {
+    pub out: Vec<u8>,
+    pub waiting: u64,
+    pub count: u32,
+}
+
+/// Writes the lowest n bits of v, up to 32.
+pub fn put(b: &mut Bits, v: u32, n: u32)
+    ensures { b.new ≡ specs.put b.old v n }
+{
+    let n = if n < 32 { n } else { 32 };
+    let had = b.count % 32;
+    let mut waiting = b.waiting % (1u64 << had) + (((v as u64) % (1u64 << n)) << had);
+    let mut count = had + n;
+    while count >= 8 {
+        b.out.push((waiting % 256) as u8);
+        waiting = waiting / 256;
+        count -= 8;
+    }
+    b.waiting = waiting;
+    b.count = count;
+}
+
+/// Fills up the last byte with zeros.
+pub fn fill(b: &mut Bits)
+    ensures { b.new ≡ specs.fill b.old }
+{
+    if b.count > 0 {
+        b.out.push((b.waiting % 256) as u8);
+    }
+    b.waiting = 0;
+    b.count = 0;
+}
+
+/// How many bits the last byte still has room for.
+pub fn spare(b: &Bits) -> u32
+    ensures { result ≡ specs.spare b.now }
+{
+    (8 - b.count % 8) % 8
+}
+
+/// The lowest n bits of c in the other order, below those of r.
+fn turned(c: u32, n: u32) -> u32
+    ensures { result ≡ specs.turned n c 0 }
+{
+    let mut c = c;
+    let mut r: u32 = 0;
+    let mut k = n;
+    while k > 0 {
+        k -= 1;
+        r = r.wrapping_mul(2).wrapping_add(c % 2);
+        c = c / 2;
+    }
+    r
+}
+
+/// How often each length occurs.
+fn tally(lengths: &[u8]) -> Vec<u32>
+    ensures { result ≡ specs.tally (replicate 16 0) lengths.now }
+{
+    let mut count: Vec<u32> = vec![0; 16];
+    for &l in lengths {
+        let c = at32(&count, l as usize);
+        put32(&mut count, l as usize, c.wrapping_add(1));
+    }
+    count
+}
+
+/// The first code of each length.
+fn firsts(count: &[u32]) -> Vec<u32>
+    ensures { result ≡ specs.firsts 15 count.now 0 (replicate 16 0) }
+{
+    let mut next: Vec<u32> = vec![0; 16];
+    let mut code: u32 = 0;
+    let mut k = 15;
+    while k > 0 {
+        k -= 1;
+        let l = 14 - k;
+        code = code.wrapping_add(if l == 0 { 0 } else { at32(count, l) }).wrapping_mul(2);
+        put32(&mut next, l + 1, code);
+    }
+    next
+}
+
+/// The codes of symbols with these lengths, their bits turned around, ready to send.
+pub fn codes(lengths: &[u8]) -> Vec<u32>
+    ensures { result ≡ specs.codes lengths.now }
+{
+    let mut next = firsts(&tally(lengths));
+    let mut out = Vec::new();
+    for &l in lengths {
+        let c = at32(&next, l as usize);
+        out.push(turned(c, l as u32));
+        put32(&mut next, l as usize, c.wrapping_add(1));
+    }
+    out
+}
+
+// ---- the lengths that zlib gives
+
+/// A heap of nodes, the lightest first, and among equals the one with the flatter tree. Its places count from 1.
+#[derive(Drop)]
+pub struct Heap {
+    pub slots: Vec<usize>,
+    pub size: usize,
+    pub weight: Vec<u32>,
+    pub depth: Vec<u8>,
+}
+
+/// The tree so far: in which order nodes were taken from the heap, and which node each was put under.
+#[derive(Drop)]
+pub struct Tree {
+    pub heap: Heap,
+    pub order: Vec<usize>,
+    pub parent: Vec<usize>,
+}
+
+const NODES: usize = 640;
+
+fn less(h: &Heap, a: usize, b: usize) -> bool
+    ensures { result ≡ specs.less h.now a b }
+{
+    let x = at32(&h.weight, a);
+    let y = at32(&h.weight, b);
+    x < y || (x == y && at8(&h.depth, a) <= at8(&h.depth, b))
+}
+
+/// The node at place `from` goes down as far as it has to.
+fn sink(h: &mut Heap, from: usize)
+    ensures { h.new ≡ specs.sink h.old from }
+{
+    let v = place(&h.slots, from);
+    let mut k = from;
+    let mut f = h.size;
+    while f > 0 {
+        f -= 1;
+        if k > h.size / 2 {
+            put_place(&mut h.slots, k, v);
+            return;
+        }
+        let j = 2 * k;
+        let j = if j < h.size && less(h, place(&h.slots, j + 1), place(&h.slots, j)) { j + 1 } else { j };
+        let w = place(&h.slots, j);
+        if less(h, v, w) {
+            put_place(&mut h.slots, k, v);
+            return;
+        }
+        put_place(&mut h.slots, k, w);
+        k = j;
+    }
+    put_place(&mut h.slots, k, v);
+}
+
+/// A node at the end of the heap, wherever it belongs.
+fn added(h: &mut Heap, node: usize)
+    ensures { h.new ≡ specs.added h.old node }
+{
+    let size = h.size.wrapping_add(1);
+    h.size = size;
+    put_place(&mut h.slots, size, node);
+}
+
+/// The symbols that occur, and how many there are up to the last of them.
+fn leaves(count: &[u32]) -> (Heap, usize)
+    ensures { result ≡ specs.leaves count.now 0 specs.bare 0 }
+{
+    let mut h = Heap { slots: vec![0; NODES], size: 0, weight: vec![0; NODES], depth: vec![0; NODES] };
+    let mut used = 0;
+    let mut i: usize = 0;
+    for &c in count {
+        put32(&mut h.weight, i, c);
+        let next = i.wrapping_add(1);
+        if c > 0 {
+            added(&mut h, i);
+            used = next;
+        }
+        i = next;
+    }
+    (h, used)
+}
+
+/// A code has two symbols at least.
+fn second(h: &mut Heap, used: usize) -> usize
+    ensures { (h.new, result) ≡ specs.second h.old used }
+{
+    if h.size >= 2 {
+        return used;
+    }
+    let k = if used < 3 { used } else { 0 };
+    added(h, k);
+    put32(&mut h.weight, k, 1);
+    if used < 3 { used + 1 } else { used }
+}
+
+fn heaped(h: &mut Heap)
+    ensures { h.new ≡ specs.heaped (h.old.size / 2) h.old }
+{
+    let mut i = h.size / 2;
+    while i > 0 {
+        sink(h, i);
+        i -= 1;
+    }
+}
+
+/// The two lightest nodes go under a new one, which has the number `node`.
+fn merge(t: &mut Tree, node: usize)
+    ensures { t.new ≡ specs.merge t.old node }
+{
+    let a = place(&t.heap.slots, 1);
+    let end = t.heap.size;
+    let w = place(&t.heap.slots, end);
+    put_place(&mut t.heap.slots, 1, w);
+    t.heap.size = if end > 0 { end - 1 } else { 0 };
+    sink(&mut t.heap, 1);
+    let b = place(&t.heap.slots, 1);
+    t.order.push(a);
+    t.order.push(b);
+    let heavy = at32(&t.heap.weight, a).wrapping_add(at32(&t.heap.weight, b));
+    put32(&mut t.heap.weight, node, heavy);
+    let p = at8(&t.heap.depth, a);
+    let q = at8(&t.heap.depth, b);
+    put8(&mut t.heap.depth, node, (if p >= q { p } else { q }).wrapping_add(1));
+    put_place(&mut t.parent, a, node);
+    put_place(&mut t.parent, b, node);
+    put_place(&mut t.heap.slots, 1, node);
+    sink(&mut t.heap, 1);
+}
+
+fn grown(h: Heap, n: usize) -> Tree
+    ensures { result ≡ specs.grown h.size n (specs.planted h) }
+{
+    let mut f = h.size;
+    let mut node = n;
+    let mut t = Tree { heap: h, order: Vec::new(), parent: vec![0; NODES] };
+    while f >= 2 {
+        f -= 1;
+        merge(&mut t, node);
+        node = node.wrapping_add(1);
+    }
+    t
+}
+
+/// How far each node is from the root, but `most` at the most; how many symbols have each length; and how many nodes would be farther.
+#[derive(Drop)]
+pub struct Far {
+    pub long: Vec<u32>,
+    pub of: Vec<u32>,
+    pub over: usize,
+}
+
+fn measured(t: &Tree, n: usize, most: u32) -> Far
+    ensures { result ≡ specs.measured (length t.now.order) t.now n most specs.level }
+{
+    let mut far = Far { long: vec![0; NODES], of: vec![0; 17], over: 0 };
+    let mut i = t.order.len();
+    while i > 0 {
+        i -= 1;
+        let k = place(&t.order, i);
+        let b = at32(&far.long, place(&t.parent, k)).wrapping_add(1);
+        let b = if b > most {
+            far.over = far.over.wrapping_add(1);
+            most
+        } else {
+            b
+        };
+        put32(&mut far.long, k, b);
+        if k < n {
+            let c = at32(&far.of, b as usize);
+            put32(&mut far.of, b as usize, c.wrapping_add(1));
+        }
+    }
+    far
+}
+
+/// The longest length below `most` that some symbol has.
+fn longest(of: &[u32], most: u32) -> u32
+    ensures { result ≡ specs.longest (most - 1) of.now }
+{
+    let mut b = if most > 0 { most - 1 } else { 0 };
+    while b > 0 {
+        if at32(of, b as usize) != 0 {
+            return b;
+        }
+        b -= 1;
+    }
+    0
+}
+
+/// Makes room for the nodes that were too far: a symbol of a shorter length goes one further, and takes one of them beside it.
+fn lowered(of: &mut Vec<u32>, most: u32, over: usize)
+    ensures { of.new ≡ specs.lowered over most of.old over }
+{
+    let mut left = over;
+    let mut f = over;
+    while f > 0 {
+        f -= 1;
+        if left == 0 {
+            return;
+        }
+        let b = longest(of, most) as usize;
+        let c = at32(of, b);
+        put32(of, b, c.wrapping_sub(1));
+        let c = at32(of, b.wrapping_add(1));
+        put32(of, b.wrapping_add(1), c.wrapping_add(2));
+        let c = at32(of, most as usize);
+        put32(of, most as usize, c.wrapping_sub(1));
+        left = if left >= 2 { left - 2 } else { 0 };
+    }
+}
+
+/// The next shorter length that some symbol has, unless some of b are left: k of them.
+fn next_length(of: &[u32], b: u32, k: u32) -> (u32, u32)
+    ensures { result ≡ specs.next_length b of.now k }
+{
+    let mut b = b;
+    let mut k = k;
+    while b > 0 {
+        if k != 0 {
+            return (b, k);
+        }
+        b -= 1;
+        k = at32(of, b as usize);
+    }
+    (0, k)
+}
+
+/// Gives the symbols their lengths anew, the longest to those that were taken first.
+fn shared(long: &mut Vec<u32>, order: &[usize], of: &[u32], n: usize, most: u32)
+    ensures { long.new ≡ specs.shared order.now of.now n long.old most (specs.get of.now most) }
+{
+    let mut b = most;
+    let mut k = at32(of, b as usize);
+    for &m in order {
+        if m < n {
+            let (c, j) = next_length(of, b, k);
+            put32(long, m, c);
+            b = c;
+            k = if j > 0 { j - 1 } else { 0 };
+        }
+    }
+}
+
+/// The lengths that zlib gives symbols of these counts, none over `most`, and how many symbols there are up to the last one that is used.
+pub fn huffman(count: &[u32], most: u32) -> (Vec<u8>, usize)
+    ensures { result ≡ specs.huffman count.now most }
+{
+    let n = count.len();
+    let (mut h, used) = leaves(count);
+    let used = second(&mut h, used);
+    let used = second(&mut h, used);
+    heaped(&mut h);
+    let t = grown(h, n);
+    let mut far = measured(&t, n, most);
+    if far.over > 0 {
+        lowered(&mut far.of, most, far.over);
+        shared(&mut far.long, &t.order, &far.of, n, most);
+    }
+    let mut lengths = Vec::new();
+    let mut i = 0;
+    while i < n {
+        lengths.push((at32(&far.long, i) % 256) as u8);
+        i += 1;
+    }
+    (lengths, used)
+}
+
+// ---- headers
+
+/// How many of the next lengths are x, up to `most`.
+pub fn same(x: u8, l: &[u8], most: usize) -> usize
+    ensures { result ≡ specs.same x most l.now }
+{
+    let mut f = most;
+    for &y in l {
+        if f == 0 || y != x {
+            return most - f;
+        }
+        f -= 1;
+    }
+    most - f
+}
+
+/// How the lengths of `rest` go on in the shortest way, after one of `before`: a length, or a run of what came before (16) or of zeros (17, 18), and
+/// how much longer than the shortest it is.
+pub fn run(before: u32, rest: &[u8]) -> (u8, u8)
+    ensures { result ≡ specs.run before rest.now }
+{
+    if rest.len() == 0 {
+        return (0, 0);
+    }
+    let x = rest[0];
+    let c = same(x, &rest[1..], 137);
+    if x == 0 {
+        if c >= 10 && c <= 137 {
+            (18, (c - 10) as u8)
+        } else if c >= 2 && c <= 9 {
+            (17, (c - 2) as u8)
+        } else {
+            (0, 0)
+        }
+    } else if before == x as u32 && c >= 2 {
+        (16, if c < 5 { (c - 2) as u8 } else { 3 })
+    } else {
+        (x, 0)
+    }
+}
+
+/// How many lengths a run stands for.
+pub fn said(op: (u8, u8)) -> usize
+    ensures { result ≡ specs.said op }
+{
+    if op.0 < 16 { 1 } else { op.1 as usize + if op.0 == 18 { 11 } else { 3 } }
+}
+
+/// The runs that zlib writes for these lengths, onto the end of `out`.
+pub fn runs(lengths: &[u8], out: &mut Vec<(u8, u8)>)
+    ensures { out.new ≡ out.old ++ specs.runs (length lengths.now) 256 lengths.now }
+{
+    let mut before: u32 = 256;
+    let mut at = 0;
+    let mut f = lengths.len();
+    while f > 0 {
+        f -= 1;
+        if at >= lengths.len() {
+            return;
+        }
+        let op = run(before, &lengths[at..]);
+        out.push(op);
+        before = lengths[at] as u32;
+        at += said(op);
+    }
+}
+
+/// Writes the header of a block: the lengths `own` of its own code, of which `sent` are said, and then the runs.
+pub fn head(b: &mut Bits, literals: usize, distances: usize, own: &[u8], sent: usize, ops: &[(u8, u8)])
+    ensures { b.new ≡ specs.head b.old literals distances own.now sent ops.now }
+{
+    put(b, (literals.wrapping_sub(257) % 32) as u32, 5);
+    put(b, (distances.wrapping_sub(1) % 32) as u32, 5);
+    put(b, (sent.wrapping_sub(4) % 16) as u32, 4);
+    let mut k = 19;
+    while k > 0 {
+        k -= 1;
+        let i = 18 - k;
+        if i < sent {
+            put(b, at8(own, at8(&ORDER, i) as usize) as u32, 3);
+        }
+    }
+    let code = codes(own);
+    for &op in ops {
+        let s = op.0 as usize;
+        put(b, at32(&code, s), at8(own, s) as u32);
+        put(b, op.1 as u32, if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 });
+    }
+}
+
+/// Writes the tokens of a block, and its end. `near` has the lengths of the codes for literals and lengths, and `far` those for distances. A token is a
+/// byte, or length << 16 | distance less 1. It stops once more than `room` bytes are there.
+pub fn body(b: &mut Bits, near: &[u8], far: &[u8], tokens: &[u32], ended: bool, room: usize)
+    ensures { b.new ≡ specs.body b.old near.now far.now tokens.now ended room }
+{
+    let one = codes(near);
+    let two = codes(far);
+    for &t in tokens {
+        if b.out.len() > room {
+            return;
+        }
+        if t < 65536 {
+            put(b, at32(&one, t as usize), at8(near, t as usize) as u32);
+        } else {
+            let l = (t / 65536) as usize;
+            let s = length_slot(l);
+            put(b, at32(&one, 257 + s), at8(near, 257 + s) as u32);
+            put(b, (l as u32).wrapping_sub(at16(&LENGTH, s) as u32), at8(&LENGTH_EXTRA, s) as u32);
+            let d = t % 65536;
+            let s = distance_slot(d);
+            put(b, at32(&two, s), at8(far, s) as u32);
+            put(b, (d + 1).wrapping_sub(at16(&DISTANCE, s) as u32), at8(&DISTANCE_EXTRA, s) as u32);
+        }
+    }
+    if ended {
+        put(b, at32(&one, 256), at8(near, 256) as u32);
+    }
+}

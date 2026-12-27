@@ -23,6 +23,9 @@ static void count_bytes(const uint8_t *in, int64_t n, int64_t *cnt) {
 static const uint8_t QUICK_AT[66] __attribute__((aligned(64))) = {   // 0, 0, 1, 2 .. 64: from 0 for "the one before", from 2 for "the next"
     0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
     33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64};
+#elif defined(__AVX2__) && !defined(DC_PLAIN)
+#define QUICK_HALF 1
+static const uint8_t QUICK_IS[32] __attribute__((aligned(32))) = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
 #endif
 
 // Moves v, which is in the list T of 256, to its front, and returns where it was.
@@ -36,6 +39,16 @@ static inline int list_to_front(uint8_t *T, int v) {
         return (int)__builtin_ctzll(m);
     }
     int r = 64;
+#elif defined QUICK_HALF
+    const __m256i x = _mm256_loadu_si256((const __m256i *)T), all = _mm256_set1_epi8((char)v);
+    const uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, all));
+    if (m) {
+        const int at = __builtin_ctz(m);
+        const __m256i up = _mm256_alignr_epi8(x, _mm256_inserti128_si256(all, _mm256_castsi256_si128(x), 1), 15);        // each one place on, and v in front
+        _mm256_storeu_si256((__m256i *)T, _mm256_blendv_epi8(up, x, _mm256_cmpgt_epi8(_mm256_load_si256((const __m256i *)QUICK_IS), _mm256_set1_epi8((char)at))));
+        return at;
+    }
+    int r = 32;
 #else
     int r = 0;
 #endif
@@ -52,6 +65,13 @@ static inline void list_from_front(uint8_t *L, int v) {
         const __m512i x = _mm512_loadu_si512(L);
         const __m512i y = _mm512_mask_permutexvar_epi8(x, (1ull << v) - 1, _mm512_loadu_si512(QUICK_AT + 2), x);
         _mm512_storeu_si512(L, _mm512_mask_broadcastb_epi8(y, 1ull << v, _mm512_castsi512_si128(x)));
+        return;
+    }
+#elif defined QUICK_HALF
+    if (v < 32) {
+        const __m256i x = _mm256_loadu_si256((const __m256i *)L), is = _mm256_load_si256((const __m256i *)QUICK_IS), at = _mm256_set1_epi8((char)v);
+        const __m256i y = _mm256_blendv_epi8(x, _mm256_loadu_si256((const __m256i *)(L + 1)), _mm256_cmpgt_epi8(at, is));
+        _mm256_storeu_si256((__m256i *)L, _mm256_blendv_epi8(y, _mm256_broadcastb_epi8(_mm256_castsi256_si128(x)), _mm256_cmpeq_epi8(at, is)));
         return;
     }
 #endif

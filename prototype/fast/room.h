@@ -23,6 +23,13 @@ static void room_more(int64_t bytes) {                   // it takes more, or le
     pthread_cond_broadcast(&g_room.moved);
     pthread_mutex_unlock(&g_room.lock);
 }
+static int room_try(int64_t bytes) {                     // more for a while, if nobody has to wait for it. room_more() gives it back
+    pthread_mutex_lock(&g_room.lock);
+    const int ok = g_room.used + bytes <= g_room.most;
+    if (ok) g_room.used += bytes;
+    pthread_mutex_unlock(&g_room.lock);
+    return ok;
+}
 static void room_leave(int64_t bytes, int64_t kept) {    // `kept` of them wait to be written, and go by room_more()
     pthread_mutex_lock(&g_room.lock);
     g_room.busy--; g_room.used -= bytes - kept;

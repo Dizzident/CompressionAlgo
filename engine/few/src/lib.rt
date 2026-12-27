@@ -7,7 +7,7 @@
 mod curves;
 
 use curves::{SQUASH, STRETCH};
-use steps::{make, Maker};
+use steps::{make, Maker, Writer};
 
 ghost { from native.List use replicate };
 
@@ -227,4 +227,66 @@ pub fn decode(vals: &[u8], n: u64, input: &[u8]) -> Option<Vec<u8>>
         }
         None => None,
     }
+}
+
+/// Which of the values b is, or how many there are if it is none of them.
+fn place(vals: &[u8], b: u8) -> usize
+    ensures { result ≡ specs.place vals.now b }
+{
+    let mut i = 0;
+    'search: while i < vals.len() {
+        if vals[i] == b {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The values of the data in order, if they are at most four.
+pub fn values(d: &[u8]) -> Option<Vec<u8>>
+    ensures few { (v : List ℕ) → result ≡ Some v → length v ≤ 4 }
+    ensures within { (v : List ℕ) → result ≡ Some v → specs.Within v d.now }
+{
+    let mut seen = [false; 256];
+    let mut count: u32 = 0;
+    'look: for &b in d {
+        if !seen[b as usize] {
+            if count == 4 {
+                return None;
+            }
+            count += 1;
+            seen[b as usize] = true;
+        }
+    }
+    let mut vals: Vec<u8> = Vec::new();
+    let mut b: usize = 0;
+    'list: while b < 256 {
+        if seen[b] {
+            if vals.len() == 4 {
+                return None;
+            }
+            vals.push(b as u8);
+        }
+        b += 1;
+    }
+    Some(vals)
+}
+
+/// What `few_code` writes for data whose bytes are all among the values.
+pub fn encode(vals: &[u8], d: &[u8]) -> Vec<u8>
+    requires some { 0 < length vals.now }
+    requires few { length vals.now ≤ 4 }
+    requires within { specs.Within vals.now d.now }
+    requires small { length d.now ≤ 4611686018427387904 }
+    ensures { result ≡ specs.coded vals.now d.now }
+{
+    let all = vec![value(vals, 0), value(vals, 1), value(vals, 2), value(vals, 3)];
+    let mut w = Writer::new(Few::new(all, d.len() as u64));
+    'symbols: for &b in d {
+        let s = place(vals, b);
+        w.tell(s > 1);
+        w.tell(s % 2 == 1);
+    }
+    w.finish()
 }

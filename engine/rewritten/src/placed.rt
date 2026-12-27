@@ -1,0 +1,306 @@
+//! Path 8: fields that say how far away something is become the place of that thing, which is the same each time. As `r2a_discover` of prototype/fast/rel2abs.h does, this finds such fields only by
+//! what repeats: where the field and its place added up repeat far more often than the field itself, behind the same byte. Nothing here knows of any processor.
+
+use blocks::{join, put_number};
+use lists::at8;
+use super::Rewritten;
+
+/// How a field is written: its bytes, whether the high one comes first, and at which places it may stand (p % scale == phase).
+#[derive(Clone, Copy)]
+struct Field {
+    wide: usize,
+    big: bool,
+    scale: usize,
+    phase: usize,
+}
+
+const FIELDS: [Field; 6] = [
+    Field { wide: 4, big: false, scale: 1, phase: 0 },
+    Field { wide: 4, big: true, scale: 1, phase: 0 },
+    Field { wide: 2, big: false, scale: 1, phase: 0 },
+    Field { wide: 2, big: true, scale: 1, phase: 0 },
+    Field { wide: 4, big: true, scale: 2, phase: 0 },
+    Field { wide: 4, big: true, scale: 2, phase: 1 },
+];
+
+/// Of the slots, half are for the fields and half for the places.
+const SLOTS: u32 = 21;
+/// The ranges that are told apart: fields of 8, 10 and so on up to 32 bits, with their sign.
+const RANGES: usize = 13;
+/// About so many fields are looked at, at first and then of the best kind.
+const ROUGH: usize = 131072;
+const FINE: u64 = 524288;
+
+/// For each byte before a field: how many more places repeat than fields, for each range, and for all of them, and how many were seen.
+#[derive(Drop)]
+struct Look {
+    gain: Vec<i64>,
+    more: Vec<i64>,
+    seen: Vec<i64>,
+}
+
+fn at(l: &[i64], i: usize) -> i64 {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+fn add(l: &mut Vec<i64>, i: usize, v: i64) {
+    if i < l.len() {
+        l[i] = l[i].saturating_add(v);
+    }
+}
+
+/// How far a reference may lead: the data may be a part of something larger.
+fn reach(n: usize) -> i64 {
+    (if n < 67108864 { n as i64 * 4 } else { 268435456 }) + 16777216
+}
+
+/// The field at p, with its sign.
+#[inline(always)]
+fn field(d: &[u8], p: usize, f: &Field) -> i32 {
+    if p >= d.len() || d.len() - p < 4 {
+        return 0;
+    }
+    let a = d[p] as u32;
+    let b = d[p + 1] as u32;
+    if f.wide == 2 {
+        let v = if f.big { a * 256 + b } else { b * 256 + a };
+        return if v < 32768 { v as i32 } else { v as i32 - 65536 };
+    }
+    let c = d[p + 2] as u32;
+    let e = d[p + 3] as u32;
+    (if f.big { a << 24 | b << 16 | c << 8 | e } else { e << 24 | c << 16 | b << 8 | a }).cast_signed()
+}
+
+/// The place that a field at p leads to.
+#[inline(always)]
+fn target(v: i32, p: usize, f: &Field) -> u32 {
+    let place = ((if f.scale > 1 { p / 2 } else { p }) as u64 % 4294967296) as u32;
+    let a = v.cast_unsigned().wrapping_add(place);
+    if f.wide == 2 { a % 65536 } else { a }
+}
+
+#[inline(always)]
+fn mixed(v: u32, c: u32, by: u32) -> u32 {
+    let h = (v ^ c << 24).wrapping_mul(0x9e3779b1).wrapping_add(c.wrapping_mul(0x85ebca6b));
+    (h ^ h >> 15).wrapping_mul(by)
+}
+
+/// Whether this one is new.
+#[inline(always)]
+fn first(bits: &mut Vec<u64>, h: u32, some: u32, half: u32) -> bool {
+    let to = h.wrapping_mul(some) >> (33 - SLOTS) | half << (SLOTS - 1);
+    let k = (to / 64) as usize;
+    if k >= bits.len() || bits[k] >> (to % 64) & 1 == 1 {
+        return false;
+    }
+    bits[k] |= 1 << (to % 64);
+    true
+}
+
+/// In which range a field is.
+fn range(v: i32) -> usize {
+    let m = (if v < 0 { !v } else { v }).cast_unsigned();
+    let bits = if m == 0 { 1 } else { 33 - m.leading_zeros() % 33 };
+    if bits <= 8 { 0 } else { ((bits - 7) / 2) as usize }
+}
+
+/// Looks at one field or place in `some`. Which ones is told by what they are: of each, all fields that hold it or none.
+fn look(d: &[u8], f: &Field, some: u32, only: &[bool]) -> Look {
+    let mut out = Look { gain: vec![0; 256 * RANGES], more: vec![0; 256], seen: vec![0; 256] };
+    let mut bits: Vec<u64> = vec![0; 1 << (SLOTS - 6)];
+    let most = if some > 0 { 4294967295 / some } else { 0 };
+    let far = reach(d.len());
+    let scale: i64 = if f.scale > 1 { 2 } else { 1 };
+    for p in 4..d.len() {
+        if d.len() - p < 5 || (f.scale > 1 && p % 2 != f.phase) {
+            continue;
+        }
+        let c = at8(d, p - 1) as u32;
+        if !((c as usize) < only.len() && only[c as usize]) {
+            continue;
+        }
+        let v = field(d, p, f);
+        let x = v as i64 * scale;
+        if x > far || x < 0 - far {
+            continue;
+        }
+        let h = mixed(v.cast_unsigned(), c, 0x2c1b3c6d);
+        if h <= most && first(&mut bits, h, some, 0) {
+            add(&mut out.gain, (c as usize * RANGES).saturating_add(range(v)), 1);
+            add(&mut out.more, c as usize, 1);
+            add(&mut out.seen, c as usize, 1);
+        }
+        let h = mixed(target(v, p, f), c, 0x297a2d39);
+        if h <= most && first(&mut bits, h, some, 1) {
+            add(&mut out.gain, (c as usize * RANGES).saturating_add(range(v)), -1);
+            add(&mut out.more, c as usize, -1);
+            add(&mut out.seen, c as usize, 1);
+        }
+    }
+    out
+}
+
+/// How many fields behind each byte could lead to a place in the data, by every so many-th.
+fn near(d: &[u8], f: &Field, most: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = vec![0; 256];
+    let step = if most == 0 { 1 } else { d.len() / most / 2 * 2 + 1 };
+    let far = reach(d.len());
+    let mut p: usize = 1;
+    for _ in 0..d.len() / step {
+        if f.scale < 2 || p % 2 == f.phase {
+            let x = field(d, p, f) as i64 * if f.scale > 1 { 2 } else { 1 };
+            if x <= far && x >= 0 - far {
+                add(&mut out, at8(d, p.saturating_sub(1)) as usize, (step % 1048576) as i64);
+            }
+        }
+        p = p.saturating_add(step);
+    }
+    out
+}
+
+/// The least range that keeps nearly all of the gain, since fewer fields that are no references change then, and how many more repeat for a million bytes that were looked at, or 0 if
+/// that isn't worth it.
+fn ranged(l: &Look, n: usize, some: u32, is: &[bool]) -> (u32, i64) {
+    let mut sums: Vec<i64> = Vec::new();
+    let mut sum: i64 = 0;
+    let mut top: i64 = 0;
+    for r in 0..RANGES {
+        for c in 0..256usize {
+            if c < is.len() && is[c] {
+                sum = sum.saturating_add(at(&l.gain, c * RANGES + r));
+            }
+        }
+        top = if sum > top { sum } else { top };
+        sums.push(sum);
+    }
+    let seen = (n as u64 / if some > 0 { some as u64 } else { 1 } % 1099511627776) as i64;
+    for r in 0..RANGES {
+        let g = at(&sums, r);
+        if g.saturating_mul(100) >= top.saturating_mul(98) {
+            return if g > 0 && g.saturating_mul(500) >= seen { (8 + 2 * r as u32, g.saturating_mul(1000000) / (seen.saturating_add(1))) } else { (8, 0) };
+        }
+    }
+    (8, 0)
+}
+
+/// What was found: the fields, behind which bytes, of how many bits, and how many more repeat.
+#[derive(Drop)]
+struct Known {
+    field: Field,
+    after: Vec<bool>,
+    bits: u32,
+    rate: i64,
+}
+
+/// A rough look at all kinds.
+fn rough(d: &[u8], some: u32) -> Option<(Known, Look)> {
+    let all: Vec<bool> = vec![true; 256];
+    let mut best: Option<(Known, Look)> = None;
+    let mut most: i64 = 0;
+    'kinds: for &f in &FIELDS {
+        let l = look(d, &f, some, &all);
+        // Among so many bytes and kinds some differ by chance: four times what is usual is none.
+        let mut may: Vec<bool> = Vec::new();
+        let mut any = false;
+        for c in 0..256usize {
+            let more = at(&l.more, c);
+            let is = more >= 16 && more.saturating_mul(more) >= at(&l.seen, c).saturating_mul(16);
+            any = any || is;
+            may.push(is);
+        }
+        if !any {
+            continue;
+        }
+        let there = near(d, &f, 32768);
+        let mut after: Vec<bool> = Vec::new();
+        for c in 0..256usize {
+            after.push(c < may.len() && may[c] && at(&l.more, c).saturating_mul(some as i64).saturating_mul(8) >= at(&there, c));
+        }
+        let (bits, rate) = ranged(&l, d.len(), some, &after);
+        if rate > most {
+            most = rate;
+            best = Some((Known { field: f, after, bits, rate }, l));
+        }
+    }
+    best
+}
+
+/// One in how many of n is about `most`, as a power of 2.
+fn one_in(n: u64, most: u64) -> u32 {
+    for k in 0..16u32 {
+        if n >> k <= most {
+            return 1 << k;
+        }
+    }
+    65536
+}
+
+/// The square root of v, rounded down.
+fn root(v: i64) -> i64 {
+    let mut low: i64 = 0;
+    for k in 0..31u32 {
+        let next = low | 1 << (30 - k);
+        if next.saturating_mul(next) <= v {
+            low = next;
+        }
+    }
+    low
+}
+
+/// Counts those again behind which there may be such fields, as exactly as can be.
+fn fine(d: &[u8], some: u32, k: &Known, l: &Look) -> Option<Known> {
+    let there = near(d, &k.field, ROUGH);
+    let mut only: Vec<bool> = Vec::new();
+    let mut all: u64 = 0;
+    for c in 0..256usize {
+        let most = at(&l.more, c).saturating_add(root(at(&l.seen, c)).saturating_mul(2)).saturating_mul(some as i64);
+        let is = most >= 32 && most.saturating_mul(12) >= at(&there, c);
+        if is {
+            all = all.saturating_add(at(&there, c).unsigned_abs());
+        }
+        only.push(is);
+    }
+    let some = one_in(all, FINE);
+    let l = look(d, &k.field, some, &only);
+    let mut after: Vec<bool> = Vec::new();
+    for c in 0..256usize {
+        let more = at(&l.more, c);
+        let of = more.saturating_mul(some as i64);
+        after.push(c < only.len() && only[c] && more >= 16 && of >= 32 && of.saturating_mul(12) >= at(&there, c) && (some == 1 || more.saturating_mul(more) >= at(&l.seen, c).saturating_mul(9)));
+    }
+    let (bits, rate) = ranged(&l, d.len(), some, &after);
+    if rate > 0 { Some(Known { field: k.field, after, bits, rate }) } else { None }
+}
+
+/// The data with places for distances, and how many more values repeat for a million bytes.
+pub fn rewrite(d: &[u8]) -> Option<(Rewritten, i64)> {
+    if d.len() < 4096 {
+        return None;
+    }
+    let some = one_in(d.len() as u64, ROUGH as u64);
+    let (known, l) = rough(d, some)?;
+    let known = match fine(d, some, &known, &l) {
+        None => known,
+        Some(k) => k,
+    };
+    let mut way: Vec<u8> = Vec::new();
+    put_number(&mut way, known.field.wide as u64);
+    put_number(&mut way, if known.field.big { 1 } else { 0 });
+    put_number(&mut way, known.field.scale as u64);
+    put_number(&mut way, known.field.phase as u64);
+    put_number(&mut way, known.bits as u64);
+    for i in 0..32usize {
+        let mut v: u8 = 0;
+        for b in 0..8usize {
+            if i * 8 + b < known.after.len() && known.after[i * 8 + b] {
+                v |= 1 << (b as u32);
+            }
+        }
+        way.push(v);
+    }
+    let (t, _) = places::way(&way, 0)?;
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 8);
+    join(&mut front, &way);
+    Some((Rewritten { front, inner: places::moved(&t, d, true), rest: None, sure: true }, known.rate))
+}

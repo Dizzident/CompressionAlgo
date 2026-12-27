@@ -1,0 +1,462 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 22: `spelled_decode` of `prototype/fast/fast.c` and `spelled.h`. Runs of symbols in a text that spell out bytes, in base64 or hexadecimal digits, were taken out of it, and
+//! the bytes were packed by themselves. So was text of 16 bits a character, as UTF-8. Notes say where each run stood and how it was written: what stands between two symbols
+//! and between two lines, and how long the lines are.
+
+use blocks::join;
+use choices::Source;
+use headers::within;
+use lists::at8;
+use reading::{next, taken};
+use streams::reads::{flag, number};
+use streams::Notes;
+
+ghost { from Rattle.choices.specs use Reads, place };
+ghost { from native.List use drop, length };
+
+/// How a run is written.
+#[derive(Drop)]
+pub struct Style {
+    pub kind: u64, // 0 is base64, 1 and 2 are hexadecimal digits with small and large letters, 3 and 4 characters of 16 bits with the low byte first and last
+    pub between: Vec<u8>, // two symbols
+    pub line: Vec<u8>, // what stands between two lines
+    pub width: u64, // symbols in each line after the first
+    pub sound: bool, // or else it was no style
+}
+
+/// A run, as the notes say it.
+#[derive(Drop)]
+pub struct Run {
+    pub gap: u64, // how much stands before it, from the last one on
+    pub style: Style,
+    pub first: u64, // symbols in the first line
+    pub more: u64, // and in all others
+}
+
+// ---- notes
+
+fn letters(s: &mut Source<'_>, m: &mut Notes, k: u64) -> Vec<u8>
+    ensures { Reads (specs.letters k [] m.old) s.old s.new (result, m.new) }
+{
+    let mut all = Vec::new();
+    let mut f = k;
+    while f > 0 {
+        f -= 1;
+        all.push((number(s, m, 4) % 256) as u8);
+    }
+    all
+}
+
+fn copy(l: &[u8]) -> Vec<u8>
+    ensures { result ≡ l.now }
+{
+    let mut all = Vec::new();
+    join(&mut all, l);
+    all
+}
+
+/// No style that there is.
+fn unsound() -> Style
+    ensures { result ≡ specs.unsound }
+{
+    Style { kind: 0, between: Vec::new(), line: Vec::new(), width: 0, sound: false }
+}
+
+/// Another style than the last one, once its numbers are known.
+fn other(s: &mut Source<'_>, m: &mut Notes, kind: u64, between: u64, line: u64, width: u64) -> Style
+    ensures { Reads (specs.other kind between line width m.old) s.old s.new (result, m.new) }
+{
+    if kind > 4 || between > 8 || line > 48 {
+        return unsound();
+    }
+    let between = letters(s, m, between);
+    let line = letters(s, m, line);
+    Style { kind, between, line, width, sound: true }
+}
+
+/// The same as the last one, or another.
+fn styled(s: &mut Source<'_>, m: &mut Notes, was: &Style) -> Style
+    ensures { Reads (specs.styled was.now m.old) s.old s.new (result, m.new) }
+{
+    if flag(s, m, 0) {
+        return Style { kind: was.kind, between: copy(&was.between), line: copy(&was.line), width: was.width, sound: was.sound };
+    }
+    let kind = number(s, m, 1) % 4294967296; // C keeps 32 bits of these three
+    let between = number(s, m, 2) % 4294967296;
+    let line = number(s, m, 2) % 4294967296;
+    let width = number(s, m, 3);
+    other(s, m, kind, between, line, width)
+}
+
+fn first_line(s: &mut Source<'_>, m: &mut Notes, width: u64) -> u64
+    ensures { Reads (specs.first_line width m.old) s.old s.new (result, m.new) }
+{
+    if flag(s, m, 2) { width } else { number(s, m, 5) }
+}
+
+/// How many symbols the first line has, and how many follow in others.
+fn extent(s: &mut Source<'_>, m: &mut Notes, width: u64) -> (u64, u64)
+    ensures { Reads (specs.extent width m.old) s.old s.new (result, m.new) }
+{
+    if flag(s, m, 1) {
+        let first = first_line(s, m, width);
+        let more = number(s, m, 6);
+        (first, more)
+    } else {
+        (number(s, m, 7), 0)
+    }
+}
+
+fn run(s: &mut Source<'_>, m: &mut Notes, was: &Style) -> Run
+    ensures { Reads (specs.run was.now m.old) s.old s.new (result, m.new) }
+{
+    let gap = number(s, m, 0);
+    let style = styled(s, m, was);
+    let (first, more) = extent(s, m, style.width);
+    Run { gap, style, first, more }
+}
+
+// ---- symbols
+
+/// The letter of base64 for 6 bits.
+fn letter(v: u32) -> u8
+    requires { v < 64 }
+    ensures { result ≡ specs.letter v }
+{
+    if v < 26 {
+        (65 + v) as u8
+    } else if v < 52 {
+        (71 + v) as u8
+    } else if v < 62 {
+        (v - 4) as u8
+    } else if v == 62 {
+        43
+    } else {
+        47
+    }
+}
+
+/// The hexadecimal digit for 4 bits.
+fn digit(v: u8, large: bool) -> u8
+    requires { v < 16 }
+    ensures { result ≡ specs.digit v large }
+{
+    if v < 10 {
+        48 + v
+    } else if large {
+        55 + v
+    } else {
+        87 + v
+    }
+}
+
+/// The 6 bits for letter c.
+fn six(b: &[u8], c: u64) -> u32
+    requires { c < 2 ^ 32 }
+    ensures value { result ≡ specs.six b.now c }
+    ensures small { result < 64 }
+{
+    let q = (6 * c / 8) as usize;
+    let two = at8(b, q) as u32 * 256 + at8(b, q + 1) as u32;
+    (two >> (10 - (6 * c % 8) as u32)) % 64
+}
+
+/// What stands before symbol c.
+fn before(t: &Run, c: u64, left: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.before t.now.style c left }
+{
+    if left == 0 {
+        join(out, &t.style.line);
+    } else if c > 0 {
+        join(out, &t.style.between);
+    }
+}
+
+/// Symbol c, and what stands before it.
+fn symbol(t: &Run, b: &[u8], c: u64, left: u64, out: &mut Vec<u8>)
+    requires { c < 2 ^ 32 }
+    ensures { out.new ≡ specs.symbol t.now b.now c left out.old }
+{
+    before(t, c, left, out);
+    if t.style.kind == 0 {
+        out.push(letter(six(b, c)));
+    } else {
+        let v = at8(b, c as usize);
+        out.push(digit(v / 16, t.style.kind == 2));
+        out.push(digit(v % 16, t.style.kind == 2));
+    }
+}
+
+/// All of the run whose bytes are b.
+fn spell(t: &Run, b: &[u8], out: &mut Vec<u8>)
+    requires { t.now.first + t.now.more < 2 ^ 32 }
+    ensures { out.new ≡ specs.spell t.now b.now out.old }
+{
+    let mut c = 0;
+    let mut left = t.first;
+    let mut f = t.first + t.more;
+    while f > 0 {
+        f -= 1;
+        symbol(t, b, c, left, out);
+        left = if left == 0 { t.style.width.saturating_sub(1) } else { left - 1 };
+        c += 1;
+    }
+}
+
+// ---- characters of 16 bits
+
+/// How far a text was read, and whether it had all that was asked for.
+#[derive(Drop)]
+pub struct Eye {
+    pub i: usize,
+    pub fine: bool,
+}
+
+/// The next character of UTF-8. What isn't UTF-8 gives something too.
+fn character(text: &[u8], e: &mut Eye) -> u32
+    ensures value { (e.new, result) ≡ specs.character text.now e.old }
+    ensures small { result < 65536 }
+{
+    let i = e.i;
+    if i >= text.len() {
+        e.fine = false;
+        return 0;
+    }
+    let v = at8(text, i) as u32;
+    if v >= 224 {
+        if text.len() - i < 3 {
+            e.fine = false;
+            return 0;
+        }
+        e.i = i + 3;
+        v % 16 * 4096 + at8(text, i + 1) as u32 % 64 * 64 + at8(text, i + 2) as u32 % 64
+    } else if v >= 128 {
+        if text.len() - i < 2 {
+            e.fine = false;
+            return 0;
+        }
+        e.i = i + 2;
+        v % 32 * 64 + at8(text, i + 1) as u32 % 64
+    } else {
+        e.i = i + 1;
+        v
+    }
+}
+
+/// The two bytes of a character.
+fn two(last: bool, v: u32, out: &mut Vec<u8>)
+    requires { v < 65536 }
+    ensures { out.new ≡ out.old ++ specs.two last v }
+{
+    if last {
+        out.push((v / 256) as u8);
+        out.push((v % 256) as u8);
+    } else {
+        out.push((v % 256) as u8);
+        out.push((v / 256) as u8);
+    }
+}
+
+/// So many characters, from place i of the text on.
+fn widen(text: &[u8], i: usize, count: u64, last: bool, out: &mut Vec<u8>) -> Eye
+    ensures { (result, out.new) ≡ specs.widen count text.now last (specs.from i) out.old }
+{
+    let mut e = Eye { i, fine: true };
+    let mut f = count;
+    while f > 0 {
+        f -= 1;
+        let v = character(text, &mut e);
+        if !e.fine {
+            return e;
+        }
+        two(last, v, out);
+    }
+    e
+}
+
+// ---- all of it
+
+/// How many bytes the text of a run has, if it has fewer than 2^32 symbols.
+fn long(t: &Run) -> u64
+    requires { (t.now.first + t.now.more ≤ 2 ^ 32) × (length t.now.style.between ≤ 8) × (length t.now.style.line ≤ 48) }
+    ensures { result ≡ specs.long t.now }
+{
+    let count = t.first + t.more;
+    if t.style.kind > 2 {
+        return 2 * count;
+    }
+    let lines = if t.more == 0 || t.style.width == 0 { 0 } else { (t.more - 1) / t.style.width + 1 };
+    let chars = if t.style.kind == 0 { 1 } else { 2 };
+    count * chars + count.saturating_sub(1).saturating_sub(lines) * t.style.between.len() as u64 + lines * t.style.line.len() as u64
+}
+
+/// Whether that can be a run, if n bytes are left.
+fn sound(t: &Run, n: u64) -> bool
+    requires { n ≤ 2 ^ 31 }
+    ensures value { result ≡ specs.sound t.now n }
+{
+    if !t.style.sound || t.style.between.len() > 8 || t.style.line.len() > 48 || t.first < 1 || t.first > n || t.more > n || t.first + t.more > n {
+        return false;
+    }
+    if t.more > 0 && (t.style.kind > 2 || t.style.line.len() == 0 || t.style.width < 1 || t.style.width > n) {
+        return false;
+    }
+    long(t) <= n
+}
+
+/// How many bytes so many symbols spell out.
+fn size(kind: u64, count: u64) -> u64
+    requires { count ≤ 2 ^ 32 }
+    ensures { result ≡ specs.size kind count }
+{
+    if kind == 0 { count * 6 / 8 } else { count }
+}
+
+/// What other paths packed: what stands between the runs, the bytes that they spell, and the text of 16 bits.
+#[derive(Drop)]
+pub struct Parts {
+    pub rest: Vec<u8>,
+    pub bytes: Vec<u8>,
+    pub text: Vec<u8>,
+}
+
+/// What is there so far, and how far each part was read.
+#[derive(Drop)]
+pub struct Now {
+    pub out: Vec<u8>,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub was: Style,
+    pub fine: bool,
+}
+
+/// The next k bytes of the rest.
+fn gap(w: &mut Now, rest: &[u8], k: u64, n: usize)
+    ensures { w.new ≡ specs.gap rest.now k n w.old }
+{
+    if w.out.len() > n || w.a > rest.len() || k > (n - w.out.len()) as u64 || k > (rest.len() - w.a) as u64 {
+        w.fine = false;
+        return;
+    }
+    let e = w.a + k as usize;
+    join(&mut w.out, &rest[w.a..e]);
+    w.a = e;
+}
+
+/// A run of symbols, whose bytes are the next k.
+fn spelled(w: &mut Now, t: Run, bytes: &[u8], k: u64)
+    requires { t.first + t.more < 2 ^ 32 }
+    ensures { w.new ≡ specs.spelled w.old t bytes.now k }
+{
+    if w.b > bytes.len() || k > (bytes.len() - w.b) as u64 {
+        w.fine = false;
+        return;
+    }
+    let e = w.b + k as usize;
+    spell(&t, &bytes[w.b..e], &mut w.out);
+    w.b = e;
+    w.was = t.style;
+}
+
+/// A run, once what stands before it is there.
+fn placed(w: &mut Now, t: Run, parts: &Parts, n: usize)
+    requires { n ≤ 1073741824 }
+    ensures { w.new ≡ specs.placed t parts.now n w.old }
+{
+    if w.out.len() > n || !sound(&t, (n - w.out.len()) as u64) {
+        w.fine = false;
+        return;
+    }
+    let count = t.first + t.more;
+    if t.style.kind > 2 {
+        let e = widen(&parts.text, w.c, count, t.style.kind == 4, &mut w.out);
+        w.c = e.i;
+        w.fine = e.fine;
+        w.was = t.style;
+    } else {
+        let k = size(t.style.kind, count);
+        spelled(w, t, &parts.bytes, k);
+    }
+}
+
+fn runs(s: &mut Source<'_>, m: &mut Notes, w: &mut Now, parts: &Parts, count: u64, n: usize)
+    requires { n ≤ 1073741824 }
+    ensures { (place s.new, m.new, w.new) ≡ specs.runs count parts.now n (place s.old) m.old w.old }
+{
+    let mut k = count;
+    while k > 0 {
+        k -= 1;
+        if !w.fine {
+            return;
+        }
+        let t = run(s, m, &w.was);
+        gap(w, &parts.rest, t.gap, n);
+        if w.fine {
+            placed(w, t, parts, n);
+        }
+    }
+}
+
+fn fresh() -> Now
+    ensures { result ≡ specs.fresh }
+{
+    Now { out: Vec::new(), a: 0, b: 0, c: 0, was: Style { kind: 0, between: Vec::new(), line: Vec::new(), width: 0, sound: true }, fine: true }
+}
+
+/// The numbers in front, and the notes.
+#[derive(Drop)]
+pub struct Front {
+    pub count: u64, // of the runs
+    pub notes: Vec<u8>,
+    pub tail: u64, // how much of the first part is text of 16 bits, which then has no part of its own
+}
+
+pub fn front(r: &[u8], at: usize, n: usize) -> Option<(Front, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 1073741824) }
+    ensures all { specs.front n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (count, i) = within(r, at, 1, n as u64)?;
+    let (size, i) = next(r, i);
+    let (notes, i) = taken(r, i, size)?;
+    let (tail, i) = within(r, i, 0, 2 * n as u64)?;
+    Some((Front { count, notes, tail }, i))
+}
+
+/// The text of 16 bits is taken out of the first part, if it stands there.
+fn parted(tail: u64, parts: Parts) -> Option<Parts>
+    ensures { result ≡ specs.parted tail parts }
+{
+    if tail == 0 {
+        return Some(parts);
+    }
+    if tail > parts.rest.len() as u64 || parts.text.len() > 0 {
+        return None;
+    }
+    let m = parts.rest.len() - tail as usize;
+    Some(Parts { rest: copy(&parts.rest[..m]), bytes: parts.bytes, text: copy(&parts.rest[m..]) })
+}
+
+/// The n bytes.
+pub fn restore(front: &Front, parts: Parts, n: usize) -> Option<Vec<u8>>
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.restore front.now parts n }
+{
+    let parts = parted(front.tail, parts)?;
+    let mut s = Source::new(&front.notes);
+    let mut m = streams::notes();
+    let mut w = fresh();
+    runs(&mut s, &mut m, &mut w, &parts, front.count, n);
+    if !w.fine || s.over() || w.b != parts.bytes.len() || w.c != parts.text.len() || w.a > parts.rest.len() {
+        return None;
+    }
+    let left = (parts.rest.len() - w.a) as u64;
+    gap(&mut w, &parts.rest, left, n);
+    if !w.fine || w.out.len() != n {
+        return None;
+    }
+    Some(w.out)
+}

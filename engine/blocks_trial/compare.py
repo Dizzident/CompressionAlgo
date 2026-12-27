@@ -62,18 +62,33 @@ def get(d, i):
     return v, i
 
 
+def cuts(r, n, count):
+    """Where the blocks of n bytes begin and end: equally far apart, or anywhere."""
+    if r.random() < 0.3 or not count <= n < 1 << 62:
+        return [n * k // count for k in range(count + 1)]
+    return [0, *sorted(r.sample(range(1, n), count - 1)), n]
+
+
+def least(n):
+    """The least MiB that a block of n bytes may claim."""
+    return ((32 << 20) + 2 * n + (0 if n > 1 << 26 else 6 * n) >> 20) + 1
+
+
 def forged(r):
     """An archive whose blocks hold noise, with numbers that are often at the edge of what is allowed."""
     count = r.choice([1, 2, 2, 3, 3, 4, 5, 8, 9, 16, 17, r.randrange(2, 200)])
-    longest = r.choice([1, 3, 100, 20000, 1 << 20, 1 << 25, 1 << 26, (1 << 26) + 1, 1 << 30])
+    longest = r.choice([1, 3, 100, 20000, 1 << 20, 1 << 25, 1 << 26, (1 << 26) + 1, 1 << 28, 1 << 29, (1 << 29) + 1, 1 << 30])
     n = max(1, r.randrange(count * longest // 2, count * longest + 1)) if r.random() < 0.9 else count * longest
     if r.random() < 0.02:
         n = r.choice([count - 1, count, 0, 1 << 63, M, 1 << 62])
     blocks, sums, takes = [], [], []
+    ends = cuts(r, n, count)
     for k in range(count):
-        want = n * (k + 1) // count - n * k // count
+        want = ends[k + 1] - ends[k]
         if r.random() < 0.002:
             want += r.choice([-1, 1])
+        if r.random() < 0.002:
+            want = r.choice([0, 1 << 26, 1 << 29, (1 << 29) + 1, 1 << 63, M])
         sums.append(r.randbytes(4))
         inside = put(max(want, 0), r) + sums[-1] + r.randbytes(r.choice([0, 0, 1, 2, 5, 20, 40, r.randrange(300)]))
         if want < 5000 and r.random() < 0.0005:  # packed to 1 MiB more than it holds, or almost, or over that
@@ -81,10 +96,10 @@ def forged(r):
         size = len(inside)
         if r.random() < 0.003:
             size = r.choice([0, 4, 5, size + 1, 1 << 63, M, 1 << 40, (1 << 63) - 1])
-        least = min(33 + max(want, 0) // 131072, 1 << 20)  # the least that a block may claim
-        mib = r.choice([least, least, least + 1 if least < 1 << 20 else least, 1 << 20, r.randrange(least, (1 << 20) + 1)])
+        few = min(least(max(want, 0)), 1 << 20)
+        mib = r.choice([few, few, few + 1 if few < 1 << 20 else few, 1 << 20, r.randrange(few, (1 << 20) + 1)])
         if r.random() < 0.003:
-            mib = r.choice([least - 1, least - 1, 0, 1, 32, (1 << 20) + 1, r.randrange(1 << 21), 1 << 32, 1 << 63, M])
+            mib = r.choice([few - 1, few - 1, 0, 1, 32, (1 << 20) + 1, r.randrange(1 << 21), 1 << 32, 1 << 63, M])
         takes.append((mib & 0xFFFFFFFF).to_bytes(4, "little"))
         blocks.append(put(size, r) + put(mib, r) + inside)
     end = check_sum(b"".join(sums + takes if r.random() < 0.98 else sums))
@@ -158,7 +173,7 @@ def build(to):
     last = "    if (len - pos != 4 || sum != check_sum((const uint8_t *)sums, blocks * 8)) return fb_fault(-2);\n"
     change(last, last + """    if (g_tables) {
     printf("%lld bytes in %lld blocks:", (long long)n, (long long)blocks);
-    for (int64_t k = 0; k < blocks; k++) printf(" %lld+%lld at %lld+%lld sum %u mib %lld", (long long)fb_from(n, blocks, k), (long long)(fb_from(n, blocks, k + 1) - fb_from(n, blocks, k)), (long long)place[k], (long long)size[k], sums[k], (long long)takes[k]);
+    for (int64_t k = 0; k < blocks; k++) printf(" %lld+%lld at %lld+%lld sum %u mib %lld", (long long)cut[k], (long long)(cut[k + 1] - cut[k]), (long long)place[k], (long long)size[k], sums[k], (long long)takes[k]);
     puts(""); free(place); free(sums); fb_close(&f);
     return 0;
     }
@@ -224,8 +239,9 @@ def data(r, count, folder, c):
         blocks = r.choice([2, 2, 3, 4, 7, 16, 40])
         file = r.randbytes(r.randrange(blocks, blocks * r.choice([2, 50, 3000])))
         n, sums, takes, insides, memory = len(file), b"", b"", [], []
+        ends = cuts(r, n, blocks)
         for k in range(blocks):
-            d = file[n * k // blocks : n * (k + 1) // blocks]
+            d = file[ends[k] : ends[k + 1]]
             sums += check_sum(d)
             insides.append(put(len(d)) + check_sum(d) + held(r, d))
             memory.append(r.choice([33, 40, 300]))

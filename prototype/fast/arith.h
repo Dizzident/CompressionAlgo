@@ -56,6 +56,10 @@ AR_IN int ar_best(const uint8_t *hits, int may) {
     const __m128i x = _mm_minpos_epu16(_mm_sub_epi16(_mm_set1_epi16(255), _mm_maskz_cvtepu8_epi16((__mmask8)may, _mm_loadl_epi64((const __m128i *)hits))));
     const int v = _mm_cvtsi128_si32(x);
     return (255 - (v & 0xffff)) | (v >> 16) << 8;
+#elif defined MX_HALF
+    const __m128i bit = _mm_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128), is = _mm_cmpeq_epi16(_mm_and_si128(_mm_set1_epi16((short)may), bit), bit);
+    const int v = _mm_cvtsi128_si32(_mm_minpos_epu16(_mm_sub_epi16(_mm_set1_epi16(255), _mm_and_si128(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)hits)), is))));
+    return (255 - (v & 0xffff)) | (v >> 16) << 8;
 #else
     int best = 0, from = 0;
     for (int r = 0; r < AR_RELS; r++) if ((may >> r & 1) && hits[r] > best) { best = hits[r]; from = r; }
@@ -67,6 +71,13 @@ AR_IN void ar_judge(uint8_t *hits, const uint64_t *would, uint64_t v, int may) {
     const __mmask8 is = _mm512_mask_cmpeq_epi64_mask((__mmask8)may, _mm512_load_si512(would), _mm512_set1_epi64((int64_t)v));
     const __m128i h = _mm_loadl_epi64((const __m128i *)hits), half = _mm_and_si128(_mm_srli_epi16(h, 1), _mm_set1_epi8(7));
     _mm_storel_epi64((__m128i *)hits, _mm_mask_min_epu8(half, is, _mm_add_epi8(h, _mm_set1_epi8(1)), _mm_set1_epi8(15)));
+#elif defined MX_HALF
+    const __m256i all = _mm256_set1_epi64x((int64_t)v);
+    #define SAME(k) _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(_mm256_loadu_si256((const __m256i *)would + (k)), all)))
+    const int is = (SAME(0) | SAME(1) << 4) & may;
+    #undef SAME
+    const __m128i h = _mm_loadl_epi64((const __m128i *)hits), half = _mm_and_si128(_mm_srli_epi16(h, 1), _mm_set1_epi8(7)), bit = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
+    _mm_storel_epi64((__m128i *)hits, _mm_blendv_epi8(half, _mm_min_epu8(_mm_add_epi8(h, _mm_set1_epi8(1)), _mm_set1_epi8(15)), _mm_cmpeq_epi8(_mm_and_si128(_mm_set1_epi8((char)is), bit), bit)));
 #else
     for (int r = 0; r < AR_RELS; r++) hits[r] = (uint8_t)(may >> r & 1 && would[r] == v ? hits[r] + (hits[r] < 15) : hits[r] / 2);
 #endif

@@ -1,0 +1,462 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Writes what `sorted` restores: the data is read as it is, by columns or by fields, sorted by what follows each byte, and coded in segments, by the last
+//! bytes, with a tree for the codes or without one, or as runs. The choices are those of `bwt_encode_raw` in `prototype/fast/fast.c`. What is read by
+//! columns or by fields is read back, and what the coders write is compared with what they were given. So `None` would mean a fault here, and nothing that is
+//! written can be wrong.
+
+use blocks::{join, put_number};
+use coder64::Encoder;
+use numbers::Numbers;
+use recent::{shape, Shape};
+use sorted::{full, least, lengths, starts};
+
+/// A stream behind its length.
+fn put_stream(out: &mut Vec<u8>, s: &[u8])
+    ensures { out.new ≡ out.old ++ specs.put_stream s.now }
+{
+    put_number(out, s.len() as u64);
+    join(out, s);
+}
+
+// ---- the codes for the bytes that are neither of the two before them
+
+/// How often each byte is neither of the last two distinct ones, if each segment begins anew.
+fn escapes(t: &[u8], each: usize) -> Vec<u64>
+    ensures { length result ≡ 256 }
+{
+    let mut count: Vec<u64> = vec![0; 256];
+    let (mut last, mut before) = (0u8, 1u8);
+    let mut left = each;
+    for &b in t {
+        if left == 0 {
+            last = 0;
+            before = 1;
+            left = each;
+        }
+        left = left.saturating_sub(1);
+        if b == last {
+            continue;
+        }
+        if b != before {
+            let k = b as usize;
+            count[k] = count[k].saturating_add(1);
+        }
+        before = last;
+        last = b;
+    }
+    count
+}
+
+/// A byte, or several under one node, by how often they come. The root is under none, which 0 says.
+#[derive(Clone, Copy, Drop)]
+struct Node {
+    count: u64,
+    up: usize,
+    open: bool,
+}
+
+fn node(nodes: &[Node], i: usize) -> Node {
+    if i < nodes.len() { nodes[i] } else { Node { count: 18446744073709551615, up: 0, open: false } }
+}
+
+/// The two rarest that are under none yet, the first ones of those that are as rare.
+fn rarest(nodes: &[Node]) -> (usize, usize) {
+    let none = nodes.len();
+    let mut a = none;
+    let mut b = none;
+    for i in 0..nodes.len() {
+        let x = node(nodes, i);
+        if x.open {
+            if x.count < node(nodes, a).count {
+                b = a;
+                a = i;
+            } else if x.count < node(nodes, b).count {
+                b = i;
+            }
+        }
+    }
+    (a, b)
+}
+
+/// The tree in which two such always come under one node, until one is left.
+fn grown(nodes: Vec<Node>) -> Vec<Node> {
+    let mut nodes = nodes;
+    for _ in 0..nodes.len() {
+        let (a, b) = rarest(&nodes);
+        let up = nodes.len();
+        if a >= up || b >= up {
+            break;
+        }
+        let (x, y) = (nodes[a], nodes[b]);
+        nodes[a] = Node { count: x.count, up, open: false };
+        nodes[b] = Node { count: y.count, up, open: false };
+        nodes.push(Node { count: x.count.saturating_add(y.count), up: 0, open: true });
+    }
+    nodes
+}
+
+/// How many nodes are above this one.
+fn depth(nodes: &[Node], i: usize) -> u8 {
+    let mut j = i;
+    let mut d: u8 = 0;
+    for _ in 0..nodes.len() {
+        let up = node(nodes, j).up;
+        if up == 0 {
+            break;
+        }
+        d = d.saturating_add(1);
+        j = up;
+    }
+    d
+}
+
+/// How long the code of each byte is, at most 15 bits. If one is longer, all counts are halved until none is.
+fn codes(count: Vec<u64>) -> Vec<u8> {
+    let mut count = count;
+    for _ in 0..64 {
+        let mut nodes: Vec<Node> = Vec::new();
+        for &c in &count {
+            if c > 0 {
+                nodes.push(Node { count: c, up: 0, open: true });
+            }
+        }
+        let some = nodes.len();
+        let nodes = grown(nodes);
+        let mut out: Vec<u8> = Vec::new();
+        let mut half: Vec<u64> = Vec::new();
+        let mut top: u8 = 0;
+        let mut k: usize = 0;
+        'bytes: for &c in &count {
+            let mut l: u8 = 0;
+            if c > 0 {
+                l = if some == 1 { 1 } else { depth(&nodes, k) };
+                k = k.saturating_add(1);
+            }
+            if l > top {
+                top = l;
+            }
+            out.push(l);
+            half.push(if c > 0 { (c >> 1) | 1 } else { 0 });
+        }
+        if top <= 15 {
+            return out;
+        }
+        count = half;
+    }
+    Vec::new()
+}
+
+/// The lengths of the codes as a stream, each foretold by the one before.
+fn told(len: &[u8]) -> Vec<u8> {
+    let mut e = Encoder::new();
+    let mut t = Numbers::new();
+    let mut last: usize = 0;
+    for &l in len {
+        t.encode(&mut e, last % 64, l as u64);
+        last = l as usize;
+    }
+    e.finish()
+}
+
+/// A tree over the bytes, and what says it.
+#[derive(Drop)]
+struct Told {
+    stream: Vec<u8>,
+    shape: Option<Shape>,
+}
+
+/// The tree for the bytes that are neither of the two before them. It pays where its codes are short. Where they are near 8 bits, the 8 bits of the byte are as few.
+fn tree(t: &[u8], each: usize) -> Option<Told>
+    ensures { (x : types.Told) → result ≡ Some x → specs.Tells x.stream x.shape }
+{
+    let count = escapes(t, each);
+    let len = codes(count.clone());
+    let mut all: u64 = 0;
+    let mut bits: u64 = 0;
+    for b in 0..256usize {
+        if b < count.len() && b < len.len() {
+            all = all.saturating_add(count[b]);
+            bits = bits.saturating_add(count[b].saturating_mul(len[b] as u64));
+        }
+    }
+    if bits > all.saturating_mul(650) / 100 {
+        return None;
+    }
+    let stream = told(&len);
+    let back = lengths(&stream);
+    if full(&back) { Some(Told { stream, shape: Some(shape(back)) }) } else { None }
+}
+
+// ---- the segments
+
+/// t in so many segments of so many bytes.
+fn segments(t: &[u8], count: u64, each: usize, by_runs: bool, tree: &Option<Shape>) -> Option<Vec<u8>>
+    ensures { (w : List ℕ) → result ≡ Some w → specs.Segments t.now count each by_runs tree.now w }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    let mut k = count;
+    'segments: while k > 0 {
+        k -= 1;
+        let left = t.len() - at;
+        let m = if left < each { left } else { each };
+        let part = &t[at..at + m];
+        let c = if by_runs { distance::write(part)? } else { recent::write(part, tree)? };
+        put_stream(&mut out, &c);
+        at += m;
+    }
+    if at == t.len() { Some(out) } else { None }
+}
+
+/// How many bytes a coder takes, or very many if it can't.
+fn taken(c: Option<Vec<u8>>) -> u64 {
+    match c {
+        Some(c) => c.len() as u64,
+        None => 1099511627776,
+    }
+}
+
+const SAMPLE: usize = 8192;
+
+/// Whether to code t as runs: unless coding samples of it by the last bytes takes less than 4/5 as much.
+fn runs_pay(t: &[u8], second: usize, tree: &Option<Shape>) -> bool {
+    let n = t.len();
+    let mut last: u64 = 0;
+    let mut runs: u64 = 0;
+    for i in 0..2usize {
+        let from = if i == 0 || second > n { 0 } else { second };
+        let long = if n <= 2 * SAMPLE { n } else { SAMPLE };
+        let m = if n - from < long { n - from } else { long };
+        if i == 0 || n > 2 * SAMPLE {
+            let part = &t[from..from + m];
+            last = last.saturating_add(taken(recent::write(part, tree)));
+            runs = runs.saturating_add(taken(distance::write(part)));
+        }
+    }
+    runs.saturating_mul(4) <= last.saturating_mul(5).saturating_add(64)
+}
+
+/// The segments, and the number that says how they were coded.
+#[derive(Drop)]
+struct Coded {
+    how: u64,
+    stream: Vec<u8>,
+}
+
+/// Sorted bytes in the smaller way to code them.
+fn coded(t: &[u8], count: u64) -> Option<Coded>
+    requires { (1 ≤ count) × (count ≤ 64) × (length t.now < 2147483648) }
+    ensures { (c : types.Coded) → result ≡ Some c → specs.Codes t.now count c.how c.stream }
+{
+    let each = ((t.len() as u64 + count - 1) / count) as usize;
+    let mut out: Vec<u8> = Vec::new();
+    let x = tree(t, each);
+    let none: Option<Shape> = None;
+    let by = match &x {
+        Some(x) => &x.shape,
+        None => &none,
+    };
+    if runs_pay(t, (count / 2) as usize * each, by) {
+        join(&mut out, &segments(t, count, each, true, &None)?);
+        return Some(Coded { how: 2, stream: out });
+    }
+    match &x {
+        Some(x) => {
+            put_stream(&mut out, &x.stream);
+            join(&mut out, &segments(t, count, each, false, &x.shape)?);
+            Some(Coded { how: 1, stream: out })
+        }
+        None => {
+            join(&mut out, &segments(t, count, each, false, &None)?);
+            Some(Coded { how: 0, stream: out })
+        }
+    }
+}
+
+/// What `sorted` reads as sorted data that gives e.
+fn held(e: &[u8]) -> Option<Vec<u8>>
+    requires { length e.now < 2147483648 }
+    ensures { (w : List ℕ) → result ≡ Some w → specs.Held e.now w }
+{
+    let n = e.len();
+    let s = sorting::sorted(e)?;
+    if s.row > n || s.row == 0 && n > 0 {
+        return None;
+    }
+    let count = least(n as u64);
+    let c = coded(&s.t, count)?;
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, s.row as u64);
+    put_number(&mut out, count);
+    put_number(&mut out, c.how);
+    join(&mut out, &c.stream);
+    Some(out)
+}
+
+// ---- how the data is read before it is sorted
+
+/// As it is, by columns of rows so long, or by fields: the bytes that end a row and a field.
+#[derive(Clone, Copy, Drop)]
+pub enum Order {
+    Bytes,
+    Columns(usize),
+    Fields(u8, u8),
+}
+
+/// Data in another order, and what says which.
+#[derive(Drop)]
+struct Laid {
+    front: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+/// d by columns of rows that are so long, and then what is left after the last row.
+fn by_columns(d: &[u8], width: usize) -> Vec<u8>
+    requires { 0 < width }
+{
+    let n = d.len();
+    let rows = n / width;
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    if rows > 0 {
+        for c in 0..width {
+            let mut i = c;
+            'rows: for _ in 0..rows {
+                if i < n {
+                    out.push(d[i]);
+                }
+                i = i.saturating_add(width);
+            }
+        }
+    }
+    for i in out.len()..n {
+        out.push(d[i]);
+    }
+    out
+}
+
+fn in_columns(d: &[u8], width: usize) -> Option<Laid>
+    requires { length d.now < 2147483648 }
+    ensures { (l : types.Laid) → result ≡ Some l → specs.Front d.now l.bytes l.front }
+{
+    let n = d.len();
+    if width == 0 || width > (if n < 65536 { 65536 } else { n }) {
+        return None;
+    }
+    let bytes = by_columns(d, width);
+    if bytes.len() != n || circle::columns(&bytes, width)[..] != d[..] {
+        return None;
+    }
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 1);
+    put_number(&mut front, width as u64);
+    Some(Laid { front, bytes })
+}
+
+/// The bytes of each of the 64 columns. A row goes on in the last one if it has more.
+fn by_fields(d: &[u8], ends: u8, parts: u8) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..64 {
+        out.push(Vec::new());
+    }
+    let mut k: usize = 0;
+    'bytes: for &b in d {
+        if k < out.len() {
+            out[k].push(b);
+        }
+        if b == ends {
+            k = 0;
+        } else if b == parts && k < 63 {
+            k += 1;
+        }
+    }
+    out
+}
+
+/// The lengths behind what is there, if none is over n.
+fn put_lengths(out: &mut Vec<u8>, len: &[u64], n: usize) -> bool
+    ensures { result ≡ true → (out.new ≡ out.old ++ specs.puts len.now) × specs.Under n len.now }
+{
+    'lengths: for &l in len {
+        if l > n as u64 {
+            return false;
+        }
+        put_number(out, l);
+    }
+    true
+}
+
+fn in_fields(d: &[u8], ends: u8, parts: u8) -> Option<Laid>
+    requires { length d.now < 2147483648 }
+    ensures { (l : types.Laid) → result ≡ Some l → specs.Front d.now l.bytes l.front }
+{
+    let n = d.len();
+    let columns = by_fields(d, ends, parts);
+    let mut bytes: Vec<u8> = Vec::with_capacity(n);
+    let mut len: Vec<u64> = Vec::new();
+    let mut used: usize = 1;
+    'columns: for c in &columns {
+        join(&mut bytes, c);
+        len.push(c.len() as u64);
+        if c.len() > 0 {
+            used = len.len();
+        }
+    }
+    len.truncate(used);
+    if bytes.len() != n || len.len() == 0 || len.len() > 64 {
+        return None;
+    }
+    match circle::fields(&bytes, ends as u32, parts as u32, starts(&len)) {
+        Some(back) => if back[..] != d[..] {
+            return None;
+        },
+        None => return None,
+    }
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 2);
+    put_number(&mut front, ends as u64);
+    put_number(&mut front, parts as u64);
+    put_number(&mut front, len.len() as u64);
+    if put_lengths(&mut front, &len, n) { Some(Laid { front, bytes }) } else { None }
+}
+
+// ---- all
+
+/// d sorted, as `sorted::raw` reads it.
+pub fn raw(d: &[u8]) -> Option<Vec<u8>>
+    ensures { (w : List ℕ) → result ≡ Some w → (tail : List ℕ) → specs.raw (length d.now) (w ++ tail) ≡ Some (d.now, tail) }
+{
+    if d.len() >= 2147483648 {
+        return None;
+    }
+    held(d)
+}
+
+/// d sorted in one of the three orders, as `sorted::restore` reads it.
+pub fn pack(d: &[u8], order: Order) -> Option<Vec<u8>>
+    ensures { (w : List ℕ) → result ≡ Some w → (tail : List ℕ) → specs.restore (length d.now) (w ++ tail) ≡ Some (d.now, tail) }
+{
+    if d.len() >= 2147483648 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let w = match order {
+        Order::Bytes => {
+            put_number(&mut out, 0);
+            held(d)?
+        }
+        Order::Columns(width) => {
+            let l = in_columns(d, width)?;
+            join(&mut out, &l.front);
+            held(&l.bytes)?
+        }
+        Order::Fields(ends, parts) => {
+            let l = in_fields(d, ends, parts)?;
+            join(&mut out, &l.front);
+            held(&l.bytes)?
+        }
+    };
+    join(&mut out, &w);
+    Some(out)
+}

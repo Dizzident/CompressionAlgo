@@ -1,0 +1,1341 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The samples of a film, in bands of 32 lines: `v_band_dec` of `prototype/fast/vid.h` and `vk_block_plain` of `prototype/fast/vkern.h`.
+//!
+//! A band is 32 lines of a plane, or 16 of each of two planes with half as many rows. Each line is 4 samples behind the one above it, and a step takes one
+//! sample of each line. So all neighbors are there that a prediction needs. The samples are coded by up to 32 states that take turns, and share one row of
+//! words.
+//!
+//! Columns are counted from 64 before the first one, where a row begins in memory.
+
+use lists::{at16, at32, at8, put16, put32, put8, put_weight, short, sum, weight, wrap};
+use shapes::{find, high, level, low};
+use sides::{Plane, Side, Sizes};
+
+ghost { from RattleIntegers.Integer use neg_ℤ };
+ghost { from native.List use set };
+ghost { from Rattle.lists.specs use listed };
+
+/// A frame as the next one needs it: its samples, their errors, and what was sent beside them. The planes stand one behind the other.
+#[derive(Drop)]
+pub struct Frame {
+    pub samples: Vec<u16>,
+    pub errors: Vec<i16>,
+    pub side: Side,
+}
+
+/// Where the samples of a frame are coded: the states, and where the next word is. That is never more than one place behind the end.
+#[derive(Drop)]
+pub struct Words {
+    pub states: Vec<u32>,
+    pub at: usize,
+}
+
+/// A band of a plane, or of two.
+#[derive(Clone, Copy)]
+struct Band {
+    k: u8,
+    two: bool,
+    follows: bool,
+    /// Its first row of units and of samples, and how many rows of samples it has in each plane.
+    row: u16,
+    y: u32,
+    lines: u8,
+    /// All samples side by side in the units, also those beyond the picture.
+    all: u32,
+    p: Plane,
+}
+
+/// How the errors nearby count: to the left, before that, and all of them; above, beside that, and all of these; two above, and all of these; and those around
+/// the same place in the frame before.
+const CARE: [u16; 72] = [
+    6, 2, 2, 4, 2, 2, 2, 1, 8, //
+    32, 8, 0, 24, 8, 0, 4, 0, 4, //
+    4, 2, 2, 4, 2, 2, 2, 2, 16, //
+    12, 2, 3, 8, 2, 2, 2, 1, 48, //
+    2, 0, 3, 2, 0, 3, 0, 3, 16, //
+    8, 4, 2, 10, 6, 1, 4, 1, 4, //
+    6, 2, 3, 4, 2, 2, 2, 2, 4, //
+    16, 4, 1, 16, 4, 0, 0, 0, 0,
+];
+
+/// In which order the lines of a step are coded.
+const LANE: [u8; 32] = [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23, 8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31];
+
+/// The 16 samples nearby that a prediction goes by: how many lines above they are, how many steps ago they came, and their columns, if that of the sample itself
+/// is counted from 0.
+const ABOVE: [u8; 16] = [0, 0, 0, 1, 1, 1, 2, 1, 1, 2, 2, 2, 2, 3, 1, 1];
+const BACK: [u8; 16] = [1, 2, 3, 4, 5, 3, 8, 6, 2, 9, 7, 10, 6, 12, 7, 1];
+const COLUMN: [u8; 16] = [63, 62, 61, 64, 63, 65, 64, 62, 66, 63, 65, 62, 66, 64, 61, 67];
+
+/// A filter of 4 places for each eighth of a pixel, in 32nds, and 3 more so that they are whole numbers.
+const FILTER: [i16; 32] = [0, 32, 0, 0, -1, 29, 5, -1, -2, 27, 8, -1, -3, 23, 14, -2, -2, 18, 18, -2, -2, 14, 23, -3, -1, 8, 27, -2, -1, 5, 29, -1];
+
+/// Where the eight samples around one are among 4 by 4.
+const AROUND: [u8; 8] = [6, 4, 9, 1, 10, 8, 2, 0];
+
+// ---- where things are
+
+/// Column x of row y of a plane.
+#[inline(always)]
+pub fn cell(p: &Plane, y: u32, x: u32) -> usize
+    ensures value { result ≡ specs.cell p.now y x }
+    ensures small { result < 2 ^ 63 }
+{
+    p.from as usize * 32 + y as usize * (p.row as usize * 32) + x as usize
+}
+
+/// Column x of line l of a band.
+#[inline(always)]
+fn place(all: u32, l: u16, x: u32) -> usize
+    ensures value { result ≡ l * all + x }
+    ensures small { result < 2 ^ 49 }
+{
+    l as usize * all as usize + x as usize
+}
+
+/// The nearest row that there is.
+#[inline(always)]
+fn row_of(p: &Plane, y: i64) -> u32
+    ensures { result ≡ specs.row_of p.now y }
+{
+    if y <= 0 { 0 } else if y < p.high as i64 { y as u32 } else { p.high.saturating_sub(1) }
+}
+
+/// A column, but between two that there are.
+#[inline(always)]
+fn column_of(x: i64, least: u32, most: u32) -> u32
+    ensures { result ≡ specs.column_of x least most }
+{
+    if x < least as i64 { least } else if x > most as i64 { most } else { x as u32 }
+}
+
+/// How many samples of a plane a unit has in a row, or in a column.
+#[inline(always)]
+fn long(half: u8) -> u32
+    ensures value { result ≡ specs.long half }
+    ensures some { (8 ≤ result) × (result ≤ 16) }
+{
+    if half > 0 { 8 } else { 16 }
+}
+
+/// Which unit such a row or column is in.
+#[inline(always)]
+fn unit_at(v: u32, half: u8) -> u32
+    ensures value { result ≡ specs.unit_at v half }
+    ensures small { result ≤ v }
+{
+    if half > 0 { v / 8 } else { v / 16 }
+}
+
+/// Which plane it is that stands q after plane k.
+#[inline(always)]
+fn plane_at(k: u8, q: u8) -> usize
+    ensures value { result ≡ specs.plane_at k q }
+    ensures small { result < 4 }
+{
+    (k as usize + q as usize) % 4
+}
+
+/// An error as those around it see it.
+#[inline(always)]
+fn seen(e: i16) -> u16
+    ensures value { result ≡ specs.seen e }
+    ensures small { result ≤ 1023 }
+{
+    let a = (e as i32).unsigned_abs();
+    if a < 1023 { a as u16 } else { 1023 }
+}
+
+/// Which line of its plane it is, and of which of two planes.
+#[inline(always)]
+fn line_of(two: bool, l: u8) -> u8
+    ensures value { result ≡ specs.line_of two l }
+    ensures small { result ≤ l }
+{
+    if two { l % 16 } else { l }
+}
+
+#[inline(always)]
+fn part_of(two: bool, l: u8) -> u8
+    ensures value { result ≡ specs.part_of two l }
+    ensures small { result < 16 }
+{
+    if two { l / 16 } else { 0 }
+}
+
+/// How many steps a line is behind the first.
+#[inline(always)]
+fn lag(two: bool, l: u8) -> u32
+    ensures value { result ≡ specs.lag two l }
+    ensures small { result ≤ 1020 }
+{
+    if two { 4 * (l as u32 % 16) + 4 * (l as u32 / 16) } else { 4 * l as u32 }
+}
+
+/// One more product in a sum of 32 bits.
+#[inline(always)]
+fn plus(t: i32, a: i16, b: i16) -> i32
+    ensures { result ≡ specs.plus t a b }
+{
+    t.wrapping_add((a as i32).wrapping_mul(b as i32))
+}
+
+/// So many values there are.
+#[inline(always)]
+fn values(bits: u8) -> u32
+    ensures value { result ≡ 2 ^ (bits % 16) }
+    ensures some { (1 ≤ result) × (result ≤ 32768) }
+{
+    1u32 << (bits % 16) as u32
+}
+
+// ---- how a unit is foretold from the frame before
+
+/// The weight of a sample goes to 4 by 4 samples through a filter.
+fn filtered(first: i16, fx: u8, fy: u8) -> Vec<i32>
+    ensures { result ≡ listed (specs.filtered first fx fy) 16 }
+{
+    let mut t: Vec<i32> = Vec::new();
+    for n in 0..16usize {
+        let down = weight(&FILTER, fy as usize * 4 + n / 4) as i32;
+        let across = weight(&FILTER, fx as usize * 4 + n % 4) as i32;
+        t.push((first as i32).wrapping_mul(down.wrapping_mul(across)).wrapping_add(32));
+    }
+    t
+}
+
+/// Adds to a number of a list.
+#[inline(always)]
+fn add(l: &mut Vec<i32>, i: usize, v: i32)
+    ensures { l.new ≡ specs.add i v l.old }
+{
+    if i < l.len() {
+        l[i] = l[i].wrapping_add(v);
+    }
+}
+
+/// How much of a weight v goes to one of four, if a and b in 8 eighths are on its side.
+#[inline(always)]
+fn share(v: i16, a: u8, b: u8) -> i32
+    ensures { result ≡ specs.share v a b }
+{
+    (v as i32).wrapping_mul((16 * a as u32 * b as u32) as i32)
+}
+
+/// Weight q of those around a sample goes to four of the 4 by 4.
+fn spread_one(t: &mut Vec<i32>, w: &[i16], at: usize, fx: u8, fy: u8, q: usize)
+    requires { (at < 65536) × (q < 8) }
+    ensures { t.new ≡ specs.spread_one w.now at fx fy q t.old }
+{
+    let v = weight(w, at + 1 + q);
+    let n = at8(&AROUND, q) as usize;
+    let (x, y) = (fx % 8, fy % 8);
+    add(t, n, share(v, 8 - y, 8 - x));
+    add(t, n + 1, share(v, 8 - y, x));
+    add(t, n + 4, share(v, y, 8 - x));
+    add(t, n + 5, share(v, y, x));
+}
+
+fn spread(t: &mut Vec<i32>, w: &[i16], at: usize, fx: u8, fy: u8)
+    requires { at < 65536 }
+    ensures { t.new ≡ specs.spread w.now at fx fy t.old }
+{
+    for q in 0..8usize {
+        spread_one(t, w, at, fx, fy, q);
+    }
+}
+
+/// What n numbers from `at` on come to.
+fn total(w: &[i16], at: usize, n: usize) -> i32
+    requires { (at < 65536) × (n < 65536) }
+    ensures { result ≡ specs.total w.now at n }
+{
+    let mut all: i32 = 0;
+    for i in 0..n {
+        all = all.wrapping_add(weight(w, at + i) as i32);
+    }
+    all
+}
+
+/// The same of the first n in a list, of each its 64th.
+fn thinned(t: &[i32], n: usize) -> i32
+    ensures { result ≡ specs.thinned t.now n }
+{
+    let mut all: i32 = 0;
+    for i in 0..n {
+        all = all.wrapping_add(sum(t, i) >> 6);
+    }
+    all
+}
+
+/// The 4 by 4 weights as they are used, in 4096ths. The one nearest to the sample makes up for what was cut off, which is `more`.
+fn cut(t: &[i32], more: i32, near: usize) -> Vec<i16>
+    ensures { result ≡ listed (specs.cut t.now more near) 16 }
+{
+    let mut l: Vec<i16> = Vec::new();
+    for n in 0..16usize {
+        let v = sum(t, n) >> 6;
+        l.push(short(if n == near { v.wrapping_add(more) } else { v }));
+    }
+    l
+}
+
+/// How much each of 4 by 4 samples of the frame before counts, if the weights from `at` on, of a sample and of those around it, are for a place that is so many
+/// eighths to the right and below. They add up to the same.
+fn sixteen(w: &[i16], at: usize, fx: u8, fy: u8) -> Vec<i16>
+    requires { at < 65536 }
+    ensures { result ≡ specs.sixteen w.now at fx fy }
+{
+    let mut t = filtered(weight(w, at), fx, fy);
+    spread(&mut t, w, at, fx, fy);
+    let more = total(w, at, 9).wrapping_mul(16).wrapping_sub(thinned(&t, 16));
+    cut(&t, more, (if fy > 3 { 8 } else { 4 }) + (if fx > 3 { 2 } else { 1 }))
+}
+
+/// A unit: its plane and its first row and column in it, which set of weights it has, and where its samples and its errors were in the frame before, in whole
+/// samples and eighths of one: the row above the first and the column before it.
+#[derive(Clone, Copy)]
+struct Unit {
+    k: u8,
+    p: Plane,
+    y: u32,
+    x: u32,
+    set: usize,
+    top: i64,
+    left: u32,
+    fy: u8,
+    fx: u8,
+    ey: i64,
+    ex: u32,
+}
+
+/// Where the weights begin that unit i of plane k has.
+#[inline(always)]
+fn set_at(z: &Sizes, f: &Side, k: usize, i: usize) -> usize
+    requires { (k < 4) × (i < 2 ^ 62) }
+    ensures value { result ≡ specs.set_at z.now f.now k i }
+    ensures small { result ≤ 16352 }
+{
+    (k * 64 + at8(&f.set, k * z.units as usize + i) as usize) * 32
+}
+
+/// How far something moved in a plane, in quarters of a sample.
+#[inline(always)]
+fn quarters(m: i16, half: u8) -> i64
+    ensures value { result ≡ specs.quarters m half }
+    ensures small { (neg_ℤ (pos 32768) ≤ℤ result) × (result ≤ℤ pos 32767) }
+{
+    if half > 0 { m as i64 >> 1 } else { m as i64 }
+}
+
+#[inline(always)]
+fn eighths(m: i16, half: u8) -> i64
+    ensures value { result ≡ specs.eighths m half }
+    ensures small { (neg_ℤ (pos 65536) ≤ℤ result) × (result ≤ℤ pos 65536) }
+{
+    if half > 0 { m as i64 } else { m as i64 * 2 }
+}
+
+/// The last column in which a unit may begin that is taken from the frame before.
+#[inline(always)]
+fn last_column(p: &Plane) -> u32
+    ensures { result ≡ specs.last_column p.now }
+{
+    p.wide.saturating_add(128).saturating_sub(long(p.half))
+}
+
+/// Unit u of row `row` in plane k.
+fn unit(z: &Sizes, f: &Side, k: usize, row: u16, u: u16) -> Unit
+    requires { k < 4 }
+    ensures value { result ≡ specs.unit z.now f.now k row u }
+    ensures lies { specs.Lies result }
+{
+    let p = z.planes[k];
+    let i = row as u32 * z.across as u32 + u as u32;
+    let (mx, my) = (weight(&f.right, i as usize), weight(&f.down, i as usize));
+    let (y, x) = (row as u32 * long(p.low), u as u32 * long(p.half));
+    let x8 = x as i64 * 8 + eighths(mx, p.half);
+    let y8 = y as i64 * 8 + eighths(my, p.low);
+    let most = last_column(&p);
+    Unit {
+        k: k as u8,
+        p,
+        y,
+        x,
+        set: set_at(z, f, k, i as usize),
+        top: (y8 >> 3) - 1,
+        left: column_of((x8 >> 3) + 64, 1, most.saturating_sub(2)).saturating_sub(1),
+        fy: (y8.cast_unsigned() % 8) as u8,
+        fx: (x8.cast_unsigned() % 8) as u8,
+        ey: y as i64 + (quarters(my, p.low) + 2 >> 2) - 1,
+        ex: column_of(x as i64 + (quarters(mx, p.half) + 2 >> 2) + 64, 1, most.saturating_sub(1)).saturating_sub(1),
+    }
+}
+
+#[inline(always)]
+fn double(v: u32, half: u8) -> u32
+    ensures { result ≡ specs.double v half }
+{
+    if half > 0 { v.wrapping_mul(2) } else { v }
+}
+
+/// The error of the first plane at the same place as row y and column x of plane p, by the mean where it has more samples.
+fn first_error(z: &Sizes, errors: &[i16], p: &Plane, y: u32, x: u32) -> i16
+    ensures { result ≡ specs.first_error z.now errors.now p.now y x }
+{
+    let o = &z.planes[0];
+    let a = double(y, p.low);
+    let c = if p.low > 0 && a < o.high.saturating_sub(1) { a.wrapping_add(1) } else { a };
+    let at = double(x, p.half).wrapping_add(64);
+    let e = weight(errors, cell(o, a, at)) as i32 + weight(errors, cell(o, c, at)) as i32;
+    if p.half > 0 {
+        let next = at.wrapping_add(1);
+        wrap(e + weight(errors, cell(o, a, next)) as i32 + weight(errors, cell(o, c, next)) as i32 + 2 >> 2)
+    } else {
+        wrap(e + 1 >> 1)
+    }
+}
+
+/// The 4 by 4 samples of the frame before, each as often as it counts. They begin in row y and column x.
+fn taps(samples: &[u16], p: &Plane, of: &[i16], y: i64, x: u32) -> i32
+    requires { (neg_ℤ (pos (2 ^ 40)) ≤ℤ y) × (y ≤ℤ pos (2 ^ 40)) }
+    ensures { result ≡ specs.taps samples.now p.now of.now y x }
+{
+    let mut t: i32 = 8;
+    for n in 0..16usize {
+        let s = at16(samples, cell(p, row_of(p, y + (n / 4) as i64), x.wrapping_add(n as u32 % 4)));
+        t = plus(t, weight(of, n), wrap(s as i32));
+    }
+    t
+}
+
+/// A weight for errors, which have so many bits after the point, among those for samples, in 16ths.
+#[inline(always)]
+fn scaled(w: i16, point: u8) -> i16
+    ensures { result ≡ specs.scaled w point }
+{
+    short((w as i32).wrapping_mul((16u32 >> (point % 8) as u32) as i32))
+}
+
+/// What an error comes to with its weight.
+#[inline(always)]
+fn weighed(w: i16, e: i16, point: u8) -> i32
+    ensures { result ≡ specs.weighed w e point }
+{
+    let half = (1u32 << (point % 8) as u32) as i32 / 2;
+    (w as i32).wrapping_mul(e as i32).wrapping_add(half) >> (point % 8) as u32
+}
+
+/// The prediction of sample i in row j of a unit, but for the samples nearby.
+fn before(z: &Sizes, now: &Frame, was: &Frame, two: bool, o: &Unit, of: &[i16], j: u32, i: u32) -> i32
+    requires { specs.Lies o.now }
+    ensures { result ≡ specs.before z.now now.now was.now two o.now of.now j i }
+{
+    let w = &now.side.weights;
+    let first = now.side.first;
+    let t = if first {
+        8
+    } else {
+        let e = weight(&was.errors, cell(&o.p, row_of(&o.p, o.ey + 1 + j as i64), o.ex.wrapping_add(1).wrapping_add(i)));
+        plus(taps(&was.samples, &o.p, of, o.top + j as i64, o.left.wrapping_add(i)), scaled(weight(w, o.set + 25), z.point), e)
+    };
+    let next = o.set + if first { 16 } else { 26 };
+    let (y, x) = (o.y.wrapping_add(j), o.x.wrapping_add(i));
+    let t = (if o.k > 0 { plus(t, scaled(weight(w, next), z.point), first_error(z, &now.errors, &o.p, y, x)) } else { t }) >> 4;
+    if o.k > 1 && !two {
+        let e = weight(&now.errors, cell(&z.planes[1], y, x.wrapping_add(64)));
+        return t.wrapping_add(weighed(weight(w, next + 1), e, z.point));
+    }
+    t
+}
+
+/// How large the errors are around it in the frame before.
+fn around(was: &Frame, o: &Unit, j: u32, i: u32) -> u32
+    requires { specs.Lies o.now }
+    ensures { result ≡ specs.around was.now o.now j i }
+{
+    let mut s: u32 = 0;
+    for n in 0..9u32 {
+        let y = row_of(&o.p, o.ey + j as i64 + (n / 3) as i64);
+        let e = seen(weight(&was.errors, cell(&o.p, y, o.ex.wrapping_add(i).wrapping_add(n % 3))));
+        let by: u8 = if n / 3 == 1 { if n % 3 == 1 { 4 } else { 2 } } else if n % 3 == 1 { 2 } else { 1 };
+        s = s.wrapping_add(e as u32 * by as u32);
+    }
+    s
+}
+
+// ---- what is known of a band before its samples are decoded
+
+/// What is there before the first step: of each line the predictions but for the samples nearby, what the errors of the frame before come to, and the samples
+/// that are as in the frame before.
+#[derive(Drop)]
+struct Known {
+    base: Vec<i32>,
+    near: Vec<u16>,
+    samples: Vec<u16>,
+}
+
+#[inline(always)]
+fn put_sum(l: &mut Vec<i32>, i: usize, v: i32)
+    ensures { l.new ≡ set l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// Sample i of a row that is as in the frame before.
+#[inline(always)]
+fn copied(was: &Frame, p: &Plane, w: &mut Known, y: u32, x: u32, at: usize, i: u32)
+    requires { at < 2 ^ 49 }
+    ensures { w.new ≡ specs.copied was.now p.now y x at i w.old }
+{
+    let s = at16(&was.samples, cell(p, y, x.wrapping_add(i)));
+    let at = at + i as usize;
+    put_sum(&mut w.base, at, s as i32 * 256);
+    put16(&mut w.near, at, 4);
+    put16(&mut w.samples, at, s);
+}
+
+/// Row j of a unit that is as in the frame before.
+fn copied_row(was: &Frame, b: &Band, o: &Unit, w: &mut Known, y: i64, x: u32, l: u32, j: u32)
+    requires { (neg_ℤ (pos (2 ^ 40)) ≤ℤ y) × (y ≤ℤ pos (2 ^ 40)) × (l ≤ 64) × (j < 16) }
+    ensures { w.new ≡ specs.copied_row was.now b.now o.now y x l j w.old }
+{
+    let row = row_of(&o.p, y + j as i64);
+    let at = place(b.all, (l + j) as u16, o.x);
+    for i in 0..long(o.p.half) {
+        copied(was, &o.p, w, row, x, at, i);
+    }
+}
+
+/// Sample i in row j of one that is coded.
+#[inline(always)]
+fn coded(z: &Sizes, now: &Frame, was: &Frame, b: &Band, o: &Unit, of: &[i16], care: u16, w: &mut Known, at: usize, j: u32, i: u32)
+    requires { specs.Lies o.now × (at < 2 ^ 49) }
+    ensures { w.new ≡ specs.coded z.now now.now was.now b.now o.now of.now care at j i w.old }
+{
+    let at = at + i as usize;
+    put_sum(&mut w.base, at, before(z, now, was, b.two, o, of, j, i));
+    let s = if now.side.first { 0 } else { around(was, o, j, i) };
+    put16(&mut w.near, at, ((s as u64 * care as u64 / 16 + 4) % 65536) as u16);
+}
+
+fn coded_row(z: &Sizes, now: &Frame, was: &Frame, b: &Band, o: &Unit, of: &[i16], care: u16, w: &mut Known, l: u32, j: u32)
+    requires { specs.Lies o.now × (l ≤ 64) × (j < 16) }
+    ensures { w.new ≡ specs.coded_row z.now now.now was.now b.now o.now of.now care l j w.old }
+{
+    let at = place(b.all, (l + j) as u16, o.x);
+    for i in 0..long(o.p.half) {
+        coded(z, now, was, b, o, of, care, w, at, j, i);
+    }
+}
+
+/// How many rows of a unit that begins in row y there are.
+#[inline(always)]
+fn rows_of(p: &Plane, y: u32) -> u32
+    ensures value { result ≡ specs.rows_of p.now y }
+    ensures small { result ≤ 16 }
+{
+    let rest = p.high.saturating_sub(y);
+    let tall = long(p.low);
+    if rest < tall { rest } else { tall }
+}
+
+fn copied_unit(was: &Frame, f: &Side, b: &Band, o: &Unit, w: &mut Known, at: u32, l: u32)
+    requires { specs.Lies o.now × (l ≤ 64) }
+    ensures { w.new ≡ specs.copied_unit was.now f.now b.now o.now at l w.old }
+{
+    let x = column_of(o.x as i64 + (quarters(weight(&f.right, at as usize), o.p.half) >> 2) + 64, 0, last_column(&o.p));
+    let y = o.y as i64 + (quarters(weight(&f.down, at as usize), o.p.low) >> 2);
+    for j in 0..rows_of(&o.p, o.y) {
+        copied_row(was, b, o, w, y, x, l, j);
+    }
+}
+
+fn coded_unit(z: &Sizes, now: &Frame, was: &Frame, b: &Band, o: &Unit, care: u16, w: &mut Known, l: u32)
+    requires { specs.Lies o.now × (l ≤ 64) }
+    ensures { w.new ≡ specs.coded_unit z.now now.now was.now b.now o.now care l w.old }
+{
+    let of = if now.side.first { Vec::new() } else { sixteen(&now.side.weights, o.set + 16, o.fx, o.fy) };
+    for j in 0..rows_of(&o.p, o.y) {
+        coded_row(z, now, was, b, o, &of, care, w, l, j);
+    }
+}
+
+/// Unit u of row `row` in plane k, which begins in line l.
+fn one_unit(z: &Sizes, now: &Frame, was: &Frame, b: &Band, care: u16, w: &mut Known, k: usize, row: u16, l: u32, u: u16)
+    requires { (k < 4) × (l ≤ 64) }
+    ensures { w.new ≡ specs.one_unit z.now now.now was.now b.now care k row l u w.old }
+{
+    let o = unit(z, &now.side, k, row, u);
+    let i = row as u32 * z.across as u32 + u as u32;
+    if at8(&now.side.copy, i as usize) > 0 {
+        copied_unit(was, &now.side, b, &o, w, i, l);
+    } else {
+        coded_unit(z, now, was, b, &o, care, w, l);
+    }
+}
+
+/// A row of units, if there is one.
+fn unit_row(z: &Sizes, now: &Frame, was: &Frame, b: &Band, care: u16, w: &mut Known, k: usize, row: u32, l: u32)
+    requires { (k < 4) × (l ≤ 64) }
+    ensures { w.new ≡ specs.unit_row z.now now.now was.now b.now care k row l w.old }
+{
+    if row < z.down as u32 {
+        for u in 0..z.across {
+            one_unit(z, now, was, b, care, w, k, row as u16, l, u);
+        }
+    }
+}
+
+/// The two that a band has in a plane.
+fn unit_rows(z: &Sizes, now: &Frame, was: &Frame, b: &Band, care: u16, w: &mut Known, q: u8)
+    requires { q < 2 }
+    ensures { w.new ≡ specs.unit_rows z.now now.now was.now b.now care q w.old }
+{
+    let k = plane_at(b.k, q);
+    unit_row(z, now, was, b, care, w, k, b.row as u32, q as u32 * 16);
+    unit_row(z, now, was, b, care, w, k, b.row as u32 + 1, q as u32 * 16 + long(b.p.low));
+}
+
+fn known(z: &Sizes, now: &Frame, was: &Frame, b: &Band, care: u16) -> Known
+    ensures { result ≡ specs.known z.now now.now was.now b.now care }
+{
+    let n = 32 * b.all as usize;
+    let mut w = Known { base: vec![0i32; n], near: vec![4u16; n], samples: vec![0u16; n] };
+    unit_rows(z, now, was, b, care, &mut w, 0);
+    if b.two {
+        unit_rows(z, now, was, b, care, &mut w, 1);
+    }
+    w
+}
+
+/// Marks n places from `at` on.
+fn mark(all: &mut Vec<u8>, at: usize, n: usize)
+    requires { (at < 2 ^ 62) × (n < 2 ^ 62) }
+    ensures { all.new ≡ specs.mark at n all.old }
+{
+    for i in 0..n {
+        put8(all, at + i, 1);
+    }
+}
+
+/// The stretches of 16 steps that unit u is in, if it is coded. It has the lines from `from` up to `to`, and `more` steps are added.
+fn busy_unit(z: &Sizes, f: &Side, b: &Band, all: &mut Vec<u8>, row: u16, from: u32, to: u32, more: u32, u: u16)
+    requires { (from < to) × (to ≤ 64) × (more ≤ 4) }
+    ensures { all.new ≡ specs.busy_unit z.now f.now b.now row from to more u all.old }
+{
+    let broad = long(b.p.half);
+    let x = u as u32 * broad;
+    if at8(&f.copy, (row as u32 * z.across as u32 + u as u32) as usize) == 0 && x < b.p.wide {
+        let end = if x + broad < b.p.wide { x + broad } else { b.p.wide };
+        let first = (x + 4 * from) / 16;
+        mark(all, first as usize, ((end - 1 + 4 * (to - 1) + more) / 16 + 1).saturating_sub(first) as usize);
+    }
+}
+
+fn busy_row(z: &Sizes, f: &Side, b: &Band, all: &mut Vec<u8>, i: u8)
+    requires { i < 2 }
+    ensures { all.new ≡ specs.busy_row z.now f.now b.now i all.old }
+{
+    let tall = long(b.p.low);
+    let from = i as u32 * tall;
+    let rest = b.p.high.saturating_sub(b.y);
+    let to = if rest < from + tall { rest } else { from + tall };
+    let row = b.row as u32 + i as u32;
+    if row < z.down as u32 && from < to {
+        for u in 0..z.across {
+            busy_unit(z, f, b, all, row as u16, from, to, if b.two { 4 } else { 0 }, u);
+        }
+    }
+}
+
+/// Which stretches of 16 steps hold samples of units that are coded. There are `many`.
+fn busy(z: &Sizes, f: &Side, b: &Band, many: usize) -> Vec<u8>
+    ensures { result ≡ specs.busy z.now f.now b.now many }
+{
+    let mut all = vec![0u8; many];
+    busy_row(z, f, b, &mut all, 0);
+    busy_row(z, f, b, &mut all, 1);
+    all
+}
+
+// ---- the lines above a band
+
+/// The sample in a column of the line that is i + 1 above the band, in plane q of it.
+fn over(g: &Scene<'_>, q: u8, i: u8, x: u32) -> u16
+    ensures { result ≡ specs.over g.now q i x }
+{
+    let p = &g.z.planes[plane_at(g.b.k, q)];
+    if g.b.y > i as u32 {
+        at16(&g.now.samples, cell(p, g.b.y - 1 - i as u32, x))
+    } else if g.b.follows {
+        at16(&g.was.samples, cell(p, 0, x))
+    } else {
+        (values(g.z.bits) / 2) as u16
+    }
+}
+
+/// How large its error is.
+fn over_error(g: &Scene<'_>, q: u8, i: u8, x: u32) -> u16
+    ensures { result ≡ specs.over_error g.now q i x }
+{
+    let p = &g.z.planes[plane_at(g.b.k, q)];
+    if g.b.y > i as u32 {
+        seen(weight(&g.now.errors, cell(p, g.b.y - 1 - i as u32, x)))
+    } else if g.b.follows {
+        seen(weight(&g.was.errors, cell(p, 0, x)))
+    } else {
+        4u16 << (g.z.point % 8) as u32
+    }
+}
+
+/// The running sum of the errors there.
+fn over_run(g: &Scene<'_>, q: u8, i: u8, x: u32) -> u16
+    ensures { result ≡ specs.over_run g.now q i x }
+{
+    let k = plane_at(g.b.k, q);
+    if g.b.y > 0 {
+        at16(g.runs, (k * 2 + i as usize) * (g.z.planes[0].row as usize * 32) + x as usize)
+    } else if g.b.follows {
+        4 * seen(weight(&g.was.errors, cell(&g.z.planes[k], 0, x)))
+    } else {
+        16u16 << (g.z.point % 8) as u32
+    }
+}
+
+// ---- the steps
+
+/// The last 16 steps of 32 lines: their samples, how large the errors were, the running sums of these, and the errors.
+#[derive(Drop)]
+struct Past {
+    v: Vec<u16>,
+    a: Vec<u16>,
+    r: Vec<u16>,
+    e: Vec<i16>,
+}
+
+fn nothing() -> Past
+    ensures { result ≡ specs.nothing }
+{
+    Past { v: vec![0u16; 512], a: vec![0u16; 512], r: vec![0u16; 512], e: vec![0i16; 512] }
+}
+
+/// Where line l is, so many steps before step t.
+#[inline(always)]
+fn ago(t: u32, back: u8, l: u8) -> usize
+    ensures { result ≡ specs.ago t back l }
+{
+    (t as usize % 16 + 16 - back as usize % 16) % 16 * 32 + l as usize
+}
+
+/// The lines as they come out: samples, errors, and the running sums of the last two of each plane.
+#[derive(Drop)]
+struct Lines {
+    samples: Vec<u16>,
+    errors: Vec<i16>,
+    runs: Vec<u16>,
+}
+
+/// Everything that stays the same in a band.
+#[derive(Clone, Copy)]
+struct Scene<'a> {
+    z: &'a Sizes,
+    now: &'a Frame,
+    was: &'a Frame,
+    runs: &'a [u16],
+    b: Band,
+    base: &'a [i32],
+    near: &'a [u16],
+    care: u8,
+    shape: u8,
+    d: &'a [u8],
+}
+
+/// What a line has at a step: 0 for nothing, 1 for a sample that is coded, 2 for one that is as before, 3 to the left of the picture, 4 to the right.
+/// And its column, if it is in the picture.
+#[derive(Clone, Copy)]
+struct Stand {
+    kind: u8,
+    x: u32,
+}
+
+/// Which unit of a plane column x of line l is in.
+#[inline(always)]
+fn unit_of(g: &Scene<'_>, l: u8, x: u32) -> usize
+    ensures value { result ≡ specs.unit_of g.now l x }
+    ensures small { result < 2 ^ 34 }
+{
+    let row = g.b.row as usize + unit_at(line_of(g.b.two, l) as u32, g.b.p.low) as usize;
+    row * g.z.across as usize + unit_at(x, g.b.p.half) as usize
+}
+
+fn stand(g: &Scene<'_>, t: u32, l: u8) -> Stand
+    ensures { result ≡ specs.stand g.now t l }
+{
+    let from = 16 + lag(g.b.two, l);
+    if line_of(g.b.two, l) as u32 >= g.b.p.high.saturating_sub(g.b.y) {
+        return Stand { kind: 0, x: 0 };
+    }
+    if t < from {
+        return Stand { kind: 3, x: 0 };
+    }
+    let x = t - from;
+    if x >= g.b.p.wide {
+        return Stand { kind: 4, x: 0 };
+    }
+    Stand { kind: if at8(&g.now.side.copy, unit_of(g, l, x)) > 0 { 2 } else { 1 }, x }
+}
+
+/// A sample nearby, i of 16.
+#[inline(always)]
+fn nearby(g: &Scene<'_>, w: &Past, t: u32, l: u8, x: u32, i: usize) -> u16
+    ensures { result ≡ specs.nearby g.now w.now t l x i }
+{
+    let up = at8(&ABOVE, i);
+    let line = line_of(g.b.two, l);
+    if up <= line {
+        at16(&w.v, ago(t, at8(&BACK, i), l - up))
+    } else {
+        over(g, part_of(g.b.two, l), up - line - 1, x.wrapping_add(at8(&COLUMN, i) as u32))
+    }
+}
+
+/// All of them, each with its weight.
+fn all_nearby(g: &Scene<'_>, w: &Past, t: u32, l: u8, x: u32, set: usize, p: i32) -> i32
+    requires { set ≤ 16352 }
+    ensures { result ≡ specs.all_nearby g.now w.now t l x set p }
+{
+    let mut p = p;
+    for i in 0..16usize {
+        p = plus(p, weight(&g.now.side.weights, set + i), wrap(nearby(g, w, t, l, x, i) as i32));
+    }
+    p
+}
+
+/// Within the values that a sample can have, in 256ths.
+#[inline(always)]
+fn capped(bits: u8, p: i32) -> i32
+    ensures value { result ≡ specs.capped bits p }
+    ensures small { (pos 0 ≤ℤ result) × (result <ℤ pos 8388608) }
+{
+    let top = ((values(bits) - 1) * 256) as i32;
+    if p < 0 { 0 } else if p > top { top } else { p }
+}
+
+/// The prediction of the sample in column x of line l, in 256ths.
+fn guess(g: &Scene<'_>, w: &Past, t: u32, l: u8, x: u32) -> i32
+    ensures { result ≡ specs.guess g.now w.now t l x }
+{
+    let q = part_of(g.b.two, l);
+    let set = set_at(g.z, &g.now.side, plane_at(g.b.k, q), unit_of(g, l, x));
+    let p = all_nearby(g, w, t, l, x, set, sum(g.base, place(g.b.all, l as u16, x)));
+    if q == 0 {
+        return capped(g.z.bits, p);
+    }
+    let c = weight(&g.now.side.weights, set + if g.now.side.first { 17 } else { 27 });
+    let e = weight(&w.e, ago(t, 4, l - 16));
+    capped(g.z.bits, p.wrapping_add(weighed(c, e, g.z.point)))
+}
+
+/// How much a kind of errors counts.
+#[inline(always)]
+fn care(g: &Scene<'_>, i: usize) -> u16
+    requires { i < 9 }
+    ensures { result ≡ specs.care g.now i }
+{
+    at16(&CARE, g.care as usize % 8 * 9 + i)
+}
+
+#[inline(always)]
+fn times(a: u16, b: u16) -> u64
+    ensures value { result ≡ a * b }
+    ensures small { result ≤ 4294836225 }
+{
+    a as u64 * b as u64
+}
+
+#[inline(always)]
+fn most(v: u64) -> u64
+    ensures value { result ≡ specs.most v }
+    ensures small { result ≤ 65535 }
+{
+    if v < 65535 { v } else { 65535 }
+}
+
+/// How large the errors in the lines above the band are.
+fn outside(g: &Scene<'_>, l: u8, x: u32) -> u64
+    ensures value { result ≡ specs.outside g.now l x }
+    ensures small { result ≤ 65535 }
+{
+    let (line, q) = (line_of(g.b.two, l), part_of(g.b.two, l));
+    if line == 0 {
+        let above = times(care(g, 3), over_error(g, q, 0, x.wrapping_add(64)))
+            + times(care(g, 4), over_error(g, q, 0, x.wrapping_add(63)))
+            + times(care(g, 4), over_error(g, q, 0, x.wrapping_add(65)))
+            + times(care(g, 5), over_run(g, q, 0, x.wrapping_add(66)));
+        most(above + times(care(g, 6), over_error(g, q, 1, x.wrapping_add(64))) + times(care(g, 7), over_run(g, q, 1, x.wrapping_add(68))))
+    } else if line == 1 {
+        most(times(care(g, 6), over_error(g, q, 0, x.wrapping_add(64))) + times(care(g, 7), over_run(g, q, 0, x.wrapping_add(68))))
+    } else {
+        0
+    }
+}
+
+/// How large they are in the line itself, and in those of the band that are above it.
+fn inside(g: &Scene<'_>, w: &Past, t: u32, l: u8) -> u64
+    ensures value { result ≡ specs.inside g.now w.now t l }
+    ensures small { result < 2 ^ 40 }
+{
+    let line = line_of(g.b.two, l);
+    let own = times(care(g, 0), at16(&w.a, ago(t, 1, l))) + times(care(g, 1), at16(&w.a, ago(t, 2, l))) + times(care(g, 2), at16(&w.r, ago(t, 1, l)));
+    let above = if line >= 1 {
+        most(times(care(g, 5), at16(&w.r, ago(t, 2, l - 1)))
+            + times(care(g, 4), at16(&w.a, ago(t, 3, l - 1)))
+            + times(care(g, 4), at16(&w.a, ago(t, 5, l - 1)))
+            + times(care(g, 3), at16(&w.a, ago(t, 4, l - 1))))
+    } else {
+        0
+    };
+    let two = if line >= 2 { most(times(care(g, 7), at16(&w.r, ago(t, 4, l - 2))) + times(care(g, 6), at16(&w.a, ago(t, 8, l - 2)))) } else { 0 };
+    own + above + two
+}
+
+/// Which width the distribution of a sample has, by the errors nearby.
+fn breadth(g: &Scene<'_>, w: &Past, t: u32, l: u8, x: u32) -> u8
+    ensures { result ≡ specs.breadth g.now w.now t l x }
+{
+    let near = at16(g.near, place(g.b.all, l as u16, x)) as u64;
+    let s = if line_of(g.b.two, l) < 2 { most(near + outside(g, l, x)) } else { near };
+    at8(&g.now.side.widths, g.b.k as usize * 128 + level(most(s + inside(g, w, t, l)) as u32))
+}
+
+/// All that can be said of a step before its samples: of each line what it has, the prediction, and which width.
+#[derive(Clone, Copy)]
+struct Plan {
+    kinds: [u8; 32],
+    columns: [u32; 32],
+    guesses: [i32; 32],
+    widths: [u8; 32],
+}
+
+#[inline(always)]
+fn plan_one(g: &Scene<'_>, w: &Past, t: u32, l: u8, a: &mut Plan)
+    requires { l < 32 }
+    ensures { a.new ≡ specs.plan_one g.now w.now t l a.old }
+{
+    let s = stand(g, t, l);
+    let i = l as usize;
+    a.kinds[i] = s.kind;
+    a.columns[i] = s.x;
+    if s.kind == 1 {
+        a.guesses[i] = guess(g, w, t, l, s.x);
+        a.widths[i] = breadth(g, w, t, l, s.x);
+    }
+}
+
+fn plan(g: &Scene<'_>, w: &Past, t: u32) -> Plan
+    ensures { result ≡ specs.plan g.now w.now t }
+{
+    let mut a = Plan { kinds: [0u8; 32], columns: [0u32; 32], guesses: [0i32; 32], widths: [0u8; 32] };
+    for l in 0..32u8 {
+        plan_one(g, w, t, l, &mut a);
+    }
+    a
+}
+
+/// The next word of the stream, or 0 behind its end.
+#[inline(always)]
+fn next_word(d: &[u8], at: &mut usize) -> u16
+    ensures { (result, at.new) ≡ specs.next_word d.now at.old }
+{
+    let i = *at;
+    if i >= d.len() {
+        *at = d.len() + 1;
+        return 0;
+    }
+    *at = if i + 2 <= d.len() { i + 2 } else { d.len() + 1 };
+    at8(d, i) as u16 + at8(d, i + 1) as u16 * 256
+}
+
+/// What a state gives: a value, whether it comes as it is instead, and the state after it.
+#[derive(Clone, Copy)]
+struct Taken {
+    value: u16,
+    raw: bool,
+    state: u32,
+}
+
+/// The value of a state, whose lowest 15 bits say where it is among the odds.
+fn taken(state: u32, shape: u8, id: u8, p: i32, bits: u8) -> Taken
+    ensures { result ≡ specs.taken state shape id p bits }
+{
+    let u = (state % 32768) as i32;
+    let (least, end) = (low(shape), high(shape));
+    let raw = u < least || u >= end;
+    let (value, from, room) = if u < least {
+        (0, 0, least)
+    } else if u >= end {
+        (0, end, 32768i32.wrapping_sub(end))
+    } else {
+        let f = find(shape, id, p, u);
+        (f.value, f.from, f.room)
+    };
+    let state = room.cast_unsigned().wrapping_mul(state / 32768).wrapping_add(u.wrapping_sub(from).cast_unsigned());
+    Taken { value: (value.cast_unsigned() % values(bits)) as u16, raw, state }
+}
+
+/// What comes out of a step: of each line a value, and whether it is still to come as it is.
+#[derive(Clone, Copy)]
+struct Drawn {
+    values: [u16; 32],
+    raws: [bool; 32],
+}
+
+/// Which line it is whose turn is number j.
+#[inline(always)]
+fn lane(j: usize) -> usize
+    ensures value { result ≡ specs.lane j }
+    ensures small { result < 32 }
+{
+    at8(&LANE, j) as usize % 32
+}
+
+/// Number i of a turn that begins with number `from`.
+fn draw_one(g: &Scene<'_>, a: &Plan, s: &mut Words, o: &mut Drawn, from: usize, i: usize)
+    requires { (from < 64) × (i < 64) }
+    ensures { (s.new, o.new) ≡ specs.draw_one g.now a.now from i (s.old, o.old) }
+{
+    let l = lane(from + i);
+    if a.kinds[l] == 1 {
+        let v = taken(at32(&s.states, i), g.shape, a.widths[l], a.guesses[l], g.z.bits);
+        put32(&mut s.states, i, v.state);
+        o.values[l] = v.value;
+        o.raws[l] = v.raw;
+    }
+}
+
+fn draw(g: &Scene<'_>, a: &Plan, s: &mut Words, o: &mut Drawn, from: usize, many: usize)
+    requires { (from < 64) × (many ≤ 64) }
+    ensures { (s.new, o.new) ≡ specs.draw g.now a.now from many (s.old, o.old) }
+{
+    for i in 0..many {
+        draw_one(g, a, s, o, from, i);
+    }
+}
+
+/// A state that became too small takes a word.
+fn fill_one(d: &[u8], a: &Plan, s: &mut Words, from: usize, i: usize)
+    requires { (from < 64) × (i < 64) }
+    ensures { s.new ≡ specs.fill_one d.now a.now from i s.old }
+{
+    let state = at32(&s.states, i);
+    if a.kinds[lane(from + i)] == 1 && state < 65536 {
+        let v = next_word(d, &mut s.at);
+        put32(&mut s.states, i, state * 65536 + v as u32);
+    }
+}
+
+fn fill(d: &[u8], a: &Plan, s: &mut Words, from: usize, many: usize)
+    requires { (from < 64) × (many ≤ 64) }
+    ensures { s.new ≡ specs.fill d.now a.now from many s.old }
+{
+    for i in 0..many {
+        fill_one(d, a, s, from, i);
+    }
+}
+
+/// A value that comes as it is.
+fn raw_one(g: &Scene<'_>, s: &mut Words, o: &mut Drawn, from: usize, i: usize)
+    requires { (from < 64) × (i < 64) }
+    ensures { (s.new, o.new) ≡ specs.raw_one g.now from i (s.old, o.old) }
+{
+    let l = lane(from + i);
+    if o.raws[l] {
+        o.values[l] = (next_word(g.d, &mut s.at) as u32 % values(g.z.bits)) as u16;
+    }
+}
+
+fn raws(g: &Scene<'_>, s: &mut Words, o: &mut Drawn, from: usize, many: usize)
+    requires { (from < 64) × (many ≤ 64) }
+    ensures { (s.new, o.new) ≡ specs.raws g.now from many (s.old, o.old) }
+{
+    for i in 0..many {
+        raw_one(g, s, o, from, i);
+    }
+}
+
+/// One turn of the states: after it come the words for these, and then the values that come as they are.
+fn turn(g: &Scene<'_>, a: &Plan, many: usize, s: &mut Words, o: &mut Drawn, n: usize)
+    requires { (many ≤ 32) × (n * many < 64) }
+    ensures { (s.new, o.new) ≡ specs.turn g.now a.now many n (s.old, o.old) }
+{
+    let from = n * many;
+    draw(g, a, s, o, from, many);
+    fill(g.d, a, s, from, many);
+    raws(g, s, o, from, many);
+}
+
+/// The values of a step. The lines take turns with the states, of which there are 32, 8 or 1.
+fn values_of(g: &Scene<'_>, a: &Plan, s: &mut Words) -> [u16; 32]
+    ensures { (result, s.new) ≡ specs.values_of g.now a.now s.old }
+{
+    let mut o = Drawn { values: [0u16; 32], raws: [false; 32] };
+    let many = g.now.side.states;
+    if many == 32 {
+        turn(g, a, 32, s, &mut o, 0);
+    } else if many == 8 {
+        for n in 0..4usize {
+            turn(g, a, 8, s, &mut o, n);
+        }
+    } else {
+        for n in 0..32usize {
+            turn(g, a, 1, s, &mut o, n);
+        }
+    }
+    o.values
+}
+
+/// What a line has after a step: a sample, how large its error is, the running sum of these, and the error.
+#[derive(Clone, Copy)]
+struct Entry {
+    v: u16,
+    a: u16,
+    r: u16,
+    e: i16,
+}
+
+/// The error of a value v, if p was expected, in 256ths.
+#[inline(always)]
+fn error_of(v: u16, p: i32, point: u8) -> i16
+    ensures { result ≡ specs.error_of v p point }
+{
+    let point = (point % 8) as u32;
+    let less = ((1u32 << (7 - point)) as i32).wrapping_sub(p) >> (8 - point);
+    wrap((((v as u32) << point) as i32).wrapping_add(less))
+}
+
+/// What a line has after step t. It has `kind` there, and a coded sample has value v, for which p was expected.
+fn entry(g: &Scene<'_>, w: &Past, t: u32, l: u8, s: Stand, p: i32, v: u16) -> Entry
+    ensures { result ≡ specs.entry g.now w.now t l s p v }
+{
+    if s.kind == 1 {
+        let e = error_of(v, p, g.z.point);
+        let r = at16(&w.r, ago(t, 1, l));
+        return Entry { v, a: seen(e), r: r - r / 4 + seen(e), e };
+    }
+    if s.kind == 2 {
+        let v = capped(g.z.bits, sum(g.base, place(g.b.all, l as u16, s.x)));
+        return Entry { v: (v / 256) as u16, a: 0, r: 0, e: 0 };
+    }
+    if s.kind == 3 && line_of(g.b.two, l) == 0 {
+        let q = part_of(g.b.two, l);
+        let x = t.wrapping_add(51).wrapping_sub(lag(g.b.two, l));
+        return Entry { v: over(g, q, 0, x), a: over_error(g, q, 0, x), r: over_run(g, q, 0, x), e: 0 };
+    }
+    if s.kind >= 3 {
+        let i = ago(t, 1, if s.kind == 3 { l.saturating_sub(1) } else { l });
+        return Entry { v: at16(&w.v, i), a: at16(&w.a, i), r: at16(&w.r, i), e: 0 };
+    }
+    Entry { v: 0, a: 0, r: 0, e: 0 }
+}
+
+/// Keeps it for the next steps, and puts it where it belongs in the picture.
+fn store(g: &Scene<'_>, w: &mut Past, out: &mut Lines, t: u32, l: u8, s: Stand, o: Entry)
+    ensures { (w.new, out.new) ≡ specs.store g.now t l s o (w.old, out.old) }
+{
+    let i = ago(t, 0, l);
+    put16(&mut w.v, i, o.v);
+    put16(&mut w.a, i, o.a);
+    put16(&mut w.r, i, o.r);
+    put_weight(&mut w.e, i, o.e);
+    if s.kind == 1 || s.kind == 2 {
+        let at = place(g.b.all, l as u16, s.x);
+        put16(&mut out.samples, at, o.v);
+        put_weight(&mut out.errors, at, o.e);
+        let line = line_of(g.b.two, l);
+        if line < g.b.lines && line as u32 + 2 >= g.b.lines as u32 {
+            put16(&mut out.runs, place(g.b.all, part_of(g.b.two, l) as u16 * 2 + (g.b.lines - 1 - line) as u16, s.x), o.r);
+        }
+    }
+}
+
+fn settle_one(g: &Scene<'_>, a: &Plan, v: &[u16; 32], w: &mut Past, out: &mut Lines, t: u32, l: u8)
+    requires { l < 32 }
+    ensures { (w.new, out.new) ≡ specs.settle_one g.now a.now v.now t l (w.old, out.old) }
+{
+    let i = l as usize;
+    let s = Stand { kind: a.kinds[i], x: a.columns[i] };
+    let o = entry(g, w, t, l, s, a.guesses[i], v[i]);
+    store(g, w, out, t, l, s, o);
+}
+
+fn settle(g: &Scene<'_>, a: &Plan, v: &[u16; 32], w: &mut Past, out: &mut Lines, t: u32)
+    ensures { (w.new, out.new) ≡ specs.settle g.now a.now v.now t (w.old, out.old) }
+{
+    for l in 0..32u8 {
+        settle_one(g, a, v, w, out, t, l);
+    }
+}
+
+/// One step of all lines.
+fn step(g: &Scene<'_>, w: &mut Past, s: &mut Words, out: &mut Lines, t: u32)
+    ensures { (w.new, s.new, out.new) ≡ specs.step g.now t (w.old, s.old, out.old) }
+{
+    let a = plan(g, w, t);
+    let v = values_of(g, &a, s);
+    settle(g, &a, &v, w, out, t);
+}
+
+/// 16 of them.
+fn stretch(g: &Scene<'_>, w: &mut Past, s: &mut Words, out: &mut Lines, n: u32)
+    ensures { (w.new, s.new, out.new) ≡ specs.stretch g.now n (w.old, s.old, out.old) }
+{
+    for i in 0..16u32 {
+        step(g, w, s, out, n.wrapping_mul(16).wrapping_add(i));
+    }
+}
+
+/// Stretch n, and whether the one before it was left out. That is so where neither these 16 steps nor the next hold anything that is coded.
+fn stretch_of(g: &Scene<'_>, busy: &[u8], w: &mut Past, s: &mut Words, out: &mut Lines, gap: bool, n: u32) -> bool
+    ensures { (result, w.new, s.new, out.new) ≡ specs.stretch_of g.now busy.now n (gap, w.old, s.old, out.old) }
+{
+    if at8(busy, n as usize) == 0 && (n == 0 || at8(busy, n as usize - 1) == 0) {
+        return true;
+    }
+    if gap {
+        *w = nothing();
+    }
+    stretch(g, w, s, out, n);
+    false
+}
+
+fn steps(g: &Scene<'_>, busy: &[u8], s: &mut Words, out: &mut Lines, many: u32)
+    ensures { (s.new, out.new) ≡ specs.steps g.now busy.now many (s.old, out.old) }
+{
+    let mut w = nothing();
+    let mut gap = false;
+    for n in 0..many {
+        gap = stretch_of(g, busy, &mut w, s, out, gap, n);
+    }
+}
+
+// ---- into the frame
+
+/// The columns of a row go on in its margins as its first and its last one.
+#[inline(always)]
+pub fn column(x: u32, wide: u32) -> u32
+    ensures value { result ≡ specs.column x wide }
+    ensures small { result ≤ wide }
+{
+    if x < 64 { 0 } else if x - 64 < wide { x - 64 } else { wide.saturating_sub(1) }
+}
+
+/// A row of a frame, from one of the lines of a band.
+fn keep_row(p: &Plane, l: &Lines, f: &mut Frame, from: usize, to: usize)
+    requires { (from < 2 ^ 49) × (to < 2 ^ 63) }
+    ensures { f.new ≡ specs.keep_row p.now l.now from to f.old }
+{
+    for x in 0..p.row as u32 * 32 {
+        let i = from + column(x, p.wide) as usize;
+        put16(&mut f.samples, to + x as usize, at16(&l.samples, i));
+        put_weight(&mut f.errors, to + x as usize, weight(&l.errors, i));
+    }
+}
+
+fn keep_line(b: &Band, p: &Plane, q: u8, l: &Lines, f: &mut Frame, j: u8)
+    requires { q < 2 }
+    ensures { f.new ≡ specs.keep_line b.now p.now q l.now j f.old }
+{
+    if (j as u32) < p.high.saturating_sub(b.y) {
+        keep_row(p, l, f, place(b.all, q as u16 * 16 + j as u16, 0), cell(p, b.y + j as u32, 0));
+    }
+}
+
+/// The running sums of a line.
+fn keep_runs(p: &Plane, from: &[u16], runs: &mut Vec<u16>, at: usize, to: usize)
+    requires { (at < 2 ^ 49) × (to < 2 ^ 63) }
+    ensures { runs.new ≡ specs.keep_runs p.now from.now at to runs.old }
+{
+    for x in 0..p.row as u32 * 32 {
+        put16(runs, to + x as usize, at16(from, at + column(x, p.wide) as usize));
+    }
+}
+
+/// The lines of a band become rows of the frame, in plane q of it.
+fn keep(z: &Sizes, b: &Band, q: u8, l: &Lines, f: &mut Frame, runs: &mut Vec<u16>)
+    requires { q < 2 }
+    ensures { (f.new, runs.new) ≡ specs.keep z.now b.now q l.now (f.old, runs.old) }
+{
+    let k = plane_at(b.k, q);
+    let p = &z.planes[k];
+    for j in 0..b.lines {
+        keep_line(b, p, q, l, f, j);
+    }
+    let row = z.planes[0].row as usize * 32;
+    keep_runs(p, &l.runs, runs, place(b.all, q as u16 * 2, 0), k * 2 * row);
+    keep_runs(p, &l.runs, runs, place(b.all, q as u16 * 2 + 1, 0), (k * 2 + 1) * row);
+}
+
+/// The samples of a band, from the stream.
+fn lines_of(z: &Sizes, now: &Frame, was: &Frame, runs: &[u16], b: &Band, s: &mut Words, d: &[u8]) -> Lines
+    ensures { (result, s.new) ≡ specs.lines_of z.now now.now was.now runs.now b.now d.now s.old }
+{
+    let care = at8(&now.side.care, b.k as usize);
+    let shape = at8(&now.side.shape, b.k as usize) % 8;
+    let w = known(z, now, was, b, at16(&CARE, care as usize % 8 * 9 + 8));
+    let last = 4 * (b.lines as u64).saturating_sub(1) + if b.two { 4 } else { 0 };
+    let many = ((b.p.wide as u64 + last + 15) / 16 + 1) as u32;
+    let marks = busy(z, &now.side, b, many as usize + 1);
+    let Known { base, near, samples } = w;
+    let n = b.all as usize;
+    let mut out = Lines { samples, errors: vec![0i16; 32 * n], runs: vec![0u16; 4 * n] };
+    let g = Scene { z, now, was, runs, b: *b, base: &base, near: &near, care, shape, d };
+    steps(&g, &marks, s, &mut out, many);
+    out
+}
+
+/// Band n of plane k, or of planes 1 and 2 if they share it.
+fn band(z: &Sizes, was: &Frame, d: &[u8], now: &mut Frame, runs: &mut Vec<u16>, s: &mut Words, n: u16, k: usize)
+    requires { (k < 4) × (n < 32768) }
+    ensures { (now.new, runs.new, s.new) ≡ specs.band z.now was.now d.now n k (now.old, runs.old, s.old) }
+{
+    let p = z.planes[k];
+    let two = z.two && k > 0;
+    if z.two && k == 2 {
+        return;
+    }
+    let tall = long(p.low);
+    let b = Band { k: k as u8, two, follows: !now.side.first, row: 2 * n, y: 2 * n as u32 * tall, lines: (2 * tall) as u8, all: z.across as u32 * long(p.half), p };
+    if b.y >= p.high {
+        return;
+    }
+    let l = lines_of(z, now, was, runs, &b, s, d);
+    keep(z, &b, 0, &l, now, runs);
+    if two {
+        keep(z, &b, 1, &l, now, runs);
+    }
+}
+
+fn bands(z: &Sizes, was: &Frame, d: &[u8], now: &mut Frame, runs: &mut Vec<u16>, s: &mut Words, n: u16)
+    requires { (z.now.count ≤ 4) × (n < 32768) }
+    ensures { (now.new, runs.new, s.new) ≡ specs.bands z.now was.now d.now n (now.old, runs.old, s.old) }
+{
+    for k in 0..z.count {
+        band(z, was, d, now, runs, s, n, k);
+    }
+}
+
+/// All samples of a frame, of which `now` has only what was sent beside them. The words of d begin where s says.
+pub fn frame(z: &Sizes, now: &mut Frame, was: &Frame, s: &mut Words, d: &[u8])
+    requires { z.now.count ≤ 4 }
+    ensures { (now.new, s.new) ≡ specs.frame z.now was.now d.now (now.old, s.old) }
+{
+    let mut runs = vec![0u16; 8 * (z.planes[0].row as usize * 32)];
+    for n in 0..z.down / 2 + z.down % 2 {
+        bands(z, was, d, now, &mut runs, s, n);
+    }
+}

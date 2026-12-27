@@ -3,14 +3,15 @@
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.coder64.specs use FULL, full-range
 from Rattle.few.types use Few, curves-SQUASH, curves-STRETCH
-from Rattle.steps.specs use Asked, final, made, made-holds, there_and_back, write-short, written
+from Rattle.steps.specs use Asked, Telling, final, made, made-holds, stream, telling-asks, telling-first, telling-next, there_and_back, write-short, written
 from RattleGenerated.Prelude use None, Option, Some, pos, ℤ, ⊤, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌
 from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ, positive_part
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from native.List use get_or, length, length-append, replicate, set
+from native.List use get_or, get_or-eq_default, length, length-append, replicate, set
 from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub bound : ℤ → ℤ → ℤ
 bound x most = cond (ltb_ℤ most x) most (cond (ltb_ℤ x (neg_ℤ most)) (neg_ℤ most) x)
@@ -165,7 +166,7 @@ decoded-exact vals n input d e = go (made asks after (left s) s input) refl e
 -- ---- what is written comes back
 
 -- The two bits of each symbol, the high one first.
-pub bits : List ℕ → List Bool
+unfoldable pub bits : List ℕ → List Bool
 bits [] = []
 bits (s ∷ ss) = ltb 1 s ∷ eqb (s % 2) 1 ∷ bits ss
 
@@ -237,6 +238,63 @@ Within vals (b ∷ d) = (place vals b < length vals) × Within vals d
 unfoldable pub coded : List ℕ → List ℕ → List ℕ
 coded vals d = written asks after (start (values vals) (length d)) (bits (map (place vals) d))
 
+-- That all bytes of the data are marked.
+abbrev pub Marked : List Bool → List ℕ → Type 0
+Marked seen [] = ⊤
+Marked seen (b ∷ d) = (get_or seen b false ≡ true) × Marked seen d
+
+abbrev pub Keeps : List Bool → List Bool → Type 0
+Keeps seen more = (i : ℕ) → get_or seen i false ≡ true → get_or more i false ≡ true
+
+-- That every byte that is marked and below k is among the values.
+abbrev pub Listed : List Bool → ℕ → List ℕ → Type 0
+Listed seen k vals = (i : ℕ) → i < k → get_or seen i false ≡ true → place vals i < length vals
+
+pub marked-within : (seen : List Bool) (vals d : List ℕ) → length seen ≡ 256 → Listed seen 256 vals → Marked seen d → Within vals d
+marked-within seen vals [] size all m = tt
+marked-within seen vals (b ∷ d) size all m = (all b below m.0, marked-within seen vals d size all m.1)
+  where
+    below : b < 256
+    below = elim (let c : (b < 256) ⊎ (256 ≤ b) = omega in c) [
+        | inl lt ↦ lt
+        | inr ge ↦ (let e : false ≡ true = sym (get_or-eq_default seen false {n = b} (omega (size, ge))) ∙ m.0 in absurd (cc e))
+      ]
+
+place-more : (vals : List ℕ) (x b : ℕ) → place vals b < length vals → place (vals ++ [ x ]) b < length (vals ++ [ x ])
+place-more [] x b lt = absurd (omega lt)
+place-more (v ∷ vals) x b lt = go (eqb v b) lt (place-more vals x b)
+  where
+    go : (c : Bool) → cond c 0 (suc (place vals b)) < suc (length vals) → (place vals b < length vals → place (vals ++ [ x ]) b < length (vals ++ [ x ])) →
+        cond c 0 (suc (place (vals ++ [ x ]) b)) < suc (length (vals ++ [ x ]))
+    go true lt ih = omega
+    go false lt ih = omega (ih (omega lt))
+
+place-new : (vals : List ℕ) (x : ℕ) → place (vals ++ [ x ]) x < length (vals ++ [ x ])
+place-new [] x = ap-lt (eqb x x) ((eqb-eq-true_iff x x).1 refl)
+  where
+    ap-lt : (c : Bool) → c ≡ true → cond c 0 (suc 0) < 1
+    ap-lt true e = omega
+    ap-lt false e = absurd (cc e)
+place-new (v ∷ vals) x = go (eqb v x) (place-new vals x)
+  where
+    go : (c : Bool) → place (vals ++ [ x ]) x < length (vals ++ [ x ]) → cond c 0 (suc (place (vals ++ [ x ]) x)) < suc (length (vals ++ [ x ]))
+    go true ih = omega
+    go false ih = omega ih
+
+pub listed-more : (seen : List Bool) (k : ℕ) (vals : List ℕ) → Listed seen k vals → Listed seen (k + 1) (vals ++ [ k ])
+listed-more seen k vals all i lt is =
+    elim (let c : (i < k) ⊎ (i ≡ k) = omega lt in c) [
+      | inl less ↦ place-more vals k i (all i less is)
+      | inr e ↦ subst (λ i. place (vals ++ [ k ]) i < length (vals ++ [ k ])) (sym e) (place-new vals k)
+    ]
+
+pub listed-same : (seen : List Bool) (k : ℕ) (vals : List ℕ) → get_or seen k false ≡ false → Listed seen k vals → Listed seen (k + 1) vals
+listed-same seen k vals free all i lt is =
+    elim (let c : (i < k) ⊎ (i ≡ k) = omega lt in c) [
+      | inl less ↦ all i less is
+      | inr e ↦ absurd (cc (is, free, ap (λ i. get_or seen i false) e))
+    ]
+
 placed : (vals : List ℕ) (b z : ℕ) → place vals b < length vals → get_or vals (place vals b) z ≡ b
 placed [] b z lt = absurd omega
 placed (v ∷ vals) b z lt = go (eqb v b) refl lt (placed vals b z)
@@ -274,6 +332,26 @@ few-back vals d few w =
     let a = all-stand vals d few w in
     let m = made-of ss s refl (sym (map-length (place vals) d)) a.0 in
     ap out_of (there_and_back asks after (bits ss) s (left s) m.0 (omega (bits-length ss, map-length (place vals) d))) ∙ ap Some (m.1 ∙ a.1)
+
+-- The writer's maker asks for every bit that it is told, and what is written in the end is `coded`.
+abbrev pub Going : List ℕ → List ℕ → Few → List ℕ → ℕ → ℕ → List Bool → Type 0
+Going vals d = Telling asks after (coded vals d)
+
+pub going-first : (vals d : List ℕ) → length vals ≤ 4 → Within vals d → (it : Few) (out : List ℕ) (x1 x2 : ℕ) → it ≡ start (values vals) (length d) →
+    ((bs : List Bool) → stream asks after it out x1 x2 bs ≡ written asks after (start (values vals) (length d)) bs) → Going vals d it out x1 x2 (bits (map (place vals) d))
+unfolding start coded
+going-first vals d few w it out x1 x2 e same =
+    let s = start (values vals) (length d) in
+    let bs = bits (map (place vals) d) in
+    telling-first asks after s it out x1 x2 bs e (made-of (map (place vals) d) s refl (sym (map-length (place vals) d)) (all-stand vals d few w).0).0 same
+
+-- One bit is told.
+pub going-next : (vals d : List ℕ) (it it' : Few) (out out' : List ℕ) (x1 x2 y1 y2 : ℕ) (b : Bool) (bs : List Bool) → Going vals d it out x1 x2 (b ∷ bs) → it' ≡ after it b →
+    stream asks after it' out' y1 y2 bs ≡ stream asks after it out x1 x2 (b ∷ bs) → Going vals d it' out' y1 y2 bs
+going-next vals d = telling-next asks after (coded vals d)
+
+pub going-asks : (vals d : List ℕ) (it : Few) (out : List ℕ) (x1 x2 : ℕ) (b : Bool) (bs : List Bool) → Going vals d it out x1 x2 (b ∷ bs) → asks it ≢ None
+going-asks vals d = telling-asks asks after (coded vals d)
 
 -- And takes at most 16 bytes for each of its own, and 8.
 pub coded-short : (vals d : List ℕ) → length vals ≤ 4 → Within vals d → length (coded vals d) ≤ 16 * length d + 8

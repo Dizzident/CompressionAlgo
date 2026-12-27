@@ -1,0 +1,120 @@
+-- What it takes for a packed file to come back, while it is written block by block.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs use bytes4, check_sum, least
+from Rattle.blocks.specs.Writing use
+    Cell, Hold, Holds, body, cell, cells, cells-more, checked_of, hold-more, hold-none, put, put-size, sums-more, sums_of, takes-more, takes_of, written
+use Rattle.whole.specs.Format as whole
+use Rattle.whole.specs.Writing as writing
+from RattleGenerated.Prelude use None, Option, Some
+from native.List use drop, length, length-append, length-drop, length-take, take, take-append-drop, take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- That the data d comes back from `inside`, for which restoring says that it takes so many MiB, and that packing doesn't make d much longer.
+pub record Good (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) (mib : ℕ) (inside : List ℕ) : Type 0 where
+  pub back : gives (mib * 1048576) (put (length d) ++ (bytes4 (check_sum d) ++ inside)) ≡ Some d
+  pub most : mib ≤ 1048576
+  pub claim : least (length d) < mib * 1048576
+  pub short : length inside ≤ length d + 1048564
+
+abbrev pub cell_with : List ℕ → ℕ → List ℕ → Cell
+cell_with d mib inside = record { long = length d; sum = check_sum d; mib = mib; inside = inside }
+
+pub good-holds : (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) (mib : ℕ) (inside : List ℕ) → Good gives d mib inside → 1 ≤ length d → length d ≤ 33554432 →
+    Holds gives d (cell_with d mib inside)
+good-holds gives d mib inside g some few =
+    record {
+      long = refl;
+      sum = refl;
+      back = g.back;
+      some = some;
+      most = omega few;
+      mib = g.most;
+      claim = g.claim;
+      short = omega (g.short, length-append (put (length d)) (bytes4 (check_sum d) ++ inside), put-size 4 (length d) (omega few) omega);
+    }
+
+-- What is written of a block: its head, and then what it holds.
+pub cell-is : (d : List ℕ) (mib : ℕ) (inside own head : List ℕ) → own ≡ put (length d) ++ bytes4 (check_sum d) → head ≡ (put (length own + length inside) ++ put mib) ++ own →
+    head ++ inside ≡ cell (cell_with d mib inside)
+cell-is d mib inside own head o h =
+    let c = cell_with d mib inside in
+    let M = put mib in
+    let b : own ++ inside ≡ body c = ap (λ x. x ++ inside) o ∙ append_assoc (put (length d)) (bytes4 (check_sum d)) inside in
+    let P = put (length own + length inside) in
+    ap (λ x. x ++ inside) h ∙ append_assoc (P ++ M) own inside ∙ append_assoc P M (own ++ inside)
+      ∙ ap (λ x. P ++ (M ++ x)) b ∙ ap (λ n. put n ++ (M ++ body c)) (sym (length-append own inside) ∙ ap length b)
+
+-- What stands in front of the blocks of a file of n bytes.
+abbrev pub front : ℕ → ℕ → List ℕ
+front n count = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ put count)
+
+-- That one block was written behind the others, and what the checksum at the end needs of it.
+abbrev pub Added : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Added gives d out out' sums sums' takes takes' =
+    (c : Cell) × Holds gives d c × (out' ≡ out ++ cell c) × (sums' ≡ sums ++ bytes4 c.sum) × (takes' ≡ takes ++ bytes4 c.mib)
+
+-- That behind `begun` stand k blocks, which hold d.
+abbrev pub Going : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Going gives d k begun out sums takes = (cs : List Cell) × Hold gives cs d × (length cs ≡ k) × (out ≡ begun ++ cells cs) × (sums ≡ sums_of cs) × (takes ≡ takes_of cs)
+
+pub going-none : (gives : ℕ → List ℕ → Option (List ℕ)) (begun : List ℕ) → Going gives [] 0 begun begun [] []
+unfolding cells sums_of takes_of
+going-none gives begun = ([], hold-none gives, refl, sym (append-nil begun), refl, refl)
+
+pub going-more : (gives : ℕ → List ℕ → Option (List ℕ)) (d e : List ℕ) (k : ℕ) (begun out out' sums sums' takes takes' : List ℕ) → Going gives d k begun out sums takes →
+    Added gives e out out' sums sums' takes takes' → Going gives (d ++ e) (k + 1) begun out' sums' takes'
+going-more gives d e k begun out out' sums sums' takes takes' g a =
+    let cs = g.0 in
+    let c = a.0 in
+    ( cs ++ [ c ]
+    , hold-more gives cs c d e g.1 a.1
+    , omega (g.2, length-append cs [ c ])
+    , a.2 ∙ ap (λ x. x ++ cell c) g.3 ∙ append_assoc begun (cells cs) (cell c) ∙ ap (λ x. begun ++ x) (sym (cells-more cs c))
+    , a.3 ∙ ap (λ x. x ++ bytes4 c.sum) g.4 ∙ sym (sums-more cs c)
+    , a.4 ∙ ap (λ x. x ++ bytes4 c.mib) g.5 ∙ sym (takes-more cs c) )
+
+-- That what was written behind `old` gives the file back.
+abbrev pub Packed : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List ℕ → List ℕ → Type 0
+Packed gives file old new = (w : List ℕ) × (new ≡ old ++ w) × (whole.restored gives w ≡ Some file)
+
+pub going-ends : (gives : ℕ → List ℕ → Option (List ℕ)) (file : List ℕ) (count : ℕ) (old out sums takes new : List ℕ) → 2 ≤ count → length file < 9223372036854775808 →
+    Going gives file count (old ++ front (length file) count) out sums takes → new ≡ out ++ bytes4 (check_sum (sums ++ takes)) → Packed gives file old new
+unfolding written
+going-ends gives file count old out sums takes new two long g e =
+    let n = length file in
+    let cs = g.0 in
+    let last = bytes4 (check_sum (checked_of cs)) in
+    let shut : bytes4 (check_sum (sums ++ takes)) ≡ last = ap (λ x. bytes4 (check_sum x)) (ap (λ x. x ++ takes) g.4 ∙ ap (λ x. sums_of cs ++ x) g.5) in
+    let laid : front n count ++ (cells cs ++ last) ≡ written n cs =
+          ap (λ x. 70 ∷ 83 ∷ 84 ∷ 66 ∷ x) (append_assoc (put n) (put count) (cells cs ++ last) ∙ ap (λ k. put n ++ (put k ++ (cells cs ++ last))) (sym g.2)) in
+    ( written n cs
+    , e ∙ ap (λ x. x ++ bytes4 (check_sum (sums ++ takes))) g.3 ∙ ap (λ x. ((old ++ front n count) ++ cells cs) ++ x) shut
+        ∙ append_assoc (old ++ front n count) (cells cs) last ∙ append_assoc old (front n count) (cells cs ++ last) ∙ ap (λ x. old ++ x) laid
+    , writing.cells-back gives cs file (omega (two, g.2)) long g.1 )
+
+-- A file in a single block.
+abbrev pub single : List ℕ → List ℕ → List ℕ
+single d inside = 70 ∷ 83 ∷ 84 ∷ 53 ∷ (put (length d) ++ (bytes4 (check_sum d) ++ inside))
+
+pub single-is : (d inside a b : List ℕ) → a ≡ (70 ∷ 83 ∷ 84 ∷ 53 ∷ []) ++ put (length d) → b ≡ a ++ bytes4 (check_sum d) → b ++ inside ≡ single d inside
+single-is d inside a b x y =
+    ap (λ l. l ++ inside) (y ∙ ap (λ l. l ++ bytes4 (check_sum d)) x) ∙ ap (λ l. 70 ∷ 83 ∷ 84 ∷ 53 ∷ l) (append_assoc (put (length d)) (bytes4 (check_sum d)) inside)
+
+-- That more memory changes nothing.
+abbrev pub Grows : (ℕ → List ℕ → Option (List ℕ)) → Type 0
+Grows gives = (most more : ℕ) (l d : List ℕ) → most ≤ more → gives most l ≡ Some d → gives more l ≡ Some d
+
+pub alone-back : (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) (mib : ℕ) (inside : List ℕ) → Grows gives → Good gives d mib inside → length d ≤ 33554432 →
+    whole.restored gives (single d inside) ≡ Some d
+alone-back gives d mib inside more g few =
+    writing.one-back gives (λ _. inside) d (omega few)
+      (record { back = more (mib * 1048576) 1099511627776 (put (length d) ++ (bytes4 (check_sum d) ++ inside)) d (omega g.most) g.back; short = g.short })
+
+-- The next so many bytes after the first ones.
+pub next-part : (file : List ℕ) (from each : ℕ) → take from file ++ take each (drop from file) ≡ take (from + each) file
+next-part file zero each = ap (λ k. take k file) (let e : each ≡ 0 + each = omega in e)
+next-part [] (suc from) each = take_of_length-le {A = ℕ} [] {i = each} omega ∙ sym (take_of_length-le {A = ℕ} [] {i = suc from + each} omega)
+next-part (x ∷ file) (suc from) each =
+    ap (λ l. x ∷ l) (next-part file from each) ∙ ap (λ n. take n (x ∷ file)) (let e : suc (from + each) ≡ suc from + each = omega in e)

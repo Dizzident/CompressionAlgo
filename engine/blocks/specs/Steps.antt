@@ -2,7 +2,7 @@
 
 from Prim.Native.Nat use log2, max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
 from Rattle.blocks.specs.Format use
-    AllIn, after, behind, block, byte_at, bytes4, check_sum, checked, closed, closes, eight, eight-is, ended, few, fine, follow, Found, four, four-is, from_k, head, heads, Heads, In, joined, many, mix, mix-is, mixed, Num, num, number, ours, piece_of, pieces, pieces_of, sizes, sums, restored, table, takes, unpacked, walk, when, window
+    AllIn, after, behind, block, byte_at, bytes4, check_sum, checked, closed, closes, eight, eight-is, ended, few, fine, follow, Found, four, four-is, head, heads, Heads, In, joined, least, many, mix, mix-is, mixed, Num, num, number, ours, piece_of, pieces, pieces_of, sizes, sums, restored, table, takes, unpacked, walk, when, window
 from Rattle.blocks.types use Block, Head, Piece, Table
 from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
@@ -283,19 +283,21 @@ pub some-same : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
 some-same x y e = cc e
 
 -- What an accepted block says of its places.
-pub record Placed (b : Block) (n count k pos len : ℕ) : Type 0 where
-  pub from : b.from ≡ from_k n count k
-  pub whole : b.length ≡ from_k n count (k + 1) - from_k n count k
+pub record Placed (b : Block) (n from pos len : ℕ) : Type 0 where
+  pub begins : b.from ≡ from
+  pub some : 1 ≤ b.length
+  pub few : b.length ≤ 536870912
+  pub ends : from + b.length ≤ n
   pub after : pos ≤ b.at
   pub inside : b.at + b.size ≤ len
   pub size : 5 ≤ b.size
   pub mib : b.mib ≤ 1048576
-  pub claim : 33554432 + 8 * b.length < b.mib * 1048576
+  pub claim : least b.length < b.mib * 1048576
   pub packed : b.size ≤ b.length + 1048576
 
-pub block-placed : (n count k pos len : ℕ) (w : List ℕ) (b : Block) → length w ≤ len - pos → pos ≤ len →
-    block n count k pos len w ≡ Some b → Placed b n count k pos len
-block-placed n count k pos len w b lw lp e =
+pub block-placed : (n from pos len : ℕ) (w : List ℕ) (b : Block) → length w ≤ len - pos → pos ≤ len →
+    block n from pos len w ≡ Some b → Placed b n from pos len
+block-placed n from pos len w b lw lp e =
     let h = heads w in
     let one = opened _ _ b e in
     let small = opened _ _ b one.1 in
@@ -307,18 +309,24 @@ block-placed n count k pos len w b lw lp e =
     let is = some-same _ b five.1 in
     let big : 5 ≤ h.size = (leb-eq-true_iff 5 h.size).0 (and-both _ _ one.0).0 in
     let fits : h.size ≤ len - (pos + h.inner) = (leb-eq-true_iff h.size (len - (pos + h.inner))).0 two.0 in
-    let exact : h.whole ≡ from_k n count (k + 1) - from_k n count k = (eqb-eq-true_iff h.whole _).0 three.0 in
+    let some = and-both _ _ three.0 in
+    let few = and-both _ _ some.1 in
+    let long : b.length ≡ h.whole = sym (ap (λ b. b.length) is) in
+    let a : 1 ≤ h.whole = (leb-eq-true_iff 1 h.whole).0 some.0 in
+    let c : h.whole ≤ n - from = (leb-eq-true_iff h.whole (n - from)).0 few.1 in
     let in_a : (number w).used ≤ length w = number-inside 10 0 w in
     let in_b : (number (drop (number w).used w)).used ≤ length w - (number w).used =
           omega (number-inside 10 0 (drop (number w).used w), length-drop (number w).used w) in
     record {
-      from = sym (ap (λ b. b.from) is);
-      whole = sym (ap (λ b. b.length) is) ∙ exact;
+      begins = sym (ap (λ b. b.from) is);
+      some = omega (long, a);
+      few = omega (long, (leb-eq-true_iff h.whole 536870912).0 few.0);
+      ends = omega (long, a, c);
       after = omega (ap (λ b. b.at) is);
       inside = omega (ap (λ b. b.at) is, ap (λ b. b.size) is, fits, in_a, in_b, lw, lp, big);
       size = omega (ap (λ b. b.size) is, big);
       mib = omega (ap (λ b. b.mib) is, (leb-eq-true_iff h.mib 1048576).0 small.0);
-      claim = omega (ap (λ b. b.mib) is, ap (λ b. b.length) is, (ltb-eq-true_iff (33554432 + 8 * h.whole) (h.mib * 1048576)).0 five.0);
+      claim = subst (λ (b : Block). least b.length < b.mib * 1048576) is ((ltb-eq-true_iff (least h.whole) (h.mib * 1048576)).0 five.0);
       packed = omega (ap (λ b. b.size) is, ap (λ b. b.length) is, (leb-eq-true_iff h.size (h.whole + 1048576)).0 more.0);
     }
 
@@ -346,106 +354,121 @@ pub takes-append : (a : List Block) (b : Block) → takes (a ++ [ b ]) ≡ takes
 takes-append [] b = append-nil (bytes4 b.mib)
 takes-append (x ∷ a) b = ap (λ y. bytes4 x.mib ++ y) (takes-append a b) ∙ sym (append_assoc (bytes4 x.mib) (takes a) (bytes4 b.mib))
 
-pub walk-stop : (n count k pos : ℕ) (l : List ℕ) → walk n count 0 k pos l ≡ Some (record { blocks = []; pos = pos })
+pub walk-stop : (n from pos : ℕ) (l : List ℕ) → from ≡ n → walk n 0 from pos l ≡ Some (record { blocks = []; pos = pos })
 unfolding walk
-walk-stop n count k pos l = refl
+walk-stop n from pos l e = when-true (eqb from n) _ ((eqb-eq-true_iff from n).1 e)
 
-pub walk-next : (n count left k pos : ℕ) (l : List ℕ) → walk n count (suc left) k pos l ≡
+pub walk-next : (n left from pos : ℕ) (l : List ℕ) → walk n (suc left) from pos l ≡
     when (leb 6 (length l - pos))
-      (follow (block n count k pos (length l) (window pos l))
-        (λ b. behind [ b ] (walk n count left (k + 1) (b.at + b.size) l)))
+      (follow (block n from pos (length l) (window pos l))
+        (λ b. behind [ b ] (walk n left (from + b.length) (b.at + b.size) l)))
 unfolding walk
-walk-next n count left k pos l = refl
+walk-next n left from pos l = refl
 
--- k blocks are read, and the next one stands at pos.
-pub record Walking (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) : Type 0 where
+-- k blocks are read, which hold the first `from` bytes, and the next one stands at pos.
+pub record Walking (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (from pos k : ℕ) : Type 0 where
   pub few : k ≤ count
+  pub before : from ≤ n
   pub within : pos ≤ length l
   pub summed : added ≡ sums blocks
   pub held : taken ≡ takes blocks
-  pub same : behind blocks (walk n count (count - k) k pos l) ≡ walk n count count 0 start l
+  pub same : behind blocks (walk n (count - k) from pos l) ≡ walk n count 0 start l
 
-pub walking-start : (l : List ℕ) (n count start : ℕ) → start ≤ length l → Walking l n count start [] [] [] start 0
-walking-start l n count start le = record { few = omega; within = le; summed = refl; held = refl; same = ap (λ c. behind [] (walk n count c 0 start l)) (let e : count - 0 ≡ count = omega in e) ∙ go (walk n count count 0 start l) }
+pub walking-start : (l : List ℕ) (n count start : ℕ) → start ≤ length l → Walking l n count start [] [] [] 0 start 0
+walking-start l n count start le =
+    record {
+      few = omega; before = omega; within = le; summed = refl; held = refl;
+      same = ap (λ c. behind [] (walk n c 0 start l)) (let e : count - 0 ≡ count = omega in e) ∙ go (walk n count 0 start l);
+    }
   where
     go : (f : Option Found) → behind [] f ≡ f
     go None = refl
     go (Some f) = refl
 
-pub walking-step : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) (b : Block)
-    (blocks' : List Block) (added' taken' : List ℕ) (pos' k' : ℕ) →
-    Walking l n count start blocks added taken pos k → k < count → 6 ≤ length l - pos → block n count k pos (length l) (window pos l) ≡ Some b →
-    blocks' ≡ blocks ++ [ b ] → added' ≡ added ++ bytes4 b.sum → taken' ≡ taken ++ bytes4 b.mib → pos' ≡ b.at + b.size → k' ≡ k + 1 →
-    Walking l n count start blocks' added' taken' pos' k'
-walking-step l n count start blocks added taken pos k b blocks' added' taken' pos' k' w lt room e eb ea et ep ek =
-    let placed = block-placed n count k pos (length l) (window pos l) b (omega (length-take 32 (drop pos l), length-drop pos l)) w.within e in
+pub walking-step : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (from pos k : ℕ) (b : Block)
+    (blocks' : List Block) (added' taken' : List ℕ) (from' pos' k' : ℕ) →
+    Walking l n count start blocks added taken from pos k → k < count → 6 ≤ length l - pos → block n from pos (length l) (window pos l) ≡ Some b →
+    blocks' ≡ blocks ++ [ b ] → added' ≡ added ++ bytes4 b.sum → taken' ≡ taken ++ bytes4 b.mib → from' ≡ from + b.length → pos' ≡ b.at + b.size → k' ≡ k + 1 →
+    Walking l n count start blocks' added' taken' from' pos' k'
+walking-step l n count start blocks added taken from pos k b blocks' added' taken' from' pos' k' w lt room e eb ea et ef ep ek =
+    let placed = block-placed n from pos (length l) (window pos l) b (omega (length-take 32 (drop pos l), length-drop pos l)) w.within e in
     let left : count - k ≡ suc (count - k') = omega (lt, ek) in
-    let next : walk n count (count - k) k pos l ≡ behind [ b ] (walk n count (count - k') k' pos' l) =
-          ap (λ c. walk n count c k pos l) left
-            ∙ walk-next n count (count - k') k pos l
+    let next : walk n (count - k) from pos l ≡ behind [ b ] (walk n (count - k') from' pos' l) =
+          ap (λ c. walk n c from pos l) left
+            ∙ walk-next n (count - k') from pos l
             ∙ when-true _ _ ((leb-eq-true_iff 6 (length l - pos)).1 room)
-            ∙ ap (λ x. follow x (λ b. behind [ b ] (walk n count (count - k') (k + 1) (b.at + b.size) l))) e
-            ∙ ap (λ q. behind [ b ] (walk n count (count - k') q (b.at + b.size) l)) (sym ek)
-            ∙ ap (λ q. behind [ b ] (walk n count (count - k') k' q l)) (sym ep) in
+            ∙ ap (λ x. follow x (λ b. behind [ b ] (walk n (count - k') (from + b.length) (b.at + b.size) l))) e
+            ∙ ap (λ q. behind [ b ] (walk n (count - k') q (b.at + b.size) l)) (sym ef)
+            ∙ ap (λ q. behind [ b ] (walk n (count - k') from' q l)) (sym ep) in
     record {
       few = omega (lt, ek);
+      before = omega (placed.ends, ef);
       within = omega (placed.inside, ep);
       summed = ea ∙ ap (λ x. x ++ bytes4 b.sum) w.summed ∙ sym (sums-append blocks b) ∙ ap sums (sym eb);
       held = et ∙ ap (λ x. x ++ bytes4 b.mib) w.held ∙ sym (takes-append blocks b) ∙ ap takes (sym eb);
       same =
-        ap (λ x. behind x (walk n count (count - k') k' pos' l)) eb
-          ∙ sym (behind-append blocks [ b ] (walk n count (count - k') k' pos' l))
+        ap (λ x. behind x (walk n (count - k') from' pos' l)) eb
+          ∙ sym (behind-append blocks [ b ] (walk n (count - k') from' pos' l))
           ∙ ap (behind blocks) (sym next)
           ∙ w.same;
     }
 
 -- Where no block can be, there is no table.
-pub walking-cut : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) →
-    Walking l n count start blocks added taken pos k → k < count →
-    (length l - pos < 6) ⊎ (block n count k pos (length l) (window pos l) ≡ None) → walk n count count 0 start l ≡ None
-walking-cut l n count start blocks added taken pos k w lt why =
+pub walking-cut : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (from pos k : ℕ) →
+    Walking l n count start blocks added taken from pos k → k < count →
+    (length l - pos < 6) ⊎ (block n from pos (length l) (window pos l) ≡ None) → walk n count 0 start l ≡ None
+walking-cut l n count start blocks added taken from pos k w lt why =
     let left : count - k ≡ suc (count - k - 1) = omega lt in
     sym w.same
-      ∙ ap (λ c. behind blocks (walk n count c k pos l)) left
+      ∙ ap (λ c. behind blocks (walk n c from pos l)) left
       ∙ ap (behind blocks)
-          (walk-next n count (count - k - 1) k pos l
+          (walk-next n (count - k - 1) from pos l
             ∙ elim why [
                 | inl room ↦ when-false _ _ ((leb-eq-false_iff 6 (length l - pos)).1 room)
                 | inr none ↦
-                    ap (λ x. when (leb 6 (length l - pos)) (follow x (λ b. behind [ b ] (walk n count (count - k - 1) (k + 1) (b.at + b.size) l)))) none
+                    ap (λ x. when (leb 6 (length l - pos)) (follow x (λ b. behind [ b ] (walk n (count - k - 1) (from + b.length) (b.at + b.size) l)))) none
                       ∙ when-none (leb 6 (length l - pos))
                 ])
 
-pub walking-end : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (pos k : ℕ) →
-    Walking l n count start blocks added taken pos k → count ≤ k → walk n count count 0 start l ≡ Some (record { blocks = blocks; pos = pos })
-walking-end l n count start blocks added taken pos k w le =
+-- After the last one, all of the file is there, or there is no table either.
+pub walking-end : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (from pos k : ℕ) →
+    Walking l n count start blocks added taken from pos k → count ≤ k → from ≡ n → walk n count 0 start l ≡ Some (record { blocks = blocks; pos = pos })
+walking-end l n count start blocks added taken from pos k w le all =
     sym w.same
-      ∙ ap (λ c. behind blocks (walk n count c k pos l)) (let e : count - k ≡ 0 = omega le in e)
-      ∙ ap (behind blocks) (walk-stop n count k pos l)
+      ∙ ap (λ c. behind blocks (walk n c from pos l)) (let e : count - k ≡ 0 = omega le in e)
+      ∙ ap (behind blocks) (walk-stop n from pos l all)
       ∙ ap (λ b. Some (record { blocks = b; pos = pos })) (append-nil blocks)
+
+pub walking-short : (l : List ℕ) (n count start : ℕ) (blocks : List Block) (added taken : List ℕ) (from pos k : ℕ) →
+    Walking l n count start blocks added taken from pos k → count ≤ k → from ≢ n → walk n count 0 start l ≡ None
+unfolding walk
+walking-short l n count start blocks added taken from pos k w le less =
+    sym w.same
+      ∙ ap (λ c. behind blocks (walk n c from pos l)) (let e : count - k ≡ 0 = omega le in e)
+      ∙ ap (behind blocks) (when-false (eqb from n) _ ((eqb-eq-false_iff from n).1 less))
 
 -- ---- the exits of the code, each with what the spec says there
 
 pub table-is : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → table l ≡
-    when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l))
+    when (leb h.count (length l / 6)) (follow (walk h.n h.count 0 h.pos l) (closed h.n l))
 unfolding table
-table-is l h e = ap (λ x. follow x (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l)))) e
+table-is l h e = ap (λ x. follow x (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count 0 h.pos l) (closed h.n l)))) e
 
 pub table-not_ours : (l : List ℕ) → head (window 0 l) ≡ None → table l ≡ None
 unfolding table
-table-not_ours l e = ap (λ x. follow x (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count h.count 0 h.pos l) (closed h.n l)))) e
+table-not_ours l e = ap (λ x. follow x (λ h. when (leb h.count (length l / 6)) (follow (walk h.n h.count 0 h.pos l) (closed h.n l)))) e
 
 pub table-many : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → length l / 6 < h.count → table l ≡ None
 table-many l h e lt = table-is l h e ∙ when-false _ _ ((leb-eq-false_iff h.count (length l / 6)).1 lt)
 
-pub table-cut : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → walk h.n h.count h.count 0 h.pos l ≡ None → table l ≡ None
+pub table-cut : (l : List ℕ) (h : Head) → head (window 0 l) ≡ Some h → walk h.n h.count 0 h.pos l ≡ None → table l ≡ None
 table-cut l h e none =
     table-is l h e
       ∙ ap (λ x. when (leb h.count (length l / 6)) (follow x (closed h.n l))) none
       ∙ when-none (leb h.count (length l / 6))
 
 pub table-all : (l : List ℕ) (h : Head) (f : Found) → head (window 0 l) ≡ Some h → h.count ≤ length l / 6 →
-    walk h.n h.count h.count 0 h.pos l ≡ Some f → table l ≡ closed h.n l f
+    walk h.n h.count 0 h.pos l ≡ Some f → table l ≡ closed h.n l f
 table-all l h f e le some =
     table-is l h e
       ∙ when-true _ _ ((leb-eq-true_iff h.count (length l / 6)).1 le)

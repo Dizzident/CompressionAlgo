@@ -1,0 +1,90 @@
+-- What a block may hold, so that restoring it gives the data.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.bitmaps.specs as bitmaps
+from Rattle.blocks.specs use least
+from Rattle.bundle.specs use Good, Grows, Packed
+use Rattle.inside.specs as inside
+use Rattle.either.specs as either
+from Rattle.blocks.specs use before
+use Rattle.whole.specs.Format as whole_file
+pub from Rattle.few.specs use Within
+pub from Rattle.blocks.specs.Writing use put
+from Rattle.blocks.specs.Writing use put-size
+from Rattle.inside.specs.Format use body, fine, room_of
+from Rattle.inside.specs.Format use gives as unpacks
+from Rattle.inside.specs.Theorems use gives-more
+from Rattle.inside.specs.Writing use Packs, block-back, either-back, claims-enough, letters-back, rows-back, whole-back
+pub from Rattle.blocks.specs use bytes4, check_sum
+pub from Rattle.inside.specs.Writing use letters_of, rows_of, whole
+from RattleGenerated.Prelude use Option, Some
+from native.Bool use ltb, ltb-eq-false_iff
+from native.List use length, length-append
+from std.Bool use cond, false
+from std.List use List, ◌++◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the restorer gives for a block that may take so much memory.
+abbrev pub gives : ℕ → List ℕ → Option (List ℕ)
+gives = unpacks
+
+pub grows : Grows gives
+grows = gives-more
+
+-- The least memory that a block of n bytes may state.
+abbrev pub mib_of : ℕ → ℕ
+mib_of n = 33 + n / 131072
+
+-- A block for d with what a path wrote.
+abbrev pub block_of : List ℕ → List ℕ → List ℕ
+block_of d inside = put (length d) ++ (bytes4 (check_sum d) ++ inside)
+
+-- That the block with it gives d, in the memory that the block states.
+abbrev pub ComesIn : ℕ → List ℕ → List ℕ → Type 0
+ComesIn mib d inside = gives (mib * 1048576) (block_of d inside) ≡ Some d
+
+abbrev pub Comes : List ℕ → List ℕ → Type 0
+Comes d = ComesIn (mib_of (length d)) d
+
+-- So does what a path's own theorem says to come back, whatever follows it.
+abbrev pub Path : List ℕ → List ℕ → Type 0
+Path d inside = Packs (body 64 0 0 (room_of (mib_of (length d) * 1048576) (length d))) d inside
+
+comes : (d inside : List ℕ) → length d ≤ 33554432 → Path d inside → Comes d inside
+comes d inside le k = ap fine (block-back (mib_of (length d) * 1048576) d inside k (omega le))
+
+-- And that it isn't much longer than d.
+abbrev pub Kept : List ℕ → ℕ → List ℕ → Type 0
+Kept d mib inside = ComesIn mib d inside × (mib_of (length d) ≤ mib) × (mib ≤ 1048576) × (length inside ≤ length d + 1048564)
+
+mib-claims : (n : ℕ) → n ≤ 33554432 → least n < mib_of n * 1048576
+mib-claims n le =
+    let small : ltb 67108864 n ≡ false = (ltb-eq-false_iff 67108864 n).1 (omega le) in
+    let e : least n ≡ 33554432 + 2 * n + 6 * n = ap (λ c. 33554432 + 2 * n + cond c 0 (6 * n)) small in
+    omega e
+
+pub kept-good : (d inside : List ℕ) (mib : ℕ) → length d ≤ 33554432 → Kept d mib inside → Good gives d mib inside
+kept-good d inside mib le k = record { back = k.0; most = k.2; claim = omega (mib-claims (length d) le, k.1); short = k.3; }
+
+room : (n : ℕ) → n ≤ 33554432 → 6 * n ≤ room_of (mib_of n * 1048576) n
+room n le = claims-enough n (mib_of n) (omega le) (mib-claims n le)
+
+pub whole-kept : (d : List ℕ) → length d ≤ 33554432 → Kept d (mib_of (length d)) (whole d)
+unfolding whole
+whole-kept d le = (comes d (whole d) le (whole-back 63 0 0 _ d (omega le) (room (length d) le)), omega, omega le, omega (length-append (put 0) d, put-size 1 0 omega omega))
+
+pub letters-come : (vals d : List ℕ) → length d ≤ 33554432 → 1 ≤ length vals → length vals ≤ 4 → Within vals d → Comes d (letters_of vals d)
+letters-come vals d le some few w = comes d (letters_of vals d) le (letters-back 63 0 0 _ vals d omega some few w (omega le) (room (length d) le))
+
+pub rows-come : (l : ℕ) (d : List ℕ) → length d ≤ 33554432 → 8 ≤ l → l ≤ 1024 → bitmaps.Bytes d → Comes d (rows_of l d)
+rows-come l d le lo hi small = comes d (rows_of l d) le (rows-back 63 0 0 _ l d omega lo hi small (omega le) (room (length d) le))
+
+-- What `either` restores to d, behind the number of path 4.
+pub last-come : (d c : List ℕ) → length d ≤ 33554432 → ((tail : List ℕ) → either.restore (length d) (c ++ tail) ≡ Some (d, tail)) → Comes d (put 4 ++ c)
+last-come d c le back = comes d (put 4 ++ c) le (either-back 63 0 0 _ d c (omega le) (room (length d) le) back)
+
+-- The two contracts together: if `pack` put w behind `old` for a file, and `restore`, with what `inside` unpacks, wrote something for w behind `older`, then that is the file.
+pub there-and-back : (file old new older newer : List ℕ) → Packed gives file old new →
+    (w : List ℕ) × (new ≡ old ++ w) × (before older (whole_file.restored inside.gives w) ≡ Some newer → newer ≡ older ++ file)
+there-and-back file old new older newer p =
+    (p.0, p.1, λ e. (let same : before older (Some file) ≡ Some newer = ap (before older) (sym p.2) ∙ e in cc same))

@@ -1,0 +1,463 @@
+-- Data with packed streams in it, from their texts, from what stands between them, and from notes. `Header` says what stands in front of all that. The functions here do what
+-- those of the code do, step for step: they go from one state to the next, and from one place in each of the two streams of notes to the next.
+
+pub mod Header
+pub mod Lengths
+pub mod Roomy
+pub from Header use *
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Tree, bind, climb, counted, done, even, over, start, walk
+use Rattle.holes.specs as holes
+from Rattle.holes.types use Rules
+pub from Rattle.lists.specs use get
+use Rattle.lzw.specs as lzw
+from Rattle.opened.types use Cuts, Drawing, Now, Parts, Sheet, header-Front as Front, header-Gone as Gone
+use Rattle.rows.specs as stored_rows
+use Rattle.streams.specs as streams
+from Rattle.streams.types use Habits, Notes
+use Rattle.sums.specs as sums
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- the state
+
+abbrev pub bad : Now → Now
+bad w =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = false }
+
+abbrev pub noting : Now → Notes → Now
+noting w m =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = m; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+abbrev pub marking : Now → List ℕ → Now
+marking w t =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = t; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+abbrev pub made_by : Now → ℕ → Notes → Now
+made_by w last m =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = last; notes = m; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+abbrev pub longer : Now → List ℕ → Now
+longer w x =
+    record { out = w.out ++ x; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+-- Some notes are taken, of so many bytes.
+abbrev pub charged : Now → ℕ → Now
+charged w took =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room - took; fine = w.fine }
+
+abbrev pub fine_if : Bool → Now → Now
+fine_if b w = cond b w (bad w)
+
+-- ---- the notes about pieces and pictures
+
+unfoldable pub amount : ℕ → List ℕ → Tree (ℕ × List ℕ)
+amount ctx t =
+    bind (climb 6 (5 + ctx * 64) 4 1 t)
+      (λ (k : ℕ × List ℕ). cond (ltb 33 (k.0 - 64)) (done (1099511627776, k.1)) (cond (eqb (k.0 - 64) 0) (done (0, k.1)) (bind (even (k.0 - 64 - 1) 1) (λ v. done (v, k.1)))))
+
+unfoldable pub strategy : List ℕ → Tree (ℕ × List ℕ)
+strategy t = bind (counted 2 4 t) (λ (a : Bool × List ℕ). cond a.0 (bind (counted 3 4 a.1) (λ (b : Bool × List ℕ). done (cond b.0 2 1, b.1))) (done (0, a.1)))
+
+unfoldable pub split : List ℕ → Tree (Bool × ℕ × ℕ × List ℕ)
+split t =
+    bind (counted 0 4 t)
+      (λ (a : Bool × List ℕ).
+        cond a.0 (bind (amount 0 a.1) (λ (g : ℕ × List ℕ). bind (amount 1 g.1) (λ (c : ℕ × List ℕ). done (true, g.0 % 4294967296, c.0, c.1)))) (done (false, 0, 0, a.1)))
+
+unfoldable pub size : ℕ → List ℕ → Tree (ℕ × List ℕ)
+size last t = bind (counted 1 4 t) (λ (a : Bool × List ℕ). cond a.0 (done (last, a.1)) (amount 2 a.1))
+
+abbrev pub Sized : Type 0
+Sized = Place × List ℕ × List ℕ × Bool
+
+unfoldable pub sizes : ℕ → ℕ → Place → List ℕ → List ℕ → Sized
+sizes zero last f t all = (f, t, all, true)
+sizes (suc k) last f t all =
+    cond (over f) (f, t, all, false)
+      (let v = walk (size last t) f in cond (leb 4294967296 v.value.0) (v.place, v.value.1, all, false) (sizes k v.value.0 v.place v.value.1 (all ++ [ v.value.0 ])))
+
+abbrev pub Cutting : Type 0
+Cutting = Place × List ℕ × Cuts
+
+abbrev pub in_pieces : ℕ → ℕ → ℕ → Place → List ℕ → Cutting
+in_pieces how gap count f t = let s = sizes count 1099511627776 f t [] in (s.0, s.1, record { how = how; gap = gap; sizes = s.2; fine = s.3 })
+
+-- The notes of a piece take 16 bytes, and all together at most `room`.
+abbrev pub no_pieces : ℕ → ℕ → ℕ → ℕ → Bool
+no_pieces most room gap count = ltb count 2 || (ltb 67108863 count || (ltb gap 4 || (ltb 32 gap || (ltb most ((count - 1) * gap) || ltb room (count * 16)))))
+
+abbrev pub cuts : ℕ → ℕ → Place → List ℕ → Cutting
+cuts most room f t =
+    let h = walk (strategy t) f in
+    let s = walk (split h.value.1) h.place in
+    let v = s.value in
+    cond (not v.0) (s.place, v.3, record { how = h.value.0; gap = 0; sizes = []; fine = true })
+      (cond (no_pieces most room v.1 v.2) (s.place, v.3, record { how = h.value.0; gap = 0; sizes = []; fine = false }) (in_pieces h.value.0 v.1 v.2 s.place v.3))
+
+unfoldable pub picture : Now → Tree (ℕ × ℕ × ℕ × Now)
+picture w =
+    bind (amount 3 w.marks)
+      (λ (k : ℕ × List ℕ).
+        cond (ltb 0 (get w.wides k.0)) (done (k.0, get w.wides k.0, get w.pixels k.0, marking w k.1))
+          (bind (amount 2 k.1) (λ (v : ℕ × List ℕ). bind (amount 0 v.1) (λ (p : ℕ × List ℕ). done (k.0, v.0, p.0 % 4294967296, marking w p.1)))))
+
+abbrev pub Sheeted : Type 0
+Sheeted = Place × Now × Sheet
+
+abbrev pub no_sheet : ℕ → Sheet
+no_sheet which = record { which = which; wide = 0; pixel = 0; rows = 0; fine = false }
+
+abbrev pub shown : Now → ℕ → ℕ → ℕ → Now
+shown w k wide pixel =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = set w.wides k wide; pixels = set w.pixels k pixel; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+abbrev pub no_picture : List ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+no_picture ends k wide pixel rows = leb (length ends) k || (ltb wide 1 || (leb 4294967296 wide || (ltb pixel 1 || (ltb 8 pixel || ltb rows 8))))
+
+abbrev pub no_rows : List ℕ → Now → ℕ → ℕ → ℕ → Bool
+no_rows ends w k wide rows = ltb (get ends k) (get w.places k) || ltb ((get ends k - get w.places k) / wide) rows
+
+abbrev pub sheeted : List ℕ → ℕ → Place → ℕ → ℕ → ℕ → Now → Sheeted
+sheeted ends rows f k wide pixel w =
+    cond (no_picture ends k wide pixel rows) (f, w, no_sheet k)
+      (cond (no_rows ends w k wide rows) (f, w, no_sheet k) (f, shown w k wide pixel, record { which = k; wide = wide; pixel = pixel; rows = rows; fine = true }))
+
+abbrev pub sheet : List ℕ → ℕ → Place → Now → Sheeted
+sheet ends size f w = let p = walk (picture w) f in let v = p.value in sheeted ends (size / (v.1 % 2199023255552 + 1)) p.place v.0 v.1 v.2 v.3
+
+-- ---- the rows of a picture
+
+unfoldable pub way : ℕ → List ℕ → Tree (ℕ × List ℕ)
+way last t = bind (climb 3 (261 + last * 8) 4 1 t) (λ (k : ℕ × List ℕ). done (k.0 - 8, k.1))
+
+abbrev pub Drawn : Type 0
+Drawn = Place × List ℕ × Drawing
+
+abbrev pub blank : ℕ → Drawing
+blank at = record { text = []; last = 5; at = at; fine = true }
+
+abbrev pub blotted : Drawing → Drawing
+blotted d = record { text = d.text; last = d.last; at = d.at; fine = false }
+
+abbrev pub above : List ℕ → List ℕ → ℕ → Drawing → List ℕ
+above drawn zeros wide d = cond (eqb d.last 5) zeros (drop (d.at - wide) (take d.at drawn))
+
+abbrev pub drew : List ℕ → List ℕ → ℕ → ℕ → ℕ → Drawing → Drawing
+drew drawn zeros wide pixel way d =
+    record {
+      text = (d.text ++ [ way ]) ++ stored_rows.stored wide (drop d.at (take (d.at + wide) drawn)) (above drawn zeros wide d) pixel way 0;
+      last = way;
+      at = d.at + wide;
+      fine = d.fine
+    }
+
+abbrev pub drawing : List ℕ → List ℕ → ℕ → ℕ → Place → ℕ × List ℕ → Drawing → Drawn
+drawing drawn zeros wide pixel f v d = (f, v.1, cond (ltb 4 v.0 || (ltb d.last 5 && ltb d.at wide)) (blotted d) (drew drawn zeros wide pixel v.0 d))
+
+unfoldable pub row : List ℕ → List ℕ → ℕ → ℕ → Place → List ℕ → Drawing → Drawn
+row drawn zeros wide pixel f t d =
+    cond (ltb 5 d.last || (ltb (length drawn) d.at || ltb (length drawn - d.at) wide)) (f, t, blotted d) (drawing drawn zeros wide pixel (walk (way d.last t) f).place (walk (way d.last t) f).value d)
+
+unfoldable pub rows : ℕ → List ℕ → List ℕ → ℕ → ℕ → Place → List ℕ → Drawing → Drawn
+rows zero drawn zeros wide pixel f t d = (f, t, d)
+rows (suc k) drawn zeros wide pixel f t d = cond d.fine (let r = row drawn zeros wide pixel f t d in rows k drawn zeros wide pixel r.0 r.1 r.2) (f, t, d)
+
+-- ---- putting it together
+
+abbrev pub ran : Bool → Now → ℕ → List ℕ
+ran noted w gap = cond noted (((w.runs ++ [ w.a % 4294967296 ]) ++ [ length w.out % 4294967296 ]) ++ [ gap % 4294967296 ]) w.runs
+
+unfoldable pub between : List ℕ → ℕ → ℕ → Bool → Now → Now
+between rest gap n noted w =
+    cond (ltb (length rest) w.a || (ltb (length rest - w.a) gap || (ltb n (length w.out) || (ltb (n - length w.out) gap || (noted && ltb w.room 24))))) (bad w)
+      (record {
+        out = w.out ++ drop w.a (take (w.a + gap) rest);
+        a = w.a + gap;
+        b = w.b;
+        c = w.c;
+        last = w.last;
+        notes = w.notes;
+        marks = w.marks;
+        places = w.places;
+        wides = w.wides;
+        pixels = w.pixels;
+        known = w.known;
+        runs = ran noted w gap;
+        room = cond noted (w.room - 24) w.room;
+        fine = w.fine
+      })
+
+abbrev pub bits_of : List ℕ → ℕ
+bits_of out = cond (ltb 0 (length out)) (get out (length out - 1)) 0
+
+abbrev pub no_lzw : List ℕ → Habits → ℕ → Now → Bool
+no_lzw symbols h n w =
+    ltb (bits_of w.out) 2 || (ltb 8 (bits_of w.out) || (ltb n (length w.out) || (ltb (length symbols) w.c || (ltb (length symbols - w.c) h.size || ltb 254 (h.less % 4294967296)))))
+
+abbrev pub with_lzw : ℕ → Option (List ℕ) → Now → Now
+with_lzw end None w = bad w
+with_lzw end (Some x) w =
+    record { out = w.out ++ x; a = w.a; b = w.b; c = end; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = cond (ltb (length x) 16) false w.fine }
+
+unfoldable pub of_lzw : List ℕ → Habits → ℕ → Now → Now
+of_lzw symbols h n w =
+    cond (no_lzw symbols h n w) (bad w)
+      (with_lzw (w.c + h.size) (lzw.pack (drop w.c (take (w.c + h.size) symbols)) (bits_of w.out) h.every (255 - h.less % 4294967296) h.spare (n - length w.out)) w)
+
+abbrev pub piece : List ℕ → ℕ → ℕ → ℕ → Now → Now
+piece x from size n w =
+    cond (ltb (length x) from || (ltb (length x - from) size || (ltb n (length w.out) || ltb (n - length w.out) size))) (bad w) (longer w (drop from (take (from + size) x)))
+
+abbrev pub gapped : ℕ → Cuts → List ℕ → ℕ → Bool → Now → Now
+gapped k c rest n noted w = cond (ltb 0 k) (between rest c.gap n noted w) w
+
+unfoldable pub pieces : ℕ → ℕ → ℕ → List ℕ → Cuts → List ℕ → ℕ → Bool → Now → Now
+pieces zero k from x c rest n noted w = w
+pieces (suc f) k from x c rest n noted w =
+    cond w.fine (pieces f (k + 1) ((from + get c.sizes k) % 2 ^ 64) x c rest n noted (piece x from (get c.sizes k) n (gapped k c rest n noted w))) w
+
+abbrev pub total : ℕ → List ℕ → ℕ
+total all [] = all
+total all (x ∷ l) = total ((all + x) % 2 ^ 64) l
+
+unfoldable pub packed : List ℕ → ℕ → ℕ → Now → Tree (Option (List ℕ) × Now)
+packed text how room w = bind (streams.stream text (streams.packer w.last how) room 1099511627776 w.notes) (λ (r : Option (List ℕ) × Notes). done (r.0, noting w r.1))
+
+abbrev pub note : List ℕ → ℕ → Now → Now
+note text long w =
+    record {
+      out = w.out;
+      a = w.a;
+      b = w.b;
+      c = w.c;
+      last = w.last;
+      notes = w.notes;
+      marks = w.marks;
+      places = w.places;
+      wides = w.wides;
+      pixels = w.pixels;
+      known = ((w.known ++ [ sums.checksum text ]) ++ [ long % 4294967296 ]) ++ [ length text % 4294967296 ];
+      runs = w.runs;
+      room = w.room - 24;
+      fine = w.fine
+    }
+
+abbrev pub laid : List ℕ → Cuts → List ℕ → ℕ → Bool → Now → Now
+laid x c rest n noted w =
+    cond (ltb (length x) 48) (bad w)
+      (cond (eqb (length c.sizes) 0) (longer w x) (cond (not (eqb (length x) (total 0 c.sizes))) (bad w) (pieces (length c.sizes) 0 0 x c rest n noted w)))
+
+abbrev pub with_stream : List ℕ → Cuts → List ℕ → ℕ → Bool → Option (List ℕ) → Now → Now
+with_stream text c rest n noted None w = bad w
+with_stream text c rest n noted (Some x) w = laid x c rest n noted (cond noted (note text (length x) w) w)
+
+abbrev pub room_for : Cuts → ℕ → Now → ℕ
+room_for c n w = cond (eqb (length c.sizes) 0) (n - length w.out) ((total 0 c.sizes + 8) % 2 ^ 64)
+
+unfoldable pub of_deflate : List ℕ → Cuts → List ℕ → ℕ → Bool → Place → Now → Place × Now
+of_deflate text c rest n noted s w =
+    cond (ltb 4294967296 (length text) || (ltb n (length w.out) || (ltb (n - length w.out) (total 0 c.sizes) || (noted && ltb w.room 24)))) (s, bad w)
+      (let r = walk (packed text c.how (room_for c n w) w) s in (r.place, with_stream text c rest n noted r.value.0 r.value.1))
+
+abbrev pub texted : Now → ℕ → Now
+texted w b =
+    record { out = w.out; a = w.a; b = b; c = w.c; last = w.last; notes = w.notes; marks = w.marks; places = w.places; wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+abbrev pub behind : List ℕ → ℕ → Now → List ℕ → Now × List ℕ
+behind texts size w text =
+    cond (ltb (length texts) w.b || ltb (length texts - w.b) size) (bad w, text) (texted w (w.b + size), text ++ drop w.b (take (w.b + size) texts))
+
+abbrev pub drawn_to : Now → List ℕ → ℕ → ℕ → Now
+drawn_to w t k at =
+    record { out = w.out; a = w.a; b = w.b; c = w.c; last = w.last; notes = w.notes; marks = t; places = set w.places k (at % 4294967296); wides = w.wides; pixels = w.pixels; known = w.known; runs = w.runs; room = w.room; fine = w.fine }
+
+abbrev pub Illustrated : Type 0
+Illustrated = Place × Now × List ℕ
+
+abbrev pub with_rows : Parts → ℕ → Sheet → Now → Drawn → Illustrated
+with_rows parts size k w d =
+    cond (not d.2.fine) (d.0, bad (marking w d.1), []) (let e = behind parts.texts (size % (k.wide + 1)) (drawn_to w d.1 k.which d.2.at) d.2.text in (d.0, e.0, e.1))
+
+abbrev pub with_sheet : Parts → ℕ → Sheeted → Illustrated
+with_sheet parts size k =
+    cond (not k.2.fine) (k.0, bad k.1, [])
+      (with_rows parts size k.2 k.1 (rows k.2.rows parts.drawn (replicate k.2.wide 0) k.2.wide k.2.pixel k.0 k.1.marks (blank (get k.1.places k.2.which))))
+
+unfoldable pub illustrated : Parts → ℕ → Place → Now → Illustrated
+illustrated parts size f w = with_sheet parts size (sheet parts.ends size f w)
+
+abbrev pub Both : Type 0
+Both = Place × Place × Now
+
+abbrev pub with_picture : Parts → Cuts → ℕ → Bool → Place → Illustrated → Both
+with_picture parts c n noted s i =
+    cond (not i.1.fine || over i.0) (s, i.0, bad i.1) (let r = of_deflate i.2 c parts.rest n noted s i.1 in (r.0, i.0, r.1))
+
+abbrev pub with_text : Parts → Cuts → ℕ → ℕ → Bool → Place → Place → Now → Both
+with_text parts c size n noted s f w =
+    cond (over f || (ltb (length parts.texts) w.b || ltb (length parts.texts - w.b) size)) (s, f, bad w)
+      (let r = of_deflate (drop w.b (take (w.b + size) parts.texts)) c parts.rest n noted s w in (r.0, f, texted r.1 (w.b + size)))
+
+abbrev pub with_flag : Parts → Cuts → ℕ → ℕ → Bool → Place → Place → Bool × List ℕ → Now → Both
+with_flag parts c size n noted s f a w =
+    cond a.0 (with_picture parts c n noted s (illustrated parts size f (marking w a.1))) (with_text parts c size n noted s f (marking w a.1))
+
+abbrev pub in_notes : Parts → ℕ → ℕ → Bool → Place → Cutting → Now → Both
+in_notes parts size n noted s c w =
+    cond (not c.2.fine) (s, c.0, bad (marking w c.1))
+      (let a = walk (counted 4 4 c.1) c.0 in with_flag parts c.2 size n noted s a.place a.value (charged (marking w c.1) (length c.2.sizes % 67108864 * 16)))
+
+abbrev pub whole : Cuts
+whole = record { how = 0; gap = 0; sizes = []; fine = true }
+
+unfoldable pub deflated : Parts → Bool → ℕ → ℕ → Bool → Place → Place → Now → Both
+deflated parts more size n noted s f w = cond more (in_notes parts size n noted s (cuts (n - length w.out) w.room f w.marks) w) (with_text parts whole size n noted s f (charged w (length whole.sizes % 67108864 * 16)))
+
+unfoldable pub reached : List ℕ → ℕ → Bool → Place → Now → Place × Now
+reached rest n noted s w =
+    let g = walk (streams.number 4 w.notes) s in
+    cond (over g.place) (g.place, bad (noting w g.value.1))
+      (let u = between rest g.value.0 n noted (noting w g.value.1) in let k = walk (streams.mode u.last u.notes) g.place in (k.place, made_by u k.value.0 k.value.1))
+
+abbrev pub lzw_next : Parts → ℕ → Place → Place → Now → Both
+lzw_next parts n s f w = let h = walk (streams.habits w.notes) s in (h.place, f, of_lzw parts.symbols h.value.0 n (noting w h.value.1))
+
+abbrev pub deflate_next : Parts → Bool → ℕ → Bool → Place → Place → Now → Both
+deflate_next parts more n noted s f w = let z = walk (streams.number 5 w.notes) s in deflated parts more z.value.0 n noted z.place f (noting w z.value.1)
+
+unfoldable pub next : Parts → Bool → ℕ → Bool → Place → Place → Now → Both
+next parts more n noted s f w =
+    let r = reached parts.rest n noted s w in
+    cond (not r.1.fine || ltb 13 r.1.last) (r.0, f, bad r.1) (cond (eqb r.1.last 0) (lzw_next parts n r.0 f r.1) (deflate_next parts more n noted r.0 f r.1))
+
+unfoldable pub all_of_them : ℕ → Parts → Bool → ℕ → Bool → Place → Place → Now → Both
+all_of_them zero parts more n noted s f w = (s, f, w)
+all_of_them (suc k) parts more n noted s f w = cond w.fine (let r = next parts more n noted s f w in all_of_them k parts more n noted r.0 r.1 r.2) (s, f, w)
+
+-- ---- closing the holes
+
+abbrev pub again : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ
+again zero k from to rest out = out
+again (suc f) k from to rest out = again f (k + 1) from to rest (set out (to + k) (get rest (from + k)))
+
+abbrev pub runs : ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+runs zero k all rest out = out
+runs (suc f) k all rest out = runs f (k + 3) all rest (again (get all (k + 2)) 0 (get all k) (get all (k + 1)) rest out)
+
+abbrev pub starts : ℕ → List ℕ → List ℕ
+starts last [] = []
+starts last (x ∷ l) = last ∷ starts x l
+
+abbrev pub fresh : List ℕ → ℕ → Now
+fresh ends room =
+    record {
+      out = [];
+      a = 0;
+      b = 0;
+      c = 0;
+      last = 6;
+      notes = streams.notes;
+      marks = replicate 309 32768;
+      places = starts 0 ends;
+      wides = replicate (length ends) 0;
+      pixels = replicate (length ends) 0;
+      known = [];
+      runs = [];
+      room = room;
+      fine = true
+    }
+
+abbrev pub closed : Now → List ℕ → List ℕ → Rules → Option (List ℕ)
+closed w rest holes_ rules = let d = holes.fill (length holes_ / 3) 0 holes_ rules w.known rest in cond d.1 (Some (runs (length w.runs / 3) 0 w.runs d.0 w.out)) None
+
+abbrev pub ended : Front → Parts → Bool → List ℕ → ℕ → Now → Option (List ℕ)
+ended front parts noted holes n w = cond (not w.fine || not (eqb (length w.out) n)) None (cond noted (closed w parts.rest holes front.gone.rules) (Some w.out))
+
+abbrev pub counts : Front → ℕ
+counts front = cond (leb 9223372036854775808 front.count) 0 front.count
+
+abbrev pub all : Front → Parts → Bool → ℕ → Bool → ℕ → Both
+all front parts more n noted room = all_of_them (counts front) parts more n noted (start front.notes) (start front.more) (fresh parts.ends room)
+
+abbrev pub last_rest : Parts → ℕ → Bool → Now → Now
+last_rest parts n noted w = between parts.rest (length parts.rest - w.a) n noted w
+
+unfoldable pub restore : Front → Parts → Bool → Bool → List ℕ → ℕ → ℕ → Option (List ℕ)
+restore front parts more noted holes n room =
+    let r = all front parts more n noted room in
+    cond (not r.2.fine || (over r.0 || ltb (length parts.rest) r.2.a)) None (ended front parts noted holes n (last_rest parts n noted r.2))
+
+-- ---- one step of each loop
+
+pub sizes-next : (f g last : ℕ) (p : Place) (t all : List ℕ) (q : Place) (u : List ℕ) (v : ℕ) → f ≡ suc g → over p ≡ false → walk (size last t) p ≡ record { value = (v, u); place = q } → leb 4294967296 v ≡ false →
+    sizes f last p t all ≡ sizes g v q u (all ++ [ v ])
+unfolding sizes
+sizes-next f g last p t all q u v one on step few = rw one (rw on (rw step (rw few refl)))
+
+pub sizes-wide : (f g last : ℕ) (p : Place) (t all : List ℕ) (q : Place) (u : List ℕ) (v : ℕ) → f ≡ suc g → over p ≡ false → walk (size last t) p ≡ record { value = (v, u); place = q } → leb 4294967296 v ≡ true →
+    sizes f last p t all ≡ (q, u, all, false)
+unfolding sizes
+sizes-wide f g last p t all q u v one on step many = rw one (rw on (rw step (rw many refl)))
+
+pub sizes-over : (f g last : ℕ) (p : Place) (t all : List ℕ) → f ≡ suc g → over p ≡ true → sizes f last p t all ≡ (p, t, all, false)
+unfolding sizes
+sizes-over f g last p t all one on = rw one (rw on refl)
+
+pub sizes-none : (f last : ℕ) (p : Place) (t all : List ℕ) → f ≡ 0 → sizes f last p t all ≡ (p, t, all, true)
+unfolding sizes
+sizes-none f last p t all none = rw none refl
+
+pub rows-next : (f g : ℕ) (drawn zeros : List ℕ) (wide pixel : ℕ) (p : Place) (t : List ℕ) (d : Drawing) (q : Drawn) → f ≡ suc g → d.fine ≡ true → q ≡ row drawn zeros wide pixel p t d →
+    rows f drawn zeros wide pixel p t d ≡ rows g drawn zeros wide pixel q.0 q.1 q.2
+unfolding rows
+rows-next f g drawn zeros wide pixel p t d q one on step =
+    let go : Drawn → Drawn = λ x. rows g drawn zeros wide pixel x.0 x.1 x.2 in
+    rw one (ap (λ (b : Bool). let x : Drawn = cond b (go (row drawn zeros wide pixel p t d)) (p, t, d) in x) on ∙ ap go (sym step))
+
+pub rows-stop : (f g : ℕ) (drawn zeros : List ℕ) (wide pixel : ℕ) (p : Place) (t : List ℕ) (d : Drawing) → f ≡ suc g → d.fine ≡ false → rows f drawn zeros wide pixel p t d ≡ (p, t, d)
+unfolding rows
+rows-stop f g drawn zeros wide pixel p t d one on =
+    let go : Drawn → Drawn = λ x. rows g drawn zeros wide pixel x.0 x.1 x.2 in rw one (ap (λ (b : Bool). let x : Drawn = cond b (go (row drawn zeros wide pixel p t d)) (p, t, d) in x) on)
+
+pub rows-none : (f : ℕ) (drawn zeros : List ℕ) (wide pixel : ℕ) (p : Place) (t : List ℕ) (d : Drawing) → f ≡ 0 → rows f drawn zeros wide pixel p t d ≡ (p, t, d)
+unfolding rows
+rows-none f drawn zeros wide pixel p t d none = rw none refl
+
+pub pieces-next : (f g k from : ℕ) (x : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (w u : Now) → f ≡ suc g → w.fine ≡ true → u ≡ piece x from (get c.sizes k) n (gapped k c rest n noted w) →
+    pieces f k from x c rest n noted w ≡ pieces g (k + 1) ((from + get c.sizes k) % 2 ^ 64) x c rest n noted u
+unfolding pieces
+pieces-next f g k from x c rest n noted w u one on step =
+    let go : Now → Now = λ v. pieces g (k + 1) ((from + get c.sizes k) % 2 ^ 64) x c rest n noted v in
+    rw one (ap (λ (b : Bool). let v : Now = cond b (go (piece x from (get c.sizes k) n (gapped k c rest n noted w))) w in v) on ∙ ap go (sym step))
+
+pub pieces-stop : (f g k from : ℕ) (x : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (w : Now) → f ≡ suc g → w.fine ≡ false → pieces f k from x c rest n noted w ≡ w
+unfolding pieces
+pieces-stop f g k from x c rest n noted w one on =
+    let go : Now → Now = λ v. pieces g (k + 1) ((from + get c.sizes k) % 2 ^ 64) x c rest n noted v in
+    rw one (ap (λ (b : Bool). let v : Now = cond b (go (piece x from (get c.sizes k) n (gapped k c rest n noted w))) w in v) on)
+
+pub pieces-none : (f k from : ℕ) (x : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (w : Now) → f ≡ 0 → pieces f k from x c rest n noted w ≡ w
+unfolding pieces
+pieces-none f k from x c rest n noted w none = rw none refl
+
+pub all-next : (f g : ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (p q : Place) (w : Now) (u : Both) → f ≡ suc g → w.fine ≡ true → u ≡ next parts more n noted p q w →
+    all_of_them f parts more n noted p q w ≡ all_of_them g parts more n noted u.0 u.1 u.2
+unfolding all_of_them
+all-next f g parts more n noted p q w u one on step =
+    let go : Both → Both = λ v. all_of_them g parts more n noted v.0 v.1 v.2 in
+    rw one (ap (λ (b : Bool). let v : Both = cond b (go (next parts more n noted p q w)) (p, q, w) in v) on ∙ ap go (sym step))
+
+pub all-stop : (f g : ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (p q : Place) (w : Now) → f ≡ suc g → w.fine ≡ false → all_of_them f parts more n noted p q w ≡ (p, q, w)
+unfolding all_of_them
+all-stop f g parts more n noted p q w one on =
+    let go : Both → Both = λ v. all_of_them g parts more n noted v.0 v.1 v.2 in rw one (ap (λ (b : Bool). let v : Both = cond b (go (next parts more n noted p q w)) (p, q, w) in v) on)
+
+pub all-none : (f : ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (p q : Place) (w : Now) → f ≡ 0 → all_of_them f parts more n noted p q w ≡ (p, q, w)
+unfolding all_of_them
+all-none f parts more n noted p q w none = rw none refl

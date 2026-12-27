@@ -1,0 +1,253 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What suits data that is foretold by its last bytes. Data comes back whatever is chosen here, so nothing is promised of it but that it ends and
+//! breaks nothing. The rules are those of `prototype/fast`, so that both packers write the same: `ar_share` of arith.h, `rl_choose` of relate.h,
+//! `ln_steps` of lastcm.h, and `mix_list` of fast.c, which is in `race`.
+
+mod race;
+
+use digits::Digits;
+use last::{unsaid, Said};
+use lists::{at16, at32, at64, at8, put32, put8};
+use past::{TABLES, TEXT};
+
+/// A list of contexts, 0 to 4 from the start and 5 to 9 from the end, and whether it makes a sample of the data smaller.
+pub fn way(d: &[u8]) -> (usize, bool)
+    ensures { result.0 < 10 }
+{
+    race::way(d)
+}
+
+// ---- numbers
+
+/// Whether the number that is expected isn't just the last one again.
+fn is_new(m: &Digits) -> bool {
+    let rest = &m.coming.rest;
+    let place = if m.coming.sure < 16 { (m.keys.k0 >> 23) as usize } else { (m.keys.k1 >> 23) as usize + 512 };
+    let mut v: u64 = 0;
+    for k in 0..rest.len() {
+        let c = at8(rest, rest.len() - 1 - k);
+        if c >= 48 && c <= 57 {
+            v = v.wrapping_mul(10).wrapping_add((c - 48) as u64);
+        }
+    }
+    let v = if at8(rest, rest.len().saturating_sub(1)) == 45 { 0u64.wrapping_sub(v) } else { v };
+    v != at64(&m.learned.last, place)
+}
+
+/// How many of these bytes are the digit that is foretold, where the number isn't the last one again, which other contexts know as well.
+fn foretold(d: &[u8]) -> u64 {
+    let mut m = digits::fresh();
+    let mut c4: u32 = 0;
+    let mut right: u64 = 0;
+    let mut news = false;
+    'each: for &b in d {
+        if news && digits::next(&m) % 256 == b as u32 {
+            right = right.saturating_add(1);
+        }
+        c4 = c4 % 16777216 * 256 + b as u32;
+        digits::seen(&mut m, b, c4);
+        if m.coming.rest.len() > 0 && !m.coming.begun {
+            news = is_new(&m);
+        }
+    }
+    right
+}
+
+/// The w bytes from `at` on, or as many as there are.
+fn window(d: &[u8], at: usize, w: usize) -> &[u8] {
+    let from = if at < d.len() { at } else { d.len() };
+    let to = from.saturating_add(w);
+    if to < d.len() { &d[from..to] } else { &d[from..] }
+}
+
+/// Whether counting pays for a text. Two windows tell.
+fn counts(d: &[u8]) -> bool {
+    let n = d.len();
+    if n < 32768 {
+        let w = if n < 8192 { n } else { 8192 };
+        return foretold(window(d, (n - w) / 4 * 2, w)).saturating_mul(1024) / (w as u64 + 1) >= 3;
+    }
+    let part = (n - 8192) / 4;
+    foretold(window(d, part, 8192)).saturating_add(foretold(window(d, part * 3, 8192))).saturating_mul(1024) / 16385 >= 3
+}
+
+// ---- relations
+
+/// Of how many bytes a rule foretells something else than the last byte after the same 4 does, and is right, and is wrong.
+fn better(d: &[u8], end: u8, by: u8) -> (u64, u64) {
+    let mut r = relations::new(end, by);
+    let mut last: Vec<u8> = vec![0; 65536];
+    let mut c4: u32 = 0;
+    let mut right: u64 = 0;
+    let mut wrong: u64 = 0;
+    for i in 0..d.len() {
+        let b = d[i];
+        let place = (c4.wrapping_mul(0x9E3779B1) >> 16) as usize;
+        if r.here.ptr > 0 {
+            let e = relations::next(&r, &d[..i]) % 256;
+            if at8(&last, place) as u32 != e {
+                if e == b as u32 {
+                    right = right.saturating_add(1);
+                } else {
+                    wrong = wrong.saturating_add(1);
+                }
+            }
+        }
+        put8(&mut last, place, b);
+        c4 = c4 % 16777216 * 256 + b as u32;
+        relations::seen(&mut r, &d[..i + 1], b);
+    }
+    (right, wrong)
+}
+
+/// Whether the relations pay here; and what they are worth, in 1024 bytes and 65536 more.
+fn worth(d: &[u8], end: u8, by: u8) -> (bool, u64) {
+    let n = d.len() as u64;
+    let (right, wrong) = better(d, end, by);
+    let twice = wrong.saturating_mul(2);
+    let all = n.saturating_add(1);
+    let part = if right >= twice { right.saturating_sub(twice) } else { twice.saturating_sub(right) }.saturating_mul(1024) / all;
+    let worth = if right >= twice { part.saturating_add(65536) } else { 65536u64.saturating_sub(part) };
+    (right.saturating_mul(1024) >= n.saturating_mul(6) && right.saturating_mul(5) >= wrong.saturating_mul(6), worth)
+}
+
+fn found(d: &[u8]) -> Vec<u32> {
+    let mut count: Vec<u32> = vec![0; 256];
+    for &b in d {
+        let c = at32(&count, b as usize).saturating_add(1);
+        put32(&mut count, b as usize, c);
+    }
+    count
+}
+
+/// How many fields end by way k.
+fn ended(count: &[u32], end: u8, k: usize) -> u32 {
+    if k < 4 {
+        return at32(count, relations::ender(k) as usize);
+    }
+    let mut all: u32 = 0;
+    for b in 0..256usize {
+        if b as u8 != end && relations::ends(b as u8, 0) {
+            all = all.saturating_add(at32(count, b));
+        }
+    }
+    all
+}
+
+/// Whether the fields of a text are foretold by relations: whether rows end with a line, and which of 5 ways fields end.
+fn relates(d: &[u8]) -> Option<(bool, u32)> {
+    let n = d.len();
+    if n < 4096 {
+        return None;
+    }
+    let w = if n < 65536 { n } else { 65536 };
+    let d = window(d, (n - w) / 2, w);
+    let count = found(d);
+    let lines = at32(&count, 10) as usize > w / 3000;
+    let end: u8 = if lines { 10 } else { 125 };
+    let rows = at32(&count, end as usize);
+    if rows < 4 {
+        return None;
+    }
+    let mut may: Vec<u32> = Vec::new();
+    for k in 0..5u32 {
+        let some = ended(&count, end, k as usize);
+        // Those of the set may be the same fields again.
+        let again = k == 4 && may.len() > 0 && ended(&count, end, at32(&may, 0) as usize) == some;
+        if some >= rows.saturating_mul(2) && !again {
+            may.push(k);
+        }
+    }
+    let mut best: Option<(bool, u32)> = None;
+    let mut most: u64 = 0;
+    'ways: for &k in &may {
+        let by = relations::ender(k as usize);
+        let small = worth(window(d, 0, 16384), end, by);
+        // Hopeless, as most prose and code is.
+        if w > 16384 && small.1 < 65456 {
+            continue;
+        }
+        let clear = w > 16384 && small.0 && may.len() == 1 && small.1 >= 65546;
+        let (pays, it) = if clear { small } else { worth(d, end, by) };
+        if pays && (best.is_none() || it > most) {
+            best = Some((lines, k));
+            most = it;
+        }
+    }
+    best
+}
+
+// ---- records
+
+/// How many of the bytes from s to e are the same as the one l before.
+fn alike(d: &[u8], s: usize, e: usize, l: usize) -> u32 {
+    let from = if s > l { s } else { l };
+    if from >= e || e > d.len() {
+        return 0;
+    }
+    let one = &d[from..e];
+    let two = &d[from - l..e - l];
+    let mut n: u32 = 0;
+    for k in 0..one.len() {
+        n = n.wrapping_add(if one[k] == two[k] { 1 } else { 0 });
+    }
+    n
+}
+
+/// How long the records are in the 4 KB from s on, where they were `was` before: only a distance that is clearly better counts.
+fn stepped(d: &[u8], s: usize, was: u16) -> u16 {
+    let e = s.saturating_add(4096);
+    let e = if e < d.len() { e } else { d.len() };
+    let mut top: u32 = 0;
+    let mut at: u16 = 4;
+    let mut stay: u32 = 0;
+    let mut under: u32 = 0; // below 0 by so much
+    for l in 2..257usize {
+        let same = alike(d, s, e, l);
+        let less = (l / 8) as u32;
+        let q = same.saturating_sub(less);
+        if l == was as usize {
+            stay = q;
+            under = less.saturating_sub(same);
+        }
+        if q > top {
+            top = q;
+            at = l as u16;
+        }
+    }
+    if top.saturating_add(under) > stay.saturating_add(40) { at } else { was }
+}
+
+/// That of each 4 KB of d, of which `from` bytes are known.
+fn steps(d: &[u8], from: usize, old: &[u16]) -> Vec<u16> {
+    let known = from / 4096;
+    let mut was: u16 = if known > 0 { at16(old, known - 1) } else { 4 };
+    let mut all: Vec<u16> = Vec::new();
+    for b in 0..known {
+        all.push(at16(old, b));
+    }
+    for b in known..d.len().div_ceil(4096) {
+        was = stepped(d, b.saturating_mul(4096), was);
+        all.push(was);
+    }
+    all
+}
+
+/// What is said in front of d, of which the first `from` bytes are known, and the steps in `old`.
+pub fn said(d: &[u8], from: usize, list: usize, old: &[u16]) -> Said {
+    let mut it = unsaid();
+    if list == TEXT && from == 0 {
+        it.counts = counts(d);
+        if let Some((lines, k)) = relates(d) {
+            it.relates = true;
+            it.lines = lines;
+            it.ender = k;
+        }
+    }
+    if list == TABLES {
+        it.steps = steps(d, from, old);
+    }
+    it
+}

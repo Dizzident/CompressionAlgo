@@ -1,0 +1,69 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Rows of pixels that a program stored as differences before it packed them, in one of five ways (`prototype/fast/filters.h`): as they are, or less the byte to the
+//! left, the one above, the mean of both, or whichever of three neighbors is nearest to left + above - above left.
+
+use lists::at8;
+
+ghost { from native.List use drop, length, take };
+
+fn apart(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.apart a b }
+{
+    if a > b { a - b } else { b - a }
+}
+
+/// Of the byte to the left, the one above and the one between them, that which is nearest to a + b - c.
+fn nearest(a: u8, b: u8, c: u8) -> u8
+    ensures { result ≡ specs.nearest a b c }
+{
+    let (x, y, z) = (a as u32, b as u32, c as u32);
+    let to_a = apart(y, z);
+    let to_b = apart(x, z);
+    let to_c = apart(x + y, 2 * z);
+    if to_a <= to_b && to_a <= to_c {
+        a
+    } else if to_b <= to_c {
+        b
+    } else {
+        c
+    }
+}
+
+/// What a byte is foretold to be.
+pub fn guess(way: u8, left: u8, above: u8, corner: u8) -> u8
+    ensures { result ≡ specs.guess way left above corner }
+{
+    if way == 0 {
+        0
+    } else if way == 1 {
+        left
+    } else if way == 2 {
+        above
+    } else if way == 3 {
+        ((left as u32 + above as u32) / 2) as u8
+    } else {
+        nearest(left, above, corner)
+    }
+}
+
+/// The byte `pixel` before place i, or 0 where the row begins.
+fn before(row: &[u8], i: usize, pixel: usize) -> u8
+    ensures { result ≡ specs.before row.now i pixel }
+{
+    if i < pixel { 0 } else { at8(row, i - pixel) }
+}
+
+/// Appends the first `width` bytes of a row as they are stored in this way, where `up` is the row above it and a pixel has so many bytes.
+pub fn store(out: &mut Vec<u8>, row: &[u8], up: &[u8], pixel: usize, way: u8, width: usize)
+    ensures { out.new ≡ out.old ++ specs.stored width row.now up.now pixel way 0 }
+{
+    let mut i: usize = 0;
+    let mut f = width;
+    while f > 0 {
+        f -= 1;
+        out.push(at8(row, i).wrapping_sub(guess(way, before(row, i, pixel), at8(up, i), before(up, i, pixel))));
+        i += 1;
+    }
+}

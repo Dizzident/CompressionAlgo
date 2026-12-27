@@ -1,5 +1,5 @@
 -- The other way: `comes-back` says that any fewer than 2^31 bytes have a stream that gives them, however they are read before they are sorted,
--- however many segments there are, and whether these are coded by their last bytes or as runs.
+-- however many segments there are, and whether these are coded by their last bytes, with a tree, or as runs.
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.blocks.specs.Writing use after-put, put, value-put
@@ -11,17 +11,19 @@ from Rattle.circle.specs.Sorting use place as whole_at
 from Rattle.circle.specs.Sorting use comes-back as unsort-back
 from Rattle.distance.specs.Writing use comes-back as runs-back
 from Rattle.reading.specs.Writing use put_stream, puts, stream-back
-from Rattle.recent.specs.Writing use Named, Told, plain-named, told-back
+from Rattle.recent.specs.Writing use Named, Told, back, plain-told, told-back
+use Rattle.recent.specs.Writing
 from Rattle.recent.types use Shape
 from Rattle.sorted.specs use raw, with_plain
 from Rattle.sorted.specs use
-    after, all_segments, columns_at, follow, least, part, piece, plain, read, restore, segments, starts, stream, undone, value, way, when, with_bytes, with_count, with_how, with_lengths, with_mode,
+    after, all_segments, columns_at, codes, follow, full, least, part, piece, plain, read, restore, segments, shape, starts, stream, taken_up, tree, undone, value, way, when, with_bytes, with_count, with_how, with_lengths, with_mode,
     with_packed, with_row, with_used, with_way, with_width, within
 from Rattle.sorted.specs.Steps use columns-end, columns-next, segments-end, segments-next, through
+from Rattle.sorted.specs.Trees use Short, tree-back, tree-tells
 from Rattle.sorted.types use Bytes, Columns, Fields, Packed, Sorted, Way
 from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
-from native.List use drop, get_or, length, length-append, length-drop, length-take, take, take-append-drop
+from native.List use drop, get_or, get_or-replicate, length, length-append, length-drop, length-take, replicate, take, take-append-drop
 from native.Nat use div-add-mod, min-eq_left, mod-lt
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
@@ -144,52 +146,70 @@ within-put low high v tail le le' lt =
     let in' : (leb low (value l) && leb (value l) high) ≡ true = grind only (e, le, le') in
     ap (λ b. when b (Some (value l, after l))) in' ∙ ap (λ v. Some (v, after l)) e ∙ ap (λ l. Some (v, l)) (after-put v tail lt)
 
--- That any fewer than 2^31 bytes with P can be coded as a segment behind any others.
-abbrev pub Can : Bool → Option Shape → (ℕ → Type 0) → Type 0
-Can by_runs kids P =
-    (t out : List ℕ) → Every P t → length t < 2147483648 → (d : List ℕ) × (piece by_runs kids (length t) d out ≡ Some (out ++ t)) × (length d < 18446744073709551616)
+-- That any fewer than 2^31 bytes of which Q is true can be coded as a segment behind any others.
+abbrev pub Can : Bool → Option Shape → (List ℕ → Type 0) → Type 0
+Can by_runs kids Q =
+    (t out : List ℕ) → Q t → length t < 2147483648 → (d : List ℕ) × (piece by_runs kids (length t) d out ≡ Some (out ++ t)) × (length d < 18446744073709551616)
 
-pub can-run : Can true None Byte
+pub can-run : Can true None (Every Byte)
 can-run t out h big = let r = runs-back t out (below t h) big in (r.0, r.1, omega (r.2, big))
   where
     below : (t : List ℕ) → Every Byte t → Rattle.distance.specs.Writing.Bytes t
     below [] h = tt
     below (x ∷ t) h = (h.0, below t h.1)
 
-pub can-tell : (kids : Option Shape) → Can false kids (Named kids)
-can-tell kids t out h big = let r = told-back kids t out (each t h) in (r.0, r.1, omega (r.2, big))
+pub can-tell : (kids : Option Shape) → Can false kids (Told kids 0 1)
+can-tell kids t out h big = let r = told-back kids t out h in (r.0, r.1, omega (r.2, big))
+
+pub can-recall : Can false None (Every Byte)
+can-recall t out h big = can-tell None t out (plain-told t 0 1 (each t h)) big
   where
-    each : (t : List ℕ) → Every (Named kids) t → Told kids t
+    each : (t : List ℕ) → Every Byte t → Rattle.recent.specs.Writing.Bytes t
     each [] h = tt
     each (x ∷ t) h = (h.0, each t h.1)
 
-pub can-recall : Can false None Byte
-can-recall t out h big = can-tell None t out (each t h) big
-  where
-    each : (t : List ℕ) → Every Byte t → Every (Named None) t
-    each [] h = tt
-    each (x ∷ t) h = (plain-named x h.0, each t h.1)
+-- That Q is true of each of k segments, the first of which begins at `at`.
+abbrev pub Cut : (List ℕ → Type 0) → (k n each at : ℕ) → List ℕ → Type 0
+Cut Q zero n each at t = ⊤
+Cut Q (suc k) n each at t =
+    let m = cond (ltb (n - at) each) (n - at) each in Q (take m t) × Cut Q k n each (at + m) (drop m t)
+
+pub cut-every : (P : ℕ → Type 0) (k n each at : ℕ) (t : List ℕ) → Every P t → Cut (Every P) k n each at t
+cut-every P zero n each at t h = tt
+cut-every P (suc k) n each at t h =
+    let m = cond (ltb (n - at) each) (n - at) each in (every-take P m t h, cut-every P k n each (at + m) (drop m t) (every-drop P m t h))
+
+pub cut-map : (Q R : List ℕ → Type 0) → ((t : List ℕ) → Q t → R t) → (k n each at : ℕ) (t : List ℕ) → Cut Q k n each at t → Cut R k n each at t
+cut-map Q R f zero n each at t h = tt
+cut-map Q R f (suc k) n each at t h =
+    let m = cond (ltb (n - at) each) (n - at) each in (f (take m t) h.0, cut-map Q R f k n each (at + m) (drop m t) h.1)
+
+cut-both : (Q R : List ℕ → Type 0) (k n each at : ℕ) (t : List ℕ) → Cut Q k n each at t → Cut R k n each at t → Cut (λ t. Q t × R t) k n each at t
+cut-both Q R zero n each at t h h' = tt
+cut-both Q R (suc k) n each at t h h' =
+    let m = cond (ltb (n - at) each) (n - at) each in ((h.0, h'.0), cut-both Q R k n each (at + m) (drop m t) h.1 h'.1)
 
 pub segments-back :
-    (by_runs : Bool) (kids : Option Shape) (P : ℕ → Type 0) → Can by_runs kids P → (k n each : ℕ) (out t : List ℕ) → Every P t → length out + length t ≡ n → length t ≤ k * each →
+    (by_runs : Bool) (kids : Option Shape) (Q : List ℕ → Type 0) → Can by_runs kids Q → (k n each : ℕ) (out t : List ℕ) → Cut Q k n each (length out) t → length out + length t ≡ n → length t ≤ k * each →
       n < 2147483648 → (c : List ℕ) × ((tail : List ℕ) → segments k n each by_runs kids out (c ++ tail) ≡ Some (out ++ t, tail))
-segments-back by_runs kids P can zero n each out t h all' fits big =
+segments-back by_runs kids Q can zero n each out t h all' fits big =
     ([], λ tail. segments-end n each by_runs kids out tail ∙ ap (λ l. Some (l, tail)) (sym (append-nil out) ∙ ap (λ l. out ++ l) (sym (nothing t fits))))
   where
     nothing : (t : List ℕ) → length t ≤ 0 * each → t ≡ []
     nothing [] le = refl
     nothing (x ∷ t) le = absurd (omega le)
-segments-back by_runs kids P can (suc k) n each out t h all' fits big =
+segments-back by_runs kids Q can (suc k) n each out t h all' fits big =
     let m = part n each out in
     let a = take m t in
     let b = drop m t in
     let m' : (m ≤ length t) × (length t - m ≤ k * each) = parted (n - length out) each (length t) (omega all') (omega fits) in
     let la : length a ≡ m = length-take m t ∙ min-eq_left m'.0 in
     let lb : length b ≡ length t - m = length-drop m t in
-    let one = can a out (every-take P m t h) (omega (la, m'.0, all', big)) in
+    let one = can a out h.0 (omega (la, m'.0, all', big)) in
     let d = one.0 in
     let rest =
-          segments-back by_runs kids P can k n each (out ++ a) b (every-drop P m t h) (omega (length-append out a, la, lb, m'.0, all')) (omega (lb, m'.1)) big in
+          segments-back by_runs kids Q can k n each (out ++ a) b
+            (subst (λ at. Cut Q k n each at b) (let e : length out + m ≡ length (out ++ a) = omega (length-append out a, la) in e) h.1) (omega (length-append out a, la, lb, m'.0, all')) (omega (lb, m'.1)) big in
     ( put_stream d ++ rest.0
     , λ tail.
       let l = rest.0 ++ tail in
@@ -224,25 +244,79 @@ enough n count some =
     let x = n + count - 1 in
     omega (div-add-mod x count, mod-lt x some)
 
-how-of : Bool → ℕ
-how-of by_runs = cond by_runs 2 0
+-- The ways to code sorted bytes: by the last bytes, the same with a tree for codes of these lengths, and as runs.
+pub data Coding : Type 0 where
+  as_last : Coding
+  as_tree : List ℕ → Coding
+  as_runs : Coding
 
-how-few : (by_runs : Bool) → how-of by_runs ≤ 2
-unfolding how-of
-how-few true = omega
-how-few false = omega
+abbrev how-of : Coding → ℕ
+how-of as_last = 0
+how-of (as_tree len) = 1
+how-of as_runs = 2
 
-segments-of :
-    (by_runs : Bool) (n count : ℕ) (l : List ℕ) → all_segments (how-of by_runs) n count l ≡ segments count n ((n + count - 1) / count) by_runs None [] l
-unfolding how-of
-segments-of true n count l = refl
-segments-of false n count l = refl
+how-few : (w : Coding) → how-of w ≤ 2
+how-few as_last = omega
+how-few (as_tree len) = omega
+how-few as_runs = omega
 
-code-plain : (by_runs : Bool) → Can by_runs None Byte → (count : ℕ) (t : List ℕ) → 1 ≤ count → Every Byte t → length t < 2147483648 → Coded (how-of by_runs) count t
-code-plain by_runs can count t some h big =
+-- That each byte has a code of its own where the tree is asked for it, which is where it is neither of the two that came before it.
+abbrev pub Covered : List ℕ → (last before : ℕ) → List ℕ → Type 0
+Covered len last before [] = ⊤
+Covered len last before (b ∷ t) = ((b ≡ last → ⊥) → (b ≡ before → ⊥) → 1 ≤ get_or len b 0) × Covered len b (back last before b) t
+
+-- That the decoder accepts the codes, and that they do for the bytes t in so many segments: these are 256 lengths of no more than 15 bits that take up all that
+-- there is, or one of a single bit, or none.
+abbrev pub Codes : Coding → ℕ → List ℕ → Type 0
+Codes as_last count t = ⊤
+Codes (as_tree len) count t = (length len ≡ 256) × Short len × (full len ≡ true) × Cut (Covered len 0 1) count (length t) ((length t + count - 1) / count) 0 t
+Codes as_runs count t = ⊤
+
+-- If each byte that occurs has a code, that is enough.
+everywhere : (len t : List ℕ) (last before : ℕ) → Every (λ b. 1 ≤ get_or len b 0) t → Covered len last before t
+everywhere len [] last before h = tt
+everywhere len (x ∷ t) last before h = (λ o o'. h.0, everywhere len t x (back last before x) h.1)
+
+-- Any bytes have such codes: 8 bits for each will do.
+pub evenly : (count : ℕ) (t : List ℕ) → Every Byte t → Codes (as_tree (replicate 256 8)) count t
+unfolding taken_up codes replicate
+evenly count t h =
+    let P : ℕ → Type 0 = λ b. 1 ≤ get_or (replicate 256 8) b 0 in
+    ( refl, short 256, refl
+    , cut-map (Every P) (Covered (replicate 256 8) 0 1) (λ t h. everywhere (replicate 256 8) t 0 1 h) count (length t) ((length t + count - 1) / count) 0 t
+        (cut-every P count (length t) ((length t + count - 1) / count) 0 t (each t h)) )
+  where
+    short : (n : ℕ) → Short (replicate n 8)
+    short zero = tt
+    short (suc n) = (omega, short n)
+    each : (t : List ℕ) → Every Byte t → Every (λ b. 1 ≤ get_or (replicate 256 8) b 0) t
+    each [] h = tt
+    each (x ∷ t) h = (omega (get_or-replicate {A = ℕ} 8 0 256 h.0), each t h.1)
+
+coded : (w : Coding) (count : ℕ) (t : List ℕ) → 1 ≤ count → Codes w count t → Every Byte t → length t < 2147483648 → Coded (how-of w) count t
+coded as_last count t some codes' h big =
     let n = length t in
-    let r = segments-back by_runs None Byte can count n ((n + count - 1) / count) [] t h omega (enough n count some) big in
-    (r.0, λ tail. segments-of by_runs n count (r.0 ++ tail) ∙ r.1 tail)
+    let each = (n + count - 1) / count in segments-back false None (Every Byte) can-recall count n each [] t (cut-every Byte count n each 0 t h) omega (enough n count some) big
+coded as_runs count t some codes' h big =
+    let n = length t in
+    let each = (n + count - 1) / count in segments-back true None (Every Byte) can-run count n each [] t (cut-every Byte count n each 0 t h) omega (enough n count some) big
+coded (as_tree len) count t some codes' h big =
+    let n = length t in
+    let each = (n + count - 1) / count in
+    let T = Some (shape len) in
+    let front = tree-back len codes'.0 codes'.1 codes'.2 in
+    let both : List ℕ → Type 0 = λ t. Every Byte t × Covered len 0 1 t in
+    let cut = cut-map both (Told T 0 1) (λ t h. told t 0 1 h.0 h.1) count n each 0 t
+                (cut-both (Every Byte) (Covered len 0 1) count n each 0 t (cut-every Byte count n each 0 t h) codes'.3) in
+    let r = segments-back false T (Told T 0 1) (can-tell T) count n each [] t cut omega (enough n count some) big in
+    let f : Shape × List ℕ → Option (List ℕ × List ℕ) = λ t. segments count n each false (Some t.0) [] t.1 in
+    ( front.0 ++ r.0
+    , λ tail.
+      ap (λ l. follow (tree l) f) (append_assoc front.0 r.0 tail) ∙ through (tree (front.0 ++ (r.0 ++ tail))) f (shape len, r.0 ++ tail) (front.1 (r.0 ++ tail)) ∙ r.1 tail )
+  where
+    told : (t : List ℕ) (last before : ℕ) → Every Byte t → Covered len last before t → Told (Some (shape len)) last before t
+    told [] last before h k = tt
+    told (x ∷ t) last before h k = (h.0, λ o o'. tree-tells len codes'.0 codes'.1 codes'.2 x h.0 (k.0 o o'), told t x (back last before x) h.1 k.1)
 
 plain-back :
     (how count row' : ℕ) (t : List ℕ) → how ≤ 2 → least (length t) ≤ count → count ≤ 64 → cond (ltb 0 (length t)) 1 0 ≤ row' → row' ≤ length t → length t < 2147483648 → Coded how count t →
@@ -331,7 +405,7 @@ starts-of : (s : List ℕ) (ends parts : ℕ) → field_starts s ends parts ≡ 
 unfolding field_starts
 starts-of s ends parts = refl
 
-columns-put :
+pub columns-put :
     (n : ℕ) (vs len tail : List ℕ) → Every (λ v. v ≤ n) vs → n < 2147483648 → columns_at (length vs) n len (puts vs ++ tail) ≡ Some (len ++ vs, tail)
 unfolding puts
 columns-put n [] len tail h big = columns-end n len tail ∙ ap (λ l. Some (l, tail)) (sym (append-nil len))
@@ -416,34 +490,32 @@ restored o how count s ok big kind least' most code =
     bounded zero r h = omega
     bounded (suc n) r h = let e : ltb 0 (suc n) ≡ true = (ltb-eq-true_iff 0 (suc n)).1 omega in subst (λ b. cond b 1 0 ≤ r) (sym e) (h omega)
 
--- Any fewer than 2^31 bytes have a stream that gives them, read in any order, in any number of segments that is allowed, and coded either way.
+-- The bytes in the order in which they are coded.
+abbrev pub in_order : Order → List ℕ → List ℕ
+in_order o s = transform (laid o s)
+
+-- Any fewer than 2^31 bytes have a stream that gives them, read in any order, in any number of segments that is allowed, and coded in any of the three ways.
 pub comes-back :
-    (o : Order) (by_runs : Bool) (count : ℕ) (s : List ℕ) → Every Byte s → Allowed o (length s) → length s < 2147483648 → least (length s) ≤ count → count ≤ 64 →
+    (o : Order) (w : Coding) (count : ℕ) (s : List ℕ) → Every Byte s → Allowed o (length s) → Codes w count (in_order o s) → length s < 2147483648 → least (length s) ≤ count → count ≤ 64 →
       (c : List ℕ) × ((tail : List ℕ) → restore (length s) (c ++ tail) ≡ Some (s, tail))
-comes-back o by_runs count s h ok big least' most =
+comes-back o w count s h ok codes' big least' most =
     let t = transform (laid o s) in
     let lt : length t ≡ length s = transform-length (laid o s) ∙ laid-long o s in
-    let code = code-plain by_runs (can by_runs) count t (omega (least', (least-some (length s)).0)) (every-transform (laid o s) (every-laid o s h)) (omega (lt, big)) in
-    restored o (how-of by_runs) count s ok big (few by_runs) least' most code
-  where
-    can : (by_runs : Bool) → Can by_runs None Byte
-    can true = can-run
-    can false = can-recall
-    few : (by_runs : Bool) → how-of by_runs ≤ 2
-    few b = how-few b
+    let code = coded w count t (omega (least', (least-some (length s)).0)) codes' (every-transform (laid o s) (every-laid o s h)) (omega (lt, big)) in
+    restored o (how-of w) count s ok big (how-few w) least' most code
 
 -- And as they are, without a word on the order.
 pub raw-back :
-    (by_runs : Bool) (count : ℕ) (s : List ℕ) → Every Byte s → length s < 2147483648 → least (length s) ≤ count → count ≤ 64 →
+    (w : Coding) (count : ℕ) (s : List ℕ) → Every Byte s → Codes w count (transform s) → length s < 2147483648 → least (length s) ≤ count → count ≤ 64 →
       (c : List ℕ) × ((tail : List ℕ) → raw (length s) (c ++ tail) ≡ Some (s, tail))
 unfolding raw
-raw-back by_runs count s h big least' most =
+raw-back w count s h codes' big least' most =
     let n = length s in
     let t = transform s in
     let lt : length t ≡ n = transform-length s in
     let low : cond (ltb 0 (length t)) 1 0 ≤ row s = bounded (length t) (row s) (λ some. row-least s (omega (some, lt))) in
-    let code = code-plain by_runs (can by_runs) count t (omega (least', (least-some n).0)) (every-transform s h) (omega (lt, big)) in
-    let p = plain-back (how-of by_runs) count (row s) t (how-few by_runs) (subst (λ n. least n ≤ count) (sym lt) least') most low (omega (row-most s, lt)) (omega (lt, big)) code in
+    let code = coded w count t (omega (least', (least-some n).0)) codes' (every-transform s h) (omega (lt, big)) in
+    let p = plain-back (how-of w) count (row s) t (how-few w) (subst (λ n. least n ≤ count) (sym lt) least') most low (omega (row-most s, lt)) (omega (lt, big)) code in
     ( p.0
     , λ tail.
       ap (λ b. when b (follow (plain n (p.0 ++ tail)) with_plain)) ((ltb-eq-true_iff n 2147483648).1 big)
@@ -453,6 +525,3 @@ raw-back by_runs count s h big least' most =
     bounded : (n r : ℕ) → (0 < n → 1 ≤ r) → cond (ltb 0 n) 1 0 ≤ r
     bounded zero r h = omega
     bounded (suc n) r h = let e : ltb 0 (suc n) ≡ true = (ltb-eq-true_iff 0 (suc n)).1 omega in subst (λ b. cond b 1 0 ≤ r) (sym e) (h omega)
-    can : (by_runs : Bool) → Can by_runs None Byte
-    can true = can-run
-    can false = can-recall

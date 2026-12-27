@@ -1,0 +1,59 @@
+-- Loops as functions, whose steps may say no.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.reading.specs use follow
+from RattleGenerated.Prelude use None, Option, Some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is there after i steps, if each of them said yes.
+pub tries : {S : Type 0} → (ℕ → S → Option S) → ℕ → S → Option S
+tries f zero s = Some s
+tries f (suc i) s = follow (tries f i s) (f i)
+
+pub tries-none : {S : Type 0} (f : ℕ → S → Option S) (s : S) → tries f 0 s ≡ Some s
+unfolding tries
+tries-none f s = refl
+
+pub tries-next : {S : Type 0} (f : ℕ → S → Option S) (i k : ℕ) (s0 s : S) (t : Option S) → tries f i s0 ≡ Some s → f i s ≡ t → k ≡ suc i → tries f k s0 ≡ t
+unfolding tries
+tries-next f i k s0 s t so step next = ap (λ k. tries f k s0) next ∙ ap (λ o. follow o (f i)) so ∙ step
+
+pub tries-stay : {S : Type 0} (f : ℕ → S → Option S) (n i : ℕ) (s0 : S) → tries f i s0 ≡ None → i ≤ n → tries f n s0 ≡ None
+unfolding tries
+tries-stay f zero zero s0 no_ le = no_
+tries-stay f zero (suc i) s0 no_ le = absurd (omega le)
+tries-stay f (suc n) i s0 no_ le =
+    let cases : (i ≤ n) ⊎ (i ≡ suc n) = omega le in
+    elim cases [
+      | inl le ↦ ap (λ o. follow o (f n)) (tries-stay f n i s0 no_ le)
+      | inr same ↦ ap (λ k. tries f k s0) (sym same) ∙ no_
+      ]
+
+pub tries-stop : {S : Type 0} (f : ℕ → S → Option S) (n i : ℕ) (s0 s : S) → tries f i s0 ≡ Some s → f i s ≡ None → suc i ≤ n → tries f n s0 ≡ None
+tries-stop f n i s0 s so step le = tries-stay f n (suc i) s0 (tries-next f i (suc i) s0 s None so step refl) le
+
+-- ---- what stays so
+
+pub went : {A B : Type 0} (o : Option A) (g : A → Option B) (v : B) → follow o g ≡ Some v → (a : A) × (o ≡ Some a) × (g a ≡ Some v)
+went None g v e = absurd (cc e)
+went (Some a) g v e = (a, refl, e)
+
+-- What no step changes, all of them don't.
+pub tries-same : {S : Type 0} (f : ℕ → S → Option S) (of : S → ℕ) (n : ℕ) (s t : S) → ((i : ℕ) (s t : S) → f i s ≡ Some t → of t ≡ of s) → tries f n s ≡ Some t → of t ≡ of s
+unfolding tries
+tries-same f of zero s t h e = ap of (sym (let x : s ≡ t = cc e in x))
+tries-same f of (suc n) s t h e = let x = went (tries f n s) (f n) t e in h n x.0 t x.2 ∙ tries-same f of n s x.0 h x.1
+
+-- And what holds step by step, holds for all.
+pub tries-holds : {S : Type 0} (f : ℕ → S → Option S) (P : ℕ → S → Type 0) (n : ℕ) (s t : S) → P 0 s → ((i : ℕ) (s t : S) → P i s → f i s ≡ Some t → P (suc i) t) → tries f n s ≡ Some t → P n t
+unfolding tries
+tries-holds f P zero s t p h e = subst (P 0) (let x : s ≡ t = cc e in x) p
+tries-holds f P (suc n) s t p h e = let x = went (tries f n s) (f n) t e in h n x.0 t (tries-holds f P n s x.0 p h x.1) x.2
+
+-- Steps that say yes wherever others do, and the same.
+pub tries-more : {S : Type 0} (f g : ℕ → S → Option S) (n : ℕ) (s t : S) → ((i : ℕ) (s t : S) → f i s ≡ Some t → g i s ≡ Some t) → tries f n s ≡ Some t → tries g n s ≡ Some t
+unfolding tries
+tries-more f g zero s t h e = e
+tries-more f g (suc n) s t h e =
+    let x = went (tries f n s) (f n) t e in ap (λ o. follow o (g n)) (tries-more f g n s x.0 h x.1) ∙ h n x.0 t x.2

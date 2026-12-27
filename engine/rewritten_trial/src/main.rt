@@ -1,0 +1,52 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `rewritten_trial FILE...` rewrites each file, of which it takes 32 MiB at most, in each of the ways that `rewritten` knows, one after another, puts what comes of that into a block as it is,
+//! restores this, and compares. For each way that pays it prints the path, how long the data was before and after, and how long that took.
+
+use blocks::{check_sum, join, put_four, put_number};
+use rewritten::{rewrite, WAYS};
+use std::env;
+use std::fs;
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    for i in 1..args.len() {
+        let all = fs::read(&args[i]).unwrap();
+        let d = &all[..if all.len() > 33554432 { 33554432 } else { all.len() }];
+        let mut now = d.to_vec();
+        let mut fronts: Vec<u8> = Vec::new();
+        let mut rests: Vec<Vec<u8>> = Vec::new();
+        for way in 0..WAYS {
+            let start = Instant::now();
+            let x = rewrite(&now, way);
+            let took = start.elapsed().as_millis();
+            match x {
+                None => println!("{}: way {} no, {} ms", args[i], way, took),
+                Some(x) => {
+                    println!("{}: way {} path {}, {} to {}, {} ms", args[i], way, x.front[0], now.len(), x.inner.len(), took);
+                    join(&mut fronts, &x.front);
+                    now = x.inner;
+                    if let Some(rest) = x.rest {
+                        rests.push(rest);
+                    }
+                }
+            }
+        }
+        let mut block: Vec<u8> = Vec::new();
+        put_number(&mut block, d.len() as u64);
+        put_four(&mut block, check_sum(d));
+        join(&mut block, &fronts);
+        put_number(&mut block, 0);
+        join(&mut block, &now);
+        while let Some(rest) = rests.pop() {
+            put_number(&mut block, 0);
+            join(&mut block, &rest);
+        }
+        match inside::unpack(&block, 2147483648) {
+            Err(_) => panic!("{}: refused", args[i]),
+            Ok(back) => assert!(back[..] == d[..], "{}: other bytes came back", args[i]),
+        }
+    }
+}

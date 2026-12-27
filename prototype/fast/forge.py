@@ -3,7 +3,7 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `varied` or `long`, which is 2 to 4 MiB and packed and restored
+`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `video`, `varied` or `long`, which is 2 to 4 MiB and packed and restored
 by several threads. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
@@ -786,7 +786,45 @@ def long(g, size: int) -> bytes:
     return bytes(out)
 
 
-KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines]
+def video(g, size: int) -> bytes:
+    """Frames of a picture that moves, in one of the forms in which files hold them, often with a mark or sound between them. Frames are looked for from 128 KB on,
+    so it is longer than asked for."""
+    form, bits = str(g.choice(["420"] * 5 + ["422", "422", "nv12", "444", "grey", "uyvy", "bgr", "bgra"])), int(g.choice([8, 8, 8, 9, 10, 12]))
+    h, w = 2 * int(g.integers(g.choice([8, 40, 60]), 120)), 2 * int(g.integers(40, 150))
+    pixel = {"420": 1.5, "nv12": 1.5, "422": 2, "uyvy": 2, "444": 3, "bgr": 3, "bgra": 4, "grey": 1}[form] * (1 if bits == 8 else 2)
+    frames = max(2, round((140_000 + size % 200_000) / (pixel * h * w)))
+    y, x = np.mgrid[0:h + 80, 0:w + 80]
+    whole = [128 + sum(g.uniform(2, 30) * np.sin(x / g.uniform(2, 90) + y / g.uniform(-90, 90) + g.uniform(0, 6)) for _ in range(4)) * much for much in (1, 0.3, 0.3)]
+    for _ in range(int(g.integers(0, 9))):
+        a, b = int(g.integers(0, h)), int(g.integers(0, w))
+        whole[0][a:a + h // 3, b:b + w // 4] += g.uniform(-60, 60)
+    (down, across), grain, still, black = g.integers(-3, 4, 2) * int(g.integers(0, 3)), g.choice([0, 0.5, 1, 2, 4]), g.random() < 0.15, int(g.choice([0, 0, 0, 1, frames // 2]))
+    order, way = str(g.choice(["<u2", "<u2", ">u2"])) if bits > 8 else "u1", int(g.integers(0, 5))
+    mark, last, out = g.bytes(int(g.integers(1, 40))), b"", g.bytes(int(g.integers(0, 90)))
+    sound = (9000 * np.sin(np.arange(frames * 1700)[:, None] * [0.031, 0.047]) + g.normal(0, 40, (frames * 1700, 2))).astype("<i2")
+    for t in range(frames):
+        a, b = (40 + t * down) % 80, (40 + t * across) % 80
+        p = [q[a:a + h, b:b + w] + g.normal(0, grain, (h, w)) if t >= black else np.full((h, w), 16.0 if q is whole[0] else 128.0) for q in whole]
+        if still:                                        # all but a part of it is as in the first frame
+            p = [q[:h, :w] + (np.add.outer(np.arange(h), np.arange(w)) < 40) * (t % 7) * 9 for q in whole]
+        l, u, v = (np.clip(np.round(q * (1 << bits - 8)), 0, (1 << bits) - 1).astype(order) for q in p)
+        match form:
+            case "420" | "422":
+                planes = [l] + [c[:: 2 if form == "420" else 1, ::2] for c in (u, v)]
+            case "nv12":
+                planes = [l, np.stack([u[::2, ::2], v[::2, ::2]], 2)]
+            case "uyvy":
+                planes = [np.stack([np.where(np.arange(w) % 2, v, u), l], 2)]
+            case "bgr" | "bgra":
+                planes = [np.stack([v, l, u, np.full_like(l, 255)][:len(form)], 2)]
+            case _:
+                planes = [l, u, v] if form == "444" else [l]
+        last = last if last and g.random() < 0.1 else b"".join(q.tobytes() for q in planes)     # some come twice
+        out += last + (b"", mark, mark + bytes([t % 256, t // 256]), mark + sound[t * 1700:(t + 1) * 1700 - t % 2].tobytes(), g.bytes(t % 5))[way]
+    return out
+
+
+KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines, video]
 
 
 def make(seed: int, number: int, kind: str = "") -> bytes:

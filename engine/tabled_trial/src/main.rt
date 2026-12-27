@@ -1,0 +1,59 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `tabled_trial CASES` packs the data in CASES, each behind its length in 4 bytes, as tables of numbers, restores them, and compares. For each it prints a line: how many bytes a number has,
+//! how many columns there are, how many numbers before it each is foretold from, how many bytes stand in front, how many digits floats have, what `find` thought that it would take, and what
+//! it takes. `tabled_trial - FILE...` does so with whole files, of which it takes 32 MiB at most.
+
+use blocks::{check_sum, join, put_four, put_number};
+use std::env;
+use std::fs;
+use tabled::{around, find, write};
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
+}
+
+fn pack(d: &[u8], name: &str) {
+    let (p, guess) = match find(d) {
+        None => {
+            println!("{} no table", name);
+            return;
+        }
+        Some(x) => x,
+    };
+    let mut edges: Vec<u8> = vec![0];
+    join(&mut edges, &around(d, &p));
+    let mut block: Vec<u8> = Vec::new();
+    put_number(&mut block, d.len() as u64);
+    put_four(&mut block, check_sum(d));
+    put_number(&mut block, 2);
+    let inside = write(d, &p, 1, &edges);
+    join(&mut block, &inside);
+    match inside::unpack(&block, 2147483648) {
+        Err(_) => panic!("{}: refused", name),
+        Ok(back) => assert!(back[..] == d[..], "{}: other bytes came back", name),
+    }
+    println!("{} {} {} {} {} {} {} {}", name, p.w, p.count, p.order, p.head, p.dec, guess, inside.len());
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args[1] == "-" {
+        for i in 2..args.len() {
+            let d = fs::read(&args[i]).unwrap();
+            let n = if d.len() > 33554432 { 33554432 } else { d.len() };
+            pack(&d[..n], &args[i]);
+        }
+        return;
+    }
+    let cases = fs::read(&args[1]).unwrap();
+    let mut i = 0;
+    let mut k = 0;
+    while i + 4 <= cases.len() {
+        let n = four(&cases, i);
+        pack(&cases[i + 4..i + 4 + n], &format!("{}", k));
+        i += 4 + n;
+        k += 1;
+    }
+}

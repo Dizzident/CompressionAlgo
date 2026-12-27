@@ -1,0 +1,512 @@
+-- Frames that were taken out of the data around them, as video_decode of prototype/fast/video.h puts them back.
+
+pub mod Lengths
+pub mod Loops
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.choices.specs use start as beginning, walk
+pub from Rattle.films.specs.Loops use tries
+from Rattle.films.types use Coded, Film, Form, Gaps, Look, Order, Piece, Place, Run
+from Rattle.headers.specs use word
+pub from Rattle.headers.specs use Between, Within, follow, told, when, within
+from Rattle.lists.specs use get, listed, wrap
+from Rattle.sides.specs use fresh, given, side
+from Rattle.sides.specs.Loops use each
+from Rattle.sides.types use Plane, Side, Sizes
+from Rattle.strips.specs use cell, column, frame, plane_of
+from Rattle.strips.types use Frame, Words
+from RattleGenerated.Prelude use None, Option, Some, pos, ℤ, ⊤, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≡◌
+from RattleIntegers.Integer use ltb_ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+unfoldable pub no_place : Place
+no_place = record { at = 0; line = 0; step = 0 }
+
+unfoldable pub not_coded : Coded
+not_coded = record { from = 0; at = 0; end = 0; other = false }
+
+unfoldable pub no_piece : Piece
+no_piece = record { from = 0; to = 0 }
+
+abbrev pub Next : Type 0 → Type 0
+Next A = Option (A × List ℕ)
+
+-- ---- how large everything is
+
+abbrev pub Small : Plane → Type 0
+Small p = (0 < p.wide) × (p.wide ≤ 65536) × (0 < p.high) × (p.high ≤ 65536)
+
+abbrev pub Sized : Sizes → Type 0
+Sized z = (k : ℕ) → k < 4 → Small (plane_of z k)
+
+unfoldable pub plane : ℕ → ℕ → ℕ → ℕ → ℕ → Plane
+plane wide high half low from_ =
+    let w = cond (ltb 0 half) ((wide + 1) / 2) wide in
+    record { wide = w; high = cond (ltb 0 low) ((high + 1) / 2) high; half = half; low = low; row = (w + 159) / 32; from = from_ }
+
+abbrev pub behind : Plane → ℕ
+behind p = p.from + p.row * p.high
+
+unfoldable pub sizes_of : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Sizes
+sizes_of count bits wide high half low =
+    let a = plane wide high 0 0 0 in
+    let b = plane wide high half low (behind a) in
+    let c = plane wide high half low (behind b) in
+    let across = (wide + 15) / 16 in
+    let down = (high + 15) / 16 in
+    record {
+      count = count;
+      planes = a ∷ b ∷ c ∷ plane wide high half low (behind c) ∷ [];
+      bits = bits;
+      across = across;
+      down = down;
+      units = across * down;
+      two = eqb count 3 && ltb 0 low;
+      point = cond (ltb bits 10) 4 (14 - bits);
+    }
+
+unfoldable pub plane_takes : Plane → ℕ → ℕ
+plane_takes p units = p.row * 32 * (p.high + 8) * 4 + 256 + units + 64
+
+unfoldable pub takes_one : Sizes → ℕ → ℕ → ℕ
+takes_one z k n = n + plane_takes (plane_of z k) z.units
+
+unfoldable pub takes : Sizes → ℕ
+takes z =
+    let w = z.across * 16 + 192 in
+    2 * each (takes_one z) z.count (z.units * 5 + (z.down + 1) / 2 * 4 + 320) + (127040 + w / 2 + w * 10) / 64 * 64 + 63
+
+-- ---- the notes in front of the frames
+
+unfoldable pub planes : List ℕ → Next ℕ
+planes l = within 0 4 l
+
+abbrev pub Few : Option (ℕ × ℕ) → Type 0
+Few None = ⊤
+Few (Some got) = got.0 ≤ 4
+
+unfoldable pub fits : Form → ℕ → Bool
+fits f count =
+    leb f.bits (8 * f.deep) && ((eqb count 3 || eqb (f.half + f.low) 0) && (leb (f.wide * f.high) f.bytes && leb ((f.wide + 256) * (f.high + 8)) (16 * f.bytes)))
+
+abbrev pub formed : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Form
+formed count bits kind wide high bytes x =
+    let f : Form = record { bits = bits; deep = kind / 4; half = kind / 2 % 2; low = kind % 2; wide = wide; high = high; bytes = bytes; spare = x.0 } in
+    cond (fits f count) (Some (f, x.1)) None
+
+abbrev pub form_5 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Form
+form_5 count bits kind wide high x = follow (within 0 15 x.1) (formed count bits kind wide high x.0)
+
+abbrev pub form_4 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Form
+form_4 count n bits kind wide x = follow (within 256 (n / 2) x.1) (form_5 count bits kind wide x.0)
+
+abbrev pub form_3 : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Form
+form_3 count n bits kind x = follow (within 16 65536 x.1) (form_4 count n bits kind x.0)
+
+abbrev pub form_2 : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Form
+form_2 count n bits x = follow (within 16 65536 x.1) (form_3 count n bits x.0)
+
+abbrev pub form_1 : ℕ → ℕ → ℕ × List ℕ → Next Form
+form_1 count n x = follow (within 4 11 x.1) (form_2 count n x.0)
+
+unfoldable pub form : ℕ → ℕ → List ℕ → Next Form
+form count n l = follow (within 8 14 l) (form_1 count n)
+
+abbrev pub Formed : Option (Form × ℕ) → Type 0
+Formed None = ⊤
+Formed (Some got) = (16 ≤ got.0.wide) × (got.0.wide ≤ 65536) × (16 ≤ got.0.high) × (got.0.high ≤ 65536) × (256 ≤ got.0.bytes)
+
+abbrev pub spot : Place → ℕ → ℕ → ℕ
+spot l y x = l.at + y * l.line + x * l.step
+
+abbrev pub placed_3 : Plane → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Place
+placed_3 p bytes deep first line x =
+    let l : Place = record { at = first; line = line; step = x.0 } in
+    cond (ltb line ((p.wide - 1) * x.0 + deep) || ltb bytes (spot l (p.high - 1) (p.wide - 1) + deep)) None (Some (l, x.1))
+
+abbrev pub placed_2 : Plane → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Place
+placed_2 p bytes deep first x = follow (within deep 16 x.1) (placed_3 p bytes deep first x.0)
+
+abbrev pub placed_1 : Plane → ℕ → ℕ → ℕ × List ℕ → Next Place
+placed_1 p bytes deep x = follow (within 1 bytes x.1) (placed_2 p bytes deep x.0)
+
+unfoldable pub placed : Plane → ℕ → ℕ → List ℕ → Next Place
+placed p bytes deep l = follow (within 0 bytes l) (placed_1 p bytes deep)
+
+abbrev pub with_place : ℕ → List Place → Place × List ℕ → Next (List Place)
+with_place k places x = Some (set places k x.0, x.1)
+
+unfoldable pub next_place : Sizes → ℕ → ℕ → ℕ → List Place × List ℕ → Next (List Place)
+next_place z bytes deep k (places, l) = follow (placed (plane_of z k) bytes deep l) (with_place k places)
+
+unfoldable pub all_placed : Sizes → ℕ → ℕ → List ℕ → Next (List Place)
+all_placed z bytes deep l = tries (next_place z bytes deep) z.count (replicate 4 no_place, l)
+
+-- Whether some bytes of a frame weren't seen before, and all that were seen then.
+abbrev pub Seen : Type 0
+Seen = Bool × List ℕ
+
+unfoldable pub see_one : ℕ → ℕ → Seen → Seen
+see_one at i (new, seen) = (new && eqb (get seen (at + i)) 0, set seen (at + i) 1)
+
+unfoldable pub see : ℕ → ℕ → List ℕ → Seen
+see at many seen = each (see_one at) many (true, seen)
+
+abbrev pub both : Bool → Seen → Seen
+both new s = (new && s.0, s.1)
+
+unfoldable pub see_sample : Place → ℕ → ℕ → ℕ → Seen → Seen
+see_sample l deep y x (new, seen) = both new (see (spot l y x) deep seen)
+
+unfoldable pub see_row : Place → ℕ → ℕ → ℕ → List ℕ → Seen
+see_row l wide deep y seen = each (see_sample l deep y) wide (true, seen)
+
+unfoldable pub see_next_row : Place → ℕ → ℕ → ℕ → Seen → Seen
+see_next_row l wide deep y (new, seen) = both new (see_row l wide deep y seen)
+
+unfoldable pub see_plane : Place → Plane → ℕ → List ℕ → Seen
+see_plane l p deep seen = each (see_next_row l p.wide deep) p.high (true, seen)
+
+abbrev pub end_of : Place → ℕ → ℕ → ℕ
+end_of l spare y = (y + 1) * l.line - spare
+
+unfoldable pub see_end : Place → ℕ → ℕ → Seen → Seen
+see_end l spare y (new, seen) = both new (see (end_of l spare y) spare seen)
+
+unfoldable pub see_spare : Place → ℕ → ℕ → List ℕ → Seen
+see_spare l high spare seen = each (see_end l spare) high (true, seen)
+
+abbrev pub place_of : List Place → ℕ → Place
+place_of places k = get_or places k no_place
+
+abbrev pub Count : Type 0
+Count = Seen × ℕ
+
+unfoldable pub see_next : Sizes → List Place → ℕ → ℕ → Count → Count
+see_next z places deep k ((new, seen), all) = let p = plane_of z k in (both new (see_plane (place_of places k) p deep seen), all + p.high * p.wide * deep)
+
+unfoldable pub covered : Sizes → List Place → ℕ → ℕ → ℕ → Bool
+covered z places spare bytes deep =
+    let r = each (see_next z places deep) z.count ((true, replicate bytes 0), 0) in
+    let l = place_of places 0 in
+    let high = (plane_of z 0).high in
+    (eqb spare 0 || (leb (high * l.line) bytes && leb spare l.line)) && (r.0.0 && ((see_spare l high spare r.0.1).0 && eqb (r.1 + high * spare) bytes))
+
+abbrev pub Ordering : Type 0
+Ordering = Order × List ℕ
+
+unfoldable pub add : ℕ → Order → ℕ → ℕ → Option Order
+add bytes w from_ long =
+    let packed = w.packed + long / 2 in
+    let coded : List Coded = cond (ltb 0 long) (w.coded ++ [ record { from = from_; at = w.packed; end = packed; other = eqb (long % 2) 1 } ]) w.coded in
+    cond (eqb (length coded) 0) None (Some (record { starts = w.starts ++ [ from_ ]; same = w.same ++ [ length coded - 1 ]; coded = coded; packed = packed; end = from_ + bytes }))
+
+abbrev pub beside : List ℕ → Order → Next Order
+beside l w = Some (w, l)
+
+abbrev pub start_2 : ℕ → ℕ → Order → ℕ → ℕ × List ℕ → Next Order
+start_2 n bytes w gap x =
+    let from_ = w.end + gap in
+    cond (ltb (n - from_) bytes || (eqb x.0 1 || ltb (length x.1) (w.packed + x.0 / 2))) None (follow (add bytes w from_ x.0) (beside x.1))
+
+abbrev pub start_1 : ℕ → ℕ → Order → ℕ × List ℕ → Next Order
+start_1 n bytes w x = follow (within 0 (length x.1 * 2 + 1) x.1) (start_2 n bytes w x.0)
+
+-- The next frame. All of them read the same way.
+unfoldable pub start : ℕ → ℕ → Ordering → Next Order
+start n bytes (w, l) = follow (within 0 (n - w.end) l) (start_1 n bytes w)
+
+unfoldable pub no_order : Order
+no_order = record { starts = []; same = []; coded = []; packed = 0; end = 0 }
+
+unfoldable pub order : ℕ → ℕ → ℕ → List ℕ → Next Order
+order frames n bytes l = tries (λ t. start n bytes) frames (no_order, l)
+
+-- What fits into n bytes and into the notes, and has so many frames.
+abbrev pub Ordered : ℕ → List ℕ → ℕ → Option (Order × ℕ) → Type 0
+Ordered n r k None = ⊤
+Ordered n r k (Some got) = (got.0.end ≤ n) × (got.0.packed + got.1 ≤ length r) × (length got.0.starts ≡ k)
+
+abbrev pub filmed : Form → Sizes → List Place → ℕ → Order × List ℕ → Next Film
+filmed f z places group x =
+    Some (record { sizes = z; deep = f.deep; bytes = f.bytes; spare = f.spare; places = places; group = group; order = x.0 }, x.1)
+
+abbrev pub film_4 : ℕ → Form → Sizes → List Place → ℕ → ℕ × List ℕ → Next Film
+film_4 n f z places frames x = follow (order frames n f.bytes x.1) (filmed f z places x.0)
+
+abbrev pub film_3 : ℕ → Form → Sizes → List Place → ℕ × List ℕ → Next Film
+film_3 n f z places x = follow (within 1 x.0 x.1) (film_4 n f z places x.0)
+
+abbrev pub film_2 : ℕ → Form → Sizes → List Place × List ℕ → Next Film
+film_2 n f z x = cond (covered z x.0 f.spare f.bytes f.deep) (follow (within 2 (n / f.bytes) x.1) (film_3 n f z x.0)) None
+
+abbrev pub film_1 : ℕ → ℕ → Form × List ℕ → Next Film
+film_1 count n x =
+    let f = x.0 in
+    let z = sizes_of count f.bits f.wide f.high f.half f.low in
+    follow (all_placed z f.bytes f.deep x.1) (film_2 n f z)
+
+unfoldable pub film : ℕ → ℕ → List ℕ → Next Film
+film count n l = follow (form count n l) (film_1 count n)
+
+abbrev pub Good : Film → Type 0
+Good f = Sized f.sizes × (0 < f.sizes.count) × (f.sizes.count ≤ 4) × (0 < f.sizes.across) × (0 < f.group) × (length f.order.starts ≤ 16777216)
+
+-- That what is said of it is so, and that its frames are there.
+abbrev pub Filmed : List ℕ → Option (Film × ℕ) → Type 0
+Filmed r None = ⊤
+Filmed r (Some got) = Good got.0 × (got.0.order.packed + got.1 ≤ length r)
+
+-- ---- a frame's samples and its bytes
+
+unfoldable pub part : List ℕ → ℕ → ℕ → List ℕ
+part d at end_ = take (end_ - at) (drop at d)
+
+unfoldable pub sample : List ℕ → ℕ → ℕ → ℕ
+sample d i deep = cond (eqb deep 2) (get d i + get d (i + 1) * 256) (get d i)
+
+unfoldable pub put_sample : ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_sample i deep v d = let one = set d i (v % 256) in cond (eqb deep 2) (set one (i + 1) (v / 256)) one
+
+unfoldable pub lay_one : Plane → Place → ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+lay_one p l deep samples from_ y x out = put_sample (from_ + spot l y x) deep (get samples (cell p y (x + 64))) out
+
+unfoldable pub lay_row : Plane → Place → ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+lay_row p l deep samples from_ y out = each (lay_one p l deep samples from_ y) p.wide out
+
+unfoldable pub lay_plane : Plane → Place → ℕ → List ℕ → ℕ → List ℕ → List ℕ
+lay_plane p l deep samples from_ out = each (lay_row p l deep samples from_) p.high out
+
+unfoldable pub lay_next : Film → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+lay_next f samples from_ k out = lay_plane (plane_of f.sizes k) (place_of f.places k) f.deep samples from_ out
+
+unfoldable pub lay : Film → List ℕ → ℕ → List ℕ → List ℕ
+lay f samples from_ out = each (lay_next f samples from_) f.sizes.count out
+
+unfoldable pub simple : ℕ → ℕ → ℕ → ℤ
+simple l u c =
+    let least = cond (ltb l u) l u in
+    let most = cond (ltb l u) u l in
+    let g = (pos l +ℤ pos u) -ℤ pos c in
+    cond (ltb_ℤ g (pos least)) (pos least) (cond (ltb_ℤ (pos most) g) (pos most) g)
+
+unfoldable pub read_one : Plane → Place → ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+read_one p l deep d from_ y x samples = set samples (cell p y x) (sample d (from_ + spot l y (column x p.wide)) deep)
+
+unfoldable pub read_row : Plane → Place → ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+read_row p l deep d from_ y samples = each (read_one p l deep d from_ y) (p.row * 32) samples
+
+unfoldable pub off : Plane → ℕ → List ℕ → ℕ → ℕ → ℤ
+off p point samples y x =
+    let i = column x p.wide + 64 in
+    let left = get samples (cell p y (i - 1)) in
+    let up = cond (ltb 0 y) (get samples (cell p (y - 1) i)) left in
+    let corner = cond (ltb 0 y) (get samples (cell p (y - 1) (i - 1))) left in
+    wrap ((pos (get samples (cell p y i)) -ℤ simple left up corner) *ℤ pos (2 ^ (point % 8)))
+
+unfoldable pub off_one : Plane → ℕ → List ℕ → ℕ → ℕ → List ℤ → List ℤ
+off_one p point samples y x errors = set errors (cell p y x) (off p point samples y x)
+
+unfoldable pub off_row : Plane → ℕ → List ℕ → ℕ → List ℤ → List ℤ
+off_row p point samples y errors = each (off_one p point samples y) (p.row * 32) errors
+
+unfoldable pub row_in : Plane → Place → ℕ → ℕ → List ℕ → ℕ → ℕ → Frame → Frame
+row_in p l deep point d from_ y w =
+    let samples = read_row p l deep d from_ y w.samples in record w { samples = samples; errors = off_row p point samples y w.errors }
+
+unfoldable pub plane_in : Plane → Place → ℕ → ℕ → List ℕ → ℕ → Frame → Frame
+plane_in p l deep point d from_ w = each (row_in p l deep point d from_) p.high w
+
+unfoldable pub next_in : Film → List ℕ → ℕ → ℕ → Frame → Frame
+next_in f d from_ k w = plane_in (plane_of f.sizes k) (place_of f.places k) f.deep f.sizes.point d from_ w
+
+unfoldable pub taken_in : Film → List ℕ → ℕ → Frame → Frame
+taken_in f d from_ w = each (next_in f d from_) f.sizes.count (record w { side = given f.sizes.units })
+
+-- ---- all frames
+
+unfoldable pub state_at : List ℕ → ℕ → ℕ → ℕ
+state_at d at i = word d (at + 4 * i) false
+
+abbrev pub states : List ℕ → ℕ → ℕ → List ℕ
+states d at many = listed (state_at d at) many
+
+unfoldable pub begun_one : List ℕ → ℕ → Bool → Bool
+begun_one s i good = good && eqb (get s i) 65536
+
+unfoldable pub begun : List ℕ → ℕ → Bool
+begun s many = each (begun_one s) many true
+
+abbrev pub Framed : Type 0
+Framed = List ℕ × Frame
+
+-- What the words say, after `at` bytes with all that stands beside the samples.
+unfoldable pub worded : Sizes → List ℕ → Frame → ℕ → Side → Framed → Option Framed
+worded z d was at f (odds, now) =
+    let many = f.states in
+    let r = frame z was d (record now { side = f }, record { states = states d at many; at = at + 4 * many }) in
+    cond (not (ltb (length d - at) (4 * many)) && (eqb r.1.at (length d) && begun r.1.states many)) (Some (odds, r.0)) None
+
+abbrev pub sided : Sizes → List ℕ → Frame → ℕ → Frame → Option Side × List ℕ → Option Framed
+sided z d was at now (f, odds) = follow f (λ f. worded z d was at f (odds, now))
+
+unfoldable pub one : Sizes → List ℕ → Frame → Bool → Framed → Option Framed
+one z d was follows (odds, now) =
+    let at = 4 + word d 0 false in
+    cond (ltb (length d) at) None (sided z d was at now (walk (side was.side follows z odds) (beginning (part d 4 at))).value)
+
+unfoldable pub blank : Sizes → Frame
+blank z =
+    let p = plane_of z (z.count - 1) in
+    record { samples = replicate (cell p p.high 0) 0; errors = replicate (cell p p.high 0) (pos 0); side = given z.units }
+
+abbrev pub coded : Film → ℕ → Coded
+coded f t = get_or f.order.coded t not_coded
+
+abbrev pub Going : Type 0
+Going = Run × List ℕ
+
+abbrev pub laid : Film → Coded → Run → List ℕ → Framed → Option Going
+laid f c w out x = Some (record { was = x.1; now = w.was; odds = x.0 }, lay f x.1.samples c.from out)
+
+unfoldable pub next_frame : Film → List ℕ → ℕ → Going → Option Going
+next_frame f d t (w, out) =
+    let c = coded f t in
+    let follows = ltb 0 (t % f.group) in
+    let odds = cond follows w.odds fresh in
+    cond c.other (Some (record { was = taken_in f out c.from w.now; now = w.was; odds = odds }, out)) (follow (one f.sizes (part d c.at c.end) w.was follows (odds, w.now)) (laid f c w out))
+
+abbrev pub last_of : Going → Option (List ℕ)
+last_of x = Some x.1
+
+unfoldable pub before_all : Film → Run
+before_all f = record { was = blank f.sizes; now = blank f.sizes; odds = fresh }
+
+unfoldable pub frames : Film → List ℕ → List ℕ → Option (List ℕ)
+frames f d out = follow (tries (next_frame f d) (length f.order.coded) (before_all f, out)) last_of
+
+unfoldable pub put_one : List ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_one b at i out = set out (at + i) (get b i)
+
+unfoldable pub put_bytes : List ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_bytes b at many out = each (put_one b at) many out
+
+unfoldable pub put_frame : Film → ℕ → List ℕ → List ℕ → List ℕ
+put_frame f t b out = put_bytes b (coded f t).from f.bytes out
+
+-- ---- what lies between them
+
+unfoldable pub gap : Film → ℕ → ℕ → ℕ × ℕ
+gap f t n =
+    let s = f.order.starts in
+    let from_ = cond (ltb 0 t) (get s (t - 1) + f.bytes) 0 in
+    (from_, cond (ltb t (length s)) (get s t) n - from_)
+
+unfoldable pub sought : ℕ → ℕ → ℕ → List ℕ → Next ℕ
+sought left least frames l = cond (eqb left 0) (Some (frames + 1, l)) (within least frames l)
+
+abbrev pub Looked : Type 0
+Looked = Piece × Look
+
+abbrev pub heard_3 : ℕ → ℕ → Look → ℕ × List ℕ → Next Looked
+heard_3 from_ more w x = Some ((record { from = from_; to = from_ + more }, record w { left = w.left - 1; next = x.0 }), x.1)
+
+abbrev pub heard_2 : ℕ → ℕ → Look → ℕ → ℕ × List ℕ → Next Looked
+heard_2 t frames w from_ x = follow (sought (w.left - 1) (t + 1) frames x.1) (heard_3 from_ x.0 w)
+
+abbrev pub heard_1 : ℕ → ℕ → ℕ → Look → ℕ × List ℕ → Next Looked
+heard_1 t long frames w x = follow (within 0 (long - x.0) x.1) (heard_2 t frames w x.0)
+
+unfoldable pub heard_in : ℕ → ℕ → ℕ → Look × List ℕ → Next Looked
+heard_in t long frames (w, l) =
+    cond (eqb t w.next) (follow (within 0 long l) (heard_1 t long frames w)) (Some ((cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w), l))
+
+abbrev pub Same : Gaps → Option (Looked × ℕ) → Type 0
+Same g None = ⊤
+Same g (Some got) = got.0.1.g ≡ g
+
+unfoldable pub looked : ℕ → Piece → Look → Look
+looked long p w =
+    let there = ltb 0 p.to in
+    let sound = p.to - p.from in
+    record {
+      g = record { pieces = w.g.pieces ++ [ p ]; sound = w.g.sound; other = w.g.other + (long - sound); heard = w.g.heard + sound };
+      left = w.left;
+      next = w.next;
+      before = cond there p.from w.before;
+      behind = cond there (long - p.to) w.behind;
+      long = cond there long w.long;
+    }
+
+abbrev pub look_1 : ℕ → Looked × List ℕ → Next Look
+look_1 long x = Some (looked long x.0.0 x.0.1, x.1)
+
+unfoldable pub look : Film → ℕ → ℕ → Look × List ℕ → Next Look
+look f n t (w, l) =
+    let long = (gap f t n).1 in follow (cond (w.g.sound && ltb 0 long) (heard_in t long (length f.order.starts) (w, l)) (Some ((no_piece, w), l))) (look_1 long)
+
+abbrev pub Below : ℕ → Option (Look × ℕ) → Type 0
+Below k None = ⊤
+Below k (Some got) = (got.0.g.other ≤ 2 ^ 56 + k * 2 ^ 32) × (got.0.g.heard ≤ k * 2 ^ 32)
+
+abbrev pub gaps_2 : Look × List ℕ → Next Gaps
+gaps_2 x = cond (ltb 0 x.0.left) None (Some (x.0.g, x.1))
+
+abbrev pub gaps_1 : Film → ℕ → ℕ → ℕ × List ℕ → Next Gaps
+gaps_1 f n odds x =
+    let frames = length f.order.starts in
+    let g : Gaps = record { pieces = []; sound = ltb 0 odds; other = f.spare * (plane_of f.sizes 0).high * frames; heard = 0 } in
+    follow (tries (look f n) (frames + 1) (record { g = g; left = odds - 1; next = x.0; before = 0; behind = 0; long = n + 1 }, x.1)) gaps_2
+
+abbrev pub gaps_0 : Film → ℕ → ℕ × List ℕ → Next Gaps
+gaps_0 f n x = follow (sought (x.0 - 1) 0 (length f.order.starts) x.1) (gaps_1 f n x.0)
+
+unfoldable pub gaps : Film → ℕ → List ℕ → Next Gaps
+gaps f n l = follow (within 0 (length f.order.starts + 2) l) (gaps_0 f n)
+
+-- What is left of some bytes, and all that is restored.
+abbrev pub Filling : Type 0
+Filling = List ℕ × List ℕ
+
+unfoldable pub fill : ℕ → ℕ → Filling → Filling
+fill at many (l, out) = (part l many (length l), put_bytes l at many out)
+
+unfoldable pub copy_one : ℕ → ℕ → ℕ → List ℕ → List ℕ
+copy_one from_ to i out = set out (to + i) (get out (from_ + i))
+
+unfoldable pub again : Film → ℕ → List ℕ → List ℕ
+again f t out =
+    let from_ = (coded f (get f.order.same t)).from in
+    let to = get f.order.starts t in cond (eqb from_ to) out (each (copy_one from_ to) f.bytes out)
+
+unfoldable pub end_one : Film → ℕ → ℕ → Filling → Filling
+end_one f t y s = fill (get f.order.starts t + end_of (place_of f.places 0) f.spare y) f.spare s
+
+unfoldable pub ends : Film → ℕ → Filling → Filling
+ends f t s = each (end_one f t) (plane_of f.sizes 0).high s
+
+-- What is left of all else and of the sound, and all that is restored.
+abbrev pub Weaving : Type 0
+Weaving = (List ℕ × List ℕ) × List ℕ
+
+unfoldable pub between : Film → Gaps → ℕ → ℕ → Weaving → Weaving
+between f g n t ((other, heard), out) =
+    let at = (gap f t n).0 in
+    let long = (gap f t n).1 in
+    let p = get_or g.pieces t no_piece in
+    let a = fill at p.from (other, out) in
+    let b = fill (at + p.from) (p.to - p.from) (heard, a.1) in
+    let c = fill (at + p.to) (long - p.to) (a.0, b.1) in ((c.0, b.0), c.1)
+
+unfoldable pub weave : Film → Gaps → ℕ → ℕ → Weaving → Weaving
+weave f g n t s =
+    let r = between f g n t s in
+    let e = ends f t (r.0.0, r.1) in ((e.0, r.0.1), e.1)
+
+unfoldable pub woven : Film → Gaps → List ℕ → List ℕ → ℕ → List ℕ → List ℕ
+woven f g other heard n out =
+    let frames = length f.order.starts in
+    let there = each (again f) frames out in (between f g n frames (each (weave f g n) frames ((other, heard), there))).1

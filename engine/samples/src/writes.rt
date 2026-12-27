@@ -1,0 +1,61 @@
+//! The way there: a segment from its numbers, and from the weights that the first stage is to have. What foretells them is what the reader has, so only the bits are asked the other way round.
+//! Any weights are right. How small the segment gets depends on them.
+
+use steps::Writer;
+use super::{bits_of, blank, heads, is_done, wrap, Ask, Rest, Table, BLOCK};
+
+/// The answer to the next question, if v is what is left over of the number.
+fn answer(r: &Rest, v: i64) -> bool {
+    let size = v.unsigned_abs();
+    let k = bits_of(size);
+    let k0 = r.expected();
+    match r.ask {
+        Ask::Done => false,
+        Ask::Same => k == k0,
+        Ask::More => k > k0,
+        Ask::Beyond(up, step) => (if up { k.saturating_sub(k0) } else { k0.saturating_sub(k) }) > step,
+        Ask::Below(n, i, _) => (size >> (n.saturating_sub(2).saturating_sub(i) % 64)) % 2 == 1,
+        Ask::Minus(_) => v < 0,
+    }
+}
+
+/// What is left over of the next number.
+fn left_over(t: &Table, x: &[Vec<i64>]) -> i64 {
+    let c = &t.columns[t.col];
+    let row = c.x.len();
+    let v = if t.col < x.len() && row < x[t.col].len() { x[t.col][row] } else { 0 };
+    wrap(v.wrapping_sub(c.guess.says), t.m)
+}
+
+/// The segment for `rows` rows of the numbers x, which have m values, behind the weights in `head` for every 4096 rows of each column. Nothing if these are no such weights.
+pub fn write(x: &[Vec<i64>], head: Vec<u8>, order: usize, m: u64, rows: usize) -> Vec<u8>
+    requires few { (1 ≤ length x.now) × (length x.now ≤ 64) × (order ≤ 64) × (rows ≤ 1073741824) }
+    requires width { (0 < m) × (m ≤ 4611686018427387904) }
+{
+    let count = x.len();
+    let mut columns = blank(count);
+    match heads(&head, &mut columns, order, (rows + 4095) / BLOCK * count) {
+        None => return Vec::new(),
+        Some(_) => {}
+    }
+    let mut table = Table { columns, m, filters: m <= 65536, col: 0, left: (rows * count) as u64 };
+    table.look();
+    let mut w = Writer::new(table);
+    let mut want = left_over(&w.now, x);
+    let mut f = (rows * count * 133) as u64;
+    'bits: while f > 0 {
+        f -= 1;
+        let left = w.now.left;
+        if left == 0 || is_done(w.now.columns[w.now.col].rest.ask) {
+            break;
+        }
+        let bit = answer(&w.now.columns[w.now.col].rest, want);
+        w.tell(bit);
+        if w.now.left != left {
+            want = left_over(&w.now, x);
+        }
+    }
+    let mut out = head;
+    out.extend_from_slice(&w.finish());
+    out
+}

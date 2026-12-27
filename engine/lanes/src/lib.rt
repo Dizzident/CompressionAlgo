@@ -1,0 +1,60 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Sums over 16 inputs and their weights, 16 at a time where all of them are there, and else one by one. What isn't there counts as 0.
+
+use lists::{put_weight, short, times, weight};
+use std::simd::prelude::*;
+
+/// The inputs by their weights, which begin at `from`.
+pub fn added(l: &[i16], from: usize, inputs: &[i16]) -> i32
+    requires { from < 1048576 }
+    ensures { result ≡ specs.added 16 l.now from inputs.now }
+{
+    if l.len() >= from + 16 && inputs.len() >= 16 {
+        let a = i16x16::from_slice(l.split_at(from).1).cast::<i32>();
+        let b = i16x16::from_slice(inputs).cast::<i32>();
+        return (a * b).reduce_sum();
+    }
+    let mut sum: i32 = 0;
+    for k in 0..16usize {
+        sum = sum.wrapping_add((weight(l, from + k) as i32).wrapping_mul(weight(inputs, k) as i32));
+    }
+    sum
+}
+
+/// The same with two weights for each input, whose sum stays within 16 bits.
+pub fn summed(a: &[i16], i: usize, b: &[i16], j: usize, inputs: &[i16]) -> i32
+    requires { (i < 65536) × (j < 65536) }
+    ensures { result ≡ specs.summed 16 a.now i b.now j inputs.now }
+{
+    if a.len() >= i + 16 && b.len() >= j + 16 && inputs.len() >= 16 {
+        let w = i16x16::from_slice(a.split_at(i).1).saturating_add(i16x16::from_slice(b.split_at(j).1)).cast::<i32>();
+        let x = i16x16::from_slice(inputs).cast::<i32>();
+        return (w * x).reduce_sum();
+    }
+    let mut sum: i32 = 0;
+    for k in 0..16usize {
+        let w = short(weight(a, i + k) as i32 + weight(b, j + k) as i32);
+        sum = sum.wrapping_add((w as i32).wrapping_mul(weight(inputs, k) as i32));
+    }
+    sum
+}
+
+/// 16 weights after an answer: each goes by its input, times how wrong it was.
+pub fn trained(l: &mut Vec<i16>, from: usize, inputs: &[i16], e: i16)
+    requires { from < 1048576 }
+    ensures { l.new ≡ specs.trained 16 l.old from inputs.now e }
+{
+    if l.len() >= from + 16 && inputs.len() >= 16 {
+        let x = i16x16::from_slice(inputs).cast::<i32>();
+        let by = ((x * i32x16::splat(e as i32) + i32x16::splat(16384)) >> i32x16::splat(15)).cast::<i16>();
+        let to = l.split_at_mut(from).1;
+        i16x16::from_slice(to).saturating_add(by).copy_to_slice(to);
+        return;
+    }
+    for k in 0..16usize {
+        let v = short(weight(l, from + k) as i32 + times(weight(inputs, k), e) as i32);
+        put_weight(l, from + k, v);
+    }
+}

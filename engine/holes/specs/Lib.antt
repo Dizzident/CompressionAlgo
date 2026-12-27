@@ -1,0 +1,136 @@
+-- Numbers that follow from the packed streams of an archive. `walk` leaves holes for them, and `fill` closes these.
+
+pub mod Room
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Tree, bind, counted, done, even, over, start
+use Rattle.choices.specs as choices
+from Rattle.headers.specs use put_word, word
+pub from Rattle.lists.specs use get
+from Rattle.holes.types use Rules, Walk
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The first rule with this mark, or how many there are.
+abbrev pub rule_of : List ℕ → ℕ → ℕ
+rule_of [] seen = 0
+rule_of (m ∷ l) seen = cond (eqb m seen) 0 (rule_of l seen + 1)
+
+abbrev pub counting : Walk → List ℕ → ℕ → Walk
+counting w counters was = record { all = w.all; i = w.i; clean = w.clean; was = was; next = w.next; counters = counters; holes = w.holes; fine = w.fine }
+
+-- Whether a mark is one, and whose numbers stand there.
+unfoldable pub mark : ℕ → Walk → Tree (Bool × Walk)
+mark r w = bind (counted (r * 8 + w.was % 8) 4 w.counters) (λ b. done (b.0, counting w b.1 (w.was % 8 * 2 % 8 + cond b.0 1 0)))
+
+unfoldable pub stream : ℕ → Walk → Tree (ℕ × Walk)
+stream r w =
+    bind (counted (48 + r) 4 w.counters)
+      (λ b. cond b.0 (bind (even 32 0) (λ v. done (v, counting w b.1 w.was))) (done (get w.next r, counting w b.1 w.was)))
+
+abbrev pub bad : Walk → Walk
+bad w = record { all = w.all; i = w.i; clean = w.clean; was = w.was; next = w.next; counters = w.counters; holes = w.holes; fine = false }
+
+abbrev pub leap : List ℕ → ℕ → ℕ → Walk → Walk
+leap part by len w =
+    cond (ltb (length part) w.i || ltb (length part - w.i) by) (bad w)
+      (record {
+        all = (w.all ++ drop w.i (take (w.i + by) part)) ++ replicate len 0;
+        i = w.i + by;
+        clean = 0;
+        was = w.was;
+        next = w.next;
+        counters = w.counters;
+        holes = w.holes;
+        fine = w.fine
+      })
+
+abbrev pub hole : ℕ → ℕ → ℕ → Walk → Walk
+hole at v r w =
+    record {
+      all = w.all;
+      i = w.i;
+      clean = w.clean;
+      was = w.was;
+      next = set w.next r ((v + 1) % 2 ^ 32);
+      counters = w.counters;
+      holes = ((w.holes ++ [ at % 4294967296 ]) ++ [ v ]) ++ [ r % 4294967296 ];
+      fine = w.fine
+    }
+
+-- What stands before the numbers behind a mark, and how long they are.
+abbrev pub before : Rules → ℕ → ℕ
+before rules r = get rules.ahead r % 256
+
+abbrev pub long : Rules → ℕ → ℕ
+long rules r = 4 * (get rules.counts r % 4)
+
+abbrev pub wrong : Rules → ℕ → ℕ → ℕ → ℕ → Place → Walk → Bool
+wrong rules r n room v p w =
+    ltb (before rules r) 4 || (ltb n (length w.all) || (ltb (n - length w.all) (before rules r - 4 + long rules r) || (leb 2147483647 v || (over p || leb (room / 24) (length w.holes / 3)))))
+
+abbrev pub numbers : List ℕ → Rules → ℕ → ℕ → ℕ → Place → Walk → Place × Walk
+numbers part rules r n room p w =
+    let a = choices.walk (stream r w) p in
+    let v = a.value.0 in
+    let u = a.value.1 in
+    (a.place, cond (wrong rules r n room v a.place u) (bad u) (leap part (before rules r - 4) (long rules r) (hole (length u.all + (before rules r - 4)) v r u)))
+
+abbrev pub one : List ℕ → Walk → Walk
+one part w =
+    record { all = w.all ++ [ get part w.i ]; i = w.i + 1; clean = cond (ltb w.clean 4) (w.clean + 1) w.clean; was = w.was; next = w.next; counters = w.counters; holes = w.holes; fine = w.fine }
+
+abbrev pub marked : List ℕ → Rules → ℕ → ℕ → ℕ → Place → Walk → Place × Walk
+marked part rules r n room p w = let a = choices.walk (mark r w) p in cond a.value.0 (numbers part rules r n room a.place a.value.1) (a.place, a.value.1)
+
+abbrev pub looked : List ℕ → Rules → ℕ → ℕ → Place → Walk → Place × Walk
+looked part rules n room p w =
+    let r = rule_of rules.marks (word w.all (length w.all - 4) false) in
+    cond (ltb w.clean 4 || ltb (length w.all) 4) (p, w) (cond (leb (length rules.marks) r || leb 4294967296 r) (p, w) (marked part rules r n room p w))
+
+unfoldable pub step : List ℕ → Rules → ℕ → ℕ → Place → Walk → Place × Walk
+step part rules n room p w = cond (leb (length part) w.i) (p, bad w) (looked part rules n room p (one part w))
+
+unfoldable pub steps : ℕ → List ℕ → Rules → ℕ → ℕ → Place → Walk → Place × Walk
+steps zero part rules n room p w = (p, w)
+steps (suc f) part rules n room p w = cond (not w.fine || leb n (length w.all)) (p, w) (let a = step part rules n room p w in steps f part rules n room a.0 a.1)
+
+abbrev pub fresh : Walk
+fresh = record { all = []; i = 0; clean = 0; was = 0; next = replicate 6 0; counters = replicate 54 32768; holes = []; fine = true }
+
+abbrev pub walked : ℕ → ℕ → Walk → Option (List ℕ × List ℕ)
+walked size n w = cond (not w.fine || (not (eqb w.i size) || not (eqb (length w.all) n))) None (Some (w.all, w.holes))
+
+abbrev pub walk : List ℕ → Rules → List ℕ → ℕ → ℕ → Option (List ℕ × List ℕ)
+walk part rules notes n room = walked (length part) n (steps n part rules n room (start notes) fresh).1
+
+-- ---- closing the holes
+
+abbrev pub close : ℕ → ℕ → ℕ → ℕ → ℕ → Rules → List ℕ → List ℕ → List ℕ
+close zero k at v r rules known d = d
+close (suc f) k at v r rules known d = close f (k + 1) at v r rules known (put_word d (at + 4 * k) (get known (3 * v + (get rules.kinds (3 * r + k) + 2) % 3)) false)
+
+abbrev pub closed : ℕ → List ℕ → Rules → List ℕ → List ℕ → List ℕ
+closed h holes rules known d = let r = get holes (h + 2) in close (get rules.counts r % 4) 0 (get holes h) (get holes (h + 1)) r rules known d
+
+abbrev pub fill : ℕ → ℕ → List ℕ → Rules → List ℕ → List ℕ → List ℕ × Bool
+fill zero h holes rules known d = (d, true)
+fill (suc f) h holes rules known d = cond (leb (length known / 3) (get holes (h + 1))) (d, false) (fill f (h + 3) holes rules known (closed h holes rules known d))
+
+pub steps-next : (f g : ℕ) (part : List ℕ) (rules : Rules) (n room : ℕ) (p : Place) (w : Walk) (q : Place × Walk) → f ≡ suc g → (not w.fine || leb n (length w.all)) ≡ false → q ≡ step part rules n room p w →
+    steps f part rules n room p w ≡ steps g part rules n room q.0 q.1
+unfolding steps
+steps-next f g part rules n room p w q e on is =
+    ap (λ f. steps f part rules n room p w) e ∙ ap (λ b. cond b (p, w) (let a = step part rules n room p w in steps g part rules n room a.0 a.1)) on ∙ ap (λ a. steps g part rules n room a.0 a.1) (sym is)
+
+pub steps-end : (f : ℕ) (part : List ℕ) (rules : Rules) (n room : ℕ) (p : Place) (w : Walk) → (not w.fine || leb n (length w.all)) ≡ true → steps f part rules n room p w ≡ (p, w)
+unfolding steps
+steps-end zero part rules n room p w e = refl
+steps-end (suc f) part rules n room p w e = ap (λ b. cond b (p, w) (let a = step part rules n room p w in steps f part rules n room a.0 a.1)) e
+
+pub steps-none : (part : List ℕ) (rules : Rules) (n room : ℕ) (p : Place) (w : Walk) → steps 0 part rules n room p w ≡ (p, w)
+unfolding steps
+steps-none part rules n room p w = refl

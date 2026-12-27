@@ -1,0 +1,450 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! One of 16 symbols at once: half a letter, a digit, a length. From `prototype/fast/token.h`. Each of 8 contexts has a row of 16 chances. Their
+//! logarithms are added up with weights, and what comes out is made a distribution again. A float's bits, read as an integer, serve as its logarithm,
+//! and an integer read as a float's bits undoes exactly that. Also here: yes or no, from a sum of logarithms.
+
+mod born;
+
+use choices::Source;
+use lists::{at16, at32, float, put16, put_real, real, weight, whole};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from Rattle.choices.specs use Reads, Shares };
+
+const ONE: u32 = 0x3f800000;
+const FULL: u32 = 0x47800000; // 65536
+const TWO_11: u32 = 0x45000000; // 2048
+const MOST: u32 = 0x4dc80000; // 50 * 2^23
+const SPREAD: u32 = 0x477fe000; // 65504
+const RATE: u32 = 0x2f102de0; // 0.0011 / 2^23
+const SURE_RATE: u32 = 0x2e83126f; // 0.0005 / 2^23
+const PER_2_23: u32 = 0x34000000;
+const LOG: u32 = 0x33b17218; // ln(2) / 2^23
+
+/// The rows of the 8 contexts, in pairs; the weights by two kinds of places, and by what each context remembers; and what the last symbols cost, in
+/// bits.
+#[derive(Drop)]
+pub struct Bank {
+    pub t: Vec<u16>,
+    pub bits: u32,
+    pub w0: Vec<MaybeNan<f32>>,
+    pub w1: Vec<MaybeNan<f32>>,
+    pub trust: Vec<MaybeNan<f32>>,
+    pub spent: MaybeNan<f32>,
+}
+
+// ---- floats
+
+/// The bits of a float, which is a number.
+#[inline(always)]
+pub fn bits_of(x: MaybeNan<f32>) -> u32
+    ensures { result ≡ specs.bits_of x }
+{
+    if x.is_nan() { 0x7fc00000 } else { x.to_bits() }
+}
+
+/// x without its fraction.
+#[inline(always)]
+fn cut(x: MaybeNan<f32>) -> i32
+    ensures { result ≡ specs.cut x }
+{
+    FloatCast::cast(x)
+}
+
+/// The same, from 0 to `most`.
+#[inline(always)]
+pub fn level(x: MaybeNan<f32>, most: u32) -> u32
+    ensures value { result ≡ specs.level x most }
+    ensures small { result ≤ most }
+{
+    let v: u32 = FloatCast::cast(x);
+    if v > most { most } else { v }
+}
+
+/// x, but from -most to most.
+#[inline(always)]
+fn within(x: MaybeNan<f32>, most: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.within x most }
+{
+    if x < -most {
+        -most
+    } else if x > most {
+        most
+    } else {
+        x
+    }
+}
+
+/// The natural logarithm of how many times as likely a 1 is as a 0, roughly, for p of 65536.
+#[inline(always)]
+pub fn stretched(p: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.stretched p }
+{
+    whole(bits_of(p) as i64 - bits_of(float(FULL) - p) as i64) * float(LOG)
+}
+
+/// The other way, for d from -12 to 12.
+#[inline(always)]
+fn squashed(d: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.squashed d }
+{
+    whole(born::SQUASH[level((d + float(0x41400000)) * float(0x432aaaab), 4095) as usize] as i64) // 12, 4096 / 24
+}
+
+/// How many bits something costs whose chance is k of 65536.
+#[inline(always)]
+fn cost(k: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.cost k }
+{
+    whole(FULL as i64 - bits_of(whole(k as i64)) as i64) * float(PER_2_23)
+}
+
+// ---- yes or no
+
+/// Is it so? d is what speaks for it, and the 33 floats at `at` say what came of such sums here. Also how wrong that was.
+pub fn decided(s: &mut Source<'_>, a: &mut Vec<MaybeNan<f32>>, at: usize, d: MaybeNan<f32>, learn: MaybeNan<f32>) -> (bool, MaybeNan<f32>)
+    requires { at < 4294967296 }
+    ensures { Reads (specs.decided a.old at d learn) s.old s.new (result, a.new) }
+{
+    let d = within(d, float(0x413fd70a)); // 11.99
+    let p = squashed(d);
+    let z = within(d, float(0x40ffae14)) * whole(2) + whole(16); // 7.99
+    let j = level(z, 31) as usize;
+    let right = z - whole(j as i64);
+    let left = float(ONE) - right;
+    if real(a, at + 32) == float(0) {
+        for i in 0..33usize {
+            put_real(a, at + i, squashed(whole(i as i64 - 16) * float(0x3f000000)));
+        }
+    }
+    let low = real(a, at + j);
+    let high = real(a, at + j + 1);
+    let k = level(((low * left + high * right) + p) * float(0x3f000000), 65530);
+    let k = if k < 6 { 6 } else { k };
+    let yes = s.bit16(k);
+    let aim = if yes { float(FULL) } else { float(0) };
+    put_real(a, at + j, low + (aim - low) * (learn * left));
+    put_real(a, at + j + 1, high + (aim - high) * (learn * right));
+    (yes, (aim - p) * float(0x37800000)) // 1 / 65536
+}
+
+// ---- how it starts
+
+/// Which weights a kind of place starts with.
+fn alike(digits: bool, second: bool, place: usize) -> usize
+    ensures { result ≡ specs.alike digits second place }
+{
+    if digits {
+        if second {
+            if place < 1024 { 516 } else { 517 }
+        } else if place < 64 {
+            449 + place
+        } else if place >= 1024 && place < 1027 {
+            449 + (place - 960)
+        } else {
+            449
+        }
+    } else if second {
+        if place < 288 { 160 + place } else { 448 }
+    } else {
+        if place < 160 { place } else { 0 }
+    }
+}
+
+/// A weight that is stored times 1024.
+fn part(v: i16) -> MaybeNan<f32>
+    ensures { result ≡ specs.part v }
+{
+    whole(v as i64) / whole(1024)
+}
+
+fn weights(digits: bool, second: bool) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.weights digits second }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..16384usize {
+        out.push(part(weight(&born::WEIGHTS, alike(digits, second, i / 8) * 8 + i % 8)));
+    }
+    out
+}
+
+fn trust(digits: bool) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.trust digits }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for i in 0..2048usize {
+        out.push(part(weight(&born::TRUST, if digits { 2048 + i } else { i })));
+    }
+    out
+}
+
+/// For digits, or for letters. Each context has 2^bits rows.
+pub fn new(digits: bool, bits: u32) -> Bank
+    requires { bits ≤ 16 }
+    ensures { result ≡ specs.new digits bits }
+{
+    Bank { t: vec![2048; 128 << bits], bits, w0: weights(digits, false), w1: weights(digits, true), trust: trust(digits), spent: float(0) }
+}
+
+// ---- the rows
+
+/// Which row a context has: its place, how often it was there and how often the same came in a row, whether it was there at all, and 8 bits of the
+/// context.
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub to: usize,
+    pub meta: u32,
+    pub known: bool,
+    pub check: u32,
+}
+
+/// The highest bits of a row's 16 numbers.
+#[inline(always)]
+fn tops(t: &[u16], row: usize) -> u32
+    requires { row < 4294967296 }
+    ensures value { result ≡ specs.tops t.now row }
+    ensures small { result < 65536 }
+{
+    let mut m = 0;
+    let mut k = 16;
+    'tops: while k > 0 {
+        k -= 1;
+        m = m * 2 + at16(t, row * 16 + k) as u32 / 32768;
+    }
+    m
+}
+
+/// The row of context i, whose hash is h. Two rows lie together: the one with this hash, or else the one that was used less often, which starts anew.
+fn found(b: &Bank, i: usize, h: u32) -> Found
+    requires { (i < 8) × (b.now.bits ≤ 16) }
+    ensures value { result ≡ specs.found b.now i h }
+    ensures small { (result.meta < 256) × (result.to < 1048576) }
+{
+    let at = ((i as usize) << b.bits) + (h as u64 >> (32 - b.bits)) as usize / 2 * 2;
+    let check = h % 256;
+    let m0 = tops(&b.t, at);
+    let m1 = tops(&b.t, at + 1);
+    let is0 = m0 / 256 == check;
+    let is1 = m1 / 256 == check;
+    let other = !is0 && (is1 || m1 % 16 < m0 % 16);
+    let known = is0 || is1;
+    Found { to: if other { at + 1 } else { at }, meta: if known { (if other { m1 } else { m0 }) % 256 } else { 0 }, known, check }
+}
+
+/// Number k of a row, a chance of 32768.
+#[inline(always)]
+fn chance(t: &[u16], f: Found, k: usize) -> u32
+    requires { (k < 16) × (f.to < 1048576) }
+    ensures value { result ≡ specs.chance t.now f k }
+    ensures small { result < 32768 }
+{
+    if f.known { at16(t, f.to * 16 + k) as u32 % 32768 } else { 2048 }
+}
+
+/// The logarithm of a chance: 2^23 log2(16 p), roughly.
+#[inline(always)]
+fn log(p: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.log p }
+{
+    whole(bits_of(whole(p as i64)) as i64 - TWO_11 as i64)
+}
+
+/// What the contexts say: their rows, the logarithms of their chances, 16 for each, and how much each counts.
+#[derive(Drop)]
+struct Rows {
+    rows: Vec<Found>,
+    logs: Vec<MaybeNan<f32>>,
+    sure: Vec<MaybeNan<f32>>,
+    w: Vec<MaybeNan<f32>>,
+}
+
+const NONE: Found = Found { to: 0, meta: 0, known: false, check: 0 };
+
+#[inline(always)]
+fn row(l: &[Found], i: usize) -> Found
+    ensures { result ≡ specs.row l.now i }
+{
+    if i < l.len() { l[i] } else { NONE }
+}
+
+fn rows(b: &Bank, h: &[u32], s0: usize, s1: usize) -> Rows
+    requires { (b.now.bits ≤ 16) × ((s0 < 65536) × (s1 < 65536)) }
+    ensures value { result ≡ specs.rows b.now h.now s0 s1 }
+    ensures small { specs.Rowed result.rows }
+{
+    let mut rows: Vec<Found> = Vec::with_capacity(8);
+    let mut logs: Vec<MaybeNan<f32>> = Vec::with_capacity(128);
+    let mut sure: Vec<MaybeNan<f32>> = Vec::with_capacity(8);
+    let mut w: Vec<MaybeNan<f32>> = Vec::with_capacity(8);
+    for i in 0..8usize {
+        let f = found(b, i, at32(h, i));
+        for k in 0..16usize {
+            logs.push(log(chance(&b.t, f, k)));
+        }
+        let c = real(&b.trust, f.meta as usize * 8 + i);
+        rows.push(f);
+        sure.push(c);
+        w.push((real(&b.w0, s0 * 8 + i) + real(&b.w1, s1 * 8 + i)) + c);
+    }
+    Rows { rows, logs, sure, w }
+}
+
+/// What context i says of symbol k.
+#[inline(always)]
+fn said(r: &Rows, i: usize, k: usize) -> MaybeNan<f32>
+    requires { (i < 8) × (k < 16) }
+    ensures { result ≡ specs.said r.now i k }
+{
+    real(&r.w, i) * real(&r.logs, i * 16 + k)
+}
+
+/// The chance of symbol k, before they are made to come to 1.
+#[inline(always)]
+fn raw(r: &Rows, k: usize) -> MaybeNan<f32>
+    requires { k < 16 }
+    ensures { result ≡ specs.raw r.now k }
+{
+    let d = ((said(r, 0, k) + said(r, 1, k)) + (said(r, 2, k) + said(r, 3, k))) + ((said(r, 4, k) + said(r, 5, k)) + (said(r, 6, k) + said(r, 7, k)));
+    float(((cut(within(d, float(MOST))) as i64 + TWO_11 as i64).cast_unsigned() % 4294967296) as u32)
+}
+
+/// Two of 16 that lie 8 apart.
+#[inline(always)]
+fn pair(x: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    requires { i < 8 }
+    ensures { result ≡ specs.pair x.now i }
+{
+    real(x, i) + real(x, i + 8)
+}
+
+/// The sum of 16, added up in the order that C has.
+pub fn total(x: &[MaybeNan<f32>]) -> MaybeNan<f32>
+    ensures { result ≡ specs.total x.now }
+{
+    ((pair(x, 0) + pair(x, 4)) + (pair(x, 2) + pair(x, 6))) + ((pair(x, 1) + pair(x, 5)) + (pair(x, 3) + pair(x, 7)))
+}
+
+/// The chances of the 16 symbols.
+fn chances(r: &Rows) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.chances r.now }
+{
+    let mut x: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for k in 0..16usize {
+        x.push(raw(r, k));
+    }
+    let per = float(ONE) / total(&x);
+    let mut out: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for k in 0..16usize {
+        out.push(real(&x, k) * per);
+    }
+    out
+}
+
+/// How much of 65536 lies below each symbol's share. Each has 2 at least.
+fn below(p: &[MaybeNan<f32>]) -> Vec<u32>
+    ensures { result ≡ specs.below p.now }
+{
+    let mut out: Vec<u32> = Vec::with_capacity(16);
+    let mut sum: u32 = 0;
+    for k in 0..16usize {
+        out.push(sum);
+        sum = sum.wrapping_add(level(real(p, k) * float(SPREAD), 65536)).wrapping_add(2);
+    }
+    out
+}
+
+/// Whether they leave something to the last one, as they always do. If not, all have the same.
+fn shares(p: &[MaybeNan<f32>]) -> Vec<u32>
+    ensures value { result ≡ specs.shares p.now }
+    ensures fair { Shares result }
+{
+    let l = below(p);
+    if at32(&l, 15) < 65536 {
+        return l;
+    }
+    vec![0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056, 49152, 53248, 57344, 61440]
+}
+
+// ---- what is learned
+
+/// Lane j of the errors by the logarithms of context i, four of 16.
+#[inline(always)]
+fn quarter(p: &[MaybeNan<f32>], v: usize, r: &Rows, i: usize, j: usize) -> MaybeNan<f32>
+    requires { (i < 8) × (j < 4) }
+    ensures { result ≡ specs.quarter p.now v r.now i j }
+{
+    let k = j * 4;
+    (missed(p, v, k) * real(&r.logs, i * 16 + k) + missed(p, v, k + 2) * real(&r.logs, i * 16 + k + 2))
+        + (missed(p, v, k + 1) * real(&r.logs, i * 16 + k + 1) + missed(p, v, k + 3) * real(&r.logs, i * 16 + k + 3))
+}
+
+/// How far the chance of symbol k was off when v came.
+#[inline(always)]
+fn missed(p: &[MaybeNan<f32>], v: usize, k: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.missed p.now v k }
+{
+    (if k == v { float(ONE) } else { float(0) }) - real(p, k)
+}
+
+/// How often a row was there, once more; and how often the same came in a row, if v was likely.
+fn topped(f: Found, was: u32) -> u32
+    requires { f.meta < 256 }
+    ensures { result ≡ specs.topped f was }
+{
+    let n = f.meta % 16;
+    let same = f.meta / 16;
+    let now = if was > 10000 || n == 0 { if same < 15 { same + 1 } else { same } } else { same / 4 };
+    (if n < 15 { n + 1 } else { n }) + now * 16 + f.check % 256 * 256
+}
+
+/// By how much a row moves that was there n times.
+fn pace(n: u32) -> u32
+    requires { n < 16 }
+    ensures value { result ≡ specs.pace n }
+    ensures small { result < 65536 }
+{
+    if n < 15 { let r = 131072 / (2 * n + 3); if r > 2184 { r } else { 2184 } } else { 2184 }
+}
+
+/// The row learns that v came.
+fn came(t: &mut Vec<u16>, f: Found, v: usize)
+    requires { (f.meta < 256) × (f.to < 1048576) × (v < 16) }
+    ensures { t.new ≡ specs.came t.old f v }
+{
+    let top = topped(f, chance(t, f, v));
+    let by = pace(f.meta % 16);
+    for k in 0..16usize {
+        let p = chance(t, f, k);
+        let q = p - p * by / 65536 + if k == v { by / 2 } else { 0 };
+        put16(t, f.to * 16 + k, ((if q > 32767 { 32767 } else { q }) + (top >> k) % 2 * 32768) as u16);
+    }
+}
+
+/// The next symbol, from the hashes of its 8 contexts and two kinds of places.
+pub fn symbol(b: &mut Bank, s: &mut Source<'_>, h: &[u32], s0: usize, s1: usize) -> u32
+    requires { (b.old.bits ≤ 16) × ((s0 < 65536) × (s1 < 65536)) }
+    ensures value { Reads (specs.symbol b.old h.now s0 s1) s.old s.new (result, b.new) }
+    ensures small { result < 16 }
+    ensures bits { b.new.bits ≡ b.old.bits }
+{
+    let r = rows(b, h, s0, s1);
+    let p = chances(&r);
+    let l = shares(&p);
+    let v = s.share(&l);
+    b.spent = b.spent + cost(if v < 15 { at32(&l, v + 1) } else { 65536 }.saturating_sub(at32(&l, v)));
+    for i in 0..8usize {
+        let g = (quarter(&p, v, &r, i, 0) + quarter(&p, v, &r, i, 1)) + (quarter(&p, v, &r, i, 2) + quarter(&p, v, &r, i, 3));
+        let u = g * float(RATE);
+        let w = real(&b.w0, s0 * 8 + i) + u;
+        put_real(&mut b.w0, s0 * 8 + i, w);
+        let w = real(&b.w1, s1 * 8 + i) + u;
+        put_real(&mut b.w1, s1 * 8 + i, w);
+        let f = row(&r.rows, i);
+        put_real(&mut b.trust, f.meta as usize * 8 + i, real(&r.sure, i) + g * float(SURE_RATE));
+        came(&mut b.t, f, v);
+    }
+    v as u32
+}

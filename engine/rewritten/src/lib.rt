@@ -1,0 +1,168 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Rewrites data so that it packs better. Each module here does what the restorer of one path undoes: `spoken` puts codes for common English words, and `unwrapped` takes out the line breaks that a
+//! program made. Whether it pays is found by packing small parts of the data both ways. Nothing is promised of what comes out: whoever needs that restores it and compares.
+
+mod differing;
+mod floats;
+mod jumping;
+mod placed;
+mod ranked;
+mod spoken;
+mod turned;
+mod united;
+mod unwrapped;
+
+/// Data that was rewritten: what stands in front of it, from the path's number on, and the new data.
+#[derive(Drop)]
+pub struct Rewritten {
+    pub front: Vec<u8>,
+    pub inner: Vec<u8>,
+    pub rest: Option<Vec<u8>>, // what is packed by itself behind that
+    pub sure: bool, // if not, the data as it was may take less
+}
+
+/// The ways there are, in the order in which they may stand within each other.
+pub const WAYS: usize = 6;
+
+/// The data rewritten in one of the ways, if that pays.
+pub fn rewrite(d: &[u8], way: usize) -> Option<Rewritten> {
+    if d.len() > 1073741824 {
+        return None;
+    }
+    match way {
+        0 => unwrapped::rewrite(d),
+        1 => spoken::rewrite(d),
+        2 => regular(d),
+        3 => united::rewrite(d),
+        4 => distances(d),
+        5 => differing::rewrite(d),
+        _ => None,
+    }
+}
+
+/// Numbers as their ranks, which are found wherever they begin, or else moved to where they are found.
+fn regular(d: &[u8]) -> Option<Rewritten> {
+    if settled::is_text(d) {
+        return None;
+    }
+    if let Some(x) = ranked::rewrite(d) {
+        if guess(&x.inner) < guess(d) {
+            return Some(x);
+        }
+    }
+    turned::rewrite(d)
+}
+
+/// With places for distances, whole fields or parts of words, whichever repeat more.
+fn distances(d: &[u8]) -> Option<Rewritten> {
+    if settled::is_text(d) {
+        return None;
+    }
+    let whole = placed::rewrite(d);
+    let parts = jumping::rewrite(d);
+    match (whole, parts) {
+        (Some((x, near)), Some((y, far))) => Some(if near >= far { x } else { y }),
+        (Some((x, _)), None) => Some(x),
+        (None, Some((y, _))) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// m bytes of d from `at` on, or as many as there are.
+fn window(d: &[u8], at: usize, m: usize) -> &[u8] {
+    let from = if at < d.len() { at } else { d.len() };
+    let to = from.saturating_add(m);
+    if to < d.len() { &d[from..to] } else { &d[from..] }
+}
+
+/// How many bytes some parts of the data take, sorted, and in the better one of two ways.
+#[derive(Clone, Copy)]
+struct Size {
+    sorted: u64,
+    best: u64,
+}
+
+fn takes(one: &[u8], two: &[u8]) -> Size {
+    let mut out = Size { sorted: 0, best: 0 };
+    for d in [one, two] {
+        if d.len() < 2147483648 {
+            let (last, sorted) = settled::takes(d);
+            out.sorted = out.sorted.saturating_add(sorted);
+            out.best = out.best.saturating_add(if last < sorted { last } else { sorted });
+        }
+    }
+    out
+}
+
+/// About how many bytes the data takes as a table, as a picture, or by the ways for any bytes, which small parts tell of.
+fn guess(d: &[u8]) -> usize {
+    let m: usize = 32768;
+    let half = d.len() / 2;
+    let some = takes(window(d, half / 2, m), window(d, half + half / 2, m)).best;
+    let looked = window(d, half / 2, m).len().saturating_add(window(d, half + half / 2, m).len());
+    let mut least = ((some as u128).wrapping_mul(d.len() as u128) / if looked > 0 { looked as u128 } else { 1 } % 1099511627776) as usize;
+    if let Some((_, n)) = tabled::find(d) {
+        least = if n < least { n } else { least };
+    }
+    if let Some((_, n)) = pictured::find(d) {
+        least = if n < least { n } else { least };
+    }
+    least
+}
+
+fn less(a: u64, b: u64) -> bool {
+    a.saturating_mul(100) < b.saturating_mul(98)
+}
+
+/// Whether parts got smaller, and if so, whether they did for sure. Sorting shows what it can do only on more data, so if that alone says so, it is not sure.
+fn pays(short: &Size, plain: &Size) -> Option<bool> {
+    if less(short.best, plain.best) { Some(true) } else if less(short.sorted, plain.sorted) { Some(false) } else { None }
+}
+
+/// The distances at which most bytes come again, the best eight of those up to 1024.
+fn periods(d: &[u8]) -> Vec<usize> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    let part = window(d, d.len() / 2, 20480);
+    let mut last: usize = 0;
+    let mut same: Vec<usize> = Vec::new();
+    for lag in 1..1025usize {
+        let a = window(part, lag, 16384);
+        let mut n: usize = 0;
+        for i in 0..a.len() {
+            if i < a.len() && i < part.len() && a[i] == part[i] {
+                n = n.saturating_add(1);
+            }
+        }
+        same.push(n);
+        last = last.saturating_add(n);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for _ in 0..8 {
+        let mut best: usize = 0;
+        let mut most: usize = last / 1024;
+        for i in 0..same.len() {
+            if i < same.len() && same[i] > most {
+                most = same[i];
+                best = i + 1;
+            }
+        }
+        if best > 0 && best - 1 < same.len() {
+            same[best - 1] = 0;
+            out.push(best);
+        }
+    }
+    out
+}
+
+/// How many times each byte is there.
+fn counted(d: &[u8]) -> Vec<u64> {
+    let mut count: Vec<u64> = vec![0; 256];
+    for &b in d {
+        if (b as usize) < count.len() {
+            count[b as usize] = count[b as usize].saturating_add(1);
+        }
+    }
+    count
+}

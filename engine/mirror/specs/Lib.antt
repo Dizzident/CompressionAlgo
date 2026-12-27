@@ -1,0 +1,168 @@
+-- One relation for reading and writing: `Goes writes t s0 s1 v` says that the tree t was gone through from the spot s0 to the spot s1, and led to v. For a
+-- reader that is what `walk` says. For a writer there are bits that lead through t to v, and s1 is what writing them makes of s0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+pub from Rattle.choices.specs use Place, Tree, bind, bit, done, place
+from Rattle.choices.specs use Read, Reads, among, ask, counted, decoded, reads-bind, reads-done, walk, walk-bind, whole
+from Rattle.choices.specs.Writing use Path, drop-over, made, made-append, path-bind, there-and-back, write, written
+from Rattle.choices.types use Source
+from Rattle.coder64.specs use FULL, cut_bit, cut_byte, end
+from Rattle.coder64.specs.Odds use cut_of
+from Rattle.mirror.types use Target
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.List use drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where a side stands: a reader in its stream, a writer with its bounds and what it has written.
+pub record Spot : Type 0 where
+  pub at : Place
+  pub out : List ℕ
+
+abbrev pub reader : Place → Spot
+reader p = record { at = p; out = [] }
+
+abbrev pub bounds : ℕ → ℕ → List ℕ → Spot
+bounds lo hi out = record { at = record { lo = lo; hi = hi; pos = 0; rest = []; size = 0 }; out = out }
+
+abbrev pub writer : Target → Spot
+writer t = bounds t.c.x1 t.c.x2 t.c.out
+
+abbrev pub begun : Spot
+begun = bounds 0 FULL []
+
+abbrev pub ended : Spot → List ℕ
+ended s = s.out ++ end s.at.lo s.at.hi
+
+-- What the bits make of a writer.
+unfoldable pub push : {A : Type 0} → Tree A → List Bool → Spot → Spot
+push (done a) bs s = s
+push (ask p f) [] s = s
+push (ask p f) (b ∷ bs) s = let c = cut_bit s.at.lo s.at.hi p b in push (f b) bs (bounds c.lo c.hi (s.out ++ c.out))
+push (whole f) bs s = let c = cut_byte (made 8 0 bs) s.at.lo s.at.hi in push (f (made 8 0 bs)) (drop 8 bs) (bounds c.lo c.hi (s.out ++ c.out))
+push (among o f) bs s = let c = cut_of o (made 4 0 bs) s.at.lo s.at.hi in push (f (made 4 0 bs)) (drop 4 bs) (bounds c.lo c.hi (s.out ++ c.out))
+
+abbrev pub Read-so : {A : Type 0} → Tree A → Spot → Spot → A → Type 0
+Read-so t s0 s1 v = (walk t s0.at ≡ record { value = v; place = s1.at }) × (s0.out ≡ s1.out)
+
+abbrev pub Written-so : {A : Type 0} → Tree A → Spot → Spot → A → Type 0
+Written-so t s0 s1 v = (bs : List Bool) × Path t bs v × (s1 ≡ push t bs s0)
+
+unfoldable pub Goes : {A : Type 0} → Bool → Tree A → Spot → Spot → A → Type 0
+Goes true t s0 s1 v = Written-so t s0 s1 v
+Goes false t s0 s1 v = Read-so t s0 s1 v
+
+-- ---- how steps go together
+
+pub push-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (bs cs : List Bool) (a : A) (s : Spot) → Path t bs a →
+    push (bind t f) (bs ++ cs) s ≡ push (f a) cs (push t bs s)
+unfolding push
+push-bind (done x) f [] cs a s h = ap (λ a. push (f a) cs s) h
+push-bind (done x) f (e ∷ bs) cs a s h = absurd h
+push-bind (ask p g) f [] cs a s h = absurd h
+push-bind (ask p g) f (e ∷ bs) cs a s h = let c = cut_bit s.at.lo s.at.hi p e in push-bind (g e) f bs cs a (bounds c.lo c.hi (s.out ++ c.out)) h.1
+push-bind (whole g) f bs cs a s h =
+    let to : ℕ → Spot = λ m. (let c = cut_byte m s.at.lo s.at.hi in bounds c.lo c.hi (s.out ++ c.out)) in
+    ap (λ m. push (bind (g m) f) (drop 8 (bs ++ cs)) (to m)) (made-append 8 0 bs cs h.0)
+      ∙ ap (λ r. push (bind (g (made 8 0 bs)) f) r (to (made 8 0 bs))) (drop-over 8 bs cs h.0)
+      ∙ push-bind (g (made 8 0 bs)) f (drop 8 bs) cs a (to (made 8 0 bs)) h.1
+push-bind (among o g) f bs cs a s h =
+    let to : ℕ → Spot = λ m. (let c = cut_of o m s.at.lo s.at.hi in bounds c.lo c.hi (s.out ++ c.out)) in
+    ap (λ m. push (bind (g m) f) (drop 4 (bs ++ cs)) (to m)) (made-append 4 0 bs cs h.0)
+      ∙ ap (λ r. push (bind (g (made 4 0 bs)) f) r (to (made 4 0 bs))) (drop-over 4 bs cs h.0)
+      ∙ push-bind (g (made 4 0 bs)) f (drop 4 bs) cs a (to (made 4 0 bs)) h.3
+
+then-so : {A B : Type 0} (w : Bool) (t : Tree A) (f : A → Tree B) (s0 s1 s2 : Spot) (a : A) (b : B) → Goes w t s0 s1 a → Goes w (f a) s1 s2 b → Goes w (bind t f) s0 s2 b
+unfolding Goes
+then-so true t f s0 s1 s2 a b h i =
+    (h.0 ++ i.0, path-bind t f h.0 i.0 a b h.1 i.1,
+      i.2 ∙ ap (push (f a) i.0) h.2 ∙ sym (push-bind t f h.0 i.0 a s0 h.1))
+then-so {A} {B} false t f s0 s1 s2 a b h i =
+    (walk-bind t f s0.at ∙ ap (λ (r : Read A). walk (f r.value) r.place) h.0 ∙ i.0, h.1 ∙ i.1)
+
+pub then : {w : Bool} {A B : Type 0} {t : Tree A} {f : A → Tree B} {s0 s1 s2 : Spot} {a : A} {b : B} → Goes w t s0 s1 a → Goes w (f a) s1 s2 b → Goes w (bind t f) s0 s2 b
+then {w} {A} {B} {t} {f} {s0} {s1} {s2} {a} {b} h i = then-so w t f s0 s1 s2 a b h i
+
+still-so : {A : Type 0} (w : Bool) (a v : A) (s0 s1 : Spot) → s1 ≡ s0 → a ≡ v → Goes w (done a) s0 s1 v
+unfolding Goes walk push
+still-so true a v s0 s1 e f = ([], f, e)
+still-so {A} false a v s0 s1 e f =
+    (ap (λ v. record { value = v; place = s0.at }) f ∙ ap (λ (s : Spot). record { value = v; place = s.at }) (sym e), ap (λ (s : Spot). s.out) (sym e))
+
+pub still : {w : Bool} {A : Type 0} {a v : A} {s0 s1 : Spot} → s1 ≡ s0 → a ≡ v → Goes w (done a) s0 s1 v
+still {w} {A} {a} {v} {s0} {s1} e f = still-so w a v s0 s1 e f
+
+pub ends : {w : Bool} {A B : Type 0} {t : Tree A} {f : A → B} {s0 s1 : Spot} {a : A} {b : B} → Goes w t s0 s1 a → f a ≡ b → Goes w (bind t (λ a. done (f a))) s0 s1 b
+ends {w} {A} {B} {t} {f} {s0} {s1} {a} {b} h e = then {f = λ a. done (f a)} h (still refl e)
+
+pub if-so : {w : Bool} {A : Type 0} {c : Bool} {t u : Tree A} {s0 s1 : Spot} {v : A} → c ≡ true → Goes w t s0 s1 v → Goes w (cond c t u) s0 s1 v
+if-so {w} {A} {c} {t} {u} {s0} {s1} {v} e h = subst (λ c. Goes w (cond c t u) s0 s1 v) (sym e) h
+
+pub if-not : {w : Bool} {A : Type 0} {c : Bool} {t u : Tree A} {s0 s1 : Spot} {v : A} → c ≡ false → Goes w u s0 s1 v → Goes w (cond c t u) s0 s1 v
+if-not {w} {A} {c} {t} {u} {s0} {s1} {v} e h = subst (λ c. Goes w (cond c t u) s0 s1 v) (sym e) h
+
+-- A bit that chooses between two trees.
+pub if-yes : {w : Bool} {A : Type 0} {p : ℕ} {f g : Tree A} {s0 s1 s2 : Spot} {b : Bool} {v : A} → b ≡ true → Goes w (bit p) s0 s1 b → Goes w f s1 s2 v →
+  Goes w (bind (bit p) (λ b. cond b f g)) s0 s2 v
+if-yes {w} {A} {p} {f} {g} is h i = then {f = λ b. cond b f g} h (if-so is i)
+
+pub if-no : {w : Bool} {A : Type 0} {p : ℕ} {f g : Tree A} {s0 s1 s2 : Spot} {b : Bool} {v : A} → b ≡ false → Goes w (bit p) s0 s1 b → Goes w g s1 s2 v →
+  Goes w (bind (bit p) (λ b. cond b f g)) s0 s2 v
+if-no {w} {A} {p} {f} {g} is h i = then {f = λ b. cond b f g} h (if-not is i)
+
+-- The same, but of another tree, to another value or another spot.
+pub fits : {w : Bool} {A : Type 0} {t u : Tree A} {s0 s1 : Spot} {v : A} → t ≡ u → Goes w t s0 s1 v → Goes w u s0 s1 v
+fits {w} {A} {t} {u} {s0} {s1} {v} e h = subst (λ t. Goes w t s0 s1 v) e h
+
+pub gives : {w : Bool} {A : Type 0} {t : Tree A} {s0 s1 : Spot} {v u : A} → v ≡ u → Goes w t s0 s1 v → Goes w t s0 s1 u
+gives {w} {A} {t} {s0} {s1} {v} {u} e h = subst (λ v. Goes w t s0 s1 v) e h
+
+pub leads : {w : Bool} {A : Type 0} {t : Tree A} {s0 s1 s2 : Spot} {v : A} → s1 ≡ s2 → Goes w t s0 s1 v → Goes w t s0 s2 v
+leads {w} {A} {t} {s0} {s1} {s2} {v} e h = subst (λ s. Goes w t s0 s v) e h
+
+-- For loops: what is left of t at s0 is u at s1.
+abbrev pub Left : {A : Type 0} → Bool → Tree A → Spot → Tree A → Spot → Type 0
+Left {A} w t s0 u s1 = (s : Spot) (v : A) → Goes w u s1 s v → Goes w t s0 s v
+
+pub all-left : {A : Type 0} (w : Bool) (t : Tree A) (s : Spot) → Left w t s t s
+all-left w t s to v h = h
+
+pub less-left : {A B : Type 0} {w : Bool} {t : Tree B} {u : Tree A} {f : A → Tree B} {s0 s1 s2 : Spot} {a : A} → Left w t s0 (bind u f) s1 → Goes w u s1 s2 a → Left w t s0 (f a) s2
+less-left {A} {B} {w} {t} {u} {f} l h s v i = l s v (then {f = f} h i)
+
+-- ---- back to streams
+
+pub reads-goes : {A : Type 0} (t : Tree A) (old new : Source) (v : A) → Reads t old new v → Goes false t (reader (place old)) (reader (place new)) v
+unfolding Goes
+reads-goes t old new v h = (h, refl)
+
+pub goes-reads : {A : Type 0} (t : Tree A) (old new : Source) (v : A) → Goes false t (reader (place old)) (reader (place new)) v → Reads t old new v
+unfolding Goes
+goes-reads t old new v h = h.0
+
+pub push-writes : {A : Type 0} (t : Tree A) (bs : List Bool) (v : A) (s : Spot) → Path t bs v → s.out ++ write t s.at.lo s.at.hi bs ≡ ended (push t bs s)
+unfolding push write
+push-writes (done a) [] v s h = refl
+push-writes (done a) (b ∷ bs) v s h = absurd h
+push-writes (ask p f) [] v s h = absurd h
+push-writes (ask p f) (b ∷ bs) v s h =
+    let c = cut_bit s.at.lo s.at.hi p b in
+    sym (append_assoc s.out c.out (write (f b) c.lo c.hi bs)) ∙ push-writes (f b) bs v (bounds c.lo c.hi (s.out ++ c.out)) h.1
+push-writes (whole f) bs v s h =
+    let m = made 8 0 bs in
+    let c = cut_byte m s.at.lo s.at.hi in
+    sym (append_assoc s.out c.out (write (f m) c.lo c.hi (drop 8 bs))) ∙ push-writes (f m) (drop 8 bs) v (bounds c.lo c.hi (s.out ++ c.out)) h.1
+push-writes (among o f) bs v s h =
+    let m = made 4 0 bs in
+    let c = cut_of o m s.at.lo s.at.hi in
+    sym (append_assoc s.out c.out (write (f m) c.lo c.hi (drop 4 bs))) ∙ push-writes (f m) (drop 4 bs) v (bounds c.lo c.hi (s.out ++ c.out)) h.3
+
+-- What was written is the stream of some bits that lead to v.
+pub written-stream : {A : Type 0} (t : Tree A) (s : Spot) (v : A) → Goes true t begun s v → (bs : List Bool) × Path t bs v × (ended s ≡ written t bs)
+unfolding Goes
+written-stream t s v h = (h.0, h.1, ap (λ (s : Spot). ended s) h.2 ∙ sym (push-writes t h.0 v begun h.1))
+
+-- And so it comes back.
+pub comes-back : {A : Type 0} (t : Tree A) (s : Spot) (v : A) → Goes true t begun s v → decoded t (ended s) ≡ Some v
+comes-back t s v h = let k = written-stream t s v h in ap (decoded t) k.2 ∙ there-and-back t k.0 v k.1

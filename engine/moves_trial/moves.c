@@ -30,4 +30,4 @@ static void make(Buf *all, Buf *right, int big) {
     piece(all, &b, n);
     free(b.p); free(t);
 }
-static void restore(Rd *r, uint8_t *out, int64_t n) { g_held = 0; g_deep = 0; decompress_body(r, out, n, 0); }
+static void restore(Rd *r, uint8_t *out, int64_t n) { g_held = 0; g_hold_most = INT64_MAX; g_deep = 0; decompress_body(r, out, n, 0); }

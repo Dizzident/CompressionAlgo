@@ -1,7 +1,7 @@
 -- What follows for a packed file whose table is accepted.
 
 from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
-from Rattle.blocks.specs.Format use Found, Heads, Num, behind, block, bytes4, checked, claims, closed, closes, fine, follow, four, four-is, from_k, head, heads, joined, num, number, ours, pieces, pieces_of, sizes, sums, table, takes, walk, when, window
+from Rattle.blocks.specs.Format use Found, Heads, Num, behind, block, bytes4, checked, claims, closed, least, closes, fine, follow, four, four-is, head, heads, joined, num, number, ours, pieces, pieces_of, sizes, sums, table, takes, walk, when, window
 from Rattle.blocks.specs.Steps use Placed, block-placed, and-both, closes-long, head-placed, opened, some-same, table-is, walk-next, walk-stop, when-false, when-none, when-true
 from Rattle.blocks.types use Block, Head, Table
 from RattleGenerated.Prelude use None, Option, Some, ⊤
@@ -14,28 +14,6 @@ from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
--- ---- the cuts of a file
-
-pub from-first : (n count : ℕ) → from_k n count 0 ≡ 0
-from-first n count = ap (λ x. x / count) (let e : n * 0 ≡ 0 = omega in e) ∙ zero-div count
-
-pub from-last : (n count : ℕ) → 0 < count → from_k n count count ≡ n
-from-last n count lt = mul-div_cancel n lt
-
--- Every block has at least one byte, and none has more than a count-th of the file, rounded up.
-pub from-next : (n count k : ℕ) → 0 < count → count ≤ n →
-    (from_k n count k + 1 ≤ from_k n count (k + 1)) × (from_k n count (k + 1) ≤ from_k n count k + (n - 1) / count + 1)
-from-next n count k lt le =
-    let here = lt-div-mul-add {a = n * k} {b = count} lt in
-    let low : n * k / count * count ≤ n * k = div-mul-le_self (n * k) count in
-    let share = lt-div-mul-add {a = n - 1} {b = count} lt in
-    let grown : n * (k + 1) ≡ n * k + n = omega in
-    ( (le-div_iff_mul-le {x = n * k / count + 1} {y = n * (k + 1)} lt).1 (omega (low, grown, le, add-mul (n * k / count) 1 count))
-    , (let below : n * (k + 1) / count < n * k / count + (n - 1) / count + 2 =
-             (div-lt_iff_lt-mul {x = n * (k + 1)} {y = n * k / count + (n - 1) / count + 2} lt).1
-               (omega (here, share, grown, le, lt, add-mul (n * k / count + (n - 1) / count) 2 count, add-mul (n * k / count) ((n - 1) / count) count)) in
-       omega below) )
 
 -- ---- taking apart what a reader returned
 
@@ -65,37 +43,35 @@ Each P [] = ⊤
 Each P (b ∷ bs) = P b × Each P bs
 
 abbrev pub Sane : ℕ → Block → Type 0
-Sane len b = (0 < b.length) × (b.length ≤ 67108864) × (5 ≤ b.size) × (b.at + b.size ≤ len) × (b.mib ≤ 1048576) × (33554432 + 8 * b.length < b.mib * 1048576) × (b.size ≤ b.length + 1048576)
+Sane len b = (0 < b.length) × (b.length ≤ 536870912) × (5 ≤ b.size) × (b.at + b.size ≤ len) × (b.mib ≤ 1048576) × (least b.length < b.mib * 1048576) × (b.size ≤ b.length + 1048576)
 
-pub record Walked (n count k pos len : ℕ) (f : Found) (left : ℕ) : Type 0 where
-  pub chain : Chain (from_k n count k) f.blocks (from_k n count count)
+pub record Walked (n from pos len : ℕ) (f : Found) (left : ℕ) : Type 0 where
+  pub chain : Chain from f.blocks n
   pub ordered : Ordered pos f.blocks f.pos
   pub within : f.pos ≤ len
   pub sane : Each (Sane len) f.blocks
   pub many : length f.blocks ≡ left
 
-pub walked : (n count left k pos : ℕ) (l : List ℕ) (f : Found) → 0 < count → count ≤ n → (n - 1) / count < 67108864 → k + left ≡ count →
-    pos ≤ length l → walk n count left k pos l ≡ Some f → Walked n count k pos (length l) f left
-walked n count zero k pos l f lt le small e within is =
-    let same : record { blocks = []; pos = pos } ≡ f = some-same _ f (sym (walk-stop n count k pos l) ∙ is) in
-    subst (λ f. Walked n count k pos (length l) f 0) same
-      (record { chain = ap (from_k n count) (let e' : k ≡ count = omega e in e'); ordered = refl; within = within; sane = tt; many = refl })
-walked n count (suc left) k pos l f lt le small e within is =
-    let one = opened _ _ f (sym (walk-next n count left k pos l) ∙ is) in
-    let two = followed (block n count k pos (length l) (window pos l)) _ f one.1 in
+pub walked : (n left from pos : ℕ) (l : List ℕ) (f : Found) → pos ≤ length l → walk n left from pos l ≡ Some f → Walked n from pos (length l) f left
+unfolding walk
+walked n zero from pos l f within is =
+    let end = opened _ _ f is in
+    subst (λ f. Walked n from pos (length l) f 0) (some-same _ f end.1)
+      (record { chain = (eqb-eq-true_iff from n).0 end.0; ordered = refl; within = within; sane = tt; many = refl })
+walked n (suc left) from pos l f within is =
+    let one = opened _ _ f (sym (walk-next n left from pos l) ∙ is) in
+    let two = followed (block n from pos (length l) (window pos l)) _ f one.1 in
     let b = two.0 in
-    let three = behind-is [ b ] (walk n count left (k + 1) (b.at + b.size) l) f two.2 in
+    let three = behind-is [ b ] (walk n left (from + b.length) (b.at + b.size) l) f two.2 in
     let g = three.0 in
-    let placed = block-placed n count k pos (length l) (window pos l) b (omega (length-take 32 (drop pos l), length-drop pos l)) within two.1 in
-    let grow = from-next n count k lt le in
-    let rest = walked n count left (k + 1) (b.at + b.size) l g lt le small (omega e) placed.inside three.1 in
-    let up : from_k n count k + b.length ≡ from_k n count (k + 1) = omega (placed.whole, grow.0) in
-    subst (λ f. Walked n count k pos (length l) f (suc left)) three.2
+    let placed = block-placed n from pos (length l) (window pos l) b (omega (length-take 32 (drop pos l), length-drop pos l)) within two.1 in
+    let rest = walked n left (from + b.length) (b.at + b.size) l g placed.inside three.1 in
+    subst (λ f. Walked n from pos (length l) f (suc left)) three.2
       (record {
-        chain = (placed.from, subst (λ a. Chain a g.blocks (from_k n count count)) (sym up) rest.chain);
+        chain = (placed.begins, rest.chain);
         ordered = (placed.after, rest.ordered);
         within = rest.within;
-        sane = ((omega (placed.whole, grow.0), omega (placed.whole, grow.1, small), placed.size, placed.inside, placed.mib, placed.claim, placed.packed), rest.sane);
+        sane = ((placed.some, placed.few, placed.size, placed.inside, placed.mib, placed.claim, placed.packed), rest.sane);
         many = omega rest.many;
       })
 
@@ -105,7 +81,7 @@ record Steps (l : List ℕ) (t : Table) : Type 0 where
   f : Found
   first : head (window 0 l) ≡ Some h
   room : h.count ≤ length l / 6
-  blocks : walk h.n h.count h.count 0 h.pos l ≡ Some f
+  blocks : walk h.n h.count 0 h.pos l ≡ Some f
   shut : closes (drop f.pos l) (checked f.blocks) ≡ true
   same : record { n = h.n; blocks = f.blocks } ≡ t
 
@@ -115,7 +91,7 @@ steps-of l t e =
     let one = followed (head (window 0 l)) _ t e in
     let h = one.0 in
     let two = opened _ _ t one.2 in
-    let three = followed (walk h.n h.count h.count 0 h.pos l) (closed h.n l) t two.1 in
+    let three = followed (walk h.n h.count 0 h.pos l) (closed h.n l) t two.1 in
     let four' = opened _ _ t three.2 in
     record {
       h = h; f = three.0; first = one.1; room = (leb-eq-true_iff h.count (length l / 6)).0 two.0; blocks = three.1; shut = four'.0;
@@ -124,16 +100,15 @@ steps-of l t e =
 
 -- What the head's numbers have to be.
 pub head-fine : (w : List ℕ) (h : Head) → head w ≡ Some h →
-    (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × ((h.n - 1) / h.count < 67108864) × (4 ≤ length w)
+    (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × (4 ≤ length w)
 head-fine w h e =
     let one = opened _ _ h e in
     let two = opened _ _ h one.1 in
     let is = some-same _ h two.1 in
     let a = and-both _ _ two.0 in
     let b = and-both _ _ a.1 in
-    let c = and-both _ _ b.1 in
-    subst (λ h. (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × ((h.n - 1) / h.count < 67108864) × (4 ≤ length w)) is
-      ((leb-eq-true_iff _ _).0 a.0, (leb-eq-true_iff _ _).0 b.0, (ltb-eq-true_iff _ _).0 c.0, (ltb-eq-true_iff _ _).0 c.1,
+    subst (λ h. (2 ≤ h.count) × (h.count ≤ h.n) × (h.n < 9223372036854775808) × (4 ≤ length w)) is
+      ((leb-eq-true_iff _ _).0 a.0, (leb-eq-true_iff _ _).0 b.0, (ltb-eq-true_iff _ _).0 b.1,
        (leb-eq-true_iff _ _).0 (and-both _ _ one.0).0)
 
 four-left : (w s : List ℕ) → closes w s ≡ true → length w ≡ 4
@@ -148,7 +123,7 @@ pub record Whole (l : List ℕ) (t : Table) : Type 0 where
   pub end : ℕ
   pub ordered : Ordered start t.blocks end
   pub last : end + 4 ≡ length l
-  -- Each has a byte at least and 64 MiB at most, lies inside the packed file, and takes 1 TiB of memory at most.
+  -- Each has a byte at least and 512 MiB at most, lies inside the packed file, and takes 1 TiB of memory at most.
   pub sane : Each (Sane (length l)) t.blocks
 
 pub accepted : (l : List ℕ) (t : Table) → table l ≡ Some t → Whole l t
@@ -158,10 +133,10 @@ accepted l t e =
     let f = s.f in
     let fine = head-fine (window 0 l) h s.first in
     let inside : h.pos ≤ length l = omega (head-placed (window 0 l) h s.first, length-take 32 (drop 0 l), length-drop 0 l) in
-    let w = walked h.n h.count h.count 0 h.pos l f (omega fine.0) fine.1 fine.3 omega inside s.blocks in
+    let w = walked h.n h.count 0 h.pos l f inside s.blocks in
     subst (Whole l) s.same
       (record {
-        covers = subst (λ z. Chain 0 f.blocks z) (from-last h.n h.count (omega fine.0)) (subst (λ a. Chain a f.blocks (from_k h.n h.count h.count)) (from-first h.n h.count) w.chain);
+        covers = w.chain;
         start = h.pos;
         end = f.pos;
         ordered = w.ordered;
@@ -244,18 +219,18 @@ heads-cut m l lt =
     three a b c = record { size = a.v; mib = b.v; inner = a.used + b.used; whole = c.v; next = a.used + b.used + c.used }
 
 -- What `block` makes of the numbers, of the window's length and of the checksum.
-abbrev pub judge : ℕ → ℕ → ℕ → ℕ → ℕ → Heads → ℕ → ℕ → Option Block
-judge n count k pos len h lw sum =
+abbrev pub judge : ℕ → ℕ → ℕ → ℕ → Heads → ℕ → ℕ → Option Block
+judge n from pos len h lw sum =
     when (leb 5 h.size && ltb h.size 9223372036854775808)
       (when (leb h.mib 1048576)
         (when (leb h.size (len - (pos + h.inner)))
           (when (leb h.size (h.whole + 1048576))
-            (when (eqb h.whole (from_k n count (k + 1) - from_k n count k))
+            (when (leb 1 h.whole && (leb h.whole 536870912 && leb h.whole (n - from)))
               (when (leb 4 (lw - h.next))
                 (when (claims h.mib h.whole)
                   (Some
                     (record {
-                      from = from_k n count k;
+                      from = from;
                       length = h.whole;
                       at = pos + h.inner;
                       size = h.size;
@@ -263,9 +238,9 @@ judge n count k pos len h lw sum =
                       mib = h.mib;
                     }))))))))
 
-judge-more : (n count k pos len len' : ℕ) (h : Heads) (lw lw' sum : ℕ) (b : Block) → len ≤ len' → lw ≤ lw' →
-    judge n count k pos len h lw sum ≡ Some b → (h.next + 4 ≤ lw) × (judge n count k pos len' h lw' sum ≡ Some b)
-judge-more n count k pos len len' h lw lw' sum b le lwe e =
+judge-more : (n from pos len len' : ℕ) (h : Heads) (lw lw' sum : ℕ) (b : Block) → len ≤ len' → lw ≤ lw' →
+    judge n from pos len h lw sum ≡ Some b → (h.next + 4 ≤ lw) × (judge n from pos len' h lw' sum ≡ Some b)
+judge-more n from pos len len' h lw lw' sum b le lwe e =
     let one = opened _ _ b e in
     let small = opened _ _ b one.1 in
     let two = opened _ _ b small.1 in
@@ -284,14 +259,14 @@ judge-more n count k pos len len' h lw lw' sum b le lwe e =
        ∙ four'.1)
 
 -- A block that is accepted at the end of a cut file is accepted in the whole file too, as the same block.
-block-cut : (n count k pos m len len' : ℕ) (v : List ℕ) (b : Block) → len ≤ len' → block n count k pos len (take m v) ≡ Some b →
-    block n count k pos len' v ≡ Some b
-block-cut n count k pos m len len' v b le e =
+block-cut : (n from pos m len len' : ℕ) (v : List ℕ) (b : Block) → len ≤ len' → block n from pos len (take m v) ≡ Some b →
+    block n from pos len' v ≡ Some b
+block-cut n from pos m len len' v b le e =
     let w = take m v in
     let h = heads w in
-    let more = judge-more n count k pos len len' h (length w) (length v) (four w h.next) b le (omega (length-take m v)) e in
-    ap (λ h. judge n count k pos len' h (length v) (four v h.next)) (sym (heads-cut m v (omega more.0)))
-      ∙ ap (judge n count k pos len' h (length v)) (sym (four-cut m h.next v more.0))
+    let more = judge-more n from pos len len' h (length w) (length v) (four w h.next) b le (omega (length-take m v)) e in
+    ap (λ h. judge n from pos len' h (length v) (four v h.next)) (sym (heads-cut m v (omega more.0)))
+      ∙ ap (judge n from pos len' h (length v)) (sym (four-cut m h.next v more.0))
       ∙ more.1
 
 window-cut : (pos m : ℕ) (l : List ℕ) → window pos (take m l) ≡ take (m - pos) (window pos l)
@@ -301,22 +276,23 @@ window-cut pos m l =
       ∙ ap (λ n. take n (drop pos l)) (let e : min 32 (m - pos) ≡ min (m - pos) 32 = omega in e)
       ∙ sym (take-take (m - pos) 32 (drop pos l))
 
-walk-cut : (n count left k pos m : ℕ) (l : List ℕ) (f : Found) → walk n count left k pos (take m l) ≡ Some f → walk n count left k pos l ≡ Some f
-walk-cut n count zero k pos m l f e = walk-stop n count k pos l ∙ sym (walk-stop n count k pos (take m l)) ∙ e
-walk-cut n count (suc left) k pos m l f e =
-    let one = opened _ _ f (sym (walk-next n count left k pos (take m l)) ∙ e) in
-    let two = followed (block n count k pos (length (take m l)) (window pos (take m l))) _ f one.1 in
+walk-cut : (n left from pos m : ℕ) (l : List ℕ) (f : Found) → walk n left from pos (take m l) ≡ Some f → walk n left from pos l ≡ Some f
+unfolding walk
+walk-cut n zero from pos m l f e = e
+walk-cut n (suc left) from pos m l f e =
+    let one = opened _ _ f (sym (walk-next n left from pos (take m l)) ∙ e) in
+    let two = followed (block n from pos (length (take m l)) (window pos (take m l))) _ f one.1 in
     let b = two.0 in
-    let three = behind-is [ b ] (walk n count left (k + 1) (b.at + b.size) (take m l)) f two.2 in
+    let three = behind-is [ b ] (walk n left (from + b.length) (b.at + b.size) (take m l)) f two.2 in
     let g = three.0 in
     let room : 6 ≤ length (take m l) - pos = (leb-eq-true_iff 6 (length (take m l) - pos)).0 one.0 in
-    let same : block n count k pos (length l) (window pos l) ≡ Some b =
-          block-cut n count k pos (m - pos) (length (take m l)) (length l) (window pos l) b (omega (length-take m l))
-            (subst (λ w. block n count k pos (length (take m l)) w ≡ Some b) (window-cut pos m l) two.1) in
-    walk-next n count left k pos l
+    let same : block n from pos (length l) (window pos l) ≡ Some b =
+          block-cut n from pos (m - pos) (length (take m l)) (length l) (window pos l) b (omega (length-take m l))
+            (subst (λ w. block n from pos (length (take m l)) w ≡ Some b) (window-cut pos m l) two.1) in
+    walk-next n left from pos l
       ∙ when-true _ _ ((leb-eq-true_iff 6 (length l - pos)).1 (omega (room, length-take m l)))
-      ∙ ap (λ x. follow x (λ b. behind [ b ] (walk n count left (k + 1) (b.at + b.size) l))) same
-      ∙ ap (behind [ b ]) (walk-cut n count left (k + 1) (b.at + b.size) m l g three.1)
+      ∙ ap (λ x. follow x (λ b. behind [ b ] (walk n left (from + b.length) (b.at + b.size) l))) same
+      ∙ ap (behind [ b ]) (walk-cut n left (from + b.length) (b.at + b.size) m l g three.1)
       ∙ ap Some three.2
 
 pub num-used : (f s : ℕ) (l : List ℕ) → (num f s l).used ≤ f
@@ -387,11 +363,11 @@ one-end m l t lt e =
     let fine = head-fine (window 0 (take m l)) h s.first in
     let inside : h.pos ≤ length (take m l) =
           omega (head-placed (window 0 (take m l)) h s.first, length-take 32 (drop 0 (take m l)), length-drop 0 (take m l)) in
-    let w = walked h.n h.count h.count 0 h.pos (take m l) f (omega fine.0) fine.1 fine.3 omega inside s.blocks in
+    let w = walked h.n h.count 0 h.pos (take m l) f inside s.blocks in
     let end : f.pos + 4 ≡ length (take m l) = omega (four-left (drop f.pos (take m l)) (checked f.blocks) s.shut, length-drop f.pos (take m l), w.within) in
     let before = ordered-le h.pos f.blocks f.pos w.ordered in
     let hd = head-cut m l h s.first (omega (before, end)) in
-    let wk = walk-cut h.n h.count h.count 0 h.pos m l f s.blocks in
+    let wk = walk-cut h.n h.count 0 h.pos m l f s.blocks in
     table-is l h hd
       ∙ ap (λ x. when (leb h.count (length l / 6)) (follow x (closed h.n l))) wk
       ∙ ap (when (leb h.count (length l / 6)))

@@ -3,6 +3,7 @@
 // place, with the right window, the transform shows it: every coefficient falls on a multiple of its
 // step. This finds the blocks from the samples alone, then the curves and the whole numbers.
 #pragma once
+#include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -117,16 +118,44 @@ static void lap_init(void) {
     LAP = T;
 }
 
+// One number in all lanes, the smaller of two, and where a is the larger one it instead of b. What compares or spreads 64 bytes is written out in halves for a processor that has only 32,
+// as the compiler would take it apart number by number.
+#if defined(__AVX2__) && !defined(__AVX512F__)
+static inline __m256 lp_half(vf v, int k) { union { vf v; __m256 h[2]; } u; u.v = v; return u.h[k]; }
+static inline vf lp_two(__m256 a, __m256 b) { union { vf v; __m256 h[2]; } u; u.h[0] = a; u.h[1] = b; return u.v; }
+static inline vf lp_all(float v) { const __m256 a = _mm256_set1_ps(v); return lp_two(a, a); }
+static inline vf lp_min(vf a, vf b) { return lp_two(_mm256_min_ps(lp_half(a, 0), lp_half(b, 0)), _mm256_min_ps(lp_half(a, 1), lp_half(b, 1))); }
+static inline vf lp_more(vf a, vf b) { return lp_two(_mm256_max_ps(lp_half(a, 0), lp_half(b, 0)), _mm256_max_ps(lp_half(a, 1), lp_half(b, 1))); }
+static inline vi lp_near(vf a, float most) {                 // -1 where a lies between -most and most
+    #define F(k) _mm256_castps_si256(_mm256_and_ps(_mm256_cmp_ps(lp_half(a, k), _mm256_set1_ps(most), _CMP_LT_OQ), _mm256_cmp_ps(lp_half(a, k), _mm256_set1_ps(-most), _CMP_GT_OQ)))
+    union { vi v; __m256i h[2]; } u;
+    u.h[0] = F(0); u.h[1] = F(1);
+    return u.v;
+    #undef F
+}
+static inline vd lp_alld(double v) { union { vd v; __m256d h[2]; } u; u.h[0] = u.h[1] = _mm256_set1_pd(v); return u.v; }
+#define LP_V vf
+#define LP_D vd
+#else
+#define lp_all(v) (v)
+#define lp_alld(v) (v)
+#define LP_V float
+#define LP_D double
+static inline vf lp_min(vf a, vf b) { vi m = a < b; return (vf)(((vi)a & m) | ((vi)b & ~m)); }
+static inline vf lp_more(vf a, vf b) { vi m = a > b; return (vf)(((vi)a & m) | ((vi)b & ~m)); }
+static inline vi lp_near(vf a, float most) { return (vi)(a < most) & (vi)(a > -most); }
+#endif
+
 // The DCT-IV of M values in each lane, by a complex FFT of M / 2; its own inverse.
-#define DCT4(NAME, V, S, TC, TW, WR, WI)                                                               \
+#define DCT4(NAME, V, S, B, ALL, TC, TW, WR, WI)                                                            \
     static void NAME(V *u, int t) {                                                                    \
         const LapTab *T = LAP;                                                                         \
         int M = lp_m(t), H = M / 2;                                                                    \
         V re[512], im[512];                                                                            \
-        const S g = (S)sqrt(2.0 / M);                                                                  \
+        const B g = ALL((S)sqrt(2.0 / M));                                                                \
         for (int n = 0; n < H; n++) {                                                                  \
             V a = u[2 * n], b = u[M - 1 - 2 * n];                                                      \
-            S c = T->TC[t][n], s = T->TW[t][n];                                                        \
+            B c = ALL(T->TC[t][n]), s = ALL(T->TW[t][n]);                                                        \
             int r = T->rev[t][n];                                                                      \
             re[r] = (a * c - b * s) * g; im[r] = (a * s + b * c) * g;                                  \
         }                                                                                              \
@@ -140,7 +169,7 @@ static void lap_init(void) {
         }                                                                                              \
         for (; h < H; h *= 4)                                                                          \
             for (int k = 0; k < h; k++) {                                                              \
-                S w1r = T->WR[h + k], w1i = T->WI[h + k], w2r = T->WR[2 * h + k], w2i = T->WI[2 * h + k]; \
+                B w1r = ALL(T->WR[h + k]), w1i = ALL(T->WI[h + k]), w2r = ALL(T->WR[2 * h + k]), w2i = ALL(T->WI[2 * h + k]); \
                 for (int i = k; i < H; i += 4 * h) {                                                   \
                     V ar = re[i], ai = im[i], br = re[i + h], bi = im[i + h];                          \
                     V cr = re[i + 2 * h], ci = im[i + 2 * h], dr = re[i + 3 * h], di = im[i + 3 * h];  \
@@ -155,18 +184,32 @@ static void lap_init(void) {
                 }                                                                                      \
             }                                                                                          \
         for (int k = 0; k < H; k++) {                                                                  \
-            S c = T->TC[t][k], s = T->TW[t][k];                                                        \
+            B c = ALL(T->TC[t][k]), s = ALL(T->TW[t][k]);                                                        \
             u[2 * k] = re[k] * c - im[k] * s;                                                          \
             u[M - 1 - 2 * k] = -(re[k] * s + im[k] * c);                                               \
         }                                                                                              \
     }
-DCT4(dct4f, vf, float, tcf, twf, wf, wfi)
-DCT4(dct4d, vd, double, tcd, twd, wd, wdi)
+DCT4(dct4f, vf, float, LP_V, lp_all, tcf, twf, wf, wfi)
+DCT4(dct4d, vd, double, LP_D, lp_alld, tcd, twd, wd, wdi)
 
 // Turns 16 rows of 16 floats, `stride` apart, into columns.
 static inline void lp_turn(const float *in, int stride, vf *out) {
     vf a[LPF], b[LPF];
     for (int i = 0; i < LPF; i++) memcpy(&a[i], in + (int64_t)i * stride, sizeof(vf));
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    // four squares of 8 by 8
+    for (int c = 0; c < 2; c++) for (int r = 0; r < 2; r++) {
+        __m256 x[8], y[8];
+        for (int i = 0; i < 8; i++) x[i] = lp_half(a[8 * r + i], c);
+        for (int i = 0; i < 4; i++) { y[2 * i] = _mm256_unpacklo_ps(x[2 * i], x[2 * i + 1]); y[2 * i + 1] = _mm256_unpackhi_ps(x[2 * i], x[2 * i + 1]); }
+        for (int i = 0; i < 8; i += 4) {
+            x[i] = _mm256_shuffle_ps(y[i], y[i + 2], 0x44); x[i + 1] = _mm256_shuffle_ps(y[i], y[i + 2], 0xee);
+            x[i + 2] = _mm256_shuffle_ps(y[i + 1], y[i + 3], 0x44); x[i + 3] = _mm256_shuffle_ps(y[i + 1], y[i + 3], 0xee);
+        }
+        for (int i = 0; i < 4; i++) { _mm256_store_ps((float *)&b[8 * c + i] + 8 * r, _mm256_permute2f128_ps(x[i], x[i + 4], 0x20)); _mm256_store_ps((float *)&b[8 * c + 4 + i] + 8 * r, _mm256_permute2f128_ps(x[i], x[i + 4], 0x31)); }
+    }
+    for (int i = 0; i < LPF; i++) out[i] = b[i];
+#else
     static const vi lo = {0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23};
     static const vi hi = {8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
     for (int pass = 0; pass < 2; pass++) {   // four perfect shuffles
@@ -174,6 +217,7 @@ static inline void lp_turn(const float *in, int stride, vf *out) {
         for (int i = 0; i < 8; i++) { a[2 * i] = __builtin_shuffle(b[i], b[i + 8], lo); a[2 * i + 1] = __builtin_shuffle(b[i], b[i + 8], hi); }
     }
     for (int i = 0; i < LPF; i++) out[i] = a[i];
+#endif
 }
 
 // The coefficients of the blocks of type t centered at x[at[i]], each lane its own; x must reach far
@@ -205,7 +249,6 @@ static inline vf lp_logv(vf x) {
     vf e = __builtin_convertvector((i >> 23) - 127, vf), m = (vf)((i & 0x7fffff) | 0x3f800000);
     return (e + (m - 1) * (1 + (m - 2) * ((-0.0832578f * m + 0.4108875f) * m - 0.7686505f))) * 0.693147f;
 }
-static inline vf lp_min(vf a, vf b) { vi m = a < b; return (vf)(((vi)a & m) | ((vi)b & ~m)); }
 static inline float lp_max(vf a) { float m = a[0]; for (int i = 1; i < LPF; i++) m = a[i] > m ? a[i] : m; return m; }
 
 static inline int lap_level(float step, float base) { return (int)(log2f(step / base) * 11.00955f); }   // 256 / 7 log10(2)
@@ -218,24 +261,25 @@ static inline float lap_best(const float *a, int n, int t, float sum, float most
     const float base = LAP->sst[t][16], lam = sum / (float)n + 0.3f;
     int i0 = lap_level(low, base), i1 = lap_level(most * 1.05f, base) + 1;
     i0 = i0 < 0 ? 0 : i0; i1 = i1 > 255 ? 255 : i1;
+    const LP_V lam8 = lp_all(lam);
     vf best = (vf){0} - 1e9f;
     for (int i = i0; i <= i1; i += LPF) {
         vf in, u;
         memcpy(&in, LAP->sin[t] + 16 + i, sizeof in);
-        u = lam * in;
-        const vf inv = 1 / (u + 0.15f), all = (float)n * (0.285f - lp_logv(1 + 2 * u));   // 0.285 = -log(0.3 sqrt(2 pi))
+        u = lam8 * in;
+        const vf inv = 1 / (u + 0.15f), all = lp_all((float)n) * (0.285f - lp_logv(1 + 2 * u));   // 0.285 = -log(0.3 sqrt(2 pi))
         for (int s = 0; s < ns; s++) {
             vf ll = all;
             for (int j = 0; j < n; j++) {
+                const LP_V aj = lp_all(a[j]);
                 int at = 16 + i + (ns > 1 ? ((slopes[s] * j + 32) >> 3) - 4 : 0);
                 vf st;
                 memcpy(&st, LAP->sst[t] + at, sizeof st); memcpy(&in, LAP->sin[t] + at, sizeof in);
-                vf q = __builtin_convertvector(__builtin_convertvector(a[j] * in + 0.5f, vi), vf), d = a[j] - q * st;
+                vf q = __builtin_convertvector(__builtin_convertvector(aj * in + 0.5f, vi), vf), d = aj - q * st;
                 vf e = d * d * (0.5f / (0.3f * 0.3f));
-                ll -= lp_min(e, 5.7f + 0.05f * e) + (ns > 1 ? q / (lam * in + 0.15f) : q * inv);
+                ll -= lp_min(e, 5.7f + 0.05f * e) + (ns > 1 ? q / (lam8 * in + 0.15f) : q * inv);
             }
-            vi m = ll > best;
-            best = (vf)(((vi)ll & m) | ((vi)best & ~m));
+            best = lp_more(ll, best);
         }
     }
     return lp_max(best) + (float)n * lp_log(2 * lam) + sum / lam;
@@ -368,7 +412,7 @@ static int64_t lap_sync(const float *x, int64_t n, int64_t b, float *sign) {
         for (int i = 0; i < LPF; i++) { c[i] = b + o + i; one[i] = 1; }
         lap_forward(x, c, 1, one, one, u);
         vi z = {0};
-        for (int k = 0; k < LP_LONG; k++) z -= (vi)(u[k] < 0.8f) & (vi)(u[k] > -0.8f);
+        for (int k = 0; k < LP_LONG; k++) z -= lp_near(u[k], 0.8f);
         for (int i = 0; i < LPF; i++) { zero[o + i] = z[i]; hist[z[i]]++; }
         for (int k = 16; k < LP_LONG; k += 16 * SKIP) {          // only the bands that count below
             vf q[LPF];
@@ -514,6 +558,58 @@ static int lap_lines(LapFit *f, int lo, int x0, int y0, int x1, int e0, int stop
         bys[i] = (int16_t)(d < 0 ? -b : b);
         frs[i] = (uint16_t)(int)((float)(ad - b * (x1 - x0)) * inv * 65536 + 0.995f);
     }
+#if defined(__AVX2__) && !defined(__AVX512BW__)
+    // With vectors of 32 bytes. The lines are sorted, and 16 neighbors are never more than 31 levels apart: so 32 bytes from the first one's level on hold what all of them ask for.
+    // Each vector has 8 lines, then the 8 that come 16 later, as the processor packs and unpacks within halves.
+    (void)fr; (void)ac; (void)v; (void)sum; (void)by; (void)sg;
+    #define LP_EIGHTS(x, i) _mm256_loadu2_m128i((const __m128i *)((x) + (i) + 16), (const __m128i *)((x) + (i)))
+    __m256i B[4], S[4], R[4], C[4], Y[4], Z[4];
+    for (int h = 0; h < 4; h++) {
+        const int i = 32 * (h >> 1) + 8 * (h & 1);
+        B[h] = LP_EIGHTS(bys, i); S[h] = LP_EIGHTS(sgs, i); R[h] = LP_EIGHTS(frs, i); C[h] = Z[h] = _mm256_setzero_si256(); Y[h] = _mm256_set1_epi16((short)(y0 - lo));
+    }
+    #undef LP_EIGHTS
+    for (int k = 0; k < L;) {
+        int by4 = x0 + k < LP_NEAR ? 2 : x0 + k < 128 ? 3 : 4, e = (((x0 + k) >> by4) + 1) << by4;   // up to the next check
+        e = e - x0 < L ? e - x0 : L;
+        for (; k < e; k++) {
+            const uint8_t *const F = f->F[x0 + k];
+#pragma GCC unroll 2
+            for (int h = 0; h < 4; h += 2) {
+                const uint8_t *const F0 = F + (uint8_t)_mm256_extract_epi16(Y[h], 0), *const F1 = F + (uint8_t)_mm256_extract_epi16(Y[h], 8);
+                const __m256i at = _mm256_sub_epi8(_mm256_packus_epi16(Y[h], Y[h + 1]), _mm256_shuffle_epi8(Y[h], _mm256_setzero_si256()));
+                const __m256i c = _mm256_blendv_epi8(_mm256_shuffle_epi8(_mm256_loadu2_m128i((const __m128i *)F1, (const __m128i *)F0), at),
+                    _mm256_shuffle_epi8(_mm256_loadu2_m128i((const __m128i *)(F1 + 16), (const __m128i *)(F0 + 16)), at), _mm256_slli_epi16(at, 3));
+                Z[h] = _mm256_adds_epu16(Z[h], _mm256_unpacklo_epi8(c, _mm256_setzero_si256())); Z[h + 1] = _mm256_adds_epu16(Z[h + 1], _mm256_unpackhi_epi8(c, _mm256_setzero_si256()));
+            }
+#pragma GCC unroll 4
+            for (int h = 0; h < 4; h++) {
+                C[h] = _mm256_add_epi16(C[h], R[h]);
+                const __m256i stays = _mm256_cmpeq_epi16(_mm256_min_epu16(C[h], R[h]), R[h]);        // no carry
+                Y[h] = _mm256_add_epi16(Y[h], _mm256_add_epi16(B[h], _mm256_andnot_si256(stays, S[h])));
+            }
+        }
+        if (k < L) {
+            const __m256i m = _mm256_min_epu16(_mm256_min_epu16(Z[0], Z[1]), _mm256_min_epu16(Z[2], Z[3]));
+            const uint16_t least = (uint16_t)_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_min_epu16(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1))));
+            int32_t *g = &f->G[(x0 + k) >> 2];
+            const int32_t here = was + least, was_g = *g;
+            *g = here < was_g ? here : was_g;
+            if (here > was_g + LP_DEAD * 7) return -k;
+        }
+    }
+    int32_t least = 1 << 30;
+    for (int h = 0; h < 4; h++) {
+        uint16_t z[16];
+        memcpy(z, &Z[h], 32);
+        for (int i = 0; i < 16; i++) {
+            int32_t *const to = &cost[32 * (h >> 1) + 8 * (h & 1) + (i & 7) + 16 * (i >> 3)];
+            *to = was + (z[i] == 65535 ? 1 << 28 : z[i]);
+            least = *to < least ? *to : least;
+        }
+    }
+    return least;
+#else
     memcpy(by, bys, 128); memcpy(sg, sgs, 128); memcpy(fr, frs, 128);
     for (int h = 0; h < 2; h++) { ac[h] = sum[h] = (vh){0}; v[h] = (vh){0} + (uint16_t)(y0 - lo); }
     static const vb even = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62,
@@ -551,6 +647,7 @@ static int lap_lines(LapFit *f, int lo, int x0, int y0, int x1, int e0, int stop
         least = cost[32 * h + i] < least ? cost[32 * h + i] : least;
     }
     return least;
+#endif
 }
 
 // How far the coefficients are from the curve's lattice: 0.083, from the rounding, when it is right.
@@ -587,7 +684,8 @@ static int lap_curve(const float *c, int t, LapFit *f, int16_t *y) {
         for (int i = 0; i < LP_LEVELS; i += LPF) {
             vf vs, vi_;
             memcpy(&vs, st + i, sizeof vs); memcpy(&vi_, in + i, sizeof vi_);
-            vf u = l * vi_, q = __builtin_convertvector(__builtin_convertvector(ak * vi_ + 0.5f, vi), vf), d = ak - q * vs;
+            const LP_V A = lp_all(ak);
+            vf u = lp_all(l) * vi_, q = __builtin_convertvector(__builtin_convertvector(A * vi_ + 0.5f, vi), vf), d = A - q * vs;
             vf v = 7 * (lp_logv(1 + 2 * u) + lp_min(q / (u + 0.15f), (vf){0} + 11) + lp_min(d * d * (0.5f / (0.3f * 0.3f)), (vf){0} + 20)) + 0.5f;
             vq w = __builtin_convertvector(__builtin_convertvector(lp_min(v, (vf){0} + 255), vi), vq);
             memcpy(F + i, &w, sizeof w);

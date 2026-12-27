@@ -1,0 +1,464 @@
+//! Finds the columns of a table that were computed from others and rounded (`dv_search` of prototype/fast/derive.h does more for that). For each set of up to three columns, polynomials of these
+//! are fitted to all others at once. Then the column that this saves most is taken, and the next one, as long as none depends on itself.
+
+use derived::{basis, says, Derived};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use super::{against, best_weights, dot, halfway, less, logarithm, number, products, put, root, size, solved, times, Real, HALF, ONE};
+use waves::{at, float, whole};
+
+/// So many rows are looked at for the search, and so many to fit what was found.
+const FEW: usize = 512;
+const MANY: usize = 4096;
+/// So many columns can be searched, and sets of three among fewer.
+const MOST: usize = 32;
+const MOST_THREE: usize = 18;
+
+const CLOSE: u64 = 0x3e112e0be826d695; // 1e-9
+const FLAT: u64 = 0x3f8c71c71c71c71c; // 1 / 72
+const ROOM: u64 = 0x4031145a1cac0831; // 17.0795: the bits of a number that is spread by s are half the logarithm of s * s times this
+const FULL: u64 = 0x3ff6c5cd7b900aec; // and a little more for whole numbers
+
+/// What a column is like by itself.
+#[derive(Clone, Copy)]
+struct Column {
+    alone: Real, // how many bits a number takes
+    mid: u32, // the middle of its numbers, and 1 / half of what lies between them, as the bits of floats of 4 bytes
+    inv: u32,
+    changes: bool,
+}
+
+/// Columns that others may be computed from, and what each other column then takes.
+#[derive(Drop)]
+struct Set {
+    of: Vec<u8>,
+    bits: Vec<Real>,
+}
+
+fn narrow(x: Real) -> u32 {
+    let f: MaybeNan<f32> = FloatCast::cast(x);
+    f.to_bits()
+}
+
+fn wide(bits: u32) -> Real {
+    FloatCast::cast(MaybeNan::<f32>::new(f32::from_bits(bits)))
+}
+
+/// So many places, all over the rows.
+fn places(rows: usize, many: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for i in 0..many {
+        let k = (i as u128).wrapping_mul(rows.saturating_sub(3) as u128) / (if many > 0 { many as u128 } else { 1 });
+        out.push(((k % 1073741824) as usize).saturating_add(2));
+    }
+    out
+}
+
+/// How many bits whole numbers take whose squares have this mean.
+fn spread(square: Real) -> Real {
+    logarithm(square * float(ROOM) + float(FULL)) * float(HALF)
+}
+
+/// The same for numbers of which some are far from the others. `off` says how far each is from what was expected.
+fn heavy(off: &[i64]) -> Real {
+    let mut sum = float(0);
+    for i in 0..off.len() {
+        sum = sum + logarithm(float(ONE) + whole(2) * size(whole(off[i])));
+    }
+    let mean = sum / whole(if off.len() > 0 && off.len() < 65536 { off.len() as i64 } else { 1 });
+    mean + if less(mean, whole(2)) { mean } else { whole(2) }
+}
+
+/// The numbers x less what the two before them say, in one of three ways.
+fn steps(x: &[i64], at: &[usize], middle: i64, way: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for i in 0..at.len() {
+        let t = at[i];
+        let v = number(x, t);
+        let one = number(x, t.saturating_sub(1));
+        let two = number(x, t.saturating_sub(2));
+        out.push(if way == 0 {
+            v.wrapping_sub(middle)
+        } else if way == 1 {
+            v.wrapping_sub(one)
+        } else {
+            v.wrapping_sub(one).wrapping_sub(one.wrapping_sub(two))
+        });
+    }
+    out
+}
+
+fn column(x: &[i64], at: &[usize]) -> Column {
+    let mut s: Vec<i64> = Vec::new();
+    for i in 0..at.len() {
+        s.push(number(x, at[i]));
+    }
+    s.sort_unstable();
+    let n = s.len();
+    let middle = number(&s, n / 2);
+    // without what lies far outside
+    let mut low = number(&s, n / 64);
+    let mut high = number(&s, n - n / 64 - if n > 0 { 1 } else { 0 });
+    let more = high.saturating_sub(low);
+    let least = low.saturating_sub(more);
+    let most = high.saturating_add(more);
+    for i in 0..s.len() {
+        if s[i] >= least && s[i] < low {
+            low = s[i];
+        }
+        if s[i] <= most && s[i] > high {
+            high = s[i];
+        }
+    }
+    let mut alone = whole(64);
+    for way in 0..3 {
+        let b = heavy(&steps(x, at, middle, way));
+        if less(b, alone) {
+            alone = b;
+        }
+    }
+    let half = (whole(high) - whole(low)) * float(HALF);
+    Column { alone, mid: narrow((whole(low) + whole(high)) * float(HALF)), inv: narrow(float(ONE) / half), changes: high.saturating_sub(low) >= 4 }
+}
+
+/// The numbers of all columns in one row.
+fn row(x: &[Vec<i64>], t: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for c in 0..x.len() {
+        out.push(number(&x[c], t));
+    }
+    out
+}
+
+fn column_at(all: &[Column], c: usize) -> Column {
+    if c < all.len() { all[c] } else { Column { alone: float(0), mid: 0, inv: 0, changes: false } }
+}
+
+/// A polynomial of these columns, still without weights.
+fn polynomial(all: &[Column], y: usize, of: &[u8], deg: usize) -> Derived {
+    let mut own: Vec<u8> = Vec::new();
+    let mut mid: Vec<u32> = Vec::new();
+    let mut inv: Vec<u32> = Vec::new();
+    for i in 0..of.len() {
+        let c = column_at(all, of[i] as usize);
+        own.push(of[i]);
+        mid.push(c.mid);
+        inv.push(c.inv);
+    }
+    Derived { y, deg, of: own, mid, inv, w: Vec::new() }
+}
+
+/// The polynomial's terms, a list for each with its value in all of these rows.
+fn inputs(d: &Derived, rows: &[Vec<i64>]) -> Vec<Vec<Real>> {
+    let mut out: Vec<Vec<Real>> = Vec::new();
+    if d.deg > 8 {
+        return out;
+    }
+    for t in 0..rows.len() {
+        let b = basis(d, &rows[t]);
+        if t == 0 {
+            for _ in 0..b.len() {
+                out.push(Vec::new());
+            }
+        }
+        for i in 0..out.len() {
+            if i < out.len() {
+                out[i].push(at(&b, i));
+            }
+        }
+    }
+    out
+}
+
+/// A column's numbers in these rows, less `off`.
+fn targets(rows: &[Vec<i64>], c: usize, off: i64) -> Vec<Real> {
+    let mut out: Vec<Real> = Vec::new();
+    for t in 0..rows.len() {
+        out.push(whole(number(&rows[t], c).wrapping_sub(off)));
+    }
+    out
+}
+
+fn has(l: &[u8], c: usize) -> bool {
+    for i in 0..l.len() {
+        if l[i] as usize == c {
+            return true;
+        }
+    }
+    false
+}
+
+/// What each column takes if it is computed from these.
+fn set(all: &[Column], rows: &[Vec<i64>], y: &[Vec<Real>], of: Vec<u8>) -> Set {
+    let v = inputs(&polynomial(all, 0, &of, if of.len() == 1 { 7 } else if of.len() == 2 { 5 } else { 3 }), rows);
+    let l = root(&products(&v), v.len(), float(CLOSE), float(0));
+    let left = rows.len().saturating_sub(v.len());
+    let left = whole(if left > 0 && left < 65536 { left as i64 } else { 1 });
+    let mut bits: Vec<Real> = Vec::new();
+    for c in 0..y.len() {
+        if has(&of, c) || !column_at(all, c).changes {
+            bits.push(whole(64));
+            continue;
+        }
+        let r = halfway(&l, v.len(), &against(&v, &y[c]));
+        let rest = dot(&y[c], &y[c]) - dot(&r, &r);
+        bits.push(spread(if less(rest, float(0)) { float(0) } else { rest / left }) + whole(of.len() as i64 % 4) * float(FLAT) * whole(7));
+    }
+    Set { of, bits }
+}
+
+/// All sets of up to three columns that change.
+fn sets(all: &[Column], rows: &[Vec<i64>], y: &[Vec<Real>]) -> Vec<Set> {
+    let mut live: Vec<u8> = Vec::new();
+    for c in 0..all.len() {
+        if all[c].changes && c < MOST {
+            live.push(c as u8);
+        }
+    }
+    let mut out: Vec<Set> = Vec::new();
+    for a in 0..live.len() {
+        out.push(set(all, rows, y, vec![live[a]]));
+        for b in a + 1..live.len() {
+            out.push(set(all, rows, y, vec![live[a], live[b]]));
+            if live.len() <= MOST_THREE {
+                for c in b + 1..live.len() {
+                    out.push(set(all, rows, y, vec![live[a], live[b], live[c]]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mask(l: &[u32], c: usize) -> u32 {
+    if c < l.len() { l[c] } else { 0 }
+}
+
+fn bit(c: usize) -> u32 {
+    1 << (c % 32)
+}
+
+/// All columns that a set depends on, if `needs` says so for each column.
+fn behind(needs: &[u32], of: &[u8]) -> u32 {
+    let mut out = 0;
+    for i in 0..of.len() {
+        out = out | bit(of[i] as usize) | mask(needs, of[i] as usize);
+    }
+    out
+}
+
+/// Which set each column is computed from, or a number that no set has.
+fn chosen(all: &[Column], sets: &[Set]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut needs: Vec<u32> = Vec::new();
+    for _ in 0..all.len() {
+        out.push(usize::MAX);
+        needs.push(0);
+    }
+    for _ in 0..all.len() {
+        let mut most = float(0);
+        let mut best: Option<(usize, usize)> = None;
+        for s in 0..sets.len() {
+            let b = behind(&needs, &sets[s].of);
+            for c in 0..all.len() {
+                if c >= out.len() || out[c] != usize::MAX || b & bit(c) != 0 || !all[c].changes {
+                    continue;
+                }
+                let gain = all[c].alone - at(&sets[s].bits, c);
+                if less(most, gain) && less(float(ONE), gain) && less(all[c].alone, gain * whole(4)) {
+                    most = gain;
+                    best = Some((c, s));
+                }
+            }
+        }
+        let (c, s) = match best {
+            None => break,
+            Some(x) => x,
+        };
+        if c >= out.len() || s >= sets.len() || c >= needs.len() {
+            break;
+        }
+        out[c] = s;
+        let b = behind(&needs, &sets[s].of);
+        needs[c] = b;
+        for i in 0..needs.len() {
+            let own = mask(&needs, i);
+            if own & bit(c) != 0 && i < needs.len() {
+                needs[i] = own | b;
+            }
+        }
+    }
+    out
+}
+
+/// y less what the weights say of it.
+fn missed(v: &[Vec<Real>], y: &[Real], w: &[u32]) -> Vec<Real> {
+    let mut own: Vec<Real> = Vec::new();
+    for i in 0..w.len() {
+        own.push(wide(w[i]));
+    }
+    super::left(v, y, &own)
+}
+
+/// How far off half of them are, at most.
+fn typical(r: &[Real]) -> Real {
+    let mut s: Vec<i64> = Vec::new();
+    for i in 0..r.len() {
+        s.push(FloatCast::cast(size(r[i])));
+    }
+    s.sort_unstable();
+    whole(number(&s, s.len() / 2))
+}
+
+/// Fits the weights to these rows, without those that are far off, and says how many bits a number then takes.
+fn fit(d: &mut Derived, rows: &[Vec<i64>]) -> Real {
+    let v = inputs(d, rows);
+    let off = if rows.len() > 0 { number(&rows[rows.len() / 2], d.y) } else { 0 };
+    let y = targets(rows, d.y, 0);
+    let mut kept: Vec<Real> = Vec::new();
+    for _ in 0..rows.len() {
+        kept.push(float(ONE));
+    }
+    let mut bits = whole(64);
+    for _ in 0..3 {
+        let mut heard: Vec<Vec<Real>> = Vec::new();
+        for i in 0..v.len() {
+            heard.push(times(&v[i], &kept));
+        }
+        let mut w = solved(&root(&products(&heard), v.len(), float(CLOSE), float(0)), v.len(), &against(&heard, &targets(rows, d.y, off)));
+        let first = at(&w, 0) + whole(off);
+        put(&mut w, 0, first);
+        d.w = Vec::new();
+        for i in 0..w.len() {
+            d.w.push(narrow(w[i]));
+        }
+        let r = missed(&v, &y, &d.w);
+        let far = whole(6) * typical(&r) + float(ONE);
+        let mut sum = float(0);
+        let mut near: i64 = 0;
+        let mut out: i64 = 0;
+        kept = Vec::new();
+        for i in 0..r.len() {
+            if less(size(r[i]), far) {
+                sum = sum + r[i] * r[i];
+                near = near.saturating_add(1);
+                kept.push(float(ONE));
+            } else {
+                out = out.saturating_add(1);
+                kept.push(float(0));
+            }
+        }
+        if near == 0 {
+            return whole(64);
+        }
+        bits = spread(sum / whole(near)) + whole(16) * whole(out) / whole(near.saturating_add(out));
+        if out == 0 {
+            break;
+        }
+    }
+    bits
+}
+
+/// The best degree for a column that is computed from these, if that pays for the weights.
+fn worked(all: &[Column], rows: &[Vec<i64>], y: usize, of: &[u8], count: usize) -> Option<Derived> {
+    let mut best: Option<Derived> = None;
+    let many = whole((count % 1073741824) as i64);
+    let mut least = (column_at(all, y).alone - float(HALF)) * many;
+    let most = if of.len() == 1 { 9 } else if of.len() == 2 { 7 } else { 5 };
+    for deg in 1..most {
+        let mut d = polynomial(all, y, of, deg);
+        let bits = fit(&mut d, rows) * many + whole(32) * whole((d.w.len() % 4096) as i64);
+        if less(bits, least) {
+            least = bits;
+            best = Some(d);
+        }
+    }
+    best
+}
+
+fn copied(l: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(l);
+    out
+}
+
+/// The columns that follow from others, each behind those that it is computed from.
+pub fn find(x: &[Vec<i64>], rows: usize) -> Vec<Derived> {
+    let mut out: Vec<Derived> = Vec::new();
+    if x.len() < 3 || x.len() > MOST || rows < FEW * 4 {
+        return out;
+    }
+    let few = places(rows, FEW);
+    let mut all: Vec<Column> = Vec::new();
+    for c in 0..x.len() {
+        all.push(column(&x[c], &few));
+    }
+    // rows without anything odd in them
+    let mut plain: Vec<Vec<i64>> = Vec::new();
+    for i in 0..few.len() {
+        let r = row(x, few[i]);
+        let mut odd = false;
+        for c in 0..all.len() {
+            let z = (whole(number(&r, c)) - wide(all[c].mid)) * wide(all[c].inv);
+            odd = odd || all[c].changes && less(float(ONE) + float(FLAT), size(z));
+        }
+        if !odd {
+            plain.push(r);
+        }
+    }
+    if plain.len() < FEW / 2 {
+        return out;
+    }
+    let mut y: Vec<Vec<Real>> = Vec::new();
+    for c in 0..x.len() {
+        y.push(targets(&plain, c, FloatCast::cast(wide(column_at(&all, c).mid))));
+    }
+    let sets = sets(&all, &plain, &y);
+    let of = chosen(&all, &sets);
+    let mut some: Vec<Vec<i64>> = Vec::new();
+    let more = places(rows, if rows < MANY { rows } else { MANY });
+    for i in 0..more.len() {
+        some.push(row(x, more[i]));
+    }
+    // those whose columns are all known come first
+    let mut known: u32 = 0;
+    for c in 0..of.len() {
+        if of[c] >= sets.len() {
+            known = known | bit(c);
+        }
+    }
+    for _ in 0..of.len() {
+        for c in 0..of.len() {
+            let s = of[c];
+            if known & bit(c) != 0 || s >= sets.len() {
+                continue;
+            }
+            let mut ready = true;
+            for i in 0..sets[s].of.len() {
+                ready = ready && known & bit(sets[s].of[i] as usize) != 0;
+            }
+            if ready {
+                known = known | bit(c);
+                if let Some(d) = worked(&all, &some, c, &copied(&sets[s].of), rows) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What is left of the numbers of a column that was computed from the others.
+pub fn less_says(d: &Derived, x: &[Vec<i64>], rows: usize, m: u64) -> Vec<i64>
+    requires { (0 < m) × (m ≤ 4611686018427387904) }
+{
+    let mut out: Vec<i64> = Vec::new();
+    if d.deg > 8 {
+        return out;
+    }
+    for t in 0..rows {
+        let r = row(x, t);
+        out.push(samples::wrap(number(&r, d.y).wrapping_sub(says(d, &r)), m));
+    }
+    out
+}

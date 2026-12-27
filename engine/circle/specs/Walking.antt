@@ -1,0 +1,99 @@
+-- Walks from several rows at once, and what they are when put together: the walk from row 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.circle.specs use link, spot, unsort, walk
+from Rattle.circle.specs.Steps use apart, walk-next
+from Rattle.circle.types use Lane, Run
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, get_or, length, length-append, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, reverse_aux, reverse_aux-append, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A walk from row r that met `bytes` and came to row e: whoever has as many steps to go from r is there, with these in front.
+unfoldable pub Leads : List ℕ → ℕ → ℕ → List ℕ → ℕ → Type 0
+Leads t row r bytes e = (k : ℕ) (out : List ℕ) → walk t row (length bytes + k) r out ≡ walk t row k e (reverse_aux bytes out)
+
+-- For each byte of t, the row that it leads to.
+abbrev pub Linked : List ℕ → List ℕ → Type 0
+Linked t to = (length to ≡ length t) × ((i c : ℕ) → get_elem? t i ≡ Some c → get_or to i 0 ≡ link t i c)
+
+abbrev pub Ran : List ℕ → ℕ → ℕ → List (Option Run) → Type 0
+Ran t row apart runs = (m : ℕ) (run : Run) → get_elem? runs m ≡ Some (Some run) → Leads t row (m * apart) run.bytes run.end
+
+abbrev pub Goes : List ℕ → ℕ → ℕ → ℕ → Lane → Type 0
+Goes t row apart count l = l.mark < count → Leads t row (l.mark * apart) l.bytes l.r
+
+abbrev pub Going : List ℕ → ℕ → ℕ → ℕ → List Lane → Type 0
+Going t row apart count lanes = (w : ℕ) (l : Lane) → get_elem? lanes w ≡ Some l → Goes t row apart count l
+
+pub nowhere : (t : List ℕ) (row r : ℕ) → Leads t row r [] r
+unfolding Leads
+nowhere t row r k out = ap (λ k. walk t row k r out) omega
+
+pub further : (t : List ℕ) (row from r c : ℕ) (bytes : List ℕ) → Leads t row from bytes r → (r ≡ row → ⊥) → get_elem? t (spot row r) ≡ Some c →
+    Leads t row from (bytes ++ [ c ]) (link t (spot row r) c)
+unfolding Leads
+further t row from r c bytes so on is k out =
+    ap (λ k. walk t row k from out) (let e : length (bytes ++ [ c ]) + k ≡ length bytes + suc k = omega (length-append bytes [ c ]) in e)
+      ∙ so (suc k) out
+      ∙ walk-next t row k r (reverse_aux bytes out) c on is
+      ∙ ap (walk t row k (link t (spot row r) c)) (sym (reverse_aux-append bytes [ c ] out))
+
+pub behind : (t : List ℕ) (row a b c : ℕ) (one two : List ℕ) → Leads t row a one b → Leads t row b two c → Leads t row a (one ++ two) c
+unfolding Leads
+behind t row a b c one two first then k out =
+    ap (λ k. walk t row k a out) (let e : length (one ++ two) + k ≡ length one + (length two + k) = omega (length-append one two) in e)
+      ∙ first (length two + k) out
+      ∙ then k (reverse_aux one out)
+      ∙ ap (walk t row k c) (sym (reverse_aux-append one two out))
+
+pub around : (t : List ℕ) (row e : ℕ) (all : List ℕ) → Leads t row 0 all e → length all ≡ length t → e ≡ row → unsort t row ≡ Some (reverse all)
+unfolding Leads unsort
+around t row e all so long home =
+    ap (λ k. walk t row k 0 []) (let k : length t ≡ length all + 0 = omega long in k)
+      ∙ so 0 []
+      ∙ ap (λ is. cond is (Some (reverse all)) None) ((eqb-eq-true_iff e row).1 home)
+
+-- ---- the lists of them
+
+-- What stands in a list that is one longer: an old element, or the new one.
+pub at-push : {A : Type 0} (l : List A) (x : A) (i : ℕ) (y : A) → get_elem? (l ++ [ x ]) i ≡ Some y → (get_elem? l i ≡ Some y) ⊎ (x ≡ y)
+at-push [] x zero y is = inr (cc is)
+at-push [] x (suc i) y is = absurd (cc is)
+at-push (z ∷ l) x zero y is = inl is
+at-push (z ∷ l) x (suc i) y is = at-push l x i y is
+
+pub ran-set : (t : List ℕ) (row wide i : ℕ) (runs : List (Option Run)) (run : Run) → Ran t row wide runs → i < length runs → Leads t row (i * wide) run.bytes run.end →
+    Ran t row wide (set runs i (Some run))
+ran-set t row wide i runs run ran low new m other is =
+    elim (apart m i) [
+      | inl e ↦
+        let at : get_elem? (set runs i (Some run)) m ≡ Some (Some run) = ap (get_elem? (set runs i (Some run))) e ∙ at_set_same runs i (Some run) low in
+        let one : run ≡ other = cc (at, is) in
+        subst (λ r. Leads t row (m * wide) r.bytes r.end) one (ap-from (λ m. Leads t row (m * wide) run.bytes run.end) e new)
+      | inr ne ↦ ran m other (sym (at_set_other runs i m (Some run) ne) ∙ is)
+    ]
+  where
+    ap-from : (P : ℕ → Type 0) {a b : ℕ} → a ≡ b → P b → P a
+    ap-from P e p = subst P (sym e) p
+
+pub ran-more : (t : List ℕ) (row wide : ℕ) (runs : List (Option Run)) → Ran t row wide runs → Ran t row wide (runs ++ [ None ])
+ran-more t row wide runs ran m run is = elim (at-push runs None m (Some run) is) [ inl old ↦ ran m run old | inr never ↦ absurd (cc never) ]
+
+pub going-set : (t : List ℕ) (row wide count i : ℕ) (lanes : List Lane) (l : Lane) → Going t row wide count lanes → i < length lanes → Goes t row wide count l →
+    Going t row wide count (set lanes i l)
+going-set t row wide count i lanes l going low new w other is =
+    elim (apart w i) [
+      | inl e ↦
+        let at : Some l ≡ get_elem? (set lanes i l) w = sym (at_set_same lanes i l low) ∙ ap (get_elem? (set lanes i l)) (sym e) in
+        let one : l ≡ other = cc (at, is) in subst (Goes t row wide count) one new
+      | inr ne ↦ going w other (sym (at_set_other lanes i w l ne) ∙ is)
+    ]
+
+pub going-more : (t : List ℕ) (row wide count : ℕ) (lanes : List Lane) (l : Lane) → Going t row wide count lanes → Goes t row wide count l →
+    Going t row wide count (lanes ++ [ l ])
+going-more t row wide count lanes l going new w other is =
+    elim (at-push lanes l w other is) [ inl old ↦ going w other old | inr last ↦ subst (Goes t row wide count) last new ]

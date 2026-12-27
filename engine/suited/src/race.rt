@@ -1,0 +1,284 @@
+//! Which list of contexts suits the data, and from which end: all ways code a few pieces of it, and whoever falls too far behind drops out.
+
+use last::Last;
+use lists::{at64, at8, put64};
+use mirror::Target;
+
+use super::said;
+
+ghost { from Rattle.last.specs use Sound };
+
+/// One that codes the pieces: way k.
+#[derive(Drop)]
+struct Runner {
+    k: usize,
+    m: Last,
+    out: Vec<u8>,
+    t: Target,
+    done: u64, // once all is coded, how long that is
+    ghost sound: { Sound m },
+}
+
+/// Who drops out after so many 16ths: forward, whoever is so many thousandths behind the best; backward, all but so many of those that lead all forward ones.
+#[derive(Clone, Copy)]
+struct Drops {
+    after: usize,
+    behind: u64,
+    back: usize,
+}
+
+const NEVER: u64 = 1000000000000;
+
+fn starts(k: usize, d: &[u8], n: usize) -> Runner {
+    let list = k % 5;
+    let mut m = last::fresh(n, n, list);
+    let mut t = Target::new();
+    let front = said(d, 0, list, &[]);
+    last::begin(&mut t, &mut m, 0, d.len(), &front);
+    Runner { k, m, out: Vec::new(), t, done: 0 }
+}
+
+/// It goes on to the first 256 bytes that end at `to` or later, and says how many bytes it has written.
+fn goes(r: Runner, d: &[u8], to: usize) -> (Runner, u64) {
+    if r.done > 0 {
+        let has = r.done;
+        return (r, has);
+    }
+    let Runner { k, mut m, mut out, mut t, .. } = r;
+    let to = if to < 1 { 1 } else { to };
+    for i in out.len()..d.len() {
+        if i % 256 == 0 && i >= to {
+            break;
+        }
+        last::paced(&mut m, i);
+        last::one(&mut t, &mut m, &mut out, d[i]);
+    }
+    if out.len() < d.len() {
+        let has = t.c.out.len() as u64;
+        return (Runner { k, m, out, t, done: 0 }, has);
+    }
+    let has = t.finish().len() as u64;
+    (Runner { k, m, out, t: Target::new(), done: has }, has)
+}
+
+/// The best of the ways a to b, those that have dropped out aside, and what it takes.
+fn least(takes: &[u64], a: usize, b: usize) -> (usize, u64)
+    requires { (a < 10) × (b ≤ 10) }
+    ensures { result.0 < 10 }
+{
+    let mut who = a;
+    let mut has = NEVER;
+    for k in a..b {
+        let it = at64(takes, k);
+        if it < has {
+            has = it;
+            who = k;
+        }
+    }
+    (who, has)
+}
+
+/// Who goes on, and who leads. The best forward one always does. From the end to the start has to win by so many thousandths.
+fn judged(takes: &[u64], drop: Drops, by: u64) -> (Vec<u64>, usize)
+    ensures { result.1 < 10 }
+{
+    let (lead, ahead) = least(takes, 0, 5);
+    let mut best = lead;
+    let mut most = ahead;
+    let mut left: Vec<u64> = vec![NEVER; 10];
+    let mut others: Vec<u64> = Vec::new();
+    for k in 0..10usize {
+        others.push(at64(takes, k));
+    }
+    for turn in 0..drop.back {
+        let (who, has) = least(&others, 5, 10);
+        if has == NEVER || has.saturating_mul(1000) > ahead.saturating_mul(1000u64.saturating_sub(by)) {
+            break;
+        }
+        put64(&mut others, who, NEVER);
+        put64(&mut left, who, has);
+        if has < most {
+            most = has;
+            best = who;
+        }
+    }
+    for k in 0..5usize {
+        let has = at64(takes, k);
+        if k == lead || has != NEVER && has.saturating_mul(1000) <= most.saturating_mul(drop.behind.saturating_add(1000)) {
+            put64(&mut left, k, has);
+        }
+    }
+    (left, best)
+}
+
+/// Lets the ways in `left` code d, or `back` those that go from the end to the start. Who is left with how many bytes, and who leads.
+fn race(d: &[u8], back: &[u8], n: usize, drops: &[Drops], by: u64, left: Vec<u64>, all: bool) -> (Vec<u64>, usize)
+    ensures { result.1 < 10 }
+{
+    let mut left = left;
+    let mut best: usize = 0;
+    let mut run: Vec<Runner> = Vec::new();
+    'starts: for k in 0..10usize {
+        if at64(&left, k) != NEVER {
+            run.push(starts(k, if k < 5 { d } else { back }, n));
+        }
+    }
+    'stages: for i in 0..drops.len() {
+        let drop = drops[i];
+        let mut takes: Vec<u64> = vec![NEVER; 10];
+        let mut next: Vec<Runner> = Vec::new();
+        'each: while let Some(r) = run.pop() {
+            let k = r.k;
+            if at64(&left, k) != NEVER {
+                let (r, has) = goes(r, if k < 5 { d } else { back }, d.len().saturating_mul(drop.after) / 16);
+                put64(&mut takes, k, has);
+                next.push(r);
+            }
+        }
+        run = next;
+        let (still, lead) = judged(&takes, drop, if i + 1 == drops.len() { by } else { 0 });
+        left = still;
+        best = lead;
+        if !all && remain(&left) < 2 {
+            break;
+        }
+    }
+    (left, best)
+}
+
+fn remain(left: &[u64]) -> usize {
+    let mut n: usize = 0;
+    'each: for &has in left {
+        if has != NEVER {
+            n = n.saturating_add(1);
+        }
+    }
+    n
+}
+
+fn turned(d: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..d.len() {
+        out.push(d[d.len() - 1 - k]);
+    }
+    out
+}
+
+/// Where the pieces lie, in order: evenly, not by the bytes but by how many of them differ from the one before. Half of some programs is
+/// nothing but zeros, which every list foretells. In whole numbers, where `mix_places` of prototype/fast has floats.
+fn places(d: &[u8], pieces: usize) -> Vec<usize> {
+    let n = d.len();
+    let blocks = n / 1024;
+    let looked = if blocks < 4096 { blocks } else { 4096 };
+    let mut sum: Vec<u64> = vec![0];
+    let mut total: u64 = 0;
+    'looked: for k in 0..looked {
+        let at = part(blocks, k, looked).saturating_mul(1024);
+        let mut differ: u64 = 16;
+        for i in 1..1024usize {
+            if at8(d, at.saturating_add(i)) != at8(d, at.saturating_add(i - 1)) {
+                differ = differ.saturating_add(1);
+            }
+        }
+        total = total.saturating_add(differ);
+        sum.push(total);
+    }
+    let twice = pieces.saturating_mul(2);
+    let mut at: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    let mut least: usize = 0;
+    'pieces: for j in 0..pieces {
+        let want = total.saturating_mul((j as u64).saturating_mul(2).saturating_add(1)); // times `twice`
+        'to: for turn in 0..looked {
+            if k.saturating_add(1) >= looked || at64(&sum, k.saturating_add(1)).saturating_mul(twice as u64) > want {
+                break;
+            }
+            k = k.saturating_add(1);
+        }
+        let block = part(blocks, k, looked);
+        let next = part(blocks, k.saturating_add(1), looked);
+        let has = at64(&sum, k);
+        let over = at64(&sum, k.saturating_add(1)).saturating_sub(has).saturating_mul(twice as u64);
+        let into = want.saturating_sub(has.saturating_mul(twice as u64)).saturating_mul(next.saturating_sub(block) as u64).saturating_mul(1024);
+        let to = block.saturating_mul(1024).saturating_add((if over > 0 { into / over } else { 0 }) as usize).saturating_sub(512);
+        let to = if to < least { least } else { to };
+        let most = n.saturating_sub(pieces.saturating_sub(j).saturating_mul(1024)); // and room for the others
+        let to = if to > most { most } else { to };
+        let to = to / 4 * 4;
+        at.push(to);
+        least = to.saturating_add(1024);
+    }
+    at
+}
+
+/// n * k / of.
+fn part(n: usize, k: usize, of: usize) -> usize {
+    if of > 0 { n.saturating_mul(k) / of } else { 0 }
+}
+
+/// Pieces of 1 KB, one after the other; or each of them turned round.
+fn gathered(d: &[u8], at: &[usize], which: &[usize], back: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    'pieces: for &k in which {
+        let from = if k < at.len() { at[k] } else { 0 };
+        for i in 0..1024usize {
+            out.push(at8(d, from.saturating_add(if back { 1023 - i } else { i })));
+        }
+    }
+    out
+}
+
+/// Who won, and whether so many bytes got smaller.
+fn ended(r: (Vec<u64>, usize), size: usize) -> (usize, bool)
+    requires { r.1 < 10 }
+    ensures { result.0 < 10 }
+{
+    (r.1, at64(&r.0, r.1) < size as u64)
+}
+
+/// One of ten ways: a list of contexts from the start, or 5 more from the end. And whether it makes the pieces of the data smaller.
+pub fn way(d: &[u8]) -> (usize, bool)
+    ensures { result.0 < 10 }
+{
+    let n = d.len();
+    if n == 0 {
+        return (0, false);
+    }
+    // Text is never better from its end.
+    let mut left: Vec<u64> = vec![0; 10];
+    put64(&mut left, 5, NEVER);
+    let pieces: usize = if n >= 4194304 { 64 } else { 16 };
+    if n <= pieces * 1024 {
+        let drops = [
+            Drops { after: 4, behind: 50, back: 2 }, Drops { after: 8, behind: 20, back: 1 }, Drops { after: 12, behind: 10, back: 1 },
+            Drops { after: 16, behind: 0, back: 1 },
+        ];
+        return ended(race(d, &turned(d), n, &drops, 5, left, true), n);
+    }
+    let at = places(d, pieces);
+    // A quarter of them, then all of them by fours: neighbors tell how long a row is.
+    let mut few: Vec<usize> = Vec::new();
+    let mut even: Vec<usize> = Vec::new();
+    let mut odd: Vec<usize> = Vec::new();
+    'sorts: for k in 0..pieces {
+        if k % 4 == 2 {
+            few.push(k);
+        }
+        if k / 4 % 2 == 0 {
+            even.push(k);
+        } else {
+            odd.push(k);
+        }
+    }
+    'rest: for &k in &odd {
+        even.push(k);
+    }
+    let size = pieces * 512;
+    let one = [Drops { after: 8, behind: 30, back: 1 }, Drops { after: 16, behind: 20, back: 1 }];
+    let (left, best) = race(&gathered(d, &at, &few, false), &gathered(d, &at, &few, true), size, &one, 0, left, false);
+    if remain(&left) < 2 {
+        return ended((left, best), few.len().saturating_mul(1024));
+    }
+    let two = [Drops { after: 8, behind: 10, back: 1 }, Drops { after: 16, behind: 0, back: 1 }];
+    ended(race(&gathered(d, &at, &even, false), &gathered(d, &at, &even, true), size, &two, 5, left, false), pieces * 1024)
+}

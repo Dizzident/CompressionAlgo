@@ -1,0 +1,65 @@
+-- What the code asks for is what the trees of `choices` ask for.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb
+pub from Rattle.choices.specs use climb, counted, even, number
+from Rattle.choices.specs use Tree, bind, bit, done, least, lower, walk
+from Rattle.coder64.specs use num
+from Rattle.mirror.specs use Goes, Left, Spot, ends, fits, still, then
+from Rattle.numbers.specs use adapt, p_of
+from Rattle.numbers.types use Numbers
+from native.List use get_or, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- For a reader, that the tree t gives v from s0 on and stops at s1. Of a writer this says nothing.
+abbrev pub Reading : {A : Type 0} → Bool → Tree A → Spot → Spot → A → Type 0
+Reading w t s0 s1 v = w ≡ false → walk t s0.at ≡ record { value = v; place = s1.at }
+
+pub reading : {A : Type 0} {w : Bool} {t : Tree A} {s0 s1 : Spot} {v : A} → Goes w t s0 s1 v → Reading w t s0 s1 v
+unfolding Goes
+reading {A} {w} {t} {s0} {s1} {v} = go w
+  where
+    go : (w : Bool) → Goes w t s0 s1 v → Reading w t s0 s1 v
+    go true h e = absurd (cc e)
+    go false h e = h.0
+
+-- ---- the steps
+
+pub counted-is : {w : Bool} (i rate : ℕ) (t : List ℕ) {s0 s1 : Spot} (b : Bool) → Goes w (bit (p_of (get_or t i 0))) s0 s1 b →
+    Goes w (counted i rate t) s0 s1 (b, set t i (adapt (get_or t i 0) b rate))
+
+counted-is {w} i rate t {s0} {s1} b h = ends h refl
+
+pub climb-on : {w : Bool} (n base rate v : ℕ) (t : List ℕ) {s0 s1 : Spot} (b : Bool) (t' : List ℕ) → Goes w (counted (base + v) rate t) s0 s1 (b, t') →
+    Left w (climb (suc n) base rate v t) s0 (climb n base rate (v * 2 + num b) t') s1
+unfolding climb
+climb-on n base rate v t b t' h s x g = then {f = λ (r : Bool × List ℕ). climb n base rate (v * 2 + num r.0) r.1} h g
+
+pub even-on : {w : Bool} (n v : ℕ) {s0 s1 : Spot} (b : Bool) → Goes w (bit 2048) s0 s1 b → Left w (even (suc n) v) s0 (even n (v * 2 + num b)) s1
+unfolding even
+even-on n v b h s x g = then {f = λ b. even n (v * 2 + num b)} h g
+
+pub on : {w : Bool} {A : Type 0} {t u v : Tree A} {s0 s1 s2 : Spot} → Left w t s0 u s1 → Left w u s1 v s2 → Left w t s0 v s2
+on f g s x h = f s x (g s x h)
+
+pub climb-ends : {w : Bool} (base rate v : ℕ) (t : List ℕ) (s : Spot) → Goes w (climb 0 base rate v t) s s (v, t)
+unfolding climb
+climb-ends base rate v t s = still refl refl
+
+pub even-ends : {w : Bool} (v : ℕ) (s : Spot) → Goes w (even 0 v) s s v
+unfolding even
+even-ends v s = still refl refl
+
+pub number-is : {w : Bool} (ctx : ℕ) (c : Numbers) {s0 s1 s2 s3 : Spot} (a : ℕ) (len top : List ℕ) (k two first left v r : ℕ) → k ≡ a - 64 → two ≡ least (k - 1) 2 →
+    left ≡ k - 1 - least (k - 1) 2 → r ≡ cond (eqb k 0) 0 v → Goes w (climb 6 (ctx * 64) 4 1 c.len) s0 s1 (a, len) →
+    Goes w (climb two ((ctx * 64 + k) * 4) 5 1 c.top) s1 s2 (first, top) → Goes w (even left first) s2 s3 v → Goes w (number ctx c) s0 s3 (r, record { len = len; top = top })
+unfolding number
+number-is {w} ctx c {s0} {s1} {s2} {s3} a len top k two first left v r ek e2 el er h1 h2 h3 =
+    let two_bits : Goes w (climb (least (k - 1) 2) ((ctx * 64 + k) * 4) 5 1 c.top) s1 s2 (first, top) = fits (ap (λ n. climb n ((ctx * 64 + k) * 4) 5 1 c.top) e2) h2 in
+    let others : Goes w (even (k - 1 - least (k - 1) 2) first) s2 s3 v = fits (ap (λ n. even n first) el) h3 in
+    let rest : Goes w (lower ctx len k c.top) s1 s3 (r, record { len = len; top = top }) =
+          then {f = λ (b : ℕ × List ℕ). bind (even (k - 1 - least (k - 1) 2) b.0) (λ v. done (cond (eqb k 0) 0 v, record { len = len; top = b.1 }))} two_bits
+            (ends {f = λ v. (cond (eqb k 0) 0 v, record { len = len; top = top })} others (ap (λ r. (r, record { len = len; top = top })) (sym er))) in
+    then {f = λ (a : ℕ × List ℕ). lower ctx a.1 (a.0 - 64) c.top} h1 (fits (ap (λ k. lower ctx len k c.top) ek) rest)

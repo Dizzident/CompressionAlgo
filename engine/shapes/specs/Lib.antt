@@ -1,0 +1,115 @@
+-- How the errors of a film's samples are distributed: VkShape of prototype/fast/vkern.h.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.lists.specs use get, w32
+from Rattle.numbers.specs use size
+from Rattle.shapes.types use Found, HALF
+from RattleGenerated.Prelude use inl, inr, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+from RattleIntegers.Integer use floor_div, leb_ℤ, ltb_ℤ, neg_ℤ, positive_part, ◌/ℤ◌
+from native.Bool use leb, ltb
+from native.Nat use pow-le-pow_right
+from std.Bool use Bool, cond
+
+-- Half of shape `which`, at place i of 33.
+abbrev pub half : ℕ → ℕ → ℤ
+half which i = pos (get HALF (which * 33 + i))
+
+-- Where piece i of the 64 begins, and how much it rises.
+unfoldable pub first : ℕ → ℕ → ℤ
+first which i = cond (ltb i 32) (pos 16384 -ℤ half which (32 - i)) (pos 16384 +ℤ half which (i - 32))
+
+unfoldable pub rise : ℕ → ℕ → ℤ
+rise which i = cond (ltb i 32) (half which (32 - i) -ℤ half which (31 - i)) (half which (i - 31) -ℤ half which (i - 32))
+
+unfoldable pub width : ℕ → ℕ
+width id = (8 + id % 8) * 2 ^ (id / 8 % 16) % 4294967296
+
+unfoldable pub level : ℕ → ℕ
+level s = let l = size (s / 2) in (l * 8 + s * 8 / 2 ^ l % 8 + 120) % 128
+
+unfoldable pub within : ℤ → ℤ → ℤ → ℤ
+within v least most = cond (ltb_ℤ v least) least (cond (ltb_ℤ most v) most v)
+
+-- Place z of 65536 in shape `which`.
+abbrev pub odds_at : ℕ → ℕ → ℤ
+odds_at which z = first which (z / 1024) +ℤ floor_div (rise which (z / 1024) *ℤ pos (z % 1024)) 1024
+
+-- Where y is, which is in 256ths of a value.
+abbrev pub place : ℕ → ℤ → ℕ
+place id y = positive_part (within (floor_div (within y (neg_ℤ (pos 1048576)) (pos 1048576) *ℤ pos (width id)) 256) (neg_ℤ (pos 32768)) (pos 32767) +ℤ pos 32768)
+
+unfoldable pub odds : ℕ → ℕ → ℤ → ℤ
+odds which id y = odds_at which (place id y)
+
+unfoldable pub low : ℕ → ℤ
+low which = first which 0
+
+unfoldable pub high : ℕ → ℤ
+high which = first which 63 +ℤ floor_div (rise which 63 *ℤ pos 1023) 1024
+
+-- After i halvings, the last piece of those looked at that begins at u or before.
+unfoldable pub pieces : ℕ → ℤ → ℕ → ℕ
+pieces which u zero = 0
+pieces which u (suc i) = let p = pieces which u i in cond (leb_ℤ (first which (p + 32 / 2 ^ i)) u) (p + 32 / 2 ^ i) p
+
+abbrev pub piece_of : ℕ → ℤ → ℕ
+piece_of which u = pieces which u 6
+
+unfoldable pub guess : ℕ → ℕ → ℤ → ℤ
+guess which id u =
+    let p = piece_of which u in
+    let more = cond (ltb_ℤ (pos 0) (rise which p)) (((u -ℤ first which p) *ℤ pos 1024) /ℤ rise which p) (pos 0) in
+    within (floor_div ((within (((pos p -ℤ pos 32) *ℤ pos 1024) +ℤ more) (neg_ℤ (pos 32768)) (pos 32767) *ℤ pos 256) /ℤ pos (width id)) 256) (neg_ℤ (pos 5000)) (pos 5000)
+
+-- The odds of being below value v and half a value less.
+unfoldable pub below : ℕ → ℕ → ℤ → ℤ → ℤ
+below which id p v = odds which id (((v *ℤ pos 256) -ℤ p) -ℤ pos 128)
+
+-- Up from v, whose odds end at `end`, and down from v, whose odds are from `from` to `end`.
+unfoldable pub up : ℕ → ℕ → ℤ → ℤ → ℕ → ℤ → ℤ → ℤ × ℤ
+up which id p u zero v end = (v, end)
+up which id p u (suc n) v end = cond (ltb_ℤ u end) (v, end) (up which id p u n (v +ℤ pos 1) (below which id p ((v +ℤ pos 1) +ℤ pos 1)))
+
+unfoldable pub down : ℕ → ℕ → ℤ → ℤ → ℕ → ℤ → ℤ → ℤ → ℤ × ℤ × ℤ
+down which id p u zero v from_ end = (v, from_, end)
+down which id p u (suc n) v from_ end = cond (leb_ℤ from_ u) (v, from_, end) (down which id p u n (v -ℤ pos 1) (below which id p (v -ℤ pos 1)) from_)
+
+abbrev pub begin : ℕ → ℕ → ℤ → ℤ → ℤ
+begin which id p u = floor_div (p +ℤ pos 128) 256 +ℤ guess which id u
+
+unfoldable pub find : ℕ → ℕ → ℤ → ℤ → Found
+find which id p u =
+    let v = begin which id p u in
+    let a = up which id p u 65536 v (below which id p (v +ℤ pos 1)) in
+    let b = down which id p u 65536 a.0 (below which id p a.0) a.1 in
+    record { value = b.0; from = b.1; room = w32 (b.2 -ℤ b.1) }
+
+-- ---- for the proofs
+
+pub width-small : (id : ℕ) → (8 ≤ (8 + id % 8) * 2 ^ (id / 8 % 16)) × ((8 + id % 8) * 2 ^ (id / 8 % 16) ≤ 491520)
+width-small id = go (2 ^ (id / 8 % 16)) (pow-le-pow_right {n = 2} omega {i = 0} {j = id / 8 % 16} omega) (pow-le-pow_right {n = 2} omega {i = id / 8 % 16} {j = 15} omega)
+  where
+    go : (t : ℕ) → 1 ≤ t → t ≤ 32768 → (8 ≤ (8 + id % 8) * t) × ((8 + id % 8) * t ≤ 491520)
+    go t some few = (grind, grind)
+
+pub up-stops : (which id : ℕ) (p u : ℤ) (n : ℕ) (v end : ℤ) → (u <ℤ end) ⊎ (n ≡ 0) → up which id p u n v end ≡ (v, end)
+unfolding up
+up-stops which id p u zero v end why = grind_qf
+up-stops which id p u (suc n) v end why = grind_qf
+
+pub up-goes : (which id : ℕ) (p u : ℤ) (n m : ℕ) (v end v2 end2 : ℤ) → n ≡ suc m → end ≤ℤ u → v2 ≡ v +ℤ pos 1 → end2 ≡ below which id p (v2 +ℤ pos 1) →
+    up which id p u m v2 end2 ≡ up which id p u n v end
+unfolding up
+up-goes which id p u zero m v end v2 end2 e low ev ee = absurd omega
+up-goes which id p u (suc n) m v end v2 end2 e low ev ee = grind_qf
+
+pub down-stops : (which id : ℕ) (p u : ℤ) (n : ℕ) (v from_ end : ℤ) → (from_ ≤ℤ u) ⊎ (n ≡ 0) → down which id p u n v from_ end ≡ (v, from_, end)
+unfolding down
+down-stops which id p u zero v from_ end why = grind_qf
+down-stops which id p u (suc n) v from_ end why = grind_qf
+
+pub down-goes : (which id : ℕ) (p u : ℤ) (n m : ℕ) (v from_ end v2 from2 end2 : ℤ) → n ≡ suc m → u <ℤ from_ → v2 ≡ v -ℤ pos 1 → from2 ≡ below which id p v2 → end2 ≡ from_ →
+    down which id p u m v2 from2 end2 ≡ down which id p u n v from_ end
+unfolding down
+down-goes which id p u zero m v from_ end v2 from2 end2 e high ev ef ee = absurd omega
+down-goes which id p u (suc n) m v from_ end v2 from2 end2 e high ev ef ee = grind_qf

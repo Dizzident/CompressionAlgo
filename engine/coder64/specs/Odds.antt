@@ -1,0 +1,121 @@
+-- One of a few symbols at once, in each of the ways that there are for it: 0 or 1 with a chance of 65536, a digit of which nothing is known, or
+-- one of 16 with shares that somebody has worked out.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.coder64.specs use
+    Cut, Got, Range, Shares, Undoes, bit-undoes16, bit_of, cut, cut_bit16, cut_bits16, cut_digit, cut_share, digit-undoes, digit_at, digit_hi, digit_lo, got, got_bit16, got_bits16, got_digit, got_share, held,
+    holder, kept, num, read_bit16, settle-words, share, share-undoes, share_at, share_hi, share_lo, tenth, window
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb
+from native.List use drop, get_or
+from native.Nat use mul-le-mul_right, mul_assoc, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Odds : Type 0 where
+  chance : ℕ → Odds
+  tenths : Odds
+  shares : List ℕ → Odds
+
+abbrev pub count_of : Odds → ℕ
+count_of (chance p) = 2
+count_of tenths = 10
+count_of (shares l) = 16
+
+abbrev pub Fair : Odds → Type 0
+Fair (chance p) = p < 65536
+Fair tenths = ⊤
+Fair (shares l) = Shares l
+
+unfoldable pub cut_of : Odds → ℕ → ℕ → ℕ → Cut
+cut_of (chance p) v x1 x2 = cut_bit16 x1 x2 p (eqb v 1)
+cut_of tenths v x1 x2 = cut_digit v x1 x2
+cut_of (shares l) v x1 x2 = cut_share l v x1 x2
+
+unfoldable pub got_of : Odds → ℕ → ℕ → List ℕ → Got
+got_of (chance p) x1 x2 s = got_bit16 x1 x2 p s
+got_of tenths x1 x2 s = got_digit x1 x2 s
+got_of (shares l) x1 x2 s = got_share l x1 x2 s
+
+num-of : (v : ℕ) → v < 2 → num (eqb v 1) ≡ v
+num-of v lt = grind
+
+pub odds-undoes : (o : Odds) (v x1 x2 : ℕ) → Fair o → v < count_of o → Range x1 x2 → Undoes x1 x2 (cut_of o v x1 x2) v (got_of o x1 x2)
+unfolding cut_of got_of
+odds-undoes (chance p) v x1 x2 fair lt r = subst (λ w. Undoes x1 x2 (cut_bit16 x1 x2 p (eqb v 1)) w (got_bit16 x1 x2 p)) (num-of v lt) (bit-undoes16 x1 x2 p (eqb v 1) r fair)
+odds-undoes tenths v x1 x2 fair lt r = digit-undoes x1 x2 v r lt
+odds-undoes (shares l) v x1 x2 fair lt r = share-undoes l fair x1 x2 v r lt
+
+-- ---- whatever the stream, what comes out is one of them
+
+pub num-few : (b : Bool) → num b ≤ 1
+num-few true = omega
+num-few false = omega
+
+got_bits16-small : (n acc x1 x2 : ℕ) (s : List ℕ) → suc (got_bits16 n acc x1 x2 s).v ≤ (acc + 1) * 2 ^ n
+unfolding got_bits16
+got_bits16-small zero acc x1 x2 s = omega
+got_bits16-small (suc n) acc x1 x2 s =
+    let g = got_bit16 x1 x2 32768 s in
+    let i = got_bits16-small n (acc * 2 + g.v) g.lo g.hi (drop (4 * g.words) s) in
+    let b : num (read_bit16 x1 x2 32768 s) ≤ 1 = num-few (read_bit16 x1 x2 32768 s) in
+    let up : (acc * 2 + g.v + 1) * 2 ^ n ≤ (acc + 1) * 2 * 2 ^ n = mul-le-mul_right (2 ^ n) (omega b) in
+    omega (i, up, mul_assoc (acc + 1) 2 (2 ^ n), ap (λ p. (acc + 1) * p) (pow-succ' 2 n))
+
+holder-small : (below : List ℕ) (q k : ℕ) → holder below q k ≤ k
+unfolding holder
+holder-small below q zero = omega
+holder-small below q (suc k) = go (leb (get_or below (suc k) 0) q) (holder-small below q k)
+  where
+    go : (b : Bool) → holder below q k ≤ k → cond b (suc k) (holder below q k) ≤ suc k
+    go true h = omega
+    go false h = omega h
+
+digit_at-small : (x1 x2 x : ℕ) → digit_at x1 x2 x ≤ 9
+digit_at-small x1 x2 x = go (ltb x x1)
+  where
+    go : (b : Bool) → cond b 9 (min 9 ((x - x1) / tenth x1 x2)) ≤ 9
+    go true = omega
+    go false = omega
+
+pub odds-small : (o : Odds) (x1 x2 : ℕ) (s : List ℕ) → (got_of o x1 x2 s).v < count_of o
+unfolding got_of got_digit got_share
+odds-small (chance p) x1 x2 s = omega (num-few (read_bit16 x1 x2 p s))
+odds-small tenths x1 x2 s = go (ltb (tenth x1 x2) 1048576)
+  where
+    d : ℕ
+    d = digit_at x1 x2 (window s)
+    go : (b : Bool) → (cond b (kept (min 9) (got_bits16 4 0 x1 x2 s)) (got d (cut (digit_lo x1 x2 d) (digit_hi x1 x2 d)))).v < 10
+    go true = omega
+    go false = omega (digit_at-small x1 x2 (window s))
+odds-small (shares l) x1 x2 s = go (ltb (share x1 x2) 16)
+  where
+    v : ℕ
+    v = held l x1 x2 (window s)
+    go : (b : Bool) → (cond b (kept (λ v. v) (got_bits16 4 0 x1 x2 s)) (got v (cut (share_lo l x1 x2 v) (share_hi l x1 x2 v)))).v < 16
+    go true = omega (got_bits16-small 4 0 x1 x2 s)
+    go false = omega (holder-small l (share_at x1 x2 (window s)) 15)
+
+-- ---- how long it gets
+
+bits-words16 : (n v x1 x2 : ℕ) → (cut_bits16 n v x1 x2).words ≤ 2 * n
+unfolding cut_bits16
+bits-words16 zero v x1 x2 = omega
+bits-words16 (suc n) v x1 x2 =
+    let c = cut_bit16 x1 x2 32768 (bit_of v n) in omega (settle-words 2 _ _, bits-words16 n v c.lo c.hi)
+
+pub odds-words : (o : Odds) (v x1 x2 : ℕ) → (cut_of o v x1 x2).words ≤ 8
+unfolding cut_of cut_digit cut_share
+odds-words (chance p) v x1 x2 = omega (settle-words 2 _ _)
+odds-words tenths v x1 x2 = go (ltb (tenth x1 x2) 1048576)
+  where
+    go : (b : Bool) → (cond b (cut_bits16 4 v x1 x2) (cut (digit_lo x1 x2 v) (digit_hi x1 x2 v))).words ≤ 8
+    go true = omega (bits-words16 4 v x1 x2)
+    go false = omega (settle-words 2 (digit_lo x1 x2 v) (digit_hi x1 x2 v))
+odds-words (shares l) v x1 x2 = go (ltb (share x1 x2) 16)
+  where
+    go : (b : Bool) → (cond b (cut_bits16 4 v x1 x2) (cut (share_lo l x1 x2 v) (share_hi l x1 x2 v))).words ≤ 8
+    go true = omega (bits-words16 4 v x1 x2)
+    go false = omega (settle-words 2 (share_lo l x1 x2 v) (share_hi l x1 x2 v))

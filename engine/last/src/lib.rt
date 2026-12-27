@@ -16,11 +16,14 @@ use choices::Source;
 use contexts::{Known, Memory};
 use lists::{at16, at8, float, whole};
 use matches::{Guess, Matches};
+use mirror::{Side, Target};
 use past::{Looks, Past};
 use spelling::{Before, Spelling};
 use std::num::MaybeNan;
 
-ghost { from Rattle.choices.specs use Reads, ended, start, walk };
+ghost { from Rattle.choices.specs use decoded, ended, start, walk };
+ghost { from Rattle.mirror.specs use Goes };
+ghost { from native.List use take };
 
 /// All that is learned.
 #[derive(Drop, Clone)]
@@ -119,7 +122,7 @@ fn next(m: &mut Last, out: &mut Vec<u8>, byte: u8)
 #[derive(Drop)]
 struct Front {
     look: Looks,
-    x: Vec<u32>,
+    x: [u32; 12],
     l: Known,
     sure: bool,
     before: Before,
@@ -146,24 +149,26 @@ fn front(m: &mut Last, out: &[u8], hint: u8, failed: bool) -> Front
 }
 
 /// A byte by its bits, where no context has one to ask for.
-fn plainly(s: &mut Source<'_>, m: &mut Last, f: &Front) -> u8
+fn plainly<S: Side>(s: &mut S, m: &mut Last, f: &Front, want: u8) -> u8
     requires { specs.Sound m.old }
-    ensures reads { Reads (specs.plainly m.old f.now) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.plainly m.old f.now) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
-    let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, 0);
+    let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, 0, want);
     contexts::learned(&mut m.runs, &f.l, byte, true);
     contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, byte);
     byte
 }
 
 /// The same after the question q for `cand`. `out` is 256 more than a byte that is ruled out, or 0.
-fn instead(s: &mut Source<'_>, m: &mut Last, f: &Front, q: &Question, cand: u8, out: usize) -> u8
+fn instead<S: Side>(s: &mut S, m: &mut Last, f: &Front, q: &Question, cand: u8, out: usize, want: u8) -> u8
     requires { specs.Sound m.old × ((q.now.set < 1024) × (q.now.last < 256)) }
-    ensures reads { Reads (specs.instead m.old f.now q.now cand out) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.instead m.old f.now q.now cand out) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → (0 < out → out % 256 ≢ want) → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
-    let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, out);
+    let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, out, want);
     asking::answered(&mut m.asking, q, cand, byte == cand);
     contexts::learned(&mut m.runs, &f.l, byte, true);
     contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, byte);
@@ -197,127 +202,146 @@ fn without(f: Front, hint: u8, cand: u8) -> Front
 }
 
 /// Asks whether it is `cand`, and if not, for its bits.
-fn asked(s: &mut Source<'_>, m: &mut Last, f: Front, q: &Question, hint: u8, cand: u8) -> u8
+fn asked<S: Side>(s: &mut S, m: &mut Last, f: Front, q: &Question, hint: u8, cand: u8, want: u8) -> u8
     requires { specs.Sound m.old × ((q.now.p < 4096) × ((q.now.set < 1024) × (q.now.last < 256))) }
-    ensures reads { Reads (specs.asked m.old f q.now hint cand) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.asked m.old f q.now hint cand) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
-    if s.bit(q.p) {
+    if s.bit(q.p, want == cand) {
         granted(m, &f, q, cand);
         return cand;
     }
     let f = without(f, hint, cand);
-    instead(s, m, &f, q, cand, 256 + cand as usize)
+    instead(s, m, &f, q, cand, 256 + cand as usize, want)
 }
 
 /// The next byte where no match goes on surely: by the bytes remembered, or by its bits. If the match has failed, it isn't `hint`.
-fn other(s: &mut Source<'_>, m: &mut Last, out: &[u8], hint: u8, failed: bool) -> u8
+fn other<S: Side>(s: &mut S, m: &mut Last, out: &[u8], hint: u8, failed: bool, want: u8) -> u8
     requires { specs.Sound m.old }
-    ensures reads { Reads (specs.other m.old out.now hint failed) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.other m.old out.now hint failed) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
     let f = front(m, out, hint, failed);
     if !f.sure && !contexts::some_on(&f.l) {
-        return plainly(s, m, &f);
+        return plainly(s, m, &f, want);
     }
     let cand = if f.sure { hint } else { contexts::likeliest(&m.runs, &f.l) };
     let at = Place { pb: f.before.pb, len: f.before.len, state: f.before.state, last: f.before.last };
     let q = asking::question(&m.asking, &m.runs, &f.l, cand, at);
-    if q.p >= 2867 { asked(s, m, f, &q, hint, cand) } else { instead(s, m, &f, &q, cand, 0) }
+    if q.p >= 2867 { asked(s, m, f, &q, hint, cand, want) } else { instead(s, m, &f, &q, cand, 0, want) }
 }
 
 /// The next byte inside a long match, which learns from it.
-fn beside(s: &mut Source<'_>, m: &mut Last, out: &mut Vec<u8>, hint: u8, g: &Guess, failed: bool)
+fn beside<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, hint: u8, g: &Guess, failed: bool, want: u8)
     requires { specs.Sound m.old × ((g.now.p < 4096) × (g.now.w < 65536)) }
-    ensures reads { Reads (specs.beside m.old out.old hint g.now failed) s.old s.new (m.new, out.new) }
+    ensures goes { Goes S-Side.writes (specs.beside m.old out.old hint g.now failed) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → out.new ≡ out.old ++ [ want ] }
     ensures more { length out.new ≡ length out.old + 1 }
     ensures sound { specs.Sound m.new }
 {
-    let byte = other(s, m, out, hint, failed);
+    let byte = other(s, m, out, hint, failed, want);
     matches::learned(&mut m.matches.trust, g, byte == hint);
     next(m, out, byte);
 }
 
 /// The next byte.
-fn one(s: &mut Source<'_>, m: &mut Last, out: &mut Vec<u8>)
+pub fn one<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, want: u8)
     requires { specs.Sound m.old }
-    ensures reads { Reads (specs.one m.old out.old) s.old s.new (m.new, out.new) }
+    ensures goes { Goes S-Side.writes (specs.one m.old out.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → out.new ≡ out.old ++ [ want ] }
     ensures more { length out.new ≡ length out.old + 1 }
     ensures sound { specs.Sound m.new }
 {
     let h = m.matches.held;
     let hint = at8(out, h.ptr);
     if h.len < 12 {
-        let byte = other(s, m, out, hint, false);
+        let byte = other(s, m, out, hint, false, want);
         next(m, out, byte);
         return;
     }
     let g = matches::guess(&m.matches.trust, m.past.c4, hint, h.len);
     if g.p < 3900 {
-        beside(s, m, out, hint, &g, false);
+        beside(s, m, out, hint, &g, false, want);
         return;
     }
-    if s.bit(g.p) {
+    if s.bit(g.p, want == hint) {
         matches::learned(&mut m.matches.trust, &g, true);
         next(m, out, hint);
         return;
     }
-    beside(s, m, out, hint, &g, true);
+    beside(s, m, out, hint, &g, true, want);
 }
 
 // ---- all of them
 
+/// What a packer says of the data in front.
+#[derive(Drop)]
+pub struct Said {
+    pub counts: bool,    // a text: whether its numbers are foretold as counts
+    pub relates: bool,   // whether its fields are by relations: then whether they end with a line, and by which of 8 bytes
+    pub lines: bool,
+    pub ender: u32,
+    pub steps: Vec<u16>, // tables: how long the records are, for each 4 KB
+}
+
+/// What a reader would say.
+pub fn unsaid() -> Said {
+    Said { counts: false, relates: false, lines: false, ender: 0, steps: Vec::new() }
+}
+
 /// A number of n bits of which nothing is known.
-fn bits(s: &mut Source<'_>, n: u32) -> u32
+fn bits<S: Side>(s: &mut S, n: u32, want: u32) -> u32
     requires { n ≤ 9 }
-    ensures reads { Reads (specs.bits n) s.old s.new result }
+    ensures goes { Goes S-Side.writes (specs.bits n) (S-Side.spot s.old) (S-Side.spot s.new) result }
     ensures small { result < 2 ^ n }
 {
     let mut v: u32 = 0;
     for k in 0..n {
-        v = v * 2 + if s.bit(2048) { 1 } else { 0 };
+        v = v * 2 + if s.bit(2048, want >> (n - 1 - k) & 1 == 1) { 1 } else { 0 };
     }
     v
 }
 
 /// Whether the fields of a text are foretold by relations: where they end.
-fn related(s: &mut Source<'_>, m: &mut Last)
-    ensures reads { Reads (specs.related m.old) s.old s.new m.new }
+fn related<S: Side>(s: &mut S, m: &mut Last, said: &Said)
+    ensures goes { Goes S-Side.writes (specs.related m.old) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.old → specs.Sound m.new }
 {
-    if !s.bit(1024) {
+    if !s.bit(1024, said.relates) {
         return;
     }
-    let end = if s.bit(3072) { 10 } else { 125 };
-    let w = bits(s, 3);
+    let end = if s.bit(3072, said.lines) { 10 } else { 125 };
+    let w = bits(s, 3, said.ender);
     m.past.relates = true;
     m.past.relations = relations::new(end, relations::ender(w as usize));
 }
 
 /// What is said of a text in front.
-fn begin_text(s: &mut Source<'_>, m: &mut Last)
+fn begin_text<S: Side>(s: &mut S, m: &mut Last, said: &Said)
     requires { specs.Sound m.old }
-    ensures reads { Reads (specs.begin_text m.old) s.old s.new m.new }
+    ensures goes { Goes S-Side.writes (specs.begin_text m.old) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.new }
 {
-    m.past.counts = s.bit(2048);
-    related(s, m);
+    m.past.counts = s.bit(2048, said.counts);
+    related(s, m, said);
 }
 
 /// The length of the records in one more block, which is mostly that of those before.
-fn stride(s: &mut Source<'_>, was: u16) -> u16
-    ensures { Reads (specs.stride was) s.old s.new result }
+fn stride<S: Side>(s: &mut S, was: u16, want: u16) -> u16
+    ensures goes { Goes S-Side.writes (specs.stride was) (S-Side.spot s.old) (S-Side.spot s.new) result }
 {
-    if s.bit(1024) {
-        let l = bits(s, 9);
+    if s.bit(1024, want != was) {
+        let l = bits(s, 9, want as u32);
         return if l < 2 { 2 } else { l as u16 };
     }
     was
 }
 
 /// That of each block, of which `from` are known.
-fn strides(s: &mut Source<'_>, old: &[u16], from: usize, to: usize) -> Vec<u16>
-    ensures { Reads (specs.strides old.now from to) s.old s.new result }
+fn strides<S: Side>(s: &mut S, old: &[u16], from: usize, to: usize, want: &[u16]) -> Vec<u16>
+    ensures goes { Goes S-Side.writes (specs.strides old.now from to) (S-Side.spot s.old) (S-Side.spot s.new) result }
 {
     let mut was: u16 = if from > 0 { at16(old, from - 1) } else { 4 };
     let mut all: Vec<u16> = Vec::new();
@@ -325,7 +349,7 @@ fn strides(s: &mut Source<'_>, old: &[u16], from: usize, to: usize) -> Vec<u16>
         all.push(at16(old, b));
     }
     for b in from..to {
-        was = stride(s, was);
+        was = stride(s, was, at16(want, b));
         all.push(was);
     }
     all.push(4);
@@ -334,12 +358,12 @@ fn strides(s: &mut Source<'_>, old: &[u16], from: usize, to: usize) -> Vec<u16>
 }
 
 /// What is said in front of tables: the length of their records in each block.
-fn begin_tables(s: &mut Source<'_>, m: &mut Last, from: usize, n: usize)
+fn begin_tables<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
     requires { specs.Sound m.old }
-    ensures reads { Reads (specs.begin_tables m.old from n) s.old s.new m.new }
+    ensures goes { Goes S-Side.writes (specs.begin_tables m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.new }
 {
-    let steps = strides(s, &m.past.steps, from / 4096, n.saturating_add(4095) / 4096);
+    let steps = strides(s, &m.past.steps, from / 4096, n.saturating_add(4095) / 4096, &said.steps);
     let step = at16(&steps, from / 4096) as u32;
     m.past.steps = steps;
     m.past.marks.step = step;
@@ -347,22 +371,22 @@ fn begin_tables(s: &mut Source<'_>, m: &mut Last, from: usize, n: usize)
 }
 
 /// What is said of the data in front.
-fn begin(s: &mut Source<'_>, m: &mut Last, from: usize, n: usize)
+pub fn begin<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
     requires { specs.Sound m.old }
-    ensures reads { Reads (specs.begin m.old from n) s.old s.new m.new }
+    ensures goes { Goes S-Side.writes (specs.begin m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.new }
 {
     if m.list == past::TEXT && from == 0 {
-        begin_text(s, m);
+        begin_text(s, m, said);
         return;
     }
     if m.list == past::TABLES {
-        begin_tables(s, m, from, n);
+        begin_tables(s, m, from, n, said);
     }
 }
 
 /// Before byte i: at every 256th, how fast the weights learn from there on.
-fn paced(m: &mut Last, i: usize)
+pub fn paced(m: &mut Last, i: usize)
     ensures value { m.new ≡ specs.paced m.old i }
     ensures sound { specs.Sound m.old → specs.Sound m.new }
 {
@@ -381,13 +405,31 @@ pub fn bytes(input: &[u8], n: usize, m: &mut Last, out: &mut Vec<u8>) -> bool
 {
     let mut s = Source::new(input);
     let from = out.len();
-    begin(&mut s, m, from, n);
+    begin(&mut s, m, from, n, &unsaid());
     for i in from..n {
         if i % 256 == 0 && s.over() {
             return false;
         }
         paced(m, i);
-        one(&mut s, m, out);
+        one(&mut s, m, out, 0);
     }
     !s.over()
+}
+
+/// Writes what comes after `out` in d. m has learned `out`, and learns the rest.
+pub fn write(d: &[u8], m: &mut Last, out: &mut Vec<u8>, said: &Said) -> Vec<u8>
+    requires { specs.Sound m.old }
+    requires begins { (length out.old ≤ length d.now) × (out.old ≡ take (length out.old) d.now) }
+    ensures back { decoded (specs.bytes (length d.now) m.old out.old) result ≡ Some (m.new, d.now) }
+    ensures all { out.new ≡ d.now }
+    ensures sound { specs.Sound m.new }
+{
+    let mut t = Target::new();
+    let from = out.len();
+    begin(&mut t, m, from, d.len(), said);
+    for i in from..d.len() {
+        paced(m, i);
+        one(&mut t, m, out, d[i]);
+    }
+    t.finish()
 }

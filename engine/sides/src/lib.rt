@@ -1,0 +1,655 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What a film sends of each frame beside its samples: `v_side` of `prototype/fast/vid.h`. That is where each unit of 16 by 16 pixels was in the frame before,
+//! which weights its predictions have, and how wide the errors of a sample are spread, by those around it.
+
+use choices::{even, Source};
+use lists::{at16, at8, put16, put8, put_weight, weight, wrap};
+
+ghost { use Rattle.choices.specs as choices };
+ghost { from RattleIntegers.Integer use neg_ℤ };
+
+/// A plane of the picture, whose rows stand in memory with a margin of 64 on the left and as much or more on the right.
+#[derive(Clone, Copy)]
+pub struct Plane {
+    pub wide: u32,
+    pub high: u32,
+    /// 1 where it has half as many columns, or rows, as the first plane.
+    pub half: u8,
+    pub low: u8,
+    /// From one row to the next in memory, and where the first one begins, both in 32s.
+    pub row: u16,
+    pub from: u32,
+}
+
+/// The sizes of all planes.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub count: usize,
+    pub planes: [Plane; 4],
+    pub bits: u8,
+    /// Units side by side, and one below the other, and all of them.
+    pub across: u16,
+    pub down: u16,
+    pub units: u32,
+    /// The second and the third plane have half as many rows, and share their bands.
+    pub two: bool,
+    /// Bits after the point of an error.
+    pub point: u8,
+}
+
+// Where everything is among the odds: a number takes 52.
+const VECTORS: usize = 0; // for x and y, by three kinds
+const WEIGHTS: usize = 312; // of each plane, by whether there was a set before
+const WIDTHS: usize = 728; // of each plane
+const SETS: usize = 936;
+const COPY: usize = 988;
+const SAME: usize = 991; // of each plane 4
+const ABOVE: usize = 1007;
+const THEN: usize = 1023;
+const SET: usize = 1027; // of each plane 64
+const STILL: usize = 1283;
+const STATES: usize = 1287;
+const CARE: usize = 1289; // of each plane 8
+const SHAPE: usize = 1321;
+const ALL: usize = 1353;
+
+/// The odds of bits, which go on from frame to frame within a group.
+pub fn fresh() -> Vec<u16>
+    ensures { result ≡ specs.fresh }
+{
+    vec![32768u16; ALL]
+}
+
+/// What is known of a frame before its samples.
+#[derive(Drop)]
+pub struct Side {
+    /// Nothing before it is used.
+    pub first: bool,
+    /// 32, 8 or 1: how many states its samples share.
+    pub states: usize,
+    /// Of each unit: where it was in the frame before, in quarters of a pixel, and whether nothing there has changed.
+    pub right: Vec<i16>,
+    pub down: Vec<i16>,
+    pub copy: Vec<u8>,
+    /// Of each plane: how many sets of weights there are, which one each unit has, and 64 sets of 32.
+    pub sets: Vec<u8>,
+    pub set: Vec<u8>,
+    pub weights: Vec<i16>,
+    /// Of each plane: how errors nearby count, the shape of the distributions, and 128 widths.
+    pub care: Vec<u8>,
+    pub shape: Vec<u8>,
+    pub widths: Vec<u8>,
+}
+
+/// A frame that was packed in another way, as the next one sees it.
+pub fn given(units: u32) -> Side
+    ensures { result ≡ specs.given units }
+{
+    let n = units as usize;
+    Side {
+        first: true,
+        states: 32,
+        right: vec![0i16; n],
+        down: vec![0i16; n],
+        copy: vec![0u8; n],
+        sets: vec![0u8; 4],
+        set: vec![0u8; 4 * n],
+        weights: vec![0i16; 8192],
+        care: vec![0u8; 4],
+        shape: vec![0u8; 4],
+        widths: vec![56u8; 512],
+    }
+}
+
+// ---- numbers
+
+/// The chance of a bit, in 4096ths, that has such odds.
+#[inline(always)]
+fn chance(c: u16) -> u32
+    ensures value { result ≡ specs.chance c }
+    ensures small { result < 4096 }
+{
+    let q = c as u32 / 16;
+    if q < 24 { 24 } else if q > 4072 { 4072 } else { q }
+}
+
+/// The odds after it.
+#[inline(always)]
+fn taught(c: u16, bit: bool) -> u16
+    ensures { result ≡ specs.taught c bit }
+{
+    if bit { c + (65535 - c) / 32 } else { c - c / 32 }
+}
+
+/// A bit, and its odds learn from it.
+#[inline(always)]
+fn bit(s: &mut Source<'_>, t: &mut Vec<u16>, i: usize) -> bool
+    ensures { choices.Reads (specs.bit i t.old) s.old s.new (result, t.new) }
+{
+    let c = at16(t, i);
+    let b = s.bit(chance(c));
+    put16(t, i, taught(c, b));
+    b
+}
+
+/// How many bits a number has below its first one: 24 at most.
+fn length(s: &mut Source<'_>, t: &mut Vec<u16>, at: usize) -> usize
+    requires { at < 4096 }
+    ensures read { choices.Reads (specs.long 24 at 0 t.old) s.old s.new (result, t.new) }
+    ensures small { result ≤ 24 }
+{
+    for l in 0..24usize {
+        if !bit(s, t, at + l) {
+            return l;
+        }
+    }
+    24
+}
+
+/// A bit that is only there if `c` says so.
+#[inline(always)]
+fn maybe(s: &mut Source<'_>, t: &mut Vec<u16>, c: bool, i: usize) -> bool
+    ensures { choices.Reads (specs.maybe c i t.old) s.old s.new (result, t.new) }
+{
+    if c { bit(s, t, i) } else { false }
+}
+
+/// A number of l bits below its first one, of which one is foretold.
+fn below(s: &mut Source<'_>, t: &mut Vec<u16>, at: usize, l: usize) -> u32
+    requires { (at < 2048) × (l ≤ 24) }
+    ensures read { choices.Reads (specs.below at l t.old) s.old s.new (result, t.new) }
+    ensures small { result < 33554432 }
+{
+    if l == 0 {
+        return 1;
+    }
+    let first = if bit(s, t, at + 27 + l) { 3 } else { 2 };
+    (even(s, first, l as u32 - 1) % 33554432) as u32
+}
+
+/// A number with a sign, below 2^25: whether it is 0, its sign, how many bits it has, and those below the first one, of which one is foretold.
+fn number(s: &mut Source<'_>, t: &mut Vec<u16>, at: usize) -> i32
+    requires { at < 2048 }
+    ensures read { choices.Reads (specs.number at t.old) s.old s.new (result, t.new) }
+    ensures small { (neg_ℤ (pos 33554432) <ℤ result) × (result <ℤ pos 33554432) }
+{
+    if bit(s, t, at) {
+        return 0;
+    }
+    let less = bit(s, t, at + 1);
+    let l = length(s, t, at + 2);
+    let v = below(s, t, at, l) as i32;
+    if less { -v } else { v }
+}
+
+/// Three bits, each with its own odds by those before it.
+fn three(s: &mut Source<'_>, t: &mut Vec<u16>, at: usize) -> u8
+    requires { at < 2048 }
+    ensures { choices.Reads (specs.three at t.old) s.old s.new (result, t.new) }
+{
+    let a = if bit(s, t, at + 1) { 1 } else { 0 };
+    let b = if bit(s, t, at + 2 + a) { 1 } else { 0 };
+    let c = if bit(s, t, at + 4 + 2 * a + b) { 1 } else { 0 };
+    (4 * a + 2 * b + c) as u8
+}
+
+// ---- where units were
+
+/// The middle one of three.
+#[inline(always)]
+fn middle(a: i16, b: i16, c: i16) -> i16
+    ensures { result ≡ specs.middle a b c }
+{
+    if a > b {
+        if b > c { b } else if a > c { c } else { a }
+    } else {
+        if a > c { a } else if b > c { c } else { b }
+    }
+}
+
+/// What the units to the left, above, and above to the right say about unit i.
+fn expected(v: &[i16], across: u32, i: u32) -> i16
+    requires { 0 < across }
+    ensures { result ≡ specs.expected v.now across i }
+{
+    let x = i % across;
+    let l = if x > 0 { weight(v, i as usize - 1) } else { 0 };
+    if i < across {
+        return l;
+    }
+    let up = (i - across) as usize;
+    let u = weight(v, up);
+    middle(l, u, if x < across - 1 { weight(v, up + 1) } else if x > 0 { weight(v, up.saturating_sub(1)) } else { u })
+}
+
+/// How far two numbers are apart.
+#[inline(always)]
+fn apart(a: i16, b: i16) -> u32
+    ensures value { result ≡ specs.apart a b }
+    ensures small { result < 65536 }
+{
+    (a as i32 - b as i32).unsigned_abs()
+}
+
+/// 0 for nothing, 1 up to 4, and 2 above that.
+#[inline(always)]
+fn much(v: u32) -> usize
+    ensures value { result ≡ specs.much v }
+    ensures small { result < 3 }
+{
+    if v > 4 { 2 } else if v > 0 { 1 } else { 0 }
+}
+
+/// How well what was expected of the unit to the left fits this one.
+fn unlike(f: &Side, across: u32, i: u32, x: i16, y: i16) -> usize
+    requires { 0 < across }
+    ensures value { result ≡ specs.unlike f.now across i x y }
+    ensures small { result < 3 }
+{
+    if i % across == 0 {
+        return 0;
+    }
+    much(apart(weight(&f.right, i as usize - 1), x) + apart(weight(&f.down, i as usize - 1), y))
+}
+
+/// How many of the units to the left and above are as before.
+fn still(copy: &[u8], across: u32, i: u32) -> usize
+    requires { 0 < across }
+    ensures value { result ≡ specs.still copy.now across i }
+    ensures small { result < 3 }
+{
+    let left = if i % across > 0 && at8(copy, i as usize - 1) > 0 { 1 } else { 0 };
+    let above = if i >= across && at8(copy, (i - across) as usize) > 0 { 1 } else { 0 };
+    left + above
+}
+
+/// Whether a unit wasn't too far away: 2048 pixels at most.
+#[inline(always)]
+fn near(v: i16) -> bool
+    ensures { result ≡ specs.near v }
+{
+    v > -8192 && v < 8192
+}
+
+/// Where unit i was. Says no if that is too far away.
+fn moved(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, across: u32, i: u32) -> bool
+    requires { 0 < across }
+    ensures read { choices.Reads (specs.moved across i (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    let x = expected(&f.right, across, i);
+    let y = expected(&f.down, across, i);
+    let like = unlike(f, across, i, x, y);
+    let same = bit(s, t, COPY + still(&f.copy, across, i));
+    put8(&mut f.copy, i as usize, if same { 1 } else { 0 });
+    let more = number(s, t, VECTORS + like * 52);
+    let more2 = number(s, t, VECTORS + 156 + much(more.unsigned_abs()) * 52);
+    let x = wrap(x as i32 + more);
+    let y = wrap(y as i32 + more2);
+    put_weight(&mut f.right, i as usize, x);
+    put_weight(&mut f.down, i as usize, y);
+    near(x) && near(y)
+}
+
+/// Where all units were.
+fn motion(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, across: u32, units: u32) -> bool
+    requires { 0 < across }
+    ensures read { choices.Reads (specs.motion across units (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    for i in 0..units {
+        if !moved(s, t, f, across, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- weights
+
+/// How many inputs a sample of plane k has: 16 nearby, 10 in the frame before, and up to 2 in the planes before.
+#[inline(always)]
+pub fn inputs(k: usize, first: bool) -> usize
+    ensures value { result ≡ specs.inputs k first }
+    ensures small { result ≤ 28 }
+{
+    (if first { 16 } else { 26 }) + if k > 1 { 2 } else { k }
+}
+
+/// 32 weights as they were.
+fn same_set(w: &mut Vec<i16>, was: &[i16], base: usize)
+    requires { base < 65536 }
+    ensures { w.new ≡ specs.same_set was.now base w.old }
+{
+    for i in 0..32usize {
+        put_weight(w, base + i, weight(was, base + i));
+    }
+}
+
+/// And 32 that are 0.
+fn no_set(w: &mut Vec<i16>, base: usize)
+    requires { base < 65536 }
+    ensures { w.new ≡ specs.no_set base w.old }
+{
+    for i in 0..32usize {
+        put_weight(w, base + i, 0);
+    }
+}
+
+/// Which weight is what the others leave.
+#[inline(always)]
+fn left_over(first: bool) -> usize
+    ensures value { result ≡ specs.left_over first }
+    ensures small { result < 17 }
+{
+    if first { 0 } else { 16 }
+}
+
+/// Weight i of a set, which it adds to `sum` unless it is for another plane. Says no if one of them is too large.
+fn one_weight(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<i16>, sum: &mut i32, was: &[i16], at: usize, base: usize, first: bool, old: bool, i: usize) -> bool
+    requires { (base < 65536) × (i < 32) × (at < 2048) }
+    ensures { choices.Reads (specs.one_weight was.now at base first old i (t.old, w.old, sum.old)) s.old s.new (result, (t.new, w.new, sum.new)) }
+{
+    if i == left_over(first) {
+        return true;
+    }
+    let is = if old { weight(was, base + i) as i32 } else { 0 };
+    let v = number(s, t, at) + is;
+    if v <= -8192 || v >= 8192 {
+        return false;
+    }
+    put_weight(w, base + i, wrap(v));
+    if i < (if first { 16 } else { 25 }) {
+        *sum = sum.wrapping_add(v);
+    }
+    true
+}
+
+/// All weights of a set but that one.
+fn most(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<i16>, sum: &mut i32, was: &[i16], at: usize, base: usize, first: bool, old: bool, n: usize) -> bool
+    requires { (base < 65536) × (n ≤ 28) × (at < 2048) }
+    ensures { choices.Reads (specs.most was.now at base first old n (t.old, w.old, sum.old)) s.old s.new (result, (t.new, w.new, sum.new)) }
+{
+    for i in 0..n {
+        if !one_weight(s, t, w, sum, was, at, base, first, old, i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A new set: all weights but one, and then this one, so that those for one plane come to 256.
+fn new_set(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<i16>, was: &[i16], k: usize, base: usize, first: bool, old: bool) -> bool
+    requires { (base < 65536) × (k < 4) }
+    ensures { choices.Reads (specs.new_set was.now k base first old (t.old, w.old)) s.old s.new (result, (t.new, w.new)) }
+{
+    let at = WEIGHTS + (k * 2 + if old { 0 } else { 1 }) * 52;
+    no_set(w, base);
+    let mut sum: i32 = 0;
+    if !most(s, t, w, &mut sum, was, at, base, first, old, inputs(k, first)) {
+        return false;
+    }
+    if sum <= -16384 || sum >= 16384 {
+        return false;
+    }
+    put_weight(w, base + left_over(first), wrap(256 - sum));
+    true
+}
+
+/// Set j of plane k. The frame before has `old` of them.
+fn one_set(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<i16>, was: &[i16], k: usize, first: bool, old: usize, j: usize) -> bool
+    requires { (k < 4) × (j < 64) }
+    ensures { choices.Reads (specs.one_set was.now k first old j (t.old, w.old)) s.old s.new (result, (t.new, w.new)) }
+{
+    let base = (k * 64 + j) * 32;
+    if maybe(s, t, j < old, STILL + k) {
+        same_set(w, was, base);
+        return true;
+    }
+    new_set(s, t, w, was, k, base, first, j < old)
+}
+
+/// So many sets of plane k.
+fn all_sets(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<i16>, was: &[i16], k: usize, first: bool, old: usize, count: usize) -> bool
+    requires { (k < 4) × (count ≤ 64) }
+    ensures { choices.Reads (specs.all_sets was.now k first old count (t.old, w.old)) s.old s.new (result, (t.new, w.new)) }
+{
+    for j in 0..count {
+        if !one_set(s, t, w, was, k, first, old, j) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- which set each unit has
+
+/// 1 if they are the same.
+#[inline(always)]
+fn hit(a: u8, b: u8) -> usize
+    ensures value { result ≡ specs.hit a b }
+    ensures small { result < 2 }
+{
+    if a == b { 1 } else { 0 }
+}
+
+/// Six bits, each with its own odds by those before it.
+fn six(s: &mut Source<'_>, t: &mut Vec<u16>, at: usize) -> u8
+    requires { at < 2048 }
+    ensures { choices.Reads (specs.six 6 at 1 t.old) s.old s.new (result, t.new) }
+{
+    let mut node: usize = 1;
+    for _ in 0..6usize {
+        node = (node * 2 + if bit(s, t, at + node) { 1 } else { 0 }) % 128;
+    }
+    (node % 64) as u8
+}
+
+/// Which set a unit has, if the ones to the left and above have l and u, and it had `before` in the frame before. 255 stands for none.
+fn which(s: &mut Source<'_>, t: &mut Vec<u16>, k: usize, l: u8, u: u8, before: u8) -> u8
+    requires { k < 4 }
+    ensures { choices.Reads (specs.which k l u before t.old) s.old s.new (result, t.new) }
+{
+    if bit(s, t, SAME + k * 4 + (if l == u { 2 } else { 0 }) + hit(l, before)) {
+        return l;
+    }
+    if maybe(s, t, u != l, ABOVE + k * 4 + hit(u, before)) {
+        return u;
+    }
+    if maybe(s, t, before < 255 && before != l && before != u, THEN + k) {
+        return before;
+    }
+    six(s, t, SET + k * 64)
+}
+
+/// The set of unit i of plane k. One that is as before takes it from the unit beside it.
+fn unit_set(s: &mut Source<'_>, t: &mut Vec<u16>, set: &mut Vec<u8>, copy: &[u8], was: &[u8], old: bool, k: usize, across: u32, units: u32, count: usize, i: u32) -> bool
+    requires { (0 < across) × (k < 4) }
+    ensures { choices.Reads (specs.unit_set copy.now was.now old k across units count i (t.old, set.old)) s.old s.new (result, (t.new, set.new)) }
+{
+    let at = k * units as usize + i as usize;
+    let left = if i % across > 0 { at8(set, at.saturating_sub(1)) } else { 0 };
+    let above = if i >= across { at8(set, at.saturating_sub(across as usize)) } else { 0 };
+    if at8(copy, i as usize) > 0 {
+        put8(set, at, if i % across > 0 { left } else { above });
+        return true;
+    }
+    let before = if old { at8(was, at) } else { 255 };
+    let v = which(s, t, k, left, if i >= across { above } else { left }, before);
+    put8(set, at, v);
+    (v as usize) < count
+}
+
+fn all_units(s: &mut Source<'_>, t: &mut Vec<u16>, set: &mut Vec<u8>, copy: &[u8], was: &[u8], old: bool, k: usize, across: u32, units: u32, count: usize) -> bool
+    requires { (0 < across) × (k < 4) }
+    ensures { choices.Reads (specs.all_units copy.now was.now old k across units count (t.old, set.old)) s.old s.new (result, (t.new, set.new)) }
+{
+    for i in 0..units {
+        if !unit_set(s, t, set, copy, was, old, k, across, units, count, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- how errors are spread
+
+/// The width of level i + 8 of plane k, by what it was in the frame before, or by the one before it.
+fn one_width(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<u8>, was: &[u8], follows: bool, k: usize, i: usize) -> bool
+    requires { (k < 4) × (i < 112) }
+    ensures { choices.Reads (specs.one_width was.now follows k i (t.old, w.old)) s.old s.new (result, (t.new, w.new)) }
+{
+    let at = k * 128 + i + 8;
+    let is = if follows { at8(was, at) } else if i > 0 { at8(w, at - 1) } else { 111 };
+    let v = number(s, t, WIDTHS + k * 52) + is as i32;
+    if v < 0 || v > 111 {
+        return false;
+    }
+    put8(w, at, v as u8);
+    true
+}
+
+/// There are 8 more widths on either side.
+fn edges(w: &mut Vec<u8>, k: usize)
+    requires { k < 4 }
+    ensures { w.new ≡ specs.edges k w.old }
+{
+    for i in 0..8usize {
+        put8(w, k * 128 + i, 0);
+        put8(w, k * 128 + 120 + i, 0);
+    }
+}
+
+/// The widths of plane k, for 112 levels of the errors nearby.
+fn all_widths(s: &mut Source<'_>, t: &mut Vec<u16>, w: &mut Vec<u8>, was: &[u8], follows: bool, k: usize) -> bool
+    requires { k < 4 }
+    ensures { choices.Reads (specs.all_widths was.now follows k (t.old, w.old)) s.old s.new (result, (t.new, w.new)) }
+{
+    edges(w, k);
+    for i in 0..112usize {
+        if !one_width(s, t, w, was, follows, k, i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The widths of plane 1 for plane 2.
+fn twice(w: &mut Vec<u8>)
+    ensures { w.new ≡ specs.twice w.old }
+{
+    for i in 0..128usize {
+        let c = at8(w, 128 + i);
+        put8(w, 256 + i, c);
+    }
+}
+
+/// Plane 2 has its distributions from plane 1.
+fn shared(f: &mut Side)
+    ensures { f.new ≡ specs.shared f.old }
+{
+    let c = at8(&f.care, 1);
+    put8(&mut f.care, 2, c);
+    let c = at8(&f.shape, 1);
+    put8(&mut f.shape, 2, c);
+    twice(&mut f.widths);
+}
+
+/// The distributions of plane k.
+fn spread(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, was: &[u8], follows: bool, k: usize) -> bool
+    requires { k < 4 }
+    ensures read { choices.Reads (specs.spread was.now follows k (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    let c = three(s, t, CARE + k * 8);
+    put8(&mut f.care, k, c);
+    let c = three(s, t, SHAPE + k * 8);
+    put8(&mut f.shape, k, c);
+    all_widths(s, t, &mut f.widths, was, follows, k)
+}
+
+/// The sets of plane k, and which one each unit has. `old` is how many the frame before has with the same inputs.
+fn weighed(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, was: &Side, old: usize, z: &Sizes, k: usize) -> bool
+    requires { (0 < z.now.across) × (k < 4) × (old < 256) }
+    ensures read { choices.Reads (specs.weighed was.now old z.now k (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    let count = number(s, t, SETS) + old as i32;
+    if count < 1 || count > 64 {
+        return false;
+    }
+    put8(&mut f.sets, k, count as u8);
+    all_sets(s, t, &mut f.weights, &was.weights, k, f.first, old, count as usize)
+        && all_units(s, t, &mut f.set, &f.copy, &was.set, old > 0, k, z.across as u32, z.units, count as usize)
+}
+
+/// What is known of plane k.
+fn plane(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, was: &Side, follows: bool, z: &Sizes, k: usize) -> bool
+    requires { (0 < z.now.across) × (k < 4) }
+    ensures read { choices.Reads (specs.plane was.now follows z.now k (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    let old = if follows && !f.first && !was.first { at8(&was.sets, k) as usize } else { 0 };
+    if !weighed(s, t, f, was, old, z, k) {
+        return false;
+    }
+    if z.two && k == 2 {
+        shared(f);
+        return true;
+    }
+    spread(s, t, f, &was.widths, follows, k)
+}
+
+fn all_planes(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, was: &Side, follows: bool, z: &Sizes) -> bool
+    requires { (0 < z.now.across) × (z.now.count ≤ 4) }
+    ensures read { choices.Reads (specs.all_planes was.now follows z.now (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    for k in 0..z.count {
+        if !plane(s, t, f, was, follows, z, k) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many states the samples share.
+fn states(s: &mut Source<'_>, t: &mut Vec<u16>) -> usize
+    ensures read { choices.Reads (specs.states t.old) s.old s.new (result, t.new) }
+    ensures few { specs.Few result }
+{
+    if !bit(s, t, STATES) {
+        32
+    } else if !bit(s, t, STATES + 1) {
+        8
+    } else {
+        1
+    }
+}
+
+/// Where all units were, if there is a frame before.
+fn moves(s: &mut Source<'_>, t: &mut Vec<u16>, f: &mut Side, follows: bool, z: &Sizes) -> bool
+    requires { 0 < z.now.across }
+    ensures read { choices.Reads (specs.moves follows z.now (t.old, f.old)) s.old s.new (result, (t.new, f.new)) }
+    ensures same { f.new.states ≡ f.old.states }
+{
+    if follows { motion(s, t, f, z.across as u32, z.units) } else { true }
+}
+
+/// All of it. `was` is that of the frame before, if `follows` says that there is one. Says no if no packer writes it.
+pub fn side(s: &mut Source<'_>, t: &mut Vec<u16>, was: &Side, follows: bool, z: &Sizes) -> Option<Side>
+    requires { (0 < z.now.across) × (z.now.count ≤ 4) }
+    ensures read { choices.Reads (specs.side was.now follows z.now t.old) s.old s.new (result, t.new) }
+    ensures few { (f : types.Side) → result ≡ Some f → specs.Few f.states }
+{
+    let many = states(s, t);
+    let mut f = given(z.units);
+    f.first = !follows;
+    f.states = many;
+    if !moves(s, t, &mut f, follows, z) {
+        return None;
+    }
+    if all_planes(s, t, &mut f, was, follows, z) { Some(f) } else { None }
+}

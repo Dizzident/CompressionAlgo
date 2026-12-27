@@ -1,0 +1,186 @@
+//! Streams that come in pieces, with a few other bytes before each: PNG cuts them every 8 KB or so. A stream that breaks off, and has four bytes before it that come again
+//! later, may be one. What lies between two pieces is as long everywhere, and which length it has shows when all of it unpacks.
+
+use lists::at8;
+use parsed::{parse, Common, Parsed};
+
+/// The longest piece and the shortest one, and how long they are on average at least.
+const LONGEST: usize = 2097152;
+const SHORTEST: usize = 256;
+const MEAN: usize = 64;
+
+/// The bytes from `from` up to `to` of the data.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// A stream in pieces.
+#[derive(Drop)]
+pub struct Joined {
+    pub pieces: Vec<Piece>,
+    pub gap: usize, // what stands between two of them
+    pub whole: Vec<u8>,
+    pub parsed: Parsed,
+}
+
+/// The four bytes at place i, if they are there.
+fn mark(d: &[u8], i: usize) -> Option<u32> {
+    if d.len() < 4 || i > d.len() - 4 {
+        return None;
+    }
+    Some(at8(d, i) as u32 + at8(d, i + 1) as u32 * 256 + at8(d, i + 2) as u32 * 65536 + at8(d, i + 3) as u32 * 16777216)
+}
+
+/// Where these four bytes come next, from place `from` on and before `end`.
+fn next(d: &[u8], from: usize, end: usize, m: u32) -> Option<usize> {
+    let to = from.saturating_add(LONGEST);
+    let to = if to < end { to } else { end };
+    let to = if to < d.len() { to } else { d.len() };
+    let first = (m % 256) as u8;
+    let mut i = from;
+    'next: while i < to && to - i >= 4 {
+        if d[i] == first && mark(d, i) == Some(m) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether what stands before place i comes again before `end`.
+pub fn seen(d: &[u8], i: usize, end: usize) -> bool {
+    let from = i.saturating_add(SHORTEST);
+    let near = if i >= 4 { mark(d, i - 4) } else { None };
+    let far = if i >= 6 { mark(d, i - 6) } else { None };
+    let is = match near {
+        Some(m) => next(d, from, end, m).is_some(),
+        None => false,
+    };
+    is || match far {
+        Some(m) => next(d, from, end, m).is_some(),
+        None => false,
+    }
+}
+
+/// The pieces up to so many bytes.
+#[derive(Drop)]
+struct Course {
+    pieces: Vec<Piece>,
+    whole: Vec<u8>,
+    at: Option<usize>, // where the next one begins
+    next: Option<usize>, // and the mark behind it
+    close: bool, // two marks are closer than what lies between pieces, so the stream has to end before that
+}
+
+fn gather(d: &[u8], c: &mut Course, m: u32, between: usize, enough: usize) {
+    let mut f = d.len();
+    'gather: while f > 0 {
+        f -= 1;
+        let at = match c.at {
+            None => return,
+            Some(at) => at,
+        };
+        if c.whole.len() >= enough || at > d.len() {
+            return;
+        }
+        let end = match c.next {
+            Some(next) => next.saturating_sub(between),
+            None => if d.len() - at > LONGEST { at + LONGEST } else { d.len() },
+        };
+        if end < at || end > d.len() {
+            c.close = true;
+            c.at = None;
+            return;
+        }
+        c.pieces.push(Piece { from: at, to: end });
+        c.whole.extend_from_slice(&d[at..end]);
+        match c.next {
+            None => {
+                c.at = None;
+            }
+            Some(there) => {
+                let from = there.saturating_add(4);
+                c.at = Some(from);
+                c.next = next(d, from, d.len(), m);
+            }
+        }
+    }
+}
+
+/// Only the pieces that the first `long` bytes are made of, if each begins where the one before it and what lies between them end.
+fn cut(pieces: &[Piece], long: usize, gap: usize) -> Option<Vec<Piece>> {
+    let mut left = long;
+    let mut all: Vec<Piece> = Vec::new();
+    let mut end: usize = 0;
+    'cut: for &p in pieces {
+        if left == 0 {
+            break;
+        }
+        if all.len() > 0 && end.saturating_add(gap) != p.from {
+            return None;
+        }
+        let n = p.to.saturating_sub(p.from);
+        let n = if n < left { n } else { left };
+        end = p.from.saturating_add(n);
+        all.push(Piece { from: p.from, to: end });
+        left = left.saturating_sub(n);
+    }
+    if left > 0 || all.len() < 2 || all.len() > long / MEAN { None } else { Some(all) }
+}
+
+/// The stream at place i, if its pieces begin behind the mark m and have so many bytes between them besides. `waste` counts what was unpacked for nothing.
+fn joined(d: &[u8], i: usize, m: u32, first: usize, between: usize, common: &Common, most: usize, waste: &mut usize) -> Option<Joined> {
+    let mut c = Course { pieces: Vec::new(), whole: Vec::new(), at: Some(i), next: Some(first), close: false };
+    let mut enough: usize = 262144;
+    let gap = between.saturating_add(4);
+    'more: for _ in 0..16u32 {
+        gather(d, &mut c, m, between, enough);
+        let p = parse(&c.whole, common, most);
+        let ends = c.at.is_none();
+        let last = if c.pieces.len() > 0 { c.pieces[c.pieces.len() - 1].to } else { 0 };
+        // a stream may stop before its end only where the data does
+        if p.fine && (p.whole || (ends && !c.close && last == d.len())) {
+            let pieces = cut(&c.pieces, p.bits.saturating_add(7) / 8, gap)?;
+            return Some(Joined { pieces, gap, whole: c.whole, parsed: p });
+        }
+        *waste = (*waste).saturating_add(p.text.len()).saturating_add(p.blocks.len().saturating_mul(1000));
+        if !p.fine || ends {
+            return None;
+        }
+        enough = enough.saturating_mul(4);
+    }
+    None
+}
+
+const BETWEEN: [u8; 7] = [8, 4, 0, 12, 2, 6, 16];
+
+/// The stream at place i, put together from its pieces.
+pub fn join(d: &[u8], i: usize, common: &Common, most: usize, waste: &mut usize) -> Option<Joined> {
+    // two bytes of zlib's own may come first
+    'before: for z in 0..2usize {
+        let back = if z == 0 { 6 } else { 4 };
+        if i < back {
+            continue;
+        }
+        let m = match mark(d, i - back) {
+            None => return None,
+            Some(m) => m,
+        };
+        if m == m % 256 * 16843009 {
+            continue;
+        }
+        let first = match next(d, i.saturating_add(SHORTEST), d.len(), m) {
+            None => continue,
+            Some(first) => first,
+        };
+        'between: for g in 0..7usize {
+            let x = joined(d, i, m, first, at8(&BETWEEN, g) as usize, common, most, waste);
+            if x.is_some() {
+                return x;
+            }
+        }
+    }
+    None
+}

@@ -1,9 +1,16 @@
--- For loops that push one value after the other, or count.
+-- For loops that push one value after the other, or count, and for what lies where in a list.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.lists.specs use listed
+from RattleGenerated.Prelude use Option, Some
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, binary32, canonicalize, fin, inf, is_nan, nan
+from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
+from native.List use elements, drop, get_elem?, get_or, length, length-append, length-replicate, lengths, replicate, set
 from native.Nat use mod-eq_of_lt
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.Bool use Bool, false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub following : (k n space : ℕ) → k < n → n < space → (k + 1) % space ≡ suc k
@@ -13,3 +20,108 @@ pub grows : {A : Type 0} (f : ℕ → A) (k next : ℕ) (out new : List A) (v : 
     new ≡ listed f next
 unfolding listed
 grows f k next out new v before pushed is up = pushed ∙ ap (λ l. l ++ [ v ]) before ∙ ap (λ x. listed f k ++ [ x ]) is ∙ ap (listed f) (sym up)
+
+-- The same, after others.
+pub grows-on : {A : Type 0} (f : ℕ → A) (first out new : List A) (k next : ℕ) (v : A) → out ≡ first ++ listed f k → new ≡ out ++ [ v ] → v ≡ f k → next ≡ suc k →
+    new ≡ first ++ listed f next
+unfolding listed
+grows-on f first out new k next v before pushed is up =
+    pushed ∙ ap (λ l. l ++ [ v ]) before ∙ append_assoc first (listed f k) [ v ] ∙ ap (λ x. first ++ (listed f k ++ [ x ])) is ∙ ap (λ n. first ++ listed f n) (sym up)
+
+pub listed-none : {A : Type 0} (f : ℕ → A) → listed f 0 ≡ []
+unfolding listed
+listed-none f = refl
+
+pub length-listed : {A : Type 0} (f : ℕ → A) (n : ℕ) → length (listed f n) ≡ n
+unfolding listed
+length-listed f zero = refl
+length-listed f (suc n) = omega (length-listed f n, length-append (listed f n) [ f n ])
+
+at-end : {A : Type 0} (l : List A) (v d : A) (n : ℕ) → length l ≡ n → get_or (l ++ [ v ]) n d ≡ v
+at-end l v d n is = grind (elements, is)
+
+before-end : {A : Type 0} (l : List A) (v d : A) (k : ℕ) → k < length l → get_or (l ++ [ v ]) k d ≡ get_or l k d
+before-end l v d k lt = grind (elements, lt)
+
+pub get-listed : {A : Type 0} (f : ℕ → A) (d : A) (n k : ℕ) → k < n → get_or (listed f n) k d ≡ f k
+unfolding listed
+get-listed f d zero k lt = absurd omega
+get-listed f d (suc n) k lt = elim (let cases : (k < n) ⊎ (k ≡ n) = omega in cases) [
+      | inl less ↦ before-end (listed f n) (f n) d k (omega (less, length-listed f n)) ∙ get-listed f d n k less
+      | inr same ↦ ap (λ j. get_or (listed f n ++ [ f n ]) j d) same ∙ at-end (listed f n) (f n) d n (length-listed f n) ∙ ap f (sym same)
+      ]
+
+pub held : {A : Type 0} (l : List A) (i : ℕ) (d v : A) → get_elem? l i ≡ Some v → get_or l i d ≡ v
+held [] i d v e = absurd (cc e)
+held (x ∷ l) zero d v e = cc e
+held (x ∷ l) (suc i) d v e = held l i d v e
+
+pub past-end : {A : Type 0} (l : List A) (i : ℕ) (d : A) → length l ≤ i → get_or l i d ≡ d
+past-end [] i d le = refl
+past-end (x ∷ l) zero d le = absurd omega
+past-end (x ∷ l) (suc i) d le = past-end l i d omega
+
+pub nothing-left : {A : Type 0} (l : List A) (i : ℕ) → length l ≤ i → drop i l ≡ []
+nothing-left [] zero le = refl
+nothing-left [] (suc i) le = refl
+nothing-left (x ∷ l) zero le = absurd omega
+nothing-left (x ∷ l) (suc i) le = nothing-left l i omega
+
+pub set-beyond : {A : Type 0} (l : List A) (i : ℕ) (v : A) → length l ≤ i → set l i v ≡ l
+set-beyond [] i v le = refl
+set-beyond (x ∷ l) zero v le = absurd omega
+set-beyond (x ∷ l) (suc i) v le = ap (λ l. x ∷ l) (set-beyond l i v omega)
+
+-- What `to_bits` gives for a number are its bits.
+no-change : (x : Float) → is_nan (canonicalize x) ≡ false → canonicalize x ≡ x
+no-change (nan s q p) h = absurd (cc h)
+no-change (inf s) h = refl
+no-change (fin s m e) h = refl
+
+pub same-short : (x : Float) (n : ℕ) → n < 2 ^ 32 → canonicalize (of_bits binary32 n) ≡ x → is_nan x ≡ false → to_bits binary32 x ≡ n
+same-short x n lt e real =
+    let same : of_bits binary32 n ≡ x = sym (no-change (of_bits binary32 n) (ap is_nan e ∙ real)) ∙ e in
+    ap (to_bits binary32) (sym same) ∙ to_bits-of_bits binary32 n omega
+
+pub listed-same : {A : Type 0} (f g : ℕ → A) (n : ℕ) → ((j : ℕ) → j < n → f j ≡ g j) → listed f n ≡ listed g n
+unfolding listed
+listed-same f g zero same = refl
+listed-same f g (suc n) same = ap (λ r. r ++ [ f n ]) (listed-same f g n (λ j lt. same j (omega lt))) ∙ ap (λ x. listed g n ++ [ x ]) (same n omega)
+
+-- ---- an array that is filled from the front
+
+swapped : {A : Type 0} (a c : List A) (x v : A) (n : ℕ) → length a ≡ n → set (a ++ (x ∷ c)) n v ≡ a ++ (v ∷ c)
+swapped [] c x v n e = ap (λ n. set (x ∷ c) n v) (sym e)
+swapped (y ∷ a) c x v zero e = absurd (omega e)
+swapped (y ∷ a) c x v (suc n) e = ap (λ r. y ∷ r) (swapped a c x v n (omega e))
+
+next-dropped : {A : Type 0} (l : List A) (n : ℕ) → n < length l → (x : A) × (drop n l ≡ x ∷ drop (suc n) l)
+next-dropped [] n lt = absurd (omega lt)
+next-dropped (x ∷ l) zero lt = (x, refl)
+next-dropped (x ∷ l) (suc n) lt = next-dropped l n (omega lt)
+
+-- How long it is, if it began with n times the same.
+pub few : {A : Type 0} {a : A} {i n : ℕ} → i < n → i < length (replicate n a)
+few {a = a} {n = n} lt = omega (lt, length-replicate n a)
+
+pub all : {A : Type 0} {a : A} {n : ℕ} → length (replicate n a) ≤ n
+all {a = a} {n = n} = omega (length-replicate n a)
+
+-- What stands in it after n of them.
+abbrev pub Filled : {A : Type 0} → (ℕ → A) → List A → ℕ → List A → Type 0
+Filled f base n out = out ≡ listed f n ++ drop n base
+
+pub fills : {A : Type 0} (f : ℕ → A) (base out new : List A) (n next : ℕ) (v : A) → Filled f base n out → n < length base → new ≡ set out n v → v ≡ f n → next ≡ suc n →
+    Filled f base next new
+unfolding listed
+fills f base out new n next v before lt put is up =
+    let rest = next-dropped base n lt in
+    put ∙ ap (λ o. set o n v) before ∙ ap (λ r. set (listed f n ++ r) n v) rest.1
+      ∙ swapped (listed f n) (drop (suc n) base) rest.0 v n (length-listed f n)
+      ∙ ap (λ v. listed f n ++ (v ∷ drop (suc n) base)) is
+      ∙ sym (append_assoc (listed f n) [ f n ] (drop (suc n) base))
+      ∙ ap (λ n. listed f n ++ drop n base) (sym up)
+
+pub all-filled : {A : Type 0} (f : ℕ → A) (base out : List A) (n end : ℕ) → Filled f base n out → n ≡ end → length base ≤ end → out ≡ listed f end
+all-filled f base out n end is at short =
+    is ∙ ap (λ n. listed f n ++ drop n base) at ∙ ap (λ r. listed f end ++ r) (nothing-left base end short) ∙ append-nil (listed f end)

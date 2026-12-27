@@ -1,0 +1,89 @@
+-- That some notes lead to each answer, whatever the counters are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.choices.specs as choices
+from Rattle.choices.specs use Tree, bind, done
+from Rattle.choices.specs.Always use Always, always-any, always-bind
+from Rattle.choices.specs.Writing use Open, Path, climb-below, climb-path, even-path, open-bind, open-climb, open-counted, open-even, open-more, open-with, path-bind
+from Rattle.steps.specs use digits, size, size-most, size-top
+from Rattle.streams.specs use ask, bits, climb, flag, noted, number
+from Rattle.streams.types use Notes
+from native.Bool use eqb, eqb-eq-false_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Leads : {A : Type 0} → Tree A → A → Type 0
+Leads t v = (bs : List Bool) × Path t bs v
+
+pub leads-done : {A : Type 0} (a : A) → Leads (done a) a
+leads-done a = ([], refl)
+
+pub leads-is : {A : Type 0} (a b : A) → a ≡ b → Leads (done a) b
+leads-is a b e = ([], e)
+
+pub leads-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (a : A) (b : B) → Leads t a → Leads (f a) b → Leads (bind t f) b
+leads-bind t f a b r s = (r.0 ++ s.0, path-bind t f r.0 s.0 a b r.1 s.1)
+
+-- Which way a tree goes on.
+pub leads-if : {A : Type 0} (b c : Bool) (x y : Tree A) (v : A) → b ≡ c → Leads (cond c x y) v → Leads (cond b x y) v
+leads-if b c x y v e h = subst (λ b. Leads (cond b x y) v) (sym e) h
+
+pub leads-ask : (i rate : ℕ) (m : Notes) (b : Bool) → (m' : Notes) × Leads (ask i rate m) (b, m')
+unfolding ask
+leads-ask i rate m b = (_, ([ b ], ((open-counted i rate m.counters).0, refl)))
+
+pub leads-climb : (base n rate u : ℕ) (m : Notes) → u / 2 ^ n ≡ 1 → (m' : Notes) × Leads (climb base n rate m) (u, m')
+unfolding climb
+leads-climb base n rate u m one =
+    let r = climb-path n base rate u m.counters in
+    (noted m r.0,
+     leads-bind (choices.climb n base rate 1 m.counters) (λ (r : ℕ × List ℕ). done (r.0, noted m r.1)) (u, r.0) (u, noted m r.0)
+       (digits u n, subst (λ v. Path (choices.climb n base rate v m.counters) (digits u n) (u, r.0)) one r.1) (leads-done (u, noted m r.0)))
+
+pub leads-bits : (first n u : ℕ) → u / 2 ^ n ≡ first → Leads (bits first n) u
+unfolding bits
+leads-bits first n u e = (digits u n, subst (λ v. Path (choices.even n v) (digits u n) u) e (even-path n u))
+
+pub leads-flag : (i : ℕ) (m : Notes) (b : Bool) → (m' : Notes) × Leads (flag i m) (b, m')
+leads-flag i m b = leads-ask (2116 + i) 4 m b
+
+pub leads-number : (ctx v : ℕ) (m : Notes) → v < 9223372036854775808 → (m' : Notes) × Leads (number ctx m) (v, m')
+leads-number ctx v m lt =
+    let k = size 63 v in
+    let small : k ≤ 63 = size-most 63 v in
+    let one = leads-climb (1604 + ctx * 64) 6 4 (64 + k) m (let e : (64 + k) / 2 ^ 6 ≡ 1 = omega small in e) in
+    (one.0,
+     leads-bind (climb (1604 + ctx * 64) 6 4 m) (λ (k : ℕ × Notes). cond (eqb (k.0 - 64) 0) (done (0, k.1)) (bind (bits 1 (k.0 - 64 - 1)) (λ v. done (v, k.1)))) (64 + k, one.0) (v, one.0) one.1
+       (rest one.0 (size-top 63 v lt)))
+  where
+    rest : (m' : Notes) → ((v ≡ 0) × (size 63 v ≡ 0)) ⊎ ((j : ℕ) × (size 63 v ≡ suc j) × (v / 2 ^ j ≡ 1)) →
+        Leads {A = ℕ × Notes} (cond (eqb (64 + size 63 v - 64) 0) (done (0, m')) (bind (bits 1 (64 + size 63 v - 64 - 1)) (λ v. done (v, m')))) (v, m')
+    rest m' (inl h) = leads-if _ true _ _ (v, m') (ap (λ k. eqb (64 + k - 64) 0) h.1) (leads-is (0, m') (v, m') (ap (λ v. (v, m')) (sym h.0)))
+    rest m' (inr h) =
+        leads-if _ false _ _ (v, m') ((eqb-eq-false_iff (64 + size 63 v - 64) 0).1 (λ e. omega (e, h.1)))
+          (leads-bind (bits 1 (64 + size 63 v - 64 - 1)) (λ v. done (v, m')) v (v, m')
+            (leads-bits 1 (64 + size 63 v - 64 - 1) v (subst (λ j. v / 2 ^ j ≡ 1) (let e : h.0 ≡ 64 + size 63 v - 64 - 1 = omega h.1 in e) h.2)) (leads-done (v, m')))
+
+-- ---- how many bits it takes at most
+
+pub open-flag : (i : ℕ) (m : Notes) → Open 1 (flag i m)
+unfolding ask
+open-flag i m = open-bind {B = Bool × Notes} 1 0 (choices.counted (2116 + i) 4 m.counters) (λ (r : Bool × List ℕ). done (r.0, noted m r.1)) (open-counted (2116 + i) 4 m.counters) (λ a. tt)
+
+pub open-number : (ctx : ℕ) (m : Notes) → Open 68 (number ctx m)
+unfolding climb bits
+open-number ctx m =
+    let b = 1604 + ctx * 64 in
+    let t = choices.climb 6 b 4 1 m.counters in
+    let f : ℕ × List ℕ → Tree (ℕ × Notes) = λ r. done (r.0, noted m r.1) in
+    let g : ℕ × Notes → Tree (ℕ × Notes) = λ k. cond (eqb (k.0 - 64) 0) (done (0, k.1)) (bind (choices.even (k.0 - 64 - 1) 1) (λ v. done (v, k.1))) in
+    let low : Always (λ (r : ℕ × Notes). r.0 < 128) (bind t f) = always-bind (λ (r : ℕ × List ℕ). r.0 < 128) (λ (r : ℕ × Notes). r.0 < 128) t f (climb-below 6 b 4 1 m.counters) (λ a few. few) in
+    open-with (λ (r : ℕ × Notes). r.0 < 128) 6 62 (bind t f) g (open-bind 6 0 t f (open-climb 6 b 4 1 m.counters) (λ a. tt)) low (λ k few. rest (eqb (k.0 - 64) 0) k few)
+  where
+    rest : (c : Bool) (k : ℕ × Notes) → k.0 < 128 → Open {A = ℕ × Notes} 62 (cond c (done (0, k.1)) (bind (choices.even (k.0 - 64 - 1) 1) (λ v. done (v, k.1))))
+    rest true k few = tt
+    rest false k few =
+        let j = k.0 - 64 - 1 in
+        open-more (0 + j) 62 (bind (choices.even j 1) (λ v. done (v, k.1))) (omega few) (open-bind {B = ℕ × Notes} j 0 (choices.even j 1) (λ v. done (v, k.1)) (open-even j 1) (λ v. tt))

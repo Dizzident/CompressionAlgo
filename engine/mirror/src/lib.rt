@@ -1,0 +1,64 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! One code for both ways. A predictor asks for a bit, and says what a packer wants it to be: a `Source` reads the bit from a stream and doesn't
+//! look at the wish, and a `Target` writes what is wanted. So both ways run through the same predictor and learn the same. `comes-back` in the spec
+//! says that what was written is read again.
+
+use choices::Source;
+use coder64::Encoder;
+
+/// Where bits come from, or where they go.
+pub trait Side {
+    /// Whether each bit is what was wanted. Else it is what the stream has.
+    ghost writes: { Bool };
+    ghost spot: { Self → specs.Spot };
+
+    /// The next bit, which is a 1 with probability p / 4096.
+    fn bit(&mut self, p: u32, want: bool) -> bool
+        requires { p < 4096 }
+        ensures goes { specs.Goes writes (specs.bit p) (spot self.old) (spot self.new) result }
+        ensures wanted { writes ≡ true → result ≡ want };
+}
+
+impl Side for Source<'_> {
+    ghost writes = { false };
+    ghost spot = { λ s. specs.reader (specs.place s) };
+
+    #[inline(always)]
+    fn bit(&mut self, p: u32, want: bool) -> bool {
+        Source::bit(self, p)
+    }
+}
+
+/// A stream that is being written.
+#[derive(Drop)]
+pub struct Target {
+    pub c: Encoder,
+}
+
+impl Target {
+    pub fn new() -> Target
+        ensures { specs.writer result ≡ specs.begun }
+    {
+        Target { c: Encoder::new() }
+    }
+
+    /// The whole stream.
+    pub fn finish(self) -> Vec<u8>
+        ensures { result ≡ specs.ended (specs.writer self) }
+    {
+        self.c.finish()
+    }
+}
+
+impl Side for Target {
+    ghost writes = { true };
+    ghost spot = { λ t. specs.writer t };
+
+    #[inline(always)]
+    fn bit(&mut self, p: u32, want: bool) -> bool {
+        self.c.code(want, p);
+        want
+    }
+}

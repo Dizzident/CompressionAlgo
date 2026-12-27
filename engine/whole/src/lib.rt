@@ -1,0 +1,125 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A whole file from what the fast engine packed, block after block, so that only one of them is in memory. A file of up to 64 MiB, or a video of up to 512, is one block behind "FST5",
+//! and nothing says how much memory that takes. A longer one is cut into blocks (see `blocks`).
+
+use blocks::{check_sum, four, number, table, Block, Fault, Inside, Source, Table};
+
+ghost { from Rattle.blocks.specs use before, byte_at };
+ghost { from Rattle.blocks.types use Unread };
+ghost { from native.List use take };
+
+/// Where the file is written to.
+pub trait Sink {
+    /// What was written there.
+    ghost bytes: { Self → List ℕ };
+
+    /// Writes these bytes behind the others. `false` if that isn't possible.
+    fn put(&mut self, more: &[u8]) -> bool
+        ensures { result ≡ true → bytes self.new ≡ bytes self.old ++ more.now };
+}
+
+/// Why nothing came out, or not everything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    /// The packed file is refused.
+    Refused(Fault),
+    /// The file couldn't be written.
+    Unwritten,
+}
+
+/// How a block begins that holds video, behind its length and its checksum.
+const VIDEO: u8 = 27;
+
+/// Whether w begins with "FST" and then this byte.
+fn marked(w: &[u8], last: u8) -> bool
+    ensures { result ≡ specs.marked w.now last }
+{
+    w.len() >= 4 && w[0] == 70 && w[1] == 83 && w[2] == 84 && w[3] == last
+}
+
+/// How long a single block may be. What it holds begins 4 bytes after i, behind its checksum, and says there whether it is a video.
+fn longest(w: &[u8], i: usize) -> u64
+    requires { i ≤ length w.now }
+    ensures { result ≡ specs.longest (byte_at w.now (i + 4)) }
+{
+    if w.len() - i > 4 && w[i + 4] == VIDEO { 536870912 } else { 67108864 }
+}
+
+/// The table for a file of a single block, from its first 32 bytes w and its length. It may take all of the memory that a block of its length can.
+fn lone(w: &[u8], len: u64) -> Option<Table>
+    ensures { result ≡ specs.lone w.now len }
+{
+    if len < 9 || !marked(w, 53) {
+        return None;
+    }
+    let (n, i) = number(w, 4);
+    if n > longest(w, i) || len > n + 1048576 || w.len() - i < 4 {
+        return None;
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    blocks.push(Block { from: 0, length: n, at: 4, size: len - 4, sum: four(w, i), mib: 1048576 });
+    Some(Table { n, blocks })
+}
+
+/// Where the blocks of either kind of file are.
+pub fn layout<S: Source>(s: &S) -> Result<Table, Fault>
+    ensures ok { (t : _) → result ≡ Ok t → specs.layout (S-Source.bytes s.now) ≡ Some t }
+    ensures refused { (f : _) → result ≡ Err f → f ≢ Unread → specs.layout (S-Source.bytes s.now) ≡ None }
+    ensures unread { result ≡ Err Unread → S-Source.readable s.now ≡ false }
+{
+    let w = match s.get(0, 32) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    if marked(&w, 66) {
+        return table(s);
+    }
+    match lone(&w, s.len()) {
+        Some(t) => Ok(t),
+        None => Err(Fault::NotOurs),
+    }
+}
+
+/// What block b holds, if it is as long as the table says, and has its checksum.
+fn one<S: Source, I: Inside>(s: &S, inside: &I, b: Block) -> Result<Vec<u8>, Fault>
+    ensures ok { (v : List ℕ) → result ≡ Ok v → specs.held (I-Inside.gives inside.now) (S-Source.bytes s.now) b ≡ Some v }
+    ensures refused { (f : _) → result ≡ Err f → f ≢ Unread → specs.held (I-Inside.gives inside.now) (S-Source.bytes s.now) b ≡ None }
+    ensures unread { result ≡ Err Unread → S-Source.readable s.now ≡ false }
+{
+    let packed = match s.get(b.at, b.size as usize) {
+        Some(p) => p,
+        None => return Err(Fault::Unread),
+    };
+    let d = match inside.unpack(&packed, b.mib as u64 * 1048576) {
+        Some(d) => d,
+        None => return Err(Fault::Damaged),
+    };
+    if d.len() as u64 != b.length || check_sum(&d) != b.sum {
+        return Err(Fault::Damaged);
+    }
+    Ok(d)
+}
+
+/// Writes the file that was packed. If a block is damaged, those before it are written already: only `Ok` says that all is there.
+pub fn restore<S: Source, I: Inside, K: Sink>(s: &S, inside: &I, out: &mut K) -> Result<(), Halt>
+    ensures ok { result ≡ Ok tt → before (K-Sink.bytes out.old) (specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now)) ≡ Some (K-Sink.bytes out.new) }
+    ensures refused { (f : _) → result ≡ Err (types.Refused f) → f ≢ Unread → specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now) ≡ None }
+    ensures unread { result ≡ Err (types.Refused Unread) → S-Source.readable s.now ≡ false }
+{
+    let t = match layout(s) {
+        Ok(t) => t,
+        Err(f) => return Err(Halt::Refused(f)),
+    };
+    for &b in &t.blocks {
+        let d = match one(s, inside, b) {
+            Ok(d) => d,
+            Err(f) => return Err(Halt::Refused(f)),
+        };
+        if !out.put(&d) {
+            return Err(Halt::Unwritten);
+        }
+    }
+    Ok(())
+}

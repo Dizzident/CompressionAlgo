@@ -1,0 +1,393 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The weights that the first stage of a table of numbers gets for every 4096 rows of a column (`fit_block` and `fit_again` of prototype/fast/fast.c): each number from the last ones of its
+//! column, and, where that is worth its room, from how far off the columns before were in the same row. They are found by least squares, in floats, and sent as whole numbers. So nothing
+//! depends on how the floats are rounded but the size, and nothing is promised of them.
+
+mod related;
+mod starts;
+
+pub use related::{find, less_says};
+pub use starts::start;
+
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{at, float, whole};
+
+type Real = MaybeNan<f64>;
+
+/// So many rows have the same weights.
+const BLOCK: usize = 4096;
+/// A column leans on so many of those before it, at most.
+const BESIDE: usize = 15;
+/// How often the weights are fitted again, at most.
+const AGAIN: usize = 2;
+
+const ONE: u64 = 0x3ff0000000000000;
+const HALF: u64 = 0x3fe0000000000000;
+const TINY: u64 = 0x3d719799812dea11; // 1e-12
+const RIDGE: u64 = 0x3f1a36e2eb1c432d; // 1e-4
+const FLOOR: u64 = 0x3f50624dd2f1a9fc; // 1e-3
+const FULL: u64 = 0x40d0000000000000; // 16384
+const TAILS: u64 = 0x3ff6666666666666; // 1.4
+
+// ---- floats
+
+fn less(a: Real, b: Real) -> bool {
+    a < b
+}
+
+fn size(x: Real) -> Real {
+    if less(x, float(0)) { -x } else { x }
+}
+
+/// The logarithm to the base 2 of what is at least 1, but with straight lines between the powers of 2.
+fn logarithm(x: Real) -> Real {
+    let b = x.to_bits();
+    whole((b / 4503599627370496) as i64 - 1023) + whole((b % 4503599627370496) as i64) / whole(4503599627370496)
+}
+
+/// And back.
+fn power(x: Real) -> Real {
+    let k: u32 = FloatCast::cast(x);
+    let k = if k > 1000 { 1000 } else { k };
+    float((k as u64 + 1023) * 4503599627370496) * (float(ONE) + (x - whole(k as i64)))
+}
+
+/// The sum of the products of two lists.
+fn dot(a: &[Real], b: &[Real]) -> Real {
+    let mut s0 = float(0);
+    let mut s1 = float(0);
+    let mut s2 = float(0);
+    let mut s3 = float(0);
+    let mut i = 0;
+    'dot: while i < a.len() {
+        s0 = s0 + at(a, i) * at(b, i);
+        s1 = s1 + at(a, i.saturating_add(1)) * at(b, i.saturating_add(1));
+        s2 = s2 + at(a, i.saturating_add(2)) * at(b, i.saturating_add(2));
+        s3 = s3 + at(a, i.saturating_add(3)) * at(b, i.saturating_add(3));
+        i = i.saturating_add(4);
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+fn put(l: &mut Vec<Real>, i: usize, v: Real) {
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+// ---- least squares
+
+/// Place j of row i, with n in each.
+fn cell(n: usize, i: usize, j: usize) -> usize {
+    i.saturating_mul(n).saturating_add(j)
+}
+
+/// The products of inputs with each other, by rows, of which only those up to the diagonal are there.
+fn products(v: &[Vec<Real>]) -> Vec<Real> {
+    let n = v.len();
+    let mut out = vec![float(0); n.saturating_mul(n)];
+    for i in 0..n {
+        for j in 0..i + 1 {
+            put(&mut out, cell(n, i, j), dot(&v[i], &v[j]));
+        }
+    }
+    out
+}
+
+/// And with what they foretell.
+fn against(v: &[Vec<Real>], y: &[Real]) -> Vec<Real> {
+    let mut out: Vec<Real> = Vec::new();
+    for i in 0..v.len() {
+        out.push(dot(&v[i], y));
+    }
+    out
+}
+
+/// Cholesky's root of the products of n inputs, with a little more on the diagonal: this part of what they have there, and so much besides.
+pub fn root(p: &[Real], n: usize, ridge: Real, floor: Real) -> Vec<Real> {
+    let mut all = float(0);
+    for i in 0..n {
+        all = all + at(p, cell(n, i, i));
+    }
+    let more = all / whole(if n > 0 && n < 4096 { n as i64 } else { 1 }) * ridge + floor;
+    let mut l = vec![float(0); p.len()];
+    for i in 0..n {
+        for j in 0..i + 1 {
+            let mut sum = at(p, cell(n, i, j)) + if i == j { more } else { float(0) };
+            for k in 0..j {
+                sum = sum - at(&l, cell(n, i, k)) * at(&l, cell(n, j, k));
+            }
+            let v = if i == j { (if less(float(TINY), sum) { sum } else { float(TINY) }).sqrt() } else { sum / at(&l, cell(n, j, j)) };
+            put(&mut l, cell(n, i, j), v);
+        }
+    }
+    l
+}
+
+/// The first half of the way from there to the weights. The squares of these are what the inputs foretell of the target's.
+fn halfway(l: &[Real], n: usize, targets: &[Real]) -> Vec<Real> {
+    let mut w = vec![float(0); n];
+    for i in 0..n {
+        let mut sum = at(targets, i);
+        for k in 0..i {
+            sum = sum - at(l, cell(n, i, k)) * at(&w, k);
+        }
+        put(&mut w, i, sum / at(l, cell(n, i, i)));
+    }
+    w
+}
+
+/// The weights with which the inputs foretell best.
+pub fn solved(l: &[Real], n: usize, targets: &[Real]) -> Vec<Real> {
+    let mut w = halfway(l, n, targets);
+    let mut i = n;
+    'back: while i > 0 {
+        i -= 1;
+        let mut sum = at(&w, i);
+        for k in i + 1..n {
+            sum = sum - at(l, cell(n, k, i)) * at(&w, k);
+        }
+        put(&mut w, i, sum / at(l, cell(n, i, i)));
+    }
+    w
+}
+
+/// The same from the inputs.
+fn best_weights(v: &[Vec<Real>], y: &[Real]) -> Vec<Real> {
+    solved(&root(&products(v), v.len(), float(RIDGE), float(FLOOR)), v.len(), &against(v, y))
+}
+
+/// What is left of y when the inputs foretell it as well as they can.
+pub fn unforetold(v: &[Vec<Real>], y: &[Real]) -> Vec<Real> {
+    left(v, y, &best_weights(v, y))
+}
+
+/// What is left of y when the inputs with these weights are taken off.
+fn left(v: &[Vec<Real>], y: &[Real], w: &[Real]) -> Vec<Real> {
+    let mut out: Vec<Real> = Vec::new();
+    out.extend_from_slice(y);
+    for i in 0..v.len() {
+        let by = at(w, i);
+        for t in 0..out.len() {
+            let r = at(&out, t) - by * at(&v[i], t);
+            put(&mut out, t, r);
+        }
+    }
+    out
+}
+
+/// What the misses cost: the mean of their logarithms, and half the logarithm of their mean square.
+fn costs(r: &[Real]) -> (Real, Real) {
+    let mut cost = float(0);
+    let mut square = float(0);
+    for t in 0..r.len() {
+        let a = float(ONE) + size(r[t]);
+        cost = cost + logarithm(a);
+        square = square + a * a;
+    }
+    let n = whole(if r.len() > 0 && r.len() <= 65536 { r.len() as i64 } else { 1 });
+    (cost / n, logarithm(square / n) * float(HALF))
+}
+
+/// Least squares is not what misses cost: a miss of 1000 takes a few bits more than one of 10, not 10,000 times as many. So where some are far larger than most, the weights are fitted
+/// again, with each row counting less the farther it was missed, and kept if the logarithms of the misses add up to less.
+fn again(v: &[Vec<Real>], y: &[Real], first: Vec<Real>) -> Vec<Real> {
+    let mut best = first;
+    let mut r = left(v, y, &best);
+    let (mut least, mut square) = costs(&r);
+    for _ in 0..AGAIN {
+        if !less(least + float(TAILS), square) {
+            break;
+        }
+        // a typical miss, which a few far ones hardly move; one of twice that counts half
+        let narrow = float(HALF) / power(least);
+        let mut by: Vec<Real> = Vec::new();
+        for t in 0..r.len() {
+            let u = r[t] * narrow;
+            by.push((float(ONE) / (float(ONE) + u * u)).sqrt());
+        }
+        let mut heard: Vec<Vec<Real>> = Vec::new();
+        for i in 0..v.len() {
+            heard.push(times(&v[i], &by));
+        }
+        let w = best_weights(&heard, &times(y, &by));
+        r = left(v, y, &w);
+        let (cost, more) = costs(&r);
+        if !less(cost, least) {
+            break;
+        }
+        best = w;
+        least = cost;
+        square = more;
+    }
+    best
+}
+
+fn times(a: &[Real], b: &[Real]) -> Vec<Real> {
+    let mut out: Vec<Real> = Vec::new();
+    for i in 0..a.len() {
+        out.push(a[i] * at(b, i));
+    }
+    out
+}
+
+// ---- weights as they are sent
+
+/// The weights of a column in a block: how far their sum is shifted, those of the last numbers, the last one first, and those of the columns before, the nearest first.
+#[derive(Drop)]
+struct Fit {
+    shift: u32,
+    own: Vec<i16>,
+    others: Vec<i16>,
+}
+
+/// As whole numbers of 16 bits: `order` of them for the last numbers, and the rest for the columns before.
+fn rounded(w: &[Real], order: usize) -> Fit {
+    let mut most = float(0);
+    for i in 0..w.len() {
+        if less(most, size(w[i])) {
+            most = size(w[i]);
+        }
+    }
+    let mut shift: u32 = 14;
+    let mut unit = float(FULL);
+    'shift: while shift > 0 && less(float(FULL), most * unit) {
+        shift -= 1;
+        unit = unit * float(HALF);
+    }
+    let mut own: Vec<i16> = Vec::new();
+    let mut others: Vec<i16> = Vec::new();
+    for i in 0..w.len() {
+        let v = w[i] * unit;
+        let q: i16 = FloatCast::cast(if less(v, float(0)) { v - float(HALF) } else { v + float(HALF) });
+        if i < order {
+            own.push(q);
+        } else {
+            others.push(q);
+        }
+    }
+    Fit { shift, own, others }
+}
+
+fn number(x: &[i64], i: usize) -> i64 {
+    if i < x.len() { x[i] } else { 0 }
+}
+
+/// Error t of the column that stands m before the last one.
+fn error(errors: &[Vec<i64>], m: usize, t: usize) -> i64 {
+    if m < errors.len() { number(&errors[errors.len() - 1 - m], t) } else { 0 }
+}
+
+/// How far off the first stage is at number t.
+fn off(f: &Fit, x: &[i64], errors: &[Vec<i64>], t: usize) -> i64 {
+    let mut s: i64 = 0;
+    for k in 0..f.own.len() {
+        if k < t {
+            s = s.wrapping_add((f.own[k] as i64).wrapping_mul(number(x, t - 1 - k)));
+        }
+    }
+    for m in 0..f.others.len() {
+        s = s.wrapping_add((f.others[m] as i64).wrapping_mul(error(errors, m, t)));
+    }
+    let half = ((1u64 << (f.shift % 64)) / 2) as i64;
+    number(x, t).wrapping_sub(s.wrapping_add(half) >> (f.shift % 64))
+}
+
+/// The same for the rows of a block.
+fn all_off(f: &Fit, x: &[i64], errors: &[Vec<i64>], from: usize, to: usize) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for t in from..to {
+        out.push(off(f, x, errors, t));
+    }
+    out
+}
+
+/// What a number of these rows is foretold from: a list for each weight.
+fn inputs(x: &[i64], errors: &[Vec<i64>], from: usize, to: usize, order: usize, beside: usize) -> Vec<Vec<Real>> {
+    let mut v: Vec<Vec<Real>> = Vec::new();
+    for k in 0..order {
+        let mut l: Vec<Real> = Vec::new();
+        for t in from..to {
+            l.push(whole(if k < t { number(x, t - 1 - k) } else { 0 }));
+        }
+        v.push(l);
+    }
+    for m in 0..beside {
+        let mut l: Vec<Real> = Vec::new();
+        for t in from..to {
+            l.push(whole(error(errors, m, t)));
+        }
+        v.push(l);
+    }
+    v
+}
+
+fn fit(x: &[i64], errors: &[Vec<i64>], from: usize, to: usize, order: usize, beside: usize) -> Fit {
+    let v = inputs(x, errors, from, to, order, beside);
+    let mut y: Vec<Real> = Vec::new();
+    for t in from..to {
+        y.push(whole(number(x, t)));
+    }
+    let w = best_weights(&v, &y);
+    let w = if y.len() >= 64 && w.len() > 0 { again(&v, &y, w) } else { w };
+    rounded(&w, order)
+}
+
+fn energy(e: &[i64]) -> Real {
+    let mut s = float(ONE);
+    for i in 0..e.len() {
+        s = s + whole(e[i]) * whole(e[i]);
+    }
+    s
+}
+
+fn put_all(out: &mut Vec<u8>, w: &[i16]) {
+    for i in 0..w.len() {
+        let v = w[i].cast_unsigned();
+        out.push((v % 256) as u8);
+        out.push((v / 256) as u8);
+    }
+}
+
+/// The weights for `rows` rows of the columns x, as a segment has them in front: `order` for the last numbers of each column, and those for the columns before where they are worth it.
+pub fn weights(x: &[Vec<i64>], order: usize, rows: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut errors: Vec<Vec<i64>> = Vec::new();
+    for _ in 0..x.len() {
+        errors.push(Vec::new());
+    }
+    let mut from: usize = 0;
+    'blocks: while from < rows {
+        let to = if rows - from > BLOCK { from + BLOCK } else { rows };
+        for i in 0..x.len() {
+            if i >= errors.len() {
+                break;
+            }
+            let before = &errors[..i];
+            let mut best = fit(&x[i], before, from, to, order, 0);
+            let mut e = all_off(&best, &x[i], before, from, to);
+            let beside = if i < BESIDE { i } else { BESIDE };
+            if beside > 0 {
+                let other = fit(&x[i], before, from, to, order, beside);
+                let less_off = all_off(&other, &x[i], before, from, to);
+                // half a bit for each number and each halving of the squares, against 16 bits for a weight
+                let bits = (logarithm(energy(&e)) - logarithm(energy(&less_off))) * whole((to - from) as i64) * float(HALF);
+                if less(whole(16 * beside as i64), bits) {
+                    best = other;
+                    e = less_off;
+                }
+            }
+            if i < errors.len() {
+                errors[i].extend_from_slice(&e);
+            }
+            out.push((best.shift % 64) as u8 + if best.others.len() > 0 { 64 } else { 0 });
+            put_all(&mut out, &best.own);
+            put_all(&mut out, &best.others);
+        }
+        from = to;
+    }
+    out
+}

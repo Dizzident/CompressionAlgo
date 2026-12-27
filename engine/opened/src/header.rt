@@ -1,0 +1,145 @@
+//! What stands in front of the parts.
+
+use headers::{within, word};
+use lists::at8;
+use holes::Rules;
+use reading::{next, stream, taken};
+
+ghost { from native.List use drop };
+
+/// The holes in the bytes between the streams.
+#[derive(Drop)]
+pub struct Gone {
+    pub size: usize, // of these bytes with the holes, or 0 if there are none
+    pub rules: Rules,
+    pub numbers: Vec<u8>, // notes about where they are
+}
+
+#[derive(Drop)]
+pub struct Front {
+    pub count: u64, // how many streams
+    pub notes: Vec<u8>,
+    pub more: Vec<u8>, // notes about pieces and pictures
+    pub pictures: u64,
+    pub gone: Gone,
+}
+
+/// One rule.
+#[derive(Drop)]
+pub struct Rule {
+    pub mark: u32,
+    pub ahead: u32,
+    pub count: u32,
+    pub kinds: Vec<u8>,
+}
+
+fn no_rules() -> Rules
+    ensures { result ≡ specs.no_rules }
+{
+    Rules { marks: Vec::new(), ahead: Vec::new(), counts: Vec::new(), kinds: Vec::new() }
+}
+
+fn none() -> Gone
+    ensures { result ≡ specs.none }
+{
+    Gone { size: 0, rules: no_rules(), numbers: Vec::new() }
+}
+
+/// Whether numbers of these kinds are known.
+fn right(kinds: &[u8]) -> bool
+    ensures { result ≡ specs.right kinds.now }
+{
+    for &k in kinds {
+        if k < 1 || k > 3 {
+            return false;
+        }
+    }
+    true
+}
+
+/// A rule: its mark, how far behind the start of the mark the numbers stand, how many there are, and which.
+fn rule(r: &[u8], at: usize) -> Option<(Rule, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.rule (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (mark, i) = taken(r, at, 4)?;
+    let (ahead, i) = within(r, i, 4, 40)?;
+    let (count, i) = within(r, i, 1, 3)?;
+    let (kinds, i) = taken(r, i, count)?;
+    if !right(&kinds) {
+        return None;
+    }
+    Some((Rule { mark: word(&mark, 0, false), ahead: ahead as u32, count: count as u32, kinds }, i))
+}
+
+/// Adds a rule. Each has three kinds, of which 0 is none.
+fn added(all: &mut Rules, one: &Rule)
+    ensures { all.new ≡ specs.added all.old one.now }
+{
+    all.marks.push(one.mark);
+    all.ahead.push(one.ahead);
+    all.counts.push(one.count);
+    all.kinds.push(at8(&one.kinds, 0));
+    all.kinds.push(at8(&one.kinds, 1));
+    all.kinds.push(at8(&one.kinds, 2));
+}
+
+fn rules(r: &[u8], at: usize, count: u64) -> Option<(Rules, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.rules count specs.no_rules (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut all = no_rules();
+    let mut pos = at;
+    let mut k = count;
+    'each: while k > 0 {
+        let (one, i) = rule(r, pos)?;
+        added(&mut all, &one);
+        pos = i;
+        k -= 1;
+    }
+    Some((all, pos))
+}
+
+/// What says where the holes are, if there are any, in at most n bytes.
+fn gone(r: &[u8], at: usize, n: usize) -> Option<(Gone, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.gone n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (many, i) = within(r, at, 0, 6)?;
+    if many == 0 {
+        return Some((none(), i));
+    }
+    let (size, i) = within(r, i, 0, n as u64)?;
+    let (rules, i) = rules(r, i, many)?;
+    let (numbers, i) = stream(r, i)?;
+    Some((Gone { size: size as usize, rules, numbers }, i))
+}
+
+/// What path 23 says besides: the notes about pieces and pictures, how many pictures there are, and the holes.
+fn besides(r: &[u8], at: usize, count: u64, notes: Vec<u8>, n: usize) -> Option<(Front, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.besides n count notes (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (more, i) = stream(r, at)?;
+    let (pictures, i) = within(r, i, 0, 64)?;
+    let (gone, i) = gone(r, i, n)?;
+    Some((Front { count, notes, more, pictures, gone }, i))
+}
+
+/// What stands in front of the parts of n bytes. `more` says whether it is path 23, and not 7.
+pub fn front(r: &[u8], at: usize, n: usize, more: bool) -> Option<(Front, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.front n more (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (count, i) = next(r, at);
+    let (notes, i) = stream(r, i)?;
+    if more {
+        return besides(r, i, count, notes, n);
+    }
+    Some((Front { count, notes, more: Vec::new(), pictures: 0, gone: none() }, i))
+}

@@ -17,6 +17,8 @@
 #include "coder.h"
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(DC_PLAIN)
 #define TK_SIMD 1
+#elif defined(__AVX2__) && !defined(DC_PLAIN)
+#define TK_HALF 1            // the same with vectors of half that length
 #endif
 #define TK_IN static __attribute__((always_inline)) inline
 
@@ -123,6 +125,44 @@ TK_IN uint32_t tk_h3(uint32_t a, uint32_t b, uint32_t c) { return tk_h(tk_h(a, b
 TK_IN uint32_t tk_h4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return tk_h(tk_h3(a, b, c), d); }
 TK_IN TkU tk_mix16(TkU h) { h ^= h >> 15; h *= 0x2C1B3C6Du; return h ^ h >> 13; }
 TK_IN TkU8 tk_mix(TkU8 h) { h ^= h >> 15; h *= 0x2C1B3C6Du; return h ^ h >> 13; }
+#ifdef TK_HALF
+TK_IN __m256i tk_half(TkU x, int k) { union { TkU x; __m256i h[2]; } u; u.x = x; return u.h[k]; }
+TK_IN TkU tk_two(__m256i a, __m256i b) { union { TkU x; __m256i h[2]; } u; u.h[0] = a; u.h[1] = b; return u.x; }
+TK_IN __m256i tk_lanes16(__m256i of) { const __m256i b = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, (short)32768); return _mm256_cmpeq_epi16(_mm256_and_si256(of, b), b); }     // a mask's bits, as lanes
+#endif
+#ifdef TK_HALF
+TK_IN TkU tk_all(uint32_t v) { const __m256i a = _mm256_set1_epi32((int)v); return tk_two(a, a); }
+TK_IN TkF tk_allf(float v) { const __m256i a = _mm256_castps_si256(_mm256_set1_ps(v)); return (TkF)tk_two(a, a); }
+#else
+TK_IN TkU tk_all(uint32_t v) { return (TkU){} + v; }
+TK_IN TkF tk_allf(float v) { return (TkF){} + v; }
+#endif
+// Where a is b, isn't b, or is larger than b; and the numbers of x at the places `at`.
+#ifdef TK_HALF
+#define TK_BOTH(f) tk_two(f(0), f(1))
+TK_IN TkI tk_same(TkU a, TkU b) {
+    #define F(k) _mm256_cmpeq_epi32(tk_half(a, k), tk_half(b, k))
+    return (TkI)TK_BOTH(F);
+    #undef F
+}
+TK_IN TkI tk_other(TkU a, TkU b) { return ~tk_same(a, b); }
+TK_IN TkI tk_over(TkU a, TkU b) {
+    #define F(k) _mm256_xor_si256(_mm256_cmpeq_epi32(_mm256_min_epu32(tk_half(a, k), tk_half(b, k)), tk_half(a, k)), _mm256_set1_epi32(-1))
+    return (TkI)TK_BOTH(F);
+    #undef F
+}
+TK_IN TkU tk_move(TkU x, TkI at) {
+    const __m256 lo = _mm256_castsi256_ps(tk_half(x, 0)), hi = _mm256_castsi256_ps(tk_half(x, 1));
+    #define F(k) _mm256_castps_si256(_mm256_blendv_ps(_mm256_permutevar8x32_ps(lo, tk_half((TkU)at, k)), _mm256_permutevar8x32_ps(hi, tk_half((TkU)at, k)), _mm256_castsi256_ps(_mm256_slli_epi32(tk_half((TkU)at, k), 28))))
+    return TK_BOTH(F);
+    #undef F
+}
+#else
+TK_IN TkI tk_same(TkU a, TkU b) { return (TkI)(a == b); }
+TK_IN TkI tk_other(TkU a, TkU b) { return (TkI)(a != b); }
+TK_IN TkI tk_over(TkU a, TkU b) { return (TkI)(a > b); }
+TK_IN TkU tk_move(TkU x, TkI at) { return __builtin_shuffle(x, at); }
+#endif
 TK_IN TkF tk_where(TkI is, TkF x) { return (TkF)((TkI)x & is); }
 TK_IN TkF tk_either(TkI is, TkF x, TkF y) { return (TkF)(((TkI)x & is) | ((TkI)y & ~is)); }
 TK_IN TkU tk_pick(TkI is, TkU x, TkU y) { return (x & (TkU)is) | (y & ~(TkU)is); }
@@ -134,6 +174,8 @@ TK_IN float tk_sum(TkF x) {
 TK_IN uint32_t tk_bits(TkI is) {
 #ifdef TK_SIMD
     return _mm512_movepi32_mask((__m512i)is);
+#elif defined TK_HALF
+    return (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(tk_half((TkU)is, 0))) | (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(tk_half((TkU)is, 1))) << 8;
 #else
     uint32_t k = 0;
     for (int i = 0; i < 16; i++) k |= (uint32_t)(is[i] & 1) << i;
@@ -143,6 +185,8 @@ TK_IN uint32_t tk_bits(TkI is) {
 TK_IN int tk_count(TkI is) {
 #ifdef TK_SIMD
     return __builtin_popcount(_mm512_movepi32_mask((__m512i)is));
+#elif defined TK_HALF
+    return __builtin_popcount(tk_bits(is));
 #else
     int k = 0;
     for (int i = 0; i < 16; i++) k -= is[i];
@@ -152,6 +196,12 @@ TK_IN int tk_count(TkI is) {
 TK_IN TkF tk_gather(const float *t, TkU at) {
 #ifdef TK_SIMD
     return (TkF)_mm512_i32gather_ps((__m512i)at, t, 4);
+#elif defined TK_HALF
+    uint32_t a[16] __attribute__((aligned(64)));
+    memcpy(a, &at, 64);
+    #define EIGHT(i) _mm256_castps_si256(_mm256_setr_ps(t[a[i]], t[a[i + 1]], t[a[i + 2]], t[a[i + 3]], t[a[i + 4]], t[a[i + 5]], t[a[i + 6]], t[a[i + 7]]))
+    return (TkF)tk_two(EIGHT(0), EIGHT(8));
+    #undef EIGHT
 #else
     TkF x;
     for (int i = 0; i < 16; i++) x[i] = t[at[i]];
@@ -161,6 +211,12 @@ TK_IN TkF tk_gather(const float *t, TkU at) {
 TK_IN void tk_scatter(float *t, TkU at, TkF x) {
 #ifdef TK_SIMD
     _mm512_i32scatter_ps(t, (__m512i)at, (__m512)x, 4);
+#elif defined TK_HALF
+    uint32_t a[16] __attribute__((aligned(64)));
+    float y[16] __attribute__((aligned(64)));
+    memcpy(a, &at, 64); memcpy(y, &x, 64);
+#pragma GCC unroll 16
+    for (int i = 0; i < 16; i++) t[a[i]] = y[i];
 #else
     for (int i = 0; i < 16; i++) t[at[i]] = x[i];
 #endif
@@ -170,6 +226,10 @@ TK_IN TkF8 tk_stretch8(TkF8 p) { const TkF8 q = 65536.0f - p; return __builtin_c
 TK_IN TkF8 tk_gather8(const float *t, TkU8 at) {
 #ifdef TK_SIMD
     return (TkF8)_mm256_i32gather_ps(t, (__m256i)at, 4);
+#elif defined TK_HALF
+    uint32_t a[8] __attribute__((aligned(32)));
+    memcpy(a, &at, 32);
+    return (TkF8)_mm256_setr_ps(t[a[0]], t[a[1]], t[a[2]], t[a[3]], t[a[4]], t[a[5]], t[a[6]], t[a[7]]);
 #else
     TkF8 x;
     for (int i = 0; i < 8; i++) x[i] = t[at[i]];
@@ -179,6 +239,12 @@ TK_IN TkF8 tk_gather8(const float *t, TkU8 at) {
 TK_IN void tk_scatter8(float *t, TkU8 at, TkF8 x) {
 #ifdef TK_SIMD
     _mm256_i32scatter_ps(t, (__m256i)at, (__m256)x, 4);
+#elif defined TK_HALF
+    uint32_t a[8] __attribute__((aligned(32)));
+    float y[8] __attribute__((aligned(32)));
+    memcpy(a, &at, 32); memcpy(y, &x, 32);
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; i++) t[a[i]] = y[i];
 #else
     for (int i = 0; i < 8; i++) t[at[i]] = x[i];
 #endif
@@ -280,6 +346,18 @@ TK_IN TkF8 tk_sums(const TkF *m) {                        // the sum of each of 
     const __m512 c = _mm512_add_ps(_mm512_shuffle_f32x4(b[0], b[1], 0x88), _mm512_shuffle_f32x4(b[0], b[1], 0xdd));   // quarters: b[0] twice, b[1] twice
     const __m512 d = _mm512_permutexvar_ps(_mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15), c);
     return (TkF8)_mm256_add_ps(_mm512_castps512_ps256(d), _mm512_extractf32x8_ps(d, 1));
+#elif defined TK_HALF
+    __m128 c[2][2];                                       // rows i, i + 2, i + 4, i + 6, by halves
+#pragma GCC unroll 2
+    for (int f = 0; f < 2; f++) {
+        __m256 a[4];
+#pragma GCC unroll 4
+        for (int i = 0; i < 4; i++) { const __m256 x = _mm256_castsi256_ps(tk_half((TkU)m[i], f)), y = _mm256_castsi256_ps(tk_half((TkU)m[i + 4], f)); a[i] = _mm256_add_ps(_mm256_unpacklo_ps(x, y), _mm256_unpackhi_ps(x, y)); }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) { const __m256 b = _mm256_add_ps(_mm256_unpacklo_ps(a[i], a[i + 2]), _mm256_unpackhi_ps(a[i], a[i + 2])); c[i][f] = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1)); }
+    }
+    const __m128 e = _mm_add_ps(c[0][0], c[0][1]), o = _mm_add_ps(c[1][0], c[1][1]);
+    return (TkF8)_mm256_set_m128(_mm_unpackhi_ps(e, o), _mm_unpacklo_ps(e, o));
 #else
     TkF8 x;
     for (int i = 0; i < 8; i++) {                         // added up in the same order as above
@@ -323,6 +401,32 @@ TK_IN void tk_rows(const TkBank *b, TkU8 h, TkRows *r) {
         _mm256_store_si256((__m256i *)r->row[i], x);
         r->L[i] = (TkF)_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_castps_si512(_mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(x))), (__m512i)one));
     }
+#elif defined TK_HALF
+    const __m256i i15 = _mm256_set1_epi32(15), i255 = _mm256_set1_epi32(255), check = _mm256_and_si256((__m256i)h, i255);
+    const __m256i first = _mm256_or_si256(_mm256_and_si256(_mm256_srl_epi32((__m256i)h, _mm_cvtsi32_si128(32 - b->tb)), _mm256_set1_epi32(~1)), _mm256_sll_epi32((__m256i)TK_NEXT8, _mm_cvtsi32_si128(b->tb)));
+    _Static_assert(sizeof(TkSlot) == 32, "places are kept in bytes");
+    const char *const t = (const char *)b->t;
+    uint32_t at[TK_A] __attribute__((aligned(32))), keep[TK_A] __attribute__((aligned(32))), fresh[TK_A] __attribute__((aligned(32)));
+    const __m256i place = _mm256_slli_epi32(first, 5);
+    _mm256_store_si256((__m256i *)at, place);
+#pragma GCC unroll 8
+    for (int i = 0; i < TK_A; i++) at[i] = (uint32_t)_mm256_movemask_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(_mm256_load_si256((const __m256i *)(t + at[i])), _mm256_load_si256((const __m256i *)(t + at[i]) + 1)), 0xd8));   // the bits on top of both
+    const __m256i both = _mm256_load_si256((const __m256i *)at), m0 = _mm256_and_si256(both, _mm256_set1_epi32(0xffff)), m1 = _mm256_srli_epi32(both, 16);
+    const __m256i is0 = _mm256_cmpeq_epi32(_mm256_srli_epi32(m0, 8), check), is1 = _mm256_cmpeq_epi32(_mm256_srli_epi32(m1, 8), check);
+    const __m256i way = _mm256_andnot_si256(is0, _mm256_or_si256(is1, _mm256_cmpgt_epi32(_mm256_and_si256(m0, i15), _mm256_and_si256(m1, i15)))), known = _mm256_or_si256(is0, is1);
+    _mm256_store_si256((__m256i *)r->to, _mm256_add_epi32(place, _mm256_and_si256(way, _mm256_set1_epi32(32))));
+    _mm256_store_si256((__m256i *)r->meta, _mm256_and_si256(_mm256_and_si256(known, _mm256_blendv_epi8(m0, m1, way)), i255));
+    _mm256_store_si256((__m256i *)r->check, check);
+    _mm256_store_si256((__m256i *)keep, _mm256_and_si256(known, _mm256_set1_epi32(0x7fff7fff)));
+    _mm256_store_si256((__m256i *)fresh, _mm256_andnot_si256(known, _mm256_set1_epi32(2048 << 16 | 2048)));
+#pragma GCC unroll 8
+    for (int i = 0; i < TK_A; i++) {
+        const __m256i x = _mm256_or_si256(_mm256_and_si256(_mm256_load_si256((const __m256i *)(t + r->to[i])), _mm256_set1_epi32((int)keep[i])), _mm256_set1_epi32((int)fresh[i]));
+        _mm256_store_si256((__m256i *)r->row[i], x);
+        #define LOG(y) _mm256_castps_si256(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(y))), tk_half((TkU)one, 0))))
+        r->L[i] = (TkF)tk_two(LOG(_mm256_castsi256_si128(x)), LOG(_mm256_extracti128_si256(x, 1)));
+        #undef LOG
+    }
 #else
     for (uint32_t i = 0; i < TK_A; i++) {
         const uint32_t at = i << b->tb | (h[i] >> (32 - b->tb) & ~1u), check = h[i] & 255;
@@ -359,6 +463,25 @@ TK_IN void tk_came(TkBank *b, const TkRows *r, int v) {
         const __m256i x = _mm256_min_epu16(_mm256_mask_add_epi16(q, at, q, _mm256_set1_epi32((int)up[i])), full);
         _mm256_store_si256((__m256i *)((char *)b->t + r->to[i]), _mm256_mask_add_epi16(x, (__mmask16)top[i], x, high));
     }
+#elif defined TK_HALF
+    const __m256i i15 = _mm256_set1_epi32(15), i1 = _mm256_set1_epi32(1), meta = _mm256_load_si256((const __m256i *)r->meta), n = _mm256_and_si256(meta, i15), same = _mm256_srli_epi32(meta, 4);
+    const uint16_t *const c = r->row[0] + v;
+    const __m128i was = _mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_cvtsi32_si128(c[0]), c[16], 1), c[32], 2), c[48], 3), c[64], 4), c[80], 5), c[96], 6), c[112], 7);
+    const __m256i main = _mm256_or_si256(_mm256_cvtepi16_epi32(_mm_cmpgt_epi16(was, _mm_set1_epi16(TK_MAIN))), _mm256_cmpeq_epi32(n, _mm256_setzero_si256()));   // 15 bits
+    const __m256i now = _mm256_blendv_epi8(_mm256_srli_epi32(same, 2), _mm256_min_epu32(_mm256_add_epi32(same, i1), i15), main);
+    const __m256i pace = _mm256_castps_si256(_mm256_blendv_ps(_mm256_permutevar8x32_ps(_mm256_load_ps((const float *)TK_PACE4), n), _mm256_permutevar8x32_ps(_mm256_load_ps((const float *)TK_PACE4 + 8), n), _mm256_castsi256_ps(_mm256_slli_epi32(n, 28))));
+    uint32_t top[TK_A] __attribute__((aligned(32))), by[TK_A] __attribute__((aligned(32))), up[TK_A] __attribute__((aligned(32)));
+    const __m256i tops = _mm256_or_si256(_mm256_or_si256(_mm256_min_epu32(_mm256_add_epi32(n, i1), i15), _mm256_slli_epi32(now, 4)), _mm256_slli_epi32(_mm256_load_si256((const __m256i *)r->check), 8));
+    _mm256_store_si256((__m256i *)top, _mm256_or_si256(tops, _mm256_slli_epi32(tops, 16)));
+    _mm256_store_si256((__m256i *)by, pace);
+    _mm256_store_si256((__m256i *)up, _mm256_srli_epi16(pace, 1));
+    const __m256i at = tk_lanes16(_mm256_set1_epi16((short)(1u << v))), full = _mm256_set1_epi16(0x7fff);
+#pragma GCC unroll 8
+    for (int i = 0; i < TK_A; i++) {
+        const __m256i p = _mm256_load_si256((const __m256i *)r->row[i]), q = _mm256_sub_epi16(p, _mm256_mulhi_epu16(p, _mm256_set1_epi32((int)by[i])));
+        const __m256i x = _mm256_min_epu16(_mm256_add_epi16(q, _mm256_and_si256(at, _mm256_set1_epi32((int)up[i]))), full);
+        _mm256_store_si256((__m256i *)((char *)b->t + r->to[i]), _mm256_or_si256(x, _mm256_slli_epi16(tk_lanes16(_mm256_set1_epi32((int)top[i])), 15)));
+    }
 #else
     for (int i = 0; i < TK_A; i++) {
         const uint32_t n = r->meta[i] & 15, same = r->meta[i] >> 4, pace = TK_PACE[n];
@@ -382,11 +505,26 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
     memcpy(&of, r.meta, 32);
     of = of * TK_A + TK_NEXT8;
     const TkF8 sure = tk_gather8(b->conf[0], of), w = (*w0 + *w1) + sure;
-    TkF d = ((w[0] * L[0] + w[1] * L[1]) + (w[2] * L[2] + w[3] * L[3])) + ((w[4] * L[4] + w[5] * L[5]) + (w[6] * L[6] + w[7] * L[7]));
+#ifdef TK_HALF
+    float each[TK_A] __attribute__((aligned(32)));
+    memcpy(each, &w, 32);
+    #define BY(i) tk_allf(each[i]) * L[i]
+#else
+    #define BY(i) w[i] * L[i]
+#endif
+    TkF d = ((BY(0) + BY(1)) + (BY(2) + BY(3))) + ((BY(4) + BY(5)) + (BY(6) + BY(7)));
+    #undef BY
     const TkF most = (TkF){} + 50 * 0x1p23f;
+#ifdef TK_HALF
+    #define NEAR(k) _mm256_castps_si256(_mm256_max_ps(_mm256_set1_ps(-50 * 0x1p23f), _mm256_min_ps(_mm256_set1_ps(50 * 0x1p23f), _mm256_castsi256_ps(tk_half((TkU)d, k)))))
+    (void)most;
+    d = (TkF)tk_two(NEAR(0), NEAR(1));
+    #undef NEAR
+#else
     d = tk_either(d > most, most, d); d = tk_either(d < -most, -most, d);
+#endif
     TkF P = (TkF)(__builtin_convertvector(d, TkI) + one);
-    P = P * (1.0f / tk_sum(P));
+    P = P * tk_allf(1.0f / tk_sum(P));
     const TkU F = (TkU)__builtin_convertvector(P * (float)(65536 - 16 * TK_FLOOR), TkI) + TK_FLOOR;
     uint32_t below[17] __attribute__((aligned(64)));      // how much of 65536 lies below each
 #ifdef TK_SIMD
@@ -396,6 +534,17 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
     G = _mm512_add_epi32(G, _mm512_maskz_alignr_epi32(0xfff0, G, G, 12));
     G = _mm512_add_epi32(G, _mm512_maskz_alignr_epi32(0xff00, G, G, 8));
     _mm512_store_si512(below, G);
+#elif defined TK_HALF
+    __m256i G[2];                                         // with each itself, so one place further on
+#pragma GCC unroll 2
+    for (int f = 0; f < 2; f++) {
+        __m256i x = tk_half(F, f);
+        x = _mm256_add_epi32(x, _mm256_slli_si256(x, 4)); x = _mm256_add_epi32(x, _mm256_slli_si256(x, 8));
+        G[f] = _mm256_add_epi32(x, _mm256_shuffle_epi32(_mm256_permute2x128_si256(x, x, 0x08), 0xff));
+    }
+    G[1] = _mm256_add_epi32(G[1], _mm256_permutevar8x32_epi32(G[0], _mm256_set1_epi32(7)));
+    below[0] = 0;
+    _mm256_storeu_si256((__m256i *)(below + 1), G[0]); _mm256_storeu_si256((__m256i *)(below + 9), G[1]);
 #else
     for (uint32_t k = 0, sum = 0; k < 16; k++) { below[k] = sum; sum += F[k]; }
 #endif
@@ -411,6 +560,11 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
             q = q > 65535 ? 65535 : q;
 #ifdef TK_SIMD
             v = __builtin_popcount(_mm512_cmple_epu32_mask(G, _mm512_set1_epi32((int)q))) - 1;
+#elif defined TK_HALF
+            const __m256i Q = _mm256_set1_epi32((int)q);
+            #define MORE(f) (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(G[f], Q)))
+            v = __builtin_popcount(~(MORE(0) | MORE(1) << 8) & 0x7fff);
+            #undef MORE
 #else
             for (v = 15; below[v] > q; v--) {}
 #endif
@@ -431,6 +585,11 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
 #endif
 #ifdef TK_SIMD
     const TkF e = (TkF)_mm512_maskz_mov_ps((__mmask16)(1u << v), _mm512_set1_ps(1.0f)) - P;
+#elif defined TK_HALF
+    static const float HIT[32] __attribute__((aligned(64))) = {[16] = 1.0f};
+    TkF e;
+    memcpy(&e, HIT + 16 - v, 64);
+    e -= P;
 #else
     TkF e = -P;
     e[v] = 1.0f - P[v];
@@ -481,7 +640,9 @@ typedef struct {
     uint64_t *hash;                                        // the words' hashes and numbers
     TkWord *word;
     uint32_t words, room, slots;
+    int64_t most;
 } Tk;
+TK_IN int64_t tk_takes(uint32_t room, uint32_t slots) { return 12 * ((int64_t)room + slots); }
 
 TK_IN int tk_class(int b) { return ((b | 32) >= 'a' && (b | 32) <= 'z') || b >= 128 || b == '_' ? 1 : b >= '0' && b <= '9' ? 2 : 0; }
 static uint32_t tk_word(Tk *m, const uint8_t *in, const uint8_t *p, int n, int sep) {
@@ -500,7 +661,7 @@ static uint32_t tk_word(Tk *m, const uint8_t *in, const uint8_t *p, int n, int s
     }
     const uint32_t k = ++m->words;
     m->hash[at] = (uint64_t)key << 32 | k;
-    if (k + 1 >= m->room) m->word = got(realloc(m->word, sizeof *m->word * (m->room *= 2)));
+    if (k + 1 >= m->room) { must(tk_takes(2 * m->room, m->slots) <= m->most); m->word = got(realloc(m->word, sizeof *m->word * (m->room *= 2))); }
     const int cls = tk_class(p[0]);
     int seps = 0, more = 0;
     if (cls == 0) { for (int j = 0; j < n; j++) seps += p[j] == sep; more = p[n - 1] == '\n'; }
@@ -509,7 +670,8 @@ static uint32_t tk_word(Tk *m, const uint8_t *in, const uint8_t *p, int n, int s
     if (k * 2 > m->slots) {
         const uint32_t old = m->slots;
         uint64_t *was = m->hash;
-        m->hash = got(calloc(m->slots *= 4, 8));
+        must(tk_takes(m->room, 2 * m->slots) <= m->most);
+        m->hash = got(calloc(m->slots *= 2, 8));
         for (uint32_t j = 0; j < old; j++) if (was[j]) {
             uint32_t a = (uint32_t)(was[j] >> 32) & (m->slots - 1);
             while (m->hash[a]) a = (a + 1) & (m->slots - 1);
@@ -552,6 +714,32 @@ TK_IN void tk_recall(const TkGuess *t, TkU cx, int bits, TkGuess z, TkGuess a, T
     const __mmask16 up = (__mmask16)((~odd & ~is0 & (is1 | less)) | (odd & (is1 | (~is0 & ~more))));
     *c1 = (TkU)_mm512_mask_mov_epi32(v[0][0], up, v[1][0]); *c2 = (TkU)_mm512_mask_mov_epi32(v[0][1], up, v[1][1]); *n = (TkU)_mm512_mask_mov_epi32(v[0][2], up, v[1][2]); *chk = (TkU)_mm512_mask_mov_epi32(v[0][3], up, v[1][3]);
     _mm512_store_si512(at, _mm512_mask_add_epi32((__m512i)pair, up, (__m512i)pair, _mm512_set1_epi32(1)));
+#elif defined TK_HALF
+    const __m256i top = _mm256_set1_epi32((int)0x80000000);
+    __m256i got[4][2];
+#pragma GCC unroll 2
+    for (int f = 0; f < 2; f++) {
+        __m256i r[2][4], v[2][4];
+        #define PAIR(k) _mm256_load_si256((const __m256i *)(t + at[k]))
+        #define TWICE(x) _mm256_broadcastsi128_si256(_mm_setr_epi32((int)(x).c1, (int)(x).c2, (int)(x).n, 0))
+        #define ROWS(i, last) { const __m256i p = PAIR(8 * f + i), q = last; r[0][i] = _mm256_permute2x128_si256(p, q, 0x20); r[1][i] = _mm256_permute2x128_si256(p, q, 0x31); }
+        ROWS(0, PAIR(8 * f + 4)) ROWS(1, f ? TWICE(z) : PAIR(5)) ROWS(2, f ? TWICE(a) : PAIR(6)) ROWS(3, f ? TWICE(b) : PAIR(7))
+        #undef ROWS
+        #undef TWICE
+        #undef PAIR
+#pragma GCC unroll 2
+        for (int h = 0; h < 2; h++) {
+            const __m256i u0 = _mm256_unpacklo_epi32(r[h][0], r[h][1]), u1 = _mm256_unpackhi_epi32(r[h][0], r[h][1]), u2 = _mm256_unpacklo_epi32(r[h][2], r[h][3]), u3 = _mm256_unpackhi_epi32(r[h][2], r[h][3]);
+            v[h][0] = _mm256_unpacklo_epi64(u0, u2); v[h][1] = _mm256_unpackhi_epi64(u0, u2); v[h][2] = _mm256_unpacklo_epi64(u1, u3); v[h][3] = _mm256_unpackhi_epi64(u1, u3);
+        }
+        const __m256i odd = _mm256_cmpeq_epi32(_mm256_and_si256(tk_half(to, f), _mm256_set1_epi32(1)), _mm256_set1_epi32(1)), x = tk_half(cx, f), n0 = _mm256_xor_si256(v[0][2], top), n1 = _mm256_xor_si256(v[1][2], top);
+        const __m256i is0 = _mm256_cmpeq_epi32(v[0][3], x), is1 = _mm256_cmpeq_epi32(v[1][3], x), less = _mm256_cmpgt_epi32(n0, n1), more = _mm256_cmpgt_epi32(n1, n0);
+        const __m256i up = _mm256_blendv_epi8(_mm256_andnot_si256(is0, _mm256_or_si256(is1, less)), _mm256_or_si256(is1, _mm256_andnot_si256(_mm256_or_si256(is0, more), _mm256_set1_epi32(-1))), odd);
+#pragma GCC unroll 4
+        for (int k = 0; k < 4; k++) got[k][f] = _mm256_blendv_epi8(v[0][k], v[1][k], up);
+        _mm256_store_si256((__m256i *)at + f, _mm256_sub_epi32(tk_half(pair, f), up));
+    }
+    *c1 = tk_two(got[0][0], got[0][1]); *c2 = tk_two(got[1][0], got[1][1]); *n = tk_two(got[2][0], got[2][1]); *chk = tk_two(got[3][0], got[3][1]);
 #else
     for (int k = 0; k < 16; k++) {
         TkGuess g = k == 13 ? z : k == 14 ? a : b;
@@ -573,6 +761,18 @@ TK_IN void tk_keep(TkGuess *t, const uint32_t *at, TkU c1, TkU c2, TkU n, TkU ch
         if (4 + j < TK_T) _mm_store_si128((__m128i *)(t + at[4 + j]), _mm512_extracti32x4_epi32(r[j], 1));
         if (8 + j < TK_T) _mm_store_si128((__m128i *)(t + at[8 + j]), _mm512_extracti32x4_epi32(r[j], 2));
         if (12 + j < TK_T) _mm_store_si128((__m128i *)(t + at[12 + j]), _mm512_extracti32x4_epi32(r[j], 3));
+    }
+#elif defined TK_HALF
+#pragma GCC unroll 2
+    for (int f = 0; f < 2; f++) {
+        const __m256i a = tk_half(c1, f), b = tk_half(c2, f), c = tk_half(n, f), d = tk_half(chk, f);
+        const __m256i u0 = _mm256_unpacklo_epi32(a, b), u1 = _mm256_unpackhi_epi32(a, b), u2 = _mm256_unpacklo_epi32(c, d), u3 = _mm256_unpackhi_epi32(c, d);
+        const __m256i r[4] = {_mm256_unpacklo_epi64(u0, u2), _mm256_unpackhi_epi64(u0, u2), _mm256_unpacklo_epi64(u1, u3), _mm256_unpackhi_epi64(u1, u3)};
+#pragma GCC unroll 4
+        for (int j = 0; j < 4; j++) {
+            if (8 * f + j < TK_T) _mm_store_si128((__m128i *)(t + at[8 * f + j]), _mm256_castsi256_si128(r[j]));
+            if (8 * f + 4 + j < TK_T) _mm_store_si128((__m128i *)(t + at[8 * f + 4 + j]), _mm256_extracti128_si256(r[j], 1));
+        }
     }
 #else
     for (int k = 0; k < TK_T; k++) t[at[k]] = (TkGuess){c1[k], c2[k], n[k], chk[k]};
@@ -702,12 +902,13 @@ static int tk_float(const uint8_t *digit, int n, int whole, uint8_t *out) {
     return len;
 }
 
-TK_IN TkU tk_all(uint32_t v) { return (TkU){} + v; }
 TK_IN TkU8 tk_all8(uint32_t v) { return (TkU8){} + v; }
 
-// Codes the n bytes of b, or decodes them into it.
-TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
+// Codes the n bytes of b, or decodes them into it. Returns what that takes: a number for each token and each field, the words, and their hashes, once more by half for when these move.
+// Restoring gives up before it takes more than `most`.
+TK_IN int64_t tk_run(Coder *coder, uint8_t *b, int64_t n, int64_t most_, int sep, const int dec) {
     Tk *m = tk_new(n);
+    m->most = most_;
     Coder local = *coder, *const c = &local;
     local.dec = dec;
     uint32_t *id = got(malloc(sizeof *id * (size_t)(n + 1)));   // the tokens
@@ -774,33 +975,33 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
         if (!hit) {
         {
             const TkU f = {0, t1, t2, t3, col, above, first, pfirst, np[0], np[1], np[2], qv, mv, qn};
-            cx = __builtin_shuffle(f, TK_FROM[0]) * 0x9E3779B1u + __builtin_shuffle(f, TK_FROM[1]) * 0x85EBCA6Bu + __builtin_shuffle(f, TK_FROM[2]) * 0xC2B2AE35u;
-            cx = tk_mix16((cx ^ cx >> 16) * 0x165667B1u + (__builtin_shuffle(past, TK_FROM[3]) & (TkU)TK_LASTS) + TK_SALT);
+            cx = tk_move(f, TK_FROM[0]) * 0x9E3779B1u + tk_move(f, TK_FROM[1]) * 0x85EBCA6Bu + tk_move(f, TK_FROM[2]) * 0xC2B2AE35u;
+            cx = tk_mix16((cx ^ cx >> 16) * 0x165667B1u + (tk_move(past, TK_FROM[3]) & (TkU)TK_LASTS) + TK_SALT);
             TkU chk;
             // each context's slot, or its neighbour, if that is the one, or was right less often
             tk_recall(m->t, cx, m->gb2, kin ? (TkGuess){kin, back != kin ? back : 0, (uint32_t)rel.conf << 2 | (uint32_t)(rel.hit > 3 ? 3 : rel.hit)} : (TkGuess){back, 0, m->col[cc].right << 2 | (m->col[cc].was & 3)}, (TkGuess){mv, 0, (uint32_t)(mlen > 15 ? 15 : mlen) << 2 | (mhist & 3)}, (TkGuess){qv, 0, (uint32_t)(eqline > 15 ? 15 : eqline) << 2 | (qhist & 3)}, slot, &c1, &c2, &g, &chk);
-            const TkU ok = (TkU)((chk == cx) | ~TK_KEPT);
+            const TkU ok = (TkU)(tk_same(chk, cx) | ~TK_KEPT);
             c1 &= ok; c2 &= ok; g &= ok;
-            if (bad) { c1 &= (TkU)(c1 != bad); c2 &= (TkU)(c2 != bad); }
+            if (bad) { c1 &= (TkU)tk_other(c1, tk_all(bad)); c2 &= (TkU)tk_other(c2, tk_all(bad)); }
         }
         const TkU lane = TK_LANE + g;
-        { TkF v1 = tk_where(c1 != 0, tk_stretch(tk_gather(m->p, lane)) + 3.0f), v2 = tk_where(c2 != 0, tk_stretch(tk_gather(m->p, lane + 64)) + 3.0f);
+        { TkF v1 = tk_where(tk_other(c1, tk_all(0)), tk_stretch(tk_gather(m->p, lane)) + 3.0f), v2 = tk_where(tk_other(c2, tk_all(0)), tk_stretch(tk_gather(m->p, lane + 64)) + 3.0f);
           // the tokens with the most votes
           uint32_t first_ = 0, second = 0;
-          if (c1[0] && tk_count(c1 == c1[0]) == 16) {     // all agree
+          if (c1[0] && tk_count(tk_same(c1, tk_all(c1[0]))) == 16) {     // all agree
               first_ = c1[0];
-              const TkI is2 = (c2 != 0) & (c2 != first_);
-              if (!is2[0] || tk_count(c2 == c2[0]) != 16) goto count;
+              const TkI is2 = tk_other(c2, tk_all(0)) & tk_other(c2, tk_all(first_));
+              if (!is2[0] || tk_count(tk_same(c2, tk_all(c2[0]))) != 16) goto count;
               second = c2[0];
           } else count: {
               uint32_t a[32] __attribute__((aligned(64)));
               memcpy(a, &c1, 64); memcpy(a + 16, &c2, 64);
-              uint32_t left = tk_bits(c1 != 0) | tk_bits(c2 != 0) << 16;
+              uint32_t left = tk_bits(tk_other(c1, tk_all(0))) | tk_bits(tk_other(c2, tk_all(0))) << 16;
               float high = first_ ? 1e9f : -1e9f, next = -1e9f;
-              if (first_) left &= ~(0xffffu | tk_bits(c2 == first_) << 16);
+              if (first_) left &= ~(0xffffu | tk_bits(tk_same(c2, tk_all(first_))) << 16);
               while (left) {                              // each token once
                   const uint32_t who = a[__builtin_ctz(left)];
-                  const TkI i1 = c1 == who, i2 = c2 == who;
+                  const TkI i1 = tk_same(c1, tk_all(who)), i2 = tk_same(c2, tk_all(who));
                   left &= ~(tk_bits(i1) | tk_bits(i2) << 16);
                   const float v = tk_sum(tk_where(i1, v1) + tk_where(i2, v2));
                   const int top = v > high, mid = v > next;
@@ -814,7 +1015,7 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
             cand[nk++] = best;
             const TkWord *w = &m->word[best];
             if (w->len > most) break;                     // it doesn't fit before the end
-            const TkI is1 = c1 == best, is2 = c2 == best, none = c1 == 0;
+            const TkI is1 = tk_same(c1, tk_all(best)), is2 = tk_same(c2, tk_all(best)), none = tk_same(c1, tk_all(0));
             const TkU sx = TK_LANE + tk_pick(none, tk_all(192), g + (TkU)((((~is1) & 1) << 6) + ((~is1 & ~is2 & 1) << 6)));
             const TkF p = tk_gather(m->p, sx), 
                 x = tk_stretch(p);
@@ -823,9 +1024,9 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
             float e;
             hit = tk_decide(c, m->smooth[k][tk_h(best, col) % TK_SMOOTH], tk_sum(((w0[0] + w1[0]) + w2[0]) * x), 0.03f, best == me, &e, NULL);
             e *= TK_HL / 3;
-            const TkF u = x * e;
+            const TkF u = x * tk_allf(e);
             w0[0] += u; w1[0] += u; w2[0] += u;
-            tk_scatter(m->p, sx, p + (((TkF){} + (hit ? 65529.0f : 7.0f)) - p) * (1.0f / TK_FIXED));
+            tk_scatter(m->p, sx, p + (tk_allf(hit ? 65529.0f : 7.0f) - p) * (1.0f / TK_FIXED));
             if (hit) me = best;
 #ifdef TK_TRAIN
             for (int e = 0; e < 16; e++) TK_LEARNED.p[sx[e]][hit]++;
@@ -1043,13 +1244,13 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
         if (above) { const int ok = above == me; float *const p = &m->quick[0][run1]; *p += ((ok ? 65536.0f : 0.0f) - *p) * 0.01f; m->colrun[cc] = ok ? m->colrun[cc] + 1 : m->colrun[cc] >> TK_FALL; }
         { const int ok = sure2 == me; if (sure2) { float *const p = &m->quick[1][run2]; *p += ((ok ? 65536.0f : 0.0f) - *p) * 0.01f; } if (ok) m->sure[two_].run++; else { m->sure[two_].word = me; m->sure[two_].run >>= TK_FALL; } }
         // ---- the contexts learn
-        if (hit != 2) { const TkI is1 = c1 == me, stay = (g > 7) & (c1 != 0) & (c2 != me), n1 = (TkI)(g >> 2);
+        if (hit != 2) { const TkI is1 = tk_same(c1, tk_all(me)), stay = tk_over(g, tk_all(7)) & tk_other(c1, tk_all(0)) & tk_other(c2, tk_all(me)), n1 = (TkI)(g >> 2);
           const TkU last = (g << 1) & 2, keep = (TkU)(is1 | stay);
-          const TkU n2 = tk_pick(is1, (TkU)(n1 - (n1 < 15)), tk_pick(stay, (TkU)(n1 >> 1), tk_all(1)));
+          const TkU n2 = tk_pick(is1, (TkU)(n1 - tk_over(tk_all(15), (TkU)n1)), tk_pick(stay, (TkU)(n1 >> 1), tk_all(1)));
           const TkU new1 = tk_pick((TkI)keep, c1, tk_all(me)), new2 = tk_pick(is1, c2, tk_pick(stay, tk_all(me), c1)), new3 = n2 << 2 | last | (TkU)(is1 & 1);
           tk_keep(m->t, slot, new1, new2, new3, cx); }
-        past = __builtin_shuffle(past, (TkI)TK_TURN) * 0x2545F491u;
-        past = (past & (TkU)(TK_LANE != 0)) + me; past = (past ^ past >> 15) * 0x85EBCA6Bu;
+        past = tk_move(past, (TkI)TK_TURN) * 0x2545F491u;
+        past = (past & (TkU)tk_other(TK_LANE, tk_all(0))) + me; past = (past ^ past >> 15) * 0x85EBCA6Bu;
         m->word[me].last = (uint32_t)(i + 1);
         if (mp >= 0) { const int ok = mv == me; mhist = mhist << 1 | (uint32_t)ok; if (ok) { mlen++; mp++; } else { mlen = 0; if (!(mhist & 15)) mp = -1; else mp++; } }
         if (qv) { const int ok = qv == me; qhist = qhist << 1 | (uint32_t)ok; eqline = ok ? eqline + 1 : 0; }
@@ -1089,8 +1290,10 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
         fwrite(&TK_LEARNED, sizeof TK_LEARNED, 1, f); fclose(f);
     }
 #endif
+    const int64_t took = tk_takes(m->room, m->slots) + 4 * (i + (rel.on ? rel.cnt : 0));
     free(id); free(seen); free(fields); rl_free(&rel); tk_free(m);
     *coder = local;
+    return took;
 }
-static void tk_encode(Coder *c, uint8_t *b, int64_t n, int sep) { tk_run(c, b, n, sep, 0); }
-static void tk_decode(Coder *c, uint8_t *b, int64_t n, int sep) { tk_run(c, b, n, sep, 1); }
+static int64_t tk_encode(Coder *c, uint8_t *b, int64_t n, int sep) { return tk_run(c, b, n, INT64_MAX, sep, 0); }
+static void tk_decode(Coder *c, uint8_t *b, int64_t n, int64_t most, int sep) { must(tk_run(c, b, n, most, sep, 1) <= most); }

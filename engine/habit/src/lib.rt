@@ -1,0 +1,211 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Which of the packers that `streams` knows is the most like the one that made a stream: each packs the start of its text, and the one that is wrong the least often is taken. The rules
+//! are those of `df_choose` in prototype/fast. Nothing is promised of the choice, on which only the size of the notes depends.
+
+use lists::{at32, at8};
+use parsed::Parsed;
+use streams::{look, next, packer, plain, skip, took, Block};
+
+/// How the packer of a stream worked.
+#[derive(Clone, Copy)]
+pub struct Habit {
+    pub mode: u32, // 1 to 9 for the levels of zlib, 10 to 13 for a parse of least cost
+    pub how: u32, // the strategy of zlib: 0 for none, 1 if it leaves short matches, 2 if it takes only runs of one byte
+}
+
+/// So many tokens tell which packer it was.
+const LOOKED: usize = 3000;
+
+/// How many of the first tokens are those of a block that was put before the stream, to give it the text that it goes on from. They say nothing about its packer.
+fn made(s: &Parsed) -> usize {
+    if s.blocks.len() < 2 {
+        return 0;
+    }
+    let k = &s.blocks[0];
+    if !k.own || k.count < 32768 || k.count > 32775 || k.end != k.count {
+        return 0;
+    }
+    let from = k.count.saturating_sub(32768);
+    let t = |i: usize| at8(&s.text, from.saturating_add(i));
+    if t(0) == 0 && t(1) == 128 && t(2) == 1 && t(256) == 0 && t(257) == 129 && t(32766) == 127 && t(32767) == 255 { k.count } else { 0 }
+}
+
+/// Where a trial stands.
+#[derive(Drop)]
+struct Stand {
+    p: usize, // in the text
+    seen: usize, // tokens
+    wrong: usize, // how many of them weren't foretold
+}
+
+/// The tokens of a block, up to `most` tokens in all and `bound` that are wrong.
+fn block(k: &mut streams::Packer, s: &Parsed, x: &Block, near: &[u8], far: &[u8], least: bool, w: &mut Stand, most: usize, bound: usize) {
+    let text = &s.text[..];
+    if text.len() > 4294967296 {
+        return;
+    }
+    let mut to = w.p;
+    for i in 0..x.count {
+        if w.seen >= most || w.p >= x.end || w.wrong > bound {
+            return;
+        }
+        if w.p >= to {
+            // only as far as it is looked at
+            let some = (most - w.seen).saturating_mul(16).saturating_add(512);
+            to = if least && some < x.end - w.p { w.p.saturating_add(some) } else { x.end };
+            look(k, text, w.p, to, near, far);
+        }
+        let e = next(k, text, w.p);
+        let t = at32(&s.tokens, x.first.saturating_add(i));
+        w.seen = w.seen.saturating_add(1);
+        if e != t {
+            w.wrong = w.wrong.saturating_add(1);
+        }
+        let l = if t < 65536 { 1 } else { (t / 65536) as usize };
+        took(k, text, w.p, l, e == t);
+        w.p = w.p.saturating_add(l);
+    }
+}
+
+/// How many of the first `most` tokens this packer gets wrong. Stops when it is more than `bound`.
+fn trial(s: &Parsed, common: &(Vec<u8>, Vec<u8>), h: Habit, most: usize, bound: usize) -> usize {
+    let mut k = packer(h.mode, h.how);
+    let mut w = Stand { p: 0, seen: 0, wrong: 0 };
+    let before = made(s);
+    if s.text.len() > 4294967296 {
+        return bound;
+    }
+    'each: for i in 0..s.blocks.len() {
+        let x = &s.blocks[i];
+        if w.seen >= most || w.wrong > bound {
+            break;
+        }
+        if (!x.own && !x.common) || (i == 0 && before > 0) {
+            let to = w.p.saturating_add(x.count);
+            skip(&mut k, &s.text, w.p, to);
+            w.p = to;
+        } else if x.common {
+            block(&mut k, s, x, &common.0, &common.1, h.mode > 9, &mut w, most, bound);
+        } else {
+            block(&mut k, s, x, &x.near, &x.far, h.mode > 9, &mut w, most, bound);
+        }
+    }
+    w.wrong
+}
+
+/// The levels 4 to 9 of zlib differ only in how long they look, so the start of a stream may fit all of them nearly as well. For a long one it pays to find the right one.
+fn level(s: &Parsed, common: &(Vec<u8>, Vec<u8>), h: Habit) -> Habit {
+    if h.mode < 4 || h.mode > 9 || h.how == 2 || s.tokens.len() < 8192 {
+        return h;
+    }
+    let some = s.tokens.len() / 32;
+    let most = if some < LOOKED { LOOKED } else if some > 20000 { 20000 } else { some };
+    let mut best = trial(s, common, h, most, most);
+    let mut found = h;
+    'levels: for i in 0..6u32 {
+        let mode = 9 - i;
+        if best > 0 && mode != h.mode {
+            let one = Habit { mode, how: h.how };
+            let n = trial(s, common, one, most, best);
+            if n < best {
+                best = n;
+                found = one;
+            }
+        }
+    }
+    found
+}
+
+/// The best packer so far, and how often it was wrong.
+#[derive(Clone, Copy)]
+struct Best {
+    wrong: usize,
+    found: Option<Habit>,
+}
+
+/// Tries one more.
+fn tried(s: &Parsed, common: &(Vec<u8>, Vec<u8>), h: Habit, most: usize, best: Best) -> Best {
+    let n = trial(s, common, h, most, best.wrong);
+    if n < best.wrong || (n == best.wrong && best.found.is_none()) { Best { wrong: n, found: Some(h) } } else { best }
+}
+
+/// Whether a packer was found that is hardly ever wrong.
+fn good(best: &Best, most: usize) -> bool {
+    match best.found {
+        Some(_) => best.wrong.saturating_mul(100) <= most,
+        None => false,
+    }
+}
+
+/// How many tokens are matches, and how many of these have 5 bytes or less.
+fn matches(tokens: &[u32]) -> (usize, usize) {
+    let mut all: usize = 0;
+    let mut brief: usize = 0;
+    'matches: for &t in tokens {
+        let l = t / 65536;
+        if l > 0 {
+            all = all.saturating_add(1);
+            if l <= 5 {
+                brief = brief.saturating_add(1);
+            }
+        }
+    }
+    (all, brief)
+}
+
+const LEVELS: [u32; 6] = [6, 9, 4, 8, 7, 5];
+const ORDER: [u32; 13] = [6, 10, 9, 1, 13, 5, 8, 7, 4, 3, 2, 11, 12];
+
+/// The packer that is the most like that of this stream, starting from the last one, or `None` if none is.
+pub fn choose(s: &Parsed, last: Habit) -> Option<Habit> {
+    let common = plain();
+    let from = made(s);
+    let have = s.tokens.len().saturating_sub(from);
+    let most = if have < LOOKED { have } else { LOOKED };
+    if from > s.tokens.len() || most > s.tokens.len() - from {
+        return None;
+    }
+    // the start is the hardest part of a long one
+    let mut best = Best { wrong: most * (if have < 30000 { 2 } else { 3 }) / 5, found: None };
+    let (all, brief) = matches(&s.tokens[from..from + most]);
+    let longer = brief.saturating_mul(16) < all; // hardly any short matches: then zlib may have been asked to leave them
+    let was = if last.how == 1 && !longer { 0 } else { last.how };
+    if longer && last.how != 1 {
+        'longer: for i in 0..6usize {
+            best = tried(s, &common, Habit { mode: LEVELS[i], how: 1 }, most, best);
+            if good(&best, most) {
+                break;
+            }
+        }
+    }
+    let first = Habit { mode: last.mode, how: was };
+    'order: for i in 0..28usize {
+        if good(&best, most) {
+            break;
+        }
+        let h = if i == 0 {
+            first
+        } else if i < 14 {
+            Habit { mode: ORDER[i - 1], how: 0 }
+        } else if i < 27 {
+            Habit { mode: ORDER[i - 14], how: 1 }
+        } else {
+            Habit { mode: 1, how: 2 }
+        };
+        let least = match best.found {
+            Some(b) => b.mode > 9,
+            None => false,
+        };
+        let again = i > 0 && h.mode == first.mode && h.how == first.how;
+        let brief = h.how == 1 && i > 0 && (h.mode < 4 || h.mode > 9 || !longer || was != 1);
+        // a variant of a packer that doesn't fit
+        let variant = h.mode > 10 && !least;
+        if !again && !brief && !variant {
+            best = tried(s, &common, h, most, best);
+        }
+    }
+    let h = best.found?;
+    Some(level(s, &common, h))
+}

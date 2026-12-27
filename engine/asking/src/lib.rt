@@ -4,8 +4,9 @@
 //! Is the next byte the likeliest of those remembered? How likely that is comes from what each context says of it, and from how often the answer
 //! was yes in the automaton's state and in the same match. From `prototype/fast/lastcm.h`.
 
-use contexts::{chances, first, moved, odds_of, on, Known};
-use lists::{at16, float, near, put16, put_real, put_weight, real, short, squashed, stretched, times, weight, whole, wrap};
+use contexts::{first, moved, on, trusted, Known};
+use lanes::{summed, trained};
+use lists::{at16, float, near, put16, put_real, real, squashed, stretched, whole, wrap};
 use std::num::MaybeNan;
 
 /// What the question has learned.
@@ -22,7 +23,7 @@ pub struct Asking {
 /// What a question was made of: 16 inputs, and where its weights and its hints stand.
 #[derive(Drop)]
 pub struct Question {
-    pub inputs: Vec<i16>,
+    pub inputs: [i16; 16],
     pub set: usize,
     pub last: usize,
     pub h0: usize,
@@ -62,41 +63,28 @@ fn agreeing(l: &Known, cand: u8) -> usize
 }
 
 /// What context k says: first those that say `cand`, then the others.
-fn input(runs: &[u16], l: &Known, cand: u8, k: usize) -> i16
+fn input(l: &Known, cand: u8, k: usize, odds: i16) -> i16
     requires { k < 16 }
-    ensures { result ≡ specs.input runs.now l.now cand k }
+    ensures { result ≡ specs.input_by l.now cand k odds }
 {
     let c = k % 8;
     let says = first(l, c) == cand;
     if on(l, c) && says == (k < 8) {
-        let o = odds_of(at16(runs, chances(l, c)));
-        if says { o } else { wrap(o as i32 + 1024) }
+        if says { odds } else { wrap(odds as i32 + 1024) }
     } else {
         0
     }
 }
 
-fn inputs(runs: &[u16], l: &Known, cand: u8) -> Vec<i16>
+fn inputs(runs: &[u16], l: &Known, cand: u8) -> [i16; 16]
     ensures { result ≡ specs.inputs runs.now l.now cand }
 {
-    let mut out: Vec<i16> = Vec::new();
+    let odds = trusted(runs, l, 0);
+    let mut out = [0i16; 16];
     for k in 0..16usize {
-        out.push(input(runs, l, cand, k));
+        out[k] = input(l, cand, k, odds[k % 8]);
     }
     out
-}
-
-/// The inputs by their weights, of which there are two for each.
-fn summed(a: &[i16], i: usize, b: &[i16], j: usize, inputs: &[i16]) -> i32
-    requires { (i < 65536) × (j < 65536) }
-    ensures { result ≡ specs.summed 16 a.now i b.now j inputs.now }
-{
-    let mut sum: i32 = 0;
-    for k in 0..16usize {
-        let w = short(weight(a, i + k) as i32 + weight(b, j + k) as i32);
-        sum = sum.wrapping_add((w as i32).wrapping_mul(weight(inputs, k) as i32));
-    }
-    sum
 }
 
 /// Is it `cand`?
@@ -117,17 +105,6 @@ pub fn question(m: &Asking, runs: &[u16], l: &Known, cand: u8, at: Place) -> Que
     let y = ((whole(sum as i64) * float(0x33800000) + real(&m.shifts, set * 3)) + real(&m.shift, cand as usize))
         + (real(&m.shifts, set * 3 + 1) * s0 + real(&m.shifts, set * 3 + 2) * s1);
     Question { inputs, set, last, h0, h1, s0, s1, p: squashed(y * float(0x43317218)) }
-}
-
-/// 16 weights after an answer: each goes by its input, times how wrong it was.
-pub fn trained(l: &mut Vec<i16>, from: usize, inputs: &[i16], e: i16)
-    requires { from < 1048576 }
-    ensures { l.new ≡ specs.trained 16 l.old from inputs.now e }
-{
-    for k in 0..16usize {
-        let v = short(weight(l, from + k) as i32 + times(weight(inputs, k), e) as i32);
-        put_weight(l, from + k, v);
-    }
 }
 
 fn raised(l: &mut Vec<MaybeNan<f32>>, i: usize, by: MaybeNan<f32>)

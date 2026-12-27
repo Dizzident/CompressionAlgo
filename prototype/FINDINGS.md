@@ -391,8 +391,8 @@ Checkpoint 56, measured beside busy processes started for the purpose, by its sh
 | 58-63% | 86-97 | 133-140 |
 
 So it needs about two thirds of this machine to compress at 100 MB/s. These rates and the sizes in FAST.md belong together: in
-both, each file has one thread. **One file spread over 2 or more threads comes out larger**, as it is coded in parts: 34 KB or 0.6% over
-the 25 datasets, all of it in 7 of them (sao +1.5%, kodim23 +3.5%), which leaves 10.6% under paq8px.
+both, each file has one thread. **One file spread over several threads comes out larger**, as it is coded in parts: with 16 threads 19 KB or 0.4% over
+the 25 datasets, all of it in 7 of them (kodim23 +2.9%).
 
 The build of 2026-12-23 did 103 and 156 MB/s in the recorded benchmark, which began at a load of 21, 107 to 108 and 161 to 167 with 74% of the
 machine, 118 and 172 at best with 77%, and 94 and 144 with 65%.
@@ -976,6 +976,15 @@ From 2 MB on, the first sixteenth (256 KB to 2 MB) is coded alone. All other par
 widths and the weights, and misses only what is special to the parts in between. That costs 1.1% in total, most for `xml` (9.8%), whose sections repeat each other from far away. On one thread there is one part.
 The number of parts is in the stream, so any number of threads can unpack it.
 
+**What the parts are told of each other** ([told.h](fast/told.h)). Measured later on archives, the price was much higher than on these 13 files: with 16 threads they took 2% to 28% more than with one. What comes again in another part had to be learned anew there.
+But the packer has all of the data. So it now looks for stretches of 32 bytes or more that another part has too, and says before each 4 KB of a part: "from here on it goes on as from there". The predictor takes that as its match, as if it had found it by itself.
+
+- **Only places that are nearer to the start of their part are named,** by at least 4 KB. So the part that is the farthest behind never has to wait for another one, and any number of threads can restore the file, even one by turns. The packer doesn't wait at all.
+- **Eleven blocks of archives with 16 threads: 5.6% smaller.** Packing them takes 3% to 7% less time, and restoring up to 13% less, since bytes with a long match need less work. On one thread nothing changes.
+- **A table that all parts fill together was better and slower.** In rounds, each part could see what all others had up to the round before. That made files another 1% smaller, but restoring took 40% to 50% longer, as every thread waits for the slowest in each round.
+- **Often is better than cheap.** Told once for each 16 KB, a table of 9 MB that came five times took 1.42 MB instead of 0.60, because its repeats were nearer to each other than that.
+- The first part, from which all others start, is 512 KB at most now. All other settings of the search are flat: none moved the sizes by more than 0.3%.
+
 **Long data is chosen by where it is heading.** Sorting gains more with length than the predictor does, and windows don't show it: `nci` was given to the predictor, and took 31% more than by sorting. For data over 8 MB,
 both now code a 128th and a 32nd of it, and the step between these is carried on for the doublings that are left. For `nci` this predicts 1.04 for the predictor against sorting, which is what the whole file gives.
 
@@ -1063,8 +1072,8 @@ with room of its own (`pieces.h`). The pieces are restored one after the other, 
 
 ### Three ideas for large data that didn't pay
 
-- **Cutting blocks where the data changes.** Over 210 blocks that could be halved, neither a change in the pairs of bytes nor different choices for the two halves told where a cut pays. Always halving costs 0.4%. The best cuts, known only after trying all, would save 2.3%, and most of that came from
-  the two faults above.
+- **Cutting blocks in the middle.** Over 210 blocks that could be halved, neither a change in the pairs of bytes nor different choices for the two halves told where a cut pays. Always halving costs 0.4%. The best cuts, known only after trying all, would save 2.3%, and most of that came from
+  the two faults above. Cuts at the right place do pay: see [where a program is cut](#where-a-program-is-cut-and-what-stands-before-an-address).
 - **Another rule for sorting or last bytes.** On 154 cases from 13 files the present rule loses 0.02% to always choosing right. Last bytes everywhere would be 0.2% to 0.5% smaller, but take four times as long to restore.
 - **A better trial for codes for words.** Coding windows by last bytes made 9 of 371 pieces smaller and 11 larger: 0.06% smaller in total, for 1.07% more work.
 
@@ -1083,17 +1092,19 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 | reymont | a Polish book in PDF | 6.6 | 828,879 | 982,364 | 716,142 | +15.7% |
 | nci | chemical tables, text | 33.6 | 877,915 | 1,210,336 | 720,985 | +21.8% |
 | webster | a dictionary, HTML | 41.5 | 5,997,412 | 6,448,532 | 4,586,384 | +30.8% |
-| ooffice | a Windows DLL | 6.2 | 1,698,801 | 2,559,108 | 1,259,389 | +34.9% |
-| xml | XML files in a tar | 5.3 | 328,944 | 393,180 | 246,322 | +33.5% |
-| samba | source code in a tar | 21.6 | 2,563,969 | 3,909,928 | 1,597,129 | +60.5% |
-| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,155,423 | 15,907,194 | 6,365,579 | +43.8% |
-| **All** | | 255 | **34,975,016** | 55,485,070 | 31,841,575 | **+9.8%** |
+| ooffice | a Windows DLL | 6.2 | 1,694,510 | 2,559,108 | 1,259,389 | +34.6% |
+| xml | XML files in a tar | 5.3 | 329,684 | 393,180 | 246,322 | +33.8% |
+| samba | source code in a tar | 21.6 | 2,470,937 | 3,909,928 | 1,597,129 | +54.7% |
+| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,147,161 | 15,907,194 | 6,365,579 | +43.7% |
+| **All** | | 255 | **34,870,171** | 55,485,070 | 31,841,575 | **+9.5%** |
 
-Of these, `samba` was 1.8% smaller in the version before (commit f19f364), with 12 threads: the lists of contexts for what isn't text were learned anew since, and suit the coded
+With one thread for each file ours take 34,578,173 bytes, +8.6%.
+
+`samba` was 1.8% smaller in commit f19f364 than in the one after it, with 12 threads (it is smaller than either now): the lists of contexts for what isn't text were learned anew since, and suit the coded
 parts of its zipped files less. With one thread it is 0.2%. The same lists made `mozilla` 2.1% and `xml` 3.7% smaller.
 
 **The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 21 to 83 MB/s with 16 threads and restored at 29 to 254 (on a quiet machine).
-The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs 1% to 5% in size.
+The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs up to 4% in size, and 11.5% for `xml`.
 
 **Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60% (+49% since it is coded [backward](#from-the-end-to-the-start)). About 90% of the
 output there are bytes that no earlier match foretells, at 3.3 bits each. paq8px mixes hundreds of contexts for them, at 0.02 MB/s. Ours has 12, and 32 would save about 10% at three times the cost.
@@ -1326,6 +1337,41 @@ Of the 101 new files, which were only scored, three are programs with such words
 wasn't on the way there. All 40 programs and 2,135 other files had come back whole. A test that puts every shape through random bytes found it at once. Now the places are added from the end to the start and taken away from the start to the end, so that each step sees
 the bytes that it made. `forge.py` got a kind of data for this, `calls`, on which the first version loses 1 in 100 inputs, and the new one none.
 
+### Where a program is cut, and what stands before an address
+
+A program is code, tables, names and constants in one file, and each block got one predictor, one list of contexts and one set of marks for all of it. Two changes to the packer, none to the format, make 102 programs of this system smaller. None of them is among the files that
+we score by.
+
+| Programs | Bytes before | After | Change | Work for packing | For restoring | Smaller | Larger |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 40 of 0.15 to 1.3 MB | 3,691,234 | 3,632,882 | -1.6% | +1.1% | -0.8% | 37 | 1 |
+| 40 of 1 to 3 MB | 12,160,108 | 11,932,995 | -1.9% | +1.7% | -1.0% | 35 | 3 |
+| 16 of 3 to 12 MB | 22,600,111 | 21,685,828 | -4.0% | +3.8% | -2.0% | 16 | 0 |
+| 6 of 12 to 45 MB | 22,651,852 | 22,092,791 | -2.5% | +4.2% | -1.4% | 6 | 0 |
+
+Work is counted in instructions. On 193 smaller development files the change is -0.01%: eight got smaller, and two larger. One of those, a part of SQLite, takes 3.5% more, since the race between the lists of contexts then picks a worse one. On the 25 datasets the change is 0, and on the 101 new files -0.02%: three got smaller, none larger.
+
+**Cuts** ([cuts.h](fast/cuts.h)). A block that isn't text may be cut once for every 3 MB, into pieces that are each packed like a block. What tells where:
+
+- **How often each byte occurs on both sides.** For up to 256 stretches the bytes are counted once, and from the sums, what each part takes by its own counts is known for every cut. Which list of contexts or which plan is best on each side told nothing.
+- **What is lost.** Strings that occur on both sides have to be learned twice. So for each string of 4 bytes, the stretch where it was seen last is kept, and a cut costs 8 bits for each string that it parts.
+- **Strings are picked by what they are, not by where.** To look at every 4th place misses most repeats. To look at a quarter of all *strings*, by a hash, sees each repeat of those. Picked by place, one library was cut in the middle of what repeats, and took twice as much.
+- **Sound and pictures aren't cut.** There the bytes change from place to place, but one predictor of numbers suits all. They are known by differences of neighbors that take less than the bytes.
+- **A cut has to save 64 KB by the counts.** With a share of the block instead, a needed cut in a library of 41 MB was left out, which took 7% more.
+- **On many threads there are fewer cuts.** Pieces are packed and restored one after the other, and in each, one thread alone begins. So on 8 threads a program of 6 MB took 40% longer in two pieces, for 1.2% in size. Now all cuts together
+  may add a tenth to the time, by a simple estimate. On one thread they add nothing, and neither do they in a large archive, whose blocks have a thread each.
+
+Cutting small programs too would save another 3.3%, but packing takes twice the work, since each piece needs its own search. Coded without a search, pieces of up to 128 KB take 9% more, and nearly nothing is left of the gain.
+
+**Marks** ([rel2abs.h](fast/rel2abs.h)). To store a distance as a place, the packer has to know which bytes stand before distances. It counts how often fields repeat, and how often field + place does.
+
+- **Here, too, the sample was the fault.** It was made of windows, and a function that is called three times from far apart was seen once in them. Now values are picked by a hash, from all of the data, and what is counted is how many *different* ones there are. That number varies less by chance than the number of repeats.
+- **Two looks.** The first one goes over a part of the values for all shapes of fields. For the best shape, those bytes that could be marks are counted again, up to all of their fields. The first look alone missed some, which cost one program 1.8%.
+- **Fields that lead far out of the data aren't counted.** Many bytes e8 in a program are no calls. What follows them looks random, and hid the calls: three programs took 7% to 8% more.
+- **Chance has to be ruled out.** Of 256 bytes and 6 shapes, some always look a little like marks. A recording took 19% more, until the lead had to be four times what chance gives. That file is one of the 101 that are only scored; the rule was set on programs, and by what chance does.
+
+The same change to [distances inside words](#distances-inside-words-stored-as-places) gained nothing: larger samples or more windows changed 40 programs for other processors by 0.01% to 0.03%.
+
 ### Records that follow from the last one
 
 Where do the bits of a program go? On 13 programs of 0.2 to 1.6 MB, 78% go to the machine code, 9% to constants and strings, and 7% to two sections that say how to unwind the stack. Of those, three things can be worked out, and took 2.1% of the whole file:
@@ -1445,6 +1491,19 @@ byte, followed by the context of a row that may already be decoded. From that co
 
 Each byte of a shared context has to lead to a row further up, which is true for about half. So the exact length is known for 1% to 3% of the rows of a text, and what is worth knowing stays unknown.
 
+**Another order of the alphabet.** Sorting compares bytes by their value, and that decides which contexts become neighbors. The order could be sent for about 60 bytes, and restoring it costs one look-up a byte.
+Change in size against the order of the values, for 1 MiB each, with the coder unchanged:
+
+| Order | dickens | webster | reymont (Polish) | xml |
+|---|---:|---:|---:|---:|
+| random, average of 3 | +0.63% | +0.78% | +1.53% | +1.68% |
+| neighbors follow on the most similar bytes, as a shortest route through all | +0.44% | +0.28% | +0.02% | +0.98% |
+| classes found by clustering | +0.53% | +0.75% | +0.33% | +0.88% |
+| vowels, consonants, capitals, the rest | -0.07% | -0.27% | -0.14% | -0.12% |
+| the best of 500 trials for that file | -0.12% | -0.39% | -0.31% | -0.33% |
+
+So the order does matter, but the usual one is good already: digits, capitals and small letters are together in it. No order that was found from the data itself came near it. What a search finds isn't worth its time.
+
 **Tables by column.** 29 tables and logs were given to the engine with their columns one after the other, and then with each column as an input of its own, free to take its own way. All together they became 12.5% and 14.1% larger. Only four got more than 1.5% smaller, by 6.6% at most, and one took 2.2 times as much. What
 ties the values of a row together is worth more than what a column has in common.
 
@@ -1513,6 +1572,7 @@ The worst are three firmware files, 3% to 4% larger. Two more changes are part o
   (An earlier try took one piece per 4 KB and gave nothing.) Where the first part packs to under 500 bytes for each place, one place is used: a log that repeats itself had grown by 17%.
 
 What didn't pay: a fifth list for such data (0.1% to 0.2%), a handicap for each list in the race (files that weren't used to set it lost more), and other lengths and margins for the race (0.05% either way).
+Nor did steps divided by the energy of the inputs, as filters for sound use them: over 23 settings on 186 development files, at best 0.02% for text and 0.06% for the rest on the half that no setting was chosen on. Small constants, where the division does the most, were up to 0.9% worse.
 
 ### Pictures inside packed streams
 
@@ -1742,7 +1802,7 @@ The first loses valid data. The other five need a file that was made on purpose,
 
 The first needs no made-up file, only an unusual one. Sizes are the same as before on all 1,412 sample files.
 
-**Reading the ways that aren't ported yet** showed seven more, before they were moved. All of them are in the published version (eeba5ec) too:
+**Reading the ways that weren't ported yet** showed twelve more. The first seven were found before any of these ways was moved, and are repaired since d23bd23. The others came up while archives, records, tokens and JPEG pictures were moved:
 
 - **A text that packs and can't be restored.** Text wrapped to a width loses its line breaks, by a rule for each 64 KiB: how wide, and whether characters or bytes are counted. Taking the breaks out measures a word by the rule where it begins. Putting them back went on byte by
   byte and changed to the next rule within a word. If one rule counts characters and the next one bytes, the two then stand at different columns, and a break can come back at another place. It takes accented text, then plain text, and a word with accents that lies across the
@@ -1755,8 +1815,29 @@ The first needs no made-up file, only an unusual one. Sizes are the same as befo
 - **Pieces of a stream with a negative gap,** and 67 million of them. Both take a made-up file. The first copied a negative number of bytes, the second filled 1 GB before it was refused.
 - **Columns of records without a limit.** 512 columns for 3 million records, in a file of 139 KB, filled 2,000 MiB before it was refused. Now columns can't take more than the records have. The packer checks the same.
 - **Camera pictures of nothing.** 7,626 bytes that stand for 6 million empty blocks took 2,371 MiB. What such a picture takes is now counted on both sides, and belongs to what a block says that it takes.
+- **Pieces of one byte.** Each piece of a stream takes 16 bytes, and each run between them another 24, and neither was counted. A made-up block said that it takes 289 MiB and took 427, so enough of them at once could have gone beyond 2 GB. Both are counted now, and the
+  packer leaves a stream alone whose pieces are shorter than 64 bytes on average. Nothing changes for real files.
 
-What they have in common: the first two are places where **packer and decoder decide the same thing by different means,** and the others are sizes that were bounded one by one, but not together. Tests on real files find neither.
+- **Empty strings in records.** Each string took 12 bytes for where it lies and how long it is, and an empty one takes a single byte of the data. So a block of 32 MiB, with 94 strings in each record and most of them empty, said 224 MiB and took 283. The packer writes
+  such a file by itself. Each column's strings lie one after the other, so one place for each column is enough: 87 MiB, the same packed bytes, and no more work.
+- **Scanned pages that pack and can't be restored.** A JPEG picture may store its colors in passes of their own. The packer held the squares of the first color against a limit, and restoring held those of all three
+  against it. The limit went by the length of the file: half its bytes, and 524,288. So a page of 22 million pixels or more with little on it was lost, without a word from the packer. Three such pictures of 0.1 to 1 MB
+  were made with an ordinary tool, and none came back from any version since a9dfc0b. Now both sides have the same limit, which doesn't go by the bytes, and all three come back at the same size.
+- **Words that nobody counted.** The path for tokens keeps every word that it sees. For 25 MB of numbers that are all different it took 251 MiB, and the block said 224. Its table of hashes grew fourfold each time. Now it
+  doubles, and the words are counted.
+- **A sum that was a maximum.** That led to the rule itself. A block said the larger of two numbers: what its paths hold, and what they work with. But restoring needs both at once. Now it says the sum, and
+  restoring checks it at every layer. Sizes and work stay the same on all lists. Where memory is short, fewer blocks are restored at once: 482 MB of different numbers took 1,384 of the 2,048 MiB that are allowed, in
+  15 seconds, and now take 655, in 22.
+
+- **Photos that weren't taken for pictures.** One PNG file with a photo took 726,182 bytes, and takes 297,452 once it is seen as a picture. PNG may change each row before it is packed, and says how in a byte
+  before it. Where nearly all rows were left as they are, there was nothing to undo, so the packer stopped looking and never saw that it had a picture. Half of the 2,695 PNG files on this system are like that. They are pictures now if foretelling
+  each pixel from its neighbors saves a quarter. Most of those files are drawings and don't reach that: taken out as pictures of their own, they made an archive of manuals 5% larger, because drawings take less among each other.
+
+**A check that the packer could make, measured but not taken in.** It can run the decoder's own steps on the streams that it opened, and keep the data as it was if they don't give the same. That would turn any further fault of the first two kinds into a larger file instead of a lost
+one. It takes 8% more work to pack PDFs, 14% for jars and 33% for PNGs, on 14 files each, and nothing for data without such streams. None of the three losses of data
+above would have shown there. What is in instead is `fast c --check`: another process, begun before anything is packed, restores the packed file and compares it with the original, and only then it gets its name. It is off unless asked for.
+
+What they have in common: the three that lost data are places where **packer and decoder decide the same thing by different means,** and the others are sizes that were bounded one by one, but not together. Tests on real files find neither.
 
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 
@@ -1856,6 +1937,72 @@ best plan for each file. These changes brought that to 0.5% or less, and matter 
 - The start of a table's rows behind a header, found as the split of the columns whose steps have the least determinant of
   covariance. Weather data behind 56 bytes of text went from 241,371 to 106,647 bytes, against 106,591 without the text.
 - A picture's row length is looked for by likeness of values too, as a smooth picture repeats no bytes.
+- A look at what comes again. Drawings are full of the same signs, far apart, and windows don't show that. Of 260 choices of a special way on real data, plain bytes did better on 12 by 4% to 47%, and 9 of these
+  took less than a tenth of the data. So there, zstd at its fastest looks at everything, and where it comes near, the ways for plain bytes are tried. The same is done where most of the data is found again far away,
+  which so far only made-up data needed: DNA with a period took 38 times what it does as plain bytes. For numbers and pictures a quarter of the data is enough, since they are foretold from what is next to them and
+  know of nothing that comes again. A piece of a program, 4 MB of tables, took 1,787,493 bytes as a picture and takes 911,750 as bytes. It had been [cut out](#where-a-program-is-cut-and-what-stands-before-an-address) of a block, and made that
+  11% larger than without cuts; now it's 1.6% smaller. All of this costs 0.1% to 1% more work for packing.
+
+### Five times slower elsewhere
+
+All speeds here come from one machine, which has AVX-512, while the README asked for AVX2 only. Tests showed that such a build restores everything, but nobody had measured how fast. It took 4.8 times the cycles for packing the 25
+datasets and 5.2 times for restoring them: a photo came back at less than 2 MB/s on one thread. Much of the code uses the compiler's own vectors of 64 bytes, and gcc splits additions and products of these into two halves of 32 where the
+processor has no more, but not everything. What it takes apart number by number:
+
+| | |
+|---|---|
+| **Comparing** two such vectors, also as part of a smaller or a larger one | `a < b` |
+| **Moving** numbers within one, even where halves would do | `__builtin_shuffle`, `__builtin_shufflevector` |
+| **Filling** one with a single number, which every product with a plain number does | `v * 0.5f` is fine, `v * x` isn't |
+
+With these written out in halves, and with a version for AVX2 of what had been written for AVX-512 or for no vectors at all, it's 1.29 and 1.21 times, and 1.17 and 1.11 times on the 101 new files. The version with AVX-512 runs the same
+instructions as before. Some that helped most, in cycles for a byte, the least of three runs:
+
+| | Without AVX-512, before | After | With AVX-512 |
+|---|---|---|---|
+| Restoring a program (ooffice) | 10,330 | 1,260 | 940 |
+| Restoring a photo (kodim23) | 2,380 | 460 | 350 |
+| Packing noisy sound | 9,630 | 1,380 | 660 |
+| Restoring a table (jena) | 1,910 | 590 | 580 |
+
+The sound coder's search looks up a cost for each of 64 lines at every step, in a table of 192. AVX-512 does so at once. For AVX2 it helps that the lines are sorted, all begin at one point and end 2 levels apart: 16 neighbors are never more
+than 31 levels from each other, so 32 bytes from the first one's level on hold what all 16 ask for, and two lookups do.
+
+The tests that pack with one build and restore with another now do so with both other builds, this one and the one without any vectors.
+
+### Films: a look at the frame before
+
+Raw video used to be one tall picture to the engine, and it learned nothing from the frame before. Now there is a path for it (27, `video.h`). It finds frames without a look at names or headers: the length of
+a row from how alike values are at each distance, the length of a frame from what repeats, the planes from where rows change their length. If that isn't sure, a small part is packed both ways.
+
+**How a sample is predicted.** Each unit of 16 x 16 pixels has a vector in quarter pixels into the frame before, and picks one of up to 40 sets of weights. A set has 16 weights for samples nearby, 9 for moved ones
+of the frame before, 1 for the error there, and for color those of the other planes at the same place. The packer solves for the sets by least squares and sends them, so the decoder learns nothing and uses only
+whole numbers. That gives up what learning in the decoder would gain (0.2 to 0.46%), and is what makes it fast.
+
+**32 rows at once.** Every sample needs those to the left and above, so rows can't be decoded side by side. But if each row is 4 samples behind the one above it, all that a prediction needs is there already. One step
+of vectors then takes a sample from each of 32 rows. A film in 1080p restores with 12 to 17 cycles a byte that way, where the coder before it took 87 to 103.
+
+| changed or tried | size, all clips | taken |
+|---|---:|---|
+| weights sent for each set, instead of learned by the decoder for each block | -2.7% | yes |
+| one distribution sent for each context, instead of a mixture that adapts | -0.58% | yes |
+| exact repeats of 8 x 8 cells, repeated frames for almost nothing | -0.32%, a screen -42% | yes |
+| the best of 8 weightings of the errors nearby, by plane and frame | -0.81% | yes |
+| new sets may join at any frame | films with a dark start -2.9 to -7.6% | yes |
+| weights solved from every 2nd line only | +0.51% | no |
+| frames in another order (forward and back) | +1.24% | no |
+| a second past frame | -0.34% | no, 12 to 20% slower to restore |
+| blending the predictions at the edges of units | -0.07%, a screen +16% | no |
+| a second stage that learns while decoding | -0.2 to -0.46% | no, too slow |
+| sound packed beside the frames | nothing: they say nothing about each other | no |
+
+The scored clips were never looked into. On those of the first table, of 4 to 240 frames, it is 9.9% smaller than the best other format for each clip, and smaller on 12 of 13. On 20 longer ones of 2.5 to 10
+seconds, it is smaller on 19, and 10.7% smaller in total. The one that it loses, by 1.1% to VP9, is a camera master in 4K with 12 bits and much noise: its frames weren't found, so it was packed as any numbers are. Short clips hadn't favored anybody: for 12 clips in both lengths the lead is the same within 0.3 points
+on nine, and on the others it went from -6.8 to -5.2% (mobcal), from -6.2 to -5.3% (ducks in 4K) and from +3.2 to -0.5% (minecraft).
+
+**A clip that looked like our weakness was a fault in the finder, and the table had hidden how large it was.** On `sintel` ours was 11% larger than VP9. H.264, H.265 and AV1 didn't count there, because its frames
+have 545 rows: two of them refuse that, and the third changes the last row of the colors. With one more row all of them are exact, and H.264 is 35% smaller than ours. The cause: with sound between frames of an odd
+height, the finder took two frames for one. Given the same frames without the sound, ours is 13% smaller than H.264. So a rival that "can't take" a clip has to be given one that it can take.
 
 ### Functions that interfere
 

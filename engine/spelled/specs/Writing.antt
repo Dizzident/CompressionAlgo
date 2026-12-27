@@ -1,0 +1,827 @@
+-- The other way: `comes-back` says that a text comes back whose runs of symbols are what their bytes spell out, and whose characters have 16 bits.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.choices.specs as choices
+from Rattle.choices.specs use Place, Read, Tree, bind, done, walk, walk-bind
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.choices.specs.Writing use Open, Path, open-bind, open-more, there-and-back, written, written-short
+from Rattle.headers.specs use after, taken, value, within
+from Rattle.headers.specs.Writing use within-put
+from Rattle.reading.specs.Writing use taken-back
+from Rattle.lists.specs use get
+from Rattle.spelled.specs use
+    Eye, Front, Now, Parts, Run, Style, applied, before, character, closed, digit, drawn, ended, extent, first_line, follow, fresh, from, front, gap, letter, letters, lines, long, onward, other, parted, placed, plain, restore, run, runs, said, six, size, sound, spell, spelled, spelling, styled, symbol, two, used, when, widen, with_count, with_notes, with_tail, written as style_of
+from Rattle.streams.specs use flag, notes, number
+from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-done, leads-flag, leads-number, open-flag, open-number
+from Rattle.streams.types use Notes
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
+from native.List use drop, elements, length, length-append, lengths, take
+from native.Nat use add-div_right, div-eq_of_lt, div-eq-sub-div, div-le_self
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- places in lists
+
+get-join : (x y : List ℕ) (i : ℕ) → get (x ++ y) (length x + i) ≡ get y i
+get-join x y i = grind (elements, lengths)
+
+take-join : (x y : List ℕ) → take (length x) (x ++ y) ≡ x
+take-join [] y = refl
+take-join (a ∷ x) y = ap (λ l. a ∷ l) (take-join x y)
+
+drop-join : (x y : List ℕ) → drop (length x) (x ++ y) ≡ y
+drop-join [] y = refl
+drop-join (a ∷ x) y = drop-join x y
+
+-- ---- characters of 16 bits, as UTF-8
+
+abbrev pub narrow_one : ℕ → List ℕ
+narrow_one v = cond (ltb v 128) [ v ] (cond (ltb v 2048) [ 192 + v / 64, 128 + v % 64 ] [ 224 + v / 4096, 128 + v / 64 % 64, 128 + v % 64 ])
+
+pub narrow : List ℕ → List ℕ
+narrow [] = []
+narrow (v ∷ vs) = narrow_one v ++ narrow vs
+
+-- The text that the characters were.
+pub flat : Bool → List ℕ → List ℕ
+flat last [] = []
+flat last (v ∷ vs) = two last v ++ flat last vs
+
+abbrev pub Under : ℕ → List ℕ → Type 0
+Under m [] = ⊤
+Under m (v ∷ vs) = (v < m) × Under m vs
+
+character-1 : (v : ℕ) (pre rest : List ℕ) → v < 128 → character (pre ++ (v ∷ rest)) (from (length pre)) ≡ (from (length pre + 1), v)
+character-1 v pre rest lt =
+    let all = pre ++ (v ∷ rest) in
+    let i = length pre in
+    let size : length all ≡ i + suc (length rest) = length-append pre (v ∷ rest) in
+    let a : get all i ≡ v = ap (get all) (let e : i ≡ i + 0 = omega in e) ∙ get-join pre (v ∷ rest) 0 in
+    grind_qf (size, a, lt)
+
+character-2 : (a b : ℕ) (pre rest : List ℕ) → 128 ≤ a → a < 224 → character (pre ++ (a ∷ (b ∷ rest))) (from (length pre)) ≡ (from (length pre + 2), a % 32 * 64 + b % 64)
+character-2 a b pre rest le lt =
+    let all = pre ++ (a ∷ (b ∷ rest)) in
+    let i = length pre in
+    let size : length all ≡ i + suc (suc (length rest)) = length-append pre (a ∷ (b ∷ rest)) in
+    let x : get all i ≡ a = ap (get all) (let e : i ≡ i + 0 = omega in e) ∙ get-join pre (a ∷ (b ∷ rest)) 0 in
+    let y : get all (i + 1) ≡ b = get-join pre (a ∷ (b ∷ rest)) 1 in
+    grind_qf (size, x, y, le, lt)
+
+character-3 : (a b c : ℕ) (pre rest : List ℕ) → 224 ≤ a → character (pre ++ (a ∷ (b ∷ (c ∷ rest)))) (from (length pre)) ≡ (from (length pre + 3), a % 16 * 4096 + b % 64 * 64 + c % 64)
+character-3 a b c pre rest le =
+    let l = a ∷ (b ∷ (c ∷ rest)) in
+    let all = pre ++ l in
+    let i = length pre in
+    let size : length all ≡ i + suc (suc (suc (length rest))) = length-append pre l in
+    let x : get all i ≡ a = ap (get all) (let e : i ≡ i + 0 = omega in e) ∙ get-join pre l 0 in
+    let y : get all (i + 1) ≡ b = get-join pre l 1 in
+    let z : get all (i + 2) ≡ c = get-join pre l 2 in
+    grind_qf (size, x, y, z, le)
+
+character-back : (v : ℕ) (pre rest : List ℕ) → v < 65536 → character (pre ++ (narrow_one v ++ rest)) (from (length pre)) ≡ (from (length pre + length (narrow_one v)), v)
+character-back v pre rest lt = first (ltb v 128) refl (ltb v 2048) refl
+  where
+    Says : Bool → Bool → Type 0
+    Says a b =
+        let l = cond a [ v ] (cond b [ 192 + v / 64, 128 + v % 64 ] [ 224 + v / 4096, 128 + v / 64 % 64, 128 + v % 64 ]) in
+        character (pre ++ (l ++ rest)) (from (length pre)) ≡ (from (length pre + length l), v)
+    first : (a : Bool) → ltb v 128 ≡ a → (b : Bool) → ltb v 2048 ≡ b → Says a b
+    first true ea b eb = character-1 v pre rest (grind only (ea))
+    first false ea true eb =
+        let is : (192 + v / 64) % 32 * 64 + (128 + v % 64) % 64 ≡ v = grind only (eb) in
+        character-2 (192 + v / 64) (128 + v % 64) pre rest omega (grind only (eb)) ∙ ap (λ v. (from (length pre + 2), v)) is
+    first false ea false eb =
+        let is : (224 + v / 4096) % 16 * 4096 + (128 + v / 64 % 64) % 64 * 64 + (128 + v % 64) % 64 ≡ v = grind only (lt) in
+        character-3 (224 + v / 4096) (128 + v / 64 % 64) (128 + v % 64) pre rest omega ∙ ap (λ v. (from (length pre + 3), v)) is
+
+pub widens : (vs : List ℕ) (pre post : List ℕ) (last : Bool) (out : List ℕ) → Under 65536 vs →
+    widen (length vs) (pre ++ (narrow vs ++ post)) last (from (length pre)) out ≡ (from (length (pre ++ narrow vs)), out ++ flat last vs)
+unfolding widen narrow flat
+widens [] pre post last out h = ap (λ (l : List ℕ). (from (length l), out)) (sym (append-nil pre)) ∙ ap (λ (l : List ℕ). (from (length (pre ++ [])), l)) (sym (append-nil out))
+widens (v ∷ vs) pre post last out h =
+    let one = narrow_one v in
+    let text = pre ++ ((one ++ narrow vs) ++ post) in
+    let shape : text ≡ pre ++ (one ++ (narrow vs ++ post)) = ap (λ l. pre ++ l) (append_assoc one (narrow vs) post) in
+    let read : character text (from (length pre)) ≡ (from (length pre + length one), v) = ap (λ t. character t (from (length pre))) shape ∙ character-back v pre (narrow vs ++ post) h.0 in
+    let on : (from (length pre + length one), v) ≡ (from (length (pre ++ one)), v) = ap (λ (i : ℕ). (from i, v)) (sym (length-append pre one)) in
+    let next : text ≡ (pre ++ one) ++ (narrow vs ++ post) = shape ∙ sym (append_assoc pre one (narrow vs ++ post)) in
+    ap (λ (r : Eye × ℕ). cond r.0.fine (widen (length vs) text last r.0 (out ++ two last r.1)) (r.0, out)) (read ∙ on)
+      ∙ ap (λ t. widen (length vs) t last (from (length (pre ++ one))) (out ++ two last v)) next
+      ∙ widens vs (pre ++ one) post last (out ++ two last v) h.1
+      ∙ ap (λ (l : List ℕ). (from (length l), (out ++ two last v) ++ flat last vs)) (append_assoc pre one (narrow vs))
+      ∙ ap (λ (l : List ℕ). (from (length (pre ++ (one ++ narrow vs))), l)) (append_assoc out (two last v) (flat last vs))
+
+-- ---- symbols
+
+pub spelling-out : (f : ℕ) (t : Run) (b : List ℕ) (c left : ℕ) (out : List ℕ) → spelling f t b c left out ≡ out ++ spelling f t b c left []
+unfolding spelling
+spelling-out zero t b c left out = sym (append-nil out)
+spelling-out (suc f) t b c left out =
+    let x = before t.style c left in
+    let y = drawn t.style.kind b c in
+    let more = spelling f t b (c + 1) (onward t.style.width left) [] in
+    spelling-out f t b (c + 1) (onward t.style.width left) ((out ++ x) ++ y)
+      ∙ ap (λ l. l ++ more) (append_assoc out x y) ∙ append_assoc out (x ++ y) more
+      ∙ ap (λ l. out ++ l) (sym (spelling-out f t b (c + 1) (onward t.style.width left) (x ++ y)))
+
+-- How often a line ends in the next f symbols, if `left` of the first are left.
+abbrev pub breaks : ℕ → ℕ → ℕ → ℕ
+breaks width f left = cond (leb f left) 0 ((f - left - 1) / width + 1)
+
+breaks-few : (width f left : ℕ) → breaks width f left ≤ f
+breaks-few width f left = go (leb f left) refl
+  where
+    go : (b : Bool) → leb f left ≡ b → cond b 0 ((f - left - 1) / width + 1) ≤ f
+    go true e = omega
+    go false e = omega (div-le_self (f - left - 1) width, (leb-eq-false_iff f left).0 e)
+
+-- A line ends, and the next has `width`.
+breaks-line : (width f : ℕ) → 1 ≤ width → breaks width (suc f) 0 ≡ breaks width f (width - 1) + 1
+breaks-line width f some =
+    ap (λ b. cond b 0 ((suc f - 0 - 1) / width + 1)) ((leb-eq-false_iff (suc f) 0).1 omega) ∙ ap (λ x. x / width + 1) (let x : suc f - 0 - 1 ≡ f = omega in x) ∙ go (leb f (width - 1)) refl
+  where
+    go : (b : Bool) → leb f (width - 1) ≡ b → f / width + 1 ≡ cond b 0 ((f - (width - 1) - 1) / width + 1) + 1
+    go true e = ap (λ q. q + 1) (div-eq_of_lt (let lt : f < width = omega ((leb-eq-true_iff f (width - 1)).0 e, some) in lt))
+    go false e =
+        let le : width ≤ f = omega ((leb-eq-false_iff f (width - 1)).0 e, some) in
+        ap (λ q. q + 1) (div-eq-sub-div some le ∙ ap (λ x. x / width + 1) (let x : f - width ≡ f - (width - 1) - 1 = omega (some) in x))
+
+abbrev pub chars : ℕ → ℕ
+chars kind = cond (eqb kind 0) 1 2
+
+drawn-length : (kind : ℕ) (b : List ℕ) (c : ℕ) → length (drawn kind b c) ≡ chars kind
+drawn-length kind b c = go (eqb kind 0)
+  where
+    go : (k : Bool) → length (cond k [ letter (six b c) ] [ digit (get b c / 16) (eqb kind 2), digit (get b c % 16) (eqb kind 2) ]) ≡ cond k 1 2
+    go true = refl
+    go false = refl
+
+breaks-on : (width f left : ℕ) → breaks width (suc f) (suc left) ≡ breaks width f left
+breaks-on width f left =
+    ap (λ x. cond (leb (suc f) (suc left)) 0 (x / width + 1)) (let x : suc f - suc left - 1 ≡ f - left - 1 = omega in x)
+      ∙ ap (λ b. cond b 0 ((f - left - 1) / width + 1)) (let e : leb (suc f) (suc left) ≡ leb f left = grind in e)
+
+nothing : (q k l b : ℕ) → q ≤ 0 → 0 ≡ 0 * k + q * l + (0 - q) * b
+nothing zero k l b le = omega
+nothing (suc q) k l b le = absurd (omega le)
+
+-- So many bytes stand there once at least one symbol does.
+spelling-length : (f : ℕ) (t : Run) (b : List ℕ) (c left : ℕ) → 1 ≤ c → (f ≤ left) ⊎ (1 ≤ t.style.width) →
+    let q = breaks t.style.width f left in
+    length (spelling f t b c left []) ≡ f * chars t.style.kind + q * length t.style.line + (f - q) * length t.style.between
+unfolding spelling
+spelling-length zero t b c left some ways = nothing (breaks t.style.width 0 left) (chars t.style.kind) (length t.style.line) (length t.style.between) (breaks-few t.style.width 0 left)
+spelling-length (suc f) t b c zero some ways =
+    let s = t.style in
+    let w = s.width in
+    let k = chars s.kind in
+    let wide : 1 ≤ w = elim ways [ inl le ↦ absurd (omega le) | inr le ↦ le ] in
+    let q = breaks w f (w - 1) in
+    let r = breaks w (suc f) 0 in
+    let one : r ≡ q + 1 = breaks-line w f wide in
+    let few : q ≤ f = breaks-few w f (w - 1) in
+    let head : length (symbol t b c 0 []) ≡ length s.line + k = length-append s.line (drawn s.kind b c) ∙ ap (λ x. length s.line + x) (drawn-length s.kind b c) in
+    let ih : length (spelling f t b (c + 1) (w - 1) []) ≡ f * k + q * length s.line + (f - q) * length s.between = spelling-length f t b (c + 1) (w - 1) omega (inr wide) in
+    ap length (spelling-out f t b (c + 1) (w - 1) (symbol t b c 0 [])) ∙ length-append (symbol t b c 0 []) (spelling f t b (c + 1) (w - 1) [])
+      ∙ sums f k q r (length s.line) (length s.between) _ _ one few head ih
+  where
+    sums : (f k q r l b x y : ℕ) → r ≡ q + 1 → q ≤ f → x ≡ l + k → y ≡ f * k + q * l + (f - q) * b → x + y ≡ suc f * k + r * l + (suc f - r) * b
+    sums f k q r l b x y er few ex ey =
+        let same : suc f - r ≡ f - q = omega (er, few) in
+        let turned : (suc f - r) * b ≡ (f - q) * b = ap (λ z. z * b) same in
+        let times : r * l ≡ (q + 1) * l = ap (λ z. z * l) er in
+        omega (ex, ey, turned, times)
+spelling-length (suc f) t b c (suc left) some ways =
+    let s = t.style in
+    let w = s.width in
+    let k = chars s.kind in
+    let q = breaks w f left in
+    let few : q ≤ f = breaks-few w f left in
+    let on : (f ≤ left) ⊎ (1 ≤ w) = elim ways [ inl le ↦ inl (omega le) | inr le ↦ inr le ] in
+    let middle : before s c (suc left) ≡ s.between = grind only (some) in
+    let head : length (symbol t b c (suc left) []) ≡ length s.between + k =
+          length-append (before s c (suc left)) (drawn s.kind b c) ∙ ap (λ l. length l + length (drawn s.kind b c)) middle ∙ ap (λ x. length s.between + x) (drawn-length s.kind b c) in
+    let step : onward w (suc left) ≡ left = grind in
+    let ih : length (spelling f t b (c + 1) (onward w (suc left)) []) ≡ f * k + q * length s.line + (f - q) * length s.between =
+          ap (λ l. length (spelling f t b (c + 1) l [])) step ∙ spelling-length f t b (c + 1) left omega on in
+    let same : breaks w (suc f) (suc left) ≡ q = breaks-on w f left in
+    ap length (spelling-out f t b (c + 1) (onward w (suc left)) (symbol t b c (suc left) []))
+      ∙ length-append (symbol t b c (suc left) []) (spelling f t b (c + 1) (onward w (suc left)) [])
+      ∙ sums f k q (breaks w (suc f) (suc left)) (length s.line) (length s.between) _ _ same few head ih
+  where
+    sums : (f k q r l b x y : ℕ) → r ≡ q → q ≤ f → x ≡ b + k → y ≡ f * k + q * l + (f - q) * b → x + y ≡ suc f * k + r * l + (suc f - r) * b
+    sums f k q r l b x y er few ex ey =
+        let same : suc f - r ≡ (f - q) + 1 = omega (er, few) in
+        let turned : (suc f - r) * b ≡ ((f - q) + 1) * b = ap (λ z. z * b) same in
+        let times : r * l ≡ q * l = ap (λ z. z * l) er in
+        omega (ex, ey, turned, times)
+
+abbrev pub lines_of : ℕ → ℕ → ℕ
+lines_of more width = cond (eqb more 0 || eqb width 0) 0 ((more - 1) / width + 1)
+
+breaks-first : (l more width : ℕ) → (more ≡ 0) ⊎ (1 ≤ width) → breaks width (l + more) l ≡ lines_of more width
+breaks-first l zero width ways = ap (λ b. cond b 0 ((l + 0 - l - 1) / width + 1)) (let e : leb (l + 0) l ≡ true = grind in e)
+breaks-first l (suc m) width (inl none) = absurd (omega none)
+breaks-first l (suc m) width (inr some) =
+    ap (λ b. cond b 0 ((l + suc m - l - 1) / width + 1)) (let e : leb (l + suc m) l ≡ false = grind in e)
+      ∙ ap (λ x. x / width + 1) (let x : l + suc m - l - 1 ≡ suc m - 1 = omega in x)
+      ∙ sym (ap (λ b. cond b 0 ((suc m - 1) / width + 1)) (let e : (eqb (suc m) 0 || eqb width 0) ≡ false = grind only (some) in e))
+
+all-length : (first more : ℕ) (t : Run) (b : List ℕ) → 1 ≤ first → (more ≡ 0) ⊎ (1 ≤ t.style.width) →
+    let count = first + more in
+    let q = lines_of more t.style.width in
+    length (spelling count t b 0 first []) ≡ count * chars t.style.kind + (count - 1 - q) * length t.style.between + q * length t.style.line
+unfolding spelling
+all-length zero more t b some ways = absurd (omega some)
+all-length (suc l) more t b some ways =
+    let s = t.style in
+    let w = s.width in
+    let k = chars s.kind in
+    let f = l + more in
+    let q = breaks w f l in
+    let is : q ≡ lines_of more w = breaks-first l more w ways in
+    let few : q ≤ f = breaks-few w f l in
+    let on : (f ≤ l) ⊎ (1 ≤ w) = elim ways [ inl none ↦ inl (omega none) | inr some ↦ inr some ] in
+    let count : suc l + more ≡ suc f = omega in
+    let one : length (symbol t b 0 (suc l) []) ≡ k =
+          ap (λ c. length (cond c s.line [] ++ drawn s.kind b 0)) (let e : eqb (suc l) 0 ≡ false = grind in e) ∙ drawn-length s.kind b 0 in
+    let ih : length (spelling f t b 1 l []) ≡ f * k + q * length s.line + (f - q) * length s.between = spelling-length f t b 1 l omega on in
+    let step : onward w (suc l) ≡ l = grind in
+    ap (λ n. length (spelling n t b 0 (suc l) [])) count
+      ∙ ap (λ x. length (spelling f t b 1 x (symbol t b 0 (suc l) []))) step
+      ∙ ap length (spelling-out f t b 1 l (symbol t b 0 (suc l) [])) ∙ length-append (symbol t b 0 (suc l) []) (spelling f t b 1 l [])
+      ∙ sums (suc l + more) f k q (lines_of more w) (length s.line) (length s.between) _ _ count is few one ih
+  where
+    sums : (n f k q r l b x y : ℕ) → n ≡ suc f → q ≡ r → q ≤ f → x ≡ k → y ≡ f * k + q * l + (f - q) * b → x + y ≡ n * k + (n - 1 - r) * b + r * l
+    sums n f k q r l b x y en er few ex ey =
+        let same : n - 1 - r ≡ f - q = omega (en, er) in
+        let turned : (n - 1 - r) * b ≡ (f - q) * b = ap (λ z. z * b) same in
+        let times : r * l ≡ q * l = ap (λ z. z * l) (sym er) in
+        let many : n * k ≡ suc f * k = ap (λ z. z * k) en in
+        omega (ex, ey, turned, times, many)
+
+pub spell-length : (t : Run) (b : List ℕ) → t.style.kind ≤ 2 → 1 ≤ t.first → (t.more ≡ 0) ⊎ (1 ≤ t.style.width) → length (spell t b []) ≡ long t
+spell-length t b symbols some ways =
+    let count = t.first + t.more in
+    all-length t.first t.more t b some ways
+      ∙ ap (λ b. cond b (2 * count) (count * chars t.style.kind + (count - 1 - lines t) * length t.style.between + lines t * length t.style.line)) (let e : false ≡ ltb 2 t.style.kind = grind only (symbols) in e)
+
+-- ---- a text
+
+-- A stretch of it: what stands before a run, and the run, which has either symbols, given by the bytes that they spell out, or characters of 16 bits.
+pub record Stretch : Type 0 where
+  pub ahead : List ℕ
+  pub style : Style
+  pub first : ℕ
+  pub more : ℕ
+  pub bytes : List ℕ
+  pub letters : List ℕ
+
+abbrev pub run_of : Stretch → Run
+run_of s = said (length s.ahead) s.style (s.first, s.more)
+
+abbrev pub is_wide : Stretch → Bool
+is_wide s = ltb 2 s.style.kind
+
+-- The run as it stands in the text, and what is packed for it.
+abbrev pub shown : Stretch → List ℕ
+shown s = cond (is_wide s) (flat (eqb s.style.kind 4) s.letters) (spell (run_of s) s.bytes [])
+
+abbrev pub spelt : Stretch → List ℕ
+spelt s = cond (is_wide s) [] s.bytes
+
+abbrev pub written_as : Stretch → List ℕ
+written_as s = cond (is_wide s) (narrow s.letters) []
+
+pub every : (Stretch → List ℕ) → List Stretch → List ℕ
+every f [] = []
+every f (s ∷ ss) = f s ++ every f ss
+
+abbrev pub whole : Stretch → List ℕ
+whole s = s.ahead ++ shown s
+
+abbrev pub text_of : List Stretch → List ℕ → List ℕ
+text_of ss last = every whole ss ++ last
+
+abbrev pub Symbols : Stretch → Type 0
+Symbols s =
+    (s.style.kind ≤ 2) × ((s.more ≡ 0) ⊎ ((1 ≤ s.style.width) × (1 ≤ length s.style.line) × (s.style.width ≤ length (shown s)))) × (length s.bytes ≡ size s.style.kind (s.first + s.more))
+
+abbrev pub Characters : Stretch → Type 0
+Characters s = (2 < s.style.kind) × (s.style.kind ≤ 4) × (s.more ≡ 0) × (length s.letters ≡ s.first) × Under 65536 s.letters
+
+-- What the packer sees to.
+abbrev pub Proper : Stretch → Type 0
+Proper s = (s.style.sound ≡ true) × (length s.style.between ≤ 8) × (length s.style.line ≤ 48) × (1 ≤ s.first) × (Symbols s ⊎ Characters s)
+
+abbrev pub AllProper : List Stretch → Type 0
+AllProper [] = ⊤
+AllProper (s ∷ ss) = Proper s × AllProper ss
+
+abbrev pub now : List ℕ → ℕ → ℕ → ℕ → Style → Now
+now out a b c was = record { out = out; a = a; b = b; c = c; was = was; fine = true }
+
+flat-length : (last : Bool) (vs : List ℕ) → length (flat last vs) ≡ 2 * length vs
+unfolding flat
+flat-length last [] = refl
+flat-length true (v ∷ vs) = omega (flat-length true vs)
+flat-length false (v ∷ vs) = omega (flat-length false vs)
+
+shown-length : (s : Stretch) → Proper s → length (shown s) ≡ long (run_of s)
+shown-length s (_, _, _, some, inl (few, ways, _)) =
+    let kind : ltb 2 s.style.kind ≡ false = grind only (few) in
+    let wide : (s.more ≡ 0) ⊎ (1 ≤ s.style.width) = elim ways [ inl none ↦ inl none | inr more ↦ inr more.0 ] in
+    ap (λ b. length (cond b (flat (eqb s.style.kind 4) s.letters) (spell (run_of s) s.bytes []))) kind ∙ spell-length (run_of s) s.bytes few some wide
+shown-length s (_, _, _, some, inr (kind, _, none, count, _)) =
+    let is : ltb 2 s.style.kind ≡ true = grind only (kind) in
+    ap (λ b. length (cond b (flat (eqb s.style.kind 4) s.letters) (spell (run_of s) s.bytes []))) is ∙ flat-length (eqb s.style.kind 4) s.letters
+      ∙ (let e : 2 * length s.letters ≡ 2 * (s.first + s.more) = omega (count, none) in e)
+      ∙ sym (ap (λ b. cond b (2 * (s.first + s.more)) ((s.first + s.more) * chars s.style.kind + (s.first + s.more - 1 - lines (run_of s)) * length s.style.between + lines (run_of s) * length s.style.line)) is)
+
+gap-on : (pre g post out : List ℕ) (a b c n : ℕ) (was : Style) → a ≡ length pre → length out + length g ≤ n →
+    gap (pre ++ (g ++ post)) (length g) n (now out a b c was) ≡ now (out ++ g) (length (pre ++ g)) b c was
+gap-on pre g post out a b c n was at fits =
+    let rest = pre ++ (g ++ post) in
+    let size : length rest ≡ length pre + (length g + length post) = length-append pre (g ++ post) ∙ ap (λ x. length pre + x) (length-append g post) in
+    let part : take (length g) (drop a rest) ≡ g = ap (λ i. take (length g) (drop i rest)) at ∙ ap (take (length g)) (drop-join pre (g ++ post)) ∙ take-join g post in
+    let next : a + length g ≡ length (pre ++ g) = omega (at, length-append pre g) in
+    let can : (leb (length out) n && (leb a (length rest) && (leb (length g) (n - length out) && leb (length g) (length rest - a)))) ≡ true = grind only (size, at, fits) in
+    ap (λ x. cond x (now (out ++ take (length g) (drop a rest)) (a + length g) b c was) (record { out = out; a = a; b = b; c = c; was = was; fine = false })) can
+      ∙ ap (λ l. now (out ++ l) (a + length g) b c was) part ∙ ap (λ i. now (out ++ g) i b c was) next
+
+count-long : (t : Run) → t.first + t.more ≤ long t
+count-long t =
+    let n = t.first + t.more in
+    go n ((n - 1 - lines t) * length t.style.between) (lines t * length t.style.line) (ltb 2 t.style.kind) (eqb t.style.kind 0)
+  where
+    go : (n x y : ℕ) (a b : Bool) → n ≤ cond a (2 * n) (n * cond b 1 2 + x + y)
+    go n x y true b = omega
+    go n x y false true = omega
+    go n x y false false = omega
+
+sound-is : (s : Stretch) (n : ℕ) → Proper s → length (shown s) ≤ n → sound (run_of s) n ≡ true
+sound-is s n proper fits =
+    let size = shown-length s proper in
+    let count = count-long (run_of s) in
+    go proper (omega (size, fits)) (omega (size, fits, count))
+  where
+    ends : (a b c d e f : Bool) → a ≡ true → b ≡ true → c ≡ true → d ≡ true → e ≡ true → f ≡ true → a && (b && c) && (d && (e && f)) ≡ true
+    ends a b c d e f ea eb ec ed ee ef = grind
+    go : Proper s → long (run_of s) ≤ n → s.first + s.more ≤ n → sound (run_of s) n ≡ true
+    go (ok, between, line, some, inl (few, inl none, _)) long count = grind only (ok, between, line, some, few, none, long, count)
+    go (ok, between, line, some, inl (few, inr (wide, any, most), _)) long count = grind only (ok, between, line, some, few, wide, any, most, fits, long, count)
+    go (ok, between, line, some, inr (_, _, none, _, _)) long count = grind only (ok, between, line, some, none, long, count)
+
+spelled-on : (s : Stretch) (pre post out : List ℕ) (a c : ℕ) (was : Style) → length s.bytes ≡ size s.style.kind (s.first + s.more) →
+    spelled (now out a (length pre) c was) (run_of s) (pre ++ (s.bytes ++ post)) (size s.style.kind (s.first + s.more)) ≡ now (out ++ spell (run_of s) s.bytes []) a (length (pre ++ s.bytes)) c s.style
+spelled-on s pre post out a c was count =
+    let t = run_of s in
+    let b = length pre in
+    let k = size s.style.kind (s.first + s.more) in
+    let bytes = pre ++ (s.bytes ++ post) in
+    let all : length bytes ≡ b + (k + length post) = length-append pre (s.bytes ++ post) ∙ ap (λ x. b + x) (length-append s.bytes post) ∙ ap (λ x. b + (x + length post)) count in
+    let part : take k (drop b bytes) ≡ s.bytes = ap (λ k. take k (drop b bytes)) (sym count) ∙ ap (take (length s.bytes)) (drop-join pre (s.bytes ++ post)) ∙ take-join s.bytes post in
+    let next : b + k ≡ length (pre ++ s.bytes) = omega (length-append pre s.bytes, count) in
+    let can : (leb b (length bytes) && leb k (length bytes - b)) ≡ true = grind only (all) in
+    ap (λ x. cond x (now (spell t (take k (drop b bytes)) out) a (b + k) c s.style) (record { out = out; a = a; b = b; c = c; was = was; fine = false })) can
+      ∙ ap (λ l. now (spell t l out) a (b + k) c s.style) part ∙ ap (λ l. now l a (b + k) c s.style) (spelling-out (t.first + t.more) t s.bytes 0 t.first out)
+      ∙ ap (λ i. now (out ++ spell t s.bytes []) a i c s.style) next
+
+placed-on : (s : Stretch) (parts : Parts) (bp bq cp cq out : List ℕ) (a n : ℕ) (was : Style) → Proper s → parts.bytes ≡ bp ++ (spelt s ++ bq) → parts.text ≡ cp ++ (written_as s ++ cq) →
+    length out + length (shown s) ≤ n →
+    placed (run_of s) parts n (now out a (length bp) (length cp) was) ≡ now (out ++ shown s) a (length (bp ++ spelt s)) (length (cp ++ written_as s)) s.style
+placed-on s parts bp bq cp cq out a n was proper eb ec fits =
+    let ok : sound (run_of s) (n - length out) ≡ true = sound-is s (n - length out) proper (omega fits) in
+    let can : (leb (length out) n && sound (run_of s) (n - length out)) ≡ true = grind only (ok, fits) in
+    ap (λ x. cond x (body (ltb 2 s.style.kind)) (record { out = out; a = a; b = length bp; c = length cp; was = was; fine = false })) can ∙ go (ltb 2 s.style.kind) refl eb ec proper
+  where
+    body : Bool → Now
+    body k =
+        cond k
+          (let r = widen (s.first + s.more) parts.text (eqb s.style.kind 4) (from (length cp)) out in record { out = r.1; a = a; b = length bp; c = r.0.i; was = s.style; fine = r.0.fine })
+          (spelled (now out a (length bp) (length cp) was) (run_of s) parts.bytes (size s.style.kind (s.first + s.more)))
+    go : (k : Bool) → ltb 2 s.style.kind ≡ k → parts.bytes ≡ bp ++ (cond k [] s.bytes ++ bq) → parts.text ≡ cp ++ (cond k (narrow s.letters) [] ++ cq) → Proper s →
+        body k ≡ now (out ++ cond k (flat (eqb s.style.kind 4) s.letters) (spell (run_of s) s.bytes [])) a (length (bp ++ cond k [] s.bytes)) (length (cp ++ cond k (narrow s.letters) [])) s.style
+    go true is eb ec (_, _, _, _, inl (few, _, _)) = absurd (grind only (is, few))
+    go true is eb ec (_, _, _, _, inr (_, _, none, count, under)) =
+        let many : s.first + s.more ≡ length s.letters = omega (none, count) in
+        let last = eqb s.style.kind 4 in
+        let made : widen (s.first + s.more) parts.text last (from (length cp)) out ≡ (from (length (cp ++ narrow s.letters)), out ++ flat last s.letters) =
+              ap (λ n. widen n parts.text last (from (length cp)) out) many ∙ ap (λ t. widen (length s.letters) t last (from (length cp)) out) ec ∙ widens s.letters cp cq last out under in
+        ap (λ (r : Eye × List ℕ). let w : Now = record { out = r.1; a = a; b = length bp; c = r.0.i; was = s.style; fine = r.0.fine } in w) made
+          ∙ ap (λ (l : List ℕ). now (out ++ flat last s.letters) a (length l) (length (cp ++ narrow s.letters)) s.style) (sym (append-nil bp))
+    go false is eb ec (_, _, _, _, inr (wide, _, _, _, _)) = absurd (grind only (is, wide))
+    go false is eb ec (_, _, _, _, inl (_, _, count)) =
+        ap (λ l. spelled (now out a (length bp) (length cp) was) (run_of s) l (size s.style.kind (s.first + s.more))) eb ∙ spelled-on s bp bq out a (length cp) was count
+          ∙ ap (λ (l : List ℕ). now (out ++ spell (run_of s) s.bytes []) a (length (bp ++ s.bytes)) (length l) s.style) (sym (append-nil cp))
+
+applied-on : (s : Stretch) (parts : Parts) (ap' aq bp bq cp cq out : List ℕ) (n : ℕ) (was : Style) → Proper s → parts.rest ≡ ap' ++ (s.ahead ++ aq) → parts.bytes ≡ bp ++ (spelt s ++ bq) →
+    parts.text ≡ cp ++ (written_as s ++ cq) → length out + length (whole s) ≤ n →
+    applied (run_of s) parts n (now out (length ap') (length bp) (length cp) was) ≡ now (out ++ whole s) (length (ap' ++ s.ahead)) (length (bp ++ spelt s)) (length (cp ++ written_as s)) s.style
+applied-on s parts ap' aq bp bq cp cq out n was proper ea eb ec fits =
+    let g = now (out ++ s.ahead) (length (ap' ++ s.ahead)) (length bp) (length cp) was in
+    let size : length (whole s) ≡ length s.ahead + length (shown s) = length-append s.ahead (shown s) in
+    let first : gap parts.rest (length s.ahead) n (now out (length ap') (length bp) (length cp) was) ≡ g =
+          ap (λ r. gap r (length s.ahead) n (now out (length ap') (length bp) (length cp) was)) ea ∙ gap-on ap' s.ahead aq out (length ap') (length bp) (length cp) n was refl (omega (size, fits)) in
+    ap (λ (g : Now). cond g.fine (placed (run_of s) parts n g) g) first
+      ∙ placed-on s parts bp bq cp cq (out ++ s.ahead) (length (ap' ++ s.ahead)) n was proper eb ec (omega (size, fits, length-append out s.ahead))
+      ∙ ap (λ l. now l (length (ap' ++ s.ahead)) (length (bp ++ spelt s)) (length (cp ++ written_as s)) s.style) (append_assoc out s.ahead (shown s))
+
+-- ---- all runs, one behind the other
+
+unfoldable pub noted : ℕ → Style → Notes → Tree (List Run × Notes)
+noted zero was m = done ([], m)
+noted (suc k) was m = bind (run was m) (λ (a : Run × Notes). bind (noted k a.0.style a.1) (λ (b : List Run × Notes). done (a.0 ∷ b.0, b.1)))
+
+pub runs_of : List Stretch → List Run
+runs_of [] = []
+runs_of (s ∷ ss) = run_of s ∷ runs_of ss
+
+pub style_after : List Stretch → Style → Style
+style_after [] was = was
+style_after (s ∷ ss) was = style_after ss s.style
+
+abbrev pub count_of : List Stretch → ℕ
+count_of [] = 0
+count_of (s ∷ ss) = suc (count_of ss)
+
+head-is : (a b : Run) (x y : List Run) → a ∷ x ≡ b ∷ y → a ≡ b
+head-is a b x y e = cc e
+
+tail-is : (a b : Run) (x y : List Run) → a ∷ x ≡ b ∷ y → x ≡ y
+tail-is a b x y e = cc e
+
+runs-on : (ss : List Stretch) (last ra ba ca out : List ℕ) (parts : Parts) (n : ℕ) (was : Style) (p q : Place) (m m' : Notes) → AllProper ss →
+    parts.rest ≡ ra ++ (every (λ s. s.ahead) ss ++ last) → parts.bytes ≡ ba ++ every spelt ss → parts.text ≡ ca ++ every written_as ss → length out + length (every whole ss) ≤ n →
+    walk (noted (count_of ss) was m) p ≡ record { value = (runs_of ss, m'); place = q } →
+    runs (count_of ss) parts n p m (now out (length ra) (length ba) (length ca) was)
+      ≡ (q, m', now (out ++ every whole ss) (length (ra ++ every (λ s. s.ahead) ss)) (length (ba ++ every spelt ss)) (length (ca ++ every written_as ss)) (style_after ss was))
+unfolding runs noted walk runs_of style_after every
+runs-on [] last ra ba ca out parts n was p q m m' proper er eb ec fits read =
+    let w = now (out ++ []) (length (ra ++ [])) (length (ba ++ [])) (length (ca ++ [])) was in
+    let same : now out (length ra) (length ba) (length ca) was ≡ w =
+          ap (λ o. now o (length ra) (length ba) (length ca) was) (sym (append-nil out)) ∙ ap (λ (l : List ℕ). now (out ++ []) (length l) (length ba) (length ca) was) (sym (append-nil ra))
+            ∙ ap (λ (l : List ℕ). now (out ++ []) (length (ra ++ [])) (length l) (length ca) was) (sym (append-nil ba))
+            ∙ ap (λ (l : List ℕ). now (out ++ []) (length (ra ++ [])) (length (ba ++ [])) (length l) was) (sym (append-nil ca)) in
+    ap (λ (r : Read (List Run × Notes)). (r.place, r.value.1, now out (length ra) (length ba) (length ca) was)) read ∙ ap (λ (w : Now). (q, m', w)) same
+runs-on (s ∷ ss) last ra ba ca out parts n was p q m m' proper er eb ec fits read =
+    let r = walk (run was m) p in
+    let a = r.value in
+    let k = count_of ss in
+    let f : Run × Notes → Tree (List Run × Notes) = λ a. bind (noted k a.0.style a.1) (λ (b : List Run × Notes). done (a.0 ∷ b.0, b.1)) in
+    let next = walk (noted k a.0.style a.1) r.place in
+    let all : walk (noted (suc k) was m) p ≡ record { value = (a.0 ∷ next.value.0, next.value.1); place = next.place } =
+          walk-bind (run was m) f p ∙ walk-bind (noted k a.0.style a.1) (λ (b : List Run × Notes). done (a.0 ∷ b.0, b.1)) r.place in
+    let is = sym all ∙ read in
+    let values : a.0 ∷ next.value.0 ≡ run_of s ∷ runs_of ss = ap (λ (x : Read (List Run × Notes)). x.value.0) is in
+    let first : a.0 ≡ run_of s = head-is a.0 (run_of s) next.value.0 (runs_of ss) values in
+    let others : next.value.0 ≡ runs_of ss = tail-is a.0 (run_of s) next.value.0 (runs_of ss) values in
+    let notes_are : next.value.1 ≡ m' = ap (λ (x : Read (List Run × Notes)). x.value.1) is in
+    let place_is : next.place ≡ q = ap (λ (x : Read (List Run × Notes)). x.place) is in
+    let left : walk (noted k s.style a.1) r.place ≡ record { value = (runs_of ss, m'); place = q } =
+          ap (λ (t : Run). walk (noted k t.style a.1) r.place) (sym first) ∙ record-is next (runs_of ss) m' q others notes_are place_is in
+    let size : length (every whole (s ∷ ss)) ≡ length (whole s) + length (every whole ss) = length-append (whole s) (every whole ss) in
+    let w0 = now out (length ra) (length ba) (length ca) was in
+    let w1 = now (out ++ whole s) (length (ra ++ s.ahead)) (length (ba ++ spelt s)) (length (ca ++ written_as s)) s.style in
+    let er' : parts.rest ≡ ra ++ (s.ahead ++ (every (λ s. s.ahead) ss ++ last)) = er ∙ ap (λ l. ra ++ l) (append_assoc s.ahead (every (λ s. s.ahead) ss) last) in
+    let one : applied a.0 parts n w0 ≡ w1 =
+          ap (λ t. applied t parts n w0) first
+            ∙ applied-on s parts ra (every (λ s. s.ahead) ss ++ last) ba (every spelt ss) ca (every written_as ss) out n was proper.0 er' eb ec (omega (size, fits)) in
+    let ih = runs-on ss last (ra ++ s.ahead) (ba ++ spelt s) (ca ++ written_as s) (out ++ whole s) parts n s.style r.place q a.1 m' proper.1
+          (er' ∙ sym (append_assoc ra s.ahead (every (λ s. s.ahead) ss ++ last))) (eb ∙ sym (append_assoc ba (spelt s) (every spelt ss)))
+          (ec ∙ sym (append_assoc ca (written_as s) (every written_as ss))) (omega (size, fits, length-append out (whole s))) left in
+    let st = style_after ss s.style in
+    ap (λ w. runs k parts n r.place a.1 w) one ∙ ih
+      ∙ ap (λ o. (q, m', now o (length ((ra ++ s.ahead) ++ every (λ s. s.ahead) ss)) (length ((ba ++ spelt s) ++ every spelt ss)) (length ((ca ++ written_as s) ++ every written_as ss)) st))
+          (append_assoc out (whole s) (every whole ss))
+      ∙ ap (λ (l : List ℕ). (q, m', now (out ++ every whole (s ∷ ss)) (length l) (length ((ba ++ spelt s) ++ every spelt ss)) (length ((ca ++ written_as s) ++ every written_as ss)) st))
+          (append_assoc ra s.ahead (every (λ s. s.ahead) ss))
+      ∙ ap (λ (l : List ℕ). (q, m', now (out ++ every whole (s ∷ ss)) (length (ra ++ every (λ s. s.ahead) (s ∷ ss))) (length l) (length ((ca ++ written_as s) ++ every written_as ss)) st))
+          (append_assoc ba (spelt s) (every spelt ss))
+      ∙ ap (λ (l : List ℕ). (q, m', now (out ++ every whole (s ∷ ss)) (length (ra ++ every (λ s. s.ahead) (s ∷ ss))) (length (ba ++ every spelt (s ∷ ss))) (length l) st))
+          (append_assoc ca (written_as s) (every written_as ss))
+  where
+    record-is : (r : Read (List Run × Notes)) (l : List Run) (m : Notes) (q : Place) → r.value.0 ≡ l → r.value.1 ≡ m → r.place ≡ q → r ≡ record { value = (l, m); place = q }
+    record-is r l m q a b c =
+        ap (λ l. let x : Read (List Run × Notes) = record { value = (l, r.value.1); place = r.place } in x) a
+          ∙ ap (λ m. let x : Read (List Run × Notes) = record { value = (l, m); place = r.place } in x) b
+          ∙ ap (λ q. let x : Read (List Run × Notes) = record { value = (l, m); place = q } in x) c
+
+-- ---- what the notes can say
+
+-- Style's bytes are bytes, and the width is a number that notes can hold.
+abbrev pub Sayable : Stretch → Type 0
+Sayable s = Under 256 s.style.between × Under 256 s.style.line × (s.style.width < 9223372036854775808)
+
+abbrev pub AllSayable : List Stretch → Type 0
+AllSayable [] = ⊤
+AllSayable (s ∷ ss) = Sayable s × AllSayable ss
+
+leads-same : {A : Type 0} (t u : Tree A) (v : A) → t ≡ u → Leads u v → Leads t v
+leads-same t u v e h = subst (λ t. Leads t v) (sym e) h
+
+leads-letters : (l all : List ℕ) (m : Notes) → Under 256 l → (m' : Notes) × Leads (letters (length l) all m) (all ++ l, m')
+unfolding letters
+leads-letters [] all m h = (m, leads-same _ _ _ (ap (λ (l : List ℕ). done (l, m)) (sym (append-nil all))) (leads-done (all ++ [], m)))
+leads-letters (v ∷ l) all m h =
+    let a = leads-number 4 v m (omega h.0) in
+    let small : v % 256 ≡ v = grind only (h.0) in
+    let b = leads-letters l (all ++ [ v ]) a.0 h.1 in
+    let f : ℕ × Notes → Tree (List ℕ × Notes) = λ a. letters (length l) (all ++ [ a.0 % 256 ]) a.1 in
+    let there : Leads (f (v, a.0)) (all ++ (v ∷ l), b.0) =
+          leads-same _ _ _ (ap (λ v. letters (length l) (all ++ [ v ]) a.0) small) (subst (λ (x : List ℕ). Leads (letters (length l) (all ++ [ v ]) a.0) (x, b.0)) (append_assoc all [ v ] l) b.1) in
+    (b.0, leads-bind (number 4 m) f (v, a.0) (all ++ (v ∷ l), b.0) a.1 there)
+
+leads-other : (s : Style) (m : Notes) → s.sound ≡ true → s.kind ≤ 4 → length s.between ≤ 8 → length s.line ≤ 48 → Under 256 s.between → Under 256 s.line →
+    (m' : Notes) × Leads (other s.kind (length s.between) (length s.line) s.width m) (s, m')
+leads-other s m ok kind few few' bytes bytes' =
+    let a = leads-letters s.between [] m bytes in
+    let b = leads-letters s.line [] a.0 bytes' in
+    let g : List ℕ × Notes → Tree (Style × Notes) = λ b. done (style_of s.kind s.width s.between b.0, b.1) in
+    let f : List ℕ × Notes → Tree (Style × Notes) = λ a. bind (letters (length s.line) [] a.1) (λ (b : List ℕ × Notes). done (style_of s.kind s.width a.0 b.0, b.1)) in
+    let same : (style_of s.kind s.width s.between s.line, b.0) ≡ (s, b.0) =
+          ap (λ (o : Bool). let x : Style = record { kind = s.kind; between = s.between; line = s.line; width = s.width; sound = o } in (x, b.0)) (sym ok) in
+    let read : Leads (bind (letters (length s.between) [] m) f) (s, b.0) =
+          leads-bind (letters (length s.between) [] m) f (s.between, a.0) (s, b.0) a.1
+            (leads-bind (letters (length s.line) [] a.0) g (s.line, b.0) (s, b.0) b.1 (subst (λ v. Leads (done (style_of s.kind s.width s.between s.line, b.0)) v) same (leads-done _))) in
+    let no : (ltb 4 s.kind || (ltb 8 (length s.between) || ltb 48 (length s.line))) ≡ false = grind only (kind, few, few') in
+    (b.0, leads-same _ _ _ (ap (λ c. cond c (done (record { kind = 0; between = []; line = []; width = 0; sound = false }, m)) (bind (letters (length s.between) [] m) f)) no) read)
+
+leads-styled : (s was : Style) (m : Notes) → s.sound ≡ true → s.kind ≤ 4 → length s.between ≤ 8 → length s.line ≤ 48 → Under 256 s.between → Under 256 s.line → s.width < 9223372036854775808 →
+    (m' : Notes) × Leads (styled was m) (s, m')
+unfolding styled
+leads-styled s was m ok kind few few' bytes bytes' width =
+    let a = leads-flag 0 m false in
+    let b = leads-number 1 s.kind a.0 (omega kind) in
+    let c = leads-number 2 (length s.between) b.0 (omega few) in
+    let d = leads-number 2 (length s.line) c.0 (omega few') in
+    let e = leads-number 3 s.width d.0 width in
+    let o = leads-other s e.0 ok kind few few' bytes bytes' in
+    let v : Style × Notes = (s, o.0) in
+    let x : s.kind % 4294967296 ≡ s.kind = grind only (kind) in
+    let y : length s.between % 4294967296 ≡ length s.between = grind only (few) in
+    let z : length s.line % 4294967296 ≡ length s.line = grind only (few') in
+    let last : Leads (other (s.kind % 4294967296) (length s.between % 4294967296) (length s.line % 4294967296) s.width e.0) v =
+          leads-same _ _ _ (ap (λ k. other k (length s.between % 4294967296) (length s.line % 4294967296) s.width e.0) x ∙ ap (λ b. other s.kind b (length s.line % 4294967296) s.width e.0) y
+            ∙ ap (λ l. other s.kind (length s.between) l s.width e.0) z) o.1 in
+    (o.0,
+     leads-bind (flag 0 m) _ (false, a.0) v a.1
+       (leads-bind (number 1 a.0) _ (s.kind, b.0) v b.1 (leads-bind (number 2 b.0) _ (length s.between, c.0) v c.1 (leads-bind (number 2 c.0) _ (length s.line, d.0) v d.1 (leads-bind (number 3 d.0) _ (s.width, e.0) v e.1 last)))))
+
+leads-extent : (first more width : ℕ) (m : Notes) → first < 9223372036854775808 → more < 9223372036854775808 → (m' : Notes) × Leads (extent width m) ((first, more), m')
+unfolding extent
+leads-extent first more width m small small' =
+    let a = leads-flag 1 m true in
+    let b = leads-flag 2 a.0 false in
+    let c = leads-number 5 first b.0 small in
+    let d = leads-number 6 more c.0 small' in
+    let v : (ℕ × ℕ) × Notes = ((first, more), d.0) in
+    (d.0,
+     leads-bind (flag 1 m) _ (true, a.0) v a.1
+       (leads-bind (first_line width a.0) _ (first, c.0) v (leads-bind (flag 2 a.0) _ (false, b.0) (first, c.0) b.1 c.1) (leads-bind (number 6 c.0) _ (more, d.0) v d.1 (leads-done v))))
+
+leads-run : (s : Stretch) (was : Style) (m : Notes) → Proper s → Sayable s → length (whole s) ≤ 1073741824 → (m' : Notes) × Leads (run was m) (run_of s, m')
+unfolding run
+leads-run s was m proper say small =
+    let size = length-append s.ahead (shown s) in
+    let long_is = shown-length s proper in
+    let count = count-long (run_of s) in
+    let kind : s.style.kind ≤ 4 = elim proper.4 [ inl symbols ↦ omega symbols.0 | inr wide ↦ wide.1 ] in
+    let a = leads-number 0 (length s.ahead) m (omega (size, small)) in
+    let b = leads-styled s.style was a.0 proper.0 kind proper.1 proper.2 say.0 say.1 say.2 in
+    let c = leads-extent s.first s.more s.style.width b.0 (omega (size, small, long_is, count)) (omega (size, small, long_is, count)) in
+    let v : Run × Notes = (run_of s, c.0) in
+    (c.0, leads-bind (number 0 m) _ (length s.ahead, a.0) v a.1 (leads-bind (styled was a.0) _ (s.style, b.0) v b.1 (leads-bind (extent s.style.width b.0) _ ((s.first, s.more), c.0) v c.1 (leads-done v))))
+
+pub leads-noted : (ss : List Stretch) (was : Style) (m : Notes) → AllProper ss → AllSayable ss → length (every whole ss) ≤ 1073741824 → (m' : Notes) × Leads (noted (count_of ss) was m) (runs_of ss, m')
+unfolding noted runs_of every
+leads-noted [] was m proper say small = (m, leads-done _)
+leads-noted (s ∷ ss) was m proper say small =
+    let size = length-append (whole s) (every whole ss) in
+    let a = leads-run s was m proper.0 say.0 (omega (size, small)) in
+    let b = leads-noted ss s.style a.0 proper.1 say.1 (omega (size, small)) in
+    let v : List Run × Notes = (run_of s ∷ runs_of ss, b.0) in
+    (b.0, leads-bind (run was m) _ (run_of s, a.0) v a.1 (leads-bind (noted (count_of ss) s.style a.0) _ (runs_of ss, b.0) v b.1 (leads-done v)))
+
+-- ---- all of it
+
+-- What the packer gives to other paths. The text of 16 bits may also stand at the end of the first part.
+abbrev pub parts_of : List Stretch → List ℕ → Parts
+parts_of ss last = record { rest = every (λ s. s.ahead) ss ++ last; bytes = every spelt ss; text = every written_as ss }
+
+abbrev pub joined : Parts → Parts
+joined p = record { rest = p.rest ++ p.text; bytes = p.bytes; text = [] }
+
+abbrev pub front_of : List Stretch → List ℕ → ℕ → Front
+front_of ss notes tail = record { count = count_of ss; notes = notes; tail = tail }
+
+parted-joined : (p : Parts) → parted (length p.text) (joined p) ≡ Some p
+parted-joined p = go p.text refl
+  where
+    go : (l : List ℕ) → p.text ≡ l → parted (length l) (record { rest = p.rest ++ l; bytes = p.bytes; text = [] }) ≡ Some p
+    go [] e = ap (λ r. let x : Parts = record { rest = r; bytes = p.bytes; text = [] } in Some x) (append-nil p.rest) ∙ ap (λ t. let x : Parts = record { rest = p.rest; bytes = p.bytes; text = t } in Some x) (sym e)
+    go (v ∷ l) e =
+        let t = v ∷ l in
+        let size = length-append p.rest t in
+        let cut : length (p.rest ++ t) - length t ≡ length p.rest = omega (size) in
+        let any : eqb (length t) 0 ≡ false = grind in
+        let can : (leb (length t) (length (p.rest ++ t)) && eqb 0 0) ≡ true = grind only (size) in
+        let made : ℕ → Parts = λ i. record { rest = take i (p.rest ++ t); bytes = p.bytes; text = drop i (p.rest ++ t) } in
+        ap (λ b. cond b (Some (joined_with t)) (when (leb (length t) (length (p.rest ++ t)) && eqb 0 0) (Some (made (length (p.rest ++ t) - length t))))) any
+          ∙ ap (λ b. when b (Some (made (length (p.rest ++ t) - length t)))) can ∙ ap (λ i. Some (made i)) cut
+          ∙ ap (λ r. let x : Parts = record { rest = r; bytes = p.bytes; text = drop (length p.rest) (p.rest ++ t) } in Some x) (take-join p.rest t)
+          ∙ ap (λ r. let x : Parts = record { rest = p.rest; bytes = p.bytes; text = r } in Some x) (drop-join p.rest t ∙ sym e)
+      where
+        joined_with : List ℕ → Parts
+        joined_with t = record { rest = p.rest ++ t; bytes = p.bytes; text = [] }
+
+decoded-is : {A : Type 0} (r : Read A) (v : A) → choices.ended r ≡ Some v → (choices.over r.place ≡ false) × (r.value ≡ v)
+decoded-is r v e = go (choices.over r.place) refl e
+  where
+    go : (b : Bool) → choices.over r.place ≡ b → cond b None (Some r.value) ≡ Some v → (choices.over r.place ≡ false) × (r.value ≡ v)
+    go true is e = absurd (cc e)
+    go false is e = (is, cc e)
+
+-- The parts, taken apart no further, and notes that say these runs, give the text.
+gives : (ss : List Stretch) (last d : List ℕ) (m' : Notes) → AllProper ss → choices.decoded (noted (count_of ss) plain notes) d ≡ Some (runs_of ss, m') →
+    ended (runs (count_of ss) (parts_of ss last) (length (text_of ss last)) (choices.start d) notes fresh) (parts_of ss last) (length (text_of ss last)) ≡ Some (text_of ss last)
+gives ss last d m' proper told =
+    let p = parts_of ss last in
+    let n = length (text_of ss last) in
+    let r = walk (noted (count_of ss) plain notes) (choices.start d) in
+    let is = decoded-is r (runs_of ss, m') told in
+    let size : n ≡ length (every whole ss) + length last = length-append (every whole ss) last in
+    let ahead = every (λ s. s.ahead) ss in
+    let w = now (every whole ss) (length ahead) (length p.bytes) (length p.text) (style_after ss plain) in
+    let read : r ≡ record { value = (runs_of ss, m'); place = r.place } = ap (λ v. let x : Read (List Run × Notes) = record { value = v; place = r.place } in x) is.1 in
+    let all : runs (count_of ss) p n (choices.start d) notes fresh ≡ (r.place, m', w) = runs-on ss last [] [] [] [] p n plain (choices.start d) r.place notes m' proper refl refl refl (omega size) read in
+    let long : length p.rest ≡ length ahead + length last = length-append ahead last in
+    let good : (not (choices.over r.place) && used w p) ≡ true = grind only (is.0, long) in
+    let left : length p.rest - length ahead ≡ length last = omega long in
+    let end = now (every whole ss ++ last) (length (ahead ++ last)) (length p.bytes) (length p.text) (style_after ss plain) in
+    let rest : gap p.rest (length p.rest - length ahead) n w ≡ end =
+          ap (λ k. gap p.rest k n w) left ∙ ap (λ l. gap (ahead ++ l) (length last) n w) (sym (append-nil last))
+            ∙ gap-on ahead last [] (every whole ss) (length ahead) (length p.bytes) (length p.text) n (style_after ss plain) refl (omega size) in
+    let same : eqb n n ≡ true = grind in
+    ap (λ x. ended x p n) all ∙ ap (λ b. when b (closed (gap p.rest (length p.rest - length ahead) n w) n)) good ∙ ap (λ w. closed w n) rest ∙ ap (λ b. when b (Some (text_of ss last))) same
+
+-- ---- how long that gets
+
+open-letters : (k : ℕ) (all : List ℕ) (m : Notes) → Open (k * 68) (letters k all m)
+unfolding letters
+open-letters zero all m = tt
+open-letters (suc k) all m =
+    open-more {A = List ℕ × Notes} (k * 68 + 68) (suc k * 68) (letters (suc k) all m) omega
+      (open-bind {B = List ℕ × Notes} 68 (k * 68) (number 4 m) (λ (a : ℕ × Notes). letters k (all ++ [ a.0 % 256 ]) a.1) (open-number 4 m) (λ a. open-letters k (all ++ [ a.0 % 256 ]) a.1))
+
+open-other : (kind between line width : ℕ) (m : Notes) → Open 3808 (other kind between line width m)
+open-other kind between line width m = go (ltb 4 kind || (ltb 8 between || ltb 48 line)) refl
+  where
+    go : (b : Bool) → (ltb 4 kind || (ltb 8 between || ltb 48 line)) ≡ b →
+        Open {A = Style × Notes} 3808
+          (cond b (done (record { kind = 0; between = []; line = []; width = 0; sound = false }, m))
+            (bind (letters between [] m) (λ (a : List ℕ × Notes). bind (letters line [] a.1) (λ (b : List ℕ × Notes). done (style_of kind width a.0 b.0, b.1)))))
+    go true e = tt
+    go false e =
+        let few : (between ≤ 8) × (line ≤ 48) = (grind only (e), grind only (e)) in
+        open-more {A = Style × Notes} (3264 + between * 68) 3808 _ (omega few)
+          (open-bind {B = Style × Notes} (between * 68) 3264 (letters between [] m) (λ (a : List ℕ × Notes). bind (letters line [] a.1) (λ (b : List ℕ × Notes). done (style_of kind width a.0 b.0, b.1))) (open-letters between [] m)
+            (λ a. open-more {A = Style × Notes} (0 + line * 68) 3264 _ (omega few) (open-bind {B = Style × Notes} (line * 68) 0 (letters line [] a.1) (λ (b : List ℕ × Notes). done (style_of kind width a.0 b.0, b.1)) (open-letters line [] a.1) (λ b. tt))))
+
+open-styled : (was : Style) (m : Notes) → Open 4081 (styled was m)
+unfolding styled
+open-styled was m = open-bind {B = Style × Notes} 1 4080 (flag 0 m) _ (open-flag 0 m) (λ a. go a.0 a.1)
+  where
+    go : (b : Bool) (m : Notes) →
+        Open {A = Style × Notes} 4080
+          (cond b (done (was, m))
+            (bind (number 1 m)
+              (λ (b : ℕ × Notes). bind (number 2 b.1)
+                (λ (c : ℕ × Notes). bind (number 2 c.1)
+                  (λ (d : ℕ × Notes). bind (number 3 d.1) (λ (e : ℕ × Notes). other (b.0 % 4294967296) (c.0 % 4294967296) (d.0 % 4294967296) e.0 e.1))))))
+    go true m = tt
+    go false m =
+        open-bind {B = Style × Notes} 68 4012 (number 1 m) _ (open-number 1 m)
+          (λ b. open-bind {B = Style × Notes} 68 3944 (number 2 b.1) _ (open-number 2 b.1)
+            (λ c. open-bind {B = Style × Notes} 68 3876 (number 2 c.1) _ (open-number 2 c.1)
+              (λ d. open-bind {B = Style × Notes} 68 3808 (number 3 d.1) _ (open-number 3 d.1) (λ e. open-other (b.0 % 4294967296) (c.0 % 4294967296) (d.0 % 4294967296) e.0 e.1))))
+
+open-extent : (width : ℕ) (m : Notes) → Open 138 (extent width m)
+unfolding extent
+open-extent width m = open-bind {B = (ℕ × ℕ) × Notes} 1 137 (flag 1 m) _ (open-flag 1 m) (λ a. go a.0 a.1)
+  where
+    line : (b : Bool) (m : Notes) → Open {A = ℕ × Notes} 68 (cond b (done (width, m)) (number 5 m))
+    line true m = tt
+    line false m = open-number 5 m
+    go : (b : Bool) (m : Notes) →
+        Open {A = (ℕ × ℕ) × Notes} 137
+          (cond b (bind (first_line width m) (λ (b : ℕ × Notes). bind (number 6 b.1) (λ (c : ℕ × Notes). done ((b.0, c.0), c.1)))) (bind (number 7 m) (λ (b : ℕ × Notes). done ((b.0, 0), b.1))))
+    go true m = open-bind {B = (ℕ × ℕ) × Notes} 69 68 (first_line width m) _ (open-bind {B = ℕ × Notes} 1 68 (flag 2 m) _ (open-flag 2 m) (λ a. line a.0 a.1)) (λ b. open-bind {B = (ℕ × ℕ) × Notes} 68 0 (number 6 b.1) _ (open-number 6 b.1) (λ c. tt))
+    go false m = open-more {A = (ℕ × ℕ) × Notes} (0 + 68) 137 _ omega (open-bind {B = (ℕ × ℕ) × Notes} 68 0 (number 7 m) _ (open-number 7 m) (λ b. tt))
+
+open-run : (was : Style) (m : Notes) → Open 4287 (run was m)
+unfolding run
+open-run was m =
+    open-bind {B = Run × Notes} 68 4219 (number 0 m) _ (open-number 0 m)
+      (λ a. open-bind {B = Run × Notes} 4081 138 (styled was a.1) _ (open-styled was a.1) (λ b. open-bind {B = Run × Notes} 138 0 (extent b.0.width b.1) _ (open-extent b.0.width b.1) (λ c. tt)))
+
+open-noted : (k : ℕ) (was : Style) (m : Notes) → Open (k * 4287) (noted k was m)
+unfolding noted
+open-noted zero was m = tt
+open-noted (suc k) was m =
+    open-more {A = List Run × Notes} (k * 4287 + 4287) (suc k * 4287) (noted (suc k) was m) omega
+      (open-bind {B = List Run × Notes} 4287 (k * 4287) (run was m) (λ (a : Run × Notes). bind (noted k a.0.style a.1) (λ (b : List Run × Notes). done (a.0 ∷ b.0, b.1))) (open-run was m)
+        (λ a. open-more {A = List Run × Notes} (0 + k * 4287) (k * 4287) _ omega
+          (open-bind {B = List Run × Notes} (k * 4287) 0 (noted k a.0.style a.1) (λ (b : List Run × Notes). done (a.0 ∷ b.0, b.1)) (open-noted k a.0.style a.1) (λ b. tt))))
+
+narrow-length : (vs : List ℕ) → length (narrow vs) ≤ 3 * length vs
+unfolding narrow
+narrow-length [] = omega
+narrow-length (v ∷ vs) = omega (length-append (narrow_one v) (narrow vs), narrow-length vs, one (ltb v 128) (ltb v 2048))
+  where
+    one : (a b : Bool) → length (cond a [ v ] (cond b [ 192 + v / 64, 128 + v % 64 ] [ 224 + v / 4096, 128 + v / 64 % 64, 128 + v % 64 ])) ≤ 3
+    one true b = omega
+    one false true = omega
+    one false false = omega
+
+fewer : (kind n : ℕ) → size kind n ≤ n
+fewer kind n = grind
+
+stretch-sizes : (s : Stretch) → Proper s → (2 * length (written_as s) ≤ 3 * length (shown s)) × (length (spelt s) ≤ length (shown s)) × (1 ≤ length (shown s))
+stretch-sizes s proper =
+    let size = shown-length s proper in
+    let count = count-long (run_of s) in
+    let some : 1 ≤ length (shown s) = omega (size, count, proper.3) in
+    let r = go (ltb 2 s.style.kind) refl (shown s) refl size count proper in (r.0, r.1, some)
+  where
+    go : (b : Bool) → ltb 2 s.style.kind ≡ b → (l : List ℕ) → l ≡ cond b (flat (eqb s.style.kind 4) s.letters) (spell (run_of s) s.bytes []) → length l ≡ long (run_of s) → s.first + s.more ≤ long (run_of s) → Proper s →
+        (2 * length (cond b (narrow s.letters) []) ≤ 3 * length l) × (length (cond b [] s.bytes) ≤ length l)
+    go true is l el size count (_, _, _, _, inl (few, _, _)) = absurd (grind only (is, few))
+    go true is l el size count (_, _, _, _, inr _) = (omega (ap length el ∙ flat-length (eqb s.style.kind 4) s.letters, narrow-length s.letters), omega)
+    go false is l el size count (_, _, _, _, inr (wide, _, _, _, _)) = absurd (grind only (is, wide))
+    go false is l el size count (_, _, _, _, inl (_, _, many)) = (omega, omega (size, count, many, fewer s.style.kind (s.first + s.more)))
+
+sizes : (ss : List Stretch) → AllProper ss →
+    (2 * length (every written_as ss) + 2 * length (every (λ s. s.ahead) ss) ≤ 3 * length (every whole ss)) × (length (every spelt ss) ≤ length (every whole ss)) ×
+      (length (every (λ s. s.ahead) ss) + count_of ss ≤ length (every whole ss))
+unfolding every
+sizes [] proper = (omega, omega, omega)
+sizes (s ∷ ss) proper =
+    let one = stretch-sizes s proper.0 in
+    let ih = sizes ss proper.1 in
+    let w = length-append (whole s) (every whole ss) in
+    let v = length-append s.ahead (shown s) in
+    let x = length-append (written_as s) (every written_as ss) in
+    let y = length-append s.ahead (every (λ s. s.ahead) ss) in
+    let z = length-append (spelt s) (every spelt ss) in
+    (omega (one.0, ih.0, w, v, x, y), omega (one.1, ih.1, w, v, z), omega (one.2, ih.2, w, v, y))
+
+pub comes-back : (ss : List Stretch) (last : List ℕ) → AllProper ss → AllSayable ss → length (text_of ss last) ≤ 1073741824 →
+    (d : List ℕ) × (length d ≤ 34296 * count_of ss + 8) × (restore (front_of ss d 0) (parts_of ss last) (length (text_of ss last)) ≡ Some (text_of ss last)) ×
+      (restore (front_of ss d (length (every written_as ss))) (joined (parts_of ss last)) (length (text_of ss last)) ≡ Some (text_of ss last))
+unfolding restore
+comes-back ss last proper say small =
+    let p = parts_of ss last in
+    let n = length (text_of ss last) in
+    let t = noted (count_of ss) plain notes in
+    let l = leads-noted ss plain notes proper say (omega (length-append (every whole ss) last, small)) in
+    let d = written t l.1.0 in
+    let all = gives ss last d l.0 proper (there-and-back t l.1.0 (runs_of ss, l.0) l.1.1) in
+    let rest : Parts → Option (List ℕ) = λ p. ended (runs (count_of ss) p n (choices.start d) notes fresh) p n in
+    let short : length d ≤ 34296 * count_of ss + 8 = omega (written-short (count_of ss * 4287) t l.1.0 (runs_of ss, l.0) (open-noted (count_of ss) plain notes) l.1.1) in
+    (d, short, all, ap (λ x. follow x rest) (parted-joined p) ∙ all)
+
+-- ---- what stands in front
+
+pub put_front : Front → List ℕ → List ℕ
+put_front f rest = put f.count ++ (put (length f.notes) ++ (f.notes ++ (put f.tail ++ rest)))
+
+pub put_front-append : (f : Front) (a b : List ℕ) → put_front f a ++ b ≡ put_front f (a ++ b)
+unfolding put_front
+put_front-append f a b =
+    append_assoc (put f.count) (put (length f.notes) ++ (f.notes ++ (put f.tail ++ a))) b
+      ∙ ap (λ l. put f.count ++ l)
+          (append_assoc (put (length f.notes)) (f.notes ++ (put f.tail ++ a)) b
+            ∙ ap (λ l. put (length f.notes) ++ l) (append_assoc f.notes (put f.tail ++ a) b ∙ ap (λ l. f.notes ++ l) (append_assoc (put f.tail) a b)))
+
+pub front-back : (n : ℕ) (f : Front) (rest : List ℕ) → n ≤ 1073741824 → 1 ≤ f.count → f.count ≤ n → f.tail ≤ 2 * n → length f.notes < 18446744073709551616 → front n (put_front f rest) ≡ Some (f, rest)
+unfolding front put_front
+front-back n f rest small some few tail notes =
+    let l2 = put f.tail ++ rest in
+    let l1 = put (length f.notes) ++ (f.notes ++ l2) in
+    let read : taken (value l1) (after l1) ≡ Some (f.notes, l2) =
+          ap (λ k. taken k (after l1)) (value-put (length f.notes) (f.notes ++ l2) notes) ∙ ap (taken (length f.notes)) (after-put (length f.notes) (f.notes ++ l2) notes) ∙ taken-back f.notes l2 (length f.notes) refl in
+    ap (λ x. follow x (with_count n)) (within-put 1 n f.count l1 some few (omega (few, small))) ∙ ap (λ x. follow x (with_notes n f.count)) read
+      ∙ ap (λ x. follow x (with_tail f.count f.notes)) (within-put 0 (2 * n) f.tail rest omega tail (omega (tail, small)))
+
+-- What the packer writes is what the decoder accepts: each number that it reads is within its limits, and so is each part's length.
+pub limits : (ss : List Stretch) (last : List ℕ) → AllProper ss →
+    let n = length (text_of ss last) in
+    (length (parts_of ss last).rest + length (parts_of ss last).text ≤ 2 * n) × (length (parts_of ss last).bytes ≤ n) × (count_of ss ≤ n)
+limits ss last proper =
+    let s = sizes ss proper in
+    let a = length-append (every whole ss) last in
+    let b = length-append (every (λ s. s.ahead) ss) last in (omega (s.0, a, b), omega (s.1, a), omega (s.2, a))

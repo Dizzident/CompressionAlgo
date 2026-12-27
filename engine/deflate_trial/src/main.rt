@@ -1,0 +1,220 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `deflate_trial CASES OUT` does what the cases in CASES say. Each has a byte in front that says which part it is for, and then how long it is, in 4 bytes.
+//! OUT gets what comes of each, with its length in 4 bytes before it.
+
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> u32 {
+    d[i] as u32 | (d[i + 1] as u32) << 8 | (d[i + 2] as u32) << 16 | (d[i + 3] as u32) << 24
+}
+
+fn put4(out: &mut Vec<u8>, v: u32) {
+    for k in 0..4 {
+        out.push((v >> (8 * k)) as u8);
+    }
+}
+
+/// One of the two habits.
+enum Packer {
+    Chains(chains::Chains),
+    Cheapest(cheapest::Cheapest),
+}
+
+fn habit(d: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mode = d[0] as u32;
+    let span = four(d, 2) as usize;
+    let n = four(d, 6) as usize;
+    let t = &d[10..10 + n];
+    let mut packer = if mode >= 10 { Packer::Cheapest(cheapest::fresh(mode)) } else { Packer::Chains(chains::fresh(mode, d[1] as u32)) };
+    let mut near = vec![8; 286];
+    let mut far = vec![8; 30];
+    let mut p = 0;
+    let mut seen = 0;
+    let mut i = 10 + n;
+    while i < d.len() && p < n {
+        let op = d[i];
+        i += 1;
+        if op == 4 {
+            let mut l = four(d, i) as usize;
+            i += 4;
+            if mode >= 10 && p < seen { // the parse of least cost goes to the end of a block, and only then something else can come
+                continue;
+            }
+            if l > n - p {
+                l = n - p;
+            }
+            match &mut packer {
+                Packer::Chains(c) => chains::skip(c),
+                Packer::Cheapest(c) => {
+                    let mut fixed = vec![8; 288];
+                    for k in 144..280 {
+                        fixed[k] = if k < 256 { 9 } else { 7 };
+                    }
+                    cheapest::block(c, t, p, p + l, &fixed, &[5; 32]);
+                }
+            }
+            p += l;
+            seen = p;
+            continue;
+        }
+        if op == 5 {
+            near.copy_from_slice(&d[i..i + 286]);
+            far.copy_from_slice(&d[i + 286..i + 316]);
+            i += 320;
+            continue;
+        }
+        let e = match &mut packer {
+            Packer::Chains(c) => chains::next(c, t, p),
+            Packer::Cheapest(c) => {
+                if p >= seen {
+                    seen = if n - p < span { n } else { p + span };
+                    cheapest::block(c, t, p, seen, &near, &far);
+                }
+                cheapest::next(c, p)
+            }
+        };
+        let left = n - p;
+        let mut token = t[p] as u32;
+        put4(&mut out, e);
+        if op == 0 && e >> 16 <= 258 && (e >> 16) as usize <= left && e & 65535 < 32768 {
+            token = e;
+        }
+        if op == 2 || op == 3 {
+            let mut l = d[i] as usize + 3;
+            i += 1;
+            if l > left {
+                l = left;
+            }
+            if l >= 3 {
+                let nearest = match &mut packer {
+                    Packer::Chains(c) => chains::nearest(c, t, p, l),
+                    Packer::Cheapest(c) => cheapest::nearest(c, t, p, l),
+                };
+                put4(&mut out, nearest as u32);
+                if op == 3 {
+                    token = (l as u32) << 16 | four(d, i);
+                } else if nearest > 0 {
+                    token = (l as u32) << 16 | (nearest - 1) as u32;
+                }
+            }
+            if op == 3 {
+                i += 4;
+            }
+        }
+        let l = if token < 65536 { 1 } else { (token >> 16) as usize };
+        if let Packer::Chains(c) = &mut packer {
+            chains::took(c, t, p, l, token == e);
+        }
+        p += l;
+    }
+    put4(&mut out, p as u32);
+    out
+}
+
+fn many(d: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut m = streams::notes();
+    let mut at = 1;
+    let mut heads = Vec::new();
+    for _ in 0..d[0] {
+        heads.push(at);
+        at += 10 + four(d, at + 6) as usize;
+    }
+    let mut s = choices::Source::new(&d[at..]);
+    for &h in &heads {
+        let n = four(d, h + 6) as usize;
+        match streams::reads::stream(&mut s, &mut m, streams::packer(d[h] as u32, d[h + 1] as u32), &d[h + 10..h + 10 + n], four(d, h + 2) as usize, 1 << 40) {
+            None => return vec![0], // whether it is seen here or at the end doesn't matter
+            Some(b) => {
+                out.push(1);
+                put4(&mut out, b.len() as u32);
+                out.extend_from_slice(&b);
+            }
+        }
+    }
+    if s.over() { vec![0] } else { out }
+}
+
+fn done(kind: u8, d: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if kind == 1 {
+        let n = four(d, 1) as usize;
+        let mut count = Vec::new();
+        for i in 0..n {
+            count.push(four(d, 5 + 4 * i));
+        }
+        let (lengths, used) = prefix::huffman(&count, d[0] as u32);
+        out.extend_from_slice(&lengths);
+        put4(&mut out, used as u32);
+    } else if kind == 2 {
+        let mut ops = Vec::new();
+        prefix::runs(d, &mut ops);
+        for &(a, b) in &ops {
+            out.push(a);
+            out.push(b);
+        }
+        for &c in &prefix::codes(d) {
+            put4(&mut out, c);
+        }
+    } else if kind == 3 {
+        out = habit(d);
+    } else if kind == 4 {
+        out = many(d);
+    } else if kind == 5 {
+        let every = four(d, 3) as u64 | (four(d, 7) as u64) << 32;
+        match lzw::pack(&d[15..], d[0] as u32, every, d[1], d[2] == 1, four(d, 11) as usize) {
+            None => out.push(0),
+            Some(b) => {
+                out.push(1);
+                out.extend_from_slice(&b);
+            }
+        }
+    } else if kind == 6 {
+        let w = four(d, 5) as usize;
+        rows::store(&mut out, &d[9..9 + w], &d[9 + w..9 + 2 * w], four(d, 1) as usize, d[0], w);
+    } else if kind == 7 {
+        put4(&mut out, sums::checksum(d));
+    } else if kind == 8 {
+        let mut rules = holes::Rules { marks: Vec::new(), ahead: Vec::new(), counts: Vec::new(), kinds: Vec::new() };
+        let mut at = 9;
+        for _ in 0..d[8] {
+            rules.marks.push(four(d, at));
+            rules.ahead.push(d[at + 4] as u32);
+            rules.counts.push(d[at + 5] as u32);
+            rules.kinds.extend_from_slice(&d[at + 6..at + 9]);
+            at += 9;
+        }
+        let left = four(d, at) as usize;
+        at += 4;
+        match holes::walk(&d[at..at + left], &rules, &d[at + left..], four(d, 0) as usize, four(d, 4) as usize) {
+            None => out.push(0),
+            Some((all, holes)) => {
+                out.push(1);
+                out.extend_from_slice(&all);
+                for &h in &holes {
+                    put4(&mut out, h);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cases = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < cases.len() {
+        let size = four(&cases, i + 1) as usize;
+        let one = done(cases[i], &cases[i + 5..i + 5 + size]);
+        put4(&mut out, one.len() as u32);
+        out.extend_from_slice(&one);
+        i += 5 + size;
+    }
+    fs::write(&args[2], &out).unwrap();
+}

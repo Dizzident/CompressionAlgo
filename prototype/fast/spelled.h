@@ -15,11 +15,13 @@ typedef struct {
 } SpRun;
 static uint8_t SP_OF[SP_WIDE][256];                         // what a byte stands for, or 255
 static char SP_AS[SP_WIDE][65] = {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", "0123456789abcdef", "0123456789ABCDEF"};
+static uint8_t SP_ROWS[2][16] __attribute__((aligned(16)));       // the same for vectors of 32 bytes: for the lower half of a letter, a bit for each upper half
 static uint8_t SP_SET[2][128] __attribute__((aligned(64)));  // 128 for the letters of base64, and for hexadecimal digits
 static pthread_once_t sp_once = PTHREAD_ONCE_INIT;
 static void sp_tables(void) {
     memset(SP_OF, 255, sizeof SP_OF);
     for (int k = 0; k < SP_WIDE; k++) for (int i = 0; SP_AS[k][i]; i++) { SP_OF[k][(uint8_t)SP_AS[k][i]] = (uint8_t)i; SP_SET[k > 0][(uint8_t)SP_AS[k][i]] = 128; }
+    for (int k = 0; k < 2; k++) for (int v = 0; v < 128; v++) if (SP_SET[k][v]) SP_ROWS[k][v & 15] |= (uint8_t)(1 << (v >> 4));
 }
 static int sp_chars(int kind) { return kind == SP_64 ? 1 : 2; }
 // How many symbols follow from p on, up to `most`; *end: where the last one ends.
@@ -165,6 +167,16 @@ static void sp_masks(const uint8_t *in, uint64_t *letters, uint64_t *digits) {
     const uint64_t low = ~(uint64_t)_mm512_movepi8_mask(x);
     *letters = low & _mm512_movepi8_mask(_mm512_permutex2var_epi8(_mm512_load_si512(SP_SET[0]), x, _mm512_load_si512(SP_SET[0] + 64)));
     *digits = low & _mm512_movepi8_mask(_mm512_permutex2var_epi8(_mm512_load_si512(SP_SET[1]), x, _mm512_load_si512(SP_SET[1] + 64)));
+#elif defined MX_HALF
+    const __m256i low = _mm256_set1_epi8(15), bit = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0)), none = _mm256_setzero_si256();
+    const __m256i row0 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)SP_ROWS[0])), row1 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)SP_ROWS[1]));
+    *letters = *digits = 0;
+#pragma GCC unroll 2
+    for (int k = 0; k < 64; k += 32) {
+        const __m256i x = _mm256_loadu_si256((const __m256i *)(in + k)), a = _mm256_and_si256(x, low), b = _mm256_shuffle_epi8(bit, _mm256_and_si256(_mm256_srli_epi16(x, 4), low));
+        *letters |= (uint64_t)(uint32_t)~_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(row0, a), b), none)) << k;
+        *digits |= (uint64_t)(uint32_t)~_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(row1, a), b), none)) << k;
+    }
 #else
     *letters = *digits = 0;
     for (int k = 0; k < 64; k++) if (in[k] < 128) { *letters |= (uint64_t)(SP_SET[0][in[k]] >> 7) << k; *digits |= (uint64_t)(SP_SET[1][in[k]] >> 7) << k; }
@@ -318,6 +330,14 @@ static int sp_find_wide(const uint8_t *in, int64_t n, int64_t *i, SpRun *r) {
 #ifdef MX_SIMD
         const __m512i x = _mm512_loadu_si512(in + q);
         same = _mm512_cmpeq_epi8_mask(x, _mm512_loadu_si512(in + q + 2)); zeros = _mm512_testn_epi8_mask(x, x); blanks = _mm512_cmpeq_epi8_mask(x, _mm512_set1_epi8(' '));
+#elif defined MX_HALF
+#pragma GCC unroll 2
+        for (int k = 0; k < 64; k += 32) {
+            const __m256i x = _mm256_loadu_si256((const __m256i *)(in + q + k));
+            #define WHERE(y) (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) << k
+            same |= WHERE(_mm256_loadu_si256((const __m256i *)(in + q + k + 2))); zeros |= WHERE(_mm256_setzero_si256()); blanks |= WHERE(_mm256_set1_epi8(' '));
+            #undef WHERE
+        }
 #else
         for (int k = 0; k < 64; k++) { same |= (uint64_t)(in[q + k] == in[q + k + 2]) << k; zeros |= (uint64_t)!in[q + k] << k; blanks |= (uint64_t)(in[q + k] == ' ') << k; }
 #endif

@@ -6,21 +6,24 @@
 //! stream brings, and a second one learns from pixel to pixel what the first one leaves. How the sample is coded around that is the
 //! crate `pixels`. Samples are kept as numbers from 0, less the plane's least value.
 
-use choices::{number, Source};
+use choices::Source;
+use lists::at32 as or_none;
+use mirror::{Side, Target};
 use numbers::Numbers;
 use pixels::{at, at32, bits_of, float, sample, shift, whole, Four, Pixels};
 use std::mem;
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
+use wishes::number;
 
 ghost { from Prim.Native.Nat use suc };
-ghost { from Rattle.choices.specs use Reads };
+ghost { from Rattle.mirror.specs use Goes };
 
 /// Of the pixels that the first predictor adds up, how many rows up they are, and how many to the right, plus 8. The first four are in this row.
-const UP: [u8; 39] = [
+pub const UP: [u8; 39] = [
     0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5,
 ];
-const RIGHT: [u8; 39] = [
+pub const RIGHT: [u8; 39] = [
     6, 5, 4, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 4, 5, 6, 7, 8, 9, 10, 11, 12, 5, 6, 7, 8, 9, 10, 11, 6, 7, 8, 9, 10, 7, 8, 9,
 ];
 
@@ -45,6 +48,24 @@ pub struct Part {
     pub above: Vec<MaybeNan<f32>>,
     pub miss: Vec<Four>,           // how far off each expert was
     pub missed: Vec<Four>,
+}
+
+/// What a packer wants of a plane's band: its samples, and for each set of rows 45 weights of the first predictor, with 12 fractional bits and plus 32768.
+#[derive(Drop)]
+pub struct Wish {
+    pub vals: Vec<u32>,
+    pub weights: Vec<u32>,
+}
+
+/// Sample i that is wanted of plane k. A reader wants nothing.
+#[inline(always)]
+fn wanted(all: &[Wish], k: usize, i: usize) -> u32 {
+    if k < all.len() { or_none(&all[k].vals, i) } else { 0 }
+}
+
+/// Weight i that is wanted of plane k.
+fn wanted_weight(all: &[Wish], k: usize, i: usize) -> u32 {
+    if k < all.len() { or_none(&all[k].weights, i) } else { 0 }
 }
 
 #[inline(always)]
@@ -383,17 +404,17 @@ fn off(v: MaybeNan<f32>, center: &Four) -> Four
     Four { a: (v - center.a).abs(), b: (v - center.b).abs(), c: (v - center.c).abs(), d: (v - center.d).abs() }
 }
 
-/// Decodes a pixel.
-fn cell(p: &mut Part, s: &mut Source<'_>, before: &[Part], w: usize, y: usize, x: usize, ins: &mut Vec<MaybeNan<f32>>)
+/// A pixel. A packer wants the sample `want`.
+fn cell<S: Side>(p: &mut Part, s: &mut S, before: &[Part], w: usize, y: usize, x: usize, ins: &mut Vec<MaybeNan<f32>>, want: u32)
     requires { (x < w) × specs.Fits w y x p.old × specs.All (specs.Fits w y w) before.now }
-    ensures reads { Reads (specs.cell before.now w y x p.old) s.old s.new p.new }
+    ensures goes { Goes S-Side.writes (specs.cell before.now w y x p.old) (S-Side.spot s.old) (S-Side.spot s.new) p.new }
     ensures fits { specs.Fits w y (suc x) p.new }
 {
     let a = west(&p.vals, w, y, x, 1);
     let ls = first(p, before, w, y, x, a);
     inputs(p, before, w, y, x, ls, ins);
     let g = guess(p, w, y, x, a, ls, ins);
-    let v = sample(&mut p.plane.px, s, &g.center, &g.near, g.act, g.pred);
+    let v = sample(&mut p.plane.px, s, &g.center, &g.near, g.act, g.pred, want);
     let it = whole(v as i64 + p.plane.lo);
     let e = float(0x3be56042) * (it - (ls + g.add)) / (g.norm + float(0x42000000)); // 0.007, 32
     bend(&mut p.plane.nw, ins, e);
@@ -420,23 +441,31 @@ fn turned(o: u32, u: u64) -> u32
     }
 }
 
-/// Decodes the changes of n weights of the first predictor, from weight k on.
-fn weigh(p: &mut Plane, s: &mut Source<'_>, n: usize)
+/// The change from the weight o to v, coded so.
+#[inline(always)]
+fn turn_to(o: u32, v: u32) -> u64 {
+    if v >= o { (v - o) as u64 * 2 } else { (o - 1 - v) as u64 * 2 + 1 }
+}
+
+/// The changes of the first n weights of the first predictor. A packer wants those of plane `which` from place `at` on.
+fn weigh<S: Side>(p: &mut Plane, s: &mut S, n: usize, wishes: &[Wish], which: usize, at: usize)
     requires { n ≤ 45 }
-    ensures reads { Reads (specs.weigh n 0 p.old) s.old s.new p.new }
+    ensures goes { Goes S-Side.writes (specs.weigh n 0 p.old) (S-Side.spot s.old) (S-Side.spot s.new) p.new }
     ensures same { (p.new.px ≡ p.old.px) × (p.new.lo ≡ p.old.lo) }
 {
     for k in 0..n {
-        let u = number(s, &mut p.res, if k < 39 { k / 2 } else { k - 20 });
-        let v = turned(at32(&p.ow, k), u);
+        let o = at32(&p.ow, k);
+        let want = turn_to(o, wanted_weight(wishes, which, at.wrapping_add(k)));
+        let u = number(s, &mut p.res, if k < 39 { k / 2 } else { k - 20 }, want);
+        let v = turned(o, u);
         p.ow[k] = v;
     }
 }
 
-/// Decodes a row of a plane. `before` are those that were already. Every `set` rows the first predictor gets other weights.
-fn row(p: &mut Part, s: &mut Source<'_>, before: &[Part], w: usize, y: usize, set: usize, ins: &mut Vec<MaybeNan<f32>>)
+/// A row of a plane. `before` are those that were already. Every `set` rows the first predictor gets other weights.
+fn row<S: Side>(p: &mut Part, s: &mut S, before: &[Part], w: usize, y: usize, set: usize, ins: &mut Vec<MaybeNan<f32>>, wishes: &[Wish])
     requires { (0 < set) × specs.Ready w y p.old × specs.All (specs.Fits w y w) before.now }
-    ensures reads { Reads (specs.row before.now w y set p.old) s.old s.new p.new }
+    ensures goes { Goes S-Side.writes (specs.row before.now w y set p.old) (S-Side.spot s.old) (S-Side.spot s.new) p.new }
     ensures fits { specs.Fits w y w p.new }
 {
     mem::swap(&mut p.left, &mut p.above);
@@ -444,23 +473,23 @@ fn row(p: &mut Part, s: &mut Source<'_>, before: &[Part], w: usize, y: usize, se
     mem::swap(&mut p.miss, &mut p.missed);
     p.miss.clear();
     if y % set == 0 {
-        weigh(&mut p.plane, s, weights(before.len()));
+        weigh(&mut p.plane, s, weights(before.len()), wishes, before.len(), (y / set).wrapping_mul(45));
     }
     for x in 0..w {
-        cell(p, s, before, w, y, x, ins);
+        cell(p, s, before, w, y, x, ins, wanted(wishes, before.len(), y.wrapping_mul(w).wrapping_add(x)));
     }
 }
 
-/// Decodes a row of each plane.
-fn turn(parts: Vec<Part>, s: &mut Source<'_>, w: usize, y: usize, set: usize, ins: &mut Vec<MaybeNan<f32>>) -> Vec<Part>
+/// A row of each plane.
+fn turn<S: Side>(parts: Vec<Part>, s: &mut S, w: usize, y: usize, set: usize, ins: &mut Vec<MaybeNan<f32>>, wishes: &[Wish]) -> Vec<Part>
     requires { (0 < set) × specs.All (specs.Ready w y) parts }
-    ensures reads { Reads (specs.turn w y set [] parts) s.old s.new result }
+    ensures goes { Goes S-Side.writes (specs.turn w y set [] parts) (S-Side.spot s.old) (S-Side.spot s.new) result }
     ensures fits { specs.All (specs.Fits w y w) result }
 {
     let mut done = Vec::with_capacity(parts.len());
     for part in parts {
         let mut p = part;
-        row(&mut p, s, &done, w, y, set, ins);
+        row(&mut p, s, &done, w, y, set, ins, wishes);
         done.push(p);
     }
     done
@@ -485,16 +514,25 @@ pub fn set_of(w: usize) -> usize
     if w * 64 >= 65536 { 64 } else { (65535 + w) / w }
 }
 
+/// The planes with no samples yet, but with room for so many.
+fn begin(planes: Vec<Plane>, samples: usize) -> Vec<Part>
+    ensures value { result ≡ specs.begin planes }
+    ensures ready { (w : ℕ) → specs.All (specs.Ready w 0) result }
+{
+    let mut parts = Vec::with_capacity(planes.len());
+    for plane in planes {
+        parts.push(Part { plane, vals: Vec::with_capacity(samples), left: Vec::new(), above: Vec::new(), miss: Vec::new(), missed: Vec::new() });
+    }
+    parts
+}
+
 /// Decodes a band of `rows` rows, each w wide, of planes that begin with what is known of them already. It gives nothing if more would
 /// have to be read than there is.
 pub fn band(planes: Vec<Plane>, w: usize, rows: usize, input: &[u8]) -> Option<Vec<Part>>
     requires { (0 < w) × (w < 2 ^ 32) × (rows < 2 ^ 31) }
     ensures value { result ≡ specs.choices.decoded (specs.band w rows planes) input.now }
 {
-    let mut parts = Vec::with_capacity(planes.len());
-    for plane in planes {
-        parts.push(Part { plane, vals: Vec::with_capacity(w * rows), left: Vec::new(), above: Vec::new(), miss: Vec::new(), missed: Vec::new() });
-    }
+    let mut parts = begin(planes, w * rows);
     let set = set_of(w);
     let mut s = Source::new(input);
     let mut ins = Vec::with_capacity(48);
@@ -502,7 +540,23 @@ pub fn band(planes: Vec<Plane>, w: usize, rows: usize, input: &[u8]) -> Option<V
         if s.over() {
             return None;
         }
-        parts = turn(parts, &mut s, w, y, set, &mut ins);
+        parts = turn(parts, &mut s, w, y, set, &mut ins, &[]);
     }
     if s.over() { None } else { Some(parts) }
+}
+
+/// The same band as a stream, with all that is known after it. It reads what `band` would, so it comes back. The samples are those that are wanted, if none is above
+/// its plane's largest.
+pub fn packed(planes: Vec<Plane>, w: usize, rows: usize, wishes: &[Wish]) -> (Vec<u8>, Vec<Part>)
+    requires { (0 < w) × (w < 2 ^ 32) × (rows < 2 ^ 31) }
+    ensures back { specs.choices.decoded (specs.band w rows planes) result.0 ≡ Some result.1 }
+{
+    let mut parts = begin(planes, w * rows);
+    let set = set_of(w);
+    let mut s = Target::new();
+    let mut ins = Vec::with_capacity(48);
+    for y in 0..rows {
+        parts = turn(parts, &mut s, w, y, set, &mut ins, wishes);
+    }
+    (s.finish(), parts)
 }

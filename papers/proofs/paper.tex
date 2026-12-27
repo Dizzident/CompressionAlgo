@@ -1,0 +1,146 @@
+% Draft. Every \Macro and every table comes from papers/figures.py. Numbers typed here have a comment that says where they are from.
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,url}
+\input{../generated/numbers}
+
+\title{What a Proof Asks: \Faults{} Faults Found by Porting a Fast Compressor to a Verified Language}
+\author{Draft of the CompressionAlgo project}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A lossless compressor has one duty: what went in must come out. We had an engine of \LinesC{} lines of C that packs data in \Ways{} ways, with round-trip tests for each of them, and
+moved its restoring half, and by now \WaysPacked{} of its ways to pack, to Rattle, a language whose compiler checks proofs. The port showed \Faults{} faults. By \FaultsLoss{} of them ordinary files
+couldn't be restored, \FaultsLossHerePublished{} of these on the very machine that had packed them and in versions that were already public. All had passed the tests. Our notes name no failing proof as what showed one of them. They came up earlier,
+mostly because a contract asks for what C leaves open: how many bytes may this write, how much memory may this take, and do both halves decide by the same thing? For \WaysProved{} of the \Ways{} ways we prove that
+what is written comes back, and for whole files that no block takes more memory than it states. We describe how the proof is divided so that predictors need almost none of their own, how a checked trial replaces proofs about
+heuristics, and what remains unproved.
+\end{abstract}
+
+\section{Introduction}
+
+Compressors are tested by packing files and restoring them. This finds much, but it depends on somebody having the right file. Our engine passed such tests on \OldFiles{} datasets, on \WideFiles{} further files that it
+wasn't built on, and on tens of thousands of made-up inputs, and still lost data: accented text that a program had wrapped to a width, large archives of files that repeat a lot, large scanned pages with little on them.
+The packer reported success each time.
+
+We found these faults while moving the engine to Rattle~\cite{rattle}, a Rust-like language in which functions carry contracts and the compiler accepts a program only with machine-checked proofs of them. We expected the proofs to protect the new
+program. We didn't expect how much the port would say about the old one.
+
+This paper reports
+\begin{itemize}
+\item the \Faults{} faults, what they do, and whether ordinary data triggers them (Section~\ref{sec:faults});
+\item a division of the proof that keeps it affordable for an engine with many predictors: the coder is proved once, each predictor is the same code in both directions, and what heuristics find is tried by the
+proved restorer (Section~\ref{sec:proof});
+\item what the result claims, what it doesn't, and what it costs (Section~\ref{sec:limits}).
+\end{itemize}
+
+\section{The engine}
+
+The engine packs a file in blocks of about 32~MiB. For each block it looks for the process that made the data, undoes what it can (streams of zip-style packers, base64, line breaks, relative addresses), and codes what is left with
+predictors for text, numbers, pictures, tables or video. A block names one of \Ways{} \emph{ways}, and most ways hold data that another way has packed. An arithmetic coder~\cite{witten1987} turns bits and their predicted
+probabilities into bytes. The restorer makes the same predictions and corrects them.
+
+Two promises matter here. What is packed comes back exactly. And a file of any size can be restored in 2~GB of memory: each block states how much it takes, and the restorer refuses a block that needs more.
+
+\section{How the proof is divided}\label{sec:proof}
+
+\paragraph{The coder, once.} Let $m$ be any function from the bits so far to a probability of 12 bits. We prove
+\[ \forall m.\ \forall b \in \{0,1\}^{*}.\quad \mathit{decode}\ m\ |b|\ (\mathit{encode}\ m\ b) = b , \]
+for the coder as it is, with 64-bit bounds and a stream that ends as soon as it can. The key fact is that from any state the bytes still to be written lie within the current range. Nothing is asked of $m$ but that both sides use the
+same one, so a better predictor needs no new proof here.
+
+\paragraph{One code for both directions.} Then both sides must use the same $m$. In C they are two functions, or one with a flag, and this is where data was lost (Section~\ref{sec:faults}). In the port a predictor is written once. It asks
+a \emph{side} for each bit. When restoring, the side reads the bit from the stream. When packing, it is given the wanted one and writes it. That the stream comes back is proved for every such program, whatever it predicts, so the
+two directions can't learn different things.
+
+\paragraph{Trial instead of proof.} A packer consists mostly of searches: for repeats, for widths of tables, for weights by least squares, for the settings of the program that zipped a stream. None of this has to be right. It only has to be noticed if it is
+wrong. So the packer runs the proved restorer on what a heuristic produced, compares, and falls back to storing the data. The theorem needs nothing of the search. It costs the time of restoring, and it leaves open how often
+the fallback is taken. We haven't seen it taken.
+
+\paragraph{Memory.} Each way states what it holds for the layers inside it and what it works with, and the specification itself refuses a block that goes beyond what it stated. So the round trip already says that restoring stays within
+that count. That the count bounds what the process really takes is measured, not proved.
+
+\paragraph{The whole file.} If the packer says that all went well, then what it wrote is something of which the specification of the restorer makes the file, within the memory that each block states. The restorer is proved to do what its
+specification says. This covers all \WaysPacked{} ways that the port packs with. For the restorer alone, \WaysProved{} of the \Ways{} ways have a theorem of their own that says for which choices of any packer the data comes back.
+
+\section{What the port found}\label{sec:faults}
+
+\begin{table}[t]
+\centering
+\input{../generated/faults}
+\caption{The faults by what they do. \emph{Ordinary} data needs no ill will, if at times an unusual file. \emph{Crafted} data has to be made for the purpose. \FaultsPublished{} of the \Faults{} faults were in published versions, and \FaultsPython{} were in
+an older engine in Python.}\label{tab:faults}
+\end{table}
+
+Table~\ref{tab:faults} counts them. All are repaired, and the project's notes describe each.
+
+\paragraph{Data that was lost has one shape.} In all \FaultsLossHere{} faults that lost data on the same machine, packer and decoder decided the same thing by different means:
+\begin{itemize}
+\item Taking line breaks out measured a word by the rule that holds where it begins. Putting them back went byte by byte, and changed to the next rule within a word.
+\item The packer held the text of opened streams against the length of the whole file, and the decoder against that of the piece.
+\item The packer held the first color plane of a JPEG picture against a limit, and the decoder all three.
+\item With several threads the packer entered one byte into a table after the table had been copied, and the decoder before. Of 1{,}000 pieces of 2 to 5~MiB, 3 didn't come back. % FINDINGS.md, What the port to Rattle found
+\end{itemize}
+Three more depend on the machine: a vector version of a search that chose otherwise than the scalar one, an instruction for $ab+c$ that rounds once where others round twice, and library functions for cosines that round as they like.
+
+\paragraph{How they were found.} We know of five ways, and only the last needs contracts:
+\begin{enumerate}
+\item \emph{Checked arithmetic.} On its first real file the port stopped at a subtraction below zero. The search for the nearest match had found the string that it started from. C had gone on in silence, and such streams became 24\% smaller once it was repaired. % README, How Rattle helped
+\item \emph{A second decoder.} Comparing the port with C on made-up streams showed the vector code's own choices, and the one byte that was entered at another time.
+\item \emph{Another language's rules.} Rattle's floating point rounds after every step, and its library promises nothing about the last bit of a cosine. The port had to ask which rounding was meant.
+\item \emph{Reading in order to rewrite,} with one question in mind: do both halves decide this by the same thing? This found the first three losses above.
+\item \emph{Having to state a bound.} A contract says how many bytes a function writes and how much memory it takes, for every input. For the arithmetic coder nobody knew, and a file of 21~KB made the packer write past its buffer. % FINDINGS.md
+Most of the \FaultsMemory{} faults of memory come from this question.
+\end{enumerate}
+
+For the first two faults, no proof was needed at all. We think that this is worth saying plainly: much of the gain came from writing contracts down and from having a second implementation, before anything was proved. What the proof adds is that the same
+kinds of faults can't come back in the port.
+
+\paragraph{Why tests had missed them.} The lossy cases need two unusual things at once, such as text whose rule for line breaks changes from characters to bytes within a word at the border of 64~KiB. With that border shrunk to 64 bytes,
+914 of 2{,}000{,}000 made-up texts were lost before the repair and none after. % FINDINGS.md
+And the limits were each tested by themselves, while the faults were in their sum.
+
+\section{What is claimed, and what it costs}\label{sec:limits}
+
+\paragraph{Not proved.}
+\begin{itemize}
+\item \WaysUnproved{} ways have no round-trip theorem of their own: zip-style streams (two ways), text as tokens, JPEG pictures and video. They are proved to end, and to read nothing outside of the data. Where the port packs with one of them, the trial covers it.
+\item The C engine isn't verified. It is what users run today, since it is faster, and that it writes what the proofs are about is only tested.
+\item How the program opens, writes and renames files isn't proved, nor is anything about speed.
+\item The specification is ours. It was written from the C code and compared with it, on thousands of whole and damaged inputs for each part, so a misreading that agrees with C would stay.
+\item Rattle is a research preview that has had no security audit. We trust its checker and its account of the processor.
+\end{itemize}
+
+\paragraph{Size and speed.} The port has \Crates{} packages with \LinesCode{} lines of code, \LinesSpecs{} of specifications and \LinesProofs{} of proofs, for \LinesC{} lines of C. (The code includes a port of the older engine.) On one thread the restorer takes up to twice the cycles of C for
+sound and tables, 3 to 4 times for pictures, and 4 to 6.5 times for programs. % engine/README.md, Restoring with the fast engine's program
+The files that it packs are 5\% larger than C's on the first MiB of 34 datasets, as its choices are simpler. % engine/README.md, Packing with it: 11.84 against 11.28 MB
+
+\section{Related work}
+
+Senjak and Hofmann~\cite{senjak2016} specified Deflate in Coq and proved compression and decompression inverse to each other. Bucev and Kun\v{c}ak~\cite{bucev2022} verified the image format QOI in Stainless, at about the speed of the C reference.
+Townsend and van de Meent~\cite{townsend2022} embedded a reversible language in Agda whose programs yield an encoder, its decoder and the proof that they are inverse. Our \emph{sides} serve the same end for adaptive predictors, with less generality. Carlsson and
+R\"onning~\cite{carlsson2022} built a Deflate-like compressor with CakeML. Huffman's algorithm~\cite{blanchette2009} and results on codes~\cite{affeldt2018} have been mechanized. Rattle comes with a verified zlib~\cite{rattle}, and a zlib with round-trip proofs has been
+reported for Lean~\cite{leanzip}. These verify a fixed format with one method. We found no verified engine that mixes many adaptive predictors, though our search was short.
+
+That verified software shows faults in what surrounds it is known from compilers: random testing found wrong code in every C compiler that was tried, but in CompCert~\cite{leroy2009} only outside of its verified part~\cite{yang2011}. % to be checked against the text of the paper before a submission
+We report the other side: what the original learns from being ported.
+
+\section{Threats to validity}
+
+One project, one language and one team are a small sample. Nobody ported the engine without contracts for comparison, so we can't say how much a plain rewrite would have found. The classes in Table~\ref{tab:faults} are our own judgment. The list
+of the project's notes may lack faults that were repaired in passing.
+
+\section{Conclusion}
+
+Tests asked whether these files come back. The port asked for which files that holds, and within how much memory. For a program that others trust with their only copy, the second question found \FaultsLoss{} ways to lose data that the first had missed. We'd advise authors of formats to write one half as the other, or as
+the same code, before anything else, and to ask of every limit whether both sides compute it from the same thing.
+
+\paragraph{Use of AI.} The code, the proofs and this draft were written mostly by Claude, an AI system made by Anthropic, which also publishes Rattle, under the direction of the project's owner.
+
+\bibliographystyle{plain}
+\bibliography{../refs}
+\end{document}

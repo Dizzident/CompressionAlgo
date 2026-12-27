@@ -1,0 +1,184 @@
+//! Texts that are pictures whose rows were stored as differences (see `rows`). Each row then begins with a byte that says which of five ways it was. Nothing here looks for a file's
+//! header: the length of the rows is the first at which every row begins with 0 to 4, and a pixel has as many bytes as make the picture the easiest to foretell.
+
+use lists::at8;
+use rows::guess;
+
+/// How long the rows are, without the first byte, and how many bytes a pixel has.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub wide: usize,
+    pub pixel: usize,
+}
+
+/// The rows, the bytes in one, and in all of them.
+const FEWEST: usize = 8;
+const SHORTEST: usize = 17;
+const LONGEST: usize = 262144;
+const LEAST: usize = 16384;
+/// How far the ways are undone to find out about the pixels, and how much of that is looked at, in so many pieces.
+const FAR: usize = 4194304;
+const SAMPLE: usize = 65536;
+const SAMPLES: usize = 16;
+
+/// Appends the next `wide` bytes of a picture, from their differences. `above` says whether there is a row above.
+pub fn undo(row: &[u8], out: &mut Vec<u8>, above: bool, wide: usize, pixel: usize, way: u8) {
+    for i in 0..wide {
+        let n = out.len();
+        let left = if i >= pixel { at8(out, n.saturating_sub(pixel)) } else { 0 };
+        let up = if above { at8(out, n.saturating_sub(wide)) } else { 0 };
+        let corner = if above && i >= pixel { at8(out, n.saturating_sub(wide).saturating_sub(pixel)) } else { 0 };
+        out.push(at8(row, i).wrapping_add(guess(way, left, up, corner)));
+    }
+}
+
+/// The logarithm of v to base 2, in parts of 1024.
+fn logarithm(v: u32) -> u64 {
+    if v == 0 {
+        return 0;
+    }
+    let whole = 31 - v.leading_zeros();
+    let mut x = (v as u64) << (31 - whole);
+    let mut part: u64 = 0;
+    for _ in 0..10u32 {
+        x = (x % 4294967296).saturating_mul(x % 4294967296) >> 31;
+        part = part.saturating_mul(2);
+        if x >= 4294967296 {
+            x = x / 2;
+            part = part.saturating_add(1);
+        }
+    }
+    (whole as u64).saturating_mul(1024).saturating_add(part)
+}
+
+/// How many bits the bytes that were counted take, in parts of 1024, if a code is made for them.
+fn takes(count: &[u32]) -> u64 {
+    let mut all: u32 = 0;
+    let mut own: u64 = 0;
+    'takes: for &c in count {
+        all = all.saturating_add(c);
+        own = own.saturating_add((c as u64).saturating_mul(logarithm(c)));
+    }
+    (all as u64).saturating_mul(logarithm(all)).saturating_sub(own)
+}
+
+/// Where sample k of n bytes begins.
+fn sample(n: usize, k: usize) -> usize {
+    if n > SAMPLE { ((n - SAMPLE) / (SAMPLES - 1)).saturating_mul(k) } else { 0 }
+}
+
+fn more(count: &mut Vec<u32>, x: u8) {
+    let c = lists::at32(count, x as usize);
+    lists::put32(count, x as usize, c.saturating_add(1));
+}
+
+/// What a sample of these bytes takes as they are.
+fn plain(p: &[u8]) -> u64 {
+    let mut count: Vec<u32> = vec![0; 256];
+    for k in 0..SAMPLES {
+        let from = sample(p.len(), k);
+        for i in 0..SAMPLE {
+            let at = from.saturating_add(i);
+            if at < p.len() {
+                more(&mut count, p[at]);
+            }
+        }
+    }
+    takes(&count)
+}
+
+/// And what is left of a picture's when each is foretold from its neighbors.
+fn drawn(p: &[u8], s: Shape) -> u64 {
+    let mut count: Vec<u32> = vec![0; 256];
+    for k in 0..SAMPLES {
+        let from = sample(p.len(), k);
+        for i in 0..SAMPLE {
+            let at = from.saturating_add(i);
+            if at < p.len() && s.wide <= at && s.pixel <= at - s.wide {
+                let a = at8(p, at.saturating_sub(s.pixel)) as u32;
+                let b = at8(p, at - s.wide) as u32;
+                let c = at8(p, at - s.wide - s.pixel) as u32;
+                let (low, high) = if a < b { (a, b) } else { (b, a) };
+                let e = if c >= high { low } else if c <= low { high } else { (a + b).saturating_sub(c) };
+                more(&mut count, p[at].wrapping_sub((e % 256) as u8));
+            }
+        }
+    }
+    takes(&count)
+}
+
+/// How many rows begin with a way that isn't 0, or `None` if one begins with something else.
+fn ways(text: &[u8], row: usize, rows: usize) -> Option<usize> {
+    let mut some: usize = 0;
+    'ways: for y in 0..rows {
+        let way = at8(text, y.saturating_mul(row));
+        if way > 4 {
+            return None;
+        }
+        if way > 0 {
+            some = some.saturating_add(1);
+        }
+    }
+    Some(some)
+}
+
+/// The first rows of a text as a picture.
+fn undone(text: &[u8], rows: usize, s: Shape) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    'undone: for y in 0..rows {
+        let from = y.saturating_mul(s.wide.saturating_add(1));
+        if from < text.len() {
+            undo(&text[from + 1..], &mut out, y > 0, s.wide, s.pixel, text[from]);
+        }
+    }
+    out
+}
+
+/// How many bytes a pixel has, if rows of this length make a picture.
+fn pixel(text: &[u8], row: usize, rows: usize) -> Option<Shape> {
+    let tall = FAR / (if row > 0 { row } else { 1 });
+    let tall = if tall < rows { tall + 1 } else { rows };
+    let end = tall.saturating_mul(row);
+    if end > text.len() || row < SHORTEST {
+        return None;
+    }
+    // of 44 pictures the pixels took 1.05 times as much at most, and what is none takes far more
+    let mut least = (plain(&text[..end]) / 4).saturating_mul(5);
+    let mut best: Option<Shape> = None;
+    'pixel: for pixel in 1..9usize {
+        if (row - 1) % pixel == 0 {
+            let s = Shape { wide: row - 1, pixel };
+            let takes = drawn(&undone(text, tall, s), s);
+            if takes < least {
+                least = takes;
+                best = Some(s);
+            }
+        }
+    }
+    best
+}
+
+/// The shape of the picture that a text is, if it is one. `whole` says that it ends where a row does.
+pub fn find(text: &[u8], whole: bool) -> Option<Shape> {
+    let n = text.len();
+    if n < LEAST || at8(text, 0) > 4 {
+        return None;
+    }
+    'rows: for row in SHORTEST..LONGEST + 1 {
+        if row > n / FEWEST {
+            return None;
+        }
+        if whole && n % row != 0 {
+            continue;
+        }
+        let rows = n / row;
+        match ways(text, row, rows) {
+            None => {}
+            Some(some) => {
+                // where nearly all are as they are there is nothing to undo
+                return if some.saturating_mul(16) < rows { None } else { pixel(text, row, rows) };
+            }
+        }
+    }
+    None
+}

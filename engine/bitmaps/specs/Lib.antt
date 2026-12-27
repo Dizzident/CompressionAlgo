@@ -5,15 +5,16 @@ from Rattle.bitmaps.types use MASKS, RATES, Rows, STIRS, curves-SQUASH
 from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
 from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
 from Rattle.coder64.specs use full-range
-from Rattle.steps.specs use Asked, Takes, asked-append, asked-length, digits, final, final-append, made, made-holds, there_and_back, write-short, written
+from Rattle.steps.specs use Asked, Takes, Telling, asked-append, asked-length, digits, final, final-append, made, made-holds, stream, telling-asks, telling-first, telling-next, there_and_back, write-short, written
 from RattleGenerated.Prelude use None, Option, Some, ⊤, bit_and, drop, take, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌
 from RattleIeee.Arithmetic use add, mul, mul_add
 from RattleIeee.Convert use of_int
 from RattleIeee.Float use Float, binary32, canonicalize
 from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ, positive_part
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
-from native.List use get_or, length, length-append, length-set, replicate, set
+from native.List use get_elem?, get_or, length, length-append, length-set, replicate, set
 from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use ◌≢◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -368,7 +369,7 @@ alike it = cond (eqb (it.bits % 2) 1) 255 0
 abbrev pub byte_bits : Rows → ℕ → List Bool
 byte_bits it b = cond it.ask (cond (eqb b (alike it)) [ true ] (false ∷ digits b 8)) (digits b 8)
 
-pub bits_of : Rows → List ℕ → List Bool
+unfoldable pub bits_of : Rows → List ℕ → List Bool
 bits_of it [] = []
 bits_of it (b ∷ d) = byte_bits it b ++ bits_of (final after it (byte_bits it b)) d
 
@@ -535,3 +536,64 @@ coded-short l d small =
     omega
       (write-short asks after (bits_of s d) s 0 18446744073709551615 full-range h.0, asked-length asks after left after-less (bits_of s d) s h.0,
        begun-left (blank l (length d)))
+
+-- Every item of a slice of bytes is one.
+pub bytes-of-items : (d : List ℕ) → ((i x : ℕ) → get_elem? d i ≡ Some x → x < 256) → Bytes d
+bytes-of-items [] h = tt
+bytes-of-items (b ∷ d) h = (h 0 b refl, bytes-of-items d (λ i x e. h (suc i) x e))
+
+-- ---- the writer
+
+abbrev pub Told : ℕ → List ℕ → Rows → List ℕ → ℕ → ℕ → List Bool → Type 0
+Told l d = Telling asks after (coded l d)
+
+-- The rest of a byte that has these bits to come, and the bytes behind it.
+abbrev pub rest_of : Rows → List Bool → List ℕ → List Bool
+rest_of it bs d = bs ++ bits_of (final after it bs) d
+
+pub told-first : (l : ℕ) (d : List ℕ) → Bytes d → (it : Rows) (out : List ℕ) (x1 x2 : ℕ) → it ≡ start l (length d) →
+    ((bs : List Bool) → stream asks after it out x1 x2 bs ≡ written asks after (start l (length d)) bs) → Told l d it out x1 x2 (bits_of it d)
+unfolding start coded Same
+told-first l d small it out x1 x2 e same =
+    let s = start l (length d) in
+    let h = data-back d s small (begun-first (blank l (length d))) (begun-same (blank l (length d))).0 in
+    subst (λ i. Told l d it out x1 x2 (bits_of i d)) (sym e) (telling-first asks after s it out x1 x2 (bits_of s d) e h.0 same)
+
+-- One bit of those to come.
+pub told-next : (l : ℕ) (d : List ℕ) (it it' : Rows) (out out' : List ℕ) (x1 x2 y1 y2 : ℕ) (b : Bool) (bs : List Bool) (rest : List ℕ) →
+    Told l d it out x1 x2 (rest_of it (b ∷ bs) rest) → it' ≡ after it b → ((bs : List Bool) → stream asks after it' out' y1 y2 bs ≡ stream asks after it out x1 x2 (b ∷ bs)) →
+    Told l d it' out' y1 y2 (rest_of it' bs rest)
+told-next l d it it' out out' x1 x2 y1 y2 b bs rest g e same =
+    let more = rest_of (after it b) bs rest in
+    subst (λ i. Told l d it' out' y1 y2 (rest_of i bs rest)) (sym e) (telling-next asks after (coded l d) it it' out out' x1 x2 y1 y2 b more g e (same more))
+
+pub told-asks : (l : ℕ) (d : List ℕ) (it : Rows) (out : List ℕ) (x1 x2 : ℕ) (b : Bool) (bs : List Bool) → Told l d it out x1 x2 (b ∷ bs) → asks it ≢ None
+told-asks l d = telling-asks asks after (coded l d)
+
+-- What a byte's bits are, by what surrounds it.
+pub bits-plain : (it : Rows) (b : ℕ) (d : List ℕ) → it.ask ≡ true → eqb b (alike it) ≡ true → bits_of it (b ∷ d) ≡ rest_of it [ true ] d
+unfolding bits_of
+bits-plain it b d ask same = ap (λ bs. rest_of it bs d) (ap (λ a. cond a (cond (eqb b (alike it)) [ true ] (false ∷ digits b 8)) (digits b 8)) ask ∙ ap (λ s. cond s [ true ] (false ∷ digits b 8)) same)
+
+pub bits-odd : (it : Rows) (b : ℕ) (d : List ℕ) → it.ask ≡ true → eqb b (alike it) ≡ false → bits_of it (b ∷ d) ≡ rest_of it (false ∷ digits b 8) d
+unfolding bits_of
+bits-odd it b d ask same = ap (λ bs. rest_of it bs d) (ap (λ a. cond a (cond (eqb b (alike it)) [ true ] (false ∷ digits b 8)) (digits b 8)) ask ∙ ap (λ s. cond s [ true ] (false ∷ digits b 8)) same)
+
+pub bits-own : (it : Rows) (b : ℕ) (d : List ℕ) → it.ask ≡ false → bits_of it (b ∷ d) ≡ rest_of it (digits b 8) d
+unfolding bits_of
+bits-own it b d ask = ap (λ bs. rest_of it bs d) (ap (λ a. cond a (cond (eqb b (alike it)) [ true ] (false ∷ digits b 8)) (digits b 8)) ask)
+
+-- What a writer has left to say of a byte in plain surroundings: whether it is plain, and if not its bits.
+pub told-ask : (l : ℕ) (d : List ℕ) (it : Rows) (out : List ℕ) (x1 x2 b : ℕ) (rest list : List ℕ) (c : Bool) → list ≡ b ∷ rest → it.ask ≡ true → c ≡ eqb b (alike it) →
+    Told l d it out x1 x2 (bits_of it list) → Told l d it out x1 x2 (rest_of it (c ∷ cond c [] (digits b 8)) rest)
+told-ask l d it out x1 x2 b rest list true el ask e g = subst (Told l d it out x1 x2) (ap (bits_of it) el ∙ bits-plain it b rest ask (sym e)) g
+told-ask l d it out x1 x2 b rest list false el ask e g = subst (Told l d it out x1 x2) (ap (bits_of it) el ∙ bits-odd it b rest ask (sym e)) g
+
+pub told-own : (l : ℕ) (d : List ℕ) (it : Rows) (out : List ℕ) (x1 x2 b : ℕ) (rest list : List ℕ) → list ≡ b ∷ rest → it.ask ≡ false →
+    Told l d it out x1 x2 (bits_of it list) → Told l d it out x1 x2 (rest_of it (digits b 8) rest)
+told-own l d it out x1 x2 b rest list el ask g = subst (Told l d it out x1 x2) (ap (bits_of it) el ∙ bits-own it b rest ask) g
+
+pub told-none : (l : ℕ) (d : List ℕ) (it : Rows) (out : List ℕ) (x1 x2 : ℕ) (list : List ℕ) → list ≡ [] → Told l d it out x1 x2 (bits_of it list) →
+    stream asks after it out x1 x2 [] ≡ coded l d
+unfolding bits_of
+told-none l d it out x1 x2 list e g = (subst (λ x. Told l d it out x1 x2 (bits_of it x)) e g).1

@@ -1,0 +1,173 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! How the errors of a film's samples are distributed: `VkShape` of `prototype/fast/vkern.h`. There are eight shapes, from one with long tails to the normal
+//! one, each made of 64 straight pieces and stretched by one of 112 widths. Odds have 15 bits.
+
+use lists::at16;
+use numbers::size;
+
+ghost { from RattleIntegers.Integer use neg_ℤ };
+
+/// Half of each shape: the odds of being between 0 and i / 32 of its reach.
+const HALF: [u16; 264] = [
+    0, 7003, 10751, 12588, 13595, 14211, 14621, 14909, 15122, 15286, 15414, 15518, 15603, 15674, 15734, 15785, 15829, 15868, 15902, 15932, 15959, 15983, 16005, 16025, 16042, 16059, 16074, 16087, 16100, 16112, 16123, 16133, 16142,
+    0, 5461, 9459, 11921, 13377, 14260, 14820, 15190, 15447, 15630, 15765, 15867, 15947, 16009, 16059, 16100, 16133, 16161, 16185, 16205, 16222, 16237, 16250, 16261, 16271, 16280, 16288, 16294, 16301, 16306, 16311, 16316, 16320,
+    0, 4381, 8066, 10773, 12606, 13804, 14583, 15096, 15440, 15676, 15842, 15961, 16049, 16114, 16164, 16202, 16232, 16256, 16276, 16291, 16304, 16314, 16323, 16331, 16337, 16342, 16347, 16351, 16354, 16357, 16360, 16362, 16364,
+    0, 3764, 7113, 9805, 11806, 13219, 14188, 14845, 15290, 15595, 15805, 15952, 16057, 16133, 16189, 16230, 16261, 16285, 16304, 16318, 16329, 16339, 16346, 16352, 16357, 16360, 16364, 16367, 16369, 16371, 16372, 16374, 16375,
+    0, 3098, 5982, 8493, 10553, 12160, 13365, 14243, 14870, 15312, 15622, 15839, 15991, 16098, 16174, 16229, 16268, 16296, 16317, 16333, 16344, 16353, 16360, 16365, 16369, 16372, 16374, 16376, 16377, 16379, 16380, 16380, 16381,
+    0, 2570, 5028, 7277, 9250, 10916, 12273, 13345, 14169, 14787, 15243, 15574, 15811, 15979, 16098, 16182, 16241, 16283, 16312, 16332, 16347, 16357, 16364, 16370, 16374, 16376, 16378, 16380, 16381, 16382, 16382, 16383, 16383,
+    0, 2207, 4348, 6361, 8197, 9825, 11227, 12403, 13363, 14129, 14727, 15183, 15525, 15777, 15959, 16089, 16181, 16245, 16290, 16320, 16341, 16355, 16364, 16370, 16375, 16378, 16380, 16381, 16382, 16382, 16383, 16383, 16383,
+    0, 2034, 4019, 5910, 7668, 9262, 10674, 11893, 12921, 13767, 14447, 14980, 15387, 15691, 15913, 16070, 16180, 16254, 16302, 16334, 16354, 16366, 16373, 16378, 16380, 16381, 16382, 16383, 16383, 16383, 16383, 16383, 16383,
+];
+
+/// Where a piece of a shape begins, of the 64 from the left end on.
+#[inline(always)]
+fn first(which: u8, piece: usize) -> i32
+    requires { piece < 4096 }
+    ensures value { result ≡ specs.first which piece }
+    ensures small { (neg_ℤ (pos 65536) ≤ℤ result) × (result ≤ℤ pos 100000) }
+{
+    let w = which as usize * 33;
+    if piece < 32 { 16384 - at16(&HALF, w + (32 - piece)) as i32 } else { 16384 + at16(&HALF, w + (piece - 32)) as i32 }
+}
+
+/// How much it rises.
+#[inline(always)]
+fn rise(which: u8, piece: usize) -> i32
+    requires { piece < 4096 }
+    ensures value { result ≡ specs.rise which piece }
+    ensures small { (neg_ℤ (pos 65536) ≤ℤ result) × (result ≤ℤ pos 65536) }
+{
+    let w = which as usize * 33;
+    if piece < 32 {
+        at16(&HALF, w + (32 - piece)) as i32 - at16(&HALF, w + (31 - piece)) as i32
+    } else {
+        at16(&HALF, w + (piece - 31)) as i32 - at16(&HALF, w + (piece - 32)) as i32
+    }
+}
+
+/// How narrow a shape is: from a value to the next, in 65536ths of its reach. There are 112 widths.
+#[inline(always)]
+fn width(id: u8) -> i32
+    ensures value { result ≡ pos (specs.width id) }
+    ensures some { (pos 8 ≤ℤ result) × (result ≤ℤ pos 491520) }
+{
+    ((8 + id as u32 % 8) << (id as u32 / 8 % 16)) as i32
+}
+
+/// Which of the widths goes with errors nearby that come to s: 8 for each doubling.
+#[inline(always)]
+pub fn level(s: u32) -> usize
+    ensures value { result ≡ specs.level s }
+    ensures small { result < 128 }
+{
+    let l = size(s as u64 / 2);
+    (l as usize * 8 + (s as u64 * 8 >> l) as usize % 8 + 120) % 128
+}
+
+/// v, but between `least` and `most`.
+#[inline(always)]
+fn within(v: i64, least: i64, most: i64) -> i64
+    ensures value { result ≡ specs.within v least most }
+    ensures inside { least ≤ℤ most → (least ≤ℤ result) × (result ≤ℤ most) }
+{
+    if v < least { least } else if v > most { most } else { v }
+}
+
+/// The odds of being below y, which is in 256ths of a value. Beyond 2^20 all shapes have ended.
+#[inline(always)]
+fn odds(which: u8, id: u8, y: i64) -> i32
+    ensures { result ≡ specs.odds which id y }
+{
+    let y = within(y, -1048576, 1048576) as i32;
+    let z = (within(y as i64 * width(id) as i64 >> 8, -32768, 32767) + 32768) as u32;
+    let up = rise(which, z as usize / 1024) as i64 * (z % 1024) as i64;
+    first(which, z as usize / 1024) + (up >> 10) as i32
+}
+
+/// Below these odds stand values that are sent as they are.
+#[inline(always)]
+pub fn low(which: u8) -> i32
+    ensures { result ≡ specs.low which }
+{
+    first(which, 0)
+}
+
+/// And from these on.
+#[inline(always)]
+pub fn high(which: u8) -> i32
+    ensures { result ≡ specs.high which }
+{
+    let up = rise(which, 63) as i64 * 1023;
+    first(which, 63) + (up >> 10) as i32
+}
+
+/// A value, where its odds begin, and how much room they have.
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub value: i32,
+    pub from: i32,
+    pub room: i32,
+}
+
+/// In which of the 64 pieces the odds u are.
+fn piece_of(which: u8, u: i32) -> usize
+    ensures value { result ≡ specs.piece_of which u }
+    ensures small { result < 4096 }
+{
+    let mut piece: usize = 0;
+    for i in 0..6usize {
+        let by = 32usize >> i;
+        if first(which, piece + by) <= u {
+            piece += by;
+        }
+    }
+    piece
+}
+
+/// About where the odds u are, in values from the middle on.
+fn guess(which: u8, id: u8, u: i32) -> i32
+    ensures value { result ≡ specs.guess which id u }
+    ensures small { (neg_ℤ (pos 5000) ≤ℤ result) × (result ≤ℤ pos 5000) }
+{
+    let piece = piece_of(which, u);
+    let up = rise(which, piece);
+    let more = if up > 0 { (u as i64 - first(which, piece) as i64) * 1024 / up as i64 } else { 0 };
+    let z = within((piece as i64 - 32) * 1024 + more, -32768, 32767);
+    within(z * 256 / width(id) as i64 >> 8, -5000, 5000) as i32
+}
+
+/// The odds of being below value v and half a value less, where p is expected, in 256ths.
+#[inline(always)]
+fn below(which: u8, id: u8, p: i32, v: i64) -> i32
+    requires { (neg_ℤ (pos 100000000) ≤ℤ v) × (v ≤ℤ pos 100000000) }
+    ensures { result ≡ specs.below which id p v }
+{
+    odds(which, id, v * 256 - p as i64 - 128)
+}
+
+/// The value whose odds hold u, where p is expected, in 256ths. It is looked for from a guess on, first upwards and then downwards.
+pub fn find(which: u8, id: u8, p: i32, u: i32) -> Found
+    ensures { result ≡ specs.find which id p u }
+{
+    let mut v = (p as i64 + 128 >> 8) + guess(which, id, u) as i64;
+    let mut end = below(which, id, p, v + 1);
+    'up: for i in 0..65536usize {
+        if end > u {
+            break;
+        }
+        v += 1;
+        end = below(which, id, p, v + 1);
+    }
+    let mut from = below(which, id, p, v);
+    'down: for j in 0..65536usize {
+        if from <= u {
+            break;
+        }
+        v -= 1;
+        end = from;
+        from = below(which, id, p, v);
+    }
+    Found { value: v as i32, from, room: end.wrapping_sub(from) }
+}

@@ -1,0 +1,949 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A stream of deflate from its text and from notes, as `df_code_stream` of `prototype/fast/undeflate.h` has it. One of the packers in `chains` and `cheapest`
+//! foretells each token, and the notes say where the stream has another one.
+//!
+//! One code reads the notes and writes them. Whoever writes says in `Stream` what the stream has, and each question gets what the packer wants to be the answer. The contracts say what is
+//! read, and nothing of what is written: the packer gets the stream that a reader will get, and compares it.
+
+pub mod reads;
+
+use chains::Chains;
+use cheapest::Cheapest;
+use lists::{at16, at32, at8, put32, put8};
+use mirror::Side;
+use prefix::{body, distance_slot, fill, head, huffman, length_slot, put, run, runs, said, same, spare, Bits, DISTANCE, DISTANCE_EXTRA, ORDER};
+use wishes::{counted, even, several};
+
+ghost { from Rattle.wishes.specs use Reading };
+ghost { from native.List use replicate };
+
+// Where the counters begin, behind those for whether a token is as foretold. Those for tokens stand there twice: for the packers like zlib, and for the parse of least cost.
+pub const LITERAL: usize = 512;
+pub const NEAREST: usize = 514;
+pub const SLOT: usize = 516;
+pub const LENGTH: usize = 580;
+pub const NUMBER: usize = 1604;
+pub const FLAG: usize = 2116;
+pub const RUN: usize = 2150;
+pub const CODE: usize = 2182;
+pub const OWN: usize = 3270;
+pub const COUNTERS: usize = 3302;
+
+/// So many tokens has a block of zlib's, unless it is the last.
+pub const FULL: usize = 16383;
+/// The text of a block is parsed so much at a time.
+pub const SPAN: usize = 262144;
+/// No token. Its length is more than any.
+pub const NONE: u32 = 4294967295;
+/// Farther than any text goes: a packer like zlib doesn't have to look ahead.
+pub const NEVER: usize = 1152921504606846976;
+
+/// The counters, the code lengths of the block before, and which of the last tokens were not as foretold.
+#[derive(Drop)]
+pub struct Notes {
+    pub counters: Vec<u16>,
+    pub was: Vec<u8>, // 288 for literals and lengths, and 32 for distances
+    pub missed: usize,
+}
+
+/// Who foretells the tokens.
+#[derive(Drop)]
+pub enum Packer {
+    Quick(Chains),
+    Least(Cheapest),
+}
+
+/// A block, as a stream has it.
+#[derive(Drop)]
+pub struct Block {
+    pub own: bool, // it has codes of its own
+    pub common: bool, // it has those that need no header. Else it is stored
+    pub last: bool,
+    pub cut: bool, // the stream ends within it
+    pub count: usize, // how many tokens it has, or bytes if it is stored
+    pub first: usize, // which one is its first
+    pub end: usize, // where its text ends
+    pub near: Vec<u8>, // the lengths of its codes
+    pub far: Vec<u8>,
+    pub ops: Vec<(u8, u8)>, // the runs that its header says them with
+    pub code: Vec<u8>, // the lengths of the code for these
+    pub sent: usize, // and how many of them it says
+}
+
+/// What a packer wants to note. A reader wants nothing, so its is empty.
+#[derive(Drop)]
+pub struct Stream {
+    pub tokens: Vec<u32>,
+    pub blocks: Vec<Block>,
+    pub rest: u64, // what the last byte has behind it
+}
+
+pub fn nothing() -> Stream {
+    Stream { tokens: Vec::new(), blocks: Vec::new(), rest: 0 }
+}
+
+fn no_block() -> Block {
+    Block { own: false, common: false, last: false, cut: false, count: 0, first: 0, end: 0, near: Vec::new(), far: Vec::new(), ops: Vec::new(), code: Vec::new(), sent: 0 }
+}
+
+// ---- who foretells
+
+pub fn packer(mode: u32, how: u32) -> Packer
+    ensures { result ≡ specs.packer mode how }
+{
+    if mode < 10 { Packer::Quick(chains::fresh(mode, how)) } else { Packer::Least(cheapest::fresh(mode)) }
+}
+
+#[inline(always)]
+fn kind(k: &Packer) -> usize
+    ensures { result ≡ specs.kind k.now }
+{
+    match k {
+        Packer::Quick(_) => 0,
+        Packer::Least(_) => 1,
+    }
+}
+
+/// The token that the packer would send at place p.
+pub fn next(k: &mut Packer, text: &[u8], p: usize) -> u32
+    ensures { (k.new, result) ≡ specs.next k.old text.now p }
+{
+    match k {
+        Packer::Quick(c) => chains::next(c, text, p),
+        Packer::Least(c) => cheapest::next(c, p),
+    }
+}
+
+fn nearest(k: &mut Packer, text: &[u8], p: usize, l: usize) -> usize
+    ensures { (k.new, result) ≡ specs.nearest k.old text.now p l }
+{
+    match k {
+        Packer::Quick(c) => chains::nearest(c, text, p, l),
+        Packer::Least(c) => cheapest::nearest(c, text, p, l),
+    }
+}
+
+/// It sent one for the next l bytes, and `right` says whether it was the one that was expected.
+pub fn took(k: &mut Packer, text: &[u8], p: usize, l: usize, right: bool)
+    ensures { k.new ≡ specs.took k.old text.now p l right }
+{
+    match k {
+        Packer::Quick(c) => chains::took(c, text, p, l, right),
+        Packer::Least(_) => {}
+    }
+}
+
+/// A block goes on up to `end` at least. Only the parse of least cost has to know, and its codes.
+pub fn look(k: &mut Packer, text: &[u8], p: usize, end: usize, near: &[u8], far: &[u8])
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { k.new ≡ specs.look k.old text.now p end near.now far.now }
+{
+    match k {
+        Packer::Quick(_) => {}
+        Packer::Least(c) => cheapest::block(c, text, p, end, near, far),
+    }
+}
+
+/// Some bytes are stored, up to `end`.
+pub fn skip(k: &mut Packer, text: &[u8], p: usize, end: usize)
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { k.new ≡ specs.skip k.old text.now p end }
+{
+    match k {
+        Packer::Quick(c) => chains::skip(c),
+        Packer::Least(c) => {
+            let (near, far) = plain();
+            cheapest::block(c, text, p, end, &near, &far)
+        }
+    }
+}
+
+// ---- notes
+
+pub fn notes() -> Notes
+    ensures { result ≡ specs.notes }
+{
+    let mut counters = vec![60000; 512];
+    counters.extend_from_slice(&vec![32768; 2790]);
+    let mut was = vec![8; 144];
+    was.extend_from_slice(&vec![9; 144]);
+    was.extend_from_slice(&vec![5; 32]);
+    Notes { counters, was, missed: 0 }
+}
+
+/// The lengths of the codes that need no header.
+pub fn plain() -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ specs.plain }
+{
+    let mut near = vec![8; 144];
+    near.extend_from_slice(&vec![9; 112]);
+    near.extend_from_slice(&vec![7; 24]);
+    near.extend_from_slice(&vec![8; 8]);
+    (near, vec![5; 32])
+}
+
+/// A bit with counter i.
+#[inline(always)]
+fn ask<S: Side>(s: &mut S, m: &mut Notes, i: usize, rate: u32, want: bool) -> bool
+    requires { rate < 16 }
+    ensures { Reading S-Side.writes (specs.ask i rate m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    counted(s, &mut m.counters, i, rate, want)
+}
+
+/// n bits, with the counters from `base` on, behind a 1.
+fn climb<S: Side>(s: &mut S, m: &mut Notes, base: usize, n: u32, rate: u32, want: usize) -> usize
+    requires { (rate < 16) × (n ≤ 16) × (base < 2 ^ 32) }
+    ensures { Reading S-Side.writes (specs.climb base n rate m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures bounds { (2 ^ n ≤ result) × (result < 2 * 2 ^ n) }
+{
+    several(s, &mut m.counters, base, n, rate, want)
+}
+
+/// n bits of which nothing is known, below those of `first`.
+fn bits<S: Side>(s: &mut S, first: u64, n: u32, want: u64) -> u64
+    requires { (first + 1) * 2 ^ n ≤ 2 ^ 64 }
+    ensures { Reading S-Side.writes (specs.bits first n) (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    even(s, first, n, want)
+}
+
+#[inline(always)]
+pub fn flag<S: Side>(s: &mut S, m: &mut Notes, i: usize, want: bool) -> bool
+    requires { i < 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.flag i m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    ask(s, m, FLAG + i, 4, want)
+}
+
+/// A number of up to 63 bits: how many it has, and then those below the first.
+pub fn number<S: Side>(s: &mut S, m: &mut Notes, ctx: usize, want: u64) -> u64
+    requires { ctx < 8 }
+    ensures { Reading S-Side.writes (specs.number ctx m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let k = climb(s, m, NUMBER + ctx * 64, 6, 4, (64 - want.leading_zeros()) as usize) - 64;
+    if k == 0 { 0 } else { bits(s, 1, k as u32 - 1, want) }
+}
+
+/// Which packer made the next stream: mostly the same as the last one. 0 stands for LZW.
+pub fn mode<S: Side>(s: &mut S, m: &mut Notes, last: u32, want: u32) -> u32
+    ensures { Reading S-Side.writes (specs.mode last m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    if flag(s, m, 11, want == last) { last } else { (climb(s, m, FLAG + 16, 4, 4, want as usize) % 16) as u32 }
+}
+
+/// What tells a stream of LZW besides its text.
+#[derive(Drop)]
+pub struct Habits {
+    pub size: u64, // of the text
+    pub every: u64, // codes between two fresh starts
+    pub less: u64, // how much shorter than 255 bytes a block is
+    pub spare: bool,
+}
+
+pub fn habits<S: Side>(s: &mut S, m: &mut Notes, want: &Habits) -> Habits
+    ensures { Reading S-Side.writes (specs.habits m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let size = number(s, m, 6, want.size);
+    let every = number(s, m, 7, want.every);
+    let less = number(s, m, 7, want.less);
+    let spare = flag(s, m, 12, want.spare);
+    Habits { size, every, less, spare }
+}
+
+// ---- tokens
+
+/// The length of a match that wasn't foretold, or 0 for a byte.
+fn length<S: Side>(s: &mut S, m: &mut Notes, kind: usize, long: usize, want: usize) -> usize
+    requires { (kind < 2) × (long < 2) }
+    ensures { Reading S-Side.writes (specs.length kind long m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    if long > 0 {
+        if ask(s, m, LITERAL + kind, 4, want == 0) {
+            return 0;
+        }
+    }
+    climb(s, m, LENGTH + kind * 512 + long * 256, 8, 4, want.saturating_sub(3)) - 253
+}
+
+/// Its distance less 1.
+fn distance<S: Side>(s: &mut S, m: &mut Notes, kind: usize, want: u32) -> u32
+    requires { kind < 2 }
+    ensures { Reading S-Side.writes (specs.distance kind m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let z = climb(s, m, SLOT + kind * 32, 5, 4, distance_slot(want)) - 32;
+    let z = if z > 29 { 29 } else { z };
+    let x = bits(s, 0, at8(&DISTANCE_EXTRA, z) as u32 % 16, (want as u64 + 1).saturating_sub(at16(&DISTANCE, z) as u64));
+    ((at16(&DISTANCE, z) as u64 + 65535 + x % 65536) % 65536) as u32
+}
+
+/// A token other than the one that was foretold.
+fn other<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, text: &[u8], p: usize, long: usize, want: u32) -> u32
+    requires { long < 2 }
+    ensures { Reading S-Side.writes (specs.other text.now p long m.old k.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, k.new) }
+{
+    let kind = kind(k);
+    let l = length(s, m, kind, long, (want / 65536) as usize);
+    if l == 0 {
+        return at8(text, p) as u32; // it can only be the byte that is there
+    }
+    if p >= text.len() || l > text.len() - p {
+        return NONE;
+    }
+    let near = nearest(k, text, p, l);
+    if near > 0 {
+        if ask(s, m, NEAREST + kind, 4, (want % 65536) as usize == near - 1) {
+            return (l % 65536) as u32 * 65536 + ((near - 1) % 65536) as u32;
+        }
+    }
+    let d = distance(s, m, kind, want % 65536);
+    (l % 65536) as u32 * 65536 + d % 65536
+}
+
+/// Whether what was foretold is a token at all. Where no way leads to the end of a block, it may be none.
+#[inline(always)]
+fn proper(e: u32, p: usize, size: usize) -> bool
+    ensures { result ≡ specs.proper e p size }
+{
+    e < 65536 || (e / 65536 <= 258 && e % 65536 < 32768 && p < size && (e / 65536) as usize <= size - p)
+}
+
+/// Whether the token is the one that was foretold.
+fn right<S: Side>(s: &mut S, m: &mut Notes, kind: usize, long: usize, want: bool) -> bool
+    requires { (kind < 2) × (long < 2) }
+    ensures { Reading S-Side.writes (specs.right kind long m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let right = ask(s, m, kind * 256 + m.missed % 64 * 2 + long, 5, want);
+    m.missed = m.missed % 64 * 2 + if right { 0 } else { 1 };
+    right
+}
+
+/// The next token, of which e was foretold.
+fn token<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, text: &[u8], p: usize, e: u32, want: u32) -> u32
+    ensures { Reading S-Side.writes (specs.token text.now p e m.old k.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, k.new) }
+{
+    let long = if e < 65536 { 0 } else { 1 };
+    if right(s, m, kind(k), long, want == e) {
+        return if proper(e, p, text.len()) { e } else { NONE };
+    }
+    other(s, m, k, text, p, long, want)
+}
+
+/// Where the reading of a block's tokens stands.
+#[derive(Drop)]
+pub struct Course {
+    pub tokens: Vec<u32>,
+    pub p: usize, // the next one's place in the text
+    pub seen: usize, // how far who foretells has looked
+    pub fine: bool,
+}
+
+/// Looks on, if that is needed, and reads the next token.
+fn step<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, c: &mut Course, text: &[u8], end: usize, near: &[u8], far: &[u8], want: u32)
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.step text.now end near.now far.now m.old k.old c.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, c.new) }
+{
+    if c.p >= c.seen {
+        c.seen = if c.p < end && end - c.p > SPAN { c.p + SPAN } else { end };
+        look(k, text, c.p, c.seen, near, far);
+    }
+    let e = next(k, text, c.p);
+    let t = token(s, m, k, text, c.p, e, want);
+    let l = if t < 65536 { 1 } else { (t / 65536) as usize };
+    if t == NONE || c.p >= text.len() || l > text.len() - c.p {
+        c.fine = false;
+        return;
+    }
+    took(k, text, c.p, l, t == e);
+    c.tokens.push(t);
+    c.p += l;
+}
+
+/// The tokens of a block, up to `most`, as long as p is before `end`.
+fn tokens<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, c: &mut Course, text: &[u8], most: usize, end: usize, near: &[u8], far: &[u8], want: &[u32], first: usize)
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.tokens most text.now end near.now far.now m.old k.old c.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, c.new) }
+{
+    let mut f = most;
+    while f > 0 {
+        f -= 1;
+        if c.p >= end || !c.fine {
+            return;
+        }
+        let next = at32(want, first.saturating_add(c.tokens.len()));
+        step(s, m, k, c, text, end, near, far, next);
+    }
+}
+
+// ---- the lengths of the codes
+
+/// `count` lengths, each in the context of the one that the block before had there.
+fn lengths<S: Side>(s: &mut S, m: &mut Notes, far: usize, count: usize, want: &[u8]) -> Vec<u8>
+    requires { (far < 2) × (count ≤ 288) }
+    ensures { Reading S-Side.writes (specs.lengths_of count far count m.old []) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let mut to = Vec::new();
+    let mut f = count;
+    while f > 0 {
+        let was = at8(&m.was, far * 288 + (count - f)) as usize;
+        let l = climb(s, m, CODE + (far * 17 + was) * 32, 4, 4, at8(want, count - f) as usize);
+        to.push(((l - 16) % 256) as u8);
+        f -= 1;
+    }
+    to
+}
+
+fn code_lengths<S: Side>(s: &mut S, m: &mut Notes, want: &Block) -> (Vec<u8>, Vec<u8>)
+    ensures { Reading S-Side.writes (specs.code_lengths m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result.0, result.1, m.new) }
+{
+    let a = number(s, m, 0, want.near.len().saturating_sub(257) as u64);
+    let b = number(s, m, 1, want.far.len().saturating_sub(1) as u64);
+    let near = lengths(s, m, 0, if a < 29 { a as usize + 257 } else { 286 }, &want.near);
+    let far = lengths(s, m, 1, if b < 29 { b as usize + 1 } else { 30 }, &want.far);
+    (near, far)
+}
+
+/// Puts l into `to`, from place `at` on.
+fn copied(to: &mut Vec<u8>, l: &[u8], at: usize)
+    requires { at ≤ 288 }
+    ensures { to.new ≡ specs.copied to.old l.now at }
+{
+    let mut i = at;
+    for &x in l {
+        put8(to, i, x);
+        i += 1;
+    }
+}
+
+fn remember(m: &mut Notes, near: &[u8], far: &[u8])
+    ensures { m.new ≡ specs.remember m.old near.now far.now }
+{
+    let mut was = vec![0; 320];
+    copied(&mut was, near, 0);
+    copied(&mut was, far, 288);
+    m.was = was;
+}
+
+fn more(to: &mut Vec<u32>, i: usize)
+    ensures { to.new ≡ specs.more to.old i }
+{
+    let had = at32(to, i);
+    put32(to, i, had.wrapping_add(1));
+}
+
+/// How often a block's tokens need each symbol of the two codes.
+fn tally(tokens: &[u32]) -> (Vec<u32>, Vec<u32>)
+    ensures { result ≡ specs.tally tokens.now (replicate 286 0) (replicate 30 0) }
+{
+    let mut near = vec![0; 286];
+    let mut far = vec![0; 30];
+    for &t in tokens {
+        if t < 65536 {
+            more(&mut near, t as usize);
+        } else {
+            more(&mut near, 257 + length_slot((t / 65536) as usize));
+            more(&mut far, distance_slot(t % 65536));
+        }
+    }
+    (near, far)
+}
+
+/// The lengths that zlib gives the codes for these tokens.
+fn fitted(tokens: &[u32]) -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ specs.fitted tokens.now }
+{
+    let (near, far) = tally(tokens);
+    let mut near = near;
+    put32(&mut near, 256, 1);
+    let (mut one, n) = huffman(&near, 15);
+    let (mut two, d) = huffman(&far, 15);
+    one.truncate(n);
+    two.truncate(d);
+    (one, two)
+}
+
+// ---- headers
+
+/// How the lengths go on from place `at` in the shortest way, up to `limit`.
+fn run_at(all: &[u8], at: usize, limit: usize) -> (u8, u8)
+    ensures { result ≡ specs.run_at all.now at limit }
+{
+    if at >= limit || limit > all.len() {
+        return (0, 0);
+    }
+    run(if at > 0 { at8(all, at - 1) as u32 } else { 256 }, &all[at..limit])
+}
+
+/// A run other than the longest one, e. x is the length that comes next.
+fn other_run<S: Side>(s: &mut S, m: &mut Notes, e: u8, x: u8, want: (u8, u8)) -> (u8, u8)
+    ensures { Reading S-Side.writes (specs.other_run e x m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result.0, result.1, m.new) }
+{
+    let before = if e < 16 { 0 } else { (e as usize - 15) % 4 };
+    let kind = climb(s, m, RUN + before * 4, 2, 4, (want.0 as usize).saturating_sub(15)) - 4;
+    let r = bits(s, 0, if kind == 0 { 0 } else if kind == 1 { 2 } else if kind == 2 { 3 } else { 7 }, want.1 as u64);
+    if kind == 0 { (x, 0) } else { ((15 + kind) as u8, (r % 256) as u8) }
+}
+
+/// Whether a run says what the lengths are from place `at` on.
+fn says(all: &[u8], at: usize, op: (u8, u8)) -> bool
+    ensures { result ≡ specs.says all.now at op }
+{
+    if at >= all.len() || (op.0 == 16 && at == 0) {
+        return false;
+    }
+    let x = if op.0 < 16 { op.0 } else if op.0 == 16 { at8(all, at - 1) } else { 0 };
+    let n = said(op);
+    same(x, &all[at..], n) == n
+}
+
+/// Where the reading of a header's runs stands.
+#[derive(Drop)]
+pub struct Runs {
+    pub ops: Vec<(u8, u8)>,
+    pub at: usize,
+    pub left: bool, // the last one was not the longest
+    pub fine: bool,
+}
+
+/// The next run. Those of the first code end at `border`, unless they go `over` into the second.
+fn next_run<S: Side>(s: &mut S, m: &mut Notes, r: &mut Runs, all: &[u8], border: usize, over: bool, want: (u8, u8))
+    ensures { Reading S-Side.writes (specs.next_run all.now border over m.old r.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, r.new) }
+{
+    let e = run_at(all, r.at, if over || r.at >= border { all.len() } else { border });
+    let left = flag(s, m, if r.left { 33 } else { 32 }, want.0 != e.0 || want.1 != e.1);
+    let op = if left { other_run(s, m, e.0, at8(all, r.at), want) } else { e };
+    if !says(all, r.at, op) {
+        r.fine = false;
+        return;
+    }
+    r.left = left;
+    r.ops.push(op);
+    r.at = (r.at as u64 % 65536) as usize + said(op);
+}
+
+fn noted_runs<S: Side>(s: &mut S, m: &mut Notes, r: &mut Runs, all: &[u8], border: usize, over: bool, most: usize, want: &[(u8, u8)])
+    ensures { Reading S-Side.writes (specs.noted_runs most all.now border over m.old r.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, r.new) }
+{
+    let mut f = most;
+    while f > 0 {
+        f -= 1;
+        if r.at >= all.len() || !r.fine {
+            return;
+        }
+        let next = if r.ops.len() < want.len() { want[r.ops.len()] } else { (0, 0) };
+        next_run(s, m, r, all, border, over, next);
+    }
+}
+
+/// The lengths of a header's own code, how many of them it says, and the runs.
+#[derive(Drop)]
+pub struct Header {
+    pub own: Vec<u8>,
+    pub sent: usize,
+    pub ops: Vec<(u8, u8)>,
+    pub fine: bool,
+}
+
+/// Whether the runs are those that zlib writes.
+fn usual(want: &Block) -> bool {
+    let mut ops: Vec<(u8, u8)> = Vec::new();
+    runs(&want.near, &mut ops);
+    runs(&want.far, &mut ops);
+    if ops.len() != want.ops.len() {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..ops.len() {
+        if i < want.ops.len() && (ops[i].0 != want.ops[i].0 || ops[i].1 != want.ops[i].1) {
+            same = false;
+        }
+    }
+    same
+}
+
+/// Whether a run goes on from the lengths of the first code into those of the second.
+fn crosses(want: &Block) -> bool {
+    let border = want.near.len();
+    let mut at: usize = 0;
+    for &op in &want.ops {
+        let to = at.saturating_add(said(op));
+        if at < border && to > border {
+            return true;
+        }
+        at = to;
+    }
+    false
+}
+
+/// The runs of a header: those that zlib writes, unless the notes say others.
+fn all_runs<S: Side>(s: &mut S, m: &mut Notes, near: &[u8], far: &[u8], want: &Block) -> Runs
+    ensures { Reading S-Side.writes (specs.all_runs near.now far.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, result) }
+{
+    let mut r = Runs { ops: Vec::new(), at: 0, left: false, fine: true };
+    if flag(s, m, 13, want.ops.len() > 0 && usual(want)) {
+        runs(near, &mut r.ops);
+        runs(far, &mut r.ops);
+        return r;
+    }
+    let over = flag(s, m, 14, crosses(want));
+    let mut all = Vec::new();
+    all.extend_from_slice(near);
+    all.extend_from_slice(far);
+    noted_runs(s, m, &mut r, &all, near.len(), over, all.len(), &want.ops);
+    r
+}
+
+/// How often the runs need each symbol.
+fn symbols(ops: &[(u8, u8)]) -> Vec<u32>
+    ensures { result ≡ specs.symbols ops.now (replicate 19 0) }
+{
+    let mut to = vec![0; 19];
+    for &op in ops {
+        more(&mut to, op.0 as usize);
+    }
+    to
+}
+
+/// How many of the lengths have to be sent: the last ones are left out if they are 0, but four stay.
+fn needed(own: &[u8]) -> usize
+    ensures value { result ≡ specs.needed 15 own.now }
+    ensures small { result ≤ 19 }
+{
+    let mut f = 15;
+    while f > 0 {
+        if at8(own, at8(&ORDER, f + 3) as usize) > 0 {
+            return f + 4;
+        }
+        f -= 1;
+    }
+    4
+}
+
+/// The notes' own lengths for that code, `sent` of them.
+fn own_lengths<S: Side>(s: &mut S, m: &mut Notes, own: &mut Vec<u8>, sent: usize, want: &[u8])
+    requires { sent ≤ 19 }
+    ensures { Reading S-Side.writes (specs.own_lengths sent sent m.old own.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, own.new) }
+{
+    let mut f = sent;
+    while f > 0 {
+        let l = climb(s, m, OWN, 3, 5, at8(want, at8(&ORDER, sent - f) as usize) as usize);
+        put8(own, at8(&ORDER, sent - f) as usize, ((l - 8) % 256) as u8);
+        f -= 1;
+    }
+}
+
+/// How many they are: four bits, each with a counter of its own.
+fn own_count<S: Side>(s: &mut S, m: &mut Notes, want: usize) -> usize
+    ensures value { Reading S-Side.writes (specs.own_count m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures small { result ≤ 19 }
+{
+    let a = flag(s, m, 19, want.saturating_sub(4) / 8 % 2 == 1);
+    let b = flag(s, m, 18, want.saturating_sub(4) / 4 % 2 == 1);
+    let c = flag(s, m, 17, want.saturating_sub(4) / 2 % 2 == 1);
+    let d = flag(s, m, 16, want.saturating_sub(4) / 1 % 2 == 1);
+    4 + if a { 8 } else { 0 } + if b { 4 } else { 0 } + if c { 2 } else { 0 } + if d { 1 } else { 0 }
+}
+
+/// Whether the lengths of the code for these runs are those that zlib gives it.
+fn fits(ops: &[(u8, u8)], want: &Block) -> bool {
+    let (own, _) = huffman(&symbols(ops), 7);
+    let sent = needed(&own);
+    let mut same = sent == want.sent;
+    for k in 0..19usize {
+        if at8(&own, k) != at8(&want.code, k) {
+            same = false;
+        }
+    }
+    same
+}
+
+fn header<S: Side>(s: &mut S, m: &mut Notes, near: &[u8], far: &[u8], want: &Block) -> Header
+    ensures { Reading S-Side.writes (specs.header near.now far.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, result) }
+{
+    let r = all_runs(s, m, near, far, want);
+    if flag(s, m, 8, want.ops.len() > 0 && fits(&r.ops, want)) {
+        let (own, _) = huffman(&symbols(&r.ops), 7);
+        let sent = needed(&own);
+        return Header { own, sent, ops: r.ops, fine: r.fine };
+    }
+    let mut own = vec![0; 19];
+    let sent = own_count(s, m, want.sent);
+    own_lengths(s, m, &mut own, sent, &want.code);
+    Header { own, sent, ops: r.ops, fine: r.fine }
+}
+
+// ---- blocks
+
+/// The codes of a block.
+#[derive(Drop)]
+pub struct Codes {
+    pub near: Vec<u8>, // the lengths of those for literals and lengths
+    pub far: Vec<u8>, // and for distances
+}
+
+/// How far a stream was written.
+#[derive(Drop)]
+pub struct Written {
+    pub bits: Bits,
+    pub p: usize, // the place in its text
+    pub fine: bool,
+    pub ended: bool,
+}
+
+/// Reads a block's header for these codes, and writes it.
+fn headed<S: Side>(s: &mut S, m: &mut Notes, w: &mut Written, codes: &Codes, want: &Block)
+    ensures { Reading S-Side.writes (specs.headed codes.now m.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, w.new) }
+{
+    let h = header(s, m, &codes.near, &codes.far, want);
+    remember(m, &codes.near, &codes.far);
+    head(&mut w.bits, codes.near.len(), codes.far.len(), &h.own, h.sent, &h.ops);
+    if !h.fine {
+        w.fine = false;
+    }
+}
+
+/// How many tokens a block has at most, and where its text ends at the latest.
+fn extent<S: Side>(s: &mut S, m: &mut Notes, p: usize, size: usize, least: bool, want: &Block) -> (usize, usize)
+    ensures { Reading S-Side.writes (specs.extent p size least m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result.0, result.1, m.new) }
+{
+    if !least {
+        if flag(s, m, 4, want.count == FULL || want.end == size && want.count < FULL) {
+            return (FULL, size);
+        }
+    }
+    if flag(s, m, 5, want.end == size) {
+        return (size, size);
+    }
+    let v = number(s, m, 3, if least { want.end.saturating_sub(p) } else { want.count } as u64);
+    let left = if p < size { size - p } else { 0 };
+    let v = if v < left as u64 { v as usize } else { left };
+    if least { (size, p + v) } else { (v, size) }
+}
+
+/// The codes, if they are known before the tokens: those that need no header, or the block's own if the parse of least cost has to know them.
+fn codes_before<S: Side>(s: &mut S, m: &mut Notes, w: &mut Written, own: bool, want: &Block) -> Codes
+    ensures { Reading S-Side.writes (specs.codes_before own m.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, w.new, result) }
+{
+    if !own {
+        let (near, far) = plain();
+        return Codes { near, far };
+    }
+    let (near, far) = code_lengths(s, m, want);
+    let codes = Codes { near, far };
+    headed(s, m, w, &codes, want);
+    codes
+}
+
+fn alike(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && same_bytes(a, b)
+}
+
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut same = true;
+    for i in 0..a.len() {
+        if at8(a, i) != at8(b, i) {
+            same = false;
+        }
+    }
+    same
+}
+
+/// Whether zlib would give these codes to the tokens.
+fn follows(tokens: &[u32], want: &Block) -> bool {
+    let (near, far) = fitted(tokens);
+    alike(&near, &want.near) && alike(&far, &want.far)
+}
+
+/// Else they follow from the tokens, unless the notes say others.
+fn codes_after<S: Side>(s: &mut S, m: &mut Notes, w: &mut Written, tokens: &[u32], want: &Block) -> Codes
+    ensures { Reading S-Side.writes (specs.codes_after tokens.now m.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, w.new, result) }
+{
+    let (near, far) = if flag(s, m, 7, want.near.len() > 0 && follows(tokens, want)) { fitted(tokens) } else { code_lengths(s, m, want) };
+    let codes = Codes { near, far };
+    headed(s, m, w, &codes, want);
+    codes
+}
+
+/// The tokens of a block whose codes are known if they have to be.
+fn read_tokens<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, p: usize, text: &[u8], codes: &Codes, want: &Stream, b: &Block) -> Course
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.read_tokens p text.now codes.now m.old k.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, result) }
+{
+    let least = kind(k) == 1;
+    let (most, end) = extent(s, m, p, text.len(), least, b);
+    let mut c = Course { tokens: Vec::new(), p, seen: if least { p } else { NEVER }, fine: true };
+    tokens(s, m, k, &mut c, text, most, end, &codes.near, &codes.far, &want.tokens, b.first);
+    c
+}
+
+/// Writes a block's tokens, and where it goes on.
+fn written(w: &mut Written, codes: &Codes, c: &Course, last: bool, cut: bool, room: usize)
+    ensures { w.new ≡ specs.written w.old codes.now c.now last cut room }
+{
+    body(&mut w.bits, &codes.near, &codes.far, &c.tokens, !cut, room);
+    w.p = c.p;
+    w.fine = w.fine && c.fine && w.bits.out.len() <= room;
+    w.ended = last || cut;
+}
+
+/// Whether the input ended within this block, which only the last one can say.
+fn cutting<S: Side>(s: &mut S, m: &mut Notes, p: usize, size: usize, want: bool) -> bool
+    ensures { Reading S-Side.writes (specs.cutting p size m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    if p >= size { flag(s, m, 6, want) } else { false }
+}
+
+/// A block whose codes are known before its tokens: `own` ones, or those that need no header.
+fn early<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], last: bool, own: bool, room: usize, want: &Stream, b: &Block)
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.early text.now last own room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    let codes = codes_before(s, m, w, own, b);
+    let c = read_tokens(s, m, k, w.p, text, &codes, want, b);
+    let cut = cutting(s, m, c.p, text.len(), b.cut);
+    written(w, &codes, &c, last, cut, room);
+}
+
+/// A block whose codes follow from its tokens.
+fn late<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], last: bool, room: usize, want: &Stream, b: &Block)
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.late text.now last room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    let none = Codes { near: Vec::new(), far: Vec::new() };
+    let c = read_tokens(s, m, k, w.p, text, &none, want, b);
+    let cut = cutting(s, m, c.p, text.len(), b.cut);
+    let codes = codes_after(s, m, w, &c.tokens, b);
+    written(w, &codes, &c, last, cut, room);
+}
+
+/// l bytes of the text, from p on.
+fn joined(out: &mut Vec<u8>, text: &[u8], p: usize, l: usize)
+    requires { l < 2 ^ 32 × p < 2 ^ 63 }
+    ensures { out.new ≡ specs.joined out.old text.now p l }
+{
+    if l > 0 && p + l <= text.len() {
+        out.extend_from_slice(&text[p..p + l]);
+    }
+}
+
+/// A stored block.
+fn stored<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], last: bool, room: usize, want: usize)
+    requires { length text.now ≤ 2 ^ 32 × w.old.p < 2 ^ 63 }
+    ensures { Reading S-Side.writes (specs.stored text.now last room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    let n = number(s, m, 2, want as u64);
+    let left = if w.p < text.len() { text.len() - w.p } else { 0 };
+    let l = if n < left as u64 { n as usize } else { left };
+    if n > 65535 || l > 65535 {
+        w.fine = false;
+        return;
+    }
+    put(&mut w.bits, if last { 1 } else { 0 }, 3);
+    fill(&mut w.bits);
+    put(&mut w.bits, l as u32 + (65535 - l as u32) * 65536, 32);
+    joined(&mut w.bits.out, text, w.p, l);
+    skip(k, text, w.p, w.p + l);
+    w.p += l;
+    w.fine = w.fine && w.bits.out.len() <= room;
+    w.ended = last;
+}
+
+/// A block's three bits: whether it has codes of its own, or those that need no header, and whether it is the last.
+fn opening<S: Side>(s: &mut S, m: &mut Notes, there: bool, want: &Block) -> (bool, bool, bool)
+    ensures { Reading S-Side.writes (specs.opening there m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result.0, result.1, result.2, m.new) }
+{
+    let own = flag(s, m, 0, want.own);
+    let common = if own { false } else { flag(s, m, 1, want.common) };
+    let last = flag(s, m, if there { 3 } else { 2 }, want.last);
+    (own, common, last)
+}
+
+/// A block of this kind.
+fn of_kind<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], own: bool, common: bool, last: bool, room: usize, want: &Stream, b: &Block)
+    requires { length text.now ≤ 2 ^ 32 × w.old.p < 2 ^ 63 }
+    ensures { Reading S-Side.writes (specs.of_kind text.now last own common room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    if !own && !common {
+        return stored(s, m, k, w, text, last, room, b.count);
+    }
+    put(&mut w.bits, if last { 1 } else { 0 } + if own { 4 } else { 2 }, 3);
+    if own && kind(k) == 0 {
+        late(s, m, k, w, text, last, room, want, b)
+    } else {
+        early(s, m, k, w, text, last, own, room, want, b)
+    }
+}
+
+/// Whether another block follows, which has to be said once all of the text is there.
+fn going<S: Side>(s: &mut S, m: &mut Notes, w: &mut Written, size: usize, want: bool)
+    ensures { Reading S-Side.writes (specs.going size m.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, w.new) }
+{
+    if !w.ended && w.p >= size {
+        if !flag(s, m, 9, want) {
+            w.ended = true;
+        }
+    }
+}
+
+/// The next block.
+fn block<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], room: usize, want: &Stream, b: &Block, more: bool)
+    requires { length text.now ≤ 2 ^ 32 × w.old.p < 2 ^ 63 }
+    ensures { Reading S-Side.writes (specs.block text.now room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    let (own, common, last) = opening(s, m, w.p < text.len(), b);
+    of_kind(s, m, k, w, text, own, common, last, room, want, b);
+    going(s, m, w, text.len(), more);
+}
+
+fn next_block<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], room: usize, want: &Stream, i: usize)
+    requires { length text.now ≤ 2 ^ 32 × w.old.p < 2 ^ 63 }
+    ensures { Reading S-Side.writes (specs.block text.now room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    if i < want.blocks.len() {
+        block(s, m, k, w, text, room, want, &want.blocks[i], want.blocks.len() - i > 1);
+    } else {
+        block(s, m, k, w, text, room, want, &no_block(), false);
+    }
+}
+
+fn blocks<S: Side>(s: &mut S, m: &mut Notes, k: &mut Packer, w: &mut Written, text: &[u8], room: usize, most: usize, want: &Stream)
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.blocks most text.now room m.old k.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, k.new, w.new) }
+{
+    let mut f = most;
+    while f > 0 {
+        f -= 1;
+        if w.ended || !w.fine || w.p > text.len() {
+            return;
+        }
+        let i = most - f - 1;
+        next_block(s, m, k, w, text, room, want, i);
+    }
+}
+
+/// What the last byte of a stream has behind it.
+fn last_bits<S: Side>(s: &mut S, m: &mut Notes, w: &mut Written, want: u64)
+    ensures { Reading S-Side.writes (specs.last_bits m.old w.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, w.new) }
+{
+    let n = spare(&w.bits);
+    if n > 0 {
+        let v = if flag(s, m, 10, want != 0) { bits(s, 0, n % 8, want) } else { 0 };
+        put(&mut w.bits, (v % 256) as u32, n);
+    }
+    fill(&mut w.bits);
+}
+
+/// The stream that has this text, or `None` if its notes are damaged or it takes more than `room` bytes. `most` is more than the blocks of any stream.
+pub fn stream<S: Side>(s: &mut S, m: &mut Notes, k: Packer, text: &[u8], room: usize, most: usize, want: &Stream) -> Option<Vec<u8>>
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { Reading S-Side.writes (specs.stream text.now k room most m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let mut k = k;
+    m.missed = 0;
+    let mut w = Written { bits: Bits { out: Vec::new(), waiting: 0, count: 0 }, p: 0, fine: true, ended: false };
+    blocks(s, m, &mut k, &mut w, text, room, most, want);
+    last_bits(s, m, &mut w, want.rest);
+    if w.fine && w.ended && w.bits.out.len() <= room { Some(w.bits.out) } else { None }
+}

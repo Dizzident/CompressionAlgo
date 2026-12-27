@@ -1,0 +1,562 @@
+-- Path 10 of prototype/fast/fast.c: `way n l` is how records were taken apart into columns, and `restore` the n bytes that they were.
+
+pub mod Columns
+pub mod Lengths
+pub mod Pieces
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.choices.specs as choices
+from Rattle.choices.specs use Tree, ask, bind, done, walk
+from Rattle.distance.specs use chance, eased, mixed, said as spoken, weighed
+from Rattle.distance.types use Heard
+pub from Rattle.headers.specs use after, follow, told, value, when, within, Within
+from Rattle.lists.specs use get, getf
+from Rattle.pixels.specs use float, whole, ◌⊕◌, ◌⊗◌
+pub from Rattle.records.types use Column, Head, Known, Lists, Look, Mind, Pass, Set, Spot, Way
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, pos, ⊤, ◌-ℤ◌
+from RattleIeee.Float use Float
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub zeros : ℕ → List ℕ
+zeros n = replicate n 0
+
+-- ---- how the records are built
+
+abbrev pub Next : Type 0 → Type 0
+Next A = Option (A × List ℕ)
+
+abbrev pub headed : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Head
+headed before wide big round x = Some (record { before = before; wide = wide; big = eqb big 1; round = round; less = x.0 }, x.1)
+
+abbrev pub with_round : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Head
+with_round before wide big x = follow (within 0 63 x.1) (headed before wide big x.0)
+
+abbrev pub with_order : ℕ → ℕ → ℕ × List ℕ → Next Head
+with_order before wide x = follow (within 1 8 x.1) (with_round before wide x.0)
+
+abbrev pub with_wide : ℕ → ℕ × List ℕ → Next Head
+with_wide before x = follow (within 0 1 x.1) (with_order before x.0)
+
+abbrev pub with_before : ℕ × List ℕ → Next Head
+with_before x = follow (within 1 3 x.1) (with_wide x.0)
+
+unfoldable pub head : List ℕ → Next Head
+head l = follow (within 1 4 l) with_before
+
+unfoldable pub sizes : ℕ → List ℕ → List ℕ → Next (List ℕ)
+sizes zero all l = Some (all, l)
+sizes (suc k) all l = follow (within 0 255 l) (λ (x : ℕ × List ℕ). sizes k (all ++ [ x.0 ]) x.1)
+
+unfoldable pub lacking : ℕ → List ℕ → List ℕ → Next (List ℕ)
+lacking zero all l = Some (all, l)
+lacking (suc k) all l = follow (within 0 255 l) (λ (b : ℕ × List ℕ). follow (within 0 255 b.1) (λ (d : ℕ × List ℕ). lacking k (set all b.0 (d.0 % 256)) d.1))
+
+unfoldable pub odds : ℕ → ℕ → ℕ → List ℕ → List ℕ → Next (List ℕ)
+odds zero records last all l = Some (all, l)
+odds (suc k) records last all l = follow (within 0 (records - last - 1) l) (λ (x : ℕ × List ℕ). odds k records (last + x.0) (set all (last + x.0) 1) x.1)
+
+abbrev pub stringy : List ℕ → ℕ → Bool
+stringy fields f = ltb 0 f && (leb f (length fields) && eqb (get fields (f - 1)) 0)
+
+abbrev pub none : Column
+none = record { kind = 4; field = 0; len = 0; count = 0; by = 0; step = 0; from = 0 }
+
+abbrev pub column : List Column → ℕ → Column
+column l j = get_or l j none
+
+abbrev pub signed : ℕ → ℕ
+signed z = cond (eqb (z % 2) 1) (18446744073709551615 - z / 2) (z / 2)
+
+unfoldable pub listed : ℕ → List ℕ → Next ℕ
+listed kind l = cond (eqb kind 1 || eqb kind 2) (within 1 255 l) (Some (0, l))
+
+abbrev pub deciding : List Column → ℕ × List ℕ → Next ℕ
+deciding had x = when (eqb (column had x.0).kind 1) (Some x)
+
+unfoldable pub decided : ℕ → List Column → List ℕ → Next ℕ
+decided kind had l =
+    cond (eqb kind 2)
+      (cond (eqb (length had) 0) None (follow (within 0 (cond (ltb (length had - 1) 255) (length had - 1) 255) l) (deciding had))) (Some (0, l))
+
+unfoldable pub stepped : ℕ → List ℕ → (ℕ × ℕ) × List ℕ
+stepped kind l = cond (eqb kind 3) ((signed (value l), signed (value (after l))), after (after l)) ((0, 0), l)
+
+abbrev pub made : ℕ → ℕ → ℕ → ℕ → ℕ → (ℕ × ℕ) × List ℕ → Next Column
+made kind field len count by s = Some (record { kind = kind; field = field; len = len; count = count; by = by; step = s.0.0; from = s.0.1 }, s.1)
+
+abbrev pub with_by : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Column
+with_by kind field len count x = made kind field len count x.0 (stepped kind x.1)
+
+abbrev pub with_count : List Column → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Column
+with_count had kind field len x = follow (decided kind had x.1) (with_by kind field len x.0)
+
+unfoldable pub rest : List Column → ℕ → ℕ → ℕ → List ℕ → Next Column
+rest had kind field len l = follow (listed kind l) (with_count had kind field len)
+
+abbrev pub with_len : List ℕ → List Column → ℕ → ℕ → ℕ × List ℕ → Next Column
+with_len fields had kind field x = cond (stringy fields field && (eqb kind 0 || eqb kind 3)) None (rest had kind field x.0 x.1)
+
+abbrev pub with_field : List ℕ → List Column → ℕ → ℕ × List ℕ → Next Column
+with_field fields had kind x = follow (within 0 255 (after x.1)) (with_len fields had kind x.0)
+
+abbrev pub with_kind : List ℕ → List Column → ℕ × List ℕ → Next Column
+with_kind fields had x = follow (within 0 (length fields) x.1) (with_field fields had x.0)
+
+unfoldable pub one : List ℕ → List Column → List ℕ → Next Column
+one fields had l = follow (within 0 4 l) (with_kind fields had)
+
+abbrev pub more : ℕ → ℕ
+more kind = cond (eqb kind 3) 4 1
+
+unfoldable pub columns : ℕ → List ℕ → ℕ → ℕ → ℕ → List Column → List ℕ → Next (List Column)
+columns zero fields built most taken all l = Some (all, l)
+columns (suc k) fields built most taken all l =
+    follow (one fields all l)
+      (λ (c : Column × List ℕ).
+        cond (leb ((taken + more c.0.kind) * built) most) (columns k fields built most (taken + more c.0.kind) (all ++ [ c.0 ]) c.1) None)
+
+abbrev pub Shape : Type 0
+Shape = Head × List ℕ × List ℕ
+
+abbrev pub shaped : Head → List ℕ → List ℕ × List ℕ → Next Shape
+shaped h fields x = Some ((h, fields, x.0), x.1)
+
+abbrev pub with_kinds : Head → List ℕ → ℕ × List ℕ → Next Shape
+with_kinds h fields x = follow (lacking x.0 (zeros 256) x.1) (shaped h fields)
+
+abbrev pub with_fields : Head → List ℕ × List ℕ → Next Shape
+with_fields h x = follow (within 0 256 x.1) (with_kinds h x.0)
+
+abbrev pub with_sizes : Head → ℕ × List ℕ → Next Shape
+with_sizes h x = follow (sizes x.0 [] x.1) (with_fields h)
+
+abbrev pub with_head : Head × List ℕ → Next Shape
+with_head h = follow (within 0 96 h.1) (with_sizes h.0)
+
+unfoldable pub shape : List ℕ → Next Shape
+shape l = follow (head l) with_head
+
+abbrev pub whole_way : Shape → List ℕ → ℕ → List Column × List ℕ → Next Way
+whole_way s odd built x = Some (record { head = s.0; fields = s.1; lacks = s.2; odd = odd; built = built; columns = x.0 }, x.1)
+
+abbrev pub with_columns : ℕ → Shape → ℕ → ℕ → List ℕ → ℕ × List ℕ → Next Way
+with_columns n s records built odd x = follow (columns x.0 s.1 built (n + 4 * records) 0 [] x.1) (whole_way s odd built)
+
+abbrev pub with_odds : ℕ → Shape → ℕ → ℕ → List ℕ × List ℕ → Next Way
+with_odds n s records built x = follow (within 0 512 x.1) (with_columns n s records built x.0)
+
+abbrev pub with_built : ℕ → Shape → ℕ → ℕ × List ℕ → Next Way
+with_built n s records x =
+    cond (leb (records - x.0) (length x.1)) (follow (odds (records - x.0) records 0 (zeros records) x.1) (with_odds n s records x.0)) None
+
+abbrev pub with_records : ℕ → Shape → ℕ × List ℕ → Next Way
+with_records n s x = follow (within 0 x.0 x.1) (with_built n s x.0)
+
+abbrev pub with_shape : ℕ → Shape × List ℕ → Next Way
+with_shape n s = follow (within 0 n s.1) (with_records n s.0)
+
+unfoldable pub way : ℕ → List ℕ → Next Way
+way n l = follow (shape l) (with_shape n)
+
+-- ---- the lists of words
+
+abbrev pub word_size : List ℕ → ℕ → ℕ → ℕ
+word_size words len a = cond (ltb 0 len) len (1 + get words a)
+
+unfoldable pub marked : ℕ → List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+marked zero words len a all = Some all
+marked (suc k) words len a all =
+    cond (leb a (length words) && leb (word_size words len a) (length words - a))
+      (marked k words len (a + word_size words len a) (all ++ [ a + word_size words len a ])) None
+
+unfoldable pub below : List ℕ → ℕ → Bool
+below [] most = true
+below (x ∷ l) most = ltb x most && below l most
+
+unfoldable pub mapped : List ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+mapped words at count most =
+    cond (leb at (length words) && leb count (length words - at)) (cond (below (take count (drop at words)) most) (Some (take count (drop at words))) None) None
+
+abbrev pub Listed : Type 0
+Listed = Option ((List ℕ × List ℕ) × ℕ)
+
+abbrev pub with_map : List ℕ → ℕ → List ℕ → Listed
+with_map marks end map = Some ((marks, map), end)
+
+abbrev pub with_marks : List Column → Column → List ℕ → List ℕ → Listed
+with_marks all c words marks =
+    let end = get marks c.count in
+    let count = (column all c.by).count in
+    cond (eqb c.kind 1) (Some ((marks, []), end)) (follow (mapped words end count c.count) (with_map marks (end + count)))
+
+unfoldable pub list : List Column → Column → List ℕ → ℕ → Listed
+list all c words at = cond (eqb c.kind 1 || eqb c.kind 2) (follow (marked c.count words c.len at [ at ]) (with_marks all c words)) (Some (([], []), at))
+
+unfoldable pub lists : List Column → List Column → List ℕ → ℕ → List (List ℕ) → List (List ℕ) → Option Lists
+lists [] all words at marks maps = Some (record { marks = marks; maps = maps })
+lists (c ∷ l) all words at marks maps = follow (list all c words at) (λ (x : (List ℕ × List ℕ) × ℕ). lists l all words x.1 (marks ++ [ x.0.0 ]) (maps ++ [ x.0.1 ]))
+
+-- ---- the strings
+
+unfoldable pub measured : ℕ → List ℕ → ℕ → ℕ → List ℕ → Option (ℕ × List ℕ)
+measured zero texts a i sums = Some (a, sums)
+measured (suc f) texts a i sums =
+    cond (leb a (length texts) && leb (1 + get texts a) (length texts - a))
+      (measured f texts (a + (1 + get texts a)) (i + 1) (set sums i ((get sums i + (1 + get texts a)) % 8))) None
+
+unfoldable pub starts : List Column → List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+starts [] texts at all sums = Some (all, sums)
+starts (c ∷ l) texts at all sums =
+    cond (eqb c.kind 4) (cond (leb 96 (length all)) None (follow (measured (length sums) texts at 0 sums) (λ (x : ℕ × List ℕ). starts l texts x.0 (all ++ [ at ]) x.1)))
+      (starts l texts at all sums)
+
+-- ---- a column of bytes
+
+unfoldable pub even_weights : ℕ → List Float → List Float
+even_weights zero all = all
+even_weights (suc f) all = even_weights f (((((all ++ [ float 1048576000 ]) ++ [ float 1048576000 ]) ++ [ float 1048576000 ]) ++ [ float 1048576000 ]) ++ [ float 0 ])
+
+abbrev pub evens : ℕ → List ℕ
+evens n = replicate n 2147483648
+
+unfoldable pub set_of : ℕ → ℕ → ℕ → ℕ → Set
+set_of a b c weights = record { a = evens a; b = evens b; c = evens c; weights = even_weights weights [] }
+
+unfoldable pub fresh : Mind
+fresh = record { bits = set_of 65536 65536 65536 256; same = set_of 256 1024 4096 16; d = evens 65536; last = zeros 65536; sure = zeros 65536 }
+
+unfoldable pub above : List ℕ → ℕ → ℕ
+above x far = cond (ltb 0 far && leb far (length x)) (get x (length x - far)) 0
+
+unfoldable pub know : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Look → Known
+know x left beside ends key o =
+    let i = length x in
+    let l = get left i in
+    let k = get key i in
+    let first = mixed (k + l * 256) 1 in
+    let other = mixed (above x 1 + l * 256 + above x o.lag * 65536) (get ends i) in
+    cond o.keyed
+      (record {
+        keyed = true; hint = k; a = first; b = mixed (above x 1 + l * 256) (cond o.two (2 + get beside i) 1); c = mixed (k + (above x 1 * 256 + above x 2) * 256) l;
+        slot = first / 65536
+      })
+      (record { keyed = false; hint = l; a = above x 1 * 256; b = l * 256; c = other; slot = other / 65536 })
+
+abbrev pub far : ℕ → ℕ
+far r = r * 2654435761 % 4294967296
+
+abbrev pub hashed : ℕ → ℕ → ℕ
+hashed key r = (key + r) % 4294967296 / 65536
+
+unfoldable pub spot : Known → ℕ → Spot
+spot k r =
+    cond k.keyed (record { a = k.hint * 256 + r; b = hashed k.a (far r); c = hashed k.b (far r); d = hashed k.c (far r); w = r * 5 })
+      (record { a = r; b = k.a + r; c = k.b + r; d = hashed k.c (far r); w = r * 5 })
+
+unfoldable pub same_spot : Known → ℕ → ℕ → Spot
+same_spot k sure past =
+    let e = sure % 16 in record { a = e; b = past % 64 * 16 + e; c = k.hint * 16 + e; d = hashed k.c 5369127; w = e * 5 }
+
+unfoldable pub hear : Set → List ℕ → Spot → Heard
+hear t d s =
+    let ca = get t.a s.a in
+    let cb = get t.b s.b in
+    let cc = get t.c s.c in
+    let cd = get d s.d in
+    let l = t.weights in
+    record {
+      ca = ca; cb = cb; cc = cc; cd = cd; xa = spoken ca; xb = spoken cb; xc = spoken cc; xd = spoken cd;
+      p = chance (((spoken ca ⊗ getf l s.w ⊕ spoken cc ⊗ getf l (s.w + 2)) ⊕ (spoken cb ⊗ getf l (s.w + 1) ⊕ spoken cd ⊗ getf l (s.w + 3))) ⊕ getf l (s.w + 4))
+    }
+
+unfoldable pub learn : Set → Spot → Heard → Bool → Set
+learn t s h bit =
+    record {
+      a = set t.a s.a (eased h.ca bit 31); b = set t.b s.b (eased h.cb bit 31); c = set t.c s.c (eased h.cc bit 31);
+      weights = weighed t.weights s.w h (whole (cond bit (pos 4096 -ℤ pos h.p) (pos 0 -ℤ pos h.p)) ⊗ float 912117406)
+    }
+
+unfoldable pub decide : Spot → Set → List ℕ → Tree (Bool × Set × List ℕ)
+decide s t d = let h = hear t d s in ask h.p (λ b. done (b, learn t s h b, set d s.d (eased h.cd b 31)))
+
+abbrev pub num : Bool → ℕ
+num b = cond b 1 0
+
+abbrev pub with_bits : Mind → Set → List ℕ → Mind
+with_bits m t d = record { bits = t; same = m.same; d = d; last = m.last; sure = m.sure }
+
+abbrev pub with_same : Mind → Set → List ℕ → Mind
+with_same m t d = record { bits = m.bits; same = t; d = d; last = m.last; sure = m.sure }
+
+abbrev pub with_past : Mind → List ℕ → List ℕ → Mind
+with_past m last sure = record { bits = m.bits; same = m.same; d = m.d; last = last; sure = sure }
+
+unfoldable pub spelled : ℕ → Known → ℕ → Mind → Tree (ℕ × Mind)
+spelled zero k r m = done (r % 256, m)
+spelled (suc f) k r m =
+    bind (decide (spot k (r % 256)) m.bits m.d) (λ (x : Bool × Set × List ℕ). spelled f k (r % 256 * 2 + num x.0) (with_bits m x.1 x.2))
+
+abbrev pub surer : ℕ → ℕ
+surer sure = cond (ltb sure 15) (sure + 1) sure
+
+unfoldable pub came : Mind → ℕ → ℕ → Mind
+came m slot v =
+    cond (eqb (get m.last slot) v) (with_past m m.last (set m.sure slot (surer (get m.sure slot)))) (with_past m (set m.last slot v) (set m.sure slot 1))
+
+unfoldable pub taught : Known → Mind → Tree (ℕ × Mind)
+taught k m = bind (spelled 8 k 1 m) (λ (x : ℕ × Mind). done (x.0, came x.1 k.slot x.0))
+
+abbrev pub again : Known → ℕ → ℕ → Mind → Bool × Set × List ℕ → Tree (ℕ × ℕ × Mind)
+again k sure past m x =
+    let now = with_same m x.1 x.2 in
+    cond x.0 (done (get m.last k.slot, past % 64 * 2 + 1, with_past now now.last (set now.sure k.slot (surer sure))))
+      (bind (taught k now) (λ (y : ℕ × Mind). done (y.0, past % 64 * 2 + 0, y.1)))
+
+unfoldable pub cell : Known → ℕ → Mind → Tree (ℕ × ℕ × Mind)
+cell k past m =
+    let sure = get m.sure k.slot in
+    cond (ltb sure 6) (bind (taught k m) (λ (x : ℕ × Mind). done (x.0, past, x.1))) (bind (decide (same_spot k sure past) m.same m.d) (again k sure past m))
+
+unfoldable pub plain : ℕ → List ℕ → Tree (List ℕ)
+plain zero x = done x
+plain (suc f) x = bind (choices.even 8 0) (λ v. plain f (x ++ [ v % 256 ]))
+
+unfoldable pub foretold : ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Look → Mind → ℕ → List ℕ → Tree (List ℕ)
+foretold zero left beside ends key o m past x = done x
+foretold (suc f) left beside ends key o m past x =
+    bind (cell (know x left beside ends key o) past m) (λ (r : ℕ × ℕ × Mind). foretold f left beside ends key o r.2 r.1 (x ++ [ r.0 ]))
+
+unfoldable pub coded : List ℕ → List ℕ → List ℕ → List ℕ → Look → ℕ → Tree (List ℕ)
+coded left beside ends key o n = ask 2048 (λ b. cond b (plain n []) (foretold n left beside ends key o fresh 0 []))
+
+-- ---- the columns
+
+abbrev pub width : ℕ → ℕ
+width kind = cond (eqb kind 3) 4 (cond (eqb kind 0 || eqb kind 1) 1 0)
+
+abbrev pub pointed : List Column → ℕ → ℕ
+pointed l named = cond (ltb 0 named && (leb named (length l) && eqb (width (column l (named - 1)).kind) 1)) named 0
+
+unfoldable pub decides : List Column → List ℕ → ℕ → Bool
+decides [] fields j = false
+decides (c ∷ l) fields j = (eqb c.kind 2 && (eqb c.by j && stringy fields c.field)) || decides l fields j
+
+unfoldable pub early : Way → ℕ → Bool
+early t j = stringy t.fields (column t.columns j).field || decides t.columns t.fields j
+
+abbrev pub plane : List (List ℕ) → ℕ → List ℕ
+plane planes i = get_or planes i []
+
+abbrev pub before : List (List ℕ) → ℕ → List ℕ
+before planes i = cond (ltb 0 i) (plane planes (i - 1)) []
+
+abbrev pub looked : Bool → Bool → ℕ → Look
+looked keyed two lag = record { keyed = keyed; two = two; lag = lag }
+
+unfoldable pub shown : List (List ℕ) → List ℕ → Pass → ℕ → ℕ → ℕ → Tree (List ℕ)
+shown planes ends p by left n =
+    cond (ltb 0 by) (coded (plane planes (4 * (by - 1))) (before planes left) ends (plane planes (4 * (p.key - 1))) (looked true (ltb 0 left) p.lag) n)
+      (coded (before planes left) [] ends [] (looked false false p.lag) n)
+
+unfoldable pub partner : List Column → Bool → Tree ℕ
+partner l keyed = cond keyed (bind (choices.even 8 0) (λ v. done (pointed l v))) (done 0)
+
+unfoldable pub planed : ℕ → Way → List ℕ → Pass → Bool → ℕ → List (List ℕ) → ℕ → Tree (ℕ × List (List ℕ))
+planed zero t ends p keyed i planes left = done (left, planes)
+planed (suc f) t ends p keyed i planes left =
+    bind (partner t.columns keyed) (λ by. bind (shown planes ends p by left t.built) (λ x. planed f t ends p keyed (i + 1) (set planes i x) (i + 1)))
+
+abbrev pub column_of : Way → List ℕ → Pass → Bool → ℕ → List (List ℕ) → ℕ → Tree (ℕ × List (List ℕ))
+column_of t ends p keyed j planes left = planed (width (column t.columns j).kind) t ends p keyed (4 * j) planes left
+
+unfoldable pub due : Way → Pass → ℕ → Bool
+due t p j = not (eqb (j + 1) p.key) && not (eqb (num (early t j)) (num p.late))
+
+unfoldable pub others : ℕ → Way → List ℕ → Pass → ℕ → List (List ℕ) → ℕ → Tree (List (List ℕ))
+others zero t ends p j planes left = done planes
+others (suc f) t ends p j planes left =
+    cond (due t p j) (bind (column_of t ends p (ltb 0 p.key) j planes left) (λ (x : ℕ × List (List ℕ)). others f t ends p (j + 1) x.1 x.0))
+      (others f t ends p (j + 1) planes left)
+
+unfoldable pub pass : Way → List ℕ → Pass → List (List ℕ) → Tree (List (List ℕ))
+pass t ends p planes =
+    cond (ltb 0 p.key && not (eqb (num (early t (p.key - 1))) (num p.late)))
+      (bind (column_of t ends p false (p.key - 1) planes 0) (λ (x : ℕ × List (List ℕ)). others (length t.columns) t ends p 0 x.1 x.0))
+      (others (length t.columns) t ends p 0 planes 0)
+
+abbrev pub marks : Lists → ℕ → List ℕ
+marks l j = get_or l.marks j []
+
+abbrev pub number : Lists → List (List ℕ) → Column → ℕ → ℕ → ℕ
+number l planes c j i = cond (eqb c.kind 2) (get (plane l.maps j) (get (plane planes (4 * (c.by % 512))) i)) (get (plane planes (4 * j)) i)
+
+unfoldable pub fixed : List ℕ → ℕ → ℕ
+fixed [] e = e
+fixed (f ∷ l) e = fixed l ((e + f % 8) % 8)
+
+abbrev pub long : List ℕ → ℕ → ℕ
+long marks v = get marks (v + 1) - get marks v
+
+unfoldable pub ending : List Column → List ℕ → Lists → List (List ℕ) → ℕ → ℕ → ℕ → ℕ
+ending [] fields l planes i j e = e % 8
+ending (c ∷ all) fields l planes i j e =
+    ending all fields l planes i (j + 1) (cond (stringy fields c.field && not (eqb c.kind 4)) ((e % 8 + long (marks l j) (number l planes c j i) % 8) % 8) e)
+
+unfoldable pub endings : ℕ → Way → Lists → List (List ℕ) → List ℕ → ℕ → List ℕ → List ℕ
+endings zero t l planes sums i all = all
+endings (suc f) t l planes sums i all =
+    endings f t l planes sums (i + 1) (all ++ [ ending t.columns t.fields l planes i 0 (fixed t.fields (t.head.before % 8 + t.head.wide % 8) + get sums i) ])
+
+unfoldable pub empty : ℕ → List (List ℕ) → List (List ℕ)
+empty zero all = all
+empty (suc f) all = empty f (all ++ [ [] ])
+
+abbrev pub first : Pass
+first = record { late = false; lag = 0; key = 0 }
+
+abbrev pub second : ℕ → ℕ → Pass
+second lag key = record { late = true; lag = lag; key = key }
+
+unfoldable pub planes : Way → Lists → List ℕ → Tree (List (List ℕ))
+planes t l sums =
+    bind (pass t [] first (empty (4 * length t.columns) []))
+      (λ (a : List (List ℕ)).
+        bind (choices.even 10 0) (λ lag. bind (choices.even 8 0) (λ key. pass t (endings t.built t l a sums 0 []) (second lag (pointed t.columns key)) a)))
+
+unfoldable pub named : List Column → List (List ℕ) → ℕ → Bool
+named [] planes j = true
+named (c ∷ l) planes j = not (eqb c.kind 1 && not (below (plane planes (4 * j)) c.count)) && named l planes (j + 1)
+
+-- ---- the records
+
+unfoldable pub said : List ℕ → ℕ → Head → ℕ
+said d at h =
+    let a = get d (at + h.before) in
+    let b = get d (at + (h.before + 1)) in
+    let c = get d (at + (h.before + 2)) in
+    cond (eqb h.wide 1) a
+      (cond (eqb h.wide 2) (cond h.big (a * 256 + b) (a + b * 256)) (cond h.big (a * 65536 + b * 256 + c) (a + b * 256 + c * 65536)))
+
+unfoldable pub total : ℕ → Head → ℕ
+total len h = (h.before + h.wide + len + h.round - 1) / h.round * h.round
+
+unfoldable pub stepped_to : Column → List (List ℕ) → ℕ → ℕ → ℕ
+stepped_to c planes j i =
+    let k = get (plane planes (4 * j)) i * 65536 + get (plane planes (4 * j + 1)) i * 256 + get (plane planes (4 * j + 2)) i in
+    let off = get (plane planes (4 * j + 3)) i in
+    ((k * c.step % 18446744073709551616 + c.from) % 18446744073709551616 / 16777216 % 4294967296 + cond (ltb off 128) off (off + 4294967040)) % 4294967296
+
+abbrev pub four : ℕ → List ℕ
+four z = [ z % 256, z / 256 % 256, z / 65536 % 256, z / 16777216 ]
+
+unfoldable pub add : List ℕ → List ℕ → ℕ → ℕ → Option (List ℕ)
+add v d a b = cond (leb a b && (leb b (length d) && (leb (length v) 6136 && leb (b - a) (6136 - length v)))) (Some (v ++ take (b - a) (drop a d))) None
+
+abbrev pub behind : List ℕ → ℕ → ℕ
+behind texts a = cond (ltb a (length texts)) (a + 1 + get texts a) a
+
+unfoldable pub piece : Lists → List (List ℕ) → List ℕ → List ℕ → Column → ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+piece l planes words texts c j i a v =
+    cond (eqb c.kind 0) (Some (v ++ [ get (plane planes (4 * j)) i ]))
+      (cond (eqb c.kind 3) (Some (v ++ four (stepped_to c planes j i)))
+        (cond (eqb c.kind 4) (add v texts a (behind texts a))
+          (add v words (get (marks l j) (number l planes c j i)) (get (marks l j) (number l planes c j i + 1)))))
+
+unfoldable pub gap : List ℕ → Head → ℕ → List ℕ
+gap v h field = cond (eqb field 1 && eqb (length v) h.before) (v ++ zeros h.wide) v
+
+unfoldable pub record_of : List Column → Head → Lists → List (List ℕ) → List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+record_of [] h l planes words texts i j k used v = Some (v, used)
+record_of (c ∷ all) h l planes words texts i j k used v =
+    follow (piece l planes words texts c j i (get used k) (gap v h c.field))
+      (λ (x : List ℕ).
+        cond (eqb c.kind 4) (record_of all h l planes words texts i (j + 1) (k + 1) (set used k (behind texts (get used k))) x)
+          (record_of all h l planes words texts i (j + 1) k used x))
+
+unfoldable pub two : ℕ → ℕ → Bool → List ℕ
+two a b big = cond big [ b, a ] [ a, b ]
+
+unfoldable pub three : ℕ → ℕ → ℕ → Bool → List ℕ
+three a b c big = cond big [ c, b, a ] [ a, b, c ]
+
+unfoldable pub length_of : ℕ → Head → List ℕ
+length_of len h =
+    cond (eqb h.wide 1) [ len % 256 ]
+      (cond (eqb h.wide 2) (two (len % 256) (len / 256 % 256) h.big) (three (len % 256) (len / 256 % 256) (len / 65536 % 256) h.big))
+
+abbrev pub end_of : Way → List ℕ → ℕ
+end_of t v = cond (eqb (length t.fields) 0) (t.head.before + t.head.wide) (length v)
+
+abbrev pub lack_of : Way → List ℕ → ℕ
+lack_of t v = get t.lacks (get v 0)
+
+unfoldable pub storable : Way → List ℕ → ℕ → Bool
+storable t v room =
+    let end = end_of t v in
+    let front = t.head.before + t.head.wide in
+    let all = total (end - t.head.less) t.head in
+    (leb t.head.before (length v) && (leb t.head.less end && (leb (front + lack_of t v) end && leb (end - t.head.less) room)))
+      && (leb all room && leb (end - lack_of t v) all)
+
+unfoldable pub stored : Way → List ℕ → List ℕ
+stored t v =
+    let end = end_of t v in
+    let behind' = t.head.before + t.head.wide + lack_of t v in
+    ((take t.head.before v ++ length_of (end - t.head.less) t.head) ++ take (end - behind') (drop behind' v))
+      ++ zeros (total (end - t.head.less) t.head - (end - lack_of t v))
+
+abbrev pub closed : List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+closed other n o out = cond (eqb (length out + (length other - o)) n) (Some (out ++ drop o other)) None
+
+unfoldable pub assembled : List ℕ → Way → Lists → List (List ℕ) → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ)
+assembled [] t l planes words texts other n o i used out = closed other n o out
+assembled (x ∷ odd) t l planes words texts other n o i used out =
+    let all = total (said other o t.head) t.head in
+    cond (eqb x 1)
+      (cond (leb all (n - length out) && leb all (length other - o)) (assembled odd t l planes words texts other n (o + all) i used (out ++ take all (drop o other))) None)
+      (cond (ltb i t.built)
+        (follow (record_of t.columns t.head l planes words texts i 0 0 used [])
+          (λ (r : List ℕ × List ℕ).
+            cond (storable t r.0 (n - length out)) (assembled odd t l planes words texts other n o (i + 1) r.1 (out ++ stored t r.0)) None)) None)
+
+abbrev pub with_planes : Way → Lists → List ℕ → List ℕ → List ℕ → ℕ → List ℕ → Option (List (List ℕ)) → Option (List ℕ)
+with_planes t l words texts other n used None = None
+with_planes t l words texts other n used (Some p) = cond (named t.columns p 0) (assembled t.odd t l p words texts other n 0 0 used []) None
+
+abbrev pub with_starts : Way → Lists → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → List ℕ × List ℕ → Option (List ℕ)
+with_starts t l words texts other code n x = with_planes t l words texts other n x.0 (choices.decoded (planes t l x.1) code)
+
+abbrev pub with_lists : Way → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Lists → Option (List ℕ)
+with_lists t words texts other code n l = follow (starts t.columns texts 0 [] (zeros t.built)) (with_starts t l words texts other code n)
+
+unfoldable pub restore : Way → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ)
+restore t words texts other code n = follow (lists t.columns t.columns words 0 [] []) (with_lists t words texts other code n)
+
+-- ---- for the contracts
+
+abbrev pub Good : Head → Type 0
+Good h = (1 ≤ h.before) × (h.before ≤ 4) × (1 ≤ h.wide) × (h.wide ≤ 3) × (1 ≤ h.round) × (h.round ≤ 8) × (h.less ≤ 63)
+
+abbrev pub GoodHead : Option (Head × ℕ) → Type 0
+GoodHead None = ⊤
+GoodHead (Some got) = Good got.0
+
+abbrev pub GoodShape : Option ((Head × List ℕ × List ℕ) × ℕ) → Type 0
+GoodShape None = ⊤
+GoodShape (Some got) = Good got.0.0
+
+abbrev pub Long : {A : Type 0} → ℕ → Option (List A × ℕ) → Type 0
+Long n None = ⊤
+Long n (Some got) = length got.0 ≡ n
+
+abbrev pub Fine : Way → Type 0
+Fine t = Good t.head × (length t.columns ≤ 512) × (t.built ≤ 1073741824)
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = Fine got.0 × (length got.0.odd ≤ n)

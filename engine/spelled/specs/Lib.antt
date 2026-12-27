@@ -1,0 +1,219 @@
+-- Path 22 of prototype/fast/fast.c: `front n l` is what stands in front of the parts, and `restore front parts n` the n bytes that were taken apart into them.
+
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.choices.specs as choices
+from Rattle.choices.specs use Place, Read, Tree, bind, done, walk
+pub from Rattle.headers.specs use after, follow, taken, told, value, when, within, Within
+from Rattle.lists.specs use get
+use Rattle.streams.specs as streams
+from Rattle.streams.specs use flag, number
+from Rattle.streams.types use Notes
+pub from Rattle.spelled.types use Eye, Front, Now, Parts, Run, Style
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- notes
+
+unfoldable pub letters : ℕ → List ℕ → Notes → Tree (List ℕ × Notes)
+letters zero all m = done (all, m)
+letters (suc k) all m = bind (number 4 m) (λ (a : ℕ × Notes). letters k (all ++ [ a.0 % 256 ]) a.1)
+
+abbrev pub unsound : Style
+unsound = record { kind = 0; between = []; line = []; width = 0; sound = false }
+
+abbrev pub written : ℕ → ℕ → List ℕ → List ℕ → Style
+written kind width between line = record { kind = kind; between = between; line = line; width = width; sound = true }
+
+abbrev pub other : ℕ → ℕ → ℕ → ℕ → Notes → Tree (Style × Notes)
+other kind between line width m =
+    cond (ltb 4 kind || (ltb 8 between || ltb 48 line)) (done (unsound, m))
+      (bind (letters between [] m) (λ (a : List ℕ × Notes). bind (letters line [] a.1) (λ (b : List ℕ × Notes). done (written kind width a.0 b.0, b.1))))
+
+unfoldable pub styled : Style → Notes → Tree (Style × Notes)
+styled was m =
+    bind (flag 0 m)
+      (λ (a : Bool × Notes). cond a.0 (done (was, a.1))
+        (bind (number 1 a.1)
+          (λ (b : ℕ × Notes). bind (number 2 b.1)
+            (λ (c : ℕ × Notes). bind (number 2 c.1)
+              (λ (d : ℕ × Notes). bind (number 3 d.1) (λ (e : ℕ × Notes). other (b.0 % 4294967296) (c.0 % 4294967296) (d.0 % 4294967296) e.0 e.1))))))
+
+abbrev pub first_line : ℕ → Notes → Tree (ℕ × Notes)
+first_line width m = bind (flag 2 m) (λ (a : Bool × Notes). cond a.0 (done (width, a.1)) (number 5 a.1))
+
+unfoldable pub extent : ℕ → Notes → Tree ((ℕ × ℕ) × Notes)
+extent width m =
+    bind (flag 1 m)
+      (λ (a : Bool × Notes).
+        cond a.0 (bind (first_line width a.1) (λ (b : ℕ × Notes). bind (number 6 b.1) (λ (c : ℕ × Notes). done ((b.0, c.0), c.1))))
+          (bind (number 7 a.1) (λ (b : ℕ × Notes). done ((b.0, 0), b.1))))
+
+abbrev pub said : ℕ → Style → ℕ × ℕ → Run
+said gap style e = record { gap = gap; style = style; first = e.0; more = e.1 }
+
+unfoldable pub run : Style → Notes → Tree (Run × Notes)
+run was m =
+    bind (number 0 m)
+      (λ (a : ℕ × Notes). bind (styled was a.1) (λ (b : Style × Notes). bind (extent b.0.width b.1) (λ (c : (ℕ × ℕ) × Notes). done (said a.0 b.0 c.0, c.1))))
+
+-- ---- symbols
+
+abbrev pub letter : ℕ → ℕ
+letter v = cond (ltb v 26) (65 + v) (cond (ltb v 52) (71 + v) (cond (ltb v 62) (v - 4) (cond (eqb v 62) 43 47)))
+
+abbrev pub digit : ℕ → Bool → ℕ
+digit v large = cond (ltb v 10) (48 + v) (cond large (55 + v) (87 + v))
+
+-- 6 bits, of two bytes.
+abbrev pub six : List ℕ → ℕ → ℕ
+six b c = (get b (6 * c / 8) * 256 + get b (6 * c / 8 + 1)) / 2 ^ (10 - 6 * c % 8) % 64
+
+abbrev pub drawn : ℕ → List ℕ → ℕ → List ℕ
+drawn kind b c = cond (eqb kind 0) [ letter (six b c) ] [ digit (get b c / 16) (eqb kind 2), digit (get b c % 16) (eqb kind 2) ]
+
+-- What stands before symbol c, if `left` of its line are left with it.
+abbrev pub before : Style → ℕ → ℕ → List ℕ
+before s c left = cond (eqb left 0) s.line (cond (ltb 0 c) s.between [])
+
+abbrev pub symbol : Run → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+symbol t b c left out = (out ++ before t.style c left) ++ drawn t.style.kind b c
+
+abbrev pub onward : ℕ → ℕ → ℕ
+onward width left = cond (eqb left 0) (width - 1) (left - 1)
+
+unfoldable pub spelling : ℕ → Run → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+spelling zero t b c left out = out
+spelling (suc f) t b c left out = spelling f t b (c + 1) (onward t.style.width left) (symbol t b c left out)
+
+abbrev pub spell : Run → List ℕ → List ℕ → List ℕ
+spell t b out = spelling (t.first + t.more) t b 0 t.first out
+
+-- ---- characters of 16 bits
+
+abbrev pub from : ℕ → Eye
+from i = record { i = i; fine = true }
+
+abbrev pub blind : Eye → Eye
+blind e = record { i = e.i; fine = false }
+
+abbrev pub on : Eye → ℕ → Eye
+on e k = record { i = e.i + k; fine = e.fine }
+
+abbrev pub character : List ℕ → Eye → Eye × ℕ
+character text e =
+    let left = length text - e.i in
+    let v = get text e.i in
+    cond (leb (length text) e.i) (blind e, 0)
+      (cond (leb 224 v) (cond (ltb left 3) (blind e, 0) (on e 3, v % 16 * 4096 + get text (e.i + 1) % 64 * 64 + get text (e.i + 2) % 64))
+        (cond (leb 128 v) (cond (ltb left 2) (blind e, 0) (on e 2, v % 32 * 64 + get text (e.i + 1) % 64)) (on e 1, v)))
+
+abbrev pub two : Bool → ℕ → List ℕ
+two last v = cond last [ v / 256, v % 256 ] [ v % 256, v / 256 ]
+
+unfoldable pub widen : ℕ → List ℕ → Bool → Eye → List ℕ → Eye × List ℕ
+widen zero text last e out = (e, out)
+widen (suc f) text last e out = let r = character text e in cond r.0.fine (widen f text last r.0 (out ++ two last r.1)) (r.0, out)
+
+-- ---- all of it
+
+abbrev pub lines : Run → ℕ
+lines t = cond (eqb t.more 0 || eqb t.style.width 0) 0 ((t.more - 1) / t.style.width + 1)
+
+abbrev pub long : Run → ℕ
+long t =
+    let count = t.first + t.more in
+    cond (ltb 2 t.style.kind) (2 * count) (count * cond (eqb t.style.kind 0) 1 2 + (count - 1 - lines t) * length t.style.between + lines t * length t.style.line)
+
+abbrev pub alike : Style → Bool
+alike s = s.sound && (leb (length s.between) 8 && leb (length s.line) 48)
+
+abbrev pub fitting : Run → ℕ → Bool
+fitting t n = leb 1 t.first && leb (t.first + t.more) n
+
+abbrev pub in_lines : Run → ℕ → Bool
+in_lines t n = eqb t.more 0 || (leb t.style.kind 2 && (leb 1 (length t.style.line) && (leb 1 t.style.width && leb t.style.width n)))
+
+abbrev pub sound : Run → ℕ → Bool
+sound t n = alike t.style && (fitting t n && (in_lines t n && leb (long t) n))
+
+abbrev pub size : ℕ → ℕ → ℕ
+size kind count = cond (eqb kind 0) (count * 6 / 8) count
+
+abbrev pub failed : Now → Now
+failed w = record { out = w.out; a = w.a; b = w.b; c = w.c; was = w.was; fine = false }
+
+abbrev pub gap : List ℕ → ℕ → ℕ → Now → Now
+gap rest k n w =
+    cond (leb (length w.out) n && (leb w.a (length rest) && (leb k (n - length w.out) && leb k (length rest - w.a))))
+      (record { out = w.out ++ take k (drop w.a rest); a = w.a + k; b = w.b; c = w.c; was = w.was; fine = w.fine }) (failed w)
+
+abbrev pub widened : Now → Style → Eye × List ℕ → Now
+widened w s r = record { out = r.1; a = w.a; b = w.b; c = r.0.i; was = s; fine = r.0.fine }
+
+abbrev pub spelled : Now → Run → List ℕ → ℕ → Now
+spelled w t bytes k =
+    cond (leb w.b (length bytes) && leb k (length bytes - w.b))
+      (record { out = spell t (take k (drop w.b bytes)) w.out; a = w.a; b = w.b + k; c = w.c; was = t.style; fine = w.fine }) (failed w)
+
+abbrev pub placed : Run → Parts → ℕ → Now → Now
+placed t parts n w =
+    cond (leb (length w.out) n && sound t (n - length w.out))
+      (cond (ltb 2 t.style.kind)
+        (widened w t.style (widen (t.first + t.more) parts.text (eqb t.style.kind 4) (from w.c) w.out))
+        (spelled w t parts.bytes (size t.style.kind (t.first + t.more)))) (failed w)
+
+abbrev pub applied : Run → Parts → ℕ → Now → Now
+applied t parts n w = let g = gap parts.rest t.gap n w in cond g.fine (placed t parts n g) g
+
+unfoldable pub runs : ℕ → Parts → ℕ → Place → Notes → Now → Place × Notes × Now
+runs zero parts n p m w = (p, m, w)
+runs (suc k) parts n p m w =
+    cond w.fine (let r = walk (run w.was m) p in runs k parts n r.place r.value.1 (applied r.value.0 parts n w)) (p, m, w)
+
+abbrev pub plain : Style
+plain = record { kind = 0; between = []; line = []; width = 0; sound = true }
+
+abbrev pub fresh : Now
+fresh = record { out = []; a = 0; b = 0; c = 0; was = plain; fine = true }
+
+abbrev pub parted : ℕ → Parts → Option Parts
+parted tail p =
+    cond (eqb tail 0) (Some p)
+      (when (leb tail (length p.rest) && eqb (length p.text) 0)
+        (Some (record { rest = take (length p.rest - tail) p.rest; bytes = p.bytes; text = drop (length p.rest - tail) p.rest })))
+
+abbrev pub closed : Now → ℕ → Option (List ℕ)
+closed w n = when (w.fine && eqb (length w.out) n) (Some w.out)
+
+abbrev pub used : Now → Parts → Bool
+used w p = w.fine && (eqb w.b (length p.bytes) && (eqb w.c (length p.text) && leb w.a (length p.rest)))
+
+abbrev pub ended : Place × Notes × Now → Parts → ℕ → Option (List ℕ)
+ended r p n = when (not (choices.over r.0) && used r.2 p) (closed (gap p.rest (length p.rest - r.2.a) n r.2) n)
+
+unfoldable pub restore : Front → Parts → ℕ → Option (List ℕ)
+restore f parts n = follow (parted f.tail parts) (λ (p : Parts). ended (runs f.count p n (choices.start f.notes) streams.notes fresh) p n)
+
+-- ---- what stands in front
+
+abbrev pub Front' : Type 0
+Front' = Option (Front × List ℕ)
+
+abbrev pub with_tail : ℕ → List ℕ → ℕ × List ℕ → Front'
+with_tail count notes x = Some (record { count = count; notes = notes; tail = x.0 }, x.1)
+
+abbrev pub with_notes : ℕ → ℕ → List ℕ × List ℕ → Front'
+with_notes n count x = follow (within 0 (2 * n) x.1) (with_tail count x.0)
+
+abbrev pub with_count : ℕ → ℕ × List ℕ → Front'
+with_count n x = follow (taken (value x.1) (after x.1)) (with_notes n x.0)
+
+unfoldable pub front : ℕ → List ℕ → Front'
+front n l = follow (within 1 n l) (with_count n)

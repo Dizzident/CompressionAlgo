@@ -3,14 +3,17 @@
 
 //! The bytes of sorted data, coded as in `prototype/fast/bwtcm.h`. Most of them are the last byte again, or the one that came before it. So each is
 //! sent as up to two answers: is it the last one? If not, is it the one before? The bytes that are left are sent by their 8 bits, or by a tree
-//! that has short ways to the common ones. Counters foretell each bit, and weights that learn mix them.
+//! that has short ways to the common ones. Counters foretell each bit, and weights that learn mix them. The same code reads and writes: what is to
+//! be written is only wished for, and `write` looks whether each byte that comes out is the one that was meant.
 
 mod curves;
 
 use choices::Source;
+use mirror::{Side, Target};
 use curves::{RECIP, SQUASH, STRETCH};
 
-ghost { from Rattle.choices.specs use Reads, ended, start, walk };
+ghost { from Rattle.choices.specs use decoded, ended, start, walk };
+ghost { from Rattle.mirror.specs use Goes };
 ghost { from native.List use set };
 
 // ---- lists. What isn't there counts as 0, so that no place needs a proof.
@@ -273,12 +276,12 @@ fn learn_weights(l: &mut Vec<i32>, w: usize, h: &Heard, e: i32)
 
 /// A bit foretold by the counters a, b and c, with four weights, and refined.
 #[inline(always)]
-fn by_three(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
+fn by_three<S: Side>(s: &mut S, m: &mut Memory, at: &Spot, want: bool) -> bool
     requires { specs.Low at.now }
-    ensures { Reads (specs.by_three at.now m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.by_three at.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let h = hear_three(m, at);
-    let bit = s.bit(finer(&m.refined, at.r, h.l, h.p));
+    let bit = s.bit(finer(&m.refined, at.r, h.l, h.p), want);
     let e = missed(h.p, bit, 6);
     learn_weights(&mut m.weights, at.w, &h, e);
     learn_weight(&mut m.weights, at.w + 3, 256, e);
@@ -291,12 +294,12 @@ fn by_three(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
 
 /// A bit foretold by the counters a and b, with three weights, and refined.
 #[inline(always)]
-fn by_two(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
+fn by_two<S: Side>(s: &mut S, m: &mut Memory, at: &Spot, want: bool) -> bool
     requires { specs.Low at.now }
-    ensures { Reads (specs.by_two at.now m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.by_two at.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let h = hear_two(m, at);
-    let bit = s.bit(finer(&m.refined, at.r, h.l, h.p));
+    let bit = s.bit(finer(&m.refined, at.r, h.l, h.p), want);
     let e = missed(h.p, bit, 6);
     learn_weights(&mut m.weights, at.w, &h, e);
     learn_counter(&mut m.counters, at.a, bit, 30);
@@ -307,12 +310,12 @@ fn by_two(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
 
 /// The same without refining.
 #[inline(always)]
-fn by_two_only(s: &mut Source<'_>, m: &mut Memory, at: &Spot) -> bool
+fn by_two_only<S: Side>(s: &mut S, m: &mut Memory, at: &Spot, want: bool) -> bool
     requires { specs.Low at.now }
-    ensures { Reads (specs.by_two_only at.now m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.by_two_only at.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let h = hear_two(m, at);
-    let bit = s.bit(h.p);
+    let bit = s.bit(h.p, want);
     let e = missed(h.p, bit, 4);
     learn_weights(&mut m.weights, at.w, &h, e);
     learn_counter(&mut m.counters, at.a, bit, 30);
@@ -405,16 +408,18 @@ fn plain_spot(p: &Past, h: usize, size: usize, node: usize) -> Spot
 }
 
 /// A byte by its 8 bits.
-fn plainly(s: &mut Source<'_>, m: &mut Memory, p: &Past) -> usize
+fn plainly<S: Side>(s: &mut S, m: &mut Memory, p: &Past, want: usize) -> usize
     requires { specs.Sane p.now }
-    ensures reads { Reads (specs.plainly p.now m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.plainly p.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 256 }
 {
     let h = hashed(p.last, p.third);
     let mut node: usize = 1;
     let mut size: usize = 256;
+    let mut rest = want % 256;
     for i in 0..8usize {
-        let bit = by_three(s, m, &plain_spot(p, h, size, node));
+        let bit = by_three(s, m, &plain_spot(p, h, size, node), rest >= 128);
+        rest = rest % 128 * 2;
         node = node * 2 + if bit { 1 } else { 0 };
         size /= 2;
     }
@@ -568,15 +573,17 @@ fn tree_spot(t: &Shape, p: &Past, h: usize, n: usize, as_last: bool, on: usize) 
 }
 
 /// A byte down the tree. It is neither the last one nor the one before, so where that leaves one child nothing is sent.
-fn down(s: &mut Source<'_>, m: &mut Memory, t: &Shape, p: &Past) -> usize
+fn down<S: Side>(s: &mut S, m: &mut Memory, t: &Shape, p: &Past, want: usize) -> usize
     requires { specs.Sane p.now }
-    ensures reads { Reads (specs.down t.now p.now m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.down t.now p.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 256 }
 {
     let h = hashed(p.last, p.third);
     let long = at8(&t.len, p.last) as u32;
     let code = at32(&t.code, p.last);
     let shut = shut(t, p.last, p.before);
+    let wanted_long = at8(&t.len, want) as u32;
+    let wanted_code = at32(&t.code, want);
     let mut n: usize = 0;
     let mut as_last = long > 0;
     for d in 0..16u32 {
@@ -584,7 +591,7 @@ fn down(s: &mut Source<'_>, m: &mut Memory, t: &Shape, p: &Past) -> usize
         let bit = if n == shut.f || n == shut.g || n == shut.both {
             barred(t, at16(&t.kids, n * 2) as usize, p.last, p.before)
         } else {
-            by_three(s, m, &tree_spot(t, p, h, n, as_last, on))
+            by_three(s, m, &tree_spot(t, p, h, n, as_last, on), turn(wanted_code, wanted_long, d) == 1)
         };
         let k = if bit { 1 } else { 0 };
         let kid = at16(&t.kids, n * 2 + k) as usize;
@@ -598,9 +605,9 @@ fn down(s: &mut Source<'_>, m: &mut Memory, t: &Shape, p: &Past) -> usize
 }
 
 /// Whether the next byte is the last one again.
-fn again(s: &mut Source<'_>, m: &mut Memory, p: &mut Past) -> bool
+fn again<S: Side>(s: &mut S, m: &mut Memory, p: &mut Past, want: bool) -> bool
     requires { specs.Sane p.old }
-    ensures reads { Reads (specs.again p.old m.old) s.old s.new (result, p.new, m.new) }
+    ensures goes { Goes S-Side.writes (specs.again p.old m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new, m.new) }
     ensures sane { specs.Sane p.new }
 {
     let at = Spot {
@@ -610,7 +617,7 @@ fn again(s: &mut Source<'_>, m: &mut Memory, p: &mut Past) -> bool
         w: SAME_WEIGHTS + p.run * 3,
         r: SAME_REFINED + p.run * 33,
     };
-    let bit = by_two(s, m, &at);
+    let bit = by_two(s, m, &at, want);
     p.same = (p.same * 2 + if bit { 1 } else { 0 }) % 4096;
     if bit && p.run < 31 {
         p.run += 1;
@@ -619,40 +626,40 @@ fn again(s: &mut Source<'_>, m: &mut Memory, p: &mut Past) -> bool
 }
 
 /// Whether it is the one before that.
-fn earlier(s: &mut Source<'_>, m: &mut Memory, p: &mut Past) -> bool
+fn earlier<S: Side>(s: &mut S, m: &mut Memory, p: &mut Past, want: bool) -> bool
     requires { specs.Sane p.old }
-    ensures reads { Reads (specs.earlier p.old m.old) s.old s.new (result, p.new, m.new) }
+    ensures goes { Goes S-Side.writes (specs.earlier p.old m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new, m.new) }
     ensures sane { specs.Sane p.new }
 {
     let at = Spot { a: BEFORE + p.last * 256 + p.before, b: SECONDS + p.second, c: 0, w: BEFORE_WEIGHTS + p.second % 16 * 3, r: 0 };
-    let bit = by_two_only(s, m, &at);
+    let bit = by_two_only(s, m, &at, want);
     p.second = (p.second * 2 + if bit { 1 } else { 0 }) % 256;
     bit
 }
 
 /// A byte that no answer named.
-fn other(s: &mut Source<'_>, m: &mut Memory, tree: &Option<Shape>, p: &Past) -> usize
+fn other<S: Side>(s: &mut S, m: &mut Memory, tree: &Option<Shape>, p: &Past, want: usize) -> usize
     requires { specs.Sane p.now }
-    ensures reads { Reads (specs.other tree.now p.now m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.other tree.now p.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 256 }
 {
     match tree {
-        Some(t) => down(s, m, t, p),
-        None => plainly(s, m, p),
+        Some(t) => down(s, m, t, p, want),
+        None => plainly(s, m, p, want),
     }
 }
 
 /// The next byte.
-fn next(s: &mut Source<'_>, m: &mut Memory, tree: &Option<Shape>, p: &mut Past) -> usize
+fn next<S: Side>(s: &mut S, m: &mut Memory, tree: &Option<Shape>, p: &mut Past, want: usize) -> usize
     requires { specs.Sane p.old }
-    ensures reads { Reads (specs.next tree.now p.old m.old) s.old s.new (result, p.new, m.new) }
+    ensures goes { Goes S-Side.writes (specs.next tree.now p.old m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new, m.new) }
     ensures small { result < 256 }
     ensures sane { specs.Sane p.new }
 {
-    if again(s, m, p) {
+    if again(s, m, p, want == p.last) {
         return p.last;
     }
-    let b = if earlier(s, m, p) { p.before } else { other(s, m, tree, p) };
+    let b = if earlier(s, m, p, want == p.before) { p.before } else { other(s, m, tree, p, want) };
     p.third = p.last;
     p.before = p.last;
     p.last = b;
@@ -671,7 +678,22 @@ pub fn bytes(input: &[u8], n: usize, tree: &Option<Shape>, out: &mut Vec<u8>) ->
         if i % 1024 == 0 && s.over() {
             return false;
         }
-        out.push(next(&mut s, &mut m, tree, &mut p) as u8);
+        out.push(next(&mut s, &mut m, tree, &mut p, 0) as u8);
     }
     !s.over()
+}
+
+/// Writes d. `None` if the tree has no way to one of its bytes.
+pub fn write(d: &[u8], tree: &Option<Shape>) -> Option<Vec<u8>>
+    ensures { (s : List ℕ) → result ≡ Some s → decoded (specs.all (length d.now) tree.now specs.none specs.fresh []) s ≡ Some d.now }
+{
+    let mut t = Target::new();
+    let mut m = fresh();
+    let mut p = Past { last: 0, before: 1, third: 0, run: 0, same: 0, second: 0 };
+    for i in 0..d.len() {
+        if next(&mut t, &mut m, tree, &mut p, d[i] as usize) != d[i] as usize {
+            return None;
+        }
+    }
+    Some(t.finish())
 }

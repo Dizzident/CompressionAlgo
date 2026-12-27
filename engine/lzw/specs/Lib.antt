@@ -1,0 +1,87 @@
+-- LZW packed again. Each function does what the code does, step for step, and what isn't there counts as 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.lists.specs use get
+from Rattle.lzw.types use Blocks, Packer, Strings
+from RattleGenerated.Prelude use None, Option, Some, bit_or
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub byte : Blocks → ℕ → Blocks
+byte b v =
+    cond (eqb b.room 0) (record { out = (b.out ++ [ b.block ]) ++ [ v ]; block = b.block; room = b.block - 1; waiting = b.waiting; count = b.count })
+      (record { out = b.out ++ [ v ]; block = b.block; room = b.room - 1; waiting = b.waiting; count = b.count })
+
+abbrev pub less : Blocks → Blocks
+less b = record { out = b.out; block = b.block; room = b.room; waiting = b.waiting / 256; count = b.count - 8 }
+
+abbrev pub drained : ℕ → Blocks → Blocks
+drained zero b = b
+drained (suc f) b = drained f (cond (leb 8 b.count) (less (byte b (b.waiting % 256))) b)
+
+abbrev pub code : Blocks → ℕ → ℕ → Blocks
+code b c n = drained 3 (record { out = b.out; block = b.block; room = b.room; waiting = bit_or b.waiting (c % 65536 * 2 ^ (b.count % 8) % 2 ^ 32); count = b.count % 8 + n % 16 })
+
+abbrev pub looked : ℕ → List ℕ → ℕ → ℕ → ℕ
+looked zero keys key h = h
+looked (suc f) keys key h = cond (eqb (get keys h) 0 || eqb (get keys h) key) h (looked f keys key ((h + 1) % 16384))
+
+abbrev pub slot : List ℕ → ℕ → ℕ
+slot keys key = looked (length keys) keys key (key * 2654435761 % 4294967296 / 262144)
+
+abbrev pub no_strings : Strings
+no_strings = record { keys = replicate 16384 0; codes = replicate 16384 0 }
+
+abbrev pub send : Packer → Packer
+send p = record { to = code p.to p.prefix p.width; strings = p.strings; prefix = p.prefix; next = p.next; width = p.width; sent = (p.sent + 1) % 2 ^ 64 }
+
+abbrev pub widen : Packer → Packer
+widen p =
+    cond (leb p.next 4096)
+      (record { to = p.to; strings = p.strings; prefix = p.prefix; next = p.next + 1; width = cond (ltb p.width 12 && eqb p.next (2 ^ p.width)) (p.width + 1) p.width; sent = p.sent }) p
+
+abbrev pub noted : Strings → ℕ → ℕ → ℕ → Strings
+noted s h key next = cond (ltb next 4096) (record { keys = set s.keys h key; codes = set s.codes h next }) s
+
+abbrev pub begun : Packer → Strings → ℕ → Packer
+begun p s symbol = record { to = p.to; strings = s; prefix = symbol; next = p.next; width = p.width; sent = p.sent }
+
+abbrev pub afresh : Packer → ℕ → Packer
+afresh p bits = record { to = code p.to (2 ^ bits) p.width; strings = no_strings; prefix = p.prefix; next = 2 ^ bits + 2; width = bits + 1; sent = 0 }
+
+abbrev pub longer : Packer → ℕ → Packer
+longer p prefix = record { to = p.to; strings = p.strings; prefix = prefix; next = p.next; width = p.width; sent = p.sent }
+
+abbrev pub step : Packer → ℕ → ℕ → ℕ → Packer
+step p symbol bits every =
+    let key = p.prefix * 256 + symbol + 1 in
+    let h = slot p.strings.keys key in
+    let q = send p in
+    let r = widen (begun q (noted q.strings h key q.next) symbol) in cond (eqb (get p.strings.keys h) key) (longer p (get p.strings.codes h)) (cond (eqb r.sent every) (afresh r bits) r)
+
+abbrev pub steps : List ℕ → Packer → ℕ → ℕ → ℕ → Packer × Bool
+steps [] p bits every most = (p, true)
+steps (x ∷ l) p bits every most = cond (ltb most (length p.to.out)) (p, false) (steps l (step p x bits every) bits every most)
+
+abbrev pub flushed : Blocks → Bool → Blocks
+flushed b spare = let c = cond (ltb 0 b.count) (byte b (b.waiting % 256)) b in cond spare (byte c 0) c
+
+abbrev pub shortened : Blocks → List ℕ
+shortened b = cond ((ltb 0 b.room && leb b.room b.block) && ltb (b.block - b.room) (length b.out)) (set b.out (length b.out - 1 - (b.block - b.room)) (b.block - b.room)) b.out
+
+abbrev pub ended : Blocks → Bool → ℕ → Option (List ℕ)
+ended b spare most = let c = flushed b spare in cond (ltb most (length c.out)) None (Some (shortened c))
+
+abbrev pub start : ℕ → ℕ → Packer
+start bits block =
+    record { to = code (record { out = []; block = block; room = 0; waiting = 0; count = 0 }) (2 ^ bits) (bits + 1); strings = no_strings; prefix = 0; next = 2 ^ bits + 2; width = bits + 1; sent = 0 }
+
+abbrev pub finish : Packer → ℕ → Bool → ℕ → Option (List ℕ)
+finish p bits spare most = ended (code p.to (2 ^ bits + 1) p.width) spare most
+
+abbrev pub pack : List ℕ → ℕ → ℕ → ℕ → Bool → ℕ → Option (List ℕ)
+pack t bits every block spare most =
+    let all = steps (drop 1 t) (longer (start bits block) (get t 0)) bits every most in
+    cond (ltb 0 (length t)) (cond all.1 (finish (widen (send all.0)) bits spare most) None) (finish (start bits block) bits spare most)

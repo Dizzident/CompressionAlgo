@@ -1,0 +1,408 @@
+-- The other way: `way-back` says that what stands in front comes back as it was written, and `comes-back` that the bytes do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.choices.specs as choices
+from Rattle.choices.specs.Writing use stream-for
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.headers.specs.Writing use within-put
+from Rattle.records.specs use
+    Good, Next, after, column, columns, decided, deciding, follow, get, head, headed, lacking, listed, more, odds, one, rest, shape, shaped, signed, sizes, stepped, stringy, value, way, whole_way, with_before, with_built, with_by,
+    with_columns, with_count, with_field, with_fields, with_head, with_kind, with_kinds, with_len, with_odds, with_order, with_records, with_round, with_shape, with_sizes, with_wide, within, zeros
+from Rattle.records.specs.Columns use Bytes
+from Rattle.records.types use Column, Head, Way
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use length, length-append, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub WORD : ℕ
+WORD = 18446744073709551616
+
+on : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+on x f a e = ap (λ x. follow x f) e
+
+-- ---- lists of numbers
+
+pub puts : List ℕ → List ℕ → List ℕ
+puts [] l = l
+puts (x ∷ xs) l = put x ++ puts xs l
+
+pub puts-append : (xs l tail : List ℕ) → puts xs l ++ tail ≡ puts xs (l ++ tail)
+unfolding puts
+puts-append [] l tail = refl
+puts-append (x ∷ xs) l tail = append_assoc (put x) (puts xs l) tail ∙ ap (λ r. put x ++ r) (puts-append xs l tail)
+
+sizes-back : (xs all l : List ℕ) → Bytes xs → sizes (length xs) all (puts xs l) ≡ Some (all ++ xs, l)
+unfolding sizes puts
+sizes-back [] all l small = ap (λ a. Some (a, l)) (sym (append-nil all))
+sizes-back (x ∷ xs) all l small =
+    on (within 0 255 (put x ++ puts xs l)) (λ (x : ℕ × List ℕ). sizes (length xs) (all ++ [ x.0 ]) x.1) (x, puts xs l) (within-put 0 255 x (puts xs l) omega (omega small.0) (omega small.0))
+      ∙ sizes-back xs (all ++ [ x ]) l small.1 ∙ ap (λ a. Some (a, l)) (append_assoc all [ x ] xs)
+
+-- What a place of zeros gets, behind what is done.
+set-there : (done' : List ℕ) (x y : ℕ) (l : List ℕ) → set (done' ++ (y ∷ l)) (length done') x ≡ done' ++ (x ∷ l)
+set-there [] x y l = refl
+set-there (z ∷ done') x y l = ap (λ r. z ∷ r) (set-there done' x y l)
+
+zeros-more : (n : ℕ) → zeros (suc n) ≡ 0 ∷ zeros n
+unfolding replicate
+zeros-more n = refl
+
+zeros-none : zeros 0 ≡ []
+unfolding replicate
+zeros-none = refl
+
+-- For each first byte whose records lack something: the byte, and how much.
+pub pairs_of : ℕ → List ℕ → List (ℕ × ℕ)
+pairs_of b [] = []
+pairs_of b (x ∷ l) = cond (eqb x 0) (pairs_of (b + 1) l) ((b, x) ∷ pairs_of (b + 1) l)
+
+pub put_pairs : List (ℕ × ℕ) → List ℕ → List ℕ
+put_pairs [] l = l
+put_pairs (x ∷ xs) l = put x.0 ++ (put x.1 ++ put_pairs xs l)
+
+pub put_pairs-append : (xs : List (ℕ × ℕ)) (l tail : List ℕ) → put_pairs xs l ++ tail ≡ put_pairs xs (l ++ tail)
+unfolding put_pairs
+put_pairs-append [] l tail = refl
+put_pairs-append (x ∷ xs) l tail =
+    append_assoc (put x.0) (put x.1 ++ put_pairs xs l) tail ∙ ap (λ r. put x.0 ++ r) (append_assoc (put x.1) (put_pairs xs l) tail ∙ ap (λ r. put x.1 ++ r) (put_pairs-append xs l tail))
+
+lacking-back : (l done' rest' : List ℕ) → Bytes l → length done' + length l ≤ 256 →
+    lacking (length (pairs_of (length done') l)) (done' ++ zeros (length l)) (put_pairs (pairs_of (length done') l) rest') ≡ Some (done' ++ l, rest')
+unfolding lacking pairs_of put_pairs
+lacking-back [] done' rest' small few = ap (λ z. Some (done' ++ z, rest')) zeros-none
+lacking-back (x ∷ l) done' rest' small few = go (eqb x 0) refl (lacking-back l (done' ++ [ x ]) rest' small.1 (omega (few, length-append done' [ x ])))
+  where
+    at : ℕ
+    at = length done'
+    ps : List (ℕ × ℕ)
+    ps = pairs_of (at + 1) l
+    next : ℕ
+    next = length ps
+    moved : (y : ℕ) → (done' ++ [ y ]) ++ zeros (length l) ≡ done' ++ (y ∷ zeros (length l))
+    moved y = append_assoc done' [ y ] (zeros (length l))
+    size : length (done' ++ [ x ]) ≡ at + 1
+    size = length-append done' [ x ]
+    go : (b : Bool) → eqb x 0 ≡ b →
+        lacking (length (pairs_of (length (done' ++ [ x ])) l)) ((done' ++ [ x ]) ++ zeros (length l)) (put_pairs (pairs_of (length (done' ++ [ x ])) l) rest') ≡ Some ((done' ++ [ x ]) ++ l, rest') →
+        lacking (length (cond b ps ((at, x) ∷ ps))) (done' ++ zeros (suc (length l))) (put_pairs (cond b ps ((at, x) ∷ ps)) rest') ≡ Some (done' ++ (x ∷ l), rest')
+    go true is ih =
+        let none : x ≡ 0 = (eqb-eq-true_iff x 0).0 is in
+        ap (λ z. lacking next (done' ++ z) (put_pairs ps rest')) (zeros-more (length l) ∙ ap (λ y. y ∷ zeros (length l)) (sym none))
+          ∙ ap (λ a. lacking next a (put_pairs ps rest')) (sym (moved x)) ∙ ap (λ k. lacking (length (pairs_of k l)) ((done' ++ [ x ]) ++ zeros (length l)) (put_pairs (pairs_of k l) rest')) (sym size)
+          ∙ ih ∙ ap (λ a. Some (a, rest')) (append_assoc done' [ x ] l)
+    go false is ih =
+        let r = put_pairs ps rest' in
+        let all = done' ++ zeros (suc (length l)) in
+        let second : ℕ → ℕ × List ℕ → Next (List ℕ) = λ b d. lacking next (set all b (d.0 % 256)) d.1 in
+        let same : x % 256 ≡ x = omega small.0 in
+        on (within 0 255 (put at ++ (put x ++ r))) (λ (b : ℕ × List ℕ). follow (within 0 255 b.1) (second b.0)) (at, put x ++ r) (within-put 0 255 at (put x ++ r) omega (omega few) (omega few))
+          ∙ on (within 0 255 (put x ++ r)) (second at) (x, r) (within-put 0 255 x r omega (omega small.0) (omega small.0))
+          ∙ ap (λ y. lacking next (set all at y) r) same
+          ∙ ap (λ z. lacking next (set (done' ++ z) at x) r) (zeros-more (length l)) ∙ ap (λ a. lacking next a r) (set-there done' x 0 (zeros (length l)) ∙ sym (moved x))
+          ∙ ap (λ k. lacking (length (pairs_of k l)) ((done' ++ [ x ]) ++ zeros (length l)) (put_pairs (pairs_of k l) rest')) (sym size)
+          ∙ ih ∙ ap (λ a. Some (a, rest')) (append_assoc done' [ x ] l)
+
+-- How far each odd record is behind the one before it.
+pub gaps_of : ℕ → List ℕ → List ℕ
+gaps_of since [] = []
+gaps_of since (x ∷ l) = cond (eqb x 1) (since ∷ gaps_of 1 l) (gaps_of (since + 1) l)
+
+abbrev pub Flags : List ℕ → Type 0
+Flags [] = ⊤
+Flags (x ∷ l) = (x < 2) × Flags l
+
+odds-back : (l done' : List ℕ) (records last since : ℕ) (rest' : List ℕ) → Flags l → last + since ≡ length done' → records ≡ length done' + length l → records < WORD →
+    odds (length (gaps_of since l)) records last (done' ++ zeros (length l)) (puts (gaps_of since l) rest') ≡ Some (done' ++ l, rest')
+unfolding odds gaps_of puts
+odds-back [] done' records last since rest' flags at size few = ap (λ z. Some (done' ++ z, rest')) zeros-none
+odds-back (x ∷ l) done' records last since rest' flags at size few =
+    go (eqb x 1) refl
+      (λ last since at. odds-back l (done' ++ [ x ]) records last since rest' flags.1 (at ∙ sym (length-append done' [ x ])) (omega (size, length-append done' [ x ])) few)
+  where
+    moved : (y : ℕ) → (done' ++ [ y ]) ++ zeros (length l) ≡ done' ++ (y ∷ zeros (length l))
+    moved y = append_assoc done' [ y ] (zeros (length l))
+    go : (b : Bool) → eqb x 1 ≡ b →
+        ((last since : ℕ) → last + since ≡ length done' + 1 →
+          odds (length (gaps_of since l)) records last ((done' ++ [ x ]) ++ zeros (length l)) (puts (gaps_of since l) rest') ≡ Some ((done' ++ [ x ]) ++ l, rest')) →
+        odds (length (cond b (since ∷ gaps_of 1 l) (gaps_of (since + 1) l))) records last (done' ++ zeros (suc (length l))) (puts (cond b (since ∷ gaps_of 1 l) (gaps_of (since + 1) l)) rest') ≡ Some (done' ++ (x ∷ l), rest')
+    go true is ih =
+        let gs = gaps_of 1 l in
+        let r = puts gs rest' in
+        let all = done' ++ zeros (suc (length l)) in
+        let yes : x ≡ 1 = (eqb-eq-true_iff x 1).0 is in
+        on (within 0 (records - last - 1) (put since ++ r)) (λ (g : ℕ × List ℕ). odds (length gs) records (last + g.0) (set all (last + g.0) 1) g.1) (since, r)
+            (within-put 0 (records - last - 1) since r omega (omega (at, size)) (omega (at, size, few)))
+          ∙ ap (λ k. odds (length gs) records (last + since) (set all k 1) r) at ∙ ap (λ z. odds (length gs) records (last + since) (set (done' ++ z) (length done') 1) r) (zeros-more (length l))
+          ∙ ap (λ a. odds (length gs) records (last + since) a r) (set-there done' 1 0 (zeros (length l)) ∙ ap (λ y. done' ++ (y ∷ zeros (length l))) (sym yes) ∙ sym (moved x))
+          ∙ ih (last + since) 1 (omega at) ∙ ap (λ a. Some (a, rest')) (append_assoc done' [ x ] l)
+    go false is ih =
+        let no' : x ≡ 0 = omega ((eqb-eq-false_iff x 1).0 is, flags.0) in
+        ap (λ z. odds (length (gaps_of (since + 1) l)) records last (done' ++ z) (puts (gaps_of (since + 1) l) rest')) (zeros-more (length l) ∙ ap (λ y. y ∷ zeros (length l)) (sym no'))
+          ∙ ap (λ a. odds (length (gaps_of (since + 1) l)) records last a (puts (gaps_of (since + 1) l) rest')) (sym (moved x)) ∙ ih last (since + 1) (omega at) ∙ ap (λ a. Some (a, rest')) (append_assoc done' [ x ] l)
+
+-- ---- a column
+
+-- A number that may be below 0, as one that isn't.
+pub zigzag : ℕ → ℕ
+zigzag v = cond (ltb v 9223372036854775808) (2 * v) (2 * (18446744073709551615 - v) + 1)
+
+zigzag-back : (v : ℕ) → v < WORD → (signed (zigzag v) ≡ v) × (zigzag v < WORD)
+unfolding zigzag
+zigzag-back v lt = grind
+
+pub put_if : Bool → List ℕ → List ℕ → List ℕ
+put_if true a l = a ++ l
+put_if false a l = l
+
+pub put_if-append : (b : Bool) (a l tail : List ℕ) → put_if b a l ++ tail ≡ put_if b a (l ++ tail)
+unfolding put_if
+put_if-append true a l tail = append_assoc a l tail
+put_if-append false a l tail = refl
+
+abbrev pub worded : ℕ → Bool
+worded kind = eqb kind 1 || eqb kind 2
+
+-- `off` is where the field stands in the record, which only the packer knows of.
+pub put_column : Column → ℕ → List ℕ → List ℕ
+put_column c off l =
+    put c.kind ++ (put c.field ++ (put off ++ (put c.len ++ put_if (worded c.kind) (put c.count) (put_if (eqb c.kind 2) (put c.by) (put_if (eqb c.kind 3) (put (zigzag c.step) ++ put (zigzag c.from)) l)))))
+
+pub put_column-append : (c : Column) (off : ℕ) (l tail : List ℕ) → put_column c off l ++ tail ≡ put_column c off (l ++ tail)
+unfolding put_column
+put_column-append c off l tail =
+    let numbers = put (zigzag c.step) ++ put (zigzag c.from) in
+    let l3 = put_if (eqb c.kind 3) numbers l in
+    let l2 = put_if (eqb c.kind 2) (put c.by) l3 in
+    let l1 = put_if (worded c.kind) (put c.count) l2 in
+    let e3 : l3 ++ tail ≡ put_if (eqb c.kind 3) numbers (l ++ tail) = put_if-append (eqb c.kind 3) numbers l tail in
+    let e2 : l2 ++ tail ≡ put_if (eqb c.kind 2) (put c.by) (put_if (eqb c.kind 3) numbers (l ++ tail)) = put_if-append (eqb c.kind 2) (put c.by) l3 tail ∙ ap (put_if (eqb c.kind 2) (put c.by)) e3 in
+    let e1 = put_if-append (worded c.kind) (put c.count) l2 tail ∙ ap (put_if (worded c.kind) (put c.count)) e2 in
+    append_assoc (put c.kind) (put c.field ++ (put off ++ (put c.len ++ l1))) tail
+      ∙ ap (λ r. put c.kind ++ r)
+          (append_assoc (put c.field) (put off ++ (put c.len ++ l1)) tail
+            ∙ ap (λ r. put c.field ++ r) (append_assoc (put off) (put c.len ++ l1) tail ∙ ap (λ r. put off ++ r) (append_assoc (put c.len) l1 tail ∙ ap (λ r. put c.len ++ r) e1)))
+
+abbrev pub If : Bool → Type 0 → Type 0 → Type 0
+If true A B = A
+If false A B = B
+
+-- What a packer may write as the next column behind those in `had`.
+abbrev pub Proper : List ℕ → List Column → Column → Type 0
+Proper fields had c =
+    (c.kind ≤ 4) × (c.field ≤ length fields) × (c.len ≤ 255) × ((stringy fields c.field && (eqb c.kind 0 || eqb c.kind 3)) ≡ false)
+      × If (worded c.kind) ((1 ≤ c.count) × (c.count ≤ 255)) (c.count ≡ 0)
+      × If (eqb c.kind 2) ((c.by < length had) × (c.by ≤ 255) × ((column had c.by).kind ≡ 1)) (c.by ≡ 0)
+      × If (eqb c.kind 3) ((c.step < WORD) × (c.from < WORD)) ((c.step ≡ 0) × (c.from ≡ 0))
+
+listed-back : (kind count : ℕ) (l : List ℕ) → If (worded kind) ((1 ≤ count) × (count ≤ 255)) (count ≡ 0) → listed kind (put_if (worded kind) (put count) l) ≡ Some (count, l)
+unfolding listed put_if
+listed-back kind count l fits = go (worded kind) fits
+  where
+    go : (b : Bool) → If b ((1 ≤ count) × (count ≤ 255)) (count ≡ 0) → cond b (within 1 255 (put_if b (put count) l)) (Some (0, put_if b (put count) l)) ≡ Some (count, l)
+    go true fits = within-put 1 255 count l fits.0 fits.1 (omega fits.1)
+    go false none = ap (λ c. Some (c, l)) (sym none)
+
+decided-back : (kind by : ℕ) (had : List Column) (l : List ℕ) → If (eqb kind 2) ((by < length had) × (by ≤ 255) × ((column had by).kind ≡ 1)) (by ≡ 0) →
+    decided kind had (put_if (eqb kind 2) (put by) l) ≡ Some (by, l)
+unfolding decided put_if
+decided-back kind by had l fits = go (eqb kind 2) fits
+  where
+    most : ℕ
+    most = cond (ltb (length had - 1) 255) (length had - 1) 255
+    go : (b : Bool) → If b ((by < length had) × (by ≤ 255) × ((column had by).kind ≡ 1)) (by ≡ 0) →
+        cond b (cond (eqb (length had) 0) None (follow (within 0 most (put_if b (put by) l)) (deciding had))) (Some (0, put_if b (put by) l)) ≡ Some (by, l)
+    go true fits =
+        let some : eqb (length had) 0 ≡ false = (eqb-eq-false_iff (length had) 0).1 (λ e. omega (e, fits.0)) in
+        let le : by ≤ most = grind only (fits.0, fits.1) in
+        ap (λ b. cond b None (follow (within 0 most (put by ++ l)) (deciding had))) some
+          ∙ on (within 0 most (put by ++ l)) (deciding had) (by, l) (within-put 0 most by l omega le (omega fits.1))
+          ∙ ap (λ b. Rattle.headers.specs.when b (Some (by, l))) ((eqb-eq-true_iff (column had by).kind 1).1 fits.2)
+    go false none = ap (λ c. Some (c, l)) (sym none)
+
+steps_read : Bool → List ℕ → (ℕ × ℕ) × List ℕ
+steps_read b r = cond b ((signed (value r), signed (value (after r))), after (after r)) ((0, 0), r)
+
+stepped-back : (kind step from' : ℕ) (l : List ℕ) → If (eqb kind 3) ((step < WORD) × (from' < WORD)) ((step ≡ 0) × (from' ≡ 0)) →
+    stepped kind (put_if (eqb kind 3) (put (zigzag step) ++ put (zigzag from')) l) ≡ ((step, from'), l)
+unfolding stepped put_if steps_read
+stepped-back kind step from' l fits = go (eqb kind 3) fits
+  where
+    go : (b : Bool) → If b ((step < WORD) × (from' < WORD)) ((step ≡ 0) × (from' ≡ 0)) →
+        steps_read b (put_if b (put (zigzag step) ++ put (zigzag from')) l) ≡ ((step, from'), l)
+    go true fits =
+        let a = zigzag-back step fits.0 in
+        let b = zigzag-back from' fits.1 in
+        let r2 = put (zigzag from') ++ l in
+        let is : (put (zigzag step) ++ put (zigzag from')) ++ l ≡ put (zigzag step) ++ r2 = append_assoc (put (zigzag step)) (put (zigzag from')) l in
+        let all : List ℕ → (ℕ × ℕ) × List ℕ = λ r. ((signed (value r), signed (value (after r))), after (after r)) in
+        let next : after (put (zigzag step) ++ r2) ≡ r2 = after-put (zigzag step) r2 a.1 in
+        ap all is ∙ ap (λ v. ((signed v, signed (value (after (put (zigzag step) ++ r2)))), after (after (put (zigzag step) ++ r2)))) (value-put (zigzag step) r2 a.1)
+          ∙ ap (λ r. ((signed (zigzag step), signed (value r)), after r)) next ∙ ap (λ v. ((v, signed (value r2)), after r2)) a.0
+          ∙ ap (λ v. ((step, signed v), after r2)) (value-put (zigzag from') l b.1) ∙ ap (λ v. ((step, v), after r2)) b.0 ∙ ap (λ r. ((step, from'), r)) (after-put (zigzag from') l b.1)
+    go false none = ap (λ s. ((s, 0), l)) (sym none.0) ∙ ap (λ f. ((step, f), l)) (sym none.1)
+
+one-back : (fields : List ℕ) (had : List Column) (c : Column) (off : ℕ) (l : List ℕ) → off < WORD → length fields < WORD → Proper fields had c → one fields had (put_column c off l) ≡ Some (c, l)
+unfolding one rest put_column
+one-back fields had c off l small many fits =
+    let l5 = put_if (eqb c.kind 3) (put (zigzag c.step) ++ put (zigzag c.from)) l in
+    let l4 = put_if (eqb c.kind 2) (put c.by) l5 in
+    let l3 = put_if (worded c.kind) (put c.count) l4 in
+    let l2 = put c.len ++ l3 in
+    let l1 = put off ++ l2 in
+    let l0 = put c.field ++ l1 in
+    on (within 0 4 (put c.kind ++ l0)) (with_kind fields had) (c.kind, l0) (within-put 0 4 c.kind l0 omega fits.0 (omega fits.0))
+      ∙ on (within 0 (length fields) l0) (with_field fields had c.kind) (c.field, l1) (within-put 0 (length fields) c.field l1 omega fits.1 (omega (fits.1, many)))
+      ∙ ap (λ r. follow (within 0 255 r) (with_len fields had c.kind c.field)) (after-put off l2 small)
+      ∙ on (within 0 255 l2) (with_len fields had c.kind c.field) (c.len, l3) (within-put 0 255 c.len l3 omega fits.2 (omega fits.2))
+      ∙ ap (λ b. cond b None (rest had c.kind c.field c.len l3)) fits.3
+      ∙ on (listed c.kind l3) (with_count had c.kind c.field c.len) (c.count, l4) (listed-back c.kind c.count l4 fits.4)
+      ∙ on (decided c.kind had l4) (with_by c.kind c.field c.len c.count) (c.by, l5) (decided-back c.kind c.by had l5 fits.5)
+      ∙ ap (Rattle.records.specs.made c.kind c.field c.len c.count c.by) (stepped-back c.kind c.step c.from l fits.6)
+
+pub put_columns : List Column → List ℕ → List ℕ → List ℕ
+put_columns [] offs l = l
+put_columns (c ∷ cs) offs l = put_column c (get offs 0) (put_columns cs (native.List.drop 1 offs) l)
+
+pub put_columns-append : (cs : List Column) (offs l tail : List ℕ) → put_columns cs offs l ++ tail ≡ put_columns cs offs (l ++ tail)
+unfolding put_columns
+put_columns-append [] offs l tail = refl
+put_columns-append (c ∷ cs) offs l tail =
+    put_column-append c (get offs 0) (put_columns cs (native.List.drop 1 offs) l) tail ∙ ap (put_column c (get offs 0)) (put_columns-append cs (native.List.drop 1 offs) l tail)
+
+abbrev pub AllProper : List ℕ → List Column → List Column → Type 0
+AllProper fields had [] = ⊤
+AllProper fields had (c ∷ cs) = Proper fields had c × AllProper fields (had ++ [ c ]) cs
+
+-- How many bytes a record has in the planes.
+abbrev pub wide_of : List Column → ℕ
+wide_of [] = 0
+wide_of (c ∷ cs) = more c.kind + wide_of cs
+
+columns-back : (cs had : List Column) (fields : List ℕ) (built most taken : ℕ) (offs l : List ℕ) → ((i : ℕ) → get offs i < WORD) → length fields < WORD → AllProper fields had cs → (taken + wide_of cs) * built ≤ most →
+    columns (length cs) fields built most taken had (put_columns cs offs l) ≡ Some (had ++ cs, l)
+unfolding columns put_columns
+columns-back [] had fields built most taken offs l low many fits le = ap (λ a. Some (a, l)) (sym (append-nil had))
+columns-back (c ∷ cs) had fields built most taken offs l low many fits le =
+    let r = put_columns cs (native.List.drop 1 offs) l in
+    let now = taken + more c.kind in
+    let next : Column × List ℕ → Next (List Column) = λ c. cond (leb ((taken + more c.0.kind) * built) most) (columns (length cs) fields built most (taken + more c.0.kind) (had ++ [ c.0 ]) c.1) None in
+    let less : now * built ≤ (taken + (more c.kind + wide_of cs)) * built = native.Nat.mul-le-mul_right built omega in
+    let same : (taken + (more c.kind + wide_of cs)) * built ≡ (now + wide_of cs) * built = ap (λ k. k * built) (let e : taken + (more c.kind + wide_of cs) ≡ now + wide_of cs = omega in e) in
+    on (one fields had (put_column c (get offs 0) r)) next (c, r) (one-back fields had c (get offs 0) r (low 0) many fits.0)
+      ∙ ap (λ b. cond b (columns (length cs) fields built most now (had ++ [ c ]) r) None) ((leb-eq-true_iff (now * built) most).1 (omega (less, le)))
+      ∙ columns-back cs (had ++ [ c ]) fields built most now (native.List.drop 1 offs) l (λ i. subst (λ x. x < WORD) (dropped offs i) (low (suc i))) many fits.1 (omega (same, le))
+      ∙ ap (λ a. Some (a, l)) (append_assoc had [ c ] cs)
+  where
+    dropped : (offs : List ℕ) (i : ℕ) → get offs (suc i) ≡ get (native.List.drop 1 offs) i
+    dropped [] i = refl
+    dropped (x ∷ offs) i = refl
+
+-- ---- all that stands in front
+
+pub put_way : Way → List ℕ → List ℕ → List ℕ
+put_way t offs l =
+    let ps = pairs_of 0 t.lacks in
+    put t.head.before ++ (put t.head.wide ++ (put (cond t.head.big 1 0) ++ (put t.head.round ++ (put t.head.less ++ (put (length t.fields)
+      ++ puts t.fields (put (length ps) ++ put_pairs ps (put (length t.odd) ++ (put t.built ++ puts (gaps_of 0 t.odd) (put (length t.columns) ++ put_columns t.columns offs l)))))))))
+
+pub put_way-append : (t : Way) (offs l tail : List ℕ) → put_way t offs l ++ tail ≡ put_way t offs (l ++ tail)
+unfolding put_way
+put_way-append t offs l tail =
+    let ps = pairs_of 0 t.lacks in
+    let gs = gaps_of 0 t.odd in
+    let r6 = put (length t.columns) ++ put_columns t.columns offs l in
+    let r5 = puts gs r6 in
+    let r4 = put t.built ++ r5 in
+    let r3 = put (length t.odd) ++ r4 in
+    let r2 = put_pairs ps r3 in
+    let r1 = put (length ps) ++ r2 in
+    let r0 = puts t.fields r1 in
+    let on' : (v : ℕ) (r s : List ℕ) → r ++ tail ≡ s → (put v ++ r) ++ tail ≡ put v ++ s = λ v r s e. append_assoc (put v) r tail ∙ ap (λ x. put v ++ x) e in
+    let e6 = on' (length t.columns) (put_columns t.columns offs l) _ (put_columns-append t.columns offs l tail) in
+    let e5 = puts-append gs r6 tail ∙ ap (puts gs) e6 in
+    let e3 = on' (length t.odd) r4 _ (on' t.built r5 _ e5) in
+    let e1 = on' (length ps) r2 _ (put_pairs-append ps r3 tail ∙ ap (put_pairs ps) e3) in
+    let e0 = puts-append t.fields r1 tail ∙ ap (puts t.fields) e1 in
+    on' t.head.before _ _ (on' t.head.wide _ _ (on' (cond t.head.big 1 0) _ _ (on' t.head.round _ _ (on' t.head.less _ _ (on' (length t.fields) r0 _ e0)))))
+
+-- What a packer may say of records in n bytes.
+abbrev pub Sayable : ℕ → Way → List ℕ → Type 0
+Sayable n t offs =
+    Good t.head × (length t.fields ≤ 96) × Bytes t.fields × (length t.lacks ≡ 256) × Bytes t.lacks × (length t.odd ≤ n) × Flags t.odd × (t.built + length (gaps_of 0 t.odd) ≡ length t.odd)
+      × (length t.columns ≤ 512) × AllProper t.fields [] t.columns × (wide_of t.columns * t.built ≤ n + 4 * length t.odd) × ((i : ℕ) → get offs i < WORD)
+
+head-back : (h : Head) (l : List ℕ) → Good h → head (put h.before ++ (put h.wide ++ (put (cond h.big 1 0) ++ (put h.round ++ (put h.less ++ l))))) ≡ Some (h, l)
+unfolding head
+head-back h l good =
+    let l4 = put h.less ++ l in
+    let l3 = put h.round ++ l4 in
+    let l2 = put (cond h.big 1 0) ++ l3 in
+    let l1 = put h.wide ++ l2 in
+    on (within 1 4 (put h.before ++ l1)) with_before (h.before, l1) (within-put 1 4 h.before l1 good.0 good.1 (omega good.1))
+      ∙ on (within 1 3 l1) (with_wide h.before) (h.wide, l2) (within-put 1 3 h.wide l2 good.2 good.3 (omega good.3))
+      ∙ on (within 0 1 l2) (with_order h.before h.wide) (cond h.big 1 0, l3) (within-put 0 1 (cond h.big 1 0) l3 omega (flag h.big) (omega (flag h.big)))
+      ∙ on (within 1 8 l3) (with_round h.before h.wide (cond h.big 1 0)) (h.round, l4) (within-put 1 8 h.round l4 good.4 good.5 (omega good.5))
+      ∙ on (within 0 63 l4) (headed h.before h.wide (cond h.big 1 0) h.round) (h.less, l) (within-put 0 63 h.less l omega good.6 (omega good.6))
+      ∙ ap (λ b. Some (record { before = h.before; wide = h.wide; big = b; round = h.round; less = h.less }, l)) (told h.big)
+  where
+    flag : (b : Bool) → cond b 1 0 ≤ 1
+    flag true = omega
+    flag false = omega
+    told : (b : Bool) → eqb (cond b 1 0) 1 ≡ b
+    told true = refl
+    told false = refl
+
+pairs-few : (b : ℕ) (l : List ℕ) → length (pairs_of b l) ≤ length l
+unfolding pairs_of
+pairs-few b [] = omega
+pairs-few b (x ∷ l) = go (eqb x 0) (pairs-few (b + 1) l)
+  where
+    go : (c : Bool) → length (pairs_of (b + 1) l) ≤ length l → length (cond c (pairs_of (b + 1) l) ((b, x) ∷ pairs_of (b + 1) l)) ≤ suc (length l)
+    go true le = omega le
+    go false le = omega le
+
+puts-long : (xs l : List ℕ) → length xs ≤ length (puts xs l)
+unfolding puts
+puts-long [] l = omega
+puts-long (x ∷ xs) l = omega (puts-long xs l, length-append (put x) (puts xs l), Rattle.blocks.specs.Writing.put-some x)
+
+pub way-back : (n : ℕ) (t : Way) (offs l : List ℕ) → n ≤ 1073741824 → Sayable n t offs → way n (put_way t offs l) ≡ Some (t, l)
+unfolding way shape put_way
+way-back n t offs l small (good, fields, few, long, bytes, records, flags, split, many, proper, room, low) =
+    let ps = pairs_of 0 t.lacks in
+    let gs = gaps_of 0 t.odd in
+    let m = length t.odd in
+    let r7 = put_columns t.columns offs l in
+    let r6 = put (length t.columns) ++ r7 in
+    let r5 = puts gs r6 in
+    let r4 = put t.built ++ r5 in
+    let r3 = put m ++ r4 in
+    let r2 = put_pairs ps r3 in
+    let r1 = put (length ps) ++ r2 in
+    let r0 = put (length t.fields) ++ puts t.fields r1 in
+    let all = put_way t offs l in
+    let s : Rattle.records.specs.Shape = (t.head, t.fields, t.lacks) in
+    let pairs : length ps ≤ 256 = omega (pairs-few 0 t.lacks, long) in
+    let sizes_are = sizes-back t.fields [] r1 few in
+    let start' : zeros 256 ≡ zeros (length t.lacks) = ap zeros (sym long) in
+    let lacks_are : lacking (length ps) (zeros 256) r2 ≡ Some (t.lacks, r3) = ap (λ z. lacking (length ps) z r2) start' ∙ lacking-back t.lacks [] r3 bytes (omega long) in
+    let count : length gs ≡ m - t.built = omega split in
+    let odds_are : odds (m - t.built) m 0 (zeros m) r5 ≡ Some (t.odd, r6) = ap (λ k. odds k m 0 (zeros m) r5) (sym count) ∙ odds-back t.odd [] m 0 0 r6 flags refl omega (omega (records, small)) in
+    let there : leb (m - t.built) (length r5) ≡ true = (leb-eq-true_iff (m - t.built) (length r5)).1 (omega (puts-long gs r6, count)) in
+    let shaped' : shape all ≡ Some (s, r3) =
+          on (head all) with_head (t.head, r0) (head-back t.head r0 good)
+            ∙ on (within 0 96 r0) (with_sizes t.head) (length t.fields, puts t.fields r1) (within-put 0 96 (length t.fields) (puts t.fields r1) omega fields (omega fields))
+            ∙ on (sizes (length t.fields) [] (puts t.fields r1)) (with_fields t.head) (t.fields, r1) sizes_are
+            ∙ on (within 0 256 r1) (with_kinds t.head t.fields) (length ps, r2) (within-put 0 256 (length ps) r2 omega pairs (omega pairs))
+            ∙ on (lacking (length ps) (zeros 256) r2) (shaped t.head t.fields) (t.lacks, r3) lacks_are in
+    on (shape all) (with_shape n) (s, r3) shaped'
+      ∙ on (within 0 n r3) (with_records n s) (m, r4) (within-put 0 n m r4 omega records (omega (records, small)))
+      ∙ on (within 0 m r4) (with_built n s m) (t.built, r5) (within-put 0 m t.built r5 omega (omega split) (omega (split, records, small)))
+      ∙ ap (λ b. cond b (follow (odds (m - t.built) m 0 (zeros m) r5) (with_odds n s m t.built)) None) there
+      ∙ on (odds (m - t.built) m 0 (zeros m) r5) (with_odds n s m t.built) (t.odd, r6) odds_are
+      ∙ on (within 0 512 r6) (with_columns n s m t.built t.odd) (length t.columns, r7) (within-put 0 512 (length t.columns) r7 omega many (omega many))
+      ∙ on (columns (length t.columns) t.fields t.built (n + 4 * m) 0 [] r7) (whole_way s t.odd t.built) (t.columns, l)
+          (columns-back t.columns [] t.fields t.built (n + 4 * m) 0 offs l low (omega fields) proper (subst (λ k. k * t.built ≤ n + 4 * m) (let e : wide_of t.columns ≡ 0 + wide_of t.columns = omega in e) room))

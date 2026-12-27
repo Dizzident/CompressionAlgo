@@ -8,14 +8,14 @@
 
 mod curves;
 
-use choices::Source;
 use curves::{RATE, SLOPE, START};
+use mirror::Side;
 use numbers::{adapt, p_of, size};
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
 
 ghost { from native.List use replicate };
-ghost { from Rattle.choices.specs use Reads };
+ghost { from Rattle.mirror.specs use Goes };
 
 // ---- floats
 
@@ -364,24 +364,24 @@ fn first(t: &Step) -> Spot
     Spot { k: 1, lo: 0, a: t.low, c: t.high }
 }
 
-/// Decodes four bits.
-fn walked(x: &Pixels, s: &mut Source<'_>, q: &Frame, t: &Step) -> Trail
+/// Four bits. A packer wants the lowest four of `want`.
+fn walked<S: Side>(x: &Pixels, s: &mut S, q: &Frame, t: &Step, want: u32) -> Trail
     requires { specs.Within x.now t.now }
-    ensures reads { Reads (specs.walked x.now q.now t.now) s.old s.new result }
+    ensures goes { Goes S-Side.writes (specs.walked x.now q.now t.now) (S-Side.spot s.old) (S-Side.spot s.new) result }
     ensures spots { specs.Spots result }
 {
     let s0 = first(t);
     let v0 = look(x, q, t, &s0, 0);
-    let b0 = s.bit(v0.odds);
+    let b0 = s.bit(v0.odds, want >> 3 & 1 == 1);
     let s1 = next(&s0, &v0, 0, b0);
     let v1 = look(x, q, t, &s1, 1);
-    let b1 = s.bit(v1.odds);
+    let b1 = s.bit(v1.odds, want >> 2 & 1 == 1);
     let s2 = next(&s1, &v1, 1, b1);
     let v2 = look(x, q, t, &s2, 2);
-    let b2 = s.bit(v2.odds);
+    let b2 = s.bit(v2.odds, want >> 1 & 1 == 1);
     let s3 = next(&s2, &v2, 2, b2);
     let v3 = look(x, q, t, &s3, 3);
-    let b3 = s.bit(v3.odds);
+    let b3 = s.bit(v3.odds, want & 1 == 1);
     let end = next(&s3, &v3, 3, b3);
     let w = Trail { s: s0, v: v0, b: b0, s1, v1, b1, s2, v2, b2, s3, v3, b3, end };
     prove! { w ≡ specs.trail x.now q.now t.now b0 b1 b2 b3 };
@@ -426,14 +426,14 @@ fn learn(x: &mut Pixels, t: &Step, w: &Trail)
     teach(x, t, &w.s3, &w.v3, 3, w.b3);
 }
 
-/// Decodes four bits of a value, and learns from them. It gives them, and what lies below the cuts on both sides of them.
-fn half(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, t: &Step) -> Spot
+/// Four bits of a value. All that foretold them learns. Gives them, and what lies below the cuts on both sides of them.
+fn half<S: Side>(x: &mut Pixels, s: &mut S, q: &Frame, t: &Step, want: u32) -> Spot
     requires { specs.Within x.old t.now × (t.now.most < 16) }
-    ensures reads { Reads (specs.half x.old q.now t.now) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.half x.old q.now t.now) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures below { result.lo ≤ t.now.most }
     ensures same { specs.Same x.old x.new }
 {
-    let w = walked(x, s, q, t);
+    let w = walked(x, s, q, t, want);
     let w = if w.end.lo > t.most { led(x, q, t, t.most) } else { w }; // only if it is damaged
     learn(x, t, &w);
     w.end
@@ -473,12 +473,13 @@ fn step(x: &Pixels, way: usize, pred: u32, place: usize, size: u32, base: u32, m
     }
 }
 
-/// Decodes the last n times four bits of a value that begins with `at`.
-fn tail(
-    x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32, n: usize, row: usize, at: u32, low: MaybeNan<f32>, high: MaybeNan<f32>,
+/// The last n times four bits of a value that begins with `at`.
+fn tail<S: Side>(
+    x: &mut Pixels, s: &mut S, q: &Frame, act: usize, pred: u32, n: usize, row: usize, at: u32, low: MaybeNan<f32>, high: MaybeNan<f32>,
+    want: u32,
 ) -> u32
     requires { (act < 40) × (pred ≤ x.old.hi) × (n ≤ x.old.steps) × (row ≡ specs.starts (x.old.steps - n)) × (at ≤ x.old.hi / 2 ^ (4 * n)) }
-    ensures reads { Reads (specs.tail n x.old q.now act pred row at low high) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.tail n x.old q.now act pred row at low high) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures below { result ≤ x.old.hi }
     ensures same { specs.Same x.old x.new }
 {
@@ -491,8 +492,8 @@ fn tail(
     let most = if at == top / 16 { top % 16 } else { 15 }; // what is beyond the largest value never comes
     let depth = x.steps - n;
     let t = step(x, act * 5 + depth, pred, row + at as usize, 1 << sh, (at * 16) << sh, most, low, high);
-    let e = half(x, s, q, &t);
-    tail(x, s, q, act, pred, left, row + (1usize << (4 * depth as u32)), at * 16 + e.lo, e.a, e.c)
+    let e = half(x, s, q, &t, want >> sh);
+    tail(x, s, q, act, pred, left, row + (1usize << (4 * depth as u32)), at * 16 + e.lo, e.a, e.c, want)
 }
 
 /// The experts' distributions for a sample.
@@ -531,54 +532,65 @@ fn window(hi: u32, pred: u32) -> u32
     }
 }
 
-/// Decodes a value in the window: which 16 values it is among, and which one it is.
-fn nearby(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32) -> u32
+/// A value in the window: which 16 values it is among, and which one it is.
+fn nearby<S: Side>(x: &mut Pixels, s: &mut S, q: &Frame, act: usize, pred: u32, want: u32) -> u32
     requires { (act < 40) × (pred ≤ x.old.hi) × (2 < x.old.steps) }
-    ensures reads { Reads (specs.nearby x.old q.now act pred) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.nearby x.old q.now act pred) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures below { result ≤ x.old.hi }
     ensures same { specs.Same x.old x.new }
 {
     let first = window(x.hi, pred);
     let t = step(x, act * 5 + 4, pred, x.near + first as usize, 16, first * 16, 15, float(0xbf000000), float(0x3f000000)); // -0.5, 0.5
-    let e = half(x, s, q, &t);
-    tail(x, s, q, act, pred, 1, x.near - (1usize << (4 * (x.steps - 1) as u32)), first + e.lo, e.a, e.c)
+    let e = half(x, s, q, &t, (want / 16).wrapping_sub(first));
+    tail(x, s, q, act, pred, 1, x.near - (1usize << (4 * (x.steps - 1) as u32)), first + e.lo, e.a, e.c, want)
 }
 
-/// Decodes a value from its first four bits on.
-fn entire(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32) -> u32
+/// A value from its first four bits on.
+fn entire<S: Side>(x: &mut Pixels, s: &mut S, q: &Frame, act: usize, pred: u32, want: u32) -> u32
     requires { (act < 40) × (pred ≤ x.old.hi) }
-    ensures reads { Reads (specs.entire x.old q.now act pred) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.entire x.old q.now act pred) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures below { result ≤ x.old.hi }
     ensures same { specs.Same x.old x.new }
 {
-    tail(x, s, q, act, pred, x.steps, 0, 0, float(0xbf000000), float(0x3f000000)) // -0.5, 0.5
+    tail(x, s, q, act, pred, x.steps, 0, 0, float(0xbf000000), float(0x3f000000), want) // -0.5, 0.5
 }
 
 /// Whether a value is outside of the window. Nothing is asked if that is likely.
-fn outside(x: &mut Pixels, s: &mut Source<'_>, act: usize) -> bool
+fn outside<S: Side>(x: &mut Pixels, s: &mut S, act: usize, want: bool) -> bool
     requires { act < 40 }
-    ensures reads { Reads (specs.outside x.old act) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.outside x.old act) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures same { specs.Same x.old x.new }
 {
     let far = at16(&x.far, act);
     if far >= 3000 {
         return true;
     }
-    let b = s.bit(p_of(far));
+    let b = s.bit(p_of(far), want);
     x.far[act] = adapt(far, b, 5);
     b
 }
 
-/// Decodes a value of more than a byte.
-fn broad(x: &mut Pixels, s: &mut Source<'_>, q: &Frame, act: usize, pred: u32) -> u32
+/// A value of more than a byte.
+fn broad<S: Side>(x: &mut Pixels, s: &mut S, q: &Frame, act: usize, pred: u32, want: u32) -> u32
     requires { (act < 40) × (pred ≤ x.old.hi) × (2 < x.old.steps) }
-    ensures reads { Reads (specs.broad x.old q.now act pred) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.broad x.old q.now act pred) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures below { result ≤ x.old.hi }
     ensures same { specs.Same x.old x.new }
 {
-    let v = if outside(x, s, act) { entire(x, s, q, act, pred) } else { nearby(x, s, q, act, pred) };
+    let far = beyond(x, pred, want);
+    let v = if outside(x, s, act, far) { entire(x, s, q, act, pred, want) } else { nearby(x, s, q, act, pred, want) };
     check(x, act, pred, v);
     v
+}
+
+/// Whether v is outside of the window.
+#[inline(always)]
+fn beyond(x: &Pixels, pred: u32, v: u32) -> bool
+    requires { (pred ≤ x.now.hi) × (2 < x.now.steps) }
+    ensures { result ≡ (ltb v (specs.window x.now.hi pred * 16) || leb 256 (v - specs.window x.now.hi pred * 16)) }
+{
+    let first = window(x.hi, pred) * 16;
+    v < first || v - first >= 256
 }
 
 /// Where nothing was asked, or no longer would be: learns whether the value was outside of the window.
@@ -589,8 +601,8 @@ fn check(x: &mut Pixels, act: usize, pred: u32, v: u32)
 {
     let far = at16(&x.far, act);
     if far >= 3000 {
-        let first = window(x.hi, pred) * 16;
-        x.far[act] = adapt(far, v < first || v - first >= 256, 5);
+        let b = beyond(x, pred, v);
+        x.far[act] = adapt(far, b, 5);
     }
 }
 
@@ -661,16 +673,16 @@ fn settle(x: &mut Pixels, q: &Frame, center: &Four, near: &Four, act: usize, v: 
     put(&mut x.ratio, i, &ratio);
 }
 
-/// Decodes one sample. `center`: the experts' values, `near`: their errors nearby, `act`: how much goes on here, `pred`: the best single
+/// One sample, read from a stream or written to it as `want` says, up to the largest value. `center`: the experts' values, `near`: their errors nearby, `act`: how much goes on here, `pred`: the best single
 /// prediction.
-pub fn sample(x: &mut Pixels, s: &mut Source<'_>, center: &Four, near: &Four, act: usize, pred: u32) -> u32
+pub fn sample<S: Side>(x: &mut Pixels, s: &mut S, center: &Four, near: &Four, act: usize, pred: u32, want: u32) -> u32
     requires { (act < 40) × (pred ≤ x.old.hi) }
-    ensures reads { Reads (specs.sample x.old center.now near.now act pred) s.old s.new (result, x.new) }
+    ensures goes { Goes S-Side.writes (specs.sample x.old center.now near.now act pred) (S-Side.spot s.old) (S-Side.spot s.new) (result, x.new) }
     ensures below { result ≤ x.old.hi }
     ensures same { specs.Same x.old x.new }
 {
     let q = frame(x, center, near, act);
-    let v = if x.steps <= 2 { entire(x, s, &q, act, pred) } else { broad(x, s, &q, act, pred) };
+    let v = if x.steps <= 2 { entire(x, s, &q, act, pred, want) } else { broad(x, s, &q, act, pred, want) };
     settle(x, &q, center, near, act, v);
     v
 }

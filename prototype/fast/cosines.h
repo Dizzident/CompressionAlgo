@@ -187,12 +187,13 @@ static int64_t cs_write(uint8_t *out, int64_t most, const CsCodes *t, const int1
 #define CS_MOST 255                                      // and up to where the counters count
 // As mix8(), for up to seven counters, with the bias last.
 static inline __attribute__((always_inline)) int cs_mix(Coder *c, int bit, Ctr *const *at, const int n, float *w) {
-#if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
+#if defined(__AVX2__) && defined(__FMA__) && !defined(DC_PLAIN)
     const __m256i s = _mm256_setr_epi32((int)*at[0], (int)*at[1], (int)*at[2], n > 3 ? (int)*at[3] : 0, n > 4 ? (int)*at[4] : 0, n > 5 ? (int)*at[5] : 0, n > 6 ? (int)*at[6] : 0, 0);
     const __m256i prob = _mm256_srli_epi32(s, 10), cnt = _mm256_and_si256(s, _mm256_set1_epi32(1023));
     const __m256 pf = _mm256_cvtepi32_ps(prob), p1 = _mm256_add_ps(pf, _mm256_set1_ps(M8_EDGE)), p0 = _mm256_sub_ps(_mm256_set1_ps((1 << 22) + 2 * M8_EDGE), p1);
     const __m256 lo = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_castps_si256(p1), _mm256_castps_si256(p0)));
-    const __m256 x = _mm256_mask_mul_ps(_mm256_maskz_mov_ps(1 << 7, _mm256_set1_ps(M8_BIAS)), (__mmask8)((1 << n) - 1), lo, _mm256_set1_ps(0x1p-23f)), wv = _mm256_loadu_ps(w);
+    const __m256 some = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(n), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+    const __m256 x = _mm256_blend_ps(_mm256_and_ps(_mm256_mul_ps(lo, _mm256_set1_ps(0x1p-23f)), some), _mm256_set1_ps(M8_BIAS), 0x80), wv = _mm256_loadu_ps(w);
     const __m256 y = _mm256_mul_ps(x, wv);
     const __m128 y4 = _mm_add_ps(_mm256_castps256_ps128(y), _mm256_extractf128_ps(y, 1)), y2 = _mm_add_ps(y4, _mm_movehl_ps(y4, y4));
     int dx = (int)(_mm_cvtss_f32(_mm_add_ss(y2, _mm_movehdup_ps(y2))) * 177.445678f);
@@ -288,6 +289,22 @@ static inline __attribute__((always_inline)) int cs_four(Coder *c, int size, con
     const __m128 y1 = _mm_mul_ps(_mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1)), _mm_set1_ps(177.445678f));
     const __m128i dx = _mm_add_epi32(_mm_cvttps_epi32(_mm_max_ps(_mm_min_ps(y1, _mm_set1_ps(2047.0f)), _mm_set1_ps(-2047.0f))), _mm_set1_epi32(2048));
     _mm_store_si128((__m128i *)p, dx);
+#elif defined(__AVX2__) && defined(__FMA__) && !defined(DC_PLAIN)
+    #define TWO(j) _mm256_set_m128i(_mm_load_si128((const __m128i *)at[(j) + 1]->c), _mm_load_si128((const __m128i *)at[j]->c))
+    const __m256i s[4] = {TWO(0), TWO(2), n > 4 ? TWO(4) : _mm256_setzero_si256(), n > 4 ? _mm256_zextsi128_si256(_mm_load_si128((const __m128i *)at[6]->c)) : _mm256_setzero_si256()};
+    #undef TWO
+    __m256 f[4], x[4], w_[4];
+#pragma GCC unroll 4
+    for (int h = 0; h < 4; h++) {
+        f[h] = _mm256_cvtepi32_ps(_mm256_srli_epi32(s[h], 10)); w_[h] = _mm256_load_ps(w->w[2 * h]);
+        const __m256 a = _mm256_add_ps(f[h], _mm256_set1_ps(M8_EDGE)), b = _mm256_sub_ps(_mm256_set1_ps((1 << 22) + 2 * M8_EDGE), a);
+        x[h] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_castps_si256(a), _mm256_castps_si256(b))), _mm256_set1_ps(0x1p-23f));
+    }
+    if (n <= 4) x[2] = x[3] = _mm256_setzero_ps();
+    x[3] = _mm256_blend_ps(x[3], _mm256_set1_ps(M8_BIAS), 0xf0);
+    const __m256 y2 = _mm256_add_ps(_mm256_fmadd_ps(x[0], w_[0], _mm256_mul_ps(x[2], w_[2])), _mm256_fmadd_ps(x[1], w_[1], _mm256_mul_ps(x[3], w_[3])));
+    const __m128 y1 = _mm_mul_ps(_mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1)), _mm_set1_ps(177.445678f));
+    _mm_store_si128((__m128i *)p, _mm_add_epi32(_mm_cvttps_epi32(_mm_max_ps(_mm_min_ps(y1, _mm_set1_ps(2047.0f)), _mm_set1_ps(-2047.0f))), _mm_set1_epi32(2048)));
 #else
     float x[8][4] = {{0}};
     volatile float y[8];                                 // volatile: each step is rounded by itself, as above
@@ -334,6 +351,23 @@ static inline __attribute__((always_inline)) int cs_four(Coder *c, int size, con
         _mm_store_si128((__m128i *)at[4]->c, _mm512_castsi512_si128(t1)); _mm_store_si128((__m128i *)at[5]->c, _mm512_extracti32x4_epi32(t1, 1)); _mm_store_si128((__m128i *)at[6]->c, _mm512_extracti32x4_epi32(t1, 2));
     }
     #undef LEARN
+#elif defined(__AVX2__) && defined(__FMA__) && !defined(DC_PLAIN)
+    // those asked are from `from` to g, and before g they were answered with yes
+    const __m128i lane = _mm_setr_epi32(0, 1, 2, 3), yes4 = _mm_cmpgt_epi32(_mm_set1_epi32(g), lane), on4 = _mm_and_si128(_mm_cmpgt_epi32(lane, _mm_set1_epi32(from - 1)), _mm_cmpgt_epi32(_mm_set1_epi32(g + 1), lane));
+    const __m128i er = _mm_and_si128(_mm_sub_epi32(_mm_and_si128(yes4, _mm_set1_epi32(4096)), _mm_setr_epi32(SQUASH_T[p[0]], SQUASH_T[p[1]], SQUASH_T[p[2]], SQUASH_T[p[3]])), on4);
+    const __m128 e4 = _mm_mul_ps(_mm_cvtepi32_ps(er), _mm_set1_ps(CS_RATE));
+    const __m256 e = _mm256_set_m128(e4, e4), aim = _mm256_and_ps(_mm256_castsi256_ps(_mm256_broadcastsi128_si256(yes4)), _mm256_set1_ps((1 << 22) - 1));
+    const __m256i on = _mm256_broadcastsi128_si256(on4);
+#pragma GCC unroll 4
+    for (int h = 0; h < 4; h++) {
+        _mm256_store_ps(w->w[2 * h], _mm256_fmadd_ps(x[h], e, w_[h]));
+        if (2 * h >= n) continue;
+        const __m256i n_ = _mm256_and_si256(s[h], _mm256_set1_epi32(1023));
+        const __m256i q_ = _mm256_add_epi32(_mm256_srli_epi32(s[h], 10), _mm256_cvttps_epi32(_mm256_div_ps(_mm256_sub_ps(aim, f[h]), _mm256_add_ps(_mm256_cvtepi32_ps(n_), _mm256_set1_ps(1.5f)))));
+        const __m256i t = _mm256_blendv_epi8(s[h], _mm256_or_si256(_mm256_slli_epi32(q_, 10), _mm256_min_epi32(_mm256_add_epi32(n_, _mm256_set1_epi32(1)), _mm256_set1_epi32(CS_MOST))), on);
+        _mm_store_si128((__m128i *)at[2 * h]->c, _mm256_castsi256_si128(t));
+        if (2 * h + 1 < n) _mm_store_si128((__m128i *)at[2 * h + 1]->c, _mm256_extracti128_si256(t, 1));
+    }
 #else
     for (int i = 0; i < 4; i++) if (asked >> i & 1) {
         const volatile float e = (float)((i < g ? 4096 : 0) - SQUASH_T[p[i]]) * CS_RATE;
@@ -725,9 +759,14 @@ static inline int cs_may(const uint8_t *p) {
     return of >= 64 && of < 256;
 }
 static int64_t cs_next(const uint8_t *in, int64_t n, int64_t i) {
-#ifdef MX_SIMD
+#ifdef MX_ANY
     // For each of the five the bytes are shifted by one, so that all are compared at once with their bounds.
+  #ifdef MX_SIMD
     #define UPTO(k, most) _mm512_cmple_epu8_mask(_mm512_loadu_si512(in + i + k), _mm512_set1_epi8(most))
+  #else
+    #define UPTO32(k, most) ({ const __m256i x_ = _mm256_loadu_si256((const __m256i *)(in + i + (k))); (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(x_, _mm256_set1_epi8(most)), x_)); })
+    #define UPTO(k, most) (UPTO32(k, most) | (uint64_t)UPTO32(32 + (k), most) << 32)
+  #endif
     for (; i + 72 < n; i += 64) {
         uint64_t is = UPTO(0, 1) & UPTO(1, 3);
         if (!is || !(is &= UPTO(2, 7) & UPTO(3, 15) & UPTO(4, 31))) continue;

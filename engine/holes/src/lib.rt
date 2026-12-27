@@ -1,0 +1,212 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers that follow from the packed streams of an archive (`prototype/fast/fields.h`): the checksum of each text and both of its lengths. They aren't stored. Up to six
+//! rules say which four bytes stand before such a place in most cases, and how far; and notes say where that is so. First `walk` leaves holes in the bytes between
+//! the streams, and when all streams are there, `fill` closes them.
+
+use choices::{counted, even, Source};
+use headers::{put_word, word};
+use lists::{at32, at8, put32};
+
+ghost { from Rattle.choices.specs use Reads, place };
+ghost { from native.List use length, replicate };
+
+/// What the rules say, each in lists of its own.
+#[derive(Drop)]
+pub struct Rules {
+    pub marks: Vec<u32>, // the four bytes, the first one lowest
+    pub ahead: Vec<u32>, // how far the numbers stand behind the start of the mark
+    pub counts: Vec<u32>, // how many there are
+    pub kinds: Vec<u8>, // three for each rule: 1 for the checksum, 2 for the length of the stream, 3 for that of its text
+}
+
+/// The bytes so far.
+#[derive(Drop)]
+pub struct Walk {
+    pub all: Vec<u8>, // with 0 in the holes
+    pub i: usize, // how many were taken from what is stored
+    pub clean: u32, // how many came since the last hole, up to 4
+    pub was: usize, // which of the last three marks were ones
+    pub next: Vec<u32>, // for each rule the stream that most likely comes next
+    pub counters: Vec<u16>, // 8 for each rule, and then one more for each
+    pub holes: Vec<u32>, // three numbers each: the place, the stream and the rule
+    pub fine: bool,
+}
+
+/// No stream has a number so large.
+const STREAMS: u32 = 2147483647;
+/// So much memory takes a hole in C.
+const HOLE: usize = 24;
+
+/// The first rule with this mark, or how many there are.
+fn rule_of(marks: &[u32], seen: u32) -> usize
+    ensures value { result ≡ specs.rule_of marks.now seen }
+    ensures most { result ≤ length marks.now }
+{
+    let mut r = 0;
+    for &m in marks {
+        if m == seen {
+            return r;
+        }
+        r += 1;
+    }
+    r
+}
+
+/// Whether the mark of rule r that was just seen is one.
+fn mark(s: &mut Source<'_>, w: &mut Walk, r: usize) -> bool
+    requires { r < 2 ^ 32 }
+    ensures { Reads (specs.mark r w.old) s.old s.new (result, w.new) }
+{
+    let is = counted(s, &mut w.counters, r * 8 + w.was % 8, 4);
+    w.was = w.was % 8 * 2 % 8 + if is { 1 } else { 0 };
+    is
+}
+
+/// Whose numbers they are.
+fn stream(s: &mut Source<'_>, w: &mut Walk, r: usize) -> u64
+    requires { r < 2 ^ 32 }
+    ensures { Reads (specs.stream r w.old) s.old s.new (result, w.new) }
+{
+    let other = counted(s, &mut w.counters, 48 + r, 4);
+    if other { even(s, 0, 32) } else { at32(&w.next, r) as u64 }
+}
+
+/// Takes `by` bytes more as they are, and then leaves a hole of `len` bytes.
+fn leap(w: &mut Walk, part: &[u8], by: usize, len: usize)
+    ensures { w.new ≡ specs.leap part.now by len w.old }
+{
+    if w.i > part.len() || by > part.len() - w.i {
+        w.fine = false;
+        return;
+    }
+    w.all.extend_from_slice(&part[w.i..w.i + by]);
+    w.all.extend_from_slice(&vec![0; len]);
+    w.i += by;
+    w.clean = 0;
+}
+
+/// Numbers of rule r stand there: the hole begins at place `at`, and `v` says whose they are.
+fn hole(w: &mut Walk, at: usize, v: u32, r: usize)
+    ensures { w.new ≡ specs.hole at v r w.old }
+{
+    put32(&mut w.next, r, v.wrapping_add(1));
+    w.holes.push((at % 4294967296) as u32);
+    w.holes.push(v);
+    w.holes.push((r % 4294967296) as u32);
+}
+
+/// The mark of rule r is one. Where the numbers go beyond the n bytes, or the holes take more than `room`, something is damaged.
+fn numbers(s: &mut Source<'_>, w: &mut Walk, part: &[u8], rules: &Rules, r: usize, n: usize, room: usize)
+    requires { r < 2 ^ 32 }
+    ensures { (place s.new, w.new) ≡ specs.numbers part.now rules.now r n room (place s.old) w.old }
+{
+    let v = stream(s, w, r);
+    let by = (at32(&rules.ahead, r) % 256) as usize;
+    let len = 4 * (at32(&rules.counts, r) % 4) as usize;
+    let here = w.all.len();
+    if by < 4 || here > n || n - here < by - 4 + len || v >= STREAMS as u64 || s.over() || w.holes.len() / 3 >= room / HOLE {
+        w.fine = false;
+        return;
+    }
+    hole(w, here + (by - 4), v as u32, r);
+    leap(w, part, by - 4, len);
+}
+
+/// The next byte.
+fn one(w: &mut Walk, part: &[u8])
+    requires { w.old.i < length part.now }
+    ensures { w.new ≡ specs.one part.now w.old }
+{
+    w.all.push(at8(part, w.i));
+    w.i += 1;
+    if w.clean < 4 {
+        w.clean += 1;
+    }
+}
+
+/// The next byte, and what comes behind it if a mark ends there.
+fn step(s: &mut Source<'_>, w: &mut Walk, part: &[u8], rules: &Rules, n: usize, room: usize)
+    ensures { (place s.new, w.new) ≡ specs.step part.now rules.now n room (place s.old) w.old }
+{
+    if w.i >= part.len() {
+        w.fine = false;
+        return;
+    }
+    one(w, part);
+    if w.clean < 4 || w.all.len() < 4 {
+        return;
+    }
+    let r = rule_of(&rules.marks, word(&w.all, w.all.len() - 4, false));
+    if r >= rules.marks.len() || r >= 4294967296 {
+        return;
+    }
+    if mark(s, w, r) {
+        numbers(s, w, part, rules, r, n, room);
+    }
+}
+
+fn steps(s: &mut Source<'_>, w: &mut Walk, part: &[u8], rules: &Rules, n: usize, room: usize)
+    ensures { (place s.new, w.new) ≡ specs.steps n part.now rules.now n room (place s.old) w.old }
+{
+    let mut f = n;
+    while f > 0 {
+        f -= 1;
+        if !w.fine || w.all.len() >= n {
+            return;
+        }
+        step(s, w, part, rules, n, room);
+    }
+}
+
+fn fresh() -> Walk
+    ensures { result ≡ specs.fresh }
+{
+    Walk { all: Vec::new(), i: 0, clean: 0, was: 0, next: vec![0; 6], counters: vec![32768; 54], holes: Vec::new(), fine: true }
+}
+
+/// The n bytes between the streams, with holes where numbers follow from the streams, and the holes. `part` has the other bytes, and `notes` where the holes are.
+pub fn walk(part: &[u8], rules: &Rules, notes: &[u8], n: usize, room: usize) -> Option<(Vec<u8>, Vec<u32>)>
+    ensures { result ≡ specs.walk part.now rules.now notes.now n room }
+{
+    let mut s = Source::new(notes);
+    let mut w = fresh();
+    steps(&mut s, &mut w, part, rules, n, room);
+    if !w.fine || w.i != part.len() || w.all.len() != n {
+        return None;
+    }
+    Some((w.all, w.holes))
+}
+
+/// Writes the numbers of rule r at place `at`. `known` has three of each stream: the checksum of its text, its length, and that of the text.
+fn close(d: &mut Vec<u8>, at: usize, v: usize, r: usize, rules: &Rules, known: &[u32])
+    requires { (at < 2 ^ 32) × (v < 2 ^ 32) × (r < 2 ^ 32) }
+    ensures { d.new ≡ specs.close (specs.get rules.now.counts r % 4) 0 at v r rules.now known.now d.old }
+{
+    let mut k = 0;
+    let mut f = at32(&rules.counts, r) % 4;
+    while f > 0 {
+        f -= 1;
+        put_word(d, at + 4 * k, at32(known, 3 * v + (at8(&rules.kinds, 3 * r + k) as usize + 2) % 3), false);
+        k += 1;
+    }
+}
+
+/// Closes the holes, if all the streams are there.
+pub fn fill(d: &mut Vec<u8>, holes: &[u32], rules: &Rules, known: &[u32]) -> bool
+    ensures { (d.new, result) ≡ specs.fill (length holes.now / 3) 0 holes.now rules.now known.now d.old }
+{
+    let mut h = 0;
+    let mut f = holes.len() / 3;
+    while f > 0 {
+        f -= 1;
+        let v = at32(holes, h + 1) as usize;
+        if v >= known.len() / 3 {
+            return false;
+        }
+        close(d, at32(holes, h) as usize, v, at32(holes, h + 2) as usize, rules, known);
+        h += 3;
+    }
+    true
+}

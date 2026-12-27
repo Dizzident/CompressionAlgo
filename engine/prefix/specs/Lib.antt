@@ -1,0 +1,274 @@
+-- The codes of deflate. Each function does what the code does, step for step, and what isn't there counts as 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+pub from Rattle.lists.specs use get
+from Rattle.numbers.specs use size
+from Rattle.prefix.types use Bits, Far, Heap, Tree, DISTANCE, DISTANCE_EXTRA, LENGTH, LENGTH_EXTRA, LENGTH_SLOT, ORDER
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+abbrev pub W32 : ℕ
+W32 = 4294967296
+
+abbrev pub W64 : ℕ
+W64 = 18446744073709551616
+
+abbrev pub length_slot : ℕ → ℕ
+length_slot l = get LENGTH_SLOT l
+
+abbrev pub distance_slot : ℕ → ℕ
+distance_slot d = cond (ltb d 4) d (let e = cond (leb 2 (size d) && leb (size d) 32) (size d - 2) 0 in 2 * (e + 1) + d / 2 ^ e % 2)
+
+-- ---- bits
+
+-- Bits as whole bytes, as long as there are eight. `f` is the most bytes that may come.
+abbrev pub drained : ℕ → List ℕ → ℕ → ℕ → Bits
+drained zero out w c = record { out = out; waiting = w; count = c }
+drained (suc f) out w c = cond (leb 8 c) (drained f (out ++ [ w % 256 ]) (w / 256) (c - 8)) (record { out = out; waiting = w; count = c })
+
+abbrev pub put : Bits → ℕ → ℕ → Bits
+put b v n =
+    let m = cond (ltb n 32) n 32 in
+    let had = b.count % 32 in
+    drained (had + m) b.out (b.waiting % 2 ^ had + v % 2 ^ m * 2 ^ had) (had + m)
+
+abbrev pub fill : Bits → Bits
+fill b = record { out = cond (ltb 0 b.count) (b.out ++ [ b.waiting % 256 ]) b.out; waiting = 0; count = 0 }
+
+abbrev pub spare : Bits → ℕ
+spare b = (8 - b.count % 8) % 8
+
+-- ---- the codes of some lengths
+
+-- The lowest n bits of c in the other order, below those of r.
+abbrev pub turned : ℕ → ℕ → ℕ → ℕ
+turned zero c r = r
+turned (suc n) c r = turned n (c / 2) ((r * 2 % W32 + c % 2) % W32)
+
+abbrev pub tally : List ℕ → List ℕ → List ℕ
+tally count [] = count
+tally count (l ∷ rest) = tally (set count l ((get count l + 1) % W32)) rest
+
+abbrev pub firsts : ℕ → List ℕ → ℕ → List ℕ → List ℕ
+firsts zero count code next = next
+firsts (suc k) count code next =
+    let l = 14 - k in
+    let c = (code + cond (eqb l 0) 0 (get count l)) % W32 * 2 % W32 in firsts k count c (set next (l + 1) c)
+
+abbrev pub numbered : List ℕ → List ℕ → List ℕ
+numbered next [] = []
+numbered next (l ∷ rest) = turned l (get next l) 0 ∷ numbered (set next l ((get next l + 1) % W32)) rest
+
+abbrev pub codes : List ℕ → List ℕ
+codes lengths = numbered (firsts 15 (tally (replicate 16 0) lengths) 0 (replicate 16 0)) lengths
+
+-- ---- the lengths that zlib gives
+
+abbrev pub less : Heap → ℕ → ℕ → Bool
+less h a b =
+    let x = get h.weight a in let y = get h.weight b in ltb x y || (eqb x y && leb (get h.depth a) (get h.depth b))
+
+-- Where v goes down from place k, and what goes up for it.
+abbrev pub sunk : ℕ → Heap → ℕ → ℕ → List ℕ → List ℕ
+sunk zero h v k slots = set slots k v
+sunk (suc f) h v k slots =
+    let two = 2 * k in
+    let j = cond (ltb two h.size && less h (get slots (two + 1)) (get slots two)) (two + 1) two in
+    let w = get slots j in cond (ltb (h.size / 2) k) (set slots k v) (cond (less h v w) (set slots k v) (sunk f h v j (set slots k w)))
+
+abbrev pub with_slots : Heap → List ℕ → Heap
+with_slots h slots = record { slots = slots; size = h.size; weight = h.weight; depth = h.depth }
+
+abbrev pub sink : Heap → ℕ → Heap
+sink h from = with_slots h (sunk h.size h (get h.slots from) from h.slots)
+
+abbrev pub added : Heap → ℕ → Heap
+added h node = let size = (h.size + 1) % W64 in record { slots = set h.slots size node; size = size; weight = h.weight; depth = h.depth }
+
+abbrev pub weighed : Heap → ℕ → ℕ → Heap
+weighed h k w = record { slots = h.slots; size = h.size; weight = set h.weight k w; depth = h.depth }
+
+abbrev pub bare : Heap
+bare = record { slots = replicate 640 0; size = 0; weight = replicate 640 0; depth = replicate 640 0 }
+
+abbrev pub leaves : List ℕ → ℕ → Heap → ℕ → Heap × ℕ
+leaves [] i h used = (h, used)
+leaves (c ∷ rest) i h used =
+    let next = (i + 1) % W64 in
+    leaves rest next (cond (ltb 0 c) (added (weighed h i c) i) (weighed h i c)) (cond (ltb 0 c) next used)
+
+abbrev pub second : Heap → ℕ → Heap × ℕ
+second h used =
+    let k = cond (ltb used 3) used 0 in cond (leb 2 h.size) (h, used) (weighed (added h k) k 1, cond (ltb used 3) (used + 1) used)
+
+abbrev pub heaped : ℕ → Heap → Heap
+heaped zero h = h
+heaped (suc i) h = heaped i (sink h (suc i))
+
+abbrev pub merge : Tree → ℕ → Tree
+merge t node =
+    let h = t.heap in
+    let a = get h.slots 1 in
+    let one = sink (record { slots = set h.slots 1 (get h.slots h.size); size = h.size - 1; weight = h.weight; depth = h.depth }) 1 in
+    let b = get one.slots 1 in
+    let p = get h.depth a in
+    let q = get h.depth b in
+    let two : Heap =
+          record {
+            slots = set one.slots 1 node;
+            size = one.size;
+            weight = set h.weight node ((get h.weight a + get h.weight b) % W32);
+            depth = set h.depth node ((cond (leb q p) p q + 1) % 256)
+          } in
+    record { heap = sink two 1; order = (t.order ++ [ a ]) ++ [ b ]; parent = set (set t.parent a node) b node }
+
+abbrev pub planted : Heap → Tree
+planted h = record { heap = h; order = []; parent = replicate 640 0 }
+
+-- One node fewer each time, until one is left.
+abbrev pub grown : ℕ → ℕ → Tree → Tree
+grown zero node t = t
+grown (suc zero) node t = t
+grown (suc (suc f)) node t = grown (suc f) ((node + 1) % W64) (merge t node)
+
+abbrev pub level : Far
+level = record { long = replicate 640 0; of = replicate 17 0; over = 0 }
+
+abbrev pub measured : ℕ → Tree → ℕ → ℕ → Far → Far
+measured zero t n most far = far
+measured (suc i) t n most far =
+    let k = get t.order i in
+    let c = (get far.long (get t.parent k) + 1) % W32 in
+    let b = cond (ltb most c) most c in
+    measured i t n most
+      (record {
+        long = set far.long k b;
+        of = cond (ltb k n) (set far.of b ((get far.of b + 1) % W32)) far.of;
+        over = cond (ltb most c) ((far.over + 1) % W64) far.over
+      })
+
+abbrev pub longest : ℕ → List ℕ → ℕ
+longest zero of = 0
+longest (suc b) of = cond (eqb (get of (suc b)) 0) (longest b of) (suc b)
+
+abbrev pub less_one : ℕ → ℕ
+less_one c = (c + W32 - 1) % W32
+
+abbrev pub lowered : ℕ → ℕ → List ℕ → ℕ → List ℕ
+lowered zero most of left = of
+lowered (suc f) most of left =
+    let b = longest (most - 1) of in
+    let one = set of b (less_one (get of b)) in
+    let two = set one (b + 1) ((get one (b + 1) + 2) % W32) in
+    cond (eqb left 0) of (lowered f most (set two most (less_one (get two most))) (left - 2))
+
+abbrev pub next_length : ℕ → List ℕ → ℕ → ℕ × ℕ
+next_length zero of k = (0, k)
+next_length (suc b) of k = cond (eqb k 0) (next_length b of (get of b)) (suc b, k)
+
+abbrev pub shared : List ℕ → List ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ
+shared [] of n long b k = long
+shared (m ∷ order) of n long b k =
+    let c = next_length b of k in cond (ltb m n) (shared order of n (set long m c.0) c.0 (c.1 - 1)) (shared order of n long b k)
+
+abbrev pub few : ℕ → List ℕ → ℕ → List ℕ
+few zero long i = []
+few (suc n) long i = get long i % 256 ∷ few n long (i + 1)
+
+abbrev pub lengths_of : ℕ → ℕ → Tree → Far → List ℕ
+lengths_of n most t far =
+    few n (cond (ltb 0 far.over) (shared t.order (lowered far.over most far.of far.over) n far.long most (get (lowered far.over most far.of far.over) most)) far.long) 0
+
+abbrev pub huffman : List ℕ → ℕ → List ℕ × ℕ
+huffman count most =
+    let n = length count in
+    let a = leaves count 0 bare 0 in
+    let b = second a.0 a.1 in
+    let c = second b.0 b.1 in
+    let h = heaped (c.0.size / 2) c.0 in
+    let t = grown h.size n (planted h) in
+    let far = measured (length t.order) t n most level in (lengths_of n most t far, c.1)
+
+-- ---- headers
+
+abbrev pub same : ℕ → ℕ → List ℕ → ℕ
+same x zero l = 0
+same x (suc m) [] = 0
+same x (suc m) (y ∷ l) = cond (eqb y x) (suc (same x m l)) 0
+
+-- What stands for the lengths that come next, and how much longer than the shortest it is.
+abbrev pub run : ℕ → List ℕ → ℕ × ℕ
+run before [] = (0, 0)
+run before (x ∷ l) =
+    let c = same x 137 l in
+    cond (eqb x 0) (cond (leb 10 c && leb c 137) (18, c - 10) (cond (leb 2 c && leb c 9) (17, c - 2) (0, 0)))
+      (cond (eqb before x && leb 2 c) (16, cond (ltb c 5) (c - 2) 3) (x, 0))
+
+pub same-next : (x m y : ℕ) (l : List ℕ) → 0 < m → same x m (y ∷ l) ≡ cond (eqb y x) (suc (same x (m - 1) l)) 0
+same-next x zero y l h = absurd omega
+same-next x (suc m) y l h = ap (λ k. cond (eqb y x) (suc (same x k l)) 0) (let e : m ≡ suc m - 1 = omega in e)
+
+pub same-stops : (x : ℕ) (l : List ℕ) → same x 0 l ≡ 0
+same-stops x l = refl
+
+pub same-ends : (x m : ℕ) → same x m [] ≡ 0
+same-ends x zero = refl
+same-ends x (suc m) = refl
+
+abbrev pub said : ℕ × ℕ → ℕ
+said op = cond (ltb op.0 16) 1 (op.1 + cond (eqb op.0 18) 11 3)
+
+abbrev pub runs : ℕ → ℕ → List ℕ → List (ℕ × ℕ)
+runs zero before l = []
+runs (suc f) before [] = []
+runs (suc f) before (x ∷ l) = let op = run before (x ∷ l) in op ∷ runs f x (drop (said op) (x ∷ l))
+
+pub runs-end : (f before : ℕ) → runs f before [] ≡ []
+runs-end zero before = refl
+runs-end (suc f) before = refl
+
+pub runs-next : (f before x : ℕ) (r t : List ℕ) → r ≡ x ∷ t → runs (suc f) before r ≡ run before r ∷ runs f x (drop (said (run before r)) r)
+runs-next f before x r t e = subst (λ r. runs (suc f) before r ≡ run before r ∷ runs f x (drop (said (run before r)) r)) (sym e) refl
+
+abbrev pub own_lengths : ℕ → List ℕ → ℕ → Bits → Bits
+own_lengths zero own sent b = b
+own_lengths (suc k) own sent b = own_lengths k own sent (cond (ltb (18 - k) sent) (put b (get own (get ORDER (18 - k))) 3) b)
+
+abbrev pub more : ℕ → ℕ
+more s = cond (eqb s 16) 2 (cond (eqb s 17) 3 (cond (eqb s 18) 7 0))
+
+abbrev pub all_runs : List ℕ → List ℕ → List (ℕ × ℕ) → Bits → Bits
+all_runs code own [] b = b
+all_runs code own (op ∷ ops) b = all_runs code own ops (put (put b (get code op.0) (get own op.0)) op.1 (more op.0))
+
+-- a - b, where numbers have n values.
+abbrev pub under : ℕ → ℕ → ℕ → ℕ
+under n a b = (a + n - b) % n
+
+abbrev pub head : Bits → ℕ → ℕ → List ℕ → ℕ → List (ℕ × ℕ) → Bits
+head b literals distances own sent ops =
+    let one = put b (under W64 literals 257 % 32) 5 in
+    let two = put one (under W64 distances 1 % 32) 5 in
+    let three = put two (under W64 sent 4 % 16) 4 in all_runs (codes own) own ops (own_lengths 19 own sent three)
+
+abbrev pub sent_token : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Bits → Bits
+sent_token one two near far t b =
+    let l = t / 65536 in
+    let s = length_slot l in
+    let d = t % 65536 in
+    let z = distance_slot d in
+    cond (ltb t 65536) (put b (get one t) (get near t))
+      (put (put (put (put b (get one (257 + s)) (get near (257 + s))) (under W32 l (get LENGTH s)) (get LENGTH_EXTRA s)) (get two z) (get far z)) (under W32 (d + 1) (get DISTANCE z))
+        (get DISTANCE_EXTRA z))
+
+-- The bits, and whether there was room for them.
+abbrev pub all_tokens : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → List ℕ → Bits → Bits × Bool
+all_tokens one two near far room [] b = (b, true)
+all_tokens one two near far room (t ∷ tokens) b = cond (ltb room (length b.out)) (b, false) (all_tokens one two near far room tokens (sent_token one two near far t b))
+
+abbrev pub body : Bits → List ℕ → List ℕ → List ℕ → Bool → ℕ → Bits
+body b near far tokens ended room =
+    let one = codes near in let all = all_tokens one (codes far) near far room tokens b in cond (all.1 && ended) (put all.0 (get one 256) (get near 256)) all.0

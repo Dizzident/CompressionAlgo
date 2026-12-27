@@ -1,0 +1,154 @@
+% Draft. Every \Macro and every table comes from papers/figures.py. Numbers typed here have a comment that says where they are from.
+\documentclass[12pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,url,graphicx}
+\input{../generated/numbers}
+
+\title{Finding the Process That Made the Data: One Lossless Engine for Files, Archives and Video}
+\author{Draft of the CompressionAlgo project}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We describe a lossless compressor that never looks at a file's name, type or headers, and instead searches by statistics and trial for the process that made the data: a program that zipped it, a width that lines were wrapped to, a hidden unit
+behind floating-point columns, or a camera that moved. What it finds it undoes, and codes the rest with fast predictors. On \WideFiles{} files that the engine wasn't tuned on, its output is \WideLessBsc{} smaller than that of bsc, the
+strongest fast compressor that we ran, and \WideVsPaq{} against paq8px, which takes about \SpeedVsPaq{} times as long on one thread. That last figure flatters the engine: without two files it is \WideVsPaqWithout{}, and on \WholeFiles{} whole files it is \WholeVsPaq{}. On \VideoClips{} raw video clips the
+output is \VideoLess{} smaller than the best of five lossless video formats for each clip. Any file can be restored in 2~GB of memory. We also report what the usual tuning on a small set of files does to such results, and ideas that didn't pay.
+\end{abstract}
+
+\section{Introduction}
+
+Strong general compressors mix the predictions of hundreds of contexts for every bit~\cite{knoll2012,paq8px}. Fast ones look for repeats, or sort~\cite{burrows1994,libbsc}. Between them lies a factor of about a thousand in speed and about a third in size. We ask how much of that third can be had without the
+mixing, by finding out what the data is.
+
+The premise is that much data was \emph{made} by a simple process from other data that is easier to predict. A PDF file holds zipped text. A star catalog holds angles that were whole numbers once. If the process is found, it can be undone and repeated exactly. That it was the right one needs no proof: the
+result is smaller or it isn't, and it comes back or it isn't used.
+
+Formats and headers are deliberately not used. A rule for a format helps with that format. A statistic, such as the distance at which bytes are most alike, also finds rows in formats that nobody told us of, and it can't be fooled by a name.
+
+\section{The engine}
+
+\paragraph{Cut.} A long file becomes blocks of about 32~MiB, each packed by itself. Raw video is cut at the start of a frame. Parts of a block that are unlike each other can be packed apart.
+
+\paragraph{Undo.} The engine looks for data that is packed or spelled out in other data, and repeats this on what comes out.
+\begin{itemize}
+\item \emph{Streams of zip-style packers} are opened, and made again from their text and notes on where the packer's choices differ from the predicted ones. Precomp~\cite{precomp} and preflate~\cite{preflate} do this too. A block may begin in the middle of a stream. Then the 32~KB of text that the stream goes on to copy from
+are unknown, but any text will do that yields the same stream when it is packed again. So a made-up block is put in front, whose text holds no three bytes twice.
+\item \emph{JPEG pictures} are read down to their coefficients.
+\item \emph{Relative places}, such as the targets of calls in machine code, become absolute. Which bits of which instruction hold them is found by whether absolute targets repeat more often. % FINDINGS.md, Distances inside words
+\item \emph{Line breaks} that follow from a width are left out, and digits of base64 become the bytes that they spell.
+\end{itemize}
+
+\paragraph{Try.} There are \Ways{} ways to pack what is left. Small windows are coded with each one that fits, and the best is taken. Numbers are predicted by least squares that are fitted again as the data goes on. Pictures use several predictors that are weighted by their errors nearby. Text and programs use eight
+contexts, and often settle a byte with one question, ``is it this one?'', or are sorted~\cite{burrows1994,libsais}. Among the less usual ways:
+\begin{itemize}
+\item \emph{Hidden units.} A column of floats may be whole numbers times a unit, rounded. The unit is found, and the whole numbers are coded.
+\item \emph{Hidden planes.} The channels of a photo may have been computed from others and rounded. Then its colors lie on a lattice, which is found as that of a crystal is, by diffraction.
+\item \emph{Hidden spectra.} Sound that a lossy codec has made falls on multiples of a step once the right transform is found at the right offset.
+\item \emph{Derived columns.} A polynomial of up to three columns may give another one to within rounding, as when a logger stores what it worked out from what it measured.
+\end{itemize}
+
+\paragraph{Code.} An arithmetic coder~\cite{witten1987} stores what wasn't foretold. A checksum covers each block.
+
+\subsection{Video}
+
+Frames are found like rows are, by what repeats, and coded from the ones before. Each unit of $16\times16$ pixels has a vector in quarter pixels, and picks one of up to 40 sets of weights, with which a sample is predicted from its neighbors, from moved samples of the last frame, and from the other
+color planes. The packer solves for the sets and sends them, so that the decoder learns nothing and uses whole numbers only. Learning while decoding would save another 0.2\% to 0.5\%, % FINDINGS.md, Films
+but the choice allows this: if each row is four samples behind the one above it, one step of vector instructions takes a sample from each of 32 rows. A film in 1080p is restored in 12 to 17 cycles a byte. % FINDINGS.md, Films
+
+\subsection{Threads and memory}
+
+Long data is coded in parts on several threads, whose predictors begin with what the first part taught. Each part is also told of stretches that others hold. On archives this gives 5\% to 6\% that parts would lose. % README, How well it compresses
+
+Every block states how much memory restoring it takes, and the limits are such that any file can be restored in 2~GB.
+
+\section{Evaluation}
+
+\subsection{Two sets of files}
+
+The engine was tuned on \OldFiles{} datasets for months. We then picked \WideFiles{} other files by kind and wrote the list down before any was measured. These are only scored: whoever works on a weakness that shows there has to take other files of that kind. Each file counts with its first MiB at
+most, \WideRaw{}~MB in all, since paq8px takes about two minutes for each. % README
+All results of ours and of the fast compressors were restored and compared.
+
+\begin{table}[t]
+\centering
+\small
+\input{../generated/totals}
+\caption{Total sizes, and ours against each. $^a$Without one file on which paq8px was stopped after 52 minutes. On the files that we tuned on it is the better one of two settings, else \texttt{-9L}.}\label{tab:totals}
+\end{table}
+
+Table~\ref{tab:totals} shows both. The lead over paq8px on the tuned files, \OldVsPaq{}, is gone on the new ones. Even there the total is carried by two files, a photo and a table that are zipped inside, on which paq8px gained next to nothing. One of them once showed us a wrong choice of the engine, which was then mended, and the
+other is from the same series as two datasets of the tuned set, so neither is as new as the rest. Without the two, ours is \WideVsPaqWithout{}. The file in the middle is \WideMedian{} larger, and \WideLarger{} of \WideBoth{} are larger. Results on a set that an engine was tuned on, ours included, say little.
+
+\begin{table}[t]
+\centering
+\small
+\input{../generated/kinds}
+\caption{The new files by kind: our size against the smallest result of the fast compressors for each file, and against paq8px.}\label{tab:kinds}
+\end{table}
+
+By kind (Table~\ref{tab:kinds}), what has a process behind it does best: pictures, measurements, databases, packed data. Text, logs and programs are where mixing many contexts earns its time.
+
+\subsection{Whole files}
+
+\begin{table}[t]
+\centering
+\small
+\input{../generated/whole}
+\caption{Whole files: 12 of them from the Silesia corpus~\cite{silesia}, on 12 to 16 threads. The last columns give our size against that of bsc and of paq8px.}\label{tab:whole}
+\end{table}
+
+A first MiB hides how much a slow learner gains from length. On whole files (Table~\ref{tab:whole}) ours is \WholeLessBsc{} smaller than bsc and \WholeVsPaq{} against paq8px. It is far ahead on numbers, and far behind on source code and programs.
+
+\subsection{Speed}
+
+\begin{table}[t]
+\centering
+\small
+\input{../generated/speed}
+\caption{Speed in MB/s on a Ryzen 7 9800X3D, one file at a time on one thread, and many at once on \SpeedThreads{}. The third column is the packed size.}\label{tab:speed}
+\end{table}
+
+Table~\ref{tab:speed} gives our own speeds. With many files at once the engine packs \SpeedPackMany{} and restores \SpeedRestoreMany{}~MB/s. That is slower than the other fast compressors: in a separate run on a busy machine bsc packed about twice and restored about 1.4 times as fast, and zstd restored about 19 times as fast. % wide.py SPEED: 74-86/123-153 against 142/192 and 2,631
+On one thread each, paq8px takes about \SpeedVsPaq{} times as long as ours, at 0.008~MB/s. % wide.py SPEED
+
+\subsection{Video}
+
+\begin{table*}[t]
+\centering
+\resizebox{\textwidth}{!}{\input{../generated/video}}
+\caption{Lossless video. Sizes in percent of the raw clip, and frames per second. All formats were restored and compared frame by frame. The speeds were measured on 8 threads while other programs ran.}\label{tab:video}
+\end{table*}
+
+On \VideoClips{} clips that nothing was tuned on, \VideoRaw{}~GB of raw video, ours is the smallest on \VideoWins{} (Table~\ref{tab:video}), against FFV1~\cite{ffv1} and the lossless modes of H.264, H.265, VP9 and AV1. In 1080p clips restore several times as fast as they play, but not all of 4K does. Packing is slower than playing.
+One clip in 12 bits with much noise wasn't recognized as video, and on a drawn film in the tuned set H.264 is smaller, as the search takes two frames for one there.
+
+\section{What didn't pay}
+
+\begin{itemize}
+\item \emph{Sums of functions} whose numbers are stored in place of the data (waves, Walsh functions, products of periodic sequences, matrices of low rank) beat the engine on no real file. A sum of $K$ waves obeys a recurrence with $2K$ terms, which an adaptive predictor learns from
+what it has decoded, at no cost for amplitude and phase. % FINDINGS.md, Functions that interfere
+\item \emph{Knowledge of other files}: a dictionary trained on 8{,}311 text-like files made 70 others 0.5\% smaller at most. % FINDINGS.md, A memory of other files hardly helps
+\item \emph{Similar pieces side by side.} Putting pieces of an archive in groups by their statistics gave under 0.3\% with the best of four ways for each file in hindsight. % FINDINGS.md, Similar pieces together
+\item \emph{Frames in another order}, forward and back as in lossy formats, made video 1.2\% larger. % FINDINGS.md, Films
+\end{itemize}
+
+\section{Limitations}
+
+We didn't run kanzi, bzip3, zpaq, mcm or OpenZL, which a complete comparison needs. All speeds come from one processor with AVX-512. A build without it takes 1.2 to 1.3 times the cycles on the same machine for the tuned files. % README
+The \WideFiles{} files are few for each kind, and 12 of them are the Calgary corpus, on which compressors have been tried since the 1980s, paq8px probably among them. The format isn't settled, and there is no release.
+
+The engine is written in C and isn't verified. A port to a language with machine-checked proofs is under way and has found faults by which some files were lost. These are repaired, and a companion report describes them.
+
+\section{Conclusion}
+
+Looking for the process that made the data brings a fast compressor near to one that is hundreds of times as slow, on files that it wasn't tuned on. Where data has no such process that we can find, mixing many contexts still wins, by 9\% to 18\% on text, tables and programs. % generated/kinds.tex
+
+\paragraph{Use of AI.} The code and this draft were written mostly by Claude, an AI system made by Anthropic, under the direction of the project's owner.
+
+\bibliographystyle{plain}
+\bibliography{../refs}
+\end{document}

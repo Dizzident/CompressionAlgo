@@ -33,6 +33,26 @@ def unsort_checked(text):
     return once(text, "must(!libsais_unbwt_omp(", "must(!unsort_checked(")
 
 
+def films_made(text):
+    """fast.c, but filmed.h says which frames of a film are packed in another way. And a film is refused unless each byte of its frames belongs to one sample, or to what is left of a row, and
+    to nothing else, as engine/films has it: C takes such notes, and gives what malloc() had there. Where C checks that itself, its video.h stays as it is."""
+    video = (FAST / "video.h").read_text()
+    if "*const taken = " not in video:
+        video = once(video, "    must(bits <= 8 * wide);\n", "    must(bits <= 8 * wide && (planes == 3 || !(form & 3)));\n")
+        pad = "    if (pad) must(l.line[0] * H <= bytes && l.line[0] >= pad);\n"
+        video = once(video, pad, "")
+        video = once(video, "    const int frames = (int)get_in(r, 2, n / bytes), group = ", pad + """    int64_t all = (int64_t)pad * H; uint8_t *const taken = got(calloc((size_t)bytes, 1)); int twice = 0;
+    for (int k = 0; k < planes; k++) {
+        all += (int64_t)size[k][0] * size[k][1] * wide;
+        for (int y = 0; y < size[k][1]; y++) for (int x = 0; x < size[k][0]; x++) for (int b = 0; b < wide; b++) twice |= taken[l.at[k] + y * l.line[k] + (int64_t)x * l.dx[k] + b]++;
+    }
+    if (pad) for (int y = 0; y < H; y++) for (int b = 0; b < pad; b++) twice |= taken[(y + 1) * l.line[0] - pad + b]++;
+    free(taken);
+    must(all == bytes && !twice);
+    const int frames = (int)get_in(r, 2, n / bytes), group = """)
+    return once(text, '#include "video.h"\n', '#include "vid.h"\n#include "venc.h"\n#define v_plain v_plain_usual\n' + video + "\n#undef v_plain\n")
+
+
 def build(source, to, change=lambda text: text, options=("-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined")):
     """The C side from `source`, which includes fast.c, with checks for memory and undefined behavior. `change` changes the text of fast.c."""
     with tempfile.TemporaryDirectory() as src:

@@ -93,7 +93,7 @@ fn ranges(r: &[u8], at: usize, count: usize) -> Option<(Vec<Range>, usize)>
 }
 
 /// Which rows the bands get.
-fn cuts(w: usize, rows: usize, parts: usize) -> Cuts
+pub fn cuts(w: usize, rows: usize, parts: usize) -> Cuts
     requires { (0 < w) × (w ≤ 32768) × (rows ≤ 1073741824) × (0 < parts) × (parts ≤ 64) }
     ensures value { result ≡ specs.cuts w rows parts }
     ensures small { (result.first ≤ rows) × (result.each ≤ 1073741824) }
@@ -131,8 +131,8 @@ fn blank(all: &[Range], samples: usize) -> Vec<Plane>
     out
 }
 
-/// Adds the samples of a band to those above it.
-fn joined(got: Vec<Plane>, parts: Vec<Part>) -> Vec<Plane>
+/// Adds the samples of a band to those above it. `only` says that no other band comes, and just saves memory.
+fn joined(got: Vec<Plane>, parts: Vec<Part>, only: bool) -> Vec<Plane>
     ensures { result ≡ specs.joined got parts }
 {
     let mut out = Vec::new();
@@ -140,11 +140,22 @@ fn joined(got: Vec<Plane>, parts: Vec<Part>) -> Vec<Plane>
     for g in got {
         let mut g = g;
         if let Some(p) = from.next() {
-            join(&mut g.vals, &p.vals);
+            append(&mut g.vals, p.vals, only);
         }
         out.push(g);
     }
     out
+}
+
+/// Adds l at the end. If l is all that there will be, it isn't copied.
+fn append(out: &mut Vec<u32>, l: Vec<u32>, only: bool)
+    ensures { out.new ≡ out.old ++ l }
+{
+    if only && out.len() == 0 {
+        *out = l;
+    } else {
+        join(out, &l);
+    }
 }
 
 /// Adds l at the end.
@@ -188,7 +199,7 @@ fn more(r: &[u8], at: usize, c: &Cuts, w: usize, rows: usize, known: &[planes::P
     for k in 0..c.more {
         let (d, e) = stream(r, pos)?;
         let some = if c.each < rows - y { c.each } else { rows - y };
-        got = joined(got, band(copied(known), w, some, &d)?);
+        got = joined(got, band(copied(known), w, some, &d)?, false);
         y += some;
         pos = e;
     }
@@ -207,7 +218,7 @@ fn decoded(r: &[u8], at: usize, count: usize, w: usize, rows: usize, parts: usiz
     let (d, j) = stream(r, i)?;
     let first = band(starts(&all, (w * rows) as u64), w, c.first, &d)?;
     let known = learned(&first);
-    more(r, j, &c, w, rows, &known, joined(blank(&all, w * rows), first))
+    more(r, j, &c, w, rows, &known, joined(blank(&all, w * rows), first, c.more == 0))
 }
 
 /// Takes plane i.
@@ -348,7 +359,7 @@ fn hidden(r: &[u8], at: usize, w: usize, rows: usize, parts: usize) -> Option<(V
 // ---- the picture
 
 /// Which plane channel c is. Of three the second one is coded first.
-fn channel(count: usize, c: usize) -> usize
+pub fn channel(count: usize, c: usize) -> usize
     ensures { result ≡ specs.channel count c }
 {
     if count == 3 && c < 2 { 1 - c } else { c }
@@ -365,7 +376,7 @@ fn value(all: &[Plane], k: usize, i: usize) -> u32
 fn woven(all: &[Plane], count: usize, wide: usize, n: usize) -> Vec<u8>
     ensures { result ≡ specs.woven all.now count wide n }
 {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(n.saturating_mul(count).saturating_mul(wide));
     for i in 0..n {
         for c in 0..count {
             little(value(all, channel(count, c), i) as u64, wide, &mut out);

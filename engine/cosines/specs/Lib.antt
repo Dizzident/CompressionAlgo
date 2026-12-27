@@ -1,0 +1,310 @@
+-- Path 24 of prototype/fast/fast.c: `restore rest n room l` puts the pictures that the notes l tell of back between the bytes that stood around them.
+-- Everything here takes the same steps as cosines_decode does. How a picture is written is in Rattle.scans.specs, and how its numbers were packed in Rattle.squares.specs.
+
+pub mod Lengths
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+pub from Rattle.cosines.types use Parts, Plain, Seen, Sizes, Steps
+pub from Rattle.headers.specs use after, follow, stream, told, value, within, Within
+from Rattle.lists.specs use get
+pub from Rattle.reading.specs use Long
+from Rattle.scans.specs use Small, group, table, write, write_pass
+from Rattle.scans.types use Four, Ink, Lay, Pass, Table
+from Rattle.squares.specs use band
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub Next : Type 0 → Type 0
+Next A = Option (A × List ℕ)
+
+unfoldable pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb a b) a b
+
+unfoldable pub most : ℕ → ℕ
+most many = 6291456 / many
+
+unfoldable pub rows : Sizes → ℕ
+rows s = (s.groups + s.across - 1) / s.across
+
+-- ---- the notes on a picture
+
+abbrev pub sized : ℕ → ℕ → ℕ × List ℕ → Next Sizes
+sized first groups across = Some (record { g = group (first % 7); passes = first / 7; groups = groups; across = across.0 }, across.1)
+
+abbrev pub with_groups : ℕ → ℕ × List ℕ → Next Sizes
+with_groups first groups = follow (within 2 4096 groups.1) (sized first groups.0)
+
+abbrev pub with_first : ℕ × List ℕ → Next Sizes
+with_first first = follow (within 1 (most (group (first.0 % 7)).many) first.1) (with_groups first.0)
+
+unfoldable pub sizes : List ℕ → Next Sizes
+sizes l = follow (within 0 174 l) with_first
+
+abbrev pub Good : Sizes → Type 0
+Good s = Small s.g × (0 < s.g.colors) × (s.g.colors ≤ 3) × (2 ≤ s.across) × (s.across ≤ 4096) × (0 < s.groups) × (s.groups ≤ 6291456)
+
+abbrev pub Sized : Option (Sizes × ℕ) → Type 0
+Sized None = ⊤
+Sized (Some got) = Good got.0
+
+abbrev pub plain_all : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Plain
+plain_all every spare first others first2 x =
+    Some (record { every = every; spare = spare; first = first; others = others; first2 = first2; others2 = x.0 }, x.1)
+
+abbrev pub plain_4 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Plain
+plain_4 at every spare first others x = follow (within 0 at x.1) (plain_all every spare first others x.0)
+
+abbrev pub plain_3 : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Plain
+plain_3 at every spare first x = follow (within 0 at x.1) (plain_4 at every spare first x.0)
+
+abbrev pub plain_2 : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Plain
+plain_2 at every spare x = follow (within 0 at x.1) (plain_3 at every spare x.0)
+
+abbrev pub plain_1 : ℕ → ℕ → ℕ × List ℕ → Next Plain
+plain_1 at every x = follow (within 0 at x.1) (plain_2 at every x.0)
+
+abbrev pub plain_0 : ℕ → ℕ × List ℕ → Next Plain
+plain_0 at x = follow (within 0 127 x.1) (plain_1 at x.0)
+
+unfoldable pub plain : ℕ → ℕ → List ℕ → Next Plain
+plain groups at l = follow (within 0 groups l) (plain_0 at)
+
+unfoldable pub right : ℕ → ℕ → ℕ → ℕ → Bool
+right from to color colors = cond (ltb 0 from) (ltb color colors && leb from to) ((ltb color colors || eqb color 3) && eqb to 0)
+
+abbrev pub passed : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Pass
+passed span of back x = Some (record { from = span / 64; to = span % 64; color = of / 2; more = eqb (of % 2) 1; back = back; back2 = x.0 }, x.1)
+
+abbrev pub with_back : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Pass
+with_back n span of x = follow (within 0 n x.1) (passed span of x.0)
+
+abbrev pub with_of : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Pass
+with_of n colors span x = cond (right (span / 64) (span % 64) (x.0 / 2) colors) (follow (within 0 n x.1) (with_back n span x.0)) None
+
+abbrev pub with_span : ℕ → ℕ → ℕ × List ℕ → Next Pass
+with_span n colors x = follow (within 0 7 x.1) (with_of n colors x.0)
+
+unfoldable pub pass : ℕ → ℕ → List ℕ → Next Pass
+pass n colors l = follow (within 0 4095 l) (with_span n colors)
+
+-- What a pass needs so that it can be written.
+abbrev pub Can : Pass → Type 0
+Can p = (p.to < 64) × (p.color < 4) × ((0 < p.from) → p.color < 3)
+
+abbrev pub Fine : Option (Pass × ℕ) → Type 0
+Fine None = ⊤
+Fine (Some got) = Can got.0
+
+abbrev pub Each : List Pass → Type 0
+Each [] = ⊤
+Each (p ∷ l) = Can p × Each l
+
+abbrev pub AllFine : Option (Parts × ℕ) → Type 0
+AllFine None = ⊤
+AllFine (Some got) = Each got.0.passes
+
+-- The next passes from pass k on, behind those that are there.
+unfoldable pub passes : ℕ → ℕ → ℕ → ℕ → List Pass → List ℕ → List ℕ → Next (List Pass × List ℕ)
+passes zero k n colors had gaps l = Some ((had, gaps), l)
+passes (suc left) k n colors had gaps l =
+    follow (within 0 (cond (ltb 0 k) n 0) l)
+      (λ (gap : ℕ × List ℕ). follow (pass n colors gap.1) (λ (p : Pass × List ℕ). passes left (suc k) n colors (had ++ [ p.0 ]) (gaps ++ [ gap.0 ]) p.1))
+
+abbrev pub parted : ℕ → (List Pass × List ℕ) × List ℕ → Next Parts
+parted cut x = Some (record { cut = cut / 2; cut2 = cut % 2; passes = x.0.0; gaps = x.0.1 }, x.1)
+
+abbrev pub with_cut : Sizes → ℕ → ℕ × List ℕ → Next Parts
+with_cut s n x =
+    cond (not (eqb (s.groups % s.across) 0) || (leb s.g.wide (x.0 / 2) || leb s.g.high (x.0 % 2))) None
+      (follow (passes s.passes 0 n s.g.colors [] [] x.1) (parted x.0))
+
+unfoldable pub parts : Sizes → ℕ → List ℕ → Next Parts
+parts s n l = follow (within 0 3 l) (with_cut s n)
+
+-- Whether none of the first k steps from place `at` on is 0.
+unfoldable pub none_zero : ℕ → List ℕ → ℕ → Bool
+none_zero zero d at = true
+none_zero (suc k) d at = none_zero k d at && not (eqb (get d (at + k)) 0)
+
+unfoldable pub stepped : List ℕ → ℕ → Bool
+stepped d back = cond (eqb back 0) true (cond (ltb back 64 || ltb (length d) back) false (none_zero 64 d (length d - back)))
+
+abbrev pub with_others : List ℕ → ℕ → ℕ × List ℕ → Next Steps
+with_others d first x = cond (stepped d x.0) (Some (record { first = first; others = x.0 }, x.1)) None
+
+abbrev pub with_steps : List ℕ → ℕ × List ℕ → Next Steps
+with_steps d x = cond (stepped d x.0) (follow (within 0 (length d) x.1) (with_others d x.0)) None
+
+unfoldable pub steps : List ℕ → List ℕ → Next Steps
+steps d l = follow (within 0 (length d) l) (with_steps d)
+
+unfoldable pub list : List ℕ → ℕ → List ℕ
+list d back = cond (leb 64 back && leb back (length d)) (take 64 (drop (length d - back) d)) []
+
+unfoldable pub another : List ℕ → ℕ → ℕ → Table → Option Table
+another d back want old = cond (ltb 0 back) (table d back want) (Some old)
+
+unfoldable pub four : List ℕ → Plain → Option Four
+four d p =
+    follow (table d p.first 1)
+      (λ (first : Table). follow (table d p.others 2)
+        (λ (others : Table). follow (another d p.first2 1 first)
+          (λ (first2 : Table). follow (another d p.others2 2 others)
+            (λ (others2 : Table). Some (record { first = first; others = others; first2 = first2; others2 = others2 })))))
+
+-- ---- its numbers
+
+unfoldable pub takes : Sizes → ℕ → ℕ
+takes s bands =
+    let down = (rows s + bands - 1) / bands in
+    let first = 130 * ((s.across * s.g.wide + 2) * (down * s.g.high + 1)) in
+    let other = 130 * ((s.across + 2) * (down + 1)) in 128 * (s.groups * s.g.many) + first + (s.g.colors - 1) * other
+
+unfoldable pub one_band : List ℕ → Sizes → ℕ → ℕ → List ℕ → List ℕ → List ℤ → Bool × List ℤ
+one_band input s bands b steps steps2 x =
+    let top = rows s * b / bands in
+    let end = rows s * (b + 1) / bands in band input s.g s.across (end - top) (least (end * s.across) s.groups - top * s.across) steps steps2 x
+
+-- The next bands from band b on, behind the numbers that are there.
+unfoldable pub bands_from : ℕ → ℕ → Sizes → ℕ → List ℕ → List ℕ → List ℤ → List ℕ → Next (List ℤ)
+bands_from zero b s bands steps steps2 x l = Some (x, l)
+bands_from (suc left) b s bands steps steps2 x l =
+    follow (stream l)
+      (λ (input : List ℕ × List ℕ).
+        cond (one_band input.0 s bands b steps steps2 x).0 (bands_from left (suc b) s bands steps steps2 (one_band input.0 s bands b steps steps2 x).1 input.1) None)
+
+abbrev pub in_bands : Sizes → Steps → List ℕ → ℕ → ℕ × List ℕ → Next (List ℤ)
+in_bands s q d room x = cond (ltb room (takes s x.0)) None (bands_from x.0 0 s x.0 (list d q.first) (list d q.others) [] x.1)
+
+unfoldable pub numbers : Sizes → Steps → List ℕ → ℕ → List ℕ → Next (List ℤ)
+numbers s q d room l = follow (within 1 (least (rows s) 16) l) (in_bands s q d room)
+
+-- ---- how it is written
+
+unfoldable pub put_rest : Ink → List ℕ → ℕ → ℕ → ℕ → Ink × ℕ
+put_rest w rest took gap n =
+    cond (w.good && (leb gap (length rest - took) && (leb (length w.out) n && leb gap (n - length w.out)))) (record w { out = w.out ++ take gap (drop took rest) }, took + gap)
+      (record w { good = false }, took)
+
+unfoldable pub next_pass : Ink → Lay → Pass → List Pass → ℕ → List ℤ → List ℕ → ℕ → ℕ → Ink × ℕ
+next_pass w l p after gap x rest took n =
+    let s = put_rest w rest took gap n in (cond s.0.good (write_pass (record s.0 { bits = 0; have = 0 }) l p after x) s.0, s.1)
+
+abbrev pub done : Ink → ℕ → List ℕ → Next (Ink × ℕ)
+done w took l = cond w.good (Some ((w, took), l)) None
+
+abbrev pub written : Sizes → Plain → ℕ → Ink → Four → List ℤ × List ℕ → Next (Ink × ℕ)
+written s p took w t x = done (write (record w { bits = 0; have = 0 }) s.g t x.0 s.groups p.every p.spare) took x.1
+
+abbrev pub with_tables : Sizes → Plain → Steps → ℕ → Ink → ℕ → List ℕ → Four → Next (Ink × ℕ)
+with_tables s p q took w room l t = follow (numbers s q w.out room l) (written s p took w t)
+
+abbrev pub whole_with : Sizes → Plain → ℕ → Ink → ℕ → Steps × List ℕ → Next (Ink × ℕ)
+whole_with s p took w room q = follow (four w.out p) (with_tables s p q.0 took w room q.1)
+
+abbrev pub whole_of : Sizes → ℕ → Ink → ℕ → Plain × List ℕ → Next (Ink × ℕ)
+whole_of s took w room p = follow (steps w.out p.1) (whole_with s p.0 took w room)
+
+unfoldable pub whole : Sizes → ℕ → Ink → ℕ → List ℕ → Next (Ink × ℕ)
+whole s took w room l = follow (plain s.groups (length w.out) l) (whole_of s took w room)
+
+abbrev pub no_pass : Pass
+no_pass = record { from = 0; to = 0; color = 0; more = false; back = 0; back2 = 0 }
+
+unfoldable pub pass_at : List Pass → ℕ → Pass
+pass_at l k = get_or l k no_pass
+
+-- The first k passes.
+unfoldable pub all_passes : ℕ → Lay → Parts → List ℤ → List ℕ → ℕ → Ink × ℕ → Ink × ℕ
+all_passes zero l p x rest n s = s
+all_passes (suc k) l p x rest n s =
+    let t = all_passes k l p x rest n s in next_pass t.0 l (pass_at p.passes k) (drop (suc k) p.passes) (get p.gaps k) x rest t.1 n
+
+unfoldable pub lay : Sizes → Parts → Lay
+lay s p = record { g = s.g; across = s.across; down = rows s; cut = p.cut; cut2 = p.cut2 }
+
+abbrev pub apart_written : Sizes → Parts → List ℕ → ℕ → Ink → ℕ → List ℤ × List ℕ → Next (Ink × ℕ)
+apart_written s p rest took w n x = let t = all_passes (length p.passes) (lay s p) p x.0 rest n (w, took) in done t.0 t.1 x.1
+
+abbrev pub apart_with : Sizes → Parts → List ℕ → ℕ → Ink → ℕ → ℕ → Steps × List ℕ → Next (Ink × ℕ)
+apart_with s p rest took w n room q = follow (numbers s q.0 w.out room q.1) (apart_written s p rest took w n)
+
+abbrev pub apart_of : Sizes → List ℕ → ℕ → Ink → ℕ → ℕ → Parts × List ℕ → Next (Ink × ℕ)
+apart_of s rest took w n room p = follow (steps w.out p.1) (apart_with s p.0 rest took w n room)
+
+unfoldable pub apart : Sizes → List ℕ → ℕ → Ink → ℕ → ℕ → List ℕ → Next (Ink × ℕ)
+apart s rest took w n room l = follow (parts s n l) (apart_of s rest took w n room)
+
+abbrev pub picture_of : List ℕ → ℕ → Ink → ℕ → ℕ → Sizes × List ℕ → Next (Ink × ℕ)
+picture_of rest took w n room s = cond (ltb 0 s.0.passes) (apart s.0 rest took w n room s.1) (whole s.0 took w room s.1)
+
+unfoldable pub picture : List ℕ → ℕ → Ink → ℕ → ℕ → List ℕ → Next (Ink × ℕ)
+picture rest took w n room l = follow (sizes l) (picture_of rest took w n room)
+
+-- ---- all pictures
+
+unfoldable pub again : Ink → Seen → ℕ → Ink
+again w old n =
+    cond (leb old.at (length w.out) && (leb old.long (length w.out - old.at) && (leb (length w.out) n && leb old.long (n - length w.out))))
+      (record w { out = w.out ++ take old.long (drop old.at w.out) }) (record w { good = false })
+
+-- What is written, the pictures that are there, and how much of the rest is there.
+abbrev pub Stand : Type 0
+Stand = Ink × List Seen × ℕ
+
+abbrev pub no_picture : Seen
+no_picture = record { at = 0; long = 0 }
+
+abbrev pub seen_again : Ink → List Seen → ℕ → ℕ → Seen → List ℕ → Next Stand
+seen_again w seen took n old l = cond (again w old n).good (Some ((again w old n, seen ++ [ old ], took), l)) None
+
+abbrev pub seen_new : ℕ → List Seen → (Ink × ℕ) × List ℕ → Next Stand
+seen_new at seen x = Some ((x.0.0, seen ++ [ record { at = at; long = length x.0.0.out - at } ], x.0.1), x.1)
+
+abbrev pub after_gap : List ℕ → ℕ → Ink → List Seen → ℕ → ℕ → ℕ × List ℕ → Next Stand
+after_gap rest took w seen n room same =
+    cond w.good
+      (cond (ltb 0 same.0) (seen_again w seen took n (get_or seen (length seen - same.0) no_picture) same.1)
+        (follow (picture rest took w n room same.1) (seen_new (length w.out) seen))) None
+
+abbrev pub with_gap : List ℕ → ℕ → Ink → List Seen → ℕ → ℕ → ℕ × List ℕ → Next Stand
+with_gap rest took w seen n room gap =
+    let s = put_rest w rest took gap.0 n in follow (within 0 (length seen) gap.1) (after_gap rest s.1 s.0 seen n room)
+
+unfoldable pub next_one : List ℕ → ℕ → Ink → List Seen → ℕ → ℕ → List ℕ → Next Stand
+next_one rest took w seen n room l = follow (within 0 (length rest - took) l) (with_gap rest took w seen n room)
+
+unfoldable pub pictures : ℕ → List ℕ → ℕ → ℕ → Stand → List ℕ → Next Stand
+pictures zero rest n room s l = Some (s, l)
+pictures (suc left) rest n room s l = follow (next_one rest s.2 s.0 s.1 n room l) (λ (t : Stand × List ℕ). pictures left rest n room t.0 t.1)
+
+abbrev pub clean : ℕ → Ink
+clean n = record { out = []; n = n; bits = 0; have = 0; good = true }
+
+abbrev pub ended : List ℕ → ℕ → Stand × List ℕ → Next (List ℕ)
+ended rest n s = cond (eqb (length s.0.0.out + (length rest - s.0.2)) n) (Some (s.0.0.out ++ drop s.0.2 rest, s.1)) None
+
+abbrev pub with_found : List ℕ → ℕ → ℕ → ℕ × List ℕ → Next (List ℕ)
+with_found rest n room found = follow (pictures found.0 rest n room (clean n, [], 0) found.1) (ended rest n)
+
+unfoldable pub restore : List ℕ → ℕ → ℕ → List ℕ → Next (List ℕ)
+restore rest n room l = follow (within 1 (n / 64) l) (with_found rest n room)
+
+-- ---- for the contracts
+
+-- What the code says, with what it wrote.
+abbrev pub went : List ℕ → Ink → Option (ℕ × ℕ) → Next (Ink × ℕ)
+went r w None = None
+went r w (Some got) = Some ((w, got.0), drop got.1 r)
+
+abbrev pub gone : List ℕ → Ink → List Seen → Option (ℕ × ℕ) → Next Stand
+gone r w seen None = None
+gone r w seen (Some got) = Some ((w, seen, got.0), drop got.1 r)
+
+abbrev pub Up : ℕ → Option (ℕ × ℕ) → Type 0
+Up most None = ⊤
+Up most (Some got) = got.0 ≤ most

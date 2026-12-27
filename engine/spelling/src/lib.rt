@@ -4,14 +4,14 @@
 //! A byte by its bits, as `prototype/fast/lastcm.h` foretells them: by 8 counters, and by what the remembered bytes have in the same place. Four
 //! sets of weights mix these, and a layer mixes the four.
 
-use asking::trained;
-use choices::Source;
-use contexts::{chances, first, odds_of, often, on, second, Known};
-use lists::{at16, at32, float, near, odds, place, put16, put_real, real, squashed, sum, weight, whole, wrap};
+use contexts::{first, often, on, second, trusted, Known};
+use lanes::{added, trained};
+use lists::{at16, at32, float, near, odds, place, put16, put_real, real, squashed, sum, whole, wrap};
 use matches::{len8, mix};
+use mirror::Side;
 use std::num::MaybeNan;
 
-ghost { from Rattle.choices.specs use Reads };
+ghost { from Rattle.mirror.specs use Goes };
 
 /// How far a counter moves, by how often it was asked, of 32768.
 pub const RATE: [u16; 16] = [23405, 13653, 9637, 7447, 6068, 5120, 4428, 3900, 3485, 3150, 2874, 2642, 2445, 2275, 2127, 1170];
@@ -50,7 +50,7 @@ pub struct Spelling {
 pub struct Half {
     pub second: bool,
     pub first: usize, // the first half, if this is the second
-    pub rows: Vec<usize>, // where 8 slots of counters begin
+    pub rows: [usize; 8], // where 8 slots of counters begin
     pub bits: usize, // where the weights begin: those by the match, and three more
     pub m1: usize,
     pub m2: usize,
@@ -135,7 +135,7 @@ fn found(m: &mut Slots, x: &[u32], k: usize, hi: usize) -> usize
 }
 
 /// The counters for half a byte: hi is 0 for the first, and else 1 more than that.
-fn rows(m: &mut Slots, x: &[u32], hi: usize, b: Before) -> Vec<usize>
+fn rows(m: &mut Slots, x: &[u32], hi: usize, b: Before) -> [usize; 8]
     requires { specs.Sane m.old × (hi < 17) }
     ensures value { (m.new, result) ≡ specs.rows m.old x.now hi b }
     ensures same { m.new.tb ≡ m.old.tb }
@@ -145,7 +145,7 @@ fn rows(m: &mut Slots, x: &[u32], hi: usize, b: Before) -> Vec<usize>
     let d = found(m, x, 2, hi);
     let e = found(m, x, 3, hi);
     let by = (b.pb % 256) as usize * 8 + len8(if b.pb > 0 { b.len } else { 0 });
-    vec![
+    [
         (b.last % 256 * 17 + hi) * 16, a, c, d, e, (BY_OLD + b.old % 2048 * 17 + hi) * 16, (BY_STATE + b.state % 256 * 17 + hi) * 16,
         (BY_MATCH + by * 17 + hi) * 16,
     ]
@@ -156,53 +156,70 @@ fn rows(m: &mut Slots, x: &[u32], hi: usize, b: Before) -> Vec<usize>
 /// What foretells one bit: 16 inputs, the four sums of them, and the chance.
 #[derive(Drop)]
 pub struct Heard {
-    pub inputs: Vec<i16>,
-    pub sums: Vec<i32>,
+    pub inputs: [i16; 16],
+    pub sums: [i32; 4],
     pub p: u32,
     pub away: bool, // not on the way of the byte that is ruled out
 }
 
-/// What the remembered byte b says at node k: 1 for a 1, -1 for a 0, 0 if that isn't on its way.
-fn says(h: &Half, b: u8, k: usize) -> i32
-    ensures value { result ≡ specs.says h.now b k }
-    ensures small { specs.sign result }
+/// What the 8 contexts remember, as far as the bits of half a byte need it.
+#[derive(Drop)]
+pub struct Voices {
+    pub half1: [u16; 8], // 16 more than this half of the last byte of each, or 0 if it has nothing to say
+    pub half2: [u16; 8], // and of the one before
+    pub odds1: [i16; 8],
+    pub odds2: [i16; 8],
+}
+
+/// What b has to say, if it is there: 16 more than its half, if the other one fits.
+fn halved(h: &Half, b: u8, there: bool) -> u16
+    ensures { result ≡ specs.halved h.now b there }
 {
-    let mine = (if h.second { b % 16 } else { b / 16 }) as usize + 16;
-    let d = depth(k);
-    if (!h.second || (b / 16) as usize == h.first) && mine >> (4 - d) == k {
-        if (mine >> (3 - d)) % 2 == 1 { 1 } else { -1 }
+    if there && (!h.second || (b / 16) as usize == h.first) { (if h.second { b % 16 } else { b / 16 }) as u16 + 16 } else { 0 }
+}
+
+fn halves(l: &Known, h: &Half, before: bool) -> [u16; 8]
+    ensures { result ≡ specs.halves l.now h.now before }
+{
+    let mut out = [0u16; 8];
+    for c in 0..8usize {
+        out[c] = if before { halved(h, second(l, c), often(l, c) % 2 == 1) } else { halved(h, first(l, c), on(l, c)) };
+    }
+    out
+}
+
+/// What a context says at node k of depth z: its odds for a 1 or for a 0, if the node is on the way of its last byte, else by the one before.
+#[inline(always)]
+fn told(half1: u16, half2: u16, odds1: i16, odds2: i16, k: u16, z: u32) -> i16
+    requires { z < 4 }
+    ensures { result ≡ specs.told half1 half2 odds1 odds2 k z }
+{
+    if half1 >> (4 - z) == k {
+        if (half1 >> (3 - z)) % 2 == 1 { odds1 } else { wrap(-(odds1 as i32)) }
+    } else if half2 >> (4 - z) == k {
+        if (half2 >> (3 - z)) % 2 == 1 { odds2 } else { wrap(-(odds2 as i32)) }
     } else {
         0
     }
 }
 
-/// Input j of node k.
-fn input(m: &Slots, runs: &[u16], l: &Known, h: &Half, k: usize, j: usize) -> i16
-    requires { (k < 16) × (j < 16) }
-    ensures { result ≡ specs.input m.now runs.now l.now h.now k j }
-{
-    if j < 8 {
-        let c = at16(&m.c, place(&h.rows, j).saturating_add(k)) as u32 / 16; // of 4096; half more leaves no chance at 0
-        return odds(2 * c + 1, 8191 - 2 * c);
-    }
-    let c = j - 8;
-    let u = chances(l, c);
-    let one = if on(l, c) { says(h, first(l, c), k) } else { 0 };
-    if one != 0 {
-        wrap(one * odds_of(at16(runs, u + 1)) as i32)
-    } else {
-        let two = if often(l, c) % 2 == 1 { says(h, second(l, c), k) } else { 0 };
-        wrap(two * odds_of(at16(runs, u + 2)) as i32)
-    }
-}
-
-fn inputs(m: &Slots, runs: &[u16], l: &Known, h: &Half, k: usize) -> Vec<i16>
+/// The 16 inputs of node k: 8 counters, and 8 contexts.
+fn inputs(m: &Slots, v: &Voices, h: &Half, k: usize) -> [i16; 16]
     requires { k < 16 }
-    ensures { result ≡ specs.inputs m.now runs.now l.now h.now k }
+    ensures { result ≡ specs.heard m.now v.now h.now k }
 {
-    let mut out: Vec<i16> = Vec::new();
-    for j in 0..16usize {
-        out.push(input(m, runs, l, h, k, j));
+    let mut c = [0u16; 8];
+    for j in 0..8usize {
+        c[j] = at16(&m.c, place(&h.rows, j).saturating_add(k));
+    }
+    let mut out = [0i16; 16];
+    'own: for j in 0..8usize {
+        let o = c[j] as u32 / 16; // of 4096; half more leaves no chance at 0
+        out[j] = odds(2 * o + 1, 8191 - 2 * o);
+    }
+    let z = depth(k) as u32;
+    'theirs: for j in 0..8usize {
+        out[8 + j] = told(v.half1[j], v.half2[j], v.odds1[j], v.odds2[j], k as u16, z);
     }
     out
 }
@@ -212,11 +229,7 @@ fn summed(l: &[i16], from: usize, inputs: &[i16]) -> i32
     requires { from < 1048576 }
     ensures { result ≡ specs.summed l.now from inputs.now }
 {
-    let mut a: i32 = 0;
-    for j in 0..16usize {
-        a = a.wrapping_add((weight(l, from + j) as i32).wrapping_mul(weight(inputs, j) as i32));
-    }
-    let a = a >> 1;
+    let a = added(l, from, inputs) >> 1;
     if a > 96468992 { 96468992 } else if a < -96468992 { -96468992 } else { a }
 }
 
@@ -249,20 +262,21 @@ fn part(w: &Weights, h: &Half, sum: i32, s: usize, k: usize, away: bool) -> Mayb
     (if away { real(&w.layer, i) } else { real(&w.barred, i) }) * (whole(sum as i64) * float(0x34000000)) // 2^-23
 }
 
-fn hear(m: &Spelling, runs: &[u16], l: &Known, h: &Half, k: usize) -> Heard
-    requires { (k < 16) × specs.Fits h.now }
+fn hear(m: &Spelling, runs: &[u16], l: &Known, v: &Voices, h: &Half, k: usize) -> Heard
+    requires { ((0 < k) × (k < 16)) × specs.Fits h.now }
+    requires voices { v.now ≡ specs.voices runs.now l.now h.now }
     ensures value { result ≡ specs.hear m.now runs.now l.now h.now k }
     ensures small { result.p < 4096 }
 {
     let w = &m.weights;
-    let inputs = inputs(&m.slots, runs, l, h, k);
+    let inputs = inputs(&m.slots, v, h, k);
     let away = h.out >> (4 - depth(k)) != k;
     let s0 = summed(&w.bits, base(h, 0, k, away), &inputs);
     let s1 = summed(&w.more, base(h, 1, k, away), &inputs);
     let s2 = summed(&w.more, base(h, 2, k, away), &inputs);
     let s3 = summed(&w.more, base(h, 3, k, away), &inputs);
     let y = (part(w, h, s0, 0, k, away) + part(w, h, s2, 2, k, away)) + (part(w, h, s1, 1, k, away) + part(w, h, s3, 3, k, away));
-    Heard { inputs, sums: vec![s0, s1, s2, s3], p: squashed(y * float(0x43317218)), away }
+    Heard { inputs, sums: [s0, s1, s2, s3], p: squashed(y * float(0x43317218)), away }
 }
 
 /// A counter after a bit: the more often it was asked, the less it moves.
@@ -336,34 +350,38 @@ fn learned(m: &mut Spelling, h: &Half, g: &Heard, k: usize, bit: bool)
 // ---- a byte
 
 /// The bit at node k, of depth z. The byte that was ruled out can't come again, so where only its last bit is open nothing is sent.
-fn step(s: &mut Source<'_>, m: &mut Spelling, runs: &[u16], l: &Known, h: &Half, k: usize) -> bool
-    requires { (k < 16) × specs.Fits h.now }
-    ensures reads { Reads (specs.step runs.now l.now h.now k m.old) s.old s.new (result, m.new) }
+fn step<S: Side>(s: &mut S, m: &mut Spelling, runs: &[u16], l: &Known, v: &Voices, h: &Half, k: usize, want: bool) -> bool
+    requires { ((0 < k) × (k < 16)) × specs.Fits h.now }
+    requires voices { v.now ≡ specs.voices runs.now l.now h.now }
+    ensures goes { Goes S-Side.writes (specs.step runs.now l.now h.now k m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → (specs.sure h.now k ≡ true → want ≡ eqb (h.now.out % 2) 0) → result ≡ want }
     ensures same { m.new.slots.tb ≡ m.old.slots.tb }
 {
     if h.second && k >= 8 && h.out / 2 == k {
         return h.out % 2 == 0;
     }
-    let g = hear(m, runs, l, h, k);
-    let bit = s.bit(g.p);
+    let g = hear(m, runs, l, v, h, k);
+    let bit = s.bit(g.p, want);
     learned(m, h, &g, k, bit);
     bit
 }
 
 /// Half a byte.
-fn half(s: &mut Source<'_>, m: &mut Spelling, runs: &[u16], l: &Known, h: &Half) -> usize
+fn half<S: Side>(s: &mut S, m: &mut Spelling, runs: &[u16], l: &Known, v: &Voices, h: &Half, want: usize) -> usize
     requires { specs.Fits h.now }
-    ensures reads { Reads (specs.half runs.now l.now h.now m.old) s.old s.new (result, m.new) }
+    requires voices { v.now ≡ specs.voices runs.now l.now h.now }
+    ensures goes { Goes S-Side.writes (specs.half runs.now l.now h.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → want < 16 → (h.now.second ≡ true → h.now.out ≢ 16 + want) → result ≡ want }
     ensures small { result < 16 }
     ensures same { m.new.slots.tb ≡ m.old.slots.tb }
 {
-    let a = step(s, m, runs, l, h, 1);
+    let a = step(s, m, runs, l, v, h, 1, want / 8 % 2 == 1);
     let k = 2 + if a { 1 } else { 0 };
-    let b = step(s, m, runs, l, h, k);
+    let b = step(s, m, runs, l, v, h, k, want / 4 % 2 == 1);
     let k = k * 2 + if b { 1 } else { 0 };
-    let c = step(s, m, runs, l, h, k);
+    let c = step(s, m, runs, l, v, h, k, want / 2 % 2 == 1);
     let k = k * 2 + if c { 1 } else { 0 };
-    let d = step(s, m, runs, l, h, k);
+    let d = step(s, m, runs, l, v, h, k, want % 2 == 1);
     k * 2 + if d { 1 } else { 0 } - 16
 }
 
@@ -375,7 +393,7 @@ fn by_match(b: Before) -> usize
     if b.pb == 0 { 0 } else if b.len >= 7 { 8704 } else { 4352 }
 }
 
-fn upper_half(b: Before, out: usize, rows: Vec<usize>) -> Half
+fn upper_half(b: Before, out: usize, rows: [usize; 8]) -> Half
     ensures value { result ≡ specs.upper_half b out rows }
     ensures fits { specs.Fits result }
 {
@@ -386,7 +404,7 @@ fn upper_half(b: Before, out: usize, rows: Vec<usize>) -> Half
 }
 
 /// The second half, after a.
-fn lower_half(b: Before, out: usize, a: usize, rows: Vec<usize>) -> Half
+fn lower_half(b: Before, out: usize, a: usize, rows: [usize; 8]) -> Half
     requires { a < 16 }
     ensures value { result ≡ specs.lower_half b out a rows }
     ensures fits { specs.Fits result }
@@ -398,14 +416,21 @@ fn lower_half(b: Before, out: usize, a: usize, rows: Vec<usize>) -> Half
 }
 
 /// A byte. `out` is 256 more than the one that is ruled out, or 0.
-pub fn spelled(s: &mut Source<'_>, m: &mut Spelling, runs: &[u16], l: &Known, x: &[u32], b: Before, out: usize) -> u8
+pub fn spelled<S: Side>(s: &mut S, m: &mut Spelling, runs: &[u16], l: &Known, x: &[u32], b: Before, out: usize, want: u8) -> u8
     requires { specs.Sane m.old.slots }
-    ensures reads { Reads (specs.spelled runs.now l.now x.now b out m.old) s.old s.new (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.spelled runs.now l.now x.now b out m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → (0 < out → out % 256 ≢ want) → result ≡ want }
     ensures same { m.new.slots.tb ≡ m.old.slots.tb }
 {
+    let odds1 = trusted(runs, l, 1);
+    let odds2 = trusted(runs, l, 2);
     let r = rows(&mut m.slots, x, 0, b);
-    let a = half(s, m, runs, l, &upper_half(b, out, r));
+    let h = upper_half(b, out, r);
+    let v = Voices { half1: halves(l, &h, false), half2: halves(l, &h, true), odds1, odds2 };
+    let a = half(s, m, runs, l, &v, &h, want as usize / 16);
     let r = rows(&mut m.slots, x, 1 + a, b);
-    let c = half(s, m, runs, l, &lower_half(b, out, a, r));
+    let g = lower_half(b, out, a, r);
+    let v = Voices { half1: halves(l, &g, false), half2: halves(l, &g, true), odds1, odds2 };
+    let c = half(s, m, runs, l, &v, &g, want as usize % 16);
     (a * 16 + c) as u8
 }

@@ -1,0 +1,430 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 24: `cosines_decode` of `prototype/fast/fast.c`. Pictures of cosines were taken out of the data, and the rest was packed as if they had never been there.
+//! Of each picture there is where it was, how it was written, and its numbers in bands, each packed by itself.
+
+ghost { use Rattle.scans.specs as scans };
+
+use blocks::join;
+use headers::within;
+use lists::{at64, at8};
+use reading::stream;
+use scans::{group, table, write, write_pass, Four, Group, Ink, Lay, Pass, Table};
+use std::mem;
+use squares::band;
+
+/// The first notes on a picture: its kind, in how many passes it was written, or 0, how many groups it has, and how many of them stand in a row.
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    pub g: Group,
+    pub passes: usize,
+    pub groups: usize,
+    pub across: usize,
+}
+
+/// How a picture without passes was written: with a mark after `every` groups, or none if that is 0, `spare` for the last bits, and tables so far before it.
+/// Of the last two a 0 says that they are the first two again.
+#[derive(Clone, Copy)]
+pub struct Plain {
+    pub every: usize,
+    pub spare: u32,
+    pub first: usize,
+    pub others: usize,
+    pub first2: usize,
+    pub others2: usize,
+}
+
+/// How a picture in passes was written: how many columns and rows of squares the last groups lack, the passes, and how much stands before each.
+#[derive(Drop)]
+pub struct Parts {
+    pub cut: usize,
+    pub cut2: usize,
+    pub passes: Vec<Pass>,
+    pub gaps: Vec<u64>,
+}
+
+/// How far before a picture the steps of its first color are, and those of the others. A 0 says that they aren't there.
+#[derive(Clone, Copy)]
+pub struct Steps {
+    pub first: usize,
+    pub others: usize,
+}
+
+/// A picture that is there: where it begins, and how long it is.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    pub at: usize,
+    pub long: usize,
+}
+
+const NO_PASS: Pass = Pass { from: 0, to: 0, color: 0, more: false, back: 0, back2: 0 };
+
+fn least(a: usize, b: usize) -> usize
+    ensures { result ≡ specs.least a b }
+{
+    if a < b { a } else { b }
+}
+
+/// The most groups of `many` squares that a picture may have. This doesn't go by how many bytes are left, since a large picture may be nearly empty.
+fn most(many: usize) -> usize
+    requires { 0 < many }
+    ensures value { result ≡ specs.most many }
+    ensures small { result ≤ 6291456 }
+{
+    6291456 / many
+}
+
+/// Rows of groups.
+fn rows(s: &Sizes) -> usize
+    requires { (0 < s.now.across) × (s.now.across ≤ 4096) × (s.now.groups ≤ 6291456) }
+    ensures value { result ≡ specs.rows s.now }
+    ensures small { result ≤ 6291456 }
+{
+    (s.groups + s.across - 1) / s.across
+}
+
+/// The first notes on a picture.
+fn sizes(r: &[u8], at: usize) -> Option<(Sizes, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.sizes (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Sized result }
+{
+    let (first, i) = within(r, at, 0, 174)?;
+    let g = group((first % 7) as usize);
+    let (groups, i) = within(r, i, 1, most(g.many) as u64)?;
+    let (across, i) = within(r, i, 2, 4096)?;
+    Some((Sizes { g, passes: (first / 7) as usize, groups: groups as usize, across: across as usize }, i))
+}
+
+/// How a picture without passes was written, which has so many groups and begins `at` bytes behind the beginning.
+fn plain(r: &[u8], i: usize, groups: usize, at: usize) -> Option<(Plain, usize)>
+    requires { i ≤ length r.now }
+    ensures all { specs.plain groups at (drop i r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (every, i) = within(r, i, 0, groups as u64)?;
+    let (spare, i) = within(r, i, 0, 127)?;
+    let (first, i) = within(r, i, 0, at as u64)?;
+    let (others, i) = within(r, i, 0, at as u64)?;
+    let (first2, i) = within(r, i, 0, at as u64)?;
+    let (others2, i) = within(r, i, 0, at as u64)?;
+    let p = Plain {
+        every: every as usize,
+        spare: spare as u32,
+        first: first as usize,
+        others: others as usize,
+        first2: first2 as usize,
+        others2: others2 as usize,
+    };
+    Some((p, i))
+}
+
+/// Whether a pass may hold these numbers of these colors. Color 3 stands for all of them, which only a pass of first numbers can have.
+fn right(from: usize, to: usize, color: usize, colors: usize) -> bool
+    ensures { result ≡ specs.right from to color colors }
+{
+    if from > 0 { color < colors && from <= to } else { (color < colors || color == 3) && to == 0 }
+}
+
+/// The notes of one pass of a picture in data of n bytes.
+fn pass(r: &[u8], i: usize, n: usize, colors: usize) -> Option<(Pass, usize)>
+    requires { (i ≤ length r.now) × (colors ≤ 3) }
+    ensures all { specs.pass n colors (drop i r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Fine result }
+{
+    let (span, i) = within(r, i, 0, 4095)?;
+    let (of, i) = within(r, i, 0, 7)?;
+    let from = (span / 64) as usize;
+    let to = (span % 64) as usize;
+    let color = (of / 2) as usize;
+    if !right(from, to, color, colors) {
+        return None;
+    }
+    let (back, i) = within(r, i, 0, n as u64)?;
+    let (back2, i) = within(r, i, 0, n as u64)?;
+    Some((Pass { from, to, color, more: of % 2 == 1, back: back as usize, back2: back2 as usize }, i))
+}
+
+/// How a picture in passes was written.
+fn parts(r: &[u8], i: usize, s: &Sizes, n: usize) -> Option<(Parts, usize)>
+    requires { (i ≤ length r.now) × (0 < s.now.across) × (s.now.g.colors ≤ 3) }
+    ensures all { specs.parts s.now n (drop i r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.AllFine result }
+{
+    let (cut, i) = within(r, i, 0, 3)?;
+    let cut2 = (cut % 2) as usize;
+    let cut = (cut / 2) as usize;
+    if s.groups % s.across != 0 || cut >= s.g.wide || cut2 >= s.g.high {
+        return None;
+    }
+    let mut passes = Vec::new();
+    let mut gaps = Vec::new();
+    let mut i = i;
+    for k in 0..s.passes {
+        let (gap, j) = within(r, i, 0, if k > 0 { n as u64 } else { 0 })?;
+        let (p, j) = pass(r, j, n, s.g.colors)?;
+        passes.push(p);
+        gaps.push(gap);
+        i = j;
+    }
+    Some((Parts { cut, cut2, passes, gaps }, i))
+}
+
+/// Whether there are 64 steps so far before the end of d, none of which is 0. A `back` of 0 says that there are none.
+fn stepped(d: &[u8], back: usize) -> bool
+    ensures { result ≡ specs.stepped d.now back }
+{
+    if back == 0 {
+        return true;
+    }
+    if back < 64 || back > d.len() {
+        return false;
+    }
+    let mut good = true;
+    for k in 0..64usize {
+        good = good && at8(d, d.len() - back + k) != 0;
+    }
+    good
+}
+
+/// Where the steps for a picture that begins behind d are.
+fn steps(r: &[u8], i: usize, d: &[u8]) -> Option<(Steps, usize)>
+    requires { i ≤ length r.now }
+    ensures all { specs.steps d.now (drop i r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (first, i) = within(r, i, 0, d.len() as u64)?;
+    if !stepped(d, first as usize) {
+        return None;
+    }
+    let (others, i) = within(r, i, 0, d.len() as u64)?;
+    if !stepped(d, others as usize) {
+        return None;
+    }
+    Some((Steps { first: first as usize, others: others as usize }, i))
+}
+
+/// The steps that stand so far before the end of d, or none.
+fn list(d: &[u8], back: usize) -> &[u8]
+    ensures { result.now ≡ specs.list d.now back }
+{
+    if back >= 64 && back <= d.len() { &d[d.len() - back..d.len() - back + 64] } else { &d[0..0] }
+}
+
+/// A table of its own, or the same as an earlier one.
+fn another(d: &[u8], back: usize, want: u32, old: &Table) -> Option<Table>
+    requires { length d.now < 2 ^ 60 }
+    ensures { result ≡ specs.another d.now back want old.now }
+{
+    if back > 0 { table(d, back, want) } else { Some(old.clone()) }
+}
+
+/// The tables of a picture that isn't in passes, from the bytes before it.
+fn four(d: &[u8], p: &Plain) -> Option<Four>
+    requires { length d.now < 2 ^ 60 }
+    ensures { result ≡ specs.four d.now p.now }
+{
+    let first = table(d, p.first, 1)?;
+    let others = table(d, p.others, 2)?;
+    let first2 = another(d, p.first2, 1, &first)?;
+    let others2 = another(d, p.others2, 2, &others)?;
+    Some(Four { first, others, first2, others2 })
+}
+
+/// How much memory a picture takes in so many bands, as C counts it.
+fn takes(s: &Sizes, bands: usize) -> u64
+    requires { specs.Good s.now × (0 < bands) × (bands ≤ 16) }
+    ensures { result ≡ specs.takes s.now bands }
+{
+    let down = (rows(s) + bands - 1) / bands;
+    let first = 130 * ((s.across * s.g.wide + 2) * (down * s.g.high + 1));
+    let other = 130 * ((s.across + 2) * (down + 1));
+    (128 * (s.groups * s.g.many) + first + (s.g.colors - 1) * other) as u64
+}
+
+/// The numbers of band b of so many behind those that are there, or false if the stream is damaged.
+fn one_band(input: &[u8], s: &Sizes, bands: usize, b: usize, steps: &[u8], steps2: &[u8], x: &mut Vec<i16>) -> bool
+    requires { specs.Good s.now × (0 < bands) × (bands ≤ 16) × (b < bands) }
+    ensures { (result, x.new) ≡ specs.one_band input.now s.now bands b steps.now steps2.now x.old }
+{
+    let down = rows(s);
+    let top = down * b / bands;
+    let end = down * (b + 1) / bands;
+    let until = least(end * s.across, s.groups);
+    band(input, &s.g, s.across, end.saturating_sub(top), until.saturating_sub(top * s.across), steps, steps2, x)
+}
+
+/// The numbers of a picture that begins behind d. They may take so much room.
+fn numbers(r: &[u8], i: usize, s: &Sizes, q: &Steps, d: &[u8], room: u64) -> Option<(Vec<i16>, usize)>
+    requires { (i ≤ length r.now) × specs.Good s.now }
+    ensures all { specs.numbers s.now q.now d.now room (drop i r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (bands, i) = within(r, i, 1, least(rows(s), 16) as u64)?;
+    let bands = bands as usize;
+    if takes(s, bands) > room {
+        return None;
+    }
+    let (steps, steps2) = (list(d, q.first), list(d, q.others));
+    let mut x: Vec<i16> = Vec::new();
+    let mut i = i;
+    for b in 0..bands {
+        let (input, j) = stream(r, i)?;
+        if !one_band(&input, s, bands, b, steps, steps2, &mut x) {
+            return None;
+        }
+        i = j;
+    }
+    Some((x, i))
+}
+
+/// Copies `gap` bytes of the rest from place `took` on, if they are there and the data stays within n bytes. Returns how much of the rest is there now.
+fn put_rest(w: &mut Ink, rest: &[u8], took: usize, gap: usize, n: usize) -> usize
+    requires { took ≤ length rest.now }
+    ensures value { (w.new, result) ≡ specs.put_rest w.old rest.now took gap n }
+    ensures small { w.new.good ≡ true → length w.new.out ≤ n }
+    ensures there { result ≤ length rest.now }
+{
+    if w.good && gap <= rest.len() - took && w.out.len() <= n && gap <= n - w.out.len() {
+        join(&mut w.out, &rest[took..took + gap]);
+        took + gap
+    } else {
+        w.good = false;
+        took
+    }
+}
+
+/// Writes a pass, and before it what stood there.
+fn next_pass(w: &mut Ink, l: &Lay, p: &Pass, after: &[Pass], gap: usize, x: &[i16], rest: &[u8], took: usize, n: usize) -> usize
+    requires { (took ≤ length rest.now) × (n < 2 ^ 60) × scans.Lies l.now × specs.Can p.now }
+    ensures value { (w.new, result) ≡ specs.next_pass w.old l.now p.now after.now gap x.now rest.now took n }
+    ensures there { result ≤ length rest.now }
+{
+    let end = put_rest(w, rest, took, gap, n);
+    if w.good {
+        w.bits = 0;
+        w.have = 0;
+        write_pass(w, l, p, after, x);
+    }
+    end
+}
+
+/// A picture without passes. Returns how much of the rest is there now, and where the notes go on.
+fn whole(r: &[u8], i: usize, s: &Sizes, took: usize, w: &mut Ink, room: u64) -> Option<(usize, usize)>
+    requires { (i ≤ length r.now) × specs.Good s.now × (length w.old.out < 2 ^ 60) }
+    ensures all { specs.whole s.now took w.old room (drop i r.now) ≡ specs.went r.now w.new result }
+    ensures inside { specs.Within r.now result }
+    ensures there { specs.Up took result }
+{
+    let (p, i) = plain(r, i, s.groups, w.out.len())?;
+    let (q, i) = steps(r, i, &w.out)?;
+    let t = four(&w.out, &p)?;
+    let (x, i) = numbers(r, i, s, &q, &w.out, room)?;
+    w.bits = 0;
+    w.have = 0;
+    write(w, &s.g, &t, &x, s.groups, p.every, p.spare);
+    if w.good { Some((took, i)) } else { None }
+}
+
+/// Pass k of these, if it is there.
+fn pass_at(l: &[Pass], k: usize) -> Pass
+    ensures { result ≡ specs.pass_at l.now k }
+{
+    if k < l.len() { l[k] } else { NO_PASS }
+}
+
+/// A picture in passes. Returns how much of the rest is there now, and where the notes go on.
+fn apart(r: &[u8], i: usize, s: &Sizes, rest: &[u8], took: usize, w: &mut Ink, n: usize, room: u64) -> Option<(usize, usize)>
+    requires { (i ≤ length r.now) × specs.Good s.now × (took ≤ length rest.now) × (n < 2 ^ 60) }
+    ensures all { specs.apart s.now rest.now took w.old n room (drop i r.now) ≡ specs.went r.now w.new result }
+    ensures inside { specs.Within r.now result }
+    ensures there { specs.Up (length rest.now) result }
+{
+    let (p, i) = parts(r, i, s, n)?;
+    let (q, i) = steps(r, i, &w.out)?;
+    let (x, i) = numbers(r, i, s, &q, &w.out, room)?;
+    let l = Lay { g: s.g, across: s.across, down: rows(s), cut: p.cut, cut2: p.cut2 };
+    let mut took = took;
+    for k in 0..p.passes.len() {
+        took = next_pass(w, &l, &pass_at(&p.passes, k), &p.passes[k + 1..p.passes.len()], at64(&p.gaps, k) as usize, &x, rest, took, n);
+    }
+    if w.good { Some((took, i)) } else { None }
+}
+
+/// A picture. Returns how much of the rest is there now, and where the notes go on.
+fn picture(r: &[u8], i: usize, rest: &[u8], took: usize, w: &mut Ink, n: usize, room: u64) -> Option<(usize, usize)>
+    requires { (i ≤ length r.now) × (took ≤ length rest.now) × (n < 2 ^ 60) × (length w.old.out < 2 ^ 60) }
+    ensures all { specs.picture rest.now took w.old n room (drop i r.now) ≡ specs.went r.now w.new result }
+    ensures inside { specs.Within r.now result }
+    ensures there { specs.Up (length rest.now) result }
+{
+    let (s, i) = sizes(r, i)?;
+    if s.passes > 0 { apart(r, i, &s, rest, took, w, n, room) } else { whole(r, i, &s, took, w, room) }
+}
+
+/// Copies a picture that is there, if the data stays within n bytes.
+fn again(w: &mut Ink, old: Seen, n: usize)
+    ensures { w.new ≡ specs.again w.old old n }
+{
+    if old.at <= w.out.len() && old.long <= w.out.len() - old.at && w.out.len() <= n && old.long <= n - w.out.len() {
+        for k in 0..old.long {
+            let b = at8(&w.out, old.at + k);
+            w.out.push(b);
+        }
+    } else {
+        w.good = false;
+    }
+}
+
+/// Picture k and what stands before it. `seen` has the k pictures before. Returns how much of the rest is there now, and where the notes go on.
+fn next_one(r: &[u8], i: usize, seen: &mut Vec<Seen>, rest: &[u8], took: usize, w: &mut Ink, n: usize, room: u64) -> Option<(usize, usize)>
+    requires { (i ≤ length r.now) × (took ≤ length rest.now) × (n < 2 ^ 60) }
+    ensures all { specs.next_one rest.now took w.old seen.old n room (drop i r.now) ≡ specs.gone r.now w.new seen.new result }
+    ensures inside { specs.Within r.now result }
+    ensures there { specs.Up (length rest.now) result }
+{
+    let (gap, i) = within(r, i, 0, (rest.len() - took) as u64)?;
+    let took = put_rest(w, rest, took, gap as usize, n);
+    let (same, i) = within(r, i, 0, seen.len() as u64)?;
+    if !w.good {
+        return None;
+    }
+    let at = w.out.len();
+    if same > 0 {
+        let old = seen[seen.len() - same as usize];
+        again(w, old, n);
+        seen.push(old);
+        return if w.good { Some((took, i)) } else { None };
+    }
+    let (took, i) = picture(r, i, rest, took, w, n, room)?;
+    seen.push(Seen { at, long: w.out.len().saturating_sub(at) });
+    Some((took, i))
+}
+
+/// n bytes from the rest and the notes at place `at` of r on, and where these end. The numbers of a picture may take `room` bytes.
+pub fn restore(r: &[u8], at: usize, rest: &[u8], n: usize, room: u64) -> Option<(Vec<u8>, usize)>
+    requires { (at ≤ length r.now) × (n < 2 ^ 60) }
+    ensures all { specs.restore rest.now n room (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    let (found, i) = within(r, at, 1, n as u64 / 64)?;
+    let mut w = Ink { out: Vec::new(), n, bits: 0, have: 0, good: true };
+    let mut seen: Vec<Seen> = Vec::new();
+    let mut took: usize = 0;
+    let mut i = i;
+    for _ in 0..found as usize {
+        let (t, j) = next_one(r, i, &mut seen, rest, took, &mut w, n, room)?;
+        took = t;
+        i = j;
+    }
+    if w.out.len() + (rest.len() - took) != n {
+        return None;
+    }
+    join(&mut w.out, &rest[took..rest.len()]);
+    Some((mem::take(&mut w.out), i))
+}

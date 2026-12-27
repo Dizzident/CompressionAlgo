@@ -23,7 +23,8 @@ pub struct Here {
     pub from: usize, // where this field began
     pub ptr: usize, // 1 more than where the byte is that should come next, or 0
     pub conf: u32, // how well the rule that foretells it holds
-    pub hit: bool, // whether a byte of it was right
+    pub hit: u32, // how many of its bytes were right so far
+    pub who: u32, // 1 more than the field that this one should be, or 0
     pub h: u32, // the hash of what has come
     pub turn: u32,
 }
@@ -68,7 +69,7 @@ pub struct Relations {
 fn at_first() -> Here
     ensures { result ≡ specs.at_first }
 {
-    Here { col: 0, cols: 0, row: 0, prev: 0, from: 0, ptr: 0, conf: 0, hit: false, h: 0, turn: 0 }
+    Here { col: 0, cols: 0, row: 0, prev: 0, from: 0, ptr: 0, conf: 0, hit: 0, who: 0, h: 0, turn: 0 }
 }
 
 /// Where nothing is foretold this way.
@@ -116,7 +117,7 @@ fn hash(a: u32, b: u32) -> usize
 }
 
 /// Whether b ends a field: the byte that does, or for a set all but letters, digits and what often joins them.
-fn ends(b: u8, by: u8) -> bool
+pub fn ends(b: u8, by: u8) -> bool
     ensures { result ≡ specs.ends b by }
 {
     if by != 0 {
@@ -165,11 +166,12 @@ fn begins(buf: &[u8], p: usize, q: usize, have: usize) -> bool
     same
 }
 
-/// The rule that holds best so far, and 1 more than the place of the byte that it has next.
+/// The rule that holds best so far, 1 more than the place of the byte that it has next, and 1 more than the field that it points at.
 #[derive(Clone, Copy)]
 struct Best {
     most: u8,
     ptr: usize,
+    who: u32,
 }
 
 /// Rule j of column `col`, if it holds better and its field begins with what has come of this one, `have` bytes from `from` on.
@@ -181,7 +183,7 @@ fn better(r: &Relations, buf: &[u8], have: usize, j: usize, was: Best) -> Best
     let s = at8(&r.rules.score, r.here.col.saturating_mul(4).saturating_add(j));
     if q > 0 && s > was.most {
         let start = at32(&r.kept.start, place(q - 1)) as usize;
-        if begins(buf, start, r.here.from, have) { Best { most: s, ptr: start.saturating_add(have).saturating_add(1) } } else { was }
+        if begins(buf, start, r.here.from, have) { Best { most: s, ptr: start.saturating_add(have).saturating_add(1), who: at32(&r.what, j) } } else { was }
     } else {
         was
     }
@@ -192,11 +194,12 @@ fn pick(r: &mut Relations, buf: &[u8])
     ensures { r.new ≡ specs.pick r.old buf.now }
 {
     let have = buf.len().saturating_sub(r.here.from);
-    let mut b = Best { most: 40, ptr: 0 };
+    let mut b = Best { most: 40, ptr: 0, who: 0 };
     for j in 0..4usize {
         b = better(r, buf, have, j, b);
     }
     r.here.ptr = b.ptr;
+    r.here.who = b.who;
     r.here.conf = b.most as u32 / 16;
 }
 
@@ -240,7 +243,7 @@ fn begin(r: &mut Relations, buf: &[u8])
 {
     r.here.from = buf.len();
     r.here.h = 0;
-    r.here.hit = false;
+    r.here.hit = 0;
     r.what = vec![aims(r, 0), aims(r, 1), aims(r, 2), aims(r, 3)];
     pick(r, buf);
 }
@@ -415,7 +418,7 @@ pub fn seen(r: &mut Relations, buf: &[u8], b: u8)
     if r.here.ptr > 0 {
         if at8(buf, r.here.ptr.saturating_sub(1)) == b {
             r.here.ptr = r.here.ptr.saturating_add(1);
-            r.here.hit = true;
+            r.here.hit = r.here.hit.saturating_add(1);
         } else {
             pick(r, buf);
         }
@@ -431,5 +434,5 @@ pub fn next(r: &Relations, buf: &[u8]) -> u32
     }
     let b = at8(buf, r.here.ptr.saturating_sub(1));
     let b = if r.by != 0 && (b == r.by || b == r.end) { if r.here.col.saturating_add(1) == r.here.cols { r.end } else { r.by } } else { b };
-    b as u32 + (r.here.conf % 16 * 2 + if r.here.hit { 1 } else { 0 }) * 256
+    b as u32 + (r.here.conf % 16 * 2 + if r.here.hit > 0 { 1 } else { 0 }) * 256
 }

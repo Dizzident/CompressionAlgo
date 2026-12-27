@@ -1,0 +1,278 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data sorted: the byte that stands in front of each of its ends, in the order of the ends, and which row is that of the whole data. `circle` undoes it.
+//! `sorted` promises only that: it has `circle` try it, so it doesn't matter whether `suffixes` is right, only whether it is fast.
+//!
+//! `suffixes` is SA-IS (Nong, Zhang and Chan, 2009). An end is small if it comes before the one that is a byte shorter, else large. Where a small one
+//! follows a large one, a piece begins. Once the pieces are in order, two passes put all other ends in theirs. And to order the pieces, each gets a
+//! number by the same two passes, and the numbers are sorted like data that is half as long.
+
+use lists::{at32, at8, put32};
+
+ghost { use Rattle.circle.specs as circles };
+
+const NONE: u32 = 4294967295;
+
+/// What is sorted: bytes, or numbers.
+trait Text {
+    fn at(&self, i: usize) -> usize;
+    fn long(&self) -> usize;
+}
+
+impl Text for &[u8] {
+    #[inline(always)]
+    fn at(&self, i: usize) -> usize {
+        at8(self, i) as usize
+    }
+
+    #[inline(always)]
+    fn long(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Text for &[u32] {
+    #[inline(always)]
+    fn at(&self, i: usize) -> usize {
+        at32(self, i) as usize
+    }
+
+    #[inline(always)]
+    fn long(&self) -> usize {
+        self.len()
+    }
+}
+
+/// What is known of a text before its ends are in order.
+#[derive(Drop)]
+struct Known {
+    small: Vec<u8>, // for each end whether it is small
+    large_from: Vec<u32>, // for each value the first row of the large ends that begin with it
+    small_from: Vec<u32>, // and of the small ones, which come after them
+    pieces: Vec<u32>, // where the pieces begin
+}
+
+/// A place as it is kept. There are fewer than 2^31.
+#[inline(always)]
+fn low(i: usize) -> u32 {
+    (i % 4294967296) as u32
+}
+
+#[inline(always)]
+fn is_small(k: &Known, i: usize) -> bool {
+    at8(&k.small, i) == 1
+}
+
+#[inline(always)]
+fn more(l: &mut Vec<u32>, i: usize) {
+    let v = at32(l, i).wrapping_add(1);
+    put32(l, i, v);
+}
+
+fn known<T: Text + Drop>(s: &T, values: usize) -> Known {
+    let n = s.long();
+    let mut small: Vec<u8> = vec![0; n];
+    let mut large_from: Vec<u32> = vec![0; values.saturating_add(1)];
+    let mut small_from: Vec<u32> = vec![0; values.saturating_add(1)];
+    let mut after: usize = 0; // the byte behind, and whether its end is small. Behind the last one there is nothing, which is less than all
+    let mut was = false;
+    'back: for k in 0..n {
+        let i = n - 1 - k;
+        let v = s.at(i);
+        let is = k > 0 && (v < after || v == after && was);
+        if is {
+            lists::put8(&mut small, i, 1);
+            more(&mut large_from, v.saturating_add(1));
+        } else {
+            more(&mut small_from, v);
+        }
+        after = v;
+        was = is;
+    }
+    let mut sum: u32 = 0;
+    'sums: for v in 0..values {
+        sum = sum.wrapping_add(at32(&large_from, v));
+        put32(&mut large_from, v, sum);
+        sum = sum.wrapping_add(at32(&small_from, v));
+        put32(&mut small_from, v, sum);
+    }
+    put32(&mut large_from, values, low(n));
+    let mut pieces: Vec<u32> = Vec::new();
+    for i in 1..n {
+        if at8(&small, i) == 1 && at8(&small, i - 1) == 0 {
+            pieces.push(low(i));
+        }
+    }
+    Known { small, large_from, small_from, pieces }
+}
+
+fn copied(l: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(l.len());
+    'each: for &v in l {
+        out.push(v);
+    }
+    out
+}
+
+/// Puts end i into the next row for its value.
+#[inline(always)]
+fn put_next(rows: &mut Vec<u32>, next: &mut Vec<u32>, v: usize, i: u32) {
+    let r = at32(next, v);
+    put32(rows, r as usize, i);
+    put32(next, v, r.wrapping_add(1));
+}
+
+/// All ends in order, if those at which pieces begin are. If they aren't, the pieces are in order then.
+fn induced<T: Text + Drop>(s: &T, k: &Known, pieces: &[u32]) -> Vec<u32> {
+    let n = s.long();
+    let mut rows: Vec<u32> = vec![NONE; n];
+    if n == 0 {
+        return rows;
+    }
+    let mut next = copied(&k.small_from);
+    'pieces: for &i in pieces {
+        put_next(&mut rows, &mut next, s.at(i as usize), i);
+    }
+    let mut next = copied(&k.large_from);
+    put_next(&mut rows, &mut next, s.at(n - 1), low(n - 1));
+    'up: for r in 0..n {
+        let i = at32(&rows, r);
+        if i != NONE && i > 0 && !is_small(k, i as usize - 1) {
+            put_next(&mut rows, &mut next, s.at(i as usize - 1), i - 1);
+        }
+    }
+    let mut next = copied(&k.large_from);
+    'down: for t in 0..n {
+        let i = at32(&rows, n - 1 - t);
+        if i != NONE && i > 0 && is_small(k, i as usize - 1) {
+            let v = s.at(i as usize - 1).saturating_add(1);
+            let r = at32(&next, v).wrapping_sub(1);
+            put32(&mut next, v, r);
+            put32(&mut rows, r as usize, i - 1);
+        }
+    }
+    rows
+}
+
+/// Whether the pieces at i and j, which end at the next ones, are the same.
+fn alike<T: Text + Drop>(s: &T, i: usize, end_i: usize, j: usize, end_j: usize) -> bool {
+    let n = s.long();
+    if end_i == n || end_j == n || end_i.wrapping_sub(i) != end_j.wrapping_sub(j) {
+        return false;
+    }
+    'same: for k in 0..n {
+        if i.saturating_add(k) > end_i {
+            return true;
+        }
+        if s.at(i.saturating_add(k)) != s.at(j.saturating_add(k)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A number for each piece, by their order, and how many numbers there are. Two pieces never begin side by side, so half as many places tell which one begins there.
+fn numbered<T: Text + Drop>(s: &T, k: &Known, rows: &[u32]) -> (Vec<u32>, usize) {
+    let n = s.long();
+    let m = k.pieces.len();
+    let mut which: Vec<u32> = vec![NONE; n / 2 + 1];
+    for p in 0..m {
+        put32(&mut which, at32(&k.pieces, p) as usize / 2, low(p));
+    }
+    let mut names: Vec<u32> = vec![0; m];
+    let mut count: usize = 0;
+    let mut last: usize = m; // the piece before this one, in order
+    'rows: for &i in rows {
+        let i = i as usize;
+        if i > 0 && i < n && is_small(k, i) && !is_small(k, i - 1) {
+            let p = at32(&which, i / 2) as usize;
+            let end = if p.saturating_add(1) < m { at32(&k.pieces, p.saturating_add(1)) as usize } else { n };
+            let last_end = if last.saturating_add(1) < m { at32(&k.pieces, last.saturating_add(1)) as usize } else { n };
+            if last == m || !alike(s, at32(&k.pieces, last) as usize, last_end, i, end) {
+                count = count.saturating_add(1);
+            }
+            put32(&mut names, p, low(count.saturating_sub(1)));
+            last = p;
+        }
+    }
+    (names, count)
+}
+
+/// The pieces in the order that is given.
+fn picked(pieces: &[u32], order: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(order.len());
+    'each: for &p in order {
+        out.push(at32(pieces, p as usize));
+    }
+    out
+}
+
+/// Numbers below `values` that are all different, in order.
+fn apart(names: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = vec![0; names.len()];
+    for p in 0..names.len() {
+        put32(&mut out, names[p] as usize, low(p));
+    }
+    out
+}
+
+/// The ends of a list of numbers in order. Each time the list is half as long, so `depth` never gets to 0.
+fn ordered(names: Vec<u32>, values: usize, depth: u32) -> Vec<u32> {
+    if depth == 0 || values == names.len() {
+        return apart(&names);
+    }
+    let s: &[u32] = &names;
+    let k = known(&s, values);
+    let (next, count) = numbered(&s, &k, &induced(&s, &k, &k.pieces));
+    let order = ordered(next, count, depth - 1);
+    induced(&s, &k, &picked(&k.pieces, &order))
+}
+
+/// Where each end of d begins but the empty one, in order.
+pub fn suffixes(d: &[u8]) -> Vec<u32> {
+    let k = known(&d, 256);
+    let (names, count) = numbered(&d, &k, &induced(&d, &k, &k.pieces));
+    let order = ordered(names, count, 32);
+    induced(&d, &k, &picked(&k.pieces, &order))
+}
+
+/// Sorted data, and the row of the whole data.
+#[derive(Drop)]
+pub struct Rows {
+    pub t: Vec<u8>,
+    pub row: usize,
+}
+
+fn read_off(d: &[u8]) -> Rows {
+    let rows = suffixes(d);
+    let mut t: Vec<u8> = Vec::with_capacity(d.len());
+    let mut row: usize = 0;
+    if d.len() > 0 {
+        t.push(d[d.len() - 1]);
+    }
+    for r in 0..rows.len() {
+        let i = rows[r] as usize;
+        if i == 0 {
+            row = r + 1;
+        } else {
+            t.push(at8(d, i - 1));
+        }
+    }
+    Rows { t, row }
+}
+
+/// d sorted. `None` would mean that it can't be undone, and never comes up.
+pub fn sorted(d: &[u8]) -> Option<Rows>
+    ensures { (s : types.Rows) → result ≡ Some s → circles.unsort s.t s.row ≡ Some d.now }
+{
+    if d.len() >= 2147483648 {
+        return None;
+    }
+    let s = read_off(d);
+    if s.t.len() != d.len() {
+        return None;
+    }
+    let back = circle::unsort(&s.t, s.row)?;
+    if back[..] == d[..] { Some(s) } else { None }
+}

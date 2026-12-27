@@ -1,0 +1,208 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Packs data by path 4 in the way that suits it. What isn't text is always smaller by its last bytes. Text may be about as small sorted, and that is packed and restored
+//! many times faster, so there both pack a part of it. The rules are simpler than those of prototype/fast, and only the size depends on them.
+
+use arranged::Order;
+use either::{by_last, by_sorting};
+use lists::{at32, put32};
+
+/// By last bytes in one of 10 ways, or sorted in an order.
+#[derive(Clone, Copy, Drop)]
+pub enum Way {
+    Last(usize),
+    Sorted(Order),
+}
+
+/// A way, and whether it makes a part of the data smaller.
+#[derive(Clone, Copy, Drop)]
+pub struct Choice {
+    pub way: Way,
+    pub pays: bool,
+}
+
+/// Whether hardly any byte is one that no text has. Up to 8192 of them tell.
+pub fn is_text(d: &[u8]) -> bool {
+    let step = d.len() / 4096 + 1;
+    let mut odd: usize = 0;
+    let mut all: usize = 0;
+    let mut i = 0;
+    'some: while i < d.len() {
+        let b = d[i];
+        if b < 32 && b != 10 && b != 13 && b != 9 {
+            odd = odd.saturating_add(1);
+        }
+        all = all.saturating_add(1);
+        i = i.saturating_add(step);
+    }
+    odd.saturating_mul(500) <= all
+}
+
+/// The m bytes of d from `at` on, or as many as there are.
+fn window(d: &[u8], at: usize, m: usize) -> &[u8]
+    ensures { (length result.now ≤ length d.now) × (length result.now ≤ m) }
+{
+    let from = if at < d.len() { at } else { d.len() };
+    let to = from.saturating_add(m);
+    if to < d.len() { &d[from..to] } else { &d[from..] }
+}
+
+/// The bytes that come at least 8 times, the most frequent ones first, at most 16.
+fn frequent(d: &[u8]) -> Vec<u8> {
+    let mut count: Vec<u32> = vec![0; 256];
+    for &b in d {
+        let c = at32(&count, b as usize).saturating_add(1);
+        put32(&mut count, b as usize, c);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for _ in 0..16 {
+        let mut most: u32 = 7;
+        let mut best: Option<u8> = None;
+        for b in 0..256usize {
+            if at32(&count, b) > most {
+                most = at32(&count, b);
+                best = Some(b as u8);
+            }
+        }
+        match best {
+            Some(b) => {
+                out.push(b);
+                put32(&mut count, b as usize, 0);
+            }
+            None => {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// How good two bytes are to end rows and fields: in how many of the rows there are as many fields as in most rows, in 1024ths, if in nine of ten, and more for more fields.
+fn even(d: &[u8], ends: u8, parts: u8) -> u64 {
+    let mut have: Vec<u32> = vec![0; 65];
+    let mut rows: u64 = 0;
+    let mut k: usize = 0;
+    for &b in d {
+        if b == ends {
+            let c = at32(&have, k).saturating_add(1);
+            put32(&mut have, k, c);
+            rows = rows.saturating_add(1);
+            k = 0;
+        } else if b == parts && k < 64 {
+            k = k.saturating_add(1);
+        }
+    }
+    let mut usual: u32 = 1;
+    for v in 1..64u32 {
+        if at32(&have, v as usize) > at32(&have, usual as usize) {
+            usual = v;
+        }
+    }
+    let same = at32(&have, usual as usize) as u64;
+    if rows < 8 || same.saturating_mul(10) < rows.saturating_mul(9) {
+        return 0;
+    }
+    let x = (usual % 64 + 2) as u64;
+    let log = x.ilog2();
+    // The logarithm, but straight between two powers of 2.
+    let size = (log as u64).saturating_mul(256).saturating_add((x.saturating_mul(256) >> (log % 8)).saturating_sub(256));
+    (same.saturating_mul(1024) / rows).saturating_mul(size)
+}
+
+/// The two bytes that end the rows and the fields of a table, if d looks like one.
+pub fn table(d: &[u8]) -> Option<Order> {
+    let d = window(d, 0, 65536);
+    let some = frequent(d);
+    let mut most: u64 = 0;
+    let mut best: Option<Order> = None;
+    for &ends in &some {
+        'parts: for &parts in &some {
+            if ends != parts {
+                let it = even(d, ends, parts);
+                if it > most {
+                    most = it;
+                    best = Some(Order::Fields(ends, parts));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn sorted_size(d: &[u8], order: Order) -> u64 {
+    match by_sorting(d, order) {
+        Some(w) => w.len() as u64,
+        None => 1099511627776,
+    }
+}
+
+/// How many bytes d takes by its last bytes, and how many sorted. For small parts of data that are to tell which of two ways to write it packs better.
+pub fn takes(d: &[u8]) -> (u64, u64)
+    requires { length d.now < 2147483648 }
+{
+    (by_last(d, suited::way(d).0, 1).len() as u64, sorted_size(d, Order::Bytes))
+}
+
+/// The way that suits d. `text` says that it was made of text, whatever it looks like.
+pub fn way(d: &[u8], text: bool) -> Choice
+    requires { length d.now < 2147483648 }
+{
+    let n = d.len();
+    let (list, pays) = suited::way(d);
+    if n < 64 || !(text || is_text(d)) {
+        return Choice { way: Way::Last(list), pays };
+    }
+    // Up to 64 KB all of it is tried, else two parts, a 64th each, from 16 to 256 KB.
+    let whole = n <= 65536;
+    let m = if whole { n } else if n / 64 < 16384 { 16384 } else if n / 64 > 262144 { 262144 } else { n / 64 };
+    let one = if whole { d } else { window(d, n / 4 - m / 4, m) };
+    let two = if whole { &d[..0] } else { window(d, n / 4 * 3, m) };
+    let last = (by_last(one, list % 10, 1).len() as u64).saturating_add(by_last(two, list % 10, 1).len() as u64);
+    let mut order = Order::Bytes;
+    let mut sorted = sorted_size(one, order).saturating_add(sorted_size(two, order));
+    if let Some(fields) = table(d) {
+        let size = sorted_size(one, fields).saturating_add(sorted_size(two, fields));
+        if size < sorted {
+            order = fields;
+            sorted = size;
+        }
+    }
+    let all = (one.len() as u64).saturating_add(two.len() as u64);
+    // Sorting sees more of long data than of its parts, and is faster. So the last bytes have to win by an 8th there.
+    if last.saturating_mul(1000) < sorted.saturating_mul(if whole { 1000 } else { 880 }) {
+        Choice { way: Way::Last(list), pays }
+    } else {
+        Choice { way: Way::Sorted(order), pays: sorted < all }
+    }
+}
+
+/// Whether last bytes make data smaller that has no long repeats any more: 8 parts of 16 KB tell, each by itself.
+pub fn yields(d: &[u8]) -> bool {
+    let n = d.len();
+    let list = suited::way(d).0;
+    if n <= 131072 {
+        return true;
+    }
+    let each = (n - 16384) / 8;
+    let mut took: u64 = 0;
+    for k in 0..8usize {
+        let part = window(d, (each / 2).saturating_add(each.saturating_mul(k)), 16384);
+        took = took.saturating_add(by_last(part, list % 10, 1).len() as u64);
+    }
+    took < 129762
+}
+
+/// d by path 4, in parts for so many threads that restore it.
+pub fn pack(d: &[u8], way: Way, jobs: usize) -> Vec<u8>
+    requires { length d.now < 2147483648 }
+    ensures { (tail : List ℕ) → specs.restore (length d.now) (result ++ tail) ≡ Some (d.now, tail) }
+{
+    match way {
+        Way::Last(k) => by_last(d, k % 10, jobs),
+        Way::Sorted(order) => match by_sorting(d, order) {
+            Some(w) => w,
+            None => by_last(d, 0, jobs),
+        },
+    }
+}

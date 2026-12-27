@@ -12,13 +12,13 @@
 // The counters are at[0 .. n), of which the last counts only if `all`; the weights w[0 .. 8) have the
 // bias's at w[n]. All counters are read before any is written.
 static inline __attribute__((always_inline)) int mix8(Coder *c, int bit, Ctr *const *at, const int n, int all, float *w, float rate, int most) {
-#if defined(__AVX512VL__) && defined(__AVX512F__) && !defined(DC_PLAIN)
+#if defined(__AVX2__) && defined(__FMA__) && !defined(DC_PLAIN)
     const __m256i s = _mm256_setr_epi32((int)*at[0], (int)*at[1], (int)*at[2], n > 3 ? (int)*at[3] : 0, n > 4 && all ? (int)*at[4] : 0, 0, 0, 0);
     const __m256i prob = _mm256_srli_epi32(s, 10), cnt = _mm256_and_si256(s, _mm256_set1_epi32(1023));
-    const __mmask8 used = (__mmask8)((1 << n) - 1 - (all ? 0 : 1 << (n - 1)));
     const __m256 pf = _mm256_cvtepi32_ps(prob), p1 = _mm256_add_ps(pf, _mm256_set1_ps(M8_EDGE)), p0 = _mm256_sub_ps(_mm256_set1_ps((1 << 22) + 2 * M8_EDGE), p1);
     const __m256 lo = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_castps_si256(p1), _mm256_castps_si256(p0)));
-    const __m256 x = _mm256_mask_mul_ps(_mm256_maskz_mov_ps((__mmask8)(1 << n), _mm256_set1_ps(M8_BIAS)), used, lo, _mm256_set1_ps(0x1p-23f)), wv = _mm256_loadu_ps(w);
+    const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), used = _mm256_cmpgt_epi32(_mm256_set1_epi32(all ? n : n - 1), lane), last = _mm256_cmpeq_epi32(_mm256_set1_epi32(n), lane);
+    const __m256 x = _mm256_blendv_ps(_mm256_and_ps(_mm256_mul_ps(lo, _mm256_set1_ps(0x1p-23f)), _mm256_castsi256_ps(used)), _mm256_set1_ps(M8_BIAS), _mm256_castsi256_ps(last)), wv = _mm256_loadu_ps(w);
     const __m256 y = _mm256_mul_ps(x, wv);
     const __m128 y4 = _mm_add_ps(_mm256_castps256_ps128(y), _mm256_extractf128_ps(y, 1)), y2 = _mm_add_ps(y4, _mm_movehl_ps(y4, y4));
     int dx = (int)(_mm_cvtss_f32(_mm_add_ss(y2, _mm_movehdup_ps(y2))) * 177.445678f);   // to 256 of the natural logarithm

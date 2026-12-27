@@ -1,0 +1,213 @@
+-- What a packer writes for a text, block after block, and that some notes give exactly those bytes, whatever is foretold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.prefix.specs as prefix
+from Rattle.lists.specs use get
+from Rattle.prefix.types use Bits, ORDER
+from Rattle.streams.specs use adding, plain, stored_bits
+from Rattle.streams.specs.Headers use Head, HeadFits, own_code
+from Rattle.streams.specs.Tokens use AllFit, Fits, Piece, all_coded, byte, copy, covers, total
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, length as size_of, length-append, length-drop, length-eq-zero_iff, length-take, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what a stream is made of
+
+-- A stored block of l bytes, one with the codes that need no header, or one with its own.
+pub data Block : Type 0 where
+  stored : ℕ → Block
+  common : List Piece → Block
+  owned : Head → List Piece → Block
+
+abbrev pub spans : Block → ℕ
+spans (stored l) = l
+spans (common xs) = total xs
+spans (owned h xs) = total xs
+
+abbrev pub BlockFits : List ℕ → ℕ → Block → Type 0
+BlockFits t p (stored l) = (l ≤ 65535) × (p + l ≤ size_of t)
+BlockFits t p (common xs) = AllFit t p xs
+BlockFits t p (owned h xs) = HeadFits h × AllFit t p xs
+
+abbrev pub has_codes : Block → Bool
+has_codes (stored l) = false
+has_codes (common xs) = true
+has_codes (owned h xs) = true
+
+-- A block, whether it is marked as the last, and whether the input was cut right behind its last piece.
+pub record Part : Type 0 where
+  pub block : Block
+  pub last : Bool
+  pub cut : Bool
+
+-- That these blocks have the text from p on to its end, and nothing comes behind the last one.
+abbrev pub PartsFit : List ℕ → ℕ → List Part → Type 0
+PartsFit t p [] = ⊥
+PartsFit t p (x ∷ []) = BlockFits t p x.block × (p + spans x.block ≡ size_of t) × (x.cut ≡ true → has_codes x.block ≡ true)
+PartsFit t p (x ∷ y ∷ xs) = BlockFits t p x.block × (x.last ≡ false) × (x.cut ≡ false) × PartsFit t (p + spans x.block) (y ∷ xs)
+
+-- ---- its bytes
+
+abbrev pub sent : List ℕ → List ℕ → List ℕ → Bits → Bits
+sent near far [] b = b
+sent near far (t ∷ ts) b = sent near far ts (prefix.sent_token (prefix.codes near) (prefix.codes far) near far t b)
+
+abbrev pub body : Bits → List ℕ → List ℕ → List ℕ → Bool → Bits
+body b near far ts ended = let all = sent near far ts b in cond ended (prefix.put all (get (prefix.codes near) 256) (get near 256)) all
+
+-- The three bits that a block starts with.
+abbrev pub opened : Bits → Bool → ℕ → Bits
+opened b last type = prefix.put b (cond last 1 0 + type) 3
+
+abbrev pub headed : Bits → Head → Bits
+headed b h = prefix.head b (size_of h.near) (size_of h.far) (own_code h) (size_of h.own) h.ops
+
+abbrev pub with_text : Bits → List ℕ → ℕ → ℕ → Bits
+with_text b t p l = record { out = b.out ++ drop p (take (p + l) t); waiting = b.waiting; count = b.count }
+
+abbrev pub wrote : List ℕ → ℕ → Bits → Block → Bool → Bool → Bits
+wrote t p b (stored l) last cut = with_text (stored_bits b last l) t p l
+wrote t p b (common xs) last cut = body (opened b last 2) plain.0 plain.1 (all_coded t p xs) (not cut)
+wrote t p b (owned h xs) last cut = body (headed (opened b last 4) h) h.near h.far (all_coded t p xs) (not cut)
+
+abbrev pub wrote_all : List ℕ → ℕ → Bits → List Part → Bits
+wrote_all t p b [] = b
+wrote_all t p b (x ∷ xs) = wrote_all t (p + spans x.block) (wrote t p b x.block x.last x.cut) xs
+
+abbrev pub empty : Bits
+empty = record { out = []; waiting = 0; count = 0 }
+
+-- With v in the bits that are left in the last byte.
+abbrev pub finished : Bits → ℕ → List ℕ
+finished b v = (cond (ltb 0 (prefix.spare b)) (prefix.fill (prefix.put b v (prefix.spare b))) (prefix.fill b)).out
+
+abbrev pub stream_of : List ℕ → List Part → ℕ → List ℕ
+stream_of t parts v = finished (wrote_all t 0 empty parts) v
+
+-- ---- a stream only grows
+
+abbrev pub Grows : Bits → Bits → Type 0
+Grows a b = size_of a.out ≤ size_of b.out
+
+drained-grows : (f : ℕ) (out : List ℕ) (w c : ℕ) → size_of out ≤ size_of (prefix.drained f out w c).out
+drained-grows zero out w c = omega
+drained-grows (suc f) out w c = go (leb 8 c) (omega (drained-grows f (out ++ [ w % 256 ]) (w / 256) (c - 8), length-append out [ w % 256 ]))
+  where
+    go : (b : Bool) → size_of out ≤ size_of (prefix.drained f (out ++ [ w % 256 ]) (w / 256) (c - 8)).out →
+        size_of out ≤ size_of (cond b (prefix.drained f (out ++ [ w % 256 ]) (w / 256) (c - 8)) (record { out = out; waiting = w; count = c })).out
+    go true h = h
+    go false h = omega
+
+pub put-grows : (b : Bits) (v n : ℕ) → Grows b (prefix.put b v n)
+put-grows b v n = drained-grows (b.count % 32 + cond (ltb n 32) n 32) b.out _ (b.count % 32 + cond (ltb n 32) n 32)
+
+pub fill-grows : (b : Bits) → Grows b (prefix.fill b)
+fill-grows b = go (ltb 0 b.count) (length-append b.out [ b.waiting % 256 ])
+  where
+    go : (x : Bool) → size_of (b.out ++ [ b.waiting % 256 ]) ≡ size_of b.out + 1 → size_of b.out ≤ size_of (cond x (b.out ++ [ b.waiting % 256 ]) b.out)
+    go true h = omega h
+    go false h = omega
+
+token-grows : (one two near far : List ℕ) (t : ℕ) (b : Bits) → Grows b (prefix.sent_token one two near far t b)
+token-grows one two near far t b =
+    let l = t / 65536 in
+    let s = prefix.length_slot l in
+    let d = t % 65536 in
+    let z = prefix.distance_slot d in
+    let c = prefix.put b (get one (257 + s)) (get near (257 + s)) in
+    let e = prefix.put c (prefix.under prefix.W32 l (get Rattle.prefix.types.LENGTH s)) (get Rattle.prefix.types.LENGTH_EXTRA s) in
+    let f = prefix.put e (get two z) (get far z) in
+    go (ltb t 65536) (put-grows b (get one t) (get near t))
+      (omega
+        ( put-grows b (get one (257 + s)) (get near (257 + s)), put-grows c (prefix.under prefix.W32 l (get Rattle.prefix.types.LENGTH s)) (get Rattle.prefix.types.LENGTH_EXTRA s)
+        , put-grows e (get two z) (get far z), put-grows f (prefix.under prefix.W32 (d + 1) (get Rattle.prefix.types.DISTANCE z)) (get Rattle.prefix.types.DISTANCE_EXTRA z) ))
+  where
+    go : (x : Bool) {y z : Bits} → Grows b y → Grows b z → Grows b (cond x y z)
+    go true h i = h
+    go false h i = i
+
+sent-grows : (near far ts : List ℕ) (b : Bits) → Grows b (sent near far ts b)
+sent-grows near far [] b = omega
+sent-grows near far (t ∷ ts) b = let c = prefix.sent_token (prefix.codes near) (prefix.codes far) near far t b in omega (token-grows (prefix.codes near) (prefix.codes far) near far t b, sent-grows near far ts c)
+
+body-grows : (b : Bits) (near far ts : List ℕ) (ended : Bool) → Grows (sent near far ts b) (body b near far ts ended)
+body-grows b near far ts true = put-grows (sent near far ts b) (get (prefix.codes near) 256) (get near 256)
+body-grows b near far ts false = omega
+
+-- As long as there is room for all, nobody sees that there is an end to it.
+all-sent : (near far ts : List ℕ) (room : ℕ) (b : Bits) → size_of (sent near far ts b).out ≤ room → prefix.all_tokens (prefix.codes near) (prefix.codes far) near far room ts b ≡ (sent near far ts b, true)
+all-sent near far [] room b h = refl
+all-sent near far (t ∷ ts) room b h =
+    let c = prefix.sent_token (prefix.codes near) (prefix.codes far) near far t b in
+    let less : size_of b.out ≤ room = omega (h, token-grows (prefix.codes near) (prefix.codes far) near far t b, sent-grows near far ts c) in
+    ap (λ x. cond x (b, false) (prefix.all_tokens (prefix.codes near) (prefix.codes far) near far room ts c)) ((ltb-eq-false_iff room (size_of b.out)).1 less) ∙ all-sent near far ts room c h
+
+pub body-same : (b : Bits) (near far ts : List ℕ) (ended : Bool) (room : ℕ) → size_of (body b near far ts ended).out ≤ room → prefix.body b near far ts ended room ≡ body b near far ts ended
+body-same b near far ts ended room h =
+    ap (λ (all : Bits × Bool). cond (all.1 && ended) (prefix.put all.0 (get (prefix.codes near) 256) (get near 256)) all.0)
+      (all-sent near far ts room b (omega (h, body-grows b near far ts ended)))
+
+pub text-same : (b : Bits) (t : List ℕ) (p l : ℕ) → p + l ≤ size_of t → adding b t p l ≡ with_text b t p l
+text-same b t p l le = go (ltb 0 l) refl
+  where
+    all : leb (p + l) (size_of t) ≡ true
+    all = (leb-eq-true_iff (p + l) (size_of t)).1 le
+    go : (x : Bool) → ltb 0 l ≡ x → adding b t p l ≡ with_text b t p l
+    go true e = ap {B = Bits} (λ y. record { out = cond y (b.out ++ drop p (take (p + l) t)) b.out; waiting = b.waiting; count = b.count }) (ap (λ x. x && leb (p + l) (size_of t)) e ∙ all)
+    go false e =
+        let none : l ≤ 0 = (ltb-eq-false_iff 0 l).0 e in
+        let nothing : drop p (take (p + l) t) ≡ [] = (length-eq-zero_iff _).0 (grind (length-drop p (take (p + l) t), length-take (p + l) t, none)) in
+        ap {B = Bits} (λ y. record { out = cond y (b.out ++ drop p (take (p + l) t)) b.out; waiting = b.waiting; count = b.count }) (ap (λ x. x && leb (p + l) (size_of t)) e)
+          ∙ ap {B = Bits} (λ o. record { out = o; waiting = b.waiting; count = b.count }) (sym (append-nil b.out) ∙ ap (λ x. b.out ++ x) (sym nothing))
+
+grows-if : (x : Bool) (a b c : Bits) → Grows a b → Grows a c → Grows a (cond x b c)
+grows-if true a b c h i = h
+grows-if false a b c h i = i
+
+own-grows : (k : ℕ) (own : List ℕ) (n : ℕ) (b : Bits) → Grows b (prefix.own_lengths k own n b)
+own-grows zero own n b = omega
+own-grows (suc k) own n b =
+    let c = prefix.put b (get own (get ORDER (18 - k))) 3 in
+    let d = cond (ltb (18 - k) n) c b in omega (grows-if (ltb (18 - k) n) b c b (put-grows b (get own (get ORDER (18 - k))) 3) omega, own-grows k own n d)
+
+runs-grow : (code own : List ℕ) (ops : List (ℕ × ℕ)) (b : Bits) → Grows b (prefix.all_runs code own ops b)
+runs-grow code own [] b = omega
+runs-grow code own (op ∷ ops) b =
+    let c = prefix.put b (get code op.0) (get own op.0) in
+    let d = prefix.put c op.1 (prefix.more op.0) in omega (put-grows b (get code op.0) (get own op.0), put-grows c op.1 (prefix.more op.0), runs-grow code own ops d)
+
+head-grows : (b : Bits) (near far : ℕ) (own : List ℕ) (n : ℕ) (ops : List (ℕ × ℕ)) → Grows b (prefix.head b near far own n ops)
+head-grows b near far own n ops =
+    let one = prefix.put b (prefix.under prefix.W64 near 257 % 32) 5 in
+    let two = prefix.put one (prefix.under prefix.W64 far 1 % 32) 5 in
+    let three = prefix.put two (prefix.under prefix.W64 n 4 % 16) 4 in
+    omega
+      ( put-grows b (prefix.under prefix.W64 near 257 % 32) 5, put-grows one (prefix.under prefix.W64 far 1 % 32) 5, put-grows two (prefix.under prefix.W64 n 4 % 16) 4, own-grows 19 own n three
+      , runs-grow (prefix.codes own) own ops (prefix.own_lengths 19 own n three) )
+
+all-grows : (b : Bits) (near far ts : List ℕ) (ended : Bool) → Grows b (body b near far ts ended)
+all-grows b near far ts ended = omega (sent-grows near far ts b, body-grows b near far ts ended)
+
+pub wrote-grows : (t : List ℕ) (p : ℕ) (b : Bits) (x : Block) (last cut : Bool) → Grows b (wrote t p b x last cut)
+wrote-grows t p b (stored l) last cut =
+    let one = prefix.put b (cond last 1 0) 3 in
+    let two = prefix.fill one in
+    let three = prefix.put two (l + (65535 - l) * 65536) 32 in
+    omega (put-grows b (cond last 1 0) 3, fill-grows one, put-grows two (l + (65535 - l) * 65536) 32, length-append three.out (drop p (take (p + l) t)))
+wrote-grows t p b (common xs) last cut = omega (put-grows b (cond last 1 0 + 2) 3, all-grows (opened b last 2) plain.0 plain.1 (all_coded t p xs) (not cut))
+wrote-grows t p b (owned h xs) last cut =
+    omega
+      ( put-grows b (cond last 1 0 + 4) 3, head-grows (opened b last 4) (size_of h.near) (size_of h.far) (own_code h) (size_of h.own) h.ops
+      , all-grows (headed (opened b last 4) h) h.near h.far (all_coded t p xs) (not cut) )
+
+pub wrote_all-grows : (t : List ℕ) (p : ℕ) (b : Bits) (xs : List Part) → Grows b (wrote_all t p b xs)
+wrote_all-grows t p b [] = omega
+wrote_all-grows t p b (x ∷ xs) = let c = wrote t p b x.block x.last x.cut in omega (wrote-grows t p b x.block x.last x.cut, wrote_all-grows t (p + spans x.block) c xs)
+
+pub finished-grows : (b : Bits) (v : ℕ) → size_of b.out ≤ size_of (finished b v)
+finished-grows b v =
+    let c = prefix.put b v (prefix.spare b) in
+    let two : Grows b (prefix.fill c) = omega (put-grows b v (prefix.spare b), fill-grows c) in grows-if (ltb 0 (prefix.spare b)) b (prefix.fill c) (prefix.fill b) two (fill-grows b)

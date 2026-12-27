@@ -1,0 +1,185 @@
+-- The tree that a stream names by the lengths of its codes: `tree-back` says that any 256 lengths that the decoder accepts have a stream that gives their tree, and
+-- `tree-tells` that each byte with a code can be told by it.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, decoded, done, number, over, start, walk
+from Rattle.choices.specs.Writing use Reach, reach-bind, reach-done, reach-less, reach-number, stream-for
+from Rattle.numbers.types use Numbers
+from Rattle.reading.specs.Writing use put_stream, stream-back
+from Rattle.recent.specs use shape
+from Rattle.recent.specs.Trees use count, one, rest, some, tree-named
+from Rattle.recent.specs.Writing use Named
+from Rattle.sorted.specs use codes, follow, full, lengths, lens, new_numbers, stream, taken_up, tree, when
+from Rattle.sorted.specs.Steps use through
+from Rattle.recent.types use Shape
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_or, get_or-append_right, length, length-append
+from native.Nat use add-mul
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the two sums that the decoder checks
+
+-- That no code has more than 15 bits.
+abbrev pub Short : List ℕ → Type 0
+Short [] = ⊤
+Short (l ∷ ls) = (l ≤ 15) × Short ls
+
+-- How many of the lengths are l.
+tally : List ℕ → ℕ → ℕ
+tally [] l = 0
+tally (x ∷ s) l = one x l + tally s l
+
+some-tally : (pre s : List ℕ) (l : ℕ) → some (pre ++ s) (length s) (length pre) l ≡ tally s l
+unfolding tally
+some-tally pre [] l = refl
+some-tally pre (x ∷ s) l =
+    let next : (pre ++ [ x ]) ++ s ≡ pre ++ x ∷ s = append_assoc pre [ x ] s in
+    let here : get_or (pre ++ x ∷ s) (length pre) 0 ≡ x = grind (get_or-append_right) in
+    let r : some (pre ++ x ∷ s) (length s) (suc (length pre)) l ≡ tally s l =
+          subst (λ (l' : List ℕ). some l' (length s) (suc (length pre)) l ≡ tally s l) next
+            (subst (λ n. some ((pre ++ [ x ]) ++ s) (length s) n l ≡ tally s l) (let e : length (pre ++ [ x ]) ≡ suc (length pre) = omega (length-append pre [ x ]) in e) (some-tally (pre ++ [ x ]) s l)) in
+    ap (λ y. one y l + some (pre ++ x ∷ s) (length s) (suc (length pre)) l) here ∙ ap (λ n. one x l + n) r
+
+some-all : (len : List ℕ) (l : ℕ) → length len ≡ 256 → some len 256 0 l ≡ tally len l
+some-all len l long = ap (λ k. some len k 0 l) (sym long) ∙ some-tally [] len l
+
+-- What one length adds to the levels from l on.
+own : ℕ → (k l : ℕ) → ℕ
+own x zero l = 0
+own x (suc k) l = one x l * 2 ^ k + own x k (suc l)
+
+own' : ℕ → (k l : ℕ) → ℕ
+own' x zero l = 0
+own' x (suc k) l = one x l + own' x k (suc l)
+
+own-none : (x k l : ℕ) → x < l → (own x k l ≡ 0) × (own' x k l ≡ 0)
+unfolding own own'
+own-none x zero l lt = (refl, refl)
+own-none x (suc k) l lt =
+    let r = own-none x k (suc l) (omega lt) in
+    let e : one x l ≡ 0 = grind only (lt) in (ap (λ n. n * 2 ^ k + own x k (suc l)) e ∙ omega r.0, omega (e, r.1))
+
+own-one : (x k l : ℕ) → l ≤ x → x < l + k → (own x k l ≡ 2 ^ (l + k - 1 - x)) × (own' x k l ≡ 1)
+unfolding own own'
+own-one x zero l le lt = absurd (omega (le, lt))
+own-one x (suc k) l le lt = go (λ le. own-one x k (suc l) le (omega lt)) (ℕ_discrete x l)
+  where
+    go : (suc l ≤ x → (own x k (suc l) ≡ 2 ^ (suc l + k - 1 - x)) × (own' x k (suc l) ≡ 1)) → Dec (x ≡ l) → (own x (suc k) l ≡ 2 ^ (l + suc k - 1 - x)) × (own' x (suc k) l ≡ 1)
+    go more (yes same) =
+        let e : one x l ≡ 1 = grind only (same) in
+        let r = own-none x k (suc l) (omega same) in
+        ( ap (λ n. n * 2 ^ k + own x k (suc l)) e ∙ omega r.0 ∙ ap (λ n. 2 ^ n) (let q : k ≡ l + suc k - 1 - x = omega same in q), omega (e, r.1) )
+    go more (no differ) =
+        let e : one x l ≡ 0 = grind only (differ) in
+        let r = more (omega (le, differ)) in
+        ( ap (λ n. n * 2 ^ k + own x k (suc l)) e ∙ omega r.0 ∙ ap (λ n. 2 ^ n) (let q : suc l + k - 1 - x ≡ l + suc k - 1 - x = omega in q), omega (e, r.1) )
+
+own-all : (x : ℕ) → x ≤ 15 → (own x 15 1 ≡ cond (ltb 0 x) (2 ^ (15 - x)) 0) × (own' x 15 1 ≡ cond (ltb 0 x) 1 0)
+own-all zero le = own-none 0 15 1 omega
+own-all (suc x) le =
+    let r = own-one (suc x) 15 1 omega (omega le) in
+    let yes' : true ≡ ltb 0 (suc x) = grind in
+    (r.0 ∙ ap (λ b. cond b (2 ^ (15 - suc x)) 0) yes', r.1 ∙ ap (λ b. cond b 1 0) yes')
+
+-- The levels of a list.
+levels : List ℕ → (k l : ℕ) → ℕ
+levels s zero l = 0
+levels s (suc k) l = tally s l * 2 ^ k + levels s k (suc l)
+
+levels' : List ℕ → (k l : ℕ) → ℕ
+levels' s zero l = 0
+levels' s (suc k) l = tally s l + levels' s k (suc l)
+
+levels-none : (k l : ℕ) → (levels [] k l ≡ 0) × (levels' [] k l ≡ 0)
+unfolding levels levels' tally
+levels-none zero l = (refl, refl)
+levels-none (suc k) l = let r = levels-none k (suc l) in (omega r.0, omega r.1)
+
+levels-more : (x : ℕ) (s : List ℕ) (k l : ℕ) → (levels (x ∷ s) k l ≡ own x k l + levels s k l) × (levels' (x ∷ s) k l ≡ own' x k l + levels' s k l)
+unfolding levels levels' own own' tally
+levels-more x s zero l = (refl, refl)
+levels-more x s (suc k) l = let r = levels-more x s k (suc l) in (omega (add-mul (one x l) (tally s l) (2 ^ k), r.0), omega r.1)
+
+levels-sum : (s : List ℕ) → Short s → (levels s 15 1 ≡ taken_up s) × (levels' s 15 1 ≡ codes s)
+unfolding codes taken_up
+levels-sum [] h = levels-none 15 1
+levels-sum (x ∷ s) h =
+    let m = levels-more x s 15 1 in
+    let o = own-all x h.0 in
+    let r = levels-sum s h.1 in
+    (omega (m.0, o.0, r.0), omega (m.1, o.1, r.1))
+
+rest-levels : (len : List ℕ) (k l : ℕ) → length len ≡ 256 → (rest len k l ≡ levels len k l) × (count len k l ≡ levels' len k l)
+unfolding levels levels'
+rest-levels len zero l long = (refl, refl)
+rest-levels len (suc k) l long =
+    let r = rest-levels len k (suc l) long in
+    let e = some-all len l long in
+    (ap (λ n. n * 2 ^ k + rest len k (suc l)) e ∙ ap (λ n. tally len l * 2 ^ k + n) r.0, omega (e, r.1))
+
+codes-most : (s : List ℕ) → codes s ≤ length s
+unfolding codes
+codes-most [] = omega
+codes-most (x ∷ s) = grind (codes-most s)
+
+codes-some : (s : List ℕ) (b : ℕ) → 1 ≤ get_or s b 0 → 1 ≤ codes s
+unfolding codes
+codes-some [] b h = absurd (omega h)
+codes-some (x ∷ s) zero h = grind
+codes-some (x ∷ s) (suc b) h = omega (codes-some s b h)
+
+short-at : (s : List ℕ) (b : ℕ) → Short s → get_or s b 0 ≤ 15
+short-at [] b h = omega
+short-at (x ∷ s) zero h = h.0
+short-at (x ∷ s) (suc b) h = short-at s b h.1
+
+-- Every byte with a code can be told by a tree that the decoder accepts.
+pub tree-tells : (len : List ℕ) → length len ≡ 256 → Short len → full len ≡ true → (b : ℕ) → b < 256 → 1 ≤ get_or len b 0 → Named (Some (shape len)) b
+tree-tells len long short whole b low has =
+    let r = rest-levels len 15 1 long in
+    let s = levels-sum len short in
+    let up : rest len 15 1 ≡ taken_up len = r.0 ∙ s.0 in
+    let many : count len 15 1 ≡ codes len = r.1 ∙ s.1 in
+    let some' : 1 ≤ codes len = codes-some len b has in
+    let cases : (taken_up len ≡ 32768) ⊎ ((codes len ≡ 1) × (taken_up len ≡ 16384)) = grind only (whole, some') in
+    tree-named len (elim cases [ inl all ↦ omega (up, all) | inr one' ↦ omega (up, one'.1) ]) (omega (many, codes-most len, long))
+      (elim cases [ inl all ↦ inl (omega (up, all)) | inr one' ↦ inr (omega (many, one'.0)) ]) b low has (short-at len b short)
+
+-- ---- the lengths in a stream
+
+reach-lens : (vs : List ℕ) (last : ℕ) (c : Numbers) (out : List ℕ) → Short vs → Reach (68 * length vs) (lens (length vs) last c out) (out ++ vs)
+unfolding lens
+reach-lens [] last c out h = subst (λ v. Reach 0 (done out) v) (sym (append-nil out)) (reach-done 0 out)
+reach-lens (v ∷ vs) last c out h =
+    let n = reach-number last v c (omega h.0) in
+    let f : ℕ × Numbers → Tree (List ℕ) = λ w. lens (length vs) (cond (ltb 15 w.0) 0 w.0) w.1 (out ++ [ cond (ltb 15 w.0) 0 w.0 ]) in
+    let e : v ≡ cond (ltb 15 v) 0 v = grind only (h.0) in
+    let next : Reach (68 * length vs) (lens (length vs) v n.0 (out ++ [ v ])) (out ++ v ∷ vs) =
+          subst (λ l. Reach (68 * length vs) (lens (length vs) v n.0 (out ++ [ v ])) l) (append_assoc out [ v ] vs) (reach-lens vs v n.0 (out ++ [ v ]) h.1) in
+    let all : Reach (68 + 68 * length vs) (lens (suc (length vs)) last c out) (out ++ v ∷ vs) =
+          reach-bind 68 (68 * length vs) (number last c) f (v, n.0) (out ++ v ∷ vs) n.1 (subst (λ x. Reach (68 * length vs) (lens (length vs) x n.0 (out ++ [ x ])) (out ++ v ∷ vs)) e next) in
+    reach-less (68 + 68 * length vs) (68 * suc (length vs)) (lens (suc (length vs)) last c out) (out ++ v ∷ vs) omega all
+
+its-value : {A : Type 0} (t : Tree A) (d : List ℕ) (v : A) → decoded t d ≡ Some v → (walk t (start d)).value ≡ v
+its-value t d v e = go (over (walk t (start d)).place) e
+  where
+    go : (b : Bool) → cond b None (Some (walk t (start d)).value) ≡ Some v → (walk t (start d)).value ≡ v
+    go true e = grind only (e)
+    go false e = grind only (e)
+
+-- Lengths that the decoder accepts have a stream that gives their tree, and leaves what stands behind it.
+pub tree-back :
+    (len : List ℕ) → length len ≡ 256 → Short len → full len ≡ true → (c : List ℕ) × ((tail : List ℕ) → tree (c ++ tail) ≡ Some (shape len, tail))
+tree-back len long short whole =
+    let r = stream-for (68 * length len) (lens (length len) 0 new_numbers []) len (reach-lens len 0 new_numbers [] short) in
+    let d = r.0 in
+    let e : lengths d ≡ len = ap (λ n. (walk (lens n 0 new_numbers []) (start d)).value) (sym long) ∙ its-value (lens (length len) 0 new_numbers []) d len r.1 in
+    let f : List ℕ × List ℕ → Option (Shape × List ℕ) = λ s. when (full (lengths s.0)) (Some (shape (lengths s.0), s.1)) in
+    ( put_stream d
+    , λ tail.
+      through (stream (put_stream d ++ tail)) f (d, tail) (stream-back d tail (omega (r.2, long)))
+        ∙ ap (λ l. when (full l) (Some (shape l, tail))) e ∙ ap (λ b. when b (Some (shape len, tail))) whole )

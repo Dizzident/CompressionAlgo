@@ -1,0 +1,257 @@
+//! Path 11: common English words become codes, as `en_encode` of prototype/fast/words.h has them. The codes are made of the bytes from 128 on that the data uses least; where it does use one, an
+//! escape stands before it.
+
+use blocks::{join, put_number};
+use lists::at64;
+use super::{counted, pays, takes, window, Rewritten};
+
+/// A word of up to 24 letters is two numbers, with 5 bits for each letter.
+#[derive(Clone, Copy)]
+struct Word {
+    low: u64,
+    high: u64,
+}
+
+/// The words of a list by their letters: at the place that these lead to, or the next free one, stands the word's number and 1.
+#[derive(Drop)]
+struct Known {
+    slots: Vec<u16>,
+    words: Vec<Word>,
+}
+
+/// So many bits has a slot's number.
+const SLOTS: u32 = 16;
+const LONGEST: usize = 24;
+
+fn slot(w: Word) -> usize {
+    (((w.low ^ w.high.wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0x85ebca6b9e3779b1)) >> (64 - SLOTS)) as usize
+}
+
+fn is_letter(b: u8) -> bool {
+    (b | 32) >= 97 && (b | 32) <= 122
+}
+
+/// Some letters as numbers, in whatever case.
+fn word(l: &[u8]) -> Word {
+    let mut out = Word { low: 0, high: 0 };
+    for i in 0..l.len() {
+        if i < l.len() && i < LONGEST {
+            let v = (l[i] % 32) as u64;
+            if i < 12 {
+                out.low |= v << (5 * (i % 12) as u32);
+            } else {
+                out.high |= v << (5 * (i % 12) as u32);
+            }
+        }
+    }
+    out
+}
+
+/// The number of a word and 1, or 0, and the slot where that shows.
+fn place(k: &Known, w: Word) -> (usize, usize) {
+    let from = slot(w);
+    for i in 0..64 {
+        let s = from.saturating_add(i) % 65536;
+        let n = if s < k.slots.len() { k.slots[s] as usize } else { 0 };
+        if n == 0 {
+            return (0, s);
+        }
+        if n - 1 < k.words.len() && k.words[n - 1].low == w.low && k.words[n - 1].high == w.high {
+            return (n, s);
+        }
+    }
+    (0, 65536)
+}
+
+fn known(technical: bool) -> Known {
+    let mut k = Known { slots: vec![0u16; 65536], words: Vec::new() };
+    let list = words::list(technical);
+    for l in &list {
+        let w = word(l);
+        k.words.push(w);
+        let (n, s) = place(&k, w);
+        // a word that no slot is near for just gets no code
+        if n == 0 && s < k.slots.len() && k.words.len() < 65536 {
+            k.slots[s] = k.words.len() as u16;
+        }
+    }
+    k
+}
+
+/// Which bytes from 128 on are codes: all but the ten that the data uses most.
+fn mask(d: &[u8]) -> Vec<u8> {
+    let count = counted(d);
+    let mut is: Vec<bool> = vec![true; 128];
+    for _ in 0..10 {
+        let mut most: u64 = 0;
+        let mut top: Option<usize> = None;
+        for b in 0..is.len() {
+            if b < is.len() && is[b] {
+                let c = at64(&count, b.saturating_add(128));
+                if top.is_none() || c > most {
+                    most = c;
+                    top = Some(b);
+                }
+            }
+        }
+        if let Some(b) = top {
+            if b < is.len() {
+                is[b] = false;
+            }
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..16usize {
+        let mut v: u8 = 0;
+        for k in 0..8usize {
+            if i * 8 + k < is.len() && is[i * 8 + k] {
+                v |= 1 << (k as u32);
+            }
+        }
+        out.push(v);
+    }
+    out
+}
+
+/// What stands for what: for each byte from 128 on whether it is a code, and the codes in order: the escape, a capital, 8 for a word each, and 108 of which two say a word.
+#[derive(Drop)]
+struct Codes {
+    is: Vec<bool>,
+    all: Vec<u8>,
+}
+
+fn codes(mask: &[u8]) -> Codes {
+    let numbers = words::codes(mask);
+    let mut out = Codes { is: Vec::new(), all: Vec::new() };
+    let mut b: u32 = 0;
+    for &n in &numbers {
+        out.is.push(n > 0);
+        if n > 0 {
+            out.all.push((b % 256) as u8);
+        }
+        b = b.wrapping_add(1);
+    }
+    out
+}
+
+fn code(c: &Codes, i: usize) -> u8 {
+    if i < c.all.len() { c.all[i] } else { 0 }
+}
+
+/// Text with codes, and how many of its bytes were in words that have one.
+#[derive(Drop)]
+struct Coded {
+    out: Vec<u8>,
+    covered: usize,
+}
+
+/// Puts the letters from s to e, as a code if they are a word that has one.
+fn put(c: &Codes, k: &Known, d: &[u8], s: usize, e: usize, to: &mut Coded) {
+    if s > e || e > d.len() {
+        return;
+    }
+    let l = &d[s..e];
+    let mut found: usize = 0;
+    if l.len() > 1 && l.len() < LONGEST {
+        let mut small = true;
+        for i in 1..l.len() {
+            small = small && l[i] >= 97;
+        }
+        if small {
+            found = place(k, word(l)).0;
+        }
+    }
+    if found == 0 {
+        to.out.extend_from_slice(l);
+        return;
+    }
+    let n = found - 1;
+    if l.len() > 0 && l[0] < 97 {
+        to.out.push(code(c, 1));
+    }
+    if n < 8 {
+        to.out.push(code(c, 2 + n));
+    } else {
+        to.out.push(code(c, 10 + (n - 8) / 108));
+        to.out.push(code(c, 10 + (n - 8) % 108));
+    }
+    to.covered = to.covered.saturating_add(l.len());
+}
+
+fn coded(c: &Codes, k: &Known, d: &[u8]) -> Coded {
+    let mut to = Coded { out: Vec::with_capacity(d.len()), covered: 0 };
+    let mut from: Option<usize> = None;
+    for i in 0..d.len() {
+        let b = if i < d.len() { d[i] } else { 0 };
+        if is_letter(b) {
+            if from.is_none() {
+                from = Some(i);
+            }
+        } else {
+            if let Some(s) = from {
+                put(c, k, d, s, i, &mut to);
+                from = None;
+            }
+            if (b as usize) < c.is.len() && c.is[b as usize] {
+                to.out.push(code(c, 0));
+            }
+            to.out.push(b);
+        }
+    }
+    if let Some(s) = from {
+        put(c, k, d, s, d.len(), &mut to);
+    }
+    to
+}
+
+/// Eight parts tell whether there are such words at all, and of which list. Then two longer ones are packed both ways.
+pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+    if d.len() < 1024 {
+        return None;
+    }
+    let mask = mask(d);
+    let c = codes(&mask);
+    let mut best: Option<(bool, usize)> = None;
+    let mut list = known(false);
+    let mut seen: usize = 0;
+    let mut covered: usize = 0;
+    let part = if d.len() < 16384 { d.len() / 8 } else { 2048 };
+    for technical in [false, true] {
+        let k = known(technical);
+        let mut size: usize = 0;
+        let mut good: usize = 0;
+        for i in 0..8usize {
+            let x = coded(&c, &k, window(d, ((d.len() - part) / 7).saturating_mul(i), part));
+            size = size.saturating_add(x.out.len());
+            good = good.saturating_add(x.covered);
+        }
+        seen = part * 8;
+        let less = match best {
+            None => true,
+            Some((_, s)) => size < s,
+        };
+        if less {
+            best = Some((technical, size));
+            covered = good;
+            list = k;
+        }
+    }
+    let technical = match best {
+        None => return None,
+        Some((t, _)) => t,
+    };
+    if covered.saturating_mul(10) < seen {
+        return None;
+    }
+    let m = if d.len() < 65536 { d.len() / 2 } else { 32768 };
+    let one = window(d, d.len() / 4 - m / 4, m);
+    let two = window(d, d.len() / 4 * 3 - m / 2, m);
+    let sure = pays(&takes(&coded(&c, &list, one).out, &coded(&c, &list, two).out), &takes(one, two))?;
+    let inner = coded(&c, &list, d).out;
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 11);
+    put_number(&mut front, if technical { 1 } else { 0 });
+    join(&mut front, &mask);
+    put_number(&mut front, inner.len() as u64);
+    if inner.len() < d.len() { Some(Rewritten { front, inner, rest: None, sure }) } else { None }
+}

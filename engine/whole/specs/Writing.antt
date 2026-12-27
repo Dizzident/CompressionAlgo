@@ -1,0 +1,151 @@
+-- The other way: a file comes back from its single block (`one-back`) and from several (`many-back`), whatever packs the inside of a block so that it comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs use byte_at, bytes4, check_sum, follow, four, joined, number, table, when, when-true, window
+from Rattle.blocks.specs.Steps use four-drop
+from Rattle.blocks.specs.Writing use Cell, Cut, Hold, hold-back, four-bytes, it, number-put, packed, put, put-size, put-some, sum-small, written
+use Rattle.blocks.specs.Format as blocks
+from Rattle.blocks.types use Block, Table
+use Rattle.inside.specs as inside
+use Rattle.inside.specs.Writing as within
+from Rattle.whole.specs.Format use each, held, layout, lone, longest, marked, restored
+from Rattle.whole.specs.Steps use each-end, held-some, layout-many, layout-one, restored-of
+from RattleGenerated.Prelude use None, Ok, Option, Some
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, length, length-append, length-take, take, take-append, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A file in a single block: "FST5", its length, its checksum and what the packer made of it.
+abbrev pub single : (List ℕ → List ℕ) → List ℕ → List ℕ
+single pack d = 70 ∷ 83 ∷ 84 ∷ 53 ∷ (put (length d) ++ (bytes4 (check_sum d) ++ pack d))
+
+-- That the data comes back from its only block, for which nothing says how much memory it takes, and that packing doesn't add much.
+pub record Alone (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (d : List ℕ) : Type 0 where
+  pub back : gives 1099511627776 (put (length d) ++ (bytes4 (check_sum d) ++ pack d)) ≡ Some d
+  pub short : length (pack d) ≤ length d + 1048564
+
+abbrev only : List ℕ → ℕ → Table
+only d size = record { n = length d; blocks = [ record { from = 0; length = length d; at = 4; size = size; sum = check_sum d; mib = 1048576 } ] }
+
+-- What `lone` makes of w, once its number is known.
+abbrev seen : List ℕ → ℕ → blocks.Num → Option Table
+seen w len n =
+    when (leb 9 len && marked w 53)
+      (when (leb n.v (longest (byte_at w (4 + n.used + 4))) && (leb len (n.v + 1048576) && leb 4 (length w - (4 + n.used))))
+        (Some (record { n = n.v; blocks = [ record { from = 0; length = n.v; at = 4; size = len - 4; sum = four w (4 + n.used); mib = 1048576 } ] })))
+
+both : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+both a b p q = grind_qf
+
+longest-is : (p n : ℕ) → n ≤ 67108864 → leb n (longest p) ≡ true
+longest-is p n le = go (eqb p 27)
+  where
+    go : (b : Bool) → leb n (cond b 536870912 67108864) ≡ true
+    go true = (leb-eq-true_iff n 536870912).1 (omega le)
+    go false = (leb-eq-true_iff n 67108864).1 le
+
+lone-written : (pack : List ℕ → List ℕ) (d : List ℕ) → length d ≤ 67108864 → length (pack d) ≤ length d + 1048564 →
+    lone (window 0 (single pack d)) (length (single pack d)) ≡ Some (only d (length (single pack d) - 4))
+lone-written pack d le short =
+    let n = length d in
+    let s = check_sum d in
+    let l = single pack d in
+    let p = put n in
+    let size_p : length p ≤ 4 = put-size 4 n (omega le) omega in
+    let some_p : 1 ≤ length p = put-some n in
+    let r = take (28 - length p - 4) (pack d) in
+    let w = 70 ∷ 83 ∷ 84 ∷ 53 ∷ (p ++ (bytes4 s ++ r)) in
+    let inner : take 28 (p ++ (bytes4 s ++ pack d)) ≡ p ++ (bytes4 s ++ r) =
+          take-append 28 p (bytes4 s ++ pack d)
+            ∙ ap (λ x. x ++ take (28 - length p) (bytes4 s ++ pack d)) (take_of_length-le p {i = 28} (omega size_p))
+            ∙ ap (λ x. p ++ x)
+                (take-append (28 - length p) (bytes4 s) (pack d)
+                  ∙ ap (λ x. x ++ take (28 - length p - 4) (pack d)) (take_of_length-le (bytes4 s) {i = 28 - length p} (omega size_p))) in
+    let is : window 0 l ≡ w = ap (λ x. 70 ∷ 83 ∷ 84 ∷ 53 ∷ x) inner in
+    let size_w : length w ≡ 4 + (length p + (4 + length r)) = omega (length-append p (bytes4 s ++ r)) in
+    let size_l : length l ≡ 4 + (length p + (4 + length (pack d))) = omega (length-append p (bytes4 s ++ pack d)) in
+    let num : number (p ++ (bytes4 s ++ r)) ≡ it n (length p) = number-put n (bytes4 s ++ r) (omega le) in
+    let summed : four w (4 + length p) ≡ s =
+          ap (four w) (let e : 4 + length p ≡ 4 + length p + 0 = omega in e)
+            ∙ sym (four-drop w (4 + length p) 0)
+            ∙ ap (λ x. four x 0) (sym (drop-drop (length p) 4 w) ∙ drop_left p (bytes4 s ++ r))
+            ∙ four-bytes s r (sum-small n n 1 2 3 d) in
+    ap (λ w. lone w (length l)) is
+      ∙ ap (seen w (length l)) num
+      ∙ when-true _ _
+          (both _ _ ((leb-eq-true_iff 9 (length l)).1 (omega (size_l, some_p)))
+            (both (leb 4 (length w)) true ((leb-eq-true_iff 4 (length w)).1 (omega size_w)) refl))
+      ∙ when-true _ _
+          (both _ _ (longest-is (byte_at w (4 + length p + 4)) n le)
+            (both _ _ ((leb-eq-true_iff (length l) (n + 1048576)).1 (omega (size_l, size_p, short)))
+              ((leb-eq-true_iff 4 (length w - (4 + length p))).1 (omega size_w))))
+      ∙ ap (λ x. Some (record { n = n; blocks = [ record { from = 0; length = n; at = 4; size = length l - 4; sum = x; mib = 1048576 } ] })) summed
+
+pub one-back : (gives : ℕ → List ℕ → Option (List ℕ)) (pack : List ℕ → List ℕ) (d : List ℕ) → length d ≤ 67108864 → Alone gives pack d →
+    restored gives (single pack d) ≡ Some d
+unfolding each
+one-back gives pack d le a =
+    let l = single pack d in
+    let i = put (length d) ++ (bytes4 (check_sum d) ++ pack d) in
+    let size_p : length (put (length d)) ≤ 4 = put-size 4 (length d) (omega le) omega in
+    let size_i : length l - 4 ≡ length i = omega in
+    let b : Block = record { from = 0; length = length d; at = 4; size = length l - 4; sum = check_sum d; mib = 1048576 } in
+    let other : marked (window 0 l) 66 ≡ false = grind_qf in
+    let laid : layout l ≡ Some (only d (length l - 4)) = layout-one l other ∙ lone-written pack d le a.short in
+    let whole : take b.size (drop b.at l) ≡ i = take_of_length-le i {i = b.size} (omega size_i) in
+    let has : held gives l b ≡ Some d = held-some gives l b d (ap (gives 1099511627776) whole ∙ a.back) refl refl in
+    restored-of gives l (only d (length l - 4)) laid
+      ∙ ap (λ x. follow x (λ d. follow (each gives l []) (λ r. Some (d ++ r)))) has
+      ∙ ap Some (append-nil d)
+
+-- What several blocks hold is what `blocks` says.
+split : (x : Option (List ℕ)) (good : List ℕ → Bool) (rest : Option (List ℕ)) →
+    follow (follow x (λ d. when (good d) (Some d))) (λ d. follow rest (λ r. Some (d ++ r))) ≡ follow x (λ d. when (good d) (follow rest (λ r. Some (d ++ r))))
+split None good rest = refl
+split (Some d) good rest = go (good d)
+  where
+    go : (b : Bool) → follow (when b (Some d)) (λ d. follow rest (λ r. Some (d ++ r))) ≡ when b (follow rest (λ r. Some (d ++ r)))
+    go true = refl
+    go false = refl
+
+pub each-unpacked : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) (bl : List Block) → each gives l bl ≡ blocks.unpacked gives l bl
+unfolding each held blocks.unpacked
+each-unpacked gives l [] = refl
+each-unpacked gives l (b ∷ bs) =
+    ap (λ r. follow (held gives l b) (λ d. follow r (λ r. Some (d ++ r)))) (each-unpacked gives l bs)
+      ∙ split (gives (b.mib * 1048576) (take b.size (drop b.at l))) (λ d. eqb (length d) b.length && eqb (check_sum d) b.sum) (blocks.unpacked gives l bs)
+
+pub restored-many : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) → marked (window 0 l) 66 ≡ true → restored gives l ≡ blocks.restored gives l
+unfolding restored blocks.restored
+restored-many gives l e = ap (λ t. follow t (λ t. each gives l t.blocks)) (layout-many l e) ∙ go (table l)
+  where
+    go : (t : Option Table) → follow t (λ t. each gives l t.blocks) ≡ follow t (λ t. blocks.unpacked gives l t.blocks)
+    go None = refl
+    go (Some t) = each-unpacked gives l t.blocks
+
+pub marks-many : (rest : List ℕ) → marked (window 0 (70 ∷ 83 ∷ 84 ∷ 66 ∷ rest)) 66 ≡ true
+marks-many rest = both (leb 4 (length (take 32 (70 ∷ 83 ∷ 84 ∷ 66 ∷ rest)))) true ((leb-eq-true_iff 4 _).1 omega) refl
+
+-- A file comes back from blocks that hold it, whatever packed them.
+pub cells-back : (gives : ℕ → List ℕ → Option (List ℕ)) (cs : List Cell) (d : List ℕ) → 2 ≤ length cs → length d < 9223372036854775808 → Hold gives cs d →
+    restored gives (written (length d) cs) ≡ Some d
+unfolding written
+cells-back gives cs d two long h = restored-many gives (written (length d) cs) (marks-many _) ∙ hold-back gives cs d two long h
+
+-- ---- with what `inside` unpacks
+
+-- A file of up to 64 MiB comes back from its only block, if its data comes back from what the packer wrote into that.
+pub file-one-back : (pack : List ℕ → List ℕ) (file : List ℕ) → length file ≤ 67108864 →
+    within.Packs (inside.body 64 0 0 (inside.room_of 1099511627776 (length file))) file (pack file) → length (pack file) ≤ length file + 1048564 →
+    restored inside.gives (single pack file) ≡ Some file
+file-one-back pack file le p short =
+    one-back inside.gives pack file le (record { back = ap inside.fine (within.block-back 1099511627776 file (pack file) p le); short = short })
+
+-- A longer one comes back from its blocks, wherever it was cut into them.
+pub file-many-back : (pack : List ℕ → List ℕ) (memory : List ℕ → ℕ) (ds : List (List ℕ)) → within.Packer pack memory → 2 ≤ length ds → Cut 67108864 ds →
+    length (joined ds) < 9223372036854775808 → restored inside.gives (packed pack memory ds) ≡ Some (joined ds)
+unfolding written
+file-many-back pack memory ds p two cut long =
+    restored-many inside.gives (packed pack memory ds) (marks-many _) ∙ within.file-back pack memory ds p two cut long

@@ -1,0 +1,209 @@
+//! Path 16: numbers that don't start on a multiple of their size, or have their high byte first, as prototype/fast/turn.h has it. The predictors of numbers and pictures read words from the first
+//! byte on, low byte first. Read the right way, neighbors are close to each other, and read in any other way they are not, so the values alone tell where a word starts and which way round it is.
+
+use blocks::put_number;
+use fitted::unforetold;
+use lists::at8;
+use super::floats::{bits, rounded, whole, Real};
+use super::{guess, periods, window, Rewritten};
+use waves::at;
+
+const LOOK: usize = 3072;
+const SPOTS: usize = 3;
+/// How far apart words may be that are alike, which the lengths of records are multiples of.
+const FARTHEST: usize = 256;
+
+#[derive(Clone, Copy)]
+struct Turn {
+    w: usize,
+    swap: bool,
+    skip: usize,
+}
+
+fn word(d: &[u8], i: usize, w: usize, swap: bool) -> u64 {
+    let from = i.saturating_mul(w);
+    let mut v: u64 = 0;
+    for k in 0..w {
+        let b = at8(d, from.saturating_add(if swap { k } else { w - 1 - k }));
+        v = v << 8 | b as u64;
+    }
+    v
+}
+
+/// How much more a is than b, as numbers of w bytes with a sign.
+fn step(a: u64, b: u64, w: usize) -> i64 {
+    let v = a.wrapping_sub(b);
+    if w == 2 {
+        ((v % 65536) as u16).cast_signed() as i64
+    } else if w == 4 {
+        ((v % 4294967296) as u32).cast_signed() as i64
+    } else {
+        v.cast_signed()
+    }
+}
+
+/// About how many bits this takes, in 256ths.
+fn size(l: &[Real]) -> i64 {
+    let mut sum: i64 = 0;
+    for &x in l {
+        sum = sum.saturating_add(bits(rounded(x).unsigned_abs()));
+    }
+    sum
+}
+
+/// About how many bits what is left of the words takes, in 65536ths for each byte, after the best of three ways to foretell each: by the word a record earlier, by a line through the last two, and
+/// by a fit of the last steps. A low byte read with the high byte of the word after it changes nearly as slowly as the word itself, and only the finer two tell them apart.
+fn cost(d: &[u8], c: usize, w: usize, swap: bool) -> i64 {
+    let n = d.len() / if w > 0 { w } else { 1 };
+    let mut steps: Vec<Real> = Vec::new();
+    for i in 0..n.saturating_sub(c) {
+        steps.push(whole(step(word(d, i.saturating_add(c), w, swap), word(d, i, w, swap), w)));
+    }
+    let from = c.saturating_mul(2).saturating_add(1);
+    if steps.len() < from.saturating_add(64) {
+        return i64::MAX;
+    }
+    let mut now: Vec<Real> = Vec::new();
+    let mut bent: Vec<Real> = Vec::new();
+    let mut before: Vec<Vec<Real>> = vec![Vec::new(), Vec::new()];
+    let mut next: Vec<Real> = Vec::new();
+    for i in from..steps.len() {
+        let t = at(&steps, i);
+        let p = at(&steps, i.saturating_sub(c));
+        now.push(t);
+        bent.push(t - p);
+        if before.len() == 2 {
+            before[0].push(p);
+            before[1].push(at(&steps, i.saturating_sub(c).saturating_sub(c)));
+        }
+        next.push(at(&steps, i.saturating_sub(1)));
+    }
+    if c > 1 {
+        before.push(next); // else that is the step of the last record
+    }
+    let mut least = size(&now);
+    for x in [size(&bent), size(&unforetold(&before, &now))] {
+        least = if x < least { x } else { least };
+    }
+    let bytes = (now.len().saturating_mul(w) % 1048576) as i64;
+    if bytes > 0 { least.saturating_mul(256) / bytes } else { i64::MAX }
+}
+
+/// How far apart bytes are that many bytes apart.
+fn apart(d: &[u8], lag: usize) -> i64 {
+    let mut sum: i64 = 0;
+    for i in lag..d.len() {
+        if i < d.len() && lag <= i {
+            let x = d[i].wrapping_sub(d[i - lag]).cast_signed();
+            sum = sum.saturating_add(bits(x.unsigned_abs() as u64));
+        }
+    }
+    let n = (d.len().saturating_sub(lag) % 1048576) as i64;
+    if n > 0 { sum.saturating_mul(256) / n } else { i64::MAX }
+}
+
+/// The parts of the data that are looked at. Words start at the same phase in all of them.
+fn part(d: &[u8], k: usize, skip: usize, look: usize) -> &[u8] {
+    let at = d.len().saturating_sub(look).saturating_sub(8) / 100;
+    window(d, (at.saturating_mul(29 * (k % 3) + 21) / 8).saturating_mul(8).saturating_add(skip), look)
+}
+
+/// How the words are read that have w bytes, if that leaves clearly less than to read them as they are, and about how many bits a byte takes then.
+fn read(d: &[u8], lags: &[usize], w: usize, look: usize) -> Option<(Turn, i64)> {
+    // the length of a record whose bytes are closest: that doesn't depend on how they are read
+    let mut near = i64::MAX;
+    let mut c: usize = 1;
+    for &lag in lags {
+        if w > 0 && lag >= w && lag % w == 0 {
+            let mut sum: i64 = 0;
+            for k in 0..SPOTS {
+                sum = sum.saturating_add(apart(part(d, k, 0, look), lag));
+            }
+            if sum < near {
+                near = sum;
+                c = lag / w;
+            }
+        }
+    }
+    let mut plain = i64::MAX;
+    let mut least = i64::MAX;
+    let mut best = Turn { w, swap: false, skip: 0 };
+    for skip in 0..w {
+        for way in 0..2 {
+            let mut sum: i64 = 0;
+            for k in 0..SPOTS {
+                sum = sum.saturating_add(cost(part(d, k, skip, look), c, w, way == 1));
+            }
+            if skip == 0 && way == 0 {
+                plain = sum;
+            } else if sum < least {
+                least = sum;
+                best = Turn { w, swap: way == 1, skip };
+            }
+        }
+    }
+    if plain < i64::MAX && least < plain / 20 * 19 { Some((best, least)) } else { None }
+}
+
+/// The words from the first one on, low byte first, and then the bytes before it.
+fn taken(d: &[u8], t: &Turn) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(d.len());
+    let rest = window(d, t.skip, d.len());
+    if t.swap && t.w > 0 {
+        let words = rest.len() / t.w;
+        for i in 0..words {
+            for k in 0..t.w {
+                out.push(at8(rest, i.saturating_mul(t.w).saturating_add(t.w - 1 - k)));
+            }
+        }
+        out.extend_from_slice(window(rest, words.saturating_mul(t.w), t.w));
+    } else {
+        out.extend_from_slice(rest);
+    }
+    out.extend_from_slice(window(d, 0, t.skip));
+    out
+}
+
+pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+    if d.len() < 8192 {
+        return None;
+    }
+    let look = if d.len() / 4 < LOOK { d.len() / 4 } else { LOOK };
+    let mut lags: Vec<usize> = vec![2, 4, 6, 8, 12, 16];
+    for p in periods(d) {
+        if p <= FARTHEST && p % 2 == 0 {
+            lags.push(p);
+        }
+    }
+    let mut ways: Vec<(Turn, i64)> = Vec::new();
+    let mut least = i64::MAX;
+    for k in 1..4u32 {
+        if let Some((t, c)) = read(d, &lags, 1 << k, look) {
+            least = if c < least { c } else { least };
+            ways.push((t, c));
+        }
+    }
+    let mut best: Option<(Turn, Vec<u8>)> = None;
+    let mut size: usize = 0;
+    for &(t, c) in &ways {
+        if c / 7 > least / 5 {
+            continue;
+        }
+        if size == 0 {
+            size = (guess(d) / 20).saturating_mul(23); // these guesses are rough, and in the end both ways are compared
+        }
+        let x = taken(d, &t);
+        let n = guess(&x);
+        if n < size {
+            size = n;
+            best = Some((t, x));
+        }
+    }
+    let (t, inner) = best?;
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 16);
+    put_number(&mut front, t.w as u64);
+    put_number(&mut front, if t.swap { 1 } else { 0 });
+    put_number(&mut front, t.skip as u64);
+    Some(Rewritten { front, inner, rest: None, sure: false })
+}

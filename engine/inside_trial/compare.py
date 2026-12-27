@@ -8,7 +8,9 @@ Set TMPDIR if /tmp is small, and C to a program that an earlier run left there, 
 CFLAGS adds to C's options: with -DFAST_SWITCHES, C heeds its switches for experiments, such as FAST_DEBUG=1.
 RATTLE may name a driver that is there already, and FAST the folder of another version of the C code.
 HIDDEN is how many of 100 blocks hold a picture whose colors come from hidden planes (see lattice.h), which is slow to pack; without it, that is 3.
-LINES is how many of 100 blocks are text with a made-up table, 5 without it, and RECORDS is the weight of the path of records, 2 without it.
+LINES is how many of 100 blocks are text with a made-up table, 5 without it, and RECORDS and TOKENS are the weights of the paths of records and tokens, 2 without them.
+ARCHIVES is how many of 100 blocks have packed streams in them, 5 without it, CHAINED how many hold records that say how long they are, 5 without it, and
+WAVED how many hold pictures of cosines, 5 without it, and FILMED how many are films, 5 without it.
 The last line says how often a part was packed in each way, and how many pictures C did find such planes in."""
 
 import os
@@ -23,14 +25,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/inside_trial/inside_trial")
 sys.path[1:1] = [str(ROOT / "engine" / "tables_trial"), str(ROOT / "engine" / "pieces")]
+from archives import ARCHIVE, SPELT, archive, spelt  # noqa: E402
+from chained import chain_changed, chained  # noqa: E402
 from frames import frame, width  # noqa: E402
-from pieces import build, once, unsort_checked  # noqa: E402
+from pieces import FAST, build, films_made, once, unsort_checked  # noqa: E402
 
 M = (1 << 64) - 1
-PORTED = ["STORE", "BYTES", "NUM", "GRID", "BWT", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT", "REL", "JUMPS", "LINKS", "DIFF", "WORDS", "WRAP", "DECIMALS", "TEXT", "CM"]
+PORTED = ["STORE", "BYTES", "NUM", "GRID", "BWT", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT", "REL", "JUMPS", "LINKS", "DIFF", "WORDS", "WRAP", "DECIMALS", "TEXT", "CM", "OPEN", "PIECES", "MIDDLE", "SPELLED", "CHAIN", "TOKENS", "COSINES", "VIDEO"]
 EDGE = 5  # the depth of the bytes around rows, which are only stored, sorted or foretold
 coders = None  # the C program, which waits for data to code
 reached = {}  # how often a part was packed in each way
+records = set()  # the data of records that `chained` made
+filmed = {}  # films: what unpacking them takes, their first notes, those of sound, their frames, and what lies between
+waved = {}  # data with pictures of cosines: what is left without them, and the notes that say what they were
 
 
 def put(v, r=None):
@@ -117,6 +124,13 @@ def columns(r, data, depth, inner):
     return coded(r, 6, r.randrange(1 << 32), data)
 
 
+def tokens(r, data, depth, inner):
+    if r.random() < 0.05:  # any answers, or any byte that parts fields
+        got = r.randbytes(r.randrange(2 * len(data) + 9))
+        return put(r.choice([0, 9, 10, 44, 48, 97, 200, 255, 256]), r) + put(len(got), r) + got
+    return asked(17, 0, data)
+
+
 def places(r, data, depth, inner):
     return moved(r, 8, data, 4, inner)
 
@@ -184,6 +198,162 @@ def sound(r, data, depth, inner, deeper):
         got = hurt(r, bytearray(got))
     reached["sound in sound"] = max(reached.get("sound in sound", 0), 18 - deeper)
     return put(0, r) + put(odd(r, head), r) + got + packed(r, data[:head] + data[head + 2 * many :], EDGE, inner) + numbers(r, bytes(2 * left), depth, inner, deeper - 1)
+
+
+def opened(r, data, depth, inner):
+    """Data with packed streams in it, taken apart. Says itself which path that is: 23 if there are pictures, streams in pieces, or numbers that follow from the streams."""
+    got = asked(7, 0, data)
+    if not got:
+        return put(r.choice([7, 23]), r) + r.randbytes(9)
+    path, head, parts = apart(got)
+    reached[f"streams by path {path}"] = reached.get(f"streams by path {path}", 0) + 1
+    reached["pictures in streams"] = reached.get("pictures in streams", 0) + len(parts) - 3
+    return put(path, r) + with_parts(r, head, parts, depth + 1, inner)
+
+
+def apart(got):
+    """A path's number, what stands in front of its parts, and the parts."""
+    path, size = struct.unpack_from("<II", got)
+    head, i, parts = got[8 : 8 + size], 8 + size, []
+    while i < len(got):
+        n = struct.unpack_from("<I", got, i)[0]
+        parts.append(got[i + 4 : i + 4 + n])
+        i += 4 + n
+    return path, head, parts
+
+
+def with_parts(r, head, parts, depth, inner):
+    if r.random() < 0.3:
+        head = hurt(r, bytearray(head))
+    out = [head]
+    for part in parts:
+        if r.random() < 0.02:
+            part = hurt(r, bytearray(part)) if part else r.randbytes(9)
+        out.append(put(odd(r, len(part)), r))
+        if part:
+            inside = packed(r, part, depth, inner)
+            out += [put(odd(r, len(inside)), r), inside]
+    return b"".join(out)
+
+
+def spells(r, data, depth, inner):
+    """With runs of symbols taken out, or of characters of 16 bits."""
+    if not data:
+        return r.randbytes(9)
+    _, head, parts = apart(asked(22, r.randrange(1 << 32), data))
+    return with_parts(r, head, parts, 0, inner)
+
+
+def chains(r, data, depth, inner):
+    """Records in columns, as C's packer takes them apart."""
+    got = asked(10, 0, data) if data else b""
+    if not got:
+        return r.randbytes(9)
+    reached["records that C took apart"] = reached.get("records that C took apart", 0) + 1
+    return chain_parts(r, got, inner)
+
+
+def chain_parts(r, got, inner):
+    """The head, the words, the strings and what isn't built like the others, each as another path packs it, and the coded columns."""
+    _, head, parts = apart(got)
+    if r.random() < 0.2:
+        head = hurt(r, bytearray(head))
+    out = [head]
+    for part in parts[:3]:
+        if r.random() < 0.02:
+            part = hurt(r, bytearray(part)) if part else r.randbytes(9)
+        out.append(put(odd(r, len(part)), r))
+        if part:
+            out.append(packed(r, part, 4, inner))
+    code = parts[3]
+    if r.random() < 0.2:
+        code = hurt(r, bytearray(code))
+    return b"".join(out) + code
+
+
+def waves(r):
+    """Data with made-up pictures of cosines."""
+    got = asked(24, r.randrange(1 << 32), b"")
+    n = struct.unpack_from("<I", got)[0]
+    left = struct.unpack_from("<I", got, 4 + n)[0]
+    data = got[4 : 4 + n]
+    waved[data] = got[8 + n : 8 + n + left], got[8 + n + left :]
+    return data
+
+
+def cosines(r, data, depth, inner):
+    """Without the pictures, which stand behind the rest."""
+    if data not in waved:
+        return r.randbytes(9)
+    rest, notes = waved[data]
+    reached["pictures of cosines"] = reached.get("pictures of cosines", 0) + 1
+    inside = packed(r, rest, depth, inner) if rest else b""
+    if r.random() < 0.1:
+        notes = hurt(r, bytearray(notes))
+    return put(odd(r, len(rest)), r) + put(odd(r, len(inside)), r) + inside + notes
+
+
+def movie(r):
+    """A made-up film. What lies between its frames may be another one, or anything else that has a path of its own."""
+    data = r.choice([lambda: b"", lambda: b"", lambda: b"", lambda: waves(r), lambda: archive(r), lambda: spelt(r), lambda: noise(r, r.randrange(3000))])()
+    for _ in range(r.choice([1, 1, 1, 1, 2, 2, 3, r.randrange(1, 20)])):
+        got = asked(27, r.randrange(1 << 32), data)
+        n, need, form, odds, frames = struct.unpack_from("<5I", got)
+        data, i = got[20 : 20 + n], 20 + n
+        notes, i = (got[i : i + form], got[i + form : i + form + odds]), i + form + odds
+        kinds, parts = [], []
+        for _ in range(frames):
+            gap, kind, size = struct.unpack_from("<3I", got, i)
+            kinds.append((gap, kind, got[i + 12 : i + 12 + size]))
+            i += 12 + size
+        for _ in range(2):
+            size = struct.unpack_from("<I", got, i)[0]
+            parts.append(got[i + 4 : i + 4 + size])
+            i += 4 + size
+        filmed[data] = need, *notes, kinds, parts
+    return data
+
+
+def films(r, data, depth, inner):
+    """The notes, the frames, and what lies between them, in one or two streams."""
+    if data not in filmed:
+        return r.randbytes(9)
+    _, form, odds, frames, parts = filmed[data]
+    reached["films"] = reached.get("films", 0) + 1
+    if r.random() < 0.05:
+        form = hurt(r, bytearray(form))
+    if r.random() < 0.05:
+        odds = hurt(r, bytearray(odds))
+    out, packs = [form], []
+    for gap, kind, body in frames:
+        if kind == 3:
+            reached["frames packed in another way"] = reached.get("frames packed in another way", 0) + 1
+            body = packed(r, body, depth, inner) if r.random() < 0.995 else put(27, r) + b"\0" + put(len(body) + 1, r) + put(0, r) + body
+        elif kind and r.random() < 0.01:
+            body = hurt(r, bytearray(body))
+        out += [put(odd(r, gap), r), put(odd(r, 2 * len(body) + (kind & 1)), r)]
+        packs.append(body)
+    out += [*packs, odds]
+    for part in parts:
+        if part:
+            inside = packed(r, part, depth, inner)
+            out += [put(odd(r, len(inside)), r), inside]
+    return b"".join(out)
+
+
+def begun(r, data, depth, inner):
+    """With a made-up block in front of some bit, C's or any bytes."""
+    if not data:
+        return b"\0" * r.randrange(4)
+    bit = r.randrange(8 * len(data))
+    at, low = bit >> 3, (1 << (bit & 7)) - 1
+    if r.random() < 0.5:
+        x = asked(25, bit, data)
+        k, x = struct.unpack_from("<I", x)[0], x[4:]
+    else:
+        front = r.randbytes(r.choice([0, 1, 5, 300, 300, 33791, 33792, 33793]))
+        k, x = len(front), data[:at] + front + bytes([data[at] & ~low | r.randrange(low + 1)]) + data[at + 1 :]
+    return put(odd(r, bit), r) + put(odd(r, data[at] & low), r) + put(odd(r, k), r) + packed(r, x, 0, inner)
 
 
 def few(r, data, depth, inner):
@@ -343,7 +513,7 @@ def packed(r, data, depth=0, inner=False):
     if depth >= EDGE and r.random() < 0.97:
         ways = [(0, stored), (4, sorts)]
     elif r.random() < min(0.7, len(data) / 5000 + 0.002):  # its tables take 2 MB, and there may be a thousand pieces
-        ways += [(1, repeats), (4, sorts), (4, sorts)] + [(5, lines)] * 3 + [(6, columns)] * int(os.environ.get("RECORDS") or 2) + [(12, few)] * (3 if len(set(data)) <= 4 else 1) + [(14, bits)] * 2 + [(2, numbers)] * 3 + [(3, pictures)] * (30 if has_planes(data) else 3)
+        ways += [(1, repeats), (4, sorts), (4, sorts)] + [(5, lines)] * 3 + [(6, columns)] * int(os.environ.get("RECORDS") or 2) + [(17, tokens)] * (int(os.environ.get("TOKENS") or 2) if data else 0) + [(12, few)] * (3 if len(set(data)) <= 4 else 1) + [(14, bits)] * 2 + [(2, numbers)] * 3 + [(3, pictures)] * (30 if has_planes(data) else 3)
     if (depth == 0 and not inner and data) or r.random() < 0.01:
         ways += [(26, cut)] * 3
     if depth < 2 or r.random() < 0.01:
@@ -357,27 +527,70 @@ def packed(r, data, depth=0, inner=False):
     if (depth < 3 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
         ways += [(11, words)] * 2
     if (depth == 0 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
-        ways += [(21, decimals)] * 3
+        ways += [(21, decimals)] * 3 + [(25, begun)] * int(os.environ.get("BEGUN") or 2) + [(22, spells)] * (int(os.environ.get("SPELT") or 1) * (6 if SPELT in data else 1))
+    if (depth < 4 or r.random() < 0.01) and (data in records or r.random() < 0.002):
+        ways += [(10, chains)] * 60
+    if (depth < 2 or r.random() < 0.01) and (data in waved or r.random() < 0.002):
+        ways += [(24, cosines)] * 60
+    if (depth < 2 or r.random() < 0.01) and (data in filmed or r.random() < 0.002):
+        ways += [(27, films)] * (60 if data in filmed else 1)
+    if (depth < 2 or r.random() < 0.01) and (ARCHIVE in data or r.random() < 0.002):
+        ways += [(7, opened)] * 30
     path, way = r.choice(ways if data else [w for w in ways if w[1] is not cut])
     reached[way.__name__] = reached.get(way.__name__, 0) + 1
+    if way is opened:
+        return opened(r, data, depth, inner)
     return put(path if r.random() < 0.997 else r.choice([26, 27, 0, 1, 200, r.randrange(1 << 64)]), r) + way(r, data, depth, inner)
 
 
+def share(name, r, usual):
+    """True in so many cases of 100 as the environment says, or usually."""
+    return 100 * r.random() < float(os.environ.get(name) or usual)
+
+
 def forged(r):
-    data = hidden(r) if 100 * r.random() < float(os.environ.get("HIDDEN") or 3) else noise(r, r.choice([0, 1, 2, 3, 30, 31, 32, 33, 100, 1000, 5000, r.randrange(20000)]))
+    waved.clear()
+    filmed.clear()
+    if share("CHAINED", r, 5):
+        data = chained(r)
+        records.add(data)
+    elif share("WAVED", r, 5):
+        data = waves(r)
+        if r.random() < 0.3:  # the pictures are there once the bytes of words were turned round
+            w, d = r.choice([2, 4, 8]), data
+            data = b"".join(d[i : i + w][::-1] for i in range(0, len(d) - w + 1, w)) + d[len(d) // w * w :]
+    elif share("FILMED", r, 5):
+        data = movie(r)
+    else:
+        data = spelt(r) if share("SPELLED", r, 4) else archive(r) if share("ARCHIVES", r, 5) else hidden(r) if share("HIDDEN", r, 3) else noise(r, r.choice([0, 1, 2, 3, 30, 31, 32, 33, 100, 1000, 5000, r.randrange(20000)]))
     n = len(data)
-    if 100 * r.random() < float(os.environ.get("LINES") or 5):  # text with a table of any numbers
+    if share("LINES", r, 5):  # text with a table of any numbers
         got = asked(5, r.randrange(1 << 32), b"")
         n = struct.unpack("<I", got[:4])[0]
         reached["lines of any kind"] = reached.get("lines of any kind", 0) + 1
         block = put(odd(r, n), r) + r.randbytes(4) + put(5, r) + got[4:]
+    elif share("SPELLED", r, 4):  # runs of any style
+        got = asked(22, r.randrange(1 << 32), b"")
+        n = struct.unpack_from("<I", got)[0]
+        reached["runs of any style"] = reached.get("runs of any style", 0) + 1
+        _, head, parts = apart(got[4:])
+        block = put(odd(r, n), r) + r.randbytes(4) + put(22, r) + with_parts(r, head, parts, 0, False)
+    elif share("CHAINED", r, 5):  # any table of columns
+        got = asked(10, r.randrange(1 << 32), b"")
+        n = struct.unpack_from("<I", got)[0]
+        reached["columns of any kind"] = reached.get("columns of any kind", 0) + 1
+        block = put(odd(r, n), r) + r.randbytes(4) + put(10, r) + chain_parts(r, got[4:], False)
     else:
         block = put(odd(r, n), r) + r.randbytes(4) + packed(r, data)
     if r.random() < 0.3:
         block = hurt(r, bytearray(block))
     most = (1 << 63) - 1
-    if r.random() < 0.4:  # what the paths that hold another one take is near these
-        most = r.choice([0, n, n + 1, max(n - 1, 0), 2 * n, 2 * n + 1, max(2 * n - 1, 0), 3 * n, r.randrange(4 * n + 100), r.randrange(4 * n + 100), 8 * r.randrange(n + 1)])
+    if r.random() < 0.4:  # behind the 32 MiB and 2 n that every block takes, there have to be 6 n, and what the paths take that hold others is near these
+        room = r.choice([0, 1, n, 6 * n - 1, 6 * n, 6 * n + 1, 7 * n - 1, 7 * n, 7 * n + 1, 8 * n, 9 * n, 6 * n + r.randrange(4 * n + 100), 6 * n + r.randrange(4 * n + 100), 6 * n + 8 * r.randrange(n + 1),
+                         73727, 73728, 73728 + r.randrange(4 * n + 100), 6 * n + r.randrange(400000)])
+        if data in filmed and r.random() < 0.7:  # what the frames take is far more, and what lies between them comes on top
+            room = filmed[data][0] + r.choice([-1, 0, 1, r.randrange(2 * n + 1), 6 * n, 1 << 22])
+        most = (32 << 20) + 2 * n + max(room, 0)
     return struct.pack("<Q", most) + block
 
 
@@ -476,8 +689,16 @@ def changed(text):
     head = "static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {\n    const int64_t held = g_held;\n    must(++g_deep <= DEEPEST && n <= LONGEST);\n    const int64_t path = (int64_t)get_u64(r);\n"
     text = once(text, head, head + f"    must({' || '.join(f'path == PATH_{p}' for p in PORTED)});\n")
     text = once(text, "    if (check_sum(out, n) != sum) { free(out); return -2; }\n", "    if (check_sum(out, n) != sum) { g_sum = check_sum(out, n); free(out); return -2; }\n")
+    text = chain_changed(text, (FAST / "chain.h").read_text())
     text = once(text, "static int unpack(", "static uint32_t g_sum;\nstatic int unpack(")
-    return unsort_checked(text)
+    text = once(text, "static int open_encode(", "static int g_parts_stored;         // the parts are left as they are\nstatic int open_encode(")
+    for part in "part[k].p, part[k].n", "pic[k].b.p, pic[k].b.n":
+        inner = f"compress_inner({part}, held, &coded, NULL, depth + 1);"
+        text = once(text, inner, f"if (g_parts_stored) put(&coded, {part}); else {inner}")
+    inner = "compress_inner(part[k].p, part[k].n, part[0].n + part[1].n + part[2].n, &coded, NULL, 0);"
+    text = once(text, inner, f"if (g_parts_stored) put(&coded, part[k].p, part[k].n); else {inner}")
+    text = once(text, "if (ok && (small ||", "if (ok && !g_parts_stored && (small ||")
+    return films_made(unsort_checked(text))
 
 
 def run(command, cases, folder):
@@ -510,6 +731,11 @@ def both(c, cases, folder, tally):
             (folder.parent / "different").write_bytes(case)
             raise SystemExit(f"C says {code}, {len(data)} bytes, and Rattle {code2}, {len(data2)} bytes: {case[:8].hex()} {case[8:60].hex(' ')}, {len(case)} bytes, in {folder.parent}/different")
         tally[code] = tally.get(code, 0) + 1
+        if code == 0:
+            at = 12 + number_end(case[8:])
+            path = case[at] if at < len(case) else -1  # -1: an empty block needs none
+            tally["paths"] = tally.get("paths", {})
+            tally["paths"][path] = tally["paths"].get(path, 0) + 1
         if code == -2:
             i = 8 + number_end(case[8:])
             again.append(case[:i] + data + case[i + 4 :])
@@ -536,7 +762,8 @@ def main():
         coders.stdin.close()
         assert coders.wait() == 0
     shutil.rmtree(tmp)
-    print(f"C and Rattle agree on {sum(one.values())} blocks: {one.get(-1, 0) + one.get(-5, 0)} refused, and {one.get(-2, 0)} that needed only the right checksum; with it they give the same {two.get(0, 0)}")
+    print(f"C and Rattle agree on {sum(v for v in one.values() if isinstance(v, int))} blocks: {one.get(-1, 0) + one.get(-5, 0)} refused, and {one.get(-2, 0)} that needed only the right checksum; with it they give the same {two.get(0, 0)}")
+    print("Restored, by the outermost path: " + ", ".join(f"{k} {v}" for k, v in sorted(two.get("paths", {}).items())))
     print("Parts: " + ", ".join(f"{k} {reached[k]}" for k in sorted(reached)))
 
 

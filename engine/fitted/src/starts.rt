@@ -1,0 +1,91 @@
+//! Finds out where the rows of a table begin (`row_start` of prototype/fast/fast.c). Behind a header that is no whole number of rows long, the first columns would be those of the next row, and
+//! what some columns say about another would come at the wrong time. So for each place in the row, the steps of the columns before it are taken a row later. The determinant of the products of
+//! the steps shrinks with every linear relation between them, of two columns or of many. So where it is least, the rows begin.
+
+use super::{cell, dot, less, number, put, root, size, Real, HALF, ONE};
+use waves::{at, float, whole};
+
+const CLOSE: u64 = 0x3ee4f8b588e368f1; // 1e-5
+const CLEAR: u64 = 0x3f9eb851eb851eb8; // 0.03
+const LOG: u64 = 0x40071547652b82fe; // 2 / ln 2
+
+/// The logarithm of a positive number to the base 2.
+fn log2(x: Real) -> Real {
+    let b = x.to_bits();
+    let m = float(b % 4503599627370496 + ONE); // 1 to 2
+    let s = (m - float(ONE)) / (m + float(ONE));
+    let q = s * s;
+    let sum = float(ONE) / whole(3) + q * (float(ONE) / whole(5) + q * (float(ONE) / whole(7) + q / whole(9)));
+    whole((b / 4503599627370496 % 2048) as i64 - 1023) + float(LOG) * s * (float(ONE) + q * sum)
+}
+
+/// The steps of a column from row to row, all together of length 1. A few jumps would outweigh all the rest, so none counts more than six times the mean.
+fn steps(x: &[i64]) -> Vec<Real> {
+    let mut out: Vec<Real> = Vec::new();
+    let mut sum = float(0);
+    for t in 1..x.len() {
+        let v = whole(number(x, t).wrapping_sub(number(x, t - 1)));
+        sum = sum + size(v);
+        out.push(v);
+    }
+    let far = sum * whole(6) / whole(if out.len() > 0 && out.len() < 65536 { out.len() as i64 } else { 1 });
+    let mut squares = float(0);
+    for t in 0..out.len() {
+        let v = at(&out, t);
+        let v = if less(far, v) { far } else if less(v, -far) { -far } else { v };
+        squares = squares + v * v;
+        put(&mut out, t, v);
+    }
+    let unit = if less(float(0), squares) { float(ONE) / squares.sqrt() } else { float(0) };
+    for t in 0..out.len() {
+        let v = at(&out, t);
+        put(&mut out, t, v * unit);
+    }
+    out
+}
+
+/// How many of the columns x belong to the row before, if they are some rows of a table.
+pub fn start(x: &[Vec<i64>]) -> usize {
+    let n = x.len();
+    if n < 2 || n > 64 || x[0].len() < 256 {
+        return 0;
+    }
+    let mut d: Vec<Vec<Real>> = Vec::new();
+    for c in 0..n {
+        d.push(steps(&x[c]));
+    }
+    let mut same = vec![float(0); n * n];
+    let mut next = vec![float(0); n * n];
+    for i in 0..n {
+        for j in 0..n {
+            if i < d.len() && j < d.len() && d[i].len() > 0 {
+                put(&mut same, cell(n, i, j), dot(&d[i], &d[j]));
+                put(&mut next, cell(n, i, j), dot(&d[i][1..], &d[j])); // i a row after j
+            }
+        }
+    }
+    let mut none = float(0);
+    let mut least = float(0);
+    let mut best: usize = 0;
+    for r in 0..n {
+        let mut p = vec![float(0); n * n];
+        for i in 0..n {
+            for j in 0..i + 1 {
+                put(&mut p, cell(n, i, j), if i == j { float(ONE) } else if i >= r && j < r { at(&next, cell(n, j, i)) } else { at(&same, cell(n, i, j)) });
+            }
+        }
+        let l = root(&p, n, float(CLOSE), float(0));
+        let mut sum = float(0);
+        for i in 0..n {
+            sum = sum + log2(at(&l, cell(n, i, i)));
+        }
+        if r == 0 {
+            none = sum;
+            least = sum;
+        } else if less(sum, least) {
+            least = sum;
+            best = r;
+        }
+    }
+    if less(float(CLEAR) * float(HALF), none - least) { best } else { 0 }
+}

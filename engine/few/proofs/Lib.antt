@@ -3,21 +3,26 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.few.crate.needs use
+    encode-returns-goal, encode-symbols-init-goal, encode-symbols-preserved-goal, encode-tell-2-requires-goal, encode-tell-requires-goal, place-returns-then-vals-b-goal,
+    place-search-preserved-goal, values-list-preserved-goal, values-look-preserved-goal, values-returns-clause-within-goal,
     chance-returns-goal, decode-returns-goal, impl-Few-new-returns-goal, impl-Maker-for-Few-learn-returns-goal, mixed-returns-goal, said-returns-goal,
     teach-returns-clause-counters-goal, teach-returns-clause-weights-goal, value-returns-goal
 from Rattle.few.specs use
+    Going, Listed, Marked, Within, bits, going-asks, going-first, going-next, listed-more, listed-same, marked-within, place,
     after, asks, bound, chance, chance_of, counters, decoded, eased, error, first, left, mixed, near, num, out_of, part, said, second, start, symbol, taught,
     taught_counters, taught_weights, value, values, weights, wider, widest
 from Rattle.few.types use Few, curves-SQUASH, curves-STRETCH
-from Rattle.steps.specs use made
+from Rattle.steps.specs use made, written
 from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ, positive_part
 from Prim.Native.Nat use min, suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, pos, refl, true, ℕ, ℤ, ◌%◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌,
     ◌<ℤ◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
-from native.List use get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, replicate, set
-from std.Path use ap, sym, ◌∙◌
+from native.List use drop, get_or-replicate, get_or-set-ne, get_or-set_same, length-append, length-set, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, replicate, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
 
 pub ruleset default_tactic = (auto)
 
@@ -25,6 +30,26 @@ pub held : {A : Type 0} (l : List A) (i : ℕ) (d v : A) → get_elem? l i ≡ S
 held [] i d v e = absurd (cc e)
 held (x ∷ l) zero d v e = cc e
 held (x ∷ l) (suc i) d v e = held l i d v e
+
+-- What is found at i, and what the search still has to look at.
+pub place-at : (vals : List ℕ) (i b v : ℕ) → get_elem? vals i ≡ Some v → place (drop i vals) b ≡ cond (eqb v b) 0 (suc (place (drop (i + 1) vals) b))
+place-at vals i b v e = ap (λ l. place l b) (drop_next vals i e)
+
+-- Marking one more keeps the others.
+pub marking : (seen : List Bool) (b i : ℕ) → b < length seen → get_or seen i false ≡ true → get_or (set seen b true) i false ≡ true
+marking seen b i lt is =
+    elim (let c : (b ≡ i) ⊎ (b ≢ i) = grind in c) [
+      | inl e ↦ ap (λ i. get_or (set seen b true) i false) (sym e) ∙ get_or-set_same seen b true false lt
+      | inr ne ↦ get_or-set-ne seen b i true false ne ∙ is
+    ]
+
+-- What the writer still has to be told, at the start of a symbol: its two bits, and those of the others.
+pub begins : (vals d rest list : List ℕ) (b k : ℕ) (it : Few) (out : List ℕ) (x1 x2 : ℕ) → list ≡ b ∷ rest → k ≡ place vals b → Going vals d it out x1 x2 (bits (map (place vals) list)) →
+    Going vals d it out x1 x2 (ltb 1 k ∷ eqb (k % 2) 1 ∷ bits (map (place vals) rest))
+unfolding bits
+begins vals d rest list b k it out x1 x2 el ek g =
+    subst (λ k. Going vals d it out x1 x2 (ltb 1 k ∷ eqb (k % 2) 1 ∷ bits (map (place vals) rest))) (sym ek)
+      (subst (λ l. Going vals d it out x1 x2 (bits (map (place vals) l))) el g)
 
 pub said-returns {𝓁} : said-returns-goal {𝓁}
 said-returns known = sym (held curves-STRETCH (known.args.s / 16) (pos 0) known.element-value.value known.element-value.is)
@@ -193,3 +218,144 @@ decode-returns known =
         | inr way ↦ way.value-is ∙ ap out_of (sym way.in-None.is)
         ]
       ∙ ap out_of is
+
+pub place-returns-then-vals-b {𝓁} : place-returns-then-vals-b-goal {𝓁}
+place-returns-then-vals-b known =
+    let i = known.search.i in
+    let v = known.element-vals.value in
+    let here = place-at known.args.vals.now i known.args.b v known.element-vals.is in
+    let same : cond (eqb v known.args.b) 0 (suc (place (drop (i + 1) known.args.vals.now) known.args.b)) ≡ 0 = grind_qf only (known.if-vals-b.is) in
+    omega (known.search.invariant.1, here, same)
+
+pub place-search-preserved {𝓁} : place-search-preserved-goal {𝓁}
+place-search-preserved known =
+    let i = known.search.i in
+    let v = known.element-vals.value in
+    let here = place-at known.args.vals.now i known.args.b v known.element-vals.is in
+    let other : cond (eqb v known.args.b) 0 (suc (place (drop (i + 1) known.args.vals.now) known.args.b)) ≡ suc (place (drop (i + 1) known.args.vals.now) known.args.b) =
+          grind_qf only (known.if-vals-b.is) in
+    let next : place (drop known.i.result known.args.vals.now) known.args.b ≡ place (drop (i + 1) known.args.vals.now) known.args.b =
+          ap (λ i. place (drop i known.args.vals.now) known.args.b) known.i.is in
+    (omega (known.i.is, known.search-test.is, known.len.ensures.value), omega (known.search.invariant.1, here, other, next, known.i.is))
+
+pub values-look-preserved {𝓁} : values-look-preserved-goal {𝓁}
+values-look-preserved known =
+    let b = known.in-Some.field-0.now in
+    let seen = known.look.seen in
+    let rest = known.borrow-next.new in
+    let is : known.look.look-iterator ≡ b ∷ rest = grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let size = known.look.invariant.0 in
+    let lt : b < length seen = omega (size, known.next.range-variants.Some known.in-Some.field-0 known.in-Some.is) in
+    let has : get_or seen b false ≡ known.element-seen.value = held seen b false known.element-seen.value known.element-seen.is in
+    let all = known.look.invariant.2 in
+    let step : (seen' : List Bool) → ((i : ℕ) → get_or seen i false ≡ true → get_or seen' i false ≡ true) → get_or seen' b false ≡ true →
+              (more : List Bool) → ((i : ℕ) → get_or seen' i false ≡ true → get_or more i false ≡ true) → Marked more rest → Marked more known.args.d.now =
+          λ seen' up here more keeps m. all more (λ i e. keeps i (up i e)) (subst (Marked more) (sym is) (keeps b here, m)) in
+    elim known.if-not-seen.branch [
+      | inl way ↦
+        let e = way.seen-is in
+        ( ap length e ∙ length-set seen b true ∙ size
+        , omega (way.count-is, way.count.is, known.look.invariant.1, way.if-count-eq4.is)
+        , step known.if-not-seen.seen (λ i h. ap (λ s. get_or s i false) e ∙ marking seen b i lt h) (ap (λ s. get_or s b false) e ∙ get_or-set_same seen b true false lt) )
+      | inr way ↦
+        let e = way.seen-is in
+        ( ap length e ∙ size
+        , omega (way.count-is, known.look.invariant.1)
+        , step known.if-not-seen.seen (λ i h. ap (λ s. get_or s i false) e ∙ h) (ap (λ s. get_or s b false) e ∙ has ∙ way.if-not-seen.is) )
+    ]
+
+pub values-list-preserved {𝓁} : values-list-preserved-goal {𝓁}
+values-list-preserved known =
+    let seen = known.look.seen in
+    let b = known.list.b in
+    let vals = known.list.vals in
+    let inv = known.list.invariant in
+    let has : get_or seen b false ≡ known.element-seen.value = held seen b false known.element-seen.value known.element-seen.is in
+    let next : (l : List ℕ) → Listed seen (b + 1) l → known.if-seen.vals ≡ l → Listed seen known.b.result known.if-seen.vals =
+          λ l h e. subst (λ k. Listed seen k known.if-seen.vals) (sym known.b.is) (subst (Listed seen (b + 1)) (sym e) h) in
+    elim known.if-seen.branch [
+      | inl way ↦
+        let e : known.if-seen.vals ≡ vals ++ [ b ] = way.vals-is ∙ way.push.ensures.value in
+        ( inv.0, omega (known.b.is, known.list-test.is), omega (ap length e, length-append vals [ b ], inv.2, way.len.ensures.value, way.if-len-eq4.is)
+        , next (vals ++ [ b ]) (listed-more seen b vals inv.3) e, inv.4 )
+      | inr way ↦
+        ( inv.0, omega (known.b.is, known.list-test.is), omega (ap length way.vals-is, inv.2)
+        , next vals (listed-same seen b vals (has ∙ way.if-seen.is) inv.3) way.vals-is, inv.4 )
+    ]
+
+pub values-returns-clause-within {𝓁} : values-returns-clause-within-goal {𝓁}
+values-returns-clause-within known v e =
+    let inv = known.list.invariant in
+    let seen = known.look.seen in
+    let end : known.list.b ≡ 256 = omega (inv.1, known.list-test.is) in
+    let vals : known.list.vals ≡ v = cc e in
+    subst (λ v. Marked seen known.args.d.now → Within v known.args.d.now) vals
+      (marked-within seen known.list.vals known.args.d.now inv.0 (subst (λ k. Listed seen k known.list.vals) end inv.3)) inv.4
+
+pub encode-symbols-init {𝓁} : encode-symbols-init-goal {𝓁}
+encode-symbols-init known =
+    let vals = known.args.vals.now in
+    let d = known.args.d.now in
+    let r = known.requires in
+    let w = known.new-w.result in
+    let it : known.into_iter.result ≡ d = grind_qf only (known.into_iter.ensures.value) in
+    let four : known.vec!from_array-all.result ≡ values vals =
+          known.vec!from_array-all.ensures.value
+            ∙ ap (λ a. [ a, known.vec!value-2.result, known.vec!value-3.result, known.vec!value-4.result ]) known.vec!value.ensures.value
+            ∙ ap (λ b. [ value vals 0, b, known.vec!value-3.result, known.vec!value-4.result ]) known.vec!value-2.ensures.value
+            ∙ ap (λ c. [ value vals 0, value vals 1, c, known.vec!value-4.result ]) known.vec!value-3.ensures.value
+            ∙ ap (λ d. [ value vals 0, value vals 1, value vals 2, d ]) known.vec!value-4.ensures.value in
+    let is : known.new.result ≡ start (values vals) (length d) = known.new.ensures.value ∙ ap (λ v. start v known.len.result) four ∙ ap (start (values vals)) known.len.ensures.value in
+    let g = going-first vals d r.few r.within w.now w.c.out w.c.x1 w.c.x2 (known.new-w.ensures.now ∙ is) (λ bs. known.new-w.ensures.stream bs ∙ ap (λ m. written asks after m bs) is) in
+    (subst (λ l. Going vals d w.now w.c.out w.c.x1 w.c.x2 (bits (map (place vals) l))) (sym it) g, refl)
+
+pub encode-tell-requires {𝓁} : encode-tell-requires-goal {𝓁}
+unfolding bits
+encode-tell-requires known =
+    let s = known.symbols.w in
+    let is : known.symbols.symbols-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new = grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let vals = known.args.vals.now in
+    let k = place vals known.in-Some.field-0.now in
+    going-asks vals known.args.d.now s.now s.c.out s.c.x1 s.c.x2 (ltb 1 k) (eqb (k % 2) 1 ∷ bits (map (place vals) known.borrow-next.new))
+      (subst (λ l. Going vals known.args.d.now s.now s.c.out s.c.x1 s.c.x2 (bits (map (place vals) l))) is known.symbols.invariant.0)
+
+pub encode-returns {𝓁} : encode-returns-goal {𝓁}
+unfolding bits
+encode-returns known =
+    let s = known.symbols.w in
+    let none : known.symbols.symbols-iterator ≡ [] = grind_qf only (known.next.ensures.value, known.in-None.is) in
+    let vals = known.args.vals.now in
+    known.finish.ensures.value
+      ∙ (subst (λ l. Going vals known.args.d.now s.now s.c.out s.c.x1 s.c.x2 (bits (map (place vals) l))) none known.symbols.invariant.0).1
+
+pub encode-tell-2-requires {𝓁} : encode-tell-2-requires-goal {𝓁}
+encode-tell-2-requires known =
+    let vals = known.args.vals.now in
+    let d = known.args.d.now in
+    let s = known.symbols.w in
+    let t = known.borrow-tell.new in
+    let rest = known.borrow-next.new in
+    let k = known.place-s.result in
+    let is : known.symbols.symbols-iterator ≡ known.in-Some.field-0.now ∷ rest = grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let at : k ≡ place vals known.in-Some.field-0.now = known.place-s.ensures.value in
+    let g = begins vals d rest known.symbols.symbols-iterator known.in-Some.field-0.now k s.now s.c.out s.c.x1 s.c.x2 is at known.symbols.invariant.0 in
+    let bs = eqb (k % 2) 1 ∷ bits (map (place vals) rest) in
+    let h = going-next vals d s.now t.now s.c.out t.c.out s.c.x1 s.c.x2 t.c.x1 t.c.x2 (ltb 1 k) bs g known.tell.ensures.now (known.tell.ensures.stream bs) in
+    going-asks vals d t.now t.c.out t.c.x1 t.c.x2 (eqb (k % 2) 1) (bits (map (place vals) rest)) h
+
+pub encode-symbols-preserved {𝓁} : encode-symbols-preserved-goal {𝓁}
+encode-symbols-preserved known =
+    let vals = known.args.vals.now in
+    let d = known.args.d.now in
+    let s = known.symbols.w in
+    let t = known.borrow-tell.new in
+    let u = known.borrow-tell-2.new in
+    let rest = known.borrow-next.new in
+    let k = known.place-s.result in
+    let is : known.symbols.symbols-iterator ≡ known.in-Some.field-0.now ∷ rest = grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let at : k ≡ place vals known.in-Some.field-0.now = known.place-s.ensures.value in
+    let g = begins vals d rest known.symbols.symbols-iterator known.in-Some.field-0.now k s.now s.c.out s.c.x1 s.c.x2 is at known.symbols.invariant.0 in
+    let cs = bits (map (place vals) rest) in
+    let bs = eqb (k % 2) 1 ∷ cs in
+    let h = going-next vals d s.now t.now s.c.out t.c.out s.c.x1 s.c.x2 t.c.x1 t.c.x2 (ltb 1 k) bs g known.tell.ensures.now (known.tell.ensures.stream bs) in
+    (going-next vals d t.now u.now t.c.out u.c.out t.c.x1 t.c.x2 u.c.x1 u.c.x2 (eqb (k % 2) 1) cs h known.tell-2.ensures.now (known.tell-2.ensures.stream cs), refl)

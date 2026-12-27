@@ -1,0 +1,239 @@
+-- What a packer would send next that looks for the way of least cost. Each function does what the code does, step for step, and what isn't there counts as 0.
+
+pub mod Foretold
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.chains.specs use alike
+from Rattle.cheapest.types use Cheapest, Course, Near, Prices, Sets, Ways
+from Rattle.lists.specs use get
+from Rattle.prefix.specs use distance_slot, length_slot
+from Rattle.prefix.types use DISTANCE_EXTRA, LENGTH_EXTRA
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ◌≡◌
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb a b) a b
+
+abbrev pub fresh : ℕ → Cheapest
+fresh mode =
+    record {
+      fast = cond (eqb mode 10) 32 (cond (eqb mode 11) 64 (cond (eqb mode 12) 128 258));
+      sets = record { tags = replicate 393216 0; places = replicate 393216 0 };
+      link = replicate 65536 0;
+      swept = 0;
+      entered = 0;
+      from = 0;
+      near = [];
+      pick = []
+    }
+
+-- ---- the matches
+
+abbrev pub back : ℕ → ℕ → ℕ
+back p place = (p % 65536 + 65536 - place) % 65536
+
+abbrev pub sweeping : ℕ → Sets → ℕ → Sets
+sweeping zero s p = s
+sweeping (suc i) s p = sweeping i (cond (ltb 32768 (back p (get s.places i))) (record { tags = set s.tags i 0; places = s.places }) s) p
+
+abbrev pub eight : List ℕ → ℕ → ℕ
+eight t p =
+    get t p + get t (p + 1) * 256 + get t (p + 2) * 65536 + get t (p + 3) * 16777216
+      + (get t (p + 4) + get t (p + 5) * 256 + get t (p + 6) * 65536 + get t (p + 7) * 16777216) * 4294967296
+
+abbrev pub hash : ℕ → ℕ → ℕ
+hash a kind = a * 2 ^ (40 - 8 * kind) % 2 ^ 64 * 11400714819323198485 % 2 ^ 64
+
+abbrev pub way : ℕ → List ℕ → ℕ → ℕ → ℕ
+way zero tags base tag = 7
+way (suc f) tags base tag = let k = 7 - suc f in cond (eqb (get tags (base + k)) tag) k (way f tags base tag)
+
+abbrev pub insert : ℕ → Sets → ℕ → ℕ → ℕ → Sets
+insert zero s base tag place = record { tags = set s.tags base tag; places = set s.places base place }
+insert (suc k) s base tag place =
+    insert k (record { tags = set s.tags (base + suc k) (get s.tags (base + k)); places = set s.places (base + suc k) (get s.places (base + k)) }) base tag place
+
+abbrev pub last : Sets → ℕ → ℕ → ℕ → Sets × ℕ
+last s a kind p =
+    let h = hash a kind in
+    let base = h / 2251799813685248 % 8192 * 8 + kind * 65536 in
+    let low = h / 4294967296 % 65536 in
+    let tag = cond (eqb low 0) 1 low in
+    let k = way 7 s.tags base tag in
+    let d = cond (eqb (get s.tags (base + k)) tag) (back p (get s.places (base + k))) 0 in (insert k s base tag (p % 65536), cond (leb d 32768) d 0)
+
+abbrev pub if_left : ℕ → ℕ → ℕ → ℕ
+if_left left n d = cond (ltb left n) 0 d
+
+abbrev pub short : Sets → ℕ → ℕ → ℕ → Sets × List ℕ
+short s a p left =
+    let r3 = last s a 0 p in
+    let r4 = last r3.0 a 1 p in
+    let r5 = last r4.0 a 2 p in
+    let r6 = last r5.0 a 3 p in
+    let r7 = last r6.0 a 4 p in
+    let r8 = last r7.0 a 5 p in
+    (r8.0, [ if_left left 3 r3.1, if_left left 4 r4.1, if_left left 5 r5.1, if_left left 6 r6.1, if_left left 7 r7.1, if_left left 8 r8.1 ])
+
+-- The longer matches, along at most f places, of which the next is d back.
+abbrev pub longer : ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ × List ℕ
+longer zero link t p most d got count long = (count, long)
+longer (suc f) link t p most d got count long =
+    let from = p - d in
+    let l = cond (ltb got most && eqb (get t (from + got)) (get t (p + got))) (alike most t from p) 0 in
+    let step = get link (from % 65536) in
+    let got' = cond (ltb got l) l got in
+    let count' = cond (ltb got l) (count + 1) count in
+    let long' = cond (ltb got l) (set long count (l % 65536 * 65536 + d % 65536)) long in
+    cond (ltb got l && (leb 4 (count + 1) || eqb l most)) (count', long')
+      (cond (eqb step 0 || ltb 32768 (d + step)) (count', long') (longer f link t p most (d + step) got' count' long'))
+
+abbrev pub farther : ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ × List ℕ
+farther tries link t p d = cond (eqb d 0) (0, replicate 4 0) (longer tries link t p (least (length t - p) 258) d 8 0 (replicate 4 0))
+
+abbrev pub meet : ℕ → Sets → List ℕ → List ℕ → ℕ → Sets × List ℕ × Near
+meet tries s link t p =
+    let r = short s (eight t p) p (length t - p) in
+    let d = get r.1 5 in
+    let link' = set link (p % 65536) d in let far = farther tries link' t p d in (r.0, link', record { short = r.1; count = far.0; long = far.1 })
+
+abbrev pub clean : Cheapest → ℕ → ℕ → Cheapest
+clean c start size =
+    let p = c.entered in
+    cond (eqb ((p - start) % 32) 0 && leb 16384 (p - c.swept))
+      (record { fast = c.fast; sets = sweeping size c.sets p; link = c.link; swept = p; entered = p; from = c.from; near = c.near; pick = c.pick }) c
+
+pub clean-entered : (c : Cheapest) (start size : ℕ) → (clean c start size).entered ≡ c.entered
+clean-entered c start size = grind_qf
+
+abbrev pub entering : ℕ → Cheapest → List ℕ → Cheapest
+entering tries c t =
+    let r = meet tries c.sets c.link t c.entered in
+    record { fast = c.fast; sets = r.0; link = r.1; swept = c.swept; entered = c.entered + 1; from = c.from; near = c.near ++ [ r.2 ]; pick = c.pick }
+
+abbrev pub find : ℕ → ℕ → ℕ → Cheapest → List ℕ → ℕ → Cheapest
+find zero size tries c t start = c
+find (suc f) size tries c t start = find f size tries (entering tries (clean c start size) t) t start
+
+pub find-next : (f g size tries : ℕ) (c : Cheapest) (t : List ℕ) (start : ℕ) → f ≡ suc g → find f size tries c t start ≡ find g size tries (entering tries (clean c start size) t) t start
+find-next f g size tries c t start e = ap (λ f. find f size tries c t start) e
+
+-- ---- the prices
+
+abbrev pub price : List ℕ → ℕ → ℕ
+price lengths i = cond (eqb (get lengths i) 0) 12 (get lengths i)
+
+abbrev pub length_prices : ℕ → List ℕ → List ℕ → List ℕ
+length_prices zero near to = to
+length_prices (suc f) near to = length_prices f near (set to f (price near (257 + length_slot f) + get LENGTH_EXTRA (length_slot f)))
+
+abbrev pub distance_prices : ℕ → List ℕ → List ℕ → List ℕ
+distance_prices zero far to = to
+distance_prices (suc f) far to = distance_prices f far (set to f (price far f + get DISTANCE_EXTRA f))
+
+abbrev pub cost : Prices → ℕ → ℕ → ℕ → ℕ
+cost prices on l d = ((on + get prices.length l) % 4294967296 + cond (eqb d 0) 255 (get prices.distance (distance_slot (d - 1)))) % 4294967296
+
+abbrev pub token : ℕ → ℕ → ℕ
+token l d = cond (eqb d 0) 4294967295 (l % 65536 * 65536 + (d - 1) % 65536)
+
+-- ---- the cheapest way
+
+abbrev pub ways : ℕ → ℕ → ℕ → Ways
+ways cost first last = record { cost = cost; first = first; last = last }
+
+abbrev pub consider : Ways → ℕ → ℕ → Ways
+consider w cost token = cond (ltb w.cost cost) w (cond (ltb cost w.cost) (ways cost token token) (ways w.cost w.first token))
+
+abbrev pub nearer : ℕ → Ways → List ℕ → List ℕ → Prices → ℕ → Ways
+nearer zero w short best prices p = w
+nearer (suc f) w short best prices p =
+    let l = 9 - suc f in let d = get short (6 - suc f) in nearer f (consider w (cost prices (get best (p + l)) l d) (token l d)) short best prices p
+
+abbrev pub wider : ℕ → Ways → List ℕ → List ℕ → Prices → ℕ → ℕ → ℕ → Ways
+wider zero w long best prices p most j = w
+wider (suc f) w long best prices p most j =
+    let l = most + 1 - suc f in
+    let j' = cond (ltb (get long j / 65536) l && ltb j 3) (j + 1) j in
+    let d = get long j' % 65536 in wider f (consider w (cost prices (get best (p + l)) l d) (token l d)) long best prices p most j'
+
+abbrev pub step : ℕ → ℕ
+step token = cond (ltb token 65536) 1 (token / 65536)
+
+abbrev pub settled : ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+settled zero pick end first last a b from_a from_b = cond (ltb from_b from_a) last first
+settled (suc f) pick end first last a b from_a from_b =
+    cond (eqb a b || (leb end a && leb end b)) (cond (ltb from_b from_a) last first)
+      (cond (ltb a b) (settled f pick end first last (a + step (get pick a)) b a from_b) (settled f pick end first last a (b + step (get pick b)) from_a b))
+
+abbrev pub onward : Course → ℕ → ℕ → ℕ → Course
+onward c p cost token = record { best = set c.best p cost; pick = set c.pick p token }
+
+abbrev pub reach : Near → ℕ
+reach r = cond (ltb 0 r.count) (get r.long (r.count - 1) / 65536) 0
+
+abbrev pub choices : Course → Near → ℕ → ℕ → Prices → ℕ → Ways
+choices c r byte literal prices p =
+    wider (reach r - 8) (nearer 6 (ways ((get c.best (p + 1) + literal) % 4294967296) byte byte) r.short c.best prices p) r.long c.best prices p (reach r) 0
+
+abbrev pub settle : Course → Ways → ℕ → ℕ → ℕ → ℕ
+settle c w p end steps = cond (eqb w.first w.last) w.first (settled steps c.pick end w.first w.last (p + step w.first) (p + step w.last) p p)
+
+abbrev pub choose : Course → Near → ℕ → ℕ → Prices → ℕ → ℕ → ℕ → ℕ → Course
+choose c r byte literal prices p end fast steps =
+    let most = reach r in
+    let d = get r.long (r.count - 1) % 65536 in
+    let w = choices c r byte literal prices p in
+    cond (ltb fast most) (onward c p (cond (leb (p + most) end) (cost prices (get c.best (p + most)) most d) 268435456) (token most d)) (onward c p w.cost (settle c w p end steps))
+
+abbrev pub unseen : Near
+unseen = record { short = replicate 6 0; count = 0; long = replicate 4 0 }
+
+abbrev pub seen : List Near → ℕ → Near
+seen near i = get_or near i unseen
+
+abbrev pub walk : ℕ → Course → List Near → List ℕ → ℕ → List ℕ → Prices → ℕ → ℕ → Course
+walk zero c near t from lengths prices end fast = c
+walk (suc p) c near t from lengths prices end fast =
+    let byte = get t (from + p) in walk p (choose c (seen near p) byte (price lengths byte) prices p end fast (2 * end)) near t from lengths prices end fast
+
+-- ---- blocks
+
+abbrev pub block_end : ℕ → ℕ → ℕ → ℕ
+block_end p end all = least (cond (ltb end p) p end) all
+
+abbrev pub emptied : Cheapest → Cheapest
+emptied c = record { fast = c.fast; sets = c.sets; link = c.link; swept = c.swept; entered = c.entered; from = c.from; near = []; pick = [] }
+
+abbrev pub at_end : ℕ → Course
+at_end n = record { best = set (replicate (n + 260) 268435456) n 0; pick = replicate n 0 }
+
+abbrev pub priced : List ℕ → List ℕ → Prices
+priced near far = record { length = length_prices 259 near (replicate 259 0); distance = distance_prices 30 far (replicate 30 0) }
+
+abbrev pub picked : List Near → List ℕ → ℕ → List ℕ → Prices → ℕ → ℕ → List ℕ
+picked near t from lengths prices n fast = (walk n (at_end n) near t from lengths prices n fast).pick
+
+abbrev pub picking : Cheapest → ℕ → List ℕ → Cheapest
+picking e from pick = record { fast = e.fast; sets = e.sets; link = e.link; swept = e.swept; entered = e.entered; from = from; near = e.near; pick = pick }
+
+abbrev pub block : Cheapest → List ℕ → ℕ → ℕ → List ℕ → List ℕ → Cheapest
+block c t p end near far =
+    let to = block_end p end (length t) in
+    let from = least c.entered to in
+    let e = find (to - c.entered) 393216 64 (emptied c) t c.entered in picking e from (picked e.near t from near (priced near far) (to - from) e.fast)
+
+abbrev pub next : Cheapest → ℕ → ℕ
+next c p = get c.pick (p - c.from)
+
+abbrev pub reaching : ℕ → List ℕ → ℕ → ℕ → ℕ
+reaching zero long l j = 0
+reaching (suc f) long l j = cond (leb l (get long j / 65536)) (get long j % 65536) (reaching f long l (j + 1))
+
+abbrev pub nearest : Cheapest → List ℕ → ℕ → ℕ → ℕ
+nearest c t p l =
+    let r = seen c.near (p - c.from) in
+    cond ((ltb l 3 || leb (length t) p) || ltb (length t - p) l) 0 (cond (leb l 8) (get r.short (l - 3)) (reaching r.count r.long l 0))

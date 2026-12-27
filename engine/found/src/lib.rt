@@ -1,0 +1,428 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Finds packed streams in data (`open_encode` of `prototype/fast/fast.c`). It tries to unpack wherever a stream may begin, without looking for the header of any format. Then each stream is
+//! packed again as `streams` does it, and it counts only if the same bytes come out. What is left are the texts, the bytes between the streams, and the notes, which
+//! `opened` makes the data of again. Nothing is promised of them: whoever uses them restores the data and compares.
+
+mod gaps;
+mod pictures;
+mod pieces;
+mod scan;
+mod symbols;
+
+pub use gaps::Closed;
+pub use habit::Habit;
+
+use coder64::Encoder;
+use gaps::Known;
+use lists::at8;
+use mirror::Target;
+pub use pictures::Shape;
+use pieces::Piece;
+use parsed::{common, parse, peek, Common, Parsed};
+use sums::checksum;
+use streams::{habits, mode, number, packer, stream, Notes, Stream};
+use wishes::{counted, even, several};
+
+/// A stream that was found.
+#[derive(Clone, Copy)]
+pub struct Seen {
+    pub at: usize,
+    pub long: usize, // with what stands between its pieces
+    pub text: usize, // how long its text is
+    pub by: Habit, // which packer it is like, with mode 0 for LZW
+}
+
+/// The data in parts.
+#[derive(Drop)]
+pub struct Found {
+    pub seen: Vec<Seen>, // the streams
+    pub pieces: usize, // how many pieces those have that came in more than one
+    pub packed: usize, // how many bytes they have
+    pub notes: Vec<u8>,
+    pub more: Option<Vec<u8>>, // notes about pieces and pictures, where there are any
+    pub rest: Vec<u8>, // what stands between the streams
+    pub texts: Vec<u8>, // of those of deflate
+    pub symbols: Vec<u8>, // of those of LZW
+    pub drawn: Vec<Picture>, // the pictures, which are taken out of the texts
+    pub closed: Option<Closed>, // `rest` without the numbers that follow from the streams, if there are enough
+}
+
+/// The texts of all the streams in a block have at most so many bytes together.
+pub const MOST: usize = 201326592;
+/// So many bytes may a stream have in all, and a few more.
+const LONGEST: usize = 1073741824;
+/// More than the blocks of any stream.
+const BLOCKS: usize = 1099511627776;
+
+/// What there is so far.
+#[derive(Drop)]
+struct Work {
+    seen: Vec<Seen>,
+    pieces: usize,
+    done: usize, // up to where the data is taken
+    packed: usize,
+    c: Target,
+    notes: Notes,
+    f: Target,
+    marks: Vec<u16>, // counters: 5 for flags, 4 times 64 for amounts, 6 times 8 for the ways of rows
+    special: bool, // the second notes say something
+    last: u32, // which packer made the last stream
+    habit: Habit, // and the last one of deflate
+    near: bool, // there was one of deflate
+    waste: usize, // what was unpacked for nothing
+    refused: usize, // up to where that was
+    rest: Vec<u8>,
+    texts: Vec<u8>,
+    symbols: Vec<u8>,
+    drawn: Vec<Picture>,
+    pixels: usize, // how many bytes these have
+    known: Vec<Known>, // what may stand between the streams
+}
+
+/// The rows of all texts with the same shape are one picture.
+#[derive(Drop)]
+pub struct Picture {
+    pub shape: Shape,
+    pub pixels: Vec<u8>,
+}
+
+/// As many may there be.
+const PICTURES: usize = 64;
+
+fn fresh() -> Work {
+    Work {
+        seen: Vec::new(),
+        pieces: 0,
+        done: 0,
+        packed: 0,
+        c: Target::new(),
+        notes: streams::notes(),
+        f: Target::new(),
+        marks: vec![32768; 309],
+        special: false,
+        last: 6,
+        habit: Habit { mode: 6, how: 0 },
+        near: false,
+        waste: 0,
+        refused: 0,
+        rest: Vec::new(),
+        texts: Vec::new(),
+        symbols: Vec::new(),
+        drawn: Vec::new(),
+        pixels: 0,
+        known: Vec::new(),
+    }
+}
+
+// ---- the notes
+
+/// Where the notes stood before a stream, so that they can go back there.
+#[derive(Drop)]
+struct Before {
+    x1: u64,
+    x2: u64,
+    size: usize,
+    notes: Notes,
+}
+
+fn before(w: &Work) -> Before {
+    Before { x1: w.c.c.x1, x2: w.c.c.x2, size: w.c.c.out.len(), notes: Notes { counters: w.notes.counters.clone(), was: w.notes.was.clone(), missed: w.notes.missed } }
+}
+
+/// Goes back there. `false` if that can't be, which doesn't happen.
+fn back(w: &mut Work, b: Before) -> bool {
+    if b.x1 >> 32 >= b.x2 >> 32 {
+        return false;
+    }
+    let mut out = w.c.c.out.clone();
+    out.truncate(b.size);
+    w.c = Target { c: Encoder { x1: b.x1, x2: b.x2, out } };
+    w.notes = b.notes;
+    true
+}
+
+/// Notes a number below 2^33.
+fn amount(f: &mut Target, t: &mut Vec<u16>, ctx: usize, v: u64)
+    requires { ctx < 4 }
+{
+    let k = several(f, t, 5 + ctx * 64, 6, 4, (64 - v.leading_zeros()) as usize) - 64;
+    if k > 0 {
+        even(f, 1, k as u32 - 1, v);
+    }
+}
+
+/// Notes the strategy of a stream's packer.
+fn strategy(f: &mut Target, t: &mut Vec<u16>, how: u32) {
+    if counted(f, t, 2, 4, how > 0) {
+        counted(f, t, 3, 4, how == 2);
+    }
+}
+
+/// Notes how the pieces of a stream lie, if it has any.
+fn split(f: &mut Target, t: &mut Vec<u16>, pieces: &[Piece], gap: usize) {
+    if !counted(f, t, 0, 4, pieces.len() > 1) {
+        return;
+    }
+    amount(f, t, 0, gap as u64);
+    amount(f, t, 1, pieces.len() as u64);
+    let mut last: Option<usize> = None;
+    'split: for &p in pieces {
+        let n = p.to.saturating_sub(p.from);
+        if !counted(f, t, 1, 4, last == Some(n)) {
+            amount(f, t, 2, n as u64);
+        }
+        last = Some(n);
+    }
+}
+
+/// Puts the rows of a text to the pictures, and notes how each was stored. `None` if it isn't one. Else says how much of the text is taken.
+fn illustrated(p: &Parsed, w: &mut Work) -> Option<usize> {
+    let shape = pictures::find(&p.text, p.whole);
+    let mut k: usize = 0;
+    if let Some(s) = shape {
+        'same: while k < w.drawn.len() && (w.drawn[k].shape.wide != s.wide || w.drawn[k].shape.pixel != s.pixel) {
+            k += 1;
+        }
+    }
+    let shape = if k < PICTURES { shape } else { None };
+    counted(&mut w.f, &mut w.marks, 4, 4, shape.is_some());
+    let s = shape?;
+    amount(&mut w.f, &mut w.marks, 3, k as u64);
+    if k >= w.drawn.len() {
+        w.drawn.push(Picture { shape: s, pixels: Vec::new() });
+        amount(&mut w.f, &mut w.marks, 2, s.wide as u64);
+        amount(&mut w.f, &mut w.marks, 0, s.pixel as u64);
+    }
+    if k >= w.drawn.len() {
+        return None;
+    }
+    let row = s.wide.saturating_add(1);
+    let rows = p.text.len() / row;
+    let mut last: usize = 5;
+    'rows: for y in 0..rows {
+        let from = y.saturating_mul(row);
+        if from >= p.text.len() {
+            break;
+        }
+        let way = p.text[from];
+        several(&mut w.f, &mut w.marks, 261 + last % 6 * 8, 3, 4, (way % 8) as usize);
+        last = (way % 8) as usize;
+        pictures::undo(&p.text[from + 1..], &mut w.drawn[k].pixels, y > 0, s.wide, s.pixel, way);
+    }
+    w.pixels = w.pixels.saturating_add(rows.saturating_mul(s.wide));
+    Some(rows.saturating_mul(row))
+}
+
+// ---- the streams
+
+/// A stream of deflate, and which packer made it.
+#[derive(Drop)]
+struct Candidate {
+    parsed: Parsed,
+    whole: Option<Vec<u8>>, // its bytes, if it lies in pieces
+    pieces: Vec<Piece>,
+    gap: usize,
+    long: usize, // its bytes
+    by: Habit,
+}
+
+/// How many more bytes of text there may be: 256 for each byte of the data if that isn't much, and else 16 for each.
+fn room(w: &Work, n: usize) -> usize {
+    let n = if n > LONGEST { LONGEST } else { n };
+    let some = if n >= 4194304 { 16 * n } else if n < 262144 { 256 * n } else { 67108864 };
+    let left = MOST.saturating_sub(w.symbols.len());
+    (if some < left { some } else { left })
+        .saturating_sub(w.texts.len()).saturating_sub(w.pixels)
+}
+
+/// The stream of deflate that begins at place i, if there is one that is long enough.
+fn candidate(d: &[u8], i: usize, common: &Common, w: &mut Work) -> Option<Candidate> {
+    if i >= d.len() {
+        return None;
+    }
+    let allowed = i.saturating_mul(32).saturating_add(16777216);
+    if w.waste > allowed && (i < w.refused || w.waste / 16 > allowed) {
+        return None;
+    }
+    let most = room(w, d.len());
+    let mut p = parse(&d[i..], common, most);
+    let mut fine = p.fine;
+    let mut whole: Option<Vec<u8>> = None;
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut gap: usize = 0;
+    // Bytes from between two pieces often pass for codes, so a stream that seems whole is looked at too, if what stands before it comes again within it.
+    if if fine && p.text.len() <= most { pieces::seen(d, i, i.saturating_add(p.bits / 8)) } else { p.text.len() >= 4096 } {
+        if let Some(x) = pieces::join(d, i, common, most, &mut w.waste) {
+            p = x.parsed;
+            whole = Some(x.whole);
+            pieces = x.pieces;
+            gap = x.gap;
+            fine = true;
+        }
+    }
+    let fine = fine && p.text.len() <= most;
+    let to = i.saturating_add(p.bits / 8);
+    if to > w.refused {
+        w.refused = to; // unless it is used
+    }
+    w.waste = w.waste.saturating_add(p.text.len()).saturating_add(p.blocks.len().saturating_mul(1000));
+    if !fine || p.bits < 384 || p.tokens.len() < 16 {
+        return None;
+    }
+    match habit::choose(&p, w.habit) {
+        None => {
+            w.waste = w.waste.saturating_add(200000);
+            None
+        }
+        Some(by) => Some(Candidate { long: p.bits.saturating_add(7) / 8, by, parsed: p, whole, pieces, gap }),
+    }
+}
+
+/// Notes what a stream of deflate has, and packs it again. `false` if something else comes out.
+fn noted(d: &[u8], i: usize, x: &mut Candidate, w: &mut Work) -> bool {
+    let from = match &x.whole {
+        Some(whole) => &whole[..],
+        None => if i <= d.len() { &d[i..] } else { &d[..0] },
+    };
+    if x.parsed.text.len() > 4294967296 || x.long > from.len() {
+        return false;
+    }
+    let from = &from[..x.long];
+    let spare = (8 - x.parsed.bits % 8) % 8;
+    let rest = peek(from, x.parsed.bits) % (1u64 << spare as u32);
+    let tokens = core::mem::replace(&mut x.parsed.tokens, Vec::new());
+    let blocks = core::mem::replace(&mut x.parsed.blocks, Vec::new());
+    let want = Stream { tokens, blocks, rest };
+    number(&mut w.c, &mut w.notes, 4, i.saturating_sub(w.done) as u64);
+    mode(&mut w.c, &mut w.notes, w.last, x.by.mode);
+    number(&mut w.c, &mut w.notes, 5, x.parsed.text.len() as u64);
+    match stream(&mut w.c, &mut w.notes, packer(x.by.mode, x.by.how), &x.parsed.text, x.long, BLOCKS, &want) {
+        None => false,
+        Some(again) => again[..] == from[..],
+    }
+}
+
+/// Takes the bytes from `done` up to place i as they are, and goes on behind a stream.
+fn taken(d: &[u8], i: usize, long: usize, text: usize, by: Habit, w: &mut Work) {
+    if w.done <= i && i <= d.len() {
+        w.rest.extend_from_slice(&d[w.done..i]);
+    }
+    w.done = i.saturating_add(long);
+    w.seen.push(Seen { at: i, long, text, by });
+    w.packed = w.packed.saturating_add(long);
+}
+
+/// Takes what stands between the pieces of the last stream.
+fn between(d: &[u8], pieces: &[Piece], gap: usize, w: &mut Work) {
+    'between: for k in 1..pieces.len() {
+        let p = pieces[k];
+        if gap <= p.from && p.from <= d.len() {
+            w.rest.extend_from_slice(&d[p.from - gap..p.from]);
+        }
+        w.done = p.to;
+    }
+}
+
+/// The stream of deflate that begins at place i, if there is one that is worth its notes.
+fn deflated(d: &[u8], i: usize, common: &Common, w: &mut Work) -> bool {
+    let mut x = match candidate(d, i, common, w) {
+        None => return false,
+        Some(x) => x,
+    };
+    let b = before(w);
+    let blocks = x.parsed.blocks.len();
+    if !noted(d, i, &mut x, w) {
+        back(w, b);
+        return false;
+    }
+    strategy(&mut w.f, &mut w.marks, x.by.how);
+    split(&mut w.f, &mut w.marks, &x.pieces, x.gap);
+    w.known.push(Known { sum: checksum(&x.parsed.text), packed: (x.long % 4294967296) as u32, text: (x.parsed.text.len() % 4294967296) as u32 });
+    let drawn = illustrated(&x.parsed, w);
+    if x.by.how > 0 || x.pieces.len() > 1 || drawn.is_some() {
+        w.special = true;
+    }
+    let from = drawn.unwrap_or(0);
+    if from <= x.parsed.text.len() {
+        w.texts.extend_from_slice(&x.parsed.text[from..]);
+    }
+    let long = if x.pieces.len() > 1 { x.pieces[x.pieces.len() - 1].to.saturating_sub(i) } else { x.long };
+    taken(d, i, long, x.parsed.text.len(), x.by, w);
+    if x.pieces.len() > 1 {
+        w.pieces = w.pieces.saturating_add(x.pieces.len());
+        between(d, &x.pieces, x.gap, w);
+    }
+    w.last = x.by.mode;
+    w.habit = x.by;
+    w.near = true;
+    w.refused = 0;
+    w.waste = w.waste.saturating_sub(x.parsed.text.len()).saturating_sub(blocks.saturating_mul(1000));
+    true
+}
+
+/// The stream of LZW whose symbols have as many bits as the byte at place i says, if there is one.
+fn spelled(d: &[u8], i: usize, w: &mut Work) -> bool {
+    if i >= d.len() || !scan::symbols(d, i) {
+        return false;
+    }
+    let bits = d[i] as u32;
+    let most = MOST.saturating_sub(w.texts.len()).saturating_sub(w.pixels);
+    let most = if d.len() < 12582912 && 16 * d.len() < most { 16 * d.len() } else { most };
+    if bits > 8 {
+        return false;
+    }
+    let x = match symbols::parse(&d[i + 1..], bits, most.saturating_sub(w.symbols.len())) {
+        None => return false,
+        Some(x) => x,
+    };
+    number(&mut w.c, &mut w.notes, 4, i.saturating_add(1).saturating_sub(w.done) as u64);
+    mode(&mut w.c, &mut w.notes, w.last, 0);
+    habits(&mut w.c, &mut w.notes, &x.habits);
+    w.symbols.extend_from_slice(&x.symbols);
+    taken(d, i + 1, x.long, x.symbols.len(), Habit { mode: 0, how: 0 }, w);
+    w.last = 0;
+    true
+}
+
+/// Looks for a stream at place i, and says where to look next.
+fn look(d: &[u8], i: usize, common: &Common, w: &mut Work) -> usize {
+    // blocks of common codes can't be told from other data by a look, so they are tried only near a stream
+    let near = w.near && i.saturating_sub(w.done) < 1024;
+    let end = d.len().saturating_sub(80);
+    let i = if !near && i < end { scan::scan(d, i, end) } else { i };
+    if spelled(d, i, w) || (scan::likely(d, i, near) && deflated(d, i, common, w)) {
+        return if w.done > i { w.done } else { i.saturating_add(1) };
+    }
+    i.saturating_add(1)
+}
+
+/// Takes the data apart, if there are streams in it and what is noted of them is less than half of what they take.
+pub fn find(d: &[u8]) -> Option<Found> {
+    if d.len() > LONGEST {
+        return None;
+    }
+    let common = common();
+    let mut w = fresh();
+    let mut i: usize = 0;
+    let mut f = d.len();
+    'look: while f > 0 {
+        f -= 1;
+        if i.saturating_add(20) >= d.len() {
+            break;
+        }
+        i = look(d, i, &common, &mut w);
+    }
+    if w.seen.len() == 0 || w.done > d.len() {
+        return None;
+    }
+    w.rest.extend_from_slice(&d[w.done..]);
+    let notes = w.c.finish();
+    if notes.len() >= w.packed / 2 {
+        return None;
+    }
+    let closed = gaps::close(&w.rest, &w.known);
+    let more = if w.special || closed.is_some() { Some(w.f.finish()) } else { None };
+    Some(Found { seen: w.seen, pieces: w.pieces, packed: w.packed, notes, more, rest: w.rest, texts: w.texts, symbols: w.symbols, drawn: w.drawn, closed })
+}

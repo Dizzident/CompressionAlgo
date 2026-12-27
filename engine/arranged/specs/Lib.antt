@@ -1,0 +1,272 @@
+-- What the writers of this crate promise, in the words of what reads it, and that it adds up to the whole.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.choices.specs use Place, Read, Tree, bind, decoded, done, ended, over, start, walk, walk-bind
+from Rattle.circle.specs use unsort
+use Rattle.distance.specs as runs
+pub from Rattle.reading.specs.Writing use puts
+from Rattle.reading.specs.Writing use taken-back
+from Rattle.reading.specs use taken
+use Rattle.recent.specs as recent
+from Rattle.recent.types use Shape
+use Rattle.distance.types as runs_types
+use Rattle.recent.types as recent_types
+from Rattle.sorted.specs use
+    after, all_segments, follow, full, least, lengths, part, piece, plain, read, stream, tree, undone, value, way, when, with_bytes, with_count, with_how, with_mode, with_packed, with_plain, with_row, with_way,
+    with_lengths, with_used, with_width, columns_at, starts, within
+pub from Rattle.sorted.specs use raw, restore
+use Rattle.sorted.specs as sorted
+from Rattle.sorted.types use Bytes, Columns, Fields, Packed, Sorted, Way
+from Rattle.sorted.specs.Steps use segments-end, segments-next, through
+from Rattle.sorted.specs.Writing use Every, columns-put, least-some, within-put
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.List use drop, length, length-append, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A stream behind its length.
+unfoldable pub put_stream : List ℕ → List ℕ
+put_stream s = put (length s) ++ s
+
+pub stream-back : (s tail : List ℕ) → length s < 18446744073709551616 → stream (put_stream s ++ tail) ≡ Some (s, tail)
+unfolding put_stream
+stream-back s tail lt =
+    ap stream (append_assoc (put (length s)) s tail) ∙ ap (λ n. taken n (after (put (length s) ++ (s ++ tail)))) (value-put (length s) (s ++ tail) lt)
+      ∙ ap (taken (length s)) (after-put (length s) (s ++ tail) lt) ∙ taken-back s tail (length s) refl
+
+-- ---- promises
+
+-- Behind its length, a stream that says this tree.
+abbrev pub Tells : List ℕ → Option Shape → Type 0
+Tells s x = (t : Shape) × (x ≡ Some t) × ((tail : List ℕ) → tree (put_stream s ++ tail) ≡ Some (t, tail))
+
+abbrev pub Segments : List ℕ → ℕ → ℕ → Bool → Option Shape → List ℕ → Type 0
+Segments t count each by_runs x w = (tail : List ℕ) → sorted.segments count (length t) each by_runs x [] (w ++ tail) ≡ Some (t, tail)
+
+abbrev pub Codes : List ℕ → ℕ → ℕ → List ℕ → Type 0
+Codes t count how w = (how ≤ 2) × ((tail : List ℕ) → all_segments how (length t) count (w ++ tail) ≡ Some (t, tail))
+
+-- That w is sorted data that gives e.
+abbrev pub Held : List ℕ → List ℕ → Type 0
+Held e w = (s : Sorted) × ((tail : List ℕ) → plain (length e) (w ++ tail) ≡ Some (s, tail)) × (unsort s.t s.row ≡ Some e)
+
+-- That w says how to read e so that it gives d.
+abbrev pub Front : List ℕ → List ℕ → List ℕ → Type 0
+Front d e w = (y : Way) × ((tail : List ℕ) → way (length d) (w ++ tail) ≡ Some (y, tail)) × (undone y e ≡ Some d) × (length e ≡ length d)
+
+-- That none of these is over n.
+abbrev pub Under : ℕ → List ℕ → Type 0
+Under n [] = ⊤
+Under n (v ∷ l) = (v ≤ n) × Under n l
+
+-- ---- a segment gives the same bytes behind any others
+
+abbrev pub Behind : List ℕ → Tree (List ℕ) → Tree (List ℕ) → Type 0
+Behind a t u = (s : Place) → walk t s ≡ record { value = a ++ (walk u s).value; place = (walk u s).place }
+
+behind-done : (a v w : List ℕ) → w ≡ a ++ v → Behind a (done w) (done v)
+unfolding walk
+behind-done a v w e s = ap (λ w. record { value = w; place = s }) e
+
+behind-bind : {A : Type 0} (a : List ℕ) (t : Tree A) (f g : A → Tree (List ℕ)) → ((r : A) → Behind a (f r) (g r)) → Behind a (bind t f) (bind t g)
+behind-bind a t f g h s =
+    walk-bind t f s ∙ h (walk t s).value (walk t s).place
+      ∙ ap (λ (r : Read (List ℕ)). record { value = a ++ r.value; place = r.place }) (sym (walk-bind t g s))
+
+behind-if : (a : List ℕ) (b : Bool) (t u t' u' : Tree (List ℕ)) → Behind a t t' → Behind a u u' → Behind a (cond b t u) (cond b t' u')
+behind-if a true t u t' u' h k = h
+behind-if a false t u t' u' h k = k
+
+behind-recent : (a : List ℕ) (n : ℕ) (x : Option Shape) (p : recent_types.Past) (m : recent_types.Memory) (out : List ℕ) → Behind a (recent.all n x p m (a ++ out)) (recent.all n x p m out)
+unfolding recent.all
+behind-recent a zero x p m out = behind-done a out (a ++ out) refl
+behind-recent a (suc n) x p m out =
+    behind-bind a (recent.next x p m) (λ r. recent.all n x r.1 r.2 ((a ++ out) ++ [ r.0 ])) (λ r. recent.all n x r.1 r.2 (out ++ [ r.0 ]))
+      (λ r. subst (λ l. Behind a (recent.all n x r.1 r.2 l) (recent.all n x r.1 r.2 (out ++ [ r.0 ]))) (sym (append_assoc a out [ r.0 ])) (behind-recent a n x r.1 r.2 (out ++ [ r.0 ])))
+
+behind-runs : (a : List ℕ) (n left : ℕ) (p : runs_types.Past) (h k : runs_types.Half) (out : List ℕ) → Behind a (runs.all_runs n left p h k (a ++ out)) (runs.all_runs n left p h k out)
+unfolding runs.all_runs
+behind-runs a zero left p h k out = behind-done a out (a ++ out) refl
+behind-runs a (suc n) left p h k out =
+    behind-if a (eqb left 0) _ _ _ _ (behind-done a out (a ++ out) refl)
+      ( behind-if a (leb p.live 1) _ _ _ _ (behind-done a _ _ (append_assoc a out (replicate left (runs.get p.order 0))))
+          ( behind-bind a (runs.run left p h k) (λ r. runs.all_runs n (left - r.0) r.1 r.2 r.3 ((a ++ out) ++ replicate r.0 (runs.get p.order 0)))
+              (λ r. runs.all_runs n (left - r.0) r.1 r.2 r.3 (out ++ replicate r.0 (runs.get p.order 0)))
+              ( λ r.
+                let more = replicate r.0 (runs.get p.order 0) in
+                subst (λ l. Behind a (runs.all_runs n (left - r.0) r.1 r.2 r.3 l) (runs.all_runs n (left - r.0) r.1 r.2 r.3 (out ++ more))) (sym (append_assoc a out more))
+                  (behind-runs a n (left - r.0) r.1 r.2 r.3 (out ++ more)) ) ) )
+
+behind-all : (a : List ℕ) (n : ℕ) → Behind a (runs.all n a) (runs.all n [])
+unfolding runs.all
+behind-all a n =
+    behind-if a (eqb n 0) _ _ _ _ (behind-done a [] a (sym (append-nil a)))
+      ( behind-bind a (runs.coins 8 0) _ _
+          ( λ v. behind-bind a (runs.order (v + 1)) _ _
+                   ( λ l.
+                     let p = runs.fresh l (v + 1) in
+                     let h = runs.side runs_types.curves-RANKS runs_types.curves-RANK_WEIGHTS (runs.wide n) in
+                     let k = runs.side runs_types.curves-RUNS runs_types.curves-RUN_WEIGHTS (runs.wide n) in
+                     subst (λ o. Behind a (runs.all_runs n n p h k o) (runs.all_runs n n p h k [])) (append-nil a) (behind-runs a n n p h k []) ) ) )
+
+behind-ended : (a : List ℕ) (t u : Tree (List ℕ)) (s : Place) (v : List ℕ) → Behind a t u → ended (walk u s) ≡ Some v → ended (walk t s) ≡ Some (a ++ v)
+behind-ended a t u s v h e = ap ended (h s) ∙ go (over (walk u s).place) (walk u s).value e
+  where
+    go : (b : Bool) (x : List ℕ) → cond b None (Some x) ≡ Some v → cond b None (Some (a ++ x)) ≡ Some (a ++ v)
+    go true x e = absurd (cc e)
+    go false x e = let same : x ≡ v = cc e in ap (λ x. Some (a ++ x)) same
+
+pub piece-runs : (x : Option Shape) (d c out : List ℕ) → decoded (runs.all (length d) []) c ≡ Some d → piece true x (length d) c out ≡ Some (out ++ d)
+piece-runs x d c out e = behind-ended out (runs.all (length d) out) (runs.all (length d) []) (start c) d (behind-all out (length d)) e
+
+pub piece-last :
+    (x : Option Shape) (d c out : List ℕ) → decoded (recent.all (length d) x recent.none recent.fresh []) c ≡ Some d → piece false x (length d) c out ≡ Some (out ++ d)
+piece-last x d c out e =
+    let n = length d in
+    let none = recent.none in
+    let fresh = recent.fresh in
+    behind-ended out (recent.all n x none fresh out) (recent.all n x none fresh []) (start c) d
+      (subst (λ o. Behind out (recent.all n x none fresh o) (recent.all n x none fresh [])) (append-nil out) (behind-recent out n x none fresh [])) e
+
+-- One segment more.
+pub segments-more :
+    (k n each : ℕ) (b : Bool) (x : Option Shape) (out d c tail : List ℕ) → length c < 18446744073709551616 → piece b x (part n each out) c out ≡ Some (out ++ d) →
+      sorted.segments (suc k) n each b x out (put_stream c ++ tail) ≡ sorted.segments k n each b x (out ++ d) tail
+segments-more k n each b x out d c tail lt e =
+    segments-next k n each b x out (put_stream c ++ tail) c tail (stream-back c tail lt)
+      ∙ through (piece b x (part n each out) c out) (λ out. sorted.segments k n each b x out tail) (out ++ d) e
+
+-- ---- the segments with what says how they were coded
+
+pub codes-runs : (t w : List ℕ) (count : ℕ) → Segments t count ((length t + count - 1) / count) true None w → Codes t count 2 w
+codes-runs t w count h = (omega, h)
+
+pub codes-plain : (t w : List ℕ) (count : ℕ) → Segments t count ((length t + count - 1) / count) false None w → Codes t count 0 w
+codes-plain t w count h = (omega, h)
+
+pub codes-tree :
+    (t s w : List ℕ) (count : ℕ) (x : Option Shape) → Tells s x → Segments t count ((length t + count - 1) / count) false x w → Codes t count 1 (put_stream s ++ w)
+codes-tree t s w count x says h =
+    let n = length t in
+    let each = (n + count - 1) / count in
+    let f : Shape × List ℕ → Option (List ℕ × List ℕ) = λ t. sorted.segments count n each false (Some t.0) [] t.1 in
+    ( omega
+    , λ tail.
+      ap (λ l. follow (tree l) f) (append_assoc (put_stream s) w tail) ∙ through (tree (put_stream s ++ (w ++ tail))) f (says.0, w ++ tail) (says.2 (w ++ tail))
+        ∙ ap (λ x. sorted.segments count n each false x [] (w ++ tail)) (sym says.1) ∙ h tail )
+
+-- ---- the numbers in front
+
+pub held :
+    (e t c : List ℕ) (row' how : ℕ) → length e < 2147483648 → unsort t row' ≡ Some e → length t ≡ length e → cond (ltb 0 (length e)) 1 0 ≤ row' → row' ≤ length e → Codes t (least (length e)) how c →
+      Held e (((put row' ++ put (least (length e))) ++ put how) ++ c)
+unfolding plain
+held e t c row' how big back long low high code =
+    let n = length e in
+    let count = least n in
+    let some : (1 ≤ count) × (count ≤ 16) = least-some n in
+    let least-of = cond (ltb 0 n) 1 0 in
+    ( record { row = row'; t = t }
+    , ( λ tail.
+        let l3 = c ++ tail in
+        let l2 = put how ++ l3 in
+        let l1 = put count ++ l2 in
+        let l : (((put row' ++ put count) ++ put how) ++ c) ++ tail ≡ put row' ++ l1 = simp append_assoc in
+        let all' : Sorted × List ℕ = (record { row = row'; t = t }, tail) in
+        let code' : all_segments how n count l3 ≡ Some (t, tail) = subst (λ n. all_segments how n count l3 ≡ Some (t, tail)) long (code.1 tail) in
+        ap (λ l. follow (within least-of n l) (with_row n)) l ∙ through (within least-of n (put row' ++ l1)) (with_row n) (row', l1) (within-put least-of n row' l1 low high (omega (high, big)))
+          ∙ through (within (least n) 64 l1) (with_count n row') (count, l2) (within-put (least n) 64 count l2 omega (omega some) (omega some))
+          ∙ through (within 0 2 l2) (with_how n row' count) (how, l3) (within-put 0 2 how l3 omega code.0 (omega code.0)) ∙ through (all_segments how n count l3) (with_bytes n row') (t, tail) code'
+          ∙ ap (λ b. when b (Some all')) ((eqb-eq-true_iff (length t) n).1 long) )
+    , back )
+
+-- ---- how the data was read
+
+pub front-bytes : (d : List ℕ) → Front d d (put 0)
+unfolding way undone
+front-bytes d = (Bytes, (λ tail. through (within 0 2 (put 0 ++ tail)) (with_mode (length d)) (0, tail) (within-put 0 2 0 tail omega omega omega)), refl, refl)
+
+pub front-columns :
+    (d e : List ℕ) (width : ℕ) → 1 ≤ width → width ≤ cond (ltb (length d) 65536) 65536 (length d) → length d < 2147483648 → Rattle.circle.specs.columns e width ≡ d → length e ≡ length d →
+      Front d e (put 1 ++ put width)
+unfolding way undone
+front-columns d e width some most big back long =
+    let n = length d in
+    let top = cond (ltb n 65536) 65536 n in
+    let few : top < 18446744073709551616 = grind only (big) in
+    ( Columns width
+    , ( λ tail.
+        ap (λ l. follow (within 0 2 l) (with_mode n)) (append_assoc (put 1) (put width) tail)
+          ∙ through (within 0 2 (put 1 ++ (put width ++ tail))) (with_mode n) (1, put width ++ tail) (within-put 0 2 1 (put width ++ tail) omega omega omega)
+          ∙ through (within 1 top (put width ++ tail)) with_width (width, tail) (within-put 1 top width tail some most (omega (most, few))) )
+    , ap Some back
+    , long )
+
+pub front-fields :
+    (d e v : List ℕ) (ends parts : ℕ) → ends < 256 → parts < 256 → 1 ≤ length v → length v ≤ 64 → Under (length d) v → length d < 2147483648 →
+      Rattle.circle.specs.fields e ends parts (starts 64 v 0) ≡ Some d → length e ≡ length d → Front d e ((((put 2 ++ put ends) ++ put parts) ++ put (length v)) ++ puts v)
+unfolding way undone
+front-fields d e v ends parts lt lt' some few each big back long =
+    let n = length d in
+    let used = length v in
+    ( Fields ends parts (starts 64 v 0)
+    , ( λ tail.
+        let l4 = puts v ++ tail in
+        let l3 = put used ++ l4 in
+        let l2 = put parts ++ l3 in
+        let l1 = put ends ++ l2 in
+        let l : ((((put 2 ++ put ends) ++ put parts) ++ put used) ++ puts v) ++ tail ≡ put 2 ++ l1 = simp append_assoc in
+        let e1 : value l1 ≡ ends = value-put ends l2 (omega lt) in
+        let a1 : after l1 ≡ l2 = after-put ends l2 (omega lt) in
+        let e2 : value (after l1) ≡ parts = ap value a1 ∙ value-put parts l3 (omega lt') in
+        let a2 : after (after l1) ≡ l3 = ap after a1 ∙ after-put parts l3 (omega lt') in
+        let to : ℕ → ℕ → Option (Way × List ℕ) = λ a b. Some (Fields a b (starts 64 v 0), tail) in
+        ap (λ l. follow (within 0 2 l) (with_mode n)) l ∙ through (within 0 2 (put 2 ++ l1)) (with_mode n) (2, l1) (within-put 0 2 2 l1 omega omega omega)
+          ∙ through (within 1 64 (after (after l1))) (with_used n (value l1) (value (after l1))) (used, l4) (ap (within 1 64) a2 ∙ within-put 1 64 used l4 some few (omega few))
+          ∙ through (columns_at used n [] l4) (with_lengths (value l1) (value (after l1))) (v, tail) (columns-put n v [] tail (every v each) big)
+          ∙ ap (λ a. to a (value (after l1) % 4294967296)) (let e : value l1 % 4294967296 ≡ ends = omega (e1, lt) in e)
+          ∙ ap (to ends) (let e : value (after l1) % 4294967296 ≡ parts = omega (e2, lt') in e) )
+    , back
+    , long )
+  where
+    every : (v : List ℕ) → Under (length d) v → Every (λ v. v ≤ length d) v
+    every [] h = tt
+    every (x ∷ v) h = (h.0, every v h.1)
+
+-- ---- all
+
+pub whole : (d e w h : List ℕ) → length d < 2147483648 → Front d e w → Held e h → (tail : List ℕ) → restore (length d) ((w ++ h) ++ tail) ≡ Some (d, tail)
+unfolding restore read
+whole d e w h big front held tail =
+    let n = length d in
+    let y = front.0 in
+    let s = held.0 in
+    let l1 = h ++ tail in
+    let g : Sorted × List ℕ → Option (Packed × List ℕ) = λ s'. Some (record { way = y; sorted = s'.0 }, s'.1) in
+    let packed : Packed = record { way = y; sorted = s } in
+    let read' : read n ((w ++ h) ++ tail) ≡ Some (packed, tail) =
+          ap (λ b. when b (follow (way n ((w ++ h) ++ tail)) (with_way n))) ((ltb-eq-true_iff n 2147483648).1 big) ∙ ap (λ l. follow (way n l) (with_way n)) (append_assoc w h tail)
+            ∙ through (way n (w ++ l1)) (with_way n) (y, l1) (front.1 l1) ∙ through (plain n l1) g (s, tail) (ap (λ n. plain n l1) (sym front.3) ∙ held.1 tail) in
+    let f : List ℕ → Option (List ℕ × List ℕ) = λ d. follow (undone y d) (λ e. Some (e, tail)) in
+    let last : List ℕ → Option (List ℕ × List ℕ) = λ e. Some (e, tail) in
+    through (read n ((w ++ h) ++ tail)) with_packed (packed, tail) read' ∙ through (unsort s.t s.row) f e held.2 ∙ through (undone y e) last d front.2
+
+pub raw-whole : (d h : List ℕ) → length d < 2147483648 → Held d h → (tail : List ℕ) → raw (length d) (h ++ tail) ≡ Some (d, tail)
+unfolding raw
+raw-whole d h big held tail =
+    let n = length d in
+    let s = held.0 in
+    ap (λ b. when b (follow (plain n (h ++ tail)) with_plain)) ((ltb-eq-true_iff n 2147483648).1 big) ∙ through (plain n (h ++ tail)) with_plain (s, tail) (held.1 tail)
+      ∙ through (unsort s.t s.row) (λ d. Some (d, tail)) d held.2
+
+pub tells : (s : List ℕ) → length s < 18446744073709551616 → full (lengths s) ≡ true → Tells s (Some (recent.shape (lengths s)))
+tells s short ok =
+    let t = recent.shape (lengths s) in
+    ( t
+    , refl
+    , λ tail.
+      let f : List ℕ × List ℕ → Option (Shape × List ℕ) = λ s. when (full (lengths s.0)) (Some (recent.shape (lengths s.0), s.1)) in
+      through (stream (put_stream s ++ tail)) f (s, tail) (stream-back s tail short) ∙ ap (λ b. when b (Some (t, tail))) ok )

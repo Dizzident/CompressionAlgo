@@ -1,0 +1,96 @@
+-- Rows of pixels as differences: `stored` is what the code writes, `values` undoes it, and `stored-back` says that storing the values of any differences gives these again.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub apart : ℕ → ℕ → ℕ
+apart a b = cond (ltb b a) (a - b) (b - a)
+
+abbrev pub nearest : ℕ → ℕ → ℕ → ℕ
+nearest a b c = cond (leb (apart b c) (apart a c) && leb (apart b c) (apart (a + b) (2 * c))) a (cond (leb (apart a c) (apart (a + b) (2 * c))) b c)
+
+abbrev pub guess : ℕ → ℕ → ℕ → ℕ → ℕ
+guess way left above corner = cond (eqb way 0) 0 (cond (eqb way 1) left (cond (eqb way 2) above (cond (eqb way 3) ((left + above) / 2) (nearest left above corner))))
+
+abbrev pub before : List ℕ → ℕ → ℕ → ℕ
+before row i pixel = cond (ltb i pixel) 0 (get row (i - pixel))
+
+-- What the byte at i differs by from its neighbors' guess.
+abbrev pub less : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+less row up pixel way i = (get row i + 256 - guess way (before row i pixel) (get up i) (before up i pixel)) % 256
+
+abbrev pub stored : ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
+stored zero row up pixel way i = []
+stored (suc n) row up pixel way i = less row up pixel way i ∷ stored n row up pixel way (i + 1)
+
+pub stored-next : (out : List ℕ) (f g : ℕ) (row up : List ℕ) (pixel way i v : ℕ) → f ≡ suc g → v ≡ less row up pixel way i → (out ++ [ v ]) ++ stored g row up pixel way (i + 1) ≡ out ++ stored f row up pixel way i
+stored-next out f g row up pixel way i v e is =
+    append_assoc out [ v ] (stored g row up pixel way (i + 1)) ∙ ap (λ x. out ++ x ∷ stored g row up pixel way (i + 1)) is ∙ ap (λ f. out ++ stored f row up pixel way i) (sym e)
+
+-- ---- the other way: from differences to values
+
+abbrev pub more : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+more out up pixel way d = let i = length out in (d + guess way (before out i pixel) (get up i) (before up i pixel)) % 256
+
+-- The values so far, and those of the differences that are left.
+abbrev pub values : List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ
+values out [] up pixel way = out
+values out (d ∷ l) up pixel way = values (out ++ [ more out up pixel way d ]) l up pixel way
+
+abbrev pub Small : List ℕ → Type 0
+Small l = (i : ℕ) → get l i < 256
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (x ∷ l) = (x < 256) × Bytes l
+
+guess-small : (way left above corner : ℕ) → left < 256 → above < 256 → corner < 256 → guess way left above corner < 256
+guess-small way left above corner a b c = grind
+
+before-small : (row : List ℕ) (i pixel : ℕ) → Small row → before row i pixel < 256
+before-small row i pixel h = go (ltb i pixel) (h (i - pixel))
+  where
+    go : (b : Bool) → get row (i - pixel) < 256 → cond b 0 (get row (i - pixel)) < 256
+    go true h = omega
+    go false h = h
+
+small-more : (out : List ℕ) (v : ℕ) → Small out → v < 256 → Small (out ++ [ v ])
+small-more [] v h few zero = few
+small-more [] v h few (suc i) = omega
+small-more (x ∷ l) v h few zero = h zero
+small-more (x ∷ l) v h few (suc i) = small-more l v (λ i. h (suc i)) few i
+
+-- What is there stays as it is.
+values-keep : (l out up : List ℕ) (pixel way i : ℕ) → i < length out → get (values out l up pixel way) i ≡ get out i
+values-keep [] out up pixel way i lt = refl
+values-keep (d ∷ l) out up pixel way i lt =
+    let v = more out up pixel way d in
+    values-keep l (out ++ [ v ]) up pixel way i (omega (lt, length-append out [ v ])) ∙ get_or-append out [ v ] 0 i lt
+
+pub stored-back : (l out up : List ℕ) (pixel way : ℕ) → Bytes l → Small out → Small up → 1 ≤ pixel → stored (length l) (values out l up pixel way) up pixel way (length out) ≡ l
+stored-back [] out up pixel way h a b some = refl
+stored-back (d ∷ l) out up pixel way h a b some =
+    let i = length out in
+    let v = more out up pixel way d in
+    let all = values (out ++ [ v ]) l up pixel way in
+    let long : length (out ++ [ v ]) ≡ i + 1 = length-append out [ v ] in
+    let here : get all i ≡ v = values-keep l (out ++ [ v ]) up pixel way i (omega long) ∙ get_or-append_right out [ v ] 0 i omega ∙ ap (λ j. get [ v ] j) (let e : i - i ≡ 0 = omega in e) in
+    let left : before all i pixel ≡ before out i pixel = same (ltb i pixel) refl (λ lt. values-keep l (out ++ [ v ]) up pixel way (i - pixel) (omega (long, lt)) ∙ get_or-append out [ v ] 0 (i - pixel) lt) in
+    let g = guess way (before out i pixel) (get up i) (before up i pixel) in
+    let few : g < 256 = guess-small way (before out i pixel) (get up i) (before up i pixel) (before-small out i pixel a) (b i) (before-small up i pixel b) in
+    let one : less all up pixel way i ≡ d =
+          ap (λ x. (x + 256 - guess way (before all i pixel) (get up i) (before up i pixel)) % 256) here ∙ ap (λ x. (v + 256 - guess way x (get up i) (before up i pixel)) % 256) left
+            ∙ (let e : ((d + g) % 256 + 256 - g) % 256 ≡ d = omega (h.0, few) in e) in
+    ap (λ x. x ∷ stored (length l) all up pixel way (i + 1)) one
+      ∙ ap (λ x. d ∷ x) (ap (λ j. stored (length l) all up pixel way j) (sym long) ∙ stored-back l (out ++ [ v ]) up pixel way h.1 (small-more out v a omega) b some)
+  where
+    same : (x : Bool) → ltb (length out) pixel ≡ x → {all : List ℕ} → (length out - pixel < length out → get all (length out - pixel) ≡ get out (length out - pixel)) →
+        cond x 0 (get all (length out - pixel)) ≡ cond x 0 (get out (length out - pixel))
+    same true e h = refl
+    same false e h = h (omega (some, (ltb-eq-false_iff (length out) pixel).0 e))

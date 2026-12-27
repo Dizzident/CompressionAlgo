@@ -1,0 +1,214 @@
+-- That a byte is only foretold where it stands: a stream's notes can't name another one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.chains.specs use alike
+from Rattle.chains.specs.Foretold use There
+from Rattle.cheapest.specs use
+    at_end, block, block_end, choices, choose, clean, clean-entered, consider, cost, emptied, entering, farther, find, least, longer, meet, nearer, next, onward, picked, priced, reach, seen, settle, settled,
+    short, step, token, unseen, walk, wider
+from Rattle.cheapest.types use Cheapest, Course, Near, Prices, Ways
+from Rattle.lists.specs use get
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-replicate, length, length-replicate, length-set, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the matches
+
+-- A match is written in 32 bits, so its length in 16.
+abbrev pub Brief : List ℕ → Type 0
+Brief long = (j : ℕ) → get long j < 4294967296
+
+set-brief : (long : List ℕ) (i v : ℕ) → v < 4294967296 → Brief long → Brief (set long i v)
+set-brief [] i v few h j = h j
+set-brief (x ∷ l) zero v few h zero = few
+set-brief (x ∷ l) zero v few h (suc j) = h (suc j)
+set-brief (x ∷ l) (suc i) v few h zero = h zero
+set-brief (x ∷ l) (suc i) v few h (suc j) = set-brief l i v few (λ j. h (suc j)) j
+
+none-brief : (n : ℕ) → Brief (replicate n 0)
+unfolding replicate
+none-brief zero j = omega
+none-brief (suc n) zero = omega
+none-brief (suc n) (suc j) = none-brief n j
+
+longer-brief : (f : ℕ) (link t : List ℕ) (p most d got count : ℕ) (long : List ℕ) → Brief long → Brief (longer f link t p most d got count long).1
+longer-brief zero link t p most d got count long h = h
+longer-brief (suc f) link t p most d got count long h =
+    let from = p - d in
+    let l = cond (ltb got most && eqb (get t (from + got)) (get t (p + got))) (alike most t from p) 0 in
+    let next = get link (from % 65536) in
+    let got' = cond (ltb got l) l got in
+    let count' = cond (ltb got l) (count + 1) count in
+    let long' = cond (ltb got l) (set long count (l % 65536 * 65536 + d % 65536)) long in
+    let one : Brief long' = one-of (ltb got l) _ long (set-brief long count (l % 65536 * 65536 + d % 65536) omega h) h in
+    of (ltb got l && (leb 4 (count + 1) || eqb l most)) _ _ one
+      (of (eqb next 0 || ltb 32768 (d + next)) (count', long') _ one (longer-brief f link t p most (d + next) got' count' long' one))
+  where
+    one-of : (b : Bool) (x y : List ℕ) → Brief x → Brief y → Brief (cond b x y)
+    one-of true x y h i = h
+    one-of false x y h i = i
+    of : (b : Bool) (x y : ℕ × List ℕ) → Brief x.1 → Brief y.1 → Brief (cond b x y).1
+    of true x y h i = h
+    of false x y h i = i
+
+abbrev pub Known : List Near → Type 0
+Known near = (i : ℕ) → Brief (seen near i).long
+
+known-more : (near : List Near) (r : Near) → Known near → Brief r.long → Known (near ++ [ r ])
+known-more [] r h b zero = b
+known-more [] r h b (suc i) = none-brief 4
+known-more (x ∷ near) r h b zero = h zero
+known-more (x ∷ near) r h b (suc i) = known-more near r (λ i. h (suc i)) b i
+
+far-brief : (tries : ℕ) (link t : List ℕ) (p d : ℕ) → Brief (farther tries link t p d).1
+far-brief tries link t p d = go (eqb d 0)
+  where
+    go : (b : Bool) → Brief (cond {A = ℕ × List ℕ} b (0, replicate 4 0) (longer tries link t p (least (length t - p) 258) d 8 0 (replicate 4 0))).1
+    go true = none-brief 4
+    go false = longer-brief tries link t p (least (length t - p) 258) d 8 0 (replicate 4 0) (none-brief 4)
+
+clean-near : (c : Cheapest) (start size : ℕ) → (clean c start size).near ≡ c.near
+clean-near c start size = grind_qf
+
+find-known : (f size tries : ℕ) (c : Cheapest) (t : List ℕ) (start : ℕ) → Known c.near →
+    let e = find f size tries c t start in Known e.near × (e.entered ≡ c.entered + f)
+find-known zero size tries c t start h = (h, omega)
+find-known (suc f) size tries c t start h =
+    let c' = clean c start size in
+    let r = meet tries c'.sets c'.link t c'.entered in
+    let i = find-known f size tries (entering tries c' t) t start
+          (known-more c'.near r.2 (subst (λ near. Known near) (sym (clean-near c start size)) h) (far-brief tries (set c'.link (c'.entered % 65536) (get (short c'.sets _ c'.entered (length t - c'.entered)).1 5)) t c'.entered _)) in
+    (i.0, omega (i.1, clean-entered c start size))
+
+-- ---- the tokens
+
+abbrev pub Fit : List ℕ → ℕ → Ways → Type 0
+Fit t q w = There t q w.first × There t q w.last
+
+a-match : (t : List ℕ) (q l d : ℕ) → 0 < l → l < 65536 → There t q (token l d)
+a-match t q l d some few small = absurd (go (eqb d 0) small)
+  where
+    go : (b : Bool) → cond b 4294967295 (l % 65536 * 65536 + (d - 1) % 65536) < 65536 → ⊥
+    go true h = omega
+    go false h = omega
+
+consider-fit : (t : List ℕ) (q : ℕ) (w : Ways) (cost e : ℕ) → Fit t q w → There t q e → Fit t q (consider w cost e)
+consider-fit t q w cost e h i = go (ltb w.cost cost) (ltb cost w.cost)
+  where
+    go : (a b : Bool) → Fit t q (cond a w (cond b (record { cost = cost; first = e; last = e }) (record { cost = w.cost; first = w.first; last = e })))
+    go true b = h
+    go false true = (i, i)
+    go false false = (h.0, i)
+
+nearer-fit : (t : List ℕ) (q f : ℕ) (w : Ways) (short best : List ℕ) (prices : Prices) (p : ℕ) → f ≤ 6 → Fit t q w → Fit t q (nearer f w short best prices p)
+nearer-fit t q zero w short best prices p few h = h
+nearer-fit t q (suc f) w short best prices p few h =
+    nearer-fit t q f _ short best prices p (omega few) (consider-fit t q w _ _ h (a-match t q (9 - suc f) (get short (6 - suc f)) (omega few) omega))
+
+wider-fit : (t : List ℕ) (q f : ℕ) (w : Ways) (long best : List ℕ) (prices : Prices) (p most j : ℕ) → f ≤ most - 8 → most < 65536 → Fit t q w → Fit t q (wider f w long best prices p most j)
+wider-fit t q zero w long best prices p most j few top h = h
+wider-fit t q (suc f) w long best prices p most j few top h =
+    let l = most + 1 - suc f in
+    let j' = cond (ltb (get long j / 65536) l && ltb j 3) (j + 1) j in
+    wider-fit t q f _ long best prices p most j' (omega few) top (consider-fit t q w _ _ h (a-match t q l (get long j' % 65536) (omega few) (omega top)))
+
+settled-fit : (t : List ℕ) (q f : ℕ) (pick : List ℕ) (end : ℕ) (w : Ways) (a b from_a from_b : ℕ) → Fit t q w → There t q (settled f pick end w.first w.last a b from_a from_b)
+settled-fit t q zero pick end w a b from_a from_b h = one (ltb from_b from_a) h
+  where
+    one : (x : Bool) → Fit t q w → There t q (cond x w.last w.first)
+    one true h = h.1
+    one false h = h.0
+settled-fit t q (suc f) pick end w a b from_a from_b h =
+    of (eqb a b || (leb end a && leb end b)) _ _ (of (ltb from_b from_a) w.last w.first h.1 h.0)
+      (of (ltb a b) _ _ (settled-fit t q f pick end w (a + step (get pick a)) b a from_b h) (settled-fit t q f pick end w a (b + step (get pick b)) from_a b h))
+  where
+    of : (x : Bool) (y z : ℕ) → There t q y → There t q z → There t q (cond x y z)
+    of true y z h i = h
+    of false y z h i = i
+
+reach-few : (r : Near) → Brief r.long → reach r < 65536
+reach-few r h = go (ltb 0 r.count) (h (r.count - 1))
+  where
+    go : (b : Bool) → get r.long (r.count - 1) < 4294967296 → cond b (get r.long (r.count - 1) / 65536) 0 < 65536
+    go true h = omega h
+    go false h = omega
+
+-- What stands at p after it: the byte q of the text, or a match.
+choose-there : (t : List ℕ) (q : ℕ) (c : Course) (r : Near) (literal : ℕ) (prices : Prices) (p end fast steps : ℕ) → Brief r.long →
+    (e : ℕ) × (There t q e) × ((choose c r (get t q) literal prices p end fast steps).pick ≡ set c.pick p e)
+choose-there t q c r literal prices p end fast steps h =
+    let most = reach r in
+    let few = reach-few r h in
+    let w0 : Ways = record { cost = (get c.best (p + 1) + literal) % 4294967296; first = get t q; last = get t q } in
+    let w = choices c r (get t q) literal prices p in
+    let fit : Fit t q w = wider-fit t q (most - 8) _ r.long c.best prices p most 0 omega few (nearer-fit t q 6 w0 r.short c.best prices p omega (λ _. refl, λ _. refl)) in
+    go (ltb fast most) refl few (settle-there w fit (eqb w.first w.last))
+  where
+    settle-there : (w : Ways) → Fit t q w → (b : Bool) → There t q (cond b w.first (settled steps c.pick end w.first w.last (p + step w.first) (p + step w.last) p p))
+    settle-there w fit true = fit.0
+    settle-there w fit false = settled-fit t q steps c.pick end w (p + step w.first) (p + step w.last) p p fit
+    go : (b : Bool) → ltb fast (reach r) ≡ b → reach r < 65536 → There t q (settle c (choices c r (get t q) literal prices p) p end steps) →
+        (e : ℕ) × (There t q e) × ((choose c r (get t q) literal prices p end fast steps).pick ≡ set c.pick p e)
+    go true is few fit =
+        let d = get r.long (r.count - 1) % 65536 in
+        (token (reach r) d, a-match t q (reach r) d (omega ((ltb-eq-true_iff fast (reach r)).0 is)) few,
+         ap (λ b. (cond b (onward c p (cond (leb (p + reach r) end) (cost prices (get c.best (p + reach r)) (reach r) d) 268435456) (token (reach r) d)) (onward c p (choices c r (get t q) literal prices p).cost (settle c (choices c r (get t q) literal prices p) p end steps))).pick) is)
+    go false is few fit =
+        (settle c (choices c r (get t q) literal prices p) p end steps, fit,
+         ap (λ b. (cond b (onward c p (cond (leb (p + reach r) end) (cost prices (get c.best (p + reach r)) (reach r) (get r.long (r.count - 1) % 65536)) 268435456) (token (reach r) (get r.long (r.count - 1) % 65536))) (onward c p (choices c r (get t q) literal prices p).cost (settle c (choices c r (get t q) literal prices p) p end steps))).pick) is)
+
+-- ---- the block
+
+-- What was picked for the places from `low` up to n, where place 0 is `from` in the text.
+abbrev pub Picks : List ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+Picks t from pick n low = (i : ℕ) → low ≤ i → i < n → There t (from + i) (get pick i)
+
+get-set : (l : List ℕ) (p v i : ℕ) → p < length l → ((i ≡ p) × (get (set l p v) i ≡ v)) ⊎ ((i ≡ p → ⊥) × (get (set l p v) i ≡ get l i))
+get-set [] p v i lt = absurd omega
+get-set (x ∷ l) zero v zero lt = inl (refl, refl)
+get-set (x ∷ l) zero v (suc i) lt = inr (λ e. omega e, refl)
+get-set (x ∷ l) (suc p) v zero lt = inr (λ e. omega e, refl)
+get-set (x ∷ l) (suc p) v (suc i) lt = elim (get-set l p v i (omega lt)) [ inl h ↦ inl (ap suc h.0, h.1) | inr h ↦ inr (λ e. h.0 (omega e), h.1) ]
+
+walk-picks : (p : ℕ) (c : Course) (near : List Near) (t : List ℕ) (from : ℕ) (lengths : List ℕ) (prices : Prices) (n fast : ℕ) →
+    Known near → length c.pick ≡ n → p ≤ n → Picks t from c.pick n p → Picks t from (walk p c near t from lengths prices n fast).pick n 0
+walk-picks zero c near t from lengths prices n fast known long le h = h
+walk-picks (suc p) c near t from lengths prices n fast known long le h =
+    let q = from + p in
+    let literal = Rattle.cheapest.specs.price lengths (get t q) in
+    let c' = choose c (seen near p) (get t q) literal prices p n fast (2 * n) in
+    let e = choose-there t q c (seen near p) literal prices p n fast (2 * n) (known p) in
+    let long' : length c'.pick ≡ n = ap length e.2 ∙ length-set c.pick p e.0 ∙ long in
+    walk-picks p c' near t from lengths prices n fast known long' (omega le)
+      (λ i low top.
+        subst (λ l. There t (from + i) (get l i)) (sym e.2)
+          (elim (get-set c.pick p e.0 i (omega (long, le)))
+            [ inl s ↦ subst (λ v. There t (from + i) v) (sym s.1) (subst (λ i. There t (from + i) e.0) (sym s.0) e.1)
+            | inr s ↦ subst (λ v. There t (from + i) v) (sym s.1) (h i (above i low s.0) top) ]))
+  where
+    above : (i : ℕ) → p ≤ i → (i ≡ p → ⊥) → suc p ≤ i
+    above i low other = go (eqb i p) refl
+      where
+        go : (b : Bool) → eqb i p ≡ b → suc p ≤ i
+        go true e = absurd (other ((eqb-eq-true_iff i p).0 e))
+        go false e = omega (low, (eqb-eq-false_iff i p).0 e)
+
+-- A block that starts where the strings before it are known: the byte that is foretold at any of its places is the one that is there.
+pub block-honest : (c : Cheapest) (t : List ℕ) (p end : ℕ) (near far : List ℕ) → c.entered ≤ p → p ≤ length t → p ≤ end →
+    let to = block_end p end (length t) in
+    let e = block c t p end near far in (e.entered ≡ to) × (e.from ≡ c.entered) × (p ≤ to) × ((q : ℕ) → p ≤ q → q < to → There t q (next e q))
+block-honest c t p end near far low within after =
+    let to = block_end p end (length t) in
+    let from = least c.entered to in
+    let n = to - from in
+    let e = find (to - c.entered) 393216 64 (emptied c) t c.entered in
+    let known = find-known (to - c.entered) 393216 64 (emptied c) t c.entered (λ i. none-brief 4) in
+    let up : p ≤ to = grind only (within, after) in
+    let same : from ≡ c.entered = grind only (up, low) in
+    let picks = walk-picks n (at_end n) e.near t from near (priced near far) n e.fast known.0 (length-replicate n 0) omega (λ i low top. absurd (omega (low, top))) in
+    (omega (known.1, up, low), same, up,
+     λ q low' top.
+       subst (λ q'. There t q' (next (block c t p end near far) q)) (let e : from + (q - from) ≡ q = omega (same, low, low') in e) (picks (q - from) omega (omega (same, low, low', top))))

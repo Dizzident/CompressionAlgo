@@ -284,9 +284,10 @@ def test_a_wrong_number_for_the_memory(small, tmp_path):
     assert at + 4 == len(packed)
 
 
-@pytest.mark.parametrize("mib, other, fits", [(0, 80, False), (64, 80, False), (65, 80, False), (67, 80, False), (69, 80, True), (900, 80, True), (900, 0, False), (900, 64, False)])
+@pytest.mark.parametrize("mib, other, fits", [(0, 80, False), (64, 80, False), (65, 80, False), (69, 80, False), (131, 80, False), (133, 80, True), (900, 80, True), (900, 0, False), (900, 64, False)])
 def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, fits):
-    """How many blocks are restored at once goes by what they say, so a block that holds more than that is damaged. These are made up: the first holds 68 MiB while it is restored.
+    """How many blocks are restored at once goes by what they say, so a block that takes more than that is damaged. These are made up: the first holds 68 MiB while it is restored.
+    On top of that come 32 MiB, twice the block, and 6 bytes for each of its bytes that it may work with: 132 MiB. Those weren't added at first, and 69 were enough.
     And no packer says 64 MiB or less for a block of 4 MiB, since it works with that much on each way."""
     from test_fast import sum_of
 
@@ -312,7 +313,7 @@ def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, 
 
 def test_value_lists_count_as_held(small, tmp_path):
     """The lists of values that a table's columns take didn't count, so a made-up file of 53 MB took 5 GB to restore. This one has 64 lists of a million values,
-    in seven layers of 64 MiB. An older version asks for 960 MiB in all, which it doesn't get here, and says so. Found by the port to Rattle."""
+    in seven layers of 64 MiB. An older version asks for 960 MiB beside the block, which it doesn't get here, and says so. Found by the port to Rattle."""
     from test_fast import sum_of
 
     def number(v):
@@ -321,15 +322,46 @@ def test_value_lists_count_as_held(small, tmp_path):
             out, v = out + bytes([v & 127 | 128]), v >> 7
         return out + bytes([v])
 
-    n, columns, mib = 64 << 20, 64, 545
+    n, columns, mib = 64 << 20, 64, 1000
     table = b"\2\1" + number(columns) + b"\0\x40\0\0" + b"\0" + b"\0"
     table += (number(n // columns) + b"\0" + number(3000) + b"\xff" * 3000) * columns + bytes(1000)
     block = number(n) + bytes(4) + b"\x19\0\0\0" * 7 + table
     end = sum_of(bytes(8) + mib.to_bytes(4, "little") * 2)
     (tmp_path / "packed").write_bytes(b"FSTB" + number(2 * n) + number(2) + (number(len(block)) + number(mib) + block) * 2 + end)
-    r = subprocess.run(["bash", "-c", 'ulimit -v 800000; exec "$0" d "$1" "$2"', small, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
+    r = subprocess.run(["bash", "-c", 'ulimit -v 1000000; exec "$0" d "$1" "$2"', small, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
                        env={**os.environ, "OMP_NUM_THREADS": "1"})
     assert r.returncode == 1 and "checksum" in r.stderr and not (tmp_path / "out").exists(), r
+
+
+def test_words_count_as_memory(tmp_path_factory, tmp_path):
+    """The path for tokens keeps every word that it sees, and nobody counted them: blocks of numbers that are all different took up to three times what they said. Found by the port to Rattle."""
+    from test_fast import sum_of
+
+    binary = build(tmp_path_factory.mktemp("mib4") / "fast", "-march=native", "-DFILE_BLOCK=4194304")
+    numbers = random.Random(4).sample(range(10**6), 10**6)
+    data = b"".join(b"%06d\n" % v for v in numbers)[: 4 << 20] * 2
+    packed = there_and_back(binary, tmp_path, data)
+
+    def number(at):
+        v = s = 0
+        while packed[at] > 127:
+            v, s, at = v | (packed[at] & 127) << s, s + 7, at + 1
+        return v | packed[at] << s, at + 1
+
+    (n, at), blocks = number(4), []
+    count, at = number(at)
+    assert (n, count) == (len(data), 2)
+    for _ in range(count):
+        size, at = number(at)
+        mib, begin = number(at)
+        path = number(begin)[1] + 4
+        assert packed[path] == 17 and mib >= 75, (packed[path], mib)               # 65 without the words
+        blocks.append((at, begin, mib))
+        at = begin + size
+    at, begin, _ = blocks[0]
+    end = sum_of(sum_of(data[: 4 << 20]) * 2 + b"".join(m.to_bytes(4, "little") for m in (70, blocks[1][2])))
+    (tmp_path / "packed").write_bytes(packed[:at] + bytes([70]) + packed[begin:-4] + end)
+    refused(binary, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
 
 
 def test_into_a_pipe_and_through_a_link(small, tmp_path, mixed):

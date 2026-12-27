@@ -1,0 +1,523 @@
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use replicate, set };
+
+//! What a packer would send next that looks for the way of least cost through a block, as 7-Zip and its like do, where the prices are the lengths of the
+//! block's own codes: `df_block` of `prototype/fast/undeflate.h`. A token is a byte, or length << 16 | distance less 1. A distance of 0 stands for no match.
+
+use chains::alike;
+use lists::{at16, at32, at8, put16, put32};
+use prefix::{distance_slot, length_slot, DISTANCE_EXTRA, LENGTH_EXTRA};
+
+pub const WINDOW: usize = 32768;
+/// More than any way through a block costs.
+pub const NEVER: u32 = 268435456;
+/// After so many places, strings that are out of reach are taken out.
+pub const SWEEP: usize = 16384;
+
+/// The matches at a place.
+#[derive(Clone, Copy)]
+pub struct Near {
+    pub short: [u16; 6], // the distance of the nearest match of 3, 4, .. 8 bytes
+    pub count: usize, // how many longer ones follow, up to 4
+    pub long: [u32; 4], // length * 65536 + distance: up to this length, the nearest one is at this distance
+}
+
+/// Where strings of 3 to 8 bytes were last: for each length sets of 8 places, the newest first, with 16 bits of their hash.
+#[derive(Drop)]
+pub struct Sets {
+    pub tags: Vec<u16>,
+    pub places: Vec<u16>,
+}
+
+#[derive(Drop)]
+pub struct Cheapest {
+    pub fast: usize, // a match over this length ends the search
+    pub sets: Sets,
+    pub link: Vec<u16>, // how far back the same 8 bytes were, for each of the last 65536 places
+    pub swept: usize,
+    pub entered: usize, // every string before this place is in the sets
+    pub from: usize, // where the block starts
+    pub near: Vec<Near>, // for each place of the block
+    pub pick: Vec<u32>, // the first token of the cheapest way from there to its end
+}
+
+pub fn fresh(mode: u32) -> Cheapest
+    ensures { result ≡ specs.fresh mode }
+{
+    Cheapest {
+        fast: if mode == 10 { 32 } else if mode == 11 { 64 } else if mode == 12 { 128 } else { 258 },
+        sets: Sets { tags: vec![0; 393216], places: vec![0; 393216] },
+        link: vec![0; 65536],
+        swept: 0,
+        entered: 0,
+        from: 0,
+        near: Vec::new(),
+        pick: Vec::new(),
+    }
+}
+
+/// a - b, or 0.
+#[inline(always)]
+fn less(a: usize, b: usize) -> usize
+    ensures { result ≡ a - b }
+{
+    if a >= b { a - b } else { 0 }
+}
+
+/// How far back a place is, of which 16 bits are known.
+#[inline(always)]
+fn back(p: usize, place: u16) -> usize
+    ensures { result ≡ specs.back p place }
+{
+    (p % 65536 + 65536 - place as usize) % 65536
+}
+
+/// Takes out the strings that are out of reach, among the first `count`.
+fn sweep(s: &mut Sets, p: usize, count: usize)
+    ensures { s.new ≡ specs.sweeping count s.old p }
+{
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        if back(p, at16(&s.places, i)) > WINDOW {
+            put16(&mut s.tags, i, 0);
+        }
+    }
+}
+
+/// The next eight bytes as a number, the first one lowest.
+fn eight(text: &[u8], p: usize) -> u64
+    requires { p < 2 ^ 63 }
+    ensures { result ≡ specs.eight text.now p }
+{
+    let low = at8(text, p) as u64 + at8(text, p + 1) as u64 * 256 + at8(text, p + 2) as u64 * 65536 + at8(text, p + 3) as u64 * 16777216;
+    let high = at8(text, p + 4) as u64 + at8(text, p + 5) as u64 * 256 + at8(text, p + 6) as u64 * 65536 + at8(text, p + 7) as u64 * 16777216;
+    low + high * 4294967296
+}
+
+/// The hash of the first `kind` + 3 of eight bytes.
+#[inline(always)]
+fn hash(a: u64, kind: u32) -> u64
+    requires { kind < 6 }
+    ensures { result ≡ specs.hash a kind }
+{
+    (a << (40 - 8 * kind)).wrapping_mul(0x9E3779B97F4A7C15)
+}
+
+/// Which place of the set at `base` has this tag, or its last one.
+fn way(tags: &[u16], base: usize, tag: u16) -> usize
+    requires { base < 2 ^ 32 }
+    ensures { result ≡ specs.way 7 tags.now base tag }
+{
+    let mut f = 7;
+    while f > 0 {
+        let k = 7 - f;
+        if at16(tags, base + k) == tag {
+            return k;
+        }
+        f -= 1;
+    }
+    7
+}
+
+/// The strings before place k of a set move up by one, over it, and the new one goes in front.
+fn insert(s: &mut Sets, base: usize, k: usize, tag: u16, p: usize)
+    requires { base < 2 ^ 32 × k < 8 }
+    ensures { s.new ≡ specs.insert k s.old base tag (p % 65536) }
+{
+    let mut f = k;
+    while f > 0 {
+        let t = at16(&s.tags, base + f - 1);
+        let q = at16(&s.places, base + f - 1);
+        put16(&mut s.tags, base + f, t);
+        put16(&mut s.places, base + f, q);
+        f -= 1;
+    }
+    put16(&mut s.tags, base, tag);
+    put16(&mut s.places, base, (p % 65536) as u16);
+}
+
+/// The distance of the last string of `kind` + 3 bytes with the same hash, or 0. The one at p goes into its set.
+fn last(s: &mut Sets, a: u64, kind: u32, p: usize) -> u16
+    requires { kind < 6 }
+    ensures { (s.new, result) ≡ specs.last s.old a kind p }
+{
+    let h = hash(a, kind);
+    let base = ((h / 2251799813685248) % 8192) as usize * 8 + kind as usize * 65536;
+    let low = ((h / 4294967296) % 65536) as u16;
+    let tag = if low == 0 { 1 } else { low };
+    let k = way(&s.tags, base, tag);
+    let d = if at16(&s.tags, base + k) == tag { back(p, at16(&s.places, base + k)) } else { 0 };
+    insert(s, base, k, tag, p);
+    if d <= WINDOW { d as u16 } else { 0 }
+}
+
+/// The nearest matches of 3 to 8 bytes at p, of which `left` are left.
+fn short(s: &mut Sets, a: u64, p: usize, left: usize) -> [u16; 6]
+    ensures { (s.new, result) ≡ specs.short s.old a p left }
+{
+    let d3 = last(s, a, 0, p);
+    let d4 = last(s, a, 1, p);
+    let d5 = last(s, a, 2, p);
+    let d6 = last(s, a, 3, p);
+    let d7 = last(s, a, 4, p);
+    let d8 = last(s, a, 5, p);
+    [if left < 3 { 0 } else { d3 }, if left < 4 { 0 } else { d4 }, if left < 5 { 0 } else { d5 }, if left < 6 { 0 } else { d6 }, if left < 7 { 0 } else { d7 }, if left < 8 { 0 } else { d8 }]
+}
+
+/// Sets one of four.
+#[inline(always)]
+fn with(of: [u32; 4], i: usize, v: u32) -> [u32; 4]
+    ensures { result ≡ set of i v }
+{
+    let mut of = of;
+    if i < 4 {
+        of[i] = v;
+    }
+    of
+}
+
+/// The matches of more than 8 bytes at p, along the places with the same 8 bytes, of which the nearest is d back.
+fn longer(link: &[u16], text: &[u8], p: usize, first: usize, most: usize, tries: u32) -> (usize, [u32; 4])
+    requires { p < 2 ^ 63 × most ≤ 258 × first ≤ 65536 }
+    ensures { result ≡ specs.longer tries link.now text.now p most first 8 0 (replicate 4 0) }
+{
+    let mut d = first;
+    let mut got = 8;
+    let mut count = 0;
+    let mut long = [0; 4];
+    let mut f = tries;
+    while f > 0 {
+        f -= 1;
+        let from = less(p, d);
+        let l = if got < most && at8(text, from + got) == at8(text, p + got) { alike(text, from, p, most) } else { 0 };
+        if l > got {
+            got = l;
+            long = with(long, count, (l % 65536) as u32 * 65536 + (d % 65536) as u32);
+            count += 1;
+            if count >= 4 || l == most {
+                return (count, long);
+            }
+        }
+        let step = at16(link, from % 65536) as usize;
+        d += step;
+        if step == 0 || d > WINDOW {
+            return (count, long);
+        }
+    }
+    (count, long)
+}
+
+/// The longer matches, if there is one of 8 bytes, d back.
+fn farther(link: &[u16], text: &[u8], p: usize, d: u16, tries: u32) -> (usize, [u32; 4])
+    requires { p < 2 ^ 63 }
+    ensures { result ≡ specs.farther tries link.now text.now p d }
+{
+    if d == 0 {
+        return (0, [0; 4]);
+    }
+    let left = less(text.len(), p);
+    longer(link, text, p, d as usize, if left < 258 { left } else { 258 }, tries)
+}
+
+/// Enters the string at p, and finds its matches.
+fn meet(sets: &mut Sets, link: &mut Vec<u16>, text: &[u8], p: usize, tries: u32) -> Near
+    requires { p < 2 ^ 63 }
+    ensures { (sets.new, link.new, result) ≡ specs.meet tries sets.old link.old text.now p }
+{
+    let short = short(sets, eight(text, p), p, less(text.len(), p));
+    let d = at16(&short, 5);
+    put16(link, p % 65536, d);
+    let (count, long) = farther(link, text, p, d, tries);
+    Near { short, count, long }
+}
+
+/// Every 32 places it looks whether it is time to sweep.
+fn clean(c: &mut Cheapest, start: usize, size: usize)
+    ensures { c.new ≡ specs.clean c.old start size }
+{
+    let p = c.entered;
+    if less(p, start) % 32 == 0 && less(p, c.swept) >= SWEEP {
+        c.swept = p;
+        sweep(&mut c.sets, p, size);
+    }
+}
+
+/// Enters the next string.
+fn enter(c: &mut Cheapest, text: &[u8], tries: u32)
+    requires { c.old.entered < 2 ^ 63 }
+    ensures { c.new ≡ specs.entering tries c.old text.now }
+{
+    let p = c.entered;
+    let near = meet(&mut c.sets, &mut c.link, text, p, tries);
+    c.near.push(near);
+    c.entered = p + 1;
+}
+
+/// Finds the matches at every place up to `to`.
+fn find(c: &mut Cheapest, text: &[u8], to: usize, size: usize, tries: u32)
+    requires { to < 2 ^ 63 }
+    ensures { c.new ≡ specs.find (to - c.old.entered) size tries c.old text.now c.old.entered }
+{
+    let start = c.entered;
+    while c.entered < to {
+        clean(c, start, size);
+        enter(c, text, tries);
+    }
+}
+
+/// What the lengths and distances of matches cost in this block.
+#[derive(Drop)]
+pub struct Prices {
+    pub length: Vec<u32>,
+    pub distance: Vec<u32>, // of each slot
+}
+
+/// A code that the block doesn't have counts as 12 bits.
+#[inline(always)]
+fn price(lengths: &[u8], i: usize) -> u32
+    ensures { result ≡ specs.price lengths.now i }
+{
+    let l = at8(lengths, i);
+    if l == 0 { 12 } else { l as u32 }
+}
+
+/// The prices of the lengths from `count` - 1 down to 0.
+fn length_prices(near: &[u8], count: usize) -> Vec<u32>
+    requires { count ≤ 259 }
+    ensures { result ≡ specs.length_prices count near.now (replicate count 0) }
+{
+    let mut to = vec![0; count];
+    let mut f = count;
+    while f > 0 {
+        f -= 1;
+        let slot = length_slot(f);
+        put32(&mut to, f, price(near, 257 + slot) + at8(&LENGTH_EXTRA, slot) as u32);
+    }
+    to
+}
+
+fn distance_prices(far: &[u8], count: usize) -> Vec<u32>
+    requires { count ≤ 30 }
+    ensures { result ≡ specs.distance_prices count far.now (replicate count 0) }
+{
+    let mut to = vec![0; count];
+    let mut f = count;
+    while f > 0 {
+        f -= 1;
+        put32(&mut to, f, price(far, f) + at8(&DISTANCE_EXTRA, f) as u32);
+    }
+    to
+}
+
+/// What a match of length l costs, d back, if the way on from its end costs `on`.
+#[inline(always)]
+fn cost(prices: &Prices, on: u32, l: usize, d: u32) -> u32
+    ensures { result ≡ specs.cost prices.now on l d }
+{
+    let far = if d == 0 { 255 } else { at32(&prices.distance, distance_slot(d - 1)) };
+    on.wrapping_add(at32(&prices.length, l)).wrapping_add(far)
+}
+
+/// The token for a match. Where there is none it is no token at all.
+#[inline(always)]
+fn token(l: usize, d: u32) -> u32
+    ensures { result ≡ specs.token l d }
+{
+    if d == 0 { 4294967295 } else { (l % 65536) as u32 * 65536 + (d - 1) % 65536 }
+}
+
+/// The least cost so far, and the first and the last token that leads there.
+#[derive(Clone, Copy)]
+pub struct Ways {
+    pub cost: u32,
+    pub first: u32,
+    pub last: u32,
+}
+
+#[inline(always)]
+fn consider(w: Ways, cost: u32, token: u32) -> Ways
+    ensures { result ≡ specs.consider w cost token }
+{
+    if cost > w.cost { w } else if cost < w.cost { Ways { cost, first: token, last: token } } else { Ways { cost: w.cost, first: w.first, last: token } }
+}
+
+/// The matches of 3 to 8 bytes: `count` of them, up to length 8.
+fn nearer(w: Ways, short: &[u16], best: &[u32], prices: &Prices, p: usize, count: usize) -> Ways
+    requires { p < 2 ^ 62 × count ≤ 6 }
+    ensures { result ≡ specs.nearer count w short.now best.now prices.now p }
+{
+    let mut w = w;
+    let mut f = count;
+    while f > 0 {
+        let l = 9 - f;
+        let d = at16(short, 6 - f) as u32;
+        w = consider(w, cost(prices, at32(best, p + l), l, d), token(l, d));
+        f -= 1;
+    }
+    w
+}
+
+/// Those of 9 bytes or more: `count` of them, up to length `most`.
+fn wider(w: Ways, long: &[u32], best: &[u32], prices: &Prices, p: usize, most: usize, count: usize) -> Ways
+    requires { p < 2 ^ 62 × count ≤ most × most < 65536 }
+    ensures { result ≡ specs.wider count w long.now best.now prices.now p most 0 }
+{
+    let mut w = w;
+    let mut j = 0;
+    let mut f = count;
+    while f > 0 {
+        let l = most + 1 - f;
+        // the nearest match that is long enough
+        if at32(long, j) as usize / 65536 < l && j < 3 {
+            j += 1;
+        }
+        let d = at32(long, j) % 65536;
+        w = consider(w, cost(prices, at32(best, p + l), l, d), token(l, d));
+        f -= 1;
+    }
+    w
+}
+
+#[inline(always)]
+fn step(token: u32) -> usize
+    ensures { result ≡ specs.step token }
+{
+    if token < 65536 { 1 } else { token as usize / 65536 }
+}
+
+/// Two ways that cost the same. A packer that works forward keeps, at each place, the first token that got there at the least cost. So where the two ways
+/// meet, the one that comes from farther back wins. Long matches can lead beyond the block, where nothing is known.
+fn settled(pick: &[u32], p: usize, end: usize, first: u32, last: u32, steps: usize) -> u32
+    requires { p < 2 ^ 62 × end < 2 ^ 62 }
+    ensures { result ≡ specs.settled steps pick.now end first last (p + specs.step first) (p + specs.step last) p p }
+{
+    let mut a = p + step(first);
+    let mut b = p + step(last);
+    let mut from_a = p;
+    let mut from_b = p;
+    let mut f = steps;
+    while f > 0 {
+        f -= 1;
+        if a == b || (a >= end && b >= end) {
+            return if from_b < from_a { last } else { first };
+        }
+        if a < b {
+            from_a = a;
+            a += step(at32(pick, a));
+        } else {
+            from_b = b;
+            b += step(at32(pick, b));
+        }
+    }
+    if from_b < from_a { last } else { first }
+}
+
+/// The way through a block from its end back to where p stands: costs from each place on, and the first tokens.
+#[derive(Drop)]
+pub struct Course {
+    pub best: Vec<u32>,
+    pub pick: Vec<u32>,
+}
+
+/// Goes on to place p, which has these matches and this byte. A match over `fast` bytes is taken without a look at others.
+fn choose(c: &mut Course, r: &Near, byte: u8, literal: u32, prices: &Prices, p: usize, end: usize, fast: usize)
+    requires { p < end × end < 2 ^ 62 }
+    ensures { c.new ≡ specs.choose c.old r.now byte literal prices.now p end fast (2 * end) }
+{
+    let far = at32(&r.long, less(r.count, 1));
+    let most = if r.count > 0 { far as usize / 65536 } else { 0 };
+    if most > fast {
+        let d = far % 65536;
+        let there = if p + most <= end { cost(prices, at32(&c.best, p + most), most, d) } else { NEVER };
+        put32(&mut c.best, p, there);
+        put32(&mut c.pick, p, token(most, d));
+        return;
+    }
+    let one = Ways { cost: at32(&c.best, p + 1).wrapping_add(literal), first: byte as u32, last: byte as u32 };
+    let near = nearer(one, &r.short, &c.best, prices, p, 6);
+    let w = wider(near, &r.long, &c.best, prices, p, most, less(most, 8));
+    let first = if w.first == w.last { w.first } else { settled(&c.pick, p, end, w.first, w.last, 2 * end) };
+    put32(&mut c.best, p, w.cost);
+    put32(&mut c.pick, p, first);
+}
+
+#[inline(always)]
+fn seen(near: &[Near], i: usize) -> Near
+    ensures { result ≡ specs.seen near.now i }
+{
+    if i < near.len() { near[i] } else { Near { short: [0; 6], count: 0, long: [0; 4] } }
+}
+
+/// From the end of a block back to its start: the token that starts the cheapest way from each place to the end.
+fn walk(c: &mut Course, near: &[Near], text: &[u8], from: usize, lengths: &[u8], prices: &Prices, end: usize, fast: usize)
+    requires { from < 2 ^ 62 × end < 2 ^ 62 }
+    ensures { c.new ≡ specs.walk end c.old near.now text.now from lengths.now prices.now end fast }
+{
+    let mut p = end;
+    while p > 0 {
+        p -= 1;
+        let byte = at8(text, from + p);
+        choose(c, &seen(near, p), byte, price(lengths, byte as usize), prices, p, end, fast);
+    }
+}
+
+/// The first tokens of the cheapest ways to the end, for a block of n bytes.
+fn picked(near: &[Near], text: &[u8], from: usize, lengths: &[u8], prices: &Prices, n: usize, fast: usize) -> Vec<u32>
+    requires { from ≤ 2 ^ 32 × n ≤ 2 ^ 32 }
+    ensures { result ≡ specs.picked near.now text.now from lengths.now prices.now n fast }
+{
+    let mut c = Course { best: vec![NEVER; n + 260], pick: vec![0; n] };
+    put32(&mut c.best, n, 0);
+    walk(&mut c, near, text, from, lengths, prices, n, fast);
+    c.pick
+}
+
+/// Takes up a block at p, whose text ends at `end` and whose codes have these lengths.
+pub fn block(c: &mut Cheapest, text: &[u8], p: usize, end: usize, near: &[u8], far: &[u8])
+    requires { length text.now ≤ 2 ^ 32 }
+    ensures { c.new ≡ specs.block c.old text.now p end near.now far.now }
+{
+    // a token can reach beyond what was looked at last: then the strings that it skipped are entered first
+    let to = if end < p { p } else { end };
+    let to = if to < text.len() { to } else { text.len() };
+    let from = if c.entered < to { c.entered } else { to };
+    c.near = Vec::new();
+    c.pick = Vec::new();
+    find(c, text, to, 393216, 64);
+    let prices = Prices { length: length_prices(near, 259), distance: distance_prices(far, 30) };
+    let pick = picked(&c.near, text, from, near, &prices, to - from, c.fast);
+    c.from = from;
+    c.pick = pick;
+}
+
+/// What the packer would send at place p.
+pub fn next(c: &Cheapest, p: usize) -> u32
+    ensures { result ≡ specs.next c.now p }
+{
+    at32(&c.pick, less(p, c.from))
+}
+
+/// The distance of the nearest match of l bytes at p, or 0.
+pub fn nearest(c: &Cheapest, text: &[u8], p: usize, l: usize) -> usize
+    ensures { result ≡ specs.nearest c.now text.now p l }
+{
+    if l < 3 || p >= text.len() || l > text.len() - p {
+        return 0;
+    }
+    let r = seen(&c.near, less(p, c.from));
+    if l <= 8 {
+        return at16(&r.short, l - 3) as usize;
+    }
+    let mut j = 0;
+    while j < r.count {
+        let far = at32(&r.long, j) as usize;
+        if l <= far / 65536 {
+            return far % 65536;
+        }
+        j += 1;
+    }
+    0
+}

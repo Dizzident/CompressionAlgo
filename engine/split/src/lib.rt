@@ -1,0 +1,263 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Takes the numbers out of the lines of a text, so that they are packed as a table and the rest by itself: what `lines` puts together again, and `text_split` of prototype/fast/fast.c does. The k-th
+//! number of a line is in column k. A column has the form that most of its numbers have; one that would not be written back the same way stays in the text as it is. Nothing is promised of what
+//! comes out: whoever needs that restores it and compares.
+
+use blocks::put_number;
+use lines::{shown, Form};
+use lists::at8;
+
+/// The most columns, and the most digits of a number.
+const MOST: usize = 64;
+const DIGITS: usize = 9;
+
+/// The text with a mark for each number, and the numbers, each in 4 bytes, line after line.
+#[derive(Drop)]
+pub struct Split {
+    pub front: Vec<u8>,
+    pub text: Vec<u8>,
+    pub table: Vec<u8>,
+    pub count: usize, // of the columns
+}
+
+/// A number in the text: how long it is, its 32 bits, and how many digits stand before the point and behind it, if it has one.
+#[derive(Clone, Copy)]
+struct Token {
+    long: usize,
+    bits: u32,
+    before: usize,
+    after: Option<usize>,
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+/// The digits from i on: the value v with these behind it, and where they end.
+fn digits(d: &[u8], i: usize, v: u64) -> (u64, usize) {
+    let mut v = v;
+    let mut j = i;
+    for _ in 0..DIGITS + 1 {
+        let c = at8(d, j);
+        if j < d.len() && is_digit(c) {
+            v = v.wrapping_mul(10).wrapping_add(c as u64 % 16);
+            j = j.saturating_add(1);
+        }
+    }
+    (v, j)
+}
+
+/// The number that begins at i, if one does.
+fn token(d: &[u8], i: usize) -> Option<Token> {
+    if i > 0 && is_digit(at8(d, i - 1)) {
+        return None;
+    }
+    let minus = at8(d, i) == 45;
+    let from = if minus { i.saturating_add(1) } else { i };
+    let (v, j) = digits(d, from, 0);
+    let before = j.saturating_sub(from);
+    if before == 0 {
+        return None;
+    }
+    let mut end = j;
+    let mut v = v;
+    let mut after: Option<usize> = None;
+    if at8(d, j) == 46 && is_digit(at8(d, j.saturating_add(1))) {
+        let (x, k) = digits(d, j.saturating_add(1), v);
+        v = x;
+        end = k;
+        after = Some(k.saturating_sub(j).saturating_sub(1));
+    }
+    let all = before.saturating_add(match after {
+        None => 0,
+        Some(n) => n,
+    });
+    if all > DIGITS || is_digit(at8(d, end)) {
+        return None; // too long
+    }
+    let v = (v % 4294967296) as u32;
+    Some(Token { long: end.saturating_sub(i), bits: if minus { 0u32.wrapping_sub(v) } else { v }, before, after })
+}
+
+/// A byte that stands for the numbers: one that the text never holds, nor ends its lines with. There is none for lines that end with a digit.
+fn mark(d: &[u8], ends: u8) -> Option<u8> {
+    if is_digit(ends) {
+        return None;
+    }
+    let mut seen: Vec<bool> = vec![false; 256];
+    for &c in d {
+        let c = c as usize;
+        if c < seen.len() {
+            seen[c] = true;
+        }
+    }
+    for i in 1..256usize {
+        if i < seen.len() && !seen[i] && i != ends as usize {
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
+fn count(l: &mut Vec<u32>, i: usize) {
+    if i < l.len() {
+        l[i] = l[i].saturating_add(1);
+    }
+}
+
+fn largest(l: &[u32], from: usize, to: usize) -> usize {
+    let mut best = from;
+    for i in from..to {
+        if lists::at32(l, i) > lists::at32(l, best) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The forms of the numbers in the first `most` columns: the digits behind the point that most have, and the width that most of those with a leading zero have.
+fn forms(d: &[u8], ends: u8, most: usize) -> Vec<Form> {
+    let mut after: Vec<u32> = vec![0; MOST * 16];
+    let mut before: Vec<u32> = vec![0; MOST * 16];
+    let mut all: usize = 0;
+    let mut j: usize = 0;
+    let mut next: usize = 0;
+    for i in 0..d.len() {
+        if i < next {
+            continue;
+        }
+        if at8(d, i) == ends {
+            j = 0;
+            continue;
+        }
+        if j >= most {
+            continue;
+        }
+        if let Some(t) = token(d, i) {
+            count(&mut after, j.saturating_mul(16).saturating_add(match t.after {
+                None => 0,
+                Some(n) => n.saturating_add(1),
+            }));
+            let first = if at8(d, i) == 45 { i.saturating_add(1) } else { i };
+            if t.before > 1 && at8(d, first) == 48 {
+                count(&mut before, j.saturating_mul(16).saturating_add(t.before));
+            }
+            j = j.saturating_add(1);
+            all = if j > all { j } else { all };
+            next = i.saturating_add(t.long);
+        }
+    }
+    let mut out: Vec<Form> = Vec::new();
+    for c in 0..all {
+        let at = c.saturating_mul(16);
+        let a = largest(&after, at, at.saturating_add(DIGITS + 2)).saturating_sub(at);
+        let b = largest(&before, at.saturating_add(1), at.saturating_add(DIGITS + 1));
+        let wide = if lists::at32(&before, b) > 0 { b.saturating_sub(at) } else { 1 };
+        out.push(Form { before: wide % 10, after: a.saturating_sub(1) % 10 });
+    }
+    out
+}
+
+/// What is taken out so far.
+#[derive(Drop)]
+struct Out {
+    text: Vec<u8>,
+    table: Vec<u8>,
+    last: Vec<u32>, // the line before
+    now: Vec<u32>,
+}
+
+fn put(out: &mut Vec<u8>, v: u32) {
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216 % 256) as u8);
+}
+
+/// The line is there. What it lacks is as in the last one.
+fn end(o: &mut Out) {
+    for c in o.now.len()..o.last.len() {
+        o.now.push(lists::at32(&o.last, c));
+    }
+    for i in 0..o.now.len() {
+        put(&mut o.table, lists::at32(&o.now, i));
+    }
+    let mut now: Vec<u32> = Vec::new();
+    core::mem::swap(&mut now, &mut o.now);
+    o.last = now;
+}
+
+/// Whether the number is written in this form.
+fn is(d: &[u8], i: usize, t: &Token, f: &Form) -> bool {
+    if f.before > 9 || f.after > 9 {
+        return false;
+    }
+    let s = shown(t.bits, *f);
+    if s.len() != t.long {
+        return false;
+    }
+    for k in 0..s.len() {
+        if at8(&s, k) != at8(d, i.saturating_add(k)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The text without its numbers, where such a byte ends each line.
+pub fn split(d: &[u8], ends: u8) -> Option<Split> {
+    let mark = mark(d, ends)?;
+    let mut lines: usize = 1;
+    for &c in d {
+        if c == ends {
+            lines = lines.saturating_add(1);
+        }
+    }
+    // a table holds no more than the text may
+    let most = (d.len() / 2).saturating_add(128) / if lines > 0 { lines } else { 1 };
+    let forms = forms(d, ends, if most < MOST { most } else { MOST });
+    if forms.len() == 0 {
+        return None;
+    }
+    let mut o = Out { text: Vec::new(), table: Vec::new(), last: vec![0; forms.len()], now: Vec::new() };
+    let mut next: usize = 0; // where the next byte is that may begin a number
+    let mut gone: usize = 0; // and the next that is still to be written
+    for i in 0..d.len() {
+        if i < gone {
+            continue;
+        }
+        let c = at8(d, i);
+        if c == ends {
+            end(&mut o);
+        } else if i >= next && o.now.len() < forms.len() {
+            if let Some(t) = token(d, i) {
+                let k = o.now.len();
+                if k < forms.len() && is(d, i, &t, &forms[k]) {
+                    o.now.push(t.bits);
+                    o.text.push(mark);
+                    gone = i.saturating_add(t.long);
+                    continue;
+                }
+                // as it is: the digits and the sign, but not the point, behind which another may begin
+                next = i.saturating_add(t.long);
+                if t.after.is_some() {
+                    next = i.saturating_add(t.before).saturating_add(if c == 45 { 1 } else { 0 });
+                }
+            }
+        }
+        o.text.push(c);
+    }
+    end(&mut o);
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, ends as u64);
+    put_number(&mut front, mark as u64 + 1);
+    put_number(&mut front, forms.len() as u64);
+    for f in &forms {
+        put_number(&mut front, f.before as u64);
+        put_number(&mut front, (f.after as u64).saturating_add(1));
+    }
+    put_number(&mut front, o.text.len() as u64);
+    Some(Split { front, text: o.text, table: o.table, count: forms.len() })
+}

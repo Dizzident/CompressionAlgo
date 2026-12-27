@@ -1,0 +1,346 @@
+//! Which numbers stand in the data. A row costs about the bit lengths of the steps from the row before it. So each width and each number of columns is tried on some pieces of the data, and
+//! those that cost least are packed for a trial.
+
+use std::num::MaybeNan;
+use super::{columns, decimal, rows, takes, word, Plan};
+use numbers::size;
+
+/// So many bytes are looked at, in each of three places.
+const LOOK: usize = 16384;
+/// So many rows at least are packed for a trial, in each place.
+const FEWEST: usize = 256;
+/// So many shapes are tried, and so many of them with floats that are short decimals.
+const SHAPES: usize = 4;
+/// From how many numbers before it each one may be foretold.
+const ORDERS: [usize; 6] = [0, 1, 4, 8, 16, 32];
+
+#[derive(Clone, Copy)]
+struct Shape {
+    w: usize,
+    count: usize,
+    at: usize, // where a number begins, less than w
+    cost: u64, // in bits for 65536 bytes
+}
+
+/// How long the step from one number of w bytes to another is, in bits.
+#[inline(always)]
+fn step(from: u64, to: u64, w: usize) -> u64 {
+    let unused = 64u32.wrapping_sub(((w % 16) as u32).wrapping_mul(8)) % 64;
+    let d = (to.wrapping_sub(from) << unused).cast_signed() >> unused;
+    size(d.unsigned_abs()) as u64 + 1
+}
+
+/// The part of d around a place, three of which are looked at.
+fn window(d: &[u8], k: usize, long: usize) -> usize {
+    let places: [usize; 3] = [3, 36, 69]; // in hundredths. Not at a half: rows and records often divide the data evenly
+    let p = if k < 3 { places[k] } else { 0 };
+    let at = d.len() / 100 * p;
+    if d.len() - at < long && long <= d.len() { d.len() - long } else { at }
+}
+
+/// So many bytes of d from `at` on, or as many as there are.
+fn cut(d: &[u8], at: usize, long: usize) -> &[u8] {
+    if at >= d.len() {
+        return &d[d.len()..];
+    }
+    let end = if d.len() - at < long { d.len() } else { at + long };
+    &d[at..end]
+}
+
+/// What the steps from row to row cost in these places. `at` is where the numbers begin.
+fn cost(d: &[u8], w: usize, count: usize, at: usize) -> u64 {
+    let row = w.saturating_mul(count);
+    if row == 0 || w > 8 || at > d.len() {
+        return u64::MAX;
+    }
+    let mut sum: u64 = 0;
+    let mut seen: u64 = 0;
+    for k in 0..3 {
+        if k > 0 && d.len() <= LOOK {
+            break;
+        }
+        let from = window(d, k, LOOK) / w * w;
+        let s = cut(d, from.saturating_add(at), LOOK);
+        let all = s.len() / w;
+        for i in count..all {
+            let p = i.saturating_mul(w);
+            sum = sum.saturating_add(step(word(s, p - if row < p { row } else { p }, w), word(s, p, w), w));
+        }
+        if all >= count.saturating_mul(32) {
+            seen = seen.saturating_add((all - if count < all { count } else { all }).saturating_mul(w) as u64);
+        }
+    }
+    if seen == 0 { u64::MAX } else { sum.saturating_mul(65536) / seen }
+}
+
+/// Where numbers of w bytes begin within a word: where a few shapes cost least.
+fn begin(d: &[u8], w: usize) -> usize {
+    let mut at: usize = 0;
+    let mut least: u64 = u64::MAX;
+    for a in 0..w {
+        for count in 1..9 {
+            let c = cost(d, w, count, a);
+            if c < least {
+                least = c;
+                at = a;
+            }
+        }
+    }
+    at
+}
+
+/// The shapes of w bytes a number that cost least, the best one first. One with more columns has to be clearly better.
+fn shapes(d: &[u8], w: usize, known: Option<usize>) -> Vec<Shape> {
+    let mut all: Vec<Shape> = Vec::new();
+    let at = match known {
+        Some(at) => at,
+        None => begin(d, w),
+    };
+    for count in 1..65 {
+        all.push(Shape { w, count, at, cost: cost(d, w, count, at) });
+    }
+    let mut best: Vec<Shape> = Vec::new();
+    for _ in 0..SHAPES {
+        let mut next: Option<Shape> = None;
+        for i in 0..all.len() {
+            let s = all[i];
+            let mut taken = s.cost == u64::MAX;
+            for b in &best {
+                // a multiple of a shape that is as good says the same
+                taken = taken || b.count == s.count || (b.count > 0 && s.count % b.count == 0 && s.cost >= b.cost - b.cost / 32);
+            }
+            if taken {
+                continue;
+            }
+            let better = match next {
+                None => true,
+                Some(n) => s.cost < n.cost - n.cost / 64,
+            };
+            if better {
+                next = Some(s);
+            }
+        }
+        match next {
+            Some(s) => best.push(s),
+            None => break,
+        }
+    }
+    best
+}
+
+/// The largest step in row t, in bits.
+fn largest(d: &[u8], s: &Shape, at: usize) -> u64 {
+    let row = s.w.saturating_mul(s.count);
+    let mut most: u64 = 0;
+    for i in 0..s.count {
+        let p = at.saturating_add(i.saturating_mul(s.w));
+        let c = step(word(d, p.saturating_sub(row), s.w), word(d, p, s.w), s.w);
+        if c > most {
+            most = c;
+        }
+    }
+    most
+}
+
+/// The same, without the rows of a header behind it: the steps out of them are far larger than any in the middle of the table.
+fn clean(d: &[u8], s: &Shape) -> usize {
+    let from = body(d, s);
+    let row = s.w.saturating_mul(s.count);
+    if row == 0 {
+        return from;
+    }
+    let mut most: u64 = 0;
+    for k in 1..3 {
+        let at = (window(d, k, LOOK) / row).saturating_add(1).saturating_mul(row).saturating_add(from);
+        for t in 0..LOOK / row {
+            let p = at.saturating_add(t.saturating_mul(row));
+            if p.saturating_add(row) <= d.len() {
+                let c = largest(d, s, p);
+                most = if c > most { c } else { most };
+            }
+        }
+    }
+    let mut first: usize = 0;
+    for t in 1..FEWEST + 1 {
+        let p = from.saturating_add(t.saturating_mul(row));
+        if p > d.len() / 8 {
+            break;
+        }
+        if largest(d, s, p) > most.saturating_add(2) {
+            first = t.saturating_mul(row);
+        }
+    }
+    from.saturating_add(first)
+}
+
+/// Where the rows begin: behind the first bytes that cost far more than a table would.
+fn body(d: &[u8], s: &Shape) -> usize {
+    let row = s.w.saturating_mul(s.count);
+    if row == 0 {
+        return 0;
+    }
+    let some = cut(d, s.at, 65536);
+    let all = some.len() / row;
+    let per_row: i64 = 3 * (row % 1024) as i64;
+    let mut sum: i64 = 0;
+    let mut most: i64 = 2048;
+    let mut first: usize = 0;
+    for t in 1..all {
+        let at = t.saturating_mul(row);
+        let mut c: u64 = 0;
+        for i in 0..s.count {
+            let p = at.saturating_add(i.saturating_mul(s.w));
+            c = c.saturating_add(step(word(some, p.saturating_sub(row), s.w), word(some, p, s.w), s.w));
+        }
+        sum = sum.saturating_add((c % 65536) as i64).saturating_sub(per_row);
+        if sum > most {
+            most = sum;
+            first = t.saturating_add(1);
+        }
+    }
+    // if the rest is no better than the front, there is no front
+    let head = if first < all / 2 { first.saturating_mul(row) } else { 0 };
+    head.saturating_add(s.at)
+}
+
+/// With how many digits behind the point nearly all of the floats of w bytes are written, if they are short decimals.
+fn digits(d: &[u8], w: usize, at: usize) -> Option<usize> {
+    for k in 0..7 {
+        let mut good: usize = 0;
+        let mut seen: usize = 0;
+        for place in 0..3 {
+            let from = (window(d, place, LOOK) / 8 * 8).saturating_add(at);
+            for i in 0..FEWEST {
+                let p = from.saturating_add(i.saturating_mul(w) % 4096);
+                if p.saturating_add(w) > d.len() {
+                    break;
+                }
+                seen = seen.saturating_add(1);
+                if let Some(_) = decimal(word(d, p, w), w, k) {
+                    good = good.saturating_add(1);
+                }
+            }
+        }
+        if seen >= 64 && good.saturating_mul(100) >= seen.saturating_mul(95) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// The same, and where they begin within a word.
+fn decimals(d: &[u8], w: usize) -> Option<(usize, usize)> {
+    for at in 0..w {
+        if let Some(k) = digits(d, w, at) {
+            return Some((k, at));
+        }
+    }
+    None
+}
+
+/// Where the rows begin that a plan has, by some of them from the middle.
+fn started(d: &[u8], p: Plan) -> Plan {
+    let row = p.w.saturating_mul(p.count);
+    let all = rows(d.len(), &p);
+    if p.count < 2 || row == 0 || p.head.saturating_add(row) > d.len() / 4 {
+        return p;
+    }
+    let some = if all < 1026 { all } else { 1026 };
+    let from = ((all - some) / 2).saturating_mul(row).saturating_add(p.head);
+    let (x, _) = columns(cut(d, from, some.saturating_mul(row)), &Plan { w: p.w, count: p.count, order: p.order, head: 0, dec: p.dec }, some);
+    let first = fitted::start(&x);
+    Plan { w: p.w, count: p.count, order: p.order, head: p.head.saturating_add(first.saturating_mul(p.w)), dec: p.dec }
+}
+
+/// How many bytes d would take, judging by some pieces of it.
+fn guess(d: &[u8], p: &Plan) -> usize {
+    let row = p.w.saturating_mul(p.count);
+    let b = if p.head <= d.len() { &d[p.head..] } else { d };
+    if row == 0 || row > 1024 {
+        return usize::MAX;
+    }
+    let long = if row > LOOK / FEWEST { row * FEWEST } else { LOOK / row * row };
+    let own = Plan { w: p.w, count: p.count, order: p.order, head: 0, dec: p.dec };
+    let mut took: usize = 0;
+    let mut seen: usize = 0;
+    let mut weights: usize = 0;
+    for k in 0..3 {
+        if k > 0 && b.len() <= long {
+            break;
+        }
+        let s = cut(b, window(b, k, long) / row * row, long);
+        let some = rows(s.len(), &own);
+        if some < 16 {
+            continue;
+        }
+        let (front, rest) = match takes(s, &own) {
+            None => return usize::MAX,
+            Some(x) => x,
+        };
+        weights = if front > weights { front } else { weights };
+        took = took.saturating_add(rest);
+        seen = seen.saturating_add(some.saturating_mul(row));
+    }
+    if seen == 0 {
+        return usize::MAX;
+    }
+    // the weights do for 4096 rows
+    let all = (took as u128).wrapping_mul(b.len() as u128) / seen as u128;
+    ((all % 1073741824) as usize).saturating_add(weights.saturating_mul(b.len() / row / 4096 + 1))
+}
+
+/// How the numbers stand in the data, and about how many bytes it takes then. `None` if it is too short for a table.
+pub fn find(d: &[u8]) -> Option<(Plan, usize)> {
+    if d.len() < 1024 || d.len() > 1073741824 {
+        return None;
+    }
+    let mut all: Vec<Plan> = Vec::new();
+    let widths: [usize; 4] = [1, 2, 4, 8];
+    for i in 0..4 {
+        let w = widths[i];
+        for s in &shapes(d, w, None) {
+            if w < 8 {
+                all.push(Plan { w, count: s.count, order: 2, head: clean(d, s), dec: 0 });
+            }
+        }
+        if w >= 4 {
+            if let Some((k, at)) = decimals(d, w) {
+                for s in &shapes(d, w, Some(at)) {
+                    all.push(Plan { w, count: s.count, order: 2, head: at, dec: k % 7 + 1 });
+                }
+            }
+        }
+    }
+    let mut best: Option<(Plan, usize)> = None;
+    for p in &all {
+        best = less(best, p, guess(d, p));
+    }
+    let (p, size) = best?;
+    let p = started(d, p);
+    best = Some((p, size));
+    for i in 0..ORDERS.len() {
+        let other = Plan { w: p.w, count: p.count, order: ORDERS[i], head: p.head, dec: p.dec };
+        best = less(best, &other, guess(d, &other));
+    }
+    best
+}
+
+/// The same for a table without anything around it, of which it is known how many numbers of w bytes a row has.
+pub fn known(d: &[u8], w: usize, count: usize) -> Option<(Plan, usize)> {
+    let mut best: Option<(Plan, usize)> = None;
+    if d.len() > 1073741824 {
+        return best;
+    }
+    for i in 0..ORDERS.len() {
+        let p = Plan { w, count, order: ORDERS[i], head: 0, dec: 0 };
+        best = less(best, &p, guess(d, &p));
+    }
+    best
+}
+
+fn less(best: Option<(Plan, usize)>, p: &Plan, size: usize) -> Option<(Plan, usize)> {
+    match best {
+        Some((b, s)) => if size < s { Some((*p, size)) } else { Some((b, s)) },
+        None => if size < usize::MAX { Some((*p, size)) } else { None },
+    }
+}

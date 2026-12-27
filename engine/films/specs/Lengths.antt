@@ -1,0 +1,137 @@
+-- Whatever is put into what is restored, it stays as long as it was.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.films.specs use
+    Filling,
+    Framed,
+    Going,
+    Weaving,
+    again,
+    before_all,
+    between,
+    coded,
+    copy_one,
+    end_one,
+    ends,
+    fill,
+    frames,
+    gap,
+    laid,
+    last_of,
+    lay,
+    lay_next,
+    lay_one,
+    lay_plane,
+    lay_row,
+    next_frame,
+    no_piece,
+    part,
+    put_bytes,
+    put_frame,
+    put_one,
+    put_sample,
+    weave,
+    woven
+from Rattle.films.specs.Loops use tries, tries-same, went
+from Rattle.films.types use Coded, Film, Gaps, Run
+from Rattle.reading.specs use follow
+from Rattle.sides.specs.Loops use each, each-next, each-none
+from RattleGenerated.Prelude use None, Option, Some
+from Rattle.lists.specs use get
+from Rattle.strips.specs use plane_of
+from native.Bool use eqb
+from native.List use get_or, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub each-same : {S : Type 0} (f : ℕ → S → S) (of : S → ℕ) (n : ℕ) (s : S) → ((i : ℕ) (s : S) → of (f i s) ≡ of s) → of (each f n s) ≡ of s
+each-same f of zero s h = ap of (sym (each-none f s))
+each-same f of (suc n) s h = ap of (sym (each-next f n (suc n) s (each f n s) _ refl refl refl)) ∙ h n (each f n s) ∙ each-same f of n s h
+
+abbrev pub long : List ℕ → ℕ
+long l = length l
+
+put_sample-same : (i deep v : ℕ) (d : List ℕ) → length (put_sample i deep v d) ≡ length d
+unfolding put_sample
+put_sample-same i deep v d = grind_qf only (length-set d i (v % 256), length-set (set d i (v % 256)) (i + 1) (v / 256))
+
+pub lay-same : (f : Film) (samples : List ℕ) (from_ : ℕ) (out : List ℕ) → length (lay f samples from_ out) ≡ length out
+unfolding lay lay_next lay_plane lay_row lay_one
+lay-same f samples from_ out =
+    each-same _ long f.sizes.count out (λ k o. each-same _ long _ o (λ y o. each-same _ long _ o (λ x o. put_sample-same _ f.deep _ o)))
+
+put_bytes-same : (b : List ℕ) (at many : ℕ) (out : List ℕ) → length (put_bytes b at many out) ≡ length out
+unfolding put_bytes put_one
+put_bytes-same b at many out = each-same (put_one b at) long many out (λ i o. length-set o (at + i) _)
+
+pub put_frame-same : (f : Film) (t : ℕ) (b out : List ℕ) → length (put_frame f t b out) ≡ length out
+unfolding put_frame
+put_frame-same f t b out = put_bytes-same b (coded f t).from f.bytes out
+
+abbrev pub made : Going → ℕ
+made s = length s.1
+
+next_frame-same : (f : Film) (d : List ℕ) (t : ℕ) (s u : Going) → next_frame f d t s ≡ Some u → made u ≡ made s
+unfolding next_frame
+next_frame-same f d t (w, out) u e = go _ _ _ e
+  where
+    c : Coded
+    c = coded f t
+    some : (x y : Going) → Some x ≡ Some y → x ≡ y
+    some x y e = cc e
+    go : (b : Bool) (r : Run) (o : Option Framed) → cond b (Some (r, out)) (follow o (laid f c w out)) ≡ Some u → made u ≡ length out
+    go true r o e = ap made (sym (some (r, out) u e))
+    go false r o e =
+        let x = went o (laid f c w out) u e in ap made (sym (some _ u x.2)) ∙ lay-same f x.0.1.samples c.from out
+
+pub frames-same : (f : Film) (d out x : List ℕ) → frames f d out ≡ Some x → length x ≡ length out
+unfolding frames
+frames-same f d out x e =
+    let s = went (tries (next_frame f d) (length f.order.coded) (before_all f, out)) last_of x e in
+    ap long (let same : x ≡ s.0.1 = cc s.2 in same) ∙ tries-same (next_frame f d) made (length f.order.coded) (before_all f, out) s.0 (next_frame-same f d) s.1
+
+-- What is restored, whatever is left to put into it.
+abbrev pub filled : Filling → ℕ
+filled s = length s.1
+
+fill-same : (at many : ℕ) (s : Filling) → filled (fill at many s) ≡ filled s
+unfolding fill
+fill-same at many (l, out) = put_bytes-same l at many out
+
+again-same : (f : Film) (t : ℕ) (out : List ℕ) → length (again f t out) ≡ length out
+unfolding again copy_one
+again-same f t out = go (eqb (coded f (get f.order.same t)).from (get f.order.starts t))
+  where
+    moved : List ℕ
+    moved = each (copy_one (coded f (get f.order.same t)).from (get f.order.starts t)) f.bytes out
+    go : (b : Bool) → length (cond b out moved) ≡ length out
+    go true = refl
+    go false = each-same (copy_one (coded f (get f.order.same t)).from (get f.order.starts t)) long f.bytes out (λ i o. length-set o (get f.order.starts t + i) _)
+
+ends-same : (f : Film) (t : ℕ) (s : Filling) → filled (ends f t s) ≡ filled s
+unfolding ends end_one
+ends-same f t s = each-same (end_one f t) filled (plane_of f.sizes 0).high s (λ y s. fill-same _ f.spare s)
+
+between-same : (f : Film) (g : Gaps) (n t : ℕ) (s : Weaving) → length (between f g n t s).1 ≡ length s.1
+unfolding between
+between-same f g n t ((other, heard), out) =
+    let at = (gap f t n).0 in
+    let p = get_or g.pieces t no_piece in
+    let a = fill at p.from (other, out) in
+    let b = fill (at + p.from) (p.to - p.from) (heard, a.1) in
+    fill-same (at + p.to) ((gap f t n).1 - p.to) (a.0, b.1) ∙ fill-same (at + p.from) (p.to - p.from) (heard, a.1) ∙ fill-same at p.from (other, out)
+
+weave-same : (f : Film) (g : Gaps) (n t : ℕ) (s : Weaving) → length (weave f g n t s).1 ≡ length s.1
+unfolding weave
+weave-same f g n t s = let r = between f g n t s in ends-same f t (r.0.0, r.1) ∙ between-same f g n t s
+
+abbrev pub wove : Weaving → ℕ
+wove s = length s.1
+
+pub woven-same : (f : Film) (g : Gaps) (other heard : List ℕ) (n : ℕ) (out : List ℕ) → length (woven f g other heard n out) ≡ length out
+unfolding woven
+woven-same f g other heard n out =
+    let m = length f.order.starts in
+    let there = each (again f) m out in
+    between-same f g n m (each (weave f g n) m ((other, heard), there)) ∙ each-same (weave f g n) wove m ((other, heard), there) (weave-same f g n) ∙ each-same (again f) long m out (again-same f)

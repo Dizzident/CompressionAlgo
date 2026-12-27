@@ -1,11 +1,14 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-//! `samples_trial CASES OUT` decodes the segments in CASES. Each has five numbers of 4 bytes in front: its length, how many columns there are,
+//! `samples_trial CASES OUT [AGAIN]` decodes the segments in CASES. Each has five numbers of 4 bytes in front: its length, how many columns there are,
 //! how many numbers each is foretold from, how many bits they have, and how many rows there are. OUT gets, for each, a 0, or a 1 and
-//! the numbers, row by row, 8 bytes each.
+//! the numbers, row by row, 8 bytes each. AGAIN gets, for each that isn't refused, its length and what these numbers are written as behind the same weights. That has to give them too.
+//! It also gets the length and the bytes that they take with weights from `fitted`.
 
+use fitted::weights as weights_for;
 use samples::segment;
+use samples::writes::write;
 use std::env;
 use std::fs;
 
@@ -13,22 +16,47 @@ fn four(d: &[u8], i: usize) -> usize {
     d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
 }
 
+/// How many bytes the weights take.
+fn weights(d: &[u8], columns: usize, order: usize, rows: usize) -> usize {
+    let mut i = 0;
+    for _ in 0..(rows + 4095) / 4096 {
+        for c in 0..columns {
+            let others = if i < d.len() && d[i] / 64 % 2 == 1 { c.min(15) } else { 0 };
+            i += 1 + 2 * (order + others);
+        }
+    }
+    i.min(d.len())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cases = fs::read(&args[1]).unwrap();
     let mut out: Vec<u8> = Vec::new();
+    let mut again: Vec<u8> = Vec::new();
     let mut i = 0;
     while i + 20 <= cases.len() {
         let n = four(&cases, i);
         let rows = four(&cases, i + 16);
         let bits = four(&cases, i + 12);
         let m = 1u64 << bits;
-        let got = segment(&cases[i + 20..i + 20 + n], four(&cases, i + 4), four(&cases, i + 8), m, rows);
+        let d = &cases[i + 20..i + 20 + n];
+        let (columns, order) = (four(&cases, i + 4), four(&cases, i + 8));
+        let got = segment(d, columns, order, m, rows);
         i += 20 + n;
         match got {
             None => out.push(0),
             Some(x) => {
                 out.push(1);
+                if args.len() > 3 {
+                    let w = write(&x, d[..weights(d, columns, order, rows)].to_vec(), order, m, rows);
+                    assert!(segment(&w, columns, order, m, rows) == Some(x.clone()), "what was written gives other numbers");
+                    again.extend_from_slice(&(w.len() as u32).to_le_bytes());
+                    again.extend_from_slice(&w);
+                    let own = write(&x, weights_for(&x, order, rows), order, m, rows);
+                    assert!(segment(&own, columns, order, m, rows) == Some(x.clone()), "what was written with own weights gives other numbers");
+                    again.extend_from_slice(&(own.len() as u32).to_le_bytes());
+                    again.extend_from_slice(&own);
+                }
                 for t in 0..rows {
                     for c in 0..x.len() {
                         let v = x[c][t] as u64;
@@ -41,4 +69,7 @@ fn main() {
         }
     }
     fs::write(&args[2], &out).unwrap();
+    if args.len() > 3 {
+        fs::write(&args[3], &again).unwrap();
+    }
 }

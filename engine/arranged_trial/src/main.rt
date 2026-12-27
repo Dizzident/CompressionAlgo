@@ -1,0 +1,40 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `arranged_trial CASES OUT` packs the data in CASES by sorting it. Each has four numbers of 4 bytes in front: how long it is, how it is read (0 as it is, 1 by columns, 2 by fields), and two
+//! that say how long the rows are, or which bytes end a row and a field. OUT gets for each how long it is packed, and that. It has to come back.
+
+use arranged::{pack, Order};
+use sorted::restore;
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize + ((d[i + 1] as usize) << 8) + ((d[i + 2] as usize) << 16) + ((d[i + 3] as usize) << 24)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cases = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 16 <= cases.len() {
+        let n = four(&cases, i);
+        let d = &cases[i + 16..i + 16 + n];
+        let (a, b) = (four(&cases, i + 8), four(&cases, i + 12));
+        let order = match four(&cases, i + 4) {
+            0 => Order::Bytes,
+            1 => Order::Columns(a),
+            _ => Order::Fields(a as u8, b as u8),
+        };
+        let packed = pack(d, order).expect("it isn't packed");
+        match restore(&packed, 0, n as u64) {
+            Some((back, to)) => assert!(back[..] == d[..] && to == packed.len(), "it doesn't come back"),
+            None => panic!("it is refused"),
+        }
+        out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+        i += 16 + n;
+    }
+    fs::write(&args[2], &out).unwrap();
+}

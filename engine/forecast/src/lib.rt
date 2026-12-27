@@ -1,0 +1,692 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What a number in a table should be, going by the numbers before it in its row and by those above it: `prototype/fast/forecast.h`. Each place in
+//! the rows has five forecasts, and the one that has erred least there lately is believed: the last value; a line, or a parabola, through the last
+//! ones; and two that are learned by least squares, one from the changes of the numbers before it, and the other from their logarithms.
+
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{at, float, whole};
+
+const TINY: u64 = 0x01a56e1fc2f8f359; // 1e-300
+const ROOT: u64 = 0x3ff6a09e667f3bcd; // of 2
+const LN_2: u64 = 0x3fe62e42fefa39ef;
+const PER_LN_2: u64 = 0x3ff71547652b82fe;
+const HALF: u64 = 0x3fe0000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+const KEEP: u64 = 0x3fefae147ae147ae; // 0.99: how much of what least squares know outlives the next number
+const HUGE: u64 = 0x46293e5939a08cea; // 1e30
+const LARGE: u64 = 0x4480f0cf064dd592; // 1e22
+const FAR: u64 = 0x430c6bf526340000; // 1e15
+const QUARTER: u64 = 0x3fd0000000000000;
+const SIXTEENTH: u64 = 0x3fb0000000000000;
+const HAIR: u64 = 0x3e112e0be826d695; // 1e-9
+
+/// A forecast by least squares: the inverse of the products of the 16 inputs, their weights, the inputs, and how often it learned.
+#[derive(Drop)]
+pub struct Squares {
+    pub p: Vec<MaybeNan<f64>>,
+    pub w: Vec<MaybeNan<f64>>,
+    pub x: Vec<MaybeNan<f64>>,
+    pub n: u32,
+}
+
+/// A place in the rows: what is learned from changes, and from logarithms; the last three numbers, and their mean; how far off each forecast was
+/// lately; how many numbers there were; and whether there were ever more than 6 before it.
+#[derive(Drop)]
+pub struct Spot {
+    pub sums: Squares,
+    pub logs: Squares,
+    pub v0: MaybeNan<f64>,
+    pub v1: MaybeNan<f64>,
+    pub v2: MaybeNan<f64>,
+    pub mean: MaybeNan<f64>,
+    pub err: Vec<MaybeNan<f32>>,
+    pub n: u32,
+    pub wide: bool,
+}
+
+/// Of the numbers before in this row, the last one first: how each changed, and its logarithm; and how many there were.
+#[derive(Drop)]
+pub struct Row {
+    pub change: Vec<MaybeNan<f64>>,
+    pub log: Vec<MaybeNan<f64>>,
+    pub n: u32,
+}
+
+/// The five forecasts, the one that is believed, and the next best.
+#[derive(Drop)]
+pub struct Said {
+    pub say: Vec<MaybeNan<f64>>,
+    pub best: usize,
+    pub next: usize,
+}
+
+// ---- numbers
+
+#[inline(always)]
+pub fn single(l: &[MaybeNan<f32>], i: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.single l.now i }
+{
+    lists::real(l, i)
+}
+
+/// The same number, with 53 bits.
+#[inline(always)]
+pub fn longer(x: MaybeNan<f32>) -> MaybeNan<f64>
+    ensures { result ≡ specs.longer x }
+{
+    FloatCast::cast(x)
+}
+
+/// The number next to it that has 24 bits.
+#[inline(always)]
+fn shorter(x: MaybeNan<f64>) -> MaybeNan<f32>
+    ensures { result ≡ specs.shorter x }
+{
+    FloatCast::cast(x)
+}
+
+/// The bits of a number. All that is none has the same ones.
+#[inline(always)]
+pub fn bits_of(x: MaybeNan<f64>) -> u64
+    ensures { result ≡ specs.bits_of x }
+{
+    if x.is_nan() { 0x7ff8000000000000 } else { x.to_bits() }
+}
+
+/// The logarithm of |v|, and 0 for 0.
+pub fn log(v: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.log v }
+{
+    let v = v.abs();
+    if !(v > float(TINY)) {
+        return float(0);
+    }
+    let b = bits_of(v);
+    let m = float(b % 4503599627370496 + 0x3ff0000000000000);
+    let e = (b / 4503599627370496) as i64 - 1023;
+    let up = m > float(ROOT);
+    let m = if up { m * float(HALF) } else { m };
+    let e = if up { e + 1 } else { e };
+    let t = (m - float(ONE)) / (m + float(ONE));
+    let s = t * t;
+    let mut y = float(ONE) / whole(17);
+    for i in 0..8usize {
+        y = y * s + float(ONE) / whole(15 - 2 * i as i64);
+    }
+    whole(e) * float(LN_2) + whole(2) * t * y
+}
+
+/// e to the power of x, for |x| up to 60.
+fn exp(x: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.exp x }
+{
+    let half = if x < float(0) { -float(HALF) } else { float(HALF) };
+    let k: i32 = FloatCast::cast(x * float(PER_LN_2) + half);
+    let r = x - whole(k as i64) * float(LN_2);
+    let mut y = float(ONE) / whole(39916800);
+    let mut f: u64 = 39916800;
+    for i in 0..11u64 {
+        f = f / (11 - i);
+        y = y * r + float(ONE) / FloatCast::cast(f);
+    }
+    y * float((k as i64 + 1023).cast_unsigned() % 2048 * 4503599627370496)
+}
+
+// ---- least squares
+
+fn zeros(n: usize) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.zeros n }
+{
+    vec![float(0); n]
+}
+
+fn put(l: &mut Vec<MaybeNan<f64>>, i: usize, v: MaybeNan<f64>)
+    ensures { l.new ≡ specs.put l.old i v }
+{
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// Two of the 16 products.
+#[inline(always)]
+fn both(a: &[MaybeNan<f64>], b: &[MaybeNan<f64>], k: usize) -> MaybeNan<f64>
+    requires { k < 8 }
+    ensures { result ≡ specs.both a.now b.now k }
+{
+    at(a, k) * at(b, k) + at(a, k + 8) * at(b, k + 8)
+}
+
+/// The sum of the 16 products, added up in the order that C has.
+fn dot(a: &[MaybeNan<f64>], b: &[MaybeNan<f64>]) -> MaybeNan<f64>
+    ensures { result ≡ specs.dot a.now b.now }
+{
+    ((both(a, b, 0) + both(a, b, 4)) + (both(a, b, 1) + both(a, b, 5))) + ((both(a, b, 2) + both(a, b, 6)) + (both(a, b, 3) + both(a, b, 7)))
+}
+
+/// What it expects of its inputs.
+fn ask(q: &Squares) -> MaybeNan<f64>
+    ensures { result ≡ specs.ask q.now }
+{
+    dot(&q.w, &q.x)
+}
+
+/// Row i of the products, times x, onto g.
+fn gained(g: &mut Vec<MaybeNan<f64>>, p: &[MaybeNan<f64>], i: usize, x: MaybeNan<f64>, used: usize)
+    requires { (i < 16) × (used ≤ 16) }
+    ensures { g.new ≡ specs.gained used g.old p.now i x }
+{
+    for k in 0..used {
+        let v = at(g, k) + at(p, i * 16 + k) * x;
+        put(g, k, v);
+    }
+}
+
+/// How much each input counts now. An input that is there for the first time knows nothing yet.
+fn gains(q: &mut Squares, used: usize) -> Vec<MaybeNan<f64>>
+    requires { used ≤ 16 }
+    ensures { (q.new, result) ≡ specs.gains used q.old }
+{
+    let mut g = zeros(16);
+    for i in 0..used {
+        let x = at(&q.x, i);
+        if at(&q.p, i * 17) == float(0) && x != float(0) {
+            put(&mut q.p, i * 17, whole(1000) / (x * x));
+        }
+        gained(&mut g, &q.p, i, x, used);
+    }
+    g
+}
+
+/// The weights, once each has moved by e times its gain.
+fn shifted(w: &mut Vec<MaybeNan<f64>>, g: &[MaybeNan<f64>], e: MaybeNan<f64>)
+    ensures { w.new ≡ specs.shifted 16 w.old g.now e }
+{
+    for k in 0..16usize {
+        let v = at(w, k) + at(g, k) * e;
+        put(w, k, v);
+    }
+}
+
+/// Row i of the products, once one more number is known.
+fn narrowed(p: &mut Vec<MaybeNan<f64>>, g: &[MaybeNan<f64>], i: usize, used: usize, up: MaybeNan<f64>, over: MaybeNan<f64>)
+    requires { (i < 16) × (used ≤ 16) }
+    ensures { p.new ≡ specs.narrowed used p.old g.now i up over }
+{
+    let by = at(g, i);
+    for k in 0..used {
+        let v = at(p, i * 16 + k) * up - at(g, k) * over * by;
+        put(p, i * 16 + k, v);
+    }
+}
+
+/// The inputs came to y. Only the first `used` of them were ever anything but 0.
+fn learn(q: &mut Squares, y: MaybeNan<f64>, used: usize)
+    requires { used ≤ 16 }
+    ensures { q.new ≡ specs.learn used q.old y }
+{
+    if q.n == 0 {
+        q.w = zeros(16);
+        q.p = zeros(256);
+    }
+    q.n = q.n.saturating_add(1);
+    let g = gains(q, used);
+    let d = float(KEEP) + dot(&q.x, &g);
+    let e = (y - ask(q)) / d;
+    if !(d > float(0)) || !(d < float(HUGE)) || !(e.abs() < float(HUGE)) {
+        q.n = 0;
+        return;
+    }
+    shifted(&mut q.w, &g, e);
+    let up = float(ONE) / float(KEEP);
+    let over = up / d;
+    for i in 0..used {
+        narrowed(&mut q.p, &g, i, used, up, over);
+    }
+}
+
+// ---- the forecasts
+
+fn unlearned() -> Squares
+    ensures { result ≡ specs.unlearned }
+{
+    Squares { p: zeros(256), w: zeros(16), x: zeros(16), n: 0 }
+}
+
+/// A place where no number was yet.
+pub fn empty() -> Spot
+    ensures { result ≡ specs.empty }
+{
+    Spot { sums: unlearned(), logs: unlearned(), v0: float(0), v1: float(0), v2: float(0), mean: float(0), err: vec![lists::float(0); 5], n: 0, wide: false }
+}
+
+/// A row that begins.
+pub fn fresh() -> Row
+    ensures { result ≡ specs.fresh }
+{
+    Row { change: zeros(14), log: zeros(14), n: 0 }
+}
+
+/// The inputs: two of the place itself, then those of the numbers before.
+fn inputs(a: MaybeNan<f64>, b: MaybeNan<f64>, l: &[MaybeNan<f64>]) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.inputs a b l.now }
+{
+    let mut x: Vec<MaybeNan<f64>> = Vec::new();
+    x.push(a);
+    x.push(b);
+    for k in 0..14usize {
+        x.push(at(l, k));
+    }
+    x
+}
+
+/// A forecast, unless it is far out.
+fn sane(v: MaybeNan<f64>, last: MaybeNan<f64>) -> MaybeNan<f64>
+    ensures { result ≡ specs.sane v last }
+{
+    if v.abs() < float(LARGE) { v } else { last }
+}
+
+/// What the logarithms say.
+fn grown(p: &Spot) -> MaybeNan<f64>
+    ensures { result ≡ specs.grown p.now }
+{
+    if p.logs.n > 2 && p.v0 != float(0) {
+        let y = ask(&p.logs);
+        if y.abs() <= whole(60) {
+            let v = exp(y);
+            return if p.v0 < float(0) { -v } else { v };
+        }
+    }
+    p.v0
+}
+
+/// The one of the five that has erred least, if it's clearly less.
+fn best_of(p: &Spot) -> usize
+    ensures value { result ≡ specs.best_of p.now }
+    ensures small { result < 5 }
+{
+    let mut best = 0;
+    if p.n > 3 {
+        for k in 1..5usize {
+            if single(&p.err, k) < single(&p.err, best) * lists::float(0x3f666666) { // 0.9
+                best = k;
+            }
+        }
+    }
+    best
+}
+
+fn next_to(p: &Spot, best: usize) -> usize
+    ensures value { result ≡ specs.next_to p.now best }
+    ensures small { result < 5 }
+{
+    let mut next = if best == 0 { 1 } else { 0 };
+    if p.n > 3 {
+        for k in 1..5usize {
+            if k != best && single(&p.err, k) < single(&p.err, next) {
+                next = k;
+            }
+        }
+    }
+    next
+}
+
+/// The forecasts for the number that comes at place p.
+pub fn say(p: &mut Spot, r: &Row) -> Said
+    ensures { (p.new, result) ≡ specs.say p.old r.now }
+{
+    p.sums.x = inputs(p.v0 - p.v1, p.mean - p.v0, &r.change);
+    p.logs.x = inputs(log(p.v0), float(ONE), &r.log);
+    let v0 = p.v0;
+    let line = whole(2) * v0 - p.v1;
+    let curve = whole(3) * v0 - whole(3) * p.v1 + p.v2;
+    let sum = if p.sums.n > 2 { v0 + ask(&p.sums) } else { v0 };
+    let say = vec![v0, sane(line, v0), sane(curve, v0), sane(sum, v0), sane(grown(p), v0)];
+    let best = best_of(p);
+    Said { say, best, next: next_to(p, best) }
+}
+
+/// l, with v in front of it. The last one is lost.
+fn pushed(v: MaybeNan<f64>, l: &[MaybeNan<f64>]) -> Vec<MaybeNan<f64>>
+    ensures { result ≡ specs.pushed v l.now }
+{
+    let mut out: Vec<MaybeNan<f64>> = Vec::new();
+    out.push(v);
+    for k in 0..13usize {
+        out.push(at(l, k));
+    }
+    out
+}
+
+pub fn push(r: &mut Row, change: MaybeNan<f64>, log: MaybeNan<f64>)
+    ensures { r.new ≡ specs.push r.old change log }
+{
+    r.change = pushed(change, &r.change);
+    r.log = pushed(log, &r.log);
+    r.n = r.n.saturating_add(1);
+}
+
+fn next(p: &mut Spot, r: &mut Row, change: MaybeNan<f64>, v: MaybeNan<f64>, log: MaybeNan<f64>)
+    ensures place { p.new ≡ specs.next p.old v }
+    ensures row { r.new ≡ specs.push r.old change log }
+{
+    let some = if p.n > 0 { (v - p.mean) * float(if p.n < 8 { QUARTER } else { SIXTEENTH }) } else { v };
+    p.mean = p.mean + some;
+    p.v2 = if p.n > 1 { p.v1 } else { v };
+    p.v1 = if p.n > 0 { p.v0 } else { v };
+    p.v0 = v;
+    if p.n < 1000 {
+        p.n += 1;
+    }
+    push(r, change, log);
+}
+
+/// The number at p was v, and no forecast was asked for.
+pub fn passed(p: &mut Spot, r: &mut Row, v: MaybeNan<f64>)
+    ensures { (p.new, r.new) ≡ specs.passed p.old r.old v }
+{
+    let change = if p.n > 0 { v - p.v0 } else { float(0) };
+    next(p, r, change, v, log(v));
+}
+
+/// How far off a forecast is now. Where another series begins, one jump doesn't count for all that follow.
+fn erred(err: MaybeNan<f32>, off: MaybeNan<f64>, n: u32) -> MaybeNan<f32>
+    ensures { result ≡ specs.erred err off n }
+{
+    let rate = if n < 2 {
+        lists::float(0x3f800000)
+    } else if n < 7 {
+        lists::float(0x3f800000) / lists::whole(n as i64)
+    } else {
+        lists::float(0x3e19999a) // 0.15
+    };
+    let t = shorter(if off < float(FAR) { off } else { float(FAR) });
+    let most = lists::whole(8) * err + lists::float(0x358637bd); // 1e-6
+    let t = if n > 8 && t > most { most } else { t };
+    err + (t - err) * rate
+}
+
+fn errors(p: &Spot, s: &Said, v: MaybeNan<f64>) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.errors p.now s.now v }
+{
+    let mut out: Vec<MaybeNan<f32>> = Vec::new();
+    for k in 0..5usize {
+        out.push(erred(single(&p.err, k), (v - at(&s.say, k)).abs(), p.n));
+    }
+    out
+}
+
+/// The number at p was v, and s had been said.
+pub fn seen(p: &mut Spot, r: &mut Row, s: &Said, v: MaybeNan<f64>)
+    ensures { (p.new, r.new) ≡ specs.seen p.old r.old s.now v }
+{
+    let y = if p.n > 0 { v - p.v0 } else { float(0) };
+    let log = log(v);
+    p.err = errors(p, s, v);
+    p.wide = p.wide || r.n > 6;
+    if p.n > 2 {
+        let used = if p.wide { 16 } else { 8 };
+        if p.n < 12 || y.abs() < whole(10) * (longer(single(&p.err, 0)) + float(HAIR)) {
+            learn(&mut p.sums, y, used);
+        }
+        if v != float(0) && p.v0 != float(0) {
+            learn(&mut p.logs, log, used);
+        }
+    }
+    next(p, r, y, v, log);
+}
+
+// ---- floats of 32 bits
+
+/// 10^i, as C has it.
+const TENS: [u64; 42] = [
+    0x3ff0000000000000, 0x4024000000000000, 0x4059000000000000, 0x408f400000000000, 0x40c3880000000000, 0x40f86a0000000000, 0x412e848000000000, 0x416312d000000000,
+    0x4197d78400000000, 0x41cdcd6500000000, 0x4202a05f20000000, 0x42374876e8000000, 0x426d1a94a2000000, 0x42a2309ce5400000, 0x42d6bcc41e900000, 0x430c6bf526340000,
+    0x4341c37937e08000, 0x4376345785d8a000, 0x43abc16d674ec800, 0x43e158e460913d00, 0x4415af1d78b58c40, 0x444b1ae4d6e2ef50, 0x4480f0cf064dd592, 0x44b52d02c7e14af6,
+    0x44ea784379d99db4, 0x45208b2a2c280291, 0x4554adf4b7320335, 0x4589d971e4fe8402, 0x45c027e72f1f1281, 0x45f431e0fae6d721, 0x46293e5939a08cea, 0x465f8def8808b024,
+    0x4693b8b5b5056e17, 0x46c8a6e32246c99c, 0x46fed09bead87c03, 0x4733426172c74d82, 0x476812f9cf7920e3, 0x479e17b84357691b, 0x47d2ced32a16a1b1, 0x48078287f49c4a1d,
+    0x483d6329f1c35ca5, 0x48725dfa371a19e7,
+];
+
+#[inline(always)]
+pub fn ten(i: usize) -> MaybeNan<f64>
+    ensures { result ≡ specs.ten i }
+{
+    float(lists::at64(&TENS, i))
+}
+
+/// The same as whole numbers.
+const POWERS: [u64; 20] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+    10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000,
+];
+
+/// 10^k, for k up to 19.
+fn tens(k: u32) -> u64
+    requires { k ≤ 19 }
+    ensures { result ≡ 10 ^ k }
+{
+    POWERS[k as usize]
+}
+
+/// 10^k, for k up to 21.
+fn power(k: u32) -> u128
+    requires { k ≤ 21 }
+    ensures { result ≡ 10 ^ k }
+{
+    if k > 19 { 10000000000000000000 * tens(k - 19) as u128 } else { tens(k) as u128 }
+}
+
+/// 2^k.
+fn two(k: u32) -> u128
+    requires { k ≤ 40 }
+    ensures { result ≡ 2 ^ k }
+{
+    1 << k
+}
+
+/// How many digits 0 are in front.
+fn led(digits: &[u8]) -> usize
+    ensures { (result ≡ specs.led digits.now) × (result ≤ length digits.now) }
+{
+    let mut i = 0;
+    'led: while i < digits.len() {
+        if digits[i] != 48 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The number that the digits from `from` on make.
+fn amount(digits: &[u8], from: usize) -> u64
+    ensures { result ≡ specs.amount digits.now from }
+{
+    let mut v: u64 = 0;
+    let mut i = from;
+    'amount: while i < digits.len() {
+        v = v.wrapping_mul(10).wrapping_add(digits[i] as u64).wrapping_sub(48);
+        i += 1;
+    }
+    v
+}
+
+/// A float: m times 2^(up - down).
+#[derive(Clone, Copy)]
+struct Parts {
+    m: u32,
+    up: u32,
+    down: u32,
+}
+
+/// The float of 32 bits that the digits begin, if it's neither too large nor too small.
+fn taken_apart(digits: &[u8], from: usize, whole_: usize) -> Option<Parts>
+    requires { (whole_ ≤ length digits.now) × (length digits.now ≤ 1000) }
+    ensures value { result ≡ specs.taken_apart digits.now from whole_ }
+    ensures fits { (p : types.Parts) → result ≡ Some p → specs.Fits p }
+{
+    let v = amount(digits, from).wrapping_mul(100).wrapping_add(49);
+    let f = shorter(FloatCast::cast(v) / ten(digits.len() - whole_ + 2)); // in the middle of what may follow
+    let bits = if f.is_nan() { 0x7fc00000 } else { f.to_bits() };
+    let e = bits / 8388608 % 256;
+    if e < 110 || e > 183 {
+        return None;
+    }
+    Some(Parts { m: bits % 8388608 + 8388608, up: e.saturating_sub(150), down: 150u32.saturating_sub(e) })
+}
+
+/// The number times 10^k, times 2^down.
+fn scaled(p: Parts, k: u32) -> u128
+    requires { (k ≤ 21) × specs.Fits p }
+    ensures { result ≡ specs.scaled p k }
+{
+    p.m as u128 * power(k) * two(p.up)
+}
+
+/// The number that x / unit, or q, is next to if its last digits, which `ten` cuts off, are 0. At the same distance, the even one.
+fn nearest(q: u64, ten: u64, x: u128, unit: u128) -> u128
+    requires { (0 < ten) × (ten ≤ 100000000) × (0 < unit) × (unit ≤ 2 ^ 40) }
+    ensures value { result ≡ specs.nearest q ten x unit }
+    ensures close { result * ten ≤ q + ten }
+{
+    let c = q / ten;
+    let rest = (q % ten) as u128 * unit + x % unit;
+    let middle = ten as u128 * unit;
+    let up = rest * 2 > middle || (rest * 2 == middle && c % 2 == 1);
+    if up { c as u128 + 1 } else { c as u128 }
+}
+
+/// Whether y lies further from x than another double would.
+fn beyond(y: u128, x: u128, half: u128, whole_: bool) -> bool
+    ensures { result ≡ specs.beyond y x half whole_ }
+{
+    let off = if y > x { y - x } else { x - y };
+    let most = if whole_ && y < x { half / 2 } else { half };
+    off > most
+}
+
+/// Its digits as a whole number, and how many: the fewest that give the same double.
+fn fewest(p: Parts, k: u32, x: u128) -> (u64, u32)
+    requires { (k ≤ 21) × specs.Fits p }
+    ensures value { result ≡ specs.fewest p k x }
+    ensures few { result.1 ≤ 17 }
+{
+    let unit = two(p.down);
+    let q = (x / unit % 18446744073709551616) as u64;
+    let half = power(k) * two(p.up) / 1073741824; // of the distance to the next double
+    let mut best = (q, 17);
+    let mut j: u32 = 0;
+    'fewest: while j <= 8 {
+        let ten = tens(j);
+        let c = nearest(q, ten, x, unit);
+        if j > 0 && beyond(c * ten as u128 * unit, x, half, p.m == 8388608) {
+            return best;
+        }
+        best = ((c % 18446744073709551616) as u64, 17 - j);
+        j += 1;
+    }
+    best
+}
+
+/// The digits of v, d of them, the first one highest, and as many zeros in front as `size` asks for.
+fn laid(v: u64, size: usize) -> Vec<u8>
+    ensures { result ≡ specs.laid size v }
+{
+    let mut out: Vec<u8> = vec![0; size];
+    let mut v = v;
+    let mut i = size;
+    'laid: while i > 0 {
+        i -= 1;
+        lists::put8(&mut out, i, (v % 10) as u8);
+        v = v / 10;
+    }
+    out
+}
+
+/// How many powers of 10 make 17 digits of it, if there were k too many or too few by one.
+fn fitted(q: u64, k: u32) -> Option<u32>
+    requires { k ≤ 21 }
+    ensures value { result ≡ specs.fitted q k }
+    ensures small { (j : ℕ) → result ≡ Some j → j ≤ 21 }
+{
+    if q >= 100000000000000000 {
+        if k == 0 { None } else { Some(k - 1) }
+    } else if q < 10000000000000000 {
+        if k == 21 { None } else { Some(k + 1) }
+    } else {
+        Some(k)
+    }
+}
+
+/// v and how many digits it has, without the zeros at its end.
+fn trimmed(v: u64, d: u32) -> (u64, u32)
+    ensures value { result ≡ specs.trimmed d v }
+    ensures few { result.1 ≤ d }
+{
+    let mut v = v;
+    let mut d = d;
+    'trimming: while d > 0 && v % 10 == 0 {
+        v = v / 10;
+        d -= 1;
+    }
+    (v, d)
+}
+
+/// Whether the digits from `before` on are how `out` begins.
+fn follows(out: &[u8], digits: &[u8], before: usize) -> bool
+    requires { before ≤ length digits.now }
+    ensures { result ≡ specs.follows out.now (drop before digits.now) }
+{
+    let mut i = 0;
+    'checking: while i < digits.len() - before {
+        if i >= out.len() || out[i] as u32 + 48 != digits[before + i] as u32 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The digits after the point of the float p, whose 17 digits are its product with 10^k.
+fn after_point(p: Parts, k: u32) -> Vec<u8>
+    requires { (k ≤ 21) × specs.Fits p }
+    ensures { result ≡ specs.after_point p k }
+{
+    let (best, d) = fewest(p, k, scaled(p, k));
+    let more = best >= tens(d);
+    let (v, d) = trimmed(if more { best / 10 } else { best }, d);
+    let high: u32 = if more { 18 } else { 17 }; // k less than that stand before the point
+    if high + 3 < k || high >= d + k || high > 17 + k {
+        return Vec::new();
+    }
+    laid(v, (d + k - high) as usize)
+}
+
+/// A float of 32 bits is often written with 12 to 17 digits, and the first 9 of them settle it: the others follow. Given the digits so far, of
+/// which `before` stand before the point, all digits after the point, or none if they can't be such a float's.
+pub fn settled(digits: &[u8], before: usize) -> Vec<u8>
+    requires { (before ≤ length digits.now) × (length digits.now ≤ 1000) }
+    ensures { result ≡ specs.settled digits.now before }
+{
+    let n = digits.len();
+    let first = led(digits);
+    if n - first > 17 || n - before > 20 || first == n || before > first + 17 || first > before + 4 {
+        return Vec::new();
+    }
+    let p = match taken_apart(digits, first, before) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let k = (17 + first - before) as u32;
+    let k = match fitted((scaled(p, k) / two(p.down) % 18446744073709551616) as u64, k) {
+        Some(k) => k,
+        None => return Vec::new(),
+    };
+    let out = after_point(p, k);
+    if follows(&out, digits, before) { out } else { Vec::new() }
+}

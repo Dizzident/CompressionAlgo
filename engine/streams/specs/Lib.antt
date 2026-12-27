@@ -1,0 +1,474 @@
+-- A stream of deflate from its text and from notes, as a tree of what is read.
+
+pub mod Headers
+pub mod Reaching
+pub mod Theorems
+pub mod Tokens
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.chains.specs as chains
+use Rattle.cheapest.specs as cheapest
+use Rattle.choices.specs as choices
+use Rattle.prefix.specs as prefix
+from Rattle.choices.specs use Place, Read, Tree, bind, done, walk, walk-bind, walk-done
+from Rattle.lists.specs use get
+from Rattle.prefix.types use Bits, DISTANCE, DISTANCE_EXTRA, ORDER
+from RattleGenerated.Prelude use None, Option, Some
+from Rattle.streams.types use Habits, Codes as Code, Course, Header, Least, Notes, Packer, Quick, Runs, Written
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length as size_of, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- who foretells
+
+abbrev pub packer : ℕ → ℕ → Packer
+packer mode how = cond (ltb mode 10) (Quick (chains.fresh mode how)) (Least (cheapest.fresh mode))
+
+abbrev pub kind : Packer → ℕ
+kind (Quick c) = 0
+kind (Least c) = 1
+
+abbrev pub next : Packer → List ℕ → ℕ → Packer × ℕ
+next (Quick c) t p = let r = chains.next c t p in (Quick r.0, r.1)
+next (Least c) t p = (Least c, cheapest.next c p)
+
+abbrev pub nearest : Packer → List ℕ → ℕ → ℕ → Packer × ℕ
+nearest (Quick c) t p l = let r = chains.nearest c t p l in (Quick r.0, r.1)
+nearest (Least c) t p l = (Least c, cheapest.nearest c t p l)
+
+abbrev pub took : Packer → List ℕ → ℕ → ℕ → Bool → Packer
+took (Quick c) t p l right = Quick (chains.took c t p l right)
+took (Least c) t p l right = Least c
+
+abbrev pub look : Packer → List ℕ → ℕ → ℕ → List ℕ → List ℕ → Packer
+look (Quick c) t p end near far = Quick c
+look (Least c) t p end near far = Least (cheapest.block c t p end near far)
+
+-- ---- notes
+
+abbrev pub plain : List ℕ × List ℕ
+plain = (((replicate 144 8 ++ replicate 112 9) ++ replicate 24 7) ++ replicate 8 8, replicate 32 5)
+
+abbrev pub skip : Packer → List ℕ → ℕ → ℕ → Packer
+skip (Quick c) t p end = Quick (chains.skip c)
+skip (Least c) t p end = Least (cheapest.block c t p end plain.0 plain.1)
+
+abbrev pub notes : Notes
+notes = record { counters = replicate 512 60000 ++ replicate 2790 32768; was = (replicate 144 8 ++ replicate 144 9) ++ replicate 32 5; missed = 0 }
+
+abbrev pub noted : Notes → List ℕ → Notes
+noted m counters = record { counters = counters; was = m.was; missed = m.missed }
+
+unfoldable pub ask : ℕ → ℕ → Notes → Tree (Bool × Notes)
+ask i rate m = bind (choices.counted i rate m.counters) (λ (r : Bool × List ℕ). done (r.0, noted m r.1))
+
+unfoldable pub climb : ℕ → ℕ → ℕ → Notes → Tree (ℕ × Notes)
+climb base n rate m = bind (choices.climb n base rate 1 m.counters) (λ (r : ℕ × List ℕ). done (r.0, noted m r.1))
+
+unfoldable pub bits : ℕ → ℕ → Tree ℕ
+bits first n = choices.even n first
+
+abbrev pub flag : ℕ → Notes → Tree (Bool × Notes)
+flag i m = ask (2116 + i) 4 m
+
+abbrev pub number : ℕ → Notes → Tree (ℕ × Notes)
+number ctx m = bind (climb (1604 + ctx * 64) 6 4 m) (λ (k : ℕ × Notes). cond (eqb (k.0 - 64) 0) (done (0, k.1)) (bind (bits 1 (k.0 - 64 - 1)) (λ v. done (v, k.1))))
+
+-- Which packer made the next stream, and what tells one of LZW besides its text.
+unfoldable pub mode : ℕ → Notes → Tree (ℕ × Notes)
+mode last m = bind (flag 11 m) (λ (a : Bool × Notes). cond a.0 (done (last, a.1)) (bind (climb 2132 4 4 a.1) (λ (b : ℕ × Notes). done (b.0 % 16, b.1))))
+
+unfoldable pub habits : Notes → Tree (Habits × Notes)
+habits m =
+    bind (number 6 m)
+      (λ (a : ℕ × Notes).
+        bind (number 7 a.1)
+          (λ (b : ℕ × Notes).
+            bind (number 7 b.1)
+              (λ (c : ℕ × Notes). bind (flag 12 c.1) (λ (d : Bool × Notes). done (record { size = a.0; every = b.0; less = c.0; spare = d.0 }, d.1)))))
+
+-- ---- tokens
+
+abbrev pub lengths : ℕ → ℕ → Notes → Tree (ℕ × Notes)
+lengths kind long m = bind (climb (580 + kind * 512 + long * 256) 8 4 m) (λ (r : ℕ × Notes). done (r.0 - 253, r.1))
+
+abbrev pub length : ℕ → ℕ → Notes → Tree (ℕ × Notes)
+length kind long m = cond (ltb 0 long) (bind (ask (512 + kind) 4 m) (λ (r : Bool × Notes). cond r.0 (done (0, r.1)) (lengths kind long r.1))) (lengths kind long m)
+
+abbrev pub up_to_29 : ℕ → ℕ
+up_to_29 z = cond (ltb 29 z) 29 z
+
+abbrev pub distance : ℕ → Notes → Tree (ℕ × Notes)
+distance kind m =
+    bind (climb (516 + kind * 32) 5 4 m)
+      (λ (r : ℕ × Notes).
+        let z = up_to_29 (r.0 - 32) in bind (bits 0 (get DISTANCE_EXTRA z % 16)) (λ x. done ((get DISTANCE z + 65535 + x % 65536) % 65536, r.1)))
+
+abbrev pub match_of : ℕ → ℕ → ℕ
+match_of l d = l % 65536 * 65536 + d % 65536
+
+abbrev pub Next : Type 0
+Next = ℕ × Notes × Packer
+
+abbrev pub farther : ℕ → ℕ → Notes → Packer → Tree Next
+farther kind l m k = bind (distance kind m) (λ (r : ℕ × Notes). done (match_of l r.0, r.1, k))
+
+abbrev pub other : List ℕ → ℕ → ℕ → Notes → Packer → Tree Next
+other t p long m k =
+    bind (length (kind k) long m)
+      (λ (l : ℕ × Notes).
+        let near = nearest k t p l.0 in
+        cond (eqb l.0 0) (done (get t p, l.1, k))
+          (cond (leb (size_of t) p || ltb (size_of t - p) l.0) (done (4294967295, l.1, k))
+            (cond (ltb 0 near.1) (bind (ask (514 + kind k) 4 l.1) (λ (r : Bool × Notes). cond r.0 (done (match_of l.0 (near.1 - 1), r.1, near.0)) (farther (kind k) l.0 r.1 near.0)))
+              (farther (kind k) l.0 l.1 near.0))))
+
+abbrev pub proper : ℕ → ℕ → ℕ → Bool
+proper e p size = ltb e 65536 || (((leb (e / 65536) 258 && ltb (e % 65536) 32768) && ltb p size) && leb (e / 65536) (size - p))
+
+abbrev pub missing : Notes → Bool → Notes
+missing m right = record { counters = m.counters; was = m.was; missed = m.missed % 64 * 2 + cond right 0 1 }
+
+abbrev pub right : ℕ → ℕ → Notes → Tree (Bool × Notes)
+right kind long m = bind (ask (kind * 256 + m.missed % 64 * 2 + long) 5 m) (λ (r : Bool × Notes). done (r.0, missing r.1 r.0))
+
+abbrev pub is_long : ℕ → ℕ
+is_long e = cond (ltb e 65536) 0 1
+
+abbrev pub token : List ℕ → ℕ → ℕ → Notes → Packer → Tree Next
+token t p e m k =
+    bind (right (kind k) (is_long e) m) (λ (r : Bool × Notes). cond r.0 (done (cond (proper e p (size_of t)) e 4294967295, r.1, k)) (other t p (is_long e) r.1 k))
+
+-- ---- the tokens of a block
+
+abbrev pub Now : Type 0
+Now = Notes × Packer × Course
+
+abbrev pub looking : Course → ℕ → ℕ
+looking c end = cond (ltb c.p end && ltb 262144 (end - c.p)) (c.p + 262144) end
+
+abbrev pub long : ℕ → ℕ
+long t = cond (ltb t 65536) 1 (t / 65536)
+
+-- After token t, of which e was foretold.
+abbrev pub after : List ℕ → ℕ → Course → ℕ → ℕ → Notes → Packer → Now
+after t seen c e token m k =
+    cond ((eqb token 4294967295 || leb (size_of t) c.p) || ltb (size_of t - c.p) (long token))
+      (m, k, record { tokens = c.tokens; p = c.p; seen = seen; fine = false })
+      (m, took k t c.p (long token) (eqb token e), record { tokens = c.tokens ++ [ token ]; p = c.p + long token; seen = seen; fine = c.fine })
+
+abbrev pub stepping : List ℕ → ℕ → Notes → Packer → Course → Tree Now
+stepping t seen m k c = let e = next k t c.p in bind (token t c.p e.1 m e.0) (λ (r : Next). done (after t seen c e.1 r.0 r.1 r.2))
+
+abbrev pub step : List ℕ → ℕ → List ℕ → List ℕ → Notes → Packer → Course → Tree Now
+step t end near far m k c = cond (leb c.seen c.p) (stepping t (looking c end) m (look k t c.p (looking c end) near far) c) (stepping t c.seen m k c)
+
+abbrev pub tokens : ℕ → List ℕ → ℕ → List ℕ → List ℕ → Notes → Packer → Course → Tree Now
+tokens zero t end near far m k c = done (m, k, c)
+tokens (suc f) t end near far m k c = cond (leb end c.p || not c.fine) (done (m, k, c)) (bind (step t end near far m k c) (λ (r : Now). tokens f t end near far r.0 r.1 r.2))
+
+pub tokens-next : (f g : ℕ) (t : List ℕ) (end : ℕ) (near far : List ℕ) (m : Notes) (k : Packer) (c : Course) (s0 s1 : Place) (r : Now) → f ≡ suc g → c.p < end → c.fine ≡ true →
+    walk (step t end near far m k c) s0 ≡ record { value = r; place = s1 } → walk (tokens f t end near far m k c) s0 ≡ walk (tokens g t end near far r.0 r.1 r.2) s1
+tokens-next f g t end near far m k c s0 s1 r e lt fine h =
+    let on : (leb end c.p || not c.fine) ≡ false = grind (lt, fine) in
+    let rest : Now → Tree Now = λ (r : Now). tokens g t end near far r.0 r.1 r.2 in
+    let body : Tree Now = bind (step t end near far m k c) rest in
+    ap (λ f. walk (tokens f t end near far m k c) s0) e ∙ ap (λ b. walk (cond b (done (m, k, c)) body) s0) on ∙ walk-bind (step t end near far m k c) rest s0
+      ∙ ap (λ (r : Read Now). walk (rest r.value) r.place) h
+
+-- ---- the lengths of the codes
+
+abbrev pub lengths_of : ℕ → ℕ → ℕ → Notes → List ℕ → Tree (List ℕ × Notes)
+lengths_of zero far count m to = done (to, m)
+lengths_of (suc f) far count m to =
+    bind (climb (2182 + (far * 17 + get m.was (far * 288 + (count - suc f))) * 32) 4 4 m) (λ (r : ℕ × Notes). lengths_of f far count r.1 (to ++ [ (r.0 - 16) % 256 ]))
+
+abbrev pub Codes : Type 0
+Codes = List ℕ × List ℕ × Notes
+
+abbrev pub code_lengths : Notes → Tree Codes
+code_lengths m =
+    bind (number 0 m)
+      (λ (a : ℕ × Notes).
+        bind (number 1 a.1)
+          (λ (b : ℕ × Notes).
+            let nl = cond (ltb a.0 29) (a.0 + 257) 286 in
+            let nd = cond (ltb b.0 29) (b.0 + 1) 30 in
+            bind (lengths_of nl 0 nl b.1 []) (λ (near : List ℕ × Notes). bind (lengths_of nd 1 nd near.1 []) (λ (far : List ℕ × Notes). done (near.0, far.0, far.1)))))
+
+abbrev pub copied : List ℕ → List ℕ → ℕ → List ℕ
+copied to [] at = to
+copied to (x ∷ l) at = copied (set to at x) l (at + 1)
+
+abbrev pub remember : Notes → List ℕ → List ℕ → Notes
+remember m near far = record { counters = m.counters; was = copied (copied (replicate 320 0) near 0) far 288; missed = m.missed }
+
+abbrev pub more : List ℕ → ℕ → List ℕ
+more to i = set to i ((get to i + 1) % 4294967296)
+
+abbrev pub tally : List ℕ → List ℕ → List ℕ → List ℕ × List ℕ
+tally [] near far = (near, far)
+tally (t ∷ tokens) near far =
+    cond (ltb t 65536) (tally tokens (more near t) far) (tally tokens (more near (257 + prefix.length_slot (t / 65536))) (more far (prefix.distance_slot (t % 65536))))
+
+abbrev pub fitted : List ℕ → List ℕ × List ℕ
+fitted tokens =
+    let c = tally tokens (replicate 286 0) (replicate 30 0) in
+    let one = prefix.huffman (set c.0 256 1) 15 in let two = prefix.huffman c.1 15 in (take one.1 one.0, take two.1 two.0)
+
+-- ---- headers
+
+abbrev pub run_at : List ℕ → ℕ → ℕ → ℕ × ℕ
+run_at all at limit = cond (leb limit at || ltb (size_of all) limit) (0, 0) (prefix.run (cond (ltb 0 at) (get all (at - 1)) 256) (drop at (take limit all)))
+
+abbrev pub extra : ℕ → ℕ
+extra kind = cond (eqb kind 0) 0 (cond (eqb kind 1) 2 (cond (eqb kind 2) 3 7))
+
+abbrev pub Run : Type 0
+Run = ℕ × ℕ × Notes
+
+abbrev pub other_run : ℕ → ℕ → Notes → Tree Run
+other_run e x m =
+    bind (climb (2150 + cond (ltb e 16) 0 ((e - 15) % 4) * 4) 2 4 m)
+      (λ (k : ℕ × Notes). bind (bits 0 (extra (k.0 - 4))) (λ r. done (cond (eqb (k.0 - 4) 0) x (15 + (k.0 - 4)), cond (eqb (k.0 - 4) 0) 0 (r % 256), k.1)))
+
+abbrev pub meant : List ℕ → ℕ → ℕ → ℕ
+meant all at op = cond (ltb op 16) op (cond (eqb op 16) (get all (at - 1)) 0)
+
+abbrev pub says : List ℕ → ℕ → ℕ × ℕ → Bool
+says all at op = cond (leb (size_of all) at || (eqb op.0 16 && eqb at 0)) false (eqb (prefix.same (meant all at op.0) (prefix.said op) (drop at all)) (prefix.said op))
+
+abbrev pub went : List ℕ → Runs → Bool → ℕ × ℕ → Runs
+went all r left op =
+    cond (says all r.at op) (record { ops = r.ops ++ [ op ]; at = r.at % 65536 + prefix.said op; left = left; fine = r.fine })
+      (record { ops = r.ops; at = r.at; left = r.left; fine = false })
+
+abbrev pub next_run : List ℕ → ℕ → Bool → Notes → Runs → Tree (Notes × Runs)
+next_run all border over m r =
+    let e = run_at all r.at (cond (over || leb border r.at) (size_of all) border) in
+    bind (flag (cond r.left 33 32) m)
+      (λ (a : Bool × Notes). cond a.0 (bind (other_run e.0 (get all r.at) a.1) (λ (o : Run). done (o.2, went all r true (o.0, o.1)))) (done (a.1, went all r false e)))
+
+abbrev pub noted_runs : ℕ → List ℕ → ℕ → Bool → Notes → Runs → Tree (Notes × Runs)
+noted_runs zero all border over m r = done (m, r)
+noted_runs (suc f) all border over m r =
+    cond (leb (size_of all) r.at || not r.fine) (done (m, r)) (bind (next_run all border over m r) (λ (n : Notes × Runs). noted_runs f all border over n.0 n.1))
+
+pub runs-next : (f g : ℕ) (all : List ℕ) (border : ℕ) (over : Bool) (m : Notes) (r : Runs) (s0 s1 : Place) (n : Notes × Runs) → f ≡ suc g → (leb (size_of all) r.at || not r.fine) ≡ false →
+    walk (next_run all border over m r) s0 ≡ record { value = n; place = s1 } → walk (noted_runs f all border over m r) s0 ≡ walk (noted_runs g all border over n.0 n.1) s1
+runs-next f g all border over m r s0 s1 n e on h =
+    let rest : Notes × Runs → Tree (Notes × Runs) = λ (n : Notes × Runs). noted_runs g all border over n.0 n.1 in
+    let body : Tree (Notes × Runs) = bind (next_run all border over m r) rest in
+    ap (λ f. walk (noted_runs f all border over m r) s0) e ∙ ap (λ b. walk (cond b (done (m, r)) body) s0) on ∙ walk-bind (next_run all border over m r) rest s0
+      ∙ ap (λ (r : Read (Notes × Runs)). walk (rest r.value) r.place) h
+
+abbrev pub no_runs : List (ℕ × ℕ) → Runs
+no_runs ops = record { ops = ops; at = 0; left = false; fine = true }
+
+abbrev pub usual : List ℕ → List ℕ → List (ℕ × ℕ)
+usual near far = prefix.runs (size_of near) 256 near ++ prefix.runs (size_of far) 256 far
+
+abbrev pub all_runs : List ℕ → List ℕ → Notes → Tree (Notes × Runs)
+all_runs near far m =
+    bind (flag 13 m)
+      (λ (a : Bool × Notes).
+        cond a.0 (done (a.1, no_runs (usual near far)))
+          (bind (flag 14 a.1) (λ (b : Bool × Notes). noted_runs (size_of (near ++ far)) (near ++ far) (size_of near) b.0 b.1 (no_runs []))))
+
+abbrev pub symbols : List (ℕ × ℕ) → List ℕ → List ℕ
+symbols [] to = to
+symbols (op ∷ ops) to = symbols ops (more to op.0)
+
+abbrev pub needed : ℕ → List ℕ → ℕ
+needed zero own = 4
+needed (suc f) own = cond (ltb 0 (get own (get ORDER (suc f + 3)))) (suc f + 4) (needed f own)
+
+abbrev pub own_lengths : ℕ → ℕ → Notes → List ℕ → Tree (Notes × List ℕ)
+own_lengths zero sent m own = done (m, own)
+own_lengths (suc f) sent m own = bind (climb 3270 3 5 m) (λ (l : ℕ × Notes). own_lengths f sent l.1 (set own (get ORDER (sent - suc f)) ((l.0 - 8) % 256)))
+
+abbrev pub own_count : Notes → Tree (ℕ × Notes)
+own_count m =
+    bind (flag 19 m)
+      (λ (a : Bool × Notes).
+        bind (flag 18 a.1)
+          (λ (b : Bool × Notes).
+            bind (flag 17 b.1)
+              (λ (c : Bool × Notes). bind (flag 16 c.1) (λ (d : Bool × Notes). done (4 + cond a.0 8 0 + cond b.0 4 0 + cond c.0 2 0 + cond d.0 1 0, d.1)))))
+
+abbrev pub fitting : Runs → Header
+fitting r = let own = (prefix.huffman (symbols r.ops (replicate 19 0)) 7).0 in record { own = own; sent = needed 15 own; ops = r.ops; fine = r.fine }
+
+abbrev pub header : List ℕ → List ℕ → Notes → Tree (Notes × Header)
+header near far m =
+    bind (all_runs near far m)
+      (λ (r : Notes × Runs).
+        bind (flag 8 r.0)
+          (λ (a : Bool × Notes).
+            cond a.0 (done (a.1, fitting r.1))
+              (bind (own_count a.1)
+                (λ (n : ℕ × Notes).
+                  bind (own_lengths n.0 n.0 n.1 (replicate 19 0)) (λ (o : Notes × List ℕ). done (o.0, record { own = o.1; sent = n.0; ops = r.1.ops; fine = r.1.fine }))))))
+
+-- ---- blocks
+
+abbrev pub coding : List ℕ → List ℕ → Code
+coding near far = record { near = near; far = far }
+
+abbrev pub wrote : Written → Bits → Bool → Written
+wrote w bits fine = record { bits = bits; p = w.p; fine = w.fine && fine; ended = w.ended }
+
+abbrev pub W : Type 0
+W = Notes × Written
+
+abbrev pub headed : Code → Notes → Written → Tree W
+headed c m w =
+    bind (header c.near c.far m) (λ (h : Notes × Header). done (remember h.0 c.near c.far, wrote w (prefix.head w.bits (size_of c.near) (size_of c.far) h.1.own h.1.sent h.1.ops) h.1.fine))
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb a b) a b
+
+abbrev pub extent_said : ℕ → ℕ → Bool → Notes → Tree (ℕ × ℕ × Notes)
+extent_said p size opt m =
+    bind (flag 5 m)
+      (λ (a : Bool × Notes).
+        cond a.0 (done (size, size, a.1))
+          (bind (number 3 a.1) (λ (v : ℕ × Notes). done (cond opt size (least v.0 (size - p)), cond opt (p + least v.0 (size - p)) size, v.1))))
+
+abbrev pub extent : ℕ → ℕ → Bool → Notes → Tree (ℕ × ℕ × Notes)
+extent p size opt m = cond opt (extent_said p size opt m) (bind (flag 4 m) (λ (a : Bool × Notes). cond a.0 (done (16383, size, a.1)) (extent_said p size opt a.1)))
+
+abbrev pub WC : Type 0
+WC = Notes × Written × Code
+
+abbrev pub with_header : List ℕ → List ℕ → Notes → Written → Tree WC
+with_header near far m w = bind (headed (coding near far) m w) (λ (h : W). done (h.0, h.1, coding near far))
+
+abbrev pub codes_before : Bool → Notes → Written → Tree WC
+codes_before own m w = cond own (bind (code_lengths m) (λ (c : Codes). with_header c.0 c.1 c.2 w)) (done (m, w, coding plain.0 plain.1))
+
+abbrev pub codes_after : List ℕ → Notes → Written → Tree WC
+codes_after tokens m w =
+    bind (flag 7 m)
+      (λ (a : Bool × Notes). cond a.0 (with_header (fitted tokens).0 (fitted tokens).1 a.1 w) (bind (code_lengths a.1) (λ (c : Codes). with_header c.0 c.1 c.2 w)))
+
+abbrev pub read_tokens : ℕ → List ℕ → Code → Notes → Packer → Tree Now
+read_tokens p t c m k =
+    let opt = eqb (kind k) 1 in
+    bind (extent p (size_of t) opt m)
+      (λ (e : ℕ × ℕ × Notes). tokens e.0 t e.1 c.near c.far e.2 k (record { tokens = []; p = p; seen = cond opt p 1152921504606846976; fine = true }))
+
+abbrev pub written : Written → Code → Course → Bool → Bool → ℕ → Written
+written w codes c last cut room =
+    let b = prefix.body w.bits codes.near codes.far c.tokens (not cut) room in
+    record { bits = b; p = c.p; fine = (w.fine && c.fine) && leb (size_of b.out) room; ended = last || cut }
+
+abbrev pub WK : Type 0
+WK = Notes × Packer × Written
+
+abbrev pub start : Written → Bool → ℕ → Written
+start w last type = record { bits = prefix.put w.bits (cond last 1 0 + type) 3; p = w.p; fine = w.fine; ended = w.ended }
+
+abbrev pub cutting : ℕ → ℕ → Notes → Tree (Bool × Notes)
+cutting p size m = cond (leb size p) (flag 6 m) (done (false, m))
+
+abbrev pub early : List ℕ → Bool → Bool → ℕ → Notes → Packer → Written → Tree WK
+early t last own room m k w =
+    bind (codes_before own m w)
+      (λ (c : WC).
+        bind (read_tokens c.1.p t c.2 c.0 k)
+          (λ (r : Now). bind (cutting r.2.p (size_of t) r.0) (λ (cut : Bool × Notes). done (cut.1, r.1, written c.1 c.2 r.2 last cut.0 room))))
+
+abbrev pub late : List ℕ → Bool → ℕ → Notes → Packer → Written → Tree WK
+late t last room m k w =
+    bind (read_tokens w.p t (coding [] []) m k)
+      (λ (r : Now).
+        bind (cutting r.2.p (size_of t) r.0) (λ (cut : Bool × Notes). bind (codes_after r.2.tokens cut.1 w) (λ (c : WC). done (c.0, r.1, written c.1 c.2 r.2 last cut.0 room))))
+
+abbrev pub stored_bits : Bits → Bool → ℕ → Bits
+stored_bits b last l = prefix.put (prefix.fill (prefix.put b (cond last 1 0) 3)) (l + (65535 - l) * 65536) 32
+
+abbrev pub joined : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+joined out t p l = cond (ltb 0 l && leb (p + l) (size_of t)) (out ++ drop p (take (p + l) t)) out
+
+abbrev pub adding : Bits → List ℕ → ℕ → ℕ → Bits
+adding b t p l = record { out = joined b.out t p l; waiting = b.waiting; count = b.count }
+
+abbrev pub storing : List ℕ → Bool → ℕ → ℕ → Notes → Packer → Written → WK
+storing t last room n m k w =
+    let l = least n (size_of t - w.p) in
+    let b = adding (stored_bits w.bits last l) t w.p l in
+    cond (ltb 65535 n || ltb 65535 l) (m, k, record { bits = w.bits; p = w.p; fine = false; ended = w.ended })
+      (m, skip k t w.p (w.p + l), record { bits = b; p = w.p + l; fine = w.fine && leb (size_of b.out) room; ended = last })
+
+abbrev pub stored : List ℕ → Bool → ℕ → Notes → Packer → Written → Tree WK
+stored t last room m k w = bind (number 2 m) (λ (n : ℕ × Notes). done (storing t last room n.0 n.1 k w))
+
+abbrev pub of_kind : List ℕ → Bool → Bool → Bool → ℕ → Notes → Packer → Written → Tree WK
+of_kind t last own common room m k w =
+    cond (own || common) (cond (own && eqb (kind k) 0) (late t last room m k (start w last (cond own 4 2))) (early t last own room m k (start w last (cond own 4 2))))
+      (stored t last room m k w)
+
+abbrev pub ending : Written → Written
+ending w = record { bits = w.bits; p = w.p; fine = w.fine; ended = true }
+
+abbrev pub going : ℕ → Notes → Written → Tree W
+going size m w = cond (not w.ended && leb size w.p) (bind (flag 9 m) (λ (a : Bool × Notes). done (a.1, cond a.0 w (ending w)))) (done (m, w))
+
+abbrev pub Opening : Type 0
+Opening = Bool × Bool × Bool × Notes
+
+abbrev pub common_type : Bool → Notes → Tree (Bool × Notes)
+common_type own m = cond own (done (false, m)) (flag 1 m)
+
+abbrev pub opening : Bool → Notes → Tree Opening
+opening there m =
+    bind (flag 0 m)
+      (λ (own : Bool × Notes).
+        bind (common_type own.0 own.1) (λ (common : Bool × Notes). bind (flag (cond there 3 2) common.1) (λ (last : Bool × Notes). done (own.0, common.0, last.0, last.1))))
+
+unfoldable pub block : List ℕ → ℕ → Notes → Packer → Written → Tree WK
+block t room m k w =
+    bind (opening (ltb w.p (size_of t)) m)
+      (λ (o : Opening).
+        bind (of_kind t o.2 o.0 o.1 room o.3 k w) (λ (r : WK). bind (going (size_of t) r.0 r.2) (λ (e : W). done (e.0, r.1, e.1))))
+
+abbrev pub over : List ℕ → Written → Bool
+over t w = (w.ended || not w.fine) || ltb (size_of t) w.p
+
+abbrev pub blocks : ℕ → List ℕ → ℕ → Notes → Packer → Written → Tree WK
+blocks zero t room m k w = done (m, k, w)
+blocks (suc f) t room m k w = cond (over t w) (done (m, k, w)) (bind (block t room m k w) (λ (r : WK). blocks f t room r.0 r.1 r.2))
+
+pub blocks-next : (f g : ℕ) (t : List ℕ) (room : ℕ) (m : Notes) (k : Packer) (w : Written) (s0 s1 : Place) (r : WK) → f ≡ suc g → over t w ≡ false →
+    walk (block t room m k w) s0 ≡ record { value = r; place = s1 } → walk (blocks f t room m k w) s0 ≡ walk (blocks g t room r.0 r.1 r.2) s1
+blocks-next f g t room m k w s0 s1 r e on h =
+    let rest : WK → Tree WK = λ (r : WK). blocks g t room r.0 r.1 r.2 in
+    let body : Tree WK = bind (block t room m k w) rest in
+    ap (λ f. walk (blocks f t room m k w) s0) e ∙ ap (λ b. walk (cond b (done (m, k, w)) body) s0) on ∙ walk-bind (block t room m k w) rest s0
+      ∙ ap (λ (r : Read WK). walk (rest r.value) r.place) h
+
+abbrev pub filled : Written → ℕ → Written
+filled w v = record { bits = prefix.fill (prefix.put w.bits (v % 256) (prefix.spare w.bits)); p = w.p; fine = w.fine; ended = w.ended }
+
+abbrev pub last_bits : Notes → Written → Tree W
+last_bits m w =
+    let n = prefix.spare w.bits in
+    cond (ltb 0 n) (bind (flag 10 m) (λ (a : Bool × Notes). cond a.0 (bind (bits 0 (n % 8)) (λ v. done (a.1, filled w v))) (done (a.1, filled w 0))))
+      (done (m, record { bits = prefix.fill w.bits; p = w.p; fine = w.fine; ended = w.ended }))
+
+abbrev pub blank : Written
+blank = record { bits = record { out = []; waiting = 0; count = 0 }; p = 0; fine = true; ended = false }
+
+abbrev pub unmissed : Notes → Notes
+unmissed m = record { counters = m.counters; was = m.was; missed = 0 }
+
+abbrev pub result : ℕ → Written → Option (List ℕ)
+result room w = cond ((w.fine && w.ended) && leb (size_of w.bits.out) room) (Some w.bits.out) None
+
+abbrev pub stream : List ℕ → Packer → ℕ → ℕ → Notes → Tree (Option (List ℕ) × Notes)
+stream t k room most m =
+    bind (blocks most t room (unmissed m) k blank) (λ (r : WK). bind (last_bits r.0 r.2) (λ (e : W). done (result room e.1, e.0)))

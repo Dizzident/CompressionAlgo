@@ -1,0 +1,343 @@
+-- The Huffman codes of pictures of cosines, written again: cs_table and cs_write of prototype/fast/cosines.h, cp_tables and cp_write of passes.h, step by step.
+-- What isn't there counts as 0. A writer goes on when something can't be written, and says at the end that not all could be.
+
+pub from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use unsigned, wrapped
+from Rattle.lists.specs use get, geti, wrap
+from Rattle.numbers.specs use size
+from Rattle.scans.types use COLORS, Four, Given, Group, HIGH, Ink, Lay, MANY, ORDER, Pass, Run, Table, Uses, WIDE
+from RattleGenerated.Prelude use None, Option, Some, bit_or, pos, ℤ, ◌-ℤ◌
+from RattleIntegers.Integer use floor_div, ltb_ℤ, magnitude
+pub from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set
+pub from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub one : Bool → ℕ
+one b = cond b 1 0
+
+unfoldable pub spot : ℕ → ℕ
+spot z = get ORDER z % 64
+
+-- ---- groups
+
+abbrev pub Small : Group → Type 0
+Small g = (0 < g.many) × (g.many ≤ 6) × (0 < g.wide) × (g.wide ≤ 2) × (0 < g.high) × (g.high ≤ 2)
+
+unfoldable pub group : ℕ → Group
+group k =
+    record {
+      many = cond (ltb (get MANY k) 1) 1 (cond (ltb 6 (get MANY k)) 6 (get MANY k)); colors = cond (ltb 1 (get COLORS k)) 3 1; wide = cond (ltb 1 (get WIDE k)) 2 1;
+      high = cond (ltb 1 (get HIGH k)) 2 1; apart = ltb k 4
+    }
+
+unfoldable pub color : Group → ℕ → ℕ
+color g j = cond (ltb 1 g.colors && eqb (j + 1) g.many) 2 (cond (ltb 1 g.colors && eqb (j + 2) g.many) 1 0)
+
+-- ---- tables of codes
+
+abbrev pub empty : Table
+empty = record { len = []; code = [] }
+
+unfoldable pub codes_to : ℕ → List ℕ → ℕ → ℕ
+codes_to zero d at = 0
+codes_to (suc l) d at = codes_to l d at + get d (at + l)
+
+-- The code after those of up to l bits.
+unfoldable pub next_code : ℕ → List ℕ → ℕ → ℕ
+next_code zero d at = 0
+next_code (suc l) d at = 2 * next_code l d at + get d (at + l)
+
+unfoldable pub good_to : ℕ → List ℕ → ℕ → ℕ → Bool
+good_to zero d at have = ((leb 18 have && ltb (get d at) 2) && ltb (get d (at + 1)) 4) && ltb (get d (at + 2)) 8
+good_to (suc l) d at have = (good_to l d at have && leb (codes_to (suc l) d at) 256) && ltb (next_code (suc l) d at) (2 * 2 ^ l)
+
+unfoldable pub count : List ℕ → ℕ → ℕ → ℕ
+count d at have =
+    let n = codes_to 16 d at in cond ((good_to 16 d at have && leb (16 + n) have) && leb 32768 (next_code 16 d at)) n 0
+
+unfoldable pub used : Uses → ℕ → Uses
+used u s =
+    let low = s % 16 in
+    record {
+      seen = set u.seen s 1; twice = u.twice || ltb 0 (get u.seen s); sizes = u.sizes && ltb s 12;
+      runs = (u.runs && ltb low 11) && ((ltb 0 low || eqb s 0) || eqb s 240); blocks = u.blocks && ltb low 11
+    }
+
+unfoldable pub uses : ℕ → List ℕ → ℕ → Uses
+uses zero d at = record { seen = replicate 256 0; twice = false; sizes = true; runs = true; blocks = true }
+uses (suc i) d at = used (uses i d at) (get d (at + i))
+
+unfoldable pub can : List ℕ → ℕ → ℕ → ℕ → Bool
+can d at n want =
+    let u = uses n d at in
+    not u.twice && cond (eqb want 1) (u.sizes && ltb n 13) (cond (eqb want 2) (u.runs && ltb 0 (get u.seen 0)) u.blocks)
+
+unfoldable pub give : Given → List ℕ → ℕ → Given
+give g d l =
+    let s = get d g.i in
+    record {
+      t = record { len = set g.t.len s l; code = set g.t.code s (g.code % 65536) }; i = (g.i + 1) % 18446744073709551616; code = (g.code + 1) % 4294967296
+    }
+
+unfoldable pub given : ℕ → Given → List ℕ → ℕ → Given
+given zero g d l = g
+given (suc k) g d l = give (given k g d l) d l
+
+unfoldable pub given_to : ℕ → List ℕ → ℕ → Given
+given_to zero d at = record { t = record { len = replicate 256 0; code = replicate 256 0 }; i = at + 16; code = 0 }
+given_to (suc l) d at = let g = given (get d (at + l)) (given_to l d at) d (l + 1) in record g { code = g.code * 2 % 4294967296 }
+
+unfoldable pub codes : List ℕ → ℕ → Table
+codes d at = (given_to 16 d at).t
+
+unfoldable pub table : List ℕ → ℕ → ℕ → Option Table
+table d back want =
+    let at = length d - back in
+    cond (ltb back 1 || ltb (length d) back) None (cond (ltb 0 (count d at back) && can d (at + 16) (count d at back) want) (Some (codes d at)) None)
+
+-- ---- bits
+
+unfoldable pub byte : Ink → ℕ → Ink
+byte w b =
+    cond ((w.good && ltb (length w.out) w.n) && (not (eqb b 255) || leb 2 (w.n - length w.out))) (record w { out = cond (eqb b 255) ((w.out ++ [ b ]) ++ [ 0 ]) (w.out ++ [ b ]) })
+      (record w { good = false })
+
+-- Bytes from the high end of the bits, as long as there are eight. `have` is how many bits there are, and f how often it may go on.
+unfoldable pub drained : ℕ → Ink → ℕ → Ink
+drained zero w have = record w { have = have }
+drained (suc f) w have = cond (leb 8 have) (drained f (byte w (w.bits / 2 ^ (have - 8) % 256)) (have - 8)) (record w { have = have })
+
+unfoldable pub put : Ink → ℕ → ℕ → Ink
+put w bits l =
+    let m = cond (ltb l 32) l 32 in
+    let have = w.have % 8 + m in drained have (record w { bits = bit_or (w.bits * 2 ^ m % 18446744073709551616) (bits % 2 ^ m) }) have
+
+unfoldable pub fill : Ink → ℕ → Ink
+fill w with = cond (ltb 0 (w.have % 8)) (put w with (8 - w.have % 8)) w
+
+unfoldable pub symbol : Ink → Table → ℕ → Ink
+symbol w t s = let l = get t.len s in put (cond (eqb l 0) (record w { good = false }) w) (get t.code s) l
+
+unfoldable pub wide : ℤ → ℕ
+wide v = size (magnitude v)
+
+unfoldable pub number : Ink → ℤ → ℕ → Ink
+number w v z = put w (unsigned 32 (cond (ltb_ℤ v (pos 0)) (wrapped 32 (v -ℤ pos 1)) v)) z
+
+-- What can't be written if this doesn't hold.
+abbrev pub only : Ink → Bool → Ink
+only w b = cond b w (record w { good = false })
+
+-- ---- all numbers of a block together
+
+unfoldable pub last_to : ℕ → List ℤ → ℕ → ℕ
+last_to zero x at = 0
+last_to (suc k) x at = cond (eqb (magnitude (geti x (at + spot (suc k)))) 0) (last_to k x at) (suc k)
+
+unfoldable pub last : List ℤ → ℕ → ℕ
+last x at = last_to 63 x at
+
+unfoldable pub zeros : ℕ → Ink → Table → Ink
+zeros zero w t = w
+zeros (suc k) w t = symbol (zeros k w t) t 240
+
+unfoldable pub other : Ink × ℕ → Table → ℤ → Ink × ℕ
+other (w, run) t y =
+    let z = wide y in
+    cond (eqb (magnitude y) 0) (w, run + 1) (number (symbol (zeros (run / 16) (only w (leb z 10)) t) t (run % 16 * 16 + z)) y z, 0)
+
+unfoldable pub others_to : ℕ → Ink → Table → List ℤ → ℕ → Ink × ℕ
+others_to zero w t x at = (w, 0)
+others_to (suc k) w t x at = other (others_to k w t x at) t (geti x (at + spot (k + 1)))
+
+unfoldable pub others : Ink → Table → List ℤ → ℕ → Ink
+others w t x at = let v = (others_to (last x at) w t x at).0 in cond (ltb (last x at) 63) (symbol v t 0) v
+
+unfoldable pub first : Ink → Table → ℤ → Ink
+first w t d = let z = wide d in number (symbol (only w (leb z 11)) t z) d z
+
+unfoldable pub mark : Ink → ℕ → Ink
+mark w nth =
+    let v = fill w 255 in
+    cond ((v.good && ltb (length v.out) v.n) && leb 2 (v.n - length v.out)) (record v { out = (v.out ++ [ 255 ]) ++ [ 208 + nth % 8 ] }) (record v { good = false })
+
+unfoldable pub block : Ink × List ℤ → Group → Four → List ℤ → ℕ → ℕ → Ink × List ℤ
+block (w, before) g t x at j =
+    let c = color g j in
+    let own = ltb 0 c && g.apart in
+    let y = geti x at in (others (first w (cond own t.first2 t.first) (y -ℤ geti before c)) (cond own t.others2 t.others) x at, set before c y)
+
+unfoldable pub blocks : ℕ → Ink × List ℤ → Group → Four → List ℤ → ℕ → Ink × List ℤ
+blocks zero s g t x at = s
+blocks (suc j) s g t x at = block (blocks j s g t x at) g t x (at + j * 64) j
+
+abbrev pub anew : List ℤ
+anew = replicate 3 (pos 0)
+
+-- Before group i there may be a mark.
+unfoldable pub marked : Ink × List ℤ → ℕ → ℕ → Ink × List ℤ
+marked (w, before) every i = cond ((ltb 0 every && ltb 0 i) && eqb (i % every) 0) (mark w (i / every - 1), anew) (w, before)
+
+unfoldable pub groups_to : ℕ → Ink → Group → Four → List ℤ → ℕ → Ink × List ℤ
+groups_to zero w g t x every = (w, anew)
+groups_to (suc i) w g t x every = blocks g.many (marked (groups_to i w g t x every) every i) g t x (i * (g.many * 64))
+
+unfoldable pub write : Ink → Group → Four → List ℤ → ℕ → ℕ → ℕ → Ink
+write w g t x groups every spare = fill (groups_to groups w g t x every).0 spare
+
+-- ---- in several passes
+
+abbrev pub Lies : Lay → Type 0
+Lies l = Small l.g × (l.across ≤ 4096) × (l.down ≤ 2 ^ 32)
+
+unfoldable pub tables : List ℕ → Pass → Option (Table × Table)
+tables d p =
+    cond (ltb 0 p.from)
+      (elim (table d p.back 4) [
+        | None ↦ None
+        | Some t ↦ cond (eqb p.back2 0) (Some (t, empty)) None
+        ])
+      (cond p.more (cond (eqb p.back 0 && eqb p.back2 0) (Some (empty, empty)) None)
+        (elim (table d p.back 1) [
+          | None ↦ None
+          | Some t ↦ elim (table d (cond (eqb p.back2 0) p.back p.back2) 1) [
+            | None ↦ None
+            | Some u ↦ Some (t, u)
+            ]
+          ]))
+
+abbrev pub alike : Bool → Bool → Bool
+alike a b = cond a b (not b)
+
+unfoldable pub refines : Pass → Pass → Bool
+refines q p = (q.more && alike (eqb q.from 0) (eqb p.from 0)) && eqb q.color p.color
+
+unfoldable pub later_from : ℕ → List Pass → Pass → ℕ
+later_from low [] p = low
+later_from low (q ∷ l) p = later_from (cond (refines q p && ltb low 31) (low + 1) low) l p
+
+unfoldable pub later : List Pass → Pass → ℕ
+later l p = later_from 0 l p
+
+unfoldable pub row : Lay → ℕ → ℕ
+row l color = cond (ltb 0 color) l.across (l.across * l.g.wide - l.cut)
+
+unfoldable pub rows : Lay → ℕ → ℕ
+rows l color = cond (ltb 0 color) l.down (l.down * l.g.high - l.cut2)
+
+unfoldable pub begin : Lay → ℕ → ℕ → ℕ → ℕ
+begin l color bx by =
+    let g = l.g in
+    cond (ltb 0 color) (((by * l.across + bx) * g.many + (g.many + color - 3)) * 64)
+      ((((by / g.high * l.across + bx / g.wide) * g.many + by % g.high * g.wide) + bx % g.wide) * 64)
+
+unfoldable pub one_first : Ink → Table → Bool → ℤ → ℤ → Ink
+one_first w t more y before = cond more (put w (unsigned 32 y) 1) (first w t (y -ℤ before))
+
+-- A number without its lower bits.
+unfoldable pub less : ℤ → ℕ → ℤ
+less y low = wrap (floor_div y (2 ^ low))
+
+unfoldable pub firsts_to : ℕ → Ink → Table → Lay → ℕ → Bool → ℕ → List ℤ → Ink × ℤ
+firsts_to zero w t l color more low x = (w, pos 0)
+firsts_to (suc i) w t l color more low x =
+    let s = firsts_to i w t l color more low x in
+    let y = less (geti x (begin l color (i % row l color) (i / row l color))) low in (one_first s.0 t more y s.1, y)
+
+unfoldable pub firsts : Ink → Table → Lay → ℕ → Bool → ℕ → List ℤ → Ink
+firsts w t l color more low x = (firsts_to (row l color * rows l color) w t l color more low x).0
+
+unfoldable pub first_of : Ink × List ℤ → Group → Table → Table → Bool → ℤ → ℕ → Ink × List ℤ
+first_of (w, before) g t u more y j =
+    let c = color g j in (one_first w (cond (ltb 0 c && g.apart) u t) more y (geti before c), set before c y)
+
+unfoldable pub all_firsts_to : ℕ → Ink → Table → Table → Lay → Bool → ℕ → List ℤ → Ink × List ℤ
+all_firsts_to zero w t u l more low x = (w, anew)
+all_firsts_to (suc i) w t u l more low x =
+    first_of (all_firsts_to i w t u l more low x) l.g t u more (less (geti x (i * 64)) low) (i % l.g.many)
+
+unfoldable pub all_firsts : Ink → Table → Table → Lay → Bool → ℕ → List ℤ → Ink
+all_firsts w t u l more low x = (all_firsts_to (l.across * l.down * l.g.many) w t u l more low x).0
+
+unfoldable pub write_bits : Ink → List ℕ → Ink
+write_bits w [] = w
+write_bits w (b ∷ l) = write_bits (put w b 1) l
+
+unfoldable pub flush : Ink × Run → Table → Ink × Run
+flush (w, r) t =
+    let l = size r.blocks - 1 in
+    cond (ltb 0 r.blocks) (write_bits (put (symbol w t (l * 16)) r.blocks l) r.bits, record r { blocks = 0; bits = [] }) (w, r)
+
+unfoldable pub catch_up : Ink × Run → Ink × Run
+catch_up (w, r) = (write_bits w r.later, record r { later = [] })
+
+unfoldable pub long_run : Ink × Run → Table → Ink × Run
+long_run s t = let v = flush s t in catch_up (symbol v.0 t 240, v.1)
+
+unfoldable pub long_runs_to : ℕ → Ink × Run → Table → Ink × Run
+long_runs_to zero s t = s
+long_runs_to (suc k) s t = long_run (long_runs_to k s t) t
+
+unfoldable pub long_runs : Ink × Run → Table → Ink × Run
+long_runs (w, r) t = let s = long_runs_to (r.zeros / 16) (w, r) t in (s.0, record s.1 { zeros = s.1.zeros % 16 })
+
+unfoldable pub left : ℤ → ℕ → ℕ
+left y low = magnitude y / 2 ^ low
+
+unfoldable pub fresh : Bool → ℕ → Bool
+fresh more a = eqb a 1 || (ltb 1 a && not more)
+
+unfoldable pub newest_to : ℕ → List ℤ → ℕ → Pass → ℕ → ℕ
+newest_to zero x at p low = 0
+newest_to (suc k) x at p low = let z = p.from + k in cond (fresh p.more (left (geti x (at + spot z)) low)) z (newest_to k x at p low)
+
+unfoldable pub newest : List ℤ → ℕ → Pass → ℕ → ℕ
+newest x at p low = newest_to (p.to + 1 - p.from) x at p low
+
+unfoldable pub new_number : Ink × Run → Table → Bool → ℕ → Bool → Ink × Run
+new_number (w, r) t more a minus =
+    let k = size a in
+    let s = flush (only w (leb k 10), r) t in
+    let v = symbol s.0 t (s.1.zeros % 16 * 16 + k) in
+    let u = catch_up (cond more (put v (cond minus 0 1) 1) (put v (cond minus (4294967295 - a) a) k), s.1) in (u.0, record u.1 { zeros = 0 })
+
+unfoldable pub pass_number : Ink × Run → Table → Bool → ℕ → Bool → Bool → Ink × Run
+pass_number s t more a minus last =
+    let u = cond last s (long_runs s t) in
+    cond (eqb a 0) (s.0, record s.1 { zeros = (s.1.zeros + 1) % 4294967296 })
+      (cond (fresh more a) (new_number u t more a minus) (u.0, record u.1 { later = u.1.later ++ [ a % 2 ] }))
+
+-- A block without anything new waits, but not for ever.
+unfoldable pub waits : Ink × Run → Table → Ink × Run
+waits (w, r) t =
+    let s = record r { blocks = (r.blocks + 1) % 4294967296; bits = r.bits ++ r.later } in cond (eqb s.blocks 32767 || ltb 937 (length s.bits)) (flush (w, s) t) (w, s)
+
+unfoldable pub block_ends : Ink × Run → Table → Ink × Run
+block_ends s t = let u = cond (ltb 0 s.1.zeros || ltb 0 (length s.1.later)) (waits s t) s in (u.0, record u.1 { zeros = 0; later = [] })
+
+unfoldable pub pass_numbers : ℕ → Ink × Run → Table → Pass → ℕ → List ℤ → ℕ → Ink × Run
+pass_numbers zero s t p low x at = s
+pass_numbers (suc k) s t p low x at =
+    let z = p.from + k in
+    let y = geti x (at + spot z) in pass_number (pass_numbers k s t p low x at) t p.more (left y low) (ltb_ℤ y (pos 0)) (ltb (newest x at p low) z)
+
+unfoldable pub pass_block : Ink × Run → Table → Pass → ℕ → List ℤ → ℕ → Ink × Run
+pass_block s t p low x at = block_ends (pass_numbers (p.to + 1 - p.from) s t p low x at) t
+
+unfoldable pub rest_to : ℕ → Ink → Table → Lay → Pass → ℕ → List ℤ → Ink × Run
+rest_to zero w t l p low x = (w, record { blocks = 0; bits = []; zeros = 0; later = [] })
+rest_to (suc i) w t l p low x =
+    pass_block (rest_to i w t l p low x) t p low x (begin l p.color (i % row l p.color) (i / row l p.color))
+
+unfoldable pub rest : Ink → Table → Lay → Pass → ℕ → List ℤ → Ink
+rest w t l p low x = (flush (rest_to (row l p.color * rows l p.color) w t l p low x) t).0
+
+unfoldable pub write_pass : Ink → Lay → Pass → List Pass → List ℤ → Ink
+write_pass w l p after x =
+    let low = later after p in
+    elim (tables w.out p) [
+      | None ↦ record w { good = false }
+      | Some (t, u) ↦
+        fill (cond (ltb 0 p.from) (rest w t l p low x) (cond (ltb p.color 3) (firsts w t l p.color p.more low x) (all_firsts w t u l p.more low x))) 255
+      ]

@@ -1,0 +1,303 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `fast c FILE PACKED [THREADS]` packs a file, so that so many threads may restore a block of it at once, or 1 if nothing is said, and `fast d PACKED OUT` restores it, or one that prototype/fast packed. Both go block after block, so they hold one block at a
+//! time. PACKED may be in parts, PACKED.001 and so on. What is written gets its name when all of it is right; until then an older file of that name stays.
+
+use blocks::{pieces, Fault, Source};
+use bundle::Stop;
+use fill::Ways;
+use inside::Packed;
+use std::cell::RefCell;
+use std::env;
+use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::io::Write;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::process::exit;
+use std::signal::{Signal, Signals};
+use std::thread;
+use whole::{restore, Halt, Sink};
+
+/// A file, or the parts of one. There may be more parts than files that can be open at once, so each is opened when it is needed.
+struct Files {
+    whole: Option<File>,
+    names: Vec<String>,
+    lengths: Vec<u64>,
+    /// Why the last read failed.
+    why: RefCell<Option<io::Error>>,
+}
+
+fn part_name(base: &str, k: usize) -> String {
+    format!("{}.{:03}", base, k)
+}
+
+/// The highest number that a part of `base` has, or 0.
+fn highest(base: &str) -> usize {
+    let (folder, own) = match base.rfind('/') {
+        Some(i) => (&base[..i + 1], &base[i + 1..]),
+        None => (".", base),
+    };
+    let mut last = 0;
+    let names = match fs::read_dir(folder) {
+        Ok(names) => names,
+        Err(_) => return 0,
+    };
+    for e in names {
+        let e = match e {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = e.file_name();
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => continue,
+        };
+        if name.len() > own.len() + 1 && name.len() <= own.len() + 10 && name.starts_with(own) {
+            if let Ok(k) = name[own.len() + 1..].parse::<usize>() {
+                if k > last && part_name(own, k) == name {
+                    last = k;
+                }
+            }
+        }
+    }
+    last
+}
+
+/// Opens the file, or finds its parts: up to the first number that there is not. Behind that there may be none, unless the last part was shorter than the first.
+/// Then what has a higher number is something else.
+fn open(name: &str) -> Result<Files, String> {
+    let first = name.len() > 4 && name.ends_with(".001");
+    let there = fs::metadata(name).is_ok();
+    if first || !there {
+        let base = if first { &name[..name.len() - 4] } else { name };
+        let last = highest(base);
+        let mut f = Files { whole: None, names: Vec::new(), lengths: Vec::new(), why: RefCell::new(None) };
+        loop {
+            let part = part_name(base, f.names.len() + 1);
+            match fs::metadata(&part) {
+                Ok(m) => f.lengths.push(m.len()),
+                Err(_) => break,
+            }
+            f.names.push(part);
+        }
+        let parts = f.names.len();
+        if last > parts && !(parts > 1 && f.lengths[parts - 1] < f.lengths[0]) {
+            return Err(format!("{} is missing, unless {} is something else. Then it has to be moved away", part_name(base, parts + 1), part_name(base, last)));
+        }
+        if parts > 0 {
+            return Ok(f);
+        }
+    } else if fs::metadata(part_name(name, 1)).is_ok() {
+        eprintln!("there are parts of a {} too. This is the file itself, and {} stands for the parts", name, part_name(name, 1));
+    }
+    only(name)
+}
+
+/// Opens the one file of that name.
+fn only(name: &str) -> Result<Files, String> {
+    let file = File::open(name).map_err(|e| format!("{}: {}", name, e))?;
+    let about = file.metadata().map_err(|e| format!("{}: {}", name, e))?;
+    if !about.is_file() {
+        return Err(format!("{}: not a file", name));
+    }
+    Ok(Files { whole: Some(file), names: vec![String::from(name)], lengths: vec![about.len()], why: RefCell::new(None) })
+}
+
+impl Files {
+    fn read(&self, at: u64, n: usize) -> io::Result<Vec<u8>> {
+        let mut out = vec![0u8; n];
+        let mut done = 0;
+        for p in pieces(&self.lengths, at, n as u64) {
+            let to = &mut out[done..done + p.n as usize];
+            match &self.whole {
+                Some(f) => f.read_exact_at(to, p.at)?,
+                None => File::open(&self.names[p.part])?.read_exact_at(to, p.at)?,
+            }
+            done += p.n as usize;
+        }
+        out.truncate(done);
+        Ok(out)
+    }
+}
+
+impl Source for Files {
+    fn len(&self) -> u64 {
+        let mut n = 0;
+        for k in &self.lengths {
+            n += *k;
+        }
+        n
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        // What is asked for may be longer than what is there.
+        let left = self.len().saturating_sub(at);
+        let n = if (n as u64) < left { n } else { left as usize };
+        match self.read(at, n) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                *self.why.borrow_mut() = Some(e);
+                None
+            }
+        }
+    }
+}
+
+/// Where the file goes: under another name until all of it is right, or into a pipe or a device.
+struct Out {
+    file: File,
+    /// What it is called for now, and how it will be.
+    names: Option<(String, String)>,
+    why: Option<io::Error>,
+}
+
+impl Sink for Out {
+    fn put(&mut self, more: &[u8]) -> bool {
+        match self.file.write_all(more) {
+            Ok(_) => true,
+            Err(e) => {
+                self.why = Some(e);
+                false
+            }
+        }
+    }
+}
+
+fn create(name: &str) -> io::Result<Out> {
+    let mut rights = 0o666;
+    let mut own = String::from(name);
+    if let Ok(m) = fs::metadata(name) {
+        if !m.is_file() {
+            return Ok(Out { file: OpenOptions::new().write(true).open(name)?, names: None, why: None });
+        }
+        rights = m.mode() & 0o777;
+        // Through a link.
+        if let Some(n) = fs::canonicalize(name)?.to_str() {
+            own = String::from(n);
+        }
+    }
+    let now = format!("{}.part{}", own, std::process::id());
+    let file = OpenOptions::new().write(true).create_new(true).mode(rights).open(&now)?;
+    Ok(Out { file, names: Some((now, own)), why: None })
+}
+
+/// Removes what is unfinished if the program is stopped. That needs a thread, since a signal is read and not handled.
+fn watch(signals: Option<Signals>, unfinished: Option<String>) {
+    if let (Some(s), Some(name)) = (signals, unfinished) {
+        thread::spawn_detached(move || {
+            if let Ok(it) = s.wait() {
+                let _ = fs::remove_file(&name);
+                exit(128 + it.number() as i32);
+            }
+        });
+    }
+}
+
+fn stop(why: &str) -> ! {
+    eprintln!("{}", why);
+    exit(1)
+}
+
+/// The output, and what removes it if the program is stopped.
+fn begin(to: &str) -> Out {
+    let signals = Signals::new(&[Signal::Interrupt, Signal::Terminate, Signal::Hangup]).ok();
+    let out = match create(to) {
+        Ok(o) => o,
+        Err(e) => stop(&format!("{}: {}", to, e)),
+    };
+    watch(signals, out.names.as_ref().map(|n| n.0.clone()));
+    out
+}
+
+/// Gives the output its name if all of it is there, and else removes it. Says why it can't have it.
+fn end(out: Out, whole: bool) -> Result<(), Option<io::Error>> {
+    let Out { file, names, why } = out;
+    let mut wrong = why;
+    if let Err(e) = file.close() {
+        wrong = Some(e);
+    }
+    if whole && wrong.is_none() {
+        match &names {
+            Some((now, own)) => match fs::rename(now, own) {
+                Ok(_) => return Ok(()),
+                Err(e) => wrong = Some(e),
+            },
+            None => return Ok(()),
+        }
+    }
+    if let Some((now, _)) = &names {
+        let _ = fs::remove_file(now);
+    }
+    Err(wrong)
+}
+
+fn unwritten(to: &str, why: Option<io::Error>) -> ! {
+    match why {
+        Some(e) => stop(&format!("{}: {}", to, e)),
+        None => stop(&format!("{}: can't be written", to)),
+    }
+}
+
+fn unpack(from: &str, to: &str) {
+    // Before the output exists, so a signal finds nothing that it would leave behind.
+    let source = match open(from) {
+        Ok(f) => f,
+        Err(e) => stop(&e),
+    };
+    // Nor is anything written if the beginning already says that it isn't ours, or that some of it is missing.
+    if let Err(f) = whole::layout(&source) {
+        refuse(from, f, &source);
+    }
+    let mut out = begin(to);
+    let done = restore(&source, &Packed, &mut out);
+    let ended = end(out, done.is_ok());
+    if let Err(Halt::Refused(f)) = done {
+        refuse(from, f, &source);
+    }
+    if let Err(why) = ended {
+        unwritten(to, why);
+    }
+}
+
+fn pack(from: &str, to: &str, jobs: usize) {
+    let source = match only(from) {
+        Ok(f) => f,
+        Err(e) => stop(&e),
+    };
+    let mut out = begin(to);
+    let done = bundle::pack(&source, &Ways { jobs }, &mut out);
+    let ended = end(out, done.is_ok());
+    match done {
+        Err(Stop::Unread) => refuse(from, Fault::Unread, &source),
+        Err(Stop::TooLong) => stop(&format!("{}: too long", from)),
+        _ => (),
+    }
+    if let Err(why) = ended {
+        unwritten(to, why);
+    }
+}
+
+fn refuse(from: &str, f: Fault, source: &Files) -> ! {
+    match f {
+        Fault::Unread => match &*source.why.borrow() {
+            Some(e) => stop(&format!("{}: {}", from, e)),
+            None => stop(&format!("{}: can't be read", from)),
+        },
+        Fault::NotOurs => stop("not a stream of ours"),
+        Fault::Short => stop("the end is missing"),
+        Fault::Damaged => stop("damaged"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let packs = args.len() > 1 && args[1] == "c";
+    let jobs: Option<usize> = if packs && args.len() == 5 { args[4].parse().ok() } else { Some(1) };
+    if jobs.is_none() || args.len() != 4 && !(packs && args.len() == 5) || (args[1] != "c" && args[1] != "d") {
+        eprintln!("usage: fast c FILE PACKED [THREADS]\n       fast d PACKED OUT");
+        exit(2);
+    }
+    if packs { pack(&args[2], &args[3], jobs.unwrap()) } else { unpack(&args[2], &args[3]) }
+}

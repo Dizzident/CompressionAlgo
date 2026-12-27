@@ -1,0 +1,188 @@
+//! Data that holds packed streams, taken apart by `found`: what stands between the streams, their texts and the pictures among these are packed each by itself, and may hold streams again.
+//! Nothing is promised here. `tried` restores what comes out and compares.
+
+use blocks::{join, put_four, put_number};
+use found::{find, Closed, Found, Picture};
+use super::{as_bytes, find_rows, layered, lines, numbers, picture, repeated, rows, sorts, stored};
+
+/// What data was packed to, and how much memory a path in it may ask for, besides the data itself.
+#[derive(Drop)]
+pub struct Part {
+    pub inside: Vec<u8>,
+    pub room: u64,
+}
+
+fn put_stream(out: &mut Vec<u8>, s: &[u8]) {
+    put_number(out, s.len() as u64);
+    join(out, s);
+}
+
+/// A part as it is, without its repeats, sorted or foretold, or as numbers or pixels.
+fn plainly(d: &[u8], jobs: usize) -> Part {
+    let mut best = stored(d);
+    let mut room = (d.len() as u64).saturating_mul(6);
+    let mut tries = true;
+    if d.len() < 2147483648 {
+        let x = repeated(d);
+        if x.len() < best.len() {
+            tries = sorts(d, &x);
+            best = x;
+        }
+        if tries {
+            if let Some(x) = lines(d, best.len(), jobs) {
+                best = x;
+            }
+            if let Some(x) = layered(d, jobs) {
+                if x.inside.len() < best.len() {
+                    tries = !x.sure;
+                    room = x.room;
+                    best = x.inside;
+                }
+            }
+        }
+        if tries {
+            if let Some(x) = as_bytes(d, false, jobs) {
+                if x.len() < best.len() {
+                    best = x;
+                }
+            }
+            best = numbers(d, best, jobs);
+        }
+    }
+    if d.len() <= 33554432 {
+        if let Some(l) = find_rows(d) {
+            let x = rows(l, d);
+            if x.len() < best.len() {
+                best = x;
+            }
+        }
+    }
+    Part { inside: best, room }
+}
+
+/// The rules for numbers that follow from the streams, and where these are.
+fn put_rules(out: &mut Vec<u8>, closed: &Option<Closed>) {
+    let c = match closed {
+        None => {
+            put_number(out, 0);
+            return;
+        }
+        Some(c) => c,
+    };
+    let count = c.rules.marks.len();
+    put_number(out, count as u64);
+    put_number(out, c.size as u64);
+    'rules: for r in 0..count {
+        put_four(out, lists::at32(&c.rules.marks, r));
+        put_number(out, lists::at32(&c.rules.ahead, r) as u64);
+        let many = lists::at32(&c.rules.counts, r);
+        put_number(out, many as u64);
+        for k in 0..many {
+            out.push(lists::at8(&c.rules.kinds, r.saturating_mul(3).saturating_add(k as usize)));
+        }
+    }
+    put_stream(out, &c.notes);
+}
+
+/// What stands in front of the parts.
+fn front(x: &Found) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, if x.more.is_some() { 23 } else { 7 });
+    put_number(&mut out, x.seen.len() as u64);
+    put_stream(&mut out, &x.notes);
+    if let Some(more) = &x.more {
+        put_stream(&mut out, more);
+        put_number(&mut out, x.drawn.len() as u64);
+        put_rules(&mut out, &x.closed);
+    }
+    out
+}
+
+/// The data so far, behind its front.
+#[derive(Drop)]
+struct Whole {
+    out: Vec<u8>,
+    held: u64, // the bytes of all parts, and what is noted of the streams
+    most: u64, // what a part may ask for
+}
+
+/// One more part, and what it was packed to.
+fn more(w: &mut Whole, d: &[u8], p: Part) {
+    put_number(&mut w.out, d.len() as u64);
+    if d.len() > 0 {
+        put_stream(&mut w.out, &p.inside);
+    }
+    w.held = w.held.saturating_add(d.len() as u64);
+    if p.room > w.most {
+        w.most = p.room;
+    }
+}
+
+fn begun(x: &Found) -> Whole {
+    // a stream takes up to 48 bytes, one in pieces 40 more for each, and a number that follows 24
+    let some = (x.seen.len() as u64).saturating_mul(48).saturating_add((x.pieces as u64).saturating_mul(40)).saturating_add(4096);
+    let gaps = match &x.closed {
+        None => 0,
+        Some(c) => (c.size as u64).saturating_add((c.size.saturating_sub(c.left.len()) as u64).saturating_mul(6)),
+    };
+    Whole { out: front(x), held: some.saturating_add(gaps), most: 0 }
+}
+
+fn ended(w: Whole, n: usize) -> Part {
+    let own = (n as u64).saturating_mul(6);
+    let room = w.held.saturating_add(w.most);
+    Part { inside: w.out, room: if room < own { own } else { room } }
+}
+
+/// What stands between the streams.
+fn rest(x: &Found) -> &[u8] {
+    match &x.closed {
+        None => &x.rest,
+        Some(c) => &c.left,
+    }
+}
+
+/// A part of the data, which may hold streams itself. Those in the parts of that one stay as they are.
+fn part(d: &[u8], jobs: usize) -> Part {
+    let x = match find(d) {
+        None => return plainly(d, jobs),
+        Some(x) => x,
+    };
+    let mut w = begun(&x);
+    more(&mut w, rest(&x), plainly(rest(&x), jobs));
+    more(&mut w, &x.texts, plainly(&x.texts, jobs));
+    more(&mut w, &x.symbols, plainly(&x.symbols, jobs));
+    'inner: for p in &x.drawn {
+        more(&mut w, &p.pixels, plainly(&p.pixels, jobs));
+    }
+    let own = ended(w, d.len());
+    let same = repeated(d);
+    if same.len() < own.inside.len() { Part { inside: same, room: (d.len() as u64).saturating_mul(6) } } else { own }
+}
+
+/// A picture that was taken out of the texts. Where a pixel takes 1 to 4 bytes, each of them is most often a sample.
+fn drawn(p: &Picture, jobs: usize) -> Part {
+    let d = &p.pixels;
+    let mut best = part(d, jobs);
+    if 0 < p.shape.pixel && p.shape.pixel <= 4 {
+        if let Some(s) = pictured::shaped(d.len(), p.shape.wide / p.shape.pixel, p.shape.pixel, 1, 0) {
+            if let Some(x) = picture(d, Some(s), best.inside.len(), jobs) {
+                best = Part { inside: x, room: (d.len() as u64).saturating_mul(6) };
+            }
+        }
+    }
+    best
+}
+
+/// The data with its streams unpacked, if it holds any.
+pub fn whole(d: &[u8], jobs: usize) -> Option<Part> {
+    let x = find(d)?;
+    let mut w = begun(&x);
+    more(&mut w, rest(&x), part(rest(&x), jobs));
+    more(&mut w, &x.texts, part(&x.texts, jobs));
+    more(&mut w, &x.symbols, part(&x.symbols, jobs));
+    'outer: for p in &x.drawn {
+        more(&mut w, &p.pixels, drawn(p, jobs));
+    }
+    Some(ended(w, d.len()))
+}

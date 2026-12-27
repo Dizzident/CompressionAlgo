@@ -1,0 +1,55 @@
+//! Where a stream may begin: at a proper header of deflate, or at what looks like the start of LZW's.
+
+use lists::at8;
+
+/// Whether the lengths of the code that a header is written with, `sent` of them with 3 bits each, fill the room.
+#[inline(always)]
+fn full(v: u64, sent: u32) -> bool {
+    let mut share: u32 = 0;
+    let mut k: u32 = 0;
+    'full: while k < 19 {
+        let l = (v >> (3 * k) & 7) as u32;
+        if k < sent && l > 0 {
+            share = share.saturating_add(128u32 >> l);
+        }
+        k += 1;
+    }
+    share == 128
+}
+
+/// Whether a stream of deflate may begin at place i: with the header of a block that has codes of its own, or, if `common`, with anything that says it is a block of the common ones.
+pub fn likely(d: &[u8], i: usize, common: bool) -> bool {
+    let a = at8(d, i);
+    let b = at8(d, i.saturating_add(1));
+    if a & 6 == 2 {
+        return common;
+    }
+    if a & 6 != 4 || a > 239 || b % 32 > 29 {
+        return false;
+    }
+    full(parsed::peek(d, i.saturating_mul(8).saturating_add(17)), (parsed::peek(d, i.saturating_mul(8).saturating_add(13)) % 16) as u32 + 4)
+}
+
+/// Whether a stream of LZW may begin behind place i: how many bits a symbol has, how long the first block is, and the code for a fresh start.
+#[inline(always)]
+pub fn symbols(d: &[u8], i: usize) -> bool {
+    let a = at8(d, i);
+    if a < 2 || a > 8 {
+        return false;
+    }
+    let v = at8(d, i.saturating_add(2)) as u32 + at8(d, i.saturating_add(3)) as u32 * 256;
+    at8(d, i.saturating_add(1)) > 0 && v % (2u32 << a as u32) == 1u32 << a as u32
+}
+
+/// The next such place from i on, or `end`.
+pub fn scan(d: &[u8], i: usize, end: usize) -> usize {
+    let mut i = i;
+    'scan: while i < end && i < d.len() {
+        let a = d[i];
+        if (a & 6 == 4 && likely(d, i, false)) || (a >= 2 && a <= 8 && symbols(d, i)) {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}

@@ -115,6 +115,20 @@ static inline void cp_sizes(const int16_t *x, int low, CpSizes *to) {
         any[k] = _mm512_test_epi16_mask(a, a); ones[k] = _mm512_cmpeq_epi16_mask(a, one);
     }
     to->any = any[0] | (uint64_t)any[1] << 32; to->ones = ones[0] | (uint64_t)ones[1] << 32;
+#elif defined(__AVX2__) && !defined(DC_PLAIN)
+    // Which aren't 0, as they lie there. Only for those the size is told, since nobody asks for the others.
+    static const uint8_t PLACE[64] = {0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53,
+        10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60, 21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63};      // of each number in CS_ORDER
+    const __m128i by = _mm_cvtsi32_si128(low);
+    uint64_t left = 0;
+    #define NONE(i) _mm256_cmpeq_epi16(_mm256_srl_epi16(_mm256_abs_epi16(_mm256_loadu_si256((const __m256i *)x + (i))), by), _mm256_setzero_si256())
+    for (int k = 0; k < 2; k++) left |= (uint64_t)(uint32_t)~_mm256_movemask_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(NONE(2 * k), NONE(2 * k + 1)), 0xd8)) << 32 * k;
+    #undef NONE
+    to->any = to->ones = 0;
+    for (; left; left &= left - 1) {
+        const int i = __builtin_ctzll(left), z = PLACE[i], a = abs(x[i]) >> low;
+        to->a[z] = (int16_t)a; to->any |= (uint64_t)1 << z; to->ones |= (uint64_t)(a == 1) << z;
+    }
 #else
     to->any = to->ones = 0;
     for (int z = 0; z < 64; z++) { const int a = abs(x[CS_ORDER[z]]) >> low; to->a[z] = (int16_t)a; to->any |= (uint64_t)(a > 0) << z; to->ones |= (uint64_t)(a == 1) << z; }

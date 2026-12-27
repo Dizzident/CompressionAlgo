@@ -9,6 +9,7 @@ from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_i
 from native.List use drop, length, length-append
 from native.Nat use div-div-eq-div-mul, pow-suc, pow-succ'
 from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -65,6 +66,10 @@ write asks after s x1 x2 (b ∷ bs) =
 abbrev pub written : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → S → List Bool → List ℕ
 written asks after s bs = write asks after s 0 FULL bs
 
+-- The whole stream, if `out` is written and a maker in the state s gets these bits next.
+abbrev pub stream : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → S → List ℕ → ℕ → ℕ → List Bool → List ℕ
+stream asks after s out x1 x2 bs = out ++ write asks after s x1 x2 bs
+
 -- ---- the steps
 
 pub run-done : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (f : ℕ) (s : S) (x1 x2 : ℕ) (l : List ℕ) → asks s ≡ None →
@@ -109,6 +114,32 @@ write-next asks after s x1 x2 p b bs e =
 pub write-end : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (s : S) (x1 x2 : ℕ) → write asks after s x1 x2 [] ≡ end x1 x2
 unfolding write
 write-end asks after s x1 x2 = refl
+
+-- Writing a bit leaves the stream what it was going to be.
+pub stream-next : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (s s' : S) (out out' : List ℕ) (x1 x2 y1 y2 p : ℕ) (b : Bool) → asks s ≡ Some p → s' ≡ after s b →
+    out' ≡ out ++ (cut_bit x1 x2 p b).out → y1 ≡ (cut_bit x1 x2 p b).lo → y2 ≡ (cut_bit x1 x2 p b).hi → (bs : List Bool) →
+    stream asks after s' out' y1 y2 bs ≡ stream asks after s out x1 x2 (b ∷ bs)
+stream-next asks after s s' out out' x1 x2 y1 y2 p b e es eo e1 e2 bs =
+    let c = cut_bit x1 x2 p b in
+    ap (λ s. stream asks after s out' y1 y2 bs) es ∙ ap (λ o. stream asks after (after s b) o y1 y2 bs) eo
+      ∙ ap (λ a. stream asks after (after s b) (out ++ c.out) a y2 bs) e1 ∙ ap (λ z. stream asks after (after s b) (out ++ c.out) c.lo z bs) e2
+      ∙ append_assoc out c.out (write asks after (after s b) c.lo c.hi bs) ∙ ap (λ l. out ++ l) (sym (write-next asks after s x1 x2 p b bs e))
+
+-- That a writer whose maker is in the state s asks for all of these bits, and has written `total` once it got them.
+abbrev pub Telling : {S : Type 0} → (S → Option ℕ) → (S → Bool → S) → List ℕ → S → List ℕ → ℕ → ℕ → List Bool → Type 0
+Telling asks after total s out x1 x2 bs = Asked asks after s bs × (stream asks after s out x1 x2 bs ≡ total)
+
+pub telling-first : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (m s : S) (out : List ℕ) (x1 x2 : ℕ) (bs : List Bool) → s ≡ m → Asked asks after m bs →
+    ((bs : List Bool) → stream asks after s out x1 x2 bs ≡ written asks after m bs) → Telling asks after (written asks after m bs) s out x1 x2 bs
+telling-first asks after m s out x1 x2 bs e a same = (subst (λ s. Asked asks after s bs) (sym e) a, same bs)
+
+pub telling-next : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (total : List ℕ) (s s' : S) (out out' : List ℕ) (x1 x2 y1 y2 : ℕ) (b : Bool) (bs : List Bool) →
+    Telling asks after total s out x1 x2 (b ∷ bs) → s' ≡ after s b → stream asks after s' out' y1 y2 bs ≡ stream asks after s out x1 x2 (b ∷ bs) → Telling asks after total s' out' y1 y2 bs
+telling-next asks after total s s' out out' x1 x2 y1 y2 b bs g e same = (subst (λ s. Asked asks after s bs) (sym e) g.0.1, same ∙ g.1)
+
+pub telling-asks : {S : Type 0} (asks : S → Option ℕ) (after : S → Bool → S) (total : List ℕ) (s : S) (out : List ℕ) (x1 x2 : ℕ) (b : Bool) (bs : List Bool) →
+    Telling asks after total s out x1 x2 (b ∷ bs) → asks s ≢ None
+telling-asks asks after total s out x1 x2 b bs g e = absurd (cc (e, g.0.0.1))
 
 num-same : (a b : Bool) → num a ≡ num b → a ≡ b
 num-same true true e = refl

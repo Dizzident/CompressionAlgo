@@ -1,22 +1,32 @@
 // pieces.h: a block whose parts are better packed by themselves, one after the other.
 //
-// That is so where the texts of packed streams would take more memory than the one who restores them may have: the first piece ends where OPEN_CAP is reached, and the next one starts
-// with all of the room. The form: the number of pieces, and for each its length, its packed length and what compress_body() wrote for it. A piece isn't cut again.
+// That is so where they are unlike (cuts.h), and where the texts of packed streams would take more memory than the one who restores them may have: the first piece ends where OPEN_CAP is
+// reached, and the next one starts with all of the room. The form: the number of pieces, and for each its length, its packed length and what compress_body() wrote for it. A piece isn't cut again.
 enum { CP_MOST = 1 << 10 };
 static __thread int g_piece;                             // within a piece
 static void compress_pieces(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
     if (g_piece) { compress_body(in, n, out, chosen, 0); return; }
     Buf all = {0}, one = {0};
     int64_t len[CP_MOST], size[CP_MOST];
-    int k = 0;
+    int64_t cut[CU_MOST];
+    int k = 0, found = 0, cuts = 0, next = 0;                // cuts that were found, how many are left, and the next one
     g_piece = 1;
     for (int64_t at = 0; at < n || !k; k++) {
-        one.n = g_ends = 0;
-        const int last = k == CP_MOST - 1;
-        g_may_end = !last;
-        compress_body(in + at, n - at, &one, k ? NULL : chosen, 0);
-        g_may_end = 0;
-        len[k] = g_ends ? g_ends : n - at; size[k] = one.n;
+        one.n = g_ends = g_cuts = g_runs_on = 0;
+        const int last = k >= CP_MOST - 1 - (cuts - next);   // then what is left is taken in one, or as it has been cut already
+        while (next < cuts && cut[next] <= at) next++;
+        const int64_t end = next < cuts ? cut[next] : n;
+        g_may_end = !last; g_whole = found || k + CU_MOST >= CP_MOST - 1;
+        compress_body(in + at, end - at, &one, k ? NULL : chosen, 0);
+        g_may_end = g_whole = 0;
+        if (g_cuts) { found = cuts = g_cuts; next = 0; for (int i = 0; i < cuts; i++) cut[i] = at + g_cut[i]; }
+        len[k] = g_ends ? g_ends : end - at; size[k] = one.n;
+        if (g_runs_on && next < cuts && at + len[k] == cut[next]) {       // that cut lies within a stream, and what is behind it couldn't be opened: once more without it
+            for (int i = next; i + 1 < cuts; i++) cut[i] = cut[i + 1];
+            cuts--; k--;
+            g_ends = 0;
+            continue;
+        }
         g_ends = 0;
         put(&all, one.p, one.n);
         at += len[k];

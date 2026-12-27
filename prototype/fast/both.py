@@ -1,10 +1,10 @@
-"""Compares the two decoders of opened streams, the C engine's and the one in Rattle (engine/deflate).
+"""Compares the two decoders of opened streams, the C engine's and the one in Rattle (engine/opened).
 
     bazel build //engine/restore                        # from the repository's root, once
     uv run python fast/both.py real                     # on the 25 datasets and the wide set
     uv run python fast/both.py made COUNT [SEED]        # on made-up streams
 
-A debug build of the C engine dumps the notes and parts of each input that it opens, and engine/restore puts the input together from them.
+A debug build of the C engine dumps the notes and parts of each input that it opens, and engine/restore, a driver around engine/opened, puts the input together from them.
 """
 
 import os

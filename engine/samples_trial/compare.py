@@ -1,7 +1,8 @@
 """compare.py FROM TO COUNT: tests engine/samples with COUNT made-up tables of numbers for each seed from FROM to TO. Stops at the first difference.
 
 num_run() of prototype/fast/fast.c codes each, and then it and engine/samples decode it, whole or damaged: they have to give the same numbers,
-or both nothing. TMPDIR says where the files go. C and RATTLE may name programs that are there already."""
+or both nothing. The numbers of each that isn't refused are then written again, behind the same weights: that has to be what C wrote, where nothing is damaged, and has to give
+the same numbers in any case. TMPDIR says where the files go. C and RATTLE may name programs that are there already."""
 
 import os
 import random
@@ -13,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FAST = ROOT / "prototype" / "fast"
+FAST = Path(os.environ.get("FAST") or ROOT / "prototype" / "fast")  # or another version of the C code
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/samples_trial/samples_trial")
 
 
@@ -74,9 +75,9 @@ def split(d):
         i += 20 + n
 
 
-def run(command, folder):
+def run(command, folder, *more):
     options = {"ASAN_OPTIONS": "detect_leaks=0"}
-    p = subprocess.run([command, folder / "cases", folder / "out"], capture_output=True, text=True, env={**os.environ, **options})
+    p = subprocess.run([command, folder / "cases", folder / "out", *more], capture_output=True, text=True, env={**os.environ, **options})
     assert p.returncode == 0 and "runtime error" not in p.stderr, (command, p.returncode, p.stderr[-3000:])
     return (folder / "out").read_bytes()
 
@@ -89,7 +90,8 @@ def main():
     c = Path(os.environ.get("C") or folder / "segments")
     if not c.exists():
         build(c)
-    good = refused = 0
+    good = refused = same = 0
+    took = [0, 0]
     for seed in range(first, last + 1):
         r = random.Random(seed)
         tables = [table(r) for _ in range(count)]
@@ -99,7 +101,8 @@ def main():
         whole = [k for k in range(count) if r.random() < 0.4]
         cases = [case if k in whole else hurt(r, case) for k, case in enumerate(cases)]
         (folder / "cases").write_bytes(b"".join(cases))
-        a, b, i = run(c, folder), run(RATTLE, folder), 0
+        a, b, i = run(c, folder), run(RATTLE, folder, folder / "again"), 0
+        again, at = (folder / "again").read_bytes(), 0
         for k, case in enumerate(cases):
             _, columns, order, bits, rows = struct.unpack_from("<5I", case)
             n = 1 + 8 * columns * rows if a[i] else 1
@@ -112,10 +115,22 @@ def main():
                 assert a[i], "C refuses what it wrote"
                 m = (1 << bits) - 1
                 assert all((x ^ y) & m == 0 for x, y in zip(struct.unpack(f"<{columns * rows}Q", a[i + 1 : i + n]), struct.unpack(f"<{columns * rows}Q", tables[k][16:]))), "C gives other numbers"
+            if a[i]:
+                size = struct.unpack_from("<I", again, at)[0]
+                if k in whole and again[at + 4 : at + 4 + size] != case[20:]:
+                    raise SystemExit(f"seed {seed}, table {k}: {columns} columns, order {order}, {bits} bits, {rows} rows: C writes {len(case) - 20} bytes, Rattle others, {size}")
+                at, same = at + 4 + size, same + (k in whole)
+                size = struct.unpack_from("<I", again, at)[0]
+                if k in whole:
+                    took = [took[0] + len(case) - 20, took[1] + size]
+                    if os.environ.get("SIZES"):
+                        head = (rows + 4095) // 4096 * columns * (1 + 2 * order)
+                        print(f"{columns} columns, order {order}, {bits} bits, {rows} rows: C {len(case) - 20}, own weights {size}, {'the same weights' if again[at + 4 : at + 4 + head] == case[20 : 20 + head] else ''}")
+                at += 4 + size
             good, refused, i = good + a[i], refused + (not a[i]), i + n
         assert i == len(a) == len(b)
     shutil.rmtree(folder)
-    print(f"C and Rattle agree on {good + refused} tables: {refused} refused, {good} the same numbers")
+    print(f"C and Rattle agree on {good + refused} tables: {refused} refused, {good} the same numbers; {same} of them were written again as C did. With C's weights these take {took[0]} bytes, with those of `fitted` {took[1]}")
 
 
 main()

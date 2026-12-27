@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-FAST = ROOT / "prototype" / "fast"
+FAST = Path(os.environ.get("FAST") or ROOT / "prototype" / "fast")  # or another version of the C code
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/planes_trial/planes_trial")
 
 

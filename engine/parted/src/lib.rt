@@ -2,13 +2,15 @@
 #![total]
 
 //! Data that is coded by its last bytes: `ln_decode` of `prototype/fast/fast.c`. Long data may be in up to 65 parts, for as many threads. All
-//! but the first go on from what was learned of the first one, which is gathered from places all over the data.
+//! but the first go on from what was learned of the first one, which is gathered from places all over the data. `pack` writes what `restore` reads.
 
-use blocks::join;
-use last::{bytes, copy, fresh, reach, Last};
+use blocks::{join, put_number};
+use last::{bytes, copy, fresh, reach, write, Last};
+use suited::said;
 use reading::{next, some, taken};
 
 ghost { from native.List use drop, take };
+ghost { use Rattle.parted.specs.Writing as writing };
 
 /// How data is cut: how many parts, how long the first one is, and from how many places it was gathered.
 #[derive(Clone, Copy)]
@@ -141,4 +143,181 @@ pub fn restore(r: &[u8], at: usize, n: usize, list: usize) -> Option<(Vec<u8>, u
         return Some((spread(&all, n, c), i));
     }
     Some((all, i))
+}
+
+// ---- the other way
+
+/// What stands in d from a to b, as far as there is any.
+fn gather(out: &mut Vec<u8>, d: &[u8], a: usize, b: usize) {
+    let b = if b < d.len() { b } else { d.len() };
+    if a < b {
+        join(out, &d[a..b]);
+    }
+}
+
+/// How data of n bytes is cut for so many threads that restore it. The first part is a 16th, and each other part has 256 KB or more.
+fn planned(n: usize, jobs: usize) -> Cuts
+    requires { n < 2147483648 }
+    ensures { writing.Cut n result }
+{
+    if n < 2097152 || jobs < 2 {
+        return Cuts { parts: 1, first: n, places: 1 };
+    }
+    let part = n / 16 / 4096;
+    let first = if part < 64 { 64 } else if part > 512 { 512 } else { part }; // blocks of 4096 bytes
+    let most = (n - first * 4096) / 262144;
+    let jobs = if jobs < 64 { jobs } else { 64 };
+    let after = if most < jobs { most } else { jobs };
+    let places = if after < 2 { 1 } else { after };
+    Cuts { parts: 1 + places, first: first / places * places * 4096, places }
+}
+
+/// So many parts as pay, where the first one took so many bytes: each one more takes some 50 bytes.
+fn fewer(n: usize, c: Cuts, took: usize) -> usize
+    requires { (n < 2147483648) × writing.Cut n c }
+    ensures { ((result ≡ c.parts) ⊎ ((3 ≤ result) × (result ≤ c.parts))) }
+{
+    if c.parts <= 3 || took >= 4294967296 {
+        return c.parts;
+    }
+    let pay = took * (n - c.first) / (c.first * 1600);
+    if c.parts - 1 <= pay {
+        c.parts
+    } else if pay < 2 {
+        3
+    } else {
+        1 + pay
+    }
+}
+
+/// The data in the order in which it is coded: what the first part is gathered from comes in front.
+fn gathered(d: &[u8], c: Cuts) -> Vec<u8>
+    requires { (length d.now < 2147483648) × writing.Cut (length d.now) c }
+{
+    let n = d.len();
+    let each = c.first / c.places;
+    let blocks = (n - c.first) / 4096;
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    let mut r: usize = 0;
+    for k in 0..c.places {
+        let to = blocks * k / c.places * 4096;
+        gather(&mut rest, d, r + k * each, to + k * each);
+        gather(&mut first, d, to + k * each, to + k * each + each);
+        r = to;
+    }
+    gather(&mut rest, d, r + c.first, n);
+    join(&mut first, &rest);
+    first
+}
+
+/// The same, and how it is cut in the end: `spread` has to undo it.
+fn ordered(d: &[u8], c: Cuts) -> (Vec<u8>, Cuts)
+    requires { (length d.now < 2147483648) × writing.Cut (length d.now) c }
+    ensures cut { writing.Cut (length d.now) result.1 }
+    ensures long { length result.0 ≡ length d.now }
+    ensures back { specs.laid (length d.now) result.1 result.0 ≡ d.now }
+{
+    let n = d.len();
+    if c.places > 1 {
+        let all = gathered(d, c);
+        if all.len() == n && spread(&all, n, c)[..] == d[..] {
+            return (all, c);
+        }
+    }
+    let mut all = Vec::new();
+    join(&mut all, d);
+    (all, Cuts { parts: c.parts, first: c.first, places: 1 })
+}
+
+/// What there is once the first part is coded.
+#[derive(Drop)]
+pub struct Begun {
+    pub c: Cuts,
+    pub all: Vec<u8>, // the data in the order in which it is coded
+    pub m: Last,      // it has learned the first part
+    pub stream: Vec<u8>,
+}
+
+fn first(d: &[u8], c: Cuts, list: usize) -> Begun
+    requires { (length d.now < 2147483648) × writing.Cut (length d.now) c }
+    ensures { writing.Begins list d.now result }
+{
+    let (all, c) = ordered(d, c);
+    let mut m = fresh(d.len(), c.first, list);
+    let mut out = Vec::new();
+    let stream = write(&all[..c.first], &mut m, &mut out, &said(&all[..c.first], 0, list, &[]));
+    Begun { c, all, m, stream }
+}
+
+/// The first part, and how many come after it. Each place breaks what came before off, so there is but one where the first part comes down to
+/// next to nothing.
+fn begin(d: &[u8], list: usize, jobs: usize) -> Begun
+    requires { length d.now < 2147483648 }
+    ensures { writing.Begins list d.now result }
+{
+    let n = d.len();
+    let mut b = first(d, planned(n, jobs), list);
+    if b.c.places > 1 && b.stream.len() < b.c.places * 500 {
+        b = first(d, Cuts { parts: b.c.parts, first: b.c.first, places: 1 }, list);
+    }
+    b.c.parts = fewer(n, b.c, b.stream.len());
+    b
+}
+
+/// The stream of part k, of 1 to b.c.parts - 1.
+fn part(b: &Begun, n: usize, k: usize) -> Vec<u8>
+    requires { (n < 2147483648) × (writing.Cut n b.now.c × ((length b.now.all ≡ n) × (specs.Learned b.now.m × ((1 ≤ k) × (k < b.now.c.parts))))) }
+    ensures { writing.Further b.now.m (take b.now.c.first b.now.all) (specs.slice (specs.end n b.now.c k) (specs.end n b.now.c (k + 1)) b.now.all) result }
+{
+    let from = end(n, b.c, k);
+    let to = end(n, b.c, k + 1);
+    let mut own = copy(&b.m);
+    matches::widen(&mut own.matches.far, reach(b.c.first + (to - from)));
+    let mut out = Vec::new();
+    join(&mut out, &b.all[..b.c.first]);
+    let mut all = Vec::new();
+    join(&mut all, &b.all[..b.c.first]);
+    join(&mut all, &b.all[from..to]);
+    let said = said(&all, b.c.first, own.list, &own.past.steps);
+    write(&all, &mut own, &mut out, &said)
+}
+
+fn put_cuts(out: &mut Vec<u8>, n: usize, c: Cuts)
+    requires { c.first < 2147483648 }
+    ensures { out.new ≡ out.old ++ writing.heads n c }
+{
+    if n < 2097152 {
+        return;
+    }
+    put_number(out, c.parts as u64);
+    if c.parts == 1 {
+        return;
+    }
+    put_number(out, (c.first / 4096) as u64);
+    put_number(out, c.places as u64);
+}
+
+/// d by one of the five lists of contexts, in parts for so many threads that restore it. It learns from the order of the bytes only.
+pub fn pack(d: &[u8], list: usize, jobs: usize) -> Vec<u8>
+    requires { length d.now < 2147483648 }
+    ensures back { (tail : List ℕ) → specs.restore (length d.now) list (result ++ tail) ≡ Some (d.now, tail) }
+{
+    let n = d.len();
+    let b = begin(d, list, jobs);
+    let mut streams: Vec<Vec<u8>> = Vec::new();
+    for k in 1..b.c.parts {
+        streams.push(part(&b, n, k));
+    }
+    let mut out = Vec::new();
+    put_cuts(&mut out, n, b.c);
+    put_number(&mut out, b.stream.len() as u64);
+    'sizes: for s in &streams {
+        put_number(&mut out, s.len() as u64);
+    }
+    join(&mut out, &b.stream);
+    'streams: for s in &streams {
+        join(&mut out, s);
+    }
+    out
 }

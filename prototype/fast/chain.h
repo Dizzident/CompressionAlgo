@@ -452,13 +452,17 @@ static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int
     free(M);
 }
 
-static void ch_blob(const uint8_t *p, int64_t n, Buf *out) {
+// The dictionaries, the strings and the records apart, each as data of its own. held: what the decoder holds of them by then.
+static void ch_blob(const uint8_t *p, int64_t n, int64_t *held, Buf *out) {
+    const int64_t was = g_held;
     put_u64(out, n);
+    holds(*held += n);
     if (n < 4096) { if (n) rest_encode(p, n, out); } else encode_plan(p, n, (Plan){PATH_BWT}, out);
+    g_held = was;
 }
 static uint8_t *ch_unblob(Rd *r, int64_t *n, int64_t most) {
     *n = get_in(r, 0, most);
-    uint8_t *p = got(calloc(1, *n + 32));
+    uint8_t *p = hold(*n);
     if (*n) decompress_body(r, p, *n, 4);
     return p;
 }
@@ -590,7 +594,8 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
             }
             for (int64_t i = 0; i < nr; i++) if (!is[i]) put(&other, in + at[i], at[i + 1] - at[i]);
             put(&other, in + at[nr], n - at[nr]);
-            ch_blob(words.p, words.n, out); ch_blob(strs.p, strs.n, out); ch_blob(other.p, other.n, out);
+            int64_t held = 0;
+            ch_blob(words.p, words.n, &held, out); ch_blob(strs.p, strs.n, &held, out); ch_blob(other.p, other.n, &held, out);
             Coder c;
             coder_init_enc(&c, m * t->nc * 5);
             int lag = 0;
@@ -652,29 +657,28 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     Coder c;
     coder_init_dec(&c, get_bytes(r, size), size);
     // the strings' columns come first, so where a record ends is known when the others need it
-    uint8_t *end8 = got(malloc(m + 1));
+    uint8_t *end8 = got(calloc(1, m + 1));
     int lag = 0;
     ChPredictor *M = got(malloc(sizeof *M));
     int nstr = 0, scol[CH_FIELDS];
     for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_STR) { must(nstr < CH_FIELDS); scol[nstr++] = j; }
-    int32_t *slen = got(calloc(m * (nstr + 1), sizeof *slen));
-    int64_t *soff = got(malloc(sizeof *soff * (m * (nstr + 1) + 1)));
-    {
-        int64_t a = 0;
-        for (int s = 0; s < nstr; s++) for (int64_t i = 0; i < m; i++) { soff[s * m + i] = a; slen[s * m + i] = 1 + strs[a]; a += 1 + strs[a]; must(a <= sn); }
+    // Each column's strings lie one after the other, so a place in each of them will do. (A table of all places took 12 bytes a string, and an empty string takes one.)
+    int64_t soff[CH_FIELDS], a = 0;
+    for (int s = 0; s < nstr; s++) {
+        soff[s] = a;
+        for (int64_t i = 0; i < m; i++) { const int k = 1 + strs[a]; a += k; must(a <= sn); end8[i] = (uint8_t)(end8[i] + k); }
     }
     int fixed = g.l.p + g.l.w;
     for (int f = 0; f < g.nf; f++) if (!g.f[f].str) fixed += g.f[f].cnt;
     for (int pass = 0; pass < 2; pass++) {
         if (pass) {
             for (int64_t i = 0; i < m; i++) {
-                int e = fixed;
+                int e = fixed + end8[i];              // what its strings take, of which only the last bits count
                 for (int j = 0; j < t->nc; j++) {
                     const ChCol *q = &t->c[j];
                     if (q->field < 0 || !g.f[q->field].str || q->type == CH_STR) continue;
                     e += t->words[j][q->type == CH_DROP ? t->map[j][t->x[q->src][i]] : t->x[j][i]].n;
                 }
-                for (int s = 0; s < nstr; s++) e += slen[s * m + i];
                 end8[i] = (uint8_t)(e & 7);
             }
             for (int b = 9; b >= 0; b--) lag = lag << 1 | code(&c, 0, 2048);
@@ -710,13 +714,13 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
                 const uint32_t z = (uint32_t)(ch_at(&t->step[j], x[0] << 16 | x[m] << 8 | x[2 * m])) + (uint32_t)(int8_t)x[3 * m];
                 memcpy(v + e, &z, 4); e += 4;
             } else {
-                const ChSpan w = q->type == CH_STR ? (ChSpan){strs + soff[s * m + i], slen[s * m + i]} : t->words[j][q->type == CH_DROP ? t->map[j][t->x[q->src][i]] : t->x[j][i]];
-                s += q->type == CH_STR;
+                const ChSpan w = q->type == CH_STR ? (ChSpan){strs + soff[s], 1 + strs[soff[s]]} : t->words[j][q->type == CH_DROP ? t->map[j][t->x[q->src][i]] : t->x[j][i]];
+                if (q->type == CH_STR) soff[s++] += w.n;
                 must(e + w.n <= (int)sizeof v - 4 * CH_COLS - 8);   // room for the columns of bytes, which are not checked
                 memcpy(v + e, w.p, w.n); e += w.n;
             }
         }
-        if (!g.nf) e = h;                             // nothing but the head
+        if (!g.nf) { must(e >= g.l.p); e = h; }       // nothing but the head
         const int64_t len = e - g.K, tot = ch_total(len, &g.l);
         const int d = g.skip[v[0]];
         must(len >= 0 && tot <= n - o && e >= h + d && e - d <= tot);
@@ -728,5 +732,5 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     }
     must(n - o == on - oo);
     memcpy(out + o, other + oo, n - o);
-    free(not); free(words); free(strs); free(other); free(end8); free(slen); free(soff); ch_free(t);
+    free(not); free(words); free(strs); free(other); free(end8); ch_free(t);
 }

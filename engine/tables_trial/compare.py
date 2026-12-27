@@ -17,7 +17,7 @@ from pathlib import Path
 from frames import frame, width
 
 ROOT = Path(__file__).resolve().parents[2]
-FAST = ROOT / "prototype" / "fast"
+FAST = Path(os.environ.get("FAST") or ROOT / "prototype" / "fast")  # or another version of the C code
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/tables_trial/tables_trial")
 CHANGES = [
     ("    rest_encode(edge, g.o + (n - tail), out);\n", "    put_u64(out, 0); put(out, edge, (size_t)(g.o + (n - tail)));\n"),
@@ -181,4 +181,5 @@ def main():
     print(f"C and Rattle agree on {good + refused} tables of {size} bytes: {refused} refused, {good} the same bytes")
 
 
-main()
+if __name__ == "__main__":
+    main()

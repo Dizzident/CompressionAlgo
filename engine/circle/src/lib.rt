@@ -5,6 +5,7 @@
 //! bytes stand in the order of what follows them, so each leads to the row of the end that is longer by itself, and the rows make one circle.
 //! And data that was read by columns or by fields.
 
+ghost { from Rattle.circle.specs.Walking use Goes, Linked, Ran };
 ghost { from native.List use get_elem?, get_or };
 
 /// How many bytes there are of each value.
@@ -54,6 +55,118 @@ fn links(t: &[u8]) -> Vec<u32>
     out
 }
 
+// ---- many walks at once
+
+// Each step of the walk waits for the memory, but the memory can serve many at once. So walks begin in all rows that `apart` divides, the marked
+// ones, and go on in turn. Each ends in the next marked row, or in that of the whole data. Then those that lead from row 0 are put together.
+
+const LANES: usize = 32;
+
+/// A walk that goes on.
+#[derive(Drop)]
+struct Lane {
+    mark: usize, // it began in row mark * apart
+    r: usize, // where it is
+    bytes: Vec<u8>, // what it met
+}
+
+/// One that has ended.
+#[derive(Drop)]
+struct Run {
+    bytes: Vec<u8>,
+    end: usize, // the row
+}
+
+/// One step. A walk that ends makes room for that from the next mark.
+#[inline(always)]
+fn stride(t: &[u8], to: &[u32], row: usize, apart: usize, l: &mut Lane, runs: &mut Vec<Option<Run>>, next: &mut usize)
+    requires links { Linked t.now to.now }
+    requires { (0 < apart) × (((length runs.old - 1) * apart ≤ length t.now) × (length t.now < 4294967295)) }
+    requires is { l.old.mark < length runs.old }
+    requires walks { Goes t.now row apart (length runs.old) l.old }
+    requires ran { Ran t.now row apart runs.old }
+    ensures walks { Goes t.now row apart (length runs.old) l.new }
+    ensures ran { Ran t.now row apart runs.new }
+    ensures same { length runs.new ≡ length runs.old }
+{
+    let r = l.r;
+    let i = if r < row { r } else { r.saturating_sub(1) };
+    if r != row && i < t.len() && i < to.len() {
+        l.bytes.push(t[i]);
+        l.r = to[i] as usize;
+        if l.r % apart != 0 {
+            return;
+        }
+    }
+    let bytes = std::mem::replace(&mut l.bytes, Vec::with_capacity(apart));
+    runs[l.mark] = Some(Run { bytes, end: l.r });
+    l.mark = *next;
+    if *next < runs.len() {
+        l.r = *next * apart;
+        *next += 1;
+    }
+}
+
+/// The walks from all marks. One that isn't done in time is missing.
+fn walks(t: &[u8], to: &[u32], row: usize, apart: usize) -> Vec<Option<Run>>
+    requires links { Linked t.now to.now }
+    requires { (0 < apart) × (length t.now < 4294967295) }
+    ensures { Ran t.now row apart result }
+{
+    let mut runs: Vec<Option<Run>> = Vec::new();
+    for _ in 0..t.len() / apart + 1 {
+        runs.push(None);
+    }
+    let mut lanes: Vec<Lane> = Vec::with_capacity(LANES);
+    let mut next = LANES;
+    'begin: for w in 0..LANES {
+        lanes.push(Lane { mark: w, r: if w < runs.len() { w * apart } else { 0 }, bytes: Vec::with_capacity(apart) });
+    }
+    'rounds: for _ in 0..t.len() {
+        let mut more = false;
+        for w in 0..lanes.len() {
+            if lanes[w].mark < runs.len() {
+                stride(t, to, row, apart, &mut lanes[w], &mut runs, &mut next);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    runs
+}
+
+/// The walk from row 0 to `row`, if it is as long as t and all of it is there.
+fn joined(t: &[u8], runs: &[Option<Run>], row: usize, apart: usize) -> Option<Vec<u8>>
+    requires { 0 < apart }
+    requires ran { Ran t.now row apart runs.now }
+    ensures { (out : List ℕ) → result ≡ Some out → specs.unsort t.now row ≡ Some out }
+{
+    let n = t.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut r = 0usize;
+    'whole: while out.len() < n {
+        let m = r / apart;
+        if m * apart != r || m >= runs.len() {
+            return None;
+        }
+        let Some(run) = &runs[m] else {
+            return None;
+        };
+        if run.bytes.len() == 0 || run.bytes.len() > n - out.len() {
+            return None;
+        }
+        out.extend_from_slice(&run.bytes);
+        r = run.end;
+    }
+    if r != row {
+        return None;
+    }
+    out.reverse();
+    Some(out)
+}
+
 /// The data whose ends, sorted, have the bytes t before them, where the end in row `row` is the whole data, with no byte before it. Nothing if
 /// the rows make no circle.
 pub fn unsort(t: &[u8], row: usize) -> Option<Vec<u8>>
@@ -62,6 +175,13 @@ pub fn unsort(t: &[u8], row: usize) -> Option<Vec<u8>>
 {
     let n = t.len();
     let to = links(t);
+    if n >= 65536 {
+        let apart = 1usize << (n.ilog2().saturating_sub(13) % 32); // a power of 2, for between 8,192 and 16,384 marks
+        let out = joined(t, &walks(t, &to, row, apart), row, apart);
+        if out.is_some() {
+            return out;
+        }
+    }
     let mut out: Vec<u8> = vec![0; n];
     let mut left = n;
     let mut r: usize = 0;

@@ -4,7 +4,7 @@
 //! Data that is made bit by bit. A `Maker` holds what it has made so far, asks for the next bit until it is done, and learns each
 //! one. `make` gives it the bits of a stream, and `there_and_back` in the spec says that the right bits come back, whatever the maker.
 
-use coder64::Decoder;
+use coder64::{Decoder, Encoder};
 
 ghost { from native.List use drop };
 ghost { from Rattle.coder64.specs use window };
@@ -57,4 +57,44 @@ pub fn make<M: Maker + Drop>(m: M, input: &[u8]) -> Option<M>
         fuel -= 1;
     }
     if d.over(input) { None } else { Some(now) }
+}
+
+/// Writes the stream of a maker: what the maker is after the bits so far, and the coder.
+#[derive(Drop)]
+pub struct Writer<M> {
+    pub now: M,
+    pub c: Encoder,
+}
+
+impl<M: Maker + Drop> Writer<M> {
+    pub fn new(m: M) -> Writer<M>
+        ensures now { result.now ≡ m }
+        ensures stream {
+            (bs : List Bool) → specs.stream M-Maker.asks M-Maker.after result.now result.c.out result.c.x1 result.c.x2 bs ≡ specs.written M-Maker.asks M-Maker.after m bs
+        }
+    {
+        Writer { now: m, c: Encoder::new() }
+    }
+
+    /// The next bit that the maker asks for.
+    pub fn tell(&mut self, bit: bool)
+        requires { M-Maker.asks self.old.now ≢ None }
+        ensures now { self.new.now ≡ M-Maker.after self.old.now bit }
+        ensures stream {
+            (bs : List Bool) → specs.stream M-Maker.asks M-Maker.after self.new.now self.new.c.out self.new.c.x1 self.new.c.x2 bs
+              ≡ specs.stream M-Maker.asks M-Maker.after self.old.now self.old.c.out self.old.c.x1 self.old.c.x2 (bit ∷ bs)
+        }
+    {
+        if let Some(p) = self.now.next() {
+            self.c.code(bit, p);
+            self.now.learn(bit);
+        }
+    }
+
+    pub fn finish(self) -> Vec<u8>
+        ensures { result ≡ specs.stream M-Maker.asks M-Maker.after self.now self.c.out self.c.x1 self.c.x2 [] }
+    {
+        let Writer { c, .. } = self;
+        c.finish()
+    }
 }

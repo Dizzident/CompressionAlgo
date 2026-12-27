@@ -1,13 +1,17 @@
 -- What is read bit by bit, as a tree. `walk` says what a stream makes of a tree. In `Writing`, `write` says which stream some bits have, and
--- `there-and-back` that the one undoes the other, for every tree. In `Always` stands what holds for all that a tree may give.
+-- `there-and-back` that the one undoes the other, for every tree. In `Always` stands what holds for all that a tree may give, and in `Reading`
+-- how readings go together.
 
 pub mod Always
+pub mod Reading
 pub mod Writing
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.choices.types use Source
+pub from Rattle.coder64.specs use Shares
 from Rattle.coder64.specs use
     Between, Cut, FULL, Got, Range, bit-undoes, bit-words, cut_bit, end, end-fits, end-length, full-range, got_byte, num, read_bit
+from Rattle.coder64.specs.Odds use Odds, chance, got_of, shares, tenths
 from Rattle.numbers.specs use adapt, p_of
 from Rattle.numbers.types use Numbers
 from RattleGenerated.Prelude use None, Option, Some, ⊤
@@ -25,17 +29,32 @@ pub data Tree (A : Type 0) : Type 0 where
   ask : ℕ → (Bool → Tree A) → Tree A
   -- A byte of which nothing is known: each value has the same chance.
   whole : (ℕ → Tree A) → Tree A
+  -- One of a few symbols, with these chances.
+  among : Odds → (ℕ → Tree A) → Tree A
 
 abbrev pub bind : {A B : Type 0} → Tree A → (A → Tree B) → Tree B
 bind (done a) f = f a
 bind (ask p g) f = ask p (λ b. bind (g b) f)
 bind (whole g) f = whole (λ c. bind (g c) f)
+bind (among o g) f = among o (λ c. bind (g c) f)
 
 abbrev pub bit : ℕ → Tree Bool
 bit p = ask p done
 
 abbrev pub byte : Tree ℕ
 byte = whole done
+
+-- The same as a bit, but with one of 65536 chances.
+abbrev pub bit16 : ℕ → Tree Bool
+bit16 p = among (chance p) (λ v. done (eqb v 1))
+
+-- A digit of which nothing is known.
+abbrev pub digit : Tree ℕ
+digit = among tenths done
+
+-- One of 16, whose shares of 65536 begin where the list says.
+abbrev pub share : List ℕ → Tree ℕ
+share l = among (shares l) done
 
 -- A bit whose probability is counter i of t, which it then teaches.
 abbrev pub counted : ℕ → ℕ → List ℕ → Tree (Bool × List ℕ)
@@ -71,6 +90,7 @@ unfoldable pub walk : {A : Type 0} → Tree A → Place → Read A
 walk (done a) s = record { value = a; place = s }
 walk (ask p f) s = let b = read_bit s.lo s.hi p s.rest in walk (f b) (went s (cut_bit s.lo s.hi p b))
 walk (whole f) s = let g = got_byte s.lo s.hi s.rest in walk (f g.v) (moved s g)
+walk (among o f) s = let g = got_of o s.lo s.hi s.rest in walk (f g.v) (moved s g)
 
 -- That the source stood where `old` says, and stands where `new` does now, after v was read.
 abbrev pub Reads : {A : Type 0} → Tree A → Source → Source → A → Type 0
@@ -91,6 +111,7 @@ unfolding walk
 walk-bind (done a) f s = refl
 walk-bind (ask p g) f s = let b = read_bit s.lo s.hi p s.rest in walk-bind (g b) f (went s (cut_bit s.lo s.hi p b))
 walk-bind (whole g) f s = let c = got_byte s.lo s.hi s.rest in walk-bind (g c.v) f (moved s c)
+walk-bind (among o g) f s = let c = got_of o s.lo s.hi s.rest in walk-bind (g c.v) f (moved s c)
 
 -- Whatever a tree reads more, a stream that is over stays over.
 pub stays-over : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → s.size + 8 < s.pos →
@@ -101,12 +122,30 @@ stays-over (ask p g) s m h =
     let b = read_bit s.lo s.hi p s.rest in
     let c = cut_bit s.lo s.hi p b in stays-over (g b) (went s c) (min-le_right (s.pos + 4 * c.words) FULL) (omega (m, h))
 stays-over (whole g) s m h = let c = got_byte s.lo s.hi s.rest in stays-over (g c.v) (moved s c) (min-le_right (s.pos + 4 * c.words) FULL) (omega (m, h))
+stays-over (among o g) s m h = let c = got_of o s.lo s.hi s.rest in stays-over (g c.v) (moved s c) (min-le_right (s.pos + 4 * c.words) FULL) (omega (m, h))
 
 -- So nothing comes of it.
 pub over-ends : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → over s ≡ true → ended (walk t s) ≡ None
 over-ends t s m h =
     let far = (ltb-eq-true_iff (s.size + 8) s.pos).0 h in
     ap (λ b. cond b None (Some (walk t s).value)) ((ltb-eq-true_iff ((walk t s).place.size + 8) (walk t s).place.pos).1 (stays-over t s m far).1)
+
+pub stays-below : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → (walk t s).place.pos ≤ FULL
+unfolding walk
+stays-below (done a) s m = m
+stays-below (ask p g) s m =
+    let b = read_bit s.lo s.hi p s.rest in let c = cut_bit s.lo s.hi p b in stays-below (g b) (went s c) (min-le_right (s.pos + 4 * c.words) FULL)
+stays-below (whole g) s m = let c = got_byte s.lo s.hi s.rest in stays-below (g c.v) (moved s c) (min-le_right (s.pos + 4 * c.words) FULL)
+stays-below (among o g) s m = let c = got_of o s.lo s.hi s.rest in stays-below (g c.v) (moved s c) (min-le_right (s.pos + 4 * c.words) FULL)
+
+was-over : {A : Type 0} (b : Bool) (v : A) → cond b None (Some v) ≡ None → b ≡ true
+was-over true v h = refl
+was-over false v h = cc
+
+-- If nothing comes of a tree, nothing comes of one that goes on from there.
+pub none-stays : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s : Place) → s.pos ≤ FULL → ended (walk t s) ≡ None → ended (walk (bind t f) s) ≡ None
+none-stays t f s m h =
+    let r = walk t s in ap ended (walk-bind t f s) ∙ over-ends (f r.value) r.place (stays-below t s m) (was-over (over r.place) r.value h)
 
 -- ---- numbers
 
@@ -185,6 +224,12 @@ even-end v s = refl
 
 pub reads-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s0 s1 s2 : Source) (a : A) (b : B) → Reads t s0 s1 a → Reads (f a) s1 s2 b → Reads (bind t f) s0 s2 b
 reads-bind t f s0 s1 s2 a b h i = reads-then t f s0 s1 a h ∙ i
+
+pub reads-as : {A : Type 0} (t u : Tree A) (s0 s1 : Source) (v w : A) → t ≡ u → v ≡ w → Reads t s0 s1 v → Reads u s0 s1 w
+reads-as t u s0 s1 v w e f h = subst (λ t. Reads t s0 s1 w) e (subst (λ v. Reads t s0 s1 v) f h)
+
+pub reads-end : {A B : Type 0} (t : Tree A) (f : A → B) (s0 s1 : Source) (a : A) (b : B) → Reads t s0 s1 a → f a ≡ b → Reads (bind t (λ a. done (f a))) s0 s1 b
+reads-end t f s0 s1 a b h e = reads-bind t (λ a. done (f a)) s0 s1 s1 a b h (ap (λ b. walk (done b) (place s1)) e ∙ reads-done b s1)
 
 pub reads-number : (ctx : ℕ) (c : Numbers) (s0 s1 s2 s3 : Source) (a : ℕ) (len top : List ℕ) (k two first left v r : ℕ) → k ≡ a - 64 → two ≡ least (k - 1) 2 →
     left ≡ k - 1 - least (k - 1) 2 → r ≡ cond (eqb k 0) 0 v → Reads (climb 6 (ctx * 64) 4 1 c.len) s0 s1 (a, len) →

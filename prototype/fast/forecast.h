@@ -48,7 +48,46 @@ static double fc_exp(double x) {               // for |x| <= 60
     memcpy(&p, &b, 8);
     return y * p;
 }
-FC_IN double fc_ask(const FcLsq *q) { return fc_sum(q->w[0] * q->x[0], q->w[1] * q->x[1]); }
+FC_IN double fc_ask(const FcLsq *q) { // the inputs, times their weights
+    return fc_sum(q->w[0] * q->x[0], q->w[1] * q->x[1]);
+}
+#if defined(__AVX2__) && !defined(__AVX512F__)
+#include <immintrin.h>
+// The same as below by halves, which the compiler would take apart number by number.
+FC_IN double fc_sum4(__m256d a, __m256d b) { double t[4]; _mm256_storeu_pd(t, _mm256_add_pd(a, b)); return (t[0] + t[1]) + (t[2] + t[3]); }
+FC_IN void fc_learn_n(FcLsq *q, double y, const int used) {
+    if (!q->n++) { memset(q->w, 0, sizeof q->w); memset(q->P, 0, sizeof q->P); }
+    const double *const x = (const double *)q->x;
+    double *const w = (double *)q->w;
+    __m256d g[4] = {_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd()};
+    for (int i = 0; i < used; i++) {
+        double *const row = (double *)q->P[i];
+        if (__builtin_expect(row[i] == 0, 0) && x[i] != 0) row[i] = 1000 / (x[i] * x[i]);
+        const __m256d v = _mm256_set1_pd(x[i]);
+#pragma GCC unroll 4
+        for (int k = 0; k < used / 4; k++) g[k] = _mm256_add_pd(g[k], _mm256_mul_pd(_mm256_load_pd(row + 4 * k), v));
+    }
+    __m256d a[4], b[4];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) { const __m256d in = _mm256_load_pd(x + 4 * k); a[k] = _mm256_mul_pd(in, g[k]); b[k] = _mm256_mul_pd(_mm256_load_pd(w + 4 * k), in); }
+    const double d = FC_KEEP + fc_sum4(_mm256_add_pd(a[0], a[2]), _mm256_add_pd(a[1], a[3])), e = (y - fc_sum4(_mm256_add_pd(b[0], b[2]), _mm256_add_pd(b[1], b[3]))) / d;
+    if (!(d > 0) || !(d < 1e30) || !(fabs(e) < 1e30)) { q->n = 0; return; }
+    const double up = 1 / FC_KEEP, over = up / d;
+    double own[16] __attribute__((aligned(32)));
+    __m256d by[4];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+        _mm256_store_pd(w + 4 * k, _mm256_add_pd(_mm256_load_pd(w + 4 * k), _mm256_mul_pd(g[k], _mm256_set1_pd(e))));
+        _mm256_store_pd(own + 4 * k, g[k]); by[k] = _mm256_mul_pd(g[k], _mm256_set1_pd(over));
+    }
+    for (int i = 0; i < used; i++) {
+        double *const row = (double *)q->P[i];
+        const __m256d v = _mm256_set1_pd(own[i]);
+#pragma GCC unroll 4
+        for (int k = 0; k < used / 4; k++) _mm256_store_pd(row + 4 * k, _mm256_sub_pd(_mm256_mul_pd(_mm256_load_pd(row + 4 * k), _mm256_set1_pd(up)), _mm256_mul_pd(by[k], v)));
+    }
+}
+#else
 // The inputs came to y. Of the inputs, only the first `used` were ever anything but 0: 8 or 16.
 FC_IN void fc_learn_n(FcLsq *q, double y, const int used) {
     if (!q->n++) { memset(q->w, 0, sizeof q->w); memset(q->P, 0, sizeof q->P); }
@@ -66,6 +105,7 @@ FC_IN void fc_learn_n(FcLsq *q, double y, const int used) {
     const FcV k0 = g0 * over, k1 = g1 * over;
     for (int i = 0; i < used; i++) { const double g = i < 8 ? g0[i & 7] : g1[i & 7]; q->P[i][0] = q->P[i][0] * up - k0 * g; if (used > 8) q->P[i][1] = q->P[i][1] * up - k1 * g; }
 }
+#endif
 static __attribute__((noinline)) void fc_learn_8(FcLsq *q, double y) { fc_learn_n(q, y, 8); }
 static __attribute__((noinline)) void fc_learn_16(FcLsq *q, double y) { fc_learn_n(q, y, 16); }
 // The forecasts for the number that comes at place p.

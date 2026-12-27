@@ -1,0 +1,212 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! LZW packed again, as `prototype/fast/unlzw.h` does it: codes of up to 12 bits, in blocks that say their length. The packer is greedy, so its output follows from
+//! what is inside and from two habits: after how many codes it starts afresh, and how long its blocks are.
+
+use lists::{at16, at32, at8, put16, put32, put8};
+
+ghost { from native.List use length, replicate };
+
+/// The codes so far as bytes, cut into blocks.
+#[derive(Drop)]
+pub struct Blocks {
+    pub out: Vec<u8>,
+    pub block: u8, // how long each is
+    pub room: usize, // what is left of the last one
+    pub waiting: u32, // bits that don't make a byte yet, the lowest first
+    pub count: u32,
+}
+
+/// The strings that have a code: the code of all but the last byte, and that byte, in a table that is looked through from a place that follows from both.
+#[derive(Drop)]
+pub struct Strings {
+    pub keys: Vec<u32>, // 0 where there is none
+    pub codes: Vec<u16>,
+}
+
+/// The packer after some of the text.
+#[derive(Drop)]
+pub struct Packer {
+    pub to: Blocks,
+    pub strings: Strings,
+    pub prefix: u16, // the code of the string that has begun
+    pub next: u32, // the next one to be given
+    pub width: u32,
+    pub sent: u64, // codes since the last fresh start
+}
+
+const SLOTS: usize = 16384;
+
+fn byte(b: &mut Blocks, v: u8)
+    ensures { b.new ≡ specs.byte b.old v }
+{
+    if b.room == 0 {
+        b.out.push(b.block);
+        b.room = b.block as usize;
+    }
+    b.out.push(v);
+    if b.room > 0 {
+        b.room -= 1;
+    }
+}
+
+/// Sends a code of n bits.
+fn code(b: &mut Blocks, c: u32, n: u32)
+    ensures { b.new ≡ specs.code b.old c n }
+{
+    let had = b.count % 8;
+    b.waiting = b.waiting | c % 65536 << had; // a symbol of more than n bits spills into the next code, as in C
+    b.count = had + n % 16;
+    let mut f: usize = 3;
+    while f > 0 {
+        f -= 1;
+        if b.count >= 8 {
+            let v = (b.waiting % 256) as u8;
+            byte(b, v);
+            b.waiting = b.waiting / 256;
+            b.count -= 8;
+        }
+    }
+}
+
+/// Where a string is, or would go.
+fn slot(keys: &[u32], key: u32) -> usize
+    ensures { result ≡ specs.slot keys.now key }
+{
+    let mut h = (key.wrapping_mul(2654435761) / 262144) as usize;
+    let mut f = keys.len();
+    while f > 0 {
+        f -= 1;
+        let k = at32(keys, h);
+        if k == 0 || k == key {
+            return h;
+        }
+        h = (h + 1) % SLOTS;
+    }
+    h
+}
+
+fn no_strings() -> Strings
+    ensures { result ≡ specs.no_strings }
+{
+    Strings { keys: vec![0; SLOTS], codes: vec![0; SLOTS] }
+}
+
+/// The code of the string that has begun goes out. The width follows the reader's table, which is one behind.
+fn send(p: &mut Packer)
+    ensures { p.new ≡ specs.send p.old }
+{
+    code(&mut p.to, p.prefix as u32, p.width);
+    p.sent = p.sent.wrapping_add(1);
+}
+
+fn widen(p: &mut Packer)
+    ensures { p.new ≡ specs.widen p.old }
+{
+    if p.next <= 4096 {
+        if p.width < 12 && p.next == 1 << p.width {
+            p.width += 1;
+        }
+        p.next += 1;
+    }
+}
+
+/// One more symbol, where the text has `bits` bits for each.
+fn step(p: &mut Packer, symbol: u8, bits: u32, every: u64)
+    requires { bits ≤ 8 }
+    ensures { p.new ≡ specs.step p.old symbol bits every }
+{
+    let key = p.prefix as u32 * 256 + symbol as u32 + 1;
+    let h = slot(&p.strings.keys, key);
+    if at32(&p.strings.keys, h) == key {
+        p.prefix = at16(&p.strings.codes, h);
+        return;
+    }
+    send(p);
+    if p.next < 4096 {
+        put32(&mut p.strings.keys, h, key);
+        put16(&mut p.strings.codes, h, p.next as u16);
+    }
+    p.prefix = symbol as u16;
+    widen(p);
+    if p.sent == every {
+        code(&mut p.to, clear(bits), p.width);
+        p.strings = no_strings();
+        p.width = bits + 1;
+        p.next = clear(bits) + 2;
+        p.sent = 0;
+    }
+}
+
+/// The symbols after the first one, or `false` if there is no room for them.
+fn steps(p: &mut Packer, text: &[u8], bits: u32, every: u64, most: usize) -> bool
+    requires { bits ≤ 8 }
+    ensures { (p.new, result) ≡ specs.steps text.now p.old bits every most }
+{
+    for &symbol in text {
+        if p.to.out.len() > most {
+            return false;
+        }
+        step(p, symbol, bits, every);
+    }
+    true
+}
+
+/// The code that says to start afresh, the first one after those of the symbols.
+fn clear(bits: u32) -> u32
+    requires { bits ≤ 8 }
+    ensures { (result ≡ 2 ^ bits) × (result ≤ 256) }
+{
+    1 << bits
+}
+
+fn start(bits: u32, block: u8) -> Packer
+    requires { bits ≤ 8 }
+    ensures { result ≡ specs.start bits block }
+{
+    let mut to = Blocks { out: Vec::new(), block, room: 0, waiting: 0, count: 0 };
+    code(&mut to, clear(bits), bits + 1);
+    Packer { to, strings: no_strings(), prefix: 0, next: clear(bits) + 2, width: bits + 1, sent: 0 }
+}
+
+/// Packs a text, of symbols with `bits` bits, or gives `None` if it takes more than `most` bytes. A byte of 0 may follow the last code.
+pub fn pack(text: &[u8], bits: u32, every: u64, block: u8, spare: bool, most: usize) -> Option<Vec<u8>>
+    requires { bits ≤ 8 }
+    ensures { result ≡ specs.pack text.now bits every block spare most }
+{
+    let mut p = start(bits, block);
+    if text.len() > 0 {
+        p.prefix = at8(text, 0) as u16;
+        if !steps(&mut p, &text[1..], bits, every, most) {
+            return None;
+        }
+        send(&mut p);
+        widen(&mut p);
+    }
+    code(&mut p.to, clear(bits) + 1, p.width);
+    ended(p.to, spare, most)
+}
+
+/// The last bits, and the length of the last block.
+fn ended(b: Blocks, spare: bool, most: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.ended b spare most }
+{
+    let mut b = b;
+    if b.count > 0 {
+        let v = (b.waiting % 256) as u8;
+        byte(&mut b, v);
+    }
+    if spare {
+        byte(&mut b, 0);
+    }
+    if b.out.len() > most {
+        return None;
+    }
+    let block = b.block as usize;
+    if b.room > 0 && b.room <= block && block - b.room < b.out.len() {
+        let at = b.out.len() - 1 - (block - b.room);
+        put8(&mut b.out, at, (block - b.room) as u8);
+    }
+    Some(b.out)
+}

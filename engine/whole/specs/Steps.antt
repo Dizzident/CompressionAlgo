@@ -1,0 +1,81 @@
+-- Steps of the loop over the blocks.
+
+from Prim.Native.Nat use ℕ, ◌*◌
+from Rattle.blocks.specs use before, before-append, check_sum, follow, table, when, when-false, when-true, window
+from Rattle.blocks.types use Block, Table
+from Rattle.whole.specs.Format use each, held, layout, lone, marked, restored
+from RattleGenerated.Prelude use None, Option, Some, eqb
+from native.Bool use eqb-eq-true_iff
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+both-true : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+both-true a b p q = grind_qf
+
+either-false : (a b : Bool) → (a ≡ false) ⊎ (b ≡ false) → (a && b) ≡ false
+either-false a b (inl p) = grind_qf
+either-false a b (inr p) = grind_qf
+
+not-equal : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+not-equal a b n = grind_qf
+
+pub layout-many : (l : List ℕ) → marked (window 0 l) 66 ≡ true → layout l ≡ table l
+unfolding layout
+layout-many l e = ap (λ b. cond b (table l) (lone (window 0 l) (length l))) e
+
+pub layout-one : (l : List ℕ) → marked (window 0 l) 66 ≡ false → layout l ≡ lone (window 0 l) (length l)
+unfolding layout
+layout-one l e = ap (λ b. cond b (table l) (lone (window 0 l) (length l))) e
+
+pub held-none : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) (b : Block) → gives (b.mib * 1048576) (take b.size (drop b.at l)) ≡ None → held gives l b ≡ None
+unfolding held
+held-none gives l b e = ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (Some d))) e
+
+pub held-bad : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) (b : Block) (d : List ℕ) → gives (b.mib * 1048576) (take b.size (drop b.at l)) ≡ Some d →
+    ((length d ≢ b.length) ⊎ (check_sum d ≢ b.sum)) → held gives l b ≡ None
+unfolding held
+held-bad gives l b d e (inl n) =
+    ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (Some d))) e
+      ∙ when-false _ (Some d) (either-false _ _ (inl (not-equal (length d) b.length n)))
+held-bad gives l b d e (inr n) =
+    ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (Some d))) e
+      ∙ when-false _ (Some d) (either-false _ _ (inr (not-equal (check_sum d) b.sum n)))
+
+pub held-some : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) (b : Block) (d : List ℕ) → gives (b.mib * 1048576) (take b.size (drop b.at l)) ≡ Some d →
+    length d ≡ b.length → check_sum d ≡ b.sum → held gives l b ≡ Some d
+unfolding held
+held-some gives l b d e long sum =
+    ap (λ x. follow x (λ d. when (eqb (length d) b.length && eqb (check_sum d) b.sum) (Some d))) e
+      ∙ when-true _ (Some d) (both-true _ _ ((eqb-eq-true_iff (length d) b.length).1 long) ((eqb-eq-true_iff (check_sum d) b.sum).1 sum))
+
+pub each-on : (gives : ℕ → List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) (d : List ℕ) → bl ≡ b ∷ rest →
+    held gives l b ≡ Some d → before (out ++ d) (each gives l rest) ≡ before out (each gives l bl)
+unfolding each
+each-on gives l out bl b rest d e is =
+    sym (before-append out d (each gives l rest))
+      ∙ ap (before out) (sym (ap (each gives l) e ∙ ap (λ x. follow x (λ d. follow (each gives l rest) (λ r. Some (d ++ r)))) is))
+
+pub each-stuck : (gives : ℕ → List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) (b : Block) (rest : List Block) → bl ≡ b ∷ rest →
+    held gives l b ≡ None → before out (each gives l bl) ≡ None
+unfolding each
+each-stuck gives l out bl b rest e is =
+    ap (before out) (ap (each gives l) e ∙ ap (λ x. follow x (λ d. follow (each gives l rest) (λ r. Some (d ++ r)))) is)
+
+pub each-end : (gives : ℕ → List ℕ → Option (List ℕ)) (l out : List ℕ) (bl : List Block) → bl ≡ [] → before out (each gives l bl) ≡ Some out
+unfolding each
+each-end gives l out bl e = ap (λ x. before out (each gives l x)) e ∙ ap Some (append-nil out)
+
+pub before-none : (out : List ℕ) (x : Option (List ℕ)) → before out x ≡ None → x ≡ None
+before-none out None e = refl
+before-none out (Some r) e = absurd (cc e)
+
+pub restored-of : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) (t : Table) → layout l ≡ Some t → restored gives l ≡ each gives l t.blocks
+unfolding restored
+restored-of gives l t e = ap (λ x. follow x (λ t. each gives l t.blocks)) e
+
+pub restored-not : (gives : ℕ → List ℕ → Option (List ℕ)) (l : List ℕ) → layout l ≡ None → restored gives l ≡ None
+unfolding restored
+restored-not gives l e = ap (λ x. follow x (λ t. each gives l t.blocks)) e

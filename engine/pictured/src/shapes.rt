@@ -1,0 +1,330 @@
+//! Which rows of pixels stand in the data. At the length of a row, each value is most like the one so far before it. The lengths where that is so are tried with each kind of pixel: how well does
+//! the median of the neighbors foretell a value? The best gray picture and the best one with more channels are packed for a trial, in three places. As `alike`, `grid_fits` and `grid_phase` of
+//! prototype/fast/fast.c do it.
+
+use planes::set_of;
+use super::{rows, shaped, Shape};
+
+/// So many samples a row has, at least and at most, and so many are compared at first.
+const SHORTEST: usize = 16;
+const NEAR: usize = 4096;
+const LONGEST: usize = 32768;
+/// So many lengths of rows are tried of each kind.
+const TRIES: usize = 4;
+/// The golden ratio, in 2^32 parts of 1: its multiples are spread evenly, in no step with the rows.
+const GOLDEN: u64 = 2654435769;
+
+/// Sample i of d, from byte `at` on.
+#[inline(always)]
+fn sample(d: &[u8], wide: usize, at: usize, i: usize) -> i32 {
+    let k = i.saturating_mul(wide).saturating_add(at);
+    if k >= d.len() {
+        return 0;
+    }
+    if wide > 1 && d.len() - k > 1 { (d[k] as i32) + 256 * d[k + 1] as i32 } else { d[k] as i32 }
+}
+
+/// Place k of many among n.
+fn spot(k: usize, n: usize) -> usize {
+    let part = (k as u64 % 4294967296).wrapping_add(1).wrapping_mul(GOLDEN) % 4294967296;
+    (part * (n as u64 % 4294967296) / 4294967296) as usize
+}
+
+/// How far a is from b.
+#[inline(always)]
+fn apart(a: i32, b: i32) -> u32 {
+    a.wrapping_sub(b).unsigned_abs()
+}
+
+/// Adds to `sums`, for each distance from `least` on, how far two samples are from those so far before them. Each spot counts the same, whether dark or bright.
+fn compared(sums: &mut Vec<u32>, before: &[i32], a: i32, b: i32) {
+    let mut all: u32 = 0;
+    for i in 0..256 {
+        if i < before.len() {
+            all = all.wrapping_add(apart(before[before.len() - 1 - i], a) % 65536);
+        }
+    }
+    let by = 4194304 / (all / 256 + 1);
+    let n = if sums.len() < before.len() { sums.len() } else { before.len() };
+    for i in 0..n {
+        if i + 1 < before.len() && i < sums.len() {
+            let far = apart(before[i], a).wrapping_add(apart(before[i + 1], b));
+            let s = (far % 131072).wrapping_mul(if by < 32768 { by } else { 32767 }) / 131072;
+            sums[i] = sums[i].wrapping_add(if s < 511 { s } else { 511 });
+        }
+    }
+}
+
+/// The distances at which the samples are most alike, less than `far` samples.
+fn lags(d: &[u8], wide: usize, at: usize, least: usize, far: usize, spots: usize, out: &mut Vec<usize>) {
+    if wide == 0 || far <= least || at > d.len() || (d.len() - at) / wide < far.saturating_mul(4) {
+        return;
+    }
+    let n = (d.len() - at) / wide - far;
+    let mut sums: Vec<u32> = vec![0u32; far];
+    for k in 0..spots {
+        let from = spot(k, n);
+        let mut before: Vec<i32> = Vec::with_capacity(far);
+        for i in 0..far {
+            before.push(sample(d, wide, at, from.saturating_add(i)));
+        }
+        let to = from.saturating_add(far);
+        compared(&mut sums, &before, sample(d, wide, at, to), sample(d, wide, at, to.saturating_add(1)));
+    }
+    let mut found: Vec<(u32, usize)> = Vec::new();
+    for lag in least + 1..far {
+        let i = far - lag;
+        if 1 <= i && i + 1 < sums.len() {
+            let s = sums[i];
+            if s < sums[i + 1] && s <= sums[i - 1] {
+                found.push((s, lag));
+            }
+        }
+    }
+    for _ in 0..TRIES {
+        let mut best: Option<(u32, usize)> = None;
+        for &(s, lag) in &found {
+            let better = match best {
+                None => true,
+                Some((b, _)) => s < b,
+            };
+            let mut there = false;
+            for &o in &*out {
+                there = there || o == lag;
+            }
+            if better && !there {
+                best = Some((s, lag));
+            }
+        }
+        match best {
+            Some((_, lag)) => out.push(lag),
+            None => break,
+        }
+    }
+}
+
+/// The middle one of a, b and a + b - c.
+#[inline(always)]
+fn median(a: i32, b: i32, c: i32) -> i32 {
+    let most = if a > b { a } else { b };
+    let least = if a < b { a } else { b };
+    if c >= most { least } else if c <= least { most } else { a.wrapping_add(b).wrapping_sub(c) }
+}
+
+/// How far sample i is from what its neighbors say, in rows of `row` samples with `count` in each pixel.
+#[inline(always)]
+fn miss(d: &[u8], s: &Shape, i: usize) -> i32 {
+    let row = s.w.saturating_mul(s.count);
+    if i < row || i - row < s.count {
+        return 0;
+    }
+    let x = sample(d, s.wide, s.head, i);
+    let a = sample(d, s.wide, s.head, i - s.count);
+    let b = sample(d, s.wide, s.head, i - row);
+    let c = sample(d, s.wide, s.head, i - row - s.count);
+    x.wrapping_sub(median(a, b, c))
+}
+
+/// The logarithm of v + 1 to the base 2, in 256ths, with straight lines between the powers of 2.
+fn bits(v: u32) -> u64 {
+    let v = v as u64 + 1;
+    let k = 63 - v.leading_zeros() % 64;
+    let below = if k >= 8 { v >> (k - 8) } else { v << (8 - k) };
+    k as u64 * 256 + below % 256
+}
+
+/// What the median predictor leaves of a sample, in 256ths of a bit, at so many places, and a bit more for the first row, which has none above it.
+fn fits(d: &[u8], s: &Shape, looks: usize) -> u64 {
+    let row = s.w.saturating_mul(s.count);
+    let all = row.saturating_mul(s.rows);
+    if looks == 0 || s.rows < 4 || all < 4096 || all - row < 4096 {
+        return u64::MAX;
+    }
+    let mut own: u64 = 0;
+    let mut both: u64 = 0;
+    for k in 0..looks {
+        let i = row.saturating_add(s.count).saturating_add(1).saturating_add(spot(k, all - row));
+        let e = miss(d, s, i);
+        own = own.saturating_add(bits(e.unsigned_abs()));
+        if s.count > 1 {
+            both = both.saturating_add(bits(apart(e, miss(d, s, i.saturating_sub(1)))));
+        }
+    }
+    // what a channel's miss says about the next one's
+    let sum = if s.count > 1 && both < own { own.saturating_add(both.saturating_mul(s.count as u64 - 1)) / s.count as u64 } else { own };
+    (sum / looks as u64).saturating_add(768 / s.rows as u64)
+}
+
+/// At which channel a pixel begins. The misses of the channels of one pixel are alike, so they differ most from one sample to the next where two pixels meet.
+fn phase(d: &[u8], s: &Shape) -> usize {
+    let row = s.w.saturating_mul(s.count);
+    let all = s.w.saturating_mul(s.rows);
+    if s.count < 2 || s.count > 4 || all <= s.w.saturating_add(4) {
+        return 0;
+    }
+    let mut most: u64 = 0;
+    let mut last: usize = s.count - 1;
+    for c in 0..s.count {
+        let c = s.count - 1 - c;
+        let mut sum: u64 = 0;
+        for k in 0..4096 {
+            let i = spot(k, all - s.w - 4).saturating_add(1).saturating_mul(s.count).saturating_add(row).saturating_add(c);
+            sum = sum.saturating_add(bits(apart(miss(d, s, i), miss(d, s, i.saturating_add(1)))));
+        }
+        // the last channel, unless another stands out
+        if sum > most.saturating_add(most / 100) {
+            most = sum;
+            last = c;
+        }
+    }
+    last.saturating_add(1) % s.count
+}
+
+/// How many bytes in front are no pixels: they differ far more from those one row on than others do.
+fn front(d: &[u8], s: &Shape) -> usize {
+    let row = s.w.saturating_mul(s.count);
+    let all = row.saturating_mul(s.rows);
+    if s.rows < 8 || s.count == 0 {
+        return s.head;
+    }
+    let mut usual: u64 = 0;
+    for k in 0..1024 {
+        let i = spot(k, all - row);
+        usual = usual.saturating_add(bits(apart(sample(d, s.wide, s.head, i), sample(d, s.wide, s.head, i.saturating_add(row)))));
+    }
+    let usual = (usual / 1024).saturating_add(512) as i64;
+    let mut sum: i64 = 0;
+    let mut most: i64 = 4096;
+    let mut first: usize = 0;
+    for i in 0..if all / 8 < 65536 { all / 8 } else { 65536 } {
+        let far = bits(apart(sample(d, s.wide, s.head, i), sample(d, s.wide, s.head, i.saturating_add(row))));
+        sum = sum.saturating_add((far % 65536) as i64).saturating_sub(usual);
+        if sum > most {
+            most = sum;
+            first = i + 1;
+        }
+    }
+    let first = (first.saturating_add(s.count - 1)) / s.count;
+    s.head.saturating_add(first.saturating_mul(s.count).saturating_mul(s.wide))
+}
+
+#[derive(Clone, Copy)]
+struct Found {
+    s: Shape,
+    cost: u64, // in 256ths of a bit for a byte
+}
+
+/// The best rows of pixels of this kind, if they are better than `best`.
+fn better(d: &[u8], s: Shape, best: Option<Found>) -> Option<Found> {
+    let least = match &best {
+        None => u64::MAX,
+        Some(b) => b.cost,
+    };
+    if s.wide == 0 {
+        return best;
+    }
+    // a glance is enough for most
+    let glance = fits(d, &s, 256) / s.wide as u64;
+    if glance == u64::MAX || glance > (least / 4).saturating_mul(5).saturating_add(16) {
+        return best;
+    }
+    let cost = fits(d, &s, 4096) / s.wide as u64;
+    if cost < least { Some(Found { s, cost }) } else { best }
+}
+
+/// The best gray picture, and the best one with more channels.
+fn all_kinds(d: &[u8]) -> (Option<Found>, Option<Found>) {
+    let mut gray: Option<Found> = None;
+    let mut color: Option<Found> = None;
+    for kind in 0..3 {
+        let wide = if kind == 0 { 1 } else { 2 };
+        let at = if kind == 2 { 1 } else { 0 };
+        let mut long: Vec<usize> = Vec::new();
+        lags(d, wide, at, SHORTEST, NEAR, 320, &mut long);
+        let far = d.len() / wide / 128;
+        if far > NEAR + 64 {
+            lags(d, wide, at, NEAR - 1, if far < LONGEST { far } else { LONGEST }, 128, &mut long);
+        }
+        if long.len() == 0 {
+            lags(d, wide, at, SHORTEST, d.len() / wide / 8, 320, &mut long);
+        }
+        for &lag in &long {
+            for count in 1..5 {
+                if lag % count == 0 && lag / count >= SHORTEST {
+                    if let Some(s) = shaped(d.len(), lag / count, count, wide, at) {
+                        if count == 1 {
+                            gray = better(d, s, gray);
+                        } else {
+                            color = better(d, s, color);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (gray, color)
+}
+
+/// About how many bytes such a picture takes, by three pieces of it.
+pub fn takes(d: &[u8], s: &Shape) -> usize {
+    let row = s.w.saturating_mul(s.count).saturating_mul(s.wide);
+    if s.w == 0 || s.w > 32768 {
+        return usize::MAX;
+    }
+    let some = set_of(s.w) / 3 + 1;
+    let mut size: usize = 0;
+    let mut seen: usize = 0;
+    let places: usize = if s.rows / 4 < some { 1 } else { 3 };
+    for k in 0..places {
+        let many = if places == 1 { s.rows } else { some };
+        let from = if places == 1 { 0 } else { s.rows / 100 * [3usize, 36, 69][k] };
+        let at = from.saturating_mul(row).saturating_add(s.head);
+        let end = at.saturating_add(many.saturating_mul(row));
+        if at <= end && end <= d.len() {
+            if let Some(piece) = shaped(end - at, s.w, s.count, s.wide, 0) {
+                size = size.saturating_add(rows(&d[at..end], &piece).len());
+                seen = seen.saturating_add(end - at);
+            }
+        }
+    }
+    if seen == 0 { usize::MAX } else { size.saturating_mul(d.len() / 256) / (seen / 256 + 1) }
+}
+
+/// The rows of pixels in the data and about how many bytes they take, if there may be any.
+pub fn find(d: &[u8]) -> Option<(Shape, usize)> {
+    if d.len() < 4096 || d.len() > 1073741824 {
+        return None;
+    }
+    let (gray, color) = all_kinds(d);
+    let mut best: Option<(Shape, usize)> = None;
+    let gray_cost = match &gray { None => u64::MAX, Some(f) => f.cost };
+    let color_cost = match &color { None => u64::MAX, Some(f) => f.cost };
+    for k in 0..2 {
+        let (f, other) = if k == 0 { (gray, color_cost) } else { (color, gray_cost) };
+        let f = match f {
+            None => continue,
+            Some(f) => f,
+        };
+        if f.cost > other.saturating_add(other / 3) {
+            continue;
+        }
+        let from = f.s.head.saturating_add(phase(d, &f.s).saturating_mul(f.s.wide));
+        let s = match shaped(d.len(), f.s.w, f.s.count, f.s.wide, from) {
+            None => continue,
+            Some(s) => s,
+        };
+        let s = match shaped(d.len(), s.w, s.count, s.wide, front(d, &s)) {
+            None => continue,
+            Some(s) => s,
+        };
+        let size = takes(d, &s);
+        let less = match &best {
+            None => true,
+            Some(b) => size < b.1,
+        };
+        if less {
+            best = Some((s, size));
+        }
+    }
+    best
+}

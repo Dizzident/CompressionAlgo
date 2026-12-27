@@ -11,6 +11,11 @@
 #include "bwtcm.h"
 #if defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(DC_PLAIN)
 #define MX_SIMD 1
+#elif defined(__AVX2__) && defined(__FMA__) && !defined(DC_PLAIN)
+#define MX_HALF 1           // the same with vectors of half that length, and without its masks
+#endif
+#if defined(MX_SIMD) || defined(MX_HALF)
+#define MX_ANY 1
 #endif
 #ifndef MX_FAR
 #define MX_FAR 16             // that many bytes have to be the same
@@ -34,11 +39,15 @@ typedef struct { uint16_t c[16]; } __attribute__((aligned(32))) MxSlot;         
 // Places of 12 kinds of data that begin alike, in one cache line, each with 8 bits more of its hash: so that old data is only read where it
 // most likely is the same.
 typedef struct { int32_t at[12]; uint8_t is[12], spare[4]; } MxPlaces;
+// A match that the packer names, see told.h: from byte `at` on as from `ptr`, which may lie outside of what this predictor has, up to `stop`
+typedef struct { int64_t at, ptr, stop; } MxTold;
 typedef struct {                                      // the longest recent match, and whether its next byte is to be trusted
     MxPlaces *at, *line;                              // where each hash of MX_LEN bytes was last; the line for the next, by all but the newest of them
     int64_t ptr, ptr2;                                // ptr2: the last one that failed, as often only a name or a number was another
     int len, ab, len2, miss, fb;
     uint32_t *far;                                    // where some hashes of MX_FAR bytes were last: 28 bits, and 4 more of the hash
+    int named;                                        // this is a part that is told of others. Then:
+    const MxTold *told; int64_t due, stop, stop2;     // the next that is named, and where it begins; where the two matches have to end, if they were named
     uint64_t late[4];                                 // the hashes that are asked for MX_LATE bytes later, as the table takes long to come; 0: none
     Ctr e1[64 * 2], e2[65536], e3[256 * 64];
     float ew[64 * 4];
@@ -60,6 +69,7 @@ static void mx_match_init(MxMatch *m, int ab, void *at, int fb, void *far) {   /
     m->at = at;
     m->fb = fb;
     m->far = far;
+    m->due = m->stop = m->stop2 = INT64_MAX;
     for (int i = 0; i < 128; i++) m->e1[i] = CTR_INIT;
     for (int i = 0; i < 65536; i++) m->e2[i] = CTR_INIT;
     for (int i = 0; i < 256 * 64; i++) m->e3[i] = CTR_INIT;
@@ -126,7 +136,7 @@ static int mx_same(const uint8_t *buf, int64_t p, int64_t end) {        // so ma
     while (k < most && buf[p - 1 - k] == buf[end - 1 - k]) k++;
     return k;
 }
-static __attribute__((always_inline)) inline void mx_farther(MxMatch *m, const uint8_t *buf, int64_t end, uint64_t h) {
+static __attribute__((always_inline)) inline void mx_farther(MxMatch *m, const uint8_t *buf, int64_t end, uint64_t h, const int named) {
     uint32_t *const place = &m->far[h >> (64 - m->fb)];
     const uint32_t was = *place, check = (uint32_t)(h >> 4) << 28;
     const int64_t p = was & ((1u << 28) - 1);
@@ -134,9 +144,25 @@ static __attribute__((always_inline)) inline void mx_farther(MxMatch *m, const u
     if (!p || (was ^ check) >> 28 || m->len >= MX_FAR || memcmp(buf + p + MX_LATE - MX_FAR, buf + end - MX_FAR, MX_FAR)) return;
     const int len = mx_same(buf, p + MX_LATE, end), now = m->len ? mx_same(buf, m->ptr, end) : 0;
     if (now >= len) { m->len = now; return; }              // the match is as good, but was only counted from where it was found
-    if (m->len >= MX_YIELD) { if (m->len2 < len) { m->ptr2 = p + MX_LATE; m->len2 = len; m->miss = 0; } return; }
-    if (m->len >= MX_KEEP) { m->ptr2 = m->ptr; m->len2 = m->len; m->miss = 0; }
+    if (m->len >= MX_YIELD) { if (m->len2 < len) { m->ptr2 = p + MX_LATE; m->len2 = len; m->miss = 0; if (named) m->stop2 = INT64_MAX; } return; }
+    if (m->len >= MX_KEEP) { m->ptr2 = m->ptr; m->len2 = m->len; m->miss = 0; if (named) m->stop2 = m->stop; }
     m->ptr = p + MX_LATE; m->len = len;
+    if (named) m->stop = INT64_MAX;
+}
+#ifndef MX_NAMED
+#define MX_NAMED 64           // a match that is named counts as one that has held for so long
+#endif
+static __attribute__((noinline)) void mx_named(MxMatch *m) {
+    const MxTold *const t = m->told++;
+    if (m->len >= MX_KEEP) { m->ptr2 = m->ptr; m->len2 = m->len; m->miss = 0; m->stop2 = m->stop; }
+    m->ptr = t->ptr; m->stop = t->stop; m->len = MX_NAMED;
+    m->due = t[1].at;
+}
+static __attribute__((noinline)) void mx_swap(MxMatch *m) {     // a named one isn't in the tables, so it wouldn't be found again after bytes that differ
+    const int64_t ptr = m->ptr, stop = m->stop;
+    const int len = m->len;
+    m->ptr = m->ptr2; m->len = m->len2; m->stop = m->stop2;
+    m->ptr2 = ptr; m->len2 = len; m->stop2 = stop; m->miss = 0;
 }
 static __attribute__((always_inline)) inline uint64_t mx_farhash(const uint8_t *end) {
     uint64_t v[2];
@@ -145,29 +171,39 @@ static __attribute__((always_inline)) inline uint64_t mx_farhash(const uint8_t *
     v[1] = (v[0] ^ v[0] >> 32 ^ v[1]) * 0xC2B2AE3D27D4EB4Full;
     return (v[1] ^ v[1] >> 29) * 0x165667B19E3779F9ull | 1;
 }
-// The matches after byte i, which was `byte`; c4 holds the last four bytes.
-static __attribute__((always_inline)) inline void mx_follow(MxMatch *m, const uint8_t *buf, int64_t i, int byte, uint32_t c4) {
+static __attribute__((always_inline)) inline void mx_follow_by(MxMatch *m, const uint8_t *buf, int64_t i, int byte, uint32_t c4, const int named) {
     if (m->len2 > 0) {                                // the one before goes on after a wrong byte, until there are too many
         if (buf[m->ptr2++] == byte) { m->len2 += m->len2 < 65535; if (m->len2 >= MX_KEEP) m->miss = 0; }
         else m->len2 = ++m->miss > MX_MISS ? 0 : 1;
+        if (named && m->ptr2 >= m->stop2) m->len2 = 0;
     }
-    if (m->len > 0 && buf[m->ptr] == byte) { m->ptr++; m->len += m->len < 65535; }
+    if (m->len > 0 && buf[m->ptr] == byte) { m->ptr++; m->len += m->len < 65535; if (named && m->ptr >= m->stop) m->len = 0; }
     else {
-        if (m->len >= MX_KEEP) { m->ptr2 = m->ptr + 1; m->len2 = 1; m->miss = 0; }
+        if (m->len >= MX_KEEP) { m->ptr2 = m->ptr + 1; m->len2 = !named || m->ptr2 < m->stop; m->miss = 0; if (named) m->stop2 = m->stop; }
         m->len = 0;
     }
     if (i + 1 >= MX_LEN) {
         const uint32_t h = mx_mix(c4 * 0x9E3779B1u), k = (h & 0xffff) * 12 >> 16;
         const uint8_t is = (uint8_t)(h >> 24);
         MxPlaces *const to = m->line;
-        if (!m->len && to->is[k] == is && to->at[k] && !memcmp(buf + to->at[k] - MX_LEN, buf + i + 1 - MX_LEN, MX_LEN)) { m->len = MX_LEN; m->ptr = to->at[k]; }
+        if (!m->len && to->is[k] == is && to->at[k] && !memcmp(buf + to->at[k] - MX_LEN, buf + i + 1 - MX_LEN, MX_LEN)) { m->len = MX_LEN; m->ptr = to->at[k]; if (named) m->stop = INT64_MAX; }
         to->at[k] = (int32_t)(i + 1); to->is[k] = is;
         const uint64_t due = m->late[(i - MX_LATE) & 3];
-        if (due && m->len < MX_SURE) mx_farther(m, buf, i + 1, due);
+        if (due && m->len < MX_SURE) mx_farther(m, buf, i + 1, due, named);
         uint64_t soon = 0;
         if (!(h >> 16 & MX_SPARSE) && i + 1 >= MX_FAR && i < 1 << 28 && m->len < MX_SURE) { soon = mx_farhash(buf + i + 1); __builtin_prefetch(&m->far[soon >> (64 - m->fb)], 1); }
         m->late[i & 3] = soon;
     }
+    if (named) {
+        if (m->stop2 != INT64_MAX && m->len2 >= MX_KEEP && m->len < m->len2) mx_swap(m);
+        if (i + 1 == m->due) mx_named(m);
+    }
     m->line = &m->at[mx_mix((c4 & 0xffffff) * 0x9E3779B1u) >> (32 - m->ab + 4)];
     __builtin_prefetch(m->line, 1);
+}
+static __attribute__((noinline)) void mx_follow_named(MxMatch *m, const uint8_t *buf, int64_t i, int byte, uint32_t c4) { mx_follow_by(m, buf, i, byte, c4, 1); }
+// The matches after byte i, which was `byte`; c4 holds the last four bytes.
+static __attribute__((always_inline)) inline void mx_follow(MxMatch *m, const uint8_t *buf, int64_t i, int byte, uint32_t c4) {
+    if (__builtin_expect_with_probability(m->named, 0, 0.9999)) mx_follow_named(m, buf, i, byte, c4);
+    else mx_follow_by(m, buf, i, byte, c4, 0);
 }

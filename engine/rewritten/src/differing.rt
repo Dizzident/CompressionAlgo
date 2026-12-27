@@ -1,0 +1,187 @@
+//! Path 9: a number in a text becomes how much it differs from the last one in the same place, as `nt_encode` of prototype/fast/numtext.h has it: after the same byte, after the same two, or in the
+//! same field of the line. A typesetter writes the same space at every gap of a line, and a table's columns change little from row to row, but contexts of bytes don't see that between other text.
+
+use blocks::{join, put_number};
+use differences::{number, written, Way};
+use figures::is_digit;
+use lists::{at64, at8, put64, put8};
+use super::{counted, pays, takes, window, Rewritten};
+
+const PART: usize = 32768;
+
+/// What came last, and the last number in each place: its value, and its decimal places and 1, or 0 if there was none.
+#[derive(Drop)]
+struct Now {
+    last: u8,
+    before: u8,
+    field: usize,
+    values: Vec<u64>,
+    places: Vec<u8>,
+}
+
+fn is_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10
+}
+
+fn plain(now: &mut Now, c: u8) {
+    if c == 10 {
+        now.field = 0;
+    } else if is_space(c) && !is_space(now.last) && now.field < 255 {
+        now.field += 1;
+    }
+    now.before = now.last;
+    now.last = c;
+}
+
+/// Where numbers are kept that stand here.
+fn slot(t: &Way, now: &Now) -> usize {
+    if t.by == 3 { now.field } else if t.by == 2 { now.last as usize + 256 * now.before as usize } else { now.last as usize }
+}
+
+/// Puts the number of so many bytes at i, as a difference if there was one before with as many decimal places.
+fn put(t: &Way, d: &[u8], i: usize, long: usize, value: u64, places: usize, now: &mut Now, out: &mut Vec<u8>) {
+    let k = slot(t, now);
+    let own = ((places % 128) + 1) as u8;
+    if at8(&now.places, k) == own {
+        out.push(t.mark);
+        join(out, &written(value.wrapping_sub(at64(&now.values, k)), 0));
+    } else {
+        join(out, window(d, i, long));
+    }
+    put64(&mut now.values, k, value);
+    put8(&mut now.places, k, own);
+    let end = i.saturating_add(long);
+    now.before = if long > 1 { at8(d, end.saturating_sub(2)) } else { now.last };
+    now.last = at8(d, end.saturating_sub(1));
+}
+
+fn stored(t: &Way, d: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(d.len());
+    let mut now = Now { last: 10, before: 0, field: 0, values: vec![0; 65536], places: vec![0; 65536] };
+    let mut next: usize = 0;
+    for i in 0..d.len() {
+        if i < next || i >= d.len() {
+            continue;
+        }
+        let c = d[i];
+        if c == 45 || is_digit(c) {
+            if let Some((long, value, places)) = number(t, d, i, now.last) {
+                put(t, d, i, long, value, places, &mut now, &mut out);
+                next = i.saturating_add(long);
+                continue;
+            }
+        }
+        out.push(c);
+        if c == t.mark {
+            out.push(c);
+        }
+        plain(&mut now, c);
+    }
+    out
+}
+
+/// The rarest byte that belongs to no number and isn't a space.
+fn mark(d: &[u8]) -> u8 {
+    let count = counted(d);
+    let mut best: u8 = 0;
+    for b in 1..256usize {
+        let c = b as u8;
+        if !is_digit(c) && c != 45 && c != 46 && !is_space(c) && at64(&count, b) < at64(&count, best as usize) {
+            best = c;
+        }
+    }
+    best
+}
+
+/// The bytes after which digits are codes of one width and no amounts, a bit for each.
+fn codes(d: &[u8]) -> Vec<u8> {
+    let mut count: Vec<u64> = vec![0; 2048];
+    let mut before: u8 = 48;
+    let mut many: usize = 0;
+    let mut first: u8 = 48;
+    for &c in d {
+        if is_digit(c) {
+            if many == 0 {
+                first = before;
+            }
+            many = many.saturating_add(1);
+        } else if many > 0 {
+            let k = first as usize * 8 + if many < 7 { many } else { 7 };
+            let n = at64(&count, k).saturating_add(1);
+            put64(&mut count, k, n);
+            many = 0;
+        }
+        before = c;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..32usize {
+        let mut v: u8 = 0;
+        for b in 0..8usize {
+            let c = i * 8 + b;
+            let mut sum: u64 = 0;
+            let mut top: u64 = 0;
+            for k in 1..8usize {
+                let n = at64(&count, c * 8 + k);
+                sum = sum.saturating_add(n);
+                top = if n > top { n } else { top };
+            }
+            if c == 46 || (sum >= 16 && top.saturating_mul(100) >= sum.saturating_mul(95) && c != 45 && c != 32) {
+                v |= 1 << (b as u32);
+            }
+        }
+        out.push(v);
+    }
+    out
+}
+
+/// Two parts of the data are stored in four ways, and packed. The best way has to win over how the data is.
+pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+    if d.len() < 4096 {
+        return None;
+    }
+    let mut runs: usize = 0;
+    let mut before = false;
+    for &c in d {
+        let is = is_digit(c);
+        if is && before {
+            runs = runs.saturating_add(1);
+        }
+        before = is;
+    }
+    if runs.saturating_mul(50) < d.len() {
+        return None;
+    }
+    let mut t = Way { by: 1, least: 3, mark: mark(d), codes: codes(d), size: 0 };
+    let m = if d.len() / 2 < PART { d.len() / 2 } else { PART };
+    let one = window(d, d.len() / 4 - m / 4, m);
+    let two = window(d, d.len() / 4 * 3 - m / 2, m);
+    let plain = takes(one, two);
+    let mut best: Option<(u64, u64, bool)> = None;
+    let mut least = plain.sorted;
+    for k in 0..4u64 {
+        t.by = if k < 2 { 1 } else { k };
+        t.least = if k == 0 { 3 } else { 2 };
+        let size = takes(&stored(&t, one), &stored(&t, two));
+        if size.sorted < least {
+            if let Some(sure) = pays(&size, &plain) {
+                least = size.sorted;
+                best = Some((t.by, t.least, sure));
+            }
+        }
+    }
+    let (by, least, sure) = best?;
+    t.by = by;
+    t.least = least;
+    let inner = stored(&t, d);
+    if inner.len() > d.len() / 16 * 17 {
+        return None;
+    }
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 9);
+    put_number(&mut front, by);
+    put_number(&mut front, least);
+    put_number(&mut front, t.mark as u64);
+    join(&mut front, &t.codes);
+    put_number(&mut front, inner.len() as u64);
+    Some(Rewritten { front, inner, rest: None, sure })
+}
