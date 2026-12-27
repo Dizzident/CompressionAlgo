@@ -12,7 +12,7 @@ There are three parts, all lossless:
 |---|---|---|
 | **The fast engine**, [`prototype/fast/`](prototype/FINDINGS.md#a-fast-engine) | C, built for 100 MB/s each way. All results below are its | Works, and is well tested, but isn't proved |
 | **The Python engine**, [`prototype/`](prototype/README.md) | Slow, for trying predictors quickly | Works. It met the first goal, below |
-| **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, the restoring half of 19 of the fast engine's 27 ways to pack, with proofs, and an application that packs and restores as the Python engine does, to the same size |
+| **The Rattle engine**, [`engine/`](engine/README.md) | The final application: it is to do what the prototype does, with proofs | Started: a proved coder, a small proved compressor, the restoring half of 20 of the fast engine's 27 ways to pack, with proofs, and an application that packs and restores as the Python engine does, to the same size |
 
 Most compressors use one method for everything. This one looks for the process that made the data, and never at a file's name, type or header: [how it works](#how-it-works).
 
@@ -363,7 +363,7 @@ Clips that it may be tuned on:
 
 Rattle refuses code that could misuse memory, and checks arithmetic that C lets overflow in silence. The first real piece to move there was the code
 that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), because that is where new test files had just shown two bugs. The port,
-1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, moving what reads large archives three more in the fast engine, moving tables and pictures another six there, moving sound, sorting and the last bytes seven more, and moving numbers in text, word codes and linked records another six:
+1,350 lines of Rattle, found two more, which all tests and 92,000 made-up inputs had missed. Moving the arithmetic coder found a third, porting the last predictors of the Python engine another two there, moving what reads large archives three more in the fast engine, moving tables and pictures another six there, moving sound, sorting and the last bytes seven more, moving numbers in text, word codes and linked records another six, and reading the ways that are still to be moved another seven:
 
 | What the port showed | How it was found | What fixing it did |
 |---|---|---|
@@ -383,6 +383,9 @@ that restores zip-style streams (ZIP, gzip, PNG and PDF files hold them), becaus
 | Threads go on from what the first part of long data taught. The packer learned **the last byte of that part a moment later** than the decoder, after a table had been copied. | C and the port were compared on 1,000s of made-up pieces, and one of 2 MB didn't come back. | Of 1,000 pieces of 2 to 5 MiB, **3 were lost, without a word** from the packer. Now all come back. This was found before it was published. A new test compares all that both sides have learned. |
 | In the coder that follows sorting, a weight **grows with every decision that was certain**, without an end. | The port had to show that the sum stays in range. | It took a made-up file, and 93 million equal decisions. Now such a file is refused. |
 | The numbers in a text make a table, and **a single line with 64 numbers made it that wide for every line**, however short. | The port had to say how much memory each way of packing takes at most. | A text of 2 MB **took 237 MiB to restore**, and a large one could have needed more than the 2 GB that we promise, without being made for it. Now the table can't get larger than twice the text. |
+| Text that is wrapped to a width loses its line breaks, by a rule for each 64 KiB. The packer kept to one rule for a whole word, and **the decoder changed to the next one within it**. | By reading the C code to write it in Rattle, and asking whether both halves decide by the same thing. | Some texts with accents, followed by plain text, **couldn't be restored, without a word** from the packer. Now they can, also those that older versions packed. |
+| An archive is opened until 192 MiB of text have come out, and a piece of it may end there. The packer had gone by the length of the whole file, and **the decoder by that of the piece**. | By the same question, after the one before had been found. | Some large archives of files that repeat a lot **couldn't be restored either**. Now they can, also those that older versions packed. |
+| The packer and the decoder both look for the cheapest way through **a whole block of a zip-style stream at once**, however long it is. | By reading the C code, with the question how much memory each step takes. | A gzip file of 294 KB **took 2.2 GB to restore**, more than we promise. Now it takes 0.24. |
 
 What Rattle guarantees by now:
 
@@ -394,8 +397,8 @@ What Rattle guarantees by now:
   as the Rattle one in each of 1.8 billion made-up steps.
 - **In a large archive, the blocks cover the file exactly once,** and no number in it leads outside of the data. A cut archive is always refused. That is proved for the Rattle version of the part that reads the archive (`engine/blocks`), which agrees
   with the C version on 100,000 made-up archives.
-- **For 18 of the 27 ways to pack a block, what was written comes back,** tables of numbers, pictures and text among them (`engine/inside`). A 19th, for sorted data, is ported too, but one of its variants still lacks that proof. Whatever is in such a block, restoring it reads nothing outside of the data, ends, and keeps to a limit for what its layers hold. That is proved for the Rattle version, and it
-  gave the same as C on thousands of made-up blocks, whole and damaged. That the C packer writes what the proof is about is only tested. The other 8 ways are being ported.
+- **For 19 of the 27 ways to pack a block, what was written comes back,** tables of numbers, pictures and text among them (`engine/inside`). A 20th, for sorted data, is ported too, but one of its variants still lacks that proof. Whatever is in such a block, restoring it reads nothing outside of the data, ends, and keeps to a limit for what its layers hold. That is proved for the Rattle version, and it
+  gave the same as C on thousands of made-up blocks, whole and damaged. That the C packer writes what the proof is about is only tested. The other 7 ways are being ported. For line breaks in wrapped text, where some files had been lost, taking them out is proved too, and not only putting them back.
 
 What it doesn't:
 

@@ -5,9 +5,10 @@ from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.choices.crate.needs use
     at16-returns-goal, counted-returns-goal, put16-returns-goal, climb-climb-init-goal, climb-climb-preserved-goal, climb-in_bounds-value-2-goal, climb-in_bounds-value-goal, climb-returns-clause-reads-goal,
     climb-returns-clause-bounds-goal, even-even-preserved-goal, even-overflow_add-v-goal, even-overflow_mul-v-goal, even-returns-goal, 
+    several-overflow_add-bit-goal, several-overflow_add-node-goal, several-overflow_mul-node-goal, several-returns-clause-reads-goal, several-several-preserved-goal,
     impl-Source-a-bit-returns-goal, impl-Source-a-byte-returns-goal, number-even-v-requires-goal, number-returns-goal
 from Rattle.choices.specs use
-    Place, Read, Reads, bit, counted, reads-bit, reads-done, reads-number, bind, climb-end, climb-next, done, even-end, even-next, floor-step, least, lower, place, reads-then, walk, walk-done
+    Place, Read, Reads, bit, counted, reads-bit, reads-done, reads-number, bind, climb-end, climb-next, done, even-end, even-next, floor-step, least, lower, place, reads-then, walk, walk-done, climb-counted
 use Rattle.choices.specs as specs
 from Rattle.coder64.specs use FULL, cut_bit, got_byte, num, read_bit, room-left, room-step
 from Rattle.numbers.specs use adapt, p_of
@@ -132,6 +133,55 @@ climb-returns-clause-reads known =
     let R : specs.Tree (ℕ × List ℕ) → Type 0 = λ t. walk t (place known.args.s.old) ≡ record { value = (l.node, l.t); place = place l.s } in
     let all : walk (specs.climb known.args.n known.args.base known.args.rate 1 known.args.t.old) (place known.args.s.old) ≡ record { value = (l.node, l.t); place = place l.s } =
           sym l.invariant.0 ∙ ap (λ k. walk (specs.climb k known.args.base known.args.rate l.node l.t) (place l.s)) (no-more l.k known.climb-test.is)
+            ∙ climb-end known.args.base known.args.rate l.node l.t (place l.s) in
+    all ∙ ap (λ t. record { value = (l.node, t); place = place l.s }) (sym known.end-t) ∙ ap (λ s. record { value = (l.node, known.args.t.new); place = place s }) (sym known.end-s)
+
+-- A node stays small.
+node-small : (node k n : ℕ) → (node + 1) * 2 ^ k ≤ 2 * 2 ^ n → n ≤ 16 → node < 131072
+node-small node k n h few = let up : 2 ^ n ≤ 2 ^ 16 = pow-le-pow_right {n = 2} omega {i = n} {j = 16} few in omega (room-left node k (2 * 2 ^ n) h, up)
+
+pub several-overflow_add-bit {𝓁} : several-overflow_add-bit-goal {𝓁}
+several-overflow_add-bit known =
+    let small = node-small known.several.node known.several.k known.args.n known.several.invariant.2 known.requires.1 in omega (small, known.requires.2, known.wide_words.address_space)
+
+pub several-overflow_mul-node {𝓁} : several-overflow_mul-node-goal {𝓁}
+several-overflow_mul-node known =
+    let small = node-small known.several.node known.several.k known.args.n known.several.invariant.2 known.requires.1 in omega (small, known.wide_words.address_space)
+
+pub several-overflow_add-node {𝓁} : several-overflow_add-node-goal {𝓁}
+several-overflow_add-node known =
+    let small = node-small known.several.node known.several.k known.args.n known.several.invariant.2 known.requires.1 in
+    let bit_is = num-is known.counted-bit.result known.if-bit.value (elim known.if-bit.branch [ | inl way ↦ inl (way.if-bit.is, way.value-is) | inr way ↦ inr (way.if-bit.is, way.value-is) ]) in
+    omega (small, bit_is, num-small known.counted-bit.result, known.wide_words.address_space)
+
+pub several-several-preserved {𝓁} : several-several-preserved-goal {𝓁}
+several-several-preserved known =
+    let inv = known.several.invariant in
+    let t = known.several.t in
+    let n = known.k.result in
+    let base = known.args.base in
+    let rate = known.args.rate in
+    let v = known.several.node in
+    let b = known.counted-bit.result in
+    let old = known.several.s in
+    let new = known.borrow-counted.new in
+    let to = known.borrow-counted-2.new in
+    let small = node-small v known.several.k known.args.n inv.2 known.requires.1 in
+    let more : known.several.k ≡ suc n = omega (known.k.is, known.several-test.is) in
+    let bit_is = num-is b known.if-bit.value (elim known.if-bit.branch [ | inl way ↦ inl (way.if-bit.is, way.value-is) | inr way ↦ inr (way.if-bit.is, way.value-is) ]) in
+    let ve : known.node.result ≡ v * 2 + num b = known.node.is ∙ ap (λ x. v * 2 + x) bit_is in
+    let one : walk (specs.climb (suc n) base rate v t) (place old) ≡ walk (specs.climb n base rate (v * 2 + num b) to) (place new) =
+          climb-counted n base rate v t old new b to known.counted-bit.ensures.value in
+    ( ap (λ v. walk (specs.climb n base rate v to) (place new)) ve ∙ sym one ∙ ap (λ k. walk (specs.climb k base rate v t) (place old)) (sym more) ∙ inv.0
+    , subst (λ x. 2 ^ known.args.n ≤ x * 2 ^ n) (sym ve) (floor-step v (num b) known.several.k n (2 ^ known.args.n) more inv.1)
+    , subst (λ x. (x + 1) * 2 ^ n ≤ 2 * 2 ^ known.args.n) (sym ve) (room-step v (num b) known.several.k n (2 * 2 ^ known.args.n) more (num-small b) inv.2)
+    , omega (more, inv.3) )
+
+pub several-returns-clause-reads {𝓁} : several-returns-clause-reads-goal {𝓁}
+several-returns-clause-reads known =
+    let l = known.several in
+    let all : walk (specs.climb known.args.n known.args.base known.args.rate 1 known.args.t.old) (place known.args.s.old) ≡ record { value = (l.node, l.t); place = place l.s } =
+          sym l.invariant.0 ∙ ap (λ k. walk (specs.climb k known.args.base known.args.rate l.node l.t) (place l.s)) (no-more l.k known.several-test.is)
             ∙ climb-end known.args.base known.args.rate l.node l.t (place l.s) in
     all ∙ ap (λ t. record { value = (l.node, t); place = place l.s }) (sym known.end-t) ∙ ap (λ s. record { value = (l.node, known.args.t.new); place = place s }) (sym known.end-s)
 

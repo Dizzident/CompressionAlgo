@@ -423,7 +423,7 @@ static void ch_pass(ChTable *t, const ChGram *g, ChPredictor *M, Coder *c, int p
 
 // Codes all columns, the early ones first.
 static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int64_t m, int *lagp) {
-    ChPredictor *M = malloc(sizeof *M);
+    ChPredictor *M = got(malloc(sizeof *M));
     for (int pass = 0; pass < 2; pass++) {
         if (pass && !c->dec) {                        // the rows look most like those how far before?
             // Judged where the row before is no help. Coarsely for all, then again for the best few.
@@ -497,7 +497,7 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
     int ok = fit * 10 >= n * 9 && m >= 256;
     const int64_t start = out->n;
     if (ok) {
-        ChTable *t = calloc(1, sizeof *t);
+        ChTable *t = got(calloc(1, sizeof *t));
         ChSpan *sp = malloc(sizeof *sp * m);
         uint8_t *ix = malloc(m);
         Buf strs = {0};
@@ -563,6 +563,9 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
             t->nc -= 3;
         }
         free(num); free(k); free(e);
+        int64_t wide = 0;                             // the decoder refuses columns that take more than the records have
+        for (int j = 0; j < t->nc; j++) wide += t->c[j].type == CH_STEP ? 4 : 1;
+        if (wide * m > n + 4 * nr) ok = 0;
         if (ok) {
             put_u64(out, g.l.p); put_u64(out, g.l.w); put_u64(out, g.l.be); put_u64(out, g.l.a); put_u64(out, g.K);
             put_u64(out, g.nf);
@@ -615,8 +618,9 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     uint8_t *not = got(calloc(1, nr + 1));
     must(nr - m <= r->n - r->i);
     for (int64_t i = 0, last = 0; i < nr - m; i++) { last += get_in(r, 0, nr - 1 - last); not[last] = 1; }
-    ChTable *t = calloc(1, sizeof *t);
+    ChTable *t = got(calloc(1, sizeof *t));
     t->nc = (int)get_in(r, 0, CH_COLS);
+    int64_t wide = 0;                                 // what the columns take of each record: a byte at least, and never more than there are, but for those that a kind lacks
     for (int j = 0; j < t->nc; j++) {
         ChCol *q = &t->c[j];
         q->type = (uint8_t)get_in(r, CH_RAW, CH_STR); q->field = (int8_t)(get_in(r, 0, g.nf) - 1); q->off = (uint8_t)get_u64(r); q->len = (uint8_t)get_in(r, 0, 255);
@@ -624,7 +628,9 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
         if (q->type == CH_DICT || q->type == CH_DROP) q->m = (int)get_in(r, 1, 255);
         if (q->type == CH_DROP) { must(j > 0); q->src = (uint8_t)get_in(r, 0, j - 1 < 255 ? j - 1 : 255); must(t->c[q->src].type == CH_DICT); }
         if (q->type == CH_STEP) { t->step[j].c = unzigzag(get_u64(r)); t->step[j].b = unzigzag(get_u64(r)); }
-        t->x[j] = got(malloc(4 * m + 1));
+        wide += q->type == CH_STEP ? 4 : 1;
+        must(wide * m <= n + 4 * nr);
+        t->x[j] = got(calloc(1, 4 * m + 1));     // of zeros, since a damaged stream may refer to a column that comes later
     }
     int64_t wn, sn, on;
     uint8_t *words = ch_unblob(r, &wn, 4 * n + (1 << 20)), *strs = ch_unblob(r, &sn, n + 4 * nr), *other = ch_unblob(r, &on, n);
@@ -648,7 +654,7 @@ static void ch_decode(Rd *r, uint8_t *out, int64_t n) {
     // the strings' columns come first, so where a record ends is known when the others need it
     uint8_t *end8 = got(malloc(m + 1));
     int lag = 0;
-    ChPredictor *M = malloc(sizeof *M);
+    ChPredictor *M = got(malloc(sizeof *M));
     int nstr = 0, scol[CH_FIELDS];
     for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_STR) { must(nstr < CH_FIELDS); scol[nstr++] = j; }
     int32_t *slen = got(calloc(m * (nstr + 1), sizeof *slen));

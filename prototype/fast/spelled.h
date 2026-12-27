@@ -370,6 +370,8 @@ static void sp_note(DfPredictor *m, Coder *c, SpRun *r, const SpRun *was, int64_
     } else if (c->dec) { const SpRun z = *was; r->kind = z.kind; r->between = z.between; r->breaks = z.breaks; r->width = z.width; memcpy(r->sep, z.sep, SP_BETWEEN); memcpy(r->line, z.line, SP_BREAK); }
     if (df_flag(m, c, 1, r->breaks > 0)) {
         if (df_flag(m, c, 2, r->first == r->width)) r->first = r->width; else r->first = (int64_t)df_num(m, c, 5, (uint64_t)r->first);
-        r->count = r->first + (int64_t)df_num(m, c, 6, (uint64_t)(r->count - r->first));
+        const int64_t more = (int64_t)df_num(m, c, 6, (uint64_t)(r->count - r->first));
+        if (c->dec) must(r->first >= 0 && more >= 0 && more <= INT64_MAX - r->first);
+        r->count = r->first + more;
     } else r->first = r->count = (int64_t)df_num(m, c, 7, (uint64_t)r->count);
 }

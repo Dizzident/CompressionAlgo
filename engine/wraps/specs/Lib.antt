@@ -1,0 +1,176 @@
+-- Path 13 of prototype/fast/fast.c: `way n l` is by which rules the breaks were taken out of a text of n bytes, and what comes after it; `restore t n d` is the
+-- text of n bytes that was stored as d, and `joined t d` how the text d is stored.
+
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+pub from Rattle.headers.specs use after, follow, get, taken, told, value, when, within, Within
+pub from Rattle.wraps.types use Way
+
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+-- There is a rule for each 65,536 bytes.
+abbrev pub parts : ℕ → ℕ
+parts n = (n + 65535) / 65536
+
+abbrev pub with_rules : ℕ → ℕ → List ℕ × List ℕ → Way'
+with_rules mark size rules = Some (record { mark = mark % 32; size = size; rules = rules.0 }, rules.1)
+
+abbrev pub with_size : ℕ → ℕ → ℕ × List ℕ → Way'
+with_size n mark size = follow (taken (2 * parts n) size.1) (with_rules mark size.0)
+
+unfoldable pub way : ℕ → List ℕ → Way'
+way n l = follow (within 0 n (after l)) (with_size n (value l))
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = got.0.size ≤ n
+
+-- ---- gaps
+
+-- How a break is written, and what a width counts, and the width, which is 0 if there is no rule there.
+abbrev pub rule : List ℕ → ℕ → ℕ × ℕ
+rule rules o = (get rules (2 * (o / 65536)), get rules (2 * (o / 65536) + 1))
+
+unfoldable pub break : ℕ → List ℕ
+break form = cond (eqb (form % 4) 0) [ 10 ] (cond (eqb (form % 4) 1) [ 32, 10 ] (cond (eqb (form % 4) 2) [ 13, 10 ] [ 32, 13, 10 ]))
+
+-- Whether a word begins here.
+unfoldable pub letter : List ℕ → Bool
+letter [] = false
+letter (c ∷ l) = ltb 32 c
+
+-- Whether these bytes are here, and a word behind them.
+unfoldable pub fits : List ℕ → List ℕ → Bool
+fits [] l = letter l
+fits (a ∷ f) [] = false
+fits (a ∷ f) (c ∷ l) = eqb c a && fits f l
+
+-- What stands between two words: 1 for a space, 2 for a break, and 0 if this isn't such a place.
+unfoldable pub gap : ℕ → List ℕ → ℕ
+gap form l = cond (fits [ 32 ] l) 1 (cond (fits (break form) l) 2 0)
+
+unfoldable pub word : List ℕ → List ℕ
+word [] = []
+word (c ∷ l) = cond (ltb 32 c) (c ∷ word l) []
+
+-- How wide it is: in bytes, or in characters of UTF-8, for which bytes that go on with a character don't count.
+unfoldable pub wide : Bool → List ℕ → ℕ
+wide chars [] = 0
+wide chars (c ∷ l) = cond (chars && eqb (c / 64) 2) 0 1 + wide chars l
+
+abbrev pub chars : ℕ → Bool
+chars form = eqb (form / 4 % 2) 1
+
+-- ---- a step
+
+-- What comes out, the column after it, and how many bytes were read.
+abbrev pub Step : Type 0
+Step = List ℕ × ℕ × ℕ
+
+-- One byte as it is.
+abbrev pub plain : ℕ → ℕ → ℕ → Step
+plain form col c = ([ c ], cond (eqb c 10) 0 (col + wide (chars form) [ c ]), 1)
+
+-- A word behind `head`, for which `skip` bytes stood there. It begins a line if `new`.
+abbrev pub onward : ℕ → ℕ → Bool → List ℕ → ℕ → List ℕ → Step
+onward form col new head skip w = (head ++ w, cond new 0 (col + 1) + wide (chars form) w, skip + length w)
+
+-- Whether the word goes beyond the width.
+abbrev pub over : ℕ × ℕ → ℕ → List ℕ → Bool
+over r col w = ltb r.1 (col + 1 + wide (chars r.0) w)
+
+abbrev pub spaced : ℕ × ℕ → ℕ → List ℕ → Step
+spaced r col w = onward r.0 col (over r col w) (cond (over r col w) (break r.0) [ 32 ]) 1 w
+
+abbrev pub kept : ℕ × ℕ → ℕ → List ℕ → Step
+kept r col l = onward r.0 col true (break r.0) (length (break r.0)) (word (drop (length (break r.0)) l))
+
+abbrev pub by_gap : ℕ × ℕ → ℕ → List ℕ → ℕ → Step
+by_gap r col l g = cond (eqb g 1) (spaced r col (word (drop 1 l))) (cond (eqb g 2) (kept r col l) (plain r.0 col (get l 0)))
+
+-- Back: a mark is a space where the rule has a break, and a space is a break where the rule has one. A break that is there stays.
+unfoldable pub step : ℕ → ℕ × ℕ → ℕ → List ℕ → Step
+step mark r col l =
+    cond (eqb (get l 0) mark) (onward r.0 col false [ 32 ] 1 (word (drop 1 l))) (cond (eqb r.1 0) (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l)))
+
+-- Forth.
+abbrev pub marked : ℕ → ℕ × ℕ → ℕ → List ℕ → Step
+marked mark r col w = onward r.0 col false [ cond (over r col w) mark 32 ] 1 w
+
+abbrev pub saved : ℕ × ℕ → ℕ → List ℕ → Step
+saved r col w = onward r.0 col true (cond (over r col w) [ 32 ] (break r.0)) (length (break r.0)) w
+
+abbrev pub to_gap : ℕ → ℕ × ℕ → ℕ → List ℕ → ℕ → Step
+to_gap mark r col l g =
+    cond (eqb g 1) (marked mark r col (word (drop 1 l))) (cond (eqb g 2) (saved r col (word (drop (length (break r.0)) l))) (plain r.0 col (get l 0)))
+
+unfoldable pub fold : ℕ → ℕ × ℕ → ℕ → List ℕ → Step
+fold mark r col l = cond (eqb r.1 0) (plain r.0 col (get l 0)) (to_gap mark r col l (gap r.0 l))
+
+-- The same as the code does it, by what stands there: 0 for no gap where there is no rule, and 3 for a mark.
+abbrev pub gap_by : ℕ × ℕ → List ℕ → ℕ
+gap_by r l = cond (eqb r.1 0) 0 (gap r.0 l)
+
+abbrev pub kind : ℕ → ℕ × ℕ → List ℕ → ℕ
+kind mark r l = cond (eqb (get l 0) mark) 3 (gap_by r l)
+
+abbrev pub gap_long : ℕ → ℕ → ℕ
+gap_long form g = cond (eqb g 2) (length (break form)) 1
+
+abbrev pub breaks : ℕ × ℕ → ℕ → List ℕ → ℕ → Bool
+breaks r col w g = eqb g 2 || (eqb g 1 && over r col w)
+
+abbrev pub stepped : ℕ × ℕ → ℕ → List ℕ → ℕ → Step
+stepped r col w g =
+    (cond (breaks r col w g) (break r.0) [ 32 ] ++ w, cond (breaks r col w g) (wide (chars r.0) w) (col + 1 + wide (chars r.0) w), gap_long r.0 g + length w)
+
+abbrev pub folded : ℕ → ℕ × ℕ → ℕ → List ℕ → ℕ → Step
+folded mark r col w g =
+    (cond (eqb g 2 && not (over r col w)) (break r.0) [ cond (eqb g 1 && over r col w) mark 32 ] ++ w, cond (eqb g 1) (col + 1 + wide (chars r.0) w) (wide (chars r.0) w), gap_long r.0 g + length w)
+
+-- For the contracts: that this step was done, from the byte at i on, and j says where the next begins, and its column.
+abbrev pub Did : Step → ℕ → List ℕ → List ℕ → ℕ × ℕ → Type 0
+Did s i old out j = (out ≡ old ++ s.0) × (j.0 ≡ i + s.2) × (j.1 ≡ s.1)
+
+-- The same for a step that has room for so many bytes, and doesn't fit otherwise.
+abbrev pub Done : Step → ℕ → ℕ → List ℕ → List ℕ → Option (ℕ × ℕ) → Type 0
+Done s room i old out None = room < length s.0
+Done s room i old out (Some j) = (length s.0 ≤ room) × Did s i old out j
+
+-- ---- all of them
+
+-- The rest of n bytes, of which o are there. most: no fewer steps than are left.
+mod _ (mark : ℕ) (rules : List ℕ) (n : ℕ) where
+  abbrev pub then : (ℕ → ℕ → List ℕ → Option (List ℕ)) → ℕ → List ℕ → Step → Option (List ℕ)
+  then more o l s = when (leb (o + length s.0) n) (follow (more (o + length s.0) s.1 (drop s.2 l)) (λ rest. Some (s.0 ++ rest)))
+
+  unfoldable pub going : ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+  going zero o col l = when (eqb o n) (Some [])
+  going (suc most) o col l = cond (leb n o || eqb (length l) 0) (when (eqb o n) (Some [])) (then (going most) o l (step mark (rule rules o) col l))
+
+unfoldable pub restore : Way → ℕ → List ℕ → Option (List ℕ)
+restore t n d = going t.mark t.rules n (length d) 0 0 d
+
+mod _ (mark : ℕ) (rules : List ℕ) where
+  abbrev pub and_then : (ℕ → ℕ → List ℕ → List ℕ) → ℕ → List ℕ → Step → List ℕ
+  and_then more o l s = s.0 ++ more (o + s.2) s.1 (drop s.2 l)
+
+  unfoldable pub folding : ℕ → ℕ → ℕ → List ℕ → List ℕ
+  folding zero o col l = []
+  folding (suc most) o col l = cond (eqb (length l) 0) [] (and_then (folding most) o l (fold mark (rule rules o) col l))
+
+unfoldable pub joined : Way → List ℕ → List ℕ
+joined t d = folding t.mark t.rules (length d) 0 0 d

@@ -3950,13 +3950,13 @@ static int fl_way(FlNotes *m, Coder *c, int last, int way) {
     for (int b = 2; b >= 0; b--) node = node << 1 | code_p(c, way >> b & 1, &m->way[last][node], 4);
     return node & 7;
 }
-static void cut_notes(FlNotes *m, Coder *c, Cut *cut, int *how) {     // cut->n is 0 or 1 if the stream is whole
+static void cut_notes(FlNotes *m, Coder *c, Cut *cut, int *how, int64_t most) {     // cut->n is 0 or 1 if the stream is whole; most: the bytes that it lies in
     const int runs = *how == DF_RUNS;                                  // which strategy its packer had
     *how = code_p(c, *how != DF_PLAIN, &m->flag[2], 4) ? DF_LONGER + code_p(c, runs, &m->flag[3], 4) : DF_PLAIN;
     if (!code_p(c, cut->n > 1, &m->flag[0], 4)) { cut->n = 0; return; }
     cut->gap = (int)fl_num(m, c, 0, cut->gap);
     const int64_t pieces = fl_num(m, c, 1, cut->n);
-    must(pieces > 1 && pieces <= INT32_MAX / 32 && cut->gap <= CUT_GAP);
+    must(pieces > 1 && pieces <= INT32_MAX / 32 && cut->gap >= CUT_MARK && cut->gap <= CUT_GAP && (pieces - 1) * cut->gap <= most);
     int64_t last = -1;
     for (int64_t k = 0; k < pieces; k++) {
         if (k == cut->cap) { cut->cap = cut->cap * 2 + 64; cut->p = got(realloc(cut->p, (size_t)cut->cap * sizeof *cut->p)); }
@@ -4019,7 +4019,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
             if (!opened || s.bits < 8 * 48 || s.nt < 16) continue;
         }
         if (!m) {
-            P = calloc(1, sizeof *P); m = malloc(sizeof *m); kept = malloc(sizeof *m);
+            P = got(calloc(1, sizeof *P)); m = got(malloc(sizeof *m)); kept = got(malloc(sizeof *m));
             df_predictor(m);
             coder_init_enc(&c, 2 * n + 65536);
             coder_init_enc(&fc, n + 65536);
@@ -4040,7 +4040,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
             if (!df_code_stream(m, &c, P, &s, cut.n ? cut.whole.p : in + i, cut.n ? cut.whole.n : n - i, NULL)) { coder_back(&c, &was); *m = *kept; continue; }
             len = cut.n ? cut.p[cut.n - 1].at + cut.p[cut.n - 1].n - i : (s.bits + 7) >> 3;
             int how = P->how;
-            cut_notes(&fm, &fc, &cut, &how);
+            cut_notes(&fm, &fc, &cut, &how, n - i);
             cuts += cut.n > 0 || how;
             if (!(streams & (streams + 1))) stream = got(realloc(stream, (size_t)(2 * streams + 2) * sizeof *stream));
             stream[streams++] = (FdStream){fd_sum(s.text, s.n), (s.bits + 7) >> 3, s.n};
@@ -4200,7 +4200,7 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth, int more) {
     uint8_t *part[3];
     int64_t at = 0, took[3] = {0}, lens[3], texts = 0;     // the packer opens no more than OPEN_CAP
     for (int k = 0; k < 3; k++) {
-        const int64_t len = lens[k] = get_in(r, 0, k ? 2 * open_most(n) + 4096 : n);   // the last text may go beyond open_most()
+        const int64_t len = lens[k] = get_in(r, 0, k ? OPEN_CAP : n);   // not open_most(n): a piece may have ended early, and n is less than what the packer went by
         must(!k || (texts += len) <= OPEN_CAP);
         part[k] = hold(len);
         if (!len) continue;
@@ -4219,14 +4219,14 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth, int more) {
         part[0] = all; lens[0] = rest;
     }
     for (int k = 0; k < pics; k++) {
-        const int64_t len = get_in(r, 1, 2 * open_most(n) + 4096), size = (int64_t)get_u64(r);
+        const int64_t len = get_in(r, 1, OPEN_CAP), size = (int64_t)get_u64(r);
         must((texts += len) <= OPEN_CAP);
         pic[k].b.p = hold(len); pic[k].b.n = len;
         Rd q = {get_bytes(r, size), size, 0};
         decompress_body(&q, pic[k].b.p, len, depth + 1);
     }
-    DfPred *P = calloc(1, sizeof *P);
-    DfPredictor *m = malloc(sizeof *m);
+    DfPred *P = got(calloc(1, sizeof *P));
+    DfPredictor *m = got(malloc(sizeof *m));
     DfStream s = {0};
     Coder c;
     df_predictor(m);
@@ -4255,7 +4255,7 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth, int more) {
             const uint8_t *t = part[1] + took[1];
             int64_t taken = tn;                             // of the texts
             if (more) {
-                cut_notes(&fm, &fc, &cut, &P->how);
+                cut_notes(&fm, &fc, &cut, &P->how, n - at);
                 if (code_p(&fc, 0, &fm.flag[4], 4)) {      // a picture: its rows as they were stored
                     const int64_t k = fl_num(&fm, &fc, 3, 0);
                     must(k < pics);
@@ -5011,7 +5011,8 @@ static int cosines_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
     for (int64_t from = 0; cs_find(&f, in, n, from, &c); from = c.at + c.raw) {
         int64_t same = 0;                                  // the same picture as one before?
         for (int64_t k = found; k-- > 0 && !same;) if (seen[k].raw == c.raw && !memcmp(in + seen[k].at, in + c.at, (size_t)c.raw)) same = found - k;
-        const int64_t was = notes.n;
+        const int64_t was = notes.n, takes = same ? 0 : cs_takes(&c, cs_bands(&c));
+        if (g_held + n + takes > g_hold_most) continue;    // restoring wouldn't be allowed that much, see cosines_decode()
         put_u64(&notes, (uint64_t)(c.at - done));
         put_u64(&notes, (uint64_t)same);
         if (!same) {
@@ -5033,7 +5034,8 @@ static int cosines_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
             }
             for (int k = 4; k < 6; k++) put_u64(&notes, (uint64_t)c.back[k]);
             put_u64(&notes, (uint64_t)bands);
-            need(n + 130 * (c.groups * CS_ORDERS[c.order].n) * (bands + 1) / bands);        // the numbers, and once more for those of the band that is coded
+            need(n + takes);                               // the numbers, and once more for those of the band that is coded
+            if (NEED_LEAST + g_held + n + takes > g_need) g_need = NEED_LEAST + g_held + n + takes;
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && bands > 1)
             for (int k = 0; k < bands; k++) {
                 cs_band(&b[k], &c, bands, k, f.x.x, in + c.at);
@@ -5117,12 +5119,13 @@ static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
             CsCodes codes;
             must(c.passes || cs_codes(out + at, at, &c, t, &codes));
             const int bands = (int)get_in(r, 1, cs_down(&c) < CS_BANDS ? cs_down(&c) : CS_BANDS);
+            must(cs_takes(&c, bands) <= g_hold_most - g_held);      // nothing else is held meanwhile
             CsBand *const b = got(calloc((size_t)bands, sizeof *b));
             int16_t *const x = got(malloc((size_t)(c.groups * o->n) * 64 * sizeof *x));
             const uint8_t *from[CS_BANDS];
             int64_t long_[CS_BANDS];
             for (int k = 0; k < bands; k++) { long_[k] = (int64_t)get_u64(r); from[k] = get_bytes(r, long_[k]); }
-#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && bands > 1)
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && bands > 1 && cs_band_takes(&c, bands) <= 2 * NEED_THREAD)      // the packer's bands are smaller
             for (int k = 0; k < bands; k++) {
                 cs_band(&b[k], &c, bands, k, x, out + at);
                 coder_init_dec(&b[k].coder, from[k], long_[k]);

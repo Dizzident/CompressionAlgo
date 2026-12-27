@@ -15,7 +15,7 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     const int64_t path = (int64_t)get_u64(&q);
     if (!g_whole) g_count[path]++;
     if (g_whole || path == PATH_TURN || path == PATH_RANKS || path == PATH_UNIT || path == PATH_NUM || path == PATH_GRID || path == PATH_REL || path == PATH_JUMPS || path == PATH_LINKS ||
-        path == PATH_DIFF || path == PATH_WORDS || path == PATH_DECIMALS || path == PATH_TEXT) { taken_body(r, out, n, depth); return; }
+        path == PATH_DIFF || path == PATH_WORDS || path == PATH_WRAP || path == PATH_DECIMALS || path == PATH_TEXT) { taken_body(r, out, n, depth); return; }
     put(&g_made, r->p + g_from, (size_t)(at - g_from));
     g_whole = 1;
     taken_body(r, out, n, depth);

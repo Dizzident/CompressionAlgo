@@ -1,0 +1,234 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 13: `wr_put` and `wr_take` of `prototype/fast/wrap.h`. Text that a program wrapped to a width was stored without its line breaks: where the rule says
+//! that the next word doesn't fit into the line, there is a space instead. A break where the rule has none stayed, and a space where the rule has a break
+//! became a mark, a byte that the text doesn't have. There is a rule for each 65,536 bytes.
+
+use blocks::join;
+use headers::{ahead, within};
+use reading::{next, taken};
+
+ghost { from native.List use drop };
+
+/// How the text was wrapped.
+#[derive(Drop)]
+pub struct Way {
+    pub mark: u8,       // stands for a space where the rule has a break
+    pub size: usize,    // how long the text is as it is stored
+    pub rules: Vec<u8>, // two bytes each. The first says how a break is written, and whether a width counts characters. The second is the width, or 0
+}
+
+/// How a text of n bytes was wrapped, and where the next path begins.
+pub fn way(r: &[u8], at: usize, n: usize) -> Option<(Way, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 1073741824) }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let (mark, i) = next(r, at);
+    let (size, i) = within(r, i, 0, n as u64)?;
+    let (rules, i) = taken(r, i, 2 * ((n as u64 + 65535) / 65536))?;
+    Some((Way { mark: (mark % 32) as u8, size: size as usize, rules }, i))
+}
+
+/// Whether the byte at i is c.
+#[inline(always)]
+fn is(d: &[u8], i: usize, c: u8) -> bool
+    ensures { (f : List ℕ) → specs.fits (c ∷ f) (drop i d.now) ≡ (result && specs.fits f (drop (i + 1) d.now)) }
+{
+    i < d.len() && d[i] == c
+}
+
+/// Whether a word begins at i.
+#[inline(always)]
+fn letter(d: &[u8], i: usize) -> bool
+    ensures { result ≡ specs.letter (drop i d.now) }
+{
+    i < d.len() && d[i] > 32
+}
+
+/// Whether a break stands at i, and a word behind it.
+fn broken(d: &[u8], i: usize, form: u8) -> bool
+    requires { i < length d.now }
+    ensures { result ≡ specs.fits (specs.break form) (drop i d.now) }
+{
+    if form % 4 == 0 {
+        return is(d, i, 10) && letter(d, i + 1);
+    }
+    if form % 4 == 1 {
+        return is(d, i, 32) && is(d, i + 1, 10) && letter(d, i + 2);
+    }
+    if form % 4 == 2 {
+        return is(d, i, 13) && is(d, i + 1, 10) && letter(d, i + 2);
+    }
+    is(d, i, 32) && is(d, i + 1, 13) && is(d, i + 2, 10) && letter(d, i + 3)
+}
+
+/// What stands between two words at i: 1 for a space, 2 for a break, and 0 if this isn't such a place, or if there is no rule here.
+fn gap(d: &[u8], i: usize, form: u8, width: u8) -> u8
+    requires { i < length d.now }
+    ensures { result ≡ specs.gap_by (form, width) (drop i d.now) }
+{
+    if width == 0 {
+        return 0;
+    }
+    if is(d, i, 32) && letter(d, i + 1) {
+        return 1;
+    }
+    if broken(d, i, form) { 2 } else { 0 }
+}
+
+/// How many bytes a break has.
+fn break_len(form: u8) -> usize
+    ensures all { result ≡ length (specs.break form) }
+    ensures small { (1 ≤ result) × (result ≤ 3) }
+{
+    if form % 4 == 0 {
+        1
+    } else if form % 4 == 3 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Puts a break behind `out`.
+fn put_break(form: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.break form }
+{
+    if form % 4 == 0 {
+        out.push(10);
+    } else if form % 4 == 1 {
+        out.push(32);
+        out.push(10);
+    } else if form % 4 == 2 {
+        out.push(13);
+        out.push(10);
+    } else {
+        out.push(32);
+        out.push(13);
+        out.push(10);
+    }
+}
+
+/// The word at i.
+fn word(d: &[u8], i: usize) -> &[u8]
+    ensures all { result.now ≡ specs.word (drop i d.now) }
+    ensures short { length result.now ≤ length d.now }
+{
+    let from = if i < d.len() { i } else { d.len() };
+    let mut e = from;
+    while e < d.len() && d[e] > 32 {
+        e += 1;
+    }
+    &d[from..e]
+}
+
+/// What a byte adds to the width: nothing if characters count, and it only goes on with one.
+#[inline(always)]
+fn counts(form: u8, c: u8) -> usize
+    ensures all { result ≡ specs.wide (specs.chars form) [ c ] }
+    ensures small { result ≤ 1 }
+{
+    if form / 4 % 2 == 1 && c / 64 == 2 { 0 } else { 1 }
+}
+
+/// How wide a word is.
+fn wide(form: u8, w: &[u8]) -> usize
+    ensures all { result ≡ specs.wide (specs.chars form) w.now }
+    ensures short { result ≤ length w.now }
+{
+    let mut n = 0;
+    for &c in w {
+        n += counts(form, c);
+    }
+    n
+}
+
+/// Puts what the bytes at i stand for behind `out`, if it is at most `room` bytes: a word with the gap before it, or one byte.
+/// Gives where the next begins, and the column there.
+fn step(d: &[u8], i: usize, mark: u8, form: u8, width: u8, room: usize, col: usize, out: &mut Vec<u8>) -> Option<(usize, usize)>
+    requires { (i < length d.now) × (length d.now ≤ 1073741824) × (1 ≤ room) × (col ≤ 4294967296) }
+    ensures { specs.Done (specs.step mark (form, width) col (drop i d.now)) room i out.old out.new result }
+{
+    let c = d[i];
+    let g = if c == mark { 3 } else { gap(d, i, form, width) };
+    if g == 0 {
+        out.push(c);
+        return Some((i + 1, if c == 10 { 0 } else { col + counts(form, c) }));
+    }
+    let skip = if g == 2 { break_len(form) } else { 1 };
+    let w = word(d, i + skip);
+    let wd = wide(form, w);
+    let broken = g == 2 || (g == 1 && col + 1 + wd > width as usize);
+    let head = if broken { break_len(form) } else { 1 };
+    if head + w.len() > room {
+        return None;
+    }
+    if broken {
+        put_break(form, out);
+    } else {
+        out.push(32);
+    }
+    join(out, w);
+    Some((i + skip + w.len(), if broken { wd } else { col + 1 + wd }))
+}
+
+/// The text of n bytes that was stored as d.
+pub fn restore(t: &Way, d: &[u8], n: usize) -> Option<Vec<u8>>
+    requires { (length d.now ≤ 1073741824) × (n ≤ 1073741824) }
+    ensures { result ≡ specs.restore t.now n d.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut col = 0;
+    while i < d.len() && out.len() < n {
+        let at = 2 * (out.len() / 65536);
+        let (j, c) = step(d, i, t.mark, ahead(&t.rules, at, 0), ahead(&t.rules, at, 1), n - out.len(), col, &mut out)?;
+        i = j;
+        col = c;
+    }
+    if out.len() == n { Some(out) } else { None }
+}
+
+/// The other way: puts what the text at i is stored as behind `out`.
+fn fold(d: &[u8], i: usize, mark: u8, form: u8, width: u8, col: usize, out: &mut Vec<u8>) -> (usize, usize)
+    requires { (i < length d.now) × (length d.now ≤ 1073741824) × (col ≤ 4294967296) }
+    ensures { specs.Did (specs.fold mark (form, width) col (drop i d.now)) i out.old out.new result }
+{
+    let c = d[i];
+    let g = gap(d, i, form, width);
+    if g == 0 {
+        out.push(c);
+        return (i + 1, if c == 10 { 0 } else { col + counts(form, c) });
+    }
+    let skip = if g == 2 { break_len(form) } else { 1 };
+    let w = word(d, i + skip);
+    let wd = wide(form, w);
+    let over = col + 1 + wd > width as usize;
+    if g == 2 && !over {
+        put_break(form, out);
+    } else {
+        out.push(if g == 1 && over { mark } else { 32 });
+    }
+    join(out, w);
+    (i + skip + w.len(), if g == 1 { col + 1 + wd } else { wd })
+}
+
+/// How the text d is stored.
+pub fn joined(t: &Way, d: &[u8]) -> Vec<u8>
+    requires { length d.now ≤ 1073741824 }
+    ensures { result ≡ specs.joined t.now d.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut col = 0;
+    while i < d.len() {
+        let at = 2 * (i / 65536);
+        let (j, c) = fold(d, i, t.mark, ahead(&t.rules, at, 0), ahead(&t.rules, at, 1), col, &mut out);
+        i = j;
+        col = c;
+    }
+    out
+}

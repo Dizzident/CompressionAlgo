@@ -27,7 +27,7 @@ from frames import frame, width  # noqa: E402
 from pieces import build, once, unsort_checked  # noqa: E402
 
 M = (1 << 64) - 1
-PORTED = ["STORE", "BYTES", "NUM", "GRID", "BWT", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT", "REL", "JUMPS", "LINKS", "DIFF", "WORDS", "DECIMALS", "TEXT", "CM"]
+PORTED = ["STORE", "BYTES", "NUM", "GRID", "BWT", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT", "REL", "JUMPS", "LINKS", "DIFF", "WORDS", "WRAP", "DECIMALS", "TEXT", "CM"]
 EDGE = 5  # the depth of the bytes around rows, which are only stored, sorted or foretold
 coders = None  # the C program, which waits for data to code
 reached = {}  # how often a part was packed in each way
@@ -149,6 +149,22 @@ def amounts(r, data, depth, inner):
 
 def words(r, data, depth, inner):
     return told(r, 11, data, 3, inner)
+
+
+def breaks(r, data, depth, inner):
+    """Text without the line breaks that a program put there. Its length stands between the mark and the rules."""
+    got = asked(13, r.randrange(1 << 32), data)
+    if not got:
+        return r.randbytes(5)
+    m, rules = struct.unpack("<I", got[:4])[0], 2 * ((len(data) + 65535) // 65536)
+    mark, by, text = got[5:6], got[len(got) - m - rules : len(got) - m], got[len(got) - m :]
+    if r.random() < 0.1:
+        by = r.randbytes(rules)
+    if r.random() < 0.1:
+        mark = put(r.choice([0, 9, 10, 13, 31, 32, 33, r.randrange(1 << 64)]))
+    if r.random() < 0.1:
+        text = hurt(r, bytearray(text))
+    return mark + put(odd(r, len(text)), r) + by + packed(r, text, 2, inner)
 
 
 def decimals(r, data, depth, inner):
@@ -332,6 +348,8 @@ def packed(r, data, depth=0, inner=False):
         ways += [(26, cut)] * 3
     if depth < 2 or r.random() < 0.01:
         ways += [(16, turn)]
+        if r.random() < min(0.7, len(data) / 5000 + 0.002):
+            ways += [(13, breaks)] * 2
         if r.random() < min(0.7, len(data) / 5000 + 0.002):
             ways += [(18, ranks), (15, units)] * 2
     if (depth < 4 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):

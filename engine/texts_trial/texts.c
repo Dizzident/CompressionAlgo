@@ -1,21 +1,43 @@
-// The C side of the trial of engine/differences, engine/words and engine/decimals: made-up texts whose numbers or words are written another way by path 9,
-// 11 or 21, and then stored as they are, and decompress_body. See ../pieces/made_up.h.
+// The C side of the trial of engine/differences, engine/words, engine/wraps and engine/decimals: made-up texts whose numbers, words or line breaks are
+// written another way by path 9, 11, 13 or 21, and then stored as they are, and decompress_body. See ../pieces/made_up.h.
 #define main fast_main
 #include "fast.c"
 #undef main
 #include "made_up.h"
 #include "texts.h"
 static void make(Buf *all, Buf *right, int big) {
-    const int size = below(100), way = below(3);
-    const int64_t n = big ? (1 << 20) + below(8 << 20) : size < 8 ? below(120000) : size < 50 ? below(20000) : below(1 + below(3000));
+    const int size = below(100), way = below(4);
+    const int64_t n = big ? (1 << 20) + below(8 << 20) : way == 3 && size < 60 ? 60000 + below(300000) : size < 8 ? below(120000) : size < 50 ? below(20000) : below(1 + below(3000));
     uint8_t *t = malloc((size_t)n + 1);
     data(t, n);
     Buf b = {0}, in = {0};
     int64_t head;
-    if (!(way == 1 ? speak(t, n, &b, &in) : way == 0 ? differ(t, n, &b, &in) : shorten(t, n, &b, &in))) { b.n = 0; free(in.p); in.p = NULL; }
-    head = way == 1 ? 2 : way == 0 ? b.n - 32 : b.n;
+    if (!(way == 3 ? unwrap(t, n, &b, &in) : way == 1 ? speak(t, n, &b, &in) : way == 0 ? differ(t, n, &b, &in) : shorten(t, n, &b, &in))) { b.n = 0; free(in.p); in.p = NULL; }
+    head = way == 3 ? b.n - 2 * wr_parts(n) : way == 1 ? 2 : way == 0 ? b.n - 32 : b.n;
+    if (way == 3 && in.p && below(2)) {                          // the other way: what the packer makes of the text
+        Buf w = {0};
+        put_u64(&w, 99); put_u64(&w, (uint64_t)n); put(&w, b.p + 1, (size_t)b.n - 1);
+        w4(right, (uint32_t)in.n); put(right, in.p, (size_t)in.n);
+        put(&w, t, (size_t)n);
+        if (n && below(2)) for (int k = 1 + below(4); k; k--) {  // and of one that may hold the mark, or has a rule that nobody found
+            Buf x = {0};
+            WrRule *r = malloc(sizeof *r * wr_parts(n));
+            uint8_t *y = malloc((size_t)n), *z = malloc((size_t)n);
+            memcpy(y, t, (size_t)n);
+            for (int64_t p = 0; p < wr_parts(n); p++) { r[p].form = (uint8_t)below(8); r[p].width = (uint8_t)(below(9) ? rnd() : 0); }
+            for (int j = below(30); j; j--) y[below(n)] = (uint8_t)" \n\r\x01\x02\x1f\x00\xa0"[below(8)];
+            const int mark = below(32);
+            const int64_t m = wr_take(r, mark, y, n, z);
+            put_u64(&x, 99); put_u64(&x, (uint64_t)n); put_u64(&x, (uint64_t)mark); put_u64(&x, 0); put(&x, (uint8_t *)r, 2 * (size_t)wr_parts(n)); put(&x, y, (size_t)n);
+            piece(&g_wrong, &x, m);
+            free(x.p); free(r); free(y); free(z);
+        }
+        piece(all, &w, in.n);
+        free(w.p); free(b.p); free(in.p); free(t);
+        return;
+    }
     w4(right, (uint32_t)n); put(right, t, (size_t)n);
-    if (in.p) { put_u64(&b, (uint64_t)in.n); put_u64(&b, PATH_STORE); put(&b, in.p, (size_t)in.n); }
+    if (in.p) { if (way != 3) put_u64(&b, (uint64_t)in.n); put_u64(&b, PATH_STORE); put(&b, in.p, (size_t)in.n); }
     else { head = 0; put_u64(&b, PATH_STORE); put(&b, t, (size_t)n); }
     if (n < 200000 && head) for (int k = 0; k < 4; k++) nudge(&b, head, n);
     if (n && in.p && n < 200000) for (int k = 0; k < 3; k++) {     // and with other marks, codes or digits in it, for "hurt" alone
@@ -30,4 +52,23 @@ static void make(Buf *all, Buf *right, int big) {
     piece(all, &b, n);
     free(b.p); free(in.p); free(t);
 }
-static void restore(Rd *r, uint8_t *out, int64_t n) { g_held = 0; g_hold_most = INT64_MAX; g_deep = 0; decompress_body(r, out, n, 0); }
+static void restore(Rd *r, uint8_t *out, int64_t n) {
+    const int64_t from = r->i;
+    g_held = 0; g_hold_most = INT64_MAX; g_deep = 0;
+    if (get_u64(r) != 99) { r->i = from; decompress_body(r, out, n, 0); return; }
+    const uint64_t long_ = get_u64(r);
+    must(long_ <= LONGEST);
+    const int64_t size = (int64_t)long_, parts = wr_parts(size);
+    const int mark = (int)(get_u64(r) & 31);
+    must(get_u64(r) <= long_);
+    must(r->n - r->i >= 2 * parts);
+    WrRule *w = malloc(sizeof *w * (size_t)parts + 1);
+    memcpy(w, get_bytes(r, 2 * parts), 2 * (size_t)parts);
+    for (int64_t k = 0; k < parts; k++) w[k].form &= 7;
+    uint8_t *z = malloc((size_t)size + 1);
+    must(r->n - r->i >= size);
+    const int64_t m = wr_take(w, mark, get_bytes(r, size), size, z);
+    must(m == n);
+    memcpy(out, z, (size_t)n);
+    free(z); free(w);
+}

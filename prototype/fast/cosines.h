@@ -776,6 +776,16 @@ static int cs_bands(const CsNotes *c) {
     const int64_t b = 1 + c->raw / CS_BAND, most = (cs_down(c) + 7) / 8;
     return (int)(b < most ? b < CS_BANDS ? b : CS_BANDS : most < CS_BANDS ? most : CS_BANDS);
 }
+// What a band's planes take, with the frame around each, which counts for a narrow picture: those of the largest band.
+static int64_t cs_band_takes(const CsNotes *c, int bands) {
+    const CsOrder *const o = &CS_ORDERS[c->order];
+    const int64_t down = (cs_down(c) + bands - 1) / bands;
+    int64_t all = 0;
+    for (int j = 0; j < o->colors; j++) all += 130 * ((c->across * (j ? 1 : o->wide) + 2) * (down * (j ? 1 : o->high) + 1));
+    return all;
+}
+// And with all numbers, what coding a picture takes, one band at a time.
+static int64_t cs_takes(const CsNotes *c, int bands) { return 128 * (c->groups * CS_ORDERS[c->order].n) + cs_band_takes(c, bands); }
 // Band k. x: all numbers, in the order of the stream; before: what stands before the codes, up to there.
 static void cs_band(CsBand *b, const CsNotes *c, int bands, int k, int16_t *x, const uint8_t *before) {
     const CsOrder *const o = &CS_ORDERS[c->order];

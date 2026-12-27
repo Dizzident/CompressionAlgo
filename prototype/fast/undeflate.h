@@ -202,7 +202,7 @@ static int df_unpack(const uint8_t *in, int64_t n, DfStream *s, int64_t most) {
             if ((v & 0xffff) != (~v >> 16 & 0xffff)) return 0;
             b += 32;
             if ((b >> 3) + len > n) return s->nb > 0;
-            if (s->n + len > s->cap) { s->cap = (s->n + len) * 2 + 65536; s->text = realloc(s->text, s->cap + 32); }
+            if (s->n + len > s->cap) { s->cap = (s->n + len) * 2 + 65536; s->text = got(realloc(s->text, s->cap + 32)); }
             memcpy(s->text + s->n, in + (b >> 3), len);
             s->n += len; b += 8 * len;
             k->body = b; k->n = (int32_t)len; k->end = s->n;
@@ -221,8 +221,8 @@ static int df_unpack(const uint8_t *in, int64_t n, DfStream *s, int64_t most) {
         k->body = b;
         s->nb++;
         for (;;) {
-            if (s->n + 258 > s->cap) { s->cap = s->cap * 2 + 65536; s->text = realloc(s->text, s->cap + 32); }
-            if (s->nt == s->tcap) { s->tcap = s->tcap * 2 + 32768; s->tok = realloc(s->tok, s->tcap * sizeof *s->tok); }
+            if (s->n + 258 > s->cap) { s->cap = s->cap * 2 + 65536; s->text = got(realloc(s->text, s->cap + 32)); }
+            if (s->nt == s->tcap) { s->tcap = s->tcap * 2 + 32768; s->tok = got(realloc(s->tok, s->tcap * sizeof *s->tok)); }
             v = df_peek(in, n, b);
             int e = df_sym(L, v), l = e & 15, y = e >> 4;
             if (!l) return 0;
@@ -349,7 +349,7 @@ static void df_codes(const uint8_t *len, int n, uint16_t *code) {   // bits reve
     for (int i = 0; i < n; i++) code[i] = len[i] ? (uint16_t)df_rev((uint32_t)next[len[i]]++, len[i]) : 0;
 }
 static void df_send(DfBits *w, const DfBlk *k, const uint32_t *tok, int64_t n, int end) {
-    uint16_t cl[288], cd[32];
+    uint16_t cl[288], cd[32] = {0};        // a damaged stream may name a distance that has no code
     uint32_t lc[259], ll[259];           // code and bits of a length, extra bits included
     df_codes(k->len, k->nl, cl); df_codes(k->len + k->nl, k->nd, cd);
     for (int l = 3; l < 259; l++) {
@@ -902,6 +902,9 @@ static void df_count(const uint32_t *tok, int64_t n, uint32_t *cl, uint32_t *cd)
 
 // Codes a stream, whose text is known to both sides. When decoding, writes the stream to w.
 // Returns 0 if the stream can't be coded (only when coding).
+#ifndef DF_SPAN
+#define DF_SPAN (1 << 18)               // a block's text is parsed so much at a time, since that takes 56 times as much memory
+#endif
 #define DF_FULL 16383                   // the tokens of a block of zlib's, unless it is the last
 static int df_code_stream(DfPredictor *m, Coder *c, DfPred *P, DfStream *s, const uint8_t *in, int64_t n, DfBits *w) {
     const int opt = P->mode >= 10, dec = c->dec;
@@ -916,7 +919,7 @@ static int df_code_stream(DfPredictor *m, Coder *c, DfPred *P, DfStream *s, cons
         k->last = (uint8_t)df_flag(m, c, 2 + (P->p < P->n), k->last);
         if (type == 0) {
             int64_t len = (int64_t)df_num(m, c, 2, (uint64_t)k->n);
-            if (dec) must(len >= 0);
+            if (dec) must(len >= 0 && len <= 65535);
             if (len > P->n - P->p) len = P->n - P->p;
             if (dec) {
                 df_put(w, k->last, 3); df_flush(w);
@@ -938,16 +941,18 @@ static int df_code_stream(DfPredictor *m, Coder *c, DfPred *P, DfStream *s, cons
                 most = (int64_t)df_num(m, c, 3, (uint64_t)(opt ? k->end - P->p : k->n));
                 if (opt && most < end - P->p) end = P->p + most;
             }
-            if (opt) { df_block(P, k, end); most = INT64_MAX; }
+            int64_t seen = opt ? P->p : INT64_MAX;       // how far the parse of least cost goes
+            if (opt) most = INT64_MAX;
             uint32_t *tok = dec ? NULL : s->tok + k->tok;
             for (; i < most && P->p < end; i++) {
                 if (!(i & 1023)) must(!coder_over(c));
+                if (P->p >= seen) { seen = end - P->p < DF_SPAN ? end : P->p + DF_SPAN; df_block(P, k, seen); }
                 uint32_t e = df_next(P), t = df_code_token(m, c, P, e, dec ? 0 : tok[i], &hist);
                 df_took(P, t, t == e);
                 if (dec) {
-                    if (i >= s->tcap) { s->tcap = s->tcap * 2 + 32768; s->tok = realloc(s->tok, s->tcap * sizeof *s->tok); }
+                    if (i >= s->tcap) { s->tcap = s->tcap * 2 + 32768; s->tok = got(realloc(s->tok, s->tcap * sizeof *s->tok)); }
                     s->tok[i] = t;
-                } else if (P->work > ((opt ? end : P->p) << 8) + (1 << 20)) return 0;   // too slow for what it is worth; the best parse is of a whole block at once
+                } else if (P->work > ((opt ? seen : P->p) << 8) + (1 << 20)) return 0;   // too slow for what it is worth; the best parse is of a whole block at once
             }
             if (P->p >= P->n) cut = df_flag(m, c, 6, cut);
             if (type == 2 && !opt) {     // the code lengths follow from the tokens

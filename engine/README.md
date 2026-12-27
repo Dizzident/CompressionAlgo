@@ -57,6 +57,7 @@ round trips are about.
 | `lines` | Text whose lines hold numbers (`PATH_TEXT`): the text with a mark for each number, and the numbers from their table: the way back. |
 | `columns` | Bytes in records, each foretold by the one above and the one before, where columns of noise are sent as they are (`PATH_CM`, `reccm.h`). |
 | `differences`, `words`, `decimals` | Text that is written another way: numbers as what they differ by from the last one like them (`PATH_DIFF`, `numtext.h`), common words as one or two bytes (`PATH_WORDS`, `words.h`), and long decimals as the short ones that they came from (`PATH_DECIMALS`, `decimals.h`): the way back. |
+| `wraps` | Text that a program wrapped to a width (`PATH_WRAP`, `wrap.h`), in both directions: `restore` puts the line breaks back, and `joined` takes them out, as the packer does. |
 | `headers` | Reading a number between limits, as many of these begin, and words of 4 bytes. |
 | `deflate` | Restoring zip-style streams (deflate and LZW) from their texts and notes has no undefined behavior, for any input. It has no contract yet. |
 | `unpack` | The same for restoring what the Python engine packed, with all of its 16 predictors and all three back ends. Two things are proved beyond that: a file without the mark of a checksum is refused (`unsealed`), and what comes out has the checksum that ends the file, which is the CRC-32 of zip (`sealed`). |
@@ -134,7 +135,7 @@ but the file that was packed.
 ## What a block holds
 
 `inside` is `unpack` of `prototype/fast/fast.c`: the length of the data, its checksum, and how it was packed, which begins with the number of a path. Paths may hold data
-that another path packed. So far there are 19 of the 27 paths. `restore` restores each file whose blocks hold only these:
+that another path packed. So far there are 20 of the 27 paths. `restore` restores each file whose blocks hold only these:
 
 | Path | What it holds | What comes back |
 |---|---|---|
@@ -149,6 +150,7 @@ that another path packed. So far there are 19 of the 27 paths. `restore` restore
 | 9, DIFF | text whose numbers were stored as differences | `differing-back`, from `comes-back` in `differences` |
 | 11, WORDS | text whose words were stored as numbers | `worded-back`, from `text-back` in `words` |
 | 12, FEW | data of at most four byte values, two bits each | `letters-back`, from `few-back` |
+| 13, WRAP | text without the line breaks that a program put there | `wrapped-back`, from `comes-back` in `wraps` |
 | 14, BITS | rows of bits, such as pages in black and white | `rows-back`, from `bitmaps-back` |
 | 15, UNIT | records with columns of floats that are whole numbers times a unit | `united-back`, from `given-back` and `columns-back` |
 | 16, TURN | words whose bytes were turned around | `turn-back` |
@@ -183,12 +185,16 @@ What is proved:
   no minus and no point. Then any text comes back, if storing it takes at most a sixteenth more than the text.
   For WORDS and DECIMALS the text is given as pieces: words, each said in one of the ways that the format has, and the bytes between them. For any pieces that say a text, that
   text comes back. That each text has such pieces isn't stated, and for WORDS it isn't so for every choice of codes: a byte that has a code needs the one that says "as it is".
+  For WRAP any text comes back, by whatever rules its breaks were taken out: also by rules that don't fit it, that change within a word, or that count bytes on one side and characters on the
+  other. It only asks that the mark is a byte below 32 that doesn't end a line and isn't in the text. Without its breaks a text never gets longer (`no-longer`). This one is about the
+  packer's own step and not just about a writer in the spec: `joined` is `wr_take` of `wrap.h`, and the comparison below checks that both give the same bytes. How the packer finds the rules
+  isn't ported, and doesn't matter for this.
   For TEXT the text is given as pieces too: numbers, each with the form of its column, the bytes between them, and ends of lines. It comes back from any table that has these numbers
   at their places, whatever the table has where a line has fewer numbers than others. That each text has such pieces isn't stated.
   For CM the packer may choose any number of columns from 1 to 2^20 and 1 to 16 parts of at most 2^28 bytes, for any data.
   NUM, GRID, BYTES, TEXT, CM, FEW and BITS may stand at any depth below 5, since around rows only paths 0 and 4 may, REL, DIFF, JUMPS and LINKS at any below 4,
-  WORDS below 3 and DECIMALS at 0.
-  For NUM, GRID, TEXT, UNIT, RANKS, TURN, REL, DIFF, JUMPS, LINKS, WORDS, DECIMALS and CUT the theorem asks that what the inner path holds comes back.
+  WORDS below 3, WRAP below 2 and DECIMALS at 0.
+  For NUM, GRID, TEXT, UNIT, RANKS, TURN, REL, DIFF, JUMPS, LINKS, WORDS, WRAP, DECIMALS and CUT the theorem asks that what the inner path holds comes back.
   `file-back` puts this together with `blocks`: for every packer whose blocks come back within the memory that they claim, so does the whole file. `stores` and `cuts` are two such packers.
 
 - **The floats of NUM and GRID round as the spec's do, for any input.** `samples`, `derived`, `pixels` and `planes` compute in the same order as C, also with what is no
@@ -207,7 +213,7 @@ is refused. Where only the checksum is wrong, both get the right one and unpack 
 part of one, that part stands there as it is instead.
 `python3 engine/either_trial/compare.py 1 30 40` and `python3 engine/repeats_trial/compare.py 1 100 40` do the same for paths 4 and 1 alone, with data that C's own packers packed, and
 `python3 engine/lapped_trial/compare.py 1 100 40` for the blocks of sound. `python3 engine/moves_trial/compare.py 1 100 40` does it for paths 8, 19 and 20, also with chains that lie across each other
-and with a wrong number in what says how the data was changed. `python3 engine/texts_trial/compare.py 1 100 40` does it for paths 9, 11 and 21, and
+and with a wrong number in what says how the data was changed. `python3 engine/texts_trial/compare.py 1 100 40` does it for paths 9, 11, 13 and 21, for 13 in both directions, and
 `python3 engine/columns_trial/compare.py 1 60 300` for path 6. Path 5 is compared as part of whole blocks; with `LINES=100` in front all of them are such text. With `BIG=1` the pieces are large enough for several parts. `pieces/` has what these trials share.
 `python3 engine/tables_trial/compare.py 1 30 200` and `python3 engine/samples_trial/compare.py 1 40 200` compare whole tables and single segments in the same way, and
 `pixels_trial`, `planes_trial` and `lattice_trial` have such a `compare.py` for single planes, for bands of rows and for hidden planes.
@@ -265,5 +271,5 @@ data and compares it. If that ever failed, it would store the data as it is and 
 
 - `deflate`: turn its checks into proofs, function by function, so that it can't panic. Then its round trip.
 - The fast engine's other paths and their predictors, which are what makes the results in the main README: first the ones that restore. Its coder, its blocks and the
-  frame around the paths are done, and 19 of its 27 paths.
+  frame around the paths are done, and 20 of its 27 paths.
 - Proofs for `unpack`, one predictor at a time: that it can't panic, then its round trip. Each needs only its twin and the proof that its code computes it.

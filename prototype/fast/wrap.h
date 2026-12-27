@@ -130,7 +130,18 @@ static void wr_put(const WrRule *rules, int mark, const uint8_t *in, int64_t m, 
     for (int64_t i = 0, col = 0; i < m && o < n;) {
         const WrRule r = rules[o / WR_PART];
         const int c = in[i], wide = r.form >> 2;
-        if (c == mark) { out[o++] = ' '; col++; i++; continue; }
+        // A word after a mark, or after a break that stayed, is measured by the rule at that gap, as wr_take() does, also where a stretch ends within it.
+        const int kept = c <= 32 && c != mark && r.width && wr_gap(in, m, i, r.form) == 2;
+        if (c == mark || kept) {
+            const int64_t l = kept ? WR_LEN[r.form & 3] : 1, e = wr_word(in, m, i + l, &wd), len = e - (i + l);
+            if (o + l + len > n) bad_stream();
+            memcpy(out + o, in + i, (size_t)(l + len));
+            if (!kept) out[o] = ' ';
+            if (!wide) wd = len;
+            col = kept ? wd : col + 1 + wd;
+            o += l + len; i = e;
+            continue;
+        }
         if (c == ' ' && r.width && i + 1 < m && in[i + 1] > 32) {
             const int64_t e = wr_word(in, m, i + 1, &wd), len = e - (i + 1), l = WR_LEN[r.form & 3];
             if (!wide) wd = len;

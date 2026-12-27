@@ -20,7 +20,7 @@ from pieces import build, once  # noqa: E402
 
 RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/inside_trial/inside_trial")
 NAMES = {
-    0: "STORE", 1: "BYTES", 2: "NUM", 3: "GRID", 4: "BWT", 5: "TEXT", 6: "CM", 8: "REL", 9: "DIFF", 11: "WORDS", 12: "FEW", 14: "BITS", 15: "UNIT", 16: "TURN", 18: "RANKS",
+    0: "STORE", 1: "BYTES", 2: "NUM", 3: "GRID", 4: "BWT", 5: "TEXT", 6: "CM", 8: "REL", 9: "DIFF", 11: "WORDS", 12: "FEW", 13: "WRAP", 14: "BITS", 15: "UNIT", 16: "TURN", 18: "RANKS",
     19: "JUMPS", 20: "LINKS", 21: "DECIMALS", 27: "NUM with sound from a codec",
 }
 
@@ -42,7 +42,7 @@ def walk(r, n, step):
 
 def made(r):
     """A text of a kind that one of the ported paths is for."""
-    kind, n = r.randrange(11), r.choice([5000, 20000, 60000])
+    kind, n = r.randrange(12), r.choice([5000, 20000, 60000])
     front = r.randbytes(r.choice([0, 0, 1, 3, 8]))
     if kind == 0:  # floats that are whole numbers of a unit, alone or in records
         f, u = r.choice("fd"), r.choice([0.1, 0.01, 1 / 3, 1 / 1024, 2.5e-7, 12.5])
@@ -81,6 +81,19 @@ def made(r):
         up, style = r.choice([1, 100, 0.01]), r.choice([".17g", ".9g", ".8f", "r"])
         numbers = (struct.unpack("f", struct.pack("f", v / 1000 * up))[0] for v in walk(r, n // 12, 400))
         return "".join((repr(x) if style == "r" else format(x, style)) + r.choice(" ,\n") for x in numbers).encode()
+    if kind == 11:  # prose that somebody wrapped to a width, and now and then somebody else to another one
+        words = ["".join(r.choices("etaoinshrdlu\u00e9\u00fc", k=r.randrange(1, 11))) for _ in range(300)]
+        out = b""
+        while len(out) < 4 * n:
+            end, width, line, by_bytes = r.choice(["\n", "\n", " \n", "\r\n", " \r\n"]), r.randrange(40, 120), "", r.random() < 0.5
+            for _ in range(r.choice([100, 3000, 20000])):
+                w = words[int(300 * r.random() ** 3)]
+                if len((line + " " + w).encode() if by_bytes else line + " " + w) > width or r.random() < 0.002:
+                    out, line = out + (line + end).encode(), w
+                else:
+                    line = line + " " + w if line else w
+            out += (line + end + end).encode()
+        return out[: 4 * n]
     if kind == 10:  # records with columns of noise
         row = r.choice([12, 21, 28, 48, 128])
         noisy, up = [r.random() < 0.4 for _ in range(row)], [r.choice([0, 0, 1, 3]) for _ in range(row)]

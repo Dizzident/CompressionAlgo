@@ -1742,6 +1742,22 @@ The first loses valid data. The other five need a file that was made on purpose,
 
 The first needs no made-up file, only an unusual one. Sizes are the same as before on all 1,412 sample files.
 
+**Reading the ways that aren't ported yet** showed seven more, before they were moved. All of them are in the published version (eeba5ec) too:
+
+- **A text that packs and can't be restored.** Text wrapped to a width loses its line breaks, by a rule for each 64 KiB: how wide, and whether characters or bytes are counted. Taking the breaks out measures a word by the rule where it begins. Putting them back went on byte by
+  byte and changed to the next rule within a word. If one rule counts characters and the next one bytes, the two then stand at different columns, and a break can come back at another place. It takes accented text, then plain text, and a word with accents that lies across the
+  border and begins a line after a short one. **So the packer said that all is well, and the file couldn't be restored.** Only the restoring half was wrong, so the repaired version also brings back what older ones packed. With stretches of 64 bytes instead of 64 KiB,
+  914 of 2,000,000 made-up texts were lost before, and none now.
+- **An archive that packs and can't be restored.** The packer opens the streams of a file until their texts are 192 MiB long, and may end a piece of the data where the next one doesn't fit. Until then it goes by the length of all the data, but the decoder went by the length of
+  the piece, and refused more than 32 times that. It takes streams that hold more than that, such as many versions of one file, and a file over 8 MB. Here too only the restoring half was wrong, so what older versions packed can be restored.
+- **A zip-style stream in one single block.** To say which tokens a careful packer takes, both sides look for the cheapest way through the text of a block, at 56 bytes for each byte of it. Usual packers end a block early, but nothing makes them. A gzip file of 294 KB with
+  40 MB of zeros in one block took 2,196 MiB to restore. Now both sides look at 256 KiB at a time: 243 MiB, and 1 byte more. For what 7-Zip and libdeflate make of 20 and 33 MB, sizes are the same.
+- **Pieces of a stream with a negative gap,** and 67 million of them. Both take a made-up file. The first copied a negative number of bytes, the second filled 1 GB before it was refused.
+- **Columns of records without a limit.** 512 columns for 3 million records, in a file of 139 KB, filled 2,000 MiB before it was refused. Now columns can't take more than the records have. The packer checks the same.
+- **Camera pictures of nothing.** 7,626 bytes that stand for 6 million empty blocks took 2,371 MiB. What such a picture takes is now counted on both sides, and belongs to what a block says that it takes.
+
+What they have in common: the first two are places where **packer and decoder decide the same thing by different means,** and the others are sizes that were bounded one by one, but not together. Tests on real files find neither.
+
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 
 - The grid coder weighs its twelve predictions by 2^40 / (error^2 + 1), in whole numbers. Next to a few wild numbers in 32-bit data all errors can be over 2^20, so all weights are 0, and

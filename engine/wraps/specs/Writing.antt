@@ -1,0 +1,379 @@
+-- The other way: `comes-back` says that a text comes back from what `joined` makes of it, whatever the rules are, if the text doesn't have the mark.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.headers.specs.Writing use within-put
+from Rattle.reading.specs.Writing use taken-back
+from Rattle.wraps.specs use Step, after, parts, taken, value, way, with_rules, with_size, within, and_then, break, chars, fits, fold, folding, follow, gap, get, going, joined, kept, letter, marked, onward, over, plain, restore, rule, saved, spaced, step, then, when, wide, word
+from Rattle.wraps.specs.Lemmas use fits-join, fits-split, going-next, going-stops, letter-word, no-space, step-kept, step-marked, step-plain, step-spaced, through, word-again, word-ends, word-short, word-split
+from Rattle.wraps.types use Way
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-drop, drop_left, length, length-append, length-drop
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The text doesn't have the mark.
+abbrev pub Apart : ℕ → List ℕ → Type 0
+Apart mark [] = ⊤
+Apart mark (c ∷ l) = (eqb c mark ≡ false) × Apart mark l
+
+-- It is below a space, and no byte of a break.
+abbrev pub Mark : ℕ → Type 0
+Mark mark = (mark < 32) × (eqb 10 mark ≡ false) × (eqb 13 mark ≡ false)
+
+apart-drop : (mark n : ℕ) (l : List ℕ) → Apart mark l → Apart mark (drop n l)
+apart-drop mark zero l a = a
+apart-drop mark (suc n) [] a = tt
+apart-drop mark (suc n) (c ∷ l) a = apart-drop mark n l a.1
+
+not-so : (x y : Bool) → (x ≡ true → y ≡ true) → y ≡ false → x ≡ false
+not-so true y f e = absurd (cc (sym (f refl), e))
+not-so false y f e = refl
+
+mod _ (mark : ℕ) (good : Mark mark) (rules : List ℕ) where
+
+  -- Bytes of a break behind its first one.
+  Low : List ℕ → Type 0
+  Low [] = ⊤
+  Low (a ∷ s) = (a < 32) × (eqb a mark ≡ false) × Low s
+
+  low-breaks : (form : ℕ) → (a : ℕ) × (s : List ℕ) × (break form ≡ a ∷ s) × (a ≤ 32) × Low s
+  unfolding break Low
+  low-breaks form = go (eqb (form % 4) 0) (eqb (form % 4) 1) (eqb (form % 4) 2)
+    where
+      go : (x y z : Bool) → (a : ℕ) × (s : List ℕ) × (cond x [ 10 ] (cond y [ 32, 10 ] (cond z [ 13, 10 ] [ 32, 13, 10 ])) ≡ a ∷ s) × (a ≤ 32) × Low s
+      go true y z = (10, [], refl, omega, tt)
+      go false true z = (32, [ 10 ], refl, omega, (omega, good.1, tt))
+      go false false true = (13, [ 10 ], refl, omega, (omega, good.1, tt))
+      go false false false = (32, [ 13, 10 ], refl, omega, (omega, good.2, (omega, good.1, tt)))
+
+  same-fits : (s f x y : List ℕ) → Low s → letter x ≡ true → letter y ≡ true → fits s (f ++ x) ≡ fits s (f ++ y)
+  unfolding fits letter Low
+  same-fits [] [] x y low a b = a ∙ sym b
+  same-fits [] (c ∷ f) x y low a b = refl
+  same-fits (d ∷ s) [] [] y low a b = absurd (cc a)
+  same-fits (d ∷ s) [] (c ∷ x) [] low a b = absurd (cc b)
+  same-fits (d ∷ s) [] (c ∷ x) (e ∷ y) low a b =
+      let one : eqb c d ≡ false = grind_qf only (a, low.0) in
+      let two : eqb e d ≡ false = grind_qf only (b, low.0) in ap (λ b. b && fits s x) one ∙ sym (ap (λ b. b && fits s y) two)
+  same-fits (d ∷ s) (c ∷ f) x y low a b = ap (λ b. eqb c d && b) (same-fits s f x y low.2 a b)
+
+  -- What a step makes of a text that isn't empty: a byte as it is, a space, or a break.
+  View : ℕ × ℕ → ℕ → ℕ → List ℕ → Type 0
+  View r col c l =
+      ((fold mark r col (c ∷ l) ≡ plain r.0 col c) × ((eqb r.1 0 ≡ true) ⊎ (gap r.0 (c ∷ l) ≡ 0)))
+        ⊎ (((fold mark r col (c ∷ l) ≡ marked mark r col (word l)) × (eqb r.1 0 ≡ false) × (c ≡ 32) × (letter l ≡ true))
+          ⊎ ((fold mark r col (c ∷ l) ≡ saved r col (word (drop (length (break r.0)) (c ∷ l)))) × (eqb r.1 0 ≡ false) × (fits (break r.0) (c ∷ l) ≡ true)))
+
+  view : (r : ℕ × ℕ) (col c : ℕ) (l : List ℕ) → View r col c l
+  unfolding View fold gap
+  view r col c l = go (eqb r.1 0) (fits [ 32 ] (c ∷ l)) (fits (break r.0) (c ∷ l)) refl refl refl
+    where
+      go : (x y z : Bool) → eqb r.1 0 ≡ x → fits [ 32 ] (c ∷ l) ≡ y → fits (break r.0) (c ∷ l) ≡ z → View r col c l
+      go true y z ex ey ez = inl (grind_qf only (ex), inl ex)
+      go false true z ex ey ez =
+          let both = fits-split [ 32 ] (c ∷ l) ey in
+          let head : c ≡ 32 = cc (both.1) in
+          let tail : l ≡ both.0 = cc (both.1) in inr (inl (grind_qf only (ex, ey), ex, head, ap letter tail ∙ both.2))
+      go false false true ex ey ez = inr (inr (grind_qf only (ex, ey, ez), ex, ez))
+      go false false false ex ey ez = inl (grind_qf only (ex, ey, ez), inr (grind_qf only (ey, ez)))
+
+  all : ℕ → ℕ → ℕ → List ℕ → List ℕ
+  all = folding mark rules
+
+  all-none : (m o col : ℕ) → all m o col [] ≡ []
+  unfolding all folding
+  all-none zero o col = refl
+  all-none (suc m) o col = refl
+
+  all-next : (m o col c : ℕ) (l : List ℕ) (s : Step) → fold mark (rule rules o) col (c ∷ l) ≡ s → all (suc m) o col (c ∷ l) ≡ s.0 ++ all m (o + s.2) s.1 (drop s.2 (c ∷ l))
+  unfolding all folding
+  all-next m o col c l s e =
+      let some : eqb (suc (length l)) 0 ≡ false = grind in
+      let go_on : Step → List ℕ = λ s. s.0 ++ folding mark rules m (o + s.2) s.1 (drop s.2 (c ∷ l)) in ap (λ b. cond b [] (go_on (fold mark (rule rules o) col (c ∷ l)))) some ∙ ap go_on e
+
+  drop-one : (n : ℕ) (c : ℕ) (l : List ℕ) → drop (1 + n) (c ∷ l) ≡ drop n l
+  drop-one n c l = ap (λ k. drop k (c ∷ l)) (let e : 1 + n ≡ suc n = omega in e)
+
+  not-head : (b : Bool) (d : ℕ) → d < 32 → eqb d mark ≡ false → eqb (cond b mark 32) d ≡ false
+  not-head true d low other = grind_qf only (other)
+  not-head false d low other = grind_qf only (low)
+
+  alike : (a c : ℕ) (s x l : List ℕ) → (fits s x ≡ true → fits s l ≡ true) → fits (a ∷ s) (c ∷ x) ≡ true → fits (a ∷ s) (c ∷ l) ≡ true
+  unfolding fits
+  alike a c s x l also e =
+      let both : (eqb c a ≡ true) × (fits s x ≡ true) = grind_qf only (e) in ap (λ b. b && fits s l) both.0 ∙ also both.1
+
+  plainly : (s : List ℕ) → Low s → (c : ℕ) (x l : List ℕ) → ((s : List ℕ) → Low s → fits s x ≡ true → fits s l ≡ true) → fits s (c ∷ x) ≡ true → fits s (c ∷ l) ≡ true
+  unfolding fits letter Low
+  plainly [] low c x l also e = e
+  plainly (a ∷ s) low c x l also e = alike a c s x l (also s low.2) e
+
+  headed : (s : List ℕ) → Low s → (b : Bool) (x : List ℕ) → fits s (cond b mark 32 ∷ x) ≡ true → ⊥
+  unfolding fits letter Low
+  headed [] low true x e = let lt = good.0 in grind_qf only (e, lt)
+  headed [] low false x e = grind_qf only (e)
+  headed (a ∷ s) low b x e = let no = not-head b a low.0 low.1 in grind_qf only (e, no)
+
+  broken : (s : List ℕ) → Low s → (b : Bool) (f w rest x : List ℕ) → letter (w ++ rest) ≡ true → letter x ≡ true → fits s ((cond b [ 32 ] f ++ w) ++ rest) ≡ true → fits s (f ++ x) ≡ true
+  broken s low true f w rest x begins some e = absurd (headed s low false (w ++ rest) e)
+  broken s low false f w rest x begins some e = sym (same-fits s f (w ++ rest) x low begins some) ∙ ap (fits s) (sym (append_assoc f w rest)) ∙ e
+
+  -- Behind a break there is a word.
+  word-behind : (f l rest : List ℕ) → fits f l ≡ true → letter (word (drop (length f) l) ++ rest) ≡ true
+  word-behind f l rest e =
+      let x = fits-split f l e in ap (λ d. letter (word d ++ rest)) (ap (drop (length f)) x.1 ∙ drop_left f x.0) ∙ letter-word x.0 rest x.2
+
+  -- Bytes of a break that stand in what is stored, and a word behind them, stand in the text as well.
+  echo : (s : List ℕ) → Low s → (m o col : ℕ) (l : List ℕ) → length l ≤ m → fits s (all m o col l) ≡ true → fits s l ≡ true
+  unfolding View
+  echo s low m o col [] le e = sym (ap (fits s) (all-none m o col)) ∙ e
+  echo s low zero o col (c ∷ l) le e = absurd (omega le)
+  echo s low (suc m) o col (c ∷ l) le e =
+      elim (view r col c l)
+        [ inl v ↦
+            let t = plain r.0 col c in
+            plainly s low c (all m (o + 1) t.1 (drop 1 (c ∷ l))) l (λ s low e. echo s low m (o + 1) t.1 l (omega le) (sym (ap (λ l. fits s (all m (o + 1) t.1 l)) (drop-one 0 c l)) ∙ e))
+              (sym (ap (fits s) (all-next m o col c l t v.0)) ∙ e)
+        | inr (inl v) ↦
+            let t = marked mark r col (word l) in
+            absurd (headed s low (over r col (word l)) (word l ++ all m (o + t.2) t.1 (drop t.2 (c ∷ l))) (sym (ap (fits s) (all-next m o col c l t v.0)) ∙ e))
+        | inr (inr v) ↦
+            let x = fits-split (break r.0) (c ∷ l) v.2 in
+            let w = word (drop (length (break r.0)) (c ∷ l)) in
+            let t = saved r col w in
+            let rest = all m (o + t.2) t.1 (drop t.2 (c ∷ l)) in
+            ap (fits s) x.1 ∙ broken s low (over r col w) (break r.0) w rest x.0 (word-behind (break r.0) (c ∷ l) rest v.2) x.2 (sym (ap (fits s) (all-next m o col c l t v.0)) ∙ e) ]
+    where
+      r : ℕ × ℕ
+      r = rule rules o
+
+  -- So where there is no gap, none seems to be there.
+  silent : (form c : ℕ) (x l : List ℕ) → ((s : List ℕ) → Low s → fits s x ≡ true → fits s l ≡ true) → gap form (c ∷ l) ≡ 0 → gap form (c ∷ x) ≡ 0
+  unfolding gap Low
+  silent form c x l also none =
+      let clear = no-space form (c ∷ l) none in
+      let b = low-breaks form in
+      let space : fits [ 32 ] (c ∷ x) ≡ false = not-so (fits [ 32 ] (c ∷ x)) (fits [ 32 ] (c ∷ l)) (alike 32 c [] x l (also [] tt)) clear.0 in
+      let line : fits (break form) (c ∷ x) ≡ false =
+            ap (λ f. fits f (c ∷ x)) b.2
+              ∙ not-so (fits (b.0 ∷ b.1) (c ∷ x)) (fits (b.0 ∷ b.1) (c ∷ l)) (alike b.0 c b.1 x l (also b.1 b.4)) (sym (ap (λ f. fits f (c ∷ l)) b.2) ∙ clear.1) in
+      ap (λ b. cond b 1 (cond (fits (break form) (c ∷ x)) 2 0)) space ∙ ap (λ b. cond b 2 0) line
+
+  quiet : (m o col : ℕ) (l : List ℕ) → length l ≤ m → letter l ≡ false → letter (all m o col l) ≡ false
+  unfolding fits Low
+  quiet m o col l le e = not-so (letter (all m o col l)) (letter l) (echo [] tt m o col l le) e
+
+  -- ---- the way back of each
+
+  back-plain : (r : ℕ × ℕ) (col c : ℕ) (x : List ℕ) → eqb c mark ≡ false → (eqb r.1 0 ≡ true) ⊎ (gap r.0 (c ∷ x) ≡ 0) → step mark r col (c ∷ x) ≡ plain r.0 col c
+  back-plain r col c x other way = step-plain mark r col (c ∷ x) other way
+
+  back-mark : (r : ℕ × ℕ) (col : ℕ) (x : List ℕ) → step mark r col (mark ∷ x) ≡ onward r.0 col false [ 32 ] 1 (word x)
+  back-mark r col x = step-marked mark r col (mark ∷ x) (let same : eqb mark mark ≡ true = grind in same)
+
+  back-space : (r : ℕ × ℕ) (col : ℕ) (x : List ℕ) → eqb r.1 0 ≡ false → letter x ≡ true → step mark r col (32 ∷ x) ≡ spaced r col (word x)
+  unfolding gap fits
+  back-space r col x some letters =
+      let other : eqb 32 mark ≡ false = let lt = good.0 in grind_qf only (lt) in
+      step-spaced mark r col (32 ∷ x) other some (ap (λ b. cond b 1 (cond (fits (break r.0) (32 ∷ x)) 2 0)) letters)
+
+  back-kept : (r : ℕ × ℕ) (col c : ℕ) (x : List ℕ) → eqb r.1 0 ≡ false → eqb c mark ≡ false → gap r.0 (c ∷ x) ≡ 2 → step mark r col (c ∷ x) ≡ kept r col (c ∷ x)
+  back-kept r col c x some other two = step-kept mark r col (c ∷ x) other some two
+
+  -- ---- each step is undone
+
+  -- What comes out of it, that this is what the step took, and how much was read and written.
+  Answer : ℕ × ℕ → ℕ → List ℕ → List ℕ → Step → Type 0
+  Answer r col l rest t =
+      (a : List ℕ) × (let back : Step = (a, t.1, length t.0) in step mark r col (t.0 ++ rest) ≡ back) × (a ++ drop t.2 l ≡ l) × (length a ≡ t.2) × (1 ≤ length t.0) × (length t.0 ≤ t.2)
+
+  answer-plain : (r : ℕ × ℕ) (col c : ℕ) (l rest : List ℕ) → eqb c mark ≡ false → (eqb r.1 0 ≡ true) ⊎ (gap r.0 (c ∷ rest) ≡ 0) → Answer r col (c ∷ l) rest (plain r.0 col c)
+  unfolding Answer
+  answer-plain r col c l rest other way = ([ c ], back-plain r col c rest other way, refl, refl, omega, omega)
+
+  answer-space : (r : ℕ × ℕ) (col : ℕ) (l rest : List ℕ) → eqb r.1 0 ≡ false → letter l ≡ true → letter rest ≡ false → Answer r col (32 ∷ l) rest (marked mark r col (word l))
+  unfolding Answer
+  answer-space r col l rest some letters end = go (over r col (word l)) refl
+    where
+      w : List ℕ
+      w = word l
+      size : (h : ℕ) → 1 + length w ≡ length ([ h ] ++ w)
+      size h = omega
+      ends : 32 ∷ (w ++ drop (1 + length w) (32 ∷ l)) ≡ 32 ∷ l
+      ends = ap (λ d. 32 ∷ (w ++ d)) (drop-one (length w) 32 l) ∙ ap (λ l. 32 ∷ l) (word-split l)
+      go : (b : Bool) → over r col w ≡ b → Answer r col (32 ∷ l) rest (onward r.0 col false [ cond b mark 32 ] 1 w)
+      go true y =
+          ([ 32 ] ++ w, back-mark r col (w ++ rest) ∙ ap (onward r.0 col false [ 32 ] 1) (word-again l rest end) ∙ ap (λ k. let t : Step = ([ 32 ] ++ w, col + 1 + wide (chars r.0) w, k) in t) (size mark), ends, omega, omega, omega)
+      go false y =
+          ([ 32 ] ++ w, back-space r col (w ++ rest) some (letter-word l rest letters) ∙ ap (spaced r col) (word-again l rest end) ∙ ap (λ b. onward r.0 col b (cond b (break r.0) [ 32 ]) 1 w) y
+              ∙ ap (λ k. let t : Step = ([ 32 ] ++ w, col + 1 + wide (chars r.0) w, k) in t) (size 32), ends, omega, omega, omega)
+
+  not-spaced : (form : ℕ) (x : List ℕ) → fits [ 32 ] (break form ++ x) ≡ false
+  unfolding break fits letter
+  not-spaced form x = go (eqb (form % 4) 0) (eqb (form % 4) 1) (eqb (form % 4) 2)
+    where
+      go : (a b c : Bool) → fits [ 32 ] (cond a [ 10 ] (cond b [ 32, 10 ] (cond c [ 13, 10 ] [ 32, 13, 10 ])) ++ x) ≡ false
+      go true b c = refl
+      go false true c = refl
+      go false false true = refl
+      go false false false = refl
+
+  is-break : (form : ℕ) (x : List ℕ) → letter x ≡ true → gap form (break form ++ x) ≡ 2
+  unfolding gap
+  is-break form x e =
+      ap (λ b. cond b 1 (cond (fits (break form) (break form ++ x)) 2 0)) (not-spaced form x) ∙ ap (λ b. cond b 2 0) (fits-join (break form) x e)
+
+  -- f is the break, l what stood there, x what stood behind the break, and w the word that x begins with.
+  answer-break : (r : ℕ × ℕ) (col : ℕ) (l rest x : List ℕ) → eqb r.1 0 ≡ false → l ≡ break r.0 ++ x → letter x ≡ true → letter rest ≡ false → eqb (get l 0) mark ≡ false →
+      Answer r col l rest (saved r col (word x))
+  unfolding Answer
+  answer-break r col l rest x some is letters end other = go (over r col w) refl
+    where
+      f : List ℕ
+      f = break r.0
+      w : List ℕ
+      w = word x
+      first : (a : ℕ) × (s : List ℕ) × (f ≡ a ∷ s) × (a ≤ 32) × Low s
+      first = low-breaks r.0
+      long : 1 ≤ length f
+      long = omega (ap length first.2)
+      size : length (f ++ w) ≡ length f + length w
+      size = length-append f w
+      ends : (f ++ w) ++ drop (length f + length w) l ≡ l
+      ends =
+          append_assoc f w (drop (length f + length w) l)
+            ∙ ap (λ d. f ++ (w ++ d)) (sym (drop-drop (length w) (length f) l) ∙ ap (drop (length w)) (ap (drop (length f)) is ∙ drop_left f x))
+            ∙ ap (λ x. f ++ x) (word-split x) ∙ sym is
+      go : (b : Bool) → over r col w ≡ b → Answer r col l rest (onward r.0 col true (cond b [ 32 ] f) (length f) w)
+      go true y =
+          (f ++ w, back-space r col (w ++ rest) some (letter-word x rest letters) ∙ ap (spaced r col) (word-again x rest end) ∙ ap (λ b. onward r.0 col b (cond b f [ 32 ]) 1 w) y
+              ∙ ap (λ k. let t : Step = (f ++ w, 0 + wide (chars r.0) w, k) in t) (let e : 1 + length w ≡ length ([ 32 ] ++ w) = omega in e), ends, size, omega, omega long)
+      go false y =
+          let l' = (f ++ w) ++ rest in
+          let is' : l' ≡ first.0 ∷ (first.1 ++ (w ++ rest)) = append_assoc f w rest ∙ ap (λ f. f ++ (w ++ rest)) first.2 in
+          let same : eqb first.0 mark ≡ false = ap (λ l. eqb (get l 0) mark) (sym (is ∙ ap (λ f. f ++ x) first.2)) ∙ other in
+          let two : gap r.0 (first.0 ∷ (first.1 ++ (w ++ rest))) ≡ 2 = ap (gap r.0) (sym is' ∙ append_assoc f w rest) ∙ is-break r.0 (w ++ rest) (letter-word x rest letters) in
+          let behind : word (drop (length f) l') ≡ w = ap (λ l. word (drop (length f) l)) (append_assoc f w rest) ∙ ap word (drop_left f (w ++ rest)) ∙ word-again x rest end in
+          (f ++ w, ap (step mark r col) is' ∙ back-kept r col first.0 (first.1 ++ (w ++ rest)) some same two ∙ ap (kept r col) (sym is') ∙ ap (onward r.0 col true f (length f)) behind
+              ∙ ap (λ k. let t : Step = (f ++ w, 0 + wide (chars r.0) w, k) in t) (sym size), ends, size, omega (size, long), omega size)
+
+  -- Each step of a text that isn't empty, with what the steps after it make.
+  every : (m o col c : ℕ) (l : List ℕ) → length l ≤ m → eqb c mark ≡ false →
+      (t : Step) × (all (suc m) o col (c ∷ l) ≡ t.0 ++ all m (o + t.2) t.1 (drop t.2 (c ∷ l))) × Answer (rule rules o) col (c ∷ l) (all m (o + t.2) t.1 (drop t.2 (c ∷ l))) t
+  unfolding View
+  every m o col c l le other =
+      let r = rule rules o in
+      elim (view r col c l)
+        [ inl v ↦
+            let t = plain r.0 col c in
+            let rest = all m (o + 1) t.1 (drop 1 (c ∷ l)) in
+            let heard : (s : List ℕ) → Low s → fits s rest ≡ true → fits s l ≡ true =
+                  λ s low e. echo s low m (o + 1) t.1 l le (sym (ap (λ l. fits s (all m (o + 1) t.1 l)) (drop-one 0 c l)) ∙ e) in
+            let none : (eqb r.1 0 ≡ true) ⊎ (gap r.0 (c ∷ rest) ≡ 0) = elim v.1 [ inl e ↦ inl e | inr e ↦ inr (silent r.0 c rest l heard e) ] in
+            (t, all-next m o col c l t v.0, answer-plain r col c l rest other none)
+        | inr (inl v) ↦
+            let t = marked mark r col (word l) in
+            let rest = all m (o + t.2) t.1 (drop t.2 (c ∷ l)) in
+            let n = length (word l) in
+            let short : length (drop t.2 (c ∷ l)) ≤ m = omega (length-drop t.2 (c ∷ l), le) in
+            let end : letter (drop t.2 (c ∷ l)) ≡ false = ap letter (drop-one n c l) ∙ word-ends l in
+            let answer : Answer r col (32 ∷ l) rest t = answer-space r col l rest v.1 v.3 (quiet m (o + t.2) t.1 (drop t.2 (c ∷ l)) short end) in
+            (t, all-next m o col c l t v.0, subst (λ c. Answer r col (c ∷ l) rest t) (sym v.2) answer)
+        | inr (inr v) ↦
+            let f = break r.0 in
+            let x = fits-split f (c ∷ l) v.2 in
+            let same : drop (length f) (c ∷ l) ≡ x.0 = ap (drop (length f)) x.1 ∙ drop_left f x.0 in
+            let t = saved r col (word x.0) in
+            let rest = all m (o + t.2) t.1 (drop t.2 (c ∷ l)) in
+            let n = length (word x.0) in
+            let first = low-breaks r.0 in
+            let short : length (drop t.2 (c ∷ l)) ≤ m = omega (length-drop t.2 (c ∷ l), le, ap length first.2) in
+            let end : letter (drop t.2 (c ∷ l)) ≡ false = ap letter (sym (drop-drop n (length f) (c ∷ l)) ∙ ap (drop n) same) ∙ word-ends x.0 in
+            (t, all-next m o col c l t (v.0 ∙ ap (λ x. saved r col (word x)) same), answer-break r col (c ∷ l) rest x.0 v.1 x.1 x.2 (quiet m (o + t.2) t.1 (drop t.2 (c ∷ l)) short end) other) ]
+
+  -- ---- all of them
+
+  shorter : (m o col : ℕ) (l : List ℕ) → length l ≤ m → Apart mark l → length (all m o col l) ≤ length l
+  unfolding Answer
+  shorter m o col [] le apart = omega (ap length (all-none m o col))
+  shorter zero o col (c ∷ l) le apart = absurd (omega le)
+  shorter (suc m) o col (c ∷ l) le apart =
+      let e = every m o col c l (omega le) apart.0 in
+      let t = e.0 in
+      let l' = drop t.2 (c ∷ l) in
+      let a = e.2 in
+      let whole : length a.0 + length l' ≡ suc (length l) = sym (length-append a.0 l') ∙ ap length a.2 in
+      let small : length l' ≤ m = omega (whole, a.3, a.4, a.5, le) in
+      let ih = shorter m (o + t.2) t.1 l' small (apart-drop mark t.2 (c ∷ l) apart) in
+      omega (ap length e.1, length-append t.0 (all m (o + t.2) t.1 l'), ih, whole, a.3, a.5)
+
+  going-ends : (n most o col : ℕ) → o ≡ n → going mark rules n most o col [] ≡ Some []
+  going-ends n most o col e =
+      let y : eqb o n ≡ true = grind only (e) in let z : (leb n o || eqb (length {A = ℕ} []) 0) ≡ true = grind_qf in going-stops mark rules n most o col [] z ∙ ap (λ b. when b (Some [])) y
+
+  back : (n m most o col : ℕ) (l : List ℕ) → length l ≤ m → length (all m o col l) ≤ most → o + length l ≡ n → Apart mark l → going mark rules n most o col (all m o col l) ≡ Some l
+  unfolding Answer
+  back n m most o col [] le steps total apart = ap (going mark rules n most o col) (all-none m o col) ∙ going-ends n most o col (omega total)
+  back n zero most o col (c ∷ l) le steps total apart = absurd (omega le)
+  back n (suc m) zero o col (c ∷ l) le steps total apart =
+      let e = every m o col c l (omega le) apart.0 in absurd (omega (ap length e.1, length-append e.0.0 (all m (o + e.0.2) e.0.1 (drop e.0.2 (c ∷ l))), e.2.4, steps))
+  back n (suc m) (suc most) o col (c ∷ l) le steps total apart =
+      let r = rule rules o in
+      let e = every m o col c l (omega le) apart.0 in
+      let t = e.0 in
+      let l' = drop t.2 (c ∷ l) in
+      let rest = all m (o + t.2) t.1 l' in
+      let a = e.2 in
+      let s : Step = (a.0, t.1, length t.0) in
+      let whole : length a.0 + length l' ≡ suc (length l) = sym (length-append a.0 l') ∙ ap length a.2 in
+      let long : length (all (suc m) o col (c ∷ l)) ≡ length t.0 + length rest = ap length e.1 ∙ length-append t.0 rest in
+      let on : (leb n o || eqb (length (t.0 ++ rest)) 0) ≡ false =
+            let some : o < n = omega total in let more : 0 < length (t.0 ++ rest) = omega (length-append t.0 rest, a.4) in grind_qf only (some, more) in
+      let room : leb (o + length a.0) n ≡ true = let le : o + length a.0 ≤ n = omega (whole, total) in grind_qf only (le) in
+      let ih : going mark rules n most (o + t.2) t.1 rest ≡ Some l' =
+            back n m most (o + t.2) t.1 l' (omega (whole, a.3, a.4, a.5, le)) (omega (long, steps, a.4)) (omega (whole, a.3, total)) (apart-drop mark t.2 (c ∷ l) apart) in
+      ap (going mark rules n (suc most) o col) e.1 ∙ going-next mark rules n most o col (t.0 ++ rest) on
+        ∙ ap (then mark rules n (going mark rules n most) o (t.0 ++ rest)) (a.1)
+        ∙ ap (λ b. when b (follow (going mark rules n most (o + length a.0) t.1 (drop (length t.0) (t.0 ++ rest))) (λ rest. Some (a.0 ++ rest)))) room
+        ∙ ap (λ k. follow (going mark rules n most (o + k) t.1 (drop (length t.0) (t.0 ++ rest))) (λ rest. Some (a.0 ++ rest))) a.3
+        ∙ ap (λ l. follow (going mark rules n most (o + t.2) t.1 l) (λ rest. Some (a.0 ++ rest))) (drop_left t.0 rest) ∙ ap (λ x. follow x (λ rest. Some (a.0 ++ rest))) ih ∙ ap Some a.2
+
+-- The text comes back.
+pub comes-back : (t : Way) (d : List ℕ) → Mark t.mark → Apart t.mark d → restore t (length d) (joined t d) ≡ Some d
+unfolding restore joined all
+comes-back t d good apart = back t.mark good t.rules (length d) (length d) (length (joined t d)) 0 0 d omega omega omega apart
+
+-- And it doesn't get longer.
+pub no-longer : (t : Way) (d : List ℕ) → Mark t.mark → Apart t.mark d → length (joined t d) ≤ length d
+unfolding joined all
+no-longer t d good apart = shorter t.mark good t.rules (length d) 0 0 d omega apart
+
+-- ---- how
+
+pub put_way : Way → List ℕ → List ℕ
+put_way t rest = put t.mark ++ (put t.size ++ (t.rules ++ rest))
+
+-- What comes behind may be put there later.
+pub put_way-append : (t : Way) (a b : List ℕ) → put_way t a ++ b ≡ put_way t (a ++ b)
+unfolding put_way
+put_way-append t a b =
+    append_assoc (put t.mark) (put t.size ++ (t.rules ++ a)) b
+      ∙ ap (λ l. put t.mark ++ l) (append_assoc (put t.size) (t.rules ++ a) b ∙ ap (λ l. put t.size ++ l) (append_assoc t.rules a b))
+
+abbrev pub Fits : ℕ → Way → Type 0
+Fits n t = (t.mark < 32) × (t.size ≤ n) × (n ≤ 1073741824) × (length t.rules ≡ 2 * parts n)
+
+pub way-back : (n : ℕ) (t : Way) (rest : List ℕ) → Fits n t → way n (put_way t rest) ≡ Some (t, rest)
+unfolding way put_way
+way-back n t rest fits =
+    let small : t.mark < 18446744073709551616 = omega fits.0 in
+    let l2 = t.rules ++ rest in
+    let l1 = put t.size ++ l2 in
+    let same : t.mark % 32 ≡ t.mark = omega fits.0 in
+    ap (λ a. follow (within 0 n a) (with_size n (value (put t.mark ++ l1)))) (after-put t.mark l1 small) ∙ ap (λ v. follow (within 0 n l1) (with_size n v)) (value-put t.mark l1 small)
+      ∙ through (within 0 n l1) (with_size n t.mark) (t.size, l2) (within-put 0 n t.size l2 omega fits.1 (omega (fits.1, fits.2)))
+      ∙ through (taken (2 * parts n) l2) (with_rules t.mark t.size) (t.rules, rest) (taken-back t.rules rest (2 * parts n) (sym fits.3))
+      ∙ ap (λ m. let t' : Way = record { mark = m; size = t.size; rules = t.rules } in Some (t', rest)) same

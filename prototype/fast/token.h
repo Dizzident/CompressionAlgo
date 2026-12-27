@@ -509,7 +509,7 @@ static uint32_t tk_word(Tk *m, const uint8_t *in, const uint8_t *p, int n, int s
     if (k * 2 > m->slots) {
         const uint32_t old = m->slots;
         uint64_t *was = m->hash;
-        m->hash = calloc(m->slots *= 4, 8);
+        m->hash = got(calloc(m->slots *= 4, 8));
         for (uint32_t j = 0; j < old; j++) if (was[j]) {
             uint32_t a = (uint32_t)(was[j] >> 32) & (m->slots - 1);
             while (m->hash[a]) a = (a + 1) & (m->slots - 1);
@@ -609,8 +609,8 @@ static Tk *tk_new(int64_t n) {
         for (int f = 0; f < 4; f++) m->sm[f][i] = TK_S[i].add >> f & 1 ? ~0u : 0;
         m->s4[i] = TK_S[i].last4; m->s8[i] = TK_S[i].before4; m->sv[i] = TK_S[i].from; m->salt[i] = (uint32_t)(i + 1) * 0x9E3779B1u;
     }
-    m->slots = 1 << 12; m->hash = calloc(m->slots, 8);
-    m->room = 1 << 11; m->word = calloc(m->room, sizeof *m->word);
+    m->slots = 1 << 12; m->hash = got(calloc(m->slots, 8));
+    m->room = 1 << 11; m->word = got(calloc(m->room, sizeof *m->word));
     return m;
 }
 static void tk_free(Tk *m) { free(m->hash); free(m->word); free(m->fore); free(m); }
@@ -712,7 +712,7 @@ TK_IN void tk_run(Coder *coder, uint8_t *b, int64_t n, int sep, const int dec) {
     local.dec = dec;
     uint32_t *id = got(malloc(sizeof *id * (size_t)(n + 1)));   // the tokens
     const int seen_bits = ilog2u((uint64_t)n) < 12 ? 10 : ilog2u((uint64_t)n) > 20 ? 18 : ilog2u((uint64_t)n) - 2;
-    uint32_t *seen = calloc((size_t)1 << seen_bits, 4);
+    uint32_t *seen = got(calloc((size_t)1 << seen_bits, 4));
     int64_t i = 0, line = 0, prevend = 0, q = -1, mp = -1;
     uint32_t np[4] = {0}, first = 0, pfirst = 0, field = 0, infield = 0, nnum = 0, mhist = 0, qhist = 0;
     int mlen = 0, eqline = 0;

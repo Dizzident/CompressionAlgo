@@ -87,14 +87,14 @@ static int serve(void) {
             free(b.p); free(in);
             continue;
         }
-        if (q[0] == PATH_DIFF || q[0] == PATH_WORDS || q[0] == PATH_DECIMALS) {  // how long the changed text is, what says how it was changed, and that text; or nothing
+        if (q[0] == PATH_DIFF || q[0] == PATH_WORDS || q[0] == PATH_WRAP || q[0] == PATH_DECIMALS) {  // how long the changed text is, what says how it was changed, and that text; or nothing
             Buf b = {0}, t = {0};
             seed(q[1]);
             for (int k = 0; k < 20 && !t.n; k++) {
                 uint32_t m = 0;
                 free(b.p); free(t.p); b = (Buf){0}; t = (Buf){0};
                 put(&b, &m, 4);
-                if (!(q[0] == PATH_WORDS ? speak(in, q[2], &b, &t) : q[0] == PATH_DIFF ? differ(in, q[2], &b, &t) : shorten(in, q[2], &b, &t))) { t.n = 0; continue; }
+                if (!(q[0] == PATH_WORDS ? speak(in, q[2], &b, &t) : q[0] == PATH_WRAP ? unwrap(in, q[2], &b, &t) : q[0] == PATH_DIFF ? differ(in, q[2], &b, &t) : shorten(in, q[2], &b, &t))) { t.n = 0; continue; }
                 m = (uint32_t)t.n;
                 memcpy(b.p, &m, 4);
             }

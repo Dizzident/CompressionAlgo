@@ -1,4 +1,4 @@
-// Texts whose numbers or words are written another way by path 9, 11 or 21: what says so, but for the length, goes to `out`, and the changed text to `in`.
+// Texts whose numbers, words or line breaks are written another way by path 9, 11, 13 or 21: what says so, but for the length, goes to `out`, and the changed text to `in`.
 // 0 where the packer would say no. fast.c and made_up.h or chance.h are included before.
 // Lines of numbers that change little, and other things between them.
 static void amounts(uint8_t *t, int64_t n) {
@@ -92,5 +92,60 @@ static int shorten(uint8_t *t, int64_t n, Buf *out, Buf *in) {
     in->n = dc_shorten(t, n, way, (uint8_t)mark, in->p);
     if (in->n >= n || in->n < 1) return 0;
     put_u64(out, PATH_DECIMALS); put_u64(out, way.code << 1 | way.marks); put_u64(out, mark);
+    return 1;
+}
+// Paragraphs of words, wrapped to a width that changes now and then, with lines broken elsewhere, and long words, also over the end of a stretch.
+static void wrapped(uint8_t *t, int64_t n) {
+    int form = below(4), chars = below(2), width = 20 + below(below(2) ? 80 : 240), odd = 20 + below(3000);
+    const int turns = below(2) ? 1 << 30 : odd;                       // so often another hand wrote what follows
+    const int foreign = below(3) ? below(4) * 5 : 0;
+    int64_t i = 0, col = 0;
+    while (i < n) {
+        if (!below(turns)) { form = below(4); chars = below(2); width = 20 + below(236); }
+        const int edge = (i & (WR_PART - 1)) > WR_PART - 40 && below(4), many = edge ? 50 : foreign;     // a word over the end of a stretch
+        const int long_ = below(4) ? 0 : below(3), l = edge ? 20 + below(50) : 1 + below(long_ == 2 && !below(300) ? 70000 : long_ && !below(20) ? 300 : 9);
+        const int how = edge ? below(3) > 0 : below(odd) ? 0 : 1 + below(6);
+        int wd = 0;
+        const int64_t gap = i;
+        for (int j = 0; j < 4; j++) if (i < n) t[i++] = ' ';           // where the gap goes
+        const int64_t from = i;
+        for (int j = 0; j < l && i < n; j++) {
+            const int two = below(100) < many && j + 1 < l && i + 1 < n;
+            if (two) { t[i++] = 0xc3; j++; }
+            t[i++] = (uint8_t)(two ? 0x80 + below(64) : below(40) ? 'a' + below(26) : 33 + below(223));
+        }
+        for (int64_t j = from; j < i; j++) wd += !chars || (t[j] & 0xc0) != 0x80;
+        const int over = col + 1 + wd > width, down = how == 1 ? !over : how == 2 ? 0 : over;
+        const char *g = how == 3 ? "\n\n" : how == 4 ? "  " : how == 5 ? " \r\n \n" + below(4) : how == 6 ? "\t" : down ? WR_FORM[form] : " ";
+        const int64_t k = (int64_t)strlen(g) < from - gap ? (int64_t)strlen(g) : from - gap;
+        memcpy(t + gap, g, (size_t)k);
+        memmove(t + gap + k, t + from, (size_t)(i - from));
+        i -= from - gap - k;
+        col = down || how == 3 || how == 5 ? wd : col + 1 + wd;
+    }
+}
+static int unwrap(uint8_t *t, int64_t n, Buf *out, Buf *in) {
+    int mark = 0;
+    if (below(5)) wrapped(t, n);
+    WrRule *r = calloc((size_t)wr_parts(n) + 1, sizeof *r);
+    if (!wr_find(t, n, r, &mark) || !below(3) || (n > WR_PART && below(3))) {
+        int64_t used[256] = {0};
+        count_bytes(t, n, used);
+        do mark = below(32); while (mark == '\n' || mark == '\r');
+        for (int k = 0; k < 32 && (used[mark] || mark == '\n' || mark == '\r'); k++) mark = (mark + 1) % 32;
+        if (used[mark] || mark == '\n' || mark == '\r') { free(r); return 0; }
+        const int same = !below(4);
+        for (int64_t p = 0; p < wr_parts(n); p++) {              // a rule doesn't have to be the best one
+            WrRule x = {(uint8_t)below(8), (uint8_t)(below(4) ? 20 + below(100) : rnd())};
+            wr_rule(t + p * WR_PART, n - p * WR_PART < 16384 ? n - p * WR_PART : 16384, &x);
+            if (!x.width || !below(4)) x = (WrRule){(uint8_t)below(8), (uint8_t)(below(9) ? 20 + below(100) : below(3))};
+            if (p && below(4)) { x = r[p - 1]; x.form ^= 4; }         // the next stretch may count another way
+            r[p] = same && p ? r[0] : x;
+        }
+    }
+    in->p = malloc((size_t)n + 1);
+    in->n = wr_take(r, mark, t, n, in->p);
+    put_u64(out, PATH_WRAP); put_u64(out, (uint64_t)mark); put_u64(out, (uint64_t)in->n); put(out, (uint8_t *)r, 2 * (size_t)wr_parts(n));
+    free(r);
     return 1;
 }

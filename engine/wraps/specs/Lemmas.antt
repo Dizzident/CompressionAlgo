@@ -1,0 +1,279 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wraps.specs use Step, and_then, break, breaks, by_gap, chars, fits, fold, folded, folding, follow, gap, gap_by, gap_long, get, going, kept, kind, letter, marked, onward, over, plain, rule, saved, spaced, step, stepped, then, to_gap, when, wide, word
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-append, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub through : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+through x f a e = ap (λ x. follow x f) e
+
+pub stopped : {A B : Type 0} (x : Option A) (f : A → Option B) → x ≡ None → follow x f ≡ None
+stopped x f e = ap (λ x. follow x f) e
+
+-- ---- words
+
+-- A text is its first word and what comes after it, which doesn't begin with a letter.
+pub word-split : (l : List ℕ) → word l ++ drop (length (word l)) l ≡ l
+unfolding word
+word-split [] = refl
+word-split (c ∷ l) = go (ltb 32 c) (word-split l)
+  where
+    go : (b : Bool) → word l ++ drop (length (word l)) l ≡ l → cond b (c ∷ word l) [] ++ drop (length (cond b (c ∷ word l) [])) (c ∷ l) ≡ c ∷ l
+    go true ih = ap (λ l. c ∷ l) ih
+    go false ih = refl
+
+pub word-ends : (l : List ℕ) → letter (drop (length (word l)) l) ≡ false
+unfolding word letter
+word-ends [] = refl
+word-ends (c ∷ l) = go (ltb 32 c) refl (word-ends l)
+  where
+    go : (b : Bool) → ltb 32 c ≡ b → letter (drop (length (word l)) l) ≡ false → letter (drop (length (cond b (c ∷ word l) [])) (c ∷ l)) ≡ false
+    go true y ih = ih
+    go false y ih = y
+
+pub word-short : (l : List ℕ) → length (word l) ≤ length l
+word-short l = omega (ap length (word-split l), length-append (word l) (drop (length (word l)) l))
+
+-- A word is the same if something else comes behind it, unless that goes on with it.
+pub word-none : (x : List ℕ) → letter x ≡ false → word x ≡ []
+unfolding word letter
+word-none [] no-letter = refl
+word-none (c ∷ x) no-letter = ap (λ b. cond b (c ∷ word x) []) no-letter
+
+pub word-again : (l x : List ℕ) → letter x ≡ false → word (word l ++ x) ≡ word l
+unfolding word letter
+word-again [] x no-letter = word-none x no-letter
+word-again (c ∷ l) x no-letter = go (ltb 32 c) refl (word-again l x no-letter) (word-none x no-letter)
+  where
+    go : (b : Bool) → ltb 32 c ≡ b → word (word l ++ x) ≡ word l → word x ≡ [] → word (cond b (c ∷ word l) [] ++ x) ≡ cond b (c ∷ word l) []
+    go true y ih none = ap (λ b. cond b (c ∷ word (word l ++ x)) []) y ∙ ap (λ l. c ∷ l) ih
+    go false y ih none = none
+
+pub letter-word : (l x : List ℕ) → letter l ≡ true → letter (word l ++ x) ≡ true
+unfolding word letter
+letter-word [] x some = absurd (cc some)
+letter-word (c ∷ l) x some = ap (λ b. letter (cond b (c ∷ word l) [] ++ x)) some ∙ some
+
+-- ---- gaps
+
+pub fits-split : (f l : List ℕ) → fits f l ≡ true → (x : List ℕ) × (l ≡ f ++ x) × (letter x ≡ true)
+unfolding fits
+fits-split [] l e = (l, refl, e)
+fits-split (a ∷ f) [] e = absurd (cc e)
+fits-split (a ∷ f) (c ∷ l) e =
+    let both : (c ≡ a) × (fits f l ≡ true) = grind_qf only (e) in
+    let x = fits-split f l both.1 in (x.0, ap (λ c. c ∷ l) both.0 ∙ ap (λ l. a ∷ l) x.1, x.2)
+
+pub fits-join : (f x : List ℕ) → letter x ≡ true → fits f (f ++ x) ≡ true
+unfolding fits
+fits-join [] x e = e
+fits-join (a ∷ f) x e = let same : eqb a a ≡ true = grind in ap (λ b. b && fits f (f ++ x)) same ∙ fits-join f x e
+
+pub no-space : (form : ℕ) (l : List ℕ) → gap form l ≡ 0 → (fits [ 32 ] l ≡ false) × (fits (break form) l ≡ false)
+unfolding gap
+no-space form l e = go (fits [ 32 ] l) (fits (break form) l) e
+  where
+    go : (a b : Bool) → ◌≡◌ {A = ℕ} (cond a 1 (cond b 2 0)) 0 → (a ≡ false) × (b ≡ false)
+    go true b e = absurd omega
+    go false true e = absurd omega
+    go false false e = (refl, refl)
+
+-- ---- all of them
+
+mod _ (mark : ℕ) (rules : List ℕ) (n : ℕ) where
+  pub going-stops : (most o col : ℕ) (l : List ℕ) → (leb n o || eqb (length l) 0) ≡ true → going mark rules n most o col l ≡ when (eqb o n) (Some [])
+  unfolding going
+  going-stops zero o col l e = refl
+  going-stops (suc most) o col l e = ap (λ b. cond b (when (eqb o n) (Some [])) (then mark rules n (going mark rules n most) o l (step mark (rule rules o) col l))) e
+
+  pub going-next : (most o col : ℕ) (l : List ℕ) → (leb n o || eqb (length l) 0) ≡ false →
+      going mark rules n (suc most) o col l ≡ then mark rules n (going mark rules n most) o l (step mark (rule rules o) col l)
+  unfolding going
+  going-next most o col l e = ap (λ b. cond b (when (eqb o n) (Some [])) (then mark rules n (going mark rules n most) o l (step mark (rule rules o) col l))) e
+
+-- ---- the ways of a step
+
+mod _ (mark : ℕ) (r : ℕ × ℕ) (col : ℕ) (l : List ℕ) where
+  unmarked : (eqb (get l 0) mark ≡ false) → step mark r col l ≡ cond (eqb r.1 0) (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l))
+  unfolding step
+  unmarked other = ap (λ b. cond b (onward r.0 col false [ 32 ] 1 (word (drop 1 l))) (cond (eqb r.1 0) (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l)))) other
+
+  either : (b : Bool) → cond b (plain r.0 col (get l 0)) (plain r.0 col (get l 0)) ≡ plain r.0 col (get l 0)
+  either true = refl
+  either false = refl
+
+  pub step-marked : eqb (get l 0) mark ≡ true → step mark r col l ≡ onward r.0 col false [ 32 ] 1 (word (drop 1 l))
+  unfolding step
+  step-marked same = ap (λ b. cond b (onward r.0 col false [ 32 ] 1 (word (drop 1 l))) (cond (eqb r.1 0) (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l)))) same
+
+  pub step-plain : eqb (get l 0) mark ≡ false → (eqb r.1 0 ≡ true) ⊎ (gap r.0 l ≡ 0) → step mark r col l ≡ plain r.0 col (get l 0)
+  step-plain other (inl none) = unmarked other ∙ ap (λ b. cond b (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l))) none
+  step-plain other (inr none) = unmarked other ∙ ap (λ g. cond (eqb r.1 0) (plain r.0 col (get l 0)) (by_gap r col l g)) none ∙ either (eqb r.1 0)
+
+  pub step-spaced : eqb (get l 0) mark ≡ false → eqb r.1 0 ≡ false → gap r.0 l ≡ 1 → step mark r col l ≡ spaced r col (word (drop 1 l))
+  step-spaced other some one = unmarked other ∙ ap (λ b. cond b (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l))) some ∙ ap (by_gap r col l) one
+
+  pub step-kept : eqb (get l 0) mark ≡ false → eqb r.1 0 ≡ false → gap r.0 l ≡ 2 → step mark r col l ≡ kept r col l
+  step-kept other some two = unmarked other ∙ ap (λ b. cond b (plain r.0 col (get l 0)) (by_gap r col l (gap r.0 l))) some ∙ ap (by_gap r col l) two
+
+  pub fold-plain : (eqb r.1 0 ≡ true) ⊎ (gap r.0 l ≡ 0) → fold mark r col l ≡ plain r.0 col (get l 0)
+  unfolding fold
+  fold-plain (inl none) = ap (λ b. cond b (plain r.0 col (get l 0)) (to_gap mark r col l (gap r.0 l))) none
+  fold-plain (inr none) = ap (λ g. cond (eqb r.1 0) (plain r.0 col (get l 0)) (to_gap mark r col l g)) none ∙ either (eqb r.1 0)
+
+  pub fold-marked : eqb r.1 0 ≡ false → gap r.0 l ≡ 1 → fold mark r col l ≡ marked mark r col (word (drop 1 l))
+  unfolding fold
+  fold-marked some one = ap (λ b. cond b (plain r.0 col (get l 0)) (to_gap mark r col l (gap r.0 l))) some ∙ ap (to_gap mark r col l) one
+
+  pub fold-saved : eqb r.1 0 ≡ false → gap r.0 l ≡ 2 → fold mark r col l ≡ saved r col (word (drop (length (break r.0)) l))
+  unfolding fold
+  fold-saved some two = ap (λ b. cond b (plain r.0 col (get l 0)) (to_gap mark r col l (gap r.0 l))) some ∙ ap (to_gap mark r col l) two
+
+-- ---- the same as the code does it
+
+new-line : (w : ℕ) → 0 + w ≡ w
+new-line w = omega
+
+mod _ (mark : ℕ) (r : ℕ × ℕ) (col : ℕ) (l : List ℕ) where
+  pub step-is : (g : ℕ) → g ≡ kind mark r l → step mark r col l ≡ cond (eqb g 0) (plain r.0 col (get l 0)) (stepped r col (word (drop (gap_long r.0 g) l)) g)
+  unfolding step gap
+  step-is g e =
+      go (eqb (get l 0) mark) (eqb r.1 0) (fits [ 32 ] l) (fits (break r.0) l)
+        ∙ ap (λ g. cond (eqb g 0) (plain r.0 col (get l 0)) (stepped r col (word (drop (gap_long r.0 g) l)) g)) (sym e)
+    where
+      By : ℕ → Step
+      By g = cond (eqb g 0) (plain r.0 col (get l 0)) (stepped r col (word (drop (gap_long r.0 g) l)) g)
+      w : List ℕ
+      w = word (drop 1 l)
+      space : (b : Bool) → onward r.0 col b (cond b (break r.0) [ 32 ]) 1 w ≡ (cond b (break r.0) [ 32 ] ++ w, cond b (wide (chars r.0) w) (col + 1 + wide (chars r.0) w), 1 + length w)
+      space true = ap (λ c. let s : Step = (break r.0 ++ w, c, 1 + length w) in s) (new-line (wide (chars r.0) w))
+      space false = refl
+      go : (a b c d : Bool) → cond a (onward r.0 col false [ 32 ] 1 w) (cond b (plain r.0 col (get l 0)) (by_gap r col l (cond c 1 (cond d 2 0)))) ≡ By (cond a 3 (cond b 0 (cond c 1 (cond d 2 0))))
+      go true b c d = refl
+      go false true c d = refl
+      go false false true d = space (over r col w)
+      go false false false true =
+          let f = break r.0 in let w = word (drop (length f) l) in ap (λ c. let s : Step = (f ++ w, c, length f + length w) in s) (new-line (wide (chars r.0) w))
+      go false false false false = refl
+
+  pub fold-is : (g : ℕ) → g ≡ gap_by r l → fold mark r col l ≡ cond (eqb g 0) (plain r.0 col (get l 0)) (folded mark r col (word (drop (gap_long r.0 g) l)) g)
+  unfolding fold gap
+  fold-is g e =
+      go (eqb r.1 0) (fits [ 32 ] l) (fits (break r.0) l) ∙ ap (λ g. cond (eqb g 0) (plain r.0 col (get l 0)) (folded mark r col (word (drop (gap_long r.0 g) l)) g)) (sym e)
+    where
+      By : ℕ → Step
+      By g = cond (eqb g 0) (plain r.0 col (get l 0)) (folded mark r col (word (drop (gap_long r.0 g) l)) g)
+      f : List ℕ
+      f = break r.0
+      v : List ℕ
+      v = word (drop (length f) l)
+      break' : (b : Bool) → onward r.0 col true (cond b [ 32 ] f) (length f) v ≡ (cond (not b) f [ 32 ] ++ v, wide (chars r.0) v, length f + length v)
+      break' true = ap (λ c. let s : Step = ([ 32 ] ++ v, c, length f + length v) in s) (new-line (wide (chars r.0) v))
+      break' false = ap (λ c. let s : Step = (f ++ v, c, length f + length v) in s) (new-line (wide (chars r.0) v))
+      go : (b c d : Bool) → cond b (plain r.0 col (get l 0)) (to_gap mark r col l (cond c 1 (cond d 2 0))) ≡ By (cond b 0 (cond c 1 (cond d 2 0)))
+      go true c d = refl
+      go false true d = refl
+      go false false true = break' (over r col v)
+      go false false false = refl
+
+-- ---- what the code reads
+
+pub word-taken : (l : List ℕ) → take (length (word l)) l ≡ word l
+unfolding word
+word-taken [] = refl
+word-taken (c ∷ l) = go (ltb 32 c) (word-taken l)
+  where
+    go : (b : Bool) → take (length (word l)) l ≡ word l → take (length (cond b (c ∷ word l) [])) (c ∷ l) ≡ cond b (c ∷ word l) []
+    go true ih = ap (λ w. c ∷ w) ih
+    go false ih = refl
+
+pub wide-short : (b : Bool) (w : List ℕ) → wide b w ≤ length w
+unfolding wide
+wide-short b [] = omega
+wide-short b (c ∷ w) = go (b && eqb (c / 64) 2) (wide-short b w)
+  where
+    go : (x : Bool) → wide b w ≤ length w → cond x 0 1 + wide b w ≤ suc (length w)
+    go true ih = omega ih
+    go false ih = omega ih
+
+pub break-long : (form : ℕ) → (1 ≤ length (break form)) × (length (break form) ≤ 3)
+unfolding break
+break-long form = go (eqb (form % 4) 0) (eqb (form % 4) 1) (eqb (form % 4) 2)
+  where
+    go : (a b c : Bool) → let f : List ℕ = cond a [ 10 ] (cond b [ 32, 10 ] (cond c [ 13, 10 ] [ 32, 13, 10 ])) in (1 ≤ length f) × (length f ≤ 3)
+    go true b c = (omega, omega)
+    go false true c = (omega, omega)
+    go false false true = (omega, omega)
+    go false false false = (omega, omega)
+
+-- Each step reads something, and the column goes no further than it.
+abbrev pub Moves : ℕ → Step → Type 0
+Moves col s = (1 ≤ s.2) × (s.1 ≤ col + s.2)
+
+moves-plain : (form col c : ℕ) → Moves col (plain form col c)
+unfolding wide
+moves-plain form col c = (omega, go (eqb c 10) (chars form && eqb (c / 64) 2))
+  where
+    go : (a b : Bool) → cond a 0 (col + (cond b 0 1 + 0)) ≤ col + 1
+    go true b = omega
+    go false true = omega
+    go false false = omega
+
+gap-moves : (form g : ℕ) → 1 ≤ gap_long form g
+gap-moves form g = go (eqb g 2)
+  where
+    go : (b : Bool) → 1 ≤ cond b (length (break form)) 1
+    go true = (break-long form).0
+    go false = omega
+
+pub step-moves : (mark : ℕ) (r : ℕ × ℕ) (col : ℕ) (l : List ℕ) → Moves col (step mark r col l)
+step-moves mark r col l = subst (Moves col) (sym (step-is mark r col l g refl)) (go (eqb g 0) (breaks r col w g) (moves-plain r.0 col (get l 0)))
+  where
+    g : ℕ
+    g = kind mark r l
+    w : List ℕ
+    w = word (drop (gap_long r.0 g) l)
+    go : (a b : Bool) → Moves col (plain r.0 col (get l 0)) →
+        Moves col (cond a (plain r.0 col (get l 0)) (cond b (break r.0) [ 32 ] ++ w, cond b (wide (chars r.0) w) (col + 1 + wide (chars r.0) w), gap_long r.0 g + length w))
+    go true b p = p
+    go false true p = (omega (gap-moves r.0 g), omega (wide-short (chars r.0) w))
+    go false false p = (omega (gap-moves r.0 g), omega (wide-short (chars r.0) w, gap-moves r.0 g))
+
+pub fold-moves : (mark : ℕ) (r : ℕ × ℕ) (col : ℕ) (l : List ℕ) → Moves col (fold mark r col l)
+fold-moves mark r col l = subst (Moves col) (sym (fold-is mark r col l g refl)) (go (eqb g 0) (eqb g 1) (moves-plain r.0 col (get l 0)))
+  where
+    g : ℕ
+    g = gap_by r l
+    w : List ℕ
+    w = word (drop (gap_long r.0 g) l)
+    head : List ℕ
+    head = cond (eqb g 2 && not (over r col w)) (break r.0) [ cond (eqb g 1 && over r col w) mark 32 ]
+    go : (a b : Bool) → Moves col (plain r.0 col (get l 0)) →
+        Moves col (cond a (plain r.0 col (get l 0)) (head ++ w, cond b (col + 1 + wide (chars r.0) w) (wide (chars r.0) w), gap_long r.0 g + length w))
+    go true b p = p
+    go false true p = (omega (gap-moves r.0 g), omega (wide-short (chars r.0) w, gap-moves r.0 g))
+    go false false p = (omega (gap-moves r.0 g), omega (wide-short (chars r.0) w))
+
+-- ---- what comes together
+
+pub joined-up : (x : Option (List ℕ)) (a b : List ℕ) → follow (follow x (λ rest. Some (b ++ rest))) (λ rest. Some (a ++ rest)) ≡ follow x (λ rest. Some ((a ++ b) ++ rest))
+joined-up None a b = refl
+joined-up (Some rest) a b = ap Some (sym (append_assoc a b rest))
+
+pub alone : (x : Option (List ℕ)) → follow x (λ rest. Some ([] ++ rest)) ≡ x
+alone None = refl
+alone (Some rest) = refl
+
+mod _ (mark : ℕ) (rules : List ℕ) where
+  pub folding-stops : (most o col : ℕ) (l : List ℕ) → length l ≡ 0 → folding mark rules most o col l ≡ []
+  unfolding folding
+  folding-stops zero o col l e = refl
+  folding-stops (suc most) o col l e = ap (λ n. cond (eqb n 0) [] (and_then mark rules (folding mark rules most) o l (fold mark (rule rules o) col l))) e
+
+  pub folding-next : (most o col : ℕ) (l : List ℕ) → 0 < length l → folding mark rules (suc most) o col l ≡ and_then mark rules (folding mark rules most) o l (fold mark (rule rules o) col l)
+  unfolding folding
+  folding-next most o col l some =
+      let y : eqb (length l) 0 ≡ false = grind only (some) in ap (λ b. cond b [] (and_then mark rules (folding mark rules most) o l (fold mark (rule rules o) col l))) y

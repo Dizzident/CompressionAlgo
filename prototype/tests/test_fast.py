@@ -772,10 +772,26 @@ def wrapped(n: int, widths: list[int], end: str = "\n", seed: int = 23, accents:
     return "".join(out).encode()
 
 
+def two_hands() -> bytes:
+    """Prose with accents and then prose without, each wrapped to 72 characters. The rule changes after 64 KiB, and there stands a word with accents that begins a line after a short one."""
+    out = b""
+    for line in wrapped(200_000, [72], accents=True).splitlines(keepends=True):
+        if len(out) + len(line) > 65536 - 200:
+            break
+        out += line
+    while 65534 - len(out) > 60:                                  # so short that the next word would have fitted
+        out += b"so he said " * 4 + b"no\n"
+    out += b"y" * (65533 - len(out)) + b"\n"
+    line = "\u00e9" * 5 + " it was the best of times and it was the worst of times and it was wisdom"
+    assert len(out) == 65534 and len(line) >= 72
+    return out + (line[:70].rstrip().ljust(72, "x") + "\n").encode() + wrapped(200_000, [72], seed=24)
+
+
 CASES["wrapped"] = wrapped(300_000, [72])
 CASES["wrapped, not"] = wrapped(300_000, [0])
 CASES["wrapped by many hands"] = wrapped(500_000, [60, 0, 78, 66], " \r\n")
 CASES["wrapped, with accents"] = wrapped(300_000, [70], "\r\n", accents=True)
+CASES["wrapped by two hands"] = two_hands()
 CASES["wrapped, every byte used"] = wrapped(100_000, [72]) + bytes(range(256)) * 2
 
 
@@ -1831,6 +1847,53 @@ int main(void) {
     assert done.returncode == 0, done.stdout + done.stderr
 
 
+def test_words_across_two_rules(tmp_path):
+    """Each stretch of a text has its own rule for where lines end. Taking the breaks out measured a word by the rule where it began, and putting them back changed to the next rule within
+    it. If one counts characters and the other bytes, a break could come back at another place. That lost a real kind of file: accented text, followed by plain text.
+    Found by reading for the port to Rattle. Here a stretch is 64 bytes instead of 64 KiB, so that there are many borders."""
+    source = tmp_path / "rules.c"
+    source.write_text(r"""
+#define WR_PART 64
+#include <stdio.h>
+#include <setjmp.h>
+#include <stdlib.h>
+#include "coder.h"
+#define SWITCH(name) ((const char *)0)
+#include "wrap.h"
+static uint64_t s = 88172645463325252ull;
+static uint32_t next(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 20); }
+int main(void) {
+    enum { ROUNDS = 400000, MOST = 400 };
+    long lost = 0, taken = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        uint8_t in[MOST], out[MOST], back[MOST + 1];
+        WrRule rules[MOST / WR_PART + 1];
+        const int n = 1 + (int)(next() % MOST), form = (int)(next() % 4), wide = (int)(next() % 3), accents = (int)(next() % 8);
+        for (int i = 0; i < n;) {                             // words, spaces, breaks of one form and sometimes of another
+            const uint32_t w = next() % 12;
+            if (w < 8) for (uint32_t k = 1 + next() % 9; k && i < n; k--) { if (next() % 8 < (uint32_t)accents && i + 1 < n) { in[i++] = 0xc3; in[i++] = 0xa9; } else in[i++] = 'a'; }
+            else { const char *f = w == 8 ? "\n" : WR_FORM[form]; const int l = w == 8 ? 1 : WR_LEN[form]; for (int k = 0; k < l && i < n; k++) in[i++] = (uint8_t)f[k]; }
+            if (i < n && next() % 8) in[i++] = ' ';
+        }
+        for (int k = 0; k <= MOST / WR_PART; k++) rules[k] = (WrRule){(uint8_t)(form | (wide == 2 ? next() & 1 : (uint32_t)wide) << 2), (uint8_t)(next() % 6 ? 10 + next() % 30 : 0)};
+        const int64_t m = wr_take(rules, 1, in, n, out);
+        jmp_buf fault;
+        back[n] = 77;
+        for (int i = 0; i < n; i++) taken += in[i] == '\n';
+        for (int64_t i = 0; i < m; i++) taken -= out[i] == '\n';
+        if (setjmp(fault)) lost++;
+        else { g_fault = &fault; wr_put(rules, 1, out, m, back, n); lost += memcmp(in, back, (size_t)n) || back[n] != 77; }
+        g_fault = NULL;
+    }
+    printf("%ld lost, %ld breaks taken out", lost, taken);
+    return lost || taken < ROUNDS / 8;                            // without breaks taken out, this would show nothing
+}
+""")
+    program = build(tmp_path / "rules", f"-I{FAST}", "-w", source=source)
+    done = subprocess.run([str(program)], timeout=60, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
 def test_parts_are_cheap(binary, tmp_path):
     """Each part starts from what the first one learned, so many threads take little more than one."""
     for name, most in {"changing rows, long": 1.04, "log, long": 1.04, "photo, gray": 1.05, "photo": 1.05}.items():
@@ -2289,6 +2352,155 @@ def test_no_more_exceptions_than_values(binary, tmp_path):
         r = subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True)
         says.append((r.returncode, "checksum" in r.stderr, "not a stream of ours" in r.stderr))
     assert says == [(1, True, False), (1, False, True)]
+
+
+def one_block(text: bytes, zeros: int) -> bytes:
+    """A zip-style stream of a single block with fixed codes: the text by its cheapest tokens, as careful packers do it, and then zeros."""
+    lengths = [(3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2), (27, 2), (31, 2), (35, 3), (43, 3), (51, 3), (59, 3),
+               (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5), (195, 5), (227, 5), (258, 0)]
+    distances = [(1, 0), (2, 0), (3, 0), (4, 0)] + [(1 + (2 + k % 2 << k // 2 - 1), k // 2 - 1) for k in range(4, 30)]
+    slot = {n: max(k for k in range(29) if lengths[k][0] <= n) for n in range(3, 259)}
+
+    def far(d):
+        return max(k for k in range(30) if distances[k][0] <= d)
+
+    def symbol(y):
+        return f"{48 + y:08b}" if y < 144 else f"{256 + y:09b}" if y < 256 else f"{y - 256:07b}" if y < 280 else f"{y - 88:08b}"
+
+    def number(value, bits):                                      # these stand the other way round
+        return format(value, f"0{bits}b")[::-1] if bits else ""
+
+    def match(n, d):
+        k, j = slot[n], far(d)
+        return symbol(257 + k) + number(n - lengths[k][0], lengths[k][1]) + f"{j:05b}" + number(d - distances[j][0], distances[j][1])
+
+    before, near = {}, []                                         # the nearest match of each length
+    for p in range(len(text)):
+        best, found = 2, []
+        for q in reversed(before.get(text[p:p + 3], [])):
+            if p - q > 32768:
+                break
+            n = 3
+            while n < 258 and p + n < len(text) and text[q + n] == text[p + n]:
+                n += 1
+            if n > best and p + n <= len(text):
+                found.append((n, p - q))
+                best = n
+        before.setdefault(text[p:p + 3], []).append(p)
+        near.append(found)
+    cost, pick = [0] * (len(text) + 1), [None] * len(text)
+    for p in reversed(range(len(text))):
+        cost[p], low = cost[p + 1] + len(symbol(text[p])), 3
+        for most, d in near[p]:
+            for n in range(low, most + 1):
+                c = cost[p + n] + len(match(n, d))
+                if c < cost[p]:
+                    cost[p], pick[p] = c, (n, d)
+            low = most + 1
+    bits, p = ["1", "10"], 0
+    while p < len(text):
+        bits.append(match(*pick[p]) if pick[p] else symbol(text[p]))
+        p += pick[p][0] if pick[p] else 1
+    bits = "".join(bits) + symbol(0) + match(258, 1) * (zeros // 258) + symbol(256)
+    bits += "0" * (-len(bits) % 8)
+    return int(bits[::-1], 2).to_bytes(len(bits) // 8, "little")
+
+
+def test_a_stream_of_one_block(binary, tmp_path):
+    """Most programs end a block of a zip-style stream early, but one may hold everything. To say which tokens a careful packer takes, both sides look at the text of a block at once, at 56 bytes
+    for each byte. So a file of 300 KB took 2.2 GB to restore, more than the 2 GB that we promise. Found by the port to Rattle."""
+    start, data = prose(40_000, seed=5), b""
+    for stream in (deflate(start, 6), one_block(start, 12_000_000)):       # fixed codes are looked for only behind a usual stream
+        text = zlib.decompress(stream, -15)
+        data += b"\x1f\x8b\x08" + bytes(5) + b"\2\3" + stream + zlib.crc32(text).to_bytes(4, "little") + len(text).to_bytes(4, "little")
+    (tmp_path / "in").write_bytes(data)
+    most = []
+    for step, source, target in (("c", "in", "packed"), ("d", "packed", "back")):
+        ask = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10)"
+        r = subprocess.run([sys.executable, "-I", "-c", ask, binary, step, tmp_path / source, tmp_path / target], env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True, check=True)
+        most.append(int(r.stdout))
+    assert (tmp_path / "back").read_bytes() == data
+    assert (tmp_path / "packed").stat().st_size < len(data) / 5     # so it was opened, and the memory is what that takes
+    assert most[0] < 250 and most[1] < 150, most
+
+
+def test_a_piece_with_more_text_than_its_length_allows(binary, tmp_path):
+    """The packer opens streams until their texts are 192 MiB long, and may end a piece of the data there. By then it had gone by the length of all the data, but the decoder by that of the
+    piece. So an archive with streams that hold over 32 times their length, and then one that didn't fit any more, was packed and then refused. Found by reading for the port to Rattle."""
+    rng = random.Random(1)
+
+    def much(n):
+        out = bytearray(rng.randbytes(4000))
+        while len(out) < n:
+            length = rng.randint(75, 225)
+            at = len(out) - rng.randint(length, min(len(out), 30000))
+            out += out[at:at + length]
+            out.append(rng.randrange(256))
+        return bytes(out[:n])
+
+    start, data, opened = much(8 << 20), b"", 0
+    while len(data) < 4_500_000:
+        text = rng.randbytes(50) + start[50:]
+        data += rng.randbytes(20) + deflate(text, 6)
+        opened += len(text)
+    assert 32 * len(data) + 4096 < opened < 192 << 20
+    data += rng.randbytes(20) + deflate(start * 7 + start[:4 << 20], 6) + rng.randbytes(5 << 20)
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "packed").stat().st_size < 7_000_000              # so they were opened
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+
+
+def test_files_that_say_they_hold_much(binary, tmp_path):
+    """Two ways of packing took what a file says of its own size: 512 columns for each of 3 million records, and 6 million empty blocks of a camera picture in 8 KB. Each filled more
+    than 2 GB. Found by reading for the port to Rattle. The limit here is for older versions."""
+    maker = build(tmp_path / "made_up", "-march=native", "-w", f"-I{FAST}", source=Path(__file__).with_name("made_up.c"))
+    says = []
+    for what in (["chain", 4000, 1000, 4], ["chain", 1 << 25, 400_000, 512], ["cosines", 1 << 25, 100_000, 2, 1], ["cosines", 1 << 25, 6_291_456, 2, 1]):
+        subprocess.run([maker, what[0], tmp_path / "packed", *map(str, what[1:])], check=True, capture_output=True, timeout=120)
+        r = subprocess.run(["bash", "-c", 'ulimit -v 700000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "back"], capture_output=True, timeout=60, text=True,
+                           env={**os.environ, "OMP_NUM_THREADS": "1"})
+        says.append("restored" if r.returncode == 0 else "refused" if "not a stream of ours" in r.stderr else "wrong checksum" if "checksum" in r.stderr else r.stderr)
+    assert says == ["wrong checksum", "refused", "restored", "refused"]      # the first and the third say no more than there is
+
+
+@pytest.mark.parametrize("what", ["nothing", "gap", "pieces"])
+def test_pieces_that_no_stream_has(binary, tmp_path, what):
+    """A stream may lie in pieces, as in a PNG. A made-up file could say that a negative number of bytes lies between them, or that there are 67 million pieces, which took 1 GB
+    before it was refused. Found by reading for the port to Rattle. The packer here is built to write such numbers."""
+    text = (FAST / "fast.c").read_text()
+
+    def change(old, new):
+        nonlocal text
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+
+    if what == "gap":
+        change("cut->gap = (int)fl_num(m, c, 0, cut->gap);", "if (c->dec) cut->gap = (int)fl_num(m, c, 0, cut->gap); else fl_num(m, c, 0, 0xffffffffll);")
+    if what == "pieces":
+        change("const int64_t pieces = fl_num(m, c, 1, cut->n);", "const int real = cut->n; if (!c->dec) cut->n = INT32_MAX / 32; const int64_t pieces = fl_num(m, c, 1, cut->n); if (!c->dec) cut->n = real;")
+        change("for (int64_t k = 0; k < pieces; k++) {\n        if (k == cut->cap)", "for (int64_t k = 0; k < (c->dec ? pieces : cut->n); k++) {\n        if (k == cut->cap)")
+        change("    cut->n = (int)pieces;\n}\n", "    if (!c->dec) for (int64_t k = cut->n; k < pieces; k++) code_p(c, 1, &m->flag[1], 4);\n    else cut->n = (int)pieces;\n}\n")
+    if what != "nothing":                                          # and it has to write what it would refuse
+        start = text.index("static void cut_notes(")
+        at = text.index("must(pieces > 1", start)
+        text = text[:at] + "if (c->dec) " + text[at:]
+    (tmp_path / "other.c").write_text(text)
+    other = build(tmp_path / "other", "-march=native", "-w", f"-I{FAST}", source=tmp_path / "other.c")
+    stream = zlib.compress(sentences(300_000).encode(), 6)
+    data = b"\x89PNG\r\n\x1a\n" + b"A" * 60
+    for k in range(0, len(stream), 8192):
+        piece = b"IDAT" + stream[k:k + 8192]
+        data += (len(piece) - 4).to_bytes(4, "big") + piece + zlib.crc32(piece).to_bytes(4, "big")
+    (tmp_path / "in").write_bytes(data + b"end of the data" * 10)
+    subprocess.run([other, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=60)
+    r = subprocess.run(["bash", "-c", 'ulimit -v 700000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "back"], capture_output=True, timeout=60, text=True,
+                       env={**os.environ, "OMP_NUM_THREADS": "1"})
+    if what == "nothing":
+        assert r.returncode == 0 and (tmp_path / "back").read_bytes() == (tmp_path / "in").read_bytes(), r
+    else:
+        assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "back").exists(), r
 
 
 @pytest.mark.parametrize("length", [(1 << 30) + 1, 1 << 31, 1 << 34, 1 << 40, (1 << 63) - 1])
