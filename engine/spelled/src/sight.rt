@@ -1,0 +1,539 @@
+//! Finds runs of symbols that spell out bytes: `sp_find` of `prototype/fast/spelled.h`. A run is a row of symbols, 6 bits or a pair of digits each, with the same text between all of them, or none,
+//! and another one after every so many: the line break. All of that is found from the run itself. Letters can also be a gene, a protein or names without spaces, whose letters are more regular than
+//! the bytes that they would stand for, so a run is looked at before it is taken.
+
+use lists::{at64, at8, put64};
+use logs::{log2, ONE};
+use super::{long, size, spell, Run, Style};
+
+/// The kinds: base64, and digits with small and with large letters.
+pub const LETTERS: u64 = 0;
+const SMALL: u64 = 1;
+const LARGE: u64 = 2;
+
+/// The longest text between two symbols, and between two lines.
+const BETWEEN: usize = 8;
+const BREAK: usize = 48;
+/// The least that a run has: so many letters, or so many pairs.
+const LEAST: usize = 128;
+const PAIRS: usize = 48;
+/// So many letters in a row are looked at, and lines have at least so many.
+const NEXT: usize = 32;
+const WIDTH: usize = 16;
+/// A run of fewer letters says little by itself.
+pub const SHORT: usize = 1024;
+/// So many symbols are looked at.
+const LOOK: usize = 4096;
+/// No symbol.
+const NONE: u32 = 255;
+
+/// A run: where it begins, how it is written, its symbols, and those in the first line.
+#[derive(Drop)]
+pub struct Seen {
+    pub at: usize,
+    pub kind: u64,
+    pub between: Vec<u8>,
+    pub line: Vec<u8>,
+    pub width: usize,
+    pub count: usize,
+    pub first: usize,
+}
+
+/// What a byte stands for.
+#[inline(always)]
+fn value(kind: u64, c: u8) -> u32 {
+    let c = c as u32;
+    if c >= 48 && c < 58 {
+        return if kind == LETTERS { c + 4 } else { c - 48 };
+    }
+    if kind == LETTERS {
+        if c >= 65 && c < 91 { c - 65 } else if c >= 97 && c < 123 { c - 71 } else if c == 43 { 62 } else if c == 47 { 63 } else { NONE }
+    } else {
+        let a = if kind == SMALL { 97 } else { 65 };
+        if c >= a && c < a + 6 { c - a + 10 } else { NONE }
+    }
+}
+
+/// Whether two digits stand at p.
+fn pair(d: &[u8], p: usize, kind: u64) -> bool {
+    p < d.len() && d.len() - p >= 2 && value(kind, d[p]) < 16 && value(kind, d[p + 1]) < 16
+}
+
+fn letter_at(d: &[u8], p: usize) -> bool {
+    p < d.len() && value(LETTERS, d[p]) < 64
+}
+
+fn part(d: &[u8], from: usize, m: usize) -> &[u8] {
+    if from <= d.len() && m <= d.len() - from { &d[from..from + m] } else { &d[..0] }
+}
+
+/// Whether t stands at `at`.
+fn stands(d: &[u8], at: usize, t: &[u8]) -> bool {
+    at <= d.len() && t.len() <= d.len() - at && part(d, at, t.len())[..] == t[..]
+}
+
+fn copy(l: &[u8]) -> Vec<u8> {
+    let mut all: Vec<u8> = Vec::new();
+    all.extend_from_slice(l);
+    all
+}
+
+/// How many symbols follow from p on, up to `most`, and where the last one ends.
+fn take(d: &[u8], p: usize, kind: u64, between: &[u8], most: usize) -> (usize, usize) {
+    let mut c: usize = 0;
+    let mut p = p;
+    if kind == LETTERS {
+        for _ in 0..d.len() {
+            if c >= most || !letter_at(d, p) {
+                break;
+            }
+            c = c.saturating_add(1);
+            p = p.saturating_add(1);
+        }
+        return (c, p);
+    }
+    let mut end = p;
+    for _ in 0..d.len() {
+        if c >= most || !pair(d, p, kind) {
+            break;
+        }
+        end = p.saturating_add(2);
+        c = c.saturating_add(1);
+        p = end.saturating_add(between.len());
+        if !stands(d, end, between) {
+            break;
+        }
+    }
+    (c, end)
+}
+
+/// How long the text between two lines is, from e on: up to the last byte that is no symbol, with never more than two that are in between.
+fn broken(d: &[u8], e: usize, kind: u64, between: &[u8]) -> usize {
+    if between.len() > 0 {
+        // before the next pair that has the text between symbols after it
+        for k in 1..BREAK + 1 {
+            let p = e.saturating_add(k);
+            if p.saturating_add(2).saturating_add(between.len()) > d.len() {
+                break;
+            }
+            if pair(d, p, kind) && value(kind, at8(d, p.saturating_sub(1))) == NONE && stands(d, p.saturating_add(2), between) {
+                return k;
+            }
+        }
+        return 0;
+    }
+    let mut last: Option<usize> = None;
+    let mut gap: u32 = 0;
+    for k in 0..BREAK - 1 {
+        let p = e.saturating_add(k);
+        if p >= d.len() {
+            break;
+        }
+        if letter_at(d, p) {
+            gap = gap.saturating_add(1);
+            if gap > 2 {
+                break;
+            }
+        } else {
+            last = Some(k);
+            gap = 0;
+        }
+    }
+    match last {
+        None => 0,
+        // the letter after a backslash belongs to it
+        Some(k) => k.saturating_add(if at8(d, e.saturating_add(k)) == 92 && e.saturating_add(k).saturating_add(1) < d.len() { 2 } else { 1 }),
+    }
+}
+
+fn single(r: &mut Seen) {
+    r.first = r.count;
+    r.width = 0;
+    r.line = Vec::new();
+}
+
+/// Reads the run whose first symbol is at p, and returns where it ends.
+fn read(d: &[u8], p: usize, kind: u64, between: Vec<u8>) -> Option<(Seen, usize)> {
+    let (first, end) = take(d, p, kind, &between, usize::MAX);
+    if first < 1 {
+        return None;
+    }
+    let mut r = Seen { at: p, kind, between, line: Vec::new(), width: 0, count: first, first };
+    let mut end = end;
+    let b = broken(d, end, kind, &r.between);
+    if b == 0 {
+        return Some((r, end));
+    }
+    let (w, e) = take(d, end.saturating_add(b), kind, &r.between, usize::MAX);
+    let again = b <= d.len() && e <= d.len() - b && stands(d, e, part(d, end, b));
+    let w = if !again && w <= first { first } else { w }; // the last line
+    // whole groups of 4 letters, so that bytes begin where lines do
+    let fits = if kind == LETTERS { w >= WIDTH && w % 4 == 0 && first % 4 == 0 } else { w >= 4 };
+    if (again || w == first) && fits {
+        r.line = copy(part(d, end, b));
+        r.width = w;
+        for _ in 0..d.len() {
+            if !stands(d, end, &r.line) {
+                break;
+            }
+            let (c, e) = take(d, end.saturating_add(b), kind, &r.between, w.saturating_add(1));
+            if c > w || c == 0 {
+                break;
+            }
+            if c < w && kind == LETTERS && r.count.saturating_add(c) % 4 > 0 && !(e < d.len() && d[e] == 61) {
+                break; // perhaps the next word
+            }
+            r.count = r.count.saturating_add(c);
+            end = e;
+            if c < w {
+                break;
+            }
+        }
+        if r.count == r.first {
+            single(&mut r);
+        }
+    }
+    Some((r, end))
+}
+
+/// The place of the symbol after the one that ends at p, if `left` more follow in its line.
+fn onward(r: &Seen, p: usize, left: usize) -> usize {
+    p.saturating_add(if left == 0 { r.line.len() } else { r.between.len() })
+}
+
+/// The bytes that the symbols spell, unless the last one holds bits that aren't 0.
+fn bytes(d: &[u8], r: &Seen) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut p = r.at;
+    let mut left = r.first;
+    let mut bits: u32 = 0;
+    let mut have: u32 = 0;
+    for c in 0..r.count {
+        if c > 0 {
+            p = onward(r, p, left);
+            left = if left == 0 { r.width } else { left };
+        }
+        left = left.saturating_sub(1);
+        if r.kind == LETTERS {
+            bits = bits % 256 * 64 + value(LETTERS, at8(d, p)) % 64;
+            have = have.saturating_add(6);
+            p = p.saturating_add(1);
+            if have >= 8 {
+                have = have - 8;
+                out.push(((bits >> (have % 8)) % 256) as u8);
+            }
+        } else {
+            out.push((value(r.kind, at8(d, p)) % 16 * 16 + value(r.kind, at8(d, p.saturating_add(1))) % 16) as u8);
+            p = p.saturating_add(2);
+        }
+    }
+    if bits % (1u32 << (have % 8)) > 0 { None } else { Some(out) }
+}
+
+/// As the notes tell it.
+pub fn run(r: &Seen, gap: usize) -> Run {
+    Run {
+        gap: gap as u64,
+        style: Style { kind: r.kind, between: copy(&r.between), line: copy(&r.line), width: r.width as u64, sound: true },
+        first: r.first as u64,
+        more: r.count.saturating_sub(r.first) as u64,
+    }
+}
+
+/// Leaves out letters at the end that aren't whole bytes. Gives the bytes, if the run comes out as it was when they are spelled again, and how long its text is.
+pub fn exact(d: &[u8], r: &mut Seen) -> Option<(Vec<u8>, usize)> {
+    if r.kind == LETTERS {
+        if r.count % 4 == 1 {
+            r.count = r.count - 1;
+        }
+        if r.count <= r.first {
+            single(r);
+        }
+        if bytes(d, r).is_none() {
+            r.count = r.count - r.count % 4;
+            if r.count <= r.first {
+                single(r);
+            }
+        }
+    }
+    let b = bytes(d, r)?;
+    let t = run(r, 0);
+    if t.first > 1073741824 || t.more > 1073741824 || t.style.between.len() > BETWEEN || t.style.line.len() > BREAK || b.len() as u64 != size(t.style.kind, t.first + t.more) {
+        return None;
+    }
+    let n = long(&t);
+    let mut out: Vec<u8> = Vec::new();
+    spell(&t, &b, &mut out);
+    if n < 1099511627776 && out.len() == n as usize && out.len() > 0 && stands(d, r.at, &out) { Some((b, n as usize)) } else { None }
+}
+
+// ---- is it what it looks like?
+
+/// What some symbols are: letters by their place in a group of 3, the bytes that they spell, or how many pairs have letters, and how many digits.
+#[derive(Drop)]
+pub struct Tally {
+    place: Vec<u64>,
+    bytes: Vec<u64>,
+    letters: usize,
+    digits: usize,
+    pub n: usize,
+}
+
+pub fn tally() -> Tally {
+    Tally { place: vec![0; 192], bytes: vec![0; 256], letters: 0, digits: 0, n: 0 }
+}
+
+fn more(l: &mut Vec<u64>, i: usize) {
+    let v = at64(l, i).saturating_add(1);
+    put64(l, i, v);
+}
+
+/// Adds the first symbols of a run.
+pub fn look(d: &[u8], r: &Seen, y: &mut Tally) {
+    let mut p = r.at;
+    let mut left = r.first;
+    let mut bits: u32 = 0;
+    for n in 0..if r.count < LOOK { r.count } else { LOOK } {
+        if n > 0 {
+            p = onward(r, p, left);
+            left = if left == 0 { r.width } else { left };
+        }
+        left = left.saturating_sub(1);
+        y.n = y.n.saturating_add(1);
+        if r.kind == LETTERS {
+            let v = value(LETTERS, at8(d, p)) % 64;
+            more(&mut y.place, n % 3 * 64 + v as usize);
+            bits = bits % 262144 * 64 + v;
+            if n % 4 == 3 {
+                more(&mut y.bytes, (bits / 65536 % 256) as usize);
+                more(&mut y.bytes, (bits / 256 % 256) as usize);
+                more(&mut y.bytes, (bits % 256) as usize);
+            }
+            p = p.saturating_add(1);
+        } else {
+            let (a, b) = (value(r.kind, at8(d, p)) > 9, value(r.kind, at8(d, p.saturating_add(1))) > 9);
+            y.letters = y.letters.saturating_add(if a || b { 1 } else { 0 });
+            y.digits = y.digits.saturating_add(if a && b { 0 } else { 1 });
+            p = p.saturating_add(2);
+        }
+    }
+}
+
+/// How many 65536ths of a bit each takes, with what so few make it seem less.
+fn entropy(count: &[u64]) -> u64 {
+    let mut n: u64 = 0;
+    for &c in count {
+        n = n.saturating_add(c);
+    }
+    if n == 0 {
+        return 0;
+    }
+    let mut all: u64 = 0;
+    let mut kinds: u64 = 0;
+    for &c in count {
+        if c > 0 {
+            all = all.saturating_add(c.saturating_mul(log2(n).saturating_sub(log2(c))));
+            kinds = kinds.saturating_add(1);
+        }
+    }
+    all.saturating_add(kinds.saturating_sub(1).saturating_mul(47274)) / n
+}
+
+/// Whether these are symbols that spell bytes. Digits alone are numbers. In real base64 the bytes are more regular than the letters, or both are random. And the pixels of a plain area can all lie among
+/// the letters: then each third one is alike.
+pub fn likely(y: &Tally, kind: u64) -> bool {
+    if kind != LETTERS {
+        return y.letters.saturating_mul(8) >= y.n && y.digits.saturating_mul(8) >= y.n;
+    }
+    let mut all: Vec<u64> = vec![0; 64];
+    let mut third: u64 = 0;
+    for k in 0..3usize {
+        let mut own: Vec<u64> = Vec::new();
+        for v in 0..64usize {
+            let c = at64(&y.place, k * 64 + v);
+            own.push(c);
+            let sum = at64(&all, v).saturating_add(c);
+            put64(&mut all, v, sum);
+        }
+        third = third.saturating_add(entropy(&own));
+    }
+    let (mut kinds, mut large, mut small, mut digits): (u32, u64, u64, u64) = (0, 0, 0, 0);
+    for v in 0..64usize {
+        let c = at64(&all, v);
+        kinds = kinds.saturating_add(if c > 0 { 1 } else { 0 });
+        if v < 26 {
+            large = large.saturating_add(c);
+        } else if v < 52 {
+            small = small.saturating_add(c);
+        } else if v < 62 {
+            digits = digits.saturating_add(c);
+        }
+    }
+    let n = y.n as u64;
+    if kinds < 32 || digits.saturating_mul(64) <= n || large.saturating_mul(32) <= n || small.saturating_mul(32) <= n {
+        return false;
+    }
+    let letters = entropy(&all);
+    let few = (64 * ONE) / if n > 0 { n } else { 1 };
+    entropy(&y.bytes).saturating_mul(3) / 4 < letters.saturating_add(ONE / 10) && (third / 3).saturating_add(ONE / 10).saturating_add(few) > letters
+}
+
+fn alone(d: &[u8], r: &Seen) -> bool {
+    let mut y = tally();
+    look(d, r, &mut y);
+    likely(&y, r.kind)
+}
+
+// ---- where a run may be
+
+/// Which of the 64 bytes from q on are letters of base64, and which are hexadecimal digits.
+fn masks(d: &[u8], q: usize) -> (u64, u64) {
+    let (mut letters, mut digits): (u64, u64) = (0, 0);
+    let mut bit: u64 = 1;
+    for &c in part(d, q, 64) {
+        let l = value(LETTERS, c);
+        if l < 64 {
+            letters = letters | bit;
+            if l >= 52 && l < 62 || l < 6 || l >= 26 && l < 32 {
+                digits = digits | bit;
+            }
+        }
+        bit = bit.wrapping_mul(2);
+    }
+    (letters, digits)
+}
+
+fn hexadecimal(d: &[u8], p: usize) -> bool {
+    p < d.len() && (value(SMALL, d[p]) < 16 || value(LARGE, d[p]) < 16)
+}
+
+/// Where a row of letters begins and ends as far as it was looked at, if 16 in a row are among these 64, and 32 are there.
+fn row(d: &[u8], q: usize, p: usize, letters: u64) -> Option<usize> {
+    for k in 0..4u32 {
+        if (letters >> (16 * k)) % 65536 != 65535 {
+            continue;
+        }
+        let mut a = q.saturating_add(16 * k as usize);
+        let mut e = a.saturating_add(16);
+        for _ in 0..d.len() {
+            if a <= p || !letter_at(d, a - 1) {
+                break;
+            }
+            a = a - 1;
+        }
+        for _ in 0..NEXT {
+            if e >= a.saturating_add(NEXT) || !letter_at(d, e) {
+                break;
+            }
+            e = e.saturating_add(1);
+        }
+        if e >= a.saturating_add(NEXT) {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// Digits, if all that stands there is digits of one kind, or else letters.
+fn written(d: &[u8], a: usize, e: usize) -> u64 {
+    for kind in [SMALL, LARGE] {
+        let mut x = a;
+        for _ in a..e {
+            if x >= e || value(kind, at8(d, x)) >= 16 {
+                break;
+            }
+            x = x.saturating_add(1);
+        }
+        if x == e && e.saturating_sub(a) % 2 == 0 {
+            return kind;
+        }
+    }
+    LETTERS
+}
+
+/// Where a list begins, and how much further each next pair is: the same text again and again, with two digits between.
+fn list(d: &[u8], q: usize, p: usize, pairs: u64) -> Option<(usize, usize)> {
+    for per in 3..3 + BETWEEN {
+        let t = pairs & pairs >> (per as u32 % 32) & pairs >> (2 * per as u32 % 32);
+        if t == 0 {
+            continue;
+        }
+        let mut s = q.saturating_add(t.trailing_zeros() as usize);
+        let gap = part(d, s.saturating_add(2), per - 2);
+        let next = s.saturating_add(per).saturating_add(2);
+        if gap.len() == 0 || !stands(d, next, gap) || s.saturating_add(3 * per) > d.len() || !stands(d, next.saturating_add(per), gap) {
+            continue;
+        }
+        for _ in 0..64u32 {
+            if s < per || s - per < p || !hexadecimal(d, s - per) || !hexadecimal(d, s - per + 1) || !stands(d, (s - per).saturating_add(2), gap) {
+                break;
+            }
+            s = s - per;
+        }
+        return Some((s, per));
+    }
+    None
+}
+
+/// Whether the pairs from s on have large letters.
+fn large(d: &[u8], s: usize, per: usize) -> bool {
+    let mut x = s;
+    for _ in 0..64u32 {
+        if x.saturating_add(1) >= d.len() {
+            break;
+        }
+        let (a, b) = (at8(d, x), at8(d, x.saturating_add(1)));
+        if a >= 65 && a <= 70 || b >= 65 && b <= 70 {
+            return true;
+        }
+        x = x.saturating_add(per);
+    }
+    false
+}
+
+/// The next run from p on, and where to look for another.
+pub fn find(d: &[u8], p: usize) -> Option<(Seen, usize)> {
+    let mut p = p;
+    let mut q = p - p % 64;
+    for _ in 0..d.len() {
+        if q > d.len() || d.len() - q < 64 {
+            break;
+        }
+        let (letters, digits) = masks(d, q);
+        let on = if q < p { u64::MAX << ((p - q) % 64) as u32 } else { u64::MAX };
+        let (letters, digits) = (letters & on, digits & on);
+        if let Some(a) = row(d, q, p, letters) {
+            let a = if a > p && at8(d, a - 1) == 92 { a.saturating_add(1) } else { a }; // that of an escape
+            let (_, e) = take(d, a, LETTERS, &[], usize::MAX);
+            let kind = written(d, a, e);
+            let mut next = e;
+            if let Some((r, end)) = read(d, a, kind, Vec::new()) {
+                if r.count >= (if kind == LETTERS { LEAST } else { PAIRS }) && alone(d, &r) {
+                    return Some((r, end));
+                }
+                next = if end > e { end } else { e }; // all of it: a protein in lines isn't read again from each line
+            }
+            p = next;
+            q = p - p % 64;
+            continue;
+        }
+        let pairs = digits & digits >> 1 & !(digits >> 2) & !(digits << 1) & u64::MAX >> 2;
+        let mut next = q.saturating_add(64);
+        if pairs.count_ones() >= 6 {
+            if let Some((s, per)) = list(d, q, p, pairs) {
+                let gap = copy(part(d, s.saturating_add(2), per.saturating_sub(2)));
+                if let Some((r, end)) = read(d, s, if large(d, s, per) { LARGE } else { SMALL }, gap) {
+                    if r.count >= PAIRS {
+                        if alone(d, &r) {
+                            return Some((r, end));
+                        }
+                        p = end; // a list, but of something else: on behind it
+                        next = p - p % 64;
+                    }
+                }
+            }
+        }
+        q = next;
+    }
+    None
+}

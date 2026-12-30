@@ -1,0 +1,101 @@
+-- All turns of a block in order: the block from each of its places on, and round to there. This is what sorting it means. How src/turns.rt finds the order isn't told here.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.bzip.types use turns-Rows as Rows
+from Rattle.lists.specs use get
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from RattleGenerated.Prelude use None, Option, Some
+from std.Path use ◌≡◌
+
+-- ---- turns
+
+-- The place behind a, and round.
+unfoldable pub next : List ℕ → ℕ → ℕ
+next s a = cond (leb (length s) (a + 1)) (a + 1 - length s) (a + 1)
+
+-- The first bytes of the block from place a on.
+unfoldable pub turn : ℕ → List ℕ → ℕ → List ℕ
+turn zero s a = []
+turn (suc k) s a = get s a ∷ turn k s (next s a)
+
+-- Whether the first of two turns comes before the other: where they first differ, it has the lesser byte.
+unfoldable pub before : List ℕ → List ℕ → Bool
+before [] [] = false
+before [] (y ∷ m) = true
+before (x ∷ l) [] = false
+before (x ∷ l) (y ∷ m) = cond (eqb x y) (before l m) (ltb x y)
+
+unfoldable pub from_on : ℕ → List ℕ → ℕ → List (List ℕ)
+from_on zero s i = []
+from_on (suc k) s i = turn (length s) s i ∷ from_on k s (i + 1)
+
+unfoldable pub turns : List ℕ → List (List ℕ)
+turns s = from_on (length s) s 0
+
+unfoldable pub insert : List ℕ → List (List ℕ) → List (List ℕ)
+insert x [] = [ x ]
+insert x (y ∷ l) = cond (before y x) (y ∷ insert x l) (x ∷ y ∷ l)
+
+unfoldable pub sort : List (List ℕ) → List (List ℕ)
+sort [] = []
+sort (x ∷ l) = insert x (sort l)
+
+unfoldable pub last : List ℕ → ℕ
+last t = get t (length t - 1)
+
+unfoldable pub ends : List (List ℕ) → List ℕ
+ends l = map last l
+
+unfoldable pub item : List (List ℕ) → ℕ → List ℕ
+item l i = get_or l i []
+
+-- How many turns in order are before t: this is between lo and hi.
+unfoldable pub halves : ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → ℕ
+halves zero l t lo hi = lo
+halves (suc k) l t lo hi =
+    cond (leb hi lo) lo (cond (before (item l ((lo + hi) / 2)) t) (halves k l t ((lo + hi) / 2 + 1) hi) (halves k l t lo ((lo + hi) / 2)))
+
+unfoldable pub row : List ℕ → ℕ
+row s = halves 64 (sort (turns s)) (turn (length s) s 0) 0 (length s)
+
+abbrev pub tied : List ℕ → ℕ → List (List ℕ) → ℕ → Option Rows
+tied s tie l r = cond (leb (length s - r) tie || before (turn (length s) s 0) (item l (r + tie))) None (Some (record { col = ends l; row = r + tie }))
+
+unfoldable pub sorted : List ℕ → ℕ → Option Rows
+sorted s tie = cond (eqb (length s) 0 || leb 1073741824 (length s)) None (tied s tie (sort (turns s)) (row s))
+
+-- ---- what the code does with an order
+
+-- An order of the places whose turns are in order.
+abbrev pub Ordered : List ℕ → List ℕ → Type 0
+Ordered s order = (map (turn (length s) s) order ≡ sort (turns s)) × (length order ≡ length s) × ((j : ℕ) → j < length order → get order j < length s)
+
+unfoldable pub once : List ℕ → List ℕ → Bool
+once [] seen = true
+once (p ∷ l) seen = cond (ltb p (length seen) && eqb (get seen p) 0) (once l (set seen p 1)) false
+
+unfoldable pub all_there : List ℕ → ℕ → Bool
+all_there order n = eqb (length order) n && once order (replicate n 0)
+
+unfoldable pub follows : List ℕ → List ℕ → ℕ → ℕ → Bool
+follows s names a b =
+    cond (eqb (get names a) (get names b)) (eqb (get s a) (get s b) && eqb (get names (next s a)) (get names (next s b)))
+      (ltb (get names a) (get names b) && (ltb (get s a) (get s b) || (eqb (get s a) (get s b) && ltb (get names (next s a)) (get names (next s b)))))
+
+unfoldable pub chained : ℕ → List ℕ → List ℕ → List ℕ → ℕ → Bool
+chained zero s order names j = true
+chained (suc k) s order names j = cond (follows s names (get order j) (get order (j + 1))) (chained k s order names (j + 1)) false
+
+unfoldable pub right : List ℕ → List ℕ → List ℕ → Bool
+right s order names = all_there order (length s) && chained (length order - 1) s order names 0
+
+unfoldable pub placed : List ℕ → ℕ → List ℕ → List ℕ
+placed s i [] = [ i ]
+placed s i (p ∷ l) = cond (before (turn (length s) s p) (turn (length s) s i)) (p ∷ placed s i l) (i ∷ p ∷ l)
+
+unfoldable pub slow : ℕ → List ℕ → List ℕ
+slow zero s = []
+slow (suc k) s = placed s (length s - 1 - k) (slow k s)

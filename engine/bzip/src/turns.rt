@@ -1,0 +1,218 @@
+//! All turns of a block in order: the block from each of its places on, and round to there. Sorting is quick, but nothing is proved of it. So its order is looked through once, and if it isn't
+//! right, which never comes up, a slow way finds it.
+
+use lists::{at32, at8, put32, put8};
+use sorting::suffixes;
+
+/// The last bytes of the turns in order, and in which row the block itself stands.
+#[derive(Drop)]
+pub struct Rows {
+    pub col: Vec<u8>,
+    pub row: usize,
+}
+
+/// Place i, and round.
+#[inline(always)]
+fn round(i: usize, n: usize) -> usize
+    ensures { result ≡ cond (leb n i) (i - n) i }
+{
+    if i >= n { i - n } else { i }
+}
+
+/// Where the least turn begins, and after how many bytes all begins again.
+fn least(s: &[u8]) -> (usize, usize) {
+    let n = s.len();
+    let (mut i, mut j, mut k) = (0usize, 1usize, 0usize);
+    'least: for _ in 0..n.saturating_mul(3) {
+        if i >= n || j >= n || k >= n {
+            break;
+        }
+        let a = at8(s, round(i.saturating_add(k), n));
+        let b = at8(s, round(j.saturating_add(k), n));
+        if a == b {
+            k = k.saturating_add(1);
+            continue;
+        }
+        if a > b { i = i.saturating_add(k).saturating_add(1); } else { j = j.saturating_add(k).saturating_add(1); }
+        if i == j {
+            j = j.saturating_add(1);
+        }
+        k = 0;
+    }
+    let from = if i < j { i } else { j };
+    let each = if k == n { if i < j { j - i } else { i - j } } else { n };
+    (from, if each == 0 { 1 } else { each })
+}
+
+/// An order of the turns, and which of them seem to be the same: those with the same number. The ends of a string that begins with its least turn are in the same order as its turns.
+fn quick(s: &[u8]) -> (Vec<u32>, Vec<u32>) {
+    let n = s.len();
+    let (from, each) = least(s);
+    let mut t: Vec<u8> = Vec::with_capacity(each);
+    for i in 0..each {
+        t.push(at8(s, round(from.saturating_add(i), n)));
+    }
+    let rows = suffixes(&t);
+    let many = n / (if each > 0 { each } else { 1 });
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    let mut names: Vec<u32> = vec![0; n];
+    'rows: for r in 0..rows.len() {
+        let first = round(from.saturating_add(at32(&rows, r) as usize), n);
+        for k in 0..many {
+            let i = round(k.saturating_mul(each).saturating_add(first), n);
+            order.push((i % 4294967296) as u32);
+            put32(&mut names, i, (r % 4294967296) as u32);
+        }
+    }
+    (order, names)
+}
+
+/// Whether each place is there once.
+fn all_there(order: &[u32], n: usize) -> bool
+    ensures { result ≡ specs.all_there order.now n }
+{
+    if order.len() != n {
+        return false;
+    }
+    let mut seen: Vec<u8> = vec![0; n];
+    for &p in order {
+        let i = p as usize;
+        if i >= seen.len() || at8(&seen, i) != 0 {
+            return false;
+        }
+        put8(&mut seen, i, 1);
+    }
+    true
+}
+
+/// Whether the names of the turns at a and b are in the order that their first bytes and the names of the next ones have.
+#[inline(always)]
+fn follows(s: &[u8], names: &[u32], a: usize, b: usize) -> bool
+    requires { (a < 2 ^ 32) × (b < 2 ^ 32) }
+    ensures { result ≡ specs.follows s.now names.now a b }
+{
+    let n = s.len();
+    let (x, y) = (at8(s, a), at8(s, b));
+    let (v, w) = (at32(names, round(a + 1, n)), at32(names, round(b + 1, n)));
+    let (one, two) = (at32(names, a), at32(names, b));
+    if one == two { x == y && v == w } else { one < two && (x < y || (x == y && v < w)) }
+}
+
+/// Whether the turns are in this order.
+fn right(s: &[u8], order: &[u32], names: &[u32]) -> bool
+    ensures { result ≡ specs.right s.now order.now names.now }
+{
+    if !all_there(order, s.len()) {
+        return false;
+    }
+    for j in 0..order.len().saturating_sub(1) {
+        if !follows(s, names, at32(order, j) as usize, at32(order, j + 1) as usize) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the turn at a is less than the one at b.
+fn below(s: &[u8], a: usize, b: usize) -> bool
+    requires { (a < 2 ^ 32) × (b < 2 ^ 32) }
+    ensures { result ≡ specs.before (specs.turn (length s.now) s.now a) (specs.turn (length s.now) s.now b) }
+{
+    let n = s.len();
+    let (mut a, mut b) = (a, b);
+    'below: for _ in 0..n {
+        let (x, y) = (at8(s, a), at8(s, b));
+        if x != y {
+            return x < y;
+        }
+        a = round(a.saturating_add(1), n);
+        b = round(b.saturating_add(1), n);
+    }
+    false
+}
+
+/// An order with one more turn in it.
+fn placed(s: &[u8], order: &[u32], i: u32) -> Vec<u32>
+    ensures { result ≡ specs.placed s.now i order.now }
+{
+    let mut out: Vec<u32> = Vec::with_capacity(order.len().saturating_add(1));
+    let mut done = false;
+    for &p in order {
+        if !done && !below(s, p as usize, i as usize) {
+            out.push(i);
+            done = true;
+        }
+        out.push(p);
+    }
+    if !done {
+        out.push(i);
+    }
+    out
+}
+
+/// The order, found one after the other.
+fn slow(s: &[u8]) -> Vec<u32>
+    requires { length s.now < 2 ^ 30 }
+    ensures { result ≡ specs.slow (length s.now) s.now }
+{
+    let n = s.len();
+    let mut all: Vec<u32> = Vec::new();
+    for k in 0..n {
+        all = placed(s, &all, (n - 1 - k) as u32);
+    }
+    all
+}
+
+fn ordered(s: &[u8]) -> Vec<u32>
+    requires { length s.now < 2 ^ 30 }
+    ensures { specs.Ordered s.now result }
+{
+    let (order, names) = quick(s);
+    if right(s, &order, &names) { order } else { slow(s) }
+}
+
+/// How many turns are less than the block itself.
+fn row(s: &[u8], order: &[u32]) -> usize
+    requires { (length s.now < 2 ^ 30) × specs.Ordered s.now order.now }
+    ensures value { result ≡ specs.row s.now }
+    ensures small { result ≤ length s.now }
+{
+    let (mut lo, mut hi) = (0usize, order.len());
+    'halves: for _ in 0..64u32 {
+        if lo >= hi {
+            break;
+        }
+        let m = (lo + hi) / 2;
+        if below(s, at32(order, m) as usize, 0) { lo = m + 1; } else { hi = m; }
+    }
+    lo
+}
+
+/// The byte before each turn, which is its last one.
+fn ends(s: &[u8], order: &[u32]) -> Vec<u8>
+    requires { specs.Ordered s.now order.now }
+    ensures { result ≡ specs.ends (specs.sort (specs.turns s.now)) }
+{
+    let mut col: Vec<u8> = Vec::with_capacity(s.len());
+    for &p in order {
+        let p = p as usize;
+        col.push(at8(s, if p > 0 { p - 1 } else { s.len().saturating_sub(1) }));
+    }
+    col
+}
+
+/// The block sorted, and the row of it. If more of its turns are the same, it is the tie-th of them, or `None` if there are no more than that.
+pub fn sorted(s: &[u8], tie: usize) -> Option<Rows>
+    ensures { result ≡ specs.sorted s.now tie }
+{
+    let n = s.len();
+    if n == 0 || n >= 1073741824 {
+        return None;
+    }
+    let order = ordered(s);
+    let row = row(s, &order);
+    if tie >= n - row || below(s, 0, at32(&order, row + tie) as usize) {
+        return None;
+    }
+    Some(Rows { col: ends(s, &order), row: row + tie })
+}

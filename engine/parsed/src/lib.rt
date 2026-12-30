@@ -4,6 +4,10 @@
 //! A stream of deflate taken apart: its text, the tokens that it was made of, and the blocks that these stand in, as `streams::Stream` wants them. The rules for what is a stream are those
 //! of `df_unpack` in prototype/fast. Nothing is promised of what comes out. Whoever uses it packs the stream again and compares.
 
+mod scan;
+
+pub use scan::{likely, scan, symbols};
+
 use lists::{at16, at32, at8, put16, put32, put8};
 use prefix::{codes, said, DISTANCE, DISTANCE_EXTRA, LENGTH, LENGTH_EXTRA, ORDER};
 use streams::Block;
@@ -19,6 +23,7 @@ pub struct Parsed {
     pub text: Vec<u8>,
     pub tokens: Vec<u32>, // a byte, or a length * 65536 + a distance less 1
     pub blocks: Vec<Block>,
+    pub starts: Vec<usize>, // the bit where each block begins
     pub bits: usize, // how many of its bits this takes
     pub whole: bool, // the last block has ended
     pub fine: bool, // it is one, whole or up to where the data ends
@@ -487,7 +492,7 @@ pub fn common() -> Common {
 
 /// Takes the stream apart that starts with the first byte. A text may have `most` bytes, and a few more.
 pub fn parse(d: &[u8], common: &Common, most: usize) -> Parsed {
-    let mut p = Parsed { text: Vec::new(), tokens: Vec::new(), blocks: Vec::new(), bits: 0, whole: false, fine: false };
+    let mut p = Parsed { text: Vec::new(), tokens: Vec::new(), blocks: Vec::new(), starts: Vec::new(), bits: 0, whole: false, fine: false };
     if d.len() > 4294967296 {
         return p;
     }
@@ -496,7 +501,11 @@ pub fn parse(d: &[u8], common: &Common, most: usize) -> Parsed {
     let mut f = size;
     'blocks: while f > 0 {
         f -= 1;
-        match block(d, bit, size, &common.tables, &mut p, most) {
+        let step = block(d, bit, size, &common.tables, &mut p, most);
+        if p.starts.len() < p.blocks.len() {
+            p.starts.push(bit);
+        }
+        match step {
             Step::On(to) => {
                 bit = to;
             }
@@ -508,4 +517,65 @@ pub fn parse(d: &[u8], common: &Common, most: usize) -> Parsed {
         }
     }
     p
+}
+
+/// Whether the header of a block with codes of its own may stand at a bit.
+pub fn headed(d: &[u8], bit: usize) -> bool {
+    let v = peek(d, bit);
+    v / 2 % 4 == 2 && header(d, bit.saturating_add(3), &mut no_block()).is_some()
+}
+
+/// So far back a stream may copy from.
+const BACK: usize = 32768;
+
+/// How far a stream was followed.
+#[derive(Drop)]
+pub struct Followed {
+    pub bit: usize, // where the next block begins, or the stream ends
+    pub text: Vec<u8>, // the last 32 KB in front of that
+    pub ended: bool,
+}
+
+/// Goes on with a stream from a bit on where one of its blocks begins, up to the first block that begins at `until` or behind it, or up to its end. `text` are the last 32 KB in front.
+/// `None` if this is no stream, or the data ends within. `work` counts the bytes of text.
+pub fn follow(d: &[u8], common: &Common, bit: usize, until: usize, text: Vec<u8>, work: &mut usize) -> Option<Followed> {
+    if d.len() > 4294967296 {
+        return None;
+    }
+    let size = d.len() * 8;
+    let mut bit = bit;
+    let mut p = Parsed { text, tokens: Vec::new(), blocks: Vec::new(), starts: Vec::new(), bits: 0, whole: false, fine: false };
+    for _ in 0..size {
+        if bit >= until {
+            *work = work.saturating_add(p.text.len());
+            return Some(Followed { bit, text: tail(&p.text), ended: false });
+        }
+        p.tokens = Vec::new();
+        p.blocks = Vec::new();
+        let step = block(d, bit, size, &common.tables, &mut p, 1099511627776);
+        if p.text.len() > 9 * BACK {
+            *work = work.saturating_add(p.text.len() - BACK);
+            p.text = tail(&p.text);
+        }
+        match step {
+            Step::On(to) => {
+                bit = to;
+            }
+            Step::Done => {
+                *work = work.saturating_add(p.text.len());
+                return if p.whole { Some(Followed { bit: p.bits, text: tail(&p.text), ended: true }) } else { None };
+            }
+            Step::Not => break,
+        }
+    }
+    *work = work.saturating_add(p.text.len());
+    None
+}
+
+/// The last 32 KB.
+fn tail(text: &[u8]) -> Vec<u8> {
+    let from = text.len().saturating_sub(BACK);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&text[from..]);
+    out
 }

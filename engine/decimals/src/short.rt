@@ -1,0 +1,355 @@
+//! The way there: `dc_find` and `dc_shorten` of `prototype/fast/decimals.h`. Which form the numbers of a text have is found by trying it on a sample. Those that don't come out exactly keep their
+//! digits and get a mark before them, or if they are most, the others get it.
+
+use blocks::{join, put_number};
+use figures::is_digit;
+use lists::{at64, put64};
+use logs::log2;
+use super::{ending, form, joins, number, printed, real, shown, text, Form, Number, Real};
+
+/// A sample is so many windows of so many bytes, and at most so many numbers.
+const WINDOW: usize = 512;
+const WINDOWS: usize = 64;
+const MOST: usize = 2048;
+const FORMS: usize = 66;
+/// The most that a sum may be off, in steps of its last bit.
+const NEAR: i64 = 4;
+
+/// How a number may be written: with digits enough for its float; as it was, which is also what comes from it; as it was, though something else would come from it; or from the digits for a float
+/// that is some steps off, by 1, -1, 2, -2 and so on.
+const ENOUGH: usize = 0;
+const SAFE: usize = 1;
+const KEPT: usize = 2;
+const OFF: usize = 3;
+const KINDS: usize = 11;
+const MARKS: usize = 10;
+/// A byte, as `gain` counts.
+const BYTE: u128 = 5242880;
+
+/// A number of the text: where it is, and how many of its digits are zeros at the end, and all of them without those in front.
+#[derive(Clone, Copy)]
+struct Seen {
+    x: Number,
+    from: usize,
+    end: usize,
+    zeros: usize,
+    digits: usize,
+}
+
+/// A form, by its number, and whether the numbers of that form are the ones to mark.
+#[derive(Clone, Copy)]
+struct Found {
+    code: u64,
+    marks: bool,
+}
+
+/// The text with its short numbers, and what stands in front of it, from the path's number on.
+#[derive(Drop)]
+pub struct Short {
+    pub front: Vec<u8>,
+    pub text: Vec<u8>,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a[..] == b[..]
+}
+
+/// The number of the fewest digits that leads to w.
+fn fewest(w: Real, wide: bool) -> Option<Number> {
+    let (low, high) = if wide { (15, 18) } else { (6, 10usize) };
+    for d in low..high {
+        if let Some(x) = shown(w, d % 23) {
+            let y = real(x, wide);
+            if y.m == w.m && y.e == w.e {
+                return Some(x);
+            }
+        }
+    }
+    None
+}
+
+/// How the number x, which stands there as t, is written, and with which digits, if not with those that it has.
+fn kind(t: &[u8], x: Number, f: Form) -> (usize, Vec<u8>) {
+    if f.digits > 22 {
+        return (KEPT, Vec::new());
+    }
+    let w = real(x, f.wide);
+    let (gives, is) = match printed(w, f) {
+        Some(u) => (true, same(&u, t)),
+        None => (false, false),
+    };
+    if is {
+        if let Some(y) = fewest(w, f.wide) {
+            let s = text(y);
+            if s.len() < t.len() {
+                return (ENOUGH, s);
+            }
+        }
+    }
+    if t.len() >= 16 && (f.style == 0 || f.style == 1 && f.digits >= 16) {
+        let d = if f.wide { w } else { real(x, true) };
+        if let Some(y) = if f.wide { shown(w, 13) } else { fewest(w, false) } {
+            let v = if f.wide { real(y, true) } else { w };
+            let by = d.m.wrapping_sub(v.m).cast_signed();
+            if v.e == d.e && by != 0 && by >= -NEAR && by <= NEAR {
+                if let Some(u) = printed(d, f) {
+                    let s = text(y);
+                    if same(&u, t) && s.len() < t.len() {
+                        let far = (by.unsigned_abs() % 8) as usize;
+                        return ((OFF + 2 * far).saturating_sub(if by > 0 { 2 } else { 1 }), s);
+                    }
+                }
+            }
+        }
+    }
+    (if is || !gives { SAFE } else { KEPT }, Vec::new())
+}
+
+/// How many marks that takes.
+fn marked(kind: usize, marks: bool) -> usize {
+    if kind >= OFF { kind - OFF + 2 } else if (if marks { kind == ENOUGH } else { kind == KEPT }) { 1 } else { 0 }
+}
+
+/// Is it written shorter?
+fn shorter(kind: usize) -> bool {
+    kind == ENOUGH || kind >= OFF
+}
+
+fn word(d: &[u8], from: usize, end: usize) -> &[u8] {
+    if from <= end && end <= d.len() { &d[from..end] } else { &d[..0] }
+}
+
+/// The numbers of the sample, and how many bytes were looked at.
+fn sample(d: &[u8]) -> (Vec<Seen>, usize) {
+    let windows = if d.len() <= WINDOW * WINDOWS { 1 } else { WINDOWS };
+    let each = if windows == 1 { d.len() } else { WINDOW };
+    let mut out: Vec<Seen> = Vec::new();
+    let mut looked: usize = 0;
+    for w in 0..windows {
+        let from = if windows == 1 { 0 } else { (d.len().saturating_sub(each) / (WINDOWS - 1)).saturating_mul(w) };
+        let stop = from.saturating_add(each);
+        let mut i = from;
+        for _ in 0..each {
+            if from == 0 || i >= stop || i >= d.len() || !joins(d[i]) {
+                break; // not from the middle of a word
+            }
+            i = i.saturating_add(1);
+        }
+        for _ in 0..each {
+            if i >= stop || i >= d.len() || out.len() >= MOST {
+                break;
+            }
+            if !joins(d[i]) {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let end = ending(d, i);
+            if let Some(x) = number(word(d, i, end)) {
+                out.push(Seen { x, from: i, end, zeros: zeros(word(d, i, end)), digits: digits(x.m) });
+            }
+            i = end;
+        }
+        looked = looked.saturating_add(i.saturating_sub(from));
+        if out.len() >= MOST {
+            break;
+        }
+    }
+    (out, looked)
+}
+
+/// How many zeros stand at the end.
+fn zeros(t: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for _ in 0..t.len() {
+        if n >= t.len() || t[t.len() - 1 - n] != 48 {
+            break;
+        }
+        n = n.saturating_add(1);
+    }
+    n
+}
+
+/// How many digits m has.
+fn digits(m: u64) -> usize {
+    let mut n: usize = 0;
+    let mut x = m;
+    for _ in 0..20 {
+        if x == 0 {
+            break;
+        }
+        x = x / 10;
+        n = n.saturating_add(1);
+    }
+    n
+}
+
+/// How many bytes the number gets shorter so, without the zeros at its end.
+fn saved(d: &[u8], q: &Seen, f: Form) -> (usize, u64) {
+    let (k, s) = kind(word(d, q.from, q.end), q.x, f);
+    let long = q.end.saturating_sub(q.from).saturating_sub(q.zeros);
+    (k, if shorter(k) { long.saturating_sub(s.len()) as u64 } else { 0 })
+}
+
+/// Each long number votes for the forms that give it back from fewer digits.
+fn votes(d: &[u8], all: &[Seen]) -> Vec<u64> {
+    let mut votes: Vec<u64> = vec![0; FORMS];
+    let mut longs: usize = 0;
+    for q in all {
+        longs = longs.saturating_add(if q.digits >= 8 { 1 } else { 0 });
+    }
+    if longs < 8 || longs.saturating_mul(10) < all.len() {
+        return votes;
+    }
+    let step = longs / 256 + 1;
+    let mut k: usize = 0;
+    for q in all {
+        if q.digits < 8 {
+            continue;
+        }
+        k = k.saturating_add(1);
+        if (k - 1) % step > 0 {
+            continue;
+        }
+        for wide in 0..if q.digits < 15 { 1 } else { 2usize } {
+            for c in 0..3u32 {
+                let code = match c {
+                    0 => 0,
+                    1 => if q.digits <= 17 { q.digits - 7 } else { FORMS },
+                    _ => q.x.k.saturating_add(10),
+                };
+                let code = code.saturating_add(33 * wide);
+                if code < FORMS {
+                    let (_, less) = saved(d, q, form(code as u64));
+                    let v = at64(&votes, code).saturating_add(less);
+                    put64(&mut votes, code, v);
+                }
+            }
+        }
+    }
+    votes
+}
+
+/// What a form saves, in 10 * 65536ths of a bit: a digit takes 3.3 bits, and to tell the numbers apart one and a half times as much as their kinds tell.
+fn gain(d: &[u8], all: &[Seen], f: Form) -> (i64, bool) {
+    let mut less: u64 = 0;
+    let mut kinds: Vec<u64> = vec![0; KINDS];
+    for q in all {
+        let (k, s) = saved(d, q, f);
+        less = less.saturating_add(s);
+        let v = at64(&kinds, k).saturating_add(1);
+        put64(&mut kinds, k, v);
+    }
+    let marks = at64(&kinds, KEPT) > at64(&kinds, ENOUGH);
+    let mut by: Vec<u64> = vec![0; MARKS];
+    for k in 0..KINDS {
+        let m = marked(k, marks);
+        let v = at64(&by, m).saturating_add(at64(&kinds, k));
+        put64(&mut by, m, v);
+    }
+    let mut bits: u64 = 0;
+    for &n in &by {
+        if n > 0 {
+            bits = bits.saturating_add(n.saturating_mul(log2(all.len() as u64).saturating_sub(log2(n))));
+        }
+    }
+    ((less.saturating_mul(33 * 65536) % 4611686018427387904).cast_signed().saturating_sub((bits.saturating_mul(15) % 4611686018427387904).cast_signed()), marks)
+}
+
+/// The best form of the text's numbers, if enough of them have one.
+fn find(d: &[u8]) -> Option<Found> {
+    if d.len() < 256 {
+        return None;
+    }
+    let (all, looked) = sample(d);
+    let mut votes = votes(d, &all);
+    let mut best: i64 = 0;
+    let mut out: Option<Found> = None;
+    for _ in 0..3u32 {
+        let mut code: usize = 0;
+        for c in 1..FORMS {
+            if at64(&votes, c) > at64(&votes, code) {
+                code = c;
+            }
+        }
+        if at64(&votes, code) < 16 {
+            break;
+        }
+        put64(&mut votes, code, 0);
+        let (more, marks) = gain(d, &all, form(code as u64));
+        if more > best {
+            best = more;
+            out = Some(Found { code: code as u64, marks });
+        }
+    }
+    // it has to save a hundredth of the text, and 32 bytes
+    let bytes = best.unsigned_abs() as u128;
+    let asked = (looked as u128).saturating_mul(BYTE);
+    if bytes.saturating_mul(100) >= asked && bytes.saturating_mul(d.len() as u128) >= asked.saturating_mul(32) { out } else { None }
+}
+
+/// A byte that the text doesn't have.
+fn free(d: &[u8]) -> Option<u8> {
+    let mut is: Vec<u64> = vec![0; 256];
+    for &b in d {
+        put64(&mut is, b as usize, 1);
+    }
+    for b in [126, 94, 96, 124, 64, 35, 36, 37, 38, 42, 33, 63, 59, 61, 43u8] {
+        if at64(&is, b as usize) == 0 {
+            return Some(b);
+        }
+    }
+    for k in 0..128usize {
+        if at64(&is, 255 - k) == 0 {
+            return Some((255 - k) as u8);
+        }
+    }
+    None
+}
+
+/// The text with short numbers, or as much of it as gives more than `most` bytes.
+fn written(d: &[u8], found: Found, mark: u8, most: usize) -> Vec<u8> {
+    let f = form(found.code);
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    for _ in 0..d.len() {
+        if i >= d.len() || out.len() > most {
+            break;
+        }
+        if !joins(d[i]) {
+            out.push(d[i]);
+            i = i.saturating_add(1);
+            continue;
+        }
+        let end = ending(d, i);
+        let t = word(d, i, end);
+        i = end;
+        if let Some(x) = number(t) {
+            let (k, s) = kind(t, x, f);
+            for _ in 0..marked(k, found.marks) {
+                out.push(mark);
+            }
+            if shorter(k) {
+                join(&mut out, &s);
+                continue;
+            }
+        }
+        join(&mut out, t);
+    }
+    out
+}
+
+/// The text with numbers of only the digits that say something, if it has enough others.
+pub fn shortened(d: &[u8]) -> Option<Short> {
+    let found = find(d)?;
+    let mark = free(d)?;
+    let text = written(d, found, mark, d.len());
+    if text.len() >= d.len() {
+        return None;
+    }
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 21);
+    put_number(&mut front, found.code % 66 * 2 + if found.marks { 1 } else { 0 });
+    put_number(&mut front, mark as u64);
+    put_number(&mut front, text.len() as u64);
+    Some(Short { front, text })
+}

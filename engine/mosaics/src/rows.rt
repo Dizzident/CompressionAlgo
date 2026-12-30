@@ -1,0 +1,344 @@
+//! How many groups are in a row, and to which steps the numbers were rounded: `cs_across` and `cs_steps` of `cosines.h`. Neither is read from a header.
+
+use lists::{at8, place, put_place, weight};
+use scans::{Group, ORDER};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+type Real = MaybeNan<f64>;
+type Single = MaybeNan<f32>;
+
+/// So many widths are remembered, up to this one.
+const WIDTHS: usize = 8;
+pub const WIDEST: usize = 4096;
+/// So many groups are looked at for each.
+const SOME: usize = 8192;
+const LEAST: u64 = 0x3fa999999999999a; // 0.05
+
+fn less(a: Real, b: Real) -> bool {
+    a < b
+}
+
+fn whole(v: i64) -> Real {
+    waves::whole(v)
+}
+
+/// One number of each group.
+fn row(x: &[i16], groups: usize, each: usize, at: usize) -> Vec<i32> {
+    let mut l: Vec<i32> = Vec::new();
+    for i in 0..groups {
+        l.push(weight(x, i.saturating_mul(each).saturating_add(at)) as i32);
+    }
+    l
+}
+
+/// The mean difference between the numbers of `first` that are w apart, in 256ths.
+fn step(first: &[i32], w: usize) -> i64 {
+    let n = first.len();
+    if w == 0 || w >= n {
+        return 0;
+    }
+    let some = if n - w < SOME { n - w } else { SOME };
+    let from = (n - w - some) / 2;
+    let a = &first[from..from + some];
+    let b = &first[from + w..from + w + some];
+    let mut sum: i64 = 0;
+    for i in 0..some {
+        sum = sum.wrapping_add((a[i] as i64 - b[i] as i64).unsigned_abs().cast_signed());
+    }
+    sum.wrapping_mul(256) / some as i64
+}
+
+/// How well v, which says how a block gets darker or lighter from top to bottom, agrees with the blocks above and below it, if w groups are in a row. `u` has the last block
+/// of each group in its column, and `two` says that there are two.
+fn agreement(v: &[i32], u: &[i32], w: usize, two: bool) -> Real {
+    let n = v.len();
+    if w >= n || u.len() != n {
+        return waves::float(0);
+    }
+    let end = if two { n } else { n - w };
+    if end <= w {
+        return waves::float(0);
+    }
+    let some = if end - w < SOME { end - w } else { SOME };
+    let from = w + (end - w - some) / 2;
+    let here = &v[from..from + some];
+    let above = &u[from - w..from - w + some];
+    let under = if two { from } else { from + w };
+    if under > n || n - under < some {
+        return waves::float(0);
+    }
+    let below = &u[under..under + some];
+    let mut both: i64 = 0;
+    let mut own: i64 = 0;
+    let mut other: i64 = 0;
+    let mut say: i64 = 0;
+    for i in 0..some {
+        let x = here[i] as i64;
+        let d = above[i] as i64 - below[i] as i64;
+        both = both.wrapping_add(x.wrapping_mul(d));
+        own = own.wrapping_add(x.wrapping_mul(x));
+        other = other.wrapping_add(d.wrapping_mul(d));
+        say = say.wrapping_add(if x != 0 && d != 0 { 1 } else { 0 });
+    }
+    if both <= 0 {
+        return waves::float(0);
+    }
+    whole(both) / (whole(own) * whole(other)).sqrt() * whole(say) / whole(say.wrapping_add(30))
+}
+
+/// How many groups may be in a row, the likeliest first. A block's first cosine down the block tells how it gets darker or lighter from top to bottom, and that agrees with the
+/// blocks above and below it only if they are that. In drawings most blocks say nothing about it, but there the likeness to the block above has a sharp peak.
+pub fn across(g: &Group, x: &[i16], groups: usize) -> Vec<usize> {
+    let most = if groups / 2 < WIDEST { groups / 2 } else { WIDEST };
+    let two = g.high == 2;
+    let each = g.many.saturating_mul(64);
+    let v = row(x, groups, each, 8);
+    let u = row(x, groups, each, if two { g.wide.saturating_mul(64) } else { 0 });
+    let first = row(x, groups, each, 0);
+    let mut like: Vec<i64> = vec![0; 1];
+    for w in 1..most.saturating_add(2) {
+        like.push(step(&first, w));
+    }
+    let mut to: Vec<usize> = Vec::new();
+    let mut top: Vec<Real> = Vec::new();
+    for w in 2..most.saturating_add(1) {
+        if w.saturating_add(1) >= like.len() {
+            break;
+        }
+        let beside = whole(like[w - 1].wrapping_add(like[w + 1])) / whole(2);
+        let s = (beside - whole(like[w])) / (beside + whole(64)) + agreement(&v, &u, w, two);
+        if less(s, waves::float(LEAST)) {
+            continue;
+        }
+        // It goes behind all that are as good.
+        let mut k = to.len();
+        for i in 0..to.len() {
+            if i < top.len() && less(top[i], s) {
+                k = i;
+                break;
+            }
+        }
+        if k >= WIDTHS {
+            continue;
+        }
+        to.push(0);
+        top.push(s);
+        for i in 0..to.len().saturating_sub(k + 1) {
+            let from = to.len().saturating_sub(2).saturating_sub(i);
+            let (a, b) = (place(&to, from), waves::at(&top, from));
+            put_place(&mut to, from + 1, a);
+            if from + 1 < top.len() {
+                top[from + 1] = b;
+            }
+        }
+        put_place(&mut to, k, w);
+        if k < top.len() {
+            top[k] = s;
+        }
+        to.truncate(WIDTHS);
+        top.truncate(WIDTHS);
+    }
+    for _ in 0..WIDTHS {
+        let n = to.len();
+        if n < 2 || !less(waves::at(&top, n - 1) * whole(2), waves::at(&top, 0)) {
+            break;
+        }
+        to.truncate(n - 1);
+        top.truncate(n - 1);
+    }
+    to
+}
+
+// ---- steps
+
+/// So many blocks are looked at.
+const BLOCKS: usize = 192;
+
+/// The numbers of one color: which blocks they are in.
+#[derive(Clone, Copy)]
+pub struct Color {
+    pub g: Group,
+    pub color: usize,
+    pub across: usize, // groups in a row
+    pub down: usize,
+}
+
+impl Color {
+    pub fn wide(&self) -> usize {
+        if self.color > 0 { self.across } else { self.across.saturating_mul(self.g.wide) }
+    }
+
+    pub fn high(&self) -> usize {
+        if self.color > 0 { self.down } else { self.down.saturating_mul(self.g.high) }
+    }
+
+    /// Where block (bx, by) begins in the numbers of the groups.
+    pub fn block(&self, bx: usize, by: usize) -> usize {
+        let (w, h) = (if self.g.wide > 1 { 2 } else { 1 }, if self.g.high > 1 { 2 } else { 1 });
+        let i = if self.color > 0 {
+            by.saturating_mul(self.across).saturating_add(bx).saturating_mul(self.g.many).saturating_add(self.g.many.saturating_add(self.color).saturating_sub(3))
+        } else {
+            (by / h).saturating_mul(self.across).saturating_add(bx / w).saturating_mul(self.g.many).saturating_add(by % h * w + bx % w)
+        };
+        i.saturating_mul(64)
+    }
+}
+
+/// What the edge of a block to the one before it asks for: how far apart the two first numbers are, and how much each of the next seven says, for steps of the first one's size.
+#[derive(Clone, Copy)]
+struct Edge {
+    down: bool, // whether that is the one above
+    d: [Single; 8],
+}
+
+fn edges(c: &Color, x: &[i16]) -> Vec<Edge> {
+    let mut l: Vec<Edge> = Vec::new();
+    let wide = c.wide();
+    let all = wide.saturating_mul(c.high());
+    if wide == 0 {
+        return l;
+    }
+    for k in 0..BLOCKS {
+        let at = all.saturating_mul(k) / BLOCKS;
+        let (bx, by) = (at % wide, at / wide);
+        let here = c.block(bx, by);
+        for way in 0..2usize {
+            let down = way > 0;
+            if (if down { by } else { bx }) == 0 {
+                continue;
+            }
+            let before = if down { c.block(bx, by.saturating_sub(1)) } else { c.block(bx.saturating_sub(1), by) };
+            let s = if down { 8 } else { 1 };
+            let mut d = [lists::float(0); 8];
+            d[0] = lists::whole(weight(x, before) as i64) - lists::whole(weight(x, here) as i64);
+            for v in 1..8usize {
+                let y = weight(x, before.saturating_add(v * s)) as i64;
+                let z = weight(x, here.saturating_add(v * s)) as i64;
+                d[v] = lists::whole(((if v % 2 > 0 { -y } else { y }) - z) * 181) / lists::whole(128);
+            }
+            l.push(Edge { down, d });
+        }
+    }
+    l
+}
+
+/// The edges with the largest numbers first. Wrong steps cost most there, so a sum that is too large already ends early. In any order it is the same to the bit, since each part is a short float.
+fn largest_first(l: &[Edge]) -> Vec<Edge> {
+    let mut keys: Vec<u64> = Vec::new();
+    for i in 0..l.len() {
+        let mut most: u32 = 0;
+        for v in 1..8usize {
+            let x = l[i].d[v];
+            let size = (if x < lists::float(0) { -x } else { x }).to_bits(); // sizes come in the order of their bits
+            most = if size > most { size } else { most };
+        }
+        keys.push((!most as u64) * 4294967296 + i as u64 % 4294967296);
+    }
+    keys.sort_unstable();
+    let mut out: Vec<Edge> = Vec::new();
+    for &k in &keys {
+        let i = (k % 4294967296) as usize;
+        if i < l.len() {
+            out.push(l[i]);
+        }
+    }
+    out
+}
+
+/// About how many bits a number of each size takes.
+fn bits() -> Vec<Real> {
+    let mut l: Vec<Real> = Vec::new();
+    for a in 0..256i64 {
+        let one: Real = log2(whole(a + 1));
+        let near: Single = FloatCast::cast(one);
+        l.push(FloatCast::cast(near));
+    }
+    l
+}
+
+const ONE: u64 = 0x3ff0000000000000;
+const LOG: u64 = 0x40071547652b82fe; // 2 / ln 2
+const ROOT: u64 = 0x3ff6a09e667f3bcd; // the square root of 2
+
+/// The logarithm of a positive number to the base 2.
+pub fn log2(x: Real) -> Real {
+    let b = x.to_bits();
+    let m = waves::float(b % 4503599627370496 + ONE); // 1 to 2
+    let e = (b / 4503599627370496 % 2048) as i64 - 1023;
+    let far = less(waves::float(ROOT), m);
+    let m = if far { m / whole(2) } else { m };
+    let s = (m - whole(1)) / (m + whole(1));
+    let q = s * s;
+    let mut sum = waves::float(0);
+    for k in 0..12i64 {
+        sum = sum * q + whole(1) / whole(25 - 2 * k);
+    }
+    whole(if far { e + 1 } else { e }) + waves::float(LOG) * s * (sum * q + whole(1))
+}
+
+/// What the edges cost with these steps, or some of them if those cost `most` already.
+fn cost(l: &[Edge], bits: &[Real], steps: &[u8], most: Option<Real>) -> Real {
+    let mut r = [[lists::float(0); 8]; 2];
+    let one = lists::whole(at8(steps, 0) as i64);
+    for z in 0..64usize {
+        let i = scans::spot(z);
+        let of = lists::whole(at8(steps, z) as i64) / one;
+        if i < 8 {
+            r[0][i] = of;
+        }
+        if i % 8 == 0 {
+            r[1][i / 8] = of;
+        }
+    }
+    let mut sum = waves::float(0);
+    for e in l {
+        let by = &r[if e.down { 1 } else { 0 }];
+        let mut t = e.d[0];
+        for v in 1..8usize {
+            t = t + e.d[v] * by[v];
+        }
+        let far: u32 = FloatCast::cast(if t < lists::float(0) { -t } else { t });
+        sum = sum + if far < 256 { waves::at(bits, far as usize) } else { whole(8) };
+        if let Some(m) = most {
+            if !less(sum, m) {
+                break;
+            }
+        }
+    }
+    sum
+}
+
+/// Which 64 bytes from `from` on and before `to` are the steps of a color: those with which the first number of each block is closest to what its neighbors ask for. The place
+/// is how far they are before `to`, or 0 if none fit better than no steps at all.
+pub fn steps(d: &[u8], from: usize, to: usize, c: &Color, x: &[i16]) -> usize {
+    let l = edges(c, x);
+    if l.len() < 8 || to > d.len() || to < 64 || from > to - 64 {
+        return 0;
+    }
+    let l = largest_first(&l);
+    let bits = bits();
+    let mut best: usize = 0;
+    let mut least = waves::float(0);
+    for back in 64..to - from + 1 {
+        if back > d.len() || back > to {
+            break;
+        }
+        let q = to - back;
+        let t = &d[q..q + 64];
+        let mut whole = true;
+        for i in 0..64usize {
+            whole = whole && t[i] > 0;
+        }
+        if !whole {
+            continue;
+        }
+        let much = cost(&l, &bits, t, if best == 0 { None } else { Some(least) });
+        if best == 0 || less(much, least) {
+            least = much;
+            best = back;
+        }
+    }
+    let none = [1u8; 64];
+    if best > 0 && less(cost(&l, &bits, &none, None) * whole(100), least * whole(97)) { 0 } else { best }
+}

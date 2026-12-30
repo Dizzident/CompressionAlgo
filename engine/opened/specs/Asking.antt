@@ -1,0 +1,204 @@
+-- What the notes are asked, as one tree. The notes about pieces and pictures stand by themselves, and the questions to them depend on nothing that a writer doesn't know: so what they
+-- say is taken as given here, and only their place is carried on.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Read, Tree, bind, counted, done, over, stays-below, stays-over, walk, walk-bind, walk-done
+from Rattle.coder64.specs use FULL
+from Rattle.opened.specs use
+    Both, Cutting, Illustrated, all_of_them, bad, behind, between, charged, cuts, deflate_next, deflated, illustrated, in_notes, laid, lzw_next, made_by, marking, next, noting, of_deflate, of_lzw, packed,
+    reached, room_for, texted, total, whole, with_flag, with_picture, with_stream, with_text
+from Rattle.opened.types use Cuts, Now, Parts
+use Rattle.streams.specs as streams
+from Rattle.streams.types use Habits, Notes
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where the other notes are read on, and what is there then.
+abbrev pub Went : Type 0
+Went = Place × Now
+
+abbrev pub both : Read Went → Both
+both r = (r.place, r.value.0, r.value.1)
+
+-- ---- the questions of one stream
+
+abbrev pub asks_packed : List ℕ → Cuts → List ℕ → ℕ → Bool → Now → Tree Now
+asks_packed text c rest n noted w =
+    cond (ltb 4294967296 (length text) || (ltb n (length w.out) || (ltb (n - length w.out) (total 0 c.sizes) || (noted && ltb w.room 24)))) (done (bad w))
+      (bind (packed text c.how (room_for c n w) w) (λ (r : Option (List ℕ) × Now). done (with_stream text c rest n noted r.0 r.1)))
+
+abbrev pub asks_picture : Parts → Cuts → ℕ → Bool → Illustrated → Tree Went
+asks_picture parts c n noted i = cond (not i.1.fine || over i.0) (done (i.0, bad i.1)) (bind (asks_packed i.2 c parts.rest n noted i.1) (λ (r : Now). done (i.0, r)))
+
+abbrev pub asks_text : Parts → Cuts → ℕ → ℕ → Bool → Place → Now → Tree Went
+asks_text parts c size n noted f w =
+    cond (over f || (ltb (length parts.texts) w.b || ltb (length parts.texts - w.b) size)) (done (f, bad w))
+      (bind (asks_packed (drop w.b (take (w.b + size) parts.texts)) c parts.rest n noted w) (λ (r : Now). done (f, texted r (w.b + size))))
+
+abbrev pub asks_flag : Parts → Cuts → ℕ → ℕ → Bool → Place → Bool × List ℕ → Now → Tree Went
+asks_flag parts c size n noted f a w = cond a.0 (asks_picture parts c n noted (illustrated parts size f (marking w a.1))) (asks_text parts c size n noted f (marking w a.1))
+
+abbrev pub asks_cuts : Parts → ℕ → ℕ → Bool → Cutting → Now → Tree Went
+asks_cuts parts size n noted c w =
+    cond (not c.2.fine) (done (c.0, bad (marking w c.1)))
+      (let a = walk (counted 4 4 c.1) c.0 in asks_flag parts c.2 size n noted a.place a.value (charged (marking w c.1) (length c.2.sizes % 67108864 * 16)))
+
+abbrev pub asks_deflated : Parts → Bool → ℕ → ℕ → Bool → Place → Now → Tree Went
+asks_deflated parts more size n noted f w =
+    cond more (asks_cuts parts size n noted (cuts (n - length w.out) w.room f w.marks) w) (asks_text parts whole size n noted f (charged w (length whole.sizes % 67108864 * 16)))
+
+abbrev pub asks_lzw : Parts → ℕ → Place → Now → Tree Went
+asks_lzw parts n f w = bind (streams.habits w.notes) (λ (h : Habits × Notes). done (f, of_lzw parts.symbols h.0 n (noting w h.1)))
+
+abbrev pub asks_deflate : Parts → Bool → ℕ → Bool → Place → Now → Tree Went
+asks_deflate parts more n noted f w = bind (streams.number 5 w.notes) (λ (z : ℕ × Notes). asks_deflated parts more z.0 n noted f (noting w z.1))
+
+abbrev pub asks_kind : Parts → Bool → ℕ → Bool → Place → Now → Tree Went
+asks_kind parts more n noted f w = cond (not w.fine || ltb 13 w.last) (done (f, bad w)) (cond (eqb w.last 0) (asks_lzw parts n f w) (asks_deflate parts more n noted f w))
+
+abbrev pub asks_mode : Parts → Bool → ℕ → Bool → Place → Now → Tree Went
+asks_mode parts more n noted f u = bind (streams.mode u.last u.notes) (λ (k : ℕ × Notes). asks_kind parts more n noted f (made_by u k.0 k.1))
+
+abbrev pub asks_next : Parts → Bool → ℕ → Bool → Place → Now → Tree Went
+asks_next parts more n noted f w = bind (streams.number 4 w.notes) (λ (g : ℕ × Notes). asks_mode parts more n noted f (between parts.rest g.0 n noted (noting w g.1)))
+
+abbrev pub asks : ℕ → Parts → Bool → ℕ → Bool → Place → Now → Tree Went
+asks zero parts more n noted f w = done (f, w)
+asks (suc k) parts more n noted f w = cond w.fine (bind (asks_next parts more n noted f w) (λ (r : Went). asks k parts more n noted r.0 r.1)) (done (f, w))
+
+-- ---- they are what the restorer asks
+
+-- As long as no more is read than there is, nothing was read too much before.
+pub not-before : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s : Place) → s.pos ≤ FULL → over (walk (bind t f) s).place ≡ false → over (walk t s).place ≡ false
+not-before {A} {B} t f s m h = go (over (walk t s).place) refl
+  where
+    go : (b : Bool) → over (walk t s).place ≡ b → b ≡ false
+    go false e = refl
+    go true e =
+        let r = walk t s in
+        let far = stays-over (f r.value) r.place (stays-below t s m) ((ltb-eq-true_iff (r.place.size + 8) r.place.pos).0 e) in
+        let q = walk (f r.value) r.place in
+        sym ((ltb-eq-true_iff (q.place.size + 8) q.place.pos).1 far.1) ∙ ap {B = Bool} (λ (r : Read B). over r.place) (sym (walk-bind t f s)) ∙ h
+
+packed-is : (text : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (s : Place) (w : Now) →
+    of_deflate text c rest n noted s w ≡ (let r = walk (asks_packed text c rest n noted w) s in (r.place, r.value))
+unfolding of_deflate walk
+packed-is text c rest n noted s w = go (ltb 4294967296 (length text) || (ltb n (length w.out) || (ltb (n - length w.out) (total 0 c.sizes) || (noted && ltb w.room 24))))
+  where
+    t : Tree (Option (List ℕ) × Now)
+    t = packed text c.how (room_for c n w) w
+    f : Option (List ℕ) × Now → Tree Now
+    f r = done (with_stream text c rest n noted r.0 r.1)
+    pair : Read Now → Place × Now
+    pair r = (r.place, r.value)
+    go : (b : Bool) → cond b (s, bad w) (let r = walk t s in (r.place, with_stream text c rest n noted r.value.0 r.value.1)) ≡ pair (walk (cond b (done (bad w)) (bind t f)) s)
+    go true = refl
+    go false = sym (ap pair (walk-bind t f s))
+
+picture-is : (parts : Parts) (c : Cuts) (n : ℕ) (noted : Bool) (s : Place) (i : Illustrated) → with_picture parts c n noted s i ≡ both (walk (asks_picture parts c n noted i) s)
+unfolding walk
+picture-is parts c n noted s i = go (not i.1.fine || over i.0)
+  where
+    t : Tree Now
+    t = asks_packed i.2 c parts.rest n noted i.1
+    f : Now → Tree Went
+    f r = done (i.0, r)
+    go : (b : Bool) → cond b (s, i.0, bad i.1) (let r = of_deflate i.2 c parts.rest n noted s i.1 in (r.0, i.0, r.1)) ≡ both (walk (cond b (done (i.0, bad i.1)) (bind t f)) s)
+    go true = refl
+    go false = ap (λ (r : Place × Now). (r.0, i.0, r.1)) (packed-is i.2 c parts.rest n noted s i.1) ∙ sym (ap both (walk-bind t f s))
+
+text-is : (parts : Parts) (c : Cuts) (size n : ℕ) (noted : Bool) (s f : Place) (w : Now) → with_text parts c size n noted s f w ≡ both (walk (asks_text parts c size n noted f w) s)
+unfolding walk
+text-is parts c size n noted s f w = go (over f || (ltb (length parts.texts) w.b || ltb (length parts.texts - w.b) size))
+  where
+    x : List ℕ
+    x = drop w.b (take (w.b + size) parts.texts)
+    t : Tree Now
+    t = asks_packed x c parts.rest n noted w
+    g : Now → Tree Went
+    g r = done (f, texted r (w.b + size))
+    go : (b : Bool) → cond b (s, f, bad w) (let r = of_deflate x c parts.rest n noted s w in (r.0, f, texted r.1 (w.b + size))) ≡ both (walk (cond b (done (f, bad w)) (bind t g)) s)
+    go true = refl
+    go false = ap (λ (r : Place × Now). (r.0, f, texted r.1 (w.b + size))) (packed-is x c parts.rest n noted s w) ∙ sym (ap both (walk-bind t g s))
+
+flag-is : (parts : Parts) (c : Cuts) (size n : ℕ) (noted : Bool) (s f : Place) (a : Bool × List ℕ) (w : Now) → with_flag parts c size n noted s f a w ≡ both (walk (asks_flag parts c size n noted f a w) s)
+flag-is parts c size n noted s f (true, t) w = picture-is parts c n noted s (illustrated parts size f (marking w t))
+flag-is parts c size n noted s f (false, t) w = text-is parts c size n noted s f (marking w t)
+
+cuts-is : (parts : Parts) (size n : ℕ) (noted : Bool) (s : Place) (c : Cutting) (w : Now) → in_notes parts size n noted s c w ≡ both (walk (asks_cuts parts size n noted c w) s)
+unfolding walk
+cuts-is parts size n noted s c w = go (not c.2.fine)
+  where
+    a : Read (Bool × List ℕ)
+    a = walk (counted 4 4 c.1) c.0
+    v : Now
+    v = charged (marking w c.1) (length c.2.sizes % 67108864 * 16)
+    go : (b : Bool) → cond b (s, c.0, bad (marking w c.1)) (with_flag parts c.2 size n noted s a.place a.value v) ≡ both (walk (cond b (done (c.0, bad (marking w c.1))) (asks_flag parts c.2 size n noted a.place a.value v)) s)
+    go true = refl
+    go false = flag-is parts c.2 size n noted s a.place a.value v
+
+deflated-is : (parts : Parts) (more : Bool) (size n : ℕ) (noted : Bool) (s f : Place) (w : Now) → deflated parts more size n noted s f w ≡ both (walk (asks_deflated parts more size n noted f w) s)
+unfolding deflated
+deflated-is parts true size n noted s f w = cuts-is parts size n noted s (cuts (n - length w.out) w.room f w.marks) w
+deflated-is parts false size n noted s f w = text-is parts whole size n noted s f (charged w (length whole.sizes % 67108864 * 16))
+
+lzw-is : (parts : Parts) (n : ℕ) (s f : Place) (w : Now) → lzw_next parts n s f w ≡ both (walk (asks_lzw parts n f w) s)
+unfolding walk
+lzw-is parts n s f w = sym (ap both (walk-bind (streams.habits w.notes) (λ (h : Habits × Notes). done (f, of_lzw parts.symbols h.0 n (noting w h.1))) s))
+
+deflate-is : (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (s f : Place) (w : Now) → deflate_next parts more n noted s f w ≡ both (walk (asks_deflate parts more n noted f w) s)
+deflate-is parts more n noted s f w =
+    let z = walk (streams.number 5 w.notes) s in
+    deflated-is parts more z.value.0 n noted z.place f (noting w z.value.1)
+      ∙ sym (ap both (walk-bind (streams.number 5 w.notes) (λ (z : ℕ × Notes). asks_deflated parts more z.0 n noted f (noting w z.1)) s))
+
+kind-is : (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (s f : Place) (w : Now) →
+    cond (not w.fine || ltb 13 w.last) (s, f, bad w) (cond (eqb w.last 0) (lzw_next parts n s f w) (deflate_next parts more n noted s f w)) ≡ both (walk (asks_kind parts more n noted f w) s)
+unfolding walk
+kind-is parts more n noted s f w = go (not w.fine || ltb 13 w.last) (eqb w.last 0)
+  where
+    go : (a b : Bool) → cond a (s, f, bad w) (cond b (lzw_next parts n s f w) (deflate_next parts more n noted s f w)) ≡
+        both (walk (cond a (done (f, bad w)) (cond b (asks_lzw parts n f w) (asks_deflate parts more n noted f w))) s)
+    go true b = refl
+    go false true = lzw-is parts n s f w
+    go false false = deflate-is parts more n noted s f w
+
+next-is : (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (s f : Place) (w : Now) → s.pos ≤ FULL → over (walk (asks_next parts more n noted f w) s).place ≡ false →
+    next parts more n noted s f w ≡ both (walk (asks_next parts more n noted f w) s)
+unfolding next reached
+next-is parts more n noted s f w m fine =
+    let t = streams.number 4 w.notes in
+    let q : ℕ × Notes → Tree Went = λ g. asks_mode parts more n noted f (between parts.rest g.0 n noted (noting w g.1)) in
+    let g = walk t s in
+    let u = between parts.rest g.value.0 n noted (noting w g.value.1) in
+    let k = walk (streams.mode u.last u.notes) g.place in
+    let goes : Place × Now → Both = λ r. cond (not r.1.fine || ltb 13 r.1.last) (r.0, f, bad r.1) (cond (eqb r.1.last 0) (lzw_next parts n r.0 f r.1) (deflate_next parts more n noted r.0 f r.1)) in
+    ap (λ b. goes (cond b (g.place, bad (noting w g.value.1)) (k.place, made_by u k.value.0 k.value.1))) (not-before t q s m fine)
+      ∙ kind-is parts more n noted k.place f (made_by u k.value.0 k.value.1)
+      ∙ sym (ap both (walk-bind (streams.mode u.last u.notes) (λ (k : ℕ × Notes). asks_kind parts more n noted f (made_by u k.0 k.1)) g.place))
+      ∙ sym (ap both (walk-bind t q s))
+
+-- All streams are restored as the tree says, if no more is read than there is.
+pub all-is : (k : ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (s f : Place) (w : Now) → s.pos ≤ FULL → over (walk (asks k parts more n noted f w) s).place ≡ false →
+    all_of_them k parts more n noted s f w ≡ both (walk (asks k parts more n noted f w) s)
+unfolding all_of_them walk
+all-is zero parts more n noted s f w m fine = refl
+all-is (suc k) parts more n noted s f w m fine = go w.fine fine (λ s f w m fine. all-is k parts more n noted s f w m fine)
+  where
+    t : Tree Went
+    t = asks_next parts more n noted f w
+    q : Went → Tree Went
+    q r = asks k parts more n noted r.0 r.1
+    go : (b : Bool) → over (walk (cond b (bind t q) (done (f, w))) s).place ≡ false →
+        ((s f : Place) (w : Now) → s.pos ≤ FULL → over (walk (asks k parts more n noted f w) s).place ≡ false → all_of_them k parts more n noted s f w ≡ both (walk (asks k parts more n noted f w) s)) →
+        cond b (let r = next parts more n noted s f w in all_of_them k parts more n noted r.0 r.1 r.2) (s, f, w) ≡ both (walk (cond b (bind t q) (done (f, w))) s)
+    go false fine rest = refl
+    go true fine rest =
+        let r = walk t s in
+        ap (λ (r : Both). all_of_them k parts more n noted r.0 r.1 r.2) (next-is parts more n noted s f w m (not-before t q s m fine))
+          ∙ rest r.place r.value.0 r.value.1 (stays-below t s m) (ap {B = Bool} (λ (r : Read Went). over r.place) (sym (walk-bind t q s)) ∙ fine)
+          ∙ sym (ap both (walk-bind t q s))

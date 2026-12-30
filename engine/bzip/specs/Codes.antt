@@ -1,0 +1,211 @@
+-- The tables of codes that the program finds. Everything takes the same steps as src/codes.rt.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.bzip.types use codes-Heap as Heap, codes-Ranges as Ranges, codes-Round as Round, codes-Tables as Tables, codes-Tree as Tree
+from Rattle.lists.specs use get
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- a heap
+
+unfoldable pub heavy : Heap → ℕ → ℕ
+heavy h i = get h.weight (get h.nodes i)
+
+abbrev pub with_node : Heap → ℕ → ℕ → Heap
+with_node h i x = record h { nodes = set h.nodes i x }
+
+-- Where a node of this weight goes from place i, and the heap in which it isn't there yet.
+unfoldable pub up_to : ℕ → Heap → ℕ → ℕ → Heap × ℕ
+up_to zero h i own = (h, i)
+up_to (suc k) h i own = cond (eqb i 0 || leb (heavy h (i / 2)) own) (h, i) (up_to k (with_node h i (get h.nodes (i / 2))) (i / 2) own)
+
+unfoldable pub up : Heap → ℕ → Heap
+up h i = with_node (up_to 64 h i (heavy h i)).0 (up_to 64 h i (heavy h i)).1 (get h.nodes i)
+
+unfoldable pub lighter : Heap → ℕ → ℕ
+lighter h i = cond (ltb (i * 2) h.many && ltb (heavy h (i * 2 + 1)) (heavy h (i * 2))) (i * 2 + 1) (i * 2)
+
+unfoldable pub down_to : ℕ → Heap → ℕ → ℕ → Heap × ℕ
+down_to zero h i own = (h, i)
+down_to (suc k) h i own =
+    cond (ltb (h.many / 2) i || ltb own (heavy h (lighter h i))) (h, i) (down_to k (with_node h i (get h.nodes (lighter h i))) (lighter h i) own)
+
+unfoldable pub down : Heap → Heap
+down h = with_node (down_to 64 h 1 (heavy h 1)).0 (down_to 64 h 1 (heavy h 1)).1 (get h.nodes 1)
+
+unfoldable pub taken : Heap → Heap × ℕ
+taken h = (down (record h { nodes = set h.nodes 1 (get h.nodes h.many); many = h.many - 1 }), get h.nodes 1)
+
+unfoldable pub add : Heap → ℕ → Heap
+add h x = up (record h { nodes = set h.nodes (h.many % 65536 + 1) x; many = h.many % 65536 + 1 }) (h.many % 65536 + 1)
+
+-- ---- a tree
+
+unfoldable pub both : ℕ → ℕ → ℕ
+both v w = (v / 256 + w / 256) % 1099511627776 * 256 + cond (ltb (w % 256) (v % 256)) (v % 256) (w % 256) + 1
+
+abbrev pub above_both : Tree → Heap → ℕ → ℕ → ℕ → Tree
+above_both t h a b next = record {
+  h = add (record h { weight = set h.weight next (both (get h.weight a) (get h.weight b)) }) next;
+  above = set (set t.above a next) b next;
+  next = next;
+}
+
+unfoldable pub join : Tree → Tree
+join t = above_both t (taken (taken t.h).0).0 (taken t.h).1 (taken (taken t.h).0).1 (t.next % 65536 + 1)
+
+unfoldable pub joins : ℕ → Tree → Tree
+joins zero t = t
+joins (suc k) t = cond (leb t.h.many 1) t (joins k (join t))
+
+unfoldable pub weighed : ℕ → List ℕ → List ℕ
+weighed zero l = replicate 1024 0
+weighed (suc k) l = set (weighed k l) (k + 1) (get l k)
+
+unfoldable pub added : ℕ → Heap → Heap
+added zero h = h
+added (suc k) h = add (added k h) (k + 1)
+
+unfoldable pub begin : List ℕ → Tree
+begin l = record {
+  h = added (length l) (record { weight = weighed (length l) l; nodes = replicate 1024 0; many = 0 });
+  above = replicate 1024 0;
+  next = length l;
+}
+
+-- How far below the top the last k nodes before the top are.
+unfoldable pub depths : ℕ → Tree → List ℕ
+depths zero t = replicate 1024 0
+depths (suc k) t =
+    cond (ltb 0 (get t.above (t.next - 1 - k))) (set (depths k t) (t.next - 1 - k) ((get (depths k t) (get t.above (t.next - 1 - k)) + 1) % 4294967296)) (depths k t)
+
+unfoldable pub first : ℕ → List ℕ → List ℕ
+first zero deep = []
+first (suc k) deep = first k deep ++ [ get deep (k + 1) % 256 ]
+
+unfoldable pub fit : ℕ → List ℕ → ℕ → Bool
+fit zero deep longest = true
+fit (suc k) deep longest = fit k deep longest && leb (get deep (k + 1)) longest
+
+abbrev pub looked : ℕ → List ℕ → ℕ → List ℕ × Bool
+looked n deep longest = (first n deep, fit n deep longest)
+
+unfoldable pub tree : List ℕ → ℕ → List ℕ × Bool
+tree l longest = looked (length l) (depths (joins 258 (begin l)).next (joins 258 (begin l))) longest
+
+unfoldable pub weights : List ℕ → List ℕ
+weights [] = []
+weights (c ∷ l) = cond (ltb 0 c) (c * 256) 256 ∷ weights l
+
+unfoldable pub halved : List ℕ → List ℕ
+halved [] = []
+halved (w ∷ l) = (w / 512 + 1) * 256 ∷ halved l
+
+unfoldable pub tries : ℕ → List ℕ → List ℕ → ℕ → List ℕ
+tries zero out w longest = out
+tries (suc k) out w longest = cond (tree w longest).1 (tree w longest).0 (tries k (tree w longest).0 (halved w) longest)
+
+unfoldable pub lengths : List ℕ → ℕ → List ℕ
+lengths often longest = tries 64 [] (weights often) longest
+
+-- ---- the start
+
+unfoldable pub tables : ℕ → ℕ
+tables n = cond (ltb n 200) 2 (cond (ltb n 600) 3 (cond (ltb n 1200) 4 (cond (ltb n 2400) 5 6)))
+
+unfoldable pub count : List ℕ → ℕ → List ℕ → List ℕ
+count often at [] = often
+count often at (v ∷ l) = count (set often (at + v) ((get often (at + v) + 1) % 4294967296)) at l
+
+unfoldable pub reach : ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+reach zero often end share has = (end, has)
+reach (suc k) often end share has =
+    cond (leb share has || leb (length often) end) (end, has) (reach k often (end + 1) share ((has + get often end) % 18446744073709551616))
+
+-- Whether a range gives its last symbol to the next one.
+unfoldable pub less : ℕ → ℕ → ℕ → ℕ → Bool
+less from end p many = (ltb (from + 1) end && not (eqb p many)) && (not (eqb p 1) && eqb ((many - p) % 2) 1)
+
+unfoldable pub zeros : ℕ → List ℕ → ℕ → List ℕ
+zeros zero l at = l
+zeros (suc k) l at = set (zeros k l at) (at + k) 0
+
+abbrev pub ranged : Ranges → ℕ → ℕ → ℕ → Ranges
+ranged w p end has = record { lens = zeros (end - w.from) w.lens ((p - 1) * 258 + w.from); from = end; left = w.left - has }
+
+abbrev pub range_to : Ranges → List ℕ → ℕ → ℕ → ℕ × ℕ → Ranges
+range_to w often p many x = cond (less w.from x.0 p many) (ranged w p (x.0 - 1) (x.1 - get often (x.0 - 1))) (ranged w p x.0 x.1)
+
+unfoldable pub range : Ranges → List ℕ → ℕ → ℕ → Ranges
+range w often p many = range_to w often p many (reach 258 often w.from (w.left / p) 0)
+
+unfoldable pub ranges_to : ℕ → Ranges → List ℕ → ℕ → Ranges
+ranges_to zero w often many = w
+ranges_to (suc k) w often many = range (ranges_to k w often many) often (many - k) many
+
+unfoldable pub ranges : List ℕ → ℕ → ℕ → List ℕ
+ranges often n many = (ranges_to many (record { lens = replicate 1548 15; from = 0; left = n }) often many).lens
+
+-- ---- a round
+
+unfoldable pub cost : ℕ → ℕ → List ℕ → ℕ → ℕ
+cost zero many lens v = 0
+cost (suc k) many lens v = (cost k many lens v * 1024 % 18446744073709551616 + get lens ((many - 1 - k) * 258 + v)) % 18446744073709551616
+
+unfoldable pub costs : ℕ → List ℕ → ℕ → List ℕ
+costs zero lens many = []
+costs (suc k) lens many = costs k lens many ++ [ cost many many lens k ]
+
+unfoldable pub best : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+best zero t rest least is = is
+best (suc k) t rest least is = cond (ltb (rest % 1024) least) (best k (t + 1) (rest / 1024) (rest % 1024) t) (best k (t + 1) (rest / 1024) least is)
+
+unfoldable pub together : List ℕ → ℕ → List ℕ → ℕ
+together cost all [] = all
+together cost all (v ∷ l) = together cost ((all + get cost v) % 18446744073709551616) l
+
+abbrev pub picked : Round → List ℕ → ℕ → Round
+picked w symbols t = record { took = count w.took (t * 258) symbols; picks = w.picks ++ [ t ] }
+
+unfoldable pub span : Round → List ℕ → ℕ → List ℕ → Round
+span w cost many symbols = picked w symbols (best many 0 (together cost 0 symbols) 1048576 0)
+
+unfoldable pub spans : ℕ → Round → List ℕ → ℕ → List ℕ → Round
+spans zero w cost many symbols = w
+spans (suc k) w cost many symbols = span (spans k w cost many symbols) cost many (take 50 (drop (k * 50) symbols))
+
+unfoldable pub lay : ℕ → List ℕ → ℕ → List ℕ → List ℕ
+lay zero out at l = out
+lay (suc k) out at l = set (lay k out at l) (at + k) (get l k)
+
+abbrev pub laid : List ℕ → ℕ → List ℕ → List ℕ
+laid out at l = lay (length l) out at l
+
+unfoldable pub remade : ℕ → List ℕ → ℕ → ℕ → List ℕ
+remade zero took alpha longest = replicate 1548 0
+remade (suc t) took alpha longest = laid (remade t took alpha longest) (t * 258) (lengths (take alpha (drop (t * 258) took)) longest)
+
+abbrev pub rounded : ℕ → ℕ → ℕ → Round → List ℕ × List ℕ
+rounded many alpha longest w = (remade many w.took alpha longest, w.picks)
+
+-- How many spans n symbols have.
+unfoldable pub many_spans : ℕ → ℕ
+many_spans n = (n + 49) / 50
+
+unfoldable pub round : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ × List ℕ
+round symbols lens many alpha longest =
+    rounded many alpha longest (spans (many_spans (length symbols)) (record { took = replicate 1548 0; picks = [] }) (costs alpha lens many) many symbols)
+
+unfoldable pub rounds : ℕ → List ℕ × List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ × List ℕ
+rounds zero x symbols many alpha longest = x
+rounds (suc k) x symbols many alpha longest = rounds k (round symbols x.0 many alpha longest) symbols many alpha longest
+
+abbrev pub chosen : ℕ → List ℕ × List ℕ → Tables
+chosen many x = record { many = many; lens = x.0; picks = x.1 }
+
+unfoldable pub choose : List ℕ → ℕ → ℕ → Tables
+choose symbols alpha longest =
+    chosen (tables (length symbols))
+      (rounds 4 (ranges (count (replicate alpha 0) 0 symbols) (length symbols) (tables (length symbols)), []) symbols (tables (length symbols)) alpha longest)

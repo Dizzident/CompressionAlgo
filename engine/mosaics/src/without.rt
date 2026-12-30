@@ -1,0 +1,181 @@
+//! Data without its pictures of cosines: `cosines_encode` of `prototype/fast/fast.c`. `cosines` puts them back.
+
+use crate::{find, finder, Picture};
+use blocks::{join, put_number};
+use scans::group;
+
+/// So many blocks may a picture have, however few bytes it takes.
+const BLOCKS: usize = 6291456;
+/// In so many bands may a picture's numbers be, of which each but the last has so many bytes or more.
+const BANDS: usize = 16;
+const BAND: usize = 524288;
+
+/// What is left of the data, the notes on its pictures, how many there are, and how much memory the numbers of the largest take.
+#[derive(Drop)]
+pub struct Without {
+    pub left: Vec<u8>,
+    pub notes: Vec<u8>,
+    pub count: usize,
+    pub room: u64,
+}
+
+fn least(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// Rows of groups.
+fn rows(c: &Picture) -> usize {
+    if c.across > 0 { c.groups.saturating_add(c.across - 1) / c.across } else { 0 }
+}
+
+fn bands(c: &Picture) -> usize {
+    let all = least((c.raw / BAND).saturating_add(1), rows(c).saturating_add(7) / 8);
+    if all > BANDS { BANDS } else { all }
+}
+
+/// How much memory a picture takes, as `cosines` counts it.
+fn takes(c: &Picture, bands: usize) -> u64 {
+    let g = group(c.kind);
+    if bands == 0 {
+        return 0;
+    }
+    let down = rows(c).saturating_add(bands - 1) / bands;
+    let first = (c.across.saturating_mul(g.wide).saturating_add(2)).saturating_mul(down.saturating_mul(g.high).saturating_add(1)).saturating_mul(130);
+    let other = (c.across.saturating_add(2)).saturating_mul(down.saturating_add(1)).saturating_mul(130);
+    c.groups.saturating_mul(g.many).saturating_mul(128).saturating_add(first).saturating_add(other.saturating_mul(g.colors.saturating_sub(1))) as u64
+}
+
+/// The bytes of a picture.
+fn bytes<'a>(d: &'a [u8], at: usize, raw: usize) -> &'a [u8] {
+    if at <= d.len() && raw <= d.len() - at { &d[at..at + raw] } else { &d[0..0] }
+}
+
+/// How many pictures ago the same one was, or 0.
+fn same(d: &[u8], seen: &[(usize, usize)], c: &Picture) -> usize {
+    let new = bytes(d, c.at, c.raw);
+    for i in 0..seen.len() {
+        let (at, raw) = seen[seen.len() - 1 - i];
+        if raw == c.raw && bytes(d, at, raw)[..] == new[..] {
+            return i.saturating_add(1);
+        }
+    }
+    0
+}
+
+/// How the picture was written.
+fn put_way(out: &mut Vec<u8>, c: &Picture) {
+    let g = group(c.kind);
+    put_number(out, c.kind.saturating_add(c.passes.len().saturating_mul(7)) as u64);
+    put_number(out, c.groups as u64);
+    put_number(out, c.across as u64);
+    if c.passes.len() == 0 {
+        put_number(out, c.way.every as u64);
+        put_number(out, c.way.spare as u64);
+        put_number(out, c.way.first as u64);
+        put_number(out, c.way.others as u64);
+        put_number(out, if g.apart { c.way.first2 } else { 0 } as u64);
+        put_number(out, if g.apart { c.way.others2 } else { 0 } as u64);
+    } else {
+        put_number(out, c.cut.saturating_mul(2).saturating_add(c.cut2) as u64);
+        let mut at = c.at;
+        for q in &c.passes {
+            put_number(out, q.at.saturating_sub(at) as u64);
+            put_number(out, q.p.from.saturating_mul(64).saturating_add(q.p.to) as u64);
+            put_number(out, q.p.color.saturating_mul(2).saturating_add(if q.p.more { 1 } else { 0 }) as u64);
+            put_number(out, q.p.back as u64);
+            put_number(out, q.p.back2 as u64);
+            at = q.at.saturating_add(q.raw);
+        }
+    }
+    put_number(out, c.steps.0 as u64);
+    put_number(out, c.steps.1 as u64);
+}
+
+/// The steps so far before the picture, or none.
+fn steps(d: &[u8], at: usize, back: usize) -> &[u8] {
+    if 64 <= back && back <= at { bytes(d, at - back, 64) } else { &d[0..0] }
+}
+
+/// Its numbers, in bands. False if there are none that can be packed.
+fn put_numbers(out: &mut Vec<u8>, d: &[u8], c: &Picture, x: &[i16]) -> bool {
+    let g = group(c.kind);
+    let (count, down) = (bands(c), rows(c));
+    let (steps1, steps2) = (steps(d, c.at, c.steps.0), steps(d, c.at, c.steps.1));
+    let one = g.many.saturating_mul(64);
+    put_number(out, count as u64);
+    if c.across == 0 || c.across > 4096 || down > BLOCKS {
+        return false;
+    }
+    for b in 0..count {
+        let top = down.saturating_mul(b) / count;
+        let end = down.saturating_mul(b.saturating_add(1)) / count;
+        let from = top.saturating_mul(c.across);
+        let until = least(end.saturating_mul(c.across), c.groups);
+        let (i, j) = (from.saturating_mul(one), until.saturating_mul(one));
+        let many = until.saturating_sub(from);
+        let high = end.saturating_sub(top);
+        if i > j || j > x.len() || many > BLOCKS || high > BLOCKS {
+            return false;
+        }
+        let Some(s) = squares::packed(&g, c.across, high, many, steps1, steps2, &x[i..j]) else {
+            return false;
+        };
+        put_number(out, s.len() as u64);
+        join(out, &s);
+    }
+    count > 0
+}
+
+/// Takes the pictures out, if there are any that get smaller so. Restoring the data may take `most` bytes of memory.
+pub fn without(d: &[u8], most: u64) -> Option<Without> {
+    let mut w = Without { left: Vec::new(), notes: Vec::new(), count: 0, room: 0 };
+    let mut f = finder(d.len());
+    let mut seen: Vec<(usize, usize)> = Vec::new();
+    let mut from: usize = 0;
+    let mut done: usize = 0;
+    for _ in 0..d.len() {
+        let Some(c) = find(&mut f, d, from) else {
+            break;
+        };
+        from = c.at.saturating_add(c.raw);
+        let g = group(c.kind);
+        if c.groups > BLOCKS / (if g.many > 0 { g.many } else { 1 }) || c.at < done || from > d.len() || c.raw == 0 {
+            continue;
+        }
+        let ago = same(d, &seen, &c);
+        let room = if ago > 0 { 0 } else { takes(&c, bands(&c)) };
+        if room.saturating_add((d.len() as u64).saturating_mul(7)) > most {
+            continue; // what is left is held beside the data, and any path may take six times as much for it
+        }
+        let mut notes: Vec<u8> = Vec::new();
+        put_number(&mut notes, c.at.saturating_sub(done) as u64);
+        put_number(&mut notes, ago as u64);
+        if ago == 0 {
+            put_way(&mut notes, &c);
+            if !put_numbers(&mut notes, d, &c, f.numbers()) {
+                continue;
+            }
+        }
+        if notes.len().saturating_add(8) > c.raw - c.raw / 16 {
+            continue; // the usual way takes a twentieth off
+        }
+        join(&mut w.notes, &notes);
+        join(&mut w.left, bytes(d, done, c.at - done));
+        if ago == 0 {
+            let mut end = c.at;
+            for q in &c.passes {
+                join(&mut w.left, bytes(d, end, q.at.saturating_sub(end))); // what lies between them
+                end = q.at.saturating_add(q.raw);
+            }
+        }
+        done = from;
+        w.count = w.count.saturating_add(1);
+        w.room = if room > w.room { room } else { w.room };
+        seen.push((c.at, c.raw));
+    }
+    if w.count == 0 || done > d.len() {
+        return None;
+    }
+    join(&mut w.left, &d[done..d.len()]);
+    Some(w)
+}

@@ -1,0 +1,99 @@
+-- What a list of copies says, and what a block stands for with them.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs use Num, check_sum, follow, four, number, when
+from Rattle.choices.specs use Tree, bind, decoded, done
+from Rattle.copies.types use List as Copies, Stretch, gather-Part as Part, gather-View as View
+use Rattle.told.specs.Naming as naming
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
+from native.Bool use eqb, leb
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- the list
+
+abbrev pub fresh : List ℕ
+fresh = replicate 192 2048
+
+-- Three numbers for each copy, each with counters of its own.
+unfoldable pub one : List ℕ → Tree (Stretch × List ℕ)
+one p =
+    bind (naming.number 6 0 p)
+      (λ a. bind (naming.number 6 64 a.1) (λ b. bind (naming.number 6 128 b.1) (λ c. done (record { gap = a.0; past = b.0; turn = c.0 }, c.1))))
+
+-- n more behind those of `out`.
+unfoldable pub all : ℕ → List Stretch → List ℕ → Tree (List Stretch)
+all zero out p = done out
+all (suc n) out p = bind (one p) (λ r. all n (out ++ [ r.0 ]) r.1)
+
+unfoldable pub read : List ℕ → Option Copies
+read l =
+    let n = number l in
+    when (leb 1 n.v && (leb n.v 1048576 && leb 4 (length l - n.used)))
+      (follow (decoded (all n.v [] fresh) (drop (n.used + 4) l)) (λ some. Some (record { some = some; sum = four l n.used })))
+
+-- ---- what they do
+
+-- How far before a copy its source is, by how far that was for the last one.
+unfoldable pub further : ℕ → ℕ → ℕ
+further was turn = cond (eqb (turn % 2) 1) (was - (turn / 2 + 1)) (min (was + turn / 2) (2 ^ 64 - 1))
+
+unfoldable pub folded : ℕ → ℕ → ℕ
+folded sum more = bit_xor ((sum * 128 % 4294967296 + sum / 33554432) % 4294967296 * 2654435761 % 4294967296) more
+
+unfoldable pub summed : ℕ → List ℕ → ℕ
+summed sum x = folded sum (check_sum x)
+
+-- `left` bytes more behind `out`, each the one that stands `apart` before it, up to 64 KB at a time; and a checksum of them.
+unfoldable pub grown : ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ
+grown zero out apart left sum = (out, sum)
+grown (suc f) out apart left sum =
+    cond (eqb left 0) (out, sum)
+      (let x = take (min left (min apart 65536)) (drop (length out - apart) out) in grown f (out ++ x) apart (left - min left (min apart 65536)) (summed sum x))
+
+-- The file so far, what the block holds that isn't there yet, how far before the last copy its source was, how many bytes the block stands for that aren't there yet, and the checksum of what was copied.
+pub record Laid : Type 0 where
+  pub out : List ℕ
+  pub held : List ℕ
+  pub was : ℕ
+  pub left : ℕ
+  pub sum : ℕ
+
+-- The bytes in front of a copy, and then the copy.
+unfoldable pub step : Stretch → Laid → Option Laid
+step c s =
+    let out = s.out ++ take c.gap s.held in
+    let apart = further s.was c.turn in
+    when (leb c.gap (length s.held) && (leb (c.gap + (c.past + 1)) s.left && (leb 4096 apart && leb apart (length out))))
+      (let g = grown (c.past + 1) out apart (c.past + 1) 0 in
+        Some (record { out = g.0; held = drop c.gap s.held; was = apart; left = s.left - (c.gap + (c.past + 1)); sum = folded s.sum g.1 }))
+
+unfoldable pub steps : List Stretch → Laid → Option Laid
+steps [] s = Some s
+steps (c ∷ cs) s = follow (step c s) (steps cs)
+
+abbrev pub begins : List ℕ → ℕ → List ℕ → Laid
+begins out span d = record { out = out; held = d; was = 0; left = span; sum = 0 }
+
+unfoldable pub closes : ℕ → Laid → Option (List ℕ)
+closes sum s = when (eqb s.left (length s.held) && eqb s.sum sum) (Some (s.out ++ s.held))
+
+-- The file so far, and behind it what a block stands for: `span` bytes, of which it holds d itself.
+unfoldable pub laid : Copies → List ℕ → ℕ → List ℕ → Option (List ℕ)
+laid l out span d = follow (steps l.some (begins out span d)) (closes l.sum)
+
+-- ---- while a file is packed
+
+-- That what is in memory is a part of the file.
+abbrev pub Seen : List ℕ → View → Type 0
+Seen file v = (v.w ≡ take (length v.w) (drop v.at file)) × (v.at + length v.w ≤ length file)
+
+-- That p gives the next part of the file back.
+pub record Whole (file : List ℕ) (begin : ℕ) (p : Part) : Type 0 where
+  pub back : laid p.list (take begin file) (p.end - begin) p.kept ≡ Some (take p.end file)
+  pub on : begin < length file → begin < p.end
+  pub over : begin ≤ p.end
+  pub within : p.end ≤ length file
+  pub few : length p.kept ≤ 33554432

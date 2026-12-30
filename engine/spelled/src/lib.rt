@@ -5,15 +5,21 @@
 //! the bytes were packed by themselves. So was text of 16 bits a character, as UTF-8. Notes say where each run stood and how it was written: what stands between two symbols
 //! and between two lines, and how long the lines are.
 
+mod broad;
+mod sight;
+mod write;
+
 use blocks::join;
 use choices::Source;
 use headers::within;
 use lists::at8;
+use mirror::Side;
 use reading::{next, taken};
-use streams::reads::{flag, number};
-use streams::Notes;
+use streams::{flag, number, Notes};
+pub use write::{taken as apart, Taken};
 
-ghost { from Rattle.choices.specs use Reads, place };
+ghost { from Rattle.choices.specs use place };
+ghost { from Rattle.wishes.specs use Reading };
 ghost { from native.List use drop, length };
 
 /// How a run is written.
@@ -35,16 +41,17 @@ pub struct Run {
     pub more: u64, // and in all others
 }
 
-// ---- notes
+// ---- notes, for reading and for writing. A reader takes what the notes say, whatever `want` is. A writer notes that, and gets it back.
 
-fn letters(s: &mut Source<'_>, m: &mut Notes, k: u64) -> Vec<u8>
-    ensures { Reads (specs.letters k [] m.old) s.old s.new (result, m.new) }
+fn letters<S: Side>(s: &mut S, m: &mut Notes, k: u64, want: &[u8]) -> Vec<u8>
+    ensures { Reading S-Side.writes (specs.letters k [] m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let mut all = Vec::new();
     let mut f = k;
     while f > 0 {
         f -= 1;
-        all.push((number(s, m, 4) % 256) as u8);
+        let v = at8(want, all.len()) as u64;
+        all.push((number(s, m, 4, v) % 256) as u8);
     }
     all
 }
@@ -65,57 +72,66 @@ fn unsound() -> Style
 }
 
 /// Another style than the last one, once its numbers are known.
-fn other(s: &mut Source<'_>, m: &mut Notes, kind: u64, between: u64, line: u64, width: u64) -> Style
-    ensures { Reads (specs.other kind between line width m.old) s.old s.new (result, m.new) }
+fn other<S: Side>(s: &mut S, m: &mut Notes, kind: u64, between: u64, line: u64, width: u64, want: &Style) -> Style
+    ensures { Reading S-Side.writes (specs.other kind between line width m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     if kind > 4 || between > 8 || line > 48 {
         return unsound();
     }
-    let between = letters(s, m, between);
-    let line = letters(s, m, line);
+    let between = letters(s, m, between, &want.between);
+    let line = letters(s, m, line, &want.line);
     Style { kind, between, line, width, sound: true }
 }
 
-/// The same as the last one, or another.
-fn styled(s: &mut Source<'_>, m: &mut Notes, was: &Style) -> Style
-    ensures { Reads (specs.styled was.now m.old) s.old s.new (result, m.new) }
-{
-    if flag(s, m, 0) {
-        return Style { kind: was.kind, between: copy(&was.between), line: copy(&was.line), width: was.width, sound: was.sound };
-    }
-    let kind = number(s, m, 1) % 4294967296; // C keeps 32 bits of these three
-    let between = number(s, m, 2) % 4294967296;
-    let line = number(s, m, 2) % 4294967296;
-    let width = number(s, m, 3);
-    other(s, m, kind, between, line, width)
+fn same(a: &Style, b: &Style) -> bool {
+    a.kind == b.kind && a.width == b.width && a.between[..] == b.between[..] && a.line[..] == b.line[..]
 }
 
-fn first_line(s: &mut Source<'_>, m: &mut Notes, width: u64) -> u64
-    ensures { Reads (specs.first_line width m.old) s.old s.new (result, m.new) }
+/// The same as the last one, or another.
+fn styled<S: Side>(s: &mut S, m: &mut Notes, was: &Style, want: &Style) -> Style
+    ensures { Reading S-Side.writes (specs.styled was.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
-    if flag(s, m, 2) { width } else { number(s, m, 5) }
+    if flag(s, m, 0, same(was, want)) {
+        return Style { kind: was.kind, between: copy(&was.between), line: copy(&was.line), width: was.width, sound: was.sound };
+    }
+    let kind = number(s, m, 1, want.kind) % 4294967296; // C keeps 32 bits of these three
+    let between = number(s, m, 2, want.between.len() as u64) % 4294967296;
+    let line = number(s, m, 2, want.line.len() as u64) % 4294967296;
+    let width = number(s, m, 3, want.width);
+    other(s, m, kind, between, line, width, want)
+}
+
+fn first_line<S: Side>(s: &mut S, m: &mut Notes, width: u64, want: u64) -> u64
+    ensures { Reading S-Side.writes (specs.first_line width m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    if flag(s, m, 2, want == width) { width } else { number(s, m, 5, want) }
 }
 
 /// How many symbols the first line has, and how many follow in others.
-fn extent(s: &mut Source<'_>, m: &mut Notes, width: u64) -> (u64, u64)
-    ensures { Reads (specs.extent width m.old) s.old s.new (result, m.new) }
+fn extent<S: Side>(s: &mut S, m: &mut Notes, width: u64, want: &Run) -> (u64, u64)
+    ensures { Reading S-Side.writes (specs.extent width m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
-    if flag(s, m, 1) {
-        let first = first_line(s, m, width);
-        let more = number(s, m, 6);
+    if flag(s, m, 1, want.style.line.len() > 0) {
+        let first = first_line(s, m, width, want.first);
+        let more = number(s, m, 6, want.more);
         (first, more)
     } else {
-        (number(s, m, 7), 0)
+        (number(s, m, 7, want.first), 0)
     }
 }
 
-fn run(s: &mut Source<'_>, m: &mut Notes, was: &Style) -> Run
-    ensures { Reads (specs.run was.now m.old) s.old s.new (result, m.new) }
+fn run<S: Side>(s: &mut S, m: &mut Notes, was: &Style, want: &Run) -> Run
+    ensures { Reading S-Side.writes (specs.run was.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
-    let gap = number(s, m, 0);
-    let style = styled(s, m, was);
-    let (first, more) = extent(s, m, style.width);
+    let gap = number(s, m, 0, want.gap);
+    let style = styled(s, m, was, &want.style);
+    let (first, more) = extent(s, m, style.width, want);
     Run { gap, style, first, more }
+}
+
+/// What a reader asks for.
+fn nothing() -> Run {
+    Run { gap: 0, style: unsound(), first: 0, more: 0 }
 }
 
 // ---- symbols
@@ -387,12 +403,13 @@ fn runs(s: &mut Source<'_>, m: &mut Notes, w: &mut Now, parts: &Parts, count: u6
     ensures { (place s.new, m.new, w.new) ≡ specs.runs count parts.now n (place s.old) m.old w.old }
 {
     let mut k = count;
+    let want = nothing();
     while k > 0 {
         k -= 1;
         if !w.fine {
             return;
         }
-        let t = run(s, m, &w.was);
+        let t = run(s, m, &w.was, &want);
         gap(w, &parts.rest, t.gap, n);
         if w.fine {
             placed(w, t, parts, n);

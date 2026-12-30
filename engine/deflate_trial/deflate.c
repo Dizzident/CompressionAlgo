@@ -364,6 +364,12 @@ static void make_rows(Buf *all) {
     case_(all, 6, &b);
     free(b.p);
 }
+// In the next version of the C code the caller also says which bytes have to stay. Here none do.
+typedef int64_t Walk13(FdNotes *, Coder *, const uint8_t *, int64_t, uint8_t *, int64_t, const FdStream *, int64_t, const FdIndex *, FdRule *, int, FdHole **, int64_t *);
+typedef int64_t Walk15(FdNotes *, Coder *, const uint8_t *, int64_t, uint8_t *, int64_t, const FdStream *, int64_t, const FdIndex *, FdRule *, int, const int64_t *, int64_t, FdHole **, int64_t *);
+static int64_t walked(FdNotes *m, Coder *c, const uint8_t *in, int64_t have, uint8_t *out, int64_t n, const FdStream *s, int64_t ns, const FdIndex *x, FdRule *rules, int nr, FdHole **holes, int64_t *nh) {
+    return _Generic(&fd_walk, Walk13 *: ((Walk13 *)(void *)fd_walk)(m, c, in, have, out, n, s, ns, x, rules, nr, holes, nh), default: ((Walk15 *)(void *)fd_walk)(m, c, in, have, out, n, s, ns, x, rules, nr, NULL, 0, holes, nh));
+}
 // The bytes between streams, with numbers in them that follow from the streams, behind marks that also stand elsewhere. As it is stored: how many bytes, the room for the holes, the
 // rules, what is left of the bytes, and the notes. And the same with something else in it.
 static void make_holes(Buf *all) {
@@ -397,7 +403,7 @@ static void make_holes(Buf *all) {
     Coder c = {0};
     coder_init_enc(&c, d.n + 65536);
     uint8_t *const less = malloc((size_t)d.n + 32);
-    const int64_t left = fd_walk(&m, &c, d.p, d.n, less, d.n, st, ns, &x, rule, rules, NULL, NULL), size = coder_finish(&c);
+    const int64_t left = walked(&m, &c, d.p, d.n, less, d.n, st, ns, &x, rule, rules, NULL, NULL), size = coder_finish(&c);
     Buf b = {0};
     w4(&b, (uint32_t)d.n); w4(&b, below(6) ? 1 << 30 : (uint32_t)below(24 * ns));
     put(&b, &(uint8_t){(uint8_t)rules}, 1);
@@ -440,7 +446,7 @@ static void holes(const uint8_t *p, int64_t size, Buf *out) {
     jmp_buf fault;
     if (setjmp(fault)) { g_fault = NULL; put(out, &no, 1); return; }
     g_fault = &fault;
-    fd_walk(&m, &c, part, left, all, n, NULL, INT32_MAX, NULL, rule, (int)rules, &hole, &nh);
+    walked(&m, &c, part, left, all, n, NULL, INT32_MAX, NULL, rule, (int)rules, &hole, &nh);
     g_fault = NULL;
     put(out, &yes, 1); put(out, all, (size_t)n);
     for (int64_t h = 0; h < nh; h++) { w4(out, (uint32_t)hole[h].at); w4(out, (uint32_t)hole[h].stream); w4(out, (uint32_t)hole[h].rule); }

@@ -1,26 +1,22 @@
-//! Data that holds packed streams, taken apart by `found`: what stands between the streams, their texts and the pictures among these are packed each by itself, and may hold streams again.
+//! Data that holds packed streams, taken apart by `found`, or blocks of bzip2, by `unsorted`: what stands between the streams, their texts and the pictures among these are packed each by itself, and may hold streams again.
 //! Nothing is promised here. `tried` restores what comes out and compares.
 
 use blocks::{join, put_four, put_number};
-use found::{find, Closed, Found, Picture};
-use super::{as_bytes, find_rows, layered, lines, numbers, picture, repeated, rows, sorts, stored};
-
-/// What data was packed to, and how much memory a path in it may ask for, besides the data itself.
-#[derive(Drop)]
-pub struct Part {
-    pub inside: Vec<u8>,
-    pub room: u64,
-}
+use found::{find, Closed, Found, Looked, Picture, MOST};
+use mosaics::Without;
+use unsorted::Loose;
+use super::{as_bytes, as_letters, beside, columned, find_rows, layered, lines, numbers, picture, pictureless, pictures_of, records, repeated, rows, sorts, spelled_front, stored, told, Part};
 
 fn put_stream(out: &mut Vec<u8>, s: &[u8]) {
     put_number(out, s.len() as u64);
     join(out, s);
 }
 
-/// A part as it is, without its repeats, sorted or foretold, or as numbers or pixels.
-fn plainly(d: &[u8], jobs: usize) -> Part {
+/// A part as it is, without its repeats, sorted or foretold, or as numbers or pixels. It asks for up to `most` bytes of memory, or six times the data. `depth` is as in `rewritten::rewrite`.
+fn plainly(d: &[u8], jobs: usize, most: u64, depth: u32) -> Part {
     let mut best = stored(d);
-    let mut room = (d.len() as u64).saturating_mul(6);
+    let least = (d.len() as u64).saturating_mul(6);
+    let mut room = least;
     let mut tries = true;
     if d.len() < 2147483648 {
         let x = repeated(d);
@@ -32,32 +28,158 @@ fn plainly(d: &[u8], jobs: usize) -> Part {
             if let Some(x) = lines(d, best.len(), jobs) {
                 best = x;
             }
-            if let Some(x) = layered(d, jobs) {
+            if let Some(x) = layered(d, jobs, most, depth) {
                 if x.inside.len() < best.len() {
                     tries = !x.sure;
                     room = x.room;
                     best = x.inside;
                 }
             }
-        }
-        if tries {
-            if let Some(x) = as_bytes(d, false, jobs) {
-                if x.len() < best.len() {
-                    best = x;
+            if let Some(x) = told(d, most) {
+                if x.inside.len() < best.len() {
+                    best = x.inside;
+                    room = if x.room > least { x.room } else { least };
                 }
             }
+        }
+        if tries {
+            if let Some(x) = as_bytes(d, false, jobs, most) {
+                if x.inside.len() < best.len() {
+                    best = x.inside;
+                    room = if x.room > least { x.room } else { least };
+                }
+            }
+            if let Some(x) = columned(d, jobs) {
+                if x.inside.len() < best.len() {
+                    best = x.inside;
+                    room = least;
+                }
+            }
+            let size = best.len();
             best = numbers(d, best, jobs);
+            room = if best.len() < size { least } else { room };
+            if depth < 2 {
+                if let Some(x) = records(d, jobs, most) {
+                    if x.inside.len() < best.len() {
+                        best = x.inside;
+                        room = x.room;
+                    }
+                }
+            }
         }
     }
-    if d.len() <= 33554432 {
+    if d.len() <= 67108864 {
         if let Some(l) = find_rows(d) {
             let x = rows(l, d);
             if x.len() < best.len() {
                 best = x;
+                room = least;
+            }
+        }
+        if let Some(x) = as_letters(d) {
+            if x.len() < best.len() {
+                best = x;
+                room = least;
             }
         }
     }
     Part { inside: best, room }
+}
+
+/// Up to this length, text that spells out bytes is packed both ways. In longer text it nearly always pays to take them out.
+const SHORT: usize = 262144;
+
+/// Whether n bytes of text that spells out bytes may be smaller as they are, if the parts were packed to so many bytes.
+pub fn doubtful(x: &spelled::Taken, packed: usize, n: usize) -> bool {
+    n <= SHORT || x.short || x.broad && x.notes.len().saturating_mul(100) > packed
+}
+
+/// The parts of text that spells out bytes, or of text of 16 bits a character, each packed as if it stood in nothing, where `times` of these may still stand one in the other. Says too whether the
+/// data as it is may be smaller.
+fn unspelled(d: &[u8], jobs: usize, most: u64, times: u32) -> (Option<Part>, bool) {
+    let Some(x) = spelled::apart(d) else {
+        return (None, true);
+    };
+    let mut w = Whole { out: spelled_front(&x), held: 0, most: 0 };
+    for part in [&x.rest, &x.bytes, &x.text] {
+        let held = w.held.saturating_add(part.len() as u64);
+        let left = most.saturating_sub(held);
+        if part.len() as u64 > left / 6 {
+            return (None, true);
+        }
+        let y = if part.len() == 0 { Part { inside: Vec::new(), room: 0 } } else { alone(part, jobs, left, times) };
+        more(&mut w, part, y);
+    }
+    let doubt = doubtful(&x, w.out.len(), d.len());
+    (Some(ended(w, d.len())), doubt)
+}
+
+/// So long a piece of a text tells whether it is smaller without such digits.
+const PIECE: usize = 131072;
+
+/// Whether text with decimals that a program printed from floats gets smaller without the digits that say nothing, by a piece from its middle. Where a sum of decimals was printed, as in
+/// -2.4599999999999995, many numbers need a mark for that, and these can take more than the digits.
+pub fn shortens(d: &[u8], jobs: usize, most: u64, depth: u32) -> bool {
+    let from = d.len().saturating_sub(PIECE) / 2;
+    let piece = if d.len() - from > PIECE { &d[from..from + PIECE] } else { &d[from..] };
+    match decimals::shortened(piece) {
+        None => true,
+        Some(x) => plainly(&x.text, jobs, most, depth).inside.len().saturating_add(x.front.len()) < plainly(piece, jobs, most, depth).inside.len(),
+    }
+}
+
+/// Text with decimals that a program printed from floats, without the digits that say nothing.
+fn shorter(d: &[u8], jobs: usize, most: u64, depth: u32) -> Option<Part> {
+    let x = decimals::shortened(d)?;
+    if !shortens(d, jobs, most, depth) {
+        return None;
+    }
+    let n = x.text.len() as u64;
+    let left = most.saturating_sub(n);
+    if n > left / 6 {
+        return None;
+    }
+    let y = plainly(&x.text, jobs, left, depth);
+    let mut out = x.front;
+    join(&mut out, &y.inside);
+    Some(ended(Whole { out, held: n, most: y.room }, d.len()))
+}
+
+/// Text by the ways that change what it spells or how it does that, if one of them fits, and whether other ways may be better still.
+fn retold(d: &[u8], jobs: usize, most: u64, depth: u32, times: u32) -> (Option<Part>, bool) {
+    if times > 0 {
+        let (x, doubt) = unspelled(d, jobs, most, times - 1);
+        if x.is_some() {
+            return (x, doubt);
+        }
+    }
+    (shorter(d, jobs, most, depth), false)
+}
+
+/// The smaller one of two ways, if there are two.
+fn lesser(x: Option<Part>, y: Part) -> Part {
+    match x {
+        Some(x) => if x.inside.len() < y.inside.len() { x } else { y },
+        None => y,
+    }
+}
+
+/// Data within a stream, or what stood between streams, that holds none itself.
+fn within(d: &[u8], jobs: usize, most: u64, times: u32) -> Part {
+    let (x, doubt) = retold(d, jobs, most, 1, times);
+    let y = if doubt || x.is_none() { plainly(d, jobs, most, 1) } else { Part { inside: stored(d), room: 0 } };
+    lesser(x, y)
+}
+
+/// Data as if it stood in nothing, which may hold pictures of cosines.
+fn alone(d: &[u8], jobs: usize, most: u64, times: u32) -> Part {
+    match pictures_of(d, most) {
+        None => between(d, jobs, most, times, true),
+        Some(x) => {
+            let y = between(&x.left, jobs, beside(&x, most), times, true);
+            without_these(d, &x, y)
+        }
+    }
 }
 
 /// The rules for numbers that follow from the streams, and where these are.
@@ -128,10 +250,30 @@ fn begun(x: &Found) -> Whole {
     Whole { out: front(x), held: some.saturating_add(gaps), most: 0 }
 }
 
+/// What is left of `most` for a part, when all is held that `ended` counts.
+fn left(x: &Found, w: &Whole, most: u64) -> u64 {
+    let mut held = w.held.saturating_add(rest(x).len() as u64).saturating_add(x.texts.len() as u64).saturating_add(x.symbols.len() as u64);
+    'held: for p in &x.drawn {
+        held = held.saturating_add(p.pixels.len() as u64);
+    }
+    most.saturating_sub(held)
+}
+
 fn ended(w: Whole, n: usize) -> Part {
     let own = (n as u64).saturating_mul(6);
     let room = w.held.saturating_add(w.most);
     Part { inside: w.out, room: if room < own { own } else { room } }
+}
+
+/// Whether each part can have as much memory as any path may take for it, if all of them are held.
+fn enough(x: &Found, most: u64) -> bool {
+    let mut long = rest(x).len();
+    long = if x.texts.len() > long { x.texts.len() } else { long };
+    long = if x.symbols.len() > long { x.symbols.len() } else { long };
+    'long: for p in &x.drawn {
+        long = if p.pixels.len() > long { p.pixels.len() } else { long };
+    }
+    long as u64 <= most / 6
 }
 
 /// What stands between the streams.
@@ -142,28 +284,117 @@ fn rest(x: &Found) -> &[u8] {
     }
 }
 
-/// A part of the data, which may hold streams itself. Those in the parts of that one stay as they are.
-fn part(d: &[u8], jobs: usize) -> Part {
-    let x = match find(d) {
-        None => return plainly(d, jobs),
+/// Whether the restorer has the memory for as much text as the streams in d may have, in up to `most` bytes.
+fn fits(d: &[u8], most: u64) -> bool {
+    (d.len() as u64).saturating_mul(6).saturating_add(MOST as u64 + 4096) <= most
+}
+
+/// What was seen in data that was packed before: blocks of bzip2, or if there are none, streams, if somebody has looked for these.
+#[derive(Drop)]
+pub struct Sight {
+    pub blocks: Option<Loose>,
+    pub streams: Option<Looked>,
+}
+
+/// What the restorer holds of blocks of bzip2 while it packs them: one at a time, and some notes about each and about each run of them.
+fn own(x: &Loose) -> u64 {
+    bzip::WORK.saturating_add(x.found.saturating_mul(bzip::RUN)).saturating_add((x.want.len() as u64).saturating_mul(bzip::PIECE))
+}
+
+/// The notes about the blocks of bzip2 in d, and how much memory its three parts may ask for, if there is enough.
+fn noted(d: &[u8], x: &Loose, most: u64) -> Option<(Vec<u8>, u64)> {
+    let p = &x.parts;
+    let left = most.saturating_sub(p.rest.len() as u64).saturating_sub(p.texts.len() as u64).saturating_sub(p.tables.len() as u64);
+    if own(x) > left || p.texts.len() as u64 > left / 6 || x.end != d.len() {
+        return None;
+    }
+    let notes = bzip::packed(d, &x.want, x.found, p, own(x))?;
+    Some((notes, left))
+}
+
+/// The data without its blocks of bzip2, if it is smaller so: these notes, and to what the parts were packed.
+fn resorted(d: &[u8], x: &Loose, notes: &[u8], rest: Part, texts: Part, tables: Part) -> Option<Part> {
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 28);
+    put_number(&mut out, x.found);
+    put_stream(&mut out, notes);
+    let mut w = Whole { out, held: 0, most: own(x) };
+    more(&mut w, &x.parts.rest, rest);
+    more(&mut w, &x.parts.texts, texts);
+    more(&mut w, &x.parts.tables, tables);
+    let y = ended(w, d.len());
+    if y.inside.len() <= d.len() { Some(y) } else { None }
+}
+
+/// The same for a part of the data. The streams in the texts stay as they are.
+fn sorted_again(d: &[u8], jobs: usize, most: u64, times: u32) -> Option<Part> {
+    if !fits(d, most) {
+        return None;
+    }
+    let x = unsorted::find(d, false)?;
+    let (notes, left) = noted(d, &x, most)?;
+    let p = &x.parts;
+    let rest = opened(&p.rest, jobs, left, times);
+    resorted(d, &x, &notes, rest, plainly(&p.texts, jobs, left, 2), plainly(&p.tables, jobs, left, 2))
+}
+
+/// A part without pictures, which may hold blocks of bzip2 and streams.
+fn unpacked(d: &[u8], jobs: usize, most: u64, times: u32) -> Part {
+    match sorted_again(d, jobs, most, times) {
+        Some(x) => x,
+        None => opened(d, jobs, most, times),
+    }
+}
+
+/// A part of the data, which may hold pictures of cosines, blocks of bzip2 and streams itself.
+fn part(d: &[u8], jobs: usize, most: u64, times: u32) -> Part {
+    match pictures_of(d, most) {
+        None => unpacked(d, jobs, most, times),
+        Some(x) => {
+            let y = unpacked(&x.left, jobs, beside(&x, most), times);
+            without_these(d, &x, y)
+        }
+    }
+}
+
+/// The data with these pictures of cosines taken out, and to what the rest was packed.
+fn without_these(d: &[u8], x: &Without, y: Part) -> Part {
+    let own = (d.len() as u64).saturating_mul(6);
+    let room = (x.left.len() as u64).saturating_add(if y.room > x.room { y.room } else { x.room });
+    Part { inside: pictureless(x, &y.inside), room: if room < own { own } else { room } }
+}
+
+/// The same without pictures. The streams in the parts of what it holds stay as they are. What stood between them is packed as deep as d.
+fn opened(d: &[u8], jobs: usize, most: u64, times: u32) -> Part {
+    let x = match if fits(d, most) { find(d) } else { None } {
+        None => return within(d, jobs, most, times),
         Some(x) => x,
     };
     let mut w = begun(&x);
-    more(&mut w, rest(&x), plainly(rest(&x), jobs));
-    more(&mut w, &x.texts, plainly(&x.texts, jobs));
-    more(&mut w, &x.symbols, plainly(&x.symbols, jobs));
-    'inner: for p in &x.drawn {
-        more(&mut w, &p.pixels, plainly(&p.pixels, jobs));
+    let all = most;
+    let most = left(&x, &w, most);
+    if !enough(&x, most) {
+        return within(d, jobs, all, times);
     }
-    let own = ended(w, d.len());
-    let same = repeated(d);
-    if same.len() < own.inside.len() { Part { inside: same, room: (d.len() as u64).saturating_mul(6) } } else { own }
+    more(&mut w, rest(&x), within(rest(&x), jobs, most, times));
+    more(&mut w, &x.texts, plainly(&x.texts, jobs, most, 2));
+    more(&mut w, &x.symbols, plainly(&x.symbols, jobs, most, 2));
+    'inner: for p in &x.drawn {
+        more(&mut w, &p.pixels, drawn(p, plainly(&p.pixels, jobs, most, 2), jobs));
+    }
+    unless_repeated(d, ended(w, d.len()))
 }
 
-/// A picture that was taken out of the texts. Where a pixel takes 1 to 4 bytes, each of them is most often a sample.
-fn drawn(p: &Picture, jobs: usize) -> Part {
+/// What d was packed to, or d without its repeats, if that is smaller. It is where something with many streams in it is there twice.
+fn unless_repeated(d: &[u8], x: Part) -> Part {
+    let same = repeated(d);
+    if same.len() < x.inside.len() { Part { inside: same, room: (d.len() as u64).saturating_mul(6) } } else { x }
+}
+
+/// A picture that was taken out of the texts, if `best` is how its bytes are packed. Where a pixel takes 1 to 4 bytes, each of them is most often a sample.
+fn drawn(p: &Picture, best: Part, jobs: usize) -> Part {
     let d = &p.pixels;
-    let mut best = part(d, jobs);
+    let mut best = best;
     if 0 < p.shape.pixel && p.shape.pixel <= 4 {
         if let Some(s) = pictured::shaped(d.len(), p.shape.wide / p.shape.pixel, p.shape.pixel, 1, 0) {
             if let Some(x) = picture(d, Some(s), best.inside.len(), jobs) {
@@ -174,15 +405,62 @@ fn drawn(p: &Picture, jobs: usize) -> Part {
     best
 }
 
-/// The data with its streams unpacked, if it holds any.
-pub fn whole(d: &[u8], jobs: usize) -> Option<Part> {
-    let x = find(d)?;
+/// The data with its streams unpacked, whose texts may hold more of them, if it holds any. `seen` are those, if somebody has looked.
+fn streamless(d: &[u8], jobs: usize, most: u64, times: u32, seen: Option<Looked>) -> Option<Part> {
+    if !fits(d, most) {
+        return None;
+    }
+    let x = match seen {
+        Some(l) => l.found?,
+        None => find(d)?,
+    };
     let mut w = begun(&x);
-    more(&mut w, rest(&x), part(rest(&x), jobs));
-    more(&mut w, &x.texts, part(&x.texts, jobs));
-    more(&mut w, &x.symbols, part(&x.symbols, jobs));
+    let most = left(&x, &w, most);
+    if !enough(&x, most) {
+        return None;
+    }
+    more(&mut w, rest(&x), part(rest(&x), jobs, most, times));
+    more(&mut w, &x.texts, part(&x.texts, jobs, most, times));
+    more(&mut w, &x.symbols, part(&x.symbols, jobs, most, times));
     'outer: for p in &x.drawn {
-        more(&mut w, &p.pixels, drawn(p, jobs));
+        more(&mut w, &p.pixels, drawn(p, opened(&p.pixels, jobs, most, 0), jobs));
     }
     Some(ended(w, d.len()))
+}
+
+/// What a text spells out, packed as if it stood in nothing, or what lies between blocks of bzip2, where `blocks` is false: it holds no more of these.
+fn between(d: &[u8], jobs: usize, most: u64, times: u32, blocks: bool) -> Part {
+    let (x, doubt) = retold(d, jobs, most, 0, times);
+    if !doubt {
+        if let Some(x) = x {
+            return lesser(Some(x), Part { inside: stored(d), room: 0 });
+        }
+    }
+    let y = match if blocks { whole(d, jobs, most, times, None) } else { streamless(d, jobs, most, times, None) } {
+        Some(x) => if x.inside.len() <= d.len() { unless_repeated(d, x) } else { plainly(d, jobs, most, 0) },
+        None => plainly(d, jobs, most, 0),
+    };
+    lesser(x, y)
+}
+
+/// The data with its blocks of bzip2 or its streams unpacked, if it holds any, in up to `most` bytes of memory. `seen` are those, if somebody has looked, and so many times text may still spell out
+/// other text in it.
+pub fn whole(d: &[u8], jobs: usize, most: u64, times: u32, seen: Option<Sight>) -> Option<Part> {
+    if !fits(d, most) {
+        return None;
+    }
+    let Sight { blocks, streams } = match seen {
+        Some(s) => s,
+        None => Sight { blocks: unsorted::find(d, false), streams: None },
+    };
+    if let Some(x) = blocks {
+        if let Some((notes, left)) = noted(d, &x, most) {
+            let p = &x.parts;
+            let rest = between(&p.rest, jobs, left, times, false);
+            if let Some(y) = resorted(d, &x, &notes, rest, part(&p.texts, jobs, left, times), plainly(&p.tables, jobs, left, 1)) {
+                return Some(y);
+            }
+        }
+    }
+    streamless(d, jobs, most, times, streams)
 }

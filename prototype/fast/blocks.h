@@ -1,8 +1,10 @@
 // blocks.h: files of any size. A large file is cut into blocks, and each is packed by itself, as a small file is. So the memory that it takes depends on the size of the blocks and on how
 // many are packed at once, and not on the file. Blocks are read, packed and written while others still are, and each has its own checksum.
 //
-// The format: "FSTB", the file's length and the number of blocks; for each block its packed length, how many MiB of memory restoring it takes, and the block, as after the "FST5" of a
-// small file: length, checksum, data; and at the end a checksum of all their checksums, in order, and then of all these numbers of MiB. A file that is one block is packed as "FST5", as ever.
+// The format: "FSTB" and the file's length; for each block its packed length, how many MiB of memory restoring it takes, how long its list of copies is (far.h), and the block, as after the
+// "FST5" of a small file: length, checksum, data. If it has a list, that comes before the block, after the length of the part of the file that both make up and the list's checksum. After the
+// last block there is a 0, and a checksum of four numbers for each block: its checksum, the MiB, and the length of that part and the list's checksum, or two zeros. A file that is one block is
+// packed as "FST5", as ever.
 //
 // The blocks are all as long as each other, up to a byte. But where a file holds video, they begin where frames do, and they are longer, since each has to begin with a frame that is coded alone.
 //
@@ -173,7 +175,7 @@ static int fb_create(FbOut *o, const char *to, int64_t part) {
     atexit(fb_drop);
     signal(SIGINT, fb_stop); signal(SIGTERM, fb_stop); signal(SIGHUP, fb_stop); signal(SIGABRT, fb_stop); signal(SIGPIPE, fb_stop);
     if (part) { fb_part = name; return fb_next(o); }
-    o->fd = open(name, O_WRONLY | O_CREAT | O_EXCL, there ? st.st_mode & 0777 : 0666);
+    o->fd = open(name, O_RDWR | O_CREAT | O_EXCL, there ? st.st_mode & 0777 : 0666);
     if (o->fd < 0) { free(name); return 0; }
     fb_part = name;
     return 1;
@@ -243,8 +245,10 @@ static int fb_finish(FbOut *o, int ok) {                 // -1: the check failed
     return ok;
 }
 
+#include "far.h"
 // Blocks come in any order, and are written in theirs. Those that are too far ahead wait before they begin, so that not many are held.
-typedef struct { pthread_mutex_t lock; pthread_cond_t moved; Buf *held; int64_t next, room; FbOut *to; int bad, why; MiPlace **place; } FbQueue;
+typedef struct { MiPlace p; uint8_t *in; int64_t n; } FbPlace;             // a block, and where a stream goes on in it
+typedef struct { pthread_mutex_t lock; pthread_cond_t moved; Buf *held; int64_t next, room; FbOut *to; int bad, why; FbPlace **place; FrList *lists; int copying; } FbQueue;
 static int fb_turn(FbQueue *q, int64_t k) {              // may block k begin?
     pthread_mutex_lock(&q->lock);
     while (k >= q->next + q->room && !q->bad) pthread_cond_wait(&q->moved, &q->lock);
@@ -261,14 +265,16 @@ static void fb_fail(FbQueue *q, int fault) {             // the first fault coun
     room_off();
 }
 // Where a stream goes on in block k, for packing. It depends on where one goes on in the block before, so that is found first; packing doesn't wait for more than that.
-static void fb_done(FbQueue *q, MiPlace *p) {            // the block itself and the one behind it use it
+static void fb_done(FbQueue *q, FbPlace *p) {            // the block itself and the one behind it use it
     pthread_mutex_lock(&q->lock);
-    const int gone = --p->users == 0;
+    const int gone = --p->p.users == 0;
     pthread_mutex_unlock(&q->lock);
-    if (gone) free(p);
+    if (gone) { free(p->in); free(p); }
 }
-static MiPlace *fb_place(FbQueue *q, const FbIn *f, const uint8_t *in, int64_t m, int64_t at, int64_t before, int64_t k) {
-    MiPlace *const p = got(malloc(sizeof *p)), *last = NULL;
+static FbPlace *fb_place(FbQueue *q, uint8_t *in, int64_t m, int64_t k) {
+    FbPlace *const b = got(malloc(sizeof *b)), *last = NULL;
+    MiPlace *const p = &b->p;
+    b->in = in; b->n = m;
     p->bit = mi_find(in, m); p->have = -1; p->users = 2;
     if (k) {
         pthread_mutex_lock(&q->lock);
@@ -277,17 +283,41 @@ static MiPlace *fb_place(FbQueue *q, const FbIn *f, const uint8_t *in, int64_t m
         pthread_mutex_unlock(&q->lock);
     }
     if (last && p->bit >= 0) {
-        const int64_t some = m < 4 * MI_REACH ? m : 4 * MI_REACH;
+        const int64_t some = m < 4 * MI_REACH ? m : 4 * MI_REACH, before = last->n;
         uint8_t *const x = got(malloc((size_t)(before + some)));
-        if (fb_get(f, x, before, at - before)) { memcpy(x + before, in, (size_t)some); mi_enter(x, before + some, before, last, p); }
+        memcpy(x, last->in, (size_t)before); memcpy(x + before, in, (size_t)some);
+        mi_enter(x, before + some, before, &last->p, p);
         free(x);
     }
     if (last) fb_done(q, last);
     pthread_mutex_lock(&q->lock);
-    q->place[k] = p;
+    q->place[k] = b;
     pthread_cond_broadcast(&q->moved);
     pthread_mutex_unlock(&q->lock);
-    return p;
+    return b;
+}
+// Block k has written what it holds. The copies of a block need all blocks before it, so whoever finds the next one ready makes them for it, and for those behind it that are ready too.
+static void fb_copies(FbQueue *q, int64_t k, FrList l, const FbIn *as) {
+    pthread_mutex_lock(&q->lock);
+    l.begin = -1;                                        // it is there
+    q->lists[k % q->room] = l;
+    if (!q->copying) {
+        q->copying = 1;
+        for (FrList *h; (h = &q->lists[q->next % q->room])->begin && !q->bad;) {
+            const FrList now = *h;
+            *h = (FrList){0};
+            pthread_mutex_unlock(&q->lock);
+            const int ok = now.some ? fr_copy(q->to->fd, as, &now) : 1, why = errno;
+            free(now.c);
+            room_list_gone(now.some * (int64_t)sizeof *now.c);
+            pthread_mutex_lock(&q->lock);
+            if (ok < 1 && !q->bad) { q->bad = ok ? as ? 5 : 1 : 3; q->why = why; room_off(); }
+            q->next++;
+            pthread_cond_broadcast(&q->moved);
+        }
+        q->copying = 0;
+    }
+    pthread_mutex_unlock(&q->lock);
 }
 static void fb_put(FbQueue *q, int64_t k, Buf b) {
     pthread_mutex_lock(&q->lock);
@@ -336,7 +366,7 @@ static int64_t fb_memory(void) {
 static int64_t fb_takes(int64_t n) { return NEED_LEAST + 2 * n + (n > LONGEST_BLOCK ? 0 : need_of(n)); }
 // How many blocks at once, if one takes so many bytes. Threads that are left over work within the blocks.
 static int fb_at_once(int64_t blocks, int64_t one) {
-    g_room.used = g_room.next = 0; g_room.busy = g_room.waiting = g_room.off = 0;       // a file before this one may have ended early
+    g_room.used = g_room.next = g_room.lists = 0; g_room.busy = g_room.waiting = g_room.off = 0;       // a file before this one may have ended early
     g_room.most = fb_memory() / 4 * 3;
     const int64_t fit = g_room.most / one, most = g_threads < blocks ? g_threads : blocks;
     const int k = (int)(fit < 1 ? 1 : fit < most ? fit : most);
@@ -346,28 +376,43 @@ static int fb_at_once(int64_t blocks, int64_t one) {
 }
 
 // Where to cut the file: places 0 to *blocks. Large ones are those for video, which compress_body() then has to know
-static int fb_film(const FbIn *f, int64_t n, int64_t at, int64_t most, int64_t *first, int64_t *bytes) {     // is there video from there on? Where does a frame begin?
+// Is there video from there on? Where does a frame begin? *bytes: how long one has to be, 0 if that isn't known, or -1 if in addition it's clear that a film is better. Returns -1 if the usual paths are, and -2 if values near
+// each other are alike, but no video was found
+static int fb_film(const FbIn *f, int64_t n, int64_t at, int64_t most, int64_t *first, int64_t *bytes) {
     const int64_t m = n - at < most ? n - at : most, some = 1 << 20;
     uint8_t *const x = got(malloc((size_t)m + 1));
-    VFound v = {0};
+    VFound v = {0}; VLook look = {0};
     g_held = 0; g_hold_most = hold_limit(FILM_BLOCK / 2 * 3);                       // as in the longest block that it may get into
     int best, bits, is = m >= 8 * some;
     for (int k = 0; k < 3 && is; k++) is = fb_get(f, x + k * some, some, at + (m - some) / 4 * (k + 1));          // before all of it is read: are values near each other alike at all?
-    is = (m < 8 * some || (is && vf_smooth(x, 3 * some, &best, &bits))) && fb_get(f, x, m, at) && vf_find(x, m, &v) && video_fits(&v, m) && (*bytes ? v.bytes == *bytes : v.sure || video_better(x, m, &v, 0));
+    const int alike = m < 8 * some || (is && (vf_smooth(x, 3 * some, 1, &best, &bits) || vs_look(x, 3 * some).size || vs_full(x, 3 * some).size || vs_packed(x, 3 * some).size));
+    vf_open = (at > 0) + 2 * (at + m < n);
+    is = alike && fb_get(f, x, m, at) && vf_find(x, m, &v, NULL) && video_fits(&v, m) && (*bytes <= 0 || v.bytes == *bytes);
+    vf_open = 0;
+    if (is && !*bytes && !(video_bits(x, &v) && !video_hopeless(x, &v, &look) && (v.sure || video_better(x, m, &v, 0, 0, &look)))) is = -1;
     if (is) { *first = at + v.from[0]; *bytes = v.bytes; }
-    free(v.from); free(x);
-    return is;
+    video_free(&v); free(x);
+    return is ? is : -2 * alike;
 }
 static int64_t *fb_cuts(const FbIn *f, int64_t n, int64_t size, int64_t *blocks) {
     const int64_t usual = n < size + size / 2 ? 1 : (n + size / 2) / size, film = SWITCH("FILM_BLOCK") ? atoll(SWITCH("FILM_BLOCK")) : FILM_BLOCK;
     int64_t bytes = 0, at = 0, *cut = got(malloc((size_t)(usual + 2) * sizeof *cut)), k = 0;
     cut[0] = 0;
-    int found = 0, tries = 0;
-    for (; usual > 1 && !found && tries < 4; tries++) found = fb_film(f, n, n / 4 * tries, 128 << 20, &at, &bytes);       // a film may be black at first, and then nothing says how long its rows are
+    int found = 0, tries = 0, refused = 0;               // a film may be black at first, and then nothing says how long its rows are. But if the usual paths are better at two places, no third one is asked
+    // If a look holds fewer than 5 frames, that isn't clear either, since most pictures come again some rows higher or lower: then more is needed. (Of 364 looks at 13 clips each, 78% found frames where they are with 4 of them in view, and 85% with 8)
+    enum { SOME = FILM_BLOCK / 2, MORE = FILM_BLOCK / 2 * 3 };
+    for (int longer = 0; usual > 1 && !found && refused < 2 && tries < 4; tries++) {
+        const int64_t from = n / 4 * tries; bytes = 0; int is = fb_film(f, n, from, SOME, &at, &bytes);
+        if (n - from > SOME && (is == -2 ? !longer++ : is && 5 * bytes > SOME)) {
+            int64_t begin = 0, size = is > 0 ? -1 : 0; const int then = fb_film(f, n, from, MORE, &begin, &size);
+            if (then > 0 || is < 0) is = then, at = begin, bytes = size;
+        }
+        found = is > 0; refused += is == -1;
+    }
     if (found) {
-        const int64_t spans = (n + film / 2) / film < 1 ? 1 : (n + film / 2) / film, look = 3 * bytes + bytes / 2 + (1 << 18);
+        const int64_t spans = (n + film / 2) / film < 1 ? 1 : (n + film / 2) / film, few = 3 * bytes + bytes / 2 + (1 << 18), look = few < 4 * VF_SMALL_WHOLE ? 4 * VF_SMALL_WHOLE : few;
         const int64_t late = fb_from(n, spans, 1) / 4 * 3; int64_t some = 0;
-        int was = tries == 1 || (late + look <= n && fb_film(f, n, late, look, &some, &bytes));     // the frames of a block are found even if three of four are black
+        int was = tries == 1 || (late + look <= n && fb_film(f, n, late, look, &some, &bytes) > 0);     // the frames of a block are found even if three of four are black
         for (int last = 0; !last;) {                         // what is left is shared out anew each time, so that no block gets longer than one and a half of `film`, or 5/4 and a frame
             const int64_t begin = cut[k], left = (n - begin + film / 2) / film;
             int64_t to = left < 2 ? n : begin + (n - begin) / left, from = 0; int is = 0;
@@ -375,7 +420,7 @@ static int64_t *fb_cuts(const FbIn *f, int64_t n, int64_t size, int64_t *blocks)
             for (int j = 0; j < 8 && !is; j++) {             // there, or before that, if it is black there
                 from = (!last ? to : n > look ? n - look : 0) - (to - begin) / 16 * j;
                 if (from <= begin) { is = was && !j; break; }          // there is no more than that of the last block, and it begins with frames
-                is = fb_film(f, n, from, look, &from, &bytes);
+                is = fb_film(f, n, from, look, &from, &bytes) > 0;
             }
             if (is && !last) to = from;
             const int64_t len = to - begin, parts = was && is ? 1 : len < size + size / 2 ? 1 : (len + size / 2) / size;
@@ -432,44 +477,83 @@ static int pack_file(const char *from, const char *to, const char *parts) {     
     }
     int64_t longest = 0;
     for (int64_t k = 0; k < blocks; k++) if (cut[k + 1] - cut[k] > longest) longest = cut[k + 1] - cut[k];
-    const int film = longest > size + size / 2, threads = g_threads, at_once = fb_at_once(blocks, (film ? 5 * longest / 2 : 10 * longest) + NEED_THREAD);
+    const int film = longest > size + size / 2;
+    Far far = {0};
+    const int64_t seen = film ? 0 : fr_open(&far, &f, n, fb_memory());         // blocks of video are cut where frames begin
+    const int threads = g_threads, at_once = fb_at_once(blocks, (film ? 5 * longest / 2 : 10 * longest) + NEED_THREAD);
     if (film) g_threads = (threads + at_once - 1) / at_once;        // there are few of them, so many threads would be left over
+    else blocks = n / size + n / FR_LEAST / FR_MOST + 2;            // at the most. Where they end shows on the way
+    g_room.most -= seen;
     Buf head = {0};
     put(&head, "FSTB", 4);
     put_u64(&head, (uint64_t)n);
-    put_u64(&head, (uint64_t)blocks);
     if (!fb_create(&o, to, part)) return fb_say(to);
-    FbQueue q = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, got(calloc((size_t)at_once * 2, sizeof(Buf))), 0, at_once * 2, &o, 0, 0, got(calloc((size_t)blocks, sizeof(MiPlace *)))};
-    uint32_t *const sums = got(malloc((size_t)blocks * 8)), *const takes = sums + blocks;
+    FbQueue q = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, got(calloc((size_t)at_once * 2, sizeof(Buf))), 0, at_once * 2, &o, 0, 0, got(calloc((size_t)blocks, sizeof(FbPlace *))), NULL, 0};
+    uint32_t *const sums = got(calloc((size_t)blocks, 16));
+    int64_t begun = 0, scanned = 0, made = 0;
+    int all_of_it = 0;
     if (!fb_add(&o, head.p, head.n)) { fb_finish(&o, 0); return fb_say(to); }
-#pragma omp parallel for num_threads(at_once) schedule(dynamic, 1)
-    for (int64_t k = 0; k < blocks; k++) {
-        if (!fb_turn(&q, k)) continue;
-        const int64_t at = cut[k], m = cut[k + 1] - at; const int large = m > size + size / 2;
-        const int64_t room = (large ? 5 * m / 2 : 10 * m) + g_threads * NEED_THREAD;        // of video, the frames take a part of their size
+#pragma omp parallel num_threads(at_once)
+    for (;;) {
+        int64_t k;
+#pragma omp atomic capture
+        k = begun++;
+        if ((film && k >= blocks) || !fb_turn(&q, k)) break;
+        int64_t m = film ? cut[k + 1] - cut[k] : size + size / 2; const int large = m > size + size / 2;
+        const int64_t room = (large ? 5 * m / 2 : film ? 10 * m : 11 * size) + g_threads * NEED_THREAD;        // of video, the frames take a part of their size
         room_enter(room, k);
-        uint8_t *const in = got(malloc((size_t)m + 1));
-        const int there = fb_get(&f, in, m, at);
+        uint8_t *in = NULL;
+        FrList l = {0};
+        int there = 1;
+        if (film) there = fb_get(&f, in = got(malloc((size_t)m + 1)), m, cut[k]);
+        else {                                           // the file is searched from front to back
+            pthread_mutex_lock(&q.lock);
+            while (scanned != k && !q.bad) pthread_cond_wait(&q.moved, &q.lock);
+            const int more = !q.bad && !all_of_it;
+            pthread_mutex_unlock(&q.lock);
+            if (more) {
+                there = fr_block(&far, size, in = got(malloc((size_t)m + 1)), &l);
+                m = l.kept;
+                in = got(realloc(in, (size_t)m + 1));
+            }
+            pthread_mutex_lock(&q.lock);
+            scanned = k + 1;
+            all_of_it |= far.at == n;
+            pthread_cond_broadcast(&q.moved);
+            pthread_mutex_unlock(&q.lock);
+            if (!more) { room_leave(room, 0); break; }
+        }
         Buf b = {0}, all = {0};
         if (there) {
-            MiPlace *const p = fb_place(&q, &f, in, m, at, k ? at - cut[k - 1] : 0, k);
+            FbPlace *const p = fb_place(&q, in, m, k);
+            uint32_t *const s = sums + 4 * k;
+            Buf list = {0};
             g_large = large;
-            sums[k] = pack(in, m, p, &b, NULL);
+            s[0] = pack(in, m, &p->p, &b, NULL);
             g_large = 0;
             fb_done(&q, p);
-        }
-        free(in);
-        if (there) {
+            if (l.some) { fr_write(&l, &list); s[2] = (uint32_t)(l.end - l.begin); s[3] = check_sum(list.p, list.n); free(l.c); }
+            s[1] = (uint32_t)(((g_need > fb_takes(m) ? g_need : fb_takes(m)) + l.some * (int64_t)sizeof(FrCopy) * 3) >> 20) + 1;
             put_u64(&all, (uint64_t)b.n);
-            put_u64(&all, takes[k] = (uint32_t)((g_need > fb_takes(m) ? g_need : fb_takes(m)) >> 20) + 1);
+            put_u64(&all, s[1]);
+            put_u64(&all, (uint64_t)list.n);
+            if (list.n) { put_u64(&all, (uint64_t)(l.end - l.begin)); put(&all, &s[3], 4); put(&all, list.p, list.n); }
             put(&all, b.p, b.n);
-            free(b.p);
-        } else fb_fail(&q, 2);
+            free(b.p); free(list.p);
+            #pragma omp atomic
+            made++;
+        } else { free(in); fb_fail(&q, 2); }
         room_leave(room, all.n);
         if (there) fb_put(&q, k, all);
     }
-    const uint32_t sum = check_sum((const uint8_t *)sums, blocks * 8);
-    if (!q.bad && !fb_add(&o, (const uint8_t *)&sum, 4)) { q.bad = 1; q.why = errno; }
+    if (made && q.place[made - 1] && !q.bad) fb_done(&q, q.place[made - 1]);
+    if (!film) fr_close(&far);
+    Buf tail = {0};
+    put_u64(&tail, 0);
+    const uint32_t sum = check_sum((const uint8_t *)sums, made * 16);
+    put(&tail, &sum, 4);
+    if (!q.bad && !fb_add(&o, tail.p, tail.n)) { q.bad = 1; q.why = errno; }
+    free(tail.p);
     const int ok = fb_finish(&o, !q.bad);
     if (q.bad) errno = q.why;
     free(q.held); free(q.place); free(sums); free(head.p); free(cut); fb_close(&f);
@@ -535,36 +619,52 @@ static int unpack_file(const char *from, const char *to) {   // to: NULL if it i
     }
     // Where the blocks are, how long they get and whether all are there, before any is restored.
     Rd r = {first, len < 32 ? len : 32, 4};
-    const int64_t n = (int64_t)get_u64(&r), blocks = (int64_t)get_u64(&r);
-    if (n < 0 || blocks < 2 || blocks > n || (!to && n != as.n)) return fb_fault(-1);
-    if (blocks > len / 6) return fb_fault(-4);
-    int64_t *const place = got(malloc((size_t)(blocks * 4 + 1) * sizeof *place)), *const size = place + blocks, *const takes = size + blocks, *const cut = takes + blocks, pos = r.i;
-    uint32_t *const sums = got(malloc((size_t)blocks * 8)), sum;
-    cut[0] = 0;
-    for (int64_t k = 0; k < blocks; k++) {
-        uint8_t b[32] = {0};
-        if (pos + 6 > len) return fb_fault(-4);
-        const int64_t some = len - pos < 32 ? len - pos : 32;
+    const int64_t n = (int64_t)get_u64(&r);
+    if (n < 1 || (!to && n != as.n)) return fb_fault(-1);
+    typedef struct { int64_t place, size, takes, at, end, is, list; uint32_t sum; } FbBlock;       // where its packed form is, and its part of the file; how much of that it holds, and how long its list is
+    FbBlock *of = NULL;
+    uint32_t *sums = NULL, sum;
+    int64_t pos = r.i, blocks = 0, room = 0, far = 0;
+    for (int64_t at = 0;; blocks++) {
+        uint8_t b[64] = {0};
+        if (pos + 5 > len) return fb_fault(-4);
+        const int64_t some = len - pos < 64 ? len - pos : 64;
         if (!fb_get(&f, b, some, pos)) return fb_say(from);
         Rd h = {b, some, 0};
-        const int64_t m = (int64_t)get_u64(&h), mib = (int64_t)get_u64(&h), at = h.i;
-        if (m < 5 || mib < 0 || mib > 1 << 20) return fb_fault(-2);
-        if (m > len - pos - at) return fb_fault(-4);
-        const int64_t is = (int64_t)get_u64(&h);
-        if (is < 1 || is > LONGEST_FILM || is > n - cut[k] || h.n - h.i < 4) return fb_fault(-2);
-        if (m > is + (1 << 20)) return fb_fault(-2);      // the claim counts as much for the packed form as for the data, and what doesn't get smaller is stored
-        if (mib << 20 <= fb_takes(is)) return fb_fault(-2);        // no block says less, and by this goes how many are restored at once
-        cut[k + 1] = cut[k] + is;
-        memcpy(&sums[k], b + h.i, 4);
-        place[k] = pos + at; size[k] = m; takes[k] = mib; sums[blocks + k] = (uint32_t)mib;
-        pos += at + m;
+        const int64_t m = (int64_t)get_u64(&h);
+        if (!m) { pos += h.i; if (at != n) return fb_fault(-2); break; }
+        const int64_t mib = (int64_t)get_u64(&h), list = (int64_t)get_u64(&h);
+        if (m < 5 || mib < 0 || mib > 1 << 20 || list < 0 || list > 32ll * FR_MOST || at == n) return fb_fault(-2);
+        if (blocks == room) { of = got(realloc(of, (size_t)(room = room ? 2 * room : 64) * sizeof *of)); sums = got(realloc(sums, (size_t)room * 16)); }
+        FbBlock *const o = &of[blocks];
+        uint32_t *const s = sums + 4 * blocks;
+        *o = (FbBlock){.at = at, .takes = mib, .size = m, .list = list};
+        s[1] = (uint32_t)mib; s[2] = s[3] = 0;
+        int64_t span = 0;
+        if (list) {
+            span = (int64_t)get_u64(&h);
+            if (span < 1 || span > n - at || h.n - h.i < 4) return fb_fault(-2);
+            memcpy(&s[3], b + h.i, 4); h.i += 4;
+            s[2] = (uint32_t)span;
+            far = 1;
+        }
+        o->place = pos + h.i;
+        if (m > len - o->place - list) return fb_fault(-4);
+        if (!fb_get(&f, b, least(64, len - o->place - list), o->place + list)) return fb_say(from);
+        h = (Rd){b, least(64, len - o->place - list), 0};
+        o->is = (int64_t)get_u64(&h);
+        if (o->is < !list || o->is > LONGEST_FILM || o->is > (list ? span : n - at) || h.n - h.i < 4) return fb_fault(-2);
+        if (m > o->is + (1 << 20)) return fb_fault(-2);   // the claim counts as much for the packed form as for the data, and what doesn't get smaller is stored
+        if (mib << 20 <= fb_takes(o->is)) return fb_fault(-2);     // no block says less, and by this goes how many are restored at once
+        memcpy(&s[0], b + h.i, 4);
+        at = o->end = at + (list ? span : o->is);
+        pos = o->place + list + m;
     }
-    if (cut[blocks] != n) return fb_fault(-2);
     if (len - pos < 4) return fb_fault(-4);
     if (!fb_get(&f, (uint8_t *)&sum, 4, pos)) return fb_say(from);
-    if (len - pos != 4 || sum != check_sum((const uint8_t *)sums, blocks * 8)) return fb_fault(-2);
+    if (len - pos != 4 || sum != check_sum((const uint8_t *)sums, blocks * 16)) return fb_fault(-2);
     int64_t middle = 0, longest = 0, dearest = 0;
-    for (int64_t k = 0; k < blocks; k++) middle += (takes[k] << 20) / blocks, longest = cut[k + 1] - cut[k] > longest ? cut[k + 1] - cut[k] : longest, dearest = takes[k] << 20 > dearest ? takes[k] << 20 : dearest;
+    for (int64_t k = 0; k < blocks; k++) middle += (of[k].takes << 20) / blocks, longest = of[k].is > longest ? of[k].is : longest, dearest = of[k].takes << 20 > dearest ? of[k].takes << 20 : dearest;
     // A long one is a video. All threads can work on it, but they wait for each other at its end, and while it is written. So there are some of those at once, too, if there is memory for all
     // their threads: with t of them about t + 3 frames are held, and it says what two take
     const int film = longest > LONGEST_BLOCK, films = (int)least(least(g_threads / 2 > 1 ? g_threads / 2 : 1, FILMS_AT_ONCE), blocks), all = g_threads, each = (all + films - 1) / films;
@@ -574,28 +674,51 @@ static int unpack_file(const char *from, const char *to) {   // to: NULL if it i
     g_threads = fb_threads(g_threads, g_room.most / at_once, middle);
     if (!to) o = (FbOut){.fd = -1, .plain = 1};
     else if (!fb_create(&o, to, 0)) return fb_say(to);
+    int pipe = -1;                                       // nothing can be read again from there, but copies need that. So the file is made elsewhere first
+    if (to && far && !o.plain) {
+        const char *const dir = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/var/tmp";
+        pipe = o.fd;
+        o.fd = open(dir, O_RDWR | O_TMPFILE, 0600);
+        if (o.fd < 0) return fb_say(dir);
+        o.plain = 1;
+    }
     if (to && o.plain && fallocate(o.fd, 0, 0, n) && errno == ENOSPC) { fb_finish(&o, 0); errno = ENOSPC; return fb_say(to); }
-    FbQueue q = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, got(calloc((size_t)at_once * 2, sizeof(Buf))), 0, o.plain ? INT64_MAX / 2 : at_once * 2, &o, 0, 0, NULL};
+    FbQueue q = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, got(calloc((size_t)at_once * 2, sizeof(Buf))), 0, o.plain && !far ? INT64_MAX / 2 : at_once * 2, &o, 0, 0, NULL, got(calloc((size_t)at_once * 2, sizeof(FrList))), 0};
 #pragma omp parallel for num_threads(at_once) schedule(dynamic, 1)
     for (int64_t k = 0; k < blocks; k++) {
         if (!fb_turn(&q, k)) continue;
-        const int64_t at = cut[k], want = cut[k + 1] - at, m = size[k];
-        const int64_t room = (takes[k] << 20) + (g_threads - 1) * NEED_THREAD;
+        const FbBlock b = of[k];
+        const int64_t room = (b.takes << 20) + (g_threads - 1) * NEED_THREAD;
         room_enter(room, k);
-        uint8_t *const in = got(malloc((size_t)m + 1)), *out = NULL;
+        uint8_t *const in = got(malloc((size_t)(b.list + b.size) + 1)), *out = NULL;
+        FrList l = {.begin = b.at, .end = b.end, .kept = b.is};
         int64_t is = 0;
-        const int there = fb_get(&f, in, m, place[k]), fault = there ? unpack(in, m, takes[k] << 20, &out, &is) : 0;
+        const int there = fb_get(&f, in, b.list + b.size, b.place);
+        int fault = there && b.list && (check_sum(in, b.list) != sums[4 * k + 3] || !fr_read(in, b.list, &l)) ? -2 : 0;
+        if (there && !fault) fault = unpack(in + b.list, b.size, b.takes << 20, &out, &is);
         free(in);
         if (!there) fb_fail(&q, 2);
-        else if (fault || is != want) fb_fail(&q, fault == -5 ? 4 : 3);
-        else if (!to) { const int same = fb_same(&as, out, is, at); if (same < 1) fb_fail(&q, same ? 5 : 3); }
-        else if (!o.plain) { room_leave(room, is); fb_put(&q, k, (Buf){.p = out, .n = is}); continue; }
-        else if (!fb_write(o.fd, out, is, at)) fb_fail(&q, 1);
+        else if (fault || is != b.is) fb_fail(&q, fault == -5 ? 4 : 3);
+        else if (to && !o.plain) { room_leave(room, is); fb_put(&q, k, (Buf){.p = out, .n = is}); continue; }
+        else {
+            int ok = 1;
+            #define DO(at, has, n) do { if (ok == 1) ok = !to ? fb_same(&as, out + (has), n, at) : fb_write(o.fd, out + (has), n, at) ? 1 : -1; } while (0)
+            FR_PIECES(&l, DO);
+            #undef DO
+            if (ok < 1) fb_fail(&q, !ok ? 3 : to ? 1 : 5);
+        }
         free(out);
-        room_leave(room, 0);
+        room_leave_list(room, far ? l.some * (int64_t)sizeof *l.c : 0);
+        if (far) fb_copies(&q, k, l, to ? NULL : &as);
     }
+    if (pipe >= 0 && !q.bad) {
+        uint8_t *const x = got(malloc(1 << 20));
+        for (int64_t i = 0; i < n && !q.bad; i += 1 << 20) if (!fb_read(o.fd, x, least(1 << 20, n - i), i) || !fb_write(pipe, x, least(1 << 20, n - i), -1)) { q.bad = 1; q.why = errno; }
+        free(x);
+    }
+    if (pipe >= 0) { if (close(pipe) && !q.bad) { q.bad = 1; q.why = errno; } o.plain = 0; }
     const int ok = to ? fb_finish(&o, !q.bad) : !q.bad;
     if (q.bad) errno = q.why;
-    free(q.held); free(place); free(sums); fb_close(&f);
+    free(q.held); free(q.lists); free(of); free(sums); fb_close(&f);
     return ok ? 0 : q.bad == 5 ? fb_say(fb_as) : q.bad == 3 ? fb_fault(-2) : q.bad == 4 ? fb_fault(-5) : fb_say(q.bad == 2 ? from : to);
 }

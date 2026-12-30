@@ -35,6 +35,8 @@ fn step(a: u64, b: u64, w: usize) -> i64 {
     let v = a.wrapping_sub(b);
     if w == 2 {
         ((v % 65536) as u16).cast_signed() as i64
+    } else if w == 3 {
+        (((v % 16777216) << 8) as u32).cast_signed() as i64 >> 8
     } else if w == 4 {
         ((v % 4294967296) as u32).cast_signed() as i64
     } else {
@@ -102,23 +104,45 @@ fn apart(d: &[u8], lag: usize) -> i64 {
     if n > 0 { sum.saturating_mul(256) / n } else { i64::MAX }
 }
 
-/// The parts of the data that are looked at. Words start at the same phase in all of them.
-fn part(d: &[u8], k: usize, skip: usize, look: usize) -> &[u8] {
+/// The parts of the data that are looked at. Words of w bytes start at the same phase in all of them.
+fn part(d: &[u8], k: usize, skip: usize, look: usize, w: usize) -> &[u8] {
     let at = d.len().saturating_sub(look).saturating_sub(8) / 100;
-    window(d, (at.saturating_mul(29 * (k % 3) + 21) / 8).saturating_mul(8).saturating_add(skip), look)
+    let start = at.saturating_mul(29 * (k % 3) + 21);
+    window(d, (if w == 3 { (start / 24).saturating_mul(24) } else { (start / 8).saturating_mul(8) }).saturating_add(skip), look)
 }
 
-/// How the words are read that have w bytes, if that leaves clearly less than to read them as they are, and about how many bits a byte takes then.
+/// How far apart bytes are that many bytes apart, in all of these parts.
+fn far(d: &[u8], lag: usize, look: usize) -> i64 {
+    let mut sum: i64 = 0;
+    for k in 0..SPOTS {
+        sum = sum.saturating_add(apart(part(d, k, 0, look, 1), lag));
+    }
+    sum
+}
+
+/// Whether bytes are closest to those 3, 6, 12 or so before.
+fn threes(d: &[u8], lags: &[usize], look: usize) -> bool {
+    let mut least = far(d, 3, look);
+    let mut three = true;
+    for &lag in lags {
+        let x = far(d, lag, look);
+        if x < least {
+            least = x;
+            three = lag % 3 == 0;
+        }
+    }
+    three
+}
+
+/// How the words are read that have w bytes, if that leaves clearly less than to read them as they are, and about how many bits a byte takes then. Where words of 3 bytes begin is found without this
+/// path, so of these only those count that have their high byte first, and as numbers of 24 bits are mostly loud sound, whose steps are nearly noise, a little less is enough.
 fn read(d: &[u8], lags: &[usize], w: usize, look: usize) -> Option<(Turn, i64)> {
     // the length of a record whose bytes are closest: that doesn't depend on how they are read
     let mut near = i64::MAX;
     let mut c: usize = 1;
     for &lag in lags {
         if w > 0 && lag >= w && lag % w == 0 {
-            let mut sum: i64 = 0;
-            for k in 0..SPOTS {
-                sum = sum.saturating_add(apart(part(d, k, 0, look), lag));
-            }
+            let sum = far(d, lag, look);
             if sum < near {
                 near = sum;
                 c = lag / w;
@@ -132,17 +156,18 @@ fn read(d: &[u8], lags: &[usize], w: usize, look: usize) -> Option<(Turn, i64)> 
         for way in 0..2 {
             let mut sum: i64 = 0;
             for k in 0..SPOTS {
-                sum = sum.saturating_add(cost(part(d, k, skip, look), c, w, way == 1));
+                sum = sum.saturating_add(cost(part(d, k, skip, look, w), c, w, way == 1));
             }
-            if skip == 0 && way == 0 {
-                plain = sum;
+            if way == 0 && (skip == 0 || w == 3) {
+                plain = if sum < plain { sum } else { plain };
             } else if sum < least {
                 least = sum;
                 best = Turn { w, swap: way == 1, skip };
             }
         }
     }
-    if plain < i64::MAX && least < plain / 20 * 19 { Some((best, least)) } else { None }
+    let most = if w == 3 { plain / 200 * 197 } else { plain / 20 * 19 };
+    if plain < i64::MAX && least < most { Some((best, least)) } else { None }
 }
 
 /// The words from the first one on, low byte first, and then the bytes before it.
@@ -179,6 +204,18 @@ pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
     let mut least = i64::MAX;
     for k in 1..4u32 {
         if let Some((t, c)) = read(d, &lags, 1 << k, look) {
+            least = if c < least { c } else { least };
+            ways.push((t, c));
+        }
+    }
+    lags.push(3);
+    for p in periods(d) {
+        if p <= FARTHEST && p % 6 == 3 {
+            lags.push(p); // 9, 15 and so on, for 3 or 5 channels
+        }
+    }
+    if threes(d, &lags, look) {
+        if let Some((t, c)) = read(d, &lags, 3, look) {
             least = if c < least { c } else { least };
             ways.push((t, c));
         }

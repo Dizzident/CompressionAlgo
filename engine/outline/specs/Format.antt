@@ -1,0 +1,103 @@
+-- What is accepted: where the blocks of a packed file are, and which parts of the file they stand for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from Rattle.blocks.specs use byte_at, bytes4, check_sum, claims, follow, four, number, when
+from Rattle.outline.types use Block, End, Front, More, Next, Table
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The number at a place of w, and what is behind it.
+abbrev pub at : List ℕ → ℕ → ℕ × ℕ
+at w start = ((number (drop start w)).v, start + (number (drop start w)).used)
+
+-- The numbers in front of a block, from what the packed file has from there on.
+unfoldable pub front : List ℕ → Front
+front w =
+    let a = at w 0 in
+    let b = at w a.1 in
+    let c = at w b.1 in
+    let d = at w c.1 in
+    cond (eqb c.0 0) (record { size = a.0; mib = b.0; list = c.0; span = 0; mark = 0; used = c.1 })
+      (record { size = a.0; mib = b.0; list = c.0; span = d.0; mark = four w d.1; used = d.1 + 4 })
+
+-- Whether there can be such a block, if `left` bytes of the file aren't there yet and `rest` bytes of the packed one.
+unfoldable pub sound : Front → ℕ → ℕ → Bool
+sound f left rest =
+    (leb 5 f.size && (leb f.mib 1048576 && (leb f.list 33554432 && (leb 1 left && (eqb f.list 0 || (leb 1 f.span && leb f.span left))))))
+      && (leb f.used rest && (leb f.list (rest - f.used) && leb f.size (rest - f.used - f.list)))
+
+-- How much of the file a block stands for that holds `long` bytes itself.
+abbrev pub span_of : Front → ℕ → ℕ
+span_of f long = cond (eqb f.list 0) long f.span
+
+-- Whether a block with these numbers can hold `long` bytes. There are at most 512 MiB. What doesn't get smaller is stored, so it is packed to no more than 1 MiB over that.
+unfoldable pub holds : Front → ℕ → ℕ → Bool
+holds f long left =
+    (leb 1 f.list || leb 1 long)
+      && (leb long 536870912 && (leb (span_of f long) left && (leb long (span_of f long) && (leb f.size (long + 1048576) && (leb f.mib 1048576 && claims f.mib long)))))
+
+-- The block with these numbers in front. w is what the packed file has from its beginning on.
+unfoldable pub block : Front → List ℕ → ℕ → ℕ → ℕ → ℕ → Option Block
+block f w from left place rest =
+    let o = at w 0 in
+    when (leb (o.1 + 4) rest && holds f o.0 left)
+      (Some
+        (record { from = from; span = span_of f o.0; length = o.0; at = place; size = f.size; list = f.list; sum = four w o.1; mark = f.mark; mib = f.mib }))
+
+-- What stands at place `pos` of l, if the file has n bytes, of which those before `from` are there.
+unfoldable pub next : ℕ → ℕ → ℕ → List ℕ → Option Next
+next n from pos l =
+    let w = drop pos l in
+    let f = front w in
+    let place = pos + f.used + f.list in
+    when (leb 5 (length l - pos))
+      (cond (eqb f.size 0) (Some (End (pos + (at w 0).1)))
+        (when (sound f (n - from) (length l - pos)) (follow (block f (drop place l) from (n - from) place (length l - place)) (λ b. Some (More b)))))
+
+pub record Found : Type 0 where
+  pub blocks : List Block
+  pub pos : ℕ
+
+-- After the blocks `first`.
+unfoldable pub behind : List Block → Option Found → Option Found
+behind first (Some f) = Some (record { blocks = first ++ f.blocks; pos = f.pos })
+behind first None = None
+
+-- All blocks from a place on, at most as many as the first number says, and where they end.
+unfoldable pub walk : ℕ → ℕ → ℕ → ℕ → List ℕ → Option Found
+walk zero n from pos l = None
+walk (suc g) n from pos l =
+    elim (next n from pos l) [
+      | None ↦ None
+      | Some (End p) ↦ when (eqb from n) (Some (record { blocks = []; pos = p }))
+      | Some (More b) ↦ behind [ b ] (walk g n (from + b.span) (b.at + b.size) l)
+    ]
+
+-- What the last checksum is made of.
+abbrev pub numbers : Block → List ℕ
+numbers b = ((bytes4 b.sum ++ bytes4 b.mib) ++ bytes4 (cond (eqb b.list 0) 0 (b.span % 4294967296))) ++ bytes4 b.mark
+
+unfoldable pub checked : List Block → List ℕ
+checked [] = []
+checked (b ∷ bs) = numbers b ++ checked bs
+
+abbrev pub ours : List ℕ → Bool
+ours w = leb 4 (length w) && (eqb (byte_at w 0) 70 && (eqb (byte_at w 1) 83 && (eqb (byte_at w 2) 84 && eqb (byte_at w 3) 66)))
+
+-- The file's length, and where the blocks begin.
+unfoldable pub head : List ℕ → Option (ℕ × ℕ)
+head w = when (ours w) (when (leb 1 (at w 4).0 && ltb (at w 4).0 9223372036854775808) (Some (at w 4)))
+
+-- The end: nothing but the checksum of those bytes.
+abbrev pub closes : List ℕ → List ℕ → Bool
+closes w s = eqb (length w) 4 && eqb (four w 0) (check_sum s)
+
+unfoldable pub closed : ℕ → List ℕ → Found → Option Table
+closed n l f = when (closes (drop f.pos l) (checked f.blocks)) (Some (record { n = n; blocks = f.blocks }))
+
+-- The table of a packed file, or nothing if the file is refused.
+unfoldable pub table : List ℕ → Option Table
+table l = follow (head l) (λ h. follow (walk (length l) h.0 0 h.1 l) (closed h.0 l))

@@ -1,0 +1,815 @@
+//! Frames from about where they are to exactly where: a few are looked at closely, and from one of them it goes from frame to frame.
+
+use super::counts::{byte, count, float, larger, least, many, odd, over, real, rest, share, size, size_of, times, whole, Int, Real};
+use super::edges::{best, change_at, check, fits, frame_size, last_row, look, wild_ends, Look, More, Shape, REACH};
+use super::rows::{differ, Rows};
+use std::num::Wrapping as W;
+
+const SAMPLE: i64 = 12; // frames that are looked at closely
+const KINDS: usize = 8; // distances from frame to frame
+const GAP: i64 = 64; // the longest mark between frames
+const BEYOND: usize = 32; // places that are tried where the walk ends
+const STEPS: i64 = 32; // steps after which it is seen that there are no frames
+
+/// Frames whose first plane has so many rows, and where each begins.
+#[derive(Drop)]
+pub struct Placed {
+    pub rows: Int,
+    pub from: Vec<Int>,
+}
+
+/// Distances from frame to frame, the most frequent first.
+#[derive(Drop)]
+struct Away {
+    far: Vec<Int>,
+    many: Vec<Int>,
+}
+
+fn add(a: &mut Away, x: Int) {
+    let mut j = a.far.len();
+    'known: for i in 0..a.far.len() {
+        if whole(&a.far, many(i)) == x {
+            j = i;
+            break;
+        }
+    }
+    if j >= a.far.len() {
+        if a.far.len() >= KINDS {
+            a.far.pop();
+            a.many.pop();
+        }
+        a.far.push(x);
+        a.many.push(W(0));
+        j = a.far.len().saturating_sub(1);
+    }
+    if j < a.many.len() {
+        a.many[j] = a.many[j] + W(1);
+    }
+    'up: for o in 0..j {
+        let k = j.saturating_sub(o);
+        if k > 0 && k < a.many.len() && k < a.far.len() && a.many[k] >= a.many[k - 1] {
+            let (x, c) = (a.far[k], a.many[k]);
+            a.far[k] = a.far[k - 1];
+            a.many[k] = a.many[k - 1];
+            a.far[k - 1] = x;
+            a.many[k - 1] = c;
+        } else {
+            break;
+        }
+    }
+}
+
+/// The frames that are looked at closely.
+#[derive(Drop)]
+struct Few {
+    nth: Vec<Int>,    // which of the places that were given
+    look: Vec<Look>,  // around each
+    at: Vec<Int>,     // where its first plane ends, after `low` of the look, or -1
+    usual: Vec<Real>, // and how well
+}
+
+const NONE: Int = W(-1);
+
+fn low_of(f: &Few, i: Int) -> Int {
+    let k = super::counts::spot(i);
+    if k < f.look.len() { f.look[k].low } else { W(0) }
+}
+
+/// Where the first plane of frame i ends, or -1.
+fn end_of(f: &Few, i: Int) -> Int {
+    let at = whole(&f.at, i);
+    if at.0 < 0 { NONE } else { low_of(f, i) + at }
+}
+
+fn set(f: &mut Few, i: Int, v: Int) {
+    super::counts::put(&mut f.at, i, v);
+}
+
+/// How well the plane of look i ends at `at`, or 0 if it doesn't.
+fn good(s: Rows, f: &Few, i: Int, at: Int, rows: Int) -> Real {
+    let k = super::counts::spot(i);
+    let g = if k < f.look.len() { fits(s, &f.look[k], at, rows) } else { float(0) };
+    larger(g, float(0))
+}
+
+/// Frames don't overlap. If the first rows of two in a row are as far apart as a frame of some height is long, and a few bytes for a mark, that's the height. So the least and the most rows change.
+fn heights(s: Rows, q: Shape, f: &Few, low: Int, high: Int) -> (Int, Int) {
+    let r = s.long;
+    let mut tops: Vec<Int> = Vec::new();
+    for l in &f.look {
+        let mut had = count(W(-1000000000000000000));
+        let mut is = NONE;
+        let mut c = W(0i64);
+        for j in 0..(W(2) * W(REACH) * r + W(1) + (high - low) * r).0 {
+            let g = real(&l.top, W(j)) + real(&l.side, c);
+            let x = l.low - high * r + W(j);
+            if g > had && x.0 >= 0 {
+                had = g;
+                is = x;
+            }
+            c = c + W(1);
+            if c == r {
+                c = W(0);
+            }
+        }
+        tops.push(is);
+    }
+    let mut gaps: Vec<Int> = Vec::new();
+    for i in 0..f.look.len() {
+        let i = many(i);
+        if i + W(1) < many(f.look.len()) && whole(&f.nth, i + W(1)) == whole(&f.nth, i) + W(1) && whole(&tops, i).0 >= 0 {
+            gaps.push(whole(&tops, i + W(1)) - whole(&tops, i));
+        }
+    }
+    let mut short = W(0i64);
+    let mut often = W(0i64);
+    for &g in &gaps {
+        let c = alike(&gaps, g);
+        if c > often || (c == often && g < short) {
+            often = c;
+            short = g;
+        }
+    }
+    for &g in &gaps {
+        if alike(&gaps, g).0 > 1 && g < short {
+            short = g;
+        }
+    }
+    if often.0 > 1 || gaps.len() == 1 {
+        let mut most = high;
+        'less: for o in 0..(high - low + W(1)).0 {
+            let h = high - W(o);
+            let left = short - frame_size(q, h);
+            if left.0 >= 0 {
+                return if left.0 < GAP { (h, h) } else { (low, most) };
+            }
+            most = if h > low { h - W(1) } else { h };
+        }
+        return (low, most);
+    }
+    (low, high)
+}
+
+fn alike(l: &[Int], v: Int) -> Int {
+    let mut c = W(0i64);
+    for &x in l {
+        if x == v {
+            c = c + W(1);
+        }
+    }
+    c
+}
+
+/// How many rows: where all edges fit best.
+fn height(s: Rows, f: &Few, low: Int, high: Int) -> Int {
+    let mut had = count(W(-1000000000000000000));
+    let mut is = low;
+    for h in low.0..(high + W(1)).0 {
+        let mut sum = float(0);
+        for l in &f.look {
+            if let Some((_, g)) = best(s, l, W(h)) {
+                sum = sum + g;
+            }
+        }
+        if sum > had {
+            had = sum;
+            is = W(h);
+        }
+    }
+    is
+}
+
+/// Frames that are equally far apart tell together how far that is, and where they begin. On its own, one may fit better some samples away. False if that isn't so.
+fn together(s: Rows, q: Shape, f: &mut Few, rows: Int) -> bool {
+    let k = many(f.look.len());
+    let r = s.long;
+    let far = W(2) * W(REACH) * r;
+    let long = frame_size(q, rows);
+    let mut e: Vec<Int> = Vec::new();
+    let mut alone = float(0);
+    for i in 0..k.0 {
+        if whole(&f.at, W(i)).0 >= 0 {
+            e.push(end_of(f, W(i)));
+            alone = alone + real(&f.usual, W(i));
+        }
+    }
+    let c = many(e.len());
+    if k.0 < 3 || c.0 < 3 {
+        return false;
+    }
+    let first = whole(&e, W(0));
+    let mut top = float(0);
+    let mut apart = W(0i64);
+    let mut begin = W(0i64);
+    for a in 0..GAP + 12 {
+        let a = W(a);
+        let dist = if a.0 < GAP {
+            long + a
+        } else if a - W(GAP) + W(1) < c {
+            whole(&e, a - W(GAP) + W(1)) - whole(&e, a - W(GAP))
+        } else {
+            W(0)
+        };
+        if a >= W(GAP) + k || dist < long || dist > W(2) * long {
+            continue;
+        }
+        let mut close = W(0i64);
+        for &x in &e {
+            let nth = over(x - first + over(dist, W(2)), dist);
+            if size(x - first - nth * dist) < over(r, W(2)) {
+                close = close + W(1);
+            }
+        }
+        if close * W(4) < c * W(3) {
+            continue;
+        }
+        for &x in &e {
+            let nth = over(x - first + over(dist, W(2)), dist);
+            for t in 0..17i64 {
+                let o = x - nth * dist + (W(t) - W(8)) * s.wide;
+                let mut sum = float(0);
+                for j in 0..k.0 {
+                    let j = W(j);
+                    if whole(&f.at, j).0 < 0 {
+                        continue;
+                    }
+                    let low = low_of(f, j);
+                    let z = o + over(end_of(f, j) - first + over(dist, W(2)), dist) * dist - low;
+                    if z.0 >= 0 && z <= far && z + low >= rows * r && (s.wide.0 == 1 || starts(f, j) == odd(z)) {
+                        sum = sum + good(s, f, j, z, rows);
+                    }
+                }
+                if sum > top {
+                    top = sum;
+                    apart = dist;
+                    begin = o;
+                }
+            }
+        }
+    }
+    if apart.0 < 1 || top <= share(8, 10) * alone {
+        return false;
+    }
+    for j in 0..k.0 {
+        let j = W(j);
+        if whole(&f.at, j).0 < 0 {
+            continue;
+        }
+        let low = low_of(f, j);
+        let z = begin + over(end_of(f, j) - first + over(apart, W(2)), apart) * apart - low;
+        set(f, j, if z.0 >= 0 && z <= far && z + low >= rows * r { z } else { NONE });
+    }
+    true
+}
+
+/// Do samples of look i begin at odd places after its beginning?
+fn starts(f: &Few, i: Int) -> bool {
+    let k = super::counts::spot(i);
+    k < f.look.len() && f.look[k].first.0 == 1
+}
+
+/// All of them may be some samples off in the same way: what fits best in sum.
+fn shifted(s: Rows, f: &mut Few, rows: Int) {
+    let k = f.look.len();
+    let far = W(2) * W(REACH) * s.long;
+    let begin = W(0) - (s.long - rest(s.long, W(2)));
+    let mut top = count(W(-1000000000000000000));
+    let mut is = W(0i64);
+    for t in 0..(over(s.long - begin, s.wide) + W(1)).0 {
+        let by = begin + W(t) * s.wide;
+        let mut sum = float(0);
+        for i in 0..k {
+            let at = whole(&f.at, many(i));
+            if at.0 >= 0 && (at + by).0 >= 0 && at + by <= far {
+                sum = sum + good(s, f, many(i), at + by, rows);
+            }
+        }
+        if sum > top {
+            top = sum;
+            is = by;
+        }
+    }
+    for i in 0..k {
+        let at = whole(&f.at, many(i));
+        if at.0 >= 0 {
+            set(f, many(i), at + is);
+        }
+    }
+}
+
+/// Rows at the edge that are unlike the others belong to the frame all the same, if they fill what is left between frames. Returns how many rows there are then.
+fn filled(d: &[u8], s: Rows, q: Shape, f: &mut Few, away: &Away, rows: Int, high: Int) -> Int {
+    let r = s.long;
+    let mut short = W(9223372036854775807i64);
+    for j in 0..a_len(away) {
+        let x = whole(&away.far, W(j));
+        if x < short && (whole(&away.many, W(j)).0 > 1 || a_len(away) == 1) {
+            short = x;
+        }
+    }
+    if short.0 == 9223372036854775807 || short - frame_size(q, rows) < r {
+        return rows;
+    }
+    for more in 1..(high - rows + W(1)).0 {
+        let more = W(more);
+        let left = short - frame_size(q, rows + more);
+        let by = more * r;
+        if left.0 < 0 {
+            return rows;
+        }
+        if left.0 >= GAP {
+            continue;
+        }
+        let mut a = float(0); // above or below?
+        let mut b = float(0);
+        for i in 0..f.look.len() {
+            let e = end_of(f, many(i));
+            if e.0 < 0 || e < (rows + more) * r || e + by + r > many(d.len()) {
+                continue;
+            }
+            a = a - change_at(d, s, e - (rows + more - W(1)) * r) + change_at(d, s, e);
+            b = b - change_at(d, s, e - (rows - W(1)) * r) + change_at(d, s, e + by);
+        }
+        if b > a {
+            for i in 0..f.look.len() {
+                let at = whole(&f.at, many(i));
+                if at.0 >= 0 {
+                    set(f, many(i), at + by);
+                }
+            }
+        }
+        return rows + more;
+    }
+    rows
+}
+
+fn a_len(a: &Away) -> i64 {
+    many(a.far.len()).0
+}
+
+/// Sound between frames that is as long as some rows was taken for those. In a quarter of the frames or more it isn't silent. Then: how many rows there are without it, and where each frame's first plane ends.
+fn without_sound(d: &[u8], s: Rows, q: Shape, f: &Few, rows: Int, ends: &mut Vec<Int>) -> Option<Int> {
+    let r = s.long;
+    let bytes = frame_size(q, rows);
+    let mut wild: Vec<(Int, Int)> = Vec::new();
+    let mut some = W(0i64);
+    for i in 0..f.look.len() {
+        let e = end_of(f, many(i));
+        if e.0 >= 0 {
+            some = some + W(1);
+            wild.push(wild_ends(d, s, e - rows * r, bytes, rows));
+        } else {
+            wild.push((W(0), W(0)));
+        }
+    }
+    let mut had = W(0i64);
+    let mut sound = W(0i64);
+    let mut first = W(0i64);
+    for &(a, b) in &wild {
+        let mut c = W(0i64);
+        for &(x, y) in &wild {
+            if x + y == a + b {
+                c = c + W(1);
+            }
+        }
+        if (a + b).0 != 0 && c * W(4) >= some && c > had {
+            had = c;
+            sound = a + b;
+            first = a;
+        }
+    }
+    if sound.0 < 1 {
+        return None;
+    }
+    let mut h = rows;
+    'less: for _ in 0..rows.0 {
+        if h.0 > 16 && frame_size(q, h) > bytes - sound * r { h = h - W(1) } else { break }
+    }
+    for i in 0..wild.len() {
+        let e = end_of(f, many(i));
+        if e.0 >= 0 && i < wild.len() {
+            let (a, b) = wild[i]; // some may have been found with it before them, and others with it behind them
+            super::counts::put(ends, many(i), e + ((if a + b == sound { a } else { first }) + h - rows) * r);
+        }
+    }
+    Some(h)
+}
+
+/// What the walk needs to know.
+#[derive(Drop)]
+struct Course {
+    rows: Int,
+    bytes: Int, // of a frame
+    most: Int,  // so many frames fit into the data
+    fit: Real,  // how well those that were looked at closely fit on average
+}
+
+/// The best place for the first plane's end near `near`, as the beginning of the frame, or -1.
+fn beginning(d: &[u8], s: Rows, near: Int, rows: Int) -> Int {
+    let l = look(d, s, near, rows, rows);
+    match best(s, &l, rows) {
+        Some((t, _)) => l.low + t - rows * s.long,
+        None => NONE,
+    }
+}
+
+/// From a frame on to one end, from frame to frame. `out` gets them in that order; false if these are no frames.
+fn walk(d: &[u8], s: Rows, q: Shape, c: &Course, near: &[Int], from: Int, nth: Int, usual: Real, on: bool, away: &mut Away, tally: &mut [Int; 3], out: &mut Vec<Int>) -> bool {
+    let n = many(d.len());
+    let r = s.long;
+    let far = W(2) * W(REACH) * r;
+    let long = c.bytes;
+    let nine = share(9, 10);
+    let mut had = usual; // how well the last one fitted
+    let mut j = nth;
+    let mut x = from;
+    'steps: for _ in 0..(W(2) * c.most + W(2)).0 {
+        let mut y = NONE;
+        let mut g = count(W(-1000000000));
+        for skips in 0..2usize {
+            if g >= nine * had {
+                break;
+            }
+            for z in 0..a_len(away) {
+                let a = whole(&away.far, W(z)); // those that skip a frame only if no other fits
+                let t = if on { x + a } else { x - a };
+                if t.0 < 0 || t + long > n || (if on { t < x + long } else { t + long > x }) || (a >= long + over(long, W(2))) != (skips == 1) {
+                    continue;
+                }
+                let h = check(d, s, q, t, c.rows);
+                if h > g {
+                    g = h;
+                    y = t;
+                }
+            }
+        }
+        let strange = y.0 < 0 || g < nine * had;
+        if g < nine * had {
+            // does one fit better near the next place that looks like one?
+            'later: for _ in 0..near.len() {
+                let there = whole(near, j) - c.rows * r;
+                if j.0 >= 0 && j < many(near.len()) && (if on { there < x + long - W(REACH) * r } else { there + long - W(REACH) * r > x }) {
+                    j = if on { j + W(1) } else { j - W(1) };
+                } else {
+                    break;
+                }
+            }
+            let there = whole(near, j) - c.rows * r;
+            if j.0 >= 0 && j < many(near.len()) && (y.0 < 0 || (y - there < far && there - y < far)) {
+                let t = beginning(d, s, whole(near, j), c.rows);
+                if t.0 >= 0 && t + long <= n && (if on { t >= x + long } else { t + long <= x }) {
+                    let h = check(d, s, q, t, c.rows);
+                    if h > share(1, 4) * c.fit && h > share(102, 100) * g {
+                        g = h;
+                        y = t;
+                    }
+                }
+            }
+        }
+        if y.0 < 0 || g < share(1, 4) * c.fit {
+            y = NONE; // a black frame has no edges, but there may be others beyond it
+            'beyond: for _ in 0..BEYOND {
+                if j.0 < 0 || j >= many(near.len()) || y.0 >= 0 {
+                    break;
+                }
+                let t = beginning(d, s, whole(near, j), c.rows);
+                if t.0 >= 0 && t + long <= n && (if on { t >= x + long } else { t + long <= x }) {
+                    let h = check(d, s, q, t, c.rows);
+                    if h > share(1, 2) * c.fit {
+                        g = h;
+                        y = t;
+                    }
+                }
+                j = if on { j + W(1) } else { j - W(1) };
+            }
+            if y.0 < 0 {
+                return true;
+            }
+            // those between them, if frames are equally far apart
+            let dist = whole(&away.far, W(0));
+            let a = if on { y - x } else { x - y };
+            if a_len(away) > 0 && dist >= long && rest(a, dist).0 == 0 && over(a, dist) <= c.most {
+                for i in 1..over(a, dist).0 {
+                    if many(out.len()) < c.most {
+                        out.push(if on { x + W(i) * dist } else { x - W(i) * dist });
+                    }
+                }
+            }
+        }
+        let a = if on { y - x } else { x - y };
+        if a < W(2) * long {
+            add(away, a);
+        }
+        tally[0] = tally[0] + W(1); // all steps, those at distances that weren't seen before, and those where the edges fit about as well as in the last one
+        if strange {
+            tally[1] = tally[1] + W(1);
+        }
+        if g > share(8, 10) * had && g < share(5, 4) * had {
+            tally[2] = tally[2] + W(1);
+        }
+        if tally[0].0 >= STEPS && tally[1] * W(2) > tally[0] && tally[2] * W(5) < tally[0] * W(2) {
+            return false; // the pictures of a video are alike
+        }
+        had = g;
+        if many(out.len()) >= c.most {
+            return true;
+        }
+        out.push(y);
+        x = y;
+    }
+    true
+}
+
+/// A frame at either end that is a few bytes too long: then all are off by that much.
+fn moved(d: &[u8], s: Rows, q: Shape, c: &Course, away: &Away, to: Vec<Int>) -> Vec<Int> {
+    let n = many(d.len());
+    let m = many(to.len());
+    let long = c.bytes;
+    let start = whole(&to, W(0));
+    let end = whole(&to, m - W(1)) + long;
+    let mut by = W(0i64);
+    for z in 0..a_len(away) {
+        let a = whole(&away.far, W(z));
+        if by.0 != 0 || a < long {
+            continue; // (seen before the number of rows was certain)
+        }
+        let past = end + a - n;
+        let under = a - start;
+        if past.0 > 0 && past <= s.long && past <= start {
+            by = W(0) - past;
+        } else if under.0 > 0 && under <= s.long && end + under <= n {
+            by = under;
+        }
+        if s.wide.0 == 2 && odd(by) {
+            by = if by.0 < 0 {
+                if by - W(1) >= W(0) - start { by - W(1) } else { W(0) }
+            } else if end + by + W(1) <= n {
+                by + W(1)
+            } else {
+                W(0)
+            }; // samples begin where they did
+        }
+    }
+    if by.0 == 0 {
+        return to;
+    }
+    let mut g = float(0);
+    let some = least(m, W(SAMPLE));
+    for i in 0..some.0 {
+        let mut b = count(W(-1000000000));
+        for o in 0..9i64 {
+            b = larger(b, check(d, s, q, whole(&to, W(i)) + by + (W(o) - W(4)) * s.wide, c.rows));
+        }
+        g = g + b;
+    }
+    if some.0 < 1 || g / count(some) <= share(6, 10) * c.fit {
+        return to;
+    }
+    let mut out: Vec<Int> = Vec::with_capacity(to.len().saturating_add(1));
+    let mut last = W(0i64);
+    for y in 0..a_len(away) {
+        let a = whole(&away.far, W(y));
+        if last.0 == 0 && a >= long && (if by.0 < 0 { end + by + a <= n } else { start + by >= a }) {
+            last = a;
+        }
+    }
+    if last.0 > 0 && by.0 > 0 {
+        out.push(start + by - last);
+    }
+    for &x in &to {
+        out.push(x + by);
+    }
+    if last.0 > 0 && by.0 < 0 {
+        out.push(end - long + by + last);
+    }
+    out
+}
+
+/// What lies between frames may never change, and the samples around it do: that tells where they begin to the byte.
+fn by_mark(d: &[u8], s: Rows, q: Shape, long: Int, to: Vec<Int>) -> Vec<Int> {
+    let m = many(to.len());
+    let n = many(d.len());
+    if m.0 < 3 {
+        return to;
+    }
+    let mut gaps: Vec<Int> = Vec::new();
+    for i in 0..least(m - W(1), W(9)).0 {
+        gaps.push(whole(&to, W(i) + W(1)) - whole(&to, W(i)) - long);
+    }
+    let mut often = W(0i64);
+    let mut gap = W(0i64);
+    for &g in &gaps {
+        let c = alike(&gaps, g);
+        if c > often {
+            often = c;
+            gap = g;
+        }
+    }
+    if gap.0 < 1 || gap.0 > GAP {
+        return to;
+    }
+    // where the edges of the picture never change either, the first and the last sample still have to be like those below and above
+    let by = s.wide;
+    let last = last_row(q);
+    let mut same = W(0i64);
+    let mut is = W(0i64);
+    let mut reach = W(8) * s.apart;
+    let mut had = W(9223372036854775807i64);
+    'places: for z in 0..520i64 {
+        let z = W(z);
+        if z > over(W(2) * reach, by) {
+            break;
+        }
+        let t = (if odd(z) { W(1) } else { W(-1) }) * over(z + W(1), W(2)) * by; // 0, 1, -1, 2, ...
+        if (whole(&to, W(0)) + t).0 < 0 || whole(&to, m - W(1)) + long + t > n {
+            continue;
+        }
+        let mut c = W(0i64);
+        for j in 0..gap.0 {
+            let mut seen = NONE;
+            let mut ok = true;
+            for i in 0..least(m - W(1), W(32)).0 {
+                let x = whole(&to, W(i));
+                if whole(&to, W(i) + W(1)) - x - long == gap {
+                    let b = byte(d, x + long + t + W(j));
+                    if seen.0 >= 0 && b != seen {
+                        ok = false;
+                    }
+                    seen = b;
+                }
+            }
+            if ok {
+                c = c + W(1);
+            }
+        }
+        let mut u = W(0i64);
+        for i in 0..least(m, W(32)).0 {
+            let a = whole(&to, W(i)) + t;
+            let b = a + long - by;
+            u = u + differ(d, s, a, a + s.long) + differ(d, s, b, b - last);
+        }
+        if c > same || (c == same && u < had) {
+            same = c;
+            had = u;
+            is = t;
+        }
+        if z.0 == 0 && same == gap {
+            reach = if s.apart == by { by } else { W(0) }; // nothing says that they are wrong, but one sample of the edge may be a byte that never changes
+            had = u / W(4);
+        }
+    }
+    if same != gap || is.0 == 0 {
+        return to;
+    }
+    let mut out: Vec<Int> = Vec::with_capacity(to.len());
+    for &x in &to {
+        out.push(x + is);
+    }
+    out
+}
+
+/// `near` are places where the first plane may end, give or take some rows; it has between `low` and `high` rows.
+pub fn place(d: &[u8], s: Rows, q: Shape, low: Int, high: Int, near: &[Int]) -> Option<Placed> {
+    let n = many(d.len());
+    let r = s.long;
+    let m = many(near.len());
+    let k = least(m, W(SAMPLE));
+    let mut nth: Vec<Int> = Vec::new();
+    let mut ends: Vec<Int> = Vec::new();
+    for i in 0..k.0 {
+        let i = W(i);
+        let p = if m.0 <= SAMPLE { i } else { over(over(i, W(2)) * W(2) * (m - W(2)), W(SAMPLE - 2)) + rest(i, W(2)) }; // neighbors, for how far they are apart
+        nth.push(p);
+        ends.push(whole(near, p));
+    }
+    let mut f = Few { nth, look: Vec::new(), at: Vec::new(), usual: Vec::new() };
+    let mut away = Away { far: Vec::new(), many: Vec::new() };
+    let (mut low, mut high) = (low, high);
+    let mut rows = low;
+    'again: for round in 0..2usize {
+        let trimmed = round > 0;
+        f.look = Vec::new();
+        f.at = Vec::new();
+        f.usual = Vec::new();
+        away = Away { far: Vec::new(), many: Vec::new() };
+        for &e in &ends {
+            f.look.push(look(d, s, e, low, high));
+        }
+        if q.more != More::Halves && !trimmed {
+            let (a, b) = heights(s, q, &f, low, high);
+            low = a;
+            high = b;
+        }
+        rows = height(s, &f, low, high);
+        for l in &f.look {
+            match best(s, l, rows) {
+                Some((at, g)) => {
+                    f.at.push(at);
+                    f.usual.push(g);
+                }
+                None => {
+                    f.at.push(NONE);
+                    f.usual.push(count(W(-1000000000)));
+                }
+            }
+        }
+        if !together(s, q, &mut f, rows) {
+            shifted(s, &mut f, rows);
+        }
+        for i in 0..k.0 {
+            let (a, b) = (end_of(&f, W(i)), end_of(&f, W(i) + W(1)));
+            if W(i) + W(1) >= k || whole(&f.nth, W(i) + W(1)) != whole(&f.nth, W(i)) + W(1) || a.0 < 0 || b.0 < 0 {
+                continue;
+            }
+            if b - a >= frame_size(q, rows) - W(4) * r {
+                add(&mut away, b - a);
+            }
+        }
+        if trimmed {
+            break;
+        }
+        rows = filled(d, s, q, &mut f, &away, rows, high);
+        match without_sound(d, s, q, &f, rows, &mut ends) {
+            Some(h) => {
+                low = h;
+                high = h;
+            }
+            None => break,
+        }
+    }
+    let long = frame_size(q, rows);
+    let mut from: Vec<Int> = Vec::new();
+    for i in 0..k.0 {
+        let e = end_of(&f, W(i));
+        let x = if e.0 < 0 { NONE } else { e - rows * r };
+        from.push(if x.0 < 0 || x + long > n { NONE } else { x });
+    }
+    let mut fit = float(0);
+    let mut c = W(0i64);
+    let mut usual: Vec<Real> = Vec::new();
+    for &x in &from {
+        let g = if x.0 < 0 { float(0) } else { check(d, s, q, x, rows) };
+        usual.push(g);
+        if x.0 >= 0 {
+            fit = fit + g;
+            c = c + W(1);
+        }
+    }
+    if c.0 < 1 || long.0 < 1 {
+        return None;
+    }
+    fit = fit / count(c);
+    let mut first = NONE;
+    for i in 0..k.0 {
+        if whole(&from, W(i)).0 >= 0 && (first.0 < 0 || size_of(real(&usual, W(i)) - fit) < size_of(real(&usual, first) - fit)) {
+            first = W(i);
+        }
+    }
+    // from there on to both ends, from frame to frame. If that doesn't get far, one of them wasn't one, and it is tried from others
+    let way = Course { rows, bytes: long, most: over(n, long) + W(2), fit };
+    let mut to: Vec<Int> = Vec::new();
+    'tries: for tries in 1..4usize {
+        let mut behind: Vec<Int> = Vec::new();
+        let mut before: Vec<Int> = Vec::new();
+        let mut tally = [W(0i64); 3];
+        let (x, j, g) = (whole(&from, first), whole(&f.nth, first), real(&usual, first));
+        if !walk(d, s, q, &way, near, x, j, g, true, &mut away, &mut tally, &mut behind) || !walk(d, s, q, &way, near, x, j, g, false, &mut away, &mut tally, &mut before) {
+            return None;
+        }
+        to = Vec::with_capacity(before.len().saturating_add(behind.len()).saturating_add(1));
+        for i in 0..before.len() {
+            let o = before.len().saturating_sub(i).saturating_sub(1);
+            to.push(whole(&before, many(o)));
+        }
+        to.push(x);
+        to.extend_from_slice(&behind);
+        if tries > 2 || k.0 < 3 || many(to.len()) * W(2) >= m {
+            break;
+        }
+        let g = size_of(real(&usual, first) - fit);
+        let mut other = NONE;
+        for i in 0..k.0 {
+            let h = size_of(real(&usual, W(i)) - fit);
+            if whole(&from, W(i)).0 >= 0 && (h > g || (h == g && W(i) > first)) && (other.0 < 0 || h < size_of(real(&usual, other) - fit)) {
+                other = W(i);
+            }
+        }
+        if other.0 < 0 {
+            break;
+        }
+        first = other;
+    }
+    if a_len(&away) > 0 {
+        to = moved(d, s, q, &way, &away, to);
+    }
+    // whatever happens above, frames lie within the data and don't overlap
+    let mut out: Vec<Int> = Vec::with_capacity(to.len());
+    let mut end = W(0i64);
+    for &x in &to {
+        if x >= end && x + long <= n {
+            out.push(x);
+            end = x + long;
+        }
+    }
+    Some(Placed { rows, from: by_mark(d, s, q, long, out) })
+}

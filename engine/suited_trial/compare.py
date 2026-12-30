@@ -1,5 +1,6 @@
-"""compare.py FROM TO COUNT: packs COUNT made-up pieces of data for each seed from FROM to TO by path 4, by last bytes, with engine/either and with prototype/fast. Both have to write the same.
-What Rattle writes has to come back in Rattle, and in C where C writes something else. Then it says how many are different: none may be.
+"""compare.py FROM TO COUNT: packs COUNT made-up pieces of data for each seed from FROM to TO by path 4, by last bytes, with engine/either and with prototype/fast. Both have to write the same,
+but for texts that are read from the start (way 0): there C may switch on ways to foretell that take a search, which this packer leaves out (see engine/switches). These are counted apart.
+What Rattle writes has to come back in Rattle, and in C where C writes something else. Then it says how many others are different: none may be.
 The settings: see engine/pieces/pieces.py."""
 
 import os
@@ -30,7 +31,7 @@ def packed(d):
 
 first, last, count = map(int, sys.argv[1:])
 c, rattle = programs("suited")
-total = size = other = chosen = 0
+total = size = other = chosen = texts = 0
 ways = [0] * 10
 sizes = [0, 0]
 with tempfile.TemporaryDirectory() as tmp:
@@ -51,9 +52,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(f"seed {seed}, case {k}, n {n}: way {suits} suits it in C, and {mine} here")
             if a != b:
                 at = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
-                print(f"seed {seed}, case {k}, n {n}, way {way}, {jobs} threads: {len(a)} bytes in C, {len(b)} here, the first difference at {at}")
+                texts += way == 0
+                if way:
+                    print(f"seed {seed}, case {k}, n {n}, way {way}, {jobs % 256} threads, {jobs // 256} MiB: {len(a)} bytes in C, {len(b)} here, the first difference at {at}")
+                    other += 1
                 differ.append((d, b))
-        other += len(differ)
         if differ:
             (tmp / "differ").write_bytes(b"".join(pack((len(d), b)) for d, b in differ))
             run(c, "back", tmp / "differ", tmp / "back")
@@ -61,6 +64,6 @@ with tempfile.TemporaryDirectory() as tmp:
             for d, _ in differ:
                 assert back[i] == 1 and back[i + 5 : i + 5 + len(d)] == d, "C doesn't restore it"
                 i += 5 + len(d)
-print(f"seeds {first} to {last}: {total} pieces, {size} bytes, which C packs to {sizes[0]} and Rattle to {sizes[1]}; {other} are packed in another way, and another way suits {chosen}. By way: {ways}. Seconds: "
+print(f"seeds {first} to {last}: {total} pieces, {size} bytes, which C packs to {sizes[0]} and Rattle to {sizes[1]}; {texts} texts and {other} others are packed in another way, and another way suits {chosen}. By way: {ways}. Seconds: "
       + ", ".join(f"{k} {v:.0f}" for k, v in spent.items()))
 sys.exit(1 if other or chosen else 0)

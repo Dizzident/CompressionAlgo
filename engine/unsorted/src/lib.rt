@@ -1,0 +1,287 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Finds blocks of bzip2 in data and opens those that the crate `bzip` packs again bit by bit: `bz_encode` of `prototype/fast/fast.c`, with what it needs of `unbzip.h` beside it. A block can be opened
+//! wherever its mark is met, at any bit, also behind the start of the data. Nothing is promised here but that this ends and never panics.
+
+pub mod opening;
+
+use blocks::join;
+use bzip::notes::Wish;
+use bzip::runs::{joined, shorten};
+use bzip::Parts;
+use lists::{at8, put8};
+use opening::{look, open, Block};
+
+/// Data without its blocks.
+#[derive(Drop)]
+pub struct Loose {
+    pub parts: Parts,
+    pub found: u64,      // runs of blocks that follow each other
+    pub want: Vec<Wish>, // what to note about each block
+    pub end: usize,      // it is only the first part of the data, up to here
+}
+
+/// So many bytes may the texts have in all.
+pub const MOST: usize = 201326592;
+/// Data may be cut where a block doesn't fit any more, into pieces of at least so many bytes.
+const PIECE: usize = 4194304;
+/// Longer data isn't looked at.
+const LONGEST: usize = 1073741824;
+
+const MARK: u64 = 0x314159265359;
+const LAST: u64 = 0x177245385090;
+
+/// The pairs of bytes that a mark has at a place of 0 to 3, if it begins at any bit of a byte.
+fn pairs() -> Vec<u8> {
+    let mut some: Vec<u8> = vec![0; 65536];
+    for s in 0..8u32 {
+        let v = MARK << 16 << s;
+        for k in 0..4u32 {
+            put8(&mut some, (v >> (48 - 8 * k) & 65535) as usize, 1);
+        }
+    }
+    some
+}
+
+/// The next mark from bit `from` on. At least five whole bytes of it lie in the data as they are, shifted in one of eight ways, and two of them at each fourth place.
+fn mark(d: &[u8], some: &[u8], from: usize) -> Option<usize> {
+    let all = d.len().saturating_mul(8);
+    for q in from / 32..d.len() / 4 + 1 {
+        let p = q.saturating_mul(4);
+        if p >= d.len() || d.len() - p < 2 {
+            break;
+        }
+        if at8(some, d[p] as usize * 256 + d[p + 1] as usize) == 0 {
+            continue;
+        }
+        let low = p.saturating_mul(8).saturating_sub(32);
+        for at in if low > from { low } else { from }..p.saturating_mul(8).saturating_add(1) {
+            if all < 48 || at > all - 48 {
+                break;
+            }
+            if look(d, at) >> 16 == MARK {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// How much text n bytes may give.
+fn room(n: usize) -> usize {
+    let most = if n >= 4194304 { n.saturating_mul(16) } else if n < 262144 { n.saturating_mul(256) } else { 67108864 };
+    if most < MOST { most } else { MOST }
+}
+
+/// The blocks, and their texts.
+#[derive(Drop)]
+struct All {
+    blocks: Vec<Block>,
+    texts: Vec<u8>,
+    full: bool, // there was one more, whose text would be too much
+}
+
+fn blocks(d: &[u8]) -> All {
+    let mut all = All { blocks: Vec::new(), texts: Vec::new(), full: false };
+    let some = pairs();
+    let most = room(d.len());
+    let mut end = 0;
+    let mut next = 0;
+    // marks don't lie across each other, so there can't be more of them
+    for _ in 0..d.len() / 6 + 1 {
+        let at = match mark(d, &some, next) {
+            None => break,
+            Some(at) => at,
+        };
+        next = at.saturating_add(48);
+        if at != end && at / 8 < end.div_ceil(8) {
+            continue;
+        }
+        if let Some((b, t)) = open(d, at) {
+            if t.len() > most.saturating_sub(all.texts.len()) {
+                all.full = true;
+                break;
+            }
+            join(&mut all.texts, &t);
+            end = b.end;
+            all.blocks.push(b);
+        }
+    }
+    all
+}
+
+/// The bytes of l from a to b, or none if there aren't such.
+fn cut(l: &[u8], a: usize, b: usize) -> &[u8] {
+    if a <= b && b <= l.len() { &l[a..b] } else { &[] }
+}
+
+/// Whether `BZh` and a digit are the last bytes of `before`: the size of the blocks then, or 0.
+fn fresh(before: &[u8], shift: u32) -> u64 {
+    let n = before.len();
+    if shift > 0 || n < 4 {
+        return 0;
+    }
+    let level = before[n - 1];
+    if before[n - 4] == 66 && before[n - 3] == 90 && before[n - 2] == 104 && level >= 49 && level <= 57 { level as u64 - 48 } else { 0 }
+}
+
+/// The size of blocks by the first one of a run, if a stream doesn't begin just before it and others follow.
+fn level(text: &[u8]) -> u64 {
+    let x = shorten(text, 900000).run.len().saturating_add(19) as u64 / 100000;
+    if x < 1 { 1 } else if x > 9 { 9 } else { x }
+}
+
+/// Keeps the tables of a block, in whole bytes. Returns how many.
+fn keep(tables: &mut Vec<u8>, d: &[u8], b: &Block) -> usize {
+    let n = b.to.saturating_sub(b.from).div_ceil(8);
+    for k in 0..n {
+        let i = b.from.saturating_add(k.saturating_mul(8));
+        let some = b.to.saturating_sub(i);
+        let v = (look(d, i) >> 56) as u8;
+        tables.push(if some < 8 { v & (255u8 << (8 - some % 8) as u32 % 8) } else { v });
+    }
+    n
+}
+
+/// Whether the stream ends behind bit `end`: the sum over its blocks, and the byte where that ends. If it began with this run, `sum` has to be that sum.
+fn ends(d: &[u8], end: usize, known: bool, sum: u32, next: usize) -> Option<(u32, usize)> {
+    let all = d.len().saturating_mul(8);
+    if all < 80 || end > all - 80 || look(d, end) >> 16 != LAST {
+        return None;
+    }
+    let sums = (look(d, end + 48) >> 32) as u32;
+    let to = end + 80;
+    let left = (8 - to % 8) % 8;
+    if left > 0 && at8(d, to / 8) % (1u8 << left as u32) != 0 {
+        return None;
+    }
+    // what looks like the sum may be where the next block begins
+    if known && sums != sum || to.div_ceil(8) > next / 8 {
+        return None;
+    }
+    Some((sums, to.div_ceil(8)))
+}
+
+/// The sum of the stream before this run, from the one behind it.
+fn before(sums: u32, b: &[Block]) -> u32 {
+    let mut v = sums;
+    for k in 0..b.len() {
+        v = (v ^ b[b.len() - 1 - k].sum).rotate_right(1);
+    }
+    v
+}
+
+/// What there is so far.
+#[derive(Drop)]
+struct Taken {
+    rest: Vec<u8>,
+    tables: Vec<u8>,
+    want: Vec<Wish>,
+    done: usize, // how much of the data
+    text: usize, // and of the texts
+}
+
+/// One run of blocks, with these texts: what stands before it, the blocks, and what stands behind it. `next` is the bit where the next run begins.
+fn taken(w: &mut Taken, whole: &[u8], d: &[u8], texts: &[u8], run: &[Block], next: usize) {
+    let (begin, size, end) = if run.len() > 0 { (run[0].at, run[0].size, run[run.len() - 1].end) } else { return };
+    let from = begin / 8;
+    let shift = (begin % 8) as u32;
+    let gap = cut(d, w.done, from);
+    join(&mut w.rest, gap);
+    if shift > 0 {
+        w.rest.push(at8(d, from) & !(255u8 >> shift));
+    }
+    let known = fresh(gap, shift);
+    let blocks = if known > 0 { known } else if run.len() > 1 { level(cut(texts, 0, size)) } else { 9 };
+    let mut sum: u32 = 0;
+    let mut at: usize = 0;
+    let mut x = Wish {
+        gap: from.saturating_sub(w.done) as u64, shift: shift as u64, level: blocks, left: texts.len() as u64, full: false, size: 0, longest: 0, kept: 0, tie: 0, last: false, sum: 0, over: 0,
+    };
+    for k in 0..run.len() {
+        let b = run[k];
+        x.full = shorten(cut(texts, at, texts.len()), ((blocks % 10) as usize * 100000).saturating_sub(19)).used == b.size;
+        x.size = b.size as u64;
+        x.longest = b.longest;
+        x.kept = if b.longest == 0 { keep(&mut w.tables, whole, &b) as u64 } else { 0 };
+        x.tie = b.tie as u64;
+        sum = joined(sum, b.sum);
+        at = at.saturating_add(b.size);
+        if k + 1 < run.len() {
+            w.want.push(x);
+        }
+    }
+    match ends(d, end, known > 0, sum, next) {
+        Some((sums, to)) => {
+            x.last = true;
+            x.sum = if known > 0 { 0 } else { before(sums, run) as u64 };
+            w.done = to;
+        }
+        None => {
+            w.done = end / 8;
+            // where the data was cut, it ends with the bits that its last byte still has
+            if w.done < d.len() && end % 8 > 0 {
+                x.over = (end % 8) as u64;
+                w.rest.push(at8(d, w.done) & 255u8 >> (end % 8) as u32);
+                w.done += 1;
+            }
+        }
+    }
+    w.want.push(x);
+}
+
+/// Where the run ends that begins with block k: the blocks before that follow each other.
+fn behind(b: &[Block], k: usize) -> usize
+    requires { k < length b.now }
+    ensures { (k < result) × (result ≤ length b.now) }
+{
+    for e in k + 1..b.len() {
+        if b[e].at != b[e - 1].end {
+            return e;
+        }
+    }
+    b.len()
+}
+
+/// How much text these blocks have.
+fn sizes(b: &[Block]) -> usize {
+    let mut n: usize = 0;
+    for x in b {
+        n = n.saturating_add(x.size);
+    }
+    n
+}
+
+/// Takes the data apart, if there are blocks in it that can be packed again. If `cuts`, it may be only the first part of it, up to where a block ends behind which another one's text would be too much.
+pub fn find(whole: &[u8], cuts: bool) -> Option<Loose> {
+    if whole.len() > LONGEST {
+        return None;
+    }
+    let All { blocks: b, texts, full } = blocks(whole);
+    if b.len() == 0 {
+        return None;
+    }
+    let mut n = whole.len();
+    let last = b[b.len() - 1].end / 8;
+    if full && cuts && last >= PIECE && last < n && n - last >= PIECE {
+        n = last;
+    }
+    let d = cut(whole, 0, n);
+    let mut w = Taken { rest: Vec::new(), tables: Vec::new(), want: Vec::new(), done: 0, text: 0 };
+    let mut found: u64 = 0;
+    let mut k: usize = 0;
+    while k < b.len() {
+        let e = behind(&b, k);
+        let to = w.text.saturating_add(sizes(&b[k..e]));
+        let next = if e < b.len() { b[e].at } else { usize::MAX };
+        let mine = cut(&texts, w.text, to);
+        taken(&mut w, whole, d, mine, &b[k..e], next);
+        w.text = to;
+        found = found.saturating_add(1);
+        k = e;
+    }
+    join(&mut w.rest, cut(d, w.done, d.len()));
+    let Taken { rest, tables, want, .. } = w;
+    Some(Loose { parts: Parts { rest, texts, tables }, found, want, end: n })
+}

@@ -1,0 +1,165 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Finds out whether a sound went through a lossy codec, and then writes it as the overlapping blocks that the codec made of it: `lapped_encode` of prototype/fast/fast.c. Sound that has been
+//! there is a sum of blocks, each the transform of small whole numbers times a smooth curve. Nothing is promised of what is written: whoever needs that restores it and compares.
+
+mod curves;
+mod ear;
+mod runs;
+mod said;
+
+use blocks::{join, put_number};
+use curves::{block, Solved};
+use ear::{ear, heard};
+use lapped::{kind, shared, Lapped};
+use lists::at8;
+use mirror::Target;
+use runs::{runs, Spot};
+use said::{lefts, tree};
+use std::mem;
+use waves::{float, whole, Block};
+
+ghost { from Rattle.waves.specs use Near };
+
+/// A sound as blocks: the numbers in front with the stream, and the samples that no block covers.
+#[derive(Drop)]
+pub struct Overlapped {
+    pub front: Vec<u8>,
+    pub left: Vec<u8>,
+}
+
+/// How many bits a number has.
+fn long(v: i32) -> usize {
+    (32 - v.unsigned_abs().leading_zeros() % 33) as usize
+}
+
+/// How many numbers of each length the blocks have, up to the last one of each block that isn't 0.
+fn counts(all: &[Vec<Solved>], wide: bool) -> Vec<u64> {
+    let mut out: Vec<u64> = vec![0; 16];
+    for run in all {
+        for s in run {
+            if s.block.long == wide {
+                let mut zeros: u64 = 0;
+                for &q in &s.block.q {
+                    if q == 0 {
+                        zeros = zeros.saturating_add(1);
+                    } else {
+                        more(&mut out, 0, zeros);
+                        more(&mut out, long(q), 1);
+                        zeros = 0;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn more(l: &mut Vec<u64>, i: usize, by: u64) {
+    if i < l.len() {
+        l[i] = l[i].saturating_add(by);
+    }
+}
+
+/// Where the first and the last block of a run have their centers.
+fn reach(run: &[Spot]) -> (usize, usize) {
+    if run.len() == 0 { (0, 0) } else { (run[0].center, run[run.len() - 1].center) }
+}
+
+/// The sound whose samples, of 2 bytes each, begin at `head`.
+pub fn overlapped(d: &[u8], head: usize) -> Option<Overlapped> {
+    if head > d.len() || d.len() > 1073741824 {
+        return None;
+    }
+    let n = (d.len() - head) / 2;
+    if n < 8192 {
+        return None;
+    }
+    let mut want: Vec<u16> = Vec::with_capacity(n);
+    let mut x: Vec<ear::Real> = Vec::with_capacity(n);
+    for i in 0..n {
+        let at = i.saturating_mul(2).saturating_add(head);
+        let v = at8(d, at) as u16 + at8(d, at.saturating_add(1)) as u16 * 256;
+        want.push(v);
+        x.push(whole(v.cast_signed() as i64));
+    }
+    let e = ear();
+    let spots = runs(&e, &x);
+    let mut covered: usize = 0;
+    for run in &spots {
+        let (from, to) = reach(run);
+        covered = covered.saturating_add(to.saturating_sub(from));
+    }
+    if covered < n / 8 || covered == 0 {
+        return None;
+    }
+    let mut all: Vec<Vec<Solved>> = Vec::new();
+    for run in &spots {
+        let mut l: Vec<Solved> = Vec::with_capacity(run.len());
+        for s in run {
+            l.push(block(&e, s, &heard(&e, &x, s.center, s.sort)));
+        }
+        all.push(l);
+    }
+    mem::drop(x);
+    let short = tree(&counts(&all, false));
+    let wide = tree(&counts(&all, true));
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, head as u64);
+    put_number(&mut front, spots.len() as u64);
+    join(&mut front, &short.depths);
+    join(&mut front, &wide.depths);
+    let mut l = Lapped { short: kind(&e.waves, false), long: kind(&e.waves, true), shared: shared(), sum: vec![float(0); n] };
+    let mut t = Target::new();
+    let mut left: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    let mut k: usize = 0;
+    for run in all {
+        let (from, to) = if k < spots.len() { reach(&spots[k]) } else { (0, 0) };
+        k = k.saturating_add(1);
+        put_number(&mut front, from.saturating_sub(at) as u64);
+        put_number(&mut front, run.len() as u64);
+        let mut first = true;
+        let mut blocks: Vec<Block> = Vec::with_capacity(run.len());
+        for mut s in run {
+            if first {
+                put_number(&mut front, if s.block.left { 2 } else { 0 } + if s.block.long { 1 } else { 0 });
+                first = false;
+            }
+            said::block(&mut t, &mut l, &short, &wide, &mut s);
+            blocks.push(s.block);
+        }
+        waves::add(&mut l.sum, &e.waves, &near(blocks));
+        lefts(&mut t, &mut l.shared, &l.sum, &want, from, to);
+        samples(&mut left, d, head, at, from);
+        at = to;
+    }
+    samples(&mut left, d, head, at, n);
+    let s = t.finish();
+    put_number(&mut front, s.len() as u64);
+    join(&mut front, &s);
+    Some(Overlapped { front, left })
+}
+
+/// The blocks whose centers are places that a sound can have, which are all.
+fn near(l: Vec<Block>) -> Vec<Block>
+    ensures { Near result }
+{
+    let mut out: Vec<Block> = Vec::with_capacity(l.len());
+    for b in l {
+        if b.center < 1099511627776 {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// The bytes of the samples from one place up to another.
+fn samples(out: &mut Vec<u8>, d: &[u8], head: usize, from: usize, to: usize) {
+    let a = from.saturating_mul(2).saturating_add(head);
+    let b = to.saturating_mul(2).saturating_add(head);
+    if a <= b && b <= d.len() {
+        join(out, &d[a..b]);
+    }
+}

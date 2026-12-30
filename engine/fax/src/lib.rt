@@ -1,0 +1,350 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Rows of points as fax machines pack them (ITU-T T.6), written again: `fx_changes` and `fx_write` of `prototype/fast/fax.h`. Each row is told by where
+//! its colours change, seen from the row above. There are two ways that writers have, and a packer says which one it was.
+
+mod codes;
+
+use codes::{CODE, FAR_CODE, FAR_LONG, LONG};
+use lists::{at16, at8};
+
+ghost { from native.List use drop, take };
+
+// ---- bits, the highest one of a byte first
+
+/// What was written: whole bytes, and up to 7 bits more.
+#[derive(Drop)]
+pub struct Bits {
+    pub out: Vec<u8>,
+    pub rest: u32,
+    pub have: u32,
+}
+
+/// Byte number `left / 8` of all that is there, from its end.
+#[inline(always)]
+fn byte(all: u32, left: u32) -> u8
+    requires { left < 32 }
+    ensures { result ≡ all / 2 ^ left % 256 }
+{
+    ((all >> left) % 256) as u8
+}
+
+/// Writes the bytes that are whole now. `left` of the bits of `all` weren't written.
+#[inline(always)]
+fn whole(b: &mut Bits, all: u32, left: u32)
+    requires { left < 32 }
+    ensures { b.new ≡ specs.whole b.old.out all left }
+{
+    b.rest = all;
+    if left >= 16 {
+        b.out.push(byte(all, left - 8));
+        b.out.push(byte(all, left - 16));
+        b.have = left - 16;
+    } else if left >= 8 {
+        b.out.push(byte(all, left - 8));
+        b.have = left - 8;
+    } else {
+        b.have = left;
+    }
+}
+
+/// The lowest k bits of v, up to 16.
+fn put(b: &mut Bits, k: u32, v: u32)
+    ensures { b.new ≡ specs.put b.old k v }
+{
+    let k = if k > 16 { 16 } else { k };
+    let all = b.rest % 128 * (1u32 << k) + v % (1u32 << k);
+    whole(b, all, b.have % 8 + k);
+}
+
+// ---- where colours change
+
+/// Where the colours of a row change so far, first from white to black, and which one it has now: 1 is black.
+#[derive(Drop)]
+pub struct Turns {
+    pub at: Vec<u32>,
+    pub black: u8,
+}
+
+/// Point x of w. What lies behind the last one doesn't count.
+#[inline(always)]
+fn point(t: &mut Turns, bit: u8, x: u32, w: u32)
+    ensures { t.new ≡ specs.point t.old bit x w }
+{
+    if x < w && bit != t.black {
+        t.at.push(x);
+        t.black = bit;
+    }
+}
+
+/// The eight points of a byte, from x on.
+fn points(t: &mut Turns, b: u8, x: u32, w: u32)
+    requires { x ≤ 65536 }
+    ensures { t.new ≡ specs.points t.old b x w 8 }
+{
+    for k in 0..8u32 {
+        point(t, (b >> (7 - k)) % 2, x + k, w);
+    }
+}
+
+/// Where the colours of a row of w points change. Most bytes have the colour of the one before.
+pub fn turns(row: &[u8], w: u32) -> Vec<u32>
+    requires { length row.now ≤ 8192 }
+    ensures { result ≡ (specs.turns row.now w (length row.now)).at }
+{
+    let mut t = Turns { at: Vec::new(), black: 0 };
+    for i in 0..row.len() {
+        let b = at8(row, i);
+        if b != (if t.black == 0 { 0 } else { 255 }) {
+            points(&mut t, b, i as u32 * 8, w);
+        }
+    }
+    t.at
+}
+
+/// Change k of a row, or its width behind the last one.
+#[inline(always)]
+fn at(l: &[u32], k: usize, w: u32) -> u32
+    ensures { result ≡ specs.at l.now k w }
+{
+    if k < l.len() { l[k] } else { w }
+}
+
+/// Whether change k doesn't count for one that comes next: it is no further than `far`, or to the wrong colour.
+#[inline(always)]
+fn skips(l: &[u32], k: usize, far: u32, black: u32, w: u32) -> bool
+    ensures value { result ≡ specs.skips l.now k far black w }
+    ensures inside { result ≡ true → k < length l.now }
+{
+    let x = at(l, k, w);
+    k < l.len() && x < w && (x < far || (k % 2) as u32 != black)
+}
+
+/// The first change from k on that counts.
+fn on(l: &[u32], k: usize, far: u32, black: u32, w: u32) -> usize
+    ensures value { result ≡ specs.on l.now far black w (length l.now - k) k }
+    ensures inside { (result ≤ k) ⊎ (result ≤ length l.now) }
+{
+    let mut k = k;
+    'on: while skips(l, k, far, black, w) {
+        k += 1;
+    }
+    k
+}
+
+/// The first of the changes before k from which on all are at `far` or further.
+fn back(l: &[u32], k: usize, far: u32, w: u32) -> usize
+    ensures value { result ≡ specs.back l.now far w k }
+    ensures before { result ≤ k }
+{
+    let mut k = k;
+    'back: while k > 0 {
+        if at(l, k - 1, w) < far {
+            return k;
+        }
+        k -= 1;
+    }
+    0
+}
+
+// ---- a row
+
+/// How far a row is written: up to `far`, not with it, in which colour, and which changes come next above and in it.
+#[derive(Clone, Copy)]
+pub struct Pen {
+    pub far: u32,
+    pub black: u32,
+    pub k: usize,
+    pub m: usize,
+    ghost few: { (k ≤ 2 ^ 63) × (m ≤ 2 ^ 63) },
+}
+
+/// `far` runs of 2560 points.
+fn fars(b: &mut Bits, far: u32)
+    ensures { b.new ≡ specs.fars far b.old }
+{
+    for i in 0..far {
+        put(b, 12, 0x1f);
+    }
+}
+
+/// A run of fewer than 2624 points. `of` is where the codes of its colour begin.
+fn short(b: &mut Bits, of: usize, n: u32)
+    requires { of ≤ 91 }
+    ensures { b.new ≡ specs.short b.old of n }
+{
+    if n >= 1792 {
+        let i = ((n - 1792) / 64) as usize;
+        put(b, at8(&FAR_LONG, i) as u32, at16(&FAR_CODE, i) as u32);
+    } else if n >= 64 {
+        let i = of + 63 + (n / 64) as usize;
+        put(b, at8(&LONG, i) as u32, at16(&CODE, i) as u32);
+    }
+    let i = of + (n % 64) as usize;
+    put(b, at8(&LONG, i) as u32, at16(&CODE, i) as u32);
+}
+
+/// A run of n points.
+fn run(b: &mut Bits, black: u32, n: u32)
+    ensures { b.new ≡ specs.run b.old black n }
+{
+    let far = n.saturating_sub(64) / 2560;
+    fars(b, far);
+    short(b, if black == 0 { 0 } else { 91 }, n - far * 2560);
+}
+
+/// How far two places are from each other.
+#[inline(always)]
+fn apart(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.apart a b }
+{
+    if a > b { a - b } else { b - a }
+}
+
+/// A change just below one above: how far it lies to its side, up to 3.
+fn side(b: &mut Bits, a: u32, above: u32)
+    ensures { b.new ≡ specs.side b.old a above }
+{
+    let d = apart(a, above);
+    let right = if a > above { 3 } else { 2 };
+    if d == 0 {
+        put(b, 1, 1);
+    } else {
+        put(b, if d == 1 { 3 } else if d == 2 { 6 } else { 7 }, right);
+    }
+}
+
+/// Whether the run above between changes j and j + 1 has nothing below it before a.
+fn passed(up: &[u32], j: usize, a: u32, w: u32) -> bool
+    requires { (0 < j) × (j ≤ 2 ^ 63 + 12) }
+    ensures { result ≡ specs.passed up.now a w j }
+{
+    at(up, j - 1, w) < w && at(up, j, w) < w && at(up, j + 1, w) < a
+}
+
+/// Behind change k above, and change j - 1: how many runs more, up to five, have nothing below them before a.
+fn passing(up: &[u32], j: usize, a: u32, w: u32) -> usize
+    requires { (0 < j) × (j ≤ 2 ^ 63 + 2) }
+    ensures value { result ≡ specs.passing up.now a w 5 j }
+    ensures near { (j ≤ result) × (result ≤ j + 10) }
+{
+    let mut j = j;
+    for i in 0..5u32 {
+        if !passed(up, j, a, w) {
+            break;
+        }
+        j += 2;
+    }
+    j
+}
+
+/// Whether a run above that has nothing below it, from change k on, is passed by. Some writers look ahead first: if the change that comes then has to
+/// be written out as a run anyway, or only after so many passes, they write the run at once.
+fn passes(up: &[u32], k: usize, a: u32, w: u32, ahead: bool) -> bool
+    requires { k ≤ 2 ^ 63 }
+    ensures { result ≡ specs.passes up.now k a w ahead }
+{
+    if !ahead {
+        return true;
+    }
+    let j = passing(up, k + 2, a, w);
+    j < k + 12 && apart(a, if at(up, j - 1, w) < w { at(up, j, w) } else { w }) <= 3
+}
+
+/// One code.
+fn stroke(b: &mut Bits, p: Pen, up: &[u32], now: &[u32], w: u32, ahead: bool) -> Pen
+    ensures { (result, b.new) ≡ specs.stroke up.now now.now w ahead (p, b.old) }
+{
+    let k = on(up, back(up, p.k, p.far, w), p.far, p.black, w);
+    let b1 = at(up, k, w);
+    let b2 = if b1 < w { at(up, k + 1, w) } else { w };
+    let m = on(now, p.m, p.far, p.black, w);
+    let a1 = at(now, m, w);
+    if b2 < a1 && passes(up, k, a1, w, ahead) {
+        put(b, 4, 1);
+        return Pen { far: b2.wrapping_add(1), black: p.black, k, m };
+    }
+    if b2 >= a1 && apart(a1, b1) <= 3 {
+        side(b, a1, b1);
+        return Pen { far: a1.wrapping_add(1), black: if p.black == 0 { 1 } else { 0 }, k, m };
+    }
+    let a2 = if a1 < w { at(now, m + 1, w) } else { w };
+    put(b, 3, 1);
+    run(b, p.black, a1.saturating_sub(p.far.saturating_sub(1)));
+    run(b, if p.black == 0 { 1 } else { 0 }, a2.saturating_sub(a1));
+    Pen { far: a2.wrapping_add(1), black: p.black, k, m }
+}
+
+/// A row, from the changes of the one above and its own.
+fn row(b: &mut Bits, up: &[u32], now: &[u32], w: u32, ahead: bool)
+    requires { w < 65536 }
+    ensures { b.new ≡ specs.row b.old up.now now.now w ahead }
+{
+    let mut p = Pen { far: 0, black: 0, k: 0, m: 0 };
+    for i in 0..w + 1 {
+        if p.far > w {
+            break;
+        }
+        p = stroke(b, p, up, now, w, ahead);
+    }
+}
+
+// ---- a picture
+
+/// The first n bytes, and those behind them.
+fn first(l: &[u8], n: usize) -> &[u8]
+    ensures { result.now ≡ take n l.now }
+{
+    if n < l.len() { &l[..n] } else { l }
+}
+
+fn behind(l: &[u8], n: usize) -> &[u8]
+    ensures { result.now ≡ drop n l.now }
+{
+    if n < l.len() { &l[n..] } else { &l[l.len()..] }
+}
+
+/// How a picture was packed.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub ahead: bool, // the writer looked ahead
+    pub bare: bool,  // there is no mark at the end
+    pub loose: bool, // the last byte isn't filled up with zeros, so it isn't here
+}
+
+/// What stands behind the last row.
+fn end(b: &mut Bits, way: Way)
+    ensures { b.new ≡ specs.end b.old way }
+{
+    if !way.bare {
+        put(b, 12, 1);
+        put(b, 12, 1);
+    }
+    let have = b.have % 8;
+    if have > 0 && !way.loose {
+        put(b, 8 - have, 0);
+    }
+}
+
+/// A picture of h rows of w points, packed as `way` says, if it has no more than `most` bytes then.
+pub fn pack(rows: &[u8], w: u32, h: usize, way: Way, most: usize) -> Option<Vec<u8>>
+    requires { w < 65536 }
+    ensures { result ≡ specs.pack rows.now w h way most }
+{
+    let r = ((w + 7) / 8) as usize;
+    let mut b = Bits { out: Vec::new(), rest: 0, have: 0 };
+    let mut up: Vec<u32> = Vec::new();
+    let mut rest = rows;
+    for y in 0..h {
+        let now = turns(first(rest, r), w);
+        row(&mut b, &up, &now, w, way.ahead);
+        if b.out.len() > most {
+            return None;
+        }
+        up = now;
+        rest = behind(rest, r);
+    }
+    end(&mut b, way);
+    if b.out.len() > most { None } else { Some(b.out) }
+}

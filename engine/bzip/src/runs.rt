@@ -1,0 +1,85 @@
+//! What stands in front of the sorting: four to 255 equal bytes are written as four of them and how many more there are. And the sum over a text.
+
+/// A text so shortened, and how much of it that took.
+#[derive(Drop)]
+pub struct Short {
+    pub run: Vec<u8>,
+    pub used: usize,
+}
+
+/// What is known behind a byte: the last one, and how often it came in a row, or 0 at the start.
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub last: u8,
+    pub many: u32,
+}
+
+/// How many more than four there were.
+fn close(run: &mut Vec<u8>, many: u32)
+    ensures { run.new ≡ specs.closed run.old many }
+{
+    if many >= 4 {
+        run.push(((many - 4) % 256) as u8);
+    }
+}
+
+/// Shortens t until there are `most` bytes. More than 255 equal bytes are two rows.
+pub fn shorten(t: &[u8], most: usize) -> Short
+    ensures value { result ≡ specs.shorten most t.now }
+    ensures small { result.used ≤ length t.now }
+{
+    let mut run: Vec<u8> = Vec::with_capacity(if t.len() < most { t.len() } else { most });
+    let mut at = Row { last: 0, many: 0 };
+    let mut used: usize = 0;
+    for &x in t {
+        if at.many > 0 && at.many < 255 && x == at.last {
+            at.many += 1;
+            if at.many <= 4 {
+                run.push(x);
+            }
+        } else {
+            close(&mut run, at.many);
+            if run.len() >= most {
+                return Short { run, used };
+            }
+            run.push(x);
+            at = Row { last: x, many: 1 };
+        }
+        used += 1;
+    }
+    close(&mut run, at.many);
+    Short { run, used }
+}
+
+/// What a byte in front of a sum does to it, by the polynomial of zip from its highest power on.
+fn turned(b: u32) -> u32
+    ensures { result ≡ specs.turned 8 b }
+{
+    let mut v = b;
+    for _ in 0..8u32 {
+        v = v.wrapping_mul(2) ^ if v >= 2147483648 { 79764919 } else { 0 };
+    }
+    v
+}
+
+/// The sum that a block says of its text.
+pub fn sum(t: &[u8]) -> u32
+    ensures { result ≡ specs.sum t.now }
+{
+    let mut table: Vec<u32> = Vec::new();
+    for i in 0..256u32 {
+        table.push(turned(i * 16777216));
+    }
+    let mut v = u32::MAX;
+    for &b in t {
+        v = lists::at32(&table, (v / 16777216 ^ b as u32) as usize) ^ v.wrapping_mul(256);
+    }
+    !v
+}
+
+/// The sum over some blocks, and one more.
+pub fn joined(all: u32, one: u32) -> u32
+    ensures { result ≡ specs.joined all one }
+{
+    all.rotate_left(1) ^ one
+}

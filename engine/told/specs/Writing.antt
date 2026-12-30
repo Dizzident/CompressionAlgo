@@ -1,0 +1,298 @@
+-- The other way: `there-and-back` says that a reader who gets what a writer made of a run gets the same parts back, although no part knows the others'
+-- bytes but by the turns. For that, a part's own steps are one tree, once it is given which bytes all knew at each of them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Read, Tree, bind, decoded, done, over, start, walk, walk-bind
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other, at_set_same
+from Rattle.mirror.specs use Goes, Spot, begun, comes-back, ended, ends, leads, reader, still, then
+from Rattle.told.specs use Part, Runs, Stand, State, Turned, any_over, step
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- one part by itself
+
+-- What comes of each step of part k: from where on it goes, and the bytes that all know by then.
+unfoldable follows : List ℕ → ℕ → List (ℕ × List ℕ) → Part → Tree (List (Part × List ℕ))
+follows bounds k [] p = done []
+follows bounds k (t ∷ l) p = bind (step bounds k t.0 t.1 p) (λ r. bind (follows bounds k l r.0) (λ rest. done (r ∷ rest)))
+
+-- The steps that part j + 1 takes in a run, and what comes of them.
+steps_of : {w : Bool} (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) → Runs w bounds l a b → ℕ → List (ℕ × List ℕ)
+steps_of bounds [] a b run j = []
+steps_of bounds (t ∷ l) a b run j = cond (eqb t.0 j) ((t.1, a.1) ∷ steps_of bounds l run.0 b run.2 j) (steps_of bounds l run.0 b run.2 j)
+
+values_of : {w : Bool} (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) → Runs w bounds l a b → ℕ → List (Part × List ℕ)
+values_of bounds [] a b run j = []
+values_of bounds (t ∷ l) a b run j = cond (eqb t.0 j) ((run.1.1.part, run.0.1) ∷ values_of bounds l run.0 b run.2 j) (values_of bounds l run.0 b run.2 j)
+
+-- So each part goes through a tree of its own.
+own-run : {w : Bool} (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) (run : Runs w bounds l a b) (j : ℕ) (p : Stand) → get_elem? a.0 j ≡ Some p →
+    (q : Stand) × (get_elem? b.0 j ≡ Some q) × Goes w (follows bounds (j + 1) (steps_of bounds l a b run j) p.part) p.spot q.spot (values_of bounds l a b run j)
+unfolding follows steps_of values_of
+own-run bounds [] a b run j p e = (p, ap (λ (s : State). get_elem? s.0 j) (sym run) ∙ e, still refl refl)
+own-run {w} bounds (t ∷ l) a b run j p e = go (own-run bounds l run.0 b run.2 j) (eqb t.0 j) refl
+  where
+    m : State
+    m = run.0
+    old : Stand
+    old = run.1.0
+    new : Stand
+    new = run.1.1
+    set-is : m.0 ≡ set a.0 t.0 new
+    set-is = run.1.4
+    first : List (ℕ × List ℕ)
+    first = steps_of bounds l m b run.2 j
+    then' : List (Part × List ℕ)
+    then' = values_of bounds l m b run.2 j
+    More : Stand → Type 0
+    More p = (q : Stand) × (get_elem? b.0 j ≡ Some q) × Goes w (follows bounds (j + 1) first p.part) p.spot q.spot then'
+    go : ((p : Stand) → get_elem? m.0 j ≡ Some p → More p) → (c : Bool) → eqb t.0 j ≡ c →
+        (q : Stand) × (get_elem? b.0 j ≡ Some q)
+          × Goes w (follows bounds (j + 1) (cond c ((t.1, a.1) ∷ first) first) p.part) p.spot q.spot (cond c ((new.part, m.1) ∷ then') then')
+    go others true c =
+        let same : t.0 ≡ j = (eqb-eq-true_iff t.0 j).0 c in
+        let was : Some p ≡ Some old = sym e ∙ ap (get_elem? a.0) (sym same) ∙ run.1.2 in
+        let is : p ≡ old = cc was in
+        let now : get_elem? m.0 j ≡ Some new = ap (λ l. get_elem? l j) set-is ∙ ap (λ i. get_elem? (set a.0 i new) j) same ∙ at_set_same a.0 j new (at_bound a.0 j e) in
+        let rest = others new now in
+        let one : Goes w (step bounds (j + 1) t.1 a.1 p.part) p.spot new.spot (new.part, m.1) =
+              subst (λ (p : Stand). Goes w (step bounds (j + 1) t.1 a.1 p.part) p.spot new.spot (new.part, m.1)) (sym is)
+                (subst (λ i. Goes w (step bounds (i + 1) t.1 a.1 old.part) old.spot new.spot (new.part, m.1)) same run.1.3) in
+        (rest.0, rest.1,
+          then {f = λ (r : Part × List ℕ). bind (follows bounds (j + 1) first r.0) (λ rest. done (r ∷ rest))} one
+            (ends {f = λ rest. (new.part, m.1) ∷ rest} rest.2 refl))
+    go others false c =
+        let other : j ≡ t.0 → ⊥ = λ s. absurd (cc (c, (eqb-eq-true_iff t.0 j).1 (sym s))) in
+        others p (ap (λ l. get_elem? l j) set-is ∙ at_set_other a.0 t.0 j new other ∙ e)
+
+-- ---- all parts read
+
+-- What a reader makes of a turn, and of all of them.
+abbrev pub sat : Spot → Read (Part × List ℕ) → Stand
+sat s r = record { spot = record { at = r.place; out = s.out }; part = r.value.0 }
+
+abbrev pub turned_by : List ℕ → ℕ × ℕ → State → Option Stand → State
+turned_by bounds t a None = a
+turned_by bounds t a (Some p) = let r = walk (step bounds (t.0 + 1) t.1 a.1 p.part) p.spot.at in (set a.0 t.0 (sat p.spot r), r.value.1)
+
+unfoldable pub walked : List ℕ → List (ℕ × ℕ) → State → State
+walked bounds [] a = a
+walked bounds (t ∷ l) a = walked bounds l (turned_by bounds t a (get_elem? a.0 t.0))
+
+turn-walked : (bounds : List ℕ) (t : ℕ × ℕ) (a b : State) → Turned false bounds t a b → b ≡ turned_by bounds t a (get_elem? a.0 t.0)
+unfolding Goes
+turn-walked bounds t a b h =
+    let p = h.0 in
+    let q = h.1 in
+    let r = walk (step bounds (t.0 + 1) t.1 a.1 p.part) p.spot.at in
+    let e : r ≡ record { value = (q.part, b.1); place = q.spot.at } = h.3.0 in
+    let q-is : q ≡ sat p.spot r = ap (λ o. record { spot = record { at = q.spot.at; out = o }; part = q.part }) (sym h.3.1) ∙ ap (sat p.spot) (sym e) in
+    ap (λ l. (l, b.1)) h.4 ∙ ap (λ q. (set a.0 t.0 q, b.1)) q-is ∙ ap (λ (r' : Read (Part × List ℕ)). (set a.0 t.0 (sat p.spot r), r'.value.1)) (sym e)
+      ∙ ap (turned_by bounds t a) (sym h.2)
+
+pub runs-walked : (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) → Runs false bounds l a b → b ≡ walked bounds l a
+unfolding walked
+runs-walked bounds [] a b run = sym run
+runs-walked bounds (t ∷ l) a b run = runs-walked bounds l run.0 b run.2 ∙ ap (walked bounds l) (turn-walked bounds t a run.0 run.1)
+
+-- That the reader's part j + 1 stands where the writer's does, and that its stream still says all that the writer's part does from here on. It ends at `e j`.
+abbrev Alike : (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) → Runs true bounds l a b → (ℕ → Place) → State → Type 0
+Alike bounds l a b run e a' =
+    (a'.1 ≡ a.1)
+      × ((j : ℕ) (p : Stand) → get_elem? a.0 j ≡ Some p →
+          (p' : Stand) × (get_elem? a'.0 j ≡ Some p') × (p'.part ≡ p.part)
+            × (walk (follows bounds (j + 1) (steps_of bounds l a b run j) p.part) p'.spot.at ≡ record { value = values_of bounds l a b run j; place = e j }))
+      × ((j : ℕ) → get_elem? a.0 j ≡ None → get_elem? a'.0 j ≡ None)
+
+head-same : {A : Type 0} (x y : A) (l m : List A) → x ∷ l ≡ y ∷ m → (x ≡ y) × (l ≡ m)
+head-same x y l m e = (cc e, cc e)
+
+-- What the walk of the first step and of the others come to.
+split : (bounds : List ℕ) (k : ℕ) (t : ℕ × List ℕ) (l : List (ℕ × List ℕ)) (p : Part) (at e : Place) (v : Part × List ℕ) (vs : List (Part × List ℕ)) →
+    walk (follows bounds k (t ∷ l) p) at ≡ record { value = v ∷ vs; place = e } →
+      let r = walk (step bounds k t.0 t.1 p) at in (r.value ≡ v) × (walk (follows bounds k l v.0) r.place ≡ record { value = vs; place = e })
+unfolding follows walk
+split bounds k t l p at e v vs h =
+    let r = walk (step bounds k t.0 t.1 p) at in
+    let s = walk (follows bounds k l r.value.0) r.place in
+    let two : walk (follows bounds k (t ∷ l) p) at ≡ record { value = r.value ∷ s.value; place = s.place } =
+          walk-bind (step bounds k t.0 t.1 p) (λ r. bind (follows bounds k l r.0) (λ rest. done (r ∷ rest))) at
+            ∙ walk-bind (follows bounds k l r.value.0) (λ rest. done (r.value ∷ rest)) r.place in
+    let both : record { value = r.value ∷ s.value; place = s.place } ≡ record { value = v ∷ vs; place = e } = sym two ∙ h in
+    let vals = head-same r.value v s.value vs (ap (λ (r : Read (List (Part × List ℕ))). r.value) both) in
+    let at-end : s.place ≡ e = ap (λ (r : Read (List (Part × List ℕ))). r.place) both in
+    (vals.0,
+      ap (λ (v : Part × List ℕ). walk (follows bounds k l v.0) r.place) (sym vals.0) ∙ ap (λ vs. record { value = vs; place = s.place }) vals.1
+        ∙ ap (λ e. record { value = vs; place = e }) at-end)
+
+reads-on : (bounds : List ℕ) (t : ℕ × ℕ) (l : List (ℕ × ℕ)) (a b : State) (run : Runs true bounds (t ∷ l) a b) (e : ℕ → Place) (a' : State) →
+    Alike bounds (t ∷ l) a b run e a' → Alike bounds l run.0 b run.2 e (turned_by bounds t a' (get_elem? a'.0 t.0))
+unfolding steps_of values_of
+reads-on bounds t l a b run e a' h =
+    subst (λ o. Alike bounds l m b run.2 e (turned_by bounds t a' o)) (sym here.1) (all-is, parts-are, none-are)
+  where
+    m : State
+    m = run.0
+    old : Stand
+    old = run.1.0
+    new : Stand
+    new = run.1.1
+    here : (p' : Stand) × (get_elem? a'.0 t.0 ≡ Some p') × (p'.part ≡ old.part)
+      × (walk (follows bounds (t.0 + 1) (steps_of bounds (t ∷ l) a b run t.0) old.part) p'.spot.at ≡ record { value = values_of bounds (t ∷ l) a b run t.0; place = e t.0 })
+    here = h.1 t.0 old run.1.2
+    self : eqb t.0 t.0 ≡ true
+    self = (eqb-eq-true_iff t.0 t.0).1 refl
+    r : Read (Part × List ℕ)
+    r = walk (step bounds (t.0 + 1) t.1 a'.1 here.0.part) here.0.spot.at
+    r-is : r ≡ walk (step bounds (t.0 + 1) t.1 a.1 old.part) here.0.spot.at
+    r-is = ap (λ o. walk (step bounds (t.0 + 1) t.1 o here.0.part) here.0.spot.at) h.0 ∙ ap (λ p. walk (step bounds (t.0 + 1) t.1 a.1 p) here.0.spot.at) here.2
+    two : (r.value ≡ (new.part, m.1)) × (walk (follows bounds (t.0 + 1) (steps_of bounds l m b run.2 t.0) new.part) r.place ≡ record { value = values_of bounds l m b run.2 t.0; place = e t.0 })
+    two =
+        let first = steps_of bounds l m b run.2 t.0 in
+        let after = values_of bounds l m b run.2 t.0 in
+        let whole : walk (follows bounds (t.0 + 1) ((t.1, a.1) ∷ first) old.part) here.0.spot.at ≡ record { value = (new.part, m.1) ∷ after; place = e t.0 } =
+              ap (λ c. walk (follows bounds (t.0 + 1) (cond c ((t.1, a.1) ∷ first) first) old.part) here.0.spot.at) (sym self) ∙ here.3
+                ∙ ap (λ c. record { value = cond c ((new.part, m.1) ∷ after) after; place = e t.0 }) self in
+        let s = split bounds (t.0 + 1) (t.1, a.1) first old.part here.0.spot.at (e t.0) (new.part, m.1) after whole in
+        (ap (λ (r : Read (Part × List ℕ)). r.value) r-is ∙ s.0, ap (λ (r : Read (Part × List ℕ)). walk (follows bounds (t.0 + 1) first new.part) r.place) r-is ∙ s.1)
+    all-is : r.value.1 ≡ m.1
+    all-is = ap (λ (v : Part × List ℕ). v.1) two.0
+    now : Stand
+    now = sat here.0.spot r
+    parts-are : (j : ℕ) (p : Stand) → get_elem? m.0 j ≡ Some p →
+        (p' : Stand) × (get_elem? (set a'.0 t.0 now) j ≡ Some p') × (p'.part ≡ p.part)
+          × (walk (follows bounds (j + 1) (steps_of bounds l m b run.2 j) p.part) p'.spot.at ≡ record { value = values_of bounds l m b run.2 j; place = e j })
+    parts-are j p is =
+        elim (at_set a.0 t.0 j new (sym (ap (λ l. get_elem? l j) run.1.4) ∙ is)) [
+          | inl same ↦
+            subst (λ i. (p' : Stand) × (get_elem? (set a'.0 t.0 now) i ≡ Some p') × (p'.part ≡ p.part)
+                × (walk (follows bounds (i + 1) (steps_of bounds l m b run.2 i) p.part) p'.spot.at ≡ record { value = values_of bounds l m b run.2 i; place = e i })) (sym same.0)
+              (subst (λ (p : Stand). (p' : Stand) × (get_elem? (set a'.0 t.0 now) t.0 ≡ Some p') × (p'.part ≡ p.part)
+                  × (walk (follows bounds (t.0 + 1) (steps_of bounds l m b run.2 t.0) p.part) p'.spot.at ≡ record { value = values_of bounds l m b run.2 t.0; place = e t.0 })) (sym same.1)
+                (now, at_set_same a'.0 t.0 now (at_bound a'.0 t.0 here.1), ap (λ (v : Part × List ℕ). v.0) two.0, two.1))
+          | inr other ↦
+            let g = h.1 j p other.1 in
+            let no' : eqb t.0 j ≡ false = (eqb-eq-false_iff t.0 j).1 (λ s. other.0 (sym s)) in
+            let first = steps_of bounds l m b run.2 j in
+            let after = values_of bounds l m b run.2 j in
+            (g.0, at_set_other a'.0 t.0 j now other.0 ∙ g.1, g.2,
+              ap (λ c. walk (follows bounds (j + 1) (cond c ((t.1, a.1) ∷ first) first) p.part) g.0.spot.at) (sym no') ∙ g.3
+                ∙ ap (λ c. record { value = cond c ((new.part, m.1) ∷ after) after; place = e j }) no')
+          ]
+    none-are : (j : ℕ) → get_elem? m.0 j ≡ None → get_elem? (set a'.0 t.0 now) j ≡ None
+    none-are j is =
+        let other : j ≡ t.0 → ⊥ = λ s. absurd (cc (is, ap (λ l. get_elem? l j) run.1.4, ap (λ i. get_elem? (set a.0 t.0 new) i) s, at_set_same a.0 t.0 new (at_bound a.0 t.0 run.1.2))) in
+        at_set_other a'.0 t.0 j now other ∙ h.2 j (sym (at_set_other a.0 t.0 j new other) ∙ sym (ap (λ l. get_elem? l j) run.1.4) ∙ is)
+
+reads-all : (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) (run : Runs true bounds l a b) (e : ℕ → Place) (a' : State) → Alike bounds l a b run e a' →
+    let b' = walked bounds l a' in
+    (b'.1 ≡ b.1) × ((j : ℕ) (q : Stand) → get_elem? b.0 j ≡ Some q → (q' : Stand) × (get_elem? b'.0 j ≡ Some q') × (q'.part ≡ q.part) × (q'.spot.at ≡ e j))
+      × ((j : ℕ) → get_elem? b.0 j ≡ None → get_elem? b'.0 j ≡ None)
+unfolding walked follows steps_of values_of walk
+reads-all bounds [] a b run e a' h =
+    ( h.0 ∙ ap (λ (s : State). s.1) run
+    , (λ j q is. let g = h.1 j q (ap (λ (s : State). get_elem? s.0 j) run ∙ is) in (g.0, g.1, g.2, ap (λ (r : Read (List (Part × List ℕ))). r.place) g.3))
+    , (λ j is. h.2 j (ap (λ (s : State). get_elem? s.0 j) run ∙ is)) )
+reads-all bounds (t ∷ l) a b run e a' h =
+    reads-all bounds l run.0 b run.2 e (turned_by bounds t a' (get_elem? a'.0 t.0)) (reads-on bounds t l a b run e a' h)
+
+-- ---- there and back
+
+-- The stream that part j + 1 has written.
+abbrev stream : State → ℕ → List ℕ
+stream b j = elim (get_elem? b.0 j) [ None ↦ [] | Some q ↦ ended q.spot ]
+
+-- That a' begins with the parts of a, each at the start of what the writer made of it.
+abbrev pub Reopened : State → State → State → Type 0
+Reopened a b a' =
+    (a'.1 ≡ a.1)
+      × ((j : ℕ) (p q : Stand) → get_elem? a.0 j ≡ Some p → get_elem? b.0 j ≡ Some q →
+          (p' : Stand) × (get_elem? a'.0 j ≡ Some p') × (p'.part ≡ p.part) × (p'.spot.at ≡ start (ended q.spot)))
+      × ((j : ℕ) → get_elem? a.0 j ≡ None → get_elem? a'.0 j ≡ None)
+
+stays-none : {w : Bool} (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) → Runs w bounds l a b → (j : ℕ) → get_elem? a.0 j ≡ None → get_elem? b.0 j ≡ None
+stays-none bounds [] a b run j n = ap (λ (s : State). get_elem? s.0 j) (sym run) ∙ n
+stays-none bounds (t ∷ l) a b run j n =
+    let other : j ≡ t.0 → ⊥ = λ s. absurd (cc (n, ap (get_elem? a.0) s, run.1.2)) in
+    stays-none bounds l run.0 b run.2 j (ap (λ l. get_elem? l j) run.1.4 ∙ at_set_other a.0 t.0 j run.1.1 other ∙ n)
+
+-- A stream that gives v isn't over, and what is read is v.
+whole-one : {A : Type 0} (r : Read A) (v : A) → cond (over r.place) None (Some r.value) ≡ Some v → (over r.place ≡ false) × (r.value ≡ v)
+whole-one {A} r v h = go (over r.place) refl h
+  where
+    go : (c : Bool) → over r.place ≡ c → cond c None (Some r.value) ≡ Some v → (over r.place ≡ false) × (r.value ≡ v)
+    go true c h = absurd (cc h)
+    go false c h = (c, cc h)
+
+pub there-and-back : (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b a' : State) → Runs true bounds l a b → ((j : ℕ) (p : Stand) → get_elem? a.0 j ≡ Some p → p.spot ≡ begun) →
+    Reopened a b a' →
+      let b' = walked bounds l a' in
+      (b'.1 ≡ b.1) × ((j : ℕ) (q : Stand) → get_elem? b.0 j ≡ Some q → (q' : Stand) × (get_elem? b'.0 j ≡ Some q') × (q'.part ≡ q.part) × (over q'.spot.at ≡ false))
+        × ((j : ℕ) → get_elem? b.0 j ≡ None → get_elem? b'.0 j ≡ None)
+there-and-back bounds l a b a' run fresh' open' =
+    (all.0, (λ j q is. let g = all.1 j q is in (g.0, g.1, g.2, ap over g.3 ∙ not-over j q is)), all.2)
+  where
+    -- where part j + 1 ends
+    from : (j : ℕ) → Option Stand → Place
+    from j None = start []
+    from j (Some p) = (walk (follows bounds (j + 1) (steps_of bounds l a b run j) p.part) (start (stream b j))).place
+    e : ℕ → Place
+    e j = from j (get_elem? a.0 j)
+    Same : (j : ℕ) (p q : Stand) → Place → Type 0
+    Same j p q at = walk (follows bounds (j + 1) (steps_of bounds l a b run j) p.part) (start (ended q.spot)) ≡ record { value = values_of bounds l a b run j; place = at }
+    one : (j : ℕ) (p : Stand) → get_elem? a.0 j ≡ Some p → (q : Stand) × (get_elem? b.0 j ≡ Some q) × Same j p q (e j) × (over (e j) ≡ false)
+    one j p ip =
+        let o = own-run bounds l a b run j p ip in
+        let q = o.0 in
+        let t = follows bounds (j + 1) (steps_of bounds l a b run j) p.part in
+        let v = values_of bounds l a b run j in
+        let r = walk t (start (ended q.spot)) in
+        let back : decoded t (ended q.spot) ≡ Some v = comes-back t q.spot v (subst (λ s. Goes true t s q.spot v) (fresh' j p ip) o.2) in
+        let two = whole-one r v back in
+        let e-is : e j ≡ r.place = ap (from j) ip ∙ ap (λ (o : Option Stand). (walk t (start (elim o [ None ↦ [] | Some q ↦ ended q.spot ]))).place) o.1 in
+        (q, o.1, ap (λ v. record { value = v; place = r.place }) two.1 ∙ ap (λ e. record { value = v; place = e }) (sym e-is), ap over e-is ∙ two.0)
+    alike : Alike bounds l a b run e a'
+    alike =
+        (open'.0,
+          (λ j p ip.
+            let o = one j p ip in
+            let g = open'.1 j p o.0 ip o.1 in
+            (g.0, g.1, g.2, ap (walk (follows bounds (j + 1) (steps_of bounds l a b run j) p.part)) g.3 ∙ o.2)),
+          open'.2)
+    all : let b' = walked bounds l a' in
+      (b'.1 ≡ b.1) × ((j : ℕ) (q : Stand) → get_elem? b.0 j ≡ Some q → (q' : Stand) × (get_elem? b'.0 j ≡ Some q') × (q'.part ≡ q.part) × (q'.spot.at ≡ e j))
+        × ((j : ℕ) → get_elem? b.0 j ≡ None → get_elem? b'.0 j ≡ None)
+    all = reads-all bounds l a b run e a' alike
+    not-over : (j : ℕ) (q : Stand) → get_elem? b.0 j ≡ Some q → over (e j) ≡ false
+    not-over j q is = go (get_elem? a.0 j) refl
+      where
+        go : (o : Option Stand) → get_elem? a.0 j ≡ o → over (e j) ≡ false
+        go None n = absurd (cc (is, stays-none bounds l a b run j n))
+        go (Some p) ip = (one j p ip).3
+
+-- ---- the same of whole lists
+
+pub runs-long : {w : Bool} (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b : State) → Runs w bounds l a b → length b.0 ≡ length a.0
+runs-long bounds [] a b run = ap (λ (s : State). length s.0) (sym run)
+runs-long bounds (t ∷ l) a b run = runs-long bounds l run.0 b run.2 ∙ ap length run.1.4 ∙ length-set a.0 t.0 run.1.1
+
+parts-same : (l m : List Stand) → ((j : ℕ) (q : Stand) → get_elem? m j ≡ Some q → (p : Stand) × (get_elem? l j ≡ Some p) × (p.part ≡ q.part) × (over p.spot.at ≡ false)) →
+    ((j : ℕ) → get_elem? m j ≡ None → get_elem? l j ≡ None) → (map (λ (p : Stand). p.part) l ≡ map (λ (p : Stand). p.part) m) × (any_over l ≡ false)
+unfolding any_over
+parts-same [] [] h n = (refl, refl)
+parts-same [] (q ∷ m) h n = absurd (cc (h 0 q refl).1)
+parts-same (p ∷ l) [] h n = absurd (cc (n 0 refl))
+parts-same (p ∷ l) (q ∷ m) h n =
+    let f = h 0 q refl in
+    let is : p ≡ f.0 = cc f.1 in
+    let rest = parts-same l m (λ j. h (suc j)) (λ j. n (suc j)) in
+    ( ap (λ x. x ∷ map (λ (p : Stand). p.part) l) (ap (λ (p : Stand). p.part) is ∙ f.2) ∙ ap (λ l. q.part ∷ l) rest.0
+    , ap (λ b. b || any_over l) (ap (λ (p : Stand). over p.spot.at) is ∙ f.3) ∙ rest.1 )
+
+pub all-back : (bounds : List ℕ) (l : List (ℕ × ℕ)) (a b a' : State) → Runs true bounds l a b → ((j : ℕ) (p : Stand) → get_elem? a.0 j ≡ Some p → p.spot ≡ begun) →
+    Reopened a b a' → let b' = walked bounds l a' in (map (λ (p : Stand). p.part) b'.0 ≡ map (λ (p : Stand). p.part) b.0) × (any_over b'.0 ≡ false)
+all-back bounds l a b a' run fresh' open' = let g = there-and-back bounds l a b a' run fresh' open' in parts-same (walked bounds l a').0 b.0 g.1 g.2

@@ -1,13 +1,22 @@
 -- What it takes for a packed file to come back, while it is written block by block.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.blocks.specs use bytes4, check_sum, least
-from Rattle.blocks.specs.Writing use
-    Cell, Hold, Holds, body, cell, cells, cells-more, checked_of, hold-more, hold-none, put, put-size, sums-more, sums_of, takes-more, takes_of, written
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs use bytes4, check_sum, claims, least, number, when
+from Rattle.blocks.specs.Steps use when-false
+from Rattle.blocks.specs.Writing use put, put-size, sum-small
+use Rattle.copies.specs as copies
+from Rattle.copies.specs use laid
+use Rattle.copies.specs.Laying as laying
+from Rattle.copies.types use List as Copies, Stretch, gather-Part as Part
+from Rattle.outline.specs.Writing use Cell, body, cell, cells, cells-more, checks, checks-more, extra, lead, plain, spans, sums_of, written
 use Rattle.whole.specs.Format as whole
+from Rattle.whole.specs.Format use alone
 use Rattle.whole.specs.Writing as writing
-from RattleGenerated.Prelude use None, Option, Some
+from Rattle.whole.specs.Writing use Hold, Holds, copies_of, hold-more, hold-none
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb-eq-true_iff
 from native.List use drop, length, length-append, length-drop, length-take, take, take-append-drop, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -18,81 +27,190 @@ pub record Good (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) 
   pub claim : least (length d) < mib * 1048576
   pub short : length inside ≤ length d + 1048564
 
-abbrev pub cell_with : List ℕ → ℕ → List ℕ → Cell
-cell_with d mib inside = record { long = length d; sum = check_sum d; mib = mib; inside = inside }
+-- That more memory changes nothing.
+abbrev pub Grows : (ℕ → List ℕ → Option (List ℕ)) → Type 0
+Grows gives = (most more : ℕ) (l d : List ℕ) → most ≤ more → gives most l ≡ Some d → gives more l ≡ Some d
 
-pub good-holds : (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) (mib : ℕ) (inside : List ℕ) → Good gives d mib inside → 1 ≤ length d → length d ≤ 33554432 →
-    Holds gives d (cell_with d mib inside)
-good-holds gives d mib inside g some few =
-    record {
-      long = refl;
-      sum = refl;
-      back = g.back;
-      some = some;
-      most = omega few;
-      mib = g.most;
-      claim = g.claim;
-      short = omega (g.short, length-append (put (length d)) (bytes4 (check_sum d) ++ inside), put-size 4 (length d) (omega few) omega);
-    }
+-- ---- one block
+
+-- That l comes back from v, where nothing stands for no copies.
+abbrev pub Stored : Copies → List ℕ → Type 0
+Stored l v = ((l.some ≡ []) × (v ≡ [])) ⊎ ((copies.read v ≡ Some l) × (length v ≤ 33554432))
+
+abbrev pub heading : ℕ → ℕ → List ℕ → ℕ → List ℕ → List ℕ
+heading size mib v span own = (put size ++ (put mib ++ put (length v))) ++ (cond (eqb (length v) 0) [] (put span ++ (bytes4 (check_sum v) ++ v)) ++ own)
+
+abbrev pub counted : ℕ → ℕ → List ℕ → ℕ → List ℕ
+counted sum mib v span = ((bytes4 sum ++ bytes4 mib) ++ bytes4 (cond (eqb (length v) 0) 0 (span % 4294967296))) ++ bytes4 (cond (eqb (length v) 0) 0 (check_sum v))
+
+abbrev pub cell_with : List ℕ → ℕ → List ℕ → ℕ → List ℕ → Cell
+cell_with d mib inside span v = record { long = length d; sum = check_sum d; mib = mib; inside = inside; span = span; list = v; mark = check_sum v }
+
+in-one : (s a b c d : List ℕ) → (((s ++ a) ++ b) ++ c) ++ d ≡ s ++ (((a ++ b) ++ c) ++ d)
+in-one s a b c d =
+    ap (λ x. (x ++ c) ++ d) (append_assoc s a b) ∙ ap (λ x. x ++ d) (append_assoc s (a ++ b) c) ∙ append_assoc s ((a ++ b) ++ c) d
+
+pub heading-none : (size mib : ℕ) (v : List ℕ) (span : ℕ) (own : List ℕ) → length v ≡ 0 → ((put size ++ put mib) ++ put (length v)) ++ own ≡ heading size mib v span own
+heading-none size mib v span own e = ap (λ x. x ++ own) (append_assoc (put size) (put mib) (put (length v))) ∙ go (eqb (length v) 0) ((eqb-eq-true_iff (length v) 0).1 e)
+  where
+    go : (b : Bool) → b ≡ true → (put size ++ (put mib ++ put (length v))) ++ own ≡ (put size ++ (put mib ++ put (length v))) ++ (cond b [] (put span ++ (bytes4 (check_sum v) ++ v)) ++ own)
+    go true e = refl
+    go false e = absurd (cc e)
+
+pub heading-some : (size mib : ℕ) (v : List ℕ) (span : ℕ) (own : List ℕ) → 0 < length v →
+    ((((put size ++ put mib) ++ put (length v)) ++ put span) ++ (bytes4 (check_sum v) ++ v)) ++ own ≡ heading size mib v span own
+heading-some size mib v span own h =
+    ap (λ x. ((x ++ put span) ++ (bytes4 (check_sum v) ++ v)) ++ own) (append_assoc (put size) (put mib) (put (length v))) ∙ go (eqb (length v) 0) ((eqb-eq-false_iff (length v) 0).1 (omega h))
+  where
+    go : (b : Bool) → b ≡ false →
+        (((put size ++ (put mib ++ put (length v))) ++ put span) ++ (bytes4 (check_sum v) ++ v)) ++ own
+          ≡ (put size ++ (put mib ++ put (length v))) ++ (cond b [] (put span ++ (bytes4 (check_sum v) ++ v)) ++ own)
+    go true e = absurd (cc e)
+    go false e =
+        let P = put size ++ (put mib ++ put (length v)) in
+        ap (λ x. x ++ own) (append_assoc P (put span) (bytes4 (check_sum v) ++ v)) ∙ append_assoc P (put span ++ (bytes4 (check_sum v) ++ v)) own
+
+pub counted-none : (sum mib : ℕ) (v : List ℕ) (span : ℕ) (sums : List ℕ) → length v ≡ 0 → (((sums ++ bytes4 sum) ++ bytes4 mib) ++ bytes4 0) ++ bytes4 0 ≡ sums ++ counted sum mib v span
+counted-none sum mib v span sums e =
+    in-one sums (bytes4 sum) (bytes4 mib) (bytes4 0) (bytes4 0) ∙ sym (ap (λ b. sums ++ (((bytes4 sum ++ bytes4 mib) ++ bytes4 (cond b 0 (span % 4294967296))) ++ bytes4 (cond b 0 (check_sum v)))) ((eqb-eq-true_iff (length v) 0).1 e))
+
+pub counted-some : (sum mib : ℕ) (v : List ℕ) (span : ℕ) (sums : List ℕ) → 0 < length v →
+    (((sums ++ bytes4 sum) ++ bytes4 mib) ++ bytes4 (span % 4294967296)) ++ bytes4 (check_sum v) ≡ sums ++ counted sum mib v span
+counted-some sum mib v span sums h =
+    in-one sums (bytes4 sum) (bytes4 mib) (bytes4 (span % 4294967296)) (bytes4 (check_sum v))
+      ∙ sym (ap (λ b. sums ++ (((bytes4 sum ++ bytes4 mib) ++ bytes4 (cond b 0 (span % 4294967296))) ++ bytes4 (cond b 0 (check_sum v)))) ((eqb-eq-false_iff (length v) 0).1 (omega h)))
+
+counted-is : (d : List ℕ) (mib : ℕ) (inside : List ℕ) (span : ℕ) (v : List ℕ) → counted (check_sum d) mib v span ≡ sums_of (cell_with d mib inside span v)
+counted-is d mib inside span v = go (eqb (length v) 0) refl
+  where
+    go : (b : Bool) → eqb (length v) 0 ≡ b → counted (check_sum d) mib v span ≡ sums_of (cell_with d mib inside span v)
+    go true e = rw e refl
+    go false e = rw e refl
 
 -- What is written of a block: its head, and then what it holds.
-pub cell-is : (d : List ℕ) (mib : ℕ) (inside own head : List ℕ) → own ≡ put (length d) ++ bytes4 (check_sum d) → head ≡ (put (length own + length inside) ++ put mib) ++ own →
-    head ++ inside ≡ cell (cell_with d mib inside)
-cell-is d mib inside own head o h =
-    let c = cell_with d mib inside in
-    let M = put mib in
-    let b : own ++ inside ≡ body c = ap (λ x. x ++ inside) o ∙ append_assoc (put (length d)) (bytes4 (check_sum d)) inside in
-    let P = put (length own + length inside) in
-    ap (λ x. x ++ inside) h ∙ append_assoc (P ++ M) own inside ∙ append_assoc P M (own ++ inside)
-      ∙ ap (λ x. P ++ (M ++ x)) b ∙ ap (λ n. put n ++ (M ++ body c)) (sym (length-append own inside) ∙ ap length b)
+heading-is : (d : List ℕ) (mib : ℕ) (inside own : List ℕ) (size span : ℕ) (v : List ℕ) → own ≡ put (length d) ++ bytes4 (check_sum d) → size ≡ length own + length inside →
+    heading size mib v span own ++ inside ≡ cell (cell_with d mib inside span v)
+heading-is d mib inside own size span v eo es =
+    let c = cell_with d mib inside span v in
+    let b : own ++ inside ≡ body c = ap (λ x. x ++ inside) eo ∙ append_assoc (put (length d)) (bytes4 (check_sum d)) inside in
+    let P = put mib ++ put (length v) in
+    append_assoc (put size ++ P) (extra c ++ own) inside ∙ ap (λ x. (put size ++ P) ++ x) (append_assoc (extra c) own inside ∙ ap (λ x. extra c ++ x) b)
+      ∙ ap (λ n. (put n ++ P) ++ (extra c ++ body c)) (es ∙ sym (length-append own inside) ∙ ap length b)
+
+-- That one block was written behind the others, which gives z from the file so far, and what the checksum at the end needs of it.
+abbrev pub Added : (ℕ → List ℕ → Option (List ℕ)) → Part → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Added gives p span out out' sums sums' =
+    (a z : List ℕ) → laid p.list a span p.kept ≡ Some z → length z ≡ length a + span → (c : Cell) × Holds gives a c z × (out' ≡ out ++ cell c) × (sums' ≡ sums ++ sums_of c)
+
+never : (a b c : Bool) → c ≡ false → (a && (b && c)) ≡ false
+never true true c e = e
+never true false c e = refl
+never false b c e = refl
+
+read-none : copies.read [] ≡ None
+unfolding copies.read
+read-none =
+    let u = (number []).used in
+    let few : 0 - u < 4 = omega in
+    when-false _ _ (never (leb 1 (number []).v) (leb (number []).v 1048576) (leb 4 (0 - u)) ((leb-eq-false_iff 4 (0 - u)).1 few))
+
+same-list : (l : Copies) → l.some ≡ [] → l.sum ≡ 0 → l ≡ alone
+same-list l e s = ap (λ some. record { some = some; sum = l.sum }) e ∙ ap (λ sum. record { some = []; sum = sum }) s
+
+-- What the packer keeps for a block is what a reader needs.
+pub good-holds : (gives : ℕ → List ℕ → Option (List ℕ)) (l : Copies) (a z d : List ℕ) (few mib : ℕ) (inside : List ℕ) (span : ℕ) (v : List ℕ) → Grows gives → Good gives d few inside →
+    few ≤ mib → (few ≤ 1048576 → mib ≤ 1048576) → 1 ≤ span → length d ≤ 33554432 → Stored l v → laid l a span d ≡ Some z → length z ≡ length a + span →
+    Holds gives a (cell_with d mib inside span v) z
+good-holds gives l a z d few mib inside span v grows g low high some short s h long = go s
+  where
+    held : (e : (copies_of (cell_with d mib inside span v) ≡ Some l) × (spans (cell_with d mib inside span v) ≡ span) × (length v ≤ 33554432)) → Holds gives a (cell_with d mib inside span v) z
+    held e =
+        record {
+          held = d;
+          listed = l;
+          long = refl;
+          sum = refl;
+          back = grows (few * 1048576) (mib * 1048576) (body (cell_with d mib inside span v)) d (omega low) g.back;
+          list = e.0;
+          stands = ap (λ n. laid l a n d) e.1 ∙ h;
+          grows = long ∙ ap (λ n. length a + n) (sym e.1);
+          some = subst (λ n. 1 ≤ n) (sym e.1) some;
+          own = subst (λ n. length d ≤ n) (sym e.1) (laying.laid-least l a span d z h);
+          few = omega short;
+          mib = high g.most;
+          mark = sum-small (length v) (length v) 1 2 3 v;
+          short_list = e.2;
+          short = omega (g.short, length-append (put (length d)) (bytes4 (check_sum d) ++ inside), put-size 4 (length d) (omega short) omega);
+          claim = (ltb-eq-true_iff (least (length d)) (mib * 1048576)).1 (omega (g.claim, low));
+        }
+    go : Stored l v → Holds gives a (cell_with d mib inside span v) z
+    go (inl e) =
+        let n = laying.laid-none l a span d z e.0 h in
+        let zero_long : eqb (length v) 0 ≡ true = (eqb-eq-true_iff (length v) 0).1 (ap length e.1) in
+        held
+          ( ap (λ b. cond b (Some alone) (when (eqb (check_sum v) (check_sum v)) (copies.read v))) zero_long ∙ ap (λ l. Some l) (sym (same-list l e.0 n.1))
+          , ap (λ b. cond b (length d) span) zero_long ∙ sym n.0
+          , omega (ap length e.1) )
+    go (inr e) =
+        let some_long : eqb (length v) 0 ≡ false = (eqb-eq-false_iff (length v) 0).1 (λ z. absurd (cc only (sym e.0 ∙ ap copies.read (empty v z) ∙ read-none))) in
+        held
+          ( ap (λ b. cond b (Some alone) (when (eqb (check_sum v) (check_sum v)) (copies.read v))) some_long ∙ ap (λ b. when b (copies.read v)) ((eqb-eq-true_iff (check_sum v) (check_sum v)).1 refl) ∙ e.0
+          , ap (λ b. cond b (length d) span) some_long
+          , e.1 )
+      where
+        empty : (v : List ℕ) → length v ≡ 0 → v ≡ []
+        empty [] e = refl
+        empty (x ∷ v) e = absurd (omega e)
+
+pub block-added : (gives : ℕ → List ℕ → Option (List ℕ)) (p : Part) (few mib : ℕ) (inside own : List ℕ) (size span : ℕ) (v out out' sums sums' : List ℕ) → Grows gives → Good gives p.kept few inside →
+    few ≤ mib → (few ≤ 1048576 → mib ≤ 1048576) → 1 ≤ span → length p.kept ≤ 33554432 → Stored p.list v → own ≡ put (length p.kept) ++ bytes4 (check_sum p.kept) → size ≡ length own + length inside →
+    out' ≡ (out ++ heading size mib v span own) ++ inside → sums' ≡ sums ++ counted (check_sum p.kept) mib v span → Added gives p span out out' sums sums'
+block-added gives p few mib inside own size span v out out' sums sums' grows g low high some short s eo es ew et a z h long =
+    ( cell_with p.kept mib inside span v
+    , good-holds gives p.list a z p.kept few mib inside span v grows g low high some short s h long
+    , ew ∙ append_assoc out (heading size mib v span own) inside ∙ ap (λ x. out ++ x) (heading-is p.kept mib inside own size span v eo es)
+    , et ∙ ap (λ x. sums ++ x) (counted-is p.kept mib inside span v) )
+
+-- ---- one after the other
 
 -- What stands in front of the blocks of a file of n bytes.
-abbrev pub front : ℕ → ℕ → List ℕ
-front n count = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ put count)
+abbrev pub front : ℕ → List ℕ
+front n = 70 ∷ 83 ∷ 84 ∷ 66 ∷ put n
 
--- That one block was written behind the others, and what the checksum at the end needs of it.
-abbrev pub Added : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
-Added gives d out out' sums sums' takes takes' =
-    (c : Cell) × Holds gives d c × (out' ≡ out ++ cell c) × (sums' ≡ sums ++ bytes4 c.sum) × (takes' ≡ takes ++ bytes4 c.mib)
+-- That behind `begun` stand blocks that give d.
+abbrev pub Going : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Going gives d begun out sums = (cs : List Cell) × Hold gives [] cs d × (out ≡ begun ++ cells cs) × (sums ≡ checks cs)
 
--- That behind `begun` stand k blocks, which hold d.
-abbrev pub Going : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
-Going gives d k begun out sums takes = (cs : List Cell) × Hold gives cs d × (length cs ≡ k) × (out ≡ begun ++ cells cs) × (sums ≡ sums_of cs) × (takes ≡ takes_of cs)
+pub going-none : (gives : ℕ → List ℕ → Option (List ℕ)) (begun : List ℕ) → Going gives [] begun begun []
+unfolding cells checks
+going-none gives begun = ([], hold-none gives [], sym (append-nil begun), refl)
 
-pub going-none : (gives : ℕ → List ℕ → Option (List ℕ)) (begun : List ℕ) → Going gives [] 0 begun begun [] []
-unfolding cells sums_of takes_of
-going-none gives begun = ([], hold-none gives, refl, sym (append-nil begun), refl, refl)
-
-pub going-more : (gives : ℕ → List ℕ → Option (List ℕ)) (d e : List ℕ) (k : ℕ) (begun out out' sums sums' takes takes' : List ℕ) → Going gives d k begun out sums takes →
-    Added gives e out out' sums sums' takes takes' → Going gives (d ++ e) (k + 1) begun out' sums' takes'
-going-more gives d e k begun out out' sums sums' takes takes' g a =
+pub going-more : (gives : ℕ → List ℕ → Option (List ℕ)) (a z : List ℕ) (p : Part) (span : ℕ) (begun out out' sums sums' : List ℕ) → Going gives a begun out sums →
+    Added gives p span out out' sums sums' → laid p.list a span p.kept ≡ Some z → length z ≡ length a + span → Going gives z begun out' sums'
+going-more gives a z p span begun out out' sums sums' g add h long =
     let cs = g.0 in
-    let c = a.0 in
+    let one = add a z h long in
+    let c = one.0 in
     ( cs ++ [ c ]
-    , hold-more gives cs c d e g.1 a.1
-    , omega (g.2, length-append cs [ c ])
-    , a.2 ∙ ap (λ x. x ++ cell c) g.3 ∙ append_assoc begun (cells cs) (cell c) ∙ ap (λ x. begun ++ x) (sym (cells-more cs c))
-    , a.3 ∙ ap (λ x. x ++ bytes4 c.sum) g.4 ∙ sym (sums-more cs c)
-    , a.4 ∙ ap (λ x. x ++ bytes4 c.mib) g.5 ∙ sym (takes-more cs c) )
+    , hold-more gives [] cs c a z g.1 one.1
+    , one.2 ∙ ap (λ x. x ++ cell c) g.2 ∙ append_assoc begun (cells cs) (cell c) ∙ ap (λ x. begun ++ x) (sym (cells-more cs c))
+    , one.3 ∙ ap (λ x. x ++ sums_of c) g.3 ∙ sym (checks-more cs c) )
 
 -- That what was written behind `old` gives the file back.
 abbrev pub Packed : (ℕ → List ℕ → Option (List ℕ)) → List ℕ → List ℕ → List ℕ → Type 0
 Packed gives file old new = (w : List ℕ) × (new ≡ old ++ w) × (whole.restored gives w ≡ Some file)
 
-pub going-ends : (gives : ℕ → List ℕ → Option (List ℕ)) (file : List ℕ) (count : ℕ) (old out sums takes new : List ℕ) → 2 ≤ count → length file < 9223372036854775808 →
-    Going gives file count (old ++ front (length file) count) out sums takes → new ≡ out ++ bytes4 (check_sum (sums ++ takes)) → Packed gives file old new
+pub going-ends : (gives : ℕ → List ℕ → Option (List ℕ)) (file old out sums new : List ℕ) → 1 ≤ length file → length file < 9223372036854775808 →
+    Going gives file (old ++ front (length file)) out sums → new ≡ out ++ (0 ∷ bytes4 (check_sum sums)) → Packed gives file old new
 unfolding written
-going-ends gives file count old out sums takes new two long g e =
+going-ends gives file old out sums new some long g e =
     let n = length file in
     let cs = g.0 in
-    let last = bytes4 (check_sum (checked_of cs)) in
-    let shut : bytes4 (check_sum (sums ++ takes)) ≡ last = ap (λ x. bytes4 (check_sum x)) (ap (λ x. x ++ takes) g.4 ∙ ap (λ x. sums_of cs ++ x) g.5) in
-    let laid : front n count ++ (cells cs ++ last) ≡ written n cs =
-          ap (λ x. 70 ∷ 83 ∷ 84 ∷ 66 ∷ x) (append_assoc (put n) (put count) (cells cs ++ last) ∙ ap (λ k. put n ++ (put k ++ (cells cs ++ last))) (sym g.2)) in
+    let last = 0 ∷ bytes4 (check_sum (checks cs)) in
     ( written n cs
-    , e ∙ ap (λ x. x ++ bytes4 (check_sum (sums ++ takes))) g.3 ∙ ap (λ x. ((old ++ front n count) ++ cells cs) ++ x) shut
-        ∙ append_assoc (old ++ front n count) (cells cs) last ∙ append_assoc old (front n count) (cells cs ++ last) ∙ ap (λ x. old ++ x) laid
-    , writing.cells-back gives cs file (omega (two, g.2)) long g.1 )
+    , e ∙ ap (λ x. x ++ (0 ∷ bytes4 (check_sum sums))) g.2 ∙ ap (λ s. ((old ++ front n) ++ cells cs) ++ (0 ∷ bytes4 (check_sum s))) g.3
+        ∙ append_assoc (old ++ front n) (cells cs) last ∙ append_assoc old (front n) (cells cs ++ last)
+    , writing.cells-back gives cs file some long g.1 )
 
 -- A file in a single block.
 abbrev pub single : List ℕ → List ℕ → List ℕ
@@ -102,19 +220,8 @@ pub single-is : (d inside a b : List ℕ) → a ≡ (70 ∷ 83 ∷ 84 ∷ 53 ∷
 single-is d inside a b x y =
     ap (λ l. l ++ inside) (y ∙ ap (λ l. l ++ bytes4 (check_sum d)) x) ∙ ap (λ l. 70 ∷ 83 ∷ 84 ∷ 53 ∷ l) (append_assoc (put (length d)) (bytes4 (check_sum d)) inside)
 
--- That more memory changes nothing.
-abbrev pub Grows : (ℕ → List ℕ → Option (List ℕ)) → Type 0
-Grows gives = (most more : ℕ) (l d : List ℕ) → most ≤ more → gives most l ≡ Some d → gives more l ≡ Some d
-
-pub alone-back : (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) (mib : ℕ) (inside : List ℕ) → Grows gives → Good gives d mib inside → length d ≤ 33554432 →
+pub alone-back : (gives : ℕ → List ℕ → Option (List ℕ)) (d : List ℕ) (mib : ℕ) (inside : List ℕ) → Grows gives → Good gives d mib inside → length d ≤ 67108864 →
     whole.restored gives (single d inside) ≡ Some d
 alone-back gives d mib inside more g few =
     writing.one-back gives (λ _. inside) d (omega few)
       (record { back = more (mib * 1048576) 1099511627776 (put (length d) ++ (bytes4 (check_sum d) ++ inside)) d (omega g.most) g.back; short = g.short })
-
--- The next so many bytes after the first ones.
-pub next-part : (file : List ℕ) (from each : ℕ) → take from file ++ take each (drop from file) ≡ take (from + each) file
-next-part file zero each = ap (λ k. take k file) (let e : each ≡ 0 + each = omega in e)
-next-part [] (suc from) each = take_of_length-le {A = ℕ} [] {i = each} omega ∙ sym (take_of_length-le {A = ℕ} [] {i = suc from + each} omega)
-next-part (x ∷ file) (suc from) each =
-    ap (λ l. x ∷ l) (next-part file from each) ∙ ap (λ n. take n (x ∷ file)) (let e : suc (from + each) ≡ suc from + each = omega in e)

@@ -1,0 +1,209 @@
+//! Numbers on a hidden step: `ch_step` of prototype/fast/chain.h. Each is floor(k c + b) for a whole k, but for a few that are off by a little. Kept are k and how far it is off.
+
+use lists::{at64, at8};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{float, whole};
+
+type Real = MaybeNan<f64>;
+
+const HALVES: u64 = 0x4338000000000000; // 2^52 * 1.5
+const ONE: u64 = 0x3ff0000000000000;
+const SMALL: u64 = 0x3ec92a737110e454; // 3e-6
+const LEAST: u64 = 0x3e7ad7f29abcaf48; // 1e-7
+const NEAR: u64 = 0x3ff3333333333333; // 1.2
+
+/// Numbers in four planes: three of k, the high one first, and one of how far it is off; and the step and where it begins, times 2^24.
+#[derive(Drop)]
+pub struct Stepped {
+    pub planes: Vec<Vec<u8>>,
+    pub step: u64,
+    pub from: u64,
+}
+
+/// The whole number next to x, if x is below 2^51.
+fn round(x: Real) -> Real {
+    (x + float(HALVES)) - float(HALVES)
+}
+
+fn wide(v: u64) -> Real {
+    whole((v % 9223372036854775808) as i64)
+}
+
+/// v times 2^20, as a whole number that sorts as v does.
+fn fixed(v: Real) -> i64 {
+    FloatCast::cast(v * whole(1048576))
+}
+
+/// A line through the values up to `most`: the step, and where it begins.
+fn line(x: &[u64], most: Real, c: Real, b: Real) -> Option<(Real, Real)> {
+    let (mut s, mut sk, mut skk, mut sx, mut skx) = (float(0), float(0), float(0), float(0), float(0));
+    for &v in x {
+        let v = wide(v);
+        if !(v <= most) {
+            break;
+        }
+        let q = round((v - b) / c);
+        s = s + float(ONE);
+        sk = sk + q;
+        skk = skk + q * q;
+        sx = sx + v;
+        skx = skx + q * v;
+    }
+    let det = s * skk - sk * sk;
+    if !(det > float(0)) {
+        return None;
+    }
+    let c = (s * skx - sk * sx) / det;
+    Some((c, (sx - c * sk) / s))
+}
+
+/// How far the values spread around the multiples of c, but for the 500th part at each end, and where the middle is.
+fn spread(x: &[u64], c: Real, b: Real) -> (Real, Real) {
+    let each = x.len() / 1024 + 1;
+    let mut l: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    for &v in x {
+        if i % each == 0 {
+            let v = wide(v);
+            l.push(fixed(v - c * round((v - b) / c)));
+        }
+        i = i.saturating_add(1);
+    }
+    l.sort_unstable();
+    let skip = l.len() / 500;
+    let back = l.len().saturating_sub(1).saturating_sub(skip);
+    if skip >= l.len() || back >= l.len() {
+        return (wide(1000000000), float(0));
+    }
+    let (low, high) = (whole(l[skip]) / whole(1048576), whole(l[back]) / whole(1048576));
+    (high - low, (low + high) / whole(2))
+}
+
+/// The step and where it begins, if the values, sorted and from 0 on, lie on one.
+fn found(x: &[u64]) -> Option<(Real, Real)> {
+    let mut gaps: Vec<u64> = Vec::new();
+    let mut last: u64 = 0;
+    for &v in x {
+        if v > last {
+            gaps.push(v - last);
+        }
+        last = v;
+    }
+    gaps.sort_unstable();
+    let first = at64(&gaps, gaps.len() / 200);
+    if gaps.len() <= 64 || first < 8 {
+        return None;
+    }
+    let mut c = wide(first);
+    let mut b = float(0);
+    let end = wide(at64(x, x.len().saturating_sub(1)));
+    let near = wide(at64(x, 32));
+    // a line through the smallest values first, then more, so that no multiple is miscounted
+    let mut most = if near > c * whole(8) { near } else { c * whole(8) };
+    for _ in 0..64 {
+        for _ in 0..4 {
+            if let Some((c1, b1)) = line(x, most, c, b) {
+                c = c1;
+                b = b1;
+            }
+        }
+        if most >= end || c < whole(4) {
+            break;
+        }
+        most = most * whole(4);
+    }
+    if !(c >= whole(4)) {
+        return None;
+    }
+    let mut off = float(0);
+    for &v in x {
+        let d = wide(v) - b - c * round((wide(v) - b) / c);
+        off = off + d * d;
+    }
+    if !(off < whole(4) * wide(x.len() as u64)) {
+        return None;
+    }
+    // then the step for which the rest spans the least, which has to be the rounding alone
+    let mut least = wide(1000000000);
+    let mut span = c * float(SMALL);
+    for _ in 0..64 {
+        if !(span > float(LEAST)) {
+            break;
+        }
+        let mut best = c;
+        for j in 0..13i64 {
+            let c1 = c + span * whole(j - 6) / whole(6);
+            let (w, middle) = spread(x, c1, b);
+            if w < least {
+                least = w;
+                best = c1;
+                b = middle;
+            }
+        }
+        c = best;
+        span = span / whole(3);
+    }
+    if least < float(NEAR) { Some((c, b)) } else { None }
+}
+
+/// The bits of v, whose sign stands in the highest one, moved so that they sort as the numbers do; and back.
+fn turned(v: u32) -> u32 {
+    v ^ 0x80000000
+}
+
+/// The numbers in the four columns of bytes, the low ones first, if they lie on a hidden step.
+pub fn stepped(columns: [&[u8]; 4], n: usize) -> Option<Stepped> {
+    if n < 256 {
+        return None;
+    }
+    let mut all: Vec<u32> = Vec::new();
+    let mut x: Vec<u64> = Vec::new();
+    for i in 0..n {
+        let v = at8(columns[0], i) as u32 + at8(columns[1], i) as u32 * 256 + at8(columns[2], i) as u32 * 65536 + at8(columns[3], i) as u32 * 16777216;
+        all.push(v);
+        x.push(turned(v) as u64);
+    }
+    x.sort_unstable();
+    let low = at64(&x, 0);
+    let mut from_0: Vec<u64> = Vec::new();
+    for &v in &x {
+        from_0.push(v.saturating_sub(low));
+    }
+    let (c, b) = found(&from_0)?;
+    let lowest = whole((low % 4294967296) as i64 - 2147483648);
+    let step = bits(FloatCast::cast(round(c * whole(16777216))));
+    let from = bits(FloatCast::cast((b + lowest + whole(1) / whole(2)) * whole(16777216)));
+    let mut planes: Vec<Vec<u8>> = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut off: usize = 0;
+    for &v in &all {
+        let q = round((whole((turned(v)) as i64 - 2147483648) - lowest - b) / c);
+        if !(q >= float(0) && q < whole(16777216)) {
+            return None;
+        }
+        let k: i64 = FloatCast::cast(q);
+        let is = (bits(k).wrapping_mul(step).wrapping_add(from) / 16777216 % 4294967296) as u32;
+        let d = v.wrapping_sub(is);
+        if d >= 100 && d <= 4294967196 {
+            return None;
+        }
+        off = off.saturating_add(if d != 0 { 1 } else { 0 });
+        let k = bits(k);
+        push(&mut planes, 0, (k / 65536 % 256) as u8);
+        push(&mut planes, 1, (k / 256 % 256) as u8);
+        push(&mut planes, 2, (k % 256) as u8);
+        push(&mut planes, 3, (d % 256) as u8);
+    }
+    if off.saturating_mul(20) < n { Some(Stepped { planes, step, from }) } else { None }
+}
+
+/// The bits of a number with a sign.
+fn bits(v: i64) -> u64 {
+    if v < 0 { 18446744073709551615 - (-(v + 1)) as u64 } else { v as u64 }
+}
+
+fn push(l: &mut Vec<Vec<u8>>, i: usize, v: u8) {
+    if i < l.len() {
+        l[i].push(v);
+    }
+}

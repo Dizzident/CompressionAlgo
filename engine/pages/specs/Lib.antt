@@ -1,0 +1,143 @@
+-- Path 29 of prototype/fast/fast.c. Everything here takes the same steps as `points_decode` does.
+
+pub mod Notes
+pub mod Lengths
+
+pub from Rattle.pages.specs.Notes use
+    add, alike, amount, another, choice, chosen, closed, drawn, next, note, noted, notes, nothing, numbers, place_of, said, seen, sized, took, wide, with_last
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+pub from Rattle.choices.specs use Reads, ended, place, walk
+from Rattle.choices.specs use Tree, bind, decoded, done
+from Rattle.fax.specs use pack
+from Rattle.headers.specs use within
+from Rattle.lists.specs use get
+from Rattle.pages.types use Cut, Woven, notes-Noted as Noted, notes-Page as Page, notes-Part as Part
+from Rattle.points.specs use fresh, picture, repeat
+from Rattle.points.types use Dots
+pub from Rattle.reading.specs use Long, Within, told
+from Rattle.reading.specs use after, follow, stream, taken, value, when
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+unfoldable pub most_rows : ℕ → ℕ
+most_rows n = 1024 * n + 67108864
+
+-- ---- what stands about the parts
+
+abbrev pub with_size : List Part → (ℕ → List Cut → List ℕ → Option (List Cut × List ℕ)) → Part → ℕ → List Cut → ℕ × List ℕ → Option (List Cut × List ℕ)
+with_size ps more p most cuts raw = more (most - raw.0) (cuts ++ [ record { part = p; raw = raw.0; size = value raw.1 } ]) (after raw.1)
+
+unfoldable pub table : List Part → ℕ → List Cut → List ℕ → Option (List Cut × List ℕ)
+table [] most cuts l = cond (ltb 0 most) None (Some (cuts, l))
+table (p ∷ ps) most cuts l = follow (within 0 most l) (with_size ps (table ps) p most cuts)
+
+-- ---- the data again
+
+-- So many bytes of the rest, from place `from` on.
+unfoldable pub some : List ℕ → ℕ → ℕ → ℕ → List ℕ
+some d from many zero = []
+some d from many (suc k) = some d from many k ++ [ get d ((from + k) % 18446744073709551616) ]
+
+unfoldable pub rest_of : List ℕ → ℕ → List ℕ → ℕ → List ℕ
+rest_of l from out zero = out
+rest_of l from out (suc k) = rest_of l from out k ++ [ get l (from + k) ]
+
+unfoldable pub between : Woven → List ℕ → ℕ → Woven
+between w l at = record w { out = rest_of l w.took w.out (at - w.took); took = cond (ltb w.took at) at w.took }
+
+unfoldable pub put : Woven → List ℕ → Woven
+put w b =
+    record w {
+      begins = w.begins ++ [ length w.out ];
+      sizes = w.sizes ++ [ length b ];
+      done = cond (ltb (w.done + length b) 18446744073709551616) (w.done + length b) 18446744073709551615;
+      out = w.out ++ b;
+    }
+
+abbrev pub refused : Woven → Woven
+refused w = record w { fine = false }
+
+unfoldable pub again : Woven → Page → ℕ → Woven
+again w p most =
+    let i = length w.begins - p.same in
+    let many = get w.sizes i in cond (not (eqb many p.raw) || ltb most p.raw) (refused w) (put w (some w.out (get w.begins i) many many))
+
+unfoldable pub dark : List ℕ → ℕ → List ℕ
+dark d zero = []
+dark d (suc k) = dark d k ++ [ 255 - get d k ]
+
+unfoldable pub shown : Page → List ℕ → ℕ → Option (List ℕ)
+shown p d most =
+    cond (ltb p.kind 4) (Some d)
+      (cond (ltb p.kind 8) (Some (dark d (length d))) (pack d p.w p.h (record { ahead = leb 12 p.kind; bare = eqb (p.kind % 2) 1; loose = leb 2 (p.kind % 4) }) most))
+
+abbrev pub put_some : Woven → Option (List ℕ) → Woven
+put_some w None = refused w
+put_some w (Some b) = put w b
+
+unfoldable pub page : List ℕ → ℕ → Page → Woven × Dots → Tree (Woven × Dots)
+page l raw p a =
+    let most = raw - a.0.done in
+    let w = between a.0 l p.at in
+    cond a.0.fine
+      (cond (ltb 0 p.same) (done (again w p most, a.1))
+        (cond (ltb p.kind 8 && ltb most (wide p.w * p.h)) (done (refused w, a.1))
+          (bind (picture (wide p.w) p.h a.1) (λ (d : List ℕ × Dots). done (put_some w (shown p d.0 most), d.1)))))
+      (done a)
+
+abbrev pub no_page : Page
+no_page = record { at = 0; raw = 1; same = 1; w = 0; h = 0; kind = 0 }
+
+unfoldable pub picked : List Page → ℕ → Page
+picked ps i = let p = get_or ps i no_page in cond (ltb p.w 65536) p no_page
+
+abbrev pub begun : Woven → Woven
+begun w = record w { done = 0 }
+
+abbrev pub whole : ℕ → Option (Woven × Dots) → Option Woven
+whole raw None = None
+whole raw (Some a) = cond (a.0.fine && eqb a.0.done raw) (Some a.0) None
+
+unfoldable pub part : List ℕ → List Page → ℕ → Cut → List ℕ → Woven → Option Woven
+part input ps from c l w = whole c.raw (decoded (repeat (λ i. page l c.raw (picked ps i)) (c.part.end - from) from (begun w, fresh c.part.rows)) input)
+
+abbrev pub given : {A : Type 0} → Bool → A → Option A
+given b a = cond b (Some a) None
+
+abbrev pub and_more : (Woven → Option (Woven × List ℕ)) → Option Woven → Option (Woven × List ℕ)
+and_more f None = None
+and_more f (Some w) = f w
+
+unfoldable pub all : List Page → List Cut → List ℕ → ℕ → Woven → List ℕ → Option (Woven × List ℕ)
+all ps [] l from w r = Some (w, r)
+all ps (c ∷ cs) l from w r =
+    follow (taken c.size r) (λ (d : List ℕ × List ℕ). and_more (λ w. all ps cs l c.part.end w d.1) (part d.0 ps from c l w))
+
+abbrev pub empty : Woven
+empty = record { out = []; begins = []; sizes = []; took = 0; done = 0; fine = true }
+
+abbrev pub closed_up : List ℕ → ℕ → Woven × List ℕ → Option (List ℕ × List ℕ)
+closed_up l n a = let out = (between a.0 l (length l)).out in cond (eqb (length out) n) (Some (out, a.1)) None
+
+abbrev pub with_table : Noted → List ℕ → ℕ → List Cut × List ℕ → Option (List ℕ × List ℕ)
+with_table t l n cuts = follow (all t.pages cuts.0 l 0 empty cuts.1) (closed_up l n)
+
+abbrev pub with_notes : List ℕ → ℕ → List ℕ → Option Noted → Option (List ℕ × List ℕ)
+with_notes l n r None = None
+with_notes l n r (Some t) = cond (ltb n (length l)) None (follow (table t.parts (n - length l) [] r) (with_table t l n))
+
+abbrev pub with_said : List ℕ → ℕ → ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_said l n found said = with_notes l n said.1 (notes said.0 l found (most_rows n))
+
+abbrev pub with_found : List ℕ → ℕ → ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_found l n found = follow (stream found.1) (with_said l n found.0)
+
+-- How many pictures there may be.
+abbrev pub at_most : ℕ → ℕ
+at_most n = n / 8 + 1
+
+unfoldable pub restore : List ℕ → ℕ → List ℕ → Option (List ℕ × List ℕ)
+restore l n r = follow (within 1 (at_most n) r) (with_found l n)

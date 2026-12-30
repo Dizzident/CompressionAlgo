@@ -1,0 +1,193 @@
+//! What is left of a file for each block. It is read once, from front to back.
+
+use blocks::{check_sum, join, Source};
+use lists::at32;
+use super::seek::Finder;
+use super::{folded, summed, turned, List, Stretch, APART, EACH, MOST};
+
+ghost { from native.List use drop, take };
+
+/// How long a block may be.
+pub const BLOCK: usize = 33554432;
+/// So much is read at once, and more is read when less than AHEAD is left.
+const WINDOW: u64 = 4194304;
+const AHEAD: u64 = 131072;
+
+/// The part of the file that is in memory, from `at` on, and the checksums of all pages that were read: the file may be changed while it is packed, and what is copied has to be what was packed.
+#[derive(Drop)]
+pub struct View {
+    pub w: Vec<u8>,
+    pub at: u64,
+    pub page: u64,
+    pub sums: Vec<u32>,
+}
+
+/// The part of the file that a block stands for: what it holds itself, and the copies.
+#[derive(Drop)]
+pub struct Part {
+    pub kept: Vec<u8>,
+    pub list: List,
+    pub end: u64,
+}
+
+/// Before anything is read of a file of n bytes. It has 2^24 pages at most, up to 2^44 bytes.
+pub fn view(n: u64) -> View
+    ensures { (result.at ≡ 0) × (result.w ≡ []) }
+{
+    let mut page: u64 = 4096;
+    for _ in 0..8 {
+        if n / page >= 16777216 {
+            page = page.saturating_mul(2);
+        }
+    }
+    View { w: Vec::new(), at: 0, page, sums: Vec::new() }
+}
+
+/// The checksums of the pages of x, behind the others.
+fn paged(sums: &mut Vec<u32>, x: &[u8], page: usize) {
+    let mut i: usize = 0;
+    'paged: while i < x.len() {
+        let k = if page < 1 { 1 } else { page };
+        let to = if x.len() - i < k { x.len() } else { i + k };
+        sums.push(check_sum(&x[i..to]));
+        i = to;
+    }
+}
+
+/// Whether those of x are the ones from page p on.
+fn unchanged(sums: &[u32], x: &[u8], p: u64, page: usize) -> bool {
+    let mut i: usize = 0;
+    let mut p = p;
+    'unchanged: while i < x.len() {
+        let k = if page < 1 { 1 } else { page };
+        let to = if x.len() - i < k { x.len() } else { i + k };
+        if at32(sums, p as usize) != check_sum(&x[i..to]) {
+            return false;
+        }
+        p = p.saturating_add(1);
+        i = to;
+    }
+    true
+}
+
+/// How long the pages are, which is no more than 1 MiB.
+fn paging(v: &View) -> u64
+    ensures { (1 ≤ result) × (result ≤ 1048576) }
+{
+    if v.page < 1 { 1 } else if v.page > 1048576 { 1048576 } else { v.page }
+}
+
+/// Reads on, and forgets what is before `keep`. `false` if the file can't be read.
+fn slide<S: Source>(s: &S, v: &mut View, keep: u64) -> bool
+    requires { specs.Seen (S-Source.bytes s.now) v.old × (v.old.at ≤ keep) × (keep ≤ v.old.at + length v.old.w) × (length (S-Source.bytes s.now) < 2 ^ 63) }
+    ensures ok { result ≡ true → specs.Seen (S-Source.bytes s.now) v.new × (v.new.at ≡ keep) × (keep < length (S-Source.bytes s.now) → keep < v.new.at + length v.new.w) }
+    ensures unread { result ≡ false → S-Source.readable s.now ≡ false }
+{
+    let end = v.at + v.w.len() as u64;
+    let page = paging(v);
+    let to = keep.saturating_add(WINDOW) / page * page;
+    let more = match s.get(end, to.saturating_sub(end) as usize) {
+        Some(x) => x,
+        None => return false,
+    };
+    paged(&mut v.sums, &more, page as usize);
+    let mut w: Vec<u8> = Vec::with_capacity(WINDOW as usize);
+    join(&mut w, &v.w[(keep - v.at) as usize..]);
+    join(&mut w, &more);
+    v.w = w;
+    v.at = keep;
+    true
+}
+
+/// k bytes from `from` on that were read before, or nothing if they have changed since.
+pub fn have<S: Source>(s: &S, v: &View, from: u64, k: usize) -> Option<Vec<u8>>
+    ensures { (x : List ℕ) → result ≡ Some x → x ≡ take k (drop from (S-Source.bytes s.now)) }
+{
+    let page = paging(v);
+    let first = from / page;
+    let to = from.saturating_add(k as u64).saturating_add(page - 1) / page * page;
+    let end = v.at.saturating_add(v.w.len() as u64);
+    let to = if to < end { to } else { end };
+    let x = match s.get(first * page, to.saturating_sub(first * page) as usize) {
+        Some(x) => x,
+        None => return None,
+    };
+    let skip = (from - first * page) as usize;
+    if x.len() < skip || x.len() - skip < k || !unchanged(&v.sums, &x, first, page as usize) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(k);
+    join(&mut out, &x[skip..skip + k]);
+    Some(out)
+}
+
+/// The checksum of n bytes from `at` on, if they are the same as those `apart` before.
+fn confirm<S: Source>(s: &S, v: &View, at: u64, apart: u64, n: u64) -> Option<u32>
+    requires { specs.Seen (S-Source.bytes s.now) v.now × (v.now.at ≤ at) × (at + n ≤ v.now.at + length v.now.w) × (1 ≤ apart) × (apart ≤ at) × (length (S-Source.bytes s.now) < 2 ^ 63) }
+    ensures { (m : ℕ) → result ≡ Some m → specs.grown n (take at (S-Source.bytes s.now)) apart n 0 ≡ (take (at + n) (S-Source.bytes s.now), m) }
+{
+    let each = if apart < EACH { apart } else { EACH };
+    let mut left = n;
+    let mut to = at;
+    let mut sum: u32 = 0;
+    'confirm: while left > 0 {
+        let k = if left < each { left } else { each };
+        let x = match have(s, v, to - apart, k as usize) {
+            Some(x) => x,
+            None => return None,
+        };
+        let i = (to - v.at) as usize;
+        if x[..] != v.w[i..i + k as usize] {
+            return None;
+        }
+        sum = summed(sum, &x);
+        to += k;
+        left -= k;
+    }
+    Some(sum)
+}
+
+/// What is left for the block that begins at `begin`. `None` only if the file can't be read.
+pub fn part<S: Source>(s: &S, v: &mut View, f: &mut Finder, begin: u64) -> Option<Part>
+    requires { specs.Seen (S-Source.bytes s.now) v.old × (v.old.at ≤ begin) × (begin ≤ v.old.at + length v.old.w) × (length (S-Source.bytes s.now) < 2 ^ 63) }
+    ensures ok { (p : _) → result ≡ Some p → specs.Whole (S-Source.bytes s.now) begin p × specs.Seen (S-Source.bytes s.now) v.new × (v.new.at ≤ p.end) × (p.end ≤ v.new.at + length v.new.w) }
+    ensures unread { result ≡ None → S-Source.readable s.now ≡ false }
+{
+    let n = s.len();
+    let mut kept: Vec<u8> = Vec::new();
+    let mut some: Vec<Stretch> = Vec::new();
+    let mut sum: u32 = 0;
+    let mut was: u64 = 0;
+    // Where the last copy ended, and what is done.
+    let mut last = begin;
+    let mut done = begin;
+    'part: while done < n && kept.len() < BLOCK && some.len() < MOST {
+        if v.at + v.w.len() as u64 - done < AHEAD && v.at + (v.w.len() as u64) < n {
+            if !slide(s, v, done) {
+                return None;
+            }
+        }
+        let here = (done - v.at) as usize;
+        let there = v.w.len() - here;
+        let room = BLOCK - kept.len();
+        let stop = if there < room { there } else { room };
+        let h = f.look(s, v, begin, done, stop, n);
+        let skip = if h.skip < stop { h.skip } else { stop };
+        let at = done + skip as u64;
+        if h.n > 0 && h.n <= (there - skip) as u64 && h.apart >= APART && h.apart <= at {
+            if let Some(m) = confirm(s, v, at, h.apart, h.n) {
+                join(&mut kept, &v.w[here..here + skip]);
+                some.push(Stretch { gap: at - last, past: h.n - 1, turn: turned(was, h.apart) });
+                sum = folded(sum, m);
+                was = h.apart;
+                last = at + h.n;
+                done = last;
+                continue;
+            }
+        }
+        let skip = if skip > 0 { skip } else { 1 };
+        join(&mut kept, &v.w[here..here + skip]);
+        done += skip as u64;
+    }
+    Some(Part { kept, list: List { some, sum }, end: done })
+}

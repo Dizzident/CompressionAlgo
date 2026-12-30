@@ -1,0 +1,118 @@
+-- What is said in front of a text: `ln_switches` of prototype/fast/lastcm.h. It is a tree of bits, whose leaves are what is known of the past from there on.
+
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+use Rattle.backward.specs as backward
+use Rattle.followed.specs as followed
+use Rattle.nearby.specs as nearby
+use Rattle.relations.specs as relations
+use Rattle.ruled.specs as ruled
+from Rattle.choices.specs use Tree, ask, bind, bit, done, even
+from Rattle.lists.specs use long, within
+from Rattle.nearby.types use Mates
+from Rattle.past.types use Past
+from Rattle.ruled.types use Table
+from Rattle.switches.types use Mate, Rule, Rules
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub bits : ℕ → Tree ℕ
+bits n = even n 0
+
+-- ---- numbers of a table that follow from others
+
+-- How a rule goes on after its first number: only one that isn't a copy takes a second.
+unfoldable pub ruling : ℕ → ℕ → Tree Rule
+ruling how a = cond (eqb how 1) (done (record { how = how; a = a; b = 0 })) (bind (bits 8) (λ b. done (record { how = how; a = a; b = b })))
+
+unfoldable pub rule : Tree Rule
+rule = bind (bit 1024) (λ on. cond on (bind (bits 2) (λ how. bind (bits 8) (ruling how))) (done (record { how = 0; a = 0; b = 0 })))
+
+unfoldable pub more : Rules → Rule → Rules
+more l r = record { how = l.how ++ [ r.how ]; a = l.a ++ [ r.a ]; b = l.b ++ [ r.b ] }
+
+unfoldable pub rules : ℕ → Rules → Tree Rules
+rules zero l = done l
+rules (suc n) l = bind rule (λ r. rules n (more l r))
+
+unfoldable pub table : Tree Table
+table =
+    bind (bits 7)
+      (λ c.
+        bind (bit 2048)
+          (λ right.
+            bind (bit 1024)
+              (λ stop. bind (rules (c + 1) (record { how = []; a = []; b = [] })) (λ l. done (ruled.told (c + 1) right (cond stop 125 10) l.how l.a l.b)))))
+
+unfoldable pub tabled : Past → Table → Past
+tabled y t = record y { sums = record { digits = y.sums.digits; table = t } }
+
+unfoldable pub counting : Past → Bool → Past
+counting y b = record y { counts = b }
+
+unfoldable pub counted : Past → Tree Past
+counted y =
+    bind (bit 2048)
+      (λ b. cond b (bind (bit 1024) (λ t. cond t (bind table (λ t. done (tabled (counting y true) t))) (done (counting y true)))) (done (counting y false)))
+
+-- ---- what else there is
+
+unfoldable pub relating : Past → ℕ → ℕ → Past
+relating y end w = record y { relates = true; relations = relations.new end (relations.ender w) }
+
+unfoldable pub related : Past → Tree Past
+related y = bind (bit 1024) (λ b. cond b (bind (bit 3072) (λ line. bind (bits 3) (λ w. done (relating y (cond line 10 125) w)))) (done y))
+
+unfoldable pub repeating : Past → Past
+repeating y =
+    let o = y.others in record y { others = record { backs = o.backs; back = o.back; nears = o.nears; near = o.near; repeats = true; followed = followed.fresh } }
+
+unfoldable pub repeated : Past → Tree Past
+repeated y = bind (bit 1024) (λ b. done (cond b (repeating y) y))
+
+unfoldable pub mate : Tree Mate
+mate = bind (bit 2048) (λ on. cond on (bind (bits 2) (λ how. bind (bits 7) (λ by. done (record { how = how + 1; by = by })))) (done (record { how = 0; by = 0 })))
+
+unfoldable pub joined : Mates → Mate → Mates
+joined l m = record { count = l.count; stop = l.stop; how = l.how ++ [ m.how ]; by = l.by ++ [ m.by ] }
+
+unfoldable pub mates : ℕ → Mates → Tree Mates
+mates zero l = done l
+mates (suc n) l = bind mate (λ m. mates n (joined l m))
+
+unfoldable pub alone : ℕ → ℕ → Mates
+alone count stop = record { count = count; stop = stop; how = []; by = [] }
+
+unfoldable pub row : Tree Mates
+row =
+    bind (bit 1024)
+      (λ stop. bind (bit 2048) (λ some. cond some (bind (bits 7) (λ c. mates (c + 1) (alone (c + 1) (cond stop 125 10)))) (done (alone 0 (cond stop 125 10)))))
+
+unfoldable pub nearing : Past → Mates → Past
+nearing y m =
+    let o = y.others in
+    record y { others = record { backs = o.backs; back = o.back; nears = true; near = nearby.fresh m; repeats = o.repeats; followed = o.followed } }
+
+unfoldable pub neared : Past → Tree Past
+neared y = cond y.others.repeats (done y) (bind (bit 1024) (λ b. cond b (bind row (λ m. done (nearing y m))) (done y)))
+
+unfoldable pub backing : ℕ → Past → Past
+backing n y =
+    let o = y.others in
+    let l = long 64 n in
+    record y {
+      others =
+        record {
+          backs = true; back = backward.fresh (within (l - 2) 8 16) (within (l - 3) 7 16); nears = o.nears; near = o.near; repeats = o.repeats;
+          followed = o.followed
+        }
+    }
+
+unfoldable pub backed : ℕ → Past → Tree Past
+backed n y = bind (bit 1024) (λ b. done (cond b (backing n y) y))
+
+-- All of them, in front of a text of n bytes.
+unfoldable pub text : ℕ → Past → Tree Past
+text n y = bind (counted y) (λ y. bind (related y) (λ y. bind (repeated y) (λ y. bind (neared y) (backed n))))

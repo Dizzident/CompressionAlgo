@@ -11,7 +11,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #ifndef TL_WORTH
-#define TL_WORTH 48             // the shortest stretch that is named, in bytes, where a byte takes one bit: naming it takes 2 to 5 bytes, and well known data hardly more
+#define TL_WORTH 64             // the shortest stretch that is named, in bytes, where a byte takes one bit: naming it takes 2 to 5 bytes, and well known data hardly more
 #endif
 #ifndef TL_NEAR
 #define TL_NEAR 4096            // how far a place may be from where one of the last few would go on, to be named by that
@@ -101,7 +101,9 @@ static void tl_search(const Parts *a, int k, ToldFinder *f, const uint32_t *all,
         }
         if (!far) continue;
         const int64_t near = mine >= 0 ? tl_same(base + mine, in + i, n - i) : 0;
-        if (near + 16 >= far) { f->skip = i + near; continue; }        // the predictor finds that by itself
+        // The predictor finds that by itself. Where it ends, the other place may still go on, and is named then if that pays. When it was named at once for being longer, a map whose
+        // lines come again and again took 34% more on 8 threads.
+        if (near) { f->skip = i + near; continue; }
         const uint8_t *const there = a->arena + a->start[z];
         int64_t back = 0;
         while (back < q && i - back > f->end + 1 && i - back > 1 && there[q - back - 1] == in[i - back - 1]) back++;

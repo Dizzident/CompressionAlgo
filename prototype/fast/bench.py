@@ -19,10 +19,10 @@ import argparse
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
-import time
 import zipfile
 from pathlib import Path
 
@@ -31,6 +31,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 
 import datasets  # noqa: E402
+from quiet import undisturbed  # noqa: E402
 
 SLICES = HERE / "slices"
 BINARY = HERE / "fast"
@@ -40,18 +41,7 @@ BSC = ROOT / "opponents" / "libbsc" / "out" / "bsc"
 RESULTS = ROOT / "results"
 ZSTD_JSON = RESULTS / "zstd_levels.json"
 FLOOR = 100.0  # MB/s, both ways
-
-
-def used_by_others(seconds: float = 5) -> float:
-    """How much of the processor other programs use, in percent, while this one waits. The system's load says less: it remembers what ran minutes ago."""
-    read = lambda: [int(v) for v in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
-    a = read()
-    time.sleep(seconds)
-    d = [y - x for x, y in zip(a, read())]
-    return round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)         # neither idle nor waiting for a disk
-
-
-others = used_by_others()
+others: list[float] = []        # what other programs used of the processor in each run that counts
 
 
 def build():
@@ -65,8 +55,11 @@ def build():
 
 def peak(cmd: list, threads: int, out: Path | None = None) -> tuple[int, float]:
     """Runs a program; its peak memory in KiB, and its seconds."""
-    with open(out or os.devnull, "wb") as f:
-        p = subprocess.run([str(PEAK), *map(str, cmd)], env=dict(os.environ, OMP_NUM_THREADS=str(threads)), stdout=f, stderr=subprocess.PIPE)
+    def run():
+        with open(out or os.devnull, "wb") as f:
+            return subprocess.run([str(PEAK), *map(str, cmd)], env=dict(os.environ, OMP_NUM_THREADS=str(threads)), stdout=f, stderr=subprocess.PIPE)
+    p, by_others = undisturbed(run)
+    others.append(by_others)
     if p.returncode:
         raise RuntimeError(f"{cmd}: exit {p.returncode}: {p.stderr[-300:]!r}")
     kib, seconds = re.findall(rb"peak (\d+) KiB ([\d.]+) s", p.stderr)[-1]
@@ -186,8 +179,9 @@ def main():
     through = {"threads": args.threads, "runs": args.runs, "compress_mbs": 0.0, "decompress_mbs": 0.0,
                "verified": True}
     for _ in range(args.runs):
-        batch = subprocess.run([str(BINARY), "batch", str(args.threads), *files], env=env, stdout=subprocess.PIPE,
-                               text=True).stdout.strip().splitlines()[-1]
+        done, by_others = undisturbed(lambda: subprocess.run([str(BINARY), "batch", str(args.threads), *files], env=env, stdout=subprocess.PIPE, text=True))
+        others.append(by_others)
+        batch = done.stdout.strip().splitlines()[-1]
         m = re.search(r"compress ([\d.]+) MB/s, decompress ([\d.]+) MB/s, (.*)", batch)
         through["compress_mbs"] = max(through["compress_mbs"], float(m.group(1)))
         through["decompress_mbs"] = max(through["decompress_mbs"], float(m.group(2)))
@@ -223,7 +217,7 @@ def main():
           f"of {through['runs']} runs: "
           f"compress {through['compress_mbs']:.1f} MB/s, decompress {through['decompress_mbs']:.1f} MB/s"
           f"{'' if through['verified'] else ', SOME ROUND TRIPS FAILED'}. "
-          f"Other programs used {others:.0f}% of the processor before the benchmark began.", "",
+          f"Other programs used {statistics.median(others):.0f}% of the processor meanwhile in the median run.", "",
           "| Dataset | fast | path | zstd@100 | best known | ours | fast vs zstd@100 | fast vs best | "
           "compress MB/s, 1 thread | decompress MB/s, 1 thread | compress, MiB of memory | decompress, MiB |",
           "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]

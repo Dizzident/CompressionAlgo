@@ -1,0 +1,137 @@
+-- Which byte is asked for first, where several voices name one: a part of `ln_run` in prototype/fast/lastcm.h.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.kept.specs use eased, paired
+from Rattle.kept.types use Kept
+from Rattle.lists.specs use get
+from Rattle.matches.specs use len64
+from Rattle.voices.types use Choice, Heard, Voices
+from native.Bool use eqb, leb, ltb
+from native.List use replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+unfoldable pub fresh : Voices
+fresh = record { quarrel = replicate 16384 32768; sure = replicate 192 32768; alone = replicate 32 32768; against = replicate 256 24000 }
+
+unfoldable pub as_long : ℕ → ℕ
+as_long right = cond (ltb 64000 right) 40 (cond (ltb 60000 right) 24 (cond (ltb 52000 right) 12 (cond (ltb 36000 right) 7 4)))
+
+unfoldable pub near : ℕ → ℕ
+near len =
+    cond (ltb len 5) 0 (cond (ltb len 6) 1 (cond (ltb len 7) 2 (cond (ltb len 8) 3 (cond (ltb len 12) 4 (cond (ltb len 24) 5 6)))))
+
+abbrev pub on : ℕ → ℕ → ℕ
+on a b = min (a + b) (2 ^ 64 - 1)
+
+unfoldable pub wins : Voices → ℕ → ℕ → ℕ → ℕ → Bool
+wins v voice form right other = ltb (other + 65536) (right + 2 * get v.quarrel (on (voice * 4096) form))
+
+unfoldable pub first_place : ℕ → ℕ
+first_place own = len64 own
+
+unfoldable pub back_place : ℕ → ℕ
+back_place back = 64 + back / 512 % 64
+
+unfoldable pub sum_place : ℕ → ℕ
+sum_place sum = 128 + sum / 131072 % 64
+
+unfoldable pub opening : Voices → Heard → Choice
+opening v h =
+    let r0 = get v.sure (first_place h.own) in
+    let r1 = get v.sure (back_place h.back) in
+    let differs = (ltb 0 h.back && ltb 0 h.own) && nor (eqb (h.back % 256) (h.first % 256)) in
+    let taken = ltb 0 h.back && (eqb h.own 0 || (differs && wins v 0 h.form r1 r0)) in
+    record {
+      pb = cond taken (h.back % 512) h.first; len = cond taken (as_long r1) h.own; far = leb 12 h.own && nor taken;
+      said0 = cond differs (256 + h.back % 256) 0; said1 = 0; said2 = 0; said3 = 0; kept = 0; other = 0; used = false; before = 0; way = 0
+    }
+
+-- Another byte is asked for, which is taken for so long a match.
+abbrev pub instead : Choice → ℕ → ℕ → Choice
+instead c pb len =
+    record {
+      pb = pb; len = len; far = false; said0 = c.said0; said1 = c.said1; said2 = c.said2; said3 = c.said3; kept = c.kept; other = c.other; used = c.used;
+      before = c.before; way = c.way
+    }
+
+unfoldable pub summed : Voices → Heard → Choice → Choice
+summed v h c =
+    let r0 = get v.sure (first_place h.own) in
+    let r2 = get v.sure (sum_place h.sum) in
+    let w : Choice =
+          record {
+            pb = c.pb; len = c.len; far = c.far; said0 = c.said0; said1 = 256 + h.sum % 256; said2 = c.said2; said3 = c.said3; kept = c.kept; other = c.other;
+            used = c.used; before = c.before; way = c.way
+          } in
+    cond (eqb h.sum 0 || (nor c.far || eqb (h.sum % 256) (h.first % 256))) c (cond (wins v 1 h.form r2 r0) (instead w (256 + h.sum % 256) (as_long r2)) w)
+
+-- Whether the guess so far is the match's.
+abbrev pub own_word : Heard → Choice → Bool
+own_word h c = eqb (c.pb % 256) (h.first % 256) && ltb 0 h.own
+
+unfoldable pub distant : Voices → Heard → Kept → ℕ → Choice → Choice
+distant v h k says c =
+    let p = get k.pair (paired (says % 256) (c.pb % 256)) in
+    let used = cond (own_word h c) (wins v 2 h.form p 32768) (ltb 32768 p) in
+    let w : Choice =
+          record {
+            pb = c.pb; len = c.len; far = c.far; said0 = c.said0; said1 = c.said1; said2 = cond (own_word h c) (256 + says % 256) 0; said3 = c.said3;
+            kept = 256 + says % 256; other = c.pb % 256; used = used; before = c.before; way = c.way
+          } in
+    cond (eqb says 0 || eqb (says % 256) (c.pb % 256)) c (cond used (instead w (256 + says % 256) (as_long p)) w)
+
+unfoldable pub closing : Voices → Heard → Choice → Choice
+closing v h c =
+    let run = h.after / 131072 % 32 in
+    let say = h.after % 256 in
+    let way = run * 8 + cond c.far 7 (near c.len) in
+    let alone = get v.alone run in
+    let p = get v.against way in
+    let agrees = eqb c.pb 0 || eqb say (c.pb % 256) in
+    let w : Choice =
+          record {
+            pb = c.pb; len = c.len; far = c.far; said0 = c.said0; said1 = c.said1; said2 = c.said2;
+            said3 = cond agrees c.said3 (cond (own_word h c) (256 + say) 0); kept = c.kept; other = c.other; used = c.used; before = c.pb; way = way
+          } in
+    cond (eqb h.after 0) c
+      (cond agrees
+        (cond (cond (eqb c.pb 0) (ltb 20000 alone) (nor c.far && ltb c.len (as_long alone))) (instead w (256 + say) (as_long alone)) w)
+        (cond (cond (own_word h c) (wins v 3 h.form p 32768) (ltb 32768 p)) (instead w (256 + say) (as_long (cond (ltb 32768 p) p 32768))) w))
+
+unfoldable pub choose : Voices → Heard → Kept → ℕ → Choice
+choose v h k says = closing v h (distant v h k says (summed v h (opening v h)))
+
+-- ---- what is learned
+
+unfoldable pub settle : Voices → ℕ → ℕ → ℕ → ℕ → ℕ → Voices
+settle v voice form said first b =
+    let right = eqb (said % 256) b in
+    let i = on (voice * 4096) form in
+    cond (ltb 0 said && (right || eqb (first % 256) b)) (record v { quarrel = set v.quarrel i (eased (get v.quarrel i) right 2) }) v
+
+unfoldable pub repeated : Voices → Heard → Choice → ℕ → Voices
+repeated v h c b =
+    let right = eqb (h.after % 256) b in
+    let run = h.after / 131072 % 32 in
+    let weighed = ltb 0 c.before && (nor (eqb (h.after % 256) (c.before % 256)) && (right || eqb (c.before % 256) b)) in
+    cond (eqb h.after 0) v
+      (record v {
+        alone = set v.alone run (eased (get v.alone run) right 5); against = cond weighed (set v.against c.way (eased (get v.against c.way) right 4)) v.against
+      })
+
+unfoldable pub settled : Voices → Heard → Choice → ℕ → Voices
+settled v h c b =
+    let one = settle v 0 h.form c.said0 h.first b in
+    let two = settle one 1 h.form c.said1 h.first b in
+    let three = settle two 2 h.form c.said2 h.first b in repeated (settle three 3 h.form c.said3 h.first b) h c b
+
+unfoldable pub told : Voices → ℕ → ℕ → ℕ → Voices
+told v i said b = cond (ltb 0 said) (record v { sure = set v.sure i (eased (get v.sure i) (eqb (said % 256) b) 5) }) v
+
+unfoldable pub learned : Voices → Heard → ℕ → Voices
+learned v h b =
+    cond (eqb h.back 0 && eqb h.sum 0) v (told (told (told v (first_place h.own) h.first b) (back_place h.back) h.back b) (sum_place h.sum) h.sum b)

@@ -40,7 +40,7 @@ def terms(k, deg):
 def width(r):
     """How many places the decimals have, plus 1, or 0 for whole numbers, and how many bytes a number takes."""
     dec = r.choice([0, 0, 1, 2, 3, 4, 5, 6, 7])
-    return dec, r.choice([4, 8]) if dec else r.choice([1, 2, 4])
+    return dec, r.choice([4, 8]) if dec else r.choice([1, 2, 3, 4])
 
 
 def frame(r, n, head, w, columns, dec, edge, put=u):
@@ -48,8 +48,17 @@ def frame(r, n, head, w, columns, dec, edge, put=u):
     rows = (n - head) // (w * columns)
     order, parts = r.choice([0, 1, 5, 48]), r.choice([1, 1, 2, 5, 64])
     all_ = rows * columns
-    out = put(w) + put(columns) + put(order) + put(parts) + put(head) + put(dec)
-    if dec:
+    told = not dec and r.random() < 0.4  # the lowest bits of the words of each column
+    out = put(w + 16 * told) + put(columns) + put(order) + put(parts) + put(head) + put(dec)
+    bits = 52 if dec else 8 * w
+    if told:
+        most = 8 * w - 8
+        low = [r.choice([most, most, most // 2, r.randint(0, most), 0 if r.random() < 0.3 else most]) for _ in range(columns)]
+        bits -= min(low)
+        for z in low:
+            z += r.random() < 0.001
+            out += put(z + 32 * r.choice([0, (1 << z) - 1, r.randrange(1 << z), 1 << z if r.random() < 0.002 else 0]))
+    if dec or told:
         places, last = r.choice([0, 0, 1, 5, 40]) if all_ else 0, 0
         if 0 < all_ < 100 and r.random() < 0.1:  # as many as there are numbers, or one more
             places = all_ + r.randrange(2)
@@ -77,6 +86,8 @@ def frame(r, n, head, w, columns, dec, edge, put=u):
     per, left = (rows + parts - 1) // parts, rows
     for _ in range(parts):
         some, d = min(left, per), b""
+        if 16 < bits <= 32:  # how many bits the filters leave out in each column, where 31 for the first says that there are none
+            d += bytes(r.choice([0, 8, 30, 31, r.randrange(32)]) if r.random() < 0.9997 else r.randrange(256) for _ in range(columns))
         for _ in range((some + 4095) // 4096):
             for c in range(columns):
                 more = min(c, 15) if r.random() < 0.3 else 0

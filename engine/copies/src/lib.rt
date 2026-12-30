@@ -1,0 +1,148 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Long stretches of a file that were in an earlier block already: `prototype/fast/far.h`. Each block is packed by itself, so it knows nothing of the others. Such a stretch is taken out of
+//! its block, whose list says from where in the file it is copied.
+
+pub mod gather;
+pub mod seek;
+
+use blocks::{check_sum, four, join, number, put_four, put_number};
+use choices::Source;
+use mirror::{Side, Target};
+
+ghost { from Rattle.mirror.specs use Goes };
+
+/// A copy comes from at least so far before.
+pub const APART: u64 = 4096;
+/// So much is copied at once.
+pub const EACH: u64 = 65536;
+/// So many copies there are in a block at most.
+pub const MOST: usize = 1048576;
+
+/// Bytes of the file that are the same as some before them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Stretch {
+    /// How many bytes stand between the last one and this one, or in front of the first one.
+    pub gap: u64,
+    /// How long it is, less one.
+    pub past: u64,
+    /// How much farther before its source is than that of the last one, with the sign in the lowest bit.
+    pub turn: u64,
+}
+
+/// The copies of a block, and the checksum of all that they copy.
+#[derive(Drop)]
+pub struct List {
+    pub some: Vec<Stretch>,
+    pub sum: u32,
+}
+
+/// The next copy, or `want`.
+fn one<S: Side>(s: &mut S, p: &mut Vec<u16>, want: Stretch) -> Stretch
+    ensures goes { Goes S-Side.writes (specs.one p.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new) }
+{
+    let gap = told::saying::number(s, p, 0, 6, want.gap);
+    let past = told::saying::number(s, p, 64, 6, want.past);
+    let turn = told::saying::number(s, p, 128, 6, want.turn);
+    Stretch { gap, past, turn }
+}
+
+/// So many copies, or those of `wanted`.
+fn all<S: Side>(s: &mut S, n: usize, wanted: &[Stretch]) -> Vec<Stretch>
+    ensures goes { Goes S-Side.writes (specs.all n [] specs.fresh) (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    let mut p: Vec<u16> = vec![2048; 192];
+    let mut out: Vec<Stretch> = Vec::new();
+    let mut k: usize = n;
+    'all: while k > 0 {
+        k -= 1;
+        let i = out.len();
+        let want = if i < wanted.len() { wanted[i] } else { Stretch { gap: 0, past: 0, turn: 0 } };
+        out.push(one(s, &mut p, want));
+    }
+    out
+}
+
+/// The list of a block, or nothing if there can't be such a one.
+pub fn read(l: &[u8]) -> Option<List>
+    ensures { result ≡ specs.read l.now }
+{
+    let (n, i) = number(l, 0);
+    if n < 1 || n > MOST as u64 || l.len() - i < 4 {
+        return None;
+    }
+    let sum = four(l, i);
+    let mut s = Source::new(&l[i + 4..]);
+    let some = all(&mut s, n as usize, &[]);
+    if s.over() {
+        return None;
+    }
+    Some(List { some, sum })
+}
+
+fn same(a: &[Stretch], b: &[Stretch]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    'same: while i < a.len() {
+        let (x, y) = (a[i], b[i]);
+        if x.gap != y.gap || x.past != y.past || x.turn != y.turn {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Writes a list. `None` would mean that something else comes back, and never comes up.
+pub fn write(l: &List) -> Option<Vec<u8>>
+    ensures { (v : List ℕ) → result ≡ Some v → specs.read v ≡ Some l.now }
+{
+    let n = l.some.len();
+    if n < 1 || n > MOST {
+        return None;
+    }
+    let mut t = Target::new();
+    let is = all(&mut t, n, &l.some);
+    if !same(&is, &l.some) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, n as u64);
+    put_four(&mut out, l.sum);
+    join(&mut out, &t.finish());
+    Some(out)
+}
+
+/// How far before the next copy's source is, if it was `was` for the last one.
+pub fn further(was: u64, turn: u64) -> u64
+    ensures { result ≡ specs.further was turn }
+{
+    if turn % 2 == 1 { was.saturating_sub(turn / 2 + 1) } else { was.saturating_add(turn / 2) }
+}
+
+/// What says that.
+pub fn turned(was: u64, apart: u64) -> u64
+    requires { (was < 2 ^ 63) × (apart < 2 ^ 63) }
+    ensures { specs.further was result ≡ apart }
+{
+    if apart < was { (was - apart) * 2 - 1 } else { (apart - was) * 2 }
+}
+
+/// One checksum behind others.
+pub fn folded(sum: u32, more: u32) -> u32
+    ensures { result ≡ specs.folded sum more }
+{
+    sum.wrapping_mul(128).wrapping_add(sum >> 25).wrapping_mul(0x9E37_79B1) ^ more
+}
+
+/// And that of some bytes that are copied at once.
+pub fn summed(sum: u32, x: &[u8]) -> u32
+    ensures { result ≡ specs.summed sum x.now }
+{
+    folded(sum, check_sum(x))
+}

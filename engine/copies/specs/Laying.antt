@@ -1,0 +1,329 @@
+-- What follows from the steps by which a block's copies are laid out: that a packer may go on behind what it has (steps-more, steps-last), and how the loops go that copy.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs use follow, when
+from Rattle.copies.specs.Format use Laid, begins, closes, folded, further, grown, laid, step, steps, summed
+from Rattle.copies.types use List as Copies, Stretch
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop, drop-append_of_le, drop-drop, drop-take, length, length-append, length-drop, length-take, take, take-append-drop, take-append_of_le, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- how much is copied at once
+
+abbrev pub some_of : ℕ → ℕ → ℕ
+some_of left apart = min left (min apart 65536)
+
+abbrev pub next : List ℕ → ℕ → ℕ → List ℕ
+next out apart left = take (some_of left apart) (drop (length out - apart) out)
+
+grown-none : (f : ℕ) (out : List ℕ) (apart left sum : ℕ) → left ≡ 0 → grown f out apart left sum ≡ (out, sum)
+unfolding grown
+grown-none zero out apart left sum e = refl
+grown-none (suc f) out apart left sum e = rw ((eqb-eq-true_iff left 0).1 e) refl
+
+grown-on : (f : ℕ) (out : List ℕ) (apart left sum : ℕ) → 0 < left →
+    grown (suc f) out apart left sum ≡ grown f (out ++ next out apart left) apart (left - some_of left apart) (summed sum (next out apart left))
+unfolding grown
+grown-on f out apart left sum h = rw ((eqb-eq-false_iff left 0).1 (omega h)) refl
+
+-- How much fuel there is doesn't matter if it's enough.
+pub grown-fuel : (f g : ℕ) (out : List ℕ) (apart left sum : ℕ) → left ≤ f → left ≤ g → 1 ≤ apart → grown f out apart left sum ≡ grown g out apart left sum
+grown-fuel zero g out apart left sum h i a = grown-none zero out apart left sum (omega h) ∙ sym (grown-none g out apart left sum (omega h))
+grown-fuel (suc f) zero out apart left sum h i a = grown-none (suc f) out apart left sum (omega i) ∙ sym (grown-none zero out apart left sum (omega i))
+grown-fuel (suc f) (suc g) out apart left sum h i a =
+    let cases : (left ≡ 0) ⊎ (0 < left) = omega in
+    elim cases [
+      | inl e ↦ grown-none (suc f) out apart left sum e ∙ sym (grown-none (suc g) out apart left sum e)
+      | inr p ↦
+        grown-on f out apart left sum p
+          ∙ grown-fuel f g (out ++ next out apart left) apart (left - some_of left apart) (summed sum (next out apart left)) (omega (h, p, a)) (omega (i, p, a)) a
+          ∙ sym (grown-on g out apart left sum p)
+    ]
+
+pub grown-ends : (out : List ℕ) (apart left sum : ℕ) → left ≤ 0 → grown left out apart left sum ≡ (out, sum)
+grown-ends out apart left sum h = grown-none left out apart left sum (omega h)
+
+-- One round.
+pub grown-step : (out x : List ℕ) (apart left k sum : ℕ) → 0 < left → 1 ≤ apart → k ≡ some_of left apart → x ≡ take k (drop (length out - apart) out) →
+    grown left out apart left sum ≡ grown (left - k) (out ++ x) apart (left - k) (summed sum x)
+grown-step out x apart left k sum p a e is =
+    let y : next out apart left ≡ x = ap (λ k. take k (drop (length out - apart) out)) (sym e) ∙ sym is in
+    let more : left ≡ suc (left - 1) = omega p in
+    ap (λ f. grown f out apart left sum) more ∙ grown-on (left - 1) out apart left sum p
+      ∙ ap (λ y. grown (left - 1) (out ++ y) apart (left - some_of left apart) (summed sum y)) y
+      ∙ ap (λ k. grown (left - 1) (out ++ x) apart (left - k) (summed sum x)) (sym e)
+      ∙ grown-fuel (left - 1) (left - k) (out ++ x) apart (left - k) (summed sum x) (omega (e, a, p)) omega a
+
+next-long : (out : List ℕ) (apart left : ℕ) → apart ≤ length out → length (next out apart left) ≡ some_of left apart
+next-long out apart left h = omega (h, length-take (some_of left apart) (drop (length out - apart) out), length-drop (length out - apart) out)
+
+pub grown-long : (f : ℕ) (out : List ℕ) (apart left sum : ℕ) → left ≤ f → 1 ≤ apart → apart ≤ length out → length (grown f out apart left sum).0 ≡ length out + left
+grown-long zero out apart left sum h a o = ap (λ (r : List ℕ × ℕ). length r.0) (grown-none zero out apart left sum (omega h)) ∙ omega h
+grown-long (suc f) out apart left sum h a o =
+    let cases : (left ≡ 0) ⊎ (0 < left) = omega in
+    elim cases [
+      | inl e ↦ ap (λ (r : List ℕ × ℕ). length r.0) (grown-none (suc f) out apart left sum e) ∙ omega e
+      | inr p ↦
+        let x = next out apart left in
+        let more : length (out ++ x) ≡ length out + some_of left apart = length-append out x ∙ ap (λ n. length out + n) (next-long out apart left o) in
+        ap (λ (r : List ℕ × ℕ). length r.0) (grown-on f out apart left sum p)
+          ∙ grown-long f (out ++ x) apart (left - some_of left apart) (summed sum x) (omega (h, p, a)) a (omega (o, more)) ∙ omega (more, p)
+    ]
+
+-- ---- one part of a file behind another
+
+pub take-more : (file : List ℕ) (a k : ℕ) → take a file ++ take k (drop a file) ≡ take (a + k) file
+take-more file zero k = ap (λ n. take n file) (let e : k ≡ 0 + k = omega in e)
+take-more [] (suc a) k = take_of_length-le {A = ℕ} [] {i = k} omega ∙ sym (take_of_length-le {A = ℕ} [] {i = suc a + k} omega)
+take-more (x ∷ file) (suc a) k = ap (λ l. x ∷ l) (take-more file a k) ∙ ap (λ n. take n (x ∷ file)) (let e : suc (a + k) ≡ suc a + k = omega in e)
+
+pub take-long : (file : List ℕ) (a : ℕ) → a ≤ length file → length (take a file) ≡ a
+take-long file a h = omega (h, length-take a file)
+
+-- What stands `apart` before the end of the first `to` bytes.
+pub take-back : (file : List ℕ) (to apart k : ℕ) → to ≤ length file → k ≤ apart → apart ≤ to → take k (drop (length (take to file) - apart) (take to file)) ≡ take k (drop (to - apart) file)
+take-back file to apart k h few fits =
+    let from = to - apart in
+    let n : length (take to file) - apart ≡ from = omega (take-long file to h) in
+    let cut : drop from (take to file) ≡ take (to - from) (drop from file) = drop-take from to file in
+    ap (λ n. take k (drop n (take to file))) n ∙ ap (λ l. take k l) cut ∙ take-take-less k (to - from) (drop from file) (omega (few, fits))
+  where
+    take-take-less : (k n : ℕ) (l : List ℕ) → k ≤ n → take k (take n l) ≡ take k l
+    take-take-less zero n l h = refl
+    take-take-less (suc k) zero l h = absurd (omega h)
+    take-take-less (suc k) (suc n) [] h = refl
+    take-take-less (suc k) (suc n) (x ∷ l) h = ap (λ l. x ∷ l) (take-take-less k n l (omega h))
+
+-- One round of the comparison: the k bytes that stand `apart` before `to` are those from `to` on.
+pub same-step : (file x : List ℕ) (to apart left k sum : ℕ) → to + left ≤ length file → 0 < left → 1 ≤ apart → apart ≤ to → k ≡ some_of left apart →
+    x ≡ take k (drop (to - apart) file) → x ≡ take k (drop to file) →
+    grown left (take to file) apart left sum ≡ grown (left - k) (take (to + k) file) apart (left - k) (summed sum x)
+same-step file x to apart left k sum fits p a o e is same =
+    grown-step (take to file) x apart left k sum p a e (is ∙ sym (take-back file to apart k (omega fits) (omega e) o))
+      ∙ ap (λ l. grown (left - k) l apart (left - k) (summed sum x)) (ap (λ x. take to file ++ x) same ∙ take-more file to k)
+
+-- ---- steps
+
+abbrev pub longer : List ℕ → ℕ → Laid → Laid
+longer x k s = record { out = s.out; held = s.held ++ x; was = s.was; left = s.left + k; sum = s.sum }
+
+pub record Goes (c : Stretch) (s t : Laid) : Type 0 where
+  pub gap : c.gap ≤ length s.held
+  pub fits : c.gap + (c.past + 1) ≤ s.left
+  pub far : 4096 ≤ further s.was c.turn
+  pub near : further s.was c.turn ≤ length (s.out ++ take c.gap s.held)
+  pub is : t ≡
+    (let g = grown (c.past + 1) (s.out ++ take c.gap s.held) (further s.was c.turn) (c.past + 1) 0 in
+      record { out = g.0; held = drop c.gap s.held; was = further s.was c.turn; left = s.left - (c.gap + (c.past + 1)); sum = folded s.sum g.1 })
+
+and-two : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-two true b h = (refl, h)
+and-two false b h = absurd (cc only (h))
+
+some-is : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
+some-is x y h = cc
+
+when-so : {A : Type 0} (b : Bool) (x : Option A) (v : A) → when b x ≡ Some v → (b ≡ true) × (x ≡ Some v)
+when-so true x v h = (refl, h)
+when-so false x v h = absurd (cc only (h))
+
+pub goes-step : (c : Stretch) (s t : Laid) → step c s ≡ Some t → Goes c s t
+unfolding step
+goes-step c s t h =
+    let out = s.out ++ take c.gap s.held in
+    let apart = further s.was c.turn in
+    let a = when-so (leb c.gap (length s.held) && (leb (c.gap + (c.past + 1)) s.left && (leb 4096 apart && leb apart (length out)))) _ t h in
+    let b = and-two (leb c.gap (length s.held)) _ a.0 in
+    let c' = and-two (leb (c.gap + (c.past + 1)) s.left) _ b.1 in
+    let d = and-two (leb 4096 apart) (leb apart (length out)) c'.1 in
+    record {
+      gap = (leb-eq-true_iff c.gap (length s.held)).0 b.0;
+      fits = (leb-eq-true_iff (c.gap + (c.past + 1)) s.left).0 c'.0;
+      far = (leb-eq-true_iff 4096 apart).0 d.0;
+      near = (leb-eq-true_iff apart (length out)).0 d.1;
+      is = some-is t _ (sym a.1);
+    }
+
+pub step-goes : (c : Stretch) (s t : Laid) → Goes c s t → step c s ≡ Some t
+unfolding step
+step-goes c s t g =
+    let out = s.out ++ take c.gap s.held in
+    let apart = further s.was c.turn in
+    rw
+      ( (leb-eq-true_iff c.gap (length s.held)).1 g.gap
+      , (leb-eq-true_iff (c.gap + (c.past + 1)) s.left).1 g.fits
+      , (leb-eq-true_iff 4096 apart).1 g.far
+      , (leb-eq-true_iff apart (length out)).1 g.near )
+      (ap (λ t. Some t) (sym g.is))
+
+-- More that the block holds changes nothing before it.
+pub step-more : (c : Stretch) (s t : Laid) (x : List ℕ) (k : ℕ) → step c s ≡ Some t → step c (longer x k s) ≡ Some (longer x k t)
+step-more c s t x k h =
+    let g = goes-step c s t h in
+    let first : take c.gap (s.held ++ x) ≡ take c.gap s.held = take-append_of_le c.gap s.held x g.gap in
+    let rest : drop c.gap (s.held ++ x) ≡ drop c.gap s.held ++ x = drop-append_of_le c.gap s.held x g.gap in
+    let apart = further s.was c.turn in
+    let made : List ℕ → List ℕ × ℕ = λ y. grown (c.past + 1) (s.out ++ y) apart (c.past + 1) 0 in
+    step-goes c (longer x k s) (longer x k t)
+      (record {
+        gap = omega (g.gap, length-append s.held x);
+        fits = omega g.fits;
+        far = g.far;
+        near = subst (λ y. apart ≤ length (s.out ++ y)) (sym first) g.near;
+        is = ap (longer x k) g.is
+          ∙ ap (λ y. record { out = (made y).0; held = drop c.gap s.held ++ x; was = apart; left = s.left - (c.gap + (c.past + 1)) + k; sum = folded s.sum (made y).1 }) (sym first)
+          ∙ ap (λ r. record {
+                out = (made (take c.gap (s.held ++ x))).0; held = r; was = apart; left = s.left - (c.gap + (c.past + 1)) + k; sum = folded s.sum (made (take c.gap (s.held ++ x))).1;
+              }) (sym rest)
+          ∙ ap (λ n. record {
+                out = (made (take c.gap (s.held ++ x))).0; held = drop c.gap (s.held ++ x); was = apart; left = n; sum = folded s.sum (made (take c.gap (s.held ++ x))).1;
+              }) (let e : s.left - (c.gap + (c.past + 1)) + k ≡ s.left + k - (c.gap + (c.past + 1)) = omega g.fits in e);
+      })
+
+follow-some : {A B : Type 0} (x : Option A) (f : A → Option B) (v : B) → follow x f ≡ Some v → (a : A) × (x ≡ Some a) × (f a ≡ Some v)
+follow-some (Some a) f v h = (a, refl, h)
+follow-some None f v h = absurd (cc only (h))
+
+pub steps-more : (cs : List Stretch) (s t : Laid) (x : List ℕ) (k : ℕ) → steps cs s ≡ Some t → steps cs (longer x k s) ≡ Some (longer x k t)
+unfolding steps
+steps-more [] s t x k h = ap (λ s. Some (longer x k s)) (some-is s t h)
+steps-more (c ∷ cs) s t x k h =
+    let a = follow-some (step c s) (steps cs) t h in
+    ap (λ r. follow r (steps cs)) (step-more c s a.0 x k a.1) ∙ steps-more cs a.0 t x k a.2
+
+pub steps-last : (cs : List Stretch) (c : Stretch) (s t u : Laid) → steps cs s ≡ Some t → step c t ≡ Some u → steps (cs ++ [ c ]) s ≡ Some u
+unfolding steps
+steps-last [] c s t u h i = ap (λ r. follow r (steps [])) (ap (step c) (some-is s t h) ∙ i)
+steps-last (d ∷ cs) c s t u h i =
+    let a = follow-some (step d s) (steps cs) t h in
+    ap (λ r. follow r (steps (cs ++ [ c ]))) a.1 ∙ steps-last cs c a.0 t u a.2 i
+
+-- ---- how a packer goes on
+
+abbrev pub at : List ℕ → List ℕ → ℕ → ℕ → ℕ → Laid
+at out held was left sum = record { out = out; held = held; was = was; left = left; sum = sum }
+
+at-same : (o o' h h' : List ℕ) (w w' l l' s s' : ℕ) → o ≡ o' → h ≡ h' → w ≡ w' → l ≡ l' → s ≡ s' → at o h w l s ≡ at o' h' w' l' s'
+at-same o o' h h' w w' l l' s s' eo eh ew el es =
+    ap (λ o. at o h w l s) eo ∙ ap (λ h. at o' h w l s) eh ∙ ap (λ w. at o' h' w l s) ew ∙ ap (λ l. at o' h' w' l s) el ∙ ap (λ s. at o' h' w' l' s) es
+
+-- That the copies of `some` lead from the file's first `begin` bytes to `last`, and that nothing is copied from there to `done`.
+abbrev pub Going : List ℕ → ℕ → ℕ → ℕ → List ℕ → List Stretch → ℕ → ℕ → Type 0
+Going file begin last done kept some was sum =
+    steps some (begins (take begin file) (done - begin) kept) ≡ Some (at (take last file) (take (done - last) (drop last file)) was (done - last) sum)
+
+pub going-starts : (file : List ℕ) (begin : ℕ) (kept : List ℕ) (some : List Stretch) → kept ≡ [] → some ≡ [] → Going file begin begin begin kept some 0 0
+unfolding steps
+going-starts file begin kept some ek es =
+    let none : begin - begin ≡ 0 = omega in
+    ap (λ s. steps s (begins (take begin file) (begin - begin) kept)) es
+      ∙ ap (λ s. Some s) (at-same (take begin file) (take begin file) kept (take (begin - begin) (drop begin file)) 0 0 (begin - begin) (begin - begin) 0 0 refl
+          (ek ∙ ap (λ n. take n (drop begin file)) (sym none)) refl refl refl)
+
+pub going-keeps : (file : List ℕ) (begin last done k done' : ℕ) (kept x kept' : List ℕ) (some : List Stretch) (was sum : ℕ) → begin ≤ last → last ≤ done →
+    Going file begin last done kept some was sum → x ≡ take k (drop done file) → kept' ≡ kept ++ x → done' ≡ done + k → Going file begin last done' kept' some was sum
+going-keeps file begin last done k done' kept x kept' some was sum bl ld g ex ek ed =
+    let held = take (done - last) (drop last file) in
+    let t = at (take last file) held was (done - last) sum in
+    let on = steps-more some (begins (take begin file) (done - begin) kept) t x k g in
+    let more : held ++ x ≡ take (done' - last) (drop last file) =
+          ap (λ x. held ++ x) (ex ∙ ap (λ l. take k l) (ap (λ n. drop n file) (let e : done ≡ last + (done - last) = omega ld in e) ∙ sym (drop-drop (done - last) last file)))
+            ∙ take-more (drop last file) (done - last) k ∙ ap (λ n. take n (drop last file)) (let e : done - last + k ≡ done' - last = omega (ed, ld) in e) in
+    ap (λ s. steps some s)
+      (at-same (take begin file) (take begin file) kept' (kept ++ x) 0 0 (done' - begin) (done - begin + k) 0 0 refl ek refl (omega (ed, ld, bl)) refl)
+      ∙ on
+      ∙ ap (λ s. Some s) (at-same (take last file) (take last file) (held ++ x) (take (done' - last) (drop last file)) was was (done - last + k) (done' - last) sum sum refl more refl (omega (ed, ld)) refl)
+
+take-zero : (n : ℕ) (l : List ℕ) → n ≡ 0 → take n l ≡ []
+take-zero n l e = ap (λ n. take n l) e
+
+drop-past : (n : ℕ) (l : List ℕ) → length l ≤ n → drop n l ≡ []
+drop-past zero [] h = refl
+drop-past zero (x ∷ l) h = absurd (omega h)
+drop-past (suc n) [] h = refl
+drop-past (suc n) (x ∷ l) h = drop-past n l (omega h)
+
+pub going-copies : (file : List ℕ) (begin last here n end apart turn m : ℕ) (kept : List ℕ) (some some' : List Stretch) (was sum sum' : ℕ) → begin ≤ last → last ≤ here → 0 < n →
+    end ≡ here + n → end ≤ length file → Going file begin last here kept some was sum → further was turn ≡ apart → 4096 ≤ apart → apart ≤ here →
+    grown n (take here file) apart n 0 ≡ (take (here + n) file, m) → some' ≡ some ++ [ record { gap = here - last; past = n - 1; turn = turn } ] → sum' ≡ folded sum m →
+    Going file begin end end kept some' apart sum'
+going-copies file begin last here n end apart turn m kept some some' was sum sum' bl lh pos ee fits g far low high same es em =
+    let held = take (here - last) (drop last file) in
+    let c : Stretch = record { gap = here - last; past = n - 1; turn = turn } in
+    let t = at (take last file) held was (here - last) sum in
+    let t' = longer [] n t in
+    let s = begins (take begin file) (here - begin) kept in
+    let on : steps some (longer [] n s) ≡ Some t' = steps-more some s t [] n g in
+    let long : length held ≡ here - last = omega (fits, ee, pos, lh, length-take (here - last) (drop last file), length-drop last file) in
+    let long' : length (held ++ []) ≡ here - last = length-append held [] ∙ omega long in
+    let one : n - 1 + 1 ≡ n = omega pos in
+    let all : take (here - last) (held ++ []) ≡ held = take_of_length-le (held ++ []) {i = here - last} (omega long') ∙ append-nil held in
+    let so : take last file ++ take (here - last) (held ++ []) ≡ take here file =
+          ap (λ x. take last file ++ x) all ∙ take-more file last (here - last) ∙ ap (λ n. take n file) (let e : last + (here - last) ≡ here = omega lh in e) in
+    let made : List ℕ → ℕ → ℕ → List ℕ × ℕ = λ o a n. grown n o a n 0 in
+    let is : made (take last file ++ take (here - last) (held ++ [])) (further was turn) (n - 1 + 1) ≡ (take (here + n) file, m) =
+          ap (λ o. made o (further was turn) (n - 1 + 1)) so ∙ ap (λ a. made (take here file) a (n - 1 + 1)) far ∙ ap (λ n. made (take here file) apart n) one ∙ same in
+    let u = at (take end file) (take (end - end) (drop end file)) apart (end - end) sum' in
+    let last' : step c t' ≡ Some u =
+          step-goes c t' u
+            (record {
+              gap = omega long';
+              fits = omega (one, pos);
+              far = subst (λ a. 4096 ≤ a) (sym far) low;
+              near = subst (λ a. a ≤ length (take last file ++ take (here - last) (held ++ []))) (sym far) (subst (λ o. apart ≤ length o) (sym so) (omega (high, take-long file here (omega (fits, ee)))));
+              is =
+                at-same (take end file) _ (take (end - end) (drop end file)) (drop (here - last) (held ++ [])) apart (further was turn) (end - end) _ sum' _
+                  (ap (λ n. take n file) ee ∙ sym (ap (λ (r : List ℕ × ℕ). r.0) is))
+                  (take-zero (end - end) (drop end file) omega ∙ sym (drop-past (here - last) (held ++ []) (omega long')))
+                  (sym far)
+                  (omega (one, pos))
+                  (em ∙ ap (λ m. folded sum m) (sym (ap (λ (r : List ℕ × ℕ). r.1) is)));
+            }) in
+    ap (λ x. steps x (begins (take begin file) (end - begin) kept)) es
+      ∙ ap (λ s. steps (some ++ [ c ]) s)
+          (at-same (take begin file) (take begin file) kept (kept ++ []) 0 0 (end - begin) (here - begin + n) 0 0 refl (sym (append-nil kept)) refl (omega (ee, bl, lh)) refl)
+      ∙ steps-last some c (longer [] n s) t' u on last'
+
+-- And so the part of the file comes back.
+pub going-ends : (file : List ℕ) (begin last done : ℕ) (kept : List ℕ) (some : List Stretch) (was sum : ℕ) → last ≤ done → done ≤ length file →
+    Going file begin last done kept some was sum → laid (record { some = some; sum = sum }) (take begin file) (done - begin) kept ≡ Some (take done file)
+unfolding laid closes
+going-ends file begin last done kept some was sum ld fits g =
+    let held = take (done - last) (drop last file) in
+    let long : length held ≡ done - last = omega (fits, ld, length-take (done - last) (drop last file), length-drop last file) in
+    ap (λ s. follow s (closes sum)) g
+      ∙ rw ((eqb-eq-true_iff (done - last) (length held)).1 (sym long), (eqb-eq-true_iff sum sum).1 refl)
+          (ap (λ x. Some x) (take-more file last (done - last) ∙ ap (λ n. take n file) (let e : last + (done - last) ≡ done = omega ld in e)))
+
+-- ---- what a block holds
+
+closes-when : (sum : ℕ) (s : Laid) (z : List ℕ) → closes sum s ≡ Some z → (s.left ≡ length s.held) × (s.sum ≡ sum) × (z ≡ s.out ++ s.held)
+unfolding closes
+closes-when sum s z h =
+    let a = when-so (eqb s.left (length s.held) && eqb s.sum sum) _ z h in
+    let b = and-two (eqb s.left (length s.held)) (eqb s.sum sum) a.0 in
+    ((eqb-eq-true_iff s.left (length s.held)).0 b.0, (eqb-eq-true_iff s.sum sum).0 b.1, some-is z _ (sym a.1))
+
+-- A step uses up as many bytes of what the block stands for as of what it holds, and one more at least.
+steps-least : (cs : List Stretch) (s : Laid) (sum : ℕ) (z : List ℕ) → follow (steps cs s) (closes sum) ≡ Some z → length s.held ≤ s.left
+unfolding steps
+steps-least [] s sum z h = omega (closes-when sum s z h).0
+steps-least (c ∷ cs) s sum z h = go (step c s) refl (λ t. steps-least cs t sum z) h
+  where
+    go : (x : Option Laid) → step c s ≡ x → ((t : Laid) → follow (steps cs t) (closes sum) ≡ Some z → length t.held ≤ t.left) → follow (follow x (steps cs)) (closes sum) ≡ Some z → length s.held ≤ s.left
+    go None e n h = absurd (cc only (h))
+    go (Some t) e n h =
+        let g = goes-step c s t e in omega (n t h, g.gap, g.fits, ap (λ (t : Laid). length t.held) g.is, length-drop c.gap s.held, ap (λ (t : Laid). t.left) g.is)
+
+pub laid-least : (l : Copies) (a : List ℕ) (span : ℕ) (d z : List ℕ) → laid l a span d ≡ Some z → length d ≤ span
+unfolding laid
+laid-least l a span d z h = steps-least l.some (begins a span d) l.sum z h
+
+-- Without copies a block stands for what it holds.
+pub laid-none : (l : Copies) (a : List ℕ) (span : ℕ) (d z : List ℕ) → l.some ≡ [] → laid l a span d ≡ Some z → (span ≡ length d) × (l.sum ≡ 0) × (z ≡ a ++ d)
+unfolding laid steps
+laid-none l a span d z e h =
+    let r = closes-when l.sum (begins a span d) z (sym (ap (λ cs. follow (steps cs (begins a span d)) (closes l.sum)) e) ∙ h) in (r.0, sym r.1, r.2)

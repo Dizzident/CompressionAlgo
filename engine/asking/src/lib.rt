@@ -16,7 +16,8 @@ pub struct Asking {
     pub also: Vec<i16>,
     pub shifts: Vec<MaybeNan<f32>>, // what is added, and what the hints count
     pub shift: Vec<MaybeNan<f32>>, // what is added for each byte
-    pub hints: Vec<u16>, // how often the answer was yes: by the automaton's state and the byte; by the match and the last answers
+    pub hints: Vec<u16>, // how often the answer was yes: by the automaton's state, or a picture's neighbors, and the byte
+    pub forms: Vec<u16>, // and by the form of the last bytes
     pub hist: u32,
 }
 
@@ -33,13 +34,15 @@ pub struct Question {
     pub p: u32,
 }
 
-/// What is known where it is asked: 256 more than the byte that the match has next, or 0; the match's length; the state; the last byte.
+/// What is known where it is asked: 256 more than the byte that the match has next, or 0; the match's length; the state; the last byte; the form of
+/// the last bytes.
 #[derive(Clone, Copy)]
 pub struct Place {
     pub pb: u32,
     pub len: u32,
     pub state: usize,
     pub last: usize,
+    pub form: u32,
 }
 
 fn hinted(hints: &[u16], i: usize) -> MaybeNan<f32>
@@ -99,9 +102,9 @@ pub fn question(m: &Asking, runs: &[u16], l: &Known, cand: u8, at: Place) -> Que
     let inputs = inputs(runs, l, cand);
     let sum = summed(&m.asked, set * 16, &m.also, last * 16, &inputs);
     let h0 = at.state % 256 * 256 + cand as usize;
-    let h1 = 65536 + (matches::len64(if at.pb > 0 { at.len } else { 0 }) * 2 + if hit { 1 } else { 0 }) * 256 + (m.hist % 256) as usize;
+    let h1 = matches::formed(at.form, if hit { 0x9E37 } else { 0 }, 19);
     let s0 = hinted(&m.hints, h0);
-    let s1 = hinted(&m.hints, h1);
+    let s1 = hinted(&m.forms, h1);
     let y = ((whole(sum as i64) * float(0x33800000) + real(&m.shifts, set * 3)) + real(&m.shift, cand as usize))
         + (real(&m.shifts, set * 3 + 1) * s0 + real(&m.shifts, set * 3 + 2) * s1);
     Question { inputs, set, last, h0, h1, s0, s1, p: squashed(y * float(0x43317218)) }
@@ -114,10 +117,11 @@ fn raised(l: &mut Vec<MaybeNan<f32>>, i: usize, by: MaybeNan<f32>)
     put_real(l, i, v);
 }
 
-fn counted(l: &mut Vec<u16>, i: usize, right: bool)
-    ensures { l.new ≡ specs.counted l.old i right }
+fn counted(l: &mut Vec<u16>, i: usize, right: bool, by: u32)
+    requires { by < 16 }
+    ensures { l.new ≡ specs.counted l.old i right by }
 {
-    let v = moved(at16(l, i), right, 5);
+    let v = moved(at16(l, i), right, by);
     put16(l, i, v);
 }
 
@@ -134,7 +138,7 @@ pub fn answered(m: &mut Asking, q: &Question, cand: u8, right: bool)
     raised(&mut m.shift, cand as usize, er);
     raised(&mut m.shifts, q.set * 3 + 1, er * q.s0);
     raised(&mut m.shifts, q.set * 3 + 2, er * q.s1);
-    counted(&mut m.hints, q.h0, right);
-    counted(&mut m.hints, q.h1, right);
+    counted(&mut m.hints, q.h0, right, 5);
+    counted(&mut m.forms, q.h1, right, 4);
     m.hist = m.hist % 2147483648 * 2 + if right { 1 } else { 0 };
 }

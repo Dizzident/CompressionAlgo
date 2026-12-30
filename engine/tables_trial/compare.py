@@ -22,7 +22,7 @@ RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/tables_trial/
 CHANGES = [
     ("    rest_encode(edge, g.o + (n - tail), out);\n", "    put_u64(out, 0); put(out, edge, (size_t)(g.o + (n - tail)));\n"),
     ("    decompress_body(r, edge, g.o + (n - tail), IN_EDGE);\n", "    must(!get_u64(r)); memcpy(edge, get_bytes(r, g.o + (n - tail)), (size_t)(g.o + (n - tail)));\n"),
-    ("    if (!g.w) { lapped_decode(r, out, n); return; }\n", "    must(g.w);\n"),
+    ("    if (!form) { lapped_decode(r, out, n); return; }\n", "    must(form);\n"),
     ("    if (g.w == 2 && g.c == 1 && !g.dec && !g_trial && lapped_encode(in, n, g, out)) return;\n", ""),
 ]
 
@@ -40,7 +40,7 @@ def build(to):
         assert part.count(old) == 1, ("fast.c has changed, so compare.py has to", old)
         part = part.replace(old, new)
     (src / "fast.c").write_text(text[:start] + part + text[end:])
-    sais = FAST / "lib/libsais"
+    sais = ROOT / "prototype/fast/lib/libsais"  # no commit has it, see prototype/fast/fetch.sh
     subprocess.run(["nice", "cc", "-O1", "-fsanitize=address,undefined", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{sais}/include", "-Wno-unknown-pragmas", "-w",
                     src / "tables.c", sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
 
@@ -75,10 +75,16 @@ def walks(r, columns, rows, most):
 def table(r):
     """A table for num_encode(), with its parts of NumCfg."""
     columns, dec = r.choice([1, 2, 3, 3, 4, 5, 8, 20, 64]), r.choice([0, 0, 1, 2, 3, 7])
-    w = r.choice([4, 8]) if dec else r.choice([1, 2, 2, 4])
+    w = r.choice([4, 8]) if dec else r.choice([1, 2, 2, 3, 4, 4])
     rows = r.choice([0, 1, 7, 300, 600, 2000, 5000]) // (1 + columns // 8)
     order = r.choice([0, 1, 8, 16, 32, 48])
     x = walks(r, columns, rows, 10 ** r.choice([2, 5, 9]) if dec else 1 << (8 * w - 1))
+    if not dec and r.random() < 0.4:  # words whose lowest bits are the same but in a few
+        odd = r.choice([0, 0.001, 0.005, 0.01])
+        for l in x:
+            z = r.choice([8 * w - 8, r.randrange(8 * w)])
+            is_, short = r.choice([0, r.randrange(1 << z)]), r.random() < 0.5
+            l[:] = [v if r.random() < odd else ((v if short else v >> z) << z | is_) for v in l]
     out = b""
     for t in range(rows):
         for l in x:

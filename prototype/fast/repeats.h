@@ -3,24 +3,28 @@
 // Each repeat is taken out, and what is left stands there as it is: where that could be packed, the predictor of last bytes does better on all of the data, since it knows of repeats itself.
 // The form: the number of repeats, how long the coded numbers are, the numbers, and the rest. A repeat is three numbers: how many bytes come before it, how long it is, and how far back it
 // was, or 0 if that is as far as for the one before.
-enum { RP_LEAST = 8, RP_BITS = 20, RP_DEEP = 1 << 20 };
+enum { RP_LEAST = 8, RP_BITS = 20, RP_DEEP = 1 << 20, RP_FAR = 1 << 22 };
 typedef struct { int32_t gap, len, back; } Repeat;
 typedef struct { Repeat *r; int64_t count, room, rest; } Repeats;
 static inline uint64_t rp_word(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 // What a repeat costs is about 3 bytes and what says how far back it was.
 static inline int rp_pays(int64_t len, int64_t back, int same) { return len * 8 > (same ? 14 : 20 + ilog2u((uint64_t)back)); }
+static inline int rp_kept(uint64_t hash) { return !(hash >> 24 & 15); }
 static Repeats rp_find(const uint8_t *in, int64_t n) {
     Repeats f = {.rest = n};
     if (n < 2 * RP_LEAST) return f;
     int bits = ilog2u((uint64_t)n) - 1;
     bits = bits < 8 ? 8 : bits > RP_BITS ? RP_BITS : bits;
-    int32_t *const at = got(calloc((size_t)1 << bits, sizeof *at));                   // where words were last, plus 1
+    // Where words were last, plus 1. In data that nothing foretells each place is a new word, so this holds no more than the last 17 MiB, and the first few surely. So longer data has a second table
+    // for every 16th word, chosen by the word itself, which reaches back over all of a block. 9 MiB that came again after 20 were missed without it.
+    int32_t *const at = got(calloc((size_t)1 << bits, sizeof *at)), *const wide = n > RP_FAR ? got(calloc((size_t)1 << RP_BITS, sizeof *wide)) : NULL;
     int64_t from = 0, back = 0;                                                       // up to where all is told
     for (int64_t i = 0; i + RP_LEAST <= n;) {
-        const uint64_t v = rp_word(in + i);
-        int32_t *const place = &at[(v * 0x9E3779B97F4A7C15ull) >> (64 - bits)];
-        const int64_t p = (int64_t)*place - 1;
+        const uint64_t v = rp_word(in + i), hash = v * 0x9E3779B97F4A7C15ull;
+        int32_t *const place = &at[hash >> (64 - bits)];
+        int64_t p = (int64_t)*place - 1;
         *place = (int32_t)(i + 1);
+        if (wide && rp_kept(hash)) { int32_t *const q = &wide[hash >> (64 - RP_BITS)]; if (p < 0 || rp_word(in + p) != v) p = (int64_t)*q - 1; *q = (int32_t)(i + 1); }
         if (p < 0 || rp_word(in + p) != v) { i++; continue; }
         int64_t a = i, e = i + RP_LEAST;
         while (a > from && a - (i - p) > 0 && in[a - 1] == in[a - 1 - (i - p)]) a--;
@@ -31,10 +35,14 @@ static Repeats rp_find(const uint8_t *in, int64_t n) {
         back = i - p;
         f.r[f.count++] = (Repeat){(int32_t)(a - from), (int32_t)(e - a), (int32_t)back};
         f.rest -= e - a;
-        for (int64_t k = i + 1; k < e && k + RP_LEAST <= n; k += e - i > 64 ? 4 : 1) at[(rp_word(in + k) * 0x9E3779B97F4A7C15ull) >> (64 - bits)] = (int32_t)(k + 1);
+        for (int64_t k = i + 1; k < e && k + RP_LEAST <= n; k += e - i > 64 ? 4 : 1) {
+            const uint64_t hash = rp_word(in + k) * 0x9E3779B97F4A7C15ull;
+            at[hash >> (64 - bits)] = (int32_t)(k + 1);
+            if (wide && rp_kept(hash)) wide[hash >> (64 - RP_BITS)] = (int32_t)(k + 1);
+        }
         i = from = e;
     }
-    free(at);
+    free(at); free(wide);
     return f;
 }
 typedef struct { Res gap, len, back; int64_t last; } RpNumbers;

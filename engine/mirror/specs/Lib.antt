@@ -1,15 +1,17 @@
 -- One relation for reading and writing: `Goes writes t s0 s1 v` says that the tree t was gone through from the spot s0 to the spot s1, and led to v. For a
 -- reader that is what `walk` says. For a writer there are bits that lead through t to v, and s1 is what writing them makes of s0.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-pub from Rattle.choices.specs use Place, Tree, bind, bit, done, place
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+pub from Rattle.choices.specs use Place, Tree, bind, bit, bit16, bit24, byte, digit, done, place, share
 from Rattle.choices.specs use Read, Reads, among, ask, counted, decoded, reads-bind, reads-done, walk, walk-bind, whole
-from Rattle.choices.specs.Writing use Path, drop-over, made, made-append, path-bind, there-and-back, write, written
+from Rattle.choices.specs.Writing use Fair, Odds, Path, count_of, drop-over, made, made-append, made-digits, path-bind, there-and-back, write, written
 from Rattle.choices.types use Source
-from Rattle.coder64.specs use FULL, cut_bit, cut_byte, end
-from Rattle.coder64.specs.Odds use cut_of
+from Rattle.coder64.specs use FULL, Shares, cut_bit, cut_byte, end, num
+from Rattle.coder64.specs.Odds use chance, cut_of, seldom, shares, tenths
 from Rattle.mirror.types use Target
+from Rattle.steps.specs use digits
 from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb
 from native.List use drop
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
@@ -110,6 +112,39 @@ if-yes {w} {A} {p} {f} {g} is h i = then {f = λ b. cond b f g} h (if-so is i)
 pub if-no : {w : Bool} {A : Type 0} {p : ℕ} {f g : Tree A} {s0 s1 s2 : Spot} {b : Bool} {v : A} → b ≡ false → Goes w (bit p) s0 s1 b → Goes w g s1 s2 v →
   Goes w (bind (bit p) (λ b. cond b f g)) s0 s2 v
 if-no {w} {A} {p} {f} {g} is h i = then {f = λ b. cond b f g} h (if-not is i)
+
+-- ---- symbols that are written
+
+abbrev pub one : Odds → ℕ → Spot → Spot
+one o c s = let k = cut_of o c s.at.lo s.at.hi in bounds k.lo k.hi (s.out ++ k.out)
+
+writes-one : (o : Odds) (c : ℕ) (s : Spot) → Fair o → c < count_of o → c < 16 → Goes true (among o done) s (one o c s) c
+unfolding Goes push
+writes-one o c s fair small few =
+    let bs = digits c 4 in
+    let same : made 4 0 bs ≡ c = ap (λ z. made 4 z bs) (let e : 0 ≡ c / 2 ^ 4 = omega few in e) ∙ made-digits 4 c [] in
+    (bs, (omega, subst (λ c. c < count_of o) (sym same) small, fair, same), sym (ap (λ m. one o m s) same))
+
+pub writes-byte : (c : ℕ) (s : Spot) → c < 256 → Goes true byte s (let k = cut_byte c s.at.lo s.at.hi in bounds k.lo k.hi (s.out ++ k.out)) c
+unfolding Goes push
+writes-byte c s small =
+    let bs = digits c 8 in
+    let same : made 8 0 bs ≡ c = ap (λ z. made 8 z bs) (let e : 0 ≡ c / 2 ^ 8 = omega small in e) ∙ made-digits 8 c [] in
+    (bs, (omega, same), sym (ap (λ m. (let k = cut_byte m s.at.lo s.at.hi in bounds k.lo k.hi (s.out ++ k.out))) same))
+
+pub writes-bit16 : (p : ℕ) (b : Bool) (s : Spot) → p < 65536 → Goes true (bit16 p) s (one (chance p) (num b) s) b
+writes-bit16 p true s few = ends {f = λ v. eqb v 1} (writes-one (chance p) 1 s few omega omega) refl
+writes-bit16 p false s few = ends {f = λ v. eqb v 1} (writes-one (chance p) 0 s few omega omega) refl
+
+pub writes-bit24 : (p : ℕ) (b : Bool) (s : Spot) → p < 16777216 → Goes true (bit24 p) s (one (seldom p) (num b) s) b
+writes-bit24 p true s few = ends {f = λ v. eqb v 1} (writes-one (seldom p) 1 s few omega omega) refl
+writes-bit24 p false s few = ends {f = λ v. eqb v 1} (writes-one (seldom p) 0 s few omega omega) refl
+
+pub writes-digit : (d : ℕ) (s : Spot) → d < 10 → Goes true digit s (one tenths d s) d
+writes-digit d s few = writes-one tenths d s tt few (omega few)
+
+pub writes-share : (l : List ℕ) (v : ℕ) (s : Spot) → Shares l → v < 16 → Goes true (share l) s (one (shares l) v s) v
+writes-share l v s fair few = writes-one (shares l) v s fair few few
 
 -- The same, but of another tree, to another value or another spot.
 pub fits : {w : Bool} {A : Type 0} {t u : Tree A} {s0 s1 : Spot} {v : A} → t ≡ u → Goes w t s0 s1 v → Goes w u s0 s1 v

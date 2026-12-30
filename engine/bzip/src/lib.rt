@@ -1,0 +1,204 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data that holds blocks of bzip2, as `bz_decode` of `prototype/fast/fast.c` and `unbzip.h` beside it restore it. What lies between the blocks, their texts, and the tables of codes that the program
+//! wouldn't have chosen were packed by other paths, each by itself. Here the blocks are packed again from their texts, and everything is put where it was, at any bit.
+//! `packed-returns` says that what `packed` writes comes back.
+
+pub mod bits;
+pub mod block;
+pub mod codes;
+pub mod notes;
+pub mod ranks;
+pub mod runs;
+pub mod tables;
+pub mod turns;
+
+use bits::{put, Bits};
+use block::{plan, write, Way};
+use blocks::join;
+use choices::Source;
+use lists::at8;
+use mirror::Target;
+use notes::{Step, Wish};
+use runs::joined;
+
+/// What other paths packed.
+#[derive(Drop)]
+pub struct Parts {
+    pub rest: Vec<u8>, // what lies between the blocks
+    pub texts: Vec<u8>,
+    pub tables: Vec<u8>, // that the program wouldn't have chosen
+}
+
+/// What restoring takes besides, as C counts it: for the blocks that are packed at a time, for each run of them, and for each of them.
+pub const WORK: u64 = 25165824;
+pub const RUN: u64 = 24;
+pub const PIECE: u64 = 40;
+
+/// What is there so far.
+#[derive(Drop)]
+pub struct Now {
+    pub b: Bits,
+    pub cut: bool, // whether the data ended within a byte
+    pub a: usize,  // how much was taken of the rest
+    pub t: usize,  // of the texts
+    pub k: usize,  // of the tables
+    pub sum: u32,  // over the blocks of this run
+    pub many: u32, // how many blocks it has so far, but only up to 31
+}
+
+/// What stands before a run. False if this can't be.
+fn ahead(w: &mut Now, q: &Step, rest: &[u8], n: usize) -> bool
+    ensures { specs.given result w.new ≡ specs.ahead q.now rest.now n w.old }
+{
+    let more: usize = if q.shift > 0 { 1 } else { 0 };
+    if w.cut || w.b.have != 0 || q.shift > 7 || w.a > rest.len() || w.b.out.len() > n || q.gap > rest.len() - w.a || more > rest.len() - w.a - q.gap || q.gap > n - w.b.out.len()
+        || more > n - w.b.out.len() - q.gap {
+        return false;
+    }
+    let end = w.a + q.gap;
+    let x = at8(rest, end) as u32;
+    let shift = q.shift as u32;
+    if more > 0 && x % (256u32 >> shift) != 0 {
+        return false;
+    }
+    join(&mut w.b.out, &rest[w.a..end]);
+    if more > 0 {
+        put(&mut w.b, shift, x >> (8 - shift));
+    }
+    w.a = end + more;
+    w.sum = 0;
+    w.many = 0;
+    true
+}
+
+/// The block itself. False if this can't be.
+fn own(w: &mut Now, q: &Step, p: &Parts, n: usize) -> bool
+    ensures { specs.given result w.new ≡ specs.own q.now p.now n w.old }
+{
+    if w.cut || w.t > p.texts.len() || q.size > p.texts.len() - w.t || w.k > p.tables.len() || q.kept > p.tables.len() - w.k {
+        return false;
+    }
+    let end = w.t + q.size;
+    let way = Way { longest: q.longest as u32, tie: q.tie as usize, kept: w.k };
+    match plan(&p.texts[w.t..end], &way, &p.tables) {
+        None => return false,
+        Some(x) => {
+            write(&mut w.b, &x);
+            w.sum = joined(w.sum, x.sum);
+        }
+    }
+    w.many = (w.many % 32 + 1) % 32;
+    w.k += q.kept;
+    w.t = end;
+    if w.b.out.len() > n {
+        return false;
+    }
+    if w.b.out.len() == n && w.b.have > 0 {
+        // the data was cut, and doesn't have the last byte
+        w.cut = true;
+        w.b.have = 0;
+        w.b.rest = 0;
+    }
+    true
+}
+
+/// What stands behind a run. False if this can't be.
+fn behind(w: &mut Now, q: &Step, rest: &[u8], n: usize) -> bool
+    ensures { specs.given result w.new ≡ specs.behind q.now rest.now n w.old }
+{
+    if q.last {
+        if w.cut || w.b.out.len() > n || n - w.b.out.len() < 10 || (n - w.b.out.len() == 10 && w.b.have > 0) {
+            return false;
+        }
+        put(&mut w.b, 24, 0x177245);
+        put(&mut w.b, 24, 0x385090);
+        let sum = w.sum ^ q.sum.rotate_left(w.many % 32);
+        put(&mut w.b, 32, sum);
+        let more = (8 - w.b.have % 8) % 8;
+        put(&mut w.b, more, 0);
+        return true;
+    }
+    if q.over == 0 {
+        return true;
+    }
+    if q.over > 7 || w.cut || w.b.have != q.over as u32 || w.b.out.len() >= n || w.a >= rest.len() {
+        return false;
+    }
+    let x = at8(rest, w.a) as u32;
+    if x >= 256u32 >> q.over as u32 {
+        return false;
+    }
+    put(&mut w.b, 8 - q.over as u32, x);
+    w.a += 1;
+    true
+}
+
+/// A block, and what stands before and behind it.
+fn next(w: &mut Now, q: &Step, p: &Parts, n: usize) -> bool
+    ensures { specs.given result w.new ≡ specs.next q.now p.now n w.old }
+{
+    if q.first && !ahead(w, q, &p.rest, n) {
+        return false;
+    }
+    if !own(w, q, p, n) {
+        return false;
+    }
+    !q.ends || behind(w, q, &p.rest, n)
+}
+
+/// n bytes of data from their parts and the blocks, or `None` if they don't go together.
+fn build(steps: &[Step], p: &Parts, n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.build steps.now p.now n }
+{
+    let mut w = Now { b: Bits { out: Vec::with_capacity(n), rest: 0, have: 0 }, cut: false, a: 0, t: 0, k: 0, sum: 0, many: 0 };
+    for q in steps {
+        if !next(&mut w, q, p, n) {
+            return None;
+        }
+    }
+    if w.b.have != 0 || w.a > p.rest.len() || w.b.out.len() > n || p.rest.len() - w.a != n - w.b.out.len() {
+        return None;
+    }
+    let mut out = w.b.out;
+    join(&mut out, &p.rest[w.a..]);
+    Some(out)
+}
+
+/// How many blocks there may be, for so many bytes of text and so much room.
+fn blocks_for(texts: usize, found: u64, room: u64) -> usize
+    requires { found * 24 ≤ room }
+    ensures { result ≡ specs.blocks_for texts found room }
+{
+    let most = (room - found * RUN) / PIECE;
+    if most < texts as u64 { most as usize } else { texts }
+}
+
+/// n bytes from their parts and the notes about `found` runs of blocks. The notes about blocks may take `room`.
+pub fn restore(l: &[u8], found: u64, p: &Parts, n: usize, room: u64) -> Option<Vec<u8>>
+    ensures { result ≡ specs.restore l.now found p.now n room }
+{
+    if room < WORK || found > room / RUN {
+        return None;
+    }
+    let mut f = Source::new(l);
+    let steps = notes::notes(&mut f, p, found, blocks_for(p.texts.len(), found, room), &[]);
+    if f.over() {
+        return None;
+    }
+    build(&steps?, p, n)
+}
+
+/// The notes about blocks with these parts, as a packer wants them. Nothing if they wouldn't give the data back.
+pub fn packed(d: &[u8], want: &[Wish], found: u64, p: &Parts, room: u64) -> Option<Vec<u8>>
+    ensures { (l : List ℕ) → result ≡ Some l → specs.restore l found p.now (length d.now) room ≡ Some d.now }
+{
+    if room < WORK || found > room / RUN {
+        return None;
+    }
+    let mut f = Target::new();
+    let steps = notes::notes(&mut f, p, found, blocks_for(p.texts.len(), found, room), want)?;
+    let out = build(&steps, p, d.len())?;
+    if out.as_slice() != d { None } else { Some(f.finish()) }
+}

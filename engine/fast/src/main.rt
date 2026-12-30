@@ -148,6 +148,8 @@ impl Source for Files {
 /// Where the file goes: under another name until all of it is right, or into a pipe or a device.
 struct Out {
     file: File,
+    /// How many bytes were written.
+    n: u64,
     /// What it is called for now, and how it will be.
     names: Option<(String, String)>,
     why: Option<io::Error>,
@@ -156,10 +158,29 @@ struct Out {
 impl Sink for Out {
     fn put(&mut self, more: &[u8]) -> bool {
         match self.file.write_all(more) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.n += more.len() as u64;
+                true
+            }
             Err(e) => {
                 self.why = Some(e);
                 false
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.n
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let left = self.n.saturating_sub(at);
+        let mut to = vec![0u8; if (n as u64) < left { n } else { left as usize }];
+        match self.file.read_exact_at(&mut to, at) {
+            Ok(_) => Some(to),
+            Err(e) => {
+                eprintln!("what was written can't be read again: {}", e);
+                None
             }
         }
     }
@@ -170,7 +191,7 @@ fn create(name: &str) -> io::Result<Out> {
     let mut own = String::from(name);
     if let Ok(m) = fs::metadata(name) {
         if !m.is_file() {
-            return Ok(Out { file: OpenOptions::new().write(true).open(name)?, names: None, why: None });
+            return Ok(Out { file: OpenOptions::new().write(true).open(name)?, n: 0, names: None, why: None });
         }
         rights = m.mode() & 0o777;
         // Through a link.
@@ -179,8 +200,37 @@ fn create(name: &str) -> io::Result<Out> {
         }
     }
     let now = format!("{}.part{}", own, std::process::id());
-    let file = OpenOptions::new().write(true).create_new(true).mode(rights).open(&now)?;
-    Ok(Out { file, names: Some((now, own)), why: None })
+    let file = OpenOptions::new().read(true).write(true).create_new(true).mode(rights).open(&now)?;
+    Ok(Out { file, n: 0, names: Some((now, own)), why: None })
+}
+
+/// A file without a name, in the folder for temporary files. Nothing can be read again from a pipe, but copies need that. So the file is made here first.
+fn elsewhere() -> io::Result<Out> {
+    let folder = match env::var("TMPDIR") {
+        Ok(f) if f.len() > 0 => f,
+        _ => String::from("/var/tmp"),
+    };
+    let name = format!("{}/fast.{}", folder, std::process::id());
+    let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name)?;
+    fs::remove_file(&name)?;
+    Ok(Out { file, n: 0, names: None, why: None })
+}
+
+/// Writes all that x has to `out`.
+fn pour(x: &Out, out: &mut Out) -> bool {
+    let mut at = 0;
+    while at < x.n {
+        match x.get(at, 1 << 20) {
+            Some(b) => {
+                if !out.put(&b) {
+                    return false;
+                }
+                at += b.len() as u64;
+            }
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Removes what is unfinished if the program is stopped. That needs a thread, since a signal is read and not handled.
@@ -213,7 +263,7 @@ fn begin(to: &str) -> Out {
 
 /// Gives the output its name if all of it is there, and else removes it. Says why it can't have it.
 fn end(out: Out, whole: bool) -> Result<(), Option<io::Error>> {
-    let Out { file, names, why } = out;
+    let Out { file, n: _, names, why } = out;
     let mut wrong = why;
     if let Err(e) = file.close() {
         wrong = Some(e);
@@ -247,11 +297,27 @@ fn unpack(from: &str, to: &str) {
         Err(e) => stop(&e),
     };
     // Nor is anything written if the beginning already says that it isn't ours, or that some of it is missing.
-    if let Err(f) = whole::layout(&source) {
-        refuse(from, f, &source);
-    }
+    let copied = match whole::layout(&source) {
+        Ok(t) => whole::copied(&t),
+        Err(f) => refuse(from, f, &source),
+    };
     let mut out = begin(to);
-    let done = restore(&source, &Packed, &mut out);
+    let done = if copied && out.names.is_none() {
+        let mut first = match elsewhere() {
+            Ok(o) => o,
+            Err(e) => stop(&format!("the folder for temporary files: {}", e)),
+        };
+        match restore(&source, &Packed, &mut first) {
+            Ok(_) => if pour(&first, &mut out) { Ok(()) } else { Err(Halt::Unwritten) },
+            Err(Halt::Unwritten) => {
+                out.why = first.why;
+                Err(Halt::Unwritten)
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        restore(&source, &Packed, &mut out)
+    };
     let ended = end(out, done.is_ok());
     if let Err(Halt::Refused(f)) = done {
         refuse(from, f, &source);
@@ -261,17 +327,24 @@ fn unpack(from: &str, to: &str) {
     }
 }
 
-fn pack(from: &str, to: &str, jobs: usize) {
+fn pack(from: &str, to: &str, jobs: usize, speaks: bool) {
     let source = match only(from) {
         Ok(f) => f,
         Err(e) => stop(&e),
     };
     let mut out = begin(to);
-    let done = bundle::pack(&source, &Ways { jobs }, &mut out);
+    let mut refused: Vec<u8> = Vec::new();
+    let done = bundle::pack(&source, &Ways { jobs }, &mut out, &mut refused);
+    if speaks {
+        for path in &refused {
+            eprintln!("{}: what was written by path {} didn't come back, so that is packed in another way. This is a fault of the packer", from, path);
+        }
+    }
     let ended = end(out, done.is_ok());
     match done {
         Err(Stop::Unread) => refuse(from, Fault::Unread, &source),
         Err(Stop::TooLong) => stop(&format!("{}: too long", from)),
+        Err(Stop::Lost) => stop(&format!("{}: the list of copies doesn't come back. This is a fault of the packer", from)),
         _ => (),
     }
     if let Err(why) = ended {
@@ -292,12 +365,16 @@ fn refuse(from: &str, f: Fault, source: &Files) -> ! {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let mut args: Vec<String> = env::args().collect();
     let packs = args.len() > 1 && args[1] == "c";
+    let speaks = packs && args.len() > 2 && args[2] == "-v";
+    if speaks {
+        args.remove(2);
+    }
     let jobs: Option<usize> = if packs && args.len() == 5 { args[4].parse().ok() } else { Some(1) };
     if jobs.is_none() || args.len() != 4 && !(packs && args.len() == 5) || (args[1] != "c" && args[1] != "d") {
-        eprintln!("usage: fast c FILE PACKED [THREADS]\n       fast d PACKED OUT");
+        eprintln!("usage: fast c [-v] FILE PACKED [THREADS]\n       fast d PACKED OUT\n-v says so if the packer has written what doesn't come back");
         exit(2);
     }
-    if packs { pack(&args[2], &args[3], jobs.unwrap()) } else { unpack(&args[2], &args[3]) }
+    if packs { pack(&args[2], &args[3], jobs.unwrap(), speaks) } else { unpack(&args[2], &args[3]) }
 }

@@ -7,12 +7,14 @@
 use choices::Source;
 use distance::{chance, said};
 use lists::{at32, at8, eased, float, put32, put8, put_real, put_weight, real, weight, whole, wrap};
+use mirror::{Side, Target};
 use numbers::size;
 use scans::{color, spot, Group};
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
 
 ghost { use Rattle.choices.specs as choices };
+ghost { use Rattle.mirror.specs as mirror };
 ghost { use Rattle.scans.specs as scans };
 
 // ---- where the counters are
@@ -237,14 +239,41 @@ fn teach_counters(l: &mut Vec<u32>, at: &Spots, node: usize, h: &Heard, bit: boo
     }
 }
 
+// What a packer wants somewhere is only asked for by a `Target`. A `Source` doesn't look at it, so nothing has to be known of it.
+
+/// Bit b of a number.
+#[inline(always)]
+fn has(v: u32, b: u32) -> bool {
+    v >> (b % 32) & 1 == 1
+}
+
+/// How many bits a number has without its sign.
+#[inline(always)]
+fn long(v: i32) -> usize {
+    size(v.unsigned_abs() as u64) as usize
+}
+
+/// Which number is the last one that isn't 0, of the 64 from place `at` on, or 0.
+fn last_of(want: &[i16], at: usize) -> u32 {
+    let mut past: u32 = 0;
+    if at < want.len() {
+        for z in 1..64u32 {
+            if weight(want, at.saturating_add(spot(z as usize))) != 0 {
+                past = z;
+            }
+        }
+    }
+    past
+}
+
 /// A decision, by its counters and their weights. All of them learn from it.
-fn vote(s: &mut Source<'_>, m: &mut Predictor, at: &Spots, node: usize, w: usize, once: bool) -> bool
+fn vote<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, node: usize, w: usize, once: bool, want: bool) -> bool
     requires { specs.Near at.now × (node < 256) × (w < 2 ^ 20) }
-    ensures { choices.Reads (specs.vote at.now node w once m.old) s.old s.new (result, m.new) }
+    ensures { mirror.Goes S-Side.writes (specs.vote at.now node w once m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let h = hear(m, at, node, w);
     let p = chance(sum(&h, once));
-    let bit = s.bit(p);
+    let bit = s.bit(p, want);
     let err = whole(if bit { 4096 - p as i64 } else { 0 - p as i64 }) * float(0x35851592); // 6 * 177.445678 / 2^30
     teach_weights(&mut m.w, w, &h, err);
     teach_counters(&mut m.c, at, node, &h, bit);
@@ -252,13 +281,13 @@ fn vote(s: &mut Source<'_>, m: &mut Predictor, at: &Spots, node: usize, w: usize
 }
 
 /// How many of the four questions from `from` on are answered with yes, and `from` more: is it more than 0, 1, 2, 3?
-fn asked(s: &mut Source<'_>, m: &mut Predictor, at: &Spots, from: usize, w: usize) -> usize
+fn asked<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, from: usize, w: usize, want: usize) -> usize
     requires { specs.Near at.now × (from ≤ 4) × (w < 2 ^ 19) }
-    ensures read { choices.Reads (specs.asked (4 - from) at.now from w m.old) s.old s.new (result, m.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.asked (4 - from) at.now from w m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result ≤ 4 }
 {
     for q in from..4 {
-        if !vote(s, m, at, q, w + q * 8, true) {
+        if !vote(s, m, at, q, w + q * 8, true, want > q) {
             return q;
         }
     }
@@ -266,12 +295,12 @@ fn asked(s: &mut Source<'_>, m: &mut Predictor, at: &Spots, from: usize, w: usiz
 }
 
 /// A decision by one counter.
-fn alone(s: &mut Source<'_>, m: &mut Predictor, at: usize) -> bool
-    ensures { choices.Reads (specs.alone at m.old) s.old s.new (result, m.new) }
+fn alone<S: Side>(s: &mut S, m: &mut Predictor, at: usize, want: bool) -> bool
+    ensures { mirror.Goes S-Side.writes (specs.alone at m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let c = at32(&m.c, at);
     let p = c >> 20;
-    let bit = s.bit(if p < 1 { 1 } else { p });
+    let bit = s.bit(if p < 1 { 1 } else { p }, want);
     put32(&mut m.c, at, eased(c, bit));
     bit
 }
@@ -409,9 +438,9 @@ fn other(own: &[u8], cross: &[u8], q: &Site) -> usize
     if cross.len() > 0 { at8(cross, q.at) as usize } else { at8(own, q.over + 1) as usize }
 }
 
-fn last_place(s: &mut Source<'_>, m: &mut Predictor, p: &Plane, cross: &[u8], q: &Site) -> usize
+fn last_place<S: Side>(s: &mut S, m: &mut Predictor, p: &Plane, cross: &[u8], q: &Site, want: u32) -> usize
     requires { specs.Placed q.now × (p.now.color < 3) }
-    ensures read { choices.Reads (specs.last_place p.now cross.now q.now m.old) s.old s.new (result, m.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.last_place p.now cross.now q.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 64 }
 {
     let west = at8(&p.past, q.at - 1) as usize;
@@ -419,8 +448,8 @@ fn last_place(s: &mut Source<'_>, m: &mut Predictor, p: &Plane, cross: &[u8], q:
     let c = p.color * 64;
     let to = four(LAST + (c + (west + north) / 2) * 64, LAST + (192 + c + west) * 64, LAST + (384 + c + north) * 64, LAST + (576 + c + other(&p.past, cross, q)) * 64);
     let mut node: usize = 1;
-    for _ in 0..6usize {
-        node = (2 * node + if vote(s, m, &to, node, W_LAST + (c + node) * 8, false) { 1 } else { 0 }) % 128;
+    for b in 0..6usize {
+        node = (2 * node + if vote(s, m, &to, node, W_LAST + (c + node) * 8, false, has(want, 5 - b as u32)) { 1 } else { 0 }) % 128;
     }
     node % 64
 }
@@ -581,20 +610,20 @@ fn spots(v: &View, k: usize, i: usize, past: usize, part: usize) -> Spots
 }
 
 /// How large a number is: how many bits it has, up to 12. The last one isn't 0, so for it `least` is 1.
-fn amount(s: &mut Source<'_>, m: &mut Predictor, v: &View, k: usize, i: usize, past: usize, least: usize) -> usize
+fn amount<S: Side>(s: &mut S, m: &mut Predictor, v: &View, k: usize, i: usize, past: usize, least: usize, want: usize) -> usize
     requires { specs.Viewed v.now × (k < 2) × (i < 64) × (past < 64) × (least ≤ 1) }
-    ensures read { choices.Reads (specs.amount v.now k i past least m.old) s.old s.new (result, m.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.amount v.now k i past least m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result ≤ 12 }
 {
-    let g = asked(s, m, &spots(v, k, i, past, 0), least, (k * 64 + v.set) * 96);
+    let g = asked(s, m, &spots(v, k, i, past, 0), least, (k * 64 + v.set) * 96, want);
     if g < 4 {
         return g;
     }
-    let g = asked(s, m, &spots(v, k, i, past, 1), 0, (k * 64 + v.set) * 96 + 32);
+    let g = asked(s, m, &spots(v, k, i, past, 1), 0, (k * 64 + v.set) * 96 + 32, want.saturating_sub(4));
     if g < 4 {
         return 4 + g;
     }
-    8 + asked(s, m, &spots(v, k, i, past, 2), 0, (k * 64 + v.set) * 96 + 64)
+    8 + asked(s, m, &spots(v, k, i, past, 2), 0, (k * 64 + v.set) * 96 + 64, want.saturating_sub(8))
 }
 
 /// What is known of a number's lower bits.
@@ -630,42 +659,42 @@ fn awaited(l: &Lower, r: u32, b: usize) -> usize
 }
 
 /// One more bit of a number that begins as r. Of the bits after the leading one the first two are foretold; the others are as good as noise.
-fn lower_bit(s: &mut Source<'_>, m: &mut Predictor, l: &Lower, r: u32, b: usize) -> bool
+fn lower_bit<S: Side>(s: &mut S, m: &mut Predictor, l: &Lower, r: u32, b: usize, want: bool) -> bool
     requires { specs.Lowers l.now × (0 < b) × (b < l.now.g) }
-    ensures { choices.Reads (specs.lower_bit l.now r b m.old) s.old s.new (result, m.new) }
+    ensures { mirror.Goes S-Side.writes (specs.lower_bit l.now r b m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let nth = l.g - 1 - b;
     if nth > 1 {
-        return s.bit(2048);
+        return s.bit(2048, want);
     }
     let few = least(l.g, 11);
     let key = l.key.wrapping_add(r).wrapping_mul(0x2c1b3c6d) >> 18;
     let to = three(LOW + ((l.k * 64 + l.i) * 12 + few) * 4 + nth, AWAITED + ((l.k * 2 + l.edge) * 12 + few) * 20 + awaited(l, r, b), BEGUN + key as usize);
-    vote(s, m, &to, 0, W_LOW + (l.k * 12 + few) * 8, false)
+    vote(s, m, &to, 0, W_LOW + (l.k * 12 + few) * 8, false, want)
 }
 
 /// The number, without its sign.
-fn lower(s: &mut Source<'_>, m: &mut Predictor, l: &Lower) -> u32
+fn lower<S: Side>(s: &mut S, m: &mut Predictor, l: &Lower, want: u32) -> u32
     requires { specs.Lowers l.now }
-    ensures read { choices.Reads (specs.lower (l.now.g - 1) l.now 1 m.old) s.old s.new (result, m.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.lower (l.now.g - 1) l.now 1 m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 65536 }
 {
     let mut r: u32 = 1;
     let mut b = l.g;
     while b > 1 {
         b -= 1;
-        r = r % 32768 * 2 + if lower_bit(s, m, l, r, b) { 1 } else { 0 };
+        r = r % 32768 * 2 + if lower_bit(s, m, l, r, b, has(want, b as u32 - 1)) { 1 } else { 0 };
     }
     r
 }
 
 /// Whether the number is less than 0: only at the edges can much be known of it.
-fn negative(s: &mut Source<'_>, m: &mut Predictor, x: &[i16], k: usize, q: &Site, i: usize, g: usize, e: i32) -> bool
+fn negative<S: Side>(s: &mut S, m: &mut Predictor, x: &[i16], k: usize, q: &Site, i: usize, g: usize, e: i32, want: bool) -> bool
     requires { specs.Placed q.now × (k < 2) × (i < 64) × specs.Limited e }
-    ensures { choices.Reads (specs.negative x.now k q.now i g e m.old) s.old s.new (result, m.new) }
+    ensures { mirror.Goes S-Side.writes (specs.negative x.now k q.now i g e m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     if !outer(i) {
-        return s.bit(2048);
+        return s.bit(2048, want);
     }
     let way: usize = if e > 16 { 1 } else if e < -16 { 2 } else { 0 };
     let far = if way > 0 { level((e.unsigned_abs() + 32) / 64) } else { 0 };
@@ -680,7 +709,7 @@ fn negative(s: &mut Source<'_>, m: &mut Predictor, x: &[i16], k: usize, q: &Site
         INNER + row * 27 + east + 3 * south + 9 * both,
         BIG + (row * 3 + way) * 12 + least(g, 11),
     );
-    vote(s, m, &to, 0, W_SIGN + (k * 3 + way) * 8, false)
+    vote(s, m, &to, 0, W_SIGN + (k * 3 + way) * 8, false, want)
 }
 
 #[inline(always)]
@@ -734,24 +763,24 @@ fn asks(p: &Plane, w: &Walk, i: usize) -> i32
 }
 
 /// Number z of a square, whose last one is number `past`.
-fn one(s: &mut Source<'_>, m: &mut Predictor, p: &mut Plane, cross: &[i16], q: &Site, w: &mut Walk, z: usize, past: usize)
+fn one<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, cross: &[i16], q: &Site, w: &mut Walk, z: usize, past: usize, wish: i16)
     requires { specs.Placed q.now × (z ≤ past) × (past < 64) }
-    ensures read { choices.Reads (specs.one cross.now q.now z past (m.old, p.old, w.old)) s.old s.new (m.new, p.new, w.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.one cross.now q.now z past (m.old, p.old, w.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new, w.new) }
     ensures keeps { p.new ≡ record p.old { x = p.new.x } }
 {
     let i = spot(z);
     let k = kind(p);
     let e = asks(p, w, i);
     let v = view(p, cross, q, w, z, past - z, i, e);
-    let g = amount(s, m, &v, k, i, past, if z == past { 1 } else { 0 });
+    let g = amount(s, m, &v, k, i, past, if z == past { 1 } else { 0 }, long(wish as i32));
     if g == 0 {
         return;
     }
     let want = if outer(i) { (e.unsigned_abs() + 64) / 128 } else { (beside(&p.x, q, i) + 1) / 2 };
     let key = w.begun.wrapping_add((z * 4096 + g * 256) as u32);
-    let r = lower(s, m, &Lower { k, i, g, want, edge: if outer(i) { 1 } else { 0 }, key });
+    let r = lower(s, m, &Lower { k, i, g, want, edge: if outer(i) { 1 } else { 0 }, key }, (wish as i32).unsigned_abs());
     let y = r as i32;
-    let y = wrap(if negative(s, m, &p.x, k, q, i, g, e) { -y } else { y });
+    let y = wrap(if negative(s, m, &p.x, k, q, i, g, e, wish < 0) { -y } else { y });
     put_weight(&mut p.x, q.here + i, y);
     heard(w, i, z, r, y, at8(&p.step, i));
 }
@@ -834,15 +863,15 @@ fn bright(p: &Plane, off: &[u8], q: &Site, i: usize, edges: &[u32]) -> Bright
 }
 
 /// How many bits the difference to what was expected has, up to 16.
-fn first_amount(s: &mut Source<'_>, m: &mut Predictor, k: usize, b: &Bright, past: usize) -> usize
+fn first_amount<S: Side>(s: &mut S, m: &mut Predictor, k: usize, b: &Bright, past: usize, want: usize) -> usize
     requires { specs.Bounded b.now × (k < 2) × (past < 64) }
-    ensures read { choices.Reads (specs.first_amount 4 k b.now past 0 m.old) s.old s.new (result, m.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.first_amount 4 k b.now past 0 m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result ≤ 16 }
 {
     for part in 0..4 {
         let r = FIRST + (part * 8 + k) * 256;
         let to = four(r + b.c0 * 4, r + 512 + b.c1 * 4, r + 1024 + b.c2 * 4, r + 1536 + past * 4);
-        let g = asked(s, m, &to, 0, W_FIRST + (k * 4 + part) * 32);
+        let g = asked(s, m, &to, 0, W_FIRST + (k * 4 + part) * 32, want.saturating_sub(part * 4));
         if g < 4 {
             return part * 4 + g;
         }
@@ -851,9 +880,9 @@ fn first_amount(s: &mut Source<'_>, m: &mut Predictor, k: usize, b: &Bright, pas
 }
 
 /// The difference, without its sign.
-fn first_lower(s: &mut Source<'_>, m: &mut Predictor, k: usize, g: usize) -> u32
+fn first_lower<S: Side>(s: &mut S, m: &mut Predictor, k: usize, g: usize, want: u32) -> u32
     requires { (k < 2) × (g ≤ 16) }
-    ensures read { choices.Reads (specs.first_lower k g m.old) s.old s.new (result, m.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.first_lower k g m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 65536 }
 {
     let mut r: u32 = if g > 0 { 1 } else { 0 };
@@ -861,43 +890,45 @@ fn first_lower(s: &mut Source<'_>, m: &mut Predictor, k: usize, g: usize) -> u32
     let mut b = g;
     while b > 1 {
         b -= 1;
-        r = r % 32768 * 2 + if alone(s, m, base + least(g - 1 - b, 7)) { 1 } else { 0 };
+        r = r % 32768 * 2 + if alone(s, m, base + least(g - 1 - b, 7), has(want, b as u32 - 1)) { 1 } else { 0 };
     }
     r
 }
 
-fn first_number(s: &mut Source<'_>, m: &mut Predictor, p: &mut Plane, off: &[u8], q: &Site, i: usize, edges: &[u32], past: usize)
+fn first_number<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, off: &[u8], q: &Site, i: usize, edges: &[u32], past: usize, wish: i16)
     requires { specs.Placed q.now × (past < 64) }
-    ensures read { choices.Reads (specs.first_number off.now q.now i edges.now past (m.old, p.old)) s.old s.new (m.new, p.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.first_number off.now q.now i edges.now past (m.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new) }
     ensures keeps { p.new ≡ record p.old { x = p.new.x; off = p.new.off } }
 {
     let k = kind(p);
     let b = bright(p, off, q, i, edges);
-    let g = first_amount(s, m, k, &b, past);
+    let far = wish as i32 - b.want;
+    let g = first_amount(s, m, k, &b, past, long(far));
     put8(&mut p.off, q.at, g as u8);
-    let r = first_lower(s, m, k, g) as i32;
-    let minus = g > 0 && alone(s, m, FIRST_SIGN + k * 3 + b.way);
+    let r = first_lower(s, m, k, g, far.unsigned_abs()) as i32;
+    let minus = g > 0 && alone(s, m, FIRST_SIGN + k * 3 + b.way, far < 0);
     put_weight(&mut p.x, q.here, wrap(b.want + if minus { -r } else { r }));
 }
 
 // ---- squares, colors and pictures
 
 /// Square i of a color. `cross` is another color with as many squares, of which each says something about the one at the same place. It may be empty.
-fn square(s: &mut Source<'_>, m: &mut Predictor, p: &mut Plane, cross: &Plane, i: usize)
+/// `want` has the numbers that a packer wants there, laid out as in p. For a reader it is empty.
+fn square<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, cross: &Plane, i: usize, want: &[i16])
     requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (i < 2 ^ 48) }
-    ensures read { choices.Reads (specs.square cross.now i (m.old, p.old)) s.old s.new (m.new, p.new) }
+    ensures read { mirror.Goes S-Side.writes (specs.square cross.now i (m.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new) }
     ensures keeps { p.new ≡ record p.old { x = p.new.x; past = p.new.past; off = p.new.off } }
 {
     let q = site(p.row, i);
-    let past = last_place(s, m, p, &cross.past, &q);
+    let past = last_place(s, m, p, &cross.past, &q, last_of(want, q.here));
     put8(&mut p.past, q.at, past as u8);
     let mut w = Walk { edges: edges(p, &q), around: vec![0u32; 120], few: vec![0u8; 120], seen: 0, begun: (past * 2 + kind(p)) as u32 };
     let mut z = past;
     while z > 0 {
-        one(s, m, p, &cross.x, &q, &mut w, z, past);
+        one(s, m, p, &cross.x, &q, &mut w, z, past, weight(want, q.here + spot(z)));
         z -= 1;
     }
-    first_number(s, m, p, &cross.off, &q, i, &w.edges, past);
+    first_number(s, m, p, &cross.off, &q, i, &w.edges, past, weight(want, q.here));
 }
 
 /// The first `many` squares of a color. Returns whether the stream went that far.
@@ -911,7 +942,7 @@ pub fn squares(s: &mut Source<'_>, m: &mut Predictor, p: &mut Plane, cross: &Pla
         if s.over() {
             return false;
         }
-        square(s, m, p, cross, i);
+        square(s, m, p, cross, i, &[]);
     }
     true
 }
@@ -1005,4 +1036,92 @@ pub fn band(input: &[u8], g: &Group, across: usize, down: usize, many: usize, st
     }
     laid(out, g, &l, across, many * g.many);
     true
+}
+
+// ---- packing
+
+/// The numbers that a packer wants, laid out as in the colors of a band.
+#[derive(Drop)]
+struct Wishes {
+    a: Vec<i16>,
+    b: Vec<i16>,
+    c: Vec<i16>,
+}
+
+/// The numbers of `many` groups, of which `across` are in a row, in the order in which they are written. What isn't there is 0.
+fn wished(g: &Group, across: usize, down: usize, many: usize, x: &[i16]) -> Wishes
+    requires { scans.Small g.now × (0 < across) × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) × (many < 2 ^ 30) }
+{
+    let row = across * g.wide + 2;
+    let row2 = across + 2;
+    let mut a = vec![0i16; row * (down * g.high + 1) * 64];
+    let mut b = vec![0i16; if g.colors > 1 { row2 * (down + 1) * 64 } else { 0 }];
+    let mut c = vec![0i16; b.len()];
+    for i in 0..many * g.many {
+        let n = i / g.many;
+        let j = i % g.many;
+        let (mx, my) = (n % across, n / across);
+        let k = color(g, j);
+        let block = if k == 0 {
+            (my * g.high + j / g.wide + 1).saturating_mul(row).saturating_add(mx * g.wide + j % g.wide + 1)
+        } else {
+            (my + 1).saturating_mul(row2).saturating_add(mx + 1)
+        };
+        let to = block.saturating_mul(64);
+        for z in 0..64 {
+            let v = weight(x, i * 64 + z);
+            if k == 0 {
+                put_weight(&mut a, to.saturating_add(z), v);
+            } else if k == 1 {
+                put_weight(&mut b, to.saturating_add(z), v);
+            } else {
+                put_weight(&mut c, to.saturating_add(z), v);
+            }
+        }
+    }
+    Wishes { a, b, c }
+}
+
+/// The first `many` squares of a color, whose numbers are in `want`, laid out as in p.
+fn squares_in(s: &mut Target, m: &mut Predictor, p: &mut Plane, cross: &Plane, many: usize, want: &[i16])
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (many ≤ 2 ^ 48) }
+    ensures row { p.new.row ≡ p.old.row }
+    ensures goes { mirror.Goes true (specs.squares many cross.now 0 (m.old, p.old)) (mirror.writer s.old) (mirror.writer s.new) (m.new, p.new) }
+{
+    for i in 0..many {
+        square(s, m, p, cross, i, want);
+    }
+}
+
+/// All colors of a band whose numbers are these.
+fn colors_in(s: &mut Target, g: &Group, across: usize, down: usize, steps: &[u8], steps2: &[u8], want: &Wishes) -> Colors
+    requires { scans.Small g.now × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) }
+    ensures goes { mirror.Goes true (specs.colors g.now across down steps.now steps2.now) (mirror.writer s.old) (mirror.writer s.new) result }
+    ensures small { specs.Lies result }
+{
+    let mut m = fresh();
+    let mut a = plane(across * g.wide, down * g.high, 0, steps);
+    let none = nothing();
+    squares_in(s, &mut m, &mut a, &none, across * g.wide * (down * g.high), &want.a);
+    if g.colors <= 1 {
+        return Colors { a, b: nothing(), c: nothing() };
+    }
+    let mut b = plane(across, down, 1, steps2);
+    squares_in(s, &mut m, &mut b, &none, across * down, &want.b);
+    let mut c = plane(across, down, 2, steps2);
+    squares_in(s, &mut m, &mut c, &b, across * down, &want.c);
+    Colors { a, b, c }
+}
+
+/// The stream of a band whose `many` groups have the numbers x. Nothing, if other numbers would come back, as from ones that are too large.
+pub fn packed(g: &Group, across: usize, down: usize, many: usize, steps: &[u8], steps2: &[u8], x: &[i16]) -> Option<Vec<u8>>
+    requires { scans.Small g.now × (0 < across) × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) × (many < 2 ^ 30) }
+    ensures { (s : List ℕ) → result ≡ Some s → (out : List ℤ) → specs.band s g.now across down many steps.now steps2.now out ≡ (true, out ++ x.now) }
+{
+    let want = wished(g, across, down, many, x);
+    let mut s = Target::new();
+    let l = colors_in(&mut s, g, across, down, steps, steps2, &want);
+    let mut again = Vec::new();
+    laid(&mut again, g, &l, across, many * g.many);
+    if again[..] == x[..] { Some(s.finish()) } else { None }
 }

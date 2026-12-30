@@ -1,0 +1,197 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What the parts of long data are told of each other: `prototype/fast/told.h`. Each part has a predictor of its own, which hasn't seen the
+//! others. So the packer says before each 4,096 bytes which matches with other parts begin there. A place that is named is at least 4,096 + 64
+//! bytes nearer to the start of its part. So if all parts take a step in turn, what a match goes on with is there already, and none has to wait.
+
+pub mod finder;
+pub mod saying;
+
+use last::{Last, Said};
+use lists::{at64, at8, put8};
+use mirror::Side;
+use saying::Saying;
+
+ghost { from Rattle.last.specs use Sound };
+ghost { from Rattle.mirror.specs use Goes };
+ghost { from native.List use get_elem? as item_at };
+
+/// One of the parts, on its way.
+#[derive(Drop)]
+pub struct Going<S: Side + Drop> {
+    pub s: S,
+    pub own: Last,
+    pub out: Vec<u8>, // the first part, and what there is of this one
+    pub saying: Saying,
+}
+
+/// A part that begins: `own` has learned the first part, which is `out`.
+pub fn going<S: Side + Drop>(s: S, own: Last, out: Vec<u8>) -> Going<S>
+    ensures { result ≡ record { s = s; own = own; out = out; saying = specs.fresh } }
+{
+    Going { s, own, out, saying: saying::fresh() }
+}
+
+/// How many bytes it takes to restore all parts side by side: `tl_takes`. The sizes are those of the tables in C.
+pub fn takes(n: u64, first: u64, parts: u64) -> u64
+    ensures { result ≡ specs.takes n first parts }
+{
+    let n = n % 2147483648;
+    let first = first % 2147483648;
+    let parts = parts % 128;
+    let others = if parts > 1 { parts - 1 } else { 1 };
+    let all = n + (parts + 1) * (first + 256);
+    let most = n.saturating_sub(first) / others + parts * 4096;
+    all + parts * (one(n, first + most) + 262144)
+}
+
+/// 2 ^ b, but b is between `least` and `most`.
+fn power(b: u64, least: u64, most: u64) -> u64
+    ensures value { result ≡ specs.power b least most }
+    ensures small { result < 2 ^ 32 }
+{
+    1u64 << (if b < least { least } else if b > most { most } else { b }) % 32
+}
+
+/// The same for one predictor for n bytes, of which it sees `own`: `ln_takes`.
+fn one(n: u64, own: u64) -> u64
+    ensures value { result ≡ specs.one n own }
+    ensures small { result < 2 ^ 48 }
+{
+    let b = numbers::size(n).saturating_sub(1) as u64;
+    let more = if n >= 2097152 { 1 } else { 0 };
+    let slots = power(b, 10, 15 + more) * 128;
+    let runs = power(b, 10, 16 + more) * 32 + 64;
+    let places = power(b, 10, 15 + more) * 32;
+    let far = power(last::reach((own % 4294967296) as usize) as u64, 10, 31) * 4;
+    let kept = if own < 1048575 { own + 1 } else { 1048576 };
+    let s = numbers::size(own % 4294967296) as u64;
+    let words = (power(s.saturating_sub(2), 8, 16) + power(s.saturating_sub(3), 7, 16)) * 12;
+    2097152 + 3855936 + slots + runs + places + far + 9 * kept + 1048576 + own % 4294967296 / 4096 * 2 + words + 1048576
+}
+
+/// What the packer has for a part: its bytes with the first part in front, what it says of them, and the matches that it names.
+#[derive(Drop)]
+pub struct Wish {
+    pub d: Vec<u8>,
+    pub said: Said,
+    pub named: Vec<u64>, // three numbers for each: the byte of this part that it begins with, from which byte of another part, and which one
+    pub next: Vec<usize>, // for each step, where those of it begin
+}
+
+pub fn unwished() -> Wish {
+    Wish { d: Vec::new(), said: last::unsaid(), named: Vec::new(), next: Vec::new() }
+}
+
+/// What all parts get to know: k bytes of `out`, from byte `i` on, stand from byte `to` on.
+fn shown(k: usize, i: usize, to: usize, out: &[u8], all: Vec<u8>) -> Vec<u8>
+    requires { (i + k < 2 ^ 63) × (to + k < 2 ^ 63) }
+    ensures { result ≡ specs.shown k i to out.now all }
+{
+    let mut all = all;
+    let mut j: usize = 0;
+    'shown: while j < k {
+        put8(&mut all, to + j, at8(out, i + j));
+        j += 1;
+    }
+    all
+}
+
+/// The next k bytes of a part, from byte `i` on if the first part stands in front.
+fn bytes<S: Side + Drop>(s: &mut S, own: &mut Last, out: &mut Vec<u8>, i: usize, k: usize, d: &[u8])
+    requires { Sound own.old × (i + k < 2 ^ 63) }
+    ensures goes { Goes S-Side.writes (specs.bytes k i (own.old, out.old)) (S-Side.spot s.old) (S-Side.spot s.new) (own.new, out.new) }
+    ensures sound { Sound own.new }
+{
+    let mut j: usize = 0;
+    'bytes: while j < k {
+        last::paced(own, i + j);
+        last::one(s, own, out, at8(d, i + j));
+        j += 1;
+    }
+}
+
+/// What is said in front of a part's first step.
+fn opening<S: Side + Drop>(s: &mut S, own: &mut Last, first: usize, len: usize, from: usize, said: &Said)
+    requires { Sound own.old × (first + len < 2 ^ 63) }
+    ensures goes { Goes S-Side.writes (specs.opening first len from own.old) (S-Side.spot s.old) (S-Side.spot s.new) own.new }
+    ensures sound { Sound own.new }
+{
+    if from == 0 {
+        last::begin(s, own, first, first + len, said);
+    }
+}
+
+fn least(left: usize) -> usize
+    ensures value { result ≡ specs.least left }
+    ensures small { result ≤ 4096 }
+{
+    if left < 4096 { left } else { 4096 }
+}
+
+/// The next 4,096 bytes of part k, or as many as are left, from byte `from` of it on. `all` has the bytes of all parts, and gets those. Part k
+/// begins at `bounds[k]`; part 0 is the first one.
+fn step<S: Side + Drop>(p: &mut Going<S>, bounds: &[u64], k: usize, from: usize, all: Vec<u8>, w: &Wish) -> Vec<u8>
+    requires { Sound p.old.own × (specs.Small bounds.now × (from < 2 ^ 48)) }
+    ensures goes { Goes S-Side.writes (specs.step bounds.now k from all (specs.part_of p.old)) (S-Side.spot p.old.s) (S-Side.spot p.new.s) (specs.part_of p.new, result) }
+    ensures sound { Sound p.new.own }
+{
+    let start = at64(bounds, k) as usize;
+    let len = (at64(bounds, k.saturating_add(1)) as usize).saturating_sub(start);
+    let first = at64(bounds, 1) as usize;
+    let next = if from / 4096 < w.next.len() { w.next[from / 4096] } else { 0 };
+    let named = saying::say(&mut p.s, &mut p.saying, bounds, k, from as u64, &w.named, next);
+    p.own.matches.told = matches::Told { others: all, named, next: 0 };
+    opening(&mut p.s, &mut p.own, first, len, from, &w.said);
+    let more = least(len.saturating_sub(from));
+    bytes(&mut p.s, &mut p.own, &mut p.out, first + from, more, &w.d);
+    let all = std::mem::replace(&mut p.own.matches.told.others, Vec::new());
+    shown(more, first + from, start + from, &p.out, all)
+}
+
+/// The next step of part j + 1.
+fn turn<S: Side + Drop>(parts: &mut Vec<Going<S>>, j: usize, bounds: &[u64], from: usize, all: Vec<u8>, w: &Wish) -> Vec<u8>
+    requires here { (j < length parts.old) × (j < 2 ^ 32) }
+    requires sound { specs.All_sound parts.old }
+    requires small { specs.Small bounds.now × (from < 2 ^ 48) }
+    ensures turned { specs.Turned S-Side.writes bounds.now (j, from) (specs.seen S-Side.spot parts.old, all) (specs.seen S-Side.spot parts.new, result) }
+    ensures sound { specs.All_sound parts.new }
+    ensures length { length parts.new ≡ length parts.old }
+{
+    step(&mut parts[j], bounds, j + 1, from, all, w)
+}
+
+/// So many rounds, in each of which every part takes a step, until it ends. `all` is the first part and room for the rest.
+pub fn together<S: Side + Drop>(parts: &mut Vec<Going<S>>, bounds: &[u64], rounds: usize, all: Vec<u8>, wishes: &[Wish]) -> Vec<u8>
+    requires sound { specs.All_sound parts.old }
+    requires small { specs.Small bounds.now × ((rounds ≤ 2 ^ 32) × (length parts.old ≤ 2 ^ 32)) }
+    ensures runs {
+        specs.Runs S-Side.writes bounds.now (specs.rows bounds.now (length parts.old) rounds 0) (specs.seen S-Side.spot parts.old, all) (specs.seen S-Side.spot parts.new, result)
+    }
+{
+    let mut all = all;
+    let none = unwished();
+    let count = parts.len();
+    let mut r: usize = 0;
+    'rounds: while r < rounds {
+        let from = r * 4096;
+        let mut j: usize = 0;
+        'parts: while j < count {
+            let len = at64(bounds, j + 2).saturating_sub(at64(bounds, j + 1));
+            if (from as u64) < len {
+                all = turn(parts, j, bounds, from, all, if j < wishes.len() { &wishes[j] } else { &none });
+            }
+            j += 1;
+        }
+        r += 1;
+    }
+    all
+}
+
+/// Whether nothing was named that can't be.
+pub fn fine<S: Side + Drop>(p: &Going<S>) -> bool
+    ensures { result ≡ p.now.saying.fine }
+{
+    p.saying.fine
+}

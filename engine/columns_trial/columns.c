@@ -5,6 +5,7 @@
 #include "made_up.h"
 #include "records.h"
 static void make(Buf *all, Buf *right, int big) {
+    if (big) g_threads = below(4) ? 16 : 1;        // long data in several parts
     const int size = below(100);
     const int64_t n = big ? (1 << 20) + below(8 << 20) : size < 10 ? below(300000) : size < 50 ? below(20000) : below(1 + below(3000));
     uint8_t *t = malloc((size_t)n + 1);

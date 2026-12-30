@@ -1,0 +1,248 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data that pictures of black and white points were taken out of, put together again: `points_decode` of `prototype/fast/fast.c`. The rest of the data is
+//! there. Behind it stand notes about the pictures, and then their rows in parts, each part coded by itself.
+
+mod notes;
+
+use blocks::join;
+use choices::Source;
+use fax::{pack, Way};
+use headers::within;
+use lists::place;
+pub use notes::{notes, wide, Noted, Page, Part};
+use points::{fresh, picture, Dots};
+use reading::{next, stream, taken};
+
+ghost { from native.List use drop, get_or, take };
+
+/// No picture has more bytes of rows, whatever the data is.
+fn most_rows(n: usize) -> u64
+    requires { n ≤ 2 ^ 32 }
+    ensures value { result ≡ specs.most_rows n }
+    ensures small { result ≤ 2 ^ 61 }
+{
+    1024 * n as u64 + notes::LARGEST
+}
+
+/// A part, how many bytes its pictures take, and how many bytes their rows were packed into.
+#[derive(Clone, Copy)]
+pub struct Cut {
+    pub part: Part,
+    pub raw: u64,
+    pub size: u64,
+}
+
+/// What stands about the parts in front of them. Together their pictures take `most` bytes.
+fn table(r: &[u8], at: usize, parts: &[Part], most: u64) -> Option<(Vec<Cut>, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.table parts.now most [] (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut cuts: Vec<Cut> = Vec::new();
+    let mut left = most;
+    let mut i = at;
+    for &part in parts {
+        let (raw, j) = within(r, i, 0, left)?;
+        let (size, k) = next(r, j);
+        cuts.push(Cut { part, raw, size });
+        left -= raw;
+        i = k;
+    }
+    if left > 0 {
+        return None;
+    }
+    Some((cuts, i))
+}
+
+// ---- the data again
+
+/// The data so far.
+#[derive(Drop)]
+pub struct Woven {
+    pub out: Vec<u8>,
+    pub begins: Vec<usize>, // where each picture is in it
+    pub sizes: Vec<usize>,
+    pub took: usize,        // how much of the rest is in it
+    pub done: u64,          // how many bytes the pictures of this part take so far
+    pub fine: bool,
+}
+
+/// What lies in the rest before a picture.
+fn between(w: &mut Woven, l: &[u8], at: usize)
+    ensures { w.new ≡ specs.between w.old l.now at }
+{
+    for i in w.took..at {
+        w.out.push(lists::at8(l, i));
+    }
+    if at > w.took {
+        w.took = at;
+    }
+}
+
+/// A picture's bytes.
+fn put(w: &mut Woven, b: &[u8])
+    ensures { w.new ≡ specs.put w.old b.now }
+{
+    w.begins.push(w.out.len());
+    w.sizes.push(b.len());
+    w.done = w.done.saturating_add(b.len() as u64);
+    join(&mut w.out, b);
+}
+
+/// So many bytes of d, from place `from` on.
+fn some(d: &[u8], from: usize, many: usize) -> Vec<u8>
+    ensures { result ≡ specs.some d.now from many many }
+{
+    let mut b: Vec<u8> = Vec::new();
+    for i in 0..many {
+        b.push(lists::at8(d, from.wrapping_add(i)));
+    }
+    b
+}
+
+/// The same picture as one before. It may have `most` bytes.
+fn again(w: &mut Woven, p: &Page, most: u64)
+    ensures { w.new ≡ specs.again w.old p.now most }
+{
+    let i = w.begins.len().saturating_sub(p.same);
+    let many = place(&w.sizes, i);
+    if many as u64 != p.raw || p.raw > most {
+        w.fine = false;
+        return;
+    }
+    let b = some(&w.out, place(&w.begins, i), many);
+    put(w, &b);
+}
+
+/// Black for white.
+fn dark(d: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.dark d.now (length d.now) }
+{
+    let mut b: Vec<u8> = Vec::new();
+    for i in 0..d.len() {
+        b.push(255 - lists::at8(d, i));
+    }
+    b
+}
+
+/// A picture's bytes, made of its rows, if there are no more than `most`.
+fn shown(p: &Page, d: Vec<u8>, most: u64) -> Option<Vec<u8>>
+    requires { p.now.w < 65536 }
+    ensures { result ≡ specs.shown p.now d most }
+{
+    if p.kind < 4 {
+        Some(d)
+    } else if p.kind < 8 {
+        Some(dark(&d))
+    } else {
+        pack(&d, p.w, p.h as usize, Way { ahead: p.kind >= 12, bare: p.kind % 2 == 1, loose: p.kind % 4 >= 2 }, most as usize)
+    }
+}
+
+/// The next picture of a part, which may still have `most` bytes. False if the stream is too short for it.
+fn page(s: &mut Source<'_>, q: &mut Dots, w: &mut Woven, l: &[u8], p: &Page, raw: u64) -> bool
+    requires { p.now.w < 65536 }
+    ensures some { result ≡ true → specs.Reads (specs.page l.now raw p.now (w.old, q.old)) s.old s.new (w.new, q.new) }
+    ensures none { result ≡ false → specs.ended (specs.walk (specs.page l.now raw p.now (w.old, q.old)) (specs.place s.old)) ≡ None }
+{
+    if !w.fine {
+        return true;
+    }
+    let most = raw.saturating_sub(w.done);
+    between(w, l, p.at);
+    if p.same > 0 {
+        again(w, p, most);
+        return true;
+    }
+    let r = wide(p.w) as usize;
+    if p.kind < 8 && r as u64 * p.h as u64 > most {
+        w.fine = false;
+        return true;
+    }
+    match picture(s, q, r, p.h as usize) {
+        None => false,
+        Some(d) => {
+            match shown(p, d, most) {
+                None => {
+                    w.fine = false;
+                }
+                Some(b) => {
+                    put(w, &b);
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Picture i, or if there is none, one that is refused.
+fn picked(pages: &[Page], i: usize) -> Page
+    ensures value { result ≡ specs.picked pages.now i }
+    ensures narrow { result.w < 65536 }
+{
+    if i < pages.len() && pages[i].w < 65536 { pages[i] } else { Page { at: 0, raw: 1, same: 1, w: 0, h: 0, kind: 0 } }
+}
+
+/// The pictures of a part, from number `from` on.
+fn part(input: &[u8], pages: &[Page], from: usize, c: &Cut, l: &[u8], w: &mut Woven) -> bool
+    ensures { specs.given result w.new ≡ specs.part input.now pages.now from c.now l.now w.old }
+{
+    w.done = 0;
+    let mut s = Source::new(input);
+    let mut q = fresh(c.part.rows);
+    for i in from..c.part.end {
+        if s.over() {
+            return false;
+        }
+        let p = picked(pages, i);
+        if !page(&mut s, &mut q, w, l, &p, c.raw) {
+            return false;
+        }
+    }
+    !s.over() && w.fine && w.done == c.raw
+}
+
+/// All of them, from their streams at place `at` of r on.
+fn all(r: &[u8], at: usize, pages: &[Page], cuts: &[Cut], l: &[u8], w: &mut Woven) -> Option<usize>
+    requires { at ≤ length r.now }
+    ensures given { (e : ℕ) → result ≡ Some e → (specs.all pages.now cuts.now l.now 0 w.old (drop at r.now) ≡ Some (w.new, drop e r.now)) × (e ≤ length r.now) }
+    ensures refused { result ≡ None → specs.all pages.now cuts.now l.now 0 w.old (drop at r.now) ≡ None }
+{
+    let mut from: usize = 0;
+    let mut i = at;
+    for c in cuts {
+        let (d, e) = taken(r, i, c.size)?;
+        if !part(&d, pages, from, c, l, w) {
+            return None;
+        }
+        from = c.part.end;
+        i = e;
+    }
+    Some(i)
+}
+
+/// n bytes from the rest l and what stands at place `at` of r, and where that ends.
+pub fn restore(r: &[u8], at: usize, l: &[u8], n: usize) -> Option<(Vec<u8>, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 2 ^ 32) }
+    ensures all { specs.restore l.now n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures long { specs.Long n result }
+{
+    let (found, i) = within(r, at, 1, n as u64 / 8 + 1)?;
+    let (said, i) = stream(r, i)?;
+    let t = notes(&said, l, found, most_rows(n))?;
+    if l.len() > n {
+        return None;
+    }
+    let (cuts, i) = table(r, i, &t.parts, (n - l.len()) as u64)?;
+    let mut w = Woven { out: Vec::with_capacity(n), begins: Vec::new(), sizes: Vec::new(), took: 0, done: 0, fine: true };
+    let i = all(r, i, &t.pages, &cuts, l, &mut w)?;
+    between(&mut w, l, l.len());
+    let Woven { out, .. } = w;
+    if out.len() != n {
+        return None;
+    }
+    Some((out, i))
+}

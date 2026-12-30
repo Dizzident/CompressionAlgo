@@ -1,0 +1,481 @@
+-- What follows for a packed file whose table is accepted.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Format use Num, byte_at, bytes4, check_sum, follow, four, num, number, when
+from Rattle.blocks.specs.Steps use and-both, number-inside, opened, some-same, when-false
+from Rattle.blocks.specs.Theorems use followed, four-cut
+from Rattle.outline.specs.Format use Found, at, behind, block, checked, closed, closes, front, head, holds, next, numbers, ours, sound, span_of, table, walk
+from Rattle.outline.specs.Steps use Good, Made, Placed, Sound, front-is, head-is, next-good, sound-is, table-from
+from Rattle.outline.specs.Writing use front-size
+from Rattle.outline.types use Block, End, Front, More, Next, Table
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
+from native.List use
+    drop, drop-drop, drop-take, get_or, get_or-take, length, length-append, length-drop, length-take, take, take-add, take_left, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the blocks
+
+-- In the file that was packed, what they stand for follows each other from a to z, without a gap.
+abbrev pub Chain : ℕ → List Block → ℕ → Type 0
+Chain a [] z = a ≡ z
+Chain a (b ∷ bs) z = (b.from ≡ a) × Chain (a + b.span) bs z
+
+-- In the packed file they stand one behind the other, between a and z, each with its list right before it.
+abbrev pub Ordered : ℕ → List Block → ℕ → Type 0
+Ordered a [] z = a ≤ z
+Ordered a (b ∷ bs) z = (a + b.list ≤ b.at) × Ordered (b.at + b.size) bs z
+
+abbrev pub Each : (Block → Type 0) → List Block → Type 0
+Each P [] = ⊤
+Each P (b ∷ bs) = P b × Each P bs
+
+pub record Sane (len : ℕ) (b : Block) : Type 0 where
+  pub some : 1 ≤ b.span
+  pub own : b.length ≤ b.span
+  pub alone : b.list ≡ 0 → b.span ≡ b.length
+  pub few : b.length ≤ 536870912
+  pub size : 5 ≤ b.size
+  pub packed : b.size ≤ b.length + 1048576
+  pub inside : b.at + b.size ≤ len
+  pub list : b.list ≤ 33554432
+  pub mib : b.mib ≤ 1048576
+
+pub record Walked (n from pos len : ℕ) (f : Found) : Type 0 where
+  pub chain : Chain from f.blocks n
+  pub ordered : Ordered pos f.blocks f.pos
+  pub within : f.pos ≤ len
+  pub sane : Each (Sane len) f.blocks
+
+behind-is : (d : List Block) (r : Option Found) (f : Found) → behind d r ≡ Some f → (g : Found) × (r ≡ Some g) × (record { blocks = d ++ g.blocks; pos = g.pos } ≡ f)
+unfolding behind
+behind-is d None f e = absurd (cc e)
+behind-is d (Some g) f e = (g, refl, some-same _ f e)
+
+pub walked : (n g from pos : ℕ) (l : List ℕ) (f : Found) → from ≤ n → pos ≤ length l → walk g n from pos l ≡ Some f → Walked n from pos (length l) f
+unfolding walk
+walked n zero from pos l f hn hp e = absurd (cc e)
+walked n (suc g) from pos l f hn hp e = go (next n from pos l) refl (walked n g) e
+  where
+    go : (x : Option Next) → next n from pos l ≡ x →
+        ((from pos : ℕ) (l : List ℕ) (f : Found) → from ≤ n → pos ≤ length l → walk g n from pos l ≡ Some f → Walked n from pos (length l) f) →
+        elim x [
+          | None ↦ None
+          | Some (End p) ↦ when (eqb from n) (Some (record { blocks = []; pos = p }))
+          | Some (More b) ↦ behind [ b ] (walk g n (from + b.span) (b.at + b.size) l)
+        ]
+          ≡ Some f → Walked n from pos (length l) f
+    go None is again e = absurd (cc e)
+    go (Some (End p)) is again e =
+        let good = next-good n from pos l (End p) hn hp is in
+        let end = opened _ _ f e in
+        subst (Walked n from pos (length l)) (some-same _ f end.1) (record { chain = (eqb-eq-true_iff from n).0 end.0; ordered = good.0; within = good.1; sane = tt })
+    go (Some (More b)) is again e =
+        let good : Placed b n from pos l = next-good n from pos l (More b) hn hp is in
+        let r = behind-is [ b ] (walk g n (from + b.span) (b.at + b.size) l) f e in
+        let w = again (from + b.span) (b.at + b.size) l r.0 good.ends good.inside r.1 in
+        subst (Walked n from pos (length l)) r.2
+          (record {
+            chain = (good.begins, w.chain);
+            ordered = (good.after, w.ordered);
+            within = w.within;
+            sane =
+              ( record {
+                some = good.some;
+                own = good.own;
+                alone = good.alone;
+                few = good.few;
+                size = good.size;
+                packed = good.packed;
+                inside = good.inside;
+                list = good.list;
+                mib = good.mib;
+              }
+              , w.sane );
+          })
+
+-- What an accepted file is made of.
+record Taken (l : List ℕ) (t : Table) : Type 0 where
+  n : ℕ
+  start : ℕ
+  f : Found
+  first : head l ≡ Some (n, start)
+  blocks : walk (length l) n 0 start l ≡ Some f
+  shut : closes (drop f.pos l) (checked f.blocks) ≡ true
+  same : record { n = n; blocks = f.blocks } ≡ t
+
+taken : (l : List ℕ) (t : Table) → table l ≡ Some t → Taken l t
+unfolding closed table
+taken l t e =
+    let h = followed (head l) (λ h. follow (walk (length l) h.0 0 h.1 l) (closed h.0 l)) t e in
+    let f = followed (walk (length l) h.0.0 0 h.0.1 l) (closed h.0.0 l) t h.2 in
+    let s = opened _ _ t f.2 in record { n = h.0.0; start = h.0.1; f = f.0; first = h.1; blocks = f.1; shut = s.0; same = some-same _ t s.1 }
+
+four-left : (w s : List ℕ) → closes w s ≡ true → length w ≡ 4
+four-left w s e = (eqb-eq-true_iff (length w) 4).0 (and-both _ _ e).0
+
+-- What an accepted table says.
+pub record Whole (l : List ℕ) (t : Table) : Type 0 where
+  -- The blocks stand for the whole file, each part of it exactly once, in order.
+  pub covers : Chain 0 t.blocks t.n
+  -- They stand in the packed file one behind the other, and only a 0 and a checksum of 4 bytes come after them.
+  pub start : ℕ
+  pub end : ℕ
+  pub ordered : Ordered start t.blocks end
+  pub last : end + 4 ≡ length l
+  -- Each stands for a byte at least, holds 512 MiB at most, lies inside the packed file, and takes 1 TiB of memory at most.
+  pub sane : Each (Sane (length l)) t.blocks
+
+pub accepted : (l : List ℕ) (t : Table) → table l ≡ Some t → Whole l t
+accepted l t e =
+    let s = taken l t e in
+    let f = s.f in
+    let w = walked s.n (length l) 0 s.start l f omega (head-is l s.n s.start s.first).2 s.blocks in
+    subst (Whole l) s.same
+      (record {
+        covers = w.chain;
+        start = s.start;
+        end = f.pos;
+        ordered = w.ordered;
+        last = omega (four-left (drop f.pos l) (checked f.blocks) s.shut, length-drop f.pos l, w.within);
+        sane = w.sane;
+      })
+
+-- What the blocks stand for in `file`, one after the other, is all of it.
+pub blocks_of : List ℕ → List Block → List ℕ
+blocks_of file [] = []
+blocks_of file (b ∷ bs) = take b.span (drop b.from file) ++ blocks_of file bs
+
+chained : (file : List ℕ) (a : ℕ) (bs : List Block) (z : ℕ) → Chain a bs z → (a ≤ z) × (blocks_of file bs ≡ take (z - a) (drop a file))
+unfolding blocks_of
+chained file a [] z e = (omega e, sym (ap (λ n. take n (drop a file)) (let e' : z - a ≡ 0 = omega e in e')))
+chained file a (b ∷ bs) z c =
+    let rest = chained file (a + b.span) bs z c.1 in
+    let size : b.span + (z - (a + b.span)) ≡ z - a = omega rest.0 in
+    ( omega rest.0
+    , ap (λ x. take b.span (drop x file) ++ blocks_of file bs) c.0 ∙ ap (λ x. take b.span (drop a file) ++ x) (rest.1 ∙ ap (take (z - (a + b.span))) (sym (drop-drop b.span a file)))
+        ∙ sym (take-add b.span (z - (a + b.span)) (drop a file)) ∙ ap (λ n. take n (drop a file)) size )
+
+pub covered : (l : List ℕ) (t : Table) (file : List ℕ) → table l ≡ Some t → length file ≡ t.n → blocks_of file t.blocks ≡ file
+covered l t file e long = (chained file 0 t.blocks t.n (accepted l t e).covers).1 ∙ take_of_length-le file (let e' : length file ≤ t.n - 0 = omega long in e')
+
+-- ---- a packed file that was cut
+
+-- A number that ends before the cut is the same without the cut.
+num-cut : (f s m : ℕ) (l : List ℕ) → (num f s (take m l)).used < length (take m l) → num f s (take m l) ≡ num f s l
+unfolding num
+num-cut zero s m l lt = refl
+num-cut (suc f) s zero l lt = absurd omega
+num-cut (suc f) s (suc m) [] lt = refl
+num-cut (suc f) s (suc m) (c ∷ l) lt = go (leb 128 c) lt (num-cut f (s + 7) m l)
+  where
+    go : (b : Bool) →
+        (cond {A = Num} b
+          (record { v = c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) (take m l)).v; used = 1 + (num f (s + 7) (take m l)).used })
+          (record { v = c % 128 * 2 ^ s % 18446744073709551616; used = 1 })).used < suc (length (take m l)) →
+        ((num f (s + 7) (take m l)).used < length (take m l) → num f (s + 7) (take m l) ≡ num f (s + 7) l) →
+        cond {A = Num} b
+          (record { v = c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) (take m l)).v; used = 1 + (num f (s + 7) (take m l)).used })
+          (record { v = c % 128 * 2 ^ s % 18446744073709551616; used = 1 })
+          ≡ cond {A = Num} b
+            (record { v = c % 128 * 2 ^ s % 18446744073709551616 + (num f (s + 7) l).v; used = 1 + (num f (s + 7) l).used })
+            (record { v = c % 128 * 2 ^ s % 18446744073709551616; used = 1 })
+    go true lt ih = ap (λ (r : Num). record { v = c % 128 * 2 ^ s % 18446744073709551616 + r.v; used = 1 + r.used }) (ih (omega lt))
+    go false lt ih = refl
+
+at-cut : (m i : ℕ) (l : List ℕ) → (at (take m l) i).1 < length (take m l) → at (take m l) i ≡ at l i
+at-cut m i l lt =
+    let d : drop i (take m l) ≡ take (m - i) (drop i l) = drop-take i m l in
+    let same : number (drop i (take m l)) ≡ number (drop i l) =
+          ap number d ∙ num-cut 10 0 (m - i) (drop i l) (subst (λ x. (number x).used < length x) d (omega (lt, length-drop i (take m l)))) in
+    ap (λ (x : Num). (x.v, i + x.used)) same
+
+-- So is the front of a block that ends before the cut.
+front-cut-as : (m : ℕ) (l : List ℕ) (a b c d : ℕ × ℕ) (z : Bool) → a ≡ at (take m l) 0 → b ≡ at (take m l) a.1 → c ≡ at (take m l) b.1 → d ≡ at (take m l) c.1 → eqb c.0 0 ≡ z →
+    cond z c.1 (d.1 + 4) < length (take m l) → Made a b c d (four (take m l) d.1) ≡ front l
+front-cut-as m l a b c d true ea eb ec ed ez few =
+    let pa = ap (λ (a : ℕ × ℕ). a.1) ea in
+    let pb = ap (λ (a : ℕ × ℕ). a.1) eb in
+    let pc = ap (λ (a : ℕ × ℕ). a.1) ec in
+    let d' = at l c.1 in
+    ap (λ z. cond {A = Front} z (record { size = a.0; mib = b.0; list = c.0; span = 0; mark = 0; used = c.1 }) (record { size = a.0; mib = b.0; list = c.0; span = d.0; mark = four (take m l) d.1; used = d.1 + 4 })) ez
+      ∙ sym (ap (λ z. cond {A = Front} z (record { size = a.0; mib = b.0; list = c.0; span = 0; mark = 0; used = c.1 }) (record { size = a.0; mib = b.0; list = c.0; span = d'.0; mark = four l d'.1; used = d'.1 + 4 })) ez)
+      ∙ sym
+        (front-is l a b c d' (four l d'.1) (sym (ea ∙ at-cut m 0 l (omega (pa, pb, pc, few)))) (sym (eb ∙ at-cut m a.1 l (omega (pa, pb, pc, few))))
+          (sym (ec ∙ at-cut m b.1 l (omega (pa, pb, pc, few)))) refl refl)
+front-cut-as m l a b c d false ea eb ec ed ez few =
+    let pa = ap (λ (a : ℕ × ℕ). a.1) ea in
+    let pb = ap (λ (a : ℕ × ℕ). a.1) eb in
+    let pc = ap (λ (a : ℕ × ℕ). a.1) ec in
+    let pd = ap (λ (a : ℕ × ℕ). a.1) ed in
+    sym
+      (front-is l a b c d (four (take m l) d.1) (sym (ea ∙ at-cut m 0 l (omega (pa, pb, pc, pd, few)))) (sym (eb ∙ at-cut m a.1 l (omega (pa, pb, pc, pd, few))))
+        (sym (ec ∙ at-cut m b.1 l (omega (pa, pb, pc, pd, few)))) (sym (ed ∙ at-cut m c.1 l (omega (pa, pb, pc, pd, few)))) (sym (four-cut m d.1 l (omega few))))
+
+used-as : (a b c d : ℕ × ℕ) (m : ℕ) (z : Bool) → eqb c.0 0 ≡ z → (Made a b c d m).used ≡ cond z c.1 (d.1 + 4)
+used-as a b c d m true e =
+    ap (λ z.
+      (cond {A = Front} z (record { size = a.0; mib = b.0; list = c.0; span = 0; mark = 0; used = c.1 }) (record { size = a.0; mib = b.0; list = c.0; span = d.0; mark = m; used = d.1 + 4 })).used) e
+used-as a b c d m false e =
+    ap (λ z.
+      (cond {A = Front} z (record { size = a.0; mib = b.0; list = c.0; span = 0; mark = 0; used = c.1 }) (record { size = a.0; mib = b.0; list = c.0; span = d.0; mark = m; used = d.1 + 4 })).used) e
+
+front-cut : (m : ℕ) (l : List ℕ) → (front (take m l)).used < length (take m l) → front (take m l) ≡ front l
+unfolding front
+front-cut m l lt =
+    let w = take m l in
+    let a = at w 0 in
+    let b = at w a.1 in
+    let c = at w b.1 in
+    let d = at w c.1 in
+    front-cut-as m l a b c d (eqb c.0 0) refl refl refl refl refl (omega (used-as a b c d (four w d.1) (eqb c.0 0) refl, lt))
+
+least_is : (a b : ℕ) → leb a b ≡ true → a ≤ b
+least_is a b e = (leb-eq-true_iff a b).0 e
+
+both_are : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+both_are a b x y = ap (λ a. a && b) x ∙ y
+
+-- With more behind it, a block that is there still is.
+sound-more : (f : Front) (left rest rest' : ℕ) → rest ≤ rest' → sound f left rest ≡ true → sound f left rest' ≡ true
+unfolding sound
+sound-more f left rest rest' more e =
+    let a = and-both _ _ e in
+    let b = and-both _ _ a.1 in
+    let c = and-both _ _ b.1 in
+    let x = least_is f.used rest b.0 in
+    let y = least_is f.list (rest - f.used) c.0 in
+    let z = least_is f.size (rest - f.used - f.list) c.1 in
+    both_are _ _ a.0
+      (both_are _ _ ((leb-eq-true_iff f.used rest').1 (omega (x, more)))
+        (both_are _ _ ((leb-eq-true_iff f.list (rest' - f.used)).1 (omega (x, y, more))) ((leb-eq-true_iff f.size (rest' - f.used - f.list)).1 (omega (x, y, z, more)))))
+
+block-more : (f : Front) (m : ℕ) (l : List ℕ) (from left place rest rest' : ℕ) (b : Block) → rest ≡ length (take m l) → rest ≤ rest' → block f (take m l) from left place rest ≡ Some b →
+    block f l from left place rest' ≡ Some b
+unfolding block
+block-more f m l from left place rest rest' b er more e =
+    let w = take m l in
+    let o = at w 0 in
+    let a = opened _ _ b e in
+    let c = and-both _ _ a.0 in
+    let four_there = least_is (o.1 + 4) rest c.0 in
+    let same : o ≡ at l 0 = at-cut m 0 l (omega (four_there, er)) in
+    let sum : four w o.1 ≡ four l o.1 = four-cut m o.1 l (omega (four_there, er)) in
+    let made : ℕ × ℕ → ℕ → Option Block =
+          λ o sum.
+            when (leb (o.1 + 4) rest' && holds f o.0 left)
+              (Some
+                (record { from = from; span = span_of f o.0; length = o.0; at = place; size = f.size; list = f.list; sum = sum; mark = f.mark; mib = f.mib })) in
+    ap (λ o. made o (four l o.1)) (sym same) ∙ ap (made o) (sym sum)
+      ∙ ap (λ b. when b (Some (record { from = from; span = span_of f o.0; length = o.0; at = place; size = f.size; list = f.list; sum = four w o.1; mark = f.mark; mib = f.mib })))
+        (both_are _ _ ((leb-eq-true_iff (o.1 + 4) rest').1 (omega (four_there, more))) c.1)
+      ∙ a.1
+
+abbrev Before : ℕ → Next → Type 0
+Before n (End p) = p < n
+Before n (More b) = ⊤
+
+-- What comes after the first test, with a front f.
+rest_of : ℕ → ℕ → ℕ → List ℕ → Front → Option Next
+rest_of n from pos l f =
+    cond (eqb f.size 0) (Some (End (pos + (at (drop pos l) 0).1)))
+      (when (sound f (n - from) (length l - pos))
+        (follow (block f (drop (pos + f.used + f.list) l) from (n - from) (pos + f.used + f.list) (length l - (pos + f.used + f.list))) (λ b. Some (More b))))
+
+rest-end : (n from pos : ℕ) (l : List ℕ) (f : Front) → f.size ≡ 0 → rest_of n from pos l f ≡ Some (End (pos + (at (drop pos l) 0).1))
+unfolding rest_of
+rest-end n from pos l f e =
+    ap (λ z.
+      cond z (Some (End (pos + (at (drop pos l) 0).1)))
+        (when (sound f (n - from) (length l - pos))
+          (follow (block f (drop (pos + f.used + f.list) l) from (n - from) (pos + f.used + f.list) (length l - (pos + f.used + f.list))) (λ b. Some (More b)))))
+      ((eqb-eq-true_iff f.size 0).1 e)
+
+rest-more : (n from pos : ℕ) (l : List ℕ) (f : Front) → eqb f.size 0 ≡ false →
+    rest_of n from pos l f
+      ≡ when (sound f (n - from) (length l - pos))
+        (follow (block f (drop (pos + f.used + f.list) l) from (n - from) (pos + f.used + f.list) (length l - (pos + f.used + f.list))) (λ b. Some (More b)))
+unfolding rest_of
+rest-more n from pos l f e =
+    ap (λ z.
+      cond z (Some (End (pos + (at (drop pos l) 0).1)))
+        (when (sound f (n - from) (length l - pos))
+          (follow (block f (drop (pos + f.used + f.list) l) from (n - from) (pos + f.used + f.list) (length l - (pos + f.used + f.list))) (λ b. Some (More b))))) e
+
+-- What stands at a place of a file that was cut stands there in the whole file, if it ends before the cut.
+rest-cut : (n from pos m : ℕ) (l : List ℕ) (x : Next) (z : Bool) → eqb (front (drop pos (take m l))).size 0 ≡ z → pos ≤ length (take m l) →
+    rest_of n from pos (take m l) (front (drop pos (take m l))) ≡ Some x → Before (length (take m l)) x → rest_of n from pos l (front (drop pos l)) ≡ Some x
+rest-cut n from pos m l x true ez hp e early =
+    let l' = take m l in
+    let w = drop pos l' in
+    let v = drop pos l in
+    let z : (front w).size ≡ 0 = (eqb-eq-true_iff (front w).size 0).0 ez in
+    let is : End (pos + (at w 0).1) ≡ x = some-same _ x (sym (rest-end n from pos l' (front w) z) ∙ e) in
+    let lt : pos + (at w 0).1 < length l' = subst (Before (length l')) (sym is) early in
+    let d : w ≡ take (m - pos) v = drop-take pos m l in
+    let same : at w 0 ≡ at v 0 = ap (λ w. at w 0) d ∙ at-cut (m - pos) 0 v (subst (λ w. (at w 0).1 < length w) d (omega (lt, length-drop pos l'))) in
+    let z' : (front v).size ≡ 0 = front-size v ∙ ap (λ (a : ℕ × ℕ). a.0) (sym same) ∙ sym (front-size w) ∙ z in
+    rest-end n from pos l (front v) z' ∙ ap (λ (a : ℕ × ℕ). Some (End (pos + a.1))) (sym same) ∙ ap (λ x. Some x) is
+rest-cut n from pos m l x false ez hp e early =
+    let l' = take m l in
+    let w = drop pos l' in
+    let v = drop pos l in
+    let f = front w in
+    let place = pos + f.used + f.list in
+    let a = opened _ _ x (sym (rest-more n from pos l' f ez) ∙ e) in
+    let r = followed _ _ x a.1 in
+    let s = sound-is f (n - from) (length l' - pos) a.0 in
+    let d : w ≡ take (m - pos) v = drop-take pos m l in
+    let longer : length l' ≤ length l = omega (length-take m l) in
+    let same : f ≡ front v = ap front d ∙ front-cut (m - pos) v (subst (λ w. (front w).used < length w) d (omega (s.fits, s.size, length-drop pos l'))) in
+    let ez' : eqb (front v).size 0 ≡ false = ap (λ (f : Front). eqb f.size 0) (sym same) ∙ ez in
+    let d' : drop place l' ≡ take (m - place) (drop place l) = drop-take place m l in
+    let there : block f (drop place l) from (n - from) place (length l - place) ≡ Some r.0 =
+          block-more f (m - place) (drop place l) from (n - from) place (length l' - place) (length l - place) r.0 (sym (length-drop place l') ∙ ap length d') (omega longer)
+            (ap (λ w. block f w from (n - from) place (length l' - place)) (sym d') ∙ r.1) in
+    rest-more n from pos l (front v) ez'
+      ∙ ap (λ (f : Front).
+          when (sound f (n - from) (length l - pos))
+            (follow (block f (drop (pos + f.used + f.list) l) from (n - from) (pos + f.used + f.list) (length l - (pos + f.used + f.list))) (λ b. Some (More b)))) (sym same)
+      ∙ ap (λ b. when b (follow (block f (drop place l) from (n - from) place (length l - place)) (λ b. Some (More b))))
+        (sound-more f (n - from) (length l' - pos) (length l - pos) (omega longer) a.0)
+      ∙ ap (λ b. follow b (λ b. Some (More b))) there ∙ r.2
+
+next-cut : (n from pos m : ℕ) (l : List ℕ) (x : Next) → pos ≤ length (take m l) → next n from pos (take m l) ≡ Some x → Before (length (take m l)) x → next n from pos l ≡ Some x
+unfolding next rest_of
+next-cut n from pos m l x hp e early =
+    let l' = take m l in
+    let a = opened _ _ x e in
+    let five = least_is 5 (length l' - pos) a.0 in
+    ap (λ b. when b (rest_of n from pos l (front (drop pos l)))) ((leb-eq-true_iff 5 (length l - pos)).1 (omega (five, length-take m l)))
+      ∙ rest-cut n from pos m l x (eqb (front (drop pos l')).size 0) refl hp a.1 early
+
+ordered-le : (a : ℕ) (bs : List Block) (z : ℕ) → Ordered a bs z → a ≤ z
+ordered-le a [] z e = e
+ordered-le a (b ∷ bs) z o = omega (o.0, ordered-le (b.at + b.size) bs z o.1)
+
+walk-cut : (n g g' from pos m : ℕ) (l : List ℕ) (f : Found) → g ≤ g' → from ≤ n → pos ≤ length (take m l) → walk g n from pos (take m l) ≡ Some f → f.pos < length (take m l) →
+    walk g' n from pos l ≡ Some f
+unfolding behind walk
+walk-cut n zero g' from pos m l f hg hn hp e early = absurd (cc e)
+walk-cut n (suc g) zero from pos m l f hg hn hp e early = absurd (omega hg)
+walk-cut n (suc g) (suc g') from pos m l f hg hn hp e early = go (next n from pos (take m l)) refl (walk-cut n g g') e
+  where
+    onward : (g : ℕ) (l : List ℕ) → Option Next → Option Found
+    onward g l x =
+        elim x [
+          | None ↦ None
+          | Some (End p) ↦ when (eqb from n) (Some (record { blocks = []; pos = p }))
+          | Some (More b) ↦ behind [ b ] (walk g n (from + b.span) (b.at + b.size) l)
+        ]
+    go : (x : Option Next) → next n from pos (take m l) ≡ x →
+        ((from pos m : ℕ) (l : List ℕ) (f : Found) → g ≤ g' → from ≤ n → pos ≤ length (take m l) → walk g n from pos (take m l) ≡ Some f → f.pos < length (take m l) → walk g' n from pos l ≡ Some f) →
+        onward g (take m l) x ≡ Some f → onward g' l (next n from pos l) ≡ Some f
+    go None is again e = absurd (cc e)
+    go (Some (End p)) is again e =
+        let end = opened _ _ f e in
+        let at_p : p ≡ f.pos = ap (λ (f : Found). f.pos) (some-same _ f end.1) in ap (onward g' l) (next-cut n from pos m l (End p) hp is (omega (at_p, early))) ∙ e
+    go (Some (More b)) is again e =
+        let good : Placed b n from pos (take m l) = next-good n from pos (take m l) (More b) hn hp is in
+        let r = behind-is [ b ] (walk g n (from + b.span) (b.at + b.size) (take m l)) f e in
+        let before : r.0.pos < length (take m l) = omega (ap (λ (f : Found). f.pos) r.2, early) in
+        let rest = again (from + b.span) (b.at + b.size) m l r.0 (omega hg) good.ends good.inside r.1 before in
+        ap (onward g' l) (next-cut n from pos m l (More b) hp is tt) ∙ ap (behind [ b ]) rest ∙ ap (λ f. Some f) r.2
+
+head-cut : (m : ℕ) (l : List ℕ) (n start : ℕ) → head (take m l) ≡ Some (n, start) → start < length (take m l) → head l ≡ Some (n, start)
+unfolding head
+head-cut m l n start e lt =
+    let w = take m l in
+    let one = opened _ _ (n, start) e in
+    let two = opened _ _ (n, start) one.1 in
+    let is : at w 4 ≡ (n, start) = some-same _ (n, start) two.1 in
+    let long : 4 ≤ length w = least_is 4 (length w) (and-both _ _ one.0).0 in
+    let lm = length-take m l in
+    let same : at w 4 ≡ at l 4 = at-cut m 4 l (omega (ap (λ (a : ℕ × ℕ). a.1) is, lt)) in
+    let mine : ours l ≡ ours w =
+          ap (λ b. b && (eqb (byte_at l 0) 70 && (eqb (byte_at l 1) 83 && (eqb (byte_at l 2) 84 && eqb (byte_at l 3) 66))))
+            ((leb-eq-true_iff 4 (length l)).1 (omega (long, lm)) ∙ sym ((leb-eq-true_iff 4 (length w)).1 long))
+            ∙ sym
+              (rw (get_or-take m l 0 0 (omega (long, lm)), get_or-take m l 1 0 (omega (long, lm)), get_or-take m l 2 0 (omega (long, lm)), get_or-take m l 3 0 (omega (long, lm)))
+                refl) in
+    ap (λ b. when b (when (leb 1 (at l 4).0 && ltb (at l 4).0 9223372036854775808) (Some (at l 4)))) (mine ∙ one.0)
+      ∙ ap (λ (a : ℕ × ℕ). when (leb 1 a.0 && ltb a.0 9223372036854775808) (Some a)) (sym same) ∙ one.1
+
+-- If a cut file is accepted, the whole one isn't.
+pub one-end : (m : ℕ) (l : List ℕ) (t : Table) → m < length l → table (take m l) ≡ Some t → table l ≡ None
+unfolding closed
+one-end m l t lt e =
+    let l' = take m l in
+    let s = taken l' t e in
+    let f = s.f in
+    let start = (head-is l' s.n s.start s.first).2 in
+    let w = walked s.n (length l') 0 s.start l' f omega start s.blocks in
+    let end : f.pos + 4 ≡ length l' = omega (four-left (drop f.pos l') (checked f.blocks) s.shut, length-drop f.pos l', w.within) in
+    let before = ordered-le s.start f.blocks f.pos w.ordered in
+    let lm = length-take m l in
+    let more : length (drop f.pos l) ≡ 4 → ⊥ = λ e. omega (e, length-drop f.pos l, end, lm, lt) in
+    table-from l s.n s.start (Some f) (head-cut m l s.n s.start s.first (omega (before, end))) (walk-cut s.n (length l') (length l) 0 s.start m l f (omega lm) omega start s.blocks (omega end))
+      ∙ when-false (closes (drop f.pos l) (checked f.blocks)) (Some (record { n = s.n; blocks = f.blocks }))
+        (ap (λ b. b && eqb (four (drop f.pos l) 0) (check_sum (checked f.blocks))) ((eqb-eq-false_iff (length (drop f.pos l)) 4).1 more))
+
+-- So whatever is cut off the end, the rest is refused, and so is whatever stands behind the end.
+pub cut-refused : (m : ℕ) (l : List ℕ) (t : Table) → table l ≡ Some t → m < length l → table (take m l) ≡ None
+cut-refused m l t e lt = go (table (take m l)) refl
+  where
+    go : (x : Option Table) → table (take m l) ≡ x → x ≡ None
+    go None is = refl
+    go (Some t') is = absurd (let bad : Some t ≡ None = sym e ∙ one-end m l t' lt is in cc bad)
+
+pub longer-refused : (l more : List ℕ) (t : Table) → table l ≡ Some t → 0 < length more → table (l ++ more) ≡ None
+longer-refused l more t e lt = one-end (length l) (l ++ more) t (omega (length-append l more, lt)) (ap table (take_left l more) ∙ e)
+
+-- ---- what the last checksum covers
+
+-- What a table says of each block: its checksum, the memory it takes, how much it stands for if there are copies in that, and the checksum of their list.
+abbrev pub sum_list : List Block → List ℕ
+sum_list [] = []
+sum_list (b ∷ bs) = b.sum ∷ sum_list bs
+
+abbrev pub mib_list : List Block → List ℕ
+mib_list [] = []
+mib_list (b ∷ bs) = b.mib ∷ mib_list bs
+
+abbrev pub span_list : List Block → List ℕ
+span_list [] = []
+span_list (b ∷ bs) = cond (eqb b.list 0) 0 (b.span % 4294967296) ∷ span_list bs
+
+abbrev pub mark_list : List Block → List ℕ
+mark_list [] = []
+mark_list (b ∷ bs) = b.mark ∷ mark_list bs
+
+four-same : (x y : ℕ) (r s : List ℕ) → bytes4 x ++ r ≡ bytes4 y ++ s → (x ≡ y) × (r ≡ s)
+four-same x y r s e =
+    let a : x % 256 ≡ y % 256 = ap (λ l. get_or l 0 0) e in
+    let b : x / 256 % 256 ≡ y / 256 % 256 = ap (λ l. get_or l 1 0) e in
+    let c : x / 65536 % 256 ≡ y / 65536 % 256 = ap (λ l. get_or l 2 0) e in
+    let d : x / 16777216 ≡ y / 16777216 = ap (λ l. get_or l 3 0) e in (omega (a, b, c, d), ap (drop 4) e)
+
+numbers-same : (a b : Block) (r s : List ℕ) → numbers a ++ r ≡ numbers b ++ s →
+    (a.sum ≡ b.sum) × (a.mib ≡ b.mib) × (cond (eqb a.list 0) 0 (a.span % 4294967296) ≡ cond (eqb b.list 0) 0 (b.span % 4294967296)) × (a.mark ≡ b.mark) × (r ≡ s)
+numbers-same a b r s e =
+    let S : Block → ℕ = λ b. cond (eqb b.list 0) 0 (b.span % 4294967296) in
+    let one = four-same a.sum b.sum (bytes4 a.mib ++ (bytes4 (S a) ++ (bytes4 a.mark ++ r))) (bytes4 b.mib ++ (bytes4 (S b) ++ (bytes4 b.mark ++ s))) e in
+    let two = four-same a.mib b.mib (bytes4 (S a) ++ (bytes4 a.mark ++ r)) (bytes4 (S b) ++ (bytes4 b.mark ++ s)) one.1 in
+    let three = four-same (S a) (S b) (bytes4 a.mark ++ r) (bytes4 b.mark ++ s) two.1 in
+    let last = four-same a.mark b.mark r s three.1 in (one.0, two.0, three.0, last.0, last.1)
+
+-- If the checked bytes of two tables are the same, so are all these numbers. So no other number can stand in an accepted file unless the last checksum is made of other bytes.
+pub numbers-held : (a b : List Block) → checked a ≡ checked b → (sum_list a ≡ sum_list b) × (mib_list a ≡ mib_list b) × (span_list a ≡ span_list b) × (mark_list a ≡ mark_list b)
+unfolding checked
+numbers-held [] [] e = (refl, refl, refl, refl)
+numbers-held [] (y ∷ b) e = absurd (cc e)
+numbers-held (x ∷ a) [] e = absurd (cc e)
+numbers-held (x ∷ a) (y ∷ b) e =
+    let one = numbers-same x y (checked a) (checked b) e in
+    let more = numbers-held a b one.4 in
+    ( ap (λ n. n ∷ sum_list a) one.0 ∙ ap (λ l. y.sum ∷ l) more.0
+    , ap (λ n. n ∷ mib_list a) one.1 ∙ ap (λ l. y.mib ∷ l) more.1
+    , ap (λ n. n ∷ span_list a) one.2 ∙ ap (λ l. cond (eqb y.list 0) 0 (y.span % 4294967296) ∷ l) more.2
+    , ap (λ n. n ∷ mark_list a) one.3 ∙ ap (λ l. y.mark ∷ l) more.3 )

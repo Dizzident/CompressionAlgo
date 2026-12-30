@@ -1,25 +1,17 @@
 -- Rows of bits: `bi_run` of prototype/fast/bitcm.h, as what it knows after each bit.
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
-from Rattle.bitmaps.types use MASKS, RATES, Rows, STIRS, curves-SQUASH
-from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
-from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+use Rattle.around.specs as around
+from Rattle.bitmaps.types use Rows
 from Rattle.coder64.specs use full-range
 from Rattle.steps.specs use Asked, Takes, Telling, asked-append, asked-length, digits, final, final-append, made, made-holds, stream, telling-asks, telling-first, telling-next, there_and_back, write-short, written
-from RattleGenerated.Prelude use None, Option, Some, ⊤, bit_and, drop, take, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌
-from RattleIeee.Arithmetic use add, mul, mul_add
-from RattleIeee.Convert use of_int
-from RattleIeee.Float use Float, binary32, canonicalize
-from RattleIntegers.Integer use floor_div, ltb_ℤ, neg_ℤ, positive_part
+from RattleGenerated.Prelude use None, Option, Some, ⊤
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb
 from native.List use get_elem?, get_or, length, length-append, length-set, replicate, set
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Logic use ◌≢◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-abbrev pub float : ℕ → Float
-float bits = canonicalize (to_f32 bits)
 
 abbrev pub seen : List ℕ → ℕ → ℕ → ℕ
 seen out back m = cond (ltb (length out + m) back) 0 (get_or out (length out + m - back) 0)
@@ -36,128 +28,7 @@ above out l =
     [ row out (l + 2), row out (l * 2 + 2), row out (l * 3 + 2), row out (l * 4 + 2), row out (l * 5 + 2), row out (l * 6 + 2), row out (l * 7 + 2),
       row out (l * 8 + 2), row out (l * 9 + 2) ]
 
--- Whether the bits around a byte are all like the one before it.
-abbrev pub is_plain : ℕ → List ℕ → Bool
-is_plain bits above =
-    let one = get_or above 0 0 / 4096 % 65536 in
-    let two = get_or above 1 0 / 16384 % 4096 in
-    cond (eqb (bits % 2) 1) (eqb (bits % 64) 63 && (eqb one 65535 && eqb two 4095)) (eqb (bits % 64) 0 && (eqb one 0 && eqb two 0))
-
-abbrev pub moved : List ℕ → ℕ → ℕ → ℕ
-moved above r k = get_or above r 0 / 2 ^ (8 - k) % 4294967296
-
--- The rows where the next bit is the k-th of its byte: its column is where the masks want it.
-abbrev pub view : ℕ → List ℕ → ℕ → List ℕ
-view bits above k =
-    [ bits * 65536, moved above 0 k, moved above 1 k, moved above 2 k, moved above 3 k, moved above 4 k, moved above 5 k, moved above 6 k, moved above 7 k,
-      moved above 8 k ]
-
--- The pattern of neighborhood j, stirred, from the first r rows.
-unfoldable pub stirred : List ℕ → ℕ → ℕ → ℕ
-stirred v j zero = 0
-stirred v j (suc r) = (stirred v j r + bit_and (get_or v r 0) (get_or MASKS (j * 10 + r) 0) * get_or STIRS r 0 % 4294967296) % 4294967296
-
-abbrev pub place : List ℕ → ℕ → ℕ
-place v j = stirred v j 10 / 65536
-
-abbrev pub places : List ℕ → List ℕ
-places v = [ place v 0, place v 1, place v 2, place v 3, place v 4, place v 5, place v 6 ]
-
--- The eight nearest bits.
-abbrev pub near : List ℕ → ℕ
-near v = get_or v 0 0 / 65536 % 8 + get_or v 1 0 / 8192 % 16 * 8 + get_or v 2 0 / 32768 % 2 * 128
-
--- ---- the chance of a bit
-
-abbrev pub whole : ℤ → Float
-whole d = of_int binary32 d
-
--- 2 ^ -23, 0.25, 256 ln 2, and 0.008 ln 2 / 4096.
-abbrev pub TINY : Float
-TINY = float 872415232
-
-abbrev pub QUARTER : Float
-QUARTER = float 1048576000
-
-abbrev pub FACTOR : Float
-FACTOR = float 1127313944
-
-abbrev pub SPEED : Float
-SPEED = float 901100626
-
--- About the logarithm of how many times as likely a 1 is as a 0. o is the chance, of 65536.
-unfoldable pub pull : ℕ → Float
-pull o = mul binary32 (whole (pos (of_f32 (whole (pos (2 * o + 1)))) -ℤ pos (of_f32 (whole (pos (131071 - 2 * o)))))) TINY
-
-abbrev pub spot : List ℕ → ℕ → ℕ
-spot at j = j * 65536 + get_or at j 0
-
-abbrev pub weight : List Float → ℕ → ℕ → Float
-weight w near j = get_or w (near * 8 + j) QUARTER
-
-abbrev pub term : List ℕ → List Float → List ℕ → ℕ → ℕ → Float
-term t w at near j = mul binary32 (weight w near j) (pull (get_or t (spot at j) 0 / 65536))
-
-abbrev pub bound : ℤ → ℕ
-bound x = cond (ltb_ℤ (pos 2047) x) 4095 (cond (ltb_ℤ x (neg_ℤ (pos 2047))) 1 (positive_part (x +ℤ pos 2048)))
-
-abbrev pub chance_in : ℤ → ℕ
-chance_in p = cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p))
-
-abbrev pub plus : Float → Float → Float
-plus = add binary32
-
-unfoldable pub mixed : List ℕ → List Float → List ℕ → ℕ → ℕ
-mixed t w at near =
-    let a = plus (plus (term t w at near 0) (term t w at near 4)) (plus (term t w at near 2) (term t w at near 6)) in
-    let b = plus (plus (term t w at near 1) (term t w at near 5)) (plus (term t w at near 3) (mul binary32 (weight w near 7) QUARTER)) in
-    chance_in (get_or curves-SQUASH (bound (float_as_signed 32 (mul binary32 (plus a b) FACTOR))) (pos 0))
-
--- ---- what a bit teaches
-
-abbrev pub at_most : ℕ → ℕ → ℕ
-at_most most v = cond (ltb most v) most v
-
-abbrev pub within : ℤ → ℕ
-within o = cond (ltb_ℤ o (pos 40)) 40 (cond (ltb_ℤ (pos 65495) o) 65495 (positive_part o))
-
--- A chance and how often it was used, after a bit.
-abbrev pub nudged : ℕ → Bool → ℕ
-nudged v bit =
-    let used = at_most 30 (v % 65536) in
-    let o = pos (v / 65536) in
-    within (o +ℤ floor_div (((cond bit (pos 65535) (pos 0) -ℤ o) *ℤ pos (get_or RATES used 0)) +ℤ pos 16384) 32768) * 65536 + cond (ltb used 30) (used + 1) 30
-
--- After the first j neighborhoods have learned.
-unfoldable pub chances : List ℕ → List ℕ → Bool → ℕ → List ℕ
-chances t at bit zero = t
-chances t at bit (suc j) = set (chances t at bit j) (spot at j) (nudged (get_or (chances t at bit j) (spot at j) 0) bit)
-
-unfoldable pub weights : List ℕ → List Float → List ℕ → ℕ → Bool → Float → ℕ → List Float
-weights t w at near bit e zero = w
-weights t w at near bit e (suc j) =
-    set (weights t w at near bit e j) (near * 8 + j)
-      (mul_add binary32 (pull (get_or (chances t at bit j) (spot at j) 0 / 65536)) e (weight (weights t w at near bit e j) near j))
-
-abbrev pub last_weight : List Float → ℕ → Float → List Float
-last_weight w near e = set w (near * 8 + 7) (mul_add binary32 QUARTER e (weight w near 7))
-
-pub chances-length : (t at : List ℕ) (bit : Bool) (j : ℕ) → length (chances t at bit j) ≡ length t
-unfolding chances
-chances-length t at bit zero = refl
-chances-length t at bit (suc j) =
-    length-set (chances t at bit j) (spot at j) (nudged (get_or (chances t at bit j) (spot at j) 0) bit) ∙ chances-length t at bit j
-
-pub weights-length : (t : List ℕ) (w : List Float) (at : List ℕ) (near : ℕ) (bit : Bool) (e : Float) (j : ℕ) → length (weights t w at near bit e j) ≡ length w
-unfolding weights
-weights-length t w at near bit e zero = refl
-weights-length t w at near bit e (suc j) =
-    length-set (weights t w at near bit e j) (near * 8 + j)
-        (mul_add binary32 (pull (get_or (chances t at bit j) (spot at j) 0 / 65536)) e (weight (weights t w at near bit e j) near j))
-      ∙ weights-length t w at near bit e j
-
-abbrev pub error : ℕ → Bool → Float
-error p bit = mul binary32 (whole (cond bit (pos 4096) (pos 0) -ℤ pos p)) SPEED
+-- ---- plain bytes
 
 abbrev pub eased : ℕ → Bool → ℕ
 eased s bit = cond bit (s + (65535 - s) / 64) (s - s / 64)
@@ -169,8 +40,7 @@ chance_of s = cond (ltb (s / 16) 1) 1 (s / 16)
 
 unfoldable pub looked : Rows → Rows
 looked it =
-    let v = view it.bits it.above it.k in
-    record it { at = places v; near = near v; p = mixed it.t it.w (places v) (near v) }
+    let k = around.look it.m (around.view it.bits it.above it.k) in record it { look = k; p = k.p }
 
 abbrev pub with_byte : Rows → ℕ → List ℕ → Bool → Rows
 with_byte it bits above ask = record it { bits = bits; above = above; k = 0; ask = ask }
@@ -179,7 +49,7 @@ unfoldable pub begun : Rows → Rows
 begun it =
     let bits = beside it.out in
     let rows = above it.out it.l in
-    let ask = is_plain bits rows in
+    let ask = around.is_plain bits rows in
     let now = with_byte it bits rows ask in
     cond ask (record now { p = chance_of (get_or it.plain (bits % 2) 0) }) (looked now)
 
@@ -189,16 +59,10 @@ ended it b = begun (record it { out = it.out ++ [ b ]; left = it.left - 1 })
 abbrev pub num : Bool → ℕ
 num b = cond b 1 0
 
--- The weights of the last inputs, which are always the same, start at 0.
-unfoldable pub first_weights : ℕ → List Float
-first_weights zero = replicate 2048 (float 1043207291)
-first_weights (suc j) = set (first_weights j) (j * 8 + 7) (float 0)
-
 abbrev pub blank : ℕ → ℕ → Rows
 blank l n =
     record {
-      l = l; left = n; out = []; t = replicate 458752 2147483648; w = first_weights 256; plain = [ 60000, 60000 ]; bits = 0; above = replicate 9 0;
-      ask = false; k = 0; at = replicate 7 0; near = 0; p = 0;
+      l = l; left = n; out = []; m = around.fresh n; plain = [ 60000, 60000 ]; bits = 0; above = replicate 9 0; ask = false; k = 0; look = around.blind; p = 0;
     }
 
 unfoldable pub start : ℕ → ℕ → Rows
@@ -220,9 +84,8 @@ answered it b =
 -- After one of a byte's own bits.
 abbrev pub learned : Rows → Bool → Rows
 learned it b =
-    let e = error (min it.p 4095) b in
     let bits = (it.bits * 2 + num b) % 65536 in
-    let now = record it { t = chances it.t it.at b 7; w = last_weight (weights it.t it.w it.at it.near b e 7) it.near e; bits = bits } in
+    let now = record it { m = around.learn it.m it.look b; bits = bits } in
     cond (leb 7 it.k) (ended now (bits % 256)) (looked (record now { k = it.k + 1 }))
 
 unfoldable pub after : Rows → Bool → Rows
@@ -237,7 +100,7 @@ asks-below it p e = go (eqb it.left 0) e
 
 begun-left : (it : Rows) → left (begun it) ≤ it.left * 9
 unfolding begun looked
-begun-left it = go (is_plain (beside it.out) (above it.out it.l))
+begun-left it = go (around.is_plain (beside it.out) (above it.out it.l))
   where
     now : Bool → Rows
     now ask = with_byte it (beside it.out) (above it.out it.l) ask
@@ -269,8 +132,7 @@ after-less it p b e = split it.ask b (leb 7 it.k) refl refl
     bits b = (it.bits * 2 + num b) % 65536
     taught : Bool → Rows
     taught b =
-        let e = error (min it.p 4095) b in
-        record it { t = chances it.t it.at b 7; w = last_weight (weights it.t it.w it.at it.near b e 7) it.near e; bits = bits b }
+        record it { m = around.learn it.m it.look b; bits = bits b }
     split : (ask b last : Bool) → it.ask ≡ ask → leb 7 it.k ≡ last →
         left (cond ask (cond b (ended (asked b) (cond (eqb i 1) 255 0)) (looked (record (asked b) { ask = false })))
           (cond last (ended (taught b) (bits b % 256)) (looked (record (taught b) { k = it.k + 1 })))) < cond ask (it.left * 9) (it.left * 9 - (min it.k 7 + 1))
@@ -300,7 +162,7 @@ looked-same it = (refl, refl, refl)
 
 begun-same : (it : Rows) → Same (begun it) it
 unfolding begun looked Same
-begun-same it = go (is_plain (beside it.out) (above it.out it.l))
+begun-same it = go (around.is_plain (beside it.out) (above it.out it.l))
   where
     now : Bool → Rows
     now ask = with_byte it (beside it.out) (above it.out it.l) ask
@@ -331,8 +193,7 @@ enough-keeps n it p b e h = go it.ask b (leb 7 it.k)
     bits b = (it.bits * 2 + num b) % 65536
     taught : Bool → Rows
     taught b =
-        let e = error (min it.p 4095) b in
-        record it { t = chances it.t it.at b 7; w = last_weight (weights it.t it.w it.at it.near b e 7) it.near e; bits = bits b }
+        record it { m = around.learn it.m it.look b; bits = bits b }
     go : (ask b last : Bool) →
         Enough n (cond ask (cond b (ended (asked b) (cond (eqb i 1) 255 0)) (looked (record (asked b) { ask = false })))
           (cond last (ended (taught b) (bits b % 256)) (looked (record (taught b) { k = it.k + 1 }))))
@@ -383,7 +244,7 @@ coded l d = written asks after (start l (length d)) (bits_of (start l (length d)
 
 begun-first : (it : Rows) → (begun it).k ≡ 0
 unfolding begun looked
-begun-first it = go (is_plain (beside it.out) (above it.out it.l))
+begun-first it = go (around.is_plain (beside it.out) (above it.out it.l))
   where
     now : Bool → Rows
     now ask = with_byte it (beside it.out) (above it.out it.l) ask
@@ -408,8 +269,7 @@ Going it k bits s = (s.ask ≡ false) × (s.left ≡ it.left) × (s.out ≡ it.o
 
 taught : Rows → Bool → Rows
 taught it b =
-    let e = error (min it.p 4095) b in
-    record it { t = chances it.t it.at b 7; w = last_weight (weights it.t it.w it.at it.near b e 7) it.near e; bits = (it.bits * 2 + num b) % 65536 }
+    record it { m = around.learn it.m it.look b; bits = (it.bits * 2 + num b) % 65536 }
 
 one-bit : (it : Rows) (b : Bool) → it.ask ≡ false → it.k < 7 → Going it (it.k + 1) ((it.bits * 2 + num b) % 65536) (after it b)
 unfolding after Going looked taught

@@ -1,0 +1,456 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers in text that come near to what is expected of them: `prototype/fast/near.h`. A ship's track goes on as "24.621099, 24.621117, 24.621134".
+//! Nobody can foretell such a number as a whole, but its first digits are all but certain, and the others lie around those of the last row's number,
+//! or of that and the last step, or of what a companion says: another number of the row, which the packer has found and tells. So a digit's context
+//! is the digit that stands there in the expected number, the size of the next one, and whether what has come so far is more than expected, or less.
+//!
+//! Numbers are known by which of their row they are. Of each there are three texts of what is expected: the last number again, that with the step, and
+//! by its companion. The texts are kept with their last digit first. Numbers with a sign are kept modulo 2^64.
+
+use digits::TEN;
+use lists::{at64, at8, put64, put8};
+
+/// By number of the row: the last one without its point, what it was more than the one before, and what the companion says; how many digits stood
+/// after the point, and all; whether one was there (1), and a step, too (2). And for each text: how many of the last digits were wrong of late, in
+/// quarters; its length; whether it is negative; and its 32 bytes.
+#[derive(Drop, Clone)]
+pub struct Columns {
+    pub last: Vec<u64>,
+    pub step: Vec<u64>,
+    pub want: Vec<u64>,
+    pub dec: Vec<u8>,
+    pub len: Vec<u8>,
+    pub known: Vec<u8>,
+    pub err: Vec<u8>,
+    pub size: Vec<u8>,
+    pub sign: Vec<u8>,
+    pub text: Vec<u8>,
+}
+
+/// The number that is being read, and the place in the row.
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub inside: bool,
+    pub neg: bool,
+    pub v: u64,
+    pub digits: u32,
+    pub dot: u32, // digits after the point, plus 1, or 0
+    pub at: usize, // bytes of it
+    pub n: usize,  // numbers in this row so far
+    pub before: u8, // the last byte that was no part of a number
+    pub more0: u8, // how much more it is so far than each text says: 4 and that, from 1 to 7, or 103 if it has another number of digits
+    pub more1: u8,
+    pub more2: u8,
+}
+
+/// How each number of a row follows another: it rises by as much (1), in the same proportion (2), is the same (3), or the same as the last row's (4).
+#[derive(Drop, Clone)]
+pub struct Mates {
+    pub count: usize,
+    pub stop: u8, // the byte that ends a row
+    pub how: Vec<u8>,
+    pub by: Vec<u8>,
+}
+
+/// With the two contexts for the next byte, or 0: by the number's place in the row, with the step; and by how precise the best text is.
+#[derive(Drop, Clone)]
+pub struct Nearby {
+    pub columns: Columns,
+    pub reading: Reading,
+    pub mates: Mates,
+    pub one: u32,
+    pub two: u32,
+}
+
+pub fn unread() -> Reading
+    ensures { result ≡ specs.unread }
+{
+    Reading { inside: false, neg: false, v: 0, digits: 0, dot: 0, at: 0, n: 0, before: 0, more0: 4, more1: 4, more2: 4 }
+}
+
+fn columns(n: usize) -> Columns
+    requires { n ≤ 256 }
+    ensures { result ≡ specs.columns n }
+{
+    Columns {
+        last: vec![0; n], step: vec![0; n], want: vec![0; n], dec: vec![0; n], len: vec![0; n], known: vec![0; n], err: vec![0; 3 * n],
+        size: vec![0; 3 * n], sign: vec![0; 3 * n], text: vec![0; 96 * n],
+    }
+}
+
+/// Where no number is told by those before.
+pub fn none() -> Nearby
+    ensures { result ≡ specs.none }
+{
+    Nearby { columns: columns(0), reading: unread(), mates: Mates { count: 0, stop: 0, how: Vec::new(), by: Vec::new() }, one: 0, two: 0 }
+}
+
+pub fn fresh(mates: Mates) -> Nearby
+    ensures { result ≡ specs.fresh mates }
+{
+    Nearby { columns: columns(256), reading: unread(), mates, one: 0, two: 0 }
+}
+
+/// At a place that needn't be the begin of a row.
+pub fn begin(m: &mut Nearby)
+    ensures { m.new ≡ specs.begin m.old }
+{
+    m.reading = unread();
+    m.one = 0;
+    m.two = 0;
+}
+
+// ---- numbers with a sign, modulo 2^64
+
+fn under(x: u64) -> bool
+    ensures { result ≡ specs.under x }
+{
+    x >= 9223372036854775808
+}
+
+fn size_of(x: u64) -> u64
+    ensures { result ≡ specs.size_of x }
+{
+    if under(x) { 0u64.wrapping_sub(x) } else { x }
+}
+
+fn signed(x: u64, neg: bool) -> u64
+    ensures { result ≡ specs.signed x neg }
+{
+    if neg { 0u64.wrapping_sub(x) } else { x }
+}
+
+/// A difference in quarters of digits: 0 for 0, 4 for 1, 5 from 2 on, 6 from 5 on, 8 for 10.
+fn quarters(x: u64) -> u8
+    ensures value { result ≡ specs.quarters x }
+    ensures small { result ≤ 86 }
+{
+    let mut u = size_of(x);
+    if u == 0 {
+        return 0;
+    }
+    let mut k: u8 = 0;
+    for i in 0..20usize {
+        if u >= 10 {
+            u /= 10;
+            k += 4;
+        }
+    }
+    k + 4 + if u >= 5 { 2 } else if u >= 2 { 1 } else { 0 }
+}
+
+/// x with `to` digits after the point, not `from`.
+fn scaled(x: u64, from: u8, to: u8) -> u64
+    ensures { result ≡ specs.scaled x from to }
+{
+    if to >= from {
+        return x.wrapping_mul(at64(&TEN, (to - from) as usize));
+    }
+    let ten = at64(&TEN, (from - to) as usize);
+    signed(if ten > 0 { size_of(x) / ten } else { 0 }, under(x))
+}
+
+// ---- what is expected
+
+/// Text o of number i says x.
+fn write(c: &mut Columns, i: usize, o: usize, x: u64)
+    requires { (i < 256) × (o < 3) }
+    ensures { c.new ≡ specs.write c.old i o x }
+{
+    let t = digits::spelled(size_of(x), at8(&c.dec, i) as usize, at8(&c.len, i) as usize);
+    let at = (i * 3 + o) * 32;
+    for k in 0..(if t.len() < 32 { t.len() } else { 32 }) {
+        put8(&mut c.text, at + k, at8(&t, k));
+    }
+    put8(&mut c.size, i * 3 + o, (t.len() % 256) as u8);
+    put8(&mut c.sign, i * 3 + o, if under(x) { 1 } else { 0 });
+}
+
+/// By how much number e grows if another went from `was` to x.
+fn grown(e: u64, x: u64, was: u64) -> u64
+    ensures { result ≡ specs.grown e x was }
+{
+    let a = size_of(e);
+    let b = size_of(x);
+    let d = size_of(was);
+    if d == 0 || a >= 2147483648 || b >= 2147483648 {
+        return e;
+    }
+    signed((a * b + d / 2) / d, (under(e) != under(x)) != under(was))
+}
+
+/// What number i should be, by number j.
+fn by_mate(c: &Columns, i: usize, how: u8, j: usize) -> u64
+    ensures { result ≡ specs.by_mate c.now i how j }
+{
+    let e = at64(&c.last, i);
+    let dec = at8(&c.dec, i);
+    let x = at64(&c.last, j);
+    let step = at64(&c.step, j);
+    let has = at8(&c.dec, j);
+    if how == 1 {
+        e.wrapping_add(scaled(step, has, dec))
+    } else if how == 2 {
+        grown(e, x, x.wrapping_sub(step))
+    } else {
+        scaled(if how == 3 { x } else { x.wrapping_sub(step) }, has, dec)
+    }
+}
+
+/// The number that comes next, by its companion if it has one.
+fn told(c: &mut Columns, t: &Mates, n: usize)
+    ensures { c.new ≡ specs.told c.old t.now n }
+{
+    let how = at8(&t.how, n);
+    if n >= t.count || n >= 256 || how == 0 {
+        return;
+    }
+    let j = at8(&t.by, n) as usize;
+    put8(&mut c.size, n * 3 + 2, 0);
+    if at8(&c.known, n) == 0 || at8(&c.known, j) < 2 {
+        return;
+    }
+    let e = by_mate(c, n, how, j);
+    if size_of(e) > 1000000000000000000 {
+        return;
+    }
+    put64(&mut c.want, n, e);
+    write(c, n, 2, e);
+}
+
+/// The mean of how wrong a text was, with one more time.
+fn eased(err: u8, d: u8) -> u8
+    requires { d ≤ 86 }
+    ensures { result ≡ specs.eased err d }
+{
+    ((err as u32 * 3 + d as u32 + 2) / 4) as u8
+}
+
+/// Number i was v, with `dec` digits after its point: how wrong the texts were.
+fn judged(c: &mut Columns, i: usize, v: u64, dec: u8)
+    requires { i < 256 }
+    ensures { c.new ≡ specs.judged c.old i v dec }
+{
+    let known = at8(&c.known, i);
+    if known == 0 || at8(&c.dec, i) != dec {
+        put64(&mut c.step, i, 0);
+        put8(&mut c.known, i, 1);
+        put8(&mut c.err, i * 3, 0);
+        put8(&mut c.err, i * 3 + 1, 0);
+        put8(&mut c.err, i * 3 + 2, 255);
+        return;
+    }
+    let step = v.wrapping_sub(at64(&c.last, i));
+    let a = quarters(step);
+    let b = quarters(step.wrapping_sub(at64(&c.step, i)));
+    let d = quarters(v.wrapping_sub(at64(&c.want, i)));
+    let e = at8(&c.err, i * 3 + 2);
+    if at8(&c.size, i * 3 + 2) > 0 {
+        put8(&mut c.err, i * 3 + 2, if e == 255 { d } else { eased(e, d) });
+    }
+    let e = at8(&c.err, i * 3);
+    put8(&mut c.err, i * 3, if known < 2 { a } else { eased(e, a) });
+    let e = at8(&c.err, i * 3 + 1);
+    put8(&mut c.err, i * 3 + 1, if known < 2 { b } else { eased(e, b) });
+    put64(&mut c.step, i, step);
+    put8(&mut c.known, i, 2);
+}
+
+fn column(n: usize) -> usize
+    ensures value { result ≡ specs.column n }
+    ensures small { result < 256 }
+{
+    if n < 256 { n } else { 255 }
+}
+
+/// Number i is complete: what the next row's should be.
+fn ended(c: &mut Columns, x: &Reading)
+    ensures { c.new ≡ specs.ended c.old x.now }
+{
+    let i = column(x.n);
+    if x.digits > 17 {
+        put8(&mut c.known, i, 0);
+        return;
+    }
+    let v = signed(x.v, x.neg);
+    let dec = (x.dot.saturating_sub(1) % 256) as u8;
+    judged(c, i, v, dec);
+    put64(&mut c.last, i, v);
+    put8(&mut c.dec, i, dec);
+    put8(&mut c.len, i, x.digits as u8);
+    put8(&mut c.size, i * 3 + 2, 0);
+    write(c, i, 0, v);
+    let next = v.wrapping_add(at64(&c.step, i));
+    write(c, i, 1, next);
+}
+
+// ---- the contexts
+
+/// Byte `at` of a text, from the front, or 0 behind it.
+fn letter(c: &Columns, w: usize, at: usize) -> u8
+    requires { w < 768 }
+    ensures { result ≡ specs.letter c.now w at }
+{
+    let size = at8(&c.size, w) as usize;
+    if at < size { at8(&c.text, w * 32 + (size - 1 - at)) } else { 0 }
+}
+
+/// Whether the companion's text is taken where only one has a say: unless it has been clearly worse than the last number with its step.
+fn first(c: &Columns, i: usize) -> bool
+    requires { i < 256 }
+    ensures { result ≡ specs.first c.now i }
+{
+    at8(&c.size, i * 3 + 2) > 0 && at8(&c.err, i * 3 + 2) as u32 <= at8(&c.err, i * 3 + 1) as u32 + 2
+}
+
+/// How much more the number is than text o says.
+fn more(x: &Reading, o: usize) -> u8
+    ensures { result ≡ specs.more x.now o }
+{
+    if o == 0 { x.more0 } else if o == 1 { x.more1 } else { x.more2 }
+}
+
+/// How far the next byte is from the digits that tend to be wrong.
+fn left(after: u32, dec: u32, err: u32, precise: bool) -> u32
+    requires { (after ≤ 255) × (err ≤ 255) }
+    ensures value { result ≡ specs.left after dec err precise }
+    ensures small { result ≤ 24 }
+{
+    if !precise {
+        return if after < 15 { after } else { 15 };
+    }
+    let far = 4 * (if dec > 0 && dec < after { after - 1 } else { after }) + 12;
+    if far < err { 0 } else if far - err > 24 { 24 } else { far - err }
+}
+
+/// The context for the next byte, by text o of number i.
+fn of(c: &Columns, x: &Reading, i: usize, o: usize, precise: bool) -> u32
+    requires { (i < 256) × (o < 3) }
+    ensures { result ≡ specs.of c.now x.now i o precise }
+{
+    let w = i * 3 + o;
+    let err = at8(&c.err, w) as u32;
+    let kind = if precise { 1 } else { 0 };
+    if err + 3 > 4 * at8(&c.len, i) as u32 {
+        return 0;
+    }
+    let size = at8(&c.size, w) as usize;
+    if x.at >= size {
+        return 0x51000000 + more(x, o) as u32 * 256 + kind;
+    }
+    let next = if x.at + 1 < size { letter(c, w, x.at + 1) } else { 32 };
+    let so = if x.inside { more(x, o) } else if x.before == 32 { 121 } else if x.before == 45 { 122 } else { 120 };
+    let top = if precise { 0x52 } else { 0x52 ^ (x.n % 256) as u32 };
+    let near = if next >= 48 { ((next - 48) / 4) as u32 % 16 } else { 7 };
+    let far = left((size - x.at) as u32, at8(&c.dec, i) as u32, err, precise);
+    top * 16777216 + so as u32 * 65536 + (letter(c, w, x.at) % 16) as u32 * 4096 + near * 256 + far * 2 + kind
+}
+
+// ---- byte by byte
+
+/// Digit or point b came where a text has t.
+fn compared(was: u8, t: u8, b: u8) -> u8
+    ensures { result ≡ specs.compared was t b }
+{
+    let digit = b != 46;
+    if t == 0 || (t == 46) == digit {
+        return 103;
+    }
+    if !digit || was > 90 {
+        return was;
+    }
+    let have = was as u32 * 10 + b as u32;
+    let want = 40 + t as u32;
+    if have > want + 2 { 7 } else if have + 2 < want { 1 } else { ((have + 4 - want) % 256) as u8 }
+}
+
+/// A number begins with the next byte.
+fn begun(x: &Reading) -> Reading
+    ensures { result ≡ specs.begun x.now }
+{
+    Reading { inside: true, neg: x.before == 45, v: 0, digits: 0, dot: 0, at: 0, n: x.n, before: x.before, more0: 4, more1: 4, more2: 4 }
+}
+
+/// With byte b, a digit or a point.
+fn longer(x: &mut Reading, c: &Columns, i: usize, b: u8)
+    requires { i < 256 }
+    ensures { x.new ≡ specs.longer x.old c.now i b }
+{
+    if b != 46 {
+        if x.digits <= 17 {
+            x.v = x.v.wrapping_mul(10).wrapping_add((b as u64).saturating_sub(48));
+        }
+        x.digits = x.digits.saturating_add(1);
+        if x.dot > 0 {
+            x.dot = x.dot.saturating_add(1);
+        }
+    } else {
+        x.dot = 1;
+    }
+    x.more0 = compared(x.more0, letter(c, i * 3, x.at), b);
+    x.more1 = compared(x.more1, letter(c, i * 3 + 1, x.at), b);
+    x.more2 = compared(x.more2, letter(c, i * 3 + 2, x.at), b);
+    x.at = x.at.saturating_add(1);
+}
+
+/// Both contexts, within number i.
+fn within(m: &mut Nearby, i: usize)
+    requires { i < 256 }
+    ensures { m.new ≡ specs.within m.old i }
+{
+    let c = &m.columns;
+    if at8(&c.known, i) == 0 {
+        m.one = 0;
+        m.two = 0;
+        return;
+    }
+    let neg = if m.reading.neg { 1 } else { 0 };
+    let one = if first(c, i) { 2 } else { 1 };
+    let by = if at8(&c.err, i * 3) < at8(&c.err, i * 3 + 1) { 0 } else { 1 };
+    let third = at8(&c.err, i * 3 + 2);
+    let by = if at8(&c.size, i * 3 + 2) > 0 && third < 255 && third <= at8(&c.err, i * 3 + by) { 2 } else { by };
+    m.one = if at8(&c.sign, i * 3 + one) == neg { of(c, &m.reading, i, one, false) } else { 0 };
+    m.two = if at8(&c.sign, i * 3 + by) == neg { of(c, &m.reading, i, by, true) } else { 0 };
+}
+
+/// Byte b came, which is no part of a number.
+fn between(m: &mut Nearby, b: u8)
+    ensures { m.new ≡ specs.between m.old b }
+{
+    if m.reading.inside {
+        ended(&mut m.columns, &m.reading);
+        m.reading.inside = false;
+        m.reading.n = m.reading.n.saturating_add(1);
+        if m.reading.digits <= 17 {
+            told(&mut m.columns, &m.mates, m.reading.n);
+        }
+    }
+    if b == m.mates.stop {
+        m.reading.n = 0;
+        told(&mut m.columns, &m.mates, 0);
+    }
+    m.reading.before = b;
+    m.reading.at = 0;
+    let i = column(m.reading.n);
+    let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+    m.one = if at8(&m.columns.known, i) > 0 && !letter { of(&m.columns, &m.reading, i, if first(&m.columns, i) { 2 } else { 1 }, false) } else { 0 };
+    m.two = 0;
+}
+
+/// Byte b came.
+pub fn seen(m: &mut Nearby, b: u8)
+    ensures { m.new ≡ specs.seen m.old b }
+{
+    if !((b >= 48 && b <= 57) || (b == 46 && m.reading.inside && m.reading.dot == 0)) {
+        between(m, b);
+        return;
+    }
+    if !m.reading.inside {
+        m.reading = begun(&m.reading);
+    }
+    let i = column(m.reading.n);
+    longer(&mut m.reading, &m.columns, i, b);
+    within(m, i);
+}

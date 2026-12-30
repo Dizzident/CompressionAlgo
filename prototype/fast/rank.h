@@ -17,14 +17,16 @@
 enum { RK_MOST = 1 << 16, RK_BLOCK = 512, RK_RUNS = 64, RK_RUN = 128, RK_LAGS = 8, RK_HASH = 18 };
 
 typedef struct {
-    int w, swap, order;       // bytes a word; 1 if the high byte comes first; 0 without a sign, 1 with one, 2 as floats have it
+    int w, swap, order;       // bytes a word; 1 if the high byte comes first; 0 without a sign, 1 with one, 2 as floats have it, 3: names, in the order of v
     int64_t head, words;      // where the numbers begin, and how many there are
     int64_t m;                // how many values occur
     uint64_t *v;              // them, in order, as keys
+    int colors;               // 1 if they needn't be near each other as numbers
 } Ranks;
 
 static inline uint64_t rk_load(const uint8_t *p, int w, int swap) {
     if (w == 2) { uint16_t x; memcpy(&x, p, 2); return swap ? __builtin_bswap16(x) : x; }
+    if (w == 3) return (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16;       // colors, whose order says little
     if (w == 4) { uint32_t x; memcpy(&x, p, 4); return swap ? __builtin_bswap32(x) : x; }
     uint64_t x;
     memcpy(&x, p, 8);
@@ -32,6 +34,8 @@ static inline uint64_t rk_load(const uint8_t *p, int w, int swap) {
 }
 static inline void rk_store(uint8_t *p, int w, int swap, uint64_t v) {
     if (w == 2) { uint16_t x = (uint16_t)v; if (swap) x = __builtin_bswap16(x); memcpy(p, &x, 2); }
+    else if (w == 1) *p = (uint8_t)v;
+    else if (w == 3) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); }
     else if (w == 4) { uint32_t x = (uint32_t)v; if (swap) x = __builtin_bswap32(x); memcpy(p, &x, 4); }
     else { if (swap) v = __builtin_bswap64(v); memcpy(p, &v, 8); }
 }
@@ -42,7 +46,7 @@ static inline uint64_t rk_key(uint64_t x, int w, int order) {
 }
 static inline uint64_t rk_unkey(uint64_t k, int w, int order) {
     const uint64_t top = 1ull << (8 * w - 1), all = top | (top - 1);
-    return order == 0 ? k : order == 1 ? k ^ top : k & top ? k ^ top : ~k & all;
+    return order == 0 || order == 3 ? k : order == 1 ? k ^ top : k & top ? k ^ top : ~k & all;
 }
 static inline double rk_lg(uint64_t x) {              // about log2(x + 1)
     if (x == UINT64_MAX) return 64;
@@ -57,6 +61,9 @@ static int rk_cmp(const void *a, const void *b) { const uint64_t x = *(const uin
 // 0 if they are too far apart, or too close by values, for ranks to pay.
 #define RK_NEED 0.6           // so many bits a number have to be saved,
 #define RK_SMOOTH 1.0         // and neighbors be so many bits closer than any two
+#ifndef RK_PHASE
+#define RK_PHASE 0.8           // of colors: from another byte on, so many more words differ
+#endif
 #define RK_NEAR 6.0           // and not further apart than that. In 40 tables and grids it was 5.5 at most, in programs 7 or more
 #define RK_LIST 0.15          // the list of the values takes at most so much of what is saved: 0.11 there, and mostly more in programs
 static int rk_steps(const uint64_t *key, const int32_t *rank, int n, double *near, double *wide, double *any) {
@@ -166,7 +173,7 @@ static int rk_pairs(const uint64_t *v, int64_t m, int w, int order) {
 }
 // The data as ranks, for words of w bytes from a place on: *size bytes, one each if at most 256 values occur, else two. NULL if they don't pay.
 // *cost is about what they and the list of values take, in bits.
-static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap, int order, Ranks *R, int64_t *size, double *cost) {
+static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap, int order, int colors, Ranks *R, int64_t *size, double *cost) {
     const int64_t W = (n - skip) / w, blocks = (W + RK_BLOCK - 1) / RK_BLOCK;
     const uint8_t *const p = in + skip;
     // All values that occur, each with the first and last block that has it.
@@ -229,12 +236,12 @@ static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap,
             rank[r * RK_RUN + j] = k; key[r * RK_RUN + j] = v[k];
         }
         double near = 0, wide = 0, any, list = 0;
-        const int ok = rk_steps(key, rank, runs * RK_RUN, &near, &wide, &any);
+        const int ok = colors || rk_steps(key, rank, runs * RK_RUN, &near, &wide, &any);
         for (int64_t k = 1; k < m; k++) list += 1 + rk_lg(v[k] - v[k - 1] - 1);
-        if (!ok || (wide - near) * (double)words * RK_LIST < list || rk_pairs(v, m, w, order)) { free(v); goto done; }
+        if (colors ? m < 12 || m * 16 > words : !ok || (wide - near) * (double)words * RK_LIST < list || rk_pairs(v, m, w, order)) { free(v); goto done; }
         *cost = (near + 1.5) * (double)words + list + 8.0 * (double)(n - words * w);
     }
-    *R = (Ranks){w, swap, order, skip + a * w, z - a, m, v};
+    *R = (Ranks){w, swap, order, skip + a * w, z - a, m, v, colors};
     *size = (z - a) * (m > 256 ? 2 : 1);
     t = malloc(*size + 32);
     if (m > 256) for (i = a; i < z; i++) { const uint16_t k = (uint16_t)to[id[i]]; memcpy(t + 2 * (i - a), &k, 2); }
@@ -255,7 +262,7 @@ static uint8_t *rk_find(const uint8_t *in, int64_t n, Ranks *R, int64_t *size, d
         if (skip < 0) continue;
         Ranks r;
         int64_t m;
-        uint8_t *const t = rk_take(in, n, w, skip, swap, order, &r, &m, &cost);
+        uint8_t *const t = rk_take(in, n, w, skip, swap, order, 0, &r, &m, &cost);
         if (!t) continue;
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "ranks: %d bytes from %d%s, order %d: %lld values, about %.0f bytes\n", w, skip, swap ? ", high byte first" : "", order, (long long)r.m, cost / 8);
         if (best) { free(best); free(R->v); }
@@ -270,4 +277,310 @@ static void rk_give(const uint8_t *t, const Ranks *R, uint8_t *out) {
         if (R->m > 256) memcpy(&k, t + 2 * i, 2);
         rk_store(out + R->head + i * R->w, R->w, R->swap, rk_unkey(R->v[k < R->m ? k : R->m - 1], R->w, R->order));
     }
+}
+
+// Colors: words of 3 or 4 bytes of which few occur, though they aren't near each other as numbers. Then a pixel is one symbol, not three. Found by where
+// the words begin: from another byte on they are parts of two pixels, and many more of them differ.
+static int rk_differ(const uint8_t *in, int64_t n, int w, int skip) {       // how many words differ, of up to 4096 from all over the data
+    enum { H = 13, RUNS = 32 };
+    static __thread int32_t at[1 << H];
+    static __thread uint64_t set[RUNS * RK_RUN];
+    const int64_t words = (n - skip) / w;
+    int D = 0;
+    memset(at, -1, sizeof at);
+    for (int r = 0; r < RUNS; r++) {
+        const uint8_t *const p = in + skip + (words - RK_RUN) * r / (RUNS - 1) * w;
+        for (int i = 0; i < RK_RUN; i++) {
+            const uint64_t v = rk_load(p + i * w, w, 0);
+            uint32_t h = rk_hash(v, H);
+            while (at[h] >= 0 && set[at[h]] != v) h = (h + 1) & ((1 << H) - 1);
+            if (at[h] < 0) { at[h] = D; set[D++] = v; }
+        }
+    }
+    return D;
+}
+static uint8_t *rk_colors(const uint8_t *in, int64_t n, Ranks *R, int64_t *size, double *bits) {
+    enum { COUNT = 32 * RK_RUN };
+    if (n < 1 << 14) return NULL;
+    int width = 0, skip = 0;
+    double least = 1;
+    for (int w = 3; w <= 4; w++) {
+        int d[4], best = 0, others = 0;
+        for (int s = 0; s < w; s++) { d[s] = rk_differ(in, n, w, s); others += d[s]; if (d[s] < d[best]) best = s; }
+        const double share = (double)d[best] * (w - 1) / (others - d[best] + 1);
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "colors: words of %d from %d: %d differ, from elsewhere %d on average\n", w, best, d[best], (others - d[best]) / (w - 1));
+        if (d[best] * 2 > COUNT || share > RK_PHASE || share >= least) continue;
+        least = share; width = w; skip = best;
+    }
+    return width ? rk_take(in, n, width, skip, 0, 0, 1, R, size, bits) : NULL;
+}
+
+// The order of colors. A name says nothing about which colors are alike, but the picture does: what lies side by side in it mostly is. So the colors are
+// the knots of a net, tied to each other the tighter the more often they are neighbors, and its slowest swing moves those at one end of a scale up while
+// it moves the other end down. In the order of how far each one swings, what is known about numbers and pictures works on them. Those who date graves by
+// what lies in them call it seriation. Moving one color at a time to its best place, from the order of the names, got stuck: 2.04 bits between neighbors where this gives 1.90.
+#define RK_CLOSER 2.0         // so many bits closer than any two pixels have neighbors to be: 2.2 to 3.1 in pictures that gained, 1.2 in numbers of two bytes that lost 5%
+#define RK_EVEN 0.05          // how one-sided pairs may be: 0 to 0.03 in pictures that gain, 0.75 in most programs and texts
+#define RK_BETTER 0.993       // and so much of the sum may be left: 0.99 and 0.97 in the two that gained most, 0.996 in a gray picture, whose order was right
+#ifndef RK_SCALE
+#define RK_SCALE 4.0          // so many bits apart at the most, for colors of 3 and 4 bytes: 1.9 to 2.7 in maps, 5.7 and more in screenshots, where it gains nothing
+#endif
+enum { RK_STARTS = 12, RK_STEPS = 48, RK_GLANCE = 1 << 16, RK_TIES = 1 << 17, RK_PAIRS = 1 << 20, RK_NAMES = 1 << 13 };
+#ifndef RK_LARGE
+#define RK_LARGE (1 << 20)    // bytes, for colors of one byte. From 256 KB on, 167 pictures took 1.2% more work for nothing
+#endif
+typedef struct { int32_t a, b, times; } RkTie;
+// How far each of m knots swings. The slowest swing is the second vector of the walk along the ties, found by Lanczos' steps: each asks every tie once.
+static int rk_swing(const RkTie *tie, int64_t ties, int m, int by_share, double *x) {
+    const int most = m - 1 < RK_STEPS ? m - 1 : RK_STEPS;
+    double *const Q = malloc(sizeof *Q * (size_t)m * (size_t)(most + 1)), *const root = calloc((size_t)m, sizeof *root), *const flat = calloc((size_t)m, sizeof *flat), *const y = malloc(sizeof *y * (size_t)m);
+    float *const pull = malloc(sizeof *pull * (size_t)(ties + 1));
+    double al[RK_STEPS], be[RK_STEPS];
+    // A tie pulls by how often its two colors meet, next to how often each meets any. Where one row ends and the next begins, colors meet by chance: few times, but
+    // of 1920 different ties in a picture of 199 colors 1000 were such, and weighted by the root of the count they folded the scale.
+    for (int64_t e = 0; e < ties; e++) { flat[tie[e].a] += tie[e].times; flat[tie[e].b] += tie[e].times; }
+    for (int64_t e = 0; e < ties; e++) {
+        const double q = tie[e].times / sqrt(flat[tie[e].a] * flat[tie[e].b]);
+        pull[e] = by_share ? (float)(q * sqrt(q)) : sqrtf((float)tie[e].times);      // the root did better where many colors have few ties each
+        root[tie[e].a] += pull[e]; root[tie[e].b] += pull[e];
+    }
+    double all = 0;
+    for (int i = 0; i < m; i++) { root[i] = sqrt(root[i] + 1e-9); all += root[i] * root[i]; }
+    for (int i = 0; i < m; i++) flat[i] = root[i] / sqrt(all);                          // the vector that doesn't swing
+    uint32_t any = 1;
+    for (int i = 0; i < m; i++) { any = any * 1664525u + 1013904223u; Q[i] = (double)(any >> 8) / (1 << 23) - 1; }
+    int k = 0, starts = 0;
+    double value = -2;
+again:
+    k = 0;
+    for (;;) {                                                                          // the new vector stands apart from all before; twice, as rounding brings them back
+        double *const q = Q + (size_t)k * m;
+        double size = 0;
+        for (int twice = 0; twice < 2; twice++) for (int p = -1; p < k; p++) {
+            const double *const o = p < 0 ? flat : Q + (size_t)p * m;
+            double dot = 0;
+            for (int i = 0; i < m; i++) dot += o[i] * q[i];
+            for (int i = 0; i < m; i++) q[i] -= dot * o[i];
+        }
+        for (int i = 0; i < m; i++) size += q[i] * q[i];
+        size = sqrt(size);
+        if (k) be[k - 1] = size;
+        if (size < 1e-9 || k == most) break;
+        for (int i = 0; i < m; i++) { q[i] /= size; x[i] = q[i] / root[i]; y[i] = 0; }
+        for (int64_t e = 0; e < ties; e++) { y[tie[e].a] += pull[e] * x[tie[e].b]; y[tie[e].b] += pull[e] * x[tie[e].a]; }
+        double own = 0;
+        for (int i = 0; i < m; i++) { y[i] /= root[i]; own += y[i] * q[i]; }
+        al[k++] = own;
+        memcpy(Q + (size_t)k * m, y, sizeof *y * (size_t)m);
+    }
+    if (k) {                                                                            // the largest value of the small matrix, by halving, and its vector
+        double low = -2, high = 2, u[RK_STEPS + 1] = {0};
+        for (int round = 0; round < 60; round++) {
+            const double mid = (low + high) / 2;
+            double d = 1;
+            int above = 0;
+            for (int i = 0; i < k; i++) {
+                d = al[i] - mid - (i ? be[i - 1] * be[i - 1] / d : 0);
+                if (fabs(d) < 1e-300) d = -1e-300;
+                above += d > 0;
+            }
+            if (above) low = mid; else high = mid;
+        }
+        // Solved twice for a value just above it: that matrix is negative throughout, so no row has to change places.
+        const double at = high + 1e-10;
+        for (int i = 0; i < k; i++) u[i] = 1;
+        for (int round = 0; round < 3; round++) {
+            double d[RK_STEPS], size = 0;
+            for (int i = 0; i < k; i++) { d[i] = al[i] - at - (i ? be[i - 1] * be[i - 1] / d[i - 1] : 0); if (i) u[i] -= be[i - 1] / d[i - 1] * u[i - 1]; }
+            for (int i = k - 1; i >= 0; i--) { u[i] = (u[i] - (i < k - 1 ? be[i] * u[i + 1] : 0)) / d[i]; }
+            for (int i = 0; i < k; i++) size += u[i] * u[i];
+            for (int i = 0; i < k; i++) u[i] /= sqrt(size);
+        }
+        for (int i = 0; i < m; i++) { y[i] = 0; for (int j = 0; j < k; j++) y[i] += u[j] * Q[(size_t)j * m + i]; x[i] = y[i] / root[i]; }
+        // In a long thin chain of colors the swing takes many steps to settle, and until then the order is folded. So once more from here, while it still slows down.
+        const int settled = high - value < 0.01 * (1 - high) || k < RK_STEPS;
+        value = high;
+        if (!settled && ++starts < RK_STARTS) { memcpy(Q, y, sizeof *y * (size_t)m); goto again; }
+    }
+    free(Q); free(root); free(flat); free(y); free(pull);
+    return k;
+}
+typedef struct { double x; int32_t i; } RkSwing;
+static int rk_by_swing(const void *a, const void *b) {
+    const RkSwing *const x = a, *const y = b;
+    return x->x != y->x ? (x->x > y->x) - (x->x < y->x) : (x->i > y->i) - (x->i < y->i);
+}
+// The swing puts colors about where they belong, and mixes up close ones. So each then walks up to RK_REACH places either way, changing places with one
+// after the other, and stays where the sum over all pairs of log2(1 + distance) is least. at[p] is the color at place p, to[k] the place of color k.
+#ifndef RK_REACH
+#define RK_REACH 12
+#endif
+#ifndef RK_WALKS
+#define RK_WALKS 4
+#endif
+typedef struct { int32_t to; float times; } RkEnd;
+static inline float rk_change(const RkEnd *e, const RkEnd *end, const int32_t *to, int from, int next, int but, const float *far) {
+    float sum = 0;
+    for (; e < end; e++) if (e->to != but) { const int p = to[e->to]; sum += e->times * (far[abs(next - p)] - far[abs(from - p)]); }
+    return sum;
+}
+static void rk_walk(const RkTie *tie, int64_t ties, int m, int32_t *at, int32_t *to) {
+    int32_t *const first = calloc((size_t)m + 2, sizeof *first);
+    RkEnd *const end = malloc(sizeof *end * (size_t)(2 * ties + 1));
+    float *const far = malloc(sizeof *far * (size_t)(m + 1));
+    for (int d = 0; d <= m; d++) far[d] = log2f(1 + (float)d);
+    for (int64_t e = 0; e < ties; e++) { first[tie[e].a + 2]++; first[tie[e].b + 2]++; }
+    for (int k = 0; k < m; k++) first[k + 2] += first[k + 1];
+    for (int64_t e = 0; e < ties; e++) { end[first[tie[e].a + 1]++] = (RkEnd){tie[e].b, (float)tie[e].times}; end[first[tie[e].b + 1]++] = (RkEnd){tie[e].a, (float)tie[e].times}; }
+    for (int walk = 0, moved = 1; walk < RK_WALKS && moved; walk++) {
+        moved = 0;
+        for (int k = 0; k < m; k++) for (int way = 1; way >= -1; way -= 2) {
+            const int from = to[k];
+            float sum = 0, least = -1e-3f;
+            int best = 0, step = 0;
+            while (step < RK_REACH && to[k] + way >= 0 && to[k] + way < m) {
+                const int p = to[k], q = p + way, other = at[q];
+                sum += rk_change(end + first[k], end + first[k + 1], to, p, q, other, far) + rk_change(end + first[other], end + first[other + 1], to, q, p, k, far);
+                at[p] = other; at[q] = k; to[other] = p; to[k] = q;
+                step++;
+                if (sum < least) { least = sum; best = step; }
+            }
+            while (step > best) { const int q = to[k], p = q - way, other = at[p]; at[q] = other; at[p] = k; to[other] = q; to[k] = p; step--; }
+            if (to[k] != from) { moved = 1; break; }
+        }
+    }
+    free(first); free(end); free(far);
+}
+// Puts the m colors of a picture, numbered by t (one byte each, or two if wide), in their order: to[k] is the new number of k. In bits, how far apart
+// neighbors that differ are before and after, and any two pixels after. 0 if there are too few pairs or too many different ones.
+static int rk_scale(const uint8_t *t, int64_t words, int wide, int m, int32_t *to, double *before, double *near, double *any, int64_t *pairs) {
+    enum { H = 18 };
+    if (m < 8 || m > RK_NAMES || words < 1024) return 0;
+    #define RK_AT(i) (wide ? (int32_t)t[2 * (i)] | (int32_t)t[2 * (i) + 1] << 8 : (int32_t)t[i])
+    const int runs = words > RK_PAIRS ? 64 : 1;
+    const int64_t run = words / runs < RK_PAIRS / runs ? words / runs : RK_PAIRS / runs;
+    RkTie *const tie = malloc(sizeof *tie * RK_TIES);
+    int32_t *const slot = malloc(sizeof *slot << H);
+    int64_t ties = 0, count = 0;
+    int good = 1;
+    memset(slot, -1, sizeof *slot << H);
+    for (int q = 0; q < runs && good; q++) {
+        const int64_t from = runs > 1 ? (words - run) / (runs - 1) * q : 0;
+        int32_t last = RK_AT(from);
+        for (int64_t i = from + 1; i < from + run; i++) {
+            const int32_t k = RK_AT(i);
+            if (k == last) continue;
+            const int32_t a = k < last ? k : last, b = k < last ? last : k;
+            uint32_t h = rk_hash((uint64_t)a << 16 | (uint64_t)b, H);
+            while (slot[h] >= 0 && (tie[slot[h]].a != a || tie[slot[h]].b != b)) h = (h + 1) & ((1 << H) - 1);
+            if (slot[h] < 0) {
+                if (ties == RK_TIES) { good = 0; break; }
+                slot[h] = (int32_t)ties; tie[ties++] = (RkTie){a, b, 0};
+            }
+            tie[slot[h]].times++;
+            count++; last = k;
+        }
+    }
+    free(slot);
+    if (good && count >= 256) {
+        double *const x = malloc(sizeof *x * (size_t)m);
+        RkSwing *const s = malloc(sizeof *s * (size_t)m);
+        int32_t *const at = malloc(sizeof *at * (size_t)m), *const place = malloc(sizeof *place * (size_t)m);
+        double was = 0, is = INFINITY, two = 0;
+        good = 0;
+        for (int64_t e = 0; e < ties; e++) was += tie[e].times * log2(1 + abs(tie[e].a - tie[e].b));
+        for (int by_share = 0; by_share < 2; by_share++) {
+            int fine = rk_swing(tie, ties, m, by_share, x) > 0;
+            for (int i = 0; i < m && fine; i++) { fine = isfinite(x[i]); s[i] = (RkSwing){x[i], i}; }
+            if (!fine) continue;
+            qsort(s, (size_t)m, sizeof *s, rk_by_swing);
+            const int down = s[0].i > s[m - 1].i;                                       // either end may be the first: the one that was before
+            for (int i = 0; i < m; i++) { const int p = down ? m - 1 - i : i; place[s[i].i] = p; at[p] = s[i].i; }
+            rk_walk(tie, ties, m, at, place);
+            double sum = 0;
+            for (int64_t e = 0; e < ties; e++) sum += tie[e].times * log2(1 + abs(place[tie[e].a] - place[tie[e].b]));
+            if (sum < is) { is = sum; good = 1; memcpy(to, place, sizeof *to * (size_t)m); }
+        }
+        free(at); free(place);
+        if (good) {
+            int others = 0;
+            uint32_t r = 1;
+            for (int i = 0; i < 1 << 14; i++) {
+                r = r * 1664525u + 1013904223u; const int64_t p = (int64_t)(((uint64_t)r * (uint64_t)words) >> 32);
+                r = r * 1664525u + 1013904223u; const int64_t q = (int64_t)(((uint64_t)r * (uint64_t)words) >> 32);
+                const int d = abs(to[RK_AT(p)] - to[RK_AT(q)]);
+                if (d) { two += log2(1 + d); others++; }
+            }
+            *before = was / (double)count; *near = is / (double)count; *any = others ? two / others : 0;
+            *pairs = (int64_t)((double)count * (double)words / (double)(run * runs));
+        }
+        free(x); free(s);
+    } else good = 0;
+    free(tie);
+    #undef RK_AT
+    if (good && SWITCH("FAST_DEBUG")) fprintf(stderr, "scale: %d colors, %lld ties, neighbors that differ are %.3f bits apart, before %.3f, any two %.2f\n", m, (long long)ties, *near, *before, *any);
+    return good;
+}
+// Does a stand before b about as often as b before a? In a picture it does, as left and right are alike, but not in text or programs. 0 if so, 1 if each pair has one direction.
+static double rk_one_sided(const uint8_t *in, int64_t n) {
+    static __thread uint16_t c[256][256];
+    memset(c, 0, sizeof c);
+    const int runs = n > RK_GLANCE ? 16 : 1;
+    const int64_t run = n > RK_GLANCE ? RK_GLANCE / 16 : n;
+    for (int q = 0; q < runs; q++) {
+        const uint8_t *const p = in + (runs > 1 ? (n - run) / (runs - 1) * q : 0);
+        for (int64_t i = 1; i < run; i++) c[p[i - 1]][p[i]] += c[p[i - 1]][p[i]] < UINT16_MAX;
+    }
+    int64_t same[9] = {0};                             // of numbers with more bytes, the second or fourth neighbor is the same more often than the next
+    for (int q = 0; q < runs; q++) {
+        const uint8_t *const p = in + (runs > 1 ? (n - run) / (runs - 1) * q : 0);
+        for (int d = 1; d <= 8; d += d == 1 || d == 4 ? d : 1) for (int64_t i = 8; i < run; i++) same[d] += p[i] == p[i - d];
+    }
+    for (int d = 2; d <= 8; d++) if (same[d] > same[1]) return 1;
+    int64_t differ = 0, all = 0, count = 0;
+    for (int a = 0; a < 256; a++) for (int b = 0; b < a; b++) {
+        const int64_t s = c[a][b] + c[b][a], d = c[a][b] - c[b][a];
+        differ += d * d; all += s * s; count += s;
+    }
+    return count < 512 ? 1 : (double)(differ - count) / (double)(all - count + 1);      // chance alone makes differ as large as count
+}
+// Pictures of one byte a pixel that names a color, in the order of a palette, which may be any. The palette isn't needed.
+static uint8_t *rk_order(const uint8_t *in, int64_t n, Ranks *R, int64_t *size, double *bits) {
+    if (n < RK_LARGE || rk_one_sided(in, n) > RK_EVEN) return NULL;
+    int32_t to[256];
+    int m = 0, name[256] = {0}, id[256];
+    int64_t times[256] = {0}, pairs;
+    double before, near, any;
+    for (int64_t i = 0; i < n; i++) times[in[i]]++;
+    for (int v = 0; v < 256; v++) if (times[v]) { id[v] = m; name[m++] = v; }
+    uint8_t *const t = malloc((size_t)n + 32);
+    for (int64_t i = 0; i < n; i++) t[i] = (uint8_t)id[in[i]];
+    if (!rk_scale(t, n, 0, m, to, &before, &near, &any, &pairs) || pairs * 64 < n || any - near < RK_CLOSER || near > before * RK_BETTER) { free(t); return NULL; }
+    uint64_t *const v = malloc(sizeof *v * (size_t)m);
+    for (int k = 0; k < m; k++) v[to[k]] = (uint64_t)name[k];
+    for (int64_t i = 0; i < n; i++) t[i] = (uint8_t)to[t[i]];
+    *R = (Ranks){1, 0, 3, 0, n, m, v, 1};
+    *size = n; *bits = 8.0 * m;
+    return t;
+}
+// The same for colors of 3 and 4 bytes, which rk_take() numbered in the order of their bytes. Their names take their full width then. NULL if it's no better scale.
+static uint8_t *rk_rescale(const uint8_t *t, const Ranks *R, Ranks *S) {
+    const int m = (int)R->m, wide = R->m > 256;
+    double before, near, any;
+    int64_t pairs;
+    uint8_t *u = NULL;
+    if (R->m > RK_NAMES) return NULL;
+    int32_t *const to = malloc(sizeof *to * (size_t)m);
+    if (rk_scale(t, R->words, wide, m, to, &before, &near, &any, &pairs) && near < RK_SCALE && any - near >= RK_CLOSER && (before - near) * (double)pairs > 2 * 8.0 * R->w * m) {
+        *S = *R;
+        S->v = malloc(sizeof *S->v * (size_t)m);
+        S->order = 3; S->swap = 0;
+        for (int k = 0; k < m; k++) S->v[to[k]] = R->v[k];
+        u = malloc((size_t)(R->words << wide) + 32);
+        for (int64_t i = 0; i < R->words; i++) {
+            if (wide) { uint16_t k; memcpy(&k, t + 2 * i, 2); k = (uint16_t)to[k]; memcpy(u + 2 * i, &k, 2); } else u[i] = (uint8_t)to[t[i]];
+        }
+    }
+    free(to);
+    return u;
 }

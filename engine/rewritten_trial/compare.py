@@ -99,7 +99,38 @@ def rounded(rnd):
     return bytes(out + rnd.randbytes(rnd.choice([0, 0, 1, 5, 900])))
 
 
-KINDS = {f.__name__: f for f in (prose, program, rising, measured, rounded)}
+def drawn(rnd):
+    """A picture of few colors, whose names say nothing about which ones are alike, though those next to each other mostly are."""
+    wide = rnd.choice([1, 3, 3, 3, 4, 4])
+    W, H = (rnd.choice([1024, 1300]), 1030) if wide == 1 else (rnd.randrange(60, 500), rnd.randrange(60, 400))
+    count, bend, noise = rnd.choice([9, 40, 200, 256 if wide == 1 else 600]), [rnd.uniform(0.002, 0.06) for _ in range(4)], rnd.choice([0, 0.02, 0.2])
+    alpha = rnd.choice([None, 0, 255])
+    if wide == 1:
+        colors = [bytes([v]) for v in rnd.sample(range(256), count)]
+    else:
+        colors = [rnd.randbytes(3) + (b"" if wide == 3 else rnd.randbytes(1) if alpha is None else bytes([alpha])) for _ in range(count)]
+    across, down = [math.sin(x * bend[0]) + math.sin(x * bend[1]) for x in range(W)], [math.sin(y * bend[2]) + math.sin(y * bend[3]) for y in range(H)]
+    step, out = (count - 1) / 8, bytearray(rnd.randbytes(rnd.choice([0, 0, 1, 2, 54, 1100])))
+    for a in down:
+        out += b"".join([colors[int((4 + a + b) * step + (rnd.random() < noise and rnd.random()))] for b in across])
+    return bytes(out + rnd.randbytes(rnd.choice([0, 0, 1, 5, 900])))
+
+
+def turned(rnd):
+    """Sound whose high bytes come first, in words of 2, 3 or 4 bytes, behind a head of any length and with an end that may be cut."""
+    w, channels = rnd.choice([2, 3, 3, 4]), rnd.choice([1, 2, 2, 3, 6])
+    top, noise = (1 << 8 * w - 1) - 1, rnd.choice([0, 1, 30, 1000])
+    waves = [[(rnd.uniform(0.001, 0.2), rnd.random() * 6, rnd.random()) for _ in range(rnd.randrange(1, 5))] for _ in range(channels)]
+    out = bytearray(rnd.randbytes(rnd.choice([0, 0, 1, 2, 44, rnd.randrange(100)])))
+    loud = rnd.choice([0.9, 0.3, 0.02])
+    for t in range(rnd.choice([4000, 30000, 60000]) // channels):
+        for wave in waves:
+            v = sum(a * math.sin(t * f + p) for f, p, a in wave) / sum(a for _, _, a in wave)
+            out += max(-top, min(top, int(v * loud * top) + rnd.randint(-noise, noise))).to_bytes(w, "big", signed=True)
+    return bytes(out[: len(out) - rnd.choice([0, 0, 1, 2])])
+
+
+KINDS = {f.__name__: f for f in (prose, program, rising, measured, rounded, drawn, turned)}
 
 
 def made(rnd):
@@ -126,8 +157,8 @@ def main():
             out = subprocess.run([program_, *names], capture_output=True, text=True)
             if out.returncode:
                 sys.exit(f"seed {seed}: {out.stderr or out.stdout[-300:]}")
-            for name, path in re.findall(r"\.(\w+): way \d path (\d+)", out.stdout):
-                paths[name, int(path)] += 1
+            for name, path, form in re.findall(r"\.(\w+): way \d path (\d+)(?: form (\d+))?", out.stdout):
+                paths[name, path + (f" with words of {int(form) >> 3} and order {int(form) >> 1 & 3}" if form else "")] += 1
     for name in KINDS:
         print(f"{name}: {files[name]} files,", ", ".join(f"{n} by path {p}" for (k, p), n in sorted(paths.items()) if k == name))
 

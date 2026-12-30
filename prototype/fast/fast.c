@@ -52,6 +52,7 @@
 #include "lattice.h"
 #include "undeflate.h"
 #include "unlzw.h"
+#include "unbzip.h"
 #include "rel2abs.h"
 #include "jumps.h"
 #include "links.h"
@@ -69,8 +70,8 @@
 #include "libsais.h"
 
 #define MAXJOBS 64
-enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16, PATH_TOKENS = 17, PATH_RANKS = 18, PATH_JUMPS = 19, PATH_LINKS = 20, PATH_DECIMALS = 21, PATH_SPELLED = 22, PATH_PIECES = 23, PATH_COSINES = 24, PATH_MIDDLE = 25, PATH_CUT = 26, PATH_VIDEO = 27 };
-static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned", "tokens", "ranks", "places in words", "linked records", "decimals", "spelled bytes", "pieces", "pictures of cosines", "from the middle of a stream", "cut where streams end", "video"};
+enum { PATH_STORE = 0, PATH_BYTES = 1, PATH_NUM = 2, PATH_GRID = 3, PATH_BWT = 4, PATH_TEXT = 5, PATH_CM = 6, PATH_OPEN = 7, PATH_REL = 8, PATH_DIFF = 9, PATH_CHAIN = 10, PATH_WORDS = 11, PATH_FEW = 12, PATH_WRAP = 13, PATH_BITS = 14, PATH_UNIT = 15, PATH_TURN = 16, PATH_TOKENS = 17, PATH_RANKS = 18, PATH_JUMPS = 19, PATH_LINKS = 20, PATH_DECIMALS = 21, PATH_SPELLED = 22, PATH_PIECES = 23, PATH_COSINES = 24, PATH_MIDDLE = 25, PATH_CUT = 26, PATH_VIDEO = 27, PATH_SORTED = 28, PATH_POINTS = 29 };
+static const char *PATH_NAMES[] = {"store", "bytes", "numbers", "grid", "bwt", "text", "records", "streams unpacked", "places", "differences", "chained records", "words", "few values", "unwrapped", "rows of bits", "hidden units", "words turned", "tokens", "ranks", "places in words", "linked records", "decimals", "spelled bytes", "pieces", "pictures of cosines", "from the middle of a stream", "cut where streams end", "video", "sorted blocks", "pictures of points"};
 static int g_threads = 1;   // threads for one file
 static inline int64_t least(int64_t a, int64_t b) { return a < b ? a : b; }
 // For sorting, whose threads wait for each other very often: with as many as the processor has, on one that also runs other programs, one of them is
@@ -133,7 +134,6 @@ static inline int64_t wrap(int64_t v, int bits) {
     return v >= m / 2 ? v - m : v;
 }
 
-static __thread int g_trial;                      // 1 while something is coded only to see how long it gets, which takes quicker coders
 // The threads that help know what the one that calls them is doing: else it would depend on who gets the work which coder takes it.
 static void run_one(void *(*fn)(void *), void *arg, int trial) {
     const int before = g_trial;
@@ -489,6 +489,17 @@ static int control_bytes(const uint8_t *in, int64_t n, int one_in) {   // is mor
     return odd * one_in > all;
 }
 static int looks_like_text(const uint8_t *in, int64_t n) { return !control_bytes(in, n, 500); }
+// Does text hold a part that is none, but packed or a picture? In noise half of the bytes are above 127, which some languages have too, and a tenth below 32, which none has.
+static int text_with_noise(const uint8_t *in, int64_t n) {
+    enum { PART = 2048 };
+    if (n < 4 * PART || !looks_like_text(in, n)) return 0;
+    for (int64_t i = 0; i + PART <= n; i += PART) {
+        int high = 0, low = 0;
+        for (int k = 0; k < PART; k++) { high += in[i + k] >> 7; low += in[i + k] < 32; }
+        if (high * 4 > PART && low * 16 > PART) return 1;
+    }
+    return 0;
+}
 // Tables of numbers: a third of the bytes or more are digits.
 static int mostly_digits(const uint8_t *in, int64_t n) {
     int digits = 0, all = 0;
@@ -736,7 +747,7 @@ static void mix_encode(const uint8_t *in, int64_t n, int list, Buf *out) {
     const uint64_t h = n <= KEPT_MOST ? mix_hash(in, n) : 0;
     if (n <= KEPT_MOST) for (int k = 0; k < KEPT; k++) if (g_coded[k].n == n && g_coded[k].list == list && g_coded[k].h == h && g_coded[k].in.p && !memcmp(g_coded[k].in.p, in, n)) { put(out, g_coded[k].out.p, g_coded[k].out.n); return; }
     const int64_t from = out->n;
-    if (list < LN_LISTS) ln_encode(in, n, list, out);
+    if (list < LN_LISTS || list >= LN_WIDE(0, 1, 1)) ln_encode(in, n, list, out);
     else {
         uint8_t *const back = got(malloc((size_t)n + 1));
         turn_round(back, in, n);
@@ -751,6 +762,7 @@ static void mix_encode(const uint8_t *in, int64_t n, int list, Buf *out) {
 // Which list of contexts suits the data, and whether to code it backward, from 16 pieces of 1 KB: all nine ways code 4 of the pieces, and those that
 // come close then all 16. They do so side by side, and whoever is too far behind on the way drops out, so nine take no longer than five did.
 #define LN_LONGDATA (8 << 20)
+#define LN_MIXED (1 << 20)     // what isn't text, but has a list for text, goes to the predictor from here on: it won on all 6 of that length
 #ifndef LN_PIECES            // places that are asked which list is best; 8 and 12 made files 0.14% and 0.06% larger
 #define LN_PIECES 16
 #endif
@@ -766,6 +778,14 @@ static void mix_encode(const uint8_t *in, int64_t n, int list, Buf *out) {
 typedef struct { int after, behind, back; } MixDrop;
 #ifndef LN_DROPS
 #define LN_DROPS {{8, 30, 1}, {16, 20, 1}, {8, 10, 1}, {16, 0, 1}}
+#endif
+// Where the data is long, more is at stake and the race is a small part of the work. There a list that was 34 thousandths behind after 2 KB, which are 32 bytes, was out, and the one that
+// won took 17% more for all of a program. Over 632 files from 128 KB on, wider margins gain 0.12% on average.
+#ifndef LN_LONGDROPS
+#define LN_LONGDROPS {{8, 60, 1}, {16, 40, 1}, {8, 20, 1}, {16, 0, 1}}
+#endif
+#ifndef LN_LONGER
+#define LN_LONGER (1 << 18)
 #endif
 enum { MIX_WAYS = 2 * LN_LISTS };
 // Lets the ways in `left` code the m bytes of t[0], or t[1] for those that go backward. Returns who is left, and the best. If that is all the data (`all`),
@@ -812,6 +832,7 @@ static unsigned mix_race(uint8_t *const t[2], int64_t m, int64_t tables, const M
             left &= ~(1u << k);
             ln_free(way[k].m); free(way[k].c.out); way[k].m = NULL;
         }
+        if (SWITCH("FAST_DEBUG")) { fprintf(stderr, "race after %lld of %lld:", (long long)to, (long long)m); for (int k = 0; k < MIX_WAYS; k++) if (way[k].takes) fprintf(stderr, " %d%s %lld%s", k % LN_LISTS, k < LN_LISTS ? "" : " back", (long long)way[k].takes, k == *best ? " <" : way[k].m ? "" : " out"); fprintf(stderr, "\n"); }
         if (!(left & (left - 1)) && !all) break;
     }
     if (all) {
@@ -853,11 +874,15 @@ static int mix_list(const uint8_t *in, int64_t n) {
 #ifdef LN_LIST
     return LN_LIST;
 #endif
-    enum { PIECE = 1024, MOST = 64 };
-    static const MixDrop drop[4] = LN_DROPS;
+    // Some lists learn more from longer pieces. On 24 blocks of 16 MB and more, 64 pieces of 1 KB chose lists that took 1.4% more than the best, up to 16%,
+    // and with 4 KB it was 0.3%. On 22 of 2 to 4 MB it went from 1.0% to 0.3%. In between, the 64 pieces do as well as longer ones.
+    enum { FIRST = 1024, LONG = 4096, MOST = 64 };
+    const int PIECE = n >= 2 * LN_LONGDATA || (n >= LN_LONGDATA / 4 && n < LN_LONGDATA / 2) ? LONG : FIRST;
+    static const MixDrop drops[2][4] = {LN_DROPS, LN_LONGDROPS};
+    const MixDrop *const drop = drops[n >= LN_LONGER];
     if (n <= 0) return 0;
     const int pieces = n >= LN_LONGDATA / 2 ? MOST : LN_PIECES;          // a file of many files needs more to be known
-    uint8_t space[2][PIECE * MOST], *const t[2] = {space[0], space[1]};
+    uint8_t *const space = malloc(2 * LONG * MOST), *const t[2] = {space, space + LONG * MOST};
     unsigned left = ((1u << MIX_WAYS) - 1) & ~(1u << (LN_TEXT + LN_LISTS));      // text is never better backward
     int best = 0;
     if (n <= PIECE * pieces) {
@@ -867,37 +892,50 @@ static int mix_list(const uint8_t *in, int64_t n) {
         static const MixDrop whole[4] = LN_WHOLE;
         memcpy(t[0], in, (size_t)n); turn_round(t[1], in, n);
         mix_race(t, n, n, whole, 4, LN_BACK, left, &best, in);
+        free(space);
         return best;
     }
     int64_t at[MOST];
-    mix_places(in, n, PIECE, pieces, at);
     for (int stage = 0; stage < 2 && (left & (left - 1)); stage++) {
+        const int piece = stage || n >= 2 * LN_LONGDATA ? PIECE : FIRST;           // with 1 KB in the first round, the right one was out before the second
+        if (!stage || PIECE != FIRST) mix_places(in, n, piece, pieces, at);
         int64_t m = 0;
         for (int part = 0; part < 2; part++) for (int k = 0; k < pieces; k++) {
             if (stage ? (k / 4 % 2 != part) : (part || k % 4 != 2)) continue;     // then all of them, by fours: neighbors tell how long a row is
-            memcpy(t[0] + m, in + at[k], PIECE);
-            turn_round(t[1] + m, t[0] + m, PIECE);                       // each turned, but in the same order
-            m += PIECE;
+            memcpy(t[0] + m, in + at[k], piece);
+            turn_round(t[1] + m, t[0] + m, piece);                       // each turned, but in the same order
+            m += piece;
         }
-        left = mix_race(t, m, PIECE * pieces / LN_TRIALPART, drop + 2 * stage, 2, stage ? LN_BACK : 0, left, &best, NULL);
+        left = mix_race(t, m, piece * pieces / LN_TRIALPART, drop + 2 * stage, 2, stage ? LN_BACK : 0, left, &best, NULL);
     }
+    free(space);
     return best;
 }
 #ifndef LN_CLEAR
 #define LN_CLEAR 30           // so much below the limit, in thousandths, the first window settles it
 #endif
 static __thread int g_prose;                            // 1 while what is coded was text, but had its line breaks or some of its numbers replaced by bytes that no text has
+static __thread int g_unsure;                           // 1 if mix_pays() leaves it to its caller to try both ways on all of the data
 struct Plan;
 static int mix_pays(const uint8_t *in, int64_t n, const struct Plan *pl);
+static __thread struct { const uint8_t *p; int64_t n; int list; } g_picture;       // for which data is it known whether the neighbors of pixels may win, and with which list
+static int picture_early(const uint8_t *in, int64_t n, int usual);
 
 static void bwt_encode(const uint8_t *in, int64_t n, int mode, int L, int R, int F, Buf *out) {
     if (mode == READ_BYTES && !g_trial && n > 0) {
         const int64_t start = out->n, most = g_most;
         g_most = INT64_MAX;                           // the choice is made as always
-        const int mix = n > 1 << 16 ? mix_pays(in, n, NULL) : READ_LAST + (looks_like_text(in, n) ? LN_TEXT : mix_list(in, n));
+        g_unsure = 0;
+        int mix = n > 1 << 16 ? mix_pays(in, n, NULL) : READ_LAST + (looks_like_text(in, n) ? LN_TEXT : mix_list(in, n));
+        const int both = g_unsure;
+        if (both) mix = READ_LAST + LN_TEXT;
         g_most = most;
+        if (mix && !g_prose) {                        // of any other data it would be asked in the end
+            const int list = picture_early(in, n, mix - READ_LAST);
+            if (list) { put_u64(out, READ_LAST + list); mix_encode(in, n, list, out); return; }
+        }
         if (mix) { put_u64(out, mix); mix_encode(in, n, mix - READ_LAST, out); }
-        if (mix > READ_LAST + LN_TEXT || (mix && n > 1 << 16)) return;      // of what isn't text, sorting never did better
+        if (mix > READ_LAST + LN_TEXT || (mix && !both && n > 1 << 16)) return;      // of what isn't text, sorting never did better
         Buf b = {0};
         put_u64(&b, READ_BYTES);
         bwt_encode_raw(in, n, &b);
@@ -927,7 +965,14 @@ static void bwt_encode(const uint8_t *in, int64_t n, int mode, int L, int R, int
 }
 
 static void bwt_decode(Rd *rd, uint8_t *out, int64_t n) {
-    int mode = (int)get_in(rd, READ_BYTES, READ_END - 1);
+    const int mode = (int)get_in(rd, READ_BYTES, READ_LAST + LN_WIDE(LN_ALL, LN_WIDEST, 4));
+    if (mode >= READ_END) {                            // a picture, by the neighbors of its pixels
+        const int list = mode - READ_LAST, row = list >> 6, pixel = (list >> 4 & 3) + 1;
+        must((LN_KINDOF(list) == LN_PIXELS && pixel == 1) || (LN_KINDOF(list) == LN_COLORS && pixel > 1));
+        must(row >= LN_NARROWEST && row <= LN_WIDEST && row % pixel == 0);
+        ln_decode(rd, out, n, list);
+        return;
+    }
     if (mode == READ_BYTES) { bwt_decode_raw(rd, out, n); return; }
     if (mode >= READ_LAST) {
         const int back = mode >= READ_BACK;
@@ -1282,9 +1327,10 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
     uint8_t *use = calloc(nb * C + 1, 1);
     int64_t **E = malloc(C * sizeof *E);               // each channel's errors of the first stage; restoring needs only those of one time
     for (int ch = 0; ch < C; ch++) { E[ch] = calloc(dec ? 1 : j->n + 1, sizeof(int64_t)); if (dec && !E[ch]) j->bad = 1; }
-    int64_t head = 0;
+    const int wide = bits > 16 && bits <= 32;          // the filters below take 16 bits, so then the lowest of the errors are left out; 31: no filters
+    int64_t head = 0; uint8_t low[64] = {0};
     if (!dec) {
-        uint8_t *h = j->buf;
+        uint8_t *h = j->buf + (wide ? C : 0);
         for (int64_t b = 0; b < nb; b++) {
             int64_t s = b * BLOCK, e = s + BLOCK < j->n ? s + BLOCK : j->n;
             for (int ch = 0; ch < C; ch++) {
@@ -1325,9 +1371,16 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
                 for (int k = 0; k < p + n2; k++) { *h++ = (uint8_t)q[k]; *h++ = (uint8_t)((uint16_t)q[k] >> 8); }
             }
         }
+        if (wide) for (int ch = 0; ch < C; ch++) {
+            uint64_t sum = 0; for (int64_t t = 0; t < j->n; t++) sum += (uint64_t)(E[ch][t] < 0 ? -E[ch][t] : E[ch][t]);
+            const uint64_t mean = sum / (uint64_t)(j->n + 1); const int z = ilog2u(mean) - 8;
+            low[ch] = j->buf[ch] = (uint8_t)(bits > 24 ? 31 : mean < 64 || z > 30 ? 30 : z < 0 ? 0 : z);        // 30: they see nothing. In a channel that hardly sounds they would only add noise
+        }
+        if (wide && SWITCH("FAST_DEBUG") && !g_trial) { fprintf(stderr, "numbers of %d bits, left out in the filters:", bits); for (int ch = 0; ch < C; ch++) fprintf(stderr, " %d", low[ch]); fprintf(stderr, "\n"); }
         head = h - j->buf;
     } else {
         const uint8_t *h = j->buf, *const stop = h + j->size;
+        if (wide) for (int ch = 0; ch < C; ch++) { if (h < stop && *h < 32) low[ch] = *h++; else j->bad = 1; }
         for (int64_t b = 0; b < nb && !j->bad; b++)
             for (int ch = 0; ch < C; ch++) {
                 int v = h < stop ? *h++ : 0;
@@ -1366,7 +1419,7 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
 #ifndef NN2S
 #define NN2S 10
 #endif
-    int use_nn = bits <= 16;
+    const int use_nn = bits <= 32 && low[0] < 31;        // (31: no filters)
     NNF (*nn)[2] = calloc(C, sizeof *nn);
     if (use_nn) for (int ch = 0; ch < C; ch++) { nnf_init(&nn[ch][0], NN1, NN1S); nnf_init(&nn[ch][1], NN2, NN2S); }
     // the recent sizes of the errors with the filters and without, to choose between them
@@ -1383,8 +1436,8 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
             uint64_t sum2 = 0;                        // may wrap, as in num_pred1
             for (int k = 0; k < LMS; k++) sum2 += (uint64_t)(int64_t)lw[ch][k] * (uint64_t)e1[ch][k];
             const int64_t acc2 = (int64_t)(sum2 + 8192);
-            int32_t pn1 = use_nn ? nnf_pred(&nn[ch][0]) : 0, pn2 = use_nn ? nnf_pred(&nn[ch][1]) : 0;
-            int64_t pred_no = add64(pred1, acc2 >> 14), pred_nn = add64(pred_no, (int64_t)pn1 + pn2);
+            const int64_t pn1 = use_nn ? (int64_t)nnf_pred(&nn[ch][0]) * (1ll << low[ch]) : 0, pn2 = use_nn ? (int64_t)nnf_pred(&nn[ch][1]) * (1ll << low[ch]) : 0;
+            int64_t pred_no = add64(pred1, acc2 >> 14), pred_nn = add64(pred_no, pn1 + pn2);
             int64_t pred = use_nn && nc[ch][1] <= nc[ch][0] ? pred_nn : pred_no;
             int ctx = ilog2u(avg[ch] >> 2);
             if (ctx >= RES_CTX) ctx = RES_CTX - 1;
@@ -1420,8 +1473,8 @@ static __attribute__((always_inline)) inline void num_run_way(NumJob *j, const i
                 nc[ch][0] = add64(nc[ch][0], sub64((int64_t)((uint64_t)a0 << 4), nc[ch][0]) >> NCR);
                 nc[ch][1] = add64(nc[ch][1], sub64((int64_t)((uint64_t)a1 << 4), nc[ch][1]) >> NCR);
                 int64_t e2 = sub64(err1, pn1);
-                nnf_update(&nn[ch][0], err1, e2);
-                nnf_update(&nn[ch][1], e2, sub64(e2, pn2));
+                nnf_update(&nn[ch][0], err1 >> low[ch], e2);
+                nnf_update(&nn[ch][1], e2 >> low[ch], sub64(e2, pn2));
             }
             int sg = (res > 0) - (res < 0);
             for (int k = 0; k < LMS; k++) lw[ch][k] = (int32_t)((uint32_t)lw[ch][k] + (uint32_t)(8 * sg * ((e1[ch][k] > 0) - (e1[ch][k] < 0))));
@@ -1476,6 +1529,38 @@ static inline void dec_to(int64_t i, int w, int k, uint8_t *d) {
     for (int b = 0; b < w; b++) d[b] = (uint8_t)(u >> (8 * b));
 }
 
+// Bits at the bottom that are the same in nearly all words of a channel, as in sound of 24 bits in words of 32: how many, and what they are. Words that have others, such as those of a header, are
+// sent as they are, and in their place stands the word before
+typedef struct { int least, any; uint8_t z[64]; uint32_t is[64]; } NumLow;
+static int64_t num_low(int64_t **X, const NumCfg *g, int64_t rows, NumLow *l) {        // returns how many words are odd
+    enum { SPOTS = 32, SPOT = 32 };
+    *l = (NumLow){0};
+    if (g->dec || g->w < 2 || rows < 64) return 0;
+    int64_t odd = 0; l->least = 31;
+    for (int ch = 0; ch < g->c; ch++) {
+        const int64_t *const x = X[ch]; int64_t many[65] = {0}; int z = 8 * g->w - 8;       // many[k]: words that have k bits right
+        // each bit as in three of five words or more, since any one of them may be odd
+        const uint64_t a = (uint64_t)x[rows / 6], b = (uint64_t)x[rows / 3], m = (uint64_t)x[rows / 2], e = (uint64_t)x[rows / 3 * 2], f = (uint64_t)x[rows / 6 * 5], s1 = a ^ b ^ m, c1 = (a & b) | (m & (a ^ b)), s2 = s1 ^ e ^ f, c2 = (s1 & e) | (f & (s1 ^ e)), ref = (c1 & c2) | (s2 & (c1 | c2));
+        #define NUM_RIGHT(v) (__builtin_ctzll(((uint64_t)(v) ^ ref) | (uint64_t)1 << 63))
+        #define NUM_LEAST(of) ({ int k_ = 0; for (int64_t n_ = 0; k_ < z && (n_ += many[k_]) <= (of) / 128; ) k_++; k_; })
+        for (int s = 0; s < SPOTS && many[0] <= SPOTS * SPOT / 128; s++) { const int64_t from = rows < SPOTS * SPOT ? (rows - SPOT) * s / SPOTS : (rows - SPOT) / (SPOTS + 1) * (s + 1); for (int i = 0; i < SPOT; i++) many[NUM_RIGHT(x[from + i])]++; }
+        z = NUM_LEAST(SPOTS * SPOT);
+        if (z) {
+            memset(many, 0, sizeof many); int64_t moves = 0, bad = 0, best = 0; int is = 0;
+            for (int64_t t = 0; t < rows; t++) many[NUM_RIGHT(x[t])]++, moves += t && x[t] != x[t - 1];
+            z = NUM_LEAST(rows); for (int k = 0; k < z; k++) bad += many[k];
+            if (bad) {                                       // each bit is saved wherever the value changes, and each odd word is sent, which costs far more than a rare value does in a column of a table
+                bad = 0; for (int k = 1; k <= z; k++) { bad += many[k - 1]; const int64_t gain = k * moves - bad * (8 * g->w + 12); if (gain > best) best = gain, is = k; }
+                z = is;
+            }
+            for (int k = 0; k < z; k++) odd += many[k];
+        }
+        #undef NUM_RIGHT
+        #undef NUM_LEAST
+        l->z[ch] = (uint8_t)z; l->is[ch] = (uint32_t)ref & (uint32_t)(((uint64_t)1 << z) - 1); l->any |= z; if (z < l->least) l->least = z;
+    }
+    return odd;
+}
 // Reads the words of [o, o + rows * w * c) into channel arrays.
 static int64_t **num_split(const uint8_t *in, NumCfg g, int64_t rows) {
     int64_t **X = malloc(g.c * sizeof *X);
@@ -1558,7 +1643,7 @@ static int64_t row_start(const uint8_t *in, int64_t n, NumCfg g) {
     enum { ROWS = 1024, MOST = 64 };
     const int c = g.c;
     const int64_t rows = (n - g.o) / (g.w * c), look = rows - 2 < ROWS ? rows - 2 : ROWS;
-    if (c < 3 || c > MOST || look < 256 || look < 8 * c || g.o + (int64_t)g.w * c > n / 4) return g.o;
+    if (c < 2 || c > MOST || look < 256 || look < 8 * c || g.o + (int64_t)g.w * c > n / 4) return g.o;
     const uint8_t *const at = in + g.o + (rows - look - 2) / 2 * g.w * c;
     float *d = malloc(sizeof(float) * c * (look + 1));
     double *same = malloc(sizeof(double) * 3 * c * c), *next = same + c * c, *L = next + c * c;
@@ -1620,13 +1705,33 @@ static uint8_t *hold(int64_t n);
 static void holds(int64_t more);
 static int num_parts(int64_t samples) { return samples >> 22 < MAXJOBS ? (int)(samples >> 22) : MAXJOBS; }    // at least so many, so that each takes 100 MB of memory at most to restore
 static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
-    if (g.c >= 3 && !g_trial && !g_rows_known) g.o = row_start(in, n, g);
+    if (g.o > n) g.o = 0;                                  // as in grid_encode()
+    if (g.c >= 2 && !g_trial && !g_rows_known) g.o = row_start(in, n, g);
     if (g.w == 2 && g.c == 1 && !g.dec && !g_trial && lapped_encode(in, n, g, out)) return;
     int64_t rows = (n - g.o) / (g.w * g.c);
     int64_t tail = g.o + rows * g.w * g.c;
     if (g.S < num_parts(rows * g.c)) g.S = num_parts(rows * g.c);
-    put_u64(out, g.w); put_u64(out, g.c); put_u64(out, g.p); put_u64(out, g.S); put_u64(out, g.o);
+    int64_t **X = num_split(in, g, rows);
+    NumLow low; int64_t odd = num_low(X, &g, rows, &low);
+    const int bits = num_bits(&g) - low.least;
+    put_u64(out, g.w + 16 * !!low.any); put_u64(out, g.c); put_u64(out, g.p); put_u64(out, g.S); put_u64(out, g.o);
     put_u64(out, g.dec);
+    if (low.any) {
+        for (int ch = 0; ch < g.c; ch++) put_u64(out, low.z[ch] | (uint64_t)low.is[ch] << 5);
+        put_u64(out, odd);
+        int64_t step[64] = {0};                              // how far apart neighbors are, on average
+        if (odd) for (int ch = 0; ch < g.c; ch++) { for (int64_t t = 1; t < rows; t++) step[ch] += llabs(X[ch][t] - X[ch][t - 1]); step[ch] /= rows; }
+        for (int64_t i = 0, last = 0; i < rows * g.c && odd; i++) {
+            const int ch = (int)(i % g.c); int64_t *const x = &X[ch][i / g.c];
+            if (!(((uint64_t)*x ^ low.is[ch]) & (((uint64_t)1 << low.z[ch]) - 1))) continue;
+            put_u64(out, i - last); last = i; odd--;
+            put(out, in + g.o + i * g.w, g.w);
+            // the same one with the usual low bits, or the one before if it is far from that, as in a header
+            const int64_t was = i >= g.c ? x[-1] : low.is[ch], as = (int64_t)((((uint64_t)*x >> low.z[ch]) << low.z[ch]) | low.is[ch]);
+            *x = llabs(as - was) <= 8 * step[ch] ? as : was;
+        }
+        for (int ch = 0; ch < g.c; ch++) for (int64_t t = 0; t < rows; t++) X[ch][t] >>= low.z[ch];
+    }
     if (g.dec) {   // the exceptions: how many, then each one's distance from the last, and its bytes
         int64_t ne = 0, last = 0, v;
         for (int64_t i = 0; i < rows * g.c; i++) ne += !dec_from(in + g.o + i * g.w, g.w, g.dec - 1, &v);
@@ -1644,7 +1749,6 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     memcpy(edge + g.o, in + tail, n - tail);
     rest_encode(edge, g.o + (n - tail), out);
     free(edge);
-    int64_t **X = num_split(in, g, rows);
     {   // the channels that others give, the last first, while all it needs is as it was
         Derived dv[DV_MAXC];
         int nd = g_trial || g.c < 3 ? 0 : dv_find(X, g.c, rows, dv);
@@ -1654,13 +1758,13 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
             put(out, &d->y, 1); put(out, &d->k, 1); put(out, &d->deg, 1); put(out, d->p, d->k);
             put(out, d->mid, 4 * d->k); put(out, d->inv, 4 * d->k); put(out, d->w, 4 * d->nt);
         }
-        for (int i = nd - 1; i >= 0; i--) dv_apply(&dv[i], X, 0, rows, -1, num_bits(&g));
+        for (int i = nd - 1; i >= 0; i--) dv_apply(&dv[i], X, 0, rows, -1, bits);
         const int64_t held = g_held;
         for (int ch = 0; ch < g.c; ch++) {   // the values of those with gaps, as the distances between them
             int64_t *v, m = 0;
             int given = 0;
             for (int i = 0; i < nd; i++) given |= dv[i].y == ch;
-            if (!g_trial && !given && g_held + 8 * (rows < 1 << 20 ? rows : (1 << 20) + 1) <= g_hold_most) m = dv_ranks(X[ch], rows, &v, num_bits(&g));
+            if (!g_trial && !given && g_held + 8 * (rows < 1 << 20 ? rows : (1 << 20) + 1) <= g_hold_most) m = dv_ranks(X[ch], rows, &v, bits);
             put_u64(out, m);
             if (!m) continue;
             holds(8 * m);
@@ -1687,8 +1791,8 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
         NumJob *j = &jobs[s];
         int64_t **xs = malloc(g.c * sizeof *xs);
         for (int ch = 0; ch < g.c; ch++) xs[ch] = X[ch] + st;
-        const int64_t room = g.c * (len * (8 + 3) + (len / BLOCK + 1) * (2 * (g.p + NXMAX) + 1)) + 64;     // what comes before the coded part takes no more than its share of it
-        *j = (NumJob){g.p, num_bits(&g), 0, g.c, xs, len, got(malloc((size_t)room)), 0};
+        const int64_t room = g.c * (len * (8 + 3) + (len / BLOCK + 1) * (2 * (g.p + NXMAX) + 1)) + 128;     // what comes before the coded part takes no more than its share of it
+        *j = (NumJob){g.p, bits, 0, g.c, xs, len, got(malloc((size_t)room)), 0};
         j->room = room;
     }
     run_all(num_job, jobs, sizeof *jobs, nj);
@@ -1704,12 +1808,12 @@ static void num_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
 }
 
 // A segment, back to bytes. Its values take 8 bytes each and as much again while they are coded, so each segment gets its room only while it is worked on.
-typedef struct { NumJob j; const NumCfg *g; int64_t **vals; const int64_t *nv; const Derived *dv; int nd; uint8_t *out; } NumBack;
+typedef struct { NumJob j; const NumCfg *g; const NumLow *low; int64_t **vals; const int64_t *nv; const Derived *dv; int nd; uint8_t *out; } NumBack;
 static void *num_back(void *a) {
     NumBack *const b = a;
     const NumCfg g = *b->g;
     const int64_t len = b->j.n;
-    const int bits = num_bits(&g);
+    const int bits = b->j.bits;
     int64_t *X[64];
     for (int ch = 0; ch < g.c; ch++) if (!(X[ch] = malloc((size_t)(len + 1) * sizeof(int64_t)))) b->j.bad = 1;
     b->j.x = X;
@@ -1721,7 +1825,7 @@ static void *num_back(void *a) {
         }
         for (int i = 0; i < b->nd; i++) dv_apply(&b->dv[i], X, 0, len, 1, bits);
         for (int ch = 0; ch < g.c; ch++) for (int64_t t = 0; t < len; t++) {
-            const uint64_t u = (uint64_t)X[ch][t];
+            const uint64_t u = (uint64_t)X[ch][t] << b->low->z[ch] | b->low->is[ch];
             uint8_t *const d = b->out + (t * g.c + ch) * g.w;
             if (g.dec) dec_to(X[ch][t], g.w, g.dec - 1, d);
             else for (int k = 0; k < g.w; k++) d[k] = (uint8_t)(u >> (8 * k));
@@ -1732,16 +1836,25 @@ static void *num_back(void *a) {
 }
 static void num_decode(Rd *r, uint8_t *out, int64_t n) {
     NumCfg g;
-    g.w = (int)get_in(r, 0, 8);
-    if (!g.w) { lapped_decode(r, out, n); return; }
+    const int form = (int)get_in(r, 0, 31); g.w = form & 15;
+    if (!form) { lapped_decode(r, out, n); return; }
     g.c = (int)get_in(r, 1, 64); g.p = (int)get_in(r, 0, MAXP - NXMAX - 1); g.S = (int)get_in(r, 1, MAXJOBS); g.o = get_in(r, 0, n);
     g.dec = (int)get_in(r, 0, sizeof POW10 / sizeof *POW10);
-    must(!(g.w & (g.w - 1)) && (g.dec ? g.w >= 4 : g.w <= 4));
+    must(g.dec ? form == 4 || form == 8 : g.w >= 1 && g.w <= 4);
+    NumLow low = {0};
+    if (form & 16) {
+        low.least = 32;
+        for (int ch = 0; ch < g.c; ch++) {
+            const uint64_t v = get_u64(r); const int z = (int)(v & 31);
+            must(z <= 8 * g.w - 8 && !(v >> 5 >> z));
+            low.z[ch] = (uint8_t)z; low.is[ch] = (uint32_t)(v >> 5); low.least = z < low.least ? z : low.least;
+        }
+    }
     int64_t rows = (n - g.o) / (g.w * g.c);
     must(g.S >= num_parts(rows * g.c));
     int64_t ne = 0, *epos = NULL;
     const uint8_t *eraw = NULL;
-    if (g.dec) {
+    if (g.dec || form & 16) {
         const int64_t room = (r->n - r->i) / (1 + g.w), words = rows * g.c;
         ne = get_in(r, 0, room < words ? room : words);           // no word is one twice
         epos = got(malloc((ne + 1) * sizeof *epos));
@@ -1797,7 +1910,7 @@ static void num_decode(Rd *r, uint8_t *out, int64_t n) {
     const int64_t per = (rows + g.S - 1) / g.S;
     for (int s = 0; s < g.S; s++) {
         const int64_t st = s * per, len = st >= rows ? 0 : (rows - st < per ? rows - st : per), size = (int64_t)get_u64(r);
-        jobs[s] = (NumBack){{g.p, num_bits(&g), 1, g.c, NULL, len, (uint8_t *)get_bytes(r, size), size}, &g, vals, nv, dv, nd, out + g.o + (len ? st : 0) * g.c * g.w};
+        jobs[s] = (NumBack){{g.p, num_bits(&g) - low.least, 1, g.c, NULL, len, (uint8_t *)get_bytes(r, size), size}, &g, &low, vals, nv, dv, nd, out + g.o + (len ? st : 0) * g.c * g.w};
         must((len + BLOCK - 1) / BLOCK * g.c * (1 + 2 * g.p) <= size);   // the weights
     }
     run_all(num_back, jobs, sizeof *jobs, g.S);
@@ -1813,6 +1926,7 @@ static void num_decode(Rd *r, uint8_t *out, int64_t n) {
 // leave of them, then the samples that no block explains, as numbers.
 static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     static __thread int inside;                    // the samples left over are coded as they are
+    const int64_t begun = out->n;
     int64_t N = (n - g.o) / 2;
     if (inside || N < 8 * LP_LONG) return 0;
     int16_t *x = malloc(2 * N + 2);
@@ -1866,7 +1980,18 @@ static int lapped_encode(const uint8_t *in, int64_t n, NumCfg g, Buf *out) {
     left += N - at;
     int64_t size = coder_finish(&c);
     put_u64(out, size); put(out, c.out, size);
-    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "lapped: %d runs, %d blocks, %ld of %ld samples in %ld bytes\n", runs, cnt, (long)got, (long)N, (long)size);
+    // Pure tones with hardly any noise look like it as well. Does it pay? A piece of the longest run as numbers tells
+    int longest = 0;
+    #define RUN(i) (blk[run[(i) + 1] - 1].c - blk[run[i]].c)
+    for (int i = 1; i < runs; i++) if (RUN(i) > RUN(longest)) longest = i;
+    const int64_t piece = RUN(longest) < 1 << 17 ? RUN(longest) : 1 << 17;
+    #undef RUN
+    Buf plain = {0};
+    inside = 1; num_encode(in + g.o + 2 * (int64_t)blk[run[longest]].c, 2 * piece, (NumCfg){2, 1, g.p, 1, 0, 0}, &plain); inside = 0;
+    const int pays = (double)size * (double)piece < (double)plain.n * (double)got;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "lapped: %d runs, %d blocks, %ld of %ld samples in %ld bytes; as numbers, %ld take %ld%s\n", runs, cnt, (long)got, (long)N, (long)size, (long)piece, (long)plain.n, pays ? "" : ": not taken");
+    free(plain.p);
+    if (!pays) { out->n = begun; free(c.out); free(m); free(sum); free(q); free(lev); free(y); free(blk); free(x); return 0; }
     // the bytes around the samples, then the samples left over
     int64_t tail = g.o + 2 * N;
     uint8_t *edge = malloc(g.o + (n - tail) + 1);
@@ -2310,10 +2435,15 @@ static void planes_decode(Rd *r, int32_t **P, int C, int W, int64_t rows, int S)
 
 // Channels that were computed from three others (lattice.h): codes those others. Returns 0, with
 // nothing written, if the pixels do not look like that.
+static int lattice_code(Lattice *found, const uint8_t *rgb, int W, int64_t rows, int S, Buf *out);
 static int lattice_encode(const uint8_t *rgb, int W, int64_t rows, int S, Buf *out) {
     Lattice L;
     int64_t px = rows * W;
-    if (!lt_find(rgb, px, W, &L) || !lt_reduce(rgb, px, W, &L)) return 0;
+    return lt_find(rgb, px, W, &L) && lt_reduce(rgb, px, W, &L) && lattice_code(&L, rgb, W, rows, S, out);
+}
+static int lattice_code(Lattice *found, const uint8_t *rgb, int W, int64_t rows, int S, Buf *out) {     // with a map that was found there, or in more of it
+    Lattice L = *found;
+    int64_t px = rows * W;
     int32_t *K[3], *Q[3] = {NULL};
     for (int i = 0; i < 3; i++) K[i] = malloc((px + 1) * sizeof(int32_t));
     int64_t bad = lt_split(rgb, px, W, &L, K);
@@ -2406,6 +2536,7 @@ typedef struct {
 enum { GRID_WIDEST = 1 << 15 };                         // pixels a row. Each takes 92 bytes to work with, however few rows there are
 
 static void grid_encode(const uint8_t *in, int64_t n, GridCfg g, Buf *out) {
+    if (g.o > n) g.o = 0;                                  // no caller should ask for that, but it would write past the end of the edge
     int64_t rowbytes = (int64_t)g.W * g.C * g.sb, rows = (n - g.o) / rowbytes;
     int64_t tail = g.o + rows * rowbytes;
     put_u64(out, g.W); put_u64(out, g.C); put_u64(out, g.sb); put_u64(out, g.S); put_u64(out, g.o);
@@ -3060,6 +3191,7 @@ static int64_t grid_proxy(const uint8_t *in, int64_t n, GridCfg g) {
     }
     return seen ? bits * (n / g.sb) / seen / 8 : n;
 }
+#include "sound.h"
 #include "turn.h"
 
 // How far back the values are most alike, in words of w bytes, for up to `most` distances over 16: for a picture, the pixel above. A smooth
@@ -3182,9 +3314,50 @@ static int grid_phase(const uint8_t *in, int64_t n, GridCfg g) {
     return (most + 1) % g.C;
 }
 
+static __thread struct { int w, c; } g_sound;     // for sound that was between the frames of a video: bytes to a sample, and channels
 #ifndef WINDOWS
 #define WINDOWS 3
 #endif
+static void encode_plan(const uint8_t *in, int64_t n, Plan pl, Buf *out);
+#ifndef PAIR_AHEAD
+#define PAIR_AHEAD 10          // thousandths: two channels learn slower, and a sample is short. As one they have to take so much less there. Over 22 sounds this costs nothing, and where it hung by 11 bytes, all of it took 6% less
+#endif
+// What a piece of the data takes with a plan: a 16th of it, from 64 to 256 KiB, or a part of that, from two fifths of it on
+static int64_t piece_takes(const uint8_t *in, int64_t n, Plan p, int part) {
+    int64_t piece = n / 16 < 1 << 18 ? n / 16 : 1 << 18; if (piece < 1 << 16) piece = 1 << 16;
+    piece /= part;
+    const int64_t o = p.path == PATH_NUM ? p.num.o : p.path == PATH_GRID ? p.grid.o : 0, row = p.path == PATH_NUM ? p.num.w * p.num.c : p.path == PATH_GRID ? (int64_t)p.grid.W * p.grid.C * p.grid.sb : p.path == PATH_BWT && p.mode == READ_COLUMNS ? p.L : 1;
+    if (piece < 4 * row) piece = 4 * row;
+    if (n - o < 2 * piece) return INT64_MAX / 4;
+    if (p.path == PATH_NUM) p.num.o = 0;
+    if (p.path == PATH_GRID) p.grid.o = 0;
+    Buf b = {0}; const int64_t from = o + (n - o - piece) * 2 / 5 / row * row, len = piece / row * row;
+    g_trial = 1; encode_plan(in + from, len, p, &b); g_trial = 0;
+    const int64_t takes = (int64_t)((double)b.n * (double)piece / (double)len); free(b.p);
+    return takes;
+}
+// Bytes that are equally common may still tell of each other, as in a signal that wanders through all values. Do they, at one of a few distances? Pairs of their upper halves are counted in 16 places
+#ifndef PR_CLEAR
+#define PR_CLEAR(all) (400 + 0.06 * (double)(all))        // chi-squared of 256 kinds of pairs: noise has 225, and seldom more than 330. The rest is about what half a percent less would show
+#endif
+static int pairs_tell(const uint8_t *in, int64_t n) {
+    static const uint8_t back[] = {1, 2, 3, 4, 6, 8, 12, 16};
+    const int64_t some = n < 1 << 17 ? (n - 16) / 16 : 4096;
+    double most = 0; int where = 0;
+    for (int k = 0; k < 8; k++) {
+        uint32_t seen[256] = {0}, first[16] = {0}, second[16] = {0};
+        for (int p = 0; p < 16; p++) {
+            const uint8_t *const x = in + 16 + (n - 16 - some) / 15 * p;
+            for (int64_t i = 0; i < some; i++) seen[(x[i - back[k]] & 0xF0) | x[i] >> 4]++;
+        }
+        for (int i = 0; i < 256; i++) { first[i >> 4] += seen[i]; second[i & 15] += seen[i]; }
+        double sum = 0;
+        for (int i = 0; i < 256; i++) { const double as = (double)first[i >> 4] * second[i & 15] / (double)(some * 16); if (as > 0) sum += (seen[i] - as) * (seen[i] - as) / as; }
+        if (sum > most) most = sum, where = back[k];
+    }
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "equally common bytes: pairs %d apart have %.0f, for %lld bytes%s\n", where, most, (long long)n, most > PR_CLEAR(some * 16) ? ", so they aren't stored" : "");
+    return most > PR_CLEAR(some * 16);
+}
 static Plan analyze(const uint8_t *in, int64_t n) {
     if (n < 4096) return (Plan){PATH_BYTES};
     {
@@ -3204,7 +3377,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             void *z = malloc(cap);
             size_t zn = ZSTD_compress(z, cap, in, n, 1);
             free(z);
-            if (!ZSTD_isError(zn) && (int64_t)zn * 100 >= n * 99) return (Plan){PATH_STORE};
+            if (!ZSTD_isError(zn) && (int64_t)zn * 100 >= n * 99 && !pairs_tell(in, n)) return (Plan){PATH_STORE};
         }
     }
     double ts = now();
@@ -3217,7 +3390,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
     int fixed[] = {1, 2, 3, 4, 6, 8, 12, 16};
     for (int i = 0; i < 8; i++) strides[ns++] = fixed[i];
     for (int i = 0; i < np; i++) if (periods[i] <= 512) strides[ns++] = periods[i];
-    typedef struct { double cost; int w, c; } Cand;
+    typedef struct { double cost; int w, c, at; } Cand;
     Cand cand[256];
     int nc = 0;
     int ws[] = {1, 2, 4, 8};
@@ -3229,10 +3402,24 @@ static Plan analyze(const uint8_t *in, int64_t n) {
         for (int j = 0; j < nc; j++) dup |= cand[j].w == w && cand[j].c == st / w;
         // in the middle, past any header, on a whole number of rows from the start
         int64_t at = (n / 2 - cn / 2) / st * st;
-        if (!dup) cand[nc++] = (Cand){shape_cost(in + at, cn, w, st / w), w, st / w};
+        if (!dup) cand[nc++] = (Cand){shape_cost(in + at, cn, w, st / w), w, st / w, 0};
     }
     for (int i = 0; i < nc; i++) for (int j = i + 1; j < nc; j++)
         if (cand[j].cost < cand[i].cost) { Cand t = cand[i]; cand[i] = cand[j]; cand[j] = t; }
+    // Loud sound looks like noise there, whatever its shape is. sound.h asks at several places, and if none of the first three does about as well, that is one more. Only so are words of 3 bytes tried
+    int tried = 3; SoShape named = {0};
+    if (n >= SO_LEAST && !g_sound.c) {
+        static const uint8_t bytes[] = {1, 2, 3, 4, 6, 8, 12}; SoShape more = so_best(in, n); SoWords words; double first = 1e30;
+        if (more.c == 1 && so_pair(in + more.at, n - more.at, more.w)) more.c = 2;
+        double far = more.w >= 3 && more.cost < 7 ? 1.25 : 0.99;       // bytes that are looked at one by one seem to take as little as three together, if one of them is always 0, but they take more
+        for (int i = 0; i < 3 && i < nc; i++) if (cand[i].w == more.w && cand[i].at == more.at && cand[i].c > more.c && cand[i].c % more.c == 0 && far < 1.03) far = 1.03;     // the same samples in longer rows
+        so_words(in, n, 1, 0, &words);
+        for (int i = 0; i < 7; i++) { const double cost = so_cost(&words, bytes[i]); if (cost < first) first = cost; }
+        for (int i = 0; i < 3 && i < nc && more.cost < far * first; i++) if (cand[i].w > 1) { so_words(in, n, cand[i].w, 0, &words); const double cost = so_cost(&words, cand[i].c); if (cost < first) first = cost; }
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "sound: %.3f bits a byte with %d bytes x%d from %d, and %.3f without%s\n", more.cost, more.w, more.c, more.at, first, more.cost < far * first ? ", so it is tried" : "");
+        if (more.cost < far * first && nc < 256) { more.at += so_first(in + more.at, n - more.at, more.w, more.c) * more.w; const int at = nc < 3 ? nc : 3; memmove(cand + at + 1, cand + at, (size_t)(nc++ - at) * sizeof *cand); cand[at] = (Cand){0, more.w, more.c, more.at}; tried = at + 1; named = more; }
+        else for (int i = 0; i < 3 && i < nc; i++) if (cand[i].w == more.w && cand[i].c == more.c && cand[i].at == more.at) named = more;
+    }
     g_stage[1] += now() - ts; ts = now();
     Plan trials[48];
     int nt = 0;
@@ -3254,16 +3441,20 @@ static Plan analyze(const uint8_t *in, int64_t n) {
     }
     GridCfg grids[2] = {{0}};                         // the rows of pixels that fit best, with one channel and with more
     double grid_cost[2] = {1e29, 1e29};
-    for (int i = 0; i < nc && i < 3; i++) {
+    int hint = 0, hint_end = 0;                       // which plans are only there since sound.h says so
+    for (int i = 0; i < nc && i < tried; i++) {
         int w = cand[i].w, c = cand[i].c;
+        if (i == 3) hint = hint_end = nt;
         if (w > 4) continue;
         const int bytes = w == 1 && c == 1;   // as numbers in a row, the bwt path does them better; but they may be a gray picture
-        int64_t starts[1] = {body_start(in, n, w, c)};
+        int64_t starts[1] = {body_start(in + cand[i].at, n - cand[i].at, w, c) + cand[i].at};
         for (int si = 0; si < 1; si++) {
             int64_t o = starts[si];
             if (o > n / 4) o = 0;
             if (!bytes) trials[nt++] = (Plan){PATH_NUM, {w, c, 2, 1, o}};
             if (c == 1 && !bytes) trials[nt++] = (Plan){PATH_NUM, {w, c, 16, 1, o}};
+            if ((i == 3 || (named.c && w == named.w && cand[i].at == named.at)) && c == 2 && w > 1) trials[nt++] = (Plan){PATH_NUM, {w, 1, 16, 1, o}};       // where two channels are alike and the tones pure, one long filter over both is better
+            if (i == 3) hint_end = nt;
             // rows of pixels: a period that is a multiple of the stride
             if (w <= 2 && c <= 4) {
                 int lags[8];
@@ -3283,6 +3474,10 @@ static Plan analyze(const uint8_t *in, int64_t n) {
                 }
             }
         }
+    }
+    if (g_sound.c) {                                       // as in the list, or once more
+        int is = 0; for (int i = 0; i < nt; i++) is |= trials[i].path == PATH_NUM && trials[i].num.w == g_sound.w && trials[i].num.c == g_sound.c && !trials[i].num.o;
+        if (!is) trials[nt++] = (Plan){PATH_NUM, {g_sound.w, g_sound.c, 2, 1, 0}};
     }
     if (grids[1].W) grids[1].o += (int64_t)grid_phase(in, n, grids[1]) * grids[1].sb;
     for (int k = 0; k < 2; k++) if (grids[k].W && nt < 46 && grid_cost[k] < grid_cost[!k] * 1.3) trials[nt++] = (Plan){PATH_GRID, .grid = grids[k]};
@@ -3311,13 +3506,14 @@ static Plan analyze(const uint8_t *in, int64_t n) {
     // plans code small windows; the best few code larger ones. zstd gains less than the others
     // as the data grows, so it must win clearly.
     g_stage[3] += now() - ts; ts = now();
-    int64_t sizes[48];
+    int64_t sizes[48], early[48] = {0}, soon = 0;             // early: in the first round, and the best of those
     int order[48];
     for (int i = 0; i < nt; i++) order[i] = i;
     static const int look[2] = {TRIAL_A, TRIAL_B};
     int64_t omax = 0;
     for (int i = 0; i < nt; i++) {
         int64_t o = trials[i].path == PATH_NUM ? trials[i].num.o : trials[i].path == PATH_GRID ? trials[i].grid.o : 0;
+        if (i >= hint && i < hint_end) continue;
         omax = o > omax ? o : omax;
     }
     // Not at a half: rows and records often divide the data evenly, and both windows would show the same part of one,
@@ -3428,14 +3624,17 @@ static Plan analyze(const uint8_t *in, int64_t n) {
                 if (lead < 0 || guess0[i] < guess0[lead]) lead = i;
             }
         }
-        for (int grids = 0; grids < 2; grids++) {
-        int64_t least = INT64_MAX / 4;             // of the others
-        if (grids) for (int q = 0; q < count; q++) if (trials[order[q]].path != PATH_GRID && sizes[order[q]] < least) least = sizes[order[q]];
+        #define TRIAL_LATER(i) (trials[i].path == PATH_GRID || (round == 0 && (i) >= hint && (i) < hint_end))
+        for (int later = 0; later < 2; later++) {
+        int64_t least = INT64_MAX / 4; int numbers = 0;     // of the others: the best size, and is it one of numbers?
+        if (later) for (int q = 0; q < count; q++) if (!TRIAL_LATER(order[q]) && sizes[order[q]] < least) least = sizes[order[q]], numbers = trials[order[q]].path == PATH_NUM;
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
         for (int q = 0; q < count; q++) {
             int i = order[q];
             Plan p = trials[i];
-            if ((p.path == PATH_GRID) != grids) continue;
+            if (TRIAL_LATER(i) != later) continue;
+            const int grids = p.path == PATH_GRID;
+            if (later && !grids && !numbers && named.cost * (double)(WINDOWS * half) / 8 > (double)least * 5 / 4) { sizes[i] = INT64_MAX / 4; continue; }     // (the estimate is good for sound, and much too high for other data)
             if (lead >= 0 && p.path == PATH_BWT && i != lead) { sizes[i] = INT64_MAX / 4; continue; }
             Buf b = {0};
             int64_t stride = p.path == PATH_NUM ? p.num.w * p.num.c
@@ -3445,6 +3644,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             if (p.path == PATH_NUM) p.num.o = 0;
             if (p.path == PATH_GRID) p.grid.o = 0;
             int64_t h = half > 4 * stride ? half : 4 * stride;   // a grid needs a few rows
+            if (named.c && p.path == PATH_NUM && p.num.w == named.w && p.num.c == named.c && o == named.at && h < 256 * stride) h = 256 * stride < TRIAL_B ? 256 * stride : TRIAL_B;      // each channel has as much to learn, whatever their number is
             if (h > (n - omax) / WINDOWS) h = (n - omax) / WINDOWS;
             const int64_t *const at = win;
             int64_t coded = 0, first = 0, firsts = 0;
@@ -3484,6 +3684,7 @@ static Plan analyze(const uint8_t *in, int64_t n) {
             if (trials[i].path == PATH_BWT && i != lead) sizes[i] = (int64_t)((double)sizes[lead] * guess0[i] / guess0[lead]);
         for (int x = 0; x < count; x++) for (int y = x + 1; y < count; y++)
             if (sizes[order[y]] < sizes[order[x]]) { int t = order[x]; order[x] = order[y]; order[y] = t; }
+        if (round == 0) memcpy(early, sizes, (size_t)nt * sizeof *early), soon = sizes[order[0]];
         // Records that no plan codes in under 4 bits a byte are tried with context mixing, which
         // is slower and pays only there.
         if (round == 0 && sizes[order[0]] * 2 >= WINDOWS * half && nt < 46) {
@@ -3545,6 +3746,29 @@ static Plan analyze(const uint8_t *in, int64_t n) {
         g_stage[4 + round] += now() - ts; ts = now();
     }
     int best = order[0];
+    // Sound has much to learn in windows as short as that, so if it's to be numbers at all, then as it is
+    if (g_sound.c && trials[best].path == PATH_NUM) {
+        int is = -1; for (int i = 0; i < nt; i++) if (trials[i].path == PATH_NUM && trials[i].num.w == g_sound.w && trials[i].num.c == g_sound.c && (is < 0 || sizes[i] < sizes[is])) is = i;
+        if (is >= 0 && (double)sizes[is] < 1.1 * (double)sizes[best]) best = is;
+    }
+    // In windows as short as that many channels look like none, since each has as much to learn. A longer piece tells
+    if (!g_sound.c && n >= 1 << 18 && (trials[best].path == PATH_NUM || named.c)) {
+        int which[2] = {best}, c = 1; int64_t takes[2];
+        // the shape that sound.h names: if its rows are long, so that windows hold few, or if a picture or another shape was hardly better
+        const int is_named = trials[best].path == PATH_NUM && trials[best].num.w == named.w && trials[best].num.c == named.c && trials[best].num.o == named.at;
+        if (named.c && !is_named) for (int i = 0; i < nt; i++) if (trials[i].path == PATH_NUM && !trials[i].num.dec && trials[i].num.w == named.w && trials[i].num.c == named.c && trials[i].num.o == named.at) {
+            const double ratio = sizes[i] == early[i] ? (double)early[i] / (double)soon : (double)sizes[i] / (double)sizes[best];       // (the first: it was left out)
+            const int numbers = trials[best].path == PATH_NUM;       // then the estimate was lower for the shape that was named. Else it's only good within 10% for sound
+            if ((numbers || named.cost < 1.12 * g_best_cost) && ratio < (named.w * named.c >= 12 ? 1.4 : numbers || trials[best].path == PATH_GRID ? 1.05 : 0)) which[c++] = i;
+            break;
+        }
+        for (int part = n >= 3 << 20 ? 4 : 1; part && c > 1; part = part > 1 && (double)takes[0] < 1.3 * (double)takes[1] && (double)takes[1] < 1.3 * (double)takes[0]) {      // a quarter of it is enough where one is far better
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
+            for (int k = 0; k < c; k++) takes[k] = piece_takes(in, n, trials[which[k]], part);
+            best = which[takes[1] < takes[0]];
+            if (SWITCH("FAST_DEBUG")) for (int k = 0; k < c; k++) fprintf(stderr, "on a longer piece, plan %d takes %lld%s\n", which[k], (long long)takes[k], which[k] == best ? "  <" : "");
+        }
+    }
     if (SWITCH("FAST_FORCE") && atoi(SWITCH("FAST_FORCE")) < nt) best = atoi(SWITCH("FAST_FORCE"));   // for experiments
     if (SWITCH("FAST_DEBUG")) {
         void describe(Plan p, char *s);
@@ -3556,6 +3780,27 @@ static Plan analyze(const uint8_t *in, int64_t n) {
         fprintf(stderr, "  periods:");
         for (int i = 0; i < np; i++) fprintf(stderr, " %d", periods[i]);
         fprintf(stderr, "\n");
+    }
+    if (trials[best].path == PATH_NUM && !trials[best].num.dec) {
+        // two channels that are alike look like one there
+        if (trials[best].num.c == 1 && trials[best].num.w > 1 && trials[best].num.w < 8 && so_pair(in + trials[best].num.o, n - trials[best].num.o, trials[best].num.w)) {
+            if (SWITCH("FAST_DEBUG")) fprintf(stderr, "these are two channels\n");
+            Plan way[3] = {trials[best], trials[best], trials[best]};
+            way[0].num.c = way[2].num.c = 2; way[0].num.p = 2;           // mostly it is so. But some, with a voice that is the same in both, are better as one
+            // Which of them comes first is found before they are tried. With right and the left after it as a pair, a sound after a short header was taken as one, and took 16% more
+            way[0].num.o = way[2].num.o += so_first(in + way[0].num.o, n - way[0].num.o, way[0].num.w, 2) * way[0].num.w;
+            const int ways = trials[best].num.p == 2 ? 2 : 3, part = n >= 3 << 20 ? 4 : 1;
+            int64_t takes[3]; int least = 0;
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
+            for (int k = 0; k < ways; k++) takes[k] = piece_takes(in, n, way[k], part);
+            if (ways > 2 && takes[2] < takes[0]) least = 2;
+            if ((double)takes[1] * 1000 < (double)takes[least] * (1000 - PAIR_AHEAD)) least = 1;
+            if (SWITCH("FAST_DEBUG")) fprintf(stderr, "as two channels %lld, as one %lld, two with order %d %lld\n", (long long)takes[0], (long long)takes[1], trials[best].num.p, ways > 2 ? (long long)takes[2] : 0ll);
+            trials[best] = way[least];
+        }
+        const int k = so_first(in + trials[best].num.o, n - trials[best].num.o, trials[best].num.w, trials[best].num.c);
+        if (SWITCH("FAST_DEBUG") && k) fprintf(stderr, "rows begin %d samples later\n", k);
+        trials[best].num.o += k * trials[best].num.w;
     }
     return trials[best];
 }
@@ -3675,15 +3920,20 @@ static int mix_pays(const uint8_t *in, int64_t n, const Plan *pl) {
     Buf a = {0}, b = {0};
     int far = 0, list = text ? LN_TEXT : LN_TABLES;   // the likeliest one, for a first look
     int64_t other[2] = {0}, last[2] = {0};
+    double small = 0;
     g_trial = 1;
     if (pl) {                                         // sound and the like are far off, and one small window tells
         encode_plan(in + o + (n / 2 - o) / stride * stride, FIRST / stride * stride, rival, &a);
         mix_encode(in + n / 2, FIRST / stride * stride, list, &b);
         far = b.n * 1000 > a.n * (LN_PAYS + 3 * LN_FAR);
+        small = (double)a.n * 8 / (double)(FIRST / stride * stride);
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "mixing: on one small window %.3f of the plan\n", (double)b.n / (double)a.n);
     } else if (!text) {                               // what isn't text took from 0.1 to 0.87 of sorting, on 90 files, and as much as sorting or less on 160 long blocks
         list = mix_list(in, n);
-        if (list != LN_TEXT || n >= LN_LONGDATA) { g_trial = before; return READ_LAST + list; }
+        if (list != LN_TEXT || n >= LN_MIXED) { g_trial = before; return READ_LAST + list; }
+        // Text with pictures in it, or tables of texts: two windows said 0.84 to 0.94 where it was 0.76 to 0.9 of all, on 16 of 23. So both ways are tried on all of it.
+        g_trial = before; g_promise = 0; g_unsure = 1;
+        return READ_BYTES;
     }
     int limit = LN_PAYS, seen = 0, clear = 0;
     for (int k = 0; k < 2 && !far && !clear; k++) {
@@ -3707,7 +3957,7 @@ static int mix_pays(const uint8_t *in, int64_t n, const Plan *pl) {
     if (limit == LN_PROSE && (other[0] + other[1] - last[0] - last[1]) * 1000 < seen * WINDOW * LN_SAVES) limit = LN_DENSE;
     g_far = far;
     int pays = !far && (last[0] + last[1]) * 1000 < (other[0] + other[1]) * limit;
-    g_promise = (double)(other[0] + other[1]) * 8 / (double)(seen * (WINDOW / stride * stride) + !seen);
+    g_promise = seen ? (double)(other[0] + other[1]) * 8 / (double)(seen * (WINDOW / stride * stride)) : small;       // where the small window has settled it, that's all that is known
     // On long data a 32nd of it tells more than two windows: those had once cost a sixth of the size of 42 MB, and of 31 MB a seventh.
     if (!pl && n >= LN_LONGDATA && pays) pays = long_share(&(LongRun){in, n, list, 0, NULL}) * limit > 1000;
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "mixing: %s %lld, by last bytes %.3f of it with list %d, for %lld bytes\n", pl ? "the plan" : "sorting", (long long)(other[0] + other[1]), (double)(last[0] + last[1]) / (double)(other[0] + other[1] + 1), list, (long long)n);
@@ -3756,13 +4006,26 @@ static int mix_beats(const uint8_t *in, int64_t n, int64_t size, int look, Buf *
 #endif
 #define SU_NOISE 6.5                                      // bits a byte: nothing helps there
 #define SU_NEAR 0.8
-enum { SU_WINDOWS = 8, SU_LEAST = 1 << 12, SU_FROM = 1 << 18 };
+#ifndef SU_FROM
+#define SU_FROM (1 << 16)            // shorter data was compared on all of it
+#endif
+#ifndef SU_SHORT
+#define SU_SHORT 1.0                 // up to 256 KB the windows are an eighth of the data and more, so the sign has to be clearer
+#endif
+// The windows can't know what is learned over all of the data, which counts for more the shorter it is: a table of 258 KB took 24% less by last bytes, where they had promised 0.5% more
+#ifndef SU_HOPE
+#define SU_HOPE 1.12
+#endif
+#ifndef SU_BRIEF
+#define SU_BRIEF (1 << 20)
+#endif
+enum { SU_WINDOWS = 8, SU_LEAST = 1 << 12 };
 static int last_after_all(const uint8_t *in, int64_t n, int64_t size, double promise, int limit, Buf *b, Plan *pl) {
     const double took = (double)size * 8 / (double)n;
-    if (n < SU_FROM || took > SU_NOISE || took < SU_NEAR * promise || promise <= 0 || SWITCH("NO_SURPRISE")) return 0;
+    if (n < SU_FROM || took > SU_NOISE || took < (n < 1 << 18 ? SU_SHORT : SU_NEAR) * promise || promise <= 0 || SWITCH("NO_SURPRISE")) return 0;
     const int64_t w = (n / SU_PART > SU_LEAST ? n / SU_PART : SU_LEAST) / 4096 * 4096, most = g_most;
     const int list = mix_list(in, n), before = g_trial;
-    const double enough = (double)size * limit / 1000 * (double)(w * SU_WINDOWS) / (double)n;       // from there on they don't promise less
+    const double enough = (double)size * limit / 1000 * (double)(w * SU_WINDOWS) / (double)n * (n < SU_BRIEF ? SU_HOPE : 1);       // from there on they don't promise less
     int64_t sum = 0;
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
     for (int i = 0; i < SU_WINDOWS; i++) {
@@ -3788,6 +4051,210 @@ static int last_after_all(const uint8_t *in, int64_t n, int64_t size, double pro
     encode_plan(in, n, *pl, b);
     const int wins = b->n <= g_most;
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "surprise: %lld by last bytes, so %s\n", (long long)b->n, wins ? "these" : "no change");
+    g_most = most;
+    return wins;
+}
+
+// Is this a picture whose pixels are drawn and not taken, so that they are mostly the same as a neighbor? Then its list of contexts, with the length of a row and of a pixel, or else 0.
+// Rows are as long as the distance at which the edges, where a byte isn't the same as the one before, stand below each other.
+#ifndef PX_EDGES
+#define PX_EDGES 50                                     // so many edges of 1000 have to go on in the next row
+#endif
+#ifndef PX_HOPE
+#define PX_HOPE 1050                                    // in windows it may take so many thousandths of what a usual list takes in the same ones
+#endif
+#define PX_OTHER 950                                    // or so many where another kind of way won
+#ifndef PX_DOUBT
+#define PX_DOUBT 975                                    // or so many where the rows are in doubt
+#endif
+#ifndef PX_CLEAR
+#define PX_CLEAR 1000                                   // with so many, the usual list isn't even tried on all of the data. In 385 pictures that cost 1.1 KB of 9.6 MB
+#ifndef PX_CERTAIN
+#define PX_CERTAIN 955                                  // or so many where the rows are in doubt
+#endif
+#endif
+#define PX_TABLE 200                                    // and so many where the rows are short
+#ifndef PX_ALIKE
+#define PX_ALIKE 0.7                                    // rows with so many of the most edges that go on are good ones
+#endif
+#ifndef PX_BEFORE
+#define PX_BEFORE 850                                   // with so many of what the coder for soft pictures takes, that isn't tried on all of the data
+#endif
+#define PX_SURE 250                                     // with so many edges that go on, all windows are looked at
+#ifndef PX_FAR
+#define PX_FAR 1050                                     // and with more than so many in the first window, no others are looked at
+#endif
+enum { PX_PLACES = 16, PX_SPAN = 1024, PX_LEAST = 512, PX_ROWS = 4, PX_VOTED = 4, PX_NARROW = 100 };
+static double picture_on(const uint8_t *in, int64_t n, int64_t T, int pixel) {      // how many of the edges go on where rows have T bytes
+    const int64_t from = T + pixel, rest = n - from, span = rest < PX_SPAN * PX_PLACES ? rest / PX_PLACES : PX_SPAN;
+    if (T < LN_NARROWEST || T > LN_WIDEST || T % pixel || n < PX_ROWS * T || span < 1) return 0;
+    int64_t edges = 0, on = 0;
+    for (int j = 0; j < PX_PLACES; j++) {
+        const uint8_t *const p = in + from + (rest - span) * j / (PX_PLACES - 1), *const u = p - T;
+        for (int64_t i = 0; i < span; i++) { const int edge = p[i] != p[i - pixel]; edges += edge; on += edge & (p[i] == u[i]) & (p[i - pixel] == u[i - pixel]); }
+    }
+    return (double)on / (double)(edges + 16);
+}
+// Rows by their edges: the same eight bytes around an edge come back a row later. Each of some edges votes for the distances to where they do, and the rarer they are, the more a vote counts.
+static int rows_by_edges(const uint8_t *in, int64_t n, int pixel, int *rows, int most) {
+    enum { EDGES = 64, REACH = LN_WIDEST, SEARCH = 4096, COMMON = 64 };
+    if (n < 256) return 0;
+    uint32_t *const votes = got(calloc(REACH + 1, sizeof *votes));
+    uint8_t *const same = got(malloc(REACH + 8));
+    for (int k = 0; k < EDGES; k++) {
+        int64_t at = 4 + (n - 16) * k / EDGES;
+        const int64_t end = least(at + SEARCH, n - 8);
+        while (at < end && in[at] == in[at - pixel]) at++;
+        const int reach = (int)least(REACH, n - 4 - at);
+        if (at >= end || reach < LN_NARROWEST) continue;
+        const uint8_t *const p = in + at - 4;
+        const uint8_t a = p[0], b = p[3], c = p[4], d = p[7];
+        for (int i = 0; i < reach; i++) same[i] = (p[i] == a) & (p[i + 3] == b) & (p[i + 4] == c) & (p[i + 7] == d);
+        memset(same, 0, 1); memset(same + reach, 0, 8);
+        int found = 0, where[COMMON];
+        for (int i = 0; i < reach && found < COMMON; i += 8) {
+            uint64_t v;
+            memcpy(&v, same + i, 8);
+            for (; v && found < COMMON; v &= v - 1) {
+                const int by = i + (__builtin_ctzll(v) >> 3);
+                if (by >= LN_NARROWEST && !memcmp(p, p + by, 8)) where[found++] = by;
+            }
+        }
+        for (int i = 0; i < found && found < COMMON; i++) votes[where[i]] += 1024 / found;
+    }
+    int count = 0;
+    for (; count < most; count++) {
+        int best = 0;
+        for (int i = LN_NARROWEST; i <= REACH; i++) if (votes[i] > votes[best] && i % pixel == 0) best = i;
+        if (!best) break;
+        rows[count] = best; votes[best] = 0;
+    }
+    free(votes); free(same);
+    return count;
+}
+static int picture_list(const uint8_t *in, int64_t n, int *sure) {       // *sure: 1 where many edges go on
+    int rows[16 + PX_VOTED], count = 0, best = 0, pixel = 1;
+    int64_t differ[5] = {0};                            // from the byte so far before: the least of it tells how long a pixel is
+    for (int j = 0; j < PX_PLACES; j++) {
+        const int64_t span = n - 4 < PX_SPAN * PX_PLACES ? (n - 4) / PX_PLACES : PX_SPAN;
+        const uint8_t *const p = in + 4 + (n - 4 - span) * j / (PX_PLACES - 1);
+        for (int z = 1; z <= 4; z++) for (int64_t i = 0; i < span; i++) differ[z] += p[i] != p[i - z];
+    }
+    for (int z = 2; z <= 4; z++) if (differ[z] * 100 < differ[pixel] * (pixel == 1 ? 80 : 98)) pixel = z;
+    if (g_known.n == n) { count = g_known.np; memcpy(rows, g_known.p, sizeof g_known.p); } else count = byte_periods(in, n, rows, 8);
+    count += rows_by_edges(in, n, pixel, rows + count, PX_VOTED);
+    // Where shapes are round, their edges go to the left or right from row to row, and the row seems a pixel longer or shorter. It is in the middle of these.
+    double most = 0, part[16 + PX_VOTED];
+    for (int k = 0; k < count; k++) {
+        double on[7], full = 0;
+        const int T = rows[k];
+        part[k] = 0;
+        if (T % pixel || picture_on(in, n, T, pixel) * 2 < most) continue;
+        for (int i = 0; i < 7; i++) on[i] = picture_on(in, n, T + (i - 3) * pixel, pixel);
+        for (int i = 1; i < 6; i++) { const double all = on[i - 1] + 2 * on[i] + on[i + 1]; if (all > full) { full = all; rows[k] = T + (i - 3) * pixel; } }
+        part[k] = full / 4;
+        most = full / 4 > most ? full / 4 : most;
+    }
+    // Several rows are nearly as good as one, so the shortest of the good ones is the row.
+    for (int k = 0; k < count; k++) if (part[k] > PX_ALIKE * most && (!best || rows[k] < best)) best = rows[k];
+    *sure = 0;
+    if (!best) return 0;
+    for (int q = 8; q > 1; q--) if (best % q == 0 && best / q % pixel == 0) {
+        const int T = best / q;
+        if (picture_on(in, n, T - pixel, pixel) + 2 * picture_on(in, n, T, pixel) + picture_on(in, n, T + pixel, pixel) > 4 * PX_ALIKE * most) { best = T; break; }
+    }
+    most = picture_on(in, n, best, pixel);
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "picture: rows of %d bytes, pixels of %d, %.3f of the edges go on, for %lld bytes\n", best, pixel, most, (long long)n);
+    *sure = most * 1000 >= PX_SURE;
+    if (best < PX_NARROW && most * 1000 < PX_TABLE) return 0;       // records and tables have so short rows, but pictures don't
+    return most * 1000 < PX_EDGES ? 0 : LN_WIDE(pixel == 1 ? LN_PIXELS : LN_COLORS, best, pixel);
+}
+// What windows take by the neighbors, against a usual list in the same ones, since both begin anew there. 0 where the data is too short for that. *part: the bytes of the neighbors for each byte of the data.
+static double picture_share(const uint8_t *in, int64_t n, int list, int usual, int sure, double *part) {
+    enum { PLACES = 4, LEAST = 1 << 13, ROWS = 12 };
+    const int64_t row = list >> 6, w = (LEAST > ROWS * row ? (LEAST + row - 1) / row : ROWS) * row;
+    const int before = g_trial;
+    if (n < 4 * PLACES * w) return 0;
+    int64_t sum = 0, theirs = 0;
+    int seen = 0;
+    g_trial = 1;
+    for (int from = 0; from < PLACES; from = seen) {     // the first one often settles it, but may be an empty part of a real picture
+        const int to = from || sure ? PLACES : 1;
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
+        for (int k = 2 * from; k < 2 * to; k++) {
+            const int outer = g_trial, place = (k >> 1) + PLACES / 2 & (PLACES - 1);
+            Buf a = {0};
+            g_trial = 1;
+            mix_encode(in + (n / row - w / row) * (2 * place + 1) / (2 * PLACES) * row, w, k & 1 ? usual : list, &a);
+            g_trial = outer;
+#pragma omp atomic
+            *(k & 1 ? &theirs : &sum) += a.n;
+            free(a.p);
+        }
+        seen = to;
+        if (sum * 1000 > theirs * PX_FAR) break;
+    }
+    g_trial = before;
+    *part = (double)sum / (double)(seen * w);
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "picture: %d windows take %.3f of the usual list %d\n", seen, (double)sum / (double)theirs, usual);
+    return (double)sum / (double)theirs;
+}
+// What is known of the data at p, as of when its usual list was chosen: PX_NO, or that the neighbors may win. So nobody asks twice.
+static int picture_early(const uint8_t *in, int64_t n, int usual) {
+    double part = 0;
+    int sure = 0;
+    const int list = n >= PX_LEAST ? picture_list(in, n, &sure) : 0;
+    const double share = list ? picture_share(in, n, list, usual, sure, &part) : 1;
+    g_picture.p = in; g_picture.n = n;
+    g_picture.list = share * 1000 > (sure ? PX_HOPE : PX_DOUBT) ? 0 : list;
+    if (!share || share * 1000 > (sure ? PX_CLEAR : PX_CERTAIN)) return 0;
+    g_picture.list = 0;                                   // it is taken at once
+    return list;
+}
+// The same question before the coder for soft pictures packs all of it by the plan pl. It packs the same windows, whole rows of its own.
+static int picture_before(const uint8_t *in, int64_t n, const Plan *pl) {
+    enum { PLACES = 4, LEAST = 1 << 13, ROWS = 12 };
+    int sure = 0;
+    const int list = picture_list(in, n, &sure), before = g_trial;
+    const int64_t o = pl->grid.o, stride = (int64_t)pl->grid.W * pl->grid.C * pl->grid.sb, most = LEAST > ROWS * (list >> 6) ? LEAST : ROWS * (list >> 6), w = (most + stride - 1) / stride * stride;
+    if (!list || !sure || n - o < 4 * PLACES * w) return 0;
+    Plan rival = *pl;
+    rival.grid.o = 0;
+    int64_t sum = 0, theirs = 0;
+    g_trial = 1;
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1)
+    for (int k = 0; k < 2 * PLACES; k++) {
+        const int outer = g_trial;
+        const uint8_t *const p = in + o + ((n - o) / stride - w / stride) * (2 * (k >> 1) + 1) / (2 * PLACES) * stride;
+        Buf a = {0};
+        g_trial = 1;
+        if (k & 1) encode_plan(p, w, rival, &a); else mix_encode(p, w, list, &a);
+        g_trial = outer;
+#pragma omp atomic
+        *(k & 1 ? &theirs : &sum) += a.n;
+        free(a.p);
+    }
+    g_trial = before;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "picture: before the grid, windows take %.3f of it, for %lld bytes\n", (double)sum / (double)theirs, (long long)n);
+    return sum * 1000 < theirs * PX_BEFORE ? list : 0;
+}
+// Does that take less than the `size` bytes that the way *pl took? If so, *pl tells how. As mix_beats().
+static int picture_beats(const uint8_t *in, int64_t n, int64_t size, Buf *b, Plan *pl) {
+    int sure = 0;
+    const int knows = g_picture.p == in && g_picture.n == n, list = knows ? g_picture.list : picture_list(in, n, &sure);
+    const int64_t most = g_most;
+    g_picture.p = NULL;
+    if (!list) return 0;
+    if (!knows) {
+        double part = 0;
+        const double share = picture_share(in, n, list, LN_EVEN, sure, &part), took = (double)size / (double)n, hope = sure ? PX_HOPE : PX_DOUBT;
+        if (pl->path == PATH_BWT ? share * 1000 > hope : part > took && (share * 1000 > PX_OTHER || part > 1.5 * took)) return 0;
+    }
+    *pl = (Plan){PATH_BWT, .mode = READ_LAST + list};
+    g_most = size - 1;
+    encode_plan(in, n, *pl, b);
+    const int wins = b->n <= g_most;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "picture: %lld by neighbors, %lld another way\n", (long long)b->n, (long long)size);
     g_most = most;
     return wins;
 }
@@ -3825,6 +4292,7 @@ static uint8_t *hold(int64_t n) {
 #define HOLD_ROOM (7 * OPEN_CAP)
 #endif
 static __thread int g_no_tokens, g_no_decimals;
+static __thread int g_pixels;                           // the depth of the picture that is packed: a large one is tried by its colors one level deeper than other data
 // A block of video may be longer than the 48 MiB that others have at the most. It is in memory twice, packed and restored, so that much less is left for the rest.
 static int64_t hold_limit(int64_t n) { return 8 * (n < 32 << 20 ? n : 32 << 20) + HOLD_ROOM - (n > LONGEST_BLOCK ? 2 * (n - LONGEST_BLOCK / 4 * 3) : 0); }
 static int64_t open_cap(void) { return g_block > LONGEST_BLOCK ? OPEN_CAP / 3 : OPEN_CAP; }
@@ -4029,10 +4497,33 @@ static void open_place(Buf *b, int64_t from, int64_t to, int64_t n) {
     must((g_held += (int64_t)sizeof(Place)) <= g_hold_most);
     put(b, &(Place){from, to, n}, sizeof(Place));
 }
+// A place in the data where a block of a stream begins, and the text before it, if that is known. blocks.h can tell, as it has the whole file: it follows the stream to there.
+typedef struct { int64_t bit; int have, users; uint8_t text[1 << 15]; } MiPlace;           // bit -1: none; have -1: not known. Bits count from where the data begins
+static __thread MiPlace *g_into;           // if asked for: where a stream goes on behind the end that compress_body() chose within it,
+static __thread int64_t g_into_at;         // and which end that was
 static __thread int g_may_end;             // for the next call of compress_body() only: it may take less than all of the data,
 static __thread int64_t g_ends;            // and says here where that ends, if not at the end
 static __thread int g_runs_on;             // whether a packed stream goes on behind the end
+// The bytes of a packed text are like noise, unless the text repeats so much that it's far longer. Here and there numbers pass for a stream, and to take those out gains nothing and shifts all numbers behind them. But their
+// bytes are no noise: some values come more often. Blocks of fixed codes and stored ones may be like the text, so they don't tell
+static int open_is_numbers(const uint8_t *in, const DfStream *s) {
+    const int64_t n = s->bits >> 3, m = n < 4096 ? n : 4096;
+    if (s->n > 4 * n) return 0;
+    for (int64_t k = 0; k < s->nb; k++) if (s->blk[k].type != 2) return 0;
+    for (int64_t at = 0;; at += (n - m) / 2 + 1) {         // in three places: a part that repeats a lot isn't like noise either, nor is the block that middle.h puts in front
+        int64_t often[256] = {0}, same = 0;                // pairs of bytes that are the same
+        if (at > n - m) at = n - m;
+        for (int64_t i = at; i < at + m; i++) same += often[in[i]]++;
+        if (same * 256 <= m * (m - 1) + 2048) return 0;    // twice as many as in noise
+        if (at == n - m) return 1;
+    }
+}
+// What lies between the streams isn't packed any deeper than the data that held them. So within a stream it keeps its depth, and the ways that are tried there.
+static int open_depth(int depth, int part) { return part || !depth ? depth + 1 : depth; }
+enum { OPEN_REST = 8 };                                // bit d + 8 of g_rest: what is packed at depth d is what open_encode() left at the same depth, so it doesn't look again
+static __thread int g_rest;                            // bit d: what is packed at depth d is what a search left. Without its codes it may look as if there were more, but none is taken from it
 static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int may_end) {
+    if (g_rest >> (OPEN_REST + depth) & 1) return 0;
     DfStream s = {0};
     LzStream z = {0};
     DfPred *P = NULL;
@@ -4047,6 +4538,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
     int pics = 0, cuts = 0;
     int64_t pixels = 0, streams = 0, pieces = 0, joints = 0;     // of streams that come in more than one
     const int64_t most = open_cap();
+    int64_t *fixed = NULL, nfixed = 0;                      // the bytes between the streams that open_decode() needs early
     FdStream *stream = NULL;
     FlNotes fm;
     Coder fc = {0};
@@ -4074,10 +4566,27 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
                 opened = (opened || joined) && s.n <= room;
             }
             if (!opened && s.n > room && may_end && room < most / 4 * 3 && i >= OPEN_PIECE && n - i >= OPEN_PIECE) { n = g_ends = i; break; }
+            // A stream whose text alone is too long is taken up to the end of a block in it. The next piece begins with the block after that (middle.h).
+            if (!opened && s.n > room && may_end) {
+                int k = s.nb - 1;                              // the first block that is left to the next piece
+                while (k > 1 && n - i - (s.blk[k].bit >> 3) < OPEN_PIECE) k--;
+                const int64_t len = k > 1 ? s.blk[k].bit >> 3 : 0;
+                if (len >= OPEN_PIECE) {
+                    n = g_ends = i + len;
+                    if (g_into) {
+                        const int64_t end = s.blk[k - 1].end;
+                        g_into->bit = s.blk[k].bit & 7; g_into->have = (int)least(end, 1 << 15); g_into_at = n;
+                        memcpy(g_into->text, s.text + end - g_into->have, (size_t)g_into->have);
+                    }
+                    i--;
+                    continue;
+                }
+            }
             const int64_t to = i + (s.bits >> 3);
             if (to > refused) refused = to;                // unless it is used
             waste += s.n + 1000 * (int64_t)s.nb;
             if (!opened || s.bits < 8 * 48 || s.nt < 16) continue;
+            if (!cut.n && open_is_numbers(in + i, &s)) continue;
         }
         if (!m) {
             P = got(calloc(1, sizeof *P)); m = got(malloc(sizeof *m)); kept = got(malloc(sizeof *m));
@@ -4132,6 +4641,10 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
         }
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  stream at %lld: %lld bytes, text %lld, habit %d, notes %lld\n", (long long)i, (long long)len, (long long)(mode ? s.n : z.n), mode, (long long)(c.o - was.o));
         put(&part[0], in + done, i - done);
+        if (mode == OPEN_LZW) {                             // how wide its symbols are, which open_decode() reads before it closes the holes. If that is also the last byte of a checksum, this has to stay
+            if (!(nfixed & (nfixed + 1))) fixed = got(realloc(fixed, (size_t)(2 * nfixed + 2) * sizeof *fixed));
+            fixed[nfixed++] = part[0].n - 1;
+        }
         for (int k = 1; k < cut.n && mode != OPEN_LZW; k++) put(&part[0], in + cut.p[k].at - cut.gap, (size_t)cut.gap);
         done = i + len; packed += len;
         i = done - 1;
@@ -4159,7 +4672,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
                     for (size_t i = 0; i < sizeof gm / 2; i++) ((uint16_t *)&gm)[i] = 32768;
                     coder_init_enc(&gc, rest + 65536);
                     uint8_t *const less = got(malloc((size_t)rest + 32));
-                    const int64_t left = fd_walk(&gm, &gc, part[0].p, rest, less, rest, stream, streams, &x, rule, rules, NULL, NULL);
+                    const int64_t left = fd_walk(&gm, &gc, part[0].p, rest, less, rest, stream, streams, &x, rule, rules, fixed, nfixed, NULL, NULL);
                     gn = coder_finish(&gc);
                     if (rest - left < gn + FD_WORTH) { rules = 0; free(less); }
                     else { free(part[0].p); part[0] = (Buf){.p = less, .n = left, .cap = rest + 32}; }
@@ -4201,14 +4714,21 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
                 put_u64(out, part[k].n);
                 if (!part[k].n) continue;
                 coded.n = 0;
-                compress_inner(part[k].p, part[k].n, held, &coded, NULL, depth + 1);
+                const int rest_was = g_rest, below = open_depth(depth, k);
+                if (below == depth) g_rest |= 1 << (OPEN_REST + depth);
+                compress_inner(part[k].p, part[k].n, held, &coded, NULL, below);
+                g_rest = rest_was;
                 if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  opened: notes %lld; part %d: %lld -> %lld by path %d\n", (long long)cn, k, (long long)part[k].n, (long long)coded.n, coded.p[0]);
                 put_u64(out, coded.n);
                 put(out, coded.p, coded.n);
             }
             for (int k = 0; k < pics; k++) {
                 coded.n = 0;
+                const int no_tokens = g_no_tokens, no_decimals = g_no_decimals, pixels = g_pixels;
+                g_no_tokens = g_no_decimals = 1;      // they are no text
+                g_pixels = depth + 1;
                 compress_inner(pic[k].b.p, pic[k].b.n, held, &coded, NULL, depth + 1);
+                g_no_tokens = no_tokens; g_no_decimals = no_decimals; g_pixels = pixels;
                 if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  opened: pictures %lld wide: %lld -> %lld by path %d\n", (long long)pic[k].w, (long long)pic[k].b.n, (long long)coded.n, coded.p[0]);
                 put_u64(out, pic[k].b.n);
                 put_u64(out, coded.n);
@@ -4220,7 +4740,7 @@ static int open_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int ma
     }
     if (m) { df_done(P); free(m); free(kept); free(c.out); free(fc.out); }
     for (int k = 0; k < pics; k++) free(pic[k].b.p);
-    cut_free(&cut); free(stream);
+    cut_free(&cut); free(stream); free(fixed);
     df_free(&s);
     free(z.text); free(coded.p);
     for (int k = 0; k < 3; k++) free(part[k].p);
@@ -4269,7 +4789,7 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth, int more) {
         if (!len) continue;
         const int64_t size = (int64_t)get_u64(r);
         Rd q = {get_bytes(r, size), size, 0};
-        decompress_body(&q, part[k], len, depth + 1);
+        decompress_body(&q, part[k], len, open_depth(depth, k));
     }
     if (rules) {                                            // the numbers that follow from the streams are filled in at the end
         FdNotes gm;
@@ -4277,7 +4797,7 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth, int more) {
         Coder gc = {0};
         coder_init_dec(&gc, numbers, gn);
         uint8_t *const all = hold(rest);
-        fd_walk(&gm, &gc, part[0], lens[0], all, rest, NULL, INT32_MAX, NULL, rule, rules, &hole, &holes);
+        fd_walk(&gm, &gc, part[0], lens[0], all, rest, NULL, INT32_MAX, NULL, rule, rules, NULL, 0, &hole, &holes);
         free(part[0]);
         part[0] = all; lens[0] = rest;
     }
@@ -4399,6 +4919,301 @@ static void open_decode(Rd *r, uint8_t *out, int64_t n, int depth, int more) {
     for (int k = 0; k < 3; k++) free(part[k]);
     for (int k = 0; k < pics; k++) free(pic[k].b.p);
     cut_free(&cut); free(text.p);
+}
+
+// Data that holds blocks of bzip2 (unbzip.h), opened: what lies between them, their texts, and the tables of those whose packer chose others. Blocks that follow each other are a run. It begins and ends at any bit; what
+// other bits its first and last byte have is kept with the rest. All of it is found again from the notes, and then the blocks are packed side by side.
+typedef struct { int64_t from, n, kept; int longest, tie, run; } BzPiece;                 // the text of a block, and where its tables are kept
+typedef struct { int64_t gap; uint32_t sum; int shift, last, over; } BzRun;               // sum: the one of the stream before its first block. last: the stream ends behind it. over: bits of its last byte, if not
+typedef struct { uint8_t *p; int64_t bits, n; uint32_t sum; BzBlock k; int ok; } BzMade;
+static uint32_t bz_turn(uint32_t c) { return c << 1 | c >> 31; }
+static int bz_fresh(const uint8_t *before, int64_t n, int shift) { return !shift && n >= 4 && !memcmp(before + n - 4, "BZh", 3) && before[n - 1] >= '1' && before[n - 1] <= '9' ? before[n - 1] - '0' : 0; }
+#define BZ_PAYS 20000                                     // at most as many bytes of text for each byte that a block takes: 200 bytes may hold 180 MB, all of which would be packed to save 200. Logs of one line reach 5,400
+static int bz_encode(const uint8_t *in, int64_t n, Buf *out, int depth, int may_end) {
+    int64_t at = bz_find(in, n, 0);
+    if (at < 0) return 0;
+    pthread_once(&bz_once, bz_tables);
+    Buf part[3] = {{0}}, coded = {0}, list = {0}, tables = {0};          // the rest, the texts, the tables; and what is known of each block
+    const int64_t room = least(open_most(n), open_cap()), whole = n;
+    const int threads = g_threads > 1 ? g_threads : 1, batch = threads > 1 ? 2 * threads : 1;
+    BzMade *const made = got(calloc((size_t)batch, sizeof *made));
+    int64_t *const mark = got(malloc((size_t)batch * sizeof *mark));
+    int full = 0, few = 0;
+    while (at >= 0 && !full) {
+        int k = 0;
+        for (; k < batch && at >= 0; k++) { mark[k] = at; at = bz_find(in, n, at + 48); }
+        #pragma omp parallel num_threads(threads < k ? threads : k)
+        {
+            BzWork *const w = bz_work();
+            #pragma omp for schedule(dynamic)
+            for (int i = 0; i < k; i++) {
+                BzMade *const m = &made[i];
+                m->ok = w && bz_open(w, in, n, mark[i], &m->k) && m->k.n - (1 << 20) <= BZ_PAYS * ((m->k.end - mark[i]) >> 3);
+                if (!w) {
+                    #pragma omp atomic write
+                    few = 1;
+                }
+                if (m->ok) { m->n = w->nrun; m->p = malloc((size_t)w->nrun); if (m->p) memcpy(m->p, w->run, (size_t)w->nrun); else m->ok = 0; }
+            }
+            bz_free(w);
+        }
+        for (int i = 0; i < k; i++) {
+            BzMade *const m = &made[i];
+            const int64_t *const was = list.n ? (const int64_t *)(list.p + list.n - (int64_t)(sizeof(int64_t) + sizeof(BzBlock))) : NULL;
+            const int64_t end = was ? ((const BzBlock *)(was + 1))->end : 0;
+            full |= m->ok && part[1].n + m->k.n > room;
+            if (m->ok && !full && (mark[i] == end || mark[i] >> 3 >= (end + 7) >> 3)) {
+                if (part[1].n + m->k.n + 1 > part[1].cap) { part[1].cap = part[1].n + m->k.n + part[1].cap / 2 + 1; part[1].p = got(realloc(part[1].p, (size_t)part[1].cap)); }
+                bz_lengthen(m->p, (int)m->n, part[1].p + part[1].n, NULL);
+                part[1].n += m->k.n;
+                put(&list, &mark[i], sizeof *mark); put(&list, &m->k, sizeof m->k);
+            }
+            free(m->p); m->p = NULL;
+        }
+    }
+    free(made); free(mark);
+    if (few && !list.n) got(NULL);
+    const int64_t blocks = list.n / (int64_t)(sizeof(int64_t) + sizeof(BzBlock));
+    int64_t *const bit = got(malloc((size_t)(blocks + 1) * sizeof *bit));
+    BzBlock *const b = got(malloc((size_t)(blocks + 1) * sizeof *b));
+    for (int64_t k = 0; k < blocks; k++) { const uint8_t *const p = list.p + k * (int64_t)(sizeof *bit + sizeof *b); memcpy(&bit[k], p, sizeof *bit); memcpy(&b[k], p + sizeof *bit, sizeof *b); }
+    free(list.p);
+    if (full && may_end && blocks && b[blocks - 1].end >> 3 >= OPEN_PIECE && n - (b[blocks - 1].end >> 3) >= OPEN_PIECE) n = g_ends = b[blocks - 1].end >> 3;       // the next piece goes on with the next block
+    int64_t found = 0, cn = 0;
+    if (blocks) {
+        FlNotes m;
+        Coder c;
+        fl_notes(&m);
+        coder_init_enc(&c, 64 * blocks + 65536);
+        uint8_t *const run = got(malloc(BZ_MOST + 64));
+        int64_t done = 0, text = 0;
+        for (int64_t k = 0, e; k < blocks; k = e, found++) {
+            int64_t left = 0;
+            for (e = k; e < blocks && (e == k || bit[e] == b[e - 1].end); e++) left += b[e].n;
+            const int64_t from = bit[k] >> 3;
+            const int shift = (int)(bit[k] & 7);
+            put(&part[0], in + done, from - done);
+            if (shift) put(&part[0], &(uint8_t){(uint8_t)(in[from] & ~(0xff >> shift))}, 1);
+            fl_num(&m, &c, 0, from - done);
+            fl_num(&m, &c, 3, shift);
+            const int fresh = bz_fresh(in + done, from - done, shift);
+            int level = fresh, nr;
+            if (!level) {                                                // the least that the first block fits into, if another one follows
+                bz_shorten(part[1].p + text, b[k].n, BZ_MOST, run, &nr);
+                level = e > k + 1 ? (nr + 19) / 100000 : 9;
+                level = level < 1 ? 1 : level > 9 ? 9 : level;
+                fl_num(&m, &c, 3, level);
+            }
+            fl_num(&m, &c, 1, left);
+            uint32_t sum = 0;
+            for (int64_t j = k; j < e; j++) {
+                const int64_t rule = bz_shorten(part[1].p + text, left, 100000 * level - 19, run, &nr);
+                if (!code_p(&c, rule == b[j].n, &m.flag[0], 4)) fl_num(&m, &c, 2, b[j].n);
+                if (!code_p(&c, b[j].longest == 17, &m.flag[1], 4) && !code_p(&c, b[j].longest == 20, &m.flag[2], 4)) {
+                    const int64_t was = tables.n;
+                    for (int64_t x = b[j].tables; x < b[j].tables_end; x += 8) {
+                        const BzBits y = {in, whole, x};
+                        const int64_t some = b[j].tables_end - x;
+                        put(&tables, &(uint8_t){(uint8_t)(bz_look(&y) >> 56 & (some < 8 ? 0xff << (8 - some) : 0xff))}, 1);
+                    }
+                    fl_num(&m, &c, 2, tables.n - was);
+                }
+                if (code_p(&c, b[j].tie > 0, &m.flag[3], 4)) fl_num(&m, &c, 2, b[j].tie);
+                sum = bz_turn(sum) ^ b[j].sum;
+                text += b[j].n; left -= b[j].n;
+            }
+            const int64_t end = b[e - 1].end;
+            BzBits z = {in, n, end};
+            int last = end + 80 <= 8 * n && bz_look(&z) >> 16 == BZ_LAST;
+            uint32_t sums = 0;
+            if (last) {
+                z.at += 48; sums = bz_take(&z, 32);
+                last = (z.at & 7) == 0 || (bz_look(&z) >> (56 + (z.at & 7))) == 0;
+                last &= !fresh || sums == sum;
+                last &= e == blocks || (z.at + 7) >> 3 <= bit[e] >> 3;                 // what looks like the sum may be where the next block begins
+            }
+            done = last ? (z.at + 7) >> 3 : end >> 3;
+            if (code_p(&c, last, &m.flag[4], 4)) {
+                if (!fresh) { for (int64_t j = e - 1; j >= k; j--) { sums ^= b[j].sum; sums = sums >> 1 | sums << 31; } fl_num(&m, &c, 2, sums); }
+            } else {
+                const int over = done < n ? (int)(end & 7) : 0;          // but where the data was cut, it ends with the bits that its last byte still has
+                fl_num(&m, &c, 3, over);
+                if (over) { put(&part[0], &(uint8_t){(uint8_t)(in[done] & 0xff >> over)}, 1); done++; }
+            }
+        }
+        free(run);
+        put(&part[0], in + done, n - done);
+        cn = coder_finish(&c);
+        part[2] = tables;
+        put_u64(out, PATH_SORTED);
+        put_u64(out, (uint64_t)found); put_u64(out, (uint64_t)cn);
+        put(out, c.out, cn);
+        free(c.out);
+        int64_t texts = 0, longest = 0;
+        for (int k = 0; k < 3; k++) { texts += part[k].n; longest = part[k].n > longest ? part[k].n : longest; }
+        const int64_t held = texts + blocks * (int64_t)sizeof(BzPiece) + found * (int64_t)sizeof(BzRun), was = g_held;       // as bz_decode() counts them
+        g_texts += texts;
+        need(need_of(longest));
+        holds(held); working(BZ_WORK);
+        g_held = was;
+        const int64_t more = texts + 10 * longest - 10 * n;
+        if (more > 0) room_more(more);
+        for (int k = 0; k < 3; k++) {
+            put_u64(out, (uint64_t)part[k].n);
+            if (!part[k].n) continue;
+            coded.n = 0;
+            compress_inner(part[k].p, part[k].n, held, &coded, NULL, k ? depth + 1 : depth);           // the rest is as before, but for these blocks
+            if (SWITCH("FAST_DEBUG")) fprintf(stderr, "sorted: %lld blocks in %lld runs, notes %lld; part %d: %lld -> %lld by path %d\n", (long long)blocks, (long long)found, (long long)cn, k, (long long)part[k].n, (long long)coded.n, coded.p[0]);
+            put_u64(out, (uint64_t)coded.n);
+            put(out, coded.p, coded.n);
+        }
+        if (more > 0) room_more(-more);
+        g_texts -= texts;
+    }
+    free(bit); free(b); free(coded.p);
+    for (int k = 0; k < 3; k++) free(part[k].p);
+    return found > 0;
+}
+static void bz_append(uint8_t *out, int64_t n, int64_t *at, const uint8_t *p, int64_t bits) {          // what goes beyond n bytes is dropped; so is what p has behind its bits, which is 0
+    const int s = (int)(*at & 7);
+    int64_t o = *at >> 3;
+    const int64_t bytes = (bits + 7) >> 3, end = (*at + bits + 7) >> 3;
+    if (!s) memcpy(out + o, p, (size_t)least(bytes, n - o));
+    else {
+        for (int64_t i = 0; i <= bytes && o < end && o < n; i++, o++) out[o] = (uint8_t)((i ? p[i - 1] << (8 - s) : out[o]) | (i < bytes ? p[i] >> s : 0));
+    }
+    *at += bits;
+}
+static void bz_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
+    pthread_once(&bz_once, bz_tables);
+    const int64_t found = get_in(r, 1, n), cn = (int64_t)get_u64(r);
+    const uint8_t *const notes = get_bytes(r, cn);
+    uint8_t *part[3];
+    int64_t lens[3], took[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        const int64_t len = lens[k] = get_in(r, 0, k == 1 ? open_cap() : k ? n + 8 * found : n + 2 * found);
+        part[k] = hold(len);
+        if (!len) continue;
+        const int64_t size = (int64_t)get_u64(r);
+        Rd q = {get_bytes(r, size), size, 0};
+        decompress_body(&q, part[k], len, k ? depth + 1 : depth);
+    }
+    must(works(BZ_WORK) && (g_held += found * (int64_t)sizeof(BzRun)) <= g_hold_most);
+    BzRun *const run = got(malloc((size_t)found * sizeof *run));
+    BzPiece *piece = NULL;
+    int64_t pieces = 0;
+    uint8_t *const some = got(malloc(BZ_MOST + 64));
+    FlNotes m;
+    Coder c;
+    fl_notes(&m);
+    coder_init_dec(&c, notes, cn);
+    for (int64_t f = 0; f < found; f++) {
+        BzRun *const u = &run[f];
+        *u = (BzRun){.gap = fl_num(&m, &c, 0, 0)};
+        u->shift = (int)fl_num(&m, &c, 3, 0);
+        must(u->shift >= 0 && u->shift < 8 && u->gap <= lens[0] - took[0] - (u->shift > 0));
+        const int fresh = bz_fresh(part[0] + took[0], u->gap, u->shift), level = fresh ? fresh : (int)fl_num(&m, &c, 3, 0);
+        must(!u->shift || !(part[0][took[0] + u->gap] & 0xff >> u->shift));             // the block's first bits go there
+        took[0] += u->gap + (u->shift > 0);
+        int64_t left = fl_num(&m, &c, 1, 0);
+        must(level >= 1 && level <= 9 && left > 0 && left <= lens[1] - took[1]);
+        while (left) {
+            must(!coder_over(&c) && (g_held += (int64_t)sizeof *piece) <= g_hold_most);
+            if (!(pieces & (pieces + 1))) piece = got(realloc(piece, (size_t)(2 * pieces + 2) * sizeof *piece));
+            BzPiece *const p = &piece[pieces++];
+            int nr;
+            *p = (BzPiece){.from = took[1], .run = (int)f, .kept = -1};
+            p->n = code_p(&c, 0, &m.flag[0], 4) ? bz_shorten(part[1] + took[1], left, 100000 * level - 19, some, &nr) : fl_num(&m, &c, 2, 0);
+            must(p->n > 0 && p->n <= left);
+            p->longest = code_p(&c, 0, &m.flag[1], 4) ? 17 : code_p(&c, 0, &m.flag[2], 4) ? 20 : 0;
+            if (!p->longest) { const int64_t kept = fl_num(&m, &c, 2, 0); must(kept <= lens[2] - took[2]); p->kept = took[2]; took[2] += kept; }
+            const int64_t tie = code_p(&c, 0, &m.flag[3], 4) ? fl_num(&m, &c, 2, 0) : 0;
+            must(tie <= BZ_MOST);
+            p->tie = (int)tie;
+            took[1] += p->n; left -= p->n;
+        }
+        u->last = code_p(&c, 0, &m.flag[4], 4);
+        if (u->last) u->sum = fresh ? 0 : (uint32_t)fl_num(&m, &c, 2, 0);
+        else { u->over = (int)fl_num(&m, &c, 3, 0); must(u->over >= 0 && u->over < 8 && (u->over > 0) <= lens[0] - took[0]); must(!u->over || !(part[0][took[0]] & ~(0xff >> u->over))); took[0] += u->over > 0; }
+    }
+    must(!coder_over(&c) && took[1] == lens[1] && took[2] == lens[2]);
+    free(some);
+    const int threads = g_threads > 1 ? g_threads : 1, batch = threads > 1 ? 2 * threads : 1;
+    BzMade *const made = got(calloc((size_t)batch, sizeof *made));
+    int64_t bit = 0, rest = 0, f = -1;
+    uint32_t sum = 0;
+    int cut = 0;
+    for (int64_t k = 0; k < pieces; k += batch) {
+        const int some_ = (int)least(batch, pieces - k);
+        int few = 0;
+        #pragma omp parallel num_threads(threads < some_ ? threads : some_)
+        {
+            BzWork *const w = bz_work();
+            #pragma omp for schedule(dynamic)
+            for (int i = 0; i < some_; i++) {
+                const BzPiece *const p = &piece[k + i];
+                BzMade *const o = &made[i];
+                const uint8_t *const t = part[1] + p->from;
+                o->ok = w && bz_shorten(t, p->n, BZ_MOST, w->run, &w->nrun) == p->n;
+                if (!w) {
+                    #pragma omp atomic write
+                    few = 1;
+                }
+                if (!o->ok) continue;
+                o->sum = ~bz_sum(0xffffffffu, t, p->n);
+                if (!p->longest) {
+                    uint8_t used[256] = {0};
+                    int alpha = 2;
+                    for (int x = 0; x < w->nrun; x++) used[w->run[x]] = 1;
+                    for (int x = 0; x < 256; x++) alpha += used[x];
+                    BzBits y = {part[2], lens[2], 8 * p->kept};
+                    if (!bz_read_tables(w, &y, alpha)) { o->ok = 0; continue; }
+                }
+                o->bits = bz_write(w, o->sum, p->tie, p->longest);
+                o->p = o->bits ? malloc((size_t)(o->bits + 7) / 8) : NULL;
+                if (o->p) memcpy(o->p, w->bits, (size_t)(o->bits + 7) / 8); else o->ok = 0;
+            }
+            bz_free(w);
+        }
+        int ok = 1;
+        for (int i = 0; i < some_; i++) ok &= made[i].ok;
+        for (int i = 0; i < some_ && ok; i++) {
+            const BzPiece *const p = &piece[k + i];
+            if (p->run != f) {                                           // what lies before the run
+                f = p->run;
+                const BzRun *const u = &run[f];
+                ok = !cut && !(bit & 7) && u->gap + (u->shift > 0) <= n - (bit >> 3);
+                if (!ok) break;
+                memcpy(out + (bit >> 3), part[0] + rest, (size_t)(u->gap + (u->shift > 0)));
+                rest += u->gap + (u->shift > 0); bit += 8 * u->gap + u->shift; sum = u->sum;
+            }
+            ok = !cut && bit <= 8 * n;
+            if (!ok) break;
+            bz_append(out, n, &bit, made[i].p, made[i].bits);
+            sum = bz_turn(sum) ^ made[i].sum;
+            if (bit > 8 * n) { cut = 1; ok = bit - 8 * n < 8; bit = 8 * n; }
+            if (k + i + 1 == pieces || p[1].run != f) {                  // and what lies behind it
+                const BzRun *const u = &run[f];
+                if (u->last) {
+                    uint8_t end[10];
+                    for (int x = 0; x < 6; x++) end[x] = (uint8_t)(BZ_LAST >> (40 - 8 * x));
+                    for (int x = 0; x < 4; x++) end[6 + x] = (uint8_t)(sum >> (24 - 8 * x));
+                    ok = !cut && bit + 80 <= 8 * n;
+                    if (ok) { bz_append(out, n, &bit, end, 80); bit = (bit + 7) & ~7ll; }
+                } else if (u->over) {
+                    ok = !cut && (bit & 7) == u->over && bit < 8 * n;
+                    if (ok) { out[bit >> 3] = (uint8_t)((out[bit >> 3] & ~(0xff >> u->over)) | (part[0][rest] & 0xff >> u->over)); rest++; bit = (bit + 7) & ~7ll; }
+                }
+            }
+        }
+        for (int i = 0; i < batch; i++) { free(made[i].p); made[i].p = NULL; }
+        if (few) got(NULL);
+        must(ok);
+    }
+    must(!(bit & 7) && n - (bit >> 3) == lens[0] - rest);
+    memcpy(out + (bit >> 3), part[0] + rest, (size_t)(lens[0] - rest));
+    free(made); free(run); free(piece);
+    for (int k = 0; k < 3; k++) free(part[k]);
 }
 
 // Text that spells out bytes, or bytes that spell out text, taken apart: what lies between, and the bytes or the text of all runs in a row, each coded as data of its own. Returns 0 if
@@ -4557,10 +5372,25 @@ static uint32_t check_sum(const uint8_t *p, int64_t n) {
 }
 
 #include "cuts.h"
-#include "pieces.h"
 #include "middle.h"
-static int video_encode(const uint8_t *in, int64_t n, Buf *out, int depth);        // video.h
+#include "pieces.h"
+typedef void VideoUsual(const uint8_t *in, int64_t n, Buf *out, int depth, const void *more);        // how the caller packs what isn't video
+static int video_or(const uint8_t *in, int64_t n, Buf *out, int depth, VideoUsual *usual, const void *more);        // video.h
 static void encode_plan(const uint8_t *in, int64_t n, Plan p, Buf *out);
+typedef struct { const MiPlace *place; Plan *chosen; } PackMore;
+static void pack_usual(const uint8_t *in, int64_t n, Buf *out, int depth, const void *more) {
+    const PackMore *const m = more; (void)depth;
+    need(need_of(n));
+    const int64_t start = out->n;
+    if (!mi_encode(in, n, m->place, out, m->chosen)) compress_pieces(in, n, out, m->chosen);
+    if (g_over) {                                        // paths within paths, which together take more than any block may. Most ask before
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "restoring that would take too much memory\n");
+        out->n = start; g_held = 0; g_need = 0; g_over = 0;
+        need(need_of(n));
+        encode_plan(in, n, (Plan){PATH_BYTES}, out);
+        if (m->chosen) *m->chosen = (Plan){PATH_BYTES};
+    }
+}
 // Length, checksum and data. Returns the checksum.
 static uint32_t pack(const uint8_t *in, int64_t n, const MiPlace *place, Buf *out, Plan *chosen) {        // place: see middle.h; NULL: not looked for yet
     if (n > (g_large ? LONGEST_FILM : LONGEST_BLOCK)) { fprintf(stderr, "so much at once can't be restored\n"); exit(1); }        // blocks.h cuts files before they get here
@@ -4569,20 +5399,9 @@ static uint32_t pack(const uint8_t *in, int64_t n, const MiPlace *place, Buf *ou
     put_u64(out, n);
     const uint32_t sum = check_sum(in, n);
     put(out, &sum, 4);
-    if (video_encode(in, n, out, 0)) {                   // it takes less memory for its size, and has said how much
+    if (video_or(in, n, out, 0, pack_usual, &(PackMore){place, chosen})) {        // it takes less memory for its size, and has said how much
         if (g_over) { fprintf(stderr, "so much at once can't be restored\n"); exit(1); }        // six times what lies between frames in one piece always fits
         if (chosen) *chosen = (Plan){PATH_VIDEO};
-        return sum;
-    }
-    need(need_of(n));
-    const int64_t start = out->n;
-    if (!mi_encode(in, n, place, out, chosen)) compress_pieces(in, n, out, chosen);
-    if (g_over) {                                        // paths within paths, which together take more than any block may. Most ask before
-        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "restoring that would take too much memory\n");
-        out->n = start; g_held = 0; g_need = 0; g_over = 0;
-        need(need_of(n));
-        encode_plan(in, n, (Plan){PATH_BYTES}, out);
-        if (chosen) *chosen = (Plan){PATH_BYTES};
     }
     return sum;
 }
@@ -4593,6 +5412,7 @@ static int64_t compress(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
 }
 static void encode_plan(const uint8_t *in, int64_t n, Plan p, Buf *out);
 #include "chain.h"
+#include "points.h"
 #include "cosines.h"
 #include "passes.h"
 #include "words.h"
@@ -4717,8 +5537,22 @@ static uint8_t *diff_encode(const uint8_t *in, int64_t n, Plan pl, NumText *best
 #endif
 #define RK_HOPE 0.78          // ranks are tried if they seem to take less than this of the plan without them. In 40 tables and grids it was 0.74 at most
 #define RK_WINDOW (1 << 17)
+#define RK_FEWER 0.3          // of pixels of four bytes even less: one lost 9% that seemed to gain
+#define RK_SURE 0.5           // so much of what windows of a picture gain counts
+#define RK_WIDE (1 << 19)     // the windows for them: a 16th of the picture, up to this
+#define RK_ORDERED 0.985      // another order of colors of one byte has to take less than this on windows: where it was 0.996, all of the picture took 15% more
+#ifndef RK_LONG
+#define RK_LONG (1 << 20)     // of larger pictures windows are coded too: one with soft shading lost 5%
+#endif
+#ifndef RK_COLORS
+#define RK_COLORS (1 << 16)
+#endif
+#define RK_CLEAR 0.8          // colors of three bytes that take less than this with a fast compressor, list and all, gained in 38 of 42 pictures, and lost 5% at the most
+#define RK_NEVER 0.95         // and above this they never gained
+#define RK_FOURTH 0.03        // of four bytes they didn't if the list alone takes this much of the picture
 // The values that occur, as the distances between them.
 static void ranks_list(const Ranks *k, Buf *out) {
+    if (k->order == 3) { for (int64_t i = 0; i < k->m; i++) put(out, &k->v[i], k->w); return; }      // in an order that isn't theirs. Little-endian
     Res *res = malloc(sizeof *res);
     Coder c;
     res_init(res);
@@ -4737,7 +5571,16 @@ static __thread Found g_given;   // what the trials chose, for the next call to 
 static __thread int g_no_ranks;
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth);
 // What the data takes with a plan.
-static int64_t size_given(const uint8_t *in, int64_t n, Found plan, int depth) {
+// What n bytes from `at` on take by a plan that was found on all of the data. Its rows go on there, so what stood before the first row becomes the rest of the row that the window begins in.
+// (With the start as it was, the rows were shifted, and the grid's edge was longer than the window: it was written past the end of its memory.)
+static int64_t phase_at(int64_t o, int64_t at, int64_t n, int64_t row) {
+    const int64_t left = ((o - at) % row + row) % row;
+    return left <= n ? left : 0;
+}
+static int64_t size_given(const uint8_t *data, int64_t at, int64_t n, Found plan, int depth) {
+    const uint8_t *const in = data + at;
+    if (plan.p.path == PATH_GRID) plan.p.grid.o = phase_at(plan.p.grid.o, at, n, (int64_t)plan.p.grid.W * plan.p.grid.C * plan.p.grid.sb);
+    if (plan.p.path == PATH_NUM) plan.p.num.o = phase_at(plan.p.num.o, at, n, (int64_t)plan.p.num.w * plan.p.num.c);
     Buf b = {0};
     Plan p;
     const int before = g_no_ranks;
@@ -4751,19 +5594,26 @@ static int64_t size_given(const uint8_t *in, int64_t n, Found plan, int depth) {
     return b.n;
 }
 static int turn_pays(const uint8_t *in, int64_t n, uint8_t **turned, Turn *best, Found *as_is, Found *other) {
-    Turn t[3];
+    Turn t[4];
     const int nt = tu_find(in, n, g_known.p, g_known.np, t);
     if (!nt) return 0;
     if (!as_is->have) { as_is->p = analyze(in, n); as_is->cost = g_best_cost; as_is->have = 1; }
     const double before = as_is->cost;
+    const int heard = as_is->p.path == PATH_NUM && !as_is->p.num.dec && so_turned(in, n, as_is->p.num.w, (int)(as_is->p.num.o % as_is->p.num.w), 0);       // do the words look like sound as they are?
     double least = before * 0.98;
-    int b = -1;
+    int b = -1; int64_t asis = 0;                              // what a longer piece takes as it is
     uint8_t *u = malloc(n + 1);
     for (int i = 0; i < nt; i++) {
+        if (t[i].near && as_is->p.path != PATH_NUM) continue;
         tu_take(in, n, &t[i], u);
         const Plan p = analyze(u, n);
-        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "turned: words of %d from %d%s: %.3f -> %.3f bits\n", t[i].w, t[i].skip, t[i].swap ? ", high byte first" : "", before, g_best_cost);
-        if (g_best_cost < least && p.path != PATH_BYTES && p.path != PATH_BWT) { least = g_best_cost; b = i; *other = (Found){p, g_best_cost, 1}; }
+        double cost = g_best_cost;
+        if (p.path == PATH_NUM && n >= 1 << 18 && cost > 0.9 * before && cost < 1.4 * before && (heard || so_turned(u, n, t[i].w, 0, 0))) {       // windows are too short for numbers to tell that, and may not have had the same length
+            if (!asis) asis = piece_takes(in, n, as_is->p, 1);
+            cost = before * (double)piece_takes(u, n, p, 1) / (double)asis;
+        }
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "turned: words of %d from %d%s: %.3f -> %.3f bits, by a piece %.3f\n", t[i].w, t[i].skip, t[i].swap ? ", high byte first" : "", before, g_best_cost, cost);
+        if (cost < least && p.path != PATH_BYTES && p.path != PATH_BWT) { least = cost; b = i; *other = (Found){p, cost, 1}; }
     }
     if (b < 0) { free(u); return 0; }
     if (b != nt - 1) tu_take(in, n, &t[b], u);
@@ -4965,6 +5815,12 @@ static int text_best(const uint8_t *in, int64_t n, EnCodes *codes) {
         known = tokens ? t.n : l.n;
         free(t.p); free(l.p);
     }
+    if (n < TK_FAR * 3 && fabs((double)size * 100 / least - TK_LAST) < 8) {      // too short for that window: then all of it tells
+        const int other = codes->list >= 0 && words < last ? TEXT_WORDS : TEXT_LAST;
+        const int64_t whole = text_whole(TEXT_TOKENS, codes, in, n, INT64_MAX);
+        by = text_whole(other, codes, in, n, whole) < whole ? other : TEXT_TOKENS;
+        took = by == TEXT_TOKENS ? size : other == TEXT_WORDS ? words : last;
+    }
     if (took * 100 >= (by == TEXT_TOKENS ? enough : sorted * TK_PAYS)) return TEXT_NOT;
     // Tables of numbers learn their columns slowly, so they are compared on more, and once more where it's close: what comes near on
     // 64 KB may be far ahead by the end, or stay where it is.
@@ -5068,7 +5924,6 @@ static int free_byte(const uint8_t *in, int64_t n) {
     return -1;
 }
 static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth);
-static __thread int g_rest;                             // bit d: what is packed at depth d is such a rest. Without its codes it may look as if there were more, but none is taken from it
 static Known known_here(void) { return (Known){g_prose, g_piece, g_rest, g_film, g_films, g_over, g_held, g_hold_most, g_block, g_need}; }
 static void know(Known k) {
     g_prose = k.prose; g_piece = k.piece; g_rest = k.rest; g_film = k.film; g_films = k.films;
@@ -5099,17 +5954,19 @@ static int cosines_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
     CsNotes c;
     Buf rest = {0}, notes = {0};
     Seen *seen = NULL;
-    int64_t found = 0, done = 0;
+    int64_t found = 0, done = 0, raw = 0;
     for (int64_t from = 0; cs_find(&f, in, n, from, &c); from = c.at + c.raw) {
         int64_t same = 0;                                  // the same picture as one before?
         for (int64_t k = found; k-- > 0 && !same;) if (seen[k].raw == c.raw && !memcmp(in + seen[k].at, in + c.at, (size_t)c.raw)) same = found - k;
         if (c.groups > CS_ROOM / CS_ORDERS[c.order].n) continue;    // one limit for both sides, which doesn't go by the bytes: a large picture may be nearly empty
         const int64_t was = notes.n, takes = same ? 0 : cs_takes(&c, cs_bands(&c));
         if (g_held + n + takes > g_hold_most || !works(need_of(n) + n + takes)) continue;    // restoring wouldn't be allowed that much, see cosines_decode()
+        int way = 0;
         put_u64(&notes, (uint64_t)(c.at - done));
         put_u64(&notes, (uint64_t)same);
         if (!same) {
             const int bands = cs_bands(&c);
+            way = cs_way(&c, f.x.x, in + c.at);
             CsBand *const b = got(calloc((size_t)bands, sizeof *b));
             put_u64(&notes, (uint64_t)(c.order + CS_KINDS * c.passes)); put_u64(&notes, (uint64_t)c.groups); put_u64(&notes, (uint64_t)c.across);
             if (c.passes) {
@@ -5126,13 +5983,13 @@ static int cosines_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
                 for (int k = 0; k < 4; k++) put_u64(&notes, (uint64_t)c.back[k]);
             }
             for (int k = 4; k < 6; k++) put_u64(&notes, (uint64_t)c.back[k]);
-            put_u64(&notes, (uint64_t)bands);
+            put_u64(&notes, (uint64_t)(bands * 4 + way));
             need(n + takes);                               // the numbers, and once more for those of the band that is coded
             if (NEED_LEAST + g_held + n + takes > g_need) g_need = NEED_LEAST + g_held + n + takes;
             working(n + takes);
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && bands > 1)
             for (int k = 0; k < bands; k++) {
-                cs_band(&b[k], &c, bands, k, f.x.x, in + c.at);
+                cs_band(&b[k], &c, bands, k, way, f.x.x, in + c.at);
                 coder_init_enc(&b[k].coder, b[k].c.groups * CS_ORDERS[c.order].n * 1200);
                 cs_band_code(&b[k]);
                 coder_finish(&b[k].coder);
@@ -5141,15 +5998,17 @@ static int cosines_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
             for (int k = 0; k < bands; k++) { put_u64(&notes, (uint64_t)b[k].coder.o); put(&notes, b[k].coder.out, (size_t)b[k].coder.o); free(b[k].coder.out); }
             free(b);
         }
-        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  cosines at %lld: %lld groups, %lld in a row, order %d, %d passes, %lld -> %lld\n", (long long)c.at, (long long)c.groups, (long long)c.across, c.order, c.passes, (long long)c.raw, (long long)(notes.n - was));
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "  cosines at %lld: %lld groups, %lld in a row, order %d, %d passes, way %d, %lld -> %lld\n", (long long)c.at, (long long)c.groups, (long long)c.across, c.order, c.passes, way, (long long)c.raw, (long long)(notes.n - was));
         if (notes.n - was + 8 > c.raw - c.raw / 16) { notes.n = was; continue; }        // the usual way takes a twentieth off
         put(&rest, in + done, (size_t)(c.at - done));
         for (int k = 1; k < c.passes && !same; k++) { const int64_t end = c.pass[k - 1].at + c.pass[k - 1].raw; put(&rest, in + end, (size_t)(c.pass[k].at - end)); }      // what lies between them
         done = c.at + c.raw;
         if (!(found & (found + 1))) seen = got(realloc(seen, (size_t)(2 * found + 2) * sizeof *seen));
         seen[found++] = (Seen){c.at, c.raw};
+        raw += c.raw;
     }
     cs_finder_done(&f); free(seen);
+    if (raw * 1000 < n) found = 0;                         // to take them out shifts all that follows. 82 bytes of quiet sound that passed for a picture made the file 2.6 times as large
     if (found) {
         put(&rest, in + done, (size_t)(n - done));
         put_u64(out, PATH_COSINES);
@@ -5195,7 +6054,7 @@ static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
             if (c.passes) {
                 const int cut = (int)get_in(r, 0, 3);
                 c.cut[0] = cut >> 1; c.cut[1] = cut & 1;
-                must(c.groups % c.across == 0 && c.cut[0] < o->wide && c.cut[1] < o->high);
+                must(c.order < CS_IN_PASSES && c.groups % c.across == 0 && c.cut[0] < o->wide && c.cut[1] < o->high);
                 for (int k = 0; k < c.passes; k++) {
                     CsPass *const p = &c.pass[k];
                     gaps[k] = get_in(r, 0, k ? n : 0);
@@ -5212,7 +6071,8 @@ static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
             CsTable t[4];
             CsCodes codes;
             must(c.passes || cs_codes(out + at, at, &c, t, &codes));
-            const int bands = (int)get_in(r, 1, cs_down(&c) < CS_BANDS ? cs_down(&c) : CS_BANDS);
+            const int ways = (int)get_in(r, 4, 4 * (cs_down(&c) < CS_BANDS ? cs_down(&c) : CS_BANDS) + 3), bands = ways >> 2, way = ways & 3;
+            if (way & 1) dw_tables();
             must(cs_takes(&c, bands) <= g_hold_most - g_held);      // nothing else is held meanwhile
             CsBand *const b = got(calloc((size_t)bands, sizeof *b));
             int16_t *const x = got(malloc((size_t)(c.groups * o->n) * 64 * sizeof *x));
@@ -5222,7 +6082,7 @@ static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
             const int64_t one = cs_band_takes(&c, bands), side = one <= NEED_THREAD ? g_threads : 1 + (g_threads - 1) * (int64_t)NEED_THREAD / one;        // each more takes what is counted for a thread
 #pragma omp parallel for num_threads((int)side) schedule(dynamic, 1) if (side > 1 && bands > 1)
             for (int k = 0; k < bands; k++) {
-                cs_band(&b[k], &c, bands, k, x, out + at);
+                cs_band(&b[k], &c, bands, k, way, x, out + at);
                 coder_init_dec(&b[k].coder, from[k], long_[k]);
                 cs_band_code(&b[k]);
                 cs_band_done(&b[k]);
@@ -5255,20 +6115,170 @@ static void cosines_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
     free(seen); free(rest);
     g_nested--;
 }
+// ---------------------------------------------------------------- pictures of points
+// Pictures of black and white points (points.h) are taken out of the data and coded by themselves. The rest is packed first, and tells most of where they were and how large.
+enum { POINTS_REST = 16 };                              // bit d + 16 of g_rest: what is packed at depth d is what a search for these left
+static int points_encode(const uint8_t *in, int64_t n, Buf *out, int depth) {
+    if (n < 256 || g_rest >> (POINTS_REST + depth) & 1) return 0;
+    PtList l = pt_find(in, n);
+    int64_t raw = 0, done = 0, loose = 0;
+    for (int64_t i = 0; i < l.n; i++) { raw += l.p[i].raw; if (l.p[i].kind < PT_FAX) loose += l.p[i].same ? 0 : l.p[i].raw; }
+    if (raw * 1000 < n || raw < 64 || g_held + 2 * n + 4096 > g_hold_most) { free(l.p); return 0; }     // to take them out shifts all that follows
+    Buf rest = {0}, notes = {0}, coded = {0}, plain = {0};
+    for (int64_t i = 0; i < l.n; i++) {
+        put(&rest, in + done, (size_t)(l.p[i].at - done));
+        done = l.p[i].at + l.p[i].raw;
+        if (l.p[i].kind < PT_FAX && !l.p[i].same && plain.n < 1 << 16) put(&plain, in + l.p[i].at, (size_t)l.p[i].raw);
+    }
+    put(&rest, in + done, (size_t)(n - done));
+    // The parts: each has about as many points, and a predictor of its own.
+    int64_t *const first = got(malloc((size_t)(l.rows / PT_PART + 2) * sizeof *first));
+    int64_t parts = 0, rows = PT_PART;
+    for (int64_t i = 0; i < l.n; i++) { if (rows >= PT_PART) { first[parts++] = i; rows = 0; } if (!l.p[i].same) rows += (int64_t)pt_wide(l.p[i].w) * l.p[i].h; }
+    first[parts] = l.n;
+    Coder *const c = got(calloc((size_t)parts, sizeof *c));
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && parts > 1)
+    for (int64_t k = 0; k < parts; k++) {
+        coder_init_enc(&c[k], 1 << 16);
+        int64_t all = 0;
+        for (int64_t i = first[k]; i < first[k + 1]; i++) if (!l.p[i].same) all += (int64_t)pt_wide(l.p[i].w) * l.p[i].h;
+        PtCoder q = pt_coder(all);
+        for (int64_t i = first[k]; i < first[k + 1]; i++) if (!l.p[i].same) pt_code(&q, &c[k], &l.p[i], (uint8_t *)in + l.p[i].at, n - l.p[i].at);
+        pt_coder_done(&q);
+        coder_finish(&c[k]);
+    }
+    int64_t size = 0;
+    for (int64_t k = 0; k < parts; k++) size += c[k].o;
+    // Packed rows take a twentieth less than they are with other data, and rows of bits what their last bytes tell.
+    int64_t usual = (raw - loose) * 94 / 100;
+    if (plain.n) { Buf t = {0}; mix_encode(plain.p, plain.n, 0, &t); usual += (int64_t)((double)t.n * (double)loose / (double)plain.n); free(t.p); }
+    const int pays = size * 100 < usual * 97 && (usual - size) * 1024 > n;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "points: %lld pictures of %lld bytes, %lld of rows, %lld parts -> %lld, else about %lld\n", (long long)l.n, (long long)raw, (long long)l.rows, (long long)parts, (long long)size, (long long)usual);
+    if (pays) {
+        PtNotes *const t = got(malloc(sizeof *t));
+        Coder h;
+        coder_init_enc(&h, 1 << 12);
+        pt_notes(t);
+        for (int64_t i = 0, gone = 0; i < l.n; i++) { PtPicture x = l.p[i]; x.at -= gone; gone += x.raw; pt_note(t, &h, &x, i, rest.p, rest.n); }
+        coder_finish(&h);
+        free(t);
+        put_u64(out, PATH_POINTS); put_u64(out, (uint64_t)rest.n);
+        Buf b = {0};
+        g_rest |= 1 << (POINTS_REST + depth);
+        compress_inner(rest.p, rest.n, rest.n, &b, NULL, depth);
+        g_rest &= ~(1 << (POINTS_REST + depth));
+        put_u64(out, (uint64_t)b.n); put(out, b.p, (size_t)b.n);
+        free(b.p);
+        put_u64(out, (uint64_t)l.n); put_u64(out, (uint64_t)h.o); put(out, h.out, (size_t)h.o);
+        free(h.out);
+        for (int64_t k = 0; k < parts; k++) {
+            int64_t all = 0;
+            for (int64_t i = first[k]; i < first[k + 1]; i++) all += l.p[i].raw;
+            put_u64(out, (uint64_t)all); put_u64(out, (uint64_t)c[k].o);
+        }
+        for (int64_t k = 0; k < parts; k++) put(out, c[k].out, (size_t)c[k].o);
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "points: notes of %lld\n", (long long)h.o);
+    }
+    for (int64_t k = 0; k < parts; k++) free(c[k].out);
+    free(c); free(first); free(rest.p); free(notes.p); free(coded.p); free(plain.p); free(l.p);
+    return pays;
+}
+static void points_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
+    const int64_t left = get_in(r, 0, n), size = (int64_t)get_u64(r);
+    Rd q = {get_bytes(r, size), size, 0};
+    must(size > 0 && q.p[0] != PATH_POINTS);               // not one in the other for ever
+    deeper();
+    uint8_t *const rest = hold(left);
+    if (left) decompress_body(&q, rest, left, depth);
+    const int64_t found = get_in(r, 1, n / 8 + 1);
+    PtPicture *const p = got(calloc((size_t)found, sizeof *p));
+    PtNotes *const t = got(malloc(sizeof *t));
+    Coder h;
+    const int64_t noted = (int64_t)get_u64(r);
+    coder_init_dec(&h, get_bytes(r, noted), noted);
+    pt_notes(t);
+    typedef struct { int64_t first, end, at, raw, size, rows; const uint8_t *from; int bad; } Part;
+    Part *x = NULL;
+    int64_t all = 0, parts = 0, rows = PT_PART;
+    for (int64_t i = 0; i < found; i++) {
+        if (rows >= PT_PART) {
+            if (!(parts & (parts + 1))) x = got(realloc(x, (size_t)(2 * parts + 2) * sizeof *x));
+            x[parts++] = (Part){.first = i};
+            rows = 0;
+        }
+        pt_note(t, &h, &p[i], i, rest, left);
+        must(!coder_over(&h));
+        x[parts - 1].end = i + 1;
+        if (!p[i].same) { const int64_t more = (int64_t)pt_wide(p[i].w) * p[i].h; rows += more; all += more; must(all <= pt_most_rows(n)); }
+        x[parts - 1].rows = rows;
+    }
+    free(t);
+    int64_t gone = 0;
+    for (int64_t k = 0; k < parts; k++) { x[k].raw = get_in(r, 0, n - left - gone); x[k].size = (int64_t)get_u64(r); x[k].at = gone; gone += x[k].raw; }
+    must(gone == n - left);
+    for (int64_t k = 0; k < parts; k++) x[k].from = get_bytes(r, x[k].size);
+    // A picture is as much further on in the data than in the rest as all pictures before it take. How much that is, each part knows of those before it, and finds of its own.
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (g_threads > 1 && parts > 1)
+    for (int64_t k = 0; k < parts; k++) {
+        Coder c;
+        coder_init_dec(&c, x[k].from, x[k].size);
+        PtCoder w = pt_coder(x[k].rows);
+        int64_t done = 0;
+        for (int64_t i = x[k].first; i < x[k].end && !x[k].bad; i++) {
+            const int64_t most = x[k].raw - done;
+            p[i].at += x[k].at + done;
+            const int64_t raw = p[i].same ? p[i].raw : pt_code(&w, &c, &p[i], out + p[i].at, most);
+            if (raw < 0 || raw > most) { x[k].bad = 1; break; }
+            p[i].raw = raw;
+            done += raw;
+        }
+        if (done != x[k].raw) x[k].bad = 1;
+        pt_coder_done(&w);
+    }
+    for (int64_t k = 0; k < parts; k++) must(!x[k].bad);
+    int64_t at = 0, took = 0;
+    for (int64_t i = 0; i < found; i++) {
+        memcpy(out + at, rest + took, (size_t)(p[i].at - at));
+        took += p[i].at - at;
+        if (p[i].same) { const PtPicture *const o = &p[i - p[i].same]; must(o->raw == p[i].raw); memcpy(out + p[i].at, out + o->at, (size_t)o->raw); }
+        at = p[i].at + p[i].raw;
+    }
+    memcpy(out + at, rest + took, (size_t)(n - at));
+    free(x); free(p); free(rest);
+    g_nested--;
+}
+// Pictures, streams of bzip2 and of deflate, opened: returns 0 if there are none, or if the data takes less as it is.
+static int packed_encode(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth, int may_end) {
+    const int64_t start = out->n;
+    for (int kind = 0; kind < 3; kind++) {
+        const int ok = !kind ? cosines_encode(in, n, out, depth) : kind == 1 ? bz_encode(in, n, out, depth, may_end) : open_encode(in, n, out, depth, may_end);
+        if (ok && (!kind || out->n - start <= (g_ends ? g_ends : n))) {
+            if (chosen) *chosen = (Plan){(int[]){PATH_COSINES, PATH_SORTED, PATH_OPEN}[kind]};
+            return 1;
+        }
+        out->n = start; g_ends = 0;
+    }
+    return 0;
+}
 static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
+    g_picture.p = NULL;                                   // other data may have been at the same place
     const int may_end = g_may_end;
     g_may_end = 0;
     if (depth < 3 && !layers_fit(n)) depth = 3;
-    if (depth == 0 && !g_no_tokens && !g_no_decimals && spelled_encode(in, n, out)) {
+    if (depth < 2 && !g_no_tokens && points_encode(in, n, out, depth)) {
+        if (chosen) *chosen = (Plan){PATH_POINTS};
+        return;
+    }
+    if (depth < 2 && !g_no_tokens && !g_no_decimals && spelled_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_SPELLED};
         return;
     }
-    if (depth == 0 && few_encode(in, n, out)) {       // before the trials for text, which such data can do without
+    if (depth < 2 && few_encode(in, n, out)) {       // before the trials for text, which such data can do without
         if (chosen) *chosen = (Plan){PATH_FEW};
         return;
     }
     DcWay way;
-    if (depth == 0 && !g_no_tokens && !g_no_decimals && dc_find(in, n, &way)) {     // numbers with digits that say nothing
+    if (depth < 2 && !g_no_tokens && !g_no_decimals && dc_find(in, n, &way)) {     // numbers with digits that say nothing
         const int mark = free_byte(in, n);
         if (mark >= 0) {
             uint8_t *const t = got(malloc((size_t)n * 2 + DC_ROOM));
@@ -5280,7 +6290,7 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
                 put_u64(out, (uint64_t)mark);
                 put_u64(out, (uint64_t)m);
                 g_no_decimals = 1;
-                compress_inner(t, m, m, out, chosen, 0);
+                compress_inner(t, m, m, out, chosen, depth);
                 g_no_decimals = 0;
                 free(t);
                 return;
@@ -5289,7 +6299,9 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
         }
     }
     EnCodes codes = {0};
-    int text = depth == 0 && !g_no_tokens ? text_best(in, n, &codes) : TEXT_NOT;
+    // What is packed within a text is opened first: with a picture of 57 KB in 5.8 MB, the ways for text took all of it, and 25% more.
+    if (depth < 2 && !g_no_tokens && text_with_noise(in, n) && packed_encode(in, n, out, chosen, depth, may_end)) return;
+    int text = depth < 2 && !g_no_tokens ? text_best(in, n, &codes) : TEXT_NOT;
     if (text && n >= LN_LONGDATA && long_share(&(LongRun){in, n, -1, text, &codes}) < 1) text = TEXT_NOT;
     if (text) {
         // Short text: all could be tried in full, but most of it never wins. Tokens and tables pay where many bytes are digits, and what follows
@@ -5322,7 +6334,7 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
             g_most = INT64_MAX;
             if (!best.n || t.n < best.n) { free(best.p); best = t; } else free(t.p);
         }
-        if (!best.n) { g_no_tokens = 1; compress_body(in, n, out, chosen, 0); g_no_tokens = 0; return; }
+        if (!best.n) { g_no_tokens = 1; compress_body(in, n, out, chosen, depth); g_no_tokens = 0; return; }
         const Plan is = {best.p[0]};
         if (text != TEXT_ALL ? best.n < n / 2 || TK_FORCED : !rest && best.n < n - n / 8) {
             put(out, best.p, best.n);
@@ -5332,7 +6344,7 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
         }
         const int64_t from = out->n;
         g_no_tokens = 1;
-        compress_body(in, n, out, chosen, 0);
+        compress_body(in, n, out, chosen, depth);
         g_no_tokens = 0;
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "text: %lld, else %lld\n", (long long)best.n, (long long)(out->n - from));
         if (best.n * 1000 < (out->n - from) * 985) {    // these take longer to decode, so a tie goes to the others
@@ -5346,7 +6358,7 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
     const int64_t start = out->n;
     Found as_is = g_given, other = {.have = 0};
     g_given.have = 0;
-    if (depth && few_encode(in, n, out)) {
+    if (depth > 1 && few_encode(in, n, out)) {
         if (chosen) *chosen = (Plan){PATH_FEW};
         return;
     }
@@ -5395,8 +6407,16 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
         if (chosen) *chosen = (Plan){PATH_COSINES};
         return;
     }
-    const int64_t uncut = may_end && !g_whole && (g_cuts = cu_find(in, n, g_cut)) ? g_cut[0] : 0;
+    const int64_t uncut = may_end && !g_whole && (g_cuts = cu_apart(in, n, g_cut, cu_find(in, n, g_cut))) ? g_cut[0] : 0;
     if (uncut) n = uncut;                                    // the first piece, which goes on below, and the rest later
+    if (depth < 2 && bz_encode(in, n, out, depth, may_end)) {
+        if (out->n - start <= (g_ends ? g_ends : n)) {
+            if (uncut && !g_ends) g_ends = uncut;
+            if (chosen) *chosen = (Plan){PATH_SORTED};
+            return;
+        }
+        out->n = start; g_ends = 0;
+    }
     if (depth < 2 && open_encode(in, n, out, depth, may_end)) {
         if (out->n - start <= (g_ends ? g_ends : n)) {
             if (uncut && !g_ends) g_ends = uncut;
@@ -5545,36 +6565,101 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
     }
     double t0 = now();
     uint8_t *turned = NULL;
-    if (depth < 2 && !g_no_ranks) {   // numbers that were rounded twice, as their ranks among the values that occur
+    const int below = depth < 2 ? 2 : 3;
+    for (int kind = 0; kind < (depth < 2 ? 3 : depth == 2 && g_pixels == 2 && n >= FL_FEW ? 2 : 0) && !g_no_ranks; kind++) {      // colors of 3 or 4 bytes as numbers, those of one byte in an order that suits the picture, and numbers that were rounded twice as their ranks among the values that occur
         Ranks k;
         int64_t m;
         double about;
-        uint8_t *const t = rk_find(in, n, &k, &m, &about);
+        uint8_t *t = kind == 0 ? rk_colors(in, n, &k, &m, &about) : kind == 1 ? rk_order(in, n, &k, &m, &about) : rk_find(in, n, &k, &m, &about);
+        const int colors = kind < 2;
         if (t) {
-            if (!as_is.have) { as_is.p = analyze(in, n); as_is.cost = g_best_cost; as_is.have = 1; }
+            int sure = 0;                             // 1: they pay, -1: they don't
+            int64_t list_takes = 0;
+            if (colors) {
+                Buf list = {0};
+                ranks_list(&k, &list);
+                free(list.p);
+                list_takes = list.n;
+            }
+            if (kind == 0) {                          // a fast compressor settles it for 64 of 67 pictures. With a fourth byte that is mostly the same, pixels are foretold well as they are
+                const double plain = (double)quick_size(in, n), short_ranks = (double)(quick_size(t, m) + list_takes);
+                sure = short_ranks > RK_NEVER * plain || (k.w == 4 && (double)list_takes > RK_FOURTH * plain) ? -1 : k.w == 3 && n < RK_LONG && short_ranks < RK_CLEAR * plain;
+                if (SWITCH("FAST_DEBUG")) fprintf(stderr, "colors: %lld of %d bytes, zstd %.0f -> %.0f with a list of %lld: %s\n", (long long)k.m, k.w, plain, short_ranks, (long long)list_takes, sure > 0 ? "taken" : sure ? "not taken" : "unclear");
+            }
+            Found ranked = {0};
+            int64_t on_windows = -1;                  // what two windows take in the order that was chosen
+            Ranks scaled;
+            uint8_t *const u = kind == 0 && sure >= 0 ? rk_rescale(t, &k, &scaled) : NULL;
+            if (u) {                                  // closer isn't always better: the bytes of a color say something too. So both orders are tried
+                const Found by_scale = {.p = analyze(u, m), .cost = g_best_cost, .have = 1};
+                ranked = (Found){.p = analyze(t, m), .cost = g_best_cost, .have = 1};
+                const int64_t b = m / k.words, words = k.words < RK_COLORS / k.w ? k.words : RK_COLORS / k.w;
+                const int places = words < k.words ? 2 : 1;
+                int64_t takes[2] = {0};
+                for (int q = 0; q < places; q++) {
+                    const int64_t at = (k.words - words) * (1 + 2 * q) / 4 * b;
+                    takes[0] += size_given(t, at, words * b, ranked, below);
+                    takes[1] += size_given(u, at, words * b, by_scale, below);
+                }
+                const int64_t more = k.w * k.m - list_takes;
+                const int better = (double)(takes[0] - takes[1]) * (double)k.words / (double)(places * words) > (double)more;
+                if (SWITCH("FAST_DEBUG")) fprintf(stderr, "scale: on windows %lld -> %lld bytes, the list takes %lld more: %s\n", (long long)takes[0], (long long)takes[1], (long long)more, better ? "taken" : "not taken");
+                on_windows = takes[better];
+                free(better ? t : u); free(better ? k.v : scaled.v);
+                if (better) { t = u; k = scaled; ranked = by_scale; list_takes += more; }
+            }
+            if (!as_is.have && !sure) { as_is.p = analyze(in, n); as_is.cost = g_best_cost; as_is.have = 1; }
             const double before = as_is.cost * (double)n;
-            int pays = about < before * RK_HOPE;
-            Found ranked = {.have = 1};
+            int pays = sure ? sure > 0 : colors || about < before * RK_HOPE;
             int both = 0;
-            if (pays) {
-                ranked.p = analyze(t, m);
-                ranked.cost = g_best_cost;
+            if (pays && !sure) {
+                if (!ranked.have) ranked = (Found){.p = analyze(t, m), .cost = g_best_cost, .have = 1};
                 // The trials don't show how much is learned from more data, so two longer windows are coded both ways, to the end.
-                const int64_t words = k.words < RK_WINDOW / k.w ? k.words : RK_WINDOW / k.w, b = m / k.words;
+                const int64_t most = kind == 1 ? (k.words / 16 < RK_WIDE ? k.words / 16 : RK_WIDE) : (kind ? RK_WINDOW : RK_COLORS) / k.w, words = k.words < most ? k.words : most, b = m / k.words;
                 int64_t plain = 0, short_ranks = 0;
                 for (int q = 0; q < (words < k.words ? 2 : 1); q++) {
                     const int64_t at = (k.words - words) * (1 + 2 * q) / 4;
-                    plain += size_given(in + k.head + at * k.w, words * k.w, as_is, depth);
-                    short_ranks += size_given(t + at * b, words * b, ranked, 2);
+                    plain += size_given(in, k.head + at * k.w, words * k.w, as_is, depth);
+                    if (on_windows < 0) short_ranks += size_given(t, at * b, words * b, ranked, below);
                 }
+                if (on_windows >= 0) short_ranks = on_windows;
                 // Large grids have too few rows there, so if the trials are clear and the windows aren't, all is coded both ways.
-                pays = ranked.cost * (double)m < before * 0.9;
+                pays = colors || ranked.cost * (double)m < before * 0.9;      // for colors the trials say too little
                 both = pays && (double)short_ranks > (double)plain * RK_PAYS;
+                if (colors) {                         // the windows are taken for all of it, though more is learned from more data in both ways. And the list counts
+                    pays = (double)(plain - short_ranks) * (double)k.words / (double)(words < k.words ? 2 * words : words) * (k.w == 4 ? RK_FEWER : RK_SURE) > (double)list_takes;
+                    if (kind == 1) pays = (double)short_ranks < RK_ORDERED * (double)plain;
+                    both = 0;
+                }
                 if (SWITCH("FAST_DEBUG")) fprintf(stderr, "ranks: %lld words of %d from %lld, %lld values: %.0f -> about %.0f bytes; on a window %lld -> %lld\n", (long long)k.words, k.w, (long long)k.head, (long long)k.m, before / 8, about / 8, (long long)plain, (long long)short_ranks);
+            }
+            // Sound in words of 4 bytes may have so few values that it passes for colors. In order of size they are numbers again, whose filters may do far better
+            Ranks as_numbers;
+            int64_t size_numbers;
+            uint8_t *const v = pays && colors ? rk_find(in, n, &as_numbers, &size_numbers, &about) : NULL;
+            if (v) {
+                // They may also be wider: the halves of numbers of 8 bytes that were rounded twice have few values too, and passed for colors, which took 31% more
+                const Found by_size = {.p = analyze(v, size_numbers), .cost = g_best_cost, .have = 1};
+                if (!ranked.have) ranked = (Found){.p = analyze(t, m), .cost = g_best_cost, .have = 1};
+                const int64_t window = n < RK_COLORS ? n : RK_COLORS;
+                const int places = window < n ? 2 : 1;
+                Buf list = {0}, other_list = {0};
+                ranks_list(&k, &list); ranks_list(&as_numbers, &other_list);
+                double takes[2] = {0};
+                for (int q = 0; q < places; q++) for (int o = 0; o < 2; o++) {                  // the same bytes in both ways
+                    const Ranks *const r = o ? &as_numbers : &k;
+                    const int64_t each = (o ? size_numbers : m) / r->words, words = window / r->w < r->words ? window / r->w : r->words, at = (r->words - words) * (1 + 2 * q) / 4;
+                    takes[o] += (double)size_given(o ? v : t, at * each, words * each, o ? by_size : ranked, below) * (double)r->words / (double)words / places;
+                }
+                const int better = takes[0] - takes[1] > (double)(other_list.n - list.n);
+                if (SWITCH("FAST_DEBUG")) fprintf(stderr, "ranks: in order of size, %d bytes from %lld in place of %d from %lld, about %.0f -> %.0f bytes: %s\n", as_numbers.w, (long long)as_numbers.head, k.w, (long long)k.head, takes[0], takes[1], better ? "taken" : "not taken");
+                free(list.p); free(other_list.p);
+                if (better) { free(t); free(k.v); t = v; k = as_numbers; m = size_numbers; ranked = by_size; }
+                if (!better) { free(v); free(as_numbers.v); }
             }
             if (pays) {
                 put_u64(out, PATH_RANKS);
-                put_u64(out, k.w | k.swap | k.order << 4); put_u64(out, k.head); put_u64(out, k.words); put_u64(out, k.m);
+                put_u64(out, k.w << 3 | k.order << 1 | k.swap); put_u64(out, k.head); put_u64(out, k.words); put_u64(out, k.m);
                 ranks_list(&k, out);
                 const int64_t rest = n - k.words * k.w;
                 uint8_t *const edge = malloc(rest + 1);        // what comes before and after
@@ -5582,9 +6667,9 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
                 memcpy(edge + k.head, in + k.head + k.words * k.w, rest - k.head);
                 g_known.n = 0;
                 g_given = ranked;
-                compress_inner(t, m, m > rest ? m : rest, out, chosen, 2);
+                compress_inner(t, m, m > rest ? m : rest, out, chosen, below);
                 Plan p;
-                compress_inner(edge, rest, m > rest ? m : rest, out, &p, 2);
+                compress_inner(edge, rest, m > rest ? m : rest, out, &p, below);
                 free(edge);
             }
             if (both) {
@@ -5690,9 +6775,10 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
         free(c);
     }
     double near = 0, far = 0;                             // how many more values repeat as places, for each byte looked at
-    if (R2A_ALSO && binary) r2a_discover(in, n, &L, &near);
-    const int many = binary && JP_ALSO ? jp_discover(in, n, jumps, &far, SWITCH("FAST_DEBUG") != NULL) : 0;
-    if (SWITCH("FAST_DEBUG") && (many || L.n)) fprintf(stderr, "places: whole bytes %.5f, in words %.5f, for plan %d\n", near, far, pl.path);
+    const int may = binary && !(pl.path == PATH_BWT && pl.mode == READ_COLUMNS);  // in a table whose columns are read one by one, numbers that grow evenly look like places, and changing them breaks the columns
+    if (R2A_ALSO && may) r2a_discover(in, n, &L, &near);
+    const int many = may && JP_ALSO ? jp_discover(in, n, jumps, &far, SWITCH("FAST_DEBUG") != NULL) : 0;
+    if (SWITCH("FAST_DEBUG") && (many || L.n)) fprintf(stderr, "places: whole bytes %.5f, in words %.5f, for plan %d, read %d, %lld bytes\n", near, far, pl.path, pl.mode, (long long)n);
     const int placed = L.n || many;
     if (L.n && near >= far) {
         // fields that say how far away something is, stored as where it is instead
@@ -5743,7 +6829,8 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
     const int read_as = pl.path == PATH_BYTES || (pl.path == PATH_BWT && pl.mode == READ_COLUMNS);     // the same, but these are rivals to plain sorting too
     g_far = 0;
     if (!g_trial && n > 1 << 16 && (pl.path == PATH_CM || pl.path == PATH_NUM || pl.path == PATH_GRID || (read_as && !g_prose && !looks_like_text(in, n)))) {
-        const int mode = mix_pays(in, n, &pl);
+        const int drawn = pl.path == PATH_GRID ? picture_before(in, n, &pl) : 0;
+        const int mode = drawn ? READ_LAST + drawn : mix_pays(in, n, &pl);
         if (mode) pl = (Plan){PATH_BWT, .mode = n >= LN_LONGDATA ? 0 : mode};      // sorting may do better still on long data, and is asked then
         if (mode && chosen) *chosen = pl;
     }
@@ -5787,6 +6874,12 @@ static void compress_layer(const uint8_t *in, int64_t n, Buf *out, Plan *chosen,
         if (last_after_all(in, n, out->n - begun, promise, pl.path == PATH_BWT && pl.mode == READ_BYTES ? (prose || looks_like_text(in, n) ? LN_PROSE : LN_PAYS) : LN_TABLE, &b, &p)) {
             out->n = begun; put(out, b.p, b.n); pl = p; if (chosen) *chosen = pl;
         }
+        free(b.p);
+    }
+    if (!g_trial && !prose && n >= PX_LEAST) {
+        Buf b = {0};
+        Plan p = pl;
+        if (picture_beats(in, n, out->n - begun, &b, &p)) { out->n = begun; put(out, b.p, b.n); pl = p; if (chosen) *chosen = pl; }
         free(b.p);
     }
     if (out->n - start > n / 2 || pl.path == PATH_BYTES) {
@@ -5867,15 +6960,21 @@ static void second_look(const uint8_t *in, int64_t n, Buf *out, int64_t start, P
         free(b.p);
     }
 }
-static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
+static void body_usual(const uint8_t *in, int64_t n, Buf *out, int depth, const void *more) {
+    Plan *const chosen = *(Plan *const *)more;
     const int64_t held = g_held, start = out->n;
     const int may_end = g_may_end;                       // then the first g_ends bytes may be all that is packed
-    if (depth == 1 && video_encode(in, n, out, depth)) { if (chosen) *chosen = (Plan){PATH_VIDEO}; }          // within a stream that was opened. pack() asks for the others
-    else {
-        compress_layer(in, n, out, chosen, depth);
-        g_held = held;
-        if (!g_trial && out->n > start) second_look(in, may_end && g_ends ? g_ends : n, out, start, chosen, depth);
-    }
+    const int64_t ends = g_ends;
+    if (!may_end) g_ends = 0;                              // else it's what a call further out has said of its own data, which nothing in here may take for this data's, or take back
+    compress_layer(in, n, out, chosen, depth);
+    g_held = held;
+    if (!g_trial && out->n > start) second_look(in, may_end && g_ends ? g_ends : n, out, start, chosen, depth);
+    if (!may_end) g_ends = ends;
+}
+static void compress_body(const uint8_t *in, int64_t n, Buf *out, Plan *chosen, int depth) {
+    const int64_t held = g_held;
+    if (depth != 1) body_usual(in, n, out, depth, &chosen);
+    else if (video_or(in, n, out, depth, body_usual, &chosen) && chosen) *chosen = (Plan){PATH_VIDEO};       // within a stream that was opened. pack() asks for the others
     g_held = held;
 }
 
@@ -5929,6 +7028,7 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     else if (path == PATH_GRID) grid_decode(r, out, n);
     else if ((path == PATH_OPEN || path == PATH_PIECES) && depth < 2) open_decode(r, out, n, depth, path == PATH_PIECES);
     else if (path == PATH_COSINES && depth < 2) cosines_decode(r, out, n, depth);
+    else if (path == PATH_POINTS && depth < 2) points_decode(r, out, n, depth);
     else if (path == PATH_VIDEO && depth < 2) video_decode(r, out, n, depth);
     else if (path == PATH_MIDDLE && !depth) mi_decode(r, out, n);
     else if (path == PATH_CUT && !depth) pieces_decode(r, out, n);
@@ -5966,39 +7066,42 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
     else if (path == PATH_TURN && depth < 2) {
         Turn t;
         t.w = (int)get_u64(r); t.swap = (int)get_u64(r) & 1; t.skip = (int)get_u64(r);
-        if ((t.w != 2 && t.w != 4 && t.w != 8) || t.skip < 0 || t.skip >= t.w || t.skip > n) bad_stream();
+        if ((t.w != 2 && t.w != 3 && t.w != 4 && t.w != 8) || t.skip < 0 || t.skip >= t.w || t.skip > n) bad_stream();
         uint8_t *d = hold(n);
         decompress_body(r, d, n, depth + 1);
         tu_give(d, n, &t, out);
         free(d);
     }
-    else if (path == PATH_RANKS && depth < 2) {
+    else if (path == PATH_RANKS && depth < 3) {
         Ranks k;
-        const int form = (int)get_in(r, 0, 63);
-        k.w = form & 14; k.swap = form & 1; k.order = form >> 4;
-        if ((k.w != 2 && k.w != 4 && k.w != 8) || k.order > 2) bad_stream();
+        const int form = (int)get_in(r, 0, 71);
+        k.w = form >> 3; k.swap = form & 1; k.order = form >> 1 & 3;
+        if (k.w < 1 || (k.w > 4 && k.w != 8) || (k.w & 1 && (form & 7) != 0 && (form & 7) != 6) || (k.order == 3 ? k.swap || k.w == 2 || k.w == 8 : k.w == 1)) bad_stream();
         k.head = get_in(r, 0, n);
         k.words = get_in(r, 0, (n - k.head) / k.w);
-        k.m = get_in(r, 1, RK_MOST);
+        k.m = get_in(r, 1, k.w == 1 ? 256 : RK_MOST);
         k.v = got(malloc(sizeof *k.v * k.m));
-        k.v[0] = get_u64(r);
-        const int64_t size = (int64_t)get_u64(r);
-        Res *res = got(malloc(sizeof *res));
-        Coder c;
-        res_init(res);
-        coder_init_dec(&c, get_bytes(r, size), size);
-        for (int64_t i = 1, a = 0, z = 0; i < k.m; i++) {
-            const uint64_t d = res_code(res, &c, (int)(a * 8 + z), 0);
-            k.v[i] = k.v[i - 1] + 1 + d;
-            z = a; a = ilog2u(d); a = a > 7 ? 7 : a;
+        if (k.order == 3) { const uint8_t *const list = get_bytes(r, k.m * k.w); for (int64_t i = 0; i < k.m; i++) { k.v[i] = 0; memcpy(&k.v[i], list + i * k.w, k.w); } }
+        else {
+            k.v[0] = get_u64(r);
+            const int64_t size = (int64_t)get_u64(r);
+            Res *res = got(malloc(sizeof *res));
+            Coder c;
+            res_init(res);
+            coder_init_dec(&c, get_bytes(r, size), size);
+            for (int64_t i = 1, a = 0, z = 0; i < k.m; i++) {
+                const uint64_t d = res_code(res, &c, (int)(a * 8 + z), 0);
+                k.v[i] = k.v[i - 1] + 1 + d;
+                z = a; a = ilog2u(d); a = a > 7 ? 7 : a;
+            }
+            if (coder_over(&c)) bad_stream();
+            free(res);
         }
-        if (coder_over(&c)) bad_stream();
-        free(res);
         const int64_t m = k.words * (k.m > 256 ? 2 : 1), rest = n - k.words * k.w;
         uint8_t *d = hold(m > rest ? m : rest);
-        decompress_body(r, d, m, 2);
+        decompress_body(r, d, m, depth < 2 ? 2 : 3);
         rk_give(d, &k, out);
-        decompress_body(r, d, rest, 2);
+        decompress_body(r, d, rest, depth < 2 ? 2 : 3);
         memcpy(out, d, k.head);
         memcpy(out + k.head + k.words * k.w, d + k.head, rest - k.head);
         free(d); free(k.v);
@@ -6090,12 +7193,13 @@ static void decompress_body(Rd *r, uint8_t *out, int64_t n, int depth) {
         for (int i = chains; i--;) if (c[i].rows) { must(lk_sound(out, n, &c[i])); lk_table(out, &c[i], 1); }
         free(c);
     }
-    else if (path == PATH_SPELLED && depth == 0) spelled_decode(r, out, n);
-    else if (path == PATH_DECIMALS && depth == 0) {
+    else if (path == PATH_SPELLED && depth < 2) spelled_decode(r, out, n);
+    else if (path == PATH_SORTED && depth < 2) bz_decode(r, out, n, depth);
+    else if (path == PATH_DECIMALS && depth < 2) {
         const int code = (int)get_in(r, 0, 2 * DC_FORMS - 1), mark = (int)get_in(r, 0, 255);
         const int64_t m = get_in(r, 1, n - 1);
         uint8_t *const t = hold(m);
-        decompress_body(r, t, m, 0);
+        decompress_body(r, t, m, depth);
         must(dc_lengthen(t, m, (DcWay){code >> 1, code & 1}, (uint8_t)mark, out, n));
         free(t);
     }

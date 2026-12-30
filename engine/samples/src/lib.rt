@@ -625,6 +625,22 @@ fn swayed(lw: &mut [i32], le: &[i64], s: i32)
     }
 }
 
+/// v, so many bits higher.
+fn raised(v: i32, low: u32) -> i64
+    requires { low < 32 }
+    ensures { result ≡ specs.raised v low }
+{
+    (v as i64) << low
+}
+
+/// And so many bits lower.
+fn lowered(v: i64, low: u32) -> i64
+    requires { low < 32 }
+    ensures { result ≡ specs.lowered v low }
+{
+    v >> low
+}
+
 /// How far off a way to foretell was lately, once it was off by d.
 fn nearer(far: i64, d: i64) -> i64
     ensures { result ≡ specs.nearer far d }
@@ -648,8 +664,8 @@ fn larger(avg: u32, mag: u64) -> u32
 #[derive(Clone, Copy)]
 pub struct Guess {
     pub one: i64,
-    pub a: i32,
-    pub b: i32,
+    pub a: i64,
+    pub b: i64,
     pub without: i64,
     pub with: i64,
     pub says: i64,
@@ -683,9 +699,11 @@ pub struct Column {
     pub far: i64,              // how far off it was lately without the filters
     pub far_with: i64,         // and with them
     pub avg: u32,              // how large the numbers were lately that were left over, times 16
+    pub low: u32,              // how many of the lowest bits the filters don't see
     pub guess: Guess,
     pub rest: Rest,
     ghost sized: { (length lw ≡ 16) × (length le ≡ 16) × (avg ≤ 1073741824) },
+    ghost seen: { low < 32 },
 }
 
 impl Column {
@@ -693,7 +711,7 @@ impl Column {
         ensures { result ≡ specs.empty }
     {
         Column {
-            x: Vec::new(), weights: Vec::new(), long: Filter::new(256, 13), brief: Filter::new(32, 10), lw: vec![0; 16], le: vec![0; 16], far: 0, far_with: 0, avg: 256,
+            x: Vec::new(), weights: Vec::new(), long: Filter::new(256, 13), brief: Filter::new(32, 10), lw: vec![0; 16], le: vec![0; 16], far: 0, far_with: 0, avg: 256, low: 0,
             guess: Guess { one: 0, a: 0, b: 0, without: 0, with: 0, says: 0 }, rest: Rest::new(),
         }
     }
@@ -703,9 +721,9 @@ impl Column {
         ensures { result ≡ specs.guessed self.now one filters }
     {
         let without = one.wrapping_add(leaned(&self.lw, &self.le).wrapping_add(8192) >> 14);
-        let a = if filters { self.long.says() } else { 0 };
-        let b = if filters { self.brief.says() } else { 0 };
-        let with = without.wrapping_add(a as i64 + b as i64);
+        let a = if filters { raised(self.long.says(), self.low) } else { 0 };
+        let b = if filters { raised(self.brief.says(), self.low) } else { 0 };
+        let with = without.wrapping_add(a.wrapping_add(b));
         Guess { one, a, b, without, with, says: if filters && self.far_with <= self.far { with } else { without } }
     }
 
@@ -722,11 +740,11 @@ impl Column {
     fn tune(&mut self, x: i64, e: i64)
         ensures { self.new ≡ specs.tuned self.old x e }
     {
-        let d = e.wrapping_sub(self.guess.a as i64);
+        let d = e.wrapping_sub(self.guess.a);
         self.far = nearer(self.far, x.wrapping_sub(self.guess.without));
         self.far_with = nearer(self.far_with, x.wrapping_sub(self.guess.with));
-        self.long.learn(e, d);
-        self.brief.learn(d, d.wrapping_sub(self.guess.b as i64));
+        self.long.learn(lowered(e, self.low), d);
+        self.brief.learn(lowered(d, self.low), d.wrapping_sub(self.guess.b));
     }
 
     /// What is left over of the number is known, and so is the number.
@@ -908,6 +926,49 @@ fn heads(d: &[u8], columns: &mut Vec<Column>, order: usize, count: usize) -> Opt
     Some(at)
 }
 
+/// Whether the filters leave out the lowest bits of numbers with m values. They take 16 bits.
+fn wide(m: u64) -> bool
+    ensures { result ≡ specs.wide m }
+{
+    m > 65536 && m <= 4294967296
+}
+
+/// How many bits they leave out in each column, a byte for each, and where these end.
+fn lows(d: &[u8], columns: &mut Vec<Column>) -> Option<usize>
+    ensures given { (e : ℕ) → result ≡ Some e → (specs.dulled (length columns.old) columns.old 0 d.now ≡ Some (columns.new, drop e d.now)) × (e ≤ length d.now) × (length columns.new ≡ length columns.old) }
+    ensures refused { result ≡ None → specs.dulled (length columns.old) columns.old 0 d.now ≡ None }
+{
+    let mut i = 0;
+    'lows: while i < columns.len() {
+        if i >= d.len() {
+            return None;
+        }
+        let x = d[i];
+        if x >= 32 {
+            return None;
+        }
+        columns[i].low = x as u32;
+        i += 1;
+    }
+    Some(i)
+}
+
+/// What stands in front of the weights.
+fn front(d: &[u8], columns: &mut Vec<Column>, m: u64) -> Option<usize>
+    ensures given { (e : ℕ) → result ≡ Some e → (specs.fronted m columns.old d.now ≡ Some (columns.new, drop e d.now)) × (e ≤ length d.now) × (length columns.new ≡ length columns.old) }
+    ensures refused { result ≡ None → specs.fronted m columns.old d.now ≡ None }
+{
+    if wide(m) { lows(d, columns) } else { Some(0) }
+}
+
+/// Whether the filters are used: not for longer numbers, or if the first column says so.
+fn hears(columns: &[Column], m: u64) -> bool
+    requires { 0 < length columns.now }
+    ensures { result ≡ specs.hears m columns.now }
+{
+    m <= 65536 || m <= 4294967296 && columns[0].low < 31
+}
+
 fn blank(count: usize) -> Vec<Column>
     ensures { result ≡ specs.blank count }
 {
@@ -938,10 +999,12 @@ pub fn segment(d: &[u8], count: usize, order: usize, m: u64, rows: usize) -> Opt
     ensures { result ≡ specs.segment count order m rows d.now }
 {
     let mut columns = blank(count);
-    let at = heads(d, &mut columns, order, (rows + 4095) / BLOCK * count)?;
-    let mut table = Table { columns, m, filters: m <= 65536, col: 0, left: (rows * count) as u64 };
+    let from = front(d, &mut columns, m)?;
+    let at = heads(&d[from..], &mut columns, order, (rows + 4095) / BLOCK * count)?;
+    let filters = hears(&columns, m);
+    let mut table = Table { columns, m, filters, col: 0, left: (rows * count) as u64 };
     table.look();
-    match make(table, &d[at..]) {
+    match make(table, &d[from + at..]) {
         Some(done) => {
             let Table { columns, .. } = done;
             Some(numbers(columns))

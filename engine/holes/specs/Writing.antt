@@ -1,0 +1,595 @@
+-- Whichever numbers are taken out by a rule, the rest comes back: `walk` leaves the holes where they stood, and `fill` closes them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Tree, bind, counted, done, ended as ended_so, even, over, start, stays-below, stays-over, walk-bind
+use Rattle.choices.specs as choices
+from Rattle.choices.specs.Writing use Path, even-path, open-counted, path-bind, there-and-back, written
+from Rattle.coder64.specs use FULL
+from Rattle.headers.specs use nth, put_word, word
+from Rattle.holes.specs use bad, before, close, closed, counting, fill, fresh, get, hole, leap, long, looked, mark, marked, numbers, one, rule_of, step, steps, stream, walk, walked, wrong
+from Rattle.holes.types use Rules, Walk
+from Rattle.steps.specs use digits
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, length, length-append, length-drop, length-replicate, length-take_of_le, replicate, set, take, take-append-drop, take_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what is taken out
+
+-- How many bytes stand between a mark and its numbers.
+abbrev pub apart : Rules → ℕ → ℕ
+apart rules j = before rules j - 4
+
+abbrev pub four : ℕ → List ℕ
+four x = nth 0 x ∷ (nth 1 x ∷ (nth 2 x ∷ [ nth 3 x ]))
+
+-- The numbers of stream v that rule j names, from the k-th on: f of them.
+abbrev pub said_from : Rules → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+said_from rules known j v zero k = []
+said_from rules known j v (suc f) k = four (get known (3 * v + (get rules.kinds (3 * j + k) + 2) % 3)) ++ said_from rules known j v f (k + 1)
+
+-- One step for each byte that is read by itself: none if there is no mark, or if the numbers behind it stay; else the stream that they belong to.
+abbrev pub Moves : Type 0
+Moves = List (Option ℕ)
+
+abbrev pub rule_at : Rules → List ℕ → ℕ
+rule_at rules all = rule_of rules.marks (word all (length all - 4) false)
+
+abbrev pub with_next : List ℕ → List ℕ → List ℕ
+with_next all r = all ++ [ get r 0 ]
+
+abbrev pub with_hole : Rules → List ℕ → List ℕ → List ℕ
+with_hole rules all r =
+    let now = with_next all r in let j = rule_at rules now in (now ++ take (apart rules j) (drop 1 r)) ++ replicate (long rules j) 0
+
+abbrev pub past_hole : Rules → List ℕ → List ℕ → List ℕ
+past_hole rules all r = let j = rule_at rules (with_next all r) in drop (apart rules j + long rules j) (drop 1 r)
+
+-- What is left of r behind `all`, if the numbers are taken out.
+abbrev pub part_of : Rules → Moves → List ℕ → List ℕ → List ℕ
+part_of rules [] all r = []
+part_of rules (None ∷ m) all r = get r 0 ∷ part_of rules m (with_next all r) (drop 1 r)
+part_of rules (Some v ∷ m) all r = get r 0 ∷ (take (apart rules (rule_at rules (with_next all r))) (drop 1 r) ++ part_of rules m (with_hole rules all r) (past_hole rules all r))
+
+-- And r with zeros in their place.
+abbrev pub holed_of : Rules → Moves → List ℕ → List ℕ → List ℕ
+holed_of rules [] all r = []
+holed_of rules (None ∷ m) all r = get r 0 ∷ holed_of rules m (with_next all r) (drop 1 r)
+holed_of rules (Some v ∷ m) all r =
+    let j = rule_at rules (with_next all r) in get r 0 ∷ (take (apart rules j) (drop 1 r) ++ (replicate (long rules j) 0 ++ holed_of rules m (with_hole rules all r) (past_hole rules all r)))
+
+-- Where the holes are, and which numbers belong there.
+abbrev pub holes_of : Rules → Moves → List ℕ → List ℕ → List ℕ
+holes_of rules [] all r = []
+holes_of rules (None ∷ m) all r = holes_of rules m (with_next all r) (drop 1 r)
+holes_of rules (Some v ∷ m) all r =
+    let now = with_next all r in
+    let j = rule_at rules now in (length now + apart rules j) % 4294967296 ∷ (v ∷ (j % 4294967296 ∷ holes_of rules m (with_hole rules all r) (past_hole rules all r)))
+
+abbrev pub holes_in : Moves → ℕ
+holes_in [] = 0
+holes_in (None ∷ m) = holes_in m
+holes_in (Some v ∷ m) = suc (holes_in m)
+
+abbrev pub cleaner : ℕ → ℕ
+cleaner clean = cond (ltb clean 4) (clean + 1) clean
+
+-- Numbers may be taken out behind a mark, with four bytes or more since the last hole, if they are those of the stream. `count` holes are there so far, and each takes 24 bytes of room.
+abbrev pub MovesFit : Rules → List ℕ → ℕ → Moves → List ℕ → ℕ → ℕ → List ℕ → Type 0
+MovesFit rules known room [] all clean count r = r ≡ []
+MovesFit rules known room (None ∷ m) all clean count r = (1 ≤ length r) × MovesFit rules known room m (with_next all r) (cleaner clean) count (drop 1 r)
+MovesFit rules known room (Some v ∷ m) all clean count r =
+    let j = rule_at rules (with_next all r) in
+    let behind = drop 1 r in
+    (1 ≤ length r) × (3 ≤ clean) × (3 ≤ length all) × (j < length rules.marks) × (j < 4294967296) × (4 ≤ before rules j) × (apart rules j + long rules j ≤ length behind) × (v < 2147483647) × (v < length known / 3)
+      × (count < room / 24) × (take (long rules j) (drop (apart rules j) behind) ≡ said_from rules known j v (get rules.counts j % 4) 0) × MovesFit rules known room m (with_hole rules all r) 0 (count + 1) (past_hole rules all r)
+
+-- ---- what the notes are asked
+
+abbrev amiss : Rules → ℕ → ℕ → ℕ → ℕ → Walk → Bool
+amiss rules r n room v w = ltb (before rules r) 4 || (ltb n (length w.all) || (ltb (n - length w.all) (before rules r - 4 + long rules r) || (leb 2147483647 v || leb (room / 24) (length w.holes / 3))))
+
+abbrev asks_numbers : List ℕ → Rules → ℕ → ℕ → ℕ → Walk → Tree Walk
+asks_numbers part rules r n room w =
+    bind (stream r w) (λ (a : ℕ × Walk). done (cond (amiss rules r n room a.0 a.1) (bad a.1) (leap part (before rules r - 4) (long rules r) (hole (length a.1.all + (before rules r - 4)) a.0 r a.1))))
+
+abbrev asks_marked : List ℕ → Rules → ℕ → ℕ → ℕ → Walk → Tree Walk
+asks_marked part rules r n room w = bind (mark r w) (λ (a : Bool × Walk). cond a.0 (asks_numbers part rules r n room a.1) (done a.1))
+
+abbrev asks_looked : List ℕ → Rules → ℕ → ℕ → Walk → Tree Walk
+asks_looked part rules n room w =
+    let r = rule_of rules.marks (word w.all (length w.all - 4) false) in
+    cond (ltb w.clean 4 || ltb (length w.all) 4) (done w) (cond (leb (length rules.marks) r || leb 4294967296 r) (done w) (asks_marked part rules r n room w))
+
+abbrev asks_step : List ℕ → Rules → ℕ → ℕ → Walk → Tree Walk
+asks_step part rules n room w = cond (leb (length part) w.i) (done (bad w)) (asks_looked part rules n room (one part w))
+
+abbrev asks_steps : ℕ → List ℕ → Rules → ℕ → ℕ → Walk → Tree Walk
+asks_steps zero part rules n room w = done w
+asks_steps (suc f) part rules n room w = cond (not w.fine || leb n (length w.all)) (done w) (bind (asks_step part rules n room w) (λ (v : Walk). asks_steps f part rules n room v))
+
+abbrev Reads : Type 0
+Reads = choices.Read Walk
+
+abbrev pair : Reads → Place × Walk
+pair r = (r.place, r.value)
+
+abbrev Right : Tree Walk → Place → Type 0
+Right t p = over (choices.walk t p).place ≡ false
+
+-- What isn't too far in the end wasn't before.
+not-before : {A B : Type 0} (t : Tree A) (f : A → Tree B) (s : Place) → s.pos ≤ FULL → over (choices.walk (bind t f) s).place ≡ false → over (choices.walk t s).place ≡ false
+not-before {A} {B} t f s m h = go (over (choices.walk t s).place) refl
+  where
+    go : (b : Bool) → over (choices.walk t s).place ≡ b → b ≡ false
+    go false e = refl
+    go true e =
+        let r = choices.walk t s in
+        let far = stays-over (f r.value) r.place (stays-below t s m) ((ltb-eq-true_iff (r.place.size + 8) r.place.pos).0 e) in
+        let q = choices.walk (f r.value) r.place in
+        sym ((ltb-eq-true_iff (q.place.size + 8) q.place.pos).1 far.1) ∙ ap {B = Bool} (λ (r : choices.Read B). over r.place) (sym (walk-bind t f s)) ∙ h
+
+numbers-is : (part : List ℕ) (rules : Rules) (r n room : ℕ) (p : Place) (w : Walk) → p.pos ≤ FULL → Right (asks_numbers part rules r n room w) p → numbers part rules r n room p w ≡ pair (choices.walk (asks_numbers part rules r n room w) p)
+unfolding choices.walk
+numbers-is part rules r n room p w m fine =
+    let f : ℕ × Walk → Tree Walk = λ a. done (cond (amiss rules r n room a.0 a.1) (bad a.1) (leap part (before rules r - 4) (long rules r) (hole (length a.1.all + (before rules r - 4)) a.0 r a.1))) in
+    let a = choices.walk (stream r w) p in
+    let u = a.value.1 in
+    let x = leap part (before rules r - 4) (long rules r) (hole (length u.all + (before rules r - 4)) a.value.0 r u) in
+    ap (λ o. let y : Place × Walk = (a.place, cond (ltb (before rules r) 4 || (ltb n (length u.all) || (ltb (n - length u.all) (before rules r - 4 + long rules r) || (leb 2147483647 a.value.0 || (o || leb (room / 24) (length u.holes / 3)))))) (bad u) x) in y)
+      (not-before (stream r w) f p m fine)
+      ∙ sym (ap pair (walk-bind (stream r w) f p))
+
+marked-is : (part : List ℕ) (rules : Rules) (r n room : ℕ) (p : Place) (w : Walk) → p.pos ≤ FULL → Right (asks_marked part rules r n room w) p → marked part rules r n room p w ≡ pair (choices.walk (asks_marked part rules r n room w) p)
+unfolding choices.walk
+marked-is part rules r n room p w m fine =
+    let f : Bool × Walk → Tree Walk = λ a. cond a.0 (asks_numbers part rules r n room a.1) (done a.1) in
+    let is = walk-bind (mark r w) f p in
+    let a = choices.walk (mark r w) p in go a.value a.place (stays-below (mark r w) p m) (ap {B = Bool} (λ (r : Reads). over r.place) (sym is) ∙ fine) ∙ sym (ap pair is)
+  where
+    go : (a : Bool × Walk) (q : Place) → q.pos ≤ FULL → Right (cond a.0 (asks_numbers part rules r n room a.1) (done a.1)) q →
+        cond a.0 (numbers part rules r n room q a.1) (q, a.1) ≡ pair (choices.walk (cond a.0 (asks_numbers part rules r n room a.1) (done a.1)) q)
+    go (true, w) q m fine = numbers-is part rules r n room q w m fine
+    go (false, w) q m fine = refl
+
+looked-is : (part : List ℕ) (rules : Rules) (n room : ℕ) (p : Place) (w : Walk) → p.pos ≤ FULL → Right (asks_looked part rules n room w) p → looked part rules n room p w ≡ pair (choices.walk (asks_looked part rules n room w) p)
+unfolding choices.walk
+looked-is part rules n room p w m = go (ltb w.clean 4 || ltb (length w.all) 4) (leb (length rules.marks) j || leb 4294967296 j)
+  where
+    j : ℕ
+    j = rule_of rules.marks (word w.all (length w.all - 4) false)
+    go : (a b : Bool) → Right (cond a (done w) (cond b (done w) (asks_marked part rules j n room w))) p →
+        cond a (p, w) (cond b (p, w) (marked part rules j n room p w)) ≡ pair (choices.walk (cond a (done w) (cond b (done w) (asks_marked part rules j n room w))) p)
+    go true b fine = refl
+    go false true fine = refl
+    go false false fine = marked-is part rules j n room p w m fine
+
+step-is : (part : List ℕ) (rules : Rules) (n room : ℕ) (p : Place) (w : Walk) → p.pos ≤ FULL → Right (asks_step part rules n room w) p → step part rules n room p w ≡ pair (choices.walk (asks_step part rules n room w) p)
+unfolding choices.walk step
+step-is part rules n room p w m = go (leb (length part) w.i)
+  where
+    go : (b : Bool) → Right (cond b (done (bad w)) (asks_looked part rules n room (one part w))) p →
+        cond b (p, bad w) (looked part rules n room p (one part w)) ≡ pair (choices.walk (cond b (done (bad w)) (asks_looked part rules n room (one part w))) p)
+    go true fine = refl
+    go false fine = looked-is part rules n room p (one part w) m fine
+
+steps-is : (f : ℕ) (part : List ℕ) (rules : Rules) (n room : ℕ) (p : Place) (w : Walk) → p.pos ≤ FULL → Right (asks_steps f part rules n room w) p → steps f part rules n room p w ≡ pair (choices.walk (asks_steps f part rules n room w) p)
+unfolding choices.walk steps
+steps-is zero part rules n room p w m fine = refl
+steps-is (suc f) part rules n room p w m fine = go (not w.fine || leb n (length w.all)) (steps-is f part rules n room) fine
+  where
+    q : Walk → Tree Walk
+    q v = asks_steps f part rules n room v
+    t : Tree Walk
+    t = asks_step part rules n room w
+    go : (b : Bool) → ((p : Place) (w : Walk) → p.pos ≤ FULL → Right (asks_steps f part rules n room w) p → steps f part rules n room p w ≡ pair (choices.walk (asks_steps f part rules n room w) p)) →
+        Right (cond b (done w) (bind t q)) p → cond b (p, w) (let a = step part rules n room p w in steps f part rules n room a.0 a.1) ≡ pair (choices.walk (cond b (done w) (bind t q)) p)
+    go true rest fine = refl
+    go false rest fine =
+        let r = choices.walk t p in
+        ap (λ (a : Place × Walk). steps f part rules n room a.0 a.1) (step-is part rules n room p w m (not-before t q p m fine))
+          ∙ rest r.place r.value (stays-below t p m) (ap {B = Bool} (λ (r : Reads). over r.place) (sym (walk-bind t q p)) ∙ fine)
+          ∙ sym (ap pair (walk-bind t q p))
+
+-- ---- some notes say each move
+
+abbrev Led : {A : Type 0} → Tree A → A → Type 0
+Led t v = (bs : List Bool) × Path t bs v
+
+led-done : {A : Type 0} (a b : A) → a ≡ b → Led (done a) b
+led-done a b e = ([], e)
+
+led-bind : {A B : Type 0} (t : Tree A) (f : A → Tree B) (a : A) (b : B) → Led t a → Led (f a) b → Led (bind t f) b
+led-bind t f a b r s = (r.0 ++ s.0, path-bind t f r.0 s.0 a b r.1 s.1)
+
+led-no : {A : Type 0} {x y : Tree A} {v : A} (b : Bool) → b ≡ false → Led y v → Led (cond b x y) v
+led-no {A} {x} {y} {v} b e h = subst (λ b. Led (cond b x y) v) (sym e) h
+
+not-below : (a b : ℕ) → a ≤ b → ltb b a ≡ false
+not-below a b le = (ltb-eq-false_iff b a).1 le
+
+or-no : (a b : Bool) → a ≡ false → b ≡ false → a || b ≡ false
+or-no a b p q = ap (λ a. a || b) p ∙ q
+
+counted-led : (i rate : ℕ) (t : List ℕ) (b : Bool) → (u : List ℕ) × Led (counted i rate t) (b, u)
+counted-led i rate t b = (_, ([ b ], ((open-counted i rate t).0, refl)))
+
+-- What a walk has reached but for its notes on the marks.
+abbrev Same : Walk → Walk → Type 0
+Same w u = (u.all ≡ w.all) × (u.i ≡ w.i) × (u.clean ≡ w.clean) × (u.holes ≡ w.holes) × (u.fine ≡ w.fine)
+
+mark-led : (r : ℕ) (w : Walk) (b : Bool) → (u : Walk) × Led (mark r w) (b, u) × Same w u
+unfolding mark
+mark-led r w b =
+    let c = counted-led (r * 8 + w.was % 8) 4 w.counters b in
+    let u = counting w c.0 (w.was % 8 * 2 % 8 + cond b 1 0) in
+    (u, led-bind (counted (r * 8 + w.was % 8) 4 w.counters) (λ (b : Bool × List ℕ). done (b.0, counting w b.1 (w.was % 8 * 2 % 8 + cond b.0 1 0))) (b, c.0) (b, u) c.1 (led-done {A = Bool × Walk} (b, u) (b, u) refl), (refl, refl, refl, refl, refl))
+
+stream-led : (r v : ℕ) (w : Walk) → v < 2147483647 → (u : Walk) × Led (stream r w) (v, u) × Same w u
+unfolding stream
+stream-led r v w few =
+    let c = counted-led (48 + r) 4 w.counters true in
+    let u = counting w c.0 w.was in
+    let word : Led (even 32 0) v = (digits v 32, subst (λ f. Path (even 32 f) (digits v 32) v) (let e : v / 2 ^ 32 ≡ 0 = omega few in e) (even-path 32 v)) in
+    (u,
+     led-bind (counted (48 + r) 4 w.counters) (λ (b : Bool × List ℕ). cond b.0 (bind (even 32 0) (λ v. done (v, counting w b.1 w.was))) (done (get w.next r, counting w b.1 w.was))) (true, c.0) (v, u) c.1
+       (led-bind (even 32 0) (λ v. done (v, u)) v (v, u) word (led-done {A = ℕ × Walk} (v, u) (v, u) refl)),
+     (refl, refl, refl, refl, refl))
+
+part-is : (a b c : List ℕ) (k m : ℕ) → length a ≡ k → length b ≡ m → drop k (take (k + m) (a ++ (b ++ c))) ≡ b
+part-is a b c k m long wide =
+    let whole : length (a ++ b) ≡ k + m = length-append a b ∙ ap (λ k. k + length b) long ∙ ap (λ m. k + m) wide in
+    ap (λ l. drop k (take (k + m) l)) (sym (append_assoc a b c))
+      ∙ ap (λ i. drop k (take i ((a ++ b) ++ c))) (sym whole)
+      ∙ ap (drop k) (take_left (a ++ b) c)
+      ∙ ap (λ k. drop k (a ++ b)) (sym long)
+      ∙ drop_left a b
+
+next-is : (p y : List ℕ) (b k : ℕ) → length p ≡ k → get (p ++ (b ∷ y)) k ≡ b
+next-is [] y b zero e = refl
+next-is [] y b (suc k) e = absurd (omega e)
+next-is (x ∷ p) y b zero e = absurd (omega e)
+next-is (x ∷ p) y b (suc k) e = next-is p y b k (omega e)
+
+-- What holds after some moves.
+abbrev Moved : Rules → Moves → List ℕ → Walk → List ℕ → Walk → Type 0
+Moved rules m part w r v = (v.all ≡ w.all ++ holed_of rules m w.all r) × (v.holes ≡ w.holes ++ holes_of rules m w.all r) × (v.i ≡ length part) × (v.fine ≡ true)
+
+-- A byte that has no numbers behind it that go.
+looked-none : (part : List ℕ) (rules : Rules) (n room : ℕ) (w : Walk) → (u : Walk) × Led (asks_looked part rules n room w) u × Same w u
+looked-none part rules n room w = go (ltb w.clean 4 || ltb (length w.all) 4) (leb (length rules.marks) j || leb 4294967296 j)
+  where
+    j : ℕ
+    j = rule_of rules.marks (word w.all (length w.all - 4) false)
+    go : (a b : Bool) → (u : Walk) × Led (cond a (done w) (cond b (done w) (asks_marked part rules j n room w))) u × Same w u
+    go true b = (w, led-done w w refl, (refl, refl, refl, refl, refl))
+    go false true = (w, led-done w w refl, (refl, refl, refl, refl, refl))
+    go false false = let a = mark-led j w false in (a.0, led-bind (mark j w) (λ (a : Bool × Walk). cond a.0 (asks_numbers part rules j n room a.1) (done a.1)) (false, a.0) a.0 a.1 (led-done a.0 a.0 refl), a.2)
+
+-- And one that has.
+looked-some : (part : List ℕ) (rules : Rules) (n room v : ℕ) (w : Walk) (p mid y : List ℕ) → let j = rule_of rules.marks (word w.all (length w.all - 4) false) in
+    4 ≤ w.clean → 4 ≤ length w.all → j < length rules.marks → j < 4294967296 → 4 ≤ before rules j → length w.all + (apart rules j + long rules j) ≤ n → v < 2147483647 → length w.holes / 3 < room / 24 →
+    part ≡ p ++ (mid ++ y) → length p ≡ w.i → length mid ≡ apart rules j → w.fine ≡ true →
+    (u : Walk) × Led (asks_looked part rules n room w) u × (u.all ≡ (w.all ++ mid) ++ replicate (long rules j) 0) × (u.i ≡ w.i + length mid) × (u.clean ≡ 0)
+      × (u.holes ≡ w.holes ++ ((length w.all + apart rules j) % 4294967296 ∷ (v ∷ [ j % 4294967296 ]))) × (u.fine ≡ true)
+looked-some part rules n room v w p mid y clean some is-rule narrow ahead fits few rich part' long' wide fine =
+    let j = rule_of rules.marks (word w.all (length w.all - 4) false) in
+    let a = mark-led j w true in
+    let b = stream-led j v a.0 few in
+    let s = b.0 in
+    let all : s.all ≡ w.all = b.2.0 ∙ a.2.0 in
+    let at : s.i ≡ w.i = b.2.1 ∙ a.2.1 in
+    let holes : s.holes ≡ w.holes = b.2.3 ∙ a.2.3 in
+    let by = before rules j - 4 in
+    let h = hole (length s.all + by) v j s in
+    let u = leap part by (long rules j) h in
+    let ok : amiss rules j n room v s ≡ false =
+          or-no _ _ (not-below 4 _ ahead)
+            (or-no _ _ (not-below (length s.all) n (omega (fits, ap length all)))
+              (or-no _ _ (not-below (by + long rules j) (n - length s.all) (omega (fits, ap length all)))
+                (or-no _ _ ((leb-eq-false_iff 2147483647 v).1 few) ((leb-eq-false_iff (room / 24) (length s.holes / 3)).1 (subst (λ l. length l / 3 < room / 24) (sym holes) rich))))) in
+    let size : length part ≡ w.i + (by + length y) = ap length part' ∙ length-append p (mid ++ y) ∙ omega (length-append mid y, long', wide) in
+    let good : Walk =
+          record {
+            all = (s.all ++ drop s.i (take (s.i + by) part)) ++ replicate (long rules j) 0;
+            i = s.i + by;
+            clean = 0;
+            was = h.was;
+            next = h.next;
+            counters = h.counters;
+            holes = h.holes;
+            fine = h.fine
+          } in
+    let leaps : u ≡ good = ap (λ b. cond b (bad h) good) (or-no _ _ (not-below s.i _ (omega (size, at))) (not-below by _ (omega (size, at)))) in
+    let middle : drop s.i (take (s.i + by) part) ≡ mid = ap (λ i. drop i (take (i + by) part)) at ∙ ap (λ l. drop w.i (take (w.i + by) l)) part' ∙ part-is p mid y w.i by long' wide in
+    ( good
+    , led-no _ (or-no _ _ (not-below 4 w.clean clean) (not-below 4 (length w.all) some))
+        (led-no _ (or-no _ _ ((leb-eq-false_iff (length rules.marks) j).1 is-rule) ((leb-eq-false_iff 4294967296 j).1 narrow))
+          (led-bind (mark j w) (λ (a : Bool × Walk). cond a.0 (asks_numbers part rules j n room a.1) (done a.1)) (true, a.0) good a.1
+            (led-bind (stream j a.0)
+              (λ (a : ℕ × Walk). done (cond (amiss rules j n room a.0 a.1) (bad a.1) (leap part (before rules j - 4) (long rules j) (hole (length a.1.all + (before rules j - 4)) a.0 j a.1)))) (v, s) good b.1
+              (led-done (cond (amiss rules j n room v s) (bad s) u) good (ap (λ b. cond b (bad s) u) ok ∙ leaps)))))
+    , ap (λ x. (s.all ++ x) ++ replicate (long rules j) 0) middle ∙ ap (λ x. (x ++ mid) ++ replicate (long rules j) 0) all
+    , omega (at, wide)
+    , refl
+    , append_assoc (s.holes ++ [ (length s.all + by) % 4294967296 ]) [ v ] [ j % 4294967296 ] ∙ append_assoc s.holes [ (length s.all + by) % 4294967296 ] (v ∷ [ j % 4294967296 ])
+        ∙ ap (λ x. x ++ ((length s.all + by) % 4294967296 ∷ (v ∷ [ j % 4294967296 ]))) holes
+        ∙ ap (λ a. w.holes ++ ((length a + by) % 4294967296 ∷ (v ∷ [ j % 4294967296 ]))) all
+    , b.2.4 ∙ a.2.4 ∙ fine )
+
+fit-from : (rules : Rules) (known : List ℕ) (room : ℕ) (m : Moves) (a b : List ℕ) (c d k l : ℕ) (r : List ℕ) → a ≡ b → c ≡ d → k ≡ l → MovesFit rules known room m a c k r → MovesFit rules known room m b d l r
+fit-from rules known room m a b c d k l r p q s h =
+    subst (λ b. MovesFit rules known room m b d l r) p (subst (λ d. MovesFit rules known room m a d l r) q (subst (λ l. MovesFit rules known room m a c l r) s h))
+
+steps-led : (m : Moves) (f : ℕ) (part : List ℕ) (rules : Rules) (known : List ℕ) (n room : ℕ) (w : Walk) (p r : List ℕ) → length m ≤ f → MovesFit rules known room m w.all w.clean (length w.holes / 3) r → w.fine ≡ true →
+    length w.all + length r ≡ n → part ≡ p ++ part_of rules m w.all r → length p ≡ w.i → (v : Walk) × Led (asks_steps f part rules n room w) v × Moved rules m part w r v
+steps-led [] f part rules known n room w p r enough fit fine size is at =
+    ( w, stops f
+    , (sym (append-nil w.all), sym (append-nil w.holes), sym at ∙ ap length (sym (append-nil p)) ∙ ap length (sym is), fine) )
+  where
+    stops : (f : ℕ) → Led (asks_steps f part rules n room w) w
+    stops zero = led-done w w refl
+    stops (suc f) =
+        let e : (not w.fine || leb n (length w.all)) ≡ true = ap (λ b. not b || leb n (length w.all)) fine ∙ (leb-eq-true_iff n (length w.all)).1 (omega (size, ap length fit)) in
+        subst (λ b. Led (cond b (done w) (bind (asks_step part rules n room w) (λ (v : Walk). asks_steps f part rules n room v))) w) (sym e) (led-done w w refl)
+steps-led (x ∷ m) zero part rules known n room w p r enough fit fine size is at = absurd (omega enough)
+steps-led (None ∷ m) (suc f) part rules known n room w p r enough fit fine size is at =
+    let b = get r 0 in
+    let y = part_of rules m (with_next w.all r) (drop 1 r) in
+    let o = one part w in
+    let byte : get part w.i ≡ b = ap (λ l. get l w.i) is ∙ next-is p y b w.i at in
+    let i = looked-none part rules n room o in
+    let u = i.0 in
+    let all : u.all ≡ with_next w.all r = i.2.0 ∙ ap (λ b. w.all ++ [ b ]) byte in
+    let left : length (drop 1 r) ≡ length r - 1 = length-drop 1 r in
+    let go = steps-led m f part rules known n room u (p ++ [ b ]) (drop 1 r) (omega enough)
+          (fit-from rules known room m (with_next w.all r) u.all (cleaner w.clean) u.clean (length w.holes / 3) (length u.holes / 3) (drop 1 r) (sym all) (sym i.2.2) (ap (λ h. length h / 3) (sym i.2.3)) fit.1) (i.2.4 ∙ fine)
+          (omega (ap length all, length-append w.all [ b ], left, size, fit.0)) (is ∙ sym (append_assoc p [ b ] y) ∙ ap (λ a. (p ++ [ b ]) ++ part_of rules m a (drop 1 r)) (sym all)) (length-append p [ b ] ∙ omega (at, i.2.1)) in
+    let v = go.0 in
+    let q = go.2 in
+    let have : leb (length part) w.i ≡ false = (leb-eq-false_iff (length part) w.i).1 (omega (ap length is, length-append p (b ∷ y), at)) in
+    let more : (not w.fine || leb n (length w.all)) ≡ false = or-no _ _ (ap not fine) ((leb-eq-false_iff n (length w.all)).1 (omega (size, fit.0))) in
+    ( v
+    , led-no _ more (led-bind (asks_step part rules n room w) (λ (v : Walk). asks_steps f part rules n room v) u v (led-no _ have i.1) go.1)
+    , ( q.0 ∙ ap (λ a. a ++ holed_of rules m a (drop 1 r)) all ∙ append_assoc w.all [ b ] (holed_of rules m (with_next w.all r) (drop 1 r))
+      , q.1 ∙ ap (λ h. h ++ holes_of rules m u.all (drop 1 r)) i.2.3 ∙ ap (λ a. w.holes ++ holes_of rules m a (drop 1 r)) all
+      , q.2
+      , q.3 ) )
+steps-led (Some e ∷ m) (suc f) part rules known n room w p r enough fit fine size is at =
+    let b = get r 0 in
+    let now = with_next w.all r in
+    let j = rule_at rules now in
+    let mid = take (apart rules j) (drop 1 r) in
+    let zeros = replicate (long rules j) 0 in
+    let next = with_hole rules w.all r in
+    let past = past_hole rules w.all r in
+    let y = part_of rules m next past in
+    let o = one part w in
+    let byte : get part w.i ≡ b = ap (λ l. get l w.i) is ∙ next-is p (mid ++ y) b w.i at in
+    let all' : o.all ≡ now = ap (λ b. w.all ++ [ b ]) byte in
+    let same : rule_of rules.marks (word o.all (length o.all - 4) false) ≡ j = ap (rule_at rules) all' in
+    let left : length (drop 1 r) ≡ length r - 1 = length-drop 1 r in
+    let wide : length mid ≡ apart rules j = length-take_of_le (apart rules j) (drop 1 r) (omega fit.6) in
+    let grown : length o.all ≡ length w.all + 1 = length-append w.all [ get part w.i ] in
+    let clean : 4 ≤ o.clean = cleaned w.clean fit.1 in
+    let i = looked-some part rules n room e o (p ++ [ b ]) mid y clean (omega (grown, fit.2)) (subst (λ j. j < length rules.marks) (sym same) fit.3) (subst (λ j. j < 4294967296) (sym same) fit.4)
+          (subst (λ j. 4 ≤ before rules j) (sym same) fit.5) (subst (λ j. length o.all + (apart rules j + long rules j) ≤ n) (sym same) (omega (grown, fit.6, left, size, fit.0))) fit.7 fit.9 (is ∙ sym (append_assoc p [ b ] (mid ++ y)))
+          (length-append p [ b ] ∙ omega at) (wide ∙ ap (apart rules) (sym same)) fine in
+    let u = i.0 in
+    let all : u.all ≡ next = i.2 ∙ ap (λ j. (o.all ++ mid) ++ replicate (long rules j) 0) same ∙ ap (λ a. (a ++ mid) ++ zeros) all' in
+    let new : length u.holes ≡ length w.holes + 3 = ap length i.5 ∙ length-append w.holes _ in
+    let sized : length u.all ≡ (length w.all + 1) + (apart rules j + long rules j) =
+          ap length all ∙ length-append (now ++ mid) zeros ∙ omega (length-append now mid, length-append w.all [ b ], wide, length-replicate {A = ℕ} (long rules j) 0) in
+    let rest : length past ≡ length (drop 1 r) - (apart rules j + long rules j) = length-drop (apart rules j + long rules j) (drop 1 r) in
+    let go = steps-led m f part rules known n room u ((p ++ [ b ]) ++ mid) past (omega enough)
+          (fit-from rules known room m next u.all 0 u.clean (length w.holes / 3 + 1) (length u.holes / 3) past (sym all) (sym i.4) (let e : length w.holes / 3 + 1 ≡ length u.holes / 3 = omega new in e) fit.11) i.6
+          (omega (sized, rest, fit.6, left, size, fit.0)) (is ∙ sym (append_assoc p [ b ] (mid ++ y)) ∙ sym (append_assoc (p ++ [ b ]) mid y) ∙ ap (λ a. ((p ++ [ b ]) ++ mid) ++ part_of rules m a past) (sym all))
+          (length-append (p ++ [ b ]) mid ∙ omega (length-append p [ b ], at, i.3)) in
+    let v = go.0 in
+    let q = go.2 in
+    let have : leb (length part) w.i ≡ false = (leb-eq-false_iff (length part) w.i).1 (omega (ap length is, length-append p (b ∷ (mid ++ y)), at)) in
+    let more : (not w.fine || leb n (length w.all)) ≡ false = or-no _ _ (ap not fine) ((leb-eq-false_iff n (length w.all)).1 (omega (size, fit.0))) in
+    let hole' : List ℕ = (length now + apart rules j) % 4294967296 ∷ (e ∷ [ j % 4294967296 ]) in
+    let holes : u.holes ≡ w.holes ++ hole' =
+          i.5 ∙ ap (λ j. w.holes ++ ((length o.all + apart rules j) % 4294967296 ∷ (e ∷ [ j % 4294967296 ]))) same ∙ ap (λ a. w.holes ++ ((length a + apart rules j) % 4294967296 ∷ (e ∷ [ j % 4294967296 ]))) all' in
+    ( v
+    , led-no _ more (led-bind (asks_step part rules n room w) (λ (v : Walk). asks_steps f part rules n room v) u v (led-no _ have i.1) go.1)
+    , ( q.0 ∙ ap (λ a. a ++ holed_of rules m a past) all ∙ append_assoc (now ++ mid) zeros (holed_of rules m next past) ∙ append_assoc now mid (zeros ++ holed_of rules m next past) ∙ append_assoc w.all [ b ] (mid ++ (zeros ++ holed_of rules m next past))
+      , q.1 ∙ ap (λ h. h ++ holes_of rules m u.all past) holes ∙ ap (λ a. (w.holes ++ hole') ++ holes_of rules m a past) all ∙ append_assoc w.holes hole' (holes_of rules m next past)
+      , q.2
+      , q.3 ) )
+  where
+    cleaned : (c : ℕ) → 3 ≤ c → 4 ≤ cleaner c
+    cleaned c h = go (ltb c 4) refl
+      where
+        go : (b : Bool) → ltb c 4 ≡ b → 4 ≤ cond b (c + 1) c
+        go true e = omega h
+        go false e = (ltb-eq-false_iff c 4).0 e
+
+-- ---- the holes are closed
+
+pub put-behind : (p : List ℕ) (x v : ℕ) (y : List ℕ) (i : ℕ) → length p ≡ i → set (p ++ (x ∷ y)) i v ≡ p ++ (v ∷ y)
+put-behind [] x v y i e = ap (λ i. set (x ∷ y) i v) (sym e)
+put-behind (q ∷ p) x v y zero e = absurd (omega e)
+put-behind (q ∷ p) x v y (suc i) e = ap (λ l. q ∷ l) (put-behind p x v y i (omega e))
+
+-- A number of four bytes, the low one first.
+word-put : (p : List ℕ) (a b c d v i : ℕ) (y : List ℕ) → length p ≡ i → put_word (p ++ (a ∷ (b ∷ (c ∷ (d ∷ y))))) i v false ≡ p ++ (four v ++ y)
+unfolding put_word
+word-put p a b c d v i y e =
+    let p1 = p ++ [ nth 0 v ] in
+    let p2 = p1 ++ [ nth 1 v ] in
+    let p3 = p2 ++ [ nth 2 v ] in
+    let l1 : length p1 ≡ i + 1 = length-append p [ nth 0 v ] ∙ omega e in
+    let l2 : length p2 ≡ i + 2 = length-append p1 [ nth 1 v ] ∙ omega l1 in
+    let l3 : length p3 ≡ i + 3 = length-append p2 [ nth 2 v ] ∙ omega l2 in
+    ap (λ l. set (set (set l (i + 1) (nth 1 v)) (i + 2) (nth 2 v)) (i + 3) (nth 3 v)) (put-behind p a (nth 0 v) (b ∷ (c ∷ (d ∷ y))) i e ∙ sym (append_assoc p [ nth 0 v ] (b ∷ (c ∷ (d ∷ y)))))
+      ∙ ap (λ l. set (set l (i + 2) (nth 2 v)) (i + 3) (nth 3 v)) (put-behind p1 b (nth 1 v) (c ∷ (d ∷ y)) (i + 1) l1 ∙ sym (append_assoc p1 [ nth 1 v ] (c ∷ (d ∷ y))))
+      ∙ ap (λ l. set l (i + 3) (nth 3 v)) (put-behind p2 c (nth 2 v) (d ∷ y) (i + 2) l2 ∙ sym (append_assoc p2 [ nth 2 v ] (d ∷ y)))
+      ∙ put-behind p3 d (nth 3 v) y (i + 3) l3
+      ∙ append_assoc p2 [ nth 2 v ] (nth 3 v ∷ y)
+      ∙ append_assoc p1 [ nth 1 v ] (nth 2 v ∷ (nth 3 v ∷ y))
+      ∙ append_assoc p [ nth 0 v ] (nth 1 v ∷ (nth 2 v ∷ (nth 3 v ∷ y)))
+
+-- All numbers of one hole, whatever stood there.
+close-is : (f k at v j : ℕ) (rules : Rules) (known p old y : List ℕ) → length old ≡ 4 * f → length p ≡ at + 4 * k → close f k at v j rules known (p ++ (old ++ y)) ≡ p ++ (said_from rules known j v f k ++ y)
+close-is zero k at v j rules known p [] y e long = refl
+close-is zero k at v j rules known p (a ∷ old) y e long = absurd (omega e)
+close-is (suc f) k at v j rules known p [] y e long = absurd (omega e)
+close-is (suc f) k at v j rules known p (a ∷ []) y e long = absurd (omega e)
+close-is (suc f) k at v j rules known p (a ∷ (b ∷ [])) y e long = absurd (omega e)
+close-is (suc f) k at v j rules known p (a ∷ (b ∷ (c ∷ []))) y e long = absurd (omega e)
+close-is (suc f) k at v j rules known p (a ∷ (b ∷ (c ∷ (d ∷ old)))) y e long =
+    let x = get known (3 * v + (get rules.kinds (3 * j + k) + 2) % 3) in
+    ap (close f (k + 1) at v j rules known) (word-put p a b c d x (at + 4 * k) (old ++ y) long ∙ sym (append_assoc p (four x) (old ++ y)))
+      ∙ close-is f (k + 1) at v j rules known (p ++ four x) old y (omega e) (length-append p (four x) ∙ omega long)
+      ∙ append_assoc p (four x) (said_from rules known j v f (k + 1) ++ y)
+
+three-there : (pre l : List ℕ) (a b c k : ℕ) → length pre ≡ k → (get (pre ++ (a ∷ (b ∷ (c ∷ l)))) k ≡ a) × (get (pre ++ (a ∷ (b ∷ (c ∷ l)))) (k + 1) ≡ b) × (get (pre ++ (a ∷ (b ∷ (c ∷ l)))) (k + 2) ≡ c)
+three-there [] l a b c zero e = (refl, refl, refl)
+three-there [] l a b c (suc k) e = absurd (omega e)
+three-there (x ∷ pre) l a b c zero e = absurd (omega e)
+three-there (x ∷ pre) l a b c (suc k) e =
+    let i = three-there pre l a b c k (omega e) in
+    let all = x ∷ (pre ++ (a ∷ (b ∷ (c ∷ l)))) in
+    (i.0, ap (get all) (let q : suc k + 1 ≡ suc (k + 1) = omega in q) ∙ i.1, ap (get all) (let q : suc k + 2 ≡ suc (k + 2) = omega in q) ∙ i.2)
+
+first-is : (r : List ℕ) → 1 ≤ length r → get r 0 ∷ drop 1 r ≡ r
+first-is [] some = absurd (omega some)
+first-is (x ∷ r) some = refl
+
+pub fill-said : (m : Moves) (rules : Rules) (known : List ℕ) (room : ℕ) (all : List ℕ) (clean count : ℕ) (r pre p y : List ℕ) (h : ℕ) → MovesFit rules known room m all clean count r → length pre ≡ h → length p ≡ length all →
+    length all + length r < 4294967296 → fill (holes_in m) h (pre ++ holes_of rules m all r) rules known (p ++ (holed_of rules m all r ++ y)) ≡ (p ++ (r ++ y), true)
+fill-said [] rules known room all clean count r pre p y h fit at long small = ap (λ r. let x : List ℕ × Bool = (p ++ (r ++ y), true) in x) (sym fit)
+fill-said (None ∷ m) rules known room all clean count r pre p y h fit at long small =
+    let b = get r 0 in
+    let i = fill-said m rules known room (with_next all r) (cleaner clean) count (drop 1 r) pre (p ++ [ b ]) y h fit.1 at (length-append p [ b ] ∙ omega (long, length-append all [ b ])) (omega (length-append all [ b ], length-drop 1 r, fit.0, small)) in
+    ap (fill (holes_in m) h (pre ++ holes_of rules m (with_next all r) (drop 1 r)) rules known) (sym (append_assoc p [ b ] (holed_of rules m (with_next all r) (drop 1 r) ++ y)))
+      ∙ i
+      ∙ ap (λ l. let x : List ℕ × Bool = (l, true) in x) (append_assoc p [ b ] (drop 1 r ++ y) ∙ ap (λ r. p ++ (r ++ y)) (first-is r fit.0))
+fill-said (Some v ∷ m) rules known room all clean count r pre p y h fit at long small =
+    let b = get r 0 in
+    let now = with_next all r in
+    let j = rule_at rules now in
+    let mid = take (apart rules j) (drop 1 r) in
+    let zeros = replicate (long' j) 0 in
+    let next = with_hole rules all r in
+    let past = past_hole rules all r in
+    let place = (length now + apart rules j) % 4294967296 in
+    let tail = holes_of rules m next past in
+    let holes = pre ++ (place ∷ (v ∷ (j % 4294967296 ∷ tail))) in
+    let numbers = said_from rules known j v (get rules.counts j % 4) 0 in
+    let rest = holed_of rules m next past in
+    let left : length (drop 1 r) ≡ length r - 1 = length-drop 1 r in
+    let wide : length mid ≡ apart rules j = length-take_of_le (apart rules j) (drop 1 r) (omega fit.6) in
+    let grown : length now ≡ length all + 1 = length-append all [ b ] in
+    let at3 = three-there pre tail place v (j % 4294967296) h at in
+    let where' : place ≡ length now + apart rules j = omega (grown, fit.6, left, fit.0, small) in
+    let which : j % 4294967296 ≡ j = omega fit.4 in
+    let q = (p ++ [ b ]) ++ mid in
+    let before' : length q ≡ place + 4 * 0 = length-append (p ++ [ b ]) mid ∙ omega (length-append p [ b ], long, wide, where', grown) in
+    let shape : p ++ ((b ∷ (mid ++ (zeros ++ rest))) ++ y) ≡ q ++ (zeros ++ (rest ++ y)) =
+          ap (λ l. p ++ (b ∷ l)) (append_assoc mid (zeros ++ rest) y ∙ ap (λ l. mid ++ l) (append_assoc zeros rest y)) ∙ sym (append_assoc p [ b ] (mid ++ (zeros ++ (rest ++ y)))) ∙ sym (append_assoc (p ++ [ b ]) mid (zeros ++ (rest ++ y))) in
+    let done' : closed h holes rules known (q ++ (zeros ++ (rest ++ y))) ≡ q ++ (numbers ++ (rest ++ y)) =
+          ap (λ j. close (get rules.counts j % 4) 0 (get holes h) (get holes (h + 1)) j rules known (q ++ (zeros ++ (rest ++ y)))) (at3.2 ∙ which)
+            ∙ ap (λ a. close (get rules.counts j % 4) 0 a (get holes (h + 1)) j rules known (q ++ (zeros ++ (rest ++ y)))) at3.0
+            ∙ ap (λ v. close (get rules.counts j % 4) 0 place v j rules known (q ++ (zeros ++ (rest ++ y)))) at3.1
+            ∙ close-is (get rules.counts j % 4) 0 place v j rules known q zeros (rest ++ y) (length-replicate {A = ℕ} (long' j) 0) before' in
+    let known' : leb (length known / 3) (get holes (h + 1)) ≡ false = ap (leb (length known / 3)) at3.1 ∙ (leb-eq-false_iff (length known / 3) v).1 fit.8 in
+    let pre' = pre ++ (place ∷ (v ∷ [ j % 4294967296 ])) in
+    let size : length numbers ≡ long' j = ap length (sym fit.10) ∙ length-take_of_le (long' j) (drop (apart rules j) (drop 1 r)) (omega (length-drop (apart rules j) (drop 1 r), fit.6)) in
+    let sized : length next ≡ length now + (apart rules j + long' j) = length-append (now ++ mid) zeros ∙ omega (length-append now mid, wide, length-replicate {A = ℕ} (long' j) 0) in
+    let over' : length past ≡ length (drop 1 r) - (apart rules j + long' j) = length-drop (apart rules j + long' j) (drop 1 r) in
+    let i = fill-said m rules known room next 0 (count + 1) past pre' (q ++ numbers) y (h + 3) fit.11 (length-append pre (place ∷ (v ∷ [ j % 4294967296 ])) ∙ omega at)
+          (length-append q numbers ∙ omega (size, sized, before', where')) (omega (sized, over', grown, left, fit.6, fit.0, small)) in
+    let whole : numbers ++ past ≡ drop (apart rules j) (drop 1 r) =
+          ap (λ l. l ++ past) (sym fit.10) ∙ ap (λ l. take (long' j) (drop (apart rules j) (drop 1 r)) ++ l) (sym (drop-drop (long' j) (apart rules j) (drop 1 r))) ∙ take-append-drop (long' j) (drop (apart rules j) (drop 1 r)) in
+    ap (λ d. fill (suc (holes_in m)) h holes rules known d) shape
+      ∙ ap (λ c. let x : List ℕ × Bool = cond c (q ++ (zeros ++ (rest ++ y)), false) (fill (holes_in m) (h + 3) holes rules known (closed h holes rules known (q ++ (zeros ++ (rest ++ y))))) in x) known'
+      ∙ ap (fill (holes_in m) (h + 3) holes rules known) (done' ∙ sym (append_assoc q numbers (rest ++ y)))
+      ∙ ap (λ l. fill (holes_in m) (h + 3) l rules known ((q ++ numbers) ++ (rest ++ y))) (sym (append_assoc pre (place ∷ (v ∷ [ j % 4294967296 ])) tail))
+      ∙ i
+      ∙ ap (λ l. let x : List ℕ × Bool = (l, true) in x)
+          (append_assoc q numbers (past ++ y) ∙ ap (λ l. q ++ l) (sym (append_assoc numbers past y) ∙ ap (λ l. l ++ y) whole) ∙ append_assoc (p ++ [ b ]) mid (drop (apart rules j) (drop 1 r) ++ y)
+            ∙ ap (λ l. (p ++ [ b ]) ++ l) (sym (append_assoc mid (drop (apart rules j) (drop 1 r)) y) ∙ ap (λ l. l ++ y) (take-append-drop (apart rules j) (drop 1 r)))
+            ∙ append_assoc p [ b ] (drop 1 r ++ y)
+            ∙ ap (λ r. p ++ (r ++ y)) (first-is r fit.0))
+  where
+    long' : ℕ → ℕ
+    long' j = 4 * (get rules.counts j % 4)
+
+-- ---- the whole of it
+
+pub holed-long : (m : Moves) (rules : Rules) (known : List ℕ) (room : ℕ) (all : List ℕ) (clean count : ℕ) (r : List ℕ) → MovesFit rules known room m all clean count r → length (holed_of rules m all r) ≡ length r
+holed-long [] rules known room all clean count r fit = sym (ap length fit)
+holed-long (None ∷ m) rules known room all clean count r fit = omega (holed-long m rules known room (with_next all r) (cleaner clean) count (drop 1 r) fit.1, length-drop 1 r, fit.0)
+holed-long (Some v ∷ m) rules known room all clean count r fit =
+    let j = rule_at rules (with_next all r) in
+    let mid = take (apart rules j) (drop 1 r) in
+    let rest = holed_of rules m (with_hole rules all r) (past_hole rules all r) in
+    let i = holed-long m rules known room (with_hole rules all r) 0 (count + 1) (past_hole rules all r) fit.11 in
+    omega
+      (i, length-append mid (replicate (long rules j) 0 ++ rest), length-append (replicate (long rules j) 0) rest, length-replicate {A = ℕ} (long rules j) 0, length-take_of_le (apart rules j) (drop 1 r) (omega fit.6),
+       length-drop (apart rules j + long rules j) (drop 1 r), length-drop 1 r, fit.0, fit.6)
+
+pub holes-long : (m : Moves) (rules : Rules) (all r : List ℕ) → length (holes_of rules m all r) ≡ 3 * holes_in m
+holes-long [] rules all r = refl
+holes-long (None ∷ m) rules all r = holes-long m rules (with_next all r) (drop 1 r)
+holes-long (Some v ∷ m) rules all r = omega (holes-long m rules (with_hole rules all r) (past_hole rules all r))
+
+moves-few : (m : Moves) (rules : Rules) (known : List ℕ) (room : ℕ) (all : List ℕ) (clean count : ℕ) (r : List ℕ) → MovesFit rules known room m all clean count r → length m ≤ length r
+moves-few [] rules known room all clean count r fit = omega
+moves-few (None ∷ m) rules known room all clean count r fit = omega (moves-few m rules known room (with_next all r) (cleaner clean) count (drop 1 r) fit.1, length-drop 1 r, fit.0)
+moves-few (Some v ∷ m) rules known room all clean count r fit =
+    let j = rule_at rules (with_next all r) in
+    omega (moves-few m rules known room (with_hole rules all r) 0 (count + 1) (past_hole rules all r) fit.11, length-drop (apart rules j + long rules j) (drop 1 r), length-drop 1 r, fit.0)
+
+pub part-short : (m : Moves) (rules : Rules) (known : List ℕ) (room : ℕ) (all : List ℕ) (clean count : ℕ) (r : List ℕ) → MovesFit rules known room m all clean count r → length (part_of rules m all r) ≤ length r
+part-short [] rules known room all clean count r fit = omega
+part-short (None ∷ m) rules known room all clean count r fit = omega (part-short m rules known room (with_next all r) (cleaner clean) count (drop 1 r) fit.1, length-drop 1 r, fit.0)
+part-short (Some v ∷ m) rules known room all clean count r fit =
+    let j = rule_at rules (with_next all r) in
+    let mid = take (apart rules j) (drop 1 r) in
+    omega
+      (part-short m rules known room (with_hole rules all r) 0 (count + 1) (past_hole rules all r) fit.11, length-append mid (part_of rules m (with_hole rules all r) (past_hole rules all r)),
+       length-take_of_le (apart rules j) (drop 1 r) (omega fit.6), length-drop (apart rules j + long rules j) (drop 1 r), length-drop 1 r, fit.0, fit.6)
+
+came : {A : Type 0} (r : choices.Read A) (v : A) → ended_so r ≡ Some v → (over r.place ≡ false) × (r.value ≡ v)
+came r v e = go (over r.place) refl e
+  where
+    go : (b : Bool) → over r.place ≡ b → cond b None (Some r.value) ≡ Some v → (over r.place ≡ false) × (r.value ≡ v)
+    go true is e = absurd cc
+    go false is e = (is, cc)
+
+-- Some notes give r with its holes, and these are closed by the numbers.
+pub comes-back : (rules : Rules) (known : List ℕ) (room : ℕ) (m : Moves) (r : List ℕ) → MovesFit rules known room m [] 0 0 r → length r < 4294967296 → let holed = holed_of rules m [] r in let holes = holes_of rules m [] r in
+    ((notes : List ℕ) × (walk (part_of rules m [] r) rules notes (length r) room ≡ Some (holed, holes))) × (fill (length holes / 3) 0 holes rules known holed ≡ (r, true)) × (length holed ≡ length r)
+comes-back rules known room m r fit small =
+    let part = part_of rules m [] r in
+    let n = length r in
+    let holed = holed_of rules m [] r in
+    let holes = holes_of rules m [] r in
+    let wide = holed-long m rules known room [] 0 0 r fit in
+    let i = steps-led m n part rules known n room fresh [] r (moves-few m rules known room [] 0 0 r fit) fit refl omega refl refl in
+    let t = asks_steps n part rules n room fresh in
+    let v = i.0 in
+    let q = i.2 in
+    let notes = written t i.1.0 in
+    let back = came (choices.walk t (start notes)) v (there-and-back t i.1.0 v i.1.1) in
+    let is : (steps n part rules n room (start notes) fresh).1 ≡ v = ap (λ (a : Place × Walk). a.1) (steps-is n part rules n room (start notes) fresh omega back.0) ∙ back.1 in
+    let test : (not v.fine || (not (eqb v.i (length part)) || not (eqb (length v.all) n))) ≡ false =
+          or-no _ _ (ap not q.3) (or-no _ _ (ap not ((eqb-eq-true_iff v.i (length part)).1 q.2)) (ap not ((eqb-eq-true_iff (length v.all) n).1 (ap length q.0 ∙ wide)))) in
+    let y = fill-said m rules known room [] 0 0 r [] [] [] 0 fit refl refl (omega small) in
+    ( ( notes
+      , ap (walked (length part) n) is ∙ ap (λ b. let x : Option (List ℕ × List ℕ) = cond b None (Some (v.all, v.holes)) in x) test ∙ ap (λ a. let x : Option (List ℕ × List ℕ) = Some (a, v.holes) in x) q.0
+          ∙ ap (λ h. let x : Option (List ℕ × List ℕ) = Some (holed, h) in x) q.1 )
+    , ap (λ k. fill k 0 holes rules known holed) (let e : length holes / 3 ≡ holes_in m = omega (holes-long m rules [] r) in e) ∙ ap (fill (holes_in m) 0 holes rules known) (sym (append-nil holed)) ∙ y ∙ ap (λ l. let x : List ℕ × Bool = (l, true) in x) (append-nil r)
+    , wide )
+
+-- There are never more holes than have room.
+pub holes-few : (m : Moves) (rules : Rules) (known : List ℕ) (room : ℕ) (all : List ℕ) (clean count : ℕ) (r : List ℕ) → MovesFit rules known room m all clean count r → count ≤ room / 24 → count + holes_in m ≤ room / 24
+holes-few [] rules known room all clean count r fit few = omega few
+holes-few (None ∷ m) rules known room all clean count r fit few = holes-few m rules known room (with_next all r) (cleaner clean) count (drop 1 r) fit.1 few
+holes-few (Some v ∷ m) rules known room all clean count r fit few = omega (holes-few m rules known room (with_hole rules all r) 0 (count + 1) (past_hole rules all r) fit.11 (omega fit.9))

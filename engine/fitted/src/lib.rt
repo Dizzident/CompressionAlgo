@@ -336,6 +336,30 @@ fn fit(x: &[i64], errors: &[Vec<i64>], from: usize, to: usize, order: usize, bes
     rounded(&w, order)
 }
 
+/// So many of the last numbers are enough for a line or a curve through them.
+const CURVES: usize = 4;
+const CURVE: [[i16; 4]; 4] = [[4096, 0, 0, 0], [8192, -4096, 0, 0], [12288, -12288, 4096, 0], [16384, -24576, 16384, -4096]];
+
+/// Each number is taken to be the last one, or to lie on the line through the last two, or on the curve through the last three or four.
+fn curve(k: usize, order: usize) -> Fit {
+    let mut own: Vec<i16> = Vec::new();
+    for i in 0..order {
+        own.push(if k < CURVES && i < CURVES { CURVE[k][i] } else { 0 });
+    }
+    Fit { shift: 12, own, others: Vec::new() }
+}
+
+/// How many bits there are in the errors of numbers of m values, where a step over the largest is a small one.
+fn spent(e: &[i64], m: u64) -> u64
+    requires { (0 < m) × (m ≤ 4611686018427387904) }
+{
+    let mut sum: u64 = 0;
+    for i in 0..e.len() {
+        sum = sum.saturating_add(numbers::size(samples::wrap(e[i], m).unsigned_abs()) as u64);
+    }
+    sum
+}
+
 fn energy(e: &[i64]) -> Real {
     let mut s = float(ONE);
     for i in 0..e.len() {
@@ -352,8 +376,70 @@ fn put_all(out: &mut Vec<u8>, w: &[i16]) {
     }
 }
 
-/// The weights for `rows` rows of the columns x, as a segment has them in front: `order` for the last numbers of each column, and those for the columns before where they are worth it.
-pub fn weights(x: &[Vec<i64>], order: usize, rows: usize) -> Vec<u8> {
+/// How far off the numbers of a column are, on average.
+fn mean(errors: &[i64]) -> u64 {
+    let mut sum: u64 = 0;
+    for t in 0..errors.len() {
+        sum = sum.saturating_add(errors[t].unsigned_abs());
+    }
+    sum / (errors.len() as u64).saturating_add(1)
+}
+
+/// How many bits of a typical error the filters hear, as in C.
+const HEARD: u32 = 8;
+
+/// How many bits the filters leave out in a column of numbers of so many values that are so far off. In a column that hardly changes they would only add noise, and of numbers of more than 24 bits
+/// they learn nothing, so 31 says that there are none.
+fn left_out(mean: u64, m: u64) -> u8 {
+    let z = numbers::size(mean);
+    if m > 16777216 { 31 } else if mean < 64 || z.saturating_sub(HEARD) > 30 { 30 } else { (z.saturating_sub(HEARD) % 32) as u8 }
+}
+
+/// The weights of a segment, and how far off the numbers of each column are with them, on average.
+#[derive(Drop)]
+pub struct Weights {
+    pub sent: Vec<u8>,
+    pub off: Vec<u64>,
+}
+
+/// What a segment of numbers of m values has in front: how many bits the filters leave out, if the numbers have more than 16 bits, which is all that the filters take, and the weights.
+pub fn front(w: &Weights, m: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if m > 65536 && m <= 4294967296 {
+        for i in 0..w.off.len() {
+            out.push(left_out(w.off[i], m));
+        }
+    }
+    out.extend_from_slice(&w.sent);
+    out
+}
+
+/// The best of these curves for some rows, and how far off it is, if that takes clearly less than so many bits, by a 32nd. Where all numbers lie on one, or go round at the largest, least squares comes near it but
+/// not to it.
+fn curved(x: &[i64], from: usize, to: usize, order: usize, m: u64, most: u64) -> Option<(Fit, Vec<i64>)>
+    requires { (0 < m) × (m ≤ 4611686018427387904) }
+{
+    let mut best: Option<(Fit, Vec<i64>)> = None;
+    let mut least = most.saturating_sub(most / 32);
+    for k in 0..CURVES {
+        if k >= order {
+            break;
+        }
+        let f = curve(k, order);
+        let e = all_off(&f, x, &[], from, to);
+        let bits = spent(&e, m);
+        if bits < least {
+            best = Some((f, e));
+            least = bits;
+        }
+    }
+    best
+}
+
+/// The weights for `rows` rows of the columns x of numbers of m values: `order` for the last numbers of each column, and those for the columns before where they are worth it.
+pub fn weights(x: &[Vec<i64>], order: usize, m: u64, rows: usize) -> Weights
+    requires { (0 < m) × (m ≤ 4611686018427387904) }
+{
     let mut out: Vec<u8> = Vec::new();
     let mut errors: Vec<Vec<i64>> = Vec::new();
     for _ in 0..x.len() {
@@ -369,6 +455,10 @@ pub fn weights(x: &[Vec<i64>], order: usize, rows: usize) -> Vec<u8> {
             let before = &errors[..i];
             let mut best = fit(&x[i], before, from, to, order, 0);
             let mut e = all_off(&best, &x[i], before, from, to);
+            if let Some((other, by)) = curved(&x[i], from, to, order, m, spent(&e, m)) {
+                best = other;
+                e = by;
+            }
             let beside = if i < BESIDE { i } else { BESIDE };
             if beside > 0 {
                 let other = fit(&x[i], before, from, to, order, beside);
@@ -389,5 +479,9 @@ pub fn weights(x: &[Vec<i64>], order: usize, rows: usize) -> Vec<u8> {
         }
         from = to;
     }
-    out
+    let mut off: Vec<u64> = Vec::new();
+    for i in 0..errors.len() {
+        off.push(mean(&errors[i]));
+    }
+    Weights { sent: out, off }
 }

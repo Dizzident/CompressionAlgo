@@ -1,13 +1,10 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! The outside of what the fast engine packs: a file that was cut into blocks, and an archive that was split into parts. This is
-//! what `prototype/fast/blocks.h` checks before it restores any block. What a block holds isn't looked at here.
+//! What the outside of a packed file is made of (`outline`, `whole`, `bundle`): numbers, checksums, where it is read from, and an archive that was split into parts. This is a part of what
+//! `prototype/fast/blocks.h` does.
 //!
-//! The format: "FSTB", the file's length and the number of blocks; for each block its packed length, how many MiB of memory
-//! restoring it takes, and the block, which begins with its length and a checksum of its data; and at the end a checksum of all
-//! those checksums and then of all those numbers of MiB, 4 bytes each. The other numbers have 7 bits in each byte, the lowest
-//! first, and all bytes but the last have 128 added.
+//! Most numbers have 7 bits in each byte, the lowest first, and all bytes but the last have 128 added. A checksum takes 4 bytes.
 
 ghost { from Rattle.blocks.specs.Writing use put };
 ghost { from native.List use drop, take };
@@ -39,27 +36,6 @@ pub enum Fault {
     /// The end is missing.
     Short,
     Damaged,
-}
-
-/// Where a block is.
-#[derive(Clone, Copy)]
-pub struct Block {
-    /// Its place in the file that was packed, and how many bytes it has there.
-    pub from: u64,
-    pub length: u64,
-    /// Its place in the packed file, and how many bytes it has there.
-    pub at: u64,
-    pub size: u64,
-    pub sum: u32,
-    /// How many MiB of memory restoring it takes, 2^20 at most.
-    pub mib: u32,
-}
-
-#[derive(Drop)]
-pub struct Table {
-    /// The length of the file that was packed.
-    pub n: u64,
-    pub blocks: Vec<Block>,
 }
 
 /// The number at place `start` of w, and the place after it.
@@ -147,72 +123,6 @@ pub fn check_sum(p: &[u8]) -> u32
     (mix(mix(mix(a, b), c), d) % 4294967296) as u32
 }
 
-/// The block that holds what comes from `from` on in a file of n bytes, and whose head is the window w at `pos` of a packed file of `len` bytes.
-fn block(w: &[u8], n: u64, from: u64, pos: u64, len: u64) -> Result<Block, Fault>
-    requires there { (length w.now ≤ len - pos) × (pos ≤ len) }
-    requires before { from ≤ n }
-    ensures ok { (b : types.Block) → result ≡ Ok b → specs.block n from pos len w.now ≡ Some b }
-    ensures refused { (f : types.Fault) → result ≡ Err f → specs.block n from pos len w.now ≡ None }
-    ensures judged { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread }
-{
-    let (size, i) = number(w, 0);
-    let (mib, i) = number(w, i);
-    let at = pos + i as u64;
-    if size < 5 || size >= 1 << 63 || mib > 1 << 20 {
-        return Err(Fault::Damaged);
-    }
-    if size > len - at {
-        return Err(Fault::Short);
-    }
-    let (length, i) = number(w, i);
-    if length < 1 || length > 536870912 || length > n - from || w.len() - i < 4 {
-        return Err(Fault::Damaged);
-    }
-    // What doesn't get smaller is stored, so no block is packed to much more than it holds: the claim counts as much for the packed form as for the data.
-    if size > length + 1048576 {
-        return Err(Fault::Damaged);
-    }
-    // No block takes less than 32 MiB, itself and its packed form, and most take 6 bytes more for each of their own. One of more than 64 MiB is a video.
-    let more = if length > 67108864 { 0 } else { 6 * length };
-    if mib * 1048576 <= 33554432 + 2 * length + more {
-        return Err(Fault::Damaged);
-    }
-    Ok(Block { from, length, at, size, sum: four(w, i), mib: mib as u32 })
-}
-
-/// What stands before the blocks.
-#[derive(Clone, Copy)]
-struct Head {
-    n: u64,
-    count: u64,
-    /// Where the first block's head begins.
-    pos: u64,
-}
-
-fn head(w: &[u8]) -> Option<Head>
-    ensures { result ≡ specs.head w.now }
-{
-    if w.len() < 4 || w[0] != 70 || w[1] != 83 || w[2] != 84 || w[3] != 66 {
-        return None;
-    }
-    let (n, i) = number(w, 4);
-    let (count, i) = number(w, i);
-    if count < 2 || count > n || n >= 1 << 63 {
-        return None;
-    }
-    Some(Head { n, count, pos: i as u64 })
-}
-
-/// Adds a number to the bytes that the last checksum is made of.
-fn add(sums: &mut Vec<u8>, sum: u32)
-    ensures { sums.new ≡ sums.old ++ specs.bytes4 sum }
-{
-    sums.push((sum % 256) as u8);
-    sums.push((sum / 256 % 256) as u8);
-    sums.push((sum / 65536 % 256) as u8);
-    sums.push((sum / 16777216) as u8);
-}
-
 /// Puts the bytes of `more` behind those of `all`.
 pub fn join(all: &mut Vec<u8>, more: &[u8])
     ensures { all.new ≡ all.old ++ more.now }
@@ -233,74 +143,6 @@ pub fn backwards(d: &[u8], out: &mut Vec<u8>)
     }
 }
 
-/// Whether w is just the checksum of `checked`.
-fn closes(w: &[u8], checked: &[u8]) -> bool
-    ensures { result ≡ specs.closes w.now checked.now }
-{
-    w.len() == 4 && four(w, 0) == check_sum(checked)
-}
-
-/// The table of the blocks, if all of them are there and hold all of the file, and their checksums and numbers of MiB give the
-/// last checksum.
-pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
-    ensures ok { (t : types.Table) → result ≡ Ok t → specs.table (S-Source.bytes s.now) ≡ Some t }
-    ensures refused { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread → specs.table (S-Source.bytes s.now) ≡ None }
-    ensures unread { result ≡ Err types.Unread → S-Source.readable s.now ≡ false }
-{
-    let len = s.len();
-    let w = match s.get(0, 32) {
-        Some(w) => w,
-        None => return Err(Fault::Unread),
-    };
-    let h = match head(&w) {
-        Some(h) => h,
-        None => return Err(Fault::NotOurs),
-    };
-    if h.count > len / 6 {
-        return Err(Fault::Short);
-    }
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut sums: Vec<u8> = Vec::new();
-    let mut takes: Vec<u8> = Vec::new();
-    let mut pos = h.pos;
-    let mut from: u64 = 0;
-    let mut k: u64 = 0;
-    'blocks: while k < h.count {
-        if len - pos < 6 {
-            return Err(Fault::Short);
-        }
-        let w = match s.get(pos, 32) {
-            Some(w) => w,
-            None => return Err(Fault::Unread),
-        };
-        let b = match block(&w, h.n, from, pos, len) {
-            Ok(b) => b,
-            Err(f) => return Err(f),
-        };
-        add(&mut sums, b.sum);
-        add(&mut takes, b.mib);
-        blocks.push(b);
-        pos = b.at + b.size;
-        from += b.length;
-        k += 1;
-    }
-    if from != h.n {
-        return Err(Fault::Damaged);
-    }
-    if len - pos < 4 {
-        return Err(Fault::Short);
-    }
-    join(&mut sums, &takes);
-    let w = match s.get(pos, 5) {
-        Some(w) => w,
-        None => return Err(Fault::Unread),
-    };
-    if !closes(&w, &sums) {
-        return Err(Fault::Damaged);
-    }
-    Ok(Table { n: h.n, blocks })
-}
-
 /// What unpacks the inside of a block.
 pub trait Inside {
     ghost gives: { Self → ℕ → List ℕ → Option (List ℕ) };
@@ -308,36 +150,6 @@ pub trait Inside {
     /// `None` if it can't be unpacked, or not while holding at most `most` bytes besides what comes out.
     fn unpack(&self, packed: &[u8], most: u64) -> Option<Vec<u8>>
         ensures { result ≡ gives self.now most packed.now };
-}
-
-/// The file that was packed. Nothing comes out unless all of it is there, and each block is as long as it should be and has its checksum.
-pub fn restore<S: Source, I: Inside>(s: &S, inside: &I) -> Result<Vec<u8>, Fault>
-    ensures ok { (v : List ℕ) → result ≡ Ok v → specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now) ≡ Some v }
-    ensures refused { (f : types.Fault) → result ≡ Err f → f ≢ types.Unread → specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now) ≡ None }
-    ensures unread { result ≡ Err types.Unread → S-Source.readable s.now ≡ false }
-{
-    let t = match table(s) {
-        Ok(t) => t,
-        Err(f) => return Err(f),
-    };
-    let mut out: Vec<u8> = Vec::new();
-    for &b in &t.blocks {
-        let packed = match s.get(b.at, b.size as usize) {
-            Some(p) => p,
-            None => return Err(Fault::Unread),
-        };
-        let piece = match inside.unpack(&packed, b.mib as u64 * 1048576) {
-            Some(d) => d,
-            None => return Err(Fault::Damaged),
-        };
-        if piece.len() as u64 != b.length || check_sum(&piece) != b.sum {
-            return Err(Fault::Damaged);
-        }
-        for &x in &piece {
-            out.push(x);
-        }
-    }
-    Ok(out)
 }
 
 /// Some bytes of one part.

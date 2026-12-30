@@ -1,0 +1,50 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `unsorted_trial RAW OUT [cuts]` opens the blocks of bzip2 in each piece of data in RAW, which has its length in front in 4 bytes. OUT gets for each how much of it that is, how many runs of blocks
+//! there are, and the notes and the three parts, each behind its length. A piece that doesn't come back from that stops the program.
+
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize | (d[i + 1] as usize) << 8 | (d[i + 2] as usize) << 16 | (d[i + 3] as usize) << 24
+}
+
+fn put(out: &mut Vec<u8>, v: usize) {
+    out.extend_from_slice(&(v as u32).to_le_bytes());
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let d = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        let n = four(&d, i);
+        let piece = &d[i + 4..i + 4 + n];
+        i = i + 4 + n;
+        match unsorted::find(piece, args.len() > 3) {
+            None => {
+                for _ in 0..6 {
+                    put(&mut out, 0);
+                }
+            }
+            Some(x) => {
+                let room = 1u64 << 40;
+                let notes = bzip::packed(&piece[..x.end], &x.want, x.found, &x.parts, room).expect("it doesn't come back");
+                put(&mut out, x.end);
+                put(&mut out, x.found as usize);
+                put(&mut out, notes.len());
+                out.extend_from_slice(&notes);
+                put(&mut out, x.parts.rest.len());
+                out.extend_from_slice(&x.parts.rest);
+                put(&mut out, x.parts.texts.len());
+                out.extend_from_slice(&x.parts.texts);
+                put(&mut out, x.parts.tables.len());
+                out.extend_from_slice(&x.parts.tables);
+            }
+        }
+    }
+    fs::write(&args[2], &out).unwrap();
+}

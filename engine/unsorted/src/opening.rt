@@ -1,0 +1,379 @@
+//! One block: its text, and what has to be known besides so that it can be packed again bit by bit.
+
+use bzip::bits::{bits, Bits};
+use bzip::block::{write, Plan, MOST};
+use bzip::codes::{choose, Tables, ALL, SPAN, SYMBOLS};
+use bzip::ranks::{ranks, Ranks};
+use bzip::runs::{shorten, sum};
+use bzip::tables::{all_codes, SPANS};
+use bzip::turns::sorted;
+use lists::{at16, at32, at8, put16, put32, put8};
+
+/// What a block is besides its text.
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub at: usize,   // the bit where its mark begins
+    pub end: usize,  // the one behind it
+    pub from: usize, // where its tables begin, and the bit behind them
+    pub to: usize,
+    pub size: usize, // of its text
+    pub sum: u32,
+    pub longest: u32, // the program chose its tables, with codes of up to so many bits, or if it is 0, another one did
+    pub tie: usize,
+}
+
+/// 57 bits or more from bit i on, at the top. Behind the data there are zeros.
+#[inline(always)]
+pub fn look(d: &[u8], i: usize) -> u64 {
+    let p = i / 8;
+    let v = if d.len() >= 8 && p <= d.len() - 8 {
+        let b = &d[p..p + 8];
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    } else {
+        ending(d, p)
+    };
+    v << (i % 8) as u32
+}
+
+fn ending(d: &[u8], p: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = v << 8 | at8(d, p.saturating_add(k)) as u64;
+    }
+    v
+}
+
+/// The next k bits.
+fn take(d: &[u8], at: &mut usize, k: u32) -> u32 {
+    let v = look(d, *at) >> (64 - k % 64) % 64;
+    *at = at.saturating_add(k as usize);
+    (v % 4294967296) as u32
+}
+
+/// Which bytes there are.
+fn there(d: &[u8], at: &mut usize) -> Vec<u8> {
+    let mut seq: Vec<u8> = Vec::new();
+    let any = take(d, at, 16);
+    for g in 0..16u32 {
+        if any >> (15 - g) & 1 == 1 {
+            let v = take(d, at, 16);
+            for x in 0..16u32 {
+                if v >> (15 - x) & 1 == 1 {
+                    seq.push((16 * g + x) as u8);
+                }
+            }
+        }
+    }
+    seq
+}
+
+/// The tables, or `None` if they can't be such.
+fn tables(d: &[u8], at: &mut usize, alpha: usize) -> Option<Tables> {
+    let many = take(d, at, 3) as usize;
+    let spans = take(d, at, 15) as usize;
+    if many < 2 || many > 6 || spans < 1 || spans > SPANS {
+        return None;
+    }
+    let mut picks: Vec<u8> = Vec::with_capacity(spans);
+    let mut list: Vec<u8> = Vec::new();
+    for t in 0..6u8 {
+        list.push(t);
+    }
+    for _ in 0..spans {
+        let j = (!look(d, *at) | 1).leading_zeros() as usize;
+        if j >= many {
+            return None;
+        }
+        *at = at.saturating_add(j).saturating_add(1);
+        picks.push(first(&mut list, j));
+    }
+    let mut lens: Vec<u8> = vec![0; ALL];
+    for t in 0..many {
+        let mut l = take(d, at, 5);
+        for v in 0..alpha {
+            // no more than 40 steps can lead from one length to another, but the packer may have gone back and forth
+            let mut more = true;
+            for _ in 0..1000u32 {
+                let x = take(d, at, 1);
+                if x == 0 {
+                    more = false;
+                    break;
+                }
+                l = if take(d, at, 1) == 1 { l.wrapping_sub(1) } else { l.wrapping_add(1) };
+                if l < 1 || l > 20 {
+                    return None;
+                }
+            }
+            if more || l < 1 || l > 20 {
+                return None;
+            }
+            put8(&mut lens, t.wrapping_mul(SYMBOLS).wrapping_add(v), l as u8);
+        }
+    }
+    if *at > d.len().saturating_mul(8) { None } else { Some(Tables { many, lens, picks }) }
+}
+
+/// Takes the byte at place j of a list to its front.
+#[inline(always)]
+fn first(list: &mut Vec<u8>, j: usize) -> u8 {
+    let c = at8(list, j);
+    let mut last = c;
+    for k in 0..j.saturating_add(1) {
+        let x = at8(list, k);
+        put8(list, k, last);
+        last = x;
+    }
+    c
+}
+
+/// How symbols are read: for each table, those with short codes at once, the names of all in the order of their codes, up to where codes have at most so many bits, and where the names of such begin.
+#[derive(Drop)]
+struct Reading {
+    quick: Vec<u16>,
+    names: Vec<u16>,
+    limit: Vec<u32>,
+    first: Vec<u32>,
+}
+
+const QUICK: u32 = 10;
+
+fn reading(t: &Tables, alpha: usize) -> Option<Reading> {
+    let mut r = Reading { quick: vec![0; 6144], names: vec![0; 2048], limit: vec![0; 256], first: vec![0; 256] };
+    for k in 0..t.many {
+        let mut c: u32 = 0;
+        let mut i: u32 = 0;
+        for l in 1..21u32 {
+            let place = k.wrapping_mul(32).wrapping_add(l as usize);
+            put32(&mut r.first, place, i.wrapping_sub(c));
+            for v in 0..alpha {
+                if at8(&t.lens, k.wrapping_mul(SYMBOLS).wrapping_add(v)) as u32 == l {
+                    put16(&mut r.names, k.wrapping_mul(SYMBOLS).wrapping_add(i as usize), (v % 65536) as u16);
+                    i = i.wrapping_add(1);
+                    if c >> l > 0 {
+                        return None;
+                    }
+                    if l <= QUICK {
+                        let wide = 1u32 << (QUICK - l);
+                        let from = c.wrapping_mul(wide);
+                        for x in 0..wide {
+                            put16(&mut r.quick, k.wrapping_mul(1024).wrapping_add(from.wrapping_add(x) as usize), (v % 2048) as u16 * 32 | l as u16);
+                        }
+                    }
+                    c = c.wrapping_add(1);
+                }
+            }
+            put32(&mut r.limit, place, c.wrapping_mul(1u32 << (20 - l)));
+            c = c.wrapping_mul(2);
+        }
+    }
+    Some(r)
+}
+
+/// The symbol whose code begins these 20 bits, and how long that is, or `None` if there is none.
+#[inline(always)]
+fn symbol(r: &Reading, t: usize, x: u32) -> Option<(usize, usize)> {
+    let q = at16(&r.quick, t.wrapping_mul(1024).wrapping_add((x >> 10) as usize));
+    if q % 32 > 0 { Some(((q / 32) as usize, (q % 32) as usize)) } else { longer(r, t, x) }
+}
+
+fn longer(r: &Reading, t: usize, x: u32) -> Option<(usize, usize)> {
+    for l in 11..21u32 {
+        let place = t.wrapping_mul(32).wrapping_add(l as usize);
+        if x < at32(&r.limit, place) {
+            let i = (x >> (20 - l)).wrapping_add(at32(&r.first, place)) as usize;
+            return Some((at16(&r.names, t.wrapping_mul(SYMBOLS).wrapping_add(i)) as usize, l as usize));
+        }
+    }
+    None
+}
+
+/// The last bytes of the sorted turns, and the bit behind the block, if its symbols are such.
+fn column(d: &[u8], from: usize, t: &Tables, r: &Reading, seq: &[u8]) -> Option<(Vec<u32>, usize)> {
+    let mut list = seq.to_vec();
+    let last = seq.len().saturating_add(1);
+    let all = d.len().saturating_mul(8);
+    let mut col: Vec<u32> = Vec::with_capacity(MOST);
+    let mut at = from;
+    let (mut z, mut each) = (0usize, 1usize);
+    for i in 0..SPANS * SPAN {
+        if i / SPAN >= t.picks.len() || at > all {
+            return None;
+        }
+        let (v, l) = symbol(r, at8(&t.picks, i / SPAN) as usize, (look(d, at) >> 44) as u32)?;
+        at = at.saturating_add(l);
+        if v < 2 {
+            z = z.saturating_add(if v == 0 { each } else { each.saturating_mul(2) });
+            each = each.saturating_mul(2);
+            if z > MOST {
+                return None;
+            }
+            continue;
+        }
+        if z > 0 {
+            if z > MOST.saturating_sub(col.len()) {
+                return None;
+            }
+            let c = at8(&list, 0) as u32;
+            for _ in 0..z {
+                col.push(c);
+            }
+            z = 0;
+        }
+        each = 1;
+        if v == last {
+            return if at > all { None } else { Some((col, at)) };
+        }
+        if col.len() >= MOST {
+            return None;
+        }
+        col.push(first(&mut list, v - 1) as u32);
+    }
+    None
+}
+
+/// What was sorted, from the last bytes of its turns and the row where it stands itself.
+fn unsorted(col: Vec<u32>, row: usize) -> Vec<u8> {
+    let mut next = col;
+    let mut starts: Vec<u32> = vec![0; 256];
+    for &c in &next {
+        let c = c as usize % 256;
+        let x = at32(&starts, c);
+        put32(&mut starts, c, x.wrapping_add(1));
+    }
+    let mut all: u32 = 0;
+    for c in 0..256usize {
+        let x = at32(&starts, c);
+        put32(&mut starts, c, all);
+        all = all.wrapping_add(x);
+    }
+    let n = next.len();
+    for e in 0..n {
+        let c = at32(&next, e) as usize % 256;
+        let s = at32(&starts, c);
+        put32(&mut starts, c, s.wrapping_add(1));
+        let x = at32(&next, s as usize);
+        put32(&mut next, s as usize, x % 256 | (e % 16777216) as u32 * 256);
+    }
+    let mut run: Vec<u8> = Vec::with_capacity(n);
+    let mut p = at32(&next, row) >> 8;
+    for _ in 0..n {
+        let v = at32(&next, p as usize);
+        run.push((v % 256) as u8);
+        p = v >> 8;
+    }
+    run
+}
+
+/// The text of which that is what stands in front of the sorting, if there is one.
+fn text(run: &[u8]) -> Option<Vec<u8>> {
+    let mut t: Vec<u8> = Vec::with_capacity(run.len());
+    let (mut last, mut many) = (0u8, 0u32);
+    for &b in run {
+        if many == 4 {
+            for _ in 0..b {
+                t.push(last);
+            }
+            many = 0;
+            continue;
+        }
+        many = if many > 0 && b == last { many.saturating_add(1) } else { 1 };
+        last = b;
+        t.push(b);
+    }
+    // what the program wouldn't have written so, comes out in another way
+    let s = shorten(&t, run.len());
+    if s.used == t.len() && s.run.as_slice() == run { Some(t) } else { None }
+}
+
+/// Whether the data has the bits that were made, from bit `at` up to `end`. They begin in the same place of a byte.
+fn same(d: &[u8], at: usize, end: usize, made: &Bits) -> bool {
+    if end < at || made.out.len() < 2 || made.out.len().saturating_mul(8).saturating_add(made.have as usize) != at % 8 + (end - at) {
+        return false;
+    }
+    let from = at / 8;
+    let n = made.out.len();
+    if from >= d.len() || n > d.len() - from {
+        return false;
+    }
+    let there = &d[from..from + n];
+    let mask = 255u8 >> (at % 8) as u32;
+    if (there[0] ^ made.out[0]) & mask != 0 || there[1..] != made.out[1..] {
+        return false;
+    }
+    let k = made.have % 8;
+    k == 0 || (at8(d, from + n) >> (8 - k)) as u64 == made.rest % (1u64 << k)
+}
+
+/// The block again, if with these tables it is the same bit by bit. The ranks come back.
+fn again(d: &[u8], at: usize, end: usize, p: Plan) -> (bool, Ranks) {
+    let mut b = Bits { out: Vec::with_capacity(end.saturating_sub(at) / 8 + 16), rest: 0, have: (at % 8) as u32 };
+    if p.ranks.used.len() <= 256 && p.tables.many <= 6 {
+        write(&mut b, &p);
+    }
+    let ok = same(d, at, end, &b);
+    let Plan { ranks, .. } = p;
+    (ok, ranks)
+}
+
+/// Opens the block whose mark is at bit `at`, if the restorer packs it again as it was.
+pub fn open(d: &[u8], at: usize) -> Option<(Block, Vec<u8>)> {
+    let all = d.len().saturating_mul(8);
+    if all < 121 || at > all - 121 {
+        return None;
+    }
+    let mut i = at + 48;
+    let stated = take(d, &mut i, 32);
+    if take(d, &mut i, 1) != 0 {
+        return None; // a trick of the first versions, for data that sorted slowly
+    }
+    let row = take(d, &mut i, 24) as usize;
+    let seq = there(d, &mut i);
+    if seq.len() == 0 {
+        return None;
+    }
+    let alpha = seq.len() + 2;
+    let from = i;
+    let kept = tables(d, &mut i, alpha)?;
+    let to = i;
+    let (col, end) = column(d, to, &kept, &reading(&kept, alpha)?, &seq)?;
+    if row >= col.len() {
+        return None;
+    }
+    let run = unsorted(col, row);
+    let t = text(&run)?;
+    if t.len() == 0 || sum(&t) != stated {
+        return None;
+    }
+    let mut rows = sorted(&run, 0)?;
+    if row < rows.row {
+        return None;
+    }
+    let tie = row - rows.row;
+    if tie > 0 {
+        rows = sorted(&run, tie)?;
+    }
+    let mut r = ranks(&rows.col);
+    if r.used.len() > 256 {
+        return None;
+    }
+    let alpha = r.used.len() + 2;
+    let mut b = Block { at, end, from, to, size: t.len(), sum: stated, longest: 17, tie };
+    let mut kept = Some(kept);
+    for k in 0..3u32 {
+        b.longest = if k == 0 { 17 } else if k == 1 { 20 } else { 0 };
+        let tables = if b.longest > 0 { choose(&r.symbols, alpha, b.longest) } else { kept.take()? };
+        if tables.picks.len() != r.symbols.len().div_ceil(SPAN) || tables.many > 6 {
+            continue;
+        }
+        let (codes, fits) = all_codes(&tables, alpha);
+        if !fits {
+            continue;
+        }
+        let (ok, back) = again(d, at, end, Plan { sum: stated, row, ranks: r, tables, codes });
+        r = back;
+        if ok {
+            return Some((b, t));
+        }
+    }
+    None
+}

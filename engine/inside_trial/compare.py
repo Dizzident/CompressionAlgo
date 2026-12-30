@@ -8,7 +8,7 @@ Set TMPDIR if /tmp is small, and C to a program that an earlier run left there, 
 CFLAGS adds to C's options: with -DFAST_SWITCHES, C heeds its switches for experiments, such as FAST_DEBUG=1.
 RATTLE may name a driver that is there already, and FAST the folder of another version of the C code.
 HIDDEN is how many of 100 blocks hold a picture whose colors come from hidden planes (see lattice.h), which is slow to pack; without it, that is 3.
-LINES is how many of 100 blocks are text with a made-up table, 5 without it, and RECORDS and TOKENS are the weights of the paths of records and tokens, 2 without them.
+LINES is how many of 100 blocks are text with a made-up table, 5 without it, and RECORDS, TOKENS and RANKED are the weights of the paths of records, tokens and ranks, 2 without them.
 ARCHIVES is how many of 100 blocks have packed streams in them, 5 without it, CHAINED how many hold records that say how long they are, 5 without it, and
 WAVED how many hold pictures of cosines, 5 without it, and FILMED how many are films, 5 without it.
 The last line says how often a part was packed in each way, and how many pictures C did find such planes in."""
@@ -76,9 +76,11 @@ def cut(r, data, depth, inner):
 
 
 def turn(r, data, depth, inner):
-    w, swap, skip = r.choice([2, 4, 8]), r.randrange(2), 0
+    w, swap, skip = r.choice([2, 3, 4, 8]), r.randrange(2), 0
     if r.random() < 0.7:
         skip = r.randrange(min(w, len(data) + 1))
+    if ARCHIVE in data and r.random() < 0.8:  # so that its streams are still there, one deeper
+        swap = 0
     front, d = data[:skip], bytearray(data[skip:])
     if swap:
         for i in range(0, len(d) - w + 1, w):
@@ -182,7 +184,7 @@ def breaks(r, data, depth, inner):
 
 
 def decimals(r, data, depth, inner):
-    return told(r, 21, data, 0, inner)
+    return told(r, 21, data, depth, inner)
 
 
 def sound(r, data, depth, inner, deeper):
@@ -208,7 +210,7 @@ def opened(r, data, depth, inner):
     path, head, parts = apart(got)
     reached[f"streams by path {path}"] = reached.get(f"streams by path {path}", 0) + 1
     reached["pictures in streams"] = reached.get("pictures in streams", 0) + len(parts) - 3
-    return put(path, r) + with_parts(r, head, parts, depth + 1, inner)
+    return put(path, r) + with_parts(r, head, parts, depth + 1, inner, depth or 1)
 
 
 def apart(got):
@@ -222,16 +224,20 @@ def apart(got):
     return path, head, parts
 
 
-def with_parts(r, head, parts, depth, inner):
+def with_parts(r, head, parts, depth, inner, own=None):
+    """The first part may stand less deep than the others: `own`."""
     if r.random() < 0.3:
         head = hurt(r, bytearray(head))
     out = [head]
-    for part in parts:
+    for k, part in enumerate(parts):
         if r.random() < 0.02:
             part = hurt(r, bytearray(part)) if part else r.randbytes(9)
         out.append(put(odd(r, len(part)), r))
         if part:
-            inside = packed(r, part, depth, inner)
+            deep = own if own and not k else depth
+            if deep < depth:
+                reached["rests as deep as their data"] = reached.get("rests as deep as their data", 0) + 1
+            inside = packed(r, part, deep, inner)
             out += [put(odd(r, len(inside)), r), inside]
     return b"".join(out)
 
@@ -371,28 +377,49 @@ def bits(r, data, depth, inner):
 
 
 def ranks(r, data, depth, inner):
-    n, w = len(data), r.choice([2, 2, 4, 8])
+    colors = r.random() < 0.4  # words of 1, 3 or 4 bytes, whose values may stand in any order
+    n, w = len(data), r.choice([1, 3, 3, 4] if colors else [2, 2, 4, 8, 3])
+    own = colors and (w == 1 or r.random() < 0.8)
     swap, order, head = r.randrange(2), r.randrange(3), r.randrange(min(n, 12) + 1)
+    if own or w == 3:
+        swap, order = 0, 3 if own else 0
+    if r.random() < 0.05:  # any form, with ranks and values that fit it, so that nothing but the form can be refused
+        w, swap, order = r.choice([1, 2, 3, 3, 4, 5, 8]), r.randrange(2), r.randrange(4)
+        own = order == 3
+        reached["ranks of any form"] = reached.get("ranks of any form", 0) + 1
     words = (n - head) // w if r.random() < 0.7 else r.randrange((n - head) // w + 1)
     top = 1 << (8 * w - 1)
 
     def key(at):
         x = int.from_bytes(data[at : at + w], "big" if swap else "little")
-        return x if order == 0 else x ^ top if order == 1 or not x & top else 2 * top - 1 - x
+        return x if order in (0, 3) else x ^ top if order == 1 or not x & top else 2 * top - 1 - x
 
     keys = [key(head + i * w) for i in range(words)]
-    values = sorted(set(keys)) or [r.randrange(1 << 64)]
+    values = sorted(set(keys)) or [r.randrange(1 << 8 * w if own else 1 << 64)]
+    if own:
+        r.shuffle(values)
     if r.random() < 0.02:  # some ranks have no value then
         del values[r.randrange(1, len(values) + 1) :]
     place = {v: i for i, v in enumerate(values)}
     many = len(values) > 256
     t = b"".join(place.get(k, r.randrange(1 << 16 if many else 256)).to_bytes(2 if many else 1, "little") for k in keys)
-    stream = coded(r, 18, 0, b"".join(struct.pack("<Q", b - a - 1) for a, b in zip(values, values[1:])))
-    numbers = [w | swap | order << 4, head, words, len(values), values[0] if r.random() < 0.98 else r.randrange(1 << 64), len(stream)]
+    if own:
+        listed, numbers = b"".join(v.to_bytes(w, "little") for v in values), []
+        if r.random() < 0.01:
+            listed = listed[: r.randrange(len(listed) + 1)]
+    else:
+        listed = coded(r, 18, 0, b"".join(struct.pack("<Q", b - a - 1) for a, b in zip(values, values[1:])))
+        numbers = [values[0] if r.random() < 0.98 else r.randrange(1 << 64), len(listed)]
+    numbers = [w << 3 | order << 1 | swap, head, words, len(values), *numbers]
+    if r.random() < 0.01:
+        numbers[0] = r.randrange(80)
     if r.random() < 0.003:
-        numbers[0] = r.randrange(65)
+        numbers[3] = r.choice([0, 255, 256, 257, 65535, 65536, 65537])
     edge = data[:head] + data[head + words * w :]
-    return b"".join(put(odd(r, v), r) for v in numbers) + stream + packed(r, t, 2, inner) + packed(r, edge, 2, inner)
+    deep = 2 if depth < 2 else 3
+    name = f"ranks of {w} bytes{' in an order of their own' if own else ''}{' at depth 2' if depth == 2 else ''}"
+    reached[name] = reached.get(name, 0) + 1
+    return b"".join(put(odd(r, v), r) for v in numbers) + listed + packed(r, t, deep, inner) + packed(r, edge, deep, inner)
 
 
 def bits_of(u):
@@ -517,17 +544,21 @@ def packed(r, data, depth=0, inner=False):
     if (depth == 0 and not inner and data) or r.random() < 0.01:
         ways += [(26, cut)] * 3
     if depth < 2 or r.random() < 0.01:
-        ways += [(16, turn)]
+        ways += [(16, turn)] * (8 if depth == 0 and ARCHIVE in data else 1)
         if r.random() < min(0.7, len(data) / 5000 + 0.002):
             ways += [(13, breaks)] * 2
         if r.random() < min(0.7, len(data) / 5000 + 0.002):
-            ways += [(18, ranks), (15, units)] * 2
+            ways += [(15, units)] * 2
+    if (depth < 3 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
+        ways += [(18, ranks)] * int(os.environ.get("RANKED") or 2)
     if (depth < 4 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
         ways += [(8, places), (19, jumps), (9, amounts)] + [(20, links)] * (3 if len(data) >= 40 else 0)
     if (depth < 3 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
         ways += [(11, words)] * 2
     if (depth == 0 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
-        ways += [(21, decimals)] * 3 + [(25, begun)] * int(os.environ.get("BEGUN") or 2) + [(22, spells)] * (int(os.environ.get("SPELT") or 1) * (6 if SPELT in data else 1))
+        ways += [(25, begun)] * int(os.environ.get("BEGUN") or 2)
+    if (depth < 2 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
+        ways += [(21, decimals)] * 3 + [(22, spells)] * (int(os.environ.get("SPELT") or 1) * (6 if SPELT in data else 1))
     if (depth < 4 or r.random() < 0.01) and (data in records or r.random() < 0.002):
         ways += [(10, chains)] * 60
     if (depth < 2 or r.random() < 0.01) and (data in waved or r.random() < 0.002):
@@ -535,9 +566,10 @@ def packed(r, data, depth=0, inner=False):
     if (depth < 2 or r.random() < 0.01) and (data in filmed or r.random() < 0.002):
         ways += [(27, films)] * (60 if data in filmed else 1)
     if (depth < 2 or r.random() < 0.01) and (ARCHIVE in data or r.random() < 0.002):
-        ways += [(7, opened)] * 30
+        ways += [(7, opened)] * int(os.environ.get("OPENED") or 30)
     path, way = r.choice(ways if data else [w for w in ways if w[1] is not cut])
-    reached[way.__name__] = reached.get(way.__name__, 0) + 1
+    name = way.__name__ + (" within a stream" if depth == 1 and way in (decimals, spells) else "")
+    reached[name] = reached.get(name, 0) + 1
     if way is opened:
         return opened(r, data, depth, inner)
     return put(path if r.random() < 0.997 else r.choice([26, 27, 0, 1, 200, r.randrange(1 << 64)]), r) + way(r, data, depth, inner)
@@ -557,7 +589,7 @@ def forged(r):
     elif share("WAVED", r, 5):
         data = waves(r)
         if r.random() < 0.3:  # the pictures are there once the bytes of words were turned round
-            w, d = r.choice([2, 4, 8]), data
+            w, d = r.choice([2, 3, 4, 8]), data
             data = b"".join(d[i : i + w][::-1] for i in range(0, len(d) - w + 1, w)) + d[len(d) // w * w :]
     elif share("FILMED", r, 5):
         data = movie(r)
@@ -694,6 +726,8 @@ def changed(text):
     text = once(text, "static int open_encode(", "static int g_parts_stored;         // the parts are left as they are\nstatic int open_encode(")
     for part in "part[k].p, part[k].n", "pic[k].b.p, pic[k].b.n":
         inner = f"compress_inner({part}, held, &coded, NULL, depth + 1);"
+        if inner not in text:
+            inner = inner.replace("depth + 1", "below")  # so the next version has it for the parts, as the rest may stand less deep
         text = once(text, inner, f"if (g_parts_stored) put(&coded, {part}); else {inner}")
     inner = "compress_inner(part[k].p, part[k].n, part[0].n + part[1].n + part[2].n, &coded, NULL, 0);"
     text = once(text, inner, f"if (g_parts_stored) put(&coded, part[k].p, part[k].n); else {inner}")

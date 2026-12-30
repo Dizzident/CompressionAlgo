@@ -1,0 +1,342 @@
+//! Where the pictures were, and how large they are: `pt_note` of `prototype/fast/points.h`. The rest of the data is there by then, and tells most of it. Pictures
+//! often follow the same bytes, and the numbers in the text before one are its width and height.
+
+use choices::{number, Source};
+use lists::{at32, at8};
+use numbers::Numbers;
+
+/// So many bytes of rows are coded together.
+pub const PART: u64 = 4194304;
+/// And no picture has more.
+pub const LARGEST: u64 = 67108864;
+
+/// A picture that was taken out.
+#[derive(Clone, Copy)]
+pub struct Page {
+    pub at: usize, // its place in the rest
+    pub raw: u64,  // how many bytes it takes, if it is the same as one before
+    pub same: usize, // which one, counted back, or 0
+    pub w: u32,
+    pub h: u32,
+    pub kind: u32, // 4 times how its bytes are made of its rows, and how it ends
+}
+
+/// Pictures that are coded together: which one comes behind them, and how many bytes of rows they have.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub end: usize,
+    pub rows: u64,
+}
+
+/// What the notes say of a picture. Those that aren't there are 0.
+#[derive(Clone, Copy)]
+pub struct Said {
+    pub skip: u64, // which place with the same 8 bytes before it, from 1 on
+    pub gap: u64,  // or how far on it is
+    pub same: u64,
+    pub raw: u64,
+    pub wide: u64, // which of the numbers before it is its width, from 1 on
+    pub w: u64,    // or the width
+    pub high: u64,
+    pub h: u64,
+    pub kind: u64,
+}
+
+/// The pictures so far.
+#[derive(Drop)]
+pub struct Noted {
+    pub pages: Vec<Page>,
+    pub parts: Vec<Part>, // without the one that isn't full
+    pub rows: u64,        // of that one
+    pub all: u64,         // of all of them
+    pub from: usize,      // where the last picture was
+    pub mark: usize,      // the same, or if there were no 8 bytes before it, where the one before was. 0 if there is none
+    pub skip: u64,        // what was said of the last one
+    pub wide: usize,
+    pub high: usize,
+    pub kind: u32,
+    pub fine: bool,
+    ghost small: { (from ≤ 2 ^ 63) × (mark ≤ 2 ^ 63) × (wide ≤ 24) × (high ≤ 24) × (all ≤ 2 ^ 61) × (rows ≤ 2 ^ 27) × (kind < 4) },
+}
+
+// ---- the numbers in the text before a place
+
+/// The numbers so far, and one that isn't whole yet: its digits, and what the next one counts. Going back, the last digit comes first.
+#[derive(Drop)]
+struct Seen {
+    v: Vec<u32>,
+    x: u32,
+    by: u32,
+    ghost small: { (x ≤ by) × (by ≤ 1000000) × (length v ≤ 24) },
+}
+
+/// A number ends.
+fn closed(s: &mut Seen)
+    ensures { s.new ≡ specs.closed s.old }
+{
+    if s.x > 0 && s.x < 65536 && s.v.len() < 24 {
+        s.v.push(s.x);
+    }
+    s.x = 0;
+    s.by = 0;
+}
+
+/// One byte more.
+fn took(s: &mut Seen, b: u8)
+    ensures { s.new ≡ specs.took s.old b }
+{
+    if b < 48 || b > 57 {
+        closed(s);
+    } else if s.by == 0 {
+        s.x = b as u32 - 48;
+        s.by = 10;
+    } else if s.by <= 100000 {
+        s.x += (b as u32 - 48) * s.by;
+        s.by *= 10;
+    } else {
+        s.x = 65536;
+    }
+}
+
+/// Up to 24 numbers of the 500 bytes before a place, from the nearest on, without those that are 0 or too large.
+fn numbers(l: &[u8], at: usize) -> Vec<u32>
+    ensures value { result ≡ specs.numbers l.now at }
+    ensures few { length result ≤ 24 }
+{
+    let mut s = Seen { v: Vec::new(), x: 0, by: 0 };
+    let many = if at < 500 { at } else { 500 };
+    for j in 0..many {
+        took(&mut s, at8(l, at - 1 - j));
+    }
+    closed(&mut s);
+    s.v
+}
+
+// ---- the next place that looks the same
+
+/// Whether the 8 bytes before a are those before b.
+fn alike(l: &[u8], a: usize, b: usize) -> bool
+    requires { (a ≤ 2 ^ 63) × (b ≤ 2 ^ 63) }
+    ensures { result ≡ specs.alike l.now a b }
+{
+    let a = a.saturating_sub(8);
+    let b = b.saturating_sub(8);
+    at8(l, a) == at8(l, b) && at8(l, a + 1) == at8(l, b + 1) && at8(l, a + 2) == at8(l, b + 2) && at8(l, a + 3) == at8(l, b + 3)
+        && at8(l, a + 4) == at8(l, b + 4) && at8(l, a + 5) == at8(l, b + 5) && at8(l, a + 6) == at8(l, b + 6) && at8(l, a + 7) == at8(l, b + 7)
+}
+
+/// The next place, up to 65536 behind `from`, that is like `mark`, after `skip` others.
+fn next(l: &[u8], mark: usize, from: usize, skip: u64) -> Option<usize>
+    requires { (from ≤ 2 ^ 63) × (mark ≤ 2 ^ 63) }
+    ensures value { result ≡ specs.next l.now mark from skip }
+    ensures small { (p : ℕ) → result ≡ Some p → p ≤ 2 ^ 63 }
+{
+    if mark == 0 {
+        return None;
+    }
+    let end = if from + 65536 < l.len() { from + 65536 } else { l.len() };
+    let mut p = if from < 7 { 8 } else { from + 1 };
+    let mut skip = skip;
+    'places: while p <= end {
+        if alike(l, p, mark) {
+            if skip == 0 {
+                return Some(p);
+            }
+            skip -= 1;
+        }
+        p += 1;
+    }
+    None
+}
+
+// ---- what is said
+
+/// A number, if there is one.
+fn amount(s: &mut Source<'_>, c: &mut Numbers, ctx: usize, when: bool) -> u64
+    requires { ctx < 64 }
+    ensures { specs.Reads (specs.amount ctx when c.old) s.old s.new (result, c.new) }
+{
+    if when { number(s, c, ctx) } else { 0 }
+}
+
+/// Which of some numbers is meant, if there is a choice. In C it is an `int`.
+fn choice(s: &mut Source<'_>, c: &mut Numbers, ctx: usize, when: bool) -> u64
+    requires { ctx < 64 }
+    ensures { specs.Reads (specs.choice ctx when c.old) s.old s.new (result, c.new) }
+{
+    amount(s, c, ctx, when) % 4294967296
+}
+
+/// What is said of the next picture.
+fn said(s: &mut Source<'_>, c: &mut Numbers, w: &Noted) -> Said
+    ensures { specs.Reads (specs.said w.now c.old) s.old s.new (result, c.new) }
+{
+    let skip = amount(s, c, 52 + (if w.skip > 3 { 3 } else { w.skip as usize }), true);
+    let gap = amount(s, c, 56, skip == 0);
+    let same = amount(s, c, 57, true);
+    let raw = amount(s, c, 58, same > 0);
+    let wide = choice(s, c, w.wide, same == 0);
+    let x = amount(s, c, 25, same == 0 && wide == 0);
+    let high = choice(s, c, 26 + w.high, same == 0);
+    let y = amount(s, c, 51, same == 0 && high == 0);
+    let kind = amount(s, c, if w.kind > 1 { 60 } else { 59 }, same == 0);
+    Said { skip, gap, same, raw, wide, w: x, high, h: y, kind }
+}
+
+/// Where the picture is.
+fn place(w: &Noted, l: &[u8], x: &Said) -> Option<usize>
+    ensures value { result ≡ specs.place_of w.now l.now x.now }
+    ensures small { (p : ℕ) → result ≡ Some p → p ≤ 2 ^ 63 }
+{
+    if x.skip > 60 {
+        return None;
+    }
+    if x.skip > 0 {
+        return next(l, w.mark, w.from, x.skip - 1);
+    }
+    if x.gap > l.len().saturating_sub(w.from) as u64 {
+        return None;
+    }
+    Some(w.from + x.gap as usize)
+}
+
+/// One of the numbers, or if it is none of them, what was written out.
+fn chosen(v: &[u32], k: u64, x: u64) -> u32
+    ensures { result ≡ specs.chosen v.now k x }
+{
+    if k > 0 { if k > v.len() as u64 { 0 } else { at32(v, (k - 1) as usize) } } else { (x % 4294967296) as u32 }
+}
+
+/// How many bytes a row of w points takes.
+#[inline(always)]
+pub fn wide(w: u32) -> u64
+    ensures { result ≡ specs.wide w }
+{
+    (w as u64 + 7) / 8
+}
+
+/// One picture more, with so many bytes of rows. If the part is full, it begins the next one.
+fn add(w: &mut Noted, p: Page, rows: u64)
+    requires { rows ≤ 67108864 }
+    ensures { w.new ≡ specs.add w.old p rows }
+{
+    if w.rows >= PART {
+        w.parts.push(Part { end: w.pages.len(), rows: w.rows });
+        w.rows = 0;
+    }
+    w.rows += rows;
+    w.pages.push(p);
+}
+
+/// A picture that is the same as one before.
+fn another(w: &mut Noted, at: usize, x: &Said)
+    ensures { w.new ≡ specs.another w.old at x.now }
+{
+    if x.same > w.pages.len() as u64 {
+        w.fine = false;
+        return;
+    }
+    add(w, Page { at, raw: x.raw, same: x.same as usize, w: 0, h: 0, kind: 0 }, 0);
+}
+
+/// Whether there is a picture of this width and height.
+fn sized(w: u32, h: u32) -> bool
+    ensures value { result ≡ specs.sized w h }
+    ensures small { result ≡ true → specs.wide w * h ≤ 67108864 }
+{
+    w > 0 && w < 65536 && h > 0 && wide(w) * h as u64 <= LARGEST
+}
+
+/// A picture that has rows of its own. All together may have `most` bytes of rows.
+fn drawn(w: &mut Noted, l: &[u8], at: usize, x: &Said, most: u64)
+    requires { most ≤ 2 ^ 61 }
+    ensures { w.new ≡ specs.drawn w.old l.now at x.now most }
+{
+    let v = numbers(l, at);
+    let a = chosen(&v, x.wide, x.w);
+    let b = chosen(&v, x.high, x.h);
+    if x.wide > v.len() as u64 || x.high > v.len() as u64 || x.kind > 15 || !sized(a, b) {
+        w.fine = false;
+        return;
+    }
+    let rows = wide(a) * b as u64;
+    if w.all + rows > most {
+        w.fine = false;
+        return;
+    }
+    w.all += rows;
+    w.wide = x.wide as usize;
+    w.high = x.high as usize;
+    w.kind = x.kind as u32 / 4;
+    add(w, Page { at, raw: 0, same: 0, w: a, h: b, kind: x.kind as u32 }, rows);
+}
+
+/// The next picture, as the notes say.
+fn noted(w: &mut Noted, l: &[u8], x: &Said, most: u64)
+    requires { most ≤ 2 ^ 61 }
+    ensures { w.new ≡ specs.noted l.now most w.old x.now }
+{
+    match place(w, l, x) {
+        None => {
+            w.fine = false;
+        }
+        Some(at) => {
+            w.skip = x.skip;
+            w.from = at;
+            if at >= 8 {
+                w.mark = at;
+            }
+            if x.same > 0 {
+                another(w, at, x);
+            } else {
+                drawn(w, l, at, x, most);
+            }
+        }
+    }
+}
+
+/// The next one, unless one before was refused.
+fn note(s: &mut Source<'_>, c: &mut Numbers, w: &mut Noted, l: &[u8], most: u64)
+    requires { most ≤ 2 ^ 61 }
+    ensures { specs.Reads (specs.note l.now most (w.old, c.old)) s.old s.new (w.new, c.new) }
+{
+    if w.fine {
+        let x = said(s, c, w);
+        noted(w, l, &x, most);
+    }
+}
+
+/// Before the first one.
+fn nothing() -> Noted
+    ensures { result ≡ specs.nothing }
+{
+    Noted { pages: Vec::new(), parts: Vec::new(), rows: 0, all: 0, from: 0, mark: 0, skip: 0, wide: 0, high: 0, kind: 0, fine: true }
+}
+
+/// The last part is there too.
+fn ended(w: &mut Noted)
+    ensures { w.new ≡ specs.with_last w.old }
+{
+    w.parts.push(Part { end: w.pages.len(), rows: w.rows });
+}
+
+/// All `found` pictures, for the rest l. They may have `most` bytes of rows.
+pub fn notes(input: &[u8], l: &[u8], found: u64, most: u64) -> Option<Noted>
+    requires { most ≤ 2 ^ 61 }
+    ensures { result ≡ specs.notes input.now l.now found most }
+{
+    let mut s = Source::new(input);
+    let mut c = Numbers::new();
+    let mut w = nothing();
+    for i in 0..found {
+        if s.over() {
+            return None;
+        }
+        note(&mut s, &mut c, &mut w, l, most);
+    }
+    if s.over() || !w.fine {
+        return None;
+    }
+    ended(&mut w);
+    Some(w)
+}

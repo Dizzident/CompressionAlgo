@@ -1,0 +1,142 @@
+-- Rows of points as fax machines pack them, written again: `fx_changes` and `fx_write` of prototype/fast/fax.h. Everything takes the same steps as src/lib.rt.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.fax.types use Bits, Pen, Turns, Way, codes-CODE, codes-FAR_CODE, codes-FAR_LONG, codes-LONG
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- bits
+
+unfoldable pub whole : List ℕ → ℕ → ℕ → Bits
+whole out all left =
+    cond (leb 16 left) (record { out = (out ++ [ all / 2 ^ (left - 8) % 256 ]) ++ [ all / 2 ^ (left - 16) % 256 ]; rest = all; have = left - 16 })
+      (cond (leb 8 left) (record { out = out ++ [ all / 2 ^ (left - 8) % 256 ]; rest = all; have = left - 8 }) (record { out = out; rest = all; have = left }))
+
+unfoldable pub put : Bits → ℕ → ℕ → Bits
+put b k v = let k = cond (ltb 16 k) 16 k in whole b.out (b.rest % 128 * 2 ^ k + v % 2 ^ k) (b.have % 8 + k)
+
+-- ---- where colours change
+
+unfoldable pub point : Turns → ℕ → ℕ → ℕ → Turns
+point t bit x w = cond (ltb x w && not (eqb bit t.black)) (record { at = t.at ++ [ x ]; black = bit }) t
+
+-- The first k points of a byte.
+unfoldable pub points : Turns → ℕ → ℕ → ℕ → ℕ → Turns
+points t b x w zero = t
+points t b x w (suc k) = point (points t b x w k) (b / 2 ^ (7 - k) % 2) (x + k) w
+
+-- The first i bytes of a row.
+unfoldable pub turns : List ℕ → ℕ → ℕ → Turns
+turns row w zero = record { at = []; black = 0 }
+turns row w (suc i) =
+    let t = turns row w i in cond (eqb (get row i) (cond (eqb t.black 0) 0 255)) t (points t (get row i) (i * 8) w 8)
+
+abbrev pub at : List ℕ → ℕ → ℕ → ℕ
+at l k w = get_or l k w
+
+unfoldable pub skips : List ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+skips l k far black w = ltb k (length l) && (ltb (at l k w) w && (ltb (at l k w) far || not (eqb (k % 2) black)))
+
+unfoldable pub on : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+on l far black w zero k = k
+on l far black w (suc f) k = cond (skips l k far black w) (on l far black w f (k + 1)) k
+
+unfoldable pub back : List ℕ → ℕ → ℕ → ℕ → ℕ
+back l far w zero = 0
+back l far w (suc k) = cond (ltb (at l k w) far) (suc k) (back l far w k)
+
+-- ---- a row
+
+unfoldable pub fars : ℕ → Bits → Bits
+fars zero b = b
+fars (suc n) b = put (fars n b) 12 31
+
+unfoldable pub short_first : Bits → ℕ → ℕ → Bits
+short_first b of n =
+    cond (leb 1792 n) (let i = (n - 1792) / 64 in put b (get codes-FAR_LONG i) (get codes-FAR_CODE i))
+      (cond (leb 64 n) (let i = of + 63 + n / 64 in put b (get codes-LONG i) (get codes-CODE i)) b)
+
+unfoldable pub short : Bits → ℕ → ℕ → Bits
+short b of n = let i = of + n % 64 in put (short_first b of n) (get codes-LONG i) (get codes-CODE i)
+
+unfoldable pub run : Bits → ℕ → ℕ → Bits
+run b black n = let far = (n - 64) / 2560 in short (fars far b) (cond (eqb black 0) 0 91) (n - far * 2560)
+
+unfoldable pub apart : ℕ → ℕ → ℕ
+apart a b = cond (ltb b a) (a - b) (b - a)
+
+unfoldable pub side : Bits → ℕ → ℕ → Bits
+side b a above =
+    let d = apart a above in cond (eqb d 0) (put b 1 1) (put b (cond (eqb d 1) 3 (cond (eqb d 2) 6 7)) (cond (ltb above a) 3 2))
+
+unfoldable pub passed : List ℕ → ℕ → ℕ → ℕ → Bool
+passed up a w j = ltb (at up (j - 1) w) w && (ltb (at up j w) w && ltb (at up (j + 1) w) a)
+
+unfoldable pub passing : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+passing up a w zero j = j
+passing up a w (suc f) j =
+    cond (passed up a w j) (passing up a w f (j + 2)) j
+
+unfoldable pub passes : List ℕ → ℕ → ℕ → ℕ → Bool → Bool
+passes up k a w ahead =
+    let j = passing up a w 5 (k + 2) in
+    not ahead || (ltb j (k + 12) && leb (apart a (cond (ltb (at up (j - 1) w) w) (at up j w) w)) 3)
+
+abbrev pub other : ℕ → ℕ
+other black = cond (eqb black 0) 1 0
+
+abbrev pub next : ℕ → ℕ
+next x = (x + 1) % 4294967296
+
+-- One code, where the changes that count are k and m.
+unfoldable pub drawn : List ℕ → List ℕ → ℕ → Bool → Pen → Bits → ℕ → ℕ → Pen × Bits
+drawn up now w ahead p b k m =
+    let b1 = at up k w in
+    let b2 = cond (ltb b1 w) (at up (k + 1) w) w in
+    let a1 = at now m w in
+    let a2 = cond (ltb a1 w) (at now (m + 1) w) w in
+    cond (ltb b2 a1 && passes up k a1 w ahead) (record { far = next b2; black = p.black; k = k; m = m }, put b 4 1)
+      (cond (leb a1 b2 && leb (apart a1 b1) 3) (record { far = next a1; black = other p.black; k = k; m = m }, side b a1 b1)
+        (record { far = next a2; black = p.black; k = k; m = m }, run (run (put b 3 1) p.black (a1 - (p.far - 1))) (other p.black) (a2 - a1)))
+
+unfoldable pub stroke : List ℕ → List ℕ → ℕ → Bool → Pen × Bits → Pen × Bits
+stroke up now w ahead (p, b) =
+    let k0 = back up p.far w p.k in
+    drawn up now w ahead p b (on up p.far p.black w (length up - k0) k0) (on now p.far p.black w (length now - p.m) p.m)
+
+unfoldable pub strokes : List ℕ → List ℕ → ℕ → Bool → ℕ → Pen × Bits → Bits
+strokes up now w ahead zero s = s.1
+strokes up now w ahead (suc f) s = cond (ltb w s.0.far) s.1 (strokes up now w ahead f (stroke up now w ahead s))
+
+unfoldable pub row : Bits → List ℕ → List ℕ → ℕ → Bool → Bits
+row b up now w ahead = strokes up now w ahead (w + 1) (record { far = 0; black = 0; k = 0; m = 0 }, b)
+
+-- ---- a picture
+
+unfoldable pub filled : Bits → Bool → Bits
+filled b loose = cond (ltb 0 (b.have % 8) && not loose) (put b (8 - b.have % 8) 0) b
+
+unfoldable pub end : Bits → Way → Bits
+end b way = filled (cond way.bare b (put (put b 12 1) 12 1)) way.loose
+
+abbrev pub fits : ℕ → Bits → Option (List ℕ)
+fits most b = cond (ltb most (length b.out)) None (Some b.out)
+
+unfoldable pub rows : ℕ → Way → ℕ → ℕ → List ℕ → List ℕ → Bits → Option (List ℕ)
+rows w way most zero rest up b = fits most (end b way)
+rows w way most (suc h) rest up b =
+    let r = (w + 7) / 8 in
+    let line = take r rest in
+    let now = (turns line w (length line)).at in
+    let b = row b up now w way.ahead in
+    cond (ltb most (length b.out)) None (rows w way most h (drop r rest) now b)
+
+abbrev pub empty : Bits
+empty = record { out = []; rest = 0; have = 0 }
+
+unfoldable pub pack : List ℕ → ℕ → ℕ → Way → ℕ → Option (List ℕ)
+pack l w h way most = rows w way most h l [] empty

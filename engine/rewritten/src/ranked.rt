@@ -17,11 +17,24 @@ const NONE: u32 = 4294967295;
 
 /// How the numbers stand: how many bytes they have, whether the high one comes first, 0 without a sign, 1 with one, 2 as floats have it, and how many bytes come before the first.
 #[derive(Clone, Copy)]
-struct Form {
-    w: usize,
-    swap: bool,
-    order: u64,
-    skip: usize,
+pub struct Form {
+    pub w: usize,
+    pub swap: bool,
+    pub order: u64,
+    pub skip: usize,
+}
+
+/// Numbers as their ranks: how they stand, where the first is, how many there are, the values that occur, and which of them each number has, in one byte or two. With order 3 the values are names, which
+/// may stand in any order. In all others they are keys, and rise.
+#[derive(Drop)]
+pub struct Ranks {
+    pub w: usize,
+    pub swap: bool,
+    pub order: u64,
+    pub head: usize,
+    pub count: usize,
+    pub values: Vec<u64>,
+    pub inner: Vec<u8>,
 }
 
 /// Where number i begins.
@@ -78,7 +91,7 @@ fn rank(l: &[u64], v: u64) -> usize {
 }
 
 /// l in order, each value once.
-fn different(l: &[u64]) -> Vec<u64> {
+pub fn different(l: &[u64]) -> Vec<u64> {
     let mut s = l.to_vec();
     s.sort_unstable();
     let mut out: Vec<u64> = Vec::new();
@@ -157,11 +170,11 @@ fn keyed(l: &[u64], w: usize, order: u64) -> Vec<u64> {
     out
 }
 
-/// Runs of numbers from all over the data.
-fn some(d: &[u8], f: &Form) -> Vec<u64> {
+/// Up to so many runs of numbers from all over the data.
+pub fn some(d: &[u8], f: &Form, most: usize) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
     let words = d.len().saturating_sub(f.skip) / if f.w > 0 { f.w } else { 1 };
-    let runs = if words / RUN < RUNS { words / RUN } else { RUNS };
+    let runs = if words / RUN < most { words / RUN } else { most };
     for r in 0..runs {
         let at = words.saturating_sub(RUN) / if runs > 1 { runs - 1 } else { 1 };
         for i in 0..RUN {
@@ -181,7 +194,7 @@ fn likely(d: &[u8], w: usize) -> Option<Form> {
         }
         for way in 0..2 {
             let f = Form { w, swap: way == 1, order: 0, skip };
-            let l = some(d, &f);
+            let l = some(d, &f, RUNS);
             let all = different(&l);
             if all.len() < 12 || (w > 2 && all.len() > l.len() / 2) {
                 break;
@@ -332,8 +345,17 @@ fn close(l: &[u64]) -> bool {
     true
 }
 
-/// The data as ranks, if these pay for the numbers of this form.
-fn taken(d: &[u8], f: &Form) -> Option<Rewritten> {
+/// What the list of values takes about, in 256ths of a bit.
+fn listing(l: &[u64]) -> i64 {
+    let mut sum: i64 = 0;
+    for i in 1..l.len() {
+        sum = sum.saturating_add(256).saturating_add(bits(at64(l, i).wrapping_sub(at64(l, i.saturating_sub(1))).wrapping_sub(1)));
+    }
+    sum
+}
+
+/// The data as ranks, if these pay for the numbers of this form. `colors` says that the values needn't be near each other as numbers. Then it does if each occurs often.
+pub fn taken(d: &[u8], f: &Form, colors: bool) -> Option<Ranks> {
     let words = d.len().saturating_sub(f.skip) / if f.w > 0 { f.w } else { 1 };
     let x = values(d, f, words)?;
     let (a, z) = bounds(&x, words);
@@ -356,23 +378,28 @@ fn taken(d: &[u8], f: &Form) -> Option<Rewritten> {
             sorted = different(&keyed(&l, f.w, order));
         }
     }
-    if !close(&sorted) || sorted.len() == 0 || pairs(&l, f.w) {
+    if !close(&sorted) || sorted.len() == 0 {
         return None;
     }
     let count = z.saturating_sub(a);
     let head = spot(f.skip, f.w, a);
-    let end = spot(f.skip, f.w, z);
-    // what it saves, now that all values are known, and what the list of them takes
-    let part = Form { w: f.w, swap: f.swap, order, skip: 0 };
-    let keys = keyed(&some(window(d, head, end.saturating_sub(head)), &part), f.w, order);
-    let (near, wide) = steps(&keys, &ranks(&keys, &sorted))?;
-    let mut list: i64 = 0;
-    for i in 1..sorted.len() {
-        list = list.saturating_add(256).saturating_add(bits(at64(&sorted, i).wrapping_sub(at64(&sorted, i.saturating_sub(1))).wrapping_sub(1)));
-    }
-    let all = (count % 1099511627776) as i64;
-    if wide.saturating_sub(near).saturating_mul(all) / 20 * 3 < list {
-        return None;
+    if colors {
+        if sorted.len() < 12 || sorted.len() > count / 16 {
+            return None;
+        }
+    } else {
+        if pairs(&l, f.w) {
+            return None;
+        }
+        // what it saves, now that all values are known, and what the list of them takes
+        let end = spot(f.skip, f.w, z);
+        let part = Form { w: f.w, swap: f.swap, order, skip: 0 };
+        let keys = keyed(&some(window(d, head, end.saturating_sub(head)), &part, RUNS), f.w, order);
+        let (near, wide) = steps(&keys, &ranks(&keys, &sorted))?;
+        let all = (count % 1099511627776) as i64;
+        if wide.saturating_sub(near).saturating_mul(all) / 20 * 3 < listing(&sorted) {
+            return None;
+        }
     }
     let mut place: Vec<u32> = Vec::new();
     for &v in &x.all {
@@ -386,22 +413,46 @@ fn taken(d: &[u8], f: &Form) -> Option<Rewritten> {
             inner.push((k / 256 % 256) as u8);
         }
     }
-    let mut front: Vec<u8> = Vec::new();
-    put_number(&mut front, 18);
-    put_number(&mut front, f.w as u64 | if f.swap { 1 } else { 0 } | order << 4);
-    put_number(&mut front, head as u64);
-    put_number(&mut front, count as u64);
-    put_number(&mut front, sorted.len() as u64);
-    put_number(&mut front, at64(&sorted, 0));
-    let s = tabled::spaced(&sorted);
-    put_number(&mut front, s.len() as u64);
-    join(&mut front, &s);
-    let mut rest = window(d, 0, head).to_vec();
-    rest.extend_from_slice(window(d, end, d.len()));
-    Some(Rewritten { front, inner, rest: Some(rest), sure: false })
+    Some(Ranks { w: f.w, swap: f.swap, order, head, count, values: sorted, inner })
 }
 
-pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+/// The values that occur, as the restorer reads them behind how many there are.
+pub fn listed(r: &Ranks) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if r.order == 3 {
+        for &v in &r.values {
+            let mut v = v;
+            for _ in 0..r.w {
+                out.push((v % 256) as u8);
+                v = v / 256;
+            }
+        }
+        return out;
+    }
+    put_number(&mut out, at64(&r.values, 0));
+    let s = tabled::spaced(&r.values);
+    put_number(&mut out, s.len() as u64);
+    join(&mut out, &s);
+    out
+}
+
+/// The data with these numbers in it as ranks.
+pub fn written(d: &[u8], r: Ranks) -> Rewritten {
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 18);
+    put_number(&mut front, (r.w as u64).saturating_mul(8).saturating_add((r.order % 4) * 2).saturating_add(if r.swap { 1 } else { 0 }));
+    put_number(&mut front, r.head as u64);
+    put_number(&mut front, r.count as u64);
+    put_number(&mut front, r.values.len() as u64);
+    join(&mut front, &listed(&r));
+    let end = spot(r.head, r.w, r.count);
+    let mut rest = window(d, 0, r.head).to_vec();
+    rest.extend_from_slice(window(d, end, d.len()));
+    Rewritten { front, inner: r.inner, rest: Some(rest), sure: false }
+}
+
+/// Numbers for which ranks seem to pay.
+pub fn find(d: &[u8]) -> Option<Ranks> {
     if d.len() < 8192 {
         return None;
     }
@@ -409,7 +460,7 @@ pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
     for k in 0..3 {
         let w: usize = if k == 0 { 8 } else if k == 1 { 4 } else { 2 };
         if let Some(f) = likely(d, w) {
-            if let Some(x) = taken(d, &f) {
+            if let Some(x) = taken(d, &f, false) {
                 return Some(x);
             }
         }

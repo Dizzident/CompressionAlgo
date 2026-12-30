@@ -1,0 +1,119 @@
+-- What stands in front of the parts of path 23, written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.headers.specs use nth, within, word
+from Rattle.headers.specs.Writing use within-put
+from Rattle.holes.types use Rules
+from Rattle.opened.specs.Header use
+    Front, Gone, Got, Rule, added, after, besides, follow, front, gone, no_rules, none, right, rule, rules, stream, taken, value, when, with_ahead, with_count, with_gone, with_kinds, with_many, with_mark, with_more, with_notes, with_numbers, with_pictures,
+    with_rules, with_size
+from Rattle.reading.specs.Writing use put_stream, stream-back, taken-back
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, ltb, ltb-eq-false_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A rule: a mark of four bytes, how far behind its start the numbers stand, how many there are, and which.
+abbrev pub RuleFits : Rule → Type 0
+RuleFits r = (r.mark < 4294967296) × (4 ≤ r.ahead) × (r.ahead ≤ 40) × (1 ≤ r.count) × (r.count ≤ 3) × (length r.kinds ≡ r.count) × (right r.kinds ≡ true)
+
+abbrev pub RulesFit : List Rule → Type 0
+RulesFit [] = ⊤
+RulesFit (r ∷ l) = RuleFits r × RulesFit l
+
+abbrev pub mark_bytes : ℕ → List ℕ
+mark_bytes m = nth 0 m ∷ (nth 1 m ∷ (nth 2 m ∷ [ nth 3 m ]))
+
+pub put_rule : Rule → List ℕ
+put_rule r = mark_bytes r.mark ++ (put r.ahead ++ (put r.count ++ r.kinds))
+
+pub put_rules : List Rule → List ℕ
+put_rules [] = []
+put_rules (r ∷ l) = put_rule r ++ put_rules l
+
+abbrev pub all_rules : List Rule → Rules → Rules
+all_rules [] all = all
+all_rules (r ∷ l) all = all_rules l (added all r)
+
+abbrev pub rules_of : List Rule → Rules
+rules_of l = all_rules l no_rules
+
+pub rules-many : (l : List Rule) (all : Rules) → length (all_rules l all).marks ≡ length all.marks + length l
+rules-many [] all = omega
+rules-many (r ∷ l) all = omega (rules-many l (added all r), length-append all.marks [ r.mark ])
+
+rule-back : (r : Rule) (tail : List ℕ) → RuleFits r → rule (put_rule r ++ tail) ≡ Some (r, tail)
+unfolding rule put_rule word
+rule-back r tail h =
+    let c = put r.count ++ r.kinds in
+    let l = put r.ahead ++ c in
+    let mark : word (mark_bytes r.mark) 0 false ≡ r.mark = omega h.0 in
+    ap (λ l. follow (taken 4 l) with_mark) (append_assoc (mark_bytes r.mark) l tail)
+      ∙ ap (λ x. follow x with_mark) (taken-back (mark_bytes r.mark) (l ++ tail) 4 refl)
+      ∙ ap (λ m. follow (within 4 40 (l ++ tail)) (with_ahead m)) mark
+      ∙ ap (λ l. follow (within 4 40 l) (with_ahead r.mark)) (append_assoc (put r.ahead) c tail)
+      ∙ ap (λ x. follow x (with_ahead r.mark)) (within-put 4 40 r.ahead (c ++ tail) h.1 h.2 (omega h.2))
+      ∙ ap (λ l. follow (within 1 3 l) (with_count r.mark r.ahead)) (append_assoc (put r.count) r.kinds tail)
+      ∙ ap (λ x. follow x (with_count r.mark r.ahead)) (within-put 1 3 r.count (r.kinds ++ tail) h.3 h.4 (omega h.4))
+      ∙ ap (λ x. follow x (with_kinds r.mark r.ahead r.count)) (taken-back r.kinds tail r.count (sym h.5))
+      ∙ ap (λ b. when b (Some (r, tail))) h.6
+
+rules-back : (l : List Rule) (all : Rules) (tail : List ℕ) → RulesFit l → rules (length l) all (put_rules l ++ tail) ≡ Some (all_rules l all, tail)
+unfolding put_rules
+rules-back [] all tail h = refl
+rules-back (r ∷ l) all tail h =
+    let next : Rule × List ℕ → Got Rules = λ o. rules (length l) (added all o.0) o.1 in
+    ap (λ l. follow (rule l) next) (append_assoc (put_rule r) (put_rules l) tail) ∙ ap (λ x. follow x next) (rule-back r (put_rules l ++ tail) h.0) ∙ rules-back l (added all r) tail h.1
+
+-- How long the rest is with its numbers, the rules, and the notes on where they stood. Or that there are none.
+abbrev pub gone_for : List Rule → ℕ → List ℕ → Gone
+gone_for [] size numbers = none
+gone_for (r ∷ l) size numbers = record { size = size; rules = rules_of (r ∷ l); numbers = numbers }
+
+pub put_gone : List Rule → ℕ → List ℕ → List ℕ
+put_gone [] size numbers = put 0
+put_gone (r ∷ l) size numbers = put (length (r ∷ l)) ++ (put size ++ (put_rules (r ∷ l) ++ put_stream numbers))
+
+gone-back : (l : List Rule) (size n : ℕ) (numbers tail : List ℕ) → RulesFit l → length l ≤ 6 → size ≤ n → n < 18446744073709551616 → length numbers < 18446744073709551616 → gone n (put_gone l size numbers ++ tail) ≡ Some (gone_for l size numbers, tail)
+unfolding gone put_gone
+gone-back [] size n numbers tail h few fits small short = ap (λ x. follow x (with_many n)) (within-put 0 6 0 tail omega omega omega)
+gone-back (r ∷ l) size n numbers tail h few fits small short =
+    let k = length (r ∷ l) in
+    let s = put_stream numbers in
+    let x = put_rules (r ∷ l) ++ s in
+    ap (λ l. follow (within 0 6 l) (with_many n)) (append_assoc (put k) (put size ++ x) tail)
+      ∙ ap (λ x. follow x (with_many n)) (within-put 0 6 k ((put size ++ x) ++ tail) omega few (omega few))
+      ∙ ap (λ b. cond b (Some (none, (put size ++ x) ++ tail)) (follow (within 0 n ((put size ++ x) ++ tail)) (with_size k))) ((eqb-eq-false_iff k 0).1 (λ e. omega e))
+      ∙ ap (λ l. follow (within 0 n l) (with_size k)) (append_assoc (put size) x tail)
+      ∙ ap (λ y. follow y (with_size k)) (within-put 0 n size (x ++ tail) omega fits (omega (fits, small)))
+      ∙ ap (λ l. follow (rules k no_rules l) (with_rules size)) (append_assoc (put_rules (r ∷ l)) s tail)
+      ∙ ap (λ y. follow y (with_rules size)) (rules-back (r ∷ l) no_rules (s ++ tail) h)
+      ∙ ap (λ y. follow y (with_numbers size (rules_of (r ∷ l)))) (stream-back numbers tail short)
+
+-- All of it: how many streams there are, both kinds of notes, how many pictures, and the rules.
+abbrev pub heading : ℕ → List ℕ → List ℕ → ℕ → List Rule → ℕ → List ℕ → Front
+heading count notes more pictures l size numbers = record { count = count; notes = notes; more = more; pictures = pictures; gone = gone_for l size numbers }
+
+pub put_front : ℕ → List ℕ → List ℕ → ℕ → List Rule → ℕ → List ℕ → List ℕ
+put_front count notes more pictures l size numbers = put count ++ (put_stream notes ++ (put_stream more ++ (put pictures ++ put_gone l size numbers)))
+
+pub front-back : (count : ℕ) (notes more : List ℕ) (pictures : ℕ) (l : List Rule) (size n : ℕ) (numbers tail : List ℕ) → count < 18446744073709551616 → length notes < 18446744073709551616 → length more < 18446744073709551616 → pictures ≤ 64 →
+    RulesFit l → length l ≤ 6 → size ≤ n → n < 18446744073709551616 → length numbers < 18446744073709551616 → front n true (put_front count notes more pictures l size numbers ++ tail) ≡ Some (heading count notes more pictures l size numbers, tail)
+unfolding front besides put_front
+front-back count notes more pictures l size n numbers tail many short short' few h rules' fits small short'' =
+    let g = put_gone l size numbers in
+    let p = put pictures ++ g in
+    let m = put_stream more ++ p in
+    let s = put_stream notes ++ m in
+    ap (λ l. follow (stream (after l)) (with_notes n true (value l))) (append_assoc (put count) s tail)
+      ∙ ap (λ v. follow (stream (after (put count ++ (s ++ tail)))) (with_notes n true v)) (value-put count (s ++ tail) many)
+      ∙ ap (λ l. follow (stream l) (with_notes n true count)) (after-put count (s ++ tail) many ∙ append_assoc (put_stream notes) m tail)
+      ∙ ap (λ x. follow x (with_notes n true count)) (stream-back notes (m ++ tail) short)
+      ∙ ap (λ l. follow (stream l) (with_more n count notes)) (append_assoc (put_stream more) p tail)
+      ∙ ap (λ x. follow x (with_more n count notes)) (stream-back more (p ++ tail) short')
+      ∙ ap (λ l. follow (within 0 64 l) (with_pictures n count notes more)) (append_assoc (put pictures) g tail)
+      ∙ ap (λ x. follow x (with_pictures n count notes more)) (within-put 0 64 pictures (g ++ tail) omega few (omega few))
+      ∙ ap (λ x. follow x (with_gone count notes more pictures)) (gone-back l size n numbers tail h rules' fits small short'')

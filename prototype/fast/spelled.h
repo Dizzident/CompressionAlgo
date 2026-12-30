@@ -235,6 +235,7 @@ static int sp_find(const uint8_t *in, int64_t n, int64_t *i, SpRun *r) {
                 p = end; next = p & ~63ll;                   // a list, but of something else: on behind it
             }
             r->between = 0;
+            memset(r->sep, 0, SP_BETWEEN);            // or the next run seems to be of another style
             break;
         }
         q = next;

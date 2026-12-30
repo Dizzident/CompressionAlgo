@@ -1,0 +1,118 @@
+-- What comes out has the length that was asked for, and with more room for the blocks the same comes out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use some-same
+use Rattle.bzip.specs.Building as building
+use Rattle.bzip.specs.Notes as noting
+from Rattle.bzip.types use Now, Parts, notes-Noted as Noted, notes-Step as Step
+from Rattle.choices.specs use Place, Read, Tree, bind, decoded, done, ended, over, start, walk, walk-bind
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, ltb
+from native.List use drop, length, length-append, length-drop
+from native.Nat use le-div_iff_mul-le, div-mul-le_self
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- the length
+
+there-was : {A : Type 0} (m : Option Now) (f : Now → Option A) (d : A) → building.onward m f ≡ Some d → (w : Now) × (m ≡ Some w) × (f w ≡ Some d)
+unfolding building.onward
+there-was None f d e = absurd (cc e)
+there-was (Some w) f d e = (w, refl, e)
+
+unless : {A : Type 0} (b : Bool) (x : Option A) (d : A) → cond b None x ≡ Some d → (b ≡ false) × (x ≡ Some d)
+unless true x d e = absurd (cc e)
+unless false x d e = (refl, e)
+
+closed-length : (p : Parts) (n : ℕ) (w : Now) (d : List ℕ) → building.closed p n w ≡ Some d → length d ≡ n
+unfolding building.closed
+closed-length p n w d e =
+    let u = unless ((not (eqb w.b.have 0) || ltb (length p.rest) w.a) || (ltb n (length w.b.out) || not (eqb (length p.rest - w.a) (n - length w.b.out)))) (Some (w.b.out ++ drop w.a p.rest)) d e in
+    let fits : (length w.b.out ≤ n) × (length p.rest - w.a ≡ n - length w.b.out) = grind only u.0 in
+    ap (λ d. length d) (sym (some-same _ d u.1)) ∙ length-append w.b.out (drop w.a p.rest) ∙ ap (λ k. length w.b.out + k) (length-drop w.a p.rest) ∙ omega fits
+
+built-length : (l : List Step) (p : Parts) (n : ℕ) (w : Now) (d : List ℕ) → building.built l p n w ≡ Some d → length d ≡ n
+unfolding building.built
+built-length [] p n w d e = closed-length p n w d e
+built-length (q ∷ l) p n w d e = let t = there-was (building.next q p n w) (building.built l p n) d e in built-length l p n t.0 d t.2
+
+build-of : (x : Option (Option (List Step))) (p : Parts) (n : ℕ) (d : List ℕ) → building.build_of x p n ≡ Some d → (s : List Step) × (x ≡ Some (Some s)) × (building.build s p n ≡ Some d)
+unfolding building.build_of
+build-of None p n d e = absurd (cc e)
+build-of (Some None) p n d e = absurd (cc e)
+build-of (Some (Some s)) p n d e = (s, refl, e)
+
+abbrev tree : Parts → ℕ → ℕ → Tree (Option (List Step))
+tree p found room = noting.notes p found (building.blocks_for (length p.texts) found room)
+
+opened : (l : List ℕ) (found : ℕ) (p : Parts) (n room : ℕ) (d : List ℕ) → building.restore l found p n room ≡ Some d →
+    ((ltb room 25165824 || ltb (room / 24) found) ≡ false) × (building.build_of (decoded (tree p found room) l) p n ≡ Some d)
+unfolding building.restore
+opened l found p n room d e = unless (ltb room 25165824 || ltb (room / 24) found) (building.build_of (decoded (tree p found room) l) p n) d e
+
+pub restore-length : (l : List ℕ) (found : ℕ) (p : Parts) (n room : ℕ) (d : List ℕ) → building.restore l found p n room ≡ Some d → length d ≡ n
+unfolding building.build
+restore-length l found p n room d e =
+    let o = opened l found p n room d e in
+    let b = build-of (decoded (tree p found room) l) p n d o.1 in
+    built-length b.0 p n building.nothing d b.2
+
+-- ---- more room
+
+-- Where the notes ended well, no more blocks are read.
+stopped : (p : Parts) (w : Noted) (s : List Step) → noting.closed p w ≡ Some s → noting.stops w ≡ true
+unfolding noting.closed noting.stops
+stopped p w s e =
+    let u = unless (((not w.fine || ltb 0 w.left) || (ltb 0 w.runs || not (eqb w.t (length p.texts)))) || not (eqb w.k (length p.tables))) (Some w.steps) s e in
+    grind only u.0
+
+all-more : (k m : ℕ) (p : Parts) (w : Noted) (at : Place) (s : List Step) → k ≤ m → noting.closed p (walk (noting.all k p w) at).value ≡ Some s →
+    walk (noting.all m p w) at ≡ walk (noting.all k p w) at
+unfolding noting.all walk
+all-more zero zero p w at s le e = refl
+all-more zero (suc m) p w at s le e = ap (λ c. walk (cond c (done w) (bind (noting.step p w) (noting.all m p))) at) (stopped p w s e)
+all-more (suc k) zero p w at s le e = absurd (omega le)
+all-more (suc k) (suc m) p w at s le e = go (noting.stops w) (λ x to h. all-more k m p x to s (omega le) h) e
+  where
+    go : (c : Bool) → ((x : Noted) (to : Place) → noting.closed p (walk (noting.all k p x) to).value ≡ Some s → walk (noting.all m p x) to ≡ walk (noting.all k p x) to) →
+        noting.closed p (walk (cond c (done w) (bind (noting.step p w) (noting.all k p))) at).value ≡ Some s →
+        walk (cond c (done w) (bind (noting.step p w) (noting.all m p))) at ≡ walk (cond c (done w) (bind (noting.step p w) (noting.all k p))) at
+    go true ih e = refl
+    go false ih e =
+        let first = walk (noting.step p w) at in
+        let split = walk-bind (noting.step p w) (noting.all k p) at in
+        walk-bind (noting.step p w) (noting.all m p) at
+          ∙ ih first.value first.place (ap (λ (r : Read Noted). noting.closed p r.value) (sym split) ∙ e)
+          ∙ sym split
+
+notes-more : (p : Parts) (found k m : ℕ) (at : Place) (s : List Step) → k ≤ m → (walk (noting.notes p found k) at).value ≡ Some s → walk (noting.notes p found m) at ≡ walk (noting.notes p found k) at
+unfolding noting.notes walk
+notes-more p found k m at s le e =
+    let one = walk-bind (noting.all k p (noting.none_yet found)) (λ w. done (noting.closed p w)) at in
+    let two = walk-bind (noting.all m p (noting.none_yet found)) (λ w. done (noting.closed p w)) at in
+    let same = all-more k m p (noting.none_yet found) at s le (ap (λ (r : Read (Option (List Step))). r.value) (sym one) ∙ e) in
+    two ∙ ap (λ (r : Read Noted). walk (done (noting.closed p r.value)) r.place) same ∙ sym one
+
+more-blocks : (texts found room more : ℕ) → found * 24 ≤ room → room ≤ more → building.blocks_for texts found room ≤ building.blocks_for texts found more
+unfolding building.blocks_for
+more-blocks texts found room more h le =
+    let up : (room - found * 24) / 40 ≤ (more - found * 24) / 40 = (le-div_iff_mul-le omega).1 (omega (div-mul-le_self (room - found * 24) 40, le)) in
+    grind only up
+
+heard : {A : Type 0} (r : Read A) (v : A) → ended r ≡ Some v → r.value ≡ v
+heard r v e = let u = unless (over r.place) (Some r.value) v e in some-same r.value v u.1
+
+pub restore-more : (l : List ℕ) (found : ℕ) (p : Parts) (n room more : ℕ) → room ≤ more → (d : List ℕ) → building.restore l found p n room ≡ Some d → building.restore l found p n more ≡ Some d
+unfolding building.restore
+restore-more l found p n room more le d e =
+    let o = opened l found p n room d e in
+    let b = build-of (decoded (tree p found room) l) p n d o.1 in
+    let enough : (25165824 ≤ room) × (found ≤ room / 24) = grind only o.0 in
+    let few : found * 24 ≤ room = (le-div_iff_mul-le omega).0 enough.1 in
+    let more_yet : found ≤ more / 24 = (le-div_iff_mul-le omega).1 (omega (few, le)) in
+    let same : walk (tree p found more) (start l) ≡ walk (tree p found room) (start l) =
+          notes-more p found (building.blocks_for (length p.texts) found room) (building.blocks_for (length p.texts) found more) (start l) b.0 (more-blocks (length p.texts) found room more few le)
+            (heard (walk (tree p found room) (start l)) (Some b.0) b.1) in
+    let there : (ltb more 25165824 || ltb (more / 24) found) ≡ false = grind only (enough.0, le, more_yet) in
+    ap (λ c. cond c None (building.build_of (decoded (tree p found more) l) p n)) there ∙ ap (λ (r : Read (Option (List Step))). building.build_of (ended r) p n) same ∙ o.1

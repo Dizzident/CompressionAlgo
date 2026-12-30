@@ -37,8 +37,6 @@ static int mi_made(uint8_t *out, int to) {
     if (w.o == n) out[n] = 0;
     return n;
 }
-// A place in the data where a block of a stream begins, and the text before it, if that is known. blocks.h can tell, as it has the whole file: it follows the stream to there.
-typedef struct { int64_t bit; int have, users; uint8_t text[1 << 15]; } MiPlace;           // bit -1: none; have -1: not known. Bits count from where the data begins
 // An empty block that ends at bit `to` of a byte. Its header can be written in lengths of any remainder.
 static void mi_empty(DfBits *w, int to) {
     for (int h = 18; h < 20; h++) for (int z = 0; z < 4; z++) {
@@ -197,6 +195,8 @@ static void mi_enter(const uint8_t *in, int64_t n, int64_t from, const MiPlace *
     if (how == 1 && w->have > 0) { w->bit -= 8 * from; w->users = p->users; *p = *w; }
     free(w);
 }
+static void compress_pieces(const uint8_t *in, int64_t n, Buf *out, Plan *chosen);
+static __thread int64_t g_front;                         // for its next call: up to there the data was put in here
 static int mi_encode(const uint8_t *in, int64_t n, const MiPlace *place, Buf *out, Plan *chosen) {        // 1 if that made it smaller
     const MiPlace found = {.bit = place ? -1 : mi_find(in, n), .have = -1};
     if (!place) place = &found;
@@ -214,6 +214,7 @@ static int mi_encode(const uint8_t *in, int64_t n, const MiPlace *place, Buf *ou
     g_texts = m;                                         // the copy with the made-up block
     need(need_of(m));
     g_held = m;
+    g_front = at + k;
     compress_pieces(x, m, out, chosen);
     g_texts = g_held = 0;
     free(x);

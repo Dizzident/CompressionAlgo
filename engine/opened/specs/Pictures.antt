@@ -1,0 +1,251 @@
+-- Streams whose texts are the rows of pictures, each less what its neighbors foretell: the text comes back from the values, from notes on the way of each row, and from what is behind the
+-- last whole row.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, climb, done
+from Rattle.opened.specs use above, amount, bad, behind, blank, blotted, drawn_to, drew, get, marking, no_picture, no_rows, no_sheet, picture, shown, texted, way
+from Rattle.opened.specs.Marks use Framed, Seen, asks_row, asks_rows, asks_seen, asks_shown, framed, seen
+from Rattle.opened.specs.Pieces use amount-said, climb-said, leads-no, leads-yes, not-below, or-no, part-is, there
+from Rattle.opened.types use Drawing, Now, Parts, Sheet
+use Rattle.rows.specs as stored_rows
+from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-done, leads-is
+from Rattle.streams.specs.Tokens use Bytes
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, leb, leb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, get_or, get_or-drop, length, length-append, length-drop, length-replicate, length-take_of_le, replicate, set, take, take-add, take-append-drop, take_left
+from native.Nat use div-add-mod', div-mul-le_self, le-div_iff_mul-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the values of some rows
+
+abbrev pub row_of : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+row_of wide pixel up t = stored_rows.values [] (take wide (drop 1 t)) up pixel (get t 0)
+
+-- What k rows of a text stand for, if `up` is the row above them.
+abbrev pub undone : ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ
+undone zero wide pixel up t = []
+undone (suc k) wide pixel up t = row_of wide pixel up t ++ undone k wide pixel (row_of wide pixel up t) (drop (suc wide) t)
+
+-- Each row begins with one of the five ways.
+abbrev pub Ways : ℕ → ℕ → List ℕ → Type 0
+Ways zero wide t = ⊤
+Ways (suc k) wide t = (get t 0 < 5) × Ways k wide (drop (suc wide) t)
+
+values-long : (l out up : List ℕ) (pixel way : ℕ) → length (stored_rows.values out l up pixel way) ≡ length out + length l
+values-long [] out up pixel way = omega
+values-long (d ∷ l) out up pixel way =
+    let v = stored_rows.more out up pixel way d in let i = values-long l (out ++ [ v ]) up pixel way in let j = length-append out [ v ] in omega (i, j)
+
+values-small : (l out up : List ℕ) (pixel way : ℕ) → Bytes out → Bytes (stored_rows.values out l up pixel way)
+values-small [] out up pixel way h = h
+values-small (d ∷ l) out up pixel way h = values-small l (out ++ [ stored_rows.more out up pixel way d ]) up pixel way (stored_rows.small-more out (stored_rows.more out up pixel way d) h omega)
+
+each-small : (l : List ℕ) → Bytes l → stored_rows.Bytes l
+each-small [] h = tt
+each-small (x ∷ l) h = (h zero, each-small l (λ i. h (suc i)))
+
+none-small : Bytes []
+none-small i = omega
+
+zeros-small : (n : ℕ) → Bytes (replicate n 0)
+unfolding replicate
+zeros-small zero i = omega
+zeros-small (suc n) zero = omega
+zeros-small (suc n) (suc i) = zeros-small n i
+
+pub drop-small : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (drop n l)
+drop-small zero l h = h
+drop-small (suc n) [] h = h
+drop-small (suc n) (x ∷ l) h = drop-small n l (λ i. h (suc i))
+
+take-small : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (take n l)
+take-small zero l h i = none-small i
+take-small (suc n) [] h i = h i
+take-small (suc n) (x ∷ l) h zero = h zero
+take-small (suc n) (x ∷ l) h (suc i) = take-small n l (λ i. h (suc i)) i
+
+-- The first row of a text.
+first-row : (t : List ℕ) (wide : ℕ) → 1 ≤ length t → take (suc wide) t ≡ get t 0 ∷ take wide (drop 1 t)
+first-row [] wide some = absurd (omega some)
+first-row (x ∷ t) wide some = refl
+
+row-long : (wide pixel : ℕ) (up t : List ℕ) → suc wide ≤ length t → length (row_of wide pixel up t) ≡ wide
+row-long wide pixel up t long = values-long (take wide (drop 1 t)) [] up pixel (get t 0) ∙ omega (length-take_of_le wide (drop 1 t) (omega (long, length-drop 1 t)))
+
+pub undone-long : (k wide pixel : ℕ) (up t : List ℕ) → k * suc wide ≤ length t → length (undone k wide pixel up t) ≡ k * wide
+undone-long zero wide pixel up t long = omega
+undone-long (suc k) wide pixel up t long =
+    let m : suc k * suc wide ≡ suc wide + k * suc wide = omega in
+    let r = row_of wide pixel up t in
+    let i = undone-long k wide pixel r (drop (suc wide) t) (omega (m, long, length-drop (suc wide) t)) in
+    let j = row-long wide pixel up t (omega (m, long)) in
+    let e : wide + k * wide ≡ suc k * wide = omega in length-append r (undone k wide pixel r (drop (suc wide) t)) ∙ omega (i, j, e)
+
+-- ---- the rows are stored again
+
+way-said : (last v : ℕ) (t : List ℕ) → v < 8 → (t' : List ℕ) × Leads (way last t) (v, t')
+unfolding way
+way-said last v t lt =
+    let a = climb-said 3 (261 + last * 8) 4 (8 + v) t (let e : (8 + v) / 2 ^ 3 ≡ 1 = omega lt in e) in
+    (a.0,
+     leads-bind (climb 3 (261 + last * 8) 4 1 t) (λ (k : ℕ × List ℕ). done (k.0 - 8, k.1)) (8 + v, a.0) (v, a.0) a.1
+       (leads-is {A = ℕ × List ℕ} (8 + v - 8, a.0) (v, a.0) (ap (λ v. (v, a.0)) (let e : 8 + v - 8 ≡ v = omega in e))))
+
+-- Where the rows stand, and which one is above the next.
+abbrev Stands : List ℕ → List ℕ → ℕ → List ℕ → Drawing → Type 0
+Stands drawn zeros wide up d = (above drawn zeros wide d ≡ up) × (d.last ≤ 5) × (d.last < 5 → wide ≤ d.at) × (d.fine ≡ true)
+
+rows-said : (k wide pixel : ℕ) (up p q t c : List ℕ) (drawn zeros : List ℕ) (d : Drawing) → 1 ≤ pixel → Bytes t → k * suc wide ≤ length t → Ways k wide t → Bytes up →
+    drawn ≡ p ++ (undone k wide pixel up t ++ q) → length p ≡ d.at → Stands drawn zeros wide up d →
+    (c' : List ℕ) × (e : Drawing) × Leads (asks_rows k drawn zeros wide pixel c d) (c', e) × (e.text ≡ d.text ++ take (k * suc wide) t) × (e.at ≡ d.at + k * wide) × (e.fine ≡ true)
+rows-said zero wide pixel up p q t c drawn zeros d some bytes long ways small is at stands =
+    let none : 0 * suc wide ≡ 0 = omega in (c, d, leads-done {A = List ℕ × Drawing} (c, d), sym (append-nil d.text) ∙ ap (λ n. d.text ++ take n t) (sym none), omega, stands.3)
+rows-said (suc k) wide pixel up p q t c drawn zeros d some bytes long ways small is at stands =
+    let m : suc k * suc wide ≡ suc wide + k * suc wide = omega in
+    let v = get t 0 in
+    let x = take wide (drop 1 t) in
+    let r = row_of wide pixel up t in
+    let next = undone k wide pixel r (drop (suc wide) t) in
+    let wide' : length r ≡ wide = row-long wide pixel up t (omega (m, long)) in
+    let here : drawn ≡ p ++ (r ++ (next ++ q)) = is ∙ ap (λ l. p ++ l) (append_assoc r next q) in
+    let all : length drawn ≡ d.at + (wide + length (next ++ q)) = ap length here ∙ length-append p (r ++ (next ++ q)) ∙ omega (length-append r (next ++ q), wide', at) in
+    let test : (ltb 5 d.last || (ltb (length drawn) d.at || ltb (length drawn - d.at) wide)) ≡ false =
+          or-no _ _ (not-below d.last 5 stands.1) (or-no _ _ (not-below d.at _ (omega all)) (not-below wide _ (omega all))) in
+    let a = way-said d.last v c (omega ways.0) in
+    let test' : (ltb 4 v || (ltb d.last 5 && ltb d.at wide)) ≡ false = or-no _ _ (not-below v 4 (omega ways.0)) (far d.last d.at stands.2) in
+    let e = drew drawn zeros wide pixel v d in
+    let one : Leads (asks_row drawn zeros wide pixel c d) (a.0, e) =
+          leads-no _ test
+            (leads-bind (way d.last c) (λ (v : ℕ × List ℕ). done (v.1, cond (ltb 4 v.0 || (ltb d.last 5 && ltb d.at wide)) (blotted d) (drew drawn zeros wide pixel v.0 d))) (v, a.0) (a.0, e) a.1
+              (leads-is {A = List ℕ × Drawing} (a.0, cond (ltb 4 v || (ltb d.last 5 && ltb d.at wide)) (blotted d) e) (a.0, e) (ap (λ b. (a.0, cond b (blotted d) e)) test'))) in
+    let row : drop d.at (take (d.at + wide) drawn) ≡ r = ap (λ l. drop d.at (take (d.at + wide) l)) here ∙ part-is p r (next ++ q) d.at wide at wide' in
+    let long' : length x ≡ wide = length-take_of_le wide (drop 1 t) (omega (m, long, length-drop 1 t)) in
+    let back : stored_rows.stored wide r up pixel v 0 ≡ x =
+          ap (λ n. stored_rows.stored n r up pixel v 0) (sym long') ∙ stored_rows.stored-back x [] up pixel v (each-small x (take-small wide (drop 1 t) (drop-small 1 t bytes))) none-small small some in
+    let made : e.text ≡ d.text ++ take (suc wide) t =
+          ap (λ l. (d.text ++ [ v ]) ++ stored_rows.stored wide l (above drawn zeros wide d) pixel v 0) row
+            ∙ ap (λ u. (d.text ++ [ v ]) ++ stored_rows.stored wide r u pixel v 0) stands.0
+            ∙ ap (λ l. (d.text ++ [ v ]) ++ l) back
+            ∙ append_assoc d.text [ v ] x
+            ∙ ap (λ l. d.text ++ l) (sym (first-row t wide (omega (m, long)))) in
+    let above' : above drawn zeros wide e ≡ r =
+          ap (λ b. cond b zeros (drop (d.at + wide - wide) (take (d.at + wide) drawn))) (not-five v ways.0) ∙ ap (λ i. drop i (take (d.at + wide) drawn)) (let q : d.at + wide - wide ≡ d.at = omega in q) ∙ row in
+    let i = rows-said k wide pixel r (p ++ r) q (drop (suc wide) t) a.0 drawn zeros e some (drop-small (suc wide) t bytes) (omega (m, long, length-drop (suc wide) t)) ways.1
+          (values-small x [] up pixel v none-small) (here ∙ sym (append_assoc p r (next ++ q))) (length-append p r ∙ omega (at, wide')) (above', omega ways.0, (λ less. omega), stands.3) in
+    ( i.0
+    , i.1
+    , leads-yes _ stands.3 (leads-bind (asks_row drawn zeros wide pixel c d) (λ (r : List ℕ × Drawing). asks_rows k drawn zeros wide pixel r.0 r.1) (a.0, e) (i.0, i.1) one i.2)
+    , i.3 ∙ ap (λ l. l ++ take (k * suc wide) (drop (suc wide) t)) made ∙ append_assoc d.text (take (suc wide) t) (take (k * suc wide) (drop (suc wide) t))
+        ∙ ap (λ l. d.text ++ l) (sym (take-add (suc wide) (k * suc wide) t) ∙ ap (λ n. take n t) (sym m))
+    , (let e : wide + k * wide ≡ suc k * wide = omega in omega (i.4, e))
+    , i.5 )
+  where
+    far : (last at : ℕ) → (last < 5 → wide ≤ at) → (ltb last 5 && ltb at wide) ≡ false
+    far last at h = go (ltb last 5) refl
+      where
+        go : (b : Bool) → ltb last 5 ≡ b → (b && ltb at wide) ≡ false
+        go true e = not-below wide at (h ((ltb-eq-true_iff last 5).0 e))
+        go false e = refl
+    not-five : (v : ℕ) → v < 5 → eqb v 5 ≡ false
+    not-five v lt = grind
+
+-- ---- which picture it is
+
+-- How many whole rows a text has, and what is behind them.
+abbrev pub rows_in : ℕ → List ℕ → ℕ
+rows_in wide t = length t / suc wide
+
+abbrev pub tail_of : ℕ → List ℕ → List ℕ
+tail_of wide t = drop (rows_in wide t * suc wide) t
+
+-- How long the rows of picture k are, and how many bytes a pixel has: either that isn't known yet, or it is known so.
+abbrev pub Known : ℕ → ℕ → ℕ → Now → Type 0
+Known k wide pixel w = (get w.wides k ≡ 0) ⊎ ((get w.wides k ≡ wide) × (get w.pixels k ≡ pixel))
+
+abbrev Told : Type 0
+Told = ℕ × ℕ × ℕ × Now
+
+picture-said : (k wide pixel : ℕ) (w : Now) → k < 4294967296 → 1 ≤ wide → wide < 4294967296 → pixel < 4294967296 → Known k wide pixel w → (c : List ℕ) × Leads (picture w) (k, wide, pixel, marking w c)
+unfolding picture
+picture-said k wide pixel w few some narrow small (inl new) =
+    let a = amount-said 3 k w.marks few in
+    let b = amount-said 2 wide a.0 narrow in
+    let d = amount-said 0 pixel b.0 small in
+    let v : Told = (k, wide, pixel, marking w d.0) in
+    (d.0,
+     leads-bind (amount 3 w.marks) asks_size (k, a.0) v a.1
+       (leads-no _ (ap (ltb 0) new)
+         (leads-bind (amount 2 a.0) (asks_pixel k) (wide, b.0) v b.1
+           (leads-bind (amount 0 b.0) (said k wide) (pixel, d.0) v d.1 (leads-is {A = Told} (k, wide, pixel % 4294967296, marking w d.0) v (ap (λ p. (k, wide, p, marking w d.0)) (let e : pixel % 4294967296 ≡ pixel = omega small in e)))))))
+  where
+    said : ℕ → ℕ → ℕ × List ℕ → Tree Told
+    said k wide p = done (k, wide, p.0 % 4294967296, marking w p.1)
+    asks_pixel : ℕ → ℕ × List ℕ → Tree Told
+    asks_pixel k v = bind (amount 0 v.1) (said k v.0)
+    asks_size : ℕ × List ℕ → Tree Told
+    asks_size k = cond (ltb 0 (get w.wides k.0)) (done (k.0, get w.wides k.0, get w.pixels k.0, marking w k.1)) (bind (amount 2 k.1) (asks_pixel k.0))
+picture-said k wide pixel w few some narrow small (inr old) =
+    let a = amount-said 3 k w.marks few in
+    let v : Told = (k, wide, pixel, marking w a.0) in
+    (a.0,
+     leads-bind (amount 3 w.marks) asks_size (k, a.0) v a.1
+       (leads-yes _ (ap (ltb 0) old.0 ∙ (ltb-eq-true_iff 0 wide).1 (omega some))
+         (leads-is {A = Told} (k, get w.wides k, get w.pixels k, marking w a.0) v (ap (λ i. (k, i, get w.pixels k, marking w a.0)) old.0 ∙ ap (λ p. (k, wide, p, marking w a.0)) old.1))))
+  where
+    asks_size : ℕ × List ℕ → Tree Told
+    asks_size k = cond (ltb 0 (get w.wides k.0)) (done (k.0, get w.wides k.0, get w.pixels k.0, marking w k.1)) (bind (amount 2 k.1) (λ (v : ℕ × List ℕ). bind (amount 0 v.1) (λ (p : ℕ × List ℕ). done (k.0, v.0, p.0 % 4294967296, marking w p.1))))
+
+-- ---- the whole text
+
+-- What is there after a text of picture k, whose next row stands at `at` then, if so much of the texts was taken.
+abbrev pub turned : Now → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Now
+turned w c k wide pixel at b = texted (drawn_to (shown w k wide pixel) c k at) b
+
+abbrev pub TextFits : ℕ → ℕ → List ℕ → Type 0
+TextFits wide pixel t = (1 ≤ wide) × (wide < 4294967296) × (1 ≤ pixel) × (pixel ≤ 8) × (8 ≤ rows_in wide t) × Ways (rows_in wide t) wide t
+
+pub shown-said : (k wide pixel : ℕ) (t p q b r : List ℕ) (parts : Parts) (w : Now) → TextFits wide pixel t → Bytes t → Known k wide pixel w → k < length parts.ends → length parts.ends < 4294967296 →
+    get w.places k + rows_in wide t * wide ≤ get parts.ends k → parts.drawn ≡ p ++ (undone (rows_in wide t) wide pixel (replicate wide 0) t ++ q) → length p ≡ get w.places k →
+    parts.texts ≡ b ++ (tail_of wide t ++ r) → length b ≡ w.b →
+    (c : List ℕ) × Leads (asks_shown parts (length t) w) (turned w c k wide pixel (get w.places k + rows_in wide t * wide) (w.b + length (tail_of wide t)), t)
+shown-said k wide pixel t p q b r parts w fits bytes known few many inside drawn at texts taken =
+    let rows = rows_in wide t in
+    let whole : rows * suc wide ≤ length t = div-mul-le_self (length t) (suc wide) in
+    let a = picture-said k wide pixel w (omega (few, many)) fits.0 fits.1 (omega fits.3) known in
+    let v = marking w a.0 in
+    let told : Told = (k, wide, pixel, v) in
+    let count : length t / (wide % 2199023255552 + 1) ≡ rows = ap (λ m. length t / m) (let e : wide % 2199023255552 + 1 ≡ suc wide = omega fits.1 in e) in
+    let good : Framed = (shown v k wide pixel, record { which = k; wide = wide; pixel = pixel; rows = rows; fine = true }) in
+    let one : no_picture parts.ends k wide pixel rows ≡ false =
+          or-no _ _ ((leb-eq-false_iff (length parts.ends) k).1 few)
+            (or-no _ _ (not-below 1 wide fits.0)
+              (or-no _ _ ((leb-eq-false_iff 4294967296 wide).1 fits.1) (or-no _ _ (not-below 1 pixel fits.2) (or-no _ _ (not-below pixel 8 fits.3) (not-below 8 rows fits.4))))) in
+    let two : no_rows parts.ends v k wide rows ≡ false =
+          or-no _ _ (not-below (get w.places k) _ (omega inside)) (not-below rows _ ((le-div_iff_mul-le {k = wide} {x = rows} {y = get parts.ends k - get w.places k} (omega fits.0)).1 (omega inside))) in
+    let frame : framed parts.ends rows told ≡ good =
+          ap (λ c. let f : Framed = cond c (v, no_sheet k) (cond (no_rows parts.ends v k wide rows) (v, no_sheet k) good) in f) one ∙ ap (λ c. let f : Framed = cond c (v, no_sheet k) good in f) two in
+    let d0 = blank (get w.places k) in
+    let zeros = replicate wide 0 in
+    let i = rows-said rows wide pixel zeros p q t a.0 parts.drawn zeros d0 fits.2 bytes whole fits.5 (zeros-small wide) drawn at (refl, omega, (λ h. omega h), refl) in
+    let e = i.1 in
+    let tail = tail_of wide t in
+    let long : length tail ≡ length t % suc wide = length-drop (rows * suc wide) t ∙ omega (div-add-mod' (length t) (suc wide)) in
+    let size : length t % (wide + 1) ≡ length tail = ap (λ m. length t % m) (let e : wide + 1 ≡ suc wide = omega in e) ∙ sym long in
+    let u = drawn_to good.0 i.0 k e.at in
+    let last : behind parts.texts (length t % (wide + 1)) u e.text ≡ (texted u (w.b + length tail), t) =
+          ap (λ m. behind parts.texts m u e.text) size
+            ∙ ap (λ c. let s : Seen = cond c (bad u, e.text) (texted u (w.b + length tail), e.text ++ drop w.b (take (w.b + length tail) parts.texts)) in s)
+                (ap (λ l. ltb (length l) w.b || ltb (length l - w.b) (length tail)) texts ∙ there b tail r w.b (length tail) taken refl)
+            ∙ ap (λ x. let s : Seen = (texted u (w.b + length tail), e.text ++ x) in s) (ap (λ l. drop w.b (take (w.b + length tail) l)) texts ∙ part-is b tail r w.b (length tail) taken refl)
+            ∙ ap (λ x. let s : Seen = (texted u (w.b + length tail), x ++ tail) in s) i.3
+            ∙ ap (λ x. let s : Seen = (texted u (w.b + length tail), x) in s) (take-append-drop (rows * suc wide) t) in
+    let u' = turned w i.0 k wide pixel (get w.places k + rows * wide) (w.b + length tail) in
+    let end : seen parts (length t) good (i.0, e) ≡ (u', t) =
+          ap (λ f. let s : Seen = cond (not f) (bad (marking good.0 i.0), []) (behind parts.texts (length t % (wide + 1)) u e.text) in s) i.5 ∙ last ∙ ap (λ at. let s : Seen = (turned w i.0 k wide pixel at (w.b + length tail), t) in s) i.4 in
+    (i.0,
+     leads-bind (picture w) (λ (v : Told). asks_seen parts (length t) (framed parts.ends (length t / (v.1 % 2199023255552 + 1)) v)) told (u', t) a.1
+       (subst (λ f. Leads (asks_seen parts (length t) f) (u', t)) (sym (ap (λ m. framed parts.ends m told) count ∙ frame))
+         (leads-bind (asks_rows rows parts.drawn zeros wide pixel a.0 d0) (λ (d : List ℕ × Drawing). done (seen parts (length t) good d)) (i.0, e) (u', t) i.2 (leads-is {A = Seen} (seen parts (length t) good (i.0, e)) (u', t) end))))

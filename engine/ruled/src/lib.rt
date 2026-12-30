@@ -1,0 +1,175 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Numbers in the rows of a table, by the rules that the packer has found and tells: a total is the sum of two others of its row, a balance is the
+//! last row's and an amount. The last part of `prototype/fast/arith.h`. Where no rule is told, what `digits` has learned speaks.
+
+use digits::{Coming, Digits, Number, TEN};
+use lists::{at32, at64, at8, put32, put64, put8};
+
+/// The table: how many numbers a row has, or 0 if no rules are told; whether they end where the last row's do; and which byte ends a row.
+#[derive(Drop, Clone)]
+pub struct Table {
+    pub cols: usize,
+    pub right: bool,
+    pub stop: u8,
+    pub how: Vec<u8>, // for each number of a row: 0 if nothing is told, 1 if it is number a, 2 if it is a + b, 3 if a - b
+    pub a: Vec<u8>, // from 128 on these are the last row's
+    pub b: Vec<u8>,
+    pub nth: usize, // how many numbers this row has so far, and how many bytes, with the one that ended the last row
+    pub along: u32,
+    pub nums: Vec<u64>, // this row's numbers, and from 128 on the last one's that had as many: without their point
+    pub decs: Vec<u8>, // how many digits stood after it, or 255
+    pub ends: Vec<u32>, // and at which byte of the row they ended
+}
+
+#[derive(Drop, Clone)]
+pub struct Ruled {
+    pub digits: Digits,
+    pub table: Table,
+}
+
+pub fn untold() -> Table
+    ensures { result ≡ specs.untold }
+{
+    Table {
+        cols: 0, right: false, stop: 0, how: Vec::new(), a: Vec::new(), b: Vec::new(), nth: 0, along: 1, nums: Vec::new(), decs: Vec::new(),
+        ends: Vec::new(),
+    }
+}
+
+pub fn fresh() -> Ruled
+    ensures { result ≡ specs.fresh }
+{
+    Ruled { digits: digits::fresh(), table: untold() }
+}
+
+/// A table whose rules are told.
+pub fn told(cols: usize, right: bool, stop: u8, how: Vec<u8>, a: Vec<u8>, b: Vec<u8>) -> Table
+    ensures { result ≡ specs.told cols right stop how a b }
+{
+    Table { cols, right, stop, how, a, b, nth: 0, along: 1, nums: vec![0; 256], decs: vec![255; 256], ends: vec![0; 256] }
+}
+
+/// The digits with blanks before them, up to `wide` bytes, but no more than 48.
+fn padded(rest: Vec<u8>, wide: u32) -> Vec<u8>
+    ensures { result ≡ specs.padded rest wide }
+{
+    let mut rest = rest;
+    let more = (if wide < 48 { wide as usize } else { 48 }).saturating_sub(rest.len());
+    for k in 0..more {
+        rest.push(32);
+    }
+    rest
+}
+
+/// The number that a rule gives: a, a + b or a - b, all with `dec` digits after the point.
+fn given(t: &Table, how: u8, a: usize, b: usize, dec: u8) -> u64
+    ensures { result ≡ specs.given t.now how a b dec }
+{
+    let x = at64(&t.nums, a).wrapping_mul(at64(&TEN, dec.saturating_sub(at8(&t.decs, a)) as usize));
+    let y = if how == 1 { 0 } else { at64(&t.nums, b).wrapping_mul(at64(&TEN, dec.saturating_sub(at8(&t.decs, b)) as usize)) };
+    if how == 3 { x.wrapping_sub(y) } else { x.wrapping_add(y) }
+}
+
+/// How many digits the number has after its point: as many as the one of the two that has more.
+fn decimals(t: &Table, how: u8, a: usize, b: usize) -> u8
+    ensures { result ≡ specs.decimals t.now how a b }
+{
+    let one = at8(&t.decs, a);
+    let two = if how == 1 { 0 } else { at8(&t.decs, b) };
+    if one > two { one } else { two }
+}
+
+/// What the rule for the next number says, behind byte `last`. Nothing is expected if there is none, or if one of its numbers was too long.
+fn expected(t: &Table, last: u8) -> Coming
+    ensures { result ≡ specs.expected t.now last }
+{
+    let how = at8(&t.how, t.nth);
+    let a = at8(&t.a, t.nth) as usize;
+    let b = at8(&t.b, t.nth) as usize;
+    let dec = decimals(t, how, a, b);
+    if t.nth >= t.cols || how == 0 || dec > 17 {
+        return Coming { rest: Vec::new(), begun: false, sure: 0 };
+    }
+    let v = given(t, how, a, b, dec);
+    let neg = v >= 9223372036854775808;
+    let mut rest = digits::spelled(if neg { 0u64.wrapping_sub(v) } else { v }, dec as usize, if dec > 0 { dec as usize + 1 } else { 0 });
+    if neg {
+        rest.push(45);
+    }
+    let wide = if t.right && last == 32 { at32(&t.ends, t.nth.saturating_add(128)).saturating_sub(t.along) } else { 0 };
+    Coming { rest: padded(rest, wide), begun: false, sure: 1 }
+}
+
+/// Number x has ended.
+fn noted(t: &mut Table, x: Number)
+    ensures { t.new ≡ specs.noted t.old x }
+{
+    if t.nth < 128 {
+        let end = t.along.saturating_sub(1);
+        put64(&mut t.nums, t.nth, if x.neg { 0u64.wrapping_sub(x.v) } else { x.v });
+        put8(&mut t.decs, t.nth, if x.digits > 17 { 255 } else if x.point { (x.dot % 256) as u8 } else { 0 });
+        put32(&mut t.ends, t.nth, if end < 32000 { end } else { 32000 });
+    }
+    t.nth = t.nth.saturating_add(1);
+}
+
+/// A row has ended. If it had as many numbers as they all should have, it is the last row from now on.
+fn rowed(t: &mut Table)
+    ensures { t.new ≡ specs.rowed t.old }
+{
+    if t.nth == t.cols {
+        for i in 0..(if t.cols < 128 { t.cols } else { 128 }) {
+            let v = at64(&t.nums, i);
+            put64(&mut t.nums, 128 + i, v);
+            let v = at8(&t.decs, i);
+            put8(&mut t.decs, 128 + i, v);
+            let v = at32(&t.ends, i);
+            put32(&mut t.ends, 128 + i, v);
+        }
+    }
+    t.nth = 0;
+    t.along = 0;
+}
+
+/// Whether a number may begin behind byte b: it is no part of one, nor a minus that was expected.
+fn begins(m: &Digits, b: u8) -> bool
+    ensures { result ≡ specs.begins m.now b }
+{
+    !((b == 45 && digits::goes_on(&m.coming, b)) || (b >= 48 && b <= 57) || (b == 46 && m.number.inside && !m.number.point))
+}
+
+/// Byte b came; c4 holds the last four, with it.
+pub fn seen(m: &mut Ruled, b: u8, c4: u32)
+    ensures { m.new ≡ specs.seen m.old b c4 }
+{
+    let x = m.digits.number;
+    let start = begins(&m.digits, b);
+    digits::seen(&mut m.digits, b, c4);
+    if m.table.cols == 0 {
+        return;
+    }
+    m.table.along = m.table.along.saturating_add(1);
+    if !start {
+        return;
+    }
+    if x.inside {
+        noted(&mut m.table, x);
+    }
+    if b == m.table.stop {
+        rowed(&mut m.table);
+    }
+    let c = expected(&m.table, b);
+    if c.rest.len() > 0 {
+        m.digits.coming = c;
+    }
+}
+
+/// The byte that is expected, or 0; and above it, how surely, as `digits` has it. For a rule that was told that is 1, which no other has.
+pub fn next(m: &Ruled) -> u32
+    ensures value { result ≡ specs.next m.now }
+    ensures small { result < 65536 }
+{
+    digits::next(&m.digits)
+}

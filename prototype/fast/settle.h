@@ -13,11 +13,14 @@ static void vf_spots(const VfData *d, int64_t x, int64_t S, VfSpots *s) {
     int busy[VF_SPOTS]; uint64_t at = 0; const int W = d->wide, dx = d->dx > W ? d->dx : W;
     s->n = 0;
     if (S < 4 * VF_SPOT || x < 0 || x + S + 2 > d->n) return;
+    const int R = d->R; const int64_t end = S - VF_SPOT - R - 2 > 0 ? S : 0;       // a row is above each if they are higher than that
     const int odd = vf_parity(d, x, 4096) ^ (int)(W == 2 ? x & 1 : 0);
     for (int k = 0; k < SEEN; k++) {
         at += 0x9E3779B97F4A7C15u;
-        const int64_t p = ((int64_t)((unsigned __int128)at * (uint64_t)(S - VF_SPOT - dx - 2) >> 64) & ~(int64_t)(W - 1)) + dx + odd; int b = 0;
-        for (int i = 0; i < VF_SPOT; i += W) { const int e = vf_dif(d, x + p + i, x + p + i - dx); b += e < 24 ? e : 24; }     // one hard edge isn't worth more than some soft ones
+        const int64_t p = ((int64_t)((unsigned __int128)at * (uint64_t)(S - VF_SPOT - dx - 2) >> 64) & ~(int64_t)(W - 1)) + dx + odd; int across = 0, down = 0;
+        for (int i = 0; i < VF_SPOT; i += W) { const int e = vf_dif(d, x + p + i, x + p + i - dx); across += e < 24 ? e : 24; }     // one hard edge isn't worth more than some soft ones
+        if (end) { const int64_t q = p + VF_SPOT + R + 2 < end ? p + R : p - R; if (q >= 0) for (int i = 0; i < VF_SPOT; i += W) { const int e = vf_dif(d, x + p + i, x + q + i); down += e < 24 ? e : 24; } }
+        const int b = across + down + 4 * (across < down ? across : down);       // a line down the picture doesn't tell one row from the next
         int j = s->n < VF_SPOTS ? s->n++ : b > busy[VF_SPOTS - 1] ? VF_SPOTS - 1 : -1;
         if (j < 0) continue;
         for (; j && busy[j - 1] < b; j--) busy[j] = busy[j - 1], s->at[j] = s->at[j - 1];
@@ -30,6 +33,50 @@ static inline int vf_spot(const VfData *d, const uint8_t *restrict a, const uint
     uint16_t x[VF_SPOT / 2], y[VF_SPOT / 2]; memcpy(x, a, VF_SPOT); memcpy(y, b, VF_SPOT);
     for (int i = 0; i < VF_SPOT / 2; i++) { const int v = abs(x[i] - y[i]) >> d->sh; s += v < 255 ? v : 255; }
     return 2 * s;
+}
+// Of samples of two bytes, four in each part of 64 bits
+#if defined(__AVX512BW__)
+static inline __m512i vf_words(__m512i x, __m512i y, __m128i sh, __m512i most, __m512i none) { return _mm512_sad_epu8(_mm512_min_epu16(_mm512_srl_epi16(_mm512_or_si512(_mm512_subs_epu16(x, y), _mm512_subs_epu16(y, x)), sh), most), none); }
+#elif defined(__AVX2__)
+static inline __m256i vf_words(__m256i x, __m256i y, __m128i sh, __m256i most, __m256i none) { return _mm256_sad_epu8(_mm256_min_epu16(_mm256_srl_epi16(_mm256_or_si256(_mm256_subs_epu16(x, y), _mm256_subs_epu16(y, x)), sh), most), none); }
+#endif
+// The same for m places of b in a row, 256 at most
+static inline void vf_spot_each(const VfData *d, const uint8_t *restrict a, const uint8_t *restrict b, int m, int32_t *restrict v) {
+    int j = 0;
+#if defined(__AVX512BW__)                                    // four sums in a vector, each in 16 of 64 bits
+    if (d->wide == 1) for (const __m512i x = _mm512_loadu_si512(a); j + 4 <= m; j += 4) {
+        #define VF_ONE(k) _mm512_sad_epu8(x, _mm512_loadu_si512(b + j + (k)))
+        const __m512i s = _mm512_or_si512(_mm512_or_si512(VF_ONE(0), _mm512_slli_epi64(VF_ONE(1), 16)), _mm512_or_si512(_mm512_slli_epi64(VF_ONE(2), 32), _mm512_slli_epi64(VF_ONE(3), 48)));
+        const __m256i t = _mm256_add_epi64(_mm512_castsi512_si256(s), _mm512_extracti64x4_epi64(s, 1)); const __m128i u = _mm_add_epi64(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        _mm_storeu_si128((__m128i *)(v + j), _mm_cvtepu16_epi32(_mm_add_epi64(u, _mm_unpackhi_epi64(u, u))));
+        #undef VF_ONE
+    }
+    else for (const __m512i x = _mm512_loadu_si512(a), most = _mm512_set1_epi16(255), none = _mm512_setzero_si512(); j + 4 <= m; j += 4) {        // (32 samples of 255 at most)
+        const __m128i sh = _mm_cvtsi32_si128(d->sh);
+        #define VF_ONE(k) vf_words(x, _mm512_loadu_si512(b + j + (k)), sh, most, none)
+        const __m512i s = _mm512_or_si512(_mm512_or_si512(VF_ONE(0), _mm512_slli_epi64(VF_ONE(1), 16)), _mm512_or_si512(_mm512_slli_epi64(VF_ONE(2), 32), _mm512_slli_epi64(VF_ONE(3), 48)));
+        const __m256i t = _mm256_add_epi64(_mm512_castsi512_si256(s), _mm512_extracti64x4_epi64(s, 1)); const __m128i u = _mm_add_epi64(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        _mm_storeu_si128((__m128i *)(v + j), _mm_cvtepu16_epi32(_mm_slli_epi64(_mm_add_epi64(u, _mm_unpackhi_epi64(u, u)), 1)));
+        #undef VF_ONE
+    }
+#elif defined(__AVX2__)
+    if (d->wide == 1) for (const __m256i x = _mm256_loadu_si256((const __m256i *)a), y = _mm256_loadu_si256((const __m256i *)(a + 32)); j + 4 <= m; j += 4) {
+        #define VF_ONE(k) _mm256_add_epi64(_mm256_sad_epu8(x, _mm256_loadu_si256((const __m256i *)(b + j + (k)))), _mm256_sad_epu8(y, _mm256_loadu_si256((const __m256i *)(b + j + (k) + 32))))
+        const __m256i t = _mm256_or_si256(_mm256_or_si256(VF_ONE(0), _mm256_slli_epi64(VF_ONE(1), 16)), _mm256_or_si256(_mm256_slli_epi64(VF_ONE(2), 32), _mm256_slli_epi64(VF_ONE(3), 48)));
+        const __m128i u = _mm_add_epi64(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        _mm_storeu_si128((__m128i *)(v + j), _mm_cvtepu16_epi32(_mm_add_epi64(u, _mm_unpackhi_epi64(u, u))));
+        #undef VF_ONE
+    }
+    else for (const __m256i x = _mm256_loadu_si256((const __m256i *)a), y = _mm256_loadu_si256((const __m256i *)(a + 32)), most = _mm256_set1_epi16(255), none = _mm256_setzero_si256(); j + 4 <= m; j += 4) {        // (32 samples of 255 at most)
+        const __m128i sh = _mm_cvtsi32_si128(d->sh);
+        #define VF_ONE(k) _mm256_add_epi64(vf_words(x, _mm256_loadu_si256((const __m256i *)(b + j + (k))), sh, most, none), vf_words(y, _mm256_loadu_si256((const __m256i *)(b + j + (k) + 32)), sh, most, none))
+        const __m256i t = _mm256_or_si256(_mm256_or_si256(VF_ONE(0), _mm256_slli_epi64(VF_ONE(1), 16)), _mm256_or_si256(_mm256_slli_epi64(VF_ONE(2), 32), _mm256_slli_epi64(VF_ONE(3), 48)));
+        const __m128i u = _mm_add_epi64(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+        _mm_storeu_si128((__m128i *)(v + j), _mm_cvtepu16_epi32(_mm_slli_epi64(_mm_add_epi64(u, _mm_unpackhi_epi64(u, u)), 1)));
+        #undef VF_ONE
+    }
+#endif
+    for (; j < m; j++) v[j] = vf_spot(d, a, b + j);
 }
 // How unlike a frame at x what lies D bytes on is: about 64 log2(1 + the mean difference), as the mean over the spots
 static float vf_apart(const VfData *d, const VfSpots *s, int64_t x, int64_t D) {
@@ -47,7 +94,7 @@ static int64_t vf_link(const VfData *d, const VfSpots *s, int64_t x, int64_t lo,
     float *const c = got(calloc((size_t)w, sizeof *c)); int32_t v[256]; double all = 0; int64_t is = 0;
     for (int k = 0; k < s->n; k++) {
         const uint8_t *const a = d->in + x + s->at[k], *const b = a + lo;
-        for (int64_t i = 0; i < w; i += 256) { const int m = w - i < 256 ? (int)(w - i) : 256; for (int j = 0; j < m; j++) v[j] = vf_spot(d, a, b + i + j); for (int j = 0; j < m; j++) { const float e = 1 + (float)v[j] / 16; int32_t u; memcpy(&u, &e, 4); c[i + j] += (float)(u - (127 << 23)) * (64.f / (1 << 23)); } }     // about log2
+        for (int64_t i = 0; i < w; i += 256) { const int m = w - i < 256 ? (int)(w - i) : 256; vf_spot_each(d, a, b + i, m, v); for (int j = 0; j < m; j++) { const float e = 1 + (float)v[j] / 16; int32_t u; memcpy(&u, &e, 4); c[i + j] += (float)(u - (127 << 23)) * (64.f / (1 << 23)); } }     // about log2
     }
     for (int64_t i = 0; i < w; i++) { all += c[i]; if (c[i] < c[is]) is = i; }
     if (sum) for (int64_t i = 0; i < w; i++) sum[i] += c[i] / (float)s->n;
@@ -76,8 +123,8 @@ static void vf_choose(VfPlace *p, int64_t x, float fine) {   // one more place t
     if (x < p->lo || x >= p->lo + p->w) return;
     for (int i = 0; i < p->n; i++) if (p->c[i].x == x) return;
     const float g = p->g[x - p->lo];
+    if (p->n == VF_CHOICES && p->c[VF_CHOICES - 1].good > g) return;
     int j = p->n < VF_CHOICES ? p->n++ : VF_CHOICES - 1;
-    if (j == VF_CHOICES - 1 && p->n == VF_CHOICES && p->c[j].x >= 0 && p->c[j].good > g) return;
     for (; j && p->c[j - 1].good < g; j--) p->c[j] = p->c[j - 1];
     p->c[j] = (VfChoice){x, g, 0, -1}; (void)fine;
 }

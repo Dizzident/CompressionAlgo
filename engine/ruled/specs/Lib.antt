@@ -1,0 +1,103 @@
+-- Numbers of a table by the rules that the packer tells: `ar_by_told`, `ar_done` and `ar_row` of prototype/fast/arith.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.digits.types use Coming, Digits, Number, TEN
+use Rattle.digits.specs as digits
+from Rattle.lists.specs use get
+from Rattle.ruled.types use Ruled, Table
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+unfoldable pub untold : Table
+untold = record { cols = 0; right = false; stop = 0; how = []; a = []; b = []; nth = 0; along = 1; nums = []; decs = []; ends = [] }
+
+unfoldable pub fresh : Ruled
+fresh = record { digits = digits.fresh; table = untold }
+
+unfoldable pub told : ℕ → Bool → ℕ → List ℕ → List ℕ → List ℕ → Table
+told cols right stop how a b =
+    record {
+      cols = cols; right = right; stop = stop; how = how; a = a; b = b; nth = 0; along = 1; nums = replicate 256 0; decs = replicate 256 255; ends = replicate 256 0
+    }
+
+-- With k blanks after it, which is before it, as the last digit comes first.
+unfoldable pub blank : ℕ → List ℕ → List ℕ
+blank zero l = l
+blank (suc k) l = blank k l ++ [ 32 ]
+
+unfoldable pub padded : List ℕ → ℕ → List ℕ
+padded rest wide = blank (cond (ltb wide 48) wide 48 - length rest) rest
+
+unfoldable pub given : Table → ℕ → ℕ → ℕ → ℕ → ℕ
+given t how a b dec =
+    let x = get t.nums a * get TEN (dec - get t.decs a) % 2 ^ 64 in
+    let y = cond (eqb how 1) 0 (get t.nums b * get TEN (dec - get t.decs b) % 2 ^ 64) in cond (eqb how 3) (digits.less x y) (digits.plus x y)
+
+unfoldable pub decimals : Table → ℕ → ℕ → ℕ → ℕ
+decimals t how a b = let one = get t.decs a in let two = cond (eqb how 1) 0 (get t.decs b) in cond (ltb two one) one two
+
+abbrev pub nothing : Coming
+nothing = record { rest = []; begun = false; sure = 0 }
+
+unfoldable pub expected : Table → ℕ → Coming
+expected t last =
+    let how = get t.how t.nth in
+    let a = get t.a t.nth in
+    let b = get t.b t.nth in
+    let dec = decimals t how a b in
+    let v = given t how a b dec in
+    let neg = leb 9223372036854775808 v in
+    let digits = digits.spelled 46 (cond neg (digits.less 0 v) v) 0 dec (cond (ltb 0 dec) (dec + 1) 0) in
+    let wide = cond (t.right && eqb last 32) (get t.ends (min (t.nth + 128) (2 ^ 64 - 1)) - t.along) 0 in
+    let new : Coming = record { rest = padded (cond neg (digits ++ [ 45 ]) digits) wide; begun = false; sure = 1 } in
+    cond (leb t.cols t.nth || (eqb how 0 || ltb 17 dec)) nothing new
+
+unfoldable pub signed : Number → ℕ
+signed x = cond x.neg (digits.less 0 x.v) x.v
+
+unfoldable pub noted : Table → Number → Table
+noted t x =
+    let end = t.along - 1 in
+    let nth = min (t.nth + 1) (2 ^ 64 - 1) in
+    let dec = cond (ltb 17 x.digits) 255 (cond x.point (x.dot % 256) 0) in
+    cond (ltb t.nth 128)
+      (record t { nth = nth; nums = set t.nums t.nth (signed x); decs = set t.decs t.nth dec; ends = set t.ends t.nth (cond (ltb end 32000) end 32000) })
+      (record t { nth = nth })
+
+-- The first k numbers of the list stand 128 places on, too.
+unfoldable pub moved : ℕ → List ℕ → List ℕ
+moved zero l = l
+moved (suc k) l = let m = moved k l in set m (128 + k) (get m k)
+
+unfoldable pub rowed : Table → Table
+rowed t =
+    let k = cond (ltb t.cols 128) t.cols 128 in
+    cond (eqb t.nth t.cols) (record t { nth = 0; along = 0; nums = moved k t.nums; decs = moved k t.decs; ends = moved k t.ends })
+      (record t { nth = 0; along = 0 })
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+unfoldable pub begins : Digits → ℕ → Bool
+begins m b =
+    nor ((eqb b 45 && digits.goes_on m.coming b) || ((leb 48 b && leb b 57) || (eqb b 46 && (m.number.inside && nor m.number.point))))
+
+-- The table after a byte behind which a number may begin.
+unfoldable pub passed : Table → Number → ℕ → Table
+passed t x b = let one = cond x.inside (noted t x) t in cond (eqb b one.stop) (rowed one) one
+
+unfoldable pub hearing : Digits → Coming → Digits
+hearing d c = cond (ltb 0 (length c.rest)) (record { learned = d.learned; row = d.row; number = d.number; keys = d.keys; coming = c }) d
+
+unfoldable pub seen : Ruled → ℕ → ℕ → Ruled
+seen m b c4 =
+    let d = digits.seen m.digits b c4 in
+    let t : Table = record m.table { along = min (m.table.along + 1) (2 ^ 32 - 1) } in
+    let next = passed t m.digits.number b in
+    cond (eqb m.table.cols 0) (record { digits = d; table = m.table })
+      (cond (begins m.digits b) (record { digits = hearing d (expected next b); table = next }) (record { digits = d; table = t }))
+
+unfoldable pub next : Ruled → ℕ
+next m = digits.next m.digits

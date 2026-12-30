@@ -3,10 +3,11 @@
 // Most data takes 6 or 7 times its size, either way. Packed streams that are opened, and pictures, may take far more, and that shows only once they are found. So a block that goes on to
 // open something asks for more, and waits while there is none. If all blocks wait, one of them goes ahead. What restoring will take is noted for the one who does it.
 #include <pthread.h>
-static struct { pthread_mutex_t lock; pthread_cond_t moved; int64_t most, used, next; int busy, waiting, off; } g_room = {.lock = PTHREAD_MUTEX_INITIALIZER, .moved = PTHREAD_COND_INITIALIZER};      // most 0: nobody counts
-static void room_enter(int64_t bytes, int64_t k) {       // block k begins, after those before it
+static struct { pthread_mutex_t lock; pthread_cond_t moved; int64_t most, used, next, lists; int busy, waiting, off; } g_room = {.lock = PTHREAD_MUTEX_INITIALIZER, .moved = PTHREAD_COND_INITIALIZER};      // most 0: nobody counts
+// Block k begins, after those before it. If it takes more than there is, it goes ahead alone: when no other is at work, and none of the lists below waits. Those wait for blocks before k only
+static void room_enter(int64_t bytes, int64_t k) {
     pthread_mutex_lock(&g_room.lock);
-    while (!g_room.off && (k != g_room.next || (g_room.used + bytes > g_room.most && g_room.busy))) pthread_cond_wait(&g_room.moved, &g_room.lock);
+    while (!g_room.off && (k != g_room.next || (g_room.used + bytes > g_room.most && (g_room.busy || g_room.lists)))) pthread_cond_wait(&g_room.moved, &g_room.lock);
     g_room.busy++; g_room.used += bytes; g_room.next = k + 1;
     pthread_cond_broadcast(&g_room.moved);
     pthread_mutex_unlock(&g_room.lock);
@@ -33,6 +34,20 @@ static int room_try(int64_t bytes) {                     // more for a while, if
 static void room_leave(int64_t bytes, int64_t kept) {    // `kept` of them wait to be written, and go by room_more()
     pthread_mutex_lock(&g_room.lock);
     g_room.busy--; g_room.used -= bytes - kept;
+    pthread_cond_broadcast(&g_room.moved);
+    pthread_mutex_unlock(&g_room.lock);
+}
+// What a block copies from earlier ones waits until all of those are written, when the block itself is done. Until 2026-12-29 its list was not counted then: with many threads and a slow disk, 20 full lists could
+// have taken half a gigabyte that nobody counted
+static void room_leave_list(int64_t bytes, int64_t list) {
+    pthread_mutex_lock(&g_room.lock);
+    g_room.busy--; g_room.used -= bytes - list; g_room.lists += list;
+    pthread_cond_broadcast(&g_room.moved);
+    pthread_mutex_unlock(&g_room.lock);
+}
+static void room_list_gone(int64_t list) {
+    pthread_mutex_lock(&g_room.lock);
+    g_room.used -= list; g_room.lists -= list;
     pthread_cond_broadcast(&g_room.moved);
     pthread_mutex_unlock(&g_room.lock);
 }

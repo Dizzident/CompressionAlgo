@@ -6,11 +6,12 @@ The engine is built with tiny blocks here, so that small files go the way of lar
 import os
 import random
 import shutil
+import struct
 import subprocess
 import zlib
 
 import pytest
-from test_fast import APART, FAST, archive, build, cosines, deflate, forge, in_passes, photo, prose, sine16
+from test_fast import APART, FAST, archive, build, cosines, deflate, forge, in_passes, photo, prose, sine16, sum_of
 
 BLOCK = 20_000
 
@@ -39,12 +40,13 @@ def pieces(tmp_path_factory):
     return build(tmp_path_factory.mktemp("pieces") / "fast", "-march=native", "-DOPEN_CAP=60000", "-DOPEN_PIECE=5000", "-DMI_FROM=8192")
 
 
-def run(binary, *args, threads: int = 3, **how):
+def run(binary, *args, threads: int | None = None, **how):
+    """On so many threads, or as OMP_NUM_THREADS says, or 3."""
     return subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=300,
-                          env=dict(os.environ, OMP_NUM_THREADS=str(threads)), **how)
+                          env=dict(os.environ, OMP_NUM_THREADS=str(threads or os.environ.get("OMP_NUM_THREADS") or 3)), **how)
 
 
-def there_and_back(binary, folder, data: bytes, *size, threads: int = 3) -> bytes:
+def there_and_back(binary, folder, data: bytes, *size, threads: int | None = None) -> bytes:
     """Packs and restores data in this folder. Returns the packed file, joined if it has parts."""
     (folder / "in").write_bytes(data)
     packed = run(binary, "c", folder / "in", folder / "packed", *size, threads=threads)
@@ -53,6 +55,52 @@ def there_and_back(binary, folder, data: bytes, *size, threads: int = 3) -> byte
     assert again.returncode == 0, again.stderr
     assert (folder / "out").read_bytes() == data
     return b"".join(p.read_bytes() for p in sorted(folder.glob("packed*")))
+
+
+def number(b: bytes, at: int):
+    v = s = 0
+    while b[at] > 127:
+        v, s, at = v | (b[at] & 127) << s, s + 7, at + 1
+    return v | b[at] << s, at + 1
+
+
+def as_number(v: int) -> bytes:
+    out = b""
+    while v > 127:
+        out, v = out + bytes([v & 127 | 128]), v >> 7
+    return out + bytes([v])
+
+
+def blocks_of(packed: bytes):
+    """The length of the file, and of each block how much memory it says it takes, the part of the file it makes up (0: what it holds), its list of copies and what it holds."""
+    assert packed[:4] == b"FSTB"
+    n, at = number(packed, 4)
+    out = []
+    while True:
+        size, at = number(packed, at)
+        if not size:
+            assert at + 4 == len(packed)
+            return n, out
+        mib, at = number(packed, at)
+        long, at = number(packed, at)
+        span = 0
+        if long:
+            span, at = number(packed, at)
+            assert packed[at:at + 4] == sum_of(packed[at + 4:at + 4 + long])
+            at += 4
+        out.append((mib, span, packed[at:at + long], packed[at + long:at + long + size]))
+        at += long + size
+
+
+def joined(n: int, blocks) -> bytes:
+    out, sums = b"FSTB" + as_number(n), b""
+    for mib, span, copies, body in blocks:
+        out += as_number(len(body)) + as_number(mib) + as_number(len(copies))
+        if copies:
+            out += as_number(span) + sum_of(copies) + copies
+        out += body
+        sums += body[number(body, 0)[1]:][:4] + struct.pack("<II", mib, span) + (sum_of(copies) if copies else bytes(4))
+    return out + b"\0" + sum_of(sums)
 
 
 @pytest.fixture(scope="session")
@@ -230,27 +278,10 @@ def test_blocks_in_another_order(small, tmp_path):
     data = random.Random(5).randbytes(BLOCK * 3)
     packed = there_and_back(small, tmp_path, data)
 
-    def number(at):
-        v = s = 0
-        while True:
-            v |= (packed[at] & 127) << s
-            s += 7
-            at += 1
-            if packed[at - 1] < 128:
-                return v, at
-
-    _, at = number(4)
-    count, at = number(at)
-    blocks = []
-    for _ in range(count):
-        start = at
-        size, at = number(at)
-        _, at = number(at)
-        at += size
-        blocks.append(packed[start:at])
-    head = packed[:len(packed) - 4 - sum(map(len, blocks))]
-    assert head + b"".join(blocks) + packed[-4:] == packed
-    (tmp_path / "packed").write_bytes(head + blocks[1] + blocks[0] + blocks[2] + packed[-4:])
+    n, blocks = blocks_of(packed)
+    assert joined(n, blocks) == packed and len(blocks) == 3
+    end = packed[-4:]
+    (tmp_path / "packed").write_bytes(joined(n, [blocks[1], blocks[0], blocks[2]])[:-4] + end)
     refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
 
 
@@ -260,28 +291,16 @@ def test_a_wrong_number_for_the_memory(small, tmp_path):
     data = random.Random(6).randbytes(BLOCK * 3)
     packed = there_and_back(small, tmp_path, data)
 
-    def number(at):
-        v = s = 0
-        while True:
-            v |= (packed[at] & 127) << s
-            s += 7
-            at += 1
-            if packed[at - 1] < 128:
-                return v, at
-
-    _, at = number(4)
-    count, at = number(at)
-    assert count == 3
-    for _ in range(count):
-        size, at = number(at)
-        mib, end = number(at)
+    n, blocks = blocks_of(packed)
+    assert len(blocks) == 3
+    for k, (mib, *others) in enumerate(blocks):
         assert mib > 0
-        for wrong in (b"\0", b"\1", b"\x7f", b"\xff\x7f", b"\x80\x80\x40", b"\xff" * 8 + b"\x7f"):
-            if wrong != packed[at:end]:
-                (tmp_path / "packed").write_bytes(packed[:at] + wrong + packed[end:])
+        for wrong in (0, 1, 127, 16383, 1 << 20, (1 << 63) - 1):
+            if wrong != mib:
+                some = list(blocks)
+                some[k] = (wrong & 0xFFFFFFFF, *others)
+                (tmp_path / "packed").write_bytes(joined(n, some)[:-4] + packed[-4:])
                 refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
-        at = end + size
-    assert at + 4 == len(packed)
 
 
 @pytest.mark.parametrize("mib, other, fits", [(0, 80, False), (64, 80, False), (65, 80, False), (69, 80, False), (131, 80, False), (133, 80, True), (900, 80, True), (900, 0, False), (900, 64, False)])
@@ -289,21 +308,11 @@ def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, 
     """How many blocks are restored at once goes by what they say, so a block that takes more than that is damaged. These are made up: the first holds 68 MiB while it is restored.
     On top of that come 32 MiB, twice the block, and 6 bytes for each of its bytes that it may work with: 132 MiB. Those weren't added at first, and 69 were enough.
     And no packer says 64 MiB or less for a block of 4 MiB, since it works with that much on each way."""
-    from test_fast import sum_of
-
-    def number(v):
-        out = b""
-        while v > 127:
-            out, v = out + bytes([v & 127 | 128]), v >> 7
-        return out + bytes([v])
-
     n = 4 << 20
     data = bytes(n)
     first, second = b"\x19\0\0\0" * 17 + b"\0" + data, b"\0" + data
-    blocks = [number(n) + sum_of(data) + body for body in (first, second)]
-    table = b"".join(number(len(b)) + number(m) + b for b, m in zip(blocks, (mib, other)))
-    end = sum_of(sum_of(data) * 2 + mib.to_bytes(4, "little") + other.to_bytes(4, "little"))
-    (tmp_path / "packed").write_bytes(b"FSTB" + number(2 * n) + number(2) + table + end)
+    blocks = [as_number(n) + sum_of(data) + body for body in (first, second)]
+    (tmp_path / "packed").write_bytes(joined(2 * n, [(m, 0, b"", b) for b, m in zip(blocks, (mib, other))]))
     if fits:
         r = subprocess.run([small, "d", tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60)
         assert r.returncode == 0 and (tmp_path / "out").read_bytes() == data * 2, r
@@ -314,20 +323,11 @@ def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, 
 def test_value_lists_count_as_held(small, tmp_path):
     """The lists of values that a table's columns take didn't count, so a made-up file of 53 MB took 5 GB to restore. This one has 64 lists of a million values,
     in seven layers of 64 MiB. An older version asks for 960 MiB beside the block, which it doesn't get here, and says so. Found by the port to Rattle."""
-    from test_fast import sum_of
-
-    def number(v):
-        out = b""
-        while v > 127:
-            out, v = out + bytes([v & 127 | 128]), v >> 7
-        return out + bytes([v])
-
     n, columns, mib = 64 << 20, 64, 1000
-    table = b"\2\1" + number(columns) + b"\0\x40\0\0" + b"\0" + b"\0"
-    table += (number(n // columns) + b"\0" + number(3000) + b"\xff" * 3000) * columns + bytes(1000)
-    block = number(n) + bytes(4) + b"\x19\0\0\0" * 7 + table
-    end = sum_of(bytes(8) + mib.to_bytes(4, "little") * 2)
-    (tmp_path / "packed").write_bytes(b"FSTB" + number(2 * n) + number(2) + (number(len(block)) + number(mib) + block) * 2 + end)
+    table = b"\2\1" + as_number(columns) + b"\0\x40\0\0" + b"\0" + b"\0"
+    table += (as_number(n // columns) + b"\0" + as_number(3000) + b"\xff" * 3000) * columns + bytes(1000)
+    block = as_number(n) + bytes(4) + b"\x19\0\0\0" * 7 + table
+    (tmp_path / "packed").write_bytes(joined(2 * n, [(mib, 0, b"", block)] * 2))
     r = subprocess.run(["bash", "-c", 'ulimit -v 1000000; exec "$0" d "$1" "$2"', small, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
                        env={**os.environ, "OMP_NUM_THREADS": "1"})
     assert r.returncode == 1 and "checksum" in r.stderr and not (tmp_path / "out").exists(), r
@@ -335,32 +335,18 @@ def test_value_lists_count_as_held(small, tmp_path):
 
 def test_words_count_as_memory(tmp_path_factory, tmp_path):
     """The path for tokens keeps every word that it sees, and nobody counted them: blocks of numbers that are all different took up to three times what they said. Found by the port to Rattle."""
-    from test_fast import sum_of
-
     binary = build(tmp_path_factory.mktemp("mib4") / "fast", "-march=native", "-DFILE_BLOCK=4194304")
     numbers = random.Random(4).sample(range(10**6), 10**6)
-    data = b"".join(b"%06d\n" % v for v in numbers)[: 4 << 20] * 2
+    lines = [b"%06d\n" % v for v in numbers]
+    data = b"".join(lines)[: 4 << 20] + b"".join(lines[::-1])[: 4 << 20]
     packed = there_and_back(binary, tmp_path, data)
 
-    def number(at):
-        v = s = 0
-        while packed[at] > 127:
-            v, s, at = v | (packed[at] & 127) << s, s + 7, at + 1
-        return v | packed[at] << s, at + 1
-
-    (n, at), blocks = number(4), []
-    count, at = number(at)
-    assert (n, count) == (len(data), 2)
-    for _ in range(count):
-        size, at = number(at)
-        mib, begin = number(at)
-        path = number(begin)[1] + 4
-        assert packed[path] == 17 and mib >= 75, (packed[path], mib)               # 65 without the words
-        blocks.append((at, begin, mib))
-        at = begin + size
-    at, begin, _ = blocks[0]
-    end = sum_of(sum_of(data[: 4 << 20]) * 2 + b"".join(m.to_bytes(4, "little") for m in (70, blocks[1][2])))
-    (tmp_path / "packed").write_bytes(packed[:at] + bytes([70]) + packed[begin:-4] + end)
+    n, blocks = blocks_of(packed)
+    assert (n, len(blocks)) == (len(data), 2)
+    for mib, _, _, body in blocks:
+        path = number(body, 0)[1] + 4
+        assert body[path] == 17 and mib >= 75, (body[path], mib)               # 65 without the words
+    (tmp_path / "packed").write_bytes(joined(n, [(70, *blocks[0][1:]), blocks[1]]))
     refused(binary, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
 
 
@@ -455,6 +441,15 @@ def test_blocks_within_a_stream(long_blocks, tmp_path, how):
         assert len(packed) < len(data) * 0.8
 
 
+def test_no_cut_behind_the_text_that_is_put_in_front(tmp_path):
+    """Where a block begins within a stream, the 32 KB of text before are put in front, and the stream is opened. But numbers are unlike the packed data behind them. The packer cut in between, as
+    where a table ends in a program, and then the stream had lost its beginning again: 34 MB of a 170 MB file were stored for that."""
+    binary = build(tmp_path / "fast", "-march=native", "-DFILE_BLOCK=400000", "-DMI_FROM=8192", "-DCU_EACH=20000", "-DCU_SURE=1000")
+    rng = random.Random(1)
+    data = zlib.compress("".join(f"{rng.randrange(10**6):06d}\n" for _ in range(300_000)).encode(), 6)
+    assert len(there_and_back(binary, tmp_path, data, threads=4)) < 0.83 * len(data)         # it was 0.90
+
+
 def test_much_is_opened_only_up_to_a_limit(capped, usual, tmp_path):
     """Whoever restores a file has to hold what its streams unpack to."""
     data = b"".join(b"%06d" % k + deflate(prose(40_000, seed=k), 6) for k in range(6))
@@ -494,8 +489,30 @@ def test_pieces_from_the_middle_of_a_stream(pieces, tmp_path, start):
     there_and_back(pieces, tmp_path, streams(5)[start:])
 
 
+@pytest.fixture(scope="session")
+def larger_pieces(tmp_path_factory):
+    return build(tmp_path_factory.mktemp("larger") / "fast", "-march=native", "-DOPEN_CAP=400000", "-DOPEN_PIECE=20000", "-DMI_FROM=8192")
+
+
+@pytest.mark.parametrize("how", ["alone", "between noise", "from its middle", "twice"])
+def test_a_stream_with_more_text_than_a_piece_may_hold(larger_pieces, tmp_path, how):
+    """One stream, whose text is several times what may be held. Pieces end and begin within it, and all of it is opened."""
+    packer, text, stream = zlib.compressobj(6, zlib.DEFLATED, -15), prose(2_000_000, seed=9), b""
+    for at in range(0, len(text), 4000):               # in many short blocks, as a piece can only begin with one of them
+        stream += packer.compress(text[at : at + 4000]) + packer.flush(zlib.Z_BLOCK)
+    stream += packer.flush()
+    data = {"alone": stream, "between noise": random.Random(5).randbytes(7001) + stream + random.Random(6).randbytes(60_000), "from its middle": stream[5001:], "twice": stream + b"between" + stream}[how]
+    noise = 67_001 if how == "between noise" else 0
+    packed = there_and_back(larger_pieces, tmp_path, data)
+    if how == "from its middle":                       # there the text before it isn't known, and what is copied from it stays wrong for long
+        assert len(packed) < 0.97 * len(data)
+    else:
+        assert parts_of(packed) > 4
+        assert len(packed) - noise < 0.8 * (len(data) - noise)
+
+
 def test_streams_too_long_for_any_piece(pieces, tmp_path):
-    """They stay closed, and must not keep it busy."""
+    """They stay closed if they have too few blocks to be cut at, and must not keep it busy."""
     there_and_back(pieces, tmp_path, streams(4, 90_000) + streams(4, 30_000))
 
 
@@ -549,6 +566,12 @@ def test_made_up_files(small):
     """Every kind of made-up data, in blocks. `python fast/forge.py` runs far more of it."""
     assert forge.run(str(small), 150, 501, limit=60) == []
     assert forge.run(str(small), 60, 502, limit=60, kind="archives") == []
+
+
+def test_a_stream_of_text_with_noise_is_not_cut_short(larger_pieces):
+    """A piece ended within a stream, since its text was too long. In that text stood some noise, so it was searched for packed data, and as there was none, the mark that said where the piece
+    ends was taken back, though it was the mark of the data around it. The rest of the file was lost: packing said nothing, and restoring refused. 172 of 300 such files were. The port to Rattle found it."""
+    assert forge.run(str(larger_pieces), 40, 504, limit=60, kind="with_noise") == []
 
 
 def test_made_up_archives_in_pieces(pieces):

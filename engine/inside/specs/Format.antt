@@ -30,7 +30,11 @@ use Rattle.places.types as places_types
 use Rattle.ranks.specs as ranks
 use Rattle.repeats.specs as repeats
 use Rattle.columns.specs as columns
+use Rattle.bzip.specs as sorting_again
+from Rattle.bzip.types use Parts as BlockParts
 use Rattle.cosines.specs as cosining
+use Rattle.reading.specs as reads
+use Rattle.pages.specs as paging
 use Rattle.sorted.specs as sorted_as
 use Rattle.sounds.specs as sounds
 use Rattle.sounds.types as sounds_types
@@ -45,7 +49,7 @@ from Rattle.records.types use Way as Recorder
 use Rattle.spelled.specs as spelling
 from Rattle.spelled.types use Front as SpeltFront, Parts as Spelt
 use Rattle.wraps.specs as wraps
-from Rattle.inside.types use Bad, Begun, Chained, Cosined, Told, Spelled, Between, Sheets, Three, Bits, Cut, Differing, Few, Filmed, Jumped, Kind, Lined, Linked, NotOurs, Opened, Pictured, Pieced, Placed, Ranked, Recorded, Refused, Repeated, Shortened, Sorted, Stored, Sum, Tabled, Turned, United, Worded, Wrapped
+from Rattle.inside.types use Bad, Begun, Blocked, Chained, Cosined, Told, Spelled, Between, Sheets, Three, Bits, Cut, Differing, Few, Filmed, Jumped, Kind, Lined, Linked, NotOurs, Opened, Pictured, Pieced, Placed, Pointed, Ranked, Recorded, Refused, Repeated, Shortened, Sorted, Stored, Sum, Tabled, Turned, United, Worded, Wrapped
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, replicate, take
@@ -83,8 +87,8 @@ restored restore n l = follow (restore n l) (λ d. Some (record { bytes = d.0; r
 abbrev pub repeated : ℕ → List ℕ → Option Done
 repeated = restored repeats.restore
 
-abbrev pub sorted : ℕ → List ℕ → Option Done
-sorted = restored either.restore
+abbrev pub sorted : ℕ → ℕ → List ℕ → Option Done
+sorted room = restored (λ n. either.restore n room)
 
 -- ---- path 6: bytes in records
 
@@ -147,7 +151,7 @@ turned w swap skip d =
     drop m d ++ cond swap (flipped w (m / w) (take m d)) (take m d)
 
 abbrev pub word : ℕ → Bool
-word w = eqb w 2 || (eqb w 4 || eqb w 8)
+word w = eqb w 2 || (eqb w 3 || (eqb w 4 || eqb w 8))
 
 -- C keeps 32 bits of these numbers. `room` is how many bytes may be held, and `one` gets what is left of it.
 abbrev pub turn : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
@@ -169,17 +173,34 @@ numbers (suc c) l = record { bytes = value l ∷ (numbers c (after l)).bytes; re
 abbrev pub values : ℕ → ℕ → List ℕ → Option Done
 values first m l = coded (gaps.decoded first (m - 1)) l
 
--- The width of a word is in the bits 1 to 3.
+-- The width of a word is in the bits from 3 on, whether the high byte comes first in the lowest, and the order of the values between these.
 abbrev pub width : ℕ → ℕ
-width form = form / 2 % 8 * 2
+width form = form / 8
+
+-- Order 3 is one that suits the picture. Only colors have it, of one, three or four bytes. Those of three bytes have no other than that and the order of whole
+-- numbers without a sign, and those of one byte none but that.
+abbrev pub formed : ℕ → Bool
+formed form =
+    ltb form 72 && cond (eqb (form / 2 % 4) 3) (eqb (form % 2) 0 && (eqb (width form) 1 || (eqb (width form) 3 || eqb (width form) 4))) ((eqb (width form) 2 || (eqb (width form) 4 || eqb (width form) 8)) || eqb form 24)
+
+-- How many values may occur.
+abbrev pub values_most : ℕ → ℕ
+values_most form = cond (eqb (width form) 1) 256 65536
 
 abbrev pub fits : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
 fits form head words m n =
-    ltb form 48 && (word (width form) && (leb head n && (leb words ((n - head) / width form) && (leb 1 m && leb m 65536))))
+    formed form && (leb head n && (leb words ((n - head) / width form) && (leb 1 m && leb m (values_most form))))
+
+-- The values as they are, w bytes each.
+abbrev pub named : ℕ → ℕ → List ℕ → Option Done
+named w m l = follow (stored (m * w) l) (λ x. Some (record { bytes = ranks.names w m x.bytes; rest = x.rest }))
+
+abbrev pub listed : ℕ → ℕ → List ℕ → Option Done
+listed form m l = cond (eqb (form / 2 % 4) 3) (named (width form) m l) (values (value l) m (after l))
 
 -- The numbers from their ranks t, among the bytes d that stood before and after them.
 abbrev pub amid : ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ
-amid form head words vals t d = take head d ++ (ranks.words vals (width form) (eqb (form % 2) 1) (form / 16) words t ++ drop head d)
+amid form head words vals t d = take head d ++ (ranks.words vals (width form) (eqb (form % 2) 1) (form / 2 % 4) words t ++ drop head d)
 
 abbrev pub larger : ℕ → ℕ → ℕ
 larger a b = cond (ltb a b) b a
@@ -191,19 +212,23 @@ long_of words m = cond (leb m 256) words (words * 2)
 abbrev pub both_of : ℕ → ℕ → ℕ → ℕ → ℕ
 both_of form words m n = larger (long_of words m) (n - words * width form)
 
-abbrev pub ranked_by : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done
-ranked_by one room n form head words m first l =
+abbrev pub ranked_by : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done
+ranked_by one room n form head words m l =
     when (fits form head words m n)
       (when (leb (both_of form words m n) room)
-        (follow (values first m l) (λ v.
+        (follow (listed form m l) (λ v.
           follow (one (room - both_of form words m n) (long_of words m) v.rest) (λ t.
             follow (one (room - both_of form words m n) (n - words * width form) t.rest)
               (λ d. Some (record { bytes = amid form head words v.bytes t.bytes d.bytes; rest = d.rest }))))))
 
 abbrev pub ranked : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
 ranked one room n l =
-    let h = numbers 5 l in
-    ranked_by one room n (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) (get_or h.bytes 4 0) h.rest
+    let h = numbers 4 l in
+    ranked_by one room n (get_or h.bytes 0 0) (get_or h.bytes 1 0) (get_or h.bytes 2 0) (get_or h.bytes 3 0) h.rest
+
+-- How deep the ranks stand, and what stood around the numbers.
+abbrev pub ranks_deep : ℕ → ℕ
+ranks_deep depth = cond (ltb depth 2) 2 3
 
 -- ---- path 15: floats that are whole numbers of a hidden unit
 
@@ -229,7 +254,7 @@ united one room n l =
 abbrev pub around : ℕ → List ℕ → List ℕ → List ℕ
 around head x d = take head d ++ (x ++ drop head d)
 
--- First the floats that are no short decimals, then the bytes around the rows, and then the rows, whose lists of values may take `room`.
+-- First the words that the numbers don't give, then the bytes around the rows, and then the rows, whose lists of values may take `room`.
 abbrev pub tabled_by : (ℕ → List ℕ → Option Done) → ℕ → ℕ → Shape → List ℕ → Option Done
 tabled_by one room n s l =
     follow (tables.odd s l) (λ o.
@@ -237,7 +262,7 @@ tabled_by one room n s l =
         follow (tables.table s o.0 room d.rest) (λ x. Some (record { bytes = around s.head x.0 d.bytes; rest = x.1 }))))
 
 abbrev pub table : (ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
-table one room n l = let h = numbers 6 l in follow (tables.shape h.bytes n) (λ s. tabled_by one room n s h.rest)
+table one room n l = let h = numbers 6 l in follow (tables.begun h.bytes n h.rest) (λ s. tabled_by one room n s.0 s.1)
 
 -- Sound that a lossy codec made of blocks: what tells its runs of blocks, then the bytes around all samples, and then the samples that no run covers,
 -- which are a table themselves.
@@ -361,8 +386,9 @@ with_texts most one room rest b = follow (part one (most - length b.0) (room - l
 abbrev pub with_rest : ℕ → (ℕ → ℕ → List ℕ → Option Done) → ℕ → List ℕ × List ℕ → Got Three
 with_rest most one room a = follow (part one most (room - length a.0) a.1) (with_texts most one room a.0)
 
-abbrev pub three : ℕ → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Got Three
-three most one n room l = follow (part one n room l) (with_rest most one room)
+-- `own` unpacks the rest, and `one` the others.
+abbrev pub three : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Got Three
+three most own one n room l = follow (part own n room l) (with_rest most one room)
 
 -- The pictures, one behind the other, and where each ends.
 abbrev pub no_sheets : Sheets
@@ -398,14 +424,18 @@ with_between most one more n f t l b = follow (sheets f.pictures one (most - len
 abbrev pub with_three : ℕ → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → Front → Three × List ℕ → Got (List ℕ)
 with_three most one more room n f t = follow (between t.0.rest f.gone (room - length t.0.rest - length t.0.texts - length t.0.symbols)) (with_between most one more n f t.0 t.1)
 
-abbrev pub with_archive : ℕ → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → Front × List ℕ → Got (List ℕ)
-with_archive most one more room n f = follow (three most one n room f.1) (with_three most one more room n f.0)
+abbrev pub with_archive : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → Front × List ℕ → Got (List ℕ)
+with_archive most own one more room n f = follow (three most own one n room f.1) (with_three most one more room n f.0)
 
-unfoldable pub archive : ℕ → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → List ℕ → Got (List ℕ)
-archive most one more room n l = follow (archives.front n more l) (with_archive most one more room n)
+unfoldable pub archive : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → List ℕ → Got (List ℕ)
+archive most own one more room n l = follow (archives.front n more l) (with_archive most own one more room n)
 
-abbrev pub opened : ℕ → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → List ℕ → Option Done
-opened most one more room n l = follow (archive most one more room n l) (λ x. Some (record { bytes = x.0; rest = x.1 }))
+-- How deep the rest stands: in data that stood within a stream, as deep as that. The parts stand one deeper.
+abbrev pub rest_deep : ℕ → ℕ
+rest_deep depth = cond (eqb depth 0) 1 depth
+
+abbrev pub opened : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → Bool → ℕ → ℕ → List ℕ → Option Done
+opened most own one more room n l = follow (archive most own one more room n l) (λ x. Some (record { bytes = x.0; rest = x.1 }))
 
 -- ---- path 22: bytes that a text spells out, and text of 16 bits a character
 
@@ -573,9 +603,60 @@ unfilmed one given holder room n l = follow (filming.planes l) (with_planes one 
 abbrev pub filmed : (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → List ℕ → Option Done
 filmed one given holder room n l = follow (unfilmed one given holder room n l) (λ x. Some (record { bytes = x.0; rest = x.1 }))
 
+-- ---- path 28: data that holds blocks of bzip2
+
+abbrev pub with_codes : List ℕ → List ℕ → List ℕ × List ℕ → Got BlockParts
+with_codes rest texts c = Some (record { rest = rest; texts = texts; tables = c.0 }, c.1)
+
+abbrev pub with_unsorted : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → List ℕ → List ℕ × List ℕ → Got BlockParts
+with_unsorted deeper n found room rest b = follow (part deeper (n + 8 * found) (room - length rest - length b.0) b.1) (with_codes rest b.0)
+
+abbrev pub with_outside : ℕ → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → List ℕ × List ℕ → Got BlockParts
+with_outside most deeper n found room a = follow (part deeper most (room - length a.0) a.1) (with_unsorted deeper n found room a.0)
+
+-- What lies between the blocks was packed at the same depth, and the other two parts one deeper.
+abbrev pub block_parts : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → List ℕ → Got BlockParts
+block_parts most one deeper n found room l = follow (part one (n + 2 * found) room l) (with_outside most deeper n found room)
+
+abbrev pub packed_again : ℕ → ℕ → ℕ → List ℕ → BlockParts × List ℕ → Got (List ℕ)
+packed_again found room n notes p = follow (sorting_again.restore notes found p.0 n (room - length p.0.rest - length p.0.texts - length p.0.tables)) (λ x. Some (x, p.1))
+
+abbrev pub with_block_notes : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → Done → Got (List ℕ)
+with_block_notes most one deeper room n found s = follow (block_parts most one deeper n found room s.rest) (packed_again found room n s.bytes)
+
+abbrev pub with_runs : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ × List ℕ → Got (List ℕ)
+with_runs most one deeper room n f = follow (stream f.1) (with_block_notes most one deeper room n f.0)
+
+unfoldable pub unblocked : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Got (List ℕ)
+unblocked most one deeper room n l = follow (heads.within 1 n l) (with_runs most one deeper room n)
+
+abbrev pub blocked : ℕ → (ℕ → ℕ → List ℕ → Option Done) → (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+blocked most one deeper room n l = follow (unblocked most one deeper room n l) (λ x. Some (record { bytes = x.0; rest = x.1 }))
+
+-- ---- path 29: data in which pictures of black and white points were
+
+-- What is left without them: m bytes, which weren't packed by this path again.
+unfoldable pub left_over : (ℕ → List ℕ → Option Done) → ℕ → List ℕ → Option (List ℕ)
+left_over one m b = cond (eqb (length b) 0 || eqb (get_or b 0 0) 29) None (cond (eqb m 0) (Some []) (follow (one m b) (λ d. Some d.bytes)))
+
+abbrev pub with_points : ℕ → List ℕ → List ℕ → Got (List ℕ)
+with_points n l d = paging.restore d n l
+
+abbrev pub with_pointless : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ → List ℕ × List ℕ → Got (List ℕ)
+with_pointless one room n m b = follow (left_over (one (room - m)) m b.0) (with_points n b.1)
+
+abbrev pub with_fewer : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → ℕ × List ℕ → Got (List ℕ)
+with_fewer one room n m = cond (ltb room m.0) None (follow (reads.stream m.1) (with_pointless one room n m.0))
+
+unfoldable pub unpointed : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Got (List ℕ)
+unpointed one room n l = follow (heads.within 0 n l) (with_fewer one room n)
+
+abbrev pub pointed : (ℕ → ℕ → List ℕ → Option Done) → ℕ → ℕ → List ℕ → Option Done
+pointed one room n l = follow (unpointed one room n l) (λ x. Some (record { bytes = x.0; rest = x.1 }))
+
 -- ---- all paths
 
--- What something is within: 1 for a piece, 2 for each path 22, 8 for each path 24 or 27, and 256 for a block of more than 64 MiB. A piece holds no pieces.
+-- What something is within: 1 for a piece, 2 for each path 22, 8 for each path 24, 27 or 29, and 256 for a block of more than 64 MiB. A piece holds no pieces.
 abbrev pub apart : ℕ → ℕ
 apart holder = holder / 2 * 2 + 1
 
@@ -587,7 +668,7 @@ nest holder = 16 - holder / 8 % 32
 unfoldable pub streams : ℕ → ℕ
 streams holder = cond (ltb holder 256) 201326592 67108864
 
--- Whether another path 24 or 27 may stand within it.
+-- Whether another path 24, 27 or 29 may stand within it.
 abbrev pub shallow : ℕ → Bool
 shallow holder = ltb (holder % 256) 128 && ltb holder 512
 
@@ -601,7 +682,7 @@ any_kind path holder depth =
             (cond (eqb path 16 && ltb depth 2) Turned
               (cond (eqb path 12) Few
                 (cond (eqb path 14) Bits
-                  (cond (eqb path 18 && ltb depth 2) Ranked
+                  (cond (eqb path 18 && ltb depth 3) Ranked
                     (cond (eqb path 15 && ltb depth 2) United
                       (cond (eqb path 2) Tabled
                         (cond (eqb path 3) Pictured
@@ -610,18 +691,19 @@ any_kind path holder depth =
                               (cond (eqb path 20 && ltb depth 4) Linked
                                 (cond (eqb path 9 && ltb depth 4) Differing
                                   (cond (eqb path 11 && ltb depth 3) Worded
-                                    (cond (eqb path 21 && eqb depth 0) Shortened
+                                    (cond (eqb path 21 && ltb depth 2) Shortened
                                       (cond (eqb path 5) Lined
                                         (cond (eqb path 6) Recorded
                                           (cond (eqb path 13 && ltb depth 2) Wrapped
                                             (cond (eqb path 7 && ltb depth 2) Opened
                                               (cond (eqb path 23 && ltb depth 2) Pieced
                                                 (cond (eqb path 25 && eqb depth 0) Begun
-                                                  (cond (eqb path 22 && (eqb depth 0 && (ltb (holder % 8) 6 && ltb holder 512))) Spelled
+                                                  (cond (eqb path 22 && (ltb depth 2 && (ltb (holder % 8) 6 && ltb holder 512))) Spelled
                                                     (cond (eqb path 10 && ltb depth 4) Chained
                                                       (cond (eqb path 17) Told
                                                         (cond (eqb path 24 && (ltb depth 2 && shallow holder)) Cosined
-                                                          (cond (eqb path 27 && (ltb depth 2 && shallow holder)) Filmed Refused)))))))))))))))))))))))))))
+                                                          (cond (eqb path 27 && (ltb depth 2 && shallow holder)) Filmed
+                                                            (cond (eqb path 28 && ltb depth 2) Blocked (cond (eqb path 29 && (ltb depth 2 && shallow holder)) Pointed Refused)))))))))))))))))))))))))))))
 
 -- Which path a number names, if it may stand here: `holder` says what this is within, and `depth` which paths are allowed. 5 is around the
 -- rows of tables and pictures, where bytes are only stored or sorted.
@@ -632,12 +714,12 @@ kind path holder depth = cond (leb 5 depth && not (eqb path 0 || eqb path 4)) Re
 abbrev pub by : (ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done) → Kind → ℕ → ℕ → ℕ → ℕ → List ℕ → Option Done
 by ones Stored holder depth room n l = stored n l
 by ones Repeated holder depth room n l = repeated n l
-by ones Sorted holder depth room n l = sorted n l
+by ones Sorted holder depth room n l = sorted room n l
 by ones Cut holder depth room n l = cut (ones (apart holder) 0 room) n l
 by ones Turned holder depth room n l = turn (ones holder (depth + 1)) room n l
 by ones Few holder depth room n l = letters n l
 by ones Bits holder depth room n l = rows n l
-by ones Ranked holder depth room n l = ranked (ones holder 2) room n l
+by ones Ranked holder depth room n l = ranked (ones holder (ranks_deep depth)) room n l
 by ones United holder depth room n l = united (ones holder 2) room n l
 by ones Tabled holder depth room n l = tabled (nest holder) (ones holder 5 room) room n l
 by ones Pictured holder depth room n l = pictured (ones holder 5 room) n l
@@ -646,18 +728,20 @@ by ones Jumped holder depth room n l = jumped (ones holder 4 room) n l
 by ones Linked holder depth room n l = linked (ones holder 3 room) n l
 by ones Differing holder depth room n l = differing (ones holder 4) room n l
 by ones Worded holder depth room n l = worded (ones holder 3) room n l
-by ones Shortened holder depth room n l = shortened (ones holder 0) room n l
+by ones Shortened holder depth room n l = shortened (ones holder depth) room n l
 by ones Lined holder depth room n l = lined (nest holder) (ones holder 5) room n l
 by ones Recorded holder depth room n l = recorded n l
 by ones Wrapped holder depth room n l = wrapped (ones holder 2) room n l
-by ones Opened holder depth room n l = opened (streams holder) (ones holder (depth + 1)) false room n l
-by ones Pieced holder depth room n l = opened (streams holder) (ones holder (depth + 1)) true room n l
+by ones Opened holder depth room n l = opened (streams holder) (ones holder (rest_deep depth)) (ones holder (depth + 1)) false room n l
+by ones Pieced holder depth room n l = opened (streams holder) (ones holder (rest_deep depth)) (ones holder (depth + 1)) true room n l
 by ones Begun holder depth room n l = begun (ones holder 0) room n l
 by ones Spelled holder depth room n l = spelled (ones (holder + 2) 0) room n l
 by ones Chained holder depth room n l = chained (ones holder 4) room n l
 by ones Told holder depth room n l = told_by room n l
 by ones Cosined holder depth room n l = cosined (ones (holder + 8) depth) room n l
 by ones Filmed holder depth room n l = filmed (ones (holder + 8) depth) (ones ((holder + 8) % 256) depth) (holder + 8) room n l
+by ones Blocked holder depth room n l = blocked (streams holder) (ones holder depth) (ones holder (depth + 1)) room n l
+by ones Pointed holder depth room n l = pointed (ones (holder + 8) depth) room n l
 by ones Refused holder depth room n l = None
 
 -- n bytes that were packed as l says. `left` is how many paths may still be opened. Any path but 27 may take 6 bytes of room for each that it gives.

@@ -1,0 +1,315 @@
+-- What the notes about pieces and pictures are asked, as trees, and that one stream of notes answers a row of such trees, one after the other.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Read, Tree, bind, counted, done, ended as ended_so, over, start, stays-below, stays-over, walk, walk-bind
+from Rattle.choices.specs.Writing use Path, there-and-back, written
+from Rattle.coder64.specs use FULL
+from Rattle.opened.specs use
+    Cutting, Drawn, Illustrated, Sheeted, Sized, bad, behind, blank, blotted, charged, cuts, drawing, drawn_to, drew, get, illustrated, in_pieces, marking, no_picture, no_pieces, no_rows, no_sheet, picture, row, rows, sheet,
+    sheeted, shown, size, sizes, split, strategy, way, with_rows, with_sheet
+from Rattle.opened.specs.Asking use Went, asks_cuts, asks_flag, asks_picture, asks_text, not-before
+from Rattle.opened.types use Cuts, Drawing, Now, Parts, Sheet
+from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-done
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use leb, ltb, ltb-eq-true_iff
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A place that isn't too far in the end wasn't before.
+pub not-over : {A : Type 0} (t : Tree A) (s : Place) → s.pos ≤ FULL → over (walk t s).place ≡ false → over s ≡ false
+not-over {A} t s m h = go (over s) refl
+  where
+    go : (b : Bool) → over s ≡ b → b ≡ false
+    go false e = refl
+    go true e =
+        let far = stays-over t s m ((ltb-eq-true_iff (s.size + 8) s.pos).0 e) in
+        let q = walk t s in sym ((ltb-eq-true_iff (q.place.size + 8) q.place.pos).1 far.1) ∙ h
+
+-- ---- how a stream is cut
+
+abbrev pub Lengths : Type 0
+Lengths = List ℕ × List ℕ × Bool
+
+abbrev pub asks_sizes : ℕ → ℕ → List ℕ → List ℕ → Tree Lengths
+asks_sizes zero last t all = done (t, all, true)
+asks_sizes (suc k) last t all = bind (size last t) (λ (v : ℕ × List ℕ). cond (leb 4294967296 v.0) (done (v.1, all, false)) (asks_sizes k v.0 v.1 (all ++ [ v.0 ])))
+
+abbrev sized_by : Read Lengths → Sized
+sized_by r = (r.place, r.value.0, r.value.1, r.value.2)
+
+sizes-is : (k last : ℕ) (f : Place) (t all : List ℕ) → f.pos ≤ FULL → over (walk (asks_sizes k last t all) f).place ≡ false → sizes k last f t all ≡ sized_by (walk (asks_sizes k last t all) f)
+unfolding sizes walk
+sizes-is zero last f t all m fine = refl
+sizes-is (suc k) last f t all m fine =
+    let q : ℕ × List ℕ → Tree Lengths = λ v. cond (leb 4294967296 v.0) (done (v.1, all, false)) (asks_sizes k v.0 v.1 (all ++ [ v.0 ])) in
+    let v = walk (size last t) f in
+    let goes : Sized = cond (leb 4294967296 v.value.0) (v.place, v.value.1, all, false) (sizes k v.value.0 v.place v.value.1 (all ++ [ v.value.0 ])) in
+    let is = walk-bind (size last t) q f in
+    ap (λ b. cond b (f, t, all, false) goes) (not-over (bind (size last t) q) f m fine)
+      ∙ go v.value v.place (leb 4294967296 v.value.0) (λ fine. sizes-is k v.value.0 v.place v.value.1 (all ++ [ v.value.0 ]) (stays-below (size last t) f m) fine)
+          (ap {B = Bool} (λ (r : Read Lengths). over r.place) (sym is) ∙ fine)
+      ∙ sym (ap sized_by is)
+  where
+    go : (v : ℕ × List ℕ) (g : Place) (b : Bool) → (over (walk (asks_sizes k v.0 v.1 (all ++ [ v.0 ])) g).place ≡ false → sizes k v.0 g v.1 (all ++ [ v.0 ]) ≡ sized_by (walk (asks_sizes k v.0 v.1 (all ++ [ v.0 ])) g)) →
+        over (walk (cond b (done (v.1, all, false)) (asks_sizes k v.0 v.1 (all ++ [ v.0 ]))) g).place ≡ false →
+        cond b (g, v.1, all, false) (sizes k v.0 g v.1 (all ++ [ v.0 ])) ≡ sized_by (walk (cond b (done (v.1, all, false)) (asks_sizes k v.0 v.1 (all ++ [ v.0 ]))) g)
+    go v g true rest fine = refl
+    go v g false rest fine = rest fine
+
+abbrev pub Cutted : Type 0
+Cutted = List ℕ × Cuts
+
+abbrev pub cut_into : ℕ → ℕ → Lengths → Cutted
+cut_into how gap s = (s.0, record { how = how; gap = gap; sizes = s.1; fine = s.2 })
+
+abbrev pub asks_count : ℕ → ℕ → ℕ → Bool × ℕ × ℕ × List ℕ → Tree Cutted
+asks_count most room how v =
+    cond (not v.0) (done (v.3, record { how = how; gap = 0; sizes = []; fine = true }))
+      (cond (no_pieces most room v.1 v.2) (done (v.3, record { how = how; gap = 0; sizes = []; fine = false })) (bind (asks_sizes v.2 1099511627776 v.3 []) (λ (s : Lengths). done (cut_into how v.1 s))))
+
+abbrev pub asks_cut : ℕ → ℕ → List ℕ → Tree Cutted
+asks_cut most room t = bind (strategy t) (λ (h : ℕ × List ℕ). bind (split h.1) (asks_count most room h.0))
+
+abbrev cut_by : Read Cutted → Cutting
+cut_by r = (r.place, r.value.0, r.value.1)
+
+cuts-is : (most room : ℕ) (f : Place) (t : List ℕ) → f.pos ≤ FULL → over (walk (asks_cut most room t) f).place ≡ false → cuts most room f t ≡ cut_by (walk (asks_cut most room t) f)
+unfolding walk
+cuts-is most room f t m fine =
+    let q : ℕ × List ℕ → Tree Cutted = λ h. bind (split h.1) (asks_count most room h.0) in
+    let h = walk (strategy t) f in
+    let s = walk (split h.value.1) h.place in
+    let one = walk-bind (strategy t) q f in
+    let two = walk-bind (split h.value.1) (asks_count most room h.value.0) h.place in
+    go h.value.0 s.value s.place (not s.value.0) (no_pieces most room s.value.1 s.value.2) (stays-below (split h.value.1) h.place (stays-below (strategy t) f m))
+        (ap {B = Bool} (λ (r : Read Cutted). over r.place) (sym (one ∙ two)) ∙ fine)
+      ∙ sym (ap cut_by (one ∙ two))
+  where
+    go : (how : ℕ) (v : Bool × ℕ × ℕ × List ℕ) (g : Place) (a b : Bool) → g.pos ≤ FULL →
+        over (walk (cond a (done (v.3, record { how = how; gap = 0; sizes = []; fine = true }))
+          (cond b (done (v.3, record { how = how; gap = 0; sizes = []; fine = false })) (bind (asks_sizes v.2 1099511627776 v.3 []) (λ (s : Lengths). done (cut_into how v.1 s))))) g).place ≡ false →
+        cond a (g, v.3, record { how = how; gap = 0; sizes = []; fine = true }) (cond b (g, v.3, record { how = how; gap = 0; sizes = []; fine = false }) (in_pieces how v.1 v.2 g v.3))
+          ≡ cut_by (walk (cond a (done (v.3, record { how = how; gap = 0; sizes = []; fine = true }))
+            (cond b (done (v.3, record { how = how; gap = 0; sizes = []; fine = false })) (bind (asks_sizes v.2 1099511627776 v.3 []) (λ (s : Lengths). done (cut_into how v.1 s))))) g)
+    go how v g true b m fine = refl
+    go how v g false true m fine = refl
+    go how v g false false m fine =
+        let c : Lengths → Tree Cutted = λ s. done (cut_into how v.1 s) in
+        let all : Sized → Cutting = λ s. (s.0, s.1, record { how = how; gap = v.1; sizes = s.2; fine = s.3 }) in
+        ap all (sizes-is v.2 1099511627776 g v.3 [] m (not-before (asks_sizes v.2 1099511627776 v.3 []) c g m fine)) ∙ sym (ap cut_by (walk-bind (asks_sizes v.2 1099511627776 v.3 []) c g))
+
+-- ---- the rows of a picture
+
+abbrev pub asks_row : List ℕ → List ℕ → ℕ → ℕ → List ℕ → Drawing → Tree (List ℕ × Drawing)
+asks_row drawn zeros wide pixel t d =
+    cond (ltb 5 d.last || (ltb (length drawn) d.at || ltb (length drawn - d.at) wide)) (done (t, blotted d))
+      (bind (way d.last t) (λ (v : ℕ × List ℕ). done (v.1, cond (ltb 4 v.0 || (ltb d.last 5 && ltb d.at wide)) (blotted d) (drew drawn zeros wide pixel v.0 d))))
+
+abbrev pub asks_rows : ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → Drawing → Tree (List ℕ × Drawing)
+asks_rows zero drawn zeros wide pixel t d = done (t, d)
+asks_rows (suc k) drawn zeros wide pixel t d = cond d.fine (bind (asks_row drawn zeros wide pixel t d) (λ (r : List ℕ × Drawing). asks_rows k drawn zeros wide pixel r.0 r.1)) (done (t, d))
+
+abbrev drawn_by : Read (List ℕ × Drawing) → Drawn
+drawn_by r = (r.place, r.value.0, r.value.1)
+
+row-is : (drawn zeros : List ℕ) (wide pixel : ℕ) (f : Place) (t : List ℕ) (d : Drawing) → row drawn zeros wide pixel f t d ≡ drawn_by (walk (asks_row drawn zeros wide pixel t d) f)
+unfolding row walk
+row-is drawn zeros wide pixel f t d = go (ltb 5 d.last || (ltb (length drawn) d.at || ltb (length drawn - d.at) wide))
+  where
+    q : ℕ × List ℕ → Tree (List ℕ × Drawing)
+    q v = done (v.1, cond (ltb 4 v.0 || (ltb d.last 5 && ltb d.at wide)) (blotted d) (drew drawn zeros wide pixel v.0 d))
+    go : (b : Bool) → cond b (f, t, blotted d) (drawing drawn zeros wide pixel (walk (way d.last t) f).place (walk (way d.last t) f).value d) ≡ drawn_by (walk (cond b (done (t, blotted d)) (bind (way d.last t) q)) f)
+    go true = refl
+    go false = sym (ap drawn_by (walk-bind (way d.last t) q f))
+
+rows-is : (k : ℕ) (drawn zeros : List ℕ) (wide pixel : ℕ) (f : Place) (t : List ℕ) (d : Drawing) → rows k drawn zeros wide pixel f t d ≡ drawn_by (walk (asks_rows k drawn zeros wide pixel t d) f)
+unfolding rows walk
+rows-is zero drawn zeros wide pixel f t d = refl
+rows-is (suc k) drawn zeros wide pixel f t d = go d.fine (rows-is k drawn zeros wide pixel)
+  where
+    q : List ℕ × Drawing → Tree (List ℕ × Drawing)
+    q r = asks_rows k drawn zeros wide pixel r.0 r.1
+    go : (b : Bool) → ((f : Place) (t : List ℕ) (d : Drawing) → rows k drawn zeros wide pixel f t d ≡ drawn_by (walk (asks_rows k drawn zeros wide pixel t d) f)) →
+        cond b (let r = row drawn zeros wide pixel f t d in rows k drawn zeros wide pixel r.0 r.1 r.2) (f, t, d) ≡ drawn_by (walk (cond b (bind (asks_row drawn zeros wide pixel t d) q) (done (t, d))) f)
+    go false rest = refl
+    go true rest =
+        let r = walk (asks_row drawn zeros wide pixel t d) f in
+        ap (λ (r : Drawn). rows k drawn zeros wide pixel r.0 r.1 r.2) (row-is drawn zeros wide pixel f t d) ∙ rest r.place r.value.0 r.value.1 ∙ sym (ap drawn_by (walk-bind (asks_row drawn zeros wide pixel t d) q f))
+
+-- ---- a picture, and what is behind its rows
+
+abbrev pub Framed : Type 0
+Framed = Now × Sheet
+
+abbrev pub framed : List ℕ → ℕ → ℕ × ℕ × ℕ × Now → Framed
+framed ends rows v =
+    cond (no_picture ends v.0 v.1 v.2 rows) (v.3, no_sheet v.0)
+      (cond (no_rows ends v.3 v.0 v.1 rows) (v.3, no_sheet v.0) (shown v.3 v.0 v.1 v.2, record { which = v.0; wide = v.1; pixel = v.2; rows = rows; fine = true }))
+
+abbrev pub Seen : Type 0
+Seen = Now × List ℕ
+
+abbrev pub seen : Parts → ℕ → Framed → List ℕ × Drawing → Seen
+seen parts size k d = cond (not d.1.fine) (bad (marking k.0 d.0), []) (behind parts.texts (size % (k.1.wide + 1)) (drawn_to k.0 d.0 k.1.which d.1.at) d.1.text)
+
+abbrev pub asks_seen : Parts → ℕ → Framed → Tree Seen
+asks_seen parts size k =
+    cond (not k.1.fine) (done (bad k.0, []))
+      (bind (asks_rows k.1.rows parts.drawn (replicate k.1.wide 0) k.1.wide k.1.pixel k.0.marks (blank (get k.0.places k.1.which))) (λ (d : List ℕ × Drawing). done (seen parts size k d)))
+
+abbrev pub asks_shown : Parts → ℕ → Now → Tree Seen
+asks_shown parts size w = bind (picture w) (λ (v : ℕ × ℕ × ℕ × Now). asks_seen parts size (framed parts.ends (size / (v.1 % 2199023255552 + 1)) v))
+
+abbrev seen_by : Read Seen → Illustrated
+seen_by r = (r.place, r.value.0, r.value.1)
+
+sheeted-is : (ends : List ℕ) (rows : ℕ) (f : Place) (v : ℕ × ℕ × ℕ × Now) → sheeted ends rows f v.0 v.1 v.2 v.3 ≡ (f, (framed ends rows v).0, (framed ends rows v).1)
+sheeted-is ends rows f v = go (no_picture ends v.0 v.1 v.2 rows) (no_rows ends v.3 v.0 v.1 rows)
+  where
+    good : Framed
+    good = (shown v.3 v.0 v.1 v.2, record { which = v.0; wide = v.1; pixel = v.2; rows = rows; fine = true })
+    go : (a b : Bool) → let l : Sheeted = cond a (f, v.3, no_sheet v.0) (cond b (f, v.3, no_sheet v.0) (f, good.0, good.1)) in l ≡
+        (f, (cond a (v.3, no_sheet v.0) (cond b (v.3, no_sheet v.0) good)).0, (cond a (v.3, no_sheet v.0) (cond b (v.3, no_sheet v.0) good)).1)
+    go true b = refl
+    go false true = refl
+    go false false = refl
+
+seen-is : (parts : Parts) (size : ℕ) (f : Place) (k : Framed) → with_sheet parts size (f, k.0, k.1) ≡ seen_by (walk (asks_seen parts size k) f)
+unfolding walk
+seen-is parts size f k = go (not k.1.fine)
+  where
+    t : Tree (List ℕ × Drawing)
+    t = asks_rows k.1.rows parts.drawn (replicate k.1.wide 0) k.1.wide k.1.pixel k.0.marks (blank (get k.0.places k.1.which))
+    q : List ℕ × Drawing → Tree Seen
+    q d = done (seen parts size k d)
+    last : (b : Bool) (g : Place) (d : List ℕ × Drawing) → let e = behind parts.texts (size % (k.1.wide + 1)) (drawn_to k.0 d.0 k.1.which d.1.at) d.1.text in
+        let l : Illustrated = cond b (g, bad (marking k.0 d.0), []) (g, e.0, e.1) in l ≡ (g, (cond b (bad (marking k.0 d.0), []) e).0, (cond b (bad (marking k.0 d.0), []) e).1)
+    last true g d = refl
+    last false g d = refl
+    go : (b : Bool) → cond b (f, bad k.0, []) (with_rows parts size k.1 k.0 (rows k.1.rows parts.drawn (replicate k.1.wide 0) k.1.wide k.1.pixel f k.0.marks (blank (get k.0.places k.1.which)))) ≡
+        seen_by (walk (cond b (done (bad k.0, [])) (bind t q)) f)
+    go true = refl
+    go false =
+        let d = walk t f in
+        ap (with_rows parts size k.1 k.0) (rows-is k.1.rows parts.drawn (replicate k.1.wide 0) k.1.wide k.1.pixel f k.0.marks (blank (get k.0.places k.1.which)))
+          ∙ last (not d.value.1.fine) d.place d.value
+          ∙ sym (ap seen_by (walk-bind t q f))
+
+shown-is : (parts : Parts) (size : ℕ) (f : Place) (w : Now) → illustrated parts size f w ≡ seen_by (walk (asks_shown parts size w) f)
+unfolding illustrated
+shown-is parts size f w =
+    let v = walk (picture w) f in
+    let k = framed parts.ends (size / (v.value.1 % 2199023255552 + 1)) v.value in
+    ap (with_sheet parts size) (sheeted-is parts.ends (size / (v.value.1 % 2199023255552 + 1)) v.place v.value)
+      ∙ seen-is parts size v.place k
+      ∙ sym (ap seen_by (walk-bind (picture w) (λ (v : ℕ × ℕ × ℕ × Now). asks_seen parts size (framed parts.ends (size / (v.1 % 2199023255552 + 1)) v)) f))
+
+-- ---- how a stream is cut, and which text it has
+
+-- The text is the next one of the texts, or it is that of a picture, or the notes are damaged.
+pub data Ready : Type 0 where
+  told : Cuts → Now → Ready
+  pictured : Cuts → Now → List ℕ → Ready
+  wrong : Now → Ready
+
+abbrev pub readied : Now → Cutted → List ℕ → Now
+readied w c t = marking (charged (marking w c.0) (length c.1.sizes % 67108864 * 16)) t
+
+abbrev pub asks_which : Parts → ℕ → Now → Cutted → Bool × List ℕ → Tree Ready
+asks_which parts size w c a = cond a.0 (bind (asks_shown parts size (readied w c a.1)) (λ (i : Seen). done (pictured c.1 i.0 i.1))) (done (told c.1 (readied w c a.1)))
+
+abbrev pub asks_ready : Parts → ℕ → Now → Cutted → Tree Ready
+asks_ready parts size w c = cond (not c.1.fine) (done (wrong (bad (marking w c.0)))) (bind (counted 4 4 c.0) (asks_which parts size w c))
+
+abbrev pub asks_marks : Parts → ℕ → ℕ → Now → Tree Ready
+asks_marks parts size n w = bind (asks_cut (n - length w.out) w.room w.marks) (asks_ready parts size w)
+
+-- What the first notes are asked then.
+abbrev pub on_with : Parts → ℕ → ℕ → Bool → Place → Ready → Tree Went
+on_with parts size n noted f (told c w) = asks_text parts c size n noted f w
+on_with parts size n noted f (pictured c w x) = asks_picture parts c n noted (f, w, x)
+on_with parts size n noted f (wrong w) = done (f, w)
+
+abbrev goes_on : Parts → ℕ → ℕ → Bool → Read Ready → Tree Went
+goes_on parts size n noted r = on_with parts size n noted r.place r.value
+
+pub marks-is : (parts : Parts) (size n : ℕ) (noted : Bool) (f : Place) (w : Now) → f.pos ≤ FULL → over (walk (asks_marks parts size n w) f).place ≡ false →
+    asks_cuts parts size n noted (cuts (n - length w.out) w.room f w.marks) w ≡ goes_on parts size n noted (walk (asks_marks parts size n w) f)
+unfolding walk
+marks-is parts size n noted f w m fine =
+    let t = asks_cut (n - length w.out) w.room w.marks in
+    let c = walk t f in
+    ap (λ (c : Cutting). asks_cuts parts size n noted c w) (cuts-is (n - length w.out) w.room f w.marks m (not-before t (asks_ready parts size w) f m fine))
+      ∙ ready c.value c.place (not c.value.1.fine)
+      ∙ sym (ap (goes_on parts size n noted) (walk-bind t (asks_ready parts size w) f))
+  where
+    which : (c : Cutted) (g : Place) (a : Bool × List ℕ) → asks_flag parts c.1 size n noted g a (charged (marking w c.0) (length c.1.sizes % 67108864 * 16)) ≡ goes_on parts size n noted (walk (asks_which parts size w c a) g)
+    which c g (true, t) =
+        ap (asks_picture parts c.1 n noted) (shown-is parts size g (readied w c t))
+          ∙ sym (ap (goes_on parts size n noted) (walk-bind (asks_shown parts size (readied w c t)) (λ (i : Seen). done (pictured c.1 i.0 i.1)) g))
+    which c g (false, t) = refl
+    ready : (c : Cutted) (g : Place) (b : Bool) →
+        cond b (done (g, bad (marking w c.0))) (let a = walk (counted 4 4 c.0) g in asks_flag parts c.1 size n noted a.place a.value (charged (marking w c.0) (length c.1.sizes % 67108864 * 16))) ≡
+          goes_on parts size n noted (walk (cond b (done (wrong (bad (marking w c.0)))) (bind (counted 4 4 c.0) (asks_which parts size w c))) g)
+    ready c g true = refl
+    ready c g false =
+        let a = walk (counted 4 4 c.0) g in which c a.place a.value ∙ sym (ap (goes_on parts size n noted) (walk-bind (counted 4 4 c.0) (asks_which parts size w c) g))
+
+-- ---- one question after the other
+
+-- A tree, and what is to come out of it.
+abbrev pub Question : Type 0
+Question = Tree Ready × Ready
+
+abbrev pub Answered : List Question → Type 0
+Answered [] = ⊤
+Answered (q ∷ l) = Leads q.0 q.1 × Answered l
+
+-- That they are answered so from this place on.
+abbrev pub Heard : List Question → Place → Type 0
+Heard [] f = ⊤
+Heard (q ∷ l) f = ((walk q.0 f).value ≡ q.1) × (over (walk q.0 f).place ≡ false) × Heard l (walk q.0 f).place
+
+abbrev pub heard_to : List Question → Place → Place
+heard_to [] f = f
+heard_to (q ∷ l) f = heard_to l (walk q.0 f).place
+
+abbrev ask_all : List Question → Tree (List Ready)
+ask_all [] = done []
+ask_all (q ∷ l) = bind q.0 (λ (v : Ready). bind (ask_all l) (λ (vs : List Ready). done (v ∷ vs)))
+
+abbrev answers : List Question → List Ready
+answers [] = []
+answers (q ∷ l) = q.1 ∷ answers l
+
+all-lead : (l : List Question) → Answered l → Leads (ask_all l) (answers l)
+all-lead [] h = leads-done {A = List Ready} []
+all-lead (q ∷ l) h =
+    leads-bind q.0 (λ (v : Ready). bind (ask_all l) (λ (vs : List Ready). done (v ∷ vs))) q.1 (q.1 ∷ answers l) h.0
+      (leads-bind (ask_all l) (λ (vs : List Ready). done (q.1 ∷ vs)) (answers l) (q.1 ∷ answers l) (all-lead l h.1) (leads-done {A = List Ready} (q.1 ∷ answers l)))
+
+heard-so : (l : List Question) (f : Place) → f.pos ≤ FULL → over (walk (ask_all l) f).place ≡ false → (walk (ask_all l) f).value ≡ answers l → Heard l f
+unfolding walk
+heard-so [] f m fine is = tt
+heard-so (q ∷ l) f m fine is =
+    let next : Ready → Tree (List Ready) = λ v. bind (ask_all l) (λ (vs : List Ready). done (v ∷ vs)) in
+    let r = walk q.0 f in
+    let s = walk (ask_all l) r.place in
+    let all : walk (ask_all (q ∷ l)) f ≡ record { value = r.value ∷ s.value; place = s.place } = walk-bind q.0 next f ∙ walk-bind (ask_all l) (λ (vs : List Ready). done (r.value ∷ vs)) r.place in
+    let both : r.value ∷ s.value ≡ q.1 ∷ answers l = sym (ap {B = List Ready} (λ (r : Read (List Ready)). r.value) all) ∙ is in
+    (cc both, not-before q.0 next f m fine, heard-so l r.place (stays-below q.0 f m) (sym (ap {B = Bool} (λ (r : Read (List Ready)). over r.place) all) ∙ fine) (cc both))
+
+pub came : {A : Type 0} (r : Read A) (v : A) → ended_so r ≡ Some v → (over r.place ≡ false) × (r.value ≡ v)
+came r v e = go (over r.place) refl e
+  where
+    go : (b : Bool) → over r.place ≡ b → cond b None (Some r.value) ≡ Some v → (over r.place ≡ false) × (r.value ≡ v)
+    go true is e = absurd cc
+    go false is e = (is, cc)
+
+-- If each question can be answered so by itself, some notes answer all of them.
+pub heard : (l : List Question) → Answered l → (notes : List ℕ) × Heard l (start notes)
+heard l h =
+    let a = all-lead l h in
+    let notes = written (ask_all l) a.0 in let back = came (walk (ask_all l) (start notes)) (answers l) (there-and-back (ask_all l) a.0 (answers l) a.1) in (notes, heard-so l (start notes) omega back.0 back.1)

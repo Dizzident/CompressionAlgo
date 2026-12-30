@@ -5,11 +5,13 @@ or the C compiler or libzstd is missing.
 """
 
 import base64
+import bz2
 import lzma
 import math
 import io
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -108,13 +110,17 @@ int main(void) {
 
 def test_both_sides_know_the_same_when_threads_go_on(tmp_path):
     """Each thread goes on from what the first part of long data has taught. The packer learned the last byte of that part a little later than the one who restores, after a table of matches
-    had been copied to a larger one. So the two tables differed in a few places, and 3 of 1,000 pieces over 2 MB couldn't be restored. The port to Rattle found it."""
+    had been copied to a larger one. So the two tables differed in a few places, and 3 of 1,000 pieces over 2 MB couldn't be restored. The port to Rattle found it.
+    What the packer finds out and then doesn't use has to be gone as well: later it left behind what ends a row, where it had decided against the numbers near to the last ones.
+    The two lists of contexts for pictures weren't tried here at first."""
     if not (FAST / "lib/libsais/src/libsais.c").exists() or not shutil.which("cc"):
         pytest.skip("libsais not fetched (fast/fetch.sh) or no C compiler")
     subprocess.run(["cc", "-O2", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", "-w", f"-I{FAST}", f"-I{FAST}/lib/libsais/include", str(Path(__file__).with_name("parts.c")),
                     str(FAST / "lib/libsais/src/libsais.c"), "-o", str(tmp_path / "parts"), "-lzstd", "-lm"], check=True)
     compared = subprocess.run([tmp_path / "parts", "40"], capture_output=True, text=True, timeout=600)
-    assert compared.stdout.splitlines()[-1] == "200 pieces, 0 lost, 0 tables differ", compared.stdout
+    on, last = compared.stdout.splitlines()[-2:]
+    assert last == "420 pieces, 0 lost, 0 tables differ", compared.stdout
+    assert min(int(x) for x in re.findall(r" (\d+)(?:,|$)", on)) > 0, on         # each part that a text can switch on was
 
 
 def test_threads_judge_a_damaged_file_alike(binary, tmp_path):
@@ -155,6 +161,43 @@ def noise_with(repeats: list[tuple[int, int, int]], n: int) -> bytes:
         for i in range(at, min(n, at + length)):
             out[i] = out[i - back]
     return bytes(out)
+
+
+def test_finds_that_are_thrown_away_take_no_time(binary, tmp_path):
+    """Path 24: codes that end behind the next table are the rest of the tables. For each of up to 300 such finds in a row, the steps were searched for in 128 KB before it was thrown away: 14 s for this 1.1 MB. Found by the forge."""
+    data = forge.make(6100, 286, "copied")
+    assert zlib.crc32(data) == 3409210218, "the forge gives another file now, so this one has to be found anew"
+    (tmp_path / "in").write_bytes(data)
+    ask = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime)"
+    took = subprocess.run([sys.executable, "-c", ask, binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, text=True, timeout=300, env={**os.environ, "OMP_NUM_THREADS": "1"}).stdout
+    assert float(took) < 5
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=120)
+    assert (tmp_path / "back").read_bytes() == data
+
+
+@pytest.mark.parametrize("step, folded, most", [(8, False, 0.54), (20, False, 0.72), (8, True, 0.55), (20, True, 0.72)])
+@pytest.mark.parametrize("n", [50_000, 1_000_000])
+def test_signals_through_all_values(binary, tmp_path, step, folded, most, n):
+    """A signal that wanders through all values has each as often as the others, and holds no repeats. So it passed for noise and was stored, though each byte is near the one before."""
+    walk = np.cumsum(np.random.default_rng(step).integers(-step, step + 1, n))
+    if folded: walk = np.where(walk % 510 > 254, 509 - walk % 510, walk % 510)
+    data = walk.astype(np.uint8).tobytes()
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=120)
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=120)
+    assert (tmp_path / "back").read_bytes() == data
+    assert (tmp_path / "packed").stat().st_size < n * (most if n > 100_000 else most + 0.05)
+
+
+def test_little_that_holds_much_takes_no_time(binary, tmp_path):
+    """Path 28: a few hundred bytes of bzip2 may hold 180 MB. To pack all of that took 16 s, and could only save those bytes. Here it was 8 s."""
+    data = np.random.default_rng(3).bytes(250_000) + b"".join(bz2.compress(bytes([k]) * 40_000_000) + b"between" for k in range(4)) + np.random.default_rng(4).bytes(250_000)
+    (tmp_path / "in").write_bytes(data)
+    ask = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime)"
+    took = subprocess.run([sys.executable, "-c", ask, binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, text=True, timeout=300, env={**os.environ, "OMP_NUM_THREADS": "1"}).stdout
+    assert float(took) < 3
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=120)
+    assert (tmp_path / "back").read_bytes() == data
 
 
 @pytest.mark.parametrize("repeats, n", [
@@ -475,59 +518,24 @@ def in_pieces(stream: bytes, sizes, mark: bytes = b"DATA", between: int = 8) -> 
     return bytes(out) + b"the end of it"
 
 
-def lzw(pixels: bytes, bits: int, block: int, fresh: int, spare: bool) -> bytes:
-    """LZW as small pictures have it: the symbol size, blocks with their lengths, and a 0."""
-    clear, acc, fill, data = 1 << bits, 0, 0, bytearray()
-
-    def put(code, width):
-        nonlocal acc, fill
-        acc |= code << fill
-        fill += width
-        while fill >= 8:
-            data.append(acc & 255)
-            acc >>= 8
-            fill -= 8
-
-    table, width, size, codes = {}, bits + 1, clear + 2, 0
-    put(clear, width)
-    prefix = pixels[:1]
-    code = lambda p: p[0] if len(p) == 1 else table[p]
-    for i in range(1, len(pixels) + 1):
-        grown = prefix + pixels[i : i + 1]
-        if i < len(pixels) and grown in table:
-            prefix = grown
-            continue
-        put(code(prefix), width)
-        codes += 1
-        if size == 1 << width and width < 12:
-            width += 1
-        if i == len(pixels):
-            break
-        if size < 4096:
-            table[grown] = size
-        if size <= 4096:
-            size += 1
-        prefix = pixels[i : i + 1]
-        if codes == fresh:
-            put(clear, width)
-            table, width, size, codes = {}, bits + 1, clear + 2, 0
-    put(clear + 1, width)
-    if fill:
-        data.append(acc & 255)
-    if spare:
-        data.append(0)
-    blocks = b"".join(bytes([len(data[i : i + block])]) + data[i : i + block] for i in range(0, len(data), block))
-    return bytes([bits]) + blocks + b"\0"
-
-
 def pictures() -> bytes:
     rng = np.random.default_rng(16)
     out = bytearray()
     for i, (block, fresh, spare) in enumerate([(255, 3839, False), (254, 3837, True), (255, 100, False), (200, 10**9, True)]):
         y, x = np.mgrid[0:120, 0:200]
         px = ((x // 9 + y // 7 + rng.integers(0, 2, x.shape)) % 40).astype(np.uint8).tobytes()
-        out += b"picture %d," % i + lzw(px, 6 + i % 3, block, fresh, spare) + b";"
+        out += b"picture %d," % i + forge.lzw(px, 6 + i % 3, block, fresh, spare) + b";"
     return bytes(out)
+
+
+def solids(n: int, seed: int = 5) -> bytes:
+    """Like a file of a drawing program: all coordinates are new, but each kind of line names them again after the same number of words."""
+    rng, out = random.Random(seed), []
+    for _ in range(n):
+        a, b, c, d = (f"{rng.randrange(100)}.{rng.randrange(100_000):05d}" for _ in range(4))
+        out.append((f"POINT({a},{b},{c}) LINE({b},{a},{c}) END({c},{b})\n", f"ARC({a},{d}) FACE({d},{a},{b},{b},{d})\n", f"EDGE({a},{b}) LOOP({a};{b};{c};{a}) SIDE({c})\n",
+                    f"PLANE({d}) AXIS({c},{d},{a}) TURN({a},{c})\n")[rng.randrange(4)])
+    return "".join(out).encode()
 
 
 def relative_fields(n: int, mark: int, size: int, order: str) -> bytes:
@@ -587,10 +595,75 @@ CASES["picture, almost nothing in it"] = zlib.compress(as_differences(np.repeat(
 CASES["pictures, several"] = b"".join(zlib.compress(as_differences(drawing(r, w, c, seed=r), c, EVERY_WAY), 6) + b"next" for r, w, c in ((120, 200, 3), (90, 200, 3), (100, 128, 4), (64, 300, 1)))
 CASES["text in pieces"] = in_pieces(zlib.compress(CASES["text"] + CASES["csv numbers"], 6), [3000])
 CASES["pieces of nothing"] = in_pieces(random.Random(8).randbytes(60_000), [4096])
-def cosines(rows: int, across: int, kind: int = 0, every: int = 0, seed: int = 5, grain: float = 3, least: int = 3, fill: int = 1, lists: int = 2, cut: int = 0, **how) -> bytes:
+def colored(rows: int, width: int, count: int, pix: int, empty: int = 0) -> np.ndarray:
+    """A soft picture with some grain, in `count` steps that have colors of `pix` bytes in any order, or as numbers of 16 bits (pix = 0). The first rows may be empty."""
+    g = np.random.default_rng(5)
+    y, x = np.mgrid[:rows, :width]
+    v = np.sin(x / 37 + np.sin(y / 23)) + np.cos(y / 31 - x / 90) + g.normal(0, 0.012, (rows, width))
+    steps = ((v - v.min()) / (np.ptp(v) + 1e-9) * (count - 1)).astype(int)
+    steps[:empty] = 0
+    if not pix: return steps.astype("<u2")
+    table = g.permutation(256)[:count, None].astype(np.uint8) if pix == 1 else g.integers(0, 256, (count, pix), dtype=np.uint8)
+    if pix == 4: table[:, 3] = 255
+    return table[steps].reshape(rows, -1)
+
+
+def drawn(rows: int, width: int, pix: int, seed: int = 7) -> np.ndarray:
+    """A window as programs draw it: a plain ground, boxes with borders, discs, and lines of text from an alphabet of 30 letters. The edges are soft. With pix = 1 each color is its number."""
+    g = np.random.default_rng(seed)
+    v = np.zeros((rows, width))
+    y, x = np.mgrid[:rows, :width]
+    letters = g.random((30, 9, 6)) * (g.random((30, 9, 6)) < 0.45)
+    for _ in range(max(3, rows * width // 9000)):
+        a, b, h, w = int(g.integers(0, rows)), int(g.integers(0, width)), int(g.integers(12, 90)), int(g.integers(30, 260))
+        shade = int(g.integers(1, 6)) / 8
+        v[a:a + h, b:b + w] = shade + 0.1
+        v[a + 1:a + h - 1, b + 1:b + w - 1] = shade
+        for top in range(a + 3, min(a + h, rows) - 12, 13):
+            for left in range(b + 4, min(b + w, width) - 8, 7):
+                if g.random() < 0.8: v[top:top + 9, left:left + 6] = np.maximum(shade, letters[int(g.integers(0, 30))])
+    for _ in range(max(1, rows * width // 40000)):
+        r, a, b = g.uniform(5, 40), g.uniform(0, rows), g.uniform(0, width)
+        part = np.clip(r - np.hypot(y - a, x - b), 0, 1)
+        v = v * (1 - part) + part * int(g.integers(1, 8)) / 8
+    steps = np.clip(v * 255, 0, 255).astype(np.uint8)
+    if pix == 1: return g.permutation(256).astype(np.uint8)[steps // 6]
+    out = np.stack([steps, 255 - steps // 2, steps // 3 + 60, np.full_like(steps, 255)][:pix], axis=-1)
+    return out.reshape(rows, -1)
+
+
+def mixed_with(source: bytes, share: float, n: int = 150_000, seed: int = 3) -> bytes:
+    """Stretches of a text, each followed by some bytes of noise and a number: no text any more, but best told by what tells of text."""
+    r, out, at = random.Random(seed), bytearray(), 0
+    while len(out) < n:
+        k = r.randrange(200, 3000)
+        out += source[at:at + k] + r.randbytes(int(k * share)) + bytes([0, r.randrange(256), 0, r.randrange(256)])
+        at += k
+    return bytes(out)
+
+
+def end_and_block() -> bytes:
+    """A block of bzip2 that ends on a whole byte, without what a stream begins with; the mark of a stream's end; and where its sum would be, the next block. The packer took the start of that for the sum."""
+    end = bytes.fromhex("177245385090")
+    for k in range(1, 400):
+        packed = bz2.compress(b"What a stream of bzip2 ends with is no whole number of bytes long, mostly. " * 3 + bytes(range(k % 200)))
+        if (at := packed.find(end)) > 0:
+            return packed[4:at] + end + packed[4:at]
+    raise AssertionError("no block ends on a whole byte")
+
+
+def under_noise(pix: int) -> bytes:
+    """Colors in rising order, but noise in the first 31 rows, which look like a header of 62 KB. That was longer than the windows on which the numbered colors are tried, and memory was written past its end."""
+    steps, k = colored(700, 1000, 900, 0).astype(int), np.arange(900)
+    steps[:31] = np.random.default_rng(3).integers(0, 900, (31, 1000))
+    table = np.stack([k * 7 & 255, k >> 4 & 255, k >> 8] + [k * 0 + 255] * (pix == 4), 1).astype(np.uint8)
+    return table[steps].tobytes()
+
+
+def cosines(rows: int, across: int, kind: int = 0, every: int = 0, seed: int = 5, grain: float = 3, least: int = 3, fill: int = 1, lists: int = 2, cut: int = 0, draw=None, **how) -> bytes:
     """A picture as cameras store them: blocks of cosines, rounded to steps, in Huffman codes. `rows` and `across` count its groups of blocks."""
-    group = forge.GROUPS[kind]
-    planes = [drawing(8 * rows * (group[1] if not k else 1), 8 * across * (group[0] if not k else 1), 1, grain, seed + k).astype(float) for k in range(max(group[2]) + 1)]
+    group, draw = forge.GROUPS[kind], draw or drawing
+    planes = [draw(8 * rows * (group[1] if k in (0, 3) else 1), 8 * across * (group[0] if k in (0, 3) else 1), 1, grain, seed + k).astype(float) for k in range(max(group[2]) + 1)]
     rough = np.add.outer(np.arange(8), np.arange(8)).ravel()[forge.ORDER]
     steps = np.array([least + 2 * rough, least + 1 + 4 * rough])
     blocks = forge.cosine_blocks(planes, group, steps)
@@ -598,7 +671,24 @@ def cosines(rows: int, across: int, kind: int = 0, every: int = 0, seed: int = 5
     return forge.with_tables(tables, codes, steps[:lists], **how)
 
 
+def planned(ink: float = 20, copies: int = 1):
+    """In place of drawing(): a plan with lines, frames and letters in two tones, of which a part comes `copies` times below itself."""
+    def draw(rows: int, wide: int, deep: int, grain: float, seed: int) -> np.ndarray:
+        letters = np.random.default_rng(9).random((20, 9, 6)) < 0.4
+        part = rows // copies // 8 * 8
+        return np.tile(np.clip(forge.plan(None, part, wide, 240, ink, letters, 0, seed), 0, 255).astype(np.uint8), (copies + 1, 1))[:rows]
+    return draw
+
+
 CASES["cosines"] = cosines(20, 24)
+CASES["cosines, a plan"] = cosines(40, 50, 4, draw=planned())
+CASES["cosines, a plan in colors"] = cosines(24, 36, 0, draw=planned(90))
+CASES["cosines, a plan without its steps"] = cosines(40, 50, 4, draw=planned(), lists=0)
+CASES["cosines, a plan with parts that come again"] = cosines(48, 50, 4, draw=planned(copies=4))
+CASES["cosines, four colors"] = cosines(24, 30, 7)
+CASES["cosines, four colors, two half as fine"] = cosines(16, 20, 8) + cosines(20, 24)      # the second one was missed too, since the first took all of the time there is for looking
+CASES["cosines, four colors, one pair of tables"] = cosines(24, 30, 9)
+CASES["cosines, a plan in four colors"] = cosines(24, 30, 8, draw=planned())
 CASES["cosines, colors as fine"] = cosines(24, 30, 1)
 CASES["cosines, colors half as wide"] = cosines(24, 30, 2, fill=0)
 CASES["cosines, colors half as high"] = cosines(24, 30, 3, seed=6)
@@ -648,8 +738,55 @@ CASES["cosines in passes, damaged"] = (lambda d: d[:-3000] + b"\xff\xff\xff" + d
 CASES["cosines in passes, twice"] = in_passes(20, 24) + b"the same again" + in_passes(20, 24) + cosines(18, 24, seed=9)
 CASES["cosines in passes, in several bands"] = in_passes(60, 60, 1, grain=9, least=1)
 CASES["cosines in passes, very small"] = in_passes(6, 6) + in_passes(3, 12, 1)
+
+
+def written(g, wide: int, high: int, lines: int = 0) -> np.ndarray:
+    """A page of made-up letters as a scanner sees it: strokes 3 points thick, with rough edges. Without lines: one letter."""
+    page = np.zeros((high, wide), bool)
+    letters = [np.kron(g.random((5, 4)) < 0.5, np.ones((5, 4), bool)) for _ in range(20)]
+    for y in range(4, high - 28, 36) if lines else [2]:
+        for x in range(4, wide - 20, 20) if lines else [2]:
+            if g.random() < 0.8:
+                part = page[y:y + 25, x:x + 16]
+                part |= letters[int(g.integers(0, 20))][:part.shape[0], :part.shape[1]]
+    edge = page ^ np.roll(page, 1, 0) | page ^ np.roll(page, 1, 1)
+    return page ^ (edge & (g.random(page.shape) < 0.15))
+
+
+def as_bytes(bits: str) -> bytes:
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+def scan_pages(count: int, wide: int, high: int, ahead: bool = False, packed: bool = True, end: bool = True, seed: int = 3, margin: int = 0) -> bytes:
+    """A document with scanned pages, or with scanned letters if they are small, packed as a fax or not."""
+    g, out = np.random.default_rng(seed), b"%PDF, or something like it\n"
+    for k in range(count):
+        points = written(g, wide + (0 if wide > 100 else int(g.integers(0, 30))), high, wide > 100)
+        points = np.pad(points, ((0, 0), (0, margin)))
+        data = as_bytes(forge.fax(points, ahead, end)) if packed else np.packbits(~points, axis=1).tobytes()
+        out += b"%d 0 obj << /Length %d /Width %d /Height %d /K -1 >>\nstream\n" % (k + 7, len(data), points.shape[1], points.shape[0]) + data + b"\nendstream\nendobj\n"
+    return out
+
+
+CASES["fax"] = scan_pages(2, 600, 400)
+CASES["fax, runs written at once"] = scan_pages(3, 500, 300, True)
+CASES["fax, without a mark at the end"] = scan_pages(2, 600, 300, end=False)
+CASES["fax, small"] = scan_pages(60, 20, 30) + scan_pages(60, 20, 30, True)
+CASES["fax, cut off"] = scan_pages(2, 600, 400)[:-2000]
+CASES["fax, damaged"] = (lambda d: d[:-2500] + b"\xff\xff\xff" + d[-2497:])(scan_pages(2, 600, 400))
+CASES["fax, twice"] = scan_pages(1, 600, 400) * 2 + scan_pages(1, 600, 400, seed=9)
+CASES["fax, wide runs"] = scan_pages(1, 9000, 40)
+CASES["fax, of nothing"] = b"40 empty rows of 1200 and as many of 3 points\n" + as_bytes(forge.fax(np.zeros((40, 1200), bool))) + b"\nor of black ones, 40 of 1200\n" + as_bytes(forge.fax(np.ones((40, 1200), bool))) + b"\n" + scan_pages(1, 600, 200)
+CASES["fax, strips without a word between them"] = b"rows of 600 points, in strips of 64:\n" + b"".join(as_bytes(forge.fax(written(np.random.default_rng(k), 600, 64, 1))) for k in range(9)) + b"\nthat was all\n"
+CASES["fax, last byte filled with ones"] = (lambda d: b"600 by 400 points\n" + int(d + "1" * (-len(d) % 8), 2).to_bytes((len(d) + 7) // 8, "big") + b"\nthat was all\n")(forge.fax(written(np.random.default_rng(4), 600, 400, 1)))
+CASES["rows of bits in text"] = scan_pages(200, 20, 30, packed=False)
+CASES["rows of bits in text, and faxes"] = scan_pages(90, 20, 30, packed=False) + scan_pages(90, 20, 30)
+CASES["rows of bits in text, within a stream"] = b"PK" + zlib.compress(scan_pages(200, 20, 30, packed=False), 6) + b"and more"
+CASES["scanned, made up"] = forge.make(51, 134, "scanned")      # one of its faxes has a run of no length within a row, which nobody writes, and it came back without
 CASES["relative fields"] = relative_fields(20_000, 0xC3, 4, "little")
 CASES["relative fields, high byte first"] = relative_fields(20_000, 0x11, 4, "big")
+CASES["words as far back as before"] = solids(2_000)
 def spaced_lines(n: int) -> bytes:
     """Words with the space between them written as a number, the same all along a line."""
     rng = random.Random(18)
@@ -1051,6 +1188,21 @@ CASES["deflated and stored"] = archive([6, 0, 6, 0])
 CASES["deflated twice"] = archive([6]) + deflate(archive([6, 9]) * 2, 6) + b"end"
 CASES["deflated, cut"] = archive([6, 6])[:-9000]
 CASES["deflated, damaged"] = archive([6])[:9000] + b"?" + archive([6])[9001:]
+CASES["colors, 3 bytes behind a header"] = b"P6 700 300 " + colored(300, 700, 900, 3).tobytes() + b"end"
+CASES["colors, 4 bytes"] = colored(300, 700, 400, 4).tobytes()
+CASES["colors, 1 byte"] = colored(1100, 1000, 200, 1).tobytes()
+CASES["colors, few of 3 bytes"] = colored(200, 300, 40, 3).tobytes()
+CASES["bzip2, an end and then a block"] = end_and_block()
+CASES["drawn, numbers of colors"] = drawn(300, 611, 1).tobytes()
+CASES["numbers as text between noise"] = mixed_with(csv_numbers(9000), 0.02)
+CASES["drawn, 3 bytes"] = drawn(260, 419, 3).tobytes()
+CASES["drawn, 4 bytes"] = drawn(260, 407, 4).tobytes()
+CASES["drawn, small"] = drawn(70, 150, 1).tobytes()
+CASES["drawn, behind a header"] = bytes(range(77)) + drawn(200, 500, 3).tobytes() + b"end"
+CASES["drawn, wide rows"] = drawn(24, 16384, 4).tobytes()       # the longest rows there are
+CASES["drawn, wider rows"] = drawn(24, 16385, 4).tobytes()
+CASES["colors, under rows of noise"], CASES["colors, under rows of noise, 4 bytes"] = under_noise(3), under_noise(4)
+CASES["colors, in packed rows"] = zlib.compress(b"".join(b"\0" + r.tobytes() for r in colored(300, 700, 900, 3, 100)), 6)
 CASES["lzw pictures"] = pictures()
 
 
@@ -1193,6 +1345,8 @@ def spelled(form: str, count: int = 12, size: int = 5000) -> bytes:
 SPELLED = ["base64", "base64 in lines", "base64 with a margin", "base64 without an end", "hex", "large hex in lines", "list", "list in lines", "escapes", "in itself"]
 for _kind in SPELLED:
     CASES[f"spelled, {_kind}"] = spelled(_kind)
+CASES["a packed picture in text"] = sentences(400_000).encode() + zlib.compress(b"".join(b"\0" + r.tobytes() for r in colored(60, 100, 90, 3)), 9) + sentences(3000).encode()
+CASES["a packed picture in text in a stream"] = b"PK" + zlib.compress(CASES["a packed picture in text"], 6)
 CASES["spelled, short"], CASES["spelled, many short"] = spelled("base64", 1, 150), spelled("base64", 300, 100)
 CASES["spelled, damaged"] = (lambda d: d[:9000] + b"?" + d[9001:30000] + d[30001:])(spelled("base64 in lines"))
 CASES["spelled, not: protein"] = b"".join(b">P%05d\n" % i + b"".join(bytes(np.random.default_rng(i * 40 + k).choice(np.frombuffer(b"ACDEFGHIKLMNPQRSTVWY", np.uint8), 60)) + b"\n" for k in range(9)) for i in range(150))
@@ -1233,9 +1387,38 @@ TWO_BYTES = ["text", "text at an odd place", "another alphabet", "some other sig
 for _kind in TWO_BYTES:
     CASES[f"two bytes, {_kind}"], CASES[f"two bytes, {_kind}, high byte first"] = two_bytes(_kind), two_bytes(_kind, "utf-16-be")
 CASES["two bytes, short"], CASES["two bytes, cut"] = two_bytes("text")[:300], two_bytes("text")[:50_001]
+# In a stream that is opened first, as pages and drawings are stored: a level deeper
+ZIPPED = ["spelled, base64", "spelled, base64 in lines", "spelled, in itself", "two bytes, text, high byte first", "two bytes, strings"]
+for _kind in ZIPPED:
+    CASES[f"zipped, {_kind}"] = zlib.compress(CASES[_kind], 6)
+CASES["zipped, a zipped file spelled in a page"] = zlib.compress(b"<svg><image href='data:image/x;base64," + base64.b64encode(zlib.compress(CASES["spelled, base64"], 9)) + b"'/></svg>\n", 6)
+
+
+def sorted_streams(form: str) -> tuple[bytes, bytes]:
+    """Streams of bzip2, and the text in them."""
+    rng, g = random.Random(8), np.random.default_rng(8)
+    t = b"\n".join(b"%d %s %s" % (k * 7, rng.choice([b"opened", b"closed", b"moved"]), rng.randbytes(3).hex().encode()) for k in range(18_000))
+    one = lambda text, level=9: bz2.compress(text, level)
+    return {"one block": lambda: (one(t), t), "blocks of 100 KB": lambda: (one(t, 1), t), "two": lambda: (one(t[:200_000]) + b"between" + one(t[200_000:], 1), t),
+            "from its middle": lambda: (one(t, 1)[9_999:], t[100_000:]), "without its end": lambda: (one(t, 1)[:-9_999], t[:300_000]), "one bit is wrong": lambda: (damaged(one(t, 1), 40_000), t),
+            "by another packer": lambda: (forge.own_stream(g, t[:20_000]), t[:20_000]), "zeros": lambda: (one(bytes(3_000_000) + t[:50_000]), bytes(3_000_000) + t[:50_000]),
+            "it repeats as a whole": lambda: (one(b"abcabd" * 3000) + one(t[:60_000]), t[:60_000]), "noise": lambda: (one(g.bytes(60_000)) + one(t[:60_000]), g.bytes(60_000) + t[:60_000]),
+            "in a table": lambda: (table[:40_000] + one(t) + table[40_000:80_000], t)}[form]()
+
+
+def damaged(data: bytes, at: int) -> bytes:
+    return data[:at] + bytes([data[at] ^ 4]) + data[at + 1:]
+
+
+table = b"".join(struct.pack("<IHH", i * 24 + i * i % 19, i % 40, 1 << i % 5) for i in range(10_000))
+SORTED = ["one block", "blocks of 100 KB", "two", "from its middle", "without its end", "one bit is wrong", "by another packer", "zeros", "it repeats as a whole", "noise", "in a table"]
+for _kind in SORTED:
+    CASES[f"sorted, {_kind}"] = sorted_streams(_kind)[0]
 CASES["calls, first a head"] = b"head of 10" + calls("thumb", 50_001)
 
 MOST = {
+    "drawn, numbers of colors": 0.04, "drawn, 3 bytes": 0.016, "drawn, 4 bytes": 0.012, "drawn, small": 0.107,      # 0.054, 0.0188, 0.0143 and 0.1185 without the neighbors of pixels
+    "numbers as text between noise": 0.15,      # 0.169 where two windows had to choose between sorting and last bytes
     "tables": 0.148, "tables, short": 0.15, "tables, wide": 0.13, "pairs and tables": 0.37,      # 0.169, 0.176, 0.173 and 0.475 with contexts for text
     "columns that add up": 0.12, "columns that add up, short": 0.17, "columns of series": 0.085,      # 0.126, 0.191 and 0.091 without forecast.h
     "rounded twice, <i2": 0.305, "rounded twice, >i2": 0.305, "rounded twice, >i4": 0.152, "rounded twice, <f4": 0.152, "rounded twice, <f8": 0.077,
@@ -1245,6 +1428,9 @@ MOST = {
     "samples of 12 bits": 0.26,      # 0.332 while it was taken for text
     "prose, 3 KB": 0.38, "prose, 20 KB": 0.315, "wrapped, 20 KB": 0.325, "csv, 3 KB": 0.14, "csv, 20 KB": 0.104, "code, 20 KB": 0.26, "code, 48 KB": 0.23,
     "zeros, then code": 0.31,
+    "cosines, a plan": 0.32, "cosines, a plan in colors": 0.26, "cosines, a plan without its steps": 0.35, "cosines, a plan in four colors": 0.28,      # 0.46, 0.38, 0.45 and 0.49 without drawn.h
+    "cosines, a plan with parts that come again": 0.2,      # 0.44 without it, and 0.23 if blocks aren't copied
+    "cosines, four colors": 0.7, "cosines, four colors, two half as fine": 0.65,      # 0.96 and 0.77 when only three were known
     "cosines in passes, starts that nearly fit": 0.60,      # 0.89 while the first start was taken that fits the first passes
     "values, sums": 0.096, "values, sums, short": 0.122,      # 0.110 and 0.131 without arith.h
     "values, table": 0.118, "values, log": 0.06, "values, json": 0.06, "values, floats": 0.17, "values, floats, short": 0.18,
@@ -1404,6 +1590,76 @@ int main(void) {
     assert subprocess.run([str(tmp_path / "close")], timeout=60).returncode == 0
 
 
+def test_a_sure_answer_between_close_bounds(tmp_path):
+    """A sure answer leaves the other one less than a 1,800th of the range. Where the bounds are closer than 2^24, that was nothing at all, and the other answer couldn't be told."""
+    source = tmp_path / "sure.c"
+    source.write_text("""
+#include "coder.h"
+int main(void) {
+    uint64_t seed = 12345;
+    for (int t = 0; t < 100000; t++) {
+        uint32_t p[24]; int bit[24], sure[24]; Coder c, d;
+        #define RND() (seed = seed * 6364136223846793005ull + 1442695040888963407ull, seed >> 33)
+        const uint64_t top = (RND() & 0xffff) + 1, x1 = (top << 32) - 1 - (RND() >> (RND() % 31)), x2 = (top << 32) + (RND() >> (RND() % 31));
+        coder_init_enc(&c, 256);
+        c.x1 = x1; c.x2 = x2;
+        for (int i = 0; i < 24; i++) {
+            sure[i] = RND() & 1; bit[i] = RND() % 3 != 0; p[i] = 1 + (uint32_t)(RND() % (sure[i] ? 9300 : 4095));
+            if (sure[i]) code_sure(&c, bit[i], p[i]); else code(&c, bit[i], (int)p[i]);
+        }
+        const int64_t n = coder_finish(&c);
+        coder_init_dec(&d, c.out, n);
+        d.x1 = x1; d.x2 = x2;
+        for (int i = 0; i < 24; i++) if ((sure[i] ? code_sure(&d, 0, p[i]) : code(&d, 0, (int)p[i])) != bit[i]) return 1;
+        free(c.out);
+    }
+    return 0;
+}""")
+    if not shutil.which("cc"):
+        pytest.skip("no C compiler")
+    subprocess.run(["cc", "-O1", f"-I{FAST}", str(source), "-o", str(tmp_path / "sure"), "-lm"], check=True, capture_output=True)
+    assert subprocess.run([str(tmp_path / "sure")], timeout=60).returncode == 0
+
+
+def packed_size(binary, tmp_path, data: bytes, threads: int = 1) -> int:
+    """What it takes, after it has come back whole."""
+    src, packed, back = tmp_path / "in", tmp_path / "packed", tmp_path / "back"
+    src.write_bytes(data)
+    for way, a, b in (("c", src, packed), ("d", packed, back)):
+        subprocess.run([str(binary), way, str(a), str(b)], check=True, capture_output=True, timeout=60, env=dict(os.environ, OMP_NUM_THREADS=str(threads)))
+    assert back.read_bytes() == data
+    return packed.stat().st_size
+
+
+@pytest.mark.parametrize("seed,fixed,count,most", [(4, 3000, 1500, 5700), (5, 1000, 3000, 8500)])
+def test_records_that_differ_in_one_number(binary, tmp_path, seed, fixed, count, most):
+    """A match breaks at the same field of each record. Its 6 digits are 20 bits of news, and nothing else is: at first the break itself cost 10 more, and each megabyte of what is all but certain 88 bytes."""
+    rng = np.random.default_rng(seed)
+    words = [bytes(rng.integers(97, 123, int(k)).astype(np.uint8)) for k in rng.integers(2, 9, 400)]
+    text = b" ".join(words[i] for i in rng.integers(0, 400, fixed // 6))
+    half = len(text) // 2
+    data = b"".join(b"<r>" + text[:half] + b"<id>%06d</id>" % rng.integers(0, 10**6) + text[half:] + b"</r>\n" for _ in range(count))
+    assert packed_size(binary, tmp_path, data) < most
+
+
+@pytest.mark.parametrize("n,at,step", [(126838, 68454, 5), (24547, 10801, 5), (44210, 13500, 5), (60000, 24000, 7), (90000, 50000, 3)])
+@pytest.mark.parametrize("seed", range(4))
+def test_rows_that_move_by_a_byte(binary, tmp_path, n, at, step, seed):
+    """Numbers that go on after a few letters stand at other places then. The windows of the trial see whole numbers, so the plan for numbers was taken for all, and that took up to 6 times as much."""
+    rng = np.random.default_rng(100 * seed + step)
+    steps = rng.integers(-step, step + 1, 5)
+    first, rest = (np.cumsum(rng.choice(steps, m)).astype("<i4").tobytes() for m in (at, n - at))
+    apart = packed_size(binary, tmp_path, first) + packed_size(binary, tmp_path, rest)
+    assert packed_size(binary, tmp_path, first + b"and so on"[: 1 + 2 * seed] + rest) < 1.5 * apart + 200
+
+
+@pytest.mark.parametrize("first,again", [(20, 9), (25, 6), (17, 5)])
+def test_noise_that_comes_again_after_long(binary, tmp_path, first, again):
+    """What nothing foretells but its repeat, far back in the same block: the table of places held no more than the last 17 MiB."""
+    data = np.random.default_rng(first).integers(0, 256, first << 20, np.uint8).tobytes()
+    assert packed_size(binary, tmp_path, data + data[: again << 20], threads=4) < len(data) + 1000
+
+
 def test_damage_is_noticed(binary, tmp_path):
     """The stream has a checksum, so the decoder never hands out wrong bytes as if they were right."""
     data = CASES["text"]
@@ -1469,6 +1725,200 @@ def test_parts(binary, parted_binary, tmp_path, name):
         assert back.read_bytes() == data
 
 
+@pytest.mark.parametrize("n, most", [(400, 4_750), (3_000, 31_000), (60_000, 590_000)])
+def test_words_that_stand_as_far_back_as_before(binary, other_binary, tmp_path, n, most):
+    """Path 4: a word is foretold by how many words ago it last stood, as these numbers repeat where the words are new. Without that, 3,000 lines took 32,985 bytes. The longest is packed in parts."""
+    data = solids(n)
+    (tmp_path / "in").write_bytes(data)
+    for threads in (1, 8):
+        assert not on(threads, binary, "c", tmp_path / "in", tmp_path / "packed")
+        assert (tmp_path / "packed").stat().st_size < most
+        assert not on(threads, other_binary, "c", tmp_path / "in", tmp_path / "other")
+        for packed in ("packed", "other"):
+            for by, back in ((binary, 1), (other_binary, 3)):
+                assert not on(back, by, "d", tmp_path / packed, tmp_path / "back")
+                assert (tmp_path / "back").read_bytes() == data, (threads, packed, back)
+
+
+def census(rows: int, kind: str, seed: int = 5) -> bytes:
+    """Lines of 48 counts, and 24 more that follow from them: each the difference of two that stand far before it, or a balance: the last
+    row's and a count of this one. kind "none": without those 24."""
+    draw = np.random.default_rng(seed)
+    base = draw.integers(10_000, 90_000, (rows, 24))
+    less = (base * draw.uniform(0.1, 0.9, (rows, 24))).astype(int)
+    more = {"none": base[:, :0], "differences": base - less, "balances": np.cumsum(base, axis=0)}[kind]
+    return b"".join(b",".join(b"%d" % v for v in row) + b"\n" for row in np.concatenate([base, less, more], axis=1))
+
+
+@pytest.mark.parametrize("kind", ["differences", "balances"])
+def test_numbers_that_follow_from_others_far_before(binary, other_binary, tmp_path, kind):
+    """Path 4: a total, a difference or a balance takes next to nothing, however far apart the numbers stand. The packer finds which follow from which, and says so."""
+    data, plain = census(300, kind), census(300, "none")
+    sizes = size_of(binary, tmp_path, plain), size_of(binary, tmp_path, data)
+    assert sizes[1] < 1.08 * sizes[0], sizes
+    for one, other in ((binary, other_binary), (other_binary, binary)):
+        assert not on(1, one, "c", tmp_path / "in", tmp_path / "packed")
+        assert not on(3, other, "d", tmp_path / "packed", tmp_path / "back")
+        assert (tmp_path / "back").read_bytes() == data
+
+
+def track(rows: int, companion: bool, seed: int = 6) -> bytes:
+    """Points of a drawing, among other lines: each moves on by almost as much as the last, or its second number rises with the first, which moves at random."""
+    rng, draw = random.Random(seed), np.random.default_rng(seed)
+    words = some_words(rng, 40_000).split()
+    x, y = 228_115 + np.cumsum(13.5 + draw.normal(0, 1, rows)), 182_651 + np.cumsum(draw.normal(0, 1, rows))
+    if companion:
+        x = 228_115 + np.cumsum(draw.normal(0, 400, rows))
+        y = x - 45_000 + np.cumsum(draw.normal(0, 0.1, rows))
+    out = []
+    for a, b in zip(x.tolist(), y.tolist()):
+        out.append(b"POINT('%s', (%.2f, %.2f), .F.);\n" % (rng.choice(words), a, b))
+        if rng.random() < 0.3:
+            out.append(b"/* %s */\n" % b" ".join(rng.choices(words, k=rng.randint(2, 9))))
+    return b"".join(out)
+
+
+def schedule(rows: int, seed: int = 6) -> bytes:
+    """A log in which three fields run through the same values again and again, each at its own pace, among numbers that come at random."""
+    rng = random.Random(seed)
+    words, runs = (b"open", b"shut", b"late"), [[rng.randrange(10_000) for _ in range(k)] for k in (41, 57, 73)]
+    out = []
+    for k in range(rows):
+        a, b, c = (r[k % len(r)] for r in runs)
+        out.append(b"%d: at %d.%02d, unit %d, %s to %d in %d\n" % (rng.randrange(1000), a % 100, a // 100, b, rng.choice(words), c, rng.randrange(1000)))
+        if rng.random() < 0.05:
+            out.append(b"  nothing to report\n")
+    return b"".join(out)
+
+
+@pytest.mark.parametrize("rows, most", [(600, 2_300), (6_000, 17_800)])
+def test_values_that_come_after_the_same_ones(binary, other_binary, tmp_path, rows, most):
+    """Path 4: what comes next in such a field follows from the values before it there, though other numbers stand in between. Without that, it took 2,345 and 18,374 bytes. Then both
+    keys went by the words of the line, and the field behind the word that changes was looked for after the wrong values: 2,383 and 19,114."""
+    data = schedule(rows)
+    size = size_of(binary, tmp_path, data)
+    assert size < most, size
+    for one, other in ((binary, other_binary), (other_binary, binary)):
+        assert not on(1, one, "c", tmp_path / "in", tmp_path / "packed")
+        assert not on(3, other, "d", tmp_path / "packed", tmp_path / "back")
+        assert (tmp_path / "back").read_bytes() == data
+
+
+@pytest.mark.parametrize("companion, most", [(False, 50_500), (True, 56_000)])
+def test_numbers_near_to_what_is_expected(binary, other_binary, tmp_path, companion, most):
+    """Path 4: no relation foretells these numbers exactly, but the last row, its step or a companion column says about where they lie. Without that, it took 51,563 and 73,213 bytes."""
+    data = track(6_000, companion)
+    assert size_of(binary, tmp_path, data) < most
+    for one, other in ((binary, other_binary), (other_binary, binary)):
+        assert not on(1, one, "c", tmp_path / "in", tmp_path / "packed")
+        assert not on(3, other, "d", tmp_path / "packed", tmp_path / "back")
+        assert (tmp_path / "back").read_bytes() == data
+
+
+def regular_log(step: int, item: int, items: int, hosts: int, pages: int, codes: int) -> bytes:
+    """62,000 lines in which every number follows from the line's."""
+    return b"".join(b"%d host%d GET /item/%d?s=%d %d\n" % (1_500_000_000 + k * step, k * k % hosts, k * item % items, k % pages, 200 + k % codes) for k in range(62_000))
+
+
+@pytest.mark.parametrize("log, most", [(None, 1_900), ((11, 41, 5000, 7, 6, 3), 1_600), ((13, 31, 3001, 13, 7, 2), 1_400), ((7, 37, 1000, 13, 5, 3), 1_300)])
+def test_a_regular_log_takes_next_to_nothing(binary, tmp_path, log, most):
+    """Path 4: nearly every byte of these logs is known, so a few wrong guesses decide what they take. A long match was asked first even where a sum said something else and was right:
+    2,943, 2,197, 2,147 and 2,536 bytes. Words foretold by distances that changed each time made it up to 5,350."""
+    data = regular_log(*log) if log else CASES["log, long"]
+    for threads in (1, 16):
+        (tmp_path / "in").write_bytes(data)
+        assert not on(threads, binary, "c", tmp_path / "in", tmp_path / "packed")
+        assert (tmp_path / "packed").stat().st_size < most, threads
+        assert not on(3, binary, "d", tmp_path / "packed", tmp_path / "back")
+        assert (tmp_path / "back").read_bytes() == data
+
+
+def padded_folders(folders: int, places: int) -> bytes:
+    """A map in folders with as many places each, and lines that are all filled up with blanks to 80 letters."""
+    r, out = random.Random(5), []
+    for k in range(folders):
+        x, y = r.randrange(60 * 10**6, 99 * 10**6), r.randrange(10**7, 6 * 10**7)
+        out += [b"<Folder>", b"<name>Run %05d </name>" % (k * 7), b"<open>0</open>", b"<longitude>-%d.%06d</longitude>" % divmod(x, 10**6), b"<latitude>%d.%06d</latitude>" % divmod(y, 10**6)]
+        for j in range(places):
+            out += [b"<Placemark>", b"<styleUrl>#style</styleUrl>", b"<Polygon>", b"<coordinates>"]
+            out += [b"-%d.%05d,%d.%05d,%d" % (x // 10**6, (x // 10 + a * 4000 + j * 7) % 10**5, y // 10**6, (y // 10 + b * 4000) % 10**5, 15000 + j * 500) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+            out += [b"</coordinates>", b"</Polygon>", b"</Placemark>"]
+        out.append(b"</Folder>")
+    return b"".join(line.ljust(80) + b"\n" for line in out)
+
+
+def test_folders_end_where_the_last_ones_did(binary, other_binary, tmp_path):
+    """Path 4: whether another place follows or the folder ends is seen neither from the bytes before, which are blanks, nor from the longest match. The distance to the last folder's end knows
+    it, once it is kept for being right at such bytes. This took 11,225 bytes on one thread and 12,912 on 16."""
+    data = padded_folders(500, 9)
+    (tmp_path / "in").write_bytes(data)
+    for one, other in ((binary, other_binary), (other_binary, binary)):
+        for threads, most in ((1, 10_900), (16, 12_600)):
+            assert not on(threads, one, "c", tmp_path / "in", tmp_path / "packed")
+            assert (tmp_path / "packed").stat().st_size < most, threads
+            assert not on(3, other, "d", tmp_path / "packed", tmp_path / "back")
+            assert (tmp_path / "back").read_bytes() == data
+
+
+def padded_walls(count: int) -> bytes:
+    """Four sides to each of `count` walls, as maps have them in XML, in lines that are filled up to 80 letters. The same lines come every 15, but for the numbers."""
+    rng, out = random.Random(6), []
+    for k in range(count):
+        west, east = (f"{rng.uniform(-105.3, -105.2):.8g}" for _ in range(2))
+        south, north = (f"{rng.uniform(39.9, 40):.7g}" for _ in range(2))
+        top, around = f"{rng.uniform(1600, 1800):.2f}", [(west, south), (east, south), (east, north), (west, north)]
+        out += ["<Placemark>", f"<name>wall {k}</name>", "<styleUrl>#wall</styleUrl>", "<MultiGeometry>"]
+        for one, two in zip(around, around[1:] + around[:1]):
+            out += ["<Polygon>", "<extrude>0</extrude>", "<altitudeMode>absolute</altitudeMode>", "<outerBoundaryIs>", "<LinearRing>", "<coordinates>"]
+            out += [f"{x},{y},{z}" for (x, y), z in zip((one, two, two, one, one), ("-999", "-999", top, top, "-999"))]
+            out += ["</coordinates>", "</LinearRing>", "</outerBoundaryIs>", "</Polygon>"]
+        out += ["</MultiGeometry>", "</Placemark>"]
+    return "".join(line.ljust(80) + "\n" for line in out).encode()
+
+
+def test_padded_lines_are_read_like_rows_of_pixels(binary, other_binary, tmp_path):
+    """Lines of one length pass for rows of a picture, and are packed with that list of contexts. The distances that are kept for being right at dear bytes have to be asked there, too.
+    Without them this took 11,268 bytes on one thread and 11,526 on 16."""
+    data = padded_walls(600)
+    (tmp_path / "in").write_bytes(data)
+    for one, other in ((binary, other_binary), (other_binary, binary)):
+        for threads in 1, 16:
+            assert not on(threads, one, "c", tmp_path / "in", tmp_path / "packed")
+            assert (tmp_path / "packed").stat().st_size < 10_400, threads
+            assert not on(3, other, "d", tmp_path / "packed", tmp_path / "back")
+            assert (tmp_path / "back").read_bytes() == data
+
+
+def tones(loud: float, noise: float) -> bytes:
+    """Nine tones that fade away, in two channels: the second is `loud` times as loud as the first."""
+    g, t = np.random.default_rng(3), np.arange(70_000) / 48_000
+    x = np.zeros(len(t))
+    for _ in range(9):
+        at, f = g.uniform(0, t[-1] * 0.8), g.uniform(200, 3000)
+        u = np.clip(t - at, 0, None)
+        x += np.where(t > at, g.uniform(800, 6000) * np.exp(-u * g.uniform(3, 20)) * np.sin(2 * np.pi * f * u), 0)
+    return np.stack([np.round(x + g.normal(0, noise, len(t))), np.round(x * loud + g.normal(0, noise, len(t)))], 1).astype("<i2").tobytes()
+
+
+@pytest.mark.parametrize("loud, noise, most", [(1, 0.3, 42_000), (1, 2, 70_500), (0.98, 0.3, 42_000)])
+def test_two_channels_that_are_nearly_one(binary, tmp_path, loud, noise, most):
+    """Path 2: two channels that say the same are better taken as one, with more of the samples before. They were recognized as two and taken as such without a trial, for 44,350 and 72,320 bytes.
+    The third one, as a single channel, was taken for sound that a lossy codec had put out, and nobody asked whether that pays: 57,433 bytes."""
+    assert size_of(binary, tmp_path, tones(loud, noise)) < most
+
+
+@pytest.mark.parametrize("fall, form, most", [(0.05, "<f4", 28_000), (0.6, "<f4", 21_000), (0.6, "<i4", 20_000)])
+def test_coarse_sound_in_long_words_is_no_picture(binary, tmp_path, fall, form, most):
+    """Path 18: a bell that once was sampled with 8 bits, in words of 4 bytes. It has so few values that it was taken for colors, without asking whether they do better in order of size, as numbers.
+    That took 58,768, 30,030 and 29,439 bytes. The port to Rattle found it."""
+    g, t = np.random.default_rng(9), np.arange(95_000) / 11_025
+    x = np.zeros(len(t))
+    for f in (110, 223, 361, 520, 811, 1290):
+        x += np.exp(-t * fall * g.uniform(0.5, 1.5)) * np.sin(2 * np.pi * f * t + g.uniform(0, 6)) * g.uniform(0.4, 1)
+    v = np.round(np.round(x / np.abs(x).max() * 120 + g.normal(0, 0.4, len(t))) * 53.76)
+    assert size_of(binary, tmp_path, (v / 32768 if form == "<f4" else v * 65536).astype(form).tobytes()) < most
+
+
 def files_that_come_again(size: int, seed: int = 4) -> bytes:
     """Like an archive of programs: 60 files of 2 to 90 KB in any order, most of them several times, with a few bytes changed here and there."""
     rng = random.Random(seed)
@@ -1509,6 +1959,39 @@ def test_parts_are_told_of_each_other(binary, other_binary, tmp_path):
     assert (tmp_path / "other").read_bytes() == (tmp_path / "by 16").read_bytes(), "another processor names other places"
 
 
+def outlines(size: int, seed: int = 5) -> bytes:
+    """Like a map for a globe viewer: outlines of 100 points each, and most are one of the last few again, now and then with some points moved."""
+    rng = random.Random(seed)
+
+    def point() -> str:
+        return (f"          -{rng.randrange(60, 130)}.{rng.randrange(10**12):012d},{rng.randrange(20, 50)}.{rng.randrange(10**12):012d},"
+                f"{rng.randrange(1000)}.{rng.randrange(1000):03d}\n")
+    kept, out, length = [[point() for _ in range(100)] for _ in range(6)], [], 0
+    while length < size:
+        one = list(rng.choice(kept))
+        if rng.random() < .15:
+            for _ in range(rng.randrange(1, 4)):
+                one[rng.randrange(100)] = point()
+            kept[rng.randrange(6)] = one
+        out.append("<outline>\n" + "".join(one) + "</outline>\n")
+        length += len(out[-1])
+    return "".join(out).encode()[:size]
+
+
+def test_parts_are_not_told_what_they_have_themselves(binary, tmp_path):
+    """Stretches were named though a part's own matches covered nearly all of them. A real map took 73,721 bytes on 8 threads, and takes 55,108 now;
+    this one took 8% more on 4 threads than on one, and 13% more on 16."""
+    data = outlines(12_000_000)
+    (tmp_path / "in").write_bytes(data)
+    sizes = {}
+    for threads in (1, 4, 16):
+        assert not on(threads, binary, "c", tmp_path / "in", tmp_path / "packed")
+        sizes[threads] = (tmp_path / "packed").stat().st_size
+        assert not on(3, binary, "d", tmp_path / "packed", tmp_path / "back")
+        assert (tmp_path / "back").read_bytes() == data
+    assert sizes[4] < 1.04 * sizes[1] and sizes[16] < 1.09 * sizes[1], sizes
+
+
 def test_damage_to_what_parts_are_told(parted_binary, tmp_path):
     """A place that isn't there yet would make threads wait for each other for good, and one outside of all parts would be read. So each is looked at, and all numbers of threads
     come to the same end."""
@@ -1543,9 +2026,12 @@ def test_parts_take_the_memory_that_the_block_names(binary, tmp_path):
                 return v
 
     number()
-    for _ in range(number()):
-        size, mib = number(), number()
+    while size := number():
+        mib, listed = number(), number()
         named.append(mib)
+        if listed:                                                                         # what is copied from earlier blocks
+            number()
+            at += 4 + listed
         at += size
     ask = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True, capture_output=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
     r = subprocess.run([sys.executable, "-I", "-c", ask, binary, "d", tmp_path / "packed", tmp_path / "back"], env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True,
@@ -1659,9 +2145,19 @@ def test_unlike_parts_are_packed_apart(binary, other_binary, tmp_path, first, se
     assert (tmp_path / "back").read_bytes() == b"".join(parts)
 
 
+def size_of(binary, tmp_path, data: bytes) -> int:
+    """What it takes, if it comes back."""
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+    return (tmp_path / "packed").stat().st_size
+
+
 def some_words(rng, n: int, words=[]) -> bytes:
     if not words:
-        words += [bytes(rng.choice(b"etaoinshrdlu") for _ in range(rng.randrange(3, 9))) for _ in range(4000)]
+        same = random.Random(9)                             # not rng: then the words, and so the data of all tests, were those of the test that ran first
+        words += [bytes(same.choice(b"etaoinshrdlu") for _ in range(same.randrange(3, 9))) for _ in range(4000)]
     return b" ".join(rng.choice(words) for _ in range(n))
 
 
@@ -1688,6 +2184,181 @@ def test_no_cut_within_a_packed_stream(binary, cutting_binary, tmp_path, before,
         subprocess.run([binary, "d", tmp_path / name, tmp_path / "back"], check=True, capture_output=True, timeout=300)
         assert (tmp_path / "back").read_bytes() == data
     assert (tmp_path / "cut").stat().st_size < (tmp_path / "whole").stat().st_size * 1.01
+
+
+@pytest.mark.parametrize("lines", [500, 1000, 2000, 4000])
+def test_no_cut_within_the_first_block_of_a_stream(binary, cutting_binary, tmp_path, lines):
+    """The packer sees that a stream goes on behind a cut if a block of it lies before. Where the cut was in the first block it saw nothing, and the rest of the stream was stored: 44% more."""
+    rng = random.Random(8)
+    data = part_of_a_program("a table")[:40_000] + zlib.compress((some_words(rng, 150) + b"\n") * lines + some_words(rng, 30_000), 6)
+    (tmp_path / "in").write_bytes(data)
+    for b, name in ((binary, "whole"), (cutting_binary, "cut")):
+        subprocess.run([b, "c", tmp_path / "in", tmp_path / name], check=True, capture_output=True, timeout=300)
+        subprocess.run([binary, "d", tmp_path / name, tmp_path / "back"], check=True, capture_output=True, timeout=300)
+        assert (tmp_path / "back").read_bytes() == data
+    assert (tmp_path / "cut").stat().st_size < (tmp_path / "whole").stat().st_size * 1.01
+
+
+@pytest.mark.parametrize("kind", ["log", "codes", "measurements", "few symbols"])
+def test_text_in_a_stream_is_packed_like_any_other(binary, tmp_path, kind):
+    """The ways for text, for numbers with needless digits and for few symbols were tried for a file only, and not for what a stream held: some zipped tables took 78% more than they do now."""
+    rng = random.Random(8)
+    text = {"log": lambda: b"\n".join(b"%d %s %06x" % (k * 7, rng.choice([b"opened", b"closed", b"moved"]), rng.randrange(1 << 24)) for k in range(12_000)),
+            "codes": lambda: b"".join(b"0x%02X\t0x%04X\t# %s\n" % (k & 255, k * 3 + rng.randrange(3), rng.choice([b"LETTER", b"DIGIT", b"SIGN"])) for k in range(12_000)),
+            "measurements": lambda: b"".join(b"%.17g,%.17g\n" % (rng.randrange(10**6) / 1000, rng.randrange(10**5) / 100) for _ in range(8_000)),
+            "few symbols": lambda: bytes(rng.choice(b"ACGT") for _ in range(200_000))}[kind]()
+    sizes = []
+    for data in text, zlib.compress(text, 6), bz2.compress(text, 9):
+        (tmp_path / "in").write_bytes(data)
+        subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+        subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+        assert (tmp_path / "back").read_bytes() == data
+        sizes.append((tmp_path / "packed").stat().st_size)
+    assert sizes[1] <= sizes[0] * 1.02 + 1200                # with notes on where that packer chose otherwise
+    assert sizes[2] <= sizes[0] * 1.02 + 200
+
+
+@pytest.mark.parametrize("pix,packed,empty,much", [(3, False, 0, 1.15), (4, False, 0, 1.15), (1, False, 0, 1.15), (3, True, 0, 1.15), (4, True, 0, 1.15), (1, True, 0, 1.15), (3, True, 300, 1.35), (4, True, 300, 1.2)])
+def test_colors_in_any_order(binary, tmp_path, pix, packed, empty, much):
+    """The colors of a map say nothing about which are close, but the picture does. Numbered in that order it takes about as much as the same picture of plain numbers, and took 1.4 to 1.8 times as much.
+    With an empty top, whose pixels look the same for any width, the width was wrong too."""
+    shape = (1200, 1000, 200) if pix == 1 else (600, 700, 900)
+    picture, numbers = colored(*shape, pix, empty), colored(*shape, 0, empty)
+    data = zlib.compress(b"".join(b"\0" + row.tobytes() for row in picture), 6) if packed else picture.tobytes()
+    assert size_of(binary, tmp_path, data) < much * size_of(binary, tmp_path, numbers.tobytes()) + pix * shape[2] + 300
+
+
+def test_colors_within_an_archive(binary, tmp_path):
+    """There the picture lies one level deeper than in a file of its own, where most searches are over. Level 1, since the others begin with a block that isn't packed, and such streams aren't opened yet."""
+    picture = zlib.compress(b"".join(b"\0" + row.tobytes() for row in colored(600, 700, 900, 3)), 6)
+    words = some_words(random.Random(3), 60_000)
+    box = io.BytesIO()
+    with zipfile.ZipFile(box, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        z.writestr("map.png", b"\x89PNG" + picture); z.writestr("notes.txt", words)
+    alone = size_of(binary, tmp_path, colored(600, 700, 900, 0).tobytes()) + size_of(binary, tmp_path, words)
+    assert size_of(binary, tmp_path, box.getvalue()) < 1.1 * alone + 3 * 900 + 1500
+
+
+@pytest.mark.parametrize("within", [False, True])
+def test_a_packed_picture_in_much_text(binary, tmp_path, within):
+    """The two were taken for text, which the picture is only a hundredth of, and it stayed packed: 25% more. In a file of its own, and in a stream."""
+    text = b"".join(b"  <row id=%d>\n    <name>%s</name>\n    <state>open</state>\n  </row>\n" % (k, w) for k, w in enumerate(some_words(random.Random(7), 26_000).split()))
+    picture = zlib.compress(b"".join(b"\0" + row.tobytes() for row in colored(90, 250, 250, 3)), 9)
+    assert 15_000 < len(picture) < len(text) / 90
+    data = text + picture + text[:5000]
+    if within: data = b"PK" + zlib.compress(data, 6)
+    assert size_of(binary, tmp_path, data) < size_of(binary, tmp_path, text) + size_of(binary, tmp_path, picture) + 700
+
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+def test_scanned_pages_are_opened(binary, tmp_path, ahead):
+    """What a fax machine packs is a third smaller when it is opened. There are two ways to write one, and programs that make documents use both."""
+    data = scan_pages(3, 1200, 900, ahead)
+    out = packed_size(binary, tmp_path, data)
+    assert (tmp_path / "packed").read_bytes()[4:].find(b"stream") < 0
+    assert out < len(data) * 0.72, out                      # 0.93 while it stayed packed
+
+
+def test_small_scanned_letters_share_what_is_learned(binary, tmp_path):
+    """Letters of a page, each a picture of its own with its size in the text before it: 200 of them took 4,237 bytes as part of the text."""
+    out = packed_size(binary, tmp_path, scan_pages(200, 20, 30, packed=False))
+    assert out < 4000, out
+
+
+def names_in_two_bytes(count: int = 3000) -> bytes:
+    """A list with names in Cyrillic letters. The two numbers before some of them happen to be a width of up to 16 points and as many rows as the name has letters."""
+    rng = random.Random(4)
+    out = []
+    for k in range(count):
+        name = "".join(rng.choice("абвгдежзиклмнопрстуфхцчшыюя") for _ in range(rng.randint(8, 20)))
+        sizes = (rng.randint(9, 16), len(name)) if k % 3 == 1 else (rng.randint(0, 23), rng.randint(0, 59))
+        out.append('{"id": %d, "born": "%02d:%02d", "name": "%s", "state": "open"},\n' % (k, *sizes, name))
+    return "".join(out).encode()
+
+
+def test_words_of_two_bytes_a_letter_are_no_pictures(tmp_path):
+    """Names in Cyrillic letters after two numbers passed for small pictures, 32 of 1000 here, and taking them out made a file 3% larger. Real pictures between the same words are found."""
+    (tmp_path / "try.c").write_text("""
+#define main engine
+#include "fast.c"
+#undef main
+int main(int argc, char **argv) {
+    int64_t n;
+    uint8_t *const in = slurp(argv[1], &n);
+    const PtList l = pt_find(in, n);
+    printf("%lld", (long long)l.n);
+    return 0;
+}
+""")
+    exe = build(tmp_path / "try", "-march=native", f"-I{FAST}", source=tmp_path / "try.c")
+    names = names_in_two_bytes()
+    for data, count in (names, 0), (names[:50_000] + scan_pages(200, 20, 30, packed=False) + names[50_000:], 200):
+        (tmp_path / "in").write_bytes(data)
+        found = int(subprocess.run([exe, tmp_path / "in"], check=True, capture_output=True, text=True, timeout=60).stdout)
+        assert (found == 0) if not count else (count * 0.9 < found <= count), found
+
+
+def test_large_scans_are_packed_in_parts(binary, tmp_path):
+    """Each part has a predictor of its own, so that several threads can work on them. What comes out is the same on any number of threads."""
+    data = scan_pages(5, 500, 3000, seed=8, margin=4500)
+    sizes, packed = [], []
+    for threads in 1, 4:
+        sizes.append(packed_size(binary, tmp_path, data, threads)); packed.append((tmp_path / "packed").read_bytes())
+    assert packed[0] == packed[1]
+    assert sizes[0] < len(data) * 0.7, sizes
+
+@pytest.mark.parametrize("seed, most", [(271, 9900), (225, 8500), (161, 8420)])
+def test_short_tables_are_tried_in_full(binary, tmp_path, seed, most):
+    """Two ways for text are close on short windows, and below 96 KB there was no longer one to decide. They took 10,148, 8,639 and 8,553 bytes."""
+    g = np.random.default_rng(seed)
+    columns, rows = int(g.integers(6, 22)), int(g.integers(150, 500))
+    wide = g.integers(6, 11, columns)
+    values = np.stack([10.0 ** g.uniform(2, w - 2) * np.exp(np.cumsum(g.normal(0, g.choice([0.002, 0.01, 0.05]), rows))) for w in wide], 1).round().astype(int)
+    table = "".join(f"{1950 + i / 12:10.3f}" + "".join(f"{x:{w + 1}d}" for x, w in zip(row, wide)) + "\n" for i, row in enumerate(values))
+    assert size_of(binary, tmp_path, table.encode()) < most
+
+
+@pytest.mark.parametrize("seed", [100, 146, 223])
+def test_quiet_sound_is_no_picture_of_cosines(binary, tmp_path, seed):
+    """Where sound fades out, some 80 of its bytes pass for one now and then, and even take a bit less so. But to take them out shifts all that follows, which made such sounds up to 22% larger."""
+    g, n = np.random.default_rng(seed), 150_000
+    channels, wide, loud, t = int(g.integers(1, 5)), int(g.choice([2, 3, 4])), 2 ** g.uniform(1, 9), np.arange(150_000)
+    fade = np.clip(np.abs(t / n - g.uniform(0.2, 0.8)) * g.uniform(2, 8), 0, 1)
+    x = np.stack([loud * fade * np.sin(t / g.uniform(5, 80) + i) + g.normal(0, g.uniform(0.2, 3), n) * fade for i in range(channels)], 1).round().astype("<i4")
+    size_of(binary, tmp_path, x.view(np.uint8).reshape(n, channels, 4)[:, :, :wide].tobytes())
+    packed = (tmp_path / "packed").read_bytes()
+    at = 4
+    while packed[at] & 128: at += 1
+    assert packed[:4] == b"FST5" and packed[at + 5] != 24    # behind the length and a checksum comes the path
+
+
+@pytest.mark.parametrize("form", SORTED)
+def test_blocks_of_bzip2_are_opened(binary, tmp_path, form):
+    """They were stored as they are. The text of a block that is damaged or cut stays packed, and the others are opened."""
+    sizes = []
+    for data in sorted_streams(form)[::-1]:
+        (tmp_path / "in").write_bytes(data)
+        subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+        subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+        assert (tmp_path / "back").read_bytes() == data
+        sizes.append((tmp_path / "packed").stat().st_size)
+    left = {"from its middle": 25_000, "without its end": 25_000, "one bit is wrong": 25_000, "by another packer": 2_000, "in a table": 9_000}.get(form, 200)       # what stays packed, and the table
+    assert sizes[1] <= sizes[0] * 1.03 + left
+
+
+@pytest.mark.parametrize("before, behind", [(1, 0), (0, 1), (1, 1)])
+def test_streams_that_repeat_at_an_end(binary, tmp_path, before, behind):
+    """Numbers pass for a packed stream here and there, and are told from one by their bytes, which aren't like noise. Nor are those of a stream where the text repeats: a first version looked at the
+    beginning only, and left such streams packed."""
+    rng = random.Random(8)
+    line = (some_words(rng, 150) + b"\n") * 1200
+    data = zlib.compress(line * before + some_words(rng, 400_000) + line * behind, 6)
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "packed"], check=True, capture_output=True, timeout=300)
+    subprocess.run([binary, "d", tmp_path / "packed", tmp_path / "back"], check=True, capture_output=True, timeout=300)
+    assert (tmp_path / "back").read_bytes() == data
+    assert (tmp_path / "packed").stat().st_size < 0.9 * len(data)
 
 
 def test_two_windows_do_not_decide_for_long_data(binary, tmp_path):
@@ -1852,15 +2523,22 @@ int main(int argc, char **argv) {
     const int one = mix_list(in, all);
     g_threads = 4;
     if (mix_list(in, all) != one) { printf("the choice depends on the threads; "); bad++; }
-    if (argc > 2 && one < LN_LISTS) { printf("not backward but %d; ", one); bad++; }
+    if (argc > 2 && argv[2][0] == 'b' && one < LN_LISTS) { printf("not backward but %d; ", one); bad++; }
+    if (argc > 2) {                                        // and what the race has chosen from a part of the data is not much worse than any
+        int64_t takes[2 * LN_LISTS], least = INT64_MAX;
+        for (int list = 0; list < 2 * LN_LISTS; list++) { Buf b = {0}; mix_encode(in, all, list, &b); takes[list] = b.n; if (b.n < least) least = b.n; free(b.p); }
+        if (takes[one] * 100 > least * 108) { printf("list %d takes %lld bytes and the best one %lld; ", one, (long long)takes[one], (long long)least); bad++; }
+    }
     return bad > 0;
 }
 """)
     exe = build(tmp_path / "try", "-march=native", f"-I{FAST}", source=tmp_path / "try.c")
     rng = random.Random(8)
-    known = [rng.randbytes(3) for _ in range(3000)]             # what follows from the last byte of each number can be known only backward
+    known = [rng.randbytes(3) for _ in range(3000)]             # either end tells the rest. A list that takes 10% more was chosen here, as others were out after 2 KB
     ahead = b"".join(rng.randbytes(1) + known[k] + bytes([k % 251, k // 251]) for k in (rng.randrange(3000) for _ in range(400_000)))
-    for name, data, more in (("backward", ahead, ["b"]), ("text", text(2_200_000), []), ("mixed", csv_numbers(20_000) + rng.randbytes(300_000) + ahead[:1_800_000], [])):
+    high = [[rng.randrange(32) << 3 for _ in range(3)] for _ in range(3000)]        # the last two bytes tell the high bits of the three before, whose low bits are noise. So the start tells little of the end: 19% more
+    behind = b"".join(bytes([h | rng.getrandbits(3) for h in high[k]] + [k % 251, k // 251]) for k in (rng.randrange(3000) for _ in range(460_000)))
+    for name, data, more in (("backward", behind, ["b"]), ("either", ahead, ["e"]), ("text", text(2_200_000), []), ("mixed", csv_numbers(20_000) + rng.randbytes(300_000) + ahead[:1_800_000], [])):
         (tmp_path / "in").write_bytes(data)
         done = subprocess.run([exe, tmp_path / "in", *more], stdout=subprocess.PIPE, text=True, timeout=300)
         assert done.returncode == 0, f"{name}: {done.stdout[:300]}"
@@ -1970,6 +2648,18 @@ def test_text_that_says_less_than_it_shows(binary, tmp_path, name, share):
     src.write_bytes(CASES[name])
     subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=30, env=dict(os.environ, OMP_NUM_THREADS="1"))
     assert packed.stat().st_size <= share * len(lzma.compress(CASES[name], preset=9))
+
+
+@pytest.mark.parametrize("name", ZIPPED)
+def test_text_that_says_less_than_it_shows_in_a_stream(binary, tmp_path, name):
+    """Such text was looked for in the file only, and not in what a stream held: a zipped drawing with a picture in it took 862,974 bytes, and 421,572 when it wasn't zipped."""
+    sizes = []
+    for data in CASES[name], CASES[f"zipped, {name}"]:
+        src, packed = tmp_path / "in", tmp_path / "packed"
+        src.write_bytes(data)
+        subprocess.run([str(binary), "c", str(src), str(packed)], check=True, capture_output=True, timeout=30, env=dict(os.environ, OMP_NUM_THREADS="1"))
+        sizes.append(packed.stat().st_size)
+    assert sizes[1] <= sizes[0] * 1.02 + 60
 
 
 def test_floats_as_the_c_library_prints_them(tmp_path):
@@ -2307,10 +2997,32 @@ def test_variations(binary, other_binary):
     assert forge.run(str(binary), 100, 102, limit=30, kind="varied") == []
     assert forge.run(str(binary), 60, 103, limit=30, other=str(other_binary), kind="chained") == []
     assert forge.run(str(binary), 120, 81, limit=30, other=str(other_binary), kind="linked") == []
-    for kind in "printed", "spelled", "two_bytes", "cosines":
+    for kind in "scanned", "marked", "moved", "alike", "printed", "spelled", "two_bytes", "cosines", "sorted_blocks", "colors":
         assert forge.run(str(binary), 80, 33, limit=30, other=str(other_binary), kind=kind) == []
     # An early version changed words that lie across each other in an order that couldn't be undone, and lost two of these.
     assert forge.run(str(binary), 120, 71, limit=30, other=str(other_binary), kind="calls") == []
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_checksum_may_end_with_the_first_byte_of_a_stream(binary, tmp_path, shared):
+    """An LZW stream begins with how wide its symbols are. The decoder needs that before it knows the checksums that follow from the streams, so a byte that is both has to be kept. It wasn't, and such a
+    file was packed without a word and couldn't be restored. The proof that this way of packing can be undone had asked for it. No test had."""
+    rng, out = random.Random(5), bytearray(b"made up ")
+    names = ["".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=rng.randint(2, 9))) for _ in range(300)]
+    for k in range(40):
+        while True:
+            text = " ".join(rng.choices(names, k=300)).encode()
+            if k != 6 or zlib.crc32(text) >> 24 == 8:
+                break
+        packer = zlib.compressobj(6, zlib.DEFLATED, -15)
+        out += packer.compress(text) + packer.flush() + b"PK\7\1" + struct.pack("<I", zlib.crc32(text))
+        if k == 6:
+            out += forge.lzw(bytes(rng.randint(0, 40) for _ in range(1500)), 8, 255, 10**9, False)[shared:]
+        out += b"some bytes %d " % k
+    (tmp_path / "in").write_bytes(out)
+    assert forge.fault(str(binary), tmp_path / "in", 20) == ""
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "small"], check=True)
+    assert (tmp_path / "small").stat().st_size < 0.4 * len(out)         # and the streams were opened
 
 
 @pytest.mark.parametrize("after", [False, True])
@@ -2363,6 +3075,17 @@ def test_pieces_closer_together_than_what_lies_between_them(binary, tmp_path):
     assert forge.run(str(binary), 60, 9300, limit=30, other=str(binary), kind="archives") == []
 
 
+def test_columns_are_not_broken_by_places(binary, tmp_path):
+    """The four bytes of a number that grows evenly, less their place, often come twice, as the targets of calls do. Changing them breaks the columns, and took 45% more."""
+    t = np.arange(1 << 18, dtype=np.int64)
+    data = ((3 * t ** 3 - 50 * t ** 2 + 7 * t - 9) & 0xFFFFFFFF).astype("<u4").tobytes()
+    (tmp_path / "in").write_bytes(data)
+    subprocess.run([binary, "c", tmp_path / "in", tmp_path / "p"], check=True, capture_output=True)
+    subprocess.run([binary, "d", tmp_path / "p", tmp_path / "out"], check=True, capture_output=True)
+    assert (tmp_path / "out").read_bytes() == data
+    assert (tmp_path / "p").stat().st_size < 0.55 * len(data)
+
+
 @pytest.mark.parametrize("width", [200, 290, 600])
 def test_records_with_many_columns(binary, tmp_path, width):
     """A column beyond the 256th that decides a later one: its number was cut to 8 bits, and what had been packed could not be unpacked."""
@@ -2377,6 +3100,26 @@ def test_records_with_many_columns(binary, tmp_path, width):
         out.append(b"\x51" + len(body).to_bytes(2, "big") + body)
     (tmp_path / "in").write_bytes(b"".join(out))
     assert forge.fault(str(binary), tmp_path / "in", 30) == ""
+
+
+def test_damaged_bytes_lead_nowhere(parted_binary, tmp_path):
+    """The bytes of each packed file that come first, one after the other, and then any: whatever is changed, nothing outside of the buffers may be read or written. A number below 0 was held only
+    against how large it may be, and a damaged fax was read from in front of an array. Six tries for each case had shown it, by luck."""
+    parts = ["-DLN_SPLIT=20000", "-DLN_PART=8192", "-DGRID_LEAST=600", "-DCS_BAND=9000"]                 # as in parted_binary
+    hurt = build(tmp_path / "hurt", "-march=native", "-w", f"-I{FAST}", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", *parts, source=Path(__file__).with_name("hurt.c"))
+    env = dict(os.environ, OMP_NUM_THREADS="1", ASAN_OPTIONS="detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=2000:quarantine_size_mb=8")
+
+    def pack(job):
+        k, data = job
+        (tmp_path / f"in{k}").write_bytes(data[:30_000])
+        subprocess.run([parted_binary, "c", tmp_path / f"in{k}", tmp_path / f"packed{k}"], check=True, capture_output=True, env=env)
+        return str(tmp_path / f"packed{k}")
+
+    with ThreadPoolExecutor(4) as pool:
+        (tmp_path / "list").write_text("\n".join(pool.map(pack, enumerate(CASES.values()))) + "\n")
+        runs = [("1", "1", "60"), ("2", "6000"), ("3", "6000"), ("4", "6000")]
+        for r in pool.map(lambda a: subprocess.run([hurt, tmp_path / "list", *a], capture_output=True, text=True, env=env, timeout=1500), runs):
+            assert r.returncode == 0, r.stdout[-500:] + r.stderr[-1500:]
 
 
 def test_damaged_streams_are_refused(binary, tmp_path):
@@ -2802,7 +3545,7 @@ def test_check_after_packing(tmp_path, size):
     good = build(tmp_path / "good", "-march=native", "-w", "-DFILE_BLOCK=65536")
     text = (FAST / "blocks.h").read_text()
     for old, new in [("        compress(in, n, &out, NULL);\n", "        in[n / 2] ^= 1;\n        compress(in, n, &out, NULL);\n"),
-                     ("            sums[k] = pack(in, m, p, &b, NULL);\n", "            in[m / 2] ^= k == 2;\n            sums[k] = pack(in, m, p, &b, NULL);\n")]:
+                     ("            s[0] = pack(in, m, &p->p, &b, NULL);\n", "            in[m / 2] ^= k == 2;\n            s[0] = pack(in, m, &p->p, &b, NULL);\n")]:
         assert text.count(old) == 1, old
         text = text.replace(old, new)
     shutil.copytree(FAST, tmp_path / "src", ignore=lambda d, names: [n for n in names if not n.endswith((".c", ".h"))])

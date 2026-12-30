@@ -3,13 +3,16 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `video`, `varied` or `long`, which is 2 to 4 MiB and packed and restored
+`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `scanned`, `marked`, `video`, `sorted_blocks`, `colors`, `drawn`, `varied` or `long`, which is 2 to 4 MiB and packed and restored
 by several threads. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
 import base64
+import bisect
+import bz2
 import io
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -137,6 +140,93 @@ def deflated(g, size: int) -> bytes:
             out = out[:-int(g.integers(1, 40))]              # cut off
         out += g.bytes(int(g.integers(0, 30))) + (words(g, 200) if g.random() < 0.5 else b"")
     return out
+
+
+def with_noise(g, size: int) -> bytes:
+    """Streams of zlib and bzip2 that hold logs, and in them some thousand bytes of noise now and then, as an archive of texts holds small pictures."""
+    acts, now, out = [b"GET /index", b"GET /static/app.js", b"POST /api/v1/items", b"PUT /api/v1/user"], 1_700_000_000, bytearray()
+    for _ in range(int(g.integers(1, 4))):
+        long, every, part, text = int(5 * size * 2 ** g.uniform(0, 4)), int(100_000 * 2 ** g.uniform(0, 2)), int(2_100 * 2 ** g.uniform(0, 1.5)), bytearray()
+        while len(text) < long:
+            for step, node, act, says, took in zip(*(x.tolist() for x in (g.integers(0, 3, every // 40), g.exponential(12, every // 40).astype(int), g.integers(0, 4, every // 40), g.choice([200, 200, 304, 404], every // 40), g.exponential(500, every // 40).astype(int)))):
+                now += step
+                text += b"%d node-%02d %s %d %d\n" % (now, min(node, 59), acts[act], says, took)
+            if g.random() < 0.8: text += g.bytes(part)
+        out += g.bytes(int(g.integers(0, 300)))
+        if g.random() < 0.3: out += bz2.compress(bytes(text), int(g.choice([1, 9])))
+        else:
+            packer, step = zlib.compressobj(int(g.choice([1, 6, 9])), zlib.DEFLATED, int(g.choice([15, -15, 31]))), int(g.choice([7_000, 1 << 30]))
+            for at in range(0, len(text), step): out += packer.compress(bytes(text[at : at + step]))
+            out += packer.flush()
+    return bytes(out)
+
+
+def lzw(pixels: bytes, bits: int, block: int, fresh: int, spare: bool) -> bytes:
+    """LZW as small pictures have it: the symbol size, blocks with their lengths, and a 0."""
+    clear, acc, fill, data = 1 << bits, 0, 0, bytearray()
+
+    def put(code, width):
+        nonlocal acc, fill
+        acc |= code << fill
+        fill += width
+        while fill >= 8:
+            data.append(acc & 255)
+            acc >>= 8
+            fill -= 8
+
+    table, width, size, codes = {}, bits + 1, clear + 2, 0
+    put(clear, width)
+    prefix = pixels[:1]
+    code = lambda p: p[0] if len(p) == 1 else table[p]
+    for i in range(1, len(pixels) + 1):
+        grown = prefix + pixels[i : i + 1]
+        if i < len(pixels) and grown in table:
+            prefix = grown
+            continue
+        put(code(prefix), width)
+        codes += 1
+        if size == 1 << width and width < 12:
+            width += 1
+        if i == len(pixels):
+            break
+        if size < 4096:
+            table[grown] = size
+        if size <= 4096:
+            size += 1
+        prefix = pixels[i : i + 1]
+        if codes == fresh:
+            put(clear, width)
+            table, width, size, codes = {}, bits + 1, clear + 2, 0
+    put(clear + 1, width)
+    if fill:
+        data.append(acc & 255)
+    if spare:
+        data.append(0)
+    blocks = b"".join(bytes([len(data[i : i + block])]) + data[i : i + block] for i in range(0, len(data), block))
+    return bytes([bits]) + blocks + b"\0"
+
+
+def marked(g, size: int) -> bytes:
+    """Streams with a checksum and lengths behind each, after a mark, and LZW streams between them. Some begin with the last byte of such a number, as their first one says how wide the symbols are."""
+    order, count, lengths, mark = str(g.choice(["<", ">"])), int(g.integers(3, 40)), int(g.integers(0, 3)), g.bytes(4)
+    form, ahead, out = int(g.choice([-15, 15])), g.random() < 0.3, bytearray(g.bytes(int(g.integers(0, 60))))
+    for _ in range(count):
+        near = g.random() < 0.4 and (order == ">" or not lengths)      # with the lowest byte first, a length ends with 0
+        plain, level = words(g, int(g.integers(300, 2 * size // count + 600))), int(g.choice([1, 6, 9]))
+        for k in range(1000):                            # until a number ends with 2 to 8
+            text = plain + (b" " * k if lengths == 2 else b" %d" % k)
+            if near and lengths != 1 and not 2 <= (len(text) & 255 if lengths else struct.pack(order + "I", zlib.crc32(text))[-1]) <= 8: continue
+            packer = zlib.compressobj(level, zlib.DEFLATED, form)
+            stream = packer.compress(text) + packer.flush()
+            numbers = struct.pack(order + "I" * (lengths + 1), zlib.crc32(text), *[len(stream), len(text)][:lengths])
+            if not near or 2 <= numbers[-1] <= 8: break
+        out += mark + numbers + stream if ahead else stream + mark + numbers
+        if g.random() < 0.3 or near and not ahead:
+            bits = numbers[-1] if near and 2 <= numbers[-1] <= 8 else int(g.integers(2, 9))
+            drawn = lzw((g.integers(0, 1 << bits, int(g.integers(200, 3000))) // int(g.integers(1, 4))).astype(np.uint8).tobytes(), bits, 255, int(g.choice([100, 3837, 10**9])), bool(g.integers(0, 2)))
+            out += drawn[near and numbers[-1] == bits and not ahead:]
+        out += g.bytes(int(g.integers(0, 12))) if g.random() < 0.5 else b""
+    return bytes(out)
 
 
 def archives(g, size: int) -> bytes:
@@ -535,6 +625,97 @@ def spelled(g, size: int) -> bytes:
     return b"".join(out)
 
 
+def far_back(g, size: int) -> bytes:
+    """New words and numbers in lines of a few kinds, each of which names them again after the same number of words. Some words are very long, or not of letters, and some lines break the rule."""
+    letters = [b"0123456789", b"0123456789.-", b"abcdefghijklmnopqrstuvwxyz_", b"ABCDEF0123456789", bytes(range(0xc0, 0xf8)), b"ab"][int(g.integers(0, 6))]
+    longest, rare = int(2 ** g.uniform(1, 5)), g.random() * 0.1
+    gaps = [b", ", b" ", b"(", b") ", b"  ", b"\t", b";", b"=#", b"      ", b"'',(", b"\0", b"/"]
+    def new() -> bytes:
+        n = int(g.integers(1, longest + 1)) if g.random() > 0.002 else int(2 ** g.uniform(5, 14))
+        return bytes(np.frombuffer(letters, np.uint8)[g.integers(0, len(letters), n)])
+    kinds = [[(b"" if g.random() < 0.5 else b"KEY%d" % g.integers(0, 40), int(2 ** g.uniform(0, 3 if g.random() < 0.8 else 12)) if g.random() < 0.6 else 0, gaps[int(g.integers(0, len(gaps)))])
+              for _ in range(int(g.integers(1, 12)))] for _ in range(int(g.integers(1, 7)))]
+    said, out, length, end = [], [], 0, [b"\n", b"\r\n", b";\n", b" "][int(g.integers(0, 4))]
+    while length < size:
+        for name, back, gap in kinds[int(g.integers(0, len(kinds)))]:
+            word = said[-back] if 0 < back <= len(said) and g.random() > rare else new()
+            said.append(word)
+            out.append(name + gap + word + gap[::-1])
+            length += len(out[-1])
+        out.append(end if g.random() > 0.01 else g.bytes(int(g.integers(0, 40))))
+    return b"".join(out)[:size]
+
+
+def totals(g, size: int) -> bytes:
+    """Tables of numbers in text, where some columns follow from others: exactly, as the sum or the difference of two that may
+    stand far apart or in the last row, or nearly, as they rise together. Some rows are exceptions."""
+    n = int(g.choice([3, 5, 8, 20, 60, 127, 128, 129, 140]))
+    points = [int(g.choice([0, 0, 0, 1, 2, 5, 12])) for _ in range(n)]
+    if g.random() < 0.6:
+        points = [points[0]] * n
+    large = [int(2 ** g.uniform(1, 58 if g.random() < 0.2 else 30)) for _ in range(n)]
+    how = [str(g.choice(["new", "new", "walk", "sum", "less", "copy", "balance", "rises", "grows", "still"])) for _ in range(n)]
+    a, b = ([int(g.integers(0, k)) if k else 0 for k in range(n)] for _ in range(2))
+    rare, wide = g.choice([0, 0, 0.01, 0.2]), int(g.choice([0, 0, 6, 11, 21]))
+    gap, end = [b",", b" ", b"\t", b", ", b" | ", b";-", b"x"][int(g.integers(0, 7))], [b"\n", b"\r\n", b"}", b"},\n{", b"}\n", b""][int(g.integers(0, 6))]
+    names = [b'"k%d":' % k if g.random() < 0.8 else b"" for k in range(n)] if g.random() < 0.3 else [b""] * n
+    row, out, length = [int(g.integers(0, x + 1)) for x in large], [], 0
+    while length < size:
+        last, row = row, []
+        for k in range(n):
+            if not k or how[k] in ("new", "walk", "still"):
+                v = last[k] if how[k] == "still" else last[k] + int(g.integers(-9, 99)) if how[k] == "walk" else int(g.integers(-large[k] // 9, large[k] + 1))
+            else:
+                x, y = row[a[k]], row[b[k]]
+                v = {"sum": x + y, "less": x - y, "copy": x, "balance": last[k] + x, "rises": last[k] + x - last[a[k]] + int(g.integers(-3, 4)),
+                     "grows": last[k] * x // (last[a[k]] or 1) + int(g.integers(-3, 4))}[how[k]]
+            row.append(v if abs(v) < 10 ** 24 else int(g.integers(0, 99)))
+        cells = []
+        for k in range(n):
+            if g.random() < rare:
+                cells.append([b"", b"n/a", b"0", b"-", b"1.2.3", b"%d" % g.integers(0, 99), b"9" * int(g.integers(17, 45))][int(g.integers(0, 7))])
+                continue
+            t = str(abs(row[k])).rjust(points[k] + 1, "0")
+            t = ("-" if row[k] < 0 else "") + (t[:-points[k]] + "." + t[-points[k]:] if points[k] else t)
+            cells.append(t.rjust(wide).encode())
+        out.append(gap.join(x + c for x, c in zip(names, cells)) + end)
+        length += len(out[-1])
+        if g.random() < 0.005:
+            out.append(g.bytes(int(g.integers(0, 60))))
+    return b"".join(out)[:size]
+
+
+def padded(g, size: int) -> bytes:
+    """Records of a fixed length with parts that come a fixed number of times, whose lines are filled up with blanks or zeros. Now and then a line is missing, or a part more is there."""
+    size, wide, parts = size * 4, int(g.choice([0, 24, 40, 80, 200])), int(g.integers(1, 12))
+    fill, end = [b" ", b"0", b"\t"][int(g.integers(0, 3))], [b"\n", b"\r\n", b""][int(g.integers(0, 3))]
+    rare, names = g.choice([0, 0, 0.002, 0.05]), [b"".join(letters(g, int(g.integers(2, 14))) for _ in range(2)) for _ in range(int(g.integers(3, 9)))]
+    out, length, k = [], 0, 0
+    while length < size:
+        lines = [b"<rec %06d>" % k]
+        for _ in range(parts + int(g.random() < rare)):
+            lines += [n + b"%d" % g.integers(0, 10 ** (i % 4)) if i % 2 else n for i, n in enumerate(names)]
+        lines.append(b"</rec>")
+        text = b"".join(x.ljust(wide, fill) + end for x in lines if g.random() >= rare / 4)
+        out.append(text)
+        length += len(text)
+        k += 1
+    return b"".join(out)[:size]
+
+
+def coarse(g, size: int) -> bytes:
+    """Sound of few and far values in words of 2, 3 or 4 bytes, whole or as floats, in one channel or two that are nearly the same, behind a header."""
+    n, form = size // 4, str(g.choice(["<f4", "<i4", "<i2", ">i4", "<f8"]))
+    t, x = np.arange(n) / 11_025, np.zeros(n)
+    for _ in range(int(g.integers(1, 9))):
+        x += np.exp(-t * g.uniform(0, 3)) * np.sin(2 * np.pi * g.uniform(50, 4000) * t + g.uniform(0, 6)) * g.uniform(0.2, 1)
+    v = np.round(np.round(x / (np.abs(x).max() + 1e-9) * g.choice([3, 30, 120, 250, 4000]) + g.normal(0, g.choice([0, 0.4, 3]), n)) * g.choice([1, 7.9, 53.76, 256]))
+    if g.random() < 0.5:
+        v = np.stack([v, np.round(v * g.choice([1, 1, 0.98, 0.5]) + g.normal(0, g.choice([0, 0.3, 2]), n))], 1).reshape(-1)
+    v = np.clip(v, -32768, 32767)
+    return g.bytes(int(g.choice([0, 0, 1, 44, 58]))) + (v / 32768 if "f" in form else v * 65536 if "4" in form else v).astype(form).tobytes()
+
+
 def two_bytes(g, size: int) -> bytes:
     """Text of two bytes a character, in other data: whole, or as strings that zeros, lengths and flags part, at even and at odd places."""
     form = ["<u2", ">u2"][int(g.integers(0, 2))]
@@ -559,7 +740,8 @@ def two_bytes(g, size: int) -> bytes:
 
 # How the colors of a picture of cosines take turns: blocks of the first color across and down in each group, then for each block its color and its pair of tables.
 GROUPS = [(2, 2, (0, 0, 0, 0, 1, 2), (0, 0, 0, 0, 1, 1)), (1, 1, (0, 1, 2), (0, 1, 1)), (2, 1, (0, 0, 1, 2), (0, 0, 1, 1)), (1, 2, (0, 0, 1, 2), (0, 0, 1, 1)),
-          (1, 1, (0,), (0,)), (1, 1, (0, 1, 2), (0, 0, 0)), (2, 2, (0, 0, 0, 0, 1, 2), (0, 0, 0, 0, 0, 0))]
+          (1, 1, (0,), (0,)), (1, 1, (0, 1, 2), (0, 0, 0)), (2, 2, (0, 0, 0, 0, 1, 2), (0, 0, 0, 0, 0, 0)),
+          (1, 1, (0, 1, 2, 3), (0, 1, 1, 0)), (2, 2, (0, 0, 0, 0, 1, 2, 3, 3, 3, 3), (0, 0, 0, 0, 1, 1, 0, 0, 0, 0)), (1, 1, (0, 1, 2, 3), (0, 0, 0, 0))]     # black is as fine as the first
 ORDER = sorted(range(64), key=lambda i: (i // 8 + i % 8, i // 8 if (i // 8 + i % 8) % 2 else -(i // 8)))
 
 
@@ -581,11 +763,11 @@ def code_table(symbols) -> tuple[bytes, dict]:
 
 def cosine_codes(blocks: np.ndarray, kind, every: int = 0, fill: int = 1) -> tuple[list[bytes], bytes]:
     """Blocks of 64 whole numbers, in the order of ORDER and of the stream, as Huffman codes; with a mark after `every` groups. Gives the tables and the codes."""
-    n, last, items = len(kind[2]), [0, 0, 0], []
+    n, last, items = len(kind[2]), [0, 0, 0, 0], []
     for i, b in enumerate(blocks.tolist()):
         if i % n == 0 and every and i and i // n % every == 0:
             items.append(None)
-            last = [0, 0, 0]
+            last = [0, 0, 0, 0]
         color, table = kind[2][i % n], kind[3][i % n]
         d, last[color] = b[0] - last[color], b[0]
         items.append((2 * table, abs(d).bit_length(), d))
@@ -601,7 +783,7 @@ def cosine_codes(blocks: np.ndarray, kind, every: int = 0, fill: int = 1) -> tup
                 run += 1
         if run:
             items.append((2 * table + 1, 0, 0))
-    made = [code_table([x[1] for x in items if x and x[0] == t] or [0]) for t in range(4 if kind[3][-1] else 2)]
+    made = [code_table([x[1] for x in items if x and x[0] == t] or [0]) for t in range(4 if max(kind[3]) else 2)]
     out, bits, marks = b"", [], 0
     for x in items + [None]:
         if x:
@@ -635,7 +817,7 @@ def cosine_passes(blocks: np.ndarray, kind, across: int, script, cut: tuple[int,
     for color, low_at, high_at, low, more in script:
         items: list = []                                     # the table, the symbol and what comes behind it
         if not low_at:
-            last = [0, 0, 0]
+            last = [0, 0, 0, 0]
             for i in range(len(all_of)) if color == 3 else first[color]:
                 v, c = all_of[i][0] >> low, kind[2][i % n]
                 if more:
@@ -711,10 +893,10 @@ def cosine_blocks(planes: list[np.ndarray], kind, steps: np.ndarray) -> np.ndarr
     for k, px in enumerate(planes):
         high, wide = px.shape[0] // 8, px.shape[1] // 8
         b = m @ (px.reshape(high, 8, wide, 8).swapaxes(1, 2) - 128.0) @ m.T
-        done.append(np.rint(b.reshape(high, wide, 64)[:, :, ORDER] / steps[min(k, 1)]).astype(int))
+        done.append(np.rint(b.reshape(high, wide, 64)[:, :, ORDER] / steps[int(k in (1, 2))]).astype(int))
     across, down = done[0].shape[1] // kind[0], done[0].shape[0] // kind[1]
     y, x = np.mgrid[0:down, 0:across]
-    turns = [done[c][y * kind[1] + j // kind[0], x * kind[0] + j % kind[0]] if c == 0 else done[c][y, x] for j, c in enumerate(kind[2])]
+    turns = [done[c][y * kind[1] + (j - kind[2].index(c)) // kind[0], x * kind[0] + (j - kind[2].index(c)) % kind[0]] if c in (0, 3) else done[c][y, x] for j, c in enumerate(kind[2])]
     v = np.stack(turns, axis=2).reshape(-1, 64)
     return np.concatenate([np.clip(v[:, :1], -1023, 1023), np.clip(v[:, 1:], -1023, 1023)], axis=1)
 
@@ -726,22 +908,48 @@ def with_tables(tables: list[bytes], codes: bytes, steps, apart: int = 5, betwee
     return lists + b"".join((b"\xff\xc4\0" + bytes([len(tables[t]) & 255, t])[:apart])[-apart:] + tables[t] for t in order) + between + codes + b"\xff\xd9"
 
 
-def cosines(g, size: int) -> bytes:
+def plan(g, high: int, wide: int, paper: float, ink: float, letters: np.ndarray, soft: float, seed: int) -> np.ndarray:
+    """A drawing: paper, with lines, frames, areas and letters in ink, some of them many times. `letters` is shared, so that they come again."""
+    g = np.random.default_rng(seed)
+    v = np.full((high, wide), paper)
+    for _ in range(int(g.integers(0, 30))):
+        a, b, r, way = int(g.integers(0, high)), int(g.integers(0, wide)), int(2 ** g.uniform(1, 7)), int(g.integers(0, 6))
+        tone = ink if g.random() < 0.8 else float(g.integers(0, 256))
+        if way == 0: v[a : a + int(g.integers(1, 3))] = tone
+        elif way == 1: v[:, b : b + int(g.integers(1, 3))] = tone
+        elif way == 2: v[a : a + r, b : b + 3 * r] = tone
+        elif way == 3: v[np.arange(high), np.clip(b + np.arange(high) * int(g.integers(-9, 10)) // 8, 0, wide - 1)] = tone
+        elif way == 4: v[:: int(g.choice([8, 16, 24, 11]))] = tone
+        else:
+            for k in range(b, min(b + 6 * r, wide - 8), 8):
+                if a + 9 < high: v[a : a + 9, k : k + 6] = np.where(letters[int(g.integers(0, len(letters)))], tone, v[a : a + 9, k : k + 6])
+    return v + g.normal(0, soft, v.shape) * (g.random(v.shape) < 0.1)
+
+
+def plans(g, size: int) -> bytes:
+    """Drawings in blocks of cosines: the finer numbers follow from the coarser ones, and many blocks come again. Some are in four colors."""
+    return cosines(g, size, len(GROUPS), g.random() < 0.8)
+
+
+def cosines(g, size: int, kinds: int = 7, drawn_ones: bool = False) -> bytes:
     """Pictures as cameras and web pages have them: blocks of cosines, rounded and in Huffman codes. Now and then cut off, damaged, without the steps, or twice."""
     out = b""
     for _ in range(int(g.choice([1, 1, 2]))):
-        kind = GROUPS[int(g.integers(0, len(GROUPS)))]
+        kind = GROUPS[int(g.integers(0, kinds))]
         groups = max(int(size * 2 ** g.uniform(-1, 1)) // (40 * len(kind[2])), 4)
         across = int(g.integers(2, max(3, min(groups // 2, 90))))
         down = max(groups // across, 1)
         planes = []
         for k in range(max(kind[2]) + 1):
-            high, wide = 8 * down * (kind[1] if not k else 1), 8 * across * (kind[0] if not k else 1)
+            high, wide = 8 * down * (kind[1] if k in (0, 3) else 1), 8 * across * (kind[0] if k in (0, 3) else 1)
             y, x = np.mgrid[0:high, 0:wide]
             px = 128 + g.uniform(0, 90) * np.sin(y / g.uniform(5, 200) + k) + g.uniform(0, 90) * np.cos(x / g.uniform(5, 200) - k) + g.normal(0, g.uniform(0.1, 20), y.shape)
             for _ in range(int(g.integers(0, 12))):
                 px[int(g.integers(0, high)):, int(g.integers(0, wide)):][:int(g.integers(1, 90)), :int(g.integers(1, 90))] = g.integers(0, 256)
             planes.append(np.clip(px, 0, 255))
+        if drawn_ones:
+            letters, soft, tones = g.random((int(g.integers(2, 30)), 9, 6)) < 0.4, float(g.choice([0, 0, 3, 20])), g.choice([0, 255, 40, 128, 200, 240], 2)
+            planes = [plan(g, *px.shape, *(tones if k in (0, 3) or g.random() < 0.5 else (128, 128)), letters, soft, int(g.integers(1 << 30)) if not k else 7) for k, px in enumerate(planes)]
         rough = np.add.outer(np.arange(8), np.arange(8)).ravel()[ORDER]
         steps = np.clip(np.rint((g.uniform(1, 16, (2, 1)) + g.uniform(0, 8, (2, 1)) * rough + g.uniform(0, 3, (2, 64)))), 1, 255)
         blocks = cosine_blocks(planes, kind, steps)
@@ -786,13 +994,88 @@ def long(g, size: int) -> bytes:
     return bytes(out)
 
 
-def video(g, size: int) -> bytes:
+def waves(g, rows: int) -> np.ndarray:
+    """Rows of sound in whole numbers of 2 to 4 bytes, with either end first, in 1 to 8 channels, as bytes. Low bits may always be the same, as where 16 bits were written as 24, but for a few words."""
+    c, w = int(g.choice([1, 2, 2, 2, 3, 6, 8])), int(g.choice([2, 3, 3, 3, 4]))
+    bits = int(g.choice([8 * w, min(24, 8 * w), 16, int(g.integers(8, 8 * w + 1))]))
+    t = np.arange(rows)
+    common = sum(np.sin(t * 10 ** g.uniform(-3, 0) + g.uniform(0, 6)) * g.uniform(0.1, 1) for _ in range(3))
+    alike = g.random() < 0.6
+    x = np.stack([(common if alike else np.sin(t * 10 ** g.uniform(-3, 0))) * g.uniform(0, 1) + g.normal(0, 10 ** g.uniform(-5, -0.5), rows) for _ in range(c)], 1)
+    x *= g.random(c) > 0.1                               # some channels are silent
+    if g.random() < 0.3:                                 # and all of them for a time
+        a = int(g.integers(0, rows))
+        x[a:a + rows // 3] = 0
+    top = 1 << bits - 1
+    v = np.clip(np.rint(x / max(1e-9, np.abs(x).max()) * top * 2 ** -g.uniform(0, bits / 2)), -top, top - 1).astype(np.int64)
+    free = 8 * w - bits
+    v = v << free | (int(g.integers(0, 1 << free)) if g.random() < 0.4 else 0)
+    if g.random() < 0.3:
+        for _ in range(int(g.integers(1, 6))):
+            v[int(g.integers(0, rows)), int(g.integers(0, c))] ^= 1 << int(g.integers(0, 8 * w - 1))
+    b = v.astype("<i8")[:, :, None].view(np.uint8)[:, :, :w]
+    return (b[:, :, ::-1] if g.random() < 0.4 else b).reshape(rows, c * w)
+
+
+def sound(g, size: int) -> bytes:
+    """Sound behind a head of any length, with a tail or a cut at the end."""
+    b = waves(g, max(16, size // 6))[:max(16, size // 2)].tobytes()
+    return g.bytes(int(g.choice([0, 0, 44, 46, 68, int(g.integers(1, 80))]))) + b[:len(b) - int(g.integers(0, 9))] + g.bytes(int(g.choice([0, 0, int(g.integers(1, 60))])))
+
+
+def without_gaps(x: np.ndarray, bits: int, order: int) -> bytes:
+    """Samples of 10, 12 or 14 bits as cameras write them. order: the high bits first, or the low ones; the first so in words of 2 or 4 bytes that are turned round, and the second in such of 4; the upper
+    8 bits of each of 4 or 2 and then what is left of all, or for 12 bits, between them."""
+    if order > 4:
+        k, z = 2 if bits == 12 else 4, bits - 8
+        few = x.astype(np.uint32).reshape(-1, k)
+        rest = sum((few[:, i] & (1 << z) - 1) << z * i for i in range(k))
+        b = np.concatenate([few >> z, np.stack([rest >> 8 * j for j in range(k * z // 8)], 1)], 1).astype(np.uint8)
+        return (b[:, [0, 2, 1]] if order == 6 else b).tobytes()
+    low = order in (1, 4)
+    b = np.unpackbits(x.astype("<u2").reshape(-1, 1).view(np.uint8), axis=1, bitorder="little")[:, :bits]
+    b = np.packbits((b if low else b[:, ::-1]).reshape(-1), bitorder="little" if low else "big")
+    return b.reshape(-1, (1, 1, 2, 4, 4)[order])[:, ::-1].tobytes()
+
+
+def moved(g, size: int) -> bytes:
+    """Numbers that wander, a few letters or none, and numbers again: from there on they stand at other places, or are of another width."""
+    out = bytearray()
+    while len(out) < size:
+        step, wide, count = int(g.choice([2, 5, 10, 60, 2000])), str(g.choice(["<i2", "<i4", "<i4", ">i4", "<i8"])), int(size / 16 * 2 ** g.uniform(0, 3))
+        steps = g.integers(-step, step + 1, count)
+        if g.random() < 0.5: steps = g.choice(steps[:5], count)
+        out += np.cumsum(steps).astype(wide).tobytes() + g.integers(97, 123, int(g.integers(0, 40)), dtype=np.uint8).tobytes()
+    return bytes(out)
+
+
+def alike(g, size: int) -> bytes:
+    """Long records of which each is the one before but for a number or two, now and then for a letter, and some megabytes of them at times: nearly every byte is certain, and then one isn't."""
+    text = bytearray(words(g, int(100 * 2 ** g.uniform(0, 6))))
+    places, digits, out = sorted(int(x) for x in g.integers(0, len(text) + 1, int(g.integers(1, 4)))), int(g.integers(1, 9)), bytearray()
+    for i in range(int(max(3, min(size * 2 ** g.uniform(2, 7), 6_000_000) // len(text)))):
+        if g.random() < 0.002: text[int(g.integers(0, len(text)))] ^= int(g.integers(1, 256))
+        last = 0
+        for k, at in enumerate(places):
+            out += text[last:at] + b"%0*d" % (digits, i * 7 if k == 1 else int(g.integers(0, 10**digits)))
+            last = at
+        out += text[last:] + b"\n"
+    return bytes(out)
+
+
+def video(g, size: int, camera: bool = False) -> bytes:
     """Frames of a picture that moves, in one of the forms in which files hold them, often with a mark or sound between them. Frames are looked for from 128 KB on,
-    so it is longer than asked for."""
-    form, bits = str(g.choice(["420"] * 5 + ["422", "422", "nv12", "444", "grey", "uyvy", "bgr", "bgra"])), int(g.choice([8, 8, 8, 9, 10, 12]))
+    so it is longer than asked for. camera: also in the forms in which cameras write."""
+    form, bits = str(g.choice(["420"] * 5 + ["422", "422", "nv12", "nv16", "444", "grey", "uyvy", "yuyv", "bgr", "bgra", "words of uyvy", "words of bgr"] + ["mosaic", "tight grey", "tight mosaic", "tight mosaic", "tight uyvy", "tight bgr"] * camera)), int(g.choice([8, 8, 8, 9, 10, 12] + [16] * camera))
+    if form[:5] == "words": bits = 10
+    if form[:5] == "tight": bits = int(g.choice([10, 12, 14]))
     h, w = 2 * int(g.integers(g.choice([8, 40, 60]), 120)), 2 * int(g.integers(40, 150))
-    pixel = {"420": 1.5, "nv12": 1.5, "422": 2, "uyvy": 2, "444": 3, "bgr": 3, "bgra": 4, "grey": 1}[form] * (1 if bits == 8 else 2)
-    frames = max(2, round((140_000 + size % 200_000) / (pixel * h * w)))
+    if form[:5] == "tight": w = w // 16 * 16
+    pixel = {"420": 1.5, "nv12": 1.5, "422": 2, "nv16": 2, "uyvy": 2, "yuyv": 2, "444": 3, "bgr": 3, "bgra": 4, "grey": 1, "words of uyvy": 1.4, "words of bgr": 2,
+             "mosaic": 1, "tight grey": 0.8, "tight mosaic": 0.8, "tight uyvy": 1.6, "tight bgr": 2.4}[form] * (1 if bits == 8 else 2)
+    much = (140_000 + size % 200_000) * (4 if bits == 16 or form[:5] == "tight" else 1)     # samples that use all bits are looked for in more data only
+    if much > 400_000 and pixel * h * w > 40_000 and g.random() < 0.15: much = 4_300_000
+    frames = max(2, round(much / (pixel * h * w)))
     y, x = np.mgrid[0:h + 80, 0:w + 80]
     whole = [128 + sum(g.uniform(2, 30) * np.sin(x / g.uniform(2, 90) + y / g.uniform(-90, 90) + g.uniform(0, 6)) for _ in range(4)) * much for much in (1, 0.3, 0.3)]
     for _ in range(int(g.integers(0, 9))):
@@ -800,31 +1083,400 @@ def video(g, size: int) -> bytes:
         whole[0][a:a + h // 3, b:b + w // 4] += g.uniform(-60, 60)
     (down, across), grain, still, black = g.integers(-3, 4, 2) * int(g.integers(0, 3)), g.choice([0, 0.5, 1, 2, 4]), g.random() < 0.15, int(g.choice([0, 0, 0, 1, frames // 2]))
     order, way = str(g.choice(["<u2", "<u2", ">u2"])) if bits > 8 else "u1", int(g.integers(0, 5))
+    zeros, wider, swap, low, spare = min(int(g.choice([0, 0, 2, 16 - bits])), 16 - bits) if bits > 8 else 0, g.choice([1, 1, 1, 1.17, 1.6, 4]), g.random() < 0.5, int(g.choice([0, 2])), int(g.choice([0, 0, 1, 3]))
+    way_of_bits = int(g.integers(0, 7 if bits == 12 else 6)) if camera else 0
     mark, last, out = g.bytes(int(g.integers(1, 40))), b"", g.bytes(int(g.integers(0, 90)))
-    sound = (9000 * np.sin(np.arange(frames * 1700)[:, None] * [0.031, 0.047]) + g.normal(0, 40, (frames * 1700, 2))).astype("<i2")
+    tones = waves(g, frames * 1700)
     for t in range(frames):
         a, b = (40 + t * down) % 80, (40 + t * across) % 80
         p = [q[a:a + h, b:b + w] + g.normal(0, grain, (h, w)) if t >= black else np.full((h, w), 16.0 if q is whole[0] else 128.0) for q in whole]
         if still:                                        # all but a part of it is as in the first frame
             p = [q[:h, :w] + (np.add.outer(np.arange(h), np.arange(w)) < 40) * (t % 7) * 9 for q in whole]
-        l, u, v = (np.clip(np.round(q * (1 << bits - 8)), 0, (1 << bits) - 1).astype(order) for q in p)
+        l, u, v = (np.clip(np.round(np.round(q * (1 << bits - 8) / wider) * wider), 0, (1 << bits) - 1).astype("<u4") << zeros for q in p)      # some values may never occur
+        if form[:5] == "words":                          # three samples in 32 bits. The rows may be longer than the picture
+            row = np.stack([np.where(np.arange(w) % 2, v, u), l] if form == "words of uyvy" else [l, u, v], 2).reshape(h, -1) >> zeros
+            row = np.pad(row, ((0, 0), (0, -row.shape[1] % (3 if form == "words of bgr" else 96))))
+            word = ((row[:, ::3] | row[:, 1::3] << 10 | row[:, 2::3] << 20) << low | spare << (0 if low else 30)).astype(">u4" if swap else "<u4")
+        if form[-6:] == "mosaic":                        # one color at each place of a cell of 2 x 2
+            l[::2, ::2], l[1::2, 1::2] = (l[::2, ::2] + 2 * u[::2, ::2]) // 4, (l[1::2, 1::2] + v[1::2, 1::2]) // 3
+        if form[:5] == "tight":                          # no bits between the samples
+            row = {"uyvy": lambda: np.stack([np.where(np.arange(w) % 2, v, u), l], 2), "bgr": lambda: np.stack([v, l, u], 2)}.get(form[6:], lambda: l)() >> zeros
+            tight = np.frombuffer(without_gaps(row, bits, way_of_bits), np.uint8)
+        l, u, v = (q.astype(order) for q in (l, u, v))
         match form:
             case "420" | "422":
                 planes = [l] + [c[:: 2 if form == "420" else 1, ::2] for c in (u, v)]
             case "nv12":
                 planes = [l, np.stack([u[::2, ::2], v[::2, ::2]], 2)]
-            case "uyvy":
-                planes = [np.stack([np.where(np.arange(w) % 2, v, u), l], 2)]
+            case "nv16":
+                planes = [l, np.stack([u[:, ::2], v[:, ::2]], 2)]
+            case "uyvy" | "yuyv":
+                planes = [np.stack([np.where(np.arange(w) % 2, v, u), l][::1 if form == "uyvy" else -1], 2)]
+            case "words of uyvy" | "words of bgr":
+                planes = [word]
+            case "tight grey" | "tight mosaic" | "tight uyvy" | "tight bgr":
+                planes = [tight]
             case "bgr" | "bgra":
                 planes = [np.stack([v, l, u, np.full_like(l, 255)][:len(form)], 2)]
             case _:
                 planes = [l, u, v] if form == "444" else [l]
         last = last if last and g.random() < 0.1 else b"".join(q.tobytes() for q in planes)     # some come twice
-        out += last + (b"", mark, mark + bytes([t % 256, t // 256]), mark + sound[t * 1700:(t + 1) * 1700 - t % 2].tobytes(), g.bytes(t % 5))[way]
+        out += last + (b"", mark, mark + bytes([t % 256, t // 256]), mark + tones[t * 1700:(t + 1) * 1700 - t % 2].tobytes(), g.bytes(t % 5))[way]
     return out
 
 
-KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines, video]
+def camera(g, size: int) -> bytes:
+    """Video whose samples may use all 16 bits, or have no gaps between them, or one color at each place. Only by name, as the others stay what they are then."""
+    return video(g, size, True)
+
+
+# How fax machines write a run of white or black points: 0 to 63, then 64 to 1728 in steps of 64, and 1792 to 2560 for both.
+RUNS = [
+    ("00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 "
+    "0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 "
+    "00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 "
+    "01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100 11011 10010 010111 0110111 00110110 00110111 01100100 01100101 "
+    "01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 "
+    "010011001 010011010 011000 010011011").split(),
+    ("0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 "
+    "00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 "
+    "000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 "
+    "000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 "
+    "000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111 "
+    "0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 "
+    "0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 "
+    "0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101").split(),
+]
+LONG_RUNS = ("00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 "
+    "000000011110 000000011111").split()
+SIDES = {-3: "0000010", -2: "000010", -1: "010", 0: "1", 1: "011", 2: "000011", 3: "0000011"}
+
+
+def fax(points: np.ndarray, ahead: bool = False, end: bool = True) -> str:
+    """The bits of a black and white picture as fax machines write it (T.6). `ahead`: runs are written out at once if passing by the row above leads to that anyway, as some programs do."""
+    def run(color: int, n: int) -> str:
+        out = ""
+        while n >= 2624:
+            out, n = out + LONG_RUNS[12], n - 2560
+        if n >= 1792:
+            out, n = out + LONG_RUNS[(n - 1792) // 64], n % 64
+        elif n >= 64:
+            out, n = out + RUNS[color][63 + n // 64], n % 64
+        return out + RUNS[color][n]
+
+    out, wide = [], points.shape[1]
+    above: list[int] = []
+
+    def after(changes: list[int], x: int, c: int) -> int:                        # the index of the first change beyond x to the other color
+        i = bisect.bisect_right(changes, x)
+        return i + (i % 2 != c)
+
+    def at(changes: list[int], i: int) -> int:
+        return changes[i] if i < len(changes) else wide
+
+    for row in points:
+        now = np.flatnonzero(np.diff(np.concatenate([[0], row.astype(np.int8)]))).tolist()
+        a, color = -1, 0
+        while a < wide:
+            i, j = after(above, a, color), after(now, a, color)
+            b1, b2, a1, a2 = at(above, i), at(above, i + 1), at(now, j), at(now, j + 1)
+            side = a1 - b1
+            if b2 < a1:
+                k, many = i + 2, 1
+                while ahead and at(above, k + 1) < a1 and many < 6:
+                    k, many = k + 2, many + 1
+                if not ahead or (many < 6 and abs(a1 - at(above, k)) <= 3):
+                    out.append("0001")
+                    a = b2
+                    continue
+                side = 9
+            if abs(side) <= 3:
+                out.append(SIDES[side])
+                a, color = a1, 1 - color
+            else:
+                out.append("001" + run(color, a1 - max(a, 0)) + run(1 - color, a2 - a1))
+                a = a2
+        above = now
+    return "".join(out) + ("000000000001" * 2 if end else "")
+
+
+def scanned(g: np.random.Generator, size: int) -> bytes:
+    """Pictures of black and white points within text that says how large they are, as rows of bits or as a fax. Now and then damaged, cut off, twice, or of another size than the text says.
+    Only by name, as the others stay what they are then."""
+    out, before = bytearray(), []
+    form, ahead, gap = int(g.integers(0, 4)), bool(g.integers(0, 2)), int(g.integers(0, 3))
+    share = float(g.choice([0, 0.5, 1]))
+    while len(out) < 4 * size:
+        if before and g.random() < 0.1:
+            out += before[int(g.integers(0, len(before)))]
+            continue
+        wide = int(2 ** g.uniform(0, 11 if g.random() < 0.9 else 14))
+        high = int(2 ** g.uniform(0, 7))
+        kind = int(g.integers(0, 5))
+        if kind == 0:
+            points = np.zeros((high, wide), bool)
+        elif kind == 1:
+            points = g.random((high, wide)) < g.random()
+        elif kind == 2:                                   # upright strokes that lean a little
+            row = np.cumsum(g.random(wide) < 2 ** g.uniform(-8, -1)) % 2 > 0
+            lean = g.uniform(-0.5, 0.5)
+            points = np.array([np.roll(row, int(y * lean)) for y in range(high)]).reshape(high, wide)
+        else:                                             # blots
+            points = np.zeros((high, wide), bool)
+            for _ in range(int(g.integers(1, 40))):
+                y, x, r = int(g.integers(0, high)), int(g.integers(0, wide)), int(g.integers(1, 12))
+                points[max(0, y - r):y + r, max(0, x - r):x + r * int(g.integers(1, 5))] = True
+            points ^= g.random((high, wide)) < 0.002
+        if g.random() < share:
+            bits = fax(points, ahead if g.random() < 0.95 else not ahead, g.random() < 0.9)
+            bits += ("0" if g.random() < 0.95 else "1") * (-len(bits) % 8)
+            data = bytearray(int(bits or "0", 2).to_bytes((len(bits) + 7) // 8, "big"))
+        else:
+            data = bytearray(np.packbits(points ^ (form % 2 > 0), axis=1).tobytes())
+        odd = g.random()
+        if odd < 0.05 and data:
+            data[int(g.integers(0, len(data)))] ^= 1 << int(g.integers(0, 8))
+        elif odd < 0.1:
+            data = data[:int(g.integers(0, len(data) + 1))]
+        elif odd < 0.13:
+            high += int(g.integers(-2, 3))
+        elif odd < 0.16:                                  # another one follows without a word
+            data += data[:int(g.integers(0, len(data) + 1))]
+        head = [b"\nBI\n/W %d\n/H %d\n/IM true\n/BPC 1\nID ", b"picture of %d by %d points:\n", b"<< /Type 7 /Width %d /Height %d /K -1 >>\r\nstream\r\n", b"P4\n%d %d\n"][form] % (wide, high)
+        piece = head + bytes(data) + [b"\nEI Q\nBT 12.3 0 Td (some words) Tj\n", b" \n", b"\r\nendstream\r\n", b"\nand so on, "][form]
+        if g.random() < 0.2:
+            piece += words(g, 40 + int(g.integers(0, 400)))
+        if len(before) < 20:
+            before.append(piece)
+        out += piece + b"." * gap
+    return bytes(out)
+
+
+KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines, video, sound, sound]
+
+
+def sensor(g, size: int) -> bytes:
+    """One picture as the sensor of a camera saw it, among other data, as raw photos hold it. It is longer than asked for. Only by name, as the others stay what they are then."""
+    bits = int(g.choice([8, 10, 12, 14, 16]))
+    form = str(g.choice(["as it is", "high byte first", "at the top", "tight"])) if 8 < bits < 16 else "as it is"
+    w, samples = 16 * int(g.integers(20, 90)), (560_000 + size % 500_000) * 8 // (bits if form == "tight" or bits == 8 else 16)
+    h = samples // w // 2 * 2 + 2
+    y, x = np.mgrid[0:h, 0:w]
+    light, red, blue = (sum(g.uniform(2, 30) * np.sin(x / g.uniform(9, 300) + y / g.uniform(-300, 300) + g.uniform(0, 6)) for _ in range(4)) for _ in range(3))
+    for _ in range(int(g.integers(0, 9))):
+        a, b = int(g.integers(0, h)), int(g.integers(0, w))
+        light[a:a + h // 3, b:b + w // 4] += g.uniform(-60, 60)
+    green, grain = int(g.integers(0, 2)), g.choice([0, 0.3, 1, 2, 4])
+    m = 128 + light
+    m[green::2, ::2], m[1 - green::2, 1::2] = g.uniform(0.3, 0.9) * m[green::2, ::2] + 0.2 * red[green::2, ::2], g.uniform(0.2, 0.9) * m[1 - green::2, 1::2] + 0.2 * blue[1 - green::2, 1::2]
+    m += g.normal(0, 1, (h, w)) * grain * np.sqrt(np.clip(m, 1, 255) / 128)
+    if g.random() < 0.3: m[:, :2 * int(g.integers(1, 20))] = g.uniform(0, 30)            # columns that no light gets to
+    m = np.clip(np.round(m * 2.0 ** (bits - 8)), 0, (1 << bits) - 1).astype("<u2")
+    if form == "at the top": m <<= 16 - bits
+    if g.random() < 0.3 and bits > 8:                        # all samples have zeros at the bottom, but for some
+        m &= 0xFFFC << (16 - bits if form == "at the top" else 0) & 0xFFFF
+        some = g.random((h, w)) < g.choice([1e-5, 1e-4, 9e-4, 3e-3])
+        m[some] |= int(g.integers(1, 4)) << (16 - bits if form == "at the top" else 0)
+    body = without_gaps(m, bits, int(g.integers(0, 7 if bits == 12 else 6))) if form == "tight" else m.astype("u1" if bits == 8 else ">u2" if form == "high byte first" else "<u2").tobytes()
+    other = lambda: (g.bytes, bytes, lambda n: bytes(g.integers(97, 123, n, dtype=np.uint8)))[int(g.integers(0, 3))](int(g.integers(0, 1 << int(g.integers(3, 17)))))
+    if g.random() < 0.15: body = body[:len(body) // 2] + other() + body[len(body) // 2:]
+    return other() + body + other()
+
+
+def copied(g: np.random.Generator, size: int) -> bytes:
+    """Stretches that were there before, as they were or with changes, between new data. In blocks of 20 KB most come from an earlier block. Only by name, as the others stay what they are then."""
+    out = bytearray()
+    while len(out) < 8 * size:
+        if len(out) < 3000 or g.random() < 0.35:
+            out += KINDS[int(g.integers(0, len(KINDS)))](g, int(300 * 2 ** g.uniform(0, 7)))[:40_000]
+            continue
+        n = int(40 * 2 ** g.uniform(0, 11))
+        at = int(g.integers(0, len(out)))
+        piece = bytearray(out[at:at + n])
+        if g.random() < 0.15:                             # it goes on in itself
+            piece = bytearray((bytes(out[-int(g.integers(1, 9000)):]) * (n // 100 + 1))[:n])
+        for _ in range(int(g.integers(0, 4)) if g.random() < 0.4 else 0):
+            piece[int(g.integers(0, len(piece)))] ^= 1 << int(g.integers(0, 8))
+        out += piece
+    return bytes(out)
+
+
+def own_block(g: np.random.Generator, text: bytes) -> tuple[str, int]:
+    """One block of bzip2 as no known packer would write it: tables, the choice between them, and which of equal rows it names are left to chance. Returns its bits and its sum."""
+    run, i = bytearray(), 0
+    while i < len(text):
+        j = i
+        while j < len(text) and j - i < 255 and text[j] == text[i]:
+            j += 1
+        run += text[i:min(j, i + 4)] + (bytes([j - i - 4]) if j - i >= 4 else b"")
+        i = j
+    twice, n = bytes(run) * 2, len(run)
+    order = sorted(range(n), key=lambda k: twice[k:k + n])
+    same = [r for r, k in enumerate(order) if twice[k:k + n] == run]
+    used = sorted(set(run))
+    recent, symbols, zeros = list(used), [], 0
+    for k in order + [None]:
+        at = recent.index(twice[k + n - 1]) if k is not None else -1
+        if at == 0:
+            zeros += 1
+            continue
+        while zeros:
+            symbols.append(1 - zeros % 2)
+            zeros = (zeros - 1) // 2
+        symbols.append(at + 1 if at > 0 else len(used) + 1)
+        if at > 0:
+            recent.insert(0, recent.pop(at))
+    alpha, tables, spans = len(used) + 2, int(g.integers(2, 7)), (len(symbols) + 49) // 50
+    pick, picks, recent = [int(t) for t in g.integers(0, tables, spans)], "", list(range(tables))
+    for t in pick:
+        at = recent.index(t)
+        picks += "1" * at + "0"
+        recent.insert(0, recent.pop(at))
+    codes, lengths = [], ""
+    for _ in range(tables):
+        least = max(1, (alpha - 1).bit_length())
+        length = [least + int(x) for x in (g.integers(0, 4, alpha) if g.random() < 0.7 else np.zeros(alpha, int))]
+        now, code, value = length[0], [""] * alpha, 0
+        lengths += f"{now:05b}"
+        for v in range(alpha):
+            lengths += "10" * (length[v] - now) + "11" * (now - length[v]) + "0"
+            now = length[v]
+        for l in range(1, 21):
+            for v in range(alpha):
+                if length[v] == l:
+                    code[v] = f"{value:0{l}b}"
+                    value += 1
+            value *= 2
+        codes.append(code)
+    total = 0xFFFFFFFF
+    for b in text:
+        total ^= b << 24
+        for _ in range(8):
+            total = (total << 1 ^ (0x04C11DB7 if total >> 31 else 0)) & 0xFFFFFFFF
+    total ^= 0xFFFFFFFF
+    groups = [any(b >> 4 == h for b in used) for h in range(16)]
+    names = "".join("01"[x] for x in groups) + "".join("01"[16 * h + l in used] for h in range(16) if groups[h] for l in range(16))
+    data = "".join(codes[pick[k // 50]][v] for k, v in enumerate(symbols))
+    return f"{0x314159265359:048b}{total:032b}0{same[int(g.integers(0, len(same)))]:024b}{names}{tables:03b}{spans:015b}{picks}{lengths}{data}", total
+
+
+def own_stream(g, text: bytes) -> bytes:
+    """Such blocks, of any length, as a whole stream, which Python can read."""
+    bits, total = "", 0
+    while text:
+        n = int(g.integers(1, 2500))
+        one, s = own_block(g, text[:n])
+        bits, total, text = bits + one, ((total << 1 | total >> 31) & 0xFFFFFFFF) ^ s, text[n:]
+    bits += f"{0x177245385090:048b}{total:032b}"
+    bits += "0" * (-len(bits) % 8)
+    return b"BZh" + b"%d" % g.integers(1, 10) + int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+def sorted_blocks(g, size: int) -> bytes:
+    """Streams of bzip2, by its own library and by the packer above, one behind the other or with something between them, whole, cut or damaged. Only by name, too."""
+    out = b""
+    for _ in range(int(g.integers(1, 7))):
+        n = int(size * 2 ** g.uniform(-4, 4))
+        text = b"".join(PLAIN[int(g.integers(0, len(PLAIN)))](g, n) for _ in range(int(g.integers(1, 4))))
+        text = [text, text, bytes(int(n * 2 ** g.uniform(0, 8))), (text[:int(g.integers(1, 40))] or b"x") * int(g.integers(1, 3000)), b""][int(g.integers(0, 5))]
+        one = own_stream(g, text[:int(2 ** g.uniform(0, 13))]) if g.random() < 0.3 else bz2.compress(text, int(g.integers(1, 10)))
+        way = int(g.integers(0, 8))
+        if way == 0:
+            one = one[int(g.integers(0, len(one))):]
+        elif way == 1:
+            one = one[:int(g.integers(0, len(one)))]
+        elif way == 2:
+            one = bytearray(one)
+            one[int(g.integers(0, len(one)))] ^= 1 << int(g.integers(0, 8))
+        out += bytes(one) + (b"", b"", g.bytes(int(g.integers(0, 12))), words(g, 400), deflated(g, 2000))[int(g.integers(0, 5))]
+    return out
+
+
+def drawn(g, size: int) -> bytes:
+    """Pictures as programs draw them, with pixels of 1 to 4 bytes: grounds, boxes, discs, and letters from a small alphabet. Some have few rows, or long ones, or one that is as short as rows can be; some break off, change their row, or lie behind a header or among others. Only by name, too."""
+    out = b""
+    for _ in range(int(g.integers(1, 4))):
+        pix = int(g.integers(1, 5))
+        w = [int(2 ** g.uniform(3, 10)), int(2 ** g.uniform(12, 14.1)), int(g.integers(1, 20))][int(g.choice([0, 0, 0, 0, 1, 2]))]
+        h = int(np.clip(2 ** g.uniform(2, 9), 1, 600_000 // (w * pix) + 1))
+        y, x = np.mgrid[:h, :w]
+        v = np.full((h, w), int(g.integers(0, 256)))
+        letters = g.integers(0, 256, (int(g.integers(2, 40)), 9, 6)) * (g.random((1, 9, 6)) < 0.5)
+        for _ in range(int(g.integers(0, 40))):
+            a, b, r = int(g.integers(0, h)), int(g.integers(0, w)), int(2 ** g.uniform(1, 7))
+            tone, way = int(g.integers(0, 256)), int(g.integers(0, 4))
+            if way == 0: v[a:a + r, b:b + 3 * r] = tone
+            elif way == 1: v[np.hypot(y - a, x - b) < r] = tone
+            elif way == 2: v[a:a + r, b:b + r] += (np.arange(v[a:a + r, b:b + r].shape[1]) // int(g.integers(1, 9)))[None]      # a gradient
+            else:
+                for k in range(b, min(b + 6 * r, w - 6), 7):
+                    if a + 9 < h: v[a:a + 9, k:k + 6] = letters[int(g.integers(0, len(letters)))]
+        if g.random() < 0.2: v = v + (g.random(v.shape) < g.uniform(0, 0.1)) * g.integers(0, 256, v.shape)
+        table = g.integers(0, 256, (256, pix), dtype=np.uint8) if g.random() < 0.5 else np.arange(256)[:, None].repeat(pix, 1).astype(np.uint8)
+        b = table[v.astype(int) % 256].reshape(h, -1).tobytes()
+        way = int(g.integers(0, 6))
+        if way == 0: b = b[:int(g.integers(1, len(b) + 1))]
+        elif way == 1: b = b[:len(b) // 3] + b[len(b) // 3 + int(g.integers(1, 9)):]                # from here on the row begins elsewhere
+        elif way == 2: b = g.bytes(int(g.integers(1, 200))) + b
+        elif way == 3 and len(b) > 1: b = zlib.compress(b"".join(b"\0" + b[k:k + w * pix] for k in range(0, len(b), w * pix)), int(g.integers(1, 10)))      # as in a PNG file
+        out += b
+    return out
+
+
+def colors(g, size: int) -> bytes:
+    """Pictures whose pixels are few different words of 1, 3 or 4 bytes, in any order of the colors: bare, behind a header, or in rows as PNG has them, and those within a zip. Only by name, too."""
+    out = b""
+    for _ in range(int(g.integers(1, 4))):
+        w, h = int(2 ** g.uniform(4, 9.5)), int(2 ** g.uniform(4, 9))
+        k, pix = int(2 ** g.uniform(1, [8, 13][int(g.integers(0, 2))])), int(g.choice([1, 3, 3, 3, 4]))
+        k = min(k, 256) if pix == 1 else k
+        way = int(g.integers(0, 4))
+        x, y = np.meshgrid(np.arange(w), np.arange(h))
+        if way == 0:                                         # soft, with noise
+            v = np.sin(x * g.uniform(0, 0.1) + 1) + np.cos(y * g.uniform(0, 0.1)) + g.normal(0, g.uniform(0, 0.2), (h, w))
+        elif way == 1:                                       # areas of one color, and thin lines
+            v = np.zeros((h, w))
+            for _ in range(int(g.integers(1, 30))):
+                a, b = int(g.integers(0, h)), int(g.integers(0, w))
+                v[a:a + int(g.integers(1, 90)), b:b + int(g.integers(1, 90))] = g.random()
+        elif way == 2:
+            v = g.random((h, w))
+        else:                                                # the same again and again
+            v = np.tile(g.random((8, 8)), (h // 8 + 1, w // 8 + 1))[:h, :w]
+        index = ((v - v.min()) / (np.ptp(v) + 1e-9) * (k - 1)).astype(int)
+        if g.random() < 0.3:                                 # under rows of another kind, which pass for a header
+            top = int(g.integers(1, h // 2 + 1))
+            index[:top] = g.integers(0, k, (top, w)) if g.random() < 0.7 else 0
+        table = g.integers(0, 256, (k, pix), dtype=np.uint8) if g.random() < 0.6 else (np.arange(k)[:, None] * g.integers(1, 9, pix) % 256).astype(np.uint8)
+        if pix == 1:
+            table = g.permutation(256)[:k].astype(np.uint8)[:, None]
+        if pix == 4 and g.random() < 0.7:
+            table[:, 3] = 255
+        rows = table[index].reshape(h, -1)
+        shape = int(g.integers(0, 4))
+        if shape == 0:
+            one = rows.tobytes()
+        elif shape == 1:
+            one = g.bytes(int(g.integers(1, 200))) + rows.tobytes() + g.bytes(int(g.integers(0, 9)))
+        else:
+            raw, above, ways = rows.astype(np.int16), np.zeros(rows.shape[1], np.int16), g.integers(0, 5, h) if g.random() < 0.5 else np.full(h, int(g.integers(0, 5)))
+            lines = []
+            for line, f in zip(raw, ways):
+                left, corner = np.concatenate([np.zeros(pix, np.int16), line[:-pix]]), np.concatenate([np.zeros(pix, np.int16), above[:-pix]])
+                e = left + above - corner
+                a, b, c = abs(e - left), abs(e - above), abs(e - corner)
+                near = np.where((a <= b) & (a <= c), left, np.where(b <= c, above, corner))
+                lines.append(bytes([f]) + ((line - [0, left, above, (left + above) // 2, near][f]) % 256).astype(np.uint8).tobytes())
+                above = line
+            one = zlib.compress(b"".join(lines), int(g.integers(1, 10)))
+            if shape == 3:
+                box = io.BytesIO()
+                with zipfile.ZipFile(box, "w", zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("a", one)
+                    z.writestr("b", words(g, 3000))
+                one = box.getvalue()
+        out += one
+    return out[:4 * MOST]
 
 
 def make(seed: int, number: int, kind: str = "") -> bytes:
@@ -868,7 +1520,7 @@ def run(engine: str, count: int, seed: int, workers: int = 4, limit: int = 15, o
         def one(number: int) -> tuple[int, int, str]:
             file = Path(folder) / str(number)
             file.write_bytes(data := make(seed, number, kind))
-            why = fault(engine, file, limit, other, (2 + number % 8, 1 + number // 8 % 9) if kind == "long" else (1, 1))
+            why = fault(engine, file, limit, other, (2 + number % 8, 1 + number // 8 % 9) if kind == "long" else (1 + number % 5, 1 + number // 5 % 5) if kind == "copied" else (1, 1))
             file.unlink()
             return number, len(data), why
         with ThreadPoolExecutor(workers) as pool:

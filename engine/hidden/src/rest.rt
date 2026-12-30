@@ -1,0 +1,126 @@
+//! What the planes leave out: how far the tables are from straight lines, the pixels between real ones that are not as foretold, and the pixels that no point makes. `lattice::picture` reads it.
+
+use mirror::Target;
+use numbers::{size, Numbers};
+use super::halves::{guess, spot, there, Halves};
+use super::split::{at_signed, channels, folded, size_of, Split};
+use wishes::{counted, number};
+
+/// What is learned while the halved planes are filled in.
+#[derive(Drop)]
+struct Fill {
+    cells: Vec<u16>,
+    parts: Vec<u16>,
+    miss: Numbers,
+}
+
+fn bends(t: &mut Target, s: &Split) {
+    let mut c = Numbers::new();
+    let mut at: usize = 0;
+    for j in 0..9usize {
+        let mut before: u32 = 0;
+        let mut last: u32 = 0;
+        for _ in 0..size_of(&s.map, j % 3) {
+            let mean = before.saturating_add(last).saturating_add(1) / 2;
+            let z = folded(at_signed(&s.bends, at));
+            number(t, &mut c, if mean < 63 { mean as usize } else { 63 }, z);
+            at = at.saturating_add(1);
+            before = last;
+            last = size(z);
+        }
+    }
+}
+
+/// How far a pixel is from what is foretold, and how many of the cell are off up to this one.
+fn miss(t: &mut Target, f: &mut Fill, at: usize, i: usize, also: bool, n: usize, by: u32) -> usize {
+    let spot = at.saturating_add(i % 2 * 8);
+    let few = if n < 2 { n } else { 2 };
+    if !counted(t, &mut f.parts, spot.saturating_add(if also { 4 } else { 0 }).saturating_add(few), 5, by != 0) {
+        return n;
+    }
+    let minus = by >= 2147483648;
+    counted(t, &mut f.parts, spot.saturating_add(7), 5, minus);
+    let far = if minus { 0u32.wrapping_sub(by) } else { by };
+    number(t, &mut f.miss, i % 2, far.wrapping_sub(1) as u64);
+    n.saturating_add(1)
+}
+
+/// The pixels of the halved planes that are not as foretold, by cells of a real pixel and the three foretold from it and its neighbors.
+fn between(t: &mut Target, s: &Split, h: &Halves) {
+    let mut f = Fill { cells: vec![3000; 256], parts: vec![30000; 48], miss: Numbers::new() };
+    let mut above: Vec<usize> = Vec::new();
+    for cy in 0..h.net.rows / 2 + 1 {
+        let mut now: Vec<usize> = Vec::new();
+        for cx in 0..h.net.w / 2 + 1 {
+            let mut off: Vec<(u32, u32)> = Vec::new();
+            let mut any = false;
+            for q in 1..4usize {
+                if there(&h.net, cy, cx, q) {
+                    let k = s.point(spot(&h.net, cy, cx, q));
+                    let one = ((k[1].unsigned_abs() % 4294967296) as u32).wrapping_sub(guess(&h.one, &h.net, cy, cx, q));
+                    let two = ((k[2].unsigned_abs() % 4294967296) as u32).wrapping_sub(guess(&h.two, &h.net, cy, cx, q));
+                    any = any || one != 0 || two != 0;
+                    off.push((one, two));
+                }
+            }
+            let ctx = around(&now, &above, cx);
+            if off.len() > 0 {
+                counted(t, &mut f.cells, ctx, 5, any);
+            }
+            let mut n: usize = 0;
+            if any {
+                for j in 0..off.len() {
+                    if j < off.len() {
+                        let (one, two) = off[j];
+                        let at = j.saturating_mul(16);
+                        n = miss(t, &mut f, at, 0, false, n, one);
+                        n = miss(t, &mut f, at, 1, one != 0, n, two);
+                    }
+                }
+            }
+            now.push(if n < 3 { n } else { 3 });
+        }
+        above = now;
+    }
+}
+
+fn few(l: &[usize], i: usize) -> usize {
+    if i < l.len() { l[i] % 4 } else { 0 }
+}
+
+/// The context of a cell, as `lattice::context` has it.
+fn around(now: &[usize], above: &[usize], cx: usize) -> usize {
+    let left = if cx > 0 { few(now, cx - 1) } else { 0 };
+    let corner = if cx > 0 { few(above, cx - 1) } else { 0 };
+    left | few(above, cx) << 2 | few(above, cx.saturating_add(1)) << 4 | corner << 6
+}
+
+/// The pixels that no point makes, by the gaps between them.
+fn mended(t: &mut Target, s: &Split, d: &[u8]) {
+    let mut c = Numbers::new();
+    let mut at: usize = 0;
+    for i in 0..s.count {
+        let a = channels(d, i);
+        let k = s.point(i);
+        if !s.makes(&k, &a) {
+            number(t, &mut c, 20, i.saturating_sub(at) as u64);
+            let made = s.made(&k);
+            for j in 0..3usize {
+                let v = made[j];
+                number(t, &mut c, j, folded(a[j] as i64 - v as i64));
+            }
+            at = i.saturating_add(1);
+        }
+    }
+    number(t, &mut c, 20, s.count.saturating_sub(at) as u64);
+}
+
+pub fn rest(s: &Split, d: &[u8], h: Option<&Halves>) -> Vec<u8> {
+    let mut t = Target::new();
+    bends(&mut t, s);
+    if let Some(h) = h {
+        between(&mut t, s, h);
+    }
+    mended(&mut t, s, d);
+    t.finish()
+}

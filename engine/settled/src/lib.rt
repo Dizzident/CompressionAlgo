@@ -1,12 +1,16 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Packs data by path 4 in the way that suits it. What isn't text is always smaller by its last bytes. Text may be about as small sorted, and that is packed and restored
+//! Packs data by path 4 in the way that suits it. What isn't text is nearly always smaller by its last bytes. Text may be about as small sorted, and that is packed and restored
 //! many times faster, so there both pack a part of it. The rules are simpler than those of prototype/fast, and only the size depends on them.
 
 use arranged::Order;
 use either::{by_last, by_sorting};
 use lists::{at32, put32};
+
+mod records;
+
+pub use records::records;
 
 /// By last bytes in one of 10 ways, or sorted in an order.
 #[derive(Clone, Copy, Drop)]
@@ -110,21 +114,68 @@ fn even(d: &[u8], ends: u8, parts: u8) -> u64 {
     (same.saturating_mul(1024) / rows).saturating_mul(size)
 }
 
-/// The two bytes that end the rows and the fields of a table, if d looks like one.
-pub fn table(d: &[u8]) -> Option<Order> {
+/// Two bytes that may end the rows and the fields of a table.
+#[derive(Clone, Copy, Drop)]
+pub struct Ends {
+    pub rows: u8,
+    pub fields: u8,
+    good: u64,
+}
+
+/// Those that may, the best first, at most 3. In some tables a byte within the row, such as the space between a date and a time, comes as evenly as the line's end.
+pub fn tables(d: &[u8]) -> Vec<Ends> {
     let d = window(d, 0, 65536);
     let some = frequent(d);
-    let mut most: u64 = 0;
-    let mut best: Option<Order> = None;
-    for &ends in &some {
-        'parts: for &parts in &some {
-            if ends != parts {
-                let it = even(d, ends, parts);
-                if it > most {
-                    most = it;
-                    best = Some(Order::Fields(ends, parts));
+    let mut all: Vec<Ends> = Vec::new();
+    for &rows in &some {
+        'parts: for &fields in &some {
+            if rows != fields {
+                let good = even(d, rows, fields);
+                if good > 0 {
+                    all.push(Ends { rows, fields, good });
                 }
             }
+        }
+    }
+    let mut out: Vec<Ends> = Vec::new();
+    for _ in 0..3 {
+        let mut best: Option<usize> = None;
+        let mut most: u64 = 0;
+        for i in 0..all.len() {
+            if all[i].good > most {
+                most = all[i].good;
+                best = Some(i);
+            }
+        }
+        if let Some(i) = best {
+            if i < all.len() {
+                out.push(all[i]);
+                all[i].good = 0;
+            }
+        }
+    }
+    out
+}
+
+/// The best of them.
+pub fn table(d: &[u8]) -> Option<Order> {
+    let all = tables(d);
+    if all.len() > 0 { Some(Order::Fields(all[0].rows, all[0].fields)) } else { None }
+}
+
+/// How to sort data that isn't text: as it is, or by columns of so many bytes, if two parts of it get smaller by that.
+fn columns(d: &[u8]) -> Order {
+    let widths: [usize; 6] = [2, 3, 4, 8, 12, 16];
+    let one = window(d, d.len() / 4, 32768);
+    let two = window(d, d.len() / 4 * 3, 32768);
+    let mut best = Order::Bytes;
+    let mut least = sorted_size(one, best).saturating_add(sorted_size(two, best));
+    for i in 0..6 {
+        let order = Order::Columns(widths[i]);
+        let size = sorted_size(one, order).saturating_add(sorted_size(two, order));
+        if size < least {
+            best = order;
+            least = size;
         }
     }
     best
@@ -141,7 +192,34 @@ fn sorted_size(d: &[u8], order: Order) -> u64 {
 pub fn takes(d: &[u8]) -> (u64, u64)
     requires { length d.now < 2147483648 }
 {
-    (by_last(d, suited::way(d).0, 1).len() as u64, sorted_size(d, Order::Bytes))
+    (by_last(d, suited::way(d).0, 1, 0).0.len() as u64, sorted_size(d, Order::Bytes))
+}
+
+/// How large a is, in 1048576ths of b.
+fn share(a: u64, b: u64) -> u64 {
+    a.saturating_mul(1048576) / if b > 0 { b } else { 1 }
+}
+
+/// Whether last bytes also win on all of long data. Sorting sees all of it and gets better with every doubling, while the predictor has learned most early. So two windows of a 96th are packed
+/// both ways, and the quarters of the same windows. These are two doublings, 6.6 more are left up to all of it, and as a step shrinks on the way, 0.4 of one is taken for each.
+fn lasts(d: &[u8], list: usize, order: Order) -> bool
+    requires { length d.now < 2147483648 }
+{
+    let w = d.len() / 96 / 4096 * 4096;
+    let mut all: (u64, u64) = (0, 0);
+    let mut cut: (u64, u64) = (0, 0);
+    for place in 0..2usize {
+        let x = window(d, d.len().saturating_sub(w) / 8 * (if place < 1 { 1 } else { 5 }) / 4096 * 4096, w);
+        all = (all.0.saturating_add(by_last(x, list % 10, 1, 0).0.len() as u64), all.1.saturating_add(sorted_size(x, order)));
+        for part in 0..4usize {
+            let y = window(x, (w / 4).saturating_mul(part), w / 4);
+            cut = (cut.0.saturating_add(by_last(y, list % 10, 1, 0).0.len() as u64), cut.1.saturating_add(sorted_size(y, order)));
+        }
+    }
+    let a = share(cut.1, cut.0);
+    let b = share(all.1, all.0);
+    let end = if b < a { b.saturating_sub((a - b).saturating_mul(132) / 100) } else { b.saturating_add((b - a).saturating_mul(132) / 100) };
+    end.saturating_mul(880) > 1048576000
 }
 
 /// The way that suits d. `text` says that it was made of text, whatever it looks like.
@@ -158,7 +236,7 @@ pub fn way(d: &[u8], text: bool) -> Choice
     let m = if whole { n } else if n / 64 < 16384 { 16384 } else if n / 64 > 262144 { 262144 } else { n / 64 };
     let one = if whole { d } else { window(d, n / 4 - m / 4, m) };
     let two = if whole { &d[..0] } else { window(d, n / 4 * 3, m) };
-    let last = (by_last(one, list % 10, 1).len() as u64).saturating_add(by_last(two, list % 10, 1).len() as u64);
+    let last = (by_last(one, list % 10, 1, 0).0.len() as u64).saturating_add(by_last(two, list % 10, 1, 0).0.len() as u64);
     let mut order = Order::Bytes;
     let mut sorted = sorted_size(one, order).saturating_add(sorted_size(two, order));
     if let Some(fields) = table(d) {
@@ -170,14 +248,59 @@ pub fn way(d: &[u8], text: bool) -> Choice
     }
     let all = (one.len() as u64).saturating_add(two.len() as u64);
     // Sorting sees more of long data than of its parts, and is faster. So the last bytes have to win by an 8th there.
-    if last.saturating_mul(1000) < sorted.saturating_mul(if whole { 1000 } else { 880 }) {
+    if last.saturating_mul(1000) < sorted.saturating_mul(if whole { 1000 } else { 880 }) && (n < 8388608 || lasts(d, list, order)) {
         Choice { way: Way::Last(list), pays }
     } else {
         Choice { way: Way::Sorted(order), pays: sorted < all }
     }
 }
 
-/// Whether last bytes make data smaller that has no long repeats any more: 8 parts of 16 KB tell, each by itself.
+fn tokens_size(d: &[u8]) -> u64 {
+    match tokens::packed(d, tokens::separator(d), suited::relates(d), 1073741824) {
+        Some((s, _)) => s.len() as u64,
+        None => 1099511627776,
+    }
+}
+
+/// Whether more than half of d is digits, by a byte of each 64.
+fn digits(d: &[u8]) -> bool {
+    let mut some: u64 = 0;
+    let mut i: usize = 0;
+    for _ in 0..d.len() / 64 {
+        let c = if i < d.len() { d[i] } else { 0 };
+        some = some.saturating_add(if c >= 48 && c < 58 { 1 } else { 0 });
+        i = i.saturating_add(64);
+    }
+    some > d.len() as u64 / 128
+}
+
+/// Whether d is text that may well be smaller as tokens than by its last bytes. Tables of numbers are, since tokens learn how the numbers in a column go on: of the 106 texts that this rule was
+/// chosen by, 12 got smaller, by up to 32%, and all of these are such tables. Code, markup and prose took 3 to 35% more. Short text may be tried both ways, else two parts of 32 KB tell. As sorted
+/// text is restored many times faster, tokens have to be smaller than that by an 8th, but not where more than half of the text is digits, of which sorting finds little.
+pub fn recurs(d: &[u8]) -> bool
+    requires { length d.now < 2147483648 }
+{
+    let n = d.len();
+    if n < 64 || !is_text(d) {
+        return false;
+    }
+    if n <= 98304 {
+        return true;
+    }
+    let mut by: (u64, u64, u64) = (0, 0, 0);
+    for k in 0..2usize {
+        let x = window(d, n / 4 * (if k > 0 { 3 } else { 1 }) - 16384, 32768);
+        by = (
+            by.0.saturating_add(tokens_size(x)),
+            by.1.saturating_add(by_last(x, suited::way(x).0, 1, 0).0.len() as u64),
+            by.2.saturating_add(sorted_size(x, Order::Bytes)),
+        );
+    }
+    by.0.saturating_mul(100) < by.1.saturating_mul(106) && by.0.saturating_mul(1000) < by.2.saturating_mul(if digits(d) { 1000 } else { 880 })
+}
+
+/// Whether last bytes may make data smaller than taking out its long repeats does: 8 parts of 16 KB tell, packed both ways, each by itself. As the predictors go on learning in long data, half a
+/// percent more is no reason against them.
 pub fn yields(d: &[u8]) -> bool {
     let n = d.len();
     let list = suited::way(d).0;
@@ -186,23 +309,75 @@ pub fn yields(d: &[u8]) -> bool {
     }
     let each = (n - 16384) / 8;
     let mut took: u64 = 0;
+    let mut without: u64 = 0;
     for k in 0..8usize {
         let part = window(d, (each / 2).saturating_add(each.saturating_mul(k)), 16384);
-        took = took.saturating_add(by_last(part, list % 10, 1).len() as u64);
+        took = took.saturating_add(by_last(part, list % 10, 1, 0).0.len() as u64);
+        without = without.saturating_add(repeats::write(part).len() as u64);
     }
-    took < 129762
+    took.saturating_mul(200) < without.saturating_mul(201)
 }
 
-/// d by path 4, in parts for so many threads that restore it.
-pub fn pack(d: &[u8], way: Way, jobs: usize) -> Vec<u8>
+/// Whether data that took `size` bytes sorted may well take an 8th less by its last bytes. A few windows can mislead `way` where data isn't the same all over. But all of it takes less than as many
+/// windows would, since the predictors go on learning. So if 8 windows of a 256th each promise that already, it is worth trying.
+fn surprises(d: &[u8], size: usize) -> bool
     requires { length d.now < 2147483648 }
-    ensures { (tail : List ℕ) → specs.restore (length d.now) (result ++ tail) ≡ Some (d.now, tail) }
+{
+    let n = d.len();
+    if n < 262144 || size > n / 16 * 13 {
+        return false;
+    }
+    let list = suited::way(d).0;
+    let w = if n / 256 > 4096 { n / 256 / 4096 * 4096 } else { 4096 };
+    let mut took: u64 = 0;
+    for k in 0..8usize {
+        let at = (n.saturating_sub(w) / 16).saturating_mul(k.saturating_mul(2).saturating_add(1));
+        took = took.saturating_add(by_last(window(d, at / 4096 * 4096, w), list % 10, 1, 0).0.len() as u64);
+    }
+    (took as u128).wrapping_mul(n as u128) < (size as u128).wrapping_mul(w as u128).wrapping_mul(7)
+}
+
+/// d by its last bytes with this list, or with the first one if that is smaller. That one is made for text, and in text that says the same over and over windows tell little of the lists, too.
+fn twice(d: &[u8], list: usize, jobs: usize, room: u64) -> (Vec<u8>, u64)
+    requires { (length d.now < 2147483648) × (list < 10) }
+    ensures { (room : ℕ) → result.1 ≤ room → (tail : List ℕ) → specs.restore (length d.now) room (result.0 ++ tail) ≡ Some (d.now, tail) }
+{
+    let x = by_last(d, list, jobs, room);
+    if list == 0 || !is_text(d) {
+        return x;
+    }
+    let y = by_last(d, 0, jobs, room);
+    if y.0.len() < x.0.len() { y } else { x }
+}
+
+/// d by path 4, in parts for so many threads that restore it, which are told of each other if `room` bytes of memory do for that. The second result says how many of them restoring needs.
+pub fn pack(d: &[u8], way: Way, jobs: usize, room: u64) -> (Vec<u8>, u64)
+    requires { length d.now < 2147483648 }
+    ensures { (room : ℕ) → result.1 ≤ room → (tail : List ℕ) → specs.restore (length d.now) room (result.0 ++ tail) ≡ Some (d.now, tail) }
 {
     match way {
-        Way::Last(k) => by_last(d, k % 10, jobs),
+        Way::Last(k) => {
+            let x = by_last(d, k % 10, jobs, room);
+            if d.len() < 65536 {
+                return x;
+            }
+            // what recurs far apart, or only in some bytes of each number, is only seen by sorting all of it, and that takes a tenth of the time
+            match by_sorting(d, columns(d)) {
+                Some(w) => if w.len() < x.0.len() { (w, 0) } else { x },
+                None => x,
+            }
+        }
         Way::Sorted(order) => match by_sorting(d, order) {
-            Some(w) => w,
-            None => by_last(d, 0, jobs),
+            Some(w) => {
+                if surprises(d, w.len()) {
+                    let x = twice(d, suited::way(d).0 % 10, jobs, room);
+                    if x.0.len() / 7 < w.len() / 8 {
+                        return x;
+                    }
+                }
+                (w, 0)
+            }
+            None => by_last(d, 0, jobs, room),
         },
     }
 }

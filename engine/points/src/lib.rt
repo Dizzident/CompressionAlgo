@@ -1,0 +1,168 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The rows of pictures of black and white points, coded one after the other: `pt_run` of `prototype/fast/points.h`. One bit says of a row whether it is
+//! as the one above. In others each byte is told by the points around it, as `around` says. Where all is plain around a byte, one bit says whether it is
+//! plain as well.
+
+use around::{is_plain, look, view, Around};
+use choices::{counted, Source};
+use lists::at8;
+
+/// What the rows so far teach.
+#[derive(Drop)]
+pub struct Dots {
+    pub m: Around,
+    pub plain: Vec<u16>, // the chances that plain goes on, for white and for black
+    pub like: Vec<u16>,  // the chances that a row is as the one above, for each of
+    pub was: u32,        // the four ways that this was so for the last two rows
+}
+
+/// Before the first of so many bytes of rows.
+pub fn fresh(n: u64) -> Dots
+    ensures { result ≡ specs.fresh n }
+{
+    Dots { m: around::fresh(n), plain: vec![60000, 60000], like: vec![32768, 32768, 32768, 32768], was: 0 }
+}
+
+// ---- a byte
+
+/// Byte m of five in the row `up` rows above the last one, from two before column x on. That row begins at `here`, and rows have r bytes. Outside of
+/// the picture all is white.
+#[inline(always)]
+fn cell(d: &[u8], r: usize, here: usize, x: usize, up: usize, m: usize) -> u64
+    requires { (r ≤ 8192) × (here ≤ 2 ^ 62) × (x ≤ 8192) × (up ≤ 9) × (m < 5) }
+    ensures value { result ≡ specs.cell d.now r here x up m }
+    ensures range { result < 256 }
+{
+    if here < up * r || x + m < 2 || x + m - 2 >= r { 0 } else { at8(d, here - up * r + (x + m - 2)) as u64 }
+}
+
+/// The five bytes.
+#[inline(always)]
+fn five(d: &[u8], r: usize, here: usize, x: usize, up: usize) -> u64
+    requires { (r ≤ 8192) × (here ≤ 2 ^ 62) × (x ≤ 8192) × (up ≤ 9) }
+    ensures { result ≡ specs.five d.now r here x up }
+{
+    (((cell(d, r, here, x, up, 0) * 256 + cell(d, r, here, x, up, 1)) * 256 + cell(d, r, here, x, up, 2)) * 256 + cell(d, r, here, x, up, 3)) * 256 + cell(d, r, here, x, up, 4)
+}
+
+/// The nine rows above, each from 16 points before the byte's column to 23 after its start.
+fn above(d: &[u8], r: usize, here: usize, x: usize) -> [u64; 9]
+    requires { (r ≤ 8192) × (here ≤ 2 ^ 62) × (x ≤ 8192) }
+    ensures { result ≡ specs.above d.now r here x }
+{
+    [
+        five(d, r, here, x, 1), five(d, r, here, x, 2), five(d, r, here, x, 3), five(d, r, here, x, 4), five(d, r, here, x, 5), five(d, r, here, x, 6),
+        five(d, r, here, x, 7), five(d, r, here, x, 8), five(d, r, here, x, 9),
+    ]
+}
+
+/// The 16 points right before the byte.
+fn beside(d: &[u8], r: usize, here: usize, x: usize) -> u32
+    requires { (r ≤ 8192) × (here ≤ 2 ^ 62) × (x ≤ 8192) }
+    ensures value { result ≡ specs.beside d.now r here x }
+    ensures small { result < 65536 }
+{
+    (cell(d, r, here, x, 0, 0) * 256 + cell(d, r, here, x, 0, 1)) as u32
+}
+
+/// Point k of a byte. Gives the last 16 points with it.
+#[inline(always)]
+fn point(s: &mut Source<'_>, m: &mut Around, above: &[u64; 9], bits: u32, k: u32) -> u32
+    requires { (k < 8) × (bits < 65536) }
+    ensures reads { specs.Reads (specs.point above.now k (bits, m.old)) s.old s.new (result, m.new) }
+    ensures small { result < 65536 }
+{
+    let l = look(m, &view(bits, above, k));
+    let b = s.bit(l.p);
+    around::learn(m, &l, b);
+    (bits * 2 + if b { 1 } else { 0 }) % 65536
+}
+
+/// The eight points of a byte.
+fn eight(s: &mut Source<'_>, m: &mut Around, above: &[u64; 9], before: u32) -> u32
+    requires { before < 65536 }
+    ensures { specs.Reads (specs.repeat (specs.point above.now) 8 0 (before, m.old)) s.old s.new (result, m.new) }
+{
+    let mut bits = before;
+    for k in 0..8u32 {
+        bits = point(s, m, above, bits, k);
+    }
+    bits
+}
+
+/// The next byte.
+fn byte(s: &mut Source<'_>, q: &mut Dots, above: &[u64; 9], before: u32) -> u8
+    requires { before < 65536 }
+    ensures { specs.Reads (specs.byte above.now before q.old) s.old s.new (result, q.new) }
+{
+    if is_plain(before, above) {
+        if counted(s, &mut q.plain, before as usize % 2, 6) {
+            return if before % 2 == 1 { 255 } else { 0 };
+        }
+    }
+    (eight(s, &mut q.m, above, before) % 256) as u8
+}
+
+// ---- a row
+
+/// The byte in column x of the row that begins at `here`. Those before it are there.
+fn next(s: &mut Source<'_>, q: &mut Dots, d: &mut Vec<u8>, r: usize, here: usize, x: usize)
+    requires { (r ≤ 8192) × (here ≤ 2 ^ 62) × (x ≤ 8192) }
+    ensures { specs.Reads (specs.next r here x (d.old, q.old)) s.old s.new (d.new, q.new) }
+{
+    let above = above(d, r, here, x);
+    let b = byte(s, q, &above, beside(d, r, here, x));
+    d.push(b);
+}
+
+/// A row that isn't as the one above.
+fn other(s: &mut Source<'_>, q: &mut Dots, d: &mut Vec<u8>, r: usize, here: usize)
+    requires { (r ≤ 8192) × (here ≤ 2 ^ 62) }
+    ensures { specs.Reads (specs.repeat (specs.next r here) r 0 (d.old, q.old)) s.old s.new (d.new, q.new) }
+{
+    for x in 0..r {
+        next(s, q, d, r, here, x);
+    }
+}
+
+/// A row that is as the one above. The first one is white then.
+fn same(d: &mut Vec<u8>, r: usize, here: usize)
+    ensures { d.new ≡ specs.same d.old r here r }
+{
+    for x in 0..r {
+        let b = if here < r { 0 } else { at8(d, here - r + x) };
+        d.push(b);
+    }
+}
+
+/// Row y.
+fn row(s: &mut Source<'_>, q: &mut Dots, d: &mut Vec<u8>, r: usize, y: usize)
+    requires { (r ≤ 8192) × (y ≤ 2 ^ 32) }
+    ensures { specs.Reads (specs.row r y (d.old, q.old)) s.old s.new (d.new, q.new) }
+{
+    let as_above = counted(s, &mut q.like, q.was as usize, 5);
+    q.was = (q.was % 2) * 2 + if as_above { 1 } else { 0 };
+    if as_above {
+        same(d, r, y * r);
+    } else {
+        other(s, q, d, r, y * r);
+    }
+}
+
+/// A picture of h rows of r bytes. `None` if the stream is too short for it.
+pub fn picture(s: &mut Source<'_>, q: &mut Dots, r: usize, h: usize) -> Option<Vec<u8>>
+    requires { (r ≤ 8192) × (h ≤ 2 ^ 32) }
+    ensures some { (d : List ℕ) → result ≡ Some d → specs.Reads (specs.picture r h q.old) s.old s.new (d, q.new) }
+    ensures none { result ≡ None → specs.ended (specs.walk (specs.picture r h q.old) (specs.place s.old)) ≡ None }
+{
+    let mut d: Vec<u8> = Vec::new();
+    for y in 0..h {
+        if s.over() {
+            return None;
+        }
+        row(s, q, &mut d, r, y);
+    }
+    Some(d)
+}

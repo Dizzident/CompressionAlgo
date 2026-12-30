@@ -23,6 +23,7 @@ import urllib.request
 from pathlib import Path
 
 from fetch_corpus import tls_context
+from quiet import undisturbed
 
 HERE = Path(__file__).resolve().parent
 CLIPS_IN = HERE / "corpus" / "video"
@@ -194,9 +195,13 @@ def content(file: Path, sound: bool, high: int) -> list[str]:
 def fastest(runs: int, *command) -> float:
     best = 1e9
     for _ in range(runs):
-        t = time.perf_counter()
-        subprocess.run([str(c) for c in command], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, OMP_NUM_THREADS=str(THREADS)))
-        best = min(best, time.perf_counter() - t)
+        def run() -> float:
+            t = time.perf_counter()
+            subprocess.run([str(c) for c in command], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, OMP_NUM_THREADS=str(THREADS)))
+            return time.perf_counter() - t
+        seconds, by_others = undisturbed(run, 4, 10)       # on half of the threads, a bit of other work is no matter
+        others.append(by_others)
+        best = min(best, seconds)
     return best
 
 
@@ -227,6 +232,7 @@ def measure(name: str, tool: str, runs: int) -> dict:
 
 
 contents: dict[str, list[str]] = {}
+others: list[float] = []            # what other programs used of the processor in each run that counts
 
 
 def run(only: str | None, runs: int) -> None:
@@ -234,11 +240,12 @@ def run(only: str | None, runs: int) -> None:
         for tool in ["fast", *FORMATS]:
             if only in (None, tool, name) or only == f"{name}/{tool}":
                 r = json.loads(RESULTS.read_text()) if RESULTS.exists() else {}
+                others.clear()
                 try:
                     row = measure(name, tool, runs)
                 except subprocess.CalledProcessError as e:
                     row = {"failed": e.returncode}
-                r.setdefault(name, {"input": place(name).stat().st_size})[tool] = row | {"load": round(os.getloadavg()[0])}
+                r.setdefault(name, {"input": place(name).stat().st_size})[tool] = row | {"others": round(max(others, default=0))}
                 RESULTS.write_text(json.dumps(r, indent=1) + "\n")
                 print(f"{name:16} {tool:6}", row, flush=True)
 
@@ -279,9 +286,11 @@ def report() -> None:
     for name, v in r.items():
         if not v["fast"].get("exact"):
             raise SystemExit(f"{name}: ours isn't exact, or wasn't measured")
-    loads = [v[t]["load"] for v in r.values() for t in v if t != "input"]
+    used = [v["fast"]["others"] for v in r.values()]
+    loads = [x["load"] for v in r.values() for x in v.values() if isinstance(x, dict) and "load" in x]      # rows from before `quiet.py`
     text = ["Sizes in percent of the raw clip, so less is better. All of them are lossless, and every frame was compared. "
-            f"Speeds are on {THREADS} threads of a Ryzen 7 9800X3D, whose load from other programs too was {min(loads)} to {max(loads)}.", "",
+            f"Speeds are on {THREADS} threads of a Ryzen 7 9800X3D. Other programs used up to {max(used)}% of it while ours was measured"
+            + (f", and more with the other formats: the system's load was {min(loads)} to {max(loads)}." if loads else "."), "",
             "Clips that were only scored, and never tuned on:", "", *table(r, "scored"), "Clips that it may be tuned on:", "", *table(r, "tuned"),
             '"Not exact": the format was asked for lossless, but some frames came out changed, so its size doesn\'t count. "–": it can\'t take the clip, or a total would lack a clip. '
             "[`VIDEO.md`](prototype/results/VIDEO.md) has the speeds of all formats."]

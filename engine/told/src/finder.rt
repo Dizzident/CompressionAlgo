@@ -1,0 +1,279 @@
+//! What comes again in other parts: `tl_find` of `prototype/fast/told.h`. It names the same places. Nothing depends on them but the size.
+
+use super::saying::{fresh, moved, nearest, Saying};
+use super::Wish;
+use lists::{at32, at64, at8, put32};
+use matches::mix;
+
+/// How many bytes of each part a round takes. They are looked up among what all parts had before that round.
+const ROUND: usize = 65536;
+
+/// The state of one part's search.
+#[derive(Drop)]
+struct Finder {
+    own: Vec<u32>,   // where the first part and this one had 16 bytes last, + 1
+    place: Vec<u32>, // three numbers for each: where 16 bytes begin, and their entries in the two tables
+    skip: usize,     // the predictor has a match up to here
+    end: usize,      // where the last one that was named stopped being the same
+    last: Saying,    // the last few that were named
+    named: Vec<u64>,
+}
+
+/// The matches that a part names, and for each step of 4,096 bytes, where those of it begin.
+#[derive(Drop)]
+pub struct Found {
+    pub named: Vec<u64>,
+    pub next: Vec<usize>,
+}
+
+/// 8 bytes as a number, the lowest first.
+fn eight(d: &[u8], at: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = v >> 8 | (at8(d, at.saturating_add(k)) as u64) << 56;
+    }
+    v
+}
+
+/// A hash of the 16 bytes from `at` on.
+fn hashed(d: &[u8], at: usize) -> u64 {
+    let a = eight(d, at).wrapping_mul(0x9E3779B97F4A7C15);
+    let b = (a ^ a >> 32 ^ eight(d, at.saturating_add(8))).wrapping_mul(0xC2B2AE3D27D4EB4F);
+    (b ^ b >> 29).wrapping_mul(0x165667B19E3779F9) | 1
+}
+
+/// One place in 4, chosen by its first 4 bytes, so that the same ones are taken wherever they come. Places count from `base` on.
+fn places(d: &[u8], base: usize, from: usize, to: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut v: u32 = 0;
+    for k in 0..4usize {
+        v = v >> 8 | (at8(d, base.saturating_add(from).saturating_add(k)) as u32) << 24;
+    }
+    for i in from..to {
+        let at = base.saturating_add(i);
+        if mix(v.wrapping_mul(0x9E3779B1)) >> 16 & 3 == 0 {
+            let h = hashed(d, at);
+            out.push((i % 4294967296) as u32);
+            out.push((h >> 45) as u32);
+            out.push((h >> 42) as u32);
+        }
+        v = v >> 8 | (at8(d, at.saturating_add(4)) as u32) << 24;
+    }
+    out
+}
+
+/// How many bytes are the same, up to `most`; 0 if less than 16.
+fn same(a: &[u8], i: usize, b: &[u8], j: usize, most: usize) -> usize {
+    let mut k: usize = 0;
+    'same: while k < most {
+        if at8(a, i.saturating_add(k)) != at8(b, j.saturating_add(k)) {
+            break;
+        }
+        k += 1;
+    }
+    if k < 16 { 0 } else { k }
+}
+
+/// A place in another part, and for how many bytes it is the same.
+#[derive(Clone, Copy)]
+struct There {
+    far: usize,
+    part: usize, // from 1 on
+    at: usize,
+}
+
+fn less(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// How long the same goes on in part z from its byte q on.
+fn there(w: &[Wish], first: usize, k: usize, i: usize, z: usize, q: usize) -> There {
+    if z == 0 || z > w.len() || k >= w.len() {
+        return There { far: 0, part: z, at: q };
+    }
+    let here = &w[k].d;
+    let other = &w[z - 1].d;
+    let at = first.saturating_add(q);
+    let from = first.saturating_add(i);
+    There { far: same(other, at, here, from, less(here.len().saturating_sub(from), other.len().saturating_sub(at))), part: z, at: q }
+}
+
+/// One of the last few that goes on after a gap is named in fewer bits.
+fn lately(w: &[Wish], first: usize, k: usize, i: usize, last: &Saying, best: There) -> There {
+    let mut best = best;
+    for x in 0..4usize {
+        let apart = at64(&last.apart, x) as usize;
+        if at64(&last.part, x) > 0 && apart <= i {
+            let t = there(w, first, k, i, at64(&last.part, x) as usize, i.saturating_sub(apart));
+            if t.far > 0 && t.far.saturating_add(16) > best.far {
+                best = t;
+            }
+        }
+    }
+    best
+}
+
+/// How many bytes before it are the same too.
+fn before(w: &[Wish], first: usize, k: usize, i: usize, t: There, end: usize) -> usize {
+    if t.part == 0 || t.part > w.len() || k >= w.len() {
+        return 0;
+    }
+    let here = &w[k].d;
+    let other = &w[t.part - 1].d;
+    let mut back: usize = 0;
+    'back: while back < t.at && back < i {
+        let from = i - back;
+        if from <= end.saturating_add(1) || from <= 1 || at8(other, first.saturating_add(t.at - back).saturating_sub(1)) != at8(here, first.saturating_add(from).saturating_sub(1)) {
+            break;
+        }
+        back += 1;
+    }
+    back
+}
+
+/// The place e of this round, if it is worth a name.
+fn look(w: &[Wish], first: usize, k: usize, shortest: usize, all: &[u32], f: &mut Finder, e: usize) {
+    if k >= w.len() {
+        return;
+    }
+    let d = &w[k].d;
+    let i = at32(&f.place, e) as usize;
+    let mine = at32(&f.own, at32(&f.place, e.saturating_add(1)) as usize) as usize;
+    let slot = at32(&f.place, e.saturating_add(1)) as usize;
+    put32(&mut f.own, slot, (first.saturating_add(i).saturating_add(1) % 4294967296) as u32);
+    if i < f.skip {
+        return;
+    }
+    let v = at32(all, at32(&f.place, e.saturating_add(2)) as usize) as usize;
+    let mut t = There { far: 0, part: 0, at: 0 };
+    if v > 0 && v % 64 != k && (v / 64).saturating_add(4160) <= i {
+        t = there(w, first, k, i, v % 64 + 1, v / 64);
+    }
+    t = lately(w, first, k, i, &f.last, t);
+    if t.far == 0 {
+        return;
+    }
+    let from = first.saturating_add(i);
+    let near = if mine > 0 { same(d, mine - 1, d, from, d.len().saturating_sub(from)) } else { 0 };
+    if near > 0 {
+        f.skip = i.saturating_add(near); // the predictor finds that by itself
+        return;
+    }
+    let back = before(w, first, k, i, t, f.end);
+    let apart = i.saturating_sub(t.at) as u64;
+    let by = nearest(&f.last, apart, t.part as u64);
+    if t.far.saturating_add(back) < (if by > 3 { shortest } else { shortest / 2 }) {
+        return;
+    }
+    let begin = i.saturating_sub(back);
+    let goes_on = by == 0 && at64(&f.last.apart, 0) == apart && begin.saturating_sub(f.end) <= 8; // the predictor keeps to it for so long
+    f.end = i.saturating_add(t.far);
+    f.skip = f.end;
+    if !goes_on {
+        let l = moved(&f.last.apart, by, apart);
+        f.last.apart = l;
+        let l = moved(&f.last.part, by, t.part as u64);
+        f.last.part = l;
+        f.named.push(begin as u64);
+        f.named.push(t.at.saturating_sub(back) as u64);
+        f.named.push(t.part as u64);
+    }
+}
+
+/// What the first part has.
+fn begun(d: &[u8], first: usize) -> Vec<u32> {
+    let mut own: Vec<u32> = vec![0; 524288];
+    let some = places(d, 0, 0, first.saturating_sub(16));
+    let mut e: usize = 0;
+    'begun: while e < some.len() {
+        put32(&mut own, at32(&some, e.saturating_add(1)) as usize, at32(&some, e).saturating_add(1));
+        e = e.saturating_add(3);
+    }
+    own
+}
+
+/// Of several, the one farthest from its part's start stays.
+fn note(all: &mut Vec<u32>, place: &[u32], k: usize) {
+    let mut e: usize = 0;
+    'note: while e < place.len() {
+        let v = (at32(place, e) as usize).saturating_mul(64).saturating_add(k % 64) % 4294967296;
+        let slot = at32(place, e.saturating_add(2)) as usize;
+        if at32(all, slot) < v as u32 {
+            put32(all, slot, v as u32);
+        }
+        e = e.saturating_add(3);
+    }
+}
+
+/// Where the first match from e on begins that starts after byte `end`.
+fn after(named: &[u64], e: usize, end: u64) -> usize {
+    let mut e = e;
+    'after: while e < named.len() {
+        if at64(named, e) > end {
+            break;
+        }
+        e = e.saturating_add(3);
+    }
+    e
+}
+
+/// Where the matches of each step begin in `named`, for a part of so many bytes.
+fn steps(named: &[u64], len: usize) -> Vec<usize> {
+    let mut next: Vec<usize> = Vec::new();
+    let mut e: usize = 0;
+    let mut end: u64 = 0;
+    for _ in 0..len / 4096 + 1 {
+        next.push(e);
+        end = end.saturating_add(4096);
+        e = after(named, e, end);
+    }
+    next
+}
+
+/// All places of this round.
+fn looks(w: &[Wish], first: usize, k: usize, shortest: usize, all: &[u32], f: &mut Finder) {
+    let count = f.place.len();
+    let mut e: usize = 0;
+    'looks: while e < count {
+        look(w, first, k, shortest, all, f, e);
+        e = e.saturating_add(3);
+    }
+}
+
+/// What all parts name, if each has the `first` bytes in front that all go on from. No match has less than `shortest` bytes, or half as many if it is near one of the last few.
+pub fn find(w: &[Wish], first: usize, shortest: usize) -> Vec<Found> {
+    let mut finders: Vec<Finder> = Vec::new();
+    let mut longest: usize = 0;
+    for x in w {
+        let len = x.d.len().saturating_sub(first);
+        longest = if len > longest { len } else { longest };
+        finders.push(Finder { own: begun(&x.d, first), place: Vec::new(), skip: 0, end: 0, last: fresh(), named: Vec::new() });
+    }
+    let mut all: Vec<u32> = vec![0; 4194304];
+    for r in 0..longest / ROUND + 1 {
+        let from = r.saturating_mul(ROUND);
+        for k in 0..finders.len() {
+            if k < finders.len() && k < w.len() {
+                let f = &mut finders[k];
+                let last = w[k].d.len().saturating_sub(first).saturating_sub(16);
+                let some = places(&w[k].d, first, from, less(from.saturating_add(ROUND), last));
+                f.place = some;
+                looks(w, first, k, shortest, &all, f);
+            }
+        }
+        for k in 0..finders.len() {
+            if k < finders.len() {
+                note(&mut all, &finders[k].place, k);
+            }
+        }
+    }
+    let mut out: Vec<Found> = Vec::new();
+    let mut k: usize = 0;
+    'out: for f in finders {
+        let len = if k < w.len() { w[k].d.len().saturating_sub(first) } else { 0 };
+        let next = steps(&f.named, len);
+        out.push(Found { named: f.named, next });
+        k = k.saturating_add(1);
+    }
+    out
+}

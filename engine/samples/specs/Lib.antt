@@ -285,19 +285,26 @@ nearer far d =
 abbrev pub larger : ℕ → ℕ → ℕ
 larger avg mag = avg - avg / 8 + cond (ltb 67108864 mag) 67108864 mag * 2
 
+-- v, so many bits higher, and so many bits lower.
+abbrev pub raised : ℤ → ℕ → ℤ
+raised v low = w64 (v *ℤ pos (2 ^ low))
+
+abbrev pub lowered : ℤ → ℕ → ℤ
+lowered v low = floor_div v (2 ^ low)
+
 unfoldable pub empty : Column
 empty =
     record {
-      x = []; weights = []; long = deaf 256 13; brief = deaf 32 10; lw = replicate 16 (pos 0); le = replicate 16 (pos 0); far = pos 0; far_with = pos 0; avg = 256;
+      x = []; weights = []; long = deaf 256 13; brief = deaf 32 10; lw = replicate 16 (pos 0); le = replicate 16 (pos 0); far = pos 0; far_with = pos 0; avg = 256; low = 0;
       guess = record { one = pos 0; a = pos 0; b = pos 0; without = pos 0; with = pos 0; says = pos 0 }; rest = fresh
     }
 
 unfoldable pub guessed : Column → ℤ → Bool → Guess
 guessed c one filters =
     let without = w64 (one +ℤ floor_div (w64 (leaned c.lw c.le 16 +ℤ pos 8192)) 16384) in
-    let a = cond filters (says c.long) (pos 0) in
-    let b = cond filters (says c.brief) (pos 0) in
-    let with = w64 (without +ℤ (a +ℤ b)) in
+    let a = cond filters (raised (says c.long) c.low) (pos 0) in
+    let b = cond filters (raised (says c.brief) c.low) (pos 0) in
+    let with = w64 (without +ℤ w64 (a +ℤ b)) in
     record { one = one; a = a; b = b; without = without; with = with; says = cond (filters && leb_ℤ c.far_with c.far) with without }
 
 -- What it would be the other way.
@@ -322,7 +329,7 @@ tuned c x e =
     let g = c.guess in
     let d = w64 (e -ℤ g.a) in
     record c {
-      long = taught c.long e d; brief = taught c.brief d (w64 (d -ℤ g.b)); far = nearer c.far (w64 (x -ℤ g.without)); far_with = nearer c.far_with (w64 (x -ℤ g.with))
+      long = taught c.long (lowered e c.low) d; brief = taught c.brief (lowered d c.low) (w64 (d -ℤ g.b)); far = nearer c.far (w64 (x -ℤ g.without)); far_with = nearer c.far_with (w64 (x -ℤ g.with))
     }
 
 abbrev pub tuned_if : Bool → Column → ℤ → ℤ → Column
@@ -588,9 +595,31 @@ unfoldable pub numbers : List Column → List (List ℤ)
 numbers [] = []
 numbers (c ∷ l) = c.x ∷ numbers l
 
+-- The filters take 16 bits, so they leave out the lowest bits of longer numbers.
+abbrev pub wide : ℕ → Bool
+wide m = ltb 65536 m && leb m 4294967296
+
+-- How many, a byte for each of k more columns, from column i on.
+unfoldable pub dulled : ℕ → List Column → ℕ → List ℕ → Option (List Column × List ℕ)
+dulled zero l i d = Some (l, d)
+dulled (suc k) l i [] = None
+dulled (suc k) l i (x ∷ d) = cond (ltb x 32) (dulled k (set l i (record (column l i) { low = x })) (suc i) d) None
+
+unfoldable pub fronted : ℕ → List Column → List ℕ → Option (List Column × List ℕ)
+fronted m l d = cond (wide m) (dulled (length l) l 0 d) (Some (l, d))
+
+-- Whether the filters are used at all: not for numbers that are longer still, or if the first column says so.
+abbrev pub hears : ℕ → List Column → Bool
+hears m l = leb m 65536 || (leb m 4294967296 && ltb (column l 0).low 31)
+
 -- What the first number of a segment waits for.
 unfoldable pub ready : ℕ → ℕ → List Column → Table
-ready m n l = looked (record { columns = l; m = m; filters = leb m 65536; col = 0; left = n })
+ready m n l = looked (record { columns = l; m = m; filters = hears m l; col = 0; left = n })
+
+-- The weights behind that.
+abbrev pub lined_behind : ℕ → ℕ → Option (List Column × List ℕ) → Option (List Column × List ℕ)
+lined_behind order k None = None
+lined_behind order k (Some got) = lined order k got.0 0 got.1
 
 abbrev pub numbers_of : Option Table → Option (List (List ℤ))
 numbers_of None = None
@@ -601,4 +630,4 @@ coded_by m n None = None
 coded_by m n (Some got) = numbers_of (made asks after (left (ready m n got.0)) (ready m n got.0) got.1)
 
 unfoldable pub segment : ℕ → ℕ → ℕ → ℕ → List ℕ → Option (List (List ℤ))
-segment count order m rows d = coded_by m (rows * count) (lined order ((rows + 4095) / 4096 * count) (blank count) 0 d)
+segment count order m rows d = coded_by m (rows * count) (lined_behind order ((rows + 4095) / 4096 * count) (fronted m (blank count) d))

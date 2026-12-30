@@ -1,0 +1,186 @@
+//! A hidden plane may have been stored at half the width and height, every other pixel then set to a mean of its two or four nearest: `lt_ups` and `lt_agree` of prototype/fast/lattice.h.
+//! Which pixels are real, and how the means were rounded, is read off the plane.
+
+use lattice::{foretold, half_way, inside, middle, Half, How, Net, Plane};
+use lists::at32;
+use super::split::{channels, signed_size, size_of, Split};
+
+/// So many ways there are to round a mean of two, and one of four.
+const TWO: usize = 3;
+const FOUR: usize = 21;
+
+/// How a plane was filled in, and with which row and column the real pixels begin.
+#[derive(Clone, Copy)]
+struct Ups {
+    how: How,
+    first: usize,
+}
+
+fn tell(l: &mut Vec<u64>, i: usize, right: bool) {
+    if right && i < l.len() {
+        l[i] = l[i].saturating_add(1);
+    }
+}
+
+/// The largest one, and where it is.
+fn most(l: &[u64]) -> (u32, u64) {
+    let mut at: u32 = 0;
+    let mut top: u64 = 0;
+    for i in 0..l.len() {
+        if i < l.len() && l[i] > top {
+            top = l[i];
+            at = (i % 256) as u32;
+        }
+    }
+    (at, top)
+}
+
+/// How plane p was filled in, if nine tenths or more of the pixels between say so.
+fn ups(p: &[u32], w: usize, rows: usize) -> Option<Ups> {
+    if w < 16 || rows < 32 {
+        return None;
+    }
+    let step = if rows / 12 > 4 { rows / 12 / 2 * 2 } else { 4 };
+    let mut out: Option<Ups> = None;
+    let mut best: u64 = 0;
+    let mut total: u64 = 1;
+    for first in 0..4usize {
+        let mut across: Vec<u64> = vec![0; TWO];
+        let mut down: Vec<u64> = vec![0; TWO];
+        let mut both: Vec<u64> = vec![0; FOUR];
+        let mut all: u64 = 0;
+        for i in 0..rows / if step > 0 { step } else { 1 } + 1 {
+            let y = i.saturating_mul(step).saturating_add(2 + first / 2);
+            if y.saturating_add(2) >= rows {
+                continue;
+            }
+            for j in 0..w / 2 {
+                let x = j.saturating_mul(2).saturating_add(2 + first % 2);
+                if x.saturating_add(2) >= w {
+                    continue;
+                }
+                let at = y.saturating_mul(w).saturating_add(x);
+                let below = at.saturating_add(w);
+                let next = below.saturating_add(w);
+                let (a, b, c, d) = (at32(p, at), at32(p, at.saturating_add(2)), at32(p, next), at32(p, next.saturating_add(2)));
+                let (e, f, g) = (at32(p, at.saturating_add(1)), at32(p, below), at32(p, below.saturating_add(1)));
+                for k in 0..3u32 {
+                    tell(&mut across, k as usize, half_way(a, b, k) == e);
+                    tell(&mut down, k as usize, half_way(a, c, k) == f);
+                }
+                for k in 0..21u32 {
+                    tell(&mut both, k as usize, middle(a, b, c, d, k) == g);
+                }
+                all = all.saturating_add(3);
+            }
+        }
+        let (h, x) = most(&across);
+        let (v, y) = most(&down);
+        let (m, z) = most(&both);
+        let sum = x.saturating_add(y).saturating_add(z);
+        if sum > best {
+            best = sum;
+            total = all;
+            out = Some(Ups { how: How { across: h, down: v, both: m }, first });
+        }
+    }
+    if best.saturating_mul(10) < total.saturating_mul(9) { None } else { out }
+}
+
+/// The two planes that are halved, and where their real pixels begin.
+#[derive(Drop)]
+pub struct Halves {
+    pub net: Net,
+    pub one: Half,
+    pub two: Half,
+    pub w: usize,
+    pub rows: usize,
+}
+
+/// The real pixels of plane i.
+fn half(s: &Split, net: &Net, i: usize, how: How) -> Half {
+    let w = net.w.saturating_add(1).saturating_sub(net.px) / 2;
+    let rows = net.rows.saturating_add(1).saturating_sub(net.py) / 2;
+    let mut vals: Vec<u32> = Vec::new();
+    if i < s.planes.len() {
+        for y in 0..rows {
+            let from = y.saturating_mul(2).saturating_add(net.py).saturating_mul(net.w).saturating_add(net.px);
+            for x in 0..w {
+                vals.push(at32(&s.planes[i], x.saturating_mul(2).saturating_add(from)));
+            }
+        }
+    }
+    let low = at32(&s.map.lows, i);
+    Half { plane: Plane { from: low, vals }, how, low, size: size_of(&s.map, i) }
+}
+
+/// Whether the picture has pixel q of a cell.
+pub fn there(net: &Net, cy: usize, cx: usize, q: usize) -> bool {
+    cy < 2147483648 && cx < 4294967296 && q < 4 && inside(net, cy, cx, q)
+}
+
+/// The place in the table that is foretold for pixel q of a cell.
+pub fn guess(h: &Half, net: &Net, cy: usize, cx: usize, q: usize) -> u32 {
+    if cy < 2147483648 && cx < 4294967296 && h.how.across <= 2 && h.how.down <= 2 && h.how.both <= 20 {
+        foretold(h, net, cy, cx, q).wrapping_sub(h.low)
+    } else {
+        0
+    }
+}
+
+/// Where pixel q of a cell is.
+pub fn spot(net: &Net, cy: usize, cx: usize, q: usize) -> usize {
+    let y = cy.saturating_mul(2).saturating_add(q / 2).saturating_sub(net.py);
+    let x = cx.saturating_mul(2).saturating_add(q % 2).saturating_sub(net.px);
+    y.saturating_mul(net.w).saturating_add(x)
+}
+
+/// Finds out whether planes 1 and 2 are halved.
+pub fn halves(s: &Split, w: usize, rows: usize) -> Option<Halves> {
+    if w > 32768 || rows > 1073741824 || s.planes.len() < 3 {
+        return None;
+    }
+    let a = ups(&s.planes[1], w, rows)?;
+    let b = ups(&s.planes[2], w, rows)?;
+    if a.first != b.first {
+        return None;
+    }
+    let net = Net { w, rows, py: a.first / 2 % 2, px: a.first % 2 };
+    let one = half(s, &net, 1, a.how);
+    let two = half(s, &net, 2, b.how);
+    Some(Halves { net, one, two, w: w.saturating_add(1).saturating_sub(net.px) / 2, rows: rows.saturating_add(1).saturating_sub(net.py) / 2 })
+}
+
+/// Where more than one point makes a pixel, or none does, planes 1 and 2 take what is foretold.
+pub fn agree(s: &mut Split, d: &[u8], h: &Halves) {
+    for cy in 0..h.net.rows / 2 + 1 {
+        for cx in 0..h.net.w / 2 + 1 {
+            for q in 1..4usize {
+                if !there(&h.net, cy, cx, q) {
+                    continue;
+                }
+                let t = spot(&h.net, cy, cx, q);
+                let y = guess(&h.one, &h.net, cy, cx, q) as i64;
+                let z = guess(&h.two, &h.net, cy, cx, q) as i64;
+                let k = s.point(t);
+                if k[1] == y && k[2] == z {
+                    continue;
+                }
+                let a = channels(d, t);
+                let mut makes = s.makes(&k, &a);
+                let mut found = false;
+                for by in [0i64, 1, -1, 2, -2, 3, -3, 4, -4] {
+                    let p = [k[0].saturating_add(by), y, z];
+                    if !found && s.makes(&p, &a) {
+                        s.set(t, &p);
+                        found = true;
+                        makes = true;
+                    }
+                }
+                if !makes && y < signed_size(&s.map, 1) && z < signed_size(&s.map, 2) {
+                    s.set(t, &[k[0], y, z]);
+                }
+            }
+        }
+    }
+}

@@ -166,16 +166,16 @@ fn turned(d: &[u8]) -> Vec<u8> {
 
 /// Where the pieces lie, in order: evenly, not by the bytes but by how many of them differ from the one before. Half of some programs is
 /// nothing but zeros, which every list foretells. In whole numbers, where `mix_places` of prototype/fast has floats.
-fn places(d: &[u8], pieces: usize) -> Vec<usize> {
+fn places(d: &[u8], size: usize, pieces: usize) -> Vec<usize> {
     let n = d.len();
-    let blocks = n / 1024;
+    let blocks = if size > 0 { n / size } else { 0 };
     let looked = if blocks < 4096 { blocks } else { 4096 };
     let mut sum: Vec<u64> = vec![0];
     let mut total: u64 = 0;
     'looked: for k in 0..looked {
-        let at = part(blocks, k, looked).saturating_mul(1024);
-        let mut differ: u64 = 16;
-        for i in 1..1024usize {
+        let at = part(blocks, k, looked).saturating_mul(size);
+        let mut differ: u64 = (size / 64) as u64;
+        for i in 1..size {
             if at8(d, at.saturating_add(i)) != at8(d, at.saturating_add(i - 1)) {
                 differ = differ.saturating_add(1);
             }
@@ -199,14 +199,14 @@ fn places(d: &[u8], pieces: usize) -> Vec<usize> {
         let next = part(blocks, k.saturating_add(1), looked);
         let has = at64(&sum, k);
         let over = at64(&sum, k.saturating_add(1)).saturating_sub(has).saturating_mul(twice as u64);
-        let into = want.saturating_sub(has.saturating_mul(twice as u64)).saturating_mul(next.saturating_sub(block) as u64).saturating_mul(1024);
-        let to = block.saturating_mul(1024).saturating_add((if over > 0 { into / over } else { 0 }) as usize).saturating_sub(512);
+        let into = want.saturating_sub(has.saturating_mul(twice as u64)).saturating_mul(next.saturating_sub(block) as u64).saturating_mul(size as u64);
+        let to = block.saturating_mul(size).saturating_add((if over > 0 { into / over } else { 0 }) as usize).saturating_sub(size / 2);
         let to = if to < least { least } else { to };
-        let most = n.saturating_sub(pieces.saturating_sub(j).saturating_mul(1024)); // and room for the others
+        let most = n.saturating_sub(pieces.saturating_sub(j).saturating_mul(size)); // and room for the others
         let to = if to > most { most } else { to };
         let to = to / 4 * 4;
         at.push(to);
-        least = to.saturating_add(1024);
+        least = to.saturating_add(size);
     }
     at
 }
@@ -216,13 +216,13 @@ fn part(n: usize, k: usize, of: usize) -> usize {
     if of > 0 { n.saturating_mul(k) / of } else { 0 }
 }
 
-/// Pieces of 1 KB, one after the other; or each of them turned round.
-fn gathered(d: &[u8], at: &[usize], which: &[usize], back: bool) -> Vec<u8> {
+/// Pieces of `size` bytes, one after the other; or each of them turned round.
+fn gathered(d: &[u8], at: &[usize], which: &[usize], size: usize, back: bool) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     'pieces: for &k in which {
         let from = if k < at.len() { at[k] } else { 0 };
-        for i in 0..1024usize {
-            out.push(at8(d, from.saturating_add(if back { 1023 - i } else { i })));
+        for i in 0..size {
+            out.push(at8(d, from.saturating_add(if back { size - 1 - i } else { i })));
         }
     }
     out
@@ -248,14 +248,18 @@ pub fn way(d: &[u8]) -> (usize, bool)
     let mut left: Vec<u64> = vec![0; 10];
     put64(&mut left, 5, NEVER);
     let pieces: usize = if n >= 4194304 { 64 } else { 16 };
-    if n <= pieces * 1024 {
+    // Some lists learn more from longer pieces.
+    let long = n >= 16777216;
+    let piece: usize = if long || n >= 2097152 && n < 4194304 { 4096 } else { 1024 };
+    let first = if long { piece } else { 1024 };
+    if n <= pieces * piece {
         let drops = [
             Drops { after: 4, behind: 50, back: 2 }, Drops { after: 8, behind: 20, back: 1 }, Drops { after: 12, behind: 10, back: 1 },
             Drops { after: 16, behind: 0, back: 1 },
         ];
         return ended(race(d, &turned(d), n, &drops, 5, left, true), n);
     }
-    let at = places(d, pieces);
+    let at = places(d, first, pieces);
     // A quarter of them, then all of them by fours: neighbors tell how long a row is.
     let mut few: Vec<usize> = Vec::new();
     let mut even: Vec<usize> = Vec::new();
@@ -273,12 +277,14 @@ pub fn way(d: &[u8]) -> (usize, bool)
     'rest: for &k in &odd {
         even.push(k);
     }
-    let size = pieces * 512;
-    let one = [Drops { after: 8, behind: 30, back: 1 }, Drops { after: 16, behind: 20, back: 1 }];
-    let (left, best) = race(&gathered(d, &at, &few, false), &gathered(d, &at, &few, true), size, &one, 0, left, false);
+    // Where the data is long, more is at stake: so it takes more to drop out.
+    let slow: u64 = if n >= 262144 { 2 } else { 1 };
+    let one = [Drops { after: 8, behind: 30 * slow, back: 1 }, Drops { after: 16, behind: 20 * slow, back: 1 }];
+    let (left, best) = race(&gathered(d, &at, &few, first, false), &gathered(d, &at, &few, first, true), pieces * first / 2, &one, 0, left, false);
     if remain(&left) < 2 {
-        return ended((left, best), few.len().saturating_mul(1024));
+        return ended((left, best), few.len().saturating_mul(first));
     }
-    let two = [Drops { after: 8, behind: 10, back: 1 }, Drops { after: 16, behind: 0, back: 1 }];
-    ended(race(&gathered(d, &at, &even, false), &gathered(d, &at, &even, true), size, &two, 5, left, false), pieces * 1024)
+    let at = if piece != first { places(d, piece, pieces) } else { at };
+    let two = [Drops { after: 8, behind: 10 * slow, back: 1 }, Drops { after: 16, behind: 0, back: 1 }];
+    ended(race(&gathered(d, &at, &even, piece, false), &gathered(d, &at, &even, piece, true), pieces * piece / 2, &two, 5, left, false), pieces * piece)
 }

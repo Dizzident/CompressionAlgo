@@ -1,0 +1,231 @@
+//! What a block of the sound looks like when its window is taken off and it is turned back into coefficients, and how well these fit whole numbers times a step: `lap_forward` and `lap_score`
+//! of prototype/fast/lapped.h. The samples hide the steps well, but at the right place, with the right window, every coefficient falls on a multiple of its step.
+
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{at, float, turned, whole, Waves, LONG, SHORT};
+
+pub type Real = MaybeNan<f64>;
+
+const HALVES: u64 = 0x4338000000000000; // 2^52 * 1.5
+/// So much less than the usual reach a long block has on a side whose neighbor is short.
+pub const LESS: usize = 448;
+
+/// a / b.
+pub fn part(a: i64, b: i64) -> Real {
+    whole(a) / whole(b)
+}
+
+pub fn smaller(a: Real, b: Real) -> Real {
+    if a < b { a } else { b }
+}
+
+pub fn larger(a: Real, b: Real) -> Real {
+    if a > b { a } else { b }
+}
+
+/// The whole number next to x, if x is below 2^51.
+pub fn round(x: Real) -> Real {
+    (x + float(HALVES)) - float(HALVES)
+}
+
+pub fn rounded(x: Real) -> i64 {
+    FloatCast::cast(round(x))
+}
+
+pub fn count(n: usize) -> Real {
+    whole((n % 1099511627776) as i64)
+}
+
+/// The natural logarithm of an x above 0, to about 0.0005.
+pub fn log(x: Real) -> Real {
+    let b = x.to_bits();
+    let e = whole((b >> 52 & 2047) as i64 - 1023);
+    let m = float(b & 0xfffffffffffff | 0x3ff0000000000000);
+    let p = (part(-832578, 10000000) * m + part(4108875, 10000000)) * m - part(7686505, 10000000);
+    (e + (m - whole(1)) * (whole(1) + (m - whole(2)) * p)) * part(693147, 1000000)
+}
+
+/// The tables that the search needs.
+#[derive(Drop)]
+pub struct Ear {
+    pub waves: Waves,
+    long: Vec<Real>,  // the steps of a long block, from level -16 on
+    short: Vec<Real>, // and of a short one
+    under: [Real; 2], // 1 over the least step of each
+}
+
+/// How many levels the lists of steps have below the first one, and in all.
+const BELOW: usize = 16;
+const LEVELS: usize = 304;
+
+pub fn ear() -> Ear {
+    let waves = Waves::new();
+    let mut long: Vec<Real> = Vec::new();
+    let mut short: Vec<Real> = Vec::new();
+    let first = at(&waves.step, 0);
+    for i in 0..LEVELS {
+        let v = if i < BELOW {
+            first * first / at(&waves.step, BELOW - i)
+        } else if i < BELOW + 256 {
+            at(&waves.step, i - BELOW)
+        } else {
+            at(&waves.step, 255) * at(&waves.step, i - BELOW - 255) / first
+        };
+        long.push(v);
+        short.push(v * float(0x3fd6a09e667f3bcd)); // the square root of 1/8
+    }
+    Ear { waves, long, short, under: [whole(1) / (first * float(0x3fd6a09e667f3bcd)), whole(1) / first] }
+}
+
+impl Ear {
+    /// The step of a level, which may be a little below 0.
+    pub fn step(&self, long: bool, level: i64) -> Real {
+        let i = level.saturating_add(BELOW as i64);
+        let i = if i < 0 { 0 } else { i.unsigned_abs() as usize };
+        at(if long { &self.long } else { &self.short }, i)
+    }
+
+    /// The level whose step is this, about.
+    pub fn level(&self, long: bool, step: Real) -> i64 {
+        let up = log(step * self.under[if long { 1 } else { 0 }]) * part(15883420, 1000000); // 256 / 7 / ln 10
+        if up > whole(-1000) && up < whole(1000) { FloatCast::cast(up) } else if up > whole(0) { 1000 } else { -1000 }
+    }
+}
+
+/// The two sides of the window of a block, by whether it and its neighbor are long: sample n of the rising half.
+fn window(e: &Ear, long: bool, other: bool, n: usize) -> Real {
+    if long && !other {
+        if n < LESS { float(0) } else if n < LESS + SHORT { at(&e.waves.short.slope, n - LESS) } else { whole(1) }
+    } else {
+        at(if long { &e.waves.long.slope } else { &e.waves.short.slope }, n)
+    }
+}
+
+/// How the blocks stand next to each other: whether this one is long, and those on both sides.
+#[derive(Clone, Copy)]
+pub struct Sort {
+    pub long: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+pub fn size(long: bool) -> usize {
+    if long { LONG } else { SHORT }
+}
+
+/// The coefficients of the block whose center is at c.
+pub fn heard(e: &Ear, x: &[Real], c: usize, s: Sort) -> Vec<Real> {
+    let m = size(s.long);
+    let half = m / 2;
+    let mut fold: Vec<Real> = Vec::with_capacity(m);
+    // sample i of the first half of the block with its window, and of the second one, counted from the end
+    let one = |i: usize| if c.saturating_add(i) >= m { at(x, c.saturating_add(i).saturating_sub(m)) * window(e, s.long, s.left, i) } else { float(0) };
+    let two = |i: usize| at(x, c.saturating_add(m).saturating_sub(1).saturating_sub(i)) * window(e, s.long, s.right, i);
+    for n in 0..half {
+        fold.push(float(0) - two(half.saturating_sub(1).saturating_sub(n)) - two(half.saturating_add(n)));
+    }
+    for n in 0..half {
+        fold.push(one(n) - one(m.saturating_sub(1).saturating_sub(n)));
+    }
+    turned(&e.waves, s.long, &fold)
+}
+
+/// How much better the best step explains the sizes of some coefficients than a smooth density of their mean does, in nats: whole numbers of a mean of `lam` over the step, then what the rounding
+/// of the samples left of each, whose spread is 0.29. Along the coefficients the steps may change by a slope, in eighths of a level each.
+fn best(e: &Ear, a: &[Real], long: bool, sum: Real, most: Real, low: Real, slopes: &[i64]) -> Real {
+    let n = count(a.len());
+    let lam = sum / n + part(3, 10);
+    let first = e.level(long, low);
+    let last = e.level(long, most * part(105, 100)).saturating_add(1);
+    let first = if first < 0 { 0 } else { first };
+    let last = if last > 255 { 255 } else { last };
+    let mut best = whole(-1000000000);
+    let far = part(50, 9); // 0.5 / 0.3^2
+    let (a1, a2, a3, a4) = (part(285, 1000), part(3, 20), part(57, 10), part(1, 20));
+    for i in first..last.saturating_add(1) {
+        let u = lam / e.step(long, i);
+        let inv = whole(1) / (u + a2);
+        let all = n * (a1 - log(whole(1) + u + u));
+        for &s in slopes {
+            let mut ll = all;
+            for j in 0..a.len() {
+                if j >= a.len() || ll < best {
+                    break;
+                }
+                let up = if s == 0 { 0 } else { (s.saturating_mul((j % 4096) as i64).saturating_add(32) >> 3).saturating_sub(4) };
+                let st = e.step(long, i.saturating_add(up));
+                let q = round(a[j] / st);
+                let d = a[j] - q * st;
+                let x = d * d * far;
+                let y = a3 + a4 * x;
+                ll = ll - (if x < y { x } else { y }) - (if s == 0 { q * inv } else { q / (lam / st + a2) });
+            }
+            best = larger(best, ll);
+        }
+    }
+    best + n * log(lam + lam) + sum / lam
+}
+
+/// The sum and the largest of some sizes.
+fn summed(a: &[Real]) -> (Real, Real) {
+    let mut sum = float(0);
+    let mut most = float(0);
+    for &v in a {
+        sum = sum + v;
+        most = larger(most, v);
+    }
+    (sum, most)
+}
+
+fn sizes(c: &[Real], from: usize, n: usize) -> Vec<Real> {
+    let mut a: Vec<Real> = Vec::with_capacity(n);
+    for i in 0..n {
+        a.push(at(c, from.saturating_add(i)).abs());
+    }
+    a
+}
+
+/// How much better a lattice explains a block's coefficients than a smooth density does: for each 16 of them, one such band in `skip`, the best step of the ladder. About 0 for a block that is not
+/// there. The curve of a short block is steeper: there its zeros come first, which are as rare as 0.9 in `lam` elsewhere, then, if they don't settle it, steps that change along each 8.
+pub fn score(e: &Ear, c: &[Real], long: bool, skip: usize) -> Real {
+    let mut total = float(0);
+    if !long {
+        let a = sizes(c, 0, SHORT);
+        let mut zeros = float(0);
+        for k in 4..SHORT - 4 {
+            // only where those on both sides are large
+            let x = at(&a, k - 1) + at(&a, k - 2) + at(&a, k - 3) + at(&a, k - 4);
+            let y = at(&a, k + 1) + at(&a, k + 2) + at(&a, k + 3) + at(&a, k + 4);
+            let lam = smaller(x, y) / whole(4);
+            if lam >= whole(6) {
+                zeros = zeros + if at(&a, k) < part(9, 10) { log(part(222, 1000) * lam) } else { part(-223, 1000) + part(9, 10) / lam };
+            }
+        }
+        if zeros > whole(20) {
+            return zeros;
+        }
+        for b in 0..SHORT / 8 {
+            let a = sizes(c, b * 8, 8);
+            let (sum, most) = summed(&a);
+            if most >= part(3, 2) {
+                let lam = sum / whole(8) + part(3, 10);
+                total = total + larger(best(e, &a, false, sum, most, larger(lam / whole(30), whole(2)), &[-6, -4, -2, 0, 2, 4]) - whole(7), float(0));
+            }
+        }
+        return larger(total, zeros);
+    }
+    for b in 1..LONG / 16 {
+        if (b - 1) % if skip > 0 { skip } else { 1 } != 0 {
+            continue;
+        }
+        let a = sizes(c, b * 16, 16);
+        let (sum, most) = summed(&a);
+        if most >= part(3, 2) {
+            // steps from a fortieth of the mean, and no less than the rounding hides
+            let lam = sum / whole(16) + part(3, 10);
+            total = total + larger(best(e, &a, true, sum, most, larger(lam / whole(40), part(13, 10)), &[0]) - whole(6), float(0));
+        }
+    }
+    total
+}

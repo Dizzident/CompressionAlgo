@@ -1,0 +1,360 @@
+//! The curve of a block's steps, and with it the whole numbers: `lap_curve` of prototype/fast/lapped.h. The steps follow levels of the ladder at some posts, joined by straight lines in whole
+//! numbers. The curve that explains the coefficients best is found post by post: what each level costs each coefficient is known, and lines go on from the best few levels at each post.
+
+use lapped::{line, post};
+use lists::at8;
+use super::ear::{count, larger, log, part, round, rounded, size, smaller, Ear, Real};
+use super::runs::Spot;
+use waves::{at, float, whole, Block};
+
+/// So many levels are looked at, and so many ends of lines at each post, two levels apart.
+const LEVELS: usize = 192;
+const ENDS: usize = 64;
+/// More than any curve costs, in sevenths of a nat.
+const NEVER: i32 = 268435456;
+/// The most levels at a post that lines go on from: at the first one, at others, and at others of a block that this did not solve.
+const FIRST: usize = 64;
+const FEW: usize = 3;
+const MANY: usize = 24;
+/// Those less likely than the best by so many sevenths of a nat are given up, and so are lines.
+const WIDE: i32 = 56;
+const DEAD: i32 = 140;
+
+/// A block with its posts: -1 for one that isn't used, and -2 for a last one that doesn't matter.
+#[derive(Drop)]
+pub struct Solved {
+    pub block: Block,
+    pub posts: Vec<i32>,
+}
+
+/// What each level from `lo` on costs each coefficient, in sevenths of a nat.
+#[derive(Drop)]
+struct Costs {
+    lo: i64,
+    each: Vec<u8>,
+    least: Vec<i32>, // the least that any line has cost up to here, for every fourth coefficient
+}
+
+fn int(l: &[i32], i: usize) -> i32 {
+    if i < l.len() { l[i] } else { NEVER }
+}
+
+fn put(l: &mut Vec<i32>, i: usize, v: i32) {
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// The even number that isn't above v.
+fn even(v: i64) -> i64 {
+    if v >= 0 { v / 2 * 2 } else { 0 }
+}
+
+fn costs(e: &Ear, a: &[Real], long: bool, stop: usize) -> Costs {
+    let lo = even(e.level(long, whole(1)));
+    let lo = if lo > 64 { 64 } else { lo };
+    let m = size(long);
+    let mut sums: Vec<Real> = Vec::with_capacity(m);
+    let mut sum = float(0);
+    sums.push(sum);
+    for &v in a {
+        sum = sum + v;
+        sums.push(sum);
+    }
+    let mut steps: Vec<Real> = Vec::with_capacity(LEVELS);
+    let mut under: Vec<Real> = Vec::with_capacity(LEVELS);
+    for i in 0..LEVELS {
+        let st = e.step(long, lo.saturating_add(i as i64));
+        steps.push(st);
+        under.push(whole(1) / st);
+    }
+    let mut each: Vec<u8> = Vec::with_capacity(stop.saturating_mul(LEVELS));
+    let far = part(50, 9);
+    let (small, third) = (part(3, 20), part(3, 10));
+    for k in 0..stop {
+        let by = (k / 16).saturating_add(6);
+        let from = k.saturating_sub(by);
+        let to = k.saturating_add(by);
+        let to = if to > m { m } else { to };
+        let l = (at(&sums, to) - at(&sums, from)) / count(to.saturating_sub(from)) + third;
+        let x = at(a, k);
+        for i in 0..LEVELS {
+            let inv = at(&under, i);
+            let u = l * inv;
+            let q = round(x * inv);
+            let d = x - q * at(&steps, i);
+            let v = whole(7) * (log(whole(1) + u + u) + smaller(q / (u + small), whole(11)) + smaller(d * d * far, whole(20)));
+            each.push((rounded(smaller(v, whole(255))).unsigned_abs() % 256) as u8);
+        }
+    }
+    Costs { lo, each, least: vec![NEVER; m / 4 + 2] }
+}
+
+/// Lines from level y0 at coefficient x0 to the levels e0, e0 + 2 and so on at x1: what each costs up to coefficient `stop`, when it has cost `was` to come to y0. Nothing, but how far it got, once
+/// they all cost much more than the best lines that got there.
+fn lines(f: &mut Costs, x0: usize, y0: i64, x1: usize, e0: i64, stop: usize, was: i32) -> Result<Vec<i32>, usize> {
+    let wide = (x1.saturating_sub(x0) % 2048) as i32;
+    let wide = if wide > 0 { wide } else { 1 };
+    let mut y = [0i32; ENDS];
+    let mut by = [0i32; ENDS];
+    let mut more = [0i32; ENDS];
+    let mut rest = [0i32; ENDS];
+    let mut err = [0i32; ENDS];
+    let mut sum = [0i32; ENDS];
+    let start = (y0.saturating_sub(f.lo) % 1024) as i32;
+    let first = (e0.saturating_sub(y0) % 1024) as i32;
+    for h in 0..ENDS {
+        let d = first + 2 * h as i32;
+        let far = if d < 0 { 0 - d } else { d };
+        let base = far / wide;
+        y[h] = start;
+        by[h] = if d < 0 { 0 - base } else { base };
+        more[h] = if d < 0 { -1 } else { 1 };
+        rest[h] = far % wide;
+    }
+    let end = if stop < x1 { stop } else { x1 };
+    for k in x0..end {
+        let row = k.saturating_mul(LEVELS);
+        for h in 0..ENDS {
+            let v = y[h];
+            let c = if v >= 0 && v < LEVELS as i32 { at8(&f.each, row.saturating_add(v.unsigned_abs() as usize)) } else { 255 };
+            sum[h] = sum[h].saturating_add(c as i32);
+            let r = err[h].saturating_add(rest[h]);
+            let over = r >= wide;
+            err[h] = if over { r.saturating_sub(wide) } else { r };
+            y[h] = v.saturating_add(by[h]).saturating_add(if over { more[h] } else { 0 });
+        }
+        // every 4 coefficients at first, later every 8 and 16
+        let next = k.saturating_add(1);
+        if next < end && next % if k < 128 { 4 } else { 16 } == 0 {
+            let mut least = NEVER;
+            for h in 0..ENDS {
+                least = if sum[h] < least { sum[h] } else { least };
+            }
+            let here = was.saturating_add(least);
+            let old = int(&f.least, next / 4);
+            if here < old {
+                put(&mut f.least, next / 4, here);
+            }
+            if here > old.saturating_add(DEAD) {
+                return Err(next.saturating_sub(x0));
+            }
+        }
+    }
+    let mut out: Vec<i32> = Vec::with_capacity(ENDS);
+    for h in 0..ENDS {
+        out.push(was.saturating_add(sum[h]));
+    }
+    Ok(out)
+}
+
+pub fn posts(long: bool) -> usize {
+    if long { 29 } else { 19 }
+}
+
+fn place(long: bool, j: usize) -> usize {
+    if j < 29 { post(long, j) as usize } else { size(long) }
+}
+
+/// The levels of the whole curve.
+pub fn levels(y: &[i32], long: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(size(long));
+    let mut from: usize = 0;
+    let mut last: u32 = 0;
+    for j in 0..posts(long) {
+        let v = if j < y.len() { y[j] } else { -1 };
+        if v == -1 {
+            continue;
+        }
+        let v = if v < 0 { last } else { v.unsigned_abs() % 128 };
+        let x = place(long, j);
+        if j > 0 && x > from && x - from <= 1024 {
+            line(&mut out, last % 128, v % 128, (x - from) as u32);
+        }
+        from = x;
+        last = v;
+    }
+    out
+}
+
+/// The mean square of how far the coefficients are from the curve's lattice: 0.083, from the rounding, when it is right.
+fn off(e: &Ear, a: &[Real], long: bool, level: &[u8], stop: usize) -> Real {
+    let mut s = float(0);
+    for k in 0..stop {
+        let st = e.step(long, at8(level, k) as i64);
+        let x = at(a, k);
+        let d = x - round(x / st) * st;
+        s = s + d * d;
+    }
+    s / count(stop)
+}
+
+/// The best levels to go on from at post j: those that cost least, counting in what the next coefficient costs there, whatever comes after. The best comes first.
+fn starts(f: &Costs, sum: &[i32], end: i64, x: usize, most: usize) -> Vec<usize> {
+    let mut keys: Vec<i32> = Vec::with_capacity(ENDS);
+    let mut least = NEVER;
+    for i in 0..ENDS {
+        let v = end.saturating_add(2 * i as i64).saturating_sub(f.lo).unsigned_abs() as usize;
+        let key = int(sum, i).saturating_add(at8(&f.each, x.saturating_mul(LEVELS).saturating_add(v)) as i32);
+        least = if key < least { key } else { least };
+        keys.push(key);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut last = -1i32;
+    for _ in 0..most {
+        // the next one in order, those with the same key by their number
+        let mut at: Option<usize> = None;
+        let mut best = least.saturating_add(WIDE).saturating_add(1);
+        for i in 0..ENDS {
+            let v = int(&keys, i);
+            if v > last && v < best {
+                best = v;
+                at = Some(i);
+            }
+        }
+        let i = match at {
+            None => break,
+            Some(i) => i,
+        };
+        last = best;
+        for k in i..ENDS {
+            if int(&keys, k) == best && out.len() < most {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// What the best way to an end costs, and where it comes from: a post and an end there.
+#[derive(Clone, Copy)]
+struct Way {
+    cost: i32,
+    post: usize,
+    end: usize,
+}
+
+/// The posts of the curve that explains the sizes a best, less what it costs to send, where nothing is left from `stop` on.
+fn solved(e: &Ear, a: &[Real], long: bool, stop: usize) -> Vec<i32> {
+    let n: usize = if long { 29 } else { 19 };
+    let mut y: Vec<i32> = vec![-1; n];
+    if stop == 0 {
+        put(&mut y, 0, 64);
+        put(&mut y, n - 1, -2);
+        return y;
+    }
+    let mut f = costs(e, a, long, stop);
+    // the ends that are tried at each post: from a little above what is near it, 128 levels down
+    let mut ends: Vec<i64> = Vec::new();
+    for j in 0..n {
+        let mut most = whole(1);
+        for k in place(long, j.saturating_sub(1))..place(long, if j + 1 < n { j + 1 } else { j }) {
+            most = larger(most, at(a, k));
+        }
+        let top = even(e.level(long, most * part(11, 10)).saturating_sub(124));
+        let high = f.lo.saturating_add(64);
+        ends.push(if top < f.lo { f.lo } else if top > high { high } else { top });
+    }
+    for beam in [FEW, MANY] {
+        // first with a few starts at each post, then, if that does not leave just rounding, with more
+        for i in 0..f.least.len() {
+            put(&mut f.least, i, NEVER);
+        }
+        let mut ways: Vec<Way> = vec![Way { cost: NEVER, post: 0, end: 0 }; n * ENDS];
+        for i in 0..ENDS {
+            if i < ways.len() {
+                ways[i].cost = 0;
+            }
+        }
+        let mut last = n - 1;
+        let mut least = 2 * NEVER;
+        for j in 0..n {
+            let x = place(long, j);
+            if x >= stop || j >= ends.len() {
+                break;
+            }
+            let mut sum: Vec<i32> = Vec::with_capacity(ENDS);
+            for i in 0..ENDS {
+                let k = j.saturating_mul(ENDS).saturating_add(i);
+                sum.push(if k < ways.len() { ways[k].cost } else { NEVER });
+            }
+            for i in starts(&f, &sum, ends[j], x, if j == 0 { FIRST } else { beam }) {
+                let mut gone: usize = 0;
+                for to in j + 1..n {
+                    if gone >= 4 || to >= ends.len() {
+                        break;
+                    }
+                    let y0 = ends[j].saturating_add(2 * (i % ENDS) as i64);
+                    match lines(&mut f, x, y0, place(long, to), ends[to], stop, int(&sum, i).saturating_add(35)) {
+                        Err(far) => gone = if far <= 16 { gone.saturating_add(1) } else { 0 },
+                        Ok(cost) => {
+                            gone = 0;
+                            let mut best = NEVER;
+                            for h in 0..ENDS {
+                                let k = to.saturating_mul(ENDS).saturating_add(h);
+                                let c = int(&cost, h);
+                                best = if c < best { c } else { best };
+                                if k < ways.len() && c < ways[k].cost {
+                                    ways[k] = Way { cost: c, post: j, end: i };
+                                }
+                            }
+                            if place(long, to) >= stop && best < least {
+                                least = best;
+                                last = to;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // back from where the best curve ends
+        for j in 0..n {
+            put(&mut y, j, if j + 1 == n && last < n - 1 { -2 } else { -1 });
+        }
+        let mut at: usize = 0;
+        let mut best = 2 * NEVER;
+        for h in 0..ENDS {
+            let k = last.saturating_mul(ENDS).saturating_add(h);
+            if k < ways.len() && ways[k].cost < best {
+                best = ways[k].cost;
+                at = h;
+            }
+        }
+        for _ in 0..n {
+            let v = if last < ends.len() { ends[last] / 2 } else { 0 }.saturating_add((at % ENDS) as i64);
+            put(&mut y, last, (v.unsigned_abs() % 128) as i32);
+            let k = last.saturating_mul(ENDS).saturating_add(at);
+            if last == 0 || k >= ways.len() {
+                break;
+            }
+            last = ways[k].post;
+            at = ways[k].end;
+        }
+        let bar = part(83, 1000) * (whole(1) + whole(6) / count(stop).sqrt());
+        if off(e, a, long, &levels(&y, long), stop) < bar {
+            break;
+        }
+    }
+    y
+}
+
+/// The curve and the whole numbers of a block with these coefficients.
+pub fn block(e: &Ear, s: &Spot, c: &[Real]) -> Solved {
+    let long = s.sort.long;
+    let mut a: Vec<Real> = Vec::with_capacity(c.len());
+    let mut stop: usize = 0;
+    for &v in c {
+        a.push(v.abs());
+        if v.abs() >= part(115, 100) {
+            stop = a.len();
+        }
+    }
+    let y = solved(e, &a, long, stop);
+    let level = levels(&y, long);
+    let mut q: Vec<i32> = Vec::with_capacity(c.len());
+    for k in 0..stop {
+        let v = rounded(at(c, k) / e.step(long, at8(&level, k) as i64));
+        q.push(if v < -32767 { -32767 } else if v > 32767 { 32767 } else { v as i32 });
+    }
+    Solved { block: Block { center: s.center, long, left: s.sort.left, right: s.sort.right, q, level }, posts: y }
+}

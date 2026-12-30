@@ -1,0 +1,191 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Distances that are right where all else fails: `prototype/fast/kept.h`. The longest match knows most bytes, but not those at which it breaks off.
+//! In a file of records these come at the same places each time, and there the last record would have known. So four distances are kept, not for how
+//! long they match, but for how often they were right at bytes that nobody else foretold, which are called dear here.
+
+use lists::{at16, at32, at8, place, put16, put32, put8, put_place};
+
+/// The four distances, or 0, and how often each was right at dear bytes, of 65536.
+#[derive(Drop, Clone)]
+pub struct Ways {
+    pub back: Vec<usize>,
+    pub right: Vec<u16>,
+}
+
+/// What dear bytes have shown: where one last followed on the same four, plus 1; distances found lately, and how often each.
+#[derive(Drop, Clone)]
+pub struct Found {
+    pub at: Vec<u32>,
+    pub seen: Vec<u32>,
+    pub often: Vec<u8>,
+}
+
+#[derive(Drop, Clone)]
+pub struct Kept {
+    pub ways: Ways,
+    pub found: Found,
+    pub best: usize,
+    pub on: bool,
+    pub awake: bool,
+    pub saved: u32,  // 65536, and how many bytes more than the match they foretold in this stretch of 65536 bytes
+    pub sleeps: u32, // how many stretches they still sleep
+    pub pair: Vec<u16>, // by what they say and what the match says: how often they are right
+}
+
+pub fn none() -> Kept
+    ensures { result ≡ specs.none }
+{
+    Kept {
+        ways: Ways { back: Vec::new(), right: Vec::new() }, found: Found { at: Vec::new(), seen: Vec::new(), often: Vec::new() }, best: 0, on: false,
+        awake: false, saved: 65536, sleeps: 0, pair: Vec::new(),
+    }
+}
+
+/// Before the first dear byte.
+pub fn fresh() -> Kept
+    ensures { result ≡ specs.fresh }
+{
+    Kept {
+        ways: Ways { back: vec![0; 4], right: vec![0; 4] }, found: Found { at: vec![0; 65536], seen: vec![0; 4096], often: vec![0; 4096] }, best: 0,
+        on: true, awake: true, saved: 65536, sleeps: 0, pair: vec![32768; 4096],
+    }
+}
+
+/// At the begin of a stretch of data, at byte i: where they saved too little, they sleep through the next few.
+pub fn wake(m: &mut Kept, i: usize)
+    ensures { m.new ≡ specs.wake m.old i }
+{
+    if i > 0 && m.awake && m.saved < 65544 {
+        m.awake = false;
+        m.sleeps = 7;
+    } else if !m.awake {
+        m.awake = m.sleeps == 1;
+        m.sleeps = m.sleeps.saturating_sub(1);
+    }
+    m.saved = 65536;
+}
+
+/// The byte that the best distance foretells, and 256 more, or 0.
+pub fn next(m: &Kept, buf: &[u8]) -> u32
+    ensures value { result ≡ specs.next m.now buf.now }
+    ensures small { result < 512 }
+{
+    let d = place(&m.ways.back, m.best);
+    if d > 0 && d <= buf.len() { at8(buf, buf.len() - d) as u32 + 256 } else { 0 }
+}
+
+/// Where it is kept which of two bytes was right.
+pub fn paired(kept: u8, other: u8) -> usize
+    ensures value { result ≡ specs.paired kept other }
+    ensures small { result < 4096 }
+{
+    ((kept as u32 * 512 + other as u32).wrapping_mul(0x9E3779B1).wrapping_mul(0xC2B2AE35) >> 20) as usize
+}
+
+pub fn eased(p: u16, right: bool, by: u32) -> u16
+    requires { by < 16 }
+    ensures { result ≡ specs.eased p right by }
+{
+    if right { p + ((65535 - p) >> by) } else { p - (p >> by) }
+}
+
+/// Byte b came where the two stood against each other; used: whether `kept` was believed.
+pub fn learned(m: &mut Kept, kept: u8, other: u8, b: u8, used: bool)
+    ensures { m.new ≡ specs.learned m.old kept other b used }
+{
+    let i = paired(kept, other);
+    let p = eased(at16(&m.pair, i), kept == b, 3);
+    put16(&mut m.pair, i, p);
+    if used {
+        m.saved = m.saved.saturating_add(if kept == b { 1 } else { 0 }).saturating_sub(if other == b { 1 } else { 0 });
+    }
+}
+
+// ---- a dear byte
+
+/// Which of the distances would have foretold b after `buf`.
+fn graded(w: &mut Ways, buf: &[u8], b: u8)
+    ensures { w.new ≡ specs.graded 4 w.old buf.now b }
+{
+    for k in 0..4usize {
+        let e = place(&w.back, k);
+        if e > 0 && e <= buf.len() {
+            let r = eased(at16(&w.right, k), at8(buf, buf.len() - e) == b, 4);
+            put16(&mut w.right, k, r);
+        }
+    }
+}
+
+/// The place for a new distance: the last empty one, or that of the one that was right least often.
+fn worst(w: &Ways) -> usize
+    ensures { result ≡ specs.worst 4 w.now }
+{
+    let mut at = 0;
+    for k in 0..4usize {
+        if place(&w.back, k) == 0 || (place(&w.back, at) > 0 && at16(&w.right, k) < at16(&w.right, at)) {
+            at = k;
+        }
+    }
+    at
+}
+
+fn best(w: &Ways) -> usize
+    ensures { result ≡ specs.best 4 w.now }
+{
+    let mut at = 0;
+    for k in 0..4usize {
+        if at16(&w.right, k) > at16(&w.right, at) && place(&w.back, k) > 0 {
+            at = k;
+        }
+    }
+    at
+}
+
+fn has(w: &Ways, d: usize) -> bool
+    ensures { result ≡ specs.has 4 w.now d }
+{
+    let mut is = false;
+    for k in 0..4usize {
+        is = is || place(&w.back, k) == d;
+    }
+    is
+}
+
+/// Distance d was found, and isn't one of the four.
+fn offered(m: &mut Kept, d: usize)
+    ensures { m.new ≡ specs.offered m.old d }
+{
+    let low = (d % 4294967296) as u32;
+    let x = (low.wrapping_mul(0x9E3779B1) >> 20) as usize;
+    let was = at8(&m.found.often, x);
+    let often = if at32(&m.found.seen, x) != low { 1 } else if was < 255 { was + 1 } else { was };
+    put32(&mut m.found.seen, x, low);
+    put8(&mut m.found.often, x, often);
+    let at = worst(&m.ways);
+    if place(&m.ways.back, at) == 0 || often >= 2 || at16(&m.ways.right, at) < 6500 {
+        put_place(&mut m.ways.back, at, d);
+        put16(&mut m.ways.right, at, if often >= 3 { 26000 } else { 13000 });
+    }
+}
+
+/// Byte b comes after `buf`, and nobody had foretold it.
+pub fn dear(m: &mut Kept, buf: &[u8], b: u8)
+    ensures { m.new ≡ specs.dear m.old buf.now b }
+{
+    let i = buf.len();
+    if i < 8 {
+        return;
+    }
+    let c = at8(buf, i - 4) as u32 + at8(buf, i - 3) as u32 * 256 + at8(buf, i - 2) as u32 * 65536 + at8(buf, i - 1) as u32 * 16777216;
+    let slot = ((c.wrapping_mul(0x9E3779B1) ^ (b as u32).wrapping_mul(0x85EBCA6B)).wrapping_mul(0xC2B2AE35) >> 16) as usize;
+    let last = at32(&m.found.at, slot) as usize;
+    let d = if last > 0 { (i - 8).saturating_add(9).saturating_sub(last) } else { 0 };
+    graded(&mut m.ways, buf, b);
+    if d > 0 && !has(&m.ways, d) {
+        offered(m, d);
+    }
+    put32(&mut m.found.at, slot, (((i - 8) % 4294967296) as u32).wrapping_add(9));
+    m.best = best(&m.ways);
+}

@@ -1,0 +1,75 @@
+-- A block from its text: what the program would write, bit by bit.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.bzip.specs.Bits use put
+from Rattle.bzip.specs.Codes use choose, many_spans
+use Rattle.bzip.specs.Ranks as ranking
+from Rattle.bzip.specs.Runs use shorten, sum
+from Rattle.bzip.specs.Tables use all_codes, put_tables, read
+from Rattle.bzip.specs.Turns use sorted
+from Rattle.bzip.types use bits-Bits as Bits, block-Plan as Plan, block-Way as Way, codes-Tables as Tables, ranks-Ranks as Ranks
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- what a block says
+
+unfoldable pub coded : ℕ → ℕ → Ranks → Tables → List ℕ × Bool → Option Plan
+coded s row r t x = cond x.1 (Some (record { sum = s; row = row; ranks = r; tables = t; codes = x.0 })) None
+
+unfoldable pub tabled : ℕ → ℕ → Ranks → Option Tables → Option Plan
+tabled s row r t = elim t [
+    None ↦ None
+    | Some t ↦ cond (eqb (length t.picks) (many_spans (length r.symbols))) (coded s row r t (all_codes t.many t (length r.used + 2))) None
+  ]
+
+unfoldable pub ranked : ℕ → Way → List ℕ → ℕ → Ranks → Option Plan
+ranked s way notes row r =
+    tabled s row r (cond (ltb 0 way.longest) (Some (choose r.symbols (length r.used + 2) way.longest)) (read notes way.kept (length r.used + 2)))
+
+-- The block that has this text, if there is one.
+unfoldable pub plan : List ℕ → Way → List ℕ → Option Plan
+plan text way notes =
+    cond (eqb (shorten 900000 text).used (length text))
+      (elim (sorted (shorten 900000 text).run way.tie) [ None ↦ None | Some x ↦ ranked (sum text) way notes x.row (ranking.ranks x.col) ])
+      None
+
+-- ---- how it is written
+
+abbrev pub no_flags : List ℕ
+no_flags = replicate 256 0
+
+unfoldable pub flags : List ℕ → List ℕ → List ℕ
+flags all [] = all
+flags all (x ∷ l) = flags (set all x 1) l
+
+unfoldable pub sixteen : ℕ → List ℕ → ℕ → ℕ
+sixteen zero all g = 0
+sixteen (suc i) all g = sixteen i all g * 2 + cond (ltb 0 (get all (g * 16 + i))) 1 0
+
+unfoldable pub any : ℕ → List ℕ → ℕ
+any zero all = 0
+any (suc g) all = any g all * 2 + cond (ltb 0 (sixteen 16 all g)) 1 0
+
+unfoldable pub put_sixteens : ℕ → Bits → List ℕ → Bits
+put_sixteens zero b all = b
+put_sixteens (suc g) b all = cond (ltb 0 (sixteen 16 all g)) (put (put_sixteens g b all) 16 (sixteen 16 all g)) (put_sixteens g b all)
+
+unfoldable pub put_there : Bits → List ℕ → Bits
+put_there b used = put_sixteens 16 (put b 16 (any 16 (flags no_flags used))) (flags no_flags used)
+
+unfoldable pub put_code : Bits → ℕ → Bits
+put_code b x = put b (x % 32) (x / 32)
+
+-- The first k symbols, each by the code that it has in the table of its span.
+unfoldable pub put_symbols : ℕ → Bits → List ℕ → List ℕ → List ℕ → Bits
+put_symbols zero b codes picks symbols = b
+put_symbols (suc i) b codes picks symbols = put_code (put_symbols i b codes picks symbols) (get codes (get picks (i / 50) * 258 + get symbols i))
+
+unfoldable pub write : Bits → Plan → Bits
+write b p =
+    put_symbols (length p.ranks.symbols)
+      (put_tables (put_there (put (put (put (put b 24 3227993) 24 2511705) 32 p.sum) 25 (p.row % 33554432)) p.ranks.used) p.tables (length p.ranks.used + 2)) p.codes p.tables.picks p.ranks.symbols

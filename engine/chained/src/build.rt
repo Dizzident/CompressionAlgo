@@ -1,0 +1,356 @@
+//! How the records are built: `ch_find`, `ch_learn` and `ch_parse` of prototype/fast/chain.h. Nothing here knows a format. The layout is the one whose lengths lead from record to record through
+//! all of the data, and the fields are read off the records: strings with their length in front of them, and runs of bytes.
+
+use blocks::join;
+use lists::{at8, place, put_place};
+use records::Head;
+
+/// A field has at most so many bytes, or it is cut, and there are at most so many fields.
+const LONG: u64 = 250;
+const FIELDS: usize = 96;
+/// So many records tell how all are built.
+const TELL: usize = 2048;
+/// So many bytes behind the length tell what a kind lacks.
+const NEAR: usize = 24;
+
+/// How the records are built.
+#[derive(Drop)]
+pub struct Built {
+    pub head: Head,
+    pub fields: Vec<u64>, // how many bytes each has, or 0 for a string
+    pub lacks: Vec<u8>,   // by a record's first byte: how many bytes this kind lacks behind the length
+}
+
+/// A record with zeros for what its kind lacks, and where its fields begin.
+#[derive(Drop)]
+pub struct Parsed {
+    pub v: Vec<u8>,
+    pub starts: Vec<usize>,
+}
+
+/// The bytes of d from `at` on, `n` of them or as many as there are.
+pub fn window(d: &[u8], at: usize, n: usize) -> &[u8] {
+    let from = if at < d.len() { at } else { d.len() };
+    let to = from.saturating_add(n);
+    if to < d.len() { &d[from..to] } else { &d[from..] }
+}
+
+fn front(h: &Head) -> usize {
+    h.before.saturating_add(h.wide)
+}
+
+/// The length that the record at `at` says.
+fn said(d: &[u8], at: usize, h: &Head) -> usize {
+    let mut v: usize = 0;
+    for i in 0..h.wide {
+        let k = if h.big { i } else { h.wide.saturating_sub(i + 1) };
+        v = (v % 65536) * 256 + at8(d, at.saturating_add(h.before).saturating_add(k)) as usize;
+    }
+    v
+}
+
+/// How long a record is that says `len`.
+fn total(len: usize, h: &Head) -> usize {
+    let round = if h.round > 0 { h.round } else { 1 };
+    let all = front(h).saturating_add(len);
+    (all / round).saturating_add(if all % round > 0 { 1 } else { 0 }).saturating_mul(round)
+}
+
+/// How many records there are, if the lengths of this layout lead through the data.
+fn leads(d: &[u8], h: &Head) -> Option<usize> {
+    let mut kinds: Vec<usize> = vec![0; 256];
+    let mut top: usize = 0;
+    let mut bare: usize = 0;
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    for _ in 0..d.len() {
+        if i.saturating_add(front(h)) > d.len() {
+            break;
+        }
+        let len = said(d, i, h);
+        let long = total(len, h);
+        if i.saturating_add(long) > d.len() {
+            break;
+        }
+        bare = bare.saturating_add(if len < 2 { 1 } else { 0 });
+        if bare.saturating_mul(10) > k.saturating_add(20) {
+            break;
+        }
+        let kind = at8(d, i) as usize;
+        let c = place(&kinds, kind).saturating_add(1);
+        put_place(&mut kinds, kind, c);
+        top = if c > top { c } else { top };
+        i = i.saturating_add(long);
+        k = k.saturating_add(1);
+        // a wrong layout wanders: its first bytes are of all kinds
+        if k >= 16 && top.saturating_mul(if k < 128 { 5 } else { 10 }) < k.saturating_mul(2) {
+            break;
+        }
+    }
+    // a wrong one may also end in one huge record
+    if k >= 256 && i >= d.len().saturating_sub(d.len() / 20) && top.saturating_mul(5) >= k.saturating_mul(2) { Some(k) } else { None }
+}
+
+/// The layout that leads through the data in the most records, if there is one, and where the records begin and the last one ends.
+pub fn layout(d: &[u8]) -> Option<(Head, Vec<usize>)> {
+    let mut most: usize = 0;
+    let mut best: Option<Head> = None;
+    for before in 1..5usize {
+        for wide in 1..4usize {
+            for big in 0..2usize {
+                if wide == 1 && big > 0 {
+                    continue;
+                }
+                for round in [1usize, 2, 4, 8] {
+                    let h = Head { before, wide, big: big > 0, round, less: 0 };
+                    if let Some(k) = leads(d, &h) {
+                        if k > most {
+                            most = k;
+                            best = Some(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let h = best?;
+    let mut at: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    at.push(0);
+    for _ in 0..d.len() {
+        if i.saturating_add(front(&h)) > d.len() {
+            break;
+        }
+        let to = i.saturating_add(total(said(d, i, &h), &h));
+        if to > d.len() {
+            break;
+        }
+        i = to;
+        at.push(i);
+    }
+    Some((h, at))
+}
+
+/// Record r, if it is built like the others.
+pub fn parsed(b: &Built, r: &[u8]) -> Option<Parsed> {
+    let h = front(&b.head);
+    let lack = at8(&b.lacks, at8(r, 0) as usize) as usize;
+    if r.len() > 4000 || r.len() < h {
+        return None;
+    }
+    let mut v: Vec<u8> = Vec::new();
+    join(&mut v, window(r, 0, h));
+    for _ in 0..lack {
+        v.push(0);
+    }
+    join(&mut v, window(r, h, r.len()));
+    let mut starts: Vec<usize> = Vec::new();
+    let mut c = h;
+    for &f in &b.fields {
+        if c >= v.len() {
+            return None;
+        }
+        starts.push(c);
+        c = c.saturating_add(if f == 0 { 1 + at8(&v, c) as usize } else { f as usize });
+    }
+    if c > v.len() || c < h.saturating_add(lack) || c < b.head.less || c - b.head.less != said(r, 0, &b.head) {
+        return None;
+    }
+    for &x in window(&v, c, v.len()) {
+        if x != 0 {
+            return None;
+        }
+    }
+    if total(c - b.head.less, &b.head) == r.len() { Some(Parsed { v, starts }) } else { None }
+}
+
+fn letter(b: u8) -> bool {
+    b >= 32 && b < 127
+}
+
+/// The first of the largest ones among the first `n`.
+fn top(l: &[usize], n: usize) -> usize {
+    let mut best: usize = 0;
+    for i in 0..n {
+        if place(l, i) > place(l, best) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Record k, from where it begins to where the next one does.
+pub fn record<'a>(d: &'a [u8], at: &[usize], k: usize) -> &'a [u8] {
+    let from = place(at, k);
+    window(d, from, place(at, k.saturating_add(1)).saturating_sub(from))
+}
+
+/// The fields of the records r, if they are built alike, and where the fields end in each.
+fn fields(r: &[&[u8]], h: &Head) -> Option<(Vec<u64>, Vec<usize>)> {
+    let m = r.len();
+    let mut now: Vec<usize> = vec![front(h); m];
+    let mut out: Vec<u64> = Vec::new();
+    let mut run: u64 = 0; // bytes since the last string
+    for _ in 0..FIELDS * 256 {
+        let mut live: usize = 0;
+        let mut strings: usize = 0;
+        let mut over: usize = 0;
+        let mut vary: usize = 0;
+        let first = if m > 0 { at8(r[0], place(&now, 0)) } else { 0 };
+        for i in 0..m {
+            let c = place(&now, i);
+            if i >= r.len() || c > r[i].len() {
+                continue;
+            }
+            live = live.saturating_add(1);
+            let rest = window(r[i], c, r[i].len());
+            let mut zero = rest.len() < h.round;
+            if zero {
+                for &x in rest {
+                    zero = zero && x == 0;
+                }
+            }
+            over = over.saturating_add(if zero { 1 } else { 0 });
+            if rest.len() > 0 {
+                let q = rest[0];
+                let mut good = q > 0 && (q as usize) < rest.len();
+                if good {
+                    for &x in window(rest, 1, q as usize) {
+                        good = good && letter(x);
+                    }
+                }
+                strings = strings.saturating_add(if good { 1 } else { 0 });
+                vary = vary.saturating_add(if q != first { 1 } else { 0 });
+            }
+        }
+        if over.saturating_mul(10) >= m.saturating_mul(8) {
+            if run > 0 {
+                out.push(run);
+            }
+            return Some((out, now));
+        }
+        if live.saturating_mul(10) < m.saturating_mul(8) || out.len().saturating_add(2) >= FIELDS {
+            return None;
+        }
+        let is = strings.saturating_mul(100) >= live.saturating_mul(90) && vary.saturating_mul(20) > live;
+        if is || run >= LONG {
+            if run > 0 {
+                out.push(run);
+            }
+            run = 0;
+        }
+        if is {
+            out.push(0);
+        } else {
+            run = run.saturating_add(1);
+        }
+        for i in 0..m {
+            let c = place(&now, i);
+            if i < r.len() {
+                let on = if is && c < r[i].len() { 1 + at8(r[i], c) as usize } else { 1 };
+                put_place(&mut now, i, c.saturating_add(on));
+            }
+        }
+    }
+    None
+}
+
+/// How often each byte stands at each of the places behind the length.
+fn seen(r: &[&[u8]], h: usize) -> Vec<usize> {
+    let mut all: Vec<usize> = vec![0; NEAR * 256];
+    for x in r {
+        let mut j: usize = 0;
+        for &b in window(x, h, NEAR) {
+            let i = j.saturating_mul(256).saturating_add(b as usize);
+            let c = place(&all, i).saturating_add(1);
+            put_place(&mut all, i, c);
+            j = j.saturating_add(1);
+        }
+    }
+    all
+}
+
+/// How many bytes records of another kind lack: first of all, they have to be built so, and then the bytes should look the same.
+fn lacking(b: &mut Built, kind: usize, r: &[&[u8]], usual: &[usize], many: usize) -> u8 {
+    let own = seen(r, front(&b.head));
+    let mut most: u64 = 0;
+    let mut fits: u8 = 0;
+    for lack in 0..4u8 {
+        if kind < b.lacks.len() {
+            b.lacks[kind] = lack;
+        }
+        let mut built: u64 = 0;
+        for i in 0..64usize {
+            if i < r.len() && parsed(b, r[i]).is_some() {
+                built = built.saturating_add(1);
+            }
+        }
+        let mut like: u64 = 0;
+        for j in 4..20usize {
+            for v in 0..256usize {
+                let one = place(usual, j * 256 + v) as u64;
+                let two = place(&own, (j - lack as usize % 4) * 256 + v) as u64;
+                let (x, y) = (one.saturating_mul(r.len() as u64), two.saturating_mul(many as u64));
+                like = like.saturating_add(if x < y { x } else { y });
+            }
+        }
+        let score = built.saturating_mul(100).saturating_mul(r.len() as u64).saturating_mul(many as u64).saturating_add(like).saturating_add(1);
+        if score > most {
+            most = score;
+            fits = lack;
+        }
+    }
+    fits
+}
+
+/// How the records are built, by those of the most common first byte, and what the other kinds lack.
+pub fn learned(d: &[u8], at: &[usize], head: Head) -> Option<Built> {
+    let count = at.len().saturating_sub(1);
+    let mut kinds: Vec<usize> = vec![0; 256];
+    for i in 0..count {
+        let k = at8(d, place(at, i)) as usize;
+        let c = place(&kinds, k).saturating_add(1);
+        put_place(&mut kinds, k, c);
+    }
+    let main = top(&kinds, 256);
+    let step = place(&kinds, main) / 2000 + 1;
+    let mut r: Vec<&[u8]> = Vec::new();
+    let mut had: usize = 0;
+    for i in 0..count {
+        if at8(d, place(at, i)) as usize == main {
+            if had % step == 0 && r.len() < TELL {
+                r.push(record(d, at, i));
+            }
+            had = had.saturating_add(1);
+        }
+    }
+    let (fields, ends) = fields(&r, &head)?;
+    let mut off: Vec<usize> = vec![0; 64];
+    for i in 0..r.len() {
+        if i < r.len() {
+            let (end, len) = (place(&ends, i), said(r[i], 0, &head));
+            if end >= len && end - len < 64 {
+                let c = place(&off, end - len).saturating_add(1);
+                put_place(&mut off, end - len, c);
+            }
+        }
+    }
+    let mut b = Built { head: Head { less: top(&off, 64), ..head }, fields, lacks: vec![0; 256] };
+    let usual = seen(&r, front(&head));
+    for k in 0..256usize {
+        if k == main || place(&kinds, k) < 16 {
+            continue;
+        }
+        let mut own: Vec<&[u8]> = Vec::new();
+        for i in 0..count {
+            if own.len() < TELL && at8(d, place(at, i)) as usize == k {
+                own.push(record(d, at, i));
+            }
+        }
+        let lack = lacking(&mut b, k, &own, &usual, r.len());
+        if k < b.lacks.len() {
+            b.lacks[k] = lack;
+        }
+    }
+    Some(b)
+}

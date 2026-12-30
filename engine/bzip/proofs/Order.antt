@@ -1,0 +1,371 @@
+-- Why an order that `right` lets pass is the one that sorting by the definition gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.bzip.specs.Turns as turning
+from Rattle.bzip.specs.Turns use before, chained, follows, from_on, insert, next, once, placed, slow, sort, turn, turns
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use inl, inr, ◌≢◌, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+use native.Nat
+from native.List use get_or, length, length-set, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, Permᴰ, [], map, ◌++◌, ◌∷◌
+use std.List.Permᴰ
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- which of two lists comes before the other
+
+before-not : (x : List ℕ) → before x x ≡ false
+unfolding before
+before-not [] = refl
+before-not (a ∷ x) = grind (before-not x)
+
+before-asym : (x y : List ℕ) → before x y ≡ true → before y x ≡ false
+unfolding before
+before-asym [] [] h = refl
+before-asym [] (b ∷ y) h = refl
+before-asym (a ∷ x) [] h = grind
+before-asym (a ∷ x) (b ∷ y) h = grind (before-asym x y)
+
+before-same : (x y : List ℕ) → before x y ≡ false → before y x ≡ false → x ≡ y
+unfolding before
+before-same [] [] h k = refl
+before-same [] (b ∷ y) h k = grind
+before-same (a ∷ x) [] h k = grind
+before-same (a ∷ x) (b ∷ y) h k = grind (before-same x y)
+
+before-on : (x y z : List ℕ) → before x y ≡ true → before y z ≡ true → before x z ≡ true
+unfolding before
+before-on x [] z h k = elim x as (λ x. before x [] ≡ true → before x z ≡ true) [ [] ↦ λ h. grind | a ∷ x ↦ λ h. grind ] h
+before-on x (b ∷ y) [] h k = grind
+before-on [] (b ∷ y) (c ∷ z) h k = refl
+before-on (a ∷ x) (b ∷ y) (c ∷ z) h k = grind (before-on x y z)
+
+-- If z isn't before y, but before x, then y is before x.
+before-between : (x y z : List ℕ) → before z y ≡ false → before z x ≡ true → before y x ≡ true
+before-between x y z h k = go (before y x) (before x y) refl refl
+  where
+    go : (p q : Bool) → before y x ≡ p → before x y ≡ q → before y x ≡ true
+    go true q a b = a
+    go false true a b = grind only (before-on z x y k b, h)
+    go false false a b = grind only (before-same y x a b, h, k)
+
+-- ---- sorting
+
+insert-swap : (x y : List ℕ) (l : List (List ℕ)) → insert x (insert y l) ≡ insert y (insert x l)
+unfolding insert
+insert-swap x y [] = grind (before-asym x y, before-asym y x, before-same x y)
+insert-swap x y (z ∷ l) = grind (insert-swap x y l, before-asym x y, before-asym y x, before-same x y, before-between x y z, before-between y x z)
+
+pub sort-same : {l m : List (List ℕ)} → Permᴰ l m → sort l ≡ sort m
+unfolding sort
+sort-same Permᴰ.nil = refl
+sort-same (Permᴰ.cons {l₁ = l} {l₂ = m} e p) = grind only (e, sort-same p)
+sort-same (Permᴰ.swap {a = a} {b = b} {l = l} e f) = grind only (e, f, insert-swap a b (sort l))
+sort-same (Permᴰ.trans p q) = sort-same p ∙ sort-same q
+
+item : List (List ℕ) → ℕ → List ℕ
+item l i = get_or l i []
+
+pub sort-stays : (l : List (List ℕ)) → ((j : ℕ) → suc j < length l → before (get_or l (suc j) []) (get_or l j []) ≡ false) → sort l ≡ l
+unfolding sort insert
+sort-stays [] h = refl
+sort-stays [ x ] h = refl
+sort-stays (x ∷ y ∷ l) h =
+    let rest : sort (y ∷ l) ≡ y ∷ l = sort-stays (y ∷ l) (λ j k. h (suc j) (omega k)) in
+    let first : before y x ≡ false = h 0 omega in
+    ap (insert x) rest ∙ grind only first
+
+-- ---- each place once
+
+-- The places of the zeros in l, whose first one is place i.
+unseen : List ℕ → ℕ → List ℕ
+unseen [] i = []
+unseen (x ∷ l) i = cond (eqb x 0) (i ∷ unseen l (i + 1)) (unseen l (i + 1))
+
+unfoldable pub places : ℕ → ℕ → List ℕ
+places zero i = []
+places (suc k) i = i ∷ places k (i + 1)
+
+unseen-first : (n i : ℕ) → unseen (replicate n 0) i ≡ places n i
+unfolding unseen places replicate
+unseen-first zero i = refl
+unseen-first (suc n) i = grind (unseen-first n (i + 1))
+
+places-long : (n i : ℕ) → length (places n i) ≡ n
+unfolding places
+places-long zero i = refl
+places-long (suc n) i = grind (places-long n (i + 1))
+
+-- Taking one of them out.
+unseen-less : (l : List ℕ) (i j : ℕ) → j < length l → get l j ≡ 0 → Permᴰ (unseen l i) ((i + j) ∷ unseen (set l j 1) i)
+unfolding unseen
+unseen-less [] i j h z = absurd (omega h)
+unseen-less (x ∷ l) i zero h z =
+    let same : unseen (x ∷ l) i ≡ (i + 0) ∷ unseen (set (x ∷ l) 0 1) i = grind only z in
+    subst (λ m. Permᴰ (unseen (x ∷ l) i) m) same (Permᴰ.refl _)
+unseen-less (x ∷ l) i (suc j) h z = go (unseen-less l (i + 1) j (omega h) z) (eqb x 0) refl
+  where
+    go : Permᴰ (unseen l (i + 1)) ((i + 1 + j) ∷ unseen (set l j 1) (i + 1)) → (b : Bool) → eqb x 0 ≡ b → Permᴰ (cond (eqb x 0) (i ∷ unseen l (i + 1)) (unseen l (i + 1))) ((i + suc j) ∷ cond (eqb x 0) (i ∷ unseen (set l j 1) (i + 1)) (unseen (set l j 1) (i + 1)))
+    go rest true e = rw e (Permᴰ.trans (Permᴰ.cons refl rest) (Permᴰ.swap refl omega))
+    go rest false e = rw e (subst (λ p. Permᴰ (unseen l (i + 1)) (p ∷ unseen (set l j 1) (i + 1))) omega rest)
+
+once-all : (l seen : List ℕ) → once l seen ≡ true → length l ≡ length (unseen seen 0) → Permᴰ l (unseen seen 0)
+unfolding once
+once-all [] seen h k = none (unseen seen 0) k
+  where
+    none : (m : List ℕ) → 0 ≡ length m → Permᴰ [] m
+    none [] e = Permᴰ.nil
+    none (x ∷ m) e = absurd (omega e)
+once-all (p ∷ l) seen h k =
+    let small : p < length seen = grind only h in
+    let zero_there : get seen p ≡ 0 = grind only h in
+    let more : once l (set seen p 1) ≡ true = grind only h in
+    let less : Permᴰ (unseen seen 0) ((0 + p) ∷ unseen (set seen p 1) 0) = unseen-less seen 0 p small zero_there in
+    let long : length l ≡ length (unseen (set seen p 1) 0) = omega (k, long-as less) in
+    Permᴰ.trans (Permᴰ.cons (let same : p ≡ 0 + p = omega in same) (once-all l (set seen p 1) more long)) (Permᴰ.symm less)
+  where
+    long-as : {a b : List ℕ} → Permᴰ a b → length a ≡ length b
+    long-as Permᴰ.nil = refl
+    long-as (Permᴰ.cons e q) = ap suc (long-as q)
+    long-as (Permᴰ.swap e f) = refl
+    long-as (Permᴰ.trans q r) = long-as q ∙ long-as r
+
+pub all-perm : (order : List ℕ) (n : ℕ) → turning.all_there order n ≡ true → Permᴰ order (places n 0)
+unfolding turning.all_there
+all-perm order n h =
+    let long : length order ≡ n = grind only h in
+    let all : once order (replicate n 0) ≡ true = grind only h in
+    subst (λ m. Permᴰ order m) (unseen-first n 0) (once-all order (replicate n 0) all (grind only (long, unseen-first n 0, places-long n 0)))
+
+-- ---- where a place is in a list
+
+At : List ℕ → ℕ → Type 0
+At l p = (i : ℕ) × (i < length l) × (get l i ≡ p)
+
+at-same : {l m : List ℕ} → Permᴰ l m → (p : ℕ) → At m p → At l p
+unfolding At
+at-same Permᴰ.nil p a = a
+at-same (Permᴰ.cons e q) p (zero, _, h) = (0, omega, e ∙ h)
+at-same (Permᴰ.cons e q) p (suc i, s, h) = let r = at-same q p (i, omega s, h) in (suc r.0, omega r.1, r.2)
+at-same (Permᴰ.swap e f) p (zero, _, h) = (1, omega, f ∙ h)
+at-same (Permᴰ.swap e f) p (suc zero, _, h) = (0, omega, e ∙ h)
+at-same (Permᴰ.swap e f) p (suc (suc i), s, h) = (suc (suc i), omega s, h)
+at-same (Permᴰ.trans q r) p a = at-same q p (at-same r p a)
+
+places-at : (n i p : ℕ) → p < n → At (places n i) (i + p)
+unfolding At places
+places-at zero i p h = absurd (omega h)
+places-at (suc n) i zero h = (0, omega, omega)
+places-at (suc n) i (suc p) h = let r = places-at n (i + 1) p (omega h) in (suc r.0, omega r.1, r.2 ∙ omega)
+
+places-small : (n i p : ℕ) → At (places n i) p → p < i + n
+unfolding At places
+places-small zero i p (j, h, _) = absurd (omega h)
+places-small (suc n) i p (zero, _, e) = omega e
+places-small (suc n) i p (suc j, h, e) = omega (places-small n (i + 1) p (j, omega h, e))
+
+-- ---- names
+
+-- What `follows` says, for any two turns where one comes later in the order.
+follows-self : (s names : List ℕ) (a : ℕ) → follows s names a a ≡ true
+unfolding follows
+follows-self s names a = grind
+
+follows-on : (s names : List ℕ) (a b c : ℕ) → follows s names a b ≡ true → follows s names b c ≡ true → follows s names a c ≡ true
+unfolding follows
+follows-on s names a b c h k = grind
+
+chained-at : (n : ℕ) (s order names : List ℕ) (from j : ℕ) → chained n s order names from ≡ true → j < n → follows s names (get order (from + j)) (get order (from + j + 1)) ≡ true
+unfolding chained
+chained-at zero s order names from j h k = absurd (omega k)
+chained-at (suc n) s order names from zero h k = grind only h
+chained-at (suc n) s order names from (suc j) h k =
+    let next : from + 1 + j ≡ from + suc j = omega in
+    grind only (next, chained-at n s order names (from + 1) j (grind only h) (omega k))
+
+-- From one turn in the order to one that is d further on.
+chained-far : (s order names : List ℕ) → ((j : ℕ) → suc j < length order → follows s names (get order j) (get order (suc j)) ≡ true)
+    → (i d : ℕ) → i + d < length order → follows s names (get order i) (get order (i + d)) ≡ true
+chained-far s order names each i zero h = let same : i ≡ i + 0 = omega in subst (λ j. follows s names (get order i) (get order j) ≡ true) same (follows-self s names (get order i))
+chained-far s order names each i (suc d) h =
+    let next : suc (i + d) ≡ i + suc d = omega in
+    subst (λ j. follows s names (get order i) (get order j) ≡ true) next
+      (follows-on s names (get order i) (get order (i + d)) (get order (suc (i + d))) (chained-far s order names each i d (omega h)) (each (i + d) (omega h)))
+
+-- Of any two places, one follows the other.
+either : (s names : List ℕ) (a b : ℕ) → Type 0
+either s names a b = (follows s names a b ≡ true) ⊎ (follows s names b a ≡ true)
+
+all-follow : (s order names : List ℕ) → ((j : ℕ) → suc j < length order → follows s names (get order j) (get order (suc j)) ≡ true)
+    → (a b : ℕ) → At order a → At order b → either s names a b
+unfolding At either
+all-follow s order names each a b (i, h, e) (j, k, f) = go omega
+  where
+    go : (i ≤ j) ⊎ (j ≤ i) → (follows s names a b ≡ true) ⊎ (follows s names b a ≡ true)
+    go (inl le) =
+        let d : follows s names (get order i) (get order (i + (j - i))) ≡ true = chained-far s order names each i (j - i) (omega (le, k)) in
+        let at : i + (j - i) ≡ j = omega le in
+        inl (grind only (d, at, e, f))
+    go (inr le) =
+        let d : follows s names (get order j) (get order (j + (i - j))) ≡ true = chained-far s order names each j (i - j) (omega (le, h)) in
+        let at : j + (i - j) ≡ i = omega le in
+        inr (grind only (d, at, e, f))
+
+next-small : (s : List ℕ) (a : ℕ) → a < length s → next s a < length s
+unfolding next
+next-small s a h = grind
+
+-- A turn that comes before another has the lesser name.
+less-names : (s names : List ℕ) → ((a b : ℕ) → a < length s → b < length s → either s names a b)
+    → (k a b : ℕ) → a < length s → b < length s → before (turn k s a) (turn k s b) ≡ true → get names a < get names b
+unfolding before turn follows either
+less-names s names all zero a b h k less = grind only less
+less-names s names all (suc n) a b h k less =
+    let one : (follows s names a b ≡ true) ⊎ (follows s names b a ≡ true) = all a b h k in
+    let more : before (turn n s (next s a)) (turn n s (next s b)) ≡ true → get names (next s a) < get names (next s b) =
+      less-names s names all n (next s a) (next s b) (next-small s a h) (next-small s b k) in
+    grind only (one, more, less)
+
+item-map : (f : ℕ → List ℕ) (l : List ℕ) (j : ℕ) → j < length l → get_or (map f l) j [] ≡ f (get l j)
+item-map f [] j h = absurd (omega h)
+item-map f (x ∷ l) zero h = refl
+item-map f (x ∷ l) (suc j) h = item-map f l j (omega h)
+
+map-long : (f : ℕ → List ℕ) (l : List ℕ) → length (map f l) ≡ length l
+map-long f [] = refl
+map-long f (x ∷ l) = ap suc (map-long f l)
+
+from_on-places : (n : ℕ) (s : List ℕ) (i : ℕ) → from_on n s i ≡ map (turn (length s) s) (places n i)
+unfolding from_on places
+from_on-places zero s i = refl
+from_on-places (suc n) s i = ap (λ m. turn (length s) s i ∷ m) (from_on-places n s (i + 1))
+
+-- One that follows another has no lesser name.
+names_rise : (s names : List ℕ) (a b : ℕ) → follows s names a b ≡ true → get names b < get names a → ⊥
+unfolding follows
+names_rise s names a b h k = grind
+
+not_true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not_true true h = absurd (h refl)
+not_true false h = refl
+
+rising_at : (s order names : List ℕ) → ((a b : ℕ) → a < length s → b < length s → either s names a b) → ((j : ℕ) → j < length order → get order j < length s)
+    → ((j : ℕ) → suc j < length order → follows s names (get order j) (get order (suc j)) ≡ true) → (j : ℕ) → suc j < length order
+    → before (get_or (map (turn (length s) s) order) (suc j) []) (get_or (map (turn (length s) s) order) j []) ≡ false
+rising_at s order names all small each j h =
+    let f = turn (length s) s in
+    let less = less-names s names all (length s) (get order (suc j)) (get order j) (small (suc j) h) (small j (omega h)) in
+    rw (item-map f order (suc j) h, item-map f order j (omega h))
+      (not_true (before (f (get order (suc j))) (f (get order j))) λ e. names_rise s names (get order j) (get order (suc j)) (each j h) (less e))
+
+pub right-sorts : (s order names : List ℕ) → turning.right s order names ≡ true → turning.Ordered s order
+unfolding turning.right turning.turns turning.all_there At either
+right-sorts s order names h =
+    let n = length s in
+    let f = turn n s in
+    let there : turning.all_there order n ≡ true = grind only h in
+    let long : length order ≡ n = grind only there in
+    let perm : Permᴰ order (places n 0) = all-perm order n there in
+    let chain : chained (length order - 1) s order names 0 ≡ true = grind only h in
+    let each : (j : ℕ) → suc j < length order → follows s names (get order j) (get order (suc j)) ≡ true =
+      λ j k. grind only (chained-at (length order - 1) s order names 0 j chain (omega k), (let e : 0 + j ≡ j = omega in e), (let e : 0 + j + 1 ≡ suc j = omega in e)) in
+    let is_at : (p : ℕ) → p < n → At order p = λ p k. at-same perm p (subst (λ q. At (places n 0) q) (let e : 0 + p ≡ p = omega in e) (places-at n 0 p k)) in
+    let small : (j : ℕ) → j < length order → get order j < n = λ j k. omega (places-small n 0 (get order j) (at-same (Permᴰ.symm perm) (get order j) (j, k, refl))) in
+    let all : (a b : ℕ) → a < n → b < n → either s names a b = λ a b k l. all-follow s order names each a b (is_at a k) (is_at b l) in
+    let rising : (j : ℕ) → suc j < length (map f order) → before (get_or (map f order) (suc j) []) (get_or (map f order) j []) ≡ false =
+      λ j k. rising_at s order names all small each j (omega (k, map-long f order)) in
+    (sym (sort-stays (map f order) rising) ∙ sort-same (Permᴰ.map f perm) ∙ ap sort (sym (from_on-places n s 0)), long, small)
+
+-- ---- the slow way
+
+pub placed-sorts : (s : List ℕ) (i : ℕ) (l : List ℕ) → map (turn (length s) s) (placed s i l) ≡ insert (turn (length s) s i) (map (turn (length s) s) l)
+unfolding placed insert
+placed-sorts s i [] = refl
+placed-sorts s i (p ∷ l) = go (before (turn (length s) s p) (turn (length s) s i)) refl (placed-sorts s i l)
+  where
+    go : (b : Bool) → before (turn (length s) s p) (turn (length s) s i) ≡ b → map (turn (length s) s) (placed s i l) ≡ insert (turn (length s) s i) (map (turn (length s) s) l)
+        → map (turn (length s) s) (cond b (p ∷ placed s i l) (i ∷ p ∷ l))
+          ≡ cond b (turn (length s) s p ∷ insert (turn (length s) s i) (map (turn (length s) s) l)) (turn (length s) s i ∷ turn (length s) s p ∷ map (turn (length s) s) l)
+    go true e r = ap (λ m. turn (length s) s p ∷ m) r
+    go false e r = refl
+
+placed-long : (s : List ℕ) (i : ℕ) (l : List ℕ) → length (placed s i l) ≡ suc (length l)
+unfolding placed
+placed-long s i [] = refl
+placed-long s i (p ∷ l) = grind (placed-long s i l)
+
+placed-small : (s : List ℕ) (i : ℕ) (l : List ℕ) (n : ℕ) → i < n → ((j : ℕ) → j < length l → get l j < n) → (j : ℕ) → j < length (placed s i l) → get (placed s i l) j < n
+unfolding placed
+placed-small s i [] n h all zero k = h
+placed-small s i [] n h all (suc j) k = absurd (omega k)
+placed-small s i (p ∷ l) n h all j k = go (before (turn (length s) s p) (turn (length s) s i)) j k (placed-small s i l n h (λ j k. all (suc j) (omega k)))
+  where
+    go : (b : Bool) (j : ℕ) → j < length (cond b (p ∷ placed s i l) (i ∷ p ∷ l)) → ((j : ℕ) → j < length (placed s i l) → get (placed s i l) j < n) → get (cond b (p ∷ placed s i l) (i ∷ p ∷ l)) j < n
+    go true zero k r = all 0 omega
+    go true (suc j) k r = r j (omega k)
+    go false zero k r = h
+    go false (suc j) k r = all j (omega k)
+
+slow-on : (k : ℕ) (s : List ℕ) → k ≤ length s
+    → (map (turn (length s) s) (slow k s) ≡ sort (from_on k s (length s - k))) × (length (slow k s) ≡ k) × ((j : ℕ) → j < length (slow k s) → get (slow k s) j < length s)
+unfolding slow sort from_on
+slow-on zero s h = (refl, refl, λ j k. absurd (omega k))
+slow-on (suc k) s h =
+    let r = slow-on k s (omega h) in
+    let i = length s - 1 - k in
+    let first : length s - suc k ≡ i = omega in
+    let next : i + 1 ≡ length s - k = omega h in
+    (placed-sorts s i (slow k s) ∙ ap (insert (turn (length s) s i)) (r.0 ∙ ap (λ j. sort (from_on k s j)) (sym next)) ∙ ap (λ j. insert (turn (length s) s j) (sort (from_on k s (j + 1)))) (sym first),
+      placed-long s i (slow k s) ∙ ap suc r.1, placed-small s i (slow k s) (length s) (omega h) r.2)
+
+pub slow-sorts : (s : List ℕ) → turning.Ordered s (slow (length s) s)
+unfolding turning.turns
+slow-sorts s =
+    let r = slow-on (length s) s (native.Nat.le_refl _) in
+    let zero_on : length s - length s ≡ 0 = omega in
+    (r.0 ∙ ap (λ j. sort (from_on (length s) s j)) zero_on, r.1, r.2)
+
+-- ---- the last byte of a turn is the one before it
+
+-- The byte k places on.
+turn-at : (m k : ℕ) (s : List ℕ) (a : ℕ) → k < m → a < length s → k ≤ length s → get (turn m s a) k ≡ get s (cond (ltb (a + k) (length s)) (a + k) (a + k - length s))
+unfolding turn next
+turn-at zero k s a h i j = absurd (omega h)
+turn-at (suc m) zero s a h i j = grind
+turn-at (suc m) (suc k) s a h i j =
+    let small : next s a < length s = next-small s a i in
+    turn-at m k s (next s a) (omega h) small (omega j) ∙ ap (get s) (same (length s) a k i (omega j))
+  where
+    same : (n a k : ℕ) → a < n → suc k ≤ n
+        → cond (ltb (cond (leb n (a + 1)) (a + 1 - n) (a + 1) + k) n) (cond (leb n (a + 1)) (a + 1 - n) (a + 1) + k) (cond (leb n (a + 1)) (a + 1 - n) (a + 1) + k - n)
+          ≡ cond (ltb (a + suc k) n) (a + suc k) (a + suc k - n)
+    same n a k h j = grind
+
+turn-long : (m : ℕ) (s : List ℕ) (a : ℕ) → length (turn m s a) ≡ m
+unfolding turn
+turn-long zero s a = refl
+turn-long (suc m) s a = ap suc (turn-long m s (next s a))
+
+unfoldable pub before-each : List ℕ → ℕ → ℕ
+before-each s p = get s (cond (ltb 0 p) (p - 1) (length s - 1))
+
+last-is : (s : List ℕ) (p : ℕ) → p < length s → turning.last (turn (length s) s p) ≡ before-each s p
+unfolding turning.last before-each
+last-is s p h =
+    ap (λ n. get (turn (length s) s p) (n - 1)) (turn-long (length s) s p) ∙ turn-at (length s) (length s - 1) s p (omega h) h omega ∙ ap (get s) (same (length s) p h)
+  where
+    same : (n p : ℕ) → p < n → cond (ltb (p + (n - 1)) n) (p + (n - 1)) (p + (n - 1) - n) ≡ cond (ltb 0 p) (p - 1) (n - 1)
+    same n p h = grind
+
+lasts : (s l : List ℕ) → ((j : ℕ) → j < length l → get l j < length s) → map turning.last (map (turn (length s) s) l) ≡ map (before-each s) l
+lasts s [] h = refl
+lasts s (p ∷ l) h = grind only (last-is s p (h 0 omega), lasts s l (λ j k. h (suc j) (omega k)))
+
+pub ends-are : (s order : List ℕ) → turning.Ordered s order → map (before-each s) order ≡ turning.ends (sort (turns s))
+unfolding turning.ends
+ends-are s order h = sym (lasts s order h.2) ∙ ap (map turning.last) h.0
+
+pub item-is : (s order : List ℕ) (j : ℕ) → turning.Ordered s order → j < length s → turning.item (sort (turns s)) j ≡ turn (length s) s (get order j)
+unfolding turning.item
+item-is s order j h k = ap (λ l. get_or l j []) (sym h.0) ∙ item-map (turn (length s) s) order j (omega (k, h.1))

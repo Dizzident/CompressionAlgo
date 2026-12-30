@@ -66,6 +66,18 @@ static Buf file(const char *name) {
     return b;
 }
 static void save(const char *name, const Buf *b) { FILE *f = fopen(name, "wb"); if (!f || fwrite(b->p, 1, (size_t)b->n, f) != (size_t)b->n || fclose(f)) { perror(name); exit(1); } }
+// A text of up to `most` bytes: made up, or a piece of one of the files.
+static Buf some_text(int64_t most, int files, char **file_names) {
+    const int64_t n = 1 + below(below(3) ? most : below(3) ? most / 20 + 1 : 60);
+    Buf t = {0};
+    if (files > 0 && below(3)) {
+        Buf f = file(file_names[below(files)]);
+        if (f.n > 0) { const int64_t l = f.n < n ? f.n : n, at = below(f.n - l + 1); put(&t, f.p + at, (size_t)l); }
+        free(f.p);
+    }
+    if (!t.n) a_text(&t, n);
+    return t;
+}
 // make SEED COUNT MOST CASES [FILE...]: the cases, each up to MOST bytes; every second one is damaged
 static void make(int argc, char **argv) {
     seed((uint64_t)atoll(argv[2]));
@@ -73,14 +85,7 @@ static void make(int argc, char **argv) {
     const int64_t most = atoll(argv[4]);
     Buf all = {0};
     for (int k = 0; k < count; k++) {
-        const int64_t n = 1 + below(below(3) ? most : below(3) ? most / 20 + 1 : 60);
-        Buf t = {0};
-        if (argc > 6 && below(3)) {
-            Buf f = file(argv[6 + below(argc - 6)]);
-            if (f.n > 0) { const int64_t l = f.n < n ? f.n : n, at = below(f.n - l + 1); put(&t, f.p + at, (size_t)l); }
-            free(f.p);
-        }
-        if (!t.n) a_text(&t, n);
+        Buf t = some_text(most, argc - 6, argv + 6);
         Buf s = {0};
         const int64_t took = tokens_encode(t.p, t.n, &s);
         Rd r = {s.p, s.n, 0};
@@ -121,9 +126,24 @@ static void back(char **argv) {
     }
     save(argv[3], &out);
 }
+// pack SEED COUNT MOST TEXTS STREAMS [FILE...]: texts, each with its length in front, and what C makes of them, with what restoring that takes in front, and its length
+static void pack_texts(int argc, char **argv) {
+    seed((uint64_t)atoll(argv[2]));
+    const int64_t most = atoll(argv[4]);
+    Buf texts = {0}, streams = {0};
+    for (int k = atoi(argv[3]); k > 0; k--) {
+        Buf t = some_text(most, argc - 7, argv + 7), s = {0};
+        const int64_t took = tokens_encode(t.p, t.n, &s);
+        w4(&texts, (uint32_t)t.n); put(&texts, t.p, (size_t)t.n);
+        w4(&streams, (uint32_t)took); w4(&streams, (uint32_t)s.n); put(&streams, s.p, (size_t)s.n);
+        free(t.p); free(s.p);
+    }
+    save(argv[5], &texts); save(argv[6], &streams);
+}
 int main(int argc, char **argv) {
     if (argc > 5 && !strcmp(argv[1], "make")) make(argc, argv);
     else if (argc == 4 && !strcmp(argv[1], "back")) back(argv);
+    else if (argc > 6 && !strcmp(argv[1], "pack")) pack_texts(argc, argv);
     else return 2;
     return 0;
 }

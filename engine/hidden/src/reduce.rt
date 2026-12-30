@@ -1,0 +1,132 @@
+//! Many sets of coordinates fit the same lattice: `lt_reduce` of prototype/fast/lattice.h. A coordinate is a weighted sum of the channels, and each channel is off by up to a half or more, so
+//! rounding finds the right point only while the weights are small. Of the sets whose weights are about the smallest there are, the three coordinates that a pixel's two neighbors foretell best
+//! are taken. That also brings out planes that were stored at half the size and filled in between, where every other pixel is such a mean.
+
+use lists::at8;
+use super::search::Way;
+use super::space::{abs, dot, inverse, larger, none, part, size, Map, Point, Real};
+use waves::{float, whole};
+
+/// So many pixels are looked at.
+const SPOTS: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct Sum {
+    by: Point,
+    weight: Real,
+    cost: Real,
+}
+
+/// Channel values around a pixel, less where the lattice stands: its own, and the mean of the two beside it.
+#[derive(Clone, Copy)]
+struct Spot {
+    own: Point,
+    mean: Point,
+    odd: bool,
+}
+
+fn spots(d: &[u8], w: usize, from: &Point) -> Vec<Spot> {
+    let mut out: Vec<Spot> = Vec::new();
+    let count = d.len() / 3;
+    if w < 4 || count < 4 {
+        return out;
+    }
+    let step = count / SPOTS + 1;
+    for i in 0..SPOTS {
+        let t = i.saturating_mul(step).saturating_add(1);
+        let x = t % w;
+        if t < count - 3 && x >= 1 && x <= w - 3 {
+            for o in 0..2usize {
+                let mut s = Spot { own: none(), mean: none(), odd: (x % 2 == 1) != (o == 1) };
+                for c in 0..3usize {
+                    let at = t.saturating_add(o).saturating_mul(3).saturating_add(c);
+                    let sides = at8(d, at.saturating_sub(3)) as i64 + at8(d, at.saturating_add(3)) as i64;
+                    s.own[c] = whole(at8(d, at) as i64) + part(1, 2) - from[c];
+                    s.mean[c] = whole(sides) / whole(2) + part(1, 2) - from[c];
+                }
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// The sums whose weights are small, but not both v and -v.
+fn sums(back: &Map, l: &[Spot]) -> Vec<Sum> {
+    let mut out: Vec<Sum> = Vec::new();
+    for k in 0..343i64 {
+        let n = [k / 49 - 3, k / 7 % 7 - 3, k % 7 - 3];
+        if n[0] < 0 || (n[0] == 0 && (n[1] < 0 || (n[1] == 0 && n[2] <= 0))) || out.len() >= 64 {
+            continue;
+        }
+        let mut by = none();
+        let mut weight = float(0);
+        for c in 0..3usize {
+            by[c] = whole(n[0]) * back[0][c] + whole(n[1]) * back[1][c] + whole(n[2]) * back[2][c];
+            weight = weight + abs(by[c]);
+        }
+        if weight < part(11, 10) {
+            let mut even = float(0);
+            let mut odd = float(0);
+            for s in l {
+                let e = abs(dot(&by, &s.own) - dot(&by, &s.mean));
+                if s.odd {
+                    odd = odd + e;
+                } else {
+                    even = even + e;
+                }
+            }
+            out.push(Sum { by, weight, cost: if even < odd { even } else { odd } });
+        }
+    }
+    out
+}
+
+/// Whether the three span the whole lattice, whose cell has this size.
+fn spans(a: &Sum, b: &Sum, c: &Sum, cell: Real) -> bool {
+    abs(abs(size(&[a.by, b.by, c.by])) - cell) <= cell / whole(10)
+}
+
+/// The one that varies more goes first.
+fn sorted(a: Sum, b: Sum) -> (Sum, Sum) {
+    if b.cost > a.cost { (b, a) } else { (a, b) }
+}
+
+/// The same lattice with better coordinates. The one that varies most, the brightness, goes first. Nothing if none do.
+pub fn reduced(d: &[u8], w: usize, way: &Way) -> Option<Way> {
+    let back = inverse(&way.map)?;
+    let l = sums(&back, &spots(d, w, &way.from));
+    let cell = abs(size(&back));
+    let mut least = whole(9);
+    let mut best = whole(1000000000000);
+    let mut out: Option<[Sum; 3]> = None;
+    // the smallest weights first, then the best near them
+    for pass in 0..2 {
+        for i in 0..l.len() {
+            for j in i + 1..l.len() {
+                for k in j + 1..l.len() {
+                    if i >= l.len() || j >= l.len() || k >= l.len() {
+                        continue;
+                    }
+                    let (a, b, c) = (l[i], l[j], l[k]);
+                    let weight = larger(a.weight, larger(b.weight, c.weight));
+                    let cost = a.cost + b.cost + c.cost;
+                    if pass == 0 {
+                        if weight < least && spans(&a, &b, &c, cell) {
+                            least = weight;
+                        }
+                    } else if cost < best && weight <= least * part(11, 10) && spans(&a, &b, &c, cell) {
+                        best = cost;
+                        out = Some([a, b, c]);
+                    }
+                }
+            }
+        }
+    }
+    let [a, b, c] = out?;
+    let (a, b) = sorted(a, b);
+    let (a, c) = sorted(a, c);
+    let (b, c) = sorted(b, c);
+    let map = inverse(&[a.by, b.by, c.by])?;
+    Some(Way { map, from: way.from })
+}

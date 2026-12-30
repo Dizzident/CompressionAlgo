@@ -1,0 +1,1094 @@
+//! A second opinion on where frames are, for pictures that hardly change: screens, slides, drawings.
+//!
+//! The first look asks what is like its neighbors, and most of a screen is like all of them: any length of rows will do. But there a frame is like the one before it, byte for byte, which tells
+//! the distance between them exactly. What is left of that distance behind the last row then tells the length of the rows, and what each layout would cost tells the rest.
+
+use super::counts::{blanks, byte, count, float, larger, least, many, near as next_to, next, odd, one_if, over, pick, put_real, real, rest, share, size, size_of, spot, times, whole, zeros, Int, Real};
+use super::edges::{change, differs, frame_size, half, pairs, More, Shape, REACH};
+use super::kinds::{laid, shape, step, Found, Kind};
+use super::rows::{begins, cost, differ, distances, off, pair, piece, root, rows, Rows, FAR};
+use super::settle::{apart, link, settle, spots};
+use std::num::Wrapping as W;
+
+const SEEN: usize = 16384;
+const VOTES: usize = 4096;
+const STEP: usize = 256;
+const GAP: i64 = 64;
+
+fn four(d: &[u8], i: usize) -> u32 {
+    if i < d.len() && d.len() - i >= 4 { u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) } else { 0 }
+}
+
+/// Distances of `low` bytes or more after which the same eight bytes come again, up to four, those with most votes first. Some places are picked by their own bytes, so that the same ones are picked again.
+fn repeats(d: &[u8], low: Int) -> Vec<Int> {
+    let end = if d.len() < 100663296 { d.len() } else { 100663296 };
+    let mut last: Vec<Int> = vec![W(-1i64); SEEN];
+    let mut what: Vec<u32> = vec![0; SEEN];
+    let mut away: Vec<Int> = vec![W(0i64); VOTES];
+    let mut votes: Vec<Int> = vec![W(0i64); VOTES];
+    let blocks = if end < STEP + 72 { 0 } else { (end - STEP - 72) / STEP + 1 };
+    let mut before = W(-9i64);
+    for p in 0..blocks.saturating_mul(STEP) {
+        if p % STEP == 0 {
+            before = W(-9);
+        }
+        let (a, b) = (four(d, p), four(d, p.saturating_add(4)));
+        let h = a.wrapping_mul(0x9E3779B1).wrapping_add(b.wrapping_mul(0x85EBCA77));
+        if h >= 1048576 || a == b {
+            continue; // (flat areas say nothing)
+        }
+        let at = (h >> 6) as usize % SEEN;
+        let sign = h << 26 | (a ^ b >> 7) >> 6;
+        let here = many(p);
+        if at < last.len() && at < what.len() {
+            let dist = here - last[at];
+            if last[at].0 >= 0 && what[at] == sign && dist >= low && here - before > W(8) {
+                vote(&mut away, &mut votes, dist);
+            }
+            last[at] = here;
+            what[at] = sign;
+        }
+        before = here;
+    }
+    let mut out: Vec<Int> = Vec::new();
+    let mut had: Vec<Int> = Vec::new();
+    for i in 0..VOTES {
+        let v = whole(&votes, many(i));
+        if v.0 < 4 {
+            continue;
+        }
+        if out.len() >= 4 {
+            if v <= whole(&had, W(3)) {
+                continue;
+            }
+            out.pop();
+            had.pop();
+        }
+        out.push(whole(&away, many(i)));
+        had.push(v);
+        'up: for o in 1..out.len() {
+            let k = out.len().saturating_sub(o);
+            if k > 0 && k < out.len() && k < had.len() && had[k - 1] < had[k] {
+                let (x, y) = (out[k], had[k]);
+                out[k] = out[k - 1];
+                had[k] = had[k - 1];
+                out[k - 1] = x;
+                had[k - 1] = y;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn vote(away: &mut Vec<Int>, votes: &mut Vec<Int>, dist: Int) {
+    let mut v = ((dist.0.cast_unsigned()).wrapping_mul(0x9E3779B97F4A7C15) >> 52) as usize % VOTES;
+    'free: for _ in 0..8usize {
+        if whole(votes, many(v)).0 != 0 && whole(away, many(v)) != dist { v = v.wrapping_add(1) % VOTES } else { break }
+    }
+    if v < away.len() && v < votes.len() {
+        if votes[v].0 == 0 {
+            away[v] = dist;
+        }
+        votes[v] = if away[v] == dist { votes[v] + W(1) } else { votes[v] - W(1) };
+    }
+}
+
+/// How far apart frames are.
+#[derive(Clone, Copy, Drop)]
+struct Apart {
+    far: Int,
+    low: Int,  // the shortest that is usual
+    sure: Real, // 0 to 1
+    even: bool, // always the same
+}
+
+/// How sure is it that the data comes again about `far` bytes on? What scrolls comes again elsewhere, and what stays beside it at that distance: then it is that, if it is seen nearly everywhere.
+fn comes(d: &[u8], s: Rows, far: Int, reach: Int) -> Apart {
+    const ASKED: i64 = 9;
+    let nothing = Apart { far, low: far, sure: float(0), even: false };
+    let room = many(d.len()) - far - reach - W(72);
+    let part = least(over(far, W(3)), room); // (in less than a frame, or else what lies between them would often be in the middle)
+    let w = W(2) * reach + W(1);
+    if far <= reach || part.0 < 16384 {
+        return nothing;
+    }
+    let mut sum = blanks(w);
+    let mut found: Vec<Int> = Vec::new();
+    let (mut had, mut usual, mut just, mut sure) = (float(0), float(0), float(0), float(0));
+    let mut stays = W(0i64);
+    let mut all = W(0i64);
+    for k in 0..ASKED {
+        if k > 0 && room - part < W(ASKED * 1000) {
+            break; // all of them would be the same place
+        }
+        let x = over((room - part) * W(k), W(ASKED - 1));
+        let at = spots(d, s, x, part);
+        let l = link(d, s, &at, x, far - reach, w, &mut sum);
+        if l.away.0 < 0 || l.usual < count(W(32)) {
+            continue; // nothing is there to see
+        }
+        let there = apart(d, s, &at, x, far);
+        all = all + W(1);
+        had = had + l.had;
+        usual = usual + l.usual;
+        just = just + there;
+        if there < share(9, 10) * l.usual {
+            stays = stays + W(1);
+        }
+        if count(W(2)) * l.had < l.usual {
+            sure = sure + count(W(1)) - count(W(2)) * l.had / l.usual;
+            found.push(l.away);
+        }
+    }
+    // one distance for all of them?
+    let mut is = W(0i64);
+    for i in 0..w.0 {
+        if real(&sum, W(i)) < real(&sum, is) {
+            is = W(i);
+        }
+    }
+    if real(&sum, reach) < share(12, 10) * real(&sum, is) + count(W(4) * all) {
+        is = reach; // the one that was asked for, if it does as well
+    }
+    if all.0 < 1 {
+        return nothing;
+    }
+    let one = real(&sum, is) - had;
+    let most = usual - had;
+    let some = one < share(1, 4) * most;
+    if !some && had > share(35, 100) * usual && stays * W(5) >= all * W(3) && just < share(9, 10) * usual {
+        return Apart { far, low: far, sure: count(W(1)) - just / usual, even: true };
+    }
+    if some {
+        let far = far - reach + is;
+        return Apart { far, low: far, sure: count(W(1)) - (one + had) / usual, even: true };
+    }
+    let m = many(found.len());
+    if m.0 < 1 {
+        return Apart { far, low: far, sure: float(0), even: false };
+    }
+    Apart { far: ranked(&found, over(m, W(2))), low: ranked(&found, over(m, W(4))), sure: sure / count(all), even: false }
+}
+
+/// The one that so many are smaller than, if they are put in order.
+fn ranked(l: &[Int], nth: Int) -> Int {
+    for &x in l {
+        let mut smaller = W(0i64);
+        let mut same = W(0i64);
+        for &y in l {
+            if y < x {
+                smaller = smaller + W(1);
+            } else if y == x {
+                same = same + W(1);
+            }
+        }
+        if smaller <= nth && nth < smaller + same {
+            return x;
+        }
+    }
+    W(0)
+}
+
+// What a row costs if the best of two neighbors foretells it: the one above, or the one before it of its kind. For planes, for planes with rows of half the length, for samples whose kind comes
+// again after 2, 3 and 4 of them, and for two colors and two of the first plane in turn, which is at odd places or at even ones
+const PLANE: usize = 0;
+const HALF: usize = 1;
+const TWO: usize = 2;
+const THREE: usize = 3;
+const FOUR: usize = 4;
+const ODD: usize = 5;
+const EVEN: usize = 6;
+
+fn row_costs(d: &[u8], s: Rows, p: Int, luck: u32) -> [Real; 7] {
+    let mut to = [float(0); 7];
+    let (r, w) = (s.long, s.wide);
+    let side = half(r, w);
+    let quarter = over(over(r, w), W(16)) * W(4);
+    let part = if quarter.0 < 48 { over(quarter, W(2)) * W(2) } else { W(48) };
+    if p < r + W(8) * w || p + r + W(8) > many(d.len()) {
+        return to;
+    }
+    let mut luck = luck;
+    for k in 0..4i64 {
+        let some = pick((luck as u64) << 32, over(quarter - part, W(4)) + W(1));
+        let a = p + (W(k) * quarter + some * W(4)) * w;
+        let up = piece(d, s, a, a - r, part.0);
+        let up2 = piece(d, s, a, a - side, part.0);
+        let mut left = [W(0i64); 5];
+        for o in 1..5usize {
+            left[o] = piece(d, s, a, a - many(o) * w, part.0);
+        }
+        let mut c = [W(0i64); 4]; // at even places from the second and the fourth before, and at odd ones
+        for i in 0..part.0 {
+            let q = a + W(i) * w;
+            let k = if i % 2 == 0 { 0usize } else { 2 };
+            c[k] = c[k] + cost(differ(d, s, q, q - W(2) * w));
+            c[k + 1] = c[k + 1] + cost(differ(d, s, q, q - W(4) * w));
+        }
+        let all = [least(up, left[1]), least(up2, left[1]), least(up, left[2]), least(up, left[3]), least(up, left[4]), least(up, c[2] + c[1]), least(up, c[0] + c[3])];
+        for o in 0..7usize {
+            to[o] = to[o] + count(all[o]) / count(W(4) * part);
+        }
+        luck = luck.wrapping_mul(1103515245).wrapping_add(12345);
+    }
+    to
+}
+
+/// The last frame that begins at x or before, or -1.
+fn before(from: &[Int], x: Int) -> Int {
+    let mut low = W(-1i64);
+    let mut high = many(from.len());
+    'halve: for _ in 0..64usize {
+        if high - low <= W(1) {
+            break;
+        }
+        let m = over(low + high, W(2));
+        if whole(from, m) <= x { low = m } else { high = m }
+    }
+    low
+}
+
+/// What the data would cost with these frames, for each sample: what lies outside of them as noise, unless it is all one value, and in them what is foretold best by a neighbor or by the frame
+/// before. If all that is seen moves, then frames that are shifted by as much each time would seem to be better, so the distances of another way to lay them out count for this one, too.
+fn worth(d: &[u8], s: Rows, v: &Found, other: &[Int]) -> Real {
+    const PLACES: i64 = 2304;
+    let w = s.wide;
+    let (r, high) = (v.shape.row, v.rows);
+    let mixed = v.kind == Kind::ColorFirst || v.kind == Kind::ColorSecond;
+    let paired = v.shape.more == More::Pairs;
+    let mut all = W(0i64);
+    let mut m = W(0i64);
+    let mut flat = W(0i64);
+    let mut sum = float(0);
+    let mut at = 0u64;
+    for _ in 0..PLACES {
+        let o = next(&mut at, many(d.len()) - W(32) * w - W(2)); // at the same places for both ways
+        let i = before(&v.from, o);
+        let x = whole(&v.from, i);
+        if i.0 < 0 || o - x >= v.bytes {
+            if piece(d, s, o + w, o, 30).0 == 0 {
+                flat = flat + W(1);
+            }
+            continue;
+        }
+        let dist = if i.0 > 0 { x - whole(&v.from, i - W(1)) } else { W(0) };
+        let p = over(o - x, w) * w;
+        let mut moved = W(0i64);
+        if i.0 > 0 && other.len() > 1 {
+            let g = before(other, o);
+            let j = if g.0 < 1 { W(1) } else { g };
+            let e = whole(other, j) - whole(other, j - W(1));
+            if e != dist && size(e - dist) < over(v.bytes, W(8)) {
+                moved = e;
+            }
+        }
+        let first = p < r * high;
+        let line = if first || v.shape.more != More::Halves { if paired && !first { pairs(v.shape) } else { r } } else { half(r, w) };
+        let by = if paired && !first { W(2) * w } else if v.shape.more == More::Nothing { v.apart } else { w };
+        if x + p < line + W(8) {
+            continue;
+        }
+        let a = x + p;
+        let mut left = W(0i64);
+        if mixed {
+            for j in 0..32i64 {
+                let q = a + W(j) * w;
+                let near = odd(over(p, w) + W(j)) == (v.kind == Kind::ColorFirst);
+                left = left + cost(differ(d, s, q, q - (if near { W(2) } else { W(4) }) * w));
+            }
+        } else {
+            left = piece(d, s, a, a - by, 32);
+        }
+        let mut c = least(piece(d, s, a, a - line, 32), left);
+        if i.0 > 0 {
+            c = least(c, piece(d, s, a, a - dist, 32));
+        }
+        if moved.0 != 0 && a >= moved {
+            c = least(c, piece(d, s, a, a - moved, 32));
+        }
+        all = all + c;
+        m = m + W(1);
+    }
+    let each = if m.0 > 0 { count(all) / count(m) / count(W(32)) } else { count(W(1000000000)) };
+    let part = count(v.bytes) * count(many(v.from.len())) / count(many(d.len()));
+    let one = count(W(1));
+    let out = W(PLACES) - m;
+    sum = sum + each * part + count(W(384)) * (one - part) * if out.0 > 0 { one - count(flat) / count(out) } else { one };
+    sum
+}
+
+/// How much there is to see in 32 bytes.
+fn above(d: &[u8], s: Rows) -> Real {
+    let mut sum = W(0i64);
+    let mut at = 0u64;
+    let room = many(d.len()) - W(FAR) - W(80);
+    for _ in 0..1024usize {
+        let mut p = W(0i64);
+        let mut busy = W(-1i64);
+        for _ in 0..6usize {
+            let o = W(FAR) + next(&mut at, room); // where there is something to see
+            let b = super::rows::busy(d, o, 32);
+            if b > busy {
+                busy = b;
+                p = o;
+            }
+        }
+        if s.wide.0 == 2 {
+            p = p + off(d, s, p, 64);
+        }
+        sum = sum + piece(d, s, p, p - s.long, 32);
+    }
+    count(sum) / count(W(32768))
+}
+
+/// Do frames of so many rows have three planes, or one? Then rows change at a third and at two thirds of them, or do at one and the second and third plane, of a picture without colors, are alike.
+pub fn three(d: &[u8], s: Rows, from: &[Int], tall: Int) -> bool {
+    const ROWS: i64 = 48;
+    let r = s.long;
+    let high = over(tall, W(3));
+    let m = many(from.len());
+    let mut e = [float(0); 2];
+    let (mut all, mut ab, mut bc) = (float(0), float(0), float(0));
+    let mut c = W(0i64);
+    if rest(tall, W(3)).0 != 0 || high.0 < 16 {
+        return false;
+    }
+    for f in 0..least(m, W(8)).0 {
+        let a = whole(from, if m.0 <= 8 { W(f) } else { over(W(f) * (m - W(1)), W(7)) });
+        if a + tall * r + r > many(d.len()) {
+            break;
+        }
+        for k in 0..2usize {
+            let j = (many(k) + W(1)) * high;
+            e[k] = e[k] + differs(d, s, a + j * r, r) - share(1, 2) * (differs(d, s, a + (j - W(1)) * r, r) + differs(d, s, a + (j + W(1)) * r, r));
+        }
+        let step = s.wide * W(over(r, s.wide * W(128)).0 | 1);
+        for k in 0..ROWS {
+            let p = a + (W(1) + over(W(k) * (tall - W(2)), W(ROWS))) * r;
+            let q = a + over(W(k) * (high - W(1)), W(ROWS)) * r;
+            let first = if s.wide.0 == 2 { off(d, s, q, 64) } else { W(0) };
+            let mut x = W(0i64);
+            let mut y = W(0i64);
+            for i in 0..127i64 {
+                let i = first + W(i) * step;
+                if i + s.wide > r {
+                    break;
+                }
+                x = x + differ(d, s, q + i, q + i + high * r);
+                y = y + differ(d, s, q + i + high * r, q + i + W(2) * high * r);
+            }
+            all = all + differs(d, s, p, r) / count(W(ROWS));
+            ab = ab + count(x) / count(W(ROWS * 127));
+            bc = bc + count(y) / count(W(ROWS * 127));
+        }
+        c = c + W(1);
+    }
+    if c.0 < 1 {
+        return false;
+    }
+    let all = count(W(2)) * all + count(W(2) * c);
+    e[0] > all && (e[1] > all || count(W(3)) * bc < ab)
+}
+
+/// Are these frames of one plane, or three planes for each? Then each is like the third one after it, and not like the next. By how often each value is there, since much may move. If they are planes, it returns frames of three.
+pub fn threes(d: &[u8], s: Rows, v: &Found, bits: Int) -> Option<Found> {
+    const VALUES: usize = 32;
+    let m = least(many(v.from.len()), W(24));
+    if m.0 < 6 {
+        return None;
+    }
+    let w = s.wide;
+    let mut often: Vec<Int> = Vec::new();
+    let mut busy = [W(0i64); 3];
+    for i in 0..m.0 {
+        let x = whole(&v.from, W(i));
+        let first = if w.0 == 2 { off(d, s, x, 4096) } else { W(0) };
+        let mut h = [W(0i64); 32];
+        let mut at = 0u64;
+        let mut b = W(0i64);
+        for _ in 0..4096usize {
+            let p = x + w + over(next(&mut at, v.bytes - W(3) * w), w) * w + first;
+            let a = if w.0 == 1 { byte(d, p) } else { W(pair(d, p).0 >> (s.over % 64)) };
+            let k = spot(over(least(a, W(255)), W(8))) % VALUES;
+            h[k] = h[k] + W(1);
+            b = b + differ(d, s, p, p - w);
+        }
+        for &n in &h {
+            often.push(n);
+        }
+        let k = (i % 3) as usize;
+        if k < 3 {
+            busy[k] = busy[k] + b;
+        }
+    }
+    let mut one = W(0i64);
+    let mut three = W(0i64);
+    for i in 0..(m - W(3)).0 {
+        for k in 0..32i64 {
+            let at = W(i) * W(32) + W(k);
+            one = one + size(whole(&often, at) - whole(&often, at + W(32)));
+            three = three + size(whole(&often, at) - whole(&often, at + W(96)));
+        }
+    }
+    if three * W(2) > one || one < W(400) * (m - W(3)) {
+        return None;
+    }
+    // the first plane is the one after a gap, or the one with most detail
+    let mut first = 0usize;
+    let mut gap = [W(0i64); 3];
+    for i in 1..m.0 {
+        let k = (i % 3) as usize;
+        if k < 3 {
+            gap[k] = gap[k] + whole(&v.from, W(i)) - whole(&v.from, W(i) - W(1)) - v.bytes;
+        }
+    }
+    if (gap[0] + gap[1] + gap[2]).0 != 0 {
+        for k in 1..3usize {
+            if first < 3 && gap[k] > gap[first] {
+                first = k;
+            }
+        }
+        if (gap[(first % 3 + 1) % 3] + gap[(first % 3 + 2) % 3]).0 != 0 {
+            return None;
+        }
+    } else {
+        for k in 1..3usize {
+            if first < 3 && W(2) * busy[k] > W(3) * busy[first] {
+                first = k;
+            }
+        }
+    }
+    let mut from: Vec<Int> = Vec::new();
+    for i in 0..over(many(v.from.len()) - many(first), W(3)).0 {
+        let i = many(first) + W(3) * W(i);
+        if whole(&v.from, i + W(2)) - whole(&v.from, i) == W(2) * v.bytes {
+            from.push(whole(&v.from, i));
+        }
+    }
+    Some(laid(Kind::Full, s.long, w, v.rows, bits, from))
+}
+
+/// Which come first, the colors or the first plane? The two samples of that are nearer to each other.
+pub fn turn(d: &[u8], s: Rows, v: &Found) -> Kind {
+    let (r, w) = (s.long, s.wide);
+    let step = W(over(r, w * W(256)).0 | 1);
+    let mut close = [W(0i64); 2];
+    let mut far = [W(0i64); 2];
+    let m = many(v.from.len());
+    for f in 0..least(m, W(8)).0 {
+        let x = whole(&v.from, if m.0 <= 8 { W(f) } else { over(W(f) * (m - W(1)), W(7)) });
+        for j in 0..32i64 {
+            let p = x + over(W(j) * (v.rows - W(1)), W(31)) * r;
+            for k in 0..over(over(r, w) - W(4) + step - W(1), step).0 {
+                let i = W(4) + W(k) * step;
+                let o = if odd(i) { 1usize } else { 0 };
+                close[o] = close[o] + differ(d, s, p + i * w, p + (i - W(2)) * w);
+                far[o] = far[o] + differ(d, s, p + i * w, p + (i - W(4)) * w);
+            }
+        }
+    }
+    if close[1] + far[0] < close[0] + far[1] { Kind::ColorFirst } else { Kind::ColorSecond }
+}
+
+/// How many rows frames have, if something of varying length lies between them: as far as one is like the next, and that is like the one before it.
+pub fn tall(d: &[u8], s: Rows, v: Found, bits: Int) -> Found {
+    const PAIRS: i64 = 12;
+    let (r, w) = (s.long, s.wide);
+    let n = many(d.len());
+    let m = many(v.from.len());
+    let high = v.rows;
+    let bytes = v.bytes;
+    let each = frame_size(v.shape, high + W(8)) - bytes;
+    let reach = W(8) * r;
+    let mut votes = [W(0i64); 33];
+    let mut all = W(0i64);
+    if high.0 < 40 {
+        return v;
+    }
+    for k in 0..least(m - W(1), W(PAIRS)).0 {
+        let i = if m.0 <= PAIRS + 1 { W(k) } else { over(W(k) * (m - W(2)), W(PAIRS - 1)) };
+        let x = whole(&v.from, i);
+        let y = whole(&v.from, i + W(1));
+        let at = spots(d, s, x + over(bytes, W(8)), over(bytes * W(3), W(4)));
+        let mut nobody: Vec<Real> = Vec::new();
+        let l = link(d, s, &at, x + over(bytes, W(8)), y - x - W(2) * r, W(4) * r + W(1), &mut nobody);
+        let dist = l.away;
+        if dist < bytes - reach || l.usual < count(W(32)) || l.had > share(6, 10) * l.usual {
+            continue;
+        }
+        // how much what lies so far on costs, in the frame; it ends where the sum over what is less than some times that is greatest
+        let mut inside = W(0i64);
+        let mut luck = 0u64;
+        for _ in 0..4096usize {
+            let p = x + over(bytes, W(16)) + over(next(&mut luck, over(bytes * W(7), W(8))), w) * w;
+            inside = inside + cost(differ(d, s, p, p + dist));
+        }
+        let t = over(W(2) * inside, W(4096)) + W(48);
+        let (mut sum, mut top, mut end) = (W(0i64), W(-1i64), W(0i64));
+        'on: for k in 0..over(y - x - bytes + W(2) * reach + w - W(1), w).0 {
+            let p = x + bytes - reach + W(k) * w;
+            if p + dist + w > n {
+                break;
+            }
+            sum = sum + t - cost(differ(d, s, p, p + dist));
+            if sum > top {
+                top = sum;
+                end = p + w;
+            }
+        }
+        if top.0 < 0 {
+            continue;
+        }
+        let mut begin = W(0i64);
+        sum = W(0);
+        top = W(-1);
+        'back: for k in 0..over(y - x - bytes + W(2) * reach, w).0 {
+            let p = y + reach - w - W(k) * w;
+            if p <= x + bytes - reach || p < dist {
+                break;
+            }
+            sum = sum + t - cost(differ(d, s, p, p - dist));
+            if sum > top {
+                top = sum;
+                begin = p;
+            }
+        }
+        if top.0 < 0 {
+            continue;
+        }
+        let tall = count(high) + count(dist - (begin - end) - bytes) * count(W(8)) / count(each);
+        let h = next_to(tall);
+        if h >= high - W(16) && h <= high + W(16) && size_of(tall - count(h)) < share(4, 10) {
+            let k = spot(h - high + W(16)) % 33;
+            votes[k] = votes[k] + W(1);
+        }
+        all = all + W(1);
+    }
+    let mut is = 16usize;
+    for h in 0..33usize {
+        if is < 33 && votes[h] > votes[is] {
+            is = h;
+        }
+    }
+    if is == 16 || is > 32 || votes[is] * W(2) < all || votes[is].0 < 2 {
+        return v;
+    }
+    // do the edges say so too?
+    let new = high + many(is) - W(16);
+    let some = least(m, W(12));
+    let long = frame_size(v.shape, new);
+    let mut a: Vec<Int> = Vec::new();
+    let mut b: Vec<Int> = Vec::new();
+    for i in 0..some.0 {
+        let x = whole(&v.from, W(i));
+        a.push(x);
+        b.push(if W(i) + W(1) == some { fitted(x, long, r, n) } else { x });
+    }
+    let had = settle(d, s, v.shape, high, &a, W(REACH)).1;
+    let has = settle(d, s, v.shape, new, &b, W(REACH)).1;
+    if has < share(105, 100) * had {
+        return v;
+    }
+    let mut from: Vec<Int> = Vec::new();
+    for i in 0..m.0 {
+        let x = whole(&v.from, W(i));
+        from.push(if W(i) + W(1) == m { fitted(x, long, r, n) } else { x }); // (settled later)
+    }
+    laid(v.kind, r, w, new, bits, from)
+}
+
+/// x, or so many rows of r bytes before it that a frame fits in.
+fn fitted(x: Int, long: Int, r: Int, n: Int) -> Int {
+    let past = x + long - n;
+    if past.0 > 0 { x - over(past + r - W(1), r) * r } else { x }
+}
+
+/// A layout, and what it costs for each sample.
+#[derive(Clone, Copy, Drop)]
+struct Guess {
+    kind: Kind,
+    row: Int,
+    from: Int,  // where the second sort of rows begins
+    rows: Int,
+    sound: Int, // so many rows of it
+    after: Int, // and where it ends
+    cost: Real,
+}
+
+fn kinds() -> [Kind; 9] {
+    [Kind::Quarter, Kind::Half, Kind::Full, Kind::Gray, Kind::Mixed, Kind::Three, Kind::Four, Kind::ColorFirst, Kind::ColorSecond]
+}
+
+fn add(row: &mut Vec<Int>, r: Int, wide: Int) {
+    if row.len() >= 64 || r < W(64) * wide || r.0 > FAR || rest(r, wide).0 != 0 {
+        return;
+    }
+    for &o in &*row {
+        if o == r {
+            return;
+        }
+    }
+    row.push(r);
+}
+
+/// The likeliest lengths of rows, up to four, the best first: where what is above is alike. If frames are always as far apart, a mark at most is left between them.
+fn lengths(d: &[u8], bits: Int, lags: &[Int], way: Apart, known: Int) -> Vec<Int> {
+    let wide = if bits.0 > 0 { W(2) } else { W(1) };
+    let mut row: Vec<Int> = Vec::new();
+    if known.0 > 0 {
+        add(&mut row, known, wide);
+    }
+    for &l in lags {
+        add(&mut row, l, wide);
+        add(&mut row, l - wide, wide);
+        add(&mut row, l + wide, wide);
+        for by in 2..6i64 {
+            if rest(l, W(by)).0 == 0 {
+                add(&mut row, over(l, W(by)), wide);
+            }
+        }
+        if way.even {
+            for r in (l - over(l, W(40))).0..(l + over(l, W(40)) + W(1)).0 {
+                if r > 0 && rest(way.low, W(r)).0 <= GAP {
+                    add(&mut row, W(r), wide);
+                }
+            }
+        }
+    }
+    let mut costs: Vec<(Int, Real)> = Vec::new();
+    for &r in &row {
+        costs.push((r, above(d, rows(r, bits, wide))));
+        'up: for o in 1..costs.len() {
+            let k = costs.len().saturating_sub(o);
+            if k > 0 && k < costs.len() && costs[k].1 < costs[k - 1].1 {
+                let c = costs[k];
+                costs[k] = costs[k - 1];
+                costs[k - 1] = c;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut out: Vec<Int> = Vec::new();
+    let mut most = if costs.len() > 0 { share(5, 4) * costs[0].1 + count(W(8)) } else { float(0) };
+    let mut fits = false;
+    for &(r, c) in &costs {
+        if way.even && rest(way.low, r).0 <= GAP && c < most {
+            fits = true;
+        }
+    }
+    for &(r, c) in &costs {
+        if c < most && (!fits || rest(way.low, r).0 <= GAP) && out.len() < 4 {
+            if out.len() < 1 {
+                most = share(5, 4) * c + count(W(8)); // from here on compared with the first that is kept, as in C
+            }
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// What each layout costs, with rows of so many bytes and frames that begin at `at`.
+fn guesses(d: &[u8], s: Rows, way: Apart, at: &[Int], out: &mut Vec<Guess>) {
+    let (r, wide) = (s.long, s.wide);
+    let n = many(d.len());
+    let p = over(way.low, r);
+    let m = many(at.len()) - W(1);
+    if p.0 < 40 {
+        return;
+    }
+    let frames = least(m, W(6));
+    let mut c: Vec<Real> = blanks(p * W(7)); // for each row, by the seven ways
+    let mut same = blanks(p);
+    let mut luck = 1u32;
+    for f in 0..frames.0 {
+        let g = if m.0 <= 6 { W(f) } else { over(W(f) * (m - W(1)), frames - W(1)) };
+        let from = whole(at, g);
+        let x = from + if wide.0 == 2 { off(d, s, from, 4096) } else { W(0) };
+        let to = whole(at, g + W(1)) - from;
+        for j in 0..p.0 {
+            let y = x + W(j) * r;
+            luck = luck.wrapping_mul(1664525).wrapping_add(1013904223);
+            let k = row_costs(d, s, y, luck);
+            for o in 0..7usize {
+                let i = W(j) * W(7) + many(o);
+                let v = real(&c, i) + k[o];
+                put_real(&mut c, i, v);
+            }
+            for q in 0..4i64 {
+                let o = y + W(q) * over(r, W(8)) * W(2);
+                if o + to + W(64) * wide + W(2) <= n {
+                    let v = real(&same, W(j)) + count(piece(d, s, o, o + to, 32)) / count(W(128));
+                    put_real(&mut same, W(j), v);
+                }
+            }
+        }
+    }
+    let get = |j: Int, o: usize| -> Real { real(&c, rest(j, p) * W(7) + many(o)) };
+    let mut part = [float(0); 7];
+    for j in 0..p.0 {
+        for o in 0..7usize {
+            part[o] = part[o] + get(W(j), o);
+        }
+    }
+    // rows that are neither like those above nor like those of the frame before are sound
+    let mut t = float(0);
+    for j in 0..p.0 {
+        let (a, b) = (get(W(j), PLANE), get(W(j), TWO));
+        t = t + if a < b { a } else { b };
+    }
+    let t = larger(count(W(3)) * t / count(p), count(W(64) * frames));
+    let (mut run, mut most) = (float(0), float(0));
+    let (mut long, mut sound, mut after) = (W(0i64), W(0i64), W(0i64));
+    for j in 0..(W(2) * p).0 {
+        let j = W(j);
+        let mut w = real(&same, rest(j, p));
+        for o in 0..7usize {
+            let v = get(j, o);
+            if v < w {
+                w = v;
+            }
+        }
+        run = run + w - t;
+        long = long + W(1);
+        if run < float(0) {
+            run = float(0);
+            long = W(0);
+        }
+        if run > most && long < over(p, W(4)) {
+            most = run;
+            sound = long;
+            after = rest(j + W(1), p);
+        }
+    }
+    for &kind in &kinds() {
+        let mut from = W(0i64);
+        let sum = match kind {
+            Kind::Full | Kind::Gray => part[PLANE],
+            Kind::Three => part[THREE],
+            Kind::Four => part[FOUR],
+            Kind::ColorFirst => part[ODD],
+            Kind::ColorSecond => part[EVEN],
+            _ => {
+                let other = if kind == Kind::Mixed { TWO } else { HALF }; // two sorts of rows: where does the second begin?
+                let high = if kind == Kind::Half { over(p, W(2)) } else { over(W(2) * p, W(3)) };
+                let mut sum = float(0);
+                for j in 0..p.0 {
+                    sum = sum + get(W(j), if W(j) < high { PLANE } else { other });
+                }
+                let mut is = sum;
+                for j in 1..p.0 {
+                    let j = W(j);
+                    sum = sum + get(j + high - W(1), PLANE) - get(j + high - W(1), other) + get(j - W(1), other) - get(j - W(1), PLANE);
+                    if sum < is - share(1, 1000) {
+                        is = sum;
+                        from = j;
+                    }
+                }
+                is
+            }
+        };
+        let planes = if kind == Kind::Full || kind == Kind::Gray { W(3) } else { W(2) };
+        if p <= W(4) * over(r, wide * step(kind)) * planes {
+            out.push(Guess { kind, row: r, from, rows: p, sound, after, cost: sum / count(p) / count(frames) });
+        }
+    }
+}
+
+/// The layout that costs least. Rows of planes with half the length are as good as two of one plane to a row, so those have to be better than that.
+fn cheapest(l: &[Guess]) -> Option<Guess> {
+    let mut best: Option<Guess> = None;
+    let mut had = float(0);
+    for &g in l {
+        let mut c = g.cost;
+        if g.kind == Kind::Quarter || g.kind == Kind::Half {
+            for o in l {
+                if o.kind == Kind::Gray && W(2) * o.row == g.row && c > share(95, 100) * o.cost {
+                    c = o.cost + count(W(1));
+                }
+            }
+        }
+        if best.is_none() || c < had {
+            had = c;
+            best = Some(g);
+        }
+    }
+    best
+}
+
+/// Frames that are so far apart. `v` is what the first look found, and `usual` how far apart those are.
+fn apart_so(d: &[u8], bits: Int, lags: &[Int], first: Int, way: Apart, usual: Int, v: &Option<Found>) -> Option<Found> {
+    let n = many(d.len());
+    let wide = if bits.0 > 0 { W(2) } else { W(1) };
+    let reach = least(W(4) * first, W(65536));
+    let row = lengths(d, bits, lags, way, match v { Some(v) => v.shape.row, None => W(0) });
+    if row.len() < 1 {
+        return None;
+    }
+    // where each frame begins, if the first does so at 0
+    let plain = rows(first, bits, wide);
+    let mut at: Vec<Int> = Vec::new();
+    let mut x = W(0i64);
+    at.push(x);
+    'on: for _ in 0..d.len() {
+        if x + way.far + over(way.low, W(2)) >= n || way.low.0 < 2 {
+            break;
+        }
+        let mut y = way.far;
+        if !way.even {
+            let here = x + way.far;
+            let s = spots(d, plain, x, least(way.low, n - here - reach - W(72)));
+            let mut nobody: Vec<Real> = Vec::new();
+            let l = link(d, plain, &s, x, way.far - reach, W(2) * reach + W(1), &mut nobody);
+            if l.away > over(way.low, W(2)) && count(W(2)) * l.had < l.usual {
+                y = l.away;
+            }
+        }
+        if y.0 < 1 {
+            break;
+        }
+        x = x + y;
+        at.push(x);
+    }
+    // how the samples of a frame are laid out: what costs least
+    let mut all: Vec<Guess> = Vec::new();
+    for &r in &row {
+        guesses(d, rows(r, bits, wide), way, &at, &mut all);
+    }
+    let g = cheapest(&all)?;
+    let kind = if g.kind == Kind::Full { Kind::Gray } else { g.kind }; // what tells them apart is seen when the start is known
+    let s = rows(g.row, bits, step(kind) * wide);
+    let q = shape(kind, g.row, wide);
+    let mut high = g.rows;
+    'less: for _ in 0..g.rows.0 {
+        if high.0 > 16 && frame_size(q, high) > way.low { high = high - W(1) } else { break }
+    }
+    let bare = way.even && way.low - frame_size(q, high) <= W(GAP);
+    let mut low = high;
+    if !bare {
+        'sound: for _ in 0..g.rows.0 {
+            if high.0 > 16 && frame_size(q, high) > way.low - (g.sound - W(2)) * g.row { high = high - W(1) } else { break }
+        }
+        low = if high.0 > 20 { high - W(4) } else { W(16) };
+    }
+    // the first frame: if they fill the data but for a little, somewhere in that; or else where the second sort of rows says so, or where the sound ends
+    let mut best: Option<Found> = None;
+    let mut fit = count(W(-1000000000000000000));
+    let mut m = many(at.len());
+    for o in 0..(high - low + W(1)).0 {
+        let h = high - W(o);
+        let long = frame_size(q, h);
+        let mut count_of = m;
+        'end: for _ in 0..(W(2) * m).0 {
+            let last = whole(&at, count_of - W(1));
+            if count_of.0 <= 1 || last + long <= n {
+                break;
+            }
+            if !way.even && last + long - n < reach {
+                super::counts::put(&mut at, count_of - W(1), n - long); // (what scrolls may have shifted them. They are settled later)
+            } else {
+                count_of = count_of - W(1);
+            }
+        }
+        let mut last = whole(&at, count_of - W(1));
+        let left = n - last - long;
+        let mut lo = W(0i64);
+        let mut hi = left;
+        if left.0 > 65536 && left > over(way.far, W(32)) {
+            let from = match kind {
+                Kind::Quarter | Kind::Half | Kind::Mixed => g.from,
+                _ => if g.sound.0 > 0 { g.after } else { W(-1) },
+            };
+            if from.0 < 0 {
+                break;
+            }
+            lo = (from - W(4)) * g.row;
+            hi = (from + W(4)) * g.row;
+            if lo.0 < 0 {
+                lo = W(0);
+            }
+            'room: for _ in 0..m.0 {
+                if count_of.0 > 2 && last + hi + long > n {
+                    count_of = count_of - W(1);
+                    last = whole(&at, count_of - W(1));
+                } else {
+                    break;
+                }
+            }
+            if last + hi + long > n {
+                hi = n - long - last;
+            }
+        }
+        if count_of.0 < 2 || hi < lo {
+            continue;
+        }
+        // all together
+        let w = hi - lo + W(1);
+        let mut sum = blanks(w);
+        let some = least(count_of, W(8));
+        for f in 0..some.0 {
+            let x = whole(&at, if count_of.0 <= 8 { W(f) } else { over(W(f) * (count_of - W(1)), W(7)) }) + lo;
+            let top = change(d, s, x + s.long, w);
+            let end = change(d, s, x + h * s.long, w);
+            for j in 0..sum.len() {
+                if j < sum.len() {
+                    sum[j] = sum[j] + (real(&end, many(j)) - real(&top, many(j))) / count(some);
+                }
+            }
+        }
+        let first = whole(&at, W(0)) + lo;
+        let strange = begins(d, s, first, 4096).0 == 1;
+        let mut is = W(-1i64);
+        for o in 1..(w + W(1)).0 {
+            let j = w - W(o);
+            if (wide.0 == 1 || odd(first + j) == strange) && (is.0 < 0 || real(&sum, j) > real(&sum, is)) {
+                is = j;
+            }
+        }
+        let fits = if is.0 < 0 { count(W(-1000000000000000000)) } else { real(&sum, is) };
+        if fits <= fit {
+            continue;
+        }
+        fit = fits;
+        let mut from: Vec<Int> = Vec::new();
+        for f in 0..count_of.0 {
+            from.push(whole(&at, W(f)) + lo + is);
+        }
+        best = Some(laid(kind, g.row, wide, h, bits, from));
+    }
+    let w = best?;
+    if let Some(v) = v {
+        let cost = worth(d, s, &w, &v.from);
+        let had = worth(d, rows(v.shape.row, bits, v.apart), v, &w.from);
+        let same = v.from.len() > 2 && size(usual - way.far) < over(reach, W(2));
+        let most = if v.sure {
+            share(9, 10) * had
+        } else if bare && same && !super::rest::even(v) {
+            share(115, 100) * had // (frames as far apart that leave nothing are rarely wrong)
+        } else if w.bytes == v.bytes {
+            share(999, 1000) * had
+        } else {
+            share(98, 100) * had - share(1, 10)
+        };
+        if cost > most {
+            return None;
+        }
+    }
+    Some(w)
+}
+
+/// `lags` are the likeliest lengths of rows, and `v` what the first look found. If there is something better, it is returned.
+pub fn second(d: &[u8], lags: &[Int], bits: Int, v: &Option<Found>) -> Option<Found> {
+    let wide = if bits.0 > 0 { W(2) } else { W(1) };
+    let first = whole(lags, W(0));
+    let s = rows(first, bits, wide);
+    // how far apart
+    let least_far = W(40) * first;
+    let mut hints = repeats(d, if least_far.0 > 65536 { least_far } else { W(65536) });
+    let mut usual = W(0i64);
+    if let Some(v) = v {
+        if v.from.len() > 2 {
+            let mut gaps: Vec<Int> = Vec::new();
+            for i in 1..v.from.len() {
+                gaps.push(whole(&v.from, many(i)) - whole(&v.from, many(i) - W(1)));
+            }
+            usual = ranked_fast(&gaps, over(many(gaps.len()), W(2)));
+            hints.push(usual);
+        }
+    }
+    let reach = least(W(4) * first, W(65536));
+    let mut ways: Vec<Apart> = Vec::new();
+    for i in 0..hints.len() {
+        let far = whole(&hints, many(i));
+        let mut seen = false;
+        for j in 0..i {
+            if size(whole(&hints, many(j)) - far) < over(reach, W(2)) {
+                seen = true;
+            }
+        }
+        if !seen {
+            let w = comes(d, s, far, reach);
+            if w.sure > share(1, 10) {
+                ways.push(w); // what moves has to be found by its edges
+            }
+        }
+    }
+    if ways.len() < 1 {
+        return None;
+    }
+    // rows are easier to see where there is much detail
+    let mut more: Vec<Int> = Vec::new();
+    more.extend_from_slice(lags);
+    for &(l, _) in &distances(d, least(root(over(many(d.len()) * W(484), W(100))) + W(64), W(FAR)), 128, 16, 4) {
+        more.push(l);
+    }
+    // where a page is scrolled, what moves with it comes again after other distances than what stays. So if one leads to nothing, there is another
+    let mut had = float(0);
+    let tenth = share(1, 10);
+    for tries in 0..3usize {
+        let mut is = 0usize;
+        let mut sure = float(0);
+        for i in 0..ways.len() {
+            if i == 0 || (i < ways.len() && ways[i].sure > sure + tenth) {
+                if i < ways.len() {
+                    sure = ways[i].sure;
+                }
+                is = i;
+            }
+        }
+        if ways.len() < 1 || (tries > 0 && (v.is_some() || sure < share(7, 10) * had)) {
+            break;
+        }
+        'smaller: for _ in 0..64usize {
+            let mut other = ways.len();
+            for i in 0..ways.len() {
+                if other >= ways.len() && i < ways.len() && is < ways.len() {
+                    let (a, b) = (ways[is].far, ways[i].far);
+                    let k = over(a + over(b, W(2)), b);
+                    if ways[i].sure >= sure - tenth && k.0 > 1 && size(a - k * b) < reach {
+                        other = i; // not some frames at a time
+                    }
+                }
+            }
+            if other >= ways.len() {
+                break;
+            }
+            is = other;
+            sure = larger(sure, ways[other].sure);
+        }
+        if tries < 1 {
+            had = sure;
+        }
+        if is >= ways.len() {
+            break;
+        }
+        let way = ways[is];
+        if let Some(w) = apart_so(d, bits, &more, first, way, usual, v) {
+            return Some(w);
+        }
+        ways.remove(is);
+    }
+    None
+}
+
+/// The same as `ranked`, for long lists.
+fn ranked_fast(l: &[Int], nth: Int) -> Int {
+    let mut low = W(0i64);
+    let mut high = W(1i64 << 40);
+    'halve: for _ in 0..42usize {
+        if high - low <= W(1) {
+            break;
+        }
+        let middle = over(low + high, W(2));
+        let mut c = W(0i64);
+        for &g in l {
+            if g < middle {
+                c = c + W(1);
+            }
+        }
+        if c <= nth { low = middle } else { high = middle }
+    }
+    low
+}

@@ -4,15 +4,20 @@
 //! Rewrites data so that it packs better. Each module here does what the restorer of one path undoes: `spoken` puts codes for common English words, and `unwrapped` takes out the line breaks that a
 //! program made. Whether it pays is found by packing small parts of the data both ways. Nothing is promised of what comes out: whoever needs that restores it and compares.
 
+mod colored;
 mod differing;
 mod floats;
 mod jumping;
+mod linked;
 mod placed;
 mod ranked;
+mod scaled;
 mod spoken;
 mod turned;
 mod united;
 mod unwrapped;
+
+use ranked::Ranks;
 
 /// Data that was rewritten: what stands in front of it, from the path's number on, and the new data.
 #[derive(Drop)]
@@ -20,39 +25,96 @@ pub struct Rewritten {
     pub front: Vec<u8>,
     pub inner: Vec<u8>,
     pub rest: Option<Vec<u8>>, // what is packed by itself behind that
-    pub sure: bool, // if not, the data as it was may take less
+    pub sure: bool, // if not, the data as it was may take less: where places or amounts became distances, two of 140 files did, by up to 1.4%
 }
 
 /// The ways there are, in the order in which they may stand within each other.
-pub const WAYS: usize = 6;
+pub const WAYS: usize = 7;
 
-/// The data rewritten in one of the ways, if that pays.
-pub fn rewrite(d: &[u8], way: usize) -> Option<Rewritten> {
-    if d.len() > 1073741824 {
+/// How deep a way may stand at most. The restorer refuses it further within others.
+fn deepest(way: usize) -> u32 {
+    match way {
+        1 => 2,
+        2 => 2,
+        4 => 3,
+        5 => 3,
+        6 => 3,
+        _ => 1,
+    }
+}
+
+/// The data rewritten in one of the ways, if that pays, and how deep the new data stands. `depth` says how deep d does: 0 for a block, and 1 more in each path that unpacks streams.
+pub fn rewrite(d: &[u8], way: usize, depth: u32) -> Option<(Rewritten, u32)> {
+    if d.len() > 1073741824 || depth > deepest(way) {
         return None;
     }
     match way {
-        0 => unwrapped::rewrite(d),
-        1 => spoken::rewrite(d),
-        2 => regular(d),
-        3 => united::rewrite(d),
-        4 => distances(d),
-        5 => differing::rewrite(d),
+        0 => Some((unwrapped::rewrite(d)?, 2)),
+        1 => Some((spoken::rewrite(d)?, 3)),
+        2 => regular(d, depth),
+        3 => Some((united::rewrite(d)?, 2)),
+        4 => Some((linked_if(d)?, 3)),
+        5 => Some((distances(d)?, 4)),
+        6 => Some((differing::rewrite(d)?, 4)),
         _ => None,
     }
 }
 
-/// Numbers as their ranks, which are found wherever they begin, or else moved to where they are found.
-fn regular(d: &[u8]) -> Option<Rewritten> {
+/// About how many bytes these ranks and the list of their values take.
+fn worth(x: &Ranks) -> usize {
+    guess(&x.inner).saturating_add(ranked::listed(x).len())
+}
+
+/// The one that takes less, of ranks and about how many bytes these take, and others.
+fn better(x: Option<(Ranks, usize)>, y: Option<Ranks>) -> Option<(Ranks, usize)> {
+    let y = match y {
+        None => return x,
+        Some(y) => y,
+    };
+    let takes = worth(&y);
+    match x {
+        None => Some((y, takes)),
+        Some((x, least)) => if takes < least { Some((y, takes)) } else { Some((x, least)) },
+    }
+}
+
+/// Numbers as their ranks among the values that occur, if that pays. Pixels that name colors are such numbers, in the order of the names or in one that suits the picture. Closer isn't always better, since
+/// the bytes of a color say something too, and samples of sound may look like colors. So all of these are tried. `deep` says that there are only colors.
+fn by_ranks(d: &[u8], deep: bool) -> Option<Rewritten> {
+    let mut best: Option<(Ranks, usize)> = None;
+    if let Some((x, y)) = colored::find(d) {
+        best = better(best, Some(x));
+        best = better(best, y);
+    }
+    if !deep {
+        best = better(best, ranked::find(d));
+    }
+    if let Some((x, takes)) = best {
+        if takes < guess(d) {
+            return Some(ranked::written(d, x));
+        }
+    }
+    let x = colored::order(d)?;
+    if worth(&x) / 197 < guess(d) / 200 { Some(ranked::written(d, x)) } else { None }
+}
+
+/// Numbers as their ranks, which are found wherever they begin, or else moved to where they are found. Within a packed stream that was within another there are only colors.
+fn regular(d: &[u8], depth: u32) -> Option<(Rewritten, u32)> {
     if settled::is_text(d) {
         return None;
     }
-    if let Some(x) = ranked::rewrite(d) {
-        if guess(&x.inner) < guess(d) {
-            return Some(x);
-        }
+    if let Some(x) = by_ranks(d, depth > 1) {
+        return Some((x, if depth < 2 { 2 } else { 3 }));
     }
-    turned::rewrite(d)
+    if depth > 1 {
+        return None;
+    }
+    Some((turned::rewrite(d)?, depth.saturating_add(1)))
+}
+
+/// With fields of records that lead to each other stored as what is left of them.
+fn linked_if(d: &[u8]) -> Option<Rewritten> {
+    if settled::is_text(d) { None } else { linked::rewrite(d) }
 }
 
 /// With places for distances, whole fields or parts of words, whichever repeat more.

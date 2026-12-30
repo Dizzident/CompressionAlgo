@@ -1,0 +1,125 @@
+//! A block from its text: what the program would write, bit by bit.
+
+use lists::{at16, at32, at8, put8};
+use super::bits::{put, Bits};
+use super::codes::{choose, Tables, SPAN, SYMBOLS};
+use super::ranks::{ranks, Ranks};
+use super::runs::{shorten, sum};
+use super::tables::{all_codes, put_tables, read};
+use super::turns::sorted;
+
+/// The most bytes that a block has when it is sorted.
+pub const MOST: usize = 900000;
+
+/// How a block is packed, besides its text. Codes have up to `longest` bits, or if that is 0, the tables stand in the notes from place `kept` on.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub longest: u32,
+    pub tie: usize,
+    pub kept: usize,
+}
+
+/// All that a block says.
+#[derive(Drop)]
+pub struct Plan {
+    pub sum: u32,
+    pub row: usize,
+    pub ranks: Ranks,
+    pub tables: Tables,
+    pub codes: Vec<u32>,
+}
+
+/// The block with this text, or `None` if there is none like that.
+pub fn plan(text: &[u8], way: &Way, notes: &[u8]) -> Option<Plan>
+    ensures value { result ≡ specs.plan text.now way.now notes.now }
+    ensures few { (x : _) → result ≡ Some x → (length x.ranks.used ≤ 256) × (x.tables.many ≤ 6) }
+{
+    let short = shorten(text, MOST);
+    if short.used != text.len() {
+        return None;
+    }
+    let rows = sorted(&short.run, way.tie)?;
+    let r = ranks(&rows.col);
+    let alpha = r.used.len() + 2;
+    let tables = if way.longest > 0 { choose(&r.symbols, alpha, way.longest) } else { read(notes, way.kept, alpha)? };
+    if tables.picks.len() != r.symbols.len().div_ceil(SPAN) {
+        return None;
+    }
+    let (codes, fits) = all_codes(&tables, alpha);
+    if !fits {
+        return None;
+    }
+    Some(Plan { sum: sum(text), row: rows.row, ranks: r, tables, codes })
+}
+
+/// Which bytes there are, as a flag for each.
+fn flags(used: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.flags specs.no_flags used.now }
+{
+    let mut all: Vec<u8> = vec![0; 256];
+    for &x in used {
+        put8(&mut all, x as usize, 1);
+    }
+    all
+}
+
+/// Sixteen of them as a number.
+fn sixteen(all: &[u8], g: usize) -> u32
+    requires { g < 16 }
+    ensures { result ≡ specs.sixteen 16 all.now g }
+{
+    let mut v: u32 = 0;
+    for i in 0..16usize {
+        v = v * 2 + if at8(all, g * 16 + i) > 0 { 1 } else { 0 };
+    }
+    v
+}
+
+/// Which sixteens have any.
+fn any(all: &[u8]) -> u32
+    ensures { result ≡ specs.any 16 all.now }
+{
+    let mut v: u32 = 0;
+    for g in 0..16usize {
+        v = v * 2 + if sixteen(all, g) > 0 { 1 } else { 0 };
+    }
+    v
+}
+
+/// Which bytes there are: first which sixteens.
+fn put_there(b: &mut Bits, used: &[u8])
+    ensures { b.new ≡ specs.put_there b.old used.now }
+{
+    let all = flags(used);
+    put(b, 16, any(&all));
+    for g in 0..16usize {
+        let v = sixteen(&all, g);
+        if v > 0 {
+            put(b, 16, v);
+        }
+    }
+}
+
+/// The symbols, each by the code that it has in the table of its span.
+fn put_symbols(b: &mut Bits, codes: &[u32], picks: &[u8], symbols: &[u16])
+    ensures { b.new ≡ specs.put_symbols (length symbols.now) b.old codes.now picks.now symbols.now }
+{
+    for i in 0..symbols.len() {
+        let x = at32(codes, at8(picks, i / SPAN) as usize * SYMBOLS + at16(symbols, i) as usize);
+        put(b, x % 32, x / 32);
+    }
+}
+
+/// Writes a block.
+pub fn write(b: &mut Bits, p: &Plan)
+    requires { (length p.now.ranks.used ≤ 256) × (p.now.tables.many ≤ 6) }
+    ensures { b.new ≡ specs.write b.old p.now }
+{
+    put(b, 24, 0x314159);
+    put(b, 24, 0x265359);
+    put(b, 32, p.sum);
+    put(b, 25, (p.row % 33554432) as u32);
+    put_there(b, &p.ranks.used);
+    put_tables(b, &p.tables, p.ranks.used.len() + 2);
+    put_symbols(b, &p.codes, &p.tables.picks, &p.ranks.symbols);
+}

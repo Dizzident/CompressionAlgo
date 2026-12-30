@@ -1,0 +1,259 @@
+//! Writes the blocks, and what they leave of the samples, step by step as `lapped` reads them.
+
+use lapped::{chance, doubt, drawn, eased, expected, hear, learn, nearer, off, post, sample, sizes, spot, stretched, trouble, weight, Kind, Lapped, Run, Shared};
+use lists::{at32, at64, at8, put32, put64, put8};
+use mirror::{Side, Target};
+use numbers::{size, Numbers};
+use std::mem;
+use super::curves::{posts, Solved};
+use super::ear::Real;
+use waves::{at, Block};
+use wishes::{counted, number};
+
+type Spot = lapped::Spot;
+
+/// The tree that tells how many bits a number has: the depths of its 16 leaves, as 8 bytes, and for each question which numbers of bits it is asked about, and from which on the answer is yes.
+#[derive(Drop)]
+pub struct Tree {
+    pub depths: Vec<u8>,
+    asked: Vec<(u32, u32, u32)>, // from, the first with a yes, and to
+}
+
+/// The tree that is best for these counts, in which the leaves keep their order.
+pub fn tree(counts: &[u64]) -> Tree {
+    const N: usize = 16;
+    let mut sums: Vec<u64> = vec![0];
+    let mut sum: u64 = 0;
+    for i in 0..N {
+        sum = sum.saturating_add(at64(counts, i)).saturating_add(1);
+        sums.push(sum);
+    }
+    let mut cost: Vec<u64> = vec![0; N * N];
+    let mut cut: Vec<u8> = vec![0; N * N];
+    for len in 2..N + 1 {
+        for i in 0..N + 1 - len {
+            let j = i + len - 1;
+            let mut best = u64::MAX;
+            let mut place = i;
+            for k in i..j {
+                let c = at64(&cost, i * N + k).saturating_add(at64(&cost, (k + 1) * N + j));
+                if c < best {
+                    best = c;
+                    place = k;
+                }
+            }
+            put64(&mut cost, i * N + j, best.saturating_add(at64(&sums, j + 1)).saturating_sub(at64(&sums, i)));
+            put8(&mut cut, i * N + j, (place % 256) as u8);
+        }
+    }
+    let mut depth: Vec<u8> = vec![0; N];
+    let mut asked: Vec<(u32, u32, u32)> = Vec::new();
+    let mut open: Vec<(usize, usize)> = vec![(0, N - 1)];
+    for _ in 0..2 * N {
+        let (i, j) = match open.pop() {
+            None => break,
+            Some(x) => x,
+        };
+        if i < j {
+            for k in i..j.saturating_add(1) {
+                let d = at8(&depth, k);
+                put8(&mut depth, k, if d < 15 { d + 1 } else { 15 });
+            }
+            let k = at8(&cut, i.saturating_mul(N).saturating_add(j)) as usize;
+            asked.push(((i % 16) as u32, (k + 1) as u32, (j % 16) as u32));
+            open.push((k + 1, j));
+            open.push((i, k));
+        }
+    }
+    let mut depths: Vec<u8> = Vec::new();
+    for i in 0..N / 2 {
+        depths.push(at8(&depth, 2 * i) % 16 | (at8(&depth, 2 * i + 1) % 16) << 4);
+    }
+    Tree { depths, asked }
+}
+
+fn vote(t: &mut Target, k: &mut Kind, at: &Spot, node: usize, want: bool) {
+    if node < 1024 && at.a < 1048576 && at.b < 1048576 && at.d < 1048576 && at.e < 1048576 && at.f < 1048576 && at.w < 1048576 {
+        let h = hear(k, at, node);
+        let p = chance(&h);
+        t.bit(p, want);
+        learn(k, at, node, &h, p, want);
+    }
+}
+
+/// How many bits a number has: the questions are numbered in the order in which they are first asked from the left.
+fn length(t: &mut Target, k: &mut Kind, at: &Spot, tree: &Tree, z: u32) {
+    let mut from: u32 = 0;
+    let mut to: u32 = 15;
+    for i in 0..tree.asked.len() {
+        if i < tree.asked.len() {
+            let (a, b, c) = tree.asked[i];
+            if a == from && c == to && from < to {
+                let more = z >= b;
+                vote(t, k, at, if i < 30 { i + 1 } else { 31 }, more);
+                if more {
+                    from = b;
+                } else {
+                    to = b.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
+/// A number and its sign, whose bits beyond the first one follow. The first three have counters.
+fn value(t: &mut Target, k: &mut Kind, at: &Spot, z: u32, v: u32, minus: bool) {
+    if z == 0 {
+        return;
+    }
+    let mut above: u32 = 1;
+    for i in 1..z {
+        let one = v >> (z - 1 - i) % 32 & 1;
+        if i < 4 {
+            vote(t, k, at, (32 + z.saturating_mul(8).saturating_add(above) % 512) as usize, one == 1);
+        } else {
+            t.bit(2048, one == 1);
+        }
+        above = above % 32768 * 2 + one;
+    }
+    t.bit(2048, minus);
+}
+
+/// The numbers of a block up to `end`, and their sizes.
+fn row(t: &mut Target, k: &mut Kind, x: &Shared, tree: &Tree, b: &Block, end: usize) -> Vec<u32> {
+    let one = sizes(&x.one, b.long);
+    let two = sizes(&x.two, b.long);
+    let first = at32(&one, 0);
+    let mut r = Run { last: first, before: first, wide: 0 };
+    let mut held: u32 = 0;
+    let mut out: Vec<u32> = Vec::with_capacity(end);
+    for i in 0..end {
+        if i >= 1024 {
+            break;
+        }
+        let l = at8(&b.level, i) as usize;
+        let q = if i < b.q.len() { b.q[i] } else { 0 };
+        let v = q.unsigned_abs() % 65536;
+        let at = spot(&k.usual, &r, &one, &two, b.long, i, at32(&k.inv, l));
+        let z = size(v as u64);
+        length(t, k, &at, tree, z);
+        value(t, k, &at, z, v, q < 0);
+        let now = weight(v, at32(&k.si, l));
+        if i > 0 {
+            put32(&mut k.usual, i, held);
+        }
+        held = drawn(at32(&k.usual, i + 1), v);
+        r = Run { last: now, before: if i > 0 { r.last } else { now }, wide: nearer(r.wide, now) };
+        out.push(now);
+    }
+    if end > 0 {
+        put32(&mut k.usual, end, held);
+    }
+    out
+}
+
+/// 0, -1, 1, -2 and so on as 0, 1, 2, 3.
+fn folded(v: i64) -> u64 {
+    if v < 0 { v.unsigned_abs().wrapping_mul(2).wrapping_sub(1) } else { v.unsigned_abs().wrapping_mul(2) }
+}
+
+/// The posts of the curve, each against the last one of its kind, moved as the post before was.
+fn curve(t: &mut Target, k: &mut Kind, x: &mut Numbers, y: &[i32], b: &Block) {
+    let mut before: u32 = 0;
+    let mut now: u32 = 0;
+    let n = posts(b.long);
+    for j in 0..n {
+        let v = if j < y.len() { y[j] } else { -1 };
+        let used = v != -1;
+        if j > 0 && j.saturating_add(1) < n {
+            counted(t, &mut k.used, j.saturating_mul(4).saturating_add((at32(&k.on, j) % 4) as usize), 4, used);
+        }
+        put32(&mut k.on, j, if used { 1 } else { 0 });
+        if used && j < 29 {
+            let was = at32(&k.curve, post(b.long, j) as usize) % 128;
+            let guess = expected(was, before % 128, now % 128);
+            let v = if v < 0 { guess } else { v.unsigned_abs() % 128 };
+            number(t, x, if b.long { 32 + j } else { j }, folded(v as i64 - guess as i64));
+            before = was;
+            now = v;
+        }
+    }
+    let mut curve: Vec<u32> = Vec::with_capacity(b.level.len());
+    for &l in &b.level {
+        curve.push(l as u32 / 2);
+    }
+    curve.push(now);
+    k.curve = curve;
+}
+
+/// The block as the restorer will have it. The last post of the curve may be free, and where it is then follows from what is known.
+fn free(k: &Kind, s: &mut Solved) {
+    let long = s.block.long;
+    let n = posts(long);
+    let mut before: u32 = 0;
+    let mut now: u32 = 0;
+    for j in 0..n {
+        let v = if j < s.posts.len() { s.posts[j] } else { -1 };
+        if v != -1 && j < 29 {
+            let was = at32(&k.curve, post(long, j) as usize) % 128;
+            let guess = expected(was, before % 128, now % 128);
+            now = if v < 0 { guess } else { v.unsigned_abs() % 128 };
+            before = was;
+            if j < s.posts.len() {
+                s.posts[j] = (now % 128) as i32;
+            }
+        }
+    }
+    s.block.level = super::curves::levels(&s.posts, long);
+}
+
+pub fn block(t: &mut Target, l: &mut Lapped, short: &Tree, long: &Tree, s: &mut Solved) {
+    let k = if s.block.long { &mut l.long } else { &mut l.short };
+    let x = &mut l.shared;
+    let tree = if s.block.long { long } else { short };
+    free(k, s);
+    let b = &s.block;
+    counted(t, &mut x.types, if b.left { 2 } else { 0 } + if b.long { 1 } else { 0 }, 4, b.right);
+    curve(t, k, &mut x.post, &s.posts, b);
+    let mut end: usize = 0;
+    for i in 0..b.q.len() {
+        if i < b.q.len() && b.q[i] != 0 {
+            end = i / 8 + 1;
+        }
+    }
+    let most: usize = if b.long { 128 } else { 16 };
+    let end = if end < most { end } else { most };
+    let was = if k.end < most as u64 { k.end } else { most as u64 };
+    number(t, &mut x.end, if b.long { 1 } else { 0 }, folded(end as i64 - was as i64));
+    k.end = end as u64;
+    let now = row(t, k, x, tree, b, end * 8);
+    let one = stretched(&now, b.long);
+    x.two = mem::replace(&mut x.one, one);
+}
+
+/// A sample of 16 bits, whose blocks add up to y. Returns how far off the sum was.
+fn left(t: &mut Target, x: &mut Shared, y: Real, recent: u32, want: u32) -> u32 {
+    let v = (sample(y) as u16).cast_signed() as i32;
+    let far = ((want % 65536) as u16).cast_signed() as i32 - v;
+    let by = off(y);
+    let g = trouble(recent);
+    counted(t, &mut x.zero, g * 8 + doubt(by), 6, far != 0);
+    if far == 0 {
+        return 0;
+    }
+    let same = (far > 0) == (by > lists::float(0));
+    counted(t, &mut x.sign, if g < 3 { g } else { 3 }, 5, same);
+    let d = far.unsigned_abs();
+    number(t, &mut x.err, size((recent / 8) as u64) as usize % 32 + 1, d.wrapping_sub(1) as u64);
+    d % 65537
+}
+
+/// The samples from the center of the first block of a run up to that of the last one.
+pub fn lefts(t: &mut Target, x: &mut Shared, sum: &[Real], want: &[u16], from: usize, to: usize) {
+    let mut recent: u32 = 0;
+    for i in from..to {
+        let w = if i < want.len() { want[i] as u32 } else { 0 };
+        let d = left(t, x, at(sum, i), recent, w);
+        recent = eased(recent, if d <= 65536 { d } else { 65536 });
+    }
+}

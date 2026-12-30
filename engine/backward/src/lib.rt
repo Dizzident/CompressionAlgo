@@ -1,0 +1,312 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Words foretold by how far back they last stood: `prototype/fast/back.h`. "The third number is the one that stood 40 words ago, the next is that
+//! of 2 words ago" holds for many records, though all their numbers are new. So each word is noted as a distance: how many words ago the same one
+//! stood, or 0 if it is new. The last three or six distances foretell the next one, and that names the word.
+
+use lists::{at16, at32, at8, put16, put32, put8};
+
+/// The last words: where they began, their hashes, and by hash which one it was last, plus 1.
+#[derive(Drop, Clone)]
+pub struct Words {
+    pub start: Vec<u32>,
+    pub hash: Vec<u32>,
+    pub seen: Vec<u32>,
+    pub mask: u32, // how many words are remembered, less 1
+    pub shift: u32, // which bits of a hash lead to `seen`: those above
+    pub count: u32, // so many words have come
+}
+
+/// For each context the distance that came; a check of whose entry it is; the byte behind the word; how often in a row it was so, and how often in a
+/// row it changed.
+#[derive(Drop, Clone)]
+pub struct Entries {
+    pub d: Vec<u16>,
+    pub check: Vec<u8>,
+    pub after: Vec<u8>,
+    pub n: Vec<u8>,
+    pub miss: Vec<u8>,
+    pub room: usize, // how many entries each of the two contexts has
+    pub shift: u32,
+}
+
+/// What a context says: one more than where the word that it foretells began, or 0; its key; and what is known of it.
+#[derive(Clone, Copy)]
+pub struct Seek {
+    pub to: usize,
+    pub key: u32,
+    pub after: u8,
+    pub n: u8,
+    pub miss: u8,
+}
+
+/// Where we are in a word or in a gap. Places are one more than they are, and 0 is none.
+#[derive(Clone, Copy)]
+pub struct Here {
+    pub from: usize, // where this word began
+    pub hash: u32,   // that of the word so far
+    pub gaps: u32,   // how many bytes of a gap have come, up to 3, and the last one
+    pub gap: u8,
+    pub ptr: usize, // where the byte is that should come next
+    pub hit: bool,  // whether a byte of this word was foretold rightly
+    pub second: bool, // whose word is foretold
+}
+
+#[derive(Drop, Clone)]
+pub struct Backward {
+    pub words: Words,
+    pub entries: Entries,
+    pub one: Seek, // by the last six distances, and by the last three
+    pub two: Seek,
+    pub near: u64, // the last eight distances, 16 bits for each, the newest lowest
+    pub far: u64,
+    pub here: Here,
+}
+
+pub fn unsought() -> Seek
+    ensures { result ≡ specs.unsought }
+{
+    Seek { to: 0, key: 0, after: 0, n: 0, miss: 0 }
+}
+
+pub fn nowhere() -> Here
+    ensures { result ≡ specs.nowhere }
+{
+    Here { from: 0, hash: 0, gaps: 0, gap: 0, ptr: 0, hit: false, second: false }
+}
+
+/// Where nothing is foretold by distances.
+pub fn none() -> Backward
+    ensures { result ≡ specs.none }
+{
+    Backward {
+        words: Words { start: Vec::new(), hash: Vec::new(), seen: Vec::new(), mask: 0, shift: 32, count: 0 },
+        entries: Entries { d: Vec::new(), check: Vec::new(), after: Vec::new(), n: Vec::new(), miss: Vec::new(), room: 0, shift: 32 },
+        one: unsought(), two: unsought(), near: 0, far: 0, here: nowhere(),
+    }
+}
+
+/// With 2^bits words and 2^tb entries for each context.
+pub fn fresh(bits: u32, tb: u32) -> Backward
+    requires { (bits ≤ 16) × (tb ≤ 16) }
+    ensures { result ≡ specs.fresh bits tb }
+{
+    let w = 1usize << bits;
+    let t = 1usize << tb;
+    Backward {
+        words: Words { start: vec![0; w], hash: vec![0; w], seen: vec![0; w], mask: (w - 1) as u32, shift: 32 - bits, count: 0 },
+        entries: Entries { d: vec![0; 2 * t], check: vec![0; 2 * t], after: vec![0; 2 * t], n: vec![0; 2 * t], miss: vec![0; 2 * t], room: t, shift: 32 - tb },
+        one: unsought(), two: unsought(), near: 0, far: 0, here: nowhere(),
+    }
+}
+
+/// Whether b is part of a word.
+pub fn is_word(b: u8) -> bool
+    ensures { result ≡ specs.is_word b }
+{
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b > 127 || b == 45 || b == 46 || b == 95
+}
+
+fn mixed(x: u64) -> u32
+    ensures { result ≡ specs.mixed x }
+{
+    let x = x.wrapping_mul(0x9E3779B97F4A7C15);
+    ((x ^ (x >> 32)).wrapping_mul(0xD6E8FEB86659FD93) >> 32) as u32
+}
+
+// ---- which words may begin here
+
+fn leads(t: &Entries, key: u32, second: bool) -> usize
+    ensures { result ≡ specs.leads t.now key second }
+{
+    (if second { t.room } else { 0 }).saturating_add((key as u64 >> (t.shift % 64)) as usize)
+}
+
+/// What the entry of a key says.
+fn sought(m: &Backward, key: u32, second: bool) -> Seek
+    ensures { result ≡ specs.sought m.now key second }
+{
+    let t = &m.entries;
+    let i = leads(t, key, second);
+    let d = at16(&t.d, i) as u32;
+    let found = at8(&t.check, i) as u32 == key % 256 && d > 0 && d <= m.words.count;
+    let to = if found { at32(&m.words.start, (m.words.count.wrapping_sub(d) & m.words.mask) as usize) as usize + 1 } else { 0 };
+    Seek { to, key, after: at8(&t.after, i), n: at8(&t.n, i), miss: at8(&t.miss, i) }
+}
+
+/// Both contexts, behind this gap.
+fn look(m: &mut Backward)
+    ensures { m.new ≡ specs.look m.old }
+{
+    let gap = (m.here.gap as u64 + (m.here.gaps % 256) as u64 * 256) * 281474976710656;
+    let a = mixed((m.near ^ gap.wrapping_mul(5)).wrapping_add((m.far % 4294967296).wrapping_mul(0xC2B2AE3D27D4EB4F)));
+    let b = mixed(m.near % 281474976710656 + gap);
+    m.one = sought(m, a, false);
+    m.two = sought(m, b, true);
+}
+
+/// Whether n bytes are the same at two places.
+fn alike(buf: &[u8], a: usize, b: usize, n: usize) -> bool
+    ensures { result ≡ specs.alike n buf.now a b }
+{
+    let mut same = true;
+    for k in 0..n {
+        same = same && at8(buf, a.saturating_add(k)) == at8(buf, b.saturating_add(k));
+    }
+    same
+}
+
+/// Whether what a context says begins with the `have` bytes from `from` on, and hasn't changed each time of late.
+fn fits(s: &Seek, buf: &[u8], from: usize, have: usize) -> bool
+    ensures { result ≡ specs.fits s.now buf.now from have }
+{
+    s.to > 0 && s.miss < 3 && alike(buf, s.to.saturating_sub(1), from.saturating_sub(1), have)
+}
+
+/// The one that is surest, of those that begin with what has come of this word up to `end`.
+fn pick(m: &mut Backward, buf: &[u8], end: usize)
+    ensures { m.new ≡ specs.pick m.old buf.now end }
+{
+    let from = m.here.from;
+    let have = if from > 0 { end.saturating_add(1).saturating_sub(from) } else { 0 };
+    let a = fits(&m.one, buf, from, have);
+    let b = fits(&m.two, buf, from, have);
+    let second = b && (!a || m.two.n > m.one.n);
+    m.here.second = second;
+    m.here.ptr = if second { m.two.to.saturating_add(have) } else if a { m.one.to.saturating_add(have) } else { 0 };
+}
+
+// ---- what a word teaches
+
+/// The word behind a key's context was d words back, and byte b came behind it.
+fn teach(t: &mut Entries, key: u32, second: bool, d: u16, b: u8)
+    ensures { t.new ≡ specs.taught t.old key second d b }
+{
+    let i = leads(t, key, second);
+    let is = at8(&t.check, i) as u32 == key % 256;
+    let same = is && at16(&t.d, i) == d;
+    let n = at8(&t.n, i);
+    let miss = at8(&t.miss, i);
+    put16(&mut t.d, i, d);
+    put8(&mut t.check, i, (key % 256) as u8);
+    put8(&mut t.after, i, b);
+    put8(&mut t.n, i, if same { if n < 7 { n + 1 } else { n } } else { 0 });
+    put8(&mut t.miss, i, if same || !is { 0 } else if miss < 15 { miss + 1 } else { miss });
+}
+
+/// One more word, which began at `from`: how many words ago the same one stood, or 0.
+fn worded(w: &mut Words, hash: u32, from: usize) -> u16
+    ensures { (w.new, result) ≡ specs.worded w.old hash from }
+{
+    let me = w.count;
+    let slot = (hash as u64 >> (w.shift % 64)) as usize;
+    let last = at32(&w.seen, slot);
+    let far = me.wrapping_sub(last).wrapping_add(1);
+    let same = last > 0 && far <= w.mask && at32(&w.hash, (last.wrapping_sub(1) & w.mask) as usize) == hash;
+    put32(&mut w.seen, slot, me.wrapping_add(1));
+    put32(&mut w.start, (me & w.mask) as usize, (from % 4294967296) as u32);
+    put32(&mut w.hash, (me & w.mask) as usize, hash);
+    w.count = me.wrapping_add(1);
+    if same { (far % 65536) as u16 } else { 0 }
+}
+
+/// Byte b came behind a word.
+fn done(m: &mut Backward, b: u8)
+    ensures { m.new ≡ specs.done m.old b }
+{
+    let d = worded(&mut m.words, m.here.hash, m.here.from.saturating_sub(1));
+    teach(&mut m.entries, m.one.key, false, d, b);
+    teach(&mut m.entries, m.two.key, true, d, b);
+    m.far = m.far % 281474976710656 * 65536 + m.near / 281474976710656;
+    m.near = m.near % 281474976710656 * 65536 + d as u64;
+    m.here.from = 0;
+    m.here.gaps = 0;
+    m.here.gap = 0;
+}
+
+// ---- byte by byte
+
+/// Byte b of a word came, the last one of `buf`.
+fn inside(m: &mut Backward, buf: &[u8], b: u8)
+    ensures { m.new ≡ specs.inside m.old buf.now b }
+{
+    let end = buf.len();
+    if m.here.from == 0 {
+        if m.here.gaps == 3 && m.here.ptr == 0 {
+            look(m);
+            pick(m, buf, end);
+        }
+        m.here.from = end;
+        m.here.hash = 0;
+        m.here.hit = false;
+    }
+    let h = m.here.hash.wrapping_add(b as u32 + 1).wrapping_mul(0x9E3779B1);
+    m.here.hash = h ^ (h >> 15);
+    if m.here.ptr > 0 {
+        if at8(buf, m.here.ptr.saturating_sub(1)) == b {
+            m.here.ptr = m.here.ptr.saturating_add(1);
+            m.here.hit = true;
+        } else {
+            pick(m, buf, end);
+        }
+    }
+}
+
+/// Byte b between words came.
+fn between(m: &mut Backward, buf: &[u8], b: u8)
+    ensures { m.new ≡ specs.between m.old buf.now b }
+{
+    if m.here.from > 0 {
+        done(m, b);
+    }
+    let again = m.here.gaps > 0 && m.here.gap == b;
+    let gaps = if m.here.gaps < 3 { m.here.gaps + 1 } else { m.here.gaps };
+    m.here.gaps = gaps;
+    m.here.gap = b;
+    m.here.hit = false;
+    if again && gaps == 3 {
+        m.here.ptr = 0; // in a row of blanks or lines, no word is foretold before one begins
+        return;
+    }
+    look(m);
+    pick(m, buf, buf.len());
+}
+
+/// Byte b came, the last one of `buf`.
+pub fn seen(m: &mut Backward, buf: &[u8], b: u8)
+    ensures { m.new ≡ specs.seen m.old buf.now b }
+{
+    if is_word(b) {
+        inside(m, buf, b);
+    } else {
+        between(m, buf, b);
+    }
+}
+
+/// For other data than what came last, which knows what this has learned.
+pub fn begin(m: &mut Backward)
+    ensures { m.new ≡ specs.begin m.old }
+{
+    m.here.from = 0;
+    m.here.gaps = 0;
+    m.here.ptr = 0;
+    m.here.hit = false;
+    m.one.to = 0;
+    m.two.to = 0;
+}
+
+/// The byte that should come next, and 256 more, or 0; and from 512 on, how surely, below 32.
+pub fn next(m: &Backward, buf: &[u8]) -> u32
+    ensures value { result ≡ specs.next m.now buf.now }
+    ensures small { result < 16384 }
+{
+    if m.here.ptr == 0 {
+        return 0;
+    }
+    let s = if m.here.second { m.two } else { m.one };
+    let c = at8(buf, m.here.ptr.saturating_sub(1));
+    let b = if is_word(c) { c } else { s.after };
+    let sure = if m.here.second { 16 } else { 0 } + (s.n % 8) as u32 * 2 + if m.here.hit { 1 } else { 0 };
+    if b == 0 && sure == 0 { 0 } else { b as u32 + 256 + sure * 512 }
+}

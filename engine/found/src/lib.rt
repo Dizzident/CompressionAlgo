@@ -8,7 +8,6 @@
 mod gaps;
 mod pictures;
 mod pieces;
-mod scan;
 mod symbols;
 
 pub use gaps::Closed;
@@ -16,7 +15,7 @@ pub use habit::Habit;
 
 use coder64::Encoder;
 use gaps::Known;
-use lists::at8;
+use lists::{at64, at8, put64};
 use mirror::Target;
 pub use pictures::Shape;
 use pieces::Piece;
@@ -53,6 +52,8 @@ pub struct Found {
 pub const MOST: usize = 201326592;
 /// So many bytes may a stream have in all, and a few more.
 const LONGEST: usize = 1073741824;
+/// Data may be cut where a stream doesn't fit any more, into pieces of at least so many bytes.
+const PIECE: usize = 4194304;
 /// More than the blocks of any stream.
 const BLOCKS: usize = 1099511627776;
 
@@ -79,6 +80,10 @@ struct Work {
     drawn: Vec<Picture>,
     pixels: usize, // how many bytes these have
     known: Vec<Known>, // what may stand between the streams
+    cuts: bool, // the data may be cut
+    end: usize, // where it ends then
+    goes: Option<Goes>, // the stream that goes on there
+    broken: bool, // the last stream breaks off
 }
 
 /// The rows of all texts with the same shape are one picture.
@@ -91,7 +96,7 @@ pub struct Picture {
 /// As many may there be.
 const PICTURES: usize = 64;
 
-fn fresh() -> Work {
+fn fresh(n: usize, cuts: bool) -> Work {
     Work {
         seen: Vec::new(),
         pieces: 0,
@@ -113,6 +118,10 @@ fn fresh() -> Work {
         drawn: Vec::new(),
         pixels: 0,
         known: Vec::new(),
+        cuts,
+        end: n,
+        goes: None,
+        broken: false,
     }
 }
 
@@ -217,6 +226,86 @@ fn illustrated(p: &Parsed, w: &mut Work) -> Option<usize> {
 
 // ---- the streams
 
+/// A stream that was cut where one of its blocks begins.
+#[derive(Drop)]
+pub struct Goes {
+    pub bit: usize, // which one of its byte
+    pub text: Vec<u8>, // the last 32 KB in front of it
+}
+
+/// So far back a stream may copy from.
+const BACK: usize = 32768;
+
+/// Cuts the data within a stream that begins at place i and whose text is too long: in front of the last block that leaves enough for both pieces. `false` if there is none.
+fn cut_within(d: &[u8], i: usize, p: &Parsed, w: &mut Work) -> bool {
+    let left = d.len().saturating_sub(i);
+    let mut k = p.starts.len();
+    for _ in 0..p.starts.len() {
+        k = k.saturating_sub(1);
+        if k < 2 || k >= p.starts.len() || k > p.blocks.len() {
+            return false; // the first block alone is no piece
+        }
+        let long = p.starts[k] / 8;
+        if long < PIECE {
+            return false;
+        }
+        if left.saturating_sub(long) >= PIECE {
+            let mut to = p.blocks[k - 1].end;
+            if to > p.text.len() {
+                to = p.text.len();
+            }
+            let mut text: Vec<u8> = Vec::new();
+            text.extend_from_slice(&p.text[to.saturating_sub(BACK)..to]);
+            w.end = i.saturating_add(long);
+            w.goes = Some(Goes { bit: p.starts[k] % 8, text });
+            return true;
+        }
+    }
+    false
+}
+
+/// So many bytes tell whether they are like noise.
+const PROBE: usize = 4096;
+
+/// Whether some values come twice as often as in noise in the bytes from `at` on.
+fn uneven(d: &[u8], at: usize, m: usize) -> bool {
+    let mut often: Vec<u64> = vec![0; 256];
+    let mut same: u64 = 0;
+    for j in 0..m {
+        let v = at8(d, at.saturating_add(j)) as usize;
+        let n = at64(&often, v);
+        same = same.saturating_add(n);
+        put64(&mut often, v, n.saturating_add(1));
+    }
+    let m = m as u64;
+    same.saturating_mul(256) > m.saturating_mul(m.saturating_sub(1)).saturating_add(2048)
+}
+
+/// Whether what passes for a stream is rather numbers. The bytes of a packed text are like noise, unless the text repeats so much that it is far longer. To take numbers out gains nothing, and shifts all that is behind them. Blocks
+/// without codes of their own may be like the text, so they don't tell.
+fn numbers(d: &[u8], i: usize, p: &Parsed) -> bool {
+    let n = p.bits / 8;
+    if p.text.len() / 4 > n {
+        return false;
+    }
+    for b in &p.blocks {
+        if !b.own {
+            return false;
+        }
+    }
+    let m = if n < PROBE { n } else { PROBE };
+    // in three places: a part that repeats a lot isn't like noise either, nor is a block that was put in front
+    let step = ((n - m) / 2).saturating_add(1);
+    for k in 0..3usize {
+        let at = step.saturating_mul(k);
+        let at = if at < n - m { at } else { n - m };
+        if !uneven(d, i.saturating_add(at), m) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A stream of deflate, and which packer made it.
 #[derive(Drop)]
 struct Candidate {
@@ -263,12 +352,20 @@ fn candidate(d: &[u8], i: usize, common: &Common, w: &mut Work) -> Option<Candid
         }
     }
     let fine = fine && p.text.len() <= most;
+    if !fine && p.text.len() > most && w.cuts && most < MOST / 4 * 3 && i >= PIECE && d.len() - i >= PIECE {
+        w.end = i;
+        w.goes = None;
+        return None;
+    }
+    if !fine && p.text.len() > most && w.cuts && cut_within(d, i, &p, w) {
+        return None; // it is tried once more, up to there
+    }
     let to = i.saturating_add(p.bits / 8);
     if to > w.refused {
         w.refused = to; // unless it is used
     }
     w.waste = w.waste.saturating_add(p.text.len()).saturating_add(p.blocks.len().saturating_mul(1000));
-    if !fine || p.bits < 384 || p.tokens.len() < 16 {
+    if !fine || p.bits < 384 || p.tokens.len() < 16 || (pieces.len() == 0 && numbers(d, i, &p)) {
         return None;
     }
     match habit::choose(&p, w.habit) {
@@ -331,6 +428,7 @@ fn deflated(d: &[u8], i: usize, common: &Common, w: &mut Work) -> bool {
         None => return false,
         Some(x) => x,
     };
+    w.broken = !x.parsed.whole;
     let b = before(w);
     let blocks = x.parsed.blocks.len();
     if !noted(d, i, &mut x, w) {
@@ -364,7 +462,7 @@ fn deflated(d: &[u8], i: usize, common: &Common, w: &mut Work) -> bool {
 
 /// The stream of LZW whose symbols have as many bits as the byte at place i says, if there is one.
 fn spelled(d: &[u8], i: usize, w: &mut Work) -> bool {
-    if i >= d.len() || !scan::symbols(d, i) {
+    if i >= d.len() || !parsed::symbols(d, i) {
         return false;
     }
     let bits = d[i] as u32;
@@ -381,6 +479,7 @@ fn spelled(d: &[u8], i: usize, w: &mut Work) -> bool {
     mode(&mut w.c, &mut w.notes, w.last, 0);
     habits(&mut w.c, &mut w.notes, &x.habits);
     w.symbols.extend_from_slice(&x.symbols);
+    w.broken = false;
     taken(d, i + 1, x.long, x.symbols.len(), Habit { mode: 0, how: 0 }, w);
     w.last = 0;
     true
@@ -391,38 +490,59 @@ fn look(d: &[u8], i: usize, common: &Common, w: &mut Work) -> usize {
     // blocks of common codes can't be told from other data by a look, so they are tried only near a stream
     let near = w.near && i.saturating_sub(w.done) < 1024;
     let end = d.len().saturating_sub(80);
-    let i = if !near && i < end { scan::scan(d, i, end) } else { i };
-    if spelled(d, i, w) || (scan::likely(d, i, near) && deflated(d, i, common, w)) {
+    let i = if !near && i < end { parsed::scan(d, i, end) } else { i };
+    let was = w.end;
+    if spelled(d, i, w) || (parsed::likely(d, i, near) && deflated(d, i, common, w)) {
         return if w.done > i { w.done } else { i.saturating_add(1) };
+    }
+    if w.end < was {
+        return i;
     }
     i.saturating_add(1)
 }
 
+/// What a look at data gives.
+#[derive(Drop)]
+pub struct Looked {
+    pub found: Option<Found>, // of the data up to `end`
+    pub end: usize,
+    pub broken: bool, // the last stream goes on behind the data
+    pub goes: Option<Goes>, // and this is where, if the end was chosen within it
+}
+
 /// Takes the data apart, if there are streams in it and what is noted of them is less than half of what they take.
 pub fn find(d: &[u8]) -> Option<Found> {
+    look_at(d, false).found
+}
+
+/// The same. If `cuts`, it may be only the first part of the data, up to where a stream begins whose text would be too much with the others, or up to a block of it.
+pub fn look_at(d: &[u8], cuts: bool) -> Looked {
     if d.len() > LONGEST {
-        return None;
+        return Looked { found: None, end: d.len(), broken: false, goes: None };
     }
     let common = common();
-    let mut w = fresh();
+    let mut w = fresh(d.len(), cuts);
     let mut i: usize = 0;
     let mut f = d.len();
     'look: while f > 0 {
         f -= 1;
-        if i.saturating_add(20) >= d.len() {
+        if w.end > d.len() || i.saturating_add(20) >= w.end {
             break;
         }
-        i = look(d, i, &common, &mut w);
+        i = look(&d[..w.end], i, &common, &mut w);
     }
-    if w.seen.len() == 0 || w.done > d.len() {
-        return None;
+    let (end, broken) = (w.end, w.broken);
+    let goes = core::mem::replace(&mut w.goes, None);
+    if w.seen.len() == 0 || w.done > end || end > d.len() {
+        return Looked { found: None, end, broken, goes: None };
     }
-    w.rest.extend_from_slice(&d[w.done..]);
+    w.rest.extend_from_slice(&d[w.done..end]);
     let notes = w.c.finish();
     if notes.len() >= w.packed / 2 {
-        return None;
+        return Looked { found: None, end, broken, goes: None };
     }
     let closed = gaps::close(&w.rest, &w.known);
     let more = if w.special || closed.is_some() { Some(w.f.finish()) } else { None };
-    Some(Found { seen: w.seen, pieces: w.pieces, packed: w.packed, notes, more, rest: w.rest, texts: w.texts, symbols: w.symbols, drawn: w.drawn, closed })
+    let found = Found { seen: w.seen, pieces: w.pieces, packed: w.packed, notes, more, rest: w.rest, texts: w.texts, symbols: w.symbols, drawn: w.drawn, closed };
+    Looked { found: Some(found), end, broken, goes: if broken { goes } else { None } }
 }

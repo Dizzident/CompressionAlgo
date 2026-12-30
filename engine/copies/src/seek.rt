@@ -1,0 +1,212 @@
+//! Finds bytes that were in an earlier block already. Of all windows of 64 bytes some are remembered, chosen by their content, so that the same data gives the same windows wherever it
+//! stands. Nothing is promised here: `gather` compares the bytes.
+
+use blocks::Source;
+use lists::{at64, at8, put64};
+use super::gather::{have, View};
+use super::APART;
+
+/// The shortest that is taken out. From farther away than FAR a copy may have to wait for the disk, so there it has to be longer. One that goes on in the next window may be short.
+const LEAST: u64 = 512;
+const FAR: u64 = 1073741824;
+const LEAST_FAR: u64 = 32768;
+const LEAST_ON: u64 = 64;
+/// So much is compared at once.
+const SOME: u64 = 4096;
+/// A stretch may begin so far before the window that is found.
+const BACK: usize = 65536;
+
+#[derive(Drop)]
+pub struct Finder {
+    /// 48 bits: the place of a window's last byte, and 1 more; 16 bits of its hash.
+    table: Vec<u64>,
+    bits: u32,
+    /// One window in 2^rate is remembered.
+    rate: u32,
+    gear: Vec<u64>,
+    h: u64,
+    /// So far it was looked, and before `quiet` there aren't 64 bytes for the hash.
+    at: u64,
+    quiet: u64,
+    /// How far before the source is of what was cut by the window's end, or 0, and how long it has to be.
+    on: u64,
+    least: u64,
+    /// A stretch from so far before that is too short, up to there.
+    no: u64,
+    no_to: u64,
+}
+
+/// After `skip` bytes there are n that stand `apart` before, too.
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub skip: usize,
+    pub n: u64,
+    pub apart: u64,
+}
+
+/// For a file of n bytes.
+pub fn finder(n: u64) -> Finder {
+    let mut rate: u32 = 5;
+    let mut bits: u32 = 10;
+    for _ in 0..15 {
+        if 1u64 << (bits % 64) < n / 64 * 3 {
+            bits = bits.saturating_add(1);
+        }
+    }
+    for _ in 0..30 {
+        if 1u64 << (bits % 64) < ((n >> (rate % 64)) / 2).saturating_mul(3) {
+            rate = rate.saturating_add(1);
+        }
+    }
+    let mut gear: Vec<u64> = Vec::with_capacity(256);
+    let mut x: u64 = 1;
+    for _ in 0..256 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = (x ^ x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        gear.push(z ^ z >> 31);
+    }
+    Finder { table: vec![0; 1usize << (bits % 32)], bits, rate, gear, h: 0, at: 0, quiet: 63, on: 0, least: 0, no: 0, no_to: 0 }
+}
+
+/// How many bytes from `at` on are the same as those `apart` before, as far as the window goes.
+fn ahead<S: Source>(s: &S, v: &View, at: u64, apart: u64) -> u64 {
+    let end = v.at.saturating_add(v.w.len() as u64);
+    let mut b = at;
+    'ahead: while b < end {
+        let k = if end - b < SOME { end - b } else { SOME };
+        let x = match have(s, v, b.saturating_sub(apart), k as usize) {
+            Some(x) => x,
+            None => break,
+        };
+        let from = b.saturating_sub(v.at) as usize;
+        let mut same: usize = 0;
+        for i in 0..k as usize {
+            if at8(&x, i) != at8(&v.w, from.saturating_add(i)) {
+                break;
+            }
+            same = same.saturating_add(1);
+        }
+        b = b.saturating_add(same as u64);
+        if (same as u64) < k {
+            break;
+        }
+    }
+    b.saturating_sub(at)
+}
+
+/// And how many before it, down to `low`.
+fn behind<S: Source>(s: &S, v: &View, at: u64, apart: u64, low: u64) -> u64 {
+    let mut a = at;
+    let low = if low < v.at { v.at } else { low };
+    let low = if low < apart { apart } else { low };
+    'behind: while a > low {
+        let k = if a - low < SOME { a - low } else { SOME };
+        let x = match have(s, v, (a - k).saturating_sub(apart), k as usize) {
+            Some(x) => x,
+            None => break,
+        };
+        let from = (a - k).saturating_sub(v.at) as usize;
+        let mut same: usize = 0;
+        for i in 0..k as usize {
+            let j = (k as usize).saturating_sub(i).saturating_sub(1);
+            if at8(&x, j) != at8(&v.w, from.saturating_add(j)) {
+                break;
+            }
+            same = same.saturating_add(1);
+        }
+        let same = if (same as u64) < k { same as u64 } else { k };
+        a = a.saturating_sub(same);
+        if same < k {
+            break;
+        }
+    }
+    at.saturating_sub(a)
+}
+
+impl Finder {
+    /// The next stretch in the `stop` bytes from `done` on, or how many bytes surely are in none. The block begins at `begin`: what it holds itself costs it little. The file has n bytes.
+    pub fn look<S: Source>(&mut self, s: &S, v: &View, begin: u64, done: u64, stop: usize, n: u64) -> Hit {
+        let end = v.at.saturating_add(v.w.len() as u64);
+        let to = done.saturating_add(stop as u64);
+        if self.on > 0 {
+            let apart = self.on;
+            self.on = 0;
+            let k = if apart <= done { ahead(s, v, done, apart) } else { 0 };
+            if k >= self.least {
+                self.passed(done.saturating_add(k), apart, end, n);
+                return Hit { skip: 0, n: k, apart };
+            }
+            self.no = apart;
+            self.no_to = done.saturating_add(k);
+        }
+        if self.at < done {
+            self.at = done;
+        }
+        let mut i = self.at;
+        'look: while i < to {
+            let g = at64(&self.gear, at8(&v.w, i.saturating_sub(v.at) as usize) as usize);
+            self.h = (self.h << 1).wrapping_add(g);
+            i += 1;
+            // One byte over and over costs nothing.
+            if self.h >> (64 - self.rate % 64) % 64 != 0 || i <= self.quiet || self.h.wrapping_add(g) == 0 {
+                continue;
+            }
+            let x = (self.h ^ self.h >> 29).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            let own = x << 48 | i % 281474976710656;
+            let e = (x >> (64 - self.bits % 64) % 64) as usize;
+            let was = at64(&self.table, e);
+            let p = was % 281474976710656;
+            // The first place stays.
+            if p == 0 || p >= i || was >> 48 != own >> 48 {
+                put64(&mut self.table, e, own);
+                continue;
+            }
+            let apart = i - p;
+            if p > begin || apart < APART || apart == self.no && i <= self.no_to {
+                continue;
+            }
+            let back = behind(s, v, i, apart, done);
+            // Another window with the same hash.
+            if back < 32 {
+                if back == 0 {
+                    put64(&mut self.table, e, own);
+                }
+                continue;
+            }
+            let a = i.saturating_sub(back);
+            let k = back.saturating_add(ahead(s, v, i, apart));
+            let least = if apart < FAR { LEAST } else { LEAST_FAR };
+            let skip = a.saturating_sub(done) as usize;
+            if k < least {
+                if a.saturating_add(k) >= end && end < n && skip > 0 {
+                    // The rest of it is in the next window.
+                    self.on = apart;
+                    self.least = least;
+                    self.at = i;
+                    return Hit { skip, n: 0, apart: 0 };
+                }
+                self.no = apart;
+                self.no_to = a.saturating_add(k);
+                continue;
+            }
+            self.passed(a.saturating_add(k), apart, end, n);
+            return Hit { skip, n: k, apart };
+        }
+        if self.at < i {
+            self.at = i;
+        }
+        let skip = if to >= end && end < n && stop > BACK { stop - BACK } else { stop };
+        Hit { skip, n: 0, apart: 0 }
+    }
+
+    /// A stretch was found up to b.
+    fn passed(&mut self, b: u64, apart: u64, end: u64, n: u64) {
+        self.at = b;
+        self.quiet = b.saturating_add(63);
+        if b >= end && end < n {
+            self.on = apart;
+            self.least = LEAST_ON;
+        }
+    }
+}

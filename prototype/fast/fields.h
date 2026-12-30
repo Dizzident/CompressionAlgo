@@ -106,7 +106,8 @@ static int fd_find(const uint8_t *p, int64_t n, const FdStream *s, int64_t ns, c
 }
 // Goes through the bytes between the streams, and takes the numbers out that follow from these, or, when decoding, leaves holes for them: `in` has what is left of them then, and
 // `out` gets n bytes. Returns how many bytes there are without the numbers. Both sides see the same bytes before each mark, so only whether it is one is noted.
-static int64_t fd_walk(FdNotes *m, Coder *c, const uint8_t *in, int64_t have, uint8_t *out, int64_t n, const FdStream *s, int64_t ns, const FdIndex *x, FdRule *rules, int nr, FdHole **holes, int64_t *nh) {
+// `fixed`: places among all the bytes, in order, that have to stay when packing, since the decoder needs them before it fills the holes.
+static int64_t fd_walk(FdNotes *m, Coder *c, const uint8_t *in, int64_t have, uint8_t *out, int64_t n, const FdStream *s, int64_t ns, const FdIndex *x, FdRule *rules, int nr, const int64_t *fixed, int64_t nf, FdHole **holes, int64_t *nh) {
     const int dec = c->dec;
     int64_t i = 0, o = 0, q = 0, cap = 0, hole = -1;      // read, written, and the place among all the bytes
     int len = 0, clean = 0, was = 0;
@@ -129,7 +130,10 @@ static int64_t fd_walk(FdNotes *m, Coder *c, const uint8_t *in, int64_t have, ui
             const int64_t at = q - 4 + u->at;
             int64_t w = u->next;
             int is = 0;                                   // 0: none, 1: of the next stream, 2: of another
-            if (!dec && at + 4 * u->n <= n) {
+            while (nf && *fixed < q) { fixed++; nf--; }       // behind us; q never falls, but `at` may
+            int stays = 0;
+            for (int64_t f = 0; f < nf && fixed[f] < at + 4 * u->n; f++) stays |= fixed[f] >= at;
+            if (!dec && !stays && at + 4 * u->n <= n) {
                 if (w < ns && fd_fits(u, &s[w], in + at)) is = 1;
                 else {
                     uint32_t v;

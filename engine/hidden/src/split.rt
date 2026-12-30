@@ -1,0 +1,348 @@
+//! Reads the channels of a picture as three hidden planes: `lt_split` of prototype/fast/lattice.h, with `lt_learn` and `lt_assign`. A point of the planes is given by its places in the tables
+//! of `lattice`, and the channels are made of them by the functions that the restorer has.
+
+use grid::map;
+use lattice::{bent, color, line, Map};
+use lists::{at32, at64, at8, put32};
+use super::search::Way;
+use super::space::{dot, inverse, none, part, rounded};
+use waves::whole;
+
+/// The tables have so many entries for each plane at most.
+const WIDEST: i64 = 4096;
+/// So many sweeps are made to learn the tables, and each looks at about so many pixels.
+const SWEEPS: usize = 6;
+const LOOKS: usize = 60000;
+/// Where a pixel's range begins is counted in so many places for each value.
+const PLACES: usize = 256;
+const ONE: i64 = 128;
+
+pub type Place = [i64; 3];
+
+/// A picture as hidden planes.
+#[derive(Drop)]
+pub struct Split {
+    pub numbers: [u64; 19], // how the stream says it, with a last number that says whether two planes are halved
+    pub map: Map,
+    pub bends: Vec<i64>, // how far each entry is from its line, in 2^-10
+    pub tables: Vec<u32>,
+    pub planes: Vec<Vec<u32>>, // the places in the tables
+    pub count: usize,
+}
+
+/// 0, -1, 1, -2 and so on as 0, 1, 2, 3.
+pub fn folded(v: i64) -> u64 {
+    if v < 0 { v.unsigned_abs().wrapping_mul(2).wrapping_sub(1) } else { v.unsigned_abs().wrapping_mul(2) }
+}
+
+pub fn size_of(m: &Map, i: usize) -> usize {
+    if i < m.sizes.len() { m.sizes[i] } else { 0 }
+}
+
+pub fn signed_size(m: &Map, i: usize) -> i64 {
+    (size_of(m, i) % 1048576) as i64
+}
+
+pub fn at_signed(l: &[i64], i: usize) -> i64 {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// Where the table of a channel for a plane begins.
+fn start(m: &Map, c: usize, i: usize) -> usize {
+    let (a, b) = (size_of(m, 0), size_of(m, 1));
+    let all = a.saturating_add(b).saturating_add(size_of(m, 2));
+    c.saturating_mul(all).saturating_add(if i > 0 { a } else { 0 }).saturating_add(if i > 1 { b } else { 0 })
+}
+
+/// The nine tables as the restorer makes them.
+fn tables(m: &Map, bends: &[i64]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for j in 0..9usize {
+        let add = if j % 3 == 0 { at64(&m.adds, j / 3) } else { 0 };
+        for v in 0..size_of(m, j % 3) {
+            let straight = line(at64(&m.slopes, j), add, at32(&m.lows, j % 3), v as u64);
+            let bend = at_signed(bends, out.len());
+            out.push(straight.wrapping_add(bent(folded(bend))));
+        }
+    }
+    out
+}
+
+impl Split {
+    /// Whether the point makes these channels.
+    pub fn makes(&self, k: &Place, a: &[u8; 3]) -> bool {
+        for i in 0..3usize {
+            if k[i] < 0 || k[i] >= signed_size(&self.map, i) {
+                return false;
+            }
+        }
+        let made = self.made(k);
+        made[0] == a[0] && made[1] == a[1] && made[2] == a[2]
+    }
+
+    /// The channels that the point makes.
+    pub fn made(&self, k: &Place) -> [u8; 3] {
+        let (x, y, z) = (small(k[0]), small(k[1]), small(k[2]));
+        [color(&self.tables, &self.map, 0, x, y, z), color(&self.tables, &self.map, 1, x, y, z), color(&self.tables, &self.map, 2, x, y, z)]
+    }
+
+    pub fn point(&self, t: usize) -> Place {
+        [self.at(0, t), self.at(1, t), self.at(2, t)]
+    }
+
+    fn at(&self, i: usize, t: usize) -> i64 {
+        if i < self.planes.len() { at32(&self.planes[i], t) as i64 } else { 0 }
+    }
+
+    pub fn set(&mut self, t: usize, k: &Place) {
+        for i in 0..3usize {
+            if i < self.planes.len() {
+                put32(&mut self.planes[i], t, small(k[i]));
+            }
+        }
+    }
+}
+
+fn small(v: i64) -> u32 {
+    (v.unsigned_abs() % 4294967296) as u32
+}
+
+pub fn channels(d: &[u8], t: usize) -> [u8; 3] {
+    let at = t.saturating_mul(3);
+    [at8(d, at), at8(d, at.saturating_add(1)), at8(d, at.saturating_add(2))]
+}
+
+/// Whether a channel may be cut off at an end.
+fn cut(a: &[u8; 3]) -> bool {
+    a[0] == 0 || a[1] == 0 || a[2] == 0 || a[0] == 255 || a[1] == 255 || a[2] == 255
+}
+
+/// The points next to the pixels by the map alone.
+fn begun(d: &[u8], way: &Way) -> Option<Split> {
+    let count = d.len() / 3;
+    let back = inverse(&way.map)?;
+    let mut planes: Vec<Vec<u32>> = Vec::new();
+    let mut numbers = [0u64; 19];
+    for c in 0..3usize {
+        for i in 0..3usize {
+            numbers[c * 4 + i] = folded(rounded(way.map[c][i] * whole(1048576)));
+        }
+        numbers[c * 4 + 3] = folded(rounded(way.from[c] * whole(1048576)));
+    }
+    let half = [part(1, 2) - way.from[0], part(1, 2) - way.from[1], part(1, 2) - way.from[2]];
+    for i in 0..3usize {
+        let more = dot(&back[i], &half);
+        let mut vals: Vec<i64> = Vec::new();
+        let mut lo = 4294967296i64;
+        let mut hi = -4294967296i64;
+        for t in 0..count {
+            let a = channels(d, t);
+            let mut x = none();
+            for c in 0..3usize {
+                x[c] = whole(a[c] as i64);
+            }
+            let v = rounded(dot(&back[i], &x) + more);
+            lo = if v < lo { v } else { lo };
+            hi = if v > hi { v } else { hi };
+            vals.push(v);
+        }
+        if lo < -1048000 || hi > 1048000 || hi < lo || hi - lo > WIDEST - 9 {
+            return None;
+        }
+        lo = lo - 4;
+        numbers[12 + i * 2] = folded(lo);
+        numbers[13 + i * 2] = (hi - lo + 5).unsigned_abs();
+        let mut places: Vec<u32> = Vec::with_capacity(count);
+        for v in &vals {
+            places.push(small(v.saturating_sub(lo)));
+        }
+        planes.push(places);
+    }
+    let map = map(&numbers)?;
+    let bends: Vec<i64> = vec![0; start(&map, 3, 0)];
+    let tables = tables(&map, &bends);
+    Some(Split { numbers, map, bends, tables, planes, count })
+}
+
+/// The points that make each pixel exactly. Where a channel is cut off several do, and the one like the pixel before is taken. Returns how many pixels no point near makes.
+fn assigned(s: &mut Split, d: &[u8], again: bool) -> usize {
+    let mut bad: usize = 0;
+    let mut last = s.point(0);
+    for t in 0..s.count {
+        let a = channels(d, t);
+        let mut k = s.point(t);
+        let cut = cut(&a);
+        if (cut && !again) || !s.makes(&k, &a) {
+            let mut best = 1073741824u64;
+            let mut to = k;
+            if cut && s.makes(&last, &a) {
+                best = 0;
+                to = last;
+            }
+            let r: i64 = if cut { 4 } else { 1 };
+            for d1 in -r..r + 1 {
+                if best == 0 {
+                    break;
+                }
+                for d2 in -r..r + 1 {
+                    let y = k[1].saturating_add(d1);
+                    let z = k[2].saturating_add(d2);
+                    let side = y.abs_diff(last[1]).saturating_add(z.abs_diff(last[2])).saturating_mul(4);
+                    if side >= best {
+                        continue; // none of these can be nearer
+                    }
+                    for d0 in -r..r + 1 {
+                        let x = k[0].saturating_add(d0);
+                        let far = x.abs_diff(last[0]).saturating_add(side);
+                        if far < best && s.makes(&[x, y, z], &a) {
+                            best = far;
+                            to = [x, y, z];
+                        }
+                    }
+                }
+            }
+            if best == 1073741824 {
+                bad = bad.saturating_add(1);
+            }
+            k = to;
+            s.set(t, &k);
+        }
+        last = k;
+    }
+    bad
+}
+
+/// The pixels that a sweep looks at, side by side: their places in the tables, and their channels. Those that may be cut off are left out.
+#[derive(Drop)]
+struct Looks {
+    places: Vec<Place>,
+    are: Vec<[u8; 3]>,
+}
+
+fn looks(s: &Split, d: &[u8], sweep: usize) -> Looks {
+    let step = s.count / LOOKS / 2 * 2 + 1;
+    let mut out = Looks { places: Vec::new(), are: Vec::new() };
+    for i in 0..s.count / step + 1 {
+        let t = i.saturating_mul(step).saturating_add(sweep % step);
+        if t < s.count {
+            let a = channels(d, t);
+            if !cut(&a) {
+                out.places.push(s.point(t));
+                out.are.push(a);
+            }
+        }
+    }
+    out
+}
+
+fn lifted(v: u32) -> i64 {
+    if v >= 2147483648 { v as i64 - 4294967296 } else { v as i64 }
+}
+
+/// Where the ranges of the pixels begin, for each entry of plane i's table for channel c, and how many pixels are wrong.
+fn ranges(s: &Split, l: &Looks, c: usize, i: usize) -> (Vec<u32>, usize) {
+    let mut hist: Vec<u32> = vec![0; size_of(&s.map, i).saturating_mul(PLACES)];
+    let at = [start(&s.map, c, 0), start(&s.map, c, 1), start(&s.map, c, 2)];
+    let mut miss: usize = 0;
+    for t in 0..l.places.len() {
+        if t < l.are.len() {
+            let k = l.places[t];
+            let mut sum: u32 = 0;
+            for j in 0..3usize {
+                sum = sum.wrapping_add(at32(&s.tables, at[j].saturating_add(small(k[j]) as usize)));
+            }
+            let sum = lifted(sum);
+            let v = l.are[t][c % 3] as i64 * 65536;
+            if sum < v || sum >= v + 65536 {
+                miss = miss.saturating_add(1);
+            }
+            // it allows additions from e to e + 1, in 1/128
+            let e = v.saturating_sub(sum).saturating_add(511) >> 9;
+            let e = e.saturating_add(ONE / 2 * 3);
+            if e >= 0 && e < ONE * 2 {
+                let spot = (small(k[i % 3]) as usize).saturating_mul(PLACES).saturating_add(e.unsigned_abs() as usize);
+                let old = at32(&hist, spot);
+                put32(&mut hist, spot, old.wrapping_add(1));
+            }
+        }
+    }
+    (hist, miss)
+}
+
+/// What added to an entry, in 1/128, is right for the most pixels: 0 if what it has is as good.
+fn moved(hist: &[u32], v: usize) -> i64 {
+    let base = v.saturating_mul(PLACES);
+    let mut cover: i64 = 0;
+    let mut top: i64 = 0;
+    let mut from: i64 = 0;
+    let mut to: i64 = 0;
+    let mut here: i64 = 0;
+    for d in 0..PLACES {
+        // adding d - 192 is right for those that began in the 128 up to it
+        let gone = if d >= 128 { at32(hist, base.saturating_add(d - 128)) as i64 } else { 0 };
+        cover = cover.saturating_add(at32(hist, base.saturating_add(d)) as i64).saturating_sub(gone);
+        let i = d as i64;
+        if d == 192 {
+            here = cover;
+        }
+        if cover > top {
+            top = cover;
+            from = i;
+            to = i;
+        } else if cover == top && to == i - 1 {
+            to = i;
+        }
+    }
+    if top <= here { 0 } else { from.saturating_add(to) / 2 - 192 }
+}
+
+/// Each channel is a sum of one table for each coordinate, rounded down. Straight lines may miss some pixels, as when a term was rounded before it was added. Then the entries move, a table at
+/// a time, each to where it is right for the most pixels; one that is right where it is stays, so that the stream need not hold it.
+fn learn(s: &mut Split, d: &[u8]) {
+    let mut all: Vec<Looks> = Vec::new();
+    for sweep in 0..SWEEPS {
+        all.push(looks(s, d, sweep));
+    }
+    for c in 0..3usize {
+        let mut done = false;
+        for l in &all {
+            for i in [2usize, 1, 0] {
+                // the brightness last
+                if done {
+                    continue;
+                }
+                let (hist, miss) = ranges(s, l, c, i);
+                if miss.saturating_mul(5000) <= l.places.len() {
+                    done = true;
+                    continue;
+                }
+                let at = start(&s.map, c, i);
+                for v in 0..size_of(&s.map, i) {
+                    let by = moved(&hist, v);
+                    let k = at.saturating_add(v);
+                    if by != 0 && k < s.bends.len() {
+                        let bend = s.bends[k].saturating_add(by.saturating_mul(8));
+                        // the stream holds 16 bits of it
+                        if bend > -32768 && bend < 32768 {
+                            s.bends[k] = bend;
+                        }
+                    }
+                }
+                s.tables = tables(&s.map, &s.bends);
+            }
+        }
+    }
+}
+
+/// The picture as hidden planes. Nothing if too many pixels are made by no point.
+pub fn split(d: &[u8], way: &Way) -> Option<Split> {
+    let mut s = begun(d, way)?;
+    let mut bad: usize = 0;
+    for again in [false, true] {
+        if !again || bad.saturating_mul(1000) > s.count {
+            learn(&mut s, d);
+            bad = assigned(&mut s, d, again);
+        }
+    }
+    if bad.saturating_mul(33) < s.count { Some(s) } else { None }
+}

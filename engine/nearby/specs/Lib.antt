@@ -1,0 +1,262 @@
+-- Numbers in text that come near to what is expected of them: prototype/fast/near.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.digits.types use TEN
+use Rattle.digits.specs as digits
+from Rattle.lists.specs use get
+from Rattle.nearby.types use Columns, Mates, Nearby, Reading
+from RattleGenerated.Prelude use bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, []
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+abbrev pub differ : Bool → Bool → Bool
+differ a b = cond a (nor b) b
+
+unfoldable pub unread : Reading
+unread = record { inside = false; neg = false; v = 0; digits = 0; dot = 0; at = 0; n = 0; before = 0; more0 = 4; more1 = 4; more2 = 4 }
+
+unfoldable pub columns : ℕ → Columns
+columns n =
+    let one = replicate n 0 in
+    let three = replicate (3 * n) 0 in
+    record {
+      last = one; step = one; want = one; dec = one; len = one; known = one; err = three; size = three; sign = three; text = replicate (96 * n) 0
+    }
+
+unfoldable pub none : Nearby
+none = record { columns = columns 0; reading = unread; mates = record { count = 0; stop = 0; how = []; by = [] }; one = 0; two = 0 }
+
+unfoldable pub fresh : Mates → Nearby
+fresh mates = record { columns = columns 256; reading = unread; mates = mates; one = 0; two = 0 }
+
+unfoldable pub begin : Nearby → Nearby
+begin m = record { columns = m.columns; reading = unread; mates = m.mates; one = 0; two = 0 }
+
+-- ---- numbers with a sign, modulo 2^64
+
+unfoldable pub under : ℕ → Bool
+under x = leb 9223372036854775808 x
+
+unfoldable pub signed : ℕ → Bool → ℕ
+signed x neg = cond neg (digits.less 0 x) x
+
+unfoldable pub size_of : ℕ → ℕ
+size_of x = cond (under x) (digits.less 0 x) x
+
+-- What is left after up to k times a tenth, while it is 10 or more; and 4 for each time.
+unfoldable pub tenths : ℕ → ℕ → ℕ × ℕ
+tenths zero u = (u, 0)
+tenths (suc k) u = let t = tenths k u in cond (leb 10 t.0) (t.0 / 10, t.1 + 4) t
+
+unfoldable pub quarters : ℕ → ℕ
+quarters x = let t = tenths 20 (size_of x) in cond (eqb (size_of x) 0) 0 (t.1 + 4 + cond (leb 5 t.0) 2 (cond (leb 2 t.0) 1 0))
+
+unfoldable pub scaled : ℕ → ℕ → ℕ → ℕ
+scaled x from to =
+    let ten = get TEN (from - to) in
+    cond (leb from to) (x * get TEN (to - from) % 2 ^ 64) (signed (cond (ltb 0 ten) (size_of x / ten) 0) (under x))
+
+-- ---- what is expected
+
+unfoldable pub laid : ℕ → List ℕ → ℕ → List ℕ → List ℕ
+laid zero text at t = text
+laid (suc k) text at t = set (laid k text at t) (at + k) (get t k)
+
+unfoldable pub write : Columns → ℕ → ℕ → ℕ → Columns
+write c i o x =
+    let t = digits.spelled 46 (size_of x) 0 (get c.dec i) (get c.len i) in
+    record c {
+      text = laid (cond (ltb (length t) 32) (length t) 32) c.text ((i * 3 + o) * 32) t; size = set c.size (i * 3 + o) (length t % 256);
+      sign = set c.sign (i * 3 + o) (cond (under x) 1 0)
+    }
+
+unfoldable pub grown : ℕ → ℕ → ℕ → ℕ
+grown e x was =
+    let a = size_of e in
+    let b = size_of x in
+    let d = size_of was in
+    cond (eqb d 0 || (leb 2147483648 a || leb 2147483648 b)) e (signed ((a * b + d / 2) / d) (differ (differ (under e) (under x)) (under was)))
+
+unfoldable pub by_mate : Columns → ℕ → ℕ → ℕ → ℕ
+by_mate c i how j =
+    let e = get c.last i in
+    let dec = get c.dec i in
+    let x = get c.last j in
+    let step = get c.step j in
+    let has = get c.dec j in
+    cond (eqb how 1) (digits.plus e (scaled step has dec))
+      (cond (eqb how 2) (grown e x (digits.less x step)) (scaled (cond (eqb how 3) x (digits.less x step)) has dec))
+
+unfoldable pub told : Columns → Mates → ℕ → Columns
+told c t n =
+    let how = get t.how n in
+    let j = get t.by n in
+    let off : Columns = record c { size = set c.size (n * 3 + 2) 0 } in
+    let e = by_mate off n how j in
+    cond (leb t.count n || (leb 256 n || eqb how 0)) c
+      (cond ((eqb (get c.known n) 0 || ltb (get c.known j) 2) || ltb 1000000000000000000 (size_of e)) off (write (record off { want = set c.want n e }) n 2 e))
+
+unfoldable pub eased : ℕ → ℕ → ℕ
+eased err d = (err * 3 + d + 2) / 4
+
+unfoldable pub judged : Columns → ℕ → ℕ → ℕ → Columns
+judged c i v dec =
+    let known = get c.known i in
+    let step = digits.less v (get c.last i) in
+    let a = quarters step in
+    let b = quarters (digits.less step (get c.step i)) in
+    let d = quarters (digits.less v (get c.want i)) in
+    let e2 = get c.err (i * 3 + 2) in
+    let err2 = cond (ltb 0 (get c.size (i * 3 + 2))) (set c.err (i * 3 + 2) (cond (eqb e2 255) d (eased e2 d))) c.err in
+    let err0 = set err2 (i * 3) (cond (ltb known 2) a (eased (get err2 (i * 3)) a)) in
+    let err1 = set err0 (i * 3 + 1) (cond (ltb known 2) b (eased (get err0 (i * 3 + 1)) b)) in
+    cond (eqb known 0 || nor (eqb (get c.dec i) dec))
+      (record c { step = set c.step i 0; known = set c.known i 1; err = set (set (set c.err (i * 3) 0) (i * 3 + 1) 0) (i * 3 + 2) 255 })
+      (record c { step = set c.step i step; known = set c.known i 2; err = err1 })
+
+unfoldable pub column : ℕ → ℕ
+column n = cond (ltb n 256) n 255
+
+-- With the number itself, as the last one.
+unfoldable pub kept : Columns → ℕ → ℕ → ℕ → ℕ → Columns
+kept c i v dec len =
+    let j = judged c i v dec in
+    record j { last = set j.last i v; dec = set j.dec i dec; len = set j.len i len; size = set j.size (i * 3 + 2) 0 }
+
+unfoldable pub ended : Columns → Reading → Columns
+ended c x =
+    let i = column x.n in
+    let v = signed x.v x.neg in
+    let one = write (kept c i v ((x.dot - 1) % 256) x.digits) i 0 v in
+    cond (ltb 17 x.digits) (record c { known = set c.known i 0 }) (write one i 1 (digits.plus v (get one.step i)))
+
+-- ---- the contexts
+
+unfoldable pub letter : Columns → ℕ → ℕ → ℕ
+letter c w at = let size = get c.size w in cond (ltb at size) (get c.text (w * 32 + (size - 1 - at))) 0
+
+unfoldable pub first : Columns → ℕ → Bool
+first c i = ltb 0 (get c.size (i * 3 + 2)) && leb (get c.err (i * 3 + 2)) (get c.err (i * 3 + 1) + 2)
+
+unfoldable pub more : Reading → ℕ → ℕ
+more x o = cond (eqb o 0) x.more0 (cond (eqb o 1) x.more1 x.more2)
+
+unfoldable pub left : ℕ → ℕ → ℕ → Bool → ℕ
+left after dec err precise =
+    let far = 4 * cond (ltb 0 dec && ltb dec after) (after - 1) after + 12 in
+    cond precise (cond (ltb far err) 0 (cond (ltb 24 (far - err)) 24 (far - err))) (cond (ltb after 15) after 15)
+
+unfoldable pub of : Columns → Reading → ℕ → ℕ → Bool → ℕ
+of c x i o precise =
+    let w = i * 3 + o in
+    let err = get c.err w in
+    let kind = cond precise 1 0 in
+    let size = get c.size w in
+    let next = cond (ltb (x.at + 1) size) (letter c w (x.at + 1)) 32 in
+    let so = cond x.inside (more x o) (cond (eqb x.before 32) 121 (cond (eqb x.before 45) 122 120)) in
+    let top = cond precise 82 (bit_xor 82 (x.n % 256)) in
+    let near = cond (leb 48 next) ((next - 48) / 4 % 16) 7 in
+    let far = left (size - x.at) (get c.dec i) err precise in
+    cond (ltb (4 * get c.len i) (err + 3)) 0
+      (cond (leb size x.at) (1358954496 + more x o * 256 + kind)
+        (top * 16777216 + so * 65536 + letter c w x.at % 16 * 4096 + near * 256 + far * 2 + kind))
+
+-- ---- byte by byte
+
+unfoldable pub compared : ℕ → ℕ → ℕ → ℕ
+compared was t b =
+    let digit = nor (eqb b 46) in
+    let have = was * 10 + b in
+    let want = 40 + t in
+    cond (eqb t 0 || cond (eqb t 46) digit (nor digit)) 103
+      (cond (nor digit || ltb 90 was) was (cond (ltb (want + 2) have) 7 (cond (ltb (have + 2) want) 1 ((have + 4 - want) % 256))))
+
+unfoldable pub begun : Reading → Reading
+begun x =
+    record {
+      inside = true; neg = eqb x.before 45; v = 0; digits = 0; dot = 0; at = 0; n = x.n; before = x.before; more0 = 4; more1 = 4; more2 = 4
+    }
+
+unfoldable pub longer : Reading → Columns → ℕ → ℕ → Reading
+longer x c i b =
+    let digit = nor (eqb b 46) in
+    record {
+      inside = x.inside; neg = x.neg; v = cond (digit && leb x.digits 17) ((x.v * 10 % 2 ^ 64 + (b - 48)) % 2 ^ 64) x.v;
+      digits = cond digit (min (x.digits + 1) (2 ^ 32 - 1)) x.digits; dot = cond digit (cond (ltb 0 x.dot) (min (x.dot + 1) (2 ^ 32 - 1)) x.dot) 1;
+      at = min (x.at + 1) (2 ^ 64 - 1); n = x.n; before = x.before; more0 = compared x.more0 (letter c (i * 3) x.at) b;
+      more1 = compared x.more1 (letter c (i * 3 + 1) x.at) b; more2 = compared x.more2 (letter c (i * 3 + 2) x.at) b
+    }
+
+-- Which text was the best one of late.
+unfoldable pub precise : Columns → ℕ → ℕ
+precise c i =
+    let by = cond (ltb (get c.err (i * 3)) (get c.err (i * 3 + 1))) 0 1 in
+    let third = get c.err (i * 3 + 2) in
+    cond (ltb 0 (get c.size (i * 3 + 2)) && (ltb third 255 && leb third (get c.err (i * 3 + by)))) 2 by
+
+unfoldable pub within : Nearby → ℕ → Nearby
+within m i =
+    let c = m.columns in
+    let neg = cond m.reading.neg 1 0 in
+    let one = cond (first c i) 2 1 in
+    let by = precise c i in
+    let known = ltb 0 (get c.known i) in
+    record m {
+      one = cond (known && eqb (get c.sign (i * 3 + one)) neg) (of c m.reading i one false) 0;
+      two = cond (known && eqb (get c.sign (i * 3 + by)) neg) (of c m.reading i by true) 0
+    }
+
+abbrev pub at_row : Reading → ℕ → Reading
+at_row x n =
+    record {
+      inside = false; neg = x.neg; v = x.v; digits = x.digits; dot = x.dot; at = x.at; n = n; before = x.before; more0 = x.more0; more1 = x.more1; more2 = x.more2
+    }
+
+abbrev pub behind : Reading → ℕ → Reading
+behind x b =
+    record {
+      inside = x.inside; neg = x.neg; v = x.v; digits = x.digits; dot = x.dot; at = 0; n = x.n; before = b; more0 = x.more0; more1 = x.more1; more2 = x.more2
+    }
+
+unfoldable pub closed : Nearby → Nearby
+closed m =
+    let x = m.reading in
+    let n = min (x.n + 1) (2 ^ 64 - 1) in
+    let c = ended m.columns x in
+    cond x.inside (record m { columns = cond (leb x.digits 17) (told c m.mates n) c; reading = at_row x n }) m
+
+unfoldable pub rowed : Nearby → Nearby
+rowed m =
+    let x = m.reading in
+    record m {
+      columns = told m.columns m.mates 0;
+      reading =
+        record {
+          inside = x.inside; neg = x.neg; v = x.v; digits = x.digits; dot = x.dot; at = x.at; n = 0; before = x.before; more0 = x.more0; more1 = x.more1;
+          more2 = x.more2
+        }
+    }
+
+unfoldable pub between : Nearby → ℕ → Nearby
+between m b =
+    let one = closed m in
+    let r = cond (eqb b m.mates.stop) (rowed one) one in
+    let x = behind r.reading b in
+    let i = column x.n in
+    let alpha = (leb 65 b && leb b 90) || (leb 97 b && leb b 122) in
+    record {
+      columns = r.columns; reading = x; mates = r.mates;
+      one = cond (ltb 0 (get r.columns.known i) && nor alpha) (of r.columns x i (cond (first r.columns i) 2 1) false) 0; two = 0
+    }
+
+unfoldable pub seen : Nearby → ℕ → Nearby
+seen m b =
+    let x = cond m.reading.inside m.reading (begun m.reading) in
+    let i = column x.n in
+    cond ((leb 48 b && leb b 57) || (eqb b 46 && (m.reading.inside && eqb m.reading.dot 0))) (within (record m { reading = longer x m.columns i b }) i)
+      (between m b)

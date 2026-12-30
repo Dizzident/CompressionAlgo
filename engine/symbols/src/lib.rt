@@ -7,12 +7,13 @@
 
 mod born;
 
-use choices::Source;
 use lists::{at16, at32, float, put16, put_real, real, weight, whole};
+use mirror::Side;
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
 
-ghost { from Rattle.choices.specs use Reads, Shares };
+ghost { from Rattle.choices.specs use Shares };
+ghost { from Rattle.mirror.specs use Goes };
 
 const ONE: u32 = 0x3f800000;
 const FULL: u32 = 0x47800000; // 65536
@@ -105,9 +106,9 @@ fn cost(k: u32) -> MaybeNan<f32>
 // ---- yes or no
 
 /// Is it so? d is what speaks for it, and the 33 floats at `at` say what came of such sums here. Also how wrong that was.
-pub fn decided(s: &mut Source<'_>, a: &mut Vec<MaybeNan<f32>>, at: usize, d: MaybeNan<f32>, learn: MaybeNan<f32>) -> (bool, MaybeNan<f32>)
+pub fn decided<S: Side>(s: &mut S, a: &mut Vec<MaybeNan<f32>>, at: usize, d: MaybeNan<f32>, learn: MaybeNan<f32>, want: bool) -> (bool, MaybeNan<f32>)
     requires { at < 4294967296 }
-    ensures { Reads (specs.decided a.old at d learn) s.old s.new (result, a.new) }
+    ensures { Goes S-Side.writes (specs.decided a.old at d learn) (S-Side.spot s.old) (S-Side.spot s.new) (result, a.new) }
 {
     let d = within(d, float(0x413fd70a)); // 11.99
     let p = squashed(d);
@@ -124,7 +125,7 @@ pub fn decided(s: &mut Source<'_>, a: &mut Vec<MaybeNan<f32>>, at: usize, d: May
     let high = real(a, at + j + 1);
     let k = level(((low * left + high * right) + p) * float(0x3f000000), 65530);
     let k = if k < 6 { 6 } else { k };
-    let yes = s.bit16(k);
+    let yes = s.bit16(k, want);
     let aim = if yes { float(FULL) } else { float(0) };
     put_real(a, at + j, low + (aim - low) * (learn * left));
     put_real(a, at + j + 1, high + (aim - high) * (learn * right));
@@ -424,16 +425,16 @@ fn came(t: &mut Vec<u16>, f: Found, v: usize)
 }
 
 /// The next symbol, from the hashes of its 8 contexts and two kinds of places.
-pub fn symbol(b: &mut Bank, s: &mut Source<'_>, h: &[u32], s0: usize, s1: usize) -> u32
+pub fn symbol<S: Side>(b: &mut Bank, s: &mut S, h: &[u32], s0: usize, s1: usize, want: u32) -> u32
     requires { (b.old.bits ≤ 16) × ((s0 < 65536) × (s1 < 65536)) }
-    ensures value { Reads (specs.symbol b.old h.now s0 s1) s.old s.new (result, b.new) }
+    ensures value { Goes S-Side.writes (specs.symbol b.old h.now s0 s1) (S-Side.spot s.old) (S-Side.spot s.new) (result, b.new) }
     ensures small { result < 16 }
     ensures bits { b.new.bits ≡ b.old.bits }
 {
     let r = rows(b, h, s0, s1);
     let p = chances(&r);
     let l = shares(&p);
-    let v = s.share(&l);
+    let v = s.share(&l, want as usize);
     b.spent = b.spent + cost(if v < 15 { at32(&l, v + 1) } else { 65536 }.saturating_sub(at32(&l, v)));
     for i in 0..8usize {
         let g = (quarter(&p, v, &r, i, 0) + quarter(&p, v, &r, i, 1)) + (quarter(&p, v, &r, i, 2) + quarter(&p, v, &r, i, 3));

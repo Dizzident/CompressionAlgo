@@ -1,0 +1,211 @@
+//! Finds the blocks from the samples alone: `lap_find` of prototype/fast/lapped.h.
+
+use lists::at8;
+use super::ear::{heard, part, score, size, Ear, Real, Sort, LESS};
+use waves::{at, float, whole, LONG, SHORT};
+
+/// The centers of blocks lie on a grid this fine.
+const GRID: usize = 64;
+
+/// A block: its center, and the lengths of it and those on both sides.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub center: usize,
+    pub sort: Sort,
+}
+
+/// How far apart the centers of two blocks are, in places of the grid.
+fn apart(a: bool, b: bool) -> usize {
+    if a && b { LONG / GRID } else if a || b { (LONG + SHORT) / 2 / GRID } else { SHORT / GRID }
+}
+
+/// How well a block fits there. Nothing if it reaches beyond the samples from `lo` up to `hi`.
+fn fits(e: &Ear, x: &[Real], lo: usize, hi: usize, c: usize, s: Sort) -> Option<Real> {
+    let m = size(s.long);
+    let left = if s.long && !s.left { m.saturating_sub(LESS) } else { m };
+    let right = if s.long && !s.right { m.saturating_sub(LESS) } else { m };
+    if c < lo.saturating_add(left) || c.saturating_add(right) > hi {
+        return None;
+    }
+    Some(score(e, &heard(e, x, c, s), s.long, if s.long { 3 } else { 1 }))
+}
+
+/// Follows the blocks from a long one centered at `from`, forward or backward: the path of centers and types whose blocks score best. A path 60 nats behind the best is given up. The blocks up to
+/// the last that is there, the nearest first, and what they score.
+fn follow(e: &Ear, x: &[Real], lo: usize, hi: usize, from: usize, ahead: bool) -> (Vec<Spot>, Real) {
+    let places = if ahead { hi.saturating_sub(from) } else { from.saturating_sub(lo) } / GRID + 1;
+    // a state: the type of the block before, and its own
+    let mut value: Vec<Real> = vec![whole(-1000000000); places.saturating_mul(4)];
+    let mut came: Vec<u8> = vec![0; places.saturating_mul(4)]; // the state before, 4 for the start
+    for i in [1usize, 3] {
+        if i < value.len() && i < came.len() {
+            value[i] = float(0);
+            came[i] = 4;
+        }
+    }
+    let mut top = float(0);
+    let mut end: usize = 0;
+    let mut state: usize = 3;
+    let mut after = false;
+    for p in 0..places {
+        if p.saturating_sub(end) >= 16 * 12 {
+            break;
+        }
+        let far = p.saturating_mul(GRID);
+        let c = if ahead { from.saturating_add(far) } else { from.saturating_sub(far) };
+        let mut short: Option<Option<Real>> = None;
+        for st in 0..4usize {
+            let v = at(&value, p.saturating_mul(4).saturating_add(st));
+            if v < top - whole(60) {
+                continue;
+            }
+            let before = st / 2 == 1;
+            let long = st % 2 == 1;
+            for next in [false, true] {
+                let fit = if long {
+                    fits(e, x, lo, hi, c, Sort { long, left: if ahead { before } else { next }, right: if ahead { next } else { before } })
+                } else {
+                    match short {
+                        Some(s) => s,
+                        None => {
+                            let s = fits(e, x, lo, hi, c, Sort { long, left: false, right: false });
+                            short = Some(s);
+                            s
+                        }
+                    }
+                };
+                let s = match fit {
+                    None => continue,
+                    Some(s) => v + if long { whole(3) * s } else { s - whole(2) }, // where nothing shows, long blocks are likelier
+                };
+                if s > top + whole(20) {
+                    top = s;
+                    end = p;
+                    state = st;
+                    after = next;
+                }
+                let to = p.saturating_add(apart(long, next)).saturating_mul(4).saturating_add(st % 2 * 2).saturating_add(if next { 1 } else { 0 });
+                if to < value.len() && to < came.len() && s > value[to] {
+                    value[to] = s;
+                    came[to] = (st % 4) as u8;
+                }
+            }
+        }
+    }
+    let mut out: Vec<Spot> = Vec::new();
+    if !(top > float(0)) {
+        return (out, top);
+    }
+    // back from the last block that was there
+    for _ in 0..places {
+        let before = state / 2 == 1;
+        let long = state % 2 == 1;
+        let far = end.saturating_mul(GRID);
+        let sort = Sort { long, left: if ahead { before } else { after }, right: if ahead { after } else { before } };
+        out.push(Spot { center: if ahead { from.saturating_add(far) } else { from.saturating_sub(far) }, sort });
+        let f = at8(&came, end.saturating_mul(4).saturating_add(state));
+        if f >= 4 {
+            break;
+        }
+        end = end.saturating_sub(apart(long, before));
+        after = long;
+        state = f as usize;
+    }
+    out.reverse();
+    (out, top)
+}
+
+/// A long block centered in the 1,024 places from b on, and the best score seen.
+fn started(e: &Ear, x: &[Real], b: usize) -> (Option<usize>, Real) {
+    let all = Sort { long: true, left: true, right: true };
+    let mut top = float(0);
+    if b < LONG || b.saturating_add(2 * LONG) > x.len() {
+        return (None, top);
+    }
+    let mut zeros: Vec<usize> = Vec::with_capacity(LONG);
+    let mut hist: Vec<usize> = vec![0; LONG + 1];
+    for o in 0..LONG {
+        let mut z: usize = 0;
+        for v in heard(e, x, b.saturating_add(o), all) {
+            if v.abs() < part(4, 5) {
+                z = z.saturating_add(1);
+            }
+        }
+        zeros.push(z);
+        if z < hist.len() {
+            hist[z] = hist[z].saturating_add(1);
+        }
+    }
+    // the eighth of them in which the most coefficients vanish
+    let mut bar: usize = LONG;
+    let mut above: usize = 0;
+    for z in 0..LONG {
+        let z = LONG - z;
+        if above < LONG / 8 && z < hist.len() {
+            above = above.saturating_add(hist[z]);
+            bar = z;
+        }
+    }
+    let mut best = whole(20);
+    let mut out: Option<usize> = None;
+    for o in 0..zeros.len() {
+        if o < zeros.len() && zeros[o] >= bar {
+            let c = b.saturating_add(o);
+            let s = score(e, &heard(e, x, c, all), true, 3);
+            top = if s > top { s } else { top };
+            if s > best {
+                best = s;
+                out = Some(c);
+            }
+        }
+    }
+    (out, top)
+}
+
+/// All runs of blocks, but no more than 64.
+pub fn runs(e: &Ear, x: &[Real]) -> Vec<Vec<Spot>> {
+    let n = x.len();
+    let mut out: Vec<Vec<Spot>> = Vec::new();
+    let mut fails: usize = 0;
+    let mut pos: usize = 0; // samples before it are settled
+    let mut sign = float(0); // blocks with a short neighbor show a little under the wrong window
+    let mut b: usize = LONG;
+    for _ in 0..n / LONG + 1 {
+        let signs = sign > whole(14);
+        if b.saturating_add(2 * LONG) > n || out.len() >= 64 || fails >= if signs { 24 } else { 4 } {
+            break;
+        }
+        let (found, seen) = started(e, x, b);
+        sign = if seen > sign { seen } else { sign };
+        if let Some(c) = found {
+            let (mut run, back) = follow(e, x, pos, n, c, false);
+            let (ahead, on) = follow(e, x, pos, n, c, true);
+            run.reverse();
+            if run.len() > 0 && ahead.len() > 0 {
+                run.truncate(run.len() - 1); // the one that both begin with
+                let mut left: Option<bool> = None;
+                for s in &run {
+                    left = Some(s.sort.long);
+                }
+                for s in ahead {
+                    let mut s = s;
+                    if let Some(l) = left {
+                        s.sort.left = l;
+                    }
+                    left = None;
+                    run.push(s);
+                }
+                if run.len() >= 4 && back + on > whole(200) {
+                    fails = 0;
+                    pos = run[run.len() - 1].center;
+                    b = pos.saturating_add(LONG);
+                    out.push(run);
+                    continue;
+                }
+            }
+        }
+        fails = fails.saturating_add(1);
+        b = b.saturating_add(if fails < 4 && sign > whole(14) { LONG } else if fails < 12 { 5 * LONG } else { n / 16 });
+    }
+    out
+}

@@ -13,12 +13,14 @@ static void make(Buf *all, Buf *right, int big) {
     g_threads = 1;
     g_most = INT64_MAX;
     const int suits = mix_list(t, n), way = below(3) ? suits : below(2 * LN_LISTS);
-    g_threads = big ? 1 + below(9) : 1;
+    g_threads = big ? 1 + below(below(4) ? 9 : 64) : 1;
+    const int mib = big && below(6) ? 64 << below(6) : 0;       // the memory for parts that are told of each other
+    g_held = 0; g_hold_most = (int64_t)mib << 20;
     Buf b = {0};
     put_u64(&b, (uint64_t)(READ_LAST + way));
     mix_encode(t, n, way, &b);
     piece(all, &b, n);
-    w4(right, (uint32_t)n); w4(right, (uint32_t)way); w4(right, (uint32_t)g_threads); w4(right, (uint32_t)suits); put(right, t, (size_t)n);
+    w4(right, (uint32_t)n); w4(right, (uint32_t)way); w4(right, (uint32_t)(g_threads | mib << 8)); w4(right, (uint32_t)suits); put(right, t, (size_t)n);
     free(t); free(b.p);
 }
-static void restore(Rd *r, uint8_t *out, int64_t n) { bwt_decode(r, out, n); }
+static void restore(Rd *r, uint8_t *out, int64_t n) { g_held = 0; g_hold_most = (int64_t)2 << 30; bwt_decode(r, out, n); }

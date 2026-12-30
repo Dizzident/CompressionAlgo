@@ -1,0 +1,390 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Where a block of binary data is better packed as several pieces, one after the other: `prototype/fast/cuts.h`.
+//!
+//! A program holds code, tables, names and constants, and each wants another path or another list of contexts. A cut pays where two sets of counts say the bytes on both sides more briefly
+//! than one does, by more than what is lost: strings that occur on both sides have to be learned twice. Both are known for all cuts after one pass: how often each byte occurs in each of up
+//! to 256 stretches, and for each string of 4 bytes, and of 16, the stretch where it was seen last. A string whose last place lies before a cut and the next one after it is a tie.
+//! Nothing is promised of the cuts: whoever uses them restores what comes of the pieces, and compares.
+
+use lists::{at32, at64, at8, put32, put64};
+use logs::log2;
+
+/// So many bytes for each cut, at least, since each piece takes a search for its path.
+pub const EACH: usize = 3145728;
+/// So many bytes a cut has to save, by the counts.
+const SURE: u64 = 65536;
+const MOST: usize = 24;
+const STRETCHES: usize = 256;
+/// So many bytes of each stretch are looked at.
+const STEP: usize = 4096;
+/// The bits that a string is worth where it was seen, and how many strings there are for each that is looked at.
+const TIE: u64 = 12;
+const FEWER: usize = 4;
+/// So far a cut stays away from what looks like a packed stream, which couldn't be unpacked without its first or last bytes.
+pub const HEAD: usize = 1024;
+const TAIL: usize = 64;
+/// Parts of a bit.
+const ONE: u64 = 16;
+/// From so many bytes on path 4 cuts data into parts, for so many threads. The first part is this fraction, but no shorter or longer than these. One thread works on it.
+const SPLIT: u64 = 2097152;
+const FIRST: u64 = 16;
+const SHORTEST: u64 = 262144;
+const LONGEST: u64 = 524288;
+
+// ---- what counts say
+
+/// How many parts of a bit n bytes take that are all the same (`own`), and by how much less because of all n that were counted (`all`), if each is guessed by the counts so far. Each n up to
+/// 4096, then every 64th. `own` is 4 bits more, since it is below 0 for few bytes.
+#[derive(Drop)]
+struct Table {
+    near: Vec<u32>,
+    far: Vec<u32>,
+}
+
+const NEAR: usize = 4096;
+const FAR: usize = 16386;
+
+/// From sums of logarithms: of j and a 16th, or of j and 16.
+fn table(own: bool) -> Table {
+    let more: u64 = if own { 1 } else { 256 };
+    let bias: u64 = if own { 64 } else { 0 };
+    let mut near: Vec<u32> = Vec::new();
+    let mut far: Vec<u32> = Vec::new();
+    // twice the logarithms, in 65536ths of a bit, and 4 bits for each more than there should be
+    let mut sum: u64 = 0;
+    for i in 0..NEAR {
+        let less = (i as u64) * 524288;
+        let has = sum.saturating_add(bias * 8192);
+        let v = if has >= less { has - less } else { 0 };
+        // C cuts what is behind the point, also below 0
+        let v = if own && v < 524288 { v.saturating_add(8191) } else { v } / 8192;
+        near.push((v % 4294967296) as u32);
+        if i % 64 == 0 {
+            far.push((v % 4294967296) as u32);
+        }
+        sum = sum.saturating_add(log2((i as u64) * 16 + more).saturating_mul(2)).saturating_add(1);
+    }
+    for m in 64..FAR {
+        let less = (m as u64) * 33554432;
+        let has = sum.saturating_add(bias * 8192);
+        far.push((if has >= less { has - less } else { 0 } / 8192 % 4294967296) as u32);
+        // 64 logarithms are 64 times the one in their middle, nearly
+        sum = sum.saturating_add(log2((m as u64) * 1024 + 504 + more).saturating_mul(2).saturating_add(1).saturating_mul(64));
+    }
+    Table { near, far }
+}
+
+#[derive(Drop)]
+struct Tables {
+    own: Table,
+    all: Table,
+}
+
+fn read(t: &Table, n: u64) -> u64 {
+    if n < 4096 {
+        return at32(&t.near, n as usize) as u64;
+    }
+    let i = (n / 64) as usize;
+    let (a, b) = (at32(&t.far, i) as u64, at32(&t.far, i.saturating_add(1)) as u64);
+    a.saturating_add(b.saturating_sub(a) * (n % 64) / 64)
+}
+
+/// How often each byte occurs before each stretch, 256 counts for each.
+#[derive(Drop)]
+struct Counts {
+    n: Vec<u32>,
+}
+
+fn between(c: &Counts, from: usize, to: usize, b: usize) -> u64 {
+    at32(&c.n, to.saturating_mul(256).saturating_add(b)).saturating_sub(at32(&c.n, from.saturating_mul(256).saturating_add(b))) as u64
+}
+
+/// What the stretches from .. to take.
+fn takes(t: &Tables, c: &Counts, from: usize, to: usize, all: u64) -> u64 {
+    let mut own: u64 = 0;
+    for b in 0..256usize {
+        own = own.saturating_add(read(&t.own, between(c, from, to, b)));
+    }
+    read(&t.all, all).saturating_add(16384).saturating_sub(own)
+}
+
+/// Numbers that were measured: the differences between neighbors take less than the bytes do. How often each occurs may change from place to place, but one predictor of numbers suits all of it.
+fn smooth(t: &Tables, d: &[u8], step: usize, k: usize) -> bool {
+    let mut raw: u64 = 0;
+    for far in 0..5usize {
+        let mut c = Counts { n: vec![0; 512] };
+        for s in 0..k {
+            let from = s.saturating_mul(step);
+            for i in far..1024usize {
+                let p = from.saturating_add(i);
+                let v = if far == 0 { at8(d, p) } else { at8(d, p).wrapping_sub(at8(d, p.saturating_sub(far))) };
+                let at = 256 + v as usize;
+                let x = at32(&c.n, at).saturating_add(1);
+                put32(&mut c.n, at, x);
+            }
+        }
+        let now = takes(t, &c, 0, 1, (k as u64).saturating_mul(1024 - far as u64));
+        if far == 0 {
+            raw = now;
+        } else if now.saturating_mul(100) < raw.saturating_mul(95) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- ties
+
+fn word(d: &[u8], i: usize) -> u32 {
+    if i < d.len() && d.len() - i >= 4 {
+        u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
+    } else {
+        0
+    }
+}
+
+/// A string whose hash is h, in stretch k. `last` says where each was seen, by `bits` bits of the hash. Ties begin at `up` and end at `down`.
+fn tie(last: &mut Vec<u32>, bits: u32, h: u32, k: usize, up: &mut Vec<u64>, down: &mut Vec<u64>)
+    requires { (0 < bits) × (bits < 32) }
+{
+    let now = ((h as u64 * (1u64 << bits)) % 4294967296) as u32 | ((k % 256) as u32 + 1);
+    let at = (h >> (32 - bits)) as usize;
+    let was = at32(last, at);
+    if was != 0 && (was ^ now) / 512 == 0 {
+        let i = (was % 512) as usize;
+        let v = at64(up, i).saturating_add(TIE);
+        put64(up, i, v);
+        let v = at64(down, k.saturating_add(1)).saturating_add(TIE);
+        put64(down, k.saturating_add(1), v);
+    }
+    put32(last, at, now);
+}
+
+/// The bits that a cut before each stretch would lose. Not all strings are looked at, but one of so many, and which ones is told by what is in them: of a string, all places or none.
+fn ties(d: &[u8], step: usize, k: usize) -> Vec<u64> {
+    let some = (step / STEP).saturating_mul(FEWER) % 4294967296;
+    let some = some as u32;
+    let most = if some > 0 { 4294967295 / some } else { 0 };
+    let (mut short, mut long): (Vec<u32>, Vec<u32>) = (vec![0; 32768], vec![0; 262144]);
+    let (mut up, mut down): (Vec<u64>, Vec<u64>) = (vec![0; 514], vec![0; 514]);
+    for s in 0..k {
+        let from = s.saturating_mul(step);
+        let end = if s.saturating_add(1) >= k { d.len().saturating_sub(79) } else { from.saturating_add(step) };
+        for q in 0..end.saturating_sub(from).saturating_add(63) / 64 {
+            let i = from.saturating_add(q.saturating_mul(64));
+            for j in 0..64usize {
+                let p = i.saturating_add(j % 16 * 4 + j / 16);
+                let h = word(d, p).wrapping_mul(0x9E3779B1);
+                if h <= most {
+                    tie(&mut short, 15, h.wrapping_mul(some), s, &mut up, &mut down);
+                }
+                let l = (h ^ h >> 15).wrapping_add(word(d, p.saturating_add(4))).wrapping_mul(0x85EBCA6B);
+                let l = (l ^ l >> 13).wrapping_add(word(d, p.saturating_add(8))).wrapping_mul(0xC2B2AE35);
+                let l = (l ^ l >> 16).wrapping_add(word(d, p.saturating_add(12))).wrapping_mul(0x27D4EB2F);
+                if l <= most {
+                    tie(&mut long, 18, l.wrapping_mul(some), s, &mut up, &mut down);
+                }
+            }
+        }
+    }
+    let mut out: Vec<u64> = Vec::new();
+    let (mut more, mut less): (u64, u64) = (0, 0);
+    for i in 0..k.saturating_add(1) {
+        if i > 0 {
+            more = more.saturating_add(at64(&up, i));
+        }
+        less = less.saturating_add(at64(&down, i));
+        out.push(more.saturating_sub(less));
+    }
+    out
+}
+
+// ---- cuts
+
+/// Stretches from .. to, what they take, the best cut within, or 0, what each side takes with it, and what it saves.
+#[derive(Clone, Copy)]
+struct Part {
+    from: usize,
+    to: usize,
+    at: usize,
+    left: u64,
+    right: u64,
+    saves: u64,
+}
+
+/// The best cut of the stretches from .. to, which take `whole`. Noise isn't cut from noise: packed streams look like that, and one that is cut may not be unpacked any more.
+fn split(t: &Tables, c: &Counts, ties: &[u64], noise: &[u8], from: usize, to: usize, whole: u64) -> Part {
+    let mut p = Part { from, to, at: 0, left: 0, right: 0, saves: 0 };
+    let mut best = whole;
+    for k in from.saturating_add(1)..to {
+        if at8(noise, k.saturating_sub(1)) != 0 && at8(noise, k) != 0 {
+            continue;
+        }
+        let left = takes(t, c, from, k, (k.saturating_sub(from) as u64).saturating_mul(4096));
+        let right = takes(t, c, k, to, (to.saturating_sub(k) as u64).saturating_mul(4096));
+        let now = left.saturating_add(right).saturating_add(at64(ties, k).saturating_mul(FEWER as u64).saturating_mul(ONE));
+        if now < best {
+            best = now;
+            p.at = k;
+            p.left = left;
+            p.right = right;
+        }
+    }
+    p.saves = whole.saturating_sub(best);
+    p
+}
+
+/// Where between the stretches before and after a cut the bytes change: up to there, those on the left tell them best, and those on the right after it.
+fn border(d: &[u8], c: &Counts, p: &Part, step: usize) -> usize {
+    let (mut left, mut right): (u64, u64) = (0, 0);
+    for b in 0..256usize {
+        left = left.saturating_add(between(c, p.from, p.at, b));
+        right = right.saturating_add(between(c, p.at, p.to, b));
+    }
+    // what a byte takes more by the counts on the right than by those on the left, and what it takes less
+    let (mut more, mut less): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    for b in 0..256usize {
+        let a = log2(between(c, p.from, p.at, b).saturating_mul(16).saturating_add(1)).saturating_add(log2(right.saturating_add(16)));
+        let z = log2(between(c, p.at, p.to, b).saturating_mul(16).saturating_add(1)).saturating_add(log2(left.saturating_add(16)));
+        more.push(a.saturating_sub(z) / 4096);
+        less.push(z.saturating_sub(a) / 4096);
+    }
+    let from = p.at.saturating_sub(1).saturating_mul(step);
+    let start: u64 = 1099511627776;
+    let (mut sum, mut most, mut best) = (start, start, from);
+    for q in 0..step / 8 {
+        let i = from.saturating_add(q.saturating_mul(16));
+        if sum > most {
+            most = sum;
+            best = i;
+        }
+        for j in 0..16usize {
+            let v = at8(d, i.saturating_add(j)) as usize;
+            sum = sum.saturating_add(at64(&more, v)).saturating_sub(at64(&less, v));
+        }
+    }
+    if best > from { best } else { p.at.saturating_mul(step) }
+}
+
+/// A cut next to a packed stream keeps off it.
+fn clear(at: usize, noise: &[u8], k: usize) -> usize {
+    if at8(noise, k) != 0 || at8(noise, k.saturating_add(1)) != 0 {
+        return if at > 2 * HEAD { at - HEAD } else { at };
+    }
+    if at8(noise, k.saturating_sub(1)) != 0 { at.saturating_add(TAIL) } else { at }
+}
+
+/// Pieces are packed and restored one after the other, and in each one thread alone begins. So with many threads a cut makes the data smaller but slower. This is how long n bytes take, in
+/// bytes for one thread.
+fn lasts(n: u64, jobs: usize) -> u64 {
+    if n < SPLIT || jobs < 2 {
+        return n;
+    }
+    let first = if n / FIRST < SHORTEST { SHORTEST } else { n / FIRST };
+    let first = if first < LONGEST { first } else { LONGEST };
+    first.saturating_add(n.saturating_sub(first) / jobs as u64)
+}
+
+/// Puts a cut to the others, in order.
+fn insert(cuts: &[usize], at: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut done = false;
+    for &c in cuts {
+        if !done && at < c {
+            out.push(at);
+            done = true;
+        }
+        out.push(c);
+    }
+    if !done {
+        out.push(at);
+    }
+    out
+}
+
+/// Where d is better cut, in order, if so many threads restore each piece.
+pub fn find(d: &[u8], jobs: usize) -> Vec<usize> {
+    let mut cuts: Vec<usize> = Vec::new();
+    if d.len() < EACH || settled::is_text(d) {
+        return cuts;
+    }
+    let mut step: usize = STEP;
+    for _ in 0..40 {
+        if step == 0 || d.len() / step <= STRETCHES {
+            break;
+        }
+        step = step.saturating_mul(2);
+    }
+    if step == 0 {
+        return cuts;
+    }
+    let k = d.len() / step; // what is left over belongs to the last
+    if k > STRETCHES {
+        return cuts;
+    }
+    let t = Tables { own: table(true), all: table(false) };
+    if smooth(&t, d, step, k) {
+        return cuts;
+    }
+    let mut c = Counts { n: vec![0; 256] };
+    for s in 0..k {
+        for b in 0..256usize {
+            let v = at32(&c.n, s.saturating_mul(256).saturating_add(b));
+            c.n.push(v);
+        }
+        let (from, to) = (s.saturating_mul(step), s.saturating_add(1).saturating_mul(256));
+        for i in 0..STEP {
+            let at = to.saturating_add(at8(d, from.saturating_add(i)) as usize);
+            let v = at32(&c.n, at).saturating_add(1);
+            put32(&mut c.n, at, v);
+        }
+    }
+    let ties = ties(d, step, k);
+    let mut noise: Vec<u8> = Vec::new();
+    for s in 0..k {
+        noise.push(if takes(&t, &c, s, s.saturating_add(1), 4096) > 4096 * 8 * 16 / 20 * 19 { 1 } else { 0 });
+    }
+    let n = d.len() as u64;
+    let may = (lasts(n, jobs) / 10).saturating_mul(11);
+    let mut now = lasts(n, jobs);
+    let whole = takes(&t, &c, 0, k, (k as u64).saturating_mul(4096));
+    let mut parts: Vec<Part> = Vec::new();
+    parts.push(split(&t, &c, &ties, &noise, 0, k, whole));
+    let scale = (step / STEP) as u64;
+    // each round makes a cut, or leaves a part alone for good
+    for _ in 0..2 * MOST + 2 {
+        let mut b: usize = 0;
+        for i in 1..parts.len() {
+            if parts[i].saves > parts[b % parts.len()].saves {
+                b = i;
+            }
+        }
+        if b >= parts.len() || parts.len() > MOST {
+            break;
+        }
+        let p = parts[b];
+        if p.at == 0 || p.saves.saturating_mul(scale) <= SURE * 8 * ONE {
+            break;
+        }
+        let left = (p.at.saturating_sub(p.from) as u64).saturating_mul(step as u64);
+        let right = if p.to == k { n.saturating_sub((p.at as u64).saturating_mul(step as u64)) } else { (p.to.saturating_sub(p.at) as u64).saturating_mul(step as u64) };
+        let more = lasts(left, jobs).saturating_add(lasts(right, jobs)).saturating_sub(lasts(left.saturating_add(right), jobs));
+        if now.saturating_add(more) > may {
+            parts[b].saves = 0; // another cut may be cheaper
+            continue;
+        }
+        now = now.saturating_add(more);
+        parts[b] = split(&t, &c, &ties, &noise, p.from, p.at, p.left);
+        parts.push(split(&t, &c, &ties, &noise, p.at, p.to, p.right));
+        let at = clear(border(d, &c, &p, step), &noise, p.at);
+        if 0 < at && at < d.len() {
+            cuts = insert(&cuts, at);
+        }
+        if cuts.len() >= MOST || cuts.len() >= d.len() / EACH {
+            break;
+        }
+    }
+    cuts
+}

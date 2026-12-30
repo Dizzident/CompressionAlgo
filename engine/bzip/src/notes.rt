@@ -1,0 +1,241 @@
+//! The notes about the blocks, for both ways: which ones follow each other, what stands between them, and how each one is packed. Whoever writes them gets back what a reader makes of them.
+
+use choices::Source;
+use lists::at8;
+use mirror::Side;
+use super::block::MOST;
+use super::runs::shorten;
+use super::Parts;
+use wishes::{counted, even, several};
+
+ghost { from Rattle.mirror.specs use Goes };
+
+/// No amount is so large, so each limit refuses it.
+pub const NONE: u64 = 1099511627776;
+
+/// A block, how it is packed, and what stands before it if it is the first of its run, and behind it if it is the last one.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub gap: usize,   // how many bytes stand before it
+    pub size: usize,  // of its text
+    pub kept: usize,  // how many bytes its tables take, if they were kept
+    pub sum: u32,     // of the blocks before the run, which aren't here
+    pub tie: u32,     // which of the rows that are the same it is
+    pub shift: u8,    // how many bits of one more byte stand before it
+    pub over: u8,     // how many bits of its last byte are its own
+    pub longest: u8,  // how many bits its codes may have, or 0 if its tables were kept
+    pub first: bool,
+    pub ends: bool,
+    pub last: bool,   // whether the stream ends behind it
+}
+
+pub const NO_STEP: Step = Step { gap: 0, size: 0, kept: 0, sum: 0, tie: 0, shift: 0, over: 0, longest: 0, first: false, ends: false, last: false };
+
+/// What a packer wants to note about a block. A reader wants nothing.
+#[derive(Clone, Copy)]
+pub struct Wish {
+    pub gap: u64,
+    pub shift: u64,
+    pub level: u64,
+    pub left: u64,
+    pub full: bool,
+    pub size: u64,
+    pub longest: u32,
+    pub kept: u64,
+    pub tie: u64,
+    pub last: bool,
+    pub sum: u64,
+    pub over: u64,
+}
+
+const NO_WISH: Wish = Wish { gap: 0, shift: 0, level: 0, left: 0, full: false, size: 0, longest: 0, kept: 0, tie: 0, last: false, sum: 0, over: 0 };
+
+/// What the notes said so far.
+#[derive(Drop)]
+pub struct Noted {
+    pub steps: Vec<Step>,
+    pub marks: Vec<u16>, // counters: 5 for flags, 4 times 64 for amounts
+    pub now: Step,
+    pub runs: u64,       // how many haven't begun
+    pub left: u64,       // how much text this run still has
+    pub level: u64,      // the size of its blocks, in 100 KB
+    pub known: bool,     // whether its stream begins just before it
+    pub a: usize,        // how much was taken of the rest
+    pub t: usize,        // of the texts
+    pub k: usize,        // of the tables
+    pub fine: bool,
+}
+
+/// A number below 2^33, if there is one.
+fn amount<S: Side>(f: &mut S, t: &mut Vec<u16>, ctx: usize, when: bool, want: u64) -> u64
+    requires { ctx < 4 }
+    ensures { Goes S-Side.writes (specs.amount ctx when t.old) (S-Side.spot f.old) (S-Side.spot f.new) (result, t.new) }
+{
+    if !when {
+        return 0;
+    }
+    let k = several(f, t, 5 + ctx * 64, 6, 4, (64 - want.leading_zeros()) as usize) - 64;
+    if k > 33 {
+        return NONE;
+    }
+    if k == 0 {
+        return 0;
+    }
+    even(f, 1, k as u32 - 1, want)
+}
+
+/// A flag, if there is one.
+fn flag<S: Side>(f: &mut S, t: &mut Vec<u16>, i: usize, when: bool, want: bool) -> bool
+    ensures { Goes S-Side.writes (specs.flag i when t.old) (S-Side.spot f.old) (S-Side.spot f.new) (result, t.new) }
+{
+    if !when {
+        return false;
+    }
+    counted(f, t, i, 4, want)
+}
+
+/// The size of the blocks if a stream begins just before them: `BZh` and a digit are the last ones of `gap` bytes from place a on. Else 0.
+fn fresh(l: &[u8], a: usize, gap: u64, shift: u64) -> u64
+    ensures { result ≡ specs.fresh l.now a gap shift }
+{
+    if shift > 0 || gap < 4 || a > l.len() || gap > (l.len() - a) as u64 {
+        return 0;
+    }
+    let i = a + gap as usize;
+    let level = at8(l, i - 1);
+    if at8(l, i - 4) == 66 && at8(l, i - 3) == 90 && at8(l, i - 2) == 104 && level >= 49 && level <= 57 { level as u64 - 48 } else { 0 }
+}
+
+/// A run begins, if all that fits.
+fn begun(w: &mut Noted, p: &Parts, gap: u64, shift: u64, fresh: u64, told: u64, left: u64)
+    ensures { w.new ≡ specs.begun p.now w.old gap shift fresh told left }
+{
+    let level = if fresh > 0 { fresh } else { told };
+    let more: u64 = if shift > 0 { 1 } else { 0 };
+    if w.runs == 0 || shift > 7 || level < 1 || level > 9 || left == 0 || w.a > p.rest.len() || gap > (p.rest.len() - w.a) as u64 || more > (p.rest.len() - w.a) as u64 - gap
+        || w.t > p.texts.len() || left > (p.texts.len() - w.t) as u64 {
+        w.fine = false;
+        return;
+    }
+    w.runs -= 1;
+    w.left = left;
+    w.level = level;
+    w.known = fresh > 0;
+    w.a += gap as usize + more as usize;
+    w.now.gap = gap as usize;
+    w.now.shift = shift as u8;
+    w.now.first = true;
+}
+
+fn start<S: Side>(f: &mut S, w: &mut Noted, p: &Parts, want: &Wish)
+    ensures { Goes S-Side.writes (specs.start p.now w.old) (S-Side.spot f.old) (S-Side.spot f.new) w.new }
+{
+    let gap = amount(f, &mut w.marks, 0, true, want.gap);
+    let shift = amount(f, &mut w.marks, 3, true, want.shift);
+    let level = fresh(&p.rest, w.a, gap, shift);
+    let told = amount(f, &mut w.marks, 3, level == 0, want.level);
+    let left = amount(f, &mut w.marks, 1, true, want.left);
+    begun(w, p, gap, shift, level, told, left);
+}
+
+/// How much of the text has room in a block.
+fn room(w: &Noted, p: &Parts) -> u64
+    ensures { result ≡ specs.room p.now w.now }
+{
+    if w.t > p.texts.len() || w.left > (p.texts.len() - w.t) as u64 {
+        return 0;
+    }
+    let end = w.t + w.left as usize;
+    shorten(&p.texts[w.t..end], ((w.level % 10) as usize * 100000).saturating_sub(19)).used as u64
+}
+
+/// A block of the run, if all that fits.
+fn blocked(w: &mut Noted, p: &Parts, size: u64, longest: u8, kept: u64, tie: u64)
+    ensures { w.new ≡ specs.blocked p.now w.old size longest kept tie }
+{
+    if size == 0 || size > w.left || w.t > p.texts.len() || size > (p.texts.len() - w.t) as u64 || w.k > p.tables.len() || kept > (p.tables.len() - w.k) as u64 || tie > MOST as u64 {
+        w.fine = false;
+        return;
+    }
+    w.left -= size;
+    w.t += size as usize;
+    w.k += kept as usize;
+    w.now.size = size as usize;
+    w.now.longest = longest;
+    w.now.kept = kept as usize;
+    w.now.tie = tie as u32;
+}
+
+fn block<S: Side>(f: &mut S, w: &mut Noted, p: &Parts, want: &Wish)
+    ensures { Goes S-Side.writes (specs.block p.now w.old) (S-Side.spot f.old) (S-Side.spot f.new) w.new }
+{
+    let full = flag(f, &mut w.marks, 0, true, want.full);
+    let told = amount(f, &mut w.marks, 2, !full, want.size);
+    let usual = flag(f, &mut w.marks, 1, true, want.longest == 17);
+    let other = flag(f, &mut w.marks, 2, !usual, want.longest == 20);
+    let kept = amount(f, &mut w.marks, 2, !usual && !other, want.kept);
+    let tied = flag(f, &mut w.marks, 3, true, want.tie > 0);
+    let tie = amount(f, &mut w.marks, 2, tied, want.tie);
+    let size = if full { room(w, p) } else { told };
+    blocked(w, p, size, if usual { 17 } else if other { 20 } else { 0 }, kept, tie);
+}
+
+/// A run ends, if all that fits.
+fn ended(w: &mut Noted, p: &Parts, last: bool, sum: u64, over: u64)
+    ensures { w.new ≡ specs.ended p.now w.old last sum over }
+{
+    let more: usize = if over > 0 { 1 } else { 0 };
+    if sum >= NONE || over > 7 || w.a > p.rest.len() || more > p.rest.len() - w.a {
+        w.fine = false;
+        return;
+    }
+    w.a += more;
+    w.now.ends = true;
+    w.now.last = last;
+    w.now.sum = (sum % 4294967296) as u32;
+    w.now.over = over as u8;
+}
+
+fn end<S: Side>(f: &mut S, w: &mut Noted, p: &Parts, want: &Wish)
+    ensures { Goes S-Side.writes (specs.end p.now w.old) (S-Side.spot f.old) (S-Side.spot f.new) w.new }
+{
+    let last = flag(f, &mut w.marks, 4, true, want.last);
+    let sum = amount(f, &mut w.marks, 2, last && !w.known, want.sum);
+    let over = amount(f, &mut w.marks, 3, !last, want.over);
+    ended(w, p, last, sum, over);
+}
+
+/// The next block, and what stands before and behind it.
+fn step<S: Side>(f: &mut S, w: &mut Noted, p: &Parts, want: &Wish)
+    ensures { Goes S-Side.writes (specs.step p.now w.old) (S-Side.spot f.old) (S-Side.spot f.new) w.new }
+{
+    if w.left == 0 {
+        start(f, w, p, want);
+    }
+    block(f, w, p, want);
+    if w.left == 0 {
+        end(f, w, p, want);
+    }
+    let now = w.now;
+    w.steps.push(now);
+    w.now = NO_STEP;
+}
+
+/// All of `found` runs, but at most `most` blocks.
+pub fn notes<S: Side>(f: &mut S, p: &Parts, found: u64, most: usize, want: &[Wish]) -> Option<Vec<Step>>
+    ensures { Goes S-Side.writes (specs.notes p.now found most) (S-Side.spot f.old) (S-Side.spot f.new) result }
+{
+    let mut w = Noted { steps: Vec::new(), marks: vec![32768; 261], now: NO_STEP, runs: found, left: 0, level: 0, known: false, a: 0, t: 0, k: 0, fine: true };
+    'notes: for _ in 0..most {
+        if !w.fine || (w.left == 0 && w.runs == 0) {
+            break;
+        }
+        let i = w.steps.len();
+        let wish = if i < want.len() { want[i] } else { NO_WISH };
+        step(f, &mut w, p, &wish);
+    }
+    if !w.fine || w.left > 0 || w.runs > 0 || w.t != p.texts.len() || w.k != p.tables.len() {
+        return None;
+    }
+    Some(w.steps)
+}

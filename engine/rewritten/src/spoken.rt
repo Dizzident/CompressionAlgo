@@ -3,7 +3,7 @@
 
 use blocks::{join, put_number};
 use lists::at64;
-use super::{counted, pays, takes, window, Rewritten};
+use super::{counted, pays, takes, window, Rewritten, Size};
 
 /// A word of up to 24 letters is two numbers, with 5 bits for each letter.
 #[derive(Clone, Copy)]
@@ -204,49 +204,44 @@ fn coded(c: &Codes, k: &Known, d: &[u8]) -> Coded {
     to
 }
 
-/// Eight parts tell whether there are such words at all, and of which list. Then two longer ones are packed both ways.
+/// Whether a tenth of eight parts is in words of a list.
+fn speaks(c: &Codes, k: &Known, d: &[u8]) -> bool {
+    let part = if d.len() < 16384 { d.len() / 8 } else { 2048 };
+    let mut covered: usize = 0;
+    for i in 0..8usize {
+        covered = covered.saturating_add(coded(c, k, window(d, (d.len().saturating_sub(part) / 7).saturating_mul(i), part)).covered);
+    }
+    covered.saturating_mul(10) >= part.saturating_mul(8)
+}
+
+/// Eight parts tell whether there are such words at all. Then two longer ones are packed as they are, and with the codes of each list.
 pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
     if d.len() < 1024 {
         return None;
     }
     let mask = mask(d);
     let c = codes(&mask);
-    let mut best: Option<(bool, usize)> = None;
-    let mut list = known(false);
-    let mut seen: usize = 0;
-    let mut covered: usize = 0;
-    let part = if d.len() < 16384 { d.len() / 8 } else { 2048 };
-    for technical in [false, true] {
-        let k = known(technical);
-        let mut size: usize = 0;
-        let mut good: usize = 0;
-        for i in 0..8usize {
-            let x = coded(&c, &k, window(d, ((d.len() - part) / 7).saturating_mul(i), part));
-            size = size.saturating_add(x.out.len());
-            good = good.saturating_add(x.covered);
-        }
-        seen = part * 8;
-        let less = match best {
-            None => true,
-            Some((_, s)) => size < s,
-        };
-        if less {
-            best = Some((technical, size));
-            covered = good;
-            list = k;
-        }
-    }
-    let technical = match best {
-        None => return None,
-        Some((t, _)) => t,
-    };
-    if covered.saturating_mul(10) < seen {
-        return None;
-    }
     let m = if d.len() < 65536 { d.len() / 2 } else { 32768 };
     let one = window(d, d.len() / 4 - m / 4, m);
     let two = window(d, d.len() / 4 * 3 - m / 2, m);
-    let sure = pays(&takes(&coded(&c, &list, one).out, &coded(&c, &list, two).out), &takes(one, two))?;
+    let mut best: Option<(bool, Known, Size)> = None;
+    for technical in [false, true] {
+        let k = known(technical);
+        if speaks(&c, &k, d) {
+            let size = takes(&coded(&c, &k, one).out, &coded(&c, &k, two).out);
+            let less = match &best {
+                None => true,
+                Some(b) => size.best < b.2.best,
+            };
+            if less {
+                best = Some((technical, k, size));
+            }
+        }
+    }
+    let (technical, list, short) = best?;
+    let plain = takes(one, two);
+    // the codes help more on long texts than on parts of them, so any gain there will do
+    let sure = if short.best < plain.best { true } else { pays(&short, &plain)? };
     let inner = coded(&c, &list, d).out;
     let mut front: Vec<u8> = Vec::new();
     put_number(&mut front, 11);

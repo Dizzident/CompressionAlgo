@@ -1,0 +1,44 @@
+//! What the packer wants of the columns: which look like noise, which column is much like which, and how many records before one is much like it. `records` codes them, with the code that reads them.
+
+use lists::{at64, put64};
+use logs::log2;
+use records::{Way, Wish};
+use super::key::{key, lag};
+
+/// Whether neither the bytes nor what they differ by from the last ones have less than 7.9 bits.
+fn noise(x: &[u8]) -> bool {
+    let mut own: Vec<u64> = vec![0; 256];
+    let mut off: Vec<u64> = vec![0; 256];
+    let mut last: u8 = 0;
+    for &v in x {
+        let (a, b) = (v as usize, v.wrapping_sub(last) as usize);
+        let (x, y) = (at64(&own, a).saturating_add(1), at64(&off, b).saturating_add(1));
+        put64(&mut own, a, x);
+        put64(&mut off, b, y);
+        last = v;
+    }
+    let full = log2(x.len() as u64);
+    let mut bits: (u64, u64) = (0, 0);
+    for i in 0..256usize {
+        let (x, y) = (at64(&own, i), at64(&off, i));
+        bits.0 = bits.0.saturating_add(x.saturating_mul(full.saturating_sub(log2(x))));
+        bits.1 = bits.1.saturating_add(y.saturating_mul(full.saturating_sub(log2(y))));
+    }
+    let most = (x.len() as u64).saturating_mul(517734); // 7.9 bits
+    bits.0 > most && bits.1 > most
+}
+
+/// What to ask of `records::packed`.
+pub fn wish(t: &Way, planes: Vec<Vec<u8>>) -> Wish {
+    let lag = lag(t, &planes, t.built);
+    let (key, partners) = key(t, &planes, t.built);
+    let mut raw: Vec<u8> = Vec::new();
+    for x in &planes {
+        raw.push(if noise(x) { 1 } else { 0 });
+    }
+    let mut with: Vec<u8> = Vec::new();
+    for &by in &partners {
+        with.push((by % 256) as u8);
+    }
+    Wish { planes, raw, with, lag, key }
+}

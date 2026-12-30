@@ -46,6 +46,7 @@ assert decompress(blob) == data
 | `fast/forge.py` | Made-up data of every kind, for finding files that the fast engine doesn't give back |
 | `wide.py`, `wide_list.py` | The fast engine and its rivals on 101 other files, which are never tuned on. `wide.py report` writes the grids of the main README |
 | `video.py` | The fast engine against the lossless modes of video formats. `video.py report` writes the table of the main README |
+| `quiet.py` | For all speeds: repeats a run in which other programs used much of the processor |
 | `port.py`, `fast/both.py` | Compare the Rattle engine with the Python engine, and with the fast engine's decoder of zip-style streams |
 
 ## Predictors

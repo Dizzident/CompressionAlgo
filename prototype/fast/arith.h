@@ -10,6 +10,9 @@
 #include "match.h"
 #define AR_IN static __attribute__((always_inline)) inline
 
+enum { AR_COLS = 128, AR_COPY = 1, AR_SUM = 2, AR_LESS = 3 };
+// A relation that the packer has found and tells: this number is that at place a, or a + b, or a - b. Places from AR_COLS on are those of the last row.
+typedef struct { uint8_t how, a, b; } ArTold;
 enum { AR_RELS = 8, AR_KEYS = 2, AR_BITS = 9, AR_ROW = 8, AR_MOST = 17, AR_LEAST = 2 };
 typedef struct {
     uint64_t last, step, first;                       // the last number here, without its point; what it was more than the one before; and what its row began with
@@ -27,6 +30,12 @@ typedef struct {
     int in, neg, dot, digits, zero, on;               // dot: the digits after the point, or -1; on: the keys by which its place is known
     int at, len, sure, news;                          // what is expected: s[at] comes next, if at < len; news: it isn't just the last one again
     char s[48];
+    int cols, right, stop, nth, along;                // numbers in a row of the table with told relations, or 0; right: they end where the last row's do; what ends a row; numbers
+                                                      // and bytes in this one
+    ArTold told[AR_COLS];
+    uint64_t rows[2 * AR_COLS];                       // this row, and the last that had as many numbers
+    uint8_t decs[2 * AR_COLS];
+    int16_t end[2 * AR_COLS];
 } Arith;
 static const uint64_t AR_TEN[20] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
     1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000, 10000000000000000000u};
@@ -82,6 +91,27 @@ AR_IN void ar_judge(uint8_t *hits, const uint64_t *would, uint64_t v, int may) {
     for (int r = 0; r < AR_RELS; r++) hits[r] = (uint8_t)(may >> r & 1 && would[r] == v ? hits[r] + (hits[r] < 15) : hits[r] / 2);
 #endif
 }
+static void ar_write(Arith *m, uint64_t x, int dec, int least, int spaces) {
+    const int neg = (int64_t)x < 0;
+    uint64_t u = neg ? -x : x;
+    char t[48];
+    int n = 48;
+    for (int i = 0; u || i < least || !i; i++) { if (i == dec && dec) t[--n] = '.'; t[--n] = (char)('0' + u % 10); u /= 10; }
+    if (neg) t[--n] = '-';
+    if (spaces > 0) for (int k = spaces - (48 - n); k > 0 && n > 0; k--) t[--n] = ' ';     // up to where the number has to begin
+    memcpy(m->s, t + n, (size_t)(48 - n));
+    m->len = 48 - n; m->at = 0;
+}
+// By the relation that was told for this place.
+static __attribute__((noinline)) int ar_by_told(Arith *m, int b) {
+    const ArTold t = m->told[m->nth];
+    const int two = t.how != AR_COPY, da = m->decs[t.a], db = two ? m->decs[t.b] : 0, dec = da > db ? da : db;
+    if (dec > AR_MOST) return 0;
+    const uint64_t x = m->rows[t.a] * AR_TEN[dec - da], y = two ? m->rows[t.b] * AR_TEN[dec - db] : 0;
+    ar_write(m, t.how == AR_LESS ? x - y : x + y, dec, dec ? dec + 1 : 0, m->right && b == ' ' ? m->end[AR_COLS + m->nth] - m->along - 1 : 0);
+    m->sure = 1; m->news = 1;                         // 1 is no relation's own: they have to hold AR_LEAST times
+    return 1;
+}
 // A number may begin here: what should it be?
 static __attribute__((noinline)) void ar_expect(Arith *m) {
     int best = 0, from = 0, k0 = 0;
@@ -93,14 +123,9 @@ static __attribute__((noinline)) void ar_expect(Arith *m) {
     }
     if (best < AR_LEAST) return;
     const ArPlace *p = &m->place[k0][m->key[k0] >> (32 - AR_BITS)];
-    const int neg = (int64_t)m->would[k0][from] < 0, dec = p->dec, least = dec ? dec + 1 : p->width;
-    uint64_t u = neg ? -m->would[k0][from] : m->would[k0][from];
-    char t[48];
-    int n = 48;
-    for (int i = 0; u || i < least || !i; i++) { if (i == dec && dec) t[--n] = '.'; t[--n] = (char)('0' + u % 10); u /= 10; }
-    if (neg) t[--n] = '-';
-    memcpy(m->s, t + n, (size_t)(48 - n));
-    m->len = 48 - n; m->at = 0; m->sure = (best > 7 ? 7 : best) | k0 << 4; m->news = m->would[k0][from] != p->last;
+    const int dec = p->dec, least = dec ? dec + 1 : p->width;
+    ar_write(m, m->would[k0][from], dec, least, 0);
+    m->sure = (best > 7 ? 7 : best) | k0 << 4; m->news = m->would[k0][from] != p->last;
 }
 static __attribute__((noinline)) void ar_done(Arith *m) {    // a number has ended: which relations were right?
     const uint64_t v = m->neg ? -m->v : m->v;
@@ -118,8 +143,18 @@ static __attribute__((noinline)) void ar_done(Arith *m) {    // a number has end
     }
     if (!m->n) m->first = v;
     m->row[m->n % AR_ROW] = v; m->dec[m->n % AR_ROW] = (uint8_t)(good ? dec : 255);
+    if (m->cols) {
+        if (m->nth < AR_COLS) { m->rows[m->nth] = v; m->decs[m->nth] = (uint8_t)(good ? dec : 255); m->end[m->nth] = (int16_t)(m->along < 32000 ? m->along : 32000); }
+        m->nth++;
+    }
     m->n++;
     m->in = 0;
+}
+static __attribute__((noinline)) void ar_row(Arith *m) {     // a row has ended
+    if (m->nth == m->cols) {
+        memcpy(m->rows + AR_COLS, m->rows, (size_t)m->cols * sizeof *m->rows); memcpy(m->decs + AR_COLS, m->decs, (size_t)m->cols); memcpy(m->end + AR_COLS, m->end, (size_t)m->cols * sizeof *m->end);
+    }
+    m->nth = 0; m->along = -1;
 }
 static void ar_new(Arith *m) { m->on = 1; m->key[0] = m->key[1] = 1; }     // m: zeroed
 static __attribute__((noinline)) void ar_digit(Arith *m, int b, int before) {
@@ -129,6 +164,7 @@ static __attribute__((noinline)) void ar_digit(Arith *m, int b, int before) {
 }
 // Byte b came; c4: the last four, with it.
 AR_IN void ar_seen(Arith *m, int b, uint32_t c4) {
+    m->along++;
     if (__builtin_expect(m->at < m->len, 0)) {
         if (m->s[m->at] != b) m->len = 0;
         else { m->at++; if (b == '-') { m->sk = ar_hash(m->sk, '-'); return; } }
@@ -140,9 +176,11 @@ AR_IN void ar_seen(Arith *m, int b, uint32_t c4) {
         m->sk = ar_hash(m->sk, '0');
     }
     const int letter = (uint32_t)((b | 32) - 'a') < 26, line = b == '\n';          // after a letter, only the first key counts
+    if (m->cols && b == m->stop) ar_row(m);
     m->n = line ? 0 : m->n; m->sk = line ? 0 : ar_hash(m->sk, (uint32_t)b);
     const uint32_t k0 = m->sk | 1, k1 = ar_hash(m->n * 256 + (c4 & 0xff00) * 256, (uint32_t)b) | 1;
     m->key[0] = k0; m->key[1] = k1; m->on = letter ? 1 : 3; m->len = 0;
+    if (m->nth < m->cols && m->told[m->nth].how && ar_by_told(m, b)) return;
     if ((m->check[0][k0 >> (32 - AR_BITS)] == k0) | (!letter & (m->check[1][k1 >> (32 - AR_BITS)] == k1))) ar_expect(m);
 }
 // The byte that is expected, or 0; and above it, how surely: by how often that relation has held, whether a digit of it has come, and the key.
@@ -164,4 +202,110 @@ static int ar_share(const uint8_t *in, int64_t n) {
     }
     free(m);
     return (int)(right * 1024 / (all + 1));
+}
+
+// Which numbers of a row follow exactly from others, however far apart? A total is the sum of two columns, a balance is the last row's and an amount. To compare all pairs of
+// columns with all others by their values would take too long. So each column is folded to one number first, the sum of value * weight over some rows with weights by chance, modulo
+// 2^64: where a = b + c in all of these rows, it is so for these three numbers too, and hardly ever otherwise. Then pairs are looked up in a table. What is found is checked in all rows.
+typedef struct { uint64_t v; uint8_t dec; int16_t end; } ArNum;
+typedef struct { ArNum *num; int cols, rows, all, dec, right; } ArTable;     // rows * cols numbers; all: the rows there are; dec: the most digits after a point; right: they end where the last row's do
+static uint64_t ar_at(const ArTable *t, int i, int c) { const ArNum *const x = &t->num[i * t->cols + c]; return x->v * (x->dec <= t->dec ? AR_TEN[t->dec - x->dec] : 1); }
+// The rows of a window that have as many numbers as most have. No table: cols is 0. As ar_seen() reads them.
+static ArTable ar_table(const uint8_t *in, int64_t n, int stop) {
+    enum { LOOKED = 1 << 16, ROWS = 400, LEAST = 24 };
+    ArTable t = {0};
+    const int64_t w = n < LOOKED ? n : LOOKED;
+    const uint8_t *p = in + (n - w) / 2, *const to = p + w;
+    if (n > w) { while (p < to && *p != stop) p++; p += p < to; }
+    ArNum *const num = got(malloc((size_t)(w / 2 + 2) * sizeof *num));
+    int32_t *const row = got(malloc((size_t)(w + 2) * sizeof *row));
+    int count[AR_COLS + 1] = {0}, rows = 0, k = 0;
+    // as ar_seen() reads them
+    for (const uint8_t *line = p; p < to; line = p) {
+        const int first = k;
+        for (; p < to && *p != stop; ) {
+            if ((uint8_t)(*p - '0') > 9) { p++; continue; }
+            const int neg = p > line && p[-1] == '-'; uint64_t v = 0; int dot = -1, digits = 0;
+            for (; p < to; p++) {
+                if ((uint8_t)(*p - '0') < 10) { v = v * 10 + (uint64_t)(*p - '0'); digits++; dot += dot >= 0; } else if (*p == '.' && dot < 0) dot = 0; else break;
+            }
+            num[k++] = (ArNum){neg ? -v : v, (uint8_t)(digits > AR_MOST ? 255 : dot < 0 ? 0 : dot), (int16_t)(p - line < 32000 ? p - line : 32000)};
+        }
+        if (p == to) { k = first; break; }                   // it isn't whole
+        p++;
+        if (k - first <= AR_COLS) count[k - first]++;
+        row[rows++] = first;
+    }
+    row[rows] = k;
+    int cols = 0;
+    for (int c = 2; c <= AR_COLS; c++) if (count[c] >= LEAST && count[c] * c > count[cols] * cols) cols = c;
+    if (cols) {
+        int m = 0;                                           // the rows with that many numbers, one after the other
+        for (int i = 0; i < rows && m < ROWS; i++) if (row[i + 1] - row[i] == cols) { memmove(num + m * cols, num + row[i], (size_t)cols * sizeof *num); m++; }
+        int dec = 0, ends = 0;
+        for (int i = 0; i < m * cols; i++) { if (num[i].dec < 10 && num[i].dec > dec) dec = num[i].dec; if (i >= cols) ends += num[i].end == num[i - cols].end; }
+        t = (ArTable){num, cols, m, count[cols], dec, ends * 10 >= (m - 1) * cols * 9};
+    } else free(num);
+    free(row);
+    return t;
+}
+static int ar_find(const ArTable *t, ArTold *told, int *worth) {
+    enum { FOLD = 16, SLOTS = 1024 };
+    const int cols = t->cols, m = t->rows; const ArNum *const num = t->num;
+    int found = 0;
+    *worth = 0;
+    if (cols) {
+        #define AT(i, c) ar_at(t, i, c)
+        int news[AR_COLS];
+        for (int c = 0; c < cols; c++) { news[c] = 0; for (int i = 1; i < m; i++) news[c] += AT(i, c) != AT(i - 1, c); }
+        memset(told, 0, AR_COLS * sizeof *told);
+        for (int g = 0; g < 3; g++) {
+            const int from = 1 + (m - 1 - FOLD) * g / 2;
+            uint64_t sum[2 * AR_COLS], weight = 0x9E3779B97F4A7C15u; int16_t slot[SLOTS];
+            memset(sum, 0, sizeof sum); memset(slot, -1, sizeof slot);
+            for (int i = from; i < from + FOLD; i++) {
+                weight = (weight ^ weight >> 29) * 0xBF58476D1CE4E5B9u | 1;
+                for (int c = 0; c < cols; c++) { sum[c] += weight * AT(i, c); sum[AR_COLS + c] += weight * AT(i - 1, c); }
+            }
+            #define SLOT(x) ((x) * 0x9E3779B97F4A7C15u >> 54)
+            int pool[2 * AR_COLS], q = 0;
+            for (int s = 0; s < 2; s++) for (int c = 0; c < cols; c++) if (news[c] * 4 >= m) {
+                const int a = s * AR_COLS + c; uint64_t h = SLOT(sum[a]); int is = 0;
+                for (; slot[h] >= 0; h = (h + 1) % SLOTS) if (sum[slot[h]] == sum[a]) { is = 1; break; }
+                if (!is) { slot[h] = (int16_t)a; pool[q++] = a; }
+            }
+            for (int c = 0; c < cols; c++) if (!told[c].how && news[c] * 2 >= m) {
+                #define FIND(x, r) { r = -1; for (uint64_t h = SLOT(x); slot[h] >= 0; h = (h + 1) % SLOTS) if (sum[slot[h]] == (x)) { r = slot[h]; break; } if (r >= c && r < AR_COLS) r = -1; }
+                int tries = 0;
+                for (int j = -1; j < q && tries < 4; j++) for (int how = j < 0 ? AR_COPY : AR_SUM; how <= (j < 0 ? AR_COPY : AR_LESS); how++) {
+                    int a, b = 0;
+                    if (j < 0) { FIND(sum[c], a); }
+                    else {
+                        const int x = pool[j]; const uint64_t y = how == AR_SUM ? sum[c] - sum[x] : sum[c] + sum[x];
+                        if (x >= c && x < AR_COLS) continue;
+                        FIND(y, a); b = x;
+                    }
+                    if (a < 0) continue;
+                    // those that ar_would() has need no word
+                    if (how == AR_COPY ? a == AR_COLS + c || a == c - 5 || a == c - 6 : (a == c - 2 && b == c - 1) || (how == AR_SUM && a == c - 1 && b == c - 2)) { tries = 4; break; }
+                    int good = 0;
+                    for (int i = 1; i < m; i++) {
+                        #define OF(z) num[((z) < AR_COLS ? i : i - 1) * cols + (z) % AR_COLS]
+                        #define V(z) ((z) < AR_COLS ? AT(i, z) : AT(i - 1, (z) - AR_COLS))
+                        const uint64_t x = V(a), y = how == AR_COPY ? 0 : V(b);
+                        const int da = OF(a).dec, db = how == AR_COPY ? 0 : OF(b).dec;
+                        good += AT(i, c) == (how == AR_LESS ? x - y : x + y) && num[i * cols + c].dec == (da > db ? da : db);
+                        #undef OF
+                        #undef V
+                    }
+                    tries++;
+                    if (good * 10 >= (m - 1) * 9) { told[c] = (ArTold){(uint8_t)how, (uint8_t)a, (uint8_t)b}; found++; *worth += news[c] * t->all / m; tries = 4; break; }
+                }
+                #undef FIND
+            }
+            #undef SLOT
+        }
+        #undef AT
+    }
+    return found ? cols : 0;
 }

@@ -111,6 +111,22 @@ impl Encoder {
         self.settle(y1, y2);
     }
 
+    /// Codes `bit`, which is all but certainly 1: `rare` of 2^24 is the probability that it isn't. `code_sure` of coder.h.
+    #[inline(always)]
+    pub fn code24(&mut self, bit: bool, rare: u32)
+        requires { rare < 16777216 }
+        ensures out { self.new.out ≡ self.old.out ++ (specs.cut_bit24 self.old.x1 self.old.x2 rare bit).out }
+        ensures lo { self.new.x1 ≡ (specs.cut_bit24 self.old.x1 self.old.x2 rare bit).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bit24 self.old.x1 self.old.x2 rare bit).hi }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x2 - ((x2 - x1) >> 24) * rare as u64 - 1;
+        let y1 = if bit { x1 } else { xmid + 1 };
+        let y2 = if bit { xmid } else { x2 };
+        self.settle(y1, y2);
+    }
+
     /// Codes the lowest n bits of v as `code_bits` does, but with `code16`, which splits the bounds at other places.
     pub fn code_bits16(&mut self, v: u64, n: u32)
         requires { n ≤ 64 }
@@ -364,6 +380,28 @@ impl Decoder {
         let x1 = self.x1;
         let x2 = self.x2;
         let xmid = x1 + ((x2 - x1) >> 16) * p as u64;
+        let bit = self.x <= xmid;
+        let y1 = if bit { x1 } else { xmid + 1 };
+        let y2 = if bit { xmid } else { x2 };
+        self.settle(y1, y2, input);
+        bit
+    }
+
+    /// Decodes a bit that is all but certainly 1: `rare` of 2^24 is the probability that it isn't.
+    #[inline(always)]
+    pub fn code24(&mut self, rare: u32, input: &[u8]) -> bool
+        requires coded { rare < 16777216 }
+        requires window { self.old.x ≡ specs.window (drop (self.old.pos - 8) input.now) }
+        ensures bit { result ≡ specs.read_bit24 self.old.x1 self.old.x2 rare (drop (self.old.pos - 8) input.now) }
+        ensures lo { self.new.x1 ≡ (specs.cut_bit24 self.old.x1 self.old.x2 rare result).lo }
+        ensures hi { self.new.x2 ≡ (specs.cut_bit24 self.old.x1 self.old.x2 rare result).hi }
+        ensures stream { drop (self.new.pos - 8) input.now ≡ drop (4 * (specs.cut_bit24 self.old.x1 self.old.x2 rare result).words) (drop (self.old.pos - 8) input.now) }
+        ensures window { self.new.x ≡ specs.window (drop (self.new.pos - 8) input.now) }
+        ensures moved { self.new.pos ≡ min (self.old.pos + 4 * (specs.cut_bit24 self.old.x1 self.old.x2 rare result).words) specs.FULL }
+    {
+        let x1 = self.x1;
+        let x2 = self.x2;
+        let xmid = x2 - ((x2 - x1) >> 24) * rare as u64 - 1;
         let bit = self.x <= xmid;
         let y1 = if bit { x1 } else { xmid + 1 };
         let y2 = if bit { xmid } else { x2 };

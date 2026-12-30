@@ -2,9 +2,14 @@
 #![total]
 
 //! Packs a whole file: its blocks one after the other, so that only one of them is in memory. What packs the inside of a block is a parameter, and `pack` says that whatever
-//! is written comes back, if each block does. A file of up to 32 MiB is a single block behind "FST5", a longer one is cut into blocks of that size (see `blocks`).
+//! is written comes back, if each block does. A file of up to 64 MiB is a single block behind "FST5", a longer one is cut into blocks of 32 MiB (see `outline`), of which each knows what is
+//! copied from places before it (see `copies`).
 
 use blocks::{check_sum, join, put_four, put_number, Source};
+use copies::gather::{part, view, Part};
+use copies::seek::finder;
+use copies::List;
+use entry::Place;
 use whole::Sink;
 
 ghost { from Rattle.blocks.specs.Writing use put };
@@ -23,8 +28,10 @@ pub trait Filler {
     ghost gives: { Self → ℕ → List ℕ → Option (List ℕ) };
     ghost more: { (it : Self) → specs.Grows (gives it) };
 
-    fn fill(&self, d: &[u8]) -> Filled
-        requires { length d.now ≤ 33554432 }
+    /// If a deflate stream that began in the block before goes on in d, `place` says where. Of each path whose packer wrote what doesn't come back, `refused` gets the number. The data is packed
+    /// in another way then.
+    fn fill(&self, d: &[u8], place: &Place, refused: &mut Vec<u8>) -> Filled
+        requires { length d.now ≤ 67108864 }
         ensures { specs.Good (gives self.now) d.now result.mib result.inside };
 }
 
@@ -37,42 +44,101 @@ pub enum Stop {
     Unwritten,
     /// It has 2^63 bytes or more.
     TooLong,
+    /// The list of the copies of a block doesn't come back or is too long, which never comes up.
+    Lost,
 }
 
-/// How long each block is, but for the last one.
-const EACH: u64 = 33554432;
+/// The longest file that is a single block, which is as long as the format allows.
+const LONE: u64 = 67108864;
 
-/// Packs and writes one block. `sums` and `takes` get its checksum and how much memory it takes.
-fn block<F: Filler, K: Sink>(f: &F, d: &[u8], out: &mut K, sums: &mut Vec<u8>, takes: &mut Vec<u8>) -> bool
-    requires { (1 ≤ length d.now) × (length d.now ≤ 33554432) }
-    ensures { result ≡ true → specs.Added (F-Filler.gives f.now) d.now (K-Sink.bytes out.old) (K-Sink.bytes out.new) sums.old sums.new takes.old takes.new }
+/// How many MiB more a list of so many copies takes: 72 bytes for each.
+fn listed(mib: u32, copies: usize) -> u32
+    ensures { (mib ≤ result) × (mib ≤ 1048576 → result ≤ 1048576) }
 {
-    let b = f.fill(d);
-    let sum = check_sum(d);
-    let mut own: Vec<u8> = Vec::new();
-    put_number(&mut own, d.len() as u64);
-    put_four(&mut own, sum);
+    let more = (copies as u64).saturating_mul(72) / 1048576;
+    let all = (mib as u64).saturating_add(more).saturating_add(if copies > 0 { 1 } else { 0 });
+    if all <= 1048576 { all as u32 } else if mib > 1048576 { mib } else { 1048576 }
+}
+
+/// The list of the copies of a block as it is stored, which is nothing if there are none. `None` if it would be longer than the format allows or didn't come back, and neither ever comes up.
+fn stored(l: &List) -> Option<Vec<u8>>
+    ensures { (v : List ℕ) → result ≡ Some v → specs.Stored l.now v }
+{
+    if l.some.len() < 1 {
+        return Some(Vec::new());
+    }
+    let v = match copies::write(l) {
+        Some(v) => v,
+        None => return None,
+    };
+    if v.len() > 33554432 { None } else { Some(v) }
+}
+
+/// What stands in front of what a block holds, but for its length and checksum, which are in `own`.
+fn heading(size: u64, mib: u32, list: &[u8], span: u64, own: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.heading size mib list.now span own.now }
+{
     let mut head: Vec<u8> = Vec::new();
-    put_number(&mut head, own.len() as u64 + b.inside.len() as u64);
-    put_number(&mut head, b.mib as u64);
-    join(&mut head, &own);
+    put_number(&mut head, size);
+    put_number(&mut head, mib as u64);
+    put_number(&mut head, list.len() as u64);
+    if list.len() > 0 {
+        put_number(&mut head, span);
+        put_four(&mut head, check_sum(list));
+        join(&mut head, list);
+    }
+    join(&mut head, own);
+    head
+}
+
+/// The four numbers of a block for the last checksum.
+fn count(sums: &mut Vec<u8>, sum: u32, mib: u32, list: &[u8], span: u64)
+    ensures { sums.new ≡ sums.old ++ specs.counted sum mib list.now span }
+{
     put_four(sums, sum);
-    put_four(takes, b.mib);
-    out.put(&head) && out.put(&b.inside)
+    put_four(sums, mib);
+    if list.len() > 0 {
+        put_four(sums, (span % 4294967296) as u32);
+        put_four(sums, check_sum(list));
+    } else {
+        put_four(sums, 0);
+        put_four(sums, 0);
+    }
+}
+
+/// Packs and writes the block for the part p of the file, which begins at `from`. `sums` gets its numbers for the last checksum.
+fn block<F: Filler, K: Sink>(f: &F, p: &Part, from: u64, place: &Place, out: &mut K, sums: &mut Vec<u8>, refused: &mut Vec<u8>) -> Result<(), Stop>
+    requires { (length p.now.kept ≤ 33554432) × (from < p.now.end) }
+    ensures ok { result ≡ Ok tt → specs.Added (F-Filler.gives f.now) p.now (p.now.end - from) (K-Sink.bytes out.old) (K-Sink.bytes out.new) sums.old sums.new }
+    ensures why { (result ≢ Err types.Unread) × (result ≢ Err types.TooLong) }
+{
+    let list = match stored(&p.list) {
+        Some(l) => l,
+        None => return Err(Stop::Lost),
+    };
+    let b = f.fill(&p.kept, place, refused);
+    let mib = listed(b.mib, p.list.some.len());
+    let sum = check_sum(&p.kept);
+    let mut own: Vec<u8> = Vec::new();
+    put_number(&mut own, p.kept.len() as u64);
+    put_four(&mut own, sum);
+    let head = heading((own.len() as u64).saturating_add(b.inside.len() as u64), mib, &list, p.end - from, &own);
+    count(sums, sum, mib, &list, p.end - from);
+    if out.put(&head) && out.put(&b.inside) { Ok(()) } else { Err(Stop::Unwritten) }
 }
 
 /// A file that is a single block.
-fn alone<S: Source, F: Filler, K: Sink>(s: &S, f: &F, out: &mut K) -> Result<(), Stop>
-    requires { length (S-Source.bytes s.now) ≤ 33554432 }
+fn alone<S: Source, F: Filler, K: Sink>(s: &S, f: &F, out: &mut K, refused: &mut Vec<u8>) -> Result<(), Stop>
+    requires { length (S-Source.bytes s.now) ≤ 67108864 }
     ensures ok { result ≡ Ok tt → specs.Packed (F-Filler.gives f.now) (S-Source.bytes s.now) (K-Sink.bytes out.old) (K-Sink.bytes out.new) }
     ensures unread { result ≡ Err types.Unread → S-Source.readable s.now ≡ false }
     ensures fits { result ≢ Err types.TooLong }
 {
-    let d = match s.get(0, EACH as usize) {
+    let d = match s.get(0, LONE as usize) {
         Some(d) => d,
         None => return Err(Stop::Unread),
     };
-    let b = f.fill(&d);
+    let b = f.fill(&d, &entry::find(&d), refused);
     let mut head: Vec<u8> = Vec::new();
     head.push(70);
     head.push(83);
@@ -83,45 +149,49 @@ fn alone<S: Source, F: Filler, K: Sink>(s: &S, f: &F, out: &mut K) -> Result<(),
     if out.put(&head) && out.put(&b.inside) { Ok(()) } else { Err(Stop::Unwritten) }
 }
 
-/// Packs a file. Only `Ok` says that all of it is written, and then it comes back.
-pub fn pack<S: Source, F: Filler, K: Sink>(s: &S, f: &F, out: &mut K) -> Result<(), Stop>
+/// Packs a file. Only `Ok` says that all of it is written, and then it comes back. `refused` is as in `Filler::fill`.
+pub fn pack<S: Source, F: Filler, K: Sink>(s: &S, f: &F, out: &mut K, refused: &mut Vec<u8>) -> Result<(), Stop>
     ensures ok { result ≡ Ok tt → specs.Packed (F-Filler.gives f.now) (S-Source.bytes s.now) (K-Sink.bytes out.old) (K-Sink.bytes out.new) }
     ensures unread { result ≡ Err types.Unread → S-Source.readable s.now ≡ false }
     ensures long { result ≡ Err types.TooLong → 9223372036854775808 ≤ length (S-Source.bytes s.now) }
 {
     let n = s.len();
-    if n <= EACH {
-        return alone(s, f, out);
+    if n <= LONE {
+        return alone(s, f, out, refused);
     }
     if n >= 1 << 63 {
         return Err(Stop::TooLong);
     }
-    let count = (n - 1) / EACH + 1;
     let mut head: Vec<u8> = Vec::new();
     head.push(70);
     head.push(83);
     head.push(84);
     head.push(66);
     put_number(&mut head, n);
-    put_number(&mut head, count);
     if !out.put(&head) {
         return Err(Stop::Unwritten);
     }
     let mut sums: Vec<u8> = Vec::new();
-    let mut takes: Vec<u8> = Vec::new();
-    let mut k: u64 = 0;
-    'blocks: while k < count {
-        let d = match s.get(k * EACH, EACH as usize) {
-            Some(d) => d,
+    let mut v = view(n);
+    let mut seeks = finder(n);
+    let mut before: Vec<u8> = Vec::new(); // the last block
+    let mut last = Place { bit: None, text: None }; // and where a stream goes on in it
+    let mut from: u64 = 0;
+    'blocks: while from < n {
+        let p = match part(s, &mut v, &mut seeks, from) {
+            Some(p) => p,
             None => return Err(Stop::Unread),
         };
-        if !block(f, &d, out, &mut sums, &mut takes) {
-            return Err(Stop::Unwritten);
+        let place = entry::enter(&before, &last, &p.kept);
+        if let Err(e) = block(f, &p, from, &place, out, &mut sums, refused) {
+            return Err(e);
         }
-        k += 1;
+        from = p.end;
+        before = p.kept;
+        last = place;
     }
-    join(&mut sums, &takes);
     let mut last: Vec<u8> = Vec::new();
+    last.push(0);
     put_four(&mut last, check_sum(&sums));
     if out.put(&last) { Ok(()) } else { Err(Stop::Unwritten) }
 }

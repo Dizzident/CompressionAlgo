@@ -1,0 +1,278 @@
+//! Takes the records apart into columns, each with one value for every record: `ch_encode` of prototype/fast/chain.h.
+
+use blocks::join;
+use lists::{at16, at8, place, put16, put8};
+use records::{Column, BYTE, DECIDED, STEP, TEXT, WORD};
+use super::build::{window, Built};
+use super::step::stepped;
+
+/// There are at most so many columns.
+const MOST: usize = 508;
+/// A list has at most so many words.
+const WORDS: usize = 255;
+const SLOTS: usize = 1024;
+
+/// All records that are built alike, one behind the other: where each begins, and where the fields begin in it, for each as many as there are fields.
+#[derive(Drop)]
+pub struct Rows {
+    pub v: Vec<u8>,
+    pub at: Vec<usize>,
+    pub fields: Vec<usize>,
+}
+
+/// Where a word stands, and how long it is.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub at: usize,
+    pub len: usize,
+}
+
+/// The columns, their words, which word each word of the deciding column stands for, four planes for each column, and the strings.
+#[derive(Drop)]
+pub struct Table {
+    pub columns: Vec<Column>,
+    pub words: Vec<Vec<Span>>,
+    pub maps: Vec<Vec<u8>>,
+    pub planes: Vec<Vec<u8>>,
+    pub texts: Vec<u8>,
+}
+
+/// Where a word lies that begins at `at`: with `len` bytes, or, if that is 0, with as many as its first byte says.
+fn span(v: &[u8], at: usize, len: usize) -> Span {
+    Span { at, len: if len == 0 { 1 + at8(v, at) as usize } else { len } }
+}
+
+/// For each record, which of the different words it has, and these words, if there are few.
+fn indexed(v: &[u8], at: &[usize], len: usize) -> Option<(Vec<u8>, Vec<Span>)> {
+    let mut slots: Vec<u16> = vec![65535; SLOTS];
+    let mut words: Vec<Span> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    for &from in at {
+        let s = span(v, from, len);
+        let w = window(v, s.at, s.len);
+        let mut h = (s.len % 4294967296) as u32;
+        for &b in w {
+            h = (h ^ b as u32).wrapping_mul(0x01000193);
+        }
+        let mut h = ((h ^ h >> 15) % 1024) as usize;
+        let mut is: Option<usize> = None;
+        for _ in 0..SLOTS {
+            let k = at16(&slots, h) as usize;
+            if k < words.len() {
+                let o = words[k];
+                if o.len == s.len && window(v, o.at, o.len)[..] == w[..] {
+                    is = Some(k);
+                    break;
+                }
+            } else {
+                if words.len() >= WORDS {
+                    return None;
+                }
+                put16(&mut slots, h, (words.len() % 256) as u16);
+                is = Some(words.len());
+                words.push(s);
+                break;
+            }
+            h = h.wrapping_add(1) % 1024;
+        }
+        out.push((is? % 256) as u8);
+    }
+    Some((out, words))
+}
+
+/// Which word of x each word of y stands for, if there is one for each.
+fn decides(y: &[u8], x: &[u8]) -> Option<Vec<u8>> {
+    let mut to: Vec<u16> = vec![256; 256];
+    let mut i: usize = 0;
+    for &k in y {
+        let is = at16(&to, k as usize);
+        let v = at8(x, i) as u16;
+        if is == 256 {
+            put16(&mut to, k as usize, v);
+        } else if is != v {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for &v in &to {
+        out.push(if v < 256 { (v % 256) as u8 } else { 0 });
+    }
+    Some(out)
+}
+
+fn plain(kind: u64, field: usize, len: usize) -> Column {
+    Column { kind, field, len, count: 0, by: 0, step: 0, from: 0 }
+}
+
+/// Adds a column, with one plane.
+fn add(t: &mut Table, c: Column, words: Vec<Span>, map: Vec<u8>, x: Vec<u8>) {
+    t.columns.push(c);
+    t.words.push(words);
+    t.maps.push(map);
+    t.planes.push(x);
+    for _ in 0..3 {
+        t.planes.push(Vec::new());
+    }
+}
+
+/// Adds a column with a word of a list, or none at all if another column decides which word it is.
+fn listed(t: &mut Table, field: usize, len: usize, x: Vec<u8>, words: Vec<Span>) {
+    let mut c = Column { count: words.len(), ..plain(WORD, field, len) };
+    if words.len() > 1 {
+        for j in 0..256usize {
+            if j < t.columns.len() && t.columns[j].kind == WORD && t.columns[j].count >= words.len() {
+                if let Some(map) = decides(window(plane(t, 4 * j), 0, x.len()), &x) {
+                    c.kind = DECIDED;
+                    c.by = j;
+                    add(t, c, words, map, Vec::new());
+                    return;
+                }
+            }
+        }
+    }
+    add(t, c, words, Vec::new(), x);
+}
+
+pub fn plane(t: &Table, i: usize) -> &[u8] {
+    if i < t.planes.len() { &t.planes[i] } else { &[] }
+}
+
+/// Where each record has the byte that is `o` behind the start of a field, or behind its own start for field 0.
+fn places(r: &Rows, count: usize, field: usize, o: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for i in 0..r.at.len() {
+        let inner = if field > 0 { place(&r.fields, i.saturating_mul(count).saturating_add(field - 1)) } else { 0 };
+        out.push(place(&r.at, i).saturating_add(inner).saturating_add(o));
+    }
+    out
+}
+
+/// A field of `n` bytes: runs of bytes that take few values together, and single bytes.
+fn run(t: &mut Table, r: &Rows, count: usize, field: usize, n: usize) -> bool {
+    let mut o: usize = 0;
+    for _ in 0..n {
+        if o >= n {
+            break;
+        }
+        if t.columns.len() >= MOST {
+            return false;
+        }
+        let at = places(r, count, field, o);
+        let mut best: Option<(usize, Vec<u8>, Vec<Span>)> = None;
+        for len in 2..n.saturating_sub(o).saturating_add(1) {
+            match indexed(&r.v, &at, len) {
+                None => break,
+                Some((x, words)) => best = Some((len, x, words)),
+            }
+        }
+        match best {
+            Some((len, x, words)) => {
+                listed(t, field, len, x, words);
+                o = o.saturating_add(len);
+            }
+            None => {
+                let mut x: Vec<u8> = Vec::new();
+                for &p in &at {
+                    x.push(at8(&r.v, p));
+                }
+                add(t, plain(BYTE, field, 1), Vec::new(), Vec::new(), x);
+                o = o.saturating_add(1);
+            }
+        }
+    }
+    true
+}
+
+/// A field that is a string.
+fn string(t: &mut Table, r: &Rows, count: usize, field: usize) -> bool {
+    if t.columns.len() >= MOST {
+        return false;
+    }
+    let at = places(r, count, field, 0);
+    if let Some((x, words)) = indexed(&r.v, &at, 0) {
+        listed(t, field, 0, x, words);
+        return true;
+    }
+    for &p in &at {
+        let s = span(&r.v, p, 0);
+        join(&mut t.texts, window(&r.v, s.at, s.len));
+    }
+    add(t, plain(TEXT, field, 0), Vec::new(), Vec::new(), Vec::new());
+    true
+}
+
+fn is_byte(t: &Table, j: usize, field: usize) -> bool {
+    j < t.columns.len() && t.columns[j].kind == BYTE && t.columns[j].field == field
+}
+
+/// The same table, where four bytes that are a number on a hidden step are one column.
+fn with_steps(t: Table, n: usize) -> Table {
+    let mut out = Table { columns: Vec::new(), words: Vec::new(), maps: Vec::new(), planes: Vec::new(), texts: Vec::new() };
+    let mut to: Vec<usize> = Vec::new(); // where each column is now
+    let mut skip: usize = 0;
+    for j in 0..t.columns.len() {
+        to.push(out.columns.len());
+        if skip > 0 || j >= t.columns.len() {
+            skip = skip.saturating_sub(1);
+            continue;
+        }
+        let c = t.columns[j];
+        let at = j.saturating_mul(4);
+        if is_byte(&t, j, c.field) && is_byte(&t, j.saturating_add(1), c.field) && is_byte(&t, j.saturating_add(2), c.field) && is_byte(&t, j.saturating_add(3), c.field) {
+            if let Some(s) = stepped([plane(&t, at), plane(&t, at.saturating_add(4)), plane(&t, at.saturating_add(8)), plane(&t, at.saturating_add(12))], n) {
+                out.columns.push(Column { step: s.step, from: s.from, ..plain(STEP, c.field, 4) });
+                out.words.push(Vec::new());
+                out.maps.push(Vec::new());
+                for x in s.planes {
+                    out.planes.push(x);
+                }
+                skip = 3;
+                continue;
+            }
+        }
+        let words = if j < t.words.len() { t.words[j].to_vec() } else { Vec::new() };
+        let map = if j < t.maps.len() { t.maps[j].to_vec() } else { Vec::new() };
+        let c = if c.kind == DECIDED { Column { by: place(&to, c.by), ..c } } else { c };
+        add(&mut out, c, words, map, plane(&t, at).to_vec());
+    }
+    let Table { texts, .. } = t;
+    out.texts = texts;
+    out
+}
+
+/// The columns of all records, if there aren't too many.
+pub fn table(b: &Built, r: &Rows) -> Option<Table> {
+    let mut t = Table { columns: Vec::new(), words: Vec::new(), maps: Vec::new(), planes: Vec::new(), texts: Vec::new() };
+    let count = b.fields.len();
+    if !run(&mut t, r, count, 0, b.head.before) {
+        return None;
+    }
+    let mut field: usize = 0;
+    for &f in &b.fields {
+        field = field.saturating_add(1);
+        let ok = if f == 0 { string(&mut t, r, count, field) } else { run(&mut t, r, count, field, f as usize) };
+        if !ok {
+            return None;
+        }
+    }
+    Some(with_steps(t, r.at.len()))
+}
+
+/// The words of all lists one behind the other, and what decides them.
+pub fn all_words(t: &Table, v: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for j in 0..t.columns.len() {
+        if j >= t.words.len() || j >= t.maps.len() || j >= t.columns.len() {
+            break;
+        }
+        for s in &t.words[j] {
+            join(&mut out, window(v, s.at, s.len));
+        }
+        let c = t.columns[j];
+        if c.kind == DECIDED && c.by < t.columns.len() {
+            join(&mut out, window(&t.maps[j], 0, t.columns[c.by].count));
+        }
+    }
+    out
+}

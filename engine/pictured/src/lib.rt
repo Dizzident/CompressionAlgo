@@ -12,7 +12,8 @@ pub use shapes::{find, takes};
 
 use blocks::{join, put_number};
 use grid::{channel, shape};
-use lists::{at32, at8};
+use hidden::hidden;
+use lists::at8;
 use planes::{packed, plane, set_of, Plane, Wish};
 
 /// A stream behind its length.
@@ -48,75 +49,100 @@ pub fn around(d: &[u8], s: &Shape) -> Vec<u8> {
     out
 }
 
-/// Samples of one channel, and between which values they are.
-#[derive(Drop)]
-struct Channel {
-    vals: Vec<u32>,
-    least: u32,
-    most: u32,
-}
-
 /// The samples of channel c.
-fn samples(d: &[u8], s: &Shape, c: usize) -> Channel {
+fn samples(d: &[u8], s: &Shape, c: usize) -> Vec<u32> {
     let all = s.w.saturating_mul(s.rows);
     let step = s.count.saturating_mul(s.wide);
     let mut vals: Vec<u32> = Vec::with_capacity(all);
     let mut at = c.saturating_mul(s.wide).saturating_add(s.head);
-    let mut least: u32 = 65535;
-    let mut most: u32 = 0;
     for _ in 0..all {
-        let v = at8(d, at) as u32 + if s.wide > 1 { at8(d, at.saturating_add(1)) as u32 * 256 } else { 0 };
-        least = if v < least { v } else { least };
-        most = if v > most { v } else { most };
-        vals.push(v);
+        vals.push(at8(d, at) as u32 + if s.wide > 1 { at8(d, at.saturating_add(1)) as u32 * 256 } else { 0 });
         at = at.saturating_add(step);
     }
-    if all == 0 {
-        least = 0;
-    }
-    Channel { vals, least, most }
+    vals
 }
 
-/// Takes the least one off all of them, so that they are from 0 on.
-fn lowered(c: &mut Channel) {
-    for i in 0..c.vals.len() {
-        if i < c.vals.len() {
-            c.vals[i] = c.vals[i].wrapping_sub(c.least);
+/// Takes the least one off all of them, so that they are from 0 on. Returns it, and how far the largest one is above it.
+fn lowered(vals: &mut Vec<u32>) -> (u32, u32) {
+    let mut least: u32 = 4294967295;
+    let mut most: u32 = 0;
+    for &v in vals.iter() {
+        least = if v < least { v } else { least };
+        most = if v > most { v } else { most };
+    }
+    if least > most {
+        return (0, 0);
+    }
+    for i in 0..vals.len() {
+        if i < vals.len() {
+            vals[i] = vals[i].wrapping_sub(least);
         }
     }
+    (least, most - least)
 }
 
-/// The rows of a picture as `grid` reads them, in one band.
-fn rows(d: &[u8], s: &Shape) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    if s.w == 0 || s.w > 32768 || s.rows > 1073741824 || s.count > 4 {
-        return out;
+/// A number with a sign as one without.
+fn folded(v: i64) -> u64 {
+    if v < 0 { v.unsigned_abs().wrapping_mul(2).wrapping_sub(1) } else { v.unsigned_abs().wrapping_mul(2) }
+}
+
+/// Planes as `grid` reads them, in one band. `lows` says what the samples are above of.
+fn coded(out: &mut Vec<u8>, all: Vec<Vec<u32>>, lows: &[i64], w: usize, rows: usize) {
+    if w == 0 || w > 32768 || rows > 1073741824 {
+        return;
     }
     let mut planes: Vec<Plane> = Vec::new();
     let mut vals: Vec<Vec<u32>> = Vec::new();
-    for k in 0..s.count {
-        let mut c = samples(d, s, channel(s.count, k));
-        lowered(&mut c);
-        // both with a sign
-        put_number(&mut out, c.least as u64 * 2);
-        put_number(&mut out, c.most as u64 * 2);
-        let high = c.most.saturating_sub(c.least);
-        planes.push(plane((c.least % 65536) as i64, high % 65536, s.w as u64 * s.rows as u64));
-        vals.push(c.vals);
+    let mut k: usize = 0;
+    for mut v in all {
+        let (least, high) = lowered(&mut v);
+        let low = if k < lows.len() { lows[k] } else { 0 };
+        let least = low.saturating_add(least as i64);
+        put_number(out, folded(least));
+        put_number(out, folded(least.saturating_add(high as i64)));
+        let least = if least < -262144 || least > 262144 { 0 } else { least };
+        planes.push(plane(least, high % 65536, w as u64 * rows as u64));
+        vals.push(v);
+        k = k.saturating_add(1);
     }
-    let set = set_of(s.w);
+    let set = set_of(w);
     let mut weights: Vec<Vec<u32>> = Vec::new();
-    for k in 0..s.count {
-        weights.push(weigh::weights(&vals, k, s.w, s.rows, set));
+    for k in 0..vals.len() {
+        weights.push(weigh::weights(&vals, k, w, rows, set));
     }
     let mut wishes: Vec<Wish> = Vec::new();
     let mut from = weights.into_iter();
     for v in vals {
         wishes.push(Wish { vals: v, weights: match from.next() { Some(w) => w, None => Vec::new() } });
     }
-    let (stream, _) = packed(planes, s.w, s.rows, &wishes);
-    put_stream(&mut out, &stream);
+    let (stream, _) = packed(planes, w, rows, &wishes);
+    put_stream(out, &stream);
+}
+
+/// The rows of a picture.
+fn rows(d: &[u8], s: &Shape) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut all: Vec<Vec<u32>> = Vec::new();
+    for k in 0..s.count {
+        all.push(samples(d, s, channel(s.count, k)));
+    }
+    coded(&mut out, all, &[], s.w, s.rows);
     out
+}
+
+/// The rows as hidden planes, if there are any.
+fn below(d: &[u8], s: &Shape) -> Option<Vec<u8>> {
+    let end = body(s).saturating_add(s.head);
+    if s.count != 3 || s.wide != 1 || s.head > end || end > d.len() {
+        return None;
+    }
+    let h = hidden(&d[s.head..end], s.w)?;
+    let mut out = h.front;
+    for set in h.sets {
+        coded(&mut out, set.planes, &set.lows, set.w, set.rows);
+    }
+    put_stream(&mut out, &h.rest);
+    Some(out)
 }
 
 /// A picture. `edges` is what the bytes around its rows are packed to.
@@ -128,9 +154,13 @@ pub fn write(d: &[u8], s: &Shape, edges: &[u8]) -> Vec<u8> {
     put_number(&mut out, 1); // bands behind the first one: with 1, there are none
     put_number(&mut out, s.head as u64);
     join(&mut out, edges);
+    let deep = below(d, s);
     if s.count == 3 && s.wide == 1 {
-        put_number(&mut out, 0); // no hidden planes
+        put_number(&mut out, if deep.is_some() { 1 } else { 0 });
     }
-    join(&mut out, &rows(d, s));
+    match deep {
+        Some(r) => join(&mut out, &r),
+        None => join(&mut out, &rows(d, s)),
+    }
     out
 }

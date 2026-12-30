@@ -1,0 +1,36 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `bzip_trial CASES OUT` restores the data in CASES. Each has in front how many bytes it gives, how many runs of blocks there are, how many bytes the notes, the rest, the texts and the tables have, and
+//! how much room there is in units of 1024 bytes, in 4 bytes each. OUT gets a byte 1 and the bytes for each, or a byte 0 if it's refused.
+
+use std::env;
+use std::fs;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize | (d[i + 1] as usize) << 8 | (d[i + 2] as usize) << 16 | (d[i + 3] as usize) << 24
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let d = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < d.len() {
+        let (n, found, room) = (four(&d, i), four(&d, i + 4), four(&d, i + 24) as u64 * 1024);
+        let (a, b, c, e) = (four(&d, i + 8), four(&d, i + 12), four(&d, i + 16), four(&d, i + 20));
+        let at = i + 28;
+        let notes = d[at..at + a].to_vec();
+        let at = at + a;
+        let p = bzip::Parts { rest: d[at..at + b].to_vec(), texts: d[at + b..at + b + c].to_vec(), tables: d[at + b + c..at + b + c + e].to_vec() };
+        match bzip::restore(&notes, found as u64, &p, n, room) {
+            None => out.push(0),
+            Some(x) => {
+                out.push(1);
+                out.extend_from_slice(&x);
+            }
+        }
+        i = at + b + c + e;
+    }
+    fs::write(&args[2], &out).unwrap();
+}

@@ -3,7 +3,7 @@
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Numbers.Int use signed, unsigned
 from Rattle.samples.specs use
-    after, after-less, asks, asks-below, before, blank, coded_by, column, empty, follow, get, headed, left, lined, looked, few, now, numbers, numbers_of, ready, segment, w16, weightier, weights, word
+    after, after-less, asks, asks-below, before, blank, coded_by, column, dulled, empty, follow, fronted, get, headed, hears, left, lined, lined_behind, looked, few, now, numbers, numbers_of, ready, segment, w16, weightier, weights, wide, word
 from Rattle.samples.specs.Tables use AllFit, all-back, bits_of_all, dealt, looked-ask, looked-length, looked-numbers, numbers-get, numbers-length, numbers-set
 from Rattle.samples.specs.Wrapping use Fits, Width
 from Rattle.samples.types use Ask, Below, Beyond, Column, Done, Minus, More, Same, Table, Weights
@@ -160,6 +160,50 @@ laden-numbers (w ∷ ws) l i =
     let h = laden-numbers ws (weightier l i w) (follow i (length l)) in
     (h.0 ∙ numbers-set l i c ∙ ap (set (numbers l) i) (sym (numbers-get l i)) ∙ set-get_or (numbers l) i [], h.1 ∙ length-set l i c)
 
+-- ---- the bits that the filters leave out
+
+abbrev pub AllBelow : List ℕ → Type 0
+AllBelow [] = ⊤
+AllBelow (x ∷ ls) = (x < 32) × AllBelow ls
+
+-- What stands in front for n columns of numbers with m values: a byte for each, or nothing.
+abbrev pub Dull : ℕ → ℕ → List ℕ → Type 0
+Dull m n ls = cond (wide m) ((length ls ≡ n) × AllBelow ls) (ls ≡ [])
+
+abbrev pub dull : List Column → ℕ → List ℕ → List Column
+dull l i [] = l
+dull l i (x ∷ ls) = dull (set l i (record (column l i) { low = x })) (suc i) ls
+
+dulled-back : (ls : List ℕ) (l : List Column) (i : ℕ) (d : List ℕ) → AllBelow ls → dulled (length ls) l i (ls ++ d) ≡ Some (dull l i ls, d)
+unfolding dulled
+dulled-back [] l i d h = refl
+dulled-back (x ∷ ls) l i d h =
+    let next = set l i (record (column l i) { low = x }) in
+    ap (λ b. cond b (dulled (length ls) next (suc i) (ls ++ d)) None) ((ltb-eq-true_iff x 32).1 h.0) ∙ dulled-back ls next (suc i) d h.1
+
+-- They change no number either.
+dull-numbers : (ls : List ℕ) (l : List Column) (i : ℕ) → (numbers (dull l i ls) ≡ numbers l) × (length (dull l i ls) ≡ length l)
+dull-numbers [] l i = (refl, refl)
+dull-numbers (x ∷ ls) l i =
+    let c = record (column l i) { low = x } in
+    let h = dull-numbers ls (set l i c) (suc i) in
+    (h.0 ∙ numbers-set l i c ∙ ap (set (numbers l) i) (sym (numbers-get l i)) ∙ set-get_or (numbers l) i [], h.1 ∙ length-set l i c)
+
+fronted-back : (m : ℕ) (l : List Column) (ls d : List ℕ) → Dull m (length l) ls → fronted m l (ls ++ d) ≡ Some (dull l 0 ls, d)
+unfolding fronted
+fronted-back m l ls d = go (wide m)
+  where
+    go : (b : Bool) → cond b ((length ls ≡ length l) × AllBelow ls) (ls ≡ []) → cond b (dulled (length l) l 0 (ls ++ d)) (Some (l, ls ++ d)) ≡ Some (dull l 0 ls, d)
+    go true h = ap (λ k. dulled k l 0 (ls ++ d)) (sym h.0) ∙ dulled-back ls l 0 d h.1
+    go false h = ap (λ k. Some (l, k ++ d)) h ∙ ap (λ k. Some (dull l 0 k, d)) (sym h)
+
+dull-few : (m n : ℕ) (ls : List ℕ) → Dull m n ls → length ls ≤ n
+dull-few m n ls = go (wide m)
+  where
+    go : (b : Bool) → cond b ((length ls ≡ n) × AllBelow ls) (ls ≡ []) → length ls ≤ n
+    go true h = omega h.0
+    go false h = subst (λ ls. length ls ≤ n) (sym h) omega
+
 -- ---- the order of the numbers
 
 -- Row t.
@@ -284,33 +328,36 @@ unfolding replicate
 firsts-none [] = refl
 firsts-none (x ∷ l) = ap (λ r. [] ∷ r) (firsts-none l)
 
--- What the packer writes: the weights, and then the numbers row by row.
-unfoldable pub coded : ℕ → ℕ → List Weights → List (List ℤ) → List ℕ
-coded m rows ws l =
-    let it = ready m (rows * length l) (laden (blank (length l)) 0 ws) in
-    heads_bytes ws ++ written asks after it (bits_of_all it (rows_from l 0 rows))
+-- What the packer writes: how many bits the filters leave out, the weights, and then the numbers row by row.
+unfoldable pub coded : ℕ → ℕ → List ℕ → List Weights → List (List ℤ) → List ℕ
+coded m rows ls ws l =
+    let it = ready m (rows * length l) (laden (dull (blank (length l)) 0 ls) 0 ws) in
+    ls ++ (heads_bytes ws ++ written asks after it (bits_of_all it (rows_from l 0 rows)))
 
--- The columns `x ∷ l`, `rows` numbers each, come back, whatever weights were chosen for them.
-pub segment-back : (order m rows : ℕ) (ws : List Weights) (x : List ℤ) (l : List (List ℤ)) → Width m → m ≤ 4611686018427387904 →
+-- The columns `x ∷ l`, `rows` numbers each, come back, whatever weights were chosen for them, and whatever the filters leave out.
+pub segment-back : (order m rows : ℕ) (ls : List ℕ) (ws : List Weights) (x : List ℤ) (l : List (List ℤ)) → Width m → m ≤ 4611686018427387904 → Dull m (length (x ∷ l)) ls →
     AllLong rows (x ∷ l) → Each m (x ∷ l) → AllWeighed order (length (x ∷ l)) 0 ws → length ws ≡ (rows + 4095) / 4096 * length (x ∷ l) →
-    segment (length (x ∷ l)) order m rows (coded m rows ws (x ∷ l)) ≡ Some (x ∷ l)
+    segment (length (x ∷ l)) order m rows (coded m rows ls ws (x ∷ l)) ≡ Some (x ∷ l)
 unfolding coded looked ready segment
-segment-back order m rows ws x l w few long fits weighed count =
+segment-back order m rows ls ws x l w few seen long fits weighed count =
     let all = x ∷ l in
     let c = length all in
-    let columns = laden (blank c) 0 ws in
+    let plain = dull (blank c) 0 ls in
+    let columns = laden plain 0 ws in
     let xs = rows_from all 0 rows in
-    let t : Table = record { columns = columns; m = m; filters = leb m 65536; col = 0; left = rows * c } in
+    let t : Table = record { columns = columns; m = m; filters = hears m columns; col = 0; left = rows * c } in
     let it = looked t in
     let bs = bits_of_all it xs in
     let stream = written asks after it bs in
-    let same = laden-numbers ws (blank c) 0 in
-    let inside : 0 < length columns = omega (same.1, (blank-numbers c).0) in
+    let same = laden-numbers ws plain 0 in
+    let lowered_numbers = dull-numbers ls (blank c) 0 in
+    let inside : 0 < length columns = omega (same.1, lowered_numbers.1, (blank-numbers c).0) in
     let h =
           all-back xs it w few (fit-rows m rows 0 rows all fits long omega) (sym (rows-length all 0 rows)) (omega (looked-length t, inside)) (looked-ask t inside) in
-    let start : numbers it.columns ≡ firsts all 0 = looked-numbers t ∙ same.0 ∙ (blank-numbers c).1 ∙ sym (firsts-none all) in
-    let head' : lined order ((rows + 4095) / 4096 * c) (blank c) 0 (heads_bytes ws ++ stream) ≡ Some (columns, stream) =
-          ap (λ k. lined order k (blank c) 0 (heads_bytes ws ++ stream)) (sym count) ∙ lined-back order c ws (blank c) 0 stream (blank-numbers c).0 weighed in
+    let start : numbers it.columns ≡ firsts all 0 = looked-numbers t ∙ same.0 ∙ lowered_numbers.0 ∙ (blank-numbers c).1 ∙ sym (firsts-none all) in
+    let head' : lined_behind order ((rows + 4095) / 4096 * c) (fronted m (blank c) (ls ++ (heads_bytes ws ++ stream))) ≡ Some (columns, stream) =
+          ap (lined_behind order ((rows + 4095) / 4096 * c)) (fronted-back m (blank c) ls (heads_bytes ws ++ stream) (subst (λ n. Dull m n ls) (sym (blank-numbers c).0) seen))
+            ∙ ap (λ k. lined order k plain 0 (heads_bytes ws ++ stream)) (sym count) ∙ lined-back order c ws plain 0 stream (lowered_numbers.1 ∙ (blank-numbers c).0) weighed in
     ap (coded_by m (rows * c)) head' ∙ ap numbers_of (there_and_back asks after bs it (left it) h.0 (asked-length asks after left after-less bs it h.0))
       ∙ ap Some (h.1 ∙ ap (λ ls. dealt 0 ls xs) start ∙ deal-rows rows 0 x l rows omega long ∙ firsts-all rows all long)
 
@@ -354,23 +401,27 @@ heads-length order n i (w ∷ ws) h =
         go false l = omega (e.1 ∙ ap (λ b. cond b i 15) l)
 
 -- It has room for the weights, and takes at most so many bytes.
-pub coded-length : (order m rows : ℕ) (ws : List Weights) (x : List ℤ) (l : List (List ℤ)) → Width m → m ≤ 4611686018427387904 →
+pub coded-length : (order m rows : ℕ) (ls : List ℕ) (ws : List Weights) (x : List ℤ) (l : List (List ℤ)) → Width m → m ≤ 4611686018427387904 → Dull m (length (x ∷ l)) ls →
     AllLong rows (x ∷ l) → Each m (x ∷ l) → AllWeighed order (length (x ∷ l)) 0 ws →
-    ((1 + 2 * order) * length ws ≤ length (coded m rows ws (x ∷ l))) × (length (coded m rows ws (x ∷ l)) ≤ (31 + 2 * order) * length ws + 1064 * (rows * length (x ∷ l)) + 8)
+    ((1 + 2 * order) * length ws ≤ length (coded m rows ls ws (x ∷ l))) × (length (coded m rows ls ws (x ∷ l)) ≤ length (x ∷ l) + (31 + 2 * order) * length ws + 1064 * (rows * length (x ∷ l)) + 8)
 unfolding coded looked ready
-coded-length order m rows ws x l w few long fits weighed =
+coded-length order m rows ls ws x l w few seen long fits weighed =
     let all = x ∷ l in
     let c = length all in
-    let columns = laden (blank c) 0 ws in
+    let plain = dull (blank c) 0 ls in
+    let columns = laden plain 0 ws in
     let xs = rows_from all 0 rows in
-    let t : Table = record { columns = columns; m = m; filters = leb m 65536; col = 0; left = rows * c } in
+    let t : Table = record { columns = columns; m = m; filters = hears m columns; col = 0; left = rows * c } in
     let it = looked t in
     let bs = bits_of_all it xs in
-    let same = laden-numbers ws (blank c) 0 in
-    let inside : 0 < length columns = omega (same.1, (blank-numbers c).0) in
+    let same = laden-numbers ws plain 0 in
+    let lowered_numbers = dull-numbers ls (blank c) 0 in
+    let inside : 0 < length columns = omega (same.1, lowered_numbers.1, (blank-numbers c).0) in
     let h =
           all-back xs it w few (fit-rows m rows 0 rows all fits long omega) (sym (rows-length all 0 rows)) (omega (looked-length t, inside)) (looked-ask t inside) in
     let heads = heads-length order c 0 ws weighed in
     let all_bits : length bs ≤ rows * c * 133 = omega (asked-length asks after left after-less bs it h.0, left-most it) in
-    let size = length-append (heads_bytes ws) (written asks after it bs) in
-    (omega (size, heads.0), omega (size, heads.1, all_bits, write-short asks after bs it 0 FULL full-range h.0))
+    let size : length (coded m rows ls ws all) ≡ length ls + (length (heads_bytes ws) + length (written asks after it bs)) =
+          length-append ls (heads_bytes ws ++ written asks after it bs) ∙ ap (λ n. length ls + n) (length-append (heads_bytes ws) (written asks after it bs)) in
+    let front = dull-few m c ls seen in
+    (omega (size, heads.0), omega (size, front, heads.1, all_bits, write-short asks after bs it 0 FULL full-range h.0))

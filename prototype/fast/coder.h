@@ -130,6 +130,25 @@ static inline int code(Coder *c, int bit, int p) {
     c->x2 = hi;
     return bit;
 }
+// The same for a bit that is all but certainly 1: `rare` of 2^24 is the probability that it is not
+static inline int code_sure(Coder *c, int bit, uint32_t rare) {
+    const uint64_t x1 = c->x1, x2 = c->x2, xmid = x2 - ((x2 - x1) >> 24) * rare - 1;       // less 1, since the bounds may be closer than 2^24, and then there would be no room for a 0
+    uint64_t lo, hi;
+    if (c->dec) {
+        // Two ways, which the empty asm keeps apart. Most bits are likely ones, and then what follows starts before this one is known. Without
+        // the jump all of it would wait: unpacking took 10% longer, and up to 60% for chained records and pictures.
+        if (c->x <= xmid) { __asm__ volatile(""); bit = 1; lo = x1; hi = xmid; } else { __asm__ volatile(""); bit = 0; lo = xmid + 1; hi = x2; }
+    } else { lo = bit ? x1 : xmid + 1; hi = bit ? xmid : x2; }        // here the bit is known, so no jump, which could be mispredicted
+    while (__builtin_expect((lo ^ hi) >> 32 == 0, 0)) {
+        if (c->dec) c->x = c->x << 32 | coder_read(c);
+        else coder_write(c, (uint32_t)(hi >> 32));
+        lo <<= 32;
+        hi = hi << 32 | 0xffffffffu;
+    }
+    c->x1 = lo;
+    c->x2 = hi;
+    return bit;
+}
 
 // Codes 8 bits of which nothing is known, at once: a 256th of the range is each value's. When decoding, `byte` is ignored.
 static inline int code_byte(Coder *c, int byte) {

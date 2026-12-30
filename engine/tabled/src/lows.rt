@@ -1,0 +1,173 @@
+//! The lowest bits of the words in a column, where nearly all of them have the same ones, as sound of 24 bits in words of 32 has. They are sent once, and the few other words as they are.
+
+use lists::at64;
+use super::Plan;
+
+/// Rows that are looked at first, in so many places, and so many of them in each.
+const PLACES: usize = 32;
+const EACH: usize = 32;
+/// One word of so many may have other bits.
+const RARE: usize = 128;
+
+/// How many of the lowest bits are the usual ones, and what they are.
+#[derive(Clone, Copy)]
+pub struct Low {
+    pub z: usize,
+    pub is: u64,
+}
+
+/// How many of the lowest bits of v are those of `usual`, at most 63.
+#[inline(always)]
+fn right(v: i64, usual: u64) -> usize
+    ensures { result ≤ 63 }
+{
+    let other = v.cast_unsigned() ^ usual | 9223372036854775808;
+    (other.trailing_zeros() % 64) as usize
+}
+
+fn number(x: &[i64], t: usize) -> u64 {
+    if t < x.len() { x[t].cast_unsigned() } else { 0 }
+}
+
+/// Each bit as three or more of these five numbers have it.
+fn vote(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let one = a ^ b ^ c;
+    let two = a & b | c & (a ^ b);
+    let odd = one ^ d ^ e;
+    let more = one & d | e & (one ^ d);
+    two & more | odd & (two | more)
+}
+
+/// How many bits, at most `most`, nearly all words have right, where `many` says how many words have so many right.
+fn nearly(many: &[u64], most: usize, words: usize) -> usize
+    requires { most ≤ 64 }
+    ensures { result ≤ most }
+{
+    let mut k: usize = 0;
+    let mut wrong: u64 = 0;
+    'nearly: while k < most {
+        wrong = wrong.saturating_add(at64(many, k));
+        if wrong > (words / RARE) as u64 {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// Counts how many words from row `from` on have so many bits right.
+fn count(many: &mut Vec<u64>, x: &[i64], from: usize, to: usize, usual: u64) {
+    for t in from..to {
+        let k = right(number(x, t).cast_signed(), usual);
+        if k < many.len() {
+            many[k] = many[k].saturating_add(1);
+        }
+    }
+}
+
+/// The usual bits of the words of w bytes in a column.
+fn usual(x: &[i64], w: usize) -> Low
+    ensures { result.z ≤ 8 * w }
+{
+    let rows = x.len();
+    if rows < 2 * EACH || w < 2 || w > 4 {
+        return Low { z: 0, is: 0 };
+    }
+    let is = vote(number(x, rows / 6), number(x, rows / 3), number(x, rows / 2), number(x, rows / 3 * 2), number(x, rows / 6 * 5));
+    let mut many: Vec<u64> = vec![0; 64];
+    for k in 0..PLACES {
+        let from = if rows < PLACES * EACH { (rows - EACH) * k / PLACES } else { (rows - EACH) / (PLACES + 1) * (k + 1) };
+        count(&mut many, x, from, from + EACH, is);
+    }
+    let z = nearly(&many, 8 * w - 8, PLACES * EACH);
+    if z == 0 {
+        return Low { z: 0, is: 0 };
+    }
+    let mut many: Vec<u64> = vec![0; 64];
+    count(&mut many, x, 0, rows, is);
+    let z = nearly(&many, z, rows);
+    Low { z, is: is % (1u64 << (z % 64)) }
+}
+
+/// The usual bits of each column, or nothing if there are none.
+pub fn find(x: &[Vec<i64>], p: &Plan) -> Vec<Low> {
+    let mut out: Vec<Low> = Vec::new();
+    if p.dec > 0 {
+        return out;
+    }
+    let mut some = false;
+    for c in 0..x.len() {
+        let l = usual(&x[c], p.w);
+        some = some || l.z > 0;
+        out.push(l);
+    }
+    if some { out } else { Vec::new() }
+}
+
+/// How many bits all columns can do without.
+pub fn least(all: &[Low]) -> usize {
+    let mut z = if all.len() > 0 { all[0].z } else { 0 };
+    for i in 0..all.len() {
+        if all[i].z < z {
+            z = all[i].z;
+        }
+    }
+    z
+}
+
+/// How far apart neighbors are, on average.
+fn mean_step(x: &[i64]) -> u64 {
+    let mut sum: u64 = 0;
+    for t in 1..x.len() {
+        sum = sum.saturating_add(x[t].abs_diff(x[t - 1]));
+    }
+    if x.len() > 0 { sum / x.len() as u64 } else { 0 }
+}
+
+/// Leaves only the bits above. A word with others gets the usual ones, or if it is then far from the word before, as in a header, that word stands for it. Returns the rows of such words.
+fn above(x: &mut Vec<i64>, l: &Low) -> Vec<usize> {
+    let z = (l.z % 64) as u32;
+    let near = mean_step(x).saturating_mul(8);
+    let mut before = l.is.cast_signed();
+    let mut odd: Vec<usize> = Vec::new();
+    for t in 0..x.len() {
+        let mut v = if t < x.len() { x[t] } else { 0 };
+        if right(v, l.is) < l.z {
+            odd.push(t);
+            let same = (v >> z << z | l.is.cast_signed());
+            v = if same.abs_diff(before) <= near { same } else { before };
+        }
+        before = v;
+        if t < x.len() {
+            x[t] = v >> z;
+        }
+    }
+    odd
+}
+
+/// The same for all columns. Returns the places of the words with other bits, row by row.
+pub fn take_off(x: &mut Vec<Vec<i64>>, all: &[Low], rows: usize) -> Vec<usize> {
+    let mut odd: Vec<Vec<usize>> = Vec::new();
+    let mut some: usize = 0;
+    for c in 0..all.len() {
+        if c < x.len() {
+            let o = above(&mut x[c], &all[c]);
+            some = some.saturating_add(o.len());
+            odd.push(o);
+        }
+    }
+    let mut out: Vec<usize> = Vec::new();
+    if some == 0 {
+        return out;
+    }
+    let mut next: Vec<usize> = vec![0; odd.len()];
+    for t in 0..rows {
+        for c in 0..odd.len() {
+            if c < next.len() && next[c] < odd[c].len() && odd[c][next[c]] == t {
+                next[c] = next[c].saturating_add(1);
+                out.push(t.saturating_mul(odd.len()).saturating_add(c));
+            }
+        }
+    }
+    out
+}

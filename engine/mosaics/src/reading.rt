@@ -1,0 +1,216 @@
+//! Reads the numbers of pictures whose numbers of a block are all together: `cs_bytes` and `cs_read` of `cosines.h`.
+
+use crate::codes::{begin, fill, left, number, symbol, Bits, Codes};
+use lists::{at64, at8, place, put_weight, sum};
+use scans::{color, spot, Group};
+
+/// The largest first number, without its sign.
+pub const DEEPEST: i32 = 8191;
+/// Of so many groups it is remembered where they end.
+pub const ENDS: usize = 256;
+/// So many blocks may a picture have.
+const ROOM: usize = 6291456;
+
+/// The bytes of codes without what these don't need, and 16 zeros behind them.
+#[derive(Drop)]
+pub struct Loose {
+    pub u: Vec<u8>,
+    pub m: usize, // how many they are, without the zeros
+    pub marks: Vec<usize>, // before which of them the marks were
+    pub end: usize, // where they end in the data
+}
+
+pub fn nothing() -> Loose {
+    Loose { u: Vec::new(), m: 0, marks: Vec::new(), end: 0 }
+}
+
+/// The bytes from `at` on, up to the first 255 that is something else, and up to `most` of them. Says whether that is where all ends.
+pub fn loosen(d: &[u8], at: usize, most: usize, b: &mut Loose) -> bool {
+    b.u.clear();
+    b.marks.clear();
+    let mut i = at;
+    let mut all = true;
+    'loosen: while i < d.len() {
+        if b.u.len() >= most {
+            break;
+        }
+        let c = d[i];
+        if c != 255 {
+            b.u.push(c);
+            i += 1;
+            continue;
+        }
+        let next = if d.len() - i > 1 { d[i + 1] } else { 1 };
+        if next == 0 {
+            b.u.push(255);
+        } else if next as usize == 208 + b.marks.len() % 8 {
+            b.marks.push(b.u.len());
+        } else {
+            all = d.len() - i <= 1;
+            break;
+        }
+        i = i.saturating_add(2);
+    }
+    b.end = i;
+    b.m = b.u.len();
+    b.u.extend_from_slice(&[0u8; 16]);
+    all
+}
+
+/// How the numbers end: at an impossible code; within a group, for want of bytes; where a group ends; or after as many groups as were asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Wrong,
+    Broken,
+    Whole,
+    Many,
+}
+
+/// The numbers of some groups, 64 for each block, in rows. The first of a block is the whole one, not the difference.
+#[derive(Drop)]
+pub struct Numbers {
+    pub x: Vec<i16>,
+    pub groups: usize,
+    pub every: usize, // how many groups are between two marks, or 0
+    pub used: usize, // how many bytes were read
+    pub end: End,
+    pub spare: u32, // the bits that were left over
+    pub ends: Vec<isize>, // how many bits were left after each of the first groups
+}
+
+pub fn none() -> Numbers {
+    Numbers { x: Vec::new(), groups: 0, every: 0, used: 0, end: End::Wrong, spare: 0, ends: Vec::new() }
+}
+
+/// What the numbers were written with: the kind of the groups, and for the first color and the others the tables of the first numbers and of the rest.
+#[derive(Clone, Copy)]
+pub struct How<'a> {
+    pub g: Group,
+    pub first: &'a Codes,
+    pub others: &'a Codes,
+    pub first2: &'a Codes,
+    pub others2: &'a Codes,
+}
+
+/// How many groups of so many blocks may be in so many bytes. This allows for some more, since a large picture may be nearly empty.
+pub fn most(bytes: usize, blocks: usize) -> usize {
+    let n = (bytes / 2).saturating_add(524288);
+    (if n < ROOM { n } else { ROOM }) / (if blocks > 0 { blocks } else { 1 })
+}
+
+fn short(b: &Bits, bits: isize) -> End {
+    if left(b) < bits { End::Broken } else { End::Wrong }
+}
+
+/// The numbers of one block, or how it ends there.
+#[inline(always)]
+fn block(b: &mut Bits, u: &[u8], first: &Codes, others: &Codes, last: i32, x: &mut [i16; 64]) -> Result<i32, End> {
+    fill(b, u);
+    let Some(s) = symbol(b, first) else {
+        return Err(short(b, 16));
+    };
+    let last = last.wrapping_add(number(b, s as u32));
+    if last < -DEEPEST || last > DEEPEST {
+        return Err(End::Wrong);
+    }
+    x[0] = last as i16;
+    let mut z: usize = 1;
+    for _ in 0..64 {
+        if z > 63 {
+            break;
+        }
+        fill(b, u);
+        let Some(s) = symbol(b, others) else {
+            return Err(short(b, 16));
+        };
+        if s == 0 {
+            break;
+        }
+        z = z.saturating_add(s as usize / 16);
+        if s == 240 {
+            if z >= 63 {
+                return Err(End::Wrong);
+            }
+        } else if z > 63 {
+            return Err(short(b, 0));
+        } else {
+            x[spot(z)] = lists::wrap(number(b, s as u32 % 16));
+        }
+        z = z.saturating_add(1);
+    }
+    if left(b) < 0 { Err(End::Broken) } else { Ok(last) }
+}
+
+/// The groups of the part of the bytes that b stands at. Says whether what comes behind it may be read.
+fn part(b: &mut Bits, u: &[u8], how: &How<'_>, most: usize, nth: usize, to: &mut Numbers) -> bool {
+    let from = b.at;
+    let mut last = [0i32; 3];
+    for _ in 0..u32::MAX {
+        to.used = b.at;
+        for j in 0..how.g.many {
+            let k = color(&how.g, j % 64);
+            let own = k > 0 && how.g.apart;
+            let mut x = [0i16; 64];
+            match block(b, u, if own { how.first2 } else { how.first }, if own { how.others2 } else { how.others }, last[k], &mut x) {
+                Ok(v) => last[k] = v,
+                Err(end) => {
+                    to.end = end;
+                    return false;
+                }
+            }
+            to.x.extend_from_slice(&x);
+        }
+        let rest = left(b);
+        to.groups = to.groups.saturating_add(1);
+        if nth == 0 && to.ends.len() < ENDS {
+            to.ends.push(rest);
+        }
+        fill(b, u);
+        let odd = (rest.cast_unsigned() % 8) as u32;
+        to.spare = if odd > 0 { ((b.v >> (64 - odd)) % 256) as u32 } else { 0 };
+        if rest < 8 {
+            return true;
+        }
+        if to.groups >= most {
+            to.end = End::Many;
+            return false;
+        }
+    }
+    false
+}
+
+/// Reads up to `most` groups or a few more from byte `from` of b on. Behind the first byte, marks aren't expected. It stops at an impossible code.
+pub fn read(b: &Loose, from: usize, how: &How<'_>, most: usize, to: &mut Numbers) {
+    to.x.clear();
+    to.ends.clear();
+    to.groups = 0;
+    to.every = 0;
+    to.end = End::Wrong;
+    to.spare = 0;
+    let parts = if from == 0 { b.marks.len() } else { 0 };
+    let mut start = from;
+    for nth in 0..parts.saturating_add(1) {
+        let end = if nth < parts { place(&b.marks, nth) } else { b.m };
+        let before = to.groups;
+        let mut s = begin(start, end);
+        if !part(&mut s, &b.u, how, most, nth, to) {
+            break;
+        }
+        let now = to.groups.saturating_sub(before);
+        if nth == parts {
+            to.end = if parts == 0 || now <= to.every { End::Whole } else { End::Wrong };
+        } else {
+            // Before a mark, the byte is filled up with ones, and there is always the same number of groups.
+            if nth == 0 {
+                to.every = now;
+            }
+            let odd = (left(&s).cast_unsigned() % 8) as u32;
+            if now != to.every || to.spare != (1u32 << odd) - 1 {
+                break;
+            }
+        }
+        start = end;
+    }
+    to.used = to.used.saturating_sub(from);
+    to.x.truncate(to.groups.saturating_mul(how.g.many).saturating_mul(64));
+}

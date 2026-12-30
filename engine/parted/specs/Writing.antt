@@ -9,18 +9,23 @@ use Rattle.last.specs as last
 from Rattle.last.specs.Writing use Bytes, blocks, bytes-append, reach-bytes
 from Rattle.last.types use Last
 from Rattle.parted.specs use
-    Fit, cut, cuts, end, woven, follow, further, get, laid, last_bytes, next_part, ready, rest, restore, slice, some, spread, taken, value, after, when, whole, with_all, with_first, with_head, with_input, with_more, with_parts, with_places,
+    Fit, all_waiting, beside, bounds, cut, cuts, end, woven, follow, further, get, laid, last_bytes, next_part, opened, others, parts_in, plan, ready, rest, restore, roomy, run, slice, some, spread, streams, taken, value, after, waiting, when,
+    whole, with_all, with_first, with_head, with_input, with_more, with_parts, with_told, with_places,
     with_stream, within
 from Rattle.parted.specs.Gathering use bytes-slice, bytes-take, gathered, gathered-bytes, gathered-long, joined, spread-back
-from Rattle.parted.specs.Steps use end-first, end-grows, end-last, evenly, further-some, less, rest-one, restore-input, slice-long, through
+from Rattle.parted.specs.Steps use beside-some, end-first, end-grows, end-last, evenly, further-some, less, rest-one, restore-input, run-is, slice-long, through
 from Rattle.parted.types use Begun, Cuts
+from Rattle.mirror.specs use Spot, begun, ended
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.reading.specs.Writing use Numbers, puts, some-back, taken-back
+use Rattle.told.specs as telling
+use Rattle.told.specs.Writing as runs
 from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
 from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from native.List use drop, drop_left, get_or, length, length-append, length-take, take, take-length, take-take, take_of_length-le
+from native.List use drop, drop_left, get_elem?, get_elem?-eq-none, get_or, length, length-append, length-map, length-replicate, length-take, replicate, take, take-length, take-take, take_of_length-le
 from native.Nat use div-mul-le_self, mul-div_left, mul-le-mul_left
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- how data may be cut
@@ -30,11 +35,11 @@ pub data Way : Type 0 where
   in_one : Way
   in_parts : ℕ → ℕ → ℕ → Way
 
--- What the format allows for n bytes: each part has at least one block, the first one at most 512, and each place gives as many.
+-- What the format allows for n bytes: each part has at least one block, the first one at most 128, and each place gives as many.
 abbrev pub Allowed : Way → ℕ → Type 0
 Allowed in_one n = ⊤
 Allowed (in_parts parts first places) n =
-    (2097152 ≤ n) × (2 ≤ parts) × (parts ≤ 65) × (1 ≤ first) × (first ≤ 512) × (first + (parts - 1) ≤ n / 4096) × (1 ≤ places) × (places ≤ first) × (first % places ≡ 0)
+    (2097152 ≤ n) × (2 ≤ parts) × (parts ≤ 65) × (1 ≤ first) × (first ≤ 128) × (first + (parts - 1) ≤ n / 4096) × (1 ≤ places) × (places ≤ first) × (first % places ≡ 0)
 
 abbrev pub cut_so : Way → ℕ → Cuts
 cut_so in_one n = whole n
@@ -48,46 +53,69 @@ within-put low high v tail le le' lt =
     let in' : (leb low (value l) && leb (value l) high) ≡ true = grind only (e, le, le') in
     ap (λ b. when b (Some (value l, after l))) in' ∙ ap (λ v. Some (v, after l)) e ∙ ap (λ l. Some (v, l)) (after-put v tail lt)
 
--- What is written in front.
-unfoldable pub heads : ℕ → Cuts → List ℕ
-heads n c = cond (ltb n 2097152) [] (cond (eqb c.parts 1) (put 1) (put c.parts ++ (put (c.first / 4096) ++ put c.places)))
+-- Whether the parts can be told of each other in so many bytes of memory.
+abbrev pub Tellable : Bool → Way → ℕ → ℕ → Type 0
+Tellable false w n room = ⊤
+Tellable true in_one n room = ⊥
+Tellable true (in_parts parts first places) n room = (3 ≤ parts) × (telling.takes n (first * 4096) parts ≤ room)
 
-cuts-back : (w : Way) (n : ℕ) → Allowed w n → n < 2147483648 → (tail : List ℕ) → cuts n (heads n (cut_so w n) ++ tail) ≡ Some (cut_so w n, tail)
+-- What is written in front.
+unfoldable pub heads : ℕ → Cuts → Bool → List ℕ
+heads n c told' = cond (ltb n 2097152) [] (cond (eqb c.parts 1) (put 1) (put c.parts ++ (put (c.first / 4096) ++ (put c.places ++ put (cond told' 1 0)))))
+
+told-back : (n room : ℕ) (c : Cuts) (told' : Bool) (tail : List ℕ) → (told' ≡ true → (3 ≤ c.parts) × (telling.takes n c.first c.parts ≤ room)) →
+    follow (within 0 1 (put (cond told' 1 0) ++ tail)) (with_told n room c) ≡ Some ((c, told'), tail)
+told-back n room c true tail ok =
+    let o = ok refl in
+    let enough : (leb 3 c.parts && leb (telling.takes n c.first c.parts) room) ≡ true = grind only (o.0, o.1) in
+    through (within 0 1 (put 1 ++ tail)) (with_told n room c) (1, tail) (within-put 0 1 1 tail omega omega omega) ∙ ap (λ b. when b (Some ((c, true), tail))) enough
+told-back n room c false tail ok = through (within 0 1 (put 0 ++ tail)) (with_told n room c) (0, tail) (within-put 0 1 0 tail omega omega omega)
+
+cuts-back : (w : Way) (told' : Bool) (n room : ℕ) → Allowed w n → Tellable told' w n room → n < 2147483648 → (tail : List ℕ) →
+    cuts n room (heads n (cut_so w n) told' ++ tail) ≡ Some ((cut_so w n, told'), tail)
 unfolding cuts heads
-cuts-back in_one n ok big tail = go (ltb n 2097152) refl
+cuts-back in_one true n room ok may big tail = absurd may
+cuts-back in_one false n room ok may big tail = go (ltb n 2097152) refl
   where
     go : (b : Bool) → ltb n 2097152 ≡ b →
-        cond (ltb n 2097152) (Some (whole n, cond (ltb n 2097152) [] (put 1) ++ tail)) (follow (within 1 65 (cond (ltb n 2097152) [] (put 1) ++ tail)) (with_parts n))
-          ≡ Some (whole n, tail)
-    go true e = ap (λ b. cond b (Some (whole n, cond b [] (put 1) ++ tail)) (follow (within 1 65 (cond b [] (put 1) ++ tail)) (with_parts n))) e
+        cond (ltb n 2097152) (Some ((whole n, false), cond (ltb n 2097152) [] (put 1) ++ tail)) (follow (within 1 65 (cond (ltb n 2097152) [] (put 1) ++ tail)) (with_parts n room))
+          ≡ Some ((whole n, false), tail)
+    go true e = ap (λ b. cond b (Some ((whole n, false), cond b [] (put 1) ++ tail)) (follow (within 1 65 (cond b [] (put 1) ++ tail)) (with_parts n room))) e
     go false e =
-        ap (λ b. cond b (Some (whole n, cond b [] (put 1) ++ tail)) (follow (within 1 65 (cond b [] (put 1) ++ tail)) (with_parts n))) e
-          ∙ through (within 1 65 (put 1 ++ tail)) (with_parts n) (1, tail) (within-put 1 65 1 tail omega omega omega)
-cuts-back (in_parts parts first places) n ok big tail =
+        ap (λ b. cond b (Some ((whole n, false), cond b [] (put 1) ++ tail)) (follow (within 1 65 (cond b [] (put 1) ++ tail)) (with_parts n room))) e
+          ∙ through (within 1 65 (put 1 ++ tail)) (with_parts n room) (1, tail) (within-put 1 65 1 tail omega omega omega)
+cuts-back (in_parts parts first places) told' n room ok may big tail =
     let c : Cuts = record { parts = parts; first = first * 4096; places = places } in
-    let l2 = put places ++ tail in
+    let flag = put (cond told' 1 0) in
+    let l3 = flag ++ tail in
+    let l2 = put places ++ l3 in
     let l1 = put first ++ l2 in
     let large : ltb n 2097152 ≡ false = (ltb-eq-false_iff n 2097152).1 (omega ok.0) in
     let many : eqb parts 1 ≡ false = grind only (ok.1) in
-    let front : heads' n c ≡ put parts ++ (put first ++ put places) =
-          ap (λ b. cond b [] (cond (eqb parts 1) (put 1) (put parts ++ (put (first * 4096 / 4096) ++ put places)))) large
-            ∙ ap (λ b. cond b (put 1) (put parts ++ (put (first * 4096 / 4096) ++ put places))) many
-            ∙ ap (λ f. put parts ++ (put f ++ put places)) (let same : first * 4096 / 4096 ≡ first = omega in same) in
+    let front : heads' n c ≡ put parts ++ (put first ++ (put places ++ flag)) =
+          ap (λ b. cond b [] (cond (eqb parts 1) (put 1) (put parts ++ (put (first * 4096 / 4096) ++ (put places ++ flag))))) large
+            ∙ ap (λ b. cond b (put 1) (put parts ++ (put (first * 4096 / 4096) ++ (put places ++ flag)))) many
+            ∙ ap (λ f. put parts ++ (put f ++ (put places ++ flag))) (let same : first * 4096 / 4096 ≡ first = omega in same) in
     let all' : heads' n c ++ tail ≡ put parts ++ l1 =
-          ap (λ h. h ++ tail) front ∙ append_assoc (put parts) (put first ++ put places) tail ∙ ap (λ l. put parts ++ l) (append_assoc (put first) (put places) tail) in
-    let room : ltb (n / 4096 - first) (parts - 1) ≡ false = (ltb-eq-false_iff (n / 4096 - first) (parts - 1)).1 (omega (ok.5)) in
+          ap (λ h. h ++ tail) front ∙ append_assoc (put parts) (put first ++ (put places ++ flag)) tail
+            ∙ ap (λ l. put parts ++ l) (append_assoc (put first) (put places ++ flag) tail ∙ ap (λ l. put first ++ l) (append_assoc (put places) flag tail)) in
+    let room' : ltb (n / 4096 - first) (parts - 1) ≡ false = (ltb-eq-false_iff (n / 4096 - first) (parts - 1)).1 (omega (ok.5)) in
     let even' : eqb (first % places) 0 ≡ true = (eqb-eq-true_iff (first % places) 0).1 ok.8 in
-    ap (cuts' n) all' ∙ ap (λ b. cond b (Some (whole n, put parts ++ l1)) (follow (within 1 65 (put parts ++ l1)) (with_parts n))) large
-      ∙ through (within 1 65 (put parts ++ l1)) (with_parts n) (parts, l1) (within-put 1 65 parts l1 (omega ok.1) ok.2 (omega ok.2))
-      ∙ ap (λ b. cond b (Some (whole n, l1)) (follow (within 1 512 l1) (with_first n parts))) many
-      ∙ through (within 1 512 l1) (with_first n parts) (first, l2) (within-put 1 512 first l2 ok.3 ok.4 (omega ok.4))
-      ∙ through (within 1 first l2) (with_places n parts first) (places, tail) (within-put 1 first places tail ok.6 ok.7 (omega (ok.4, ok.7)))
-      ∙ ap (λ b. cond b None (when (eqb (first % places) 0) (Some (c, tail)))) room ∙ ap (λ b. when b (Some (c, tail))) even'
+    ap (cuts' n) all' ∙ ap (λ b. cond b (Some ((whole n, false), put parts ++ l1)) (follow (within 1 65 (put parts ++ l1)) (with_parts n room))) large
+      ∙ through (within 1 65 (put parts ++ l1)) (with_parts n room) (parts, l1) (within-put 1 65 parts l1 (omega ok.1) ok.2 (omega ok.2))
+      ∙ ap (λ b. cond b (Some ((whole n, false), l1)) (follow (within 1 128 l1) (with_first n room parts))) many
+      ∙ through (within 1 128 l1) (with_first n room parts) (first, l2) (within-put 1 128 first l2 ok.3 ok.4 (omega ok.4))
+      ∙ through (within 1 first l2) (with_places n room parts first) (places, l3) (within-put 1 first places l3 ok.6 ok.7 (omega (ok.4, ok.7)))
+      ∙ ap (λ b. cond b None (when (eqb (first % places) 0) (follow (within 0 1 l3) (with_told n room c)))) room' ∙ ap (λ b. when b (follow (within 0 1 l3) (with_told n room c))) even'
+      ∙ told-back n room c told' tail (enough told' may)
   where
-    cuts' : ℕ → List ℕ → Option (Cuts × List ℕ)
-    cuts' n l = cond (ltb n 2097152) (Some (whole n, l)) (follow (within 1 65 l) (with_parts n))
+    cuts' : ℕ → List ℕ → Option ((Cuts × Bool) × List ℕ)
+    cuts' n l = cond (ltb n 2097152) (Some ((whole n, false), l)) (follow (within 1 65 l) (with_parts n room))
     heads' : ℕ → Cuts → List ℕ
-    heads' n c = cond (ltb n 2097152) [] (cond (eqb c.parts 1) (put 1) (put c.parts ++ (put (c.first / 4096) ++ put c.places)))
+    heads' n c = cond (ltb n 2097152) [] (cond (eqb c.parts 1) (put 1) (put c.parts ++ (put (c.first / 4096) ++ (put c.places ++ put (cond told' 1 0)))))
+    enough : (t : Bool) → Tellable t (in_parts parts first places) n room → t ≡ true → (3 ≤ parts) × (telling.takes n (first * 4096) parts ≤ room)
+    enough true may e = may
+    enough false may e = absurd (cc e)
 
 -- What holds of such a cut.
 abbrev pub Good : Cuts → ℕ → Type 0
@@ -131,12 +159,12 @@ ordered-bytes n c s h = go (ltb 1 c.places)
 
 -- A stream for s behind any others.
 stream-of :
-    (m : Last) (out s : List ℕ) → Bytes out → Bytes s → length out + length s < 2147483648 →
+    (m : Last) (out s : List ℕ) → Bytes s → length out + length s < 2147483648 →
       (d : List ℕ) × (m' : Last) × (decoded (last_bytes (length out + length s) m out) d ≡ Some (m', out ++ s)) × (length d < 18446744073709551616)
-stream-of m out s h k big =
-    let w = reach-bytes m out s h k in
+stream-of m out s k big =
+    let w = reach-bytes m out s k in
     let n = length out + length s in
-    let few = 2 + blocks n + length s * 10 in
+    let few = 6 + blocks n + length s * 13 in
     let r = stream-for few (last_bytes n m out) (w.0, out ++ s) w.1 in
     (r.0, w.0, r.1, omega (r.2, big))
 
@@ -146,8 +174,8 @@ Further m head part d =
     (length d < 18446744073709551616)
       × ((m' : Last) × (decoded (last_bytes (length head + length part) (ready m (length head + length part)) head) d ≡ Some (m', head ++ part)))
 
-further-back : (m : Last) (head part : List ℕ) → Bytes head → Bytes part → length head + length part < 2147483648 → (d : List ℕ) × Further m head part d
-further-back m head part h k big = let r = stream-of (ready m (length head + length part)) head part h k big in (r.0, (r.3, (r.1, r.2)))
+further-back : (m : Last) (head part : List ℕ) → Bytes part → length head + length part < 2147483648 → (d : List ℕ) × Further m head part d
+further-back m head part k big = let r = stream-of (ready m (length head + length part)) head part k big in (r.0, (r.3, (r.1, r.2)))
 
 further-gives :
     (m : Last) (first : ℕ) (out part d l : List ℕ) → first ≤ length out → Further m (take first out) part d →
@@ -228,7 +256,7 @@ parts-exist (suc j) k n c s m some fits long h big =
     let ib = end-inside n c (k + 1) fits in
     let lp : length (slice a b s) ≡ b - a = slice-long a b s (omega (ib.1, long)) in
     let lh : length (take c.first s) ≡ c.first = length-take c.first s ∙ (let same : min c.first (length s) ≡ c.first = grind only (fits, long) in same) in
-    let one = further-back m (take c.first s) (slice a b s) (bytes-take c.first s h) (bytes-slice a b s h) (omega (lp, lh, ia.0, ib.1, big)) in
+    let one = further-back m (take c.first s) (slice a b s) (bytes-slice a b s h) (omega (lp, lh, ia.0, ib.1, big)) in
     let more = parts-exist j (k + 1) n c s m omega fits long h big in
     (one.0 ∷ more.0, ap suc more.1, (one.1, more.2))
 
@@ -269,44 +297,56 @@ rest-gives (d ∷ ds) k n c s m sum some fits long h front tail e =
 -- ---- all
 
 -- What is written for data of n bytes that is cut so: d is the stream of the first part, and ds are those of the others.
-unfoldable pub written : ℕ → Cuts → List ℕ → List (List ℕ) → List ℕ
-written n c d ds = heads n c ++ (puts (length d ∷ sizes_of ds) ++ (d ++ all_of ds))
+unfoldable pub written : ℕ → Cuts → Bool → List ℕ → List (List ℕ) → List ℕ
+written n c told' d ds = heads n c told' ++ (puts (length d ∷ sizes_of ds) ++ (d ++ all_of ds))
+
+-- That the first part comes back, and what is left to read then.
+begins-back :
+    (w : Way) (told' : Bool) (n list room : ℕ) (a : List ℕ) (m : Last) (d : List ℕ) (ds : List (List ℕ)) → Allowed w n → Tellable told' w n room → n < 2147483648 →
+      let c = cut_so w n in
+      length d < 18446744073709551616 → decoded (last_bytes c.first (last.fresh n c.first list) []) d ≡ Some (m, a) → 1 + length ds ≡ c.parts → Numbers (sizes_of ds) → (tail : List ℕ) →
+        restore n list room (written n c told' d ds ++ tail) ≡ follow (others n c told' (length d ∷ sizes_of ds) m a (all_of ds ++ tail)) (with_all n c)
+unfolding written
+begins-back w told' n list room a m d ds ok may big small one count h tail =
+    let c = cut_so w n in
+    let sizes = length d ∷ sizes_of ds in
+    let l3 = all_of ds ++ tail in
+    let l2 = d ++ l3 in
+    let l1 = puts sizes ++ l2 in
+    let l : (heads n c told' ++ (puts sizes ++ (d ++ all_of ds))) ++ tail ≡ heads n c told' ++ l1 =
+          append_assoc (heads n c told') (puts sizes ++ (d ++ all_of ds)) tail
+            ∙ ap (λ l. heads n c told' ++ l) (append_assoc (puts sizes) (d ++ all_of ds) tail ∙ ap (λ l. puts sizes ++ l) (append_assoc d (all_of ds) tail)) in
+    let long : length sizes ≡ c.parts = omega (sizes-long ds, count) in
+    let read' : some c.parts [] l1 ≡ (sizes, l2) = ap (λ k. some k [] l1) (sym long) ∙ some-back sizes [] l2 (small, h) in
+    ap (restore n list room) l ∙ restore-input n list room (heads n c told' ++ l1) ((c, told'), l1) (sizes, l2) (length d) big (cuts-back w told' n room ok may big l1) read' refl
+      ∙ through (taken (length d) l2) (with_input n list c told' sizes) (d, l3) (taken-back d l3 (length d) refl)
+      ∙ through (decoded (last_bytes c.first (last.fresh n c.first list) []) d) (with_head n c told' sizes l3) (m, a) one
 
 -- Whatever the streams are, if each gives its part of t, then all give the data that t is laid out from.
 pub gives-back :
-    (w : Way) (n list : ℕ) (s t : List ℕ) (m : Last) (d : List ℕ) (ds : List (List ℕ)) → Allowed w n → n < 2147483648 →
+    (w : Way) (n list room : ℕ) (s t : List ℕ) (m : Last) (d : List ℕ) (ds : List (List ℕ)) → Allowed w n → n < 2147483648 →
       let c = cut_so w n in
       length t ≡ n → laid n c t ≡ s → length d < 18446744073709551616 → decoded (last_bytes c.first (last.fresh n c.first list) []) d ≡ Some (m, take c.first t) →
-        1 + length ds ≡ c.parts → Parts n c t m 1 ds → (tail : List ℕ) → restore n list (written n c d ds ++ tail) ≡ Some (s, tail)
-unfolding written
-gives-back w n list s t m d ds ok big lt back small one count h tail =
+        1 + length ds ≡ c.parts → Parts n c t m 1 ds → (tail : List ℕ) → restore n list room (written n c false d ds ++ tail) ≡ Some (s, tail)
+gives-back w n list room s t m d ds ok big lt back small one count h tail =
     let c = cut_so w n in
     let fine = good w n ok in
     let a = take c.first t in
     let sizes = length d ∷ sizes_of ds in
     let l3 = all_of ds ++ tail in
-    let l2 = d ++ l3 in
-    let l1 = puts sizes ++ l2 in
-    let l : (heads n c ++ (puts sizes ++ (d ++ all_of ds))) ++ tail ≡ heads n c ++ l1 =
-          append_assoc (heads n c) (puts sizes ++ (d ++ all_of ds)) tail
-            ∙ ap (λ l. heads n c ++ l) (append_assoc (puts sizes) (d ++ all_of ds) tail ∙ ap (λ l. puts sizes ++ l) (append_assoc d (all_of ds) tail)) in
-    let long : length sizes ≡ c.parts = omega (sizes-long ds, count) in
-    let read' : some c.parts [] l1 ≡ (sizes, l2) = ap (λ k. some k [] l1) (sym long) ∙ some-back sizes [] l2 (small, sizes-small n c t m 1 ds h) in
     let j : length ds ≡ c.parts - 1 = omega count in
-    let others : rest (c.parts - 1) n c sizes m a l3 ≡ Some (t, tail) =
+    let others' : rest (c.parts - 1) n c sizes m a l3 ≡ Some (t, tail) =
           ap (λ j. rest j n c sizes m a l3) (sym j)
             ∙ ap (λ e. rest (length ds) n c sizes m (take e t) l3) (sym (end-first n c fine.5 fine.0)) ∙ rest-gives ds 1 n c t m count omega fine.2 lt h [ length d ] tail refl in
-    ap (restore n list) l ∙ restore-input n list (heads n c ++ l1) (c, l1) (sizes, l2) (length d) big (cuts-back w n ok big l1) read' refl
-      ∙ through (taken (length d) l2) (with_input n list c sizes) (d, l3) (taken-back d l3 (length d) refl)
-      ∙ through (decoded (last_bytes c.first (last.fresh n c.first list) []) d) (with_head n c sizes l3) (m, a) one
-      ∙ through (rest (c.parts - 1) n c sizes m a l3) (with_all n c) (t, tail) others ∙ ap (λ s. Some (s, tail)) back
+    begins-back w false n list room a m d ds ok tt big small one count (sizes-small n c t m 1 ds h) tail
+      ∙ through (rest (c.parts - 1) n c sizes m a l3) (with_all n c) (t, tail) others' ∙ ap (λ s. Some (s, tail)) back
 
 -- Any fewer than 2^31 bytes have a stream that gives them, by each list of contexts, and cut in each way that the format allows. What stands
 -- behind it is left.
 pub comes-back :
-    (w : Way) (list : ℕ) (s : List ℕ) → Bytes s → Allowed w (length s) → length s < 2147483648 →
-      (c : List ℕ) × ((tail : List ℕ) → restore (length s) list (c ++ tail) ≡ Some (s, tail))
-comes-back w list s h ok big =
+    (w : Way) (list room : ℕ) (s : List ℕ) → Bytes s → Allowed w (length s) → length s < 2147483648 →
+      (c : List ℕ) × ((tail : List ℕ) → restore (length s) list room (c ++ tail) ≡ Some (s, tail))
+comes-back w list room s h ok big =
     let n = length s in
     let c = cut_so w n in
     let fine = good w n ok in
@@ -316,11 +356,124 @@ comes-back w list s h ok big =
     let a = take c.first t in
     let la : length a ≡ c.first = length-take c.first t ∙ (let same : min c.first (length t) ≡ c.first = grind only (fine.2, lt) in same) in
     let m = last.fresh n c.first list in
-    let one = stream-of m [] a tt (bytes-take c.first t ht) (omega (la, fine.2, big)) in
+    let one = stream-of m [] a (bytes-take c.first t ht) (omega (la, fine.2, big)) in
     let more = parts-exist (c.parts - 1) 1 n c t one.1 omega fine.2 lt ht big in
     let first' : decoded (last_bytes c.first m []) one.0 ≡ Some (one.1, a) =
           ap (λ x. decoded (last_bytes x m []) one.0) (sym la ∙ (let none : length a ≡ 0 + length a = omega in none)) ∙ one.2 in
-    (written n c one.0 more.0, gives-back w n list s t one.1 one.0 more.0 ok big lt (ordered-back n c s refl fine) one.3 first' (omega (more.1, fine.0)) more.2)
+    (written n c false one.0 more.0, gives-back w n list room s t one.1 one.0 more.0 ok big lt (ordered-back n c s refl fine) one.3 first' (omega (more.1, fine.0)) more.2)
+
+-- ---- parts that are told of each other
+
+-- What is left of a writer.
+abbrev pub finished : List telling.Stand → List (List ℕ)
+finished = map (λ (p : telling.Stand). ended p.spot)
+
+-- That ds are the streams of a run of all parts of t, and that what they have in the end is t.
+abbrev pub Together : ℕ → Cuts → List ℕ → Last → List (List ℕ) → Type 0
+Together n c t m ds =
+    (b : telling.State)
+      × telling.Runs true (bounds n c) (plan n c (c.parts - 1)) (all_waiting n c m (take c.first t) 1 (replicate (c.parts - 1) begun), roomy n (take c.first t)) b × (finished b.0 ≡ ds)
+      × (telling.closed n c.first (take c.first t) (parts_in b.0) ≡ Some t) × Numbers (sizes_of ds)
+
+streams-back : (ds : List (List ℕ)) (tail : List ℕ) → streams (sizes_of ds) (all_of ds ++ tail) ≡ Some (ds, tail)
+unfolding streams sizes_of all_of
+streams-back [] tail = refl
+streams-back (d ∷ ds) tail =
+    let l = all_of ds ++ tail in
+    let next = λ (d : List ℕ × List ℕ). follow (streams (sizes_of ds) d.1) (λ r. Some (d.0 ∷ r.0, r.1)) in
+    ap (λ l. follow (taken (length d) l) next) (append_assoc d (all_of ds) tail) ∙ through (taken (length d) (d ++ l)) next (d, l) (taken-back d l (length d) refl)
+      ∙ through (streams (sizes_of ds) l) (λ r. Some (d ∷ r.0, r.1)) (ds, tail) (streams-back ds tail)
+
+-- Part k + j of those that wait.
+waits-at : (n : ℕ) (c : Cuts) (m : Last) (first : List ℕ) (k : ℕ) (l : List Spot) (j : ℕ) (s : Spot) → get_elem? l j ≡ Some s →
+    get_elem? (all_waiting n c m first k l) j ≡ Some (waiting n c m first (k + j) s)
+unfolding all_waiting
+waits-at n c m first k [] j s e = absurd (cc e)
+waits-at n c m first k (x ∷ l) zero s e = ap (λ s. Some (waiting n c m first k s)) (cc e) ∙ ap (λ k. Some (waiting n c m first k s)) (let same : k ≡ k + 0 = omega in same)
+waits-at n c m first k (x ∷ l) (suc j) s e = waits-at n c m first (k + 1) l j s e ∙ ap (λ k. Some (waiting n c m first k s)) (let same : k + 1 + j ≡ k + suc j = omega in same)
+
+pub waits-long : (n : ℕ) (c : Cuts) (m : Last) (first : List ℕ) (k : ℕ) (l : List Spot) → length (all_waiting n c m first k l) ≡ length l
+unfolding all_waiting
+waits-long n c m first k [] = refl
+waits-long n c m first k (x ∷ l) = ap suc (waits-long n c m first (k + 1) l)
+
+map-at : {A B : Type 0} (f : A → B) (l : List A) (j : ℕ) (x : A) → get_elem? l j ≡ Some x → get_elem? (map f l) j ≡ Some (f x)
+map-at f [] j x e = absurd (cc e)
+map-at f (y ∷ l) zero x e = ap (λ x. Some (f x)) (cc e)
+map-at f (y ∷ l) (suc j) x e = map-at f l j x e
+
+all-begun : (j i : ℕ) (s : Spot) → get_elem? (replicate j begun) i ≡ Some s → s ≡ begun
+unfolding replicate
+all-begun zero i s e = absurd (cc e)
+all-begun (suc j) zero s e = cc e
+all-begun (suc j) (suc i) s e = all-begun j i s e
+
+some-at : {A : Type 0} (l : List A) (j : ℕ) → j < length l → (x : A) × (get_elem? l j ≡ Some x)
+some-at [] j h = absurd (omega h)
+some-at (x ∷ l) zero h = (x, refl)
+some-at (x ∷ l) (suc j) h = some-at l j (omega h)
+
+none-at : {A : Type 0} (l : List A) (j : ℕ) → length l ≤ j → get_elem? l j ≡ None
+none-at l j h = get_elem?-eq-none l h
+
+none-past : {A : Type 0} (l : List A) (j : ℕ) → get_elem? l j ≡ None → length l ≤ j
+none-past l j e = elim (let cases : (j < length l) ⊎ (length l ≤ j) = omega in cases) [ inl lt ↦ absurd (let s = some-at l j lt in cc (e, s.1)) | inr le ↦ le ]
+
+-- They come back.
+together-back :
+    (n : ℕ) (c : Cuts) (t : List ℕ) (m : Last) (ds : List (List ℕ)) (size : ℕ) (tail : List ℕ) → 1 + length ds ≡ c.parts → Together n c t m ds →
+      beside n c (size ∷ sizes_of ds) m (take c.first t) (all_of ds ++ tail) ≡ Some (t, tail)
+together-back n c t m ds size tail count h =
+    beside-some n c (size ∷ sizes_of ds) m out (all_of ds ++ tail) (ds, tail) (streams-back ds tail)
+      ∙ ap (λ a. cond (telling.any_over a) None (follow (telling.closed n c.first out (parts_in a)) (λ all. Some (all, tail)))) ran
+      ∙ ap (λ o. cond o None (follow (telling.closed n c.first out (parts_in b'.0)) (λ all. Some (all, tail)))) back.1 ∙ ap (λ p. follow (telling.closed n c.first out p) (λ all. Some (all, tail))) back.0
+      ∙ through (telling.closed n c.first out (parts_in b.0)) (λ all. Some (all, tail)) t h.3
+  where
+    out : List ℕ
+    out = take c.first t
+    k : ℕ
+    k = c.parts - 1
+    b : telling.State
+    b = h.0
+    same : length ds ≡ k
+    same = omega count
+    was : telling.State
+    was = (all_waiting n c m out 1 (replicate k begun), roomy n out)
+    again : telling.State
+    again = (all_waiting n c m out 1 (map opened ds), roomy n out)
+    b' : telling.State
+    b' = runs.walked (bounds n c) (plan n c k) again
+    ran : run n c m out ds ≡ b'.0
+    ran = run-is n c m out ds ∙ ap (λ k. (runs.walked (bounds n c) (plan n c k) again).0) same
+    at-start : (j : ℕ) (p : telling.Stand) → get_elem? was.0 j ≡ Some p → p ≡ waiting n c m out (1 + j) begun
+    at-start j p e =
+        let lt : j < length (replicate k begun) = subst (λ x. j < x) (waits-long n c m out 1 (replicate k begun)) (at_bound was.0 j e) in
+        let s = some-at (replicate k begun) j lt in
+        let is : Some (waiting n c m out (1 + j) s.0) ≡ Some p = sym (waits-at n c m out 1 (replicate k begun) j s.0 s.1) ∙ e in
+        sym (let one : waiting n c m out (1 + j) s.0 ≡ p = cc is in one) ∙ ap (waiting n c m out (1 + j)) (all-begun k j s.0 s.1)
+    reopened : runs.Reopened was b again
+    reopened =
+        ( refl
+        , (λ j p q ip iq.
+            let d : get_elem? (map opened ds) j ≡ Some (opened (ended q.spot)) =
+                  ap (λ ds. get_elem? (map opened ds) j) (sym h.2) ∙ map-at opened (finished b.0) j (ended q.spot) (map-at (λ (p : telling.Stand). ended p.spot) b.0 j q iq) in
+            (waiting n c m out (1 + j) (opened (ended q.spot)), waits-at n c m out 1 (map opened ds) j (opened (ended q.spot)) d, ap (λ (p : telling.Stand). p.part) (sym (at-start j p ip)), refl))
+        , (λ j e.
+            none-at again.0 j
+              (omega (none-past was.0 j e, waits-long n c m out 1 (replicate k begun), waits-long n c m out 1 (map opened ds), length-map ds opened, length-replicate k begun, same))) )
+    back : (parts_in b'.0 ≡ parts_in b.0) × (telling.any_over b'.0 ≡ false)
+    back = runs.all-back (bounds n c) (plan n c k) was b again h.1 (λ j p e. ap (λ (p : telling.Stand). p.spot) (at-start j p e)) reopened
+
+pub together-gives :
+    (w : Way) (n list room : ℕ) (s t : List ℕ) (m : Last) (d : List ℕ) (ds : List (List ℕ)) → Allowed w n → Tellable true w n room → n < 2147483648 →
+      let c = cut_so w n in
+      laid n c t ≡ s → length d < 18446744073709551616 → decoded (last_bytes c.first (last.fresh n c.first list) []) d ≡ Some (m, take c.first t) → 1 + length ds ≡ c.parts →
+        Together n c t m ds → (tail : List ℕ) → restore n list room (written n c true d ds ++ tail) ≡ Some (s, tail)
+together-gives w n list room s t m d ds ok may big back small one count h tail =
+    let c = cut_so w n in
+    begins-back w true n list room (take c.first t) m d ds ok may big small one count h.4 tail
+      ∙ through (beside n c (length d ∷ sizes_of ds) m (take c.first t) (all_of ds ++ tail)) (with_all n c) (t, tail) (together-back n c t m ds (length d) tail count h)
+      ∙ ap (λ s. Some (s, tail)) back
 
 -- ---- for the contracts
 

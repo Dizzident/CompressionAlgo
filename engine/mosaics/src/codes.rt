@@ -1,0 +1,177 @@
+//! Tables of codes, and the bits that such codes stand in, the high one first.
+
+use lists::{at16, at32, at8, put16, put32, put8};
+
+/// What a table can be for: sizes alone, runs of zeros with a size, or these and runs of blocks without any.
+pub const SIZES: u32 = 1;
+pub const RUNS: u32 = 2;
+pub const BLOCKS: u32 = 4;
+
+#[derive(Drop)]
+pub struct Codes {
+    pub n: usize,
+    pub may: u32,
+    symbols: Vec<u8>, // in the order of their codes
+    look: Vec<u16>, // 256 times the length of the code that the next 10 bits begin with, and its symbol, or 0 if it is longer
+    most: Vec<u32>, // for each length, what the next 16 bits are below if they begin with a code of it, or 0 if there is none
+    first: Vec<u32>, // what has to be added to a code of each length for the place of its symbol. This wraps
+}
+
+fn flag(is: bool, v: u32) -> u32 {
+    if is { v } else { 0 }
+}
+
+/// The table at `at`, if there is one of `fewest` codes or more that can be for one of `want`, and how many bytes it has.
+pub fn table(d: &[u8], at: usize, fewest: usize, want: u32) -> Option<(Codes, usize)> {
+    if at >= d.len() || d.len() - at < 18 || d[at] > 1 {
+        return None;
+    }
+    let p = &d[at..d.len()];
+    if at8(p, 1) > 3 || at8(p, 2) > 7 {
+        return None;
+    }
+    let mut n: usize = 0;
+    let mut code: u32 = 0;
+    for l in 0..16u32 {
+        let k = at8(p, l as usize);
+        n = n.saturating_add(k as usize);
+        code = code.wrapping_mul(2).wrapping_add(k as u32);
+        // The code of all ones stays free.
+        if n > 256 || code >= 2u32 << (l % 16) {
+            return None;
+        }
+    }
+    // A real one uses half of what there is, or more. One that starts a byte early doesn't.
+    if n < fewest || p.len() < n.saturating_add(16) || code < 32768 {
+        return None;
+    }
+    let mut seen = vec![0u8; 256];
+    let mut sizes = n <= 12;
+    let mut runs = true;
+    let mut blocks = true;
+    for i in 0..n {
+        let s = at8(p, i.saturating_add(16));
+        if at8(&seen, s as usize) > 0 {
+            return None;
+        }
+        put8(&mut seen, s as usize, 1);
+        let low = s % 16;
+        sizes = sizes && s <= 11;
+        blocks = blocks && low <= 10;
+        runs = runs && low <= 10 && (low > 0 || s == 0 || s == 240);
+    }
+    let may = flag(sizes, SIZES) | flag(runs && at8(&seen, 0) > 0, RUNS) | flag(blocks, BLOCKS);
+    if may & want == 0 {
+        return None;
+    }
+    let mut t = Codes { n, may, symbols: Vec::new(), look: vec![0u16; 1024], most: vec![0u32; 18], first: vec![0u32; 18] };
+    let mut code: u32 = 0;
+    let mut given: u32 = 0;
+    for l in 1..17u32 {
+        put32(&mut t.first, l as usize, given.wrapping_sub(code));
+        let many = at8(p, l as usize - 1);
+        for _ in 0..many {
+            let s = at8(p, t.symbols.len().saturating_add(16));
+            t.symbols.push(s);
+            if l <= 10 {
+                let each = 1u32 << (10 - l);
+                for j in 0..each {
+                    put16(&mut t.look, code.wrapping_mul(each).wrapping_add(j) as usize, l as u16 * 256 + s as u16);
+                }
+            }
+            code = code.wrapping_add(1);
+            given = given.wrapping_add(1);
+        }
+        put32(&mut t.most, l as usize, if many > 0 { code.wrapping_mul(1u32 << (16 - l)) } else { 0 });
+        code = code.wrapping_mul(2);
+    }
+    Some((t, n + 16))
+}
+
+/// Where a reader stands in bytes, of which those before `end` are its own, and the next bits.
+#[derive(Clone, Copy)]
+pub struct Bits {
+    pub at: usize,
+    pub end: usize,
+    pub v: u64,
+    pub have: u32,
+}
+
+pub fn begin(at: usize, end: usize) -> Bits {
+    Bits { at, end, v: 0, have: 0 }
+}
+
+/// The 8 bytes from `at` on as a number, the first one on top, or 0 if they aren't all there.
+#[inline(always)]
+fn eight(u: &[u8], at: usize) -> u64 {
+    if u.len() >= 8 && at <= u.len() - 8 {
+        let p = &u[at..at + 8];
+        u64::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]])
+    } else {
+        0
+    }
+}
+
+/// Gets more bits, so that there are 56 or more.
+#[inline(always)]
+pub fn fill(b: &mut Bits, u: &[u8]) {
+    if b.at < b.end.saturating_add(8) {
+        b.v = b.v | eight(u, b.at) >> (b.have % 64);
+    }
+    b.at = b.at.saturating_add((63 - b.have % 64) as usize / 8);
+    b.have = b.have % 64 | 56;
+}
+
+/// How many bits are left. It is less than 0 if more were read than there are.
+#[inline(always)]
+pub fn left(b: &Bits) -> isize {
+    b.end.wrapping_sub(b.at).cast_signed().wrapping_mul(8).wrapping_add(b.have as isize)
+}
+
+/// Leaves n bits behind, less than 64.
+#[inline(always)]
+fn skip(b: &mut Bits, n: u32) {
+    b.v = b.v << (n % 64);
+    b.have = b.have.saturating_sub(n);
+}
+
+/// The next n bits as a number, up to 16. As many have to be there.
+#[inline(always)]
+pub fn take(b: &mut Bits, n: u32) -> u32 {
+    if n == 0 || n > 16 {
+        return 0;
+    }
+    let v = (b.v >> (64 - n)) % 65536;
+    skip(b, n);
+    v as u32
+}
+
+/// The next symbol, if a code is there.
+#[inline(always)]
+pub fn symbol(b: &mut Bits, t: &Codes) -> Option<u8> {
+    let v = ((b.v >> 48) % 65536) as u32;
+    let e = at16(&t.look, (v / 64) as usize) as u32;
+    if e >= 256 {
+        skip(b, e / 256);
+        return Some((e % 256) as u8);
+    }
+    for l in 11..17u32 {
+        if v < at32(&t.most, l as usize) {
+            let s = at8(&t.symbols, (v >> (16 - l)).wrapping_add(at32(&t.first, l as usize)) as usize);
+            skip(b, l);
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// A number of so many bits, up to 15: a negative one stands there less 1, without its sign.
+#[inline(always)]
+pub fn number(b: &mut Bits, size: u32) -> i32 {
+    if size == 0 || size > 15 {
+        return 0;
+    }
+    let v = (take(b, size) % 32768) as i32;
+    let half = 1i32 << (size - 1);
+    if v < half { v.wrapping_sub(half.wrapping_mul(2)).wrapping_add(1) } else { v }
+}

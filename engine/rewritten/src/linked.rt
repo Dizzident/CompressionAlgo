@@ -1,0 +1,674 @@
+//! Path 20: fields that follow from other fields, in records that lead to each other. As `lk_find` of prototype/fast/links.h does, this finds chains of records only by the lengths that lead from each to
+//! the next, or by rows of which each begins where the last one ended. In such a chain a field may say how far away something is that stays where it is, so it grows by as much as the place does, or
+//! it may start where the thing that the last record tells of ended. A vote over the chain finds which. A table elsewhere may list what the records say, sorted.
+
+use blocks::{join, put_number};
+use headers::word;
+use links::{Chain, Field};
+use lists::{at64, place, put64};
+use logs::log2;
+use super::Rewritten;
+
+/// The records that a chain needs, those that are asked how their fields follow, how far from a chain its table is looked for, and the most chains.
+const LEAST: usize = 32;
+const SEEN: usize = 1024;
+const NEAR: usize = 1048576;
+const CHAINS: usize = 256;
+/// Words of which it is known how many records follow: as far as a record may lead.
+const RING: usize = 32768;
+/// A record says how long it is and has at least so many fields, of which these are looked at.
+const FIELDS: usize = 3;
+/// Rows are looked for at one place in each KB, and there have to be so many.
+const EACH: usize = 1024;
+const ROWS: usize = 64;
+const STEPS: [usize; 4] = [8, 12, 16, 24];
+
+const NONE: Field = Field { way: 0, other: 0, round: 0 };
+
+/// A chain and where it ends.
+#[derive(Drop)]
+struct Found {
+    c: Chain,
+    end: usize,
+}
+
+fn minus(a: u32, b: u32) -> u32 {
+    a.wrapping_sub(b)
+}
+
+/// Where the record after the one at p is, if that one is all there.
+#[inline(always)]
+fn next(d: &[u8], p: usize, big: bool) -> Option<usize> {
+    if p > d.len() || d.len() - p < 4 {
+        return None;
+    }
+    let long = word(d, p, big) as usize;
+    if long >= 4 * FIELDS && long < 65536 && long % 4 == 0 && long <= d.len() - p - 4 { Some(p + 4 + long) } else { None }
+}
+
+/// The same for a chain, whose records may all be so long.
+fn onward(d: &[u8], c: &Chain, p: usize) -> usize {
+    if c.step > 0 {
+        return p.saturating_add(c.step);
+    }
+    match next(d, p, c.big) {
+        Some(q) => q,
+        None => p,
+    }
+}
+
+/// How many fields of a record are looked at, and how far behind its begin.
+fn fields(c: &Chain) -> usize {
+    if c.step > 0 { c.step / 4 } else { FIELDS }
+}
+
+fn first(c: &Chain) -> usize {
+    if c.step > 0 { 0 } else { 4 }
+}
+
+/// What field k of the record at `now` should be, if the one before is at `was`: the places of the first fields.
+fn guess(d: &[u8], was: usize, now: usize, k: usize, f: Field, big: bool) -> u32 {
+    if was < 4611686018427387904 && now < 4611686018427387904 && k < 6 && f.other < 6 { links::guess(d, was, now, k, f, big) } else { 0 }
+}
+
+fn field(c: &Chain, k: usize) -> Field {
+    if k < c.fields.len() { c.fields[k] } else { NONE }
+}
+
+fn set(c: &mut Chain, k: usize, f: Field) {
+    if k < c.fields.len() {
+        c.fields[k] = f;
+    }
+}
+
+/// Where the first fields of the records are, or of as many as `most`.
+fn places(d: &[u8], c: &Chain, most: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut p = c.at;
+    for _ in 0..if c.count < most { c.count } else { most } {
+        out.push(p.saturating_add(first(c)));
+        p = onward(d, c, p);
+    }
+    out
+}
+
+/// How field k follows from the last record, if it often does as f says, and how often it does.
+fn hits(d: &[u8], at: &[usize], k: usize, f: Field, big: bool) -> u64 {
+    let mut hits: u64 = 0;
+    for i in 1..at.len() {
+        let (was, now) = (place(at, i - 1), place(at, i));
+        hits = hits.saturating_add(if word(d, now.saturating_add(4 * (k % 8)), big) == guess(d, was, now, k, f, big) { 1 } else { 0 });
+        if i == 64 && hits < 8 {
+            break; // hopeless
+        }
+    }
+    hits
+}
+
+/// The best of all ways for field k, if it says more than that the field stays the same or grows evenly.
+fn voted(d: &[u8], at: &[usize], c: &Chain, k: usize) -> Field {
+    let (mut same, mut even, mut last, mut step): (u64, u64, u32, u32) = (0, 0, 0, 0);
+    for i in 0..at.len() {
+        let v = word(d, place(at, i).saturating_add(4 * (k % 8)), c.big);
+        if i > 0 {
+            same = same.saturating_add(if v == last { 1 } else { 0 });
+            even = even.saturating_add(if minus(v, last) == step { 1 } else { 0 });
+            step = minus(v, last);
+        }
+        last = v;
+    }
+    let (mut best, mut pick) = (0, NONE);
+    for way in (if c.step > 0 { 4 } else { 1 })..6u64 {
+        for other in 0..if way > 2 { fields(c) } else { 1 } {
+            for round in 0..(if way > 2 { 8 } else { 1u64 }) {
+                if way > 2 && other == k {
+                    continue;
+                }
+                let f = Field { way, other, round };
+                let n = hits(d, at, k, f, c.big);
+                if n > best {
+                    best = n;
+                    pick = f;
+                }
+            }
+        }
+    }
+    // In rows, which nothing but this rule tells from other data, it has to hold more often: in real tables it did for 63% to 100%, and in chance finds for 34% to 49%.
+    let asked = at.len().saturating_sub(1) as u64;
+    let holds = best.saturating_mul(100) > asked.saturating_mul(if c.step > 0 { 55 } else { 33 }) && best.saturating_mul(4) > even.saturating_mul(5);
+    if holds && best > same.saturating_mul(2) { pick } else { NONE }
+}
+
+/// Whether field k grows by a few steps that come again and again.
+fn steps(d: &[u8], at: &[usize], k: usize, big: bool) -> bool {
+    let mut steps: Vec<u32> = vec![0; 8];
+    let mut last: u32 = 0;
+    let (mut again, mut still): (u64, u64) = (0, 0);
+    for i in 0..at.len() {
+        let v = word(d, place(at, i).saturating_add(4 * (k % 8)), big);
+        if i > 0 {
+            let s = minus(v, last);
+            let mut is = false;
+            for &x in &steps {
+                is = is || x == s;
+            }
+            again = again.saturating_add(if is { 1 } else { 0 });
+            still = still.saturating_add(if s == 0 { 1 } else { 0 });
+            if i % 8 < steps.len() {
+                steps[i % 8] = s;
+            }
+        }
+        last = v;
+    }
+    again.saturating_sub(still).saturating_mul(2) > at.len() as u64
+}
+
+/// Lets the records say how each field follows, and leaves out what comes before the first record that tells the next one.
+fn vote(d: &[u8], x: &mut Found) {
+    let many = fields(&x.c);
+    let at = places(d, &x.c, SEEN);
+    let mut found: Vec<Field> = Vec::new();
+    let mut any = false;
+    for k in 0..many {
+        let f = voted(d, &at, &x.c, k);
+        any = any || f.way > 0;
+        found.push(f);
+    }
+    x.c.fields = found;
+    if x.c.step > 0 && any {
+        // Where a begin is left out, the end has lost what told its high bytes, so it is stored as a size.
+        for k in 0..many {
+            if field(&x.c, k).way > 0 {
+                continue;
+            }
+            for j in 0..many {
+                let f = field(&x.c, j);
+                if f.way == 5 && f.other == k {
+                    set(&mut x.c, k, Field { way: 6, other: j, round: 0 });
+                }
+            }
+            if field(&x.c, k).way == 0 && steps(d, &at, k, x.c.big) {
+                set(&mut x.c, k, Field { way: 7, other: 0, round: 0 });
+            }
+        }
+    }
+    let more = first(&x.c);
+    let mut was: Option<usize> = None;
+    let mut p = x.c.at;
+    for i in 0..x.c.count {
+        if let Some(q) = was {
+            let mut fits = false;
+            for k in 0..many {
+                let f = field(&x.c, k);
+                if f.way > 0 && f.way < 6 {
+                    let now = p.saturating_add(more);
+                    fits = fits || word(d, now.saturating_add(4 * (k % 8)), x.c.big) == guess(d, q.saturating_add(more), now, k, f, x.c.big);
+                }
+            }
+            if fits {
+                x.c.at = q;
+                x.c.count = x.c.count.saturating_sub(i.saturating_sub(1));
+                break;
+            }
+        }
+        was = Some(p);
+        p = onward(d, &x.c, p);
+    }
+    let mut end = x.c.at;
+    for _ in 0..x.c.count {
+        end = onward(d, &x.c, end);
+    }
+    x.end = end;
+}
+
+/// About how many 65536ths of a bit rows take, by how often each value comes in each column, either as it is or as the difference to the one above.
+fn bits(t: &[u8], rows: usize, step: usize) -> u64 {
+    let mut all: u64 = 0;
+    let n = rows.saturating_sub(1) as u64;
+    for k in 0..step {
+        let mut least: Option<u64> = None;
+        for way in 0..2u32 {
+            let mut count: Vec<u64> = vec![0; 256];
+            for i in 1..rows {
+                let at = i.saturating_mul(step).saturating_add(k);
+                let above = if way > 0 && at >= step && at - step < t.len() { t[at - step] } else { 0 };
+                let v = (if at < t.len() { t[at] } else { 0 }).wrapping_sub(above) as usize;
+                let c = at64(&count, v).saturating_add(1);
+                put64(&mut count, v, c);
+            }
+            let mut bits: u64 = 0;
+            for &c in &count {
+                if c > 0 {
+                    bits = bits.saturating_add(c.saturating_mul(log2(n).saturating_sub(log2(c)))).saturating_add(5 * 65536); // and each has to be learned
+                }
+            }
+            least = match least {
+                Some(b) if b <= bits => Some(b),
+                _ => Some(bits),
+            };
+        }
+        all = all.saturating_add(match least {
+            Some(b) => b,
+            None => 0,
+        });
+    }
+    all
+}
+
+fn put_chain(out: &mut Vec<u8>, c: &Chain) {
+    put_number(out, c.at as u64);
+    put_number(out, c.count as u64);
+    put_number(out, (c.step / 2) as u64 + if c.big { 1 } else { 0 });
+    for f in &c.fields {
+        put_number(out, f.way);
+        if f.way > 2 {
+            put_number(out, f.other as u64);
+            put_number(out, f.round);
+        }
+    }
+    if c.step == 0 {
+        put_number(out, c.rows as u64);
+        if c.rows > 0 {
+            put_number(out, c.table as u64);
+            put_number(out, c.by as u64);
+            put_number(out, c.to as u64);
+            put_number(out, c.from as u64);
+        }
+    }
+}
+
+/// d with the chains stored, and what stands in front. They are read again from there, so it is known that the restorer takes them.
+fn stored(d: &[u8], all: &[Found]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, all.len() as u64);
+    for x in all {
+        put_chain(&mut front, &x.c);
+    }
+    if d.len() > 1073741824 {
+        return None;
+    }
+    let (chains, end) = links::chains(&front, 0, d.len())?;
+    let mut inner: Vec<u8> = Vec::with_capacity(d.len());
+    join(&mut inner, d);
+    if end == front.len() && links::forth(&mut inner, &chains) { Some((front, inner)) } else { None }
+}
+
+/// Whether rows take less than 90 hundredths with their fields stored, by a rough estimate.
+fn pays(d: &[u8], c: &Chain) -> bool {
+    let rows = if c.count < 4096 { c.count } else { 4096 };
+    let size = rows.saturating_mul(c.step);
+    if c.at > d.len() || size > d.len() - c.at {
+        return false;
+    }
+    let part = &d[c.at..c.at + size];
+    let mut one: Vec<Found> = Vec::new();
+    one.push(Found { c: Chain { at: 0, count: rows, big: c.big, step: c.step, fields: c.fields.clone(), rows: 0, table: 0, by: 0, to: 0, from: 0 }, end: 0 });
+    match stored(part, &one) {
+        Some((_, t)) => bits(&t, rows, c.step).saturating_mul(100) < bits(part, rows, c.step).saturating_mul(90),
+        None => false,
+    }
+}
+
+/// How rows are told: each begins where the last one ended. The end stands `on - back` bytes behind the begin, or a size does.
+#[derive(Clone, Copy)]
+struct Told {
+    step: usize,
+    back: usize,
+    on: usize,
+    size: bool,
+    big: bool,
+}
+
+/// Whether the row behind the one at p begins where that ended, or less than 64 further on.
+fn begins(d: &[u8], p: usize, t: Told) -> bool {
+    let v = word(d, p, t.big);
+    let e = word(d, p.saturating_add(t.on).saturating_sub(t.back), t.big);
+    let end = if t.size { e.wrapping_add(v) } else { e };
+    let w = word(d, p.saturating_add(t.step), t.big);
+    minus(w, end) < 64 && w > v && end != v
+}
+
+/// The rows around p, if there are enough: where they begin, and how many.
+fn rows_at(d: &[u8], p: usize, t: Told) -> Option<(usize, usize)> {
+    if !begins(d, p, t) {
+        return None;
+    }
+    let far = minus(word(d, p.saturating_add(t.step), t.big), word(d, p, t.big));
+    let mut uneven = false;
+    for k in 1..8usize {
+        let q = p.saturating_add(k * (t.step % 32));
+        if !begins(d, q, t) {
+            return None;
+        }
+        uneven = uneven || minus(word(d, q.saturating_add(t.step), t.big), word(d, q, t.big)) != far;
+    }
+    let most = d.len().saturating_sub(t.step.saturating_mul(2));
+    if !uneven || t.step == 0 || d.len() < t.step.saturating_mul(2) {
+        return None; // what grows evenly is no news
+    }
+    let (mut low, mut high) = (p, p);
+    let (mut q, mut miss) = (p, 0u32);
+    for _ in 0..d.len() {
+        if q > most || miss >= 4 {
+            break;
+        }
+        if begins(d, q, t) {
+            high = q.saturating_add(t.step);
+            miss = 0;
+        } else {
+            miss = miss.saturating_add(1);
+        }
+        q = q.saturating_add(t.step);
+    }
+    q = p;
+    miss = 0;
+    for _ in 0..d.len() {
+        if q < t.step || q - t.step < t.back || miss >= 4 {
+            break;
+        }
+        q = q - t.step;
+        if begins(d, q, t) {
+            low = q;
+            miss = 0;
+        } else {
+            miss = miss.saturating_add(1);
+        }
+    }
+    let count = (high.saturating_sub(low) / t.step).saturating_add(1);
+    if count < ROWS { None } else { Some((low.saturating_sub(t.back), count)) }
+}
+
+fn across(a: &Found, from: usize, to: usize) -> bool {
+    from < a.end && a.c.at < to
+}
+
+/// Rows of a fixed size. Of those that lie across each other, the one with the most rows stays: every other row may fit by chance.
+fn rows(d: &[u8], big: bool, all: &mut Vec<Found>, kept: usize) {
+    let mut out: Vec<Found> = Vec::new();
+    let room = CHAINS.saturating_sub(kept.saturating_add(all.len()));
+    for i in 0..d.len() / EACH {
+        let from = i.saturating_mul(EACH);
+        if from.saturating_add(2 * EACH) > d.len() {
+            break;
+        }
+        let mut within = false;
+        for x in &out {
+            within = within || (x.c.at <= from && from.saturating_add(2 * EACH) <= x.end && x.c.step < 16);
+        }
+        if within {
+            continue;
+        }
+        for step in STEPS {
+            for a in 0..step / 4 {
+                let p = from.saturating_add(24 + 4 * (a % 8));
+                let (v, w) = (word(d, p, big), word(d, p.saturating_add(step), big));
+                if w <= v || w - v > 16777216 {
+                    continue;
+                }
+                // the end stands in one of the words from the step before to the step behind
+                for b in 1..step / 2 {
+                    let (back, on) = (step.saturating_sub(4), (4 * (b % 16)).saturating_sub(4));
+                    if back == on {
+                        continue;
+                    }
+                    for size in [false, true] {
+                        let t = Told { step, back: back.saturating_sub(on), on: on.saturating_sub(back), size, big };
+                        let Some((at, count)) = rows_at(d, p, t) else {
+                            continue;
+                        };
+                        let end = at.saturating_add(count.saturating_mul(step));
+                        let mut other: Option<usize> = None;
+                        for j in 0..out.len() {
+                            if other.is_none() && j < out.len() && across(&out[j], at, end) {
+                                other = Some(j);
+                            }
+                        }
+                        let x = Found { c: Chain { at, count, big, step, fields: Vec::new(), rows: 0, table: 0, by: 0, to: 0, from: 0 }, end };
+                        match other {
+                            Some(j) => {
+                                if j < out.len() && count > out[j].c.count {
+                                    out[j] = x;
+                                }
+                            }
+                            None => {
+                                if out.len() < room {
+                                    out.push(x);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all.append(&mut out);
+}
+
+/// The longest chain to each end. Counted from the end of the data to the start, each word needs only what is known of the one that it leads to, at most 64 KB further on. From the start, any word that
+/// happens to lead into the middle of a chain would hide its first half.
+fn chains(d: &[u8], big: bool, kept: usize) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut counts: Vec<u32> = vec![0; RING];
+    let mut ids: Vec<u16> = vec![0; RING];
+    let words = d.len() / 4;
+    for i in 0..words {
+        let p = 4 * (words - 1 - i);
+        let slot = p / 4 % RING;
+        let mut count: u32 = 0;
+        let mut id: u16 = 0;
+        if let Some(q) = next(d, p, big) {
+            if q <= d.len() && d.len() - q >= 4 {
+                let to = q / 4 % RING;
+                count = (if to < counts.len() { counts[to] } else { 0 }).saturating_add(1);
+                id = if to < ids.len() { ids[to] } else { 0 };
+                if count as usize == LEAST {
+                    if out.len().saturating_add(kept) >= CHAINS {
+                        count = LEAST as u32 - 1;
+                    } else {
+                        id = (out.len() % 65536) as u16;
+                        out.push(Found { c: Chain { at: p, count: 0, big, step: 0, fields: Vec::new(), rows: 0, table: 0, by: 0, to: 0, from: 0 }, end: 0 });
+                    }
+                }
+                let k = id as usize;
+                if count as usize >= LEAST && k < out.len() && count as usize > out[k].c.count {
+                    out[k].c.count = count as usize;
+                    out[k].c.at = p;
+                }
+            }
+        }
+        if slot < counts.len() && slot < ids.len() {
+            counts[slot] = count;
+            ids[slot] = id;
+        }
+    }
+    out
+}
+
+/// The first of the records, sorted by where their things are, whose thing is further on than `to`.
+fn after(all: &[u64], to: u32) -> Option<(u32, u32)> {
+    let (mut low, mut high) = (0, all.len());
+    for _ in 0..64 {
+        if low >= high {
+            break;
+        }
+        let mid = low + (high - low) / 2;
+        if at64(all, mid) / 4294967296 <= to as u64 {
+            low = mid.saturating_add(1);
+        } else {
+            high = mid;
+        }
+    }
+    if low < all.len() { Some(split(at64(all, low))) } else { None }
+}
+
+fn split(v: u64) -> (u32, u32) {
+    ((v / 4294967296) as u32, (v % 4294967296) as u32)
+}
+
+/// Where each record's thing is, and the record, sorted.
+fn sorted(d: &[u8], c: &Chain, by: usize) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for &p in &places(d, c, c.count) {
+        if word(d, p, c.big) > 0 {
+            let i = p.saturating_add(4 * (by % 8));
+            let v = word(d, i, c.big);
+            let to = if field(c, by).way == 4 { v } else { v.wrapping_add((i as u64 % 4294967296) as u32) };
+            out.push(to as u64 * 4294967296 + p.saturating_sub(4) as u64 % 4294967296);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// A table that lists what the records say: where it is, its rows, and by how much what it says differs.
+#[derive(Clone, Copy)]
+struct Table {
+    at: usize,
+    rows: usize,
+    to: u32,
+    from: u32,
+}
+
+/// Whether the row at r is told by the one before.
+fn follows(d: &[u8], s: &[u64], r: usize, t: Table, big: bool) -> bool {
+    match after(s, word(d, r.saturating_sub(8), big).wrapping_add(t.to)) {
+        Some((to, from)) => word(d, r, big) == minus(to, t.to) && word(d, r.saturating_add(4), big) == minus(from, t.from),
+        None => false,
+    }
+}
+
+/// The table around the row at q, if enough of its rows are told by the ones before.
+fn table_at(d: &[u8], s: &[u64], q: usize, t: Table, big: bool) -> Option<Table> {
+    let (mut top, mut last) = (q, q.saturating_add(8));
+    let mut all: i64 = 0;
+    let (mut r, mut best, mut score): (usize, i64, i64) = (q, 0, 0);
+    for _ in 0..d.len() {
+        if r < 8 || score <= best.saturating_sub(16) {
+            break;
+        }
+        score = if follows(d, s, r, t, big) { score.saturating_add(1) } else { score.saturating_sub(1) };
+        r = r - 8;
+        if score > best {
+            best = score;
+            top = r;
+        }
+    }
+    all = all.saturating_add(best);
+    r = q.saturating_add(8);
+    best = 0;
+    score = 0;
+    for _ in 0..d.len() {
+        if r > d.len() || d.len() - r < 8 || score <= best.saturating_sub(16) {
+            break;
+        }
+        score = if follows(d, s, r, t, big) { score.saturating_add(1) } else { score.saturating_sub(1) };
+        if score > best {
+            best = score;
+            last = r;
+        }
+        r = r.saturating_add(8);
+    }
+    all = all.saturating_add(best);
+    if all < 16 { None } else { Some(Table { at: top, rows: (last.saturating_sub(top) / 8).saturating_add(1), to: t.to, from: t.from }) }
+}
+
+/// The table of one chain, by its field `by`. Two rows are looked for that differ as two records do that follow each other, at three places of the sorted list.
+fn table_of(d: &[u8], all: &[Found], x: &Found, by: usize) -> Option<Table> {
+    let s = sorted(d, &x.c, by);
+    let m = s.len();
+    if m < 16 {
+        return None;
+    }
+    let near = NEAR.saturating_add(m.saturating_mul(8));
+    let low = if x.c.at > near { (x.c.at - near).saturating_add(3) / 4 } else { 0 };
+    let high = x.end.saturating_add(near);
+    let high = if high < d.len() { high } else { d.len() };
+    let mut marks: Vec<((u32, u32), (u32, u32))> = Vec::new();
+    for t in 0..3usize {
+        let a = m.saturating_mul(t) / 3;
+        let (one, two) = (split(at64(&s, a)), split(at64(&s, a.saturating_add(1))));
+        marks.push((one, (minus(two.0, one.0), minus(two.1, one.1))));
+    }
+    for i in low..high / 4 {
+        let q = i.saturating_mul(4);
+        if q.saturating_add(16) > high {
+            break;
+        }
+        let (to, from) = (word(d, q, x.c.big), word(d, q.saturating_add(4), x.c.big));
+        let u = minus(word(d, q.saturating_add(8), x.c.big), to);
+        if u == 0 {
+            continue;
+        }
+        for &(one, more) in &marks {
+            if u != more.0 || minus(word(d, q.saturating_add(12), x.c.big), from) != more.1 {
+                continue;
+            }
+            let Some(t) = table_at(d, &s, q, Table { at: 0, rows: 0, to: minus(one.0, to), from: minus(one.1, from) }, x.c.big) else {
+                continue;
+            };
+            let end = t.at.saturating_add(t.rows.saturating_mul(8));
+            let mut over = false;
+            for y in all {
+                over = over || across(y, t.at, end) || (y.c.rows > 0 && t.at < y.c.table.saturating_add(y.c.rows.saturating_mul(8)) && y.c.table < end);
+            }
+            if !over {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+/// All chains of the data, and their tables.
+fn find(d: &[u8]) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    for big in [false, true] {
+        let mut all = chains(d, big, out.len());
+        rows(d, big, &mut all, out.len());
+        for x in all {
+            let mut x = x;
+            vote(d, &mut x);
+            let mut any = false;
+            for f in &x.c.fields {
+                any = any || f.way > 0;
+            }
+            any = any && (x.c.step == 0 || pays(d, &x.c));
+            for y in &out {
+                any = any && !across(y, x.c.at, x.end);
+            }
+            if any {
+                out.push(x);
+            }
+        }
+    }
+    for i in 0..out.len() {
+        for by in 0..FIELDS {
+            if i < out.len() && out[i].c.step == 0 && out[i].c.rows == 0 && field(&out[i].c, by).way != 1 {
+                if let Some(t) = table_of(d, &out, &out[i], by) {
+                    out[i].c.table = t.at;
+                    out[i].c.rows = t.rows;
+                    out[i].c.by = by;
+                    out[i].c.to = t.to;
+                    out[i].c.from = t.from;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// d with what follows from the records before stored as the difference.
+pub fn rewrite(d: &[u8]) -> Option<Rewritten> {
+    if d.len() < 1024 || d.len() > 1073741824 {
+        return None;
+    }
+    let all = find(d);
+    if all.len() == 0 {
+        return None;
+    }
+    let (told, inner) = stored(d, &all)?;
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, 20);
+    join(&mut front, &told);
+    Some(Rewritten { front, inner, rest: None, sure: true })
+}

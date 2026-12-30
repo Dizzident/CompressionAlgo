@@ -22,11 +22,11 @@
 #define VK_TWICE 0
 #endif
 
-enum { VK_LANES = 32, VK_STEPS = 16, VK_PAIRS = 10, VK_SHAPES = 8, VK_IDS = 112, VK_ERR = 1023, VK_HIST = 48, VK_WL = 128 };
+enum { VK_LANES = 32, VK_STEPS = 16, VK_PAIRS = 10, VK_MORE = 8, VK_SLOTS = VK_PAIRS + 1 + VK_MORE, VK_SHAPES = 8, VK_IDS = 112, VK_ERR = 1023, VK_HIST = 48, VK_WL = 128 };
 // Words of 16 bits stand in the order that packing two vectors of 32 bits makes
 static const uint8_t VK_LANE[VK_LANES] = {0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23, 8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31};
-// The samples nearby, two by two: each is `back` steps old, `up` lines above; then which weights go with the one of that step and the one before it (-1: none)
-static const int8_t VK_AT[VK_PAIRS][4] = {{12, 3, 13, -1}, {10, 2, 11, -1}, {8, 2, 6, 9}, {6, 2, 12, 10}, {7, 1, 14, -1}, {5, 1, 4, 7}, {3, 1, 5, 3}, {3, 0, 2, -1}, {1, 1, 15, 8}, {1, 0, 0, 1}};
+// The samples nearby, two by two: each is `back` steps old, `up` lines above; then which weights go with the one of that step and the one before it. All blocks have these
+static const int8_t VK_AT[VK_PAIRS][4] = {{12, 3, 13, 19}, {10, 2, 11, 18}, {8, 2, 6, 9}, {6, 2, 12, 10}, {7, 1, 14, 17}, {5, 1, 4, 7}, {3, 1, 5, 3}, {3, 0, 2, 16}, {1, 1, 15, 8}, {1, 0, 0, 1}};
 
 typedef struct { int16_t c0[64] __attribute__((aligned(64))); uint16_t c1[64]; float q0[32], q1[32]; int low, high; int16_t at[4098], far0[640]; uint16_t far1[640];
 #if VK_TWICE
@@ -39,6 +39,7 @@ typedef struct {                                         // what is the same for
     uint8_t id[128] __attribute__((aligned(64)));        // of each level: how narrow its distribution is
     const VkShape *shape; VkCare care; int top, ff, two;  // two: there are lines of two planes in this band
     int states;                                          // 32, 8 or 1
+    int more; int8_t with[VK_MORE][2];                   // further pairs of samples, for those planes that take them: how many steps back, and how many lines up
     int32_t delta[128], inv[128];                        // vk_delta() of these and its inverse, times 2^24
 #if VK_TWICE
     uint8_t ids[8][32] __attribute__((aligned(32)));     // each 16 of id[] twice, less (by xor) the 16 before them
@@ -49,7 +50,7 @@ typedef struct {                                         // what a block takes
     uint16_t near[VK_STEPS][VK_LANES];                   // the errors of the frame before and of lines above the band, by words; and 4
     uint32_t coded[VK_STEPS], left[VK_STEPS], right[VK_STEPS];           // words that are in the stream; that are left or right of the picture. Others are given by their base
     uint16_t lead[VK_STEPS][2][3];                       // what the first line of a plane takes from the one above left of the picture: sample, error, running sum
-    const uint32_t *w[4];                                // weights of 8 lanes each: that of pair p for the first one at w[p * VK_WL - s / 4]. After them, if there are two planes, that for the error of the first one
+    const uint32_t *w[4];                                // weights of 8 lanes each: that of pair p for the first one at w[p * VK_WL - s / 4]. After them, if there are two planes, that for the error of the first one, and then those of the further pairs
     int full;                                            // all of them are coded
 } VkIn;
 typedef struct { uint16_t v[VK_STEPS][VK_LANES] __attribute__((aligned(64))), r[VK_STEPS][VK_LANES]; int16_t e[VK_STEPS][VK_LANES]; } VkOut;      // by words
@@ -151,8 +152,9 @@ static __attribute__((noinline)) void vk_block_plain(const VkPlane *p, const VkI
         uint8_t at[VK_LANES]; for (int j = 0; j < VK_LANES; j++) at[VK_LANE[j]] = (uint8_t)j;
         for (int l = 0; l < VK_LANES; l++) {
             uint32_t sum = (uint32_t)in->base[s][l];
-            for (int i = 0; i < VK_PAIRS; i++) {
-                const uint32_t q = now[-VK_AT[i][0]][VK_COL(l) - VK_AT[i][1]], g = in->w[l >> 3][i * VK_WL - (s >> 2) + (l & 7)];
+            for (int i = 0; i < VK_PAIRS + p->more; i++) {
+                const int8_t *const at = i < VK_PAIRS ? VK_AT[i] : p->with[i - VK_PAIRS];
+                const uint32_t q = now[-at[0]][VK_COL(l) - at[1]], g = in->w[l >> 3][(i + (i >= VK_PAIRS)) * VK_WL - (s >> 2) + (l & 7)];
                 sum += (uint32_t)((int16_t)q * (int16_t)g) + (uint32_t)((int16_t)(q >> 16) * (int16_t)(g >> 16));
             }
             if (two && l >= 16) sum += (uint32_t)((int32_t)((uint32_t)((int16_t)in->w[l >> 3][VK_PAIRS * VK_WL - (s >> 2) + (l & 7)] * w->e[s & 3][at[l - 16]]) + (1u << p->ff >> 1)) >> p->ff);
@@ -211,7 +213,12 @@ static void vk_plane(VkPlane *p) {
 }
 #ifdef __AVX2__
 #include <immintrin.h>
-static inline void vk_dot(int32_t *P, const uint32_t *q, const uint32_t *w) { _mm256_storeu_si256((__m256i *)P, _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)P), _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)q), _mm256_loadu_si256((const __m256i *)w)))); }
+#ifdef __AVXVNNI__
+#define VK_DOT(s, a, b) _mm256_dpwssd_avx_epi32(s, a, b)
+#else
+#define VK_DOT(s, a, b) _mm256_add_epi32(s, _mm256_madd_epi16(a, b))
+#endif
+static inline void vk_dot(int32_t *P, const uint32_t *q, const uint32_t *w) { _mm256_storeu_si256((__m256i *)P, VK_DOT(_mm256_loadu_si256((const __m256i *)P), _mm256_loadu_si256((const __m256i *)q), _mm256_loadu_si256((const __m256i *)w))); }
 #else
 static inline void vk_dot(int32_t *P, const uint32_t *q, const uint32_t *w) { for (int l = 0; l < 8; l++) P[l] = (int32_t)((uint32_t)P[l] + (uint32_t)((int16_t)q[l] * (int16_t)w[l]) + (uint32_t)((int16_t)(q[l] >> 16) * (int16_t)(w[l] >> 16))); }
 #endif
@@ -226,6 +233,7 @@ static __attribute__((noinline)) void vk_block_any(const VkPlane *p, const VkIn 
         memcpy(P, in->base[s], sizeof P);
         if (two) for (int l = 0; l < 16; l++) P[16 + l] = (int32_t)((uint32_t)P[16 + l] + (uint32_t)(((int16_t)in->w[2 + (l >> 3)][VK_PAIRS * VK_WL - (s >> 2) + (l & 7)] * w->e[s & 3][AT[l + 2]] + (1 << ff >> 1)) >> ff));
         for (int i = 0; i < VK_PAIRS; i++) for (int g = 0; g < 4; g++) vk_dot(P + 8 * g, now[-VK_AT[i][0]] + (g < 2 ? 3 : bo) + 8 * (g & 1) - VK_AT[i][1], in->w[g] + i * VK_WL - (s >> 2));
+        for (int i = 0; i < p->more; i++) for (int g = 0; g < 4; g++) vk_dot(P + 8 * g, now[-p->with[i][0]] + (g < 2 ? 3 : bo) + 8 * (g & 1) - p->with[i][1], in->w[g] + (VK_PAIRS + 1 + i) * VK_WL - (s >> 2));
         memcpy(d1, w->d1[s & 1], sizeof *w->d1); memcpy(d2, w->d2[s & 3], sizeof *w->d2); d1[32] = d2[32] = 0;
         for (int j = 0; j < VK_LANES; j++) S[j] = in->near[s][j] + c.a1 * a1[j] + c.a2 * a2[j] + c.r0 * w->r[j];
         for (int l = 0; l < VK_LANES; l++) { const int j = AT[l + 2], fresh = two ? l & 15 : l; S[j] += d1[fresh ? AT[l + 1] : 32] + d2[fresh > 1 ? AT[l] : 32]; }
@@ -367,7 +375,7 @@ static inline __attribute__((always_inline)) void vk_block_wide_(const VkPlane *
     VKI xh = VK_LOAD(w->xh), xl = VK_LOAD(w->xl), r = VK_LOAD(w->r); __m128i h8 = _mm512_castsi512_si128(xh), l8 = _mm512_castsi512_si128(xl); uint16_t one[2] = {w->xh[0], w->xl[0]}; VKI a[4], d1[2], d2[4], e[4]; const uint8_t *src = w->in;
     for (int i = 0; i < 4; i++) a[i] = VK_LOAD(w->a[i]), d2[i] = VK_LOAD(w->d2[i]), e[i] = VK_LOAD(w->e[i]);
     d1[0] = VK_LOAD(w->d1[0]); d1[1] = VK_LOAD(w->d1[1]);
-    uint32_t (*now)[40] = w->pair + w->pos; const int bo = two ? 22 : 19;
+    uint32_t (*now)[40] = w->pair + w->pos; const int bo = two ? 22 : 19, more = p->more;
     VKI ha = VK_LOADU(now[-1] + 3), hb = VK_LOADU(now[-1] + bo);
     const VKI sign = _mm512_set1_epi32((int)0x80000000), wa0 = _mm512_set1_epi16(c.a1);
     VKI own = _mm512_adds_epu16(_mm512_mullo_epi16(r, w0), _mm512_mullo_epi16(a[3], wa0));      // what a line's own errors say of its next sample
@@ -421,6 +429,7 @@ static inline __attribute__((always_inline)) void vk_block_wide_(const VkPlane *
             if (two) pb = _mm512_add_epi32(pb, _mm512_sra_epi32(_mm512_dpwssd_epi32(round, _mm512_unpacklo_epi16(e[k], zero), VK_WEIGHT(VK_PAIRS, 1)), shift)); \
             VK_MAC(pa, 0, 0, 12, 3) VK_MAC(pb, 0, 1, 12, 3) VK_MAC(pa, 1, 0, 10, 2) VK_MAC(pb, 1, 1, 10, 2) VK_MAC(pa, 2, 0, 8, 2) VK_MAC(pb, 2, 1, 8, 2) VK_MAC(pa, 3, 0, 6, 2) VK_MAC(pb, 3, 1, 6, 2) \
             VK_MAC(pa, 4, 0, 7, 1) VK_MAC(pb, 4, 1, 7, 1) VK_MAC(pa, 5, 0, 5, 1) VK_MAC(pb, 5, 1, 5, 1) VK_MAC(pa, 6, 0, 3, 1) VK_MAC(pb, 6, 1, 3, 1) VK_MAC(pa, 7, 0, 3, 0) VK_MAC(pb, 7, 1, 3, 0) \
+            for (int i = 0; i < more; i++) { const int back = p->with[i][0], up = p->with[i][1]; VK_MAC(pa, VK_PAIRS + 1 + i, 0, back, up) VK_MAC(pb, VK_PAIRS + 1 + i, 1, back, up) } \
             const VKI ua = _mm512_alignr_epi32(ha, zero, 15), ub = _mm512_alignr_epi32(hb, two ? zero : ha, 15); \
             pa = _mm512_dpwssd_epi32(pa, VK_WEIGHT(8, 0), ua); pb = _mm512_dpwssd_epi32(pb, VK_WEIGHT(8, 1), ub); \
             pa = _mm512_dpwssd_epi32(pa, VK_WEIGHT(9, 0), ha); pb = _mm512_dpwssd_epi32(pb, VK_WEIGHT(9, 1), hb); \
@@ -532,7 +541,7 @@ static inline __attribute__((always_inline)) void vk_block_twice_(const VkPlane 
     const V2 zero = _mm256_setzero_si256(), ones = _mm256_set1_epi16(1), low15 = _mm256_set1_epi16(32767), most = _mm256_set1_epi32(p->top << 8), top = _mm256_set1_epi16((short)p->top), limit = _mm256_set1_epi16(VK_ERR), turn = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
     const V2 half = _mm256_set1_epi32(128), whole = _mm256_set1_epi32(-256), eh = _mm256_set1_epi32(1 << (8 - p->ff) >> 1), middle = _mm256_set1_epi16(16384); const __m128i down = _mm_cvtsi32_si128(8 - p->ff), shift = _mm_cvtsi32_si128(p->ff);
     const V2 wa = _mm256_set1_epi16((short)(c.a1 + c.r0)), wa0 = _mm256_set1_epi16(c.a1), wb = _mm256_set1_epi16(c.a2), w0 = _mm256_set1_epi16(c.r0), wc = _mm256_set1_epi16(c.c), wd = _mm256_set1_epi16(c.d), wr1 = _mm256_set1_epi16(c.r1), wg = _mm256_set1_epi16(c.g), wr2 = _mm256_set1_epi16(c.r2);
-    const int bo = two ? 22 : 19; uint32_t (*now)[40] = w->pair + w->pos; const uint8_t *src = w->in;
+    const int bo = two ? 22 : 19, more = p->more; uint32_t (*now)[40] = w->pair + w->pos; const uint8_t *src = w->in;
     V2 xh0 = V2_LOAD(w->xh), xh1 = V2_LOAD(w->xh + 16), xl0 = V2_LOAD(w->xl), xl1 = V2_LOAD(w->xl + 16), r0 = V2_LOAD(w->r), r1 = V2_LOAD(w->r + 16); __m128i h8 = _mm256_castsi256_si128(xh0), l8 = _mm256_castsi256_si128(xl0); uint16_t one[2] = {w->xh[0], w->xl[0]};
     V2 a[4][2], d1[2][2], d2[4][2], e[4][2];             // the two that go by lanes above are moved to those already
     #pragma GCC unroll 4
@@ -546,7 +555,7 @@ static inline __attribute__((always_inline)) void vk_block_twice_(const VkPlane 
     #pragma GCC unroll 1
     for (int s4 = 0; s4 < VK_STEPS; s4 += 4) {
         const uint32_t *const W0 = in->w[0] - (s4 >> 2), *const W1 = in->w[1] - (s4 >> 2), *const W2 = in->w[2] - (s4 >> 2), *const W3 = in->w[3] - (s4 >> 2);
-        #define VT_ADD(P, q, W, i) P = _mm256_add_epi32(P, _mm256_madd_epi16(q, V2_LOAD((W) + (i) * VK_WL)));
+        #define VT_ADD(P, q, W, i) P = VK_DOT(P, q, V2_LOAD((W) + (i) * VK_WL));
         #define VT_MAC(i, back, up) VT_ADD(P0, V2_LOAD(now[s - (back)] + 3 - (up)), W0, i) VT_ADD(P1, V2_LOAD(now[s - (back)] + 11 - (up)), W1, i) VT_ADD(P2, V2_LOAD(now[s - (back)] + bo - (up)), W2, i) VT_ADD(P3, V2_LOAD(now[s - (back)] + bo + 8 - (up)), W3, i)
         #define VT_CLAMP(P) P = _mm256_min_epi32(_mm256_max_epi32(P, zero), most);
         #define VT_LEVEL(x) _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(x)), 20)
@@ -603,6 +612,7 @@ static inline __attribute__((always_inline)) void vk_block_twice_(const VkPlane 
             const int s = s4 + k; V2 P0 = V2_LOAD(in->base[s]), P1 = V2_LOAD(in->base[s] + 8), P2 = V2_LOAD(in->base[s] + 16), P3 = V2_LOAD(in->base[s] + 24); \
             if (two) { const V2 round = _mm256_set1_epi32(1 << p->ff >> 1); P2 = _mm256_add_epi32(P2, _mm256_sra_epi32(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_unpacklo_epi16(e[k][0], zero), V2_LOAD(W2 + VK_PAIRS * VK_WL))), shift)); P3 = _mm256_add_epi32(P3, _mm256_sra_epi32(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_unpacklo_epi16(e[k][1], zero), V2_LOAD(W3 + VK_PAIRS * VK_WL))), shift)); } \
             VT_MAC(0, 12, 3) VT_MAC(1, 10, 2) VT_MAC(2, 8, 2) VT_MAC(3, 6, 2) VT_MAC(4, 7, 1) VT_MAC(5, 5, 1) VT_MAC(6, 3, 1) VT_MAC(7, 3, 0) \
+            for (int i = 0; i < more; i++) { const int back = p->with[i][0], up = p->with[i][1]; VT_MAC(VK_PAIRS + 1 + i, back, up) } \
             { const V2 t0 = _mm256_permutevar8x32_epi32(H0, turn), t1 = _mm256_permutevar8x32_epi32(H1, turn), t2 = _mm256_permutevar8x32_epi32(H2, turn), t3 = _mm256_permutevar8x32_epi32(H3, turn); \
               VT_ADD(P0, _mm256_blend_epi32(t0, zero, 1), W0, 8) VT_ADD(P1, _mm256_blend_epi32(t1, t0, 1), W1, 8) VT_ADD(P2, _mm256_blend_epi32(t2, two ? zero : t1, 1), W2, 8) VT_ADD(P3, _mm256_blend_epi32(t3, t2, 1), W3, 8) } \
             VT_ADD(P0, H0, W0, 9) VT_ADD(P1, H1, W1, 9) VT_ADD(P2, H2, W2, 9) VT_ADD(P3, H3, W3, 9) VT_CLAMP(P0) VT_CLAMP(P1) VT_CLAMP(P2) VT_CLAMP(P3) \

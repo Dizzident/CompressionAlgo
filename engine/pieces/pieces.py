@@ -58,9 +58,10 @@ def build(source, to, change=lambda text: text, options=("-O1", "-g", "-fsanitiz
     with tempfile.TemporaryDirectory() as src:
         src = Path(src)
         for f in [*FAST.glob("*.h"), *FAST.glob("*.c"), *Path(__file__).parent.glob("*.h"), source]:
+            assert not (src / f.name).exists(), f"{f} has the name of another file, rename the one in engine/"
             shutil.copy(f, src)
         (src / "fast.c").write_text(change((FAST / "fast.c").read_text()))
-        sais = FAST / "lib/libsais"
+        sais = ROOT / "prototype/fast/lib/libsais"  # no commit has it, see prototype/fast/fetch.sh
         subprocess.run(["nice", "cc", *options, "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{sais}/include", "-w", *os.environ.get("CFLAGS", "").split(),
                         src / source.name, sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
 

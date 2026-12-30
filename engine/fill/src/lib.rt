@@ -3,12 +3,15 @@
 
 //! Packs what a block holds. Each way of packing that fits the data is tried, and the smallest is taken: the data as it is, the coder for at most four byte values,
 //! the one for rows of bits, path 1, which takes repeats out, path 4, which sorts it or foretells each byte by the last ones, path 2 for tables of numbers, path 3 for pictures, the paths
-//! that rewrite the data so that it packs better (see the crate `rewritten`), and paths 7 and 23, which unpack the streams that the data holds (see `apart`). `fill` promises that what is taken comes back, so which one it is matters only for the size.
+//! that rewrite the data so that it packs better (see the crate `rewritten`), path 10, which makes columns of records that say how long they are, and paths 7 and 23, which unpack the streams that the data holds (see `apart`). `fill` promises that what is taken comes back, so which one it is matters only for the size.
 
 mod apart;
 
 use blocks::{check_sum, join, put_four, put_number};
 use bundle::{Filled, Filler};
+use entry::Place;
+use apart::Sight;
+use mosaics::{without, Without};
 
 /// The data as it is.
 fn stored(d: &[u8]) -> Vec<u8>
@@ -33,7 +36,7 @@ fn letters(vals: &[u8], d: &[u8]) -> Vec<u8>
     requires some { 1 ≤ length vals.now }
     requires few { length vals.now ≤ 4 }
     requires within { specs.Within vals.now d.now }
-    requires small { length d.now ≤ 33554432 }
+    requires small { length d.now ≤ 67108864 }
     ensures { result ≡ specs.letters_of vals.now d.now }
 {
     let c = few::encode(vals, d);
@@ -47,7 +50,7 @@ fn letters(vals: &[u8], d: &[u8]) -> Vec<u8>
 
 /// Rows of bits, each l bytes long.
 fn rows(l: usize, d: &[u8]) -> Vec<u8>
-    requires { (8 ≤ l) × (l ≤ 1024) × (length d.now ≤ 33554432) }
+    requires { (8 ≤ l) × (l ≤ 1024) × (length d.now ≤ 67108864) }
     ensures { result ≡ specs.rows_of l d.now }
 {
     let c = bitmaps::encode(l, d);
@@ -60,6 +63,12 @@ fn rows(l: usize, d: &[u8]) -> Vec<u8>
 
 /// Up to so many bytes, data is packed in more ways than those that seem to pay.
 const SHORT: usize = 65536;
+
+/// Text that spells out bytes may hold such text again, which the restorer takes so many times.
+const SPELLED: u32 = 3;
+
+/// So many pieces may a block have.
+const PIECES: usize = 1024;
 
 /// The shortest and the longest row, and how many bytes are looked at to find how long it is.
 const SHORTEST: usize = 8;
@@ -139,7 +148,7 @@ pub fn find_rows(d: &[u8]) -> Option<usize>
 
 /// The coder for few values, if there are at most four.
 fn as_letters(d: &[u8]) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
 {
     let vals = few::values(d)?;
@@ -148,27 +157,67 @@ fn as_letters(d: &[u8]) -> Option<Vec<u8>>
 
 /// The coder for rows of bits, if this looks like them.
 fn as_rows(d: &[u8]) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
 {
     let l = find_rows(d)?;
     Some(rows(l, d))
 }
 
-/// Sorted, or each byte foretold by the last ones, if a part of the data gets smaller. `text` says that it was made of text.
-fn as_bytes(d: &[u8], text: bool, jobs: usize) -> Option<Vec<u8>>
+/// What data was packed to, and how much memory the paths in it may ask for, besides the data itself. 0: no more than any path may, which is six times the data.
+#[derive(Drop)]
+pub struct Part {
+    pub inside: Vec<u8>,
+    pub room: u64,
+}
+
+/// Sorted, or each byte foretold by the last ones, if a part of the data gets smaller. `text` says that it was made of text. It asks for up to `most` bytes of memory.
+fn as_bytes(d: &[u8], text: bool, jobs: usize, most: u64) -> Option<Part>
     requires { length d.now < 2147483648 }
-    ensures { length d.now ≤ 33554432 → (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
+    ensures { length d.now ≤ 67108864 → (x : _) → result ≡ Some x → (room : ℕ) → x.room ≤ room → 6 * length d.now ≤ room → specs.Within_room room d.now x.inside }
 {
     let choice = settled::way(d, text);
     if !choice.pays {
         return None;
     }
-    let c = settled::pack(d, choice.way, jobs);
+    let (c, room) = settled::pack(d, choice.way, jobs, most);
     let mut out: Vec<u8> = Vec::new();
     put_number(&mut out, 4);
     join(&mut out, &c);
-    Some(out)
+    Some(Part { inside: out, room })
+}
+
+/// As records, whose bytes are foretold from those above and before them, if a part of the data gets smaller so.
+fn columned(d: &[u8], jobs: usize) -> Option<Part>
+    requires { length d.now < 2147483648 }
+    ensures { length d.now ≤ 67108864 → (x : _) → result ≡ Some x → (room : ℕ) → x.room ≤ room → 6 * length d.now ≤ room → specs.Within_room room d.now x.inside }
+{
+    let long = settled::records(d)?;
+    if long < 1 || long > 1048576 {
+        return None;
+    }
+    let c = columns::pack(d, long, jobs)?;
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 6);
+    join(&mut out, &c);
+    Some(Part { inside: out, room: 0 })
+}
+
+/// As tokens, if this looks like text that is smaller so. It asks for up to `most` bytes of memory.
+fn told(d: &[u8], most: u64) -> Option<Part>
+    requires { length d.now < 2147483648 }
+    ensures { length d.now ≤ 67108864 → (x : _) → result ≡ Some x → (room : ℕ) → x.room ≤ room → 6 * length d.now ≤ room → specs.Within_room room d.now x.inside }
+{
+    if !settled::recurs(d) {
+        return None;
+    }
+    let sep = tokens::separator(d);
+    let (c, took) = tokens::packed(d, sep, suited::relates(d), most as usize)?;
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 17);
+    put_number(&mut out, sep as u64);
+    put_stream(&mut out, &c);
+    Some(Part { inside: out, room: took as u64 })
 }
 
 /// What rewriting led to, and how much memory the paths in it ask for, besides the data itself.
@@ -179,8 +228,9 @@ pub struct Layers {
     pub sure: bool,
 }
 
-/// Rewritten in all the ways that pay, one within the other, and what comes of that sorted or foretold. `sure` says that this is smaller for sure than the data as it was, packed so.
-fn layered(d: &[u8], jobs: usize) -> Option<Layers> {
+/// Rewritten in all the ways that pay, one within the other, and what comes of that sorted or foretold, in up to `most` bytes of memory. `sure` says that this is smaller for sure than the data as it was, packed so.
+fn layered(d: &[u8], jobs: usize, most: u64, depth: u32) -> Option<Layers> {
+    let mut depth = depth;
     let mut sure = d.len() > SHORT;
     let mut held: u64 = 0;
     let mut room = (d.len() as u64).saturating_mul(6); // which each path may ask for besides what the ones around it hold
@@ -189,36 +239,54 @@ fn layered(d: &[u8], jobs: usize) -> Option<Layers> {
     let mut rests: Vec<Vec<u8>> = Vec::new();
     for way in 0..rewritten::WAYS {
         let next = match &now {
-            None => rewritten::rewrite(d, way),
-            Some(x) => rewritten::rewrite(x, way),
+            None => rewritten::rewrite(d, way, depth),
+            Some(x) => rewritten::rewrite(x, way, depth),
         };
-        if let Some(x) = next {
-            join(&mut out, &x.front);
+        if let Some((x, deeper)) = next {
             let long = x.inner.len() as u64;
+            let more = match &x.rest {
+                None => held.saturating_add(long),
+                Some(rest) => held.saturating_add(long).saturating_add(rest.len() as u64),
+            };
+            let all = long.saturating_mul(6).saturating_add(more);
+            if all > most {
+                continue; // the restorer may not have the memory for one more
+            }
+            room = if all > room { all } else { room };
+            held = more;
+            depth = deeper;
+            join(&mut out, &x.front);
             now = Some(x.inner);
             sure = sure && x.sure;
             if let Some(rest) = x.rest {
-                held = held.saturating_add(rest.len() as u64);
                 rests.push(edges(&rest, jobs));
             }
-            held = held.saturating_add(long);
-            let most = long.saturating_mul(6).saturating_add(held);
-            room = if most > room { most } else { room };
         }
     }
     let inner = now?;
     let mut best = stored(&inner);
+    let mut asks: u64 = 0;
     if inner.len() < 2147483648 {
         let text = settled::is_text(d);
-        if let Some(x) = as_bytes(&inner, text, jobs) {
-            if x.len() < best.len() {
-                best = x;
+        if let Some(x) = as_bytes(&inner, text, jobs, most.saturating_sub(held)) {
+            if x.inside.len() < best.len() {
+                best = x.inside;
+                asks = x.room;
             }
         }
         if !text {
+            let least = best.len();
+            if let Some(x) = columned(&inner, jobs) {
+                if x.inside.len() < best.len() {
+                    best = x.inside;
+                }
+            }
             best = numbers(&inner, best, jobs);
+            asks = if best.len() < least { 0 } else { asks };
         }
     }
+    let all = held.saturating_add(asks);
+    room = if asks > 0 && all > room { all } else { room };
     join(&mut out, &best);
     for i in 0..rests.len() {
         let k = rests.len() - 1 - i;
@@ -227,6 +295,47 @@ fn layered(d: &[u8], jobs: usize) -> Option<Layers> {
         }
     }
     Some(Layers { inside: out, room, sure })
+}
+
+/// A part of path 10 behind its length, sorted or foretold if that is smaller, where the parts before take `held` bytes. Returns how much memory it asks for, with these.
+fn blob(out: &mut Vec<u8>, d: &[u8], jobs: usize, most: u64, held: u64) -> u64 {
+    put_number(out, d.len() as u64);
+    if d.len() == 0 {
+        return held;
+    }
+    let held = held.saturating_add(d.len() as u64);
+    let mut best = stored(d);
+    let mut asks = (d.len() as u64).saturating_mul(6);
+    if d.len() < 2147483648 {
+        // whatever a few pieces of it say: it is short, and much of it may be noise
+        let way = settled::way(d, false).way;
+        let (c, room) = settled::pack(d, way, jobs, most.saturating_sub(held));
+        if c.len() < d.len() {
+            best = Vec::new();
+            put_number(&mut best, 4);
+            join(&mut best, &c);
+            asks = if room > asks { room } else { asks };
+        }
+    }
+    join(out, &best);
+    held.saturating_add(asks)
+}
+
+/// Taken apart into columns, if the data is made of records that say how long they are. It asks for up to `most` bytes of memory.
+fn records(d: &[u8], jobs: usize, most: u64) -> Option<Part> {
+    let x = chained::chained(d)?;
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 10);
+    join(&mut out, &x.front);
+    let mut held: u64 = 0;
+    let mut room = (d.len() as u64).saturating_mul(6);
+    for part in [&x.words, &x.texts, &x.other] {
+        let all = blob(&mut out, part, jobs, most, held);
+        held = held.saturating_add(part.len() as u64);
+        room = if all > room { all } else { room };
+    }
+    put_stream(&mut out, &x.code);
+    Some(Part { inside: out, room })
 }
 
 /// As a table or a picture, if one of them is smaller.
@@ -242,28 +351,55 @@ fn numbers(d: &[u8], best: Vec<u8>, jobs: usize) -> Vec<u8> {
 }
 
 /// The same, if it is smaller than `best` bytes and comes back.
-fn as_layers(d: &[u8], best: usize, jobs: usize) -> (Option<Filled>, bool)
-    requires { length d.now ≤ 33554432 }
+fn as_layers(d: &[u8], best: usize, jobs: usize, most: u64, refused: &mut Vec<u8>) -> (Option<Filled>, bool)
+    requires { length d.now ≤ 67108864 }
     ensures { (x : _) → result.0 ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
 {
-    let x = match layered(d, jobs) {
+    let x = match layered(d, jobs, most, 0) {
         None => return (None, false),
         Some(x) => x,
     };
-    if x.inside.len() < best { (filled(d, x.inside, x.room), x.sure) } else { (None, false) }
+    if x.inside.len() < best { (filled(d, x.inside, x.room, refused), x.sure) } else { (None, false) }
 }
 
 /// How much memory a block of n bytes says at least that restoring it takes, in MiB.
 fn mib(n: usize) -> u32
-    requires { n ≤ 33554432 }
+    requires { n ≤ 67108864 }
     ensures { result ≡ specs.mib_of n }
 {
     (33 + n / 131072) as u32
 }
 
-/// What a packer wrote that promises nothing, if the restorer gives the data for it in so much memory.
-fn tried(d: &[u8], inside: Vec<u8>, mib: u32) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+/// More memory than this no block of n bytes gets for its paths, whatever it says, see `inside::limit`.
+fn limit(n: usize) -> u64
+    requires { n ≤ 67108864 }
+    ensures { result ≡ specs.limit n }
+{
+    8 * (if n < 33554432 { n } else { 33554432 }) as u64 + 1409286144
+}
+
+/// How much memory a block of n bytes says that restoring it takes, in MiB, if its paths ask for `room`.
+fn stated(n: usize, room: u64) -> u32
+    requires { n ≤ 67108864 }
+    ensures { (specs.mib_of n ≤ result) × ((result ≤ 1048576) × (room ≤ specs.limit n → room ≤ specs.room_of (result * 1048576) n)) }
+{
+    let least = mib(n);
+    let most = limit(n);
+    let room = if room < most { room } else { most };
+    let all = 34 + (2 * n / 1048576) as u32 + (room / 1048576) as u32;
+    if room == 0 || all < least { least } else { all }
+}
+
+/// Notes which path this is.
+fn note(refused: &mut Vec<u8>, inside: &[u8]) {
+    if inside.len() > 0 {
+        refused.push(inside[0]);
+    }
+}
+
+/// What a packer wrote that promises nothing, if the restorer gives the data for it in so much memory. If it doesn't, the packer has a fault, and `refused` gets the number of its path.
+fn tried(d: &[u8], inside: Vec<u8>, mib: u32, refused: &mut Vec<u8>) -> Option<Vec<u8>>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.ComesIn mib d.now x }
 {
     let mut block: Vec<u8> = Vec::new();
@@ -272,9 +408,13 @@ fn tried(d: &[u8], inside: Vec<u8>, mib: u32) -> Option<Vec<u8>>
     join(&mut block, &inside);
     let back = match inside::unpack(&block, mib as u64 * 1048576) {
         Ok(back) => back,
-        Err(_) => return None,
+        Err(_) => {
+            note(refused, &inside);
+            return None;
+        }
     };
     if back[..] != d[..] {
+        note(refused, &inside);
         return None;
     }
     Some(inside)
@@ -288,28 +428,28 @@ fn repeated(d: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether path 4 is worth its time, if this is what d becomes without its repeats. Path 4 knows of repeats itself, so a part of what is left without them has to get smaller. But where they
-/// make up most of the data, it may be short ones that come in some order, which path 4 foretells.
+/// Whether path 4 is worth its time, if this is what d becomes without its repeats. It is where that is little. Else parts of the data tell, but where repeats make up most of it, they may be
+/// short ones that come in some order, which path 4 foretells.
 fn sorts(d: &[u8], left: &[u8]) -> bool {
-    left.len() < d.len() / 3 || settled::yields(left)
+    left.len() < d.len() / 3 || left.len() <= 131072 || settled::yields(d)
 }
 
 /// The same, if it is smaller than `best` bytes then.
-fn as_repeats(d: &[u8], best: usize) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+fn as_repeats(d: &[u8], best: usize, refused: &mut Vec<u8>) -> Option<Vec<u8>>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
 {
     let out = repeated(d);
-    if out.len() < best { tried(d, out, mib(d.len())) } else { None }
+    if out.len() < best { tried(d, out, mib(d.len()), refused) } else { None }
 }
 
-/// What stands around the rows of a table: as it is, or sorted or foretold.
+/// What stands around the rows of a table: as it is, or sorted or foretold. There is little of it, so its parts aren't told of each other.
 fn edges(d: &[u8], jobs: usize) -> Vec<u8> {
     let plain = stored(d);
     if d.len() < 2147483648 {
-        if let Some(x) = as_bytes(d, false, jobs) {
-            if x.len() < plain.len() {
-                return x;
+        if let Some(x) = as_bytes(d, false, jobs, 0) {
+            if x.inside.len() < plain.len() {
+                return x.inside;
             }
         }
     }
@@ -323,16 +463,21 @@ fn table(d: &[u8], best: usize, jobs: usize) -> Option<Vec<u8>> {
     if guess / 2 > best {
         return None;
     }
+    let mut front = edges(&tabled::around(d, &plan), jobs);
+    let own = tabled::joined(d, &plan, front.len());
+    if own.head != plan.head {
+        front = edges(&tabled::around(d, &own), jobs);
+    }
     let mut out: Vec<u8> = Vec::new();
     put_number(&mut out, 2);
-    join(&mut out, &tabled::write(d, &plan, 1, &edges(&tabled::around(d, &plan), jobs)));
+    join(&mut out, &tabled::write(d, &own, 1, &front));
     if out.len() < best { Some(out) } else { None }
 }
 
 /// The numbers in the lines of a text as a table, and the rest sorted.
 fn split_up(d: &[u8], ends: u8, jobs: usize) -> Option<Vec<u8>> {
     let x = split::split(d, ends)?;
-    let (plan, _) = tabled::known(&x.table, 4, x.count)?;
+    let plan = tabled::known(&x.table, 4, x.count)?;
     let mut out: Vec<u8> = Vec::new();
     put_number(&mut out, 5);
     join(&mut out, &x.front);
@@ -341,46 +486,75 @@ fn split_up(d: &[u8], ends: u8, jobs: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The smallest that comes of that with the bytes that may end the rows, and which one it was.
+fn best_split(d: &[u8], some: &[settled::Ends], jobs: usize) -> Option<(Vec<u8>, u8)> {
+    let mut best: Option<(Vec<u8>, u8)> = None;
+    for i in 0..some.len() {
+        let ends = some[i].rows;
+        let mut new = true;
+        'before: for j in 0..i {
+            if some[j].rows == ends {
+                new = false;
+            }
+        }
+        if new {
+            if let Some(x) = split_up(d, ends, jobs) {
+                let least = match &best {
+                    Some((y, _)) => y.len(),
+                    None => usize::MAX,
+                };
+                if x.len() < least {
+                    best = Some((x, ends));
+                }
+            }
+        }
+    }
+    best
+}
+
 /// The same for a text with lines of numbers, if that seems to take less than `best` bytes. A part of the data tells, but columns are learned slowly.
 fn lines(d: &[u8], best: usize, jobs: usize) -> Option<Vec<u8>> {
     if d.len() < 64 || d.len() >= 2147483648 || !settled::is_text(d) {
         return None;
     }
-    let ends = match settled::table(d)? {
-        arranged::Order::Fields(ends, _) => ends,
-        _ => return None,
-    };
-    if d.len() > 4 * SHORT {
+    let some = settled::tables(d);
+    let out = if d.len() > 4 * SHORT {
         let from = d.len() / 2;
         let part = &d[from..from + SHORT];
+        let (x, ends) = best_split(part, &some, 1)?;
         let (last, sorted) = settled::takes(part);
         let least = if last < sorted { last } else { sorted };
-        if split_up(part, ends, 1)?.len() as u64 / 5 > least / 4 {
+        if x.len() as u64 / 5 > least / 4 {
             return None;
         }
-    }
-    let out = split_up(d, ends, jobs)?;
+        split_up(d, ends, jobs)?
+    } else {
+        best_split(d, &some, jobs)?.0
+    };
     if out.len() < best { Some(out) } else { None }
 }
 
 /// The same, if it comes back.
-fn as_lines(d: &[u8], best: usize, jobs: usize) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+fn as_lines(d: &[u8], best: usize, jobs: usize, refused: &mut Vec<u8>) -> Option<Vec<u8>>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
 {
     let out = lines(d, best, jobs)?;
-    tried(d, out, mib(d.len()))
+    tried(d, out, mib(d.len()), refused)
 }
 
 /// As a picture, if one may take less than `best` bytes. `known` says how the pixels stand in it, where that is known.
 fn picture(d: &[u8], known: Option<pictured::Shape>, best: usize, jobs: usize) -> Option<Vec<u8>> {
-    let (shape, guess) = match known {
-        Some(s) => (s, pictured::takes(d, &s)),
-        None => pictured::find(d)?,
+    let shape = match known {
+        Some(s) => s, // the guess doesn't know of hidden planes, so it isn't asked here
+        None => {
+            let (s, guess) = pictured::find(d)?;
+            if guess / 5 * 4 > best {
+                return None;
+            }
+            s
+        }
     };
-    if guess / 5 * 4 > best {
-        return None;
-    }
     let mut out: Vec<u8> = Vec::new();
     put_number(&mut out, 3);
     join(&mut out, &pictured::write(d, &shape, &edges(&pictured::around(d, &shape), jobs)));
@@ -388,50 +562,54 @@ fn picture(d: &[u8], known: Option<pictured::Shape>, best: usize, jobs: usize) -
 }
 
 /// The same, if it comes back.
-fn as_picture(d: &[u8], best: usize, jobs: usize) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+fn as_picture(d: &[u8], best: usize, jobs: usize, refused: &mut Vec<u8>) -> Option<Vec<u8>>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
 {
     let out = picture(d, None, best, jobs)?;
-    tried(d, out, mib(d.len()))
+    tried(d, out, mib(d.len()), refused)
 }
 
 /// The same, if it comes back.
-fn as_table(d: &[u8], best: usize, jobs: usize) -> Option<Vec<u8>>
-    requires { length d.now ≤ 33554432 }
+fn as_table(d: &[u8], best: usize, jobs: usize, refused: &mut Vec<u8>) -> Option<Vec<u8>>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : List ℕ) → result ≡ Some x → specs.Comes d.now x }
 {
     let out = table(d, best, jobs)?;
-    tried(d, out, mib(d.len()))
+    tried(d, out, mib(d.len()), refused)
 }
 
 /// The same with as much memory as the paths in it need: `room`, besides the data itself.
-fn filled(d: &[u8], inside: Vec<u8>, room: u64) -> Option<Filled>
-    requires { length d.now ≤ 33554432 }
+fn filled(d: &[u8], inside: Vec<u8>, room: u64, refused: &mut Vec<u8>) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
 {
-    let least = mib(d.len());
-    // more than this no block gets, whatever it says, see `inside::limit`
-    let most = (8 * d.len() as u64 + 1409286144) / 1048576;
-    let more = if room / 1048576 < most { room / 1048576 } else { most };
-    let mib = 34 + (2 * d.len() / 1048576) as u32 + more as u32;
-    let mib = if mib < least { least } else { mib };
-    let inside = tried(d, inside, mib)?;
+    let mib = stated(d.len(), room);
+    let inside = tried(d, inside, mib, refused)?;
     Some(Filled { mib, inside })
 }
 
 /// With its packed streams unpacked, if it holds any.
-fn as_parts(d: &[u8], jobs: usize) -> Option<Filled>
-    requires { length d.now ≤ 33554432 }
+fn as_parts(d: &[u8], jobs: usize, most: u64, times: u32, seen: Option<Sight>, refused: &mut Vec<u8>) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
     ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
 {
-    let x = apart::whole(d, jobs)?;
-    filled(d, x.inside, x.room)
+    let x = apart::whole(d, jobs, most, times, seen)?;
+    filled(d, x.inside, x.room, refused)
+}
+
+/// As records that say how long they are, if that is smaller than `best` bytes.
+fn as_records(d: &[u8], best: usize, jobs: usize, most: u64, refused: &mut Vec<u8>) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    let x = records(d, jobs, most)?;
+    if x.inside.len() < best { filled(d, x.inside, x.room, refused) } else { None }
 }
 
 /// The smaller of two ways to pack the data.
 fn smaller(d: &[u8], best: Filled, other: Option<Vec<u8>>) -> Filled
-    requires small { length d.now ≤ 33554432 }
+    requires small { length d.now ≤ 67108864 }
     requires best { specs.Kept d.now best.mib best.inside }
     requires other { (x : List ℕ) → other ≡ Some x → specs.Comes d.now x }
     ensures { specs.Kept d.now result.mib result.inside }
@@ -444,7 +622,7 @@ fn smaller(d: &[u8], best: Filled, other: Option<Vec<u8>>) -> Filled
 
 /// The same, where the other way may need more memory.
 fn better(d: &[u8], best: Filled, other: Option<Filled>) -> Filled
-    requires small { length d.now ≤ 33554432 }
+    requires small { length d.now ≤ 67108864 }
     requires best { specs.Kept d.now best.mib best.inside }
     requires other { (x : _) → other ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
     ensures { specs.Kept d.now result.mib result.inside }
@@ -455,27 +633,478 @@ fn better(d: &[u8], best: Filled, other: Option<Filled>) -> Filled
     }
 }
 
+/// What a path wrote that comes back in as much memory as it asks for.
+fn asking(d: &[u8], x: Part) -> Option<Filled>
+    requires small { length d.now ≤ 67108864 }
+    requires back { (room : ℕ) → x.room ≤ room → 6 * length d.now ≤ room → specs.Within_room room d.now x.inside }
+    ensures { (y : _) → result ≡ Some y → specs.ComesIn y.mib d.now y.inside × (specs.mib_of (length d.now) ≤ y.mib) × (y.mib ≤ 1048576) }
+{
+    if x.room > limit(d.len()) {
+        return None;
+    }
+    Some(Filled { mib: stated(d.len(), x.room), inside: x.inside })
+}
+
+/// By path 4, in as much memory as that asks for.
+fn as_last(d: &[u8], jobs: usize, most: u64) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    asking(d, as_bytes(d, false, jobs, most)?)
+}
+
+/// As records, by path 6.
+fn as_columns(d: &[u8], jobs: usize) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    asking(d, columned(d, jobs)?)
+}
+
+/// As tokens, if d is text that this suits, in as much memory as that asks for.
+fn as_tokens(d: &[u8], most: u64) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    asking(d, told(d, most)?)
+}
+
 /// By the ways that foretell each byte, number or pixel, if one is smaller than `best`.
-fn foretold(d: &[u8], best: Filled, jobs: usize) -> Filled
-    requires small { length d.now ≤ 33554432 }
+fn foretold(d: &[u8], best: Filled, jobs: usize, most: u64, refused: &mut Vec<u8>) -> Filled
+    requires small { length d.now ≤ 67108864 }
     requires best { specs.Kept d.now best.mib best.inside }
     ensures { specs.Kept d.now result.mib result.inside }
 {
     let least = best.inside.len();
-    let best = smaller(d, best, as_lines(d, least, jobs));
+    let best = smaller(d, best, as_lines(d, least, jobs, refused));
     let least = best.inside.len();
-    let (layers, sure) = as_layers(d, least, jobs);
-    // what was rewritten because that pays for sure isn't compared with all else
+    let (layers, sure) = as_layers(d, least, jobs, most, refused);
+    // what was rewritten because that pays for sure isn't compared with all else, but tokens may be smaller still
     let done = layers.is_some() && sure;
     let best = better(d, best, layers);
+    let best = better(d, best, as_tokens(d, most));
     if done {
         return best;
     }
-    let best = smaller(d, best, as_bytes(d, false, jobs));
+    let best = better(d, best, as_last(d, jobs, most));
+    let best = better(d, best, as_columns(d, jobs));
     let least = best.inside.len();
-    let best = smaller(d, best, as_table(d, least, jobs));
+    let best = smaller(d, best, as_table(d, least, jobs, refused));
     let least = best.inside.len();
-    smaller(d, best, as_picture(d, least, jobs))
+    smaller(d, best, as_picture(d, least, jobs, refused))
+}
+
+/// The data as it is, for what is smaller to take the place of.
+fn as_is(d: &[u8]) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    Filled { mib: mib(d.len()), inside: stored(d) }
+}
+
+/// Data in which pictures of cosines were, from what is left of it as it was packed, and the notes on these.
+fn pictureless(x: &Without, inside: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 24);
+    put_number(&mut out, x.left.len() as u64);
+    put_stream(&mut out, inside);
+    put_number(&mut out, x.count as u64);
+    join(&mut out, &x.notes);
+    out
+}
+
+/// The data without its pictures of cosines, if they are at least a thousandth of it. To take them out moves all that follows, and very small ones may be none.
+fn pictures_of(d: &[u8], most: u64) -> Option<Without> {
+    let x = without(d, most)?;
+    let taken = d.len().saturating_sub(x.left.len());
+    if taken.saturating_mul(1000) < d.len() { None } else { Some(x) }
+}
+
+/// What of `most` bytes is left for packing the rest of the data without its pictures.
+fn beside(x: &Without, most: u64) -> u64 {
+    let n = x.left.len();
+    let most = most.saturating_sub(n as u64);
+    if n <= 67108864 { lesser(n, most) } else { most }
+}
+
+/// The same, if it comes back.
+fn as_cosines(d: &[u8], x: &Without, y: &Filled, refused: &mut Vec<u8>) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    let n = x.left.len();
+    if n > 67108864 {
+        return None;
+    }
+    let own = asks(y, n);
+    filled(d, pictureless(x, &y.inside), (n as u64).saturating_add(if own > x.room { own } else { x.room }), refused)
+}
+
+/// By the best of all ways but paths 21, 22 and 24. They ask for up to `most` bytes of memory. What was packed in d may spell out bytes so many times one in the other.
+fn usual(d: &[u8], jobs: usize, most: u64, times: u32, seen: Option<Sight>, refused: &mut Vec<u8>) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    let mut best = as_is(d);
+    let parts = as_parts(d, jobs, most, times, seen, refused);
+    let mut tries = parts.is_none();
+    best = better(d, best, parts);
+    best = smaller(d, best, as_letters(d));
+    best = smaller(d, best, as_rows(d));
+    let least = best.inside.len();
+    let repeats = as_repeats(d, least, refused);
+    if let Some(left) = &repeats {
+        tries = tries && sorts(d, left);
+    }
+    best = smaller(d, best, repeats);
+    if tries {
+        best = foretold(d, best, jobs, most, refused);
+        let least = best.inside.len();
+        best = better(d, best, as_records(d, least, jobs, most, refused));
+    }
+    best
+}
+
+/// The same, and with path 24, if d may still hold pictures of cosines.
+fn chosen(d: &[u8], jobs: usize, most: u64, times: u32, pictures: bool, seen: Option<Sight>, refused: &mut Vec<u8>) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    if pictures {
+        if let Some(x) = pictures_of(d, most) {
+            if x.left.len() <= 67108864 {
+                let y = usual(&x.left, jobs, beside(&x, most), times, None, refused);
+                if let Some(z) = as_cosines(d, &x, &y, refused) {
+                    return better(d, as_is(d), Some(z));
+                }
+            }
+        }
+    }
+    usual(d, jobs, most, times, seen, refused)
+}
+
+/// How much memory restoring n bytes of data may ask for that is packed so, besides the data itself. It is a little more, since the block says it in MiB.
+fn asks(x: &Filled, n: usize) -> u64
+    requires { n ≤ 67108864 }
+{
+    (n as u64).saturating_mul(6).saturating_add((x.mib.saturating_sub(mib(n)) as u64).saturating_add(1).saturating_mul(1048576))
+}
+
+/// What a part of n bytes may ask for, if `most` is left for it.
+fn lesser(n: usize, most: u64) -> u64
+    requires { n ≤ 67108864 }
+{
+    let own = limit(n);
+    if own < most { own } else { most }
+}
+
+/// A text with decimals that a program printed from floats, with more digits than say something. What is left without those is packed by the best way for that.
+fn as_decimals(d: &[u8], jobs: usize, most: u64, refused: &mut Vec<u8>) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    let x = decimals::shortened(d)?;
+    let n = x.text.len();
+    if n >= d.len() || !apart::shortens(d, jobs, most, 0) {
+        return None;
+    }
+    let held = n as u64; // while the text with all digits is made of it
+    let y = usual(&x.text, jobs, lesser(n, most.saturating_sub(held)), 0, None, refused);
+    let mut out = x.front;
+    join(&mut out, &y.inside);
+    filled(d, out, held.saturating_add(asks(&y, n)), refused)
+}
+
+/// The same, if it is a text with such decimals, or else by one of the other ways.
+fn within(d: &[u8], jobs: usize, most: u64, times: u32, pictures: bool, seen: Option<Sight>, refused: &mut Vec<u8>) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    match as_decimals(d, jobs, most, refused) {
+        Some(x) => better(d, as_is(d), Some(x)),
+        None => chosen(d, jobs, most, times, pictures, seen, refused),
+    }
+}
+
+/// What stands in front of the parts of text that spells out bytes.
+fn spelled_front(x: &spelled::Taken) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 22);
+    put_number(&mut out, x.count as u64);
+    put_stream(&mut out, &x.notes);
+    put_number(&mut out, x.tail as u64);
+    out
+}
+
+/// Text that spells out bytes, or text of 16 bits a character, without it, and what was spelled by itself. This may be such text again, but only so many times one in the other. Says too whether the
+/// data as it is may be smaller.
+fn as_spelled(d: &[u8], jobs: usize, most: u64, times: u32, refused: &mut Vec<u8>) -> (Option<Filled>, bool)
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result.0 ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    let Some(x) = spelled::apart(d) else {
+        return (None, true);
+    };
+    let mut out = spelled_front(&x);
+    let mut held: u64 = 0;
+    let mut room = (d.len() as u64).saturating_mul(6);
+    for part in [&x.rest, &x.bytes, &x.text] {
+        let n = part.len();
+        put_number(&mut out, n as u64);
+        if n > 67108864 {
+            return (None, true);
+        }
+        held = held.saturating_add(n as u64);
+        if n > 0 {
+            let y = whole(part, jobs, lesser(n, most.saturating_sub(held)), times, true, None, refused);
+            let all = held.saturating_add(asks(&y, n));
+            room = if all > room { all } else { room };
+            put_number(&mut out, y.inside.len() as u64);
+            join(&mut out, &y.inside);
+        }
+    }
+    // a list gains least, short data has little to learn from, and texts of many languages lose what lay between them
+    let doubt = apart::doubtful(&x, out.len(), d.len());
+    (filled(d, out, room, refused), doubt)
+}
+
+/// By the best of all ways, with text that spells out bytes in it at most so many times one in the other. `pictures` says whether d may still
+/// hold pictures of cosines, and `seen` is what else was packed in it, if somebody has looked.
+fn whole(d: &[u8], jobs: usize, most: u64, times: u32, pictures: bool, seen: Option<Sight>, refused: &mut Vec<u8>) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    if times == 0 {
+        return within(d, jobs, most, times, pictures, seen, refused);
+    }
+    let (x, doubt) = as_spelled(d, jobs, most, times - 1, refused);
+    let plain = if doubt || x.is_none() { within(d, jobs, most, times, pictures, seen, refused) } else { as_is(d) };
+    better(d, plain, x)
+}
+
+/// Where d is better cut, as `cuts` says. Rows of bits and data of few values stay whole. A place that a packed stream reaches across is moved to before the stream, or left out if there is a cut already.
+fn cuts_of(d: &[u8], jobs: usize) -> Vec<usize> {
+    let mut all: Vec<usize> = Vec::new();
+    if d.len() <= 67108864 && (few::values(d).is_some() || find_rows(d).is_some()) {
+        return all;
+    }
+    let mut last: usize = 0;
+    for &c in &cuts::find(d, jobs) {
+        let from = entry::across(d, c);
+        let at = match from {
+            None => c,
+            Some(from) => from.saturating_sub(cuts::HEAD),
+        };
+        let least = if from.is_some() { last.saturating_add(cuts::EACH) } else { last.saturating_add(1) };
+        if at >= least {
+            all.push(at);
+            last = at;
+        }
+    }
+    all
+}
+
+/// The cuts behind `from`, with places from there on, now counted from the start of all data, where that is `at`.
+fn moved(cuts: &[usize], from: usize, at: usize) -> Vec<usize> {
+    let mut all: Vec<usize> = Vec::new();
+    for &c in cuts {
+        if c > from {
+            all.push(at.saturating_add(c - from));
+        }
+    }
+    all
+}
+
+/// How far a piece goes.
+#[derive(Drop)]
+struct Reach {
+    n: usize,
+    broken: bool, // its last stream goes on behind it
+    seen: Sight,
+    goes: Option<Place>, // and where, if the piece was cut within it
+}
+
+/// How much of d is one piece. If not `last`, it may end where the texts of its streams would be too much.
+fn reach(d: &[u8], last: bool) -> Reach {
+    let blocks = unsorted::find(d, !last);
+    if let Some(x) = &blocks {
+        let n = if x.end < d.len() { x.end } else { d.len() };
+        return Reach { n, broken: false, seen: Sight { blocks, streams: None }, goes: None };
+    }
+    let mut l = found::look_at(d, !last);
+    let broken = l.broken;
+    let n = if l.found.is_some() && l.end < d.len() { l.end } else { d.len() };
+    if l.end != n {
+        return Reach { n, broken, seen: Sight { blocks: None, streams: None }, goes: None };
+    }
+    let goes = match core::mem::replace(&mut l.goes, None) {
+        None => None,
+        Some(g) => Some(Place { bit: Some(g.bit), text: Some(g.text) }),
+    };
+    Reach { n, broken, seen: Sight { blocks: None, streams: Some(l) }, goes }
+}
+
+/// A piece behind the part of a stream that ended in the last one: with a block in front of it that holds the text before.
+fn entered(d: &[u8], into: &Option<Place>) -> Option<(Vec<u8>, [u64; 3])> {
+    match into {
+        None => None,
+        Some(p) => match p.bit {
+            None => None,
+            Some(bit) => entry::opened(d, bit, &p.text),
+        },
+    }
+}
+
+/// Cut into pieces, where they are so unlike that each is better packed by itself, or where the texts of all packed streams together would be too much. Then the next piece may go on in a stream. If neither is so, there is only
+/// what was seen of the streams. Up to `put` d is a block that was made up, and is in one piece with the stream behind it.
+fn as_pieces(d: &[u8], put: usize, jobs: usize, most: u64, refused: &mut Vec<u8>) -> (Option<Filled>, Option<Sight>)
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result.0 ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut found = false; // these are the cuts of all that is left
+    let mut into: Option<Place> = None; // where a stream goes on that the last piece ended in
+    let (mut alone, mut uncut) = (false, false); // this piece is packed once more: without what goes before it, or without cuts
+    let mut all: Vec<u8> = Vec::new();
+    let (mut at, mut next, mut count): (usize, usize, usize) = (0, 0, 0);
+    let mut room = (d.len() as u64).saturating_mul(6);
+    for _ in 0..PIECES * 4 {
+        if at >= d.len() {
+            break;
+        }
+        for _ in 0..PIECES {
+            if next >= cuts.len() || cuts[next] > at {
+                break;
+            }
+            next = next.saturating_add(1);
+        }
+        let last = count.saturating_add(cuts.len().saturating_sub(next)) >= PIECES - 1;
+        let end = if next < cuts.len() && cuts[next] < d.len() { cuts[next] } else { d.len() };
+        if end <= at {
+            return (None, None);
+        }
+        let made = if alone { None } else { entered(&d[at..end], &into) };
+        let (piece, front) = match &made {
+            None => (&d[at..end], 0),
+            Some((x, way)) => (&x[..], way[2] as usize),
+        };
+        if piece.len() > 67108864 {
+            alone = true;
+            continue;
+        }
+        if !found && !uncut && count < PIECES - 64 {
+            let new = cuts_of(piece, jobs);
+            if new.len() > 0 {
+                // What was put in is unlike the stream that it leads to, but without it the stream isn't opened.
+                cuts = moved(&new, if at < put { front.saturating_add(put - at) } else { front }, if at < put { put } else { at });
+                next = 0;
+                found = cuts.len() > 0;
+                uncut = !found;
+                if found {
+                    continue;
+                }
+            }
+        }
+        let r = reach(piece, last);
+        let n = r.n;
+        if n <= front || n > piece.len() {
+            return (None, None);
+        }
+        let seen = Some(r.seen);
+        if n == d.len() && made.is_none() {
+            return (None, seen);
+        }
+        if r.broken && next < cuts.len() && n == piece.len() {
+            // that cut lies within a stream, and what is behind it couldn't be unpacked: once more without it
+            cuts.remove(next);
+            continue;
+        }
+        let held = if made.is_some() { piece.len() as u64 } else { 0 };
+        let y = whole(&piece[..n], jobs, lesser(n, most.saturating_sub(held)), SPELLED, false, seen, refused);
+        let own = held.saturating_add(asks(&y, n));
+        let long = n - front;
+        let mut inside: Vec<u8> = Vec::new();
+        if let Some((_, way)) = &made {
+            put_number(&mut inside, 25);
+            for &v in way {
+                put_number(&mut inside, v);
+            }
+        }
+        join(&mut inside, &y.inside);
+        if made.is_some() && inside.len() >= long {
+            alone = true;
+            continue;
+        }
+        room = if own > room { own } else { room };
+        put_number(&mut all, long as u64);
+        put_stream(&mut all, &inside);
+        at = at.saturating_add(long);
+        count = count.saturating_add(1);
+        into = r.goes;
+        alone = false;
+        uncut = false;
+    }
+    if at < d.len() || count < 2 {
+        return (None, None);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 26);
+    put_number(&mut out, count as u64);
+    join(&mut out, &all);
+    (filled(d, out, room, refused), None)
+}
+
+/// By the best of all ways, in one piece or in several. If there are pictures of cosines, it stays in one. Up to `put` d is a block that was made up.
+fn pieces(d: &[u8], put: usize, jobs: usize, most: u64, refused: &mut Vec<u8>) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    if let Some(x) = pictures_of(d, most) {
+        if x.left.len() <= 67108864 {
+            let y = whole(&x.left, jobs, beside(&x, most), SPELLED, false, None, refused);
+            if let Some(z) = as_cosines(d, &x, &y, refused) {
+                return better(d, as_is(d), Some(z));
+            }
+        }
+    }
+    let (x, seen) = as_pieces(d, put, jobs, most, refused);
+    match x {
+        Some(x) => better(d, as_is(d), Some(x)),
+        None => whole(d, jobs, most, SPELLED, false, seen, refused),
+    }
+}
+
+/// As data that begins within a deflate stream, a block of which begins at `place`, behind another one that holds the text before it.
+fn as_middle(d: &[u8], place: &Place, jobs: usize, refused: &mut Vec<u8>) -> Option<Filled>
+    requires { length d.now ≤ 67108864 }
+    ensures { (x : _) → result ≡ Some x → specs.ComesIn x.mib d.now x.inside × (specs.mib_of (length d.now) ≤ x.mib) × (x.mib ≤ 1048576) }
+{
+    let (x, way) = entry::opened(d, place.bit?, &place.text)?;
+    let n = x.len();
+    if n > 67108864 {
+        return None;
+    }
+    let held = n as u64;
+    let put = (way[0] / 8).saturating_add(way[2]);
+    let y = pieces(&x, put as usize, jobs, limit(d.len()).saturating_sub(held), refused);
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 25);
+    for v in way {
+        put_number(&mut out, v);
+    }
+    join(&mut out, &y.inside);
+    if out.len() < d.len() - d.len() / 64 { filled(d, out, held.saturating_add(asks(&y, n)), refused) } else { None }
+}
+
+/// By the best of all ways, also where a stream goes on in d that began before.
+fn best(d: &[u8], place: &Place, jobs: usize, refused: &mut Vec<u8>) -> Filled
+    requires { length d.now ≤ 67108864 }
+    ensures { specs.Kept d.now result.mib result.inside }
+{
+    match as_middle(d, place, jobs, refused) {
+        Some(x) => better(d, as_is(d), Some(x)),
+        None => pieces(d, 0, jobs, limit(d.len()), refused),
+    }
 }
 
 /// Packs a block, which so many threads may restore.
@@ -488,22 +1117,7 @@ impl Filler for Ways {
     ghost gives = { λ _. specs.gives };
     ghost more = { λ _. specs.grows };
 
-    fn fill(&self, d: &[u8]) -> Filled {
-        let mut best = Filled { mib: mib(d.len()), inside: stored(d) };
-        let parts = as_parts(d, self.jobs);
-        let mut tries = parts.is_none();
-        best = better(d, best, parts);
-        best = smaller(d, best, as_letters(d));
-        best = smaller(d, best, as_rows(d));
-        let least = best.inside.len();
-        let repeats = as_repeats(d, least);
-        if let Some(left) = &repeats {
-            tries = tries && sorts(d, left);
-        }
-        best = smaller(d, best, repeats);
-        if tries {
-            best = foretold(d, best, self.jobs);
-        }
-        best
+    fn fill(&self, d: &[u8], place: &Place, refused: &mut Vec<u8>) -> Filled {
+        best(d, place, self.jobs, refused)
     }
 }

@@ -1,0 +1,149 @@
+//! Takes the runs out of the data, and notes where they stood and how they were written: `spelled_encode` of `prototype/fast/fast.c`.
+
+use mirror::Target;
+use super::broad::narrow;
+use super::sight::{exact, likely, look, tally, Seen, LETTERS, SHORT};
+use super::{broad, fresh, run, sight, Run, Style};
+
+/// The least data, and the least that has to be spelled in long data. Notes take at most so many of 33 or 90 bytes.
+const LEAST: usize = 128;
+const FEWEST: usize = 4096;
+const NOTES: usize = 33;
+const BROAD: usize = 90;
+/// Text of 16 bits a character that is so little beside the rest learns more behind that than alone.
+const SHARE: usize = 8;
+
+/// What stands between the runs, their bytes, and text of 16 bits. `tail` bytes of that stand behind the rest.
+#[derive(Drop)]
+pub struct Taken {
+    pub count: usize,
+    pub notes: Vec<u8>,
+    pub tail: usize,
+    pub rest: Vec<u8>,
+    pub bytes: Vec<u8>,
+    pub text: Vec<u8>,
+    pub short: bool, // then the data as it is may be smaller
+    pub broad: bool, // and here, if the notes are a large part of it
+}
+
+fn between(d: &[u8], from: usize, to: usize) -> &[u8] {
+    if from <= to && to <= d.len() { &d[from..to] } else { &d[..0] }
+}
+
+/// The parts so far, and what of the data they cover.
+#[derive(Drop)]
+struct Parts {
+    c: Target,
+    m: streams::Notes,
+    was: Style,
+    count: usize,
+    done: usize,
+    spelled: usize,
+    rest: Vec<u8>,
+    bytes: Vec<u8>,
+    text: Vec<u8>,
+}
+
+fn begun() -> Parts {
+    Parts { c: Target::new(), m: streams::notes(), was: fresh().was, count: 0, done: 0, spelled: 0, rest: Vec::new(), bytes: Vec::new(), text: Vec::new() }
+}
+
+/// One more run, which begins at `at` and is so long.
+fn more(p: &mut Parts, d: &[u8], at: usize, long: usize, r: &Run) {
+    p.rest.extend_from_slice(between(d, p.done, at));
+    p.was = run(&mut p.c, &mut p.m, &p.was, r).style;
+    p.count = p.count.saturating_add(1);
+    p.done = at.saturating_add(long);
+    p.spelled = p.spelled.saturating_add(long);
+}
+
+/// All runs of characters of 16 bits.
+fn characters(d: &[u8]) -> Parts {
+    let mut p = begun();
+    let mut i: usize = 0;
+    for _ in 0..d.len() {
+        let Some((r, next)) = broad::find(d, i) else {
+            break;
+        };
+        i = next;
+        let style = Style { kind: if r.first { 4 } else { 3 }, between: Vec::new(), line: Vec::new(), width: 0, sound: true };
+        let gap = r.at.saturating_sub(p.done) as u64;
+        more(&mut p, d, r.at, r.count.saturating_mul(2), &Run { gap, style, first: r.count as u64, more: 0 });
+        narrow(d, &r, &mut p.text);
+    }
+    p
+}
+
+/// A run with its bytes, and how long its text is.
+#[derive(Drop)]
+struct Read {
+    r: Seen,
+    bytes: Vec<u8>,
+    long: usize,
+}
+
+fn small(r: &Seen) -> bool {
+    r.kind == LETTERS && r.count < SHORT
+}
+
+/// All runs that spell bytes, and whether there are lists among them.
+fn symbols(d: &[u8]) -> (Parts, bool) {
+    let mut all: Vec<Read> = Vec::new();
+    let mut shorts = tally();
+    let mut i: usize = 0;
+    for _ in 0..d.len() {
+        let Some((r, next)) = sight::find(d, i) else {
+            break;
+        };
+        i = next;
+        let mut r = r;
+        if let Some((bytes, long)) = exact(d, &mut r) {
+            if small(&r) {
+                look(d, &r, &mut shorts);
+            }
+            all.push(Read { r, bytes, long });
+        }
+    }
+    // One short run says little of whether it is base64 or names without spaces, but all of them together do.
+    let fine = shorts.n == 0 || likely(&shorts, LETTERS);
+    let mut p = begun();
+    let mut lists = false;
+    for x in &all {
+        if fine || !small(&x.r) {
+            let gap = x.r.at.saturating_sub(p.done);
+            more(&mut p, d, x.r.at, x.long, &sight::run(&x.r, gap));
+            p.bytes.extend_from_slice(&x.bytes);
+            lists = lists || x.r.between.len() > 0;
+        }
+    }
+    (p, lists)
+}
+
+/// The data without its runs, if it has enough of them.
+pub fn taken(d: &[u8]) -> Option<Taken> {
+    if d.len() < LEAST || d.len() > 1073741824 {
+        return None;
+    }
+    let p = characters(d);
+    let broad = p.count > 0; // then the rest isn't looked through for other runs; the text itself is, when it is packed
+    let (p, lists) = if broad { (p, false) } else { symbols(d) };
+    let enough = if broad { p.spelled.saturating_mul(64) >= d.len() } else { p.spelled >= FEWEST || p.spelled.saturating_mul(16) >= d.len() };
+    if p.count == 0 || !enough {
+        return None;
+    }
+    let mut rest = p.rest;
+    let mut text = p.text;
+    rest.extend_from_slice(between(d, p.done, d.len()));
+    let all = text.len();
+    let tail = if all.saturating_mul(SHARE) < rest.len() { all } else { 0 };
+    if tail > 0 {
+        rest.append(&mut text);
+    }
+    let notes = p.c.finish();
+    let short = d.len() <= (if lists { 262144 } else { 65536 });
+    // many short runs: their notes take more than they gain
+    if if broad { notes.len().saturating_mul(BROAD) > all } else { !short && notes.len().saturating_mul(NOTES) > p.bytes.len() } {
+        return None;
+    }
+    Some(Taken { count: p.count, notes, tail, rest, bytes: p.bytes, text, short, broad })
+}

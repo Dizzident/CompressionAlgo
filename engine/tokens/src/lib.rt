@@ -11,6 +11,7 @@ mod born;
 
 use choices::Source;
 use forecast::{bits_of as long_bits, longer, settled, single, ten, Row, Said, Spot};
+use mirror::{Side, Target};
 use lists::{at32, at64, at8, float, put32, put64, put_real, real, weight, whole};
 use relations::Relations;
 use std::num::casts::FloatCast;
@@ -19,7 +20,8 @@ use symbols::{decided, level, stretched, symbol, total, Bank};
 use waves::float as long;
 use waves::whole as whole64;
 
-ghost { from Rattle.choices.specs use Reads };
+ghost { from Rattle.mirror.specs use Goes };
+ghost { from Rattle.tokens.specs.Writing use Spells, stream };
 
 const LONGEST: usize = 40;
 const A: u32 = 0x9E3779B1;
@@ -29,6 +31,31 @@ const D: u32 = 0x27D4EB2F;
 const E: u32 = 0x165667B1;
 const F: u32 = 0x2545F491;
 const FULL: u32 = 0x47800000; // 65536
+
+// ---- what a packer wants
+
+/// The next token, as whoever writes has it: its number, or 0 if it's new; its kind; a number's digits before its point and after it; and its bytes. An
+/// empty one stands for whoever reads: what comes of it changes nothing.
+#[derive(Clone, Copy)]
+pub struct Wish<'a> {
+    pub me: u32,
+    pub kind: u8,
+    pub before: usize,
+    pub after: usize,
+    pub d: &'a [u8],
+}
+
+const NO_WISH: Wish<'static> = Wish { me: 0, kind: 0, before: 0, after: 0, d: &[] };
+
+/// Byte j, or 0.
+fn wished(w: &Wish<'_>, j: usize) -> u32 {
+    at8(w.d, j) as u32
+}
+
+/// Digit j before the point, or if f is 1 after it.
+fn wished_digit(w: &Wish<'_>, f: u32, j: usize) -> u32 {
+    wished(w, if f == 1 { w.before.saturating_add(1).saturating_add(j) } else { j }).saturating_sub(48)
+}
 
 // ---- what is remembered
 
@@ -385,6 +412,7 @@ fn holds(room: usize, slots: usize, tokens: usize, fields: usize, most: usize) -
 /// After a token: gives the words and their hashes twice the room where they need it. It says no, before it takes any, if that comes to more than `most` bytes.
 fn widened(m: &mut Tokens, relates: bool, most: usize) -> bool
     ensures value { (m.new, result) ≡ specs.widened m.old relates most }
+    ensures more { result ≡ true → (specs.taken m.new relates ≤ most) × ((more : ℕ) → specs.taken m.new relates ≤ more → specs.widened m.old relates more ≡ (m.new, true)) }
     ensures fit { specs.Fit m.old → specs.Fit m.new }
 {
     let len = m.words.list.len();
@@ -630,8 +658,8 @@ fn sure_chance(p: MaybeNan<f32>) -> u32
 }
 
 /// Is it the token above, or what came after the last two before? The token, or 0; and one that it isn't, or 0.
-fn quickly(m: &Tokens, s: &mut Source<'_>, h: &Here) -> (u32, u32)
-    ensures { Reads (specs.quickly m.now h.now) s.old s.new result }
+fn quickly<S: Side>(m: &Tokens, s: &mut S, h: &Here, want: &Wish<'_>) -> (u32, u32)
+    ensures { Goes S-Side.writes (specs.quickly m.now h.now) (S-Side.spot s.old) (S-Side.spot s.new) result }
 {
     let q1 = if h.above > 0 { real(&m.quick, h.run1 as usize) } else { float(0) };
     let q2 = if h.sure > 0 { real(&m.quick, 64 + h.run2 as usize) } else { float(0) };
@@ -639,7 +667,7 @@ fn quickly(m: &Tokens, s: &mut Source<'_>, h: &Here) -> (u32, u32)
     let top = if first { q1 } else { q2 };
     let who = if first { h.above } else { h.sure };
     if top > float(0x477c28f6) && word(&m.words.list, who).len as usize <= h.most { // 0.985
-        if s.bit16(sure_chance(top)) { (who, 0) } else { (0, who) }
+        if s.bit16(sure_chance(top), who == want.me) { (who, 0) } else { (0, who) }
     } else {
         (0, 0)
     }
@@ -879,10 +907,10 @@ fn agreeing(l: &[u32], who: u32) -> usize
 }
 
 /// Is it `who`, the token with the most votes, or if k is 1 the next?
-fn guessed(m: &mut Tokens, s: &mut Source<'_>, h: &Here, v: &Votes, k: usize, who: u32) -> bool
+fn guessed<S: Side>(m: &mut Tokens, s: &mut S, h: &Here, v: &Votes, k: usize, who: u32, want: bool) -> bool
     requires fit { specs.Fit m.old }
     requires here { (k < 2) × (h.now.cc < 16384) }
-    ensures value { Reads (specs.guessed m.old h.now v.now k who) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.guessed m.old h.now v.now k who) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures fit { specs.Fit m.new }
 {
     let s0 = (k * 1024 + word(&m.words.list, who).kind as usize * 17 + agreeing(&v.a, who)) * 16;
@@ -895,7 +923,7 @@ fn guessed(m: &mut Tokens, s: &mut Source<'_>, h: &Here, v: &Votes, k: usize, wh
         x.push(a);
         y.push(((real(&m.g0, s0 + i) + real(&m.g1, s1 + i)) + real(&m.g2, s2 + i)) * a);
     }
-    let (yes, e) = decided(s, &mut m.smooth, (k * 1024 + hash(who, h.col) as usize % 1024) * 33, total(&y), float(0x3cf5c28f)); // 0.03
+    let (yes, e) = decided(s, &mut m.smooth, (k * 1024 + hash(who, h.col) as usize % 1024) * 33, total(&y), float(0x3cf5c28f), want); // 0.03
     let e = e * float(0x3c088889); // 0.025 / 3
     for i in 0..16usize {
         let u = real(&x, i) * e;
@@ -923,23 +951,23 @@ pub struct Guess {
 }
 
 /// Whether it's one of the two with the most votes. One that doesn't fit before the end isn't asked for, nor what comes after it.
-fn guess(m: &mut Tokens, s: &mut Source<'_>, h: &Here, v: &Votes) -> Guess
+fn guess<S: Side>(m: &mut Tokens, s: &mut S, h: &Here, v: &Votes, want: &Wish<'_>) -> Guess
     requires fit { specs.Fit m.old }
     requires here { h.now.cc < 16384 }
-    ensures value { Reads (specs.guess m.old h.now v.now) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.guess m.old h.now v.now) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures fit { specs.Fit m.new }
 {
     let (first, second) = winners(m, v);
     if first == 0 || word(&m.words.list, first).len as usize > h.most {
         return Guess { me: 0, no0: first, no1: 0 };
     }
-    if guessed(m, s, h, v, 0, first) {
+    if guessed(m, s, h, v, 0, first, first == want.me) {
         return Guess { me: first, no0: 0, no1: 0 };
     }
     if second == 0 || word(&m.words.list, second).len as usize > h.most {
         return Guess { me: 0, no0: first, no1: second };
     }
-    if guessed(m, s, h, v, 1, second) {
+    if guessed(m, s, h, v, 1, second, second == want.me) {
         return Guess { me: second, no0: first, no1: 0 };
     }
     Guess { me: 0, no0: first, no1: second }
@@ -1010,10 +1038,10 @@ fn back_by(d: &[u8], z: usize, k: usize) -> u32
 }
 
 /// What kind of token it is, and the first half of its first letter, or 15 for a number.
-fn begun(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], l: &Letters, h: &Here, g: Guess) -> (bool, u32)
+fn begun<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], l: &Letters, h: &Here, g: Guess, want: &Wish<'_>) -> (bool, u32)
     requires fit { specs.Fit m.old }
     requires here { h.now.cc < 16384 }
-    ensures value { Reads (specs.begun m.old out.now l.now h.now g) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.begun m.old out.now l.now h.now g) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result.1 < 16 }
     ensures fit { specs.Fit m.new }
 {
@@ -1021,10 +1049,13 @@ fn begun(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], l: &Letters, h: &Here, 
     let q = 128 + few(run, 63) as usize;
     let p = real(&m.quick, q);
     let mut top = 15;
-    let mut digits = p > float(0x47733333) && s.bit16(sure_chance(p)); // 0.95
+    let is = want.kind == 2;
+    let mut digits = p > float(0x47733333) && s.bit16(sure_chance(p), is); // 0.95
     if !digits {
         let c = letter(out, l, h, 0);
-        top = symbol(&mut m.text, s, &c, if g.no0 > 0 { l.no.kind as usize } else { 3 }, 1024 + h.cc % 1024);
+        let half = wished(want, 0) / 16;
+        let half = if is { 15 } else if half == 15 { 14 } else { half };
+        top = symbol(&mut m.text, s, &c, if g.no0 > 0 { l.no.kind as usize } else { 3 }, 1024 + h.cc % 1024, half);
         digits = top == 15;
     }
     moved(&mut m.quick, q, digits, FULL, 0, 0x3c23d70a); // 0.01
@@ -1033,10 +1064,10 @@ fn begun(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], l: &Letters, h: &Here, 
 }
 
 /// How a word goes on: whether it is the last one that began like this. After 2, 3, 4 and 6 letters this is asked. `last` was asked for before.
-fn finished(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], h: &Here, g: Guess, j: usize, round: usize, k: usize, last: u32) -> (bool, u32)
+fn finished<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], h: &Here, g: Guess, j: usize, round: usize, k: usize, last: u32, want: &Wish<'_>) -> (bool, u32)
     requires fit { specs.Fit m.old }
     requires here { (j ≤ 40) × (j ≤ length out.now) × (round ≤ 40) × (k < 16384) }
-    ensures value { Reads (specs.finished m.old out.now h.now g j round k last) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.finished m.old out.now h.now g j round k last) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures fits { result.0 ≡ true → (specs.word m.new.words.list result.1).len ≤ h.now.most }
     ensures fit { specs.Fit m.new }
 {
@@ -1050,15 +1081,15 @@ fn finished(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], h: &Here, g: Guess, 
     if !(p > whole(32768)) {
         return (false, last);
     }
-    let (yes, _) = decided(s, &mut m.finishes, h.t1 as usize % 256 * 33, stretched(p), float(0x3cf5c28f)); // 0.03
+    let (yes, _) = decided(s, &mut m.finishes, h.t1 as usize % 256 * 33, stretched(p), float(0x3cf5c28f), who == want.me); // 0.03
     (yes, who)
 }
 
 /// The first half of letter j, or its end: 0 in letters, and else 15.
-fn upper(m: &mut Tokens, s: &mut Source<'_>, c: &[u32], out: &[u8], l: &Letters, letters: bool, j: usize) -> u32
+fn upper<S: Side>(m: &mut Tokens, s: &mut S, c: &[u32], out: &[u8], l: &Letters, letters: bool, j: usize, want: &Wish<'_>) -> u32
     requires fit { specs.Fit m.old }
     requires here { (j ≤ 40) }
-    ensures value { Reads (specs.upper m.old c.now out.now l.now letters j) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.upper m.old c.now out.now l.now letters j) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 16 }
     ensures fit { specs.Fit m.new }
 {
@@ -1066,14 +1097,15 @@ fn upper(m: &mut Tokens, s: &mut Source<'_>, c: &[u32], out: &[u8], l: &Letters,
     let ends = j == l.up.len as usize;
     let s0 = 16 + (if ends { 8 } else { 0 } + if j < 7 { j } else { 7 }) + 16 * kind;
     let s1 = if l.eq && j < l.up.len as usize { at8(out, l.up.off as usize + j) as usize / 16 } else if ends && l.eq { 16 } else { 17 };
-    symbol(&mut m.text, s, c, s0, s1 + 32 * kind)
+    let half = if j < want.d.len() { wished(want, j) / 16 } else if letters { 0 } else { 15 };
+    symbol(&mut m.text, s, c, s0, s1 + 32 * kind, half)
 }
 
 /// The other half, behind the half `hi`.
-fn lower(m: &mut Tokens, s: &mut Source<'_>, c: &[u32], out: &[u8], l: &Letters, j: usize, hi: u32) -> u32
+fn lower<S: Side>(m: &mut Tokens, s: &mut S, c: &[u32], out: &[u8], l: &Letters, j: usize, hi: u32, want: &Wish<'_>) -> u32
     requires fit { specs.Fit m.old }
     requires here { (j ≤ 40) × (hi < 16) }
-    ensures value { Reads (specs.lower m.old c.now out.now l.now j hi) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.lower m.old c.now out.now l.now j hi) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 16 }
     ensures fit { specs.Fit m.new }
 {
@@ -1083,14 +1115,14 @@ fn lower(m: &mut Tokens, s: &mut Source<'_>, c: &[u32], out: &[u8], l: &Letters,
     }
     let up = if j < l.up.len as usize { at8(out, l.up.off as usize + j) as usize } else { 0 };
     let s1 = if l.eq && j < l.up.len as usize && up / 16 == hi as usize { 256 + up % 16 } else { 272 + hi as usize };
-    symbol(&mut m.text, s, &d, 128 + (if j > 0 { 16 } else { 0 }) + hi as usize, s1)
+    symbol(&mut m.text, s, &d, 128 + (if j > 0 { 16 } else { 0 }) + hi as usize, s1, wished(want, j) % 16)
 }
 
 /// Spells a token that is no number. `top` is the first half of its first letter. Also which places of `start` were looked at.
-fn lettered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, first: Letters, h: &Here, g: Guess, top: u32) -> Vec<u32>
+fn lettered<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, first: Letters, h: &Here, g: Guess, top: u32, want: &Wish<'_>) -> Vec<u32>
     requires fit { specs.Fit m.old }
     requires here { (top < 16) × (h.now.most ≤ 40) }
-    ensures value { Reads (specs.lettered m.old out.old first h.now g top) s.old s.new (result, m.new, out.new) }
+    ensures value { Goes S-Side.writes (specs.lettered m.old out.old first h.now g top) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, out.new) }
     ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
     ensures fit { specs.Fit m.new }
 {
@@ -1104,7 +1136,7 @@ fn lettered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, first: Letter
         f -= 1;
         if letters && (j == 2 || j == 3 || j == 4 || j == 6) {
             let k = hash(l.hash, 11) as usize % 16384;
-            let (yes, who) = finished(m, s, out, h, g, j, tried.len(), k, last);
+            let (yes, who) = finished(m, s, out, h, g, j, tried.len(), k, last, want);
             tried.push(k as u32);
             last = who;
             if yes {
@@ -1115,14 +1147,14 @@ fn lettered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, first: Letter
         let c = letter(out, &l, h, j);
         let mut hi = top;
         if j > 0 {
-            hi = upper(m, s, &c, out, &l, letters, j);
+            hi = upper(m, s, &c, out, &l, letters, j, want);
             if hi == if letters { 0 } else { 15 } {
                 return tried;
             }
-        } else if hi == 14 && s.bit16(32768) {
+        } else if hi == 14 && s.bit16(32768, wished(want, 0) >= 240) {
             hi = 15;
         }
-        let lo = lower(m, s, &c, out, &l, j, hi);
+        let lo = lower(m, s, &c, out, &l, j, hi, want);
         let v = (hi * 16 + lo) as u8;
         if j == 0 {
             letters = kind_of(v) == 1;
@@ -1232,10 +1264,10 @@ fn all_mixed(v: &[u32]) -> Vec<u32>
 }
 
 /// How many digits come, from what they were above and in the guess that failed: up to three symbols.
-fn amount(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number, before: usize, f: u32) -> usize
+fn amount<S: Side>(m: &mut Tokens, s: &mut S, h: &Here, x: &Expected, n: Number, before: usize, f: u32, want: usize) -> usize
     requires fit { specs.Fit m.old }
     requires here { (f < 2) × (before ≤ 40) }
-    ensures value { Reads (specs.amount m.old h.now x.now n before f) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.amount m.old h.now x.now n before f) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result ≤ 45 }
     ensures fit { specs.Fit m.new }
 {
@@ -1256,10 +1288,12 @@ fn amount(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number,
     ];
     let mut c = all_mixed(&salted(&v, 0x51ED270B));
     let mut sum = 0;
+    let mut left = want;
     let mut k: usize = 0;
     'amount: while k < 3 {
-        let d = symbol(&mut m.digits, s, &c, 1024 + if k > 0 { 2 } else { f as usize }, 1024 + sl as usize % 1024) as usize;
+        let d = symbol(&mut m.digits, s, &c, 1024 + if k > 0 { 2 } else { f as usize }, 1024 + sl as usize % 1024, if left > 15 { 15 } else { left as u32 }) as usize;
         sum += d;
+        left = left.saturating_sub(d);
         if d < 15 {
             break;
         }
@@ -1273,10 +1307,10 @@ fn amount(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number,
 }
 
 /// How many digits come before the point, or after it. So many as the last time, mostly.
-fn many(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number, before: usize, f: u32) -> usize
+fn many<S: Side>(m: &mut Tokens, s: &mut S, h: &Here, x: &Expected, n: Number, before: usize, f: u32, want: usize) -> usize
     requires fit { specs.Fit m.old }
     requires here { (f < 2) × (before ≤ 40) × (h.now.most ≤ 40) }
-    ensures value { Reads (specs.many m.old h.now x.now n before f) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.many m.old h.now x.now n before f) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { (result ≤ 40) × (result ≤ h.now.most - specs.cond (specs.eqb f 1) (before + 1) 0) }
     ensures fit { specs.Fit m.new }
 {
@@ -1285,18 +1319,18 @@ fn many(m: &mut Tokens, s: &mut Source<'_>, h: &Here, x: &Expected, n: Number, b
     let form = real(&m.quick, 192 + 64 * f as usize + few(runs, 63) as usize);
     let taken = if f == 1 { before + 1 } else { 0 };
     let room = h.most.saturating_sub(taken);
-    if form > float(0x47733333) && (f == 1 || usual > 0) && usual.saturating_add(taken) <= h.most && s.bit16(sure_chance(form)) { // 0.95
+    if form > float(0x47733333) && (f == 1 || usual > 0) && usual.saturating_add(taken) <= h.most && s.bit16(sure_chance(form), want == usual) { // 0.95
         return usual;
     }
-    let sum = amount(m, s, h, x, n, before, f) + if f == 1 { 0 } else { 1 };
+    let sum = amount(m, s, h, x, n, before, f, if f == 1 { want } else { want.saturating_sub(1) }) + if f == 1 { 0 } else { 1 };
     if sum > room { room } else { sum }
 }
 
 /// Is it the last number that began with these digits before its point? The token, or 0.
-fn alike(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], h: &Here, x: &Expected, n: &mut Number, t: &Spelt, g: Guess) -> u32
+fn alike<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], h: &Here, x: &Expected, n: &mut Number, t: &Spelt, g: Guess, want: &Wish<'_>) -> u32
     requires fit { specs.Fit m.old }
     requires here { t.now.before ≤ length out.now }
-    ensures value { Reads (specs.alike m.old out.now h.now x.now n.old t.now g) s.old s.new (result, m.new, n.new) }
+    ensures value { Goes S-Side.writes (specs.alike m.old out.now h.now x.now n.old t.now g) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, n.new) }
     ensures fits { 0 < result → (specs.word m.new.words.list result).len ≤ h.now.most }
     ensures fit { specs.Fit m.new }
 {
@@ -1309,7 +1343,7 @@ fn alike(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], h: &Here, x: &Expected,
     let last = longer && (w.len - w.more) as u32 == n.points.saturating_add(1);
     let k = n.same % 32 * 32 + few(t.before as u32, 7) * 4 + if longer { 2 } else { 0 } + if last { 1 } else { 0 };
     let p = stretched(real(&m.alike, k as usize));
-    let (yes, _) = decided(s, &mut m.alikes, x.slot as usize % 64 * 33, p, float(0x3d4ccccd)); // 0.05
+    let (yes, _) = decided(s, &mut m.alikes, x.slot as usize % 64 * 33, p, float(0x3d4ccccd), who == want.me); // 0.05
     moved(&mut m.alike, k as usize, yes, 0x477de800, 0x44060000, 0x3d75c28f); // 65000, 536, 0.06
     n.same = n.same % 2147483648 * 2 + if yes { 1 } else { 0 };
     if yes { who } else { 0 }
@@ -1323,15 +1357,25 @@ fn told(t: &Spelt, j: usize) -> u32
     if t.told.len() == 0 { 10 } else { few(at8(&t.told, j) as u32, 9) }
 }
 
+/// Whether the digits that are wanted from j on to k are those of the float of 32 bits.
+fn as_told(w: &Wish<'_>, t: &Spelt, f: u32, from: usize, k: usize) -> bool {
+    for j in from..k {
+        if wished_digit(w, f, j) != told(t, j) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Are all digits that remain those of the float of 32 bits?
-fn settles(m: &mut Tokens, s: &mut Source<'_>, slot: u32, n: &mut Number) -> bool
+fn settles<S: Side>(m: &mut Tokens, s: &mut S, slot: u32, n: &mut Number, want: bool) -> bool
     requires fit { specs.Fit m.old }
-    ensures value { Reads (specs.settles m.old slot n.old) s.old s.new (result, m.new, n.new) }
+    ensures value { Goes S-Side.writes (specs.settles m.old slot n.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, n.new) }
     ensures fit { specs.Fit m.new }
 {
     let i = 1024 + n.rest as usize % 256;
     let p = stretched(real(&m.finish, i));
-    let (yes, _) = decided(s, &mut m.finishes, slot as usize % 256 * 33, p, float(0x3cf5c28f)); // 0.03
+    let (yes, _) = decided(s, &mut m.finishes, slot as usize % 256 * 33, p, float(0x3cf5c28f), want); // 0.03
     moved(&mut m.finish, i, yes, 0x477f7800, 0x43080000, 0x3cf5c28f); // 65400, 136, 0.03
     n.rest = n.rest % 2147483648 * 2 + if yes { 1 } else { 0 };
     yes
@@ -1348,10 +1392,10 @@ struct Digit {
 }
 
 /// The digit, whose contexts begin as c says. `line` is the hash of the part's digits so far.
-fn digit(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], x: &Expected, n: Number, t: &Spelt, c: &[u32], q: Digit, line: u32) -> u32
+fn digit<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], x: &Expected, n: Number, t: &Spelt, c: &[u32], q: Digit, line: u32, want: u32) -> u32
     requires fit { specs.Fit m.old }
     requires here { (q.n ≤ 40) × (q.j < q.n) × (q.up < 256) }
-    ensures value { Reads (specs.digit_at m.old out.now x.now n t.now c.now q line) s.old s.new (result, m.new) }
+    ensures value { Goes S-Side.writes (specs.digit_at m.old out.now x.now n t.now c.now q line) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 16 }
     ensures fit { specs.Fit m.new }
 {
@@ -1375,7 +1419,7 @@ fn digit(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], x: &Expected, n: Number
         let k = at32(&m.noises, place).wrapping_add(1);
         put32(&mut m.noises, place, k);
         if k % 16 != 0 {
-            return s.digit() as u32;
+            return s.digit(few(want, 9) as u8) as u32;
         }
     }
     let c = vec![
@@ -1391,7 +1435,7 @@ fn digit(m: &mut Tokens, s: &mut Source<'_>, out: &[u8], x: &Expected, n: Number
     let known = t.eq && q.j < part(x.up, q.f);
     let s0 = if q.j > 0 { 1 } else { 0 } + if known { 2 } else { 0 } + if sure > 2 && float_says < 10 && wrong == 0 { 60 } else { 4 * d0 as usize };
     m.digits.spent = float(0);
-    let v = symbol(&mut m.digits, s, &c, s0, sl as usize % 1024);
+    let v = symbol(&mut m.digits, s, &c, s0, sl as usize % 1024, want);
     let was = real(&m.noise, place);
     put_real(&mut m.noise, place, was + (m.digits.spent - was) * float(0x3d4ccccd)); // 0.05
     v
@@ -1440,10 +1484,10 @@ fn digit_of(out: &[u8], w: Word, f: u32, j: usize) -> u32
 }
 
 /// The digits before the point, or after it: k of them.
-fn spelt(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, x: &Expected, n: &mut Number, t: &mut Spelt, f: u32, k: usize)
+fn spelt<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, x: &Expected, n: &mut Number, t: &mut Spelt, f: u32, k: usize, want: &Wish<'_>)
     requires fit { specs.Fit m.old }
     requires here { (k ≤ 40) × (t.old.before ≤ length t.old.digits) × (length t.old.digits ≤ 100) }
-    ensures value { Reads (specs.spelt m.old out.old x.now n.old t.old f k) s.old s.new (m.new, out.new, n.new, t.new) }
+    ensures value { Goes S-Side.writes (specs.spelt m.old out.old x.now n.old t.old f k) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new, n.new, t.new) }
     ensures grown { length out.new ≡ length out.old + k }
     ensures held { (t.new.before ≡ t.old.before) × (length t.new.digits ≤ length t.old.digits + k) × (f ≡ 0 → length t.new.digits ≡ length t.old.digits + k) }
     ensures fit { specs.Fit m.new }
@@ -1464,7 +1508,7 @@ fn spelt(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, x: &Expected, n:
         }
         if f == 1 && t.told.len() > 0 && n.no == 0 && n.yes > 2 && !t.asked {
             t.asked = true;
-            if settles(m, s, x.slot, n) {
+            if settles(m, s, x.slot, n, as_told(want, t, f, j, k)) {
                 rest(out, t, j, k);
                 if n.yes < 100 {
                     n.yes += 1;
@@ -1473,7 +1517,7 @@ fn spelt(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, x: &Expected, n:
             }
         }
         let q = Digit { f, j, n: k, up: digit_of(out, x.up, f, j), no: digit_of(out, x.no, f, j) };
-        let v = digit(m, s, out, x, *n, t, &c, q, line);
+        let v = digit(m, s, out, x, *n, t, &c, q, line, wished_digit(want, f, j));
         let d = few(v, 9);
         took(t, n, q, d);
         out.push(48 + d as u8);
@@ -1495,28 +1539,28 @@ fn rest(out: &mut Vec<u8>, t: &Spelt, from: usize, k: usize)
 }
 
 /// Spells a number.
-fn amounts(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, h: &Here, x: &Expected, n: &mut Number, g: Guess)
+fn amounts<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, h: &Here, x: &Expected, n: &mut Number, g: Guess, want: &Wish<'_>)
     requires fit { specs.Fit m.old }
     requires here { (h.now.most ≤ 40) }
-    ensures value { Reads (specs.amounts m.old out.old h.now x.now n.old g) s.old s.new (m.new, out.new, n.new) }
+    ensures value { Goes S-Side.writes (specs.amounts m.old out.old h.now x.now n.old g) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new, n.new) }
     ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
     ensures fit { specs.Fit m.new }
 {
     let mut t = Spelt { value: long(0), digits: Vec::new(), told: Vec::new(), asked: false, big: 0, all: 0, before: 0, eq: false, ceq: false };
-    let k = many(m, s, h, x, *n, 0, 0);
-    spelt(m, s, out, x, n, &mut t, 0, k);
+    let k = many(m, s, h, x, *n, 0, 0, want.before);
+    spelt(m, s, out, x, n, &mut t, 0, k, want);
     t.before = k;
     if k > 1 {
-        let who = alike(m, s, out, h, x, n, &t, g);
+        let who = alike(m, s, out, h, x, n, &t, g, want);
         if who > 0 {
             add_word(out, word(&m.words.list, who), k);
             return;
         }
     }
-    let after = many(m, s, h, x, *n, k, 1);
+    let after = many(m, s, h, x, *n, k, 1, want.after);
     if after > 0 {
         out.push(46);
-        spelt(m, s, out, x, n, &mut t, 1, after);
+        spelt(m, s, out, x, n, &mut t, 1, after, want);
     }
 }
 
@@ -1624,10 +1668,10 @@ fn formed(m: &mut Tokens, n: Number, len: usize, points: usize) -> Number
 }
 
 /// A number: `out` has it if it was guessed, or else it is spelled. Gives the place of `began` that it belongs to.
-fn numbered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, h: &Here, start: usize, guessed: bool, g: Guess) -> usize
+fn numbered<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, h: &Here, start: usize, guessed: bool, g: Guess, want: &Wish<'_>) -> usize
     requires fit { specs.Fit m.old }
     requires here { (h.now.most ≤ 40) × (start ≤ length out.old) }
-    ensures value { Reads (specs.numbered m.old out.old h.now start guessed g) s.old s.new (result, m.new, out.new) }
+    ensures value { Goes S-Side.writes (specs.numbered m.old out.old h.now start guessed g) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, out.new) }
     ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
     ensures fit { specs.Fit m.new }
 {
@@ -1657,7 +1701,7 @@ fn numbered(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, h: &Here, sta
             up,
             no,
         };
-        amounts(m, s, out, h, &x, &mut n, g);
+        amounts(m, s, out, h, &x, &mut n, g, want);
     }
     let a = value(out, start);
     learned(m, i, guessed, &say, if minus { -a.v } else { a.v });
@@ -1926,27 +1970,27 @@ fn learns(m: &mut Tokens, out: &[u8], h: &Here, start: usize, me: u32, relates: 
 // ---- all of it
 
 /// The next token.
-fn token(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, left: usize, sep: u8, relates: bool)
+fn token<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, left: usize, sep: u8, relates: bool, want: &Wish<'_>)
     requires fit { specs.Fit m.old }
     requires here { length out.old ≤ 1073741824 }
-    ensures value { Reads (specs.token m.old out.old left sep relates) s.old s.new (m.new, out.new) }
+    ensures value { Goes S-Side.writes (specs.token m.old out.old left sep relates) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
     ensures fit { specs.Fit m.new }
 {
     let h = here(m, left);
     let start = out.len();
-    let (sure, bad) = quickly(m, s, &h);
+    let (sure, bad) = quickly(m, s, &h, want);
     if sure > 0 {
         let w = word(&m.words.list, sure);
         add_word(out, w, 0);
         if w.kind == 2 {
-            let b = numbered(m, s, out, &h, start, true, Guess { me: sure, no0: 0, no1: 0 });
+            let b = numbered(m, s, out, &h, start, true, Guess { me: sure, no0: 0, no1: 0 }, want);
             put32(&mut m.began, b, sure);
         }
         learns(m, out, &h, start, sure, relates);
         return;
     }
     let v = recalled(m, &h, bad);
-    let g = guess(m, s, &h, &v);
+    let g = guess(m, s, &h, &v, want);
     let mut me = g.me;
     let mut kind = 0;
     let mut tried: Vec<u32> = Vec::new();
@@ -1959,15 +2003,15 @@ fn token(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, left: usize, sep
         let up = word(&m.words.list, if h.over > 0 { h.over } else { h.above });
         let no = word(&m.words.list, g.no0);
         let l = Letters { hash: 0, eq: true, ceq: true, up, no };
-        let (digits, top) = begun(m, s, out, &l, &h, g);
+        let (digits, top) = begun(m, s, out, &l, &h, g, want);
         if digits {
             kind = 2;
         } else {
-            tried = lettered(m, s, out, l, &h, g, top);
+            tried = lettered(m, s, out, l, &h, g, top, want);
         }
     }
     if kind == 2 {
-        began = numbered(m, s, out, &h, start, me > 0, g);
+        began = numbered(m, s, out, &h, start, me > 0, g, want);
     }
     if me == 0 {
         me = known(&mut m.words, out, start, out.len() - start, sep);
@@ -1979,17 +2023,21 @@ fn token(m: &mut Tokens, s: &mut Source<'_>, out: &mut Vec<u8>, left: usize, sep
 }
 
 /// How the fields are parted, if relations between them are of use: what ends a row, and what a field.
-fn related_by(s: &mut Source<'_>) -> Option<(u8, u8)>
-    ensures { Reads specs.related_by s.old s.new result }
+fn related_by<S: Side>(s: &mut S, want: Option<(bool, u32)>) -> Option<(u8, u8)>
+    ensures { Goes S-Side.writes specs.related_by (S-Side.spot s.old) (S-Side.spot s.new) result }
 {
-    if !s.bit(1024) {
+    let (lines, way) = match want {
+        Some((lines, way)) => (lines, way),
+        None => (false, 0),
+    };
+    if !s.bit(1024, want.is_some()) {
         return None;
     }
-    let end = if s.bit(3072) { 10 } else { 125 };
+    let end = if s.bit(3072, lines) { 10 } else { 125 };
     let mut w: usize = 0;
-    w = w * 2 + if s.bit(2048) { 1 } else { 0 };
-    w = w * 2 + if s.bit(2048) { 1 } else { 0 };
-    w = w * 2 + if s.bit(2048) { 1 } else { 0 };
+    w = w * 2 + if s.bit(2048, way / 4 % 2 == 1) { 1 } else { 0 };
+    w = w * 2 + if s.bit(2048, way / 2 % 2 == 1) { 1 } else { 0 };
+    w = w * 2 + if s.bit(2048, way % 2 == 1) { 1 } else { 0 };
     Some((end, relations::ender(w)))
 }
 
@@ -2003,7 +2051,7 @@ pub fn restore(input: &[u8], sep: u8, n: usize, most: usize) -> Option<Vec<u8>>
         return None;
     }
     let mut s = Source::new(input);
-    let by = related_by(&mut s);
+    let by = related_by(&mut s, None);
     let relates = by.is_some();
     let r = match by {
         Some((end, by)) => relations::new(end, by),
@@ -2018,7 +2066,7 @@ pub fn restore(input: &[u8], sep: u8, n: usize, most: usize) -> Option<Vec<u8>>
             return None;
         }
         let left = n - out.len();
-        token(&mut m, &mut s, &mut out, left, sep, relates);
+        token(&mut m, &mut s, &mut out, left, sep, relates, &NO_WISH);
         if !widened(&mut m, relates, most) {
             return None;
         }
@@ -2027,4 +2075,163 @@ pub fn restore(input: &[u8], sep: u8, n: usize, most: usize) -> Option<Vec<u8>>
         return None;
     }
     if out.len() == n { Some(out) } else { None }
+}
+
+// ---- the other way
+
+/// How many bytes from `at` on are of this kind, up to `most`.
+fn run(d: &[u8], at: usize, from: usize, most: usize, kind: u8) -> usize {
+    let mut k = from;
+    'run: while k < most && kind_of(at8(d, at.saturating_add(k))) == kind {
+        k += 1;
+    }
+    k
+}
+
+/// The token that begins at `at`: a run of letters, a number, or a run of other bytes up to the end of the line.
+fn cut<'a>(d: &'a [u8], at: usize) -> Wish<'a>
+    ensures { length result.d.now ≤ 40 }
+{
+    let left = d.len().saturating_sub(at);
+    let most = if left < LONGEST { left } else { LONGEST };
+    let kind = kind_of(at8(d, at));
+    let mut before = 0;
+    let mut after = 0;
+    let mut n = 0;
+    if kind == 0 {
+        n = 1;
+        'other: while n < most && at8(d, at.saturating_add(n) - 1) != 10 && kind_of(at8(d, at.saturating_add(n))) == 0 {
+            n += 1;
+        }
+    } else {
+        n = run(d, at, 1, most, kind);
+        before = n;
+        if kind == 2 && n.saturating_add(1) < most && at8(d, at.saturating_add(n)) == 46 && kind_of(at8(d, at.saturating_add(n).saturating_add(1))) == 2 {
+            n = run(d, at, n.saturating_add(2), most, 2);
+            after = n.saturating_sub(before).saturating_sub(1);
+        }
+    }
+    let from = if at < d.len() { at } else { d.len() };
+    let n = if n < LONGEST { n } else { LONGEST };
+    let to = if n < d.len() - from { from + n } else { d.len() };
+    Wish { me: 0, kind, before, after, d: &d[from..to] }
+}
+
+/// The same, with its number if it was there before.
+fn wish<'a>(m: &Tokens, d: &'a [u8], at: usize) -> Wish<'a>
+    requires { at ≤ 4294967296 }
+{
+    let w = cut(d, at);
+    let n = w.d.len();
+    let (me, _) = sought(&m.words, d, at, n, named(d, at, n));
+    Wish { me, ..w }
+}
+
+/// How many bytes this takes, which `widened` found to be at most `most`.
+fn taken(m: &Tokens, relates: bool, most: usize) -> usize
+    requires { specs.taken m.now relates ≤ most }
+    ensures { result ≡ specs.taken m.now relates }
+{
+    let fields = if relates { m.relations.kept.count } else { 0 };
+    12 * (m.words.room + m.words.hashes.len()) + 4 * (m.ids.len() + fields)
+}
+
+/// Packs d, and says how many bytes `restore` needs for it. `sep` parts its fields. `related` says that relations between fields are used: whether rows end with a line, or with a brace, and which of 5 ways
+/// fields end. `None` if `restore` would take more than `most` bytes, or if it wouldn't give d.
+pub fn packed(d: &[u8], sep: u8, related: Option<(bool, u32)>, most: usize) -> Option<(Vec<u8>, usize)>
+    ensures { (s : List ℕ × ℕ) (room : ℕ) → result ≡ Some s → s.1 ≤ room → specs.restore s.0 sep (length d.now) room ≡ Some d.now }
+    ensures answers { (s : List ℕ × ℕ) (room : ℕ) → result ≡ Some s → s.1 ≤ room → (bs : List Bool) × Spells sep room bs d.now × (s.0 ≡ stream sep (length d.now) room bs) }
+{
+    let n = d.len();
+    if most < 73728 || n > 1073741824 {
+        return None;
+    }
+    let mut s = Target::new();
+    let by = related_by(&mut s, related);
+    let relates = by.is_some();
+    let r = match by {
+        Some((end, by)) => relations::new(end, by),
+        None => relations::none(),
+    };
+    let mut m = new(n, r);
+    let mut out: Vec<u8> = Vec::new();
+    let mut took: usize = 73728;
+    let mut f = n;
+    'tokens: while f > 0 && out.len() < n {
+        f -= 1;
+        let left = n - out.len();
+        let w = wish(&m, d, out.len());
+        token(&mut m, &mut s, &mut out, left, sep, relates, &w);
+        if !widened(&mut m, relates, most) {
+            return None;
+        }
+        let now = taken(&m, relates, most);
+        took = if now > took { now } else { took };
+    }
+    if out[..] == d[..] { Some((s.finish(), took)) } else { None }
+}
+
+/// The logarithm of v to the base of 2, for v from 1 to 2^64.
+fn log2(v: MaybeNan<f64>) -> MaybeNan<f64> {
+    let mut m = v;
+    let mut whole: i64 = 0;
+    for _ in 0..64usize {
+        if m >= whole64(2) {
+            m = m / whole64(2);
+            whole = whole.saturating_add(1);
+        }
+    }
+    let t = (m - long(ONE)) / (m + long(ONE));
+    let mut sum = long(0);
+    for i in 0..24i64 {
+        sum = sum * t * t + long(ONE) / whole64(47 - 2 * i);
+    }
+    whole64(whole) + sum * t * long(0x40071547652b82fe) // 2 / ln(2)
+}
+
+/// Which byte parts the fields: of those that no word or number has, the one that comes about equally often in each line, of the first 262,144 bytes.
+pub fn separator(d: &[u8]) -> u8 {
+    let n = if d.len() < 262144 { d.len() } else { 262144 };
+    let mut now: Vec<u32> = vec![0; 128];
+    let mut sums: Vec<u64> = vec![0; 128];
+    let mut squares: Vec<u64> = vec![0; 128];
+    let mut lines: u64 = 0;
+    for i in 0..n {
+        let b = d[i] as usize;
+        let k = at32(&now, b).saturating_add(1);
+        put32(&mut now, b, k);
+        if b == 10 {
+            lines = lines.saturating_add(1);
+            for c in 0..128usize {
+                let k = at32(&now, c) as u64;
+                if k > 0 {
+                    let a = at64(&sums, c).saturating_add(k);
+                    put64(&mut sums, c, a);
+                    let a = at64(&squares, c).saturating_add(k.saturating_mul(k));
+                    put64(&mut squares, c, a);
+                    put32(&mut now, c, 0);
+                }
+            }
+        }
+    }
+    let mut sep = 44;
+    if lines < 8 {
+        return sep;
+    }
+    let mut best = whole64(1000000000);
+    let rows = whole64((lines % 4294967296) as i64);
+    for c in 0..128usize {
+        let all = at64(&sums, c);
+        if kind_of(c as u8) == 0 && c != 10 && all >= lines {
+            let mean = whole64((all % 4294967296) as i64) / rows;
+            let var = whole64((at64(&squares, c) % 9007199254740992) as i64) / rows - mean * mean;
+            let spread = if var > long(0) { var.sqrt() } else { long(0) };
+            let score = spread / mean - long(0x3f947ae147ae147b) * log2(mean + long(ONE)); // 0.02
+            if score < best {
+                best = score;
+                sep = c as u8;
+            }
+        }
+    }
+    sep
 }

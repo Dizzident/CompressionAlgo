@@ -1,0 +1,153 @@
+-- Data that is woven from two things: bytes that are taken from the rest, one after the other, and bytes that were made. Where the rest had holes when it was woven, they are closed later:
+-- what was taken is copied once more then, to where it stands.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.opened.specs use again, get, runs
+from RattleGenerated.Prelude use ⊤
+from native.List use drop, drop-drop, drop-eq-get_or-cons, drop_left, elements, get_or, length, length-append, length-drop, length-take_of_le, set, take, take-append-drop, take_left
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- So many bytes of the rest, or these.
+pub data Item : Type 0 where
+  kept : ℕ → Item
+  made : List ℕ → Item
+
+abbrev pub weave : List Item → List ℕ → List ℕ
+weave [] rest = []
+weave (kept k ∷ l) rest = take k rest ++ weave l (drop k rest)
+weave (made x ∷ l) rest = x ++ weave l rest
+
+-- How many bytes come from the rest, how many there are in all, and how often some are taken.
+abbrev pub kept_in : List Item → ℕ
+kept_in [] = 0
+kept_in (kept k ∷ l) = k + kept_in l
+kept_in (made x ∷ l) = kept_in l
+
+abbrev pub size_of : List Item → ℕ
+size_of [] = 0
+size_of (kept k ∷ l) = k + size_of l
+size_of (made x ∷ l) = length x + size_of l
+
+abbrev pub times : List Item → ℕ
+times [] = 0
+times (kept k ∷ l) = suc (times l)
+times (made x ∷ l) = times l
+
+-- What the restorer notes about it: where each run of the rest stood there, where it stands now, and how long it is.
+abbrev pub runs_of : List Item → ℕ → ℕ → List ℕ
+runs_of [] a at = []
+runs_of (kept k ∷ l) a at = a ∷ (at ∷ (k ∷ runs_of l (a + k) (at + k)))
+runs_of (made x ∷ l) a at = runs_of l a (at + length x)
+
+-- ---- one after the other
+
+pub weave-append : (l m : List Item) (rest : List ℕ) → weave (l ++ m) rest ≡ weave l rest ++ weave m (drop (kept_in l) rest)
+weave-append [] m rest = refl
+weave-append (kept k ∷ l) m rest =
+    ap (λ x. take k rest ++ x) (weave-append l m (drop k rest) ∙ ap (λ r. weave l (drop k rest) ++ weave m r) (drop-drop (kept_in l) k rest)) ∙ sym (append_assoc (take k rest) (weave l (drop k rest)) (weave m (drop (k + kept_in l) rest)))
+weave-append (made x ∷ l) m rest = ap (λ y. x ++ y) (weave-append l m rest) ∙ sym (append_assoc x (weave l rest) (weave m (drop (kept_in l) rest)))
+
+pub kept-append : (l m : List Item) → kept_in (l ++ m) ≡ kept_in l + kept_in m
+kept-append [] m = omega
+kept-append (kept k ∷ l) m = omega (kept-append l m)
+kept-append (made x ∷ l) m = kept-append l m
+
+pub size-append : (l m : List Item) → size_of (l ++ m) ≡ size_of l + size_of m
+size-append [] m = omega
+size-append (kept k ∷ l) m = omega (size-append l m)
+size-append (made x ∷ l) m = omega (size-append l m)
+
+pub times-append : (l m : List Item) → times (l ++ m) ≡ times l + times m
+times-append [] m = omega
+times-append (kept k ∷ l) m = omega (times-append l m)
+times-append (made x ∷ l) m = times-append l m
+
+pub runs-append : (l m : List Item) (a at : ℕ) → runs_of (l ++ m) a at ≡ runs_of l a at ++ runs_of m (a + kept_in l) (at + size_of l)
+runs-append [] m a at = ap (λ a. runs_of m a at) (let e : a ≡ a + 0 = omega in e) ∙ ap (λ at'. runs_of m (a + 0) at') (let e : at ≡ at + 0 = omega in e)
+runs-append (kept k ∷ l) m a at =
+    ap (λ x. a ∷ (at ∷ (k ∷ x)))
+      (runs-append l m (a + k) (at + k)
+        ∙ ap (λ a. runs_of l b (at + k) ++ runs_of m a (at + k + size_of l)) (let e : a + k + kept_in l ≡ a + (k + kept_in l) = omega in e)
+        ∙ ap (λ at'. runs_of l (a + k) (at + k) ++ runs_of m (a + (k + kept_in l)) at') (let e : at + k + size_of l ≡ at + (k + size_of l) = omega in e))
+  where
+    b : ℕ
+    b = a + k
+runs-append (made x ∷ l) m a at =
+    runs-append l m a (at + length x) ∙ ap (λ at'. runs_of l a (at + length x) ++ runs_of m (a + kept_in l) at') (let e : at + length x + size_of l ≡ at + (length x + size_of l) = omega in e)
+
+pub weave-long : (l : List Item) (rest : List ℕ) → kept_in l ≤ length rest → length (weave l rest) ≡ size_of l
+weave-long [] rest h = refl
+weave-long (kept k ∷ l) rest h =
+    length-append (take k rest) (weave l (drop k rest)) ∙ ap (λ n. n + length (weave l (drop k rest))) (length-take_of_le k rest (omega h)) ∙ ap (λ n. k + n) (weave-long l (drop k rest) (omega (h, length-drop k rest)))
+weave-long (made x ∷ l) rest h = length-append x (weave l rest) ∙ ap (λ n. length x + n) (weave-long l rest h)
+
+pub runs-long : (l : List Item) (a at : ℕ) → length (runs_of l a at) ≡ 3 * times l
+runs-long [] a at = refl
+runs-long (kept k ∷ l) a at = omega (runs-long l (a + k) (at + k))
+runs-long (made x ∷ l) a at = runs-long l a (at + length x)
+
+-- ---- what was taken is copied once more
+
+put-behind : (p : List ℕ) (x v : ℕ) (y : List ℕ) (i : ℕ) → length p ≡ i → set (p ++ (x ∷ y)) i v ≡ p ++ (v ∷ y)
+put-behind [] x v y i e = ap (λ i. set (x ∷ y) i v) (sym e)
+put-behind (q ∷ p) x v y zero e = absurd (omega e)
+put-behind (q ∷ p) x v y (suc i) e = ap (λ l. q ∷ l) (put-behind p x v y i (omega e))
+
+-- The bytes `old` of the data, behind p, become those that stand at from + k in the rest.
+again-is : (old : List ℕ) (f k from to : ℕ) (rest p y : List ℕ) → length old ≡ f → length p ≡ to + k → from + k + f ≤ length rest →
+    again f k from to rest (p ++ (old ++ y)) ≡ p ++ (take f (drop (from + k) rest) ++ y)
+again-is [] zero k from to rest p y e long fits = refl
+again-is [] (suc f) k from to rest p y e long fits = absurd (omega e)
+again-is (x ∷ old) zero k from to rest p y e long fits = absurd (omega e)
+again-is (x ∷ old) (suc f) k from to rest p y e long fits =
+    let v = get rest (from + k) in
+    let next : drop (from + k) rest ≡ v ∷ drop (from + (k + 1)) rest = drop-eq-get_or-cons rest (from + k) 0 (omega fits) ∙ ap (λ i. v ∷ drop i rest) (let e : suc (from + k) ≡ from + (k + 1) = omega in e) in
+    ap (again f (k + 1) from to rest) (put-behind p x v (old ++ y) (to + k) long ∙ sym (append_assoc p [ v ] (old ++ y)))
+      ∙ again-is old f (k + 1) from to rest (p ++ [ v ]) y (omega e) (omega (length-append p [ v ], long)) (omega fits)
+      ∙ append_assoc p [ v ] (take f (drop (from + (k + 1)) rest) ++ y)
+      ∙ ap (λ l. p ++ (take (suc f) l ++ y)) (sym next)
+
+-- What stands behind the first ones.
+three-there : (pre l : List ℕ) (a b c k : ℕ) → length pre ≡ k → (get (pre ++ (a ∷ (b ∷ (c ∷ l)))) k ≡ a) × (get (pre ++ (a ∷ (b ∷ (c ∷ l)))) (k + 1) ≡ b) × (get (pre ++ (a ∷ (b ∷ (c ∷ l)))) (k + 2) ≡ c)
+three-there [] l a b c zero e = (refl, refl, refl)
+three-there [] l a b c (suc k) e = absurd (omega e)
+three-there (x ∷ pre) l a b c zero e = absurd (omega e)
+three-there (x ∷ pre) l a b c (suc k) e =
+    let i = three-there pre l a b c k (omega e) in
+    let all = x ∷ (pre ++ (a ∷ (b ∷ (c ∷ l)))) in
+    (i.0, ap (get all) (let q : suc k + 1 ≡ suc (k + 1) = omega in q) ∙ i.1, ap (get all) (let q : suc k + 2 ≡ suc (k + 2) = omega in q) ∙ i.2)
+
+-- What was woven from a rest with holes becomes what is woven from the true one.
+pub runs-weave : (l : List Item) (pre p y holed rest : List ℕ) (k a at : ℕ) → length pre ≡ k → length p ≡ at → length holed ≡ length rest → a + kept_in l ≤ length rest →
+    runs (times l) k (pre ++ runs_of l a at) rest (p ++ (weave l (drop a holed) ++ y)) ≡ p ++ (weave l (drop a rest) ++ y)
+runs-weave [] pre p y holed rest k a at e long same fits = refl
+runs-weave (kept g ∷ l) pre p y holed rest k a at e long same fits =
+    let all = pre ++ runs_of (kept g ∷ l) a at in
+    let w = weave l (drop g (drop a holed)) in
+    let z = weave l (drop g (drop a rest)) in
+    let new = take g (drop a rest) in
+    let at3 = three-there pre (runs_of l (a + g) (at + g)) a at g k e in
+    let old : length (take g (drop a holed)) ≡ g = length-take_of_le g (drop a holed) (omega (length-drop a holed, same, fits)) in
+    let wide : length new ≡ g = length-take_of_le g (drop a rest) (omega (length-drop a rest, fits)) in
+    ap (λ o. runs (times l) (k + 3) all rest (again (get all (k + 2)) 0 (get all k) (get all (k + 1)) rest (p ++ o))) (append_assoc (take g (drop a holed)) w y)
+      ∙ ap (λ n. runs (times l) (k + 3) all rest (again n 0 (get all k) (get all (k + 1)) rest (p ++ (take g (drop a holed) ++ (w ++ y))))) at3.2
+      ∙ ap (λ n. runs (times l) (k + 3) all rest (again g 0 n (get all (k + 1)) rest (p ++ (take g (drop a holed) ++ (w ++ y))))) at3.0
+      ∙ ap (λ n. runs (times l) (k + 3) all rest (again g 0 a n rest (p ++ (take g (drop a holed) ++ (w ++ y))))) at3.1
+      ∙ ap (runs (times l) (k + 3) all rest)
+          (again-is (take g (drop a holed)) g 0 a at rest p (w ++ y) old (omega long) (omega fits)
+            ∙ ap (λ i. p ++ (take g (drop i rest) ++ (w ++ y))) (let e : a + 0 ≡ a = omega in e)
+            ∙ sym (append_assoc p new (w ++ y))
+            ∙ ap (λ d. (p ++ new) ++ (weave l d ++ y)) (drop-drop g a holed))
+      ∙ ap (λ all. runs (times l) (k + 3) all rest ((p ++ new) ++ (weave l (drop (a + g) holed) ++ y))) (sym (append_assoc pre (a ∷ (at ∷ [ g ])) (runs_of l (a + g) (at + g))))
+      ∙ runs-weave l (pre ++ (a ∷ (at ∷ [ g ]))) (p ++ new) y holed rest (k + 3) (a + g) (at + g) (omega (length-append pre (a ∷ (at ∷ [ g ])), e)) (omega (length-append p new, wide, long)) same (omega fits)
+      ∙ ap (λ d. (p ++ new) ++ (weave l d ++ y)) (sym (drop-drop g a rest))
+      ∙ append_assoc p new (z ++ y)
+      ∙ ap (λ o. p ++ o) (sym (append_assoc new z y))
+runs-weave (made x ∷ l) pre p y holed rest k a at e long same fits =
+    let w = weave l (drop a holed) in
+    let z = weave l (drop a rest) in
+    ap (λ o. runs (times l) k (pre ++ runs_of l a (at + length x)) rest o) (ap (λ o. p ++ o) (append_assoc x w y) ∙ sym (append_assoc p x (w ++ y)))
+      ∙ runs-weave l pre (p ++ x) y holed rest k a (at + length x) e (omega (length-append p x, long)) same fits
+      ∙ append_assoc p x (z ++ y)
+      ∙ ap (λ o. p ++ o) (sym (append_assoc x z y))

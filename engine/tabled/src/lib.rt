@@ -1,9 +1,10 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Packs tables of numbers, as `num_encode` of prototype/fast/fast.c does: rows of up to 64 numbers of 1, 2 or 4 bytes, or of floats that are short decimals. `find` finds out which
+//! Packs tables of numbers, as `num_encode` of prototype/fast/fast.c does: rows of up to 64 numbers of 1 to 4 bytes, or of floats that are short decimals. `find` finds out which
 //! numbers stand in the data, by a simpler rule than C's `analyze`, and `write` packs them. Nothing is promised of what comes out. Whoever uses it restores it and compares.
 
+mod lows;
 mod shapes;
 
 pub use shapes::{find, known};
@@ -48,17 +49,11 @@ fn word(d: &[u8], i: usize, w: usize) -> u64 {
     v
 }
 
-/// How many values a whole number of w bytes has.
-fn values(w: usize) -> u64
+/// How many values a number of so many bits has.
+fn values(bits: usize) -> u64
     ensures { (0 < result) × (result ≤ 4611686018427387904) }
 {
-    if w == 1 {
-        256
-    } else if w == 2 {
-        65536
-    } else {
-        4294967296
-    }
+    1u64 << (if bits < 62 { bits } else { 62 })
 }
 
 /// The number of w bytes with a sign.
@@ -135,6 +130,25 @@ fn columns(d: &[u8], p: &Plan, rows: usize) -> (Vec<Vec<i64>>, Vec<usize>) {
         }
     }
     (x, odd)
+}
+
+/// The numbers of a table as the predictors get them.
+#[derive(Drop)]
+struct Table {
+    x: Vec<Vec<i64>>,
+    odd: Vec<usize>, // the places of those that are sent as they are
+    low: Vec<lows::Low>, // the lowest bits of the words in each column, if nearly all have the same ones
+    bits: usize, // how many bits are left
+}
+
+fn numbers_of(d: &[u8], p: &Plan, rows: usize) -> Table {
+    let (mut x, mut odd) = columns(d, p, rows);
+    let low = lows::find(&x, p);
+    if low.len() > 0 {
+        odd = lows::take_off(&mut x, &low, rows);
+    }
+    let bits = if p.dec > 0 { 52 } else { p.w.saturating_mul(8).saturating_sub(lows::least(&low)) };
+    Table { x, odd, low, bits }
 }
 
 // ---- columns with few of the values between their least and their greatest
@@ -314,19 +328,26 @@ fn part(x: &[Vec<i64>], from: usize, most: usize) -> Vec<Vec<i64>> {
     out
 }
 
+
 /// The rows of a segment, with the weights that suit them.
 fn segment(x: &[Vec<i64>], order: usize, m: u64, rows: usize) -> Vec<u8> {
     if x.len() == 0 || x.len() > 64 || order > 64 || rows > 1073741824 || m == 0 || m > 4611686018427387904 {
         return Vec::new();
     }
-    samples::writes::write(x, fitted::weights(x, order, rows), order, m, rows)
+    samples::writes::write(x, fitted::front(&fitted::weights(x, order, m, rows), m), order, m, rows)
 }
 
-/// How many numbers there are of the width that the predictors reckon with.
-fn width(p: &Plan) -> u64
-    ensures { (0 < result) × (result ≤ 4611686018427387904) }
-{
-    if p.dec > 0 { 4503599627370496 } else { values(p.w) }
+/// The same plan, but with rows from the beginning if what stands in front of them takes less as such than the `took` bytes that it was packed to: a loud beginning is no header.
+pub fn joined(d: &[u8], p: &Plan, took: usize) -> Plan {
+    let row = p.w.saturating_mul(p.count);
+    if row == 0 || p.head < 1024 || p.head > d.len() {
+        return *p;
+    }
+    let own = Plan { w: p.w, count: p.count, order: p.order, head: p.head % row, dec: p.dec };
+    match takes(&d[..p.head], &own) {
+        Some((a, b)) => if a.saturating_add(b) < took { own } else { *p },
+        None => *p,
+    }
 }
 
 /// How many bytes the weights of the rows of this data take, and how many the rest does, to choose between plans.
@@ -335,13 +356,14 @@ fn takes(d: &[u8], p: &Plan) -> Option<(usize, usize)> {
     if some == 0 || some > 1073741824 || p.count == 0 || p.count > 64 || p.order > 64 {
         return None;
     }
-    let (x, odd) = columns(d, p, some);
+    let Table { x, odd, low, bits } = numbers_of(d, p, some);
     if x.len() == 0 || x.len() > 64 {
         return None;
     }
-    let head = fitted::weights(&x, p.order, some);
+    let m = values(bits);
+    let head = fitted::front(&fitted::weights(&x, p.order, m, some), m);
     let front = head.len();
-    let all = samples::writes::write(&x, head, p.order, width(p), some).len();
+    let all = samples::writes::write(&x, head, p.order, m, some).len();
     Some((front, all.saturating_sub(front).saturating_add(odd.len().saturating_mul(p.w.saturating_add(1)))))
 }
 
@@ -384,11 +406,30 @@ fn take_off(x: &mut Vec<Vec<i64>>, all: &[Derived], rows: usize, m: u64)
 /// d as a table, in so many parts at least. `edges` is what the bytes `around` were packed to.
 pub fn write(d: &[u8], p: &Plan, parts: usize, edges: &[u8]) -> Vec<u8> {
     let plain = written(d, p, parts, edges, false);
+    if p.w == 2 && p.count == 1 && p.dec == 0 {
+        // pure tones with hardly any noise look like the output of a lossy codec, too
+        if let Some(o) = overlapped::overlapped(d, p.head) {
+            let blocks = sound(&o, p.order, edges);
+            return if blocks.len() < plain.len() { blocks } else { plain };
+        }
+    }
     if p.count < 3 {
         return plain;
     }
     let other = written(d, p, parts, edges, true);
     if other.len() < plain.len() { other } else { plain }
+}
+
+/// A sound from a lossy codec, as its blocks. The samples that these don't cover are a table once more.
+fn sound(o: &overlapped::Overlapped, order: usize, edges: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, 0);
+    join(&mut out, &o.front);
+    join(&mut out, edges);
+    let mut nothing: Vec<u8> = Vec::new();
+    put_number(&mut nothing, 0);
+    join(&mut out, &written(&o.left, &Plan { w: 2, count: 1, order, head: 0, dec: 0 }, 1, &nothing, false));
+    out
 }
 
 /// The same, with columns that follow from others or without them.
@@ -399,14 +440,18 @@ fn written(d: &[u8], p: &Plan, parts: usize, edges: &[u8], follow: bool) -> Vec<
     let parts = if parts < fewest { fewest } else if parts > 64 { 64 } else { parts };
     let parts = if parts == 0 { 1 } else { parts };
     let mut out: Vec<u8> = Vec::new();
-    put_number(&mut out, p.w as u64);
+    let Table { mut x, odd, low, bits } = numbers_of(d, p, some);
+    let m = values(bits);
+    put_number(&mut out, (p.w as u64).saturating_add(if low.len() > 0 { 16 } else { 0 }));
     put_number(&mut out, p.count as u64);
     put_number(&mut out, p.order as u64);
     put_number(&mut out, parts as u64);
     put_number(&mut out, p.head as u64);
     put_number(&mut out, p.dec as u64);
-    let (mut x, odd) = columns(d, p, some);
-    if p.dec > 0 {
+    for i in 0..low.len() {
+        put_number(&mut out, low[i].is.wrapping_mul(32).wrapping_add(low[i].z as u64));
+    }
+    if p.dec > 0 || low.len() > 0 {
         put_number(&mut out, odd.len() as u64);
         let mut last: usize = 0;
         for i in 0..odd.len() {
@@ -424,9 +469,8 @@ fn written(d: &[u8], p: &Plan, parts: usize, edges: &[u8], follow: bool) -> Vec<
     if p.count >= 3 {
         let all = if follow { fitted::find(&x, some) } else { Vec::new() };
         put_derived(&mut out, &all);
-        take_off(&mut x, &all, some, width(p));
+        take_off(&mut x, &all, some, m);
     }
-    let m = width(p);
     for c in 0..x.len() {
         if c >= x.len() {
             break;

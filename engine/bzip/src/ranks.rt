@@ -1,0 +1,95 @@
+//! How recently each byte of a sorted block was there, as symbols: how often the last one came again in the digits 1 and 2, the lowest first, and the others by their place in the list.
+
+use lists::at8;
+
+/// The symbols, and which bytes there are, in their order.
+#[derive(Drop)]
+pub struct Ranks {
+    pub symbols: Vec<u16>,
+    pub used: Vec<u8>,
+}
+
+/// Which bytes there are.
+fn there(d: &[u8]) -> Vec<u8>
+    ensures value { result ≡ specs.there d.now }
+    ensures few { length result ≤ 256 }
+{
+    let mut seen: Vec<u8> = vec![0; 256];
+    for &b in d {
+        lists::put8(&mut seen, b as usize, 1);
+    }
+    let mut used: Vec<u8> = Vec::new();
+    for b in 0..256usize {
+        if at8(&seen, b) > 0 {
+            used.push(b as u8);
+        }
+    }
+    used
+}
+
+/// So many times the last byte again.
+fn again(out: &mut Vec<u16>, z: u32)
+    ensures { out.new ≡ specs.again 32 out.old z }
+{
+    let mut z = z;
+    for _ in 0..32u32 {
+        if z == 0 {
+            return;
+        }
+        out.push(if z % 2 == 1 { 0 } else { 1 });
+        z = (z - 1) / 2;
+    }
+}
+
+/// Where c is in the list, which then begins with it. If it isn't there, which never comes up, that is behind its end.
+fn front(list: &mut Vec<u8>, c: u8) -> usize
+    ensures value { (list.new, result) ≡ specs.front (length list.old) list.old 0 c c }
+    ensures small { result ≤ length list.old }
+{
+    let mut was = c;
+    for j in 0..list.len() {
+        let x = at8(list, j);
+        lists::put8(list, j, was);
+        if x == c {
+            return j;
+        }
+        was = x;
+    }
+    list.len()
+}
+
+/// The symbols so far, the list of the bytes, and how often the last one came again.
+#[derive(Drop)]
+struct Recent {
+    out: Vec<u16>,
+    list: Vec<u8>,
+    z: u32,
+}
+
+fn next(w: &mut Recent, c: u8)
+    ensures { w.new ≡ specs.recalled w.old c }
+{
+    if c == at8(&w.list, 0) {
+        w.z = w.z.wrapping_add(1);
+    } else {
+        again(&mut w.out, w.z);
+        w.z = 0;
+        let j = front(&mut w.list, c);
+        w.out.push((j % 65535) as u16 + 1);
+    }
+}
+
+pub fn ranks(col: &[u8]) -> Ranks
+    ensures value { result ≡ specs.ranks col.now }
+    ensures few { length result.used ≤ 256 }
+{
+    let used = there(col);
+    let mut w = Recent { out: Vec::with_capacity(col.len()), list: used.clone(), z: 0 };
+    for &c in col {
+        next(&mut w, c);
+    }
+    let z = w.z;
+    again(&mut w.out, z);
+    w.out.push(used.len() as u16 + 1);
+    Ranks { symbols: w.out, used }
+}

@@ -1,0 +1,147 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Takes data apart whose records say how long they are, for path 10: `ch_encode` of prototype/fast/chain.h. `build` finds how the records are built, `columns` makes columns of them, `key` says
+//! which of these help each other, and `write` what to ask for each. `records` codes them, reads how they were taken apart and builds the data again, so `chained` returns only parts from which the data
+//! comes back.
+
+mod build;
+mod columns;
+mod key;
+mod step;
+mod write;
+
+use blocks::{join, put_number};
+use build::{layout, learned, parsed, record};
+use columns::{all_words, table, Rows};
+use records::{packed, way, Column, DECIDED, STEP, WORD};
+use write::wish;
+
+/// The data in parts: what stands in front, the words of all lists, the strings, the records that aren't built like the others with what stands behind the last record, and the coded columns.
+#[derive(Drop)]
+pub struct Chained {
+    pub front: Vec<u8>,
+    pub words: Vec<u8>,
+    pub texts: Vec<u8>,
+    pub other: Vec<u8>,
+    pub code: Vec<u8>,
+}
+
+/// A number with a sign as one without.
+fn folded(v: u64) -> u64 {
+    if v >= 9223372036854775808 { (18446744073709551615 - v).wrapping_mul(2).wrapping_add(1) } else { v.wrapping_mul(2) }
+}
+
+fn put_column(out: &mut Vec<u8>, c: &Column, o: usize) {
+    put_number(out, c.kind);
+    put_number(out, c.field as u64);
+    put_number(out, o as u64);
+    put_number(out, c.len as u64);
+    if c.kind == WORD || c.kind == DECIDED {
+        put_number(out, c.count as u64);
+    }
+    if c.kind == DECIDED {
+        put_number(out, c.by as u64);
+    }
+    if c.kind == STEP {
+        put_number(out, folded(c.step));
+        put_number(out, folded(c.from));
+    }
+}
+
+/// d in parts, if it is made of records that say how long they are, most of them built alike.
+pub fn chained(d: &[u8]) -> Option<Chained>
+    ensures { (c : types.Chained) → result ≡ Some c → specs.Comes-back d.now c }
+{
+    if d.len() < 16384 || d.len() > 1073741824 {
+        return None;
+    }
+    let (head, at) = layout(d)?;
+    let count = at.len().saturating_sub(1);
+    let b = learned(d, &at, head)?;
+    let mut r = Rows { v: Vec::new(), at: Vec::new(), fields: Vec::new() };
+    let mut odd: Vec<u8> = Vec::new();
+    let mut other: Vec<u8> = Vec::new();
+    let mut fit: usize = 0;
+    for i in 0..count {
+        let x = record(d, &at, i);
+        match parsed(&b, x) {
+            None => {
+                odd.push(1);
+                join(&mut other, x);
+            }
+            Some(p) => {
+                odd.push(0);
+                fit = fit.saturating_add(x.len());
+                r.at.push(r.v.len());
+                for &f in &p.starts {
+                    r.fields.push(f);
+                }
+                join(&mut r.v, &p.v);
+            }
+        }
+    }
+    let built = r.at.len();
+    if fit.saturating_mul(10) < d.len().saturating_mul(9) || built < 256 {
+        return None;
+    }
+    let end = if count < at.len() { at[count] } else { 0 };
+    join(&mut other, if end < d.len() { &d[end..] } else { &[] });
+    let t = table(&b, &r)?;
+    let mut takes: usize = 0; // the restorer refuses columns that take more than the records have
+    for c in &t.columns {
+        takes = takes.saturating_add(if c.kind == STEP { 4 } else { 1 });
+    }
+    if takes.saturating_mul(built) > d.len().saturating_add(count.saturating_mul(4)) {
+        return None;
+    }
+    let mut front: Vec<u8> = Vec::new();
+    put_number(&mut front, head.before as u64);
+    put_number(&mut front, head.wide as u64);
+    put_number(&mut front, if head.big { 1 } else { 0 });
+    put_number(&mut front, head.round as u64);
+    put_number(&mut front, b.head.less as u64);
+    put_number(&mut front, b.fields.len() as u64);
+    for &f in &b.fields {
+        put_number(&mut front, f);
+    }
+    let mut lacks: Vec<u8> = Vec::new();
+    let mut kinds: u64 = 0;
+    for k in 0..b.lacks.len() {
+        if k < b.lacks.len() && b.lacks[k] > 0 {
+            kinds = kinds.saturating_add(1);
+            put_number(&mut lacks, k as u64);
+            put_number(&mut lacks, b.lacks[k] as u64);
+        }
+    }
+    put_number(&mut front, kinds);
+    join(&mut front, &lacks);
+    put_number(&mut front, count as u64);
+    put_number(&mut front, built as u64);
+    let mut last: usize = 0;
+    for i in 0..odd.len() {
+        if i < odd.len() && odd[i] > 0 {
+            put_number(&mut front, i.saturating_sub(last) as u64);
+            last = i;
+        }
+    }
+    put_number(&mut front, t.columns.len() as u64);
+    let mut o: usize = 0; // where the column begins in its field
+    let mut field: usize = 0;
+    for c in &t.columns {
+        if c.field != field {
+            field = c.field;
+            o = 0;
+        }
+        put_column(&mut front, c, o);
+        o = o.saturating_add(c.len);
+    }
+    let words = all_words(&t, &r.v);
+    let columns::Table { planes, texts, .. } = t;
+    let (way, end) = way(&front, 0, d.len())?;
+    if end != front.len() {
+        return None;
+    }
+    let code = packed(&way, &words, &texts, &other, d, &wish(&way, planes))?;
+    Some(Chained { front, words, texts, other, code })
+}

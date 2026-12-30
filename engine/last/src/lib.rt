@@ -4,7 +4,8 @@
 //! Bytes foretold by the last bytes: `prototype/fast/lastcm.h`. Most of what comes next in text, code, logs and tables is what came after the
 //! same thing before. So each of 8 contexts remembers the last byte that followed it, the one before that, and how often it was the same in a
 //! row. A byte comes in up to three steps: inside a long match, does it go on? Else, is it the likeliest of the bytes remembered? Else its
-//! bits, foretold by counters and by the bytes remembered, which weights that learn mix.
+//! bits, foretold by counters and by the bytes remembered, which weights that learn mix. Where others contradict the match, such as a sum or a
+//! distance, the one that was right more often of late stands for it.
 
 mod automata;
 mod born;
@@ -14,12 +15,14 @@ use asking::{Asking, Place, Question};
 use automata::{coded, program};
 use choices::Source;
 use contexts::{Known, Memory};
-use lists::{at16, at8, float, whole};
+use kept::Kept;
+use lists::{at16, float, long, whole, within};
 use matches::{Guess, Matches};
 use mirror::{Side, Target};
-use past::{Looks, Past};
+use past::{Looks, Past, Tells};
 use spelling::{Before, Spelling};
 use std::num::MaybeNan;
+use voices::{Choice, Heard, Voices};
 
 ghost { from Rattle.choices.specs use decoded, ended, start, walk };
 ghost { from Rattle.mirror.specs use Goes };
@@ -35,30 +38,11 @@ pub struct Last {
     pub asking: Asking,
     pub past: Past,
     pub matches: Matches,
+    pub kept: Kept,
+    pub voices: Voices,
     pub state: usize, // the automaton's
+    pub missed: bool, // whether the last question was answered with no
     pub turn: u32,
-}
-
-/// How many bits n has.
-fn long(n: usize) -> u32
-    ensures value { result ≡ specs.long 64 n }
-    ensures small { result ≤ 64 }
-{
-    let mut l: u32 = 0;
-    for k in 0..64u32 {
-        if n >> k > 0 {
-            l += 1;
-        }
-    }
-    l
-}
-
-fn within(b: u32, most: u32) -> u32
-    requires { 10 ≤ most }
-    ensures value { result ≡ specs.within b most }
-    ensures between { (10 ≤ result) × (result ≤ most) }
-{
-    if b < 10 { 10 } else if b > most { most } else { b }
 }
 
 /// log2 of the far matches' places for n bytes: one for 8 of them.
@@ -66,31 +50,50 @@ pub fn reach(n: usize) -> u32
     ensures value { result ≡ specs.reach n }
     ensures small { result ≤ 22 }
 {
-    within(long(n).saturating_sub(3), 22)
+    within(long(n).saturating_sub(3), 10, 22)
 }
 
-/// A predictor for n bytes, of which it sees `own` itself.
+/// A predictor for n bytes, of which it sees `own` itself. `list` is 16 times how long a picture's pixels are, less 1, and 64 times how long its
+/// rows are, and the list of contexts.
 pub fn fresh(n: usize, own: usize, list: usize) -> Last
     ensures value { result ≡ specs.fresh n own list }
     ensures sound { specs.Sound result }
 {
-    let list = if list < 5 { list } else { 0 };
+    let of = if list % 16 < 7 { list % 16 } else { 0 };
     let b = long(n).saturating_sub(1);
     let more = if n >= 2097152 { 1 } else { 0 };
-    let tb = within(b, 15 + more);
-    let lb = within(b, 16 + more);
+    let tb = within(b, 10, 15 + more);
+    let lb = within(b, 10, 16 + more);
     let reach = reach(own);
     Last {
-        list, spelling: fresh::spelling(list, tb), memory: fresh::memory(lb), runs: fresh::runs(list), asking: fresh::asking(list), past: past::nothing(),
-        matches: matches::fresh(tb - 1, reach), state: 0, turn: 0,
+        list: of, spelling: fresh::spelling(of, tb), memory: fresh::memory(lb), runs: fresh::runs(of), asking: fresh::asking(of),
+        past: past::nothing((list / 64 % 4294967296) as u32, (list / 16 % 4 + 1) as u32), matches: matches::fresh(tb - 1, reach), kept: kept::none(),
+        voices: voices::fresh(), state: 0, missed: false, turn: 0,
     }
 }
 
-/// The same once more, for another part of the data.
-pub fn copy(m: &Last) -> Last
+fn cloned(m: &Last) -> Last
     ensures { result ≡ m.now }
 {
     m.clone()
+}
+
+/// The same once more, for another part of the data: what goes on from the last bytes begins anew.
+pub fn copy(m: &Last) -> Last
+    ensures { result ≡ specs.forked m.now }
+{
+    let mut new = cloned(m);
+    backward::begin(&mut new.past.others.back);
+    nearby::begin(&mut new.past.others.near);
+    followed::begin(&mut new.past.others.followed);
+    new
+}
+
+/// Whether distances are kept for this list: elsewhere they gained nothing.
+fn keeps(list: usize) -> bool
+    ensures { result ≡ specs.keeps list }
+{
+    list == past::TEXT || list == past::PIXELS
 }
 
 // ---- a byte
@@ -118,6 +121,28 @@ fn next(m: &mut Last, out: &mut Vec<u8>, byte: u8)
     matches::follow(&mut m.matches, out, byte, m.past.c4);
 }
 
+/// What is said of a byte before it is known.
+#[derive(Drop)]
+struct Scene {
+    tells: Tells,
+    heard: Heard,
+    choice: Choice,
+}
+
+/// All that say a byte, and which one is believed.
+fn scene(m: &Last, out: &[u8]) -> Scene
+    ensures { result ≡ specs.scene m.now out.now }
+{
+    let own = m.matches.held.len;
+    let first = if own > 0 { 256 + matches::there(&m.matches.told, out, m.matches.held.ptr) as u32 } else { 0 };
+    let tells = past::tells(&m.past, out, m.list);
+    let after = if tells.after0 > 0 { tells.after0 } else { tells.after1 };
+    let heard = Heard { own, first, back: tells.back, sum: tells.sum, after, form: matches::formed(m.matches.trust.form, 0, 20) };
+    let says = if keeps(m.list) && own >= 12 && m.kept.awake { kept::next(&m.kept, out) } else { 0 };
+    let choice = voices::choose(&m.voices, &heard, &m.kept, says);
+    Scene { tells, heard, choice }
+}
+
 /// What is known before a byte. `sure`: a long match says which one comes.
 #[derive(Drop)]
 struct Front {
@@ -128,24 +153,24 @@ struct Front {
     before: Before,
 }
 
-/// If the match has failed, the byte isn't `hint`.
-fn front(m: &mut Last, out: &[u8], hint: u8, failed: bool) -> Front
+/// If the match has failed, the byte isn't the one that was chosen.
+fn front(m: &mut Last, out: &[u8], c: &Scene, failed: bool) -> Front
     requires { specs.Sound m.old }
-    ensures value { (m.new, result) ≡ specs.front m.old out.now hint failed }
+    ensures value { (m.new, result) ≡ specs.front m.old out.now c.now failed }
     ensures sound { specs.Sound m.new }
 {
-    let len = m.matches.held.len;
-    let look = past::looks(&m.past, out, m.list);
-    let x = contexts::hashes(m.past.c4, m.past.c8, &look.f, m.list);
+    let pb = if failed { 0 } else { c.choice.pb };
+    let look = past::looks(&m.past, out, m.list, &c.tells);
+    let x = contexts::hashes(look.c4, look.c8, &look.f, m.list);
     let mut l = contexts::known(&mut m.memory, &look, &x);
     if failed {
-        l.no1 = hint as u32;
+        l.no1 = c.choice.pb % 256;
     }
     let before = Before {
-        last: (m.past.c4 % 256) as usize, pb: if len > 0 && !failed { 256 + hint as u32 } else { 0 }, len, old: matches::old(&m.matches.held, out),
-        state: m.state, by1: look.by1 as usize, by2: look.by2 as usize,
+        last: (m.past.c4 % 256) as usize, pb, len: c.choice.len, old: matches::old(&m.matches.held, &m.matches.told, out), state: m.state,
+        by1: look.by1 as usize, by2: look.by2 as usize,
     };
-    Front { look, x, l, sure: len >= 16 && !failed, before }
+    Front { look, x, l, sure: c.choice.len >= 16 && pb > 0, before }
 }
 
 /// A byte by its bits, where no context has one to ask for.
@@ -155,6 +180,7 @@ fn plainly<S: Side>(s: &mut S, m: &mut Last, f: &Front, want: u8) -> u8
     ensures wanted { S-Side.writes ≡ true → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
+    m.missed = false;
     let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, 0, want);
     contexts::learned(&mut m.runs, &f.l, byte, true);
     contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, byte);
@@ -168,6 +194,7 @@ fn instead<S: Side>(s: &mut S, m: &mut Last, f: &Front, q: &Question, cand: u8, 
     ensures wanted { S-Side.writes ≡ true → (0 < out → out % 256 ≢ want) → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
+    m.missed = out > 0;
     let byte = spelling::spelled(s, &mut m.spelling, &m.runs, &f.l, &f.x, f.before, out, want);
     asking::answered(&mut m.asking, q, cand, byte == cand);
     contexts::learned(&mut m.runs, &f.l, byte, true);
@@ -181,6 +208,7 @@ fn granted(m: &mut Last, f: &Front, q: &Question, cand: u8)
     ensures value { m.new ≡ specs.granted m.old f.now q.now cand }
     ensures sound { specs.Sound m.new }
 {
+    m.missed = false;
     asking::answered(&mut m.asking, q, cand, true);
     m.turn = m.turn.wrapping_add(1);
     if m.turn % 4 == 0 {
@@ -216,34 +244,130 @@ fn asked<S: Side>(s: &mut S, m: &mut Last, f: Front, q: &Question, hint: u8, can
     instead(s, m, &f, q, cand, 256 + cand as usize, want)
 }
 
-/// The next byte where no match goes on surely: by the bytes remembered, or by its bits. If the match has failed, it isn't `hint`.
-fn other<S: Side>(s: &mut S, m: &mut Last, out: &[u8], hint: u8, failed: bool, want: u8) -> u8
+/// Where the question is asked: by the neighbors of a picture's byte, or by the automaton's state.
+fn place(m: &Last, f: &Front) -> Place
+    ensures { result ≡ specs.place m.now f.now }
+{
+    let state = if m.list >= past::PIXELS { f.before.by1 } else { f.before.state };
+    Place { pb: f.before.pb, len: f.before.len, state, last: f.before.last, form: m.matches.trust.form }
+}
+
+/// The next byte where no match goes on surely: by the bytes remembered, or by its bits. If the match has failed, it isn't the one that was chosen.
+fn other<S: Side>(s: &mut S, m: &mut Last, out: &[u8], c: &Scene, failed: bool, want: u8) -> u8
     requires { specs.Sound m.old }
-    ensures goes { Goes S-Side.writes (specs.other m.old out.now hint failed) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures goes { Goes S-Side.writes (specs.other m.old out.now c.now failed) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures wanted { S-Side.writes ≡ true → result ≡ want }
     ensures sound { specs.Sound m.new }
 {
-    let f = front(m, out, hint, failed);
+    let f = front(m, out, c, failed);
     if !f.sure && !contexts::some_on(&f.l) {
         return plainly(s, m, &f, want);
     }
+    let hint = (c.choice.pb % 256) as u8;
     let cand = if f.sure { hint } else { contexts::likeliest(&m.runs, &f.l) };
-    let at = Place { pb: f.before.pb, len: f.before.len, state: f.before.state, last: f.before.last };
+    let at = place(m, &f);
     let q = asking::question(&m.asking, &m.runs, &f.l, cand, at);
     if q.p >= 2867 { asked(s, m, f, &q, hint, cand, want) } else { instead(s, m, &f, &q, cand, 0, want) }
 }
 
-/// The next byte inside a long match, which learns from it.
-fn beside<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, hint: u8, g: &Guess, failed: bool, want: u8)
-    requires { specs.Sound m.old × ((g.now.p < 4096) × (g.now.w < 65536)) }
-    ensures goes { Goes S-Side.writes (specs.beside m.old out.old hint g.now failed) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+/// Whether the kept distance was right, where it differed.
+fn judged(m: &mut Last, c: &Choice, byte: u8)
+    ensures value { m.new ≡ specs.judged m.old c.now byte }
+    ensures sound { specs.Sound m.old → specs.Sound m.new }
+{
+    if c.kept > 0 {
+        kept::learned(&mut m.kept, (c.kept % 256) as u8, c.other, byte, c.used);
+    }
+}
+
+/// Who of those that contradicted each other was right.
+fn settled(m: &mut Last, c: &Scene, byte: u8)
+    ensures value { m.new ≡ specs.settled m.old c.now byte }
+    ensures sound { specs.Sound m.old → specs.Sound m.new }
+{
+    voices::settled(&mut m.voices, &c.heard, &c.choice, byte);
+    judged(m, &c.choice, byte);
+}
+
+/// After a byte that no long match gave: how often each was right, and which distance would have been.
+fn heeded(m: &mut Last, out: &[u8], c: &Scene, byte: u8, failed: bool)
+    ensures value { m.new ≡ specs.heeded m.old out.now c.now byte failed }
+    ensures sound { specs.Sound m.old → specs.Sound m.new }
+{
+    settled(m, c, byte);
+    voices::learned(&mut m.voices, &c.heard, byte);
+    if keeps(m.list) && m.kept.awake && (failed || m.missed) {
+        kept::dear(&mut m.kept, out, byte);
+    }
+}
+
+/// The next byte where no long match is believed.
+fn alone<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, c: &Scene, want: u8)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.alone m.old out.old c.now) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
     ensures wanted { S-Side.writes ≡ true → out.new ≡ out.old ++ [ want ] }
     ensures more { length out.new ≡ length out.old + 1 }
     ensures sound { specs.Sound m.new }
 {
-    let byte = other(s, m, out, hint, failed, want);
-    matches::learned(&mut m.matches.trust, g, byte == hint);
+    let byte = other(s, m, out, c, false, want);
+    heeded(m, out, c, byte, false);
     next(m, out, byte);
+}
+
+/// The next byte beside a long match, which learns from it.
+fn beside<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, c: &Scene, g: &Guess, failed: bool, want: u8)
+    requires { specs.Sound m.old × (g.now.w < 65536) }
+    ensures goes { Goes S-Side.writes (specs.beside m.old out.old c.now g.now failed) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → out.new ≡ out.old ++ [ want ] }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = other(s, m, out, c, failed, want);
+    heeded(m, out, c, byte, failed);
+    matches::learned(&mut m.matches.trust, g, byte as u32 == c.choice.pb % 256);
+    next(m, out, byte);
+}
+
+/// After a match that went on, as it was asked to.
+fn carried(m: &mut Last, out: &mut Vec<u8>, c: &Scene, g: &Guess, hint: u8)
+    requires { specs.Sound m.old × (g.now.w < 65536) }
+    ensures value { (m.new, out.new) ≡ specs.carried m.old out.old c.now g.now hint }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    settled(m, c, hint);
+    matches::learned(&mut m.matches.trust, g, true);
+    next(m, out, hint);
+}
+
+/// Whether a long match goes on: that may be surer than 12 bits can tell.
+fn onward<S: Side>(s: &mut S, g: &Guess, want: bool) -> bool
+    requires { (g.now.fine ≡ true → g.now.chance < 16777216) × (g.now.fine ≡ false → g.now.chance < 4096) }
+    ensures goes { Goes S-Side.writes (specs.onward g.now) (S-Side.spot s.old) (S-Side.spot s.new) result }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+{
+    if g.fine { s.bit24(g.chance, want) } else { s.bit(g.chance, want) }
+}
+
+/// The next byte inside a long match.
+fn inside<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, c: &Scene, want: u8)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.inside m.old out.old c.now) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → out.new ≡ out.old ++ [ want ] }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    let hint = (c.choice.pb % 256) as u8;
+    let g = matches::guess(&m.matches.trust, m.past.c4, hint, c.choice.len);
+    if !g.fine && g.chance < 3900 {
+        beside(s, m, out, c, &g, false, want);
+        return;
+    }
+    if onward(s, &g, want == hint) {
+        carried(m, out, c, &g, hint);
+        return;
+    }
+    beside(s, m, out, c, &g, true, want);
 }
 
 /// The next byte.
@@ -254,24 +378,12 @@ pub fn one<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, want: u8)
     ensures more { length out.new ≡ length out.old + 1 }
     ensures sound { specs.Sound m.new }
 {
-    let h = m.matches.held;
-    let hint = at8(out, h.ptr);
-    if h.len < 12 {
-        let byte = other(s, m, out, hint, false, want);
-        next(m, out, byte);
+    let c = scene(m, out);
+    if c.choice.far {
+        inside(s, m, out, &c, want);
         return;
     }
-    let g = matches::guess(&m.matches.trust, m.past.c4, hint, h.len);
-    if g.p < 3900 {
-        beside(s, m, out, hint, &g, false, want);
-        return;
-    }
-    if s.bit(g.p, want == hint) {
-        matches::learned(&mut m.matches.trust, &g, true);
-        next(m, out, hint);
-        return;
-    }
-    beside(s, m, out, hint, &g, true, want);
+    alone(s, m, out, &c, want);
 }
 
 // ---- all of them
@@ -279,53 +391,13 @@ pub fn one<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, want: u8)
 /// What a packer says of the data in front.
 #[derive(Drop)]
 pub struct Said {
-    pub counts: bool,    // a text: whether its numbers are foretold as counts
-    pub relates: bool,   // whether its fields are by relations: then whether they end with a line, and by which of 8 bytes
-    pub lines: bool,
-    pub ender: u32,
+    pub text: switches::Said,
     pub steps: Vec<u16>, // tables: how long the records are, for each 4 KB
 }
 
 /// What a reader would say.
 pub fn unsaid() -> Said {
-    Said { counts: false, relates: false, lines: false, ender: 0, steps: Vec::new() }
-}
-
-/// A number of n bits of which nothing is known.
-fn bits<S: Side>(s: &mut S, n: u32, want: u32) -> u32
-    requires { n ≤ 9 }
-    ensures goes { Goes S-Side.writes (specs.bits n) (S-Side.spot s.old) (S-Side.spot s.new) result }
-    ensures small { result < 2 ^ n }
-{
-    let mut v: u32 = 0;
-    for k in 0..n {
-        v = v * 2 + if s.bit(2048, want >> (n - 1 - k) & 1 == 1) { 1 } else { 0 };
-    }
-    v
-}
-
-/// Whether the fields of a text are foretold by relations: where they end.
-fn related<S: Side>(s: &mut S, m: &mut Last, said: &Said)
-    ensures goes { Goes S-Side.writes (specs.related m.old) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
-    ensures sound { specs.Sound m.old → specs.Sound m.new }
-{
-    if !s.bit(1024, said.relates) {
-        return;
-    }
-    let end = if s.bit(3072, said.lines) { 10 } else { 125 };
-    let w = bits(s, 3, said.ender);
-    m.past.relates = true;
-    m.past.relations = relations::new(end, relations::ender(w as usize));
-}
-
-/// What is said of a text in front.
-fn begin_text<S: Side>(s: &mut S, m: &mut Last, said: &Said)
-    requires { specs.Sound m.old }
-    ensures goes { Goes S-Side.writes (specs.begin_text m.old) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
-    ensures sound { specs.Sound m.new }
-{
-    m.past.counts = s.bit(2048, said.counts);
-    related(s, m, said);
+    Said { text: switches::unsaid(), steps: Vec::new() }
 }
 
 /// The length of the records in one more block, which is mostly that of those before.
@@ -333,7 +405,7 @@ fn stride<S: Side>(s: &mut S, was: u16, want: u16) -> u16
     ensures goes { Goes S-Side.writes (specs.stride was) (S-Side.spot s.old) (S-Side.spot s.new) result }
 {
     if s.bit(1024, want != was) {
-        let l = bits(s, 9, want as u32);
+        let l = switches::bits(s, 9, want as u32);
         return if l < 2 { 2 } else { l as u16 };
     }
     was
@@ -370,14 +442,14 @@ fn begin_tables<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &
     m.past.marks.into = if step > 0 { (from % step as usize) as u32 } else { 0 };
 }
 
-/// What is said of the data in front.
-pub fn begin<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
+/// What is said in front of a text or of tables.
+fn begin_kind<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
     requires { specs.Sound m.old }
-    ensures goes { Goes S-Side.writes (specs.begin m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
+    ensures goes { Goes S-Side.writes (specs.begin_kind m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.new }
 {
     if m.list == past::TEXT && from == 0 {
-        begin_text(s, m, said);
+        switches::text(s, &mut m.past, n, &said.text);
         return;
     }
     if m.list == past::TABLES {
@@ -385,7 +457,31 @@ pub fn begin<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Sai
     }
 }
 
-/// Before byte i: at every 256th, how fast the weights learn from there on.
+/// Whether distances are kept, from the first byte on.
+fn begin_kept<S: Side>(s: &mut S, m: &mut Last, from: usize, want: bool)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.begin_kept m.old from) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
+    ensures sound { specs.Sound m.new }
+{
+    if from > 0 || !keeps(m.list) {
+        return;
+    }
+    if s.bit(16, want) {
+        m.kept = kept::fresh();
+    }
+}
+
+/// What is said of the data in front. A packer keeps distances where there is time for them to be right.
+pub fn begin<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.begin m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
+    ensures sound { specs.Sound m.new }
+{
+    begin_kind(s, m, from, n, said);
+    begin_kept(s, m, from, n >= 65536);
+}
+
+/// Before byte i: at every 256th, how fast the weights learn from there on; at every 65536th, whether kept distances were worth it.
 pub fn paced(m: &mut Last, i: usize)
     ensures value { m.new ≡ specs.paced m.old i }
     ensures sound { specs.Sound m.old → specs.Sound m.new }
@@ -393,6 +489,9 @@ pub fn paced(m: &mut Last, i: usize)
     if i % 256 == 0 {
         let part = float(0x46800000) / whole((i % 4294967296) as i64 + 16384);
         m.spelling.weights.speed = (if m.list == past::TEXT { float(0x3bc49ba6) } else { float(0x3c83126f) }) + float(0x3ccccccd) * part;
+        if i % 65536 == 0 && keeps(m.list) && m.kept.on {
+            kept::wake(&mut m.kept, i);
+        }
     }
 }
 

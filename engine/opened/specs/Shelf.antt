@@ -1,0 +1,284 @@
+-- What data for path 23 is made of: streams that may lie in pieces, texts that may be rows of pictures. And how the pictures are taken, one part after the other.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.opened.specs use fresh, get, starts
+from Rattle.opened.specs.Pictures use Known, TextFits, rows_in, tail_of, turned, undone, undone-long
+from Rattle.opened.specs.Pieces use Lies, LiesWell, lying, part-is, price, sizes_of
+from Rattle.opened.specs.Weaving use Item, kept, kept_in, made, size_of, times, weave
+from Rattle.opened.specs.Writing use Fits, Stream, bytes_of, coded, symbols_of, zipped
+from Rattle.opened.types use Now, Parts
+from Rattle.streams.specs.Writing use Part, stream_of
+use Rattle.sums.specs as sums
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, elements, get_or, length, length-append, length-drop, length-replicate, length-set, length-take_of_le, replicate, set, take, take-append-drop
+from native.Nat use div-mul-le_self
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what the data is made of
+
+-- A text stands among the texts, or its rows are the next ones of a picture.
+pub data Source : Type 0 where
+  plain : Source
+  from_picture : ℕ → Source
+
+-- A stream of deflate, the strategy that the packer has that foretells it, how it lies, and where its text comes from; or one of LZW, which always lies there as one.
+pub data Laid : Type 0 where
+  zip : List ℕ → List Part → ℕ → ℕ → ℕ → Lies → Source → Laid
+  lzw : List ℕ → ℕ → ℕ → Bool → List ℕ → Laid
+
+-- So many bytes of the rest, and a stream behind them.
+pub record Span : Type 0 where
+  pub gap : ℕ
+  pub laid : Laid
+
+abbrev pub whole_of : Laid → Stream
+whole_of (zip t blocks v mode how lies source) = zipped t blocks v mode
+whole_of (lzw s every block spare x) = coded s every block spare x
+
+abbrev pub laid_in : Laid → List Item
+laid_in (zip t blocks v mode how lies source) = lying lies (stream_of t blocks v)
+laid_in (lzw s every block spare x) = [ made x ]
+
+abbrev pub items_of : Span → List Item
+items_of x = kept x.gap ∷ laid_in x.laid
+
+abbrev pub all_items : List Span → List Item
+all_items [] = []
+all_items (x ∷ xs) = items_of x ++ all_items xs
+
+-- For each picture how long its rows are, and how many bytes a pixel has.
+abbrev pub Album : Type 0
+Album = List (ℕ × ℕ)
+
+abbrev pub wide_in : Album → ℕ → ℕ
+wide_in album k = (get_or album k (0, 0)).0
+
+abbrev pub pixel_in : Album → ℕ → ℕ
+pixel_in album k = (get_or album k (0, 0)).1
+
+-- What stands among the texts, what among the symbols, and what in picture k.
+abbrev pub text_in : Album → Laid → List ℕ
+text_in album (zip t blocks v mode how lies plain) = t
+text_in album (zip t blocks v mode how lies (from_picture k)) = tail_of (wide_in album k) t
+text_in album (lzw s every block spare x) = []
+
+abbrev pub text_in_all : Album → List Span → List ℕ
+text_in_all album [] = []
+text_in_all album (x ∷ xs) = text_in album x.laid ++ text_in_all album xs
+
+abbrev pub symbols_in : List Span → List ℕ
+symbols_in [] = []
+symbols_in (x ∷ xs) = symbols_of (whole_of x.laid) ++ symbols_in xs
+
+abbrev pub values_of : Album → ℕ → List ℕ → List ℕ
+values_of album k t = undone (rows_in (wide_in album k) t) (wide_in album k) (pixel_in album k) (replicate (wide_in album k) 0) t
+
+abbrev pub seen_in : Album → ℕ → Laid → List ℕ
+seen_in album k (zip t blocks v mode how lies plain) = []
+seen_in album k (zip t blocks v mode how lies (from_picture j)) = cond (eqb j k) (values_of album k t) []
+seen_in album k (lzw s every block spare x) = []
+
+abbrev pub picture_in : Album → List Span → ℕ → List ℕ
+picture_in album [] k = []
+picture_in album (x ∷ xs) k = seen_in album k x.laid ++ picture_in album xs k
+
+-- What is known of a stream then.
+abbrev pub known_in : Laid → List ℕ
+known_in (zip t blocks v mode how lies source) = sums.checksum t ∷ (length (stream_of t blocks v) % 4294967296 ∷ [ length t % 4294967296 ])
+known_in (lzw s every block spare x) = []
+
+abbrev pub known_in_all : List Span → List ℕ
+known_in_all [] = []
+known_in_all (x ∷ xs) = known_in x.laid ++ known_in_all xs
+
+-- What the notes on it take: 16 bytes for each piece, and, if there are rules for the rest, 24 for each run of it and for each stream.
+abbrev pub cost_in : Bool → Laid → ℕ
+cost_in noted (zip t blocks v mode how lies source) = length (sizes_of lies) * 16 + price noted 1
+cost_in noted (lzw s every block spare x) = 0
+
+abbrev pub cost_of : Bool → Span → ℕ
+cost_of noted x = price noted (times (items_of x)) + cost_in noted x.laid
+
+abbrev pub cost_of_all : Bool → List Span → ℕ
+cost_of_all noted [] = 0
+cost_of_all noted (x ∷ xs) = cost_of noted x + cost_of_all noted xs
+
+abbrev pub SourceFits : Album → Source → List ℕ → Type 0
+SourceFits album plain t = ⊤
+SourceFits album (from_picture k) t = (k < length album) × TextFits (wide_in album k) (pixel_in album k) t
+
+-- What a stream has to be behind `before`.
+abbrev pub LaidFits : Album → List ℕ → Laid → Type 0
+LaidFits album before (zip t blocks v mode how lies source) = Fits before (zipped t blocks v mode) × (how < 3) × LiesWell lies (stream_of t blocks v) × SourceFits album source t
+LaidFits album before (lzw s every block spare x) = Fits before (coded s every block spare x)
+
+abbrev pub SpansFit : Album → List ℕ → List ℕ → List Span → Type 0
+SpansFit album before rest [] = ⊤
+SpansFit album before rest (x ∷ xs) = LaidFits album (before ++ take x.gap rest) x.laid × SpansFit album (before ++ weave (items_of x) rest) (drop (kept_in (items_of x)) rest) xs
+
+-- ---- the pictures
+
+-- What is left of picture k is what the streams that follow show of it.
+abbrev pub OnShelf : Album → Parts → List Span → Now → ℕ → Type 0
+OnShelf album parts xs w k =
+    (get w.places k ≤ get parts.ends k) × (get parts.ends k ≤ length parts.drawn) × (drop (get w.places k) (take (get parts.ends k) parts.drawn) ≡ picture_in album xs k) × Known k (wide_in album k) (pixel_in album k) w
+
+abbrev pub Shelf : Album → Parts → List Span → Now → Type 0
+Shelf album parts xs w = (length w.places ≡ length album) × (length w.wides ≡ length album) × (length w.pixels ≡ length album) × ((k : ℕ) → k < length album → OnShelf album parts xs w k)
+
+pub shelf-same : (album : Album) (parts : Parts) (xs : List Span) (w u : Now) → u.places ≡ w.places → u.wides ≡ w.wides → u.pixels ≡ w.pixels → Shelf album parts xs w → Shelf album parts xs u
+shelf-same album parts xs w u p q r h =
+    ( ap length p ∙ h.0, ap length q ∙ h.1, ap length r ∙ h.2
+    , λ k lt.
+        let o = h.3 k lt in
+        ( subst (λ l. get l k ≤ get parts.ends k) (sym p) o.0
+        , o.1
+        , ap (λ l. drop (get l k) (take (get parts.ends k) parts.drawn)) p ∙ o.2
+        , known k o.3 ) )
+  where
+    known : (k : ℕ) → Known k (wide_in album k) (pixel_in album k) w → Known k (wide_in album k) (pixel_in album k) u
+    known k (inl e) = inl (ap (λ l. get l k) q ∙ e)
+    known k (inr e) = inr (ap (λ l. get l k) q ∙ e.0, ap (λ l. get l k) r ∙ e.1)
+
+-- A stretch that shows nothing changes nothing.
+pub shelf-plain : (album : Album) (parts : Parts) (x : Span) (xs : List Span) (w : Now) → ((k : ℕ) → seen_in album k x.laid ≡ []) → Shelf album parts (x ∷ xs) w → Shelf album parts xs w
+shelf-plain album parts x xs w none h = (h.0, h.1, h.2, λ k lt. let o = h.3 k lt in (o.0, o.1, o.2 ∙ ap (λ l. l ++ picture_in album xs k) (none k), o.3))
+
+set-same : (l : List ℕ) (k v : ℕ) → k < length l → get (set l k v) k ≡ v
+set-same [] k v lt = absurd (omega lt)
+set-same (x ∷ l) zero v lt = refl
+set-same (x ∷ l) (suc k) v lt = set-same l k v (omega lt)
+
+set-other : (l : List ℕ) (k j v : ℕ) → (k ≡ j → ⊥) → get (set l k v) j ≡ get l j
+set-other [] k j v ne = refl
+set-other (x ∷ l) zero zero v ne = absurd (ne refl)
+set-other (x ∷ l) zero (suc j) v ne = refl
+set-other (x ∷ l) (suc k) zero v ne = refl
+set-other (x ∷ l) (suc k) (suc j) v ne = set-other l k j v (λ e. ne (ap suc e))
+
+-- Where the next rows of a picture stand among all pictures.
+pub next-there : (album : Album) (parts : Parts) (k : ℕ) (t : List ℕ) (more : List ℕ) (w : Now) → get w.places k ≤ get parts.ends k → get parts.ends k ≤ length parts.drawn →
+    drop (get w.places k) (take (get parts.ends k) parts.drawn) ≡ values_of album k t ++ more →
+    (p : List ℕ) × (q : List ℕ) × (parts.drawn ≡ p ++ (values_of album k t ++ q)) × (length p ≡ get w.places k) × (get w.places k + rows_in (wide_in album k) t * wide_in album k ≤ get parts.ends k)
+next-there album parts k t more w low high is =
+    let at = get w.places k in
+    let e = get parts.ends k in
+    let d = parts.drawn in
+    let v = values_of album k t in
+    let l = take e d in
+    let long : length l ≡ e = length-take_of_le e d high in
+    let p = take at l in
+    let wide = undone-long (rows_in (wide_in album k) t) (wide_in album k) (pixel_in album k) (replicate (wide_in album k) 0) t (div-mul-le_self (length t) (suc (wide_in album k))) in
+    let all : d ≡ p ++ (v ++ (more ++ drop e d)) =
+          sym (take-append-drop e d) ∙ ap (λ l. l ++ drop e d) (sym (take-append-drop at l)) ∙ append_assoc p (drop at l) (drop e d) ∙ ap (λ m. p ++ (m ++ drop e d)) is ∙ ap (λ m. p ++ m) (append_assoc v more (drop e d)) in
+    (p, more ++ drop e d, all, length-take_of_le at l (omega (long, low)), omega (ap length is, length-append v more, length-drop at l, long, low, wide))
+
+-- After the rows of one picture, all of them stand right again.
+pub shelf-turned : (album : Album) (parts : Parts) (x : Span) (xs : List Span) (w : Now) (k : ℕ) (t c : List ℕ) (b : ℕ) → k < length album → length parts.drawn < 4294967296 →
+    ((j : ℕ) → seen_in album j x.laid ≡ cond (eqb k j) (values_of album j t) []) → Shelf album parts (x ∷ xs) w →
+    Shelf album parts xs (turned w c k (wide_in album k) (pixel_in album k) (get w.places k + rows_in (wide_in album k) t * wide_in album k) b)
+shelf-turned album parts x xs w k t c b few small shows h =
+    (length-set w.places k _ ∙ h.0, length-set w.wides k _ ∙ h.1, length-set w.pixels k _ ∙ h.2, λ j lt. go j lt (eqb k j) refl)
+  where
+    at : ℕ
+    at = get w.places k
+    taken : ℕ
+    taken = rows_in (wide_in album k) t * wide_in album k
+    u : Now
+    u = turned w c k (wide_in album k) (pixel_in album k) (at + taken) b
+    here : OnShelf album parts xs u k
+    here =
+        let o = h.3 k few in
+        let v = values_of album k t in
+        let more = picture_in album xs k in
+        let l = take (get parts.ends k) parts.drawn in
+        let is : drop at l ≡ v ++ more = o.2 ∙ ap (λ m. m ++ more) (shows k ∙ ap (λ b. cond b v []) ((eqb-eq-true_iff k k).1 refl)) in
+        let there = next-there album parts k t more w o.0 o.1 is in
+        let place : get u.places k ≡ at + taken = set-same w.places k _ (omega (few, h.0)) ∙ (let e : (at + taken) % 4294967296 ≡ at + taken = omega (there.4, o.1, small) in e) in
+        let wide = undone-long (rows_in (wide_in album k) t) (wide_in album k) (pixel_in album k) (replicate (wide_in album k) 0) t (div-mul-le_self (length t) (suc (wide_in album k))) in
+        ( omega (place, there.4)
+        , o.1
+        , ap (λ i. drop i l) place ∙ sym (drop-drop taken at l) ∙ ap (drop taken) is ∙ ap (λ i. drop i (v ++ more)) (sym wide) ∙ drop_left v more
+        , inr (set-same w.wides k _ (omega (few, h.1)), set-same w.pixels k _ (omega (few, h.2))) )
+    go : (j : ℕ) → j < length album → (e : Bool) → eqb k j ≡ e → OnShelf album parts xs u j
+    go j lt true e = subst (OnShelf album parts xs u) ((eqb-eq-true_iff k j).0 e) here
+    go j lt false e =
+        let o = h.3 j lt in
+        let ne = (eqb-eq-false_iff k j).0 e in
+        let place = set-other w.places k j ((at + taken) % 4294967296) ne in
+        let wide = set-other w.wides k j (wide_in album k) ne in
+        let pixel = set-other w.pixels k j (pixel_in album k) ne in
+        ( subst (λ i. i ≤ get parts.ends j) (sym place) o.0
+        , o.1
+        , ap (λ i. drop i (take (get parts.ends j) parts.drawn)) place ∙ o.2 ∙ ap (λ m. m ++ picture_in album xs j) (shows j ∙ ap (λ b. cond b (values_of album j t) []) e)
+        , known j wide pixel o.3 )
+      where
+        known : (j : ℕ) → get u.wides j ≡ get w.wides j → get u.pixels j ≡ get w.pixels j → Known j (wide_in album j) (pixel_in album j) w → Known j (wide_in album j) (pixel_in album j) u
+        known j p q (inl e) = inl (p ∙ e)
+        known j p q (inr e) = inr (p ∙ e.0, q ∙ e.1)
+
+-- ---- all the pictures, one behind the other
+
+abbrev pub drawn_from : Album → List Span → ℕ → ℕ → List ℕ
+drawn_from album xs k zero = []
+drawn_from album xs k (suc m) = picture_in album xs k ++ drawn_from album xs (suc k) m
+
+-- Where each of them ends.
+abbrev pub ends_from : Album → List Span → ℕ → ℕ → ℕ → List ℕ
+ends_from album xs at k zero = []
+ends_from album xs at k (suc m) = (at + length (picture_in album xs k)) ∷ ends_from album xs (at + length (picture_in album xs k)) (suc k) m
+
+pub ends-long : (album : Album) (xs : List Span) (at k m : ℕ) → length (ends_from album xs at k m) ≡ m
+ends-long album xs at k zero = refl
+ends-long album xs at k (suc m) = ap suc (ends-long album xs (at + length (picture_in album xs k)) (suc k) m)
+
+pub starts-long : (last : ℕ) (l : List ℕ) → length (starts last l) ≡ length l
+starts-long last [] = refl
+starts-long last (x ∷ l) = ap suc (starts-long x l)
+
+zeros-there : (m k : ℕ) → get (replicate m 0) k ≡ 0
+unfolding replicate
+zeros-there zero k = refl
+zeros-there (suc m) zero = refl
+zeros-there (suc m) (suc k) = zeros-there m k
+
+-- Picture k + j stands between its start and its end.
+picture-there : (album : Album) (xs : List Span) (m k at j : ℕ) (p : List ℕ) → j < m → length p ≡ at →
+    let ends = ends_from album xs at k m in
+    let d = p ++ drawn_from album xs k m in
+    (get (starts at ends) j ≤ get ends j) × (get ends j ≤ length d) × (drop (get (starts at ends) j) (take (get ends j) d) ≡ picture_in album xs (k + j))
+picture-there album xs zero k at j p lt long = absurd (omega lt)
+picture-there album xs (suc m) k at zero p lt long =
+    let x = picture_in album xs k in
+    let y = drawn_from album xs (suc k) m in
+    ( omega
+    , omega (length-append p (x ++ y), length-append x y, long)
+    , part-is p x y at (length x) long refl ∙ ap (picture_in album xs) (let e : k ≡ k + 0 = omega in e) )
+picture-there album xs (suc m) k at (suc j) p lt long =
+    let x = picture_in album xs k in
+    let y = drawn_from album xs (suc k) m in
+    let i = picture-there album xs m (suc k) (at + length x) j (p ++ x) (omega lt) (length-append p x ∙ ap (λ a. a + length x) long) in
+    let ends = ends_from album xs (at + length x) (suc k) m in
+    let e : (p ++ x) ++ y ≡ p ++ (x ++ y) = append_assoc p x y in
+    ( i.0
+    , subst (λ d. get ends j ≤ length d) e i.1
+    , ap (λ d. drop (get (starts (at + length x) ends) j) (take (get ends j) d)) (sym e) ∙ i.2 ∙ ap (picture_in album xs) (let e : suc k + j ≡ k + suc j = omega in e) )
+
+-- What path 23 gets, if this is the rest.
+abbrev pub all_parts : Album → List Span → List ℕ → Parts
+all_parts album xs rest =
+    record { rest = rest; texts = text_in_all album xs; symbols = symbols_in xs; drawn = drawn_from album xs 0 (length album); ends = ends_from album xs 0 0 (length album) }
+
+pub shelf-first : (album : Album) (xs : List Span) (rest : List ℕ) (room : ℕ) → Shelf album (all_parts album xs rest) xs (fresh (ends_from album xs 0 0 (length album)) room)
+shelf-first album xs rest room =
+    let ends = ends_from album xs 0 0 (length album) in
+    let long = ends-long album xs 0 0 (length album) in
+    ( starts-long 0 ends ∙ long
+    , length-replicate (length ends) 0 ∙ long
+    , length-replicate (length ends) 0 ∙ long
+    , λ k lt.
+        let i = picture-there album xs (length album) 0 0 k [] lt refl in (i.0, i.1, i.2 ∙ ap (picture_in album xs) (let e : 0 + k ≡ k = omega in e), inl (zeros-there (length ends) k)) )

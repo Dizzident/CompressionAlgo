@@ -1,0 +1,118 @@
+-- Data that holds blocks, from its parts. Everything takes the same steps as src/lib.rt.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.bzip.specs.Bits use put
+from Rattle.bzip.specs.Block use plan, write
+from Rattle.bzip.specs.Notes use notes, one_if
+from Rattle.bzip.specs.Runs use joined
+from Rattle.bzip.types use Now, Parts, bits-Bits as Bits, block-Plan as Plan, notes-Step as Step
+from Rattle.choices.specs use decoded
+from Rattle.core.specs.bits use rotate_left
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use None, Option, Some, bit_xor
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub given : Bool → Now → Option Now
+given b w = cond b (Some w) None
+
+-- What comes next, if there was something.
+unfoldable pub onward : {A : Type 0} → Option Now → (Now → Option A) → Option A
+onward None f = None
+onward (Some w) f = f w
+
+abbrev pub with_bytes : Bits → List ℕ → Bits
+with_bytes b l = record b { out = b.out ++ l }
+
+-- ---- before a run
+
+unfoldable pub fits_before : Step → List ℕ → ℕ → Now → Bool
+fits_before q rest n w =
+    (((not w.cut && eqb w.b.have 0) && not (ltb 7 q.shift)) && (not (ltb (length rest) w.a) && not (ltb n (length w.b.out))))
+      && ((not (ltb (length rest - w.a) q.gap) && not (ltb (length rest - w.a - q.gap) (one_if (ltb 0 q.shift))))
+            && (not (ltb (n - length w.b.out) q.gap) && not (ltb (n - length w.b.out - q.gap) (one_if (ltb 0 q.shift)))))
+
+abbrev pub laid : Step → List ℕ → Now → Bits
+laid q rest w = with_bytes w.b (take q.gap (drop w.a rest))
+
+abbrev pub shifted : Step → List ℕ → Now → Bits
+shifted q rest w = cond (ltb 0 q.shift) (put (laid q rest w) q.shift (get rest (w.a + q.gap) / 2 ^ (8 - q.shift))) (laid q rest w)
+
+abbrev pub ahead_of : Step → List ℕ → Now → Now
+ahead_of q rest w = record w { b = shifted q rest w; a = w.a + q.gap + one_if (ltb 0 q.shift); sum = 0; many = 0 }
+
+unfoldable pub ahead : Step → List ℕ → ℕ → Now → Option Now
+ahead q rest n w =
+    cond (fits_before q rest n w && not (ltb 0 q.shift && not (eqb (get rest (w.a + q.gap) % (256 / 2 ^ q.shift)) 0)))
+      (Some (ahead_of q rest w)) None
+
+-- ---- the block
+
+abbrev pub cut_off : Now → Now
+cut_off w = record w { b = record w.b { rest = 0; have = 0 }; cut = true }
+
+unfoldable pub ends_well : ℕ → Now → Option Now
+ends_well n w = cond (ltb n (length w.b.out)) None (Some (cond (eqb (length w.b.out) n && ltb 0 w.b.have) (cut_off w) w))
+
+unfoldable pub written : Step → ℕ → Now → Option Plan → Option Now
+written q n w None = None
+written q n w (Some x) =
+    ends_well n (record w { b = write w.b x; sum = joined w.sum x.sum; many = (w.many % 32 + 1) % 32; k = w.k + q.kept; t = w.t + q.size })
+
+unfoldable pub own : Step → Parts → ℕ → Now → Option Now
+own q p n w =
+    cond ((w.cut || (ltb (length p.texts) w.t || ltb (length p.texts - w.t) q.size)) || (ltb (length p.tables) w.k || ltb (length p.tables - w.k) q.kept)) None
+      (written q n w (plan (take q.size (drop w.t p.texts)) (record { longest = q.longest; tie = q.tie; kept = w.k }) p.tables))
+
+-- ---- behind a run
+
+abbrev pub filled_up : Bits → Bits
+filled_up b = put b ((8 - b.have % 8) % 8) 0
+
+unfoldable pub closing : Step → ℕ → Now → Option Now
+closing q n w =
+    cond ((w.cut || ltb n (length w.b.out)) || (ltb (n - length w.b.out) 10 || (eqb (n - length w.b.out) 10 && ltb 0 w.b.have))) None
+      (Some (record w { b = filled_up (put (put (put w.b 24 1536581) 24 3690640) 32 (bit_xor w.sum (rotate_left 32 q.sum (w.many % 32)))) }))
+
+-- Its last byte is kept without the bits that are its own.
+unfoldable pub over_it : Step → List ℕ → ℕ → Now → Option Now
+over_it q rest n w =
+    cond (((ltb 7 q.over || w.cut) || not (eqb w.b.have q.over)) || ((not (ltb (length w.b.out) n) || not (ltb w.a (length rest))) || not (ltb (get rest w.a) (256 / 2 ^ q.over)))) None
+      (Some (record w { b = put w.b (8 - q.over) (get rest w.a); a = w.a + 1 }))
+
+unfoldable pub behind : Step → List ℕ → ℕ → Now → Option Now
+behind q rest n w = cond q.last (closing q n w) (cond (eqb q.over 0) (Some w) (over_it q rest n w))
+
+-- ---- all of it
+
+unfoldable pub next : Step → Parts → ℕ → Now → Option Now
+next q p n w = onward (onward (cond q.first (ahead q p.rest n w) (Some w)) (own q p n)) (λ w. cond q.ends (behind q p.rest n w) (Some w))
+
+unfoldable pub closed : Parts → ℕ → Now → Option (List ℕ)
+closed p n w =
+    cond ((not (eqb w.b.have 0) || ltb (length p.rest) w.a) || (ltb n (length w.b.out) || not (eqb (length p.rest - w.a) (n - length w.b.out)))) None (Some (w.b.out ++ drop w.a p.rest))
+
+unfoldable pub built : List Step → Parts → ℕ → Now → Option (List ℕ)
+built [] p n w = closed p n w
+built (q ∷ l) p n w = onward (next q p n w) (built l p n)
+
+abbrev pub nothing : Now
+nothing = record { b = record { out = []; rest = 0; have = 0 }; cut = false; a = 0; t = 0; k = 0; sum = 0; many = 0 }
+
+unfoldable pub build : List Step → Parts → ℕ → Option (List ℕ)
+build steps p n = built steps p n nothing
+
+unfoldable pub blocks_for : ℕ → ℕ → ℕ → ℕ
+blocks_for texts found room = cond (ltb ((room - found * 24) / 40) texts) ((room - found * 24) / 40) texts
+
+unfoldable pub build_of : Option (Option (List Step)) → Parts → ℕ → Option (List ℕ)
+build_of None p n = None
+build_of (Some None) p n = None
+build_of (Some (Some steps)) p n = build steps p n
+
+-- What a stream of notes and the parts are the packing of.
+unfoldable pub restore : List ℕ → ℕ → Parts → ℕ → ℕ → Option (List ℕ)
+restore l found p n room =
+    cond (ltb room 25165824 || ltb (room / 24) found) None (build_of (decoded (notes p found (blocks_for (length p.texts) found room)) l) p n)

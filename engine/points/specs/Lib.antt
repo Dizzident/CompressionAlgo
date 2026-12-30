@@ -1,0 +1,80 @@
+-- The rows of pictures of black and white points: `pt_run` of prototype/fast/points.h. Everything takes the same steps as src/lib.rt.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+use Rattle.around.specs as around
+from Rattle.around.types use Around
+pub from Rattle.choices.specs use Reads, ended, place, walk
+from Rattle.choices.specs use Tree, bind, bit, counted, done
+from Rattle.coder64.specs use num
+from Rattle.lists.specs use get
+from Rattle.points.types use Dots
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+unfoldable pub fresh : ℕ → Dots
+fresh n = record { m = around.fresh n; plain = [ 60000, 60000 ]; like = [ 32768, 32768, 32768, 32768 ]; was = 0 }
+
+-- So many steps, one after the other, from step k on.
+unfoldable pub repeat : {A : Type 0} → (ℕ → A → Tree A) → ℕ → ℕ → A → Tree A
+repeat f zero k a = done a
+repeat f (suc n) k a = bind (f k a) (λ a. repeat f n (suc k) a)
+
+-- ---- a byte
+
+unfoldable pub cell : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+cell d r here x up m = cond (ltb here (up * r) || (ltb (x + m) 2 || leb r (x + m - 2))) 0 (get d (here - up * r + (x + m - 2)))
+
+unfoldable pub five : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+five d r here x up =
+    (((cell d r here x up 0 * 256 + cell d r here x up 1) * 256 + cell d r here x up 2) * 256 + cell d r here x up 3) * 256 + cell d r here x up 4
+
+unfoldable pub above : List ℕ → ℕ → ℕ → ℕ → List ℕ
+above d r here x =
+    [ five d r here x 1, five d r here x 2, five d r here x 3, five d r here x 4, five d r here x 5, five d r here x 6, five d r here x 7, five d r here x 8, five d r here x 9 ]
+
+unfoldable pub beside : List ℕ → ℕ → ℕ → ℕ → ℕ
+beside d r here x = cell d r here x 0 0 * 256 + cell d r here x 0 1
+
+unfoldable pub point : List ℕ → ℕ → ℕ × Around → Tree (ℕ × Around)
+point above k a =
+    let l = around.look a.1 (around.view a.0 above k) in bind (bit l.p) (λ b. done ((a.0 * 2 + num b) % 65536, around.learn a.1 l b))
+
+abbrev pub with_points : Dots → ℕ × Around → ℕ × Dots
+with_points q a = (a.0 % 256, record q { m = a.1 })
+
+abbrev pub eight : List ℕ → ℕ → Dots → Tree (ℕ × Dots)
+eight above before q = bind (repeat (point above) 8 0 (before, q.m)) (λ a. done (with_points q a))
+
+abbrev pub with_plain : Dots → List ℕ → Dots
+with_plain q t = record q { plain = t }
+
+unfoldable pub byte : List ℕ → ℕ → Dots → Tree (ℕ × Dots)
+byte above before q =
+    cond (around.is_plain before above)
+      (bind (counted (before % 2) 6 q.plain) (λ (b : Bool × List ℕ).
+        cond b.0 (done (cond (eqb (before % 2) 1) 255 0, with_plain q b.1)) (eight above before (with_plain q b.1))))
+      (eight above before q)
+
+-- ---- a row
+
+unfoldable pub next : ℕ → ℕ → ℕ → List ℕ × Dots → Tree (List ℕ × Dots)
+next r here x a = bind (byte (above a.0 r here x) (beside a.0 r here x) a.1) (λ b. done (a.0 ++ [ b.0 ], b.1))
+
+-- The first k bytes of the row above.
+unfoldable pub same : List ℕ → ℕ → ℕ → ℕ → List ℕ
+same d r here zero = d
+same d r here (suc k) = let l = same d r here k in l ++ [ cond (ltb here r) 0 (get l (here - r + k)) ]
+
+abbrev pub with_like : Dots → Bool → List ℕ → Dots
+with_like q b t = record q { like = t; was = q.was % 2 * 2 + num b }
+
+unfoldable pub row : ℕ → ℕ → List ℕ × Dots → Tree (List ℕ × Dots)
+row r y a =
+    bind (counted a.1.was 5 a.1.like) (λ (b : Bool × List ℕ).
+      cond b.0 (done (same a.0 r (y * r) r, with_like a.1 b.0 b.1)) (repeat (next r (y * r)) r 0 (a.0, with_like a.1 b.0 b.1)))
+
+unfoldable pub picture : ℕ → ℕ → Dots → Tree (List ℕ × Dots)
+picture r h q = repeat (row r) h 0 ([], q)

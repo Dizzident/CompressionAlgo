@@ -1,0 +1,279 @@
+//! The tables of codes as they stand in a block, read and written.
+
+use super::bits::{bit, bits, put, Bits};
+use super::codes::{Tables, ALL, SYMBOLS};
+use lists::{at32, at8, put32, put8};
+
+/// More spans than this no block has.
+pub const SPANS: usize = 18002;
+
+/// The tables by when each was last taken, that one in front.
+fn in_order() -> Vec<u8>
+    ensures { result ≡ specs.in_order }
+{
+    let mut list: Vec<u8> = Vec::new();
+    for t in 0..6u8 {
+        list.push(t);
+    }
+    list
+}
+
+/// The j-th one goes in front.
+fn first(list: &mut Vec<u8>, j: usize) -> u8
+    ensures { (list.new, result) ≡ specs.first list.old j }
+{
+    let t = at8(list, j);
+    for i in 0..j {
+        let x = at8(list, j - 1 - i);
+        put8(list, j - i, x);
+    }
+    put8(list, 0, t);
+    t
+}
+
+/// How many ones there are from place `at` on, before the first zero, but at most `many`.
+fn ones(l: &[u8], at: usize, many: usize) -> usize
+    requires { (at < 2 ^ 62) × (many ≤ 7) }
+    ensures value { result ≡ specs.ones many l.now at 0 }
+    ensures small { result ≤ many }
+{
+    for j in 0..many {
+        if !bit(l, at + j) {
+            return j;
+        }
+    }
+    many
+}
+
+/// Which table each span takes, and where that ends.
+#[derive(Drop)]
+struct Picks {
+    list: Vec<u8>,
+    out: Vec<u8>,
+    at: usize,
+}
+
+/// Which table each span takes, as it stands from place `at` on.
+fn picks(l: &[u8], at: usize, many: usize, spans: usize) -> Option<(Vec<u8>, usize)>
+    requires { (at < 2 ^ 61) × (many ≤ 7) × (spans < 2 ^ 32) }
+    ensures value { result ≡ specs.picks spans l.now many specs.in_order [] at }
+    ensures near { (x : _) → result ≡ Some x → x.1 ≤ at + 8 * spans }
+{
+    let mut w = Picks { list: in_order(), out: Vec::new(), at };
+    for k in 0..spans {
+        let j = ones(l, w.at, many);
+        if j >= many {
+            return None;
+        }
+        let t = first(&mut w.list, j);
+        w.out.push(t);
+        w.at = w.at + j + 1;
+    }
+    Some((w.out, w.at))
+}
+
+/// The length of the next code, by how much it is longer or shorter than the last one, and where that ends.
+fn length(l: &[u8], at: usize, last: u32) -> Option<(u32, usize)>
+    requires { (length l.now < 2 ^ 56) × (at ≤ length l.now * 8 + 1048576) × (last < 32) }
+    ensures value { result ≡ specs.length_of (length l.now * 8) l.now at last }
+    ensures near { (x : _) → result ≡ Some x → (x.0 < 32) × (x.1 ≤ length l.now * 8) }
+{
+    let mut at = at;
+    let mut len = last;
+    'length: for _ in 0..l.len() * 8 {
+        if at >= l.len() * 8 || !bit(l, at) {
+            break;
+        }
+        len = if bit(l, at + 1) { len.saturating_sub(1) } else { len + 1 };
+        if len < 1 || len > 20 {
+            return None;
+        }
+        at += 2;
+    }
+    if len < 1 || len > 20 || at >= l.len() * 8 { None } else { Some((len, at + 1)) }
+}
+
+/// The lengths of all tables so far, and where the next one stands.
+#[derive(Drop)]
+pub struct Lens {
+    pub lens: Vec<u8>,
+    pub at: usize,
+}
+
+/// The lengths of table t.
+fn line(l: &[u8], w: Lens, t: usize, alpha: usize) -> Option<Lens>
+    requires { (length l.now < 2 ^ 56) × (w.at ≤ length l.now * 8 + 524288) × (t < 7) × (alpha ≤ 258) }
+    ensures value { result ≡ specs.line l.now w t alpha }
+    ensures near { (x : _) → result ≡ Some x → x.at ≤ length l.now * 8 + 5 }
+{
+    let mut w = w;
+    let mut len = bits(l, w.at, 5);
+    w.at += 5;
+    for v in 0..alpha {
+        let (x, i) = length(l, w.at, len)?;
+        put8(&mut w.lens, t * SYMBOLS + v, x as u8);
+        w.at = i;
+        len = x;
+    }
+    if w.at > l.len() * 8 { None } else { Some(w) }
+}
+
+/// The lengths of all tables.
+fn lines(l: &[u8], at: usize, many: usize, alpha: usize) -> Option<Lens>
+    requires { (length l.now < 2 ^ 56) × (at ≤ length l.now * 8 + 524288) × (many ≤ 6) × (alpha ≤ 258) }
+    ensures { result ≡ specs.lines many l.now 0 alpha (specs.from_bit at) }
+{
+    let mut w = Lens { lens: vec![0; ALL], at };
+    for t in 0..many {
+        w = line(l, w, t, alpha)?;
+    }
+    Some(w)
+}
+
+/// The tables from place `from` of the notes on, for so many symbols.
+pub fn read(l: &[u8], from: usize, alpha: usize) -> Option<Tables>
+    requires { alpha ≤ 258 }
+    ensures value { result ≡ specs.read l.now from alpha }
+    ensures few { (x : _) → result ≡ Some x → x.many ≤ 6 }
+{
+    if l.len() >= 72057594037927936 || from > l.len() {
+        return None;
+    }
+    let at = from * 8;
+    let many = bits(l, at, 3) as usize;
+    let spans = bits(l, at + 3, 15) as usize;
+    if many < 2 || many > 6 || spans < 1 || spans > SPANS {
+        return None;
+    }
+    let (picks, i) = picks(l, at + 18, many, spans)?;
+    let w = lines(l, i, many, alpha)?;
+    Some(Tables { many, lens: w.lens, picks })
+}
+
+// ---- writing
+
+/// The same k bits n times.
+fn times(b: &mut Bits, n: u32, k: u32, v: u32)
+    requires { k ≤ 32 }
+    ensures { b.new ≡ specs.times n b.old k v }
+{
+    for _ in 0..n {
+        put(b, k, v);
+    }
+}
+
+/// Which table each span takes, by its place in the list.
+fn put_picks(b: &mut Bits, picks: &[u8])
+    ensures { b.new ≡ specs.put_picks b.old specs.in_order picks.now }
+{
+    let mut list = in_order();
+    for &t in picks {
+        let j = place_of(&list, t);
+        first(&mut list, j);
+        times(b, j as u32, 1, 1);
+        put(b, 1, 0);
+    }
+}
+
+/// The place of table t, or 5.
+fn place_of(list: &[u8], t: u8) -> usize
+    ensures value { result ≡ specs.place_of 5 list.now 0 t }
+    ensures small { result ≤ 5 }
+{
+    for j in 0..5usize {
+        if at8(list, j) == t {
+            return j;
+        }
+    }
+    5
+}
+
+/// The lengths of the codes of a table, each by how much it is longer or shorter than the last one.
+fn put_lengths(b: &mut Bits, lens: &[u8], from: usize, alpha: usize)
+    requires { (from < 2 ^ 32) × (alpha ≤ 258) }
+    ensures { b.new ≡ specs.put_lengths b.old lens.now from alpha }
+{
+    let mut len = at8(lens, from) as u32;
+    put(b, 5, len);
+    for v in 0..alpha {
+        let x = at8(lens, from + v) as u32;
+        times(b, x.saturating_sub(len), 2, 2);
+        times(b, len.saturating_sub(x), 2, 3);
+        put(b, 1, 0);
+        len = x;
+    }
+}
+
+pub fn put_tables(b: &mut Bits, t: &Tables, alpha: usize)
+    requires { (alpha ≤ 258) × (t.now.many ≤ 6) }
+    ensures { b.new ≡ specs.put_tables b.old t.now alpha }
+{
+    put(b, 3, t.many as u32);
+    put(b, 15, (t.picks.len() % 32768) as u32);
+    put_picks(b, &t.picks);
+    for k in 0..t.many {
+        put_lengths(b, &t.lens, k * SYMBOLS, alpha);
+    }
+}
+
+// ---- codes
+
+/// The codes of a table so far, the next one, and whether there was room for all.
+#[derive(Drop)]
+pub struct Codes {
+    pub code: Vec<u32>,
+    pub c: u32,
+    pub fits: bool,
+}
+
+/// The codes of n bits. They come in the order of the symbols.
+fn level(w: &mut Codes, lens: &[u8], from: usize, alpha: usize, n: u32)
+    requires { (from < 2 ^ 32) × (alpha ≤ 258) × (n ≤ 20) }
+    ensures { w.new ≡ specs.level w.old lens.now from alpha n }
+{
+    for v in 0..alpha {
+        if at8(lens, from + v) as u32 == n {
+            w.fits = w.fits && w.c < 1u32 << n;
+            put32(&mut w.code, v, w.c);
+            w.c = w.c.wrapping_add(1);
+        }
+    }
+    w.c = w.c.wrapping_mul(2);
+}
+
+/// The codes of a table, in the order of their lengths.
+fn codes(lens: &[u8], from: usize, alpha: usize) -> Codes
+    requires { (from < 2 ^ 32) × (alpha ≤ 258) }
+    ensures { result ≡ specs.codes lens.now from alpha }
+{
+    let mut w = Codes { code: vec![0; alpha], c: 0, fits: true };
+    for k in 0..20u32 {
+        level(&mut w, lens, from, alpha, k + 1);
+    }
+    w
+}
+
+/// The code of each symbol times 32, and its length.
+fn fill(all: &mut Vec<u32>, lens: &[u8], from: usize, alpha: usize, code: &[u32])
+    requires { (from < 2 ^ 32) × (alpha ≤ 258) }
+    ensures { all.new ≡ specs.fill alpha all.old lens.now from code.now }
+{
+    for v in 0..alpha {
+        put32(all, from + v, at32(code, v) % 134217728 * 32 + at8(lens, from + v) as u32 % 32);
+    }
+}
+
+/// The codes of all tables, and whether there was room for all.
+pub fn all_codes(t: &Tables, alpha: usize) -> (Vec<u32>, bool)
+    requires { (alpha ≤ 258) × (t.now.many ≤ 6) }
+    ensures { result ≡ specs.all_codes t.now.many t.now alpha }
+{
+    let mut all: Vec<u32> = vec![0; ALL];
+    let mut fits = true;
+    for k in 0..t.many {
+        let w = codes(&t.lens, k * SYMBOLS, alpha);
+        fits = fits && w.fits;
+        fill(&mut all, &t.lens, k * SYMBOLS, alpha, &w.code);
+    }
+    (all, fits)
+}

@@ -1,0 +1,77 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Finds the three planes that the channels of a picture were computed from, as when brightness and two colors became red, green and blue: `lattice_encode` of prototype/fast/fast.c. Nothing here
+//! knows which map it was. Nothing is promised of what is written: whoever needs that restores it and compares.
+
+mod halves;
+mod reduce;
+mod rest;
+mod search;
+mod space;
+mod split;
+
+use blocks::put_number;
+use std::mem;
+
+/// Planes that are packed together. Each sample is at least `low`, which may be below 0, and is held as how far it is above that.
+#[derive(Drop)]
+pub struct Set {
+    pub w: usize,
+    pub rows: usize,
+    pub lows: Vec<i64>,
+    pub planes: Vec<Vec<u32>>,
+}
+
+/// A picture as hidden planes: the numbers in front, the planes in one or two sets, and the stream with what they leave out.
+#[derive(Drop)]
+pub struct Hidden {
+    pub front: Vec<u8>,
+    pub sets: Vec<Set>,
+    pub rest: Vec<u8>,
+}
+
+/// The number that was folded.
+fn unfolded(z: u64) -> i64 {
+    let half = (z / 2 % 4294967296) as i64;
+    if z % 2 == 1 { -1 - half } else { half }
+}
+
+/// The hidden planes of a picture with three channels of a byte each, w pixels to a row, if there are any.
+pub fn hidden(d: &[u8], w: usize) -> Option<Hidden> {
+    if w == 0 || d.len() / 3 % w != 0 || d.len() % 3 != 0 {
+        return None;
+    }
+    let rows = d.len() / 3 / w;
+    let way = search::find(d, w)?;
+    let way = reduce::reduced(d, w, &way)?;
+    let mut s = split::split(d, &way)?;
+    let halved = halves::halves(&s, w, rows);
+    if let Some(h) = &halved {
+        halves::agree(&mut s, d, h);
+        s.numbers[18] = 1;
+    }
+    let rest = rest::rest(&s, d, halved.as_ref());
+    let mut front: Vec<u8> = Vec::new();
+    for n in s.numbers {
+        put_number(&mut front, n);
+    }
+    let lows = [unfolded(s.numbers[12]), unfolded(s.numbers[14]), unfolded(s.numbers[16])];
+    let mut sets: Vec<Set> = Vec::new();
+    let mut planes = mem::take(&mut s.planes);
+    match halved {
+        Some(h) => {
+            put_number(&mut front, (h.net.py * 2 + h.net.px) as u64);
+            for how in [h.one.how, h.two.how] {
+                put_number(&mut front, how.across as u64);
+                put_number(&mut front, how.down as u64);
+                put_number(&mut front, how.both as u64);
+            }
+            planes.truncate(1);
+            sets.push(Set { w, rows, lows: vec![lows[0]], planes });
+            sets.push(Set { w: h.w, rows: h.rows, lows: vec![lows[1], lows[2]], planes: vec![h.one.plane.vals, h.two.plane.vals] });
+        }
+        None => sets.push(Set { w, rows, lows: lows.to_vec(), planes }),
+    }
+    Some(Hidden { front, sets, rest })
+}

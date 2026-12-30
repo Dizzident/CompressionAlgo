@@ -8,7 +8,7 @@ static int unsort_checked(const unsigned char *t, unsigned char *out, int *A, in
 #undef main
 #include "unsort.h"
 #include "chance.h"
-#include "sound.h"
+#include "made_sound.h"
 #include "moves.h"
 #include "texts.h"
 #include "lines.h"

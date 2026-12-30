@@ -47,11 +47,11 @@ static int cosines(Buf *b, int64_t n, int64_t groups, int64_t across, int bands)
     g_held = 0; g_hold_most = hold_limit(n); g_rest = 1;
     compress_body(rest, left, &in, NULL, 0);
     put_u64(b, (uint64_t)in.n); put(b, in.p, (size_t)in.n);
-    const int64_t head[] = {1, at, 0, 4, groups, across, 0, 0, c.back[0], c.back[1], c.back[2], c.back[3], c.back[4], c.back[5], bands};
+    const int64_t head[] = {1, at, 0, 4, groups, across, 0, 0, c.back[0], c.back[1], c.back[2], c.back[3], c.back[4], c.back[5], bands * 4};
     for (int k = 0; k < 15; k++) put_u64(b, (uint64_t)head[k]);
     for (int k = 0; k < bands; k++) {
         CsBand *const d = got(calloc(1, sizeof *d));
-        cs_band(d, &c, bands, k, x, out + at);
+        cs_band(d, &c, bands, k, 0, x, out + at);
         coder_init_enc(&d->coder, 1 << 24);
         cs_band_code(d); coder_finish(&d->coder); cs_band_done(d);
         put_u64(b, (uint64_t)d->coder.o); put(b, d->coder.out, (size_t)d->coder.o);

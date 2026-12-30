@@ -41,6 +41,7 @@ typedef struct { uint16_t c[16]; } __attribute__((aligned(32))) MxSlot;         
 typedef struct { int32_t at[12]; uint8_t is[12], spare[4]; } MxPlaces;
 // A match that the packer names, see told.h: from byte `at` on as from `ptr`, which may lie outside of what this predictor has, up to `stop`
 typedef struct { int64_t at, ptr, stop; } MxTold;
+enum { MX_FBITS = 14, MX_FORMS = 1 << MX_FBITS, MX_FRATE = 30 };
 typedef struct {                                      // the longest recent match, and whether its next byte is to be trusted
     MxPlaces *at, *line;                              // where each hash of MX_LEN bytes was last; the line for the next, by all but the newest of them
     int64_t ptr, ptr2;                                // ptr2: the last one that failed, as often only a name or a number was another
@@ -49,15 +50,22 @@ typedef struct {                                      // the longest recent matc
     int named;                                        // this is a part that is told of others. Then:
     const MxTold *told; int64_t due, stop, stop2;     // the next that is named, and where it begins; where the two matches have to end, if they were named
     uint64_t late[4];                                 // the hashes that are asked for MX_LATE bytes later, as the table takes long to come; 0: none
-    Ctr e1[64 * 2], e2[65536], e3[256 * 64];
-    float ew[64 * 4];
-    uint32_t ehist;
+    Ctr e1[65536], e2[MX_FORMS];                      // how often it was right: by the next byte and the last two; by the form of the last bytes
+    float ew[64 * 3];
+    uint32_t form;                            // form: of the last bytes, with each digit as the same sign
 } MxMatch;
 
 static inline uint32_t mx_mix(uint32_t h) { h ^= h >> 15; h *= 0x2C1B3C6Du; return h ^ h >> 13; }
 
+enum { MX_RARES = 256 };
+#define MX_FINE 7.5f
+enum { MX_ODD = 24 * 32 };
+static float MX_ODDS[MX_ODD];                                // for a counter by how far it is from 1, from 2^9 of 2^32 on, in 32 steps for each doubling
+static uint32_t MX_RARE[MX_RARES];                            // how often it is not so, of 2^24
 static pthread_once_t mx_once = PTHREAD_ONCE_INIT;
 static void mx_tables(void) {
+    for (int i = 0; i < MX_ODD; i++) { const double q = ldexp(1 + (i % 32 + 0.5) / 32, i / 32 + 9) / 4294967296.0; MX_ODDS[i] = q > 0.9996 ? -7.99f : (float)log(1 / q - 1); }
+    for (int i = 0; i < MX_RARES; i++) { const int r = (int)(16777216.0 / (1.0 + exp((double)MX_FINE + (i + 0.5) / 32)) + 0.5); MX_RARE[i] = (uint32_t)(r < 1 ? 1 : r); }
     for (int k = 0; k < 3; k++) for (int i = 0; i < 65536; i++) {
         const char *h = AUTO_HEX[k] + 2 * i;
         MX_NEXT[k][i >> 8][i & 255] = (uint8_t)((h[0] <= '9' ? h[0] - '0' : h[0] - 'a' + 10) << 4 | (h[1] <= '9' ? h[1] - '0' : h[1] - 'a' + 10));
@@ -70,10 +78,9 @@ static void mx_match_init(MxMatch *m, int ab, void *at, int fb, void *far) {   /
     m->fb = fb;
     m->far = far;
     m->due = m->stop = m->stop2 = INT64_MAX;
-    for (int i = 0; i < 128; i++) m->e1[i] = CTR_INIT;
-    for (int i = 0; i < 65536; i++) m->e2[i] = CTR_INIT;
-    for (int i = 0; i < 256 * 64; i++) m->e3[i] = CTR_INIT;
-    for (int i = 0; i < 64 * 4; i++) m->ew[i] = 0.4f;
+    for (int i = 0; i < 65536; i++) m->e1[i] = CTR_INIT;
+    for (int i = 0; i < MX_FORMS; i++) m->e2[i] = CTR_INIT;
+    for (int i = 0; i < 64 * 3; i++) m->ew[i] = 0.4f;
 }
 
 static inline int mx_len8(int l) { return l == 0 ? 0 : l < 8 ? 1 : l < 12 ? 2 : l < 16 ? 3 : l < 24 ? 4 : l < 32 ? 5 : l < 64 ? 6 : 7; }
@@ -103,22 +110,38 @@ static __attribute__((always_inline)) inline int mx_squash(float y, float k) {
 
 // Is the next byte the one that followed the match? Asked only where that is likely; else the byte is coded as
 // any other, and only the counters learn. Returns 1 or 0, or -1 if it was not asked; when encoding, `is` is the answer.
-typedef struct { Ctr *s[3]; float x[4], *w; int p; } MxGuess;
+typedef struct { Ctr *s[2]; float x[3], *w, p; } MxGuess;
+// In long repeats a byte is far surer than 12 bits can tell: at 4095 of 4096, each megabyte would cost 44 bytes. So from MX_FINE on, the logarithm goes on in steps of a 32nd, to 2^24
+// A match breaks at the same places each time: at the number that every record has anew. By its length and the last two bytes nobody can tell where that is, and each time it cost 10 bits.
+// So it is also counted by the form of the last 16 bytes, with each digit read as the same sign. That took the place of two other counters, by length and by the last answers.
+static __attribute__((always_inline)) inline void mx_formed(MxMatch *m, int b) { m->form = (m->form + ((unsigned)(b - '0') < 10 ? 1u : (uint32_t)b + 2)) * (0x9E3779B1u << 2); }
+static __attribute__((always_inline)) inline uint32_t mx_form(const MxMatch *m, uint32_t with, int bits) { return (m->form ^ m->form >> 15 ^ with) * 0x85EBCA6Bu >> (32 - bits); }
+// The logarithm of a counter's odds, from the exponent and the first 5 bits of how far it is from 1, as a float has them. So it is as fine near 1 as anywhere, without a branch
+static __attribute__((always_inline)) inline float mx_x(Ctr s) {
+    const union { float f; uint32_t u; } far = {(float)(int64_t)(uint32_t)(~s | 1023)};
+    return MX_ODDS[(far.u >> 18) - ((127 + 9) << 5)];
+}
 static __attribute__((always_inline)) inline int mx_asked(MxMatch *m, Coder *c, uint32_t c4, int is, int byte, int len, MxGuess *g, int trust) {
     const int lq = mx_len64(len);
-    g->s[0] = &m->e1[lq * 2 + ((c4 & 255) == (uint32_t)byte)]; g->s[1] = &m->e2[mx_mix(((uint32_t)byte << 16 | (c4 & 0xffff)) * 0x9E3779B1u) >> 16]; g->s[2] = &m->e3[(m->ehist & 255) * 64 + lq];
+    g->s[0] = &m->e1[mx_mix(((uint32_t)byte << 16 | (c4 & 0xffff)) * 0x9E3779B1u) >> 16]; g->s[1] = &m->e2[mx_form(m, 0, MX_FBITS)];
     float y = 0;
-    g->w = &m->ew[lq * 4];
-    for (int k = 0; k < 4; k++) { g->x[k] = k < 3 ? (float)STRETCH[*g->s[k] >> 20] / 256.0f : 1.0f; y = fmaf(g->w[k], g->x[k], y); }
+    g->w = &m->ew[lq * 3];
+    for (int k = 0; k < 3; k++) { g->x[k] = k < 2 ? mx_x(*g->s[k]) : 1.0f; y = fmaf(g->w[k], g->x[k], y); }
+    if (y >= MX_FINE) {
+        const float at = (y - MX_FINE) * 32;
+        const uint32_t rare = MX_RARE[at < MX_RARES - 1 ? (int)at : MX_RARES - 1];
+        g->p = 4096 - (float)rare * (1.0f / 4096);
+        return code_sure(c, is, rare);
+    }
     int p = mx_squash(y, 256);
-    g->p = p = p < 1 ? 1 : p > 4095 ? 4095 : p;
+    p = p < 1 ? 1 : p > 4095 ? 4095 : p;
+    g->p = (float)p;
     return p >= trust ? code(c, is, p) : -1;
 }
 static __attribute__((always_inline)) inline void mx_learned(MxMatch *m, const MxGuess *g, int bit) {
-    const float e = (float)((bit << 12) - g->p) * (0.004f / 4096);
-    for (int k = 0; k < 4; k++) g->w[k] = fmaf(e, g->x[k], g->w[k]);
-    for (int k = 0; k < 3; k++) ctr_upd(g->s[k], bit, 255);
-    m->ehist = m->ehist << 1 | (uint32_t)bit;
+    const float e = ((float)(bit << 12) - g->p) * (0.004f / 4096);
+    for (int k = 0; k < 3; k++) g->w[k] = fmaf(e, g->x[k], g->w[k]);
+    ctr_upd(g->s[0], bit, 255); ctr_upd(g->s[1], bit, MX_FRATE);
 }
 
 // The byte that the match before would have next, and how sure that is.

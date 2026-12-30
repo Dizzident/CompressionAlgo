@@ -1,0 +1,466 @@
+//! Finds the map from the hidden planes to the channels, as a crystal is found, by diffraction: `lt_find` of prototype/fast/lattice.h. Channels that were computed from three others and then
+//! rounded take only a few of the values that they could: the points of a lattice. The Fourier transform of the differences between pixels peaks at the vectors of the reciprocal lattice.
+
+use lists::at8;
+use super::space::{abs, add, dot, below, dice, far, fit, inverse, larger, less, near, none, part, point, round, rounded, size, squared_root, times, turned, turns, Dice, Map, Point, Real};
+use waves::{at, cosine, float, whole};
+
+/// The transform's size along each axis, and how many differences go into it.
+const SIDE: usize = 32;
+const PAIRS: usize = 12288;
+const PEAKS: usize = 10;
+const TRIES: usize = 12;
+
+/// The map, and where it stands.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub map: Map,
+    pub from: Point,
+}
+
+fn pixel(d: &[u8], i: usize) -> [u8; 3] {
+    let at = i.saturating_mul(3);
+    [at8(d, at), at8(d, at.saturating_add(1)), at8(d, at.saturating_add(2))]
+}
+
+/// Whether no channel may be cut off at an end.
+fn whole_one(a: &[u8; 3]) -> bool {
+    a[0] > 1 && a[1] > 1 && a[2] > 1 && a[0] < 254 && a[1] < 254 && a[2] < 254
+}
+
+fn cell(x: usize, y: usize, z: usize) -> usize {
+    ((x % SIDE) * SIDE + y % SIDE) * SIDE + z % SIDE
+}
+
+/// Differences between pixels some way apart, whose channels are at least `color` apart, and how many there are of each short one.
+#[derive(Drop)]
+struct Pairs {
+    all: Vec<Point>,
+    short: Vec<Real>,
+    many: i64, // of the short ones
+}
+
+fn pairs(d: &[u8], w: usize, count: usize, color: i32, seed: &mut Dice) -> Pairs {
+    let mut out = Pairs { all: Vec::new(), short: vec![float(0); SIDE * SIDE * SIDE], many: 0 };
+    let room = count.saturating_sub(w.saturating_mul(9)).saturating_sub(9);
+    for _ in 0..PAIRS * 16 {
+        if out.all.len() >= PAIRS {
+            break;
+        }
+        let p = below(seed, room);
+        let x = below(seed, 8);
+        let y = below(seed, 9);
+        let a = pixel(d, p);
+        let b = pixel(d, p.saturating_add(x).saturating_add(w.saturating_mul(y)).saturating_add(1));
+        let e = [a[0] as i32 - b[0] as i32, a[1] as i32 - b[1] as i32, a[2] as i32 - b[2] as i32];
+        let mut hi = e[0];
+        let mut lo = e[0];
+        for v in [e[1], e[2]] {
+            hi = if v > hi { v } else { hi };
+            lo = if v < lo { v } else { lo };
+        }
+        if !whole_one(&a) || !whole_one(&b) || (hi < 3 && lo > -3) || hi.saturating_sub(lo) < color {
+            continue;
+        }
+        out.all.push([whole(e[0] as i64), whole(e[1] as i64), whole(e[2] as i64)]);
+        if hi < 16 && lo > -16 {
+            let m = |v: i32| (v.saturating_add(SIDE as i32).unsigned_abs() % SIDE as u32) as usize;
+            add(&mut out.short, cell(m(e[0]), m(e[1]), m(e[2])), whole(1));
+            out.many = out.many.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// The transform along one axis, whose places are `step` apart. The numbers are pairs of a real and an imaginary part.
+fn transformed(re: &[Real], im: &[Real], step: usize, cos: &[Real]) -> (Vec<Real>, Vec<Real>) {
+    let mut a: Vec<Real> = vec![float(0); re.len()];
+    let mut b: Vec<Real> = vec![float(0); re.len()];
+    for i in 0..re.len() {
+        let k = i / if step > 0 { step } else { 1 } % SIDE; // where it is on the axis
+        let first = i.saturating_sub(k.saturating_mul(step));
+        let mut x = float(0);
+        let mut y = float(0);
+        for j in 0..SIDE {
+            let from = first.saturating_add(j.saturating_mul(step));
+            let c = at(cos, k * j % SIDE);
+            let s = at(cos, (k * j + SIDE / 4) % SIDE); // less the sine
+            x = x + at(re, from) * c - at(im, from) * s;
+            y = y + at(im, from) * c + at(re, from) * s;
+        }
+        if i < a.len() && i < b.len() {
+            a[i] = x;
+            b[i] = y;
+        }
+    }
+    (a, b)
+}
+
+/// The real part of the transform along all axes.
+fn spectrum(short: Vec<Real>) -> Vec<Real> {
+    let mut cos: Vec<Real> = Vec::new();
+    for k in 0..SIDE {
+        let k = k as i64;
+        let turn = if k > 16 { k - 32 } else { k };
+        cos.push(cosine(whole(turn) * float(0x3fc921fb54442d18))); // pi / 16
+    }
+    let zero = vec![float(0); short.len()];
+    let (a, b) = transformed(&short, &zero, 1, &cos);
+    let (a, b) = transformed(&a, &b, SIDE, &cos);
+    let (a, _) = transformed(&a, &b, SIDE * SIDE, &cos);
+    a
+}
+
+#[derive(Clone, Copy)]
+struct Peak {
+    at: Point,
+    high: Real,
+}
+
+/// Whether two vectors are the same, but for whole numbers and the sign.
+fn same(a: &Point, b: &Point) -> bool {
+    let less = less(a, b);
+    let more = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let off = |v: &Point| far(&[v[0] - round(v[0]), v[1] - round(v[1]), v[2] - round(v[2])]);
+    off(&less) < part(1, 50) || off(&more) < part(1, 50)
+}
+
+/// The peaks, the highest first. The transform of -w is that of w, so half of space will do.
+fn peaks(re: &[Real], many: i64) -> Vec<Peak> {
+    let mut out: Vec<Peak> = Vec::new();
+    let least = whole(many) / whole(10);
+    let away = |v: usize| if v < SIDE / 2 { v as i64 } else { v as i64 - SIDE as i64 };
+    for x in 0..SIDE / 2 + 1 {
+        for y in 0..SIDE {
+            for z in 0..SIDE {
+                let v = at(re, cell(x, y, z));
+                if v < least {
+                    continue;
+                }
+                let f = [x as i64, away(y), away(z)];
+                if dot(&[whole(f[0]), whole(f[1]), whole(f[2])], &[whole(f[0]), whole(f[1]), whole(f[2])]) < whole(16) {
+                    continue; // the picture's own smoothness
+                }
+                let mut top = true;
+                for k in 0..27usize {
+                    if at(re, cell(x + SIDE - 1 + k / 9, y + SIDE - 1 + k / 3 % 3, z + SIDE - 1 + k % 3)) > v {
+                        top = false;
+                    }
+                }
+                if !top {
+                    continue;
+                }
+                let mut spot = none();
+                for c in 0..3usize {
+                    // between the grid's points, by a parabola
+                    let i: usize = if c == 0 { 1 } else { 0 };
+                    let j: usize = if c == 1 { 1 } else { 0 };
+                    let k: usize = if c == 2 { 1 } else { 0 };
+                    let l = at(re, cell(x + SIDE - i, y + SIDE - j, z + SIDE - k));
+                    let r = at(re, cell(x + i, y + j, z + k));
+                    let bend = l - v - v + r;
+                    spot[c] = (whole(f[c]) + if bend < float(0) { (l - r) / bend / whole(2) } else { float(0) }) / whole(SIDE as i64);
+                }
+                let mut known = false;
+                for p in &out {
+                    known = known || same(&p.at, &spot);
+                }
+                if !known {
+                    out = ranked(&out, Peak { at: spot, high: v });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The peaks with this one, in order, and not more than so many.
+fn ranked(l: &[Peak], p: Peak) -> Vec<Peak> {
+    let mut out: Vec<Peak> = Vec::new();
+    let mut there = false;
+    for q in l {
+        if !there && q.high < p.high {
+            out.push(p);
+            there = true;
+        }
+        out.push(*q);
+    }
+    if !there {
+        out.push(p);
+    }
+    if out.len() > PEAKS {
+        out.truncate(PEAKS);
+    }
+    out
+}
+
+/// The differences no longer than `reach`: which lattice vector each is nearest to.
+#[derive(Drop)]
+struct Nearest {
+    k: Vec<Point>,
+    counts: Vec<bool>,
+    left: Real, // the mean square of what is left
+}
+
+fn nearest(d: &[Point], n: usize, reach: i64, m: &Map) -> Option<Nearest> {
+    let back = inverse(m)?;
+    let mut out = Nearest { k: Vec::new(), counts: Vec::new(), left: float(0) };
+    let mut many: i64 = 0;
+    for t in 0..n {
+        let x = point(d, t);
+        let counts = far(&x) <= whole(reach);
+        let k = if counts { near(&times(&back, &x)) } else { none() };
+        if counts {
+            let e = less(&x, &times(m, &k));
+            out.left = out.left + (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+            many = many.saturating_add(1);
+        }
+        out.k.push(k);
+        out.counts.push(counts);
+    }
+    if many < 64 {
+        return None;
+    }
+    out.left = out.left / whole(many);
+    Some(out)
+}
+
+#[derive(Clone, Copy)]
+struct Try {
+    map: Map,
+    left: Real,
+    cell: Real,
+}
+
+/// The tries with this one, the best first, and one for each size of cell.
+fn tried(l: &[Try], t: Try) -> Vec<Try> {
+    let mut rest: Vec<Try> = Vec::new();
+    for q in l {
+        if abs(q.cell - t.cell) < t.cell * part(1, 100) {
+            if t.left >= q.left {
+                return l.to_vec();
+            }
+        } else {
+            rest.push(*q);
+        }
+    }
+    let mut out: Vec<Try> = Vec::new();
+    let mut there = false;
+    for q in &rest {
+        if !there && q.left > t.left {
+            out.push(t);
+            there = true;
+        }
+        out.push(*q);
+    }
+    if !there {
+        out.push(t);
+    }
+    if out.len() > TRIES {
+        out.truncate(TRIES);
+    }
+    out
+}
+
+/// Three of the peaks span the reciprocal lattice; the right three leave the least unexplained. A peak near the edge may be the image of one just past it, as the channels are whole numbers.
+fn spanned(p: &[Peak], d: &[Point]) -> Vec<Try> {
+    let mut out: Vec<Try> = Vec::new();
+    let top = if p.len() < 6 { p.len() } else { 6 };
+    for i in 0..top {
+        for j in i + 1..top {
+            for k in j + 1..top {
+                if i >= p.len() || j >= p.len() || k >= p.len() {
+                    continue;
+                }
+                let r = [p[i].at, p[j].at, p[k].at];
+                let mut edges: Vec<usize> = Vec::new();
+                for e in 0..9usize {
+                    if abs(r[e / 3][e % 3]) > part(9, 25) {
+                        edges.push(e);
+                    }
+                }
+                if edges.len() > 6 {
+                    continue;
+                }
+                for s in 0..1u32 << (edges.len() % 8) as u32 {
+                    let mut q = r;
+                    for g in 0..edges.len() {
+                        if g < edges.len() && s >> (g % 8) as u32 & 1 == 1 {
+                            let e = edges[g] % 9;
+                            q[e / 3][e % 3] = q[e / 3][e % 3] - if q[e / 3][e % 3] > float(0) { whole(1) } else { whole(-1) };
+                        }
+                    }
+                    let c = abs(size(&q));
+                    if c < part(1, 50) || c > part(1, 2) {
+                        continue;
+                    }
+                    if let Some(m) = inverse(&q) {
+                        if let Some(x) = nearest(d, 512, 10, &m) {
+                            // what chance would leave grows with the lattice's cell, so it is judged against that
+                            let left = x.left / squared_root(whole(1) / c);
+                            out = tried(&out, Try { map: m, left, cell: abs(size(&m)) });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pixels of which no channel is cut off, the middle of each channel, and how many are how far from there.
+#[derive(Drop)]
+struct Some_ {
+    x: Vec<Point>,
+    mid: Point,
+    far: Vec<usize>,
+}
+
+fn some(d: &[u8], count: usize, seed: &mut Dice) -> Some_ {
+    let mut x: Vec<Point> = Vec::new();
+    let mut of: Vec<usize> = vec![0; 768];
+    for _ in 0..PAIRS * 4 {
+        let a = pixel(d, below(seed, count));
+        if x.len() < PAIRS && whole_one(&a) {
+            x.push([whole(a[0] as i64) + part(1, 2), whole(a[1] as i64) + part(1, 2), whole(a[2] as i64) + part(1, 2)]);
+            for c in 0..3usize {
+                more(&mut of, c * 256 + a[c] as usize);
+            }
+        }
+    }
+    let mut mid = none();
+    for c in 0..3usize {
+        let mut sum: usize = 0;
+        for v in 0..256usize {
+            let i = c * 256 + v;
+            if sum < x.len() / 2 && i < of.len() {
+                sum = sum.saturating_add(of[i]);
+                mid[c] = whole(v as i64) + part(1, 2);
+            }
+        }
+    }
+    let mut away: Vec<usize> = vec![0; 256];
+    for p in &x {
+        more(&mut away, rounded(far(&less(p, &mid))).unsigned_abs() as usize);
+    }
+    Some_ { x, mid, far: away }
+}
+
+fn more(l: &mut Vec<usize>, i: usize) {
+    if i < l.len() {
+        l[i] = l[i].saturating_add(1);
+    }
+}
+
+/// Where the lattice stands: the mean phase of the pixels along each reciprocal vector.
+fn phase(x: &[Point], counts: &[bool], mid: &Point, back: &Map, m: &Map) -> Point {
+    let mut a = none();
+    for i in 0..3usize {
+        let mut c = float(0);
+        let mut s = float(0);
+        for t in 0..x.len() {
+            if t < counts.len() && counts[t] {
+                let (y, z) = turned(dot(&back[i], &less(&point(x, t), mid)));
+                s = s + y;
+                c = c + z;
+            }
+        }
+        a[i] = turns(s, c);
+    }
+    let b = times(m, &a);
+    [mid[0] + b[0], mid[1] + b[1], mid[2] + b[2]]
+}
+
+/// Fits the map to the pixels, which carry one rounding, where differences carry two. It starts from those near the middle, for which the map need not be exact yet, and grows.
+fn settled(s: &Some_, m: &Map) -> Option<(Way, Real, bool)> {
+    let n = s.x.len();
+    let mut way = Way { map: *m, from: none() };
+    let mut on: usize = 0;
+    let shares: [usize; 7] = [5, 10, 25, 50, 80, 100, 100];
+    for turn in 0..7usize {
+        let share = shares[turn];
+        let mut seen: usize = 0;
+        let mut wide: i64 = 0;
+        for r in 0..256usize {
+            if seen < n / 100 * share && r < s.far.len() {
+                seen = seen.saturating_add(s.far[r]);
+                wide = r as i64;
+            }
+        }
+        let back = inverse(&way.map)?;
+        let mut counts: Vec<bool> = Vec::new();
+        for p in &s.x {
+            counts.push(far(&less(p, &s.mid)) < whole(wide.saturating_add(1)));
+        }
+        if turn == 0 {
+            way.from = phase(&s.x, &counts, &s.mid, &back, &way.map);
+        }
+        on = 0;
+        let mut k: Vec<Point> = Vec::new();
+        for t in 0..n {
+            let v = less(&point(&s.x, t), &way.from);
+            let q = near(&times(&back, &v));
+            let e = far(&less(&v, &times(&way.map, &q)));
+            k.push(q);
+            if t < counts.len() && counts[t] {
+                counts[t] = e < part(19, 20);
+                on = on.saturating_add(if e < part(3, 5) { 1 } else { 0 });
+            }
+        }
+        let (map, from) = fit(&s.x, &k, &counts, &way.map, true);
+        way = Way { map, from };
+    }
+    // By chance the points near enough would be a share 1.2^3 / size of all.
+    let cell = abs(size(&way.map));
+    let share = whole((on % 1048576) as i64) / whole((n % 1048576) as i64);
+    if cell >= whole(2) && share >= part(4, 5) && share >= part(2592, 1000) / cell { Some((way, share * cell, share >= part(97, 100))) } else { None }
+}
+
+/// Looks for the map in the differences whose channels are at least `color` apart.
+fn found(d: &[u8], w: usize, count: usize, color: i32) -> Option<Way> {
+    let mut seed = dice();
+    let p = pairs(d, w, count, color, &mut seed);
+    if p.many < PAIRS as i64 / 8 {
+        return None;
+    }
+    let tries = spanned(&peaks(&spectrum(p.short), p.many), &p.all);
+    let s = some(d, count, &mut seed);
+    if s.x.len() < 2048 {
+        return None;
+    }
+    let reach: [i64; 8] = [8, 12, 15, 24, 40, 80, 255, 255];
+    let mut out: Option<Way> = None;
+    let mut best = float(0);
+    for t in &tries {
+        let mut m = t.map;
+        for r in reach {
+            if let Some(x) = nearest(&p.all, p.all.len(), r, &m) {
+                m = fit(&p.all, &x.k, &x.counts, &m, false).0;
+            }
+        }
+        // the one that is farthest from chance
+        if let Some((way, good, sure)) = settled(&s, &m) {
+            if good > best {
+                best = good;
+                out = Some(way);
+            }
+            if sure {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// The map of the pixels, w to a row. Nothing if there is none to be found, or if it would save less than a bit a pixel. Pairs that differ in brightness alone make the peaks clearer, but say
+/// nothing of the other two directions, so if they mislead it tries again without them.
+pub fn find(d: &[u8], w: usize) -> Option<Way> {
+    let count = d.len() / 3;
+    if count < 16384 || count / 24 < w || count >= 2147483648 {
+        return None;
+    }
+    match found(d, w, count, 0) {
+        Some(x) => Some(x),
+        None => found(d, w, count, 4),
+    }
+}

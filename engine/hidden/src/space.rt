@@ -1,0 +1,204 @@
+//! Points and maps in space, and the few functions of angles that the search needs.
+
+use fitted::{root, solved};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use waves::{at, cosine, float, sine, whole};
+
+pub type Real = MaybeNan<f64>;
+pub type Point = [Real; 3];
+pub type Map = [Point; 3];
+
+const HALVES: u64 = 0x4338000000000000; // 2^52 * 1.5
+const TWO_PI: u64 = 0x401921fb54442d18;
+const HALF_PI: u64 = 0x3ff921fb54442d18;
+
+/// a / b.
+pub fn part(a: i64, b: i64) -> Real {
+    whole(a) / whole(b)
+}
+
+pub fn abs(x: Real) -> Real {
+    x.abs()
+}
+
+pub fn larger(a: Real, b: Real) -> Real {
+    if a > b { a } else { b }
+}
+
+/// The whole number next to x, and the even one from the middle, if x is below 2^51.
+pub fn round(x: Real) -> Real {
+    (x + float(HALVES)) - float(HALVES)
+}
+
+pub fn rounded(x: Real) -> i64 {
+    FloatCast::cast(round(x))
+}
+
+pub fn none() -> Point {
+    [float(0); 3]
+}
+
+pub fn point(l: &[Point], i: usize) -> Point {
+    if i < l.len() { l[i] } else { none() }
+}
+
+pub fn dot(a: &Point, b: &Point) -> Real {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The rows of m times p.
+pub fn times(m: &Map, p: &Point) -> Point {
+    [dot(&m[0], p), dot(&m[1], p), dot(&m[2], p)]
+}
+
+pub fn less(a: &Point, b: &Point) -> Point {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// The one of the three that is farthest from 0.
+pub fn far(a: &Point) -> Real {
+    larger(abs(a[0]), larger(abs(a[1]), abs(a[2])))
+}
+
+pub fn near(a: &Point) -> Point {
+    [round(a[0]), round(a[1]), round(a[2])]
+}
+
+pub fn size(a: &Map) -> Real {
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+}
+
+pub fn inverse(a: &Map) -> Option<Map> {
+    let d = size(a);
+    if !(abs(d) > part(1, 1000000000)) {
+        return None;
+    }
+    let mut o = [none(); 3];
+    for i in 0..3usize {
+        for j in 0..3usize {
+            let p = (j + 1) % 3;
+            let q = (j + 2) % 3;
+            let r = (i + 1) % 3;
+            let s = (i + 2) % 3;
+            o[i][j] = (a[p][r] * a[q][s] - a[p][s] * a[q][r]) / d;
+        }
+    }
+    Some(o)
+}
+
+/// The map m, and where it stands, for which m k + b is nearest to x, over the pairs that count. A direction in which they hardly vary says little of m, and there it stays about where it was.
+/// Without `moves`, b is 0.
+pub fn fit(x: &[Point], k: &[Point], counts: &[bool], m: &Map, moves: bool) -> (Map, Point) {
+    let n: usize = if moves { 4 } else { 3 };
+    let mut p: Vec<Real> = vec![float(0); n * n];
+    let mut to: Vec<Vec<Real>> = Vec::new();
+    for c in 0..3usize {
+        let mut t: Vec<Real> = vec![float(0); n];
+        for i in 0..3usize {
+            add(&mut t, i, whole(100) * m[c][i]);
+        }
+        to.push(t);
+    }
+    for i in 0..3usize {
+        add(&mut p, i * n + i, whole(100));
+    }
+    for t in 0..x.len() {
+        if t >= counts.len() || !counts[t] {
+            continue;
+        }
+        let a = point(k, t);
+        let v = [a[0], a[1], a[2], whole(1)];
+        let y = point(x, t);
+        for i in 0..n {
+            if i < v.len() {
+                for j in 0..i + 1 {
+                    if j < v.len() {
+                        add(&mut p, i * n + j, v[i] * v[j]);
+                    }
+                }
+                for c in 0..3usize {
+                    if c < to.len() {
+                        add(&mut to[c], i, v[i] * y[c]);
+                    }
+                }
+            }
+        }
+    }
+    let l = root(&p, n, float(0), float(0));
+    let mut out = [none(); 3];
+    let mut b = none();
+    for c in 0..3usize {
+        if c < to.len() {
+            let w = solved(&l, n, &to[c]);
+            for i in 0..3usize {
+                out[c][i] = at(&w, i);
+            }
+            b[c] = if moves { at(&w, 3) } else { float(0) };
+        }
+    }
+    (out, b)
+}
+
+pub fn add(l: &mut Vec<Real>, i: usize, v: Real) {
+    if i < l.len() {
+        l[i] = l[i] + v;
+    }
+}
+
+/// The sine and the cosine of x turns.
+pub fn turned(x: Real) -> (Real, Real) {
+    let a = (x - round(x)) * float(TWO_PI);
+    (sine(a), cosine(a))
+}
+
+/// How many turns the angle has that has this sine and cosine, or multiples of them.
+pub fn turns(s: Real, c: Real) -> Real {
+    let r = (s * s + c * c).sqrt();
+    if !(r > float(0)) {
+        return float(0);
+    }
+    let s = s / r;
+    let c = c / r;
+    let mut a = if abs(s) > abs(c) { if s > float(0) { float(HALF_PI) } else { float(0) - float(HALF_PI) } } else if c > float(0) { float(0) } else { float(HALF_PI) * whole(2) };
+    let mut t = a / float(TWO_PI);
+    for _ in 0..6 {
+        let (y, x) = turned(t);
+        a = a + s * x - c * y;
+        t = a / float(TWO_PI);
+    }
+    t
+}
+
+/// x to the power of 2 / 3.
+pub fn squared_root(x: Real) -> Real {
+    let mut y = whole(1);
+    for _ in 0..60 {
+        y = (y + y + x / (y * y)) / whole(3);
+    }
+    y * y
+}
+
+/// Numbers that follow no order.
+#[derive(Drop)]
+pub struct Dice {
+    s: u32,
+}
+
+pub fn dice() -> Dice {
+    Dice { s: 2463534242 }
+}
+
+pub fn roll(d: &mut Dice) -> u32 {
+    d.s = d.s ^ d.s << 13;
+    d.s = d.s ^ d.s >> 17;
+    d.s = d.s ^ d.s << 5;
+    d.s
+}
+
+/// One below n, which is below 2^31.
+pub fn below(d: &mut Dice, n: usize) -> usize {
+    let r = roll(d) as u64;
+    (r * (n as u64 % 2147483648) >> 32) as usize
+}
+

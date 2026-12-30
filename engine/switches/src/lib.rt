@@ -1,0 +1,234 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What is said in front of a text: `ln_switches` of `prototype/fast/lastcm.h`. Most ways to foretell a byte cost time and help only some texts.
+//! So the packer tries them on the text, and switches on those that pay. A packer of this crate leaves out what takes a search: rules between
+//! the numbers of a table, what came after the same values, numbers near to the last ones, and distances.
+
+use lists::{long, within};
+use mirror::Side;
+use nearby::Mates;
+use past::Past;
+use ruled::Table;
+
+ghost { from Rattle.mirror.specs use Goes };
+
+/// What a packer says of a text.
+#[derive(Drop)]
+pub struct Said {
+    pub counts: bool,  // whether its numbers are foretold as counts
+    pub relates: bool, // whether its fields are by relations: then whether they end with a line, and by which of 8 bytes
+    pub lines: bool,
+    pub ender: u32,
+}
+
+/// What a reader would say.
+pub fn unsaid() -> Said {
+    Said { counts: false, relates: false, lines: false, ender: 0 }
+}
+
+/// A number of n bits of which nothing is known.
+pub fn bits<S: Side>(s: &mut S, n: u32, want: u32) -> u32
+    requires { n ≤ 9 }
+    ensures goes { Goes S-Side.writes (specs.bits n) (S-Side.spot s.old) (S-Side.spot s.new) result }
+    ensures small { result < 2 ^ n }
+{
+    let mut v: u32 = 0;
+    for k in 0..n {
+        v = v * 2 + if s.bit(2048, want >> (n - 1 - k) & 1 == 1) { 1 } else { 0 };
+    }
+    v
+}
+
+// ---- numbers of a table that follow from others
+
+/// For one number of a row: the rule, and the numbers that it takes.
+#[derive(Drop)]
+pub struct Rule {
+    pub how: u8,
+    pub a: u8,
+    pub b: u8,
+}
+
+/// The rule for one number, if there is any.
+fn rule<S: Side>(s: &mut S) -> Rule
+    ensures goes { Goes S-Side.writes specs.rule (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    if !s.bit(1024, false) {
+        return Rule { how: 0, a: 0, b: 0 };
+    }
+    let how = bits(s, 2, 0) as u8;
+    let a = bits(s, 8, 0) as u8;
+    if how == 1 {
+        return Rule { how, a, b: 0 };
+    }
+    let b = bits(s, 8, 0) as u8;
+    Rule { how, a, b }
+}
+
+/// Those for all numbers of a row.
+#[derive(Drop)]
+pub struct Rules {
+    pub how: Vec<u8>,
+    pub a: Vec<u8>,
+    pub b: Vec<u8>,
+}
+
+/// With those for one more.
+fn more(l: Rules, r: Rule) -> Rules
+    ensures { result ≡ specs.more l r }
+{
+    let mut l = l;
+    l.how.push(r.how);
+    l.a.push(r.a);
+    l.b.push(r.b);
+    l
+}
+
+/// Those for n numbers.
+fn rules<S: Side>(s: &mut S, n: usize) -> Rules
+    ensures goes { Goes S-Side.writes (specs.rules n (record { how = []; a = []; b = [] })) (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    let mut l = Rules { how: Vec::new(), a: Vec::new(), b: Vec::new() };
+    for k in 0..n {
+        let r = rule(s);
+        l = more(l, r);
+    }
+    l
+}
+
+/// The rules of a table.
+fn table<S: Side>(s: &mut S) -> Table
+    ensures goes { Goes S-Side.writes specs.table (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    let cols = bits(s, 7, 0) as usize + 1;
+    let right = s.bit(2048, false);
+    let stop = if s.bit(1024, false) { 125 } else { 10 };
+    let l = rules(s, cols);
+    ruled::told(cols, right, stop, l.how, l.a, l.b)
+}
+
+/// Whether numbers are foretold as counts, and by rules.
+fn counted<S: Side>(s: &mut S, y: &mut Past, want: bool)
+    ensures goes { Goes S-Side.writes (specs.counted y.old) (S-Side.spot s.old) (S-Side.spot s.new) y.new }
+{
+    y.counts = s.bit(2048, want);
+    if !y.counts {
+        return;
+    }
+    if s.bit(1024, false) {
+        y.sums.table = table(s);
+    }
+}
+
+// ---- what else there is
+
+/// Whether fields are foretold by relations: where they end.
+fn related<S: Side>(s: &mut S, y: &mut Past, said: &Said)
+    ensures goes { Goes S-Side.writes (specs.related y.old) (S-Side.spot s.old) (S-Side.spot s.new) y.new }
+{
+    if !s.bit(1024, said.relates) {
+        return;
+    }
+    let end = if s.bit(3072, said.lines) { 10 } else { 125 };
+    let w = bits(s, 3, said.ender);
+    y.relates = true;
+    y.relations = relations::new(end, relations::ender(w as usize));
+}
+
+/// Whether bytes are by what came after the same values.
+fn repeated<S: Side>(s: &mut S, y: &mut Past)
+    ensures goes { Goes S-Side.writes (specs.repeated y.old) (S-Side.spot s.old) (S-Side.spot s.new) y.new }
+{
+    if s.bit(1024, false) {
+        y.others.repeats = true;
+        y.others.followed = followed::fresh();
+    }
+}
+
+/// How a number follows from another one of its row, if it does: how, and from which.
+#[derive(Drop)]
+pub struct Mate {
+    pub how: u8,
+    pub by: u8,
+}
+
+fn mate<S: Side>(s: &mut S) -> Mate
+    ensures goes { Goes S-Side.writes specs.mate (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    if !s.bit(2048, false) {
+        return Mate { how: 0, by: 0 };
+    }
+    let how = bits(s, 2, 0) as u8 + 1;
+    let by = bits(s, 7, 0) as u8;
+    Mate { how, by }
+}
+
+/// With one more.
+fn joined(l: Mates, m: Mate) -> Mates
+    ensures { result ≡ specs.joined l m }
+{
+    let mut l = l;
+    l.how.push(m.how);
+    l.by.push(m.by);
+    l
+}
+
+/// Those of n numbers, of which the first ones are in l.
+fn mates<S: Side>(s: &mut S, n: usize, l: Mates) -> Mates
+    ensures goes { Goes S-Side.writes (specs.mates n l) (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    let mut l = l;
+    for k in 0..n {
+        let m = mate(s);
+        l = joined(l, m);
+    }
+    l
+}
+
+/// How rows end, and which of their numbers follow from others.
+fn row<S: Side>(s: &mut S) -> Mates
+    ensures goes { Goes S-Side.writes specs.row (S-Side.spot s.old) (S-Side.spot s.new) result }
+{
+    let stop = if s.bit(1024, false) { 125 } else { 10 };
+    if !s.bit(2048, false) {
+        return Mates { count: 0, stop, how: Vec::new(), by: Vec::new() };
+    }
+    let count = bits(s, 7, 0) as usize + 1;
+    mates(s, count, Mates { count, stop, how: Vec::new(), by: Vec::new() })
+}
+
+/// Whether numbers are near to the last ones.
+fn neared<S: Side>(s: &mut S, y: &mut Past)
+    ensures goes { Goes S-Side.writes (specs.neared y.old) (S-Side.spot s.old) (S-Side.spot s.new) y.new }
+{
+    if y.others.repeats {
+        return;
+    }
+    if s.bit(1024, false) {
+        y.others.near = nearby::fresh(row(s));
+        y.others.nears = true;
+    }
+}
+
+/// Whether words are by distances, in a text of n bytes.
+fn backed<S: Side>(s: &mut S, y: &mut Past, n: usize)
+    ensures goes { Goes S-Side.writes (specs.backed n y.old) (S-Side.spot s.old) (S-Side.spot s.new) y.new }
+{
+    if s.bit(1024, false) {
+        let l = long(n);
+        y.others.back = backward::fresh(within(l.saturating_sub(2), 8, 16), within(l.saturating_sub(3), 7, 16));
+        y.others.backs = true;
+    }
+}
+
+/// All that is said in front of a text of n bytes.
+pub fn text<S: Side>(s: &mut S, y: &mut Past, n: usize, said: &Said)
+    ensures goes { Goes S-Side.writes (specs.text n y.old) (S-Side.spot s.old) (S-Side.spot s.new) y.new }
+{
+    counted(s, y, said.counts);
+    related(s, y, said);
+    repeated(s, y);
+    neared(s, y);
+    backed(s, y, n);
+}

@@ -1,0 +1,204 @@
+//! Pictures whose numbers of a block are all together: `cs_starts` of `cosines.h`.
+
+use crate::codes::{Codes, RUNS, SIZES};
+use crate::reading::{loosen, most, none, nothing, read, End, How, Loose, Numbers};
+use crate::rows::{across, steps, Color, WIDEST};
+use crate::{Picture, Way};
+use lists::{at8, place};
+use scans::{group, table, write, Four, Group, Ink};
+
+/// More bytes than that aren't looked through at once.
+pub const MOST: usize = 1099511627776;
+/// Fewer blocks than that aren't worth the notes.
+const FEWEST: usize = 64;
+/// So many bytes, and then so many more, are read before all of them are.
+const PROBE: usize = 1024;
+const MORE: usize = 16384;
+/// And so many groups at first.
+const GROUPS: usize = 24;
+
+/// A table that was seen, and where.
+#[derive(Drop)]
+pub struct Seen {
+    pub at: usize,
+    pub t: Codes,
+}
+
+/// What reads, and how many more bytes it may read in vain.
+#[derive(Drop)]
+pub struct Reader {
+    pub budget: i64,
+    pub b: Loose,
+    pub x: Numbers,
+    pub again: Vec<u8>, // some first bytes of the data, behind which passes are written again
+}
+
+pub fn reader(n: usize) -> Reader {
+    Reader { budget: (n % MOST) as i64 / 2 + 524288, b: nothing(), x: none(), again: Vec::new() }
+}
+
+impl Reader {
+    pub fn spend(&mut self, bytes: usize) {
+        self.budget = self.budget.saturating_sub((bytes % MOST) as i64);
+    }
+
+    /// What was found allows for more tries.
+    pub fn earn(&mut self, bytes: usize) {
+        self.budget = self.budget.saturating_add((bytes % MOST) as i64 * 4 + 32768);
+    }
+}
+
+/// Which of the tables that were seen are for the first numbers and the others of the first color, and for those of the rest.
+fn chosen(apart: bool, way: usize, have: usize) -> [usize; 4] {
+    if apart {
+        return if way == 0 { [0, 1, 2, 3] } else { [0, 2, 1, 3] };
+    }
+    let first = if way > 0 { 0 } else { have.saturating_sub(2) };
+    let others = if way > 0 { way } else { have.saturating_sub(1) };
+    [first, others, first, others]
+}
+
+/// Codes get in step by themselves, so a start that is a little early shows only in how many groups there are. How many bytes later do they make whole rows? 0 if nowhere.
+fn later(b: &Loose, how: &How<'_>, ends: &[isize], groups: usize, wide: usize) -> usize {
+    let mut y = none();
+    for q in 1..64usize {
+        if q >= b.m {
+            break;
+        }
+        read(b, q, how, 48, &mut y);
+        let from = if y.groups < 48 { 0 } else { 40 };
+        for j in from..y.ends.len() {
+            for i in 0..ends.len() {
+                if ends[i] == y.ends[j] {
+                    if wide > 0 && groups.saturating_sub(i).saturating_add(j) % wide == 0 {
+                        return q;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Whether the reading was in vain.
+fn vain(x: &Numbers) -> bool {
+    x.end == End::Wrong || x.end == End::Many
+}
+
+/// So far before the codes the steps are looked for.
+const NEAR: usize = 131072;
+
+/// Where the steps of the first color are, and those of the others. The tables may be chance finds from far before, and in text each byte would be weighed.
+pub fn lists_of(d: &[u8], g: &Group, wide: usize, groups: usize, x: &[i16], at: usize, first: usize) -> (usize, usize) {
+    let from = first.saturating_sub(2048).max(at.saturating_sub(NEAR));
+    let down = if wide > 0 { groups.saturating_add(wide - 1) / wide } else { 0 };
+    let a = steps(d, from, at, &Color { g: *g, color: 0, across: wide, down }, x);
+    let b = if g.colors > 1 { steps(d, from, at, &Color { g: *g, color: 1, across: wide, down }, x) } else { 0 };
+    (a, b)
+}
+
+/// The bytes that these numbers make with the tables so far before `at`, if they are those that stand there.
+fn same(d: &[u8], at: usize, kind: usize, way: &Way, x: &[i16], groups: usize) -> Option<usize> {
+    if at > d.len() || d.len() > MOST || groups > 6291456 {
+        return None;
+    }
+    let g = group(kind);
+    let before = &d[0..at];
+    let four = Four { first: table(before, way.first, 1)?, others: table(before, way.others, 2)?, first2: table(before, way.first2, 1)?, others2: table(before, way.others2, 2)? };
+    let mut w = Ink { out: Vec::new(), n: d.len() - at, bits: 0, have: 0, good: true };
+    write(&mut w, &g, &four, x, groups, way.every, way.spare);
+    let long = w.out.len();
+    if w.good && long >= 64 && long <= d.len() - at && w.out[..] == d[at..at + long] { Some(long) } else { None }
+}
+
+/// Do codes start at `at`? Then the picture, whose numbers are in r.
+pub fn starts(tables: &[Seen], r: &mut Reader, d: &[u8], at: usize) -> Option<Picture> {
+    let n = d.len();
+    if at >= n || d[at] == 255 && (n - at < 2 || d[at + 1] > 0) {
+        return None;
+    }
+    let have = tables.len();
+    let mut ready = false;
+    for kind in 0..7usize {
+        let g = group(kind);
+        for way in 0..(if g.apart { 2 } else { 3usize }) {
+            if have < if g.apart || way > 0 { 4 } else { 2 } {
+                continue;
+            }
+            let t = chosen(g.apart, way, have);
+            if t[0] >= have || t[1] >= have || t[2] >= have || t[3] >= have {
+                continue;
+            }
+            let how = How { g, first: &tables[t[0]].t, others: &tables[t[1]].t, first2: &tables[t[2]].t, others2: &tables[t[3]].t };
+            // With fewer codes, zeros are a picture too.
+            if how.first.may & SIZES == 0 || how.others.may & RUNS == 0 || how.first2.may & SIZES == 0 || how.others2.may & RUNS == 0 || how.others.n < 4 {
+                continue;
+            }
+            if !ready {
+                loosen(d, at, PROBE, &mut r.b);
+                if r.b.m < 16 {
+                    return None;
+                }
+                ready = true;
+            }
+            read(&r.b, 0, &how, GROUPS, &mut r.x);
+            r.spend(r.x.used.saturating_add(16));
+            if r.x.end == End::Wrong || r.x.end == End::Broken && r.b.m < PROBE && r.b.end < n {
+                continue;
+            }
+            // It may be. Then all of it has to be, or all that there is where the data was cut.
+            if n - at > MORE {
+                loosen(d, at, MORE, &mut r.b);
+                read(&r.b, 0, &how, most(r.b.m, g.many), &mut r.x);
+                r.spend(r.x.used);
+                if vain(&r.x) {
+                    loosen(d, at, PROBE, &mut r.b);
+                    continue;
+                }
+            }
+            let cut = loosen(d, at, n, &mut r.b);
+            read(&r.b, 0, &how, most(r.b.m, g.many), &mut r.x);
+            if vain(&r.x) || r.x.end == End::Broken && !cut || r.x.groups.saturating_mul(g.many) < FEWEST {
+                r.spend(r.x.used);
+                loosen(d, at, PROBE, &mut r.b);
+                continue;
+            }
+            // The sharpest width that makes whole rows, from here on or from a little later.
+            let widths = across(&g, &r.x.x, r.x.groups);
+            let mut wide = if widths.len() > 0 { widths[0] } else if r.x.groups < WIDEST { r.x.groups } else { WIDEST };
+            let mut from = at;
+            if r.x.end == End::Whole && r.x.every == 0 {
+                for k in 0..widths.len() {
+                    let w = place(&widths, k);
+                    if w > 0 && r.x.groups % w == 0 {
+                        wide = w;
+                        break;
+                    }
+                    let skip = later(&r.b, &how, &r.x.ends, r.x.groups, w);
+                    if skip == 0 {
+                        continue;
+                    }
+                    for _ in 0..skip {
+                        from = from.saturating_add(if at8(d, from) == 255 { 2 } else { 1 }); // so many bytes later, counted as they are
+                    }
+                    loosen(d, from, n, &mut r.b);
+                    read(&r.b, 0, &how, most(r.b.m, g.many), &mut r.x);
+                    if r.x.end != End::Whole {
+                        return None;
+                    }
+                    wide = w;
+                    break;
+                }
+            }
+            let groups = r.x.groups;
+            let back = |k: usize| from.saturating_sub(tables[t[k]].at);
+            let (first, others, first2, others2) = (back(0), back(1), back(2), back(3));
+            let w = Way { every: r.x.every, spare: r.x.spare, first, others, first2, others2 };
+            let raw = same(d, from, kind, &w, &r.x.x, groups)?;
+            let steps = lists_of(d, &g, wide, groups, &r.x.x, from, if have > 0 { tables[0].at } else { 0 });
+            return Some(Picture { at: from, raw, kind, groups, across: wide, way: w, passes: Vec::new(), cut: 0, cut2: 0, steps });
+        }
+    }
+    None
+}

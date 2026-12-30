@@ -1,0 +1,141 @@
+-- The tables of codes as they stand in a block. Everything takes the same steps as src/tables.rt.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.bzip.specs.Bits use bit, bits, put
+from Rattle.bzip.types use bits-Bits as Bits, codes-Tables as Tables, tables-Codes as Codes, tables-Lens as Lens
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The numbers below k.
+unfoldable pub below : ℕ → List ℕ
+below zero = []
+below (suc k) = below k ++ [ k ]
+
+abbrev pub in_order : List ℕ
+in_order = [ 0, 1, 2, 3, 4, 5 ]
+
+unfoldable pub shifted : ℕ → List ℕ → ℕ → List ℕ
+shifted zero list j = list
+shifted (suc i) list j = set (shifted i list j) (j - i) (get (shifted i list j) (j - 1 - i))
+
+unfoldable pub first : List ℕ → ℕ → List ℕ × ℕ
+first list j = (set (shifted j list j) 0 (get list j), get list j)
+
+-- ---- reading
+
+unfoldable pub ones : ℕ → List ℕ → ℕ → ℕ → ℕ
+ones zero l at j = j
+ones (suc k) l at j = cond (bit l (at + j)) (ones k l at (j + 1)) j
+
+unfoldable pub picks : ℕ → List ℕ → ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ × ℕ)
+picks zero l many list out at = Some (out, at)
+picks (suc k) l many list out at =
+    cond (leb many (ones many l at 0)) None (picks k l many (first list (ones many l at 0)).0 (out ++ [ (first list (ones many l at 0)).1 ]) (at + ones many l at 0 + 1))
+
+unfoldable pub no_length : ℕ → Bool
+no_length n = ltb n 1 || ltb 20 n
+
+unfoldable pub measured : List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+measured l at n = cond (no_length n || leb (length l * 8) at) None (Some (n, at + 1))
+
+unfoldable pub longer : List ℕ → ℕ → ℕ → ℕ
+longer l at n = cond (bit l (at + 1)) (n - 1) (n + 1)
+
+unfoldable pub length_of : ℕ → List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+length_of zero l at n = measured l at n
+length_of (suc k) l at n =
+    cond (leb (length l * 8) at || not (bit l at)) (measured l at n) (cond (no_length (longer l at n)) None (length_of k l (at + 2) (longer l at n)))
+
+unfoldable pub lined : ℕ → List ℕ → Lens → ℕ → ℕ → ℕ → Option Lens
+lined zero l w t v n = cond (ltb (length l * 8) w.at) None (Some w)
+lined (suc k) l w t v n =
+    elim (length_of (length l * 8) l w.at n) [ None ↦ None | Some x ↦ lined k l (record { lens = set w.lens (t * 258 + v) x.0; at = x.1 }) t (v + 1) x.0 ]
+
+unfoldable pub line : List ℕ → Lens → ℕ → ℕ → Option Lens
+line l w t alpha = lined alpha l (record { lens = w.lens; at = w.at + 5 }) t 0 (bits 5 l w.at)
+
+abbrev pub from_bit : ℕ → Lens
+from_bit at = record { lens = replicate 1548 0; at = at }
+
+unfoldable pub lines : ℕ → List ℕ → ℕ → ℕ → Lens → Option Lens
+lines zero l t alpha w = Some w
+lines (suc k) l t alpha w = elim (line l w t alpha) [ None ↦ None | Some x ↦ lines k l (t + 1) alpha x ]
+
+abbrev pub tabled : ℕ → List ℕ → Option Lens → Option Tables
+tabled many picked w = elim w [ None ↦ None | Some x ↦ Some (record { many = many; lens = x.lens; picks = picked }) ]
+
+unfoldable pub read_at : List ℕ → ℕ → ℕ → ℕ → ℕ → Option Tables
+read_at l at alpha many spans =
+    cond ((ltb many 2 || ltb 6 many) || (ltb spans 1 || ltb 18002 spans)) None
+      (elim (picks spans l many in_order [] (at + 18)) [ None ↦ None | Some x ↦ tabled many x.0 (lines many l 0 alpha (from_bit x.1)) ])
+
+unfoldable pub read : List ℕ → ℕ → ℕ → Option Tables
+read l from alpha =
+    cond (leb 72057594037927936 (length l) || ltb (length l) from) None (read_at l (from * 8) alpha (bits 3 l (from * 8)) (bits 15 l (from * 8 + 3)))
+
+-- ---- writing
+
+unfoldable pub times : ℕ → Bits → ℕ → ℕ → Bits
+times zero b k v = b
+times (suc n) b k v = put (times n b k v) k v
+
+unfoldable pub place_of : ℕ → List ℕ → ℕ → ℕ → ℕ
+place_of zero list j t = j
+place_of (suc k) list j t = cond (eqb (get list j) t) j (place_of k list (j + 1) t)
+
+unfoldable pub put_picks : Bits → List ℕ → List ℕ → Bits
+put_picks b list [] = b
+put_picks b list (t ∷ l) = put_picks (put (times (place_of 5 list 0 t) b 1 1) 1 0) (first list (place_of 5 list 0 t)).0 l
+
+-- From one length to the next.
+unfoldable pub put_next : Bits → ℕ → ℕ → Bits
+put_next b n x = put (times (n - x) (times (x - n) b 2 2) 2 3) 1 0
+
+-- The lengths of the first k symbols.
+unfoldable pub put_first : ℕ → Bits → List ℕ → ℕ → Bits
+put_first zero b lens from = put b 5 (get lens from)
+put_first (suc k) b lens from = put_next (put_first k b lens from) (cond (eqb k 0) (get lens from) (get lens (from + (k - 1)))) (get lens (from + k))
+
+unfoldable pub put_lengths : Bits → List ℕ → ℕ → ℕ → Bits
+put_lengths b lens from alpha = put_first alpha b lens from
+
+unfoldable pub put_each : ℕ → Bits → List ℕ → ℕ → Bits
+put_each zero b lens alpha = b
+put_each (suc k) b lens alpha = put_lengths (put_each k b lens alpha) lens (k * 258) alpha
+
+unfoldable pub put_tables : Bits → Tables → ℕ → Bits
+put_tables b t alpha = put_each t.many (put_picks (put (put b 3 t.many) 15 (length t.picks % 32768)) in_order t.picks) t.lens alpha
+
+-- ---- codes
+
+unfoldable pub leveled : ℕ → Codes → List ℕ → ℕ → ℕ → Codes
+leveled zero w lens from n = w
+leveled (suc v) w lens from n =
+    cond (eqb (get lens (from + v)) n)
+      (record { code = set (leveled v w lens from n).code v (leveled v w lens from n).c; c = ((leveled v w lens from n).c + 1) % 4294967296; fits = (leveled v w lens from n).fits && ltb (leveled v w lens from n).c (2 ^ n) })
+      (leveled v w lens from n)
+
+unfoldable pub level : Codes → List ℕ → ℕ → ℕ → ℕ → Codes
+level w lens from alpha n = record (leveled alpha w lens from n) { c = (leveled alpha w lens from n).c * 2 % 4294967296 }
+
+unfoldable pub levels : ℕ → List ℕ → ℕ → ℕ → Codes
+levels zero lens from alpha = record { code = replicate alpha 0; c = 0; fits = true }
+levels (suc k) lens from alpha = level (levels k lens from alpha) lens from alpha (k + 1)
+
+unfoldable pub codes : List ℕ → ℕ → ℕ → Codes
+codes lens from alpha = levels 20 lens from alpha
+
+unfoldable pub fill : ℕ → List ℕ → List ℕ → ℕ → List ℕ → List ℕ
+fill zero all lens from code = all
+fill (suc v) all lens from code = set (fill v all lens from code) (from + v) (get code v % 134217728 * 32 + get lens (from + v) % 32)
+
+abbrev pub filled : List ℕ × Bool → List ℕ → ℕ → ℕ → Codes → List ℕ × Bool
+filled x lens from alpha w = (fill alpha x.0 lens from w.code, x.1 && w.fits)
+
+unfoldable pub all_codes : ℕ → Tables → ℕ → List ℕ × Bool
+all_codes zero t alpha = (replicate 1548 0, true)
+all_codes (suc k) t alpha = filled (all_codes k t alpha) t.lens (k * 258) alpha (codes t.lens (k * 258) alpha)

@@ -2,66 +2,11 @@
 #![total]
 
 //! Rows of bits, such as pages in black and white: `prototype/fast/bitcm.h`. What a bit is depends on the bits around it, beside it and in
-//! the rows above. Seven neighborhoods each keep a chance for every pattern seen in them, and weights that the eight nearest bits choose
-//! mix them. Where all is plain around a byte, one bit says whether it is plain as well.
+//! the rows above, as `around` says. Where all is plain around a byte, one bit says whether it is plain as well.
 
-mod curves;
-
-use curves::SQUASH;
+use around::{is_plain, view, Around, Look};
+use lists::{at16, at8, put16};
 use steps::{make, Maker, Writer};
-use std::num::casts::FloatCast;
-use std::num::MaybeNan;
-
-ghost { from native.List use replicate };
-
-/// For each neighborhood, the bits that it has in the byte's own row and the nine above. Bit 15 is the column of the bit to come, and
-/// bit 16 the one before.
-pub const MASKS: [u32; 70] = [
-    0x3f0000, 0x1ff800, 0, 0, 0, 0, 0, 0, 0, 0,
-    0x030000, 0x03e000, 0x03e000, 0x03e000, 0x03e000, 0x01c000, 0, 0, 0, 0,
-    0x010000, 0x01c000, 0x01c000, 0x018000, 0, 0, 0, 0, 0, 0,
-    0xff0000, 0x7fff00, 0x07f000, 0, 0, 0, 0, 0, 0, 0,
-    0x0f0000, 0x0ff800, 0x07f000, 0x07f000, 0x07f000, 0x07f000, 0x07f000, 0x03e000, 0x01c000, 0,
-    0x0f0000, 0x018000, 0, 0, 0, 0, 0, 0, 0, 0,
-    0x3f0000, 0x1ffc00, 0x1ffc00, 0x1ffc00, 0x0ff800, 0x07f000, 0x008000, 0, 0, 0,
-];
-
-/// Odd numbers that stir a pattern's rows together.
-pub const STIRS: [u32; 10] = [
-    0x9E3779B1, 0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F, 0x165667B1, 0xD6E8FEB9, 0xA0761D65, 0xE7037ED1, 0x8EBC6AF1, 0x589965CD,
-];
-
-/// How far a chance moves that was used so often, of 32768.
-pub const RATES: [u32; 31] = [
-    20480, 12603, 9102, 7123, 5851, 4964, 4311, 3810, 3413, 3091, 2824, 2600, 2409, 2244, 2100, 1973, 1861, 1761, 1671, 1590, 1517, 1449,
-    1388, 1332, 1280, 1231, 1187, 1145, 1107, 1070, 1036,
-];
-
-// ---- floats
-
-/// The float that has these bits. They are named by their bits, so that nothing is left to how a decimal is read.
-fn float(bits: u32) -> MaybeNan<f32>
-    ensures { result ≡ specs.float bits }
-{
-    MaybeNan::<f32>::new(f32::from_bits(bits))
-}
-
-/// The float next to d.
-fn whole(d: i64) -> MaybeNan<f32>
-    ensures { result ≡ specs.whole d }
-{
-    FloatCast::cast(d)
-}
-
-/// About how many times as likely a 1 is as a 0, as a power of 2: o is the chance, of 65536. A float's bits are nearly its logarithm.
-fn pull(o: u32) -> MaybeNan<f32>
-    requires { o < 65536 }
-    ensures { result ≡ specs.pull o }
-{
-    let a = ((2 * o + 1) as f32).to_bits() as i64;
-    let b = ((131071 - 2 * o) as f32).to_bits() as i64;
-    whole(a - b) * float(0x34000000) // 2^-23
-}
 
 // ---- what is around a bit
 
@@ -72,7 +17,7 @@ fn seen(out: &[u8], back: usize, m: usize) -> u64
     ensures range { result < 256 }
 {
     let at = out.len() + m;
-    if at < back { 0 } else { out[at - back] as u64 }
+    if at < back { 0 } else { at8(out, at - back) as u64 }
 }
 
 /// Five bytes from there on.
@@ -92,156 +37,17 @@ fn beside(out: &[u8]) -> u32
 }
 
 /// The nine rows above, each from 16 bits before the byte's column to 23 after its start.
-fn above(out: &[u8], l: usize) -> Vec<u64>
+fn above(out: &[u8], l: usize) -> [u64; 9]
     requires { (8 ≤ l) × (l ≤ 1024) }
-    ensures value { result ≡ specs.above out.now l }
-    ensures length { length result ≡ 9 }
+    ensures { result ≡ specs.above out.now l }
 {
-    vec![
+    [
         row(out, l + 2), row(out, l * 2 + 2), row(out, l * 3 + 2), row(out, l * 4 + 2), row(out, l * 5 + 2), row(out, l * 6 + 2),
         row(out, l * 7 + 2), row(out, l * 8 + 2), row(out, l * 9 + 2),
     ]
 }
 
-/// Whether all is plain around a byte: like the bit before it.
-fn is_plain(bits: u32, above: &[u64]) -> bool
-    requires { length above.now ≡ 9 }
-    ensures { result ≡ specs.is_plain bits above.now }
-{
-    if bits % 2 == 1 {
-        bits % 64 == 63 && above[0] / 4096 % 65536 == 65535 && above[1] / 16384 % 4096 == 4095
-    } else {
-        bits % 64 == 0 && above[0] / 4096 % 65536 == 0 && above[1] / 16384 % 4096 == 0
-    }
-}
-
-/// Row r above, moved so that the next bit's column is where the masks want it.
-fn moved(above: &[u64], r: usize, k: u32) -> u32
-    requires { (r < length above.now) × (k < 8) }
-    ensures { result ≡ specs.moved above.now r k }
-{
-    ((above[r] >> (8 - k)) % (1 << 32)) as u32
-}
-
-/// The rows where the next bit is the k-th of its byte.
-fn view(bits: u32, above: &[u64], k: u32) -> Vec<u32>
-    requires { (length above.now ≡ 9) × (k < 8) × (bits < 65536) }
-    ensures value { result ≡ specs.view bits above.now k }
-    ensures length { length result ≡ 10 }
-{
-    vec![
-        bits * 65536, moved(above, 0, k), moved(above, 1, k), moved(above, 2, k), moved(above, 3, k), moved(above, 4, k), moved(above, 5, k),
-        moved(above, 6, k), moved(above, 7, k), moved(above, 8, k),
-    ]
-}
-
-/// Where the pattern of neighborhood j is among its chances.
-fn place(v: &[u32], j: usize) -> u16
-    requires { (length v.now ≡ 10) × (j < 7) }
-    ensures { result ≡ specs.place v.now j }
-{
-    let mut h: u32 = 0;
-    for r in 0..10 {
-        h = h.wrapping_add((v[r] & MASKS[j * 10 + r]).wrapping_mul(STIRS[r]));
-    }
-    (h >> 16) as u16
-}
-
-fn places(v: &[u32]) -> Vec<u16>
-    requires { length v.now ≡ 10 }
-    ensures value { result ≡ specs.places v.now }
-    ensures length { length result ≡ 7 }
-{
-    vec![place(v, 0), place(v, 1), place(v, 2), place(v, 3), place(v, 4), place(v, 5), place(v, 6)]
-}
-
-/// The eight nearest bits.
-fn near(v: &[u32]) -> u8
-    requires { length v.now ≡ 10 }
-    ensures { result ≡ specs.near v.now }
-{
-    (v[0] / 65536 % 8 + v[1] / 8192 % 16 * 8 + v[2] / 32768 % 2 * 128) as u8
-}
-
-// ---- the chance of a bit
-
-/// What neighborhood j says, times its weight.
-fn term(t: &[u32], w: &[MaybeNan<f32>], at: &[u16], near: u8, j: usize) -> MaybeNan<f32>
-    requires { (length t.now ≡ 458752) × (length w.now ≡ 2048) × (length at.now ≡ 7) × (j < 7) }
-    ensures { result ≡ specs.term t.now w.now at.now near j }
-{
-    w[near as usize * 8 + j] * pull(t[j * 65536 + at[j] as usize] / 65536)
-}
-
-/// x, but within 2047 of 0, as a place in the table.
-fn bound(x: i32) -> usize
-    ensures value { result ≡ specs.bound x }
-    ensures range { result < 4096 }
-{
-    if x > 2047 {
-        4095
-    } else if x < -2047 {
-        1
-    } else {
-        (x + 2048) as usize
-    }
-}
-
-fn mixed(t: &[u32], w: &[MaybeNan<f32>], at: &[u16], near: u8) -> u32
-    requires { (length t.now ≡ 458752) × (length w.now ≡ 2048) × (length at.now ≡ 7) }
-    ensures value { result ≡ specs.mixed t.now w.now at.now near }
-    ensures below { result < 4096 }
-{
-    // in this order, since a sum of floats depends on it
-    let a = (term(t, w, at, near, 0) + term(t, w, at, near, 4)) + (term(t, w, at, near, 2) + term(t, w, at, near, 6));
-    let b = (term(t, w, at, near, 1) + term(t, w, at, near, 5)) + (term(t, w, at, near, 3) + w[near as usize * 8 + 7] * float(0x3e800000)); // 0.25
-    let p = SQUASH[bound(FloatCast::cast((a + b) * float(0x43317218)))]; // 177.44568, 256 ln 2
-    if p < 1 {
-        1
-    } else if p > 4095 {
-        4095
-    } else {
-        p as u32
-    }
-}
-
-// ---- what a bit teaches
-
-/// A chance and how often it was used, after a bit.
-fn nudged(v: u32, bit: bool) -> u32
-    ensures { result ≡ specs.nudged v bit }
-{
-    let used = v % 65536;
-    let used = if used > 30 { 30 } else { used };
-    let o = (v / 65536) as i64;
-    let o = o + (((if bit { 65535 } else { 0 }) - o) * RATES[used as usize] as i64 + 16384 >> 15);
-    let o = if o < 40 { 40 } else if o > 65495 { 65495 } else { o as u32 };
-    o * 65536 + if used < 30 { used + 1 } else { 30 }
-}
-
-/// Teaches the chances that foretold a bit, and the weights: e is how far off they were.
-fn teach(t: &mut Vec<u32>, w: &mut Vec<MaybeNan<f32>>, at: &[u16], near: u8, bit: bool, e: MaybeNan<f32>)
-    requires { (length t.old ≡ 458752) × (length w.old ≡ 2048) × (length at.now ≡ 7) }
-    ensures chances { t.new ≡ specs.chances t.old at.now bit 7 }
-    ensures weights { w.new ≡ specs.last_weight (specs.weights t.old w.old at.now near bit e 7) near e }
-{
-    let base = near as usize * 8;
-    for j in 0..7 {
-        let spot = j * 65536 + at[j] as usize;
-        let v = t[spot];
-        w[base + j] = pull(v / 65536).mul_add(e, w[base + j]);
-        t[spot] = nudged(v, bit);
-    }
-    w[base + 7] = float(0x3e800000).mul_add(e, w[base + 7]);
-}
-
-/// How far off a chance was, times how fast the weights learn.
-fn error(p: u32, bit: bool) -> MaybeNan<f32>
-    requires { p < 4096 }
-    ensures { result ≡ specs.error p bit }
-{
-    whole((if bit { 4096 } else { 0 }) - p as i64) * float(0x35b5b452) // 0.008 ln 2 / 4096
-}
+// ---- plain bytes
 
 /// The chance that a byte in plain surroundings is plain too.
 fn eased(s: u16, bit: bool) -> u16
@@ -265,18 +71,16 @@ pub struct Rows {
     pub l: usize,                 // how long a row is
     pub left: u64,                // bytes to come
     pub out: Vec<u8>,
-    pub t: Vec<u32>,              // the chances
-    pub w: Vec<MaybeNan<f32>>,    // the weights
+    pub m: Around,
     pub plain: Vec<u16>,          // the chances that plain goes on, for 0 and for 1
     pub bits: u32,                // the 16 bits before the next one
-    pub above: Vec<u64>,
+    pub above: [u64; 9],
     pub ask: bool,                // whether the next bit says that the byte is plain, and k = 0
     pub k: u32,                   // how many bits of the byte are there
-    pub at: Vec<u16>,             // where the chances are for the next bit
-    pub near: u8,
+    pub look: Look,
     pub p: u32,
     ghost long: { (8 ≤ l) × (l ≤ 1024) × (left ≤ 1152921504606846976) × (k < 8) × (bits < 65536) },
-    ghost sized: { (length t ≡ 458752) × (length w ≡ 2048) × (length plain ≡ 2) × (length above ≡ 9) × (length at ≡ 7) },
+    ghost sized: { length plain ≡ 2 },
 }
 
 impl Rows {
@@ -285,9 +89,8 @@ impl Rows {
         ensures { self.new ≡ specs.looked self.old }
     {
         let v = view(self.bits, &self.above, self.k);
-        self.at = places(&v);
-        self.near = near(&v);
-        self.p = mixed(&self.t, &self.w, &self.at, self.near);
+        self.look = around::look(&self.m, &v);
+        self.p = self.look.p;
     }
 
     /// Finds out what the next byte depends on.
@@ -299,7 +102,7 @@ impl Rows {
         self.k = 0;
         self.ask = is_plain(self.bits, &self.above);
         if self.ask {
-            self.p = chance_of(self.plain[self.bits as usize % 2]);
+            self.p = chance_of(at16(&self.plain, self.bits as usize % 2));
         } else {
             self.look();
         }
@@ -318,13 +121,9 @@ impl Rows {
         requires { (8 ≤ l) × (l ≤ 1024) × (n ≤ 1152921504606846976) }
         ensures { result ≡ specs.start l n }
     {
-        let mut w = vec![float(0x3e2e147b); 2048]; // 0.17
-        for j in 0..256 {
-            w[j * 8 + 7] = float(0);
-        }
         let mut rows = Rows {
-            l, left: n, out: Vec::new(), t: vec![2147483648; 458752], w, plain: vec![60000, 60000], bits: 0,
-            above: vec![0; 9], ask: false, k: 0, at: vec![0; 7], near: 0, p: 0,
+            l, left: n, out: Vec::new(), m: around::fresh(n), plain: vec![60000, 60000], bits: 0, above: [0; 9], ask: false, k: 0,
+            look: around::blind(), p: 0,
         };
         rows.begin();
         rows
@@ -355,7 +154,8 @@ impl Maker for Rows {
     fn learn(&mut self, bit: bool) {
         if self.ask {
             let i = self.bits as usize % 2;
-            self.plain[i] = eased(self.plain[i], bit);
+            let s = eased(at16(&self.plain, i), bit);
+            put16(&mut self.plain, i, s);
             if bit {
                 self.end(if i == 1 { 255 } else { 0 });
             } else {
@@ -363,8 +163,7 @@ impl Maker for Rows {
                 self.look();
             }
         } else {
-            let e = error(if self.p > 4095 { 4095 } else { self.p }, bit);
-            teach(&mut self.t, &mut self.w, &self.at, self.near, bit, e);
+            around::learn(&mut self.m, &self.look, bit);
             self.bits = (self.bits * 2 + if bit { 1 } else { 0 }) % 65536;
             if self.k >= 7 {
                 self.end((self.bits % 256) as u8);

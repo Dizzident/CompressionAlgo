@@ -1,0 +1,180 @@
+//! Path 18 for colors: words of 3 or 4 bytes of which few occur, though they aren't near each other as numbers. Then a pixel is one symbol, not three. And pictures of one byte a pixel that names a color,
+//! in the order of a palette, which may be any. In both, `scaled` finds an order from what is next to each other. The palette isn't needed.
+
+use super::ranked::{different, some, taken, Form, Ranks};
+use super::scaled::{color, scale, Scale};
+use super::window;
+use lists::{at32, at64};
+
+/// So many pixels tell where they begin, at most: 32 runs of 128.
+const RUNS: usize = 32;
+/// From another byte on, so many more words differ, in thousandths.
+const PHASE: usize = 800;
+/// A bit.
+const ONE: u64 = 65536;
+/// So many bytes are worth another order, for colors of one byte.
+const LARGE: usize = 1048576;
+const GLANCE: usize = 65536;
+
+/// The colors of a picture, in the order of their bytes, and in the order of a scale, if that brings neighbors closer.
+pub fn find(d: &[u8]) -> Option<(Ranks, Option<Ranks>)> {
+    let x = taken(d, &places(d)?, true)?;
+    let y = rescaled(&x);
+    Some((x, y))
+}
+
+/// Where words of 3 or 4 bytes begin: from another byte on they are parts of two pixels, and many more of them differ.
+fn places(d: &[u8]) -> Option<Form> {
+    if d.len() < 16384 {
+        return None;
+    }
+    let mut out: Option<Form> = None;
+    let mut least: usize = PHASE;
+    for w in 3..5usize {
+        let mut best: usize = 0;
+        let mut few: usize = usize::MAX;
+        let mut all: usize = 0;
+        let mut looked: usize = 0;
+        for skip in 0..w {
+            let l = some(d, &Form { w, swap: false, order: 0, skip }, RUNS);
+            let n = different(&l).len();
+            all = all.saturating_add(n);
+            if n < few {
+                few = n;
+                best = skip;
+                looked = l.len();
+            }
+        }
+        let share = few.saturating_mul(w - 1).saturating_mul(1000) / all.saturating_sub(few).saturating_add(1);
+        if few <= looked / 2 && share < least {
+            least = share;
+            out = Some(Form { w, swap: false, order: 0, skip: best });
+        }
+    }
+    out
+}
+
+/// The numbers of colors, as another order has them.
+fn moved(t: &[u8], wide: bool, to: &[u32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(t.len());
+    for i in 0..t.len() / if wide { 2 } else { 1 } {
+        let k = at32(to, color(t, wide, i));
+        out.push((k % 256) as u8);
+        if wide {
+            out.push((k / 256 % 256) as u8);
+        }
+    }
+    out
+}
+
+/// And their names.
+fn named(l: &[u64], to: &[u32]) -> Vec<u64> {
+    let mut out: Vec<u64> = vec![0; l.len()];
+    for k in 0..l.len() {
+        let p = at32(to, k) as usize;
+        if p < out.len() {
+            out[p] = l[k];
+        }
+    }
+    out
+}
+
+/// Whether an order brings neighbors closer than any two pixels are, by two bits.
+fn closer(s: &Scale) -> bool {
+    s.any >= s.near.saturating_add(2 * ONE)
+}
+
+/// Colors of 3 or 4 bytes in the order of a scale. Their names take their full width then.
+fn rescaled(x: &Ranks) -> Option<Ranks> {
+    let wide = x.values.len() > 256;
+    let s = scale(&x.inner, wide, x.values.len())?;
+    let names = x.values.len().saturating_mul(x.w) as u64;
+    let saved = s.before.saturating_sub(s.near).saturating_mul(s.pairs) / ONE;
+    if s.near >= 4 * ONE || !closer(&s) || saved <= names.saturating_mul(16) {
+        return None;
+    }
+    Some(Ranks { w: x.w, swap: false, order: 3, head: x.head, count: x.count, values: named(&x.values, &s.to), inner: moved(&x.inner, wide, &s.to) })
+}
+
+/// Whether a stands before b about as often as b before a. In a picture it does, as left and right are alike, but not in text or programs.
+fn even(d: &[u8]) -> bool {
+    let runs: usize = if d.len() > GLANCE { 16 } else { 1 };
+    let run = if d.len() > GLANCE { GLANCE / 16 } else { d.len() };
+    let step = d.len().saturating_sub(run) / if runs > 1 { runs - 1 } else { 1 };
+    let mut pairs: Vec<u32> = vec![0; 65536];
+    let mut same: Vec<u32> = vec![0; 9];
+    for r in 0..runs {
+        let p = window(d, step.saturating_mul(r), run);
+        for i in 1..p.len() {
+            let k = 256 * p[i - 1] as usize + p[i] as usize;
+            if k < pairs.len() {
+                pairs[k] = pairs[k].saturating_add(1);
+            }
+            for lag in 1..9usize {
+                if i >= 8 && p[i] == p[i - lag] {
+                    if lag < same.len() {
+                        same[lag] = same[lag].saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    // of numbers with more bytes, the second or fourth neighbor is the same more often than the next
+    for lag in [2, 3, 4, 8] {
+        if at32(&same, lag) > at32(&same, 1) {
+            return false;
+        }
+    }
+    let mut differ: i64 = 0;
+    let mut all: i64 = 0;
+    let mut count: i64 = 0;
+    for a in 0..256usize {
+        for b in 0..a {
+            let x = at32(&pairs, 256 * a + b) as i64;
+            let y = at32(&pairs, 256 * b + a) as i64;
+            differ = differ.saturating_add((x - y).saturating_mul(x - y));
+            all = all.saturating_add((x + y).saturating_mul(x + y));
+            count = count.saturating_add(x + y);
+        }
+    }
+    // chance alone makes `differ` as large as `count`
+    count >= 512 && differ.saturating_sub(count).saturating_mul(20) <= all.saturating_sub(count).saturating_add(1)
+}
+
+/// Which bytes there are, in order.
+fn bytes(d: &[u8]) -> Vec<u64> {
+    let mut has: Vec<u64> = vec![0; 256];
+    for &b in d {
+        if (b as usize) < has.len() {
+            has[b as usize] = 1;
+        }
+    }
+    let mut out: Vec<u64> = Vec::new();
+    for v in 0..256usize {
+        if at64(&has, v) == 1 {
+            out.push(v as u64);
+        }
+    }
+    out
+}
+
+/// A picture of one byte a pixel, with the names of its colors in an order that suits it.
+pub fn order(d: &[u8]) -> Option<Ranks> {
+    if d.len() < LARGE || !even(d) {
+        return None;
+    }
+    let names = bytes(d);
+    let mut id: Vec<u32> = vec![0; 256];
+    for k in 0..names.len() {
+        let v = at64(&names, k) as usize;
+        if v < id.len() {
+            id[v] = (k % 4294967296) as u32;
+        }
+    }
+    let t = moved(d, false, &id);
+    let s = scale(&t, false, names.len())?;
+    if s.pairs.saturating_mul(64) < d.len() as u64 || !closer(&s) || s.near.saturating_mul(1000) > s.before.saturating_mul(993) {
+        return None;
+    }
+    Some(Ranks { w: 1, swap: false, order: 3, head: 0, count: d.len(), values: named(&names, &s.to), inner: moved(&t, false, &s.to) })
+}

@@ -1,0 +1,366 @@
+//! How well the edges of a frame fit where it is said to be.
+
+use super::counts::{blanks, byte, count, larger, least, many, odd, one_if, over, put_real, real, rest, share, size, spot, times, whole, zeros, Int, Real};
+use super::rows::{begins, cost, differ, off, seam, Rows};
+use std::num::Wrapping as W;
+
+/// What follows the first plane if all rows are equally long.
+#[derive(Clone, Copy, PartialEq, Drop)]
+pub enum More {
+    Halves, // two planes whose rows are half as long
+    Nothing,
+    Pairs, // half as many rows of both colors in turn
+    Three, // two more planes as large
+}
+
+/// The sizes of a frame. With `Halves`, the two planes have as many rows as the first one if `tall` is set, else half as many.
+#[derive(Clone, Copy, Drop)]
+pub struct Shape {
+    pub row: Int, // bytes
+    pub wide: Int,
+    pub tall: bool,
+    pub more: More,
+}
+
+/// How many rows follow those of the first plane.
+pub fn further(q: Shape, high: Int) -> Int {
+    match q.more {
+        More::Nothing => W(0),
+        More::Pairs => over(high + W(1), W(2)),
+        _ => W(2) * high,
+    }
+}
+
+/// A row of both colors in turn: one sample longer than the others if the width is odd.
+pub fn pairs(q: Shape) -> Int {
+    over(over(q.row, q.wide) + W(1), W(2)) * W(2) * q.wide
+}
+
+/// A row of one color where it has half as many samples.
+pub fn half(row: Int, wide: Int) -> Int {
+    over(over(row, wide) + W(1), W(2)) * wide
+}
+
+/// The bytes of a frame whose first plane has so many rows.
+pub fn frame_size(q: Shape, high: Int) -> Int {
+    let first = q.row * high;
+    match q.more {
+        More::Halves => first + W(2) * half(q.row, q.wide) * if q.tall { high } else { over(high + W(1), W(2)) },
+        More::Pairs => first + pairs(q) * further(q, high),
+        _ => first + q.row * further(q, high),
+    }
+}
+
+/// The last row's bytes.
+pub fn last_row(q: Shape) -> Int {
+    match q.more {
+        More::Halves => half(q.row, q.wide),
+        More::Pairs => pairs(q),
+        _ => q.row,
+    }
+}
+
+/// For each of w places from `at` on: how much less like what `away` says, the bytes so much later or earlier, the m bytes behind it are than those before it.
+fn parted(d: &[u8], s: Rows, at: Int, w: Int, away: Int, m: Int) -> Vec<Real> {
+    let from = at - m;
+    let first = begins(d, s, if from.0 > 0 { from } else { W(0) }, 4096);
+    let all = w + W(2) * m;
+    let n = many(d.len());
+    let mut sums = zeros(all + W(1));
+    let mut sum = W(0i64);
+    for i in 0..all.0 {
+        let p = from + W(i);
+        let q = p + away;
+        let v = if p.0 >= 0 && q.0 >= 0 && p + s.wide <= n && q + s.wide <= n {
+            if s.wide.0 == 1 || one_if(odd(p)) == first { differ(d, s, p, q) } else { W(0) }
+        } else {
+            W(48) // nothing is there
+        };
+        sum = sum + cost(v);
+        let k = spot(W(i) + W(1));
+        if k < sums.len() {
+            sums[k] = sum;
+        }
+    }
+    let mut out: Vec<Real> = Vec::new();
+    for i in 0..w.0 {
+        let i = W(i);
+        out.push(count(((whole(&sums, i + W(2) * m) - whole(&sums, i + m)) - (whole(&sums, i + m) - whole(&sums, i))) * s.wide));
+    }
+    out
+}
+
+/// The same for the row above.
+pub fn change(d: &[u8], s: Rows, at: Int, w: Int) -> Vec<Real> {
+    parted(d, s, at, w, W(0) - s.long, least(s.long, W(512)))
+}
+
+pub fn change_at(d: &[u8], s: Rows, at: Int) -> Real {
+    let u = change(d, s, at, W(1));
+    real(&u, W(0))
+}
+
+/// And for what lies so many bytes away.
+pub fn change_from(d: &[u8], s: Rows, at: Int, w: Int, away: Int) -> Vec<Real> {
+    parted(d, s, at, w, away, least(s.long, W(512)))
+}
+
+/// How well rows begin at each column, from how unlike the sample before it each one is, over some rows (`seam`). The differences count `scale` times.
+pub fn sides(s: Rows, e: &[Int], rows: Int, scale: Int) -> Vec<Real> {
+    let (r, dx, w) = (s.long, s.apart, s.wide);
+    let mut f = blanks(r);
+    for c in 0..r.0 {
+        let mut sum = W(0i64); // all bytes of a pixel are unlike those of the one before it
+        for i in 0..over(dx, w).0 {
+            let k = W(c) + W(i) * w;
+            sum = sum + whole(e, if k < r { k } else { k - r });
+        }
+        put_real(&mut f, W(c), count(sum));
+    }
+    // A line down the picture, a window's edge say, may be much sharper than where rows begin, but only there the first row and the last one do so too: so it can't count for more than those
+    let mut side = blanks(r);
+    let top = count(W(40000));
+    for c in 0..r.0 {
+        let c = W(c);
+        let a = if c >= dx { c - dx } else { c - dx + r };
+        let b = if c + dx < r { c + dx } else { c + dx - r };
+        let g = (real(&f, c) - share(1, 2) * (real(&f, a) + real(&f, b))) * count(scale) * count(w) / count(dx);
+        put_real(&mut side, c, if g < top { g } else { top });
+    }
+    // Where the picture has black bars at its sides, rows begin somewhere in them, and not where they end. So all of a flat band is nearly as good as its edges, and the first and the last row tell
+    let flat = count(rows) * count(W(4)) * count(dx) / count(w);
+    for o in 0..over(dx, w).0 {
+        let begin = W(o) * w;
+        for k in 0..over(r - begin + dx - W(1), dx).0 {
+            let c = begin + W(k) * dx;
+            let first = if c >= dx { c - dx } else { c - dx + r };
+            if real(&f, c) > flat || real(&f, first) <= flat {
+                continue; // a band begins with the sample before this one
+            }
+            let mut n = W(1i64);
+            'band: for _ in 0..r.0 {
+                if n * dx < r / W(2) && real(&f, rest(c + n * dx, r)) <= flat {
+                    n = n + W(1);
+                } else {
+                    break;
+                }
+            }
+            if n * dx >= r / W(2) {
+                continue;
+            }
+            let after = rest(c + n * dx, r);
+            let top = share(98, 100) * larger(real(&side, first), real(&side, after));
+            for k in 0..n.0 {
+                let at = rest(c + W(k) * dx, r);
+                let v = larger(real(&side, at), top);
+                put_real(&mut side, at, v);
+            }
+            let v = larger(real(&side, first), top);
+            put_real(&mut side, first, v);
+            let v = larger(real(&side, after), top);
+            put_real(&mut side, after, v);
+        }
+    }
+    side
+}
+
+/// Rows to each side of where something is said to be.
+pub const REACH: i64 = 4;
+
+/// About one frame, if its first plane ends at `low` or later: how good each place is as the end of the plane, as the first row, and as the beginning of a row.
+#[derive(Drop)]
+pub struct Look {
+    pub low: Int,
+    pub high: Int, // the most rows that it may have
+    pub first: Int, // 1 if samples of two bytes begin at odd places after `low`
+    pub top: Vec<Real>,
+    pub end: Vec<Real>,
+    pub side: Vec<Real>,
+}
+
+/// `end` is about where the first plane ends, which has from `low` to `high` rows.
+pub fn look(d: &[u8], s: Rows, end: Int, low: Int, high: Int) -> Look {
+    let r = s.long;
+    let w = W(2) * W(REACH) * r + W(1);
+    let lo = end - W(REACH) * r;
+    let ends = change(d, s, lo, w);
+    let mut tops = change(d, s, lo - (high - W(1)) * r, w + (high - low) * r);
+    for i in 0..tops.len() {
+        if i < tops.len() {
+            tops[i] = count(W(0)) - tops[i];
+        }
+    }
+    let most = if low.0 > 24 { low - W(2) * W(REACH) } else { W(16) };
+    let rows = if most.0 < 800 { most } else { over(most + W(1), W(2)) }; // of a large frame, every other row
+    let step = over(most, rows);
+    let e = seam(d, s, lo - most * r, rows, step);
+    let first = one_if((begins(d, s, end - over(low, W(2)) * r, 4096).0 == 1) != odd(lo));
+    Look { low: lo, high, first, top: tops, end: ends, side: sides(s, &e, rows, step) }
+}
+
+/// How well the plane ends at place i of a look, if it has so many rows.
+pub fn fits(s: Rows, l: &Look, i: Int, rows: Int) -> Real {
+    real(&l.end, i) + real(&l.top, i + (l.high - rows) * s.long) + real(&l.side, rest(i, s.long))
+}
+
+/// Where the plane ends if it fits best, less `low`, and how well.
+pub fn best(s: Rows, l: &Look, rows: Int) -> Option<(Int, Real)> {
+    let mut is: Option<(Int, Real)> = None;
+    let mut top = count(W(-1000000000));
+    let first = rows * s.long - l.low;
+    let up = (l.high - rows) * s.long;
+    let mut c = rest(if first.0 > 0 { first } else { W(0) }, s.long);
+    for i in (if first.0 > 0 { first.0 } else { 0 })..(W(2) * W(REACH) * s.long + W(1)).0 {
+        let i = W(i);
+        let g = real(&l.end, i) + real(&l.top, i + up) + real(&l.side, c);
+        if g > top && (s.wide.0 == 1 || one_if(odd(i)) == l.first) {
+            top = g;
+            is = Some((i, g));
+        }
+        c = c + W(1);
+        if c == s.long {
+            c = W(0);
+        }
+    }
+    is
+}
+
+/// Do rows of r bytes begin at x?
+fn begin_there(d: &[u8], s: Rows, x: Int, r: Int, rows: Int) -> Real {
+    let w = s.apart;
+    let step = if rows.0 < 800 { W(1i64) } else { W(2) };
+    let mut sum = W(0i64);
+    for j in 0..over(rows + step - W(1), step).0 {
+        let p = x + W(j) * step * r;
+        if p + W(3) * w < many(d.len()) && p >= W(2) * w {
+            for i in 0..over(w, s.wide).0 {
+                let i = p + W(i) * s.wide;
+                sum = sum + W(2) * cost(differ(d, s, i, i - w)) - cost(differ(d, s, i - w, i - W(2) * w)) - cost(differ(d, s, i + w, i));
+            }
+        }
+    }
+    share(1, 2) * count(step) * count(sum) * count(s.wide) / count(w)
+}
+
+/// The same; if it is within a black bar, as `sides` says.
+fn side(d: &[u8], s: Rows, x: Int, r: Int, rows: Int) -> Real {
+    let w = s.apart;
+    let is = begin_there(d, s, x, r, rows);
+    let mut left = over(over(r, w), W(4));
+    let mut right = left;
+    for k in 0..32i64 {
+        if left.0 < 1 {
+            break; // how far to each side samples are the same as here, in all rows
+        }
+        let p = x + over(W(k) * rows, W(32)) * r;
+        if p < left * w || p + (right + W(1)) * w > many(d.len()) {
+            return is;
+        }
+        let mut a = W(0i64);
+        'before: for _ in 0..left.0 {
+            if differ(d, s, p, p - (a + W(1)) * w).0 != 0 {
+                break;
+            }
+            a = a + W(1);
+        }
+        let mut b = W(1i64);
+        'behind: for _ in 1..right.0 {
+            if differ(d, s, p, p + b * w).0 != 0 {
+                break;
+            }
+            b = b + W(1);
+        }
+        left = a;
+        right = b;
+    }
+    if left.0 < 1 || left + right >= over(over(r, w), W(2)) {
+        return is;
+    }
+    let part = share(98, 100);
+    larger(is, larger(part * begin_there(d, s, x - left * w, r, rows), part * begin_there(d, s, x + right * w, r, rows)))
+}
+
+/// How well a frame fits at x.
+pub fn check(d: &[u8], s: Rows, q: Shape, x: Int, rows: Int) -> Real {
+    if x.0 < 0 {
+        return count(W(-1000000000));
+    }
+    let r = s.long;
+    let first = change_at(d, s, x + rows * r) - change_at(d, s, x + r) + side(d, s, x + W(2) * r, r, rows - W(4));
+    match q.more {
+        More::Halves => {
+            let c = half(r, s.wide);
+            let high = if q.tall { rows } else { over(rows + W(1), W(2)) };
+            first + side(d, s, x + rows * r + W(2) * c, c, W(2) * high - W(4))
+        }
+        _ => {
+            let more = further(q, rows);
+            if more.0 <= 8 {
+                return first;
+            }
+            let (o, c) = match q.more {
+                More::Pairs => (Rows { long: r, wide: s.wide, apart: W(2) * s.wide, over: s.over }, pairs(q)),
+                _ => (s, r),
+            };
+            first + side(d, o, x + rows * r + W(2) * c, c, more - W(4))
+        }
+    }
+}
+
+/// How foreign the first and the last samples of a frame of so many bytes at x are, compared with those of the row below and of the row above. One sample off, there is one from what lies between.
+pub fn foreign(d: &[u8], s: Rows, q: Shape, x: Int, bytes: Int) -> Int {
+    let last = last_row(q);
+    let n = least(W(64) * s.wide, over(last, W(2)));
+    let e = x + bytes - s.wide;
+    let mut sum = W(0i64);
+    for o in 0..over(n + s.wide - W(1), s.wide).0 {
+        let o = W(o) * s.wide;
+        sum = sum + cost(differ(d, s, x + o, x + o + s.long)) + cost(differ(d, s, e - o, e - o - last));
+    }
+    sum
+}
+
+/// How much the samples of a row differ from those `back` bytes before them, on average: in values of 8 bits.
+pub fn differs(d: &[u8], s: Rows, p: Int, back: Int) -> Real {
+    let r = s.long;
+    let step = s.wide * W(over(r, s.wide * W(512)).0 | 1);
+    if p < r || p + r > many(d.len()) {
+        return count(W(0));
+    }
+    let first = if s.wide.0 == 1 { W(0) } else { off(d, s, p, 64) };
+    let mut sum = W(0i64);
+    let mut c = W(0i64);
+    'row: for k in 0..r.0 {
+        let i = first + W(k) * step;
+        if i + s.wide > r {
+            break;
+        }
+        sum = sum + differ(d, s, p + i, p + i - back);
+        c = c + W(1);
+    }
+    if c.0 > 0 { count(sum) / count(c) } else { count(W(0)) }
+}
+
+/// How many rows at the ends of a frame are sound: those are wildly unlike each other. A single row must be as wild from sample to sample, since the first or last row of a picture may be unlike the others.
+pub fn wild_ends(d: &[u8], s: Rows, x: Int, bytes: Int, rows: Int) -> (Int, Int) {
+    let r = s.long;
+    let mut usual = count(W(0));
+    for j in 1..17i64 {
+        usual = usual + differs(d, s, x + over(W(j) * rows, W(17)) * r, r) / count(W(16));
+    }
+    let wild = larger(count(W(3)) * usual, count(W(48)));
+    let most = over(rows, W(4));
+    let mut a = W(0i64);
+    'top: for _ in 0..most.0 {
+        if differs(d, s, x + (a + W(1)) * r, r) > wild { a = a + W(1) } else { break }
+    }
+    let mut b = W(0i64);
+    'end: for _ in 0..most.0 {
+        if differs(d, s, x + bytes - (b + W(1)) * r, r) > wild { b = b + W(1) } else { break }
+    }
+    if a == most || b == most || ((a + b).0 == 1 && differs(d, s, if a.0 > 0 { x } else { x + bytes - r }, s.apart) < count(W(24))) {
+        (W(0), W(0))
+    } else {
+        (a, b)
+    }
+}

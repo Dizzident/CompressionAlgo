@@ -18,7 +18,7 @@ RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/planes_trial/
 
 
 def build(to):
-    sais = FAST / "lib/libsais"
+    sais = ROOT / "prototype/fast/lib/libsais"  # no commit has it, see prototype/fast/fetch.sh
     subprocess.run(["nice", "cc", "-O1", "-fsanitize=address,undefined", "-march=native", "-ffp-contract=off", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{FAST}", f"-I{sais}/include",
                     "-Wno-unknown-pragmas", "-w", Path(__file__).parent / "bands.c", sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
 

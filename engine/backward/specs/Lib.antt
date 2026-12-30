@@ -1,0 +1,191 @@
+-- Words foretold by how far back they last stood: prototype/fast/back.h.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.backward.types use Backward, Entries, Here, Seek, Words
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use bit_and, bit_xor
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, []
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+-- a + b, but no more than fits.
+abbrev pub on : ℕ → ℕ → ℕ
+on a b = min (a + b) (2 ^ 64 - 1)
+
+unfoldable pub unsought : Seek
+unsought = record { to = 0; key = 0; after = 0; n = 0; miss = 0 }
+
+unfoldable pub nowhere : Here
+nowhere = record { from = 0; hash = 0; gaps = 0; gap = 0; ptr = 0; hit = false; second = false }
+
+unfoldable pub none : Backward
+none =
+    record {
+      words = record { start = []; hash = []; seen = []; mask = 0; shift = 32; count = 0 };
+      entries = record { d = []; check = []; after = []; n = []; miss = []; room = 0; shift = 32 }; one = unsought; two = unsought; near = 0; far = 0;
+      here = nowhere
+    }
+
+unfoldable pub fresh : ℕ → ℕ → Backward
+fresh bits tb =
+    let w = replicate (2 ^ bits) 0 in
+    let t = replicate (2 * 2 ^ tb) 0 in
+    record {
+      words = record { start = w; hash = w; seen = w; mask = 2 ^ bits - 1; shift = 32 - bits; count = 0 };
+      entries = record { d = t; check = t; after = t; n = t; miss = t; room = 2 ^ tb; shift = 32 - tb }; one = unsought; two = unsought; near = 0; far = 0;
+      here = nowhere
+    }
+
+unfoldable pub is_word : ℕ → Bool
+is_word b = (leb 48 b && leb b 57) || ((leb 65 b && leb b 90) || ((leb 97 b && leb b 122) || (ltb 127 b || (eqb b 45 || (eqb b 46 || eqb b 95)))))
+
+unfoldable pub mixed : ℕ → ℕ
+mixed x = let y = x * 11400714819323198485 % 2 ^ 64 in bit_xor y (y / 2 ^ 32) * 15485907386658061715 % 2 ^ 64 / 2 ^ 32
+
+-- ---- which words may begin here
+
+unfoldable pub leads : Entries → ℕ → Bool → ℕ
+leads t key second = on (cond second t.room 0) (key / 2 ^ (t.shift % 64))
+
+unfoldable pub sought : Backward → ℕ → Bool → Seek
+sought m key second =
+    let t = m.entries in
+    let i = leads t key second in
+    let d = get t.d i in
+    let found = eqb (get t.check i) (key % 256) && (ltb 0 d && leb d m.words.count) in
+    record {
+      to = cond found (get m.words.start (bit_and ((m.words.count + 2 ^ 32 - d) % 2 ^ 32) m.words.mask) + 1) 0; key = key; after = get t.after i; n = get t.n i;
+      miss = get t.miss i
+    }
+
+unfoldable pub gap_of : Here → ℕ
+gap_of h = (h.gap + h.gaps % 256 * 256) * 281474976710656
+
+unfoldable pub look : Backward → Backward
+look m =
+    let gap = gap_of m.here in
+    let a = mixed ((bit_xor m.near (gap * 5 % 2 ^ 64) + m.far % 4294967296 * 14029467366897019727 % 2 ^ 64) % 2 ^ 64) in
+    let b = mixed (m.near % 281474976710656 + gap) in record m { one = sought m a false; two = sought m b true }
+
+unfoldable pub alike : ℕ → List ℕ → ℕ → ℕ → Bool
+alike zero buf a b = true
+alike (suc k) buf a b = alike k buf a b && eqb (get buf (on a k)) (get buf (on b k))
+
+unfoldable pub fits : Seek → List ℕ → ℕ → ℕ → Bool
+fits s buf from have = ltb 0 s.to && (ltb s.miss 3 && alike have buf (s.to - 1) (from - 1))
+
+unfoldable pub pick : Backward → List ℕ → ℕ → Backward
+pick m buf end =
+    let h = m.here in
+    let have = cond (ltb 0 h.from) (on end 1 - h.from) 0 in
+    let a = fits m.one buf h.from have in
+    let b = fits m.two buf h.from have in
+    let second = b && (nor a || ltb m.one.n m.two.n) in
+    record m {
+      here =
+        record {
+          from = h.from; hash = h.hash; gaps = h.gaps; gap = h.gap; ptr = cond second (on m.two.to have) (cond a (on m.one.to have) 0); hit = h.hit;
+          second = second
+        }
+    }
+
+-- ---- what a word teaches
+
+unfoldable pub taught : Entries → ℕ → Bool → ℕ → ℕ → Entries
+taught t key second d b =
+    let i = leads t key second in
+    let is = eqb (get t.check i) (key % 256) in
+    let same = is && eqb (get t.d i) d in
+    let n = get t.n i in
+    let miss = get t.miss i in
+    record {
+      d = set t.d i d; check = set t.check i (key % 256); after = set t.after i b; n = set t.n i (cond same (cond (ltb n 7) (n + 1) n) 0);
+      miss = set t.miss i (cond (same || nor is) 0 (cond (ltb miss 15) (miss + 1) miss)); room = t.room; shift = t.shift
+    }
+
+unfoldable pub worded : Words → ℕ → ℕ → Words × ℕ
+worded w hash from =
+    let slot = hash / 2 ^ (w.shift % 64) in
+    let last = get w.seen slot in
+    let far = ((w.count + 2 ^ 32 - last) % 2 ^ 32 + 1) % 2 ^ 32 in
+    let same = ltb 0 last && (leb far w.mask && eqb (get w.hash (bit_and ((last + 2 ^ 32 - 1) % 2 ^ 32) w.mask)) hash) in
+    let me = bit_and w.count w.mask in
+    let next = (w.count + 1) % 2 ^ 32 in
+    (record { start = set w.start me (from % 4294967296); hash = set w.hash me hash; seen = set w.seen slot next; mask = w.mask; shift = w.shift; count = next },
+      cond same (far % 65536) 0)
+
+unfoldable pub done : Backward → ℕ → Backward
+done m b =
+    let w = worded m.words m.here.hash (m.here.from - 1) in
+    let h = m.here in
+    record {
+      words = w.0; entries = taught (taught m.entries m.one.key false w.1 b) m.two.key true w.1 b; one = m.one; two = m.two;
+      near = m.near % 281474976710656 * 65536 + w.1; far = m.far % 281474976710656 * 65536 + m.near / 281474976710656;
+      here = record { from = 0; hash = h.hash; gaps = 0; gap = 0; ptr = h.ptr; hit = h.hit; second = h.second }
+    }
+
+-- ---- byte by byte
+
+-- A word begins at the last byte.
+unfoldable pub opened : Backward → List ℕ → Backward
+opened m buf =
+    let n = cond (eqb m.here.gaps 3 && eqb m.here.ptr 0) (pick (look m) buf (length buf)) m in
+    let h = n.here in
+    record n { here = record { from = length buf; hash = 0; gaps = h.gaps; gap = h.gap; ptr = h.ptr; hit = false; second = h.second } }
+
+unfoldable pub hashed : ℕ → ℕ → ℕ
+hashed hash b = let h = (hash + (b + 1)) % 2 ^ 32 * 2654435761 % 2 ^ 32 in bit_xor h (h / 2 ^ 15)
+
+unfoldable pub rehashed : Backward → ℕ → Backward
+rehashed m b =
+    let h = m.here in
+    record m { here = record { from = h.from; hash = hashed h.hash b; gaps = h.gaps; gap = h.gap; ptr = h.ptr; hit = h.hit; second = h.second } }
+
+unfoldable pub followed : Backward → List ℕ → ℕ → Backward
+followed m buf b =
+    let h = m.here in
+    cond (ltb 0 h.ptr)
+      (cond (eqb (get buf (h.ptr - 1)) b)
+        (record m { here = record { from = h.from; hash = h.hash; gaps = h.gaps; gap = h.gap; ptr = on h.ptr 1; hit = true; second = h.second } })
+        (pick m buf (length buf))) m
+
+unfoldable pub inside : Backward → List ℕ → ℕ → Backward
+inside m buf b = followed (rehashed (cond (eqb m.here.from 0) (opened m buf) m) b) buf b
+
+unfoldable pub gapped : Backward → ℕ → ℕ → Backward
+gapped m b ptr =
+    let h = m.here in
+    record m {
+      here = record { from = h.from; hash = h.hash; gaps = cond (ltb h.gaps 3) (h.gaps + 1) h.gaps; gap = b; ptr = ptr; hit = false; second = h.second }
+    }
+
+unfoldable pub between : Backward → List ℕ → ℕ → Backward
+between m buf b =
+    let n = cond (ltb 0 m.here.from) (done m b) m in
+    let h = n.here in
+    let again = ltb 0 h.gaps && eqb h.gap b in
+    cond (again && eqb (cond (ltb h.gaps 3) (h.gaps + 1) h.gaps) 3) (gapped n b 0) (pick (look (gapped n b h.ptr)) buf (length buf))
+
+unfoldable pub seen : Backward → List ℕ → ℕ → Backward
+seen m buf b = cond (is_word b) (inside m buf b) (between m buf b)
+
+unfoldable pub begin : Backward → Backward
+begin m =
+    let h = m.here in
+    record m {
+      here = record { from = 0; hash = h.hash; gaps = 0; gap = h.gap; ptr = 0; hit = false; second = h.second };
+      one = record { to = 0; key = m.one.key; after = m.one.after; n = m.one.n; miss = m.one.miss };
+      two = record { to = 0; key = m.two.key; after = m.two.after; n = m.two.n; miss = m.two.miss }
+    }
+
+unfoldable pub next : Backward → List ℕ → ℕ
+next m buf =
+    let h = m.here in
+    let s = cond h.second m.two m.one in
+    let c = get buf (h.ptr - 1) in
+    let b = cond (is_word c) c s.after in
+    let sure = cond h.second 16 0 + s.n % 8 * 2 + cond h.hit 1 0 in cond (eqb h.ptr 0) 0 (cond (eqb b 0 && eqb sure 0) 0 (b + 256 + sure * 512))

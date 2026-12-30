@@ -7,15 +7,20 @@
 mod automaton;
 
 use automaton::mixed;
-use digits::Digits;
+use backward::Backward;
+use followed::Followed;
 use lists::{at16, at32, at64, at8, put16, put32, put64};
+use nearby::Nearby;
 use relations::Relations;
+use ruled::Ruled;
 
 pub const TEXT: usize = 0;
 pub const EVEN: usize = 1;
 pub const TABLES: usize = 2;
 pub const CODE: usize = 3;
 pub const ROWS: usize = 4;
+pub const PIXELS: usize = 5; // pictures of a byte for each pixel, and of more
+pub const COLORS: usize = 6;
 
 /// Of text: hashes and kinds of the last bytes.
 #[derive(Clone, Copy)]
@@ -53,6 +58,18 @@ pub struct Marks {
     pub into: u32,
 }
 
+/// What else foretells bytes of a text, each if the packer says so: words by their distances, numbers that are near to the last ones, and what came
+/// after the same values.
+#[derive(Drop, Clone)]
+pub struct Others {
+    pub backs: bool,
+    pub back: Backward,
+    pub nears: bool,
+    pub near: Nearby,
+    pub repeats: bool,
+    pub followed: Followed,
+}
+
 #[derive(Drop, Clone)]
 pub struct Past {
     pub c4: u32, // the last 8 bytes
@@ -65,19 +82,29 @@ pub struct Past {
     pub alike: Vec<u8>, // how often, of late, a byte was the same as the one 64 before, 63, .. 1
     pub steps: Vec<u16>, // the length of the records in each block of 4096 bytes
     pub counts: bool, // are numbers foretold?
-    pub digits: Digits,
+    pub sums: Ruled,
     pub relates: bool, // and fields, by relations?
     pub relations: Relations,
+    pub others: Others,
+    pub wide: u32, // of a picture: the bytes of a row, and of a pixel
+    pub pixel: u32,
 }
 
-pub fn nothing() -> Past
-    ensures { result ≡ specs.nothing }
+pub fn silent() -> Others
+    ensures { result ≡ specs.silent }
+{
+    Others { backs: false, back: backward::none(), nears: false, near: nearby::none(), repeats: false, followed: followed::none() }
+}
+
+/// Before the first byte. `wide` and `pixel` are for pictures.
+pub fn nothing(wide: u32, pixel: u32) -> Past
+    ensures { result ≡ specs.nothing wide pixel }
 {
     Past {
         c4: 0, c8: 0, signs: Signs { word: 0, before: 0, number: 0, kinds: 0, shape: 0, field: 0, marks: 0 },
         lines: Lines { began: 0, above: 0, cur: 0, field: 0, count: vec![0; 2], whole: vec![0; 512], at: vec![0; 512] }, after: vec![0; 65536],
         marks: Marks { form: 0, zeros: 0, twice: 0, word: 0, state: 0, step: 0, into: 0 }, beat: 4, alike: vec![0; 64], steps: Vec::new(),
-        counts: false, digits: digits::fresh(), relates: false, relations: relations::none(),
+        counts: false, sums: ruled::fresh(), relates: false, relations: relations::none(), others: silent(), wide, pixel,
     }
 }
 
@@ -259,6 +286,21 @@ fn noted(m: Marks, steps: &[u16], end: usize, b: u8, four: u32) -> Marks
     }
 }
 
+/// The others hear of byte b, the last one of `buf`.
+fn heard(o: &mut Others, buf: &[u8], b: u8)
+    ensures { o.new ≡ specs.heard o.old buf.now b }
+{
+    if o.nears {
+        nearby::seen(&mut o.near, b);
+    }
+    if o.backs {
+        backward::seen(&mut o.back, buf, b);
+    }
+    if o.repeats {
+        followed::seen(&mut o.followed, b);
+    }
+}
+
 /// Byte b came, the last one of `buf`.
 pub fn seen(y: &mut Past, buf: &[u8], b: u8, list: usize)
     ensures { y.new ≡ specs.seen y.old buf.now b list }
@@ -267,6 +309,9 @@ pub fn seen(y: &mut Past, buf: &[u8], b: u8, list: usize)
     let two = (y.c4 % 65536) as usize;
     y.c8 = y.c8 % 16777216 * 256 + four;
     y.c4 = y.c4 % 16777216 * 256 + b as u32;
+    if list >= PIXELS {
+        return;
+    }
     if list != TEXT {
         if buf.len() >= 65 {
             y.alike = faded(&y.alike, buf, b);
@@ -282,22 +327,37 @@ pub fn seen(y: &mut Past, buf: &[u8], b: u8, list: usize)
     }
     y.signs = read(y.signs, b);
     if y.counts {
-        digits::seen(&mut y.digits, b, y.c4);
+        ruled::seen(&mut y.sums, b, y.c4);
     }
     if y.relates {
         relations::seen(&mut y.relations, buf, b);
     }
+    heard(&mut y.others, buf, b);
 }
 
 // ---- before the next byte
 
-/// What each context has besides the last bytes, what the remembered bytes are relative to, and what else selects weights.
+/// What is told of the next byte of a text, each as an entry of the remembered bytes, or 0; but `back` is 256 more than the byte by distances, and
+/// above it how sure that is.
+#[derive(Clone, Copy)]
+pub struct Tells {
+    pub sum: u32,
+    pub back: u32,
+    pub after0: u32, // what came after the same values, where the words of the line are read as just words, and by the words themselves
+    pub after1: u32,
+}
+
+/// What the contexts go by, what each has besides, what the remembered bytes are relative to, and what else selects weights.
 #[derive(Drop)]
 pub struct Looks {
+    pub c4: u32, // the last eight bytes, or of a picture the eight nearest ones
+    pub c8: u32,
     pub f: [u32; 12],
     pub rel: [u8; 8],
     pub told: u32, // the digit foretold, as an entry, or 0
-    pub field: u32, // the byte foretold by relations
+    pub field: u32, // the byte foretold by relations or distances
+    pub after0: u32,
+    pub after1: u32,
     pub by1: u32,
     pub by2: u32,
 }
@@ -309,19 +369,42 @@ fn entry(e: u32) -> u32
     if e > 0 { e % 256 + (64 + e / 256 % 32 * 2) * 65536 } else { 0 }
 }
 
-/// Before the byte that comes after `buf`.
-pub fn looks(y: &Past, buf: &[u8], list: usize) -> Looks
-    ensures { result ≡ specs.looks y.now buf.now list }
+/// What is told of the byte that comes after `buf`.
+pub fn tells(y: &Past, buf: &[u8], list: usize) -> Tells
+    ensures { result ≡ specs.tells y.now buf.now list }
+{
+    if list != TEXT {
+        return Tells { sum: 0, back: 0, after0: 0, after1: 0 };
+    }
+    Tells {
+        sum: entry(ruled::next(&y.sums)), back: if y.others.backs { backward::next(&y.others.back, buf) } else { 0 }, after0: y.others.followed.say0,
+        after1: y.others.followed.say1,
+    }
+}
+
+/// Before the byte that comes after `buf`, of which this is told.
+pub fn looks(y: &Past, buf: &[u8], list: usize, t: &Tells) -> Looks
+    ensures { result ≡ specs.looks y.now buf.now list t.now }
 {
     if list == TEXT {
-        looks_at_text(y, buf)
+        looks_at_text(y, buf, t)
+    } else if list >= PIXELS {
+        looks_around(y, buf, list)
     } else {
         looks_at_rows(y, buf, list)
     }
 }
 
-fn looks_at_text(y: &Past, buf: &[u8]) -> Looks
-    ensures { result ≡ specs.looks_at_text y.now buf.now }
+/// What place 2 has besides the last byte: the letters so far; or if a number is near, what is known of that, with the last byte taken off again.
+fn letters(y: &Past) -> u32
+    ensures { result ≡ specs.letters y.now }
+{
+    let two = y.others.near.two;
+    if two > 0 { join(two, 1).wrapping_add(0x3000000).wrapping_sub((y.c4 % 256).wrapping_mul(1700412685)) } else { y.signs.word.wrapping_add(3) }
+}
+
+fn looks_at_text(y: &Past, buf: &[u8], t: &Tells) -> Looks
+    ensures { result ≡ specs.looks_at_text y.now buf.now t.now }
 {
     let s = y.signs;
     let field = y.lines.field % 256;
@@ -340,13 +423,16 @@ fn looks_at_text(y: &Past, buf: &[u8]) -> Looks
     let whole = if had { at32(&y.lines.whole, above) } else { 0 };
     let two = at16(&y.after, (y.c4 % 65536) as usize) as u32 + 0x20000;
     let related = if y.relates { relations::next(&y.relations, buf) } else { 0 };
+    let one = y.others.near.one;
     Looks {
+        c4: y.c4, c8: y.c8,
         f: [
-            join(s.word, s.before).wrapping_add(5), s.number, s.word.wrapping_add(3), join(whole, s.field).wrapping_add(17), s.shape.wrapping_add(s.field),
-            join(s.marks, s.word).wrapping_add(21), a as u32 * 256 + next as u32 + 0x280000, 0, same as u32 + 0x70000 + field * 256,
+            join(s.word, s.before).wrapping_add(5), s.number, letters(y), join(whole, s.field).wrapping_add(17), s.shape.wrapping_add(s.field),
+            join(s.marks, s.word).wrapping_add(21), a as u32 * 256 + next as u32 + 0x280000, 0,
+            if one > 0 { join(one, 0).wrapping_add(0x3000000) } else { same as u32 + 0x70000 + field * 256 },
             s.kinds.wrapping_add(24), 0, two,
         ],
-        rel: [0; 8], told: entry(digits::next(&y.digits)), field: entry(related), by1: s.kinds % 256,
+        rel: [0; 8], told: t.sum, field: entry(if related > 0 { related } else { t.back % 256 + t.back / 512 % 32 * 256 }), after0: t.after0, after1: t.after1, by1: s.kinds % 256,
         by2: field % 16 * 16 + if into < 15 { into as u32 } else { 15 },
     }
 }
@@ -389,7 +475,8 @@ fn looks_at_rows(y: &Past, buf: &[u8], list: usize) -> Looks
         let part = (buf.len() % 4) as u32;
         let w = if part == 0 { 7 } else { y.c4 % (1u32 << (8 * part)) + part * 268435456 + 7 };
         Looks {
-            f: [odd, m.twice % 65536 + 0xb00000, odd, both, 0, 0, 0, odd, 0, w, odd, odd], rel: [0, 0, 0, on, 0, 0, 0, 0], told: 0, field: 0,
+            c4: y.c4, c8: y.c8,
+            f: [odd, m.twice % 65536 + 0xb00000, odd, both, 0, 0, 0, odd, 0, w, odd, odd], rel: [0, 0, 0, on, 0, 0, 0, 0], told: 0, field: 0, after0: 0, after1: 0,
             by1: part, by2: m.form / 16 % 256,
         }
     } else if list == TABLES {
@@ -398,24 +485,99 @@ fn looks_at_rows(y: &Past, buf: &[u8], list: usize) -> Looks
         let a2 = behind(buf, s.saturating_mul(2));
         let place = m.step.wrapping_mul(4096).wrapping_add(m.into).wrapping_add(0x600000);
         Looks {
+            c4: y.c4, c8: y.c8,
             f: [
                 0, place, 0, odd, down, place, m.zeros, 0, e as u32 + t * 256 + 0x900000, 0, a as u32 + a2 as u32 * 256 + 0x700000, 0,
             ],
-            rel: [a, 0, 0, 0, on, a, 0, 0], told: 0, field: 0, by1: m.twice % 256, by2: m.into % 256,
+            rel: [a, 0, 0, 0, on, a, 0, 0], told: 0, field: 0, after0: 0, after1: 0, by1: m.twice % 256, by2: m.into % 256,
         }
     } else if list == CODE {
         let s = (m.state % 256) as u32;
         Looks {
+            c4: y.c4, c8: y.c8,
             f: [onward, 0, 0, m.form, 0, s + 0x100, m.word.wrapping_add(3), both, 0, s + 0x100, 0, m.form % 65536 + 0xdd0000],
-            rel: [on, 0, 0, 0, 0, 0, 0, on], told: 0, field: 0, by1: s, by2: l2 as u32,
+            rel: [on, 0, 0, 0, 0, 0, 0, on], told: 0, field: 0, after0: 0, after1: 0, by1: s, by2: l2 as u32,
         }
     } else {
         Looks {
+            c4: y.c4, c8: y.c8,
             f: [
                 m.twice % 256 + t * 256 + 0x3450000, m.word.wrapping_add(3), down, 0, (m.form % 16777216).wrapping_add(0xaa000000), m.twice,
                 m.zeros.wrapping_add(0xcc), 0, m.twice % 256, m.form % 65536, 0, 0,
             ],
-            rel: [on, 0, on, 0, on, 0, 0, 0], told: 0, field: 0, by1: m.form % 256, by2: m.zeros % 256,
+            rel: [on, 0, on, 0, on, 0, 0, 0], told: 0, field: 0, after0: 0, after1: 0, by1: m.form % 256, by2: m.zeros % 256,
         }
+    }
+}
+
+// ---- pictures
+
+/// What the contexts have of the eight farther neighbors, 12 for each of the two lists: of the first four, and of the last.
+const THIRD: [u32; 24] = [0, 0xff, 0xffff00, 0, 0xffffffff, 0, 0, 0xff, 0, 0, 0, 0, 0, 0xffff, 0, 0xff00, 0, 0xff00ff00, 0, 0xff, 0, 0, 0, 0];
+const FOURTH: [u32; 24] = [0, 0xff00ffff, 0xff, 0, 0xffff0000, 0xff, 0, 0xff000000, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0xff000000, 0, 0, 0, 0];
+
+/// Four bytes, the first one lowest.
+fn four(a: u8, b: u8, c: u8, d: u8) -> u32
+    ensures { result ≡ specs.four a b c d }
+{
+    a as u32 + b as u32 * 256 + c as u32 * 65536 + d as u32 * 16777216
+}
+
+/// The part of the farther neighbors that context k has.
+fn farther(c: u32, d: u32, k: usize) -> u32
+    ensures { result ≡ specs.farther c d k }
+{
+    (c & at32(&THIRD, k)).wrapping_mul(668265263).wrapping_add((d & at32(&FOURTH, k)).wrapping_mul(374761393))
+}
+
+/// Those of all 12.
+fn all_farther(c: u32, d: u32, at: usize) -> [u32; 12]
+    requires { at ≤ 12 }
+    ensures { result ≡ specs.all_farther c d at }
+{
+    let mut f = [0u32; 12];
+    for k in 0..12usize {
+        f[k] = farther(c, d, at + k);
+    }
+    f
+}
+
+fn bit(is: bool, k: u32) -> u32
+    requires { k < 8 }
+    ensures value { result ≡ specs.bit is k }
+    ensures small { result ≤ 2 ^ k }
+{
+    if is { 1u32 << k } else { 0 }
+}
+
+/// The neighbors of the next byte in a picture. With one byte a pixel: to the left and above, by pixels and rows. With more: the same channel's, and
+/// a few bytes before each.
+fn looks_around(y: &Past, buf: &[u8], list: usize) -> Looks
+    ensures { result ≡ specs.looks_around y.now buf.now list }
+{
+    let one = list == PIXELS;
+    let t = y.wide as usize;
+    let z = if one { 1 } else { y.pixel as usize };
+    let up = t.saturating_sub(z);
+    let v0 = behind(buf, z);
+    let v1 = behind(buf, 2 * z);
+    let v3 = behind(buf, t);
+    let v4 = behind(buf, t + z);
+    let v5 = behind(buf, up);
+    let v6 = behind(buf, 2 * t);
+    let v7 = behind(buf, t + if one { 2 } else { 1 });
+    let v8 = behind(buf, t.saturating_sub(2 * z));
+    let v9 = behind(buf, if one { (2 * t).saturating_sub(1) } else { 2 });
+    let c4 = four(v0, v1, behind(buf, if one { 3 } else { 1 }), v3);
+    let c8 = four(v4, v5, v6, v7);
+    let c = four(v8, v9, behind(buf, 2 * t + z), behind(buf, if one { 4 } else { t + 2 }));
+    let left = behind(buf, if one { t.saturating_sub(3) } else { 3 });
+    let above = behind(buf, if one { (2 * t).saturating_sub(2) } else { (2 * t).saturating_sub(z) });
+    let d = four(behind(buf, 3 * t), left, behind(buf, t + if one { 3 } else { 2 * z }), above);
+    // which of them are the same as others
+    let same = bit(v0 == v3, 0) + bit(v3 == v4, 1) + bit(v0 == v4, 2) + bit(v3 == v5, 3);
+    Looks {
+        c4, c8, f: all_farther(c, d, if one { 0 } else { 12 }), rel: [0; 8], told: 0, field: 0, after0: 0, after1: 0, by1: same + bit(v0 == v1, 4) + bit(v3 == v6, 5) + bit(v4 == v7, 6) + bit(v5 == v8, 7),
+        by2: same + bit(v0 == v5, 4) + bit(v1 == v7, 5) + bit(v5 == v9, 6) + bit(v0 == v6, 7),
     }
 }

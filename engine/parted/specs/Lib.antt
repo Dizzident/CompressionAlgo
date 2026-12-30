@@ -1,24 +1,32 @@
--- What data that is coded by its last bytes says, damaged data too: `restore n list l` is the data of n bytes that l begins with, and what
--- comes after it. `ln_decode` of prototype/fast/lastcm.h.
+-- What data that is coded by its last bytes says, damaged data too: `restore n list room l` is the data of n bytes that l begins with, and
+-- what comes after it, if `room` bytes of memory do. `ln_decode` of prototype/fast/lastcm.h.
 
 pub mod Gathering
 pub mod Lengths
+pub mod More
 pub mod Steps
 pub mod Writing
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 use Rattle.last.specs as last
-from Rattle.choices.specs use Tree, decoded
+pub from Rattle.choices.specs use place
+from Rattle.choices.specs use Tree, decoded, start
 from Rattle.last.types use Last
 pub from Rattle.lists.specs use get
 from Rattle.matches.specs use widened
+from Rattle.choices.types use Source
+pub from Rattle.mirror.specs use Spot, reader, writer
+from Rattle.mirror.types use Target
 from Rattle.parted.types use Cuts
 pub from Rattle.reading.specs use after, follow, some, taken, told, value, when, Long, Within
+use Rattle.told.specs as telling
+from Rattle.told.types use Going
+use Rattle.told.specs.Writing as runs
 from RattleGenerated.Prelude use None, Option, Some, ⊤
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length, take
+from native.List use drop, length, replicate, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
 -- A number within these bounds.
@@ -30,19 +38,26 @@ within low high l = when (leb low (value l) && leb (value l) high) (Some (value 
 abbrev pub whole : ℕ → Cuts
 whole n = record { parts = 1; first = n; places = 1 }
 
-abbrev pub with_places : ℕ → ℕ → ℕ → ℕ × List ℕ → Option (Cuts × List ℕ)
-with_places n parts first places =
+-- Whether the parts are told of each other, for which there have to be two and the memory for all at once.
+abbrev pub possible : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+possible n first parts room told' = eqb told' 0 || (leb 3 parts && leb (telling.takes n first parts) room)
+
+abbrev pub with_told : ℕ → ℕ → Cuts → ℕ × List ℕ → Option ((Cuts × Bool) × List ℕ)
+with_told n room c t = when (possible n c.first c.parts room t.0) (Some ((c, eqb t.0 1), t.1))
+
+abbrev pub with_places : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Option ((Cuts × Bool) × List ℕ)
+with_places n room parts first places =
     cond (ltb (n / 4096 - first) (parts - 1)) None
-      (when (eqb (first % places.0) 0) (Some (record { parts = parts; first = first * 4096; places = places.0 }, places.1)))
+      (when (eqb (first % places.0) 0) (follow (within 0 1 places.1) (with_told n room (record { parts = parts; first = first * 4096; places = places.0 }))))
 
-abbrev pub with_first : ℕ → ℕ → ℕ × List ℕ → Option (Cuts × List ℕ)
-with_first n parts first = follow (within 1 first.0 first.1) (with_places n parts first.0)
+abbrev pub with_first : ℕ → ℕ → ℕ → ℕ × List ℕ → Option ((Cuts × Bool) × List ℕ)
+with_first n room parts first = follow (within 1 first.0 first.1) (with_places n room parts first.0)
 
-abbrev pub with_parts : ℕ → ℕ × List ℕ → Option (Cuts × List ℕ)
-with_parts n parts = cond (eqb parts.0 1) (Some (whole n, parts.1)) (follow (within 1 512 parts.1) (with_first n parts.0))
+abbrev pub with_parts : ℕ → ℕ → ℕ × List ℕ → Option ((Cuts × Bool) × List ℕ)
+with_parts n room parts = cond (eqb parts.0 1) (Some ((whole n, false), parts.1)) (follow (within 1 128 parts.1) (with_first n room parts.0))
 
-unfoldable pub cuts : ℕ → List ℕ → Option (Cuts × List ℕ)
-cuts n l = cond (ltb n 2097152) (Some (whole n, l)) (follow (within 1 65 l) (with_parts n))
+unfoldable pub cuts : ℕ → ℕ → List ℕ → Option ((Cuts × Bool) × List ℕ)
+cuts n room l = cond (ltb n 2097152) (Some ((whole n, false), l)) (follow (within 1 65 l) (with_parts n room))
 
 -- Where part k ends.
 unfoldable pub end : ℕ → Cuts → ℕ → ℕ
@@ -52,7 +67,9 @@ end n c k = cond (leb c.parts k) n (c.first + (n - c.first) / 4096 * (k - 1) / (
 
 -- What was learned of the first part, for data of n bytes.
 unfoldable pub ready : Last → ℕ → Last
-ready m n = let h = m.matches in record m { matches = record { held = h.held; places = h.places; far = widened (last.reach n) h.far; trust = h.trust } }
+ready m n =
+    let f = last.forked m in
+    let h = f.matches in record f { matches = record { held = h.held; places = h.places; far = widened (last.reach n) h.far; trust = h.trust; told = h.told } }
 
 abbrev pub with_more : ℕ → List ℕ → List ℕ → Last × List ℕ → Option (List ℕ × List ℕ)
 with_more first out l r = Some (out ++ drop first r.1, l)
@@ -70,6 +87,50 @@ next_part k n c sizes m out l = further (get sizes k) m c.first (end n c (k + 1)
 unfoldable pub rest : ℕ → ℕ → Cuts → List ℕ → Last → List ℕ → List ℕ → Option (List ℕ × List ℕ)
 rest zero n c sizes m out l = Some (out, l)
 rest (suc j) n c sizes m out l = follow (next_part (c.parts - suc j) n c sizes m out l) (λ r. rest j n c sizes m r.0 r.1)
+
+-- ---- parts that are told of each other, all side by side
+
+unfoldable pub streams : List ℕ → List ℕ → Option (List (List ℕ) × List ℕ)
+streams [] l = Some ([], l)
+streams (s ∷ ss) l = follow (taken s l) (λ d. follow (streams ss d.1) (λ r. Some (d.0 ∷ r.0, r.1)))
+
+-- Where each of j parts from part k on ends.
+unfoldable pub ends : ℕ → Cuts → ℕ → ℕ → List ℕ
+ends n c zero k = []
+ends n c (suc j) k = end n c k ∷ ends n c j (k + 1)
+
+abbrev pub bounds : ℕ → Cuts → List ℕ
+bounds n c = 0 ∷ ends n c c.parts 1
+
+-- Part k before its first step, once m has learned the first part.
+abbrev pub waiting : ℕ → Cuts → Last → List ℕ → ℕ → Spot → telling.Stand
+waiting n c m first k spot = record { spot = spot; part = record { own = ready m (c.first + (end n c (k + 1) - end n c k)); out = first; saying = telling.fresh } }
+
+unfoldable pub all_waiting : ℕ → Cuts → Last → List ℕ → ℕ → List Spot → List telling.Stand
+all_waiting n c m first k [] = []
+all_waiting n c m first k (s ∷ l) = waiting n c m first k s ∷ all_waiting n c m first (k + 1) l
+
+abbrev pub opened : List ℕ → Spot
+opened d = reader (start d)
+
+abbrev pub plan : ℕ → Cuts → ℕ → List (ℕ × ℕ)
+plan n c others = telling.rows (bounds n c) others (n / 4096 + 1) 0
+
+abbrev pub roomy : ℕ → List ℕ → List ℕ
+roomy n out = out ++ replicate (n - length out) 0
+
+abbrev pub parts_in : List telling.Stand → List telling.Part
+parts_in = map (λ (p : telling.Stand). p.part)
+
+-- All parts after their last step, if d are their streams.
+unfoldable pub run : ℕ → Cuts → Last → List ℕ → List (List ℕ) → List telling.Stand
+run n c m out d = (runs.walked (bounds n c) (plan n c (length d)) (all_waiting n c m out 1 (map opened d), roomy n out)).0
+
+abbrev pub with_run : ℕ → Cuts → List ℕ → List ℕ → List telling.Stand → Option (List ℕ × List ℕ)
+with_run n c out l a = cond (telling.any_over a) None (follow (telling.closed n c.first out (parts_in a)) (λ all. Some (all, l)))
+
+unfoldable pub beside : ℕ → Cuts → List ℕ → Last → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+beside n c sizes m out l = follow (streams (drop 1 sizes) l) (λ d. with_run n c out d.1 (run n c m out d.0))
 
 -- ---- where the first part was gathered from
 
@@ -97,20 +158,25 @@ laid n c all = cond (ltb 1 c.places) (spread n c all) all
 abbrev pub with_all : ℕ → Cuts → List ℕ × List ℕ → Option (List ℕ × List ℕ)
 with_all n c a = Some (laid n c a.0, a.1)
 
-abbrev pub with_head : ℕ → Cuts → List ℕ → List ℕ → Last × List ℕ → Option (List ℕ × List ℕ)
-with_head n c sizes l r = follow (rest (c.parts - 1) n c sizes r.0 r.1 l) (with_all n c)
+-- All parts, once the first one is there.
+abbrev pub others : ℕ → Cuts → Bool → List ℕ → Last → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+others n c told' sizes m out l = cond told' (beside n c sizes m out l) (rest (c.parts - 1) n c sizes m out l)
 
-abbrev pub with_input : ℕ → ℕ → Cuts → List ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
-with_input n list c sizes d = follow (decoded (last.bytes c.first (last.fresh n c.first list) []) d.0) (with_head n c sizes d.1)
+abbrev pub with_head : ℕ → Cuts → Bool → List ℕ → List ℕ → Last × List ℕ → Option (List ℕ × List ℕ)
+with_head n c told' sizes l r = follow (others n c told' sizes r.0 r.1 l) (with_all n c)
 
-abbrev pub with_sizes : ℕ → ℕ → Cuts → List ℕ × List ℕ → Option (List ℕ × List ℕ)
-with_sizes n list c sizes = follow (taken (get sizes.0 0) sizes.1) (with_input n list c sizes.0)
+abbrev pub with_input : ℕ → ℕ → Cuts → Bool → List ℕ → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_input n list c told' sizes d = follow (decoded (last.bytes c.first (last.fresh n c.first list) []) d.0) (with_head n c told' sizes d.1)
 
-abbrev pub with_cuts : ℕ → ℕ → Cuts × List ℕ → Option (List ℕ × List ℕ)
-with_cuts n list c = with_sizes n list c.0 (some c.0.parts [] c.1)
+abbrev pub with_sizes : ℕ → ℕ → Cuts → Bool → List ℕ × List ℕ → Option (List ℕ × List ℕ)
+with_sizes n list c told' sizes = follow (taken (get sizes.0 0) sizes.1) (with_input n list c told' sizes.0)
 
-unfoldable pub restore : ℕ → ℕ → List ℕ → Option (List ℕ × List ℕ)
-restore n list l = when (ltb n 2147483648) (follow (cuts n l) (with_cuts n list))
+abbrev pub with_cuts : ℕ → ℕ → (Cuts × Bool) × List ℕ → Option (List ℕ × List ℕ)
+with_cuts n list c = with_sizes n list c.0.0 c.0.1 (some c.0.0.parts [] c.1)
+
+-- In so many bytes of memory.
+unfoldable pub restore : ℕ → ℕ → ℕ → List ℕ → Option (List ℕ × List ℕ)
+restore n list room l = when (ltb n 2147483648) (follow (cuts n room l) (with_cuts n list))
 
 -- ---- for the contracts
 
@@ -126,9 +192,20 @@ Fit n c =
     (1 ≤ c.parts) × (c.parts ≤ 65) × (c.first ≤ n) × (1 ≤ c.places) × (c.places ≤ 2147483648) × (c.first / c.places * c.places ≡ c.first)
       × (c.parts ≡ 1 → c.first ≡ n)
 
-abbrev pub Sound : ℕ → Option (Cuts × ℕ) → Type 0
+abbrev pub Sound : ℕ → Option ((Cuts × Bool) × ℕ) → Type 0
 Sound n None = ⊤
-Sound n (Some got) = Fit n got.0
+Sound n (Some got) = Fit n got.0.0
+
+abbrev pub As_many : ℕ → Option (List (List ℕ) × ℕ) → Type 0
+As_many n None = ⊤
+As_many n (Some got) = length got.0 ≡ n
+
+-- Parts that read, or write, and where each is.
+abbrev pub reading : List (Going Source) → List telling.Stand
+reading = telling.seen (λ s. reader (place s))
+
+abbrev pub writing_to : List (Going Target) → List telling.Stand
+writing_to = telling.seen writer
 
 abbrev pub last_bytes : ℕ → Last → List ℕ → Tree (Last × List ℕ)
 last_bytes = last.bytes

@@ -1,0 +1,142 @@
+-- Where the pictures were, and how large they are: `pt_note` of prototype/fast/points.h. Everything takes the same steps as src/notes.rt.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+pub from Rattle.choices.specs use Reads
+from Rattle.choices.specs use Tree, bind, decoded, done, number
+from Rattle.lists.specs use get
+from Rattle.numbers.specs use starts
+from Rattle.numbers.types use Numbers
+from Rattle.pages.types use notes-Noted as Noted, notes-Page as Page, notes-Part as Part, notes-Said as Said, notes-Seen as Seen
+from Rattle.points.specs use repeat
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- the numbers in the text before a place
+
+unfoldable pub closed : Seen → Seen
+closed s = record { v = cond (ltb 0 s.x && (ltb s.x 65536 && ltb (length s.v) 24)) (s.v ++ [ s.x ]) s.v; x = 0; by = 0 }
+
+unfoldable pub took : Seen → ℕ → Seen
+took s b =
+    cond (ltb b 48 || ltb 57 b) (closed s)
+      (cond (eqb s.by 0) (record { v = s.v; x = b - 48; by = 10 })
+        (cond (leb s.by 100000) (record { v = s.v; x = s.x + (b - 48) * s.by; by = s.by * 10 }) (record { v = s.v; x = 65536; by = s.by })))
+
+-- After the j bytes before the place.
+unfoldable pub seen : List ℕ → ℕ → ℕ → Seen
+seen l at zero = record { v = []; x = 0; by = 0 }
+seen l at (suc j) = took (seen l at j) (get l (at - 1 - j))
+
+unfoldable pub numbers : List ℕ → ℕ → List ℕ
+numbers l at = (closed (seen l at (cond (ltb at 500) at 500))).v
+
+-- ---- the next place that looks the same
+
+abbrev pub same_at : List ℕ → ℕ → ℕ → Bool
+same_at l a b = eqb (get l a) (get l b)
+
+unfoldable pub alike : List ℕ → ℕ → ℕ → Bool
+alike l a b =
+    let a = a - 8 in
+    let b = b - 8 in
+    same_at l a b && (same_at l (a + 1) (b + 1) && (same_at l (a + 2) (b + 2) && (same_at l (a + 3) (b + 3) && (same_at l (a + 4) (b + 4)
+        && (same_at l (a + 5) (b + 5) && (same_at l (a + 6) (b + 6) && same_at l (a + 7) (b + 7)))))))
+
+-- Of the next f places, from p on, the one like `mark` after `skip` others.
+unfoldable pub next_from : List ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+next_from l mark zero p skip = None
+next_from l mark (suc f) p skip = cond (alike l p mark) (cond (eqb skip 0) (Some p) (next_from l mark f (p + 1) (skip - 1))) (next_from l mark f (p + 1) skip)
+
+unfoldable pub next : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+next l mark from skip =
+    let end = cond (ltb (from + 65536) (length l)) (from + 65536) (length l) in
+    let p = cond (ltb from 7) 8 (from + 1) in cond (eqb mark 0) None (next_from l mark (end + 1 - p) p skip)
+
+-- ---- what is said
+
+unfoldable pub amount : ℕ → Bool → Numbers → Tree (ℕ × Numbers)
+amount ctx when c = cond when (number ctx c) (done (0, c))
+
+unfoldable pub choice : ℕ → Bool → Numbers → Tree (ℕ × Numbers)
+choice ctx when c = bind (amount ctx when c) (λ (r : ℕ × Numbers). done (r.0 % 4294967296, r.1))
+
+abbrev pub least3 : ℕ → ℕ
+least3 v = cond (ltb 3 v) 3 v
+
+unfoldable pub said : Noted → Numbers → Tree (Said × Numbers)
+said w c =
+    bind (amount (52 + least3 w.skip) true c) (λ (skip : ℕ × Numbers).
+      bind (amount 56 (eqb skip.0 0) skip.1) (λ (gap : ℕ × Numbers).
+        bind (amount 57 true gap.1) (λ (same : ℕ × Numbers).
+          bind (amount 58 (ltb 0 same.0) same.1) (λ (raw : ℕ × Numbers).
+            bind (choice w.wide (eqb same.0 0) raw.1) (λ (wide : ℕ × Numbers).
+              bind (amount 25 (eqb same.0 0 && eqb wide.0 0) wide.1) (λ (x : ℕ × Numbers).
+                bind (choice (26 + w.high) (eqb same.0 0) x.1) (λ (high : ℕ × Numbers).
+                  bind (amount 51 (eqb same.0 0 && eqb high.0 0) high.1) (λ (y : ℕ × Numbers).
+                    bind (amount (cond (ltb 1 w.kind) 60 59) (eqb same.0 0) y.1) (λ (kind : ℕ × Numbers).
+                      done (record { skip = skip.0; gap = gap.0; same = same.0; raw = raw.0; wide = wide.0; w = x.0; high = high.0; h = y.0; kind = kind.0 }, kind.1))))))))))
+
+unfoldable pub place_of : Noted → List ℕ → Said → Option ℕ
+place_of w l x = cond (ltb 60 x.skip) None (cond (ltb 0 x.skip) (next l w.mark w.from (x.skip - 1)) (cond (ltb (length l - w.from) x.gap) None (Some (w.from + x.gap))))
+
+unfoldable pub chosen : List ℕ → ℕ → ℕ → ℕ
+chosen v k x = cond (ltb 0 k) (cond (ltb (length v) k) 0 (get v (k - 1))) (x % 4294967296)
+
+unfoldable pub wide : ℕ → ℕ
+wide w = (w + 7) / 8
+
+unfoldable pub add : Noted → Page → ℕ → Noted
+add w p rows =
+    cond (leb 4194304 w.rows) (record w { parts = w.parts ++ [ record { end = length w.pages; rows = w.rows } ]; rows = rows; pages = w.pages ++ [ p ] })
+      (record w { rows = w.rows + rows; pages = w.pages ++ [ p ] })
+
+abbrev pub bad : Noted → Noted
+bad w = record w { fine = false }
+
+unfoldable pub another : Noted → ℕ → Said → Noted
+another w at x = cond (ltb (length w.pages) x.same) (bad w) (add w (record { at = at; raw = x.raw; same = x.same; w = 0; h = 0; kind = 0 }) 0)
+
+unfoldable pub sized : ℕ → ℕ → Bool
+sized w h = ltb 0 w && (ltb w 65536 && (ltb 0 h && leb (wide w * h) 67108864))
+
+unfoldable pub drawn : Noted → List ℕ → ℕ → Said → ℕ → Noted
+drawn w l at x most =
+    let v = numbers l at in
+    let a = chosen v x.wide x.w in
+    let b = chosen v x.high x.h in
+    let rows = wide a * b in
+    cond (ltb (length v) x.wide || (ltb (length v) x.high || (ltb 15 x.kind || not (sized a b)))) (bad w)
+      (cond (ltb most (w.all + rows)) (bad w)
+        (add (record w { all = w.all + rows; wide = x.wide; high = x.high; kind = x.kind / 4 }) (record { at = at; raw = 0; same = 0; w = a; h = b; kind = x.kind }) rows))
+
+abbrev pub moved : Noted → ℕ → ℕ → Noted
+moved w skip at = record w { skip = skip; from = at; mark = cond (leb 8 at) at w.mark }
+
+abbrev pub noted_at : List ℕ → ℕ → Noted → Said → Option ℕ → Noted
+noted_at l most w x None = bad w
+noted_at l most w x (Some at) = cond (ltb 0 x.same) (another (moved w x.skip at) at x) (drawn (moved w x.skip at) l at x most)
+
+unfoldable pub noted : List ℕ → ℕ → Noted → Said → Noted
+noted l most w x = noted_at l most w x (place_of w l x)
+
+unfoldable pub note : List ℕ → ℕ → Noted × Numbers → Tree (Noted × Numbers)
+note l most a = cond a.0.fine (bind (said a.0 a.1) (λ (x : Said × Numbers). done (noted l most a.0 x.0, x.1))) (done a)
+
+unfoldable pub nothing : Noted
+nothing = record { pages = []; parts = []; rows = 0; all = 0; from = 0; mark = 0; skip = 0; wide = 0; high = 0; kind = 0; fine = true }
+
+unfoldable pub with_last : Noted → Noted
+with_last w = record w { parts = w.parts ++ [ record { end = length w.pages; rows = w.rows } ] }
+
+abbrev pub untaught : Numbers
+untaught = record { len = starts 4096; top = replicate 16384 30000 }
+
+abbrev pub if_fine : Option (Noted × Numbers) → Option Noted
+if_fine None = None
+if_fine (Some a) = cond a.0.fine (Some (with_last a.0)) None
+
+unfoldable pub notes : List ℕ → List ℕ → ℕ → ℕ → Option Noted
+notes input l found most = if_fine (decoded (repeat (λ _. note l most) found 0 (nothing, untaught)) input)

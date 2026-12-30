@@ -4,7 +4,7 @@ pub mod Lengths
 pub mod Steps
 pub mod Writing
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.core.specs.Numbers.Int use signed, unsigned
 from Rattle.derived.specs use derive, read
 from Rattle.derived.types use Derived
@@ -13,14 +13,14 @@ from Rattle.ranks.specs use little
 pub from Rattle.reading.specs use told, Within
 from Rattle.reading.specs use after, follow, stream, taken, value, when
 from Rattle.samples.specs use segment, w64
-from Rattle.tables.types use Odd, Shape
+from Rattle.tables.types use Low, Lows, Odd, Shape
 from Rattle.units.specs use near, signed_of
 from Rattle.units.types use Col
-from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ℤ, ◌+ℤ◌
+from RattleGenerated.Prelude use None, Option, Some, bit_or, pos, ⊤, ℤ, ◌+ℤ◌
 from RattleIntegers.Integer use ltb_ℤ
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, set
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
@@ -34,22 +34,30 @@ POWERS =
 abbrev pub fewest : ℕ → ℕ
 fewest all = cond (ltb (all / 4194304) 64) (all / 4194304) 64
 
--- The width of a number, of whole ones and of floats.
+-- The width of a number, of whole ones and of floats. For whole ones 16 more says that the lowest bits of their words stand in front.
 abbrev pub wide : ℕ → ℕ → Bool
-wide w dec = cond (eqb dec 0) (eqb w 1 || (eqb w 2 || eqb w 4)) (eqb w 4 || eqb w 8)
+wide form dec = cond (eqb dec 0) (ltb form 32 && (leb 1 (form % 16) && leb (form % 16) 4)) (eqb form 4 || eqb form 8)
 
 abbrev pub good : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
-good w count order parts head dec n =
-    cond (wide w dec && (leb 1 count && (leb count 64 && (leb order 48 && (leb 1 parts && (leb parts 64 && (leb head n && leb dec 7)))))))
-      (leb (fewest ((n - head) / (w * count) * count)) parts) false
+good form count order parts head dec n =
+    cond (wide form dec && (leb 1 count && (leb count 64 && (leb order 48 && (leb 1 parts && (leb parts 64 && (leb head n && leb dec 7)))))))
+      (leb (fewest ((n - head) / (form % 16 * count) * count)) parts) false
 
 abbrev pub shaped : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option Shape
-shaped w count order parts head dec n =
-    when (good w count order parts head dec n)
-      (Some (record { w = w; count = count; order = order; parts = parts; head = head; dec = dec; rows = (n - head) / (w * count) }))
+shaped form count order parts head dec n =
+    when (good form count order parts head dec n)
+      (Some
+        (record {
+          w = form % 16; count = count; order = order; parts = parts; head = head; dec = dec; rows = (n - head) / (form % 16 * count); bits = cond (ltb 0 dec) 52 (8 * (form % 16));
+          told = leb 16 form; low = []
+        }))
 
 unfoldable pub shape : List ℕ → ℕ → Option Shape
 shape h n = shaped (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (get_or h 4 0) (get_or h 5 0) n
+
+abbrev pub EachLow : List Low → Type 0
+EachLow [] = ⊤
+EachLow (x ∷ l) = (x.z < 32) × EachLow l
 
 -- What is so of every shape that `shape` gives.
 pub record Good (s : Shape) : Type 0 where
@@ -63,6 +71,10 @@ pub record Good (s : Shape) : Type 0 where
   pub parts : s.parts ≤ 64
   pub dec : s.dec ≤ 7
   pub few : s.rows * s.count ≤ 1073741824
+  pub bits_some : 8 ≤ s.bits
+  pub bits_most : s.bits ≤ 52
+  pub lows : EachLow s.low
+  pub whole : s.told ≡ true → s.w ≤ 4
 
 abbrev pub Fine : ℕ → Option Shape → Type 0
 Fine n None = ⊤
@@ -70,9 +82,58 @@ Fine n (Some s) = Good s × (s.head + s.rows * (s.w * s.count) ≤ n)
 
 -- How many numbers there are of the width that the predictors reckon with.
 abbrev pub width : Shape → ℕ
-width s = cond (ltb 0 s.dec) 4503599627370496 (cond (eqb s.w 1) 256 (cond (eqb s.w 2) 65536 4294967296))
+width s = 2 ^ s.bits
 
--- ---- floats that are no short decimals
+-- ---- the lowest bits of words
+
+-- Whether v tells such bits, for words of w bytes: at most all but 8, and what they are takes no more.
+abbrev pub lowest : ℕ → ℕ → Bool
+lowest v w = leb (v % 32) (8 * w - 8) && eqb (v / 32 / 2 ^ (v % 32)) 0
+
+abbrev pub fewer : ℕ → ℕ → ℕ
+fewer a b = cond (ltb a b) a b
+
+-- Of k more columns.
+unfoldable pub lows : ℕ → ℕ → ℕ → List Low → List ℕ → Option (Lows × List ℕ)
+lows zero w fewest all l = Some (record { all = all; least = fewest }, l)
+lows (suc k) w fewest all l =
+    when (lowest (value l) w) (lows k w (fewer (value l % 32) fewest) (all ++ [ record { z = value l % 32; is = value l / 32 } ]) (after l))
+
+-- What the predictors leave out is what all words have.
+abbrev pub lowered : Shape → Lows → Shape
+lowered s l =
+    record {
+      w = s.w; count = s.count; order = s.order; parts = s.parts; head = s.head; dec = s.dec; rows = s.rows; bits = 8 * s.w - l.least; told = true; low = l.all
+    }
+
+abbrev pub begun_by : List ℕ → Shape → Option (Shape × List ℕ)
+begun_by l s = cond s.told (follow (lows s.count s.w 32 [] l) (λ got. Some (lowered s got.0, got.1))) (Some (s, l))
+
+unfoldable pub begun : List ℕ → ℕ → List ℕ → Option (Shape × List ℕ)
+begun h n l = follow (shape h n) (begun_by l)
+
+abbrev pub Few : ℕ → Option (Lows × ℕ) → Type 0
+Few w None = ⊤
+Few w (Some got) = (got.0.least + 8 ≤ 8 * w) × EachLow got.0.all
+
+abbrev pub FineAt : ℕ → Option (Shape × ℕ) → Type 0
+FineAt n None = ⊤
+FineAt n (Some got) = Good got.0 × (got.0.head + got.0.rows * (got.0.w * got.0.count) ≤ n)
+
+-- Whether the numbers give all words.
+abbrev pub exact : Shape → Bool
+exact s = eqb s.dec 0 && not s.told
+
+abbrev pub lift : Low → ℤ → ℤ
+lift x v = signed 64 (bit_or (unsigned 64 v * 2 ^ x.z % 18446744073709551616) x.is)
+
+-- The words of a row.
+unfoldable pub lifted : List Low → List ℤ → List ℤ
+lifted [] row = row
+lifted (x ∷ low) [] = []
+lifted (x ∷ low) (v ∷ row) = lift x v ∷ lifted low row
+
+-- ---- floats that are no short decimals, and words with other bits at the bottom
 
 -- So many of them, each with its distance from the one before it, in a table of `all` numbers.
 unfoldable pub odds : ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Option (Odd × List ℕ)
@@ -83,7 +144,7 @@ odds (suc k) w all last places raws l =
 -- No more than there are numbers, and than there is room for in l.
 unfoldable pub odd : Shape → List ℕ → Option (Odd × List ℕ)
 odd s l =
-    cond (eqb s.dec 0) (Some (record { places = []; raws = [] }, l))
+    cond (exact s) (Some (record { places = []; raws = [] }, l))
       (when (leb (value l) (length l / (1 + s.w))) (when (leb (value l) (s.rows * s.count)) (odds (value l) s.w (s.rows * s.count) 0 [] [] (after l))))
 
 -- ---- columns that others give
@@ -158,7 +219,7 @@ words s (v ∷ row) = word s v ++ words s row
 -- So many rows from row t on.
 unfoldable pub woven : List (List ℤ) → List (List ℕ) → List Derived → Shape → ℕ → ℕ → List ℕ
 woven x lists all s t zero = []
-woven x lists all s t (suc k) = words s (help (width s) all (picked x lists (width s) t 0 s.count)) ++ woven x lists all s (t + 1) k
+woven x lists all s t (suc k) = words s (lifted s.low (help (width s) all (picked x lists (width s) t 0 s.count))) ++ woven x lists all s (t + 1) k
 
 abbrev pub wove : List (List ℕ) → List Derived → Shape → ℕ → Option (List (List ℤ)) → Option (List ℕ)
 wove lists all s rows None = None

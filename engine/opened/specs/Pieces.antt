@@ -1,0 +1,447 @@
+-- How a stream lies in the data: as one, or in pieces with some bytes of the rest between each two. What the notes say of it, and what the restorer makes of that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, climb, counted, done, even
+from Rattle.choices.specs.Writing use Path, climb-path, even-path, open-counted
+from Rattle.opened.specs use amount, bad, between, gapped, get, laid, longer, no_pieces, piece, pieces, ran, size, split, strategy, total
+from Rattle.opened.specs.Marks use Cutted, Lengths, asks_count, asks_cut, asks_sizes, cut_into
+from Rattle.opened.specs.Weaving use Item, kept, kept-append, kept_in, made, runs-append, runs_of, size-append, size_of, times, times-append, weave, weave-append, weave-long
+from Rattle.opened.types use Cuts, Now
+from Rattle.steps.specs use digits, size as size_in, size-most, size-top
+from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-done, leads-is
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-drop, drop-take, drop_left, length, length-append, length-drop, length-take_of_le, take, take_left, take_of_length-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- tests that go well
+
+pub not-below : (a b : ℕ) → a ≤ b → ltb b a ≡ false
+not-below a b le = (ltb-eq-false_iff b a).1 le
+
+pub or-no : (a b : Bool) → a ≡ false → b ≡ false → a || b ≡ false
+or-no a b p q = ap (λ a. a || b) p ∙ q
+
+-- What stands behind a, in front of the rest.
+pub part-is : (a b c : List ℕ) (k m : ℕ) → length a ≡ k → length b ≡ m → drop k (take (k + m) (a ++ (b ++ c))) ≡ b
+part-is a b c k m long wide =
+    let whole : length (a ++ b) ≡ k + m = length-append a b ∙ ap (λ k. k + length b) long ∙ ap (λ m. k + m) wide in
+    ap (λ l. drop k (take (k + m) l)) (sym (append_assoc a b c))
+      ∙ ap (λ i. drop k (take i ((a ++ b) ++ c))) (sym whole)
+      ∙ ap (drop k) (take_left (a ++ b) c)
+      ∙ ap (λ k. drop k (a ++ b)) (sym long)
+      ∙ drop_left a b
+
+-- That there is as much behind a as is wanted.
+pub there : (a b c : List ℕ) (k m : ℕ) → length a ≡ k → length b ≡ m → (ltb (length (a ++ (b ++ c))) k || ltb (length (a ++ (b ++ c)) - k) m) ≡ false
+there a b c k m long wide =
+    let all : length (a ++ (b ++ c)) ≡ k + (m + length c) = length-append a (b ++ c) ∙ ap (λ k. k + length (b ++ c)) long ∙ ap (λ n. k + n) (length-append b c ∙ ap (λ m. m + length c) wide) in
+    or-no _ _ (not-below k _ (omega all)) (not-below m _ (omega all))
+
+-- Which way it goes on.
+pub leads-no : {A : Type 0} {x y : Tree A} {v : A} (b : Bool) → b ≡ false → Leads y v → Leads (cond b x y) v
+leads-no {A} {x} {y} {v} b e h = subst (λ b. Leads (cond b x y) v) (sym e) h
+
+pub leads-yes : {A : Type 0} {x y : Tree A} {v : A} (b : Bool) → b ≡ true → Leads x v → Leads (cond b x y) v
+leads-yes {A} {x} {y} {v} b e h = subst (λ b. Leads (cond b x y) v) (sym e) h
+
+-- ---- each number can be said, whatever the counters are
+
+pub counted-said : (i rate : ℕ) (t : List ℕ) (b : Bool) → (u : List ℕ) × Leads (counted i rate t) (b, u)
+counted-said i rate t b = (_, ([ b ], ((open-counted i rate t).0, refl)))
+
+pub climb-said : (n base rate u : ℕ) (t : List ℕ) → u / 2 ^ n ≡ 1 → (t' : List ℕ) × Leads (climb n base rate 1 t) (u, t')
+climb-said n base rate u t one = let r = climb-path n base rate u t in (r.0, (digits u n, subst (λ v. Path (climb n base rate v t) (digits u n) (u, r.0)) one r.1))
+
+pub amount-said : (ctx v : ℕ) (t : List ℕ) → v < 4294967296 → (t' : List ℕ) × Leads (amount ctx t) (v, t')
+unfolding amount
+amount-said ctx v t lt =
+    let k = size_in 32 v in
+    let small : k ≤ 32 = size-most 32 v in
+    let one = climb-said 6 (5 + ctx * 64) 4 (64 + k) t (let e : (64 + k) / 2 ^ 6 ≡ 1 = omega small in e) in
+    (one.0,
+     leads-bind (climb 6 (5 + ctx * 64) 4 1 t) _ (64 + k, one.0) (v, one.0) one.1
+       (leads-no _ (not-below (64 + k - 64) 33 (omega small)) (rest one.0 (size-top 32 v lt))))
+  where
+    rest : (u : List ℕ) → ((v ≡ 0) × (size_in 32 v ≡ 0)) ⊎ ((j : ℕ) × (size_in 32 v ≡ suc j) × (v / 2 ^ j ≡ 1)) →
+        Leads {A = ℕ × List ℕ} (cond (eqb (64 + size_in 32 v - 64) 0) (done (0, u)) (bind (even (64 + size_in 32 v - 64 - 1) 1) (λ v. done (v, u)))) (v, u)
+    rest u (inl h) = leads-yes _ (ap (λ k. eqb (64 + k - 64) 0) h.1) (leads-is {A = ℕ × List ℕ} (0, u) (v, u) (ap (λ v. (v, u)) (sym h.0)))
+    rest u (inr h) =
+        let j = 64 + size_in 32 v - 64 - 1 in
+        let first : v / 2 ^ j ≡ 1 = subst (λ j. v / 2 ^ j ≡ 1) (let e : h.0 ≡ j = omega h.1 in e) h.2 in
+        leads-no _ ((eqb-eq-false_iff (64 + size_in 32 v - 64) 0).1 (λ e. omega (e, h.1)))
+          (leads-bind (even j 1) (λ v. done (v, u)) v (v, u) (digits v j, subst (λ f. Path (even j f) (digits v j) v) first (even-path j v)) (leads-done {A = ℕ × List ℕ} (v, u)))
+
+abbrev one_or_two : Bool × List ℕ → Tree (ℕ × List ℕ)
+one_or_two b = done (cond b.0 2 1, b.1)
+
+abbrev one_of_three : Bool × List ℕ → Tree (ℕ × List ℕ)
+one_of_three a = cond a.0 (bind (counted 3 4 a.1) one_or_two) (done (0, a.1))
+
+pub strategy-said : (how : ℕ) (t : List ℕ) → how < 3 → (t' : List ℕ) × Leads (strategy t) (how, t')
+unfolding strategy
+strategy-said zero t lt =
+    let a = counted-said 2 4 t false in (a.0, leads-bind (counted 2 4 t) one_of_three (false, a.0) (0, a.0) a.1 (leads-done {A = ℕ × List ℕ} (0, a.0)))
+strategy-said (suc zero) t lt =
+    let a = counted-said 2 4 t true in
+    let b = counted-said 3 4 a.0 false in
+    (b.0, leads-bind (counted 2 4 t) one_of_three (true, a.0) (1, b.0) a.1 (leads-bind {B = ℕ × List ℕ} (counted 3 4 a.0) one_or_two (false, b.0) (1, b.0) b.1 (leads-done {A = ℕ × List ℕ} (1, b.0))))
+strategy-said (suc (suc zero)) t lt =
+    let a = counted-said 2 4 t true in
+    let b = counted-said 3 4 a.0 true in
+    (b.0, leads-bind (counted 2 4 t) one_of_three (true, a.0) (2, b.0) a.1 (leads-bind {B = ℕ × List ℕ} (counted 3 4 a.0) one_or_two (true, b.0) (2, b.0) b.1 (leads-done {A = ℕ × List ℕ} (2, b.0))))
+strategy-said (suc (suc (suc how))) t lt = absurd (omega lt)
+
+-- A length may always be said by itself, also when it is the last one again.
+pub size-said : (last v : ℕ) (t : List ℕ) → v < 4294967296 → (t' : List ℕ) × Leads (size last t) (v, t')
+unfolding size
+size-said last v t lt =
+    let a = counted-said 1 4 t false in
+    let b = amount-said 2 v a.0 lt in (b.0, leads-bind {B = ℕ × List ℕ} (counted 1 4 t) (λ (a : Bool × List ℕ). cond a.0 (done (last, a.1)) (amount 2 a.1)) (false, a.0) (v, b.0) a.1 b.1)
+
+abbrev pub Below : ℕ → List ℕ → Type 0
+Below n [] = ⊤
+Below n (x ∷ l) = (x < n) × Below n l
+
+pub sizes-said : (l : List ℕ) (last : ℕ) (t all : List ℕ) → Below 4294967296 l → (t' : List ℕ) × Leads (asks_sizes (length l) last t all) (t', all ++ l, true)
+sizes-said [] last t all few = (t, leads-is {A = Lengths} (t, all, true) (t, all ++ [], true) (ap (λ l. (t, l, true)) (sym (append-nil all))))
+sizes-said (x ∷ l) last t all few =
+    let a = size-said last x t few.0 in
+    let i = sizes-said l x a.0 (all ++ [ x ]) few.1 in
+    (i.0,
+     leads-bind (size last t) _ (x, a.0) (i.0, all ++ (x ∷ l), true) a.1
+       (leads-no _ ((leb-eq-false_iff 4294967296 x).1 few.0) (subst (λ m. Leads (asks_sizes (length l) x a.0 (all ++ [ x ])) (i.0, m, true)) (append_assoc all [ x ] l) i.1)))
+
+-- ---- how a stream lies there
+
+-- As one, or with so many bytes of the rest between each two pieces. These are as long as the numbers say.
+pub data Lies : Type 0 where
+  as_one : Lies
+  in_parts : ℕ → ℕ → List ℕ → Lies
+
+abbrev pub summed : List ℕ → ℕ
+summed [] = 0
+summed (x ∷ l) = x + summed l
+
+abbrev pub sizes_of : Lies → List ℕ
+sizes_of as_one = []
+sizes_of (in_parts g s l) = s ∷ l
+
+abbrev pub gap_of : Lies → ℕ
+gap_of as_one = 0
+gap_of (in_parts g s l) = g
+
+-- The pieces make up the stream, and there are two of them or more.
+abbrev pub LiesWell : Lies → List ℕ → Type 0
+LiesWell as_one x = ⊤
+LiesWell (in_parts g s l) x = (4 ≤ g) × (g ≤ 32) × (1 ≤ length l) × (length l < 67108863) × (s + summed l ≡ length x)
+
+abbrev pub behind_first : ℕ → List ℕ → List ℕ → List Item
+behind_first g [] x = []
+behind_first g (s ∷ l) x = kept g ∷ (made (take s x) ∷ behind_first g l (drop s x))
+
+abbrev pub lying : Lies → List ℕ → List Item
+lying as_one x = [ made x ]
+lying (in_parts g s l) x = made (take s x) ∷ behind_first g l (drop s x)
+
+abbrev pub cuts_of : ℕ → Lies → Cuts
+cuts_of how c = record { how = how; gap = gap_of c; sizes = sizes_of c; fine = true }
+
+pub all-below : (l : List ℕ) (n : ℕ) → summed l < n → Below n l
+all-below [] n h = tt
+all-below (x ∷ l) n h = (omega h, all-below l n (omega h))
+
+abbrev Split : Type 0
+Split = Bool × ℕ × ℕ × List ℕ
+
+abbrev split_gap : ℕ × List ℕ → ℕ × List ℕ → Tree Split
+split_gap g c = done (true, g.0 % 4294967296, c.0, c.1)
+
+abbrev split_so : Bool × List ℕ → Tree Split
+split_so a = cond a.0 (bind (amount 0 a.1) (λ (g : ℕ × List ℕ). bind (amount 1 g.1) (split_gap g))) (done (false, 0, 0, a.1))
+
+uncut-said : (t : List ℕ) → (t' : List ℕ) × Leads (split t) (false, 0, 0, t')
+unfolding split
+uncut-said t = let a = counted-said 0 4 t false in (a.0, leads-bind (counted 0 4 t) split_so (false, a.0) (false, 0, 0, a.0) a.1 (leads-done {A = Split} (false, 0, 0, a.0)))
+
+split-said : (g k : ℕ) (t : List ℕ) → g < 4294967296 → k < 4294967296 → (t' : List ℕ) × Leads (split t) (true, g, k, t')
+unfolding split
+split-said g k t narrow few =
+    let a = counted-said 0 4 t true in
+    let b = amount-said 0 g a.0 narrow in
+    let d = amount-said 1 k b.0 few in
+    let v : Split = (true, g, k, d.0) in
+    let last : Leads (split_gap (g, b.0) (k, d.0)) v = leads-is {A = Split} (true, g % 4294967296, k, d.0) v (ap (λ g. (true, g, k, d.0)) (let e : g % 4294967296 ≡ g = omega narrow in e)) in
+    (d.0,
+     leads-bind (counted 0 4 t) split_so (true, a.0) v a.1
+       (leads-bind (amount 0 a.0) (λ (g : ℕ × List ℕ). bind (amount 1 g.1) (split_gap g)) (g, b.0) v b.1 (leads-bind (amount 1 b.0) (split_gap (g, b.0)) (k, d.0) v d.1 last)))
+
+-- Some notes say so, if all of that finds room.
+pub cut-said : (how : ℕ) (c : Lies) (x t : List ℕ) (most room : ℕ) → how < 3 → LiesWell c x → length x < 4294967296 → length (sizes_of c) * 16 ≤ room → (length (sizes_of c) - 1) * gap_of c ≤ most →
+    (t' : List ℕ) × Leads (asks_cut most room t) (t', cuts_of how c)
+cut-said how as_one x t most room few well small holds fits =
+    let h = strategy-said how t few in
+    let a = uncut-said h.0 in
+    let v : Cutted = (a.0, cuts_of how as_one) in
+    (a.0,
+     leads-bind (strategy t) (λ (h : ℕ × List ℕ). bind (split h.1) (asks_count most room h.0)) (how, h.0) v h.1
+       (leads-bind (split h.0) (asks_count most room how) (false, 0, 0, a.0) v a.1 (leads-done {A = Cutted} v)))
+cut-said how (in_parts g s l) x t most room few well small holds fits =
+    let h = strategy-said how t few in
+    let k = suc (length l) in
+    let a = split-said g k h.0 (omega well.1) (omega well.3) in
+    let i = sizes-said (s ∷ l) 1099511627776 a.0 [] (all-below (s ∷ l) 4294967296 (omega (well.4, small))) in
+    let v : Cutted = (i.0, cuts_of how (in_parts g s l)) in
+    let test : no_pieces most room g k ≡ false =
+          or-no _ _ (not-below 2 k (omega well.2))
+            (or-no _ _ (not-below k 67108863 (omega well.3))
+              (or-no _ _ (not-below 4 g well.0) (or-no _ _ (not-below g 32 well.1) (or-no _ _ (not-below ((k - 1) * g) most fits) (not-below (k * 16) room holds))))) in
+    (i.0,
+     leads-bind (strategy t) (λ (h : ℕ × List ℕ). bind (split h.1) (asks_count most room h.0)) (how, h.0) v h.1
+       (leads-bind (split h.0) (asks_count most room how) (true, g, k, a.0) v a.1
+         (leads-no _ test (leads-bind (asks_sizes k 1099511627776 a.0 []) (λ (s : Lengths). done (cut_into how g s)) (i.0, s ∷ l, true) v i.1 (leads-done {A = Cutted} v)))))
+
+-- ---- what comes of it
+
+-- What the notes of so many runs take.
+abbrev pub price : Bool → ℕ → ℕ
+price noted k = cond noted (24 * k) 0
+
+-- From w to u, so much was woven from the rest and from what was made.
+abbrev pub Along : List ℕ → Bool → List Item → Now → Now → Type 0
+Along rest noted l w u =
+    (u.out ≡ w.out ++ weave l (drop w.a rest)) × (u.a ≡ w.a + kept_in l) × (u.runs ≡ w.runs ++ cond noted (runs_of l w.a (length w.out)) []) × (u.room + price noted (times l) ≡ w.room) × (u.fine ≡ w.fine)
+
+-- The same without the memory and the flag.
+abbrev pub Wove : List ℕ → Bool → List Item → Now → Now → Type 0
+Wove rest noted l w u = (u.out ≡ w.out ++ weave l (drop w.a rest)) × (u.a ≡ w.a + kept_in l) × (u.runs ≡ w.runs ++ cond noted (runs_of l w.a (length w.out)) [])
+
+-- And this stayed the same.
+abbrev pub Stays : Now → Now → Type 0
+Stays w u = (u.b ≡ w.b) × (u.c ≡ w.c) × (u.places ≡ w.places) × (u.wides ≡ w.wides) × (u.pixels ≡ w.pixels) × (u.known ≡ w.known)
+
+pub stays-then : (w v u : Now) → Stays w v → Stays v u → Stays w u
+stays-then w v u p q = (q.0 ∙ p.0, q.1 ∙ p.1, q.2 ∙ p.2, q.3 ∙ p.3, q.4 ∙ p.4, q.5 ∙ p.5)
+
+pub along-none : (rest : List ℕ) (noted : Bool) (w : Now) → Along rest noted [] w w
+along-none rest noted w = (sym (append-nil w.out), omega, sym (append-nil w.runs) ∙ ap (λ l. w.runs ++ l) (none noted), nothing noted, refl)
+  where
+    none : (b : Bool) → [] ≡ cond b (runs_of [] w.a (length w.out)) []
+    none true = refl
+    none false = refl
+    nothing : (b : Bool) → w.room + price b 0 ≡ w.room
+    nothing true = omega
+    nothing false = omega
+
+-- So much is there then.
+pub wove-out : (rest : List ℕ) (noted : Bool) (l : List Item) (w u : Now) → w.a + kept_in l ≤ length rest → Wove rest noted l w u → length u.out ≡ length w.out + size_of l
+wove-out rest noted l w u fits p =
+    ap length p.0 ∙ length-append w.out (weave l (drop w.a rest)) ∙ ap (λ n. length w.out + n) (weave-long l (drop w.a rest) (omega (fits, length-drop w.a rest)))
+
+pub along-out : (rest : List ℕ) (noted : Bool) (l : List Item) (w u : Now) → w.a + kept_in l ≤ length rest → Along rest noted l w u → length u.out ≡ length w.out + size_of l
+along-out rest noted l w u fits p = wove-out rest noted l w u fits (p.0, p.1, p.2)
+
+pub wove-then : (rest : List ℕ) (noted : Bool) (l m : List Item) (w v u : Now) → w.a + kept_in l ≤ length rest → Wove rest noted l w v → Wove rest noted m v u → Wove rest noted (l ++ m) w u
+wove-then rest noted l m w v u fits p q =
+    let r = drop w.a rest in
+    let here : drop v.a rest ≡ drop (kept_in l) r = ap (λ a. drop a rest) p.1 ∙ sym (drop-drop (kept_in l) w.a rest) in
+    ( q.0 ∙ ap (λ o. o ++ weave m (drop v.a rest)) p.0 ∙ append_assoc w.out (weave l r) (weave m (drop v.a rest)) ∙ ap (λ d. w.out ++ (weave l r ++ weave m d)) here ∙ ap (λ x. w.out ++ x) (sym (weave-append l m r))
+    , omega (q.1, p.1, kept-append l m)
+    , q.2 ∙ ap (λ x. x ++ cond noted (runs_of m v.a (length v.out)) []) p.2 ∙ append_assoc w.runs (cond noted (runs_of l w.a (length w.out)) []) (cond noted (runs_of m v.a (length v.out)) [])
+        ∙ ap (λ x. w.runs ++ x) (both noted (wove-out rest noted l w v fits p)) )
+  where
+    both : (b : Bool) → length v.out ≡ length w.out + size_of l → cond b (runs_of l w.a (length w.out)) [] ++ cond b (runs_of m v.a (length v.out)) [] ≡ cond b (runs_of (l ++ m) w.a (length w.out)) []
+    both true long = ap (λ a. runs_of l w.a (length w.out) ++ runs_of m a (length v.out)) p.1 ∙ ap (λ at. runs_of l w.a (length w.out) ++ runs_of m (w.a + kept_in l) at) long ∙ sym (runs-append l m w.a (length w.out))
+    both false long = refl
+
+pub along-then : (rest : List ℕ) (noted : Bool) (l m : List Item) (w v u : Now) → w.a + kept_in l ≤ length rest → Along rest noted l w v → Along rest noted m v u → Along rest noted (l ++ m) w u
+along-then rest noted l m w v u fits p q =
+    let i = wove-then rest noted l m w v u fits (p.0, p.1, p.2) (q.0, q.1, q.2) in (i.0, i.1, i.2, paid noted p.3 q.3, q.4 ∙ p.4)
+  where
+    paid : (b : Bool) → v.room + price b (times l) ≡ w.room → u.room + price b (times m) ≡ v.room → u.room + price b (times (l ++ m)) ≡ w.room
+    paid true p q = omega (p, q, times-append l m)
+    paid false p q = omega (p, q)
+
+-- Some bytes of the rest.
+pub between-along : (rest : List ℕ) (g n : ℕ) (noted : Bool) (w : Now) → w.a + g ≤ length rest → length rest < 4294967296 → length w.out + g ≤ n → n < 4294967296 → price noted 1 ≤ w.room →
+    Along rest noted [ kept g ] w (between rest g n noted w) × Stays w (between rest g n noted w)
+unfolding between
+between-along rest g n noted w have few fits small paid =
+    let test : (ltb (length rest) w.a || (ltb (length rest - w.a) g || (ltb n (length w.out) || (ltb (n - length w.out) g || (noted && ltb w.room 24))))) ≡ false =
+          or-no _ _ (not-below w.a _ (omega have))
+            (or-no _ _ (not-below g _ (omega have)) (or-no _ _ (not-below (length w.out) n (omega fits)) (or-no _ _ (not-below g (n - length w.out) (omega fits)) (rich noted paid)))) in
+    subst (λ b. Along rest noted [ kept g ] w (cond b (bad w) good) × Stays w (cond b (bad w) good)) (sym test)
+      ( (ap (λ x. w.out ++ x) (drop-take w.a (w.a + g) rest ∙ ap (λ k. take k (drop w.a rest)) (let e : w.a + g - w.a ≡ g = omega in e) ∙ sym (append-nil (take g (drop w.a rest))))
+      , omega
+      , ran-is noted
+      , left noted paid
+      , refl)
+      , (refl, refl, refl, refl, refl, refl) )
+  where
+    good : Now
+    good =
+        record {
+          out = w.out ++ drop w.a (take (w.a + g) rest);
+          a = w.a + g;
+          b = w.b;
+          c = w.c;
+          last = w.last;
+          notes = w.notes;
+          marks = w.marks;
+          places = w.places;
+          wides = w.wides;
+          pixels = w.pixels;
+          known = w.known;
+          runs = ran noted w g;
+          room = cond noted (w.room - 24) w.room;
+          fine = w.fine
+        }
+    rich : (b : Bool) → price b 1 ≤ w.room → (b && ltb w.room 24) ≡ false
+    rich true h = not-below 24 w.room (omega h)
+    rich false h = refl
+    left : (b : Bool) → price b 1 ≤ w.room → cond b (w.room - 24) w.room + price b 1 ≡ w.room
+    left true h = omega h
+    left false h = omega
+    ran-is : (b : Bool) → ran b w g ≡ w.runs ++ cond b (runs_of [ kept g ] w.a (length w.out)) []
+    ran-is false = sym (append-nil w.runs)
+    ran-is true =
+        ap (λ a. ((w.runs ++ [ a ]) ++ [ length w.out % 4294967296 ]) ++ [ g % 4294967296 ]) (let e : w.a % 4294967296 ≡ w.a = omega (have, few) in e)
+          ∙ ap (λ a. ((w.runs ++ [ w.a ]) ++ [ a ]) ++ [ g % 4294967296 ]) (let e : length w.out % 4294967296 ≡ length w.out = omega (fits, small) in e)
+          ∙ ap (λ a. ((w.runs ++ [ w.a ]) ++ [ length w.out ]) ++ [ a ]) (let e : g % 4294967296 ≡ g = omega (have, few) in e)
+          ∙ append_assoc (w.runs ++ [ w.a ]) [ length w.out ] [ g ]
+          ∙ append_assoc w.runs [ w.a ] (length w.out ∷ [ g ])
+
+-- Some bytes of the stream.
+pub piece-along : (x : List ℕ) (from size n : ℕ) (rest : List ℕ) (noted : Bool) (w : Now) → from + size ≤ length x → length w.out + size ≤ n →
+    Along rest noted [ made (take size (drop from x)) ] w (piece x from size n w) × Stays w (piece x from size n w)
+piece-along x from size n rest noted w have fits =
+    let test : (ltb (length x) from || (ltb (length x - from) size || (ltb n (length w.out) || ltb (n - length w.out) size))) ≡ false =
+          or-no _ _ (not-below from _ (omega have)) (or-no _ _ (not-below size _ (omega have)) (or-no _ _ (not-below (length w.out) n (omega fits)) (not-below size (n - length w.out) (omega fits)))) in
+    let new = drop from (take (from + size) x) in
+    let l = [ made (take size (drop from x)) ] in
+    subst (λ b. Along rest noted l w (cond b (bad w) (longer w new)) × Stays w (cond b (bad w) (longer w new))) (sym test)
+      ( (ap (λ y. w.out ++ y) (drop-take from (from + size) x ∙ ap (λ k. take k (drop from x)) (let e : from + size - from ≡ size = omega in e) ∙ sym (append-nil (take size (drop from x))))
+      , omega
+      , sym (append-nil w.runs) ∙ ap (λ l. w.runs ++ l) (none noted)
+      , nothing noted
+      , refl)
+      , (refl, refl, refl, refl, refl, refl) )
+  where
+    none : (b : Bool) → [] ≡ cond b (runs_of [ made (take size (drop from x)) ] w.a (length w.out)) []
+    none true = refl
+    none false = refl
+    nothing : (b : Bool) → w.room + price b 0 ≡ w.room
+    nothing true = omega
+    nothing false = omega
+
+-- ---- all the pieces of a stream
+
+pub total-is : (l : List ℕ) (all : ℕ) → all + summed l < 18446744073709551616 → total all l ≡ all + summed l
+total-is [] all few = omega
+total-is (x ∷ l) all few =
+    let e : (all + x) % 2 ^ 64 ≡ all + x = omega few in ap (λ a. total a l) e ∙ total-is l (all + x) (omega few) ∙ omega
+
+pub behind-kept : (g : ℕ) (l x : List ℕ) → kept_in (behind_first g l x) ≡ length l * g
+behind-kept g [] x = omega
+behind-kept g (s ∷ l) x = let i = behind-kept g l (drop s x) in let e : g + length l * g ≡ suc (length l) * g = omega in ap (λ k. g + k) i ∙ e
+
+pub behind-times : (g : ℕ) (l x : List ℕ) → times (behind_first g l x) ≡ length l
+behind-times g [] x = refl
+behind-times g (s ∷ l) x = ap suc (behind-times g l (drop s x))
+
+pub behind-size : (g : ℕ) (l x : List ℕ) → summed l ≤ length x → size_of (behind_first g l x) ≡ length l * g + summed l
+behind-size g [] x fits = omega
+behind-size g (s ∷ l) x fits =
+    let i = behind-size g l (drop s x) (omega (fits, length-drop s x)) in
+    let e : g + (s + (length l * g + summed l)) ≡ suc (length l) * g + (s + summed l) = omega in
+    ap (λ k. g + (k + size_of (behind_first g l (drop s x)))) (length-take_of_le s x (omega fits)) ∙ ap (λ k. g + (s + k)) i ∙ e
+
+pub pieces-along : (l : List ℕ) (k from : ℕ) (x : List ℕ) (c : Cuts) (rest : List ℕ) (n : ℕ) (noted : Bool) (w : Now) → ((i : ℕ) → get c.sizes (k + i) ≡ get l i) → 1 ≤ k → w.fine ≡ true →
+    from + summed l ≤ length x → length x < 4294967296 → w.a + length l * c.gap ≤ length rest → length rest < 4294967296 → length w.out + (length l * c.gap + summed l) ≤ n → n < 4294967296 → price noted (length l) ≤ w.room →
+    Along rest noted (behind_first c.gap l (drop from x)) w (pieces (length l) k from x c rest n noted w) × Stays w (pieces (length l) k from x c rest n noted w)
+unfolding pieces
+pieces-along [] k from x c rest n noted w at some fine have short left few fits small paid = (along-none rest noted w, (refl, refl, refl, refl, refl, refl))
+pieces-along (s ∷ l) k from x c rest n noted w at some fine have short left few fits small paid =
+    let g = c.gap in
+    let more : g + length l * g ≡ suc (length l) * g = omega in
+    let u = between rest g n noted w in
+    let one = between-along rest g n noted w (omega (more, left)) few (omega (more, fits)) small (cheaper noted (length l) paid) in
+    let two = piece-along x from s n rest noted u (omega have) (omega (along-out rest noted [ kept g ] w u (omega (more, left)) one.0, more, fits)) in
+    let v = piece x from s n u in
+    let first = along-then rest noted [ kept g ] [ made (take s (drop from x)) ] w u v (omega (more, left)) one.0 two.0 in
+    let gone : v.fine ≡ true = first.4 ∙ fine in
+    let both = kept g ∷ [ made (take s (drop from x)) ] in
+    let out : length v.out ≡ length w.out + (g + s) =
+          omega (along-out rest noted both w v (omega (more, left)) first, length-take_of_le s (drop from x) (omega (have, length-drop from x))) in
+    let i = pieces-along l (k + 1) (from + s) x c rest n noted v (λ i. ap (get c.sizes) (let e : k + 1 + i ≡ k + suc i = omega in e) ∙ at (suc i)) omega gone (omega have) short (omega (first.1, more, left)) few (omega (out, more, fits)) small
+          (rest-paid noted (length l) first.3 paid) in
+    let sizes : get c.sizes k ≡ s = ap (get c.sizes) (let e : k ≡ k + 0 = omega in e) ∙ at 0 in
+    let on : pieces (suc (length l)) k from x c rest n noted w ≡ pieces (length l) (k + 1) (from + s) x c rest n noted v =
+          ap (λ b. cond b (pieces (length l) (k + 1) ((from + get c.sizes k) % 2 ^ 64) x c rest n noted (piece x from (get c.sizes k) n (gapped k c rest n noted w))) w) fine
+            ∙ ap (λ s. pieces (length l) (k + 1) ((from + s) % 2 ^ 64) x c rest n noted (piece x from s n (gapped k c rest n noted w))) sizes
+            ∙ ap (λ f. pieces (length l) (k + 1) f x c rest n noted (piece x from s n (gapped k c rest n noted w))) (let e : (from + s) % 2 ^ 64 ≡ from + s = omega (have, short) in e)
+            ∙ ap (λ b. pieces (length l) (k + 1) (from + s) x c rest n noted (piece x from s n (cond b u w))) ((ltb-eq-true_iff 0 k).1 (omega some)) in
+    let z = pieces (length l) (k + 1) (from + s) x c rest n noted v in
+    let all : Along rest noted (behind_first g (s ∷ l) (drop from x)) w z =
+          along-then rest noted both (behind_first g l (drop s (drop from x))) w v z (omega (more, left)) first (subst (λ d. Along rest noted (behind_first g l d) v z) (sym (drop-drop s from x)) i.0) in
+    subst (λ u. Along rest noted (behind_first g (s ∷ l) (drop from x)) w u × Stays w u) (sym on) (all, stays-then w v z (stays-then w u v one.1 two.1) i.1)
+  where
+    cheaper : (b : Bool) (k : ℕ) → price b (suc k) ≤ w.room → price b 1 ≤ w.room
+    cheaper true k h = omega h
+    cheaper false k h = h
+    rest-paid : {r : ℕ} (b : Bool) (k : ℕ) → r + price b 1 ≡ w.room → price b (suc k) ≤ w.room → price b k ≤ r
+    rest-paid true k e h = omega (e, h)
+    rest-paid false k e h = omega (e, h)
+
+pub lying-kept : (c : Lies) (x : List ℕ) → kept_in (lying c x) ≡ (length (sizes_of c) - 1) * gap_of c
+lying-kept as_one x = omega
+lying-kept (in_parts g s l) x = let i = behind-kept g l (drop s x) in let e : length l * g ≡ (suc (length l) - 1) * g = ap (λ k. k * g) (let e : length l ≡ suc (length l) - 1 = omega in e) in i ∙ e
+
+pub lying-size : (c : Lies) (x : List ℕ) → LiesWell c x → size_of (lying c x) ≡ length x + kept_in (lying c x)
+lying-size as_one x well = refl
+lying-size (in_parts g s l) x well =
+    let i = behind-size g l (drop s x) (omega (well.4, length-drop s x)) in omega (i, behind-kept g l (drop s x), length-take_of_le s x (omega well.4), well.4)
+
+-- A stream of 48 bytes or more is put there as it lies.
+pub laid-along : (how : ℕ) (c : Lies) (x rest : List ℕ) (n : ℕ) (noted : Bool) (w : Now) → LiesWell c x → 48 ≤ length x → length x < 4294967296 → w.fine ≡ true →
+    w.a + kept_in (lying c x) ≤ length rest → length rest < 4294967296 → length w.out + size_of (lying c x) ≤ n → n < 4294967296 → price noted (times (lying c x)) ≤ w.room →
+    Along rest noted (lying c x) w (laid x (cuts_of how c) rest n noted w) × Stays w (laid x (cuts_of how c) rest n noted w)
+laid-along how as_one x rest n noted w well long short fine left few fits small paid =
+    let whole : take (length x) (drop 0 x) ≡ x = take_of_length-le x omega in
+    let is : piece x 0 (length x) n w ≡ longer w x =
+          ap (λ b. cond b (bad w) (longer w (drop 0 (take (0 + length x) x))))
+              (or-no (ltb (length x) 0) _ (not-below 0 _ omega)
+                (or-no (ltb (length x - 0) (length x)) _ (not-below (length x) _ omega) (or-no _ _ (not-below (length w.out) n (omega fits)) (not-below (length x) (n - length w.out) (omega fits)))))
+            ∙ ap (longer w) (ap (λ k. take k x) (let e : 0 + length x ≡ length x = omega in e) ∙ take_of_length-le x omega) in
+    let i = piece-along x 0 (length x) n rest noted w omega (omega fits) in
+    subst (λ u. Along rest noted [ made x ] w u × Stays w u) (sym (ap (λ b. cond b (bad w) (longer w x)) (not-below 48 (length x) long)))
+      (subst (λ u. Along rest noted [ made x ] w u × Stays w u) is (subst (λ y. Along rest noted [ made y ] w (piece x 0 (length x) n w) × Stays w (piece x 0 (length x) n w)) whole i))
+laid-along how (in_parts g s l) x rest n noted w well long short fine left few fits small paid =
+    let c = cuts_of how (in_parts g s l) in
+    let y = behind_first g l (drop s x) in
+    let kept' : kept_in y ≡ length l * g = behind-kept g l (drop s x) in
+    let first' : length (take s x) ≡ s = length-take_of_le s x (omega well.4) in
+    let size' : size_of y ≡ length l * g + summed l = behind-size g l (drop s x) (omega (well.4, length-drop s x)) in
+    let one = piece-along x 0 s n rest noted w (omega well.4) (omega (fits, first')) in
+    let v = piece x 0 s n w in
+    let head = [ made (take s x) ] in
+    let out : length v.out ≡ length w.out + s = along-out rest noted head w v (omega left) one.0 ∙ omega first' in
+    let u = pieces (length l) 1 s x c rest n noted v in
+    let i = pieces-along l 1 s x c rest n noted v (λ i. ap (get (s ∷ l)) (let e : 1 + i ≡ suc i = omega in e)) omega (one.0.4 ∙ fine) (omega well.4) short (omega (one.0.1, left, kept')) few (omega (out, fits, first', size')) small
+          (subst (λ k. price noted k ≤ v.room) (behind-times g l (drop s x)) (same-room noted one.0.3 paid)) in
+    let sum : total 0 (s ∷ l) ≡ length x = total-is (s ∷ l) 0 (omega (well.4, short)) ∙ omega well.4 in
+    let is : laid x c rest n noted w ≡ u =
+          unfold pieces in
+            ap (λ b. cond b (bad w) (cond (eqb (suc (length l)) 0) (longer w x) (cond (not (eqb (length x) (total 0 (s ∷ l)))) (bad w) (pieces (suc (length l)) 0 0 x c rest n noted w)))) (not-below 48 (length x) long)
+              ∙ ap (λ b. cond b (longer w x) (cond (not (eqb (length x) (total 0 (s ∷ l)))) (bad w) (pieces (suc (length l)) 0 0 x c rest n noted w))) ((eqb-eq-false_iff (suc (length l)) 0).1 (λ e. omega e))
+              ∙ ap (λ b. cond (not b) (bad w) (pieces (suc (length l)) 0 0 x c rest n noted w)) ((eqb-eq-true_iff (length x) (total 0 (s ∷ l))).1 (sym sum))
+              ∙ ap (λ b. cond b (pieces (length l) 1 ((0 + s) % 2 ^ 64) x c rest n noted v) w) fine
+              ∙ ap (λ f. pieces (length l) 1 f x c rest n noted v) (let e : (0 + s) % 2 ^ 64 ≡ s = omega (well.4, short) in e) in
+    subst (λ u. Along rest noted (made (take s x) ∷ y) w u × Stays w u) (sym is) (along-then rest noted head y w v u (omega left) one.0 i.0, stays-then w v u one.1 i.1)
+  where
+    same-room : {r k : ℕ} (b : Bool) → r + price b 0 ≡ w.room → price b k ≤ w.room → price b k ≤ r
+    same-room true e h = omega (e, h)
+    same-room false e h = omega (e, h)

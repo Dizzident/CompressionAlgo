@@ -2,7 +2,8 @@
 #![total]
 
 //! Path 4: `bwt_decode` of `prototype/fast/fast.c`. A number in front says whether the data was sorted (0 to 2), or coded by its last bytes with
-//! one of five lists of contexts (3 to 7), or that from the end to the start (8 to 12). `by_last` writes what is coded by last bytes, and
+//! one of five lists of contexts (3 to 7), or that from the end to the start (8 to 12). From 13 on it says that the data is a picture, whose bytes
+//! are foretold by those around them, and how long its rows and pixels are. `by_last` writes what is coded by last bytes, and
 //! `by_sorting` sorted data.
 
 use arranged::Order;
@@ -23,44 +24,80 @@ fn turned(mut d: Vec<u8>) -> Vec<u8>
     out
 }
 
-/// Data of n bytes that begins at `at`, and where it ends.
-pub fn restore(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)>
+/// Whether `way` names a picture: by two lists, for pixels of one byte and for longer ones, and with 16 times how long a pixel is, less 1, and 64
+/// times how long a row is, which is a number of whole pixels, from 16 to 65536 bytes.
+fn pictured(way: usize) -> bool
+    ensures { result ≡ specs.pictured way }
+{
+    let row = way / 64;
+    let pixel = way / 16 % 4 + 1;
+    (if pixel == 1 { way % 16 == 5 } else { way % 16 == 6 }) && row >= 16 && row <= 65536 && row % pixel == 0
+}
+
+/// Whether no data is coded in this way: 0 to 4 are lists of contexts, and 5 to 9 the same from the end to the start.
+pub fn refused(way: usize) -> bool
+    ensures { result ≡ specs.refused way }
+{
+    way > 9 && !pictured(way)
+}
+
+/// Whether it was coded from the end to the start.
+fn turns(way: usize) -> bool
+    ensures { result ≡ specs.turns way }
+{
+    way > 4 && way < 10
+}
+
+/// Its list of contexts, with how long the rows and pixels of a picture are.
+fn list_of(way: usize) -> usize
+    ensures { result ≡ specs.list_of way }
+{
+    if turns(way) { way - 5 } else { way }
+}
+
+/// The data in the order in which it is coded, or the other way round.
+fn order(d: Vec<u8>, back: bool) -> Vec<u8>
+    ensures { result ≡ cond back (reverse d) d }
+{
+    if back { turned(d) } else { d }
+}
+
+/// Data of n bytes that begins at `at`, and where it ends. It takes no more than `room` bytes of memory for parts that are told of each other.
+pub fn restore(r: &[u8], at: usize, n: usize, room: u64) -> Option<(Vec<u8>, usize)>
     requires { at ≤ length r.now }
-    ensures all { specs.restore n (drop at r.now) ≡ specs.told r.now result }
+    ensures all { specs.restore n room (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
 {
     let (mode, i) = next(r, at);
     if mode < 3 {
         return sorted::restore(r, at, n as u64);
     }
-    if mode > 12 {
+    let way = mode as usize - 3;
+    if refused(way) {
         return None;
     }
-    let (d, i) = parted::restore(r, i, n, (mode as usize - 3) % 5)?;
-    Some((if mode > 7 { turned(d) } else { d }, i))
+    let (d, i) = parted::restore(r, i, n, list_of(way), room)?;
+    Some((order(d, turns(way)), i))
 }
 
 /// d sorted, read as it is, by columns or by fields. `None` if the order can't be: columns of no width, or wider than 64 KB and the data.
 pub fn by_sorting(d: &[u8], order: Order) -> Option<Vec<u8>>
-    ensures { (w : List ℕ) → result ≡ Some w → (tail : List ℕ) → specs.restore (length d.now) (w ++ tail) ≡ Some (d.now, tail) }
+    ensures { (w : List ℕ) → result ≡ Some w → (room : ℕ) (tail : List ℕ) → specs.restore (length d.now) room (w ++ tail) ≡ Some (d.now, tail) }
 {
     arranged::pack(d, order)
 }
 
-/// d by its last bytes, in one of 10 ways: with one of the five lists of contexts from the start, or from the end. In parts for so many threads
-/// that restore it.
-pub fn by_last(d: &[u8], way: usize, jobs: usize) -> Vec<u8>
-    requires { (length d.now < 2147483648) × (way < 10) }
-    ensures back { (tail : List ℕ) → specs.restore (length d.now) (result ++ tail) ≡ Some (d.now, tail) }
+/// d by its last bytes, in one of 10 ways: with one of the five lists of contexts from the start, or from the end. Or as a picture. In parts for so many threads
+/// that restore it, which are told of each other if `room` bytes of memory do for that. The second result says how many of them restoring needs.
+pub fn by_last(d: &[u8], way: usize, jobs: usize, room: u64) -> (Vec<u8>, u64)
+    requires { (length d.now < 2147483648) × (specs.refused way ≡ false) }
+    ensures back { (room : ℕ) → result.1 ≤ room → (tail : List ℕ) → specs.restore (length d.now) room (result.0 ++ tail) ≡ Some (d.now, tail) }
 {
     let mut out: Vec<u8> = Vec::new();
     put_number(&mut out, way as u64 + 3);
-    if way < 5 {
-        join(&mut out, &parted::pack(d, way, jobs));
-    } else {
-        let mut t: Vec<u8> = Vec::new();
-        join(&mut t, d);
-        join(&mut out, &parted::pack(&turned(t), way - 5, jobs));
-    }
-    out
+    let mut t: Vec<u8> = Vec::new();
+    join(&mut t, d);
+    let (w, takes) = parted::pack(&order(t, turns(way)), list_of(way), jobs, room);
+    join(&mut out, &w);
+    (out, takes)
 }

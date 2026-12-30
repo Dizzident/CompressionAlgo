@@ -1,0 +1,600 @@
+//! Frames are nearly where they should be: where exactly?
+
+use super::counts::{byte, count, float, least, many, odd, over, part, real, rest, share, size, spot, whole, Int, Real};
+use super::edges::{check, foreign, More, REACH};
+use super::kinds::{laid, Found, Kind};
+use super::rows::{highest, pair, piece, Rows};
+use super::second::{tall, three, threes, turn};
+use super::settle::settle;
+use std::num::Wrapping as W;
+
+const GAP: i64 = 64;
+const SOME: i64 = 32;
+
+/// Is there always the same between frames, and not much?
+pub fn even(v: &Found) -> bool {
+    let gap = whole(&v.from, W(1)) - whole(&v.from, W(0)) - v.bytes;
+    for i in 1..v.from.len() {
+        if whole(&v.from, many(i)) - whole(&v.from, many(i) - W(1)) - v.bytes != gap {
+            return false;
+        }
+    }
+    gap.0 <= GAP
+}
+
+/// Do they lie within the data, one after the other?
+fn in_order(from: &[Int], bytes: Int, n: Int) -> bool {
+    let mut end = W(0i64);
+    for &x in from {
+        if x < end || x + bytes > n {
+            return false;
+        }
+        end = x + bytes;
+    }
+    true
+}
+
+/// Are the n bytes from a on the same as those from b on, and all of them there?
+fn same(d: &[u8], a: Int, b: Int, n: Int) -> bool {
+    let (x, y) = (part(d, a, n), part(d, b, n));
+    many(x.len()) == n && many(y.len()) == n && x == y
+}
+
+/// Frame k of a few that are taken from all of them.
+fn nth(k: Int, last: Int) -> Int {
+    k * if last.0 < SOME { W(1) } else { over(last, W(SOME)) }
+}
+
+/// Frames that are equally far apart lie on one grid. Where the edges of a picture are weak, some may have been taken for a few samples off, and then the last one doesn't fit in. What is always
+/// the same between frames tells where the grid is, or if there is nothing between them, the edges of all of them do.
+pub fn grid(d: &[u8], s: Rows, v: &mut Found) {
+    let n = many(d.len());
+    let m = many(v.from.len());
+    let long = v.bytes;
+    let by = s.wide;
+    if m.0 < 3 || long.0 < 1 {
+        return;
+    }
+    let all = least(m - W(1), W(256));
+    let mut dist = W(0i64);
+    let mut often = W(0i64);
+    for i in 0..all.0 {
+        let g = whole(&v.from, W(i) + W(1)) - whole(&v.from, W(i));
+        let mut c = W(0i64);
+        for j in 0..all.0 {
+            if whole(&v.from, W(j) + W(1)) - whole(&v.from, W(j)) == g {
+                c = c + W(1);
+            }
+        }
+        if c > often {
+            often = c;
+            dist = g;
+        }
+    }
+    let gap = dist - long;
+    if gap.0 < 0 || gap.0 > GAP || often.0 < 2 || often * W(2) < all {
+        return;
+    }
+    let start = whole(&v.from, W(0));
+    let (mut lo, mut hi, mut off) = (W(0i64), W(0i64), W(0i64));
+    for i in 1..m.0 {
+        let a = whole(&v.from, W(i)) - start;
+        let r = a - over(a + over(dist, W(2)), dist) * dist;
+        if r < lo {
+            lo = r;
+        }
+        if r > hi {
+            hi = r;
+        }
+        if r.0 != 0 {
+            off = off + W(1);
+        }
+    }
+    let reach = W(32) * s.apart;
+    if hi - lo > W(4) * reach {
+        return;
+    }
+    let last = over(whole(&v.from, m - W(1)) - start + over(dist, W(2)), dist);
+    let mut begin = start;
+    let mut usual = float(0);
+    let mut strange = float(0);
+    let some = least(last, W(SOME));
+    let few = least(m, W(SOME));
+    for i in 0..few.0 {
+        let p = whole(&v.from, if m.0 <= SOME { W(i) } else { over(W(i) * (m - W(1)), W(SOME - 1)) });
+        usual = usual + check(d, s, v.shape, p, v.rows) / count(few);
+        strange = strange + count(foreign(d, s, v.shape, p, long)) / count(few);
+    }
+    let alike = |o: Int| -> bool {
+        if gap.0 < 1 {
+            return true;
+        }
+        let mut ok = true;
+        for k in 1..some.0 {
+            ok = ok && same(d, o + long, o + nth(W(k), last) * dist + long, gap);
+        }
+        ok
+    };
+    if off.0 != 0 || last > m - W(1) || !alike(start) {
+        let mut best = float(0);
+        let mut is = W(-1i64);
+        let from = start + lo - if gap.0 > 0 { over(reach, by) * by } else { W(0) };
+        let to = start + hi + if gap.0 > 0 { reach } else { W(0) };
+        for k in 0..(over(to - from, by) + W(1)).0 {
+            let o = from + W(k) * by;
+            if o.0 < 0 || o + last * dist + long > n || !alike(o) {
+                continue;
+            }
+            let mut g = float(0);
+            for k in 0..(some + W(1)).0 {
+                g = g + count(foreign(d, s, v.shape, o + nth(W(k), last) * dist, long)) / count(some + W(1));
+            }
+            if g > strange || (is.0 >= 0 && g >= best) {
+                continue; // so less of what lies between frames gets into them than now, or as little
+            }
+            let mut h = float(0);
+            for k in 0..(some + W(1)).0 {
+                h = h + check(d, s, v.shape, o + nth(W(k), last) * dist, v.rows) / count(some + W(1));
+            }
+            if h >= (if gap.0 > 0 { share(1, 4) } else { share(8, 10) }) * usual {
+                best = g;
+                is = o;
+            }
+        }
+        if is.0 < 0 && (off.0 != 0 || last > m - W(1)) {
+            return;
+        }
+        if is.0 >= 0 {
+            begin = is;
+        }
+    }
+    // are there more at either end?
+    let quarter = share(1, 4) * usual;
+    let mut first = W(0i64);
+    'before: for _ in 0..d.len() {
+        let x = begin + (first - W(1)) * dist;
+        if x.0 >= 0 && check(d, s, v.shape, x, v.rows) > quarter && (gap.0 < 1 || same(d, begin + long, x + long, gap)) { first = first - W(1) } else { break }
+    }
+    let mut end = last;
+    'behind: for _ in 0..d.len() {
+        let x = begin + (end + W(1)) * dist;
+        if x + long <= n && check(d, s, v.shape, x, v.rows) > quarter && (gap.0 < 1 || same(d, begin + long, x - dist + long, gap)) { end = end + W(1) } else { break }
+    }
+    if off.0 == 0 && begin == start && first.0 == 0 && end == m - W(1) {
+        return;
+    }
+    let mut from: Vec<Int> = Vec::new();
+    for i in first.0..(end + W(1)).0 {
+        from.push(begin + W(i) * dist);
+    }
+    v.from = from;
+}
+
+const BACK: i64 = 48;
+const ON: i64 = 16;
+const MARK: i64 = 4;
+
+/// The place of the four bytes at `mark` around x, or -1 if they aren't there exactly once.
+fn mark_at(d: &[u8], x: Int, mark: u32) -> Int {
+    let mut is = W(-1i64);
+    let from = if x.0 > BACK { x - W(BACK) } else { W(0) };
+    for p in from.0..(least(x + W(ON - MARK), many(d.len()) - W(MARK)) + W(1)).0 {
+        if four(d, W(p)) == mark {
+            if is.0 >= 0 {
+                return W(-1);
+            }
+            is = W(p);
+        }
+    }
+    is
+}
+
+fn four(d: &[u8], p: Int) -> u32 {
+    let b = part(d, p, W(4));
+    if b.len() > 3 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { 0 }
+}
+
+/// Where something of any length lies between frames, there may be the same few bytes before each of them. They tell how far off some are from the others, and where one was missed, as a black one is.
+fn marked(d: &[u8], s: Rows, v: &mut Found) {
+    let n = many(d.len());
+    let m = many(v.from.len());
+    let long = v.bytes;
+    let some = least(m, W(SOME));
+    let pick = |k: Int| -> Int { if m.0 <= SOME { k } else { over(k * (m - W(1)), W(SOME - 1)) } };
+    if m.0 < 4 || long.0 < 1 {
+        return;
+    }
+    let mut mark = 0u32;
+    let mut most = W(0i64);
+    for a in 0..2i64 {
+        for o in 0..BACK + ON - MARK + 1 {
+            let p = whole(&v.from, over(W(a) * m, W(2))) + W(ON - MARK) - W(o);
+            if p.0 < 0 || p + W(MARK) > n {
+                continue;
+            }
+            let b = [byte(d, p), byte(d, p + W(1)), byte(d, p + W(2)), byte(d, p + W(3))];
+            let mut equal = 0usize;
+            for i in 0..4usize {
+                for j in 0..i {
+                    if j < 4 && b[i] == b[j] {
+                        equal = equal.saturating_add(1);
+                    }
+                }
+            }
+            if equal > 1 {
+                continue; // three values at least
+            }
+            let sign = four(d, p);
+            let mut c = W(0i64);
+            for k in 0..some.0 {
+                if c + some - W(k) <= most {
+                    break;
+                }
+                if mark_at(d, whole(&v.from, pick(W(k))), sign).0 >= 0 {
+                    c = c + W(1);
+                }
+            }
+            if c > most {
+                most = c;
+                mark = sign;
+            }
+        }
+    }
+    if most * W(8) < some * W(7) || most.0 < 4 {
+        return;
+    }
+    // what is always the same goes on for `alike` bytes, and frames begin some bytes after the mark
+    let mut at: Vec<Int> = Vec::new();
+    let mut lo = W(9223372036854775807i64);
+    let mut hi = W(0i64);
+    let mut one = W(-1i64);
+    for &x in &v.from {
+        let p = mark_at(d, x, mark);
+        at.push(p);
+        if p.0 >= 0 {
+            if one.0 < 0 {
+                one = p;
+            }
+            lo = least(lo, x - p);
+            if x - p > hi {
+                hi = x - p;
+            }
+        }
+    }
+    let mut alike = W(MARK);
+    'on: for _ in 0..BACK + ON {
+        if alike.0 >= BACK + ON {
+            break;
+        }
+        let mut ok = true;
+        for &p in &at {
+            if p.0 >= 0 && !(p + alike < n && byte(d, p + alike) == byte(d, one + alike)) {
+                ok = false;
+            }
+        }
+        if ok { alike = alike + W(1) } else { break }
+    }
+    let mut more = W(0i64);
+    'back: for _ in 0..BACK {
+        let mut ok = true;
+        for &p in &at {
+            if p.0 >= 0 && !(p > more && byte(d, p - more - W(1)) == byte(d, one - more - W(1))) {
+                ok = false;
+            }
+        }
+        if ok { more = more + W(1) } else { break }
+    }
+    for p in 0..at.len() {
+        if p < at.len() && at[p].0 >= 0 {
+            at[p] = at[p] - more;
+        }
+    }
+    one = one - more;
+    alike = alike + more;
+    lo = lo + more;
+    hi = hi + more;
+    // of the places around it, the one where nothing foreign is in the frames. The edges have to fit there, too
+    let mut is = lo;
+    let mut had = W(9223372036854775807i64);
+    let around = W(16) * s.apart;
+    for k in 0..(over(hi - lo + W(2) * around, s.wide) + W(1)).0 {
+        let c = lo - around + W(k) * s.wide;
+        let mut fit = true;
+        for &p in &at {
+            if p.0 >= 0 && ((p + c).0 < 0 || p + c + long > n) {
+                fit = false;
+            }
+        }
+        if !fit {
+            continue;
+        }
+        let mut all = W(0i64);
+        for k in 0..some.0 {
+            let p = whole(&at, pick(W(k)));
+            if p.0 >= 0 {
+                all = all + foreign(d, s, v.shape, p + c, long);
+            }
+        }
+        if all < had {
+            had = all;
+            is = c;
+        }
+    }
+    if hi > lo || is != lo {
+        let (mut a, mut b) = (float(0), float(0));
+        for k in 0..some.0 {
+            let k = pick(W(k));
+            let p = whole(&at, k);
+            if p.0 >= 0 {
+                a = a + check(d, s, v.shape, whole(&v.from, k), v.rows);
+                b = b + check(d, s, v.shape, p + is, v.rows);
+            }
+        }
+        if b < share(1, 4) * a {
+            return;
+        }
+    }
+    // all of them there, and those that were missed
+    let most = over(n, long) + W(1);
+    let len = least(alike, W(16));
+    let sign = part(d, one, len);
+    let mut to: Vec<Int> = Vec::new();
+    let mut end = W(0i64);
+    for i in 0..(m + W(1)).0 {
+        let i = W(i);
+        let p = whole(&at, i);
+        let next = if i == m { n } else if p.0 >= 0 { p + is } else { whole(&v.from, i) };
+        if i < m && (next < end || next + long > n) {
+            continue;
+        }
+        if len.0 >= 6 {
+            let mut skip = end;
+            for p in end.0..(next - long - is + W(1)).0 {
+                let p = W(p);
+                if p < skip || next - end < long || many(to.len()) >= most {
+                    continue;
+                }
+                let y = p + is;
+                if y >= end && part(d, p, len) == sign {
+                    to.push(y);
+                    end = y + long;
+                    skip = end;
+                }
+            }
+        }
+        if i < m && many(to.len()) < most {
+            to.push(next);
+            end = next + long;
+        }
+    }
+    if many(to.len()) >= m {
+        v.from = to;
+    }
+}
+
+/// Which bits are used by the samples of n bytes.
+fn used(d: &[u8], at: Int, n: Int) -> Int {
+    let mut any = 0u32;
+    let b = part(d, at, n);
+    for i in 0..b.len() / 2 {
+        let k = i * 2;
+        if k < b.len() && b.len() - k > 1 {
+            any = any | b[k] as u32 | (b[k + 1] as u32) << 8;
+        }
+    }
+    W(any as i64)
+}
+
+/// Samples of two bytes use only some of their bits, and what lies between frames, sound or a mark, doesn't keep to that. So wherever a sample has more bits than those in the middle of the frames,
+/// there is no frame, and one that was taken for some samples off is moved. If it doesn't fit in anywhere, it's left out, but not for a bright spot that no other frame has.
+pub fn ranged(d: &[u8], v: &mut Found) {
+    let n = many(d.len());
+    let m = many(v.from.len());
+    let long = v.bytes;
+    let mut any = 0i64;
+    for &x in &v.from {
+        any = any | used(d, x + over(long, W(8)) * W(2), over(long, W(2))).0;
+    }
+    let most = W(1i64 << (highest(W(any)).0 & 63)) - W(1);
+    let mut to: Vec<Int> = Vec::new();
+    for i in 0..m.0 {
+        let x = whole(&v.from, W(i));
+        let first = if to.len() > 0 { whole(&to, many(to.len()) - W(1)) + long } else { W(0) };
+        let its = used(d, x, long);
+        let mut at = x;
+        if its > most {
+            let middle = x + over(long, W(4)) * W(2);
+            let end = if W(i) + W(1) < m { whole(&v.from, W(i) + W(1)) + over(long, W(2)) } else { n };
+            let mut lo = middle;
+            let mut hi = middle;
+            'down: for _ in 0..d.len() {
+                if lo - W(2) >= first && lo > middle - long && pair(d, lo - W(2)) <= most { lo = lo - W(2) } else { break } // a frame may lie from there on
+            }
+            'up: for _ in 0..d.len() {
+                if hi + W(2) <= end && hi < middle + long && pair(d, hi) <= most { hi = hi + W(2) } else { break } // and has to end there
+            }
+            if hi - lo >= long {
+                at = if at < lo { lo } else if at + long > hi { hi - long } else { at };
+            } else if its.0 >= 16384 {
+                continue; // more bits than can be packed
+            }
+        }
+        if at >= first {
+            to.push(at);
+        }
+    }
+    v.from = to;
+}
+
+fn rows_of(v: &Found) -> Rows {
+    super::rows::rows(v.shape.row, if v.shape.wide.0 == 2 { v.bits } else { W(0) }, v.apart)
+}
+
+/// Where the frames are exactly, or None if they can't all be there.
+fn exactly(d: &[u8], v: Found) -> Option<Found> {
+    let n = many(d.len());
+    let s = rows_of(&v);
+    let wide = s.wide;
+    let bits = if wide.0 == 2 { v.bits } else { W(0) };
+    let mut v = v;
+    grid(d, s, &mut v);
+    if !even(&v) {
+        // something that isn't always as long lies between them
+        let was = laid(v.kind, v.shape.row, wide, v.rows, bits, copied(&v.from));
+        v = tall(d, s, v, bits);
+        let (x, _) = settle(d, s, v.shape, v.rows, &v.from, W(REACH));
+        if in_order(&x, v.bytes, n) {
+            v.from = x;
+        } else if v.bytes != was.bytes {
+            v = was; // not so tall then
+            let (x, _) = settle(d, s, v.shape, v.rows, &v.from, W(REACH));
+            if in_order(&x, v.bytes, n) {
+                v.from = x;
+            }
+        }
+    }
+    if !in_order(&v.from, v.bytes, n) {
+        return None;
+    }
+    if !even(&v) {
+        marked(d, s, &mut v);
+    }
+    if wide.0 == 2 {
+        ranged(d, &mut v);
+        if v.from.len() < 2 {
+            return None;
+        }
+    }
+    // what takes a start to tell
+    if v.shape.more == More::Nothing && v.apart == wide {
+        match threes(d, s, &v, bits) {
+            Some(x) => v = x,
+            None => {
+                if three(d, s, &v.from, v.rows) {
+                    let from = copied(&v.from);
+                    v = laid(Kind::Full, v.shape.row, wide, over(v.rows, W(3)), bits, from);
+                }
+            }
+        }
+    }
+    if v.kind == Kind::ColorFirst || v.kind == Kind::ColorSecond {
+        let kind = turn(d, s, &v);
+        let from = copied(&v.from);
+        v = laid(kind, v.shape.row, wide, v.rows, bits, from);
+    }
+    Some(v)
+}
+
+fn copied(l: &[Int]) -> Vec<Int> {
+    let mut out: Vec<Int> = Vec::with_capacity(l.len());
+    out.extend_from_slice(l);
+    out
+}
+
+fn twin(v: &Found) -> Found {
+    Found { kind: v.kind, shape: v.shape, apart: v.apart, bits: v.bits, rows: v.rows, bytes: v.bytes, sure: v.sure, from: copied(&v.from) }
+}
+
+/// In a plane, samples next to each other are the most alike. If those 2 to 4 apart are more so, these are colors in turn, as in a picture whose rows were taken for frames.
+/// 0 if it can't be a plane, 1 if that isn't sure, 2 if it looks like one.
+fn plane_like(d: &[u8], s: Rows, v: &Found) -> usize {
+    let p = v.plane(0);
+    let mut c = [W(0i64); 5];
+    let mut x = 0u64;
+    if p.wide.0 < 40 {
+        return 1;
+    }
+    let m = many(v.from.len());
+    for _ in 0..1024usize {
+        x = x.wrapping_add(0x9E3779B97F4A7C15);
+        let t = over(W((x >> 40) as i64) * m, W(16777216));
+        let y = over(W((x.wrapping_mul(0x5851F42D4C957F2D) >> 32) as i64) * p.high, W(4294967296));
+        let a = W(4) + over(W((x.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as i64) * (p.wide - W(35)), W(4294967296));
+        let at = whole(&v.from, t) + y * p.row + a * s.wide;
+        for o in 1..5usize {
+            c[o] = c[o] + piece(d, s, at, at - many(o) * s.wide, 32);
+        }
+    }
+    let low = least(c[2], least(c[3], c[4]));
+    if low >= c[1] { 2 } else if low * W(4) >= c[1] * W(3) { 1 } else { 0 }
+}
+
+fn first(d: &[u8], seen: &super::rows::Seen) -> Option<Found> {
+    let mut lags: Vec<Int> = Vec::new();
+    let best = if seen.long.len() > 0 { seen.long[0].1 } else { float(0) };
+    for &(l, had) in &seen.long {
+        if had <= count(W(3)) * (best + share(2, 100)) {
+            lags.push(l); // rows were at most 1.8 times as unlike as the best
+        }
+    }
+    let wide = seen.bits.0 > 0;
+    if if wide { seen.smooth[2] } else { seen.smooth[1] } {
+        let mut tried: Vec<Int> = Vec::new();
+        let mut later = W(0i64);
+        for &l in &lags {
+            if let Some(v) = super::halves::halves(d, l, seen.bits, &mut tried, &mut later) {
+                return Some(v);
+            }
+        }
+        if later.0 != 0 {
+            let s = super::rows::rows(later, seen.bits, if wide { W(2) } else { W(1) });
+            if let Some(v) = super::halves::halves_at(d, s, seen.bits, &mut later) {
+                return Some(v);
+            }
+        }
+    }
+    let mut apart = seen.apart;
+    if d.len() < 1048576 || (if wide { !seen.smooth[2] } else { apart.0 == 2 && !(seen.smooth[1] || seen.smooth[4]) }) {
+        return None; // it takes some milliseconds to see that rows of one length aren't those of frames, which small data isn't worth
+    }
+    if apart.0 == 2 {
+        apart = if seen.smooth[1] { W(1) } else { W(4) };
+    }
+    let mut tried: Vec<Int> = Vec::new();
+    for &l in &lags {
+        if let Some(v) = super::whole::wholes(d, l, seen.bits, if wide { W(2) } else { apart }, &mut tried) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn frames(d: &[u8]) -> Option<Found> {
+    let seen = super::rows::first_look(d)?;
+    let one = first(d, &seen);
+    if let Some(v) = &one {
+        if v.sure && even(v) {
+            let mut v = twin(v);
+            let s = rows_of(&v);
+            grid(d, s, &mut v);
+            if s.wide.0 == 2 {
+                ranged(d, &mut v);
+            }
+            return if v.from.len() > 1 { Some(v) } else { None };
+        }
+    }
+    let mut lags: Vec<Int> = Vec::new();
+    for &(l, _) in &seen.long {
+        lags.push(l);
+    }
+    if let Some(v) = super::second::second(d, &lags, seen.bits, &one) {
+        if let Some(v) = exactly(d, v) {
+            return Some(v);
+        }
+    }
+    exactly(d, one?)
+}
+
+/// The frames of video in the data, if it has some.
+pub fn find(d: &[u8]) -> Option<Found> {
+    let mut v = frames(d)?;
+    if v.sure {
+        let s = rows_of(&v);
+        let is = plane_like(d, s, &v);
+        if is < 1 {
+            return None;
+        }
+        v.sure = is == 2;
+    }
+    Some(v)
+}

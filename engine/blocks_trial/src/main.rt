@@ -5,12 +5,14 @@
 //! `blocks_trial -r PACKED OUT PACKED OUT ..` restores archives, from the disk and once more from memory, and prints "ok" or why they
 //! are refused.
 
-use blocks::{pieces, restore, table, Fault, Parts, Source};
+use blocks::{pieces, Fault, Parts, Source};
 use inside::Packed;
+use outline::table;
 use std::env;
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use whole::{restore, Halt, Sink};
 
 struct Files {
     names: Vec<String>,
@@ -113,6 +115,36 @@ impl Source for Files {
     }
 }
 
+struct Kept {
+    bytes: Vec<u8>,
+}
+
+impl Sink for Kept {
+    fn put(&mut self, more: &[u8]) -> bool {
+        self.bytes.extend_from_slice(more);
+        true
+    }
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let from = if at < self.bytes.len() as u64 { at as usize } else { self.bytes.len() };
+        let to = if self.bytes.len() - from < n { self.bytes.len() } else { from + n };
+        Some(self.bytes[from..to].to_vec())
+    }
+}
+
+fn whole_of<S: Source>(s: &S) -> Result<Vec<u8>, Fault> {
+    let mut out = Kept { bytes: Vec::new() };
+    match restore(s, &Packed, &mut out) {
+        Ok(_) => Ok(out.bytes),
+        Err(Halt::Refused(f)) => Err(f),
+        Err(Halt::Unwritten) => Err(Fault::Unread),
+    }
+}
+
 fn kind(f: Fault) -> &'static str {
     match f {
         Fault::Unread => "unread",
@@ -138,7 +170,7 @@ fn restored(name: &str, out: &str) -> String {
         Some(p) => p,
         None => return String::from("too long"),
     };
-    match (restore(&f, &Packed), restore(&parts, &Packed)) {
+    match (whole_of(&f), whole_of(&parts)) {
         (Ok(a), Ok(b)) => {
             if a != b {
                 return String::from("the disk and the memory DIFFER");
@@ -176,7 +208,7 @@ fn main() {
                 Ok(t) => {
                     let mut line = format!("{} bytes in {} blocks:", t.n, t.blocks.len());
                     for b in &t.blocks {
-                        line.push_str(&format!(" {}+{} at {}+{} sum {} mib {}", b.from, b.length, b.at, b.size, b.sum, b.mib));
+                        line.push_str(&format!(" {}+{} holds {} at {}+{} sum {} mib {} list {} mark {}", b.from, b.span, b.length, b.at, b.size, b.sum, b.mib, b.list, b.mark));
                     }
                     println!("{}", line);
                 }

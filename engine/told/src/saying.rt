@@ -1,0 +1,273 @@
+//! How the matches are named: `tl_say`.
+
+use lists::{at16, at64, put16};
+use mirror::Side;
+use numbers::size;
+use wishes::even;
+
+ghost { from Rattle.mirror.specs use Goes };
+ghost { use Rattle.told.specs.Naming as naming };
+
+/// How what is said is foretold: by the same of before, and by the last four places.
+#[derive(Drop)]
+pub struct Saying {
+    pub p: Vec<u16>,     // 0: is there one more; 2: is it near where one of the last four would go on; 6: how many bytes come before; 38, 102: how far back
+    pub apart: Vec<u64>, // of the last four, the newest first: how much nearer the place is to the start of its part
+    pub part: Vec<u64>,  // which part that is; 0: there was none
+    pub some: bool,      // whether one was named before the last step
+    pub fine: bool,      // whether all can be
+}
+
+pub fn fresh() -> Saying
+    ensures { result ≡ naming.fresh }
+{
+    Saying { p: vec![2048; 166], apart: vec![0; 4], part: vec![0; 4], some: false, fine: true }
+}
+
+/// What a counter says from now on.
+fn rated(v: u16, b: bool) -> u16
+    ensures { result ≡ naming.rated v b }
+{
+    let v = v as u32;
+    ((if b { v + 4096u32.saturating_sub(v) / 16 } else { v - v / 16 }) % 65536) as u16
+}
+
+/// What it says of the next bit.
+fn chance(v: u16) -> u32
+    ensures value { result ≡ naming.chance v }
+    ensures small { result < 4096 }
+{
+    if v < 32 { 32 } else if v > 4064 { 4064 } else { v as u32 }
+}
+
+#[inline(always)]
+fn bit<S: Side>(s: &mut S, p: &mut Vec<u16>, i: usize, want: bool) -> bool
+    ensures goes { Goes S-Side.writes (naming.bit_at i p.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new) }
+{
+    let v = at16(p, i);
+    let b = s.bit(chance(v), want);
+    put16(p, i, rated(v, b));
+    b
+}
+
+/// `deep` more bits of a number, each foretold by those before it, behind a 1.
+fn climb<S: Side>(s: &mut S, p: &mut Vec<u16>, base: usize, deep: u32, want: u32) -> u64
+    requires { base < 65536 }
+    ensures goes { Goes S-Side.writes (naming.climb deep base 1 p.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new) }
+{
+    let mut node: u64 = 1;
+    let mut k: u32 = deep;
+    'climb: while k > 0 {
+        k -= 1;
+        let b = bit(s, p, base + node as usize % 65536, want >> (k % 32) & 1 == 1);
+        node = node % 65536 * 2 + if b { 1 } else { 0 };
+    }
+    node
+}
+
+/// A number: how many bits it has, in `deep` bits, and then those below the leading one.
+pub fn number<S: Side>(s: &mut S, p: &mut Vec<u16>, base: usize, deep: u32, want: u64) -> u64
+    requires { base < 65536 }
+    ensures goes { Goes S-Side.writes (naming.number deep base p.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new) }
+{
+    let long = climb(s, p, base, deep, size(want)).saturating_sub(if deep == 5 { 32 } else { 64 });
+    if long < 2 {
+        return long;
+    }
+    even(s, 1, (long % 64).saturating_sub(1) as u32, want)
+}
+
+fn apart(a: u64, b: u64) -> u64 {
+    if a < b { b - a } else { a - b }
+}
+
+/// Which of the last four goes on closest by, or 4.
+pub fn nearest(m: &Saying, back: u64, part: u64) -> usize {
+    let mut best: u64 = 4096;
+    let mut by: usize = 4;
+    for i in 0..4usize {
+        let d = apart(back, at64(&m.apart, i));
+        if at64(&m.part, i) == part && d < best {
+            best = d;
+            by = i;
+        }
+    }
+    by
+}
+
+/// Which of the last four, from the k-th last of them on, or 4.
+fn choice<S: Side>(s: &mut S, p: &mut Vec<u16>, want: usize) -> usize
+    ensures goes { Goes S-Side.writes (naming.choice 4 p.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, p.new) }
+    ensures small { result ≤ 4 }
+{
+    let mut k: usize = 4;
+    'choice: while k > 0 {
+        if bit(s, p, 6 - k, want == 4 - k) {
+            return 4 - k;
+        }
+        k -= 1;
+    }
+    4
+}
+
+/// v in front, and what stood at `by` is gone.
+pub fn moved(l: &[u64], by: usize, v: u64) -> Vec<u64>
+    ensures { result ≡ naming.moved l.now by v }
+{
+    let mut out: Vec<u64> = Vec::new();
+    out.push(v);
+    out.push(at64(l, if by < 1 { 1 } else { 0 }));
+    out.push(at64(l, if by < 2 { 2 } else { 1 }));
+    out.push(at64(l, if by < 3 { 3 } else { 2 }));
+    out
+}
+
+/// How far from the last one, with the sign in the lowest bit.
+fn further(was: u64, v: u64) -> u64
+    ensures { result ≡ naming.further was v }
+{
+    if v % 2 == 1 { was.saturating_sub(v / 2 + 1) } else { was.saturating_add(v / 2) }
+}
+
+/// Such a place stands in front now, for the one that stood at `by`.
+fn gone_on(m: &mut Saying, by: usize, a: u64, z: u64)
+    ensures { m.new ≡ naming.gone_on m.old by a z }
+{
+    let l = moved(&m.apart, by, a);
+    m.apart = l;
+    let l = moved(&m.part, by, z);
+    m.part = l;
+}
+
+/// Where a match goes on: how much nearer that is to the start of its part, and which part it is. Here, close to where the one at `by` would.
+fn by_last<S: Side>(s: &mut S, m: &mut Saying, by: usize, back: u64) -> (u64, u64)
+    ensures goes { Goes S-Side.writes (naming.by_last m.old by) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let was = at64(&m.apart, by);
+    let z = at64(&m.part, by);
+    let d = apart(back, was);
+    let v = number(s, &mut m.p, 102, 6, if back < was { d.wrapping_mul(2).wrapping_sub(1) } else { d.wrapping_mul(2) });
+    let a = further(was, v);
+    gone_on(m, by, a, z);
+    (a, z)
+}
+
+/// And here anywhere.
+fn anew<S: Side>(s: &mut S, m: &mut Saying, back: u64, part: u64) -> (u64, u64)
+    ensures goes { Goes S-Side.writes (naming.anew m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let z = even(s, 0, 6, part.wrapping_sub(1)).saturating_add(1);
+    let a = number(s, &mut m.p, 38, 6, back);
+    gone_on(m, 4, a, z);
+    (a, z)
+}
+
+fn place<S: Side>(s: &mut S, m: &mut Saying, back: u64, part: u64) -> (u64, u64)
+    ensures goes { Goes S-Side.writes (naming.place m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let near = nearest(m, back, part);
+    let by = choice(s, &mut m.p, near);
+    if by < 4 {
+        return by_last(s, m, by, back);
+    }
+    anew(s, m, back, part)
+}
+
+/// The three numbers for a match of part k that begins with byte `at` of it, `back` bytes nearer to the start of part z, if that can be.
+fn called(bounds: &[u64], k: usize, at: u64, end: u64, back: u64, z: u64) -> Option<(u64, u64, u64)>
+    ensures { result ≡ naming.called bounds.now k at end back z }
+{
+    let y = z as usize;
+    let to = at64(bounds, y);
+    let stop = at64(bounds, y.saturating_add(1));
+    if at > end || z == 0 || y.saturating_add(1) >= bounds.len() || y == k || back < 4160 || back > at || at - back >= stop.saturating_sub(to) {
+        return None;
+    }
+    Some((at.saturating_add(at64(bounds, 1)), to.saturating_add(at - back).saturating_add(4294967296), stop.saturating_add(4294967296)))
+}
+
+/// The names so far in this step.
+#[derive(Drop)]
+pub struct Names {
+    pub list: Vec<u64>,
+    pub at: u64,    // with which byte the last one begins
+    pub some: bool, // whether there is one
+    pub on: bool,   // whether there may be more
+}
+
+/// Which counter says whether there is one more.
+fn which(a: bool, b: bool) -> usize
+    ensures { result ≡ naming.which a b }
+{
+    if a || b { 1 } else { 0 }
+}
+
+/// a, and the one that begins with byte `at`, if it can be.
+fn with_name(m: &mut Saying, a: Names, at: u64, end: u64, one: Option<(u64, u64, u64)>) -> Names
+    ensures { (result, m.new) ≡ naming.with_name a at end m.old one }
+{
+    let mut list = a.list;
+    match one {
+        Some((begin, there, stop)) => {
+            list.push(begin);
+            list.push(there);
+            list.push(stop);
+            Names { list, at, some: true, on: at < end }
+        }
+        None => {
+            m.fine = false;
+            Names { list, at, some: true, on: false }
+        }
+    }
+}
+
+/// None so far.
+fn begins(from: u64, end: u64, fine: bool) -> Names
+    ensures { result ≡ naming.begins from end fine }
+{
+    Names { list: Vec::new(), at: from, some: false, on: from < end && fine }
+}
+
+/// One more, or none. `named` has what the packer wants, from `next` on.
+fn another<S: Side>(s: &mut S, m: &mut Saying, a: Names, bounds: &[u64], k: usize, end: u64, named: &[u64], next: usize) -> Names
+    ensures goes { Goes S-Side.writes (naming.another bounds.now k end m.old a) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let first = at64(named, next);
+    let was = at64(named, next.saturating_add(1));
+    let part = at64(named, next.saturating_add(2));
+    if !bit(s, &mut m.p, which(a.some, m.some), first > a.at && first <= end) {
+        return Names { list: a.list, at: a.at, some: a.some, on: false };
+    }
+    let at = a.at.saturating_add(number(s, &mut m.p, 6, 5, first.wrapping_sub(a.at).wrapping_sub(1))).saturating_add(1);
+    let (back, z) = place(s, m, first.wrapping_sub(was), part);
+    with_name(m, a, at, end, called(bounds, k, at, end, back, z))
+}
+
+/// The byte up to which names can stand: 4,096 later, and before the last one of the part.
+fn until(bounds: &[u64], k: usize, from: u64) -> u64
+    ensures { result ≡ naming.until bounds.now k from }
+{
+    let last = at64(bounds, k.saturating_add(1)).saturating_sub(at64(bounds, k)).saturating_sub(1);
+    let most = from.saturating_add(4096);
+    if last < most { last } else { most }
+}
+
+/// The matches that begin after byte `from` of part k, up to 4,096 bytes later and before its last byte. For each: the byte that it begins with
+/// if the first part stands in front, its place, and where it ends. Places are those in all of the data, and 2^32 more. `named` has those that
+/// the packer wants, from `next` on: for each the byte of part k, the byte of the other part that it goes on from, and which part that is.
+pub fn say<S: Side>(s: &mut S, m: &mut Saying, bounds: &[u64], k: usize, from: u64, named: &[u64], next: usize) -> Vec<u64>
+    ensures goes { Goes S-Side.writes (naming.say bounds.now k from m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let end = until(bounds, k, from);
+    let mut a = begins(from, end, m.fine);
+    let mut left: usize = 4096;
+    'say: while left > 0 {
+        if !a.on {
+            break;
+        }
+        a = another(s, m, a, bounds, k, end, named, next.saturating_add((4096 - left) * 3));
+        left -= 1;
+    }
+    m.some = a.some;
+    a.list
+}

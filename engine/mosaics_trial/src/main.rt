@@ -1,0 +1,92 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `mosaics_trial CASES OUT` finds the pictures of cosines in each piece of data in CASES, which has its length in front in 4 bytes, and writes a line for each: where it is, how
+//! it was written, and a sum of its numbers. Then comes a line on the data without them: how long the rest and the notes are, and sums of both. What `cosines` makes of these has
+//! to be the data again.
+
+use std::env;
+use std::fs;
+use std::time::Instant;
+
+fn four(d: &[u8], i: usize) -> usize {
+    d[i] as usize | (d[i + 1] as usize) << 8 | (d[i + 2] as usize) << 16 | (d[i + 3] as usize) << 24
+}
+
+fn say(out: &mut Vec<u8>, v: usize) {
+    out.extend_from_slice(v.to_string().as_bytes());
+    out.push(32);
+}
+
+fn sum(d: &[u8]) -> usize {
+    let mut sum: u32 = 0x811c9dc5;
+    for &b in d {
+        sum = (sum ^ b as u32).wrapping_mul(0x01000193);
+    }
+    sum as usize
+}
+
+/// The data without its pictures, if any gets smaller.
+fn without(d: &[u8], out: &mut Vec<u8>) {
+    let Some(x) = mosaics::without(d, 2147483648) else {
+        return;
+    };
+    let mut r: Vec<u8> = Vec::new();
+    blocks::put_number(&mut r, x.count as u64);
+    blocks::join(&mut r, &x.notes);
+    let good = match cosines::restore(&r, 0, &x.left, d.len(), x.room) {
+        Some((back, end)) => end == r.len() && back[..] == d[..],
+        None => false,
+    };
+    for v in [if good { 1 } else { 0 }, x.count, x.left.len(), x.notes.len(), sum(&x.left), sum(&x.notes)] {
+        say(out, v);
+    }
+    out.push(10);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let d = fs::read(&args[1]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let start = Instant::now();
+    while i < d.len() {
+        let n = four(&d, i);
+        let p = &d[i + 4..i + 4 + n];
+        let mut f = mosaics::finder(n);
+        let mut from = 0;
+        loop {
+            let Some(c) = mosaics::find(&mut f, p, from) else {
+                break;
+            };
+            let g = scans::group(c.kind);
+            for v in [c.at, c.raw, c.kind, c.groups, c.across, c.way.every, c.way.spare as usize, c.way.first, c.way.others] {
+                say(&mut out, v);
+            }
+            say(&mut out, if g.apart { c.way.first2 } else { 0 });
+            say(&mut out, if g.apart { c.way.others2 } else { 0 });
+            for v in [c.steps.0, c.steps.1, c.passes.len(), c.cut, c.cut2] {
+                say(&mut out, v);
+            }
+            for q in &c.passes {
+                for v in [q.at, q.raw, q.p.color, q.p.from, q.p.to, if q.p.more { 1 } else { 0 }, q.p.back, q.p.back2] {
+                    say(&mut out, v);
+                }
+            }
+            let mut sum: u32 = 0x811c9dc5;
+            let x = f.numbers();
+            for k in 0..c.groups * g.many * 64 {
+                sum = (sum ^ (x[k] as i32 & 65535).cast_unsigned()).wrapping_mul(0x01000193);
+            }
+            say(&mut out, sum as usize);
+            out.push(10);
+            from = c.at + c.raw;
+        }
+        without(p, &mut out);
+        out.push(45);
+        out.push(10);
+        i += 4 + n;
+    }
+    println!("{}", start.elapsed().as_millis());
+    fs::write(&args[2], &out).unwrap();
+}

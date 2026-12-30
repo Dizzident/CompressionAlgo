@@ -1,0 +1,1097 @@
+//! Pictures that are stored in several passes: `passes.h`. First comes a rough one of the first numbers of all blocks, then some of the others, a further bit of these, and so on.
+//!
+//! What a pass holds isn't read from any header, but found by trial. It has its own table right before it, it ends where a whole number of blocks does, with ones for the bits that
+//! are left over, and all passes have to agree on how many blocks there are.
+
+use crate::codes::{begin, fill, left, number, symbol, table, take, Bits, Codes, BLOCKS, SIZES};
+use crate::plain::{lists_of, Reader, Seen, MOST};
+use crate::reading::{loosen, most, nothing, Loose, DEEPEST};
+use crate::rows::{log2, Color, WIDEST};
+use crate::{Part, Picture, Way};
+use blocks::join;
+use lists::{at8, put_weight, weight, wrap};
+use scans::{color, group, spot, write_pass, Group, Ink, Lay, Pass};
+use std::mem;
+use std::num::MaybeNan;
+
+type Real = MaybeNan<f64>;
+
+/// Codes start at most so far behind their table, or behind the pass before if they have none.
+const NEAR: usize = 24;
+/// The fewest blocks, and the most passes.
+const FEWEST: usize = 32;
+const PASSES: usize = 24;
+/// The kind of groups that are single blocks.
+const SINGLE: usize = 4;
+/// Up to which number a pass goes, the usual ones first.
+const UP_TO: [u8; 15] = [63, 5, 2, 8, 12, 18, 9, 3, 1, 4, 6, 7, 14, 20, 27];
+
+/// The bytes of one segment, and where it starts.
+#[derive(Drop)]
+struct Segment {
+    b: Loose,
+    from: Option<usize>,
+}
+
+/// Where a segment ends that starts at `at`: before a 255 that no 0 follows.
+fn end_of(d: &[u8], at: usize) -> usize {
+    let mut late = false;
+    for i in at..d.len() {
+        if late {
+            late = false;
+            if d[i] > 0 {
+                return i.saturating_sub(1);
+            }
+        } else {
+            late = d[i] == 255;
+        }
+    }
+    d.len()
+}
+
+/// Loads the segment from there on. False if none can start there.
+fn load(d: &[u8], s: &mut Segment, at: usize) -> bool {
+    if at >= d.len() || d.len() - at < 3 || d[at] == 255 && d[at + 1] > 0 {
+        return false;
+    }
+    if s.from != Some(at) {
+        loosen(d, at, d.len(), &mut s.b);
+        s.from = Some(at);
+    }
+    s.b.marks.len() == 0 && s.b.m > 0 && s.b.end < d.len()
+}
+
+/// A table right behind there: where it is, and how long.
+fn behind(d: &[u8], after: usize, want: u32) -> Option<(usize, Codes, usize)> {
+    for at in after..after.saturating_add(8) {
+        if let Some((t, len)) = table(d, at, 1, want) {
+            return Some((at, t, len));
+        }
+    }
+    None
+}
+
+/// Whether a segment ends here, with ones for the bits that are left over.
+fn ended(b: &Bits, u: &[u8]) -> bool {
+    let mut b = *b;
+    fill(&mut b, u);
+    let rest = left(&b);
+    if rest < 0 || rest > 7 {
+        return false;
+    }
+    let n = (rest.cast_unsigned() % 8) as u32;
+    take(&mut b, n) == (1u32 << n) - 1
+}
+
+/// The number z of a block that begins at `at`.
+#[inline(always)]
+fn set(x: &mut Vec<i16>, at: usize, z: usize, v: i16) {
+    put_weight(x, at.saturating_add(spot(z)), v);
+}
+
+/// Blocks that end here, this one too: 2^r and what r bits say.
+fn run_of(b: &mut Bits, r: u32) -> usize {
+    let r = r % 16;
+    (1usize << r).saturating_add(take(b, r) as usize)
+}
+
+/// The first pass over numbers from..to of a color, whose blocks go to x one after the other. Says whether there are `blocks` of them. If not, x is as it was: all 0 from `from` on.
+fn first_of(s: &Loose, t: &Codes, from: usize, to: usize, blocks: usize, x: &mut Vec<i16>) -> bool {
+    let u = &s.u;
+    let mut b = begin(0, s.m);
+    let mut k: usize = 0;
+    for _ in 0..blocks {
+        if k >= blocks {
+            break;
+        }
+        let at = k.saturating_mul(64);
+        let mut run: usize = 1;
+        let mut right = true;
+        let mut z = from;
+        for _ in 0..64usize {
+            if z > to {
+                break;
+            }
+            fill(&mut b, u);
+            let Some(v) = symbol(&mut b, t) else {
+                right = false;
+                break;
+            };
+            let (r, size) = (v as u32 / 16, v as u32 % 16);
+            if size == 0 && r < 15 {
+                run = run_of(&mut b, r);
+                break;
+            }
+            z = z.saturating_add(r as usize);
+            if z > to || size == 0 && z == to {
+                right = false;
+                break;
+            }
+            if size > 0 {
+                set(x, at, z, wrap(number(&mut b, size)));
+            }
+            z = z.saturating_add(1);
+        }
+        if !right || left(&b) < 0 {
+            break;
+        }
+        k = k.saturating_add(if run > 0 { run } else { 1 });
+        if left(&b) < 8 && ended(&b, u) {
+            if k == blocks {
+                return true;
+            }
+            break;
+        }
+    }
+    for i in 0..blocks {
+        if i > k {
+            break;
+        }
+        for z in from..64 {
+            set(x, i.saturating_mul(64), z, 0);
+        }
+    }
+    false
+}
+
+fn bit(b: &mut Bits, u: &[u8]) -> i32 {
+    fill(b, u);
+    (take(b, 1) % 2) as i32
+}
+
+/// A number with one more bit.
+fn more(b: &mut Bits, u: &[u8], y: i16) -> i16 {
+    let v = bit(b, u);
+    wrap(if y < 0 { (2 * y as i32).wrapping_sub(v) } else { (2 * y as i32).wrapping_add(v) })
+}
+
+/// A block of a pass with one more bit of numbers 1 to 63. `run` blocks have nothing new, this one too. Returns how many they are then, or nothing if it can't be that.
+fn refined(b: &mut Bits, u: &[u8], t: &Codes, run: usize, x: &mut Vec<i16>, at: usize) -> Option<usize> {
+    let mut run = run;
+    let mut z: usize = 1;
+    for _ in 0..64usize {
+        if run > 0 || z > 63 {
+            break;
+        }
+        fill(b, u);
+        let v = symbol(b, t)?;
+        let (r, size) = (v as u32 / 16, v % 16);
+        if size > 1 {
+            return None;
+        }
+        let mut new: i16 = 0;
+        if size > 0 {
+            new = if bit(b, u) > 0 { 1 } else { -1 };
+        } else if r < 15 {
+            fill(b, u);
+            run = run_of(b, r);
+            break;
+        }
+        // It comes behind r zeros.
+        let mut zeros = r;
+        for _ in 0..64usize {
+            if z > 63 {
+                break;
+            }
+            let y = weight(x, at.saturating_add(spot(z)));
+            if y != 0 {
+                let y = more(b, u, y);
+                set(x, at, z, y);
+            } else if zeros == 0 {
+                break;
+            } else {
+                zeros -= 1;
+            }
+            z = z.saturating_add(1);
+        }
+        if new != 0 {
+            if z > 63 {
+                return None;
+            }
+            set(x, at, z, new);
+        }
+        if left(b) < 0 {
+            return None;
+        }
+        z = z.saturating_add(1);
+    }
+    if run > 0 {
+        for z in z..64 {
+            let y = weight(x, at.saturating_add(spot(z)));
+            if y != 0 {
+                let y = more(b, u, y);
+                set(x, at, z, y);
+            }
+        }
+        run -= 1;
+    }
+    if left(b) < 0 { None } else { Some(run) }
+}
+
+/// A pass with one more bit of numbers 1 to 63 of `blocks` blocks. Those that were 0 may become 1 or -1.
+fn finer_of(s: &Loose, t: &Codes, blocks: usize, x: &mut Vec<i16>) -> bool {
+    let mut b = begin(0, s.m);
+    let mut run: usize = 0;
+    for k in 0..blocks {
+        match refined(&mut b, &s.u, t, run, x, k.saturating_mul(64)) {
+            Some(r) => run = r,
+            None => return false,
+        }
+    }
+    run == 0 && ended(&b, &s.u)
+}
+
+/// The first pass over the first numbers: groups of blocks in turns. One number for each block goes to x. Returns whether there are `groups` groups.
+fn firsts(s: &Loose, g: &Group, t: &Codes, t2: &Codes, groups: usize, x: &mut Vec<i16>) -> bool {
+    let mut b = begin(0, s.m);
+    let mut last = [0i32; 3];
+    x.clear();
+    for i in 0..groups {
+        for j in 0..g.many {
+            let k = color(g, j % 64);
+            fill(&mut b, &s.u);
+            let Some(v) = symbol(&mut b, if k > 0 && g.apart { t2 } else { t }) else {
+                return false;
+            };
+            last[k] = last[k].wrapping_add(number(&mut b, v as u32));
+            if last[k] < -DEEPEST || last[k] > DEEPEST || left(&b) < 0 {
+                return false;
+            }
+            x.push(wrap(last[k]));
+        }
+        if left(&b) < 8 && ended(&b, &s.u) {
+            return groups - i == 1;
+        }
+    }
+    false
+}
+
+// ---- how many there are
+
+/// What a pass is read as: groups of first numbers, or if `to` isn't 0, blocks with their numbers from 1 to that.
+#[derive(Clone, Copy)]
+struct How<'a> {
+    g: Group,
+    t: &'a Codes,
+    t2: &'a Codes,
+    to: usize,
+}
+
+/// How many more groups or blocks there are. 0 if it is wrong.
+fn step(b: &mut Bits, u: &[u8], h: &How<'_>) -> usize {
+    if h.to == 0 {
+        for j in 0..h.g.many {
+            fill(b, u);
+            let k = color(&h.g, j % 64);
+            let Some(s) = symbol(b, if k > 0 && h.g.apart { h.t2 } else { h.t }) else {
+                return 0;
+            };
+            number(b, s as u32);
+        }
+        return 1;
+    }
+    let mut z: usize = 1;
+    for _ in 0..64usize {
+        if z > h.to {
+            break;
+        }
+        fill(b, u);
+        let Some(v) = symbol(b, h.t) else {
+            return 0;
+        };
+        let (r, size) = (v as u32 / 16, v as u32 % 16);
+        if size == 0 && r < 15 {
+            return run_of(b, r);
+        }
+        z = z.saturating_add(r as usize);
+        if z > h.to || size == 0 && z == h.to {
+            return 0;
+        }
+        number(b, size);
+        z = z.saturating_add(1);
+    }
+    1
+}
+
+/// The bits left after each of the first steps, how many blocks there were by then, and how many there are in all if it ends well.
+#[derive(Drop)]
+struct Trail {
+    left: Vec<isize>,
+    count: Vec<usize>,
+    all: Option<usize>,
+}
+
+/// All of it, from byte `from` on, and how many bytes were read.
+fn walk(s: &Loose, from: usize, h: &How<'_>) -> (Trail, usize) {
+    let mut b = begin(from, s.m);
+    let mut t = Trail { left: Vec::new(), count: Vec::new(), all: None };
+    let mut count: usize = 0;
+    for _ in 0..u32::MAX {
+        let more = step(&mut b, &s.u, h);
+        let rest = left(&b);
+        if more == 0 || rest < 0 {
+            break;
+        }
+        count = count.saturating_add(more);
+        if t.left.len() < 256 {
+            t.left.push(rest);
+            t.count.push(count);
+        }
+        if rest < 8 && ended(&b, &s.u) {
+            t.all = Some(count);
+            b.at = s.m;
+            break;
+        }
+    }
+    (t, b.at.saturating_sub(from))
+}
+
+enum Told {
+    Wrong,
+    Apart, // it doesn't get in step soon
+    Count(usize),
+}
+
+/// The same from another start, by the trail of an earlier one.
+fn told(s: &Loose, from: usize, h: &How<'_>, t: &Trail) -> Told {
+    let mut b = begin(from, s.m);
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    for _ in 0..u32::MAX {
+        if i >= t.left.len() {
+            break;
+        }
+        let more = step(&mut b, &s.u, h);
+        let rest = left(&b);
+        if more == 0 || rest < 0 {
+            return Told::Wrong;
+        }
+        count = count.saturating_add(more);
+        if rest < 8 && ended(&b, &s.u) {
+            return Told::Count(count);
+        }
+        for k in i..t.left.len() {
+            if t.left[k] <= rest {
+                break;
+            }
+            i = k + 1;
+        }
+        if i < t.left.len() && i < t.count.len() && t.left[i] == rest {
+            return match t.all {
+                Some(all) => Told::Count(all.saturating_sub(t.count[i]).saturating_add(count)),
+                None => Told::Wrong,
+            };
+        }
+    }
+    Told::Apart
+}
+
+/// How many groups or blocks there are from each of the bytes at..at + NEAR as a start, in a segment that ends at `end`, or 0 if none can start there.
+fn counts(r: &mut Reader, d: &[u8], s: &mut Segment, at: usize, end: usize, h: &How<'_>) -> Vec<usize> {
+    let mut l: Vec<usize> = Vec::new();
+    let mut trails: Vec<Trail> = Vec::new(); // what is in step with one that is wrong is wrong as well. A wrong start may give a whole number of blocks by chance
+    let good = load(d, s, at);
+    let mut off: usize = 0;
+    for k in 0..NEAR {
+        let here = at.saturating_add(k);
+        if !good || here >= end || r.budget <= 0 {
+            break;
+        }
+        if k > 0 {
+            // A 0 behind a 255 is no start.
+            if at8(d, here.saturating_sub(1)) == 255 {
+                l.push(0);
+                continue;
+            }
+            off = off.saturating_add(1);
+        }
+        if off >= s.b.m {
+            break;
+        }
+        let mut found: Option<usize> = None;
+        for i in 0..6usize {
+            if i >= trails.len() {
+                break;
+            }
+            match told(&s.b, off, h, &trails[trails.len() - 1 - i]) {
+                Told::Apart => {}
+                Told::Wrong => {
+                    found = Some(0);
+                    break;
+                }
+                Told::Count(n) => {
+                    found = Some(n);
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(n) => l.push(n),
+            None => {
+                let (t, used) = walk(&s.b, off, h);
+                r.spend(used.saturating_add(16));
+                l.push(match t.all {
+                    Some(n) => n,
+                    None => 0,
+                });
+                trails.push(t);
+            }
+        }
+    }
+    l
+}
+
+fn nth(l: &[usize], i: usize) -> usize {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+// ---- how blocks lie
+
+/// What is known of a picture so far.
+#[derive(Clone, Drop)]
+struct Plan {
+    at: usize,
+    kind: usize,
+    groups: usize,
+    across: usize,
+    cut: usize,
+    cut2: usize,
+    passes: Vec<Part>,
+}
+
+fn plan(at: usize, kind: usize, groups: usize) -> Plan {
+    Plan { at, kind, groups, across: 0, cut: 0, cut2: 0, passes: Vec::new() }
+}
+
+impl Plan {
+    fn color(&self, k: usize) -> Color {
+        Color { g: group(self.kind), color: k, across: self.across, down: if self.across > 0 { self.groups / self.across } else { 0 } }
+    }
+
+    /// How many blocks of a color are in a row in a pass of its own, which leaves out what only fills up the last group, and how many rows there are.
+    fn wide(&self, k: usize) -> usize {
+        self.color(k).wide().saturating_sub(if k > 0 { 0 } else { self.cut })
+    }
+
+    fn high(&self, k: usize) -> usize {
+        self.color(k).high().saturating_sub(if k > 0 { 0 } else { self.cut2 })
+    }
+}
+
+/// How the blocks of the first color, `have` of them in a pass of their own, may lie in all groups: in full rows, of which the last column and the last row may be left out if they
+/// only fill up a group. Gives the next such way after the one that p has.
+fn shape(p: &mut Plan, have: usize) -> bool {
+    let g = group(p.kind);
+    let w = if g.wide > 1 { 2 } else { 1 };
+    let h = if g.high > 1 { 2 } else { 1 };
+    let mut skip = if p.across > 0 { p.cut2.saturating_mul(w).saturating_add(p.cut).saturating_add(1) } else { 0 };
+    let first = if p.across > 2 { p.across } else { 2 };
+    let end = if p.groups < WIDEST { p.groups } else { WIDEST };
+    for across in first..end.saturating_add(1) {
+        if across > 0 && p.groups % across == 0 {
+            for cut in skip..w * h {
+                let (x, y) = (cut % w, cut / w);
+                if (across.saturating_mul(w).saturating_sub(x)).saturating_mul((p.groups / across).saturating_mul(h).saturating_sub(y)) == have {
+                    p.across = across;
+                    p.cut = x;
+                    p.cut2 = y;
+                    return true;
+                }
+            }
+        }
+        skip = 0;
+    }
+    false
+}
+
+/// The numbers of each color, block after block; the first ones in groups, or if each color had its own pass, by color; and how many blocks each has.
+#[derive(Drop)]
+struct Numbers {
+    a: [Vec<i16>; 3],
+    own: [Vec<i16>; 3],
+    firsts: Vec<i16>,
+    apart: bool,
+    blocks: [usize; 3],
+}
+
+fn no_numbers() -> Numbers {
+    Numbers { a: [Vec::new(), Vec::new(), Vec::new()], own: [Vec::new(), Vec::new(), Vec::new()], firsts: Vec::new(), apart: false, blocks: [0; 3] }
+}
+
+fn whole(v: i64) -> Real {
+    waves::whole(v)
+}
+
+/// How likely such a way is. A block's first cosine down the block tells how it gets darker or lighter from top to bottom, and that agrees with the blocks above and below it, if
+/// they are that. So it is across. If there is nothing to tell by, pictures are rather square than long.
+fn likely(p: &Plan, x: &Numbers) -> Real {
+    let c = p.color(0);
+    let (wide, high) = (p.wide(0), p.high(0));
+    let mut both = [waves::float(0); 2];
+    let mut own = [whole(1); 2];
+    let mut other = [whole(1); 2];
+    let first = |bx: usize, by: usize| {
+        if x.apart {
+            weight(&x.own[0], by.saturating_mul(wide).saturating_add(bx)) as i64
+        } else {
+            weight(&x.firsts, c.block(bx, by) / 64) as i64
+        }
+    };
+    let all = wide.saturating_mul(high);
+    let step = (all / 20000).saturating_mul(2).saturating_add(1);
+    if wide < 3 || high < 1 {
+        return whole(-9);
+    }
+    let end = wide.saturating_mul(high - 1);
+    for k in 0..end {
+        let i = wide.saturating_add(k.saturating_mul(step));
+        if i >= end {
+            break;
+        }
+        let (bx, by) = (i % wide, i / wide);
+        let at = i.saturating_mul(64);
+        let y = [weight(&x.a[0], at.saturating_add(1)) as i64, weight(&x.a[0], at.saturating_add(8)) as i64];
+        if bx == 0 || bx == wide - 1 || y[0] == 0 && y[1] == 0 {
+            continue;
+        }
+        let d = [first(bx - 1, by) - first(bx + 1, by), first(bx, by.saturating_sub(1)) - first(bx, by.saturating_add(1))];
+        for q in 0..2usize {
+            both[q] = both[q] + whole(d[q]) * whole(y[q]);
+            own[q] = own[q] + whole(y[q]) * whole(y[q]);
+            other[q] = other[q] + whole(d[q]) * whole(d[q]);
+        }
+    }
+    let long = log2(whole((wide % MOST) as i64) / whole((high % MOST) as i64));
+    let long = if long < waves::float(0) { -long } else { long };
+    both[0] / (own[0] * other[0]).sqrt() + both[1] / (own[1] * other[1]).sqrt() - long / whole(100)
+}
+
+/// The likeliest way of kinds from..to.
+fn choose(p: &mut Plan, x: &Numbers, from: usize, to: usize) {
+    let mut best = p.clone();
+    let mut top = whole(-9);
+    for kind in from..to {
+        let mut is = p.clone();
+        is.kind = kind;
+        is.across = 0;
+        for _ in 0..4 * WIDEST {
+            if !shape(&mut is, x.blocks[0]) {
+                break;
+            }
+            let l = likely(&is, x);
+            if top < l {
+                top = l;
+                best = is.clone();
+            }
+        }
+    }
+    *p = best;
+}
+
+// ---- the passes behind the first
+
+/// Which colors a pass may be of, the likeliest first. It can often be read as one of another color as well. So those that are more likely go first: the rest of the color before
+/// it, or if that was the usual first bit of the first color, one without any; then the others that aren't complete; then further bits, for the color that had the fewest. `late`
+/// turns the first of these around.
+fn picks(colors: usize, next: &[usize; 3], finer: &[usize; 3], before: &Pass, late: bool) -> Vec<usize> {
+    let mut l: Vec<usize> = Vec::new();
+    if next[0] == 1 {
+        l.push(0);
+        return l;
+    }
+    let last = before.color;
+    let on = last < 3 && before.from > 0 && !before.more && next[last] < 64 && (last > 0 || before.to != 5) != late;
+    let mut pick = |what: usize, least: usize, l: &mut Vec<usize>| {
+        for i in 0..3usize {
+            let k = 2 - i;
+            let is = match what {
+                0 => on && k == last,
+                1 => next[k] == 1,
+                2 => next[k] > 1 && next[k] < 64 && !(on && k == last),
+                _ => next[k] == 64 && finer[k] == least,
+            };
+            if k < colors && is {
+                l.push(k);
+            }
+        }
+    };
+    for what in 0..3usize {
+        pick(what, 0, &mut l);
+    }
+    for least in 0..PASSES {
+        if l.len() >= 6 {
+            break;
+        }
+        pick(3, least, &mut l);
+    }
+    l
+}
+
+/// The passes from the second on, with their codes `far` behind their tables. Says whether there is no further table behind the last one that fits.
+fn follow(r: &mut Reader, d: &[u8], s: &mut Segment, p: &mut Plan, x: &mut Numbers, far: usize, late: bool) -> bool {
+    let g = group(p.kind);
+    let mut next = [1usize; 3];
+    let mut finer = [0usize; 3];
+    for k in 0..g.colors {
+        if k < 3 {
+            x.blocks[k] = p.wide(k).saturating_mul(p.high(k));
+            x.a[k] = vec![0i16; x.blocks[k].saturating_mul(64) % MOST];
+        }
+    }
+    let mut bits_more: usize = 0;
+    for _ in 0..PASSES {
+        if p.passes.len() == 0 || p.passes.len() >= PASSES || r.budget <= 0 {
+            break;
+        }
+        let before = p.passes[p.passes.len() - 1];
+        let end = before.at.saturating_add(before.raw);
+        let mut fits: Option<Part> = None;
+        let there = behind(d, end, BLOCKS);
+        let none = there.is_none();
+        if let Some((place, t, len)) = there {
+            let at = place.saturating_add(len).saturating_add(far);
+            let pick = picks(g.colors, &next, &finer, &before.p, late);
+            let good = load(d, s, at);
+            for &k in &pick {
+                if !good || k >= 3 || fits.is_some() {
+                    break;
+                }
+                r.spend((s.b.m / 16).saturating_add(64));
+                let back = at.saturating_sub(place);
+                if next[k] > 63 {
+                    let mut y = x.a[k].clone();
+                    if finer_of(&s.b, &t, x.blocks[k], &mut y) {
+                        x.a[k] = y;
+                        finer[k] = finer[k].saturating_add(1);
+                        fits = Some(Part { at, raw: 0, p: Pass { from: 1, to: 63, color: k, more: true, back, back2: 0 } });
+                    }
+                    continue;
+                }
+                for i in 0..15usize {
+                    // Where there are few numbers, more than one range may fit. The usual first one of the first color is up to 5, and any other up to the end.
+                    let nth = if i < 2 && k == 0 && next[0] == 1 && !late { 1 - i } else { i };
+                    let to = UP_TO[nth] as usize;
+                    if to < next[k] || !first_of(&s.b, &t, next[k], to, x.blocks[k], &mut x.a[k]) {
+                        continue;
+                    }
+                    fits = Some(Part { at, raw: 0, p: Pass { from: next[k], to, color: k, more: false, back, back2: 0 } });
+                    next[k] = to + 1;
+                    break;
+                }
+            }
+        } else {
+            // Without a table: a further bit of each first number, just as they are.
+            let k = if p.passes[0].p.color < 3 { bits_more % (if g.colors > 1 { 3 } else { 1 }) } else { 3 };
+            let bits = if k < 3 { x.blocks[k] } else { p.groups.saturating_mul(g.many) };
+            for at in end..end.saturating_add(NEAR) {
+                if !load(d, s, at) || s.b.m != bits.saturating_add(7) / 8 {
+                    continue;
+                }
+                let spare = (s.b.m.saturating_mul(8).saturating_sub(bits) % 8) as u32;
+                let ones = (1u32 << spare) - 1;
+                if at8(&s.b.u, s.b.m.saturating_sub(1)) as u32 & ones != ones {
+                    continue;
+                }
+                fits = Some(Part { at, raw: 0, p: Pass { from: 0, to: 0, color: k, more: true, back: 0, back2: 0 } });
+                bits_more = bits_more.saturating_add(1);
+                break;
+            }
+        }
+        let Some(mut q) = fits else {
+            return none;
+        };
+        q.raw = s.b.end.saturating_sub(q.at);
+        p.passes.push(q);
+    }
+    false
+}
+
+/// The further bits of the first numbers.
+fn deeper(d: &[u8], s: &mut Segment, p: &Plan, x: &mut Numbers) {
+    for k in 1..p.passes.len() {
+        let q = p.passes[k];
+        if q.p.from > 0 || !q.p.more || !load(d, s, q.at) {
+            continue;
+        }
+        let y = if q.p.color < 3 { &mut x.own[q.p.color] } else { &mut x.firsts };
+        for i in 0..y.len() {
+            let v = (at8(&s.b.u, i / 8) >> (7 - i % 8)) % 2;
+            let old = weight(y, i);
+            put_weight(y, i, wrap(2 * old as i32 + v as i32));
+        }
+    }
+}
+
+// ---- the first numbers of each color in a pass of its own
+
+/// One of the three: its table, where the codes may start, where they end, and how many blocks there are from each start.
+#[derive(Drop)]
+struct One {
+    t: Codes,
+    place: usize,
+    s: usize,
+    e: usize,
+    count: Vec<usize>,
+}
+
+/// The three, the first of which goes from `start` to `end`, and how many bytes of marks are between table and codes.
+fn three(r: &mut Reader, d: &[u8], s: &mut Segment, place: usize, start: usize, end: usize) -> Option<(Vec<One>, usize)> {
+    let g = group(SINGLE);
+    let mut l: Vec<One> = Vec::new();
+    let mut skip: usize = 0;
+    let (mut place, mut start, mut end) = (place, start, end);
+    for k in 0..3usize {
+        let t = if k == 0 {
+            table(d, place, 1, SIZES)?.0
+        } else {
+            let (at, t, len) = behind(d, end, SIZES)?;
+            place = at;
+            start = at.saturating_add(len);
+            skip = 0;
+            for _ in 0..2usize {
+                if start < d.len() && d.len() - start > 2 && d[start] == 255 && d[start + 1] > 0 {
+                    start += 2;
+                    skip = skip.saturating_add(2);
+                }
+            }
+            end = end_of(d, start);
+            if end >= d.len() {
+                return None;
+            }
+            t
+        };
+        let count = counts(r, d, s, start, end, &How { g, t: &t, t2: &t, to: 0 });
+        l.push(One { t, place, s: start, e: end, count });
+    }
+    Some((l, skip))
+}
+
+/// The numbers, if codes start so far behind the tables.
+fn colors_apart(d: &[u8], s: &mut Segment, l: &[One], far: usize) -> Option<(Plan, Numbers)> {
+    if l.len() != 3 {
+        return None;
+    }
+    let (n0, n1) = (nth(&l[0].count, far), nth(&l[1].count, far));
+    if n0 < FEWEST || n1 < 4 || nth(&l[2].count, far) != n1 || n0 > n1.saturating_mul(4) || n0 < n1 || n0 > most(d.len().saturating_sub(l[0].s), 1) {
+        return None;
+    }
+    let mut p = plan(l[0].s.saturating_add(far), 0, n1);
+    let mut found = false;
+    for kind in 0..SINGLE {
+        p.kind = kind;
+        p.across = 0;
+        if shape(&mut p, n0) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let one = group(SINGLE);
+    let mut x = no_numbers();
+    x.apart = true;
+    for k in 0..3usize {
+        let q = &l[k];
+        let at = q.s.saturating_add(far);
+        if !load(d, s, at) || !firsts(&s.b, &one, &q.t, &q.t, nth(&q.count, far), &mut x.own[k]) {
+            return None;
+        }
+        p.passes.push(Part { at, raw: q.e.saturating_sub(at), p: Pass { from: 0, to: 0, color: k, more: false, back: at.saturating_sub(q.place), back2: 0 } });
+    }
+    Some((p, x))
+}
+
+/// The first numbers in groups, from those by color. Those of blocks that only fill up a group aren't in such passes. They are as their neighbors, which costs least.
+fn joined(p: &Plan, x: &mut Numbers) {
+    let g = group(p.kind);
+    x.firsts = vec![0i16; p.groups.saturating_mul(g.many) % MOST];
+    for k in 0..g.colors {
+        let c = p.color(k);
+        let (wide, high) = (p.wide(k), p.high(k));
+        if k > 2 || wide == 0 || high == 0 {
+            continue;
+        }
+        for by in 0..c.high() {
+            for bx in 0..c.wide() {
+                let (u, v) = (if bx < wide { bx } else { wide - 1 }, if by < high { by } else { high - 1 });
+                let y = weight(&x.own[k], v.saturating_mul(wide).saturating_add(u));
+                put_weight(&mut x.firsts, c.block(bx, by) / 64, y);
+            }
+        }
+    }
+}
+
+// ---- all together
+
+/// All numbers, in groups as they take turns. Nothing if some are larger than the coder takes them, which has up to 10 bits for all but the first, as there are in other pictures.
+fn together(p: &Plan, x: &Numbers) -> Option<Vec<i16>> {
+    let g = group(p.kind);
+    let all = p.groups.saturating_mul(g.many);
+    if all > 6291456 {
+        return None;
+    }
+    let mut y = vec![0i16; all * 64];
+    for k in 0..g.colors {
+        let c = p.color(k);
+        let wide = p.wide(k);
+        if k > 2 || wide == 0 {
+            continue;
+        }
+        for i in 0..x.blocks[k] {
+            let to = c.block(i % wide, i / wide);
+            for z in 1..64usize {
+                let v = weight(&x.a[k], i.saturating_mul(64).saturating_add(z));
+                if v < -1023 || v > 1023 {
+                    return None;
+                }
+                put_weight(&mut y, to.saturating_add(z), v);
+            }
+        }
+    }
+    for i in 0..all {
+        let v = weight(&x.firsts, i);
+        if (v as i32) < -DEEPEST || v as i32 > DEEPEST {
+            return None;
+        }
+        put_weight(&mut y, i * 64, v);
+    }
+    Some(y)
+}
+
+/// Whether each pass comes out as it was.
+fn same(r: &mut Reader, d: &[u8], p: &Plan, x: &[i16]) -> bool {
+    let g = group(p.kind);
+    let down = p.color(1).high();
+    if d.len() > MOST || p.across > WIDEST || down > 4294967296 {
+        return false;
+    }
+    let l = Lay { g, across: p.across, down, cut: p.cut, cut2: p.cut2 };
+    let mut after: Vec<Pass> = Vec::new();
+    for q in &p.passes {
+        after.push(q.p);
+    }
+    for k in 0..p.passes.len() {
+        let q = p.passes[k];
+        let end = q.at.saturating_add(q.raw);
+        if end > d.len() || q.at > end || k >= after.len() || q.p.to > 63 || q.p.color > 3 || q.p.from > 0 && q.p.color > 2 {
+            return false;
+        }
+        // `again` has the bytes before the pass, among which are its tables.
+        if r.again.len() > q.at {
+            r.again.truncate(q.at);
+        } else {
+            let from = r.again.len();
+            join(&mut r.again, &d[from..q.at]);
+        }
+        if r.again.len() != q.at {
+            return false;
+        }
+        let mut w = Ink { out: mem::take(&mut r.again), n: d.len(), bits: 0, have: 0, good: true };
+        write_pass(&mut w, &l, &q.p, &after[k + 1..after.len()], x);
+        let good = w.good && w.out.len() == end && w.out[q.at..end] == d[q.at..end];
+        r.again = mem::take(&mut w.out);
+        if !good {
+            r.again.truncate(q.at);
+            return false;
+        }
+    }
+    true
+}
+
+/// The second table, where the codes of the first pass may start, and where they end.
+fn second(d: &[u8], after: usize) -> Option<(usize, Codes, usize, usize, usize)> {
+    let mut end: Option<usize> = None;
+    let mut skip = false;
+    for s in after..after.saturating_add(NEAR) {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if s >= d.len() || d.len() - s < 65 {
+            break;
+        }
+        if d[s] == 255 && d[s + 1] > 0 {
+            end = None;
+            skip = true;
+            continue;
+        }
+        if end.is_some() {
+            continue;
+        }
+        let e = end_of(d, s);
+        end = Some(e);
+        if e.saturating_sub(s) >= FEWEST / 16 {
+            if let Some((place, t, len)) = behind(d, e, SIZES | BLOCKS) {
+                return Some((place, t, len, s, e));
+            }
+        }
+    }
+    None
+}
+
+/// A picture whose first pass has the first numbers of all colors, as far as it can be read.
+fn mixed(r: &mut Reader, d: &[u8], tables: &[Seen], s: &mut Segment, head: &mut Segment, t: &Codes, place: usize, len: usize, start: usize, end: usize) -> Option<(Plan, Numbers, usize, usize)> {
+    let have = tables.len();
+    if have == 0 {
+        return None;
+    }
+    // How many groups the first pass has, for each kind of them and each start. If they all have the same table, how many numbers there are holds for any order of colors.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut each: Option<Vec<usize>> = None;
+    for kind in 0..7usize {
+        let g = group(kind);
+        let first = if g.apart && have > 1 { have - 2 } else { have - 1 };
+        let (a, b) = (&tables[first].t, &tables[have - 1].t);
+        if first + 1 == have {
+            if each.is_none() {
+                each = Some(counts(r, d, head, start, end, &How { g: group(SINGLE), t: b, t2: b, to: 0 }));
+            }
+            let mut l: Vec<usize> = Vec::new();
+            if let Some(e) = &each {
+                for i in 0..e.len() {
+                    l.push(if g.many > 0 && e[i] % g.many == 0 { e[i] / g.many } else { 0 });
+                }
+            }
+            groups.push(l);
+        } else {
+            groups.push(if a.may & SIZES > 0 { counts(r, d, head, start, end, &How { g, t: a, t2: b, to: 0 }) } else { Vec::new() });
+        }
+    }
+    // Where the codes start can't be seen, as a start that is a little early mostly gives some blocks too many. But all passes have them equally far behind their tables, and only
+    // the right one fits them all. Whichever fits most of them is taken.
+    let from = place.saturating_add(len);
+    let mut at = from;
+    for _ in 0..2usize {
+        if at < d.len() && d.len() - at > 1 && d[at] == 255 && d[at + 1] > 0 {
+            at += 2;
+        }
+    }
+    let last = end_of(d, at);
+    let mut best: Option<(Plan, Numbers, usize, usize)> = None;
+    let mut reached: usize = 0;
+    if last >= d.len() {
+        return None;
+    }
+    for i in 0..15usize {
+        if r.budget <= 0 {
+            break;
+        }
+        let blocks = counts(r, d, s, at, last, &How { g: group(SINGLE), t, t2: t, to: UP_TO[i] as usize });
+        for far in 0..blocks.len() {
+            let n = nth(&blocks, far);
+            if n < FEWEST {
+                continue;
+            }
+            for kind in 0..7usize {
+                let g = group(kind);
+                let in_one = g.wide.saturating_mul(g.high);
+                if kind >= groups.len() {
+                    break;
+                }
+                for k in 0..groups[kind].len() {
+                    let l = &groups[kind];
+                    let all = nth(l, k);
+                    let begins = start.saturating_add(k);
+                    let some = all.saturating_mul(in_one);
+                    if all < 1 || some < n || some > n.saturating_mul(2).saturating_add(8) || in_one == 1 && all != n || all > most(d.len().saturating_sub(start), g.many) {
+                        continue;
+                    }
+                    let mut again = false;
+                    for j in 0..k {
+                        again = again || nth(l, j) == all;
+                    }
+                    let mut is = plan(begins, kind, all);
+                    if again || !shape(&mut is, n) {
+                        continue;
+                    }
+                    let first = if g.apart && have > 1 { have - 2 } else { have - 1 };
+                    let back = begins.saturating_sub(tables[first].at);
+                    let back2 = if first + 1 < have { begins.saturating_sub(tables[have - 1].at) } else { 0 };
+                    is.passes.push(Part { at: begins, raw: end.saturating_sub(begins), p: Pass { from: 0, to: 0, color: 3, more: false, back, back2 } });
+                    for late in 0..2usize {
+                        let mut one = is.clone();
+                        let mut x = no_numbers();
+                        let whole = follow(r, d, s, &mut one, &mut x, at.saturating_sub(from).saturating_add(far), late > 0);
+                        let many = one.passes.len();
+                        if many > reached {
+                            reached = many;
+                            best = Some((one, x, first, have - 1));
+                        }
+                        if whole {
+                            return best;
+                        }
+                        if many <= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Is a picture in passes behind the last table, which ends at `after`? Then its numbers are in r.
+pub fn passes(tables: &[Seen], r: &mut Reader, d: &[u8], after: usize) -> Option<Picture> {
+    let have = tables.len();
+    if have == 0 || tables[have - 1].t.may & SIZES == 0 {
+        return None;
+    }
+    // The second pass is behind the first, with its own table. If there is none, neither is this.
+    let (place, t, len, start, end) = second(d, after)?;
+    let mut s = Segment { b: nothing(), from: None };
+    let mut found: Option<(Plan, Numbers)> = None;
+    if t.may & SIZES > 0 {
+        if let Some((l, skip)) = three(r, d, &mut s, tables[have - 1].at, start, end) {
+            // A start that is a little early may fit these three. Only the right one fits those behind them.
+            let mut reached: usize = 0;
+            for far in 0..NEAR {
+                let Some((mut p, mut x)) = colors_apart(d, &mut s, &l, far) else {
+                    continue;
+                };
+                let whole = follow(r, d, &mut s, &mut p, &mut x, skip.saturating_add(far), false);
+                if p.passes.len() > reached {
+                    reached = p.passes.len();
+                    found = Some((p, x));
+                }
+                if whole {
+                    break;
+                }
+            }
+        }
+        if let Some((p, x)) = &mut found {
+            deeper(d, &mut s, p, x);
+            choose(p, x, 0, SINGLE);
+            joined(p, x);
+        }
+    }
+    if found.is_none() && t.may & BLOCKS > 0 {
+        let mut head = Segment { b: nothing(), from: None };
+        let (mut p, mut x, a, b) = mixed(r, d, tables, &mut s, &mut head, &t, place, len, start, end)?;
+        let g = group(p.kind);
+        if p.passes.len() < 2 || a >= have || b >= have || !load(d, &mut head, p.at) || !firsts(&head.b, &g, &tables[a].t, &tables[b].t, p.groups, &mut x.firsts) {
+            return None;
+        }
+        deeper(d, &mut s, &p, &mut x);
+        let kind = p.kind;
+        choose(&mut p, &x, kind, kind.saturating_add(1));
+        found = Some((p, x));
+    }
+    let (p, x) = found?;
+    if p.passes.len() < 2 {
+        return None;
+    }
+    let y = together(&p, &x)?;
+    if !same(r, d, &p, &y) {
+        return None;
+    }
+    let e = p.passes[p.passes.len() - 1];
+    let raw = e.at.saturating_add(e.raw).saturating_sub(p.at);
+    r.earn(raw);
+    let g = group(p.kind);
+    let steps = lists_of(d, &g, p.across, p.groups, &y, p.at, tables[0].at);
+    r.x.x = y;
+    let way = Way { every: 0, spare: 0, first: 0, others: 0, first2: 0, others2: 0 };
+    Some(Picture { at: p.at, raw, kind: p.kind, groups: p.groups, across: p.across, way, passes: p.passes.clone(), cut: p.cut, cut2: p.cut2, steps })
+}

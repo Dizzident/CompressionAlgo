@@ -1,0 +1,431 @@
+//! What samples are like, and how long rows are.
+
+use super::counts::{blanks, byte, count, float, least, log2, many, next, odd, one_if, over, part, pick, put, put_real, real, rest, share, size, spot, times, whole, zeros, Int, Real};
+use std::num::Wrapping as W;
+
+/// The longest rows, in bytes.
+pub const FAR: i64 = 20480;
+
+/// What a row is made of.
+#[derive(Clone, Copy, Drop)]
+pub struct Rows {
+    pub long: Int,  // bytes to a row
+    pub wide: Int,  // bytes to a sample: 1, or 2 with the low one first
+    pub apart: Int, // from a sample to the next one of its kind
+    pub over: u32,  // bits that a sample of two bytes has over 8
+}
+
+pub fn rows(long: Int, bits: Int, apart: Int) -> Rows {
+    Rows { long, wide: if bits.0 > 0 { W(2) } else { W(1) }, apart, over: if bits.0 > 8 && bits.0 < 17 { (bits.0 - 8) as u32 } else { 0 } }
+}
+
+/// How many bits a number takes, and 0 for 0.
+pub fn highest(v: Int) -> Int {
+    let mut bits = W(0i64);
+    let mut v = v;
+    'halve: for _ in 0..63usize {
+        if v.0 < 1 {
+            break;
+        }
+        v = v / W(2);
+        bits = bits + W(1);
+    }
+    bits
+}
+
+/// How much there is to see in n bytes: how much they differ from those 1, 2, 3 or 4 before, whichever is least, so that one color is nothing.
+pub fn busy(d: &[u8], at: Int, n: i64) -> Int {
+    let mut best = W(9223372036854775807i64);
+    for o in 1..5i64 {
+        let mut s = W(0i64);
+        for i in 0..n {
+            s = s + least(size(byte(d, at + W(i)) - byte(d, at + W(i) - W(o))), W(24));
+        }
+        best = least(best, s);
+    }
+    best
+}
+
+/// How much later than `at` bytes are like the 8 bytes there, for each distance up to `far`, the farthest first.
+fn alike(d: &[u8], at: Int, far: Int) -> Vec<u32> {
+    let mut acc: Vec<u32> = vec![0; times(far)];
+    for j in 0..8i64 {
+        let c = (byte(d, at + W(j)).0 & 255) as u32;
+        let r = part(d, at + W(j) - far, far);
+        for i in 0..r.len() {
+            if i < r.len() && i < acc.len() {
+                let b = r[i] as u32;
+                acc[i] = acc[i].wrapping_add(if b > c { b - c } else { c - b });
+            }
+        }
+    }
+    acc
+}
+
+/// The distances of 32 bytes or more at which bytes are most alike, best first, and how unlike they are there. Each spot is the best of so many tries, by how much there is to see.
+pub fn distances(d: &[u8], far: Int, spots: i64, tries: i64, most: usize) -> Vec<(Int, Real)> {
+    let mut sum = blanks(far + W(2));
+    let mut found: Vec<(Int, Real)> = Vec::new();
+    let mut at = 0u64;
+    let room = many(d.len()) - far - W(16);
+    if room.0 < 1 {
+        return found;
+    }
+    for _ in 0..spots {
+        let mut p = far + next(&mut at, room);
+        if tries > 1 {
+            let mut had = busy(d, p, 8);
+            for _ in 1..tries {
+                let o = far + next(&mut at, room);
+                let b = busy(d, o, 8);
+                if b > had {
+                    had = b;
+                    p = o;
+                }
+            }
+        }
+        let acc = alike(d, p, far);
+        let mut all = 0u64;
+        for i in 0..acc.len() {
+            all = all.wrapping_add(acc[i] as u64);
+        }
+        let unit = count(far) / count(W((all % 4611686018427387904) as i64) + far); // each spot counts the same, bright or dark
+        for i in 0..acc.len() {
+            if i < sum.len() {
+                sum[i] = sum[i] + count(W(acc[i] as i64)) * unit;
+            }
+        }
+    }
+    for l in 33..far.0 {
+        let here = real(&sum, far - W(l));
+        let s = here / count(W(spots));
+        let full = found.len() >= most;
+        if here >= real(&sum, far - W(l) + W(1)) || here > real(&sum, far - W(l) - W(1)) || (full && found.len() > 0 && s >= found[found.len() - 1].1) {
+            continue;
+        }
+        if full {
+            found.pop();
+        }
+        found.push((W(l), s));
+        'up: for i in 1..found.len() {
+            let k = found.len().saturating_sub(i);
+            if k > 0 && k < found.len() && found[k - 1].1 > found[k].1 {
+                let t = found[k];
+                found[k] = found[k - 1];
+                found[k - 1] = t;
+            } else {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// How many bits samples have if they take two bytes, the low one first, of which the high one is always small, else 0.
+fn wide_bits(d: &[u8]) -> Int {
+    let mut told = 0usize;
+    let mut top = W(0i64);
+    let mut at = 0u64;
+    for k in 0..64usize {
+        let p = next(&mut at, many(d.len()) - W(512));
+        let mut high = [W(0i64), W(0)];
+        let mut large = [0usize, 0];
+        for i in 0..256i64 {
+            for b in 0..2usize {
+                let v = byte(d, p + W(2) * W(i) + many(b));
+                if v > high[b] {
+                    high[b] = v;
+                }
+                if v.0 > 63 {
+                    large[b] = large[b].saturating_add(1);
+                }
+            }
+        }
+        let h = if high[1] < high[0] { 1usize } else { 0 };
+        if high[h].0 <= 63 && large[1 - h] > 64 {
+            told = told.saturating_add(1);
+            if high[h] > top {
+                top = high[h];
+            }
+        } else if k.saturating_sub(told) >= 24 {
+            return W(0);
+        }
+    }
+    if told >= 40 { W(8) + highest(top) } else { W(0) }
+}
+
+/// Where samples begin among the m bytes from `at` on: at even places, 0, or at odd ones, 1.
+pub fn begins(d: &[u8], s: Rows, at: Int, m: i64) -> Int {
+    if s.wide.0 == 1 {
+        return W(0);
+    }
+    let mut top = [W(0i64), W(0)];
+    let first = if at.0 > 0 { at } else { W(0) };
+    let end = least(at + W(m), many(d.len()));
+    for i in first.0..end.0 {
+        let k = if odd(W(i)) { 1usize } else { 0 };
+        top[k] = top[k] + byte(d, W(i));
+    }
+    one_if(top[0] < top[1])
+}
+
+/// How far the first sample from p on is.
+pub fn off(d: &[u8], s: Rows, p: Int, m: i64) -> Int {
+    one_if((begins(d, s, p, m).0 == 1) != odd(p))
+}
+
+#[inline(always)]
+pub fn pair(d: &[u8], i: Int) -> Int {
+    byte(d, i) + byte(d, i + W(1)) * W(256)
+}
+
+/// How much two samples differ, as if they had 8 bits.
+#[inline(always)]
+pub fn differ(d: &[u8], s: Rows, i: Int, j: Int) -> Int {
+    if s.wide.0 == 1 {
+        size(byte(d, i) - byte(d, j))
+    } else {
+        least(W(size(pair(d, i) - pair(d, j)).0 >> (s.over % 64)), W(255))
+    }
+}
+
+/// About 64 log2(1 + v): what a difference costs, for v up to 255.
+#[inline(always)]
+pub fn cost(v: Int) -> Int {
+    W(32) * least(v, W(2)) + W(16) * least(v, W(8)) + W(4) * least(v, W(32)) + least(v, W(128))
+}
+
+#[inline(always)]
+fn price(a: u8, b: u8) -> u32
+    ensures { result < 1024 }
+{
+    let v = (if a > b { a - b } else { b - a }) as u32;
+    32 * (if v < 2 { v } else { 2 }) + 16 * (if v < 8 { v } else { 8 }) + 4 * (if v < 32 { v } else { 32 }) + if v < 128 { v } else { 128 }
+}
+
+/// How much n bytes differ from others, in sum.
+pub fn byte_pairs(d: &[u8], a: Int, b: Int, n: Int) -> Int {
+    let (x, y) = (part(d, a, n), part(d, b, n));
+    let mut sum = 0u32;
+    for i in 0..x.len() {
+        if i < x.len() && i < y.len() {
+            let (p, q) = (x[i] as u32, y[i] as u32);
+            sum = sum.wrapping_add(if p > q { p - q } else { q - p });
+        }
+    }
+    W(sum as i64)
+}
+
+/// What the differences of n samples cost in sum.
+pub fn piece(d: &[u8], s: Rows, a: Int, b: Int, n: i64) -> Int {
+    let mut sum = W(0i64);
+    for i in 0..n {
+        sum = sum + cost(differ(d, s, a + W(i) * s.wide, b + W(i) * s.wide));
+    }
+    sum
+}
+
+/// Where rows begin, around `at`: for each place of a row, how unlike the sample before it is, over some rows.
+pub fn seam(d: &[u8], s: Rows, at: Int, rows: Int, step: Int) -> Vec<Int> {
+    let mut sums: Vec<u32> = vec![0; times(s.long)];
+    let n = many(d.len());
+    for j in 0..rows.0 {
+        let p = at + W(j) * step * s.long;
+        if p.0 < 8 || p + s.long + W(1) >= n {
+            continue;
+        }
+        if s.wide.0 == 1 {
+            let a = part(d, p, s.long);
+            let b = part(d, p - s.apart, s.long);
+            for c in 0..a.len() {
+                if c < a.len() && c < b.len() && c < sums.len() {
+                    sums[c] = sums[c].wrapping_add(price(a[c], b[c]));
+                }
+            }
+        } else {
+            let first = off(d, s, p, 64);
+            'pairs: for i in 0..s.long.0 {
+                let c = first + W(2) * W(i);
+                if c >= s.long {
+                    break;
+                }
+                let k = spot(c);
+                if k < sums.len() {
+                    sums[k] = sums[k].wrapping_add((cost(differ(d, s, p + c, p + c - s.apart)).0 & 1023) as u32);
+                }
+            }
+        }
+    }
+    let mut out = zeros(s.long);
+    for c in 0..sums.len() {
+        if c < out.len() {
+            out[c] = W(sums[c] as i64);
+        }
+    }
+    out
+}
+
+/// How long a row is exactly, near what `s` says: there, rows begin at the same place again and again. And by how much it is better than the other lengths, 0 if it is not.
+pub fn exact(d: &[u8], s: Rows, at: Int, rows: Int) -> (Int, Real) {
+    let mut best = s.long;
+    let (mut had, mut is, mut other) = (float(0), float(0), float(0)); // `is`: how good the best is, without what it gets for being likely; `other`: how good the best of the others is
+    for k in 0..13i64 {
+        let r = s.long + (W(k) - W(6)) * s.wide;
+        if r.0 < 32 || at + rows * r >= many(d.len()) {
+            continue;
+        }
+        let e = seam(d, Rows { long: r, wide: s.wide, apart: s.apart, over: s.over }, at, rows, W(1));
+        let mut all = W(0i64);
+        let mut top = W(0i64);
+        for &v in &e {
+            all = all + v;
+            if v > top {
+                top = v;
+            }
+        }
+        let u = count(top) * count(r) / count(all + r);
+        let g = u * (if r == s.long { share(11, 10) } else { count(W(1)) }) * if rest(r, W(16)).0 == 0 { share(105, 100) } else { count(W(1)) };
+        if g > had {
+            had = g;
+            best = r;
+            if is > other {
+                other = is;
+            }
+            is = u;
+        } else if u > other {
+            other = u;
+        }
+    }
+    (best, if is > other && other > float(0) { log2(is / other) } else { float(0) })
+}
+
+/// Are samples as much like those r bytes before them as like those a row before?
+pub fn nearer(d: &[u8], s: Rows, r: Int) -> bool {
+    let mut a = W(0i64);
+    let mut b = W(0i64);
+    let mut at = 0u64;
+    let n = if s.wide.0 == 1 { 64 } else { 32 };
+    for _ in 0..256usize {
+        let p = s.long + next(&mut at, many(d.len()) - s.long - W(128));
+        let p = p + if s.wide.0 == 2 { off(d, s, p, 64) } else { W(0) };
+        a = a + piece(d, s, p, p - s.long, n);
+        b = b + piece(d, s, p, p - r, n);
+    }
+    b <= a + a / W(16)
+}
+
+/// What the first look saw.
+#[derive(Drop)]
+pub struct Seen {
+    pub smooth: [bool; 5],      // which of the bytes 1 to 4 back are far more alike than bytes anywhere, as those of pictures are
+    pub apart: Int,             // the one that is most like it
+    pub bits: Int,              // of samples of two bytes, else 0
+    pub long: Vec<(Int, Real)>, // the likeliest lengths of rows
+}
+
+const SPOTS: usize = 96;
+const LONG: i64 = 64;
+
+fn ordered(l: &mut Vec<Int>) {
+    'each: for i in 1..l.len() {
+        'down: for o in 0..i {
+            let k = i - o;
+            if k > 0 && k < l.len() && l[k - 1] > l[k] {
+                let t = l[k];
+                l[k] = l[k - 1];
+                l[k - 1] = t;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Which bytes back are alike. It takes some microseconds, and refuses most other data. Samples of two bytes are compared as such, since the low ones alone start afresh at every 256.
+fn smooth(d: &[u8]) -> Seen {
+    let bits = wide_bits(d);
+    let s = rows(W(0), bits, W(1));
+    let room = many(d.len()) - W(LONG) - W(8);
+    let mut half = [W(0i64); 5];
+    let mut most = W(0i64);
+    for o in 0..5usize {
+        if s.wide.0 == 2 && o % 2 == 1 {
+            continue;
+        }
+        let mut v: Vec<Int> = Vec::with_capacity(SPOTS);
+        let mut at = 0u64;
+        for _ in 0..SPOTS {
+            let p = W(4) + next(&mut at, room);
+            let r = if o > 0 { p - many(o) } else { W(4) + pick(at.wrapping_mul(0x5851F42D4C957F2D), room) };
+            let mut sum = W(0i64);
+            if s.wide.0 == 1 {
+                for i in 0..LONG {
+                    sum = sum + size(byte(d, p + W(i)) - byte(d, r + W(i)));
+                }
+            } else {
+                for from in 0..2i64 {
+                    let mut t = W(0i64); // they begin at even places or at odd ones
+                    for i in 0..LONG / 2 {
+                        let k = W(from) + W(2) * W(i);
+                        t = t + W(2) * differ(d, s, p + k, r + k);
+                    }
+                    if from == 0 || t < sum {
+                        sum = t;
+                    }
+                }
+            }
+            v.push(sum);
+        }
+        ordered(&mut v);
+        half[o] = whole(&v, W(48));
+        if o < 1 {
+            most = whole(&v, W(72));
+        }
+    }
+    let one = if s.wide.0 == 2 { 2usize } else { 1 };
+    let mut best = one;
+    let mut out = [false; 5];
+    for o in 1..5usize {
+        if o % one == 0 {
+            if best < 5 && half[o] < half[best] {
+                best = o;
+            }
+            out[o] = half[o] < W(16) * W(LONG) && half[o] * W(2) < most;
+        }
+    }
+    Seen { smooth: out, apart: many(best), bits, long: Vec::new() }
+}
+
+/// The root of n, rounded down.
+pub fn root(n: Int) -> Int {
+    let mut r = W(0i64);
+    for k in 0..31usize {
+        let t = r + W(1i64 << (30 - k));
+        if t * t <= n {
+            r = t;
+        }
+    }
+    r
+}
+
+/// Whether the data may hold pictures, and how long their rows are.
+pub fn first_look(d: &[u8]) -> Option<Seen> {
+    if d.len() < 131072 {
+        return None;
+    }
+    let mut s = smooth(d);
+    if !(s.smooth[1] || s.smooth[2] || s.smooth[3] || s.smooth[4]) {
+        return None;
+    }
+    let wide = near_root(many(d.len())); // a frame isn't much wider than high, and there are two at least
+    s.long = distances(d, least(wide, W(FAR)), 128, 1, 4);
+    if s.long.len() < 1 || s.long[0].1 > share(65, 100) {
+        return None;
+    }
+    Some(s)
+}
+
+/// 2.2 times the root of n, and 64 more.
+fn near_root(n: Int) -> Int {
+    root(over(n * W(484), W(100))) + W(64)
+}

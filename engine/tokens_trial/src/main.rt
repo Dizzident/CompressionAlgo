@@ -3,6 +3,10 @@
 
 //! `tokens_trial CASES OUT` restores the streams in CASES. Each has in front the byte that parts fields, how many bytes it gives, how many bytes that
 //! may take and how many it has, in 4 bytes each. OUT gets a byte 1 and the bytes for each, or a byte 0 if it's refused.
+//!
+//! `tokens_trial pack TEXTS STREAMS OUT` packs the texts, each of which has its length in front. STREAMS says for each how many bytes C's stream takes to
+//! be restored. The port gets just as many. OUT gets for each the byte that parts fields, the length and the stream, or a byte 255 if there's none.
+//! With one byte less, a stream has to be refused by `packed` just if `restore` refuses it.
 
 use std::env;
 use std::fs;
@@ -11,8 +15,55 @@ fn four(d: &[u8], i: usize) -> usize {
     d[i] as usize | (d[i + 1] as usize) << 8 | (d[i + 2] as usize) << 16 | (d[i + 3] as usize) << 24
 }
 
+fn put_number(out: &mut Vec<u8>, v: usize) {
+    let mut v = v;
+    while v >= 128 {
+        out.push((v % 128 + 128) as u8);
+        v /= 128;
+    }
+    out.push(v as u8);
+}
+
+fn pack(args: &[String]) {
+    let texts = fs::read(&args[2]).unwrap();
+    let streams = fs::read(&args[3]).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut j = 0;
+    while i < texts.len() {
+        let n = four(&texts, i);
+        let d = &texts[i + 4..i + 4 + n];
+        let took = four(&streams, j);
+        let sep = tokens::separator(d);
+        let related = suited::relates(d);
+        match tokens::packed(d, sep, related, 1 << 40) {
+            None => out.push(255),
+            Some((s, all)) => {
+                if all != took {
+                    panic!("text {i} takes {all} bytes of memory, and C says {took}");
+                }
+                if tokens::restore(&s, sep, n, took) != Some(d.to_vec()) {
+                    panic!("text {i} doesn't come back");
+                }
+                if tokens::packed(d, sep, related, took - 1).is_some() != tokens::restore(&s, sep, n, took - 1).is_some() {
+                    panic!("text {i}: a byte less is judged in two ways");
+                }
+                put_number(&mut out, sep as usize);
+                put_number(&mut out, s.len());
+                out.extend_from_slice(&s);
+            }
+        }
+        i += 4 + n;
+        j += 8 + four(&streams, j + 4);
+    }
+    fs::write(&args[4], &out).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args[1] == "pack" {
+        return pack(&args);
+    }
     let d = fs::read(&args[1]).unwrap();
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;

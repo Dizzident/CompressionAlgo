@@ -1,0 +1,548 @@
+//! A second look at where frames are, by what comes again from one to the next.
+//!
+//! A white page has no edges where it begins, and stronger ones elsewhere. But what stays the same from one frame to the next tells how far apart the two are, to the byte; and where that likeness
+//! begins and ends, since the sound between frames isn't the same twice. All starts are then chosen together: the ones where the edges of all frames, that likeness, and the distances between them
+//! fit best in sum.
+
+use super::counts::{blanks, count, float, larger, least, log2, many, next, odd, one_if, over, real, rest, share, size, size_of, spot, whole, Int, Real};
+use super::edges::{change, change_from, frame_size, sides, Shape};
+use super::rows::{begins, byte_pairs, differ, seam, Rows};
+use std::num::Wrapping as W;
+
+const SPOTS: usize = 24;
+const SPOT: i64 = 64;
+const CHOICES: usize = 28;
+const BESIDE: i64 = 6;
+const OFTEN: usize = 6;
+
+/// Places in a frame, relative to its beginning, where samples differ most from their neighbors.
+pub fn spots(d: &[u8], s: Rows, x: Int, bytes: Int) -> Vec<Int> {
+    let mut out: Vec<Int> = Vec::new();
+    let mut busy: Vec<Int> = Vec::new();
+    let dx = if s.apart > s.wide { s.apart } else { s.wide };
+    if bytes.0 < 4 * SPOT || x.0 < 0 || x + bytes + W(2) > many(d.len()) {
+        return out;
+    }
+    let first = one_if((begins(d, s, x, 4096).0 == 1) != (s.wide.0 == 2 && odd(x)));
+    let mut at = 0u64;
+    for _ in 0..72usize {
+        let p = next(&mut at, bytes - W(SPOT) - dx - W(2));
+        let p = p - (if s.wide.0 == 2 { rest(p, W(2)) } else { W(0) }) + dx + first;
+        let mut b = W(0i64);
+        for i in 0..over(W(SPOT), s.wide).0 {
+            let k = x + p + W(i) * s.wide;
+            b = b + least(differ(d, s, k, k - dx), W(24)); // one hard edge isn't worth more than some soft ones
+        }
+        if out.len() >= SPOTS {
+            if b <= whole(&busy, many(SPOTS) - W(1)) {
+                continue;
+            }
+            out.pop();
+            busy.pop();
+        }
+        out.push(p);
+        busy.push(b);
+        'up: for o in 1..out.len() {
+            let k = out.len().saturating_sub(o);
+            if k > 0 && k < out.len() && k < busy.len() && busy[k - 1] < busy[k] {
+                let (v, w) = (out[k], busy[k]);
+                out[k] = out[k - 1];
+                busy[k] = busy[k - 1];
+                out[k - 1] = v;
+                busy[k - 1] = w;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The sum of differences over a spot, as if samples had 8 bits.
+fn spot_differs(d: &[u8], s: Rows, a: Int, b: Int) -> Int {
+    if s.wide.0 == 1 { byte_pairs(d, a, b, W(SPOT)) } else {
+        let mut sum = W(0i64);
+        for i in 0..SPOT / 2 {
+            sum = sum + differ(d, s, a + W(2) * W(i), b + W(2) * W(i));
+        }
+        W(2) * sum
+    }
+}
+
+const FAR: i64 = 1000000000;
+
+/// How unlike a frame at x what lies `away` bytes on is: about 64 log2(1 + the mean difference), as the mean over the spots.
+pub fn apart(d: &[u8], s: Rows, spots: &[Int], x: Int, away: Int) -> Real {
+    let mut c = float(0);
+    let mut n = W(0i64);
+    for &at in spots {
+        let p = x + at;
+        let q = p + away;
+        if q.0 >= 0 && q + W(SPOT) + W(2) <= many(d.len()) {
+            c = c + count(W(64)) * log2(count(W(1)) + count(spot_differs(d, s, p, q)) / count(W(16)));
+            n = n + W(1);
+        }
+    }
+    if n.0 >= 12 { c / count(n) } else { count(W(FAR)) }
+}
+
+/// Where a frame comes again.
+#[derive(Clone, Copy, Drop)]
+pub struct Link {
+    pub away: Int,   // how much later, or -1
+    pub had: Real,   // how unlike it is there
+    pub usual: Real, // and at the other distances
+}
+
+/// The distance from `low` on, of w, at which a frame at x comes again. How unlike it is at each is added to `sum`, if that is as long.
+pub fn link(d: &[u8], s: Rows, spots: &[Int], x: Int, low: Int, w: Int, sum: &mut Vec<Real>) -> Link {
+    let n = many(d.len());
+    let none = Link { away: W(-1), had: float(0), usual: float(0) };
+    let mut low = low;
+    let mut w = w;
+    if (x + low).0 < 0 {
+        w = w + x + low;
+        low = W(0) - x;
+    }
+    let mut far = W(0i64);
+    for &at in spots {
+        if at > far {
+            far = at;
+        }
+    }
+    if x + low + w + far + W(SPOT) + W(2) > n {
+        w = n - x - low - far - W(SPOT) - W(2);
+    }
+    if spots.len() < SPOTS / 2 || w.0 < 16 {
+        return none;
+    }
+    let mut c = blanks(w);
+    for &at in spots {
+        let a = x + at;
+        for i in 0..c.len() {
+            let v = spot_differs(d, s, a, a + low + many(i));
+            if i < c.len() {
+                c[i] = c[i] + rough(count(W(1)) + count(v) / count(W(16)));
+            }
+        }
+    }
+    let mut all = float(0);
+    let mut is = W(0i64);
+    for i in 0..c.len() {
+        let v = real(&c, many(i));
+        all = all + v;
+        if v < real(&c, is) {
+            is = many(i);
+        }
+    }
+    for i in 0..sum.len() {
+        if i < sum.len() && i < c.len() {
+            sum[i] = sum[i] + c[i] / count(many(spots.len()));
+        }
+    }
+    Link { away: low + is, had: apart(d, s, spots, x, low + is), usual: all / count(w) / count(many(spots.len())) }
+}
+
+/// About 64 times the logarithm of an x from 1 on: a float's bits are nearly that.
+fn rough(x: Real) -> Real {
+    let b = x.to_bits();
+    let b = if b > 0x3ff0000000000000 { (b - 0x3ff0000000000000) % 4611686018427387904 } else { 0 };
+    count(W(b as i64)) * count(W(64)) / count(W(4503599627370496))
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Choice {
+    at: Int,
+    good: Real,
+    sum: Real,
+    from: usize, // which choice of the frame before leads to the best sum, or CHOICES
+}
+
+/// A frame that begins at `low` or up to w later, how good each place is, and how far the next one is.
+#[derive(Drop)]
+struct Spread {
+    low: Int,
+    good: Vec<Real>,
+    spots: Vec<Int>,
+    next: Link,
+    sure: Real,
+    some: Vec<Choice>,
+}
+
+/// One more place to choose from, unless it is there.
+fn choose(p: &mut Spread, x: Int, most: usize) {
+    let k = x - p.low;
+    if k.0 < 0 || k >= many(p.good.len()) {
+        return;
+    }
+    for c in &p.some {
+        if c.at == x {
+            return;
+        }
+    }
+    let g = real(&p.good, k);
+    if p.some.len() >= most {
+        if p.some.len() > 0 && p.some[p.some.len() - 1].good > g {
+            return;
+        }
+        p.some.pop();
+    }
+    p.some.push(Choice { at: x, good: g, sum: float(0), from: CHOICES });
+    'up: for o in 1..p.some.len() {
+        let k = p.some.len().saturating_sub(o);
+        if k > 0 && k < p.some.len() && p.some[k - 1].good < g {
+            let c = p.some[k];
+            p.some[k] = p.some[k - 1];
+            p.some[k - 1] = c;
+        } else {
+            break;
+        }
+    }
+}
+
+fn choice(l: &[Spread], i: usize, k: usize) -> Option<Choice> {
+    if i < l.len() {
+        let some = &l[i].some;
+        if k < some.len() {
+            return Some(some[k]);
+        }
+    }
+    None
+}
+
+fn add_choice(l: &mut Vec<Spread>, i: usize, x: Int) {
+    if i < l.len() {
+        choose(&mut l[i], x, CHOICES);
+    }
+}
+
+fn next_of(l: &[Spread], i: usize) -> Int {
+    if i < l.len() { l[i].next.away } else { W(-1) }
+}
+
+/// How good a frame's places are by the edges of the picture itself.
+fn by_edges(d: &[u8], s: Rows, rows: Int, x: Int, low: Int, w: Int) -> Vec<Real> {
+    let r = s.long;
+    let top = change(d, s, low + r, w);
+    let end = change(d, s, low + rows * r, w);
+    let step = over(rows, W(200)) + W(1);
+    let some = over(rows - W(4), step);
+    let e = seam(d, s, (over(x, r) + W(2)) * r, some, step);
+    let side = sides(s, &e, some, step);
+    let mut out: Vec<Real> = Vec::new();
+    let mut c = rest(low, r);
+    for j in 0..w.0 {
+        out.push(real(&end, W(j)) - real(&top, W(j)) + real(&side, c));
+        c = if c + W(1) < r { c + W(1) } else { W(0) };
+    }
+    out
+}
+
+/// The distances that are there again and again.
+fn frequent(x: &[Int]) -> Vec<Int> {
+    let mut far: Vec<Int> = Vec::new();
+    let mut often: Vec<Int> = Vec::new();
+    for i in 1..x.len() {
+        let dist = whole(x, many(i)) - whole(x, many(i) - W(1));
+        let mut k = far.len();
+        'known: for j in 0..far.len() {
+            if whole(&far, many(j)) == dist {
+                k = j;
+                break;
+            }
+        }
+        if k >= far.len() {
+            if far.len() >= OFTEN {
+                k = OFTEN - 1;
+                if k < often.len() {
+                    often[k] = often[k] - W(1);
+                }
+                if whole(&often, many(k)).0 > 0 {
+                    continue;
+                }
+                far.pop();
+                often.pop();
+            }
+            k = far.len();
+            far.push(dist);
+            often.push(W(0));
+        }
+        if k < often.len() {
+            often[k] = often[k] + W(1);
+        }
+        'up: for o in 0..k {
+            let j = k.saturating_sub(o);
+            if j > 0 && j < often.len() && j < far.len() && often[j] > often[j - 1] {
+                let (a, b) = (far[j], often[j]);
+                far[j] = far[j - 1];
+                often[j] = often[j - 1];
+                far[j - 1] = a;
+                often[j - 1] = b;
+            } else {
+                break;
+            }
+        }
+    }
+    'rare: for _ in 0..OFTEN {
+        let last = whole(&often, many(often.len()) - W(1));
+        if often.len() > 0 && (last.0 < 4 || last * W(4) < many(x.len())) {
+            far.pop();
+            often.pop();
+        } else {
+            break;
+        }
+    }
+    far
+}
+
+/// What a choice loses by coming after another one.
+fn loses(d: &[u8], s: Rows, a: &Spread, b: &Spread, x: Int, from: Int, to: Int, bytes: Int, usual: Real, often: &[Int]) -> Real {
+    let dist = to - from;
+    let w = s.wide;
+    let mut loss = float(0);
+    if dist < bytes {
+        loss = loss + count(W(1000000)); // frames don't overlap
+    } else if a.next.away.0 > 0 && dist != a.next.away && a.sure > float(0) {
+        let f = (apart(d, s, &a.spots, x, dist) - a.next.had) / (a.next.usual - a.next.had);
+        let f = if f < float(0) { float(0) } else if f < count(W(1)) { f } else { count(W(1)) };
+        loss = loss + usual * a.sure * (share(1, 10) + share(4, 10) * f);
+    }
+    let mut known = false;
+    for &o in often {
+        if o == dist {
+            known = true;
+        }
+    }
+    if often.len() > 0 && !known {
+        loss = loss + share(5, 100) * usual;
+    }
+    let phase = if s.apart == W(4) * w { W(2) * w } else { s.apart };
+    if a.next.away.0 > 0 && rest(dist - a.next.away, phase).0 != 0 {
+        loss = loss + share(2, 10) * usual; // whatever moves, a color stays that color
+    }
+    // A dark line beside the picture has two edges, and either will do, but the same one in all frames: what is around the start has to look the same
+    let mut e: Vec<Real> = Vec::with_capacity(16);
+    let mut mean = float(0);
+    for o in 0..2 * BESIDE + 1 {
+        let y = from + (W(o) - W(BESIDE)) * w - a.low;
+        let z = to + (W(o) - W(BESIDE)) * w - b.low;
+        if y.0 >= 0 && z.0 >= 0 && y < many(a.good.len()) && z < many(b.good.len()) {
+            let v = real(&a.good, y) - real(&b.good, z);
+            e.push(v);
+            mean = mean + v;
+        }
+    }
+    let some = count(many(e.len()));
+    let mut unlike = float(0);
+    for &v in &e {
+        unlike = unlike + size_of(v - mean / some);
+    }
+    loss + unlike * share(1, 2) / some
+}
+
+/// The starts x of frames of so many rows, each within `reach` rows of where it is said to be. Returns where they are, and how well they fit, as the mean of all.
+pub fn settle(d: &[u8], s: Rows, q: Shape, rows: Int, x: &[Int], reach: Int) -> (Vec<Int>, Real) {
+    let m = x.len();
+    let r = s.long;
+    let w = s.wide;
+    let bytes = frame_size(q, rows);
+    let reach = reach * r;
+    let n = many(d.len());
+    let mut p: Vec<Spread> = Vec::new();
+    let mut last = W(0i64);
+    let mut nobody: Vec<Real> = Vec::new();
+    let none = Link { away: W(-1), had: float(0), usual: float(0) };
+    for i in 0..m {
+        let here = whole(x, many(i));
+        let low = if here > reach { here - reach } else { W(0) };
+        let mut wide = here + reach + W(1) - low;
+        if low + wide + bytes > n {
+            wide = n - bytes - low + W(1);
+        }
+        let mut a = Spread { low, good: Vec::new(), spots: Vec::new(), next: none, sure: float(0), some: Vec::new() };
+        if wide.0 >= 1 {
+            a.good = by_edges(d, s, rows, here, low, wide);
+            if many(i) + W(1) < many(m) {
+                a.spots = spots(d, s, here, bytes); // how far the next one is
+                let dist = whole(x, many(i) + W(1)) - here;
+                if last.0 > 0 && size(last - dist) <= W(2) * reach {
+                    let mut other = float(0); // the same distance again?
+                    let is = apart(d, s, &a.spots, here, last);
+                    for k in 1..9i64 {
+                        let by = W(k) * W(k) * W(7) * w + if k > 4 { W(k) * r } else { W(0) };
+                        other = other + apart(d, s, &a.spots, here, if k % 2 == 1 { last + by } else { last - by }) / count(W(8));
+                    }
+                    if is < count(W(24)) && is * count(W(4)) < other && other < count(W(100000000)) {
+                        a.next = Link { away: last, had: is, usual: other };
+                    }
+                }
+                if a.next.away.0 < 0 {
+                    a.next = link(d, s, &a.spots, here, dist - W(2) * reach, W(4) * reach + W(1), &mut nobody);
+                }
+                if a.next.away < bytes || a.next.usual < count(W(32)) || a.next.had > share(8, 10) * a.next.usual {
+                    a.next = none;
+                } else {
+                    last = a.next.away;
+                    a.sure = count(W(1)) - count(W(2)) * a.next.had / a.next.usual; // a picture that moves isn't exactly the same some samples on, and what stays is
+                }
+            }
+        }
+        p.push(a);
+    }
+    // where the likeness of two frames begins and ends
+    for i in 1..m {
+        let away = next_of(&p, i.saturating_sub(1));
+        if away.0 < 0 {
+            continue;
+        }
+        let mut much = float(0);
+        if i > 0 && i - 1 < p.len() {
+            let a = &mut p[i - 1];
+            much = if a.sure > share(1, 2) { count(W(1)) } else if a.sure > share(1, 8) { count(W(2)) * a.sure } else { share(1, 4) }; // what moves is alike elsewhere
+            let u = change_from(d, s, a.low + bytes, many(a.good.len()), away);
+            for j in 0..a.good.len() {
+                if j < a.good.len() && j < u.len() {
+                    a.good[j] = a.good[j] + much * u[j];
+                }
+            }
+        }
+        if i < p.len() {
+            let b = &mut p[i];
+            let u = change_from(d, s, b.low, many(b.good.len()), W(0) - away);
+            for j in 0..b.good.len() {
+                if j < b.good.len() && j < u.len() {
+                    b.good[j] = b.good[j] - much * u[j];
+                }
+            }
+        }
+    }
+    let mut usual = float(0);
+    let mut some = W(0i64);
+    for i in 0..m {
+        if i >= p.len() {
+            break;
+        }
+        let a = &mut p[i];
+        if w.0 == 2 {
+            let first = begins(d, s, whole(x, many(i)), 4096).0 == 1;
+            for j in 0..a.good.len() {
+                if j < a.good.len() && odd(a.low + many(j)) != first {
+                    a.good[j] = count(W(-1000000));
+                }
+            }
+        }
+        // the best places: at most one in each stretch of some samples
+        let part = W(8) * s.apart;
+        for j in 0..over(many(a.good.len()) + part - W(1), part).0 {
+            let begin = W(j) * part;
+            let mut is = begin;
+            for k in begin.0..least(begin + part, many(a.good.len())).0 {
+                if real(&a.good, W(k)) > real(&a.good, is) {
+                    is = W(k);
+                }
+            }
+            let g = real(&a.good, is);
+            if a.some.len() < CHOICES / 2 || (a.some.len() > 0 && g > a.some[a.some.len() - 1].good) {
+                let at = a.low + is;
+                choose(a, at, CHOICES / 2);
+            }
+        }
+        if a.some.len() > 0 {
+            usual = usual + a.some[0].good;
+            some = some + W(1);
+        }
+    }
+    usual = if some.0 > 0 { usual / count(some) } else { float(0) };
+    usual = larger(usual, count(W(1)));
+    // the samples beside the best, those at the right distance from the best of the frames beside them, and where they were said to be
+    for i in 0..m {
+        let here = whole(x, many(i));
+        let c = [match choice(&p, i, 0) { Some(c) => c.at, None => here }, match choice(&p, i, 1) { Some(c) => c.at, None => here }, here];
+        for &at in &c {
+            for o in 0..3i64 {
+                add_choice(&mut p, i, at + (W(o) - W(1)) * w);
+            }
+        }
+    }
+    for i in 1..m {
+        let away = next_of(&p, i - 1);
+        if away.0 > 0 {
+            for k in 0..6usize {
+                if let Some(c) = choice(&p, i - 1, k) {
+                    add_choice(&mut p, i, c.at + away);
+                }
+            }
+        }
+    }
+    for o in 1..m {
+        let i = m.saturating_sub(o).saturating_sub(1);
+        let away = next_of(&p, i);
+        if away.0 > 0 {
+            for k in 0..6usize {
+                if let Some(c) = choice(&p, i.saturating_add(1), k) {
+                    add_choice(&mut p, i, c.at - away);
+                }
+            }
+        }
+    }
+    let often = frequent(x); // distances that are there again and again are likelier than others
+    // the best way through all of them
+    for i in 0..p.len() {
+        for k in 0..CHOICES {
+            let c = match choice(&p, i, k) {
+                None => break,
+                Some(c) => c,
+            };
+            let mut top = count(W(-1000000000000000000));
+            let mut from = CHOICES;
+            if i > 0 && i < p.len() {
+                let (a, b) = (&p[i - 1], &p[i]);
+                for l in 0..a.some.len() {
+                    if l < a.some.len() {
+                        let t = a.some[l].sum - loses(d, s, a, b, whole(x, many(i) - W(1)), a.some[l].at, c.at, bytes, usual, &often);
+                        if t > top {
+                            top = t;
+                            from = l;
+                        }
+                    }
+                }
+            }
+            if i < p.len() {
+                let some = &mut p[i].some;
+                if k < some.len() {
+                    some[k].from = from;
+                    some[k].sum = c.good + if from < CHOICES { top } else { float(0) };
+                }
+            }
+        }
+    }
+    let mut fit = float(0);
+    let mut out: Vec<Int> = vec![W(-1i64); m];
+    let mut k = CHOICES;
+    for o in 0..m {
+        let i = m.saturating_sub(o).saturating_sub(1);
+        if k >= CHOICES {
+            k = 0;
+            for l in 1..CHOICES {
+                if let (Some(a), Some(b)) = (choice(&p, i, l), choice(&p, i, k)) {
+                    if a.sum > b.sum {
+                        k = l;
+                    }
+                }
+            }
+        }
+        match choice(&p, i, k) {
+            None => {
+                k = CHOICES;
+            }
+            Some(c) => {
+                if i < out.len() {
+                    out[i] = c.at;
+                }
+                fit = fit + c.good;
+                k = c.from;
+            }
+        }
+    }
+    (out, if some.0 > 0 { fit / count(some) } else { float(0) })
+}

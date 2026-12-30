@@ -71,12 +71,17 @@ static inline int cs_number(CsBits *b, int size) {
     b->v <<= size; b->have -= size;
     return v < 1 << (size - 1) ? v - (1 << size) + 1 : v;
 }
-// The order of colors in each group of blocks, and which of the two pairs of tables each has.
-typedef struct { uint8_t n, colors, wide, high; uint8_t color[6], table[6]; } CsOrder;
+// The order of colors in each group of blocks, and which of the two pairs of tables each has. What is made for printing has a fourth color, black, which is as fine as the first.
+typedef struct { uint8_t n, colors, wide, high; uint8_t color[10], table[10]; } CsOrder;
 static const CsOrder CS_ORDERS[] = {
     {6, 3, 2, 2, {0, 0, 0, 0, 1, 2}, {0, 0, 0, 0, 1, 1}}, {3, 3, 1, 1, {0, 1, 2}, {0, 1, 1}}, {4, 3, 2, 1, {0, 0, 1, 2}, {0, 0, 1, 1}}, {4, 3, 1, 2, {0, 0, 1, 2}, {0, 0, 1, 1}},
     {1, 1, 1, 1, {0}, {0}}, {3, 3, 1, 1, {0, 1, 2}, {0, 0, 0}}, {6, 3, 2, 2, {0, 0, 0, 0, 1, 2}, {0, 0, 0, 0, 0, 0}},
+    {4, 4, 1, 1, {0, 1, 2, 3}, {0, 1, 1, 0}}, {10, 4, 2, 2, {0, 0, 0, 0, 1, 2, 3, 3, 3, 3}, {0, 0, 0, 0, 1, 1, 0, 0, 0, 0}},
+    {4, 4, 1, 1, {0, 1, 2, 3}, {0, 0, 0, 0}},
 };
+static inline int cs_fine(int color) { return color == 0 || color == 3; }
+static inline int cs_two(const CsOrder *o) { for (int j = 0; j < o->n; j++) if (o->table[j]) return 1; return 0; }     // needs both pairs of tables
+enum { CS_IN_PASSES = 7 };                               // the first ones, of up to three colors, may also come in passes
 enum { CS_KINDS = sizeof CS_ORDERS / sizeof *CS_ORDERS, CS_ENDS = 256, CS_DEEPEST = 8191 };
 typedef struct { const CsOrder *o; const CsTable *dc[2], *ac[2]; } CsCodes;
 typedef struct { int16_t *x; int64_t room, groups, every, used; int end, spare; } CsNumbers;    // every: groups between two marks, or 0; used: bytes; end: CS_WRONG and so on; spare: the last bits
@@ -95,7 +100,7 @@ static void cs_read(const uint8_t *u, int64_t m, const int64_t *mark, int64_t ma
         const int64_t from = part ? mark[part - 1] : 0;
         const int64_t before = to->groups;
         CsBits b = {u + from, (part < marks ? mark[part] : m) - from, 0, 0, 0};
-        int last[3] = {0};
+        int last[4] = {0};
         for (;;) {
             const int64_t k = to->groups * o->n;
             to->used = from + b.at;
@@ -141,7 +146,7 @@ static void cs_read(const uint8_t *u, int64_t m, const int64_t *mark, int64_t ma
 static int64_t cs_write(uint8_t *out, int64_t most, const CsCodes *t, const int16_t *x, int64_t groups, int64_t every, int spare) {
     const CsOrder *const o = t->o;
     uint64_t v = 0;
-    int have = 0, last[3] = {0};
+    int have = 0, last[4] = {0};
     int64_t at = 0;
 #define CS_PUT(bits, l) do { v = v << (l) | (uint64_t)(bits); have += (l); } while (0)
 #define CS_OUT() do { while (have >= 8) { const uint8_t b_ = (uint8_t)(v >> (have - 8)); if (at + 2 > most) { if (at >= most || b_ == 255) return -1; } out[at++] = b_; if (b_ == 255) out[at++] = 0; have -= 8; } } while (0)
@@ -245,10 +250,8 @@ typedef struct { float w[8][4]; } __attribute__((aligned(64))) CsW; // and their
 static inline int cs_size(int a) { return a ? 32 - __builtin_clz((unsigned)a) : 0; }
 enum { CS_LEVELS = 12 };                                 // 0 1 2 3 4 5-6 7-9 10-14 15-23 24-39 40-79 80-: finer than the size
 static uint8_t CS_LEVEL[128];
-static float CS_BITS_OF[256];                            // about the bits that a number of this size takes
 static void cs_tables(void) {
     for (int a = 0; a < 128; a++) CS_LEVEL[a] = (uint8_t)(a < 5 ? a : a < 7 ? 5 : a < 10 ? 6 : a < 15 ? 7 : a < 24 ? 8 : a < 40 ? 9 : a < 80 ? 10 : 11);
-    for (int a = 0; a < 256; a++) CS_BITS_OF[a] = log2f(1.0f + (float)a);
 }
 static inline int cs_level(int a) { return CS_LEVEL[a < 127 ? a : 127]; }
 typedef struct { CsRow around[CS_LEVELS], within[CS_LEVELS], other[CS_LEVELS], count[32], exact[64], tail[64]; } CsRows;    // of one place in the block
@@ -412,7 +415,8 @@ static void cs_edges(CsEdges *e, const int16_t *a, const int16_t *l, const uint8
 }
 #define CS_SIGN(v) (((v) > 0) + 2 * ((v) < 0))
 static inline int cs_rounded(uint32_t s, uint32_t inverse) { const int e = (int)(((int64_t)(int32_t)s * inverse) >> 32); return e < -(1 << 20) ? -(1 << 20) : e > 1 << 20 ? 1 << 20 : e; }
-static void cs_block(CsPredictor *m, Coder *c, const CsPlane *p, const CsPlane *cross, int64_t bx, int64_t by) {
+#include "drawn.h"
+static void cs_block(CsPredictor *m, Drawn *drawn, Coder *c, const CsPlane *p, const CsPlane *cross, int64_t bx, int64_t by) {
     const int64_t at = (by + 1) * p->row + bx + 1;
     int16_t *const x = p->x + 64 * at;
     const int16_t *const l = x - 64, *const a = x - 64 * p->row, *const al = a - 64, *const ar = a + 64, *const o = cross ? cross->x + 64 * at : NULL;
@@ -430,9 +434,10 @@ static void cs_block(CsPredictor *m, Coder *c, const CsPlane *p, const CsPlane *
         past = node - 64;
     }
     p->past[at] = (uint8_t)past;
+    if (past < DW_LONG) drawn = NULL;
     CsEdges edges;
     cs_edges(&edges, a, l, p->step);
-    if (past) {
+    if (past && !drawn) {
         // What the blocks around have there, for all places at once.
         int16_t s[80], near_[64], beside[64];
         memset(s, 0, 16); memset(s + 72, 0, 16);
@@ -491,18 +496,18 @@ static void cs_block(CsPredictor *m, Coder *c, const CsPlane *p, const CsPlane *
             if (u) edges.side[v] -= t2;
         }
     }
-    // The first number, which is how bright the block is. The calmer of the two blocks beside it counts for more.
+    // The first number, which is how bright the block is. If it goes from coarse to fine, this comes before the others. The calmer of the two blocks beside it counts for more.
     const int has_l = bx > 0, has_a = by > 0;
     const int el = has_l ? cs_rounded(edges.side[0], p->inverse[0]) : 0, ea = has_a ? cs_rounded(edges.up[0], p->inverse[0]) : 0;
     int e = has_l ? el : ea, far = 0, calm = 0;
     if (has_l && has_a) {
         int64_t cl = 8, ca = 8;
-        for (int v = 1; v < 8; v++) { cl += p->step[v] * (abs(l[v]) + abs(x[v])); ca += p->step[8 * v] * (abs(a[8 * v]) + abs(x[8 * v])); }
+        for (int v = 1; v < 8; v++) { cl += p->step[v] * (abs(l[v]) + (drawn ? 0 : abs(x[v]))); ca += p->step[8 * v] * (abs(a[8 * v]) + (drawn ? 0 : abs(x[8 * v]))); }
         cl = cl < 32767 ? cl : 32767; ca = ca < 32767 ? ca : 32767;
         cl *= cl; ca *= ca;
         e = (int)((el * ca + ea * cl) / (cl + ca)); far = abs(el - ea) >> 7;
     }
-    for (int v = 1; v < 4; v++) calm += abs(x[v]) + abs(x[8 * v]) + abs(l[v]) + abs(a[8 * v]);
+    for (int v = 1; v < 4; v++) calm += (drawn ? 0 : abs(x[v]) + abs(x[8 * v])) + abs(l[v]) + abs(a[8 * v]);
     const int want = (e + (e < 0 ? -64 : 64)) / 128, d = x[0] - want, t = abs(d), size = c->dec ? 0 : cs_size(t);
     const int c0 = (cs_size(far) < 7 ? cs_size(far) : 7) + 8 * (cs_size(calm) < 7 ? cs_size(calm) : 7), c1 = (p->off[at - 1] + p->off[at - p->row]) / 2, c2 = cross ? cross->off[at] : p->off[at - p->row + 1];
     int g = 0;
@@ -516,6 +521,7 @@ static void cs_block(CsPredictor *m, Coder *c, const CsPlane *p, const CsPlane *
     for (int b = g - 2; b >= 0; b--) r = r << 1 | cs_bit(c, t >> b & 1, &m->dc_low[k][g < 15 ? g : 15][g - 2 - b < 7 ? g - 2 - b : 7]);
     if (g && cs_bit(c, d < 0, &m->dc_sign[k][el > ea + 256 ? 1 : ea > el + 256 ? 2 : 0])) r = -r;
     x[0] = (int16_t)(want + r);
+    if (drawn) dw_block(drawn, c, p, x, past, &edges);
 }
 static void cs_plane(CsPlane *p, int64_t wide, int64_t high, int color, const uint8_t *step) {      // step: 64 bytes in the order of CS_ORDER, or NULL
     const size_t all = (size_t)((wide + 2) * (high + 1));
@@ -547,8 +553,8 @@ static void cs_lay(const CsNotes *c, int16_t *x, CsPlane *p, int back) {
         const int64_t mx = g % c->across, my = g / c->across;
         for (int j = 0; j < o->n; j++, x += 64) {
             CsPlane *const q = &p[o->color[j]];
-            const int first = o->color[j] == 0;
-            const int64_t bx = first ? mx * o->wide + j % o->wide : mx, by = first ? my * o->high + j / o->wide : my;
+            const int fine = cs_fine(o->color[j]), i = o->color[j] == 3 ? j - (o->n - o->wide * o->high) : j;
+            const int64_t bx = fine ? mx * o->wide + i % o->wide : mx, by = fine ? my * o->high + i / o->wide : my;
             int16_t *const y = q->x + 64 * ((by + 1) * q->row + bx + 1);
             if (back) memcpy(x, y, 128); else memcpy(y, x, 128);
         }
@@ -591,45 +597,61 @@ static int cs_across(const CsOrder *o, const int16_t *x, int64_t groups, int64_t
 }
 // Which 64 bytes before the codes are the steps of a color: those with which the first number of each block is closest to what its neighbors ask for.
 static int64_t cs_steps(const uint8_t *in, int64_t from, int64_t to, const CsPlane *p) {
-    enum { BLOCKS = 192 };
-    float d[2 * BLOCKS][8], is[2 * BLOCKS];
-    int n = 0;
-    const int64_t all = p->wide * p->high;
+    enum { BLOCKS = 192, TEAM = 16, TEAMS = 2 * BLOCKS / TEAM };
+    struct { float by, first, d[8]; } all[2][BLOCKS];      // what a block asks for, from the left and from above. by: the largest number of it
+    int n[2] = {0}, teams = 0, side[TEAMS + 2];
+    const int64_t blocks = p->wide * p->high;
     for (int k = 0; k < BLOCKS; k++) {
-        const int64_t at = all * k / BLOCKS, bx = at % p->wide, by = at / p->wide;
+        const int64_t at = blocks * k / BLOCKS, bx = at % p->wide, by = at / p->wide;
         const int16_t *const x = p->x + 64 * ((by + 1) * p->row + bx + 1);
         for (int way = 0; way < 2; way++) if (way ? by : bx) {
             const int16_t *const y = way ? x - 64 * p->row : x - 64;
             const int s = way ? 8 : 1;
-            is[n] = x[0]; d[n][0] = y[0];
-            for (int v = 1; v < 8; v++) d[n][v] = (float)(((v & 1 ? -y[v * s] : y[v * s]) - x[v * s]) * CS_ROOT) / 128;
-            n++;
+            __typeof__(all[0][0]) b = {.first = (float)(y[0] - x[0])};
+            for (int v = 1; v < 8; v++) { b.d[v] = (float)(((v & 1 ? -y[v * s] : y[v * s]) - x[v * s]) * CS_ROOT) / 128; b.by = fmaxf(b.by, fabsf(b.d[v])); }
+            int j = n[way]++;
+            for (; j && all[way][j - 1].by < b.by; j--) all[way][j] = all[way][j - 1];
+            all[way][j] = b;
         }
     }
-    if (n < 8) return 0;
-    double least = 0;
-    int64_t best = 0;
-    for (int64_t q = to - 64; q >= from - 1; q--) {      // the last one is none at all
-        const int none = q < from;
-        uint8_t t[64];
-        if (none) memset(t, 1, 64); else memcpy(t, in + q, 64);
-        if (memchr(t, 0, 64)) continue;
+    if (n[0] + n[1] < 8) return 0;
+    // In teams of 16, which are done at once. Those with the largest numbers first, since wrong steps cost most there, and a sum that is too large already ends early.
+    _Alignas(64) float d[TEAMS + 2][8][TEAM];
+    memset(d, 0, sizeof d);
+    for (int k = 0; k < BLOCKS; k += TEAM) for (int way = 0; way < 2; way++) if (k < n[way]) {
+        for (int i = 0; i < TEAM && k + i < n[way]; i++) { d[teams][0][i] = all[way][k + i].first; for (int v = 1; v < 8; v++) d[teams][v][i] = all[way][k + i].d[v]; }
+        side[teams++] = way;
+    }
+    int place[2][8] = {{0}};
+    for (int z = 0; z < 64; z++) { const int i = CS_ORDER[z]; if (i < 8) place[0][i] = z; if (!(i & 7)) place[1][i >> 3] = z; }
+    int64_t least = INT64_MAX, best = 0, zero = INT64_MAX;                    // zero: the first one from q on
+    for (int64_t q = to - 1; q > to - 64 && q >= from; q--) if (!in[q]) zero = q;
+    for (int64_t q = to - 63; q >= from; q--) {            // the first one is none at all
+        const int none = q == to - 63;
         float r[2][8];
-        for (int z = 0; z < 64; z++) { const int i = CS_ORDER[z]; if (i < 8) r[0][i] = (float)t[z] / t[0]; if (!(i & 7)) r[1][i >> 3] = (float)t[z] / t[0]; }
-        double cost = 0;
-        for (int k = 0, i = 0; k < BLOCKS; k++) {
-            const int64_t at = all * k / BLOCKS;
-            for (int way = 0; way < 2; way++) if (way ? at / p->wide : at % p->wide) {
-                float e = d[i][0] - is[i];
-                for (int v = 1; v < 8; v++) e += d[i][v] * r[way][v];
-                e = fabsf(e);
-                cost += e < 256 ? CS_BITS_OF[(int)e] : 8;
-                i++;
-            }
+        if (none) for (int v = 0; v < 8; v++) r[0][v] = r[1][v] = 1;
+        else {
+            if (!in[q]) zero = q;
+            if (zero < q + 64) continue;
+            const float whole = 1.0f / in[q];
+            for (int v = 1; v < 8; v++) { r[0][v] = in[q + place[0][v]] * whole; r[1][v] = in[q + place[1][v]] * whole; }
         }
-        if (!best || (none ? cost * 100 < least * 97 : cost < least)) { least = cost; best = none ? -1 : q; }
+        int64_t cost = 0;
+        for (int k = 0; k < teams && cost < least; k++) {
+            const float *const w = r[side[k]];
+            float e[TEAM];
+            int32_t is[TEAM], sum = 0;                     // the bits of a number as a float are about its logarithm
+            for (int i = 0; i < TEAM; i++) e[i] = d[k][0][i];
+            for (int v = 1; v < 8; v++) for (int i = 0; i < TEAM; i++) e[i] += d[k][v][i] * w[v];
+            for (int i = 0; i < TEAM; i++) { const float a = fabsf(e[i]); e[i] = (a < 255 ? a : 255) + 1; }
+            memcpy(is, e, sizeof is);
+            for (int i = 0; i < TEAM; i++) sum += (is[i] - 0x3f800000) >> 8;
+            cost += sum;
+        }
+        if (none) least = cost * 100 / 97;
+        else if (cost < least) { least = cost; best = q; }
     }
-    return best > 0 ? best : 0;
+    return best;
 }
 static int cs_codes(const uint8_t *before, int64_t have, const CsNotes *c, CsTable t[4], CsCodes *to) {      // the tables, from the bytes before the codes
     to->o = &CS_ORDERS[c->order];
@@ -684,15 +706,19 @@ static int64_t cs_later(const CsBytes *b, const CsCodes *t, const int64_t *ends,
 }
 static void cs_lists(const CsFinder *f, const uint8_t *in, CsNotes *c) {       // where the steps are
     const CsOrder *const o = &CS_ORDERS[c->order];
-    CsPlane p[3];
-    const int64_t down = cs_down(c), from = f->place[0] > 2048 ? f->place[0] - 2048 : 0;
-    for (int k = 0; k < o->colors; k++) cs_plane(&p[k], k ? c->across : c->across * o->wide, k ? down : down * o->high, k, NULL);
+    CsPlane p[4];
+    enum { BEFORE = 2048 };                                 // of 750 pictures the steps were 2.6 KB before the codes at most, but for three small ones, where chance found them
+    const int64_t farthest = least(1 << 17, (1 << 13) + 16 * c->raw);
+    const int64_t down = cs_down(c);
+    int64_t from = f->place[0] > BEFORE ? f->place[0] - BEFORE : 0;
+    if (c->at - from > farthest) from = c->at - farthest;     // the oldest table may be a chance find tens of megabytes back: a search from there took minutes
+    for (int k = 0; k < o->colors; k++) cs_plane(&p[k], cs_fine(k) ? c->across * o->wide : c->across, cs_fine(k) ? down * o->high : down, k, NULL);
     cs_lay(c, f->x.x, p, 0);
     for (int k = 0; k < o->colors && k < 2; k++) { const int64_t q = cs_steps(in, from, c->at, &p[k]); c->back[4 + k] = q ? c->at - q : 0; }
     for (int k = 0; k < o->colors; k++) cs_plane_done(&p[k]);
 }
 static int cs_passes(CsFinder *f, const uint8_t *in, int64_t n, int64_t after, CsNotes *c);        // in passes.h
-// Do codes start at `at`? Then the notes.
+// Do codes start at `at`? Then the notes, but for the steps.
 static int cs_starts(CsFinder *f, const uint8_t *in, int64_t n, int64_t at, CsNotes *c) {
     enum { PROBE = 1024, MORE = 16384, GROUPS = 24 };
     CsBytes *const b = &f->bytes;
@@ -701,7 +727,7 @@ static int cs_starts(CsFinder *f, const uint8_t *in, int64_t n, int64_t at, CsNo
     static const int8_t PAIRS[2][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}};
     for (int order = 0; order < CS_KINDS; order++) {
         const CsOrder *const o = &CS_ORDERS[order];
-        const int two = o->table[o->n - 1];
+        const int two = cs_two(o);
         for (int way = 0; way < (two ? 2 : 3); way++) {
             int t[4], ok = 1;
             if (f->have < (two || way ? 4 : 2)) continue;
@@ -746,9 +772,7 @@ static int cs_starts(CsFinder *f, const uint8_t *in, int64_t n, int64_t at, CsNo
             *c = (CsNotes){.at = from, .across = across, .groups = f->x.groups, .every = f->x.every, .order = order, .spare = f->x.spare};
             for (int k = 0; k < (two ? 4 : 2); k++) c->back[k] = from - f->place[t[k]];
             c->raw = cs_write(f->again, n - from, &codes, f->x.x, c->groups, c->every, c->spare);
-            if (c->raw < 64 || memcmp(f->again, in + from, (size_t)c->raw)) return 0;
-            cs_lists(f, in, c);
-            return 1;
+            return c->raw >= 64 && !memcmp(f->again, in + from, (size_t)c->raw);
         }
     }
     return 0;
@@ -792,6 +816,7 @@ static int cs_find(CsFinder *f, const uint8_t *in, int64_t n, int64_t from, CsNo
         if (f->have >= 2) for (; f->after < next + len && f->after < f->until && f->after + 64 < n && f->budget > 0; f->after++) if (cs_starts(f, in, n, f->after, c)) {
             if (next < n && c->at + c->raw > next && c->at + c->raw < next + len + REACH) continue;        // the rest of the tables, which can be read as codes, too
             f->budget += 4 * c->raw + (1 << 15);
+            cs_lists(f, in, c);                           // not before: up to 300 finds in a row may have been thrown away
             return 1;
         }
         if (next >= n) return 0;
@@ -810,23 +835,30 @@ enum { CS_BANDS = 16 };
 #ifndef CS_BAND
 #define CS_BAND (1 << 19)
 #endif
-typedef struct { CsNotes c; CsPlane p[3]; CsPredictor *m; Coder coder; int16_t *x; int bad; } CsBand;
+typedef struct { CsNotes c; CsPlane p[4]; CsPredictor *m; Drawn *drawn; int copies; Coder coder; int16_t *x; int bad; } CsBand;
 static int cs_bands(const CsNotes *c) {
     const int64_t b = 1 + c->raw / CS_BAND, most = (cs_down(c) + 7) / 8;
     return (int)(b < most ? b < CS_BANDS ? b : CS_BANDS : most < CS_BANDS ? most : CS_BANDS);
 }
-// What a band's planes take, with the frame around each, which counts for a narrow picture: those of the largest band.
+// What a band's planes take, with the frame around each, which counts for a narrow picture: those of the largest band. 130 bytes to a block, and up to 28 for DwSeen.
 static int64_t cs_band_takes(const CsNotes *c, int bands) {
     const CsOrder *const o = &CS_ORDERS[c->order];
     const int64_t down = (cs_down(c) + bands - 1) / bands;
     int64_t all = 0;
-    for (int j = 0; j < o->colors; j++) all += 130 * ((c->across * (j ? 1 : o->wide) + 2) * (down * (j ? 1 : o->high) + 1));
+    for (int j = 0; j < o->colors; j++) all += 158 * ((c->across * (cs_fine(j) ? o->wide : 1) + 2) * (down * (cs_fine(j) ? o->high : 1) + 1));
     return all;
 }
 // And with all numbers, what coding a picture takes, one band at a time.
 static int64_t cs_takes(const CsNotes *c, int bands) { return 128 * (c->groups * CS_ORDERS[c->order].n) + cs_band_takes(c, bands); }
+// Whether to go from coarse to fine (1) and whether to look for blocks that come again (2), see drawn.h. x: all numbers, before: as below.
+static int cs_way(const CsNotes *c, const int16_t *x, const uint8_t *before) {
+    const CsOrder *const o = &CS_ORDERS[c->order];
+    const int64_t sparse = 1 + c->groups / 1024;
+    dw_tables();
+    return dw_drawn(x, (c->groups + sparse - 1) / sparse, sparse * o->n, c->back[4] ? before - c->back[4] : NULL) + 2 * dw_copies(x, c->groups, o->n);
+}
 // Band k. x: all numbers, in the order of the stream; before: what stands before the codes, up to there.
-static void cs_band(CsBand *b, const CsNotes *c, int bands, int k, int16_t *x, const uint8_t *before) {
+static void cs_band(CsBand *b, const CsNotes *c, int bands, int k, int way, int16_t *x, const uint8_t *before) {
     const CsOrder *const o = &CS_ORDERS[c->order];
     const int64_t down = cs_down(c), from = down * k / bands, to = down * (k + 1) / bands;
     memset(b, 0, sizeof *b);
@@ -834,19 +866,34 @@ static void cs_band(CsBand *b, const CsNotes *c, int bands, int k, int16_t *x, c
     b->c.groups = (to * c->across < c->groups ? to * c->across : c->groups) - from * c->across;
     b->x = x + 64 * o->n * from * c->across;
     b->m = got(aligned_alloc(64, sizeof *b->m));
+    if (way & 1) b->drawn = got(aligned_alloc(64, sizeof *b->drawn));
+    b->copies = way >> 1;
     for (int j = 0; j < o->colors; j++) {
-        const int64_t back = c->back[4 + (j > 0)];
-        cs_plane(&b->p[j], j ? c->across : c->across * o->wide, j ? to - from : (to - from) * o->high, j, back ? before - back : NULL);
+        const int fine = cs_fine(j);
+        const int64_t back = c->back[fine ? 4 : 5];
+        cs_plane(&b->p[j], fine ? c->across * o->wide : c->across, fine ? (to - from) * o->high : to - from, fine ? 0 : j, back ? before - back : NULL);
     }
 }
 static void cs_band_code(CsBand *b) {                    // either way
     const int colors = CS_ORDERS[b->c.order].colors;
     cs_new(b->m);
+    if (b->drawn) dw_new(b->drawn);
     if (!b->coder.dec) cs_lay(&b->c, b->x, b->p, 0);
-    for (int j = 0; j < colors && !b->bad; j++) for (int64_t by = 0; by < b->p[j].high; by++) {
-        for (int64_t bx = 0; bx < b->p[j].wide; bx++) cs_block(b->m, &b->coder, &b->p[j], j == 2 ? &b->p[1] : NULL, bx, by);
-        if (b->coder.dec && coder_over(&b->coder)) { b->bad = 1; break; }
+    for (int j = 0; j < colors && !b->bad; j++) {
+        const CsPlane *const p = &b->p[j];
+        DwSeen seen;
+        if (b->copies) dw_seen_new(&seen, p);
+        for (int64_t by = 0; by < p->high && !b->bad; by++) {
+            for (int64_t bx = 0; bx < p->wide; bx++) {
+                const int64_t at = (by + 1) * p->row + bx + 1;
+                if (b->copies && dw_same(&seen, &b->coder, p, at)) continue;
+                cs_block(b->m, b->drawn, &b->coder, p, j == 2 ? &b->p[1] : NULL, bx, by);
+                if (b->copies) dw_note(&seen, p, at);
+            }
+            b->bad = b->coder.dec && coder_over(&b->coder);
+        }
+        if (b->copies) dw_seen_done(&seen);
     }
     if (b->coder.dec) cs_lay(&b->c, b->x, b->p, 1);
 }
-static void cs_band_done(CsBand *b) { for (int j = 0; j < 3; j++) cs_plane_done(&b->p[j]); free(b->m); }
+static void cs_band_done(CsBand *b) { for (int j = 0; j < 4; j++) cs_plane_done(&b->p[j]); free(b->m); free(b->drawn); }

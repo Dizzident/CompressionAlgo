@@ -1,0 +1,456 @@
+-- What is written in this format is accepted, and the table says what was written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Format use Num, bytes4, check_sum, claims, follow, four, number, when
+from Rattle.blocks.specs.Steps use four-drop, when-true
+from Rattle.blocks.specs.Writing use four-bytes, it, number-put, put, put-low, put-size, put-some, sum-small
+from Rattle.outline.specs.Format use at, behind, block, checked, closed, closes, front, head, holds, next, numbers, ours, sound, span_of, table, walk
+from Rattle.outline.specs.Steps use Made, front-is, next-end, next-more, table-from, walk-on
+from Rattle.outline.types use Block, End, Front, More, Next, Table
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, length, length-append, length-drop, take_of_length-le
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A block: how long the data is that it holds itself, their checksum, how much memory it takes, and what packs that data. If there are copies between that, their list, its checksum, and how long both are.
+pub record Cell : Type 0 where
+  pub long : ℕ
+  pub sum : ℕ
+  pub mib : ℕ
+  pub inside : List ℕ
+  pub span : ℕ
+  pub list : List ℕ
+  pub mark : ℕ
+
+abbrev pub body : Cell → List ℕ
+body c = put c.long ++ (bytes4 c.sum ++ c.inside)
+
+abbrev pub plain : Cell → Bool
+plain c = eqb (length c.list) 0
+
+-- What stands between the first numbers and the block.
+abbrev pub extra : Cell → List ℕ
+extra c = cond (plain c) [] (put c.span ++ (bytes4 c.mark ++ c.list))
+
+abbrev pub lead : Cell → List ℕ
+lead c = put (length (body c)) ++ (put c.mib ++ put (length c.list))
+
+abbrev pub cell : Cell → List ℕ
+cell c = lead c ++ (extra c ++ body c)
+
+-- How much of the file it stands for, and the checksum of its list.
+abbrev pub spans : Cell → ℕ
+spans c = cond (plain c) c.long c.span
+
+abbrev pub marks : Cell → ℕ
+marks c = cond (plain c) 0 c.mark
+
+-- What the last checksum needs of it.
+abbrev pub sums_of : Cell → List ℕ
+sums_of c = ((bytes4 c.sum ++ bytes4 c.mib) ++ bytes4 (cond (plain c) 0 (spans c % 4294967296))) ++ bytes4 (marks c)
+
+unfoldable pub cells : List Cell → List ℕ
+cells [] = []
+cells (c ∷ cs) = cell c ++ cells cs
+
+unfoldable pub checks : List Cell → List ℕ
+checks [] = []
+checks (c ∷ cs) = sums_of c ++ checks cs
+
+pub cells-more : (cs : List Cell) (c : Cell) → cells (cs ++ [ c ]) ≡ cells cs ++ cell c
+unfolding cells
+cells-more [] c = append-nil (cell c)
+cells-more (x ∷ cs) c = ap (λ y. cell x ++ y) (cells-more cs c) ∙ sym (append_assoc (cell x) (cells cs) (cell c))
+
+pub checks-more : (cs : List Cell) (c : Cell) → checks (cs ++ [ c ]) ≡ checks cs ++ sums_of c
+unfolding checks
+checks-more [] c = append-nil (sums_of c)
+checks-more (x ∷ cs) c = ap (λ y. sums_of x ++ y) (checks-more cs c) ∙ sym (append_assoc (sums_of x) (checks cs) (sums_of c))
+
+unfoldable pub written : ℕ → List Cell → List ℕ
+written n cs = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ (cells cs ++ (0 ∷ bytes4 (check_sum (checks cs)))))
+
+-- What a writer has to keep for a block at `from`: it stands for a byte at least and holds 512 MiB at most, isn't packed to much more, its numbers are those of checksums and of a memory, and its
+-- list is no longer than 32 MiB.
+pub record Fits (n from : ℕ) (c : Cell) : Type 0 where
+  pub some : 1 ≤ spans c
+  pub ends : from + spans c ≤ n
+  pub own : c.long ≤ spans c
+  pub few : c.long ≤ 536870912
+  pub sum : c.sum < 4294967296
+  pub mark : c.mark < 4294967296
+  pub mib : c.mib ≤ 1048576
+  pub list : length c.list ≤ 33554432
+  pub short : length (body c) ≤ c.long + 1048576
+  pub claim : claims c.mib c.long ≡ true
+
+-- Together they stand for what is left of the file.
+abbrev pub Fit : ℕ → ℕ → List Cell → Type 0
+Fit n from [] = from ≡ n
+Fit n from (c ∷ cs) = Fits n from c × Fit n (from + spans c) cs
+
+-- Where the blocks then are.
+abbrev pub place : ℕ → ℕ → Cell → Block
+place from pos c =
+    record {
+      from = from;
+      span = spans c;
+      length = c.long;
+      at = pos + (length (lead c) + length (extra c));
+      size = length (body c);
+      list = length c.list;
+      sum = c.sum;
+      mark = marks c;
+      mib = c.mib;
+    }
+
+unfoldable pub places : ℕ → ℕ → List Cell → List Block
+places from pos [] = []
+places from pos (c ∷ cs) = place from pos c ∷ places (from + spans c) (pos + length (cell c)) cs
+
+-- The numbers in front of a written block.
+abbrev fronts : Cell → Front
+fronts c =
+    record {
+      size = length (body c);
+      mib = c.mib;
+      list = length c.list;
+      span = cond (plain c) 0 c.span;
+      mark = cond (plain c) 0 c.mark;
+      used = cond (plain c) (length (lead c)) (length (lead c) + length (put c.span) + 4);
+    }
+
+at-put : (l a rest : List ℕ) (v i j : ℕ) → l ≡ a ++ (put v ++ rest) → v < 18446744073709551616 → i ≡ length a → j ≡ i + length (put v) → at l i ≡ (v, j)
+at-put l a rest v i j e small ei ej =
+    let d : drop i l ≡ put v ++ rest = ap (λ i. drop i l) ei ∙ ap (drop (length a)) e ∙ drop_left a (put v ++ rest) in
+    ap (λ (x : Num). (x.v, i + x.used)) (ap number d ∙ number-put v rest small) ∙ ap (λ j. (v, j)) (sym ej)
+
+four-put : (l a rest : List ℕ) (s i : ℕ) → l ≡ a ++ (bytes4 s ++ rest) → s < 4294967296 → i ≡ length a → four l i ≡ s
+four-put l a rest s i e small ei =
+    let d : drop i l ≡ bytes4 s ++ rest = ap (λ i. drop i l) ei ∙ ap (drop (length a)) e ∙ drop_left a (bytes4 s ++ rest) in
+    ap (four l) (let z : i ≡ i + 0 = omega in z) ∙ sym (four-drop l i 0) ∙ ap (λ l. four l 0) d ∙ four-bytes s rest small
+
+long-lead : (c : Cell) → length (lead c) ≡ length (put (length (body c))) + (length (put c.mib) + length (put (length c.list)))
+long-lead c =
+    length-append (put (length (body c))) (put c.mib ++ put (length c.list)) ∙ ap (λ n. length (put (length (body c))) + n) (length-append (put c.mib) (put (length c.list)))
+
+front-written : (n from : ℕ) (c : Cell) (tail : List ℕ) → n < 9223372036854775808 → Fits n from c → front (cell c ++ tail) ≡ fronts c
+front-written n from c tail small f = go (plain c) refl
+  where
+    go : (b : Bool) → plain c ≡ b → front (cell c ++ tail) ≡ fronts c
+    go b eb =
+        let P = put (length (body c)) in
+        let M = put c.mib in
+        let K = put (length c.list) in
+        let x = extra c ++ body c in
+        let l = cell c ++ tail in
+        let r = x ++ tail in
+        let e : l ≡ P ++ (M ++ (K ++ r)) =
+              append_assoc (lead c) x tail ∙ append_assoc P (M ++ K) r ∙ ap (λ y. P ++ y) (append_assoc M K r) in
+        let e2 : l ≡ (P ++ M) ++ (K ++ r) = e ∙ sym (append_assoc P M (K ++ r)) in
+        let e3 : l ≡ (lead c) ++ r = append_assoc (lead c) x tail in
+        let pm : length P + length M ≡ length (P ++ M) = sym (length-append P M) in
+        let a = at-put l [] (M ++ (K ++ r)) (length (body c)) 0 (length P) e (omega (f.short, f.few)) refl (let z : length P ≡ 0 + length P = omega in z) in
+        let b' = at-put l P (K ++ r) c.mib (length P) (length P + length M) e (omega f.mib) refl refl in
+        let c' = at-put l (P ++ M) r (length c.list) (length P + length M) (length P + length M + length K) e2 (omega f.list) pm refl in
+        rest b eb a b' c' e3
+      where
+        rest : (b : Bool) → plain c ≡ b → at (cell c ++ tail) 0 ≡ (length (body c), length (put (length (body c)))) →
+            at (cell c ++ tail) (length (put (length (body c)))) ≡ (c.mib, length (put (length (body c))) + length (put c.mib)) →
+            at (cell c ++ tail) (length (put (length (body c))) + length (put c.mib))
+              ≡ (length c.list, length (put (length (body c))) + length (put c.mib) + length (put (length c.list))) →
+            cell c ++ tail ≡ lead c ++ ((extra c ++ body c) ++ tail) → front (cell c ++ tail) ≡ fronts c
+        rest true eb a b' c' e3 =
+            let l = cell c ++ tail in
+            let long : length (put (length (body c))) + length (put c.mib) + length (put (length c.list)) ≡ length (lead c) = omega (long-lead c) in
+            front-is l _ _ _ (at l (length (put (length (body c))) + length (put c.mib) + length (put (length c.list)))) _ a b' c' refl refl
+              ∙ ap (λ b.
+                  cond {A = Front} b
+                    (record {
+                      size = length (body c);
+                      mib = c.mib;
+                      list = length c.list;
+                      span = 0;
+                      mark = 0;
+                      used = length (put (length (body c))) + length (put c.mib) + length (put (length c.list));
+                    })
+                    (record {
+                      size = length (body c);
+                      mib = c.mib;
+                      list = length c.list;
+                      span = (at l (length (put (length (body c))) + length (put c.mib) + length (put (length c.list)))).0;
+                      mark = four l (at l (length (put (length (body c))) + length (put c.mib) + length (put (length c.list)))).1;
+                      used = (at l (length (put (length (body c))) + length (put c.mib) + length (put (length c.list)))).1 + 4;
+                    })) eb
+              ∙ ap (λ u. record { size = length (body c); mib = c.mib; list = length c.list; span = 0; mark = 0; used = u }) long
+              ∙ ap (λ b.
+                  record {
+                    size = length (body c);
+                    mib = c.mib;
+                    list = length c.list;
+                    span = cond b 0 c.span;
+                    mark = cond b 0 c.mark;
+                    used = cond b (length (lead c)) (length (lead c) + length (put c.span) + 4);
+                  }) (sym eb)
+        rest false eb a b' c' e3 =
+            let l = cell c ++ tail in
+            let S = put c.span in
+            let r = c.list ++ (body c ++ tail) in
+            let long : length (put (length (body c))) + length (put c.mib) + length (put (length c.list)) ≡ length (lead c) = omega (long-lead c) in
+            let x : (extra c ++ body c) ++ tail ≡ S ++ (bytes4 c.mark ++ r) =
+                  ap (λ b. (cond b [] (S ++ (bytes4 c.mark ++ c.list)) ++ body c) ++ tail) eb ∙ append_assoc (S ++ (bytes4 c.mark ++ c.list)) (body c) tail
+                    ∙ append_assoc S (bytes4 c.mark ++ c.list) (body c ++ tail) ∙ ap (λ y. S ++ y) (append_assoc (bytes4 c.mark) c.list (body c ++ tail)) in
+            let e4 : l ≡ lead c ++ (S ++ (bytes4 c.mark ++ r)) = e3 ∙ ap (λ x. lead c ++ x) x in
+            let e5 : l ≡ (lead c ++ S) ++ (bytes4 c.mark ++ r) = e4 ∙ sym (append_assoc (lead c) S (bytes4 c.mark ++ r)) in
+            let span : c.span < 18446744073709551616 = omega (f.ends, ap (λ b. cond b c.long c.span) eb, small) in
+            let d = at-put l (lead c) (bytes4 c.mark ++ r) c.span (length (put (length (body c))) + length (put c.mib) + length (put (length c.list))) (length (lead c) + length S) e4 span long
+                  (ap (λ n. n + length S) (sym long)) in
+            let m = four-put l (lead c ++ S) r c.mark (length (lead c) + length S) e5 f.mark (sym (length-append (lead c) S)) in
+            front-is l _ _ _ _ _ a b' c' d m
+              ∙ ap (λ b.
+                  cond {A = Front} b
+                    (record {
+                      size = length (body c);
+                      mib = c.mib;
+                      list = length c.list;
+                      span = 0;
+                      mark = 0;
+                      used = length (put (length (body c))) + length (put c.mib) + length (put (length c.list));
+                    })
+                    (record { size = length (body c); mib = c.mib; list = length c.list; span = c.span; mark = c.mark; used = length (lead c) + length S + 4 })) eb
+              ∙ ap (λ b.
+                  record {
+                    size = length (body c);
+                    mib = c.mib;
+                    list = length c.list;
+                    span = cond b 0 c.span;
+                    mark = cond b 0 c.mark;
+                    used = cond b (length (lead c)) (length (lead c) + length S + 4);
+                  }) (sym eb)
+
+size-body : (c : Cell) → length (body c) ≡ length (put c.long) + (4 + length c.inside)
+size-body c = length-append (put c.long) (bytes4 c.sum ++ c.inside) ∙ ap (λ n. length (put c.long) + n) (length-append (bytes4 c.sum) c.inside)
+
+size-extra : (c : Cell) (b : Bool) → plain c ≡ b → length (extra c) ≡ cond b 0 (length (put c.span) + 4 + length c.list)
+size-extra c true e = ap (λ b. length (cond b [] (put c.span ++ (bytes4 c.mark ++ c.list)))) e
+size-extra c false e =
+    ap (λ b. length (cond b [] (put c.span ++ (bytes4 c.mark ++ c.list)))) e ∙ length-append (put c.span) (bytes4 c.mark ++ c.list)
+      ∙ omega (length-append (bytes4 c.mark) c.list)
+
+size-cell : (c : Cell) → length (cell c) ≡ length (lead c) + (length (extra c) + length (body c))
+size-cell c = length-append (lead c) (extra c ++ body c) ∙ ap (λ n. length (lead c) + n) (length-append (extra c) (body c))
+
+-- The numbers in front and the list are what stands in front of the block.
+used-is : (c : Cell) → (fronts c).used + length c.list ≡ length (lead c) + length (extra c)
+used-is c = go (plain c) refl
+  where
+    go : (b : Bool) → plain c ≡ b → cond (plain c) (length (lead c)) (length (lead c) + length (put c.span) + 4) + length c.list ≡ length (lead c) + length (extra c)
+    go true e =
+        ap (λ b. cond b (length (lead c)) (length (lead c) + length (put c.span) + 4) + length c.list) e ∙ omega (size-extra c true e, (eqb-eq-true_iff (length c.list) 0).0 e)
+    go false e = ap (λ b. cond b (length (lead c)) (length (lead c) + length (put c.span) + 4) + length c.list) e ∙ omega (size-extra c false e)
+
+fits_all : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+fits_all a b x y = ap (λ a. a && b) x ∙ y
+
+at_most : (a b : ℕ) → a ≤ b → leb a b ≡ true
+at_most a b h = (leb-eq-true_iff a b).1 h
+
+sound-written : (n from : ℕ) (c : Cell) (rest : ℕ) → Fits n from c → length (cell c) ≤ rest → sound (fronts c) (n - from) rest ≡ true
+unfolding sound
+sound-written n from c rest f room =
+    let u = used-is c in
+    let s = size-cell c in
+    let five : 5 ≤ length (body c) = omega (size-body c, put-some c.long) in
+    fits_all _ _
+      (fits_all _ _ (at_most 5 (length (body c)) five)
+        (fits_all _ _ (at_most c.mib 1048576 f.mib)
+          (fits_all _ _ (at_most (length c.list) 33554432 f.list) (fits_all _ _ (at_most 1 (n - from) (omega (f.some, f.ends))) (part (plain c) refl)))))
+      (fits_all _ _ (at_most (fronts c).used rest (omega (u, s, room)))
+        (fits_all _ _ (at_most (length c.list) (rest - (fronts c).used) (omega (u, s, room))) (at_most (length (body c)) (rest - (fronts c).used - length c.list) (omega (u, s, room)))))
+  where
+    part : (b : Bool) → plain c ≡ b → (plain c || (leb 1 (cond (plain c) 0 c.span) && leb (cond (plain c) 0 c.span) (n - from))) ≡ true
+    part true e = ap (λ b. b || (leb 1 (cond b 0 c.span) && leb (cond b 0 c.span) (n - from))) e
+    part false e =
+        let is : spans c ≡ c.span = ap (λ b. cond b c.long c.span) e in
+        ap (λ b. b || (leb 1 (cond b 0 c.span) && leb (cond b 0 c.span) (n - from))) e
+          ∙ fits_all _ _ (at_most 1 c.span (omega (is, f.some))) (at_most c.span (n - from) (omega (is, f.ends)))
+
+-- How much a front says that a block stands for.
+span-written : (c : Cell) (b : Bool) → plain c ≡ b → span_of (fronts c) c.long ≡ spans c
+span-written c true e = ap (λ b. cond b c.long (cond b 0 c.span)) e ∙ sym (ap (λ b. cond b c.long c.span) e)
+span-written c false e = ap (λ b. cond b c.long (cond b 0 c.span)) e ∙ sym (ap (λ b. cond b c.long c.span) e)
+
+block-written : (n from : ℕ) (c : Cell) (tail : List ℕ) (pos rest : ℕ) → Fits n from c → length (body c) ≤ rest →
+    block (fronts c) (body c ++ tail) from (n - from) pos rest
+      ≡ Some
+        (record {
+          from = from;
+          span = spans c;
+          length = c.long;
+          at = pos;
+          size = length (body c);
+          list = length c.list;
+          sum = c.sum;
+          mark = marks c;
+          mib = c.mib;
+        })
+unfolding block holds
+block-written n from c tail pos rest f room =
+    let w = body c ++ tail in
+    let q = fronts c in
+    let S = put c.long in
+    let e : w ≡ S ++ (bytes4 c.sum ++ (c.inside ++ tail)) = append_assoc S (bytes4 c.sum ++ c.inside) tail ∙ ap (λ x. S ++ x) (append_assoc (bytes4 c.sum) c.inside tail) in
+    let a : at w 0 ≡ (c.long, length S) = at-put w [] (bytes4 c.sum ++ (c.inside ++ tail)) c.long 0 (length S) e (omega f.few) refl (let z : length S ≡ 0 + length S = omega in z) in
+    let m : four w (length S) ≡ c.sum = four-put w S (c.inside ++ tail) c.sum (length S) e f.sum refl in
+    let made : ℕ × ℕ → ℕ → Option Block =
+          λ o sum.
+            when (leb (o.1 + 4) rest && holds q o.0 (n - from))
+              (Some
+                (record { from = from; span = span_of q o.0; length = o.0; at = pos; size = q.size; list = q.list; sum = sum; mark = q.mark; mib = q.mib })) in
+    let is = span-written c (plain c) refl in
+    let long : c.long ≤ span_of q c.long = omega (is, f.own) in
+    ap (λ o. made o (four w (at w 0).1)) a ∙ ap (made (c.long, length S)) (ap (λ (o : ℕ × ℕ). four w o.1) a ∙ m)
+      ∙ when-true _ _
+        (fits_all _ _ (at_most (length S + 4) rest (omega (size-body c, room)))
+          (fits_all _ _ (some (plain c) refl)
+            (fits_all _ _ (at_most c.long 536870912 f.few)
+              (fits_all _ _ (at_most (span_of q c.long) (n - from) (omega (is, f.ends)))
+                (fits_all _ _ (at_most c.long (span_of q c.long) long)
+                  (fits_all _ _ (at_most (length (body c)) (c.long + 1048576) f.short) (fits_all _ _ (at_most c.mib 1048576 f.mib) f.claim)))))))
+      ∙ ap (λ span.
+          Some
+            (record {
+              from = from;
+              span = span;
+              length = c.long;
+              at = pos;
+              size = length (body c);
+              list = length c.list;
+              sum = c.sum;
+              mark = marks c;
+              mib = c.mib;
+            })) is
+  where
+    some : (b : Bool) → plain c ≡ b → (leb 1 (length c.list) || leb 1 c.long) ≡ true
+    some true e =
+        let one : 1 ≤ c.long = omega (f.some, ap (λ b. cond b c.long c.span) e) in go (leb 1 (length c.list)) (leb 1 c.long) (at_most 1 c.long one)
+      where
+        go : (a b : Bool) → b ≡ true → (a || b) ≡ true
+        go true b h = refl
+        go false b h = h
+    some false e =
+        let one : 1 ≤ length c.list = omega ((eqb-eq-false_iff (length c.list) 0).0 e) in ap (λ b. b || leb 1 c.long) (at_most 1 (length c.list) one)
+
+next-written : (n from pos : ℕ) (l : List ℕ) (c : Cell) (tail : List ℕ) → n < 9223372036854775808 → drop pos l ≡ cell c ++ tail → Fits n from c →
+    next n from pos l ≡ Some (More (place from pos c))
+next-written n from pos l c tail small e f =
+    let q = fronts c in
+    let room : length l - pos ≡ length (cell c) + length tail = sym (length-drop pos l) ∙ ap length e ∙ length-append (cell c) tail in
+    let s = size-cell c in
+    let b = size-body c in
+    let one = put-some c.long in
+    let size : length (body c) ≡ 0 → ⊥ = λ z. omega (z, b, one) in
+    let is : q ≡ front (drop pos l) = sym (ap front e ∙ front-written n from c tail small f) in
+    let good : sound q (n - from) (length l - pos) ≡ true = sound-written n from c (length l - pos) f (omega room) in
+    let p : pos + q.used + q.list ≡ pos + (length (lead c) + length (extra c)) = omega (used-is c) in
+    let behind : drop (pos + (length (lead c) + length (extra c))) l ≡ body c ++ tail =
+          sym (drop-drop (length (lead c) + length (extra c)) pos l) ∙ ap (drop (length (lead c) + length (extra c))) e
+            ∙ ap (drop (length (lead c) + length (extra c))) (append_assoc (lead c) (extra c ++ body c) tail ∙ ap (λ x. lead c ++ x) (append_assoc (extra c) (body c) tail))
+            ∙ sym (drop-drop (length (extra c)) (length (lead c)) (lead c ++ (extra c ++ (body c ++ tail)))) ∙ ap (drop (length (extra c))) (drop_left (lead c) (extra c ++ (body c ++ tail)))
+            ∙ drop_left (extra c) (body c ++ tail) in
+    let here = pos + (length (lead c) + length (extra c)) in
+    next-more n from pos l q true (omega (room, s, b, one)) is size good
+      ∙ ap (λ p. follow (block q (drop p l) from (n - from) p (length l - p)) (λ b. Some (More b))) p
+      ∙ ap (λ w. follow (block q w from (n - from) here (length l - here)) (λ b. Some (More b))) behind
+      ∙ ap (λ b. follow b (λ b. Some (More b))) (block-written n from c tail here (length l - here) f (omega (room, s, b, one)))
+
+-- ---- all blocks, and the file
+
+pub front-size : (w : List ℕ) → (front w).size ≡ (at w 0).0
+unfolding front
+front-size w = go (eqb (at w (at w (at w 0).1).1).0 0)
+  where
+    go : (b : Bool) →
+        (cond {A = Front} b
+          (record {
+            size = (at w 0).0;
+            mib = (at w (at w 0).1).0;
+            list = (at w (at w (at w 0).1).1).0;
+            span = 0;
+            mark = 0;
+            used = (at w (at w (at w 0).1).1).1;
+          })
+          (record {
+            size = (at w 0).0;
+            mib = (at w (at w 0).1).0;
+            list = (at w (at w (at w 0).1).1).0;
+            span = (at w (at w (at w (at w 0).1).1).1).0;
+            mark = four w (at w (at w (at w (at w 0).1).1).1).1;
+            used = (at w (at w (at w (at w 0).1).1).1).1 + 4;
+          })).size
+          ≡ (at w 0).0
+    go true = refl
+    go false = refl
+
+count : (cs : List Cell) → length cs ≤ length (cells cs)
+unfolding cells
+count [] = omega
+count (c ∷ cs) = omega (count cs, length-append (cell c) (cells cs), size-cell c, size-body c)
+
+pub walk-written : (n g from pos : ℕ) (l : List ℕ) (cs : List Cell) (tail : List ℕ) → drop pos l ≡ cells cs ++ (0 ∷ tail) → 4 ≤ length tail → length cs < g → n < 9223372036854775808 →
+    Fit n from cs → walk g n from pos l ≡ Some (record { blocks = places from pos cs; pos = pos + length (cells cs) + 1 })
+unfolding behind cells places
+walk-written n g from pos l [] tail e long some small fit =
+    let w = drop pos l in
+    let a : at w 0 ≡ (0, 1) = at-put w [] tail 0 0 1 (e ∙ ap (λ x. x ++ tail) (sym (put-low 0 omega))) omega refl (ap (λ x. 0 + length x) (sym (put-low 0 omega))) in
+    let room : length l - pos ≡ suc (length tail) = sym (length-drop pos l) ∙ ap length e in
+    walk-on g n from pos l (Some (End (pos + (at w 0).1))) (omega some) (next-end n from pos l (front w) (omega (room, long)) refl (front-size w ∙ ap (λ (a : ℕ × ℕ). a.0) a))
+      ∙ ap (λ b. when b (Some (record { blocks = []; pos = pos + (at w 0).1 }))) ((eqb-eq-true_iff from n).1 fit)
+      ∙ ap (λ p. Some (record { blocks = []; pos = p })) (ap (λ (a : ℕ × ℕ). pos + a.1) a ∙ (let z : pos + 1 ≡ pos + 0 + 1 = omega in z))
+walk-written n g from pos l (c ∷ cs) tail e long some small fit =
+    let b = place from pos c in
+    let step = next-written n from pos l c (cells cs ++ (0 ∷ tail)) small (e ∙ append_assoc (cell c) (cells cs) (0 ∷ tail)) fit.0 in
+    let on : b.at + b.size ≡ pos + length (cell c) = omega (size-cell c) in
+    let there : drop (pos + length (cell c)) l ≡ cells cs ++ (0 ∷ tail) =
+          sym (drop-drop (length (cell c)) pos l) ∙ ap (drop (length (cell c))) (e ∙ append_assoc (cell c) (cells cs) (0 ∷ tail)) ∙ drop_left (cell c) (cells cs ++ (0 ∷ tail)) in
+    let rest = walk-written n (g - 1) (from + spans c) (pos + length (cell c)) l cs tail there long (omega some) small fit.1 in
+    walk-on g n from pos l (Some (More b)) (omega some) step ∙ ap (λ p. behind [ b ] (walk (g - 1) n (from + spans c) p l)) on ∙ ap (behind [ b ]) rest
+      ∙ ap (λ p. Some (record { blocks = places from pos (c ∷ cs); pos = p }))
+        (let z : pos + length (cell c) + length (cells cs) + 1 ≡ pos + length (cell c ++ cells cs) + 1 = omega (length-append (cell c) (cells cs)) in z)
+
+checked-places : (from pos : ℕ) (cs : List Cell) → checked (places from pos cs) ≡ checks cs
+unfolding checked checks places
+checked-places from pos [] = refl
+checked-places from pos (c ∷ cs) = ap (λ x. sums_of c ++ x) (checked-places (from + spans c) (pos + length (cell c)) cs)
+
+head-written : (n : ℕ) (rest : List ℕ) → 1 ≤ n → n < 9223372036854775808 → head (70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ rest)) ≡ Some (n, 4 + length (put n))
+unfolding head
+head-written n rest some small =
+    let l = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (put n ++ rest) in
+    let a : at l 4 ≡ (n, 4 + length (put n)) = at-put l (70 ∷ 83 ∷ 84 ∷ 66 ∷ []) rest n 4 (4 + length (put n)) refl (omega small) refl refl in
+    when-true (ours l) (when (leb 1 (at l 4).0 && ltb (at l 4).0 9223372036854775808) (Some (at l 4))) (fits_all (leb 4 (length l)) true (at_most 4 (length l) omega) refl)
+      ∙ ap (λ (a : ℕ × ℕ). when (leb 1 a.0 && ltb a.0 9223372036854775808) (Some a)) a
+      ∙ when-true (leb 1 n && ltb n 9223372036854775808) (Some (n, 4 + length (put n))) (fits_all (leb 1 n) (ltb n 9223372036854775808) (at_most 1 n some) ((ltb-eq-true_iff n 9223372036854775808).1 small))
+
+pub table-written : (n : ℕ) (cs : List Cell) → 1 ≤ n → n < 9223372036854775808 → Fit n 0 cs → table (written n cs) ≡ Some (record { n = n; blocks = places 0 (4 + length (put n)) cs })
+unfolding closed written
+table-written n cs some small fit =
+    let N = put n in
+    let sum = check_sum (checks cs) in
+    let tail = bytes4 sum in
+    let l = 70 ∷ 83 ∷ 84 ∷ 66 ∷ (N ++ (cells cs ++ (0 ∷ tail))) in
+    let start = 4 + length N in
+    let end = start + length (cells cs) + 1 in
+    let long : length l ≡ start + (length (cells cs) + 5) = omega (length-append N (cells cs ++ (0 ∷ tail)), length-append (cells cs) (0 ∷ tail)) in
+    let first : drop start l ≡ cells cs ++ (0 ∷ tail) = sym (drop-drop (length N) 4 l) ∙ drop_left N (cells cs ++ (0 ∷ tail)) in
+    let walked = walk-written n (length l) 0 start l cs tail first omega (omega (long, count cs)) small fit in
+    let last : drop end l ≡ tail =
+          ap (λ i. drop i l) (let z : end ≡ start + (length (cells cs) + 1) = omega in z) ∙ sym (drop-drop (length (cells cs) + 1) start l) ∙ ap (drop (length (cells cs) + 1)) first
+            ∙ sym (drop-drop 1 (length (cells cs)) (cells cs ++ (0 ∷ tail))) ∙ ap (drop 1) (drop_left (cells cs) (0 ∷ tail)) in
+    let bs = places 0 start cs in
+    let same : four tail 0 ≡ check_sum (checked bs) =
+          ap (λ l. four l 0) (sym (append-nil tail)) ∙ four-bytes sum [] (sum-small (length (checks cs)) (length (checks cs)) 1 2 3 (checks cs)) ∙ ap check_sum (sym (checked-places 0 start cs)) in
+    let shut : closes (drop end l) (checked bs) ≡ true = ap (λ w. closes w (checked bs)) last ∙ (eqb-eq-true_iff (four tail 0) (check_sum (checked bs))).1 same in
+    table-from l n start (Some (record { blocks = bs; pos = end })) (head-written n (cells cs ++ (0 ∷ tail)) some small) walked ∙ ap (λ b. when b (Some (record { n = n; blocks = bs }))) shut

@@ -1,0 +1,177 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Finds pictures that are held as blocks of 8 by 8 cosines, whose sizes were rounded and then written in Huffman codes, as cameras and web pages have them, and reads their
+//! numbers: the packing half of `prototype/fast/cosines.h` and `passes.h`.
+//!
+//! No header is read. A table of codes is known by its shape, the start of the numbers and the order of the colors by trial, since any other gives an impossible code soon, the
+//! width by how alike the rows are, and the steps to which the sizes were rounded by how well the blocks then fit together. What is found is written again and compared, so a
+//! picture is only given if it comes out as it was.
+
+mod codes;
+mod passes;
+mod plain;
+mod reading;
+mod rows;
+mod without;
+
+use codes::table;
+use passes::passes;
+use plain::{reader, starts, Reader, Seen};
+pub use without::{without, Without};
+use scans::Pass;
+
+/// How a picture without passes was written: `cosines::Plain`, but with the last two tables told, too.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub every: usize,
+    pub spare: u32,
+    pub first: usize,
+    pub others: usize,
+    pub first2: usize,
+    pub others2: usize,
+}
+
+/// A pass of a picture: where it is, how long it is, and what it has.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub at: usize,
+    pub raw: usize,
+    pub p: Pass,
+}
+
+/// A picture: where it is, the kind of its groups, how many there are and how many of them are in a row, how it was written, by how many blocks the first color is narrower and
+/// lower than its groups, and how far before it the steps of the first color and of the others are, or 0.
+#[derive(Drop)]
+pub struct Picture {
+    pub at: usize,
+    pub raw: usize,
+    pub kind: usize,
+    pub groups: usize,
+    pub across: usize,
+    pub way: Way,
+    pub passes: Vec<Part>,
+    pub cut: usize,
+    pub cut2: usize,
+    pub steps: (usize, usize),
+}
+
+/// How far behind the last table codes may start.
+const REACH: usize = 300;
+
+#[derive(Drop)]
+pub struct Finder {
+    seen: Vec<Seen>, // the last tables, up to 4
+    after: usize, // where codes may start next, behind the last of them, and up to where
+    until: usize,
+    r: Reader,
+}
+
+pub fn finder(n: usize) -> Finder {
+    Finder { seen: Vec::new(), after: 0, until: 0, r: reader(n) }
+}
+
+impl Finder {
+    /// The numbers of the picture that was found last, group after group.
+    pub fn numbers(&self) -> &[i16] {
+        &self.r.x.x
+    }
+}
+
+/// The next place from i on where a table of codes may be: those of up to 8 bits take a quarter of what there is, or more, and leave some.
+fn next_table(d: &[u8], i: usize) -> usize {
+    if i >= d.len() || d.len() - i < 19 {
+        return d.len();
+    }
+    let p = &d[i..d.len()];
+    for k in 0..p.len() - 18 {
+        if p[k] > 1 || p[k + 1] > 3 || p[k + 2] > 7 || p[k + 3] > 15 || p[k + 4] > 31 {
+            continue;
+        }
+        let of = p[k] as u32 * 128 + p[k + 1] as u32 * 64 + p[k + 2] as u32 * 32 + p[k + 3] as u32 * 16 + p[k + 4] as u32 * 8 + p[k + 5] as u32 * 4 + p[k + 6] as u32 * 2 + p[k + 7] as u32;
+        if of >= 64 && of < 256 {
+            return i + k;
+        }
+    }
+    d.len()
+}
+
+/// A table from i on, how long it is, and where. Its length is 0 if there is only something alike.
+fn following(f: &Finder, d: &[u8], i: usize) -> (usize, usize, Option<codes::Codes>) {
+    // A table with a single code is common in zeros, so it counts only right behind another one.
+    if f.seen.len() > 0 && i == f.after {
+        for j in i..i.saturating_add(6) {
+            if j < d.len() && d[j] <= 1 {
+                if let Some((t, len)) = table(d, j, 1, 3) {
+                    return (j, len, Some(t));
+                }
+            }
+        }
+    }
+    let at = next_table(d, i);
+    match table(d, at, 2, 3) {
+        Some((t, len)) => (at, len, Some(t)),
+        None => (at, 0, None),
+    }
+}
+
+/// The picture whose codes start behind the last table and before `to`. The next one, which may be none, is from `next` up to there.
+fn behind(f: &mut Finder, d: &[u8], next: usize, to: usize) -> Option<Picture> {
+    if f.seen.len() < 2 {
+        return None;
+    }
+    for at in f.after..to {
+        if at >= f.until || at >= d.len().saturating_sub(64) || f.r.budget <= 0 {
+            break;
+        }
+        f.after = at.saturating_add(1);
+        let Some(p) = starts(&f.seen, &mut f.r, d, at) else {
+            continue;
+        };
+        let end = p.at.saturating_add(p.raw);
+        if next < d.len() && end > next && end < to.saturating_add(REACH) {
+            continue; // the rest of the tables, which can be read as codes, too
+        }
+        f.r.earn(p.raw);
+        return Some(p);
+    }
+    None
+}
+
+/// The next picture from `from` on.
+pub fn find(f: &mut Finder, d: &[u8], from: usize) -> Option<Picture> {
+    f.seen = Vec::new();
+    f.after = 0;
+    f.until = 0;
+    let n = d.len();
+    let mut i = from;
+    'find: while i < n {
+        let (next, len, t) = following(f, d, i);
+        // After the last table, the codes may start. What comes next may look like a table by chance, so it is tried there too.
+        let to = next.saturating_add(len);
+        if let Some(p) = behind(f, d, next, to) {
+            return Some(p);
+        }
+        if next >= n {
+            return None;
+        }
+        let Some(t) = t else {
+            i = if next > i { next } else { i };
+            i = i.saturating_add(1);
+            continue;
+        };
+        if f.seen.len() > 3 {
+            f.seen.remove(0);
+        }
+        f.seen.push(Seen { at: next, t });
+        i = if to > i { to } else { i.saturating_add(1) };
+        f.after = i;
+        f.until = i.saturating_add(REACH);
+        if f.r.budget > 0 {
+            if let Some(p) = passes(&f.seen, &mut f.r, d, i) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}

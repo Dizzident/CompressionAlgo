@@ -19,7 +19,7 @@ RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/samples_trial
 
 
 def build(to):
-    sais = FAST / "lib/libsais"
+    sais = ROOT / "prototype/fast/lib/libsais"  # no commit has it, see prototype/fast/fetch.sh
     subprocess.run(["nice", "cc", "-O1", "-fsanitize=address,undefined", "-march=native", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{FAST}", f"-I{sais}/include", "-Wno-unknown-pragmas", "-w",
                     Path(__file__).parent / "segments.c", sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
 
@@ -27,7 +27,7 @@ def build(to):
 def table(r):
     columns = r.choice([1, 1, 1, 2, 3, 4, 8, 17, 64])
     order = r.choice([0, 1, 2, 8, 16, 32, 48])
-    bits = r.choice([8, 16, 16, 32, 52])
+    bits = r.choice([8, 16, 16, 32, 52, 24, 24, r.randint(8, 32), r.randint(17, 32)])
     rows = r.choice([0, 1, 2, 5, 40, 300, 3000, 4095, 4096, 4097, 9000])
     if columns > 4:
         rows = min(rows, 300 if r.random() < 0.9 else 4100)
@@ -48,7 +48,7 @@ def table(r):
 def hurt(r, case):
     n, *q = struct.unpack_from("<5I", case)
     d = bytearray(case[20:])
-    way = r.randrange(6)
+    way = r.randrange(7)
     if way == 0 and d:
         d[r.randrange(len(d))] ^= 1 << r.randrange(8)
     if way == 1:
@@ -63,7 +63,11 @@ def hurt(r, case):
             if r.random() < 0.1:
                 d[k] = r.randrange(256)
     if way == 5:
-        q[2] = r.choice([8, 16, 32, 52])
+        q[2] = r.choice([8, 16, 17, 24, 32, 52])
+    if way == 6:  # how many bits the filters leave out
+        for k in range(min(len(d), q[0])):
+            if r.random() < 0.3:
+                d[k] = r.choice([0, 8, 30, 31, r.randrange(34)])
     return struct.pack("<5I", len(d), *q) + bytes(d)
 
 
@@ -124,7 +128,7 @@ def main():
                 if k in whole:
                     took = [took[0] + len(case) - 20, took[1] + size]
                     if os.environ.get("SIZES"):
-                        head = (rows + 4095) // 4096 * columns * (1 + 2 * order)
+                        head = (rows + 4095) // 4096 * columns * (1 + 2 * order) + (columns if 16 < bits <= 32 else 0)
                         print(f"{columns} columns, order {order}, {bits} bits, {rows} rows: C {len(case) - 20}, own weights {size}, {'the same weights' if again[at + 4 : at + 4 + head] == case[20 : 20 + head] else ''}")
                 at += 4 + size
             good, refused, i = good + a[i], refused + (not a[i]), i + n

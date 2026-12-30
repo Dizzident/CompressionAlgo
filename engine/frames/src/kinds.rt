@@ -1,0 +1,118 @@
+//! What is where in a frame.
+
+use super::counts::{over, rest, Int};
+use super::edges::{frame_size, half, pairs, More, Shape};
+use std::num::Wrapping as W;
+
+/// How the samples of a frame are laid out.
+#[derive(Clone, Copy, PartialEq, Drop)]
+pub enum Kind {
+    Quarter, // 4:2:0: three planes, two of them with half as many rows and columns
+    Half,    // 4:2:2: with half as many columns only
+    Full,    // 4:4:4: three planes of one size
+    Gray,
+    Mixed, // 4:2:0, but the samples of both colors in turn, as NV12 has them
+    Three, // three samples to a pixel, as RGB
+    Four,
+    ColorFirst, // two pixels are one color, a sample, the other color and a sample: UYVY
+    ColorSecond, // YUYV
+}
+
+pub fn shape(kind: Kind, row: Int, wide: Int) -> Shape {
+    let more = match kind {
+        Kind::Quarter | Kind::Half => More::Halves,
+        Kind::Full => More::Three,
+        Kind::Mixed => More::Pairs,
+        _ => More::Nothing,
+    };
+    Shape { row, wide, tall: kind == Kind::Half, more }
+}
+
+/// Samples from one to the next of its kind.
+pub fn step(kind: Kind) -> Int {
+    match kind {
+        Kind::Three => W(3),
+        Kind::Four | Kind::ColorFirst | Kind::ColorSecond => W(4),
+        _ => W(1),
+    }
+}
+
+/// Frames in the data.
+#[derive(Drop)]
+pub struct Found {
+    pub kind: Kind,
+    pub shape: Shape,
+    pub apart: Int, // bytes from a sample to the next of its kind, in the first plane
+    pub bits: Int,
+    pub rows: Int, // of the first plane
+    pub bytes: Int, // of a frame
+    pub sure: bool, // only video is like that
+    pub from: Vec<Int>, // where each begins
+}
+
+pub fn laid(kind: Kind, row: Int, wide: Int, rows: Int, bits: Int, from: Vec<Int>) -> Found {
+    let shape = shape(kind, row, wide);
+    Found { kind, shape, apart: step(kind) * wide, bits: if bits.0 > 0 { bits } else { W(8) }, rows, bytes: frame_size(shape, rows), sure: kind == Kind::Quarter || kind == Kind::Half, from }
+}
+
+/// A plane of a frame: how many samples it has across and down, where the first one is, and how many bytes further the next one and the next row are.
+#[derive(Clone, Copy, Drop)]
+pub struct Plane {
+    pub wide: Int,
+    pub high: Int,
+    pub at: Int,
+    pub step: Int,
+    pub row: Int,
+}
+
+impl Found {
+    pub fn count(&self) -> usize {
+        match self.kind {
+            Kind::Gray => 1,
+            Kind::Four => 4,
+            _ => 3,
+        }
+    }
+
+    /// Bytes that no plane has, at the end of each row.
+    pub fn spare(&self) -> Int {
+        match self.kind {
+            Kind::Three | Kind::Four | Kind::ColorFirst | Kind::ColorSecond => rest(self.shape.row, self.apart),
+            _ => W(0),
+        }
+    }
+
+    pub fn plane(&self, k: usize) -> Plane {
+        let (r, w, high) = (self.shape.row, self.shape.wide, self.rows);
+        let all = r * high;
+        let n = W((k % 4) as i64);
+        let color = over(half(r, w), w);
+        let first = Plane { wide: over(r, self.apart), high, at: W(0), step: self.apart, row: r };
+        match self.kind {
+            Kind::Quarter | Kind::Half => {
+                if k < 1 {
+                    return first;
+                }
+                let tall = if self.kind == Kind::Half { high } else { over(high + W(1), W(2)) };
+                Plane { wide: color, high: tall, at: all + (n - W(1)) * color * w * tall, step: w, row: color * w }
+            }
+            Kind::Full => Plane { wide: over(r, w), high, at: n * all, step: w, row: r },
+            Kind::Gray => first,
+            Kind::Mixed => {
+                if k < 1 {
+                    return first;
+                }
+                Plane { wide: color, high: over(high + W(1), W(2)), at: all + (n - W(1)) * w, step: W(2) * w, row: pairs(self.shape) }
+            }
+            // the second of three colors comes first, since the others are more like it than like each other
+            Kind::Three | Kind::Four => Plane { wide: over(r, self.apart), high, at: (if k < 1 { W(1) } else if k == 1 { W(0) } else { n }) * w, step: self.apart, row: r },
+            Kind::ColorFirst | Kind::ColorSecond => {
+                let late = if self.kind == Kind::ColorFirst { W(1) } else { W(0) };
+                if k < 1 {
+                    return Plane { wide: over(over(r, w), W(2)), high, at: late * w, step: W(2) * w, row: r };
+                }
+                Plane { wide: over(over(r, w), W(4)), high, at: (W(1) - late + (n - W(1)) * W(2)) * w, step: self.apart, row: r }
+            }
+        }
+    }
+}

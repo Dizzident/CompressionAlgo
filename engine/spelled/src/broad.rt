@@ -1,0 +1,226 @@
+//! Finds text of 16 bits a character: `sp_find_wide` of `prototype/fast/spelled.h`. Every second byte of it says next to nothing, and all that is made for text doesn't see that it is some.
+
+/// A run of characters: where it begins, whether the high byte comes first, and how many they are.
+#[derive(Clone, Copy)]
+pub struct Broad {
+    pub at: usize,
+    pub first: bool,
+    pub count: usize,
+}
+
+/// The least characters of a run, the most of a break between two rows of text, and how many are looked at behind one.
+const CHARS: usize = 32;
+const GAP: usize = 16;
+const AGAIN: usize = 8;
+/// What is looked at before a place, at most.
+const BACK: usize = 32768;
+
+/// The character of the bytes at p.
+#[inline(always)]
+fn at(d: &[u8], p: usize, first: bool) -> u32 {
+    if p >= d.len() || d.len() - p < 2 {
+        return 0;
+    }
+    if first { d[p] as u32 * 256 + d[p + 1] as u32 } else { d[p + 1] as u32 * 256 + d[p] as u32 }
+}
+
+/// Where character c is, from p on or back from there, if it is within d.
+#[inline(always)]
+fn place(d: &[u8], p: usize, c: usize, back: bool) -> Option<usize> {
+    let far = c.saturating_mul(2);
+    let i = if back {
+        if p < far {
+            return None;
+        }
+        p - far
+    } else {
+        p.saturating_add(far)
+    };
+    if i <= d.len() && d.len() - i >= 2 { Some(i) } else { None }
+}
+
+/// How far a row of characters goes on from p: few beyond those that UTF-8 writes in 2 bytes, and never two zeros in a row.
+fn row(d: &[u8], p: usize, first: bool, back: bool) -> usize {
+    let mut good: usize = 0;
+    let mut bad: u32 = 0; // which of the last 8 were large
+    let mut zero = false;
+    for c in 0..d.len() {
+        let Some(i) = place(d, p, c, back) else {
+            break;
+        };
+        let v = at(d, i, first);
+        bad = bad % 128 * 2 + if v >= 2048 { 1 } else { 0 };
+        if bad.count_ones() > 2 || v == 0 && zero {
+            break;
+        }
+        zero = v == 0;
+        if v > 0 && v < 2048 {
+            good = c.saturating_add(1);
+        }
+    }
+    good
+}
+
+fn letter(v: u32) -> bool {
+    v >= 97 && v < 123 || v >= 65 && v < 91 || v >= 192 && v < 2048
+}
+
+fn one(b: bool) -> usize {
+    if b { 1 } else { 0 }
+}
+
+/// Is it text? Numbers have neither spaces nor so few signs of control.
+fn text(d: &[u8], p: usize, count: usize, first: bool) -> bool {
+    let (mut spaces, mut control, mut letters, mut large): (usize, usize, usize, usize) = (0, 0, 0, 0);
+    let n = if count < 4096 { count } else { 4096 };
+    for c in 0..n {
+        let v = at(d, p.saturating_add(2 * c), first);
+        spaces = spaces.saturating_add(one(v == 32 || v == 10));
+        control = control.saturating_add(one(v < 32 && v != 10 && v != 13 && v != 9));
+        letters = letters.saturating_add(one(letter(v)));
+        large = large.saturating_add(one(v >= 2048));
+    }
+    spaces.saturating_mul(64) >= n && control.saturating_mul(16) <= n && letters.saturating_mul(3) >= n && large.saturating_mul(16) <= n
+}
+
+/// How many characters to add from p on, where more rows of text follow, each after a break of a few: the zeros, lengths and flags between the texts of a program are written as characters too, so that all
+/// its messages are one run.
+fn rows(d: &[u8], p: usize, first: bool, back: bool) -> usize {
+    let mut all: usize = 0;
+    let mut j: usize = 0;
+    for _ in 0..d.len() {
+        if j > GAP {
+            break;
+        }
+        let from = all.saturating_add(j);
+        let (Some(i), Some(_)) = (place(d, p, from, back), place(d, p, from.saturating_add(AGAIN - 1), back)) else {
+            break;
+        };
+        let (mut letters, mut few): (usize, usize) = (0, 0);
+        for k in 0..AGAIN {
+            let v = match place(d, i, k, back) {
+                Some(q) => at(d, q, first),
+                None => 0,
+            };
+            letters = letters.saturating_add(one(letter(v)));
+            few = few.saturating_add(one(v < 2048 && v >= 32));
+        }
+        if letters.saturating_mul(2) < AGAIN || few < AGAIN {
+            j = j.saturating_add(1);
+            continue;
+        }
+        all = from.saturating_add(row(d, i, first, back));
+        j = 0;
+    }
+    all
+}
+
+/// The m bytes before p.
+fn before(d: &[u8], p: usize, m: usize) -> &[u8] {
+    if m <= p && p <= d.len() { &d[p - m..p] } else { &d[..0] }
+}
+
+fn least(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// How many of the 64 bytes from q on are the same as the one 2 further on, for every second one, if there is a space among them.
+fn alike(d: &[u8], q: usize) -> Option<(usize, usize)> {
+    if q > d.len() || d.len() - q < 66 {
+        return None;
+    }
+    let l = &d[q..q + 66];
+    let mut space = false;
+    for k in 0..63usize {
+        space = space || l[k] as u32 + l[k + 1] as u32 == 32 && (l[k] == 0 || l[k + 1] == 0);
+    }
+    if !space {
+        return None; // samples of a picture or a sound
+    }
+    let (mut even, mut odd): (usize, usize) = (0, 0);
+    for k in 0..32usize {
+        even = even.saturating_add(one(l[2 * k] == l[2 * k + 2]));
+        odd = odd.saturating_add(one(l[2 * k + 1] == l[2 * k + 3]));
+    }
+    Some((even, odd))
+}
+
+/// The run that goes through the character at `i`, which isn't before p, and how many of its first characters are spaces.
+fn through(d: &[u8], p: usize, i: usize, first: bool) -> (Broad, usize) {
+    let from = p.saturating_add(i.saturating_sub(p) % 2);
+    let far = i.saturating_sub(from);
+    let room = if far > 65536 { BACK } else { far / 2 };
+    let near = before(d, i, room.saturating_mul(2));
+    let back = if near.len() < 2 { 0 } else { row(near, near.len() - 2, first, true) };
+    let a = i.saturating_sub(back.saturating_mul(2));
+    let count = back.saturating_add(row(d, i, first, false));
+    let mut spaces: usize = 0;
+    for c in 0..least(count, 1024) {
+        spaces = spaces.saturating_add(one(at(d, a.saturating_add(c.saturating_mul(2)), first) == 32));
+    }
+    (Broad { at: a, first, count }, spaces)
+}
+
+fn ends(r: &Broad) -> usize {
+    r.at.saturating_add(r.count.saturating_mul(2))
+}
+
+/// The next run from p on, and where to look for another.
+pub fn find(d: &[u8], p: usize) -> Option<(Broad, usize)> {
+    let mut p = p;
+    let mut q = p.saturating_add(63) / 64 * 64;
+    for _ in 0..d.len() {
+        if q > d.len() || d.len() - q < 66 {
+            break;
+        }
+        let Some((even, odd)) = alike(d, q) else {
+            q = q.saturating_add(64);
+            continue;
+        };
+        if (even < 22 || odd > 12) && (odd < 22 || even > 12) {
+            q = q.saturating_add(64);
+            continue;
+        }
+        // the byte that stays is the high one, in front of the other or behind it
+        let mut best: usize = 0;
+        let mut end: usize = 0;
+        let mut pick = Broad { at: 0, first: false, count: 0 };
+        for first in [false, true] {
+            let (r, spaces) = through(d, p, q.saturating_add(one((odd > even) == first)), first);
+            end = if ends(&r) > end { ends(&r) } else { end };
+            if r.count >= CHARS && spaces > best && text(d, r.at, r.count, first) {
+                best = spaces;
+                pick = r;
+            }
+        }
+        if best > 0 {
+            let room = least(pick.at.saturating_sub(p) / 2, BACK);
+            let near = before(d, pick.at, room.saturating_mul(2));
+            let back = if near.len() < 2 { 0 } else { rows(near, near.len() - 2, pick.first, true) };
+            let count = pick.count.saturating_add(back).saturating_add(rows(d, ends(&pick), pick.first, false));
+            let r = Broad { at: pick.at.saturating_sub(back.saturating_mul(2)), first: pick.first, count: count - count % 2 }; // whole groups of 4 bytes, so that what is left stays aligned
+            return Some((r, ends(&r)));
+        }
+        p = if end > p { end } else { p };
+        let next = q.saturating_add(64);
+        q = if next > end { next } else { end.saturating_add(63) / 64 * 64 };
+    }
+    None
+}
+
+/// Puts the characters behind `out` in UTF-8, each 16 bits by themselves, so any sequence comes back.
+pub fn narrow(d: &[u8], r: &Broad, out: &mut Vec<u8>) {
+    for c in 0..r.count {
+        let v = at(d, r.at.saturating_add(c.saturating_mul(2)), r.first);
+        if v < 128 {
+            out.push(v as u8);
+        } else if v < 2048 {
+            out.push((192 + v / 64) as u8);
+            out.push((128 + v % 64) as u8);
+        } else {
+            out.push((224 + v / 4096 % 16) as u8);
+            out.push((128 + v / 64 % 64) as u8);
+            out.push((128 + v % 64) as u8);
+        }
+    }
+}

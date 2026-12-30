@@ -1,0 +1,242 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Where the blocks of a packed file are, and which parts of the file they stand for: what `prototype/fast/blocks.h` checks before it restores any block. What a block holds isn't looked at
+//! here.
+//!
+//! The format: "FSTB" and the file's length; for each block its packed length, how many MiB of memory restoring it takes, how long its list of copies is, and the block, which begins with
+//! its length and a checksum of its data. If it has a list, that stands before the block, behind the length of the part of the file that both make up and the list's checksum. After the last
+//! block there is a 0, and a checksum of four numbers for each block, 4 bytes each: its checksum, the MiB, and the length of that part and the list's checksum, or two zeros. The other
+//! numbers have 7 bits in each byte, the lowest first, and all bytes but the last have 128 added.
+
+use blocks::{check_sum, four, number, put_four, Fault, Source};
+use lists::at8;
+
+ghost { from Rattle.blocks.specs use four };
+ghost { from Rattle.blocks.types use Unread };
+
+/// Where a block is.
+#[derive(Clone, Copy)]
+pub struct Block {
+    /// The part of the file that it stands for.
+    pub from: u64,
+    pub span: u64,
+    /// How many bytes of that it holds itself. The others are copied.
+    pub length: u64,
+    /// Its place in the packed file, and how many bytes it has there. Its list stands right before it, and has `list` bytes, or 0.
+    pub at: u64,
+    pub size: u64,
+    pub list: u64,
+    /// The checksums of its data and of its list.
+    pub sum: u32,
+    pub mark: u32,
+    /// How many MiB of memory restoring it takes, 2^20 at most.
+    pub mib: u32,
+}
+
+#[derive(Drop)]
+pub struct Table {
+    /// The length of the file that was packed.
+    pub n: u64,
+    pub blocks: Vec<Block>,
+}
+
+/// So much is read of each block, so that all numbers in front of it are there.
+const WINDOW: usize = 64;
+
+/// The number at place `start` of w, and the place after it. There may be nothing.
+fn at(w: &[u8], start: usize) -> (u64, usize)
+    ensures value { result ≡ specs.at w.now start }
+    ensures within { start ≤ length w.now → result.1 ≤ length w.now }
+{
+    if start <= w.len() { number(w, start) } else { (0, start) }
+}
+
+/// 4 bytes as a number. What isn't there counts as 0.
+fn mark(w: &[u8], i: usize) -> u32
+    ensures { result ≡ four w.now i }
+{
+    if i >= w.len() {
+        return 0;
+    }
+    (at8(w, i) as u32) + ((at8(w, i + 1) as u32) << 8) + ((at8(w, i + 2) as u32) << 16) + ((at8(w, i + 3) as u32) << 24)
+}
+
+/// The numbers in front of a block, and how many bytes they take.
+#[derive(Clone, Copy)]
+pub struct Front {
+    size: u64,
+    mib: u64,
+    list: u64,
+    span: u64,
+    mark: u32,
+    used: usize,
+}
+
+fn front(w: &[u8]) -> Front
+    ensures { result ≡ specs.front w.now }
+{
+    let (size, i) = at(w, 0);
+    let (mib, i) = at(w, i);
+    let (list, i) = at(w, i);
+    if list == 0 {
+        return Front { size, mib, list, span: 0, mark: 0, used: i };
+    }
+    let (span, i) = at(w, i);
+    Front { size, mib, list, span, mark: mark(w, i), used: i.saturating_add(4) }
+}
+
+/// Whether there can be such a block, if `left` bytes of the file aren't there yet and `rest` bytes of the packed one. `Short` if it would be there but for the end.
+fn sound(f: Front, left: u64, rest: u64) -> Result<(), Fault>
+    ensures ok { result ≡ Ok tt → specs.sound f left rest ≡ true }
+    ensures refused { (e : _) → result ≡ Err e → specs.sound f left rest ≡ false }
+    ensures judged { result ≢ Err Unread }
+{
+    if f.size < 5 || f.mib > 1 << 20 || f.list > 1 << 25 || left < 1 || f.list > 0 && (f.span < 1 || f.span > left) {
+        return Err(Fault::Damaged);
+    }
+    if rest < f.used as u64 || rest - (f.used as u64) < f.list || f.size > rest - f.used as u64 - f.list {
+        return Err(Fault::Short);
+    }
+    Ok(())
+}
+
+/// The block with these numbers in front. w is what it begins with, `place` where that is, and `rest` how much is there from then on.
+fn block(f: Front, w: &[u8], from: u64, left: u64, place: u64, rest: u64) -> Option<Block>
+    ensures { result ≡ specs.block f w.now from left place rest }
+{
+    let (length, i) = at(w, 0);
+    let span = if f.list == 0 { length } else { f.span };
+    if length < 1 && f.list == 0 || length > 536870912 || span > left || length > span || rest < i as u64 + 4 {
+        return None;
+    }
+    // What doesn't get smaller is stored, so no block is packed to much more than it holds: the claim counts as much for the packed form as for the data.
+    if f.size > length + 1048576 {
+        return None;
+    }
+    // No block takes less than 32 MiB, itself and its packed form, and most take 6 bytes more for each of their own. One of more than 64 MiB is a video.
+    let more = if length > 67108864 { 0 } else { 6 * length };
+    if f.mib > 1 << 20 || f.mib * 1048576 <= 33554432 + 2 * length + more {
+        return None;
+    }
+    Some(Block { from, span, length, at: place, size: f.size, list: f.list, sum: mark(w, i), mark: f.mark, mib: f.mib as u32 })
+}
+
+/// The length of the file, and where the first block's numbers are.
+fn head(w: &[u8]) -> Option<(u64, u64)>
+    ensures { result ≡ specs.head w.now }
+{
+    if w.len() < 4 || w[0] != 70 || w[1] != 83 || w[2] != 84 || w[3] != 66 {
+        return None;
+    }
+    let (n, i) = at(w, 4);
+    if n < 1 || n >= 1 << 63 {
+        return None;
+    }
+    Some((n, i as u64))
+}
+
+/// Adds the numbers of a block to those that the last checksum is made of.
+fn add(sums: &mut Vec<u8>, b: Block)
+    ensures { sums.new ≡ sums.old ++ specs.numbers b }
+{
+    put_four(sums, b.sum);
+    put_four(sums, b.mib);
+    put_four(sums, if b.list == 0 { 0 } else { (b.span % 4294967296) as u32 });
+    put_four(sums, b.mark);
+}
+
+/// Whether w is just the checksum of `checked`.
+fn closes(w: &[u8], checked: &[u8]) -> bool
+    ensures { result ≡ specs.closes w.now checked.now }
+{
+    w.len() == 4 && four(w, 0) == check_sum(checked)
+}
+
+/// What stands at a place: a block, or the end, and then what is behind that.
+pub enum Next {
+    More(Block),
+    End(u64),
+}
+
+/// What stands at `pos` of a packed file of `len` bytes, if the file has n bytes, of which those before `from` are there.
+fn next<S: Source>(s: &S, n: u64, from: u64, pos: u64, len: u64) -> Result<Next, Fault>
+    requires { (len ≡ length (S-Source.bytes s.now)) × (pos ≤ len) × (from ≤ n) }
+    ensures ok { (x : _) → result ≡ Ok x → specs.next n from pos (S-Source.bytes s.now) ≡ Some x }
+    ensures refused { (f : _) → result ≡ Err f → f ≢ Unread → specs.next n from pos (S-Source.bytes s.now) ≡ None }
+    ensures unread { result ≡ Err Unread → S-Source.readable s.now ≡ false }
+{
+    if len - pos < 5 {
+        return Err(Fault::Short);
+    }
+    let w = match s.get(pos, WINDOW) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    let f = front(&w);
+    if f.size == 0 {
+        return Ok(Next::End(pos + at(&w, 0).1 as u64));
+    }
+    if let Err(e) = sound(f, n - from, len - pos) {
+        return Err(e);
+    }
+    let place = pos + f.used as u64 + f.list;
+    let w = match s.get(place, WINDOW) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    match block(f, &w, from, n - from, place, len - place) {
+        Some(b) => Ok(Next::More(b)),
+        None => Err(Fault::Damaged),
+    }
+}
+
+/// The table of the blocks, if all of them are there and stand for all of the file, and their numbers give the last checksum.
+pub fn table<S: Source>(s: &S) -> Result<Table, Fault>
+    ensures ok { (t : types.Table) → result ≡ Ok t → specs.table (S-Source.bytes s.now) ≡ Some t }
+    ensures refused { (f : _) → result ≡ Err f → f ≢ Unread → specs.table (S-Source.bytes s.now) ≡ None }
+    ensures unread { result ≡ Err Unread → S-Source.readable s.now ≡ false }
+{
+    let len = s.len();
+    let w = match s.get(0, WINDOW) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    let (n, start) = match head(&w) {
+        Some(h) => h,
+        None => return Err(Fault::NotOurs),
+    };
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut sums: Vec<u8> = Vec::new();
+    let mut pos = start;
+    let mut from: u64 = 0;
+    'blocks: loop {
+        match next(s, n, from, pos, len) {
+            Ok(Next::More(b)) => {
+                add(&mut sums, b);
+                blocks.push(b);
+                pos = b.at + b.size;
+                from += b.span;
+            }
+            Ok(Next::End(p)) => {
+                pos = p;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if from != n {
+        return Err(Fault::Damaged);
+    }
+    if len - pos < 4 {
+        return Err(Fault::Short);
+    }
+    let w = match s.get(pos, 5) {
+        Some(w) => w,
+        None => return Err(Fault::Unread),
+    };
+    if !closes(&w, &sums) {
+        return Err(Fault::Damaged);
+    }
+    Ok(Table { n, blocks })
+}

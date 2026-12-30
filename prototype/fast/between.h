@@ -18,16 +18,17 @@ static inline int32_t bt_get(const uint8_t *p, const BtForm *f) {            // 
 static inline int bt_bits(int64_t v) { v = v < 0 ? -v : v; int b = 0; while (v) v >>= 1, b++; return b; }        // about how many bits a difference takes
 // What the samples from p on would take, foretold by the line through the two before each: in 16ths of a bit for each byte
 static int bt_cost(const uint8_t *p, int64_t n, const BtForm *f) {
-    const int b = f->w * f->c; int64_t s = 0, k = 0;
-    for (int64_t i = 2 * b; i + b <= n; i += b) for (int c = 0; c < f->c; c++, k++) { const uint8_t *q = p + i + c * f->w; s += 1 + bt_bits((int64_t)bt_get(q, f) - 2 * (int64_t)bt_get(q - b, f) + bt_get(q - 2 * b, f)); }
+    const int b = f->w * f->c, least = f->big ? 3 : 0; int64_t s = 0, k = 0;
+    for (int64_t i = 2 * b; i + b <= n; i += b) for (int c = 0; c < f->c; c++, k++) { const uint8_t *q = p + i + c * f->w; s += 1 + bt_bits((int64_t)bt_get(q, f) - 2 * (int64_t)bt_get(q - b, f) + bt_get(q - 2 * b, f)); if (f->w == 4 && q[least] != q[least - b]) s += 8; }
     return k ? (int)(16 * s / (k * f->w)) : 1 << 20;
 }
 // The same for the first samples at b, if they follow the last before a
 static inline int bt_seam(const uint8_t *a, const uint8_t *b, const BtForm *f) {
-    const int z = f->w * f->c; int s = 0;
+    const int z = f->w * f->c, least = f->big ? 3 : 0; int s = 0;
     for (int c = 0; c < f->c; c++) {
         const int64_t a2 = bt_get(a - 2 * z + c * f->w, f), a1 = bt_get(a - z + c * f->w, f), b1 = bt_get(b + c * f->w, f), b2 = bt_get(b + z + c * f->w, f);
         s += 2 + bt_bits(b1 - 2 * a1 + a2) + bt_bits(b2 - 2 * b1 + a1);
+        if (f->w == 4) { const uint8_t *const p = a - z + 4 * c + least, *const q = b + 4 * c + least; s += 8 * (*q != *p) + 8 * (q[z] != *q); }       // bt_get() leaves out this byte
     }
     return s;
 }

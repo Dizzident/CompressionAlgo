@@ -17,7 +17,9 @@
 #pragma GCC push_options
 #pragma GCC optimize ("fp-contract=off")
 
-enum { V_UNIT = 16, V_PAD = 64, V_PLANES = 4, V_SETS = 64, V_IN = 32, V_NEAR = 16, V_THEN = 9, V_LEFT = 3, V_BAND = 32, V_CARES = 8 };
+enum { V_UNIT = 16, V_PAD = 64, V_PLANES = 4, V_SETS = 64, V_NEAR = 36, V_THEN = 9, V_BEFORE = 5, V_BESIDE = 8, V_AGAIN = 4, V_BAND = 32, V_CARES = 8 };
+enum { VI_THEN = V_NEAR, VI_BEFORE = VI_THEN + V_THEN, VI_ACROSS = VI_BEFORE + V_BEFORE, VI_BESIDE = VI_ACROSS + 2, VI_AGAIN = VI_BESIDE + V_BESIDE, V_IN = VI_AGAIN + V_AGAIN };      // where each kind of inputs begins
+_Static_assert(V_IN == 64, "the inputs of a plane are told by 64 bits");
 enum { V_NEED = 16 * (64 + 64) + 64, V_FEW = 1 << 19, V_FEWER = 1 << 16 };       // bytes of the stream that a block may take or look at; with fewer samples to code than these, a frame has 8 states, and only one
 typedef struct { int W, H, sx, sy, st; } VPlane;         // sx, sy: 1 where it has half as many samples as the first. st: from line to line in memory
 typedef struct { int planes, bits, uw, uh, bands, two, ff; VPlane p[V_PLANES]; } VShape;     // units across and down; two: the second and third plane have half as many lines, and share their bands; ff: bits after the point of errors
@@ -30,7 +32,10 @@ typedef struct {                                         // a frame as the decod
     uint8_t *copy, *set[V_PLANES];                       // of each unit: is it as in the frame before; its sets of weights
     int sets[V_PLANES], first, states;                   // first: nothing before it is used; states: 32, 8 or 1, see vkern.h
     int16_t w[V_PLANES][V_SETS][V_IN];
-    uint32_t pair[V_PLANES][V_SETS + 1][VK_PAIRS + 1];     // those of the samples nearby as the decoder takes them; the last ones are 0
+    uint64_t use[V_PLANES]; uint8_t anew[V_PLANES];      // which inputs a plane takes, by bits; the weights of the others are 0. anew: others than in the frame before
+    int ups[V_PLANES]; int8_t up[V_PLANES][V_NEAR];      // those of them that are in lines above
+    int more[V_PLANES]; int8_t with[V_PLANES][VK_MORE][2];        // further pairs of samples nearby, see vkern.h
+    uint32_t pair[V_PLANES][V_SETS + 1][VK_SLOTS];       // weights of the samples nearby as the decoder takes them; the last ones are 0
     uint8_t care[V_PLANES], shape[V_PLANES], id[V_PLANES][128];          // how errors nearby count, the shape of the distributions, and how narrow the one of each level is
     uint16_t xh[VK_LANES], xl[VK_LANES];                 // where decoding is
     const uint8_t *in, *end; uint8_t tail[2 * V_NEED + 64]; int in_tail, bad;
@@ -39,15 +44,31 @@ typedef struct {                                         // a frame as the decod
 } VFrame;
 
 // ---------------------------------------------------------------- where the inputs are
-static const int8_t VN[V_NEAR][2] = {{-1, 0}, {-2, 0}, {-3, 0}, {0, -1}, {-1, -1}, {1, -1}, {0, -2}, {-2, -1}, {2, -1}, {-1, -2}, {1, -2}, {-2, -2}, {2, -2}, {0, -3}, {-3, -1}, {3, -1}};
+// Samples nearby. The decoder takes them two by two: 16, and 4 more that come with them, and then 8 pairs of which it takes those that are used
+static const int8_t VN[V_NEAR][2] = {{-1, 0}, {-2, 0}, {-3, 0}, {0, -1}, {-1, -1}, {1, -1}, {0, -2}, {-2, -1}, {2, -1}, {-1, -2}, {1, -2}, {-2, -2}, {2, -2}, {0, -3}, {-3, -1}, {3, -1}, {-4, 0}, {-4, -1}, {-3, -2}, {-1, -3},
+                                     {-5, 0}, {-6, 0}, {-7, 0}, {-8, 0}, {-9, 0}, {-10, 0}, {-5, -1}, {-6, -1}, {-4, -2}, {-5, -2}, {4, -2}, {3, -2}, {-2, -3}, {-3, -3}, {2, -3}, {1, -3}};
+enum { V_PAIRED = V_NEAR - 2 * VK_MORE, V_FAR = 10 };    // where those 8 pairs begin; how far to the left one may be
+static const int8_t V_WITH[VK_MORE][2] = {{5, 0}, {7, 0}, {9, 0}, {9, 1}, {12, 2}, {4, 2}, {14, 3}, {10, 3}};       // where they are for the decoder: steps back, lines up
+static const int8_t VE[V_BEFORE][2] = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}};       // errors of the frame before
 static const int8_t VT9[V_THEN][2] = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
-typedef struct { int near, then, before, across, all, base; } VInputs;       // how many of each kind, in this order; base: the one whose weight is what the others leave
-static inline VInputs v_inputs(int k, int first) {
-    VInputs n = {V_NEAR, first ? 0 : V_THEN, !first, k > 1 ? 2 : k, 0, 0};
-    n.base = first ? 0 : n.near;
-    n.all = n.near + n.then + n.before + n.across;
-    return n;
+static const int8_t VB[V_BESIDE][2] = {{-1, 0}, {0, -1}, {1, 0}, {0, 1}, {1, -1}, {-1, -1}, {-2, 0}, {0, -2}};      // samples of the first plane around the same place, each less the one there: where that one changes, the colors often do too
+// After those come samples of the frame before and its errors, the errors of the first and the second plane at the same place, and what is beside it in the first plane and, for the third and the fourth, in the second one.
+// All that a plane can take, by bits
+static inline uint64_t v_may(const VShape *h, int k, int first) {
+    uint64_t m = (1ull << V_NEAR) - 1;
+    if (!first) m |= ((1ull << (V_THEN + V_BEFORE)) - 1) << VI_THEN;
+    if (k) m |= (k > 1 ? 3ull : 1ull) << VI_ACROSS;
+    if (k) m |= ((1ull << V_BESIDE) - 1) << VI_BESIDE;
+    if (k > 1 && !(h->p[k].sx | h->p[k].sy)) m |= ((1ull << V_AGAIN) - 1) << VI_AGAIN;
+    return m;
 }
+static inline int v_base(int first) { return first ? 0 : VI_THEN; }        // the one whose weight is what the others nearby and in the frame before leave of 256. It's always there
+typedef struct { int around, across, beside, again; } VInputs;       // which of the errors around, of the other planes' errors; how many samples beside
+static inline VInputs v_inputs(const VFrame *f, int k) {
+    const uint64_t m = f->use[k];
+    return (VInputs){(int)(m >> (VI_BEFORE + 1)) & ((1 << (V_BEFORE - 1)) - 1), (int)(m >> VI_ACROSS) & 3, m >> VI_BESIDE & ((1 << V_BESIDE) - 1) ? V_BESIDE : 0, m >> VI_AGAIN ? V_AGAIN : 0};
+}
+static void v_uses(VFrame *f, int k) { f->ups[k] = 0; for (int i = 0; i < V_NEAR; i++) if (f->use[k] >> i & 1 && VN[i][1]) f->up[k][f->ups[k]++] = (int8_t)i; }
 
 // ---------------------------------------------------------------- distributions
 // How much the errors nearby count, of which each plane of a frame takes one line: those to the left, the running sum of that line, above, beside that, running, two above, running, and around the same place in the frame before
@@ -109,24 +130,26 @@ static void v_sixteen(const int16_t *w, int n, int fx, int fy, int16_t *to) {   
 }
 
 // ---------------------------------------------------------------- a band
-enum { VB_WIDE = 256, VB_BACK = 160, VB_ST = VB_WIDE + VB_BACK, VB_TOP = VB_WIDE / 4 - 1 };        // what is known before decoding is made for so many samples of each line at a time, and kept until the last line has passed it
+enum { VB_WIDE = 256, VB_BACK = 160, VB_ST = VB_WIDE + VB_BACK, VB_TOP = VB_WIDE / 4 - 1, VG_PAD = 8, VG_ST = VB_WIDE + 32 };        // what is known before decoding is made for so many samples of each line at a time, and kept until the last line has passed it
 typedef struct {                                         // room for one thread
     int32_t (*base)[VB_ST]; uint16_t (*sum)[VB_ST];      // of each line of a band: predictions without the samples nearby; how large the errors are around in the frame before
-    uint32_t (*wt)[(VK_PAIRS + 1) * VK_WL];              // weights by lines and by 4 samples, from the last to the first: of two rows of units in two planes
+    uint32_t (*wt)[VK_SLOTS * VK_WL];                    // weights by lines and by 4 samples, from the last to the first: of two rows of units in two planes
     uint16_t (*top)[8];                                  // what the lines above the band say of the errors in its first two, by steps
     VkIn *in; VkOut *out; VkWave *wave;
     uint8_t *busy, *part, *marks[2];                     // of each block, from -1 on: samples of it are in the stream; not all of them. The same by 4 samples, for each row of units
     uint16_t *grey, *first, *fourth[2]; int16_t *flat;   // what stands above the first line
+    uint16_t *guide[2];                                  // lines of the first and of the second plane beside a part of a band, from two above it to one below, see v_guide()
     void *mem;
 } VRoom;
 typedef struct {                                         // a band of a plane, or of two, and what is above it
     const VShape *h; VFrame *f; const VFrame *r; VRoom *m;       // r: the frame before, NULL if nothing before is used
     int k, planes, row, y0, N, uh, lines, W, H, two;     // the first plane and how many; the first row of units; the size of a unit; lines of each plane
+    int guided[2];                                       // for which part of it the room has lines of other planes
     const uint16_t *up[2][3], *run[2][2]; const int16_t *upe[2][2];      // samples, running sums and errors of the lines above, from the last one on
 } VBandOf;
 static int64_t v_room_size(const VShape *h) {
     const int64_t W = (int64_t)h->uw * V_UNIT + 2 * V_PAD + 64;
-    return ((int64_t)V_BAND * VB_ST * 6 + 4 * 4 * (VK_PAIRS + 1) * VK_WL + 16 * (VB_WIDE + 32) + (int64_t)sizeof(VkIn) + (int64_t)sizeof(VkOut) + (int64_t)sizeof(VkWave) + W / 2 + 512 + W * 2 * 5 + 4096) | 63;
+    return ((int64_t)V_BAND * VB_ST * 6 + 4 * 4 * VK_SLOTS * VK_WL + 16 * (VB_WIDE + 32) + (int64_t)sizeof(VkIn) + (int64_t)sizeof(VkOut) + (int64_t)sizeof(VkWave) + W / 2 + 512 + W * 2 * 5 + 2 * (V_BAND + 3) * VG_ST * 2 + 4096) | 63;
 }
 static void v_room_new(const VShape *h, VRoom *r) {
     const size_t W = (size_t)h->uw * V_UNIT + 2 * V_PAD + 64;
@@ -136,6 +159,7 @@ static void v_room_new(const VShape *h, VRoom *r) {
     r->in = (void *)m; m += sizeof *r->in; r->out = (void *)m; m += sizeof *r->out; r->wave = (void *)m; m += sizeof *r->wave;
     V_TAKE(r->busy, uint8_t, W / 8 + 64) V_TAKE(r->part, uint8_t, W / 8 + 64) V_TAKE(r->marks[0], uint8_t, W / 32 + 64) V_TAKE(r->marks[1], uint8_t, W / 32 + 64)
     V_TAKE(r->grey, uint16_t, W) V_TAKE(r->first, uint16_t, W) V_TAKE(r->fourth[0], uint16_t, W) V_TAKE(r->fourth[1], uint16_t, W) V_TAKE(r->flat, int16_t, W)
+    for (int z = 0; z < 2; z++) V_TAKE(r->guide[z], uint16_t, (V_BAND + 3) * VG_ST)
     must(m <= (char *)r->mem + v_room_size(h));
     const int far = 4 << h->ff;                          // above the first line of all: grey, and errors of 4
     for (size_t i = 0; i < W; i++) r->grey[i] = (uint16_t)(1 << (h->bits - 1)), r->flat[i] = (int16_t)far, r->first[i] = (uint16_t)(4 * far);
@@ -146,7 +170,7 @@ static inline __attribute__((always_inline)) int v_cap(int e) { e = abs(e); retu
 
 static void v_band(VBandOf *a, const VShape *h, VFrame *f, const VFrame *r, VRoom *m, int k, int band) {
     const VPlane *const p = &h->p[k];
-    *a = (VBandOf){.h = h, .f = f, .r = f->first ? NULL : r, .m = m, .k = k, .planes = h->two && k ? 2 : 1, .row = 2 * band, .N = V_UNIT >> p->sx, .uh = V_UNIT >> p->sy, .W = p->W, .H = p->H, .two = h->two && k};
+    *a = (VBandOf){.h = h, .f = f, .r = f->first ? NULL : r, .m = m, .k = k, .planes = h->two && k ? 2 : 1, .row = 2 * band, .N = V_UNIT >> p->sx, .uh = V_UNIT >> p->sy, .W = p->W, .H = p->H, .two = h->two && k, .guided = {-1, -1}};
     a->y0 = a->row * a->uh; a->lines = 2 * a->uh;
     for (int q = 0; q < a->planes; q++) {
         for (int i = 0; i < 3; i++) a->up[q][i] = a->y0 ? f->s[k + q] + (int64_t)(a->y0 - 1 - i) * p->st : a->r ? a->r->s[k + q] : m->grey;
@@ -157,25 +181,56 @@ static void v_band(VBandOf *a, const VShape *h, VFrame *f, const VFrame *r, VRoo
 }
 static inline __attribute__((always_inline)) void v_mac(int32_t *restrict a, const int16_t *restrict s, int w, int n) { for (int i = 0; i < n; i++) a[i] = (int32_t)((uint32_t)a[i] + (uint32_t)(w * s[i])); }
 static inline int v_clamp(int x, int least, int most) { return x < least ? least : x > most ? most : x; }
+// Lines of plane z beside a part of a band, by the mean of its samples where it has more: from two above the band to one below. That one isn't decoded yet, so it's as the last one, and those
+// above the picture are as the first
+static void v_guide_part(VBandOf *a, int z, int part) {
+    const VPlane *const l = &a->h->p[z]; const int end = a->y0 + a->lines < a->H ? a->y0 + a->lines : a->H, sx = l->W > a->W, sy = l->H > a->H, from = part * VB_WIDE - VG_PAD, most = ((l->W + V_PAD) >> sx) - from, n = most < VG_ST ? most : VG_ST;
+    a->guided[z] = part;
+    for (int j = -2; j <= a->lines; j++) {
+        const int y = v_clamp(a->y0 + j, 0, end - 1); const uint16_t *restrict u = a->f->s[z] + ((int64_t)y << sy) * l->st + (int64_t)from * (1 << sx), *restrict w = sy && 2 * y + 1 < l->H ? u + l->st : u; uint16_t *restrict to = a->m->guide[z] + (2 + j) * VG_ST;
+        if (!sx) { memcpy(to, u, (size_t)n * 2); continue; }
+#if VK_WIDE
+        const __m512i ones = _mm512_set1_epi16(1), two = _mm512_set1_epi32(2);
+        for (int x = 0; x < n; x += 16) _mm256_storeu_si256((__m256i *)(to + x), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(_mm512_loadu_si512(u + 2 * x), ones), _mm512_madd_epi16(_mm512_loadu_si512(w + 2 * x), ones)), two), 2)));
+#elif VK_TWICE
+        const __m256i ones = _mm256_set1_epi16(1), two = _mm256_set1_epi32(2);
+        for (int x = 0; x < n; x += 16) {
+            __m256i m[2]; for (int i = 0; i < 2; i++) m[i] = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(V2_LOAD(u + 2 * x + 16 * i), ones), _mm256_madd_epi16(V2_LOAD(w + 2 * x + 16 * i), ones)), two), 2);
+            V2_STORE(to + x, _mm256_permute4x64_epi64(_mm256_packus_epi32(m[0], m[1]), 0xD8));
+        }
+#else
+        for (int x = 0; x < n; x++) to[x] = (uint16_t)((u[2 * x] + u[2 * x + 1] + w[2 * x] + w[2 * x + 1] + 2) >> 2);
+#endif
+    }
+}
+// What stands in plane z where a unit begins that has its first sample at x0 and y0: from two samples and lines before it to one line and two samples after it, with VG_ST from line to line
+static inline const uint16_t *v_guide(VBandOf *a, int z, int x0, int y0) {
+    const int part = x0 / VB_WIDE; if (a->guided[z] != part) v_guide_part(a, z, part);
+    return a->m->guide[z] + (2 + y0 - a->y0) * VG_ST + VG_PAD + x0 - part * VB_WIDE;
+}
+// The weights of such inputs, for each place, and that of the sample at the same place, which makes them differences
+static inline void v_guide_weights(const int16_t *w, int n, int16_t *to) { int sum = 0; for (int i = 0; i < V_BESIDE; i++) to[i] = i < n ? w[i] : 0, sum += to[i]; to[V_BESIDE] = (int16_t)-sum; }
 // Where a unit's errors are in the frame before, by whole samples
 static inline int v_there_x(const VPlane *p, int x, VMv m, int N) { return v_clamp(x + (((m.x >> p->sx) + 2) >> 2), 1 - V_PAD, p->W + V_PAD - N - 1); }
 static inline int v_there_y(const VPlane *p, int y, VMv m) { return y + (((m.y >> p->sy) + 2) >> 2); }
 // All that is known of a unit before its band is decoded: its predictions but for the samples nearby that belong to the band, and sums of the errors around in the frame before
-static inline __attribute__((always_inline)) void v_unit_(const VBandOf *a, int q, int row, int u, int32_t *restrict base, uint16_t *restrict sum, int64_t st, const int N) {
+static inline __attribute__((always_inline)) void v_unit_(VBandOf *a, int q, int row, int u, int32_t *restrict base, uint16_t *restrict sum, int64_t st, const int N) {
     const VShape *const h = a->h; const int k = a->k + q; const VPlane *const p = &h->p[k]; const VFrame *const f = a->f, *const r = a->r;
     const int uh = a->uh, y0 = row * uh, x0 = u * N, b = row * h->uw + u, ff = h->ff, lines = uh < p->H - y0 ? uh : p->H - y0, round = 1 << ff >> 1, x8 = x0 * 8 + (f->mv[b].x * 2 >> p->sx), y8 = y0 * 8 + (f->mv[b].y * 2 >> p->sy);
-    const VInputs n = v_inputs(k, f->first); const int16_t *const w = f->w[k][f->set[k][b]], *const wt = w + n.near, *const we = wt + n.then, *const wa = we + n.before;
+    const VInputs n = v_inputs(f, k); const int16_t *const w = f->w[k][f->set[k][b]], *const wt = w + VI_THEN, *const we = w + VI_BEFORE, *const wa = w + VI_ACROSS;
     const VMv m = f->mv[b]; const int ex = r ? v_there_x(p, x0, m, N) : 0, ey = r ? v_there_y(p, y0, m) : 0;
     int16_t of[16]; const int sx = v_clamp(x8 >> 3, 1 - V_PAD, p->W + V_PAD - N - 2) - 1, sy = (y8 >> 3) - 1, fine = 4 - ff;
-    if (r) v_sixteen(wt, n.then, x8 & 7, y8 & 7, of);
+    if (r) v_sixteen(wt, V_THEN, x8 & 7, y8 & 7, of);
+    const uint16_t *g[2]; int16_t wg[2][V_BESIDE + 1]; const int has[2] = {n.beside, n.again};
+    for (int z = 0; z < 2; z++) if (has[z]) g[z] = v_guide(a, z, x0, y0), v_guide_weights(w + (z ? VI_AGAIN : VI_BESIDE), has[z], wg[z]);
     for (int j = 0; j < lines; j++) {
         int32_t t[V_UNIT], *restrict o = base + j * st;
         for (int i = 0; i < N; i++) t[i] = 8;
         if (r) {
             for (int i = 0; i < 16; i++) v_mac(t, (const int16_t *)r->s[k] + (int64_t)v_clamp(sy + j + (i >> 2), 0, p->H - 1) * p->st + sx + (i & 3), of[i], N);
-            v_mac(t, r->e[k] + (int64_t)v_clamp(ey + j, 0, p->H - 1) * p->st + ex, v_short(we[0] * (1 << fine)), N);
+            for (int i = 0; i < V_BEFORE; i++) if (we[i]) v_mac(t, r->e[k] + (int64_t)v_clamp(ey + j + VE[i][1], 0, p->H - 1) * p->st + ex + VE[i][0], v_short(we[i] * (1 << fine)), N);
         }
-        if (n.across) {                                  // the first plane's errors, by the mean where it has more samples
+        if (n.across & 1) {                              // the first plane's errors, by the mean where it has more samples
             const VPlane *const z = &h->p[0]; const int y = y0 + j; const int16_t *const e0 = f->e[0] + ((int64_t)y << p->sy) * z->st + ((int64_t)x0 << p->sx), *const e1 = ((y << p->sy) + p->sy) < z->H ? e0 + (p->sy ? z->st : 0) : e0;
             int16_t v[V_UNIT];
             if (p->sx) for (int i = 0; i < N; i++) v[i] = (int16_t)((e0[2 * i] + e0[2 * i + 1] + e1[2 * i] + e1[2 * i + 1] + 2) >> 2);
@@ -183,8 +238,9 @@ static inline __attribute__((always_inline)) void v_unit_(const VBandOf *a, int 
             v_mac(t, v, v_short(wa[0] * (1 << fine)), N);
         }
         for (int i = 0; i < N; i++) o[i] = t[i] >> 4;
-        if (n.across > 1 && !a->two) { const int16_t *const v = f->e[1] + (int64_t)(y0 + j) * p->st + x0; for (int i = 0; i < N; i++) o[i] = (int32_t)((uint32_t)o[i] + (uint32_t)((wa[1] * v[i] + round) >> ff)); }
-        if (row == a->row && j < 3) for (int i = V_LEFT; i < V_NEAR; i++) if (VN[i][1] + j < 0) v_mac(o, (const int16_t *)a->up[q][-1 - VN[i][1] - j] + x0 + VN[i][0], w[i], N);
+        if (n.across & 2 && !a->two) { const int16_t *const v = f->e[1] + (int64_t)(y0 + j) * p->st + x0; for (int i = 0; i < N; i++) o[i] = (int32_t)((uint32_t)o[i] + (uint32_t)((wa[1] * v[i] + round) >> ff)); }
+        for (int z = 0; z < 2; z++) if (has[z]) { const int16_t *const s = (const int16_t *)g[z] + j * VG_ST; for (int i = 0; i < has[z]; i++) v_mac(o, s + VB[i][1] * VG_ST + VB[i][0], wg[z][i], N); v_mac(o, s, wg[z][V_BESIDE], N); }
+        if (row == a->row && j < 3) for (int c = 0; c < f->ups[k]; c++) { const int i = f->up[k][c]; if (VN[i][1] + j < 0) v_mac(o, (const int16_t *)a->up[q][-1 - VN[i][1] - j] + x0 + VN[i][0], w[i], N); }
     }
     if (!r) { for (int j = 0; j < lines; j++) memset(sum + j * st, 0, (size_t)N * 2); return; }
     uint16_t c[V_UNIT + 2][V_UNIT + 2];
@@ -216,16 +272,39 @@ static inline __m256i v_sixteen_wide(const int16_t *w, int fx, int fy) {      //
     return _mm512_cvtsepi32_epi16(t);
 }
 static inline __m512i v_caps(const int16_t *e) { return _mm512_min_epu16(_mm512_abs_epi16(_mm512_loadu_si512(e)), _mm512_set1_epi16(VK_ERR)); }
-static inline __attribute__((always_inline)) void v_unit_wide_(const VBandOf *a, int q, int row, int u, int32_t *restrict base, uint16_t *restrict sum, int64_t st, const int N) {
+// What the lines beside a unit add to its predictions. The places go two by two: each with the one after it in its line, or with the one below that. Of 8 samples, two lines at once
+static inline __attribute__((always_inline)) void v_guided_wide(const uint16_t *g, const int16_t *w, int n, int lines, const int N, __m512i *restrict to, const int more) {
+    int16_t o[V_BESIDE + 1]; v_guide_weights(w, n, o);
+    #define V_BOTH(i, j) _mm512_set1_epi32((int)((uint32_t)(uint16_t)o[i] | (uint32_t)(uint16_t)(j) << 16))
+    const __m512i w0 = V_BOTH(6, o[0]), w1 = V_BOTH(8, o[2]), w2 = V_BOTH(5, o[1]), w3 = V_BOTH(4, o[3]), w4 = V_BOTH(7, 0);
+    #define V_I3(i) (uint16_t)(i), (uint16_t)((i) + 1)
+    #define V_I4(i) (uint16_t)(i), (uint16_t)((i) + 32)
+    static const uint16_t P16[32] __attribute__((aligned(64))) = {V_I3(0), V_I3(1), V_I3(2), V_I3(3), V_I3(4), V_I3(5), V_I3(6), V_I3(7), V_I3(8), V_I3(9), V_I3(10), V_I3(11), V_I3(12), V_I3(13), V_I3(14), V_I3(15)};
+    static const uint16_t P8[32] __attribute__((aligned(64))) = {V_I3(0), V_I3(1), V_I3(2), V_I3(3), V_I3(4), V_I3(5), V_I3(6), V_I3(7), V_I3(16), V_I3(17), V_I3(18), V_I3(19), V_I3(20), V_I3(21), V_I3(22), V_I3(23)};
+    static const uint16_t Q16[32] __attribute__((aligned(64))) = {V_I4(0), V_I4(1), V_I4(2), V_I4(3), V_I4(4), V_I4(5), V_I4(6), V_I4(7), V_I4(8), V_I4(9), V_I4(10), V_I4(11), V_I4(12), V_I4(13), V_I4(14), V_I4(15)};
+    static const uint16_t Q8[32] __attribute__((aligned(64))) = {V_I4(0), V_I4(1), V_I4(2), V_I4(3), V_I4(4), V_I4(5), V_I4(6), V_I4(7), V_I4(16), V_I4(17), V_I4(18), V_I4(19), V_I4(20), V_I4(21), V_I4(22), V_I4(23)};
+    const __m512i next = _mm512_load_si512(N == 16 ? P16 : P8), below = _mm512_load_si512(N == 16 ? Q16 : Q8);
+    #define V_SOME(p) (N == 16 ? _mm512_loadu_si512(p) : _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)(p))), _mm256_loadu_si256((const __m256i *)((p) + VG_ST)), 1))
+    for (int j = 0; j < lines; j += N == 16 ? 1 : 2, g += N == 16 ? VG_ST : 2 * VG_ST) {
+        __m512i t = more ? to[j] : _mm512_setzero_si512();
+        t = _mm512_dpwssd_epi32(t, _mm512_permutexvar_epi16(next, V_SOME(g - 2)), w0);
+        t = _mm512_dpwssd_epi32(t, _mm512_permutexvar_epi16(next, V_SOME(g)), w1);
+        t = _mm512_dpwssd_epi32(t, _mm512_permutexvar_epi16(next, V_SOME(g - VG_ST - 1)), w2);
+        t = _mm512_dpwssd_epi32(t, _mm512_permutex2var_epi16(V_SOME(g - VG_ST + 1), below, V_SOME(g + VG_ST)), w3);
+        if (n > 7) t = _mm512_dpwssd_epi32(t, _mm512_permutexvar_epi16(next, V_SOME(g - 2 * VG_ST)), w4);
+        to[j] = t; if (N == 8) to[j + 1] = _mm512_castsi256_si512(_mm512_extracti64x4_epi64(t, 1));
+    }
+}
+static inline __attribute__((always_inline)) void v_unit_wide_(VBandOf *a, int q, int row, int u, int32_t *restrict base, uint16_t *restrict sum, int64_t st, const int N) {
     const VShape *const h = a->h; const int k = a->k + q; const VPlane *const p = &h->p[k]; const VFrame *const f = a->f, *const r = a->r;
     const int uh = a->uh, y0 = row * uh, x0 = u * N, b = row * h->uw + u, ff = h->ff, lines = uh < p->H - y0 ? uh : p->H - y0, high = p->H - 1, fine = 4 - ff; const int64_t ps = p->st;
-    const VInputs n = v_inputs(k, f->first); const int16_t *const w = f->w[k][f->set[k][b]], *const wt = w + n.near, *const we = wt + n.then, *const wa = we + n.before; const VMv m = f->mv[b];
+    const VInputs n = v_inputs(f, k); const int16_t *const w = f->w[k][f->set[k][b]], *const wt = w + VI_THEN, *const we = w + VI_BEFORE, *const wa = w + VI_ACROSS; const VMv m = f->mv[b];
     #define V_I(i) (uint16_t)(i), (uint16_t)((i) + 1)
     static const uint16_t P0[32] __attribute__((aligned(64))) = {V_I(0), V_I(1), V_I(2), V_I(3), V_I(4), V_I(5), V_I(6), V_I(7), V_I(8), V_I(9), V_I(10), V_I(11), V_I(12), V_I(13), V_I(14), V_I(15)};
     static const uint16_t P2[32] __attribute__((aligned(64))) = {V_I(2), V_I(3), V_I(4), V_I(5), V_I(6), V_I(7), V_I(8), V_I(9), V_I(10), V_I(11), V_I(12), V_I(13), V_I(14), V_I(15), V_I(16), V_I(17)};
     static const uint16_t P02[32] __attribute__((aligned(64))) = {V_I(0), V_I(1), V_I(2), V_I(3), V_I(4), V_I(5), V_I(6), V_I(7), V_I(2), V_I(3), V_I(4), V_I(5), V_I(6), V_I(7), V_I(8), V_I(9)};
     const __m512i p0 = _mm512_load_si512(P0), p2 = _mm512_load_si512(P2), p02 = _mm512_load_si512(P02);
-    __m512i rows[V_UNIT + 3][2], of[4][2]; __m512i wb = _mm512_setzero_si512(), wc = wb;      // samples of the frame before, two and two; their weights; those of the errors before and across; that of the second plane's error
+    __m512i rows[V_UNIT + 3][2], of[4][2]; __m512i wb = _mm512_setzero_si512(), wc = wb, wd[2] = {wb, wb};      // samples of the frame before, two and two; their weights; those of the errors before and across; that of the second plane's error
     const int16_t *eb[V_UNIT + 2];
     if (r) {
         const int x8 = x0 * 8 + (m.x * 2 >> p->sx), y8 = y0 * 8 + (m.y * 2 >> p->sy), sx = v_clamp(x8 >> 3, 1 - V_PAD, p->W + V_PAD - N - 2) - 1, sy = (y8 >> 3) - 1, ex = v_there_x(p, x0, m, N), ey = v_there_y(p, y0, m);
@@ -239,11 +318,15 @@ static inline __attribute__((always_inline)) void v_unit_wide_(const VBandOf *a,
         }
         for (int j = 0; j < lines + 2; j++) eb[j] = r->e[k] + (int64_t)v_clamp(ey + j - 1, 0, high) * ps + ex;
         wb = _mm512_set1_epi32((uint16_t)v_short(we[0] * (1 << fine)));
+        for (int i = 0; i < 2; i++) wd[i] = _mm512_set1_epi32((int)((uint32_t)(uint16_t)v_short(we[2 * i + 1] * (1 << fine)) | (uint32_t)(uint16_t)v_short(we[2 * i + 2] * (1 << fine)) << 16));       // those of the errors around
     }
     const int up = row == a->row ? 3 : 0;
-    if (n.across) wb = _mm512_or_si512(wb, _mm512_set1_epi32((int)((uint32_t)(uint16_t)v_short(wa[0] * (1 << fine)) << 16)));
-    if (n.across > 1) wc = _mm512_set1_epi32((uint16_t)wa[1]);
+    if (n.across & 1) wb = _mm512_or_si512(wb, _mm512_set1_epi32((int)((uint32_t)(uint16_t)v_short(wa[0] * (1 << fine)) << 16)));
+    if (n.across & 2) wc = _mm512_set1_epi32((uint16_t)wa[1]);
     const VPlane *const z = &h->p[0]; const int16_t *const first = f->e[0] + ((int64_t)y0 << p->sy) * z->st + ((int64_t)x0 << p->sx); const __m128i down = _mm_cvtsi32_si128(ff);
+    __m512i beside[V_UNIT + 1];
+    if (n.beside) v_guided_wide(v_guide(a, 0, x0, y0), w + VI_BESIDE, n.beside, lines, N, beside, 0);
+    if (n.again) v_guided_wide(v_guide(a, 1, x0, y0), w + VI_AGAIN, n.again, lines, N, beside, n.beside > 0);
     for (int j = 0; j < lines; j++) {
         __m512i t = _mm512_set1_epi32(8), t1 = t;
         if (r) {
@@ -255,9 +338,9 @@ static inline __attribute__((always_inline)) void v_unit_wide_(const VBandOf *a,
             }
         }
         (void)t1;
-        if (r || n.across) {
+        if (r || (n.across & 1)) {
             __m512i v = r ? _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)eb[j + 1])) : _mm512_setzero_si512();
-            if (n.across) {
+            if (n.across & 1) {
                 const int16_t *const e0 = first + ((int64_t)j << p->sy) * z->st, *const e1 = p->sy && ((y0 + j) << 1) + 1 < z->H ? e0 + z->st : e0; __m512i c;
                 if (p->sx) { const __m512i ones = _mm512_set1_epi16(1); c = _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(_mm512_madd_epi16(_mm512_loadu_si512(e0), ones), _mm512_madd_epi16(_mm512_loadu_si512(e1), ones)), _mm512_set1_epi32(2)), 2); }
                 else c = _mm512_srai_epi32(_mm512_add_epi32(_mm512_add_epi32(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i *)e0)), _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i *)e1))), _mm512_set1_epi32(1)), 1);
@@ -265,9 +348,13 @@ static inline __attribute__((always_inline)) void v_unit_wide_(const VBandOf *a,
             }
             t = _mm512_dpwssd_epi32(t, v, wb);
         }
+        #define V_TWO_OF(x, y) _mm512_or_si512(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(x))), _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(y))), 16))
+        if (n.around & 3) t = _mm512_dpwssd_epi32(t, V_TWO_OF(eb[j + 1] + 1, eb[j + 1] - 1), wd[0]);
+        if (n.around & 12) t = _mm512_dpwssd_epi32(t, V_TWO_OF(eb[j + 2], eb[j]), wd[1]);
         t = _mm512_srai_epi32(t, 4);
-        if (n.across > 1 && !a->two) t = _mm512_add_epi32(t, _mm512_sra_epi32(_mm512_dpwssd_epi32(_mm512_set1_epi32(1 << ff >> 1), _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(f->e[1] + (int64_t)(y0 + j) * ps + x0))), wc), down));
-        if (j < up) for (int i = V_LEFT; i < V_NEAR; i++) if (VN[i][1] + j < 0) t = _mm512_dpwssd_epi32(t, _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(a->up[q][-1 - VN[i][1] - j] + x0 + VN[i][0]))), _mm512_set1_epi32((uint16_t)w[i]));
+        if (n.across & 2 && !a->two) t = _mm512_add_epi32(t, _mm512_sra_epi32(_mm512_dpwssd_epi32(_mm512_set1_epi32(1 << ff >> 1), _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(f->e[1] + (int64_t)(y0 + j) * ps + x0))), wc), down));
+        if (n.beside | n.again) t = _mm512_add_epi32(t, beside[j]);
+        if (j < up) for (int c = 0; c < f->ups[k]; c++) { const int i = f->up[k][c]; if (VN[i][1] + j < 0) t = _mm512_dpwssd_epi32(t, _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(a->up[q][-1 - VN[i][1] - j] + x0 + VN[i][0]))), _mm512_set1_epi32((uint16_t)w[i])); }
         if (N == 16) _mm512_storeu_si512(base + j * st, t); else _mm256_storeu_si256((__m256i *)(base + j * st), _mm512_castsi512_si256(t));
     }
     if (!r) { for (int j = 0; j < lines; j++) memset(sum + j * st, 0, (size_t)N * 2); return; }
@@ -281,22 +368,22 @@ static inline __attribute__((always_inline)) void v_unit_wide_(const VBandOf *a,
         c0 = c1; c1 = c2;
     }
 }
-static void v_unit(const VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) { if (a->N == 16) v_unit_wide_(a, q, row, u, base, sum, st, 16); else v_unit_wide_(a, q, row, u, base, sum, st, 8); }
+static void v_unit(VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) { if (a->N == 16) v_unit_wide_(a, q, row, u, base, sum, st, 16); else v_unit_wide_(a, q, row, u, base, sum, st, 8); }
 #elif VK_TWICE
 static void v_wide_tables(void) {}
 static inline __m256i v_caps(const int16_t *e) { return _mm256_min_epu16(_mm256_abs_epi16(V2_LOAD(e)), _mm256_set1_epi16(VK_ERR)); }
 // Of 16 samples, the first vector has 0 to 3 and 8 to 11, the second one the others, until they are stored. Of 8 there is only one
-static inline __attribute__((always_inline)) void v_unit_twice_(const VBandOf *a, int q, int row, int u, int32_t *restrict base, uint16_t *restrict sum, int64_t st, const int N) {
+static inline __attribute__((always_inline)) void v_unit_twice_(VBandOf *a, int q, int row, int u, int32_t *restrict base, uint16_t *restrict sum, int64_t st, const int N) {
     const VShape *const h = a->h; const int k = a->k + q; const VPlane *const p = &h->p[k]; const VFrame *const f = a->f, *const r = a->r;
     const int uh = a->uh, y0 = row * uh, x0 = u * N, b = row * h->uw + u, ff = h->ff, lines = uh < p->H - y0 ? uh : p->H - y0, high = p->H - 1, fine = 4 - ff; const int64_t ps = p->st;
-    const VInputs n = v_inputs(k, f->first); const int16_t *const w = f->w[k][f->set[k][b]], *const wt = w + n.near, *const we = wt + n.then, *const wa = we + n.before; const VMv m = f->mv[b]; const __m256i zero = _mm256_setzero_si256();
-    __m256i rows[V_UNIT + 3][4], of[4][2], wb = zero, wc = zero;      // samples of the frame before, two and two; their weights; those of the errors before and across; that of the second plane's error
+    const VInputs n = v_inputs(f, k); const int16_t *const w = f->w[k][f->set[k][b]], *const wt = w + VI_THEN, *const we = w + VI_BEFORE, *const wa = w + VI_ACROSS; const VMv m = f->mv[b]; const __m256i zero = _mm256_setzero_si256();
+    __m256i rows[V_UNIT + 3][4], of[4][2], wb = zero, wc = zero, wd[2] = {zero, zero};      // samples of the frame before, two and two; their weights; those of the errors before and across; that of the second plane's error
     const int16_t *eb[V_UNIT + 2];
     #define V_SMALL(p) _mm_loadu_si128((const __m128i *)(p))
     #define V_TWO(x, y) _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi16(x, y)), _mm_unpackhi_epi16(x, y), 1)
     if (r) {
         const int x8 = x0 * 8 + (m.x * 2 >> p->sx), y8 = y0 * 8 + (m.y * 2 >> p->sy), sx = v_clamp(x8 >> 3, 1 - V_PAD, p->W + V_PAD - N - 2) - 1, sy = (y8 >> 3) - 1, ex = v_there_x(p, x0, m, N), ey = v_there_y(p, y0, m);
-        int16_t o[16]; v_sixteen(wt, n.then, x8 & 7, y8 & 7, o);
+        int16_t o[16]; v_sixteen(wt, V_THEN, x8 & 7, y8 & 7, o);
         for (int j = 0; j < 4; j++) for (int i = 0; i < 2; i++) { int32_t two; memcpy(&two, o + 4 * j + 2 * i, 4); of[j][i] = _mm256_set1_epi32(two); }
         const uint16_t *const s = r->s[k] + sx;
         for (int j = 0; j < lines + 3; j++) {
@@ -306,28 +393,36 @@ static inline __attribute__((always_inline)) void v_unit_twice_(const VBandOf *a
         }
         for (int j = 0; j < lines + 2; j++) eb[j] = r->e[k] + (int64_t)v_clamp(ey + j - 1, 0, high) * ps + ex;
         wb = _mm256_set1_epi32((uint16_t)v_short(we[0] * (1 << fine)));
+        for (int i = 0; i < 2; i++) wd[i] = _mm256_set1_epi32((int)((uint32_t)(uint16_t)v_short(we[2 * i + 1] * (1 << fine)) | (uint32_t)(uint16_t)v_short(we[2 * i + 2] * (1 << fine)) << 16));       // those of the errors around
     }
     const int up = row == a->row ? 3 : 0;
-    if (n.across) wb = _mm256_or_si256(wb, _mm256_set1_epi32((int)((uint32_t)(uint16_t)v_short(wa[0] * (1 << fine)) << 16)));
-    if (n.across > 1) wc = _mm256_set1_epi32((uint16_t)wa[1]);
+    if (n.across & 1) wb = _mm256_or_si256(wb, _mm256_set1_epi32((int)((uint32_t)(uint16_t)v_short(wa[0] * (1 << fine)) << 16)));
+    if (n.across & 2) wc = _mm256_set1_epi32((uint16_t)wa[1]);
     const VPlane *const z = &h->p[0]; const int16_t *const first = f->e[0] + ((int64_t)y0 << p->sy) * z->st + ((int64_t)x0 << p->sx); const __m128i down = _mm_cvtsi32_si128(ff); const __m256i round = _mm256_set1_epi32(1 << ff >> 1);
+    // lines beside the unit, two places at a time: each with the one after it in its line, or with the one below that
+    static const int AT[5][2] = {{-2, -1}, {0, 1}, {-VG_ST - 1, -VG_ST}, {-VG_ST + 1, VG_ST}, {-2 * VG_ST, -2 * VG_ST}}; static const int8_t OF[5][2] = {{6, 0}, {8, 2}, {5, 1}, {4, 3}, {7, -1}};
+    const uint16_t *g[2]; __m256i wg[2][5]; const int has[2] = {n.beside, n.again};
+    for (int q0 = 0; q0 < 2; q0++) if (has[q0]) {
+        int16_t o[V_BESIDE + 1]; g[q0] = v_guide(a, q0, x0, y0); v_guide_weights(w + (q0 ? VI_AGAIN : VI_BESIDE), has[q0], o);
+        for (int i = 0; i < 5; i++) wg[q0][i] = _mm256_set1_epi32((int)((uint32_t)(uint16_t)o[OF[i][0]] | (uint32_t)(uint16_t)(OF[i][1] < 0 ? 0 : o[OF[i][1]]) << 16));
+    }
     for (int j = 0; j < lines; j++) {
         __m256i t = _mm256_set1_epi32(8), t1 = t;
-        #define V_ADD(t, x, w) t = _mm256_add_epi32(t, _mm256_madd_epi16(x, w));
+        #define V_ADD(t, x, w) t = VK_DOT(t, x, w);
         if (r) {
             V_ADD(t, rows[j][0], of[0][0]) V_ADD(t, rows[j][1], of[0][1]) V_ADD(t, rows[j + 1][0], of[1][0]) V_ADD(t, rows[j + 1][1], of[1][1]) V_ADD(t, rows[j + 2][0], of[2][0]) V_ADD(t, rows[j + 2][1], of[2][1]) V_ADD(t, rows[j + 3][0], of[3][0]) V_ADD(t, rows[j + 3][1], of[3][1])
             if (N == 16) { V_ADD(t1, rows[j][2], of[0][0]) V_ADD(t1, rows[j][3], of[0][1]) V_ADD(t1, rows[j + 1][2], of[1][0]) V_ADD(t1, rows[j + 1][3], of[1][1]) V_ADD(t1, rows[j + 2][2], of[2][0]) V_ADD(t1, rows[j + 2][3], of[2][1]) V_ADD(t1, rows[j + 3][2], of[3][0]) V_ADD(t1, rows[j + 3][3], of[3][1]) }
         }
-        if (r || n.across) {
-            const int16_t *const e0 = first + ((int64_t)j << p->sy) * z->st, *const e1 = n.across && p->sy && ((y0 + j) << 1) + 1 < z->H ? e0 + z->st : e0;
+        if (r || (n.across & 1)) {
+            const int16_t *const e0 = first + ((int64_t)j << p->sy) * z->st, *const e1 = (n.across & 1) && p->sy && ((y0 + j) << 1) + 1 < z->H ? e0 + z->st : e0;
             if (N == 16) {
                 const __m256i v = r ? V2_LOAD(eb[j + 1]) : zero; __m256i c = zero;
-                if (n.across && !p->sx) { c = V2_LOAD(e0); if (e1 != e0) { const __m256i sign = _mm256_set1_epi16((short)-32768); c = _mm256_xor_si256(_mm256_avg_epu16(_mm256_xor_si256(c, sign), _mm256_xor_si256(V2_LOAD(e1), sign)), sign); } }
-                else if (n.across) { int16_t o[16]; for (int i = 0; i < 16; i++) o[i] = (int16_t)((e0[2 * i] + e0[2 * i + 1] + e1[2 * i] + e1[2 * i + 1] + 2) >> 2); c = V2_LOAD(o); }
+                if ((n.across & 1) && !p->sx) { c = V2_LOAD(e0); if (e1 != e0) { const __m256i sign = _mm256_set1_epi16((short)-32768); c = _mm256_xor_si256(_mm256_avg_epu16(_mm256_xor_si256(c, sign), _mm256_xor_si256(V2_LOAD(e1), sign)), sign); } }
+                else if (n.across & 1) { int16_t o[16]; for (int i = 0; i < 16; i++) o[i] = (int16_t)((e0[2 * i] + e0[2 * i + 1] + e1[2 * i] + e1[2 * i + 1] + 2) >> 2); c = V2_LOAD(o); }
                 V_ADD(t, _mm256_unpacklo_epi16(v, c), wb) V_ADD(t1, _mm256_unpackhi_epi16(v, c), wb)
             } else {
                 __m256i v = r ? _mm256_cvtepu16_epi32(V_SMALL(eb[j + 1])) : zero;
-                if (n.across) {
+                if (n.across & 1) {
                     __m256i c;
                     if (p->sx) { const __m256i ones = _mm256_set1_epi16(1); c = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(V2_LOAD(e0), ones), _mm256_madd_epi16(V2_LOAD(e1), ones)), _mm256_set1_epi32(2)), 2); }
                     else c = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_cvtepi16_epi32(V_SMALL(e0)), _mm256_cvtepi16_epi32(V_SMALL(e1))), _mm256_set1_epi32(1)), 1);
@@ -336,13 +431,27 @@ static inline __attribute__((always_inline)) void v_unit_twice_(const VBandOf *a
                 V_ADD(t, v, wb)
             }
         }
+        if (n.around) for (int i = 0; i < 2; i++) {
+            const int16_t *const x = i ? eb[j + 2] : eb[j + 1] + 1, *const y = i ? eb[j] : eb[j + 1] - 1;
+            if (N == 16) { const __m256i x0_ = V2_LOAD(x), y0_ = V2_LOAD(y); V_ADD(t, _mm256_unpacklo_epi16(x0_, y0_), wd[i]) V_ADD(t1, _mm256_unpackhi_epi16(x0_, y0_), wd[i]) }
+            else { const __m128i x0_ = V_SMALL(x), y0_ = V_SMALL(y); V_ADD(t, V_TWO(x0_, y0_), wd[i]) }
+        }
         t = _mm256_srai_epi32(t, 4); if (N == 16) t1 = _mm256_srai_epi32(t1, 4);
-        if (n.across > 1 && !a->two) {
+        if (n.across & 2 && !a->two) {
             const int16_t *const v = f->e[1] + (int64_t)(y0 + j) * ps + x0;
             if (N == 16) { const __m256i e = V2_LOAD(v); t = _mm256_add_epi32(t, _mm256_sra_epi32(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_unpacklo_epi16(e, zero), wc)), down)); t1 = _mm256_add_epi32(t1, _mm256_sra_epi32(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_unpackhi_epi16(e, zero), wc)), down)); }
             else t = _mm256_add_epi32(t, _mm256_sra_epi32(_mm256_add_epi32(round, _mm256_madd_epi16(_mm256_cvtepu16_epi32(V_SMALL(v)), wc)), down));
         }
-        if (j < up) for (int i = V_LEFT; i < V_NEAR; i++) if (VN[i][1] + j < 0) {
+        for (int q0 = 0; q0 < 2; q0++) if (has[q0]) {
+            const uint16_t *const l = g[q0] + j * VG_ST; const int pairs = has[q0] > 7 ? 5 : 4;
+            #pragma GCC unroll 5
+            for (int i = 0; i < pairs; i++) {
+                if (N == 16) { const __m256i x = V2_LOAD(l + AT[i][0]), y = V2_LOAD(l + AT[i][1]); V_ADD(t, _mm256_unpacklo_epi16(x, y), wg[q0][i]) V_ADD(t1, _mm256_unpackhi_epi16(x, y), wg[q0][i]) }
+                else { const __m128i x = V_SMALL(l + AT[i][0]), y = V_SMALL(l + AT[i][1]); V_ADD(t, V_TWO(x, y), wg[q0][i]) }
+            }
+        }
+        if (j < up) for (int c = 0; c < f->ups[k]; c++) {
+            const int i = f->up[k][c]; if (VN[i][1] + j >= 0) continue;
             const uint16_t *const v = a->up[q][-1 - VN[i][1] - j] + x0 + VN[i][0]; const __m256i by = _mm256_set1_epi32((uint16_t)w[i]);
             if (N == 16) { const __m256i x = V2_LOAD(v); V_ADD(t, _mm256_unpacklo_epi16(x, zero), by) V_ADD(t1, _mm256_unpackhi_epi16(x, zero), by) } else V_ADD(t, _mm256_cvtepu16_epi32(V_SMALL(v)), by)
         }
@@ -359,13 +468,13 @@ static inline __attribute__((always_inline)) void v_unit_twice_(const VBandOf *a
         c0 = c1; c1 = c2;
     }
 }
-static void v_unit(const VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) { if (a->N == 16) v_unit_twice_(a, q, row, u, base, sum, st, 16); else v_unit_twice_(a, q, row, u, base, sum, st, 8); }
+static void v_unit(VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) { if (a->N == 16) v_unit_twice_(a, q, row, u, base, sum, st, 16); else v_unit_twice_(a, q, row, u, base, sum, st, 8); }
 #else
 static void v_wide_tables(void) {}
-static void v_unit(const VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) { if (a->N == 16) v_unit_(a, q, row, u, base, sum, st, 16); else v_unit_(a, q, row, u, base, sum, st, 8); }
+static void v_unit(VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) { if (a->N == 16) v_unit_(a, q, row, u, base, sum, st, 16); else v_unit_(a, q, row, u, base, sum, st, 8); }
 #endif
 // A unit that is as in the frame before
-static void v_same(const VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) {
+static void v_same(VBandOf *a, int q, int row, int u, int32_t *base, uint16_t *sum, int64_t st) {
     const int k = a->k + q, N = a->N, uh = a->uh, y0 = row * uh, x0 = u * N; const VPlane *const p = &a->h->p[k]; const VMv m = a->f->mv[row * a->h->uw + u];
     const int x = v_clamp(x0 + (m.x >> p->sx >> 2), -V_PAD, p->W + V_PAD - N), dy = m.y >> p->sy >> 2, n = x0 + N < p->W ? N : p->W - x0;
     for (int j = 0; j < uh && y0 + j < p->H; j++) {
@@ -404,15 +513,25 @@ static int v_blocks(const VBandOf *a, uint8_t *busy, uint8_t *part) {
 }
 // The weights of a unit, or 0 where there are none
 static void v_pairs(const VShape *h, VFrame *f) {
-    for (int k = 0; k < h->planes; k++) for (int j = 0; j < f->sets[k]; j++) {
-        const int16_t *const w = f->w[k][j]; const VInputs n = v_inputs(k, f->first);
-        for (int i = 0; i < VK_PAIRS; i++) f->pair[k][j][i] = (uint32_t)(uint16_t)w[VK_AT[i][2]] << 16 | (VK_AT[i][3] < 0 ? 0 : (uint16_t)w[VK_AT[i][3]]);
-        f->pair[k][j][VK_PAIRS] = n.across > 1 ? (uint16_t)w[n.near + n.then + n.before + 1] : 0;
+    for (int k = 0; k < h->planes; k++) {
+        v_uses(f, k);
+        // the further pairs of the planes that share their bands
+        const uint64_t any = f->use[k] | (h->two && k ? f->use[3 - k] : 0); int n = 0, at[VK_MORE];
+        for (int i = 0; i < VK_MORE; i++) if (any >> (V_PAIRED + 2 * i) & 3) at[n] = i, memcpy(f->with[k][n++], V_WITH[i], 2);
+        f->more[k] = n;
+        for (int j = 0; j < f->sets[k]; j++) {
+            const int16_t *const w = f->w[k][j]; uint32_t *const to = f->pair[k][j];
+            #define V_PAIR(now, was) ((uint32_t)(uint16_t)w[now] << 16 | (uint16_t)w[was])
+            for (int i = 0; i < VK_PAIRS; i++) to[i] = V_PAIR(VK_AT[i][2], VK_AT[i][3]);
+            to[VK_PAIRS] = (uint16_t)w[VI_ACROSS + 1];
+            for (int i = 0; i < n; i++) to[VK_PAIRS + 1 + i] = V_PAIR(V_PAIRED + 2 * at[i], V_PAIRED + 2 * at[i] + 1);
+        }
     }
 }
 static inline void v_weights(const VBandOf *a, int q, int i, int u, uint32_t *to, int each) {      // to: where its last samples are
     const VShape *const h = a->h; const int k = a->k + q, row = a->row + i, b = row * h->uw + u; const uint32_t *const w = a->f->pair[k][row < h->uh && u < h->uw && !a->f->copy[b] ? a->f->set[k][b] : V_SETS];
-    if (each == 4) for (int j = 0; j <= VK_PAIRS; j++) for (int z = 0; z < 4; z++) to[j * VK_WL + z] = w[j]; else for (int j = 0; j <= VK_PAIRS; j++) to[j * VK_WL] = to[j * VK_WL + 1] = w[j];
+    const int n = VK_PAIRS + 1 + a->f->more[k];
+    if (each == 4) for (int j = 0; j < n; j++) for (int z = 0; z < 4; z++) to[j * VK_WL + z] = w[j]; else for (int j = 0; j < n; j++) to[j * VK_WL] = to[j * VK_WL + 1] = w[j];
 }
 static void v_tops(const VBandOf *a, const VkCare *c, uint16_t (*restrict top)[8], int from, int to) {       // for steps
     memset(top, 0, (size_t)(to - from) * sizeof *top);
@@ -631,10 +750,10 @@ static void v_enough(VFrame *f, VkWave *w) {
     else if (w->in > f->end) w->in = f->end, f->bad = 1;
 }
 static void v_plane(const VBandOf *a, VkPlane *p) {
-    p->shape = &VT.shape[a->f->shape[a->k]]; p->care = V_CARE[a->f->care[a->k]]; p->top = (1 << a->h->bits) - 1; p->ff = a->h->ff; p->two = a->two; p->states = a->f->states; memcpy(p->id, a->f->id[a->k], sizeof p->id);
+    p->shape = &VT.shape[a->f->shape[a->k]]; p->care = V_CARE[a->f->care[a->k]]; p->top = (1 << a->h->bits) - 1; p->ff = a->h->ff; p->two = a->two; p->states = a->f->states; memcpy(p->id, a->f->id[a->k], sizeof p->id); p->more = a->f->more[a->k]; memcpy(p->with, a->f->with[a->k], sizeof p->with);
     if (!VK_WIDE || p->states == 1) vk_plane(p);
 }
-static void v_band_wave(const VBandOf *a) {
+static void v_band_wave(VBandOf *a) {
     const VShape *const h = a->h; VFrame *const f = a->f; VRoom *const m = a->m; const int N = a->N, per = VB_WIDE / N, each = N / 4;
     const int n = v_blocks(a, m->busy, m->part); const uint8_t *const busy = m->busy + 1; const VkCare *const c = &V_CARE[f->care[a->k]];
     VkPlane vp; v_plane(a, &vp);
@@ -646,7 +765,7 @@ static void v_band_wave(const VBandOf *a) {
     for (int part = 0, b = -1; b < n; part++) {
         // what is known before
         for (int l = 0; l < V_BAND; l++) { memcpy(m->base[l], m->base[l] + VB_WIDE, VB_BACK * sizeof(int32_t)); memcpy(m->sum[l], m->sum[l] + VB_WIDE, VB_BACK * sizeof(uint16_t)); }
-        for (int i = 0; i < 4; i++) for (int j = 0; j <= VK_PAIRS; j++) { uint32_t *const t = m->wt[i] + j * VK_WL; if (part) memcpy(t + VB_TOP + 1, t, 40 * sizeof *t); else memset(t + VB_TOP + 1, 0, 40 * sizeof *t); }
+        for (int i = 0; i < 4; i++) for (int j = 0; j < VK_PAIRS + 1 + vp.more; j++) { uint32_t *const t = m->wt[i] + j * VK_WL; if (part) memcpy(t + VB_TOP + 1, t, 40 * sizeof *t); else memset(t + VB_TOP + 1, 0, 40 * sizeof *t); }
         for (int q = 0; q < a->planes; q++) for (int i = 0; i < 2; i++) for (int u = part * per; u < (part + 1) * per; u++) {
             const int row = a->row + i, l = q * 16 + i * a->uh, x = VB_BACK + (u - part * per) * N;
             v_weights(a, q, i, u, m->wt[a->two ? 2 * q + i : i] + VB_TOP - (u - part * per + 1) * each + 1, each);
@@ -692,22 +811,27 @@ enum { V_LEVEL = 8, V_LEVELS = 112 };                    // the levels of vk_lev
 typedef struct { uint16_t none, sign, len[25], top[25]; } VNum;
 typedef struct {                                         // odds of bits, kept from frame to frame within a group
     VNum mv[2][3], weight[V_PLANES][2], id[V_PLANES], sets;
+    uint16_t anew, use[2][5];
     uint16_t copy[3], same[V_PLANES][4], above[V_PLANES][4], then[V_PLANES][2], set[V_PLANES][V_SETS], still[V_PLANES], states[2], care[V_PLANES][V_CARES], shape[V_PLANES][VK_SHAPES];
 } VSide;
 #ifndef V_MOST
 #define V_MOST 8192
 #endif
+static int v_guides_fit(const int16_t *w) {              // the weights of a plane beside add up to what fits too
+    int sum[2] = {0}; for (int i = VI_BESIDE; i < V_IN; i++) sum[i >= VI_AGAIN] += w[i];
+    return abs(sum[0]) < 2 * V_MOST && abs(sum[1]) < 2 * V_MOST;
+}
 // Are the vectors and weights of a frame within what v_side() takes back? The packer asks before it writes them, so that no stream is ever made that can't be restored
 static int v_allowed(const VShape *h, const VFrame *f) {
     int ok = 1;
     if (!f->first) for (int b = 0; b < h->uw * h->uh; b++) ok &= abs(f->mv[b].x) < V_MOST && abs(f->mv[b].y) < V_MOST;
     for (int k = 0; k < h->planes; k++) {
-        const VInputs n = v_inputs(k, f->first);
-        ok &= f->sets[k] > 0 && f->sets[k] <= V_SETS;
+        const int base = v_base(f->first); const uint64_t use = f->use[k];
+        ok &= f->sets[k] > 0 && f->sets[k] <= V_SETS && !(use & ~v_may(h, k, f->first)) && use >> base & 1;
         for (int j = 0; j < f->sets[k] && ok; j++) {
             int sum = 0;
-            for (int i = 0; i < n.all; i++) if (i != n.base) { ok &= abs(f->w[k][j][i]) < V_MOST; if (i < n.near + n.then) sum += f->w[k][j][i]; }
-            ok &= abs(sum) < 2 * V_MOST && f->w[k][j][n.base] == 256 - sum;
+            for (int i = 0; i < V_IN; i++) if (i != base) { ok &= use >> i & 1 ? abs(f->w[k][j][i]) < V_MOST : !f->w[k][j][i]; if (i < VI_BEFORE) sum += f->w[k][j][i]; }
+            ok &= abs(sum) < 2 * V_MOST && f->w[k][j][base] == 256 - sum && v_guides_fit(f->w[k][j]);
         }
     }
     return ok;
@@ -728,8 +852,8 @@ static int v_num(Coder *c, int v, VNum *n) {             // a number with a sign
     for (int i = l - 1; i >= 0; i--) is = is << 1 | (i == l - 1 ? v_bit(c, m >> i & 1, &n->top[l]) : code(c, m >> i & 1, 2048));
     return neg ? -is : is;
 }
-static VMv v_guess(const VMv *mv, int uw, int x, int y) {        // the middle one of three neighbors' vectors
-    const VMv none = {0, 0}, l = x ? mv[y * uw + x - 1] : none, u = y ? mv[(y - 1) * uw + x] : l, r = y ? (x + 1 < uw ? mv[(y - 1) * uw + x + 1] : x ? mv[(y - 1) * uw + x - 1] : u) : l;
+static VMv v_guess(const VMv *up, const VMv *mv, int uw, int x, int y) {        // the middle one of three neighbors' vectors. up: those of the row above, where they aren't in mv
+    const VMv none = {0, 0}, l = x ? mv[y * uw + x - 1] : none, u = y ? up[(y - 1) * uw + x] : l, r = y ? (x + 1 < uw ? up[(y - 1) * uw + x + 1] : x ? up[(y - 1) * uw + x - 1] : u) : l;
     #define V_MID(a, b, c) ((a) > (b) ? ((b) > (c) ? (b) : (a) > (c) ? (c) : (a)) : ((a) > (c) ? (a) : (b) > (c) ? (c) : (b)))
     return (VMv){(int16_t)V_MID(l.x, u.x, r.x), (int16_t)V_MID(l.y, u.y, r.y)};
 }
@@ -742,7 +866,7 @@ static void v_side(Coder *c, const VShape *h, VFrame *f, const VFrame *r, VSide 
     if (!first) for (int y = 0; y < uh; y++) {
         int down = 0;
         for (int x = 0; x < uw; x++) {
-            const int b = y * uw + x; const VMv g = v_guess(f->mv, uw, x, y);
+            const int b = y * uw + x; const VMv g = v_guess(f->mv, f->mv, uw, x, y);
             VMv *const m = &f->mv[b];
             const int near = x ? abs(m[-1].x - g.x) + abs(m[-1].y - g.y) : 0, cx = near ? near > 4 ? 2 : 1 : 0;
             f->copy[b] = (uint8_t)v_bit(c, f->copy[b], &s->copy[(x ? f->copy[b - 1] : 0) + (y ? f->copy[b - uw] : 0)]);
@@ -758,8 +882,15 @@ static void v_side(Coder *c, const VShape *h, VFrame *f, const VFrame *r, VSide 
         down = (down < uh ? down : uh - 1) / 2; if (down > f->need[y / 2]) f->need[y / 2] = down;
     } else if (dec) memset(f->copy, 0, (size_t)(uw * uh));
     for (int k = 0; k < h->planes; k++) {
-        const VInputs n = v_inputs(k, first);
-        const int old = r && !first && !r->first ? r->sets[k] : 0;       // sets with the same inputs
+        const int base = v_base(first);
+        f->anew[k] = !r || first || r->first || v_bit(c, f->anew[k], &s->anew);       // other inputs than in the frame before, and so new sets
+        const int old = f->anew[k] ? 0 : r->sets[k];
+        if (old) f->use[k] = r->use[k];
+        else {
+            uint64_t m = 1ull << base;
+            for (uint64_t may = v_may(h, k, first) & ~m; may; may &= may - 1) { const int i = __builtin_ctzll(may); m |= (uint64_t)v_bit(c, f->use[k] >> i & 1, &s->use[first][i < V_PAIRED ? 0 : i < V_NEAR ? 1 : i < VI_BEFORE ? 2 : i < VI_BESIDE ? 3 : 4]) << i; }
+            f->use[k] = m;
+        }
         const int sets = v_num(c, f->sets[k] - old, &s->sets) + old;
         must(sets > 0 && sets <= V_SETS); f->sets[k] = sets;
         for (int j = 0; j < sets; j++) {
@@ -767,13 +898,13 @@ static void v_side(Coder *c, const VShape *h, VFrame *f, const VFrame *r, VSide 
             if (was && v_bit(c, !dec && !memcmp(w, was, sizeof f->w[k][j]), &s->still[k])) { if (dec) memcpy(w, was, sizeof f->w[k][j]); continue; }
             int sum = 0;
             if (dec) memset(w, 0, sizeof f->w[k][j]);
-            for (int i = 0; i < n.all; i++) {
-                if (i == n.base) continue;
+            for (uint64_t use = f->use[k] & ~(1ull << base); use; use &= use - 1) {
+                const int i = __builtin_ctzll(use);
                 const int is = was ? was[i] : 0, v = v_num(c, w[i] - is, &s->weight[k][!was]) + is;
                 if (dec) { must(abs(v) < V_MOST); w[i] = (int16_t)v; }
-                if (i < n.near + n.then) sum += v;
+                if (i < VI_BEFORE) sum += v;
             }
-            if (dec) { must(abs(sum) < 2 * V_MOST); w[n.base] = (int16_t)(256 - sum); }
+            if (dec) { must(abs(sum) < 2 * V_MOST && v_guides_fit(w)); w[base] = (int16_t)(256 - sum); }
         }
         uint8_t *const set = f->set[k]; const uint8_t *const was = old ? r->set[k] : NULL;
         for (int y = 0; y < uh; y++) for (int x = 0; x < uw; x++) {
@@ -799,13 +930,151 @@ static void v_side(Coder *c, const VShape *h, VFrame *f, const VFrame *r, VSide 
 }
 
 // ---------------------------------------------------------------- a whole video, decoded
-// The planes of a frame within its bytes: of each the first sample, the bytes from a sample to the next, and from a line to the next.
-typedef struct { int64_t at[V_PLANES], line[V_PLANES]; int dx[V_PLANES], wide; } VLayout;
+// Samples that don't have bytes of their own lie in groups, `some` samples in `bytes` bytes. three: a word of 32 bits holds three of 10 bits, the first one from bit `low` on, and two bits that are always `same`.
+// Capture cards write that, and film scanners. swap: the high byte of a word comes first. packed: samples of so many bits follow each other without gaps, as cameras write what their sensors see. In `order`:
+// VP_HIGH: the high bits come first, VP_LOW: the low ones. VP_HIGH2, VP_HIGH4 and VP_LOW4: so, in words of 2 or 4 bytes that are then written the other way round. VP_APART: the upper 8 bits of each sample of a group,
+// then the others of all of them. VP_MIDDLE: those of two samples between their upper ones
+enum { VP_HIGH, VP_LOW, VP_HIGH2, VP_HIGH4, VP_LOW4, VP_APART, VP_MIDDLE, VP_ORDERS };
+typedef struct { int three, swap, low; uint32_t same; int some, bytes, packed, order; } VWords;
+static inline VWords v_packed(int bits, int order) {
+    const int turn = order == VP_HIGH2 ? 2 : order == VP_HIGH4 || order == VP_LOW4 ? 4 : 1;
+    return (VWords){.some = (bits == 12 ? 2 : 4) * turn, .bytes = (bits == 12 ? 3 : bits / 2) * turn, .packed = bits, .order = order};
+}
+// Many values may never occur in a plane: 8 bits are often kept as 10, 10 as 16, or they were stretched to a larger range. A sample is then told by how many of those that occur are smaller, its rank.
+// shift: ranks are what is above so many bits, which are always 0; or -1, and then the tables tell. Values that don't occur have the rank of the next smaller one that does
+typedef struct { int used, shift; uint16_t rank[1 << 16], value[1 << 14]; } VMap;
+// The planes of a frame within its bytes: of each the first sample, the bytes from a sample to the next, and from a line to the next. If samples don't have bytes of their own: not bytes, but samples
+typedef struct { int64_t at[V_PLANES], line[V_PLANES]; int dx[V_PLANES], wide; VWords w; const VMap *map[V_PLANES]; int aside; } VLayout;       // map: NULL if all values are taken as they are
+// aside: so many bits at the bottom of each sample of 16 aren't coded here, since they are noise. All maps leave them out then
+static inline int64_t v_aside(const VLayout *l, int64_t bytes) { return l->aside ? (bytes / 2 * l->aside + 7) / 8 : 0; }        // what they take of a frame
+static void v_ranks(const VMap *m, uint16_t *restrict s, int n) {
+    if (!m) return;
+    const int z = m->shift; const uint16_t *restrict r = m->rank;
+    if (z >= 0) for (int x = 0; x < n; x++) s[x] = (uint16_t)(s[x] >> z); else for (int x = 0; x < n; x++) s[x] = r[s[x]];
+}
+static void v_values(const VMap *m, const uint16_t *restrict s, uint16_t *restrict to, int n) {
+    const int z = m ? m->shift : 0; const uint16_t *restrict v = z < 0 ? m->value : NULL;
+    if (z >= 0) for (int x = 0; x < n; x++) to[x] = (uint16_t)(s[x] << z); else for (int x = 0; x < n; x++) to[x] = v[s[x] & ((1 << 14) - 1)];
+}
+enum { V_SOME = 768 };                                   // samples at a time: whole words, and as many of each plane, however they take turns
+static inline int64_t v_in_bytes(const VLayout *l, int64_t line) { return l->w.some ? line / l->w.some * l->w.bytes : line; }       // `line` counts samples if they don't have bytes of their own
+// The c-th sample of a line
+static inline int v_sample(const VWords *w, const uint8_t *p, int64_t c) {
+    if (w->three) { uint32_t v; memcpy(&v, p + c / 3 * 4, 4); if (w->swap) v = __builtin_bswap32(v); return (int)(v >> w->low >> c % 3 * 10 & 1023); }
+    const int bits = w->packed, z = bits - 8, k = bits == 12 ? 2 : 4, j = (int)(c % k);
+    if (w->order >= VP_APART) {
+        const uint8_t *const g = p + c / k * (k * bits / 8), *const more = g + (w->order == VP_APART ? k : 1); uint32_t v = more[0];
+        if (bits == 14) v |= (uint32_t)more[1] << 8 | (uint32_t)more[2] << 16;
+        return g[w->order == VP_APART ? j : 2 * j] << z | (int)(v >> z * j & ((1u << z) - 1));
+    }
+    const int turn = w->order == VP_HIGH2 ? 1 : w->order == VP_HIGH4 || w->order == VP_LOW4 ? 3 : 0, at = (int)(c * bits & 7), last = at + bits > 16; const int64_t i = c * bits >> 3; const uint32_t mask = (1u << bits) - 1;
+    const uint32_t a = p[i ^ turn], b = p[(i + 1) ^ turn], d = last ? p[(i + 2) ^ turn] : 0;
+    return (int)(w->order == VP_LOW || w->order == VP_LOW4 ? (a | b << 8 | d << 16) >> at & mask : (a << 16 | b << 8 | d) >> (24 - at - bits) & mask);
+}
+// n samples from the beginning of a group on, and back
+static void v_group_in(const VWords *w, const uint8_t *restrict p, int n, uint16_t *restrict x) {
+    if (w->three) {
+        for (int i = 0; i < n / 3; i++) {
+            uint32_t v; memcpy(&v, p + 4 * i, 4);
+            if (w->swap) v = __builtin_bswap32(v);
+            v >>= w->low;
+            x[3 * i] = v & 1023; x[3 * i + 1] = v >> 10 & 1023; x[3 * i + 2] = v >> 20 & 1023;
+        }
+        return;
+    }
+    const int bits = w->packed, bytes = n * bits / 8, order = w->order; int i = 0;
+    if (order < VP_APART) {
+        uint8_t t[V_SOME * 14 / 8]; const uint64_t mask = (1u << bits) - 1;
+        if (order == VP_HIGH2) { for (int k = 0; k < bytes / 2; k++) { uint16_t v; memcpy(&v, p + 2 * k, 2); v = __builtin_bswap16(v); memcpy(t + 2 * k, &v, 2); } p = t; }
+        else if (order != VP_HIGH && order != VP_LOW) { for (int k = 0; k < bytes / 4; k++) { uint32_t v; memcpy(&v, p + 4 * k, 4); v = __builtin_bswap32(v); memcpy(t + 4 * k, &v, 4); } p = t; }
+        const int low = order == VP_LOW || order == VP_LOW4, each = bits / 2;
+        for (; i / 4 * each + 8 <= bytes; i += 4) {
+            uint64_t v; memcpy(&v, p + i / 4 * each, 8);
+            if (low) { x[i] = (uint16_t)(v & mask); x[i + 1] = (uint16_t)(v >> bits & mask); x[i + 2] = (uint16_t)(v >> 2 * bits & mask); x[i + 3] = (uint16_t)(v >> 3 * bits & mask); }
+            else { v = __builtin_bswap64(v); x[i] = (uint16_t)(v >> (64 - bits)); x[i + 1] = (uint16_t)(v >> (64 - 2 * bits) & mask); x[i + 2] = (uint16_t)(v >> (64 - 3 * bits) & mask); x[i + 3] = (uint16_t)(v >> (64 - 4 * bits) & mask); }
+        }
+        const VWords as = {.packed = bits, .order = low ? VP_LOW : VP_HIGH};
+        for (; i < n; i++) x[i] = (uint16_t)v_sample(&as, p, i);
+        return;
+    }
+    for (; i < n; i++) x[i] = (uint16_t)v_sample(w, p, i);
+}
+static void v_group_out(const VWords *w, const uint16_t *restrict x, int n, uint8_t *restrict to) {
+    if (w->three) {
+        for (int i = 0; i < n / 3; i++) {
+            uint32_t v = ((uint32_t)x[3 * i] | (uint32_t)x[3 * i + 1] << 10 | (uint32_t)x[3 * i + 2] << 20) << w->low | w->same;
+            if (w->swap) v = __builtin_bswap32(v);
+            memcpy(to + 4 * i, &v, 4);
+        }
+        return;
+    }
+    const int bits = w->packed, bytes = n * bits / 8, order = w->order; const uint64_t mask = (1u << bits) - 1;
+    if (order < VP_APART) {
+        uint8_t t[V_SOME * 14 / 8 + 8]; const int low = order == VP_LOW || order == VP_LOW4, each = bits / 2;
+        for (int i = 0; i < n; i += 4) {                 // of two samples in 3 bytes there may be an odd number of pairs: then the others are 0
+            const uint64_t a = x[i] & mask, b = x[i + 1] & mask, c = i + 2 < n ? x[i + 2] & mask : 0, d = i + 2 < n ? x[i + 3] & mask : 0;
+            const uint64_t v = low ? a | b << bits | c << 2 * bits | d << 3 * bits : __builtin_bswap64(a << (64 - bits) | b << (64 - 2 * bits) | c << (64 - 3 * bits) | d << (64 - 4 * bits));
+            memcpy(t + i / 4 * each, &v, 8);
+        }
+        if (order == VP_HIGH2) for (int k = 0; k < bytes / 2; k++) { uint16_t v; memcpy(&v, t + 2 * k, 2); v = __builtin_bswap16(v); memcpy(to + 2 * k, &v, 2); }
+        else if (order != VP_HIGH && order != VP_LOW) for (int k = 0; k < bytes / 4; k++) { uint32_t v; memcpy(&v, t + 4 * k, 4); v = __builtin_bswap32(v); memcpy(to + 4 * k, &v, 4); }
+        else memcpy(to, t, (size_t)bytes);
+        return;
+    }
+    const int z = bits - 8, k = bits == 12 ? 2 : 4, size = k * bits / 8;
+    for (int i = 0; i < n; i += k, to += size) {
+        uint32_t v = 0;
+        for (int j = 0; j < k; j++) { const uint32_t s = x[i + j] & (uint32_t)mask; to[order == VP_APART ? j : 2 * j] = (uint8_t)(s >> z); v |= (s & ((1u << z) - 1)) << z * j; }
+        uint8_t *const more = to + (order == VP_APART ? k : 1);
+        more[0] = (uint8_t)v; if (bits == 14) more[1] = (uint8_t)(v >> 8), more[2] = (uint8_t)(v >> 16);
+    }
+}
+// Those of a plane among the V_SOME samples of a line from the c-th on: how many, which of the plane is the first, and where it is
+static inline int v_words_some(const VShape *h, const VLayout *l, int k, int c, int *first, int *at) {
+    const int dx = l->dx[k], from = (int)l->at[k], a = c > from ? (c - from + dx - 1) / dx : 0; *first = a; *at = from + a * dx - c;
+    const int m = *at < V_SOME ? (V_SOME - *at + dx - 1) / dx : 0, left = h->p[k].W - a; return m < left ? m : left > 0 ? left : 0;
+}
+static void v_words_out(const VShape *h, const VLayout *l, const uint16_t *const *s, uint8_t *to) {        // a line
+    const int n = (int)l->line[0];
+    uint16_t x[V_SOME] = {0};
+    for (int c = 0; c < n; c += V_SOME) {
+        for (int k = 0; k < h->planes; k++) {
+            int first, at; const int dx = l->dx[k], m = v_words_some(h, l, k, c, &first, &at); if (!m) continue;
+            uint16_t a[V_SOME]; uint16_t *restrict b = x + at;
+            v_values(l->map[k], s[k] + first, a, m);
+            for (int i = 0; i < m; i++) b[i * dx] = a[i];
+        }
+        v_group_out(&l->w, x, n - c < V_SOME ? n - c : V_SOME, to + v_in_bytes(l, c));
+    }
+}
+static void v_words_in(const VShape *h, const VLayout *l, uint16_t *const *s, const uint8_t *from) {
+    const int n = (int)l->line[0];
+    uint16_t x[V_SOME];
+    for (int c = 0; c < n; c += V_SOME) {
+        v_group_in(&l->w, from + v_in_bytes(l, c), n - c < V_SOME ? n - c : V_SOME, x);
+        for (int k = 0; k < h->planes; k++) {
+            int first, at; const int dx = l->dx[k], m = v_words_some(h, l, k, c, &first, &at); if (!m) continue;
+            uint16_t *restrict a = s[k] + first; const uint16_t *restrict b = x + at;
+            for (int i = 0; i < m; i++) a[i] = b[i * dx];
+            v_ranks(l->map[k], a, m);
+        }
+    }
+}
 static void v_put_band(const VShape *h, const VLayout *l, const VFrame *f, int band, uint8_t *to) {
+    if (l->w.some) {
+        for (int y = band * V_BAND; y < (band + 1) * V_BAND && y < h->p[0].H; y++) {
+            const uint16_t *s[V_PLANES]; for (int k = 0; k < h->planes; k++) s[k] = f->s[k] + (int64_t)y * h->p[k].st;
+            v_words_out(h, l, s, to + v_in_bytes(l, l->line[0]) * y);
+        }
+        return;
+    }
+    const int swap = l->w.swap;
     for (int k = 0; k < h->planes; k++) {
-        const VPlane *p = &h->p[k]; const int lines = V_BAND >> p->sy;
-        for (int y = band * lines; y < (band + 1) * lines && y < p->H; y++) {
-            const uint16_t *restrict s = f->s[k] + (int64_t)y * p->st; uint8_t *restrict o = to + l->at[k] + y * l->line[k]; const int dx = l->dx[k], W = p->W;
+        const VPlane *p = &h->p[k]; const VMap *const map = l->map[k]; const int lines = V_BAND >> p->sy, dx = l->dx[k];
+        for (int y = band * lines; y < (band + 1) * lines && y < p->H; y++) for (int c = 0, W; c < p->W; c += W) {     // a line, or if its samples aren't as they were, some at a time
+            const uint16_t *restrict s = f->s[k] + (int64_t)y * p->st + c; uint8_t *restrict o = to + l->at[k] + y * l->line[k] + (int64_t)c * dx; uint16_t t[V_SOME];
+            W = p->W - c;
+            if (map || swap) { if (W > V_SOME) W = V_SOME; v_values(map, s, t, W); if (swap) for (int x = 0; x < W; x++) t[x] = __builtin_bswap16(t[x]); s = t; }
             if (l->wide == 2) { if (dx == 2) memcpy(o, s, (size_t)W * 2); else for (int x = 0; x < W; x++) { o[(int64_t)x * dx] = (uint8_t)s[x]; o[(int64_t)x * dx + 1] = (uint8_t)(s[x] >> 8); } }
             else if (dx == 1) for (int x = 0; x < W; x++) o[x] = (uint8_t)s[x];
             else for (int x = 0; x < W; x++) o[(int64_t)x * dx] = (uint8_t)s[x];
@@ -813,6 +1082,15 @@ static void v_put_band(const VShape *h, const VLayout *l, const VFrame *f, int b
     }
 }
 static void v_get_band(const VShape *h, const VLayout *l, VFrame *f, int band, const uint8_t *from) {
+    if (l->w.some) {
+        for (int y = band * V_BAND; y < (band + 1) * V_BAND && y < h->p[0].H; y++) {
+            uint16_t *s[V_PLANES]; for (int k = 0; k < h->planes; k++) s[k] = f->s[k] + (int64_t)y * h->p[k].st;
+            v_words_in(h, l, s, from + v_in_bytes(l, l->line[0]) * y);
+            for (int k = 0; k < h->planes; k++) v_ends(s[k], h->p[k].W, V_PAD, h->p[k].st - V_PAD - h->p[k].W);
+        }
+        return;
+    }
+    const int swap = l->w.swap;
     for (int k = 0; k < h->planes; k++) {
         const VPlane *p = &h->p[k]; const int lines = V_BAND >> p->sy;
         for (int y = band * lines; y < (band + 1) * lines && y < p->H; y++) {
@@ -820,9 +1098,20 @@ static void v_get_band(const VShape *h, const VLayout *l, VFrame *f, int band, c
             if (l->wide == 2) { if (dx == 2) memcpy(s, o, (size_t)W * 2); else for (int x = 0; x < W; x++) s[x] = (uint16_t)(o[(int64_t)x * dx] | o[(int64_t)x * dx + 1] << 8); }
             else if (dx == 1) for (int x = 0; x < W; x++) s[x] = o[x];
             else for (int x = 0; x < W; x++) s[x] = o[(int64_t)x * dx];
+            if (swap) for (int x = 0; x < W; x++) s[x] = __builtin_bswap16(s[x]);
+            v_ranks(l->map[k], s, W);
             v_ends(s, W, V_PAD, p->st - V_PAD - W);
         }
     }
+}
+// Samples of a frame that came by other ways may have more bits than the video in damaged data. The kernels would each make something else of them
+static int v_band_fits(const VShape *h, const VFrame *f, int band) {
+    uint32_t any = 0;
+    for (int k = 0; k < h->planes; k++) {
+        const VPlane *p = &h->p[k]; const int lines = V_BAND >> p->sy;
+        for (int y = band * lines; y < (band + 1) * lines && y < p->H; y++) { const uint16_t *restrict s = f->s[k] + (int64_t)y * p->st; uint16_t a = 0; for (int x = 0; x < p->W; x++) a |= s[x]; any |= a; }
+    }
+    return !(any >> h->bits);
 }
 // A frame that wasn't packed here, but is known as a whole. The next one looks at errors, so they are those of a simple predictor: the middle one of the samples to the left and above, and
 // what the gradient says. Its samples have to be there up to this band.
@@ -875,7 +1164,7 @@ static void v_done(VWave *w, int t, int band) { __atomic_store_n(&w->done[t], ba
 // How far each frame is behind the one before it, in bands, so that there is work for all threads; and how many frames are held for that
 static int v_lag(const VShape *h, int threads) { const int l = (h->bands + threads - 1) / threads; return threads < 2 ? h->bands : V_LAG < 2 || l < V_LAG ? V_LAG : l; }
 static int v_ring(const VShape *h, int threads) { return threads < 2 ? 2 : h->bands / v_lag(h, threads) + 3; }
-static int64_t v_holds(const VShape *h, int threads) { return v_ring(h, threads) * v_frame_size(h) + threads * v_room_size(h); }        // bytes that decoding takes beside what goes in and out
+static int64_t v_holds(const VShape *h, int threads) { return v_ring(h, threads) * (v_frame_size(h) + (int64_t)sizeof(VFrame)) + threads * v_room_size(h); }        // bytes that decoding takes beside what goes in and out
 // frames of it, in groups that start afresh. from[t]: where frame t is within `to`. at[t]: where its data are within `in`, at[frames]: the end. given[t]: it is there already. 0 if they are damaged
 static int v_decode(const uint8_t *in, const int64_t *at, const VShape *h, const VLayout *l, int frames, int group, uint8_t *to, const int64_t *from, const uint8_t *given, int threads) {
     v_ready();
@@ -917,7 +1206,11 @@ static int v_decode(const uint8_t *in, const int64_t *at, const VShape *h, const
                 g_fault = outer;
             }
         } else {
-            if (given[t]) v_get_band(h, l, now, band, to + from[t]), v_given_band(h, now, band);
+            if (given[t]) {
+                v_get_band(h, l, now, band, to + from[t]);
+                if (!v_band_fits(h, now, band)) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+                v_given_band(h, now, band);
+            }
             else if (!__atomic_load_n(&bad, __ATOMIC_RELAXED)) {
                 for (int k = 0; k < h->planes; k++) { VBandOf a; v_band(&a, h, now, was, m, k, band); if (a.y0 < a.H) v_band_dec(&a); k += a.planes - 1; }
                 if (band == bands - 1) {                 // all of it has to be used up, and to end where the packer began

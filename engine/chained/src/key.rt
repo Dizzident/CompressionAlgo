@@ -1,0 +1,274 @@
+//! Which column says most about the others, which one to look at beside it, and how many records before a record is one much like it: `ch_key` and `ch_columns` of prototype/fast/chain.h.
+
+use distance::mixed;
+use lists::{at32, at64, at8, place, put32, put64, put_place};
+use logs::{log2, ONE};
+use records::{early, width, Way, BYTE, WORD};
+use super::build::window;
+
+/// This is worked out for so many columns and records at most, and so many partners are looked at.
+const KEYED: usize = 64;
+const LOOK: usize = 16384;
+const NEAR: usize = 5;
+
+/// How the costs are counted: the logarithms, and the counters.
+#[derive(Drop)]
+struct Count {
+    logs: Vec<u64>,
+    all: Vec<u32>,
+    one: Vec<u32>,
+}
+
+fn half(n: usize) -> u32 {
+    let mut b: u32 = 1;
+    let mut x = n;
+    for _ in 0..15 {
+        if x > 1 {
+            b = b.saturating_add(1);
+            x = x / 2;
+        }
+    }
+    b
+}
+
+/// About how many bits the values of x take, if each depends on the values of a and b beside it: 6 for each new pair.
+fn cost(c: &mut Count, x: &[u8], a: &[u8], b: Option<&[u8]>) -> i64 {
+    let bits = half(x.len());
+    let slots = 1usize << (bits % 17);
+    c.all = vec![0; slots];
+    c.one = vec![0; slots];
+    let shift = 32 - bits % 17;
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    for &v in x {
+        if i > 0 {
+            let beside = match b {
+                Some(b) => at8(b, i) as u32 * 256,
+                None => 0,
+            };
+            let h = mixed(at8(a, i) as u32 + beside, 3);
+            let p = (h as u64 / (1 << (shift % 64))) as usize;
+            let q = (h.wrapping_add((v as u32).wrapping_mul(0x9E3779B1)) as u64 / (1 << (shift % 64))) as usize;
+            let (many, own) = (at32(&c.all, p), at32(&c.one, q));
+            let takes = if own > 0 { at64(&c.logs, many as usize + 1).saturating_sub(at64(&c.logs, own as usize)) } else { 6 * ONE };
+            sum = sum.saturating_add(takes);
+            put32(&mut c.all, p, many.saturating_add(1));
+            put32(&mut c.one, q, own.saturating_add(1));
+        }
+        i = i.saturating_add(1);
+    }
+    (sum % 9223372036854775808) as i64
+}
+
+/// What is looked at: the middle of each plane.
+#[derive(Clone, Copy)]
+struct Part {
+    from: usize,
+    n: usize,
+}
+
+fn part<'a>(planes: &'a [Vec<u8>], i: usize, p: Part) -> &'a [u8] {
+    if i < planes.len() { window(&planes[i], p.from, p.n) } else { &[] }
+}
+
+/// The same, one record earlier.
+fn above<'a>(planes: &'a [Vec<u8>], i: usize, p: Part) -> &'a [u8] {
+    part(planes, i, Part { from: p.from.saturating_sub(1), n: p.n })
+}
+
+fn is_wide(t: &Way, j: usize) -> usize {
+    if j < t.columns.len() { width(t.columns[j].kind) } else { 0 }
+}
+
+/// The best key, counted from 1 on, or 0; and for each plane the partner beside it, likewise.
+pub fn key(t: &Way, planes: &[Vec<u8>], m: usize) -> (usize, Vec<usize>) {
+    let count = t.columns.len();
+    let mut with: Vec<usize> = vec![0; count.saturating_mul(4)];
+    if count == 0 || count > KEYED || m < 2 {
+        return (0, with);
+    }
+    let most = 2097152 / (count * count);
+    let most = if most < LOOK { most } else { LOOK };
+    let n = if m - 1 < most { m - 1 } else { most };
+    let p = Part { from: 1 + (m - 1 - n) / 2, n };
+    let mut logs: Vec<u64> = Vec::new();
+    for i in 0..n + 2 {
+        logs.push(log2(i as u64));
+    }
+    let mut c = Count { logs, all: Vec::new(), one: Vec::new() };
+    let mut soon: Vec<bool> = Vec::new();
+    for j in 0..count {
+        soon.push(early(t, j));
+    }
+    let is_early = |j: usize| if j < soon.len() { soon[j] } else { false };
+    let noise = (4 * ONE) as i64 * (n % 65536) as i64; // no key, and no search for partners: only a key may explain it
+    let mut alone: Vec<i64> = vec![0; count.saturating_mul(4)]; // with the column to the left if that helps
+    let mut first: Vec<i64> = vec![0; count.saturating_mul(4)]; // and without
+    let mut gained: i64 = 0;
+    let mut left: Option<usize> = None;
+    for i in 0..count.saturating_mul(4) {
+        if i % 4 >= is_wide(t, i / 4) {
+            continue;
+        }
+        let x = part(planes, i, p);
+        let own = cost(&mut c, x, above(planes, i, p), None);
+        let mut least = own;
+        if let Some(l) = left {
+            let both = cost(&mut c, x, above(planes, i, p), Some(part(planes, l, p)));
+            least = if both < least { both } else { least };
+        }
+        put(&mut first, i, own);
+        put(&mut alone, i, least);
+        gained = gained.saturating_add(least / 32); // a key has to save so much
+        left = Some(i);
+    }
+    let mut key: Option<usize> = None;
+    for q in 0..count {
+        if is_wide(t, q) != 1 || at(&alone, 4 * q) > noise {
+            continue;
+        }
+        let y = part(planes, 4 * q, p);
+        // it goes first, without the column to its left
+        let mut gain = if is_early(q) { 0 } else { at(&alone, 4 * q).saturating_sub(at(&first, 4 * q)) };
+        let mut left: Option<usize> = None;
+        for i in 0..count.saturating_mul(4) {
+            let j = i / 4;
+            if i % 4 >= is_wide(t, j) || j == q {
+                continue;
+            }
+            let a = at(&alone, i);
+            if !is_early(j) {
+                let x = part(planes, i, p);
+                let beside = match left {
+                    Some(l) if a <= noise => Some(part(planes, l, p)),
+                    _ => None,
+                };
+                let mut d = a.saturating_sub(cost(&mut c, x, y, beside));
+                if a <= noise {
+                    for back in 1..NEAR + 1 {
+                        if back > j {
+                            break;
+                        }
+                        let l = j - back;
+                        if l != q && is_wide(t, l) == 1 && at(&alone, 4 * l) <= noise && left != Some(4 * l) {
+                            let e = a.saturating_sub(cost(&mut c, x, y, Some(part(planes, 4 * l, p))));
+                            d = if e > d { e } else { d };
+                        }
+                    }
+                }
+                if d > (a / 16).saturating_add(256 * ONE as i64) {
+                    gain = gain.saturating_add(d);
+                }
+            }
+            left = Some(i);
+        }
+        if gain > gained {
+            gained = gain;
+            key = Some(q);
+        }
+    }
+    let key = match key {
+        None => return (0, with),
+        Some(k) => k,
+    };
+    for i in 0..count.saturating_mul(4) {
+        let j = i / 4;
+        if i % 4 >= is_wide(t, j) || j == key || is_early(j) {
+            continue;
+        }
+        let x = part(planes, i, p);
+        let a = at(&alone, i);
+        let mut least = (a / 64).saturating_mul(52).saturating_sub(256 * ONE as i64);
+        for l in 0..count {
+            if is_wide(t, l) != 1 || (l >= j && l != key && !is_early(l)) || at(&alone, 4 * l) > noise || (a > noise && l != key) {
+                continue;
+            }
+            let d = cost(&mut c, x, part(planes, key.saturating_mul(4), p), Some(part(planes, 4 * l, p)));
+            if d < least {
+                least = d;
+                put_place(&mut with, i, l + 1);
+            }
+        }
+    }
+    (key.saturating_add(1), with)
+}
+
+fn at(l: &[i64], i: usize) -> i64 {
+    if i < l.len() { l[i] } else { 0 }
+}
+
+fn put(l: &mut Vec<i64>, i: usize, v: i64) {
+    if i < l.len() {
+        l[i] = v;
+    }
+}
+
+/// How often a value that isn't the one above is the one `lag` records before, of 2^20, if about so many records are looked at.
+fn alike(t: &Way, planes: &[Vec<u8>], m: usize, lag: usize, looks: usize) -> u64 {
+    let (mut all, mut same): (u64, u64) = (0, 0);
+    let step = (m / if looks > 0 { looks } else { 1 }).saturating_add(1);
+    for j in 0..t.columns.len() {
+        let at = j.saturating_mul(4);
+        if j >= t.columns.len() || (t.columns[j].kind != BYTE && t.columns[j].kind != WORD) || at >= planes.len() {
+            continue;
+        }
+        let x = &planes[at];
+        let mut i = lag;
+        for _ in 0..m / step + 1 {
+            if i >= m || i == 0 {
+                break;
+            }
+            let v = at8(x, i);
+            if v != at8(x, i - 1) {
+                all = all.saturating_add(1);
+                same = same.saturating_add(if v == at8(x, i.saturating_sub(lag)) { 1 } else { 0 });
+            }
+            i = i.saturating_add(step);
+        }
+    }
+    same.saturating_mul(1048576) / all.saturating_add(1)
+}
+
+/// How many records before a record is one much like it. Coarsely for all, then again for the best eight.
+pub fn lag(t: &Way, planes: &[Vec<u8>], m: usize) -> usize {
+    let mut best: Vec<(u64, usize)> = Vec::new();
+    for lag in 2..1024usize {
+        if lag >= m / 4 {
+            break;
+        }
+        let v = alike(t, planes, m, lag, 256);
+        // behind those that are as good
+        let mut i: usize = 0;
+        for &(w, _) in &best {
+            if w >= v {
+                i = i.saturating_add(1);
+            }
+        }
+        if i < 8 {
+            best.push((v, lag));
+            for k in 0..8usize {
+                let to = best.len().saturating_sub(1).saturating_sub(k);
+                if to > i && to < best.len() {
+                    let moved = best[to - 1];
+                    best[to] = moved;
+                } else {
+                    break;
+                }
+            }
+            if i < best.len() {
+                best[i] = (v, lag);
+            }
+            best.truncate(8);
+        }
+    }
+    let mut top: u64 = 0;
+    let mut out: usize = 0;
+    for &(_, lag) in &best {
+        let v = alike(t, planes, m, lag, 2048);
+        if out == 0 || v > top.saturating_add(1048576u64.saturating_sub(top) / 20) {
+            top = v;
+            out = lag;
+        }
+    }
+    out
+}

@@ -4,11 +4,14 @@
 //! A whole file from what the fast engine packed, block after block, so that only one of them is in memory. A file of up to 64 MiB, or a video of up to 512, is one block behind "FST5",
 //! and nothing says how much memory that takes. A longer one is cut into blocks (see `blocks`).
 
-use blocks::{check_sum, four, number, table, Block, Fault, Inside, Source, Table};
+use blocks::{check_sum, four, number, Fault, Inside, Source};
+use copies::{folded, further, summed, Stretch, APART, EACH};
+use outline::{table, Block, Table};
 
 ghost { from Rattle.blocks.specs use before, byte_at };
 ghost { from Rattle.blocks.types use Unread };
-ghost { from native.List use take };
+ghost { from Rattle.copies.specs use grown, laid };
+ghost { from native.List use drop, take };
 
 /// Where the file is written to.
 pub trait Sink {
@@ -18,6 +21,14 @@ pub trait Sink {
     /// Writes these bytes behind the others. `false` if that isn't possible.
     fn put(&mut self, more: &[u8]) -> bool
         ensures { result ≡ true → bytes self.new ≡ bytes self.old ++ more.now };
+
+    /// How many bytes are there.
+    fn len(&self) -> u64
+        ensures { result ≡ length (bytes self.now) };
+
+    /// The n bytes from `at` on, or as many as there are. `None` if they can't be read again.
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>>
+        ensures { (v : List ℕ) → result ≡ Some v → v ≡ take n (drop at (bytes self.now)) };
 }
 
 /// Why nothing came out, or not everything.
@@ -59,7 +70,7 @@ fn lone(w: &[u8], len: u64) -> Option<Table>
         return None;
     }
     let mut blocks: Vec<Block> = Vec::new();
-    blocks.push(Block { from: 0, length: n, at: 4, size: len - 4, sum: four(w, i), mib: 1048576 });
+    blocks.push(Block { from: 0, span: n, length: n, at: 4, size: len - 4, list: 0, sum: four(w, i), mark: 0, mib: 1048576 });
     Some(Table { n, blocks })
 }
 
@@ -102,6 +113,100 @@ fn one<S: Source, I: Inside>(s: &S, inside: &I, b: Block) -> Result<Vec<u8>, Fau
     Ok(d)
 }
 
+/// Writes `more` bytes again that stand `apart` before the end, 64 KB at a time. Returns their checksum.
+fn again<K: Sink>(out: &mut K, apart: u64, more: u64) -> Option<u32>
+    requires { (1 ≤ apart) × (apart ≤ length (K-Sink.bytes out.old)) }
+    ensures { (m : ℕ) → result ≡ Some m → grown more (K-Sink.bytes out.old) apart more 0 ≡ (K-Sink.bytes out.new, m) }
+{
+    let each = if apart < EACH { apart } else { EACH };
+    let mut left = more;
+    let mut sum: u32 = 0;
+    'again: while left > 0 {
+        let k = if left < each { left } else { each };
+        let x = match out.get(out.len() - apart, k as usize) {
+            Some(x) => x,
+            None => return None,
+        };
+        if x.len() as u64 != k || !out.put(&x) {
+            return None;
+        }
+        sum = summed(sum, &x);
+        left -= k;
+    }
+    Some(sum)
+}
+
+/// Writes what a block stands for: `span` bytes, of which it holds d itself, and between that the copies `some`. The file begins behind the first `base` bytes of the output.
+fn lay<K: Sink>(out: &mut K, base: u64, span: u64, d: &[u8], some: &[Stretch], sum: u32) -> Result<(), Halt>
+    requires { base ≤ length (K-Sink.bytes out.old) }
+    ensures ok { result ≡ Ok tt → laid (record { some = some.now; sum = sum }) (drop base (K-Sink.bytes out.old)) span d.now ≡ Some (drop base (K-Sink.bytes out.new)) }
+    ensures behind { result ≡ Ok tt → (base ≤ length (K-Sink.bytes out.new)) × (take base (K-Sink.bytes out.new) ≡ take base (K-Sink.bytes out.old)) }
+    ensures refused { (f : _) → result ≡ Err (types.Refused f) → laid (record { some = some.now; sum = sum }) (drop base (K-Sink.bytes out.old)) span d.now ≡ None }
+    ensures judged { result ≢ Err (types.Refused Unread) }
+{
+    let mut left = span;
+    let mut used: usize = 0;
+    let mut was: u64 = 0;
+    let mut is: u32 = 0;
+    let mut k: usize = 0;
+    'lay: while k < some.len() {
+        let c = some[k];
+        if c.gap > (d.len() - used) as u64 || c.gap > left || c.past >= left - c.gap {
+            return Err(Halt::Refused(Fault::Damaged));
+        }
+        if !out.put(&d[used..used + c.gap as usize]) {
+            return Err(Halt::Unwritten);
+        }
+        used += c.gap as usize;
+        was = further(was, c.turn);
+        if was < APART || was > out.len() - base {
+            return Err(Halt::Refused(Fault::Damaged));
+        }
+        match again(out, was, c.past + 1) {
+            Some(more) => is = folded(is, more),
+            None => return Err(Halt::Unwritten),
+        }
+        left -= c.gap + c.past + 1;
+        k += 1;
+    }
+    if left != (d.len() - used) as u64 || is != sum {
+        return Err(Halt::Refused(Fault::Damaged));
+    }
+    if out.put(&d[used..]) { Ok(()) } else { Err(Halt::Unwritten) }
+}
+
+/// The copies of block b. It may have none.
+fn list<S: Source>(s: &S, b: Block) -> Result<copies::List, Fault>
+    ensures ok { (c : _) → result ≡ Ok c → specs.listed (S-Source.bytes s.now) b ≡ Some c }
+    ensures refused { (f : _) → result ≡ Err f → f ≢ Unread → specs.listed (S-Source.bytes s.now) b ≡ None }
+    ensures unread { result ≡ Err Unread → S-Source.readable s.now ≡ false }
+{
+    if b.list == 0 {
+        return Ok(copies::List { some: Vec::new(), sum: 0 });
+    }
+    let l = match s.get(b.at.saturating_sub(b.list), b.list as usize) {
+        Some(l) => l,
+        None => return Err(Fault::Unread),
+    };
+    if check_sum(&l) != b.mark {
+        return Err(Fault::Damaged);
+    }
+    match copies::read(&l) {
+        Some(l) => Ok(l),
+        None => Err(Fault::Damaged),
+    }
+}
+
+/// Whether some of the file is copied from other places in it, so that what was written has to be read again.
+pub fn copied(t: &Table) -> bool {
+    for &b in &t.blocks {
+        if b.list > 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Writes the file that was packed. If a block is damaged, those before it are written already: only `Ok` says that all is there.
 pub fn restore<S: Source, I: Inside, K: Sink>(s: &S, inside: &I, out: &mut K) -> Result<(), Halt>
     ensures ok { result ≡ Ok tt → before (K-Sink.bytes out.old) (specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now)) ≡ Some (K-Sink.bytes out.new) }
@@ -112,13 +217,18 @@ pub fn restore<S: Source, I: Inside, K: Sink>(s: &S, inside: &I, out: &mut K) ->
         Ok(t) => t,
         Err(f) => return Err(Halt::Refused(f)),
     };
+    let base = out.len();
     for &b in &t.blocks {
+        let l = match list(s, b) {
+            Ok(l) => l,
+            Err(f) => return Err(Halt::Refused(f)),
+        };
         let d = match one(s, inside, b) {
             Ok(d) => d,
             Err(f) => return Err(Halt::Refused(f)),
         };
-        if !out.put(&d) {
-            return Err(Halt::Unwritten);
+        if let Err(h) = lay(out, base, b.span, &d, &l.some, l.sum) {
+            return Err(h);
         }
     }
     Ok(())

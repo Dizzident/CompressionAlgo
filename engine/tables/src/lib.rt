@@ -1,9 +1,10 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Tables of numbers: `num_decode` of `prototype/fast/fast.c`. Rows of up to 64 numbers of 1, 2 or 4 bytes, or of floats that are
-//! short decimals, sent as whole numbers. The rows are cut into parts, each packed by itself (see `samples`). In front of them stand
-//! the floats that are no short decimals, the columns that others give, and lists of the values that a column has, where its numbers
+//! Tables of numbers: `num_decode` of `prototype/fast/fast.c`. Rows of up to 64 numbers of 1 to 4 bytes, or of floats that are
+//! short decimals, sent as whole numbers. Bits at the bottom that are the same in nearly all words of a column, as in sound of 24 bits in
+//! words of 32, may stand in front once. The rows are cut into parts, each packed by itself (see `samples`). In front of them stand
+//! the floats that are no short decimals and the words with other bits at the bottom, the columns that others give, and lists of the values that a column has, where its numbers
 //! were sent as their ranks among those.
 
 use blocks::join;
@@ -19,8 +20,22 @@ const POWERS: [u64; 7] = [
     4607182418800017408, 4621819117588971520, 4636737291354636288, 4652007308841189376, 4666723172467343360, 4681608360884174848, 4696837146684686336,
 ];
 
-/// How the table is.
+/// The bits at the bottom of a column's words: how many, and what they are.
 #[derive(Clone, Copy)]
+pub struct Low {
+    pub z: usize,
+    pub is: u64,
+}
+
+/// Those of all columns, and how many bits each has at least.
+#[derive(Drop)]
+pub struct Lows {
+    pub all: Vec<Low>,
+    pub least: usize,
+}
+
+/// How the table is.
+#[derive(Drop)]
 pub struct Shape {
     pub w: usize,     // how many bytes a number has
     pub count: usize, // how many columns there are
@@ -29,9 +44,12 @@ pub struct Shape {
     pub head: usize,  // how many bytes stand before the first row
     pub dec: usize,   // 0 for whole numbers, and k + 1 for floats that are whole numbers divided by 10 ^ k
     pub rows: usize,
+    pub bits: usize,   // how many bits the predictors reckon with
+    pub told: bool,    // whether the words' lowest bits stand in front
+    pub low: Vec<Low>, // these, or none
 }
 
-/// Floats that are no such decimals, as they are: their places, and all of their bytes.
+/// Floats that are no such decimals, and words with other bits at the bottom, as they are: their places, and all of their bytes.
 #[derive(Drop)]
 pub struct Odd {
     pub places: Vec<usize>,
@@ -45,14 +63,21 @@ fn fewest(all: u64) -> u64
     if all / 4194304 < 64 { all / 4194304 } else { 64 }
 }
 
-/// Whether there can be such a table in n bytes.
-fn good(w: u64, count: u64, order: u64, parts: u64, head: u64, dec: u64, n: u64) -> bool
-    requires { n ≤ 1073741824 }
-    ensures { result ≡ specs.good w count order parts head dec n }
+/// Whether there can be such words: of 1 to 4 bytes, where 16 more says that their lowest bits stand in front, or floats.
+fn wide(form: u64, dec: u64) -> bool
+    ensures { result ≡ specs.wide form dec }
 {
-    let wide = if dec == 0 { w == 1 || (w == 2 || w == 4) } else { w == 4 || w == 8 };
+    if dec == 0 { form < 32 && (1 <= form % 16 && form % 16 <= 4) } else { form == 4 || form == 8 }
+}
+
+/// Whether there can be such a table in n bytes.
+fn good(form: u64, count: u64, order: u64, parts: u64, head: u64, dec: u64, n: u64) -> bool
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.good form count order parts head dec n }
+{
+    let w = form % 16;
     let all = 1 <= count && (count <= 64 && (order <= 48 && (1 <= parts && (parts <= 64 && (head <= n && dec <= 7)))));
-    if wide && all { fewest((n - head) / (w * count) * count) <= parts } else { false }
+    if wide(form, dec) && all { fewest((n - head) / (w * count) * count) <= parts } else { false }
 }
 
 /// The six numbers that it begins with, for n bytes.
@@ -61,16 +86,18 @@ pub fn shape(h: &[u64], n: u64) -> Option<Shape>
     ensures all { result ≡ specs.shape h.now n }
     ensures good { specs.Fine n result }
 {
-    let w = h[0];
+    let form = h[0];
     let count = h[1];
     let order = h[2];
     let parts = h[3];
     let head = h[4];
     let dec = h[5];
-    if !good(w, count, order, parts, head, dec, n) {
+    if !good(form, count, order, parts, head, dec, n) {
         return None;
     }
+    let w = form % 16;
     let rows = (n - head) / (w * count);
+    let bits = if dec > 0 { 52 } else { 8 * w as usize };
     Some(Shape {
         w: w as usize,
         count: count as usize,
@@ -79,23 +106,74 @@ pub fn shape(h: &[u64], n: u64) -> Option<Shape>
         head: head as usize,
         dec: dec as usize,
         rows: rows as usize,
+        bits,
+        told: form >= 16,
+        low: Vec::new(),
     })
+}
+
+/// Whether v tells such bits, for words of w bytes: at most all but 8, and what they are takes no more.
+fn lowest(v: u64, w: usize) -> bool
+    requires { (1 ≤ w) × (w ≤ 4) }
+    ensures { result ≡ specs.lowest v w }
+{
+    let z = v % 32;
+    z <= (8 * w - 8) as u64 && v / 32 >> z == 0
+}
+
+/// The lowest bits of k columns.
+fn lows(r: &[u8], at: usize, k: usize, w: usize) -> Option<(Lows, usize)>
+    requires place { at ≤ length r.now }
+    requires width { (1 ≤ w) × (w ≤ 4) }
+    ensures all { specs.lows k w 32 [] (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures few { 0 < k → specs.Few w result }
+{
+    let mut all = Vec::new();
+    let mut least = 32;
+    let mut pos = at;
+    let mut left = k;
+    'each: while left > 0 {
+        let (v, i) = next(r, pos);
+        if !lowest(v, w) {
+            return None;
+        }
+        let z = (v % 32) as usize;
+        all.push(Low { z, is: v / 32 });
+        if z < least {
+            least = z;
+        }
+        pos = i;
+        left -= 1;
+    }
+    Some((Lows { all, least }, pos))
+}
+
+/// What the table begins with: these six numbers, and the lowest bits of the words where they are told.
+pub fn begin(h: &[u64], n: u64, r: &[u8], at: usize) -> Option<(Shape, usize)>
+    requires place { at ≤ length r.now }
+    requires six { (length h.now ≡ 6) × (n ≤ 1073741824) }
+    ensures all { specs.begun h.now n (drop at r.now) ≡ specs.told r.now result }
+    ensures within { specs.Within r.now result }
+    ensures good { specs.FineAt n result }
+{
+    let s = shape(h, n)?;
+    if !s.told {
+        return Some((s, at));
+    }
+    let (l, e) = lows(r, at, s.count, s.w)?;
+    let Lows { all, least } = l;
+    let Shape { w, count, order, parts, head, dec, rows, .. } = s;
+    Some((Shape { w, count, order, parts, head, dec, rows, bits: 8 * w - least, told: true, low: all }, e))
 }
 
 /// How many numbers there are of the width that the predictors reckon with.
 fn width(s: &Shape) -> u64
+    requires { specs.Good s.now }
     ensures value { result ≡ specs.width s.now }
     ensures some { (0 < result) × (result ≤ 4611686018427387904) }
 {
-    if s.dec > 0 {
-        4503599627370496
-    } else if s.w == 1 {
-        256
-    } else if s.w == 2 {
-        65536
-    } else {
-        4294967296
-    }
+    1 << s.bits
 }
 
 /// So many of the floats, each with its distance from the one before it, in a table of `all` numbers.
@@ -125,7 +203,14 @@ fn odds(r: &[u8], at: usize, count: u64, w: usize, all: usize) -> Option<(Odd, u
     Some((Odd { places, raws }, pos))
 }
 
-/// The floats that are no short decimals.
+/// Whether the numbers give all words, so that none has to be sent as it is.
+fn exact(s: &Shape) -> bool
+    ensures { result ≡ specs.exact s.now }
+{
+    s.dec == 0 && !s.told
+}
+
+/// The floats that are no short decimals, and the words with other bits at the bottom.
 pub fn odd(r: &[u8], at: usize, s: &Shape) -> Option<(Odd, usize)>
     requires place { at ≤ length r.now }
     requires good { specs.Good s.now }
@@ -133,7 +218,7 @@ pub fn odd(r: &[u8], at: usize, s: &Shape) -> Option<(Odd, usize)>
     ensures within { specs.Within r.now result }
     ensures near { specs.AllNear s.now.w result }
 {
-    if s.dec == 0 {
+    if exact(s) {
         return Some((Odd { places: Vec::new(), raws: Vec::new() }, at));
     }
     let most = ((r.len() - at) / (1 + s.w)) as u64;
@@ -305,6 +390,35 @@ fn help(all: &[Derived], row: &mut Vec<i64>, m: u64)
     }
 }
 
+/// A word from the bits above the lowest ones.
+fn lift(x: &Low, v: i64) -> i64
+    requires { x.now.z < 64 }
+    ensures { result ≡ specs.lift x.now v }
+{
+    (v.cast_unsigned() << x.z | x.is).cast_signed()
+}
+
+/// The words of a row.
+fn lifted(low: &[Low], row: Vec<i64>) -> Vec<i64>
+    requires { specs.EachLow low.now }
+    ensures { result ≡ specs.lifted low.now row }
+{
+    if low.len() == 0 {
+        return row;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    'each: while i < row.len() {
+        if i < low.len() {
+            out.push(lift(&low[i], row[i]));
+        } else {
+            out.push(row[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
 /// The bytes of a number.
 fn word(v: i64, s: &Shape, out: &mut Vec<u8>)
     requires { specs.Good s.now }
@@ -339,6 +453,7 @@ fn woven(x: &[Vec<i64>], lists: &[Vec<u64>], all: &[Derived], s: &Shape, rows: u
     'rows: while t < rows {
         let mut row = picked(x, lists, m, t, s.count);
         help(all, &mut row, m);
+        let row = lifted(&s.low, row);
         words(&row, s, &mut out);
         t += 1;
     }
@@ -399,7 +514,7 @@ fn over(d: &mut Vec<u8>, i: usize, b: &[u8], from: usize, w: usize)
     }
 }
 
-/// The floats that are no short decimals take their places.
+/// The words that were sent as they are take their places.
 fn patch(d: &mut Vec<u8>, odd: &Odd, w: usize)
     requires { specs.Near w odd.now }
     ensures { d.new ≡ specs.patched w odd.now.places odd.now.raws d.old }

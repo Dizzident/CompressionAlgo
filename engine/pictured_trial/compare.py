@@ -1,6 +1,7 @@
 """compare.py FROM TO COUNT: packs COUNT made-up pictures for each seed from FROM to TO with engine/pictured, which is told how the pixels stand in every other one, and finds that out by itself in the
 rest. The program restores each and compares. The sizes are printed next to those of grid_encode() of prototype/fast/fast.c, which is always told. TMPDIR says where the files go. C and RATTLE may
-name programs that are there already. With SAY=1, those that take clearly more than C's are listed."""
+name programs that are there already. With SAY=1, those that take clearly more than C's are listed. With DEEP=50, half of the pictures are photos that were stored as brightness and two colors before,
+and it is printed how many of these are packed as such by both."""
 
 import math
 import os
@@ -20,7 +21,7 @@ RATTLE = Path(os.environ.get("RATTLE") or ROOT / "bazel-bin/engine/pictured_tria
 
 
 def build(to):
-    sais = FAST / "lib/libsais"
+    sais = ROOT / "prototype/fast/lib/libsais"  # no commit has it, see prototype/fast/fetch.sh
     subprocess.run(["nice", "cc", "-O2", "-march=native", "-ffp-contract=off", "-fopenmp", "-DLIBSAIS_OPENMP", f"-I{FAST}", f"-I{sais}/include", "-Wno-unknown-pragmas", "-w",
                     Path(__file__).parent / "pictures.c", sais / "src/libsais.c", "-o", to, "-lzstd", "-lm"], check=True)
 
@@ -67,6 +68,42 @@ def picture(r):
     return (width, count, wide, head), bytes(out)
 
 
+def photo(r):
+    """Channels that were computed from a brightness and two colors, which may have been stored at half the width and height."""
+    a, b, c, d, e = r.choice([(1, 1.402, -0.344136, -0.714136, 1.772), (1.164383, 1.596027, -0.391762, -0.812968, 2.017232), (1.3584, 1.8215, -0.4302, -0.9271, 2.2179)])
+    width, rows, half = r.randrange(200, 420), r.randrange(180, 320), r.choice([0, 1, 2])
+    waves = [(r.uniform(-0.04, 0.04), r.uniform(-0.04, 0.04), r.uniform(0, 6)) for _ in range(9)]
+    grain = r.uniform(1, 6)
+
+    def plane(k, w, h, step, high, noise):
+        return [[128 + high * sum(math.sin(p * x * step + q * y * step + o) for p, q, o in waves[k : k + 3]) / 3 + r.gauss(0, noise) for x in range(w)] for y in range(h)]
+
+    light = [[round(v) for v in row] for row in plane(0, width, rows, 1, 90, grain)]
+    colors, out = [], bytearray()
+    for k in (3, 6):
+        if not half:
+            colors.append([[round(v) - 128 for v in row] for row in plane(k, width, rows, 1, 50, grain / 3)])
+            continue
+        small = [[round(v) - 128 for v in row] for row in plane(k, width // 2 + 1, rows // 2 + 1, 2, 50, grain / 3)]
+        full = []
+        for y in range(rows):
+            row = []
+            for x in range(width):
+                i, j = y // 2, x // 2
+                if half == 1 or not (x % 2 or y % 2):  # the same color for four pixels
+                    row.append(small[i][j])
+                else:  # the mean of the two or four nearest
+                    l = [small[i][j], small[min(i + y % 2, rows // 2)][j], small[i][min(j + x % 2, width // 2)], small[min(i + y % 2, rows // 2)][min(j + x % 2, width // 2)]]
+                    row.append((sum(l) + 2) // 4)
+            full.append(row)
+        colors.append(full)
+    for y in range(rows):
+        for l, u, v in zip(light[y], colors[0][y], colors[1][y]):
+            for x in (a * l + b * v, a * l + c * u + d * v, a * l + e * u):
+                out.append(min(max(math.floor(x + 0.5), 0), 255))
+    return (width, 3, 1, 0), bytes(out)
+
+
 def png(r, shape, d):
     """The same picture as a PNG file, whose rows are filtered in all the ways there are."""
     width, count, wide, head = shape
@@ -108,9 +145,10 @@ def main():
     if not c.exists():
         build(c)
     sums, worse, none = {"told": [0, 0, 0], "found": [0, 0, 0]}, Counter(), 0
+    deep, hidden = int(os.environ.get("DEEP") or 0), Counter()
     for seed in range(first, last + 1):
         r = random.Random(seed)
-        made = [picture(r) for _ in range(count)]
+        made = [photo(r) if deep and r.randrange(100) < deep else picture(r) for _ in range(count)]
         for told in (True, False):
             cases = [struct.pack("<6I", len(d), *(s if told else (0, 0, 0, 0)), 0) + d for s, d in made]
             (folder / "cases").write_bytes(b"".join(cases))
@@ -118,14 +156,15 @@ def main():
             assert p.returncode == 0, (seed, p.returncode, p.stderr[-2000:], str(folder))
             lines = p.stdout.splitlines()
             if told:
-                sizes = list(map(int, subprocess.run([c, folder / "cases"], check=True, capture_output=True, text=True).stdout.split()))
+                sizes = [tuple(map(int, l.split())) for l in subprocess.run([c, folder / "cases"], check=True, capture_output=True, text=True).stdout.splitlines()]
             assert len(lines) == len(made) == len(sizes), (seed, len(lines), len(made), len(sizes))
-            for k, (line, (shape, d), size) in enumerate(zip(lines, made, sizes)):
+            for k, (line, (shape, d), (_, size, there)) in enumerate(zip(lines, made, sizes)):
                 if line.endswith("no picture"):
                     none += 1
                     continue
                 own = tuple(map(int, line.split()[1:5]))
                 ours, name = int(line.split()[7]), "told" if told else "found"
+                hidden[f"{'both' if there else 'only here'}" if line.endswith("hidden") else "only C" if there else "none"] += 1
                 sums[name] = [a + b for a, b in zip(sums[name], (len(d), ours, size))]
                 if ours > size * 1.03 + 50:
                     worse[f"{name}, {'the same shape' if own[:3] == shape[:3] else 'another shape'}"] += 1
@@ -134,7 +173,7 @@ def main():
     shutil.rmtree(folder)
     for name, (raw, ours, theirs) in sums.items():
         print(f"{name}: {raw} bytes of pictures all came back from {ours} bytes. C takes {theirs}")
-    print(f"{none} seen as no picture. Clearly larger than C's:", dict(worse))
+    print(f"{none} seen as no picture. Clearly larger than C's:", dict(worse), "Hidden planes were found by:", dict(hidden))
 
 
 if __name__ == "__main__":

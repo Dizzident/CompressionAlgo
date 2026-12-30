@@ -1,7 +1,7 @@
 //! Texts that are pictures whose rows were stored as differences (see `rows`). Each row then begins with a byte that says which of five ways it was. Nothing here looks for a file's
 //! header: the length of the rows is the first at which every row begins with 0 to 4, and a pixel has as many bytes as make the picture the easiest to foretell.
 
-use lists::at8;
+use lists::{at32, at64, at8, put32, put64};
 use rows::guess;
 
 /// How long the rows are, without the first byte, and how many bytes a pixel has.
@@ -16,10 +16,17 @@ const FEWEST: usize = 8;
 const SHORTEST: usize = 17;
 const LONGEST: usize = 262144;
 const LEAST: usize = 16384;
-/// How far the ways are undone to find out about the pixels, and how much of that is looked at, in so many pieces.
+/// How far the ways are undone to find out about the pixels, and how much of that is packed for a trial, in so many pieces.
 const FAR: usize = 4194304;
 const SAMPLE: usize = 65536;
 const SAMPLES: usize = 16;
+/// A picture of few colors is always taken as one from this size on. Many small ones in an archive take less among the texts.
+const LARGE: usize = 131072;
+/// So many colors may differ in the samples, and the size of the table that finds them.
+const COLORS: usize = 4096;
+const TABLE: usize = 8192;
+/// From so many places rows are looked at.
+const PARTS: usize = 4;
 
 /// Appends the next `wide` bytes of a picture, from their differences. `above` says whether there is a row above.
 pub fn undo(row: &[u8], out: &mut Vec<u8>, above: bool, wide: usize, pixel: usize, way: u8) {
@@ -62,49 +69,110 @@ fn takes(count: &[u32]) -> u64 {
     (all as u64).saturating_mul(logarithm(all)).saturating_sub(own)
 }
 
+/// About what these bytes take, in parts of a bit: what says where their repeats are, and the others by how often each is there. Repeats tell most of a drawing, and how often each byte is there
+/// most of a photo.
+fn packed(d: &[u8]) -> u64 {
+    let w = repeats::write(d);
+    let (_, i) = blocks::number(&w, 0);
+    let (told, i) = blocks::number(&w, i);
+    let from = i.saturating_add(told as usize);
+    if from > w.len() {
+        return 0;
+    }
+    let mut count: Vec<u32> = vec![0; 256];
+    for &x in &w[from..] {
+        let c = lists::at32(&count, x as usize);
+        lists::put32(&mut count, x as usize, c.saturating_add(1));
+    }
+    takes(&count).saturating_add(told.saturating_mul(8192))
+}
+
 /// Where sample k of n bytes begins.
 fn sample(n: usize, k: usize) -> usize {
-    if n > SAMPLE { ((n - SAMPLE) / (SAMPLES - 1)).saturating_mul(k) } else { 0 }
+    if n > SAMPLE.saturating_mul(SAMPLES) { ((n - SAMPLE) / (SAMPLES - 1)).saturating_mul(k) } else { SAMPLE.saturating_mul(k) }
 }
 
-fn more(count: &mut Vec<u32>, x: u8) {
-    let c = lists::at32(count, x as usize);
-    lists::put32(count, x as usize, c.saturating_add(1));
-}
-
-/// What a sample of these bytes takes as they are.
+/// What a sample of these bytes takes.
 fn plain(p: &[u8]) -> u64 {
-    let mut count: Vec<u32> = vec![0; 256];
+    let mut some: Vec<u8> = Vec::new();
+    for k in 0..SAMPLES {
+        let from = sample(p.len(), k);
+        if from < p.len() {
+            let end = if p.len() - from < SAMPLE { p.len() } else { from + SAMPLE };
+            some.extend_from_slice(&p[from..end]);
+        }
+    }
+    packed(&some)
+}
+
+/// And what is left of a picture's when each is foretold from its neighbors, which tells more of a photo.
+fn drawn(p: &[u8], s: Shape) -> u64 {
+    let mut some: Vec<u8> = Vec::new();
     for k in 0..SAMPLES {
         let from = sample(p.len(), k);
         for i in 0..SAMPLE {
             let at = from.saturating_add(i);
             if at < p.len() {
-                more(&mut count, p[at]);
+                if s.wide <= at && s.pixel <= at - s.wide {
+                    let a = at8(p, at.saturating_sub(s.pixel)) as u32;
+                    let b = at8(p, at - s.wide) as u32;
+                    let c = at8(p, at - s.wide - s.pixel) as u32;
+                    let (low, high) = if a < b { (a, b) } else { (b, a) };
+                    let e = if c >= high { low } else if c <= low { high } else { (a + b).saturating_sub(c) };
+                    some.push(p[at].wrapping_sub((e % 256) as u8));
+                } else {
+                    some.push(0);
+                }
             }
         }
     }
-    takes(&count)
+    packed(&some)
 }
 
-/// And what is left of a picture's when each is foretold from its neighbors.
-fn drawn(p: &[u8], s: Shape) -> u64 {
-    let mut count: Vec<u32> = vec![0; 256];
+/// What a sample takes with a number for each pixel, the bytes of each new one counted. `None` if there aren't far fewer colors than pixels.
+fn numbered(p: &[u8], pixel: usize) -> Option<u64> {
+    if pixel < 2 || pixel > 8 {
+        return None;
+    }
+    let mut colors: Vec<u64> = vec![0; TABLE];
+    let mut names: Vec<u32> = vec![0; TABLE];
+    let mut some: Vec<u8> = Vec::new();
+    let mut last: u32 = 0;
     for k in 0..SAMPLES {
-        let from = sample(p.len(), k);
-        for i in 0..SAMPLE {
-            let at = from.saturating_add(i);
-            if at < p.len() && s.wide <= at && s.pixel <= at - s.wide {
-                let a = at8(p, at.saturating_sub(s.pixel)) as u32;
-                let b = at8(p, at - s.wide) as u32;
-                let c = at8(p, at - s.wide - s.pixel) as u32;
-                let (low, high) = if a < b { (a, b) } else { (b, a) };
-                let e = if c >= high { low } else if c <= low { high } else { (a + b).saturating_sub(c) };
-                more(&mut count, p[at].wrapping_sub((e % 256) as u8));
+        let from = sample(p.len(), k) / pixel * pixel;
+        for i in 0..SAMPLE / pixel {
+            let at = from.saturating_add(i.saturating_mul(pixel));
+            if at >= p.len() || p.len() - at < pixel {
+                break;
             }
+            let mut v: u64 = 0;
+            for j in 0..pixel {
+                v = v.wrapping_mul(256).wrapping_add(at8(p, at.saturating_add(j)) as u64);
+            }
+            let mut h = ((v ^ v >> 29).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize;
+            for _ in 0..TABLE {
+                if at32(&names, h) == 0 || at64(&colors, h) == v {
+                    break;
+                }
+                h = if h < TABLE - 1 { h.saturating_add(1) } else { 0 };
+            }
+            if at32(&names, h) == 0 {
+                last = last.saturating_add(1);
+                if last as usize >= COLORS {
+                    return None;
+                }
+                put64(&mut colors, h, v);
+                put32(&mut names, h, last);
+            }
+            let name = at32(&names, h);
+            some.push((name % 256) as u8);
+            some.push((name / 256 % 256) as u8);
         }
     }
-    takes(&count)
+    if (last as usize).saturating_mul(32) >= some.len() {
+        return None;
+    }
+    Some(packed(&some).saturating_add((last as u64).saturating_mul(pixel as u64).saturating_mul(8192)))
 }
 
 /// How many rows begin with a way that isn't 0, or `None` if one begins with something else.
@@ -122,35 +190,88 @@ fn ways(text: &[u8], row: usize, rows: usize) -> Option<usize> {
     Some(some)
 }
 
-/// The first rows of a text as a picture.
-fn undone(text: &[u8], rows: usize, s: Shape) -> Vec<u8> {
+/// Rows of a text as a picture: so many from each of these on. Nothing stands above the first one of each part.
+fn undone(text: &[u8], parts: &[usize], rows: usize, s: Shape) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    'undone: for y in 0..rows {
-        let from = y.saturating_mul(s.wide.saturating_add(1));
-        if from < text.len() {
-            undo(&text[from + 1..], &mut out, y > 0, s.wide, s.pixel, text[from]);
+    'parts: for &first in parts {
+        'undone: for y in 0..rows {
+            let from = first.saturating_add(y).saturating_mul(s.wide.saturating_add(1));
+            if from < text.len() {
+                undo(&text[from + 1..], &mut out, y > 0, s.wide, s.pixel, text[from]);
+            }
         }
     }
     out
 }
 
-/// How many bytes a pixel has, if rows of this length make a picture.
-fn pixel(text: &[u8], row: usize, rows: usize) -> Option<Shape> {
+/// Which rows are looked at, and how many from each of these on. The top alone may be an empty edge. A row that is as it is, or less its pixels to the left, doesn't need the one above it, so other parts can begin there.
+fn looked(text: &[u8], row: usize, rows: usize) -> (Vec<usize>, usize) {
+    let mut parts: Vec<usize> = Vec::new();
+    parts.push(0);
     let tall = FAR / (if row > 0 { row } else { 1 });
-    let tall = if tall < rows { tall + 1 } else { rows };
-    let end = tall.saturating_mul(row);
-    if end > text.len() || row < SHORTEST {
+    if tall >= rows {
+        return (parts, rows);
+    }
+    let part = (tall + PARTS) / PARTS;
+    let mut last: usize = 0;
+    for k in 1..PARTS {
+        let first = last.saturating_add(part);
+        let mut y = rows.saturating_sub(part).saturating_mul(k) / (PARTS - 1);
+        for _ in 0..rows {
+            if y <= first || at8(text, y.saturating_mul(row)) < 2 {
+                break;
+            }
+            y = y.saturating_sub(1);
+        }
+        if y >= first && at8(text, y.saturating_mul(row)) < 2 {
+            parts.push(y);
+            last = y;
+        }
+    }
+    let each = if parts.len() > 1 { part } else { tall + 1 };
+    (parts, each)
+}
+
+/// Those rows as they are.
+fn gathered(text: &[u8], parts: &[usize], each: usize, row: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &first in parts {
+        let from = first.saturating_mul(row);
+        let end = first.saturating_add(each).saturating_mul(row);
+        let end = if end < text.len() { end } else { text.len() };
+        if from <= end {
+            out.extend_from_slice(&text[from..end]);
+        }
+    }
+    out
+}
+
+/// How many bytes a pixel has, if rows of this length make a picture. `bare` says that nearly all of them are as they are: then there is nothing to undo, and most such pictures are drawings, which
+/// pack well among the other texts. A photo doesn't, so what is one has to get smaller by a quarter. Nearly all pixels have three or four bytes. If there seem to be others, that is often just because
+/// the start of the picture is a plain area, so they have to be better by a twentieth. That is only about which pixels these are, and not about whether this is a picture. A large one of few colors always is.
+fn pixel(text: &[u8], row: usize, rows: usize, bare: bool) -> Option<Shape> {
+    if row < SHORTEST {
         return None;
     }
+    let (parts, each) = looked(text, row, rows);
     // of 44 pictures the pixels took 1.05 times as much at most, and what is none takes far more
-    let mut least = (plain(&text[..end]) / 4).saturating_mul(5);
+    let most = (plain(&gathered(text, &parts, each, row)) / 4).saturating_mul(if bare { 3 } else { 5 });
+    let mut least = u64::MAX;
     let mut best: Option<Shape> = None;
     'pixel: for pixel in 1..9usize {
         if (row - 1) % pixel == 0 {
             let s = Shape { wide: row - 1, pixel };
-            let takes = drawn(&undone(text, tall, s), s);
-            if takes < least {
-                least = takes;
+            let pixels = undone(text, &parts, each, s);
+            let (as_is, left) = (plain(&pixels), drawn(&pixels, s));
+            let takes = if as_is < left { as_is } else { left };
+            let named = numbered(&pixels, pixel);
+            let (takes, few) = match named {
+                Some(x) => if x < takes { (x, true) } else { (takes, false) },
+                None => (takes, false),
+            };
+            let by = if pixel == 3 || pixel == 4 { takes } else { takes.saturating_add(takes / 20) };
+            if (takes < most || best.is_some() || (few && rows.saturating_mul(row - 1) >= LARGE)) && by < least {
+                least = by;
                 best = Some(s);
             }
         }
@@ -175,8 +296,7 @@ pub fn find(text: &[u8], whole: bool) -> Option<Shape> {
         match ways(text, row, rows) {
             None => {}
             Some(some) => {
-                // where nearly all are as they are there is nothing to undo
-                return if some.saturating_mul(16) < rows { None } else { pixel(text, row, rows) };
+                return pixel(text, row, rows, some.saturating_mul(16) < rows);
             }
         }
     }

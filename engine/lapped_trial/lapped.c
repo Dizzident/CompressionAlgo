@@ -4,7 +4,7 @@
 #include "fast.c"
 #undef main
 #include "chance.h"
-#include "sound.h"
+#include "made_sound.h"
 static void w4(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static void make(FILE *f, FILE *right) {
     Sound s = made_sound(-1);

@@ -372,6 +372,8 @@ Against programs of like speed it has the smallest output on every one of the 25
 | zstd -16 | 10,811,842 | 93 | 3,018 |
 | brotli -q 9 | 10,837,061 | 148 | 1,396 |
 
+The speeds in this table flattered us. The machine was busy, and that slowed the others more than ours. On a quiet one, on 29 December 2026, bsc -e2 -r -s packs at 218 MB/s and restores at 306, zstd -19 at 88 and 4,829, and ours at 86 and 159 (`wide.py race`).
+
 Against the best of bsc, bzip2, zstd -16 and brotli -q 9 for each file, it is 42% smaller in total, and 36% without the zip, the sound clips
 and sao. The least lead is on ecoli (1.2%), and text has 8% to 16%. The files are those that it was tuned on, and kanzi, bzip3, zpaq, mcm and OpenZL were
 not tried. It decompresses over 20 times slower than zstd.
@@ -1084,27 +1086,27 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 | File | What it is | MB | Ours | bsc | paq8px -8 | Ours against paq8px |
 |---|---|---:|---:|---:|---:|---:|
 | sao | a star catalog | 7.3 | 2,067,085 | 4,679,764 | 3,726,975 | -44.5% |
-| jena_climate.csv | weather, CSV | 43.2 | 2,589,381 | 8,948,154 | 3,375,034 | -23.3% |
-| mr | MRI pictures | 10.0 | 1,535,234 | 2,206,012 | 1,819,380 | -15.6% |
-| osdb | a database table | 10.1 | 1,796,884 | 2,224,780 | 2,008,025 | -10.5% |
+| jena_climate.csv | weather, CSV | 43.2 | 2,589,419 | 8,948,154 | 3,375,034 | -23.3% |
+| mr | MRI pictures | 10.0 | 1,535,240 | 2,206,012 | 1,819,380 | -15.6% |
+| osdb | a database table | 10.1 | 1,796,950 | 2,224,780 | 2,008,025 | -10.5% |
 | x-ray | an X-ray picture | 8.5 | 3,490,496 | 3,756,584 | 3,530,580 | -1.1% |
 | dickens | English prose | 10.2 | 2,044,593 | 2,259,134 | 1,889,651 | +8.2% |
 | reymont | a Polish book in PDF | 6.6 | 828,879 | 982,364 | 716,142 | +15.7% |
 | nci | chemical tables, text | 33.6 | 877,915 | 1,210,336 | 720,985 | +21.8% |
 | webster | a dictionary, HTML | 41.5 | 5,997,412 | 6,448,532 | 4,586,384 | +30.8% |
-| ooffice | a Windows DLL | 6.2 | 1,694,510 | 2,559,108 | 1,259,389 | +34.6% |
-| xml | XML files in a tar | 5.3 | 329,684 | 393,180 | 246,322 | +33.8% |
-| samba | source code in a tar | 21.6 | 2,470,937 | 3,909,928 | 1,597,129 | +54.7% |
-| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,147,161 | 15,907,194 | 6,365,579 | +43.7% |
-| **All** | | 255 | **34,870,171** | 55,485,070 | 31,841,575 | **+9.5%** |
+| ooffice | a Windows DLL | 6.2 | 1,695,353 | 2,559,108 | 1,259,389 | +34.6% |
+| xml | XML files in a tar | 5.3 | 323,100 | 393,180 | 246,322 | +31.2% |
+| samba | source code in a tar | 21.6 | 2,357,283 | 3,909,928 | 1,597,129 | +47.6% |
+| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,162,174 | 15,907,194 | 6,365,579 | +43.9% |
+| **All** | | 255 | **34,765,899** | 55,485,070 | 31,841,575 | **+9.2%** |
 
-With one thread for each file ours take 34,578,173 bytes, +8.6%.
+With one thread for each file ours take 34,553,432 bytes, +8.5%.
 
 `samba` was 1.8% smaller in commit f19f364 than in the one after it, with 12 threads (it is smaller than either now): the lists of contexts for what isn't text were learned anew since, and suit the coded
 parts of its zipped files less. With one thread it is 0.2%. The same lists made `mozilla` 2.1% and `xml` 3.7% smaller.
 
 **The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 21 to 83 MB/s with 16 threads and restored at 29 to 254 (on a quiet machine).
-The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs up to 4% in size, and 11.5% for `xml`.
+The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs up to 4% in size, and 10% for `xml`.
 
 **Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60% (+49% since it is coded [backward](#from-the-end-to-the-start)). About 90% of the
 output there are bytes that no earlier match foretells, at 3.3 bits each. paq8px mixes hundreds of contexts for them, at 0.02 MB/s. Ours has 12, and 32 would save about 10% at three times the cost.
@@ -1187,6 +1189,24 @@ About a third of the search is in items of less than 0.1% of the packing time ea
 
 `mozilla` alone has a third of the increase, for 13% fewer bytes. The byte predictor takes 30% of all packing, and 86% of its time is needed for unpacking too: races and
 windows take the rest. The tries are thus not what costs, but the predictor itself, wherever it replaces sorting.
+
+**On 29 December 2026, against commit 33a82ec.** Both builds took turns on a quiet machine, over the 25 datasets and the 101 new files together:
+
+| MB/s | 33a82ec | this version |
+|---|---:|---:|
+| Packing, 16 threads | 59.9 | 51.0 |
+| Restoring, 16 threads | 95.5 | 91.7 |
+| Packing, one thread | 6.5 | 5.6 |
+| Restoring, one thread | 9.7 | 9.2 |
+
+These 126 files got only 0.5% smaller for it. The 158 files of other kinds, for which the new ways were made, got 6.3% smaller on average (their first 600 KB), for 8% more instructions. We had only counted those until the day of
+publishing, and expected too little of a loss. So the speeds of all 126 files now belong to the checks of every version, and not only to its README.
+
+A bit more than half of the additional time is the byte predictor with its new contexts for numbers and for what came after the same values, and the lists for pictures. The rest is looking for things. These can be cut:
+
+- Photos take up to 40% more instructions for the same bytes, since a few windows are coded with the lists for drawn pictures, and with a usual list to compare. Where the first is far behind what the photo took already, the second isn't needed.
+- `flask.tar` alone, a source tree with zipped pictures in it, has a third of all additional instructions. Its pictures are packed as a film of one frame as well, which loses by 1%.
+- Scanned pages are looked for wherever text ends, and films at any place. Both could be asked for less often.
 
 ### One better list for text, and what the lead of paq8px is made of
 
@@ -1833,11 +1853,16 @@ The first needs no made-up file, only an unusual one. Sizes are the same as befo
   before it. Where nearly all rows were left as they are, there was nothing to undo, so the packer stopped looking and never saw that it had a picture. Half of the 2,695 PNG files on this system are like that. They are pictures now if foretelling
   each pixel from its neighbors saves a quarter. Most of those files are drawings and don't reach that: taken out as pictures of their own, they made an archive of manuals 5% larger, because drawings take less among each other.
 
-**A check that the packer could make, measured but not taken in.** It can run the decoder's own steps on the streams that it opened, and keep the data as it was if they don't give the same. That would turn any further fault of the first two kinds into a larger file instead of a lost
-one. It takes 8% more work to pack PDFs, 14% for jars and 33% for PNGs, on 14 files each, and nothing for data without such streams. None of the three losses of data
-above would have shown there. What is in instead is `fast c --check`: another process, begun before anything is packed, restores the packed file and compares it with the original, and only then it gets its name. It is off unless asked for.
+- **A byte that was needed before it was there.** This one came to light through a theorem. In an archive, the checksums and lengths that follow from its streams are left out, and are put back at the very end. An LZW stream, as in GIF pictures, begins with a byte that says how wide its symbols
+  are, and the decoder reads that byte before it unpacks. The theorem that such an archive comes back has a condition: that byte isn't one of those left out. Nothing in C checked it. If a checksum ends with the very byte that says how to read LZW data straight behind it, **the file was
+  packed without a word and couldn't be restored**, by any version up to 33a82ec. We know of no real file like that, and a GIF behind a checksum isn't one, since it brings its own byte. Of 200 archives made for it, 88 had such a byte, and exactly these were lost. Now the packer leaves those numbers in, which costs up to 12 bytes each, and restoring hasn't changed.
+  No test had an LZW stream next to a checksum, and `forge.py` made no LZW streams at all. Now it does (`marked`).
 
-What they have in common: the three that lost data are places where **packer and decoder decide the same thing by different means,** and the others are sizes that were bounded one by one, but not together. Tests on real files find neither.
+**A check that the packer could make, measured but not taken in.** It can run the decoder's own steps on the streams that it opened, and keep the data as it was if they don't give the same. That would turn any further fault of the first two kinds into a larger file instead of a lost
+one. It takes 8% more work to pack PDFs, 14% for jars and 33% for PNGs, on 14 files each, and nothing for data without such streams. None of the first three losses of data
+above would have shown there, but the last one would. What is in instead is `fast c --check`: another process, begun before anything is packed, restores the packed file and compares it with the original, and only then it gets its name. It is off unless asked for.
+
+What they have in common: those that lost data are places where **packer and decoder decide the same thing by different means,** and the others are sizes that were bounded one by one, but not together. Tests on real files find neither.
 
 **The last three predictors of the Python engine** (`grid`, `piecewise` and `waves`) showed two more, both in Python's half and before the port had run once:
 
@@ -2004,6 +2029,27 @@ on nine, and on the others it went from -6.8 to -5.2% (mobcal), from -6.2 to -5.
 have 545 rows: two of them refuse that, and the third changes the last row of the colors. With one more row all of them are exact, and H.264 is 35% smaller than ours. The cause: with sound between frames of an odd
 height, the finder took two frames for one. Given the same frames without the sound, ours is 13% smaller than H.264. So a rival that "can't take" a clip has to be given one that it can take.
 
+### Films, the second time
+
+Everything here was made on clips for tuning only. The scored ones were measured once, at the end: 21 of 21 are smaller than the best other format now, by 14.7% in total (20, and 10.7%, before).
+
+- **The film that was lost.** `sintel`, with sound between frames of an odd height, is found now and 18.5% smaller than H.264, after 35% larger. The camera master that wasn't seen as video, `master-waterfall`, takes 34.8% of its size
+  instead of 40.9%. Frames are looked for in a second way, by where a frame repeats, whatever is in it. That also finds films with sound between only some of the frames: 20 such clips are 21% smaller.
+- **Samples without bytes of their own.** Capture cards write three samples of 10 bits into a word of 32 (v210, r210, v410), and hardware puts 10 bits at the top of 16 (P010). Some bits of every such word never change, and of all ways to read the word, the
+  right one makes neighbors alike. 14 such clips got 35% smaller, and none takes more than 0.13% more than the same picture as plain planes.
+- **Values that never come.** A film with stretched levels, or 8 bits made into 10, leaves out most values. A map of those that occur makes two such clips 26% and 27% smaller.
+- **The packer chooses the inputs.** 58 samples could help to foretell one: nearby, moved in the frame before, in the other colors. All of them would be too slow, so the packer says for each plane which ones count, by what each saves and what
+  it costs in time: -1.1% for 16% more work when restoring. Colors that see eight samples of the brightness around them: RGB films up to -9.7%.
+- **A vector that differs from its neighbors has to pay for it**: -1.2%. The field costs less to say, and is nearer to how things move.
+- **Sound with 24 bits** was 5 to 13% larger than FLAC, since words of 3 bytes were never tried and the filters took 16 bits at most. Now it's 2 to 5% smaller. The lowest bits, 8 below the mean error, are kept from the filters.
+
+Not taken: a vector for each 8 x 8 (it gains what it costs to say), 60 sets instead of 40, the mean error of a set as context, sums from half of the samples (+0.2 to 0.4%). Two sets mixed for each sample would save 0.3 to 0.75%, for 60% more time
+when restoring. As it is, a film in 1080p takes 19 to 20 cycles a byte to restore on one thread, after 12 to 17.
+
+**Speeds had been measured at the wrong time.** The first table gave 18 to 39 frames per second for 4K with 10 bits. It was made while other programs kept the machine busy, which we knew, and wrote next to it, but we still took the conclusion
+that restoring is too slow for 4K. On a quiet machine the same build restores one of these clips at 130, where the table said 18. This version does it at 116 to 126, since it foretells from more. Speeds now count only from runs that others hardly
+disturbed ([quiet.py](quiet.py)).
+
 ### Functions that interfere
 
 The question was whether several functions, added up, can reproduce data, so that only their numbers need storing. It was tried on every
@@ -2033,6 +2079,427 @@ Two relatives of the idea do pay:
 
 A matrix of low rank inside the mixing predictor (context by next bit) gave 0.05% to 0.7% in a trial predictor, for 15% to 20% more time there. Pixel weights from
 a variogram, which would be cheaper to find than by least squares, took up to 62% more bits on scans.
+
+### Repeats from earlier blocks
+
+A large file is cut into blocks of 32 MiB, and none knew what the others hold. But archives of software hold the same files several times: under two names, for two versions, or in every language. Now a stretch of 512 bytes or more that was in
+an earlier block is taken out ([far.h](fast/far.h)), and the block has a list that says from where in the file it is copied.
+
+| Archive of a Linux system's | MB | Before | Now | |
+|---|---:|---:|---:|---:|
+| translations (/usr/share/locale) | 636 | 82,437,737 | 62,607,758 | -24.1% |
+| manuals | 656 | 92,326,267 | 88,992,223 | -3.6% |
+| C headers | 554 | 34,882,990 | 33,786,261 | -3.1% |
+| Java | 700 | 216,126,137 | 215,003,659 | -0.5% |
+| Python | 700 | 69,853,435 | 70,248,030 | +0.6% |
+
+- **The search costs next to nothing.** It takes one thread 2 seconds for a GB, and what it takes out needn't be packed. One window of 64 bytes in 32 is remembered, chosen by its content, as programs for backups do.
+- **Where blocks end is luck, and matters more than most ideas.** The Python archive got larger only since its blocks end elsewhere now. With the same ends, 19 of its 21 blocks get smaller, 2.6% in all.
+- **No short block at the end.** Since a block is filled with what is left after the copies, nobody knows beforehand where the last one ends. At first each took 32 MiB, and the last what remained. Now each is as long as those that would follow
+  if nothing more were copied. On 18 files of 54 to 700 MB that is 2.8% smaller than before on average, where the first way was 2.2% smaller.
+- **Choosing the ends didn't help.** Files that are alike stand next to each other, so each block was made to end where the fewest short repeats cross the border, between 24 and 40 MiB: -1.4%, -0.3%, +0.5%, +2.0% and +8.3% on the five.
+- **A file may change while it is packed.** The earlier place is read again to compare it, and what stands there may no longer be what was packed. So each page has a checksum from the first reading, and a page that differs isn't used.
+  Without that, a test with such a file gives a packed file that can't be restored.
+- **Restoring keeps to 2 GB.** All blocks are written to their places first, and the copies are made within the file, in order. A list has at most a million entries, and the block says what it takes. Into a pipe, the file is made in a temporary
+  place first. From more than 1 GiB away only stretches of 32 KB are taken, since the disk may have to look for each.
+
+### A stream that was too long to be opened at all
+
+Whoever restores a block has to hold the texts of its streams, so they may take 192 MiB. Where the next stream didn't fit, the block ended a piece in front of it. But a stream whose text is longer than that by itself wasn't opened, and nobody
+had noticed: the packed file simply stayed as large as the original. In blocks of 32 MiB that takes a stream that unpacks to more than 6 times its length, such as one large `.tar.gz` of source code.
+
+It showed while blocks of other sizes were tried on an archive of Java: with 40 MiB for a block, one of them wasn't packed at all.
+
+Now such a stream is taken up to the end of one of its own blocks, and the next piece goes on with the block after that, as a block of a large file does that begins [within a stream](fast/middle.h). The packer passes on the bit where that is and the
+32 KB of text before it. The format hasn't changed.
+
+| | Original | Before | Now |
+|---|---:|---:|---:|
+| C headers of a Linux system, 554 MB, as `.tar.gz` | 83,678,424 | 83,314,017 | 34,927,751 |
+| 32 MiB from within a Java module | 33,554,432 | 32,794,051 | 13,122,144 |
+
+It has its price: on 8 threads of a busy machine the first takes 23 seconds to pack and 42 to restore, where storing it took 9 and 0.1. That is the usual speed for source code, which is the slowest kind there is, and it is counted for the 554 MB that come out of the stream. The 25 datasets and the 101 new files have no such stream. They are at most 1 MiB long, so a benchmark of small files can't show this.
+
+### Cut behind what was put in front
+
+One of the 18 files, a database of virus signatures of 170 MB that is one zipped stream, came out 5% smaller or not at all, by where its blocks ended. One block in five was stored. A block that begins within a stream gets the 32 KB of text before it
+[put in front](fast/middle.h), or the stream couldn't be opened. In this file these are digits, and nothing is less like digits than the packed data behind them. So the packer did there what it does where [a table ends in a program](#where-a-program-is-cut-and-what-stands-before-an-address):
+it cut, and the stream had lost its beginning again. Cuts within what was put in front are left out now. The file takes 138,959,614 bytes instead of 146,694,616. The fault was as old as the cuts, and no test had data that is both.
+
+### Columns that were taken for places
+
+`cubic.bin`, a made-up table of 32-bit numbers that grow evenly, had become 45% larger: 726,333 bytes where there had been 501,726. The search for [places that are stored as distances](#where-a-program-is-cut-and-what-stands-before-an-address) had learned to look more closely, and saw that
+such numbers repeat more often if their place is added. But the packer had already planned to read this table column by column, and adding the place breaks the columns.
+
+Of 459 pieces of development data 193 get their distances changed, and none of those is read by columns. So data that is to be read by columns is left alone now, and nothing else changes. The size had been in the results for a day before anybody read that line, since
+it is among the made-up slices, which no total includes.
+
+## What 158 files of other kinds showed
+
+The older development files hold few of the things that offices, cameras, hospitals and weather services write. [`dev_list.py`](dev_list.py) fetches 158 files of such kinds, 952 MB, which share nothing with the 101 files that only score but runs of numbers that count up. All came back, and
+the ones that hardly got smaller told where to look.
+
+### Streams of bzip2
+
+They were stored as they are: a file of weather radar with 79 of them, and every `.tar.bz2`. bzip2 can be undone exactly, since what a block takes follows from its text, but for its tables of codes. The program that wrote nearly all such files finds those in four rounds from a fixed start, and so does
+[`unbzip.h`](fast/unbzip.h). Where another packer chose others, as 7-Zip does, they are kept. A block is found by its mark of 48 bits, at any bit, so a file that is cut into blocks of 32 MiB, or that begins in the middle of a stream, loses one block at most. Each is packed again and compared before it counts.
+
+| | bzip2 | Before | Now | |
+|---|---:|---:|---:|---:|
+| weather radar, 79 streams | 5,934,374 | 5,934,714 | 4,953,417 | -16.5% |
+| a month of a mailing list | 185,463 | 185,463 | 101,848 | -45.1% |
+| a 3D scan, packed with `-1` | 10,461,001 | 10,461,001 | 4,947,103 | -52.7% |
+| 300 MB of C headers, as `.tar.bz2` | 33,494,073 | 33,494,073 | 19,108,671 | -42.9% |
+
+Blocks don't depend on each other, so they are opened and packed again side by side. The search costs other files 0.1 to 0.2% more work.
+
+### What only the file itself was tried for
+
+Three searches ran for a file, and not for what a stream in it held: which way suits its text, whether its numbers have needless digits, and whether it has few symbols. Nobody had decided that; streams came later. So a table was packed worse once it was zipped: 61,353 bytes instead of 41,945. Of 68 zipped texts, tables
+and documents, 14 got smaller, by up to 44%, and all together by 0.9%. In the same way, base64 within a stream wasn't seen: a zipped drawing with a picture in it took 862,974 bytes, and takes 432,673.
+
+**Not solved:** a table with fixed columns, `gov-3.txt`, takes 13,508 bytes where the way for data that isn't text takes 11,876. The text's own ways aren't compared with that one if they halve the data.
+
+### A cut in the first block of a stream
+
+The packer [cuts](#where-a-program-is-cut-and-what-stands-before-an-address) where data changes, and sees that a packed stream goes on behind the cut if one of its blocks lies before it. If the cut was in the first block, it saw nothing, and the rest of the stream stayed packed: 44% more. A test had met this only when other tests ran before
+it, because they shared a list of words that the first one made. Now each cut is looked at for a stream that crosses it, and moved to before that.
+
+### Colors that are numbered in any order
+
+A map or a drawing has few colors, and its picture was packed as the numbers of those colors. But sorted by their bytes, neighbors in the list have nothing to do with each other: a soft slope of 900 colors became noise. Made-up pictures with a known true order showed how much that costs, 1.4 to 1.8 times as
+much, which no real file had shown.
+
+The order is in the picture. Colors that lie next to each other often belong next to each other in the list. So the colors become knots of a net, tied by how often they are neighbors in a row, and the net's **slowest swing** gives each knot a place: what is tied closely swings together. (Mathematicians call it the
+Fiedler vector; archaeologists order graves by it.) A short walk then swaps colors that are a few places apart where that brings neighbors closer.
+
+| Made-up picture, against the same with the true order | Sorted by value | Now |
+|---|---:|---:|
+| 900 colors of 3 bytes | 1.54 | 1.04 |
+| 900 colors of 4 bytes | 1.39 | 1.02 |
+| 200 colors of 1 byte | 1.38 | 0.99 |
+
+- An earlier attempt moved one color at a time, and got stuck: 2.04 bits between neighbors instead of 1.90.
+- Two weights of the ties are tried, the root of the count, and the share of both colors' neighbors to the power of 1.5. Rows that end and begin anew tie colors by chance, 1,000 of 1,920 ties in one picture, and the first weight then folded the order in two.
+- A closer order isn't always smaller, so both are packed on parts of the picture, and the smaller stays. The list has to pay for itself too: it can't be sorted any more.
+- On 167 PNG files that gives 5.9%, with restoring 8.3% faster. Maps zipped for a globe viewer are 57% and 17% smaller.
+- **Not solved:** some small icons get up to 5% larger, since 128 KB of pixels are now split into a picture of their own, and share nothing with the texts around it. The rule stays: without it, all 167 take 5.6% more.
+
+### Which list of contexts fits
+
+The packer tries its lists on 64 pieces of a text. For texts of 16 MB and more, 64 pieces of 4 KB do much better than of 1 KB: a list that needs long memory looks bad on short pieces. The wrong list had cost 1.44% there, and now costs 0.2 to 0.3%. From 2 to 4 MB it went from 1.05% to 0.28%. Between those sizes longer
+pieces change nothing.
+
+### Eighty bytes that passed for a picture
+
+Where a recording fades out, its bytes are mostly 0, 1 and 255. Now and then 80 of them passed for a JPEG picture, and even took less that way. But taking them out shifts all that follows, so that the way for sound doesn't fit any more. Of 400 made-up sounds with a fade, 43 had got larger that way, by up to 22%. Now a
+picture has to be a thousandth of the data.
+
+A related fault cost time only. The search for a picture's table of steps began at the oldest of the last four tables of codes, which may be a chance find 20 MB back. 32 MB of joined pictures weren't packed after ten minutes. It was found when the port to Rattle was tested at the limits of its memory.
+
+### What is packed within a text
+
+A map for a globe viewer held 5.8 MB of text and a packed picture of 57 KB. Less than one byte in 500 of that looks unlike text, so the ways for text took all of it, and the picture stayed packed: 25% more. Files on their own had the same fault. Now 2 KB that are neither text nor in any language, with half of the bytes above
+127 and a tenth below 32, are reason enough to look for packed streams first. And what lies between the streams within a stream keeps its level, since it isn't nested any deeper: one level down, the ways for text aren't tried, which cost up to 12%.
+
+The choice between two ways for tables of numbers was made on 20 KB. From 96 KB on, a longer window decides where it's close. Below that nothing did, and one table took 14% more. Now both are packed in full there. None of 650 files got larger, for 0.1 to 0.3% more work.
+
+Over 211 texts, the best choice of all would take 0.1% less than ours. An estimate for one of the ways that still loses now and then (numbers as differences) doesn't tell where: it said 0.67 for a file that would gain, and 0.29 for one that would take 45% more.
+
+### Drawn pictures: ask the neighbors
+
+GIF and PNG files of windows, maps and diagrams were where paq8px was furthest ahead: seven GIFs took it 59,370 bytes, and us 102,906. Such pictures aren't soft. A pixel is mostly *the same*
+as one of its neighbors, or a color that has followed this neighborhood before. The coder for pictures guesses a value in between, which means nothing for numbers of colors, and the predictor
+from last bytes knew the bytes to the left, but the row above only as another byte.
+
+So the predictor from last bytes got two more lists of contexts, one for pixels of one byte and one for those of 2 to 4 bytes. Each context is the hash of a set of neighbors, up to 16 of them
+in three rows. The sets weren't chosen by hand: starting from sensible ones, a search changed one neighbor at a time and kept what made half of 400 system pictures smaller. The other half gained as much
+(7.0% and 7.2% beyond the first sets), so the sets don't fit just those pictures.
+
+Three questions took longer than the contexts:
+
+- **How long is a row?** Periods in the values of bytes are weak where most of a picture is empty. Edges are better: the same eight bytes around an edge come back exactly one row later. 64 edges
+  vote for the distances to where they do, rare ones with more weight. Round shapes make a row seem a pixel longer or shorter, so the middle of the peak counts, and of a row and its multiples the shortest.
+- **Does it pay?** At first windows of the picture had to come near the size that the usual way took for all of it. That told next to nothing, as a window learns from scratch.
+  Now the usual list packs the same windows. Below 0.96 of that, the neighbors won 295 of 304 times.
+- **When to ask?** Asked last, everything had been packed before by the usual list, for nothing. Now the question comes where that list is chosen, and where the answer is clear, only the neighbors pack.
+
+| | Smaller by | Packing work | Restoring work |
+|---|---:|---:|---:|
+| 226 pictures of at most 256 colors, bare | 19.9% | +14% | |
+| 171 pictures of more colors, bare | 6.7% | +30% | |
+| 167 PNG files | 7.4% | +12% | -2% |
+| 158 files of other kinds | 1.0% (GIFs 24% to 36%) | +10% | -3% |
+| 193 development files, hardly any pictures | 0 | +2.7% | 0 |
+
+No file got larger by more than 0.1%. Starting weights learned from 300 other pictures brought only 0.2%.
+
+### Text with something else in it
+
+Where the data isn't text but the contexts for text fit best (web pages with packed parts, maps, resource files of browsers), two windows chose between sorting and last bytes, and they
+were wrong for 16 of 23. Below 1 MB both ways now pack all of it, and from there on it's last bytes. Resource files got 16% to 19% smaller, and a PDF 20%.
+
+### Words that stand as far back as before
+
+Against paq8px the lag grew with the length of a text: what had been seen wasn't used as well as it could be. In texts that repeat a lot, more than 80% of the bits went where a repeat breaks off, mostly at a
+number that is new there. But new numbers are named again, and that follows a pattern. A line of a CAD file gives a new point, and the lines after it name that point after 4 words, 9 words, 4 words.
+
+So each word is also noted as a distance: how many words ago the same one stood, or 0 if it is new. These distances repeat where the words don't. The last six of them, or the last three, foretell
+the next, and that names the word. Nothing has to be known about the format.
+
+| | Without | With distances | |
+|---|---:|---:|---:|
+| Map for a globe viewer (`gov-0.kmz`) | 70,965 | 53,240 | -25.0% |
+| Packed text (`gov-1.gz`) | 237,334 | 188,271 | -20.7% |
+| CAD model (`chip.step`) | 18,135 | 14,594 | -19.5% |
+| Settings in JSON | 5,076 | 4,629 | -8.8% |
+| Drawing (`gov-0.eps`) | 15,539 | 14,435 | -7.1% |
+
+Without: the same version with distances switched off. They change 19 of 351 files.
+
+- **As one more input for the mixer it brought a third of that** (CAD model -7.6%). It had to take the place of the longest match: where there is none, or where the match was right less often of late (-18.4%).
+- **Some words change their distance each time**, as the time in a log does. What was foretold there was always wrong, and since it had been right elsewhere, it was believed: a very regular log grew from 2,943 bytes
+  to 5,350. Now an entry whose distance changed three times in a row keeps silent until it was right once.
+- **When?** The packer tries it on 64 KB. What counts is the share of the hard bytes that it foretells, those that the last byte after the same four misses. From 10% on it is used. Bytes won out of all bytes was a worse sign: it chose 57 files, and some of those got larger.
+- **What does it cost?** Nothing where it's off, as that is a function of its own. Where it's on, restoring takes 5% to 13% longer, and packing a little more.
+
+### Numbers near to the last ones
+
+To a predictor of bytes, 228155.66 and 228169.61 are two texts that part at the fifth digit. That the second is the first and a step of about 14 can't be seen in bytes. So for each number in a row of text, three
+expectations are kept as text: the number above it, that number and its last step, and one by a companion, which is another column that rises and falls with it. Each keeps count of how many digits it got wrong of
+late. The one that was best names a digit, and that digit, with how far along the number we are and how good it has been, takes the place of one of the contexts. So nothing is claimed; the predictor learns what such a
+digit is worth.
+
+| | Without | With | |
+|---|---:|---:|---:|
+| Points of a survey (`gov-1.txt`) | 54,684 | 46,236 | -15.4% |
+| Colors of skin (a table of 3 numbers and a class) | 67,536 | 60,832 | -9.9% |
+| Table of counts (`gov-3.txt`) | 8,893 | 8,132 | -8.6% |
+| Pixels of satellites, as a table | 33,812 | 31,468 | -6.9% |
+| Drawing (`gov-0.eps`) | 15,446 | 14,435 | -6.5% |
+
+- **Which column is a companion** is found by the packer, for up to 128 columns, and takes a byte or two each. Two of these tables gain by nothing else.
+- **When?** Where digits are at least a tenth of the text and at least 3% of their bits are saved on 64 KB. That is so in 47 of 351 files.
+- **What does it cost?** Restoring takes 13% to 27% more instructions where it's on (five tables). Some other files used to go to the coder for tables and are now smaller here, but take up to twice as long.
+- **What didn't help:** eight other places among the contexts, the whole next digit instead of its context, a slower count of errors, and the best of all three expectations in both contexts.
+
+### Columns that follow from others, exactly
+
+A table of a census has totals: column 47 is column 12 less column 30. The arithmetic of [arith.h](fast/arith.h) only looked at the last few numbers. To test all pairs of 128 columns on all rows is slow, but there is
+a cheap way: give each row a random odd number, and fold each column into the sum of its values times those numbers, in 64 bits. Whatever holds for the columns, a = b + c, holds for these sums, and what holds for the
+sums by chance is rare. So each pair is one addition and a look into a hash table, and what is found there is checked on the rows themselves. The last row counts as 128 more columns, so a balance is found as well.
+
+| | Without | With | |
+|---|---:|---:|---:|
+| Table of counts (`gov-3.txt`) | 10,973 | 8,132 | -25.9% |
+| Another one (`gov-7.txt`) | 8,060 | 6,679 | -17.1% |
+| Earthquakes in JSON (`quakes.geojson`) | 26,760 | 26,488 | -1.0% |
+
+- **It's rare**: 9 of 351 files change. But the search costs little, and where it finds nothing, nothing is written.
+- **Right-aligned tables** first showed no gain. The blanks before a total weren't foretold, and their number says how long it is. An error of one in counting them hid all of the gain, until the cost was summed by column.
+- **Not in binary data.** None of 246 binary files has a field that is the sum or the difference of two others in 32 KB. The search for that was tried on made-up tables first, since one that finds nothing proves nothing.
+  My first attempt had kept 16 bits of the sums and "found" relations everywhere.
+- **Sums of more than two columns** (by elimination) would only help `gov-3.txt`, by about 9%.
+
+### Asked too late
+
+A match of 12 bytes or more is asked first, for one decision, and only if it is wrong the contexts come. That is why long repeats are fast. But where a relation between numbers is sure of another digit, the match is
+wrong for certain, and each such digit cost up to 11 bits. In one log where every number counts up, 959 of the 1,346 dearest digits were such. Now it is counted how often matches of that length and relations of that kind were right, and
+the better one is asked first.
+
+| | Before the distances | With them | Now |
+|---|---:|---:|---:|
+| 12 regular logs of 2.4 MB, one thread | 32,334 | 28,618 | 17,408 |
+| The same on 16 threads | 35,304 | 32,784 | 18,526 |
+
+These logs are made up. On 351 real files it is 0.02% on average, at best 3.3% (`gov-6.txt`), and at worst 0.7% the wrong way.
+
+It was found through a test that failed: long data in parts may only take 4% more than on one thread, and one log took 11% more. The limit was kept. Looking for the cause, four explanations turned out wrong, one
+after the other, and one change of a setting made that very test pass, by 20%, but only with a factor of 3: with 2.5 and with 4 it did nothing, and real files got larger. That was luck. The twelve other logs were made to tell the two apart.
+
+### Parts were told what they knew
+
+On several threads, long data is packed in parts, and the packer names stretches that another part has too. On 8 threads a map took 73,721 bytes, and on one 51,187. The parts weren't to blame: its two halves, packed
+apart from each other, take 51,843. What cost so much was the naming. A stretch was named if it was longer than the part's own match, even if that covered nearly all of it. In a map whose lines come again and again, that
+happened 10,520 times, for 2 to 5 bytes each, and every time a match that worked gave way.
+
+Now a stretch isn't named as long as the part's own match goes on. The map takes 55,108 bytes on 8 threads. Archives, for which naming was made, are as small as before. The format is the same.
+
+### Distances that are right where all else fails
+
+The longest match knows most bytes, but not the ones where it breaks off. In a file of records those come at the same places each time, and there the last record would have known: in a map, `</Folder>` follows
+after five times `<Placemark>`, as it did 8,100 bytes earlier. So a few distances are kept, and not for how long they match, but for how often they were right at bytes that nobody else foretold. They have a say
+only where a long match is about to be believed and says something else.
+
+- One map (`gov-1.kmz`) got 24% smaller, diagrams in PNG 2% to 7%, and everything else is almost unchanged. It takes 0.1% more work when packing.
+- **Pictures:** of the two lists of contexts for pictures, only the one for pixels of one byte uses them. In the other they gained 0.1%, and made films of a page that stands still 0.8% to 1.3% larger. The tests of those films
+  showed it, and seven rules that were to keep both gains failed to.
+
+### Drawings that are held like photographs
+
+A scanned plan or a map in a JPEG file is no photograph. A photograph has few of the fine numbers in a block of 8 x 8 points, and those are best foretold from still finer ones. A drawing is made of paper and ink, two levels with
+sharp edges between them, and has nearly all 63 numbers. There the coarse ones foretell the fine ones, with size and sign: turned back into points they give a blurred block. Set each point to the level it is nearer to,
+turn the outcome into cosines again, and its finer numbers are a good guess at those still to come. The coarser ones are known, so they are put back, and the points are set to two levels once more.
+
+In a drawing, whole blocks also come again, such as a letter or the corner of a frame at the same place of the grid. They are kept in a list, and a block may say "as that one".
+
+| 82 JPEG files | |
+|---|---:|
+| All together | 5,110,763 to 4,449,401 bytes |
+| Average by file | -12.8% |
+| Photographs among them | unchanged |
+| Packing work | +4% |
+| Restoring work | +10%, at worst +65% |
+
+- **Which way a block goes** is told by its last number: from the 40th on it goes from coarse to fine. Limits from 36 to 44 gave the same, and to take all blocks was 1.3% worse.
+- **Four colors**, as printers use them, weren't recognized before.
+
+### Where paq8px gets its lead
+
+For long the lag was only known by file. A private copy of paq8px that writes down the cost of each byte put both side by side, and two beliefs fell. The lead isn't won at the start of a file, while we still learn: it is 1% to
+19% after 20 KB, and 25% to 75% at the end. And it isn't spread over the text. In a log, 6,360 of the 7,570 bytes of its lead were digits, in a CAD file 3,351 of 4,339, mostly in fields whose values come in the same order again.
+
+So a program tried all combinations of up to three facts about a place, each as one more voice, on the bytes and costs of 50 texts with numbers. The best was: the shape of the line up to here, the last value of this field, and the shape
+of an earlier line.
+
+### What came after the same values
+
+That became a predictor. A field often runs through the same values again: a schedule that repeats, a clock that shows .96 after .78 each time. It looks for the last time when the same field, after the same values, stood where we are now.
+
+| | Without | With | |
+|---|---:|---:|---:|
+| 12 regular logs | 17,397 | 14,914 | -14.3% |
+| Logs of a public office (`gov-0.log` to `gov-3.log`) | 128,187 | 123,162 | -3.9% |
+| CAD model (`chip.step`) | 14,594 | 14,363 | -1.6% |
+| 158 files of other kinds | 25,222,570 | 25,217,342 | 0.1% on average by file |
+
+- **It takes less time than before.** Alone it would cost 5% to 8% more work. But [numbers near to the last ones](#numbers-near-to-the-last-ones) are after the same digits and take twice the work. Where this one is on, that one is off:
+  a little less is gained, and the logs take 5% to 7% less work each way.
+- **I looked for the work in the wrong place.** A second form, with one lookup for each field and not for each byte, was no faster and packed worse. Only a count of instructions by source line showed where they go.
+- **A made-up log found a mistake that the real ones hid.** Three of its fields follow from their last values, and still it got 4% larger. By cost per field, two of them were nearly free, but the one behind a word that changes took 1.9
+  bits, not 0.5: the word counted as part of the line's shape, so the last value came from the last line with that word. Now one key goes by the words, and the other reads each as just "a word".
+- **When?** At least an eighth of the text has to be digits, a sixteenth of the bytes has to be hard to foretell, and of those it has to win at least 9%, beyond what the last byte after the same eight says. Without these questions, a tenth
+  more work went into maps that gained nothing.
+
+### Faults found while this was checked
+
+- **Data was lost.** A long stream is cut, so that its text fits into memory, and a mark says where. If that text held some noise, it was searched for packed data, one level deeper, and as there was none, the mark was taken back.
+  The rest of the file was missing, packing said nothing, and restoring refused. Of 300 made-up archives of logs with a little noise, 172 were lost. No published version has this fault. It was found by the port to Rattle, whose
+  archives are compared with those of C. Now a call that may not cut keeps the mark to itself.
+- **Signals that visit all values were stored.** If each value of a byte is as common as the others and nothing repeats, data passed for noise. But a signal may wander through all values in small steps: 1,000,000 bytes stayed 1,000,012, where the
+  information in them is 510,933. Now it is asked first whether bytes tell of each other, by counting pairs of their upper halves at eight distances. They take 525,585. Of 313 real files, 14 get as far as that question, and none changed.
+- **200 bytes can hold 180 MB.** Such a stream was opened and all of it packed, for 16 seconds, to save 200 bytes. A block now stays shut if it holds more than 20,000 times its size.
+
+### What didn't help
+
+- A milder limit for sorting against last bytes within packed streams: no effect on 278 files.
+- All searches one level deeper for pictures within archives: packing took 5 to 7% longer, and one picture got larger. Only the search for few colors goes that deep now.
+- **Known gap:** a packed picture that is packed again, in a zip file, mostly begins with a block that isn't packed at all. Such streams aren't recognized. In 148 MB of archives that concerned 5 different files, which could save 53 KB.
+- **What became of a byte's forebears.** Along a match each byte inherits how often the bytes that it repeats had themselves been a surprise. Two maps for a globe viewer got 11% and 13% smaller,
+  but everything else 0.03% to 0.2%, for 3% to 6% more work when restoring, and one log got 4% larger. Not worth its time.
+- **The number of the color channel** as part of the contexts for pixels: 0.1% worse than without.
+- **Contexts that skip the numbers woven into text**, as PDF pages have between their letters: from 6.6% smaller to 1.8% larger there, and mostly larger elsewhere, by up to 26%. Taking the
+  numbers out into a stream of their own gave nothing either (76,047 bytes against 74,879).
+- **Line breaks that a program put in** (Word breaks RTF after 255 characters, which cost 19% of one file) are too rare for a way of their own: in 60,000 system files and 158 development files,
+  practically only RTF had them.
+- **Judging pictures by windows that are learned from together** wasn't better than by separate ones.
+
+### A match breaks at the same places each time
+
+A long repeat is cheap until it ends. In a log, each record repeats the last one up to the number that is new, and there the predictor was sure of the wrong byte: about 10 bits each time. How long the match had been and what the last two bytes
+were didn't tell. But the place is the same each time. So it is also counted how often matches were right after bytes of this **form**: the last 16, with each digit read as the same sign. `at 12:07:3` and `at 12:08:1` have one form.
+It took the place of two other counters.
+
+The same form settles quarrels. Several voices may contradict the match: a sum that a row has to give, a word as far back as before, a kept distance. For each of them it is now counted by form who was right when they disagreed.
+
+And where a match is sure, it may be surer. Probabilities had 12 bits, so each byte of a repeat cost at least 0.00035 bits, which is 44 bytes for each MB. They now go on to 24 bits where the predictor is that certain.
+
+| | Published | Before | Now | |
+|---|---:|---:|---:|---:|
+| 12 regular logs, 29.6 MB | 32,334 | 14,914 | 12,475 | -16.4% |
+| Map for a globe viewer (`gov-0.kmz`) | 76,241 | 38,921 | 27,011 | -30.6% |
+| Another one (`gov-1.kmz`) | 19,048 | 10,668 | 6,683 | -37.4% |
+| 158 files of other kinds, average by file | | | | -0.7% |
+| 193 other pieces of development data, average | | | | -0.3% |
+| 40 programs, average | | | | +0.1% |
+
+Before: the state with all that is described above. It takes 1% more instructions than that to pack and to restore.
+
+- **Everything is a trade:** the largest loss is 1.7%, for a 3D shape (`brainstem.glb`).
+- **The finer probabilities had a trap.** Where the coder's two bounds are closer than 2^24, a rare answer had no room at all, and the restorer would have read something else. No file had shown it, but a test with made-up bounds did, 33,369 times in 200,000. One is now taken
+  off, which leaves room.
+- **What didn't help:** a finer scale from further below, other speeds for the counters, and more forms.
+
+### Pictures of points
+
+Scanned pages in PDF files are black and white. They are packed as fax machines do (ITU-T T.6), or stand there as rows of bits, such as the small pictures of letters that a scanner's program found on the page. Both were noise to the engine.
+
+- **How they are found.** Not by the names that PDF has for them. Text ends, other bytes begin, and numbers in the text before give a width and a height. A fax has to come out right with one of these numbers as its width, to the last code. For rows of bits, the bits have to agree
+  with those above them, and the pair of numbers that fits most of the pictures in the file is taken.
+- **How a fax comes back.** A row is told by where its colors change, seen from the row above, and there is one way to write it. Almost: where a run of the row above has nothing below it, some programs look ahead and write a run at once, and others don't. Both ways are known,
+  and the packer writes each row again to see which one it was.
+- **How the points are coded.** One at a time, all pictures of a file by the same predictor, so the thousandth letter `e` is cheap. Eight neighborhoods of points above and to the left each say what usually came, and weights mix them. White paper is one question for eight points.
+
+| | Before | Now | |
+|---|---:|---:|---:|
+| `gov-5.pdf`, first 600 KB | 431,568 | 268,738 | -37.7% |
+| `gov-4.pdf`, first 600 KB | 319,672 | 249,149 | -22.1% |
+| `gov-2.pdf` | 134,225 | 106,839 | -20.4% |
+| `gov-6.pdf` | 14,344 | 12,821 | -10.6% |
+
+- **An empty run gave the way back away.** In 4 of 150 made-up files a row held a run of length 0 in its middle. That can be read, but nobody writes it, so it came out differently. A row may only begin or end with one now. Since then 25,242 pictures of such files came back.
+- **Names in Cyrillic letters** passed for pictures. In UTF-8 every other byte of such a word is nearly the same, which looks like two columns of points, and in a list there may be a date before it whose numbers fit. That made a list 3% larger. Bytes that make up proper letters are left alone now.
+- **Tried and left out, for speed:** a second set of weights, a last correction and matches by neighborhood, for 0.5% each, and tables twice as large, for 0.9%.
+- **Known gaps:** TIFF files, since their sizes aren't written as text, the older form of fax (T.4), and rows that begin at whole bytes.
+
+### Photos as the camera's sensor saw them
+
+Raw films were recognized by the frame before, which a single photo doesn't have. So photos in raw formats went to the coders for numbers, which don't know that red, green and blue take turns. That is now seen
+from the data ([still.h](fast/still.h)): each point is like the ones two to the left and two rows above, and not like its neighbors. Two of the four places in a cell are alike. No other data that we have looks like that.
+
+| Raw photo | Original | Published | Now | |
+|---|---:|---:|---:|---:|
+| Pentax, DNG | 20,079,134 | 10,687,953 | 9,147,861 | -14.4% |
+| Olympus | 22,052,992 | 10,183,497 | 9,149,260 | -10.2% |
+| Google, DNG | 24,479,668 | 6,846,719 | 6,490,274 | -5.2% |
+| DJI, DNG | 24,524,288 | 10,144,613 | 9,760,410 | -3.8% |
+| Leica, DNG | 18,324,480 | 6,556,632 | 6,389,482 | -2.6% |
+| Fujifilm | 25,326,928 | 13,655,216 | 13,654,867 | 0.0% |
+
+Fujifilm's sensors have cells of 6 x 6, which aren't known yet. Six more photos (Canon, Nikon, Panasonic, Sony and another Pentax) are packed by the camera itself, in ways that aren't opened, and only get 4% to 22% smaller than that. The one from Olympus had lost 6% already by the changes before this one.
+
+### Which of two channels comes first
+
+Whether two numbers belong together was judged with a pair that began at the first one. After a short header that may be the right channel of one sample and the left one of the next. So a sound was taken as one channel, and took 16% more. Now it is found first where a pair
+begins. And as one channel learns faster than two, one has to win by 1% in the short trial to be believed. Over 22 sounds that costs nothing.
+
+### The race that ended too early
+
+For text and programs, several lists of contexts run side by side on the first bytes, and those that fall behind are dropped. A list that was 32 bytes behind after 2 KB was out, and the one that won took 17% more for all of a program. From 256 KB on, more is at
+stake and the race is a small part of the work, so lists may stay further behind. Over 632 files of 128 KB and more it gains 0.12% on average. To let all of them run to the end wasn't better.
+
+### A sample can't know what is learned later
+
+Whether data is worth sorting or foretelling by its last bytes is judged from windows of it, which must promise a certain part less than what the plan before took. For short data that was too strict: a window of 16 KB knows nothing yet that the
+predictor learns from the whole. Up to 1 MiB the windows may now promise 12% more than before. Of 443 files three change, and all three get smaller: a raw photo's first 600 KB by 9.9%, two others by 18% and 5.5%. The work stays the same.
+
+### Nine megabytes that nobody recognized
+
+In noise, only stretches that come again can be left out, and the table that finds them held the last 17 MiB. So 9 MiB that came again 20 MiB later were stored twice, though both lay in one block. Data of more than 4 MiB has a second table now,
+with one word in 16, chosen by the word itself, which reaches back over all of the block.
+
+### Faults found by the checks of this version
+
+- **Numbers rounded twice came out a third larger**, 217,153 bytes instead of 165,329, if they were 8 bytes wide: the trial compared them with the coder for few colors, but only looked for numbers of up to 4 bytes.
+- **A film that shows one picture all the time** was taken for a film without asking whether the usual ways do better. For a short one of small frames they did, by 2.4%. Now both are tried.
+- **Lists that nobody counted.** What a block copies from earlier ones waits until those are written, and the block itself is done by then. With many threads and a slow disk, 20 full lists could have taken half a gigabyte beyond the 2 GB that are promised. No file did that; it was
+  found by reading. They are counted now.
+- **A test that proved less than it said.** One was to show that each list is chosen where it is the best, also from the end to the start. For one kind of its data the choice was 10% off, and the data wasn't what the comment said. With better data it also asks that no choice
+  is more than 8% off, and the version before fails it.
+- **A damaged fax crashed the decoder.** Which of the numbers before a picture tells its size is itself a number in the file. It was only held against how large it may be, so a damaged one below 0 led to a place in front of an array. No whole file could do that, but what is damaged has to be
+  refused. A test that damages each of its files six times had shown it by luck. Looking for the same slip elsewhere showed one more, a shift by a number below 0 in streams of bzip2.
+- **Damage is tested far more often now.** `tests/hurt.c` restores damaged files within one process, with checks of every access. It goes through the bytes at the start of each file one after the other, since that is where the settings are, and then changes any. Before the
+  repair, 180,000 files that were changed anywhere showed the first fault three times and the second never, and 32,000 changes of the first bytes showed both. Since then 900,000 files have shown nothing.
 
 ## Caveats
 

@@ -282,7 +282,7 @@ static double cp_likely(const CsNotes *c, const CpNumbers *x) {
 static void cp_choose(CsNotes *c, const CpNumbers *x, int orders) {      // orders: which may be tried, a bit for each
     CsNotes best = *c;
     double top = -9;
-    for (int k = 0; k < CS_KINDS; k++) if (orders >> k & 1) {
+    for (int k = 0; k < CS_IN_PASSES; k++) if (orders >> k & 1) {
         CsNotes is = *c;
         is.order = k; is.across = 0;
         while (cp_shape(&is, x->blocks[0])) { const double l = cp_likely(&is, x); if (l > top) { top = l; best = is; } }
@@ -510,11 +510,11 @@ static int cs_passes(CsFinder *f, const uint8_t *in, int64_t n, int64_t after, C
         }
     }
     // How many groups the first pass has, for each order of colors and each start.
-    int64_t groups[CS_KINDS][CP_NEAR];
+    int64_t groups[CS_IN_PASSES][CP_NEAR];
     int read = 0;
     int64_t each[CP_NEAR];                                 // how many numbers there are if they all have the same table. That holds for any order of colors
-    CpHow how[CS_KINDS];
-    for (int k = 0; k < CS_KINDS && !apart && t.may & 4; k++) {
+    CpHow how[CS_IN_PASSES];
+    for (int k = 0; k < CS_IN_PASSES && !apart && t.may & 4; k++) {
         const CsOrder *const o = &CS_ORDERS[k];
         const int two = o->table[o->n - 1];
         how[k] = (CpHow){.o = o, .t = {&f->t[f->have - 1 - (two && f->have > 1)], &f->t[f->have - 1]}};
@@ -532,7 +532,7 @@ static int cs_passes(CsFinder *f, const uint8_t *in, int64_t n, int64_t after, C
     for (size_t i = 0; i < sizeof CP_TO && !whole && f->budget > 0 && last < n && !apart && t.may & 4; i++) {
         int64_t blocks[CP_NEAR];
         cp_counts(f, &d, s, last, &(CpHow){.t = {&t}, .to = CP_TO[i]}, blocks);
-        for (int far = 0; far < CP_NEAR && !whole; far++) for (int order = 0; order < CS_KINDS && blocks[far] >= CP_FEWEST && !whole; order++) for (int k = 0; k < CP_NEAR && !whole; k++) {
+        for (int far = 0; far < CP_NEAR && !whole; far++) for (int order = 0; order < CS_IN_PASSES && blocks[far] >= CP_FEWEST && !whole; order++) for (int k = 0; k < CP_NEAR && !whole; k++) {
             const CsOrder *const o = &CS_ORDERS[order];
             const int64_t have = blocks[far], all = groups[order][k], at = start + k;
             const int in_one = o->wide * o->high;

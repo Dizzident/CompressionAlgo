@@ -1,0 +1,255 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Which byte is asked for first, where several voices name one: a part of `ln_run` in `prototype/fast/lastcm.h`. The longest match has the first
+//! word. Words by their distances (`backward`), a sum of numbers (`digits`, `ruled`), a distance that is right where others fail (`kept`) and what
+//! came after the same values (`followed`) may contradict it. Each time it is kept which of the two was right, by the form of the last bytes. Where
+//! another one was right more often, that one is asked instead.
+
+use kept::{eased, Kept};
+use lists::{at16, put16};
+
+/// How often each was right, of 65536.
+#[derive(Drop, Clone)]
+pub struct Voices {
+    pub quarrel: Vec<u16>, // for each of the four, by the form of the last bytes: that one, and not the match, where they differed
+    pub sure: Vec<u16>,    // 64 each: the match by its length, the distances and the sums by how sure they are
+    pub alone: Vec<u16>,   // what came after the same values, by how often in a row it did
+    pub against: Vec<u16>, // and where another guess differed, by that one's length: 8 for each
+}
+
+/// What each one says of the next byte. All are 0 if they say nothing.
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub own: u32, // the match's length
+    pub first: u32, // 256 more than its byte
+    pub back: u32,  // 256 more than the byte by distances, and above it how sure that is, below 32
+    pub sum: u32,   // the byte of a sum, and from 2^17 on how sure that is, from 32 to 63
+    pub after: u32, // what came after the same values, and from 2^17 on 32 more than how often in a row
+    pub form: usize, // of the last bytes, below 4096
+}
+
+/// The byte that is asked for, and how long a match it is taken for.
+#[derive(Clone, Copy)]
+pub struct Choice {
+    pub pb: u32, // 256 more than the byte, or 0
+    pub len: u32,
+    pub far: bool, // whether it is the match's, and that is a long one
+    pub said0: u32, // for each of the four, if it was weighed against the match: 256 more than what it said, or 0
+    pub said1: u32,
+    pub said2: u32,
+    pub said3: u32,
+    pub kept: u32, // where `kept` differed from the guess so far: 256 more than its byte, or 0; that guess; and whether `kept` was believed
+    pub other: u8,
+    pub used: bool,
+    pub before: u32, // the guess before what came after the same values was heard, and by which of the 256 numbers in `against` they were weighed
+    pub way: usize,
+}
+
+pub fn fresh() -> Voices
+    ensures { result ≡ specs.fresh }
+{
+    Voices { quarrel: vec![32768; 16384], sure: vec![32768; 192], alone: vec![32768; 32], against: vec![24000; 256] }
+}
+
+/// A match that was right so often is taken for one of this length.
+fn as_long(right: u16) -> u32
+    ensures { result ≡ specs.as_long right }
+{
+    if right > 64000 { 40 } else if right > 60000 { 24 } else if right > 52000 { 12 } else if right > 36000 { 7 } else { 4 }
+}
+
+fn near(len: u32) -> usize
+    ensures value { result ≡ specs.near len }
+    ensures small { result ≤ 6 }
+{
+    if len < 5 { 0 } else if len < 6 { 1 } else if len < 7 { 2 } else if len < 8 { 3 } else if len < 12 { 4 } else if len < 24 { 5 } else { 6 }
+}
+
+/// Whether one that was right so often is believed against the other: by what is known of the two at such places, too.
+fn wins(v: &Voices, voice: usize, form: usize, right: u32, other: u32) -> bool
+    requires { (voice < 4) × ((right ≤ 65535) × (other ≤ 65535)) }
+    ensures { result ≡ specs.wins v.now voice form right other }
+{
+    right + 2 * at16(&v.quarrel, (voice * 4096).saturating_add(form)) as u32 > other + 65536
+}
+
+fn first_place(own: u32) -> usize
+    ensures { result ≡ specs.first_place own }
+{
+    matches::len64(own)
+}
+
+fn back_place(back: u32) -> usize
+    ensures { result ≡ specs.back_place back }
+{
+    64 + (back / 512 % 64) as usize
+}
+
+fn sum_place(sum: u32) -> usize
+    ensures { result ≡ specs.sum_place sum }
+{
+    128 + (sum / 131072 % 64) as usize
+}
+
+/// The match's word, and that of the distances.
+fn opening(v: &Voices, h: &Heard) -> Choice
+    ensures { result ≡ specs.opening v.now h.now }
+{
+    let r0 = at16(&v.sure, first_place(h.own));
+    let r1 = at16(&v.sure, back_place(h.back));
+    let differs = h.back > 0 && h.own > 0 && h.back % 256 != h.first % 256;
+    let taken = h.back > 0 && (h.own == 0 || (differs && wins(v, 0, h.form, r1 as u32, r0 as u32)));
+    Choice {
+        pb: if taken { h.back % 512 } else { h.first }, len: if taken { as_long(r1) } else { h.own }, far: h.own >= 12 && !taken,
+        said0: if differs { 256 + h.back % 256 } else { 0 }, said1: 0, said2: 0, said3: 0, kept: 0, other: 0, used: false, before: 0, way: 0,
+    }
+}
+
+/// With what a sum says.
+fn summed(v: &Voices, h: &Heard, c: Choice) -> Choice
+    ensures { result ≡ specs.summed v.now h.now c }
+{
+    let mut c = c;
+    if h.sum == 0 || !c.far || h.sum % 256 == h.first % 256 {
+        return c;
+    }
+    let r0 = at16(&v.sure, first_place(h.own));
+    let r2 = at16(&v.sure, sum_place(h.sum));
+    c.said1 = 256 + h.sum % 256;
+    if wins(v, 1, h.form, r2 as u32, r0 as u32) {
+        c.far = false;
+        c.pb = 256 + h.sum % 256;
+        c.len = as_long(r2);
+    }
+    c
+}
+
+/// With what the distance says that is right where others fail: 256 more than its byte, or 0.
+fn distant(v: &Voices, h: &Heard, k: &Kept, says: u32, c: Choice) -> Choice
+    ensures { result ≡ specs.distant v.now h.now k.now says c }
+{
+    let mut c = c;
+    if says == 0 || says % 256 == c.pb % 256 {
+        return c;
+    }
+    let other = (c.pb % 256) as u8;
+    let p = at16(&k.pair, kept::paired((says % 256) as u8, other));
+    let same = c.pb % 256 == h.first % 256 && h.own > 0;
+    c.kept = 256 + says % 256;
+    c.other = other;
+    c.said2 = if same { c.kept } else { 0 };
+    c.used = if same { wins(v, 2, h.form, p as u32, 32768) } else { p > 32768 };
+    if c.used {
+        c.far = false;
+        c.pb = c.kept;
+        c.len = as_long(p);
+    }
+    c
+}
+
+/// With what came after the same values.
+fn closing(v: &Voices, h: &Heard, c: Choice) -> Choice
+    ensures { result ≡ specs.closing v.now h.now c }
+{
+    let mut c = c;
+    if h.after == 0 {
+        return c;
+    }
+    let run = (h.after / 131072 % 32) as usize;
+    let say = h.after % 256;
+    c.before = c.pb;
+    c.way = run * 8 + if c.far { 7 } else { near(c.len) };
+    let alone = at16(&v.alone, run);
+    if c.pb == 0 || say == c.pb % 256 {
+        if if c.pb == 0 { alone > 20000 } else { !c.far && as_long(alone) > c.len } {
+            c.far = false;
+            c.pb = 256 + say;
+            c.len = as_long(alone);
+        }
+        return c;
+    }
+    let p = at16(&v.against, c.way);
+    let same = c.pb % 256 == h.first % 256 && h.own > 0;
+    c.said3 = if same { 256 + say } else { 0 };
+    if if same { wins(v, 3, h.form, p as u32, 32768) } else { p > 32768 } {
+        c.far = false;
+        c.pb = 256 + say;
+        c.len = as_long(if p > 32768 { p } else { 32768 });
+    }
+    c
+}
+
+/// Which byte is asked for.
+pub fn choose(v: &Voices, h: &Heard, k: &Kept, says: u32) -> Choice
+    ensures { result ≡ specs.choose v.now h.now k.now says }
+{
+    let c = opening(v, h);
+    let c = summed(v, h, c);
+    let c = distant(v, h, k, says, c);
+    closing(v, h, c)
+}
+
+// ---- what is learned
+
+/// One of the four said something else than the match: which was right, if it came to one of the two?
+fn settle(v: &mut Voices, voice: usize, form: usize, said: u32, first: u32, b: u8)
+    requires { voice < 4 }
+    ensures { v.new ≡ specs.settle v.old voice form said first b }
+{
+    let right = said % 256 == b as u32;
+    if said > 0 && (right || first % 256 == b as u32) {
+        let i = (voice * 4096).saturating_add(form);
+        let p = eased(at16(&v.quarrel, i), right, 2);
+        put16(&mut v.quarrel, i, p);
+    }
+}
+
+/// How it went with what came after the same values.
+fn repeated(v: &mut Voices, h: &Heard, c: &Choice, b: u8)
+    ensures { v.new ≡ specs.repeated v.old h.now c.now b }
+{
+    if h.after == 0 {
+        return;
+    }
+    let right = h.after % 256 == b as u32;
+    let run = (h.after / 131072 % 32) as usize;
+    let p = eased(at16(&v.alone, run), right, 5);
+    put16(&mut v.alone, run, p);
+    if c.before > 0 && h.after % 256 != c.before % 256 && (right || c.before % 256 == b as u32) {
+        let p = eased(at16(&v.against, c.way), right, 4);
+        put16(&mut v.against, c.way, p);
+    }
+}
+
+/// Byte b came.
+pub fn settled(v: &mut Voices, h: &Heard, c: &Choice, b: u8)
+    ensures { v.new ≡ specs.settled v.old h.now c.now b }
+{
+    settle(v, 0, h.form, c.said0, h.first, b);
+    settle(v, 1, h.form, c.said1, h.first, b);
+    settle(v, 2, h.form, c.said2, h.first, b);
+    settle(v, 3, h.form, c.said3, h.first, b);
+    repeated(v, h, c, b);
+}
+
+fn told(v: &mut Voices, i: usize, said: u32, b: u8)
+    ensures { v.new ≡ specs.told v.old i said b }
+{
+    if said > 0 {
+        let p = eased(at16(&v.sure, i), said % 256 == b as u32, 5);
+        put16(&mut v.sure, i, p);
+    }
+}
+
+/// Where there was more to do than to confirm the match: how often each is right.
+pub fn learned(v: &mut Voices, h: &Heard, b: u8)
+    ensures { v.new ≡ specs.learned v.old h.now b }
+{
+    if h.back == 0 && h.sum == 0 {
+        return;
+    }
+    told(v, first_place(h.own), h.first, b);
+    told(v, back_place(h.back), h.back, b);
+    told(v, sum_place(h.sum), h.sum, b);
+}

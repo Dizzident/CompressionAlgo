@@ -1,0 +1,166 @@
+//! Whether data is worth trying as records, whose bytes are foretold from those above and before them (path 6), and how long the records are.
+
+use columns::pack;
+use super::{takes, window};
+
+/// How many bytes are laid over later ones, how much later at most, and how many of the strongest distances count.
+const PLACES: usize = 8192;
+const LAGS: usize = 4096;
+const FEW: usize = 6;
+
+/// What stands at each place less the mean, and as much again `lag` later: the sum of the products says how alike they are.
+fn alike(x: &[i32], lag: usize) -> i64 {
+    let a = if x.len() < PLACES { x } else { &x[..PLACES] };
+    let b = if lag < x.len() { &x[lag..] } else { &x[..0] };
+    let mut sum: i64 = 0;
+    for i in 0..a.len() {
+        if i < a.len() && i < b.len() {
+            sum = sum.wrapping_add(a[i].wrapping_mul(b[i]) as i64);
+        }
+    }
+    sum
+}
+
+/// The distances from 2 on at which the bytes from `at` on are most like themselves, more than one byte nearer or farther. The strongest come first.
+fn periods(d: &[u8], at: usize) -> Vec<usize> {
+    let part = window(d, at, PLACES + LAGS);
+    let mut out: Vec<usize> = Vec::new();
+    if part.len() < PLACES + 16 {
+        return out;
+    }
+    let mut all: u64 = 0;
+    for &b in part {
+        all = all.saturating_add(b as u64);
+    }
+    let mean = (all / part.len() as u64 % 256) as i32;
+    let mut x: Vec<i32> = Vec::new();
+    for &b in part {
+        x.push((b as i32).wrapping_sub(mean));
+    }
+    let lags = part.len() - PLACES;
+    let mut sums: Vec<i64> = Vec::new();
+    for lag in 0..lags {
+        sums.push(alike(&x, lag));
+    }
+    for _ in 0..FEW {
+        let mut best: usize = 0;
+        let mut most: i64 = 0;
+        for l in 2..lags {
+            if l < sums.len() && sums.len() - l > 1 && sums[l] > sums[l - 1] && sums[l] >= sums[l + 1] && sums[l] > most {
+                let mut new = true;
+                for &o in &out {
+                    if o == l {
+                        new = false;
+                    }
+                }
+                if new {
+                    most = sums[l];
+                    best = l;
+                }
+            }
+        }
+        if best > 0 {
+            out.push(best);
+        }
+    }
+    out
+}
+
+/// The largest number that divides both.
+fn common(a: usize, b: usize) -> usize {
+    let mut x = a % 4096;
+    let mut y = b % 4096;
+    for _ in 0..24 {
+        if y > 0 {
+            let r = x % y;
+            x = y;
+            y = r;
+        }
+    }
+    x
+}
+
+fn add(out: &mut Vec<usize>, l: usize) {
+    if l < 2 || l > 64 || out.len() > 1 {
+        return;
+    }
+    for &o in &*out {
+        if o == l {
+            return;
+        }
+    }
+    out.push(l);
+}
+
+/// Up to two lengths of records that are likely.
+fn likely(d: &[u8]) -> Vec<usize> {
+    let middle = periods(d, (d.len() / 2).saturating_sub(PLACES));
+    let first = periods(d, 0);
+    let mut all: Vec<usize> = Vec::new();
+    for i in 0..FEW {
+        if i < middle.len() {
+            all.push(middle[i]);
+        }
+        if i < first.len() {
+            all.push(first[i]);
+        }
+    }
+    let mut g: usize = 0;
+    for i in 0..3usize {
+        if i < all.len() {
+            g = common(g, all[i]);
+        }
+    }
+    let mut out: Vec<usize> = Vec::new();
+    add(&mut out, g);
+    for &l in &all {
+        add(&mut out, l);
+    }
+    out
+}
+
+/// Part k of three, which begins where a record of l bytes does.
+fn part(d: &[u8], k: usize, l: usize) -> &[u8]
+    ensures { length result.now ≤ 32768 }
+{
+    let l = if l > 0 { l } else { 1 };
+    window(d, (d.len() / 4).saturating_mul(k.saturating_add(1)).saturating_sub(16384) / l * l, 32768)
+}
+
+/// How long the records are, if parts of the data get smaller so than by last bytes or sorted. That can only be where these take more than 3 bits a byte. As all of it is packed both ways then,
+/// this only saves time: 1% smaller is enough.
+pub fn records(d: &[u8]) -> Option<usize>
+    requires { length d.now < 2147483648 }
+{
+    if d.len() < 65536 || super::is_text(d) {
+        return None;
+    }
+    let mut others: u64 = 0;
+    for k in 0..3usize {
+        let (last, sorted) = takes(part(d, k, 1));
+        others = others.saturating_add(if last < sorted { last } else { sorted });
+    }
+    if others < 36864 {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    let mut least = others;
+    for &l in &likely(d) {
+        if l < 1 || l > 64 {
+            return None;
+        }
+        let mut size: u64 = 0;
+        for k in 0..3usize {
+            size = size.saturating_add(match pack(part(d, k, l), l, 1) {
+                Some(x) => x.len() as u64,
+                None => 1099511627776,
+            });
+        }
+        let size = size.saturating_add(size / 100);
+        if size < least {
+            least = size;
+            best = Some(l);
+        }
+    }
+    best
+}

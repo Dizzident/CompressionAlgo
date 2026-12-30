@@ -1,0 +1,312 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Data that begins in the middle of a deflate stream, as the second block of a large archive does, or the second part of a split one: `prototype/fast/middle.h`, for packing.
+//!
+//! Nothing says where in it a block of the stream begins, but the header of one is rarely met by chance, so every bit may be tried. What can't be known are the 32 KB of text before it, which
+//! the stream goes on to copy from. Any text will do that gives the same stream when it is packed again. So something is made up: a block that holds 32 KB and ends at the same bit of a byte is
+//! put before the place, and then this is a stream as any other. Its text is wrong in places, but the same ones on the way back. Whoever has the data before can follow the stream from
+//! there, and then the text is known. Nothing is promised here: whoever packs the data so restores it, and compares.
+
+use lists::{at32, at64, at8, put64, put8};
+use parsed::{follow, headed, parse, peek, Common};
+use prefix::{codes, fill, put, Bits, ORDER};
+
+/// Shorter data isn't looked at.
+const LEAST: usize = 4194304;
+/// So far a start is looked for, and so much of the stream is read to be sure.
+const REACH: usize = 262144;
+const TRIAL: usize = 1572864;
+/// The text of a trial has at most so many bytes.
+const TEXT: usize = 268435456;
+
+/// Where in data a block of a stream begins, and the text before, if that is known.
+#[derive(Drop)]
+pub struct Place {
+    pub bit: Option<usize>,
+    pub text: Option<Vec<u8>>,
+}
+
+fn bits() -> Bits {
+    Bits { out: Vec::new(), waiting: 0, count: 0 }
+}
+
+/// Puts symbol s of a code.
+fn say(b: &mut Bits, code: &[u32], lengths: &[u8], s: usize) {
+    put(b, at32(code, s), at8(lengths, s) as u32);
+}
+
+/// Ends with a whole byte, or with one of which only the lower bits are taken.
+fn ended(b: Bits) -> Vec<u8> {
+    let mut b = b;
+    let even = b.count % 8 == 0;
+    fill(&mut b);
+    let mut out = b.out;
+    if even {
+        out.push(0);
+    }
+    out
+}
+
+/// A block of 32 KB that ends at bit `to` of its last byte. The packer took the longest match, or nearly. So this text must not hold longer ones than the real one, and no three bytes in it come twice:
+/// it counts, 128 low values and then 128 high ones.
+fn made(to: usize) -> Vec<u8> {
+    // The codes have 8 bits for the bytes, but 9 for the last two of them, for the end and for 258 bytes again, which isn't used, and 1 for two distances.
+    let mut lengths: Vec<u8> = vec![8; 254];
+    for i in 254..286usize {
+        lengths.push(if i < 257 || i == 285 { 9 } else { 0 });
+    }
+    let mut own: Vec<u8> = vec![0; 19];
+    put8(&mut own, 16, 1);
+    put8(&mut own, 8, 2);
+    put8(&mut own, 9, 3);
+    put8(&mut own, 1, 4);
+    put8(&mut own, 18, 4);
+    let (near, short) = (codes(&lengths), codes(&own));
+    let mut b = bits();
+    put(&mut b, 4, 3);
+    put(&mut b, 286 - 257, 5);
+    put(&mut b, 1, 5);
+    put(&mut b, 14, 4);
+    for i in 0..18usize {
+        put(&mut b, at8(&own, at8(&ORDER, i) as usize) as u32, 3);
+    }
+    say(&mut b, &short, &own, 8);
+    for _ in 0..42 {
+        say(&mut b, &short, &own, 16); // six more
+        put(&mut b, 3, 2);
+    }
+    for s in [8usize, 9, 9, 9, 18] {
+        say(&mut b, &short, &own, s);
+    }
+    put(&mut b, 17, 7);
+    for s in [9usize, 1, 1] {
+        say(&mut b, &short, &own, s);
+    }
+    let head = b.count % 8;
+    for _ in 0..(to % 8 + 23 - head as usize) % 8 {
+        say(&mut b, &near, &lengths, 255); // each moves the end by a bit
+    }
+    for i in 0..16384usize {
+        say(&mut b, &near, &lengths, i % 128);
+        say(&mut b, &near, &lengths, 128 + i / 128);
+    }
+    say(&mut b, &near, &lengths, 256);
+    ended(b)
+}
+
+/// Puts an empty block that ends at bit `to` of a byte. Its header can be written in lengths of any remainder.
+fn empty(b: &mut Bits, to: usize) {
+    for q in 0..8usize {
+        let (h, z) = (18 + q / 4, q % 4);
+        if (b.count as usize % 8 + 40 + 3 * h + 2 * z) % 8 != to % 8 {
+            continue;
+        }
+        // the lengths' own codes: 1 bit for a run of zeros, 2 for a zero and for a one. They stand at 2, 3 and 17 in the order
+        put(b, 4, 3);
+        put(b, 0, 5);
+        put(b, 1, 5);
+        put(b, h as u32 - 4, 4);
+        for i in 0..h {
+            put(b, if i == 2 { 1 } else if i == 3 || i == 17 { 2 } else { 0 }, 3);
+        }
+        for _ in 0..z {
+            put(b, 1, 2);
+        }
+        put(b, 0, 1);
+        put(b, 138 - 11, 7);
+        put(b, 0, 1);
+        put(b, 118 - z as u32 - 11, 7);
+        for _ in 0..3 {
+            put(b, 3, 2); // the end of the block, and two distances
+        }
+        put(b, 0, 1);
+        return;
+    }
+}
+
+/// What goes before the place: the text as it is, between two empty blocks. The first is there to be found, and the second moves the end to the right bit. Without the text, one is made up.
+fn before(to: usize, text: &Option<Vec<u8>>) -> Vec<u8> {
+    let text = match text {
+        None => return made(to),
+        Some(text) => text,
+    };
+    let n = text.len() % 65536;
+    let mut b = bits();
+    empty(&mut b, 0);
+    put(&mut b, 0, 8);
+    put(&mut b, n as u32, 16);
+    put(&mut b, 65535 - n as u32, 16);
+    fill(&mut b);
+    b.out.extend_from_slice(&text[..n]);
+    empty(&mut b, to);
+    ended(b)
+}
+
+/// d from the byte with that bit on, behind what goes before it, and how many bytes were put in.
+fn joined(d: &[u8], bit: usize, text: &Option<Vec<u8>>) -> (Vec<u8>, usize) {
+    let (at, to) = (bit / 8, bit % 8);
+    let mut out = before(to, text);
+    let k = out.len().saturating_sub(1);
+    if at < d.len() {
+        let v = at8(&out, k) | (d[at] >> (to as u32)) << (to as u32);
+        put8(&mut out, k, v);
+        out.extend_from_slice(&d[at + 1..]);
+    }
+    (out, k)
+}
+
+/// All of d with what is put before the place in it, and the numbers in front of path 25: the bit, what the lower bits of its byte were, and how many bytes were put in.
+pub fn opened(d: &[u8], bit: usize, text: &Option<Vec<u8>>) -> Option<(Vec<u8>, [u64; 3])> {
+    let at = bit / 8;
+    if at >= d.len() {
+        return None;
+    }
+    let (rest, k) = joined(d, bit, text);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&d[..at]);
+    out.extend_from_slice(&rest);
+    Some((out, [bit as u64, (d[at] % (1u8 << (bit % 8) as u32)) as u64, k as u64]))
+}
+
+fn cut(d: &[u8], from: usize, most: usize) -> &[u8] {
+    if from >= d.len() {
+        return &d[..0];
+    }
+    let n = d.len() - from;
+    &d[from..from + if n < most { n } else { most }]
+}
+
+/// The first bit in d where a block of a stream begins that began earlier.
+fn found(d: &[u8], common: &Common) -> Option<usize> {
+    if d.len() < LEAST {
+        return None;
+    }
+    // The codes of a stream look like noise, with all bytes about as frequent. Most other data is ruled out by that.
+    let mut count: Vec<u64> = vec![0; 256];
+    for i in 0..REACH {
+        let v = at8(d, i) as usize;
+        let n = at64(&count, v).saturating_add(1);
+        put64(&mut count, v, n);
+    }
+    let mut same: u64 = 0;
+    for &n in &count {
+        same = same.saturating_add(n.saturating_mul(n));
+    }
+    if same.saturating_mul(256) > 2 * REACH as u64 * (REACH as u64 + 256) {
+        return None;
+    }
+    let mut at: Option<usize> = None;
+    for b in 0..8 * REACH {
+        let v = peek(d, b);
+        if v & 6 != 4 || (v >> 3) % 32 > 29 || (v >> 8) % 32 > 29 || !headed(d, b) {
+            continue;
+        }
+        // One header may be chance. Another one where the block ends isn't.
+        let (x, _) = joined(cut(d, b / 8, TRIAL), b % 8, &None);
+        let p = parse(&x, common, TEXT);
+        if p.fine && p.text.len() <= TEXT && (p.blocks.len() > 2 || p.whole) {
+            at = Some(b);
+            break;
+        }
+    }
+    let b = at?;
+    // Is this where the stream starts? Then it asks for no text before that, and will be found without help.
+    if b % 8 == 0 {
+        let p = parse(cut(d, b / 8, TRIAL), common, TEXT);
+        if p.fine && p.text.len() <= TEXT && (p.blocks.len() > 1 || p.whole) {
+            return None;
+        }
+    }
+    Some(b)
+}
+
+/// Where a stream goes on in data of which nothing before is known.
+pub fn find(d: &[u8]) -> Place {
+    Place { bit: found(d, &parsed::common()), text: None }
+}
+
+/// So far before a place a stream is looked for that reaches across it: its first block is hardly longer. And so much of the text is read for that.
+const CLOSE: usize = 131072;
+const LABOR: usize = 16777216;
+
+/// Where a stream begins that reaches across place `at`, if there is one, and one of its blocks ends before that. What is behind such a place couldn't be unpacked.
+pub fn across(d: &[u8], at: usize) -> Option<usize> {
+    let common = parsed::common();
+    let end = d.len().saturating_sub(80);
+    let mut i = at.saturating_sub(CLOSE);
+    let mut work: usize = 0;
+    for _ in 0..CLOSE {
+        if i.saturating_add(80) >= d.len() || work >= LABOR {
+            return None;
+        }
+        i = parsed::scan(d, i, end);
+        if i >= at {
+            return None;
+        }
+        if parsed::likely(d, i, false) {
+            if let Some(w) = follow(d, &common, i.saturating_mul(8), at.saturating_mul(8), Vec::new(), &mut work) {
+                if !w.ended || w.bit > at.saturating_mul(8) {
+                    return Some(i);
+                }
+                i = (w.bit.saturating_add(7) / 8).saturating_sub(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// The same in d that stands behind other data, in which a stream goes on at `last`. If one reaches from there into d, the place is the first one where a block of it begins, and the text is known.
+pub fn enter(before: &[u8], last: &Place, d: &[u8]) -> Place {
+    let common = parsed::common();
+    let bit = match found(d, &common) {
+        None => return Place { bit: None, text: None },
+        Some(bit) => bit,
+    };
+    let from = before.len();
+    let mut x: Vec<u8> = Vec::new();
+    x.extend_from_slice(before);
+    x.extend_from_slice(cut(d, 0, 4 * REACH));
+    let until = from.saturating_mul(8);
+    let mut work: usize = 0;
+    let mut i: usize = 0;
+    let mut known: Option<parsed::Followed> = None;
+    if let (Some(b), Some(text)) = (last.bit, &last.text) {
+        let mut own: Vec<u8> = Vec::new();
+        own.extend_from_slice(text);
+        i = b / 8 + 1;
+        if let Some(w) = follow(&x, &common, b, until, own, &mut work) {
+            if w.ended {
+                i = w.bit.saturating_add(7) / 8;
+            } else {
+                known = Some(w);
+            }
+        }
+    }
+    for _ in 0..x.len() {
+        if known.is_some() || i.saturating_add(80) >= x.len() || work >= until.saturating_add(16777216) {
+            break;
+        }
+        i = parsed::scan(&x, i, x.len().saturating_sub(80));
+        if i >= from {
+            break;
+        }
+        if parsed::likely(&x, i, false) {
+            if let Some(w) = follow(&x, &common, i.saturating_mul(8), until, Vec::new(), &mut work) {
+                if w.ended {
+                    i = (w.bit.saturating_add(7) / 8).saturating_sub(1);
+                } else {
+                    known = Some(w);
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    if let Some(w) = known {
+        if w.text.len() > 0 && w.bit >= until {
+            return Place { bit: Some(w.bit - until), text: Some(w.text) };
+        }
+    }
+    Place { bit: Some(bit), text: None }
+}

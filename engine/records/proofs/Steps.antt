@@ -1,0 +1,163 @@
+-- One step of each tree that the columns are read and written by, for both ways.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+use Rattle.choices.specs as choices
+from Rattle.choices.specs use Tree, bind, bit, done
+from Rattle.distance.specs use eased
+from Rattle.distance.types use Heard
+from Rattle.lists.specs use get
+use Rattle.mirror.specs as mirror
+from Rattle.mirror.specs use Goes, Left, ends, fits, if-not, if-so, still, then
+use Rattle.records.specs as specs
+from Rattle.records.types use Column, Known, Lists, Look, Mind, Pass, Set, Spot, Way
+from native.Bool use eqb, ltb
+from native.List use length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub decide-is : {w : Bool} (s : Spot) (t : Set) (d : List ℕ) (h : Heard) {s0 s1 : mirror.Spot} (b : Bool) (t' : Set) (d' : List ℕ) → h ≡ specs.hear t d s → Goes w (bit h.p) s0 s1 b →
+    t' ≡ specs.learn t s h b → d' ≡ set d s.d (eased h.cd b 31) → Goes w (specs.decide s t d) s0 s1 (b, t', d')
+unfolding specs.decide bind
+decide-is s t d h b t' d' heard goes learnt set_so =
+    let to : Heard → Bool → Bool × Set × List ℕ = λ h b. (b, specs.learn t s h b, set d s.d (eased h.cd b 31)) in
+    fits (ap (λ h. bind (bit h.p) (λ b. done (to h b))) heard) (ends {f = to h} goes (ap (λ t. (b, t, set d s.d (eased h.cd b 31))) (sym learnt) ∙ ap (λ d. (b, t', d)) (sym set_so)))
+
+pub spelled-on : {w : Bool} (f n : ℕ) (k : Known) (r r' : ℕ) (m m' : Mind) {s0 s1 : mirror.Spot} (b : Bool) (t : Set) (d : List ℕ) → n ≡ suc f → Goes w (specs.decide (specs.spot k (r % 256)) m.bits m.d) s0 s1 (b, t, d) →
+    r' ≡ r % 256 * 2 + specs.num b → m' ≡ specs.with_bits m t d → Left w (specs.spelled n k r m) s0 (specs.spelled f k r' m') s1
+unfolding specs.spelled
+spelled-on f n k r r' m m' b t d e goes er em x v h =
+    fits (ap (λ n. specs.spelled n k r m) (sym e))
+      (then {f = λ (x : Bool × Set × List ℕ). specs.spelled f k (r % 256 * 2 + specs.num x.0) (specs.with_bits m x.1 x.2)} goes
+        (fits (ap (λ r. specs.spelled f k r m') er ∙ ap (specs.spelled f k (r % 256 * 2 + specs.num b)) em) h))
+
+pub spelled-end : (f : ℕ) (k : Known) (r : ℕ) (m : Mind) → f ≡ 0 → specs.spelled f k r m ≡ done (r % 256, m)
+unfolding specs.spelled
+spelled-end f k r m e = ap (λ f. specs.spelled f k r m) e
+
+pub taught-is : {w : Bool} (k : Known) (m m1 m2 : Mind) {s0 s1 : mirror.Spot} (v : ℕ) → Goes w (specs.spelled 8 k 1 m) s0 s1 (v, m1) → m2 ≡ specs.came m1 k.slot v → Goes w (specs.taught k m) s0 s1 (v, m2)
+unfolding specs.taught
+taught-is k m m1 m2 v goes e = ends {f = λ (x : ℕ × Mind). (x.0, specs.came x.1 k.slot x.0)} goes (ap (λ m. (v, m)) (sym e))
+
+pub cell-new : {w : Bool} (k : Known) (past : ℕ) (m m' : Mind) {s0 s1 : mirror.Spot} (v : ℕ) → ltb (get m.sure k.slot) 6 ≡ true → Goes w (specs.taught k m) s0 s1 (v, m') → Goes w (specs.cell k past m) s0 s1 (v, past, m')
+unfolding specs.cell
+cell-new k past m m' v e goes = if-so e (ends {f = λ (x : ℕ × Mind). (x.0, past, x.1)} goes refl)
+
+pub cell-same : {w : Bool} (k : Known) (past : ℕ) (m : Mind) {s0 s1 : mirror.Spot} (t : Set) (d : List ℕ) (r : ℕ × ℕ × Mind) → ltb (get m.sure k.slot) 6 ≡ false →
+    Goes w (specs.decide (specs.same_spot k (get m.sure k.slot) past) m.same m.d) s0 s1 (true, t, d) →
+    (get m.last k.slot, past % 64 * 2 + 1, record { bits = m.bits; same = t; d = d; last = m.last; sure = set m.sure k.slot (specs.surer (get m.sure k.slot)) }) ≡ r → Goes w (specs.cell k past m) s0 s1 r
+unfolding specs.cell
+cell-same k past m t d r e goes is = if-not e (then {f = specs.again k (get m.sure k.slot) past m} goes (still refl is))
+
+pub cell-other : {w : Bool} (k : Known) (past : ℕ) (m m' : Mind) {s0 s1 s2 : mirror.Spot} (t : Set) (d : List ℕ) (v : ℕ) → ltb (get m.sure k.slot) 6 ≡ false →
+    Goes w (specs.decide (specs.same_spot k (get m.sure k.slot) past) m.same m.d) s0 s1 (false, t, d) → Goes w (specs.taught k (specs.with_same m t d)) s1 s2 (v, m') →
+    Goes w (specs.cell k past m) s0 s2 (v, past % 64 * 2 + 0, m')
+unfolding specs.cell
+cell-other k past m m' t d v e goes next =
+    if-not e (then {f = specs.again k (get m.sure k.slot) past m} goes (ends {f = λ (y : ℕ × Mind). (y.0, past % 64 * 2 + 0, y.1)} next refl))
+
+pub plain-on : {w : Bool} (f n : ℕ) (x x' : List ℕ) {s0 s1 : mirror.Spot} (v : ℕ) → n ≡ suc f → Goes w (choices.even 8 0) s0 s1 v → x' ≡ x ++ [ v % 256 ] → Left w (specs.plain n x) s0 (specs.plain f x') s1
+unfolding specs.plain
+plain-on f n x x' v e goes ex y u h = fits (ap (λ n. specs.plain n x) (sym e)) (then {f = λ v. specs.plain f (x ++ [ v % 256 ])} goes (fits (ap (specs.plain f) ex) h))
+
+pub plain-end : (f : ℕ) (x : List ℕ) → f ≡ 0 → specs.plain f x ≡ done x
+unfolding specs.plain
+plain-end f x e = ap (λ f. specs.plain f x) e
+
+pub foretold-on : {w : Bool} (f n : ℕ) (left beside ends' key : List ℕ) (o : Look) (k : Known) (m m' : Mind) (past past' : ℕ) (x x' : List ℕ) {s0 s1 : mirror.Spot} (v : ℕ) → n ≡ suc f →
+    k ≡ specs.know x left beside ends' key o → Goes w (specs.cell k past m) s0 s1 (v, past', m') → x' ≡ x ++ [ v ] →
+    Left w (specs.foretold n left beside ends' key o m past x) s0 (specs.foretold f left beside ends' key o m' past' x') s1
+unfolding specs.foretold
+foretold-on f n left beside ends' key o k m m' past past' x x' v e ek goes ex y u h =
+    fits (ap (λ n. specs.foretold n left beside ends' key o m past x) (sym e))
+      (then {f = λ (r : ℕ × ℕ × Mind). specs.foretold f left beside ends' key o r.2 r.1 (x ++ [ r.0 ])} (fits (ap (λ k. specs.cell k past m) ek) goes)
+        (fits (ap (specs.foretold f left beside ends' key o m' past') ex) h))
+
+pub foretold-end : (f : ℕ) (left beside ends' key : List ℕ) (o : Look) (m : Mind) (past : ℕ) (x : List ℕ) → f ≡ 0 → specs.foretold f left beside ends' key o m past x ≡ done x
+unfolding specs.foretold
+foretold-end f left beside ends' key o m past x e = ap (λ f. specs.foretold f left beside ends' key o m past x) e
+
+pub coded-plain : {w : Bool} (left beside ends' key : List ℕ) (o : Look) (n : ℕ) {s0 s1 s2 : mirror.Spot} (x : List ℕ) → Goes w (bit 2048) s0 s1 true → Goes w (specs.plain n []) s1 s2 x →
+    Goes w (specs.coded left beside ends' key o n) s0 s2 x
+unfolding specs.coded bind
+coded-plain left beside ends' key o n x goes next = then {f = λ b. cond b (specs.plain n []) (specs.foretold n left beside ends' key o specs.fresh 0 [])} goes next
+
+pub coded-foretold : {w : Bool} (left beside ends' key : List ℕ) (o : Look) (n : ℕ) {s0 s1 s2 : mirror.Spot} (x : List ℕ) → Goes w (bit 2048) s0 s1 false →
+    Goes w (specs.foretold n left beside ends' key o specs.fresh 0 []) s1 s2 x → Goes w (specs.coded left beside ends' key o n) s0 s2 x
+unfolding specs.coded bind
+coded-foretold left beside ends' key o n x goes next = then {f = λ b. cond b (specs.plain n []) (specs.foretold n left beside ends' key o specs.fresh 0 [])} goes next
+
+pub partner-asked : {w : Bool} (l : List Column) (keyed : Bool) {s0 s1 : mirror.Spot} (v r : ℕ) → keyed ≡ true → Goes w (choices.even 8 0) s0 s1 v → r ≡ specs.pointed l v → Goes w (specs.partner l keyed) s0 s1 r
+unfolding specs.partner
+partner-asked l keyed v r is goes e = if-so is (ends {f = specs.pointed l} goes (sym e))
+
+pub partner-none : {w : Bool} (l : List Column) (keyed : Bool) {s0 s1 : mirror.Spot} (r : ℕ) → keyed ≡ false → s1 ≡ s0 → r ≡ 0 → Goes w (specs.partner l keyed) s0 s1 r
+unfolding specs.partner
+partner-none l keyed r is same e = if-not is (still same (sym e))
+
+pub planed-on : {w : Bool} (f n : ℕ) (t : Way) (ends' : List ℕ) (p : Pass) (keyed : Bool) (i i' : ℕ) (planes planes' : List (List ℕ)) (left : ℕ) {s0 s1 s2 : mirror.Spot} (by : ℕ) (x : List ℕ) → n ≡ suc f →
+    Goes w (specs.partner t.columns keyed) s0 s1 by → Goes w (specs.shown planes ends' p by left t.built) s1 s2 x → planes' ≡ set planes i x → i' ≡ i + 1 →
+    Left w (specs.planed n t ends' p keyed i planes left) s0 (specs.planed f t ends' p keyed i' planes' i') s2
+unfolding specs.planed
+planed-on {w} f n t ends' p keyed i i' planes planes' left by x e one two ep ei y u h =
+    fits (ap (λ n. specs.planed n t ends' p keyed i planes left) (sym e))
+      (then {f = λ by. bind (specs.shown planes ends' p by left t.built) (λ x. specs.planed f t ends' p keyed (i + 1) (set planes i x) (i + 1))} one
+        (then {f = λ x. specs.planed f t ends' p keyed (i + 1) (set planes i x) (i + 1)} two
+          (fits (ap (λ i. specs.planed f t ends' p keyed i planes' i) ei ∙ ap (λ planes. specs.planed f t ends' p keyed (i + 1) planes (i + 1)) ep) h)))
+
+pub planed-end : (f : ℕ) (t : Way) (ends' : List ℕ) (p : Pass) (keyed : Bool) (i : ℕ) (planes : List (List ℕ)) (left : ℕ) → f ≡ 0 → specs.planed f t ends' p keyed i planes left ≡ done (left, planes)
+unfolding specs.planed
+planed-end f t ends' p keyed i planes left e = ap (λ f. specs.planed f t ends' p keyed i planes left) e
+
+pub others-due : {w : Bool} (f n : ℕ) (t : Way) (ends' : List ℕ) (p : Pass) (j j' : ℕ) (planes planes' : List (List ℕ)) (left left' : ℕ) {s0 s1 : mirror.Spot} → n ≡ suc f → specs.due t p j ≡ true →
+    Goes w (specs.column_of t ends' p (ltb 0 p.key) j planes left) s0 s1 (left', planes') → j' ≡ j + 1 → Left w (specs.others n t ends' p j planes left) s0 (specs.others f t ends' p j' planes' left') s1
+unfolding specs.others
+others-due f n t ends' p j j' planes planes' left left' e is goes ej y u h =
+    fits (ap (λ n. specs.others n t ends' p j planes left) (sym e))
+      (if-so is (then {f = λ (x : ℕ × List (List ℕ)). specs.others f t ends' p (j + 1) x.1 x.0} goes (fits (ap (λ j. specs.others f t ends' p j planes' left') ej) h)))
+
+pub others-not : {w : Bool} (f n : ℕ) (t : Way) (ends' : List ℕ) (p : Pass) (j j' : ℕ) (planes : List (List ℕ)) (left : ℕ) {s0 : mirror.Spot} → n ≡ suc f → specs.due t p j ≡ false → j' ≡ j + 1 →
+    Left w (specs.others n t ends' p j planes left) s0 (specs.others f t ends' p j' planes left) s0
+unfolding specs.others
+others-not f n t ends' p j j' planes left e is ej y u h =
+    fits (ap (λ n. specs.others n t ends' p j planes left) (sym e)) (if-not is (fits (ap (λ j. specs.others f t ends' p j planes left) ej) h))
+
+pub others-end : (f : ℕ) (t : Way) (ends' : List ℕ) (p : Pass) (j : ℕ) (planes : List (List ℕ)) (left : ℕ) → f ≡ 0 → specs.others f t ends' p j planes left ≡ done planes
+unfolding specs.others
+others-end f t ends' p j planes left e = ap (λ f. specs.others f t ends' p j planes left) e
+
+abbrev pub leads-so : Way → Pass → Bool
+leads-so t p = ltb 0 p.key && not (eqb (specs.num (specs.early t (p.key - 1))) (specs.num p.late))
+
+pub pass-led : {w : Bool} (t : Way) (ends' : List ℕ) (p : Pass) (planes planes' : List (List ℕ)) (left : ℕ) {s0 s1 : mirror.Spot} → leads-so t p ≡ true →
+    Goes w (specs.column_of t ends' p false (p.key - 1) planes 0) s0 s1 (left, planes') → Left w (specs.pass t ends' p planes) s0 (specs.others (length t.columns) t ends' p 0 planes' left) s1
+unfolding specs.pass
+pass-led t ends' p planes planes' left is goes y u h = if-so is (then {f = λ (x : ℕ × List (List ℕ)). specs.others (length t.columns) t ends' p 0 x.1 x.0} goes h)
+
+pub pass-not : {w : Bool} (t : Way) (ends' : List ℕ) (p : Pass) (planes : List (List ℕ)) {s0 : mirror.Spot} → leads-so t p ≡ false →
+    Left w (specs.pass t ends' p planes) s0 (specs.others (length t.columns) t ends' p 0 planes 0) s0
+unfolding specs.pass
+pass-not t ends' p planes is y u h = if-not is h
+
+pub turns : {w : Bool} {A : Type 0} {t u : Tree A} {s0 s1 : mirror.Spot} → t ≡ u → s0 ≡ s1 → Left w t s0 u s1
+turns {w} {A} {t} {u} {s0} {s1} e p s v g = fits (sym e) (subst (λ x. Goes w u x s v) (sym p) g)
+
+pub shown-by : {w : Bool} (planes : List (List ℕ)) (ends' : List ℕ) (p : Pass) (by left n : ℕ) {s0 s1 : mirror.Spot} (x : List ℕ) → ltb 0 by ≡ true →
+    Goes w (specs.coded (specs.plane planes (4 * (by - 1))) (specs.before planes left) ends' (specs.plane planes (4 * (p.key - 1))) (specs.looked true (ltb 0 left) p.lag) n) s0 s1 x → Goes w (specs.shown planes ends' p by left n) s0 s1 x
+unfolding specs.shown
+shown-by planes ends' p by left n x is goes = if-so is goes
+
+pub shown-alone : {w : Bool} (planes : List (List ℕ)) (ends' : List ℕ) (p : Pass) (by left n : ℕ) {s0 s1 : mirror.Spot} (x : List ℕ) → ltb 0 by ≡ false →
+    Goes w (specs.coded (specs.before planes left) [] ends' [] (specs.looked false false p.lag) n) s0 s1 x → Goes w (specs.shown planes ends' p by left n) s0 s1 x
+unfolding specs.shown
+shown-alone planes ends' p by left n x is goes = if-not is goes
+
+pub planes-are : {w : Bool} (t : Way) (l : Lists) (sums ends' : List ℕ) (a b : List (List ℕ)) (lag key named : ℕ) {s0 s1 s2 s3 s4 : mirror.Spot} → Goes w (specs.pass t [] specs.first (specs.empty (4 * length t.columns) [])) s0 s1 a →
+    Goes w (choices.even 10 0) s1 s2 lag → Goes w (choices.even 8 0) s2 s3 named → ends' ≡ specs.endings t.built t l a sums 0 [] → key ≡ specs.pointed t.columns named →
+    Goes w (specs.pass t ends' (specs.second lag key) a) s3 s4 b → Goes w (specs.planes t l sums) s0 s4 b
+unfolding specs.planes
+planes-are t l sums ends' a b lag key named one two three ee ek four =
+    then {f = λ (a : List (List ℕ)). bind (choices.even 10 0) (λ lag. bind (choices.even 8 0) (λ key. specs.pass t (specs.endings t.built t l a sums 0 []) (specs.second lag (specs.pointed t.columns key)) a))} one
+      (then {f = λ lag. bind (choices.even 8 0) (λ key. specs.pass t (specs.endings t.built t l a sums 0 []) (specs.second lag (specs.pointed t.columns key)) a)} two
+        (then {f = λ key. specs.pass t (specs.endings t.built t l a sums 0 []) (specs.second lag (specs.pointed t.columns key)) a} three
+          (fits (ap (λ e. specs.pass t e (specs.second lag key) a) ee ∙ ap (λ k. specs.pass t (specs.endings t.built t l a sums 0 []) (specs.second lag k) a) ek) four)))
