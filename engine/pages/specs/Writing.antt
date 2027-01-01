@@ -1,0 +1,785 @@
+-- The other way: `comes-back` says that data with pictures in it comes back from the data without them, some notes and the streams of their rows, whatever
+-- notes name them, and `notes-are-there` that there always are such notes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use and-both, some-same
+from Rattle.blocks.specs.Writing use after-put, value-put
+from Rattle.blocks.specs.Writing use put as put_number
+from Rattle.choices.specs use Tree, bind, decoded, done
+from Rattle.choices.specs.Writing use reach-bind, reach-done, stream-for
+from Rattle.fax.specs use pack
+from Rattle.fax.specs.Writing use pack-more
+from Rattle.fax.types use Way
+from Rattle.headers.specs use within
+from Rattle.headers.specs.Writing use within-put
+from Rattle.lists.specs use get
+from Rattle.pages.specs use again, all, and_more, at_most, begun, between, closed_up, dark, empty, most_rows, no_page, page, part, picked, put, put_some, refused, rest_of, restore, shown, some, table, whole, with_found, with_notes, with_said, with_size, with_table
+from Rattle.pages.specs.Notes use add, another, bad, chosen, drawn, moved, noted, noted_at, notes, nothing, numbers, place_of, sized, wide, with_last
+from Rattle.pages.specs.Saying use Rising, Sayable, Taken, notes-back, parts-rise, said_all
+from Rattle.pages.types use Cut, Woven, notes-Noted as Noted, notes-Page as Page, notes-Part as Part, notes-Said as Said
+from Rattle.points.specs use fresh, picture, repeat
+from Rattle.points.specs.Writing use Bytes, Ways, picture-ways, ways-bind, ways-false, ways-more, ways-to, ways-true
+from Rattle.points.types use Dots
+from Rattle.reading.specs use after, follow, taken
+from Rattle.reading.specs.Writing use put_stream, stream-back, taken-back
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-append_of_le, drop-drop, drop_left, get_or, get_or-append, get_or-append_right, get_or-drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length, take-suc, take_left
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the data
+
+-- A picture of h rows of w points. The kind says how it stands in the data: below 4 as its rows, below 8 with white for black, and else as a fax machine
+-- packs it, in one of eight ways. Or the picture that stood so many before.
+pub data Image : Type 0 where
+  new_one : (w h kind : ℕ) (rows : List ℕ) → Image
+  once_more : (back : ℕ) → Image
+
+-- Bytes that are none of a picture, and a picture, with its bytes in the data.
+pub record Stretch : Type 0 where
+  pub gap : List ℕ
+  pub image : Image
+  pub bytes : List ℕ
+
+abbrev pub joined : List Stretch → List ℕ → List ℕ
+joined [] tail = tail
+joined (s ∷ ss) tail = s.gap ++ (s.bytes ++ joined ss tail)
+
+-- What is left of it without the pictures.
+abbrev pub left_of : List Stretch → List ℕ → List ℕ
+left_of [] tail = tail
+left_of (s ∷ ss) tail = s.gap ++ left_of ss tail
+
+-- How they are named, the first gap beginning at place `took` of what is left.
+abbrev pub page_of : ℕ → Image → ℕ → Page
+page_of at (new_one w h kind rows) many = record { at = at; raw = 0; same = 0; w = w; h = h; kind = kind }
+page_of at (once_more back) many = record { at = at; raw = many; same = back; w = 0; h = 0; kind = 0 }
+
+abbrev pub pages_of : ℕ → List Stretch → List Page
+pages_of took [] = []
+pages_of took (s ∷ ss) = page_of (took + length s.gap) s.image (length s.bytes) ∷ pages_of (took + length s.gap) ss
+
+abbrev pub bytes_of : List Stretch → List (List ℕ)
+bytes_of [] = []
+bytes_of (s ∷ ss) = s.bytes ∷ bytes_of ss
+
+-- That an image has these bytes, where those are the pictures before it. For the kinds from 8 on that is what `pack` in the crate `fax` makes of its rows.
+abbrev pub Shows : List (List ℕ) → Image → List ℕ → Type 0
+Shows before (new_one w h kind rows) b =
+    (sized w h ≡ true) × (kind < 16) × Bytes rows × (length rows ≡ wide w * h) × (shown (page_of 0 (new_one w h kind rows) 0) rows (length b) ≡ Some b)
+Shows before (once_more back) b = (1 ≤ back) × (back ≤ length before) × (get_or before (length before - back) [] ≡ b)
+
+abbrev pub Fits : List (List ℕ) → List Stretch → Type 0
+Fits before [] = ⊤
+Fits before (s ∷ ss) = Shows before s.image s.bytes × Fits (before ++ [ s.bytes ]) ss
+
+-- ---- lists that grow byte by byte
+
+next-byte : (l : List ℕ) (from k : ℕ) → suc k ≤ length (drop from l) → take k (drop from l) ++ [ get l (from + k) ] ≡ take (suc k) (drop from l)
+next-byte l from k le = ap (λ x. take k (drop from l) ++ [ x ]) (sym (get_or-drop from l k 0)) ∙ sym (take-suc (drop from l) k 0 le)
+
+rest-is : (l : List ℕ) (from : ℕ) (out : List ℕ) (k : ℕ) → k ≤ length (drop from l) → rest_of l from out k ≡ out ++ take k (drop from l)
+unfolding rest_of
+rest-is l from out zero le = sym (append-nil out)
+rest-is l from out (suc k) le =
+    ap (λ x. x ++ [ get l (from + k) ]) (rest-is l from out k (omega le)) ∙ append_assoc out (take k (drop from l)) [ get l (from + k) ]
+      ∙ ap (λ x. out ++ x) (next-byte l from k le)
+
+some-is : (d : List ℕ) (from many k : ℕ) → length d < 18446744073709551616 → k ≤ length (drop from d) → some d from many k ≡ take k (drop from d)
+unfolding some
+some-is d from many zero small le = refl
+some-is d from many (suc k) small le =
+    let at : from + k < length d = omega (le, length-drop from d) in
+    ap (λ i. some d from many k ++ [ get d i ]) (mod-eq_of_lt (let e : from + k < 18446744073709551616 = omega (at, small) in e))
+      ∙ ap (λ x. x ++ [ get d (from + k) ]) (some-is d from many k small (omega le)) ∙ next-byte d from k le
+
+dark-length : (d : List ℕ) (k : ℕ) → length (dark d k) ≡ k
+unfolding dark
+dark-length d zero = refl
+dark-length d (suc k) = length-append (dark d k) [ 255 - get d k ] ∙ omega (dark-length d k)
+
+-- ---- the pictures that are there
+
+-- That `out` holds the bytes b at place `at`.
+Lies : List ℕ → ℕ → List ℕ → Type 0
+Lies out at b = (at + length b ≤ length out) × (take (length b) (drop at out) ≡ b)
+
+lies-on : (out more : List ℕ) (at : ℕ) (b : List ℕ) → Lies out at b → Lies (out ++ more) at b
+unfolding Lies
+lies-on out more at b h =
+    (omega (h.0, length-append out more),
+      ap (take (length b)) (drop-append_of_le at out more (omega h.0)) ∙ take-append_of_le (length b) (drop at out) more (omega (h.0, length-drop at out)) ∙ h.1)
+
+lies-last : (out b : List ℕ) → Lies (out ++ b) (length out) b
+unfolding Lies
+lies-last out b = (omega (length-append out b), ap (take (length b)) (drop_left out b) ∙ take-length b)
+
+-- That w knows where each of these pictures is, and has refused none.
+record Kept (w : Woven) (bs : List (List ℕ)) : Type 0 where
+  fine : w.fine ≡ true
+  begins : length w.begins ≡ length bs
+  sizes : length w.sizes ≡ length bs
+  size : (i : ℕ) → i < length bs → get w.sizes i ≡ length (get_or bs i [])
+  there : (i : ℕ) → i < length bs → Lies w.out (get w.begins i) (get_or bs i [])
+
+kept-between : (w : Woven) (bs : List (List ℕ)) (l gap more : List ℕ) → Kept w bs → drop w.took l ≡ gap ++ more →
+    let v = between w l (w.took + length gap) in Kept v bs × (v.out ≡ w.out ++ gap) × (v.took ≡ w.took + length gap) × (v.done ≡ w.done)
+unfolding between
+kept-between w bs l gap more h at =
+    let n = length gap in
+    let some : w.took + n - w.took ≡ n = omega in
+    let out : rest_of l w.took w.out (w.took + n - w.took) ≡ w.out ++ gap =
+          ap (rest_of l w.took w.out) some ∙ rest-is l w.took w.out n (omega (ap length at, length-append gap more)) ∙ ap (λ x. w.out ++ take n x) at ∙ ap (λ x. w.out ++ x) (take_left gap more) in
+    ( record {
+        fine = h.fine;
+        begins = h.begins;
+        sizes = h.sizes;
+        size = h.size;
+        there = λ i lt. subst (λ out. Lies out (get w.begins i) (get_or bs i [])) (sym out) (lies-on w.out gap (get w.begins i) (get_or bs i []) (h.there i lt));
+      }
+    , out
+    , at_end (ltb w.took (w.took + n)) refl
+    , refl )
+  where
+    at_end : (b : Bool) → ltb w.took (w.took + length gap) ≡ b → cond b (w.took + length gap) w.took ≡ w.took + length gap
+    at_end true e = refl
+    at_end false e = omega ((ltb-eq-false_iff w.took (w.took + length gap)).0 e)
+
+kept-put : (w : Woven) (bs : List (List ℕ)) (b : List ℕ) → Kept w bs → Kept (put w b) (bs ++ [ b ])
+unfolding put
+kept-put w bs b h =
+    record {
+      fine = h.fine;
+      begins = omega (h.begins, length-append w.begins [ length w.out ], length-append bs [ b ]);
+      sizes = omega (h.sizes, length-append w.sizes [ length b ], length-append bs [ b ]);
+      size = λ i lt. size i (before i lt);
+      there = λ i lt. there i (before i lt);
+    }
+  where
+    before : (i : ℕ) → i < length (bs ++ [ b ]) → (i < length bs) ⊎ (i ≡ length bs)
+    before i lt = omega (lt, length-append bs [ b ])
+    last : {A : Type 0} (l : List A) (x d : A) (i : ℕ) → i ≡ length l → get_or (l ++ [ x ]) i d ≡ x
+    last l x d i e = get_or-append_right l [ x ] d i (omega e) ∙ ap (λ i. get_or [ x ] i d) (let z : i - length l ≡ 0 = omega e in z)
+    size : (i : ℕ) → (i < length bs) ⊎ (i ≡ length bs) → get (w.sizes ++ [ length b ]) i ≡ length (get_or (bs ++ [ b ]) i [])
+    size i (inl lt) = get_or-append w.sizes [ length b ] 0 i (omega (lt, h.sizes)) ∙ h.size i lt ∙ ap length (sym (get_or-append bs [ b ] [] i lt))
+    size i (inr e) = last w.sizes (length b) 0 i (omega (e, h.sizes)) ∙ ap length (sym (last bs b [] i e))
+    there : (i : ℕ) → (i < length bs) ⊎ (i ≡ length bs) → Lies (w.out ++ b) (get (w.begins ++ [ length w.out ]) i) (get_or (bs ++ [ b ]) i [])
+    there i (inl lt) =
+        subst (λ at. Lies (w.out ++ b) at (get_or (bs ++ [ b ]) i [])) (sym (get_or-append w.begins [ length w.out ] 0 i (omega (lt, h.begins))))
+          (subst (Lies (w.out ++ b) (get w.begins i)) (sym (get_or-append bs [ b ] [] i lt)) (lies-on w.out b (get w.begins i) (get_or bs i []) (h.there i lt)))
+    there i (inr e) =
+        subst (λ at. Lies (w.out ++ b) at (get_or (bs ++ [ b ]) i [])) (sym (last w.begins (length w.out) 0 i (omega (e, h.begins))))
+          (subst (Lies (w.out ++ b) (length w.out)) (sym (last bs b [] i e)) (lies-last w.out b))
+
+-- ---- one more picture
+
+shown-length : (p : Page) (d b : List ℕ) (most : ℕ) → p.kind < 8 → shown p d most ≡ Some b → length b ≡ length d
+unfolding shown
+shown-length p d b most low e = go (ltb p.kind 4) (ltb p.kind 8) ((ltb-eq-true_iff p.kind 8).1 low) e
+  where
+    way : Way
+    way = record { ahead = leb 12 p.kind; bare = eqb (p.kind % 2) 1; loose = leb 2 (p.kind % 4) }
+    go : (as_is turned : Bool) → turned ≡ true → cond as_is (Some d) (cond turned (Some (dark d (length d))) (pack d p.w p.h way most)) ≡ Some b → length b ≡ length d
+    go true turned t e = ap length (sym (some-same d b e))
+    go false true t e = ap length (sym (some-same (dark d (length d)) b e)) ∙ dark-length d (length d)
+    go false false t e = absurd (cc t)
+
+shown-more : (at raw same w h kind m more : ℕ) (rows b : List ℕ) → m ≤ more → shown (page_of 0 (new_one w h kind rows) 0) rows m ≡ Some b →
+    shown (record { at = at; raw = raw; same = same; w = w; h = h; kind = kind }) rows more ≡ Some b
+unfolding shown
+shown-more at raw same w h kind m more rows b le e = go (ltb kind 4) (ltb kind 8) e
+  where
+    way : Way
+    way = record { ahead = leb 12 kind; bare = eqb (kind % 2) 1; loose = leb 2 (kind % 4) }
+    go : (as_is turned : Bool) → cond as_is (Some rows) (cond turned (Some (dark rows (length rows))) (pack rows w h way m)) ≡ Some b →
+        cond as_is (Some rows) (cond turned (Some (dark rows (length rows))) (pack rows w h way more)) ≡ Some b
+    go true turned e = e
+    go false true e = e
+    go false false e = pack-more rows w h way m more b le e
+
+again-is : (w : Woven) (bs : List (List ℕ)) (at back most : ℕ) (b : List ℕ) → Kept w bs → Shows bs (once_more back) b → length b ≤ most → length w.out < 18446744073709551616 →
+    again w (page_of at (once_more back) (length b)) most ≡ put w b
+unfolding again Lies
+again-is w bs at back most b h good room small =
+    let i = length w.begins - back in
+    let lt : i < length bs = omega (h.begins, good.0, good.1) in
+    let is : get_or bs i [] ≡ b = ap (λ n. get_or bs (n - back) []) h.begins ∙ good.2 in
+    let many : get w.sizes i ≡ length b = h.size i lt ∙ ap length is in
+    let there : Lies w.out (get w.begins i) b = subst (Lies w.out (get w.begins i)) is (h.there i lt) in
+    let bytes : some w.out (get w.begins i) (get w.sizes i) (get w.sizes i) ≡ b =
+          ap (λ n. some w.out (get w.begins i) n n) many
+            ∙ some-is w.out (get w.begins i) (length b) (length b) small (omega (there.0, length-drop (get w.begins i) w.out)) ∙ there.1 in
+    ap (λ n. cond (not (eqb n (length b)) || ltb most (length b)) (refused w) (put w (some w.out (get w.begins i) (get w.sizes i) (get w.sizes i)))) many
+      ∙ ap (λ c. cond (not c || ltb most (length b)) (refused w) (put w (some w.out (get w.begins i) (get w.sizes i) (get w.sizes i)))) ((eqb-eq-true_iff (length b) (length b)).1 refl)
+      ∙ ap (λ c. cond c (refused w) (put w (some w.out (get w.begins i) (get w.sizes i) (get w.sizes i)))) ((ltb-eq-false_iff most (length b)).1 room)
+      ∙ ap (put w) bytes
+
+-- How many answers it takes: at most 9 for each byte of its rows and one for each row.
+abbrev pub cost : Image → ℕ
+cost (new_one w h kind rows) = h + 9 * length rows
+cost (once_more back) = 0
+
+page-ways : (l gap more : List ℕ) (raw : ℕ) (x : Image) (b : List ℕ) (w : Woven) (bs : List (List ℕ)) (q : Dots) → Kept w bs → drop w.took l ≡ gap ++ more → Shows bs x b →
+    w.done + length b ≤ raw → length w.out + length gap < 18446744073709551616 →
+    Ways (cost x) (page l raw (page_of (w.took + length gap) x (length b)) (w, q)) (put (between w l (w.took + length gap)) b)
+unfolding page
+page-ways l gap more raw (once_more back) b w bs q h at good room small =
+    let v = between w l (w.took + length gap) in
+    let k = kept-between w bs l gap more h at in
+    let p = page_of (w.took + length gap) (once_more back) (length b) in
+    let same : again v p (raw - w.done) ≡ put v b = again-is v bs (w.took + length gap) back (raw - w.done) b k.0 good (omega room) (omega (ap length k.1, length-append w.out gap, small)) in
+    let most = raw - w.done in
+    ways-true 0 w.fine _ (done (w, q)) (put v b) h.fine
+      (ways-true 0 (ltb 0 back) (done (again v p most, q)) _ (put v b) ((ltb-eq-true_iff 0 back).1 (omega good.0)) (ways-to 0 (done (again v p most, q)) (again v p most) (put v b) same (q, reach-done 0 (again v p most, q))))
+page-ways l gap more raw (new_one w' h' kind rows) b w bs q h at good room small =
+    let v = between w l (w.took + length gap) in
+    let p = page_of (w.took + length gap) (new_one w' h' kind rows) (length b) in
+    let most = raw - w.done in
+    let then = λ (d : List ℕ × Dots). done (put_some v (shown p d.0 most), d.1) in
+    let is : put_some v (shown p rows most) ≡ put v b = ap (put_some v) (shown-more (w.took + length gap) 0 0 w' h' kind (length b) most rows b (omega room) good.4) in
+    ways-true (h' + 9 * length rows) w.fine _ (done (w, q)) (put v b) h.fine
+      (ways-false (h' + 9 * length rows) (ltb kind 8 && ltb most (wide w' * h')) (done (refused v, q)) (bind (picture (wide w') h' q) then) (put v b) (fits (ltb kind 8) refl)
+        (ways-more (h' + 9 * length rows + 0) (h' + 9 * length rows) (bind (picture (wide w') h' q) then) (put v b) omega
+          (ways-bind (h' + 9 * length rows) 0 (picture (wide w') h' q) then rows (put v b) (picture-ways (wide w') h' rows q good.2 good.3)
+            (λ q. ways-to 0 (then (rows, q)) (put_some v (shown p rows most)) (put v b) is (q, reach-done 0 (put_some v (shown p rows most), q))))))
+  where
+    fits : (c : Bool) → ltb kind 8 ≡ c → (c && ltb (raw - w.done) (wide w' * h')) ≡ false
+    fits true e =
+        let long = shown-length (page_of 0 (new_one w' h' kind rows) 0) rows b (length b) ((ltb-eq-true_iff kind 8).0 e) good.4 in
+        (ltb-eq-false_iff (raw - w.done) (wide w' * h')).1 (omega (long, good.3, room))
+    fits false e = refl
+
+-- ---- some pictures, one after the other
+
+abbrev pub total : List Stretch → ℕ
+total [] = 0
+total (s ∷ ss) = length s.bytes + total ss
+
+abbrev pub costs : List Stretch → ℕ
+costs [] = 0
+costs (s ∷ ss) = cost s.image + costs ss
+
+-- How far w is, after the pictures bs and before those of ss, if all of it is to be the data d.
+record Stands (l tail d : List ℕ) (w : Woven) (bs : List (List ℕ)) (ss : List Stretch) : Type 0 where
+  kept : Kept w bs
+  rest : drop w.took l ≡ left_of ss tail
+  all : w.out ++ joined ss tail ≡ d
+
+onto : Woven → List ℕ → Stretch → Woven
+onto w l s = put (between w l (w.took + length s.gap)) s.bytes
+
+stands-on : (l tail d : List ℕ) (w : Woven) (bs : List (List ℕ)) (s : Stretch) (ss : List Stretch) → w.done + length s.bytes < 18446744073709551616 → Stands l tail d w bs (s ∷ ss) →
+    Stands l tail d (onto w l s) (bs ++ [ s.bytes ]) ss × ((onto w l s).done ≡ w.done + length s.bytes) × ((onto w l s).took ≡ w.took + length s.gap)
+unfolding onto put
+stands-on l tail d w bs s ss small h =
+    let v = between w l (w.took + length s.gap) in
+    let k = kept-between w bs l s.gap (left_of ss tail) h.kept h.rest in
+    let sum : v.done + length s.bytes ≡ w.done + length s.bytes = ap (λ n. n + length s.bytes) k.3 in
+    ( record {
+        kept = kept-put v bs s.bytes k.0;
+        rest =
+          ap (λ n. drop n l) k.2 ∙ sym (drop-drop (length s.gap) w.took l) ∙ ap (drop (length s.gap)) h.rest ∙ drop_left s.gap (left_of ss tail);
+        all =
+          ap (λ x. (x ++ s.bytes) ++ joined ss tail) k.1 ∙ append_assoc (w.out ++ s.gap) s.bytes (joined ss tail) ∙ append_assoc w.out s.gap (s.bytes ++ joined ss tail) ∙ h.all;
+      }
+    , ap (λ c. cond c (v.done + length s.bytes) 18446744073709551615) ((ltb-eq-true_iff (v.done + length s.bytes) 18446744073709551616).1 (omega (sum, small))) ∙ sum
+    , k.2 )
+
+picked-is : (ps rest : List Page) (i : ℕ) (p : Page) → drop i ps ≡ p ∷ rest → p.w < 65536 → picked ps i ≡ p
+unfolding picked
+picked-is ps rest i p e small =
+    let is : get_or ps i no_page ≡ p = ap (λ n. get_or ps n no_page) (let e : i ≡ i + 0 = omega in e) ∙ sym (get_or-drop i ps 0 no_page) ∙ ap (λ l. get_or l 0 no_page) e in
+    ap (λ (p : Page). cond (ltb p.w 65536) p no_page) is ∙ ap (λ c. cond c p no_page) ((ltb-eq-true_iff p.w 65536).1 small)
+
+sized-is : (w h : ℕ) → sized w h ≡ true → (0 < w) × (w < 65536) × (0 < h) × (wide w * h ≤ 67108864)
+unfolding sized
+sized-is w h e =
+    let a = and-both _ _ e in
+    let b = and-both _ _ a.1 in
+    let c = and-both _ _ b.1 in ((ltb-eq-true_iff 0 w).0 a.0, (ltb-eq-true_iff w 65536).0 b.0, (ltb-eq-true_iff 0 h).0 c.0, (leb-eq-true_iff (wide w * h) 67108864).0 c.1)
+
+narrow : (bs : List (List ℕ)) (x : Image) (b : List ℕ) (at many : ℕ) → Shows bs x b → (page_of at x many).w < 65536
+narrow bs (new_one w h kind rows) b at many good = (sized-is w h good.0).1
+narrow bs (once_more back) b at many good = omega
+
+-- What some answers make of the next pictures, ss, before those of `more`.
+record Run (l tail d : List ℕ) (ps : List Page) (raw i : ℕ) (w : Woven) (q : Dots) (bs : List (List ℕ)) (ss more : List Stretch) : Type 0 where
+  new : Woven
+  ways : Ways (costs ss) (repeat (λ i. page l raw (picked ps i)) (length ss) i (w, q)) new
+  stands : Stands l tail d new (bs ++ bytes_of ss) more
+  done : new.done ≡ w.done + total ss
+  pages : drop (i + length ss) ps ≡ pages_of new.took more
+  fits : Fits (bs ++ bytes_of ss) more
+
+run-ways : (l tail d : List ℕ) (ps : List Page) (raw i : ℕ) (w : Woven) (q : Dots) (bs : List (List ℕ)) (ss more : List Stretch) → length d < 18446744073709551616 → raw < 18446744073709551616 →
+    Stands l tail d w bs (ss ++ more) → Fits bs (ss ++ more) → drop i ps ≡ pages_of w.took (ss ++ more) → w.done + total ss ≤ raw → Run l tail d ps raw i w q bs ss more
+unfolding repeat onto
+run-ways l tail d ps raw i w q bs [] more small few h fit at room =
+    let same : bs ≡ bs ++ [] = sym (append-nil bs) in
+    record {
+      new = w;
+      ways = (q, reach-done 0 (w, q));
+      stands = subst (λ bs. Stands l tail d w bs more) same h;
+      done = omega;
+      pages = ap (λ i. drop i ps) (let e : i + 0 ≡ i = omega in e) ∙ at;
+      fits = subst (λ bs. Fits bs more) same fit;
+    }
+run-ways l tail d ps raw i w q bs (s ∷ ss) more small few h fit at room =
+    let step : ℕ → Woven × Dots → Tree (Woven × Dots) = λ i. page l raw (picked ps i) in
+    let bs' = bs ++ [ s.bytes ] in
+    let p = page_of (w.took + length s.gap) s.image (length s.bytes) in
+    let later = pages_of (w.took + length s.gap) (ss ++ more) in
+    let is : picked ps i ≡ p = picked-is ps later i p at (narrow bs s.image s.bytes (w.took + length s.gap) (length s.bytes) fit.0) in
+    let so = stands-on l tail d w bs s (ss ++ more) (omega (room, few)) h in
+    let next = onto w l s in
+    let long : length w.out + length s.gap ≤ length d =
+          omega (ap length h.all, length-append w.out (s.gap ++ (s.bytes ++ joined (ss ++ more) tail)), length-append s.gap (s.bytes ++ joined (ss ++ more) tail)) in
+    let first : Ways (cost s.image) (step i (w, q)) next =
+          subst (λ p. Ways (cost s.image) (page l raw p (w, q)) next) (sym is) (page-ways l s.gap (left_of (ss ++ more) tail) raw s.image s.bytes w bs q h.kept h.rest fit.0 (omega room) (omega (long, small))) in
+    let behind : drop (suc i) ps ≡ pages_of next.took (ss ++ more) =
+          ap (λ i. drop i ps) (let e : suc i ≡ i + 1 = omega in e) ∙ sym (drop-drop 1 i ps) ∙ ap (drop 1) at ∙ ap (λ t. pages_of t (ss ++ more)) (sym so.2) in
+    let r = run-ways l tail d ps raw (suc i) next first.0 bs' ss more small few so.0 fit.1 behind (omega (so.1, room)) in
+    let same : bs' ++ bytes_of ss ≡ bs ++ (s.bytes ∷ bytes_of ss) = append_assoc bs [ s.bytes ] (bytes_of ss) in
+    record {
+      new = r.new;
+      ways = (r.ways.0, reach-bind (cost s.image) (costs ss) (step i (w, q)) (repeat step (length ss) (suc i)) (next, first.0) (r.new, r.ways.0) first.1 r.ways.1);
+      stands = subst (λ bs. Stands l tail d r.new bs more) same r.stands;
+      done = omega (r.done, so.1);
+      pages = ap (λ i. drop i ps) (let e : i + suc (length ss) ≡ suc i + length ss = omega in e) ∙ r.pages;
+      fits = subst (λ bs. Fits bs more) same r.fits;
+    }
+
+-- ---- all of them, in parts
+
+total-append : (a b : List Stretch) → total (a ++ b) ≡ total a + total b
+total-append [] b = omega
+total-append (s ∷ a) b = omega (total-append a b)
+
+costs-append : (a b : List Stretch) → costs (a ++ b) ≡ costs a + costs b
+costs-append [] b = omega
+costs-append (s ∷ a) b = omega (costs-append a b)
+
+rising-most : (ps : List Part) (from n : ℕ) → Rising from ps n → from ≤ n
+rising-most [] from n h = omega h
+rising-most (p ∷ ps) from n h = omega (h.0, rising-most ps p.end n h.1)
+
+abbrev pub parts_of : List Cut → List Part
+parts_of [] = []
+parts_of (c ∷ cs) = c.part ∷ parts_of cs
+
+abbrev pub raws : List Cut → ℕ
+raws [] = 0
+raws (c ∷ cs) = c.raw + raws cs
+
+abbrev pub Short : List Cut → Type 0
+Short [] = ⊤
+Short (c ∷ cs) = (c.raw < 18446744073709551616) × (c.size < 18446744073709551616) × Short cs
+
+-- What stands about the parts in front of them.
+unfoldable pub put_table : List Cut → List ℕ
+put_table [] = []
+put_table (c ∷ cs) = put_number c.raw ++ (put_number c.size ++ put_table cs)
+
+table-back : (cs : List Cut) (most : ℕ) (before : List Cut) (r : List ℕ) → Short cs → raws cs ≡ most → table (parts_of cs) most before (put_table cs ++ r) ≡ Some (before ++ cs, r)
+unfolding table put_table
+table-back [] most before r few sum =
+    ap (λ c. cond c None (Some (before, r))) ((ltb-eq-false_iff 0 most).1 (omega sum)) ∙ ap (λ b. Some (b, r)) (sym (append-nil before))
+table-back (c ∷ cs) most before r few sum =
+    let ps = parts_of cs in
+    let t = put_table cs in
+    let l = put_number c.size ++ (t ++ r) in
+    let assoc : (put_number c.raw ++ (put_number c.size ++ t)) ++ r ≡ put_number c.raw ++ l = append_assoc (put_number c.raw) (put_number c.size ++ t) r ∙ ap (λ x. put_number c.raw ++ x) (append_assoc (put_number c.size) t r) in
+    let last : most - c.raw ≡ raws cs = omega sum in
+    ap (λ x. follow (within 0 most x) (with_size ps (table ps) c.part most before)) assoc
+      ∙ ap (λ x. follow x (with_size ps (table ps) c.part most before)) (within-put 0 most c.raw l omega (omega sum) few.0)
+      ∙ ap (λ n. table ps (most - c.raw) (before ++ [ record { part = c.part; raw = c.raw; size = n } ]) (after l)) (value-put c.size (t ++ r) few.1)
+      ∙ ap (table ps (most - c.raw) (before ++ [ c ])) (after-put c.size (t ++ r) few.1)
+      ∙ table-back cs (most - c.raw) (before ++ [ c ]) r few.2 (sym last)
+      ∙ ap (λ b. Some (b, r)) (append_assoc before [ c ] cs)
+
+-- Streams that hold the pictures of ss, in these parts, and what stands about them.
+record Laid (l tail d : List ℕ) (ps : List Page) (parts : List Part) (from : ℕ) (w : Woven) (ss : List Stretch) : Type 0 where
+  cuts : List Cut
+  streams : List ℕ
+  new : Woven
+  bs : List (List ℕ)
+  names : parts_of cuts ≡ parts
+  sum : raws cuts ≡ total ss
+  short : Short cuts
+  back : (r : List ℕ) → all ps cuts l from w (streams ++ r) ≡ Some (new, r)
+  stands : Stands l tail d new bs []
+
+begun-stands : (l tail d : List ℕ) (w : Woven) (bs : List (List ℕ)) (ss : List Stretch) → Stands l tail d w bs ss → Stands l tail d (begun w) bs ss
+begun-stands l tail d w bs ss h =
+    record {
+      kept = record { fine = h.kept.fine; begins = h.kept.begins; sizes = h.kept.sizes; size = h.kept.size; there = h.kept.there };
+      rest = h.rest;
+      all = h.all;
+    }
+
+part-back : (s : List ℕ) (ps : List Page) (from k : ℕ) (c : Cut) (l : List ℕ) (w new : Woven) (q : Dots) → k ≡ c.part.end - from →
+    decoded (repeat (λ i. page l c.raw (picked ps i)) k from (begun w, fresh c.part.rows)) s ≡ Some (new, q) → new.fine ≡ true → new.done ≡ c.raw → part s ps from c l w ≡ Some new
+unfolding part
+part-back s ps from k c l w new q many e fine done_ =
+    ap (λ k. whole c.raw (decoded (repeat (λ i. page l c.raw (picked ps i)) k from (begun w, fresh c.part.rows)) s)) (sym many) ∙ ap (whole c.raw) e
+      ∙ ap (λ b. cond (b && eqb new.done c.raw) (Some new) None) fine ∙ ap (λ b. cond b (Some new) None) ((eqb-eq-true_iff new.done c.raw).1 done_)
+
+all-back : (ps : List Page) (c : Cut) (cs : List Cut) (l : List ℕ) (from : ℕ) (w one new : Woven) (s streams r : List ℕ) → c.size ≡ length s → part s ps from c l w ≡ Some one →
+    all ps cs l c.part.end one (streams ++ r) ≡ Some (new, r) → all ps (c ∷ cs) l from w ((s ++ streams) ++ r) ≡ Some (new, r)
+unfolding all
+all-back ps c cs l from w one new s streams r size this others =
+    let then : List ℕ × List ℕ → Option (Woven × List ℕ) = λ d. and_more (λ w. all ps cs l c.part.end w d.1) (part d.0 ps from c l w) in
+    ap (λ x. follow (taken c.size x) then) (append_assoc s streams r) ∙ ap (λ x. follow x then) (taken-back s (streams ++ r) c.size size)
+      ∙ ap (and_more (λ w. all ps cs l c.part.end w (streams ++ r))) this ∙ others
+
+laid-ways : (l tail d : List ℕ) (ps : List Page) (parts : List Part) (from n : ℕ) (w : Woven) (bs : List (List ℕ)) (ss : List Stretch) → length d < 18446744073709551616 →
+    total ss < 18446744073709551616 → costs ss < 1152921504606846976 → Rising from parts n → from + length ss ≡ n → Stands l tail d w bs ss → Fits bs ss → drop from ps ≡ pages_of w.took ss →
+    Laid l tail d ps parts from w ss
+unfolding all
+laid-ways l tail d ps [] from n w bs (s ∷ ss) small few cheap rise long h fit at = absurd (omega (rise, long))
+laid-ways l tail d ps [] from n w bs [] small few cheap rise long h fit at =
+    record { cuts = []; streams = []; new = w; bs = bs; names = refl; sum = refl; short = tt; back = λ r. refl; stands = h }
+laid-ways l tail d ps (p ∷ parts) from n w bs ss small few cheap rise long h fit at =
+    let k = p.end - from in
+    let a = take k ss in
+    let b = drop k ss in
+    let both : a ++ b ≡ ss = take-append-drop k ss in
+    let most : p.end ≤ n = rising-most parts p.end n rise.1 in
+    let la : length a ≡ k = length-take_of_le k ss (omega (most, long)) in
+    let lb : length b ≡ n - p.end = length-drop k ss ∙ omega (long, rise.0) in
+    let ta : total a + total b ≡ total ss = sym (total-append a b) ∙ ap total both in
+    let ca : costs a + costs b ≡ costs ss = sym (costs-append a b) ∙ ap costs both in
+    let raw = total a in
+    let q = fresh p.rows in
+    let h' : Stands l tail d (begun w) bs (a ++ b) = subst (Stands l tail d (begun w) bs) (sym both) (begun-stands l tail d w bs ss h) in
+    let run = run-ways l tail d ps raw from (begun w) q bs a b small (omega (ta, few)) h' (subst (Fits bs) (sym both) fit) (at ∙ ap (pages_of w.took) (sym both)) omega in
+    let step : ℕ → Woven × Dots → Tree (Woven × Dots) = λ i. page l raw (picked ps i) in
+    let s = stream-for (costs a) (repeat step (length a) from (begun w, q)) (run.new, run.ways.0) run.ways.1 in
+    let c : Cut = record { part = p; raw = raw; size = length s.0 } in
+    let one : part s.0 ps from c l w ≡ Some run.new =
+          part-back s.0 ps from (length a) c l w run.new run.ways.0 la s.1 run.stands.kept.fine (run.done ∙ omega) in
+    let next = laid-ways l tail d ps parts p.end n run.new (bs ++ bytes_of a) b small (omega (ta, few)) (omega (ca, cheap)) rise.1 (omega (lb, most)) run.stands run.fits
+          (ap (λ i. drop i ps) (let e : p.end ≡ from + length a = omega (la, rise.0) in e) ∙ run.pages) in
+    record {
+      cuts = c ∷ next.cuts;
+      streams = s.0 ++ next.streams;
+      new = next.new;
+      bs = next.bs;
+      names = ap (λ ps. p ∷ ps) next.names;
+      sum = omega (next.sum, ta);
+      short = (omega (ta, few), omega (s.2, ca, cheap), next.short);
+      back = λ r. all-back ps c next.cuts l from w run.new next.new s.0 next.streams r refl one (next.back r);
+      stands = next.stands;
+    }
+
+-- ---- the whole of it
+
+abbrev pub rows_in : Image → ℕ
+rows_in (new_one w h kind rows) = length rows
+rows_in (once_more back) = 0
+
+-- How many bytes the rows of all pictures have together.
+abbrev pub all_rows : List Stretch → ℕ
+all_rows [] = 0
+all_rows (s ∷ ss) = rows_in s.image + all_rows ss
+
+row-some : (w : ℕ) → 0 < w → 1 ≤ wide w
+unfolding wide
+row-some w lt = omega lt
+
+no-less : (k h : ℕ) → 1 ≤ k → h ≤ k * h
+no-less zero h some = absurd omega
+no-less (suc k) h some = omega
+
+-- No row is empty.
+costs-few : (before : List (List ℕ)) (ss : List Stretch) → Fits before ss → costs ss ≤ 10 * all_rows ss
+costs-few before [] h = omega
+costs-few before (s ∷ ss) h = omega (one s.image h.0, costs-few (before ++ [ s.bytes ]) ss h.1)
+  where
+    one : (x : Image) → Shows before x s.bytes → cost x ≤ 10 * rows_in x
+    one (new_one w h kind rows) g = omega (g.3, no-less (wide w) h (row-some w (sized-is w h g.0).0))
+    one (once_more back) g = omega
+
+pub total-few : (ss : List Stretch) (tail : List ℕ) → length (joined ss tail) ≡ total ss + length (left_of ss tail)
+total-few [] tail = omega
+total-few (s ∷ ss) tail =
+    omega (total-few ss tail, length-append s.gap (s.bytes ++ joined ss tail), length-append s.bytes (joined ss tail), length-append s.gap (left_of ss tail))
+
+kept-empty : Kept empty []
+kept-empty = record { fine = refl; begins = refl; sizes = refl; size = λ i lt. absurd omega; there = λ i lt. absurd omega }
+
+-- What is after the last picture comes back too.
+closed-back : (l tail d : List ℕ) (w : Woven) (bs : List (List ℕ)) (r : List ℕ) → Stands l tail d w bs [] → closed_up l (length d) (w, r) ≡ Some (d, r)
+unfolding between
+closed-back l tail d w bs r h =
+    let k = length l - w.took in
+    let many : k ≡ length tail = sym (length-drop w.took l) ∙ ap length h.rest in
+    let is : rest_of l w.took w.out k ≡ d =
+          rest-is l w.took w.out k (omega (length-drop w.took l)) ∙ ap (λ x. w.out ++ take k x) h.rest ∙ ap (λ k. w.out ++ take k tail) many ∙ ap (λ x. w.out ++ x) (take-length tail) ∙ h.all in
+    ap (λ (x : List ℕ). let y : Option (List ℕ × List ℕ) = cond (eqb (length x) (length d)) (Some (x, r)) None in y) is
+      ∙ ap (λ c. let y : Option (List ℕ × List ℕ) = cond c (Some (d, r)) None in y) ((eqb-eq-true_iff (length d) (length d)).1 refl)
+
+no-back : (ss : List Stretch) (tail : List ℕ) → Stands (left_of ss tail) tail (joined ss tail) empty [] ss
+no-back ss tail = record { kept = kept-empty; rest = refl; all = refl }
+
+-- What the parts are, once more: those of the notes, one after the other up to the last picture.
+abbrev pub told : List Stretch → List ℕ → List Said → Noted
+told ss tail xs = said_all (left_of ss tail) (most_rows (length (joined ss tail))) nothing xs
+
+-- That these notes, one for each picture, name the pictures and their places. Any that do will do: the number of a place may be told as a distance or by
+-- what stands before it, and a width as a number or by where the text before the picture has it.
+abbrev pub Names : List Stretch → List ℕ → List Said → Type 0
+Names ss tail xs = (length xs ≡ length ss) × Taken (left_of ss tail) (most_rows (length (joined ss tail))) nothing xs × ((told ss tail xs).pages ≡ pages_of 0 ss)
+
+pages-many : (took : ℕ) (ss : List Stretch) → length (pages_of took ss) ≡ length ss
+pages-many took [] = refl
+pages-many took (s ∷ ss) = omega (pages-many (took + length s.gap) ss)
+
+-- What the reader does with all that, one step after the other.
+steps-back : (l tail d s : List ℕ) (ss : List Stretch) (found : ℕ) (t : Noted) (laid : Laid l tail d t.pages t.parts 0 empty ss) (r : List ℕ) → 1 ≤ found → found ≤ at_most (length d) →
+    length d ≤ 4294967296 → length s < 18446744073709551616 → notes s l found (most_rows (length d)) ≡ Some t → length d ≡ total ss + length l →
+    restore l (length d) ((put_number found ++ (put_stream s ++ (put_table laid.cuts ++ laid.streams))) ++ r) ≡ Some (d, r)
+unfolding restore
+steps-back l tail d s ss found t laid r some few small short said long =
+    let n = length d in
+    let front = put_table laid.cuts in
+    let rest = front ++ (laid.streams ++ r) in
+    let apart : (put_number found ++ (put_stream s ++ (front ++ laid.streams))) ++ r ≡ put_number found ++ (put_stream s ++ rest) =
+          append_assoc (put_number found) (put_stream s ++ (front ++ laid.streams)) r
+            ∙ ap (λ x. put_number found ++ x) (append_assoc (put_stream s) (front ++ laid.streams) r ∙ ap (λ x. put_stream s ++ x) (append_assoc front laid.streams r)) in
+    let back : Option (List Cut × List ℕ) → Option (List ℕ × List ℕ) = λ x. follow x (with_table t l n) in
+    let cuts : table t.parts (n - length l) [] rest ≡ Some (laid.cuts, laid.streams ++ r) =
+          ap (λ ps. table ps (n - length l) [] rest) (sym laid.names) ∙ table-back laid.cuts (n - length l) [] (laid.streams ++ r) laid.short (omega (laid.sum, long)) in
+    ap (λ x. follow (within 1 (at_most n) x) (with_found l n)) apart
+      ∙ ap (λ x. follow x (with_found l n)) (within-put 1 (at_most n) found (put_stream s ++ rest) some few (omega (few, small)))
+      ∙ ap (λ x. follow x (with_said l n found)) (stream-back s rest short)
+      ∙ ap (with_notes l n rest) said
+      ∙ ap (λ c. cond c None (back (table t.parts (n - length l) [] rest))) ((ltb-eq-false_iff n (length l)).1 (omega long))
+      ∙ ap back cuts
+      ∙ ap (λ x. follow x (closed_up l n)) (laid.back r)
+      ∙ closed-back l tail d laid.new laid.bs r laid.stands
+
+-- Data with pictures in it comes back from what is left without them, some notes and the streams of the pictures' rows.
+pub comes-back : (ss : List Stretch) (tail : List ℕ) (xs : List Said) → Fits [] ss → 1 ≤ length ss → length ss ≤ at_most (length (joined ss tail)) →
+    all_rows ss ≤ most_rows (length (joined ss tail)) → length (joined ss tail) ≤ 4294967296 → Names ss tail xs →
+    (s : List ℕ) × ((r : List ℕ) → restore (left_of ss tail) (length (joined ss tail)) (s ++ r) ≡ Some (joined ss tail, r))
+unfolding restore most_rows with_last
+comes-back ss tail xs h some few rows small names =
+    let d = joined ss tail in
+    let l = left_of ss tail in
+    let n = length d in
+    let long = total-few ss tail in
+    let t = told ss tail xs in
+    let made = notes-back l (most_rows n) xs names.1 in
+    let last = with_last t in
+    let said : notes made.0 l (length ss) (most_rows n) ≡ Some last = ap (λ k. notes made.0 l k (most_rows n)) (sym names.0) ∙ made.1 in
+    let many : length t.pages ≡ length ss = ap length names.2 ∙ pages-many 0 ss in
+    let rise : Rising 0 last.parts (length ss) = subst (Rising 0 last.parts) many (parts-rise l (most_rows n) xs) in
+    let laid = laid-ways l tail d last.pages last.parts 0 (length ss) empty [] ss (omega small) (omega (long, small)) (omega (costs-few [] ss h, rows, small)) rise omega (no-back ss tail) h names.2 in
+    ( put_number (length ss) ++ (put_stream made.0 ++ (put_table laid.cuts ++ laid.streams))
+    , λ r. steps-back l tail d made.0 ss (length ss) last laid r some few small (omega (made.2, names.0, few, small)) said long )
+
+-- ---- there always are such notes
+
+-- The simplest: how far the picture is from the one before, and its size in numbers.
+abbrev pub plain : Image → ℕ → ℕ → Said
+plain (new_one w h kind rows) gap many = record { skip = 0; gap = gap; same = 0; raw = 0; wide = 0; w = w; high = 0; h = h; kind = kind }
+plain (once_more back) gap many = record { skip = 0; gap = gap; same = back; raw = many; wide = 0; w = 0; high = 0; h = 0; kind = 0 }
+
+abbrev pub notes_of : List Stretch → List Said
+notes_of [] = []
+notes_of (s ∷ ss) = plain s.image (length s.gap) (length s.bytes) ∷ notes_of ss
+
+-- What a note leaves behind: one more page, at this place.
+Notes_one : Noted → Noted → ℕ → Page → ℕ → Type 0
+Notes_one w v at p rows = (v.fine ≡ true) × (v.pages ≡ w.pages ++ [ p ]) × (v.from ≡ at) × (v.all ≡ w.all + rows)
+
+add-is : (w v : Noted) (p : Page) (rows all : ℕ) → v.fine ≡ true → v.pages ≡ w.pages → v.all ≡ w.all + all → Notes_one w (add v p rows) v.from p all
+unfolding Notes_one add
+add-is w v p rows all fine same sum = go (leb 4194304 v.rows)
+  where
+    pages : v.pages ++ [ p ] ≡ w.pages ++ [ p ]
+    pages = ap (λ x. x ++ [ p ]) same
+    go : (b : Bool) →
+        Notes_one w (cond b (record v { parts = v.parts ++ [ record { end = length v.pages; rows = v.rows } ]; rows = rows; pages = v.pages ++ [ p ] }) (record v { rows = v.rows + rows; pages = v.pages ++ [ p ] })) v.from p all
+    go true = (fine, pages, refl, sum)
+    go false = (fine, pages, refl, sum)
+
+placed : (l : List ℕ) (w : Noted) (x : Image) (gap many : ℕ) → w.from + gap ≤ length l → place_of w l (plain x gap many) ≡ Some (w.from + gap)
+unfolding place_of
+placed l w (new_one a h kind rows) gap many le = ap (λ c. let y : Option ℕ = cond c None (Some (w.from + gap)) in y) ((ltb-eq-false_iff (length l - w.from) gap).1 (omega le))
+placed l w (once_more back) gap many le = ap (λ c. let y : Option ℕ = cond c None (Some (w.from + gap)) in y) ((ltb-eq-false_iff (length l - w.from) gap).1 (omega le))
+
+drawn-is : (l : List ℕ) (most : ℕ) (w : Noted) (at a h kind many gap : ℕ) → w.fine ≡ true → sized a h ≡ true → kind < 16 → many ≡ wide a * h → w.all + many ≤ most → a < 4294967296 → h < 4294967296 →
+    Notes_one w (drawn (moved w 0 at) l at (record { skip = 0; gap = gap; same = 0; raw = 0; wide = 0; w = a; high = 0; h = h; kind = kind }) most) at
+      (record { at = at; raw = 0; same = 0; w = a; h = h; kind = kind }) many
+unfolding drawn chosen
+drawn-is l most w at a h kind many gap fine good low is room wa hb =
+    subst (λ c. Notes_one w (cond (c || (c || (ltb 15 kind || not (sized (a % 4294967296) (h % 4294967296))))) (bad v) (fits (a % 4294967296) (h % 4294967296))) at p many) (sym none)
+      (subst (λ a'. Notes_one w (made a' (h % 4294967296)) at p many) (sym (mod-eq_of_lt wa))
+        (subst (λ h'. Notes_one w (made a h') at p many) (sym (mod-eq_of_lt hb))
+          (subst (λ c. Notes_one w (cond (c || not (sized a h)) (bad v) (fits a h)) at p many) (sym ((ltb-eq-false_iff 15 kind).1 (omega low)))
+            (subst (λ c. Notes_one w (cond (not c) (bad v) (fits a h)) at p many) (sym good)
+              (subst (λ c. Notes_one w (cond c (bad v) (add (with_rows a h) p (wide a * h))) at p many) (sym ((ltb-eq-false_iff most (w.all + wide a * h)).1 (omega (is, room))))
+                (add-is w (with_rows a h) p (wide a * h) many fine refl (ap (λ n. w.all + n) (sym is))))))))
+  where
+    none : ltb (length (numbers l at)) 0 ≡ false
+    none = (ltb-eq-false_iff (length (numbers l at)) 0).1 omega
+    v : Noted
+    v = moved w 0 at
+    p : Page
+    p = record { at = at; raw = 0; same = 0; w = a; h = h; kind = kind }
+    with_rows : ℕ → ℕ → Noted
+    with_rows a h = record v { all = v.all + wide a * h; wide = 0; high = 0; kind = kind / 4 }
+    fits : ℕ → ℕ → Noted
+    fits a h = cond (ltb most (v.all + wide a * h)) (bad v) (add (with_rows a h) (record { at = at; raw = 0; same = 0; w = a; h = h; kind = kind }) (wide a * h))
+    made : ℕ → ℕ → Noted
+    made a h = cond (ltb 15 kind || not (sized a h)) (bad v) (fits a h)
+
+plain-noted : (l : List ℕ) (most : ℕ) (w : Noted) (before : List (List ℕ)) (x : Image) (b : List ℕ) (gap : ℕ) → w.fine ≡ true → length w.pages ≡ length before → w.from + gap ≤ length l → Shows before x b →
+    w.all + rows_in x ≤ most → Notes_one w (noted l most w (plain x gap (length b))) (w.from + gap) (page_of (w.from + gap) x (length b)) (rows_in x)
+unfolding noted another
+plain-noted l most w before (once_more back) b gap fine many le good room =
+    let v = moved w 0 (w.from + gap) in
+    let p = page_of (w.from + gap) (once_more back) (length b) in
+    subst (λ (o : Option ℕ). Notes_one w (noted_at l most w (plain (once_more back) gap (length b)) o) (w.from + gap) p 0) (sym (placed l w (once_more back) gap (length b) le))
+      (subst (λ c. Notes_one w (cond c (another v (w.from + gap) (plain (once_more back) gap (length b))) (drawn v l (w.from + gap) (plain (once_more back) gap (length b)) most)) (w.from + gap) p 0) (sym ((ltb-eq-true_iff 0 back).1 (omega good.0)))
+        (subst (λ c. Notes_one w (cond c (bad v) (add v p 0)) (w.from + gap) p 0) (sym ((ltb-eq-false_iff (length w.pages) back).1 (omega (good.1, many))))
+          (add-is w v p 0 0 fine refl omega)))
+plain-noted l most w before (new_one a h kind rows) b gap fine many le good room =
+    let at = w.from + gap in
+    let x = plain (new_one a h kind rows) gap (length b) in
+    let p = page_of at (new_one a h kind rows) (length b) in
+    let size = sized-is a h good.0 in
+    subst (λ (o : Option ℕ). Notes_one w (noted_at l most w x o) at p (length rows)) (sym (placed l w (new_one a h kind rows) gap (length b) le))
+      (drawn-is l most w at a h kind (length rows) gap fine good.0 good.1 good.3 room (omega size.1) (omega (size.3, no-less (wide a) h (row-some a size.0))))
+
+said-small : (before : List (List ℕ)) (x : Image) (b : List ℕ) (gap : ℕ) → Shows before x b → gap < 9223372036854775808 → length b < 9223372036854775808 → length before < 9223372036854775808 → Sayable (plain x gap (length b))
+said-small before (new_one w h kind rows) b gap good g m n =
+    let size = sized-is w h good.0 in
+    record {
+      skip = omega;
+      gap = g;
+      same = omega;
+      raw = omega;
+      wide = omega;
+      w = omega size.1;
+      high = omega;
+      h = omega (size.3, no-less (wide w) h (row-some w size.0));
+      kind = omega good.1;
+      no_gap = λ e. absurd (cc e);
+      no_raw = λ e. refl;
+      no_wide = λ e. refl;
+      no_w = λ e. absurd (cc e);
+      no_high = λ e. refl;
+      no_h = λ e. absurd (cc e);
+      no_kind = λ e. absurd (cc e);
+    }
+said-small before (once_more back) b gap good g m n =
+    record {
+      skip = omega;
+      gap = g;
+      same = omega (good.1, n);
+      raw = m;
+      wide = omega;
+      w = omega;
+      high = omega;
+      h = omega;
+      kind = omega;
+      no_gap = λ e. absurd (cc e);
+      no_raw = λ e. absurd (omega ((ltb-eq-false_iff 0 back).0 e, good.0));
+      no_wide = λ e. refl;
+      no_w = λ e. refl;
+      no_high = λ e. refl;
+      no_h = λ e. refl;
+      no_kind = λ e. refl;
+    }
+
+plain-named : (l tail : List ℕ) (most : ℕ) (ss : List Stretch) (before : List (List ℕ)) (w : Noted) → w.fine ≡ true → length w.pages ≡ length before → w.from + length (left_of ss tail) ≡ length l → Fits before ss →
+    w.all + all_rows ss ≤ most → length l + total ss + length before + length ss < 9223372036854775808 →
+    Taken l most w (notes_of ss) × ((said_all l most w (notes_of ss)).pages ≡ w.pages ++ pages_of w.from ss)
+unfolding Notes_one
+plain-named l tail most [] before w fine many at h room small = (fine, sym (append-nil w.pages))
+plain-named l tail most (s ∷ ss) before w fine many at h room small =
+    let gap = length s.gap in
+    let long = length-append s.gap (left_of ss tail) in
+    let v = noted l most w (plain s.image gap (length s.bytes)) in
+    let p = page_of (w.from + gap) s.image (length s.bytes) in
+    let one : Notes_one w v (w.from + gap) p (rows_in s.image) = plain-noted l most w before s.image s.bytes gap fine many (omega (at, long)) h.0 (omega room) in
+    let next = plain-named l tail most ss (before ++ [ s.bytes ]) v one.0 (omega (ap length one.1, length-append w.pages [ p ], length-append before [ s.bytes ], many)) (omega (one.2, at, long)) h.1 (omega (one.3, room))
+          (omega (small, length-append before [ s.bytes ])) in
+    ( (fine, said-small before s.image s.bytes gap h.0 (omega (at, long, small)) (omega small) (omega small), next.0)
+    , next.1 ∙ ap (λ x. x ++ pages_of v.from ss) one.1 ∙ append_assoc w.pages [ p ] (pages_of v.from ss) ∙ ap (λ t. w.pages ++ (p ∷ pages_of t ss)) one.2 )
+
+notes-many : (ss : List Stretch) → length (notes_of ss) ≡ length ss
+notes-many [] = refl
+notes-many (s ∷ ss) = omega (notes-many ss)
+
+-- There is always a way to name the pictures: by how far each is from the one before, and by its size in numbers.
+pub notes-are-there : (ss : List Stretch) (tail : List ℕ) → Fits [] ss → length ss ≤ at_most (length (joined ss tail)) → all_rows ss ≤ most_rows (length (joined ss tail)) →
+    length (joined ss tail) ≤ 4294967296 → Names ss tail (notes_of ss)
+unfolding nothing
+notes-are-there ss tail h few rows small =
+    let made = plain-named (left_of ss tail) tail (most_rows (length (joined ss tail))) ss [] nothing refl refl omega h (omega rows) (omega (total-few ss tail, few, small)) in
+    (notes-many ss, made.0, made.1)
+
+-- ---- what may be a picture
+
+-- Any bytes, if they are as many as h rows of w points have: the packer's guess of w and h may be wrong, and the data comes back all the same.
+pub any-rows : (before : List (List ℕ)) (w h kind : ℕ) (b : List ℕ) → sized w h ≡ true → kind < 4 → Bytes b → length b ≡ wide w * h → Shows before (new_one w h kind b) b
+unfolding shown
+any-rows before w h kind b size low bytes many =
+    (size, omega low, bytes, many, ap (λ c. let y : Option (List ℕ) = cond c (Some b) (cond (ltb kind 8) (Some (dark b (length b))) (pack b w h (record { ahead = leb 12 kind; bare = eqb (kind % 2) 1; loose = leb 2 (kind % 4) }) (length b))) in y)
+        ((ltb-eq-true_iff kind 4).1 low))
+
+-- Also with white for black.
+dark-get : (d : List ℕ) (n k : ℕ) → k < n → get (dark d n) k ≡ 255 - get d k
+unfolding dark
+dark-get d zero k lt = absurd omega
+dark-get d (suc n) k lt = go (dark-get d n k) (omega lt)
+  where
+    x : List ℕ
+    x = [ 255 - get d n ]
+    go : (k < n → get (dark d n) k ≡ 255 - get d k) → (k < n) ⊎ (k ≡ n) → get (dark d n ++ x) k ≡ 255 - get d k
+    go ih (inl less) = get_or-append (dark d n) x 0 k (omega (less, dark-length d n)) ∙ ih less
+    go ih (inr last) =
+        get_or-append_right (dark d n) x 0 k (omega (last, dark-length d n)) ∙ ap (λ i. get x i) (let z : k - length (dark d n) ≡ 0 = omega (last, dark-length d n) in z)
+          ∙ ap (λ i. 255 - get d i) (sym last)
+
+byte-at : (l : List ℕ) (k : ℕ) → Bytes l → get l k < 256
+byte-at [] k h = omega
+byte-at (x ∷ l) zero h = h.0
+byte-at (x ∷ l) (suc k) h = byte-at l k h.1
+
+bytes-more : (l : List ℕ) (x : ℕ) → Bytes l → x < 256 → Bytes (l ++ [ x ])
+bytes-more [] x h lt = (lt, tt)
+bytes-more (y ∷ l) x h lt = (h.0, bytes-more l x h.1 lt)
+
+dark-bytes : (d : List ℕ) (n : ℕ) → Bytes (dark d n)
+unfolding dark
+dark-bytes d zero = tt
+dark-bytes d (suc n) = bytes-more (dark d n) (255 - get d n) (dark-bytes d n) omega
+
+dark-twice : (b : List ℕ) (k : ℕ) → Bytes b → k ≤ length b → dark (dark b (length b)) k ≡ take k b
+unfolding dark
+dark-twice b zero h le = refl
+dark-twice b (suc k) h le =
+    let is : 255 - get (dark b (length b)) k ≡ get b k = omega (dark-get b (length b) k le, byte-at b k h) in
+    ap (λ x. dark (dark b (length b)) k ++ [ x ]) is ∙ ap (λ x. x ++ [ get b k ]) (dark-twice b k h (omega le)) ∙ sym (take-suc b k 0 le)
+
+pub any-dark : (before : List (List ℕ)) (w h kind : ℕ) (b : List ℕ) → sized w h ≡ true → 4 ≤ kind → kind < 8 → Bytes b → length b ≡ wide w * h → Shows before (new_one w h kind (dark b (length b))) b
+unfolding shown
+any-dark before w h kind b size some low bytes many =
+    let d = dark b (length b) in
+    let packed = pack d w h (record { ahead = leb 12 kind; bare = eqb (kind % 2) 1; loose = leb 2 (kind % 4) }) (length b) in
+    let is : dark d (length d) ≡ b = ap (dark d) (dark-length b (length b)) ∙ dark-twice b (length b) bytes omega ∙ take-length b in
+    ( size
+    , omega low
+    , dark-bytes b (length b)
+    , dark-length b (length b) ∙ many
+    , ap (λ c. let y : Option (List ℕ) = cond c (Some d) (cond (ltb kind 8) (Some (dark d (length d))) packed) in y) ((ltb-eq-false_iff kind 4).1 some)
+        ∙ ap (λ c. let y : Option (List ℕ) = cond c (Some (dark d (length d))) packed in y) ((ltb-eq-true_iff kind 8).1 low) ∙ ap (λ x. let y : Option (List ℕ) = Some x in y) is )

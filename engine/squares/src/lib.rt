@@ -4,18 +4,15 @@
 //! The numbers of pictures of cosines: `cs_block` of `prototype/fast/cosines.h`. A picture is squares of 8 by 8 numbers, of which the first says how bright the
 //! square is, and the others how much there is of finer and finer waves. Each is foretold from the squares beside and above it.
 
-use choices::Source;
 use distance::{chance, said};
 use lists::{at32, at8, eased, float, put32, put8, put_real, put_weight, real, weight, whole, wrap};
-use mirror::{Side, Target};
+use mirror::Side;
 use numbers::size;
-use scans::{color, spot, Group};
+use scans::spot;
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
 
-ghost { use Rattle.choices.specs as choices };
 ghost { use Rattle.mirror.specs as mirror };
-ghost { use Rattle.scans.specs as scans };
 
 // ---- where the counters are
 
@@ -53,19 +50,27 @@ pub struct Predictor {
     pub w: Vec<MaybeNan<f32>>,
 }
 
+/// One that has learned nothing yet, with so many counters and weights.
+pub fn new(counters: usize, weights: usize) -> Predictor
+    requires { weights < 2 ^ 30 }
+    ensures { result ≡ specs.new counters weights }
+{
+    let mut w = Vec::new();
+    for i in 0..weights {
+        w.push(float(if i % 8 < 7 { 0x3e800000 } else { 0 })); // 0.25
+    }
+    Predictor { c: vec![2147483648u32; counters], w }
+}
+
 pub fn fresh() -> Predictor
     ensures { result ≡ specs.fresh }
 {
-    let mut w = Vec::new();
-    for i in 0..WEIGHTS {
-        w.push(float(if i % 8 < 7 { 0x3e800000 } else { 0 })); // 0.25
-    }
-    Predictor { c: vec![2147483648u32; COUNTERS], w }
+    new(COUNTERS, WEIGHTS)
 }
 
 // ---- a decision
 
-/// The counters that a decision hears: 3, 4 or 7.
+/// The counters that a decision hears: 3, 4, 5 or 7.
 #[derive(Clone, Copy)]
 pub struct Spots {
     pub a: usize,
@@ -79,17 +84,24 @@ pub struct Spots {
 }
 
 #[inline(always)]
-fn three(a: usize, b: usize, c: usize) -> Spots
+pub fn three(a: usize, b: usize, c: usize) -> Spots
     ensures { result ≡ specs.three a b c }
 {
     Spots { a, b, c, d: 0, e: 0, f: 0, g: 0, many: 3 }
 }
 
 #[inline(always)]
-fn four(a: usize, b: usize, c: usize, d: usize) -> Spots
+pub fn four(a: usize, b: usize, c: usize, d: usize) -> Spots
     ensures { result ≡ specs.four a b c d }
 {
     Spots { a, b, c, d, e: 0, f: 0, g: 0, many: 4 }
+}
+
+#[inline(always)]
+pub fn five(a: usize, b: usize, c: usize, d: usize, e: usize) -> Spots
+    ensures { result ≡ specs.five a b c d e }
+{
+    Spots { a, b, c, d, e, f: 0, g: 0, many: 5 }
 }
 
 /// The whole number below x, or the nearest one that there is.
@@ -102,7 +114,7 @@ fn below(x: MaybeNan<f32>) -> u32
 
 /// A counter after a bit: the more often it was used, up to 255 times, the less it moves.
 #[inline(always)]
-fn after(c: u32, bit: bool) -> u32
+pub fn after(c: u32, bit: bool) -> u32
     ensures { result ≡ specs.after c bit }
 {
     let q = c / 1024;
@@ -173,8 +185,8 @@ fn hear(m: &Predictor, at: &Spots, node: usize, w: usize) -> Heard
         xc: said(cc),
         xd: pull(cd, at.many > 3),
         xe: pull(ce, at.many > 4),
-        xf: pull(cf, at.many > 4),
-        xg: pull(cg, at.many > 4),
+        xf: pull(cf, at.many > 5),
+        xg: pull(cg, at.many > 5),
         wa: real(&m.w, w),
         wb: real(&m.w, w + 1),
         wc: real(&m.w, w + 2),
@@ -234,6 +246,8 @@ fn teach_counters(l: &mut Vec<u32>, at: &Spots, node: usize, h: &Heard, bit: boo
     }
     if at.many > 4 {
         put32(l, at.e + node, after(h.ce, bit));
+    }
+    if at.many > 5 {
         put32(l, at.f + node, after(h.cf, bit));
         put32(l, at.g + node, after(h.cg, bit));
     }
@@ -243,18 +257,18 @@ fn teach_counters(l: &mut Vec<u32>, at: &Spots, node: usize, h: &Heard, bit: boo
 
 /// Bit b of a number.
 #[inline(always)]
-fn has(v: u32, b: u32) -> bool {
+pub fn has(v: u32, b: u32) -> bool {
     v >> (b % 32) & 1 == 1
 }
 
 /// How many bits a number has without its sign.
 #[inline(always)]
-fn long(v: i32) -> usize {
+pub fn long(v: i32) -> usize {
     size(v.unsigned_abs() as u64) as usize
 }
 
 /// Which number is the last one that isn't 0, of the 64 from place `at` on, or 0.
-fn last_of(want: &[i16], at: usize) -> u32 {
+pub fn last_of(want: &[i16], at: usize) -> u32 {
     let mut past: u32 = 0;
     if at < want.len() {
         for z in 1..64u32 {
@@ -267,7 +281,7 @@ fn last_of(want: &[i16], at: usize) -> u32 {
 }
 
 /// A decision, by its counters and their weights. All of them learn from it.
-fn vote<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, node: usize, w: usize, once: bool, want: bool) -> bool
+pub fn vote<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, node: usize, w: usize, once: bool, want: bool) -> bool
     requires { specs.Near at.now × (node < 256) × (w < 2 ^ 20) }
     ensures { mirror.Goes S-Side.writes (specs.vote at.now node w once m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
@@ -281,7 +295,7 @@ fn vote<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, node: usize, w: usize
 }
 
 /// How many of the four questions from `from` on are answered with yes, and `from` more: is it more than 0, 1, 2, 3?
-fn asked<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, from: usize, w: usize, want: usize) -> usize
+pub fn asked<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, from: usize, w: usize, want: usize) -> usize
     requires { specs.Near at.now × (from ≤ 4) × (w < 2 ^ 19) }
     ensures read { mirror.Goes S-Side.writes (specs.asked (4 - from) at.now from w m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result ≤ 4 }
@@ -295,7 +309,7 @@ fn asked<S: Side>(s: &mut S, m: &mut Predictor, at: &Spots, from: usize, w: usiz
 }
 
 /// A decision by one counter.
-fn alone<S: Side>(s: &mut S, m: &mut Predictor, at: usize, want: bool) -> bool
+pub fn alone<S: Side>(s: &mut S, m: &mut Predictor, at: usize, want: bool) -> bool
     ensures { mirror.Goes S-Side.writes (specs.alone at m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let c = at32(&m.c, at);
@@ -355,7 +369,7 @@ pub struct Site {
 }
 
 /// Square i of a color, whose rows have this many with the frame.
-fn site(row: usize, i: usize) -> Site
+pub fn site(row: usize, i: usize) -> Site
     requires { (row ≤ 2 ^ 15) × (i < 2 ^ 48) }
     ensures value { result ≡ specs.site row i }
     ensures small { specs.Placed result }
@@ -368,7 +382,7 @@ fn site(row: usize, i: usize) -> Site
 
 /// How large a number is without its sign.
 #[inline(always)]
-fn mag(x: &[i16], i: usize) -> u32
+pub fn mag(x: &[i16], i: usize) -> u32
     ensures value { result ≡ specs.mag x.now i }
     ensures small { result ≤ 32768 }
 {
@@ -377,7 +391,7 @@ fn mag(x: &[i16], i: usize) -> u32
 
 /// Sizes in 12 levels, which are finer than the number of bits.
 #[inline(always)]
-fn level(a: u32) -> usize
+pub fn level(a: u32) -> usize
     ensures value { result ≡ specs.level a }
     ensures small { result < 12 }
 {
@@ -401,7 +415,7 @@ fn level(a: u32) -> usize
 }
 
 #[inline(always)]
-fn least(a: usize, b: usize) -> usize
+pub fn least(a: usize, b: usize) -> usize
     ensures value { result ≡ specs.least a b }
     ensures small { (result ≤ a) × (result ≤ b) }
 {
@@ -410,7 +424,7 @@ fn least(a: usize, b: usize) -> usize
 
 /// 0, 1 for more than 0, or 2 for less.
 #[inline(always)]
-fn sign(v: i16) -> usize
+pub fn sign(v: i16) -> usize
     ensures value { result ≡ specs.sign v }
     ensures small { result < 3 }
 {
@@ -419,7 +433,7 @@ fn sign(v: i16) -> usize
 
 /// 0 for the brightness, or 1 for a color.
 #[inline(always)]
-fn kind(p: &Plane) -> usize
+pub fn kind(p: &Plane) -> usize
     ensures value { result ≡ specs.kind p.now }
     ensures small { result < 2 }
 {
@@ -438,7 +452,7 @@ fn other(own: &[u8], cross: &[u8], q: &Site) -> usize
     if cross.len() > 0 { at8(cross, q.at) as usize } else { at8(own, q.over + 1) as usize }
 }
 
-fn last_place<S: Side>(s: &mut S, m: &mut Predictor, p: &Plane, cross: &[u8], q: &Site, want: u32) -> usize
+pub fn last_place<S: Side>(s: &mut S, m: &mut Predictor, p: &Plane, cross: &[u8], q: &Site, want: u32) -> usize
     requires { specs.Placed q.now × (p.now.color < 3) }
     ensures read { mirror.Goes S-Side.writes (specs.last_place p.now cross.now q.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
     ensures small { result < 64 }
@@ -502,7 +516,7 @@ fn limited(e: i64) -> i32
 
 /// 128 times the number that such a sum stands for.
 #[inline(always)]
-fn rounded(s: u32, inverse: u32) -> i32
+pub fn rounded(s: u32, inverse: u32) -> i32
     ensures value { result ≡ specs.rounded s inverse }
     ensures small { specs.Limited result }
 {
@@ -512,19 +526,19 @@ fn rounded(s: u32, inverse: u32) -> i32
 // ---- the numbers but the first
 
 /// Which weights a place in the square has.
-const ZONE: [u8; 64] = [
+pub const ZONE: [u8; 64] = [
     0, 0, 1, 1, 2, 3, 3, 3, 0, 1, 1, 2, 3, 3, 4, 4, 1, 1, 2, 3, 3, 4, 4, 4, 1, 2, 3, 3, 4, 4, 4, 5, 2, 3, 3, 4, 4, 4, 5, 5, 3, 3, 4, 4, 4, 5, 5, 5, 3, 4, 4, 4,
     5, 5, 5, 5, 3, 4, 4, 5, 5, 5, 5, 5,
 ];
 
 /// What is known while a square's numbers come, from the last one to the first.
 #[derive(Drop)]
-struct Walk {
-    edges: Vec<u32>,
-    around: Vec<u32>, // how large the finer ones around each place are, in rows of 10
-    few: Vec<u8>, // the numbers, up to 3
-    seen: usize, // how many aren't 0
-    begun: u32, // all of them, stirred
+pub struct Walk {
+    pub edges: Vec<u32>,
+    pub around: Vec<u32>, // how large the finer ones around each place are, in rows of 10
+    pub few: Vec<u8>, // the numbers, up to 3
+    pub seen: usize, // how many aren't 0
+    pub begun: u32, // all of them, stirred
 }
 
 /// How large the numbers are that stand at place i of the squares above and to the left.
@@ -550,7 +564,7 @@ fn wide(x: &[i16], cross: &[i16], q: &Site, i: usize) -> u32
 
 /// Whether number i is in the first row or the first column.
 #[inline(always)]
-fn outer(i: usize) -> bool
+pub fn outer(i: usize) -> bool
     ensures { result ≡ specs.outer i }
 {
     i < 8 || i % 8 == 0
@@ -713,7 +727,7 @@ fn negative<S: Side>(s: &mut S, m: &mut Predictor, x: &[i16], k: usize, q: &Site
 }
 
 #[inline(always)]
-fn louder(l: &mut Vec<u32>, i: usize, by: u32)
+pub fn louder(l: &mut Vec<u32>, i: usize, by: u32)
     ensures { l.new ≡ specs.louder l.old i by }
 {
     let v = at32(l, i).wrapping_add(by);
@@ -722,7 +736,7 @@ fn louder(l: &mut Vec<u32>, i: usize, by: u32)
 
 /// Takes what is known now off the edges.
 #[inline(always)]
-fn less(l: &mut Vec<u32>, i: usize, by: u32)
+pub fn less(l: &mut Vec<u32>, i: usize, by: u32)
     ensures { l.new ≡ specs.less l.old i by }
 {
     let v = at32(l, i).wrapping_sub(by);
@@ -783,6 +797,27 @@ fn one<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, cross: &[i16], q: &
     let y = wrap(if negative(s, m, &p.x, k, q, i, g, e, wish < 0) { -y } else { y });
     put_weight(&mut p.x, q.here + i, y);
     heard(w, i, z, r, y, at8(&p.step, i));
+}
+
+/// What is known before the numbers of a square come.
+pub fn begin(p: &Plane, q: &Site, past: usize) -> Walk
+    requires { specs.Placed q.now × (past < 64) }
+    ensures { result ≡ specs.begin p.now q.now past }
+{
+    Walk { edges: edges(p, q), around: vec![0u32; 120], few: vec![0u8; 120], seen: 0, begun: (past * 2 + kind(p)) as u32 }
+}
+
+/// All numbers of a square but the first, from the last one on. `want` has the numbers that a packer wants, laid out as in p. For a reader it is empty.
+pub fn finer<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, cross: &[i16], q: &Site, w: &mut Walk, past: usize, want: &[i16])
+    requires { specs.Placed q.now × (past < 64) }
+    ensures read { mirror.Goes S-Side.writes (specs.finer past cross.now q.now past (m.old, p.old, w.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new, w.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x } }
+{
+    let mut z = past;
+    while z > 0 {
+        one(s, m, p, cross, q, w, z, past, weight(want, q.here + spot(z)));
+        z -= 1;
+    }
 }
 
 // ---- the first number
@@ -895,7 +930,7 @@ fn first_lower<S: Side>(s: &mut S, m: &mut Predictor, k: usize, g: usize, want: 
     r
 }
 
-fn first_number<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, off: &[u8], q: &Site, i: usize, edges: &[u32], past: usize, wish: i16)
+pub fn first_number<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, off: &[u8], q: &Site, i: usize, edges: &[u32], past: usize, wish: i16)
     requires { specs.Placed q.now × (past < 64) }
     ensures read { mirror.Goes S-Side.writes (specs.first_number off.now q.now i edges.now past (m.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new) }
     ensures keeps { p.new ≡ record p.old { x = p.new.x; off = p.new.off } }
@@ -908,220 +943,4 @@ fn first_number<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, off: &[u8]
     let r = first_lower(s, m, k, g, far.unsigned_abs()) as i32;
     let minus = g > 0 && alone(s, m, FIRST_SIGN + k * 3 + b.way, far < 0);
     put_weight(&mut p.x, q.here, wrap(b.want + if minus { -r } else { r }));
-}
-
-// ---- squares, colors and pictures
-
-/// Square i of a color. `cross` is another color with as many squares, of which each says something about the one at the same place. It may be empty.
-/// `want` has the numbers that a packer wants there, laid out as in p. For a reader it is empty.
-fn square<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, cross: &Plane, i: usize, want: &[i16])
-    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (i < 2 ^ 48) }
-    ensures read { mirror.Goes S-Side.writes (specs.square cross.now i (m.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new) }
-    ensures keeps { p.new ≡ record p.old { x = p.new.x; past = p.new.past; off = p.new.off } }
-{
-    let q = site(p.row, i);
-    let past = last_place(s, m, p, &cross.past, &q, last_of(want, q.here));
-    put8(&mut p.past, q.at, past as u8);
-    let mut w = Walk { edges: edges(p, &q), around: vec![0u32; 120], few: vec![0u8; 120], seen: 0, begun: (past * 2 + kind(p)) as u32 };
-    let mut z = past;
-    while z > 0 {
-        one(s, m, p, &cross.x, &q, &mut w, z, past, weight(want, q.here + spot(z)));
-        z -= 1;
-    }
-    first_number(s, m, p, &cross.off, &q, i, &w.edges, past, weight(want, q.here));
-}
-
-/// The first `many` squares of a color. Returns whether the stream went that far.
-pub fn squares(s: &mut Source<'_>, m: &mut Predictor, p: &mut Plane, cross: &Plane, many: usize) -> bool
-    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (many ≤ 2 ^ 48) }
-    ensures row { p.new.row ≡ p.old.row }
-    ensures yes { result ≡ true → choices.Reads (specs.squares many cross.now 0 (m.old, p.old)) s.old s.new (m.new, p.new) }
-    ensures no { result ≡ false → choices.ended (choices.walk (specs.squares many cross.now 0 (m.old, p.old)) (choices.place s.old)) ≡ None }
-{
-    for i in 0..many {
-        if s.over() {
-            return false;
-        }
-        square(s, m, p, cross, i, &[]);
-    }
-    true
-}
-
-/// Adds the 64 numbers from place `at` on.
-#[inline(always)]
-fn copied(out: &mut Vec<i16>, x: &[i16], at: usize)
-    requires { at < 2 ^ 60 }
-    ensures { out.new ≡ out.old ++ specs.sixty_four 64 x.now at }
-{
-    for i in 0..64 {
-        out.push(weight(x, at + i));
-    }
-}
-
-/// The colors of a band.
-#[derive(Drop)]
-pub struct Colors {
-    pub a: Plane,
-    pub b: Plane,
-    pub c: Plane,
-}
-
-/// Adds block j of the group in column mx of row my.
-fn laid_one(out: &mut Vec<i16>, g: &Group, l: &Colors, mx: usize, my: usize, j: usize)
-    requires { specs.Lies l.now × scans.Small g.now × (mx < 2 ^ 13) × (my < 2 ^ 33) × (j < g.now.many) }
-    ensures { out.new ≡ out.old ++ specs.laid_one g.now l.now mx my j }
-{
-    let k = color(g, j);
-    if k == 0 {
-        copied(out, &l.a.x, ((my * g.high + j / g.wide + 1) * l.a.row + mx * g.wide + j % g.wide + 1) * 64);
-    } else {
-        copied(out, if k == 1 { &l.b.x } else { &l.c.x }, ((my + 1) * l.b.row + mx + 1) * 64);
-    }
-}
-
-/// Adds the numbers in groups, as they are written: so many blocks, of groups of which `across` are in a row.
-fn laid(out: &mut Vec<i16>, g: &Group, l: &Colors, across: usize, blocks: usize)
-    requires { specs.Lies l.now × scans.Small g.now × (0 < across) × (across ≤ 2 ^ 13) × (blocks < 2 ^ 33) }
-    ensures { out.new ≡ out.old ++ specs.laid blocks g.now l.now across }
-{
-    for i in 0..blocks {
-        let n = i / g.many;
-        laid_one(out, g, l, n % across, n / across, i % g.many);
-    }
-}
-
-fn nothing() -> Plane
-    ensures { result ≡ specs.nothing }
-{
-    Plane { x: Vec::new(), past: Vec::new(), off: Vec::new(), row: 0, step: Vec::new(), inverse: Vec::new(), color: 0 }
-}
-
-/// All colors of a band: `down` rows of `across` groups each. Nothing, if the stream doesn't go that far.
-fn all_colors(s: &mut Source<'_>, g: &Group, across: usize, down: usize, steps: &[u8], steps2: &[u8]) -> Option<Colors>
-    requires { scans.Small g.now × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) }
-    ensures reads { specs.Gives (specs.colors g.now across down steps.now steps2.now) s.old s.new result }
-    ensures small { (l : types.Colors) → result ≡ Some l → specs.Lies l }
-{
-    let mut m = fresh();
-    let mut a = plane(across * g.wide, down * g.high, 0, steps);
-    let none = nothing();
-    if !squares(s, &mut m, &mut a, &none, across * g.wide * (down * g.high)) {
-        return None;
-    }
-    if g.colors <= 1 {
-        return Some(Colors { a, b: nothing(), c: nothing() });
-    }
-    let mut b = plane(across, down, 1, steps2);
-    if !squares(s, &mut m, &mut b, &none, across * down) {
-        return None;
-    }
-    let mut c = plane(across, down, 2, steps2);
-    if !squares(s, &mut m, &mut c, &b, across * down) {
-        return None;
-    }
-    Some(Colors { a, b, c })
-}
-
-/// A band of a picture, of whose groups only `many` are there. Adds the numbers to `out`, and says whether the stream had them.
-pub fn band(input: &[u8], g: &Group, across: usize, down: usize, many: usize, steps: &[u8], steps2: &[u8], out: &mut Vec<i16>) -> bool
-    requires { scans.Small g.now × (0 < across) × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) × (many < 2 ^ 30) }
-    ensures { (result, out.new) ≡ specs.band input.now g.now across down many steps.now steps2.now out.old }
-{
-    let mut s = Source::new(input);
-    let Some(l) = all_colors(&mut s, g, across, down, steps, steps2) else {
-        return false;
-    };
-    if s.over() {
-        return false;
-    }
-    laid(out, g, &l, across, many * g.many);
-    true
-}
-
-// ---- packing
-
-/// The numbers that a packer wants, laid out as in the colors of a band.
-#[derive(Drop)]
-struct Wishes {
-    a: Vec<i16>,
-    b: Vec<i16>,
-    c: Vec<i16>,
-}
-
-/// The numbers of `many` groups, of which `across` are in a row, in the order in which they are written. What isn't there is 0.
-fn wished(g: &Group, across: usize, down: usize, many: usize, x: &[i16]) -> Wishes
-    requires { scans.Small g.now × (0 < across) × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) × (many < 2 ^ 30) }
-{
-    let row = across * g.wide + 2;
-    let row2 = across + 2;
-    let mut a = vec![0i16; row * (down * g.high + 1) * 64];
-    let mut b = vec![0i16; if g.colors > 1 { row2 * (down + 1) * 64 } else { 0 }];
-    let mut c = vec![0i16; b.len()];
-    for i in 0..many * g.many {
-        let n = i / g.many;
-        let j = i % g.many;
-        let (mx, my) = (n % across, n / across);
-        let k = color(g, j);
-        let block = if k == 0 {
-            (my * g.high + j / g.wide + 1).saturating_mul(row).saturating_add(mx * g.wide + j % g.wide + 1)
-        } else {
-            (my + 1).saturating_mul(row2).saturating_add(mx + 1)
-        };
-        let to = block.saturating_mul(64);
-        for z in 0..64 {
-            let v = weight(x, i * 64 + z);
-            if k == 0 {
-                put_weight(&mut a, to.saturating_add(z), v);
-            } else if k == 1 {
-                put_weight(&mut b, to.saturating_add(z), v);
-            } else {
-                put_weight(&mut c, to.saturating_add(z), v);
-            }
-        }
-    }
-    Wishes { a, b, c }
-}
-
-/// The first `many` squares of a color, whose numbers are in `want`, laid out as in p.
-fn squares_in(s: &mut Target, m: &mut Predictor, p: &mut Plane, cross: &Plane, many: usize, want: &[i16])
-    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (many ≤ 2 ^ 48) }
-    ensures row { p.new.row ≡ p.old.row }
-    ensures goes { mirror.Goes true (specs.squares many cross.now 0 (m.old, p.old)) (mirror.writer s.old) (mirror.writer s.new) (m.new, p.new) }
-{
-    for i in 0..many {
-        square(s, m, p, cross, i, want);
-    }
-}
-
-/// All colors of a band whose numbers are these.
-fn colors_in(s: &mut Target, g: &Group, across: usize, down: usize, steps: &[u8], steps2: &[u8], want: &Wishes) -> Colors
-    requires { scans.Small g.now × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) }
-    ensures goes { mirror.Goes true (specs.colors g.now across down steps.now steps2.now) (mirror.writer s.old) (mirror.writer s.new) result }
-    ensures small { specs.Lies result }
-{
-    let mut m = fresh();
-    let mut a = plane(across * g.wide, down * g.high, 0, steps);
-    let none = nothing();
-    squares_in(s, &mut m, &mut a, &none, across * g.wide * (down * g.high), &want.a);
-    if g.colors <= 1 {
-        return Colors { a, b: nothing(), c: nothing() };
-    }
-    let mut b = plane(across, down, 1, steps2);
-    squares_in(s, &mut m, &mut b, &none, across * down, &want.b);
-    let mut c = plane(across, down, 2, steps2);
-    squares_in(s, &mut m, &mut c, &b, across * down, &want.c);
-    Colors { a, b, c }
-}
-
-/// The stream of a band whose `many` groups have the numbers x. Nothing, if other numbers would come back, as from ones that are too large.
-pub fn packed(g: &Group, across: usize, down: usize, many: usize, steps: &[u8], steps2: &[u8], x: &[i16]) -> Option<Vec<u8>>
-    requires { scans.Small g.now × (0 < across) × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) × (many < 2 ^ 30) }
-    ensures { (s : List ℕ) → result ≡ Some s → (out : List ℤ) → specs.band s g.now across down many steps.now steps2.now out ≡ (true, out ++ x.now) }
-{
-    let want = wished(g, across, down, many, x);
-    let mut s = Target::new();
-    let l = colors_in(&mut s, g, across, down, steps, steps2, &want);
-    let mut again = Vec::new();
-    laid(&mut again, g, &l, across, many * g.many);
-    if again[..] == x[..] { Some(s.finish()) } else { None }
 }

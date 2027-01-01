@@ -6,10 +6,11 @@
 
 mod odds;
 
-use lists::{at32, at64, at8, at_least, eased, eased_to, float, put32, put64, put8, put_real, real, squashed, whole};
+use lists::{at32, at64, at8, at_least, eased, eased_to, float, four, put32, put64, put8, put_real, real, squashed, whole};
 use odds::{ODDS, RARE};
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
+use std::sync::Arc;
 
 #[inline(always)]
 pub fn mix(h: u32) -> u32
@@ -37,7 +38,7 @@ pub struct Held {
 /// What a part of long data is told of the others: `tl_matches` of `prototype/fast/told.h`. A place from 2^32 on is one of theirs.
 #[derive(Drop, Clone)]
 pub struct Told {
-    pub others: Vec<u8>, // the bytes that all have so far
+    pub others: Arc<Vec<u8>>, // the bytes that all have so far
     pub named: Vec<u64>, // three numbers for each match that the packer names: the byte that it begins with, its place, and where it ends
     pub next: usize,     // where those of the next one stand
 }
@@ -89,7 +90,7 @@ pub fn fresh(lines: u32, reach: u32) -> Matches
         trust: Trust {
             e1: vec![2147483648; 65536], e2: vec![2147483648; 16384], w: vec![float(0x3ecccccd); 192], form: 0,
         },
-        told: Told { others: Vec::new(), named: Vec::new(), next: 0 },
+        told: Told { others: Arc::new(Vec::new()), named: Vec::new(), next: 0 },
     }
 }
 
@@ -242,7 +243,7 @@ pub fn learned(t: &mut Trust, g: &Guess, bit: bool)
 }
 
 /// The form after one more byte.
-fn reformed(form: u32, byte: u8) -> u32
+pub fn reformed(form: u32, byte: u8) -> u32
     ensures { result ≡ specs.reformed form byte }
 {
     form.wrapping_add(if byte >= 48 && byte <= 57 { 1 } else { byte as u32 + 2 }).wrapping_mul(0x78DDE6C4)
@@ -444,4 +445,77 @@ pub fn follow(m: &mut Matches, buf: &[u8], byte: u8, c4: u32)
     m.held = h;
     m.trust.form = reformed(m.trust.form, byte);
     m.places.line = (mix((c4 % 16777216).wrapping_mul(0x9E3779B1)) as u64 >> (32 - (if m.places.lines < 32 { m.places.lines } else { 32 }))) as usize;
+}
+
+// ---- after a block
+
+/// The match before, after the last k bytes of `buf`.
+fn along(h: Held, o: &Told, buf: &[u8], k: usize) -> Held
+    ensures { result ≡ specs.along k (length buf.now - k) h o.now buf.now }
+{
+    let mut h = h;
+    let mut b = buf.len().saturating_sub(k);
+    let mut left = k;
+    'along: while left > 0 {
+        h = older(h, o, buf, at8(buf, b));
+        b = b.saturating_add(1);
+        left -= 1;
+    }
+    h
+}
+
+/// The line for the next one, after the bytes c4.
+fn line(lines: u32, c4: u32) -> usize
+    ensures { result ≡ specs.line lines c4 }
+{
+    (mix((c4 % 16777216).wrapping_mul(0x9E3779B1)) as u64 >> (32 - (if lines < 32 { lines } else { 32 }))) as usize
+}
+
+/// Place b is noted for the four bytes before it.
+fn noted(t: &mut Places, buf: &[u8], b: usize)
+    ensures { t.new ≡ specs.noted t.old buf.now b }
+{
+    let c4 = four(buf, b);
+    let x = mix(c4.wrapping_mul(0x9E3779B1));
+    let k = line(t.lines, c4 / 256).saturating_mul(12).saturating_add((x % 65536 * 12 / 65536) as usize);
+    put32(&mut t.at, k, (b % 4294967296) as u32);
+    put8(&mut t.is, k, (x / 16777216) as u8);
+}
+
+/// Of the last k bytes of `buf`, every eighth place is noted.
+fn eighths(t: &mut Places, buf: &[u8], k: usize)
+    ensures { t.new ≡ specs.eighths (k / 8) (length buf.now - k) t.old buf.now }
+{
+    let mut b = buf.len().saturating_sub(k);
+    let mut left = k / 8;
+    'eighths: while left > 0 {
+        left -= 1;
+        b = b.saturating_add(8);
+        noted(t, buf, b);
+    }
+}
+
+/// The match gave the last k bytes of `buf`, and that was one question. c4 holds the last four, and `form` is that of the last ones. What is looked
+/// up for one byte is left out: a match that is this long isn't replaced.
+pub fn carried(m: &mut Matches, buf: &[u8], k: usize, form: u32, c4: u32)
+    ensures { m.new ≡ specs.carried m.old buf.now k form c4 }
+{
+    let end = buf.len();
+    let h = along(m.held, &m.told, buf, k);
+    let ptr = h.ptr.saturating_add(k);
+    let len = if ptr >= h.stop { 0 } else if k < 65535 && h.len < 65535 - k as u32 { h.len + k as u32 } else { 65535 };
+    let mut h = swapped(Held { ptr, len, stop: h.stop, ptr2: h.ptr2, len2: h.len2, stop2: h.stop2, miss: h.miss });
+    eighths(&mut m.places, buf, k);
+    let next = m.told.next;
+    if at64(&m.told.named, next) == end as u64 {
+        h = named(h, at64(&m.told.named, next.saturating_add(1)) as usize, at64(&m.told.named, next.saturating_add(2)) as usize);
+        m.told.next = next.saturating_add(3);
+    }
+    m.held = h;
+    put64(&mut m.far.late, 0, 0);
+    put64(&mut m.far.late, 1, 0);
+    put64(&mut m.far.late, 2, 0);
+    put64(&mut m.far.late, 3, 0);
+    m.trust.form = form;
+    m.places.line = line(m.places.lines, c4);
 }

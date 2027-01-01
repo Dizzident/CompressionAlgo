@@ -1,0 +1,129 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Whether a packed file still gives the file that it was made from. It is restored block after block, and each piece is compared with what the file has there, so nothing is
+//! written, and no more than a block is held. Copies of what came before are read from the file itself, which was the same up to there.
+
+use blocks::{Fault, Inside, Source};
+use whole::{restore, Halt, Sink};
+
+ghost { from Rattle.blocks.types use Unread };
+ghost { use Rattle.whole.types as halted };
+ghost { from Rattle.whole.specs use restored };
+ghost { from native.List use take };
+
+/// So many bytes are compared at once.
+const PIECE: usize = 1 << 20;
+
+/// Whether the file has these bytes from `at` on. `None` if it can't be read.
+fn has<O: Source>(file: &O, at: u64, more: &[u8]) -> Option<bool>
+    requires within { at + length more.now ≤ length (O-Source.bytes file.now) }
+    requires small { at + length more.now < 2 ^ 64 }
+    ensures yes { result ≡ Some true → take (at + length more.now) (O-Source.bytes file.now) ≡ take at (O-Source.bytes file.now) ++ more.now }
+    ensures no { result ≡ Some false → take (at + length more.now) (O-Source.bytes file.now) ≢ take at (O-Source.bytes file.now) ++ more.now }
+{
+    let mut done: usize = 0;
+    while done < more.len() {
+        let left = more.len() - done;
+        let k = if left < PIECE { left } else { PIECE };
+        match file.get(at + done as u64, k) {
+            Some(b) => if b[..] != more[done..done + k] {
+                return Some(false);
+            },
+            None => return None,
+        }
+        done += k;
+    }
+    Some(true)
+}
+
+/// No file is as long as this.
+const LARGEST: u64 = 1 << 63;
+
+/// The file that was packed, beside what is restored: its first n bytes were the same. See `beside` in the specs for what it stands for.
+#[derive(Drop)]
+struct Beside<'a, O> {
+    file: &'a O,
+    n: u64,
+    unread: bool,
+}
+
+impl<'a, O: Source> Sink for Beside<'a, O> {
+    ghost bytes = { λ it. specs.beside (O-Source.bytes it.file.now) it.n };
+
+    fn put(&mut self, more: &[u8]) -> bool {
+        let all = self.file.len();
+        if all >= LARGEST || self.n > all || more.len() as u64 > all - self.n {
+            return false;
+        }
+        match has(self.file, self.n, more) {
+            Some(true) => {
+                self.n += more.len() as u64;
+                return true;
+            }
+            Some(false) => (),
+            None => self.unread = true,
+        }
+        false
+    }
+
+    fn len(&self) -> u64 {
+        let all = self.file.len();
+        if all >= LARGEST {
+            return 0;
+        }
+        if self.n < all { all + self.n } else { all + all }
+    }
+
+    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
+        let all = self.file.len();
+        if all >= LARGEST || at < all {
+            return None;
+        }
+        let from = at - all;
+        let left = self.n.saturating_sub(from);
+        self.file.get(from, if (n as u64) < left { n } else { left as usize })
+    }
+}
+
+/// What the comparison says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// The packed file gives this file.
+    Same,
+    /// It gives another one, which has the checksums that were taken when it was packed.
+    Other,
+    /// It gives none.
+    Refused(Fault),
+    /// The file couldn't be read.
+    Unreadable,
+}
+
+/// The answer, once `restore` has said how it went. The first n bytes of the file came out. It had `all` bytes before, and has `now`,
+/// and `unread` says that it couldn't be read.
+fn answer(done: Result<(), Halt>, n: u64, all: u64, now: u64, unread: bool) -> Answer
+    ensures same { result ≡ types.Same → (done ≡ Ok tt) × (n ≡ all) × (now ≡ all) }
+    ensures refused { (f : _) → result ≡ types.Refused f → done ≡ Err (halted.Refused f) }
+{
+    match done {
+        Ok(_) => if n == all && now == all { Answer::Same } else { Answer::Other },
+        Err(Halt::Refused(f)) => Answer::Refused(f),
+        Err(Halt::Unwritten) => if unread { Answer::Unreadable } else { Answer::Other },
+    }
+}
+
+/// Whether the packed file gives this one, and how many bytes at the beginning are the same.
+pub fn check<S: Source, I: Inside + Sync, O: Source + Drop>(packed: &S, inside: &I, jobs: usize, room: u64, file: &O) -> (Answer, u64)
+    ensures same { result.0 ≡ types.Same → restored (I-Inside.gives inside.now) (S-Source.bytes packed.now) ≡ Some (O-Source.bytes file.now) }
+    ensures refused { (f : _) → result.0 ≡ types.Refused f → f ≢ Unread → restored (I-Inside.gives inside.now) (S-Source.bytes packed.now) ≡ None }
+    total_if { (3 < this-call.lock_limit) × ((c x p m j : _) → (2 ≤ j → 2 < c.lock_limit) → I-Inside.unpack-total_if c x p m j) × bounds-end }
+    panics_only_if { ((c : _) × (x : _) × (p : _) × (m : _) × (j : _) × I-Inside.unpack-allows c x p m j panic) ⊎ bounds-panic }
+{
+    let all = file.len();
+    if all >= LARGEST {
+        return (Answer::Unreadable, 0);
+    }
+    let mut beside = Beside { file, n: 0, unread: false };
+    let done = restore(packed, inside, jobs, room, &mut beside);
+    (answer(done, beside.n, all, beside.file.len(), beside.unread), beside.n)
+}

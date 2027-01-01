@@ -210,12 +210,13 @@ fn closed<S: Side + Drop>(parts: &[Going<S>], first: usize, n: usize, out: &[u8]
     Some(all)
 }
 
-/// The same where the parts are told of each other: all are restored side by side.
-fn beside(r: &[u8], at: usize, n: usize, c: Cuts, sizes: &[u64], m: &Last, out: &[u8]) -> Option<(Vec<u8>, usize)>
+/// The same where the parts are told of each other: all are restored side by side, on so many threads.
+fn beside(r: &[u8], at: usize, n: usize, c: Cuts, sizes: &[u64], m: &Last, out: &[u8], jobs: usize) -> Option<(Vec<u8>, usize)>
     requires { (at ≤ length r.now) × ((n < 2147483648) × (specs.Fit n c × ((length sizes.now ≡ c.parts) × ((length out.now ≡ c.first) × specs.Learned m.now)))) }
     ensures all { specs.beside n c sizes.now m.now out.now (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
     ensures long { specs.Long n result }
+    total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
 {
     let (streams, i) = streams(r, at, &sizes[1..])?;
     let mut parts: Vec<Going<Source<'_>>> = Vec::new();
@@ -224,7 +225,7 @@ fn beside(r: &[u8], at: usize, n: usize, c: Cuts, sizes: &[u64], m: &Last, out: 
         parts.push(waiting(Source::new(d), n, c, m, out, k));
         k += 1;
     }
-    told::together(&mut parts, &bounds(n, c), n / 4096 + 1, roomy(out, n), &[]);
+    let parts = told::at_once(parts, &bounds(n, c), n / 4096 + 1, roomy(out, n), &[], jobs);
     if any_over(&parts) {
         return None;
     }
@@ -233,14 +234,15 @@ fn beside(r: &[u8], at: usize, n: usize, c: Cuts, sizes: &[u64], m: &Last, out: 
 }
 
 /// All parts, once m has learned the first one, which is `out`.
-fn others(r: &[u8], at: usize, n: usize, c: Cuts, told: bool, sizes: &[u64], m: &Last, out: Vec<u8>) -> Option<(Vec<u8>, usize)>
+fn others(r: &[u8], at: usize, n: usize, c: Cuts, told: bool, sizes: &[u64], m: &Last, out: Vec<u8>, jobs: usize) -> Option<(Vec<u8>, usize)>
     requires { (at ≤ length r.now) × ((n < 2147483648) × (specs.Fit n c × ((length sizes.now ≡ c.parts) × ((length out ≡ c.first) × specs.Learned m.now)))) }
     ensures all { specs.others n c told sizes.now m.now out (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
     ensures long { specs.Long n result }
+    total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
 {
     if told {
-        return beside(r, at, n, c, sizes, m, &out);
+        return beside(r, at, n, c, sizes, m, &out, jobs);
     }
     rest(r, at, n, c, sizes, m, out)
 }
@@ -265,12 +267,13 @@ fn spread(from: &[u8], n: usize, c: Cuts) -> Vec<u8>
     out
 }
 
-/// Data of n bytes that begins at `at`, by one of the lists of contexts, and where it ends. It takes no more than `room` bytes of memory.
-pub fn restore(r: &[u8], at: usize, n: usize, list: usize, room: u64) -> Option<(Vec<u8>, usize)>
+/// Data of n bytes that begins at `at`, by one of the lists of contexts, and where it ends. It takes no more than `room` bytes of memory, and `jobs` threads.
+pub fn restore(r: &[u8], at: usize, n: usize, list: usize, room: u64, jobs: usize) -> Option<(Vec<u8>, usize)>
     requires { at ≤ length r.now }
     ensures all { specs.restore n list room (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
     ensures long { specs.Long n result }
+    total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
 {
     if n >= 2147483648 {
         return None;
@@ -283,7 +286,7 @@ pub fn restore(r: &[u8], at: usize, n: usize, list: usize, room: u64) -> Option<
     if !bytes(&d, c.first, &mut m, &mut out) {
         return None;
     }
-    let (all, i) = others(r, i, n, c, told, &sizes, &m, out)?;
+    let (all, i) = others(r, i, n, c, told, &sizes, &m, out, jobs)?;
     if c.places > 1 {
         return Some((spread(&all, n, c), i));
     }
@@ -317,19 +320,19 @@ fn planned(n: usize, jobs: usize) -> Cuts
     Cuts { parts: 1 + places, first: first / places * places * 4096, places }
 }
 
-/// So many parts as pay, where the first one took so many bytes: each one more takes some 50 bytes.
+/// So many parts as pay, where the first one took so many bytes: each one more has to learn what the others know. Where not even two pay, one thread does all.
 fn fewer(n: usize, c: Cuts, took: usize) -> usize
     requires { (n < 2147483648) × writing.Cut n c }
-    ensures { ((result ≡ c.parts) ⊎ ((3 ≤ result) × (result ≤ c.parts))) }
+    ensures { ((result ≡ 1) ⊎ ((result ≡ c.parts) ⊎ ((3 ≤ result) × (result ≤ c.parts)))) }
 {
-    if c.parts <= 3 || took >= 4294967296 {
+    if c.parts <= 1 || took >= 4294967296 {
         return c.parts;
     }
-    let pay = took * (n - c.first) / (c.first * 1600);
+    let pay = took * (n - c.first) / (c.first * 20000);
     if c.parts - 1 <= pay {
         c.parts
     } else if pay < 2 {
-        3
+        1
     } else {
         1 + pay
     }
@@ -406,7 +409,11 @@ fn begin(d: &[u8], list: usize, jobs: usize) -> Begun
     if b.c.places > 1 && b.stream.len() < b.c.places * 500 {
         b = first(d, Cuts { parts: b.c.parts, first: b.c.first, places: 1 }, list);
     }
-    b.c.parts = fewer(n, b.c, b.stream.len());
+    let parts = fewer(n, b.c, b.stream.len());
+    if parts == 1 && b.c.parts > 1 {
+        return first(d, Cuts { parts: 1, first: n, places: 1 }, list);
+    }
+    b.c.parts = parts;
     b
 }
 
@@ -442,7 +449,7 @@ fn together(b: &Begun, n: usize) -> Option<Vec<Vec<u8>>>
         wishes.push(wish(b, n, k));
     }
     let wishes = named(wishes, c.first, b.stream.len());
-    told::together(&mut parts, &bounds(n, c), n / 4096 + 1, roomy(first, n), &wishes);
+    let parts = told::together(parts, &bounds(n, c), n / 4096 + 1, roomy(first, n), &wishes);
     let all = closed(&parts, c.first, n, first)?;
     if all[..] != b.all[..] {
         return None;

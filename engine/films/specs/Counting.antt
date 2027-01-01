@@ -1,0 +1,508 @@
+-- What the reader's count of a frame's bytes says of each of them: it is a sample's, or stands at the end of a row.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use and-both
+from Rattle.films.specs use Seen, cover, covered, end_of, next_cover, next_pass, next_taken, pass, place_of, plane_of, rows, see, see_one, see_row, see_sample, sorted, spot, starts_well, take_plane, turn
+from Rattle.films.types use Cover, Place, Rows
+from Rattle.lists.specs use get
+from Rattle.sides.specs.Loops use each
+from Rattle.sides.specs.Writing use every-replicate
+from Rattle.sides.types use Sizes
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from native.Nat use div-add-mod', div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, mul-le-mul_right
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- how many places nobody has taken
+
+zeros : List ℕ → ℕ
+zeros [] = 0
+zeros (zero ∷ l) = suc (zeros l)
+zeros (suc n ∷ l) = zeros l
+
+zeros-set : (l : List ℕ) (i : ℕ) → i < length l → get l i ≡ 0 → suc (zeros (set l i 1)) ≡ zeros l
+unfolding zeros
+zeros-set [] i lt is = absurd (omega lt)
+zeros-set (zero ∷ l) zero lt is = refl
+zeros-set (suc n ∷ l) zero lt is = absurd (omega is)
+zeros-set (zero ∷ l) (suc i) lt is = ap suc (zeros-set l i (omega lt) is)
+zeros-set (suc n ∷ l) (suc i) lt is = zeros-set l i (omega lt) is
+
+none-free : (l : List ℕ) (i : ℕ) → zeros l ≡ 0 → i < length l → get l i ≢ 0
+unfolding zeros
+none-free [] i none lt = absurd (omega lt)
+none-free (zero ∷ l) i none lt = absurd (omega none)
+none-free (suc n ∷ l) zero none lt = λ is. omega is
+none-free (suc n ∷ l) (suc i) none lt = none-free l i none (omega lt)
+
+all-free : (n : ℕ) → zeros (replicate n 0) ≡ n
+unfolding zeros replicate
+all-free zero = refl
+all-free (suc n) = ap suc (all-free n)
+
+-- `much` more places are taken than before, and P holds for each of them.
+abbrev Taken : List ℕ → List ℕ → ℕ → (ℕ → Type 0) → Type 0
+Taken old new much P = (length new ≡ length old) × (zeros new + much ≤ zeros old) × ((b : ℕ) → get new b ≢ 0 → (get old b ≢ 0) ⊎ P b)
+
+taken-then : (a b c : List ℕ) (m n : ℕ) (P Q R : ℕ → Type 0) → Taken a b m P → Taken b c n Q → ((i : ℕ) → P i → R i) → ((i : ℕ) → Q i → R i) → Taken a c (m + n) R
+taken-then a b c m n P Q R x y f g =
+    ( y.0 ∙ x.0
+    , omega (x.1, y.1)
+    , λ i h. elim (y.2 i h) [
+        | inl old ↦ elim (x.2 i old) [ | inl o ↦ inl o | inr p ↦ inr (f i p) ]
+        | inr q ↦ inr (g i q)
+        ] )
+
+one-taken : (at i : ℕ) (r : Seen) → at + i < length r.1 → (see_one at i r).0 ≡ true → (r.0 ≡ true) × Taken r.1 (see_one at i r).1 1 (λ b. b ≡ at + i)
+unfolding see_one
+one-taken at i (new, seen) lt h =
+    let c = and-both new (eqb (get seen (at + i)) 0) h in
+    let free = (eqb-eq-true_iff (get seen (at + i)) 0).0 c.1 in
+    ( c.0
+    , ( length-set seen (at + i) 1
+    , omega (zeros-set seen (at + i) lt free)
+    , λ b other. elim (let d : (b ≡ at + i) ⊎ (at + i ≢ b) = omega in d) [
+        | inl same ↦ inr same
+        | inr apart ↦ inl (λ e. other (get_or-set-ne seen (at + i) b 1 0 apart ∙ e))
+        ] ) )
+
+see-long : (at many : ℕ) (r : Seen) → length (each (see_one at) many r).1 ≡ length r.1
+unfolding each see_one
+see-long at zero r = refl
+see-long at (suc n) r = length-set (each (see_one at) n r).1 (at + n) 1 ∙ see-long at n r
+
+abbrev Within_some : ℕ → ℕ → ℕ → Type 0
+Within_some at many b = (i : ℕ) × (i < many) × (b ≡ at + i)
+
+some-taken : (at many : ℕ) (r : Seen) → at + many ≤ length r.1 → (each (see_one at) many r).0 ≡ true → (r.0 ≡ true) × Taken r.1 (each (see_one at) many r).1 many (Within_some at many)
+unfolding each
+some-taken at zero r fits h = (h, (refl, omega, λ b o. inl o))
+some-taken at (suc n) r fits h =
+    let m = each (see_one at) n r in
+    let last = one-taken at n m (omega (fits, see-long at n r)) h in
+    let before = some-taken at n r (omega fits) last.0 in
+    let all = taken-then r.1 m.1 (see_one at n m).1 n 1 (Within_some at n) (λ b. b ≡ at + n) (Within_some at (suc n)) before.1 last.1 (λ b w. (w.0, omega w.1, w.2)) (λ b e. (n, omega, e)) in
+    (before.0, (all.0, omega all.1, all.2))
+
+sample-long : (at step deep x : ℕ) (r : Seen) → length (see_sample at step deep x r).1 ≡ length r.1
+unfolding see_sample see
+sample-long at step deep x (new, seen) = see-long (at + x * step) deep (true, seen)
+
+sample-taken : (at step deep x : ℕ) (r : Seen) → at + x * step + deep ≤ length r.1 → (see_sample at step deep x r).0 ≡ true →
+    (r.0 ≡ true) × Taken r.1 (see_sample at step deep x r).1 deep (Within_some (at + x * step) deep)
+unfolding see_sample see
+sample-taken at step deep x (new, seen) fits h =
+    let c = and-both new (each (see_one (at + x * step)) deep (true, seen)).0 h in
+    (c.0, (some-taken (at + x * step) deep (true, seen) fits c.1).1)
+
+abbrev Within_row : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Within_row at step wide deep b = (x : ℕ) × (i : ℕ) × (x < wide) × (i < deep) × (b ≡ at + x * step + i)
+
+samples-long : (at step deep n : ℕ) (r : Seen) → length (each (see_sample at step deep) n r).1 ≡ length r.1
+unfolding each
+samples-long at step deep zero r = refl
+samples-long at step deep (suc n) r = sample-long at step deep n (each (see_sample at step deep) n r) ∙ samples-long at step deep n r
+
+samples-taken : (at step deep n : ℕ) (r : Seen) → ((x : ℕ) → x < n → at + x * step + deep ≤ length r.1) → (each (see_sample at step deep) n r).0 ≡ true →
+    (r.0 ≡ true) × Taken r.1 (each (see_sample at step deep) n r).1 (n * deep) (Within_row at step n deep)
+unfolding each
+samples-taken at step deep zero r fits h = (h, (refl, omega, λ b o. inl o))
+samples-taken at step deep (suc n) r fits h =
+    let m = each (see_sample at step deep) n r in
+    let last = sample-taken at step deep n m (omega (fits n omega, samples-long at step deep n r)) h in
+    let before = samples-taken at step deep n r (λ x lt. fits x (omega lt)) last.0 in
+    let all = taken-then r.1 m.1 (see_sample at step deep n m).1 (n * deep) deep (Within_row at step n deep) (Within_some (at + n * step) deep) (Within_row at step (suc n) deep) before.1 last.1
+            (λ b w. (w.0, w.1, omega w.2, w.3, w.4)) (λ b w. (n, w.0, omega, w.1, w.2)) in
+    (before.0, (all.0, omega all.1, all.2))
+
+row-taken : (at step wide deep : ℕ) (seen : List ℕ) → at + (wide - 1) * step + deep ≤ length seen → (see_row at step wide deep seen).0 ≡ true →
+    Taken seen (see_row at step wide deep seen).1 (wide * deep) (Within_row at step wide deep)
+unfolding see_row
+row-taken at step wide deep seen fits h = (samples-taken at step deep wide (true, seen) (λ x lt. before x (wide - 1) step (omega lt) fits) h).1
+  where
+    before : (x last step : ℕ) → x ≤ last → at + last * step + deep ≤ length seen → at + x * step + deep ≤ length seen
+    before x last step le fits = omega (mul-le-mul_right step le, fits)
+
+-- In a row where nothing is taken yet, all are new.
+fresh : (at n long : ℕ) → at + n ≤ long → let r = each (see_one at) n (true, replicate long 0) in (r.0 ≡ true) × ((j : ℕ) → at + n ≤ j → get r.1 j ≡ 0)
+unfolding each see_one
+fresh at zero long fits = (refl, λ j le. every-replicate 0 0 (λ v. v ≡ 0) long j refl refl)
+fresh at (suc n) long fits =
+    let r = each (see_one at) n (true, replicate long 0) in
+    let before = fresh at n long (omega fits) in
+    ( ap (λ b. b && eqb (get r.1 (at + n)) 0) before.0 ∙ ap (λ v. eqb v 0) (before.1 (at + n) omega)
+    , λ j le. get_or-set-ne r.1 (at + n) j 1 0 (omega le) ∙ before.1 j (omega le) )
+
+ends-taken : (at more long : ℕ) → at + more ≤ long → Taken (replicate long 0) (see at more (replicate long 0)).1 more (Within_some at more)
+unfolding see
+ends-taken at more long fits = (some-taken at more (true, replicate long 0) (omega (fits, length-replicate {A = ℕ} long 0)) (fresh at more long fits).0).1
+
+-- ---- in which order the planes begin
+
+abbrev key : List Place → List ℕ → ℕ → ℕ
+key places o i = (place_of places (get o i % 4)).at
+
+-- From place p on, all are where they belong, behind all that begin before them.
+abbrev Behind : ℕ → ℕ → (ℕ → ℕ) → Type 0
+Behind count p u = (i j : ℕ) → i ≤ j → p ≤ j → j < count → u i ≤ u j
+
+-- After m neighbors were compared, the last one of them that may still move is the largest so far.
+abbrev Largest : ℕ → ℕ → (ℕ → ℕ) → Type 0
+Largest m p u = (i q : ℕ) → q ≡ min m p → i ≤ q → u i ≤ u q
+
+abbrev Planes : ℕ → List ℕ → Type 0
+Planes count o = (count ≤ length o) × ((i : ℕ) → i < count → get o i < count)
+
+stay : (u : ℕ → ℕ) (m p : ℕ) → u m ≤ u (suc m) → Largest m p u → Largest (suc m) p u
+stay u m p le most i q is before =
+    elim (let c : (p ≤ m) ⊎ (m < p) = omega in c) [
+      | inl done ↦ most i q (omega (is, done)) before
+      | inr more ↦
+          let last : q ≡ suc m = omega (is, more) in
+          subst (λ q. u i ≤ u q) (sym last)
+            (elim (let c : (i ≤ m) ⊎ (i ≡ suc m) = omega (last, before) in c) [
+              | inl less ↦ omega (most i m (omega more) less, le)
+              | inr same ↦ subst (λ i. u i ≤ u (suc m)) (sym same) omega
+              ])
+      ]
+
+change : (u v : ℕ → ℕ) (count p m : ℕ) → suc m < count → v m ≡ u (suc m) → v (suc m) ≡ u m → ((i : ℕ) → i ≢ m → i ≢ suc m → v i ≡ u i) → u (suc m) < u m → Behind count (suc p) u → Largest m p u →
+    Behind count (suc p) v × Largest (suc m) p v
+change u v count p m lt first second others less behind most =
+    let early : m < p = elim (let c : (m < p) ⊎ (p ≤ m) = omega in c) [ | inl e ↦ e | inr late ↦ absurd (omega (behind m (suc m) omega (omega late) lt, less)) ] in
+    ( λ i j le from_ lt2.
+        let same : v j ≡ u j = others j (λ e. omega (e, early, from_)) (λ e. omega (e, early, from_)) in
+        elim (let c : (i ≡ m) ⊎ ((i ≡ suc m) ⊎ ((i ≢ m) × (i ≢ suc m))) = which i in c) [
+          | inl e ↦ subst (λ i. v i ≤ v j) (sym e) (omega (first, same, behind (suc m) j (omega (early, from_)) from_ lt2))
+          | inr rest ↦ elim rest [
+              | inl e ↦ subst (λ i. v i ≤ v j) (sym e) (omega (second, same, behind m j (omega (early, from_)) from_ lt2))
+              | inr none ↦ omega (others i none.0 none.1, same, behind i j le from_ lt2)
+              ]
+          ]
+    , λ i q is le.
+        let last : q ≡ suc m = omega (is, early) in
+        subst (λ q. v i ≤ v q) (sym last)
+          (elim (let c : (i ≡ m) ⊎ ((i ≡ suc m) ⊎ ((i ≢ m) × (i ≢ suc m))) = which i in c) [
+            | inl e ↦ subst (λ i. v i ≤ v (suc m)) (sym e) (omega (first, second, less))
+            | inr rest ↦ elim rest [
+                | inl e ↦ subst (λ i. v i ≤ v (suc m)) (sym e) omega
+                | inr none ↦ omega (others i none.0 none.1, second, most i m (omega early) (let e : i ≤ m = omega (le, last, none.0, none.1) in e))
+                ]
+            ]) )
+  where
+    which : (i : ℕ) → (i ≡ m) ⊎ ((i ≡ suc m) ⊎ ((i ≢ m) × (i ≢ suc m)))
+    which i = elim (let c : ((i < m) ⊎ (i ≡ m)) ⊎ ((i ≡ suc m) ⊎ (suc m < i)) = omega in c) [
+        | inl a ↦ elim a [ | inl lt ↦ inr (inr (λ e. omega (e, lt), λ e. omega (e, lt))) | inr e ↦ inl e ]
+        | inr a ↦ elim a [ | inl e ↦ inr (inl e) | inr lt ↦ inr (inr (λ e. omega (e, lt), λ e. omega (e, lt))) ]
+        ]
+
+abbrev Turned : ℕ → List Place → ℕ → ℕ → List ℕ → Type 0
+Turned count places p m o = Planes count o × Behind count (suc p) (key places o) × Largest m p (key places o)
+
+one-turn : (count : ℕ) (places : List Place) (p m : ℕ) (o : List ℕ) → suc m < count → Turned count places p m o → Turned count places p (suc m) (turn places m o)
+unfolding turn
+one-turn count places p m o lt h = go (ltb (place_of places (b % 4)).at (place_of places (a % 4)).at) refl
+  where
+    a : ℕ
+    a = get o m
+    b : ℕ
+    b = get o (m + 1)
+    r : List ℕ
+    r = set (set o m b) (m + 1) a
+    at-m : get r m ≡ get o (suc m)
+    at-m = get_or-set-ne (set o m b) (m + 1) m a 0 (λ e. omega e) ∙ get_or-set_same o m b 0 (omega (lt, h.0.0)) ∙ ap (get o) (let e : m + 1 ≡ suc m = omega in e)
+    at-next : get r (suc m) ≡ get o m
+    at-next = ap (get r) (let e : suc m ≡ m + 1 = omega in e) ∙ get_or-set_same (set o m b) (m + 1) a 0 (omega (lt, h.0.0, length-set o m b))
+    others : (i : ℕ) → i ≢ m → i ≢ suc m → get r i ≡ get o i
+    others i n1 n2 = get_or-set-ne (set o m b) (m + 1) i a 0 (λ e. n2 (omega e)) ∙ get_or-set-ne o m i b 0 (λ e. n1 (sym e))
+    key-of : ℕ → ℕ
+    key-of v = (place_of places (v % 4)).at
+    next : key places o (suc m) ≡ key-of b
+    next = ap (λ i. key places o i) (let e : suc m ≡ m + 1 = omega in e)
+    few : (i : ℕ) → i < count → get r i < count
+    few i lt2 =
+        elim (let c : (i ≡ m) ⊎ ((i ≡ suc m) ⊎ ((i < m) ⊎ (suc m < i))) = omega in c) [
+          | inl e ↦ subst (λ i. get r i < count) (sym e) (subst (λ v. v < count) (sym at-m) (h.0.1 (suc m) lt))
+          | inr x ↦ elim x [
+              | inl e ↦ subst (λ i. get r i < count) (sym e) (subst (λ v. v < count) (sym at-next) (h.0.1 m (omega lt)))
+              | inr y ↦ subst (λ v. v < count) (sym (others i (λ e. omega (e, y)) (λ e. omega (e, y)))) (h.0.1 i lt2)
+              ]
+          ]
+    go : (c : Bool) → ltb (key-of b) (key-of a) ≡ c → Turned count places p (suc m) (cond c r o)
+    go true is =
+        let less = (ltb-eq-true_iff (key-of b) (key-of a)).0 is in
+        let x = change (key places o) (key places r) count p m lt (ap key-of at-m) (ap key-of at-next) (λ i n1 n2. ap key-of (others i n1 n2)) (omega (next, less)) h.1 h.2 in
+        ((omega (h.0.0, length-set (set o m b) (m + 1) a, length-set o m b), few), x.0, x.1)
+    go false is = (h.0, h.1, stay (key places o) m p (omega (next, (ltb-eq-false_iff (key-of b) (key-of a)).0 is)) h.2)
+
+turns : (count : ℕ) (places : List Place) (p n : ℕ) (o : List ℕ) → n < count → Planes count o → Behind count (suc p) (key places o) → Turned count places p n (each (turn places) n o)
+unfolding each
+turns count places p zero o lt few behind = (few, behind, λ i q is le. subst (λ q. key places o i ≤ key places o q) (let e : i ≡ q = omega (is, le) in e) omega)
+turns count places p (suc n) o lt few behind = one-turn count places p n (each (turn places) n o) lt (turns count places p n o (omega lt) few behind)
+
+one-pass : (count : ℕ) (places : List Place) (p : ℕ) (o : List ℕ) → p < count → Planes count o → Behind count (suc p) (key places o) → Planes count (pass count places o) × Behind count p (key places (pass count places o))
+unfolding pass
+one-pass count places p o lt few behind =
+    let t = turns count places p (count - 1) o (omega lt) few behind in
+    ( t.0
+    , λ i j le from_ lt2.
+        elim (let c : (j ≡ p) ⊎ (suc p ≤ j) = omega from_ in c) [
+          | inl e ↦ t.2 i j (omega (e, lt)) le
+          | inr later ↦ t.1 i j le later lt2
+          ] )
+
+passes : (count : ℕ) (places : List Place) (n : ℕ) (o : List ℕ) → n ≤ count → Planes count o → Planes count (each (next_pass count places) n o) × Behind count (count - n) (key places (each (next_pass count places) n o))
+unfolding each
+passes count places zero o le few = (few, λ i j a b c. absurd (omega (b, c)))
+passes count places (suc n) o le few =
+    let before = passes count places n o (omega le) few in
+    one-pass count places (count - suc n) (each (next_pass count places) n o) (omega le) before.0 (λ i j a b c. before.1 i j a (omega (b, le)) c)
+
+in-order : (count : ℕ) (places : List Place) → count ≤ 4 → Planes count (sorted count places) × Behind count 0 (key places (sorted count places))
+unfolding sorted
+in-order count places few =
+    let r = passes count places count (0 ∷ 1 ∷ 2 ∷ 3 ∷ []) omega (omega few, λ i lt. subst (λ v. v < count) (sym (itself i (omega (lt, few)))) lt) in
+    (r.0, λ i j a b c. r.1 i j a (omega b) c)
+  where
+    itself : (i : ℕ) → i < 4 → get (0 ∷ 1 ∷ 2 ∷ 3 ∷ []) i ≡ i
+    itself zero lt = refl
+    itself (suc zero) lt = refl
+    itself (suc (suc zero)) lt = refl
+    itself (suc (suc (suc zero))) lt = refl
+    itself (suc (suc (suc (suc i)))) lt = absurd (omega lt)
+
+-- ---- the planes that lie in the same rows
+
+-- What each step keeps that knows how many there were before.
+each-counted : {S : Type 0} (f : ℕ → S → S) (P : ℕ → S → Type 0) (n : ℕ) (s : S) → ((i : ℕ) (s : S) → i < n → P i s → P (suc i) (f i s)) → P 0 s → P n (each f n s)
+unfolding each
+each-counted f P zero s h p = p
+each-counted f P (suc n) s h p = h n (each f n s) omega (each-counted f P n s (λ i s lt. h i s (omega lt)) p)
+
+or-none : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+or-none true b h = absurd (true≢false h)
+or-none false b h = (refl, h)
+
+not-false : (a : Bool) → not a ≡ false → a ≡ true
+not-false true h = refl
+not-false false h = absurd (true≢false h)
+
+mod _ (z : Sizes) (places : List Place) (deep : ℕ) where
+  place : ℕ → Place
+  place k = place_of places k
+
+  -- Byte b of the rows of plane `first` is one of the last `more`, or a sample's of a plane that lies in them.
+  abbrev In_rows : ℕ → ℕ → ℕ → Type 0
+  In_rows first more b =
+      let l = place_of places first in
+      (l.line - more ≤ b)
+        ⊎ ((k : ℕ) × (x : ℕ) × (i : ℕ) × (k < z.count) × (x < (plane_of z k).wide) × (i < deep) × ((plane_of z k).high ≡ (plane_of z first).high) × ((place_of places k).line ≡ l.line)
+            × (l.at ≤ (place_of places k).at) × (b ≡ (place_of places k).at - l.at + x * (place_of places k).step + i))
+
+  -- What is known of the rows of plane `first` after n steps: all that is taken in them has its reason, and `all` counts no more than that.
+  abbrev Rows_known : ℕ → ℕ → ℕ → ℕ → Rows → Type 0
+  Rows_known first more next n w =
+      w.good ≡ true → (length w.seen ≡ (place_of places first).line) × (zeros w.seen + w.all ≤ (place_of places first).line) × ((b : ℕ) → get w.seen b ≢ 0 → In_rows first more b) × (next + min n 1 ≤ w.next)
+        × (n ≡ 0 → w.next ≡ next)
+
+  -- The planes stand in `order` as they begin.
+  abbrev Ordered_well : List ℕ → Type 0
+  Ordered_well order = (z.count ≤ 4) × Planes z.count order × Behind z.count 0 (key places order)
+
+  plane-taken : (order : List ℕ) (first more next n : ℕ) (w : Rows) → Ordered_well order → next < z.count → first ≡ get order next % 4 → 1 ≤ (place_of places first).line → Rows_known first more next n w →
+      Rows_known first more next (suc n) (take_plane z places order deep first w)
+  unfolding take_plane
+  plane-taken order first more next n w ordered lt is some known = go (not w.good || (leb z.count w.next || leb o.line from_)) refl
+    where
+      k : ℕ
+      k = get order w.next % 4
+      l : Place
+      l = place_of places k
+      o : Place
+      o = place_of places first
+      from_ : ℕ
+      from_ = l.at - o.at
+      wide : ℕ
+      wide = (plane_of z k).wide
+      r : Seen
+      r = see_row from_ l.step wide deep w.seen
+      bad : Bool
+      bad = not (eqb (plane_of z k).high (plane_of z first).high) || (not (eqb l.line o.line) || ltb o.line (from_ + (wide - 1) * l.step + deep))
+      more_rows : Rows
+      more_rows = record { seen = r.1; all = min (w.all + wide * deep) 18446744073709551615; next = w.next + 1; good = r.0 }
+      take : w.good ≡ true → w.next < z.count → (c : Bool) → bad ≡ c → Rows_known first more next (suc n) (cond c (record w { good = false }) more_rows)
+      take good few true e = λ h. absurd (true≢false (sym h))
+      take good few false e = λ new.
+          let before = known good in
+          let b1 = or-none (not (eqb (plane_of z k).high (plane_of z first).high)) (not (eqb l.line o.line) || ltb o.line (from_ + (wide - 1) * l.step + deep)) e in
+          let b2 = or-none (not (eqb l.line o.line)) (ltb o.line (from_ + (wide - 1) * l.step + deep)) b1.1 in
+          let high : (plane_of z k).high ≡ (plane_of z first).high = (eqb-eq-true_iff (plane_of z k).high (plane_of z first).high).0 (not-false _ b1.0) in
+          let line : l.line ≡ o.line = (eqb-eq-true_iff l.line o.line).0 (not-false _ b2.0) in
+          let fits : from_ + (wide - 1) * l.step + deep ≤ o.line = (ltb-eq-false_iff o.line (from_ + (wide - 1) * l.step + deep)).0 b2.1 in
+          let t = row-taken from_ l.step wide deep w.seen (omega (fits, before.0)) new in
+          let given = ordered.1.1 w.next few in
+          let same : k ≡ get order w.next = mod-eq_of_lt {n = get order w.next} {m = 4} (omega (given, ordered.0)) in
+          let after : o.at ≤ l.at = subst (λ f. (place_of places f).at ≤ l.at) (sym is) (ordered.2 next w.next (omega before.3) omega few) in
+          ( t.0 ∙ before.0
+          , omega (t.1, before.1)
+          , λ b taken. elim (t.2 b taken) [
+              | inl old ↦ before.2 b old
+              | inr s ↦ inr (k, s.0, s.1, omega (same, given), s.2, s.3, high, line, after, s.4)
+              ]
+          , omega before.3
+          , λ e. absurd (omega e) )
+      go : (c : Bool) → (not w.good || (leb z.count w.next || leb o.line from_)) ≡ c → Rows_known first more next (suc n) (cond c w (cond bad (record w { good = false }) more_rows))
+      go false e =
+          let c1 = or-none (not w.good) (leb z.count w.next || leb o.line from_) e in
+          let c2 = or-none (leb z.count w.next) (leb o.line from_) c1.1 in
+          take (not-false w.good c1.0) ((leb-eq-false_iff z.count w.next).0 c2.0) bad refl
+      go true e = λ good.
+          let before = known good in
+          ( before.0, before.1, before.2
+          , elim (let c : (1 ≤ n) ⊎ (n ≡ 0) = omega in c) [
+              | inl some ↦ omega (some, before.3)
+              | inr none ↦
+                  let here : w.next ≡ next = before.4 none in
+                  let own : k ≡ first = ap (λ i. get order i % 4) here ∙ sym is in
+                  let c1 : (not w.good || (leb z.count w.next || leb o.line from_)) ≡ false =
+                        ap (λ b. not b || (leb z.count w.next || leb o.line from_)) good ∙ ap (λ b. b || leb o.line from_) ((leb-eq-false_iff z.count w.next).1 (omega (here, lt)))
+                          ∙ (leb-eq-false_iff o.line from_).1 (omega (ap (λ k. (place_of places k).at) own, some)) in
+                  absurd (true≢false (sym e ∙ c1))
+              ]
+          , λ e. absurd (omega e) )
+
+  rows-known : (order : List ℕ) (first more next : ℕ) → Ordered_well order → next < z.count → first ≡ get order next % 4 → 1 ≤ (place_of places first).line → more ≤ (place_of places first).line →
+      let w = rows z places order deep first more next in
+      w.good ≡ true → w.all ≡ (place_of places first).line → (next < w.next) × ((b : ℕ) → b < (place_of places first).line → In_rows first more b)
+  unfolding rows
+  rows-known order first more next ordered lt is some fits good full =
+      let line = (place_of places first).line in
+      let s = (see (line - more) more (replicate line 0)).1 in
+      let t = ends-taken (line - more) more line (omega fits) in
+      let start : Rows = record { seen = s; all = more; next = next; good = true } in
+      let begin_ : Rows_known first more next 0 start =
+            λ h.
+              ( t.0 ∙ length-replicate {A = ℕ} line 0
+              , omega (t.1, all-free line)
+              , λ b taken. elim (t.2 b taken) [
+                  | inl old ↦ absurd (old (every-replicate 0 0 (λ v. v ≡ 0) line b refl refl))
+                  | inr e ↦ inl (omega e.2)
+                  ]
+              , omega
+              , λ e. refl ) in
+      let end_ = each-counted (next_taken z places order deep first) (Rows_known first more next) z.count start (λ i w lt2 known. plane-taken order first more next i w ordered lt is some known) begin_ good in
+      let w = each (next_taken z places order deep first) z.count start in
+      let none : zeros w.seen ≡ 0 = omega (end_.1, full) in
+      (omega (end_.3, lt), λ b less. end_.2 b (none-free w.seen b none (omega (less, end_.0))))
+
+  -- ---- the parts of a frame
+
+  -- Byte j of a frame is a sample's, or one of the `spare` ones behind a row of the first plane.
+  abbrev pub Accounted : ℕ → ℕ → Type 0
+  Accounted spare j =
+      ((k : ℕ) × (y : ℕ) × (x : ℕ) × (b : ℕ) × (k < z.count) × (y < (plane_of z k).high) × (x < (plane_of z k).wide) × (b < deep) × (j ≡ spot (place_of places k) y x + b))
+        ⊎ ((y : ℕ) × (i : ℕ) × (y < (plane_of z 0).high) × (i < spare) × (j ≡ end_of (place_of places 0) spare y + i))
+
+  abbrev Cover_known : ℕ → Cover → Type 0
+  Cover_known spare c = c.good ≡ true → ((j : ℕ) → j < c.end → Accounted spare j) × (c.next ≡ 0 → c.end ≡ 0)
+
+  -- One more part: whoever its bytes belong to, all of them are accounted for, and so are those before it.
+  part-known : (order : List ℕ) (spare : ℕ) (c : Cover) → Ordered_well order → ((k : ℕ) → k < z.count → 1 ≤ (place_of places k).line) → Cover_known spare c → Cover_known spare (cover z places order spare deep c)
+  unfolding cover starts_well end_of spot
+  part-known order spare c ordered some known = go (not c.good || leb z.count c.next) refl
+    where
+      first : ℕ
+      first = get order c.next % 4
+      l : Place
+      l = place_of places first
+      more : ℕ
+      more = cond (ltb 0 c.next) 0 spare
+      w : Rows
+      w = rows z places order deep first more c.next
+      high : ℕ
+      high = (plane_of z first).high
+      behind : Bool
+      behind = eqb more 0 || (eqb high (plane_of z 0).high && eqb l.line (place_of places 0).line)
+      none : (d : Cover) → Cover_known spare (record d { good = false })
+      none d h = absurd (true≢false (sym h))
+      -- Where bytes stand behind the rows, these are the first ones of the frame and as many and as long as the first plane's.
+      first-rows : 0 < more → behind ≡ true → (c.next ≡ 0) × (more ≡ spare) × (high ≡ (plane_of z 0).high) × (l.line ≡ (place_of places 0).line)
+      first-rows are b = by (ltb 0 c.next) refl
+        where
+          by : (t : Bool) → ltb 0 c.next ≡ t → (c.next ≡ 0) × (more ≡ spare) × (high ≡ (plane_of z 0).high) × (l.line ≡ (place_of places 0).line)
+          by true e = absurd (omega (are, ap (λ t. cond t 0 spare) e))
+          by false e =
+              let some_ : eqb more 0 ≡ false = (eqb-eq-false_iff more 0).1 (λ e. omega (e, are)) in
+              let both_ = and-both (eqb high (plane_of z 0).high) (eqb l.line (place_of places 0).line) (sym (ap (λ t. t || (eqb high (plane_of z 0).high && eqb l.line (place_of places 0).line)) some_) ∙ b) in
+              ( omega ((ltb-eq-false_iff 0 c.next).0 e)
+              , ap (λ t. cond t 0 spare) e
+              , (eqb-eq-true_iff high (plane_of z 0).high).0 both_.0
+              , (eqb-eq-true_iff l.line (place_of places 0).line).0 both_.1 )
+      new : c.good ≡ true → c.next < z.count → (eqb l.at c.end && (leb more l.line && (leb l.line 524303 && behind))) ≡ true → (w.good && eqb w.all l.line) ≡ true →
+          Cover_known spare (record { next = w.next; end = l.at + l.line * high; good = true })
+      new good lt starts full h =
+          let s1 = and-both (eqb l.at c.end) (leb more l.line && (leb l.line 524303 && behind)) starts in
+          let s2 = and-both (leb more l.line) (leb l.line 524303 && behind) s1.1 in
+          let s3 = and-both (leb l.line 524303) behind s2.1 in
+          let f = and-both w.good (eqb w.all l.line) full in
+          let at_ : l.at ≡ c.end = (eqb-eq-true_iff l.at c.end).0 s1.0 in
+          let fits : more ≤ l.line = (leb-eq-true_iff more l.line).0 s2.0 in
+          let less : get order c.next < z.count = ordered.1.1 c.next lt in
+          let few : first < z.count = subst (λ v. v < z.count) (sym (mod-eq_of_lt {n = get order c.next} {m = 4} (omega (less, ordered.0)))) less in
+          let long : 1 ≤ l.line = some first few in
+          let r = rows-known order first more c.next ordered lt refl long fits f.0 ((eqb-eq-true_iff w.all l.line).0 f.1) in
+          ( λ j before.
+              elim (let c : (j < c.end) ⊎ (c.end ≤ j) = omega in c) [
+                | inl old ↦ (known good).0 j old
+                | inr here ↦
+                    let i = j - l.at in
+                    let y = i / l.line in
+                    let b = i % l.line in
+                    let parts : y * l.line + b ≡ i = div-add-mod' i l.line in
+                    let in_ : b < l.line = mod-lt i (omega long) in
+                    let y_less : y < high = (div-lt_iff_lt-mul {k = l.line} {x = i} {y = high} (omega long)).1 (omega (before, at_, here)) in
+                    elim (r.1 b in_) [
+                      | inl end_ ↦
+                          let x = first-rows (omega (end_, in_)) s3.1 in
+                          let zero_ : c.end ≡ 0 = (known good).1 x.0 in
+                          inr (y, b - (l.line - more), omega (y_less, x.2), omega (in_, x.1), last l (place_of places 0) y b j x.3 x.1 end_ fits (omega (parts, at_, zero_, here)))
+                      | inr s ↦ inl (s.0, y, s.1, s.2, s.3, omega (y_less, s.6), s.4, s.5, pixel l (place_of places s.0) y b j s.1 s.2 s.7 s.8 s.9 (omega (parts, at_, here)))
+                      ]
+                ]
+          , λ e. absurd (omega (e, r.0)) )
+        where
+          pixel : (l m : Place) (y b j x i : ℕ) → m.line ≡ l.line → l.at ≤ m.at → b ≡ m.at - l.at + x * m.step + i → j ≡ l.at + (y * l.line + b) → j ≡ spot m y x + i
+          pixel l m y b j x i line le is whole = omega (ap (λ n. y * n) line, le, is, whole)
+          last : (l m : Place) (y b j : ℕ) → l.line ≡ m.line → more ≡ spare → l.line - more ≤ b → more ≤ l.line → j ≡ y * l.line + b → j ≡ end_of m spare y + (b - (l.line - more))
+          last l m y b j line same le fits whole = omega (ap (λ n. y * n) line, line, same, le, fits, whole)
+      go : (t : Bool) → (not c.good || leb z.count c.next) ≡ t →
+          Cover_known spare (cond t c (cond (eqb l.at c.end && (leb more l.line && (leb l.line 524303 && behind))) (cond (w.good && eqb w.all l.line) (record { next = w.next; end = l.at + l.line * high; good = true }) (record c { good = false })) (record c { good = false })))
+      go true e = known
+      go false e =
+          let c1 = or-none (not c.good) (leb z.count c.next) e in
+          starts (eqb l.at c.end && (leb more l.line && (leb l.line 524303 && behind))) refl (not-false c.good c1.0) ((leb-eq-false_iff z.count c.next).0 c1.1)
+        where
+          full : (t : Bool) → (w.good && eqb w.all l.line) ≡ t → (c.good ≡ true) → (c.next < z.count) → (eqb l.at c.end && (leb more l.line && (leb l.line 524303 && behind))) ≡ true →
+              Cover_known spare (cond t (record { next = w.next; end = l.at + l.line * high; good = true }) (record c { good = false }))
+          full true e good lt s = new good lt s e
+          full false e good lt s = none c
+          starts : (t : Bool) → (eqb l.at c.end && (leb more l.line && (leb l.line 524303 && behind))) ≡ t → (c.good ≡ true) → (c.next < z.count) →
+              Cover_known spare (cond t (cond (w.good && eqb w.all l.line) (record { next = w.next; end = l.at + l.line * high; good = true }) (record c { good = false })) (record c { good = false }))
+          starts true e good lt = full (w.good && eqb w.all l.line) refl good lt e
+          starts false e good lt = none c
+
+  -- If the reader's own test says yes, each byte of a frame is a sample's, or stands behind a row of the first plane.
+  pub every-counted : (spare room : ℕ) → z.count ≤ 4 → ((k : ℕ) → k < z.count → 1 ≤ (place_of places k).line) → covered z places spare room deep ≡ true → (j : ℕ) → j < room → Accounted spare j
+  unfolding covered
+  every-counted spare room few some yes_ j lt =
+      let order = sorted z.count places in
+      let start : Cover = record { next = 0; end = 0; good = true } in
+      let o = in-order z.count places few in
+      let c = each (next_cover z places order spare deep) z.count start in
+      let known = each-counted (next_cover z places order spare deep) (λ i. Cover_known spare) z.count start (λ i c lt2. part-known order spare c (few, o.0, o.1) some) (λ h. (λ j lt. absurd (omega lt), λ e. refl)) in
+      let a = and-both c.good (leb z.count c.next && eqb c.end room) yes_ in
+      let b = and-both (leb z.count c.next) (eqb c.end room) a.1 in
+      (known a.0).0 j (omega (lt, (eqb-eq-true_iff c.end room).0 b.1))

@@ -1,0 +1,383 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Whole blocks inside a long match: `ln_holds`, `ln_ended` and `ln_carried` of `prototype/fast/lastcm.h`. A long match goes on for thousands of
+//! bytes, so up to 32 of them are one question, where the match mostly carries as many. A match ends at the same places each time, as at the
+//! number that every record has anew. So how often it ended after bytes of each form is counted, and as the match foretells the bytes, the chances
+//! of all places are known before the block. If the match doesn't carry it, they also say how likely it ended where.
+
+use lists::{at16, at32, at64, at8, long, put16, put32, put8};
+use matches::{formed, reformed, there, Held, Matches, Told, NEVER};
+use mirror::Side;
+
+ghost { from Rattle.mirror.specs use Goes };
+
+/// How likely a match carries a block at first, of 65536, by how likely its places say that: 65535 * exp(-1.4 * 2 ^ (k - 14)).
+pub const HOLDS: [u16; 20] = [
+    65529, 65523, 65512, 65490, 65445, 65356, 65177, 64822, 64116, 62729, 60044, 55013, 46181, 32543, 16160, 3985, 242, 0, 0, 0,
+];
+
+/// What is known of where matches end.
+#[derive(Drop, Clone)]
+pub struct Leaps {
+    pub risk: Vec<u32>, // by the form of the bytes before: how often matches ended there, of 2^32
+    pub hold: Vec<u16>, // by the kind of a block: how often a match carried all of it
+    pub broke: Vec<u8>, // a bit for every 4 bytes: did a match end there?
+    pub look: usize,    // the next place where a block may begin
+    pub watch: usize,   // 1 + the kind of a block that wasn't asked for, or 0
+    pub goal: u32,      // and how long the match is by now if it carried that
+    pub wrong: usize,   // the byte that ended a block, so that it isn't the match's
+}
+
+fn held() -> Vec<u16>
+    ensures { result ≡ specs.held }
+{
+    let mut out: Vec<u16> = Vec::new();
+    for k in 0..480usize {
+        out.push(at16(&HOLDS, k / 24));
+    }
+    out
+}
+
+pub fn fresh() -> Leaps
+    ensures { result ≡ specs.fresh }
+{
+    Leaps { risk: vec![8388608; 16384], hold: held(), broke: Vec::new(), look: 0, watch: 0, goal: 0, wrong: NEVER }
+}
+
+/// With room for `count` groups of 32 bytes.
+fn wider(broke: &mut Vec<u8>, count: usize)
+    ensures { broke.new ≡ specs.wider count broke.old }
+{
+    'wider: while broke.len() < count {
+        broke.push(0);
+    }
+}
+
+/// Before byte `from` of n: what was found in the bytes before stays known.
+pub fn begin(l: &mut Leaps, from: usize, n: usize)
+    ensures { l.new ≡ specs.begun l.old from n }
+{
+    wider(&mut l.broke, n / 32 + 8);
+    l.look = from;
+    l.watch = 0;
+    l.wrong = NEVER;
+}
+
+/// A match ended at byte i.
+fn mark(broke: &mut Vec<u8>, i: usize)
+    ensures { broke.new ≡ specs.marked broke.old i }
+{
+    let v = at8(broke, i / 32);
+    put8(broke, i / 32, v | 1u8 << (i / 4 % 8) as u32);
+}
+
+/// The last byte of `buf` came, which was `byte`. `h` is the match before it, and `form` that of the bytes before it.
+#[inline(always)]
+pub fn noted(l: &mut Leaps, h: &Held, o: &Told, buf: &[u8], byte: u8, form: u32)
+    ensures { l.new ≡ specs.noted l.old h.now o.now buf.now byte form }
+{
+    if h.len < 8 {
+        return;
+    }
+    let right = there(o, buf, h.ptr) == byte;
+    if h.len >= 16 {
+        let i = formed(form, 0, 18);
+        let r = at32(&l.risk, i);
+        put32(&mut l.risk, i, if right { r - r / 128 } else { r + (4294967295 - r) / 8 });
+    }
+    if !right {
+        mark(&mut l.broke, buf.len().saturating_sub(1));
+    }
+}
+
+// ---- before a block
+
+/// Whether a match carried a block of this kind.
+fn moved(hold: &mut Vec<u16>, kind: usize, all: bool)
+    ensures { hold.new ≡ specs.moved hold.old kind all }
+{
+    let p = at16(hold, kind);
+    put16(hold, kind, if all { p + (65535 - p) / 32 } else { p - p / 32 });
+}
+
+/// The last block that wasn't asked for: did the match carry it?
+fn watched(l: &mut Leaps, len: u32)
+    ensures { l.new ≡ specs.watched l.old len }
+{
+    if l.watch > 0 {
+        moved(&mut l.hold, l.watch - 1, len >= l.goal || len == 65535);
+        l.watch = 0;
+    }
+}
+
+fn least(a: usize, b: usize) -> usize
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// How many bytes a block has at most, from byte j on: it ends before `until`, before a multiple of 256, where the match ends and where the next one
+/// begins that was named.
+fn room(h: &Held, o: &Told, j: usize, until: usize) -> usize
+    ensures value { result ≡ specs.room h.now o.now j until }
+    ensures small { (result ≤ 32) × (result ≤ until - j) }
+{
+    let most = least(least(32, 256 - j % 256), until.saturating_sub(j));
+    let due = at64(&o.named, o.next) as usize;
+    let most = if due > j { least(most, due - j) } else { most };
+    if h.stop != NEVER { least(most, h.stop.saturating_sub(h.ptr)) } else { most }
+}
+
+/// The `count` bytes that a match foretells from place `from` on. If that is near, it goes on in what it foretells.
+fn foretold(o: &Told, buf: &[u8], from: usize, count: usize) -> Vec<u8>
+    requires { count ≤ 32 }
+    ensures value { result ≡ specs.foretold o.now buf.now from count }
+    ensures long { length result ≡ count }
+{
+    let mut g: Vec<u8> = Vec::with_capacity(32);
+    for k in 0..count {
+        let i = from.saturating_add(k);
+        g.push(if i < 4294967296 && i >= buf.len() { at8(&g, i - buf.len()) } else { there(o, buf, i) });
+    }
+    g
+}
+
+/// One place of a block: which chance is its, that the match ends there, what that is, and the form of the bytes after it.
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub spot: usize,
+    pub chance: u32,
+    pub form: u32,
+}
+
+/// The places before the bytes `next`, up to the first where the match may well end.
+fn ahead(risk: &[u32], form: u32, next: &[u8]) -> Vec<Step>
+    requires { length next.now ≤ 32 }
+    ensures value { result ≡ specs.ahead risk.now form next.now }
+    ensures long { length result ≤ length next.now }
+{
+    let mut form = form;
+    let mut out: Vec<Step> = Vec::with_capacity(32);
+    for &b in next {
+        let spot = formed(form, 0, 18);
+        let chance = at32(risk, spot);
+        if chance >= 1073741824 {
+            break;
+        }
+        form = reformed(form, b);
+        out.push(Step { spot, chance, form });
+    }
+    out
+}
+
+/// How likely it is that the match ends at one of these places, of 2^27, as if only one could be it.
+fn sum(steps: &[Step]) -> u32
+    ensures { result ≡ specs.sum 0 steps.now }
+{
+    let mut all: u32 = 0;
+    for &s in steps {
+        all = all.wrapping_add(s.chance / 32);
+    }
+    all
+}
+
+/// Whether the bytes from place p on are the first `count` of `next`.
+fn alike(o: &Told, buf: &[u8], p: usize, next: &[u8], count: usize) -> bool
+    requires { count ≤ 32 }
+    ensures { result ≡ specs.alike o.now buf.now p next.now count }
+{
+    let mut same = true;
+    for k in 0..count {
+        same = same && there(o, buf, p.saturating_add(k)) == at8(next, k);
+    }
+    same
+}
+
+/// Whether a match ended in one of `count` groups of 4 bytes.
+fn broken(broke: &[u8], group: usize, count: usize) -> bool
+    requires { (count ≤ 32) × (group < 2 ^ 32) }
+    ensures { result ≡ specs.broken broke.now group count }
+{
+    let mut any = false;
+    for k in 0..count {
+        any = any || (at8(broke, (group + k) / 8) >> ((group + k) % 8) as u32) % 2 == 1;
+    }
+    any
+}
+
+/// What else tells whether the match carries a block: how long it is, whether the match before it says the same, and whether one ended where the
+/// block comes from, when those bytes came.
+fn kind(broke: &[u8], h: &Held, o: &Told, buf: &[u8], next: &[u8], run: usize, all: u32, n: usize) -> usize
+    requires { run ≤ 32 }
+    ensures { result ≡ specs.kind broke.now h.now o.now buf.now next.now run all n }
+{
+    let level = least(long(all as usize).saturating_sub(13) as usize, 19);
+    let len = if h.len < 48 { 0 } else if h.len < 96 { 1 } else if h.len < 512 { 2 } else { 3 };
+    let there = h.len2 > 0 && h.ptr2.saturating_add(run) <= if h.stop2 != NEVER { h.stop2 } else { buf.len() };
+    let other = if !there { 0 } else if alike(o, buf, h.ptr2, next, run) { 4 } else { 8 };
+    let ended = h.ptr < 4294967296 && h.ptr + 32 <= n && broken(broke, h.ptr / 4, (h.ptr % 4 + run + 3) / 4);
+    level * 24 + len + other + if ended { 12 } else { 0 }
+}
+
+/// What is asked of the next bytes: whether the match carries all of these places. p: how likely that is, of 4096, or 0 if it isn't asked.
+#[derive(Drop)]
+pub struct Asked {
+    pub p: u32,
+    pub kind: usize,
+    pub next: Vec<u8>,
+    pub steps: Vec<Step>,
+}
+
+/// Nothing is asked.
+fn unasked() -> Asked
+    ensures value { result ≡ specs.unasked }
+    ensures none { (result.p ≡ 0) × (length result.steps ≡ 0) }
+{
+    Asked { p: 0, kind: 0, next: Vec::new(), steps: Vec::new() }
+}
+
+/// Whether the bytes after `buf` are one question. The block ends before `until`, and the data have n bytes.
+pub fn asks(l: &mut Leaps, t: &Matches, buf: &[u8], n: usize, until: usize) -> Asked
+    ensures value { (l.new, result) ≡ specs.asks l.old t.now buf.now n until }
+    ensures small { result.p < 4096 }
+    ensures long { (0 < result.p → 8 ≤ length result.steps) × (length result.steps ≤ 32) × (length result.steps ≤ until - length buf.now) }
+{
+    let j = buf.len();
+    let h = &t.held;
+    watched(l, h.len);
+    if h.len < 32 {
+        l.look = j.saturating_add(least((32 - h.len) as usize, 8));
+        return unasked();
+    }
+    let next = foretold(&t.told, buf, h.ptr, room(h, &t.told, j, until));
+    let steps = ahead(&l.risk, t.trust.form, &next);
+    let run = steps.len();
+    if run < 8 {
+        l.look = j.saturating_add(run + 1);
+        return unasked();
+    }
+    l.look = j.saturating_add(run);
+    let kind = kind(&l.broke, h, &t.told, buf, &next, run, sum(&steps), n);
+    let p = at16(&l.hold, kind);
+    if p < 58982 {
+        l.watch = kind.saturating_add(1);
+        l.goal = h.len.wrapping_add(run as u32);
+        return unasked();
+    }
+    Asked { p: least(p as usize / 16, 4095) as u32, kind, next, steps }
+}
+
+// ---- the block
+
+/// The chances of the places before each one, each a little more than it is.
+fn totals(steps: &[Step]) -> Vec<u32>
+    ensures { result ≡ specs.totals 0 steps.now }
+{
+    let mut all: u32 = 0;
+    let mut out: Vec<u32> = Vec::with_capacity(33);
+    for &s in steps {
+        out.push(all);
+        all = all.wrapping_add(s.chance / 32 + 1);
+    }
+    out.push(all);
+    out
+}
+
+/// How likely the match ended in the first half of these places, of 4096.
+fn half(t: &[u32], lo: usize, mid: usize, hi: usize) -> u32
+    ensures value { result ≡ specs.half t.now lo mid hi }
+    ensures small { result < 4096 }
+{
+    let below = at32(t, lo);
+    let all = at32(t, hi).wrapping_sub(below) as u64;
+    let p = if all > 0 { at32(t, mid).wrapping_sub(below) as u64 * 4096 / all } else { 0 };
+    if p < 32 { 32 } else if p > 4064 { 4064 } else { p as u32 }
+}
+
+/// At which place the match ended.
+fn ended<S: Side>(s: &mut S, t: &[u32], span: usize, want: usize) -> usize
+    requires { (0 < span) × (span ≤ 32) }
+    ensures goes { Goes S-Side.writes (specs.ended 5 t.now 0 span) (S-Side.spot s.old) (S-Side.spot s.new) result }
+    ensures small { result < span }
+    ensures wanted { S-Side.writes ≡ true → want < span → result ≡ want }
+{
+    let mut lo: usize = 0;
+    let mut hi = span;
+    for left in 0..5usize {
+        if hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if s.bit(half(t, lo, mid, hi), want < mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+    }
+    lo
+}
+
+/// How many bytes the match carries.
+pub fn carries<S: Side>(s: &mut S, a: &Asked, want: usize) -> usize
+    requires { (a.now.p < 4096) × (0 < length a.now.steps) × (length a.now.steps ≤ 32) }
+    ensures goes { Goes S-Side.writes (specs.carries a.now) (S-Side.spot s.old) (S-Side.spot s.new) result }
+    ensures small { result ≤ length a.now.steps }
+    ensures wanted { S-Side.writes ≡ true → want ≤ length a.now.steps → result ≡ want }
+{
+    let span = a.steps.len();
+    if s.bit(a.p, want == span) {
+        return span;
+    }
+    ended(s, &totals(&a.steps), span, want)
+}
+
+/// How many of these places have the byte that d has.
+pub fn right(a: &Asked, d: &[u8], j: usize) -> usize
+    requires { length a.now.steps ≤ 32 }
+    ensures small { result ≤ length a.now.steps }
+    ensures same { specs.Same a.now d.now j result }
+{
+    let mut k: usize = 0;
+    'right: while k < a.steps.len() && at8(&a.next, k) == at8(d, j.saturating_add(k)) {
+        k += 1;
+    }
+    k
+}
+
+/// The match carried k of these places, so their chances fall.
+fn calmer(risk: &mut Vec<u32>, steps: &[Step], k: usize)
+    ensures { risk.new ≡ specs.calmer k steps.now risk.old }
+{
+    let mut left = k;
+    for &s in steps {
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        if s.chance >= 1048576 {
+            put32(risk, s.spot, s.chance - s.chance / 128);
+        }
+    }
+}
+
+/// The match carried k bytes from byte j on.
+pub fn learned(l: &mut Leaps, a: &Asked, j: usize, k: usize)
+    ensures { l.new ≡ specs.learned l.old a.now j k }
+{
+    let all = k == a.steps.len();
+    moved(&mut l.hold, a.kind, all);
+    if !all {
+        let end = j.saturating_add(k);
+        l.wrong = end;
+        l.look = end.saturating_add(1);
+        mark(&mut l.broke, end);
+    }
+    calmer(&mut l.risk, &a.steps, k);
+}
+
+/// The form of the bytes after k of these places.
+pub fn after(a: &Asked, k: usize) -> u32
+    ensures { result ≡ specs.after a.now k }
+{
+    if k > 0 && k <= a.steps.len() { a.steps[k - 1].form } else { 0 }
+}

@@ -1,5 +1,7 @@
 -- One of 16 symbols at once: `tk_symbol` of prototype/fast/token.h, float by float; and yes or no from a sum of logarithms: `tk_judge`.
 
+pub mod Writing
+
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.choices.specs use Tree, bind, bit16, done, share
 from Rattle.core.specs.Numbers.Bits use of_f32
@@ -149,6 +151,9 @@ chance t f k = cond f.known (get t (f.to * 16 + k) % 32768) 2048
 unfoldable pub log : ℕ → Float
 log p = whole (pos (bits_of (whole (pos p))) -ℤ pos 1157627904)
 
+unfoldable pub logged : Float → Float
+logged p = whole (pos (bits_of p) -ℤ pos 1157627904)
+
 unfoldable pub row : List Found → ℕ → Found
 row l i = get_or l i (record { to = 0; meta = 0; known = false; check = 0 })
 
@@ -178,10 +183,19 @@ rows b h s0 s1 = record { rows = listed (found_at b h) 8; logs = logs_to 8 b h; 
 unfoldable pub said : Rows → ℕ → ℕ → Float
 said r i k = by (getf r.w i) (getf r.logs (i * 16 + k))
 
-unfoldable pub raw : Rows → ℕ → Float
-raw r k =
-    let d = plus (plus (plus (said r 0 k) (said r 1 k)) (plus (said r 2 k) (said r 3 k))) (plus (plus (said r 4 k) (said r 5 k)) (plus (said r 6 k) (said r 7 k))) in
-    float (unsigned 64 (cut (within d (float 1304952832)) +ℤ pos 1157627904) % 2 ^ 32)
+unfoldable pub summed : Rows → ℕ → Float
+summed r k = plus (plus (plus (said r 0 k) (said r 1 k)) (plus (said r 2 k) (said r 3 k))) (plus (plus (said r 4 k) (said r 5 k)) (plus (said r 6 k) (said r 7 k)))
+
+-- The chance that a sum of logarithms stands for.
+unfoldable pub raised : Float → Float
+raised d = float (unsigned 64 (cut (within d (float 1304952832)) +ℤ pos 1157627904) % 2 ^ 32)
+
+abbrev pub raw : Rows → ℕ → Float
+raw r k = raised (summed r k)
+
+-- Something else is known too: the logarithms of its chances, and how much they count.
+abbrev pub raw_with : Rows → List Float → Float → ℕ → Float
+raw_with r more weight k = raised (plus (summed r k) (by weight (getf more k)))
 
 unfoldable pub pair : List Float → ℕ → Float
 pair x i = plus (getf x i) (getf x (i + 8))
@@ -192,8 +206,14 @@ total x = plus (plus (plus (pair x 0) (pair x 4)) (plus (pair x 2) (pair x 6))) 
 unfoldable pub scaled : List Float → Float → ℕ → Float
 scaled x to k = by (getf x k) to
 
+unfoldable pub evened : List Float → List Float
+evened x = listed (scaled x (per ONE (total x))) 16
+
 unfoldable pub chances : Rows → List Float
-chances r = let x = listed (raw r) 16 in listed (scaled x (per ONE (total x))) 16
+chances r = evened (listed (raw r) 16)
+
+unfoldable pub chances_with : Rows → List Float → Float → List Float
+chances_with r more weight = evened (listed (raw_with r more weight) 16)
 
 -- How much of 65536 lies below the share of symbol k. Each has 2 at least.
 unfoldable pub under : List Float → ℕ → ℕ
@@ -264,8 +284,23 @@ learned (suc i) r p v s0 s1 b = wiser r p v s0 s1 i (learned i r p v s0 s1 b)
 unfoldable pub paid : Bank → List ℕ → ℕ → Bank
 paid b l v = record b { spent = plus b.spent (cost (cond (ltb v 15) (get l (v + 1)) 65536 - get l v)) }
 
-unfoldable pub answered : Bank → Rows → ℕ → ℕ → ℕ → ℕ × Bank
-answered b r s0 s1 v = let p = chances r in (v, learned 8 r p v s0 s1 (paid b (shares p) v))
+unfoldable pub answered : Bank → Rows → List Float → ℕ → ℕ → ℕ → ℕ × Bank
+answered b r p s0 s1 v = (v, learned 8 r p v s0 s1 (paid b (shares p) v))
 
 unfoldable pub symbol : Bank → List ℕ → ℕ → ℕ → Tree (ℕ × Bank)
-symbol b h s0 s1 = let r = rows b h s0 s1 in bind (share (shares (chances r))) (λ v. done (answered b r s0 s1 v))
+symbol b h s0 s1 = let r = rows b h s0 s1 in bind (share (shares (chances r))) (λ v. done (answered b r (chances r) s0 s1 v))
+
+-- ---- the same with something else that is known
+
+unfoldable pub off_more : List Float → List Float → ℕ → ℕ → Float
+off_more more p v k = by (missed p v k) (getf more k)
+
+unfoldable pub weighted : Float → List Float → List Float → ℕ → Float
+weighted weight more p v = plus weight (by (total (listed (off_more more p v) 16)) (float 816043786))
+
+unfoldable pub answered_with : Bank → Rows → List Float → List Float → Float → ℕ → ℕ → ℕ → (ℕ × Float) × Bank
+answered_with b r p more weight s0 s1 v = let a = answered b r p s0 s1 v in ((a.0, weighted weight more p v), a.1)
+
+unfoldable pub symbol_with : Bank → List ℕ → ℕ → ℕ → List Float → Float → Tree ((ℕ × Float) × Bank)
+symbol_with b h s0 s1 more weight =
+    let r = rows b h s0 s1 in let p = chances_with r more weight in bind (share (shares p)) (λ v. done (answered_with b r p more weight s0 s1 v))

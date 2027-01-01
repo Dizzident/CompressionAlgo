@@ -52,6 +52,7 @@ typedef struct {                                      // the longest recent matc
     uint64_t late[4];                                 // the hashes that are asked for MX_LATE bytes later, as the table takes long to come; 0: none
     Ctr e1[65536], e2[MX_FORMS];                      // how often it was right: by the next byte and the last two; by the form of the last bytes
     float ew[64 * 3];
+    uint8_t *broke;                           // a bit for every 4 bytes: did a match end there? Or NULL
     uint32_t form;                            // form: of the last bytes, with each digit as the same sign
 } MxMatch;
 
@@ -202,7 +203,7 @@ static __attribute__((always_inline)) inline void mx_follow_by(MxMatch *m, const
     }
     if (m->len > 0 && buf[m->ptr] == byte) { m->ptr++; m->len += m->len < 65535; if (named && m->ptr >= m->stop) m->len = 0; }
     else {
-        if (m->len >= MX_KEEP) { m->ptr2 = m->ptr + 1; m->len2 = !named || m->ptr2 < m->stop; m->miss = 0; if (named) m->stop2 = m->stop; }
+        if (m->len >= MX_KEEP) { m->ptr2 = m->ptr + 1; m->len2 = !named || m->ptr2 < m->stop; m->miss = 0; if (named) m->stop2 = m->stop; if (m->broke) m->broke[i >> 5] |= (uint8_t)(1 << (i >> 2 & 7)); }
         m->len = 0;
     }
     if (i + 1 >= MX_LEN) {

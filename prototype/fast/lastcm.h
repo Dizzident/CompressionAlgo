@@ -14,11 +14,14 @@
 //
 // Where arithmetic foretells a number (arith.h), its next digit stands in for what one of the contexts remembers.
 //
+// Short data is coded by two such lists of contexts together (opinion.h).
+//
 // Weights are whole numbers of 16 bits. The plain version (-DDC_PLAIN) does the same arithmetic, with the same roundings.
 #pragma once
 #include <math.h>
 #include "match.h"
 #include "arith.h"
+#include "columns.h"
 #include "relate.h"
 #include "back.h"
 #include "after.h"
@@ -78,7 +81,7 @@ enum { LN_TEXT, LN_EVEN, LN_TABLES, LN_CODE, LN_ROWS, LN_LISTS };
 // saved as much on the other half.
 enum { LN_HBITS = 13, LN_HRATE = 4, LN_QBITS = 12, LN_QRATE = 2 };       // of the tables by form
 enum { LNQ_BACK, LNQ_SUM, LNQ_KEPT, LNQ_TELL, LNQ_ALL };                 // voices that may contradict the match
-enum { LN_PIXELS = LN_LISTS, LN_COLORS, LN_ALL, LN_WIDEST = 1 << 16, LN_NARROWEST = 16 };
+enum { LN_PIXELS = LN_LISTS, LN_COLORS, LN_ALL, LN_TEXTS = LN_ALL, LN_OTHERS, LN_EVERY, LN_WIDEST = 1 << 16, LN_NARROWEST = 16 };
 #define LN_WIDE(list, row, pixel) ((int)(row) << 6 | ((pixel) - 1) << 4 | (list))
 #define LN_KINDOF(list) ((list) & 15)
 // The neighbors, a bit for each. With one byte a pixel, L: to the left, U: above, by how many pixels and rows: L, 2L, 3L, U; UL, UR, 2U, U2L; U2R, 2UR, 2UL, 4L; 3U, U3R, U3L, 2U2R.
@@ -89,16 +92,18 @@ enum { LN_PIXELS = LN_LISTS, LN_COLORS, LN_ALL, LN_WIDEST = 1 << 16, LN_NARROWES
 #define LN_SET_(j, a, b, c, d, e, f, g, h, k, l, m, n) {LN_BY(a, j), LN_BY(b, j), LN_BY(c, j), LN_BY(d, j), LN_BY(e, j), LN_BY(f, j), LN_BY(g, j), LN_BY(h, j), LN_BY(k, j), LN_BY(l, j), LN_BY(m, j), LN_BY(n, j)}
 #define LN_SET(j, set) LN_SET_(j, set)
 static const uint32_t LN_MASK3[2][16] __attribute__((aligned(64))) = {LN_SET(2, LN_OFPIXELS), LN_SET(2, LN_OFCOLORS)}, LN_MASK4[2][16] __attribute__((aligned(64))) = {LN_SET(3, LN_OFPIXELS), LN_SET(3, LN_OFCOLORS)};
-static const uint32_t LN_A[LN_ALL][16] __attribute__((aligned(64))) = {
+static const uint32_t LN_A[LN_EVERY][16] __attribute__((aligned(64))) = {
     {0xffff00, 0, 0xff, 0xf0ff, 0xff, 0xff, 0xffff, ~0u, 0, 0, 0xffffff, 0xff0000},
     {0xffc0, 0xff, 0xff00ff, 0xffc0, 0xff0000ff, 0xff00ff00, 0xffffff, 0xff, 0xffff0000, 0, 0xf0ff, 0xff00},
     {0xf0f0f0f0, 0xff, 0xffff0000, 0xf0, 0, 0, 0, 0xffffff, 0, 0xff00, 0, 0xf0f0f0f0},
     {0, 0xffff00, 0xff0000ff, 0, 0xffc0, 0, 0xff, 0xff00, 0xfc, 0xff0000, 0xffff, 0},
-    {0, 0xff, 0, 0xffffff, 0, 0, 0xff, ~0u, 0xffe00000, 0, 0xffff, 0xc0ff00}, LN_SET(0, LN_OFPIXELS), LN_SET(0, LN_OFCOLORS)};
-static const uint32_t LN_B[LN_ALL][16] __attribute__((aligned(64))) = {
-    {0, 0, 0, 0, 0, 0, 0, ~0u}, {0, 0xfff8ff00, 0, 0, 0xf0ff, 0xfff0}, {[3] = 0xffff, [11] = 0xf0f0f0f0}, {[2] = 0xf0ff, [8] = 0xffff00}, {[7] = 0xffff, [11] = 0xfff8ff00}, LN_SET(1, LN_OFPIXELS), LN_SET(1, LN_OFCOLORS)};
+    {0, 0xff, 0, 0xffffff, 0, 0, 0xff, ~0u, 0xffe00000, 0, 0xffff, 0xc0ff00}, LN_SET(0, LN_OFPIXELS), LN_SET(0, LN_OFCOLORS),
+    {0xffff00, 0xffff00ff, 0, 0xffff, 0xff, ~0u, 0xff, 0xff, 0, 0, 0xffff, 0},                         // for a second opinion, see opinion.h
+    {0, 0xff, 0, 0, 0, 0, 0xffff, 0, 0, 0xff00ff00, 0, 0xf0f0f0f0}};
+static const uint32_t LN_B[LN_EVERY][16] __attribute__((aligned(64))) = {
+    {0, 0, 0, 0, 0, 0, 0, ~0u}, {0, 0xfff8ff00, 0, 0, 0xf0ff, 0xfff0}, {[3] = 0xffff, [11] = 0xf0f0f0f0}, {[2] = 0xf0ff, [8] = 0xffff00}, {[7] = 0xffff, [11] = 0xfff8ff00}, LN_SET(1, LN_OFPIXELS), LN_SET(1, LN_OFCOLORS), {[5] = 0xffff}, {0}};
 static const int LN_AFTER[3] = {5, 3, 4};                   // which contexts give way to what came after the same values
-static const uint8_t LN_AUTO[LN_ALL] = {2, 0, 0, 1, 1, 1, 1};    // which of the automata in auto.h selects a row of counters
+static const uint8_t LN_AUTO[LN_EVERY] = {2, 0, 0, 1, 1, 1, 1, 0, 0};    // which of the automata in auto.h selects a row of counters
 
 // The length of the records, for each 4 KB: the distance at which most bytes come again, or the last block's, unless another is clearly better. Only LN_TABLES asks for it.
 enum { LN_STEP = 12, LN_STEPS = 256, LN_STAY = 40 };
@@ -174,6 +179,7 @@ typedef struct {
     uint32_t signs, fh[2][256];                              // the last four bytes that were neither letters nor digits; and all of each field, in this line and the one before
     uint16_t ind2[65536];                                    // the last two bytes that came after these two
     int64_t fat[2][256];                                     // where the fields of this line began, and those of the one before
+    Columns columns;
     int count;                                               // are numbers foretold?
     Arith nums;
     const uint8_t *buf;
@@ -186,6 +192,7 @@ typedef struct {
     int32_t wide, pixel;                                     // of a picture: the length of a row, and of a pixel
     uint32_t beat;                                           // the length of a row, found anew at every byte
     uint8_t alike[64] __attribute__((aligned(64)));          // how often, of late, a byte was the same as the one 64 before, 63, .. 1
+    uint32_t off;                                            // is this line the same as the one before so far (0), or this field (1), or neither (2)?
     Near near;                                               // the last, as it is large
 } LnPast;
 // Byte i was b. The row is as long as the distance at which most bytes come again, the near ones first, or as before unless another is clearly
@@ -253,6 +260,9 @@ LN_IN void ln_seen(LnPast *y, int64_t i, int b, const int list, const int more) 
     y->shape = (k ^ y->cls) & 15 ? (y->shape + k) * 0x9E3779B1u : y->shape;
     y->cls = y->cls << 4 | (k & 15);
     y->num = ln_2(k & LN_DIGIT ? y->num | 1 : y->num, k & LN_DIGIT ? 3 : (uint32_t)b);
+    const int64_t above = y->fat[y->cur ^ 1][y->field] + (i - y->fat[y->cur][y->field]);       // the same place in this field of the line before
+    if (y->field > y->fields[y->cur ^ 1] || !y->bol || above >= y->bol || y->buf[above] != b) y->off = 2;
+    if (k & LN_CUT) y->off = b != '\n' && y->off;
     if (k & LN_LETTER) y->let = ln_2(y->let, (uint32_t)b | 32); else { y->l1 = y->let ? y->let : y->l1; y->let = 0; }
     y->signs = k & (LN_LETTER | LN_DIGIT) ? y->signs : y->signs << 8 | (uint32_t)b;
     if (!(k & LN_CUT)) y->fhash = ln_2(y->fhash, (uint32_t)b);
@@ -260,9 +270,10 @@ LN_IN void ln_seen(LnPast *y, int64_t i, int b, const int list, const int more) 
         y->fh[y->cur][y->field] = y->fhash;
         y->fhash = 0;
         if (b == '\n') { y->fields[y->cur] = y->field; y->cur ^= 1; y->field = 0; y->num = 0; y->shape = 0; y->pbol = y->bol; y->bol = i + 1; } else y->field += y->field < 255;
+        y->field = cl_seen(&y->columns, b, y->field);
         y->fat[y->cur][y->field] = i + 1;
     }
-    if (y->count) ar_seen(&y->nums, b, y->c4);
+    if (y->count) ar_seen(&y->nums, b, y->c4, y->columns.wide ? y->field + 1 : 0);
     if (y->rel.on) rl_seen(&y->rel, y->buf, i, b);
     if (more & 2) ne_seen(&y->near, b);
     if (more & 1) bk_seen(&y->back, y->buf, i, b);
@@ -270,6 +281,16 @@ LN_IN void ln_seen(LnPast *y, int64_t i, int b, const int list, const int more) 
 }
 
 // ---- the predictor
+#ifndef LN_RISK0
+#define LN_RISK0 23
+#endif
+#ifndef LN_BLOCKB
+#define LN_BLOCKB 5
+#endif
+#ifndef LN_RISKB
+#define LN_RISKB 14
+#endif
+enum { LN_BLOCK = 1 << LN_BLOCKB, LN_RISKS = LN_RISKB, LN_LEVELS = 20, LN_KINDS = LN_LEVELS * 24 };
 typedef struct { uint16_t whole, one, two, spare; } LnRun;   // how often the last byte came again; each bit of it, up to the first wrong one; and of the one before
 typedef struct {                                             // what is worked out for a byte before it is coded
     uint32_t x[16], o[2][16], h2[16], f[16];                 // the hashes; where the entries and slots lie; the second nibble's hashes; the features
@@ -278,9 +299,12 @@ typedef struct {                                             // what is worked o
     int len, old, set;                                       // set: whether that has been done, as a match may settle it alone
     uint32_t back;                                           // the byte that distances foretell | 256 | how surely << 9, or 0
     uint32_t c4, c8, told, field, by1, by2, after[AF_KEYS];                  // told: the digit foretold, as an entry; or 0; field: the same by relations; by1, by2: what else selects weights
+    int hold, wrong, span; uint32_t hp, form; uint16_t odds[LN_BLOCKB];                            // a block that the match may carry, see ln_holds(): 1 + how far it did, or 0 if that isn't asked; this byte is known not to be the match's; and how likely
 } __attribute__((aligned(64))) LnSoon;
 typedef struct Ln {
     // The bits' weights, for pairs of inputs. 16384 is 1. A half byte has 15 nodes: 1 is its first bit, and 2k and 2k+1 come after node k.
+    int brief;                                               // 1: is the data so short that another list may have a say?
+    struct Opinion *opinion;                                   // another list that has a say, or NULL
     int16_t w[4][17][8][16][2] __attribute__((aligned(64))); // by the match (3: for the byte that was ruled out), the first half, and the node
     int16_t u[3][512][8][4][2] __attribute__((aligned(64))); // three more sets: by the last byte, the kinds of the last two, and the column; the half, and the bit's place in it
     float v[17][4][16] __attribute__((aligned(64)));         // and the second layer's, by the first half and the node
@@ -300,6 +324,13 @@ typedef struct Ln {
     int64_t most;                                            // the encoder stops when it has written more than this
     int64_t pause, paused;                                   // and pauses at the first multiple of 256 from `pause` on, 1 or more; where it did, or 0 if it came to the end
     LnSoon held[LN_AHEAD];                                   // what it had made ready there
+    int64_t ahead, wrong;                                    // the encoder has made ready what comes before `ahead`; the byte that ended a block
+    int watch, was, span;                                    // 1 + the kind of the last block, if it wasn't asked for; and how long the match was before it; the length of the block
+    uint32_t chance[LN_BLOCK] __attribute__((aligned(64))), spot[LN_BLOCK], forms[LN_BLOCK];   // of the places of this block: the chance that the match ends there, where that is counted, and the form after it
+    int64_t look;                                            // the next place where a block may begin
+    uint32_t form;                                           // of the bytes that the matches know, as in MxMatch
+    uint32_t risk[1 << LN_RISKS];                            // by that form: how often matches ended there, of 2^32
+    uint16_t hold[LN_KINDS];                                       // how often a match carries all of a block: by its length, whether the match before it says the same, and whether one ended where it comes from
     LnPast y;
     Kept kept;
     uint32_t c4, as, hist, turn;
@@ -367,19 +398,22 @@ static Ln *ln_new(int64_t n, int64_t own, int which) {
     for (int k = 0; k < 1 << LN_HBITS; k++) m->formed[k] = 32768;
     for (int v = 0; v < LNQ_ALL; v++) for (int k = 0; k < 1 << LN_QBITS; k++) m->quarrel[v][k] = 32768;
     kp_new(&m->kept);
+    static const uint16_t HOLDS[LN_LEVELS] = {65529, 65523, 65512, 65490, 65445, 65356, 65177, 64822, 64116, 62729, 60044, 55013, 46181, 32543, 16160, 3985, 242};   // as likely as the chances say: 65535 * exp(-1.4 * 2^(level - 14))
+    for (int k = 0; k < LN_KINDS; k++) m->hold[k] = HOLDS[k / 24];
+    for (int k = 0; k < 1 << LN_RISKS; k++) m->risk[k] = 1u << LN_RISK0;
     for (int r = 0; r <= AF_MOST; r++) { m->alone[r] = 32768; for (int k = 0; k < 8; k++) m->against[r][k] = 24000; }
     for (int k = 0; k < AF_KEYS; k++) for (int r = 0; r < 64; r++) m->run[LN_AFTER[k]][64 + r] = (LnRun){(uint16_t)(65536 * (1 - 1.0 / (1.5 + (r >> 1)))), 55000, 45000, 0};
     for (int r = 0; r < 64; r++) m->run[LN_FIELD][64 + r] = (LnRun){(uint16_t)(65536 * (1 - 1.0 / (1.5 + (r >> 1)))), 55000, 45000, 0};
     return m;
 }
-static void ln_free(Ln *m) { free(m->y.steps); rl_free(&m->y.rel); bk_free(&m->y.back); af_free(&m->y.after); free(m); }
+static void ln_free(Ln *m) { free(m->y.steps); free(m->f.broke); rl_free(&m->y.rel); bk_free(&m->y.back); af_free(&m->y.after); free(m); }
 // The bytes that one takes which sees `own` of the n bytes, at most
 static int64_t ln_takes(int64_t n, int64_t own) {
     const int b = ilog2u((uint64_t)n) - 1, more = n >= 2 << 20 ? LN_MORE : 0, tb = b < 10 ? 10 : b > LN_TB + more ? LN_TB + more : b, lb = b < 10 ? 10 : b > LN_LB + more ? LN_LB + more : b;
     const size_t *const size = LN_SIZES(tb, lb, ln_fb(own));
     int64_t all = 2 << 20;                               // whole pages
     for (int i = 0; i < 5; i++) all += (int64_t)size[i];
-    return all + (int64_t)(9 * rl_room(own)) + (8ll << RL_BITS) + (own >> LN_STEP) * 2 + (int64_t)bk_room(own) + (int64_t)af_room(AF_BITS);
+    return all + (int64_t)(9 * rl_room(own)) + (8ll << RL_BITS) + (own >> LN_STEP) * 2 + (own >> 5) + (int64_t)bk_room(own) + (int64_t)af_room(AF_BITS);
 }
 // Goes on from what a has learned of `from` bytes on its own, for data that ends at n.
 static Ln *ln_fork(const Ln *a, int64_t from, int64_t n) {
@@ -393,6 +427,7 @@ static Ln *ln_fork(const Ln *a, int64_t from, int64_t n) {
    
     m->t = part[1]; m->last = part[2]; m->f.at = part[3]; m->f.line = m->f.at + (a->f.line - a->f.at);
     if (a->y.steps) { m->y.steps = got(calloc((size_t)(n >> LN_STEP) + 2, sizeof(uint16_t))); memcpy(m->y.steps, a->y.steps, (size_t)(from >> LN_STEP) * sizeof(uint16_t)); }
+    if (a->f.broke) { m->f.broke = got(calloc((size_t)(n >> 5) + 8, 1)); memcpy(m->f.broke, a->f.broke, (size_t)(from >> 5) + 1); }
     rl_fork(&m->y.rel, &a->y.rel, n);
     bk_fork(&m->y.back, &a->y.back); af_fork(&m->y.after, &a->y.after);
     ne_begin(&m->y.near);
@@ -476,8 +511,8 @@ LN_IN void ln_features(const LnPast *y, const uint8_t *buf, int64_t i, LnSoon *s
     const uint32_t above = line && up < y->bol ? buf[up] : 0, next = line && up + 1 < y->bol ? buf[up + 1] : 0, bf = had && from < y->bol ? buf[from] : 0;
     const uint32_t whole = had ? y->fh[cur ^ 1][field] : 0, two = y->ind2[y->c4 & 0xffff] + 0x20000u, into = (uint32_t)(i - y->fat[cur][field]);     // whole: all of the field above
     // Place 2 has the last byte too, by its mask. Where a number is near, that is taken off again: 0x9E3779B1 / 0xC2B2AE35 modulo 2^32, as the hash multiplies them
-    const uint32_t near2 = more & 2 && y->near.context[1] ? ln_2(y->near.context[1], 1) + 0x3000000u - (y->c4 & 255) * LN_OFF : y->let + 3;
-    const uint32_t near8 = more & 2 && y->near.context[0] ? ln_2(y->near.context[0], 0) + 0x3000000u : bf + 0x70000 + (field << 8);
+    const uint32_t near2 = more & 2 && y->near.context[1] ? ln_2(y->near.context[1], 1) + 0x3000000u - (y->c4 & 255) * LN_OFF : y->let || !(LN_KIND[y->c4 & 255] & LN_DIGIT) ? y->let + 3 : y->fhash + 0x4c0003;
+    const uint32_t near8 = more & 2 && y->near.context[0] ? ln_2(y->near.context[0], 0) + 0x3000000u : bf + 0x70000 + (field << 8) + (y->off << 20);
     const uint32_t five = ln_2(y->signs, y->let) + 21;
 #ifdef MX_SIMD
     // written as one: to read what was written in parts, the processor would have to wait
@@ -755,9 +790,20 @@ static const uint32_t LN_PLACE[16] __attribute__((aligned(64))) = N16(PLACE), LN
 #undef DEEP
 #undef N16
 #endif
+typedef struct {
+    float fine[16] __attribute__((aligned(64)));             // for each node, the logarithm of the odds to base 2
+#ifdef MX_SIMD
+    __m512i in[8], W[8], q[4]; __m512 d[4], V[4];
+#elif defined MX_HALF
+    __m256i in[8][2], W[8][2], q[4][2]; __m256 d[4][2], V[4][2];
+#else
+    int16_t in[16][16]; int32_t dq[4][16]; float d[4][16];
+#endif
+    int32_t place[16];
+} LnMid;
 // Codes half a byte: c0 is 1, or 16 + the first half. No weight and no counter serves two of the 15 nodes in it, so all that could come is
 // predicted at once, and what did come is learned at once. Bit by bit, each would wait for the one before.
-LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const int half, const int c0, const int out) {
+LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const int half, const int c0, const int out, const int phase, LnMid *mid) {      // phase 1: only says what it foretells, 2: only learns, 1 left what it needs in `mid`; 0: all
     const int first = half ? c0 & 15 : 0, x = half ? 1 + first : 0;
     const int near = out && (!half || out >> 4 == c0), no = half ? out & 15 : out >> 4 & 15;   // near: it may go as the byte that is ruled out
     int16_t (*const w)[16][2] = m->w[b->lq][x], (*const wn)[16][2] = m->w[3][x];
@@ -769,7 +815,9 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
 #ifdef MX_SIMD
     // the inputs, in pairs, for 16 nodes: from the counters
     const __m512i one32 = _mm512_castps_si512(_mm512_set1_ps(1.0f));
-    __m512i in[8];
+    __m512i in[8], W[8], q[4];
+    __m512 d[4], V[4];
+    if (phase == 2) { memcpy(in, mid->in, sizeof in); memcpy(W, mid->W, sizeof W); memcpy(q, mid->q, sizeof q); memcpy(d, mid->d, sizeof d); memcpy(V, mid->V, sizeof V); memcpy(place, mid->place, sizeof place); } else {
 #pragma GCC unroll 4
     for (int i = 0; i < 4; i++) {
         __m512i y[2];
@@ -807,7 +855,7 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
         }
     }
     // times each of the four sets of weights
-    __m512i W[8], q[4], q2[4];
+    __m512i q2[4];
     const __m512i deep = _mm512_load_si512(LN_PLACE);
 #pragma GCC unroll 8
     for (int i = 0; i < 8; i++) {
@@ -821,7 +869,6 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
             to[s] = i < 2 ? _mm512_madd_epi16(in[i], a) : LN_ADD(to[s], in[i], a);
         }
     }
-    __m512 d[4], V[4];
 #pragma GCC unroll 4
     for (int s = 0; s < 4; s++) {
         const __m512i a = _mm512_srai_epi32(_mm512_add_epi32(q[s], q2[s]), 1);                          // 2^23 is 1
@@ -834,11 +881,15 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
     #undef VV
     const __m512 to = _mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(sum, _mm512_set1_ps(177.445678f)), _mm512_set1_ps(2047.0f)), _mm512_set1_ps(-2047.0f));      // as mx_squash
     _mm512_store_si512(place, _mm512_add_epi32(_mm512_cvttps_epi32(to), _mm512_set1_epi32(2048)));
+    if (phase == 1) { _mm512_store_ps(mid->fine, sum); memcpy(mid->in, in, sizeof in); memcpy(mid->W, W, sizeof W); memcpy(mid->q, q, sizeof q); memcpy(mid->d, d, sizeof d); memcpy(mid->V, V, sizeof V); memcpy(mid->place, place, sizeof place); return 0; }
+    }
 #elif defined MX_HALF
     // As above, each vector in two halves: the first has the nodes of the first three bits, the second those of the last. [2]: which half.
     const __m256i one32 = _mm256_castps_si256(_mm256_set1_ps(1.0f));
     const __m256i *const PLACE = (const __m256i *)LN_PLACE, *const DEEP = (const __m256i *)LN_DEEP, *const not = (const __m256i *)LN_LANE.way[no];
-    __m256i in[8][2];
+    __m256i in[8][2], W[8][2], q[4][2];
+    __m256 d[4][2], V[4][2];
+    if (phase == 2) { memcpy(in, mid->in, sizeof in); memcpy(W, mid->W, sizeof W); memcpy(q, mid->q, sizeof q); memcpy(d, mid->d, sizeof d); memcpy(V, mid->V, sizeof V); memcpy(place, mid->place, sizeof place); } else {
 #pragma GCC unroll 4
     for (int i = 0; i < 4; i++) {
 #pragma GCC unroll 2
@@ -881,8 +932,6 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
             in[4 + i][f] = _mm256_sub_epi16(_mm256_xor_si256(y, sign), sign);
         }
     }
-    __m256i W[8][2], q[4][2];
-    __m256 d[4][2], V[4][2];
 #pragma GCC unroll 2
     for (int f = 0; f < 2; f++) {
         __m256i to[4], to2[4];                               // two sums of each, as the processor adds several at once
@@ -912,12 +961,16 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
         #undef VV
         const __m256 most = _mm256_max_ps(_mm256_min_ps(_mm256_mul_ps(sum, _mm256_set1_ps(177.445678f)), _mm256_set1_ps(2047.0f)), _mm256_set1_ps(-2047.0f));
         _mm256_store_si256((__m256i *)place + f, _mm256_add_epi32(_mm256_cvttps_epi32(most), _mm256_set1_epi32(2048)));
+        if (phase == 1) _mm256_store_ps(mid->fine + 8 * f, sum);
+    }
+    if (phase == 1) { memcpy(mid->in, in, sizeof in); memcpy(mid->W, W, sizeof W); memcpy(mid->q, q, sizeof q); memcpy(mid->d, d, sizeof d); memcpy(mid->V, V, sizeof V); memcpy(mid->place, place, sizeof place); return 0; }
     }
 #else
     int16_t in[16][16];
     int32_t dq[4][16];
     float d[4][16];
-    for (int k = 1; k < 16; k++) {
+    if (phase == 2) { memcpy(in, mid->in, sizeof in); memcpy(dq, mid->dq, sizeof dq); memcpy(d, mid->d, sizeof d); memcpy(place, mid->place, sizeof place); }
+    else for (int k = 1; k < 16; k++) {
         const int deep = ln_depth(k);
         for (int j = 0; j < 8; j++) {
             const float p1 = (float)(m->row[j]->c[k] >> 4) + 0.5f;
@@ -936,10 +989,13 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
             d[s][k] = (float)dq[s][k] * 0x1p-23f;
             g[s] = (notway >> k & 1 ? vn[s][deep] : v[s][k]) * d[s][k];
         }
-        float y = ((g[0] + g[2]) + (g[1] + g[3])) * 177.445678f;
+        float y = (g[0] + g[2]) + (g[1] + g[3]);
+        if (phase == 1) mid->fine[k] = y;
+        y = y * 177.445678f;
         y = y < 2047.0f ? y : 2047.0f; y = y > -2047.0f ? y : -2047.0f;
         place[k] = (int)y + 2048;
     }
+    if (phase == 1) { memcpy(mid->in, in, sizeof in); memcpy(mid->dq, dq, sizeof dq); memcpy(mid->d, d, sizeof d); memcpy(mid->place, place, sizeof place); return 0; }
 #endif
     // the bits
     const int byte = half ? b->byte & 15 : b->byte >> 4;
@@ -948,7 +1004,7 @@ LN_IN int ln_nibble(Ln *m, Coder *c, const LnKnown *l, const LnBits *b, const in
 #pragma GCC unroll 4
     for (int z = 0; z < 4; z++) {
         if (half && z == 3 && near && k == (16 | no) >> 1) { k = k << 1 | (~no & 1); coded = 7; ev[3] = 0; break; }     // it is known
-        const int p = SQUASH_T[place[k]], is = code(c, byte >> (3 - z) & 1, p);
+        const int p = SQUASH_T[place[k]], is = phase ? byte >> (3 - z) & 1 : code(c, byte >> (3 - z) & 1, p);
         ev[z] = (float)((is << 12) - p) * (LN_VR / 4096);
         k = k << 1 | is;
     }
@@ -1169,24 +1225,251 @@ LN_IN void ln_remember(Ln *m, const LnSoon *q, const LnKnown *l, int byte, uint3
 
 // The encoder, some bytes ahead: the match before byte j, and what leads to its contexts, unless the match will settle it. begins: byte j is the
 // first of a part, and the match knows the one before already.
-LN_IN void ln_ready(Ln *m, const uint8_t *buf, int64_t j, LnSoon *q, const int begins, const int list, const int more) {
-    if (!begins) mx_follow(&m->f, buf, j - 1, buf[j - 1], m->y.c4);
+// A long match goes on for thousands of bytes, and to ask for each of them took a quarter of the time. So the next LN_BLOCK bytes are one question where a match is long and mostly carries as much.
+// A match ends at the same places each time, as at the number that every record has anew. How often it ended after bytes of each form is counted, and as the match foretells the bytes, the chances of
+// all places of the block are known before it: together they say how likely the block holds, and if it doesn't, one by one, where it ended. A place that is likely to be the end is asked for alone.
+#ifndef LN_HOLDS
+#define LN_HOLDS 32          // so long the match has to be
+#endif
+#ifndef LN_FIRM
+#define LN_FIRM 0.9          // and so likely that it carries the block, by the last ones of the kind
+#endif
+#ifndef LN_RISKY
+#define LN_RISKY 2           // a place with a chance of 1 in 2^2 isn't in a block
+#endif
+#ifndef LN_CALMS
+#define LN_CALMS 7
+#endif
+#ifndef LN_ALARM
+#define LN_ALARM 3
+#endif
+#ifndef LN_CALM
+#define LN_CALM 20           // a chance below 2^20 of 2^32 stays as it is in a block
+#endif
+#ifndef LN_SHORT
+#define LN_SHORT 8           // a block has so many bytes at least
+#endif
+#ifndef LN_NOTED
+#define LN_NOTED 8           // in a block, one place in so many is noted for later matches
+#endif
+#ifndef LN_LAST
+#define LN_LAST 16           // so many bytes back what is worked out from the last bytes begins again after a block. A text's lines, words and numbers are followed all the way
+#endif
+#ifndef LN_WARM
+#define LN_WARM 12
+#endif
+enum { LN_FM = (int)(0x9E3779B1u << 2) };                    // see mx_formed(): 16 of these multiplied are 0, so only the last 15 bytes count
+LN_IN uint32_t ln_formed(uint32_t form, int b) { return (form + ((unsigned)(b - '0') < 10 ? 1u : (uint32_t)b + 2)) * (uint32_t)LN_FM; }
+LN_IN uint32_t ln_spot(uint32_t form) { return (form ^ form >> 15) * 0x85EBCA6Bu >> (32 - LN_RISKS); }
+LN_IN uint32_t ln_last4(const uint8_t *end) { uint32_t w; memcpy(&w, end - 4, 4); return __builtin_bswap32(w); }
+// After byte i. The encoder does this in the order of the bytes too, ahead of what it codes
+LN_IN void ln_follow(Ln *m, const uint8_t *buf, int64_t i, int byte, uint32_t c4, uint32_t form) {      // form: with this byte
+    if (m->f.len >= MX_FAR) {
+        uint32_t *const r = &m->risk[ln_spot(m->form)];
+        if (buf[m->f.ptr] == byte) *r -= *r >> LN_CALMS; else *r += ~*r >> LN_ALARM;
+    }
+    m->form = form;
+    mx_follow(&m->f, buf, i, byte, c4);
+}
+// The chances of the next `most` places, up to the first that is risky: how many that are, and their sum. next: the LN_BLOCK bytes that the match foretells; end: where those that are known end
+LN_IN int ln_chances(Ln *m, const uint8_t *end, const uint8_t *next, int most, uint32_t *sum) {
+#ifdef MX_SIMD
+    const __m512i one = _mm512_set1_epi32(1), two = _mm512_set1_epi32(2), zero = _mm512_setzero_si512();
+    #define SIGNS(p) ({ const __m512i x_ = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(p))); \
+        _mm512_mask_mov_epi32(_mm512_add_epi32(x_, two), _mm512_cmplt_epu32_mask(_mm512_sub_epi32(x_, _mm512_set1_epi32('0')), _mm512_set1_epi32(10)), one); })
+    __m512i a = SIGNS(end - 16), b = SIGNS(next), c = SIGNS(next + 16);
+    #undef SIGNS
+    // what 1, 2, 4, 8 and 16 bytes give together
+    #define TWICE(s, by) do { const __m512i k_ = _mm512_set1_epi32((int)(by)); \
+        c = _mm512_add_epi32(c, _mm512_mullo_epi32(_mm512_alignr_epi32(c, b, 16 - s), k_)); b = _mm512_add_epi32(b, _mm512_mullo_epi32(_mm512_alignr_epi32(b, a, 16 - s), k_)); \
+        a = _mm512_add_epi32(a, _mm512_mullo_epi32(_mm512_alignr_epi32(a, zero, 16 - s), k_)); } while (0)
+    const uint32_t m1 = (uint32_t)LN_FM, m2 = m1 * m1, m4 = m2 * m2, m8 = m4 * m4;
+    TWICE(1, m1); TWICE(2, m2); TWICE(4, m4); TWICE(8, m8);
+    #undef TWICE
+    const __m512i by = _mm512_set1_epi32(LN_FM), mix = _mm512_set1_epi32((int)0x85EBCA6Bu), risky = _mm512_set1_epi32((int)(1u << (32 - LN_RISKY)));
+    a = _mm512_mullo_epi32(a, by); b = _mm512_mullo_epi32(b, by); c = _mm512_mullo_epi32(c, by);
+    _mm512_store_si512(m->forms, b); _mm512_store_si512(m->forms + 16, c);
+    #define SPOTS(f) ({ const __m512i f_ = (f); _mm512_srli_epi32(_mm512_mullo_epi32(_mm512_xor_si512(f_, _mm512_srli_epi32(f_, 15)), mix), 32 - LN_RISKS); })
+    const __m512i s0 = SPOTS(_mm512_alignr_epi32(b, a, 15)), s1 = SPOTS(_mm512_alignr_epi32(c, b, 15));
+    #undef SPOTS
+    const __m512i r0 = _mm512_i32gather_epi32(s0, m->risk, 4), r1 = _mm512_i32gather_epi32(s1, m->risk, 4);
+    _mm512_store_si512(m->spot, s0); _mm512_store_si512(m->spot + 16, s1);
+    _mm512_store_si512(m->chance, r0); _mm512_store_si512(m->chance + 16, r1);
+    const uint64_t stop = (uint64_t)_mm512_cmpge_epu32_mask(r0, risky) | (uint64_t)_mm512_cmpge_epu32_mask(r1, risky) << 16 | 1ull << most;
+    const int run = __builtin_ctzll(stop);
+    const uint32_t in = (uint32_t)((1ull << run) - 1);
+    *sum = (uint32_t)_mm512_reduce_add_epi32(_mm512_add_epi32(_mm512_maskz_srli_epi32((__mmask16)in, r0, 5), _mm512_maskz_srli_epi32((__mmask16)(in >> 16), r1, 5)));
+    return run;
+#else
+    uint32_t form = m->form, all = 0;
+    int run = 0;
+    (void)end;
+    for (; run < most; run++) {
+        const uint32_t s = ln_spot(form), r = m->risk[s];
+        if (r >> (32 - LN_RISKY)) break;
+        m->spot[run] = s; m->chance[run] = r; all += r >> 5;
+        m->forms[run] = form = ln_formed(form, next[run]);
+    }
+    *sum = all;
+    return run;
+#endif
+}
+// The match carried k of these places: their chances fall. All are taken as they were before the block, so it doesn't matter if some are the same one
+LN_IN void ln_calmer(Ln *m, int k) {
+#ifdef MX_SIMD
+    const uint32_t in = (uint32_t)((1ull << k) - 1);
+    const __m512i least = _mm512_set1_epi32(1 << LN_CALM);
+#pragma GCC unroll 2
+    for (int h = 0; h < 2; h++) {
+        const __m512i r = _mm512_load_si512(m->chance + 16 * h);
+        const __mmask16 of = _mm512_mask_cmpge_epu32_mask((__mmask16)(in >> 16 * h), r, least);
+        if (of) _mm512_mask_i32scatter_epi32(m->risk, of, _mm512_load_si512(m->spot + 16 * h), _mm512_sub_epi32(r, _mm512_srli_epi32(r, LN_CALMS)), 4);
+    }
+#else
+    for (int b = 0; b < k; b++) if (m->chance[b] >> LN_CALM) m->risk[m->spot[b]] = m->chance[b] - (m->chance[b] >> LN_CALMS);
+#endif
+}
+// Is there a block from j on that is one question? Then m->span is its length, and this is how likely yes is, of 4096; or else 0
+static __attribute__((noinline)) uint32_t ln_holds(Ln *m, const uint8_t *buf, int64_t j, int64_t n) {
+    const int len = m->f.len;
+    if (m->watch) {                                          // the last one was no question. Did it hold?
+        uint16_t *const p = &m->hold[m->watch - 1];
+        *p = (uint16_t)(len >= m->was + m->span || len == 65535 ? *p + ((65535 - *p) >> 5) : *p - (*p >> 5));
+        m->watch = 0;
+    }
+    if (len < LN_HOLDS) { m->look = j + (LN_HOLDS - len < 8 ? LN_HOLDS - len : 8); return 0; }        // so that this is seldom asked
+    const MxMatch *const f = &m->f;
+    const int64_t from = f->ptr, over = (j | 255) + 1;       // the encoder may pause at multiples of 256
+    int most = LN_BLOCK;
+    if (over - j < most) most = (int)(over - j);
+    if (n - j < most) most = (int)(n - j);
+    if (f->named) {                                          // `from` may lie in another part then. The next that is named begins with a block
+        if (f->due - j < most) most = (int)(f->due - j);
+        if (f->stop != INT64_MAX && f->stop - from < most) most = (int)(f->stop - from);
+    }
+    const uint8_t *next = buf + from;
+    uint8_t again[LN_BLOCK] = {0};
+    if (most < LN_BLOCK || (from < j && from + LN_BLOCK > j)) { for (int b = 0; b < most; b++) again[b] = from > j || from + b < j ? buf[from + b] : again[b - (j - from)]; next = again; }
+    uint32_t sum;
+    const int run = ln_chances(m, buf + j, next, most, &sum);
+    if (run < LN_SHORT) { m->look = j + run + 1; return 0; }
+    const int lg = ilog2u(sum | 1) - 13, by = lg < 0 ? 0 : lg >= LN_LEVELS ? LN_LEVELS - 1 : lg;
+    int kind = by * 24 + (len < 48 ? 0 : len < 96 ? 1 : len < 512 ? 2 : 3);
+    if (f->len2 > 0 && (f->named && f->stop2 != INT64_MAX ? f->ptr2 + run <= f->stop2 : f->ptr2 + run <= j)) kind += memcmp(buf + f->ptr2, next, (size_t)run) ? 8 : 4;     // does the match before it say the same?
+    if (from >= 0 && from + LN_BLOCK <= n) {                 // did a match end in the fours that the block comes from, when they were coded?
+        uint32_t w; memcpy(&w, f->broke + (from >> 5), 4);
+        if (w >> (from >> 2 & 7) & ((1u << (((from & 3) + run + 3) >> 2)) - 1)) kind += 12;
+    }
+    m->span = run; m->look = j + run;
+    const uint32_t p = m->hold[kind];
+    if (p < (uint32_t)(LN_FIRM * 65536)) { m->watch = kind + 1; m->was = len; return 0; }
+    m->was = kind;
+    return p >> 4 > 4095 ? 4095 : p >> 4;
+}
+// Where it ended, if it did: in the first half or the other, and so on, by the chances. c is NULL: note them for the encoder, which knows k before it codes this
+LN_IN int ln_ended(Coder *c, const Ln *m, int k, uint16_t *odds) {
+    uint32_t sums[LN_BLOCK + 1];                             // of the chances before each place
+    sums[0] = 0;
+    for (int b = 0; b < m->span; b++) sums[b + 1] = sums[b] + (m->chance[b] >> 5) + 1;
+    int lo = 0, hi = m->span;                                // it is one of lo .. hi - 1
+    for (int at = 0; hi - lo > 1; at++) {
+        const int mid = (lo + hi) >> 1, p = (int)((uint64_t)(sums[mid] - sums[lo]) * 4096 / (sums[hi] - sums[lo])), odd = p < 32 ? 32 : p > 4064 ? 4064 : p;
+        if (!c) odds[at] = (uint16_t)odd;
+        if (c ? code(c, 0, odd) : k < mid) hi = mid; else lo = mid;
+    }
+    return lo;
+}
+LN_IN void ln_say_ended(Coder *c, int span, int k, const uint16_t *odds) {
+    int lo = 0, hi = span;
+    for (int at = 0; hi - lo > 1; at++) { const int mid = (lo + hi) >> 1; if (code(c, k < mid, odds[at])) hi = mid; else lo = mid; }
+}
+// The match carried k bytes from i on: what they teach
+static __attribute__((noinline)) void ln_carried(Ln *m, const uint8_t *buf, int64_t i, int k, const int list, const int more) {
+    MxMatch *const f = &m->f;
+    LnPast *const y = &m->y;
+    const int64_t e = i + k;
+    uint16_t *const p = &m->hold[m->was];
+    *p = (uint16_t)(k == m->span ? *p + ((65535 - *p) >> 5) : *p - (*p >> 5));
+    if (k < m->span) { m->wrong = e; m->look = e + 1; f->broke[e >> 5] |= (uint8_t)(1 << (e >> 2 & 7)); }
+    if (!k) return;
+    ln_calmer(m, k);
+    m->form = m->forms[k - 1];
+    f->ptr += k; f->len = f->len + k < 65535 ? f->len + k : 65535;
+    if (f->len2 > 0 && f->named && (f->stop2 != INT64_MAX ? f->ptr2 + k >= f->stop2 : f->ptr2 + k > e)) f->len2 = 0;
+    if (f->len2 > 0) {
+        if (!memcmp(buf + f->ptr2, buf + i, (size_t)k)) { f->ptr2 += k; f->len2 = f->len2 + k < 65535 ? f->len2 + k : 65535; if (f->len2 >= MX_KEEP) f->miss = 0; }
+        else for (int b = 0; b < k && f->len2 > 0; b++) {
+            if (buf[f->ptr2++] == buf[i + b]) { f->len2 += f->len2 < 65535; if (f->len2 >= MX_KEEP) f->miss = 0; } else f->len2 = ++f->miss > MX_MISS ? 0 : 1;
+        }
+    }
+    for (int64_t b = i + LN_NOTED; b <= e; b += LN_NOTED) {
+        const uint32_t c4 = ln_last4(buf + b), h = mx_mix(c4 * 0x9E3779B1u), at = (h & 0xffff) * 12 >> 16;
+        MxPlaces *const to = &f->at[mx_mix((c4 >> 8) * 0x9E3779B1u) >> (32 - f->ab + 4)];
+        to->at[at] = (int32_t)b; to->is[at] = (uint8_t)(h >> 24);
+    }
+    int64_t b = i;
+    if (list != LN_TEXT) {
+        if (list >= LN_PIXELS) b = e; else if (k > LN_LAST) b = e - LN_LAST;
+        if (b > i) {
+            y->c4 = ln_last4(buf + b); y->c8 = ln_last4(buf + b - 4); y->let = 0;
+            if (list == LN_TABLES) { y->step = y->steps[b >> LN_STEP]; y->into = (uint32_t)(b % y->step); }
+        }
+    }
+    for (; b < e; b++) ln_seen(y, b, buf[b], list, more);
+    if (f->named) {                                          // as in mx_follow_by()
+        if (f->ptr >= f->stop) f->len = 0;
+        if (f->stop2 != INT64_MAX && f->len2 >= MX_KEEP && f->len < f->len2) mx_swap(f);
+        if (e == f->due) mx_named(f);
+    }
+    memset(f->late, 0, sizeof f->late);
+    f->line = &f->at[mx_mix((y->c4 & 0xffffff) * 0x9E3779B1u) >> (32 - f->ab + 4)];
+    __builtin_prefetch(f->line, 1);
+}
+static __attribute__((noinline)) void ln_told_all(Ln *m, const uint8_t *buf, int64_t e, int k, uint32_t form, const int list) {      // and what is learned only when they are coded, up to byte e
+    m->c4 = ln_last4(buf + e); m->f.form = form;
+    if (k > LN_WARM) { k = LN_WARM; m->as = 0; }
+    for (int64_t b = e - k; b < e; b++) m->as = MX_NEXT[LN_AUTO[list]][m->as][buf[b]];
+}
+#include "opinion.h"
+// Returns the byte to make ready next: a block that is one question is settled here
+LN_IN int64_t ln_ready(Ln *m, const uint8_t *buf, int64_t j, int64_t n, LnSoon *q, const int list, const int more, const int beside) {
+    q->hold = 0;
+    if (__builtin_expect(j >= m->look, 0) && (q->hp = ln_holds(m, buf, j, n))) {
+        int k = 0;
+        while (k < m->span && buf[m->f.ptr + k] == buf[j + k]) k++;
+        q->hold = k + 1; q->span = m->span; q->ptr = m->f.ptr; q->len = m->f.len;
+        if (k < m->span) ln_ended(NULL, m, k, q->odds);
+        ln_carried(m, buf, j, k, list, more);
+        q->form = m->form;
+        if (k) return j + k;
+    }
+    q->wrong = m->wrong == j;
     q->ptr = m->f.ptr; q->len = m->f.len; q->old = mx_old(&m->f, buf);
     ln_features(&m->y, buf, j, q, list, more);
     q->set = q->len < LN_LONG || buf[q->ptr] != buf[j];
     if (q->set) { ln_where(m, q, list, more); ln_second(m, q, buf[j] >> 4); }
+    if (beside) {
+        Opinion *const s = m->opinion; LnSoon *const r = &s->soon[j % LN_AHEAD];
+        op_features(s, &m->y, buf, j, r, list == LN_TEXT);
+        if (q->set) { ln_where(s->m, r, list == LN_TEXT ? LN_TEXTS : LN_OTHERS, 0); ln_second(s->m, r, buf[j] >> 4); }
+        op_seen(s, &m->y, j, buf[j], list == LN_TEXT);
+    }
     ln_seen(&m->y, j, buf[j], list, more);
+    ln_follow(m, buf, j, buf[j], m->y.c4, ln_formed(m->form, buf[j]));
+    return j + 1;
 }
 // After byte i: what the next one needs. When decoding, this comes before all that is learned from byte i, which takes about as long as
 // the fetching.
-LN_IN void ln_next(Ln *m, uint8_t *buf, int64_t i, int64_t n, int byte, LnSoon *s, const int dec, const int list, const int more) {
+LN_IN void ln_next(Ln *m, uint8_t *buf, int64_t i, int64_t n, int byte, LnSoon *s, const int dec, const int list, const int more, const int beside) {
     m->c4 = m->c4 << 8 | (uint32_t)byte; m->as = MX_NEXT[LN_AUTO[list]][m->as][byte];
     if (!dec) return;
     buf[i] = (uint8_t)byte;
+    if (beside) op_seen(m->opinion, &m->y, i, byte, list == LN_TEXT);
     ln_seen(&m->y, i, byte, list, more);
-    mx_follow(&m->f, buf, i, byte, m->c4);
+    ln_follow(m, buf, i, byte, m->c4, m->f.form);
     s->set = i + 1 < n && m->f.len < LN_LONG + 4;
     if (s->set) { ln_features(&m->y, buf, i + 1, s, list, more); ln_where(m, s, list, more); }
+    if (beside && s->set) { Opinion *const o = m->opinion; LnSoon *const r = &o->soon[(i + 1) & 1]; op_features(o, &m->y, buf, i + 1, r, list == LN_TEXT); ln_where(o->m, r, list == LN_TEXT ? LN_TEXTS : LN_OTHERS, 0); }
 }
 #define KP_FOR(list) ((list) == LN_TEXT || (list) == LN_PIXELS)               // the lists where kept distances have a say: elsewhere they gained nothing
 // Codes the n bytes of buf, or decodes them into it.
@@ -1283,31 +1566,33 @@ static void ln_switches(Coder *c, const uint8_t *buf, int64_t n, Ln *m) {
     if (!m->y.nums.cols) memset(told, 0, sizeof m->y.nums.told);
     if (code(c, !dec && bk_worth(buf, n) >= BK_PAYS, 1024)) bk_new(&m->y.back, n);
 }
+// The steps from `from` to n, for the list of tables
+static __attribute__((noinline)) void ln_say_steps(Coder *c, const uint8_t *buf, int64_t from, int64_t n, uint16_t **steps) {
+    if (!from) *steps = got(calloc((size_t)(n >> LN_STEP) + 2, sizeof(uint16_t)));
+    uint16_t *const to = *steps;
+    if (!c->dec) ln_steps(buf, from, n, to);
+    for (int64_t b = from >> LN_STEP, was = b ? to[b - 1] : 4; b << LN_STEP < n; was = to[b++]) {
+        if (!code(c, to[b] != was, 1024)) { to[b] = (uint16_t)was; continue; }
+        int L = 0;
+        for (int k = 8; k >= 0; k--) L = L << 1 | code(c, to[b] >> k & 1, 2048);
+        to[b] = (uint16_t)(L < 2 ? 2 : L);
+    }
+    to[(n >> LN_STEP) + 1] = 4; if (!(n & ((1 << LN_STEP) - 1))) to[n >> LN_STEP] = 4;   // for a byte after the last
+}
 // Bytes `from` to n of buf, after those before; m: the predictor that has learned those, or a new one.
 // After a pause, calls with the same `from` and n go on where it stopped, as if it hadn't.
-LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const m, const int dec, const int list, const int more) {
+LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const m, const int dec, const int list, const int more, const int beside) {
+    Opinion *const s2 = beside ? m->opinion : NULL;           // beside: is there a second opinion?
     Coder local = *coder, *const c = &local;
     local.dec = dec;
     m->y.buf = buf;
     const int64_t again = m->paused;
-    if (!from && !again) m->y.beat = 4;
-    if (list == LN_TABLES && !again) {
-        if (!from) m->y.steps = got(calloc((size_t)(n >> LN_STEP) + 2, sizeof(uint16_t)));
-        uint16_t *const to = m->y.steps;
-        if (!dec) ln_steps(buf, from, n, to);
-        for (int64_t b = from >> LN_STEP, was = b ? to[b - 1] : 4; b << LN_STEP < n; was = to[b++]) {
-            if (!code(c, to[b] != was, 1024)) { to[b] = (uint16_t)was; continue; }
-            int L = 0;
-            for (int k = 8; k >= 0; k--) L = L << 1 | code(c, to[b] >> k & 1, 2048);
-            to[b] = (uint16_t)(L < 2 ? 2 : L);
-        }
-        to[(n >> LN_STEP) + 1] = 4; if (!(n & ((1 << LN_STEP) - 1))) to[n >> LN_STEP] = 4;   // for a byte after the last
-        m->y.step = to[from >> LN_STEP]; m->y.into = (uint32_t)(from % m->y.step);
-    }
+    if (!from && !again) { m->y.beat = 4; m->f.broke = got(calloc((size_t)(n >> 5) + 8, 1)); }
+    if (list == LN_TABLES && !again) { ln_say_steps(c, buf, from, n, &m->y.steps); m->y.step = m->y.steps[from >> LN_STEP]; m->y.into = (uint32_t)(from % m->y.step); }
     LnSoon soon[LN_AHEAD];
     if (again) { memcpy(soon, m->held, sizeof soon); m->paused = 0; }
-    else if (!dec) for (int64_t i = from; i < from + LN_AHEAD - 1 && i < n; i++) ln_ready(m, buf, i, &soon[i % LN_AHEAD], i == from, list, more);
-    else soon[from & 1].set = 0;
+    else { m->ahead = from; m->wrong = -1; m->watch = 0; m->look = beside ? INT64_MAX : from; soon[from & 1].set = 0; }
+    int64_t ahead = m->ahead;
     int64_t i = again ? again : from;
     const int counts = m->y.count;
     for (; i < n; i++) {
@@ -1316,14 +1601,30 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
             if (i >= m->pause && i > from) { memcpy(m->held, soon, sizeof soon); m->paused = i; break; }
             const volatile float part = MX_COOL / (float)(MX_COOL + i), more = LN_LR1 * part;   // rounded step by step (volatile): fused, they would differ from one build to another
             m->lr = (list == LN_TEXT ? LN_LR : LN_LRB) + more;
+            if (beside) s2->m->lr = m->lr;
             if (KP_FOR(list) && !(i & (KP_SPAN - 1)) && m->kept.on) kp_wake(&m->kept, i);
         }
         LnSoon *const q = &soon[i % (dec ? 2 : LN_AHEAD)], *const after = &soon[(i + 1) & 1];
-        if (!dec && i + LN_AHEAD - 1 < n) ln_ready(m, buf, i + LN_AHEAD - 1, &soon[(i + LN_AHEAD - 1) % LN_AHEAD], 0, list, more);
+        if (!dec) while (ahead < n && ahead < i + LN_AHEAD) ahead = ln_ready(m, buf, ahead, n, &soon[ahead % LN_AHEAD], list, more, beside);
+        if (__builtin_expect(dec ? i >= m->look : q->hold, 0) && (!dec || (q->hp = ln_holds(m, buf, i, n)))) {
+            const int span = dec ? m->span : q->span;
+            int k = dec ? 0 : q->hold - 1;
+            if (code(c, k == span, (int)q->hp)) k = span;
+            else if (dec) k = ln_ended(c, m, 0, NULL);
+            else ln_say_ended(c, span, k, q->odds);
+            if (dec) {
+                const uint8_t *const as = buf + m->f.ptr;
+                if (k == LN_BLOCK && (as > buf + i || as + LN_BLOCK <= buf + i)) memcpy(buf + i, as, LN_BLOCK); else for (int b = 0; b < k; b++) buf[i + b] = as[b];
+                ln_carried(m, buf, i, k, list, more);
+            }
+            if (k) ln_told_all(m, buf, i + k, k, dec ? m->form : q->form, list);
+            if (k) { if (dec) soon[(i + k) & 1].set = 0; i += k - 1; continue; }
+        }
         const int64_t ptr = dec ? m->f.ptr : q->ptr;
         const int own = dec ? m->f.len : q->len, old = dec ? mx_old(&m->f, buf) : q->old, first = own > 0 ? buf[ptr] | 256 : 0;
         const uint32_t told = !(more & 1) ? 0 : dec && !q->set ? ln_back(&m->y.back, buf) : q->back;      // by distances
         int len = own, pb = first, byte = dec ? 0 : buf[i], far = own >= LN_LONG;
+        const int wrong = far && (dec ? m->wrong == i : q->wrong);
         uint16_t *const r0 = &m->sure[0][mx_len64(own > 0 ? own : 0)], *const r1 = &m->sure[1][told >> 9];
         // Voices that contradict the match. Which of the two was right more often behind bytes of this form?
         uint16_t *lead[LNQ_ALL]; int said[LNQ_ALL], quarrels = 0;
@@ -1350,11 +1651,15 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
         }
         const int hint = pb & 255;
         MxGuess guess;
-        const int sure = far ? mx_asked(&m->f, c, m->c4, dec ? 0 : byte == hint, hint, len, &guess, LN_TRUST) : -1;
+        const int sure = far && wrong ? 0 : far ? mx_asked(&m->f, c, m->c4, dec ? 0 : byte == hint, hint, len, &guess, LN_TRUST) : -1;
         #define TOLD() do { if (tell) { *alone = (uint16_t)(say == byte ? *alone + ((65535 - *alone) >> 5) : *alone - (*alone >> 5)); \
             if (before && say != (before & 255)) { if (say == byte) *against = (uint16_t)(*against + ((65535 - *against) >> 4)); else if ((before & 255) == byte) *against = (uint16_t)(*against - (*against >> 4)); } } } while (0)
-        if (sure == 1) { byte = hint; SETTLED(); TOLD(); if (judged) kp_learn(&m->kept, pair, kept, other, byte, used); mx_learned(&m->f, &guess, 1); mx_formed(&m->f, byte); ln_next(m, buf, i, n, byte, after, dec, list, more); continue; }
-        if (__builtin_expect(!q->set, 0)) { if (dec) ln_features(&m->y, buf, i, q, list, more); ln_where(m, q, list, more); if (!dec) ln_second(m, q, (uint32_t)byte >> 4); }
+        if (sure == 1) { byte = hint; SETTLED(); TOLD(); if (judged) kp_learn(&m->kept, pair, kept, other, byte, used); mx_learned(&m->f, &guess, 1); mx_formed(&m->f, byte); ln_next(m, buf, i, n, byte, after, dec, list, more, beside); if (beside) op_pass(s2, byte); continue; }
+        LnSoon *const q2 = beside ? &s2->soon[i % (dec ? 2 : LN_AHEAD)] : NULL;
+        if (__builtin_expect(!q->set, 0)) {
+            if (dec) ln_features(&m->y, buf, i, q, list, more); ln_where(m, q, list, more); if (!dec) ln_second(m, q, (uint32_t)byte >> 4);
+            if (beside) { if (dec) op_features(s2, &m->y, buf, i, q2, list == LN_TEXT); ln_where(s2->m, q2, list == LN_TEXT ? LN_TEXTS : LN_OTHERS, 0); if (!dec) ln_second(s2->m, q2, (uint32_t)byte >> 4); }
+        }
         LnKnown l;
         ln_known(m, q, &l, list, more);
         if (sure == 0) { pb = 0; l.on1 &= ~ln_who(&l, hint); }
@@ -1363,7 +1668,8 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
         int hit = -1, p = 0;
         uint32_t yes = 0;
         int16_t *a0 = NULL, *a1 = NULL;
-        float *b0 = NULL, s0 = 0, s1 = 0;
+        float *b0 = NULL, s0 = 0, s1 = 0, st = 0;
+        int easy = 0;                                        // was the list that codes so sure that nobody else was asked?
         uint16_t *h0 = NULL, *h1 = NULL;
         if (cand >= 0) {
             yes = ln_who(&l, cand) & l.on1;
@@ -1371,31 +1677,61 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
             a0 = m->aw[set]; a1 = m->a1[m->c4 & 255]; b0 = m->ab[set];
             h0 = &m->hint[(list >= LN_PIXELS ? (int)q->by1 : m->as) << 8 | (uint32_t)cand]; h1 = &m->formed[mx_form(&m->f, (uint32_t)match * 0x9E37u, LN_HBITS)];
             s0 = (float)STRETCH[*h0 >> 4] * (1 / 177.445678f); s1 = (float)STRETCH[*h1 >> 4] * (1 / 177.445678f);
-            p = mx_squash((float)ln_ask(&l, yes, a0, a1) * 0x1p-24f + b0[0] + m->a1b[cand] + (b0[1] * s0 + b0[2] * s1), 177.445678f);
+            st = (float)ln_ask(&l, yes, a0, a1) * 0x1p-24f + b0[0] + m->a1b[cand] + (b0[1] * s0 + b0[2] * s1);
+            p = mx_squash(st, 177.445678f);
             p = p < 1 ? 1 : p > 4095 ? 4095 : p;
-            if (p >= (int)(LN_ASK * 4096)) hit = code(c, byte == cand, p);
+            if (p >= (int)((beside ? OP_SURE : LN_ASK) * 4096)) { hit = code(c, byte == cand, p); easy = beside; }
+        }
+        int both = 0;                                        // what they say together, of 65536
+        if (beside && !(easy && hit == 1)) {
+            op_look(s2, q2, &m->f, first, own, old, easy ? -1 : cand);
+            if (sure == 0) op_not(s2, hint);
+            if (easy) op_not(s2, cand);
+            else if (cand >= 0) {
+                both = op_squash(s2->v[0] * st + s2->v[1] * s2->st);
+                if (both >= (int)(LN_ASK * 65536)) { hit = op_code(c, byte == cand, both); if (!hit) op_not(s2, cand); }
+            }
         }
         if (hit == 1) byte = cand;
         else {
             if (hit == 0) { if (hint == cand) pb = 0; l.on1 &= ~yes; }
-            const LnBits bits = {byte, pb ? 1 + (len >= 7) : 0, hit == 0 ? cand | 256 : 0, q->by1, q->by2};
+            LnBits bits = {byte, pb ? 1 + (len >= 7) : 0, hit == 0 ? cand | 256 : 0, q->by1, q->by2};
 #ifdef MX_ANY
             l.y1 = ln_odds(l.one); l.y2 = ln_odds(l.two);
 #else
             for (int k = 0; k < 8; k++) { l.y1[k] = ln_odds(l.one[k]); l.y2[k] = ln_odds(l.two[k]); }
 #endif
             ln_rows(m, q->x + LN_L, q->o[0] + LN_L, 0, pb, len, old);
-            int c0 = bits.out ? ln_nibble(m, c, &l, &bits, 0, 1, bits.out) : ln_nibble(m, c, &l, &bits, 0, 1, 0);
-            if (dec) ln_second(m, q, (uint32_t)c0 & 15);
-            ln_rows(m, q->h2, q->o[1], 1 + (c0 & 15), pb, len, old);
-            c0 = bits.out ? ln_nibble(m, c, &l, &bits, 1, c0, bits.out) : ln_nibble(m, c, &l, &bits, 1, c0, 0);
+            int c0;
+            if (beside) {
+                LnMid mid;
+                const int out = bits.out;
+                op_first(s2, q2, out);
+                ln_nibble(m, c, &l, &bits, 0, 1, out, 1, &mid);
+                c0 = op_bits(s2, c, mid.fine, byte >> 4, 0, 0);
+                bits.byte = (c0 & 15) << 4;
+                ln_nibble(m, c, &l, &bits, 0, 1, out, 2, &mid);
+                op_next(s2, q2, c0, dec);
+                if (dec) ln_second(m, q, (uint32_t)c0 & 15);
+                ln_rows(m, q->h2, q->o[1], 1 + (c0 & 15), pb, len, old);
+                ln_nibble(m, c, &l, &bits, 1, c0, out, 1, &mid);
+                const int first4 = c0;
+                c0 = c0 << 4 | (op_bits(s2, c, mid.fine, byte & 15, out && out >> 4 == c0 ? (16 | (out & 15)) >> 1 : 0, out & 15) & 15);
+                bits.byte = c0 & 255;
+                ln_nibble(m, c, &l, &bits, 1, first4, out, 2, &mid);
+            } else {
+                c0 = bits.out ? ln_nibble(m, c, &l, &bits, 0, 1, bits.out, 0, NULL) : ln_nibble(m, c, &l, &bits, 0, 1, 0, 0, NULL);
+                if (dec) ln_second(m, q, (uint32_t)c0 & 15);
+                ln_rows(m, q->h2, q->o[1], 1 + (c0 & 15), pb, len, old);
+                c0 = bits.out ? ln_nibble(m, c, &l, &bits, 1, c0, bits.out, 0, NULL) : ln_nibble(m, c, &l, &bits, 1, c0, 0, 0, NULL);
+            }
             byte = c0 & 255;
         }
         SETTLED(); TOLD();
         #undef TOLD
         #undef SETTLED
         #undef LEAD
-        if (far) mx_learned(&m->f, &guess, byte == hint);
+        if (far && !wrong) mx_learned(&m->f, &guess, byte == hint);
         mx_formed(&m->f, byte);
         if (told | sum) {
             #define LEARN(r, b) *r = (uint16_t)(((b) & 255) == (uint32_t)byte ? *r + ((65535 - *r) >> 5) : *r - (*r >> 5))
@@ -1406,7 +1742,7 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
         }
         if (judged) kp_learn(&m->kept, pair, kept, other, byte, used);
         if (KP_FOR(list) && m->kept.awake && (hit == 0 || sure == 0)) kp_dear(&m->kept, buf, i, byte);
-        ln_next(m, buf, i, n, byte, after, dec, list, more);
+        ln_next(m, buf, i, n, byte, after, dec, list, more, beside);
         const uint32_t ok = ln_who(&l, byte);
         if (cand >= 0) {
             const int right = byte == cand;
@@ -1416,28 +1752,46 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
             *h0 = (uint16_t)(right ? *h0 + ((65535 - *h0) >> 5) : *h0 - (*h0 >> 5)); *h1 = (uint16_t)(right ? *h1 + ((65535 - *h1) >> LN_HRATE) : *h1 - (*h1 >> LN_HRATE));
             m->hist = m->hist << 1 | (uint32_t)right;
         }
+        if (beside) {
+            if (easy && hit == 1) op_pass(s2, byte); else op_learn(s2, q2, byte, hit);
+            if (cand >= 0 && !easy) { const float e = ((float)(byte == cand) - (float)both / 65536) * OP_LR; s2->v[0] += e * st; s2->v[1] += e * s2->st; }
+        }
         if (hit != 1) ln_runs(&l, byte, ok, 1);
         else if (!(++m->turn & 3)) ln_runs(&l, byte, ok, 0);
         ln_remember(m, q, &l, byte, ok, list);
     }
-    // The last byte is learned here, as the decoder does it, and not with the next part's first one: ln_fork() copies entries of the table of matches to
-    // several places, and those that are written after it get to one only.
-    if (!dec && i == n && n > from) mx_follow(&m->f, buf, n - 1, buf[n - 1], m->y.c4);
+    m->ahead = ahead;
 #ifdef LN_TRAIN
-    if (!dec && n >= 1 << 15 && getenv("LN_DUMP")) ln_dump(m, list);
+    if (getenv("LN_DUMP") && (dec ? n >= 4096 : n >= 1 << 15 && !getenv("LN_AGAIN"))) ln_dump(m, list);      // LN_AGAIN: only what is restored
 #endif
     *coder = local;
 }
 // Each way a function of its own: all in one, the compiler gave up on some of its work, and it took 20% longer.
 #define LN_WITH(name, list, more) \
-    static __attribute__((noinline)) void ln_pack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 0, list, more); } \
-    static __attribute__((noinline)) void ln_unpack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 1, list, more); }
+    static __attribute__((noinline)) void ln_pack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 0, list, more, 0); } \
+    static __attribute__((noinline)) void ln_unpack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 1, list, more, 0); }
 LN_WITH(text, LN_TEXT, 0) LN_WITH(even, LN_EVEN, 0) LN_WITH(tables, LN_TABLES, 0) LN_WITH(code, LN_CODE, 0) LN_WITH(rows, LN_ROWS, 0) LN_WITH(pixels, LN_PIXELS, 0) LN_WITH(colors, LN_COLORS, 0) LN_WITH(words, LN_TEXT, 1) LN_WITH(numbers, LN_TEXT, 2) LN_WITH(both, LN_TEXT, 3) LN_WITH(after, LN_TEXT, 4) LN_WITH(after1, LN_TEXT, 5)
 #undef LN_WITH
+// With companions, which is for short data, one function does for all lists: what they are is asked at each step
+static __attribute__((noinline)) void ln_beside(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int list, int more) {
+    #define BESIDE(l, w) if (list == (l) && more == (w)) { if (c->dec) ln_run(c, buf, from, n, m, 1, l, w, 1); else ln_run(c, buf, from, n, m, 0, l, w, 1); return; }
+    BESIDE(LN_EVEN, 0) BESIDE(LN_TABLES, 0) BESIDE(LN_CODE, 0) BESIDE(LN_ROWS, 0)
+    #undef BESIDE
+    if (c->dec) ln_run(c, buf, from, n, m, 1, LN_TEXT, more, 1); else ln_run(c, buf, from, n, m, 0, LN_TEXT, more, 1);
+}
 static void ln_code(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int list) {
     static void (*const way[2][LN_ALL + 5])(Coder *, uint8_t *, int64_t, int64_t, Ln *) = {{ln_pack_text, ln_pack_even, ln_pack_tables, ln_pack_code, ln_pack_rows, ln_pack_pixels, ln_pack_colors, ln_pack_words, ln_pack_numbers, ln_pack_both, ln_pack_after, ln_pack_after1}, {ln_unpack_text, ln_unpack_even, ln_unpack_tables, ln_unpack_code, ln_unpack_rows, ln_unpack_pixels, ln_unpack_colors, ln_unpack_words, ln_unpack_numbers, ln_unpack_both, ln_unpack_after, ln_unpack_after1}};
     if (list == LN_TEXT && !from && !m->paused) ln_switches(c, buf, n, m);
     if (KP_FOR(LN_KINDOF(list)) && !from && !m->paused) m->kept.awake = m->kept.on = code(c, !c->dec && !g_trial && n >= KP_SPAN, 16);
     const int more = m->y.back.on | m->y.near_on << 1 | m->y.after.on << 2;
+    if (m->brief && !from && list < LN_LISTS && code(c, !c->dec && !g_trial, 2048)) {
+        m->opinion = op_new(c, buf, n, list == LN_TEXT);
+        ln_beside(c, buf, from, n, m, list, more);
+#ifdef LN_TRAIN
+        if (c->dec && n >= 4096 && getenv("LN_DUMP")) ln_dump(m->opinion->m, list == LN_TEXT ? LN_TEXTS : LN_OTHERS);
+#endif
+        op_free(m->opinion); m->opinion = NULL;
+        return;
+    }
     way[c->dec != 0][more ? LN_ALL - 1 + more : LN_KINDOF(list)](c, buf, from, n, m);
 }

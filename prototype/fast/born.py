@@ -6,7 +6,7 @@ It gathers files that are not in the benchmark (books and documents of lib/, pro
 system), codes them with builds that write down where each predictor ended, and averages that. The files under
 lib/born/out are kept apart, to check that what is learned holds for others.
 """
-import collections, contextlib, glob, io, os, random, re, subprocess, sys, zlib
+import collections, concurrent.futures, contextlib, glob, io, os, random, re, subprocess, sys, zlib
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -134,8 +134,8 @@ def fit_dc(dump):
     for nm,x,N in(('BORN_RW',mean[:RM],'DC_RM'),('BORN_LW',mean[RM:],'DC_LM')): print(f"static const int32_t {nm}[{N}][DC_NI] = {{"+", ".join("{"+", ".join(map(str,r))+"}" for r in x)+"};")
 
 
-def fit_ln(dump, lists_of=range(7)):
-    """The starts of the predictor of lastcm.h, for each of its lists: the averages of where its weights and probabilities ended, or else where they began."""
+def fit_ln(dump, lists_of=(*range(7), 0, 1)):
+    """The starts of the predictor of lastcm.h, for each of its lists (the two of opinion.h begin as others do, see again()): the averages of where its weights and probabilities ended, or else where they began."""
     began = np.zeros((534, 16)); began[:56] = [2700] * 8 + [1300] * 8; began[56:72] = .25; began[72:108] = began[144] = [3000] * 8 + [-2000] * 8
     began[108:144, 1:3] = .15; began[145:401] = began[401:470] = 45000; began[470:] = 50000
     began[145:401, 0] = [min(65535, 65536 * (1 - 1 / (2.2 + (r >> 1) * (.7 if r & 1 else 2)))) for _ in range(8) for r in range(32)]
@@ -149,14 +149,14 @@ def fit_ln(dump, lists_of=range(7)):
     rows = lambda s, k, by=1: '{' + ',\n '.join(f(r, k, by) for r in s) + '}'
     lists = lambda one: '{' + ',\n '.join(one(x) for x in m) + '};'
     print("// Where the predictor of lastcm.h starts, for each list of contexts: averages of where it ended on files that are in no test. Made by born.py.")
-    print("static const int16_t BORN_NW[7][56][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[:56], 16)))
-    print("static const int16_t BORN_NV[7][16][4] = " + lists(lambda x: rows(x[56:72], 4, 4096)))
-    print("static const int16_t BORN_NA[7][36][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[72:108], 16)))
-    print("static const int16_t BORN_NB[7][36][3] = " + lists(lambda x: rows(x[108:144], 3, 4096)))
-    print("static const int16_t BORN_NA1[7][16] __attribute__((aligned(32))) = " + lists(lambda x: f(x[144], 16)))
-    print("static const uint16_t BORN_NR[7][8][32][3] = " + lists(lambda x: '{' + ',\n '.join(rows(x[145 + 32 * k:177 + 32 * k], 3) for k in range(8)) + '}'))
-    print("static const uint16_t BORN_NT[7][64][3] = " + lists(lambda x: rows(x[470:], 3)))
-    print("static const uint16_t BORN_NH[7][69] = " + lists(lambda x: f(x[401:470, 0], 69)))
+    print("static const int16_t BORN_NW[9][56][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[:56], 16)))
+    print("static const int16_t BORN_NV[9][16][4] = " + lists(lambda x: rows(x[56:72], 4, 4096)))
+    print("static const int16_t BORN_NA[9][36][16] __attribute__((aligned(32))) = " + lists(lambda x: rows(x[72:108], 16)))
+    print("static const int16_t BORN_NB[9][36][3] = " + lists(lambda x: rows(x[108:144], 3, 4096)))
+    print("static const int16_t BORN_NA1[9][16] __attribute__((aligned(32))) = " + lists(lambda x: f(x[144], 16)))
+    print("static const uint16_t BORN_NR[9][8][32][3] = " + lists(lambda x: '{' + ',\n '.join(rows(x[145 + 32 * k:177 + 32 * k], 3) for k in range(8)) + '}'))
+    print("static const uint16_t BORN_NT[9][64][3] = " + lists(lambda x: rows(x[470:], 3)))
+    print("static const uint16_t BORN_NH[9][69] = " + lists(lambda x: f(x[401:470, 0], 69)))
 
 
 def build(exe, flags):
@@ -174,6 +174,74 @@ def train(name, flags, files, fit):
     with contextlib.redirect_stdout(out):
         fit(dump)
     open(f'{HERE}/born_{name}.h', 'w').write(out.getvalue())
+
+
+def gather_small(most=1400):
+    """Files of 5 to 130 KB of this system, a few of each kind: what short data is like."""
+    random.seed(12); kinds = collections.defaultdict(list)
+    for r in ('/usr/lib', '/usr/share', '/usr/bin', '/usr/include'):
+        for d, ds, fs in os.walk(r):
+            ds.sort()
+            for f in sorted(fs)[:60]:
+                p = os.path.join(d, f)
+                if os.path.isfile(p) and not os.path.islink(p) and os.access(p, os.R_OK) and 5000 <= os.path.getsize(p) <= 130000: kinds[os.path.splitext(f)[1].lower()].append(p)
+    out = []
+    for k in sorted(kinds, key=lambda k: (-len(kinds[k]), k)):
+        if k in ('.png', '.jpg', '.gz', '.xz', '.zst', '.bz2', '.br', '.gif', '.webp', '.svgz', '.zip', '.ogg', '.oga', '.mp3', '.flac', '.woff', '.woff2'): continue
+        n = len(kinds[k]); out += random.sample(kinds[k], min(n, 40 if n > 1500 else 25 if n > 400 else 10 if n > 40 else 4))
+        if len(out) >= most: break
+    return out
+
+
+def again(files, rounds):
+    """Starts where the lists end on short files, so many times over. What counts is restored data, since that was coded by the way that won, and once."""
+    exe, at = HERE + '/lib/born/train_again', HERE + '/lib/born/again'
+    os.makedirs(at, exist_ok=True)
+    for _ in range(rounds):
+        build(exe, ['-DLN_TRAIN'])
+        def one(a):
+            k, f = a; e = dict(os.environ, OMP_NUM_THREADS='1', LN_AGAIN='1')
+            subprocess.run([exe, 'c', f, f'{at}/{k}.z'], env=e, check=True, capture_output=True)
+            subprocess.run([exe, 'd', f'{at}/{k}.z', os.devnull], env=dict(e, LN_DUMP=f'{at}/{k}.'), check=True, capture_output=True)
+            r = {}
+            for i in range(9):
+                if os.path.exists(f'{at}/{k}.{i}'):
+                    with open(f'{at}/{k}.{i}', 'rb') as h: r[i] = h.read()
+                    os.unlink(f'{at}/{k}.{i}')
+            os.unlink(f'{at}/{k}.z')
+            return r
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count() // 2) as ex: got = list(ex.map(one, enumerate(files)))
+        with open(HERE + '/born_ln.h') as h: before = rows_of(h.read())
+        for i in range(9):
+            with open(f'{at}/all{i}', 'wb') as h: h.write(b''.join(r.get(i, b'') for r in got))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out): fit_ln(at + '/all', range(9))
+        now = rows_of(out.getvalue())
+        for name in now:                                             # the lists for pictures stay: short files have hardly any
+            now[name][5:7] = before[name][5:7]
+        with open(HERE + '/born_ln.h', 'w') as h:
+            h.write(out.getvalue()[:out.getvalue().index('\n')] + '\n' + ''.join(f'{head(out.getvalue(), name)}{{' + ',\n '.join(r) + '};\n' for name, r in now.items()))
+
+
+def head(text, name):
+    return re.search(r'static const \w+ ' + name + r'\[.*?= ', text)[0]
+
+
+def rows_of(text):
+    """The rows of each table: one for each list."""
+    tables = {}
+    for t in re.finditer(r'static const \w+ (BORN_\w+)\[.*?= \{', text):
+        rows, deep, at = [], 0, t.end()
+        while deep or text[at] != '}':
+            if text[at] == '{':
+                if not deep: first = at
+                deep += 1
+            elif text[at] == '}':
+                deep -= 1
+                if not deep: rows.append(text[first:at + 1])
+            at += 1
+        tables[t[1]] = rows
+    return tables
 
 
 def streams(files):
@@ -211,3 +279,4 @@ if __name__ == '__main__':
     code = streams(programs + sorted(glob.glob(HERE + '/lib/born/in32/*')))   # as the predictor sees it, with absolute addresses
     automata([(code + others, 30), (code, 25), (streams(texts), 30)])
     train('ln', ['-DLN_TRAIN', '-DLN_UNBORN', '-DTK_PAYS=10000', '-DTK_LAST=0', '-DLN_PAYS=10000', '-DLN_FAR=10000'], others + short + gather_binary() + gather_pictures(), fit_ln)
+    again(gather_small(), 16)

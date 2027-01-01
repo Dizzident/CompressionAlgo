@@ -303,11 +303,11 @@ def test_a_wrong_number_for_the_memory(small, tmp_path):
                 refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
 
 
-@pytest.mark.parametrize("mib, other, fits", [(0, 80, False), (64, 80, False), (65, 80, False), (69, 80, False), (131, 80, False), (133, 80, True), (900, 80, True), (900, 0, False), (900, 64, False)])
+@pytest.mark.parametrize("mib, other, fits", [(0, 80, False), (72, 80, False), (73, 80, False), (77, 80, False), (139, 80, False), (141, 80, True), (900, 80, True), (900, 0, False), (900, 72, False)])
 def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, fits):
     """How many blocks are restored at once goes by what they say, so a block that takes more than that is damaged. These are made up: the first holds 68 MiB while it is restored.
-    On top of that come 32 MiB, twice the block, and 6 bytes for each of its bytes that it may work with: 132 MiB. Those weren't added at first, and 69 were enough.
-    And no packer says 64 MiB or less for a block of 4 MiB, since it works with that much on each way."""
+    On top of that come 40 MiB, twice the block, and 6 bytes for each of its bytes that it may work with: 140 MiB. Those weren't added at first, and what it holds was enough.
+    And no packer says 72 MiB or less for a block of 4 MiB, since it works with that much on each way."""
     n = 4 << 20
     data = bytes(n)
     first, second = b"\x19\0\0\0" * 17 + b"\0" + data, b"\0" + data
@@ -318,6 +318,26 @@ def test_a_block_keeps_to_the_memory_that_it_names(small, tmp_path, mib, other, 
         assert r.returncode == 0 and (tmp_path / "out").read_bytes() == data * 2, r
     else:
         refused(small, tmp_path, "d", tmp_path / "packed", tmp_path / "out", says="checksum")
+
+
+def test_two_predictors_count_as_memory(tmp_path):
+    """Where data of up to 128 KB asks for a second opinion, restoring takes the tables of two predictors, and only one was counted: a block of 128 KB said 34.6 MB, and they take up to
+    36.2 MB. Real data doesn't fill them, and passed it by 0.3 MB at the most. Found by the port to Rattle."""
+    source = tmp_path / "claims.c"
+    source.write_text(r"""
+#define main fast_main
+#include "fast.c"
+#undef main
+int main(void) {
+    for (int64_t n = 64; n <= LONGEST_BLOCK; n += n < 1 << 18 ? 64 : n / 8) {
+        const int64_t takes = (OP_FOR(n) ? 2 : 1) * ln_takes(n, n) + 2 * n + (4500ll << 10);        // the program itself takes 4.4 MB
+        if (takes > fb_takes(n)) { printf("%lld bytes take %lld and say %lld", (long long)n, (long long)takes, (long long)fb_takes(n)); return 1; }
+    }
+    return 0;
+}
+""")
+    r = subprocess.run([build(tmp_path / "claims", "-w", "-march=native", f"-I{FAST}", source=source)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout
 
 
 def test_value_lists_count_as_held(small, tmp_path):
@@ -331,6 +351,28 @@ def test_value_lists_count_as_held(small, tmp_path):
     r = subprocess.run(["bash", "-c", 'ulimit -v 1000000; exec "$0" d "$1" "$2"', small, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=60, text=True,
                        env={**os.environ, "OMP_NUM_THREADS": "1"})
     assert r.returncode == 1 and "checksum" in r.stderr and not (tmp_path / "out").exists(), r
+
+
+def test_tables_with_many_columns_take_what_they_say(tmp_path_factory, tmp_path):
+    """Tables for tokens grow, and the forecasts of numbers did too, for up to 4,096 columns. All of it was counted, but the C library keeps what is freed once a large piece was given back,
+    and tables that grow leave holes in it: blocks that say 96 MiB took 99.6. Found by the port to Rattle."""
+    folder = tmp_path_factory.mktemp("wide")
+    subprocess.run(["gcc", "-O2", "-o", folder / "peak", FAST / "peak.c"], check=True)
+    rng = random.Random(200_000)
+    values = [rng.randrange(1000, 10**6) for _ in range(200_000)]
+    lines = []
+    for _ in range(5):                                     # in each column a new word, and a value that moves a little
+        values = [abs(v + rng.randint(-300, 300)) for v in values]
+        lines.append(",".join("".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=5)) + f",{v}" for v in values) + "\n")
+    data = "".join(lines)[:12_700_000].encode()
+    binary = build(folder / "fast", "-march=native", "-DTK_ALWAYS", f"-DFILE_BLOCK={len(data) // 2 + 1000}")
+    packed = there_and_back(binary, tmp_path, data, threads=1)
+
+    n, blocks = blocks_of(packed)
+    assert len(blocks) == 2 and all(body[number(body, 0)[1] + 4] == 17 for _, _, _, body in blocks), [body[:12] for *_, body in blocks]
+    r = subprocess.run([folder / "peak", binary, "d", tmp_path / "packed", tmp_path / "out"], env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True, check=True)
+    took = int(r.stderr.split("peak ")[1].split()[0]) / 1024
+    assert took <= max(mib for mib, *_ in blocks), (took, [mib for mib, *_ in blocks])
 
 
 def test_words_count_as_memory(tmp_path_factory, tmp_path):

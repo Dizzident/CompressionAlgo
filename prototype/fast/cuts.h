@@ -195,4 +195,3 @@ static int cu_find(const uint8_t *in, int64_t n, int64_t *cut) {
 }
 static __thread int g_cuts;                                  // what compress_body() found when it ended at the first of these: where the others are
 static __thread int64_t g_cut[CU_MOST];
-static __thread int g_whole;                                 // a piece that such a cut has made: it isn't cut again

@@ -66,6 +66,8 @@ static void compare(const Ln *a, const Ln *b, int64_t n, int list, int part) {
     same(a->f.at, b->f.at, sizeof(int32_t) << (a->tb + 3), "the table of matches", list, part);
     same(a->f.far, b->f.far, sizeof(int32_t) << a->f.fb, "the table of long matches", list, part);
     if (a->y.steps) same(a->y.steps, b->y.steps, (size_t)(n >> LN_STEP) * sizeof(uint16_t), "the lengths of records", list, part);
+    if (a->f.broke && b->f.broke) same(a->f.broke, b->f.broke, (size_t)(n >> 5) + 1, "where matches ended", list, part);
+    else if (a->f.broke || b->f.broke) same("a", "b", 1, "whether the ends of matches are noted", list, part);
     const Relate *const r = &a->y.rel, *const q = &b->y.rel;
     if (r->on && q->on) {
         const size_t have = r->cnt < RL_KEPT ? (size_t)r->cnt : RL_KEPT;
@@ -79,17 +81,47 @@ static void compare(const Ln *a, const Ln *b, int64_t n, int list, int part) {
     memcpy(&x, a, sizeof x); memcpy(&y, b, sizeof y);
     for (int k = 0; k < 2; k++) {
         Ln *const m = both[k];
-        m->f.line = (MxPlaces *)(m->f.line - m->f.at); m->f.at = NULL; m->f.far = NULL;
+        m->f.line = (MxPlaces *)(m->f.line - m->f.at); m->f.at = NULL; m->f.far = NULL; m->f.broke = NULL;
         m->t = NULL; m->last = NULL; memset(m->row, 0, sizeof m->row); memset(m->held, 0, sizeof m->held);
-        m->most = m->pause = m->paused = 0; m->y.buf = NULL; m->y.steps = NULL;
+        m->most = m->pause = m->paused = m->ahead = 0; m->y.buf = NULL; m->y.steps = NULL; m->opinion = NULL;
         m->y.back.start = m->y.back.hash = NULL; m->y.back.seen = NULL; m->y.back.tab = NULL;
         m->y.after.t = NULL; for (int j = 0; j < AF_KEYS; j++) m->y.after.at[j] = NULL;
         m->y.rel.start = m->y.rel.hash = NULL; m->y.rel.at = NULL; m->y.rel.rows = m->y.rel.seen = NULL;
     }
     same(&x, &y, sizeof x, "the rest", list, part);
 }
+// Short data, where another list has a say (opinion.h). Both sides have to know the same after it, of either list
+static int opinions(int seeds) {
+    static const int64_t edges[] = {1, OP_FEWEST - 1, OP_FEWEST, OP_FEWEST + 1, OP_BYTES - 1, OP_BYTES, OP_BYTES + 1};
+    int64_t lost = 0, count = 0, asked = 0, takes[2] = {0};
+    for (int seed = 0; seed < seeds; seed++) for (int list = 0; list < LN_LISTS; list++) {
+        g_state = (uint64_t)(7000000 + seed * LN_LISTS + list) * 0x9E3779B97F4A7C15ull;
+        const int64_t n = seed < 7 ? edges[seed] : 1 + any() % (seed & 1 ? OP_BYTES + 999 : 9999);
+        uint8_t *const t = got(malloc((size_t)n)), *const o = got(calloc((size_t)n, 1));
+        if (seed % 3) made(t, n); else rows(t, n);
+        for (int brief = 0; brief < 2; brief++) {
+            Coder c, d;
+            Ln *const m = ln_new(n, n, list), *const w = ln_new(n, n, list);
+            m->brief = w->brief = brief && OP_FOR(n);
+            coder_init_enc(&c, 2 * n + 64);
+            ln_code(&c, t, 0, n, m, list);
+            const int64_t size = coder_finish(&c);
+            coder_init_dec(&d, c.out, size);
+            ln_code(&d, o, 0, n, w, list);
+            compare(m, w, n, list, brief);
+            lost += memcmp(t, o, (size_t)n) != 0; memset(o, 0, (size_t)n);
+            if (OP_FOR(n)) takes[brief] += size;
+            if (brief) { count++; asked += m->brief; }
+            free(c.out); ln_free(m); ln_free(w);
+        }
+        free(t); free(o);
+    }
+    printf("%lld pieces, %lld with a second opinion, %lld lost, %d tables differ, %lld of 1000 bytes with it\n", (long long)count, (long long)asked, (long long)lost, g_wrong, (long long)(takes[1] * 1000 / takes[0]));
+    return lost || g_wrong;
+}
 int main(int argc, char **argv) {
     bwtcm_tables();
+    if (argc == 3 && !strcmp(argv[1], "opinions")) return opinions(atoi(argv[2]));
     int64_t lost = 0, count = 0;
     const int seeds = atoi(argv[argc - 1]);
     for (int seed = 0; seed < seeds + (seeds + 1) / 2; seed++) for (int kind = 0; kind < LN_ALL; kind++) {

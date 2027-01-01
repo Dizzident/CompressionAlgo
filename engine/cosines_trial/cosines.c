@@ -100,6 +100,7 @@ int main(int argc, char **argv) {
     grid_tables();
     df_init();
     cs_tables();
+    dw_tables();
     g_threads = 1;
     if (argc > 5 && !strcmp(argv[1], "make")) make(argc, argv);
     else if (argc == 4 && !strcmp(argv[1], "back")) back(argv);

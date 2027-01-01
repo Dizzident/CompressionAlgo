@@ -1,0 +1,128 @@
+-- By how much a number differs from the one above it, and how likely that makes each of its digits: `tk_may`, `tk_may_digit`, `tk_may_came` and `tk_stepped` of prototype/fast/token.h.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.lists.specs use by, float, get, listed, per, whole
+from Rattle.strides.types use May, Steps
+from Rattle.symbols.specs use logged
+from RattleGenerated.Prelude use None, Option, Some, pos
+from RattleIeee.Float use Float
+from native.Bool use eqb, ltb
+from native.List use length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+unfoldable pub none : Steps
+none = record { last = 0; points = 0; by = replicate 15 0; n = 0; turn = 0; was = 0; often = replicate 272 0; weight = float 0 }
+
+unfoldable pub nothing : May
+nothing = record { on = false; num = []; count = []; all = 0; none = 0; points = 0; weight = float 0 }
+
+-- ---- what may come
+
+unfoldable pub digit : ℕ → ℕ → ℕ
+digit v place = cond (ltb place 20) (v / 10 ^ place % 10) 0
+
+unfoldable pub often : Steps → ℕ → ℕ
+often s k = get s.often (s.was * 16 + k) * 4 + get s.often (256 + k)
+
+-- The sum of the first k.
+unfoldable pub total : ℕ → List ℕ → ℕ
+total zero l = 0
+total (suc k) l = (total k l + get l k) % 2 ^ 32
+
+unfoldable pub number : Steps → ℕ → ℕ
+number s k = (s.last + get s.by k) % 2 ^ 64
+
+-- How likely step k is, if there is one and the number has no more than so many digits then.
+unfoldable pub count : Steps → ℕ → ℕ → ℕ
+count s digits k = cond (ltb (k + 1) s.n && ltb (number s k) (10 ^ digits)) (often s k) 0
+
+unfoldable pub may_be : Steps → List ℕ → May
+may_be s count =
+    let all = total 15 count in
+    record { on = ltb 0 all; num = listed (number s) 15; count = count; all = all; none = often s 15 + 8; points = s.points; weight = s.weight }
+
+unfoldable pub may : Steps → ℕ → May
+may s before =
+    let digits = before + s.points in
+    cond (ltb s.n 2 || ltb 18 digits) (record { on = false; num = []; count = []; all = 0; none = 0; points = s.points; weight = s.weight })
+      (may_be s (listed (count s digits) 15))
+
+-- For each digit, how likely those of the first k numbers are together that have it at this place.
+unfoldable pub shares : ℕ → May → ℕ → List ℕ
+shares zero y place = replicate 16 0
+shares (suc k) y place =
+    let l = shares k y place in let d = digit (get y.num k) place in set l d ((get l d + get y.count k * 16 % 2 ^ 32) % 2 ^ 32)
+
+unfoldable pub each : May → ℕ
+each y = y.none * 16 % 2 ^ 32 / 10
+
+unfoldable pub says_of : May → ℕ → ℕ → Float
+says_of y place d =
+    logged
+      (by (whole (pos (get (shares 15 y place) d + cond (ltb d 10) (each y) 0 + 1)))
+        (per (whole (pos 32768)) (whole (pos (y.all * 16 % 2 ^ 32 + 10 * (each y + 1) + 6)))))
+
+unfoldable pub says : May → ℕ → List Float
+says y place = listed (says_of y place) 16
+
+unfoldable pub left : May → ℕ → ℕ → ℕ → ℕ
+left y place d k = cond (eqb (digit (get y.num k) place) d) (get y.count k) 0
+
+unfoldable pub came : May → ℕ → ℕ → May
+came y place d = let c = listed (left y place d) 15 in record y { count = c; all = total 15 c; on = ltb 0 (total 15 c) }
+
+-- ---- what is learned
+
+-- The first k of n bytes from `from` on: the number that their digits make, and how many of the n come after the point. Other bytes are there only if something is damaged.
+unfoldable pub read_on : ℕ → List ℕ → ℕ → ℕ → ℕ × ℕ
+read_on zero d from n = (0, 0)
+read_on (suc k) d from n =
+    let a = read_on k d from n in let b = get d (from + k) in cond (eqb b 46 && eqb a.1 0) (a.0, n - 1 - k) ((a.0 * 10 % 2 ^ 64 + (b + (2 ^ 64 - 48)) % 2 ^ 64) % 2 ^ 64, a.1)
+
+unfoldable pub read : List ℕ → ℕ → Option (ℕ × ℕ)
+read d from = let n = length d - from in let a = read_on n d from n in cond (ltb 18 n || not (ltb a.0 (2 ^ 63))) None (Some a)
+
+-- The first step from k on that is the same, or 15.
+unfoldable pub which_from : ℕ → Steps → ℕ → ℕ → ℕ
+which_from zero s step k = 15
+which_from (suc more) s step k = cond (ltb (k + 1) s.n && eqb (get s.by k) step) k (which_from more s step (k + 1))
+
+unfoldable pub which : Steps → ℕ → ℕ
+which s step = which_from 15 s step 0
+
+unfoldable pub halved : ℕ → List ℕ → ℕ → List ℕ
+halved zero l row = l
+halved (suc i) l row = let m = halved i l row in set m (row * 16 + i) (get m (row * 16 + i) / 2)
+
+unfoldable pub once : List ℕ → ℕ → ℕ → List ℕ
+once l row k = let c = (get l (row * 16 + k) + 1) % 256 in let m = set l (row * 16 + k) c in cond (eqb c 255) (halved 16 m row) m
+
+unfoldable pub anew : ℕ → List ℕ → ℕ → List ℕ
+anew zero l to = l
+anew (suc f) l to = set (anew f l to) (f * 16 + to) (cond (eqb f 16) 1 0)
+
+unfoldable pub added : Steps → ℕ → Steps
+added s step =
+    let new = ltb s.n 16 in
+    let to = cond new (s.n - 1) (s.turn % 15) in
+    record s { by = set s.by to step; often = anew 17 s.often to; n = cond new (s.n + 1) s.n; turn = cond new s.turn ((s.turn + 1) % 2 ^ 32) }
+
+unfoldable pub strode : Steps → ℕ → Bool → Steps
+strode s step known =
+    let k = which s step in
+    let t : Steps = record s { often = cond known s.often (once (once s.often s.was k) 16 k) } in
+    record (cond (eqb k 15) (added t step) t) { was = k }
+
+-- What a place knows after a number: v is that number without its point.
+unfoldable pub now_at : Steps → ℕ × ℕ → Steps
+now_at s a =
+    record s { last = a.0; points = a.1; n = cond (eqb s.n 0) 1 s.n; weight = cond (eqb s.n 0) (float 1053609165) s.weight }
+
+unfoldable pub stepped_by : Steps → Bool → Option (ℕ × ℕ) → Steps
+stepped_by s known None = record s { was = 15; n = 0 }
+stepped_by s known (Some a) =
+    now_at (cond (ltb 0 s.n && eqb a.1 s.points) (strode s ((a.0 + (2 ^ 64 - s.last)) % 2 ^ 64) known) (record s { was = 15 })) a
+
+unfoldable pub stepped : Steps → List ℕ → ℕ → Bool → Steps
+stepped s d from known = stepped_by s known (read d from)

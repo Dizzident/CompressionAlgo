@@ -1,0 +1,520 @@
+-- Which bytes of the larger film are otherwise than their colors say, written, and that they are put right.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.films.specs.Heading use notes_to, steps-read
+from Rattle.films.specs.Loops use tries, tries-next, tries-none
+from Rattle.headers.specs.Writing use within-put
+from Rattle.lists.specs use get
+from Rattle.recolored.specs use
+    Changed, Changing, Counts, change, change_to, changed, changed_film, counted, exact, film_of, first_lists, follow, new_list, next_changed, next_count, odds, odds_0, same_again, within
+from Rattle.recolored.types use Colors, Lists, Odds
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff
+from native.List use drop, drop-drop, drop_left, ext_get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-set-ne, get_or-set_same, length, length-append, length-drop, length-set, set, take, take_left
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- For each frame how many of its bytes are otherwise, and which, or that they are the same ones as in the frame before.
+pub record Fixes : Type 0 where
+  pub again : ℕ → Bool
+  pub size : ℕ → ℕ
+  pub spot : ℕ → ℕ → ℕ
+
+unfoldable pub spot_before : (ℕ → ℕ) → ℕ → ℕ
+spot_before sp zero = 0
+spot_before sp (suc j) = sp j
+
+unfoldable pub gap_note : (ℕ → ℕ) → ℕ → List ℕ
+gap_note sp j = put (sp j - spot_before sp j)
+
+unfoldable pub count_of : Fixes → ℕ → ℕ
+count_of f t = cond (f.again t) 1 (cond (eqb (f.size t) 0) 0 (f.size t + 1))
+
+unfoldable pub gaps_note : Fixes → ℕ → List ℕ
+gaps_note f t = cond (f.again t) [] (notes_to (gap_note (f.spot t)) (f.size t))
+
+-- The bytes as they are, d being the film and `start` where its frames begin.
+unfoldable pub values_note : List ℕ → (ℕ → ℕ) → Fixes → ℕ → List ℕ
+values_note d start f t = cond (f.again t) [] (notes_to (λ j. [ get d (start t + f.spot t j) ]) (f.size t))
+
+unfoldable pub fixes_notes : List ℕ → (ℕ → ℕ) → ℕ → Fixes → List ℕ
+fixes_notes d start frames f = notes_to (λ t. put (count_of f t)) frames ++ (notes_to (gaps_note f) frames ++ notes_to (values_note d start f) frames)
+
+-- That they stand one behind the other in their frame, and that the same ones are the same.
+abbrev pub Fixes_good : ℕ → List ℕ → (ℕ → ℕ) → ℕ → Fixes → Type 0
+Fixes_good bytes d start frames f =
+    (t : ℕ) → t < frames →
+      (f.size t ≤ bytes) × ((j : ℕ) → j < f.size t → (spot_before (f.spot t) j ≤ f.spot t j) × (f.spot t j < bytes))
+        × (f.again t ≡ true → (0 < t) × (f.size t ≡ f.size (t - 1)) × ((j : ℕ) → j < f.size t → (f.spot t j ≡ f.spot (t - 1) j) × (get d (start t + f.spot t j) ≡ get d (start (t - 1) + f.spot (t - 1) j))))
+
+-- ---- notes of many steps
+
+one-only : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
+one-only x y e = cc e
+
+two-same : {A B : Type 0} {a a' : A} {b b' : B} → a ≡ a' → b ≡ b' → ◌≡◌ {A = A × B} (a, b) (a', b')
+two-same {b = b} p q = ap (λ x. (x, b)) p ∙ ap (λ y. (_, y)) q
+
+both-are : (a b c e : Bool) → a ≡ c → b ≡ e → ◌≡◌ {A = Bool × Bool} (a, b) (c, e)
+both-are a b c e p q = ap (λ x. (x, b)) p ∙ ap (λ y. (c, y)) q
+
+pub notes-same : (f g : ℕ → List ℕ) (m : ℕ) → ((i : ℕ) → i < m → f i ≡ g i) → notes_to f m ≡ notes_to g m
+unfolding notes_to
+notes-same f g zero h = refl
+notes-same f g (suc m) h = ap (λ l. l ++ f m) (notes-same f g m (λ i lt. h i (omega lt))) ∙ ap (λ l. notes_to g m ++ l) (h m omega)
+
+-- What stands behind the first t notes: number t, and what stands behind that one.
+drop-more : (a b : List ℕ) (n : ℕ) → n ≤ length a → drop n (a ++ b) ≡ drop n a ++ b
+drop-more a b zero le = refl
+drop-more [] b (suc n) le = absurd (omega le)
+drop-more (x ∷ a) b (suc n) le = drop-more a b n (omega le)
+
+behind : (f : ℕ → List ℕ) (m t : ℕ) → t ≤ m → length (notes_to f t) ≤ length (notes_to f m)
+unfolding notes_to
+behind f zero t le = subst (λ t. length (notes_to f t) ≤ length (notes_to f zero)) (let e : zero ≡ t = omega le in e) omega
+behind f (suc m) t le =
+    elim (let c : (t ≤ m) ⊎ (suc m ≡ t) = omega le in c) [
+      | inl le ↦ omega (behind f m t le, length-append (notes_to f m) (f m))
+      | inr same ↦ subst (λ t. length (notes_to f t) ≤ length (notes_to f (suc m))) same omega
+      ]
+
+pub from-note : (f : ℕ → List ℕ) (m t : ℕ) → t < m → drop (length (notes_to f t)) (notes_to f m) ≡ f t ++ drop (length (notes_to f (suc t))) (notes_to f m)
+unfolding notes_to
+from-note f zero t lt = absurd (omega lt)
+from-note f (suc m) t lt =
+    elim (let c : (t < m) ⊎ (m ≡ t) = omega lt in c) [
+      | inl lt ↦
+          drop-more (notes_to f m) (f m) (length (notes_to f t)) (behind f m t (omega lt)) ∙ ap (λ l. l ++ f m) (from-note f m t lt) ∙ append_assoc (f t) (drop (length (notes_to f (suc t))) (notes_to f m)) (f m)
+            ∙ ap (λ l. f t ++ l) (sym (drop-more (notes_to f m) (f m) (length (notes_to f (suc t))) (behind f m (suc t) lt)))
+      | inr same ↦
+          subst (λ t. drop (length (notes_to f t)) (notes_to f m ++ f m) ≡ f t ++ drop (length (notes_to f (suc t))) (notes_to f m ++ f m)) same
+            (drop_left (notes_to f m) (f m) ∙ sym (append-none (f m)) ∙ ap (λ l. f m ++ l) (sym (all-gone (notes_to f m ++ f m))))
+      ]
+  where
+    append-none : (l : List ℕ) → l ++ [] ≡ l
+    append-none [] = refl
+    append-none (x ∷ l) = ap (λ l. x ∷ l) (append-none l)
+    all-gone : (l : List ℕ) → drop (length l) l ≡ []
+    all-gone [] = refl
+    all-gone (x ∷ l) = all-gone l
+
+ones-long : (g : ℕ → ℕ) (m : ℕ) → length (notes_to (λ j. [ g j ]) m) ≡ m
+unfolding notes_to
+ones-long g zero = refl
+ones-long g (suc m) = length-append (notes_to (λ j. [ g j ]) m) [ g m ] ∙ omega (ones-long g m)
+
+ones-at : (g : ℕ → ℕ) (m j : ℕ) → j < m → get (notes_to (λ j. [ g j ]) m) j ≡ g j
+unfolding notes_to
+ones-at g zero j lt = absurd (omega lt)
+ones-at g (suc m) j lt =
+    let l = notes_to (λ j. [ g j ]) m in
+    elim (let c : (j < m) ⊎ (m ≡ j) = omega lt in c) [
+      | inl lt ↦ get_or-append l [ g m ] 0 j (omega (lt, ones-long g m)) ∙ ones-at g m j lt
+      | inr same ↦ subst (λ j. get (l ++ [ g m ]) j ≡ g j) same (get_or-append_right l [ g m ] 0 m (omega (ones-long g m)) ∙ ap (λ i. get [ g m ] i) (let e : m - length l ≡ 0 = omega (ones-long g m) in e))
+      ]
+
+-- ---- how many they are
+
+unfoldable pub counts_at : Fixes → ℕ → Counts
+counts_at f zero = ([], 0)
+counts_at f (suc t) = ((counts_at f t).0 ++ [ count_of f t ], (counts_at f t).1 + (count_of f t - 1))
+
+count-few : (bytes : ℕ) (d : List ℕ) (start : ℕ → ℕ) (frames : ℕ) (f : Fixes) (t : ℕ) → Fixes_good bytes d start frames f → t < frames → (count_of f t ≤ bytes + 1) × (count_of f t ≡ 1 → 0 < t)
+unfolding count_of
+count-few bytes d start frames f t g lt = let h = g t lt in go (f.again t) (eqb (f.size t) 0) refl refl
+  where
+    go : (a b : Bool) → f.again t ≡ a → eqb (f.size t) 0 ≡ b → (cond a 1 (cond b 0 (f.size t + 1)) ≤ bytes + 1) × (cond a 1 (cond b 0 (f.size t + 1)) ≡ 1 → 0 < t)
+    go true b e e' = (omega, λ is. ((g t lt).2 e).0)
+    go false true e e' = (omega, λ is. absurd (omega is))
+    go false false e e' = (omega (g t lt).0, λ is. absurd ((eqb-eq-false_iff (f.size t) 0).0 e' (omega is)))
+
+counts-back : (bytes : ℕ) (d : List ℕ) (start : ℕ → ℕ) (frames : ℕ) (f : Fixes) (tail : List ℕ) → bytes < 4294967296 → Fixes_good bytes d start frames f →
+    tries (next_count bytes) frames (([], 0), notes_to (λ t. put (count_of f t)) frames ++ tail) ≡ Some (counts_at f frames, tail)
+unfolding next_count counts_at
+counts-back bytes d start frames f tail small g =
+    steps-read {S = Counts} {T = Counts × List ℕ} (λ s l. (s, l)) (next_count bytes) (counts_at f) (λ t. put (count_of f t)) 0 frames
+      (λ t tail lt far.
+        let few = count-few bytes d start frames f t g lt in
+        let whole : Option (Counts × List ℕ) = Some (counts_at f (suc t), tail) in
+        let right : (eqb (count_of f t) 1 && eqb t 0) ≡ false = grind_qf only (few.1) in
+        ap (λ x. follow x (counted t (counts_at f t))) (within-put 0 (bytes + 1) (count_of f t) tail omega few.0 (omega (few.0, small))) ∙ ap (λ c. cond c None whole) right)
+      tail omega
+
+counts-long : (f : Fixes) (t : ℕ) → length (counts_at f t).0 ≡ t
+unfolding counts_at
+counts-long f zero = refl
+counts-long f (suc t) = length-append (counts_at f t).0 [ count_of f t ] ∙ omega (counts-long f t)
+
+counts-are : (f : Fixes) (m t : ℕ) → t < m → get (counts_at f m).0 t ≡ count_of f t
+unfolding counts_at
+counts-are f zero t lt = absurd (omega lt)
+counts-are f (suc m) t lt =
+    let l = (counts_at f m).0 in
+    elim (let c : (t < m) ⊎ (m ≡ t) = omega lt in c) [
+      | inl lt ↦ get_or-append l [ count_of f m ] 0 t (omega (lt, counts-long f m)) ∙ counts-are f m t lt
+      | inr same ↦
+          subst (λ t. get (l ++ [ count_of f m ]) t ≡ count_of f t) same
+            (get_or-append_right l [ count_of f m ] 0 m (omega (counts-long f m)) ∙ ap (λ i. get [ count_of f m ] i) (let e : m - length l ≡ 0 = omega (counts-long f m) in e))
+      ]
+
+value-long : (d : List ℕ) (start : ℕ → ℕ) (f : Fixes) (t : ℕ) → length (values_note d start f t) ≡ count_of f t - 1
+unfolding values_note count_of
+value-long d start f t = go (f.again t) (eqb (f.size t) 0) refl
+  where
+    go : (a b : Bool) → eqb (f.size t) 0 ≡ b → length (cond a [] (notes_to (λ j. [ get d (start t + f.spot t j) ]) (f.size t))) ≡ cond a 1 (cond b 0 (f.size t + 1)) - 1
+    go true b e = omega
+    go false true e = ones-long (λ j. get d (start t + f.spot t j)) (f.size t) ∙ (eqb-eq-true_iff (f.size t) 0).0 e
+    go false false e = ones-long (λ j. get d (start t + f.spot t j)) (f.size t) ∙ omega
+
+values-long : (d : List ℕ) (start : ℕ → ℕ) (f : Fixes) (t : ℕ) → length (notes_to (values_note d start f) t) ≡ (counts_at f t).1
+unfolding notes_to counts_at
+values-long d start f zero = refl
+values-long d start f (suc t) = length-append (notes_to (values_note d start f) t) (values_note d start f t) ∙ omega (values-long d start f t, value-long d start f t)
+
+-- Where the lists stand, if `front` is what stands in front of them in the part.
+abbrev pub odds_of : ℕ → Fixes → ℕ → ℕ → Odds
+odds_of front f frames values = record { counts = (counts_at f frames).0; at = front; values = values }
+
+pub odds-back : (bytes : ℕ) (d : List ℕ) (start : ℕ → ℕ) (frames : ℕ) (f : Fixes) (tables : List ℕ) → bytes < 4294967296 → Fixes_good bytes d start frames f →
+    let counts = notes_to (λ t. put (count_of f t)) frames in
+    odds frames bytes (tables ++ fixes_notes d start frames f) (fixes_notes d start frames f)
+      ≡ Some (odds_of (length tables + length counts) f frames (length tables + length counts + length (notes_to (gaps_note f) frames)))
+unfolding odds fixes_notes
+odds-back bytes d start frames f tables small g =
+    let counts = notes_to (λ t. put (count_of f t)) frames in
+    let gaps = notes_to (gaps_note f) frames in
+    let values = notes_to (values_note d start f) frames in
+    let r = tables ++ (counts ++ (gaps ++ values)) in
+    let sum : length values ≡ (counts_at f frames).1 = values-long d start f frames in
+    let long : length r ≡ length tables + (length counts + (length gaps + length values)) =
+      length-append tables (counts ++ (gaps ++ values)) ∙ ap (λ n. length tables + n) (length-append counts (gaps ++ values) ∙ ap (λ n. length counts + n) (length-append gaps values)) in
+    let made : ℕ → ℕ → Option Odds = λ a v. Some (record { counts = (counts_at f frames).0; at = a; values = v }) in
+    ap (λ x. follow x (odds_0 r)) (counts-back bytes d start frames f (gaps ++ values) small g)
+      ∙ ap (λ c. cond c None (made (length r - length (gaps ++ values)) (length r - (counts_at f frames).1))) ((ltb-eq-false_iff (length (gaps ++ values)) (counts_at f frames).1).1 (omega (length-append gaps values, sum)))
+      ∙ ap (λ a. made a (length r - (counts_at f frames).1)) (let e : length r - length (gaps ++ values) ≡ length tables + length counts = omega (long, length-append gaps values) in e)
+      ∙ ap (made (length tables + length counts)) (let e : length r - (counts_at f frames).1 ≡ length tables + length counts + length gaps = omega (long, sum) in e)
+
+-- ---- putting them right
+
+-- The first j of them in one frame are as in d.
+unfoldable pub mended : List ℕ → ℕ → (ℕ → ℕ) → ℕ → List ℕ → List ℕ
+mended d start sp zero x = x
+mended d start sp (suc j) x = set (mended d start sp j x) (start + sp j) (get d (start + sp j))
+
+pub changed-back : (values d : List ℕ) (from_ many start bytes : ℕ) (sp : ℕ → ℕ) (x more : List ℕ) → bytes < 4294967296 → ((j : ℕ) → j < many → (spot_before sp j ≤ sp j) × (sp j < bytes)) →
+    ((j : ℕ) → j < many → get values (from_ + j) ≡ get d (start + sp j)) → changed values from_ many start bytes (x, notes_to (gap_note sp) many ++ more) ≡ Some (mended d start sp many x, more)
+unfolding changed change mended spot_before gap_note
+changed-back values d from_ many start bytes sp x more small g is =
+    ap (λ y. follow y changed_film)
+      (steps-read {S = ℕ × List ℕ} {T = Changing} (λ s l. (s.0, s.1, l)) (change values from_ start bytes) (λ j. (spot_before sp j, mended d start sp j x)) (gap_note sp) 0 many
+        (λ j tail lt far.
+          let to = spot_before sp j in
+          let h = g j lt in
+          let here : to + (sp j - to) ≡ sp j = omega h.0 in
+          let given : ℕ → ℕ → Option Changing = λ p v. Some (p, set (mended d start sp j x) (start + p) v, tail) in
+          ap (λ y. follow y (change_to values from_ start j to (mended d start sp j x))) (within-put 0 (bytes - 1 - to) (sp j - to) tail omega (omega (h.0, h.1)) (omega (h.1, small)))
+            ∙ ap (λ p. given p (get values (from_ + j))) here ∙ ap (given (sp j)) (is j lt))
+        more omega)
+
+unfoldable pub film_at : List ℕ → (ℕ → ℕ) → Fixes → List ℕ → ℕ → List ℕ
+film_at d start f x zero = x
+film_at d start f x (suc t) = mended d (start t) (f.spot t) (f.size t) (film_at d start f x t)
+
+-- Where the lists of frame t begin, and those that were used last.
+unfoldable pub lists_at : ℕ → Fixes → ℕ → Lists
+lists_at front f zero = record { next = front; value = 0; many = 0; at = front; from = 0 }
+lists_at front f (suc t) =
+    let w = lists_at front f t in
+    cond (f.again t) w
+      (cond (eqb (f.size t) 0) (record w { many = 0 }) (record { next = front + length (notes_to (gaps_note f) (suc t)); value = w.value + f.size t; many = f.size t; at = w.next; from = w.value }))
+
+next-is : (front : ℕ) (f : Fixes) (t : ℕ) → (lists_at front f t).next ≡ front + length (notes_to (gaps_note f) t)
+unfolding lists_at notes_to gaps_note
+next-is front f zero = omega
+next-is front f (suc t) = go (f.again t) (eqb (f.size t) 0) refl (next-is front f t)
+  where
+    w : Lists
+    w = lists_at front f t
+    before : List ℕ
+    before = notes_to (gaps_note f) t
+    same : (l : List ℕ) → l ≡ [] → w.next ≡ front + length before → w.next ≡ front + length (before ++ l)
+    same l e so = so ∙ ap (λ n. front + n) (let z : length before ≡ length (before ++ l) = omega (length-append before l, ap (λ l. length l) e) in z)
+    go : (a b : Bool) → eqb (f.size t) 0 ≡ b → w.next ≡ front + length before →
+        (cond a w (cond b (record w { many = 0 }) (record { next = front + length (before ++ cond a [] (notes_to (gap_note (f.spot t)) (f.size t))); value = w.value + f.size t; many = f.size t; at = w.next; from = w.value }))).next
+          ≡ front + length (before ++ cond a [] (notes_to (gap_note (f.spot t)) (f.size t)))
+    go true b e so = same [] refl so
+    go false true e so = same (notes_to (gap_note (f.spot t)) (f.size t)) (ap (notes_to (gap_note (f.spot t))) ((eqb-eq-true_iff (f.size t) 0).0 e)) so
+    go false false e so = refl
+
+value-is : (d : List ℕ) (start : ℕ → ℕ) (front : ℕ) (f : Fixes) (t : ℕ) → (lists_at front f t).value ≡ length (notes_to (values_note d start f) t)
+unfolding lists_at notes_to values_note
+value-is d start front f zero = refl
+value-is d start front f (suc t) = go (f.again t) (eqb (f.size t) 0) refl (value-is d start front f t)
+  where
+    w : Lists
+    w = lists_at front f t
+    before : List ℕ
+    before = notes_to (values_note d start f) t
+    these : List ℕ
+    these = notes_to (λ j. [ get d (start t + f.spot t j) ]) (f.size t)
+    long : length these ≡ f.size t
+    long = ones-long (λ j. get d (start t + f.spot t j)) (f.size t)
+    go : (a b : Bool) → eqb (f.size t) 0 ≡ b → w.value ≡ length before →
+        (cond a w (cond b (record w { many = 0 }) (record { next = front + length (notes_to (gaps_note f) t ++ gaps_note f t); value = w.value + f.size t; many = f.size t; at = w.next; from = w.value }))).value
+          ≡ length (before ++ cond a [] these)
+    go true b e so = so ∙ omega (length-append before [])
+    go false true e so = so ∙ omega (length-append before these, long, (eqb-eq-true_iff (f.size t) 0).0 e)
+    go false false e so = omega (so, length-append before these, long)
+
+-- What the lists of the frame before are, if those that are used last are w's.
+abbrev pub Held : List ℕ → List ℕ → List ℕ → (ℕ → ℕ) → Fixes → ℕ → Lists → Type 0
+Held notes values d start f u w =
+    (w.many ≡ f.size u) × ((more : List ℕ) × (drop w.at notes ≡ notes_to (gap_note (f.spot u)) (f.size u) ++ more)) × ((j : ℕ) → j < f.size u → get values (w.from + j) ≡ get d (start u + f.spot u j))
+
+list-here : (head : List ℕ) (f : Fixes) (frames t : ℕ) → t < frames → f.again t ≡ false →
+    drop (lists_at (length head) f t).next (head ++ notes_to (gaps_note f) frames)
+      ≡ notes_to (gap_note (f.spot t)) (f.size t) ++ drop (length (notes_to (gaps_note f) (suc t))) (notes_to (gaps_note f) frames)
+unfolding gaps_note
+list-here head f frames t lt new =
+    let all = notes_to (gaps_note f) frames in
+    let k = length (notes_to (gaps_note f) t) in
+    ap (λ n. drop n (head ++ all)) (next-is (length head) f t) ∙ sym (drop-drop k (length head) (head ++ all)) ∙ ap (drop k) (drop_left head all) ∙ from-note (gaps_note f) frames t lt
+      ∙ ap (λ c. cond c [] (notes_to (gap_note (f.spot t)) (f.size t)) ++ drop (length (notes_to (gaps_note f) (suc t))) all) new
+
+value-here : (d : List ℕ) (start : ℕ → ℕ) (front : ℕ) (f : Fixes) (frames t j : ℕ) → t < frames → f.again t ≡ false → j < f.size t →
+    get (notes_to (values_note d start f) frames) ((lists_at front f t).value + j) ≡ get d (start t + f.spot t j)
+unfolding values_note
+value-here d start front f frames t j lt new few =
+    let all = notes_to (values_note d start f) frames in
+    let k = length (notes_to (values_note d start f) t) in
+    let g : ℕ → ℕ = λ j. get d (start t + f.spot t j) in
+    let these = notes_to (λ j. [ g j ]) (f.size t) in
+    let rest = drop (length (notes_to (values_note d start f) (suc t))) all in
+    ap (λ n. get all (n + j)) (value-is d start front f t) ∙ sym (get_or-drop k all j 0) ∙ ap (λ l. get l j) (from-note (values_note d start f) frames t lt) ∙ ap (λ c. get (cond c [] these ++ rest) j) new
+      ∙ get_or-append these rest 0 j (omega (few, ones-long g (f.size t))) ∙ ones-at g (f.size t) j few
+
+-- The same places in a frame as in the one before, so also the same notes of them.
+same-gaps : (sp sq : ℕ → ℕ) (m : ℕ) → ((j : ℕ) → j < m → sp j ≡ sq j) → notes_to (gap_note sp) m ≡ notes_to (gap_note sq) m
+unfolding gap_note spot_before
+same-gaps sp sq m h = notes-same (gap_note sp) (gap_note sq) m (λ j lt. ap put (one j lt))
+  where
+    one : (j : ℕ) → j < m → sp j - spot_before sp j ≡ sq j - spot_before sq j
+    one zero lt = ap (λ n. n - 0) (h 0 lt)
+    one (suc j) lt = ap (λ n. n - sp j) (h (suc j) lt) ∙ ap (λ n. sq (suc j) - n) (h j (omega lt))
+
+-- The lists of the frame before are also those of a frame that is the same.
+held-again : (notes values : List ℕ) (bytes : ℕ) (d : List ℕ) (start : ℕ → ℕ) (frames : ℕ) (f : Fixes) (u : ℕ) (w : Lists) → Fixes_good bytes d start frames f → u < frames → f.again u ≡ true →
+    Held notes values d start f (u - 1) w → Held notes values d start f u w
+held-again notes values bytes d start frames f u w g lt again h =
+    let same = (g u lt).2 again in
+    ( h.0 ∙ sym same.1
+    , (h.1.0, h.1.1 ∙ ap (λ l. l ++ h.1.0) (ap (notes_to (gap_note (f.spot (u - 1)))) (sym same.1) ∙ sym (same-gaps (f.spot u) (f.spot (u - 1)) (f.size u) (λ j few. (same.2 j few).0))))
+    , λ j few. h.2 j (omega (few, same.1)) ∙ sym (same.2 j few).1 )
+
+held-next : (bytes : ℕ) (head d : List ℕ) (start : ℕ → ℕ) (frames : ℕ) (f : Fixes) (u : ℕ) → Fixes_good bytes d start frames f → u < frames →
+    (0 < u → Held (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d start f) frames) d start f (u - 1) (lists_at (length head) f u)) →
+    Held (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d start f) frames) d start f u (lists_at (length head) f (suc u))
+unfolding lists_at notes_to
+held-next bytes head d start frames f u g lt before = go (f.again u) (eqb (f.size u) 0) refl refl
+  where
+    notes : List ℕ
+    notes = head ++ notes_to (gaps_note f) frames
+    values : List ℕ
+    values = notes_to (values_note d start f) frames
+    w : Lists
+    w = lists_at (length head) f u
+    here : Bool → Bool → Lists
+    here a b = cond a w (cond b (record w { many = 0 }) (record { next = length head + length (notes_to (gaps_note f) (suc u)); value = w.value + f.size u; many = f.size u; at = w.next; from = w.value }))
+    go : (a b : Bool) → f.again u ≡ a → eqb (f.size u) 0 ≡ b → Held notes values d start f u (here (f.again u) (eqb (f.size u) 0))
+    go true b e e' =
+        subst (λ c. Held notes values d start f u (here c (eqb (f.size u) 0))) (sym e) (held-again notes values bytes d start frames f u w g lt e (before ((g u lt).2 e).0))
+    go false true e e' =
+        let none : f.size u ≡ 0 = (eqb-eq-true_iff (f.size u) 0).0 e' in
+        subst (λ (c : Bool × Bool). Held notes values d start f u (here c.0 c.1)) (sym (both-are (f.again u) (eqb (f.size u) 0) false true e e'))
+          (sym none, (drop w.at notes, sym (ap (λ m. notes_to (gap_note (f.spot u)) m ++ drop w.at notes) none)), λ j few. absurd (omega (few, none)))
+    go false false e e' =
+        subst (λ (c : Bool × Bool). Held notes values d start f u (here c.0 c.1)) (sym (both-are (f.again u) (eqb (f.size u) 0) false false e e'))
+          (refl, (drop (length (notes_to (gaps_note f) (suc u))) (notes_to (gaps_note f) frames), list-here head f frames u lt e), λ j few. value-here d start (length head) f frames u j lt e few)
+
+held : (bytes : ℕ) (head d : List ℕ) (start : ℕ → ℕ) (frames : ℕ) (f : Fixes) (u : ℕ) → Fixes_good bytes d start frames f → u < frames →
+    Held (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d start f) frames) d start f u (lists_at (length head) f (suc u))
+held bytes head d start frames f zero g lt = held-next bytes head d start frames f zero g lt (λ some. absurd (omega some))
+held bytes head d start frames f (suc v) g lt =
+    held-next bytes head d start frames f (suc v) g lt
+      (λ some. subst (λ v'. Held (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d start f) frames) d start f v' (lists_at (length head) f (suc v))) (let e : v ≡ suc v - 1 = omega in e)
+        (held bytes head d start frames f v g (omega lt)))
+
+-- What one frame changes.
+one-frame : (bytes : ℕ) (head d x : List ℕ) (frames : ℕ) (c : Colors) (f : Fixes) (t : ℕ) → c.shape.bytes ≡ bytes → bytes < 4294967296 → Fixes_good bytes d (get c.starts) frames f → t < frames →
+    next_changed (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d (get c.starts) f) frames) c (counts_at f frames).0 t (lists_at (length head) f t, film_at d (get c.starts) f x t)
+      ≡ Some (lists_at (length head) f (suc t), film_at d (get c.starts) f x (suc t))
+unfolding next_changed lists_at film_at count_of mended
+one-frame bytes head d x frames c f t size small g lt = subst Goal (sym (counts-are f frames t lt)) (go (f.again t) (eqb (f.size t) 0) refl refl)
+  where
+    notes : List ℕ
+    notes = head ++ notes_to (gaps_note f) frames
+    values : List ℕ
+    values = notes_to (values_note d (get c.starts) f) frames
+    w : Lists
+    w = lists_at (length head) f t
+    y : List ℕ
+    y = film_at d (get c.starts) f x t
+    start : ℕ
+    start = get c.starts t
+    Body : ℕ → Option Changed
+    Body n =
+        cond (eqb n 0) (Some (record w { many = 0 }, y))
+          (cond (eqb n 1) (follow (changed values w.from w.many start c.shape.bytes (y, drop w.at notes)) (same_again w))
+            (follow (changed values w.value (n - 1) start c.shape.bytes (y, drop w.next notes)) (new_list notes w (n - 1))))
+    Goal : ℕ → Type 0
+    Goal n = Body n ≡ Some (lists_at (length head) f (suc t), film_at d (get c.starts) f x (suc t))
+    here : Bool → Bool → Lists
+    here a b = cond a w (cond b (record w { many = 0 }) (record { next = length head + length (notes_to (gaps_note f) (suc t)); value = w.value + f.size t; many = f.size t; at = w.next; from = w.value }))
+    after : List ℕ
+    after = mended d start (f.spot t) (f.size t) y
+    places : (j : ℕ) → j < f.size t → (spot_before (f.spot t) j ≤ f.spot t j) × (f.spot t j < bytes)
+    places = (g t lt).1
+    Case : Bool × Bool → Type 0
+    Case p = Body (cond p.0 1 (cond p.1 0 (f.size t + 1))) ≡ Some (here p.0 p.1, after)
+    go : (a b : Bool) → f.again t ≡ a → eqb (f.size t) 0 ≡ b → Case (f.again t, eqb (f.size t) 0)
+    go true b e e' =
+        let first : 0 < t = ((g t lt).2 e).0 in
+        let last : Held notes values d (get c.starts) f (t - 1) w =
+          subst (λ v. Held notes values d (get c.starts) f (t - 1) (lists_at (length head) f v)) (let z : suc (t - 1) ≡ t = omega first in z) (held bytes head d (get c.starts) frames f (t - 1) g (omega lt)) in
+        let h = held-again notes values bytes d (get c.starts) frames f t w g lt e last in
+        subst Case (sym (both-are (f.again t) (eqb (f.size t) 0) true b e e'))
+          (ap (λ m. follow (changed values w.from m start c.shape.bytes (y, drop w.at notes)) (same_again w)) h.0 ∙ ap (λ m. follow (changed values w.from (f.size t) start m (y, drop w.at notes)) (same_again w)) size
+            ∙ ap (λ l. follow (changed values w.from (f.size t) start bytes (y, l)) (same_again w)) h.1.1 ∙ ap (λ z. follow z (same_again w)) (changed-back values d w.from (f.size t) start bytes (f.spot t) y h.1.0 small places h.2))
+    go false true e e' =
+        let none : f.size t ≡ 0 = (eqb-eq-true_iff (f.size t) 0).0 e' in
+        subst Case (sym (both-are (f.again t) (eqb (f.size t) 0) false true e e')) (ap (λ m. Some (record w { many = 0 }, mended d start (f.spot t) m y)) (sym none))
+    go false false e e' =
+        let some : f.size t ≢ 0 = (eqb-eq-false_iff (f.size t) 0).0 e' in
+        let n = f.size t + 1 in
+        let all = notes_to (gaps_note f) frames in
+        let gone = length (notes_to (gaps_note f) (suc t)) in
+        let more = drop gone all in
+        let same : n - 1 ≡ f.size t = omega in
+        let next : length notes - length more ≡ length head + gone = omega (length-append head all, length-drop gone all, behind (gaps_note f) frames (suc t) lt) in
+        subst Case (sym (both-are (f.again t) (eqb (f.size t) 0) false false e e'))
+          (ap (λ b. cond b (Some (record w { many = 0 }, y)) (cond (eqb n 1) (follow (changed values w.from w.many start c.shape.bytes (y, drop w.at notes)) (same_again w)) (follow (changed values w.value (n - 1) start c.shape.bytes (y, drop w.next notes)) (new_list notes w (n - 1)))))
+            ((eqb-eq-false_iff n 0).1 (λ z. absurd (omega z)))
+            ∙ ap (λ b. cond b (follow (changed values w.from w.many start c.shape.bytes (y, drop w.at notes)) (same_again w)) (follow (changed values w.value (n - 1) start c.shape.bytes (y, drop w.next notes)) (new_list notes w (n - 1))))
+              ((eqb-eq-false_iff n 1).1 (λ z. some (omega z)))
+            ∙ ap (λ m. follow (changed values w.value m start c.shape.bytes (y, drop w.next notes)) (new_list notes w m)) same ∙ ap (λ m. follow (changed values w.value (f.size t) start m (y, drop w.next notes)) (new_list notes w (f.size t))) size
+            ∙ ap (λ l. follow (changed values w.value (f.size t) start bytes (y, l)) (new_list notes w (f.size t))) (list-here head f frames t lt e)
+            ∙ ap (λ z. follow z (new_list notes w (f.size t))) (changed-back values d w.value (f.size t) start bytes (f.spot t) y more small places (λ j few. value-here d (get c.starts) (length head) f frames t j lt e few))
+            ∙ ap (λ m. Some (record { next = m; value = w.value + f.size t; many = f.size t; at = w.next; from = w.value }, after)) next)
+
+all-frames : (bytes : ℕ) (head d x : List ℕ) (frames : ℕ) (c : Colors) (f : Fixes) → c.shape.bytes ≡ bytes → bytes < 4294967296 → Fixes_good bytes d (get c.starts) frames f →
+    tries (next_changed (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d (get c.starts) f) frames) c (counts_at f frames).0) frames (lists_at (length head) f 0, film_at d (get c.starts) f x 0)
+      ≡ Some (lists_at (length head) f frames, film_at d (get c.starts) f x frames)
+all-frames bytes head d x frames c f size small g = go frames omega
+  where
+    one : ℕ → Changed → Option Changed
+    one = next_changed (head ++ notes_to (gaps_note f) frames) (notes_to (values_note d (get c.starts) f) frames) c (counts_at f frames).0
+    at_ : ℕ → Changed
+    at_ t = (lists_at (length head) f t, film_at d (get c.starts) f x t)
+    go : (t : ℕ) → t ≤ frames → tries one t (at_ 0) ≡ Some (at_ t)
+    go zero le = tries-none one (at_ 0)
+    go (suc t) le = tries-next one t (suc t) (at_ 0) (at_ t) (Some (at_ (suc t))) (go t (omega le)) (one-frame bytes head d x frames c f t size small g le) refl
+
+-- ---- all of it is right then
+
+mended-long : (d : List ℕ) (start : ℕ) (sp : ℕ → ℕ) (m : ℕ) (x : List ℕ) → length (mended d start sp m x) ≡ length x
+unfolding mended
+mended-long d start sp zero x = refl
+mended-long d start sp (suc m) x = length-set (mended d start sp m x) (start + sp m) (get d (start + sp m)) ∙ mended-long d start sp m x
+
+-- What is right already stays so.
+mended-keeps : (d : List ℕ) (start : ℕ) (sp : ℕ → ℕ) (m : ℕ) (x : List ℕ) (j : ℕ) → j < length x → get x j ≡ get d j → get (mended d start sp m x) j ≡ get d j
+unfolding mended
+mended-keeps d start sp zero x j lt is = is
+mended-keeps d start sp (suc m) x j lt is =
+    let y = mended d start sp m x in
+    elim (let c : (start + sp m ≡ j) ⊎ (start + sp m ≢ j) = grind in c) [
+      | inl same ↦ subst (λ j. j < length x → get (set y (start + sp m) (get d (start + sp m))) j ≡ get d j) same (λ lt. get_or-set_same y (start + sp m) (get d (start + sp m)) 0 (omega (lt, mended-long d start sp m x))) lt
+      | inr apart ↦ get_or-set-ne y (start + sp m) j (get d (start + sp m)) 0 apart ∙ mended-keeps d start sp m x j lt is
+      ]
+
+mended-there : (d : List ℕ) (start : ℕ) (sp : ℕ → ℕ) (m : ℕ) (x : List ℕ) (i : ℕ) → i < m → start + sp i < length x → get (mended d start sp m x) (start + sp i) ≡ get d (start + sp i)
+unfolding mended
+mended-there d start sp zero x i few lt = absurd (omega few)
+mended-there d start sp (suc m) x i few lt =
+    let y = mended d start sp m x in
+    let a = start + sp m in
+    elim (let c : (a ≡ start + sp i) ⊎ (a ≢ start + sp i) = grind in c) [
+      | inl same ↦ subst (λ j. j < length x → get (set y a (get d a)) j ≡ get d j) same (λ lt. get_or-set_same y a (get d a) 0 (omega (lt, mended-long d start sp m x))) lt
+      | inr apart ↦
+          get_or-set-ne y a (start + sp i) (get d a) 0 apart
+            ∙ mended-there d start sp m x i (elim (let c : (i < m) ⊎ (m ≡ i) = omega few in c) [ | inl less ↦ less | inr is ↦ absurd (apart (ap (λ i. start + sp i) is)) ]) lt
+      ]
+
+film-long : (d : List ℕ) (start : ℕ → ℕ) (f : Fixes) (x : List ℕ) (t : ℕ) → length (film_at d start f x t) ≡ length x
+unfolding film_at
+film-long d start f x zero = refl
+film-long d start f x (suc t) = mended-long d (start t) (f.spot t) (f.size t) (film_at d start f x t) ∙ film-long d start f x t
+
+film-keeps : (d : List ℕ) (start : ℕ → ℕ) (f : Fixes) (x : List ℕ) (t j : ℕ) → j < length x → get x j ≡ get d j → get (film_at d start f x t) j ≡ get d j
+unfolding film_at
+film-keeps d start f x zero j lt is = is
+film-keeps d start f x (suc t) j lt is =
+    let y = film_at d start f x t in mended-keeps d (start t) (f.spot t) (f.size t) y j (omega (lt, film-long d start f x t)) (film-keeps d start f x t j lt is)
+
+film-there : (d : List ℕ) (start : ℕ → ℕ) (f : Fixes) (x : List ℕ) (m t i : ℕ) → t < m → i < f.size t → start t + f.spot t i < length x → get (film_at d start f x m) (start t + f.spot t i) ≡ get d (start t + f.spot t i)
+unfolding film_at
+film-there d start f x zero t i lt few in_ = absurd (omega lt)
+film-there d start f x (suc m) t i lt few in_ =
+    let y = film_at d start f x m in
+    let long = film-long d start f x m in
+    elim (let c : (t < m) ⊎ (t ≡ m) = omega lt in c) [
+      | inl less ↦ mended-keeps d (start m) (f.spot m) (f.size m) y (start t + f.spot t i) (omega (in_, long)) (film-there d start f x m t i less few in_)
+      | inr is ↦
+          subst (λ t. i < f.size t → start t + f.spot t i < length x → get (mended d (start m) (f.spot m) (f.size m) y) (start t + f.spot t i) ≡ get d (start t + f.spot t i)) (sym is)
+            (λ few in_. mended-there d (start m) (f.spot m) (f.size m) y i few (omega (in_, long))) few in_
+      ]
+
+-- That every byte of x is as in d or is said.
+abbrev pub Said : List ℕ → List ℕ → (ℕ → ℕ) → ℕ → Fixes → Type 0
+Said d x start frames f = (j : ℕ) → j < length d → (get x j ≡ get d j) ⊎ ((t : ℕ) × (t < frames) × ((i : ℕ) × (i < f.size t) × (start t + f.spot t i ≡ j)))
+
+all-right : (d : List ℕ) (start : ℕ → ℕ) (f : Fixes) (x : List ℕ) (frames : ℕ) → length x ≡ length d → Said d x start frames f → film_at d start f x frames ≡ d
+all-right d start f x frames long said =
+    ext_get_or 0 (film_at d start f x frames) d (film-long d start f x frames ∙ long)
+      (λ j lt.
+        elim (said j (omega (lt, film-long d start f x frames, long))) [
+          | inl is ↦ film-keeps d start f x frames j (omega (lt, film-long d start f x frames)) is
+          | inr there ↦
+              let k = there.2 in
+              subst (λ j. j < length x → get (film_at d start f x frames) j ≡ get d j) k.2 (λ lt. film-there d start f x frames there.0 k.0 there.1 k.1 lt) (omega (lt, film-long d start f x frames))
+          ])
+
+-- The part with the tables and the lists turns x into d.
+pub exact-back : (c : Colors) (d x tables : List ℕ) (f : Fixes) (o : Odds) → c.shape.bytes < 4294967296 → length x ≡ length d → Fixes_good c.shape.bytes d (get c.starts) (length c.starts) f → Said d x (get c.starts) (length c.starts) f →
+    odds (length c.starts) c.shape.bytes (tables ++ fixes_notes d (get c.starts) (length c.starts) f) (fixes_notes d (get c.starts) (length c.starts) f) ≡ Some o →
+    exact (tables ++ fixes_notes d (get c.starts) (length c.starts) f) c o x ≡ Some d
+unfolding exact fixes_notes lists_at film_at first_lists
+exact-back c d x tables f o small long g said is =
+    let frames = length c.starts in
+    let start = get c.starts in
+    let counts = notes_to (λ t. put (count_of f t)) frames in
+    let gaps = notes_to (gaps_note f) frames in
+    let values = notes_to (values_note d start f) frames in
+    let r = tables ++ (counts ++ (gaps ++ values)) in
+    let head = tables ++ counts in
+    let front = length tables + length counts in
+    let o' = odds_of front f frames (front + length gaps) in
+    let same : o ≡ o' = one-only _ _ (sym is ∙ odds-back c.shape.bytes d start frames f tables small g) in
+    let joined : r ≡ (head ++ gaps) ++ values = sym (append_assoc tables counts (gaps ++ values)) ∙ sym (append_assoc head gaps values) in
+    let long_ : front + length gaps ≡ length (head ++ gaps) = omega (length-append tables counts, length-append head gaps) in
+    let taken : take (front + length gaps) r ≡ head ++ gaps = ap (λ (p : ℕ × List ℕ). take p.0 p.1) (two-same long_ joined) ∙ take_left (head ++ gaps) values in
+    let dropped : drop (front + length gaps) r ≡ values = ap (λ (p : ℕ × List ℕ). drop p.0 p.1) (two-same long_ joined) ∙ drop_left (head ++ gaps) values in
+    let begin : first_lists o' ≡ lists_at (length head) f 0 = ap (λ (n : ℕ). let w : Lists = record { next = n; value = 0; many = 0; at = n; from = 0 } in w) (sym (length-append tables counts)) in
+    let steps : tries (next_changed (head ++ gaps) values c (counts_at f frames).0) frames (lists_at (length head) f 0, x) ≡ Some (lists_at (length head) f frames, film_at d start f x frames) =
+      all-frames c.shape.bytes head d x frames c f refl small g in
+    ap (λ o. exact r c o x) same
+      ∙ ap (λ (p : List ℕ × List ℕ). follow (tries (next_changed p.0 p.1 c (counts_at f frames).0) frames (first_lists o', x)) film_of) (two-same taken dropped)
+      ∙ ap (λ w. follow (tries (next_changed (head ++ gaps) values c (counts_at f frames).0) frames (w, x)) film_of) begin ∙ ap (λ y. follow y film_of) steps ∙ ap (λ d. Some d) (all-right d start f x frames long said)

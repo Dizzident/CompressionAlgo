@@ -1,0 +1,332 @@
+-- The frames of a film, one after the other: what each of them has to be, and that there are bytes from which all of them come back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.choices.specs.Writing use Reach
+from Rattle.films.specs use
+    Taken, Taking, before_all, blank, coded, frames, laid, last_of, lay, lay_next, lay_one, lay_plane, lay_row, next_frame, next_in, off_row, one, part, place_of, plane_in, ranked, read_one,
+    read_row, row_in, shown, spot, taken_in, took, tries
+from Rattle.films.specs.Loops use tries-next, tries-none
+from Rattle.films.specs.Framed use one-back
+from Rattle.films.specs.Measures use moved-there, moved_from
+from Rattle.films.types use Film, Order, Run
+from Rattle.kinds.specs use put, sample
+from Rattle.lists.specs use get
+from Rattle.lists.specs.Lemmas use past-end
+from Rattle.sides.specs use fresh, given, side
+from Rattle.sides.specs.Loops use each, each-makes
+from Rattle.sides.types use Side, Sizes
+from Rattle.strips.specs use cell, column, long, plane_of
+from Rattle.strips.specs.Framing use Small, band_most, rows_many
+from Rattle.strips.specs.Keeping use Grows, In, Right_at, Room, Samples, Shaped, column-in, grows-same, grows-then, one-right, room-stays
+from Rattle.strips.specs.Lanes use Several
+from Rattle.strips.types use Frame
+from Rattle.reading.specs use follow
+from RattleGenerated.Prelude use Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-replicate, length, length-replicate, replicate
+from native.Nat use mul-le-mul_left
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- laying samples into bytes
+
+pub each-same : {S : Type 0} (f g : ℕ → S → S) (n : ℕ) (s : S) → ((i : ℕ) (s : S) → i < n → f i s ≡ g i s) → each f n s ≡ each g n s
+unfolding each
+each-same f g zero s h = refl
+each-same f g (suc n) s h = ap (f n) (each-same f g n s (λ i s lt. h i s (omega lt))) ∙ h n (each g n s) omega
+
+-- What `lay` writes, said of the samples alone.
+unfoldable pub laid_one : Film → ℕ → Samples → ℕ → ℕ → ℕ → List ℕ → List ℕ
+laid_one f k v from_ y x out = put f.kind from_ (spot (place_of f.places k) y x) (shown f.tables k (v k y x)) out
+
+unfoldable pub laid_row : Film → ℕ → Samples → ℕ → ℕ → List ℕ → List ℕ
+laid_row f k v from_ y out = each (laid_one f k v from_ y) (plane_of f.sizes k).wide out
+
+unfoldable pub laid_plane : Film → Samples → ℕ → ℕ → List ℕ → List ℕ
+laid_plane f v from_ k out = each (laid_row f k v from_) (plane_of f.sizes k).high out
+
+unfoldable pub laid_all : Film → Samples → ℕ → List ℕ → List ℕ
+laid_all f v from_ out = each (laid_plane f v from_) f.sizes.count out
+
+column-mid : (x wide : ℕ) → x < wide → column (x + 64) wide ≡ x
+unfolding column
+column-mid x wide lt =
+    ap (λ c. cond c 0 (cond (ltb (x + 64 - 64) wide) (x + 64 - 64) (wide - 1))) ((ltb-eq-false_iff _ _).1 omega) ∙ ap (λ c. cond c (x + 64 - 64) (wide - 1)) ((ltb-eq-true_iff _ _).1 (omega lt))
+      ∙ omega
+
+pub laid-is : (f : Film) (g : Frame) (v : Samples) (from_ : ℕ) (out : List ℕ) → Shaped f.sizes → ((k y x : ℕ) → In f.sizes v k y x → Right_at f.sizes v g k y x) → lay f g.samples from_ out ≡ laid_all f v from_ out
+unfolding lay lay_next lay_plane lay_row lay_one laid_all laid_plane laid_row laid_one
+laid-is f g v from_ out s right =
+    each-same _ _ f.sizes.count out
+      (λ k out lk. each-same _ _ (plane_of f.sizes k).high out
+        (λ y out ly. each-same _ _ (plane_of f.sizes k).wide out
+          (λ x out lx.
+            ap (λ s. put f.kind from_ (spot (place_of f.places k) y x) (shown f.tables k s) out) (right k y (x + 64) (lk, ly, omega (lx, (s.wide k lk).3)) ∙ ap (v k y) (column-mid x _ lx)))))
+
+-- ---- a frame that was packed as other data is
+
+mod _ (f : Film) (v : Samples) (d : List ℕ) (from_ : ℕ) (s : Shaped f.sizes)
+    (is : (k y x : ℕ) → k < f.sizes.count → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).wide →
+      (ranked f.tables k (sample f.kind d from_ (spot (place_of f.places k) y x)) ≡ v k y x) × (v k y x < 2 ^ (f.sizes.bits % 16))) where
+  -- Frame w with other samples.
+  abbrev with_samples : Frame → List ℕ → Frame
+  with_samples w l = record w { samples = l }
+
+  row-read : (k y : ℕ) (w : Frame) → k < f.sizes.count → y < (plane_of f.sizes k).high → Room f.sizes v w →
+      let r = read_row f k d from_ y w.samples in (r.0 ≡ true) × Grows f.sizes v w (with_samples w r.1) × ((x : ℕ) → x < (plane_of f.sizes k).row * 32 → Right_at f.sizes v (with_samples w r.1) k y x)
+  unfolding read_row read_one
+  row-read k y w lk ly room =
+      let p = plane_of f.sizes k in
+      let step = read_one f k d from_ y in
+      let one : (x : ℕ) (t : Taking) → x < p.row * 32 → (t.0 ≡ true) × Room f.sizes v (with_samples w t.1) →
+            ((step x t).0 ≡ true) × Grows f.sizes v (with_samples w t.1) (with_samples w (step x t).1) × Right_at f.sizes v (with_samples w (step x t).1) k y x = λ x t lx h.
+              let x0 = column x p.wide in
+              let a = is k y x0 lk ly (column-in x p.wide (s.wide k lk).0) in
+              let r = one-right f.sizes v s k y x (with_samples w t.1) (with_samples w (step x t).1) (cell p y x) _ (lk, ly, lx) h.1 refl a.0 refl refl in
+              (ap (λ g. g && ltb _ (2 ^ (f.sizes.bits % 16))) h.0 ∙ (ltb-eq-true_iff _ _).1 (subst (λ m. m < 2 ^ (f.sizes.bits % 16)) (sym a.0) a.1), r.0, r.1) in
+      let r = each-makes step (λ t. (t.0 ≡ true) × Grows f.sizes v w (with_samples w t.1)) (λ x t. Right_at f.sizes v (with_samples w t.1) k y x) (p.row * 32) (true, w.samples)
+            (λ x t lx h.
+              let o = one x t lx (h.0, room-stays f.sizes v w (with_samples w t.1) h.1 room) in
+              ((o.0, grows-then f.sizes v w (with_samples w t.1) (with_samples w (step x t).1) h.1 o.1), o.2))
+            (λ x x2 t less lt h old. (one x2 t lt (h.0, room-stays f.sizes v w (with_samples w t.1) h.1 room)).1.2 k y x (lk, ly, omega (less, lt)) old)
+            (refl, grows-same f.sizes v w) in
+      (r.0.0, r.0.1, r.1)
+
+  plane-read : (k : ℕ) (w : Frame) → k < f.sizes.count → Room f.sizes v w →
+      let r = plane_in f k d from_ w in (r.0 ≡ true) × Grows f.sizes v w r.1 × ((y x : ℕ) → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).row * 32 → Right_at f.sizes v r.1 k y x)
+  unfolding plane_in row_in
+  plane-read k w lk room =
+      let p = plane_of f.sizes k in
+      let step = row_in f k d from_ in
+      let one : (y : ℕ) (t : Taken) → y < p.high → (t.0 ≡ true) × Room f.sizes v t.1 → ((step y t).0 ≡ true) × Grows f.sizes v t.1 (step y t).1 × ((x : ℕ) → x < p.row * 32 → Right_at f.sizes v (step y t).1 k y x) =
+            λ y t ly h. let r = row-read k y t.1 lk ly h.1 in (ap (λ g. g && (read_row f k d from_ y t.1.samples).0) h.0 ∙ r.0, r.1, r.2) in
+      let r = each-makes step (λ t. (t.0 ≡ true) × Grows f.sizes v w t.1) (λ y t. (x : ℕ) → x < p.row * 32 → Right_at f.sizes v t.1 k y x) p.high (true, w)
+            (λ y t ly h. let o = one y t ly (h.0, room-stays f.sizes v w t.1 h.1 room) in ((o.0, grows-then f.sizes v w t.1 (step y t).1 h.1 o.1), o.2))
+            (λ y y2 t less lt h old x lx. (one y2 t lt (h.0, room-stays f.sizes v w t.1 h.1 room)).1.2 k y x (lk, omega (less, lt), lx) (old x lx)) (refl, grows-same f.sizes v w) in
+      (r.0.0, r.0.1, λ y x ly lx. r.1 y ly x lx)
+
+  pub taken-back : (w : Frame) → Room f.sizes v w → (g : Frame) × (taken_in f d from_ w ≡ (true, g)) × (length g.samples ≡ length w.samples) × (g.side ≡ given f.sizes.units)
+      × ((k y x : ℕ) → In f.sizes v k y x → Right_at f.sizes v g k y x)
+  unfolding taken_in next_in
+  taken-back w0 room =
+      let w : Frame = record w0 { side = given f.sizes.units } in
+      let step = next_in f d from_ in
+      let one : (k : ℕ) (t : Taken) → k < f.sizes.count → (t.0 ≡ true) × Room f.sizes v t.1 →
+            ((step k t).0 ≡ true) × Grows f.sizes v t.1 (step k t).1 × ((y x : ℕ) → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).row * 32 → Right_at f.sizes v (step k t).1 k y x) =
+            λ k t lk h. let r = plane-read k t.1 lk h.1 in (ap (λ g. g && (plane_in f k d from_ t.1).0) h.0 ∙ r.0, r.1, r.2) in
+      let r = each-makes step (λ t. (t.0 ≡ true) × Grows f.sizes v w t.1) (λ k t. (y x : ℕ) → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).row * 32 → Right_at f.sizes v t.1 k y x) f.sizes.count (true, w)
+            (λ k t lk h. let o = one k t lk (h.0, room-stays f.sizes v w t.1 h.1 room) in ((o.0, grows-then f.sizes v w t.1 (step k t).1 h.1 o.1), o.2))
+            (λ k k2 t less lt h old y x ly lx. (one k2 t lt (h.0, room-stays f.sizes v w t.1 h.1 room)).1.2 k y x (omega (less, lt), ly, lx) (old y x ly lx)) (refl, grows-same f.sizes v w) in
+      ((taken_in f d from_ w0).1, ap (λ b. (b, (taken_in f d from_ w0).1)) r.0.0, r.0.1.0, r.0.1.1, λ k y x i. r.1 k i.0 y x i.1 i.2)
+
+-- ---- all frames
+
+-- A frame that isn't the same as the one before it: where its bytes begin, and what its samples are. If another path packed it, there are its bytes and what that
+-- path made of them, else its side, and what the odds are after that is read.
+pub record Shot : Type 0 where
+  pub from : ℕ
+  pub other : Bool
+  pub samples : Samples
+  pub side : Side
+  pub taught : List ℕ
+  pub bytes : List ℕ
+  pub packs : List ℕ
+
+-- What is known after some frames: the samples and the side of the last one, the odds, and what is restored.
+pub record Seen : Type 0 where
+  pub samples : Samples
+  pub side : Side
+  pub odds : List ℕ
+  pub out : List ℕ
+
+unfoldable pub no_samples : Samples
+no_samples k y x = 0
+
+unfoldable pub nothing_seen : Film → List ℕ → Seen
+nothing_seen f out = record { samples = no_samples; side = given f.sizes.units; odds = fresh; out = out }
+
+-- Whether a frame is foretold from the one before.
+abbrev pub follows : Film → ℕ → Bool
+follows f t = ltb 0 (t % f.group)
+
+abbrev pub odds_at : Film → ℕ → Seen → List ℕ
+odds_at f t w = cond (follows f t) w.odds fresh
+
+unfoldable pub after_shot : Film → ℕ → Shot → Seen → Seen
+after_shot f t s w =
+    cond s.other (record { samples = s.samples; side = given f.sizes.units; odds = odds_at f t w; out = w.out })
+      (record { samples = s.samples; side = s.side; odds = s.taught; out = laid_all f s.samples s.from w.out })
+
+unfoldable pub seen_at : Film → List ℕ → (ℕ → Shot) → ℕ → Seen
+seen_at f out shots zero = nothing_seen f out
+seen_at f out shots (suc t) = after_shot f t (shots t) (seen_at f out shots t)
+
+-- How many bits the side of a frame may take.
+abbrev pub side_most : ℕ
+side_most = 500000000
+
+-- What a frame has to be that is coded: its samples have no more bits than the film, its side is one that the tree of the sides gives, and each unit that is
+-- copied has the samples from which it is.
+abbrev pub Coded_well : Film → ℕ → Seen → Shot → Type 0
+Coded_well f t w s =
+    Small f.sizes s.samples × Several s.side.states
+      × ((k y x : ℕ) → k < f.sizes.count → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).wide →
+        0 < get s.side.copy (y / long (plane_of f.sizes k).low * f.sizes.across + x / long (plane_of f.sizes k).half) → moved_from f.sizes s.side w.samples k y x ≡ s.samples k y x)
+      × Reach side_most (side w.side (follows f t) f.sizes (odds_at f t w)) (Some s.side, s.taught)
+
+-- And one that isn't: its samples are what its bytes say.
+abbrev pub Read_well : Film → Seen → Shot → Type 0
+Read_well f w s =
+    (k y x : ℕ) → k < f.sizes.count → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).wide →
+      (ranked f.tables k (sample f.kind w.out s.from (spot (place_of f.places k) y x)) ≡ s.samples k y x) × (s.samples k y x < 2 ^ (f.sizes.bits % 16))
+
+abbrev pub Fits_in : Film → ℕ → Seen → Shot → Type 0
+Fits_in f t w s = cond s.other (Read_well f w s) (Coded_well f t w s)
+
+abbrev pub All_fit : Film → List ℕ → (ℕ → Shot) → ℕ → Type 0
+All_fit f out shots m = (t : ℕ) → t < m → Fits_in f t (seen_at f out shots t) (shots t)
+
+-- How long a frame's bytes are at most.
+abbrev pub shot_most : ℕ
+shot_most = 4000000140 + 2048 * (4 * band_most)
+
+-- That the notes of film g say where these bytes are.
+abbrev pub Says : Film → List ℕ → (ℕ → Shot) → (ℕ → List ℕ) → ℕ → Type 0
+Says g d shots packs m =
+    (t : ℕ) → t < m → ((coded g t).from ≡ (shots t).from) × ((coded g t).other ≡ (shots t).other) × (part d (coded g t).at (coded g t).end ≡ packs t)
+
+abbrev Matches : Film → Run → Seen → Type 0
+Matches f w s =
+    Room f.sizes s.samples w.was × Room f.sizes s.samples w.now × ((k y x : ℕ) → In f.sizes s.samples k y x → Right_at f.sizes s.samples w.was k y x) × (w.was.side ≡ s.side) × (w.odds ≡ s.odds)
+
+abbrev pub Said_once : Film → List ℕ → Shot → List ℕ → ℕ → Type 0
+Said_once g d s packs t = ((coded g t).from ≡ s.from) × ((coded g t).other ≡ s.other) × (part d (coded g t).at (coded g t).end ≡ packs)
+
+abbrev pub Packed_as : Shot → List ℕ → Type 0
+Packed_as s packs = cond s.other (packs ≡ s.packs) ((1 ≤ length packs) × (length packs ≤ shot_most))
+
+short-enough : (z : Sizes) → Shaped z → (n : ℕ) → n ≤ 8 * side_most + 140 + rows_many z * (z.count * band_most) → n ≤ shot_most
+short-enough z s n le =
+    let a : rows_many z * (z.count * band_most) ≤ rows_many z * (4 * band_most) = mul-le-mul_left (rows_many z) (omega s.few) in
+    let b : rows_many z ≤ 2048 = omega s.down in omega (le, a, b)
+
+-- Neither laying samples nor reading them asks where the packed bytes are.
+lay-as : (f : Film) (o : Order) (l : List ℕ) (from_ : ℕ) (out : List ℕ) → lay (record f { order = o }) l from_ out ≡ lay f l from_ out
+unfolding lay lay_next lay_plane lay_row lay_one
+lay-as f o l from_ out = refl
+
+taken-as : (f : Film) (o : Order) (d : List ℕ) (from_ : ℕ) (w : Frame) → taken_in (record f { order = o }) d from_ w ≡ taken_in f d from_ w
+unfolding taken_in next_in plane_in row_in read_row read_one
+taken-as f o d from_ w = refl
+
+-- The step that gives a frame that is coded.
+coded-shot : (f : Film) (t : ℕ) (w : Run) (st : Seen) (s : Shot) → Shaped f.sizes → Matches f w st → s.other ≡ false → Coded_well f t st s →
+    (packs : List ℕ) × (g : Frame) × (1 ≤ length packs) × (length packs ≤ shot_most)
+      × Matches f (record { was = g; now = w.was; odds = s.taught }) (record { samples = s.samples; side = s.side; odds = s.taught; out = laid_all f s.samples s.from st.out })
+      × ((o : Order) (d : List ℕ) → Said_once (record f { order = o }) d s packs t →
+        next_frame (record f { order = o }) d t (w, st.out) ≡ Some (record { was = g; now = w.was; odds = s.taught }, laid_all f s.samples s.from st.out))
+unfolding next_frame
+coded-shot f t w st s shaped m coded_ well =
+    let z = f.sizes in
+    let odds = cond (follows f t) w.odds fresh in
+    let same : odds ≡ odds_at f t st = ap (λ o. cond (follows f t) o fresh) m.4 in
+    let reach : Reach side_most (side w.was.side (follows f t) z odds) (Some s.side, s.taught) =
+          subst (λ o. Reach side_most (side w.was.side (follows f t) z o) (Some s.side, s.taught)) (sym same) (subst (λ p. Reach side_most (side p (follows f t) z (odds_at f t st)) (Some s.side, s.taught)) (sym m.3) well.3) in
+    let r = one-back z w.was w.now s.samples s.side (follows f t) odds s.taught side_most shaped well.0 m.1 well.1 (moved-there z w.was s.side st.samples s.samples shaped m.2 well.2) reach omega in
+    let g = r.1 in
+    let packs = r.0 in
+    ( packs, g, r.4, short-enough z shaped (length packs) r.5, ((λ k lt. subst (λ n. ((plane_of z k).from + (plane_of z k).row * (plane_of z k).high) * 32 ≤ n) (sym r.3.0) (m.1 k lt)), m.0, r.3.2, r.3.1, refl)
+    , λ o d says.
+        let c = coded (record f { order = o }) t in
+        ap (λ b. cond b (took (taken_in (record f { order = o }) st.out c.from w.now) w odds st.out) (follow (one z (part d c.at c.end) w.was (follows f t) (odds, w.now)) (laid (record f { order = o }) c w st.out))) (says.1 ∙ coded_)
+          ∙ ap (λ p. follow (one z p w.was (follows f t) (odds, w.now)) (laid (record f { order = o }) c w st.out)) says.2 ∙ ap (λ x. follow x (laid (record f { order = o }) c w st.out)) r.2
+          ∙ ap (λ l. Some (record { was = g; now = w.was; odds = s.taught }, l)) (lay-as f o g.samples c.from st.out ∙ ap (λ from_. lay f g.samples from_ st.out) says.0 ∙ laid-is f g s.samples s.from st.out shaped r.3.2) )
+
+other-shot : (f : Film) (t : ℕ) (w : Run) (st : Seen) (s : Shot) → Shaped f.sizes → Matches f w st → s.other ≡ true → Read_well f st s →
+    (g : Frame)
+      × Matches f (record { was = g; now = w.was; odds = cond (follows f t) w.odds fresh }) (record { samples = s.samples; side = given f.sizes.units; odds = odds_at f t st; out = st.out })
+      × ((o : Order) (d packs : List ℕ) → Said_once (record f { order = o }) d s packs t →
+        next_frame (record f { order = o }) d t (w, st.out) ≡ Some (record { was = g; now = w.was; odds = cond (follows f t) w.odds fresh }, st.out))
+unfolding next_frame
+other-shot f t w st s shaped m other_ well =
+    let z = f.sizes in
+    let r = taken-back f s.samples st.out s.from shaped well w.now m.1 in
+    let g = r.0 in
+    let odds = cond (follows f t) w.odds fresh in
+    ( g
+    , ((λ k lt. subst (λ n. ((plane_of z k).from + (plane_of z k).row * (plane_of z k).high) * 32 ≤ n) (sym r.2) (m.1 k lt)), m.0, r.4, r.3, ap (λ o. cond (follows f t) o fresh) m.4)
+    , λ o d packs says.
+        let c = coded (record f { order = o }) t in
+        ap (λ b. cond b (took (taken_in (record f { order = o }) st.out c.from w.now) w odds st.out) (follow (one z (part d c.at c.end) w.was (follows f t) (odds, w.now)) (laid (record f { order = o }) c w st.out))) (says.1 ∙ other_)
+          ∙ ap (λ x. took x w odds st.out) (taken-as f o st.out c.from w.now ∙ ap (λ from_. taken_in f st.out from_ w.now) says.0 ∙ r.1) )
+
+one-shot : (f : Film) (t : ℕ) (w : Run) (st : Seen) (s : Shot) → Shaped f.sizes → Matches f w st → Fits_in f t st s →
+    (packs : List ℕ) × (w2 : Run) × Packed_as s packs × Matches f w2 (after_shot f t s st)
+      × ((o : Order) (d : List ℕ) → Said_once (record f { order = o }) d s packs t → next_frame (record f { order = o }) d t (w, st.out) ≡ Some (w2, (after_shot f t s st).out))
+unfolding after_shot
+one-shot f t w st s shaped m well = go s.other refl
+  where
+    next : Bool → Seen
+    next b =
+        cond b (record { samples = s.samples; side = given f.sizes.units; odds = odds_at f t st; out = st.out }) (record { samples = s.samples; side = s.side; odds = s.taught; out = laid_all f s.samples s.from st.out })
+    Out : Bool → Type 0
+    Out b =
+        (packs : List ℕ) × (w2 : Run) × cond b (packs ≡ s.packs) ((1 ≤ length packs) × (length packs ≤ shot_most)) × Matches f w2 (next b)
+          × ((o : Order) (d : List ℕ) → Said_once (record f { order = o }) d s packs t → next_frame (record f { order = o }) d t (w, st.out) ≡ Some (w2, (next b).out))
+    go : (b : Bool) → s.other ≡ b → Out s.other
+    go true e =
+        let r = other-shot f t w st s shaped m e (subst (λ b. cond b (Read_well f st s) (Coded_well f t st s)) e well) in
+        subst Out (sym e) (s.packs, record { was = r.0; now = w.was; odds = cond (follows f t) w.odds fresh }, refl, r.1, λ o d says. r.2 o d s.packs says)
+    go false e =
+        let r = coded-shot f t w st s shaped m e (subst (λ b. cond b (Read_well f st s) (Coded_well f t st s)) e well) in
+        subst Out (sym e) (r.0, record { was = r.1; now = w.was; odds = s.taught }, (r.2, r.3), r.4, r.5)
+
+zeros : (n i : ℕ) → get (replicate n 0) i ≡ 0
+zeros n i = elim (let c : (i < n) ⊎ (n ≤ i) = omega in c) [ | inl lt ↦ get_or-replicate 0 0 n lt | inr far ↦ past-end (replicate n 0) i 0 (omega (length-replicate {A = ℕ} n 0, far)) ]
+
+blank-matches : (f : Film) (out : List ℕ) → Shaped f.sizes → 0 < f.sizes.count → Matches f (before_all f) (nothing_seen f out)
+unfolding before_all blank nothing_seen no_samples cell
+blank-matches f out s some =
+    let z = f.sizes in
+    let last = plane_of z (z.count - 1) in
+    let room : Room z no_samples (blank z) = λ k lt.
+          elim (let c : (k ≡ z.count - 1) ⊎ (k < z.count - 1) = omega (lt, some) in c) [
+            | inl same ↦ subst (λ k. ((plane_of z k).from + (plane_of z k).row * (plane_of z k).high) * 32 ≤ length (replicate (cell last last.high 0) 0)) (sym same) (omega (length-replicate {A = ℕ} (cell last last.high 0) 0))
+            | inr less ↦ omega (s.after k (z.count - 1) less (omega some), length-replicate {A = ℕ} (cell last last.high 0) 0)
+            ] in
+    (room, room, λ k y x i. zeros (cell last last.high 0) (cell (plane_of z k) y x), refl, refl)
+
+pub shots-back : (f : Film) (out : List ℕ) (shots : ℕ → Shot) (m : ℕ) → Shaped f.sizes → 0 < f.sizes.count → All_fit f out shots m →
+    (packs : ℕ → List ℕ) × (w : Run) × ((t : ℕ) → t < m → Packed_as (shots t) (packs t)) × Matches f w (seen_at f out shots m)
+      × ((o : Order) (d : List ℕ) → Says (record f { order = o }) d shots packs m → tries (next_frame (record f { order = o }) d) m (before_all f, out) ≡ Some (w, (seen_at f out shots m).out))
+unfolding seen_at nothing_seen
+shots-back f out shots zero s some fit = (λ t. [], before_all f, λ t lt. absurd (omega lt), blank-matches f out s some, λ o d says. tries-none _ _)
+shots-back f out shots (suc m) s some fit =
+    let r = shots-back f out shots m s some (λ t lt. fit t (omega lt)) in
+    let st = seen_at f out shots m in
+    let n = one-shot f m r.1 st (shots m) s r.3 (fit m omega) in
+    let packs : ℕ → List ℕ = λ t. cond (eqb t m) n.0 (r.0 t) in
+    let new : packs m ≡ n.0 = ap (λ c. cond c n.0 (r.0 m)) ((eqb-eq-true_iff m m).1 refl) in
+    let old : (t : ℕ) → t < m → packs t ≡ r.0 t = λ t lt. ap (λ c. cond c n.0 (r.0 t)) ((eqb-eq-false_iff t m).1 (λ e. absurd (omega (e, lt)))) in
+    ( packs, n.1
+    , λ t lt. elim (let c : (t < m) ⊎ (t ≡ m) = omega lt in c) [
+        | inl less ↦ subst (Packed_as (shots t)) (sym (old t less)) (r.2 t less)
+        | inr same ↦ subst (λ t. Packed_as (shots t) (packs t)) (sym same) (subst (Packed_as (shots m)) (sym new) n.2)
+        ]
+    , n.3
+    , λ o d says.
+        let one = says m omega in
+        tries-next (next_frame (record f { order = o }) d) m (suc m) (before_all f, out) (r.1, st.out) _ (r.4 o d (λ t lt. let a = says t (omega lt) in (a.0, a.1, a.2 ∙ old t lt))) (n.4 o d (one.0, one.1, one.2 ∙ new)) refl )
+
+-- So there are bytes for each frame from which `frames` restores all of them, wherever these bytes are.
+pub frames-back : (f : Film) (out : List ℕ) (shots : ℕ → Shot) (m : ℕ) → Shaped f.sizes → 0 < f.sizes.count → All_fit f out shots m →
+    (packs : ℕ → List ℕ) × ((t : ℕ) → t < m → Packed_as (shots t) (packs t))
+      × ((o : Order) (d : List ℕ) → length o.coded ≡ m → Says (record f { order = o }) d shots packs m → frames (record f { order = o }) d out ≡ Some (seen_at f out shots m).out)
+unfolding frames before_all
+frames-back f out shots m s some fit =
+    let r = shots-back f out shots m s some fit in
+    ( r.0, r.2
+    , λ o d many says.
+        ap (λ m. follow (tries (next_frame (record f { order = o }) d) m (before_all f, out)) last_of) many ∙ ap (λ x. follow x last_of) (r.4 o d says) )

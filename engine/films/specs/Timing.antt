@@ -1,0 +1,301 @@
+-- When the frames of a film come, written: which of them are the same as the one before, and where the bytes of the others are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.films.specs use Ordering, add, beside, follow, no_order, not_coded, order, part, start, start_1, start_2, within
+from Rattle.films.specs.Heading use notes_to, steps-read
+from Rattle.films.types use Coded, Order
+from Rattle.headers.specs.Writing use within-put
+from Rattle.lists.specs use get
+from Rattle.lists.specs.Lemmas use past-end
+from RattleGenerated.Prelude use None, Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, drop-append_of_le, drop_left, get_or, get_or-append, get_or-append_right, length, length-append, length-drop, take, take-append_of_le, take-length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- How far each frame is from the end of the one before, whether it's the same as that one, and of those that aren't, whether another path packed them.
+pub record Times : Type 0 where
+  pub bytes : ℕ
+  pub gap : ℕ → ℕ
+  pub again : ℕ → Bool
+  pub other : ℕ → Bool
+
+unfoldable pub end_before : Times → ℕ → ℕ
+end_before s zero = 0
+end_before s (suc t) = end_before s t + s.gap t + s.bytes
+
+abbrev pub start_at : Times → ℕ → ℕ
+start_at s t = end_before s t + s.gap t
+
+-- How many of the first t frames aren't the same as the one before.
+unfoldable pub news : Times → ℕ → ℕ
+news s zero = 0
+news s (suc t) = cond (s.again t) (news s t) (news s t + 1)
+
+unfoldable pub total : (ℕ → ℕ) → ℕ → ℕ
+total long zero = 0
+total long (suc c) = total long c + long c
+
+abbrev pub coded_as : Times → (ℕ → ℕ) → ℕ → Coded
+coded_as s long t = record { from = start_at s t; at = total long (news s t); end = total long (news s t) + long (news s t); other = s.other (news s t) }
+
+-- What the notes say after t frames, if long c is how many bytes number c of those has that are coded.
+unfoldable pub order_at : Times → (ℕ → ℕ) → ℕ → Order
+order_at s long zero = no_order
+order_at s long (suc t) =
+    let w = order_at s long t in
+    record {
+      starts = w.starts ++ [ start_at s t ];
+      same = w.same ++ [ news s (suc t) - 1 ];
+      coded = cond (s.again t) w.coded (w.coded ++ [ coded_as s long t ]);
+      packed = total long (news s (suc t));
+      end = start_at s t + s.bytes;
+    }
+
+unfoldable pub time_note : Times → (ℕ → ℕ) → ℕ → List ℕ
+time_note s long t = put (s.gap t) ++ put (cond (s.again t) 0 (2 * long (news s t) + cond (s.other (news s t)) 1 0))
+
+pub total-more : (long : ℕ → ℕ) (a b : ℕ) → a ≤ b → total long a ≤ total long b
+unfolding total
+total-more long a zero le = subst (λ a. total long a ≤ total long zero) (let x : zero ≡ a = omega le in x) omega
+total-more long a (suc b) le =
+    elim (let c : (a ≤ b) ⊎ (suc b ≡ a) = omega le in c) [
+      | inl less ↦ omega (total-more long a b less)
+      | inr same ↦ subst (λ a. total long a ≤ total long (suc b)) same omega
+      ]
+
+pub news-more : (s : Times) (a b : ℕ) → a ≤ b → news s a ≤ news s b
+unfolding news
+news-more s a zero le = subst (λ a. news s a ≤ news s zero) (let x : zero ≡ a = omega le in x) omega
+news-more s a (suc b) le =
+    elim (let c : (a ≤ b) ⊎ (suc b ≡ a) = omega le in c) [
+      | inl less ↦ let x : news s b ≤ news s (suc b) = grind_qf in omega (news-more s a b less, x)
+      | inr same ↦ subst (λ a. news s a ≤ news s (suc b)) same omega
+      ]
+
+pub news-few : (s : Times) (t : ℕ) → news s t ≤ t
+unfolding news
+news-few s zero = omega
+news-few s (suc t) = let x : news s (suc t) ≤ news s t + 1 = grind_qf in omega (x, news-few s t)
+
+pub total-most : (long : ℕ → ℕ) (most m : ℕ) → ((c : ℕ) → c < m → long c ≤ most) → total long m ≤ m * most
+unfolding total
+total-most long most zero h = omega
+total-most long most (suc m) h = omega (total-most long most m (λ c lt. h c (omega lt)), h m omega)
+
+pub facts-at : (s : Times) (long : ℕ → ℕ) (t : ℕ) → ((order_at s long t).end ≡ end_before s t) × ((order_at s long t).packed ≡ total long (news s t)) × (length (order_at s long t).coded ≡ news s t) × (length (order_at s long t).starts ≡ t)
+unfolding order_at no_order end_before news total
+facts-at s long zero = (refl, refl, refl, refl)
+facts-at s long (suc t) =
+    let h = facts-at s long t in
+    let w = order_at s long t in
+    ( refl, refl, elim (s.again t) as (λ b. length (cond b w.coded (w.coded ++ [ coded_as s long t ])) ≡ cond b (news s t) (news s t + 1)) [
+        | true ↦ h.2
+        | false ↦ length-append w.coded _ ∙ omega h.2
+        ]
+    , length-append w.starts _ ∙ omega h.3 )
+
+-- What stands in the notes of a frame that is coded.
+pub coded-at : (s : Times) (long : ℕ → ℕ) (t u : ℕ) → u < t → s.again u ≡ false → get_or (order_at s long t).coded (news s u) not_coded ≡ coded_as s long u
+unfolding order_at news
+coded-at s long zero u lt new = absurd (omega lt)
+coded-at s long (suc t) u lt new =
+    let w = order_at s long t in
+    let many = (facts-at s long t).2 in
+    elim (let c : (u < t) ⊎ (u ≡ t) = omega lt in c) [
+      | inl less ↦
+          let below : news s u < length w.coded = omega (let x : news s (suc u) ≡ news s u + 1 = ap (λ b. cond b (news s u) (news s u + 1)) new in x, news-more s (suc u) t less, many) in
+          elim (s.again t) as (λ b. get_or (cond b w.coded (w.coded ++ [ coded_as s long t ])) (news s u) not_coded ≡ coded_as s long u) [
+            | true ↦ coded-at s long t u less new
+            | false ↦ get_or-append w.coded [ coded_as s long t ] not_coded (news s u) below ∙ coded-at s long t u less new
+            ]
+      | inr same ↦
+          let fresh : s.again t ≡ false = ap s.again (sym same) ∙ new in
+          ap (λ u. get_or (cond (s.again t) w.coded (w.coded ++ [ coded_as s long t ])) (news s u) not_coded) same ∙ ap (λ b. get_or (cond b w.coded (w.coded ++ [ coded_as s long t ])) (news s t) not_coded) fresh
+            ∙ get_or-append_right w.coded [ coded_as s long t ] not_coded (news s t) (omega many) ∙ ap (λ i. get_or [ coded_as s long t ] i not_coded) (let x : news s t - length w.coded ≡ 0 = omega many in x)
+            ∙ ap (coded_as s long) (sym same)
+      ]
+
+-- And of any frame: where it begins, and which of the coded ones it is.
+pub starts-at : (s : Times) (long : ℕ → ℕ) (t u : ℕ) → u < t → (get (order_at s long t).starts u ≡ start_at s u) × (get (order_at s long t).same u ≡ news s (suc u) - 1)
+unfolding order_at no_order
+starts-at s long zero u lt = absurd (omega lt)
+starts-at s long (suc t) u lt =
+    let w = order_at s long t in
+    let many = (facts-at s long t).3 in
+    let many2 = same-long s long t in
+    elim (let c : (u < t) ⊎ (u ≡ t) = omega lt in c) [
+      | inl less ↦
+          let r = starts-at s long t u less in
+          (get_or-append w.starts [ start_at s t ] 0 u (omega (many, less)) ∙ r.0, get_or-append w.same [ news s (suc t) - 1 ] 0 u (omega (many2, less)) ∙ r.1)
+      | inr same ↦
+          ( get_or-append_right w.starts [ start_at s t ] 0 u (omega (many, same)) ∙ ap (λ i. get [ start_at s t ] i) (let x : u - length w.starts ≡ 0 = omega (many, same) in x) ∙ ap (start_at s) (sym same)
+          , get_or-append_right w.same [ news s (suc t) - 1 ] 0 u (omega (many2, same)) ∙ ap (λ i. get [ news s (suc t) - 1 ] i) (let x : u - length w.same ≡ 0 = omega (many2, same) in x)
+            ∙ ap (λ t. news s (suc t) - 1) (sym same) )
+      ]
+  where
+    same-long : (s : Times) (long : ℕ → ℕ) (t : ℕ) → length (order_at s long t).same ≡ t
+    same-long s long zero = refl
+    same-long s long (suc t) = length-append (order_at s long t).same _ ∙ omega (same-long s long t)
+
+pub new-found : (s : Times) (t c : ℕ) → c < news s t → (u : ℕ) × (u < t) × (s.again u ≡ false) × (news s u ≡ c)
+unfolding news
+new-found s zero c lt = absurd (omega lt)
+new-found s (suc t) c lt = go (s.again t) refl (new-found s t c)
+  where
+    go : (b : Bool) → s.again t ≡ b → (c < news s t → (u : ℕ) × (u < t) × (s.again u ≡ false) × (news s u ≡ c)) → (u : ℕ) × (u < suc t) × (s.again u ≡ false) × (news s u ≡ c)
+    go true e ih = let r = ih (subst (λ b. c < cond b (news s t) (news s t + 1)) e lt) in (r.0, omega r.1, r.2, r.3)
+    go false e ih =
+        let below : c < news s t + 1 = subst (λ b. c < cond b (news s t) (news s t + 1)) e lt in
+        elim (let x : (c < news s t) ⊎ (news s t ≡ c) = omega below in x) [ | inl less ↦ let r = ih less in (r.0, omega r.1, r.2, r.3) | inr same ↦ (t, omega, e, same) ]
+
+-- That all frames lie one behind the other in n bytes, and that the first one isn't the same as another.
+abbrev pub Times_good : Times → ℕ → ℕ → Type 0
+Times_good s frames n = (0 < frames) × (s.again 0 ≡ false) × (end_before s frames ≤ n) × (n < 18446744073709551616)
+
+-- That each coded one has bytes, and that all of them together aren't too many.
+abbrev pub Long_good : Times → (ℕ → ℕ) → ℕ → Type 0
+Long_good s long frames = (total long (news s frames) < 4611686018427387904) × ((c : ℕ) → c < news s frames → 1 ≤ long c)
+
+ends-more : (s : Times) (a b : ℕ) → a ≤ b → end_before s a ≤ end_before s b
+unfolding end_before
+ends-more s a zero le = subst (λ a. end_before s a ≤ end_before s zero) (let x : zero ≡ a = omega le in x) omega
+ends-more s a (suc b) le =
+    elim (let c : (a ≤ b) ⊎ (suc b ≡ a) = omega le in c) [
+      | inl less ↦ omega (ends-more s a b less)
+      | inr same ↦ subst (λ a. end_before s a ≤ end_before s (suc b)) same omega
+      ]
+
+one-start : (n bytes : ℕ) (w : Order) (gap number : ℕ) (tail : List ℕ) → w.end + gap + bytes ≤ n → n < 18446744073709551616 → number < 18446744073709551616 → number ≢ 1 → w.packed + number / 2 ≤ length tail →
+    start n bytes (w, (put gap ++ put number) ++ tail) ≡ follow (add bytes w (w.end + gap) number) (beside tail)
+unfolding start
+one-start n bytes w gap number tail room small few odd far =
+    let from_ = w.end + gap in
+    ap (λ l. follow (within 0 (n - w.end) l) (start_1 n bytes w)) (append_assoc (put gap) (put number) tail)
+      ∙ ap (λ x. follow x (start_1 n bytes w)) (within-put 0 (n - w.end) gap (put number ++ tail) omega (omega room) (omega (room, small)))
+      ∙ ap (λ x. follow x (start_2 n bytes w gap)) (within-put 0 (length (put number ++ tail) * 2 + 1) number tail omega (omega (length-append (put number) tail, far)) few)
+      ∙ ap (λ c. cond (c || (eqb number 1 || ltb (length tail) (w.packed + number / 2))) None (follow (add bytes w from_ number) (beside tail))) ((ltb-eq-false_iff (n - from_) bytes).1 (omega room))
+      ∙ ap (λ c. cond (c || ltb (length tail) (w.packed + number / 2)) None (follow (add bytes w from_ number) (beside tail))) ((eqb-eq-false_iff number 1).1 odd)
+      ∙ ap (λ c. cond c None (follow (add bytes w from_ number) (beside tail))) ((ltb-eq-false_iff (length tail) (w.packed + number / 2)).1 far)
+
+one-time : (s : Times) (long : ℕ → ℕ) (frames n : ℕ) → Times_good s frames n → Long_good s long frames → (t : ℕ) (tail : List ℕ) → t < frames → total long (news s frames) ≤ length tail →
+    start n s.bytes (order_at s long t, time_note s long t ++ tail) ≡ Some (order_at s long (suc t), tail)
+unfolding time_note order_at add end_before news total
+one-time s long frames n g h t tail lt far = go (s.again t) refl
+  where
+    w : Order
+    w = order_at s long t
+    is : (w.end ≡ end_before s t) × (w.packed ≡ total long (news s t)) × (length w.coded ≡ news s t) × (length w.starts ≡ t)
+    is = facts-at s long t
+    c : ℕ
+    c = news s t
+    room : w.end + s.gap t + s.bytes ≤ n
+    room = let a : end_before s (suc t) ≡ end_before s t + s.gap t + s.bytes = refl in omega (is.0, a, ends-more s (suc t) frames lt, g.2)
+    place : w.end + s.gap t ≡ start_at s t
+    place = omega is.0
+    made : List Coded → ℕ → ℕ → ℕ → Order
+    made coded before packed from_ = record { starts = w.starts ++ [ from_ ]; same = w.same ++ [ before - 1 ]; coded = coded; packed = packed; end = from_ + s.bytes }
+    go : (b : Bool) → s.again t ≡ b → start n s.bytes (w, time_note s long t ++ tail) ≡ Some (order_at s long (suc t), tail)
+    go true e =
+        let some : 1 ≤ c =
+              elim (let x : (t ≡ 0) ⊎ (1 ≤ t) = omega in x) [
+                | inl first ↦ absurd (let x : true ≡ false = sym e ∙ ap s.again first ∙ g.1 in cc x)
+                | inr later ↦ let x : news s 1 ≡ 1 = ap (λ b. cond b 0 1) g.1 in omega (news-more s 1 t later, x)
+                ] in
+        let same : news s (suc t) ≡ c = ap (λ b. cond b c (c + 1)) e in
+        ap (λ b. start n s.bytes (w, (put (s.gap t) ++ put (cond b 0 (2 * long c + cond (s.other c) 1 0))) ++ tail)) e
+          ∙ one-start n s.bytes w (s.gap t) 0 tail room g.3 omega omega (omega (is.1, total-more long c (news s frames) (news-more s t frames (omega lt)), far))
+          ∙ ap (λ b. follow (cond b None (Some (made w.coded (length w.coded) (w.packed + 0 / 2) (w.end + s.gap t)))) (beside tail)) ((eqb-eq-false_iff (length w.coded) 0).1 (λ z. absurd (omega (z, is.2, some))))
+          ∙ ap (λ x. Some (made w.coded (length w.coded) (w.packed + 0 / 2) x, tail)) place ∙ ap (λ x. Some (made w.coded x (w.packed + 0 / 2) (start_at s t), tail)) (is.2 ∙ sym same)
+          ∙ ap (λ x. Some (made w.coded (news s (suc t)) x (start_at s t), tail)) (let x : w.packed + 0 / 2 ≡ w.packed = omega in x ∙ is.1 ∙ ap (total long) (sym same))
+          ∙ ap (λ b. Some (made (cond b w.coded (w.coded ++ [ coded_as s long t ])) (news s (suc t)) (total long (news s (suc t))) (start_at s t), tail)) (sym e)
+    go false e =
+        let odd : ℕ = cond (s.other c) 1 0 in
+        let number = 2 * long c + odd in
+        let bit : odd ≤ 1 = grind_qf in
+        let next : news s (suc t) ≡ c + 1 = ap (λ b. cond b c (c + 1)) e in
+        let some : 1 ≤ long c = h.1 c (omega (next, news-more s (suc t) frames lt)) in
+        let half : number / 2 ≡ long c = omega bit in
+        let all : total long (c + 1) ≡ total long c + long c = let x : c + 1 ≡ suc c = omega in ap (total long) x in
+        let most = total-more long (c + 1) (news s frames) (omega (next, news-more s (suc t) frames lt)) in
+        let entry : ℕ → ℕ → ℕ → Bool → Coded = λ from_ at end_ other. record { from = from_; at = at; end = end_; other = other } in
+        let ending : w.packed + number / 2 ≡ total long c + long c = omega (is.1, half) in
+        let kind : eqb (number % 2) 1 ≡ s.other c =
+              elim (s.other c) as (λ b. eqb ((2 * long c + cond b 1 0) % 2) 1 ≡ b) [ | true ↦ (eqb-eq-true_iff _ _).1 omega | false ↦ (eqb-eq-false_iff ((2 * long c + 0) % 2) 1).1 (λ x. absurd (omega x)) ] in
+        let is_coded : entry (w.end + s.gap t) w.packed (w.packed + number / 2) (eqb (number % 2) 1) ≡ coded_as s long t =
+              ap (λ x. entry x w.packed (w.packed + number / 2) (eqb (number % 2) 1)) place ∙ ap (λ x. entry (start_at s t) x (w.packed + number / 2) (eqb (number % 2) 1)) is.1
+                ∙ ap (λ x. entry (start_at s t) (total long c) x (eqb (number % 2) 1)) ending ∙ ap (entry (start_at s t) (total long c) (total long c + long c)) kind in
+        let coded = w.coded ++ [ entry (w.end + s.gap t) w.packed (w.packed + number / 2) (eqb (number % 2) 1) ] in
+        let many : length coded ≡ c + 1 = length-append w.coded _ ∙ omega is.2 in
+        ap (λ b. start n s.bytes (w, (put (s.gap t) ++ put (cond b 0 number)) ++ tail)) e
+          ∙ one-start n s.bytes w (s.gap t) number tail room g.3 (omega (most, all, bit, h.0)) (λ x. absurd (omega (x, some))) (omega (ending, all, most, far))
+          ∙ ap (λ b. follow (let l = cond b coded w.coded in cond (eqb (length l) 0) None (Some (made l (length l) (w.packed + number / 2) (w.end + s.gap t)))) (beside tail)) ((ltb-eq-true_iff 0 number).1 (omega some))
+          ∙ ap (λ b. follow (cond b None (Some (made coded (length coded) (w.packed + number / 2) (w.end + s.gap t)))) (beside tail)) ((eqb-eq-false_iff (length coded) 0).1 (λ z. absurd (omega (z, many))))
+          ∙ ap (λ x. Some (made coded (length coded) (w.packed + number / 2) x, tail)) place ∙ ap (λ x. Some (made coded x (w.packed + number / 2) (start_at s t), tail)) (many ∙ sym next)
+          ∙ ap (λ x. Some (made coded (news s (suc t)) x (start_at s t), tail)) (ending ∙ sym all ∙ ap (total long) (sym next))
+          ∙ ap (λ x. Some (made (w.coded ++ [ x ]) (news s (suc t)) (total long (news s (suc t))) (start_at s t), tail)) is_coded
+          ∙ ap (λ b. Some (made (cond b w.coded (w.coded ++ [ coded_as s long t ])) (news s (suc t)) (total long (news s (suc t))) (start_at s t), tail)) (sym e)
+
+pub order-back : (s : Times) (long : ℕ → ℕ) (frames n : ℕ) (tail : List ℕ) → Times_good s frames n → Long_good s long frames → total long (news s frames) ≤ length tail →
+    order frames n s.bytes (notes_to (time_note s long) frames ++ tail) ≡ Some (order_at s long frames, tail)
+unfolding order order_at
+order-back s long frames n tail g h far =
+    steps-read {S = Order} {T = Ordering} (λ s l. (s, l)) (λ t. start n s.bytes) (order_at s long) (time_note s long) (total long (news s frames)) frames (one-time s long frames n g h) tail far
+
+-- ---- the bytes of the coded frames, one behind the other
+
+pub total-length : (packs : ℕ → List ℕ) (m : ℕ) → length (notes_to packs m) ≡ total (λ c. length (packs c)) m
+unfolding notes_to total
+total-length packs zero = refl
+total-length packs (suc m) = length-append (notes_to packs m) (packs m) ∙ omega (total-length packs m)
+
+-- Number c of them is where the notes say.
+pub part-is : (packs : ℕ → List ℕ) (m c : ℕ) → c < m → part (notes_to packs m) (total (λ c. length (packs c)) c) (total (λ c. length (packs c)) c + length (packs c)) ≡ packs c
+unfolding part notes_to total
+part-is packs zero c lt = absurd (omega lt)
+part-is packs (suc m) c lt =
+    let long : ℕ → ℕ = λ c. length (packs c) in
+    let before = notes_to packs m in
+    let at = total long c in
+    let size = length (packs c) in
+    let many : length before ≡ total long m = total-length packs m in
+    elim (let x : (c < m) ⊎ (c ≡ m) = omega lt in x) [
+      | inl less ↦
+          let fits : at + size ≤ length before = let x : total long (suc c) ≡ at + size = refl in omega (x, total-more long (suc c) m less, many) in
+          ap (take (at + size - at)) (drop-append_of_le at before (packs m) (omega fits)) ∙ take-append_of_le (at + size - at) (drop at before) (packs m) (omega (length-drop at before, fits)) ∙ part-is packs m c less
+      | inr same ↦
+          subst (λ c. take (total long c + length (packs c) - total long c) (drop (total long c) (before ++ packs m)) ≡ packs c) (sym same)
+            (ap (λ k. take (total long m + length (packs m) - total long m) (drop k (before ++ packs m))) (sym many) ∙ ap (take (total long m + length (packs m) - total long m)) (drop_left before (packs m))
+              ∙ ap (λ k. take k (packs m)) (let x : total long m + length (packs m) - total long m ≡ length (packs m) = omega in x) ∙ take-length (packs m))
+      ]
+
+-- ---- what is restored doesn't depend on where the packed bytes are
+
+abbrev pub Orders_alike : Order → Order → Type 0
+Orders_alike o p = (o.starts ≡ p.starts) × (o.same ≡ p.same) × (length o.coded ≡ length p.coded) × ((c : ℕ) → ((get_or o.coded c not_coded).from ≡ (get_or p.coded c not_coded).from) × ((get_or o.coded c not_coded).other ≡ (get_or p.coded c not_coded).other))
+
+pub orders-alike : (s : Times) (long long2 : ℕ → ℕ) (t : ℕ) → Orders_alike (order_at s long t) (order_at s long2 t)
+unfolding order_at
+orders-alike s long long2 t =
+    let a = facts-at s long t in
+    let b = facts-at s long2 t in
+    ( starts t, same t, a.2 ∙ sym b.2
+    , λ c. elim (let x : (c < news s t) ⊎ (news s t ≤ c) = omega in x) [
+        | inl less ↦
+            let r = new-found s t c less in
+            let p = ap (λ c. get_or (order_at s long t).coded c not_coded) (sym r.3) ∙ coded-at s long t r.0 r.1 r.2 in
+            let q = ap (λ c. get_or (order_at s long2 t).coded c not_coded) (sym r.3) ∙ coded-at s long2 t r.0 r.1 r.2 in (ap (λ e. e.from) p ∙ sym (ap (λ e. e.from) q), ap (λ e. e.other) p ∙ sym (ap (λ e. e.other) q))
+        | inr far ↦
+            let p = past-end (order_at s long t).coded c not_coded (omega (a.2, far)) in
+            let q = past-end (order_at s long2 t).coded c not_coded (omega (b.2, far)) in (ap (λ e. e.from) p ∙ sym (ap (λ e. e.from) q), ap (λ e. e.other) p ∙ sym (ap (λ e. e.other) q))
+        ] )
+  where
+    starts : (t : ℕ) → (order_at s long t).starts ≡ (order_at s long2 t).starts
+    starts zero = refl
+    starts (suc t) = ap (λ l. l ++ [ start_at s t ]) (starts t)
+    same : (t : ℕ) → (order_at s long t).same ≡ (order_at s long2 t).same
+    same zero = refl
+    same (suc t) = ap (λ l. l ++ [ news s (suc t) - 1 ]) (same t)

@@ -5,20 +5,24 @@
 //! same thing before. So each of 8 contexts remembers the last byte that followed it, the one before that, and how often it was the same in a
 //! row. A byte comes in up to three steps: inside a long match, does it go on? Else, is it the likeliest of the bytes remembered? Else its
 //! bits, foretold by counters and by the bytes remembered, which weights that learn mix. Where others contradict the match, such as a sum or a
-//! distance, the one that was right more often of late stands for it.
+//! distance, the one that was right more often of late stands for it. Where the data is short, a second list of contexts has a say in all of that
+//! but the long matches: `joint`.
 
 mod automata;
 mod born;
 mod fresh;
+mod joint;
 
 use asking::{Asking, Place, Question};
 use automata::{coded, program};
 use choices::Source;
 use contexts::{Known, Memory};
 use kept::Kept;
-use lists::{at16, float, long, whole, within};
+use leaps::{Asked, Leaps};
+use lists::{at16, at8, float, long, whole, within};
 use matches::{Guess, Matches};
 use mirror::{Side, Target};
+use opinion::Opinion;
 use past::{Looks, Past, Tells};
 use spelling::{Before, Spelling};
 use std::num::MaybeNan;
@@ -38,11 +42,14 @@ pub struct Last {
     pub asking: Asking,
     pub past: Past,
     pub matches: Matches,
+    pub leaps: Leaps,
     pub kept: Kept,
     pub voices: Voices,
     pub state: usize, // the automaton's
     pub missed: bool, // whether the last question was answered with no
     pub turn: u32,
+    pub brief: bool, // whether the data is so short that a second opinion may help
+    pub opinion: Opinion,
 }
 
 /// log2 of the far matches' places for n bytes: one for 8 of them.
@@ -51,6 +58,13 @@ pub fn reach(n: usize) -> u32
     ensures small { result ≤ 22 }
 {
     within(long(n).saturating_sub(3), 10, 22)
+}
+
+/// Whether n bytes are so few that a second opinion may help.
+pub fn few_enough(n: usize) -> bool
+    ensures { result ≡ specs.few_enough n }
+{
+    n >= 2048 && n <= 131072
 }
 
 /// A predictor for n bytes, of which it sees `own` itself. `list` is 16 times how long a picture's pixels are, less 1, and 64 times how long its
@@ -67,9 +81,21 @@ pub fn fresh(n: usize, own: usize, list: usize) -> Last
     let reach = reach(own);
     Last {
         list: of, spelling: fresh::spelling(of, tb), memory: fresh::memory(lb), runs: fresh::runs(of), asking: fresh::asking(of),
-        past: past::nothing((list / 64 % 4294967296) as u32, (list / 16 % 4 + 1) as u32), matches: matches::fresh(tb - 1, reach), kept: kept::none(),
-        voices: voices::fresh(), state: 0, missed: false, turn: 0,
+        past: past::nothing((list / 64 % 4294967296) as u32, (list / 16 % 4 + 1) as u32), matches: matches::fresh(tb - 1, reach), leaps: leaps::fresh(),
+        kept: kept::none(), voices: voices::fresh(), state: 0, missed: false, turn: 0,
+        brief: few_enough(n), opinion: opinion::none(),
     }
+}
+
+/// The list that has a say beside this one, for n bytes, of which there are at most 131072. `steps`: the length of the records in each 4 KB, unless
+/// this is a text.
+fn second(text: bool, n: usize, steps: Vec<u16>) -> Opinion
+    ensures value { result ≡ specs.second text n steps }
+    ensures sound { specs.opinions.Sound result }
+{
+    let list = if text { 7 } else { 8 };
+    let b = long(n).saturating_sub(1);
+    opinion::fresh(text, fresh::spelling(list, within(b, 10, 15)), fresh::memory(within(b, 10, 16)), fresh::runs(list), fresh::asking(list), steps)
 }
 
 fn cloned(m: &Last) -> Last
@@ -117,7 +143,9 @@ fn next(m: &mut Last, out: &mut Vec<u8>, byte: u8)
 {
     m.state = automaton(m.list, m.state, byte);
     out.push(byte);
+    opinion::seen(&mut m.opinion, &m.past, out.len(), byte);
     past::seen(&mut m.past, out, byte, m.list);
+    leaps::noted(&mut m.leaps, &m.matches.held, &m.matches.told, out, byte, m.matches.trust.form);
     matches::follow(&mut m.matches, out, byte, m.past.c4);
 }
 
@@ -260,10 +288,13 @@ fn other<S: Side>(s: &mut S, m: &mut Last, out: &[u8], c: &Scene, failed: bool, 
     ensures sound { specs.Sound m.new }
 {
     let f = front(m, out, c, failed);
+    let hint = (c.choice.pb % 256) as u8;
+    if m.opinion.on {
+        return joint::other(s, m, out, c, failed, f, hint, want);
+    }
     if !f.sure && !contexts::some_on(&f.l) {
         return plainly(s, m, &f, want);
     }
-    let hint = (c.choice.pb % 256) as u8;
     let cand = if f.sure { hint } else { contexts::likeliest(&m.runs, &f.l) };
     let at = place(m, &f);
     let q = asking::question(&m.asking, &m.runs, &f.l, cand, at);
@@ -328,6 +359,19 @@ fn beside<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, c: &Scene, g: &Gu
     next(m, out, byte);
 }
 
+/// The next byte beside a long match that is known to end here.
+fn against<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, c: &Scene, want: u8)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.against m.old out.old c.now) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → out.new ≡ out.old ++ [ want ] }
+    ensures more { length out.new ≡ length out.old + 1 }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = other(s, m, out, c, true, want);
+    heeded(m, out, c, byte, true);
+    next(m, out, byte);
+}
+
 /// After a match that went on, as it was asked to.
 fn carried(m: &mut Last, out: &mut Vec<u8>, c: &Scene, g: &Guess, hint: u8)
     requires { specs.Sound m.old × (g.now.w < 65536) }
@@ -380,10 +424,68 @@ pub fn one<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, want: u8)
 {
     let c = scene(m, out);
     if c.choice.far {
+        if m.leaps.wrong == out.len() {
+            against(s, m, out, &c, want);
+            return;
+        }
         inside(s, m, out, &c, want);
         return;
     }
     alone(s, m, out, &c, want);
+}
+
+// ---- a block
+
+/// The state after the last k bytes of `out`: from 12 on it begins anew.
+fn states(list: usize, state: usize, out: &[u8], k: usize) -> usize
+    ensures { result ≡ specs.states list state out.now k }
+{
+    let mut state = if k > 12 { 0 } else { state };
+    let mut left = if k > 12 { 12 } else { k };
+    'states: while left > 0 {
+        state = automaton(list, state, at8(out, out.len().saturating_sub(left)));
+        left -= 1;
+    }
+    state
+}
+
+/// The match gives k bytes at once.
+fn leapt(m: &mut Last, out: &mut Vec<u8>, a: &Asked, k: usize)
+    requires { specs.Sound m.old }
+    ensures value { (m.new, out.new) ≡ specs.leapt m.old out.old a.now k }
+    ensures more { length out.new ≡ length out.old + k }
+    ensures sound { specs.Sound m.new }
+{
+    for i in 0..k {
+        out.push(at8(&a.next, i));
+    }
+    past::leapt(&mut m.past, out, k, m.list);
+    matches::carried(&mut m.matches, out, k, leaps::after(a, k), m.past.c4);
+    m.state = states(m.list, m.state, out, k);
+}
+
+/// The next bytes: all that a long match carries of a block, or else one. `d` is what is wanted, from the first byte of `out` on. A block ends before
+/// `until`, and the data have n bytes.
+pub fn some<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, n: usize, until: usize, d: &[u8])
+    requires { specs.Sound m.old × (length out.old < until) }
+    ensures goes { Goes S-Side.writes (specs.some n until m.old out.old) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → until ≤ length d.now → out.old ≡ take (length out.old) d.now → out.new ≡ take (length out.new) d.now }
+    ensures more { (length out.old < length out.new) × (length out.new ≤ until) }
+    ensures sound { specs.Sound m.new }
+{
+    let j = out.len();
+    if j >= m.leaps.look {
+        let a = leaps::asks(&mut m.leaps, &m.matches, out, n, until);
+        if a.p > 0 {
+            let k = leaps::carries(s, &a, leaps::right(&a, d, j));
+            leaps::learned(&mut m.leaps, &a, j, k);
+            if k > 0 {
+                leapt(m, out, &a, k);
+                return;
+            }
+        }
+    }
+    one(s, m, out, at8(d, j));
 }
 
 // ---- all of them
@@ -392,12 +494,13 @@ pub fn one<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, want: u8)
 #[derive(Drop)]
 pub struct Said {
     pub text: switches::Said,
-    pub steps: Vec<u16>, // tables: how long the records are, for each 4 KB
+    pub steps: Vec<u16>, // how long the records are, for each 4 KB: for tables, and for a second opinion unless this is a text
+    pub opinion: bool, // whether there is to be one, where the data is short
 }
 
 /// What a reader would say.
 pub fn unsaid() -> Said {
-    Said { text: switches::unsaid(), steps: Vec::new() }
+    Said { text: switches::unsaid(), steps: Vec::new(), opinion: false }
 }
 
 /// The length of the records in one more block, which is mostly that of those before.
@@ -442,18 +545,52 @@ fn begin_tables<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &
     m.past.marks.into = if step > 0 { (from % step as usize) as u32 } else { 0 };
 }
 
-/// What is said in front of a text or of tables.
-fn begin_kind<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
+/// What is said in front of a text.
+fn begin_text<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
     requires { specs.Sound m.old }
-    ensures goes { Goes S-Side.writes (specs.begin_kind m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
+    ensures goes { Goes S-Side.writes (specs.begin_text m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.new }
 {
     if m.list == past::TEXT && from == 0 {
         switches::text(s, &mut m.past, n, &said.text);
+    }
+}
+
+/// There is a second opinion from here on. A match then doesn't carry whole blocks.
+fn advised(m: &mut Last, n: usize, steps: Vec<u16>)
+    requires { specs.Sound m.old }
+    ensures value { m.new ≡ specs.advised m.old n steps }
+    ensures sound { specs.Sound m.new }
+{
+    m.opinion = second(m.list == past::TEXT, n, steps);
+    m.leaps.look = matches::NEVER;
+}
+
+/// The length of the records, which a second list knows also where the first one doesn't, unless this is a text.
+fn begin_second<S: Side>(s: &mut S, m: &mut Last, n: usize, said: &Said)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.begin_second m.old n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
+    ensures sound { specs.Sound m.new }
+{
+    if m.list == past::TEXT {
+        advised(m, n, Vec::new());
         return;
     }
-    if m.list == past::TABLES {
-        begin_tables(s, m, from, n, said);
+    let steps = strides(s, &[], 0, n.saturating_add(4095) / 4096, &said.steps);
+    advised(m, n, steps);
+}
+
+/// Whether there is a second opinion.
+fn begin_opinion<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Said)
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.begin_opinion m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
+    ensures sound { specs.Sound m.new }
+{
+    if !m.brief || from > 0 || m.list >= past::PIXELS {
+        return;
+    }
+    if s.bit(2048, said.opinion) {
+        begin_second(s, m, n, said);
     }
 }
 
@@ -477,8 +614,13 @@ pub fn begin<S: Side>(s: &mut S, m: &mut Last, from: usize, n: usize, said: &Sai
     ensures goes { Goes S-Side.writes (specs.begin m.old from n) (S-Side.spot s.old) (S-Side.spot s.new) m.new }
     ensures sound { specs.Sound m.new }
 {
-    begin_kind(s, m, from, n, said);
+    leaps::begin(&mut m.leaps, from, n);
+    begin_text(s, m, from, n, said);
     begin_kept(s, m, from, n >= 65536);
+    begin_opinion(s, m, from, n, said);
+    if m.list == past::TABLES {
+        begin_tables(s, m, from, n, said);
+    }
 }
 
 /// Before byte i: at every 256th, how fast the weights learn from there on; at every 65536th, whether kept distances were worth it.
@@ -489,9 +631,28 @@ pub fn paced(m: &mut Last, i: usize)
     if i % 256 == 0 {
         let part = float(0x46800000) / whole((i % 4294967296) as i64 + 16384);
         m.spelling.weights.speed = (if m.list == past::TEXT { float(0x3bc49ba6) } else { float(0x3c83126f) }) + float(0x3ccccccd) * part;
+        opinion::paced(&mut m.opinion, m.spelling.weights.speed);
         if i % 65536 == 0 && keeps(m.list) && m.kept.on {
             kept::wake(&mut m.kept, i);
         }
+    }
+}
+
+/// Goes on up to `until` bytes of n, in so many steps at the most. `d` is what is wanted, from the first byte of `out` on.
+pub fn all<S: Side>(s: &mut S, m: &mut Last, out: &mut Vec<u8>, steps: usize, n: usize, until: usize, d: &[u8])
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.all steps n until (m.old, out.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new) }
+    ensures wanted { S-Side.writes ≡ true → until ≤ length d.now → out.old ≡ take (length out.old) d.now → out.new ≡ take (length out.new) d.now }
+    ensures long { length out.old ≤ until → until ≤ length out.old + steps → length out.new ≡ until }
+    ensures sound { specs.Sound m.new }
+{
+    'all: for _ in 0..steps {
+        let i = out.len();
+        if i >= until {
+            break;
+        }
+        paced(m, i);
+        some(s, m, out, n, until, d);
     }
 }
 
@@ -505,12 +666,16 @@ pub fn bytes(input: &[u8], n: usize, m: &mut Last, out: &mut Vec<u8>) -> bool
     let mut s = Source::new(input);
     let from = out.len();
     begin(&mut s, m, from, n, &unsaid());
-    for i in from..n {
+    'bytes: for _ in from..n {
+        let i = out.len();
+        if i >= n {
+            break;
+        }
         if i % 256 == 0 && s.over() {
             return false;
         }
         paced(m, i);
-        one(&mut s, m, out, 0);
+        some(&mut s, m, out, n, n, &[]);
     }
     !s.over()
 }
@@ -526,9 +691,6 @@ pub fn write(d: &[u8], m: &mut Last, out: &mut Vec<u8>, said: &Said) -> Vec<u8>
     let mut t = Target::new();
     let from = out.len();
     begin(&mut t, m, from, d.len(), said);
-    for i in from..d.len() {
-        paced(m, i);
-        one(&mut t, m, out, d[i]);
-    }
+    all(&mut t, m, out, d.len().saturating_sub(from), d.len(), d.len(), d);
     t.finish()
 }

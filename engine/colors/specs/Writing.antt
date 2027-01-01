@@ -1,0 +1,260 @@
+-- Every picture has a stream: some answers lead to its pixels, whatever is known by then. The answers here say no to each question and
+-- spell each color, which is always allowed and at most 11 bits a pixel. A packer that answers better needs less.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, bit, counted, decoded, done
+from Rattle.choices.specs.Writing use Reach, p-below, reach-ask, reach-bind, reach-done, reach-less, stream-for
+from Rattle.colors.specs use
+    Case, Learned, Shape, Site, Spots, View, all, asked, asked_up, believed, book_after, born, canvas, chance, chances, color, digits, draw, first_case, frame, heard, learned, learned_after, left_or, line, lines, meet, name_case, named,
+    named_after, noted, num, often_at, pixel, plain, second_case, shape, site, step, steps, stretch, stretched, vote, with_told
+from Rattle.colors.specs.Steps use all-is, power-8, steps-full, steps-next
+from Rattle.colors.types use Book, Canvas
+from Rattle.lists.specs use get, geti, level, squashed
+from Rattle.logistic.specs.Values use SQUASH
+from Rattle.numbers.specs use adapt, p_of
+from Rattle.steps.specs use digit-num, digits-grow
+from RattleGenerated.Prelude use Some, pos, ℤ
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, get_or, length, length-append, length-replicate, replicate, set
+from native.Nat use div-eq_of_lt, le_refl, mod-lt, mul-le-mul
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- how often it was a yes
+
+abbrev pub Few : List ℕ → Type 0
+Few l = (i : ℕ) → get l i < 65536
+
+abbrev pub Calm : Learned → Type 0
+Calm m = Few m.often
+
+few-set : (l : List ℕ) (j v : ℕ) → Few l → v < 65536 → Few (set l j v)
+few-set [] j v h lt i = h i
+few-set (x ∷ l) zero v h lt zero = lt
+few-set (x ∷ l) zero v h lt (suc i) = h (suc i)
+few-set (x ∷ l) (suc j) v h lt zero = h zero
+few-set (x ∷ l) (suc j) v h lt (suc i) = few-set l j v (λ i. h (suc i)) lt i
+
+few-join : (l k : List ℕ) → Few l → Few k → Few (l ++ k)
+few-join [] k h i j = i j
+few-join (x ∷ l) k h i zero = h zero
+few-join (x ∷ l) k h i (suc j) = few-join l k (λ i. h (suc i)) i j
+
+few-none : Few []
+few-none i = omega
+
+few-one : (v : ℕ) → v < 65536 → Few [ v ]
+few-one v lt zero = lt
+few-one v lt (suc i) = omega
+
+within : (p : ℤ) → cond (ltb_ℤ p (pos 1)) 1 (cond (ltb_ℤ (pos 4095) p) 4095 (positive_part p)) < 4096
+within p = grind_qf
+
+squashed-few : (x : Float) → squashed x < 4096
+unfolding squashed
+squashed-few x = within (geti SQUASH (level x))
+
+chances-few : (j : ℕ) → Few (chances j)
+unfolding chances
+chances-few zero = few-none
+chances-few (suc j) = few-join (chances j) _ (chances-few j) (few-one _ (omega (squashed-few _)))
+
+born-few : (i : ℕ) → Few (born i)
+unfolding born
+born-few zero = few-none
+born-few (suc i) = few-join (born i) (chances 33) (born-few i) (chances-few 33)
+
+learned-calm : (bits : ℕ) → Calm (learned bits)
+unfolding learned
+learned-calm bits = born-few 1024
+
+moved : (was : ℕ) (b : Bool) → was < 65536 → cond b (was + (65535 - was) / 32) (was - (was + 31) / 32) < 65536
+moved was true lt = omega
+moved was false lt = omega
+
+noted-few : (often : List ℕ) (o z : ℕ) (b : Bool) → Few often → Few (noted often o z b)
+unfolding noted
+noted-few often o z b h = let i = o + z / 128 + cond (ltb 63 (z % 128)) 1 0 in few-set often i _ h (moved (get often i) b (h i))
+
+often-few : (often : List ℕ) (o z : ℕ) → Few often → often_at often o z < 4096
+unfolding often_at
+often-few often o z h =
+    let f = z % 128 in
+    let less : f < 128 = mod-lt z {m = 128} omega in
+    let x = get often (o + z / 128) in
+    let y = get often (o + z / 128 + 1) in
+    let a : x * (128 - f) ≤ 65535 * (128 - f) = mul-le-mul (omega (h (o + z / 128))) (le_refl (128 - f)) in
+    let b : y * f ≤ 65535 * f = mul-le-mul (omega (h (o + z / 128 + 1))) (le_refl f) in omega (a, b, less)
+
+chance-few : (p q : ℕ) → p < 4096 → q < 4096 → chance p q < 4096
+unfolding chance
+chance-few p q a b = go (ltb ((p + q) / 2) 1)
+  where
+    go : (c : Bool) → cond c 1 ((p + q) / 2) < 4096
+    go true = omega
+    go false = omega
+
+-- ---- one decision, answered as one likes
+
+abbrev Voted : Spots → Case → Book → List ℕ → Bool → Bool × Book × List ℕ
+Voted s q m often b = (b, book_after s q m b, noted often q.o (level (heard s q m)) b)
+
+vote-reach : (s : Spots) (q : Case) (m : Book) (often : List ℕ) (b : Bool) → Few often → Reach 1 (vote s q m often) (Voted s q m often b)
+unfolding vote
+vote-reach s q m often b h =
+    let y = heard s q m in
+    let p = chance (squashed y) (often_at often q.o (level y)) in
+    reach-ask 0 p (λ b. done (Voted s q m often b)) b (Voted s q m often b) (chance-few (squashed y) (often_at often q.o (level y)) (squashed-few y) (often-few often q.o (level y) h)) (reach-done 0 (Voted s q m often b))
+
+-- That n answers lead to this, and to predictors from which it goes on.
+abbrev pub Sure : ℕ → Tree (ℕ × Learned) → ℕ → Type 0
+Sure n t a = (m : Learned) × Reach n t (a, m) × Calm m
+
+-- Neither the color on the left nor the one above.
+up-no : (v : View) (x : Site) (q : Shape) (m : Learned) → Calm m → Sure 1 (asked_up v x q m) 256
+unfolding asked_up
+up-no v x q m calm = go (eqb v.left v.up)
+  where
+    s : Spots
+    s = with_told x.at (believed x v.up q.bits)
+    r : Bool × Book × List ℕ
+    r = Voted s (second_case v x) m.asks m.often false
+    F : Bool × Book × List ℕ → Tree (ℕ × Learned)
+    F r = done (cond r.0 v.up 256, learned_after m r.1 r.2)
+    go : (c : Bool) → Sure 1 (cond c (done (256, m)) (bind (vote s (second_case v x) m.asks m.often) F)) 256
+    go true = (m, reach-done 1 (256, m), calm)
+    go false =
+        ( learned_after m r.1 r.2
+        , reach-bind 1 0 (vote s (second_case v x) m.asks m.often) F r (256, learned_after m r.1 r.2) (vote-reach s (second_case v x) m.asks m.often false calm) (reach-done 0 (256, learned_after m r.1 r.2))
+        , noted-few m.often _ _ false calm )
+
+asked-no : (v : View) (x : Site) (q : Shape) (m : Learned) → Calm m → Sure 2 (asked v x q m) 256
+unfolding asked
+asked-no v x q m calm =
+    let s = with_told x.at (believed x v.left q.bits) in
+    let r = Voted s (first_case v x) m.asks m.often false in
+    let i = up-no v x q (learned_after m r.1 r.2) (noted-few m.often _ _ false calm) in
+    ( i.0
+    , reach-bind 1 1 (vote s (first_case v x) m.asks m.often) (left_or v x q m) r (256, i.0) (vote-reach s (first_case v x) m.asks m.often false calm) i.1
+    , i.2 )
+
+-- ---- a color by its bits
+
+digits-sure : (k : ℕ) (v : View) (x : Site) (q : Shape) (s : Spots) (t : ℕ) (m : Learned) (w : ℕ) → t ≡ w / 2 ^ k → Calm m → Sure k (digits k v x q s t m) w
+unfolding digits
+digits-sure zero v x q s t m w e calm =
+    let is : t ≡ w = e ∙ (let d : w / 2 ^ 0 ≡ w = omega in d) in (m, subst (λ a. Reach 0 (done (t, m)) (a, m)) is (reach-done 0 (t, m)), calm)
+digits-sure (suc k) v x q s t m w e calm =
+    let b = eqb (w / 2 ^ k % 2) 1 in
+    let s' = cond (eqb k 3) (lines v x t q.bits) s in
+    let r = Voted s' (name_case v x t k) m.names m.often b in
+    let up : t * 2 + num b ≡ w / 2 ^ k = ap (λ y. t * 2 + y) (digit-num (w / 2 ^ k)) ∙ ap (λ t. t * 2 + w / 2 ^ k % 2) e ∙ digits-grow w k in
+    let i = digits-sure k v x q s' (t * 2 + num b) (named_after m r.1 r.2) w up (noted-few m.often _ _ b calm) in
+    ( i.0
+    , reach-less (1 + k) (suc k) (digits (suc k) v x q s t m) (w, i.0) omega
+        (reach-bind 1 k (vote s' (name_case v x t k) m.names m.often) (λ (r : Bool × Book × List ℕ). digits k v x q s' (t * 2 + num r.0) (named_after m r.1 r.2)) r (w, i.0) (vote-reach s' (name_case v x t k) m.names m.often b calm) i.1)
+    , i.2 )
+
+named-sure : (v : View) (x : Site) (q : Shape) (m : Learned) (u : ℕ) → u < 2 ^ q.deep → Calm m → Sure q.deep (named v x q m) u
+unfolding named
+named-sure v x q m u few calm =
+    let p = 2 ^ q.deep in
+    let one : 1 ≡ (p + u) / p = grind (few) in
+    let i = digits-sure q.deep v x q (lines v x (cond (ltb 4 q.deep) 0 1) q.bits) 1 m (p + u) one calm in
+    let is : (p + u) % p ≡ u = grind (few) in
+    let F : ℕ × Learned → Tree (ℕ × Learned) = λ r. done (r.0 % 2 ^ q.deep, r.1) in
+    ( i.0
+    , reach-less (q.deep + 0) q.deep (bind (digits q.deep v x q (lines v x (cond (ltb 4 q.deep) 0 1) q.bits) 1 m) F) (u, i.0) omega
+        (reach-bind q.deep 0 (digits q.deep v x q (lines v x (cond (ltb 4 q.deep) 0 1) q.bits) 1 m) F (p + u, i.0) (u, i.0) i.1 (subst (λ a. Reach 0 (done ((p + u) % p, i.0)) (a, i.0)) is (reach-done 0 ((p + u) % p, i.0))))
+    , i.2 )
+
+color-sure : (v : View) (x : Site) (q : Shape) (m : Learned) (u : ℕ) → u < 2 ^ q.deep → Calm m → Sure (2 + q.deep) (color v x q m) u
+unfolding color
+color-sure v x q m u few calm =
+    let a = asked-no v x q m calm in
+    let n = named-sure v x q a.0 u few a.2 in
+    (n.0, reach-bind 2 q.deep (asked v x q m) (λ (r : ℕ × Learned). cond (ltb 255 r.0) (named v x q r.1) (done r)) (256, a.0) (u, n.0) a.1 n.1, n.2)
+
+-- ---- a pixel, and all of them
+
+-- That n answers lead to these pixels, and to predictors from which it goes on.
+abbrev pub Drawn : ℕ → Tree (Canvas × Learned) → List ℕ → Type 0
+Drawn n t l = (c : Canvas) × (m : Learned) × Reach n t (c, m) × Calm m × (c.out ≡ l)
+
+pixel-drawn : (q : Shape) (c : Canvas) (m : Learned) (u : ℕ) → u < 2 ^ q.deep → Calm m → Drawn (2 + q.deep) (pixel q c m) (c.out ++ [ u ])
+unfolding pixel meet draw
+pixel-drawn q c m u few calm =
+    let v = Rattle.colors.specs.view c.out q.row in
+    let c' = meet q v c in
+    let x = site q v c' m.asks.counters in
+    let r = color-sure v x q m u few calm in
+    let F : ℕ × Learned → Tree (Canvas × Learned) = λ r. done (draw q x.said r.0 c', r.1) in
+    ( draw q x.said u c'
+    , r.0
+    , reach-less (2 + q.deep + 0) (2 + q.deep) (bind (color v x q m) F) (draw q x.said u c', r.0) omega (reach-bind (2 + q.deep) 0 (color v x q m) F (u, r.0) (draw q x.said u c', r.0) r.1 (reach-done 0 (draw q x.said u c', r.0)))
+    , r.2
+    , refl )
+
+-- No stretch of 16.
+refuse : (q : Shape) (w : ℕ) (c : Canvas) → (c' : Canvas) × Reach 1 (stretch q w c) (false, c') × (c'.out ≡ c.out)
+unfolding stretch stretched
+refuse q w c =
+    let p = p_of (get_or c.flat c.hist 0) in
+    let t = set c.flat c.hist (adapt (get_or c.flat c.hist 0) false 5) in
+    let c' = stretched q w c false t in (c', reach-ask 0 p (λ b. done (b, stretched q w c b (set c.flat c.hist (adapt (get_or c.flat c.hist 0) b 5)))) false (false, c') (p-below (get_or c.flat c.hist 0)) (reach-done 0 (false, c')), refl)
+
+step-drawn : (q : Shape) (c : Canvas) (m : Learned) (u : ℕ) → u < 2 ^ q.deep → Calm m → Drawn (3 + q.deep) (step q c m) (c.out ++ [ u ])
+unfolding step
+step-drawn q c m u few calm = go (plain q c w)
+  where
+    w : ℕ
+    w = get c.out (length c.out - 1)
+    F : Bool × Canvas → Tree (Canvas × Learned)
+    F r = cond r.0 (done (r.1, m)) (pixel q r.1 m)
+    go : (b : Bool) → Drawn (3 + q.deep) (cond b (bind (stretch q w c) F) (pixel q c m)) (c.out ++ [ u ])
+    go false = let r = pixel-drawn q c m u few calm in (r.0, r.1, reach-less (2 + q.deep) (3 + q.deep) (pixel q c m) (r.0, r.1) omega r.2, r.3, r.4)
+    go true =
+        let no = refuse q w c in
+        let r = pixel-drawn q no.0 m u few calm in (r.0, r.1, reach-less (1 + (2 + q.deep)) (3 + q.deep) (bind (stretch q w c) F) (r.0, r.1) omega (reach-bind 1 (2 + q.deep) (stretch q w c) F (false, no.0) (r.0, r.1) no.1 r.2), r.3, r.4 ∙ ap (λ l. l ++ [ u ]) no.2)
+
+steps-reach : (k : ℕ) (rest : List ℕ) (q : Shape) (c : Canvas) (m : Learned) → length rest ≤ k → length c.out + length rest ≡ frame q.row + q.size → ((i : ℕ) → i < length rest → get rest i < 2 ^ q.deep) → q.deep ≤ 8 → Calm m →
+    (c' : Canvas) × Reach (11 * length rest) (steps k q c m) c' × (c'.out ≡ c.out ++ rest)
+steps-reach k [] q c m le all few deep calm = (c, subst (λ t. Reach 0 t c) (sym (steps-full k q c m (omega all))) (reach-done 0 c), sym (append-nil c.out))
+steps-reach zero (x ∷ rest) q c m le all few deep calm = absurd omega
+steps-reach (suc k) (x ∷ rest) q c m le all few deep calm =
+    let r = step-drawn q c m x (few 0 omega) calm in
+    let more : length r.0.out ≡ length c.out + 1 = ap (λ (l : List ℕ). length l) r.4 ∙ length-append c.out [ x ] in
+    let i = steps-reach k rest q r.0 r.1 (omega le) (omega (more, all)) (λ i lt. few (suc i) (omega lt)) deep r.3 in
+    let F : Canvas × Learned → Tree Canvas = λ r. steps k q r.0 r.1 in
+    ( i.0
+    , subst (λ t. Reach (11 * suc (length rest)) t i.0) (sym (steps-next k q c m (omega all)))
+        (reach-less (3 + q.deep + 11 * length rest) (11 * suc (length rest)) (bind (step q c m) F) i.0 (omega deep) (reach-bind (3 + q.deep) (11 * length rest) (step q c m) F (r.0, r.1) i.0 r.2 i.1))
+    , i.2 ∙ ap (λ l. l ++ rest) r.4 ∙ append_assoc c.out [ x ] rest )
+
+behind : (s t : List ℕ) → drop (length s) (s ++ t) ≡ t
+behind [] t = refl
+behind (x ∷ s) t = behind s t
+
+begin : (row deep n : ℕ) → ((canvas (shape row deep n)).out ≡ replicate (frame row) 0) × ((shape row deep n).size ≡ n) × ((shape row deep n).row ≡ row) × ((shape row deep n).deep ≡ deep)
+unfolding canvas shape
+begin row deep n = (refl, refl, refl, refl)
+
+-- Every picture whose colors have no more bits than it says has a stream, of at most 88 bytes a pixel.
+pub picture-back : (row deep : ℕ) (d : List ℕ) → deep ≤ 8 → ((i : ℕ) → i < length d → get d i < 2 ^ deep) → (s : List ℕ) × (decoded (all row deep (length d)) s ≡ Some d) × (length s ≤ 88 * length d + 8)
+picture-back row deep d few small =
+    let n = length d in
+    let q = shape row deep n in
+    let b = begin row deep n in
+    let white = replicate (frame row) 0 in
+    let wide : length white ≡ frame row = length-replicate (frame row) 0 in
+    let r = steps-reach n d q (canvas q) (learned q.bits) (le_refl n) (omega (ap (λ (l : List ℕ). length l) b.0, wide, b.1, b.2)) (λ i lt. subst (λ e. get d i < 2 ^ e) (sym b.3) (small i lt)) (omega (few, b.3)) (learned-calm q.bits) in
+    let F : Canvas → Tree (List ℕ) = λ c. done (drop (frame row) c.out) in
+    let same : drop (frame row) r.0.out ≡ d = ap (drop (frame row)) (r.2 ∙ ap (λ l. l ++ d) b.0) ∙ ap (λ k. drop k (white ++ d)) (sym wide) ∙ behind white d in
+    let reach : Reach (11 * n) (all row deep n) d =
+          subst (λ t. Reach (11 * n) t d) (sym (all-is row deep n q refl))
+            (reach-less (11 * n + 0) (11 * n) (bind (steps n q (canvas q) (learned q.bits)) F) d omega
+              (reach-bind (11 * n) 0 (steps n q (canvas q) (learned q.bits)) F r.0 d r.1 (subst (λ a. Reach 0 (done (drop (frame row) r.0.out)) a) same (reach-done 0 (drop (frame row) r.0.out))))) in
+    let s = stream-for (11 * n) (all row deep n) d reach in (s.0, s.1, omega s.2)

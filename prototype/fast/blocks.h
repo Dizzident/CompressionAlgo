@@ -371,7 +371,7 @@ static int fb_at_once(int64_t blocks, int64_t one) {
     const int64_t fit = g_room.most / one, most = g_threads < blocks ? g_threads : blocks;
     const int k = (int)(fit < 1 ? 1 : fit < most ? fit : most);
     g_threads /= k;
-    omp_set_max_active_levels(2);
+    omp_set_max_active_levels(k > 1 ? 2 : 1);         // threads within blocks, but none within trials that run side by side already: starting them took 13 times as long as the work
     return k;
 }
 
@@ -381,15 +381,16 @@ static int fb_at_once(int64_t blocks, int64_t one) {
 static int fb_film(const FbIn *f, int64_t n, int64_t at, int64_t most, int64_t *first, int64_t *bytes) {
     const int64_t m = n - at < most ? n - at : most, some = 1 << 20;
     uint8_t *const x = got(malloc((size_t)m + 1));
-    VFound v = {0}; VLook look = {0};
+    VFound v = {0};
     g_held = 0; g_hold_most = hold_limit(FILM_BLOCK / 2 * 3);                       // as in the longest block that it may get into
     int best, bits, is = m >= 8 * some;
-    for (int k = 0; k < 3 && is; k++) is = fb_get(f, x + k * some, some, at + (m - some) / 4 * (k + 1));          // before all of it is read: are values near each other alike at all?
+    static const uint8_t where[3] = {49, 118, 197};      // of 256, and not of 4: if frames are a multiple of 4, each quarter ends where one does, and there may be black rows
+    for (int k = 0; k < 3 && is; k++) is = fb_get(f, x + k * some, some, at + (m - some) / 256 * where[k]);        // before all of it is read: are values near each other alike at all?
     const int alike = m < 8 * some || (is && (vf_smooth(x, 3 * some, 1, &best, &bits) || vs_look(x, 3 * some).size || vs_full(x, 3 * some).size || vs_packed(x, 3 * some).size));
     vf_open = (at > 0) + 2 * (at + m < n);
     is = alike && fb_get(f, x, m, at) && vf_find(x, m, &v, NULL) && video_fits(&v, m) && (*bytes <= 0 || v.bytes == *bytes);
     vf_open = 0;
-    if (is && !*bytes && !(video_bits(x, &v) && !video_hopeless(x, &v, &look) && (v.sure || video_better(x, m, &v, 0, 0, &look)))) is = -1;
+    if (is && !*bytes && !video_says(x, m, &v)) is = -1;
     if (is) { *first = at + v.from[0]; *bytes = v.bytes; }
     video_free(&v); free(x);
     return is ? is : -2 * alike;
@@ -411,8 +412,8 @@ static int64_t *fb_cuts(const FbIn *f, int64_t n, int64_t size, int64_t *blocks)
     }
     if (found) {
         const int64_t spans = (n + film / 2) / film < 1 ? 1 : (n + film / 2) / film, few = 3 * bytes + bytes / 2 + (1 << 18), look = few < 4 * VF_SMALL_WHOLE ? 4 * VF_SMALL_WHOLE : few;
-        const int64_t late = fb_from(n, spans, 1) / 4 * 3; int64_t some = 0;
-        int was = tries == 1 || (late + look <= n && fb_film(f, n, late, look, &some, &bytes) > 0);     // the frames of a block are found even if three of four are black
+        int64_t late = fb_from(n, spans, 1) / 4 * 3, some = 0; if (late + look > n) late = n > look ? n - look : 0;
+        int was = tries == 1 || fb_film(f, n, late, look, &some, &bytes) > 0;                           // the frames of a block are found even if three of four are black
         for (int last = 0; !last;) {                         // what is left is shared out anew each time, so that no block gets longer than one and a half of `film`, or 5/4 and a frame
             const int64_t begin = cut[k], left = (n - begin + film / 2) / film;
             int64_t to = left < 2 ? n : begin + (n - begin) / left, from = 0; int is = 0;
@@ -442,6 +443,9 @@ static int64_t fb_size(const char *s) {                  // "100M"; -1 if it isn
     if (errno || end == s || v < 1 || (*end && (!u || end[1])) || v > INT64_MAX >> up) return -1;
     return (int64_t)v << up;
 }
+// Short data keeps few threads busy, and others get in the way while they wait: with 16 of them on 8 cores, 240 KB of text took 25% longer than on one.
+enum { FEW_THREADS = 8, FEW_BYTES = 1 << 20 };
+static int fb_threads_for(int64_t n) { return n < FEW_BYTES && g_threads > FEW_THREADS ? FEW_THREADS : g_threads; }
 static int pack_file(const char *from, const char *to, const char *parts) {     // parts: how long each part of the packed file may be, or NULL
     FbIn f;
     const int64_t part = parts ? fb_size(parts) : 0;
@@ -467,6 +471,7 @@ static int pack_file(const char *from, const char *to, const char *parts) {     
         fb_close(&f);
         Buf out = {0};
         g_large = n > size + size / 2;
+        g_threads = fb_threads_for(n);
         compress(in, n, &out, NULL);
         free(in); free(cut);
         if (!fb_create(&o, to, part)) return fb_say(to);
@@ -607,7 +612,7 @@ static int unpack_file(const char *from, const char *to) {   // to: NULL if it i
         fb_close(&f);
         if (is > 0) {
             const int64_t most = fb_memory() / 4 * 3, one = is > LONGEST_BLOCK ? 2 * is + hold_limit(is) : 3 * is + 6 * least(open_most(is), OPEN_CAP);
-            g_threads = fb_threads(g_threads, most, one); g_room.most = most; g_room.used = one + (g_threads - 1) * NEED_THREAD;
+            g_threads = fb_threads(fb_threads_for(is), most, one); g_room.most = most; g_room.used = one + (g_threads - 1) * NEED_THREAD;
         }
         const int fault = decompress(in, len, &out, &n);
         free(in);
@@ -666,10 +671,10 @@ static int unpack_file(const char *from, const char *to) {   // to: NULL if it i
     int64_t middle = 0, longest = 0, dearest = 0;
     for (int64_t k = 0; k < blocks; k++) middle += (of[k].takes << 20) / blocks, longest = of[k].is > longest ? of[k].is : longest, dearest = of[k].takes << 20 > dearest ? of[k].takes << 20 : dearest;
     // A long one is a video. All threads can work on it, but they wait for each other at its end, and while it is written. So there are some of those at once, too, if there is memory for all
-    // their threads: with t of them about t + 3 frames are held, and it says what two take
+    // their threads: with t of them about t + 2 frames are held, and it says what two take
     const int film = longest > LONGEST_BLOCK, films = (int)least(least(g_threads / 2 > 1 ? g_threads / 2 : 1, FILMS_AT_ONCE), blocks), all = g_threads, each = (all + films - 1) / films;
     if (film) middle = dearest;
-    const int at_once = film ? fb_at_once(films, dearest + (each + 1) * (dearest - fb_takes(longest)) / 2 + 1) : fb_at_once(blocks, middle + 1);
+    const int at_once = film ? fb_at_once(films, dearest + each * (dearest - fb_takes(longest)) / 2 + 1) : fb_at_once(blocks, middle + 1);
     if (film) g_threads = (all + at_once - 1) / at_once;
     g_threads = fb_threads(g_threads, g_room.most / at_once, middle);
     if (!to) o = (FbOut){.fd = -1, .plain = 1};

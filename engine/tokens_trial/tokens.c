@@ -17,6 +17,7 @@ static void say(Buf *b, const char *format, ...) {
 }
 static const char *const names[] = {"load", "store", "index", "the", "value", "of", "Error", "warning", "x", "timestamp", "id", "north", "a_b", "\xc3\xa9t\xc3\xa9", "GET", "status", "request", "requests", "requested", "reads"};
 static double wave[8];
+static int64_t stair[8];
 // A number of some kind: a walk, a float of 32 bits with all its digits, one of few digits, a count, noise, or an odd one.
 static void number(Buf *b, int kind, int k) {
     double *const v = &wave[k & 7];
@@ -30,14 +31,25 @@ static void number(Buf *b, int kind, int k) {
         case 6: say(b, "0.%0*d", 1 + below(9), below(100)); break;
         case 7: for (int n = 1 + below(60); n > 0; n--) say(b, "%d", below(10)); if (below(2)) { say(b, "."); for (int n = below(60); n > 0; n--) say(b, "%d", below(10)); } break;
         case 8: say(b, "%.16g", (double)(float)(rnd() / 3e5)); break;
-        default: say(b, "%d", below(3)); break;
+        case 9: say(b, "%d", below(3)); break;
+        default: {                                        // a number that differs from the last one there by one of a few steps: small, with a point, or with up to 20 digits
+            int64_t *const s = &stair[k & 7];
+            const int points = kind == 11 ? 1 + k % 7 : kind == 12 ? 9 : 0, steps = 1 + (k * 5 + kind) % 18;
+            if (!*s || *s < 0 || below(400) == 0) *s = kind == 12 ? (int64_t)(rnd() | 1) * 1000000007 : below(40) ? 1000 + below(1000000) : 9990;
+            const int at = below(steps);
+            *s += (at * at * 37 + at * 11 + k) % 90 - 30;
+            if (*s < 0) *s = 0;
+            int64_t ten = 1;
+            for (int i = 0; i < points; i++) ten *= 10;
+            if (points) say(b, "%lld.%0*lld", (long long)(*s / ten), points + (below(300) == 0), (long long)(*s % ten)); else say(b, "%lld", (long long)*s);
+        }
     }
 }
 static void a_text(Buf *b, int64_t n) {
     const int way = below(7), cols = 1 + below(12), seps = below(4);
     int kinds[12];
-    for (int i = 0; i < 12; i++) kinds[i] = below(10);
-    memset(wave, 0, sizeof wave);
+    for (int i = 0; i < 12; i++) kinds[i] = below(13);
+    memset(wave, 0, sizeof wave); memset(stair, 0, sizeof stair);
     const char *const sep = seps == 0 ? "," : seps == 1 ? "\t" : seps == 2 ? ";" : ", ";
     for (int row = 0; b->n < n; row++) {
         if (way == 0) for (int i = 0; i < cols; i++) { if (below(20)) number(b, kinds[i], i); say(b, "%s", i + 1 < cols ? sep : "\n"); }

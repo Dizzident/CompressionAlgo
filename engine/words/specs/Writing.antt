@@ -1,16 +1,16 @@
 -- The other way: `comes-back` says that a text comes back from any pieces that say it, and `way-back` that what is written of how it was done says that.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.blocks.specs.Writing use after-put, put, value-put
+from Rattle.blocks.specs.Writing use put
 from Rattle.headers.specs.Writing use within-put
 from Rattle.reading.specs.Writing use taken-back
-from Rattle.words.specs use after, by, codes, fits, follow, get, going, listed, raised, restore, restore_with, said, step, taken, two, value, way, when, with_mask, with_size, within, word
+from Rattle.words.specs use by, codes, fits, follow, get, going, listed, map, raised, restore, restore_with, said, step, two, usual, way, when, with_form, with_mask, with_size, within, word
 from Rattle.words.specs.Lemmas use by-alone, by-capital, by-next, by-one, by-two, by-zero, going-end, going-next, joined, raised-length, said-is, through
 from Rattle.words.types use Way, prose-LIST, technical-LIST
 from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
 from native.Bool use eqb, leb, ltb
-from native.List use drop, drop_left, length, length-append
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from native.List use drop, drop_left, length, length-append, replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -169,34 +169,59 @@ text-back t ps good = comes-back (list_of t) (codes t.mask) ps good
 
 -- ---- how
 
-pub put_way : ℕ → Way → List ℕ → List ℕ
-put_way list t rest = put list ++ (t.mask ++ (put t.size ++ rest))
+-- Which list, and whether the map is only named, which it can be if it is the usual one.
+abbrev pub form_of : Bool → Way → ℕ
+form_of named t = cond t.technical 1 0 + cond named 2 0
+
+pub put_way : Bool → Way → List ℕ → List ℕ
+put_way named t rest = put (form_of named t) ++ (cond named [] t.mask ++ (put t.size ++ rest))
 
 -- What comes behind may be put there later.
-pub put_way-append : (list : ℕ) (t : Way) (a b : List ℕ) → put_way list t a ++ b ≡ put_way list t (a ++ b)
+pub put_way-append : (named : Bool) (t : Way) (a b : List ℕ) → put_way named t a ++ b ≡ put_way named t (a ++ b)
 unfolding put_way
-put_way-append list t a b =
-    append_assoc (put list) (t.mask ++ (put t.size ++ a)) b
-      ∙ ap (λ l. put list ++ l) (append_assoc t.mask (put t.size ++ a) b ∙ ap (λ l. t.mask ++ l) (append_assoc (put t.size) a b))
+put_way-append named t a b =
+    let mask = cond named [] t.mask in
+    append_assoc (put (form_of named t)) (mask ++ (put t.size ++ a)) b
+      ∙ ap (λ l. put (form_of named t) ++ l) (append_assoc mask (put t.size ++ a) b ∙ ap (λ l. mask ++ l) (append_assoc (put t.size) a b))
 
-abbrev pub Fits : ℕ → Way → Type 0
-Fits n t = (length t.mask ≡ 16) × (t.size ≤ n) × (n ≤ 1073741824)
+-- Any map may be written out, the usual one too.
+abbrev pub Fits : ℕ → Bool → Way → Type 0
+Fits n named t = (length t.mask ≡ 16) × (named ≡ true → t.mask ≡ usual) × (t.size ≤ n) × (n ≤ 1073741824)
 
-pub way-back : (n : ℕ) (t : Way) (rest : List ℕ) → Fits n t → way n (put_way (cond t.technical 1 0) t rest) ≡ Some (t, rest)
+-- The usual map can always be named: such a way fits any text that isn't too long.
+pub named-fits : (n size : ℕ) (technical : Bool) → size ≤ n → n ≤ 1073741824 → Fits n true (record { technical = technical; mask = usual; size = size })
+unfolding replicate
+named-fits n size technical holds most = (refl, (λ _. refl), holds, most)
+
+-- The map comes back.
+map-back : (named : Bool) (mask rest : List ℕ) → length mask ≡ 16 → (named ≡ true → mask ≡ usual) → map (not named) (cond named [] mask ++ rest) ≡ Some (mask, rest)
+unfolding map
+map-back true mask rest all is = ap (λ m. let x : Option (List ℕ × List ℕ) = Some (m, rest) in x) (sym (is refl))
+map-back false mask rest all is = taken-back mask rest 16 (sym all)
+
+pub way-back : (n : ℕ) (named : Bool) (t : Way) (rest : List ℕ) → Fits n named t → way n (put_way named t rest) ≡ Some (t, rest)
 unfolding way put_way
-way-back n t rest fits =
-    let l = cond t.technical 1 0 in
-    let small : l < 18446744073709551616 = one t.technical in
+way-back n named t rest fits =
+    let form = form_of named t in
     let l2 = put t.size ++ rest in
-    let l1 = t.mask ++ l2 in
-    ap (λ a. follow (taken 16 a) (with_mask n (value (put l ++ l1)))) (after-put l l1 small) ∙ ap (λ v. follow (taken 16 l1) (with_mask n v)) (value-put l l1 small)
-      ∙ through (taken 16 l1) (with_mask n l) (t.mask, l2) (taken-back t.mask l2 16 (sym fits.0))
-      ∙ through (within 0 n l2) (with_size l t.mask) (t.size, rest) (within-put 0 n t.size rest omega fits.1 (omega (fits.1, fits.2)))
-      ∙ ap (λ b. let t' : Way = record { technical = b; mask = t.mask; size = t.size } in Some (t', rest)) (same t.technical)
+    let l1 = cond named [] t.mask ++ l2 in
+    through (within 0 3 (put form ++ l1)) (with_form n) (form, l1) (within-put 0 3 form l1 omega (small named t.technical) (omega (small named t.technical)))
+      ∙ through (map (ltb form 2) l1) (with_mask n form) (t.mask, l2) (ap (λ b. map b l1) (said named t.technical) ∙ map-back named t.mask l2 fits.0 fits.1)
+      ∙ through (within 0 n l2) (with_size form t.mask) (t.size, rest) (within-put 0 n t.size rest omega fits.2 (omega (fits.2, fits.3)))
+      ∙ ap (λ b. let t' : Way = record { technical = b; mask = t.mask; size = t.size } in Some (t', rest)) (same named t.technical)
   where
-    one : (b : Bool) → cond b 1 0 < 18446744073709551616
-    one true = omega
-    one false = omega
-    same : (b : Bool) → eqb (cond b 1 0 % 2) 1 ≡ b
-    same true = refl
-    same false = refl
+    small : (named b : Bool) → cond b 1 0 + cond named 2 0 ≤ 3
+    small true true = omega
+    small true false = omega
+    small false true = omega
+    small false false = omega
+    said : (named b : Bool) → ltb (cond b 1 0 + cond named 2 0) 2 ≡ not named
+    said true true = refl
+    said true false = refl
+    said false true = refl
+    said false false = refl
+    same : (named b : Bool) → eqb ((cond b 1 0 + cond named 2 0) % 2) 1 ≡ b
+    same true true = refl
+    same true false = refl
+    same false true = refl
+    same false false = refl

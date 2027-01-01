@@ -1,0 +1,140 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What two predictors say together of a byte's bits: `prototype/fast/opinion.h`. Each says its own sum, a power of 2 for the odds, and two weights that
+//! are learned from the data add them. Then each learns from what came as if it had been alone, and so do the weights.
+
+mod curve;
+
+use contexts::{trusted, Known};
+use curve::ODDS;
+use lists::{at16, float, whole};
+use mirror::Side;
+use spelling::{halves, hear, lower_half, rows, upper_half, Before, Half, Heard, Spelling, Voices};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+use std::simd::prelude::*;
+
+ghost { from Rattle.mirror.specs use Goes };
+ghost { use Rattle.spelling.specs as spelling };
+ghost { use Rattle.contexts.specs as contexts };
+
+/// How much each of the two counts.
+#[derive(Clone, Copy)]
+pub struct Shares {
+    pub one: MaybeNan<f32>,
+    pub two: MaybeNan<f32>,
+}
+
+pub fn fresh() -> Shares
+    ensures { result ≡ specs.fresh }
+{
+    Shares { one: float(0x3f19999a), two: float(0x3f19999a) } // 0.6
+}
+
+/// The chance, of 65536, whose odds are 2^y.
+#[inline(always)]
+pub fn odds(y: MaybeNan<f32>) -> u32
+    ensures value { result ≡ specs.odds y }
+    ensures small { result < 65536 }
+{
+    let v: i32 = FloatCast::cast(y * float(0x43800000) + float(0x45800000));
+    let i = if v < 0 { 0 } else if v > 8191 { 8191 } else { v as usize };
+    at16(&ODDS, i) as u32
+}
+
+/// What both say together, where one says a and the other b.
+#[inline(always)]
+pub fn both(w: &Shares, a: MaybeNan<f32>, b: MaybeNan<f32>) -> u32
+    ensures value { result ≡ specs.both w.now a b }
+    ensures small { result < 65536 }
+{
+    odds(w.one * a + w.two * b)
+}
+
+/// After an answer that had the chance p.
+#[inline(always)]
+pub fn weighed(w: &mut Shares, a: MaybeNan<f32>, b: MaybeNan<f32>, p: u32, so: bool)
+    ensures { w.new ≡ specs.weighed w.old a b p so }
+{
+    let e = (whole(if so { 1 } else { 0 }) - whole(p as i64) * float(0x37800000)) * float(0x3b03126f); // 0.002
+    w.one = w.one + e * a;
+    w.two = w.two + e * b;
+}
+
+/// The bit at node k. Where only the last bit of the byte that was ruled out is open, nothing is sent.
+#[inline(always)]
+fn step<S: Side>(s: &mut S, m: &mut Spelling, n: &mut Spelling, w: &mut Shares, runs: &[u16], l: &Known, v: &Voices, h: &Half, runs2: &[u16], l2: &Known, v2: &Voices, h2: &Half, k: usize, want: bool) -> bool
+    requires { ((0 < k) × (k < 16)) × (spelling.Fits h.now × spelling.Fits h2.now) }
+    requires voices { v.now ≡ spelling.voices runs.now l.now h.now }
+    requires others { v2.now ≡ spelling.voices runs2.now l2.now h2.now }
+    ensures goes { Goes S-Side.writes (specs.step (specs.ear runs.now l.now h.now) (specs.ear runs2.now l2.now h2.now) k (specs.two m.old n.old w.old)) (S-Side.spot s.old) (S-Side.spot s.new) (result, specs.two m.new n.new w.new) }
+    ensures wanted { S-Side.writes ≡ true → (spelling.sure h.now k ≡ true → want ≡ eqb (h.now.out % 2) 0) → result ≡ want }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+    ensures same2 { n.new.slots.tb ≡ n.old.slots.tb }
+{
+    if h.second && k >= 8 && h.out / 2 == k {
+        return h.out % 2 == 0;
+    }
+    let g = hear(m, runs, l, v, h, k);
+    let g2 = hear(n, runs2, l2, v2, h2, k);
+    let p = both(w, g.y, g2.y);
+    let bit = s.bit16(p, want);
+    spelling::learned(m, h, &g, k, bit);
+    spelling::learned(n, h2, &g2, k, bit);
+    weighed(w, g.y, g2.y, p, bit);
+    bit
+}
+
+/// Half a byte.
+fn half<S: Side>(s: &mut S, m: &mut Spelling, n: &mut Spelling, w: &mut Shares, runs: &[u16], l: &Known, v: &Voices, h: &Half, runs2: &[u16], l2: &Known, v2: &Voices, h2: &Half, want: usize) -> usize
+    requires { spelling.Fits h.now × spelling.Fits h2.now }
+    requires voices { v.now ≡ spelling.voices runs.now l.now h.now }
+    requires others { v2.now ≡ spelling.voices runs2.now l2.now h2.now }
+    ensures goes { Goes S-Side.writes (specs.half (specs.ear runs.now l.now h.now) (specs.ear runs2.now l2.now h2.now) (specs.two m.old n.old w.old)) (S-Side.spot s.old) (S-Side.spot s.new) (result, specs.two m.new n.new w.new) }
+    ensures wanted { S-Side.writes ≡ true → want < 16 → (h.now.second ≡ true → h.now.out ≢ 16 + want) → result ≡ want }
+    ensures small { result < 16 }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+    ensures same2 { n.new.slots.tb ≡ n.old.slots.tb }
+{
+    let a = step(s, m, n, w, runs, l, v, h, runs2, l2, v2, h2, 1, want / 8 % 2 == 1);
+    let k = 2 + if a { 1 } else { 0 };
+    let b = step(s, m, n, w, runs, l, v, h, runs2, l2, v2, h2, k, want / 4 % 2 == 1);
+    let k = k * 2 + if b { 1 } else { 0 };
+    let c = step(s, m, n, w, runs, l, v, h, runs2, l2, v2, h2, k, want / 2 % 2 == 1);
+    let k = k * 2 + if c { 1 } else { 0 };
+    let d = step(s, m, n, w, runs, l, v, h, runs2, l2, v2, h2, k, want % 2 == 1);
+    k * 2 + if d { 1 } else { 0 } - 16
+}
+
+/// What the contexts of one list have to say of half a byte.
+fn voiced(runs: &[u16], l: &Known, h: &Half) -> Voices
+    ensures { result ≡ spelling.voices runs.now l.now h.now }
+{
+    Voices { half1: halves(l, h, false), half2: halves(l, h, true), odds1: i16x8::from_array(trusted(runs, l, 1)), odds2: i16x8::from_array(trusted(runs, l, 2)) }
+}
+
+/// A byte. `out` is 256 more than the one that is ruled out, or 0.
+pub fn spelled<S: Side>(s: &mut S, m: &mut Spelling, n: &mut Spelling, w: &mut Shares, runs: &[u16], l: &Known, x: &[u32], b: Before, runs2: &[u16], l2: &Known, x2: &[u32], b2: Before, out: usize, want: u8) -> u8
+    requires { spelling.Sane m.old.slots × spelling.Sane n.old.slots }
+    ensures goes { Goes S-Side.writes (specs.spelled (specs.told runs.now l.now x.now b) (specs.told runs2.now l2.now x2.now b2) out (specs.two m.old n.old w.old)) (S-Side.spot s.old) (S-Side.spot s.new) (result, specs.two m.new n.new w.new) }
+    ensures wanted { S-Side.writes ≡ true → (0 < out → out % 256 ≢ want) → result ≡ want }
+    ensures same { m.new.slots.tb ≡ m.old.slots.tb }
+    ensures same2 { n.new.slots.tb ≡ n.old.slots.tb }
+{
+    let r = rows(&mut m.slots, x, 0, b);
+    let r2 = rows(&mut n.slots, x2, 0, b2);
+    let h = upper_half(b, out, r);
+    let h2 = upper_half(b2, out, r2);
+    let v = voiced(runs, l, &h);
+    let v2 = voiced(runs2, l2, &h2);
+    let a = half(s, m, n, w, runs, l, &v, &h, runs2, l2, &v2, &h2, want as usize / 16);
+    let q = rows(&mut m.slots, x, 1 + a, b);
+    let q2 = rows(&mut n.slots, x2, 1 + a, b2);
+    let g = lower_half(b, out, a, q);
+    let g2 = lower_half(b2, out, a, q2);
+    let u = voiced(runs, l, &g);
+    let u2 = voiced(runs2, l2, &g2);
+    let c = half(s, m, n, w, runs, l, &u, &g, runs2, l2, &u2, &g2, want as usize % 16);
+    (a * 16 + c) as u8
+}

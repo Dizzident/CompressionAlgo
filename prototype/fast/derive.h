@@ -50,7 +50,7 @@ static void dv_basis(const Derived *d, const double (*x)[DV_ROWS], int n, double
 
 // Adds (sign 1) or subtracts (sign -1) what the polynomial says, at rows a up to b.
 static __attribute__((noinline)) void dv_apply(const Derived *d, int64_t *const *X, int64_t a, int64_t b, int sign, int bits) {
-    static __thread double x[3][DV_ROWS], B[DV_TERMS][DV_ROWS];
+    OWN2(double, x, 3, DV_ROWS); OWN2(double, B, DV_TERMS, DV_ROWS);
     int64_t *y = X[d->y];
     for (; a < b; a += DV_ROWS) {
         int n = b - a < DV_ROWS ? (int)(b - a) : DV_ROWS;
@@ -117,7 +117,7 @@ static double dv_bits(double var) { return 0.5 * log2(17.0795 * (var + 1.0 / 12)
 // Fits d (its parents and degree are set) to the rows at[0 .. m), those that fit badly left out, and
 // returns the bits a row that is left takes.
 static double dv_fit(Derived *d, int64_t *const *X, const int64_t *at, int m) {
-    static __thread double x[3][DV_ROWS], B[DV_TERMS][DV_ROWS];
+    OWN2(double, x, 3, DV_ROWS); OWN2(double, B, DV_TERMS, DV_ROWS);
     const int nt = d->nt = dv_terms(d->k, d->deg);
     double G[DV_TERMS * DV_TERMS], r[DV_TERMS], cut = 1e300, bits = 64;
     double *res = malloc(sizeof(double) * m), *srt = malloc(sizeof(double) * m);
@@ -227,7 +227,7 @@ static int dv_search(int64_t *const *X, int C, int64_t rows, Derived *out, const
         if (ok) at[m++] = t;
     }
     if (m < M / 2) return 0;
-    static __thread double y[DV_MAXC][DV_ROWS], B[DV_TERMS][DV_ROWS];
+    OWN2(double, y, DV_MAXC, DV_ROWS); OWN2(double, B, DV_TERMS, DV_ROWS);
     double yy[DV_MAXC];
     for (int j = 0; j < nl; j++) {
         double s = 0;

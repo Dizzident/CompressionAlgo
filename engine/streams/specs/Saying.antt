@@ -1,0 +1,207 @@
+-- That some notes lead to whatever may be said of a stream of LZW.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Place, Read, Tree, bind, done, walk, walk-bind
+from Rattle.lzw.types use noted-Note as Note, noted-Noted as Noted
+from Rattle.streams.specs use by_habit, flag, habits, habits_on, note, noted_by, notes_on, number, other_code, shared, with_habits, with_note
+from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-done, leads-flag, leads-if, leads-is, leads-number
+from Rattle.streams.types use Habits, Notes
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a note may say: a code stands only in one that says another code.
+abbrev pub NoteFits : Note → Type 0
+NoteFits n = (n.gap < 4294967296) × (n.what ≤ 4096) × (n.code ≤ 4095) × (n.what ≢ 1 → n.code ≡ 0)
+
+abbrev pub NotesFit : List Note → Type 0
+NotesFit [] = ⊤
+NotesFit (n ∷ l) = NoteFits n × NotesFit l
+
+-- What may be noted of a stream of so many symbols, and the bytes that it takes meanwhile.
+abbrev pub ByFits : ℕ → Option Noted → Type 0
+ByFits size None = ⊤
+ByFits size (Some by) = NotesFit by.notes × (length by.notes ≤ size / 4 + 16) × (by.habit < 4)
+
+abbrev pub cost_of_notes : Option Noted → ℕ
+cost_of_notes None = 0
+cost_of_notes (Some by) = 8 * (length by.notes + 1)
+
+or-false : (a b c : Bool) → a ≡ false → b ≡ false → c ≡ false → (a || b || c) ≡ false
+or-false a b c p q r = ap (λ a. a || b || c) p ∙ ap (λ b. b || c) q ∙ r
+
+code-said : (n : Note) (m : Notes) → NoteFits n → (m' : Notes) × Leads (other_code n.what m) (n.code, m')
+unfolding other_code
+code-said n m h = go (eqb n.what 1) refl
+  where
+    go : (b : Bool) → eqb n.what 1 ≡ b → (m' : Notes) × Leads {A = ℕ × Notes} (cond b (number 8 m) (done (0, m))) (n.code, m')
+    go true e = leads-number 8 n.code m (omega h.2)
+    go false e = (m, leads-is {A = ℕ × Notes} (0, m) (n.code, m) (ap (λ c. (c, m)) (sym (h.3 ((eqb-eq-false_iff n.what 1).0 e)))))
+
+note-said : (n : Note) (m : Notes) → NoteFits n → (m' : Notes) × Leads (note m) (Some n, m')
+unfolding note
+note-said n m h =
+    let a = leads-number 9 n.gap m (omega h.0) in
+    let b = leads-number 10 n.what a.0 (omega h.1) in
+    let c = code-said n b.0 h in
+    let fine : (ltb 4294967295 n.gap || ltb 4096 n.what || ltb 4095 n.code) ≡ false =
+          or-false _ _ _ ((ltb-eq-false_iff 4294967295 n.gap).1 (omega h.0)) ((ltb-eq-false_iff 4096 n.what).1 (omega h.1)) ((ltb-eq-false_iff 4095 n.code).1 (omega h.2)) in
+    (c.0,
+     leads-bind (number 9 m) _ (n.gap, a.0) _ a.1
+       (leads-bind (number 10 a.0) _ (n.what, b.0) _ b.1
+         (leads-bind (other_code n.what b.0) _ (n.code, c.0) _ c.1 (leads-is {A = Option Note × Notes} _ (Some n, c.0) (ap (λ b. (cond b None (Some n), c.0)) fine)))))
+
+notes-said : (l all : List Note) (m : Notes) → NotesFit l → (m' : Notes) × Leads (notes_on (length l) all m) (Some (all ++ l), m')
+notes-said [] all m h = (m, leads-is {A = Option (List Note) × Notes} (Some all, m) (Some (all ++ []), m) (ap (λ (l : List Note). (Some l, m)) (sym (append-nil all))))
+notes-said (n ∷ l) all m h =
+    let a = note-said n m h.0 in
+    let b = notes-said l (all ++ [ n ]) a.0 h.1 in
+    (b.0,
+     leads-bind (note m) (λ (r : Option Note × Notes). with_note (notes_on (length l)) all r.0 r.1) (Some n, a.0) (Some (all ++ (n ∷ l)), b.0) a.1
+       (subst (λ (x : List Note). Leads (notes_on (length l) (all ++ [ n ]) a.0) (Some x, b.0)) (append_assoc all [ n ] l) b.1))
+
+habit-is : (h : ℕ) → h < 4 → cond (leb 2 h) 2 0 + cond (eqb (h % 2) 1) 1 0 ≡ h
+habit-is zero lt = refl
+habit-is (suc zero) lt = refl
+habit-is (suc (suc zero)) lt = refl
+habit-is (suc (suc (suc zero))) lt = refl
+habit-is (suc (suc (suc (suc n)))) lt = absurd omega
+
+by-said : (size room : ℕ) (by : Noted) (m : Notes) → size < 9223372036854775808 → ByFits size (Some by) → cost_of_notes (Some by) ≤ room → (m' : Notes) × Leads (noted_by size room m) (Some by, m')
+unfolding noted_by
+by-said size room by m small h paid =
+    let high = leb 2 by.habit in
+    let low = eqb (by.habit % 2) 1 in
+    let a = leads-flag 35 m by.loose in
+    let b = leads-flag 36 a.0 high in
+    let c = leads-flag 37 b.0 low in
+    let d = leads-number 8 (length by.notes) c.0 (omega (h.1, small)) in
+    let e = notes-said by.notes [] d.0 h.0 in
+    let few : (ltb (size / 4 + 16) (length by.notes) || leb (room / 8) (length by.notes)) ≡ false =
+          ap (λ a. a || leb (room / 8) (length by.notes)) ((ltb-eq-false_iff (size / 4 + 16) (length by.notes)).1 h.1) ∙ (leb-eq-false_iff (room / 8) (length by.notes)).1 (omega paid) in
+    (e.0,
+     leads-bind (flag 35 m) _ (by.loose, a.0) _ a.1
+       (leads-bind (flag 36 a.0) _ (high, b.0) _ b.1
+         (leads-bind (flag 37 b.0) _ (low, c.0) _ c.1
+           (leads-bind (number 8 c.0) _ (length by.notes, d.0) _ d.1
+             (leads-if _ false _ _ _ few
+               (leads-bind (notes_on (length by.notes) [] d.0) (λ (e : Option (List Note) × Notes). done (by_habit by.loose high low e.0, e.1)) (Some by.notes, e.0) (Some by, e.0) e.1
+                 (leads-is {A = Option Noted × Notes} _ (Some by, e.0) (ap (λ k. (Some (record { notes = by.notes; loose = by.loose; habit = k }), e.0)) (habit-is by.habit h.2)))))))))
+
+shared-said : (size every less : ℕ) (spare : Bool) (m : Notes) → size < 9223372036854775808 → every < 9223372036854775808 → less < 9223372036854775808 →
+    (m' : Notes) × Leads (shared m) (record { size = size; every = every; less = less; spare = spare; by = None }, m')
+unfolding shared
+shared-said size every less spare m p q r =
+    let a = leads-number 6 size m p in
+    let b = leads-number 7 every a.0 q in
+    let c = leads-number 7 less b.0 r in
+    let d = leads-flag 12 c.0 spare in
+    (d.0,
+     leads-bind (number 6 m) _ (size, a.0) _ a.1
+       (leads-bind (number 7 a.0) _ (every, b.0) _ b.1
+         (leads-bind (number 7 b.0) _ (less, c.0) _ c.1
+           (leads-bind (flag 12 c.0) _ (spare, d.0) _ d.1 (leads-done {A = Habits × Notes} (record { size = size; every = every; less = less; spare = spare; by = None }, d.0))))))
+
+pub habits-said : (size every less : ℕ) (spare : Bool) (by : Option Noted) (left room : ℕ) (m : Notes) → size < 9223372036854775808 → every < 9223372036854775808 → less < 9223372036854775808 →
+    size ≤ left → ByFits size by → cost_of_notes by ≤ room → (m' : Notes) × Leads (habits left room m) (Some (record { size = size; every = every; less = less; spare = spare; by = by }), m')
+unfolding habits
+habits-said size every less spare by left room m p q r there fits paid =
+    let a = shared-said size every less spare m p q r in
+    let h : Habits = record { size = size; every = every; less = less; spare = spare; by = None } in
+    let b = go by h a.0 fits paid in
+    (b.0,
+     leads-bind (shared m) (λ (h : Habits × Notes). cond (ltb left h.0.size) (done (None, h.1)) (bind (flag 34 h.1) (λ (e : Bool × Notes). habits_on room h.0 e.0 e.1))) (h, a.0) _ a.1
+       (leads-if _ false _ _ _ ((ltb-eq-false_iff left size).1 there) b.1))
+  where
+    go : (by : Option Noted) (h : Habits) (m : Notes) → ByFits size by → cost_of_notes by ≤ room →
+        (m' : Notes) × Leads (bind (flag 34 m) (λ (e : Bool × Notes). habits_on room (record { size = size; every = every; less = less; spare = spare; by = None }) e.0 e.1)) (Some (record { size = size; every = every; less = less; spare = spare; by = by }), m')
+    go None h m fits paid =
+        let a = leads-flag 34 m false in (a.0, leads-bind (flag 34 m) _ (false, a.0) _ a.1 (leads-done {A = Option Habits × Notes} (Some (record { size = size; every = every; less = less; spare = spare; by = None }), a.0)))
+    go (Some by) h m fits paid =
+        let a = leads-flag 34 m true in
+        let b = by-said size room by a.0 p fits paid in
+        let k : Habits = record { size = size; every = every; less = less; spare = spare; by = None } in
+        (b.0,
+         leads-bind (flag 34 m) (λ (e : Bool × Notes). habits_on room k e.0 e.1) (true, a.0) _ a.1
+           (leads-bind (noted_by size room a.0) (λ (n : Option Noted × Notes). done (with_habits k n.0, n.1)) (Some by, b.0) _ b.1
+             (leads-done {A = Option Habits × Notes} (Some (record { size = size; every = every; less = less; spare = spare; by = Some by }), b.0))))
+
+-- ---- with more room
+
+abbrev pub Is_some : {A : Type 0} → Option A → Type 0
+Is_some None = ⊥
+Is_some (Some a) = ⊤
+
+by-more : (size room more : ℕ) (m : Notes) (s : Place) → room ≤ more → Is_some (walk (noted_by size room m) s).value.0 → walk (noted_by size more m) s ≡ walk (noted_by size room m) s
+unfolding noted_by walk
+by-more size room more m s le =
+    let a = walk (flag 35 m) s in
+    let b = walk (flag 36 a.value.1) a.place in
+    let c = walk (flag 37 b.value.1) b.place in
+    let d = walk (number 8 c.value.1) c.place in
+    subst (λ (r : Read (Option Noted × Notes)). Is_some r.value.0 → walk (noted_by size more m) s ≡ r) (sym (so room))
+      (λ is. so more ∙ sound a.value.0 b.value.0 c.value.0 d.value.0 d.value.1 d.place is)
+  where
+    rest : Bool → Bool → Bool → ℕ → ℕ → Notes → Tree (Option Noted × Notes)
+    rest a b c room d m = cond (ltb (size / 4 + 16) d || leb (room / 8) d) (done (None, m)) (bind (notes_on d [] m) (λ (e : Option (List Note) × Notes). done (by_habit a b c e.0, e.1)))
+    so : (r : ℕ) →
+        walk (noted_by size r m) s ≡
+          (let a = walk (flag 35 m) s in
+          let b = walk (flag 36 a.value.1) a.place in let c = walk (flag 37 b.value.1) b.place in let d = walk (number 8 c.value.1) c.place in walk (rest a.value.0 b.value.0 c.value.0 r d.value.0 d.value.1) d.place)
+    so r =
+        let a = walk (flag 35 m) s in
+        let b = walk (flag 36 a.value.1) a.place in
+        let c = walk (flag 37 b.value.1) b.place in
+        let last = λ (a b c : Bool) (d : ℕ × Notes). rest a b c r d.0 d.1 in
+        walk-bind (flag 35 m) (λ (a : Bool × Notes). bind (flag 36 a.1) (λ (b : Bool × Notes). bind (flag 37 b.1) (λ (c : Bool × Notes). bind (number 8 c.1) (last a.0 b.0 c.0)))) s
+          ∙ walk-bind (flag 36 a.value.1) (λ (b : Bool × Notes). bind (flag 37 b.1) (λ (c : Bool × Notes). bind (number 8 c.1) (last a.value.0 b.0 c.0))) a.place
+          ∙ walk-bind (flag 37 b.value.1) (λ (c : Bool × Notes). bind (number 8 c.1) (last a.value.0 b.value.0 c.0)) b.place
+          ∙ walk-bind (number 8 c.value.1) (last a.value.0 b.value.0 c.value.0) c.place
+    sound : (a b c : Bool) (d : ℕ) (m : Notes) (s : Place) → Is_some (walk (rest a b c room d m) s).value.0 → walk (rest a b c more d m) s ≡ walk (rest a b c room d m) s
+    sound a b c d m s is = go (ltb (size / 4 + 16) d) (leb (room / 8) d) refl is
+      where
+        all : Tree (Option Noted × Notes)
+        all = bind (notes_on d [] m) (λ (e : Option (List Note) × Notes). done (by_habit a b c e.0, e.1))
+        go : (x y : Bool) → leb (room / 8) d ≡ y → Is_some (walk (cond (x || y) (done (None, m)) all) s).value.0 → walk (cond (x || leb (more / 8) d) (done (None, m)) all) s ≡ walk (cond (x || y) (done (None, m)) all) s
+        go true y e is = absurd is
+        go false true e is = absurd is
+        go false false e is = ap (λ (b : Bool). walk (cond b (done (None, m)) all) s) ((leb-eq-false_iff (more / 8) d).1 (let small : d < room / 8 = (leb-eq-false_iff (room / 8) d).0 e in omega (small, le)))
+
+on-more : (room more : ℕ) (h : Habits) (noted : Bool) (m : Notes) (s : Place) → room ≤ more → Is_some (walk (habits_on room h noted m) s).value.0 → walk (habits_on more h noted m) s ≡ walk (habits_on room h noted m) s
+unfolding walk
+on-more room more h false m s le is = refl
+on-more room more h true m s le is =
+    let r = walk (noted_by h.size room m) s in
+    let there = some r.value.0 (subst (λ (r : Read (Option Habits × Notes)). Is_some r.value.0) (walk-bind (noted_by h.size room m) then s) is) in
+    walk-bind (noted_by h.size more m) then s ∙ ap (λ (r : Read (Option Noted × Notes)). walk (then r.value) r.place) (by-more h.size room more m s le there) ∙ sym (walk-bind (noted_by h.size room m) then s)
+  where
+    then : Option Noted × Notes → Tree (Option Habits × Notes)
+    then n = done (with_habits h n.0, n.1)
+    some : (by : Option Noted) → Is_some (with_habits h by) → Is_some by
+    some None is = is
+    some (Some by) is = tt
+
+-- If the habits are taken, then with more room they are the same.
+pub habits-more : (left room more : ℕ) (m : Notes) (s : Place) → room ≤ more → Is_some (walk (habits left room m) s).value.0 → walk (habits left more m) s ≡ walk (habits left room m) s
+unfolding habits
+habits-more left room more m s le =
+    subst (λ (r : Read (Option Habits × Notes)). Is_some r.value.0 → walk (habits left more m) s ≡ r) (sym (so room)) (λ is. so more ∙ go (ltb left h.value.0.size) is)
+  where
+    h : Read (Habits × Notes)
+    h = walk (shared m) s
+    flagged : ℕ → Habits × Notes → Tree (Option Habits × Notes)
+    flagged r h = bind (flag 34 h.1) (λ (e : Bool × Notes). habits_on r h.0 e.0 e.1)
+    so : (r : ℕ) → walk (habits left r m) s ≡ walk (cond (ltb left h.value.0.size) (done (None, h.value.1)) (flagged r h.value)) h.place
+    so r = walk-bind (shared m) (λ (h : Habits × Notes). cond (ltb left h.0.size) (done (None, h.1)) (flagged r h)) s
+    e : Read (Bool × Notes)
+    e = walk (flag 34 h.value.1) h.place
+    then : (r : ℕ) → walk (flagged r h.value) h.place ≡ walk (habits_on r h.value.0 e.value.0 e.value.1) e.place
+    then r = walk-bind (flag 34 h.value.1) (λ (e : Bool × Notes). habits_on r h.value.0 e.0 e.1) h.place
+    go : (b : Bool) → Is_some (walk (cond b (done (None, h.value.1)) (flagged room h.value)) h.place).value.0 →
+        walk (cond b (done (None, h.value.1)) (flagged more h.value)) h.place ≡ walk (cond b (done (None, h.value.1)) (flagged room h.value)) h.place
+    go true is = refl
+    go false is = then more ∙ on-more room more h.value.0 e.value.0 e.value.1 e.place le (subst (λ (r : Read (Option Habits × Notes)). Is_some r.value.0) (then room) is) ∙ sym (then room)

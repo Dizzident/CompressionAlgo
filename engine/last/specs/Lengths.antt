@@ -1,18 +1,24 @@
--- Each step gives one byte, so there are as many as were asked for.
+-- Each step gives one byte or a part of a block, which ends in time, so there are as many bytes as were asked for.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌-◌, ◌≤◌
-from Rattle.choices.specs use Tree, bind, bit, decoded, done
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, among, ask, bind, bit, decoded, done, whole
 from Rattle.choices.specs.Always use Always, always-after, always-bind, always-decoded
-from Rattle.last.specs use all, alone, begin, beside, bytes, carried, heeded, inside, next, nor, one, onward, other, paced, scene, scened, settled, trusted, within_match
+from Rattle.last.specs use
+    against, all, alone, asking_for, begin, beside, bytes, carried, found, heeded, inside, leaping, leapt, next, nor, one, onward, other, paced, scene, scened, settled, some, trusted, within_match
 use Rattle.matches.specs as matches
 from Rattle.last.types use Last, Scene
+use Rattle.leaps.specs as leaps
+from Rattle.leaps.specs.Bounds use Fair, asks-fair, carries-less
+from Rattle.leaps.types use Asked, Leaps
+from Rattle.lists.specs use get, listed
+from Rattle.lists.specs.Lemmas use length-listed
 from Rattle.matches.types use Guess
 from RattleGenerated.Prelude use Option, Some
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use length, length-append
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Path use ap, subst, ◌≡◌
+from std.Path use ap, refl, subst, ◌≡◌
 
 abbrev Are : ℕ → Last × List ℕ → Type 0
 Are n r = length r.1 ≡ n
@@ -51,29 +57,92 @@ inside-one : (m : Last) (out : List ℕ) (c : Scene) → Always (Are (suc (lengt
 unfolding inside
 inside-one m out c = let hint = c.choice.pb % 256 in within-one m out c hint (matches.guess m.matches.trust m.past.c4 hint c.choice.len)
 
+against-one : (m : Last) (out : List ℕ) (c : Scene) → Always (Are (suc (length out))) (against m out c)
+unfolding against
+against-one m out c = always-after (Are (suc (length out))) (other m out c true) _ (λ r. next-one (heeded r.1 out c r.0 true) out r.0)
+
 scened-one : (m : Last) (out : List ℕ) (c : Scene) → Always (Are (suc (length out))) (scened m out c)
 unfolding scened
-scened-one m out c = go c.choice.far
+scened-one m out c = go c.choice.far (eqb m.leaps.wrong (length out))
   where
-    go : (b : Bool) → Always (Are (suc (length out))) (cond b (inside m out c) (alone m out c))
-    go true = inside-one m out c
-    go false = alone-one m out c
+    go : (b w : Bool) → Always (Are (suc (length out))) (cond b (cond w (against m out c) (inside m out c)) (alone m out c))
+    go true true = against-one m out c
+    go true false = inside-one m out c
+    go false w = alone-one m out c
 
 pub one-one : (m : Last) (out : List ℕ) → Always (Are (suc (length out))) (one m out)
 unfolding one
 one-one m out = scened-one m out (scene m out)
 
-pub all-long : (k i n : ℕ) (r : Last × List ℕ) → length r.1 + k ≡ n → Always (Are n) (all k i r)
+-- ---- a block, or one byte
+
+always-so : {A : Type 0} (P Q : A → Type 0) (t : Tree A) → ((a : A) → P a → Q a) → Always P t → Always Q t
+always-so P Q (done a) so h = so a h
+always-so P Q (ask p f) so h = λ b. always-so P Q (f b) so (h b)
+always-so P Q (whole f) so h = λ c small. always-so P Q (f c) so (h c small)
+always-so P Q (among o f) so h = λ c small. always-so P Q (f c) so (h c small)
+
+-- More than j bytes, and at most so many.
+abbrev pub Within : ℕ → ℕ → Last × List ℕ → Type 0
+Within j until r = (j < length r.1) × (length r.1 ≤ until)
+
+one-within : (m : Last) (out : List ℕ) (until : ℕ) → length out < until → Always (Within (length out) until) (one m out)
+one-within m out until few = always-so (Are (suc (length out))) (Within (length out) until) (one m out) (λ r is. (omega is, omega (is, few))) (one-one m out)
+
+pub leapt-long : (m : Last) (out : List ℕ) (a : Asked) (k : ℕ) → length (leapt m out a k).1 ≡ length out + k
+unfolding leapt
+leapt-long m out a k = omega (length-append out (listed (get a.next) k), length-listed (get a.next) k)
+
+found-within : (m : Last) (out : List ℕ) (a : Asked) (k until : ℕ) → length out + k ≤ until → length out < until → Always (Within (length out) until) (found m out a k)
+unfolding found
+found-within m out a k until fits few = go (ltb 0 k) refl
+  where
+    new : Last
+    new = leaping m (leaps.learned m.leaps a (length out) k)
+    go : (b : Bool) → ltb 0 k ≡ b → Always (Within (length out) until) (cond b (done (leapt new out a k)) (one new out))
+    go true e = let some : 0 < k = grind_qf (e) in (omega (leapt-long new out a k, some), omega (leapt-long new out a k, fits))
+    go false e = one-within new out until few
+
+asking-within : (m : Last) (out : List ℕ) (q : Leaps × Asked) (until : ℕ) → Fair (until - length out) q.1 → length out < until →
+    Always (Within (length out) until) (asking_for m out q)
+unfolding asking_for
+asking-within m out q until fair few = go (ltb 0 q.1.p) refl
+  where
+    new : Last
+    new = leaping m q.0
+    go : (b : Bool) → ltb 0 q.1.p ≡ b → Always (Within (length out) until) (cond b (bind (leaps.carries q.1) (found new out q.1)) (one new out))
+    go true e =
+        let ends = fair.1 (grind_qf (e)) in
+        always-bind (λ k. k ≤ length q.1.steps) (Within (length out) until) (leaps.carries q.1) (found new out q.1) (carries-less q.1 ends.0)
+          (λ k le. found-within new out q.1 k until (omega (le, ends.1, few)) few)
+    go false e = one-within new out until few
+
+pub some-within : (n until : ℕ) (m : Last) (out : List ℕ) → length out < until → Always (Within (length out) until) (some n until m out)
+unfolding some
+some-within n until m out few = go (leb m.leaps.look (length out))
+  where
+    go : (b : Bool) → Always (Within (length out) until) (cond b (asking_for m out (leaps.asks m.leaps m.matches out n until)) (one m out))
+    go true = asking-within m out (leaps.asks m.leaps m.matches out n until) until (asks-fair m.leaps m.matches out n until) few
+    go false = one-within m out until few
+
+pub all-long : (steps n until : ℕ) (r : Last × List ℕ) → length r.1 ≤ until → until ≤ length r.1 + steps → Always (Are until) (all steps n until r)
 unfolding all
-all-long zero i n r e = omega e
-all-long (suc k) i n r e =
-    always-bind (Are (suc (length r.1))) (Are n) (one (paced r.0 i) r.1) (all k (suc i)) (one-one (paced r.0 i) r.1) (λ a h. all-long k (suc i) n a (omega (h, e)))
+all-long zero n until r le enough = omega (le, enough)
+all-long (suc steps) n until r le enough = go (λ a. all-long steps n until a) (ltb (length r.1) until) refl
+  where
+    go : ((a : Last × List ℕ) → length a.1 ≤ until → until ≤ length a.1 + steps → Always (Are until) (all steps n until a)) → (b : Bool) → ltb (length r.1) until ≡ b →
+        Always (Are until) (cond b (bind (some n until (paced r.0 (length r.1)) r.1) (all steps n until)) (done r))
+    go rest true e =
+        let few : length r.1 < until = grind_qf (e) in
+        always-bind (Within (length r.1) until) (Are until) (some n until (paced r.0 (length r.1)) r.1) (all steps n until)
+          (some-within n until (paced r.0 (length r.1)) r.1 few) (λ a h. rest a h.1 (omega (h.0, enough)))
+    go rest false e = let far : until ≤ length r.1 = grind_qf (e) in omega (far, le)
 
 goes : (n : ℕ) (m : Last) (out : List ℕ) → length out ≤ n → Always (Are n) (bytes n m out)
 unfolding bytes
 goes n m out le =
     let left = n - length out in
-    always-after (Are n) (begin m (length out) n) (λ m. all left (length out) (m, out)) (λ m. all-long left (length out) n (m, out) (omega le))
+    always-after (Are n) (begin m (length out) n) (λ m. all left n n (m, out)) (λ m. all-long left n n (m, out) le (omega le))
 
 pub bytes-long : (n : ℕ) (m : Last) (out d : List ℕ) (r : Last × List ℕ) → length out ≤ n → decoded (bytes n m out) d ≡ Some r → length r.1 ≡ n
 bytes-long n m out d r le e = always-decoded (Are n) (bytes n m out) d r (goes n m out le) e

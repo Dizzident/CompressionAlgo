@@ -14,7 +14,17 @@ enum { FD_SUM = 1, FD_PACKED = 2, FD_TEXT = 3 };         // the checksum, the le
 typedef struct { uint32_t sum; int64_t packed, text; } FdStream;
 typedef struct { uint8_t mark[4], kind[FD_LONGEST]; int at, n; int64_t next; } FdRule;     // the numbers begin `at` bytes after the start of the mark
 typedef struct { int64_t at, stream; int rule; } FdHole;
-typedef struct { uint16_t is[FD_RULES][8], other[FD_RULES]; } FdNotes;
+typedef struct { uint16_t is[FD_RULES][8], other[FD_RULES], longer[32]; } FdNotes;
+// How far away another stream is than the one that was expected: how long that number is, by questions that learn, and then its bits below the highest.
+static int64_t fd_jump(FdNotes *m, Coder *c, int64_t next, int64_t w) {
+    const uint64_t u = c->dec ? 0 : zigzag(w - next);
+    int bits = 0;
+    while (bits < 32 && code_p(c, bits < 31 && u >> (bits + 1) != 0, &m->longer[bits], 4)) bits++;
+    must(bits < 32);
+    uint64_t v = 1;
+    for (int b = bits - 1; b >= 0; b--) v = v << 1 | (uint64_t)code(c, (int)(u >> b & 1), 2048);
+    return next + unzigzag(v);
+}
 
 static uint32_t fd_table[8][256];
 static void fd_init(void) {
@@ -144,8 +154,8 @@ static int64_t fd_walk(FdNotes *m, Coder *c, const uint8_t *in, int64_t have, ui
             }
             if (!code_p(c, is > 0, &m->is[r][was], 4)) { was = was << 1 & 7; break; }
             was = (was << 1 & 7) | 1;
-            if (code_p(c, is == 2, &m->other[r], 4)) { int64_t v = 0; for (int b2 = 31; b2 >= 0; b2--) v = v << 1 | code(c, (int)(w >> b2 & 1), 2048); w = v; }
-            must(w < ns && at + 4 * u->n <= n);
+            if (code_p(c, is == 2, &m->other[r], 4)) w = fd_jump(m, c, u->next, w);
+            must(w >= 0 && w < ns && at + 4 * u->n <= n);
             u->next = w + 1;
             hole = at; len = 4 * u->n;
             if (dec) {

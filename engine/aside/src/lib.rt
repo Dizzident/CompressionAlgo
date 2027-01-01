@@ -1,0 +1,157 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What a second list of contexts knows of the past, beside what the first one does: `op_seen` and `op_features` of `prototype/fast/opinion.h`. There are
+//! two such lists, one for texts and one for all else.
+
+use lists::{at16, at64, put16};
+use past::{behind, is_letter, join, more, noted, Looks, Marks, Past};
+
+/// How the lines begin.
+#[derive(Clone, Copy)]
+pub struct Margin {
+    pub earlier: u32, // the word before the last one
+    pub letters: u32, // how long this one is, or else the last one
+    pub left: u32, // how far this line is moved in, and what it begins with
+    pub first: u32,
+    pub left1: u32, // and the line before
+    pub first1: u32,
+    pub begins: bool, // whether there has been nothing else in it
+}
+
+/// What isn't of texts.
+#[derive(Drop, Clone)]
+pub struct Rest {
+    pub full: u32, // the last four bytes that weren't 0
+    pub since: u32, // how many came since the last one
+    pub after: Vec<u16>, // the last two bytes that came after these three
+}
+
+#[derive(Drop, Clone)]
+pub struct Aside {
+    pub margin: Margin,
+    pub marks: Marks,
+    pub steps: Vec<u16>, // the length of the records in each block of 4096 bytes
+    pub rest: Rest,
+}
+
+pub fn fresh(steps: Vec<u16>) -> Aside
+    ensures { result ≡ specs.fresh steps }
+{
+    let step = at16(&steps, 0) as u32;
+    Aside {
+        margin: Margin { earlier: 0, letters: 0, left: 0, first: 0, left1: 0, first1: 0, begins: true },
+        marks: Marks { form: 0, zeros: 0, twice: 0, word: 0, state: 0, step, into: 0 }, steps, rest: Rest { full: 0, since: 0, after: vec![0; 65536] },
+    }
+}
+
+/// Where there is no second list.
+pub fn nothing() -> Aside
+    ensures { result ≡ specs.nothing }
+{
+    Aside {
+        margin: Margin { earlier: 0, letters: 0, left: 0, first: 0, left1: 0, first1: 0, begins: false },
+        marks: Marks { form: 0, zeros: 0, twice: 0, word: 0, state: 0, step: 0, into: 0 }, steps: Vec::new(), rest: Rest { full: 0, since: 0, after: Vec::new() },
+    }
+}
+
+/// Byte b comes, where y is what the first list knew before it.
+fn begun(m: Margin, y: &Past, b: u8) -> Margin
+    ensures { result ≡ specs.begun m y.now b }
+{
+    let letter = is_letter(b);
+    let ends = !letter && y.signs.word > 0;
+    let line = b == 10;
+    let blank = b == 32 || b == 9;
+    Margin {
+        earlier: if ends { y.signs.before } else { m.earlier }, letters: if letter { m.letters.wrapping_add(1) } else if ends { 0 } else { m.letters },
+        left: if line { 0 } else if m.begins && blank { m.left.wrapping_add(1) } else { m.left }, first: if line { 0 } else if m.begins && !blank { b as u32 } else { m.first },
+        left1: if line { m.left } else { m.left1 }, first1: if line { m.first } else { m.first1 }, begins: line || (m.begins && blank),
+    }
+}
+
+/// The place for what came after three bytes.
+fn three(c4: u32) -> usize
+    ensures value { result ≡ specs.three c4 }
+    ensures small { result < 65536 }
+{
+    ((c4 % 16777216).wrapping_mul(0x9E3779B1) / 65536) as usize
+}
+
+/// Byte b comes, which will end the data at `end`, where y is what the first list knew before it.
+pub fn seen(s: &mut Aside, y: &Past, end: usize, b: u8, text: bool)
+    ensures { s.new ≡ specs.seen s.old y.now end b text }
+{
+    s.marks = noted(s.marks, &s.steps, end, b, y.c4 / 16777216);
+    if text {
+        s.margin = begun(s.margin, y, b);
+    } else {
+        let at = three(y.c4);
+        let was = at16(&s.rest.after, at);
+        put16(&mut s.rest.after, at, was % 256 * 256 + b as u16);
+        if b > 0 {
+            s.rest.full = s.rest.full % 16777216 * 256 + b as u32;
+            s.rest.since = 0;
+        } else {
+            s.rest.since = s.rest.since.wrapping_add(1);
+        }
+    }
+}
+
+fn looks_at_text(s: &Aside, y: &Past, buf: &[u8]) -> Looks
+    ensures { result ≡ specs.looks_at_text s.now y.now buf.now }
+{
+    let m = s.margin;
+    let g = y.signs;
+    let field = y.lines.field % 256;
+    let into = (buf.len().saturating_sub(at64(&y.lines.at, y.lines.cur % 2 * 256 + field as usize) as usize) % 4294967296) as u32;
+    let two = at16(&y.after, (y.c4 % 65536) as usize) as u32;
+    let long = if m.letters < 15 { m.letters } else { 15 };
+    Looks {
+        c4: y.c4, c8: y.c8,
+        f: [
+            0x1000000, 0x2000000, g.word.wrapping_add(3), 0x3000000, two + 0x4000000, 0x5000000,
+            join(m.left1.wrapping_mul(256) | m.left, m.first1.wrapping_mul(256) | m.first), join(field * 65536 | into, 6), g.word.wrapping_add(0x8000000),
+            g.marks.wrapping_add(0x9000000), 0xa000000, join(g.word, m.earlier),
+        ],
+        rel: [0; 8], told: 0, field: 0, after0: 0, after1: 0, by1: g.kinds % 256, by2: long * 16 + g.kinds % 16,
+    }
+}
+
+fn looks_at_rest(s: &Aside, y: &Past, buf: &[u8]) -> Looks
+    ensures { result ≡ specs.looks_at_rest s.now y.now buf.now }
+{
+    let m = s.marks;
+    let d = y.beat as usize;
+    let t = y.beat as u32;
+    let l = (y.c4 % 256) as u8;
+    let l2 = (y.c4 / 256 % 256) as u8;
+    let a = behind(buf, m.step as usize);
+    let e = behind(buf, d);
+    let e2 = behind(buf, d * 2);
+    let el = behind(buf, d + 1);
+    let em = behind(buf, d + 2);
+    let less = more(l, el);
+    let both = less + more(l2, em) * 256 + t * 65536 + 0x8000000;
+    let on = ((65536 + e as u32 * 256 + el as u32 + less - if less >= 128 { 256 } else { 0 }) / 256 % 256) as u8;
+    let since = if s.rest.since < 15 { s.rest.since } else { 15 };
+    let twice = m.twice % 65536;
+    let part = (buf.len() % 4) as u32;
+    let place = (m.into | m.step.wrapping_mul(4096)).wrapping_add(0x6000000);
+    let next = at16(&s.rest.after, three(y.c4)) as u32;
+    Looks {
+        c4: y.c4, c8: y.c8,
+        f: [
+            twice + 0x1000000, next + 0x2000000, twice % 256 + t * 256 + 0x3000000, s.rest.full % 65536 + since * 65536 + 0x4000000,
+            e as u32 + e2 as u32 * 256 + t * 65536 + 0x5000000, place, part + 0x7000000, both, twice + 0x9000000, 0xa000000, m.word.wrapping_add(0xb000000), 0xc000000,
+        ],
+        rel: [a, 0, on, 0, 0, a, 0, on], told: 0, field: 0, after0: 0, after1: 0, by1: m.form / 16 % 256, by2: twice % 256,
+    }
+}
+
+/// What the contexts of the second list are made of, for the byte after `buf`.
+pub fn looks(s: &Aside, y: &Past, buf: &[u8], text: bool) -> Looks
+    ensures { result ≡ specs.looks s.now y.now buf.now text }
+{
+    if text { looks_at_text(s, y, buf) } else { looks_at_rest(s, y, buf) }
+}

@@ -6,14 +6,17 @@ use Rattle.choices.specs as choices
 from Rattle.choices.specs.Writing use Path, even-path, open-counted, path-bind, there-and-back, written
 from Rattle.coder64.specs use FULL
 from Rattle.headers.specs use nth, put_word, word
-from Rattle.holes.specs use bad, before, close, closed, counting, fill, fresh, get, hole, leap, long, looked, mark, marked, numbers, one, rule_of, step, steps, stream, walk, walked, wrong
+from Rattle.holes.specs use away, bad, before, close, closed, counting, fill, fresh, get, hole, jump, leap, long, longest, looked, mark, marked, nowhere, numbers, one, rule_of, step, steps, stream, walk, walked, wrong
 from Rattle.holes.types use Rules, Walk
 from Rattle.steps.specs use digits
 from RattleGenerated.Prelude use None, Option, Some, ⊤
 from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
 from native.List use drop, drop-drop, drop_left, length, length-append, length-drop, length-replicate, length-take_of_le, replicate, set, take, take-append-drop, take_left
+from native.Nat use add-zero, div-div-eq-div-mul, pow-succ', zero-add
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- what is taken out
@@ -227,16 +230,81 @@ mark-led r w b =
     let u = counting w c.0 (w.was % 8 * 2 % 8 + cond b 1 0) in
     (u, led-bind (counted (r * 8 + w.was % 8) 4 w.counters) (λ (b : Bool × List ℕ). done (b.0, counting w b.1 (w.was % 8 * 2 % 8 + cond b.0 1 0))) (b, c.0) (b, u) c.1 (led-done {A = Bool × Walk} (b, u) (b, u) refl), (refl, refl, refl, refl, refl))
 
+-- Every number has a highest bit.
+highest : (f z : ℕ) → 1 ≤ z → z < 2 ^ f → (k : ℕ) × (k < f) × (z / 2 ^ k ≡ 1)
+highest zero z some few = absurd (omega (some, few))
+highest (suc f) z some few = go (leb 2 z) refl (λ big more. highest f (z / 2) big more)
+  where
+    go : (b : Bool) → leb 2 z ≡ b → (1 ≤ z / 2 → z / 2 < 2 ^ f → (k : ℕ) × (k < f) × (z / 2 / 2 ^ k ≡ 1)) → (k : ℕ) × (k < suc f) × (z / 2 ^ k ≡ 1)
+    go false e below = (0, omega, let small : z < 2 = (leb-eq-false_iff 2 z).0 e in omega (small, some))
+    go true e below =
+        let big : 2 ≤ z = (leb-eq-true_iff 2 z).0 e in
+        let power : 2 ^ suc f ≡ 2 * 2 ^ f = pow-succ' 2 f in
+        let r = below (omega big) (omega (few, power)) in
+        (suc r.0, omega r.1, ap (λ x. z / x) (pow-succ' 2 r.0) ∙ sym (div-div-eq-div-mul z 2 (2 ^ r.0)) ∙ r.2)
+
+longest-led : (k f j : ℕ) (t : List ℕ) → k < f → (u : List ℕ) × Led (longest f j t) (j + k, u)
+unfolding longest
+longest-led k zero j t few = absurd (omega few)
+longest-led zero (suc f) j t few =
+    let c = counted-led (54 + j) 4 t false in
+    let e : (j, c.0) ≡ (j + 0, c.0) = ap (λ (k : ℕ). (k, c.0)) (sym (add-zero j)) in
+    (c.0, led-bind (counted (54 + j) 4 t) (λ (b : Bool × List ℕ). cond b.0 (longest f (j + 1) b.1) (done (j, b.1))) (false, c.0) (j + 0, c.0) c.1 (led-done {A = ℕ × List ℕ} (j, c.0) (j + 0, c.0) e))
+longest-led (suc k) (suc f) j t few =
+    let c = counted-led (54 + j) 4 t true in
+    let r = longest-led k f (j + 1) c.0 (omega few) in
+    let more : Led (longest f (j + 1) c.0) (j + suc k, r.0) = subst (λ (n : ℕ). Led (longest f (j + 1) c.0) (n, r.0)) omega r.1 in
+    (r.0, led-bind (counted (54 + j) 4 t) (λ (b : Bool × List ℕ). cond b.0 (longest f (j + 1) b.1) (done (j, b.1))) (true, c.0) (j + suc k, r.0) c.1 more)
+
+-- How far away stream v is from the expected one, before it or behind it.
+apart_by : ℕ → ℕ → ℕ
+apart_by next v = cond (ltb v next) (2 * (next - v) - 1) (2 * (v - next))
+
+apart_by-away : (next v : ℕ) → next < 2147483648 → v < 2147483648 → v ≢ next → (1 ≤ apart_by next v) × (apart_by next v < 2 ^ 32) × (away next (apart_by next v) ≡ v)
+unfolding apart_by
+apart_by-away next v near few other = (grind, grind, grind)
+
+jump-led : (next v : ℕ) (t : List ℕ) → next < 2147483648 → v < 2147483648 → v ≢ next → (u : List ℕ) × Led (jump next t) (v, u)
+unfolding jump
+jump-led next v t near few other =
+    let z = apart_by next v in
+    let is = apart_by-away next v near few other in
+    let k = highest 32 z is.0 is.1 in
+    let l = longest-led k.0 32 0 t k.1 in
+    let u = l.0 in
+    let bits : Led (longest 32 0 t) (k.0, u) = subst (λ (n : ℕ). Led (longest 32 0 t) (n, u)) (zero-add k.0) l.1 in
+    let word : Led (even k.0 1) z = (digits z k.0, subst (λ f. Path (even k.0 f) (digits z k.0) z) k.2 (even-path k.0 z)) in
+    let there : (away next z, u) ≡ (v, u) = ap (λ (v : ℕ). (v, u)) is.2 in
+    (u,
+     led-bind (longest 32 0 t) (λ (a : ℕ × List ℕ). cond (leb 32 a.0) (done (nowhere, a.1)) (bind (even a.0 1) (λ v. done (away next v, a.1)))) (k.0, u) (v, u) bits
+       (led-no _ (not-high k.0 k.1) (led-bind (even k.0 1) (λ v. done (away next v, u)) z (v, u) word (led-done {A = ℕ × List ℕ} (away next z, u) (v, u) there))))
+  where
+    not-high : (k : ℕ) → k < 32 → leb 32 k ≡ false
+    not-high k few = (leb-eq-false_iff 32 k).1 few
+
 stream-led : (r v : ℕ) (w : Walk) → v < 2147483647 → (u : Walk) × Led (stream r w) (v, u) × Same w u
 unfolding stream
-stream-led r v w few =
-    let c = counted-led (48 + r) 4 w.counters true in
-    let u = counting w c.0 w.was in
-    let word : Led (even 32 0) v = (digits v 32, subst (λ f. Path (even 32 f) (digits v 32) v) (let e : v / 2 ^ 32 ≡ 0 = omega few in e) (even-path 32 v)) in
-    (u,
-     led-bind (counted (48 + r) 4 w.counters) (λ (b : Bool × List ℕ). cond b.0 (bind (even 32 0) (λ v. done (v, counting w b.1 w.was))) (done (get w.next r, counting w b.1 w.was))) (true, c.0) (v, u) c.1
-       (led-bind (even 32 0) (λ v. done (v, u)) v (v, u) word (led-done {A = ℕ × Walk} (v, u) (v, u) refl)),
-     (refl, refl, refl, refl, refl))
+stream-led r v w few = elim (ℕ_discrete v next) [ yes same ↦ expected same | no other ↦ another other ]
+  where
+    next : ℕ
+    next = get w.next r % 2147483648
+    after : Bool × List ℕ → Tree (ℕ × Walk)
+    after b = cond b.0 (bind (jump next b.1) (λ a. done (a.0, counting w a.1 w.was))) (done (next, counting w b.1 w.was))
+    expected : v ≡ next → (u : Walk) × Led (bind (counted (48 + r) 4 w.counters) after) (v, u) × Same w u
+    expected same =
+        let c = counted-led (48 + r) 4 w.counters false in
+        let u = counting w c.0 w.was in
+        (u, led-bind (counted (48 + r) 4 w.counters) after (false, c.0) (v, u) c.1 (led-done {A = ℕ × Walk} (next, u) (v, u) (ap (λ (v : ℕ). (v, u)) (sym same))),
+         (refl, refl, refl, refl, refl))
+    another : v ≢ next → (u : Walk) × Led (bind (counted (48 + r) 4 w.counters) after) (v, u) × Same w u
+    another other =
+        let c = counted-led (48 + r) 4 w.counters true in
+        let j = jump-led next v c.0 omega (omega few) other in
+        let u = counting w j.0 w.was in
+        (u,
+         led-bind (counted (48 + r) 4 w.counters) after (true, c.0) (v, u) c.1
+           (led-bind (jump next c.0) (λ (a : ℕ × List ℕ). done (a.0, counting w a.1 w.was)) (v, j.0) (v, u) j.1 (led-done {A = ℕ × Walk} (v, u) (v, u) refl)),
+         (refl, refl, refl, refl, refl))
 
 part-is : (a b c : List ℕ) (k m : ℕ) → length a ≡ k → length b ≡ m → drop k (take (k + m) (a ++ (b ++ c))) ≡ b
 part-is a b c k m long wide =

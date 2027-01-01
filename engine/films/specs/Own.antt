@@ -1,0 +1,167 @@
+-- Putting a film's own bytes back: every step of the reader that puts some byte of the data where it stood keeps all that is right already.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.films.specs use Filling, end_of, end_one, ends, fill, part, place_of, plane_of, put_bytes, put_one, shown, spot
+from Rattle.films.specs.Heading use notes_to
+from Rattle.films.specs.Shots use laid_all, laid_one, laid_plane, laid_row
+from Rattle.films.types use Film
+from Rattle.kinds.specs use own, put, sample
+from Rattle.kinds.types use Kind
+from Rattle.lists.specs use get, listed
+from Rattle.lists.specs.Lemmas use get-listed, length-listed, past-end, set-beyond
+from Rattle.sides.specs.Loops use each, each-makes
+from Rattle.strips.specs.Keeping use Samples
+from native.List use drop, drop_left, get_or-append, get_or-set-ne, get_or-set_same, length, length-append, length-set, set, take, take-length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The byte at i is the data's own.
+abbrev pub Right : List ℕ → List ℕ → ℕ → Type 0
+Right d out i = get out i ≡ get d i
+
+-- Nothing that was right is wrong now, and there are as many bytes as before.
+abbrev pub Righter : List ℕ → List ℕ → List ℕ → Type 0
+Righter d a b = (length b ≡ length a) × ((i : ℕ) → Right d a i → Right d b i)
+
+pub righter-same : (d a : List ℕ) → Righter d a a
+righter-same d a = (refl, λ i h. h)
+
+pub righter-then : (d a b c : List ℕ) → Righter d a b → Righter d b c → Righter d a c
+righter-then d a b c p q = (q.0 ∙ p.0, λ i h. q.1 i (p.1 i h))
+
+pub own-byte : (d out : List ℕ) (i v : ℕ) → length out ≡ length d → v ≡ get d i → Righter d out (set out i v) × Right d (set out i v) i
+own-byte d out i v long is =
+    let here : Right d (set out i v) i =
+          elim (let c : (i < length out) ⊎ (length out ≤ i) = omega in c) [
+            | inl inside ↦ get_or-set_same out i v 0 inside ∙ is
+            | inr far ↦ ap (λ l. get l i) (set-beyond out i v far) ∙ past-end out i 0 far ∙ sym (past-end d i 0 (omega (long, far)))
+            ] in
+    ( (length-set out i v, λ j h. elim (let c : (i ≡ j) ⊎ (i ≢ j) = grind in c) [ | inl same ↦ subst (Right d (set out i v)) same here | inr other ↦ get_or-set-ne out i j v 0 other ∙ h ])
+    , here )
+
+-- Many such steps, each of which makes some bytes right.
+pub all-own : (d : List ℕ) (f : ℕ → List ℕ → List ℕ) (Here : ℕ → ℕ → Type 0) (n : ℕ) (out : List ℕ) →
+    ((i : ℕ) (out : List ℕ) → i < n → length out ≡ length d → Righter d out (f i out) × ((j : ℕ) → Here i j → Right d (f i out) j)) → length out ≡ length d →
+    Righter d out (each f n out) × ((i j : ℕ) → i < n → Here i j → Right d (each f n out) j)
+all-own d f Here n out step long =
+    let r = each-makes f (λ x. Righter d out x) (λ i x. (j : ℕ) → Here i j → Right d x j) n out
+          (λ i x lt p. let s = step i x lt (p.0 ∙ long) in (righter-then d out x (f i x) p s.0, s.1)) (λ i k x less lt p h j here. (step k x lt (p.0 ∙ long)).0.1 j (h j here)) (righter-same d out) in
+    (r.0, λ i j lt here. r.1 i lt j here)
+
+-- ---- samples
+
+-- Samples of one byte, or of two, the low one first or the high one.
+abbrev pub Simple : Kind → Type 0
+Simple q = (q ≡ own 1 false 0) ⊎ ((swap : Bool) × (q ≡ own 2 swap 0))
+
+-- Such a sample, taken from the data and put where it was, makes its own bytes right.
+abbrev Put_well : Kind → List ℕ → ℕ → ℕ → List ℕ → Type 0
+Put_well q d from_ i out = let r = put q from_ i (sample q d from_ i) out in Righter d out r × ((b : ℕ) → b < q.deep → Right d r (from_ + i + b))
+
+two-bytes : (d out : List ℕ) (from_ i a b : ℕ) → length out ≡ length d → a ≡ get d (from_ + i) → b ≡ get d (from_ + i + 1) →
+    let r = set (set out (from_ + i) a) (from_ + i + 1) b in Righter d out r × ((b : ℕ) → b < 2 → Right d r (from_ + i + b))
+two-bytes d out from_ i a b long first second =
+    let r = own-byte d out (from_ + i) a long first in
+    let t = own-byte d (set out (from_ + i) a) (from_ + i + 1) b (r.0.0 ∙ long) second in
+    let end_ = set (set out (from_ + i) a) (from_ + i + 1) b in
+    ( righter-then d out (set out (from_ + i) a) end_ r.0 t.0
+    , λ c lt.
+        elim (let e : (c ≡ 0) ⊎ (c ≡ 1) = omega lt in e) [
+          | inl zero_ ↦ subst (Right d end_) (let e : from_ + i ≡ from_ + i + c = omega zero_ in e) (t.0.1 (from_ + i) r.1)
+          | inr one ↦ subst (Right d end_) (let e : from_ + i + 1 ≡ from_ + i + c = omega one in e) t.1
+          ] )
+
+put-own : (q : Kind) (d : List ℕ) (from_ i : ℕ) (out : List ℕ) → Simple q → ((i : ℕ) → get d i < 256) → length out ≡ length d → Put_well q d from_ i out
+unfolding put own sample
+put-own q d from_ i out (inl one) small long =
+    subst (λ q. Put_well q d from_ i out) (sym one)
+      (let r = own-byte d out (from_ + i) (get d (from_ + i) % 256) long (mod-eq_of_lt (small (from_ + i))) in
+        (r.0, λ b lt. subst (Right d (set out (from_ + i) (get d (from_ + i) % 256))) (let e : from_ + i ≡ from_ + i + b = omega lt in e) r.1))
+put-own q d from_ i out (inr (true, two)) small long =
+    let a = get d (from_ + i) in
+    let b = get d (from_ + i + 1) in
+    subst (λ q. Put_well q d from_ i out) (sym two) (two-bytes d out from_ i _ _ long (omega (small (from_ + i), small (from_ + i + 1))) (omega (small (from_ + i), small (from_ + i + 1))))
+put-own q d from_ i out (inr (false, two)) small long =
+    subst (λ q. Put_well q d from_ i out) (sym two) (two-bytes d out from_ i _ _ long (omega (small (from_ + i), small (from_ + i + 1))) (omega (small (from_ + i), small (from_ + i + 1))))
+
+-- The samples of a frame that begins at from_, as they are read from its bytes.
+unfoldable pub samples_in : Film → List ℕ → ℕ → Samples
+samples_in f d from_ k y x = sample f.kind d from_ (spot (place_of f.places k) y x)
+
+mod _ (f : Film) (d : List ℕ) (from_ : ℕ) (kind : Simple f.kind) (none : (k s : ℕ) → shown f.tables k s ≡ s) (small : (i : ℕ) → get d i < 256) where
+  one-laid : (k y x : ℕ) (out : List ℕ) → laid_one f k (samples_in f d from_) from_ y x out ≡ put f.kind from_ (spot (place_of f.places k) y x) (sample f.kind d from_ (spot (place_of f.places k) y x)) out
+  unfolding laid_one samples_in
+  one-laid k y x out = ap (λ v. put f.kind from_ (spot (place_of f.places k) y x) v out) (none k (sample f.kind d from_ (spot (place_of f.places k) y x)))
+
+  -- All bytes of the frame that are samples are right then.
+  pub laid-own : (out : List ℕ) → length out ≡ length d →
+      let r = laid_all f (samples_in f d from_) from_ out in
+      Righter d out r
+        × ((k y x b : ℕ) → k < f.sizes.count → y < (plane_of f.sizes k).high → x < (plane_of f.sizes k).wide → b < f.kind.deep → Right d r (from_ + spot (place_of f.places k) y x + b))
+  unfolding laid_all laid_plane laid_row
+  laid-own out long =
+      let at : ℕ → ℕ → ℕ → ℕ = λ k y x. from_ + spot (place_of f.places k) y x in
+      let v = samples_in f d from_ in
+      let row = λ (k y : ℕ) (out : List ℕ) (long : length out ≡ length d).
+            all-own d (laid_one f k v from_ y) (λ x j. (b : ℕ) × (b < f.kind.deep) × (j ≡ at k y x + b)) (plane_of f.sizes k).wide out
+              (λ x out lt long.
+                let r = put-own f.kind d from_ (spot (place_of f.places k) y x) out kind small long in
+                (subst (Righter d out) (sym (one-laid k y x out)) r.0, λ j h. subst (Right d (laid_one f k v from_ y x out)) (sym h.2) (subst (λ o. Right d o (at k y x + h.0)) (sym (one-laid k y x out)) (r.1 h.0 h.1))))
+              long in
+      let plane = λ (k : ℕ) (out : List ℕ) (long : length out ≡ length d).
+            all-own d (laid_row f k v from_) (λ y j. (x : ℕ) × (b : ℕ) × (x < (plane_of f.sizes k).wide) × (b < f.kind.deep) × (j ≡ at k y x + b)) (plane_of f.sizes k).high out
+              (λ y out lt long. let r = row k y out long in (r.0, λ j h. r.1 h.0 j h.2 (h.1, h.3, h.4))) long in
+      let r = all-own d (laid_plane f v from_)
+            (λ k j. (y : ℕ) × (x : ℕ) × (b : ℕ) × (y < (plane_of f.sizes k).high) × (x < (plane_of f.sizes k).wide) × (b < f.kind.deep) × (j ≡ at k y x + b)) f.sizes.count out
+            (λ k out lt long. let r = plane k out long in (r.0, λ j h. r.1 h.0 j h.3 (h.1, h.2, h.4, h.5, h.6))) long in
+      (r.0, λ k y x b lk ly lx lb. r.1 k (at k y x + b) lk (y, x, b, ly, lx, lb, refl))
+
+-- ---- bytes that lie between samples
+
+-- So many bytes of d from i on.
+unfoldable pub bytes_at : List ℕ → ℕ → ℕ → List ℕ
+bytes_at d i many = listed (λ j. get d (i + j)) many
+
+-- What is filled in from such bytes is right, and they are gone from the list.
+pub filled-own : (d : List ℕ) (at many : ℕ) (tail out : List ℕ) → length out ≡ length d →
+    (o : List ℕ) × (fill at many (bytes_at d at many ++ tail, out) ≡ (tail, o)) × Righter d out o × ((j : ℕ) → j < many → Right d o (at + j))
+unfolding fill bytes_at part put_bytes put_one
+filled-own d at many tail out long =
+    let b = listed (λ j. get d (at + j)) many in
+    let l = b ++ tail in
+    let size : length b ≡ many = length-listed (λ j. get d (at + j)) many in
+    let left : take (length l - many) (drop many l) ≡ tail =
+          ap (λ m. take (length l - m) (drop m l)) (sym size) ∙ ap (take (length l - length b)) (drop_left b tail) ∙ ap (λ m. take m tail) (let e : length l - length b ≡ length tail = omega (length-append b tail) in e) ∙ take-length tail in
+    let r = all-own d (put_one l at) (λ i j. j ≡ at + i) many out
+          (λ i out lt long.
+            let s = own-byte d out (at + i) (get l i) long (get_or-append b tail 0 i (omega (size, lt)) ∙ get-listed (λ j. get d (at + j)) 0 many i lt) in (s.0, λ j is. subst (Right d (put_one l at i out)) (sym is) s.1)) long in
+    (put_bytes l at many out, ap (λ t. (t, put_bytes l at many out)) left, r.0, λ j lt. r.1 j (at + j) lt refl)
+
+-- Steps that each take their own bytes from the front of a list.
+pub steps-take : {S : Type 0} (d : List ℕ) (join : List ℕ → List ℕ → S) (f : ℕ → S → S) (note : ℕ → List ℕ) (Here : ℕ → ℕ → Type 0) (m : ℕ) →
+    ((i : ℕ) (tail out : List ℕ) → i < m → length out ≡ length d → (o : List ℕ) × (f i (join (note i ++ tail) out) ≡ join tail o) × Righter d out o × ((j : ℕ) → Here i j → Right d o j)) → (tail out : List ℕ) →
+    length out ≡ length d → (o : List ℕ) × (each f m (join (notes_to note m ++ tail) out) ≡ join tail o) × Righter d out o × ((i j : ℕ) → i < m → Here i j → Right d o j)
+unfolding each notes_to
+steps-take d join f note Here zero step tail out long = (out, refl, righter-same d out, λ i j lt. absurd (omega lt))
+steps-take d join f note Here (suc m) step tail out long =
+    let r = steps-take d join f note Here m (λ i tail out lt long. step i tail out (omega lt) long) (note m ++ tail) out long in
+    let s = step m tail r.0 omega (r.2.0 ∙ long) in
+    ( s.0, ap (λ l. each f (suc m) (join l out)) (append_assoc (notes_to note m) (note m) tail) ∙ ap (f m) r.1 ∙ s.1, righter-then d out r.0 s.0 r.2 s.2
+    , λ i j lt here. elim (let c : (i < m) ⊎ (i ≡ m) = omega lt in c) [ | inl less ↦ s.2.1 j (r.3 i j less here) | inr same ↦ s.3 j (subst (λ i. Here i j) same here) ] )
+
+-- The bytes at the ends of a frame's rows.
+unfoldable pub end_bytes : Film → List ℕ → ℕ → ℕ → List ℕ
+end_bytes f d t y = bytes_at d (get f.order.starts t + end_of (place_of f.places 0) f.spare y) f.spare
+
+pub ends-own : (f : Film) (d : List ℕ) (t : ℕ) (tail out : List ℕ) → length out ≡ length d →
+    (o : List ℕ) × (ends f t (notes_to (end_bytes f d t) (plane_of f.sizes 0).high ++ tail, out) ≡ (tail, o)) × Righter d out o
+      × ((y j : ℕ) → y < (plane_of f.sizes 0).high → j < f.spare → Right d o (get f.order.starts t + end_of (place_of f.places 0) f.spare y + j))
+unfolding ends end_one end_bytes
+ends-own f d t tail out long =
+    let at : ℕ → ℕ = λ y. get f.order.starts t + end_of (place_of f.places 0) f.spare y in
+    let r = steps-take {S = Filling} d (λ l o. (l, o)) (end_one f t) (end_bytes f d t) (λ y j. (i : ℕ) × (i < f.spare) × (j ≡ at y + i)) (plane_of f.sizes 0).high
+          (λ y tail out lt long. let r = filled-own d (at y) f.spare tail out long in (r.0, r.1, r.2, λ j h. subst (Right d r.0) (sym h.2) (r.3 h.0 h.1))) tail out long in
+    (r.0, r.1, r.2, λ y j ly lj. r.3 y (at y + j) ly (j, lj, refl))

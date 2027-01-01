@@ -1,0 +1,144 @@
+-- That the sizes which a film's notes give are such as the frames need, and where copied units come from, said of the samples alone.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.films.specs use behind, plane, sizes_of
+from Rattle.lists.specs use get, geti
+from Rattle.sides.types use Plane, Side, Sizes
+from Rattle.strips.specs use cell, column, column_of, last_column, long, plane_of, quarters, row_of, u32
+from Rattle.strips.specs.Copying use Alike, long-some, source
+from Rattle.strips.specs.Framing use Moved
+from Rattle.strips.specs.Keeping use In, Right_at, Samples, Shaped
+from Rattle.strips.specs.Marking use either-of
+from Rattle.strips.types use Frame
+from RattleGenerated.Prelude use pos, ℤ, ◌+ℤ◌
+from RattleIntegers.Integer use floor_div
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the sizes
+
+pub four-cases : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → (k : ℕ) → k < 4 → P k
+four-cases P a b c d zero lt = a
+four-cases P a b c d (suc zero) lt = b
+four-cases P a b c d (suc (suc zero)) lt = c
+four-cases P a b c d (suc (suc (suc zero))) lt = d
+four-cases P a b c d (suc (suc (suc (suc k)))) lt = absurd (omega lt)
+
+-- What one plane has to be, whichever it is.
+abbrev Good_plane : ℕ → ℕ → Plane → Type 0
+Good_plane across down p = ((0 < p.wide) × (p.wide ≤ 65536) × (p.wide ≤ across * long p.half) × (p.wide + 128 ≤ p.row * 32)) × (0 < p.high) × (p.high ≤ down * long p.low)
+
+plane-good : (wide high half low from_ : ℕ) → 0 < wide → wide ≤ 65536 → 0 < high → Good_plane ((wide + 15) / 16) ((high + 15) / 16) (plane wide high half low from_)
+unfolding plane long
+plane-good wide high half low from_ some few some2 =
+    let w = either-of (ltb 0 half) (λ c. let w = cond c ((wide + 1) / 2) wide in (0 < w) × (w ≤ 65536) × (w ≤ (wide + 15) / 16 * cond c 8 16) × (w + 128 ≤ (w + 159) / 32 * 32))
+          (omega some, omega few, omega, omega) (some, few, omega, omega) in
+    let h = either-of (ltb 0 low) (λ c. let h = cond c ((high + 1) / 2) high in (0 < h) × (h ≤ (high + 15) / 16 * cond c 8 16)) (omega some2, omega) (some2, omega) in
+    (w, h.0, h.1)
+
+after-all : (f b : ℕ → ℕ) → ((k : ℕ) → k < 3 → b k ≡ f (suc k)) → ((k : ℕ) → f k ≤ b k) → (j k : ℕ) → j < k → k < 4 → b j ≤ f k
+after-all f b next up j zero lt less = absurd (omega lt)
+after-all f b next up j (suc k) lt less =
+    elim (let c : (j < k) ⊎ (j ≡ k) = omega lt in c) [
+      | inl far ↦ omega (after-all f b next up j k far (omega less), up k, next k (omega less))
+      | inr same ↦ subst (λ j. b j ≤ f (suc k)) (sym same) (omega (next k (omega less)))
+      ]
+
+next-from : (count bits wide high half low k : ℕ) → k < 3 → behind (plane_of (sizes_of count bits wide high half low) k) ≡ (plane_of (sizes_of count bits wide high half low) (suc k)).from
+unfolding sizes_of plane_of plane
+next-from count bits wide high half low zero lt = refl
+next-from count bits wide high half low (suc zero) lt = refl
+next-from count bits wide high half low (suc (suc zero)) lt = refl
+next-from count bits wide high half low (suc (suc (suc k))) lt = absurd (omega lt)
+
+two-parts : (count bits wide high half low : ℕ) → (count ≡ 3) ⊎ (low ≡ 0) → (k : ℕ) → k < 4 → k < count →
+    let z = sizes_of count bits wide high half low in
+    (((z.two && ltb 0 k) ≡ false) × (long (plane_of z k).low ≡ 16))
+      ⊎ (((z.two && ltb 0 k) ≡ true) × (long (plane_of z k).low ≡ 8) × ((k ≡ 1) ⊎ (k ≡ 2)) × (count ≡ 3) × Alike (plane_of z 2) (plane_of z 1))
+unfolding sizes_of plane_of plane long
+two-parts count bits wide high half low kind zero few lt = inl (and-no (eqb count 3 && ltb 0 low), refl)
+  where
+    and-no : (c : Bool) → (c && false) ≡ false
+    and-no true = refl
+    and-no false = refl
+two-parts count bits wide high half low kind (suc k) few lt = go (ltb 0 low) refl
+  where
+    z : Sizes
+    z = sizes_of count bits wide high half low
+    same : (plane_of z (suc k)).low ≡ low
+    same = four-cases (λ k. 0 < k → (plane_of z k).low ≡ low) (λ e. absurd (omega e)) (λ _. refl) (λ _. refl) (λ _. refl) (suc k) few omega
+    go : (c : Bool) → ltb 0 low ≡ c →
+        (((z.two && ltb 0 (suc k)) ≡ false) × (long (plane_of z (suc k)).low ≡ 16))
+          ⊎ (((z.two && ltb 0 (suc k)) ≡ true) × (long (plane_of z (suc k)).low ≡ 8) × ((suc k ≡ 1) ⊎ (suc k ≡ 2)) × (count ≡ 3) × Alike (plane_of z 2) (plane_of z 1))
+    go true e =
+        let three : count ≡ 3 = elim kind [ | inl c ↦ c | inr none ↦ absurd (omega (none, (ltb-eq-true_iff _ _).0 e)) ] in
+        inr (grind (e, three), ap long same ∙ ap (λ c. cond c 8 16) e, omega (lt, three), three, (refl, refl, refl, refl))
+    go false e = inl (grind (e), ap long same ∙ ap (λ c. cond c 8 16) e)
+
+pub sizes-shaped : (count bits wide high half low : ℕ) → count ≤ 4 → bits ≤ 14 → 0 < wide → wide ≤ 65536 → 0 < high → high ≤ 65536 → (count ≡ 3) ⊎ (low ≡ 0) → Shaped (sizes_of count bits wide high half low)
+unfolding sizes_of plane_of
+sizes-shaped count bits wide high half low few fine some much some2 much2 kind =
+    let z = sizes_of count bits wide high half low in
+    let across = (wide + 15) / 16 in
+    let down = (high + 15) / 16 in
+    let good : (k : ℕ) → k < 4 → Good_plane across down (plane_of z k) = four-cases (λ k. Good_plane across down (plane_of z k)) (plane-good wide high 0 0 _ some much some2)
+          (plane-good wide high half low _ some much some2) (plane-good wide high half low _ some much some2) (plane-good wide high half low _ some much some2) in
+    record {
+      few = few;
+      bits = fine;
+      down = omega much2;
+      wide = λ k lt. (good k (omega (lt, few))).0;
+      high = λ k lt. ((good k (omega (lt, few))).1, (good k (omega (lt, few))).2);
+      after = λ j k lt less. after-all (λ k. (plane_of z k).from) (λ k. behind (plane_of z k)) (next-from count bits wide high half low) (λ k. omega) j k lt (omega (less, few));
+      parts = λ k lt. two-parts count bits wide high half low kind k (omega (lt, few)) lt;
+    }
+
+-- ---- units that are copied
+
+-- Where the samples of a copied unit come from: those of the frame before, moved as the unit was. The packer copies a unit only if these are its samples.
+pub moved_from : Sizes → Side → Samples → ℕ → ℕ → ℕ → ℕ
+moved_from z f u k y x =
+    let p = plane_of z k in
+    let row = y / long p.low in
+    let unit = x / long p.half in
+    let at = row * z.across + unit in
+    let x0 = column_of ((pos (unit * long p.half) +ℤ floor_div (quarters (geti f.right at) p.half) 4) +ℤ pos 64) 0 (last_column p) in
+    let y0 = pos (row * long p.low) +ℤ floor_div (quarters (geti f.down at) p.low) 4 in
+    u k (row_of p (y0 +ℤ pos (y % long p.low))) (column (x0 + x % long p.half) p.wide)
+
+row-in : (p : Plane) (y : ℤ) → 0 < p.high → row_of p y < p.high
+unfolding row_of
+row-in p y some = grind_qf only (some)
+
+column-in : (x : ℤ) (most : ℕ) → column_of x 0 most ≤ most
+unfolding column_of
+column-in x most = grind_qf
+
+last-is : (p : Plane) → p.wide ≤ 65536 → last_column p ≡ p.wide + 128 - long p.half
+unfolding last_column
+last-is p few = ap (λ m. m - long p.half) (omega few)
+
+long-few : (half : ℕ) → long half ≤ 16
+unfolding long
+long-few half = either-of (ltb 0 half) (λ c. cond c 8 16 ≤ 16) omega omega
+
+pub moved-there : (z : Sizes) (was : Frame) (f : Side) (u v : Samples) → Shaped z → ((k y x : ℕ) → In z u k y x → Right_at z u was k y x) →
+    ((k y x : ℕ) → k < z.count → y < (plane_of z k).high → x < (plane_of z k).wide → 0 < get f.copy (y / long (plane_of z k).low * z.across + x / long (plane_of z k).half) → moved_from z f u k y x ≡ v k y x) →
+    Moved z was f v
+unfolding moved_from source
+moved-there z was f u v s right well k y x lk ly lx copy =
+    let p = plane_of z k in
+    let row = y / long p.low in
+    let unit = x / long p.half in
+    let at = row * z.across + unit in
+    let x0 = column_of ((pos (unit * long p.half) +ℤ floor_div (quarters (geti f.right at) p.half) 4) +ℤ pos 64) 0 (last_column p) in
+    let y2 = row_of p ((pos (row * long p.low) +ℤ floor_div (quarters (geti f.down at) p.low) 4) +ℤ pos (y % long p.low)) in
+    let i = x % long p.half in
+    let w = s.wide k lk in
+    let few : x0 + i < p.wide + 128 = omega (column-in ((pos (unit * long p.half) +ℤ floor_div (quarters (geti f.right at) p.half) 4) +ℤ pos 64) (last_column p), last-is p w.1, long-few p.half, mod-lt x (long-some p.half)) in
+    let same : u32 (x0 + i) ≡ x0 + i = mod-eq_of_lt (omega (few, w.1)) in
+    ap (λ m. get was.samples (cell p y2 m)) same ∙ right k y2 (x0 + i) (lk, row-in p ((pos (row * long p.low) +ℤ floor_div (quarters (geti f.down at) p.low) 4) +ℤ pos (y % long p.low)) (s.high k lk).0, omega (few, w.3))
+      ∙ well k y x lk ly lx copy

@@ -1,13 +1,14 @@
 -- Loops as functions: what a state is after i steps, and what a stream makes of steps that read, each of which may say no.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from Rattle.choices.specs use Tree, bind, done, place, walk
 from Rattle.choices.specs.Reading use Got, if-not, on, still, then
 from Rattle.choices.types use Source
 from std.Bool use Bool, cond, false, true
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub each : {S : Type 0} → (ℕ → S → S) → ℕ → S → S
+unfoldable pub each : {S : Type 0} → (ℕ → S → S) → ℕ → S → S
 each f zero s = s
 each f (suc i) s = f i (each f i s)
 
@@ -20,7 +21,7 @@ unfolding each
 each-next f i k s0 s t e step next = step ∙ ap (f i) e ∙ ap (λ k. each f k s0) (sym next)
 
 -- n steps, from step i on, as long as each says yes.
-pub going : {S : Type 0} → (ℕ → S → Tree (Bool × S)) → (n : ℕ) → ℕ → S → Tree (Bool × S)
+unfoldable pub going : {S : Type 0} → (ℕ → S → Tree (Bool × S)) → (n : ℕ) → ℕ → S → Tree (Bool × S)
 going f zero i s = done (true, s)
 going f (suc n) i s = bind (f i s) (λ r. cond r.0 (going f n (suc i) r.1) (done (false, r.1)))
 
@@ -41,3 +42,25 @@ pub going-ends : {S : Type 0} (f : ℕ → S → Tree (Bool × S)) (n i : ℕ) (
 unfolding going
 going-ends f zero i s t s0 s1 left same e = still same (ap (λ s. (true, s)) e)
 going-ends f (suc n) i s t s0 s1 left same e = absurd (cc left)
+
+-- What each step keeps, all of them keep.
+pub each-keeps : {S : Type 0} (f : ℕ → S → S) (P : S → Type 0) (n : ℕ) (s : S) → ((i : ℕ) (s : S) → i < n → P s → P (f i s)) → P s → P (each f n s)
+unfolding each
+each-keeps f P zero s h p = p
+each-keeps f P (suc n) s h p = h n (each f n s) omega (each-keeps f P n s (λ i s lt. h i s (omega lt)) p)
+
+-- If step i makes P i so, and no other step undoes that, then all of them are so in the end. `Fit` is what every step needs and keeps.
+pub each-makes : {S : Type 0} (f : ℕ → S → S) (Fit : S → Type 0) (P : ℕ → S → Type 0) (n : ℕ) (s : S) → ((i : ℕ) (s : S) → i < n → Fit s → Fit (f i s) × P i (f i s)) →
+    ((i j : ℕ) (s : S) → i < j → j < n → Fit s → P i s → P i (f j s)) → Fit s → Fit (each f n s) × ((i : ℕ) → i < n → P i (each f n s))
+unfolding each
+each-makes f Fit P zero s make stay fit = (fit, λ i lt. absurd (omega lt))
+each-makes f Fit P (suc n) s make stay fit =
+    let before = each-makes f Fit P n s (λ i s lt. make i s (omega lt)) (λ i j s lt lt2. stay i j s lt (omega lt2)) fit in
+    let now = make n (each f n s) omega before.0 in
+    ( now.0
+    , λ i lt.
+        let cases : (i < n) ⊎ (i ≡ n) = omega lt in
+        elim cases [
+          | inl less ↦ stay i n (each f n s) less omega before.0 (before.1 i less)
+          | inr same ↦ subst (λ i. P i (f n (each f n s))) (sym same) now.1
+          ] )

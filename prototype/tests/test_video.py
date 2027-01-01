@@ -7,6 +7,7 @@ import os
 import struct
 import subprocess
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -55,6 +56,37 @@ def plain(tmp_path_factory):
     return make("half_as_wide", "-march=x86-64-v3"), make("no_vectors", "-march=x86-64-v3", "-DVK_PLAIN")
 
 
+@pytest.fixture(scope="session")
+def checked(tmp_path_factory):
+    """Whatever is made in a quick way while restoring is made by the plain code too. If they differ, there is an error."""
+    return build(tmp_path_factory.mktemp("checked_video") / "fast", "-march=native", "-DVF_SMALL_WHOLE=131072", "-DV_CHECK")
+
+
+def test_a_film_comes_back_at_any_limit_of_memory(tmp_path):
+    """The packer has to refuse whatever the restorer wouldn't be allowed the memory for. It didn't count the tables of a film whose samples take few of the 256 values, which are 330 KB. So close to the limit
+    it wrote an archive that nobody could restore. The proof that films come back found that. Here a film of 2.3 MB is packed at 90 limits, from what is far too little on."""
+    limited = build(tmp_path / "limited", "-march=native", "-DHOLD_ROOM=(atoll(getenv(\"ROOM\")))", "-DFILE_BLOCK=1048576", "-DFILM_BLOCK=2097152")
+    g = np.random.default_rng(5)
+    down, across = np.mgrid[0:240, 0:320].astype(np.float32)
+    frames = []
+    for t in range(10):
+        x, y = across + 3 * t, down + t
+        light = np.sin(x / 31 + y / 43) + np.sin(x / 17 - y / 29) * 0.5 + np.sin(x * y / 9000) * 0.4
+        color = np.stack([light * 0.22 * much + 0.5 + g.normal(0, 0.008, light.shape) for much in (1, 0.9, 0.8)], -1)
+        frames.append(np.rint(np.clip(np.rint(color * 60), 0, 60) * 255 / 60).astype(np.uint8).tobytes())
+    data = b"".join(frames)
+    (tmp_path / "in").write_bytes(data)
+
+    def at(room):
+        env, packed, back = dict(os.environ, ROOM=str(room), OMP_NUM_THREADS="2"), tmp_path / f"{room}.packed", tmp_path / f"{room}.back"
+        if subprocess.run([limited, "c", tmp_path / "in", packed], env=env, capture_output=True).returncode: return "refused"
+        r = subprocess.run([limited, "d", packed, back], env=env, capture_output=True)
+        return "back" if not r.returncode and back.read_bytes() == data else f"lost with {room}: {r.stderr[-90:]}"
+
+    with ThreadPoolExecutor(4) as pool: ends = list(pool.map(at, range(-18_400_000, -9_400_000, 100_000)))
+    assert set(ends) == {"refused", "back"}, sorted(set(ends))
+
+
 def scene(frames: int, w: int, h: int, bits: int = 8, grain: float = 1.0, seed: int = 1):
     """The planes of each frame, all of full size: noise as in nature, where large things have more contrast than small ones, some boxes on it, and it moves."""
     g = np.random.default_rng(seed)
@@ -74,6 +106,32 @@ def scene(frames: int, w: int, h: int, bits: int = 8, grain: float = 1.0, seed: 
     return out
 
 
+def stretched(film, w: int, h: int, nx: int, ny: int) -> list:
+    """A film that was made larger on its way, as cameras and broadcasters do it: from nx - 1 columns to nx, and from ny - 1 rows to ny, each sample as the mean of the two that are nearest, by how near they are.
+    So there are samples of nx x ny kinds in turn. Some are as they were, and others smoother."""
+    way = lambda n, many: (np.arange(n) * max(many - 1, 1) // many, (np.arange(n) * max(many - 1, 1) % many / many))
+    (y, down), (x, across) = way(h, ny), way(w, nx)
+    out = []
+    for f in film:
+        planes = []
+        for p in f:
+            q = p.astype(float)
+            q = q[y] * (1 - down)[:, None] + q[np.minimum(y + 1, h - 1)] * down[:, None]
+            planes.append(np.round(q[:, x] * (1 - across) + q[:, np.minimum(x + 1, w - 1)] * across).astype(p.dtype))
+        out.append(planes)
+    return out
+
+
+def with_a_patch(film) -> list:
+    """After the third frame only a part of it changes. Those are few samples, which are coded in one state. But it's so wide that all lines of a band are in it at once, each 4 samples behind the one above."""
+    out = film[:3]
+    for f in film[3:]:
+        now = [p.copy() for p in out[-1]]
+        for p, q in zip(now, f): p[32:128, 16:240] = q[32:128, 16:240]
+        out.append(now)
+    return out
+
+
 def mosaic(planes) -> np.ndarray:
     """What the sensor of a camera sees: one color at each place of a cell of 2 x 2, and the first plane at two of them."""
     y, u, v = planes
@@ -87,6 +145,26 @@ def seen(frames: int, w: int, h: int, bits: int) -> list:
     return scene(2 * frames, w, h, bits)[::2]
 
 
+def by_a_camera(film, form: str) -> list:
+    """The same film as a camera makes it in full color: the sensor saw one of them at each place, and the others there are means of the neighbors that saw them. Red, green and blue, or for the forms with fewer
+    columns of color what these give together, and by how much two of them differ from it."""
+    def around(p):
+        p = np.pad(p, 1, mode="reflect")
+        rows = p[:-2] + 2 * p[1:-1] + p[2:]
+        return rows[:, :-2] + 2 * rows[:, 1:-1] + rows[:, 2:]
+    half, out = 1 << int(max(p.max() for f in film for p in f)).bit_length() - 1, []        # 128 with 8 bits, 512 with 10
+    for f in film:
+        m = mosaic(f).astype(int)
+        y, x = np.indices(m.shape) % 2
+        red, green, blue = (np.where(at, m, (around(m * at) + around(at) // 2) // around(at)) for at in (y & x, y ^ x, 1 - (y | x)))
+        planes = [red, green, blue]
+        if form in ("422", "nv16", "uyvy", "yuyv", "v210"):
+            light = (2 * red + 5 * green + blue + 4) // 8
+            planes = [light] + [(c + np.pad(c, ((0, 0), (0, 1)), mode="edge")[:, 1:] + 1) // 2 for c in (half + (blue - light) // 2, half + (red - light) // 2)]
+        out.append([p.astype(f[0].dtype) for p in planes])
+    return out
+
+
 def lay(planes, form: str) -> bytes:
     """A frame as files hold it."""
     y, u, v = planes
@@ -94,7 +172,7 @@ def lay(planes, form: str) -> bytes:
     if form == "gray": return y.tobytes()
     if form == "mosaic": return mosaic(planes).tobytes()
     if form[:5] == "tight": return forge.without_gaps(mosaic(planes), *map(int, form.split()[1:]))
-    if form == "444": return y.tobytes() + u.tobytes() + v.tobytes()
+    if form in ("444", "gbrp"): return y.tobytes() + u.tobytes() + v.tobytes()
     if form == "422": return y.tobytes() + u[:, ::2].tobytes() + v[:, ::2].tobytes()
     if form == "420": return y.tobytes() + u[::2, ::2].tobytes() + v[::2, ::2].tobytes()
     if form == "nv12": return y.tobytes() + np.stack([u[::2, ::2], v[::2, ::2]], 2).tobytes()
@@ -157,6 +235,21 @@ def found(packed: bytes) -> tuple[int, int, int, int]:
 
 
 def frames_of(packed: bytes) -> int: return found(packed)[3]
+
+
+def cells_of(packed: bytes):
+    """The film that colors were made from: how many pixels share a sample of its other two planes, across and down, the size of the picture, and the number of frames. None if the colors are packed as they are."""
+    assert path(packed) == VIDEO
+    at = 4
+    while packed[at] & 128: at += 1
+    planes, at = number(packed, at + 6)
+    if planes != 5: return None
+    fewer, at = number(packed, at)
+    alpha, at = number(packed, at)
+    w, at = number(packed, at)
+    h, at = number(packed, at)
+    for _ in range(4 + (4 if alpha else 3) + 5): _, at = number(packed, at)      # the length of a frame, what is left of a row, its length, that of a pixel; where the colors are; the sizes of the tables
+    return 1 + (fewer >> 1), 1 + (fewer & 1), w, h, number(packed, at)[0]
 
 
 @pytest.mark.parametrize("form", FORMS)
@@ -232,6 +325,29 @@ def test_samples_without_gaps(fast, tmp_path, bits, order):
         assert len(packed) < 1.01 * len(same) + 600
 
 
+@pytest.mark.parametrize("form,bits,order,w,h,frames", [("mosaic", 12, 0, 320, 176, 5), ("mosaic", 10, 5, 320, 176, 6), ("uyvy", 10, 3, 320, 176, 3), ("uyvy", 12, 1, 160, 96, 9), ("bgr", 14, 1, 160, 96, 6), ("gray", 12, 4, 160, 96, 9)])
+def test_short_films_without_gaps(fast, tmp_path, form, bits, order, w, h, frames):
+    """A few frames, or many small ones: less data than these were looked for in once (four times VF_SMALL_WHOLE)."""
+    film = (seen if form == "mosaic" else scene)(frames, w, h, bits)
+    whole = [np.frombuffer(lay(f, form), "<u2") for f in film]
+    data = b"".join(b"mark" + forge.without_gaps(x, bits, order) for x in whole)
+    assert 1 << 17 < len(data) < 1 << 19
+    same, packed = there_and_back(fast, tmp_path, b"".join(b"mark" + x.tobytes() for x in whole)), there_and_back(fast, tmp_path, data)
+    assert frames_of(packed) == frames
+    assert len(packed) < 1.01 * len(same) + 600
+
+
+@pytest.mark.parametrize("form,order", [("420", "<u2"), ("gray", ">u2"), ("bgr", "<u2")])
+def test_short_films_that_use_all_sixteen_bits(fast, tmp_path, form, order):
+    """The same for samples whose lowest bits are noise."""
+    film = scene({"420": 4, "gray": 6, "bgr": 3}[form], 160 if form == "bgr" else 256, 144, 16)       # (a single plane tells less than three)
+    data = b"".join(b"mark" + np.frombuffer(lay(f, form), "<u2").astype(order).tobytes() for f in film)
+    assert 1 << 17 < len(data) < 1 << 19
+    less, packed = there_and_back(fast, tmp_path, b"".join(b"mark" + lay([p >> 2 for p in f], form) for f in film)), there_and_back(fast, tmp_path, data)
+    assert frames_of(packed) == len(film)
+    assert len(packed) < 1.02 * len(less) + len(data) // 8 + 600
+
+
 @pytest.mark.parametrize("form,bits,order", [("mosaic", 12, 0), ("mosaic", 10, 5), ("uyvy", 10, 3), ("bgr", 14, 1)])
 def test_samples_without_gaps_in_a_large_file(tight, tmp_path, form, bits, order):
     """They have to be found before the file is cut into blocks. Those of other files are too short for a frame of 4K."""
@@ -241,11 +357,17 @@ def test_samples_without_gaps_in_a_large_file(tight, tmp_path, form, bits, order
 
 
 @pytest.mark.parametrize("bits", [8, 10, 12, 16])
-def test_one_color_at_each_place(fast, tmp_path, bits):
-    """Neighbors in such a picture aren't alike, but those at the corners and two farther on are. It's one plane, and not two or four."""
+def test_one_color_at_each_place(switched, tmp_path, monkeypatch, bits):
+    """Neighbors in such a picture aren't alike, but those at the corners and two farther on are. It's one plane, and not two or four. Only then it's tried if one for each place of a cell takes less."""
     film = seen(14, 320, 176, bits)
     for between in (b"", b"00dc" + bytes(4)):
-        assert found(there_and_back(fast, tmp_path, b"".join(between + lay(f, "mosaic") for f in film))) == (1, 320, 176, len(film))
+        data = b"".join(between + lay(f, "mosaic") for f in film)
+        monkeypatch.setenv("FOUR", "0")
+        one = there_and_back(switched, tmp_path, data)
+        assert found(one) == (1, 320, 176, len(film))
+        monkeypatch.delenv("FOUR")
+        best = there_and_back(switched, tmp_path, data)
+        assert found(best) in ((1, 320, 176, len(film)), (4, 160, 88, len(film))) and len(best) <= len(one)
 
 
 def sound_of(n: int) -> bytes:
@@ -344,16 +466,53 @@ def pages(form: str) -> bytes:
 @pytest.mark.parametrize("threads", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("form,least", [("uyvy", 3_135), ("bgr", 3_338), ("bgra", 3_431), ("v210", 4_300), ("r210", 4_134)])
 def test_pages_that_stand_still(fast, switched, tmp_path, monkeypatch, form, least, threads):
-    """A page of text has edges everywhere, but none around it. The frames are as far apart as the page comes again. The film takes the least, on any number of threads, but for uyvy on one:
-    there the usual paths make 2,788 bytes. (Else they make 3.9 to 4.8 KB, and 9 to 26 KB of ten bits on several threads, which cut it into pieces.)"""
+    """A page of text has edges everywhere, but none around it. The frames are as far apart as the page comes again. The film takes the least, on any number of threads, but for uyvy
+    and v210: there the usual paths make 2,788 and 3,975 bytes. (Else they make 3.9 to 4.8 KB.) As films, those two have to stay as small as they were."""
     data = pages(form)
     packed = there_and_back(fast, tmp_path, data, threads=threads)
-    usual = form == "uyvy" and threads == 1
-    assert len(packed) < 1.005 * (2_788 if usual else least)
+    usual = {"uyvy": 2_788, "v210": 3_975}.get(form)
+    assert len(packed) < 1.005 * (usual or least)
     if usual:
         monkeypatch.setenv("VIDEO_ALWAYS", "1")
         packed = there_and_back(switched, tmp_path, data, threads=threads)
+        assert len(packed) < 1.005 * least
     assert frames_of(packed) == 9
+
+
+def with_bars(planes, above: int, below: int, black=(16, 128, 128)):
+    """Black rows above and below the picture, as in a wide film that fills a screen of 16 to 9."""
+    more = planes[0].dtype.type(4 if planes[0].itemsize == 2 else 1)
+    return [np.concatenate([np.full((above, p.shape[1]), b * more, p.dtype), p, np.full((below, p.shape[1]), b * more, p.dtype)]) for p, b in zip(planes, black)]
+
+
+@pytest.mark.parametrize("mark", [b"", b"FRAME\n"])
+@pytest.mark.parametrize("bits", [8, 10])
+@pytest.mark.parametrize("form", ["420", "422", "nv12", "444"])
+def test_black_bars(fast, tmp_path, form, bits, mark):
+    """Three of four rows are seen, so in 4:2:0 as many as all others of a frame together. The frames that are found have the black rows too, and not the visible ones as one plane of 4:2:2."""
+    film = [lay(with_bars(f, 24, 24), form) for f in scene(8, 320, 144, bits)]
+    packed = there_and_back(fast, tmp_path, (b"some header\n" if mark else b"") + b"".join(mark + f for f in film))
+    assert found(packed)[1:] == (320, 192, 8)
+
+
+@pytest.mark.parametrize("bits,w,h,above,below", [(8, 480, 272, 34, 34), (8, 480, 272, 60, 8), (8, 480, 272, 8, 60), (8, 640, 360, 45, 45), (10, 640, 360, 45, 45)])
+def test_a_mark_between_black_bars(fast, tmp_path, bits, w, h, above, below):
+    """Three planes of red, green and blue: the picture begins in each of them after black rows, and only the bytes between two frames say which one is the first."""
+    film = []
+    for k, (y, u, v) in enumerate(scene(8, w, h - above - below, bits)):
+        top = (1 << bits) - 1
+        planes = [np.clip(p, 0, top).astype(y.dtype) for p in (y.astype(int), y.astype(int) + u - top // 2, y.astype(int) + v - top // 2)]
+        film.append(b"NK mark" + struct.pack("<IIQ", k, 7 * k, 1 << 40 | k) + lay(with_bars(planes, above, below, (0, 0, 0)), "444"))
+    packed = there_and_back(fast, tmp_path, b"some header of a file\n" + b"".join(film))
+    assert found(packed) == (3, w, h, 8)
+
+
+def test_black_at_each_quarter(switched, tmp_path, monkeypatch):
+    """Of a file with 12 frames, each quarter ends where a frame does. If black rows are there, a look at such places alone finds nothing, and the film gets cut into blocks that don't begin with a frame."""
+    monkeypatch.setenv("FILE_BLOCK", "4000000")
+    film = [lay(with_bars(f, 280, 280, (0, 0, 0)), "bgr") for f in scene(12, 960, 240)]
+    packed = there_and_back(switched, tmp_path, b"".join(film))
+    assert packed[:4] == b"FST5" and found(packed)[1:] == (960, 800, 12)
 
 
 @pytest.mark.parametrize("ten", [1, 4])
@@ -555,15 +714,134 @@ def test_the_last_frame_ends_with_the_data(fast, tmp_path):
 
 
 @pytest.mark.parametrize("form,bits,w,h,frames", [("420", 8, 848, 480, 3), ("420", 8, 352, 288, 5), ("420", 10, 320, 176, 5), ("422", 8, 320, 176, 5), ("444", 10, 256, 144, 5), ("gray", 8, 640, 352, 5), ("420", 12, 321, 177, 5), ("bgr", 8, 600, 352, 4), ("422", 16, 320, 176, 6),
-                                                    ("mosaic", 8, 320, 176, 6), ("tight 10 0", 10, 320, 176, 10), ("tight 12 5", 12, 320, 176, 8), ("tight 14 3", 14, 320, 176, 7)])
+                                                    ("mosaic", 8, 320, 176, 6), ("a gain for each", 12, 320, 176, 8), ("tight 10 0", 10, 320, 176, 10), ("tight 12 5", 12, 320, 176, 8), ("tight 14 3", 14, 320, 176, 7), ("sum", 8, 320, 176, 7), ("sum 422", 8, 333, 176, 7)])
 def test_other_processors(fast, plain, tmp_path, form, bits, w, h, frames):
     """Each restores what the others have packed. Large frames, smaller ones, and those that hardly change are coded in different ways."""
-    moving = [lay(f, form) for f in scene(frames, w, h, bits)]
+    moving = [f.tobytes() for f in filmed(frames, w, h, bits, (2, 4), 1.3, gain=((1.9, 1.0), (1.0, 1.5)))] if form == "a gain for each" else [colored(f, form, "bgra") if form[:3] == "sum" else lay(f, form) for f in scene(frames, w, h, bits)]
     data = b"".join(moving + [moving[-1][:9000] + moving[-2][9000:12000] + moving[-1][12000:]] + moving[-1:])
     engines = (fast, *plain)
     for one in engines:
         (tmp_path / "packed").write_bytes(there_and_back(one, tmp_path, data))
         for other in engines:
+            assert run(other, "d", tmp_path / "packed", tmp_path / "out").returncode == 0 and (tmp_path / "out").read_bytes() == data
+
+
+@pytest.mark.parametrize("w,h", [(320, 176), (333, 131), (176, 209)])
+@pytest.mark.parametrize("bits", [8, 10, 12, 16])
+@pytest.mark.parametrize("form", FORMS)
+def test_quick_ways_make_what_the_plain_code_makes(fast, checked, tmp_path, form, bits, w, h):
+    """Units of a frame by vectors, and lines whose planes take turns. Sizes that leave a part of a unit, of a vector or of a group of samples have their own ends. The data ends with the last line."""
+    if form in ("uyvy", "yuyv"): w &= ~1
+    data = b"".join(lay(f, form) for f in scene(6, w, h, bits))
+    packed = there_and_back(fast, tmp_path, data)
+    (tmp_path / "packed").write_bytes(packed)
+    done = run(checked, "d", tmp_path / "packed", tmp_path / "out")
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out").read_bytes() == data
+    assert there_and_back(checked, tmp_path, data) == packed
+
+
+LARGER = [("420", 8, 352, 288, 8, 4, 1, 0.386), ("420", 8, 848, 480, 4, 3, 3, 0.316), ("422", 8, 320, 176, 8, 3, 1, 0.3354), ("444", 10, 256, 144, 6, 1, 3, 0.2525), ("gray", 12, 640, 352, 6, 4, 4, 0.4152),
+          ("nv12", 8, 480, 270, 6, 2, 2, 0.2578), ("420", 10, 960, 544, 4, 8, 1, 0.3273), ("bgr", 8, 640, 352, 4, 4, 1, 0.2956), ("422", 10, 848, 480, 3, 1, 4, 0.2945), ("uyvy", 8, 640, 360, 4, 6, 2, 0.2396), ("mosaic", 12, 640, 352, 6, 4, 1, 0.4732)]
+
+
+@pytest.mark.parametrize("form,bits,w,h,frames,nx,ny,most", LARGER)
+def test_a_film_that_was_made_larger(fast, tmp_path, form, bits, w, h, frames, nx, ny, most):
+    """What its samples have in common with their neighbors depends on where they are, and so do their weights. most: how much of the data is left, half way between that and what it takes without."""
+    data = b"".join(lay(f, form) for f in stretched(scene(frames, w, h, bits, 1.5), w, h, nx, ny))
+    packed = there_and_back(fast, tmp_path, data)
+    assert path(packed) == VIDEO and len(packed) < most * len(data)
+
+
+@pytest.mark.parametrize("before,most", [("a scene", 0.3586), ("a title", 0.2258)])
+def test_a_film_that_was_made_larger_after(fast, tmp_path, before, most):
+    """Its places are looked for where it begins, and not only at the start of the data."""
+    w, h = 640, 352
+    film = [lay(f, "422") for f in stretched(scene(8, w, h, 8, 1.5), w, h, 4, 1)]
+    first = [lay(f, "422") for f in scene(6, w, h, 8, 1.5, seed=3)] if before == "a scene" else [lay(scene(1, w, h, 8, 0.3, seed=5)[0], "422")] * 6
+    both, *alone = (len(there_and_back(fast, tmp_path, b"".join(f))) for f in (first + film, first, film))
+    assert both < 1.01 * sum(alone) and both < most * sum(map(len, first + film)), (both, alone)
+
+
+@pytest.mark.parametrize("form,w,h,most", [("422", 640, 352, 0.3356), ("uyvy", 640, 352, 0.3356), ("444", 320, 176, 0.3496)])
+def test_rows_of_colors_that_come_twice(fast, tmp_path, form, w, h, most):
+    """So films with half as many of them become others with all."""
+    film = [[p if k == 0 else np.repeat(p, 2, 0)[:h] for k, p in enumerate(f)] for f in scene(5 if w > 400 else 8, w, h, grain=1 if w > 400 else 2)]
+    data = b"".join(lay(f, form) for f in film)
+    assert len(there_and_back(fast, tmp_path, data)) < most * len(data)
+
+
+CAMERA = [("bgr", 12, 640, 352, 4, 0.328), ("bgr", 8, 640, 352, 5, 0.233), ("444", 10, 640, 352, 4, 0.237), ("gbrp", 10, 322, 178, 8, 0.214), ("422", 10, 640, 352, 5, 0.202),
+          ("422", 12, 334, 202, 8, 0.321), ("uyvy", 10, 640, 352, 5, 0.202), ("nv16", 8, 640, 352, 6, 0.208), ("v210", 10, 672, 352, 5, 0.298)]
+
+
+@pytest.mark.parametrize("form,bits,w,h,frames,most", CAMERA)
+def test_colors_that_a_camera_made_up(fast, tmp_path, form, bits, w, h, frames, most):
+    """What a color has in common with the others around it depends on the place, and reaches as far as the camera looked. most: how much of the data is left, half way between that and what it takes without."""
+    data = b"".join(in_words(f, form) if form in WORDS else lay(f, form) for f in by_a_camera(scene(frames, w, h, bits), form))
+    packed = there_and_back(fast, tmp_path, data)
+    assert path(packed) == VIDEO and len(packed) < most * len(data)
+
+
+@pytest.mark.parametrize("form,bits,w,h,frames,most", [("bgr", 12, 640, 352, 4, 0.2987), ("bgr", 8, 640, 352, 5, 0.2131), ("gbrp", 10, 322, 178, 8, 0.1999), ("422", 12, 334, 202, 8, 0.2953), ("422", 10, 640, 352, 5, 0.1868)])
+def test_units_are_sorted_by_what_their_places_change(fast, tmp_path, form, bits, w, h, frames, most):
+    """A unit takes the set of weights that is best for it with the changes that come by place, and not without them. most: half way between what the data takes so and what it takes otherwise."""
+    data = b"".join(lay(f, form) for f in by_a_camera(scene(frames, w, h, bits), form))
+    packed = there_and_back(fast, tmp_path, data)
+    assert path(packed) == VIDEO and len(packed) < most * len(data)
+
+
+@pytest.mark.parametrize("form,bits,w,h", [("bgr", 8, 640, 352), ("bgr", 12, 322, 178), ("444", 10, 258, 162), ("422", 10, 322, 178), ("422", 8, 848, 480), ("uyvy", 12, 334, 180), ("nv16", 8, 336, 200), ("v210", 10, 336, 176)])
+def test_such_colors_on_other_processors(fast, plain, checked, tmp_path, form, bits, w, h):
+    """The samples around in the planes before, in frames of all sizes, and in some with few samples. Of a line with half as many samples the vectors hold two."""
+    film = with_a_patch(by_a_camera(scene(6, w, h, bits), form))
+    data = b"".join(in_words(f, form) if form in WORDS else lay(f, form) for f in film)
+    engines = (fast, *plain, checked)
+    for k, one in enumerate(engines[:3]):
+        (tmp_path / "packed").write_bytes(there_and_back(one, tmp_path, data))
+        for other in engines[:k] + engines[k + 1:]:
+            done = run(other, "d", tmp_path / "packed", tmp_path / "out")
+            assert done.returncode == 0 and (tmp_path / "out").read_bytes() == data, (k, done.stderr)
+
+
+@pytest.mark.parametrize("form,bits,w,h", [("420", 8, 353, 209), ("420", 10, 352, 240), ("422", 10, 320, 240), ("v210", 10, 336, 180), ("444", 8, 257, 161), ("bgr", 8, 320, 240)])
+def test_archives_do_not_depend_on_what_memory_held(fast, tmp_path, form, bits, w, h):
+    """glibc fills memory that it hands out with what MALLOC_PERTURB_ says, and a longer environment moves the stack. A choice that goes by a number which nobody wrote differs from run to run then."""
+    film = with_a_patch(by_a_camera(scene(6, w, h, bits), form) if form != "420" else stretched(scene(6, w, h, bits), w, h, 2, 2))
+    (tmp_path / "film").write_bytes(b"".join(in_words(f, form) if form in WORDS else lay(f, form) for f in film))
+    made = set()
+    for k in range(5):
+        env = dict(os.environ, MALLOC_PERTURB_=str(51 * k), PADDING="x" * (977 * k), OMP_NUM_THREADS="2")
+        subprocess.run([str(fast), "c", str(tmp_path / "film"), str(tmp_path / "packed")], check=True, capture_output=True, env=env)
+        made.add((tmp_path / "packed").read_bytes())
+    assert len(made) == 1 and path(made.pop()) == VIDEO
+
+
+@pytest.mark.parametrize("nx,ny", [(4, 1), (2, 2), (1, 4), (3, 2), (8, 2)])
+@pytest.mark.parametrize("form,bits,w,h", [("420", 8, 848, 480), ("420", 8, 353, 209), ("422", 10, 320, 176), ("uyvy", 8, 332, 180), ("444", 12, 257, 161), ("gray", 8, 640, 352), ("bgr", 8, 320, 176)])
+def test_larger_films_on_other_processors(fast, plain, checked, tmp_path, form, bits, w, h, nx, ny):
+    """Weights by place, in frames of all sizes, and in some with few samples."""
+    film = with_a_patch(stretched(scene(6, w, h, bits, 1.5), w, h, nx, ny))
+    data = b"".join(lay(f, form) for f in film)
+    engines = (fast, *plain, checked)
+    for k, one in enumerate(engines[:3]):
+        (tmp_path / "packed").write_bytes(there_and_back(one, tmp_path, data))
+        for other in engines[:k] + engines[k + 1:]:
+            done = run(other, "d", tmp_path / "packed", tmp_path / "out")
+            assert done.returncode == 0 and (tmp_path / "out").read_bytes() == data, (k, done.stderr)
+
+
+@pytest.mark.parametrize("w,h", [(336, 176), (340, 131)])
+@pytest.mark.parametrize("form", [*WORDS, "tight 10 0", "tight 10 1", "tight 10 2", "tight 10 3", "tight 10 4", "tight 10 5", "tight 12 0", "tight 12 1", "tight 12 4", "tight 12 5", "tight 14 0", "tight 14 3"])
+def test_quick_ways_to_pack_samples(fast, checked, plain, tmp_path, form, w, h):
+    """Samples without bytes of their own are put together again by vectors as well. What the plain code packed is restored by them, and the other way round."""
+    bits = 10 if form in WORDS else int(form.split()[1])
+    if form == "v210": w = 336
+    if form[-1] in "34": w &= ~15                       # those have words of 4 bytes, which a line has to fill
+    data = b"".join(in_words(f, form) if form in WORDS else lay(f, form) for f in scene(8, w, h & ~1 if form[:5] == "tight" else h, bits))
+    for one in (fast, plain[1]):
+        (tmp_path / "packed").write_bytes(there_and_back(one, tmp_path, data))
+        for other in (checked, *plain, fast):
             assert run(other, "d", tmp_path / "packed", tmp_path / "out").returncode == 0 and (tmp_path / "out").read_bytes() == data
 
 
@@ -577,7 +855,11 @@ def test_clips_of_other_sizes_in_one_file(fast, tmp_path):
 def test_the_packed_file_is_the_same_with_any_number_of_threads(fast, tight, tmp_path):
     """From two on, as for other data."""
     data = b"".join(lay(f, "420") + b"mark" * (k % 3) for k, f in enumerate(scene(40, 320, 176)))
-    for binary in (fast, tight):
+    sensor_ = marked(filmed(12, 320, 176, 12, (2, 4), 1.3, gain=((1.9, 1.0), (1.0, 1.5))))
+    fewer = with_dots([colored(f, "parts", "bgr") for f in scene(30, 320, 176)])
+    larger = b"".join(lay(f, "422") for f in stretched(scene(20, 320, 176), 320, 176, 4, 2))
+    camera = b"".join(lay(f, "422") for f in by_a_camera(scene(20, 320, 176, 10), "422"))
+    for binary, data in ((fast, data), (tight, data), (fast, sensor_), (tight, sensor_), (fast, fewer), (tight, fewer), (fast, larger), (tight, larger), (fast, camera), (tight, camera)):
         assert len({there_and_back(binary, tmp_path, data, threads=t) for t in (2, 5, 16)}) == 1
 
 
@@ -654,11 +936,20 @@ def moved(form: str, frames: int, w: int, h: int, down: int, across: int, sprink
     return b"".join(out)
 
 
+def sky(w: int, h: int, bits: int, order: int) -> bytes:
+    """One frame and a quarter of the next one: a slope with some grain, and a fourth value that never changes, without gaps. Its rows look like small frames, too narrow for any estimate."""
+    g, top = np.random.default_rng(1), (1 << bits) - 1
+    y, x = np.mgrid[:h, :w].astype(float)
+    planes = [0.7 * top + 2 * y - 0.6 * x + g.normal(0, 24, (h, w)), 0.55 * top - 0.8 * y + g.normal(0, 12, (h, w)), 0.45 * top + 0.4 * x + g.normal(0, 12, (h, w))]
+    one = forge.without_gaps(np.stack([np.full((h, w), top)] + [np.clip(p, 0, top) for p in planes], 2).astype("<u2").reshape(-1), bits, order)
+    return one + one[:len(one) // 4]
+
+
 KINDS = {"a page in v210": lambda: pages("v210"), "a page in r210": lambda: pages("r210"), "a page in bgr": lambda: pages("bgr"),
          "a pointer that comes again": lambda: pointer((24, 32, 48, 64), 60, 12, 8), "a pointer of six sizes": lambda: pointer((24, 30, 36, 48, 72, 96), 60, 10, 12),
          "a pointer of two sizes": lambda: pointer((48, 96), 60, 10, 8), "a pointer of one size": lambda: pointer((48,), 60, 60, 5),
          "a photo that pans": lambda: moved("bgr", 12, 336, 192, 0, 2), "a photo that moves both ways": lambda: moved("uyvy", 12, 336, 192, 3, 5), "colors that were made from fewer samples": lambda: from_few(8, 320, 176, 2),
-         "a film in bgr": lambda: b"".join(lay(f, "bgr") + b"mark" for f in scene(8, 320, 176))}
+         "a sky without gaps": lambda: sky(352, 200, 12, 0), "a film in bgr": lambda: b"".join(lay(f, "bgr") + b"mark" for f in scene(8, 320, 176))}
 
 
 @pytest.mark.parametrize("threads", [1, 2, 4, 8, 16])
@@ -759,6 +1050,216 @@ def test_a_noisy_film_is_not_one_picture(fast, tmp_path):
     assert frames_of(there_and_back(fast, tmp_path, b"".join(b"mark" + f.tobytes() for f in film))) == len(film)
 
 
+def filmed(frames: int, w: int, h: int, bits: int, step: tuple, fall: float = 1.0, grain: float = 0.5, light: float = 1.0, gain=((1, 1), (1, 1)), seed: int = 1) -> list:
+    """What a sensor sees while the camera moves by `step` rows and samples from frame to frame. fall: how much less contrast small things have than large ones, from 1 on as in nature. light: how much of the
+    range of values is in use. gain: what each color was multiplied by afterwards, so that some values never occur in it."""
+    g = np.random.default_rng(seed)
+    far = 64
+    down, across = np.fft.fftfreq(h + 2 * far)[:, None], np.fft.rfftfreq(w + 2 * far)[None]
+    much = 1 / np.maximum(np.hypot(down, across), 0.004) ** fall
+    whole = [np.fft.irfft2(np.fft.rfft2(g.normal(0, 1, (h + 2 * far, w + 2 * far))) * much, (h + 2 * far, w + 2 * far)) for _ in range(3)]
+    whole = [128 + p / p.std() * spread for p, spread in zip(whole, (30, 9, 9))]
+    out = []
+    for t in range(frames):
+        a, b = step[0] * t % far, step[1] * t % far
+        y, u, v = (p[a:a + h, b:b + w] + g.normal(0, grain * m, (h, w)) for p, m in zip(whole, (1, 0.4, 0.4)))
+        m = y.copy()
+        m[::2, ::2], m[1::2, 1::2] = y[::2, ::2] / 4 + u[::2, ::2] / 2, y[1::2, 1::2] / 3 + v[1::2, 1::2] / 3
+        m = np.round(np.clip(m * light, 0, 255) * 2.0 ** (bits - 8) / np.max(gain))
+        out.append(np.clip(np.round(m * np.tile(gain, (h // 2, w // 2))), 0, (1 << bits) - 1).astype("<u2" if bits > 8 else np.uint8))
+    return out
+
+
+def marked(film) -> bytes:
+    """With 32 bytes before each frame, which aren't alike."""
+    g = np.random.default_rng(7)
+    return b"".join(g.bytes(32) + f.tobytes() for f in film)
+
+
+@pytest.mark.parametrize("w,h,frames,bits,step,most", [(480, 270, 10, 10, (0, 6), 0.218), (480, 270, 10, 12, (0, 6), 0.337), (640, 360, 6, 10, (2, 4), 0.237), (640, 360, 6, 12, (2, 4), 0.36)])
+def test_a_sensor_that_sees_fine_detail(fast, tmp_path, w, h, frames, bits, step, most):
+    """Samples side by side differ as much as two colors do then, and nothing comes back at the same place: rows of 483 instead of 480 seemed to fit better, and frames were cut in the middle."""
+    data = marked(filmed(frames, w, h, bits, step))
+    packed = there_and_back(fast, tmp_path, data)
+    planes, W, H, many = found(packed)
+    assert planes * W * H == w * h and W in (w, w // 2) and many == frames, (planes, W, H, many)
+    assert len(packed) < most * len(data)
+
+
+@pytest.mark.parametrize("bits,light,lamp", [(10, 1 / 32, 0), (10, 1 / 32, 1), (12, 1 / 32, 1), (12, 1 / 64, 0), (14, 1 / 64, 1)])
+def test_a_dark_film_of_a_sensor(fast, tmp_path, bits, light, lamp):
+    """Sensors count light, so in the dark all numbers are small. If each other byte is 0, that's a sample of two bytes all the same, and one bright lamp changes neither where frames are nor what small steps are worth."""
+    film = filmed(10, 480, 270, bits, (2, 4), 1.1, 4, light)
+    dark = marked(film)
+    if lamp:
+        for k, x in enumerate(film): x[40 + k:52 + k, 100:112] = (1 << bits) - 1
+    packed = there_and_back(fast, tmp_path, marked(film))
+    planes, W, H, many = found(packed)
+    assert planes * W * H == 480 * 270 and W in (240, 480) and many == 10, (planes, W, H, many)
+    assert not lamp or len(packed) < 1.07 * len(there_and_back(fast, tmp_path, dark))
+
+
+@pytest.mark.parametrize("w,h,frames", [(480, 270, 10), (640, 360, 6)])
+def test_a_gain_for_each_color(fast, tmp_path, w, h, frames):
+    """Cameras multiply colors by numbers of their own, and then some values never occur in one that occur in others. Each color has its list of those that do, if each is a plane."""
+    one, own = (there_and_back(fast, tmp_path, marked(filmed(frames, w, h, 12, (2, 4), 1.3, gain=gain))) for gain in (((1.9, 1.9), (1.9, 1.9)), ((1.9, 1.0), (1.0, 1.5))))
+    assert found(own)[:3] == (4, w // 2, h // 2)
+    assert len(own) < 1.04 * len(one)
+
+
+@pytest.mark.parametrize("fall,step,grain,apart", [(1.3, (1, 3), 0.25, 0.05), (1.3, (1, 1), 1, 0.05), (1.7, (2, 4), 0.25, 0.05), (2.2, (1, 1), 1, 0.03), (2.2, (1, 1), 0.5, 0.05)])
+def test_one_plane_or_four_for_a_sensor(switched, tmp_path, monkeypatch, fall, step, grain, apart):
+    """Tried on a part of the film. Four planes are better for most films by some hundredths, but not for all. apart: by how much the two ways differ at least, without which this says nothing."""
+    data, size = marked(filmed(8, 480, 270, 12, step, fall, grain)), {}
+    for four in ("0", "1", None):
+        if four: monkeypatch.setenv("FOUR", four)
+        else: monkeypatch.delenv("FOUR")
+        size[four] = len(there_and_back(switched, tmp_path, data))
+    assert abs(size["0"] - size["1"]) > apart * size["0"] and size[None] == min(size.values()), size
+
+
+@pytest.mark.parametrize("form,bits", [("uyvy", 10), ("uyvy", 12), ("bgr", 10), ("mosaic", 10), ("mosaic", 12)])
+def test_words_between_frames_that_could_be_samples(fast, tmp_path, form, bits):
+    """One of four words of anything has no more bits than samples do. Right before a frame or after it, that seemed to be a part of it, so that all else was one sample off: colors were taken for others then."""
+    w, h = (480, 272) if form == "mosaic" else (320, 176)
+    frames = [lay(f, form) for f in (seen(10, w, h, bits) if form == "mosaic" else scene(8, w, h, bits))]
+    g = np.random.default_rng(1)
+    never, may = (there_and_back(fast, tmp_path, b"".join(mark() + f for f in frames)) for mark in (lambda: b"\xff" * 24, lambda: g.bytes(24)))
+    assert found(may) == found(never)
+    assert len(may) < len(never) + 24 * len(frames) + 200
+
+
+def colored(planes, how: str, form: str) -> bytes:
+    """A frame in red, green and blue, as programs make it from a film whose two other planes have a sample for each cell of 2 x 2 or (422) 2 x 1 pixels, or (444) for each pixel. parts: each part is rounded, and then added. sum: all is added first.
+    full: brightness is taken as it is, and isn't stretched. 709: with other weights. form: the order of the colors, or gbrp for planes."""
+    y, u, v = (p.astype(int) for p in planes)
+    h, w = y.shape
+    down, across = 1 if "422" in how or "444" in how else 2, 1 if "444" in how else 2
+    u, v = (np.repeat(np.repeat(p[::down, ::across], down, 0), across, 1)[:h, :w] - 128 for p in (u, v))
+    part = lambda much, x: (much * x + 32768) >> 16
+    if "full" in how: r, g, b = y + part(91881, v), y - part(22554, u) - part(46802, v), y + part(116130, u)
+    elif "parts" in how:
+        rv, gu, gv, bu = (117489, 13975, 34925, 138438) if "709" in how else (104597, 25675, 53279, 132201)
+        y = part(76309, y - 16)
+        r, g, b = y + part(rv, v), y - part(gu, u) - part(gv, v), y + part(bu, u)
+    else:
+        rv, gu, gv, bu = (459, 55, 136, 541) if "709" in how else (409, 100, 208, 516)
+        y = 298 * (y - 16) + 128
+        r, g, b = (y + rv * v) >> 8, (y - gu * u - gv * v) >> 8, (y + bu * u) >> 8
+    r, g, b = (np.clip(c, 0, 255).astype(np.uint8) for c in (r, g, b))
+    if form == "gbrp": return g.tobytes() + b.tobytes() + r.tobytes()
+    a = np.full_like(r, 255)
+    return np.stack({"bgr": [b, g, r], "rgb": [r, g, b], "bgra": [b, g, r, a], "argb": [a, r, g, b]}[form], 2).tobytes()
+
+
+DIGITS = "0e11131519110e 040c040404040e 0e11010204081f 1f02040201110e 02060a121f0202 1f101e0101110e 0608101e11110e 1f010204080808 0e11110e11110e 0e11110f01020c 00000400040000".split()      # 0 to 9 and a colon: rows of 5 dots
+
+
+def shown(text: str, size: int):
+    """How much of each pixel the digits of a clock cover. Their edges are soft, as programs draw them."""
+    dots = np.hstack([[[int(d[2 * y:2 * y + 2], 16) >> 5 - x & 1 for x in range(6)] for y in range(7)] for d in (DIGITS[10 if c == ":" else int(c)] for c in text)])
+    a = np.pad(np.kron(dots, np.ones((size, size))), 1)
+    return (a + np.roll(a, 1, 0) + np.roll(a, 1, 1) + np.roll(a, (1, 1), (0, 1))) / 4
+
+
+def drawn_over(frame: bytes, form: str, w: int, h: int, what: str, k: int) -> bytes:
+    """Frame k with something over it whose colors were never made from fewer samples: a number that stays, a clock, or a logo that lets some of the picture through."""
+    rows = np.frombuffer(frame, np.uint8).reshape((3, h, w) if form == "gbrp" else (h, w, -1)).copy()
+    y, x, cover, colors = (11, 231, np.full((40, 71), 0.6), (200, 102, 51)) if what == "a logo" else (141, 25, shown("12:34:56" if what == "a number" else f"00:00:{k:02d}", 3), (235, 235, 235))
+    for c, light in enumerate(colors):
+        p = rows[c] if form == "gbrp" else rows[:, :, c + (form == "argb")]
+        part = p[y:y + cover.shape[0], x:x + cover.shape[1]]
+        part[:] = np.round(part * (1 - cover) + light * cover)
+    return rows.tobytes()
+
+
+def with_dots(frames) -> bytes:
+    """Some bytes of each frame are otherwise: the same ones in most frames, and others in the rest."""
+    g, out = np.random.default_rng(7), []
+    same = g.integers(0, len(frames[0]), 60)
+    for k, f in enumerate(frames):
+        b = np.frombuffer(f, np.uint8).copy()
+        b[same if k % 4 else g.integers(0, len(b), 90)] ^= 85
+        out.append(b"00dc" + b.tobytes())
+    return b"".join(out)
+
+
+@pytest.mark.parametrize("form", ["bgr", "rgb", "bgra", "argb", "gbrp"])
+@pytest.mark.parametrize("how", ["parts", "sum", "full", "parts 709", "sum 709", "parts 422", "sum 422"])
+def test_colors_that_were_made_from_fewer_samples(fast, tmp_path, how, form):
+    """Then the film is packed that they were made from, and takes no more than that one does. Nothing says how they were made."""
+    film = scene(8, 320, 176)
+    packed, was = (there_and_back(fast, tmp_path, b"head" + b"mark".join(frames)) for frames in ([colored(f, how, form) for f in film], [lay(f, "422" if "422" in how else "420") for f in film]))
+    assert cells_of(packed) == (2, 1 if "422" in how else 2, 320, 176, 8)
+    assert len(packed) < 1.01 * len(was) + 500
+
+
+@pytest.mark.parametrize("w,h", [(321, 177), (322, 178), (319, 200), (352, 145), (200, 330)])
+@pytest.mark.parametrize("form", ["bgr", "argb"])
+def test_such_colors_in_pictures_of_odd_sizes(fast, tmp_path, form, w, h):
+    """The last cell of a row then has one pixel across, and those of the last row have one down."""
+    film = scene(8, w, h)
+    packed, was = (there_and_back(fast, tmp_path, b"mark".join(frames)) for frames in ([colored(f, "parts", form) for f in film], [lay(f, "420") for f in film]))
+    assert cells_of(packed) == (2, 2, w, h, 8)
+    assert len(packed) < 1.02 * len(was) + 500
+
+
+@pytest.mark.parametrize("many", [735, 800, 1600, 1764, 1920])
+@pytest.mark.parametrize("form", ["bgr", "rgb", "bgra", "argb", "gbrp"])
+def test_sound_between_such_colors(fast, tmp_path, form, many):
+    """What lies between frames is easily taken for some rows of theirs. No cells are in it, so these tell where the picture ends, and where each frame begins. Samples of sound for each frame, of two channels."""
+    film, sound = scene(10, 320, 176), loud(12 * many)
+    frames, was = ([lay_(f) for f in film] for lay_ in (lambda f: colored(f, "parts", form), lambda f: lay(f, "420")))
+    packed = there_and_back(fast, tmp_path, b"".join(b"00db" + f + b"01wb" + sound[k * 4 * many:(k + 1) * 4 * many] for k, f in enumerate(frames)))
+    assert cells_of(packed) == (2, 2, 320, 176, 10)
+    apart = len(there_and_back(fast, tmp_path, b"mark".join(was))) + len(there_and_back(fast, tmp_path, sound[:10 * 4 * many]))
+    assert len(packed) < 1.02 * apart + 1000
+
+
+@pytest.mark.parametrize("pan", [(0, 1, 2, 3, 4, 5, 6, 7), (0, 1, 3, 4, 7, 8, 10, 9)], ids=["evenly", "unevenly"])
+@pytest.mark.parametrize("what", ["a number", "a clock", "a logo"])
+@pytest.mark.parametrize("form", ["bgr", "argb", "gbrp"])
+def test_such_colors_with_something_drawn_over_them(switched, tmp_path, monkeypatch, form, what, pan):
+    """Letters with soft edges and logos have colors of their own, also in the middle of a cell. The film below them is packed all the same, and beside it what comes out otherwise. A logo's edges may stand out more than those of the frames."""
+    film = scene(11, 320, 176)
+    data = b"mark".join(drawn_over(colored(film[at], "parts", form), form, 320, 176, what, k) for k, at in enumerate(pan))
+    packed = there_and_back(switched, tmp_path, data)
+    assert cells_of(packed) == (2, 2, 320, 176, 8)
+    monkeypatch.setenv("COLORS_AS_THEY_ARE", "1")
+    assert len(packed) < 0.7 * len(there_and_back(switched, tmp_path, data))
+
+
+def test_a_page_with_a_photo_that_has_colors_of_its_own(switched, tmp_path, monkeypatch):
+    """The page stands still, and so does what is on it. The colors of the large picture were made from fewer samples, and those of the photo weren't. But the photo's bytes are the same in each frame, so they count once, and not for all frames."""
+    page = a_page(400, np.random.default_rng(4))
+    h, w = page.shape
+    planes = [page] + [np.full(page.shape, 128, np.uint8) for _ in range(2)]
+    for p, of in zip(planes, scene(1, 280, 160, seed=2)[0]): p[224:384, 24:304] = of
+    photo = np.stack(scene(1, 80, 60, grain=3)[0], 2)
+    film = []
+    for k in range(9):
+        now = page.copy(); now[200:211, 40 + 9 * k:47 + 9 * k] = 30
+        f = np.frombuffer(colored([now, *planes[1:]], "parts", "bgr"), np.uint8).reshape(h, w, 3).copy()
+        f[61:121, w - 121:w - 41] = photo
+        film.append(f.tobytes())
+    monkeypatch.setenv("VIDEO_ALWAYS", "1")              # (the usual paths are better for so few frames)
+    packed = there_and_back(switched, tmp_path, b"head" + b"".join(film))
+    assert cells_of(packed) == (2, 2, w, h, 9)
+    monkeypatch.setenv("COLORS_AS_THEY_ARE", "1")
+    assert len(packed) < 0.8 * len(there_and_back(switched, tmp_path, b"head" + b"".join(film)))
+
+
+def test_colors_that_were_not_made_from_fewer_samples(fast, switched, tmp_path):
+    """They are packed as they are, and so are colors with noise of their own. Where most cells are alike by chance, it isn't tried in vain either."""
+    g = np.random.default_rng(3)
+    film = scene(8, 320, 176)
+    full = [colored(f, "full 444", "bgr") for f in film]
+    noisy = [np.clip(np.frombuffer(colored(f, "sum", "bgr"), np.uint8) + g.integers(-1, 2, 320 * 176 * 3), 0, 255).astype(np.uint8).tobytes() for f in film]
+    for frames in (full, noisy):
+        packed = there_and_back(fast, tmp_path, b"mark".join(frames))
+        assert cells_of(packed) is None and found(packed) == (3, 320, 176, 8)
+
+
 def test_two_pictures_in_one_file(fast, tmp_path):
     """What lies beside the first one may hold another. The second begins at an odd place, so in most of the data either one or the other has its bytes in the right order."""
     g = np.random.default_rng(2)
@@ -795,7 +1296,10 @@ def test_damaged_video(fast, tight, tmp_path):
     close = b"".join(b"mark" + lay(f, "tight 12 2") for f in scene(8, 320, 176, 12))
     photo = sensor(640, 900, 12) << 2
     photo[300:340, 77] |= 1
-    for binary, data in ((fast, data), (tight, data), (fast, words), (fast, wide), (fast, full), (fast, close), (fast, photo.tobytes())):
+    gains = marked(filmed(8, 320, 176, 12, (2, 4), 1.3, gain=((1.9, 1.0), (1.0, 1.5))))
+    fewer = with_dots([colored(f, "sum", "argb") for f in scene(8, 320, 176)])
+    camera, full_color = (b"".join(lay(f, form) for f in by_a_camera(scene(8, 320, 176, 10), form)) for form in ("422", "444"))
+    for binary, data in ((fast, data), (tight, data), (fast, words), (fast, wide), (fast, full), (fast, close), (fast, photo.tobytes()), (fast, gains), (fast, fewer), (tight, fewer), (fast, camera), (fast, full_color)):
         packed = there_and_back(binary, tmp_path, data)
         for k in range(120):
             bad = bytearray(packed)
@@ -810,9 +1314,10 @@ def test_damaged_video(fast, tight, tmp_path):
             assert back.returncode or (tmp_path / "out").read_bytes() == data
 
 
-def test_restoring_takes_little_memory(tight, fast, tmp_path):
-    """The frames that others need are few, whatever the length of the film."""
-    data = b"".join(b"FRAME\n" + lay(f, "420") for f in scene(80, 640, 352))
+@pytest.mark.parametrize("form", ["420", "colors made from 420"])
+def test_restoring_takes_little_memory(tight, fast, tmp_path, form):
+    """The frames that others need are few, whatever the length of the film. Those that colors were made from are restored where the colors belong, so they take nothing besides."""
+    data = b"".join(b"FRAME\n" + (lay(f, "420") if form == "420" else colored(f, "parts", "bgra")) for f in scene(80, 640, 352))
     packed = there_and_back(fast, tmp_path, data)
     assert path(packed) == VIDEO
     used = subprocess.run(["/usr/bin/env", "python3", "-c", "import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)",
@@ -893,10 +1398,11 @@ def test_frames_that_are_closer_together_than_they_seem(fast, tmp_path):
     there_and_back(fast, tmp_path, b"".join(picture + g.bytes(gap) for gap in gaps))
 
 
-@pytest.mark.parametrize("bits,frames", [(8, 40), (16, 20)])
-def test_a_long_block_holds_no_more_than_it_says(long, tmp_path, bits, frames):
+@pytest.mark.parametrize("bits,frames,kind", [(8, 40, ""), (16, 20, ""), (8, 40, "made larger"), (10, 16, "422 of a camera"), (10, 12, "444 of a camera")])
+def test_a_long_block_holds_no_more_than_it_says(long, tmp_path, bits, frames, kind):
     """By that goes how many threads restore it. The packer counts exactly what is held, also for what lies between the frames, and the lowest bits of 16. A made-up file that says less comes to an end there."""
-    film = b"".join(b"FRAME\n" + lay(f, "420") for f in scene(frames, 320, 176, bits))
+    form, film = kind[:3] if kind[4:] == "of a camera" else "420", scene(frames, 320, 176, bits)
+    film = b"".join(b"FRAME\n" + lay(f, form) for f in (by_a_camera(film, form) if form != "420" else stretched(film, 320, 176, 4, 1) if kind else film))
     text = b"".join(b"%d is a number, and %d is another\n" % (k * 7919 % 10007, k) for k in range(40_000))
     data = film + zlib.compress(text) + bytes(range(256)) * 300 + text[:200_000] + film[:-1000]
     packed = there_and_back(long, tmp_path, data)
@@ -918,6 +1424,34 @@ def test_a_long_block_holds_no_more_than_it_says(long, tmp_path, bits, frames):
     assert run(long, "d", tmp_path / "bad", tmp_path / "out").returncode == 0 and (tmp_path / "out").read_bytes() == data
 
 
+@pytest.fixture(scope="module")
+def limited(tmp_path_factory):
+    """Restoring may take eight times the size of a block and ROOM, which is less than nothing here. It's always more than a gigabyte else."""
+    return build(tmp_path_factory.mktemp("limited_video") / "fast", "-march=native", "-DHOLD_ROOM=(atoll(getenv(\"ROOM\")))", "-DFILE_BLOCK=1048576", "-DFILM_BLOCK=2097152")
+
+
+@pytest.mark.parametrize("form,bits,frames", [("444", 10, 2), ("422", 10, 3), ("bgr", 8, 4), ("444", 10, 4), ("v210", 10, 5)])
+def test_a_film_of_a_camera_at_any_limit_of_memory(limited, tmp_path, form, bits, frames):
+    """What goes by places takes memory of its own, and both sides count it alike: whatever is packed comes back within the same limit, and anything else is refused. The usual paths didn't ask, as there is always
+    enough for them. So where a film had too little room and was cut into two blocks for them, they wrote what couldn't be restored. The last two films are longer than one block."""
+    from concurrent.futures import ThreadPoolExecutor
+    w, h = 672 if form == "v210" else 640, 352
+    data = b"".join(lay(f, form) for f in by_a_camera(scene(frames, w, h, bits), form))
+    (tmp_path / "in").write_bytes(data)
+
+    def at(room):
+        env, packed, back = dict(os.environ, ROOM=str(room), OMP_NUM_THREADS="2"), tmp_path / f"{room}.packed", tmp_path / f"{room}.back"
+        r = subprocess.run([limited, "c", tmp_path / "in", packed], env=env, capture_output=True)
+        if r.returncode: return "refused" if r.returncode == 1 else f"broke with {room}: {r.returncode}"
+        r = subprocess.run([limited, "d", packed, back], env=env, capture_output=True)
+        return "back" if not r.returncode and back.read_bytes() == data else f"lost with {room}: {r.stderr[-90:]}"
+
+    with ThreadPoolExecutor(3) as pool: ends = list(pool.map(at, range(-8 * len(data), len(data), len(data) // 3)))
+    assert set(ends) == {"refused", "back"}, sorted(set(ends))
+    assert ends == sorted(ends, reverse=True)            # with more memory, nothing is refused that was packed with less
+
+
 def test_made_up_videos(fast):
     """`python fast/forge.py ENGINE COUNT SEED "" video` runs far more of them."""
-    assert forge.run(str(fast), 60, 801, limit=60, kind="video") == [] and forge.run(str(fast), 40, 802, limit=60, kind="camera") == []
+    assert forge.run(str(fast), 60, 801, limit=60, kind="video") == [] and forge.run(str(fast), 40, 802, limit=60, kind="camera") == [] and forge.run(str(fast), 30, 803, limit=60, kind="colored_film") == [] and forge.run(str(fast), 40, 804, limit=60, kind="larger_film") == []
+    assert forge.run(str(fast), 40, 805, limit=60, kind="camera_film") == []

@@ -1,0 +1,306 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! How the samples of a film lie in its bytes: `VWords` of `prototype/fast/vid.h`. Most have one or two bytes of their own. But capture cards put three of 10 bits
+//! into 4 bytes, and cameras write samples of 10, 12 or 14 bits without gaps, in any of seven orders.
+//!
+//! A number says which kind it is. All kinds that there are stand in `kind`, and what isn't there is refused.
+
+use lists::{at8, put8};
+
+/// How they lie.
+#[derive(Clone, Copy)]
+pub struct Kind {
+    /// Bytes of a sample. It is 1 where samples share their bytes: then places count samples, and not bytes.
+    pub deep: u8,
+    /// The high byte comes first. If three share 4 bytes, the last of these does.
+    pub swap: bool,
+    /// So many samples share so many bytes, or 0.
+    pub some: u8,
+    pub room: u8,
+    /// Without gaps: how many bits they have, and in which order. Or 0.
+    pub bits: u8,
+    pub order: u8,
+    /// Three in 4 bytes: after how many bits the first one begins, and what the two bits are that are left.
+    pub low: u8,
+    pub same: u8,
+    /// So many bits at the bottom of each sample are kept elsewhere, and are 0 here.
+    pub aside: u8,
+}
+
+/// One or two bytes for each.
+fn own(deep: u8, swap: bool, aside: u8) -> Kind
+    ensures { result ≡ specs.own deep swap aside }
+{
+    Kind { deep, swap, some: 0, room: 0, bits: 0, order: 0, low: 0, same: 0, aside }
+}
+
+/// Three in 4 bytes, by a number below 16.
+fn three(n: u8) -> Kind
+    ensures { result ≡ specs.three n }
+{
+    Kind { deep: 1, swap: n % 2 > 0, some: 3, room: 4, bits: 0, order: 0, low: n / 2 % 2 * 2, same: n / 4, aside: 0 }
+}
+
+/// Without gaps. The orders are: high bits first; low bits first; high ones first, but in words of 2 bytes, or of 4, that are written the other way round; low
+/// ones first in such words of 4; the upper 8 bits of some samples, and then what is left of them; and that between the upper ones of two.
+fn packed(bits: u8, order: u8) -> Kind
+    requires { (bits ≤ 14) × (order ≤ 6) }
+    ensures { result ≡ specs.packed bits order }
+{
+    let turn = if order == 2 { 2 } else if order == 3 || order == 4 { 4 } else { 1 };
+    Kind { deep: 1, swap: false, some: (if bits == 12 { 2 } else { 4 }) * turn, room: (if bits == 12 { 3 } else { bits / 2 }) * turn, bits, order, low: 0, same: 0, aside: 0 }
+}
+
+/// How samples lie of which `deep` says how many bytes they have by themselves. If that is 2, number n tells more. Says no if there is no such kind.
+pub fn kind(deep: u8, n: u64) -> Option<Kind>
+    requires { (1 ≤ deep) × (deep ≤ 2) }
+    ensures value { result ≡ specs.kind deep n }
+    ensures good { specs.Kinds result }
+{
+    if deep == 1 {
+        return if n == 0 { Some(own(1, false, 0)) } else { None };
+    }
+    if n < 2 {
+        Some(own(2, n == 1, 0))
+    } else if n < 18 {
+        Some(three((n - 2) as u8))
+    } else if n < 22 {
+        Some(own(2, n % 2 == 1, ((n - 16) / 2) as u8))
+    } else if n < 43 {
+        let (bits, order) = (10 + (n - 22) % 3 * 2, (n - 22) / 3);
+        if order == 6 && bits != 12 { None } else { Some(packed(bits as u8, order as u8)) }
+    } else {
+        None
+    }
+}
+
+/// How many bits a sample has room for.
+pub fn width(k: &Kind) -> u8
+    ensures value { result ≡ specs.width k.now }
+    ensures small { specs.Good k.now → result ≤ 16 }
+{
+    if k.some == 0 {
+        if k.deep == 1 { 8 } else { 16 }
+    } else if k.bits > 0 {
+        k.bits
+    } else {
+        10
+    }
+}
+
+/// 2^n.
+#[inline(always)]
+pub fn power(n: u8) -> u32
+    requires { n ≤ 16 }
+    ensures value { result ≡ 2 ^ n }
+    ensures some { 0 < result }
+    ensures few { result ≤ 65536 }
+{
+    1u32 << n as u32
+}
+
+// ---- one sample
+
+/// Puts the bits of v into a byte where they are 0.
+#[inline(always)]
+fn add(d: &mut Vec<u8>, i: usize, v: u32)
+    ensures { d.new ≡ specs.add i v d.old }
+{
+    let c = at8(d, i);
+    put8(d, i, c | (v % 256) as u8);
+}
+
+/// Which byte stands at place i, if words of 2 or 4 bytes are written the other way round.
+#[inline(always)]
+fn turned(order: u8, i: usize) -> usize
+    ensures value { result ≡ specs.turned order i }
+    ensures near { result < i + 4 }
+{
+    if order == 2 {
+        i - i % 2 + (1 - i % 2)
+    } else if order == 3 || order == 4 {
+        i - i % 4 + (3 - i % 4)
+    } else {
+        i
+    }
+}
+
+/// Whether the low bits come first.
+#[inline(always)]
+fn upward(order: u8) -> bool
+    ensures { result ≡ specs.upward order }
+{
+    order == 1 || order == 4
+}
+
+/// The three bytes in which a sample lies whose first bit is number `bit`.
+#[inline(always)]
+fn window(d: &[u8], from: usize, order: u8, bit: usize) -> u32
+    requires { (from < 2 ^ 60) × (bit < 2 ^ 60) }
+    ensures { result ≡ specs.window d.now from order bit }
+{
+    let i = bit / 8;
+    let a = at8(d, from + turned(order, i)) as u32;
+    let b = at8(d, from + turned(order, i + 1)) as u32;
+    let c = at8(d, from + turned(order, i + 2)) as u32;
+    if upward(order) { a + b * 256 + c * 65536 } else { a * 65536 + b * 256 + c }
+}
+
+/// How far above the lowest bit of these a sample of so many bits lies.
+#[inline(always)]
+fn above(order: u8, bits: u8, bit: usize) -> u32
+    ensures value { result ≡ specs.above order bits bit }
+    ensures small { result < 32 }
+{
+    let at = (bit % 8) as u32;
+    if upward(order) { at } else { (24u32).saturating_sub(at + bits as u32) }
+}
+
+/// Where the upper 8 bits of sample i begin and where the lower ones, if these aren't in one piece: the bytes from the first of its group on, and how many bits
+/// further the lower ones are.
+#[derive(Clone, Copy)]
+struct Apart {
+    high: usize,
+    low: usize,
+    up: u32,
+}
+
+/// The same for number i.
+fn apart(k: &Kind, i: usize) -> Apart
+    requires { i < 2 ^ 60 }
+    ensures value { result ≡ specs.apart k.now i }
+    ensures small { (result.high < 2 ^ 62) × (result.low < 2 ^ 62) × (result.up < 32) }
+{
+    let many: usize = if k.bits == 12 { 2 } else { 4 };
+    let from = i / many * (if k.bits == 12 { 3 } else if k.bits == 10 { 5 } else { 7 });
+    let j = i % many;
+    let up = (k.bits as u32).saturating_sub(8) * j as u32 % 32;
+    if k.order == 5 { Apart { high: from + j, low: from + many, up } } else { Apart { high: from + 2 * j, low: from + 1, up } }
+}
+
+/// Sample number i without gaps, of those from byte `from` on.
+fn packed_at(k: &Kind, d: &[u8], from: usize, i: usize) -> u16
+    requires { (from < 2 ^ 60) × (i < 2 ^ 50) × specs.Good k.now }
+    ensures { result ≡ specs.packed_at k.now d.now from i }
+{
+    if k.order >= 5 {
+        let a = apart(k, i);
+        let more = at8(d, from + a.low) as u32 + at8(d, from + a.low + 1) as u32 * 256 + at8(d, from + a.low + 2) as u32 * 65536;
+        let all = power(k.bits.saturating_sub(8) % 8);
+        return (at8(d, from + a.high) as u32 * all + (more >> a.up) % all) as u16;
+    }
+    let bit = i * k.bits as usize;
+    ((window(d, from, k.order, bit) >> above(k.order, k.bits, bit)) % power(k.bits % 16)) as u16
+}
+
+/// Puts it there.
+fn put_packed(k: &Kind, d: &mut Vec<u8>, from: usize, i: usize, v: u16)
+    requires { (from < 2 ^ 60) × (i < 2 ^ 50) × specs.Good k.now }
+    ensures { d.new ≡ specs.put_packed k.now from i v d.old }
+{
+    let v = v as u32 % power(k.bits % 16);
+    if k.order >= 5 {
+        let a = apart(k, i);
+        let all = power(k.bits.saturating_sub(8) % 8);
+        let more = (v % all) << a.up;
+        add(d, from + a.high, v / all);
+        add(d, from + a.low, more);
+        if k.bits == 14 {
+            add(d, from + a.low + 1, more / 256);
+            add(d, from + a.low + 2, more / 65536);
+        }
+        return;
+    }
+    let bit = i * k.bits as usize;
+    let all = v << above(k.order, k.bits, bit);
+    let up = upward(k.order);
+    add(d, from + turned(k.order, bit / 8), if up { all } else { all / 65536 });
+    add(d, from + turned(k.order, bit / 8 + 1), all / 256);
+    add(d, from + turned(k.order, bit / 8 + 2), if up { all / 65536 } else { all });
+}
+
+/// Byte j of the 4 bytes that three share.
+#[inline(always)]
+fn quarter(k: &Kind, j: usize) -> usize
+    requires { j < 4 }
+    ensures value { result ≡ specs.quarter k.now j }
+    ensures small { result < 4 }
+{
+    if k.swap { 3 - j } else { j }
+}
+
+/// Sample number i of those that lie three by three in 4 bytes.
+fn third(k: &Kind, d: &[u8], from: usize, i: usize) -> u16
+    requires { (from < 2 ^ 60) × (i < 2 ^ 50) }
+    ensures { result ≡ specs.third k.now d.now from i }
+{
+    let at = from + i / 3 * 4;
+    let a = at8(d, at + quarter(k, 0)) as u32 + at8(d, at + quarter(k, 1)) as u32 * 256;
+    let b = at8(d, at + quarter(k, 2)) as u32 + at8(d, at + quarter(k, 3)) as u32 * 256;
+    (((a + b * 65536) >> ((k.low as u32 + (i % 3) as u32 * 10) % 32)) % 1024) as u16
+}
+
+/// Puts it there, with the two bits that no sample has.
+fn put_third(k: &Kind, d: &mut Vec<u8>, from: usize, i: usize, v: u16)
+    requires { (from < 2 ^ 60) × (i < 2 ^ 50) }
+    ensures { d.new ≡ specs.put_third k.now from i v d.old }
+{
+    let at = from + i / 3 * 4;
+    let all = (v as u32) << ((i % 3) as u32 * 10) << (k.low as u32 % 32);
+    add(d, at + quarter(k, 0), all);
+    add(d, at + quarter(k, 1), all / 256);
+    add(d, at + quarter(k, 2), all / 65536);
+    add(d, at + quarter(k, 3), all / 16777216);
+    if k.low > 0 {
+        add(d, at + quarter(k, 0), k.same as u32);
+    } else {
+        add(d, at + quarter(k, 3), k.same as u32 * 64);
+    }
+}
+
+/// The sample at place i of the frame that begins at `from`.
+pub fn sample(k: &Kind, d: &[u8], from: usize, i: usize) -> u16
+    requires { (from < 2 ^ 60) × (i < 2 ^ 50) × specs.Good k.now }
+    ensures { result ≡ specs.sample k.now d.now from i }
+{
+    if k.some > 0 {
+        return if k.bits > 0 { packed_at(k, d, from, i) } else { third(k, d, from, i) };
+    }
+    if k.deep == 1 {
+        return at8(d, from + i) as u16;
+    }
+    let (a, b) = (at8(d, from + i) as u16, at8(d, from + i + 1) as u16);
+    if k.swap { a * 256 + b } else { a + b * 256 }
+}
+
+/// Puts it there. Where samples share their bytes, these have to be 0 before.
+pub fn put(k: &Kind, d: &mut Vec<u8>, from: usize, i: usize, v: u16)
+    requires { (from < 2 ^ 60) × (i < 2 ^ 50) × specs.Good k.now }
+    ensures { d.new ≡ specs.put k.now from i v d.old }
+{
+    if k.some > 0 {
+        if k.bits > 0 {
+            put_packed(k, d, from, i, v);
+        } else {
+            put_third(k, d, from, i, v);
+        }
+        return;
+    }
+    let (low, high) = ((v % 256) as u8, (v / 256) as u8);
+    if k.deep == 1 {
+        put8(d, from + i, low);
+        return;
+    }
+    put8(d, from + i, if k.swap { high } else { low });
+    put8(d, from + i + 1, if k.swap { low } else { high });
+}
+
+/// How many places so many bytes have.
+pub fn places(k: &Kind, bytes: u32) -> u32
+    requires { specs.Good k.now }
+    ensures value { result ≡ specs.places k.now bytes }
+    ensures small { result ≤ bytes }
+{
+    if k.some == 0 || k.room == 0 { bytes } else { bytes / k.room as u32 * k.some as u32 }
+}

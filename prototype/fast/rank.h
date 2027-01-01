@@ -97,11 +97,9 @@ static int rk_look(const uint8_t *in, int64_t n, int w, int skip, int *swap, int
     const int64_t words = (n - skip) / w;
     if (words < 2048) return 0;
     const int runs = words / RK_RUN < RK_RUNS ? (int)(words / RK_RUN) : RK_RUNS, count = runs * RK_RUN;
-    static __thread uint64_t x[N], key[N], set[N];
-    static __thread int32_t rank[N], base[N], at[1 << H], id[N], to[N];
-    static __thread RkOne one[N];
+    OWN(uint64_t, x, N); OWN(uint64_t, key, N); OWN(uint64_t, set, N); OWN(int32_t, rank, N); OWN(int32_t, base, N); OWN(int32_t, at, 1 << H); OWN(int32_t, id, N); OWN(int32_t, to, N); OWN(RkOne, one, N);
     int D = 0;
-    if (w > 2) memset(at, -1, sizeof at);
+    if (w > 2) memset(at, -1, (1 << H) * sizeof *at);
     for (int r = 0; r < runs; r++) {
         const int q = (int)((r * 37ll) % runs);       // the runs in an order that jumps about, so that the first few already tell
         const uint8_t *p = in + skip + (words - RK_RUN) * (runs > 1 ? q : 0) / (runs > 1 ? runs - 1 : 1) * w;
@@ -139,7 +137,7 @@ static int rk_look(const uint8_t *in, int64_t n, int w, int skip, int *swap, int
         for (int o = 0; o < (w == 2 ? 2 : 3); o++) {
             if (o && (low == 0 || low == D)) break;   // all have the same sign
             // The ranks in the other orders follow from the first: those with the highest bit set come first, and go down in floats.
-            static __thread uint64_t k[N];
+            OWN(uint64_t, k, N);
             for (int i = 0; i < count; i++) {
                 k[i] = rk_key(key[i], w, o);
                 rank[i] = o == 0 ? base[i] : base[i] < low ? base[i] + D - low : o == 1 ? base[i] - low : D - 1 - base[i];
@@ -227,8 +225,7 @@ static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap,
     }
     {   // what it saves, now that all values are known, and what the list of them takes
         enum { N = RK_RUNS * RK_RUN };
-        static __thread uint64_t key[N];
-        static __thread int32_t rank[N];
+        OWN(uint64_t, key, N); OWN(int32_t, rank, N);
         const int64_t words = z - a;
         const int runs = words / RK_RUN < RK_RUNS ? (int)(words / RK_RUN) : RK_RUNS;
         for (int r = 0; r < runs; r++) for (int j = 0; j < RK_RUN; j++) {
@@ -283,11 +280,10 @@ static void rk_give(const uint8_t *t, const Ranks *R, uint8_t *out) {
 // the words begin: from another byte on they are parts of two pixels, and many more of them differ.
 static int rk_differ(const uint8_t *in, int64_t n, int w, int skip) {       // how many words differ, of up to 4096 from all over the data
     enum { H = 13, RUNS = 32 };
-    static __thread int32_t at[1 << H];
-    static __thread uint64_t set[RUNS * RK_RUN];
+    OWN(int32_t, at, 1 << H); OWN(uint64_t, set, RUNS * RK_RUN);
     const int64_t words = (n - skip) / w;
     int D = 0;
-    memset(at, -1, sizeof at);
+    memset(at, -1, (1 << H) * sizeof *at);
     for (int r = 0; r < RUNS; r++) {
         const uint8_t *const p = in + skip + (words - RK_RUN) * r / (RUNS - 1) * w;
         for (int i = 0; i < RK_RUN; i++) {
@@ -523,8 +519,8 @@ static int rk_scale(const uint8_t *t, int64_t words, int wide, int m, int32_t *t
 }
 // Does a stand before b about as often as b before a? In a picture it does, as left and right are alike, but not in text or programs. 0 if so, 1 if each pair has one direction.
 static double rk_one_sided(const uint8_t *in, int64_t n) {
-    static __thread uint16_t c[256][256];
-    memset(c, 0, sizeof c);
+    OWN2(uint16_t, c, 256, 256);
+    memset(c, 0, 256 * sizeof *c);
     const int runs = n > RK_GLANCE ? 16 : 1;
     const int64_t run = n > RK_GLANCE ? RK_GLANCE / 16 : n;
     for (int q = 0; q < runs; q++) {

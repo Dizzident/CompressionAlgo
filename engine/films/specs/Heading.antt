@@ -1,0 +1,307 @@
+-- The notes in front of a film's frames, written: what each of them says, and that it is read as it was meant.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.films.specs use
+    Next, Known, all_arranged, all_placed, covered, film, film_1, film_2, film_3, film_4, film_5, film_6, film_7, filmed, fits, follow, form, form_1, form_2, form_3, formed, next_place, next_table, next_table_1, no_place, no_order, odd_ones, old_table,
+    order, place_of, placed, placed_1, placed_2, placed_3, plane_of, room_of, samples, samples_0, samples_1, samples_2, samples_3, sizes_of, spot, suits, tables, tries, with_levels, with_place, within
+from Rattle.films.specs.Loops use tries-next, tries-none
+from Rattle.films.types use Form, Place, Samples, Tables
+from Rattle.headers.specs.Writing use within-put
+use Rattle.kinds.specs as kinds
+from Rattle.kinds.types use Kind
+from Rattle.levels.specs use all_runs, first, levels, more_one, ranks, run, run_1, run_2, shift, shifted
+from Rattle.levels.types use Levels
+from Rattle.levels.types use Run as Steps
+from Rattle.lists.specs use get
+from Rattle.sides.specs.Loops use each
+from Rattle.sides.types use Plane, Sizes
+from native.Nat use pow-le-pow_right
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-append, length-set, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- notes of many steps
+
+unfoldable pub notes_to : (ℕ → List ℕ) → ℕ → List ℕ
+notes_to note zero = []
+notes_to note (suc m) = notes_to note m ++ note m
+
+-- If every step reads its own note, all of them read all. `join` puts what is known and what is left to read together. D is how much there has to be behind each note.
+pub steps-read : {S T : Type 0} (join : S → List ℕ → T) (f : ℕ → T → Option T) (at : ℕ → S) (note : ℕ → List ℕ) (D m : ℕ) →
+    ((i : ℕ) (tail : List ℕ) → i < m → D ≤ length tail → f i (join (at i) (note i ++ tail)) ≡ Some (join (at (suc i)) tail)) → (tail : List ℕ) → D ≤ length tail →
+    tries f m (join (at 0) (notes_to note m ++ tail)) ≡ Some (join (at m) tail)
+unfolding notes_to
+steps-read join f at note D zero h tail far = tries-none f (join (at 0) tail)
+steps-read join f at note D (suc m) h tail far =
+    ap (λ l. tries f (suc m) (join (at 0) l)) (append_assoc (notes_to note m) (note m) tail)
+      ∙ tries-next f m (suc m) _ _ _ (steps-read join f at note D m (λ i tail lt. h i tail (omega lt)) (note m ++ tail) (omega (far, length-append (note m) tail))) (h m tail omega far) refl
+
+-- Steps that change nothing.
+pub steps-idle : {T : Type 0} (f : ℕ → T → Option T) (x y : T) (m k : ℕ) → tries f m x ≡ Some y → ((i : ℕ) → f i y ≡ Some y) → tries f (m + k) x ≡ Some y
+steps-idle f x y m zero so idle = ap (λ n. tries f n x) omega ∙ so
+steps-idle f x y m (suc k) so idle = tries-next f (m + k) (m + suc k) x y (Some y) (steps-idle f x y m k so idle) (idle (m + k)) omega
+
+-- ---- how the samples lie
+
+-- How many bits they have, whether the planes behind the first have half as many columns or rows, how many bytes a sample has, and which kind it is.
+pub record Sampling : Type 0 where
+  pub bits : ℕ
+  pub half : ℕ
+  pub low : ℕ
+  pub deep : ℕ
+  pub number : ℕ
+  pub kind : Kind
+
+abbrev pub samples_of : Sampling → Samples
+samples_of s = record { bits = s.bits; half = s.half; low = s.low; kind = s.kind }
+
+pub samples_notes : Sampling → List ℕ
+samples_notes s = put s.bits ++ (put (4 * s.deep + 2 * s.half + s.low) ++ cond (eqb s.deep 1) [] (put s.number))
+
+abbrev pub Samples_good : ℕ → Sampling → Type 0
+Samples_good count s =
+    (8 ≤ s.bits) × (s.bits ≤ 14) × (s.half < 2) × (s.low < 2) × (((s.deep ≡ 1) × (s.number ≡ 0)) ⊎ ((s.deep ≡ 2) × (s.number < 256))) × (kinds.kind s.deep s.number ≡ Some s.kind) × (suits (samples_of s) count ≡ true)
+
+pub samples-back : (count : ℕ) (s : Sampling) (tail : List ℕ) → Samples_good count s → samples count (samples_notes s ++ tail) ≡ Some (samples_of s, tail)
+unfolding samples samples_notes
+samples-back count s tail g =
+    let form = 4 * s.deep + 2 * s.half + s.low in
+    let few : (4 ≤ form) × (form ≤ 11) = elim g.4 [ | inl a ↦ (omega a.0, omega (a.0, g.2, g.3)) | inr a ↦ (omega a.0, omega (a.0, g.2, g.3)) ] in
+    let deep : form / 4 ≡ s.deep = omega (g.2, g.3) in
+    let half : form / 2 % 2 ≡ s.half = omega (g.2, g.3) in
+    let low : form % 2 ≡ s.low = omega g.3 in
+    let kinded : (l : List ℕ) → follow (kinds.kind (form / 4) s.number) (samples_3 count s.bits form l) ≡ Some (samples_of s, l) = λ l.
+          ap (λ d. follow (kinds.kind d s.number) (samples_3 count s.bits form l)) deep ∙ ap (λ k. follow k (samples_3 count s.bits form l)) g.5
+            ∙ ap (λ h. let t : Samples = record { bits = s.bits; half = h; low = form % 2; kind = s.kind } in cond (suits t count) (Some (t, l)) None) half
+            ∙ ap (λ h. let t : Samples = record { bits = s.bits; half = s.half; low = h; kind = s.kind } in cond (suits t count) (Some (t, l)) None) low ∙ ap (λ c. cond c (Some (samples_of s, l)) None) g.6 in
+    let more = cond (eqb s.deep 1) [] (put s.number) in
+    ap (samples count) (append_assoc (put s.bits) (put form ++ more) tail ∙ ap (λ l. put s.bits ++ l) (append_assoc (put form) more tail))
+      ∙ ap (λ x. follow x (samples_0 count)) (within-put 8 14 s.bits (put form ++ (more ++ tail)) g.0 g.1 (omega g.1))
+      ∙ ap (λ x. follow x (samples_1 count s.bits)) (within-put 4 11 form (more ++ tail) few.0 few.1 (omega few.1))
+      ∙ elim g.4 [
+          | inl one ↦
+              ap (λ c. follow (cond c (within 0 255 (more ++ tail)) (Some (0, more ++ tail))) (samples_2 count s.bits form)) ((leb-eq-false_iff 8 form).1 (omega (one.0, g.2, g.3)))
+                ∙ ap (λ m. samples_2 count s.bits form (m, more ++ tail)) (sym one.1) ∙ kinded (more ++ tail) ∙ ap (λ c. Some (samples_of s, cond c [] (put s.number) ++ tail)) ((eqb-eq-true_iff s.deep 1).1 one.0)
+          | inr two ↦
+              ap (λ c. follow (cond c (within 0 255 (more ++ tail)) (Some (0, more ++ tail))) (samples_2 count s.bits form)) ((leb-eq-true_iff 8 form).1 (omega two.0))
+                ∙ ap (λ c. follow (within 0 255 (cond c [] (put s.number) ++ tail)) (samples_2 count s.bits form)) ((eqb-eq-false_iff s.deep 1).1 (λ e. absurd (omega (e, two.0))))
+                ∙ ap (λ x. follow x (samples_2 count s.bits form)) (within-put 0 255 s.number tail omega (omega two.1) (omega two.1)) ∙ kinded tail
+          ]
+
+-- ---- the values that occur
+
+-- What is said of a plane: that it takes all values as they are (0), that it has the table of the plane before (1), or how many values it has, which the first one
+-- is, and then in runs how far it is from each to the next and how many times.
+pub record Table_said : Type 0 where
+  pub used : ℕ
+  pub first : ℕ
+  pub many : ℕ
+  pub runs : ℕ → ℕ × ℕ
+
+unfoldable pub run_note : Table_said → ℕ → List ℕ
+run_note b i = put (b.runs i).0 ++ put (b.runs i).1
+
+pub table_note : Table_said → List ℕ
+table_note b = put b.used ++ cond (ltb b.used 2) [] (put b.first ++ notes_to (run_note b) b.many)
+
+unfoldable pub run_after : ℕ × ℕ → Steps → Steps
+run_after r w = record (each (more_one r.0) r.1 w) { step = r.0; even = w.even && (eqb w.step 0 || eqb w.step r.0) }
+
+unfoldable pub run_at : Table_said → ℕ → Steps
+run_at b zero = record { values = [ b.first ]; last = b.first; step = 0; even = true }
+run_at b (suc i) = run_after (b.runs i) (run_at b i)
+
+abbrev pub levels_of : Table_said → Levels
+levels_of b = let w = run_at b b.many in record { shift = shift w; values = w.values; ranks = ranks w.values }
+
+-- That the runs stay within the values that there are, and give as many as is said.
+abbrev pub Runs_good : ℕ → Table_said → Type 0
+Runs_good most b =
+    (b.first ≤ most) × (b.many ≤ b.used) × (length (run_at b b.many).values ≡ b.used)
+      × ((i : ℕ) → i < b.many → (1 ≤ (b.runs i).0) × ((b.runs i).0 ≤ most) × (1 ≤ (b.runs i).1) × ((b.runs i).1 ≤ b.used - length (run_at b i).values) × ((b.runs i).0 * (b.runs i).1 ≤ most - (run_at b i).last))
+
+one-run : (most : ℕ) (b : Table_said) (i : ℕ) (tail : List ℕ) → most < 65536 → b.used ≤ 16384 → Runs_good most b → i < b.many → run b.used most (run_at b i, run_note b i ++ tail) ≡ Some (run_at b (suc i), tail)
+unfolding run run_note run_at run_after
+one-run most b i tail small few g lt =
+    let w = run_at b i in
+    let r = b.runs i in
+    let h = g.3 i lt in
+    ap (λ c. cond c (Some (w, run_note b i ++ tail)) (follow (within 1 most (run_note b i ++ tail)) (run_1 b.used most w))) ((leb-eq-false_iff b.used (length w.values)).1 (omega (h.2, h.3)))
+      ∙ ap (λ l. follow (within 1 most l) (run_1 b.used most w)) (append_assoc (put r.0) (put r.1) tail)
+      ∙ ap (λ x. follow x (run_1 b.used most w)) (within-put 1 most r.0 (put r.1 ++ tail) h.0 h.1 (omega (h.1, small)))
+      ∙ ap (λ x. follow x (run_2 b.used most w r.0)) (within-put 1 (b.used - length w.values) r.1 tail h.2 h.3 (omega (h.3, few)))
+      ∙ ap (λ c. cond c None (Some (run_after r w, tail))) ((ltb-eq-false_iff (most - w.last) (r.0 * r.1)).1 (omega h.4))
+
+runs-back : (most : ℕ) (b : Table_said) (tail : List ℕ) → most < 65536 → b.used ≤ 16384 → Runs_good most b → levels b.used most (put b.first ++ (notes_to (run_note b) b.many ++ tail)) ≡ Some (levels_of b, tail)
+unfolding levels run run_at
+runs-back most b tail small few g =
+    let start : Steps = record { values = [ b.first ]; last = b.first; step = 0; even = true } in
+    let w = run_at b b.many in
+    let read : tries (λ i. run b.used most) b.many (start, notes_to (run_note b) b.many ++ tail) ≡ Some (w, tail) =
+          steps-read {S = Steps} {T = Steps × List ℕ} (λ s l. (s, l)) (λ i. run b.used most) (run_at b) (run_note b) 0 b.many (λ i tail lt far. one-run most b i tail small few g lt) tail omega in
+    let idle : (i : ℕ) → run b.used most (w, tail) ≡ Some (w, tail) = λ i. ap (λ c. cond c (Some (w, tail)) (follow (within 1 most tail) (run_1 b.used most w))) ((leb-eq-true_iff b.used (length w.values)).1 (omega g.2)) in
+    ap (λ x. follow x (first b.used most)) (within-put 0 most b.first (notes_to (run_note b) b.many ++ tail) omega g.0 (omega (g.0, small)))
+      ∙ ap (λ x. follow x all_runs)
+        (ap (λ n. tries (λ i. run b.used most) n (start, notes_to (run_note b) b.many ++ tail)) (omega g.1) ∙ steps-idle (λ i. run b.used most) (start, notes_to (run_note b) b.many ++ tail) (w, tail) b.many (b.used - b.many) read idle)
+
+unfoldable pub after_table : Table_said → ℕ → Tables → Tables
+after_table b k w =
+    cond (ltb b.used 2) (record w { which = set w.which k (cond (eqb b.used 1) (cond (ltb 0 k) (get w.which (k - 1)) 0) 0) })
+      (record { all = w.all ++ [ levels_of b ]; which = set w.which k (length w.all + 1) })
+
+unfoldable pub table_at : (ℕ → Table_said) → ℕ → Tables
+table_at said zero = record { all = []; which = replicate 4 0 }
+table_at said (suc k) = after_table (said k) k (table_at said k)
+
+-- That the plane before has a table if this one has the same, and that the runs are such as are read.
+abbrev pub Table_good : ℕ → ℕ → (ℕ → Table_said) → ℕ → Type 0
+Table_good bits room said k =
+    let b = said k in
+    (b.used ≤ 2 ^ bits) × (b.used ≡ 1 → (0 < k) × (0 < get (table_at said k).which (k - 1))) × (2 ≤ b.used → Runs_good (2 ^ room - 1) b)
+
+one-table : (bits room : ℕ) (said : ℕ → Table_said) (k : ℕ) (tail : List ℕ) → bits ≤ 14 → room ≤ 16 → Table_good bits room said k →
+    next_table bits room k (table_at said k, table_note (said k) ++ tail) ≡ Some (table_at said (suc k), tail)
+unfolding next_table table_at after_table table_note
+one-table bits room said k tail few small g =
+    let b = said k in
+    let w = table_at said k in
+    let runs = put b.first ++ notes_to (run_note b) b.many in
+    let p : 2 ^ bits ≤ 2 ^ 14 = pow-le-pow_right {n = 2} omega few in
+    let q : 2 ^ room ≤ 2 ^ 16 = pow-le-pow_right {n = 2} omega small in
+    let small2 : 2 ^ room - 1 < 65536 = omega q in
+    ap (λ l. follow (within 0 (2 ^ bits) l) (next_table_1 room k w)) (append_assoc (put b.used) (cond (ltb b.used 2) [] runs) tail)
+      ∙ ap (λ x. follow x (next_table_1 room k w)) (within-put 0 (2 ^ bits) b.used (cond (ltb b.used 2) [] runs ++ tail) omega g.0 (omega (g.0, p)))
+      ∙ go (ltb b.used 2) refl
+  where
+    go : (few2 : Bool) → ltb (said k).used 2 ≡ few2 →
+        next_table_1 room k (table_at said k) ((said k).used, cond (ltb (said k).used 2) [] (put (said k).first ++ notes_to (run_note (said k)) (said k).many) ++ tail) ≡ Some (after_table (said k) k (table_at said k), tail)
+    go true e =
+        let b = said k in
+        let w = table_at said k in
+        let runs = put b.first ++ notes_to (run_note b) b.many in
+        let before = cond (ltb 0 k) (get w.which (k - 1)) 0 in
+        let after = record w { which = set w.which k (cond (eqb b.used 1) before 0) } in
+        let there : (eqb b.used 1 && eqb before 0) ≡ false = elim (let c : (b.used ≡ 1) ⊎ (b.used ≢ 1) = grind in c) [
+              | inl one ↦
+                  ap (λ c. c && eqb before 0) ((eqb-eq-true_iff b.used 1).1 one)
+                    ∙ (eqb-eq-false_iff before 0).1 (λ z. absurd (omega (z, ap (λ c. cond c (get w.which (k - 1)) 0) ((ltb-eq-true_iff 0 k).1 (g.1 one).0), (g.1 one).1)))
+              | inr other ↦ ap (λ c. c && eqb before 0) ((eqb-eq-false_iff b.used 1).1 other)
+              ] in
+        ap (λ c. next_table_1 room k w (b.used, cond c [] runs ++ tail)) e ∙ ap (λ c. cond c (old_table k w b.used tail) (follow (levels b.used (2 ^ room - 1) tail) (with_levels k w))) e
+          ∙ ap (λ c. cond c None (Some (after, tail))) there ∙ ap (λ c. Some (cond c after (record { all = w.all ++ [ levels_of b ]; which = set w.which k (length w.all + 1) }), tail)) (sym e)
+    go false e =
+        let b = said k in
+        let w = table_at said k in
+        let runs = put b.first ++ notes_to (run_note b) b.many in
+        let more : 2 ≤ b.used = (ltb-eq-false_iff b.used 2).0 e in
+        let p : 2 ^ bits ≤ 2 ^ 14 = pow-le-pow_right {n = 2} omega few in
+        let q : 2 ^ room ≤ 2 ^ 16 = pow-le-pow_right {n = 2} omega small in
+        let old = record w { which = set w.which k (cond (eqb b.used 1) (cond (ltb 0 k) (get w.which (k - 1)) 0) 0) } in
+        ap (λ c. next_table_1 room k w (b.used, cond c [] runs ++ tail)) e ∙ ap (λ c. cond c (old_table k w b.used (runs ++ tail)) (follow (levels b.used (2 ^ room - 1) (runs ++ tail)) (with_levels k w))) e
+          ∙ ap (λ l. follow (levels b.used (2 ^ room - 1) l) (with_levels k w)) (append_assoc (put b.first) (notes_to (run_note b) b.many) tail)
+          ∙ ap (λ x. follow x (with_levels k w)) (runs-back (2 ^ room - 1) b tail (omega q) (omega (g.0, p)) (g.2 more))
+          ∙ ap (λ c. Some (cond c old (record { all = w.all ++ [ levels_of b ]; which = set w.which k (length w.all + 1) }), tail)) (sym e)
+
+-- The tables of all planes. If the samples hold bits that are put aside, nothing is said.
+unfoldable pub tables_of : Kind → ℕ → (ℕ → Table_said) → Tables
+tables_of kind count said = cond (ltb 0 kind.aside) (record { all = [ shifted kind.aside ]; which = replicate 4 1 }) (table_at said count)
+
+pub tables_notes : Kind → ℕ → (ℕ → Table_said) → List ℕ
+tables_notes kind count said = cond (ltb 0 kind.aside) [] (notes_to (λ k. table_note (said k)) count)
+
+pub tables-back : (s : Samples) (count : ℕ) (said : ℕ → Table_said) (tail : List ℕ) → s.bits ≤ 14 → kinds.width s.kind ≤ 16 → (ltb 0 s.kind.aside ≡ false → (k : ℕ) → k < count → Table_good s.bits (kinds.width s.kind) said k) →
+    tables s count (tables_notes s.kind count said ++ tail) ≡ Some (tables_of s.kind count said, tail)
+unfolding tables tables_notes tables_of table_at
+tables-back s count said tail few small g = go (ltb 0 s.kind.aside) refl
+  where
+    Goal : Bool → Type 0
+    Goal c =
+        cond c (Some (record { all = [ shifted s.kind.aside ]; which = replicate 4 1 }, cond c [] (notes_to (λ k. table_note (said k)) count) ++ tail))
+          (tries (next_table s.bits (kinds.width s.kind)) count (record { all = []; which = replicate 4 0 }, cond c [] (notes_to (λ k. table_note (said k)) count) ++ tail))
+          ≡ Some (cond c (record { all = [ shifted s.kind.aside ]; which = replicate 4 1 }) (table_at said count), tail)
+    go : (c : Bool) → ltb 0 s.kind.aside ≡ c → Goal (ltb 0 s.kind.aside)
+    go true e = subst Goal (sym e) refl
+    go false e =
+        subst Goal (sym e)
+          (steps-read {S = Tables} {T = Tables × List ℕ} (λ s l. (s, l)) (next_table s.bits (kinds.width s.kind)) (table_at said) (λ k. table_note (said k)) 0 count (λ k tail lt far. one-table s.bits (kinds.width s.kind) said k tail few small (g e k lt)) tail omega)
+
+-- How many samples have values that aren't in the tables; that is said only if there can be such.
+abbrev pub odds_said : Kind → Tables → Bool
+odds_said k t = ltb 0 (length t.all) && (eqb k.deep 2 && eqb k.aside 0)
+
+pub odds_note : Kind → Tables → ℕ → List ℕ
+odds_note k t odds = cond (odds_said k t) (put odds) []
+
+pub odds-back : (k : Kind) (t : Tables) (n odds : ℕ) (tail : List ℕ) → odds ≤ n → odds < 18446744073709551616 → (odds_said k t ≡ false → odds ≡ 0) → odd_ones k t n (odds_note k t odds ++ tail) ≡ Some (odds, tail)
+unfolding odd_ones odds_note
+odds-back k t n odds tail le lt none = go (odds_said k t) refl
+  where
+    Goal : Bool → Type 0
+    Goal c = cond c (within 0 n (cond c (put odds) [] ++ tail)) (Some (0, cond c (put odds) [] ++ tail)) ≡ Some (odds, tail)
+    go : (c : Bool) → odds_said k t ≡ c → Goal (odds_said k t)
+    go true e = subst Goal (sym e) (within-put 0 n odds tail omega le lt)
+    go false e = subst Goal (sym e) (ap (λ o. Some (o, tail)) (sym (none e)))
+
+-- ---- how large a frame is, and where its planes lie
+
+pub form_notes : Form → List ℕ
+form_notes f = put f.wide ++ (put f.high ++ (put f.bytes ++ put f.spare))
+
+abbrev pub Form_good : Kind → ℕ → Form → Type 0
+Form_good k n f = (16 ≤ f.wide) × (f.wide ≤ 65536) × (16 ≤ f.high) × (f.high ≤ 65536) × (256 ≤ f.bytes) × (f.bytes ≤ n) × (f.bytes < 18446744073709551616) × (f.spare ≤ 15) × (fits f k ≡ true)
+
+pub form-back : (k : Kind) (n : ℕ) (f : Form) (tail : List ℕ) → Form_good k n f → form k n (form_notes f ++ tail) ≡ Some (f, tail)
+unfolding form form_notes
+form-back k n f tail g =
+    let c = put f.spare in
+    let b = put f.bytes ++ c in
+    let a = put f.high ++ b in
+    ap (form k n) (append_assoc (put f.wide) a tail ∙ ap (λ l. put f.wide ++ l) (append_assoc (put f.high) b tail ∙ ap (λ l. put f.high ++ l) (append_assoc (put f.bytes) c tail)))
+      ∙ ap (λ x. follow x (form_1 k n)) (within-put 16 65536 f.wide _ g.0 g.1 (omega g.1)) ∙ ap (λ x. follow x (form_2 k n f.wide)) (within-put 16 65536 f.high _ g.2 g.3 (omega g.3))
+      ∙ ap (λ x. follow x (form_3 k f.wide f.high)) (within-put 256 n f.bytes _ g.4 g.5 g.6) ∙ ap (λ x. follow x (formed k f.wide f.high f.bytes)) (within-put 0 15 f.spare tail omega g.7 (omega g.7)) ∙ ap (λ c. cond c (Some (f, tail)) None) g.8
+
+unfoldable pub place_note : Place → List ℕ
+place_note l = put l.at ++ (put l.line ++ put l.step)
+
+-- That the samples of a plane lie in a frame of `room` bytes, and in rows that are long enough.
+abbrev pub Place_good : Plane → ℕ → ℕ → ℕ → Place → Type 0
+Place_good p room deep far l =
+    (l.at ≤ room) × (1 ≤ l.line) × (l.line ≤ room) × (deep ≤ l.step) × (l.step ≤ far) × ((p.wide - 1) * l.step + deep ≤ l.line) × (spot l (p.high - 1) (p.wide - 1) + deep ≤ room)
+
+place-back : (p : Plane) (room deep far : ℕ) (l : Place) (tail : List ℕ) → room < 18446744073709551616 → far ≤ 16 → Place_good p room deep far l → placed p room deep far (place_note l ++ tail) ≡ Some (l, tail)
+unfolding placed place_note
+place-back p room deep far l tail small few g =
+    ap (placed p room deep far) (append_assoc (put l.at) (put l.line ++ put l.step) tail ∙ ap (λ x. put l.at ++ x) (append_assoc (put l.line) (put l.step) tail))
+      ∙ ap (λ x. follow x (placed_1 p room deep far)) (within-put 0 room l.at _ omega g.0 (omega (g.0, small))) ∙ ap (λ x. follow x (placed_2 p room deep far l.at)) (within-put 1 room l.line _ g.1 g.2 (omega (g.2, small)))
+      ∙ ap (λ x. follow x (placed_3 p room deep l.at l.line)) (within-put deep far l.step tail g.3 g.4 (omega (g.4, few)))
+      ∙ ap (λ c. cond (c || ltb room (spot l (p.high - 1) (p.wide - 1) + deep)) None (Some (l, tail))) ((ltb-eq-false_iff l.line ((p.wide - 1) * l.step + deep)).1 g.5)
+      ∙ ap (λ c. cond c None (Some (l, tail))) ((ltb-eq-false_iff room (spot l (p.high - 1) (p.wide - 1) + deep)).1 g.6)
+
+unfoldable pub places_at : (ℕ → Place) → ℕ → List Place
+places_at at_ zero = replicate 4 no_place
+places_at at_ (suc k) = set (places_at at_ k) k (at_ k)
+
+pub placed-at : (at_ : ℕ → Place) (n k : ℕ) → k < n → n ≤ 4 → get_or (places_at at_ n) k no_place ≡ at_ k
+unfolding places_at replicate
+placed-at at_ zero k lt few = absurd (omega lt)
+placed-at at_ (suc n) k lt few =
+    elim (let c : (k ≡ n) ⊎ (n ≢ k) = omega in c) [
+      | inl e ↦ subst (λ k. get_or (set (places_at at_ n) n (at_ n)) k no_place ≡ at_ k) (sym e) (get_or-set_same (places_at at_ n) n (at_ n) no_place (omega (four n, few)))
+      | inr apart ↦ get_or-set-ne (places_at at_ n) n k (at_ n) no_place apart ∙ placed-at at_ n k (omega (lt, let e : k ≢ n = λ e. apart (sym e) in e)) (omega few)
+      ]
+  where
+    four : (n : ℕ) → length (places_at at_ n) ≡ 4
+    four zero = refl
+    four (suc n) = length-set (places_at at_ n) n (at_ n) ∙ four n
+
+pub places-back : (z : Sizes) (room deep far : ℕ) (at_ : ℕ → Place) (tail : List ℕ) → room < 18446744073709551616 → far ≤ 16 → ((k : ℕ) → k < z.count → Place_good (plane_of z k) room deep far (at_ k)) →
+    all_placed z room deep far (notes_to (λ k. place_note (at_ k)) z.count ++ tail) ≡ Some (places_at at_ z.count, tail)
+unfolding all_placed places_at next_place
+places-back z room deep far at_ tail small few g =
+    steps-read {S = List Place} {T = List Place × List ℕ} (λ s l. (s, l)) (next_place z room deep far) (places_at at_) (λ k. place_note (at_ k)) 0 z.count
+      (λ k tail lt h. ap (λ x. follow x (with_place k (places_at at_ k))) (place-back (plane_of z k) room deep far (at_ k) tail small few (g k lt))) tail omega

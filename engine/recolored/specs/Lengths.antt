@@ -1,0 +1,75 @@
+-- Where the frames of a film of colors lie, and how long it is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.films.specs use follow
+from Rattle.lists.specs use get
+from Rattle.recolored.specs use Fits, Long, Ends, Ordered, Row, cut, ended, frame, less, made, no_row, pixel, planes, put_color, put_spare, row
+from Rattle.recolored.types use Colors, Tables
+from Rattle.sides.specs.Loops use each, each-keeps
+from RattleGenerated.Prelude use None, Option, Some, ◌≡◌
+from native.Bool use ltb
+from native.List use drop, get_or, get_or-append, get_or-append_right, length, length-append, length-drop, length-replicate, length-set, length-take, replicate, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- where they begin and end
+
+pub ended-suc : (c : Colors) (i : ℕ) → ended c (suc i) ≡ get c.starts i + c.shape.bytes
+unfolding ended
+ended-suc c i = grind_qf
+
+pub ended-none : (c : Colors) → ended c 0 ≡ 0
+unfolding ended
+ended-none c = grind_qf
+
+-- So many frames take at least so many bytes.
+pub ended-least : (c : Colors) (n i : ℕ) → Fits n c → i ≤ length c.starts → i * c.shape.bytes ≤ ended c i
+ended-least c n zero fit le = omega
+ended-least c n (suc i) fit le =
+    let before = ended-least c n i fit (omega le) in
+    let one : suc i * c.shape.bytes ≡ i * c.shape.bytes + c.shape.bytes = omega in omega (one, before, fit.0 i le, ended-suc c i)
+
+pub ended-most : (c : Colors) (n i k : ℕ) → Fits n c → i + k ≡ length c.starts → ended c i ≤ n
+ended-most c n i zero fit e = subst (λ j. ended c j ≤ n) (sym (omega e)) fit.1
+ended-most c n i (suc k) fit e = omega (ended-most c n (suc i) k fit (omega e), fit.0 i (omega e), ended-suc c i)
+
+-- The frames are so much longer than their planes, which all of them together are too.
+pub shorter : (c : Colors) (n i : ℕ) → Fits n c → i ≤ length c.starts → i * less c ≤ ended c i
+shorter c n i fit le =
+    let one : i * less c + i * planes c.shape c.amounts ≡ i * c.shape.bytes = grind in omega (one, ended-least c n i fit le)
+
+-- One more frame behind the others.
+pub ordered-more : (bytes : ℕ) (l : List ℕ) (end_ from_ : ℕ) → Ordered bytes l end_ → end_ ≤ from_ → Ordered bytes (l ++ [ from_ ]) (from_ + bytes)
+ordered-more bytes l end_ from_ good le = (λ i lt. each_one i lt, last)
+  where
+    all : length (l ++ [ from_ ]) ≡ suc (length l)
+    all = grind_qf only (length-append l [ from_ ])
+    same : (i : ℕ) → i < length l → get (l ++ [ from_ ]) i ≡ get l i
+    same i lt = get_or-append l [ from_ ] 0 i lt
+    new : get (l ++ [ from_ ]) (length l) ≡ from_
+    new = let none : length l - length l ≡ 0 = omega in get_or-append_right l [ from_ ] 0 (length l) omega ∙ ap (λ k. get_or [ from_ ] k 0) none
+    each_one : (i : ℕ) → i < length (l ++ [ from_ ]) → cond (ltb 0 i) (get (l ++ [ from_ ]) (i - 1) + bytes) 0 ≤ get (l ++ [ from_ ]) i
+    each_one zero lt = grind_qf
+    each_one (suc i) lt =
+        let cases : (suc i < length l) ⊎ (suc i ≡ length l) = omega (lt, all) in
+        let before : i < length l = omega (lt, all) in
+        let back : suc i - 1 ≡ i = omega in
+        let at_l : get l (suc i - 1) ≡ get l i = ap (λ k. get l k) back in
+        let at_new : get (l ++ [ from_ ]) (suc i - 1) ≡ get l i = ap (λ k. get (l ++ [ from_ ]) k) back ∙ same i before in
+        elim cases [
+          | inl less_ ↦ grind_qf only (good.0 (suc i) less_, same (suc i) less_, at_l, at_new)
+          | inr is ↦
+              let end_is : get l i + bytes ≡ end_ = grind_qf only (good.1, is, ap (λ k. get l (k - 1)) is, at_l) in
+              let from_is : get (l ++ [ from_ ]) (suc i) ≡ from_ = ap (λ k. get (l ++ [ from_ ]) k) is ∙ new in grind_qf only (end_is, le, from_is, at_new)
+          ]
+    last : cond (ltb 0 (length (l ++ [ from_ ]))) (get (l ++ [ from_ ]) (length (l ++ [ from_ ]) - 1) + bytes) 0 ≡ from_ + bytes
+    last = let back : length (l ++ [ from_ ]) - 1 ≡ length l = omega all in grind_qf only (all, new, ap (λ k. get (l ++ [ from_ ]) k) back)
+
+-- What the places of frame i allow to move.
+pub near : (c : Colors) (n i : ℕ) → Fits n c → i < length c.starts → (less c * i ≤ ended c i) × (ended c i ≤ get c.starts i) × (get c.starts i + c.shape.bytes ≤ n) × (planes c.shape c.amounts + less c ≡ c.shape.bytes)
+near c n i fit lt =
+    let all : suc i + (length c.starts - suc i) ≡ length c.starts = omega lt in
+    let turned : less c * i ≡ i * less c = grind in
+    (omega (turned, shorter c n i fit (omega lt)), fit.0 i lt, omega (ended-suc c i, ended-most c n (suc i) (length c.starts - suc i) fit all), omega fit.2)

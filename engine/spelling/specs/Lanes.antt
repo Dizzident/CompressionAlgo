@@ -1,0 +1,196 @@
+-- What 8 lanes hold after each step, against what one context or counter after another gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
+from Rattle.contexts.specs use first, often, on, second
+from Rattle.contexts.types use Known
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-select_lanes, length-select_lanes
+from Rattle.core.specs.Numbers.Simd use both, i16, u16, u32
+from Rattle.lanes.specs.Steps use mapped, repeated, taken, zipped
+from Rattle.lists.specs use get, geti, listed, odds, wrap
+from Rattle.lists.specs.Lemmas use get-listed, length-listed, listed-same
+from Rattle.spelling.specs use all_told, half_of, halved, halves, nor, told
+from Rattle.spelling.types use Half, ODDS, Voices
+from RattleGenerated.Prelude use bit_and, pos, ℤ, ◌-ℤ◌
+from RattleIntegers.Integer use neg_ℤ
+from RattleOwnership.Slice.Masks use select_lanes
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, zip_with, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- vectors, lane by lane
+
+mod _ {A : Type 0} where
+  all-of : (l : List A) (n : ℕ) → length l ≡ n → take n l ≡ l
+  all-of [] zero e = refl
+  all-of [] (suc n) e = absurd (omega e)
+  all-of (x ∷ l) zero e = absurd (omega e)
+  all-of (x ∷ l) (suc n) e = ap (λ r. x ∷ r) (all-of l n (omega e))
+
+  pub each : (l : List A) (d : A) (n : ℕ) → length l ≡ n → l ≡ listed (λ j. get_or l j d) n
+  each l d n e = sym (all-of l n e) ∙ taken l d n (omega e)
+
+  pub same-for : {v : A} (r : List A) → r ≡ replicate 8 v → r ≡ listed (λ _. v) 8
+  same-for {v} r e = e ∙ repeated v 8
+
+  -- One of two, by a choice that is the same for all lanes.
+  pub if-true : (b : Bool) (f g : ℕ → A) (r : List A) → b ≡ true → r ≡ listed f 8 → r ≡ listed (λ j. cond b (f j) (g j)) 8
+  if-true b f g r is e = e ∙ ap (λ b. listed (λ j. cond b (f j) (g j)) 8) (sym is)
+
+  pub if-false : (b : Bool) (f g : ℕ → A) (r : List A) → b ≡ false → r ≡ listed g 8 → r ≡ listed (λ j. cond b (f j) (g j)) 8
+  if-false b f g r is e = e ∙ ap (λ b. listed (λ j. cond b (f j) (g j)) 8) (sym is)
+
+  -- A mask chooses for each lane.
+  pub chosen : (d : A) (p : ℕ → Bool) (f g : ℕ → A) (m : List Bool) (t e r : List A) → m ≡ listed p 8 → t ≡ listed f 8 → e ≡ listed g 8 → r ≡ select_lanes m t e →
+      r ≡ listed (λ j. cond (p j) (f j) (g j)) 8
+  chosen d p f g m t e r em et ee er =
+      let m8 = listed p 8 in
+      let t8 = listed f 8 in
+      let e8 = listed g 8 in
+      let lm : length m8 ≡ 8 = length-listed p 8 in
+      let lt : length t8 ≡ 8 = length-listed f 8 in
+      let le : length e8 ≡ 8 = length-listed g 8 in
+      let out = select_lanes m8 t8 e8 in
+      er ∙ ap (λ m. select_lanes m t e) em ∙ ap (λ t. select_lanes m8 t e) et ∙ ap (select_lanes m8 t8) ee
+        ∙ each out d 8 (length-select_lanes m8 t8 e8 (lt ∙ sym lm) (le ∙ sym lm) ∙ lm)
+        ∙ listed-same (λ j. get_or out j d) (λ j. cond (p j) (f j) (g j)) 8
+            (λ j less.
+              get_or-select_lanes m8 t8 e8 j d (omega (less, lm)) (omega (less, lt)) (omega (less, le))
+                ∙ ap (λ c. cond c (get_or t8 j d) (get_or e8 j d)) (get-listed p false 8 j less)
+                ∙ ap (λ x. cond (p j) x (get_or e8 j d)) (get-listed f d 8 j less)
+                ∙ ap (λ x. cond (p j) (f j) x) (get-listed g d 8 j less))
+
+pub two : {A B C : Type 0} (op : A → B → C) (f : ℕ → A) (g : ℕ → B) (a : List A) (b : List B) (r : List C) → a ≡ listed f 8 → b ≡ listed g 8 → r ≡ zip_with op a b →
+    r ≡ listed (λ j. op (f j) (g j)) 8
+two op f g a b r ea eb er = er ∙ ap (λ a. zip_with op a b) ea ∙ ap (zip_with op (listed f 8)) eb ∙ zipped op f g 8
+
+pub one : {A B : Type 0} (op : A → B) (f : ℕ → A) (a : List A) (r : List B) → a ≡ listed f 8 → r ≡ map op a → r ≡ listed (λ j. op (f j)) 8
+one op f a r ea er = er ∙ ap (map op) ea ∙ mapped op f 8
+
+-- ---- halves
+
+mod _ (l : Known) (h : Half) (before : Bool) (first' : ℕ) where
+  abbrev pub times-of : ℕ → ℕ
+  times-of j = u32.and (u32.shr (get l.e j) 16) 127
+
+  abbrev pub down : ℕ → ℕ
+  down j = cond before (u32.shr (get l.e j) 8) (get l.e j)
+
+  abbrev pub byte-of : ℕ → ℕ
+  byte-of j = u32.and (down j) 255
+
+  abbrev pub there-of : ℕ → Bool
+  there-of j =
+      cond before (not (eqb (u32.and (times-of j) 1) 0)) (both (both (not (eqb (times-of j) 0)) (not (eqb (byte-of j) l.no1))) (not (eqb (byte-of j) l.no2)))
+
+  abbrev pub fits-of : ℕ → Bool
+  fits-of j = cond h.second (both (there-of j) (eqb (u32.shr (byte-of j) 4) first')) (there-of j)
+
+  abbrev pub nibble-of : ℕ → ℕ
+  nibble-of j = cond h.second (u32.and (byte-of j) 15) (u32.shr (byte-of j) 4)
+
+  abbrev pub said-of : ℕ → ℕ
+  said-of j = u16.from_number (pos (cond (fits-of j) (u32.add (nibble-of j) 16) 0))
+
+low7 : (x : ℕ) → bit_and x 127 ≡ x % 128
+low7 x = bit_and-two-pow-sub-one 7 x
+
+low8 : (x : ℕ) → bit_and x 255 ≡ x % 256
+low8 x = bit_and-two-pow-sub-one 8 x
+
+low4 : (x : ℕ) → bit_and x 15 ≡ x % 16
+low4 x = bit_and-two-pow-sub-one 4 x
+
+low1 : (x : ℕ) → bit_and x 1 ≡ x % 2
+low1 x = bit_and-two-pow-sub-one 1 x
+
+-- Half a byte's number that no half has, for one that is too large, changes nothing.
+abbrev pub Stands : ℕ → ℕ → Type 0
+Stands first' it = (it < 16 → first' ≡ it) × (16 ≤ it → first' ≡ 16)
+
+kept : (b first' it : ℕ) → b < 256 → Stands first' it → eqb (b / 16) first' ≡ eqb (b / 16) it
+kept b first' it small is = elim (let cases : (it < 16) ⊎ (16 ≤ it) = omega in cases) [
+  | inl lt ↦ ap (eqb (b / 16)) (is.0 lt)
+  | inr ge ↦ grind_qf only (is.1 ge, ge, small)
+]
+
+said-one : (l : Known) (h : Half) (before : Bool) (first' j : ℕ) → Stands first' h.first → said-of l h before first' j ≡ half_of l h before j
+unfolding half_of halved first second often on
+said-one l h true first' j is =
+    let e = get l.e j in
+    let t = e / 65536 % 128 in
+    let b = e / 256 % 256 in
+    let at : bit_and (e / 65536) 127 ≡ t = low7 (e / 65536) in
+    let ab : bit_and (e / 256) 255 ≡ b = low8 (e / 256) in
+    let k = kept b first' h.first omega is in
+    grind_qf only (at, ab, low1 (bit_and (e / 65536) 127), low4 (bit_and (e / 256) 255), k)
+said-one l h false first' j is =
+    let e = get l.e j in
+    let at : bit_and (e / 65536) 127 ≡ e / 65536 % 128 = low7 (e / 65536) in
+    let ab : bit_and e 255 ≡ e % 256 = low8 e in
+    let k = kept (e % 256) first' h.first omega is in
+    grind_qf only (at, ab, low4 (bit_and e 255), k)
+
+pub halves-lanes : (l : Known) (h : Half) (before : Bool) (first' : ℕ) (r : List ℕ) → Stands first' h.first → r ≡ listed (said-of l h before first') 8 → r ≡ halves l h before
+unfolding halves
+halves-lanes l h before first' r is e = e ∙ listed-same (said-of l h before first') (half_of l h before) 8 (λ j lt. said-one l h before first' j is)
+
+-- ---- told
+
+less : (o : ℤ) → i16.sub (pos 0) o ≡ wrap (neg_ℤ o)
+unfolding wrap
+less o = grind_qf
+
+mod _ (v : Voices) (k z : ℕ) where
+  abbrev pub way-of : List ℕ → List ℤ → ℕ → ℤ
+  way-of half odds j = cond (eqb (u16.and (u16.shr (get half j) (3 - z)) 1) 1) (geti odds j) (i16.sub (pos 0) (geti odds j))
+
+  abbrev pub hits-of : List ℕ → ℕ → Bool
+  hits-of half j = eqb (u16.shr (get half j) (4 - z)) k
+
+  abbrev pub tells-of : ℕ → ℤ
+  tells-of j = cond (hits-of v.half1 j) (way-of v.half1 v.odds1 j) (cond (hits-of v.half2 j) (way-of v.half2 v.odds2 j) (pos 0))
+
+  way-one : (half : List ℕ) (odds : List ℤ) (j : ℕ) → z < 4 →
+      way-of half odds j ≡ cond (eqb (get half j / 2 ^ (3 - z) % 2) 1) (geti odds j) (wrap (neg_ℤ (geti odds j)))
+  way-one half odds j lt =
+      ap (λ n. cond (eqb n 1) (geti odds j) (i16.sub (pos 0) (geti odds j))) (low1 (get half j / 2 ^ ((3 - z) % 16)))
+        ∙ ap (λ n. cond (eqb (get half j / 2 ^ n % 2) 1) (geti odds j) (i16.sub (pos 0) (geti odds j))) (let e : (3 - z) % 16 ≡ 3 - z = omega in e)
+        ∙ ap (λ o. cond (eqb (get half j / 2 ^ (3 - z) % 2) 1) (geti odds j) o) (less (geti odds j))
+
+  pub told-lanes : (r : List ℤ) → z < 4 → r ≡ listed tells-of 8 → r ≡ all_told v k z
+  unfolding all_told told
+  told-lanes r lt e =
+      let s : (4 - z) % 16 ≡ 4 - z = omega in
+      e ∙ listed-same tells-of (λ j. told (get v.half1 j) (get v.half2 j) (geti v.odds1 j) (geti v.odds2 j) k z) 8
+        (λ j less.
+          ap (λ n. cond (eqb (get v.half1 j / 2 ^ n) k) (way-of v.half1 v.odds1 j) (cond (eqb (get v.half2 j / 2 ^ n) k) (way-of v.half2 v.odds2 j) (pos 0))) s
+            ∙ ap (λ w. cond (eqb (get v.half1 j / 2 ^ (4 - z)) k) w (cond (eqb (get v.half2 j / 2 ^ (4 - z)) k) (way-of v.half2 v.odds2 j) (pos 0))) (way-one v.half1 v.odds1 j lt)
+            ∙ ap (λ w. cond (eqb (get v.half1 j / 2 ^ (4 - z)) k) (cond (eqb (get v.half1 j / 2 ^ (3 - z) % 2) 1) (geti v.odds1 j) (wrap (neg_ℤ (geti v.odds1 j))))
+                (cond (eqb (get v.half2 j / 2 ^ (4 - z)) k) w (pos 0))) (way-one v.half2 v.odds2 j lt))
+
+-- ---- the counters' odds
+
+abbrev pub odds-at : ℕ → ℤ
+odds-at o = odds (2 * o + 1) (8191 - 2 * o)
+
+from-on : ℕ → ℕ → List ℤ
+from-on a zero = []
+from-on a (suc n) = odds-at a ∷ from-on (suc a) n
+
+-- The code has these 4,096 as a table.
+table-is : ODDS ≡ from-on 0 4096
+unfolding from-on odds wrap
+table-is = refl
+
+from-at : (a n i : ℕ) → i < n → geti (from-on a n) i ≡ odds-at (a + i)
+unfolding from-on
+from-at a zero i lt = absurd (omega lt)
+from-at a (suc n) zero lt = ap odds-at (let e : a ≡ a + 0 = omega in e)
+from-at a (suc n) (suc i) lt = from-at (suc a) n i (omega lt) ∙ ap odds-at (let e : suc a + i ≡ a + suc i = omega in e)
+
+pub table-at : (i : ℕ) → i < 4096 → geti ODDS i ≡ odds-at i
+table-at i lt = ap (λ l. geti l i) table-is ∙ from-at 0 4096 i lt ∙ ap odds-at (let e : 0 + i ≡ i = omega in e)

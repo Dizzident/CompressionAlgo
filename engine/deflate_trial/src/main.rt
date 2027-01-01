@@ -173,6 +173,25 @@ fn done(kind: u8, d: &[u8]) -> Vec<u8> {
                 out.extend_from_slice(&b);
             }
         }
+    } else if kind == 9 {
+        let every = four(d, 5) as u64 | (four(d, 9) as u64) << 32;
+        let count = four(d, 17) as usize;
+        let mut by = lzw::Noted { notes: Vec::new(), loose: d[3] == 1, habit: d[4] as u32 };
+        for k in 0..count {
+            let w = four(d, 25 + 8 * k);
+            by.notes.push(lzw::Note { gap: four(d, 21 + 8 * k), what: (w % 65536) as u16, code: (w / 65536) as u16 });
+        }
+        match lzw::by_notes(&d[21 + 8 * count..], d[0] as u32, every, d[1], d[2] == 1, &by, four(d, 13) as usize) {
+            None => out.push(0),
+            Some(b) => {
+                out.push(1);
+                out.extend_from_slice(&b);
+            }
+        }
+    } else if kind == 10 {
+        said(d, &mut out);
+    } else if kind == 11 {
+        jumps(d, &mut out);
     } else if kind == 6 {
         let w = four(d, 5) as usize;
         rows::store(&mut out, &d[9..9 + w], &d[9 + w..9 + 2 * w], four(d, 1) as usize, d[0], w);
@@ -202,6 +221,61 @@ fn done(kind: u8, d: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Which other stream it is, for one expected stream after the other.
+fn jumps(d: &[u8], out: &mut Vec<u8>) {
+    let count = four(d, 0) as usize;
+    let mut s = choices::Source::new(&d[4 + 4 * count..]);
+    let mut t: Vec<u16> = vec![32768; 86];
+    for k in 0..count {
+        let v = holes::jump(&mut s, &mut t, four(d, 4 + 4 * k) as u64);
+        if v >= 2147483647 {
+            out.push(0);
+            return;
+        }
+        out.push(1);
+        put4(out, v as u32);
+    }
+}
+
+/// What is noted about some streams of LZW.
+fn said(d: &[u8], out: &mut Vec<u8>) {
+    let mut s = choices::Source::new(&d[12..]);
+    let mut m = streams::notes();
+    for _ in 0..four(d, 0) {
+        match streams::reads::habits(&mut s, &mut m, four(d, 4) as u64, four(d, 8) as u64) {
+            None => {
+                out.push(0);
+                return;
+            }
+            Some(h) => {
+                out.push(1);
+                put4(out, h.size as u32);
+                put4(out, (h.size >> 32) as u32);
+                put4(out, h.every as u32);
+                put4(out, (h.every >> 32) as u32);
+                put4(out, 255u32.wrapping_sub(h.less as u32));
+                out.push(h.spare as u8);
+                match h.by {
+                    None => {
+                        out.extend_from_slice(&[0, 0, 0]);
+                        put4(out, 0);
+                    }
+                    Some(x) => {
+                        out.push(1);
+                        out.push(x.loose as u8);
+                        out.push(x.habit as u8);
+                        put4(out, x.notes.len() as u32);
+                        for n in &x.notes {
+                            put4(out, n.gap);
+                            put4(out, n.what as u32 | (n.code as u32) << 16);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn main() {

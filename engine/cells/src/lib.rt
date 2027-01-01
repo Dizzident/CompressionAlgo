@@ -1,0 +1,102 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The columns of a table in text, by which its fields are numbered: `prototype/fast/columns.h`. A field ends at each sign, so a row with more words in
+//! one column, or with a comma in its quoted numbers, had more fields than the row above. Here the commonest sign of a line, outside of quotes, is taken
+//! for what stands between columns. Once 8 lines in a row agree on how many there are, each column has up to 8 numbers of its own, until a line differs.
+
+use lists::{at8, put8};
+
+#[derive(Drop, Clone)]
+pub struct Cells {
+    pub often: Vec<u8>, // how often each sign was in this line
+    pub top: u32, // the commonest one so far
+    pub by: u32, // the one that counts
+    pub quoted: bool, // whether this is in quotes
+    pub col: u32, // the column, and how many the last line had
+    pub cols: u32,
+    pub into: u32, // how many fields into its column this is
+    pub steady: u32, // how many lines before this one had as many as the one before them
+    pub wide: u32, // the numbers for each column, or 0 where this is no table
+}
+
+pub fn fresh() -> Cells
+    ensures { result ≡ specs.fresh }
+{
+    Cells { often: vec![0; 128], top: 0, by: 0, quoted: false, col: 0, cols: 0, into: 0, steady: 0, wide: 0 }
+}
+
+/// How many numbers each of so many columns has, or 0 if there are too many of them for 2.
+fn share(cols: u32) -> u32
+    ensures { result ≡ specs.share cols }
+{
+    let each = if cols < 256 { 256 / (cols + 1) } else { 0 };
+    if each < 2 { 0 } else if each < 8 { each } else { 8 }
+}
+
+/// A line has ended.
+fn row(c: &mut Cells)
+    ensures { c.new ≡ specs.row c.old }
+{
+    let steady = if c.col < 2 || c.col != c.cols { 0 } else if c.steady < 8 { c.steady + 1 } else { c.steady };
+    c.steady = steady;
+    if steady < 8 {
+        c.wide = 0;
+        if at8(&c.often, c.top as usize) >= 2 {
+            c.by = c.top;
+        }
+    } else {
+        c.wide = share(c.col);
+    }
+    c.cols = c.col;
+    c.col = 0;
+    c.quoted = false;
+    c.top = 0;
+    c.into = 0;
+    c.often = vec![0; 128];
+}
+
+/// A sign outside of quotes, which isn't a blank.
+fn sign(c: &mut Cells, s: u32)
+    ensures { c.new ≡ specs.sign c.old s }
+{
+    let n = at8(&c.often, s as usize);
+    let n = if n < 255 { n + 1 } else { n };
+    put8(&mut c.often, s as usize, n);
+    if n > at8(&c.often, c.top as usize) {
+        c.top = s;
+    }
+    if s == c.by {
+        if c.col < 255 {
+            c.col += 1;
+        }
+        c.into = 0;
+    }
+}
+
+/// A field has ended at b.
+pub fn seen(c: &mut Cells, b: u8)
+    ensures { c.new ≡ specs.seen c.old b }
+{
+    if b == 10 {
+        row(c);
+        return;
+    }
+    c.into = c.into.wrapping_add(1);
+    if b == 34 {
+        c.quoted = !c.quoted;
+    } else if !c.quoted && b != 32 {
+        sign(c, b as u32 % 128);
+    }
+}
+
+/// The number of the field that comes now, which is `field` where this is no table.
+pub fn numbered(c: &Cells, field: u32) -> u32
+    ensures { result ≡ specs.numbered c.now field }
+{
+    if c.wide == 0 {
+        return field;
+    }
+    let f = c.col.saturating_mul(c.wide).saturating_add(if c.into < c.wide { c.into } else { c.wide - 1 });
+    if f < 255 { f } else { 255 }
+}

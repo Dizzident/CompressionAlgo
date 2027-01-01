@@ -29,6 +29,7 @@ static void stored(Buf *out, const uint8_t *p, int64_t n) {
     put_u64(out, (uint64_t)n + 1); put_u64(out, PATH_STORE); put(out, p, (size_t)n);
 }
 #include "filmed.h"
+#include "recolored.h"
 // A film as video_encode() writes it, without the number of its path, and what it has to give
 static int64_t film(Buf *out, int size, int64_t *need) {
     Film f = film_made(size, NULL, 0);
@@ -40,12 +41,34 @@ static int64_t film(Buf *out, int size, int64_t *need) {
     for (int t = 0, i = 0; t < f.frames; t++) { put_u64(out, (uint64_t)f.len[t]); put_u64(out, f.again[t] ? 0 : (uint64_t)(f.at[i + 1] - f.at[i]) * 2 + f.given[i]); i += !f.again[t]; }
     if (g_harm == 3) for (int i = 1 + below(2); i > 0; i--) { const int64_t a = begun + below(out->n - begun); out->p[a] ^= (uint8_t)(1 << below(8)); }
     put(out, f.v.p, (size_t)f.v.n);
+    if (g_harm == 4 && f.low.n && below(2)) f.low.p[below(f.low.n)] ^= (uint8_t)(1 << below(8));
+    if (g_harm == 4 && f.others.n > f.first) f.others.p[f.first + below(f.others.n - f.first)] ^= (uint8_t)(1 << below(8));
     if (g_harm == 4 && f.odd.n) { const int64_t a = below(f.odd.n); f.odd.p[a] ^= (uint8_t)(1 << below(8)); }
+    stored(out, f.low.p, f.low.n);
+    if (f.others.n > f.first) put(out, f.others.p + f.first, (size_t)(f.others.n - f.first));
     put_u64(out, (uint64_t)(f.sound ? f.odds + 1 : 0)); put(out, f.odd.p, (size_t)f.odd.n);
     for (int i = 0; i <= f.sound; i++) stored(out, f.part[i].p, f.part[i].n);
     put(out, f.in, (size_t)f.n);
     const int64_t n = f.n;
     film_free(&f);
+    return n;
+}
+// The same for a film whose colors come from another one, which film() makes. Now and then what it comes from does so itself, which nothing may take
+static int64_t colored(Buf *out, int size, int64_t *need) {
+    Buf inner = {0}; int64_t m = film(&inner, size, need); inner.n -= m;
+    Recolored f = recolored_made(inner.p + inner.n, m);
+    if (!f.n) { put(out, inner.p, (size_t)(inner.n + m)); free(inner.p); return m; }
+    if (g_harm && !below(25)) { put_u64(out, VIDEO_HIDDEN); put(out, f.notes.p, (size_t)f.notes.n); }           // two of these numbers and notes
+    if (g_harm == 1 && below(2)) for (int i = 1 + below(2); i > 0; i--) f.notes.p[below(f.notes.n)] ^= (uint8_t)(1 << below(8));
+    if (g_harm == 2 && below(2)) for (int i = 1 + below(2); i > 0; i--) f.part.p[below(f.part.n)] ^= (uint8_t)(1 << below(8));
+    if (g_harm == 4 && below(3)) f.part.n = below(f.part.n) + 1;
+    put_u64(out, VIDEO_HIDDEN); put(out, f.notes.p, (size_t)f.notes.n);
+    put_u64(out, (uint64_t)f.part.n); stored(out, f.part.p, f.part.n);
+    put_u64(out, !g_harm || below(100) ? PATH_VIDEO : PATH_STORE); put(out, inner.p, (size_t)inner.n);
+    *need = f.part.n + (*need > f.planes ? *need : f.planes);
+    put(out, f.all.p, (size_t)f.n);
+    const int64_t n = f.n;
+    recolored_free(&f); free(inner.p);
     return n;
 }
 // make SEED COUNT SIZE OUT: every second one is damaged. A file OUT.true has what each has to give without that, and in 4 bytes how much it is
@@ -56,7 +79,7 @@ static void make(char **argv) {
     for (int i = 0; i < count; i++) {
         Buf b = {0}; int64_t need = 0;
         g_harm = i & 1 ? 1 + below(7) : 0;
-        int64_t n = film(&b, below(4) ? size / 4 : size, &need);
+        const int side = below(4) ? size / 4 : size; int64_t n = below(3) ? film(&b, side, &need) : colored(&b, side, &need);
         b.n -= n;
         w4(&true_, (uint32_t)n); put(&true_, b.p + b.n, (size_t)n);
         uint64_t most = (uint64_t)1 << 31;

@@ -1,0 +1,584 @@
+-- Films whose samples have one byte each, or two, with no tables and no lowest bits beside: whatever bytes the data has, they come back, wherever the notes say that sound
+-- lies between the frames. With two bytes a sample may have no more bits than the film says.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.films.specs use Looked, plane, Weaving, areas, areas_one, again, between, coded, copy_one, low_frames, end_of, ends, fill, gap, low_bytes, looked, lows, lows_one, most_64, no_piece, part, table_of, place_of, put_bytes, shown, sizes_of, spot, weave, woven
+from Rattle.blocks.specs.Steps use and-both
+from Rattle.films.specs.Always use shots-are, shots-fit, shots-give, some_shots
+from Rattle.films.specs.Counting use every-counted
+from Rattle.films.specs.Heading use Table_said, after_table, notes_to, placed-at, table_at, tables_of
+from Rattle.films.specs.Measures use four-cases
+from Rattle.films.specs.Own use Right, Righter, all-own, bytes_at, Simple, end_bytes, laid-own, righter-then, samples_in
+from Rattle.films.specs.Remaining use next_piece, Odd_said, Odds_good, Sound_good, Sound_said, heard_at, look_at, look_first, odds_at
+from Rattle.films.specs.Sounding use between-own, both-long, gathered, heard_bytes, listed-pieces, none-heard, piece_in, quiet_bytes, quiet_frame, sound-kept, steps-both, weave-own, within-gap
+from Rattle.films.specs.Restoring use Movie, begun_with, data_of, fresh_ones, gaps_of, put_shot, with_low_bits, with_odd_ones, with_shots
+from Rattle.films.specs.Shots use All_fit, Shot, laid_all, seen_at
+from Rattle.films.specs.Timing use Times, coded-at, end_before, facts-at, news, start_at, starts-at
+from Rattle.films.specs.Titling use Title, Title_good, film_of, times_of
+from Rattle.films.types use Film, Form, Gaps, Look, Piece, Place, Tables
+from Rattle.kinds.specs use own, places, sample
+from Rattle.kinds.types use Kind
+from Rattle.levels.specs use shifted, value
+from Rattle.lists.specs use get
+from Rattle.lists.specs.Lemmas use length-listed, past-end
+from Rattle.sides.specs.Loops use each, each-keeps
+from Rattle.sides.specs.Writing use every-replicate, every-set
+from Rattle.strips.specs use plane_of
+from Rattle.strips.specs.Framing use Small
+from Rattle.strips.specs.Keeping use Samples
+from Rattle.sides.types use Sizes
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use le-div_iff_mul-le, mul-le-mul_left, mul-le-mul_right
+from native.List use ext_get_or, get_or, get_or-append, get_or-append_right, length, length-append, length-replicate, replicate, take, take-length
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what such a film is
+
+-- How samples lie in their bytes, and how many bits they have; how many planes there are, whether those behind the first have half as many columns or rows, how large a frame is and where its planes lie, how many frames there
+-- are, after how many of them the coding starts anew, how far each is from the one before, and where sound lies between them.
+pub record Layout : Type 0 where
+  pub bits : ℕ
+  pub number : ℕ
+  pub kind : Kind
+  pub count : ℕ
+  pub half : ℕ
+  pub low : ℕ
+  pub form : Form
+  pub places : ℕ → Place
+  pub frames : ℕ
+  pub group : ℕ
+  pub gap : ℕ → ℕ
+  pub sound : Sound_said
+
+unfoldable pub no_tables : ℕ → Table_said
+no_tables k = record { used = 0; first = 0; many = 0; runs = λ i. (0, 0) }
+
+unfoldable pub title_of : Layout → Title
+title_of p =
+    record {
+      count = p.count;
+      sampling = record { bits = p.bits; half = p.half; low = p.low; deep = p.kind.deep; number = p.number; kind = p.kind };
+      tables = no_tables;
+      odds = 0;
+      form = p.form;
+      places = p.places;
+      frames = p.frames;
+      group = p.group;
+      gap = p.gap;
+      again = λ t. false;
+      other = λ c. false;
+    }
+
+abbrev pub film_in : Layout → Film
+film_in p = film_of (title_of p) (λ c. 0)
+
+-- One byte for a sample, or two, the low one first or the high one.
+abbrev pub Plain_kind : Layout → Type 0
+Plain_kind p = Simple p.kind
+
+abbrev pub times_in : Layout → Times
+times_in p = times_of (title_of p)
+
+unfoldable pub no_odd_ones : Odd_said
+no_odd_ones i = (0, 0)
+
+unfoldable pub no_sound : Sound_said
+no_sound = record { many = 0; first = 0; before = λ t. 0; long = λ t. 0; next = λ t. 0 }
+
+-- What lies between the frames.
+unfoldable pub before_frame : Layout → List ℕ → ℕ → List ℕ
+before_frame p d t = let g = gap (film_in p) t (length d) in bytes_at d g.0 g.1
+
+-- The sound among it, one piece after the other; and all else, with what stands at the ends of the frames' rows.
+unfoldable pub heard_all : Layout → List ℕ → List ℕ
+heard_all p d = notes_to (heard_bytes (film_in p) d p.sound) (suc p.frames)
+
+unfoldable pub around_all : Layout → List ℕ → List ℕ
+around_all p d = notes_to (quiet_frame (film_in p) d p.sound) p.frames ++ quiet_bytes (film_in p) d p.sound p.frames
+
+-- ---- the notes of such a film
+
+all-fresh : (p : Layout) (t : ℕ) → news (times_in p) t ≡ t
+unfolding news title_of
+all-fresh p zero = refl
+all-fresh p (suc t) = omega (all-fresh p t)
+
+frames-are : (p : Layout) → (length (film_in p).order.starts ≡ p.frames) × ((t : ℕ) → t < p.frames → (get (film_in p).order.starts t ≡ start_at (times_in p) t) × (get (film_in p).order.same t ≡ t))
+unfolding film_of title_of
+frames-are p =
+    ( (facts-at (times_in p) (λ c. 0) p.frames).3
+    , λ t lt. let r = starts-at (times_in p) (λ c. 0) p.frames t lt in (r.0, r.1 ∙ omega (all-fresh p (suc t))) )
+
+coded-is : (p : Layout) (t : ℕ) → t < p.frames → (coded (film_in p) t).from ≡ start_at (times_in p) t
+unfolding film_of title_of
+coded-is p t lt = ap (λ c. (coded (film_in p) c).from) (sym (all-fresh p t)) ∙ ap (λ e. e.from) (coded-at (times_in p) (λ c. 0) p.frames t lt refl)
+
+gap-from : (p : Layout) (t : ℕ) → t ≤ p.frames → cond (ltb 0 t) (get (film_in p).order.starts (t - 1) + (film_in p).bytes) 0 ≡ end_before (times_in p) t
+unfolding end_before film_of title_of
+gap-from p zero le = refl
+gap-from p (suc u) le =
+    let s = (film_in p).order.starts in
+    ap (λ b. cond b (get s (suc u - 1) + p.form.bytes) 0) ((ltb-eq-true_iff 0 (suc u)).1 omega) ∙ ap (λ i. get s i + p.form.bytes) (let e : suc u - 1 ≡ u = omega in e) ∙ ap (λ v. v + p.form.bytes) ((frames-are p).1 u (omega le)).0
+
+-- The gap before frame t, or behind all of them.
+gap-is : (p : Layout) (n t : ℕ) → t ≤ p.frames → let g = gap (film_in p) t n in (g.0 ≡ end_before (times_in p) t) × (g.1 ≡ cond (ltb t p.frames) (start_at (times_in p) t) n - end_before (times_in p) t)
+unfolding gap
+gap-is p n t le = (from_ t le, ap (λ v. v - (gap (film_in p) t n).0) (to (ltb t p.frames) refl) ∙ ap (λ v. cond (ltb t p.frames) (start_at (times_in p) t) n - v) (from_ t le))
+  where
+    s : List ℕ
+    s = (film_in p).order.starts
+    from_ : (t : ℕ) → t ≤ p.frames → cond (ltb 0 t) (get s (t - 1) + (film_in p).bytes) 0 ≡ end_before (times_in p) t
+    from_ = gap-from p
+    to : (b : Bool) → ltb t p.frames ≡ b → cond (ltb t (length s)) (get s t) n ≡ cond (ltb t p.frames) (start_at (times_in p) t) n
+    to b e = ap (λ m. cond (ltb t m) (get s t) n) (frames-are p).0 ∙ choose b e
+      where
+        choose : (b : Bool) → ltb t p.frames ≡ b → cond (ltb t p.frames) (get s t) n ≡ cond (ltb t p.frames) (start_at (times_in p) t) n
+        choose true e = ap (λ v. cond (ltb t p.frames) v n) ((frames-are p).1 t ((ltb-eq-true_iff t p.frames).0 e)).0
+        choose false e = ap (λ b. cond b (get s t) n) e ∙ sym (ap (λ b. cond b (start_at (times_in p) t) n) e)
+
+-- ---- no tables, no sound
+
+none-has : (m i : ℕ) → get (table_at no_tables m).which i ≡ 0
+unfolding table_at after_table no_tables
+none-has zero i = every-replicate 0 0 (λ v. v ≡ 0) 4 i refl refl
+none-has (suc k) i = every-set 0 (λ v. v ≡ 0) (table_at no_tables k).which k 0 refl (none-has k) i
+
+none-aside : (q : Kind) → Simple q → q.aside ≡ 0
+unfolding own
+none-aside q (inl one) = ap (λ (q : Kind). q.aside) one
+none-aside q (inr two) = ap (λ (q : Kind). q.aside) two.1
+
+deep-one : (q : Kind) → Simple q → 1 ≤ q.deep
+unfolding own
+deep-one q (inl one) = omega (ap (λ (q : Kind). q.deep) one)
+deep-one q (inr two) = omega (ap (λ (q : Kind). q.deep) two.1)
+
+no-table : (p : Layout) → Plain_kind p → (k s : ℕ) → shown (film_in p).tables k s ≡ s
+unfolding shown film_of title_of tables_of
+no-table p plain k s =
+    let t = table_at no_tables p.count in
+    let shown_in : Tables → ℕ = λ t. cond (ltb 0 (get t.which k) && leb (get t.which k) (length t.all)) (value (table_of t k) s) s in
+    ap (λ a. shown_in (cond (ltb 0 a) (record { all = [ shifted a ]; which = replicate 4 1 }) t)) (none-aside p.kind plain) ∙ ap (λ w. cond (ltb 0 w && leb (get t.which k) (length t.all)) (value (table_of t k) s) s) (none-has p.count k)
+
+abbrev Quiet : Look → Type 0
+Quiet w = (w.g.sound ≡ false) × (w.left ≡ 0)
+
+look-step : (f : Film) (n i : ℕ) (w : Look) → w.g.sound ≡ false → heard_at f n no_sound i w ≡ (no_piece, w)
+unfolding heard_at no_sound
+look-step f n i w none =
+    ap (λ b. cond (b && ltb 0 (gap f i n).1) (cond (eqb i w.next) (record { from = 0; to = 0 }, record w { left = w.left - 1; next = next_piece (length f.order.starts) (w.left - 1) 0 }) (cond (eqb (gap f i n).1 w.long) (record { from = w.before; to = (gap f i n).1 - w.behind }) no_piece, w)) (no_piece, w)) none
+
+look-quiet : (p : Layout) (n i : ℕ) → Quiet (look_at (film_in p) n no_sound i)
+unfolding look_at look_first no_sound looked
+look-quiet p n zero = (refl, refl)
+look-quiet p n (suc i) =
+    let w = look_at (film_in p) n no_sound i in
+    let q = look-quiet p n i in
+    subst (λ (r : Looked). Quiet (looked (gap (film_in p) i n).1 r.0 r.1)) (sym (look-step (film_in p) n i w q.0)) q
+
+-- How much of the data is no sample: what lies between the frames, and at the ends of their rows.
+abbrev row_ends : Layout → ℕ
+row_ends p = (film_in p).spare * (plane_of (film_in p).sizes 0).high
+
+before-long : (p : Layout) (d : List ℕ) (t : ℕ) → length (before_frame p d t) ≡ (gap (film_in p) t (length d)).1
+unfolding before_frame bytes_at
+before-long p d t = let g = gap (film_in p) t (length d) in length-listed (λ j. get d (g.0 + j)) g.1
+
+ends-long : (f : Film) (d : List ℕ) (t m : ℕ) → length (notes_to (end_bytes f d t) m) ≡ f.spare * m
+unfolding notes_to end_bytes bytes_at
+ends-long f d t zero = omega
+ends-long f d t (suc m) =
+    let from_ = get f.order.starts t + end_of (place_of f.places 0) f.spare m in
+    omega (ends-long f d t m, length-append (notes_to (end_bytes f d t) m) (end_bytes f d t m), length-listed (λ j. get d (from_ + j)) f.spare)
+
+around-long : (p : Layout) (d : List ℕ) (m : ℕ) →
+    length (notes_to (quiet_frame (film_in p) d p.sound) m) ≡ row_ends p * m + length (notes_to (quiet_bytes (film_in p) d p.sound) m)
+unfolding notes_to quiet_frame
+around-long p d zero = omega
+around-long p d (suc m) =
+    let f = film_in p in
+    let q = quiet_bytes f d p.sound in
+    let e = notes_to (end_bytes f d m) (plane_of f.sizes 0).high in
+    omega
+      ( around-long p d m, length-append (notes_to (quiet_frame f d p.sound) m) (q m ++ e), length-append (notes_to q m) (q m), length-append (q m) e
+      , ends-long f d m (plane_of f.sizes 0).high, once-more (row_ends p) m )
+  where
+    once-more : (a m : ℕ) → a * suc m ≡ a * m + a
+    once-more a m = omega
+
+abbrev pub Sounds_good : Layout → ℕ → Type 0
+Sounds_good p n = Sound_good (film_in p) n p.sound
+
+ends-at : (p : Layout) → length (film_in p).order.starts + 1 ≡ suc p.frames
+ends-at p = omega (frames-are p).0
+
+around-is : (p : Layout) (d : List ℕ) → length (around_all p d) ≡ row_ends p * p.frames + length (notes_to (quiet_bytes (film_in p) d p.sound) (suc p.frames))
+unfolding around_all notes_to
+around-is p d =
+    let f = film_in p in
+    let q = quiet_bytes f d p.sound in
+    omega (length-append (notes_to (quiet_frame f d p.sound) p.frames) (q p.frames), around-long p d p.frames, length-append (notes_to q p.frames) (q p.frames))
+
+-- The reader expects as much of either as there is.
+pub all-others : (p : Layout) (d : List ℕ) → Sounds_good p (length d) → length (around_all p d) ≡ (look_at (film_in p) (length d) p.sound (length (film_in p).order.starts + 1)).g.other
+all-others p d g =
+    let r = (gathered (film_in p) d p.sound g (suc p.frames) (omega (ends-at p))).0 in
+    around-is p d ∙ omega (r, ap (λ m. row_ends p * m) (frames-are p).0) ∙ ap (λ i. (look_at (film_in p) (length d) p.sound i).g.other) (sym (ends-at p))
+
+pub all-heard : (p : Layout) (d : List ℕ) → Sounds_good p (length d) → length (heard_all p d) ≡ (look_at (film_in p) (length d) p.sound (length (film_in p).order.starts + 1)).g.heard
+unfolding heard_all
+all-heard p d g = sym (gathered (film_in p) d p.sound g (suc p.frames) (omega (ends-at p))).1 ∙ ap (λ i. (look_at (film_in p) (length d) p.sound i).g.heard) (sym (ends-at p))
+
+-- Whether the notes say that there is sound; and if they don't, there is none.
+pub sound-said : (p : Layout) (n : ℕ) → (look_at (film_in p) n p.sound (length (film_in p).order.starts + 1)).g.sound ≡ ltb 0 p.sound.many
+sound-said p n = sound-kept (film_in p) n p.sound (length (film_in p).order.starts + 1)
+
+pub sound-none : (p : Layout) (d : List ℕ) → ltb 0 p.sound.many ≡ false → heard_all p d ≡ []
+unfolding heard_all
+sound-none p d none = none-heard (film_in p) d p.sound none (suc p.frames)
+
+-- ---- the film
+
+abbrev pub Few_planes : Layout → Type 0
+Few_planes p = p.count ≤ 4
+
+few-in : (p : Layout) → Few_planes p → (film_in p).sizes.count ≤ 4
+unfolding film_of sizes_of title_of
+few-in p few = few
+
+pub shots_in : (p : Layout) → Few_planes p → List ℕ → ℕ → Shot
+shots_in p few d = some_shots (film_in p) (few-in p few) (start_at (times_in p)) (λ t. samples_in (film_in p) d (start_at (times_in p) t)) (replicate (length d) 0)
+
+-- The film whose bytes d are: its samples are bytes of d, and so is all that lies around them.
+unfoldable pub movie_of : (p : Layout) → Few_planes p → List ℕ → Movie
+movie_of p few d =
+    record { title = title_of p; shots = shots_in p few d; odd = no_odd_ones; sound = p.sound; lows = []; other = around_all p d; heard = heard_all p d }
+
+-- ---- what is restored
+
+all-fresh-ones : (p : Layout) (few : Few_planes p) (d : List ℕ) → fresh_ones (movie_of p few d) ≡ p.frames
+unfolding movie_of title_of
+all-fresh-ones p few d = all-fresh p p.frames
+
+pub begun-is : (p : Layout) (few : Few_planes p) (d : List ℕ) (n : ℕ) → begun_with (movie_of p few d) n ≡ replicate n 0
+unfolding begun_with movie_of shots_in put_shot
+begun-is p few d n =
+    let f = film_in p in
+    let samples : ℕ → Samples = λ t. samples_in f d (start_at (times_in p) t) in
+    each-keeps (put_shot f (shots_in p few d)) (λ o. o ≡ replicate n 0) (fresh_ones (movie_of p few d)) (replicate n 0)
+      (λ c out lt is. ap (λ b. cond b (put_bytes (shots_in p few d c).bytes (shots_in p few d c).from f.bytes out) out) (shots-are f (few-in p few) (start_at (times_in p)) samples (replicate (length d) 0) c).1 ∙ is) refl
+
+shots-done : (p : Layout) (few : Few_planes p) (d : List ℕ) → with_shots (movie_of p few d) (length d) ≡ each (λ t out. laid_all (film_in p) (samples_in (film_in p) d (start_at (times_in p) t)) (start_at (times_in p) t) out) p.frames (replicate (length d) 0)
+unfolding with_shots shots_in movie_of title_of
+shots-done p few d =
+    let f = film_in p in
+    let v = movie_of p few d in
+    ap (λ o. (seen_at f o (shots_in p few d) (fresh_ones v)).out) (begun-is p few d (length d)) ∙ ap (λ m. (seen_at f (replicate (length d) 0) (shots_in p few d) m).out) (all-fresh-ones p few d)
+      ∙ shots-give f (few-in p few) (start_at (times_in p)) (λ t. samples_in f d (start_at (times_in p) t)) (replicate (length d) 0) p.frames
+
+either-none : (b : Bool) {x y : ℕ} → x ≡ 0 → y ≡ 0 → cond b x y ≡ 0
+either-none true p q = p
+either-none false p q = q
+
+pub no-lows : (p : Layout) → Plain_kind p → lows (film_in p) ≡ 0
+unfolding lows lows_one low_bytes film_of title_of
+no-lows p plain = each-keeps (lows_one (film_in p)) (λ n. n ≡ 0) (length (film_in p).order.coded) 0 (λ i n lt is. 
+      let small : min (n + (p.form.bytes / 2 * p.kind.aside + 7) / 8) most_64 ≡ 0 =
+            ap (λ n. min (n + (p.form.bytes / 2 * p.kind.aside + 7) / 8) most_64) is ∙ ap (λ a. min (0 + (p.form.bytes / 2 * a + 7) / 8) most_64) (none-aside p.kind plain)
+              ∙ ap (λ m. min (0 + (m + 7) / 8) most_64) (let e : p.form.bytes / 2 * 0 ≡ 0 = omega in e) in
+      either-none (coded (film_in p) i).other is small) refl
+
+odds-done : (p : Layout) (few : Few_planes p) → Plain_kind p → (d : List ℕ) (n : ℕ) → with_odd_ones (movie_of p few d) n ≡ with_shots (movie_of p few d) n
+unfolding with_odd_ones with_low_bits odds_at movie_of title_of
+odds-done p few plain d n = ap (λ m. cond (eqb m 0) (with_shots (movie_of p few d) n) (low_frames (film_in p) [] (with_shots (movie_of p few d) n))) (no-lows p plain)
+
+-- ---- every byte
+
+-- Where the samples of frame t are, and what else is written with it.
+abbrev Sampled : Layout → ℕ → ℕ → Type 0
+Sampled p t j =
+    let f = film_in p in
+    (k : ℕ) × (y : ℕ) × (x : ℕ) × (b : ℕ) × (k < f.sizes.count) × (y < (plane_of f.sizes k).high) × (x < (plane_of f.sizes k).wide) × (b < p.kind.deep) × (j ≡ start_at (times_in p) t + spot (place_of f.places k) y x + b)
+
+abbrev Before : Layout → ℕ → ℕ → ℕ → Type 0
+Before p n t j = let g = gap (film_in p) t n in (i : ℕ) × (i < g.1) × (j ≡ g.0 + i)
+
+abbrev Ending : Layout → ℕ → ℕ → Type 0
+Ending p t j = let f = film_in p in (y : ℕ) × (i : ℕ) × (y < (plane_of f.sizes 0).high) × (i < f.spare) × (j ≡ get f.order.starts t + end_of (place_of f.places 0) f.spare y + i)
+
+same-kind : (p : Layout) → (film_in p).kind ≡ p.kind
+unfolding film_of title_of
+same-kind p = refl
+
+samples-own : (p : Layout) (few : Few_planes p) → Plain_kind p → (d : List ℕ) → ((i : ℕ) → get d i < 256) →
+    let r = with_shots (movie_of p few d) (length d) in (length r ≡ length d) × ((t j : ℕ) → t < p.frames → Sampled p t j → Right d r j)
+unfolding film_of title_of
+samples-own p few plain d small =
+    let f = film_in p in
+    let step = λ (t : ℕ) (out : List ℕ). laid_all f (samples_in f d (start_at (times_in p) t)) (start_at (times_in p) t) out in
+    let r = all-own d step (Sampled p) p.frames (replicate (length d) 0)
+          (λ t out lt long.
+            let r = laid-own f d (start_at (times_in p) t) plain (no-table p plain) small out long in (r.0, λ j h. subst (Right d (step t out)) (sym h.8) (r.1 h.0 h.1 h.2 h.3 h.4 h.5 h.6 h.7)))
+          (length-replicate {A = ℕ} (length d) 0) in
+    subst (λ r. (length r ≡ length d) × ((t j : ℕ) → t < p.frames → Sampled p t j → Right d r j)) (sym (shots-done p few d)) (r.0.0 ∙ length-replicate {A = ℕ} (length d) 0, r.1)
+
+none-again : (p : Layout) (out : List ℕ) → each (again (film_in p)) p.frames out ≡ out
+unfolding again
+none-again p out =
+    let f = film_in p in
+    each-keeps (again f) (λ o. o ≡ out) p.frames out
+      (λ t o lt is.
+        let r = (frames-are p).1 t lt in
+        let from_ = (coded f (get f.order.same t)).from in
+        let same : from_ ≡ get f.order.starts t = ap (λ c. (coded f c).from) r.1 ∙ coded-is p t lt ∙ sym r.0 in
+        ap (λ b. cond b o (each (copy_one from_ (get f.order.starts t)) f.bytes o)) ((eqb-eq-true_iff from_ (get f.order.starts t)).1 same) ∙ is)
+      refl
+
+-- That each byte of a frame is a sample's, or stands at the end of a row.
+abbrev Every_byte : Layout → Type 0
+Every_byte p =
+    let f = film_in p in
+    (j : ℕ) → j < p.form.bytes →
+      ((k : ℕ) × (y : ℕ) × (x : ℕ) × (b : ℕ) × (k < p.count) × (y < (plane_of f.sizes k).high) × (x < (plane_of f.sizes k).wide) × (b < p.kind.deep) × (j ≡ spot (place_of f.places k) y x + b))
+        ⊎ ((y : ℕ) × (i : ℕ) × (y < (plane_of f.sizes 0).high) × (i < p.form.spare) × (j ≡ end_of (place_of f.places 0) p.form.spare y + i))
+
+all-room : (q : Kind) (bytes : ℕ) → Simple q → places q bytes ≡ bytes
+all-room q bytes (inl one) = ap (λ q. places q bytes) one ∙ (unfold places own in refl)
+all-room q bytes (inr two) = ap (λ q. places q bytes) two.1 ∙ (unfold places own in refl)
+
+-- The reader refuses a film if its count of a frame's bytes doesn't come out. So here each is accounted for.
+every-byte : (p : Layout) (n : ℕ) → Few_planes p → Plain_kind p → Title_good n (title_of p) → Every_byte p
+unfolding title_of film_of sizes_of
+every-byte p n few plain g j lt =
+    let f = film_in p in
+    let test = and-both _ _ g.6 in
+    every-counted f.sizes f.places p.kind.deep p.form.spare (places p.kind p.form.bytes) few (λ k less. subst (λ (l : Place). 1 ≤ l.line) (sym (placed-at p.places p.count k less few)) (g.5 k less).1) test.1 j
+      (omega (lt, all-room p.kind p.form.bytes plain))
+
+-- Where byte j of the data is: before some frame, or in it, or behind all of them.
+where-is : (p : Layout) (j m : ℕ) → j < end_before (times_in p) m → (t : ℕ) × (t < m) × (end_before (times_in p) t ≤ j) × (j < start_at (times_in p) t + p.form.bytes)
+unfolding end_before title_of
+where-is p j zero lt = absurd (omega lt)
+where-is p j (suc m) lt =
+    elim (let c : (j < end_before (times_in p) m) ⊎ (end_before (times_in p) m ≤ j) = omega in c) [
+      | inl less ↦ let r = where-is p j m less in (r.0, omega r.1, r.2, r.3)
+      | inr more ↦ (m, omega, more, lt)
+      ]
+
+everywhere : (p : Layout) (d o : List ℕ) → Every_byte p → ((t j : ℕ) → t < p.frames → Sampled p t j → Right d o j) → ((t j : ℕ) → t < p.frames → Before p (length d) t j ⊎ Ending p t j → Right d o j) →
+    ((j : ℕ) → Before p (length d) p.frames j → Right d o j) → (j : ℕ) → j < length d → Right d o j
+unfolding film_of sizes_of title_of
+everywhere p d o every samples around behind j lt =
+    let n = length d in
+    let from_ = start_at (times_in p) in
+    let last = gap-is p n p.frames omega in
+    elim (let c : (j < end_before (times_in p) p.frames) ⊎ (end_before (times_in p) p.frames ≤ j) = omega in c) [
+      | inr more ↦
+          let long : (gap (film_in p) p.frames n).1 ≡ n - end_before (times_in p) p.frames = last.1 ∙ ap (λ b. cond b (from_ p.frames) n - end_before (times_in p) p.frames) ((ltb-eq-false_iff p.frames p.frames).1 omega) in
+          behind j (j - end_before (times_in p) p.frames, omega (long, more, lt), omega (last.0, more))
+      | inl less ↦
+          let w = where-is p j p.frames less in
+          let t = w.0 in
+          let near_ = gap-is p n t (omega w.1) in
+          let long : (gap (film_in p) t n).1 ≡ from_ t - end_before (times_in p) t = near_.1 ∙ ap (λ b. cond b (from_ t) n - end_before (times_in p) t) ((ltb-eq-true_iff t p.frames).1 w.1) in
+          elim (let c : (j < from_ t) ⊎ (from_ t ≤ j) = omega in c) [
+            | inl before ↦ around t j w.1 (inl (j - end_before (times_in p) t, omega (long, before, w.2), omega (near_.0, w.2)))
+            | inr within_ ↦
+                elim (every (j - from_ t) (omega (within_, w.3))) [
+                  | inl s ↦ samples t j w.1 (s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7, omega (s.8, within_))
+                  | inr e ↦ around t j w.1 (inr (e.0, e.1, e.2, e.3, omega (e.4, within_, ((frames-are p).1 t w.1).0)))
+                  ]
+            ]
+      ]
+
+-- What comes back from the samples and from all that lies around them.
+back-again : (p : Layout) (d first : List ℕ) (g : Gaps) → Sounds_good p (length d) → ((t : ℕ) → t ≤ p.frames → get_or g.pieces t no_piece ≡ piece_in (film_in p) (length d) p.sound t) → length first ≡ length d →
+    (o : List ℕ) × (woven (film_in p) g (around_all p d) (heard_all p d) (length d) first ≡ o) × Righter d first o × ((t j : ℕ) → t < p.frames → Before p (length d) t j ⊎ Ending p t j → Right d o j)
+      × ((j : ℕ) → Before p (length d) p.frames j → Right d o j)
+unfolding woven around_all heard_all notes_to
+back-again p d first g sounds are long =
+    let f = film_in p in
+    let n = length d in
+    let u = p.sound in
+    let quiet = notes_to (quiet_frame f d u) p.frames in
+    let heard = notes_to (heard_bytes f d u) p.frames in
+    let b = quiet_bytes f d u p.frames in
+    let h = heard_bytes f d u p.frames in
+    let in_ = λ (t : ℕ) (le : t ≤ p.frames). within-gap f n u sounds t (omega (le, (frames-are p).0)) in
+    let r = steps-both {S = Weaving} d (λ l m out. ((l, m), out)) (weave f g n) (quiet_frame f d u) (heard_bytes f d u) (λ t j. Before p n t j ⊎ Ending p t j) p.frames
+          (λ t tail tail2 out lt long.
+            let w = weave-own f d u g t tail tail2 out (are t (omega lt)) (in_ t (omega lt)) long in
+            ( w.0, w.1, w.2
+            , λ j h. elim h [ | inl x ↦ subst (Right d w.0) (sym x.2) (w.3 x.0 x.1) | inr y ↦ subst (Right d w.0) (sym y.4) (w.4 y.0 y.1 y.2 y.3) ] )) b h first long in
+    let e = between-own f d u g p.frames [] [] r.0 (are p.frames omega) (in_ p.frames omega) (r.2.0 ∙ long) in
+    let last : List ℕ → List ℕ → List ℕ → List ℕ = λ l m o. (between f g n p.frames ((l, m), o)).1 in
+    let all : ℕ → List ℕ = λ m. (between f g n m (each (weave f g n) m ((quiet ++ b, heard ++ h), each (again f) m first))).1 in
+    ( e.0
+    , ap all (frames-are p).0 ∙ ap (λ o. (between f g n p.frames (each (weave f g n) p.frames ((quiet ++ b, heard ++ h), o))).1) (none-again p first) ∙ ap (λ s. (between f g n p.frames s).1) r.1
+        ∙ ap (λ l. last l h r.0) (sym (append-nil b)) ∙ ap (λ m. last (b ++ []) m r.0) (sym (append-nil h)) ∙ ap (λ (w : Weaving). w.1) e.1
+    , righter-then d first r.0 e.0 r.2 e.2, λ t j lt h. e.2.1 j (r.3 t j lt h), λ j h. subst (Right d e.0) (sym h.2) (e.3 h.0 h.1) )
+
+-- Whatever the bytes are, they are what the film says.
+pub data-is : (p : Layout) (few : Few_planes p) → Plain_kind p → (d : List ℕ) → ((i : ℕ) → get d i < 256) → Title_good (length d) (title_of p) → Sounds_good p (length d) → data_of (movie_of p few d) (length d) ≡ d
+unfolding data_of movie_of
+data-is p few plain d small titled sounds =
+    let n = length d in
+    let v = movie_of p few d in
+    let g = gaps_of v n in
+    let s = samples-own p few plain d small in
+    let r = back-again p d (with_shots v n) g sounds (λ t le. (listed-pieces (film_in p) n p.sound (length (film_in p).order.starts + 1)).1 t (omega (le, ends-at p))) s.0 in
+    ap (woven (film_in p) g (around_all p d) (heard_all p d) n) (odds-done p few plain d n) ∙ r.1 ∙ same-lists r.0 d (r.2.0 ∙ s.0) (everywhere p d r.0 (every-byte p n few plain titled) (λ t j lt h. r.2.1 j (s.1 t j lt h)) r.3 r.4)
+  where
+    same-lists : (a b : List ℕ) → length a ≡ length b → ((i : ℕ) → i < length b → get a i ≡ get b i) → a ≡ b
+    same-lists a b long h = ext_get_or 0 a b long (λ i lt. h i (omega (lt, long)))
+
+-- ---- such a film is one that can be packed
+
+pub placed : (p : Layout) (few : Few_planes p) (d : List ℕ) (t : ℕ) → ((movie_of p few d).shots (news (times_in p) t)).from ≡ start_at (times_in p) t
+unfolding movie_of shots_in
+placed p few d t =
+    let f = film_in p in
+    (shots-are f (few-in p few) (start_at (times_in p)) (λ t. samples_in f d (start_at (times_in p) t)) (replicate (length d) 0) (news (times_in p) t)).0 ∙ ap (start_at (times_in p)) (all-fresh p t)
+
+pub none-other : (p : Layout) (few : Few_planes p) (d : List ℕ) (c : ℕ) → ((movie_of p few d).shots c).other ≡ false
+unfolding movie_of shots_in
+none-other p few d c = let f = film_in p in (shots-are f (few-in p few) (start_at (times_in p)) (λ t. samples_in f d (start_at (times_in p) t)) (replicate (length d) 0) c).1
+
+units-few : (p : Layout) → p.form.wide ≤ 65536 → p.form.high ≤ 65536 → (film_in p).sizes.units ≤ 16777216
+unfolding film_of sizes_of title_of
+units-few p wide high =
+    let across = (p.form.wide + 15) / 16 in
+    let down = (p.form.high + 15) / 16 in
+    let a : across ≤ 4096 = omega wide in
+    let b : down ≤ 4096 = omega high in omega (mul-le-mul_right down a, b)
+
+-- That no sample has more bits than the film says.
+abbrev pub Few_bits : Layout → List ℕ → Type 0
+Few_bits p d = (t : ℕ) → t < p.frames → Small (film_in p).sizes (samples_in (film_in p) d (start_at (times_in p) t))
+
+-- With one byte and 8 bits none has.
+pub bytes-few : (p : Layout) (d : List ℕ) → p.kind ≡ own 1 false 0 → p.bits ≡ 8 → ((i : ℕ) → get d i < 256) → Few_bits p d
+unfolding film_of sizes_of title_of samples_in sample own
+bytes-few p d one eight small t lt k y x lk ly lx =
+    let i = spot (place_of (film_in p).places k) y x in
+    subst (λ q. sample q d (start_at (times_in p) t) i < 2 ^ p.bits) (sym one) (subst (λ b. get d (start_at (times_in p) t + i) < 2 ^ b) (sym eight) (small (start_at (times_in p) t + i)))
+
+pub shots-good : (p : Layout) (few : Few_planes p) (d : List ℕ) → Few_bits p d → p.form.wide ≤ 65536 → p.form.high ≤ 65536 →
+    All_fit (film_in p) (begun_with (movie_of p few d) (length d)) (shots_in p few d) (fresh_ones (movie_of p few d))
+unfolding shots_in
+shots-good p few d small wide high =
+    let f = film_in p in
+    let samples : ℕ → Samples = λ t. samples_in f d (start_at (times_in p) t) in
+    subst (λ o. All_fit f o (shots_in p few d) (fresh_ones (movie_of p few d))) (sym (begun-is p few d (length d)))
+      (shots-fit f (few-in p few) (start_at (times_in p)) samples (replicate (length d) 0) (fresh_ones (movie_of p few d)) (units-few p wide high) (λ t lt. small t (omega (lt, all-fresh-ones p few d))))
+
+-- What is asked of the notes on sound holds where they say that there is none.
+pub no-sound-good : (p : Layout) (n : ℕ) → p.frames + 2 < 18446744073709551616 → n < 18446744073709551616 → Sound_good (film_in p) n no_sound
+unfolding no_sound
+no-sound-good p n few small =
+    let f = film_in p in
+    let q = look-quiet p n in
+    ( omega, omega (few, (frames-are p).0), small, inl refl
+    , λ t le said. absurd (no-both (ap (λ b. (b && ltb 0 (gap f t n).1) && eqb t (look_at f n no_sound t).next) (q t).0) said), (q (length f.order.starts + 1)).1 )
+  where
+    no-both : {b : Bool} → b ≡ false → b ≡ true → ⊥
+    no-both e h = true≢false (sym h ∙ e)
+
+areas-few : (z : Sizes) → ((k : ℕ) → k < z.count → (plane_of z k).high * (plane_of z k).wide ≤ 4294967296) → areas z ≤ z.count * 4294967296
+unfolding areas areas_one each
+areas-few z few = go z.count omega
+  where
+    go : (m : ℕ) → m ≤ z.count → each (areas_one z) m 0 ≤ m * 4294967296
+    go zero le = omega
+    go (suc m) le = omega (go m (omega le), few m le)
+
+coded-long : (p : Layout) → length (film_in p).order.coded ≡ p.frames
+unfolding film_of title_of
+coded-long p = (facts-at (times_in p) (λ c. 0) p.frames).2 ∙ all-fresh p p.frames
+
+plane-few : (wide high half low from_ : ℕ) → wide ≤ 65536 → high ≤ 65536 → (plane wide high half low from_).high * (plane wide high half low from_).wide ≤ 4294967296
+unfolding plane
+plane-few wide high half low from_ w h =
+    let across = cond (ltb 0 half) ((wide + 1) / 2) wide in
+    let down = cond (ltb 0 low) ((high + 1) / 2) high in
+    let a : across ≤ 65536 = elim (ltb 0 half) as (λ b. cond b ((wide + 1) / 2) wide ≤ 65536) [ | true ↦ omega w | false ↦ w ] in
+    let b : down ≤ 65536 = elim (ltb 0 low) as (λ b. cond b ((high + 1) / 2) high ≤ 65536) [ | true ↦ omega h | false ↦ h ] in
+    omega (mul-le-mul_left down a, b)
+
+planes-few : (p : Layout) → p.form.wide ≤ 65536 → p.form.high ≤ 65536 → (k : ℕ) → k < 4 → (plane_of (film_in p).sizes k).high * (plane_of (film_in p).sizes k).wide ≤ 4294967296
+unfolding film_of title_of sizes_of plane_of
+planes-few p wide high =
+    let w = p.form.wide in
+    let h = p.form.high in
+    let z = (film_in p).sizes in
+    four-cases (λ k. (plane_of z k).high * (plane_of z k).wide ≤ 4294967296) (plane-few w h 0 0 _ wide high) (plane-few w h p.half p.low _ wide high) (plane-few w h p.half p.low _ wide high) (plane-few w h p.half p.low _ wide high)
+
+pub odd-good : (p : Layout) → Few_planes p → p.form.wide ≤ 65536 → p.form.high ≤ 65536 → p.frames ≤ 4194304 → Odds_good (film_in p) no_odd_ones 0
+odd-good p few wide high many =
+    let z = (film_in p).sizes in
+    let a : areas z ≤ 17179869184 = omega (areas-few z (λ k lt. planes-few p wide high k (omega (lt, few-in p few))), few-in p few) in
+    let long : length (film_in p).order.coded ≤ 4194304 = omega (coded-long p, many) in
+    (omega (mul-le-mul_right (length (film_in p).order.coded) a, long), λ i lt. absurd (omega lt))
+
+-- With 16 samples and more in a row, all rows but the last alone are longer than all their ends.
+rows-longer : (wide high spare bytes at line step : ℕ) → 16 ≤ wide → 16 ≤ high → spare ≤ 15 → 1 ≤ step → (wide - 1) * step + 1 ≤ line → at + (high - 1) * line + (wide - 1) * step + 1 ≤ bytes → spare * high ≤ bytes
+rows-longer wide zero spare bytes at line step w h few one long last = absurd omega
+rows-longer wide (suc m) spare bytes at line step w h few one long last =
+    let across : (wide - 1) * 1 ≤ (wide - 1) * step = mul-le-mul_left (wide - 1) one in
+    let rows_ : spare * m ≤ line * m = mul-le-mul_right m (omega (few, across, w, long)) in
+    let last2 : at + m * line + (wide - 1) * step + 1 ≤ bytes = subst (λ x. at + x * line + (wide - 1) * step + 1 ≤ bytes) (let e : suc m - 1 ≡ m = omega in e) last in
+    let turned : m * line ≡ line * m = omega in
+    let split_ : spare * suc m ≡ spare * m + spare = omega in
+    omega (split_, rows_, turned, across, few, w, last2)
+
+ends-few : (p : Layout) (n : ℕ) → Plain_kind p → 1 ≤ p.count → Title_good n (title_of p) → row_ends p ≤ p.form.bytes
+unfolding title_of film_of sizes_of plane spot plane_of
+ends-few p n plain some g =
+    let l = p.places 0 in
+    let place = g.5 0 some in
+    let one = deep-one p.kind plain in
+    let room = all-room p.kind p.form.bytes plain in rows-longer p.form.wide p.form.high p.form.spare p.form.bytes l.at l.line l.step g.4.0 g.4.2 g.4.7 (omega (one, place.3)) (omega (one, place.5)) (omega (one, place.6, room))
+
+befores-long : (p : Layout) (d : List ℕ) (m : ℕ) → m ≤ p.frames → length (notes_to (before_frame p d) m) + p.form.bytes * m ≡ end_before (times_in p) m
+unfolding notes_to end_before title_of
+befores-long p d zero le = omega
+befores-long p d (suc m) le =
+    let r = befores-long p d m (omega le) in
+    let w = gap-is p (length d) m (omega le) in
+    let long : (gap (film_in p) m (length d)).1 ≡ p.gap m = w.1 ∙ ap (λ b. cond b (end_before (times_in p) m + p.gap m) (length d) - end_before (times_in p) m) ((ltb-eq-true_iff m p.frames).1 (omega le)) ∙ omega in
+    omega (r, long, before-long p d m, length-append (notes_to (before_frame p d) m) (before_frame p d m))
+
+fits-in : (p : Layout) (n : ℕ) → Title_good n (title_of p) → end_before (times_in p) p.frames ≤ n
+unfolding title_of
+fits-in p n g = g.10.2
+
+-- The sound and all else are what lies between the frames.
+both-are : (p : Layout) (d : List ℕ) → Sounds_good p (length d) → (m : ℕ) → m ≤ suc p.frames →
+    length (notes_to (quiet_bytes (film_in p) d p.sound) m) + length (notes_to (heard_bytes (film_in p) d p.sound) m) ≡ length (notes_to (before_frame p d) m)
+unfolding notes_to
+both-are p d sounds zero le = refl
+both-are p d sounds (suc m) le =
+    let q = quiet_bytes (film_in p) d p.sound in
+    let h = heard_bytes (film_in p) d p.sound in
+    omega
+      ( both-are p d sounds m (omega le), length-append (notes_to q m) (q m), length-append (notes_to h m) (h m), length-append (notes_to (before_frame p d) m) (before_frame p d m), before-long p d m
+      , both-long (film_in p) d p.sound sounds m (omega (le, (frames-are p).0)) )
+
+-- All that is no sample is no more than all.
+pub few-around : (p : Layout) (d : List ℕ) → Plain_kind p → 1 ≤ p.count → Title_good (length d) (title_of p) → Sounds_good p (length d) → length (around_all p d) + length (heard_all p d) ≤ length d
+unfolding heard_all notes_to
+few-around p d plain some g sounds =
+    let f = film_in p in
+    let n = length d in
+    let m = p.frames in
+    let w = gap-is p n m omega in
+    let last : (gap f m n).1 ≡ n - end_before (times_in p) m = w.1 ∙ ap (λ b. cond b (start_at (times_in p) m) n - end_before (times_in p) m) ((ltb-eq-false_iff m m).1 omega) in
+    let rows_ : row_ends p * m ≤ p.form.bytes * m = mul-le-mul_right m (ends-few p n plain some g) in
+    omega (around-is p d, both-are p d sounds (suc m) omega, before-long p d m, last, befores-long p d m omega, rows_, fits-in p n g, length-append (notes_to (before_frame p d) m) (before_frame p d m))
+pub frames-few : (p : Layout) (n : ℕ) → n ≤ 1073741824 → Title_good n (title_of p) → p.frames ≤ 4194304
+unfolding title_of
+frames-few p n small g =
+    let fit : p.frames * p.form.bytes ≤ n = (le-div_iff_mul-le {k = p.form.bytes} {x = p.frames} {y = n} (omega g.4.4)).0 g.9 in omega (mul-le-mul_left p.frames g.4.4, fit, small)

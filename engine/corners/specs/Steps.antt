@@ -1,0 +1,278 @@
+-- One step more of each of these definitions, and what they leave as it was.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_take, drop_next, take_next, written_next
+from Rattle.corners.specs use
+    All_small, Each, Edges, Fit, Four, Got, Guesses, Made, Mesh, Padded, Small, State, Surface, Vertex, across, add, adds, among, corner, drawn, each_across, edge, end, follow, fresh, gap_of, get, if_so, kept, larger, more_meshes, most_from, next,
+    no_edges, nobody, none, one, onward, put, seen, settle, shown, triangles, upto, value_of, with_a, with_b, with_c, woven
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-drop, drop-replicate, drop-set_of_lt, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or-drop, get_or-set-ne, get_or-set_same, length, length-set, length-take, replicate, set, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub through : {A B : Type 0} (x : Option A) (f : A → Option B) (a : A) → x ≡ Some a → follow x f ≡ f a
+through x f a e = ap (λ x. follow x f) e
+
+pub stopped : {A B : Type 0} (x : Option A) (f : A → Option B) → x ≡ None → follow x f ≡ None
+stopped x f e = ap (λ x. follow x f) e
+
+-- ---- open edges
+
+seen_set : (v : List Vertex) (now x : ℕ) (e : Edges) → x < length v → (y : ℕ)
+    → seen now (get_or (set v x (record { when = now; edges = e })) y nobody) ≡ cond (eqb y x) e (seen now (get_or v y nobody))
+seen_set v now x e lt y =
+    let w : Vertex = record { when = now; edges = e } in
+    let cases : (y ≡ x) ⊎ (y ≢ x) = grind in
+    elim cases [
+      | inl same ↦
+          let one : get_or (set v x w) y nobody ≡ w = ap (λ y. get_or (set v x w) y nobody) same ∙ get_or-set_same v x w nobody lt in
+          ap (seen now) one ∙ grind_qf only (same)
+      | inr other ↦ let one : get_or (set v x w) y nobody ≡ get_or v y nobody = get_or-set-ne v x y w nobody (λ e. other (sym e)) in ap (seen now) one ∙ grind_qf only (other)
+    ]
+
+pub put-shows : (s : State) (x : ℕ) (e : Edges) → x < length s.v → shown (record s { v = set s.v x (record { when = s.now; edges = e }) }) ≡ put (shown s) x e
+put-shows s x e lt = ap (λ f. let p : Surface = record { at = f; last = s.last; older = s.older; high = s.high } in p) (fun_ext (seen_set s.v s.now x e lt))
+
+pub put-fine : (v : List Vertex) (now x : ℕ) (e : Edges) → x < length v → ((y : ℕ) → (get_or v y nobody).when ≤ now) → (y : ℕ)
+    → (get_or (set v x (record { when = now; edges = e })) y nobody).when ≤ now
+put-fine v now x e lt fine y =
+    let w : Vertex = record { when = now; edges = e } in
+    let cases : (y ≡ x) ⊎ (y ≢ x) = grind in
+    elim cases [
+      | inl same ↦
+          let one : get_or (set v x w) y nobody ≡ w = ap (λ y. get_or (set v x w) y nobody) same ∙ get_or-set_same v x w nobody lt in omega (ap (λ v. v.when) one)
+      | inr other ↦ let one : get_or (set v x w) y nobody ≡ get_or v y nobody = get_or-set-ne v x y w nobody (λ e. other (sym e)) in omega (ap (λ v. v.when) one, fine y)
+    ]
+
+pub edge-last : (p : Surface) (a b : ℕ) → (edge p a b).last ≡ p.last
+unfolding edge
+edge-last p a b = grind_qf
+
+pub edge-high : (p : Surface) (a b : ℕ) → (edge p a b).high ≡ p.high
+unfolding edge
+edge-high p a b = grind_qf
+
+pub larger-second : (a b : ℕ) → a < b → b ≡ larger a b
+larger-second a b lt = grind_qf only (lt)
+
+pub larger-first : (a b : ℕ) → b ≤ a → a ≡ larger a b
+larger-first a b le = grind_qf only (le)
+
+-- ---- guesses
+
+pub among-append : (l k : List ℕ) (x : ℕ) → among (l ++ k) x ≡ (among l x || among k x)
+unfolding among
+among-append [] k x = refl
+among-append (y ∷ l) k x = grind_qf (among-append l k x)
+
+among-none : (n x : ℕ) → x < 4294967295 → among (replicate n none) x ≡ false
+unfolding among replicate
+among-none zero x lt = refl
+among-none (suc n) x lt = grind_qf (among-none n x lt)
+
+-- Behind the guesses there is nothing to find.
+pub among-kept : (f : Guesses) (x : ℕ) → Padded f → x < 4294967295 → among f.g x ≡ among (kept f) x
+among-kept f x padded lt =
+    let back : among (drop f.n f.g) x ≡ false = ap (λ l. among l x) padded.2 ∙ among-none (32 - f.n) x lt in
+    let all : among f.g x ≡ (among (kept f) x || among (drop f.n f.g) x) = ap (λ l. among l x) (sym (take-append-drop f.n f.g)) ∙ among-append (kept f) (drop f.n f.g) x in
+    all ∙ grind_qf only (back)
+
+pub kept-length : (f : Guesses) → Padded f → length (kept f) ≡ f.n
+kept-length f padded = grind (length-take f.n f.g, padded.0, padded.1)
+
+pub kept-more : (f : Guesses) (x : ℕ) → Padded f → f.n < 32 → take (f.n + 1) (set f.g f.n x) ≡ kept f ++ [ x ]
+kept-more f x padded lt = written_next f.g f.n x (omega (padded.1, lt))
+
+pub padded-more : (f : Guesses) (x : ℕ) → Padded f → f.n < 32 → Padded (record { g = set f.g f.n x; n = f.n + 1 })
+padded-more f x padded lt =
+    let more : drop (f.n + 1) (set f.g f.n x) ≡ drop (f.n + 1) f.g = drop-set_of_lt (f.n + 1) f.g f.n x omega in
+    let next : drop (f.n + 1) f.g ≡ replicate (32 - (f.n + 1)) none =
+          sym (drop-drop 1 f.n f.g) ∙ ap (drop 1) padded.2 ∙ drop-replicate 1 (32 - f.n) none ∙ ap (λ n. replicate n none) (let e : 32 - f.n - 1 ≡ 32 - (f.n + 1) = omega in e) in
+    (omega lt, length-set f.g f.n x ∙ padded.1, more ∙ next)
+
+pub adds-append : (cap a b : ℕ) (g l k : List ℕ) → adds cap a b g (l ++ k) ≡ adds cap a b (adds cap a b g l) k
+unfolding adds
+adds-append cap a b g [] k = refl
+adds-append cap a b g (x ∷ l) k = adds-append cap a b (add cap a b g x) l k
+
+pub adds-one : (cap a b : ℕ) (g : List ℕ) (x : ℕ) → adds cap a b g [ x ] ≡ add cap a b g x
+unfolding adds
+adds-one cap a b g x = refl
+
+pub adds-none : (cap a b : ℕ) (g : List ℕ) → adds cap a b g [] ≡ g
+unfolding adds
+adds-none cap a b g = refl
+
+pub adds-next : (cap a b : ℕ) (g : List ℕ) (x : ℕ) (l : List ℕ) → adds cap a b g (x ∷ l) ≡ adds cap a b (add cap a b g x) l
+unfolding adds
+adds-next cap a b g x l = refl
+
+-- Steps of such a sum: all of l, if it is so, and one part after the other.
+pub taken_if : (cap a b : ℕ) (g h : List ℕ) (is : Bool) (l : List ℕ) → h ≡ cond is (adds cap a b g l) g → h ≡ adds cap a b g (if_so is l)
+taken_if cap a b g h true l e = e
+taken_if cap a b g h false l e = e ∙ sym (adds-none cap a b g)
+
+pub onto : (cap a b : ℕ) (f g h : List ℕ) (l k : List ℕ) → g ≡ adds cap a b f l → h ≡ adds cap a b g k → h ≡ adds cap a b f (l ++ k)
+onto cap a b f g h l k one two = two ∙ ap (λ g. adds cap a b g k) one ∙ sym (adds-append cap a b f l k)
+
+-- ---- one number
+
+pub upto-next : (d x : ℕ) (l : List ℕ) → upto d (x ∷ l) ≡ cond (leb x d) 1 0 + upto d l
+unfolding upto
+upto-next d x l = refl
+
+pub upto-none : (d : ℕ) → upto d [] ≡ 0
+unfolding upto
+upto-none d = refl
+
+pub upto-few : (d : ℕ) (l : List ℕ) → upto d l ≤ length l
+unfolding upto
+upto-few d [] = omega
+upto-few d (x ∷ l) = grind (upto-few d l)
+
+pub upto-step : (d n i v : ℕ) (by : List ℕ) → i < n → get_elem? by i ≡ Some v → upto d (drop i (take n by)) ≡ cond (leb v d) 1 0 + upto d (drop (i + 1) (take n by))
+upto-step d n i v by lt e = ap (upto d) (drop_next (take n by) i (at_take by n i lt ∙ e)) ∙ upto-next d v (drop (i + 1) (take n by))
+
+pub upto-past : (d n i : ℕ) (by : List ℕ) → n ≤ i → upto d (drop i (take n by)) ≡ 0
+upto-past d n i by le = ap (upto d) (drop_of_length-le (take n by) (grind (length-take n by, le))) ∙ upto-none d
+
+pub across-append : (high wide : ℕ) (l : List ℕ) (x : ℕ) → each_across high wide (l ++ [ x ]) ≡ each_across high wide l ++ [ across high wide x ]
+unfolding each_across
+across-append high wide [] x = refl
+across-append high wide (y ∷ l) x = ap (λ r. across high wide y ∷ r) (across-append high wide l x)
+
+pub across-none : (high wide : ℕ) → each_across high wide [] ≡ []
+unfolding each_across
+across-none high wide = refl
+
+pub settle-next : (k c was : ℕ) (by : List ℕ) → 0 < k
+    → settle k c was by ≡ (let more = upto ((c + was) % 4294967296) by in cond (leb more was) more (settle (k - 1) c more by))
+unfolding settle
+settle-next zero c was by lt = absurd omega
+settle-next (suc k) c was by lt = let more = upto ((c + was) % 4294967296) by in ap (λ m. cond (leb more was) more (settle m c more by)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub settle-none : (k c was : ℕ) (by : List ℕ) → k ≡ 0 → settle k c was by ≡ was
+unfolding settle
+settle-none k c was by e = ap (λ k. settle k c was by) e
+
+-- ---- the next number
+
+pub there : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get l i ≡ v
+there l i v e = cc (sym (get_elem?-eq-get_or l 0 (at_bound l i e)) ∙ e)
+
+pub get-drop : (l : List ℕ) (i k : ℕ) → get (drop i l) k ≡ get l (i + k)
+get-drop l i k = get_or-drop i l k 0
+
+pub drop-one : (l : List ℕ) (i : ℕ) → drop 1 (drop i l) ≡ drop (cond (ltb i (length l)) (i + 1) i) l
+drop-one l i =
+    let cases : (i < length l) ⊎ (length l ≤ i) = omega in
+    elim cases [
+      | inl lt ↦ drop-drop 1 i l ∙ ap (λ n. drop n l) (grind_qf only (lt))
+      | inr ge ↦
+          drop-drop 1 i l ∙ drop_of_length-le l (omega ge) ∙ sym (drop_of_length-le l ge)
+            ∙ ap (λ n. drop n l) (let e : i ≡ cond (ltb i (length l)) (i + 1) i = grind_qf only (ge) in e)
+    ]
+
+pub next-short : (code far : List ℕ) (c : ℕ) → get code 0 ≡ c → c < 192 → next code far ≡ Some (c, drop 1 code, far)
+unfolding next
+next-short code far c e lt = grind_qf only (e, lt)
+
+pub next-none : (code far : List ℕ) (c : ℕ) → get code 0 ≡ c → 192 ≤ c → (length far < 2) ⊎ ((c ≡ 255) × (length far < 4)) → next code far ≡ None
+unfolding next
+next-none code far c e le (inl lt) = grind_qf only (e, le, lt)
+next-none code far c e le (inr is) = grind_qf only (e, le, is.0, is.1)
+
+pub next-two : (code far : List ℕ) (c : ℕ) → get code 0 ≡ c → 192 ≤ c → c < 255 → 2 ≤ length far
+    → next code far ≡ Some ((get far 0 + get far 1 * 256 + (c - 192) * 65536 + 192) % 4294967296, drop 1 code, drop 2 far)
+unfolding next
+next-two code far c e le lt long = grind_qf only (e, le, lt, long)
+
+pub next-four : (code far : List ℕ) (c : ℕ) → get code 0 ≡ c → c ≡ 255 → 4 ≤ length far
+    → next code far ≡ Some ((get far 0 + get far 1 * 256 + (get far 2 + get far 3 * 256) * 65536 + 192) % 4294967296, drop 1 code, drop 4 far)
+unfolding next
+next-four code far c e is long = grind_qf only (e, is, long)
+
+-- ---- triangles
+
+pub triangles-next : (m : Mesh) (k : ℕ) (p : Surface) (code far rest out : List ℕ) → 0 < k
+    → triangles m k p code far rest out ≡ follow (corner p m 0 none none code far) (with_a (triangles m (k - 1)) p m (k - 1) rest out)
+unfolding triangles
+triangles-next m zero p code far rest out lt = absurd omega
+triangles-next m (suc k) p code far rest out lt = ap (λ j. follow (corner p m 0 none none code far) (with_a (triangles m j) p m j rest out)) (let e : k ≡ suc k - 1 = omega in e)
+
+abbrev pub Three : Type 0
+Three = ℕ × List ℕ × List ℕ
+
+pub triangle-next : (m : Mesh) (k : ℕ) (p : Surface) (code far rest out : List ℕ) (a b c : Three) → 0 < k → corner p m 0 none none code far ≡ Some a → corner p m 1 a.0 none a.1 a.2 ≡ Some b
+    → corner p m 2 a.0 b.0 b.1 b.2 ≡ Some c
+    → triangles m k p code far rest out ≡ triangles m (k - 1) (onward p (a.0, b.0, c.0)) c.1 c.2 (drop (gap_of m (k - 1)) rest) (drawn m (k - 1) (a.0, b.0, c.0) rest out)
+triangle-next m k p code far rest out a b c lt one two three =
+    let more = triangles m (k - 1) in
+    triangles-next m k p code far rest out lt ∙ through (corner p m 0 none none code far) (with_a more p m (k - 1) rest out) a one
+      ∙ through (corner p m 1 a.0 none a.1 a.2) (with_b more p m (k - 1) rest out a.0) b two ∙ through (corner p m 2 a.0 b.0 b.1 b.2) (with_c more p m (k - 1) rest out a.0 b.0) c three
+
+pub stop-a : (m : Mesh) (k : ℕ) (p : Surface) (code far rest out : List ℕ) → 0 < k → corner p m 0 none none code far ≡ None → triangles m k p code far rest out ≡ None
+stop-a m k p code far rest out lt e =
+    triangles-next m k p code far rest out lt ∙ stopped (corner p m 0 none none code far) (with_a (triangles m (k - 1)) p m (k - 1) rest out) e
+
+pub stop-b : (m : Mesh) (k : ℕ) (p : Surface) (code far rest out : List ℕ) (a : Three) → 0 < k → corner p m 0 none none code far ≡ Some a → corner p m 1 a.0 none a.1 a.2 ≡ None
+    → triangles m k p code far rest out ≡ None
+stop-b m k p code far rest out a lt one e =
+    let more = triangles m (k - 1) in
+    triangles-next m k p code far rest out lt ∙ through (corner p m 0 none none code far) (with_a more p m (k - 1) rest out) a one
+      ∙ stopped (corner p m 1 a.0 none a.1 a.2) (with_b more p m (k - 1) rest out a.0) e
+
+pub stop-c : (m : Mesh) (k : ℕ) (p : Surface) (code far rest out : List ℕ) (a b : Three) → 0 < k → corner p m 0 none none code far ≡ Some a → corner p m 1 a.0 none a.1 a.2 ≡ Some b
+    → corner p m 2 a.0 b.0 b.1 b.2 ≡ None → triangles m k p code far rest out ≡ None
+stop-c m k p code far rest out a b lt one two e =
+    let more = triangles m (k - 1) in
+    triangles-next m k p code far rest out lt ∙ through (corner p m 0 none none code far) (with_a more p m (k - 1) rest out) a one
+      ∙ through (corner p m 1 a.0 none a.1 a.2) (with_b more p m (k - 1) rest out a.0) b two ∙ stopped (corner p m 2 a.0 b.0 b.1 b.2) (with_c more p m (k - 1) rest out a.0 b.0) e
+
+pub triangles-none : (m : Mesh) (k : ℕ) (p : Surface) (code far rest out : List ℕ) → k ≡ 0
+    → triangles m k p code far rest out ≡ Some (record { code = code; far = far; rest = rest; out = out })
+unfolding triangles
+triangles-none m k p code far rest out e = ap (λ k. triangles m k p code far rest out) e
+
+pub woven-next : (m : Mesh) (ms : List Mesh) (from : ℕ) (code far rest out : List ℕ)
+    → woven (m ∷ ms) from code far rest out
+        ≡ follow (triangles m m.count fresh code far (drop (m.at - from) rest) (out ++ take (m.at - from) rest)) (λ x. woven ms (end m) x.code x.far x.rest x.out)
+unfolding woven
+woven-next m ms from code far rest out = refl
+
+pub woven-none : (from : ℕ) (code far rest out : List ℕ) → woven [] from code far rest out ≡ Some (out ++ rest)
+unfolding woven
+woven-none from code far rest out = refl
+
+-- ---- where they are
+
+pub meshes-next : (k n from : ℕ) (all : List Mesh) (l : List ℕ) → 0 < k → more_meshes k n from all l ≡ follow (one n from l) (λ m. more_meshes (k - 1) n (end m.0) (all ++ [ m.0 ]) m.1)
+unfolding more_meshes
+meshes-next zero n from all l lt = absurd omega
+meshes-next (suc k) n from all l lt = ap (λ j. follow (one n from l) (λ m. more_meshes j n (end m.0) (all ++ [ m.0 ]) m.1)) (let e : k ≡ suc k - 1 = omega in e)
+
+pub meshes-end : (k n from : ℕ) (all : List Mesh) (l : List ℕ) → k ≡ 0 → more_meshes k n from all l ≡ Some (all, l)
+unfolding more_meshes
+meshes-end k n from all l e = ap (λ k. more_meshes k n from all l) e
+
+pub small-more : (all : List Mesh) (m : Mesh) → All_small all → Fit m → All_small (all ++ [ m ])
+small-more [] m s fit = (fit, tt)
+small-more (x ∷ all) m s fit = (s.0, small-more all m s.1 fit)
+
+pub most-least : (x : ℕ) (ms : List Mesh) → x ≤ most_from x ms
+unfolding most_from
+most-least x [] = omega
+most-least x (m ∷ ms) = let more : x ≤ larger x m.size = grind_qf in omega (most-least (larger x m.size) ms, more)
+
+pub most-each : (x : ℕ) (ms : List Mesh) → All_small ms → Each (most_from x ms) ms
+unfolding most_from
+most-each x [] s = tt
+most-each x (m ∷ ms) s = let more : m.size ≤ larger x m.size = grind_qf in (s.0.0, omega (most-least (larger x m.size) ms, more), most-each (larger x m.size) ms s.1)
+
+pub most-small : (x : ℕ) (ms : List Mesh) → x < 4294967295 → All_small ms → most_from x ms < 4294967295
+unfolding most_from
+most-small x [] lt s = lt
+most-small x (m ∷ ms) lt s = most-small (larger x m.size) ms (let e : larger x m.size < 4294967295 = grind_qf only (lt, s.0.1) in e) s.1

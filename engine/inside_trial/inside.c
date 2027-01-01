@@ -16,7 +16,10 @@ static int unsort_checked(const unsigned char *t, unsigned char *out, int *A, in
 #include "spelt.h"
 #include "chained.h"
 #include "waved.h"
+#include "dots.h"
 #include "filmed.h"
+#include "recolored.h"
+#include "shapes.h"
 static uint32_t g_sum;           // set by the changed `unpack`, see compare.py
 static void answer(const Buf *b, int64_t from) {
     const uint32_t size = (uint32_t)(b->n - from);
@@ -83,6 +86,14 @@ static int serve(void) {
             free(b.p); free(in);
             continue;
         }
+        if (q[0] == PATH_VECTORS || q[0] == PATH_CORNERS) {             // runs of vectors in the data, and then the changed data; or lists of triangles: what is held for them, and four parts, see shapes.h
+            Buf b = {0};
+            seed(q[1]);
+            if (q[0] == PATH_VECTORS) { if (shape_vectors(in, q[2], &b)) put(&b, in, q[2]); } else shape_corners(in, q[2], &b);
+            answer(&b, 0);
+            free(b.p); free(in);
+            continue;
+        }
         if (q[0] == PATH_TEXT) {                                        // no data: any text of this kind, behind its length. Data: that as such text
             Buf b = {0};
             seed(q[1]);
@@ -92,14 +103,23 @@ static int serve(void) {
             free(b.p); free(in);
             continue;
         }
-        if (q[0] == PATH_DIFF || q[0] == PATH_WORDS || q[0] == PATH_WRAP || q[0] == PATH_DECIMALS) {  // how long the changed text is, what says how it was changed, and that text; or nothing
+        if (q[0] == 1000 + PATH_COUNTERS) {                             // so much text with numbers that go by the ones before them
+            Buf b = {0};
+            seed(q[1]);
+            counting(in, q[2]);
+            put(&b, in, q[2]);
+            answer(&b, 0);
+            free(b.p); free(in);
+            continue;
+        }
+        if (q[0] == PATH_DIFF || q[0] == PATH_WORDS || q[0] == PATH_WRAP || q[0] == PATH_DECIMALS || q[0] == PATH_COUNTERS) {  // how long the changed text is, what says how it was changed, and that text; or nothing
             Buf b = {0}, t = {0};
             seed(q[1]);
             for (int k = 0; k < 20 && !t.n; k++) {
                 uint32_t m = 0;
                 free(b.p); free(t.p); b = (Buf){0}; t = (Buf){0};
                 put(&b, &m, 4);
-                if (!(q[0] == PATH_WORDS ? speak(in, q[2], &b, &t) : q[0] == PATH_WRAP ? unwrap(in, q[2], &b, &t) : q[0] == PATH_DIFF ? differ(in, q[2], &b, &t) : shorten(in, q[2], &b, &t))) { t.n = 0; continue; }
+                if (!(q[0] == PATH_WORDS ? speak(in, q[2], &b, &t) : q[0] == PATH_WRAP ? unwrap(in, q[2], &b, &t) : q[0] == PATH_DIFF ? differ(in, q[2], &b, &t) : q[0] == PATH_COUNTERS ? count_up(in, q[2], &b, &t) : shorten(in, q[2], &b, &t))) { t.n = 0; continue; }
                 m = (uint32_t)t.n;
                 memcpy(b.p, &m, 4);
             }
@@ -155,14 +175,27 @@ static int serve(void) {
             free(a.p); free(rest.p); free(notes.p); free(all.p); free(in);
             continue;
         }
+        if (q[0] == PATH_POINTS) {                                      // the same for pictures of black and white points
+            Buf a = {0}, rest = {0}, notes = {0}, all = {0};
+            seed(q[1]);
+            PtList l = {0};
+            while (!l.n || all.n > 1 << 20) { free(l.p); free(all.p); all = (Buf){0}; l = dotted(&all); }
+            dot_notes(all.p, all.n, l, &rest, &notes);
+            const uint32_t n = (uint32_t)all.n, left = (uint32_t)rest.n;
+            put(&a, &n, 4); put(&a, all.p, n); put(&a, &left, 4); put(&a, rest.p, left); put(&a, notes.p, (size_t)notes.n);
+            answer(&a, 0);
+            free(a.p); free(rest.p); free(notes.p); free(all.p); free(l.p); free(in);
+            continue;
+        }
         if (q[0] == PATH_VIDEO) {                                       // a made-up film, with the data in front of its frames if there are any: all of it, what unpacking it takes, the first notes,
             Buf a = {0}, form = {0}, odd = {0};                         // of each frame how far it is from the one before it and how it is coded, and the bytes of that, and then what lies between them
             seed(q[1]);
             Film f = film_made(q[2] ? 8 : below(4) ? 20 : 70, in, q[2]);
             film_form(&f, &form);
             put_u64(&odd, (uint64_t)(f.sound ? f.odds + 1 : 0)); put(&odd, f.odd.p, (size_t)f.odd.n);
-            const uint32_t head[] = {(uint32_t)f.n, (uint32_t)f.need, (uint32_t)form.n, (uint32_t)odd.n, (uint32_t)f.frames};
+            const uint32_t head[] = {(uint32_t)f.n, (uint32_t)f.need, (uint32_t)form.n, (uint32_t)odd.n, (uint32_t)f.frames, (uint32_t)f.low.n, (uint32_t)(f.others.n - f.first)};
             put(&a, head, sizeof head); put(&a, f.in, (size_t)f.n); put(&a, form.p, (size_t)form.n); put(&a, odd.p, (size_t)odd.n);
+            put(&a, f.low.p, (size_t)f.low.n); if (f.others.n) put(&a, f.others.p + f.first, head[6]);      // the bits that were put aside, and the samples that the tables don't have
             for (int t = 0, i = 0; t < f.frames; t++) {
                 const uint32_t kind = f.again[t] ? 0 : 2 + f.given[i], at = kind == 3 ? 1 : 0, say[] = {(uint32_t)f.len[t], kind, kind ? (uint32_t)(f.at[i + 1] - f.at[i]) - at : 0};
                 put(&a, say, sizeof say);
@@ -171,6 +204,16 @@ static int serve(void) {
             for (int i = 0; i < 2; i++) { const uint32_t m = (uint32_t)f.part[i].n; put(&a, &m, 4); put(&a, f.part[i].p, m); }
             answer(&a, 0);
             film_free(&f); free(a.p); free(form.p); free(odd.p); free(in);
+            continue;
+        }
+        if (q[0] == 1000 + PATH_VIDEO) {                                // the data is a film. Another one whose colors come from it: the first notes, the tables and lists, all of it, and what a frame's planes take. Or nothing
+            Buf a = {0};
+            seed(q[1]);
+            Recolored f = recolored_made(in, q[2]);
+            if (f.n) { const Buf *const of[] = {&f.notes, &f.part, &f.all}; for (int i = 0; i < 3; i++) { const uint32_t m = (uint32_t)of[i]->n; put(&a, &m, 4); put(&a, of[i]->p, m); } const uint32_t m = (uint32_t)f.planes; put(&a, &m, 4); }
+            answer(&a, 0);
+            if (f.n) recolored_free(&f);
+            free(a.p); free(in);
             continue;
         }
         if (q[0] == PATH_MIDDLE) {                                      // how long the made-up block is, and the data with it, as if a stream's block began at bit q[1]
@@ -222,6 +265,7 @@ static int serve(void) {
         coder_init_enc(&c, 9 * (int64_t)q[2] + 65536);
         if (q[0] == PATH_FEW) { uint8_t val[4] = {0}; const int k = few_values(in, q[2], val); few_code(&c, in, q[2], val, k); }
         if (q[0] == PATH_BITS) bi_code(&c, in, q[2], (int)q[1]);
+        if (q[0] == PATH_ASKED) ak_code(&c, in, q[2], q[1] & 0x1ffff, (int)(q[1] >> 17));  // the pixels of a row, and from bit 17 on how many bits a color has
         if (q[0] == PATH_RANKS) {                                       // the gaps between the values, 8 bytes each
             Res *res = malloc(sizeof *res);
             res_init(res);
@@ -240,7 +284,8 @@ static int serve(void) {
     return 0;
 }
 int main(int argc, char **argv) {
-    bwtcm_tables(); reccm_tables(); grid_tables(); df_init(); cs_tables(); lap_init();
+    bwtcm_tables(); reccm_tables(); grid_tables(); df_init(); cs_tables();
+    dw_tables(); lap_init();
     g_threads = 1;
     if (argc == 2) return serve();
     FILE *f = fopen(argv[1], "rb"), *o = fopen(argv[2], "wb");

@@ -1,0 +1,289 @@
+-- The other way: `there-and-back` says that data comes back whose vectors were stored without their last numbers, whatever the runs are, and `runs-back` that the runs do.
+-- Nothing here says that these numbers are vectors of length 1: that makes the data smaller, and has nothing to do with whether it comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.core.specs.Numbers.Bits use of_f32
+from Rattle.headers.specs use Bytes
+from Rattle.headers.specs.Words use put-bytes, put-length, put-put, put-swap, put-word, word-other, word-put, word-small
+from Rattle.headers.specs.Writing use within-put
+from Rattle.vectors.specs use
+    Got, back, back_from, bits_of, follow, forth, forth_from, from_guess, guess, last, made, more_runs, none, one, place, put_word, restored, root_of, runs, sound, squares, stored, when, whole, wide, with_count, with_form, with_more, within, word
+from Rattle.blocks.specs.Steps use when-true
+from Rattle.vectors.specs.Steps use last-length, next_run, runs-end, stored-length, through
+from Rattle.vectors.types use Run
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, pos, ⊤, ◌⊎◌
+from RattleIeee.Arithmetic use add, mul, sqrt, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, binary32, binary64, is_nan
+from native.Bool use eqb, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, length, length-append
+from native.Nat use mod-lt, mul-le-mul_right, suc-mul
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- one number
+
+-- What a sign and a number of 31 bits are together, and taken apart again.
+halves : (a u : ℕ) → u < 2147483648 → ((a * 2147483648 + u) / 2147483648 ≡ a) × ((a * 2147483648 + u) % 2147483648 ≡ u)
+halves a u lt = (omega lt, omega lt)
+
+-- What is read for a number u beside a sign, whose highest bit is a.
+abbrev says : (a u w : ℕ) → ℕ
+says a u w = a * 2147483648 + (cond (eqb (u % 2) 0) (u / 2) (2147483647 - u / 2) + w) % 2147483648
+
+says-is : (a u w : ℕ) → u < 2147483648 → back_from (a * 2147483648 + u) w ≡ says a u w
+unfolding back_from
+says-is a u w lt =
+    let h = halves a u lt in
+    ap (λ x. x * 2147483648 + (cond (eqb ((a * 2147483648 + u) % 2147483648 % 2) 0) ((a * 2147483648 + u) % 2147483648 / 2) (2147483647 - (a * 2147483648 + u) % 2147483648 / 2) + w) % 2147483648) h.0
+      ∙ ap (says_of a w) h.1
+  where
+    says_of : (a w u : ℕ) → ℕ
+    says_of a w u = a * 2147483648 + (cond (eqb (u % 2) 0) (u / 2) (2147483647 - u / 2) + w) % 2147483648
+
+-- A number that was stored as how far it is from w comes back, whatever w is.
+pub number-back : (v w : ℕ) → back_from (forth_from v w) w ≡ v
+unfolding forth_from
+number-back v w = go (ltb far 1073741824) refl
+  where
+    a : ℕ
+    a = v / 2147483648
+    far : ℕ
+    far = (v + 2147483648 - w % 2147483648) % 2147483648
+    small : far < 2147483648
+    small = mod-lt (v + 2147483648 - w % 2147483648) omega
+    again : (far + w) % 2147483648 ≡ v % 2147483648
+    again = omega
+    go : (b : Bool) → ltb far 1073741824 ≡ b → back_from (a * 2147483648 + cond b (2 * far) (4294967295 - 2 * far)) w ≡ v
+    go true is =
+      let lt : far < 1073741824 = (ltb-eq-true_iff far 1073741824).0 is in
+      let u = 2 * far in
+      let even : u % 2 ≡ 0 = omega in
+      let half : u / 2 ≡ far = omega in says-is a u w (omega lt) ∙ grind_qf only (even, half, again)
+    go false is =
+      let ge : 1073741824 ≤ far = (ltb-eq-false_iff far 1073741824).0 is in
+      let u = 4294967295 - 2 * far in
+      let odd : u % 2 ≡ 1 = omega (ge, small) in
+      let half : 2147483647 - u / 2 ≡ far = omega (ge, small) in says-is a u w (omega (ge, small)) ∙ grind_qf only (odd, half, again)
+
+pub number-small : (v w : ℕ) → v < 4294967296 → forth_from v w < 4294967296
+unfolding forth_from
+number-small v w lt = go (ltb far 1073741824) refl
+  where
+    far : ℕ
+    far = (v + 2147483648 - w % 2147483648) % 2147483648
+    small : far < 2147483648
+    small = mod-lt (v + 2147483648 - w % 2147483648) omega
+    go : (b : Bool) → ltb far 1073741824 ≡ b → v / 2147483648 * 2147483648 + cond b (2 * far) (4294967295 - 2 * far) < 4294967296
+    go true is = omega ((ltb-eq-true_iff far 1073741824).0 is, lt)
+    go false is = omega ((ltb-eq-false_iff far 1073741824).0 is, small, lt)
+
+-- ---- one vector
+
+-- What changes elsewhere than in the floats that are asked doesn't change what they say.
+squares-same : (d : List ℕ) (q v p m : ℕ) (s : Float) → q + 4 ≤ length d → (p + 4 * m ≤ q) ⊎ (q + 4 ≤ p) → squares (put_word d q v false) p m s ≡ squares d p m s
+unfolding squares
+squares-same d q v p zero s fits far = refl
+squares-same d q v p (suc m) s fits far =
+    let x : ℕ → Float = λ w. add binary64 s (mul binary64 (wide w) (wide w)) in
+    let same : word (put_word d q v false) p false ≡ word d p false = word-other d q p v false false fits (elim far [ inl before ↦ inl (omega before) | inr behind ↦ inr behind ]) in
+    squares-same d q v (p + 4) m (x (word (put_word d q v false) p false)) fits (elim far [ inl before ↦ inl (omega before) | inr behind ↦ inr (omega behind) ])
+      ∙ ap (λ w. squares d (p + 4) m (x w)) same
+
+-- A vector whose last number was stored gets it back. It has to have a number and to lie within the data.
+pub last-back : (d : List ℕ) (p k : ℕ) → Bytes d → 1 ≤ k → p + 4 * k ≤ length d → last (last d p k true) p k false ≡ d
+unfolding last guess
+last-back d p k is some fits =
+    let q = p + 4 * (k - 1) in
+    let there : q + 4 ≤ length d = omega (some, fits) in
+    let v = word d q false in
+    let w = guess d p k in
+    let x = forth_from v w in
+    let e = put_word d q x false in
+    let same : guess e p k ≡ w = ap root_of (squares-same d q x p (k - 1) (whole none) there (inl omega)) in
+    let one : word e q false ≡ x = word-put d q x false (number-small v w (word-small d q false is)) there in
+    ap (λ y. put_word e q (back_from y (guess e p k)) false) one ∙ ap (λ w. put_word e q (back_from x w) false) same ∙ ap (λ y. put_word e q y false) (number-back v w)
+      ∙ put-put d q x v false there ∙ put-word d q false is
+
+last-bytes : (d : List ℕ) (p k : ℕ) (forth : Bool) → Bytes d → Bytes (last d p k forth)
+unfolding last
+last-bytes d p k forth is = let q = p + 4 * (k - 1) in put-bytes d q (from_guess (word d q false) (guess d p k) forth) false is
+
+-- ---- runs of them
+
+-- A run that is sound lies within the data.
+abbrev pub Sound_parts : Run → ℕ → Type 0
+Sound_parts r n = (2 ≤ r.k) × (4 * r.k ≤ r.step) × (1 ≤ r.count) × (r.at + (r.count - 1) * r.step + 4 * r.k ≤ n)
+
+pub sound-parts : (r : Run) (n : ℕ) → sound r n ≡ true → Sound_parts r n
+unfolding sound
+sound-parts r n is = (grind only (is), grind only (is), grind only (is), grind only (is))
+
+-- A run whose vectors have a number each and lie within n bytes. More isn't needed: its vectors may even lie in each other's way.
+abbrev pub Within_bytes : ℕ → Run → Type 0
+Within_bytes n r = (1 ≤ r.k) × ((i : ℕ) → i < r.count → place r i + 4 * r.k ≤ n)
+
+abbrev pub All_within : ℕ → List Run → Type 0
+All_within n [] = ⊤
+All_within n (r ∷ all) = Within_bytes n r × All_within n all
+
+stored-bytes : (r : Run) (i : ℕ) (d : List ℕ) → Bytes d → Bytes (stored r i d)
+unfolding stored
+stored-bytes r zero d is = is
+stored-bytes r (suc i) d is = last-bytes (stored r i d) (place r i) r.k true (stored-bytes r i d is)
+
+pub run-back : (r : Run) (i : ℕ) (d : List ℕ) → Bytes d → Within_bytes (length d) r → i ≤ r.count → restored r i (stored r i d) ≡ d
+unfolding stored restored
+run-back r zero d is there le = refl
+run-back r (suc i) d is there le =
+    let e = stored r i d in
+    let fits : place r i + 4 * r.k ≤ length e = omega (there.1 i le, stored-length r i d) in
+    ap (restored r i) (last-back e (place r i) r.k (stored-bytes r i d is) there.0 fits) ∙ run-back r i d is there (omega le)
+
+-- Data whose vectors were stored comes back, whichever runs were taken, if they lie within it.
+pub there-and-back : (all : List Run) (d : List ℕ) → Bytes d → All_within (length d) all → back all (forth all d) ≡ d
+unfolding back forth
+there-and-back [] d is there = refl
+there-and-back (r ∷ all) d is there =
+    let e = stored r r.count d in
+    let within_e : All_within (length e) all = subst (λ n. All_within n all) (sym (stored-length r r.count d)) there.1 in
+    ap (restored r r.count) (there-and-back all e (stored-bytes r r.count d is) within_e) ∙ run-back r r.count d is there.0 omega
+
+-- C brings the vectors of a run back from the first to the last.
+pub onward : Run → ℕ → List ℕ → List ℕ
+onward r zero d = d
+onward r (suc i) d = last (onward r i d) (place r i) r.k false
+
+-- Two vectors that lie apart may be brought back in either order.
+last-swap : (d : List ℕ) (p p' k : ℕ) → 1 ≤ k → p + 4 * k ≤ p' → p' + 4 * k ≤ length d → last (last d p k false) p' k false ≡ last (last d p' k false) p k false
+unfolding last guess
+last-swap d p p' k some apart fits =
+    let q = p + 4 * (k - 1) in
+    let q' = p' + 4 * (k - 1) in
+    let there : q + 4 ≤ length d = omega (some, apart, fits) in
+    let there' : q' + 4 ≤ length d = omega (some, fits) in
+    let x = back_from (word d q false) (guess d p k) in
+    let x' = back_from (word d q' false) (guess d p' k) in
+    let a = put_word d q x false in
+    let b = put_word d q' x' false in
+    let one : word a q' false ≡ word d q' false = word-other d q q' x false false there (inr (omega (some, apart))) in
+    let two : guess a p' k ≡ guess d p' k = ap root_of (squares-same d q x p' (k - 1) (whole none) there (inr (omega (some, apart)))) in
+    let three : word b q false ≡ word d q false = word-other d q' q x' false false there' (inl (omega (some, apart))) in
+    let four : guess b p k ≡ guess d p k = ap root_of (squares-same d q' x' p (k - 1) (whole none) there' (inl (omega (some, apart)))) in
+    ap (λ v. put_word a q' (back_from v (guess a p' k)) false) one ∙ ap (λ w. put_word a q' (back_from (word d q' false) w) false) two
+      ∙ put-swap d q q' x x' false false (omega (some, apart)) there'
+      ∙ sym (ap (λ v. put_word b q (back_from v (guess b p k)) false) three ∙ ap (λ w. put_word b q (back_from (word d q false) w) false) four)
+
+last-past : (r : Run) (i j : ℕ) (d : List ℕ) → 1 ≤ r.k → 4 * r.k ≤ r.step → i ≤ j → place r j + 4 * r.k ≤ length d →
+    restored r i (last d (place r j) r.k false) ≡ last (restored r i d) (place r j) r.k false
+unfolding restored
+last-past r zero j d some apart le fits = refl
+last-past r (suc i) j d some apart le fits =
+    let e = last d (place r i) r.k false in
+    let far : place r i + 4 * r.k ≤ place r j = let m : suc i * r.step ≤ j * r.step = mul-le-mul_right r.step le in omega (m, apart, suc-mul i r.step) in
+    ap (restored r i) (sym (last-swap d (place r i) (place r j) r.k some far fits))
+      ∙ last-past r i j e some apart (omega le) (omega (fits, last-length d (place r i) r.k false))
+
+onward-is : (r : Run) (n i : ℕ) (d : List ℕ) → Sound_parts r n → n ≤ length d → i ≤ r.count → onward r i d ≡ restored r i d
+unfolding onward restored
+onward-is r n zero d s long le = refl
+onward-is r n (suc i) d s long le =
+    let before : i * r.step ≤ (r.count - 1) * r.step = mul-le-mul_right r.step (let e : i ≤ r.count - 1 = omega le in e) in
+    ap (λ e. last e (place r i) r.k false) (onward-is r n i d s long (omega le)) ∙ sym (last-past r i i d (omega s.0) s.1 omega (omega (before, s.3, long)))
+
+-- So what C restores is what is restored here, if the vectors of the run lie apart, as they do in all that are read.
+pub either-way : (r : Run) (d : List ℕ) → sound r (length d) ≡ true → onward r r.count d ≡ restored r r.count d
+either-way r d is = onward-is r (length d) r.count d (sound-parts r (length d) is) omega omega
+
+pub forth-bytes : (all : List Run) (d : List ℕ) → Bytes d → Bytes (forth all d)
+unfolding forth
+forth-bytes [] d is = is
+forth-bytes (r ∷ all) d is = forth-bytes all (stored r r.count d) (stored-bytes r r.count d is)
+
+pub forth-length : (all : List Run) (d : List ℕ) → length (forth all d) ≡ length d
+unfolding forth
+forth-length [] d = refl
+forth-length (r ∷ all) d = forth-length all (stored r r.count d) ∙ stored-length r r.count d
+
+-- ---- what says where they are
+
+pub put_run : ℕ → Run → List ℕ → List ℕ
+put_run from r tail = put (r.at - from) ++ (put r.count ++ (put (4 * r.step + r.k - 1) ++ tail))
+
+-- What is written for runs, each of which begins no further back than the one before.
+pub put_runs : ℕ → List Run → List ℕ → List ℕ
+put_runs from [] tail = tail
+put_runs from (r ∷ all) tail = put_run from r (put_runs r.at all tail)
+
+pub put_runs-append : (from : ℕ) (all : List Run) (a b : List ℕ) → put_runs from all a ++ b ≡ put_runs from all (a ++ b)
+unfolding put_runs put_run
+put_runs-append from [] a b = refl
+put_runs-append from (r ∷ all) a b =
+    append_assoc (put (r.at - from)) (put r.count ++ (put (4 * r.step + r.k - 1) ++ put_runs r.at all a)) b
+      ∙ ap (λ l. put (r.at - from) ++ l)
+          (append_assoc (put r.count) (put (4 * r.step + r.k - 1) ++ put_runs r.at all a) b
+            ∙ ap (λ l. put r.count ++ l) (append_assoc (put (4 * r.step + r.k - 1)) (put_runs r.at all a) b ∙ ap (λ l. put (4 * r.step + r.k - 1) ++ l) (put_runs-append r.at all a b)))
+
+-- Runs that a packer finds in n bytes: each has 2 to 4 numbers in a vector, at most 256 bytes from one to the next, and lies within the data. They come in the order of their places, and
+-- have no more than n / 4 vectors together. `count` is how many there were before.
+abbrev pub Found : (n from count : ℕ) → List Run → Type 0
+Found n from count [] = ⊤
+Found n from count (r ∷ all) =
+    (from ≤ r.at) × (r.step ≤ 256) × (r.k ≤ 4) × (sound r n ≡ true) × (count + r.count ≤ n / 4) × Found n r.at (count + r.count) all
+
+-- The form says how far it is from one vector to the next and how many numbers each has.
+abbrev form_of : Run → ℕ
+form_of r = 4 * r.step + r.k - 1
+
+one-back : (n from count : ℕ) (r : Run) (tail : List ℕ) → n ≤ 1073741824 → from ≤ r.at → r.step ≤ 256 → r.k ≤ 4 → sound r n ≡ true → count + r.count ≤ n / 4 →
+    one n from (put_run from r tail) ≡ Some (r, tail)
+unfolding one put_run
+one-back n from count r tail small after step k is few =
+    let s = sound-parts r n is in
+    let more = r.at - from in
+    let form = form_of r in
+    let l3 = put form ++ tail in
+    let l2 = put r.count ++ l3 in
+    let at_ : from + more ≡ r.at = omega after in
+    let step_ : form / 4 ≡ r.step = omega (s.0, k) in
+    let k_ : form % 4 + 1 ≡ r.k = omega (s.0, k) in
+    let same : made from more r.count form ≡ r =
+          ap (λ a. let x : Run = record { at = a; count = r.count; step = form / 4; k = form % 4 + 1 } in x) at_
+            ∙ ap (λ a. let x : Run = record { at = r.at; count = r.count; step = a; k = form % 4 + 1 } in x) step_
+            ∙ ap (λ a. let x : Run = record { at = r.at; count = r.count; step = r.step; k = a } in x) k_ in
+    through (within 0 n (put more ++ l2)) (with_more n from) (more, l2) (within-put 0 n more l2 omega (omega (s, after)) (omega (s, small)))
+      ∙ through (within 1 n l2) (with_count n from more) (r.count, l3) (within-put 1 n r.count l3 s.2 (omega few) (omega (few, small)))
+      ∙ through (within 0 1027 l3) (with_form n from more r.count) (form, tail) (within-put 0 1027 form tail omega (omega (step, k)) (omega (step, k)))
+      ∙ ap (λ r. when (sound r n) (let x : Option (Run × List ℕ) = Some (r, tail) in x)) same ∙ when-true (sound r n) (Some (r, tail)) is
+
+runs-more : (n from count : ℕ) (all got : List Run) (tail : List ℕ) → n ≤ 1073741824 → Found n from count all → more_runs (length all) n from count got (put_runs from all tail) ≡ Some (got ++ all, tail)
+unfolding more_runs put_runs
+runs-more n from count [] got tail small f = ap (λ (l : List Run). let x : Got (List Run) = Some (l, tail) in x) (sym (append-nil got))
+runs-more n from count (r ∷ all) got tail small f =
+    let rest = put_runs r.at all tail in
+    let next = next_run (length all) n count got in
+    let near : ltb (n / 4) (count + r.count) ≡ false = (ltb-eq-false_iff (n / 4) (count + r.count)).1 f.4 in
+    through (one n from (put_run from r rest)) next (r, rest) (one-back n from count r rest small f.0 f.1 f.2 f.3 f.4)
+      ∙ ap (λ b. cond b None (more_runs (length all) n r.at (count + r.count) (got ++ [ r ]) rest)) near
+      ∙ runs-more n r.at (count + r.count) all (got ++ [ r ]) tail small f.5
+      ∙ ap (λ (l : List Run). let x : Got (List Run) = Some (l, tail) in x) (append_assoc got [ r ] all)
+
+-- They are read as they were written, whatever follows.
+pub runs-back : (n : ℕ) (all : List Run) (tail : List ℕ) → n ≤ 1073741824 → 1 ≤ length all → length all ≤ 16384 → Found n 0 0 all → runs n (put (length all) ++ put_runs 0 all tail) ≡ Some (all, tail)
+unfolding runs
+runs-back n all tail small some few f =
+    let l = put_runs 0 all tail in
+    through (within 1 16384 (put (length all) ++ l)) (λ (many : ℕ × List ℕ). more_runs many.0 n 0 0 [] many.1) (length all, l) (within-put 1 16384 (length all) l some few (omega few))
+      ∙ runs-more n 0 0 all [] tail small f
+
+-- And they lie within the data, so it comes back.
+pub found-within : (n from count : ℕ) (all : List Run) → Found n from count all → All_within n all
+found-within n from count [] f = tt
+found-within n from count (r ∷ all) f =
+    let s = sound-parts r n f.3 in
+    ( (omega s.0
+      , λ i lt. let le : i * r.step ≤ (r.count - 1) * r.step = mul-le-mul_right r.step (let e : i ≤ r.count - 1 = omega lt in e) in omega (le, s.3))
+    , found-within n r.at (count + r.count) all f.5 )

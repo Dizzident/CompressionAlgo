@@ -1,6 +1,7 @@
 //! Data without its pictures of cosines: `cosines_encode` of `prototype/fast/fast.c`. `cosines` puts them back.
 
 use crate::{find, finder, Picture};
+use bands::{packed, tables_for, Shape, Way};
 use blocks::{join, put_number};
 use scans::group;
 
@@ -40,9 +41,10 @@ fn takes(c: &Picture, bands: usize) -> u64 {
         return 0;
     }
     let down = rows(c).saturating_add(bands - 1) / bands;
-    let first = (c.across.saturating_mul(g.wide).saturating_add(2)).saturating_mul(down.saturating_mul(g.high).saturating_add(1)).saturating_mul(130);
-    let other = (c.across.saturating_add(2)).saturating_mul(down.saturating_add(1)).saturating_mul(130);
-    c.groups.saturating_mul(g.many).saturating_mul(128).saturating_add(first).saturating_add(other.saturating_mul(g.colors.saturating_sub(1))) as u64
+    let first = (c.across.saturating_mul(g.wide).saturating_add(2)).saturating_mul(down.saturating_mul(g.high).saturating_add(1)).saturating_mul(158);
+    let firsts = if g.colors > 3 { 2 } else { 1 };
+    let other = (c.across.saturating_add(2)).saturating_mul(down.saturating_add(1)).saturating_mul(158);
+    c.groups.saturating_mul(g.many).saturating_mul(128).saturating_add(first.saturating_mul(firsts)).saturating_add(other.saturating_mul(if g.colors > 1 { 2 } else { 0 })) as u64
 }
 
 /// The bytes of a picture.
@@ -65,7 +67,7 @@ fn same(d: &[u8], seen: &[(usize, usize)], c: &Picture) -> usize {
 /// How the picture was written.
 fn put_way(out: &mut Vec<u8>, c: &Picture) {
     let g = group(c.kind);
-    put_number(out, c.kind.saturating_add(c.passes.len().saturating_mul(7)) as u64);
+    put_number(out, c.kind.saturating_add(c.passes.len().saturating_mul(10)) as u64);
     put_number(out, c.groups as u64);
     put_number(out, c.across as u64);
     if c.passes.len() == 0 {
@@ -102,7 +104,10 @@ fn put_numbers(out: &mut Vec<u8>, d: &[u8], c: &Picture, x: &[i16]) -> bool {
     let (count, down) = (bands(c), rows(c));
     let (steps1, steps2) = (steps(d, c.at, c.steps.0), steps(d, c.at, c.steps.1));
     let one = g.many.saturating_mul(64);
-    put_number(out, count as u64);
+    // One way for all of them. C weighs others too, which take less for drawings.
+    let way = Way { coarse: false, again: false };
+    let t = tables_for(way);
+    put_number(out, count.saturating_mul(4) as u64);
     if c.across == 0 || c.across > 4096 || down > BLOCKS {
         return false;
     }
@@ -117,7 +122,8 @@ fn put_numbers(out: &mut Vec<u8>, d: &[u8], c: &Picture, x: &[i16]) -> bool {
         if i > j || j > x.len() || many > BLOCKS || high > BLOCKS {
             return false;
         }
-        let Some(s) = squares::packed(&g, c.across, high, many, steps1, steps2, &x[i..j]) else {
+        let h = Shape { g, across: c.across, down: high, steps: steps1, steps2 };
+        let Some(s) = packed(&h, &t, way, many, &x[i..j]) else {
             return false;
         };
         put_number(out, s.len() as u64);

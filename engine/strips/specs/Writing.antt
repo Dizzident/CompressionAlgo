@@ -1,0 +1,143 @@
+-- The other way: any samples of a frame have words and states that lead to them, whatever is foretold. The steps are gone through backward: from the states
+-- behind a step, and the words of all steps after it, come those before it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lists.specs use w32
+from Rattle.shapes.specs use below, find, high, low
+from Rattle.shapes.specs.Writing use Among, below-in, ends-in, find-back, room_of
+from Rattle.shapes.types use Found
+from Rattle.strips.specs use taken, u32
+from Rattle.strips.types use Taken
+from RattleGenerated.Prelude use pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≡◌, ◌≤ℤ◌
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, modulo, negsuc
+from native.Nat use mod-eq_of_lt, mul-le-mul_left, zero-mod, pow-le-pow_right
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- one sample
+
+-- How a sample is coded: as one of the odds, which begin at `from` and are `many`, or as one whose value follows as it is.
+pub record Way : Type 0 where
+  pub from_ : ℕ
+  pub many : ℕ
+  pub raw : Bool
+  pub value : ℕ
+
+-- That the places from there on lead to it, and what then is left of the state.
+abbrev pub Leads : ℕ → ℕ → ℤ → ℕ → Way → Type 0
+Leads shape id p bits w =
+    (0 < w.many) × (w.from_ + w.many ≤ 32768)
+      × ((q m : ℕ) → m < w.many → q < 131072 → taken (q * 32768 + (w.from_ + m)) shape id p bits ≡ record { value = w.value; raw = w.raw; state = w.many * q + m })
+
+less-again : (f m : ℕ) → m < 65536 → w32 (pos (f + m) -ℤ pos f) ≡ pos m
+less-again f m lt = let x : pos (f + m) -ℤ pos f ≡ pos m = grind_qf in ap w32 x ∙ grind_qf only (lt)
+
+what-is-left : (n q f m : ℕ) → m < n → f + n ≤ 32768 → q < 131072 →
+    u32 (u32 (modulo (pos n) 4294967296 * q) + modulo (w32 (pos (f + m) -ℤ pos f)) 4294967296) ≡ n * q + m
+what-is-left n q f m lt few less =
+    let x : n * q ≤ n * 131071 = mul-le-mul_left n omega in
+    let y : n * q + m < 4294967296 = omega (x, few, lt) in
+    let z = less-again f m (omega (lt, few)) in
+    let a : n % 4294967296 * q ≡ n * q = ap (λ n. n * q) (mod-eq_of_lt (omega few)) in
+    let b : n * q % 4294967296 ≡ n * q = mod-eq_of_lt (omega y) in
+    let c : m % 4294967296 ≡ m = mod-eq_of_lt (omega y) in
+    ap (λ z. u32 (u32 (n % 4294967296 * q) + modulo z 4294967296)) z ∙ ap (λ a. u32 (u32 a + m % 4294967296)) a ∙ ap (λ b. u32 (b + m % 4294967296)) b
+      ∙ ap (λ c. u32 (n * q + c)) c ∙ mod-eq_of_lt y
+
+-- What is taken if place u of 32768 is hit, and q is above it.
+abbrev hit : Bool → Bool → ℕ → ℕ → ℤ → ℤ → Found → ℕ → Taken
+hit under over u q least most found bits =
+    let f = cond under (record { value = pos 0; from = pos 0; room = least }) (cond over (record { value = pos 0; from = most; room = w32 (pos 32768 -ℤ most) }) found) in
+    record { value = modulo f.value 4294967296 % 2 ^ (bits % 16); raw = under || over; state = u32 (u32 (modulo f.room 4294967296 * q) + modulo (w32 (pos u -ℤ f.from)) 4294967296) }
+
+abbrev place_hit : ℕ → ℕ → ℤ → ℤ → Found → ℕ → Taken
+place_hit u q least most found bits = hit (ltb_ℤ (pos u) least) (leb_ℤ most (pos u)) u q least most found bits
+
+taken-is : (u q shape id : ℕ) (p : ℤ) (bits : ℕ) → u < 32768 → taken (q * 32768 + u) shape id p bits ≡ place_hit u q (low shape) (high shape) (find shape id p (pos u)) bits
+unfolding taken
+taken-is u q shape id p bits lt =
+    let a : (q * 32768 + u) % 32768 ≡ u = omega lt in
+    let b : (q * 32768 + u) / 32768 ≡ q = omega lt in
+    ap (λ a. place_hit a ((q * 32768 + u) / 32768) (low shape) (high shape) (find shape id p (pos a)) bits) a
+      ∙ ap (λ b. place_hit u b (low shape) (high shape) (find shape id p (pos u)) bits) b
+
+abbrev nothing_mod : ℕ → Type 0
+nothing_mod bits = 0 % 2 ^ (bits % 16) ≡ 0
+
+-- The places of a sample whose value follows: those below all odds, and those above.
+pub raw-low : (shape id : ℕ) (p : ℤ) (bits n : ℕ) → low shape ≡ pos n → 0 < n → n ≤ 32768 → Leads shape id p bits (record { from_ = 0; many = n; raw = true; value = 0 })
+raw-low shape id p bits n is some few =
+    (some, omega few, λ q m lt less.
+      let under : ltb_ℤ (pos (0 + m)) (low shape) ≡ true = grind_qf only (is, lt) in
+      taken-is (0 + m) q shape id p bits (omega (lt, few))
+        ∙ ap (λ c. hit c (leb_ℤ (high shape) (pos (0 + m))) (0 + m) q (low shape) (high shape) (find shape id p (pos (0 + m))) bits) under
+        ∙ ap (λ l. record { value = 0 % 2 ^ (bits % 16); raw = true; state = u32 (u32 (modulo l 4294967296 * q) + modulo (w32 (pos (0 + m) -ℤ pos 0)) 4294967296) }) is
+        ∙ ap (λ v. record { value = v; raw = true; state = u32 (u32 (modulo (pos n) 4294967296 * q) + modulo (w32 (pos (0 + m) -ℤ pos 0)) 4294967296) }) (zero-mod (2 ^ (bits % 16)))
+        ∙ ap (λ s. record { value = 0; raw = true; state = s }) (what-is-left n q 0 m lt (omega few) less))
+
+pub raw-high : (shape id : ℕ) (p : ℤ) (bits h : ℕ) → high shape ≡ pos h → low shape ≤ℤ high shape → h < 32768 →
+    Leads shape id p bits (record { from_ = h; many = 32768 - h; raw = true; value = 0 })
+raw-high shape id p bits h is order few =
+    (omega few, omega few, λ q m lt less.
+      let under : ltb_ℤ (pos (h + m)) (low shape) ≡ false = grind_qf only (is, order) in
+      let over : leb_ℤ (high shape) (pos (h + m)) ≡ true = grind_qf only (is) in
+      let f : Found = find shape id p (pos (h + m)) in
+      taken-is (h + m) q shape id p bits (omega (lt, few))
+        ∙ ap (λ c. hit c (leb_ℤ (high shape) (pos (h + m))) (h + m) q (low shape) (high shape) f bits) under
+        ∙ ap (λ c. hit false c (h + m) q (low shape) (high shape) f bits) over
+        ∙ ap (λ h2. hit false true (h + m) q (low shape) h2 f bits) is
+        ∙ ap (λ v. record { value = v; raw = true; state = u32 (u32 (modulo (w32 (pos 32768 -ℤ pos h)) 4294967296 * q) + modulo (w32 (pos (h + m) -ℤ pos h)) 4294967296) })
+          (zero-mod (2 ^ (bits % 16)))
+        ∙ ap (λ r. record { value = 0; raw = true; state = u32 (u32 (modulo r 4294967296 * q) + modulo (w32 (pos (h + m) -ℤ pos h)) 4294967296) }) (left-above h few)
+        ∙ ap (λ s. record { value = 0; raw = true; state = s }) (what-is-left (32768 - h) q h m lt (omega few) less))
+  where
+    left-above : (h : ℕ) → h < 32768 → w32 (pos 32768 -ℤ pos h) ≡ pos (32768 - h)
+    left-above h few = ap (λ a. w32 (pos a -ℤ pos h)) (let x : 32768 ≡ h + (32768 - h) = omega few in x) ∙ less-again h (32768 - h) omega
+
+-- The places of a sample that has some of the odds.
+pub coded : (shape id : ℕ) (p : ℤ) (bits v f n : ℕ) → shape < 8 → bits ≤ 14 → v < 2 ^ bits → pos 0 ≤ℤ p → p <ℤ pos 4194304 → below shape id p (pos v) ≡ pos f →
+    below shape id p (pos v +ℤ pos 1) ≡ pos (f + n) → 0 < n → Leads shape id p bits (record { from_ = f; many = n; raw = false; value = v })
+coded shape id p bits v f n few_ few less some_p less_p begin end some =
+    let e = ends-in shape few_ in
+    let b = below-in shape id p (pos v +ℤ pos 1) few_ in
+    let within : f + n < 32768 = omega (subst (λ x. x ≤ℤ high shape) end b.1, e.2) in
+    let small : v < 16384 = omega (less, pow-le-pow_right {n = 2} omega {i = bits} {j = 14} few) in
+    let room : room_of shape id p (pos v) ≡ pos n = ap (λ a. a -ℤ below shape id p (pos v)) end ∙ ap (λ a. pos (f + n) -ℤ a) begin ∙ grind_qf in
+    let same : v % 4294967296 % 2 ^ (bits % 16) ≡ v =
+          ap (λ v. v % 2 ^ (bits % 16)) (mod-eq_of_lt (omega small)) ∙ ap (λ b. v % 2 ^ b) (mod-eq_of_lt (omega few)) ∙ mod-eq_of_lt less in
+    (some, omega within, λ q m lt less_q.
+      let u : ℤ = pos (f + m) in
+      let in_ : Among shape id p u (pos v) = (subst (λ x. x ≤ℤ u) (sym begin) omega, subst (λ x. u <ℤ x) (sym end) (omega lt)) in
+      let is = find-back shape id p u (pos v) few_ in_ omega (omega small) some_p less_p in
+      let under : ltb_ℤ u (low shape) ≡ false = grind_qf only (is.1) in
+      let over : leb_ℤ (high shape) u ≡ false = grind_qf only (is.2) in
+      taken-is (f + m) q shape id p bits (omega (lt, within))
+        ∙ ap (λ c. hit c (leb_ℤ (high shape) u) (f + m) q (low shape) (high shape) (find shape id p u) bits) under
+        ∙ ap (λ c. hit false c (f + m) q (low shape) (high shape) (find shape id p u) bits) over
+        ∙ ap (λ f2. hit false false (f + m) q (low shape) (high shape) f2 bits) is.0
+        ∙ ap (λ r. hit false false (f + m) q (low shape) (high shape) (record { value = pos v; from = below shape id p (pos v); room = r }) bits) room
+        ∙ ap (λ b. hit false false (f + m) q (low shape) (high shape) (record { value = pos v; from = b; room = pos n }) bits) begin
+        ∙ ap (λ v. record { value = v; raw = false; state = u32 (u32 (modulo (pos n) 4294967296 * q) + modulo (w32 (u -ℤ pos f)) 4294967296) }) same
+        ∙ ap (λ s. record { value = v; raw = false; state = s }) (what-is-left n q f m lt (omega within) less_q))
+
+-- Every sample has a way: by the odds if it has any, and else its value follows. `above` says from which of the places for that.
+pub way-for : (shape id : ℕ) (p : ℤ) (bits v : ℕ) → shape < 8 → bits ≤ 14 → v < 2 ^ bits → pos 0 ≤ℤ p → p <ℤ pos 4194304 → (above : Bool) →
+    (w : Way) × Leads shape id p bits w × ((w.raw ≡ true) ⊎ ((w.raw ≡ false) × (w.value ≡ v)))
+way-for shape id p bits v few_ few less some_p less_p above = go (below shape id p (pos v)) (below shape id p (pos v +ℤ pos 1)) refl refl
+  where
+    e : (pos 0 <ℤ low shape) × (low shape ≤ℤ high shape) × (high shape <ℤ pos 32768)
+    e = ends-in shape few_
+    raw : (above : Bool) (l h : ℤ) → low shape ≡ l → high shape ≡ h → (w : Way) × Leads shape id p bits w × ((w.raw ≡ true) ⊎ ((w.raw ≡ false) × (w.value ≡ v)))
+    raw false (pos n) h a b = (_, raw-low shape id p bits n a (omega (subst (λ x. pos 0 <ℤ x) a e.0)) (omega (subst (λ x. x ≤ℤ high shape) a e.1, e.2)), inl refl)
+    raw true l (pos h) a b = (_, raw-high shape id p bits h b e.1 (omega (subst (λ x. x <ℤ pos 32768) b e.2)), inl refl)
+    raw false (negsuc n) h a b = absurd (omega (subst (λ x. pos 0 <ℤ x) a e.0))
+    raw true l (negsuc h) a b = absurd (omega (subst (λ x. low shape ≤ℤ x) b e.1, e.0))
+    go : (a b : ℤ) → below shape id p (pos v) ≡ a → below shape id p (pos v +ℤ pos 1) ≡ b → (w : Way) × Leads shape id p bits w × ((w.raw ≡ true) ⊎ ((w.raw ≡ false) × (w.value ≡ v)))
+    go (pos f) (pos g) is is2 =
+        let cases : (f < g) ⊎ (g ≤ f) = omega in
+        elim cases [
+          | inl lt ↦ (_, coded shape id p bits v f (g - f) few_ few less some_p less_p is (is2 ∙ ap pos (let x : g ≡ f + (g - f) = omega lt in x)) (omega lt), inr (refl, refl))
+          | inr none ↦ raw above _ _ refl refl
+          ]
+    go a b is is2 = raw above _ _ refl refl

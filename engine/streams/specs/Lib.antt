@@ -2,6 +2,7 @@
 
 pub mod Headers
 pub mod Reaching
+pub mod Saying
 pub mod Theorems
 pub mod Tokens
 pub mod Writing
@@ -13,7 +14,9 @@ use Rattle.choices.specs as choices
 use Rattle.prefix.specs as prefix
 from Rattle.choices.specs use Place, Read, Tree, bind, done, walk, walk-bind, walk-done
 from Rattle.lists.specs use get
-from Rattle.prefix.types use Bits, DISTANCE, DISTANCE_EXTRA, ORDER
+from Rattle.lzw.types use noted-Note as Note, noted-Noted as Noted
+from Rattle.prefix.types use Bits
+from Rattle.prefix.specs.Values use DISTANCE, DISTANCE_EXTRA, ORDER
 from RattleGenerated.Prelude use None, Option, Some
 from Rattle.streams.types use Habits, Codes as Code, Course, Header, Least, Notes, Packer, Quick, Runs, Written
 from native.Bool use eqb, leb, ltb
@@ -57,7 +60,7 @@ skip (Quick c) t p end = Quick (chains.skip c)
 skip (Least c) t p end = Least (cheapest.block c t p end plain.0 plain.1)
 
 abbrev pub notes : Notes
-notes = record { counters = replicate 512 60000 ++ replicate 2790 32768; was = (replicate 144 8 ++ replicate 144 9) ++ replicate 32 5; missed = 0 }
+notes = record { counters = replicate 512 60000 ++ replicate 2986 32768; was = (replicate 144 8 ++ replicate 144 9) ++ replicate 32 5; missed = 0 }
 
 abbrev pub noted : Notes → List ℕ → Notes
 noted m counters = record { counters = counters; was = m.was; missed = m.missed }
@@ -72,23 +75,72 @@ unfoldable pub bits : ℕ → ℕ → Tree ℕ
 bits first n = choices.even n first
 
 abbrev pub flag : ℕ → Notes → Tree (Bool × Notes)
-flag i m = ask (2116 + i) 4 m
+flag i m = ask (2308 + i) 4 m
 
 abbrev pub number : ℕ → Notes → Tree (ℕ × Notes)
 number ctx m = bind (climb (1604 + ctx * 64) 6 4 m) (λ (k : ℕ × Notes). cond (eqb (k.0 - 64) 0) (done (0, k.1)) (bind (bits 1 (k.0 - 64 - 1)) (λ v. done (v, k.1))))
 
 -- Which packer made the next stream, and what tells one of LZW besides its text.
 unfoldable pub mode : ℕ → Notes → Tree (ℕ × Notes)
-mode last m = bind (flag 11 m) (λ (a : Bool × Notes). cond a.0 (done (last, a.1)) (bind (climb 2132 4 4 a.1) (λ (b : ℕ × Notes). done (b.0 % 16, b.1))))
+mode last m = bind (flag 11 m) (λ (a : Bool × Notes). cond a.0 (done (last, a.1)) (bind (climb 2324 4 4 a.1) (λ (b : ℕ × Notes). done (b.0 % 16, b.1))))
 
-unfoldable pub habits : Notes → Tree (Habits × Notes)
-habits m =
+unfoldable pub other_code : ℕ → Notes → Tree (ℕ × Notes)
+other_code what m = cond (eqb what 1) (number 8 m) (done (0, m))
+
+unfoldable pub note : Notes → Tree (Option Note × Notes)
+note m =
+    bind (number 9 m)
+      (λ (a : ℕ × Notes).
+        bind (number 10 a.1)
+          (λ (b : ℕ × Notes).
+            bind (other_code b.0 b.1)
+              (λ (c : ℕ × Notes). done (cond (ltb 4294967295 a.0 || ltb 4096 b.0 || ltb 4095 c.0) None (Some (record { gap = a.0; what = b.0; code = c.0 })), c.1))))
+
+abbrev pub with_note : (List Note → Notes → Tree (Option (List Note) × Notes)) → List Note → Option Note → Notes → Tree (Option (List Note) × Notes)
+with_note next all None m = done (None, m)
+with_note next all (Some n) m = next (all ++ [ n ]) m
+
+abbrev pub notes_on : ℕ → List Note → Notes → Tree (Option (List Note) × Notes)
+notes_on zero all m = done (Some all, m)
+notes_on (suc f) all m = bind (note m) (λ (r : Option Note × Notes). with_note (notes_on f) all r.0 r.1)
+
+abbrev pub by_habit : Bool → Bool → Bool → Option (List Note) → Option Noted
+by_habit loose high low None = None
+by_habit loose high low (Some notes) = Some (record { notes = notes; loose = loose; habit = cond high 2 0 + cond low 1 0 })
+
+-- What the writer of a stream of `size` symbols did besides, if its notes take no more than `room` bytes: 8 for each, and one to spare.
+unfoldable pub noted_by : ℕ → ℕ → Notes → Tree (Option Noted × Notes)
+noted_by size room m =
+    bind (flag 35 m)
+      (λ (a : Bool × Notes).
+        bind (flag 36 a.1)
+          (λ (b : Bool × Notes).
+            bind (flag 37 b.1)
+              (λ (c : Bool × Notes).
+                bind (number 8 c.1)
+                  (λ (d : ℕ × Notes).
+                    cond (ltb (size / 4 + 16) d.0 || leb (room / 8) d.0) (done (None, d.1)) (bind (notes_on d.0 [] d.1) (λ (e : Option (List Note) × Notes). done (by_habit a.0 b.0 c.0 e.0, e.1)))))))
+
+unfoldable pub shared : Notes → Tree (Habits × Notes)
+shared m =
     bind (number 6 m)
       (λ (a : ℕ × Notes).
         bind (number 7 a.1)
           (λ (b : ℕ × Notes).
             bind (number 7 b.1)
-              (λ (c : ℕ × Notes). bind (flag 12 c.1) (λ (d : Bool × Notes). done (record { size = a.0; every = b.0; less = c.0; spare = d.0 }, d.1)))))
+              (λ (c : ℕ × Notes). bind (flag 12 c.1) (λ (d : Bool × Notes). done (record { size = a.0; every = b.0; less = c.0; spare = d.0; by = None }, d.1)))))
+
+abbrev pub with_habits : Habits → Option Noted → Option Habits
+with_habits h None = None
+with_habits h (Some by) = Some (record { size = h.size; every = h.every; less = h.less; spare = h.spare; by = Some by })
+
+abbrev pub habits_on : ℕ → Habits → Bool → Notes → Tree (Option Habits × Notes)
+habits_on room h noted m = cond noted (bind (noted_by h.size room m) (λ (n : Option Noted × Notes). done (with_habits h n.0, n.1))) (done (Some h, m))
+
+-- `left` is how many symbols are left for the stream.
+unfoldable pub habits : ℕ → ℕ → Notes → Tree (Option Habits × Notes)
+habits left room m =
+    bind (shared m) (λ (h : Habits × Notes). cond (ltb left h.0.size) (done (None, h.1)) (bind (flag 34 h.1) (λ (e : Bool × Notes). habits_on room h.0 e.0 e.1)))
 
 -- ---- tokens
 
@@ -184,7 +236,7 @@ tokens-next f g t end near far m k c s0 s1 r e lt fine h =
 abbrev pub lengths_of : ℕ → ℕ → ℕ → Notes → List ℕ → Tree (List ℕ × Notes)
 lengths_of zero far count m to = done (to, m)
 lengths_of (suc f) far count m to =
-    bind (climb (2182 + (far * 17 + get m.was (far * 288 + (count - suc f))) * 32) 4 4 m) (λ (r : ℕ × Notes). lengths_of f far count r.1 (to ++ [ (r.0 - 16) % 256 ]))
+    bind (climb (2378 + (far * 17 + get m.was (far * 288 + (count - suc f))) * 32) 4 4 m) (λ (r : ℕ × Notes). lengths_of f far count r.1 (to ++ [ (r.0 - 16) % 256 ]))
 
 abbrev pub Codes : Type 0
 Codes = List ℕ × List ℕ × Notes
@@ -232,7 +284,7 @@ Run = ℕ × ℕ × Notes
 
 abbrev pub other_run : ℕ → ℕ → Notes → Tree Run
 other_run e x m =
-    bind (climb (2150 + cond (ltb e 16) 0 ((e - 15) % 4) * 4) 2 4 m)
+    bind (climb (2346 + cond (ltb e 16) 0 ((e - 15) % 4) * 4) 2 4 m)
       (λ (k : ℕ × Notes). bind (bits 0 (extra (k.0 - 4))) (λ r. done (cond (eqb (k.0 - 4) 0) x (15 + (k.0 - 4)), cond (eqb (k.0 - 4) 0) 0 (r % 256), k.1)))
 
 abbrev pub meant : List ℕ → ℕ → ℕ → ℕ
@@ -288,7 +340,7 @@ needed (suc f) own = cond (ltb 0 (get own (get ORDER (suc f + 3)))) (suc f + 4) 
 
 abbrev pub own_lengths : ℕ → ℕ → Notes → List ℕ → Tree (Notes × List ℕ)
 own_lengths zero sent m own = done (m, own)
-own_lengths (suc f) sent m own = bind (climb 3270 3 5 m) (λ (l : ℕ × Notes). own_lengths f sent l.1 (set own (get ORDER (sent - suc f)) ((l.0 - 8) % 256)))
+own_lengths (suc f) sent m own = bind (climb 3466 3 5 m) (λ (l : ℕ × Notes). own_lengths f sent l.1 (set own (get ORDER (sent - suc f)) ((l.0 - 8) % 256)))
 
 abbrev pub own_count : Notes → Tree (ℕ × Notes)
 own_count m =

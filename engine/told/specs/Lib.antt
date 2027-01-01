@@ -3,19 +3,21 @@
 
 pub mod Naming
 pub mod Pace
+pub mod Rounds
 pub mod Writing
 
-from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
-from Rattle.choices.specs use Tree, bind, done, over
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, done, over, place
+from Rattle.choices.types use Source
 use Rattle.last.specs as last
 from Rattle.last.types use Last
 from Rattle.lists.specs use get
-from Rattle.mirror.specs use Goes, Spot
+from Rattle.mirror.specs use Goes, Spot, reader
 from Rattle.numbers.specs use size
 pub from Rattle.told.specs.Naming use fresh, sum
 from Rattle.told.specs.Naming use say
 from Rattle.told.types use Going, saying-Saying as Saying
-from RattleGenerated.Prelude use None, Option, Some
+from RattleGenerated.Prelude use None, Option, Some, ⊤
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -32,8 +34,8 @@ one n own =
     let b = size n - 1 in
     let more = cond (leb 2097152 n) 1 0 in
     let s = size (own % 4294967296) in
-    2097152 + 3855936 + power b 10 (15 + more) * 128 + (power b 10 (16 + more) * 32 + 64) + power b 10 (15 + more) * 32 + power (last.reach (own % 4294967296)) 10 31 * 4
-      + 9 * cond (ltb own 1048575) (own + 1) 1048576 + 1048576 + own % 4294967296 / 4096 * 2 + (power (s - 2) 8 16 + power (s - 3) 7 16) * 12 + 1048576
+    2097152 + 3968064 + power b 10 (15 + more) * 128 + (power b 10 (16 + more) * 32 + 64) + power b 10 (15 + more) * 32 + power (last.reach (own % 4294967296)) 10 31 * 4
+      + 9 * cond (ltb own 1048575) (own + 1) 1048576 + 1048576 + own % 4294967296 / 4096 * 2 + own % 4294967296 / 32 + (power (s - 2) 8 16 + power (s - 3) 7 16) * 12 + 1048576
 
 unfoldable pub takes : ℕ → ℕ → ℕ → ℕ
 takes n first parts =
@@ -54,10 +56,6 @@ unfoldable pub shown : ℕ → ℕ → ℕ → List ℕ → List ℕ → List �
 shown zero i to out all = all
 shown (suc k) i to out all = shown k (i + 1) (to + 1) out (set all to (get out i))
 
-unfoldable pub bytes : ℕ → ℕ → Last × List ℕ → Tree (Last × List ℕ)
-bytes zero i r = done r
-bytes (suc k) i r = bind (last.one (last.paced r.0 i) r.1) (bytes k (i + 1))
-
 abbrev pub telling : Last → List ℕ → List ℕ → Last
 telling m named all =
     let h = m.matches in record m { matches = record { held = h.held; places = h.places; far = h.far; trust = h.trust; told = record { others = all; named = named; next = 0 } } }
@@ -65,7 +63,7 @@ telling m named all =
 abbrev pub opening : ℕ → ℕ → ℕ → Last → Tree Last
 opening first len from m = cond (eqb from 0) (last.begin m first (first + len)) (done m)
 
--- What a part keeps of that.
+-- What a part keeps of what it was told.
 abbrev pub silent : Last → Last
 silent m =
     let h = m.matches in
@@ -74,18 +72,40 @@ silent m =
 abbrev pub least : ℕ → ℕ
 least left = cond (ltb left 4096) left 4096
 
-abbrev pub stepped : ℕ → ℕ → ℕ → Saying → Last × List ℕ → Part × List ℕ
-stepped more i to saying q = (record { own = silent q.0; out = q.1; saying = saying }, shown more i to q.1 q.0.matches.told.others)
+abbrev pub kept : Saying → Last × List ℕ → Part
+kept saying q = record { own = silent q.0; out = q.1; saying = saying }
 
-unfoldable pub step : List ℕ → ℕ → ℕ → List ℕ → Part → Tree (Part × List ℕ)
-step bounds k from all p =
-    let start = get bounds k in
-    let len = get bounds (sum k 1) - start in
+-- Part k, which stands before byte `from`, foretells 4,096 bytes more, or as many as are left. `all` are the bytes of all parts, as far as it may see them.
+unfoldable pub paced : List ℕ → ℕ → ℕ → List ℕ → Part → Tree Part
+paced bounds k from all p =
+    let len = get bounds (sum k 1) - get bounds k in
     let first = get bounds 1 in
     let more = least (len - from) in
     bind (say bounds k from p.saying)
-      (λ r. bind (opening first len from (telling p.own r.0 all))
-        (λ m. bind (bytes more (first + from) (m, p.out)) (λ q. done (stepped more (first + from) (start + from) r.1 q))))
+      (λ r. bind (opening first len from (telling p.own r.0 all)) (λ m. bind (last.all more (first + len) (first + from + more) (m, p.out)) (λ q. done (kept r.1 q))))
+
+-- What it then shows the others.
+abbrev pub put_in : List ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ
+put_in bounds k from out all = shown (least (get bounds (sum k 1) - get bounds k - from)) (get bounds 1 + from) (get bounds k + from) out all
+
+-- What all parts know. All take their steps from byte `at` on at once: so each sees what there was `before` them, and not what comes of the others' steps.
+pub record Known : Type 0 where
+  pub at : ℕ
+  pub before : List ℕ
+  pub all : List ℕ
+
+abbrev pub known : List ℕ → Known
+known all = record { at = 0; before = all; all = all }
+
+-- What a part sees in its step from byte `from` on. The first one to take such a step ends the round before.
+abbrev pub seen_by : ℕ → Known → List ℕ
+seen_by from s = cond (eqb s.at from) s.before s.all
+
+abbrev pub shows : List ℕ → ℕ → ℕ → Known → Part → Part × Known
+shows bounds k from s q = (q, record { at = from; before = seen_by from s; all = put_in bounds k from q.out s.all })
+
+unfoldable pub step : List ℕ → ℕ → ℕ → Known → Part → Tree (Part × Known)
+step bounds k from s p = bind (paced bounds k from (seen_by from s) p) (λ q. done (shows bounds k from s q))
 
 -- ---- all parts in turn
 
@@ -103,9 +123,12 @@ stands spot p = record { spot = spot p.s; part = part_of p }
 abbrev pub seen : {S : Type 0} → (S → Spot) → List (Going S) → List Stand
 seen spot = map (stands spot)
 
--- All parts, and the bytes that all know.
+abbrev pub reading : List (Going Source) → List Stand
+reading = seen (λ s. reader (place s))
+
+-- All parts, and what they know.
 abbrev pub State : Type 0
-State = List Stand × List ℕ
+State = List Stand × Known
 
 -- Part j + 1 takes the step that begins at its byte `from`.
 abbrev pub Turned : Bool → List ℕ → ℕ × ℕ → State → State → Type 0
@@ -116,14 +139,36 @@ abbrev pub Runs : Bool → List ℕ → List (ℕ × ℕ) → State → State �
 Runs w bounds [] a b = a ≡ b
 Runs w bounds (t ∷ l) a b = (m : State) × Turned w bounds t a m × Runs w bounds l m b
 
+-- Whether part j + 1 has bytes from byte `from` on.
+abbrev pub has : List ℕ → ℕ → ℕ → Bool
+has bounds from j = ltb from (get bounds (j + 2) - get bounds (j + 1))
+
 -- Who takes a step from byte `from` on, of k parts from part j + 1 on.
 unfoldable pub row : List ℕ → ℕ → ℕ → ℕ → List (ℕ × ℕ)
 row bounds from zero j = []
-row bounds from (suc k) j = cond (ltb from (get bounds (j + 2) - get bounds (j + 1))) [ (j, from) ] [] ++ row bounds from k (j + 1)
+row bounds from (suc k) j = cond (has bounds from j) [ (j, from) ] [] ++ row bounds from k (j + 1)
 
 unfoldable pub rows : List ℕ → ℕ → ℕ → ℕ → List (ℕ × ℕ)
 rows bounds parts zero r = []
 rows bounds parts (suc k) r = row bounds (r * 4096) parts 0 ++ rows bounds parts k (r + 1)
+
+-- ---- the same step of several parts at once
+
+-- That part j + 1 has become q by its step from byte `from` on, if it has one.
+abbrev pub One : Bool → List ℕ → ℕ → List ℕ → ℕ → Stand → Stand → Type 0
+One w bounds from all j p q = (has bounds from j ≡ true → Goes w (paced bounds (j + 1) from all p.part) p.spot q.spot q.part) × (has bounds from j ≡ false → q ≡ p)
+
+-- And each part from part j + 1 on. No part has to know what comes of another one's step, so nothing says in which order they are taken.
+abbrev pub Moved : Bool → List ℕ → ℕ → List ℕ → ℕ → List Stand → List Stand → Type 0
+Moved w bounds from all j [] [] = ⊤
+Moved w bounds from all j [] (q ∷ m) = ⊥
+Moved w bounds from all j (p ∷ l) [] = ⊥
+Moved w bounds from all j (p ∷ l) (q ∷ m) = One w bounds from all j p q × Moved w bounds from all (j + 1) l m
+
+-- The bytes of all, once those of these steps are there, too.
+unfoldable pub gained : List ℕ → ℕ → ℕ → List Stand → List ℕ → List ℕ
+gained bounds from j [] all = all
+gained bounds from j (p ∷ l) all = gained bounds from (j + 1) l (cond (has bounds from j) (put_in bounds (j + 1) from p.part.out all) all)
 
 -- ---- in the end
 

@@ -3,15 +3,19 @@
 
 //! What the parts of long data are told of each other: `prototype/fast/told.h`. Each part has a predictor of its own, which hasn't seen the
 //! others. So the packer says before each 4,096 bytes which matches with other parts begin there. A place that is named is at least 4,096 + 64
-//! bytes nearer to the start of its part. So if all parts take a step in turn, what a match goes on with is there already, and none has to wait.
+//! bytes nearer to the start of its part. So all parts can take a step at once: what a match goes on with was there before.
 
 pub mod finder;
 pub mod saying;
 
+use blocks::join;
+use choices::Source;
 use last::{Last, Said};
 use lists::{at64, at8, put8};
 use mirror::Side;
 use saying::Saying;
+use std::sync::Arc;
+use std::thread;
 
 ghost { from Rattle.last.specs use Sound };
 ghost { from Rattle.mirror.specs use Goes };
@@ -68,7 +72,7 @@ fn one(n: u64, own: u64) -> u64
     let kept = if own < 1048575 { own + 1 } else { 1048576 };
     let s = numbers::size(own % 4294967296) as u64;
     let words = (power(s.saturating_sub(2), 8, 16) + power(s.saturating_sub(3), 7, 16)) * 12;
-    2097152 + 3855936 + slots + runs + places + far + 9 * kept + 1048576 + own % 4294967296 / 4096 * 2 + words + 1048576
+    2097152 + 3968064 + slots + runs + places + far + 9 * kept + 1048576 + own % 4294967296 / 4096 * 2 + own % 4294967296 / 32 + words + 1048576
 }
 
 /// What the packer has for a part: its bytes with the first part in front, what it says of them, and the matches that it names.
@@ -98,20 +102,6 @@ fn shown(k: usize, i: usize, to: usize, out: &[u8], all: Vec<u8>) -> Vec<u8>
     all
 }
 
-/// The next k bytes of a part, from byte `i` on if the first part stands in front.
-fn bytes<S: Side + Drop>(s: &mut S, own: &mut Last, out: &mut Vec<u8>, i: usize, k: usize, d: &[u8])
-    requires { Sound own.old × (i + k < 2 ^ 63) }
-    ensures goes { Goes S-Side.writes (specs.bytes k i (own.old, out.old)) (S-Side.spot s.old) (S-Side.spot s.new) (own.new, out.new) }
-    ensures sound { Sound own.new }
-{
-    let mut j: usize = 0;
-    'bytes: while j < k {
-        last::paced(own, i + j);
-        last::one(s, own, out, at8(d, i + j));
-        j += 1;
-    }
-}
-
 /// What is said in front of a part's first step.
 fn opening<S: Side + Drop>(s: &mut S, own: &mut Last, first: usize, len: usize, from: usize, said: &Said)
     requires { Sound own.old × (first + len < 2 ^ 63) }
@@ -130,11 +120,11 @@ fn least(left: usize) -> usize
     if left < 4096 { left } else { 4096 }
 }
 
-/// The next 4,096 bytes of part k, or as many as are left, from byte `from` of it on. `all` has the bytes of all parts, and gets those. Part k
-/// begins at `bounds[k]`; part 0 is the first one.
-fn step<S: Side + Drop>(p: &mut Going<S>, bounds: &[u64], k: usize, from: usize, all: Vec<u8>, w: &Wish) -> Vec<u8>
+/// The next 4,096 bytes of part k, or as many as are left, from byte `from` of it on. `all` has the bytes of all parts, as far as it may see them.
+/// Part k begins at `bounds[k]`; part 0 is the first one.
+fn step<S: Side + Drop>(p: &mut Going<S>, bounds: &[u64], k: usize, from: usize, all: Arc<Vec<u8>>, w: &Wish)
     requires { Sound p.old.own × (specs.Small bounds.now × (from < 2 ^ 48)) }
-    ensures goes { Goes S-Side.writes (specs.step bounds.now k from all (specs.part_of p.old)) (S-Side.spot p.old.s) (S-Side.spot p.new.s) (specs.part_of p.new, result) }
+    ensures goes { Goes S-Side.writes (specs.paced bounds.now k from all (specs.part_of p.old)) (S-Side.spot p.old.s) (S-Side.spot p.new.s) (specs.part_of p.new) }
     ensures sound { Sound p.new.own }
 {
     let start = at64(bounds, k) as usize;
@@ -145,48 +135,146 @@ fn step<S: Side + Drop>(p: &mut Going<S>, bounds: &[u64], k: usize, from: usize,
     p.own.matches.told = matches::Told { others: all, named, next: 0 };
     opening(&mut p.s, &mut p.own, first, len, from, &w.said);
     let more = least(len.saturating_sub(from));
-    bytes(&mut p.s, &mut p.own, &mut p.out, first + from, more, &w.d);
-    let all = std::mem::replace(&mut p.own.matches.told.others, Vec::new());
-    shown(more, first + from, start + from, &p.out, all)
+    last::all(&mut p.s, &mut p.own, &mut p.out, more, first + len, first + from + more, &w.d);
+    p.own.matches.told.others = Arc::new(Vec::new());
 }
 
-/// The next step of part j + 1.
-fn turn<S: Side + Drop>(parts: &mut Vec<Going<S>>, j: usize, bounds: &[u64], from: usize, all: Vec<u8>, w: &Wish) -> Vec<u8>
-    requires here { (j < length parts.old) × (j < 2 ^ 32) }
-    requires sound { specs.All_sound parts.old }
-    requires small { specs.Small bounds.now × (from < 2 ^ 48) }
-    ensures turned { specs.Turned S-Side.writes bounds.now (j, from) (specs.seen S-Side.spot parts.old, all) (specs.seen S-Side.spot parts.new, result) }
-    ensures sound { specs.All_sound parts.new }
-    ensures length { length parts.new ≡ length parts.old }
+/// Part j + 1 after its step from byte `from` on, if it has one.
+fn moved<S: Side + Drop>(p: Going<S>, bounds: &[u64], j: usize, from: usize, all: &Arc<Vec<u8>>, w: &Wish) -> Going<S>
+    requires { Sound p.own × (specs.Small bounds.now × ((from < 2 ^ 48) × (j < 2 ^ 33))) }
+    ensures one { specs.One S-Side.writes bounds.now from all.now j (specs.stands S-Side.spot p) (specs.stands S-Side.spot result) }
+    ensures sound { Sound result.own }
 {
-    step(&mut parts[j], bounds, j + 1, from, all, w)
+    let mut p = p;
+    let len = at64(bounds, j + 2).saturating_sub(at64(bounds, j + 1));
+    if (from as u64) < len {
+        step(&mut p, bounds, j + 1, from, Arc::clone(all), w);
+    }
+    p
+}
+
+/// The same for some parts, one after the other. The first of them is part j + 1.
+fn several<S: Side + Drop>(parts: Vec<Going<S>>, j: usize, bounds: &[u64], from: usize, all: &Arc<Vec<u8>>, wishes: &[Wish]) -> Vec<Going<S>>
+    requires sound { specs.All_sound parts }
+    requires small { specs.Small bounds.now × ((from < 2 ^ 48) × (j + length parts ≤ 2 ^ 32)) }
+    ensures moved { specs.Moved S-Side.writes bounds.now from all.now j (specs.seen S-Side.spot parts) (specs.seen S-Side.spot result) }
+    ensures sound { specs.All_sound result }
+{
+    let none = unwished();
+    let mut out = Vec::new();
+    let mut k = j;
+    'several: for p in parts {
+        out.push(moved(p, bounds, k, from, all, if k < wishes.len() { &wishes[k] } else { &none }));
+        k += 1;
+    }
+    out
+}
+
+/// The same for parts that are restored, on so many threads. Each has about as many of them.
+fn apart<'a>(parts: Vec<Going<Source<'a>>>, j: usize, bounds: &[u64], from: usize, all: &Arc<Vec<u8>>, wishes: &[Wish], jobs: usize) -> Vec<Going<Source<'a>>>
+    requires sound { specs.All_sound parts }
+    requires small { specs.Small bounds.now × ((from < 2 ^ 48) × (j + length parts ≤ 2 ^ 32)) }
+    ensures moved { specs.Moved false bounds.now from all.now j (specs.reading parts) (specs.reading result) }
+    ensures sound { specs.All_sound result }
+    total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
+{
+    if jobs < 2 || parts.len() < 2 {
+        return several(parts, j, bounds, from, all, wishes);
+    }
+    let mut first = parts;
+    let each = (first.len() - 1) / jobs + 1;
+    let rest = first.split_off(each);
+    let (mut first, mut rest) = thread::join(
+        move ||
+            requires { specs.All_sound first × (specs.Small bounds.now × ((from < 2 ^ 48) × (j + length first ≤ 2 ^ 32))) }
+            ensures { specs.Moved false bounds.now from all.now j (specs.reading first) (specs.reading result) × specs.All_sound result }
+        { several(first, j, bounds, from, all, wishes) },
+        move ||
+            requires { (1 ≤ jobs) × (specs.All_sound rest × (specs.Small bounds.now × ((from < 2 ^ 48) × ((j + each) + length rest ≤ 2 ^ 32)))) }
+            ensures { specs.Moved false bounds.now from all.now (j + each) (specs.reading rest) (specs.reading result) × specs.All_sound result }
+            total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
+        { apart(rest, j + each, bounds, from, all, wishes, jobs - 1) },
+    );
+    first.append(&mut rest);
+    first
+}
+
+/// What was shared, for one again.
+fn alone(all: Arc<Vec<u8>>) -> Vec<u8>
+    ensures { result ≡ all }
+{
+    match Arc::try_unwrap(all) {
+        Ok(all) => all,
+        Err(all) => {
+            let mut out = Vec::new();
+            join(&mut out, &all);
+            out
+        }
+    }
+}
+
+/// The bytes of all parts, once those of their steps from byte `from` on are there, too.
+fn gain<S: Side + Drop>(parts: &[Going<S>], bounds: &[u64], from: usize, all: Vec<u8>) -> Vec<u8>
+    requires { specs.Small bounds.now × ((from < 2 ^ 48) × (length parts.now ≤ 2 ^ 32)) }
+    ensures { result ≡ specs.gained bounds.now from 0 (specs.seen S-Side.spot parts.now) all }
+{
+    let mut all = all;
+    let first = at64(bounds, 1) as usize;
+    let mut j: usize = 0;
+    'gain: for p in parts {
+        let start = at64(bounds, j + 1) as usize;
+        let len = (at64(bounds, j + 2) as usize).saturating_sub(start);
+        if from < len {
+            all = shown(least(len - from), first + from, start + from, &p.out, all);
+        }
+        j += 1;
+    }
+    all
 }
 
 /// So many rounds, in each of which every part takes a step, until it ends. `all` is the first part and room for the rest.
-pub fn together<S: Side + Drop>(parts: &mut Vec<Going<S>>, bounds: &[u64], rounds: usize, all: Vec<u8>, wishes: &[Wish]) -> Vec<u8>
-    requires sound { specs.All_sound parts.old }
-    requires small { specs.Small bounds.now × ((rounds ≤ 2 ^ 32) × (length parts.old ≤ 2 ^ 32)) }
+pub fn together<S: Side + Drop>(parts: Vec<Going<S>>, bounds: &[u64], rounds: usize, all: Vec<u8>, wishes: &[Wish]) -> Vec<Going<S>>
+    requires sound { specs.All_sound parts }
+    requires small { specs.Small bounds.now × ((rounds ≤ 2 ^ 32) × (length parts ≤ 2 ^ 32)) }
     ensures runs {
-        specs.Runs S-Side.writes bounds.now (specs.rows bounds.now (length parts.old) rounds 0) (specs.seen S-Side.spot parts.old, all) (specs.seen S-Side.spot parts.new, result)
+        (t : specs.Known)
+        × specs.Runs S-Side.writes bounds.now (specs.rows bounds.now (length parts) rounds 0) (specs.seen S-Side.spot parts, specs.known all) (specs.seen S-Side.spot result, t)
     }
 {
+    let mut parts = parts;
     let mut all = all;
-    let none = unwished();
-    let count = parts.len();
     let mut r: usize = 0;
     'rounds: while r < rounds {
         let from = r * 4096;
-        let mut j: usize = 0;
-        'parts: while j < count {
-            let len = at64(bounds, j + 2).saturating_sub(at64(bounds, j + 1));
-            if (from as u64) < len {
-                all = turn(parts, j, bounds, from, all, if j < wishes.len() { &wishes[j] } else { &none });
-            }
-            j += 1;
-        }
+        let shared = Arc::new(all);
+        parts = several(parts, 0, bounds, from, &shared, wishes);
+        all = gain(&parts, bounds, from, alone(shared));
         r += 1;
     }
-    all
+    parts
+}
+
+/// The same for parts that are restored, on so many threads.
+pub fn at_once<'a>(parts: Vec<Going<Source<'a>>>, bounds: &[u64], rounds: usize, all: Vec<u8>, wishes: &[Wish], jobs: usize) -> Vec<Going<Source<'a>>>
+    requires sound { specs.All_sound parts }
+    requires small { specs.Small bounds.now × ((rounds ≤ 2 ^ 32) × (length parts ≤ 2 ^ 32)) }
+    ensures runs {
+        (t : specs.Known)
+        × specs.Runs false bounds.now (specs.rows bounds.now (length parts) rounds 0) (specs.reading parts, specs.known all) (specs.reading result, t)
+    }
+    total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
+{
+    let mut parts = parts;
+    let mut all = all;
+    let mut r: usize = 0;
+    'rounds: while r < rounds {
+        let from = r * 4096;
+        let shared = Arc::new(all);
+        parts = apart(parts, 0, bounds, from, &shared, wishes, jobs);
+        all = gain(&parts, bounds, from, alone(shared));
+        r += 1;
+    }
+    parts
 }
 
 /// Whether nothing was named that can't be.

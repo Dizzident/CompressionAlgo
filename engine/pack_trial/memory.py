@@ -1,6 +1,6 @@
 """memory.py FILE...: how much memory each block takes to restore, against what it says that it takes. C packs the files, and each block is then restored by itself, by engine/fast and by C with one
 thread. For each path this prints the worst block of each program: how much it took, and how much the block says. A file of one block says nothing: there the least counts that any block of its length may say, but not for
-the paths that hold unpacked streams, pictures or films, which say more. Short blocks tell little, since each says 32 MiB more than its data needs. So give it files, or files put together, of far more than 32 MiB.
+the paths that hold unpacked streams, pictures or films, which say more. Short blocks tell little, since each says 40 MiB more than its data needs. So give it files, or files put together, of far more than 32 MiB.
 SAY=1 prints every block. RATTLE and C name the two programs, as for compare.py. RATTLES names more programs to measure, with colons between them."""
 
 import os
@@ -41,7 +41,7 @@ def main():
             subprocess.run([str(c), "c", name, str(one)], check=True, capture_output=True, env=dict(os.environ, OMP_NUM_THREADS="4"))
             for n, check, inside, mib in blocks(one.read_bytes()):
                 path = number(inside, 0)[0]
-                mib = mib or (0 if path in (7, 23, 24, 27) else 33 + n // 131072)
+                mib = mib or (0 if path in (7, 23, 24, 27) else 41 + n // 131072)
                 (folder / "block").write_bytes(b"FST5" + put(n) + check + inside)
                 count[path] += 1
                 for who, program in runs:

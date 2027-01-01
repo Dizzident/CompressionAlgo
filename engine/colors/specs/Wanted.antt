@@ -1,0 +1,76 @@
+-- That a writer gets through the pixels that are wanted, if their colors aren't too large.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.colors.specs use Colors, So_far, canvas, draw, frame, meet, num, placed
+from Rattle.colors.types use Canvas, Shape, View
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use bit_and
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb
+from native.List use drop, drop_left, drop-eq-get_or-cons, get_or-drop, length, length-append, length-drop, length-replicate, replicate, take, take-add, take_of_length-le
+from native.Nat use div-div-eq-div-mul, mod-lt, pow-succ'
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Bit k of a number stands behind those above it.
+pub bit-more : (w k : ℕ) → w / 2 ^ k ≡ w / 2 ^ suc k * 2 + w / 2 ^ k % 2
+bit-more w k =
+    let half : w / 2 ^ suc k ≡ w / 2 ^ k / 2 = ap (λ m. w / m) (pow-succ' 2 k ∙ omega) ∙ sym (div-div-eq-div-mul w (2 ^ k) 2) in
+    omega half
+
+pub bit-is : (x : ℕ) → num (eqb (bit_and x 1) 1) ≡ x % 2
+bit-is x = ap (λ y. num (eqb y 1)) (bit_and-two-pow-sub-one 1 x) ∙ go (x % 2) (mod-lt x {m = 2} omega)
+  where
+    go : (y : ℕ) → y < 2 → num (eqb y 1) ≡ y
+    go zero lt = refl
+    go (suc zero) lt = refl
+    go (suc (suc y)) lt = absurd omega
+
+pub same-run : (n : ℕ) (l : List ℕ) (w : ℕ) → n ≤ length l → ((k : ℕ) → k < n → get l k ≡ w) → take n l ≡ replicate n w
+unfolding replicate
+same-run zero l w le h = refl
+same-run (suc n) [] w le h = absurd omega
+same-run (suc n) (x ∷ l) w le h = ap (λ y. y ∷ take n l) (h 0 omega) ∙ ap (λ m. w ∷ m) (same-run n l w (omega le) (λ k lt. h (suc k) (omega lt)))
+
+-- Before the first pixel there are only white ones.
+pub begins : (q : Shape) (d : List ℕ) (c : Canvas) → length d ≡ q.size → Colors q.deep d → c ≡ canvas q → So_far q d c
+unfolding canvas
+begins q d c long small e =
+    let out : c.out ≡ replicate (frame q.row) 0 = ap (λ (c : Canvas). c.out) e in
+    let none : placed q c ≡ 0 = ap (λ (l : List ℕ). length l - frame q.row) out ∙ ap (λ n. n - frame q.row) (length-replicate (frame q.row) 0) ∙ omega in
+    (long, small, out ∙ sym (append-nil (replicate (frame q.row) 0)) ∙ ap (λ n. replicate (frame q.row) 0 ++ take n d) (sym none))
+
+-- With the next pixels that are wanted, the pixels are still the first ones.
+pub grows : (q : Shape) (d : List ℕ) (c r : Canvas) (new : List ℕ) → So_far q d c → frame q.row ≤ length c.out → take (length new) (drop (placed q c) d) ≡ new → r.out ≡ c.out ++ new → 0 < length new →
+    So_far q d r × (placed q c < placed q r)
+grows q d c r new so front is more some =
+    let long : placed q r ≡ placed q c + length new = ap (λ (l : List ℕ). length l - frame q.row) more ∙ ap (λ n. n - frame q.row) (length-append c.out new) ∙ omega front in
+    ( ( so.0
+      , so.1
+      , more ∙ ap (λ l. l ++ new) so.2 ∙ append_assoc (replicate (frame q.row) 0) (take (placed q c) d) new ∙ ap (λ l. replicate (frame q.row) 0 ++ l)
+          (ap (λ l. take (placed q c) d ++ l) (sym is) ∙ sym (take-add (placed q c) (length new) d) ∙ ap (λ n. take n d) (sym long)) )
+    , omega (long, some) )
+
+pub grows-one : (q : Shape) (d : List ℕ) (c r : Canvas) → So_far q d c → frame q.row ≤ length c.out → placed q c < q.size → r.out ≡ c.out ++ [ get d (placed q c) ] → So_far q d r × (placed q c < placed q r)
+grows-one q d c r so front few more =
+    let there : placed q c < length d = omega (few, so.0) in
+    grows q d c r [ get d (placed q c) ] so front (ap (λ (l : List ℕ). take 1 l) (drop-eq-get_or-cons d (placed q c) 0 there)) more omega
+
+pub grows-many : (q : Shape) (d : List ℕ) (c r : Canvas) (w : ℕ) → So_far q d c → frame q.row ≤ length c.out → placed q c + 16 ≤ q.size → ((k : ℕ) → k < 16 → get d (placed q c + k) ≡ w) → r.out ≡ c.out ++ replicate 16 w →
+    So_far q d r × (placed q c < placed q r)
+grows-many q d c r w so front few all more =
+    let i = placed q c in
+    let rest : 16 ≤ length (drop i d) = omega (few, so.0, length-drop i d) in
+    grows q d c r (replicate 16 w) so front
+      (ap (λ n. take n (drop i d)) (length-replicate 16 w) ∙ same-run 16 (drop i d) w rest (λ k lt. get_or-drop i d k 0 ∙ all k lt)) more (omega (length-replicate 16 w))
+
+-- Once all of them are there, they are what is wanted.
+pub all-there : (q : Shape) (d : List ℕ) (c : Canvas) → So_far q d c → length d ≤ placed q c → drop (frame q.row) c.out ≡ d
+all-there q d c so enough =
+    ap (λ (l : List ℕ). drop (frame q.row) l) so.2 ∙ ap (λ n. drop n (replicate (frame q.row) 0 ++ take (placed q c) d)) (sym (length-replicate (frame q.row) 0)) ∙ drop_left (replicate (frame q.row) 0) (take (placed q c) d)
+      ∙ take_of_length-le d enough
+
+-- What a pixel puts behind.
+pub drawn : (q : Shape) (v : View) (said color : ℕ) (c : Canvas) → (draw q said color (meet q v c)).out ≡ c.out ++ [ color ]
+unfolding draw meet
+drawn q v said color c = refl

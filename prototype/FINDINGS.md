@@ -1087,25 +1087,25 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 |---|---|---:|---:|---:|---:|---:|
 | sao | a star catalog | 7.3 | 2,067,085 | 4,679,764 | 3,726,975 | -44.5% |
 | jena_climate.csv | weather, CSV | 43.2 | 2,589,419 | 8,948,154 | 3,375,034 | -23.3% |
-| mr | MRI pictures | 10.0 | 1,535,240 | 2,206,012 | 1,819,380 | -15.6% |
-| osdb | a database table | 10.1 | 1,796,950 | 2,224,780 | 2,008,025 | -10.5% |
+| mr | MRI pictures | 10.0 | 1,535,174 | 2,206,012 | 1,819,380 | -15.6% |
+| osdb | a database table | 10.1 | 1,796,895 | 2,224,780 | 2,008,025 | -10.5% |
 | x-ray | an X-ray picture | 8.5 | 3,490,496 | 3,756,584 | 3,530,580 | -1.1% |
 | dickens | English prose | 10.2 | 2,044,593 | 2,259,134 | 1,889,651 | +8.2% |
 | reymont | a Polish book in PDF | 6.6 | 828,879 | 982,364 | 716,142 | +15.7% |
 | nci | chemical tables, text | 33.6 | 877,915 | 1,210,336 | 720,985 | +21.8% |
-| webster | a dictionary, HTML | 41.5 | 5,997,412 | 6,448,532 | 4,586,384 | +30.8% |
-| ooffice | a Windows DLL | 6.2 | 1,695,353 | 2,559,108 | 1,259,389 | +34.6% |
-| xml | XML files in a tar | 5.3 | 323,100 | 393,180 | 246,322 | +31.2% |
-| samba | source code in a tar | 21.6 | 2,357,283 | 3,909,928 | 1,597,129 | +47.6% |
-| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,162,174 | 15,907,194 | 6,365,579 | +43.9% |
-| **All** | | 255 | **34,765,899** | 55,485,070 | 31,841,575 | **+9.2%** |
+| webster | a dictionary, HTML | 41.5 | 5,997,396 | 6,448,532 | 4,586,384 | +30.8% |
+| ooffice | a Windows DLL | 6.2 | 1,694,338 | 2,559,108 | 1,259,389 | +34.5% |
+| xml | XML files in a tar | 5.3 | 322,843 | 393,180 | 246,322 | +31.1% |
+| samba | source code in a tar | 21.6 | 2,222,943 | 3,909,928 | 1,597,129 | +39.2% |
+| mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,136,150 | 15,907,194 | 6,365,579 | +43.5% |
+| **All** | | 255 | **34,604,126** | 55,485,070 | 31,841,575 | **+8.7%** |
 
-With one thread for each file ours take 34,553,432 bytes, +8.5%.
+With one thread for each file ours take 34,372,175 bytes, +7.9%.
 
 `samba` was 1.8% smaller in commit f19f364 than in the one after it, with 12 threads (it is smaller than either now): the lists of contexts for what isn't text were learned anew since, and suit the coded
 parts of its zipped files less. With one thread it is 0.2%. The same lists made `mozilla` 2.1% and `xml` 3.7% smaller.
 
-**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 21 to 83 MB/s with 16 threads and restored at 29 to 254 (on a quiet machine).
+**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 19 to 79 MB/s with 16 threads and restored at 30 to 275 (on a quiet machine).
 The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs up to 4% in size, and 10% for `xml`.
 
 **Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60% (+49% since it is coded [backward](#from-the-end-to-the-start)). About 90% of the
@@ -2500,6 +2500,153 @@ with one word in 16, chosen by the word itself, which reaches back over all of t
   refused. A test that damages each of its files six times had shown it by luck. Looking for the same slip elsewhere showed one more, a shift by a number below 0 in streams of bzip2.
 - **Damage is tested far more often now.** `tests/hurt.c` restores damaged files within one process, with checks of every access. It goes through the bytes at the start of each file one after the other, since that is where the settings are, and then changes any. Before the
   repair, 180,000 files that were changed anywhere showed the first fault three times and the second never, and 32,000 changes of the first bytes showed both. Since then 900,000 files have shown nothing.
+
+## After the version of 2026-12-29
+
+What follows is in the lab and not published yet. "Before" is the published version.
+
+### Two opinions for short data
+
+No list of contexts learns enough from 100 KB. A second one that learns beside the first, with contexts that were searched to go with it, has a say wherever a bit is coded, and two weights that are learned from the data mix the two. What the first list is sure of, it codes alone.
+It is used from 2 to 128 KB. With 1 MB as the limit, 126 files took 0.65% less on average, but packing took 30% more work and restoring 52%. With 128 KB it is 0.24% for 1.5% and 2%.
+
+What it costs shows on single files: `osdb`, a database table, takes 67% more work to restore for 138 bytes less, since one of its parts has 102,693 bytes. A test on the first quarter of each part, with and without the second opinion,
+takes more packing work than it saves. The gain is 1% to 2.6% at every length, so a smaller limit doesn't pick the better half either. So it stays.
+
+### The column, not the number of the field
+
+Fields were numbered by the signs between them, so a comma within quotes moved all that followed. Now the commonest sign of a line, outside of quotes, is what separates columns, and once eight lines in a row agree on how many there are, each column has numbers of its own.
+With one line instead of eight, a log got 4.9% larger, since lines of text agree by chance too. Counting numbers got a third key: the byte in front of a number, and how often that came since a number last followed it. It may only speak if it says something else than the first two,
+otherwise a spreadsheet grew by 2.7%.
+
+| | Original | Before | Now | |
+|---|---:|---:|---:|---:|
+| Drawing of a part, STEP | 600,000 | 14,003 | 12,897 | -7.9% |
+| Chess games | 600,000 | 74,933 | 72,008 | -3.9% |
+| Earthquakes, GeoJSON | 600,000 | 26,161 | 25,614 | -2.1% |
+
+### What a surface knows about itself
+
+Things in three dimensions are stored as lists of numbers that follow from each other in ways no predictor of bytes can see.
+
+- **Directions have length 1.** Of three or four numbers whose squares add up to 1, the last one follows from the others, but for its sign and its rounding. Runs of such vectors are found by arithmetic alone, and the last number is replaced by its sign and by how many floats it is off
+  ([vectors.h](fast/vectors.h) in the lab copy).
+- **Triangles share edges.** A list of triangles names three corners each. Most lie against an earlier one, and run along the shared edge the other way. So the open edges give a few guesses for each corner, beside the highest number yet plus one ([corners.h](fast/corners.h) in the lab copy).
+
+| Model, glTF | Original | Before | Now | |
+|---|---:|---:|---:|---:|
+| Chess set | 35,656,984 | 6,917,016 | 5,544,617 | -19.8% |
+| Toy car | 5,422,412 | 3,279,261 | 2,936,829 | -10.4% |
+| Walking robot | 3,194,848 | 674,447 | 531,603 | -21.2% |
+| Shader ball | 2,513,656 | 770,897 | 610,231 | -20.8% |
+| Radio | 153,844 | 83,035 | 70,074 | -15.6% |
+
+Neither looks at the format of the file. What didn't help: foretelling the *positions* of corners from the triangle next to them. One of four models gained 0.9%, and the others lost 8% to 48%. The numbers are in no order that a parallelogram knows, and what is next to them in the file says more.
+
+### A list that looked like triangles
+
+Small numbers of 16 bits, as tables in programs have, share "edges" by chance. No development file showed it, but two of the files kept for scoring grew by 7.9% and 6.6%. Now 1,024 triangles from the middle of each list are coded both ways, and a list is only taken if it needs less than
+four fifths. In 9,000 system files that separates the 6 real lists (0.57 and less) from 47 false ones (1.2 and more). It is the same lesson as before: a choice that is taken without a trial is where files get larger.
+
+### Pages that were sorted
+
+Whether short text is better foretold by its last bytes than sorted was decided from two windows, which can't show what is learned later. Below 512 KB it is tried in full now, but only where 8% of the bytes are digits: sorting knows no arithmetic, and prose never gained. Two PostScript files
+of 131 and 79 KB take 14.9% and 13.8% less, and the text of a PDF's page, by itself, 19.9%.
+
+### Steps between numbers
+
+Measured values have few different steps. The path of a research ship, printed with six decimals, comes from floats of 32 bits, so each position differs from the last by 31, 38, 30 or 15 in the last place, and seldom by
+anything else. A coder that goes digit by digit has to learn that anew for each last digit. So each place in a table now keeps its last 15 steps and which came after which, and they say how likely each digit is
+([token.h](fast/token.h) in the lab copy).
+
+What they say is one more voice in the mix, with a weight of its own that is learned. Three other ways were worse:
+
+| On 8 texts that are coded as tokens | Size |
+|---|---:|
+| A symbol of its own first, "which step is it?", wherever its cost so far was lower | -1.4%, but one table 23% larger |
+| The same, by a wider margin | on 39 texts -0.48% on average instead of -0.64%, and that table still 14% larger |
+| As a relation that `arith.h` may find: the step that came after this one last time, in five places | nothing (-0.002% to +0.019% on 139 texts) |
+| As a voice in the mix for each digit | -2.4%, none larger |
+
+With all 139 texts coded as tokens, 136 get smaller and none larger, by 1.1% on average. The ship's path takes 23.6% less, two other tables of measurements 13.0% and 6.0%. Of 59 texts that were held back until the end, the two
+that are coded this way take 14.6% and 11.3% less.
+
+### Bets that are checked
+
+Tokens learn slowly, so where they came near on 32 KB, they were taken to win in the end. With the steps they came near more often, and a drawing got 10.7% larger. Now such a bet is checked on twice as much. In 722
+made-up texts that changes 14, nine for the better (up to 12.5%) and five for the worse (up to 5.3%). In texts of 512 KB and more it is won more often, so there tokens may still be 8% behind, and not 3%.
+
+These windows also asked for the second opinion where the whole text is too long to get one. Coding them the way the whole text will be coded saves 0.7% of the packing work on 183 files and changes no result.
+
+### A race that goes on while it is close
+
+The list of contexts for long data is chosen in a race on short pieces. On long binary files a third of what a perfect choice would bring is won by letting it go on over 16 more pieces while two lists are close: 0.05% on 183 files
+for 1% more work, and a disk image that had become 2.1% larger is back. In made-up mixtures of two kinds of data, 38 of 120 get smaller and none larger; of 240 others, 12 smaller and 4 larger.
+
+### Sixteen bytes that always said the same
+
+Codes for words stand on bytes that a text doesn't use, and 16 bytes told which. In plain text they are always the same ones, so now only that is said: 0.68% on 632 files of 300 bytes to 128 KB.
+
+### Memory that came back with holes
+
+The port to Rattle found that restoring a table with very many columns took more memory than its block says: 103 MB instead of 90 in the published version. All tables were counted, but the C library keeps freed memory once a
+large piece was given back, and tables that grow leave holes in it. Now they are allocated once, and when restoring, large pieces go back to the system at once. That costs up to 2.5% of the time on 16 threads and nothing on one.
+
+### Numbers by place
+
+Many texts count. The number of a line goes up by one, a time by a step, an angle by nearly the same from line to line, and a line that names another one mostly means the one before. Contexts of bytes only see
+digits that never came in this order. So each number of a text gets a place, and each place its own rule: as it is, less the one at this place before, less what the last step leads to, less the number before it in
+the line, or by the difference between the two steps. What is written is how far a number is from the one that its rule foretells. A number that wouldn't come back byte by byte stays as it is, behind a mark.
+
+- A place is told by one of three things: its order in the line and the two bytes before it, only those two bytes, or all that stands since the last number. No one of the three is best everywhere. Trials choose.
+- An estimate finds the rules, from how often a value came at its place. It is good at that, but it often errs between the three kinds of places. So all that come within 40% of the best are packed
+  as a trial, 32 KB first and 64 KB if in doubt. After the first 32 KB, a result that is 1% smaller at least goes on. Of 17 files with two looks, the six that fell short of that failed the second one as well.
+- Digits before a number count as one and the same digit. With the last digit of the number before as part of the place, places split tenfold, and a table took 66,119 bytes instead of 32,909.
+- Made for all texts with numbers: `Pencil-Generic.gdyn` 55% smaller, a color table 29%, a table of a government site 29%, a STEP file 27%, a table of a statistical distribution 22%. Over the 158 development
+  files, the mean gap to paq8px went from 2.67% to 1.95%. It costs 3.3% more packing work on 183 files, 1.2% on 632 short ones, and restoring takes 1% less.
+- Logs don't gain. Their times cost less as they are than as differences.
+- Rules that change along the text, one set for each of 16 parts, were worse, also with a common set to begin with.
+- A trial must not leave anything behind. Results of short data are kept, so that nothing is packed twice, and a result from a trial, which leaves out the second opinion, was taken for the real one. One file
+  got 2.75% larger although the trial had said no.
+
+### Films, the third time
+
+Made on clips for tuning only, each size against the version before the step. The 21 scored clips were measured once, at the end: 0.21% smaller in all, 11 of them smaller, by up to 2.7%, and 10 larger, by 0.6% at most. All are still smaller than the best other format, by 14.9% in total.
+
+- **Weights that depend on the place.** Cameras, codecs and scalers leave patterns that repeat every few columns and rows. Each place in such a small period gets a small change of its own to the weights and to how wide the errors are taken to be: -0.9% on 405 films, up to -14.7%.
+  The packer keeps these changes in mind when it chooses the weights of a unit: another -0.1%, and -9 to -10% on short films of a camera in RGB.
+- **Colors by place.** In films with full height of color, what a plane has in common with the planes before it goes by places as well: camera masters -2.3 to -5.4%, for 9 to 18% more work when restoring them.
+- **Colors that were made from fewer.** Red, green and blue that came from a film with halved colors take twice the room for nothing. The source is found again and packed instead: 135 such films -44.4%, one is 97 bytes larger.
+- **Black bars** above and below a picture hid where its frames begin. 256 films with bars are 1.0% smaller and take 23.5% less work to pack, though five kinds of them got larger, by 20.5% at most.
+- **Small films** of 10, 12 or 14 bits without gaps are looked for from 1 MiB on, not from 4: 314 pieces -5.1%.
+- **Speed.** Lines are put together 64 bytes at a time, 16 samples are foretold at once, and what comes next is fetched ahead. In turns with the version before, on 8 threads, each of the 21 scored clips restores 5% to 33% faster and packs 2% to 31% faster. The two camera masters, 7% and 16% faster to restore, still don't play in real time.
+
+### Threads for one file
+
+One file at a time used few of 16 threads. Two things changed that for files that hold packed streams. Other threads now look ahead for the next deflate stream while one is still being rebuilt, and the parts that an
+opened file falls into are packed side by side. 33 files of 2 to 20 MB (254 MB) took 46.9 s to pack on 8 threads, then 42.6 s with the first and 38.4 s with both. Starting the searches ahead as well gave 4% more
+and isn't built in.
+
+### What didn't help this time
+
+- **Words of binary data differenced in place,** before the predictor of last bytes: 0.07% on average over 102 files, nearly all from one scan.
+- **The second opinion for long data too,** only at bytes that aren't sure: 0.36% on 183 files for 18% more packing work and 23% more restoring work.
+
+- **More samples for choosing the list of contexts**, 32 or 64 pieces instead of 16 for data of 256 KB to 2 MB: 0.14% to 0.19% less for 7% to 17% more packing work.
+- **Larger tables for where matches end**, or other rates for them: 0.006% at most.
+- **Trials with the second opinion too:** 1 of 632 short files changes, and it gets larger.
+- **All ways for all short texts:** 0.012% on average over 632 files.
+- **Checksums of network packets** could all be left out, but that is 1.2% of one file.
+- **Where paq8px gets its lead now:** on 24 texts and tables, places where we were wrongly sure of a byte make up 14% of the lag. The rest is spread over all bytes, so no single new voice will close it.
+- **Taking paq8px apart** on logs and tables, where it leads by 11% to 26%. Without its 71 contexts of words and fields it gets 5.2% and 7.7% larger on two logs, 1.8% on a CSV file and 2.0% on GeoJSON. But no group of them
+  is worth more than 1.6% there: words with some skipped 1.1% and 1.6%, plain words 0.3% and 0.5%, fields under the fields of the line above 0.2%. Its other parts are worth 1.4% at most on the logs, and tables 3.4% on the CSV file. Its lead
+  is made of very many small votes.
+- **Its tokens in our list:** words that include numbers, and pairs with one to four skipped, 20 candidates at each of 12 places. On 51 logs, tables and files full of digits the best three save 0.30%.
+- **Kerning numbers in PDF pages** stand between the letters of a word, so contexts of letters break. On the pages of two files we are 44% and 35% behind paq8px. Taken out and coded as ranks by the letters on both
+  sides, with the letters and the new numbers apart: 5.4% larger on one, 1.5% smaller on the other, and up to 11% larger on seven PostScript files. What the letters save, the ranks cost.
+- **Moves that go back** in PDF pages: only 121 of 1,563 are minus the sum of the moves since the line began.
+- **Numbers of Excel cells:** row and column numbers, types and string numbers take 3% to 11% of what five files pack to, and most of them count or repeat. Told outright what a record holds, the predictor of last bytes
+  saved 1.6% to 5%. Not built in: it would need to know the format.
 
 ## Caveats
 

@@ -1,7 +1,10 @@
 -- Numbers in text, foretold by arithmetic: `ar_seen` and `ar_next` of prototype/fast/arith.h.
 
+pub mod Values
+
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.digits.types use Coming, Digits, Keys, Learned, Number, Place, Row, TEN, Told
+from Rattle.digits.types use Coming, Digits, Keys, Learned, Number, Place, Row, Told
+from Rattle.digits.specs.Values use TEN
 from Rattle.lists.specs use get
 from RattleGenerated.Prelude use bit_or, bit_xor
 from native.Bool use eqb, leb, ltb
@@ -13,6 +16,9 @@ from std.List use List, [], ◌++◌, ◌∷◌
 -- a + b, a - b and - b, all around 2^64.
 abbrev pub plus : ℕ → ℕ → ℕ
 plus a b = (a + b) % 2 ^ 64
+
+unfoldable pub silent : Coming
+silent = record { rest = []; begun = false; sure = 0; news = false }
 
 -- What is known of nothing.
 abbrev pub nowhere : Place
@@ -32,13 +38,12 @@ fresh =
     record {
       learned =
         record {
-          check = replicate 1024 0; last = replicate 1024 0; step = replicate 1024 0; began = replicate 1024 0; dec = replicate 1024 0; width = replicate 1024 0;
-          hits = replicate 8192 0
+          check = replicate 3072 0; last = replicate 3072 0; step = replicate 3072 0; began = replicate 3072 0; dec = replicate 3072 0; width = replicate 3072 0;
+          hits = replicate 24576 0; after = replicate 128 0; rise = replicate 128 0; part = replicate 128 0
         };
       row = record { nums = replicate 8 0; decs = replicate 8 0; first = 0; n = 0 };
       number = record { inside = false; neg = false; point = false; zero = false; v = 0; dot = 0; digits = 0 };
-      keys = record { row = 0; k0 = 1; k1 = 1; both = false };
-      coming = record { rest = []; begun = false; sure = 0 }
+      keys = record { row = 0; k0 = 1; k1 = 1; k2 = 1; all = false; before = 0 }; coming = silent; since = replicate 128 0
     }
 
 -- ---- the relations
@@ -58,13 +63,27 @@ would r p =
     let a = back r 2 p.dec in
     let b = back r 1 p.dec in
     let e = back r 5 p.dec in
-    let f = back r 6 p.dec in
     let along = plus p.last (less r.first p.began) in
     let alone : List ℕ × ℕ = ([ plus p.last p.step, plus p.last 1, 0, 0, 0, along, 0, 0 ], 3) in
     let all : List ℕ × ℕ =
-          ([ plus p.last p.step, plus p.last 1, less a.0 b.0, plus a.0 b.0, plus b.0 1, along, e.0, f.0 ],
-            35 + cond (b.1 && a.1) 12 0 + cond b.1 16 0 + cond e.1 64 0 + cond f.1 128 0) in
+          ([ plus p.last p.step, plus p.last 1, less a.0 b.0, plus a.0 b.0, plus b.0 1, along, e.0, less (b.0 * 2 % 2 ^ 64) a.0 ],
+            35 + cond (b.1 && a.1) 140 0 + cond b.1 16 0 + cond e.1 64 0) in
     cond (eqb r.n 0) alone all
+
+-- The last number that followed byte c, as at a place.
+unfoldable pub followed : Learned → ℕ → Place
+followed l c = record { last = get l.after c; step = get l.rise c; began = 0; dec = get l.part c }
+
+-- The same by the third key, where f is the last number that followed the same byte.
+unfoldable pub would_after : Row → Place → Place → List ℕ × ℕ
+would_after r p f =
+    let a = back r 2 p.dec in
+    let b = back r 1 p.dec in
+    ([ plus p.last p.step, plus p.last 1, plus f.last 1, plus f.last f.step, f.last, plus p.last (less r.first p.began), less a.0 b.0, less (b.0 * 2 % 2 ^ 64) a.0 ],
+      3 + cond (eqb f.dec p.dec) 28 0 + cond (ltb 0 r.n) 32 0 + cond (b.1 && a.1) 192 0)
+
+unfoldable pub offers : Learned → Row → Place → ℕ → ℕ → List ℕ × ℕ
+offers l r p k before = cond (eqb k 2) (would_after r p (followed l before)) (would r p)
 
 -- Whether relation r is among those of `may`.
 abbrev pub among : ℕ → ℕ → Bool
@@ -78,15 +97,20 @@ best (suc r) hits i may =
     let new : ℕ × ℕ = (h, r) in cond (among may r && ltb b.0 h) new b
 
 unfoldable pub place : ℕ → ℕ → ℕ
-place key k = k * 512 + key / 8388608
+place key k = k * 1024 + key / 4194304
 
 -- ---- what comes
 
-unfoldable pub told : Learned → Row → ℕ → ℕ → Told
-told l r key k =
+-- Only the first key may say the last number again.
+unfoldable pub told : Learned → Row → ℕ → ℕ → ℕ → Told
+told l r key k before =
     let i = place key k in
-    let w = would r (known_at l i) in
-    let b = best 8 l.hits i w.1 in let known : Told = record { most = b.0; v = get w.0 b.1; at = i } in cond (eqb (get l.check i) key) known (untold i)
+    let p = known_at l i in
+    let w = offers l r p k before in
+    let b = best 8 l.hits i w.1 in
+    let v = get w.0 b.1 in
+    let again = (ltb 0 k && eqb v p.last) || (eqb k 2 && eqb v (get l.after before)) in
+    let known : Told = record { most = cond again 0 b.0; v = v; at = i } in cond (eqb (get l.check i) key) known (untold i)
 
 -- The digits of v, the last one first, from place i on, of which there are at most n more.
 unfoldable pub spelled : ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
@@ -95,12 +119,25 @@ spelled (suc n) v i dec least =
     cond (eqb v 0 && (leb least i && ltb 0 i)) []
       (cond (eqb i dec && ltb 0 dec) [ 46 ] [] ++ ((48 + v % 10) ∷ spelled n (v / 10) (i + 1) dec least))
 
-unfoldable pub chosen : Learned → Row → Keys → Told
-chosen l r k =
-    let one = told l r k.k0 0 in let two = cond k.both (told l r k.k1 1) (untold 0) in cond (ltb one.most two.most) two one
+-- What the second or the third key says, if they count.
+abbrev pub besides : Learned → Row → Keys → ℕ → ℕ → Told
+besides l r k key i = cond k.all (told l r key i k.before) (untold 0)
 
 unfoldable pub second : Learned → Row → Keys → Bool
-second l r k = ltb (told l r k.k0 0).most (cond k.both (told l r k.k1 1) (untold 0)).most
+second l r k = ltb (told l r k.k0 0 k.before).most (besides l r k k.k1 1).most
+
+abbrev pub of_two : Learned → Row → Keys → Told
+of_two l r k = cond (second l r k) (besides l r k k.k1 1) (told l r k.k0 0 k.before)
+
+unfoldable pub third : Learned → Row → Keys → Bool
+third l r k = ltb (of_two l r k).most (besides l r k k.k2 2).most
+
+unfoldable pub chosen : Learned → Row → Keys → Told
+chosen l r k = cond (third l r k) (besides l r k k.k2 2) (of_two l r k)
+
+-- How sure that is: by how well it held, and 16 for the second key; 16 or 0 for the third.
+abbrev pub surely : Bool → Bool → ℕ → ℕ
+surely second third most = cond third (cond (ltb 5 most) 16 0) (cond (ltb 7 most) 7 most + cond second 16 0)
 
 unfoldable pub written : Learned → Told → List ℕ
 written l t =
@@ -111,7 +148,8 @@ written l t =
 unfoldable pub expect : Learned → Row → Keys → Coming → Coming
 expect l r k was =
     let t = chosen l r k in
-    let new : Coming = record { rest = written l t; begun = false; sure = cond (ltb 7 t.most) 7 t.most + cond (second l r k) 16 0 } in cond (ltb t.most 2) was new
+    let new : Coming = record { rest = written l t; begun = false; sure = surely (second l r k) (third l r k) t.most; news = cond (eqb t.v (get l.last t.at)) false true } in
+    cond (ltb t.most 2) was new
 
 -- ---- what a number teaches
 
@@ -121,18 +159,24 @@ judged (suc r) hits i own w may v =
     let l = judged r hits i own w may v in
     let h = cond own (get l (i * 8 + r)) 0 in set l (i * 8 + r) (cond (among may r && eqb (get w r) v) (cond (ltb h 15) (h + 1) h) (h / 2))
 
-unfoldable pub taught : Learned → Row → ℕ → ℕ → ℕ → ℕ → ℕ → Learned
-taught l r key k v dec width =
+unfoldable pub taught : Learned → Row → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Learned
+taught l r key k before v dec width =
     let i = place key k in
     let own = eqb (bit_or (get l.check i) 1) key in
     let p = cond own (known_at l i) nowhere in
     let same = eqb p.dec dec in
-    let w = would r p in
+    let w = offers l r p k before in
     let hits = judged 8 l.hits i own w.0 (cond same w.1 0) v in
     record {
       check = set l.check i (cond (ltb (best 8 hits i 255).0 2) (bit_xor key 1) key); last = set l.last i v; step = set l.step i (cond same (less v p.last) 0);
-      began = set l.began i (cond (ltb 0 r.n) r.first v); dec = set l.dec i dec; width = set l.width i width; hits = hits
+      began = set l.began i (cond (ltb 0 r.n) r.first v); dec = set l.dec i dec; width = set l.width i width; hits = hits;
+      after = l.after; rise = l.rise; part = l.part
     }
+
+-- Number v followed byte c.
+unfoldable pub following : Learned → ℕ → ℕ → ℕ → Learned
+following l c v dec =
+    record l { after = set l.after c v; rise = set l.rise c (cond (eqb (get l.part c) dec) (less v (get l.after c)) 0); part = set l.part c dec }
 
 unfoldable pub signed : Number → ℕ
 signed x = cond x.neg (less 0 x.v) x.v
@@ -146,7 +190,11 @@ decimals x = cond (good x && x.point) (x.dot % 256) 0
 unfoldable pub done_learned : Learned → Row → Keys → Number → Learned
 done_learned l r k x =
     let width = cond x.zero (x.digits % 256) 0 in
-    let one = taught l r k.k0 0 (signed x) (decimals x) width in cond (good x) (cond k.both (taught one r k.k1 1 (signed x) (decimals x) width) one) l
+    let v = signed x in
+    let dec = decimals x in
+    let one = taught l r k.k0 0 k.before v dec width in
+    let two = taught one r k.k1 1 k.before v dec width in
+    let three = taught two r k.k2 2 k.before v dec width in cond (good x) (cond k.all (following three k.before v dec) one) l
 
 unfoldable pub done_row : Row → Number → Row
 done_row r x =
@@ -170,18 +218,26 @@ digit x b before =
 unfoldable pub goes_on : Coming → ℕ → Bool
 goes_on c b = ltb 0 (length c.rest) && eqb (get c.rest (length c.rest - 1)) b
 
-unfoldable pub led : ℕ → ℕ → ℕ → ℕ → Keys
-led row n b c4 =
-    let letter = (leb 65 b && leb b 90) || (leb 97 b && leb b 122) in
+unfoldable pub up_to_15 : ℕ → ℕ
+up_to_15 n = cond (ltb n 15) (n + 1) n
+
+unfoldable pub is_letter : ℕ → Bool
+is_letter b = (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
+
+unfoldable pub kind : ℕ → ℕ
+kind b = cond (is_letter b) 97 (cond (leb 48 b && leb b 57) 48 b)
+
+unfoldable pub led : ℕ → ℕ → ℕ → ℕ → ℕ → Keys
+led row n b c4 many =
     let now = cond (eqb b 10) 0 (hash row b) in
     let spot = (n * 256 % 2 ^ 32 + c4 / 256 % 256 * 65536) % 2 ^ 32 in
-    record { row = now; k0 = bit_or now 1; k1 = bit_or (hash spot b) 1; both = cond letter false true }
+    let kinds = many * 65536 + kind (c4 / 256 % 256) * 256 + b in
+    record { row = now; k0 = bit_or now 1; k1 = bit_or (hash spot b) 1; k2 = bit_or (hash kinds 125269879) 1; all = cond (is_letter b) false true; before = b % 128 }
 
 -- What was expected, after byte b.
 unfoldable pub went : Coming → ℕ → Coming
 went c b =
-    let on : Coming = record { rest = take (length c.rest - 1) c.rest; begun = true; sure = c.sure } in
-    let off : Coming = record { rest = []; begun = c.begun; sure = c.sure } in cond (goes_on c b) on off
+    let on : Coming = record c { rest = take (length c.rest - 1) c.rest; begun = true } in let off : Coming = record c { rest = [] } in cond (goes_on c b) on off
 
 unfoldable pub ended : Digits → Coming → Digits
 ended m c =
@@ -189,36 +245,41 @@ ended m c =
     let x = m.number in
     record {
       learned = d.0; row = d.1; number = record { inside = false; neg = x.neg; point = x.point; zero = x.zero; v = x.v; dot = x.dot; digits = x.digits };
-      keys = record { row = hash m.keys.row 48; k0 = m.keys.k0; k1 = m.keys.k1; both = m.keys.both }; coming = c
+      keys = record m.keys { row = hash m.keys.row 48 }; coming = c; since = m.since
     }
 
-unfoldable pub begun : Digits → ℕ → ℕ → Digits
-begun m b c4 =
+unfoldable pub begun : Digits → ℕ → ℕ → ℕ → Digits
+begun m b c4 field =
     let n = cond (eqb b 10) 0 m.row.n in
     let row : Row = record { nums = m.row.nums; decs = m.row.decs; first = m.row.first; n = n } in
-    let keys = led m.keys.row n b c4 in
-    record { learned = m.learned; row = row; number = m.number; keys = keys; coming = expect m.learned row keys (record { rest = []; begun = false; sure = 0 }) }
+    let many = up_to_15 (get m.since (b % 128)) in
+    let keys = led m.keys.row (cond (ltb 0 field) ((field + 20480) % 2 ^ 32) n) b c4 many in
+    record { learned = m.learned; row = row; number = m.number; keys = keys; coming = expect m.learned row keys silent; since = set m.since (b % 128) many }
 
-unfoldable pub other : Digits → Coming → ℕ → ℕ → Digits
-other m c b c4 =
+unfoldable pub other : Digits → Coming → ℕ → ℕ → ℕ → Digits
+other m c b c4 field =
     let x = m.number in
     let pointed : Digits =
           record {
-            learned = m.learned; row = m.row; keys = m.keys; coming = c;
+            learned = m.learned; row = m.row; keys = m.keys; coming = c; since = m.since;
             number = record { inside = x.inside; neg = x.neg; point = true; zero = x.zero; v = x.v; dot = 0; digits = x.digits }
           } in
-    cond x.inside (cond (eqb b 46 && cond x.point false true) pointed (begun (ended m c) b c4)) (begun m b c4)
+    cond x.inside (cond (eqb b 46 && cond x.point false true) pointed (begun (ended m c) b c4 field)) (begun m b c4 field)
 
-unfoldable pub seen : Digits → ℕ → ℕ → Digits
-seen m b c4 =
+unfoldable pub seen : Digits → ℕ → ℕ → ℕ → Digits
+seen m b c4 field =
     let c = went m.coming b in
     let minus : Digits =
           record {
-            learned = m.learned; row = m.row; number = m.number; coming = c;
-            keys = record { row = hash m.keys.row 45; k0 = m.keys.k0; k1 = m.keys.k1; both = m.keys.both }
+            learned = m.learned; row = m.row; number = m.number; coming = c; since = m.since;
+            keys = record m.keys { row = hash m.keys.row 45 }
           } in
-    let more : Digits = record { learned = m.learned; row = m.row; number = digit m.number b (c4 / 256 % 256); keys = m.keys; coming = c } in
-    cond (goes_on m.coming b && eqb b 45) minus (cond (leb 48 b && leb b 57) more (other m c b c4))
+    let more : Digits =
+          record {
+            learned = m.learned; row = m.row; number = digit m.number b (c4 / 256 % 256); keys = m.keys; coming = c;
+            since = cond m.number.inside m.since (set m.since m.keys.before 0)
+          } in
+    cond (goes_on m.coming b && eqb b 45) minus (cond (leb 48 b && leb b 57) more (other m c b c4 field))
 
 unfoldable pub next : Digits → ℕ
 next m =

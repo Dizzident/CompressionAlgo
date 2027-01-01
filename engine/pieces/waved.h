@@ -31,9 +31,10 @@ static int16_t *wave_numbers(const CsNotes *c) {
     const CsOrder *const o = &CS_ORDERS[c->order];
     const int64_t all = c->groups * o->n;
     int16_t *const x = calloc((size_t)all, 128);
-    const int loud = 1 + below(below(8) ? 60 : 1000), rare = 1 + below(12), like = below(4), far = 1 + below(below(5) ? 30 : 1000), quiet = below(3) ? 0 : below(100), reach = 1 + below(63), hot = below(12) ? 0 : 1 + below(300);
+    const int loud = 1 + below(below(8) ? 60 : 1000), rare = 1 + below(12), like = below(4), far = 1 + below(below(5) ? 30 : 1000), quiet = below(3) ? 0 : below(100), reach = 1 + below(63), hot = below(12) ? 0 : 1 + below(300), again = below(2) ? 0 : below(100);
     for (int64_t i = 0; i < all; i++) {
         int16_t *const y = x + 64 * i;
+        if (i >= o->n && below(100) < again) { const int64_t back = below(3) ? o->n * (1 + below(4)) : below(2) ? o->n * c->across : 1 + below(i); memcpy(y, x + 64 * (i - (back > i ? i : back)), 128); continue; }
         const int64_t before = i - (below(2) ? o->n : o->n * c->across);
         if (before >= 0 && below(4) < like) memcpy(y, x + 64 * before, 128);
         const int dc = (before >= 0 ? x[64 * before] : 0) + below(2 * far) - far;
@@ -44,10 +45,10 @@ static int16_t *wave_numbers(const CsNotes *c) {
     }
     return x;
 }
-static void bands_of(Buf *notes, const CsNotes *c, int bands, int16_t *x, const uint8_t *before) {
+static void bands_of(Buf *notes, const CsNotes *c, int bands, int way, int16_t *x, const uint8_t *before) {
     CsBand *const b = calloc((size_t)bands, sizeof *b);
     for (int k = 0; k < bands; k++) {
-        cs_band(&b[k], c, bands, k, x, before);
+        cs_band(&b[k], c, bands, k, way, x, before);
         coder_init_enc(&b[k].coder, b[k].c.groups * CS_ORDERS[c->order].n * 1200);
         cs_band_code(&b[k]);
         coder_finish(&b[k].coder);
@@ -60,7 +61,7 @@ static void bands_of(Buf *notes, const CsNotes *c, int bands, int16_t *x, const 
 }
 static void used_in(const int16_t *x, const CsNotes *c, uint8_t dc[2][256], uint8_t ac[2][256]) {     // which symbols a picture in one piece needs
     const CsOrder *const o = &CS_ORDERS[c->order];
-    int last[3] = {0};
+    int last[4] = {0};
     for (int64_t g = 0; g < c->groups; g++) {
         if (c->every && g && g % c->every == 0) memset(last, 0, sizeof last);
         for (int j = 0; j < o->n; j++, x += 64) {
@@ -80,7 +81,7 @@ static void a_picture(Buf *rest, Buf *out, Buf *notes) {
     c.across = 2 + below(below(3) ? 12 : 40);
     int64_t down = 1 + below(below(3) ? 8 : 40);
     c.groups = c.across * down;
-    const int in_passes = below(2);
+    const int in_passes = c.order < CS_IN_PASSES ? below(2) : !below(60);
     if (!in_passes && !below(3)) c.groups -= below(c.across);
     if (!below(40)) c.across = 2 + below(2 * c.groups);
     if (c.across > CS_WIDEST) c.across = CS_WIDEST;
@@ -100,7 +101,7 @@ static void a_picture(Buf *rest, Buf *out, Buf *notes) {
     if (!in_passes) {
         c.every = below(3) ? 0 : 1 + below(c.groups); c.spare = below(128);
         used_in(x, &c, dc, ac);
-        const int two = o->table[o->n - 1] || !below(5);
+        const int two = cs_two(o) || !below(5);
         if (!two) for (int s = 0; s < 256; s++) { dc[0][s] |= dc[1][s]; ac[0][s] |= ac[1][s]; }
         for (int k = 0; k < (two ? 4 : 2); k++) {
             junk(&front, below(8));
@@ -150,7 +151,7 @@ static void a_picture(Buf *rest, Buf *out, Buf *notes) {
             p->at = out->n;
             for (int j = 0; j < 2; j++) p->back[j] = t[j] < 0 ? 0 : p->at - t[j];
             CsTable w[2];
-            const int64_t raw = cp_tables(out->p + p->at, p->at, &c, k, w) ? cp_write(space, sizeof space, &c, k, w, x) : -1;
+            const int64_t raw = c.order < CS_IN_PASSES && cp_tables(out->p + p->at, p->at, &c, k, w) ? cp_write(space, sizeof space, &c, k, w, x) : -1;
             if (raw <= 0) made = 0;
             else { p->raw = raw; put(out, space, (size_t)raw); }
         }
@@ -177,10 +178,11 @@ static void a_picture(Buf *rest, Buf *out, Buf *notes) {
         for (int k = 0; k < 4; k++) note(notes, (uint64_t)c.back[k]);
     }
     for (int k = 4; k < 6; k++) note(notes, (uint64_t)c.back[k]);
-    note(notes, (uint64_t)bands);
+    const int way = below(4);
+    note(notes, (uint64_t)(4 * bands + way));
     if (c.back[4] && memchr(out->p + c.at - c.back[4], 0, 64)) c.back[4] = 0;
     if (c.back[5] && memchr(out->p + c.at - c.back[5], 0, 64)) c.back[5] = 0;
-    bands_of(notes, &c, bands, x, out->p + c.at);
+    bands_of(notes, &c, bands, way, x, out->p + c.at);
     free(x);
 }
 // Data with one or more pictures: what is left without them, and the notes that say what they were. Returns how many bytes it has, and gives them if `all` isn't NULL.

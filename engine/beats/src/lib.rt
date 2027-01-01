@@ -1,0 +1,89 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! How long a row is, found anew at every byte: `ln_beat` of `prototype/fast/lastcm.h`. A row is as long as the distance at which most bytes come again.
+
+use lists::at8;
+use std::simd::prelude::*;
+
+/// What a distance has to be ahead by: the one 64 back, 63, .. 2; and the last lane stands for none.
+const FAR: [u8; 64] = [
+    31, 31, 30, 30, 29, 29, 28, 28, 27, 27, 26, 26, 25, 25, 24, 24, 23, 23, 22, 22, 21, 21, 20, 20, 19, 19, 18, 18, 17, 17, 16, 16,
+    15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 255,
+];
+
+/// How often a byte was the same as the one 64 before, 63, .. 1; the longer ago, the less it counts. One after another.
+fn faded(alike: &[u8], buf: &[u8], b: u8) -> Vec<u8>
+    ensures { result ≡ specs.faded alike.now buf.now b }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..64usize {
+        let v = at8(alike, k);
+        out.push(v - v / 4 + if at8(buf, buf.len().saturating_sub(65 - k)) == b { 63 } else { 0 });
+    }
+    out
+}
+
+/// How well distance d has held, less for the longer ones, and 32 more.
+fn held(alike: &[u8], d: usize) -> u32
+    requires { d < 256 }
+    ensures value { result ≡ specs.held alike.now d }
+    ensures small { result < 288 }
+{
+    (at8(alike, 64usize.saturating_sub(d)) as u32 + 32).saturating_sub((d.saturating_sub(1) / 2) as u32)
+}
+
+/// The near ones first, or as before unless another is clearly better.
+fn beat(alike: &[u8], was: u8) -> u8
+    ensures { result ≡ specs.beat alike.now was }
+{
+    let mut top: u32 = 32;
+    let mut at: u8 = 2;
+    for k in 0..63u8 {
+        let v = held(alike, k as usize + 2);
+        if v > top {
+            top = v;
+            at = k + 2;
+        }
+    }
+    let here = held(alike, was as usize);
+    if top > (if here > 32 { here } else { 32 }) + 6 { at } else { was }
+}
+
+/// The same with 64 numbers at a time: how often each distance has held, after b, which is the last byte of buf.
+fn counted(alike: &mut Vec<u8>, buf: &[u8], b: u8) -> u8x64
+    requires { (length alike.old ≡ 64) × (65 ≤ length buf.now) }
+    ensures value { alike.new ≡ specs.faded alike.old buf.now b }
+    ensures same { result ≡ alike.new }
+{
+    let old = u8x64::from_slice(alike);
+    let before = u8x64::from_slice(buf.split_at(buf.len() - 65).1);
+    let less = old - (old >> u8x64::splat(2));
+    let new = less + before.simd_eq(u8x64::splat(b)).select(u8x64::splat(63), u8x64::splat(0));
+    new.copy_to_slice(alike);
+    new
+}
+
+/// How well the best distance has held, less for the longer ones, and which it is.
+fn best(counts: u8x64) -> (u8, u8)
+    ensures { specs.Best counts result.0 result.1 }
+{
+    let worth = counts.saturating_sub(u8x64::from_array(FAR));
+    let top = worth.reduce_max();
+    (top, 1 + worth.simd_eq(u8x64::splat(top)).to_bitmask().leading_zeros() as u8)
+}
+
+/// After b, the last byte of buf: how often each distance has held, and how long a row is, which was `was`.
+pub fn beaten(alike: &mut Vec<u8>, buf: &[u8], b: u8, was: u8) -> u8
+    ensures counts { alike.new ≡ specs.faded alike.old buf.now b }
+    ensures row { result ≡ specs.beat alike.new was }
+{
+    if alike.len() != 64 || buf.len() < 65 {
+        *alike = faded(alike, buf, b);
+        return beat(alike, was);
+    }
+    let counts = counted(alike, buf, b);
+    let (top, at) = best(counts);
+    let here = held(alike, was as usize);
+    if top as u32 + 32 > (if here > 32 { here } else { 32 }) + 6 { at } else { was }
+}

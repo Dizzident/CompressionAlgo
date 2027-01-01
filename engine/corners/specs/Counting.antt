@@ -1,0 +1,297 @@
+-- Why a number comes back that stands for a corner. A corner that is none of the guesses is written as how far it is below the highest number, less the guesses on the way there. The guesses all
+-- differ, so an interval of m numbers has at most m of them, and counting on for each guess that comes within reach ends exactly where the corner is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.corners.specs use Surface, across, add, adds, among, counted, each_across, get, guesses, none, offers, settle, upto, value_of
+from Rattle.corners.specs.Steps use among-append, settle-next, upto-few, upto-none, upto-next
+from RattleGenerated.Prelude use inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, length-append
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the guesses
+
+-- None is there twice.
+abbrev pub Apart : List ℕ → Type 0
+Apart [] = ⊤
+Apart (x ∷ l) = (among l x ≡ false) × Apart l
+
+abbrev pub All_to : ℕ → List ℕ → Type 0
+All_to m [] = ⊤
+All_to m (x ∷ l) = (x ≤ m) × All_to m l
+
+abbrev pub Good : ℕ → List ℕ → Type 0
+Good m g = Apart g × All_to m g × (length g ≤ 32)
+
+apart-more : (l : List ℕ) (x : ℕ) → Apart l → among l x ≡ false → Apart (l ++ [ x ])
+unfolding among
+apart-more [] x a e = (refl, tt)
+apart-more (y ∷ l) x a e =
+    let other : (eqb y x ≡ false) × (among l x ≡ false) = grind_qf only (e) in
+    let still : among (l ++ [ x ]) y ≡ false = among-append l [ x ] y ∙ grind_qf only (a.0, other.0) in
+    (still, apart-more l x a.1 other.1)
+
+all-more : (m : ℕ) (l : List ℕ) (x : ℕ) → All_to m l → x ≤ m → All_to m (l ++ [ x ])
+all-more m [] x a le = (le, tt)
+all-more m (y ∷ l) x a le = (a.0, all-more m l x a.1 le)
+
+add-good : (cap a b : ℕ) (g : List ℕ) (x : ℕ) → Good cap g → Good cap (add cap a b g x)
+unfolding add
+add-good cap a b g x good = go (leb x cap && (not (eqb x a) && (not (eqb x b) && (ltb (length g) 32 && not (among g x))))) refl
+  where
+    go : (is : Bool) → (leb x cap && (not (eqb x a) && (not (eqb x b) && (ltb (length g) 32 && not (among g x))))) ≡ is → Good cap (cond is (g ++ [ x ]) g)
+    go true e =
+        let all : (x ≤ cap) × (length g < 32) × (among g x ≡ false) = grind_qf only (e) in
+        (apart-more g x good.0 all.2, all-more cap g x good.1 all.0, omega (length-append g [ x ], all.1))
+    go false e = good
+
+adds-good : (cap a b : ℕ) (l g : List ℕ) → Good cap g → Good cap (adds cap a b g l)
+unfolding adds
+adds-good cap a b [] g good = good
+adds-good cap a b (x ∷ l) g good = adds-good cap a b l (add cap a b g x) (add-good cap a b g x good)
+
+pub guesses-good : (p : Surface) (cap k a b : ℕ) → Good cap (guesses p cap k a b)
+unfolding guesses
+guesses-good p cap k a b = adds-good cap a b (offers p k a b) [] (tt, tt, omega)
+
+-- ---- counting
+
+abbrev one_if : ℕ → ℕ → ℕ
+one_if x q = cond (leb x q) 1 0
+
+upto-next-one : (q : ℕ) (l : List ℕ) → among l (suc q) ≡ false → upto (suc q) l ≡ upto q l
+unfolding upto among
+upto-next-one q [] e = refl
+upto-next-one q (x ∷ l) e =
+    let other : (eqb x (suc q) ≡ false) × (among l (suc q) ≡ false) = grind_qf only (e) in
+    let same : one_if x (suc q) ≡ one_if x q = grind_qf only (other.0) in omega (upto-next-one q l other.1, same)
+
+upto-more : (q : ℕ) (l : List ℕ) → Apart l → upto (suc q) l ≤ upto q l + 1
+unfolding upto among
+upto-more q [] a = omega
+upto-more q (x ∷ l) a =
+    let cases : (x ≡ suc q) ⊎ (eqb x (suc q) ≡ false) = grind in
+    elim cases [
+      | inl is ↦
+          let gone : among l (suc q) ≡ false = subst (λ y. among l y ≡ false) is a.0 in
+          let one : one_if x (suc q) ≤ 1 = grind_qf in omega (upto-next-one q l gone, one)
+      | inr other ↦ let same : one_if x (suc q) ≡ one_if x q = grind_qf only (other) in omega (upto-more q l a.1, same)
+    ]
+
+-- An interval of k numbers has at most k of them.
+upto-far : (q k : ℕ) (l : List ℕ) → Apart l → upto (q + k) l ≤ upto q l + k
+upto-far q zero l a = omega (ap (λ n. upto n l) (let e : q + zero ≡ q = omega in e))
+upto-far q (suc k) l a = omega (ap (λ n. upto n l) (let e : q + suc k ≡ suc (q + k) = omega in e), upto-more (q + k) l a, upto-far q k l a)
+
+upto-start : (l : List ℕ) → Apart l → upto 0 l ≤ 1
+unfolding upto among
+upto-start [] a = omega
+upto-start (x ∷ l) a =
+    let cases : (x ≡ 0) ⊎ (0 < x) = omega in
+    elim cases [
+      | inl is ↦
+          let gone : among l 0 ≡ false = subst (λ y. among l y ≡ false) is a.0 in
+          let one : one_if x 0 ≤ 1 = grind_qf in omega (none-at l gone, one)
+      | inr lt ↦ let none : one_if x 0 ≡ 0 = grind_qf only (lt) in omega (upto-start l a.1, none)
+    ]
+  where
+    none-at : (l : List ℕ) → among l 0 ≡ false → upto 0 l ≡ 0
+    none-at [] e = refl
+    none-at (y ∷ l) e =
+        let other : (eqb y 0 ≡ false) × (among l 0 ≡ false) = grind_qf only (e) in
+        let none : one_if y 0 ≡ 0 = grind_qf only (other.0) in omega (none-at l other.1, none)
+
+-- Below a number that isn't one of them there are at most as many as numbers.
+upto-low : (d : ℕ) (l : List ℕ) → Apart l → among l d ≡ false → upto d l ≤ d
+unfolding upto among
+upto-low zero [] a e = omega
+upto-low zero (x ∷ l) a e =
+    let other : (eqb x 0 ≡ false) × (among l 0 ≡ false) = grind_qf only (e) in
+    let none : one_if x 0 ≡ 0 = grind_qf only (other.0) in omega (upto-low zero l a.1 other.1, none)
+upto-low (suc d) l a e = omega (upto-next-one d l e, ap (λ n. upto n l) (let e : 0 + d ≡ d = omega in e), upto-far 0 d l a, upto-start l a)
+
+upto-order : (p q : ℕ) (l : List ℕ) → p ≤ q → upto p l ≤ upto q l
+unfolding upto
+upto-order p q [] le = omega
+upto-order p q (x ∷ l) le = let one : one_if x p ≤ one_if x q = grind_qf only (le) in omega (upto-order p q l le, one)
+
+upto-all : (m : ℕ) (l : List ℕ) → All_to m l → upto m l ≡ length l
+unfolding upto
+upto-all m [] a = refl
+upto-all m (x ∷ l) a = let one : one_if x m ≡ 1 = grind_qf only (a.0) in omega (upto-all m l a.1, one)
+
+-- Where the counting ends. b of them are up to d, which isn't one of them, and it began with d - b.
+settled : (k d w : ℕ) (l : List ℕ) → d < 4294967296 → Apart l → among l d ≡ false → upto d l ≤ d → w ≤ upto d l → w ≤ upto (d - upto d l + w) l → upto d l < w + k → settle k (d - upto d l) w l ≡ upto d l
+unfolding settle
+settled zero d w l small a e low le up lt = absurd (omega (le, lt))
+settled (suc k) d w l small a e low le up lt =
+    let b = upto d l in
+    let c = d - b in
+    let in_range : (c + w) % 4294967296 ≡ c + w = omega (small, low, le) in
+    let more = upto (c + w) l in
+    let high : more ≤ b = upto-order (c + w) d l (omega (le, low)) in
+    let open_up : settle (suc k) c w l ≡ cond (leb more w) more (settle k c more l) = ap (λ n. let m = upto n l in cond (leb m w) m (settle k c m l)) in_range in
+    let cases : (more ≤ w) ⊎ (w < more) = omega in
+    elim cases [
+      | inl stop ↦
+          let is : w ≡ b = full w (omega (le, low)) le (omega (stop, up)) in open_up ∙ grind_qf only (stop, up, is)
+      | inr on ↦
+          open_up ∙ (let e : cond (leb more w) more (settle k c more l) ≡ settle k c more l = grind_qf only (on) in e)
+            ∙ settled k d more l small a e low high (upto-order (c + w) (c + more) l (omega on)) (omega (lt, on))
+    ]
+  where
+    -- If w of them are up to c + w, then all from there to d are taken, and d itself would be one of them.
+    full : (w : ℕ) → d - upto d l + w ≤ d → w ≤ upto d l → upto (d - upto d l + w) l ≡ w → w ≡ upto d l
+    full w le small same = go d refl
+      where
+        go : (n : ℕ) → n ≡ d → w ≡ upto d l
+        go zero is = omega (le, small, low, is)
+        go (suc n) is =
+            let cases : (w ≡ upto d l) ⊎ (w < upto d l) = omega small in
+            elim cases [
+              | inl same ↦ same
+              | inr lt ↦
+                  let from = d - upto d l + w in
+                  let last : upto d l ≡ upto n l = ap (λ d. upto d l) (sym is) ∙ upto-next-one n l (subst (λ d. among l d ≡ false) (sym is) e) in
+                  let gap : from + (n - from) ≡ n = omega (lt, low, is) in absurd (omega (last, ap (λ n. upto n l) gap, upto-far from (n - from) l a, same, lt, low, is))
+            ]
+
+-- ---- distances
+
+-- The numbers that have room in so many bytes, 2 or 4, are below this.
+unfoldable pub limit : ℕ → ℕ
+limit wide = cond (eqb wide 2) 65536 4294967296
+
+pub limit-most : (wide : ℕ) → limit wide ≤ 4294967296
+unfolding limit
+limit-most wide = grind_qf
+
+pub limit-least : (wide : ℕ) → 256 ≤ limit wide
+unfolding limit
+limit-least wide = grind_qf
+
+abbrev pub All_under : ℕ → List ℕ → Type 0
+All_under m [] = ⊤
+All_under m (x ∷ l) = (x < m) × All_under m l
+
+pub all-under : (m n : ℕ) (l : List ℕ) → m < n → All_to m l → All_under n l
+all-under m n [] lt a = tt
+all-under m n (x ∷ l) lt a = (omega (a.0, lt), all-under m n l lt a.1)
+
+rest-of : (h m x : ℕ) → x < m → m ≤ 4294967296 → (h + 4294967295 - (h + 4294967295 - x) % m) % m ≡ x
+rest-of h zero x lt le = absurd omega
+rest-of h (suc m) x lt le = grind (mod-lt (h + 4294967295 - x) (let e : 0 < suc m = omega in e))
+
+pub across-back : (high wide x : ℕ) → x < limit wide → across high wide (across high wide x) ≡ x
+unfolding across limit
+across-back high wide x lt = rest-of high (limit wide) x lt (let e : limit wide ≤ 4294967296 = grind_qf in e)
+
+pub across-small : (high wide x : ℕ) → across high wide x < limit wide
+unfolding across limit
+across-small high wide x = mod-lt (high + 4294967295 - x) (let e : 0 < limit wide = grind_qf in e)
+
+-- Different numbers are at different distances.
+across-among : (high wide v : ℕ) (g : List ℕ) → v < limit wide → All_under (limit wide) g → among (each_across high wide g) (across high wide v) ≡ among g v
+unfolding among each_across
+across-among high wide v [] lt a = refl
+across-among high wide v (x ∷ g) lt a =
+    let one : eqb (across high wide x) (across high wide v) ≡ eqb x v =
+          let there : across high wide x ≡ across high wide v → x ≡ v = λ e. sym (across-back high wide x a.0) ∙ ap (across high wide) e ∙ across-back high wide v lt in
+          let cases : (x ≡ v) ⊎ (x ≢ v) = grind in
+          elim cases [
+            | inl same ↦ let e : across high wide x ≡ across high wide v = ap (across high wide) same in grind_qf only (e, same)
+            | inr other ↦ let e : across high wide x ≢ across high wide v = λ e. other (there e) in grind_qf only (e, other)
+          ] in
+    grind_qf only (one, across-among high wide v g lt a.1)
+
+across-apart : (high wide : ℕ) (g : List ℕ) → All_under (limit wide) g → Apart g → Apart (each_across high wide g)
+unfolding each_across
+across-apart high wide [] a apart = tt
+across-apart high wide (x ∷ g) a apart = (across-among high wide x g a.0 a.1 ∙ apart.0, across-apart high wide g a.1 apart.1)
+
+across-all : (high wide m : ℕ) (g : List ℕ) → limit wide ≤ suc m → All_to m (each_across high wide g)
+unfolding each_across
+across-all high wide m [] le = tt
+across-all high wide m (x ∷ g) le = (omega (across-small high wide x, le), across-all high wide m g le)
+
+pub across-length : (high wide : ℕ) (g : List ℕ) → length (each_across high wide g) ≡ length g
+unfolding each_across
+across-length high wide [] = refl
+across-length high wide (x ∷ g) = omega (across-length high wide g)
+
+-- ---- what stands for a corner
+
+unfoldable pub index_of : ℕ → List ℕ → ℕ
+index_of v [] = 0
+index_of v (x ∷ g) = cond (eqb x v) 0 (suc (index_of v g))
+
+-- Which guess is right, or else how far v is below the highest number, without the guesses on the way there, and beyond the numbers that say which guess.
+unfoldable pub code_of : List ℕ → (high wide v : ℕ) → ℕ
+code_of g high wide v = let d = across high wide v in cond (among g v) (index_of v g) (length g + (d - upto d (each_across high wide g)))
+
+index-there : (g : List ℕ) (v : ℕ) → among g v ≡ true → (index_of v g < length g) × (get g (index_of v g) ≡ v)
+unfolding among index_of
+index-there [] v e = absurd (grind_qf only (e))
+index-there (x ∷ g) v e =
+    let cases : (x ≡ v) ⊎ (eqb x v ≡ false) = grind in
+    elim cases [
+      | inl same ↦
+          let at : index_of v (x ∷ g) ≡ 0 = grind_qf only (same) in
+          (omega at, ap (get (x ∷ g)) at ∙ same)
+      | inr other ↦
+          let at : index_of v (x ∷ g) ≡ suc (index_of v g) = grind_qf only (other) in
+          let more = index-there g v (grind_qf only (e, other)) in (omega (at, more.0), ap (get (x ∷ g)) at ∙ more.1)
+    ]
+
+pub number-back : (g : List ℕ) (high wide v : ℕ) → Apart g → All_under (limit wide) g → length g ≤ 32 → v < limit wide → value_of g high wide (code_of g high wide v) ≡ v
+unfolding value_of code_of counted
+number-back g high wide v apart under few lt = go (among g v) refl
+  where
+    d : ℕ
+    d = across high wide v
+    by : List ℕ
+    by = each_across high wide g
+    c : ℕ
+    c = d - upto d by
+    value : ℕ → ℕ
+    value c = cond (ltb c (length g)) (get g c) (across high wide ((c - length g + settle 40 (c - length g) 0 by) % 4294967296))
+    go : (is : Bool) → among g v ≡ is → value (cond is (index_of v g) (length g + c)) ≡ v
+    go true e = let there = index-there g v e in grind_qf only (there.0, there.1)
+    go false e =
+        let apart_by : Apart by = across-apart high wide g under apart in
+        let gone : among by d ≡ false = across-among high wide v g lt under ∙ e in
+        let small : d < 4294967296 = let a : limit wide ≤ 4294967296 = below-all in omega (across-small high wide v, a) in
+        let low : upto d by ≤ d = upto-low d by apart_by gone in
+        let ends : settle 40 c 0 by ≡ upto d by = settled 40 d 0 by small apart_by gone low omega omega (omega (upto-few d by, across-length high wide g, few)) in
+        let far : ltb (length g + c) (length g) ≡ false = grind in
+        let same : length g + c - length g ≡ c = omega in
+        let sum : (c + settle 40 c 0 by) % 4294967296 ≡ d = omega (ends, low, small) in
+        ap (λ b. cond b (get g (length g + c)) (across high wide ((length g + c - length g + settle 40 (length g + c - length g) 0 by) % 4294967296))) far
+          ∙ ap (λ c. across high wide ((c + settle 40 c 0 by) % 4294967296)) same ∙ ap (across high wide) sum ∙ across-back high wide v lt
+      where
+        below-all : limit wide ≤ 4294967296
+        below-all = limit-most wide
+
+-- It has room in 4 bytes.
+pub code-small : (g : List ℕ) (high wide v : ℕ) → Apart g → All_under (limit wide) g → length g ≤ 32 → code_of g high wide v < 4294967296
+unfolding code_of
+code-small g high wide v apart under few = go (among g v) refl
+  where
+    d : ℕ
+    d = across high wide v
+    by : List ℕ
+    by = each_across high wide g
+    go : (is : Bool) → among g v ≡ is → cond is (index_of v g) (length g + (d - upto d by)) < 4294967296
+    go true e = omega ((index-there g v e).0, few)
+    go false e =
+        let m = limit wide - 1 in
+        let some : 256 ≤ limit wide = limit-least wide in
+        let small : d < limit wide = across-small high wide v in
+        let all : upto m by ≡ length by = upto-all m by (across-all high wide m g (omega some)) in
+        let gap : d + (m - d) ≡ m = omega (small, some) in
+        let rest : upto m by ≤ upto d by + (m - d) = omega (ap (λ n. upto n by) gap, upto-far d (m - d) by (across-apart high wide g under apart)) in
+        omega (all, rest, across-length high wide g, small, some, limit-most wide, few)

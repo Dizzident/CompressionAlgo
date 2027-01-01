@@ -3,7 +3,8 @@
 pub mod Room
 pub mod Writing
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
-from Rattle.choices.specs use Place, Tree, bind, counted, done, even, over, start
+from Rattle.choices.specs use Place, Tree, bind, counted, done, even, over, place, start
+from Rattle.choices.types use Source
 use Rattle.choices.specs as choices
 from Rattle.headers.specs use put_word, word
 pub from Rattle.lists.specs use get
@@ -27,10 +28,39 @@ counting w counters was = record { all = w.all; i = w.i; clean = w.clean; was = 
 unfoldable pub mark : ℕ → Walk → Tree (Bool × Walk)
 mark r w = bind (counted (r * 8 + w.was % 8) 4 w.counters) (λ b. done (b.0, counting w b.1 (w.was % 8 * 2 % 8 + cond b.0 1 0)))
 
+-- How many bits a number has below its highest one: k and as many more as a question is answered with yes, but no more than f.
+unfoldable pub longest : ℕ → ℕ → List ℕ → Tree (ℕ × List ℕ)
+longest zero k t = done (k, t)
+longest (suc f) k t = bind (counted (54 + k) 4 t) (λ b. cond b.0 (longest f (k + 1) b.1) (done (k, b.1)))
+
+pub longest-yes : (f k : ℕ) (t : List ℕ) (old new : Source) (u : List ℕ) → choices.Reads (counted (54 + k) 4 t) old new (true, u) →
+    choices.walk (longest (suc f) k t) (place old) ≡ choices.walk (longest f (k + 1) u) (place new)
+unfolding longest
+longest-yes f k t old new u h = choices.reads-then (counted (54 + k) 4 t) (λ (b : Bool × List ℕ). cond b.0 (longest f (k + 1) b.1) (done (k, b.1))) old new (true, u) h
+
+pub longest-no : (f k : ℕ) (t : List ℕ) (old new : Source) (u : List ℕ) → choices.Reads (counted (54 + k) 4 t) old new (false, u) → choices.walk (longest (suc f) k t) (place old) ≡ record { value = (k, u); place = place new }
+unfolding longest
+longest-no f k t old new u h =
+    choices.reads-then (counted (54 + k) 4 t) (λ (b : Bool × List ℕ). cond b.0 (longest f (k + 1) b.1) (done (k, b.1))) old new (false, u) h ∙ choices.walk-done (k, u) (place new)
+
+pub longest-end : (k : ℕ) (t : List ℕ) (s : Place) → choices.walk (longest 0 k t) s ≡ record { value = (k, t); place = s }
+unfolding longest
+longest-end k t s = choices.walk-done (k, t) s
+
+abbrev pub nowhere : ℕ
+nowhere = 18446744073709551615
+
+-- The stream that lies as far from the expected one as v says: by turns before it and behind it.
+abbrev pub away : ℕ → ℕ → ℕ
+away next v = cond (eqb (v % 2) 0) (next + v / 2) (cond (ltb (v / 2) next) (next - v / 2 - 1) nowhere)
+
+unfoldable pub jump : ℕ → List ℕ → Tree (ℕ × List ℕ)
+jump next t = bind (longest 32 0 t) (λ a. cond (leb 32 a.0) (done (nowhere, a.1)) (bind (even a.0 1) (λ v. done (away next v, a.1))))
+
 unfoldable pub stream : ℕ → Walk → Tree (ℕ × Walk)
 stream r w =
-    bind (counted (48 + r) 4 w.counters)
-      (λ b. cond b.0 (bind (even 32 0) (λ v. done (v, counting w b.1 w.was))) (done (get w.next r, counting w b.1 w.was)))
+    let next = get w.next r % 2147483648 in
+    bind (counted (48 + r) 4 w.counters) (λ b. cond b.0 (bind (jump next b.1) (λ a. done (a.0, counting w a.1 w.was))) (done (next, counting w b.1 w.was)))
 
 abbrev pub bad : Walk → Walk
 bad w = record { all = w.all; i = w.i; clean = w.clean; was = w.was; next = w.next; counters = w.counters; holes = w.holes; fine = false }
@@ -100,7 +130,7 @@ steps zero part rules n room p w = (p, w)
 steps (suc f) part rules n room p w = cond (not w.fine || leb n (length w.all)) (p, w) (let a = step part rules n room p w in steps f part rules n room a.0 a.1)
 
 abbrev pub fresh : Walk
-fresh = record { all = []; i = 0; clean = 0; was = 0; next = replicate 6 0; counters = replicate 54 32768; holes = []; fine = true }
+fresh = record { all = []; i = 0; clean = 0; was = 0; next = replicate 6 0; counters = replicate 86 32768; holes = []; fine = true }
 
 abbrev pub walked : ℕ → ℕ → Walk → Option (List ℕ × List ℕ)
 walked size n w = cond (not w.fine || (not (eqb w.i size) || not (eqb (length w.all) n))) None (Some (w.all, w.holes))

@@ -59,7 +59,7 @@ static void room_off(void) {                             // something failed: no
 }
 
 // What restoring takes: the block and its packed form, the texts that are held, and what is worked on at the time.
-#define NEED_LEAST (32ll << 20)
+#define NEED_LEAST (40ll << 20)
 #define NEED_THREAD (48ll << 20)                         // for each thread more
 static __thread int64_t g_block, g_texts, g_need;        // the size of the block; of the texts of streams that hold what is packed now; the most so far
 static inline int64_t need_of(int64_t n) { return 6 * n; }                   // measured: 1.1 to 6

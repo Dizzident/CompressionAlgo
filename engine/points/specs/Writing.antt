@@ -1,0 +1,216 @@
+-- The other way: `picture-ways` says that any rows have answers that lead to them, whatever has been learned before, at most 9 for each byte and one for
+-- each row.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+use Rattle.around.specs as around
+from Rattle.around.types use Around
+from Rattle.choices.specs use Tree, bind, counted, done
+from Rattle.choices.specs.Writing use Reach, p-below, reach-ask, reach-bind, reach-done, reach-less
+from Rattle.coder64.specs use num
+from Rattle.lists.specs use squashed
+from Rattle.numbers.specs use adapt, p_of
+from Rattle.points.specs use above, beside, byte, eight, next, picture, point, repeat, row, same, with_like, with_plain, with_points
+from Rattle.points.types use Dots
+from RattleGenerated.Prelude use ⊤
+from RattleIeee.Float use Float
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop, get_or, length, length-drop, length-take, set, take, take-append-drop
+from native.Bits use two-pow-pos
+from native.Nat use div-lt_iff_lt-mul, mod-add-div, mod-add-mod, mod-eq_of_lt, mod-lt, mod-mul-mod, mul_comm, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- That some answers, at most n, lead through t to v, and to something learned.
+abbrev pub Ways : {A B : Type 0} → ℕ → Tree (A × B) → A → Type 0
+Ways {A} {B} n t v = (m : B) × Reach n t (v, m)
+
+pub ways-more : {A B : Type 0} (m n : ℕ) (t : Tree (A × B)) (v : A) → m ≤ n → Ways m t v → Ways n t v
+ways-more m n t v le w = (w.0, reach-less m n t (v, w.0) le w.1)
+
+pub ways-bind : {A B C D : Type 0} (m n : ℕ) (t : Tree (A × B)) (f : A × B → Tree (C × D)) (a : A) (c : C) → Ways m t a → ((b : B) → Ways n (f (a, b)) c) → Ways (m + n) (bind t f) c
+ways-bind m n t f a c w then = let r = then w.0 in (r.0, reach-bind m n t f (a, w.0) (c, r.0) w.1 r.1)
+
+pub ways-to : {A B : Type 0} (n : ℕ) (t : Tree (A × B)) (v w : A) → v ≡ w → Ways n t v → Ways n t w
+ways-to n t v w e h = subst (λ v. Ways n t v) e h
+
+pub ways-true : {A B : Type 0} (n : ℕ) (c : Bool) (t u : Tree (A × B)) (v : A) → c ≡ true → Ways n t v → Ways n (cond c t u) v
+ways-true n c t u v e h = subst (λ c. Ways n (cond c t u) v) (sym e) h
+
+pub ways-false : {A B : Type 0} (n : ℕ) (c : Bool) (t u : Tree (A × B)) (v : A) → c ≡ false → Ways n u v → Ways n (cond c t u) v
+ways-false n c t u v e h = subst (λ c. Ways n (cond c t u) v) (sym e) h
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (x ∷ l) = (x < 256) × Bytes l
+
+-- ---- a chance is never all
+
+squashed-few : (x : Float) → squashed x < 4096
+unfolding squashed
+squashed-few x = grind_qf
+
+looked-few : (m : Around) (v : List ℕ) → (around.look m v).p < 4096
+unfolding around.look around.mixed
+looked-few m v = squashed-few _
+
+-- ---- a byte by its points
+
+up : ℕ → Bool
+up v = eqb (v % 2) 1
+
+num-up : (v : ℕ) → num (up v) ≡ v % 2
+unfolding up
+num-up v = grind
+
+-- 16 points and those behind them, of which the last 16 count.
+shifted : (bits b n u : ℕ) → b ≡ u / 2 ^ n % 2 → u < 2 ^ suc n → ((bits * 2 + b) % 65536 * 2 ^ n + u % 2 ^ n) % 65536 ≡ (bits * 2 ^ suc n + u) % 65536
+shifted bits b n u e small =
+    let p = 2 ^ n in
+    let half : u / p < 2 = (div-lt_iff_lt-mul {k = p} {x = u} {y = 2} (two-pow-pos n)).1 (omega (small, pow-succ' 2 n)) in
+    let top : b * p + u % p ≡ u = ap (λ b. b * p + u % p) (e ∙ mod-eq_of_lt half) ∙ omega (mod-add-div u p, mul_comm p (u / p)) in
+    let all : (bits * 2 + b) * p + u % p ≡ bits * 2 ^ suc n + u = omega (top, ap (λ x. bits * x) (pow-succ' 2 n)) in
+    sym (mod-add-mod ((bits * 2 + b) % 65536 * p) 65536 (u % p)) ∙ ap (λ x. (x + u % p) % 65536) (mod-mul-mod (bits * 2 + b) p 65536)
+      ∙ mod-add-mod ((bits * 2 + b) * p) 65536 (u % p) ∙ ap (λ x. x % 65536) all
+
+point-ways : (above : List ℕ) (k bits : ℕ) (m : Around) (b : Bool) → Ways 1 (point above k (bits, m)) ((bits * 2 + num b) % 65536)
+unfolding point
+point-ways above k bits m b =
+    let l = around.look m (around.view bits above k) in
+    let learned = around.learn m l b in
+    (learned, reach-ask 0 l.p (λ b. done ((bits * 2 + num b) % 65536, around.learn m l b)) b ((bits * 2 + num b) % 65536, learned) (looked-few m (around.view bits above k))
+      (reach-done 0 ((bits * 2 + num b) % 65536, learned)))
+
+-- After the points of u, the highest first, there are 16 with them at the end.
+points-ways : (above : List ℕ) (n k bits u : ℕ) (m : Around) → (n ≡ 0 → bits < 65536) → u < 2 ^ n → Ways n (repeat (point above) n k (bits, m)) ((bits * 2 ^ n + u) % 65536)
+unfolding repeat
+points-ways above zero k bits u m small few = (m, ([], ap (λ b. (b, m)) (let e : bits ≡ (bits * 2 ^ 0 + u) % 65536 = omega (small refl, few) in e), omega))
+points-ways above (suc n) k bits u m small few =
+    let b = up (u / 2 ^ n) in
+    let now = (bits * 2 + num b) % 65536 in
+    let rest = u % 2 ^ n in
+    ways-to (suc n) (repeat (point above) (suc n) k (bits, m)) ((now * 2 ^ n + rest) % 65536) ((bits * 2 ^ suc n + u) % 65536) (shifted bits (num b) n u (num-up (u / 2 ^ n)) few)
+      (ways-more (1 + n) (suc n) (repeat (point above) (suc n) k (bits, m)) ((now * 2 ^ n + rest) % 65536) omega
+        (ways-bind 1 n (point above k (bits, m)) (repeat (point above) n (suc k)) now ((now * 2 ^ n + rest) % 65536) (point-ways above k bits m b)
+          (λ m. points-ways above n (suc k) now rest m (λ _. mod-lt _ omega) (mod-lt u (two-pow-pos n)))))
+
+eight-ways : (above : List ℕ) (before v : ℕ) (q : Dots) → v < 256 → Ways 8 (eight above before q) v
+eight-ways above before v q few =
+    ways-bind 8 0 (repeat (point above) 8 0 (before, q.m)) (λ (a : ℕ × Around). done (with_points q a)) ((before * 2 ^ 8 + v) % 65536) v
+      (points-ways above 8 0 before v q.m (λ e. absurd (omega e)) few)
+      (λ m. (record q { m = m }, ([], ap (λ v. (v, record q { m = m })) (let e : (before * 2 ^ 8 + v) % 65536 % 256 ≡ v = omega few in e), omega)))
+
+-- In plain surroundings the first answer says whether the byte is plain too, and then nothing follows.
+byte-ways : (above : List ℕ) (before v : ℕ) (q : Dots) → v < 256 → Ways 9 (byte above before q) v
+unfolding byte
+byte-ways above before v q few = go (around.is_plain before above)
+  where
+    i : ℕ
+    i = before % 2
+    like : ℕ
+    like = cond (eqb i 1) 255 0
+    then : Bool × List ℕ → Tree (ℕ × Dots)
+    then b = cond b.0 (done (like, with_plain q b.1)) (eight above before (with_plain q b.1))
+    said : (b : Bool) → eqb v like ≡ b → Ways 9 (bind (counted i 6 q.plain) then) v
+    said true e =
+        let t = set q.plain i (adapt (get_or q.plain i 0) true 6) in
+        (with_plain q t, reach-ask 8 (p_of (get_or q.plain i 0)) (λ b. then (b, set q.plain i (adapt (get_or q.plain i 0) b 6))) true (v, with_plain q t) (p-below (get_or q.plain i 0))
+          ([], ap (λ v. (v, with_plain q t)) (sym ((eqb-eq-true_iff v like).0 e)), omega))
+    said false e =
+        let t = set q.plain i (adapt (get_or q.plain i 0) false 6) in
+        let r = eight-ways above before v (with_plain q t) few in
+        (r.0, reach-ask 8 (p_of (get_or q.plain i 0)) (λ b. then (b, set q.plain i (adapt (get_or q.plain i 0) b 6))) false (v, r.0) (p-below (get_or q.plain i 0)) r.1)
+    go : (b : Bool) → Ways 9 (cond b (bind (counted i 6 q.plain) then) (eight above before q)) v
+    go true = said (eqb v like) refl
+    go false = ways-more 8 9 (eight above before q) v omega (eight-ways above before v q few)
+
+-- ---- a row
+
+next-ways : (r here x v : ℕ) (d : List ℕ) (q : Dots) → v < 256 → Ways 9 (next r here x (d, q)) (d ++ [ v ])
+unfolding next
+next-ways r here x v d q few =
+    ways-bind 9 0 (byte (above d r here x) (beside d r here x) q) (λ (b : ℕ × Dots). done (d ++ [ b.0 ], b.1)) v (d ++ [ v ]) (byte-ways (above d r here x) (beside d r here x) v q few)
+      (λ q. (q, reach-done 0 (d ++ [ v ], q)))
+
+bytes-ways : (r here : ℕ) (l : List ℕ) (x : ℕ) (d : List ℕ) (q : Dots) → Bytes l → Ways (9 * length l) (repeat (next r here) (length l) x (d, q)) (d ++ l)
+unfolding repeat
+bytes-ways r here [] x d q few = (q, ([], ap (λ d. (d, q)) (sym (append-nil d)), omega))
+bytes-ways r here (v ∷ l) x d q few =
+    ways-more (9 + 9 * length l) (9 * suc (length l)) (repeat (next r here) (suc (length l)) x (d, q)) (d ++ (v ∷ l)) omega
+      (ways-bind 9 (9 * length l) (next r here x (d, q)) (repeat (next r here) (length l) (suc x)) (d ++ [ v ]) (d ++ (v ∷ l)) (next-ways r here x v d q few.0)
+        (λ q. ways-to (9 * length l) (repeat (next r here) (length l) (suc x) (d ++ [ v ], q)) ((d ++ [ v ]) ++ l) (d ++ (v ∷ l)) (append_assoc d [ v ] l)
+          (bytes-ways r here l (suc x) (d ++ [ v ]) q few.1)))
+
+unfoldable pub equal : List ℕ → List ℕ → Bool
+equal [] [] = true
+equal [] (y ∷ b) = false
+equal (x ∷ a) [] = false
+equal (x ∷ a) (y ∷ b) = cond (eqb x y) (equal a b) false
+
+pub equal-is : (a b : List ℕ) → equal a b ≡ true → a ≡ b
+unfolding equal
+equal-is [] [] e = refl
+equal-is [] (y ∷ b) e = absurd (cc e)
+equal-is (x ∷ a) [] e = absurd (cc e)
+equal-is (x ∷ a) (y ∷ b) e = go (equal-is a b) (eqb x y) refl e
+  where
+    go : (equal a b ≡ true → a ≡ b) → (c : Bool) → eqb x y ≡ c → cond c (equal a b) false ≡ true → x ∷ a ≡ y ∷ b
+    go ih true is e = ap (λ x. x ∷ a) ((eqb-eq-true_iff x y).0 is) ∙ ap (λ a. y ∷ a) (ih e)
+    go ih false is e = absurd (cc e)
+
+-- One answer says whether the row is as the one above.
+row-ways : (y : ℕ) (l d : List ℕ) (q : Dots) → Bytes l → Ways (1 + 9 * length l) (row (length l) y (d, q)) (d ++ l)
+unfolding row
+row-ways y l d q few = said (equal (same d r here r) (d ++ l)) refl
+  where
+    r : ℕ
+    r = length l
+    here : ℕ
+    here = y * r
+    then : Bool × List ℕ → Tree (List ℕ × Dots)
+    then b = cond b.0 (done (same d r here r, with_like q b.0 b.1)) (repeat (next r here) r 0 (d, with_like q b.0 b.1))
+    learned : Bool → List ℕ
+    learned b = set q.like q.was (adapt (get_or q.like q.was 0) b 5)
+    said : (b : Bool) → equal (same d r here r) (d ++ l) ≡ b → Ways (1 + 9 * r) (bind (counted q.was 5 q.like) then) (d ++ l)
+    said true e =
+        let new = with_like q true (learned true) in
+        (new, reach-less (suc (9 * r)) (1 + 9 * r) (bind (counted q.was 5 q.like) then) (d ++ l, new) omega
+          (reach-ask (9 * r) (p_of (get_or q.like q.was 0)) (λ b. then (b, learned b)) true (d ++ l, new) (p-below (get_or q.like q.was 0))
+            ([], ap (λ v. (v, new)) (equal-is _ _ e), omega)))
+    said false e =
+        let w = bytes-ways r here l 0 d (with_like q false (learned false)) few in
+        (w.0, reach-less (suc (9 * r)) (1 + 9 * r) (bind (counted q.was 5 q.like) then) (d ++ l, w.0) omega
+          (reach-ask (9 * r) (p_of (get_or q.like q.was 0)) (λ b. then (b, learned b)) false (d ++ l, w.0) (p-below (get_or q.like q.was 0)) w.1))
+
+bytes-take : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (take n l)
+bytes-take zero l b = tt
+bytes-take (suc n) [] b = tt
+bytes-take (suc n) (x ∷ l) b = (b.0, bytes-take n l b.1)
+
+bytes-drop : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (drop n l)
+bytes-drop zero l b = b
+bytes-drop (suc n) [] b = tt
+bytes-drop (suc n) (x ∷ l) b = bytes-drop n l b.1
+
+none-left : (l : List ℕ) → length l ≡ 0 → l ≡ []
+none-left [] e = refl
+none-left (x ∷ l) e = absurd (omega e)
+
+rows-ways : (r h y : ℕ) (l d : List ℕ) (q : Dots) → Bytes l → length l ≡ r * h → Ways (h + 9 * length l) (repeat (row r) h y (d, q)) (d ++ l)
+unfolding repeat
+rows-ways r zero y l d q few long = (q, ([], ap (λ d. (d, q)) (sym (ap (λ l. d ++ l) (none-left l (omega long)) ∙ append-nil d)), omega))
+rows-ways r (suc h) y l d q few long =
+    let a = take r l in
+    let b = drop r l in
+    let la : length a ≡ r = length-take r l ∙ omega long in
+    let lb : length b ≡ r * h = length-drop r l ∙ omega long in
+    let all : (d ++ a) ++ b ≡ d ++ l = append_assoc d a b ∙ ap (λ l. d ++ l) (take-append-drop r l) in
+    ways-more (1 + 9 * r + (h + 9 * length b)) (suc h + 9 * length l) (repeat (row r) (suc h) y (d, q)) (d ++ l) (omega (lb, long))
+      (ways-bind (1 + 9 * r) (h + 9 * length b) (row r y (d, q)) (repeat (row r) h (suc y)) (d ++ a) (d ++ l)
+        (subst (λ r. Ways (1 + 9 * r) (row r y (d, q)) (d ++ a)) la (row-ways y a d q (bytes-take r l few)))
+        (λ q. ways-to (h + 9 * length b) (repeat (row r) h (suc y) (d ++ a, q)) ((d ++ a) ++ b) (d ++ l) all (rows-ways r h (suc y) b (d ++ a) q (bytes-drop r l few) lb)))
+
+-- Any bytes can be the h rows of r bytes of a picture.
+pub picture-ways : (r h : ℕ) (l : List ℕ) (q : Dots) → Bytes l → length l ≡ r * h → Ways (h + 9 * length l) (picture r h q) l
+unfolding picture
+picture-ways r h l q few long = rows-ways r h 0 l [] q few long

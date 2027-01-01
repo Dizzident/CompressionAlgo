@@ -3,7 +3,7 @@
 The real files of the benchmark are nearly all 1 MiB and well formed, and faults hid behind that: some short or odd inputs came back
 wrong. Run it as `python fast/forge.py ENGINE COUNT [SEED [OTHER [KIND]]]`, where ENGINE is a build of fast.c. Every input is packed in one
 process and restored in another, by OTHER if that is given and not "": a build for other processors. KIND makes only one kind of data, such as
-`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `scanned`, `marked`, `video`, `sorted_blocks`, `colors`, `drawn`, `varied` or `long`, which is 2 to 4 MiB and packed and restored
+`chained`, `wide`, `calls`, `linked`, `printed`, `spelled`, `two_bytes`, `cosines`, `scanned`, `marked`, `by_other_writers`, `video`, `sorted_blocks`, `colors`, `stepped`, `counted`, `flat`, `carried`, `drawn`, `varied`, `surfaces` or `long`, which is 2 to 4 MiB and packed and restored
 by several threads. It prints what failed, and `make(seed, number, KIND)` gives such an input again.
 """
 
@@ -121,6 +121,26 @@ def repeated(g, size: int) -> bytes:
     return bytes(out)
 
 
+def carried(g, size: int) -> bytes:
+    """Long repeats that go on after bytes that differ: at places that come again as in records, or anywhere. Near ones run into themselves, with periods below a block's length too."""
+    first = [words, noise, table, page][int(g.integers(0, 4))](g, int(300 * 2 ** g.uniform(0, 5)))
+    out = bytearray(first if len(first) > 64 else noise(g, 300))
+    size = int(size * 2 ** g.uniform(0, 5))
+    while len(out) < size:
+        apart = int(g.integers(1, 70)) if g.random() < 0.3 else int(2 ** g.uniform(3, np.log2(len(out))))
+        length, start = int(2 ** g.uniform(4, 13)), len(out) - apart
+        how, every, place = int(g.integers(0, 4)), int(g.integers(9, 400)), int(g.integers(0, 9))
+        rate = 2 ** -g.uniform(3, 11)
+        for i in range(length):
+            b = out[start + i]
+            if (how == 1 and i % every == place) or (how == 2 and g.random() < rate) or (how == 3 and i % every in (place, place + 3) and g.random() < 0.6):
+                b = 48 + int(g.integers(0, 10)) if 48 <= b < 58 else int(g.integers(0, 256))
+            out.append(b)
+        if g.random() < 0.3:
+            out += noise(g, int(g.integers(1, 40)))
+    return bytes(out)
+
+
 def runs(g, size: int) -> bytes:
     return b"".join(bytes([int(g.integers(0, 256))]) * int(g.integers(1, 400)) for _ in range(size // 200 + 1))
 
@@ -204,6 +224,156 @@ def lzw(pixels: bytes, bits: int, block: int, fresh: int, spare: bool) -> bytes:
         data.append(0)
     blocks = b"".join(bytes([len(data[i : i + block])]) + data[i : i + block] for i in range(0, len(data), block))
     return bytes([bits]) + blocks + b"\0"
+
+
+class LzwCodes:
+    """Codes of growing width, in blocks. `loose`: a block ends only after a whole code, once it has `block` bytes, and so may have one more."""
+    def __init__(self, bits: int, block: int, loose: bool):
+        self.bits, self.block, self.loose, self.out, self.part, self.acc, self.fill = bits, block, loose, bytearray([bits]), bytearray(), 0, 0
+        self.fresh()
+
+    def flush(self):
+        if self.part: self.out += bytes([len(self.part)]) + self.part
+        self.part = bytearray()
+
+    def put(self, code: int):
+        self.acc |= code << self.fill
+        self.fill += self.width
+        while self.fill >= 8:
+            self.part.append(self.acc & 255)
+            self.acc >>= 8
+            self.fill -= 8
+            if len(self.part) == self.block and not self.loose or len(self.part) == 255: self.flush()
+        if len(self.part) >= self.block: self.flush()
+
+    def fresh(self):
+        if hasattr(self, "width"): self.put(1 << self.bits)
+        self.width, self.next, self.count = self.bits + 1, (2 << self.bits) // 2 + 1, 0      # `next`: of the entry that the reader makes now
+
+    def code(self, code: int):
+        self.put(code)
+        self.count += 1
+        if self.next < 4096:
+            self.next += 1
+            if self.next == 1 << self.width and self.width < 12: self.width += 1
+
+    def end(self, spare: bool) -> bytes:
+        self.put((1 << self.bits) + 1)
+        for more in [self.acc & 255] * (self.fill > 0) + [0] * spare:
+            self.part.append(more)
+            if len(self.part) >= self.block: self.flush()
+        self.flush()
+        return bytes(self.out) + b"\0"
+
+
+def lzw_loosely(g, pixels: bytes, bits: int, block: int = 255, loose: bool = False, shorter: float = 0, fresh: float = 0, every: int = 0, newest: bool = False, single: bool = False, end_fresh: bool = False) -> bytes:
+    """LZW by a writer that now and then takes a string that is shorter than the longest one, or starts afresh, by these odds."""
+    w, clear, at, known, before = LzwCodes(bits, block, loose), 1 << bits, 0, {}, None
+    w.put(clear)
+    while at < len(pixels):
+        code, end, way = pixels[at], at + 1, [pixels[at]]
+        while end < len(pixels) and not single and (code, pixels[end]) in known:
+            code = known[code, pixels[end]]
+            way.append(code)
+            end += 1
+        if g.random() < shorter:
+            code = way[int(g.integers(0, len(way)))]
+            end = at + way.index(code) + 1
+        w.code(code)
+        at = end
+        entry = w.next if w.count > 0 else None
+        if at < len(pixels) and w.count + clear + 1 < 4096 and (newest or (code, pixels[at]) not in known): known[code, pixels[at]] = w.count + clear + 1
+        if (every and w.count == every or g.random() < fresh) and (at < len(pixels) or end_fresh):
+            w.fresh()
+            known = {}
+    return w.end(bool(g.integers(0, 2)))
+
+
+def lzw_runs(pixels: bytes, bits: int, block: int = 255) -> bytes:
+    """LZW as it was written while that was patented: only runs of one symbol, each as long as the reader can know them by then, and a fresh start wherever that takes fewer codes."""
+    w, clear, few = LzwCodes(bits, block, False), 1 << bits, 9 if bits < 3 else (1 << bits) - 2
+    state = {"most": 0, "of": -1, "base": 0, "limit": few, "just": True}
+
+    def fresh():
+        w.fresh()
+        state.update(most=0, limit=few, just=True)
+
+    def put(code):
+        state["just"] = False
+        w.code(code)
+        if w.count >= state["limit"]: fresh()
+
+    def cost(count):                                     # codes for so many symbols after a fresh start, by 1, 2, 3 and so on
+        k = 1
+        while k * (k + 1) < 2 * count: k += 1
+        return k
+
+    def anew(symbol, count):
+        state.update(limit=4096 - clear - 3, of=symbol, base=clear + 2)
+        k = 1
+        while count:
+            if k == 1:
+                state["most"] = 1
+                put(symbol)
+                count -= 1
+            else:
+                take = min(count, k)
+                state["most"] += 1
+                put(symbol if take == 1 else state["base"] + take - 2)
+                count -= take
+            k = 1 if not w.count else k + 1
+        state["limit"] = few
+        if w.count >= few: fresh()
+
+    w.put(clear)
+    at = 0
+    while at < len(pixels):
+        symbol, end = pixels[at], at + 1
+        while end < len(pixels) and pixels[end] == symbol: end += 1
+        count, at = end - at, end
+        if count == 1: put(symbol)
+        elif state["just"]: anew(symbol, count)
+        elif state["most"] < 2 or state["of"] != symbol:
+            if 1 + cost(count) < count:
+                fresh()
+                anew(symbol, count)
+            else:
+                for _ in range(count): put(symbol)
+        else:
+            whole, left = divmod(count, state["most"])
+            if 1 + cost(count) < whole + bool(left):
+                fresh()
+                anew(symbol, count)
+                continue
+            state["limit"] = 4096 - clear - 3
+            for _ in range(whole): put(state["base"] + state["most"] - 2)
+            if left and state["just"]: anew(symbol, left)
+            elif left: put(symbol if left == 1 else state["base"] + left - 2)
+            state["limit"] = few
+            if w.count >= few: fresh()
+    return w.end(False)
+
+
+def by_other_writers(g, size: int) -> bytes:
+    """Small pictures as several programs pack them that write LZW."""
+    out = bytearray(b"GIF" + g.bytes(int(g.integers(0, 30))))
+    for _ in range(int(g.integers(1, 4))):
+        wide, colors = int(g.integers(20, 300)), int(2 ** g.uniform(1, 8))
+        high = max(4, size // wide)
+        rows = np.zeros((high, wide), int)
+        for _ in range(int(g.integers(0, 40))):
+            y, x = int(g.integers(0, high)), int(g.integers(0, wide))
+            rows[y:y + int(g.integers(1, 30)), x:x + int(g.integers(1, 60))] = g.integers(0, colors)
+        noisy = g.random(rows.shape) < g.choice([0, 0.01, 0.2])
+        rows = np.where(noisy, g.integers(0, colors, rows.shape), rows)
+        pixels, bits, way = rows.astype(np.uint8).tobytes(), max(2, int(colors - 1).bit_length()), int(g.integers(0, 6))
+        block, loose = int(g.choice([255, 254, 254, 100])), bool(g.integers(0, 2))
+        if way == 0: packed = lzw_runs(pixels, bits, 255)
+        elif way == 1: packed = lzw_loosely(g, pixels, bits, block, loose, single=True, every=(1 << bits) - 2)
+        elif way == 2: packed = lzw(pixels, bits, block, int(g.choice([100, 3837, 10**9])), bool(g.integers(0, 2)))
+        else: packed = lzw_loosely(g, pixels, bits, block, loose, float(g.choice([0, 0.001, 0.05])), float(g.choice([0, 0.001, 0.02])), int(g.choice([0, 0, 500, 3839])), bool(g.integers(0, 2)), end_fresh=bool(g.integers(0, 2)))
+        out += b",\0\0\0\0" + struct.pack("<HH", wide, high) + b"\0" + packed
+    return bytes(out) + b";"
 
 
 def marked(g, size: int) -> bytes:
@@ -1252,6 +1422,43 @@ def scanned(g: np.random.Generator, size: int) -> bytes:
     return bytes(out)
 
 
+def flat(g, size: int) -> bytes:
+    """Pictures of few colors with a byte for each pixel, whose rows are 80 pixels long or more: marks that come again, areas, slanted edges and frames, between other data at times. Only by name."""
+    out = b""
+    for _ in range(int(g.integers(1, 3))):
+        w, h, deep = int(80 * 2 ** g.uniform(0, 4)), int(2 ** g.uniform(5, 9)), int(g.integers(1, 7))
+        k = int(g.integers(2, (1 << deep) + 1))
+        if g.random() < 0.2:
+            w = int(g.integers(78, 84))                       # about the least
+        v = np.zeros((h, w), np.uint8)
+        x, y = np.meshgrid(np.arange(w), np.arange(h))
+        marks = [(g.random((int(g.integers(5, 14)), int(g.integers(4, 12)))) < 0.5).astype(np.uint8) for _ in range(int(g.integers(1, 9)))]
+        for _ in range(int(g.integers(3, 80))):
+            way, color = int(g.integers(0, 4)), int(g.integers(0, k))
+            a, b = int(g.integers(0, h)), int(g.integers(0, w))
+            if way == 0:                                     # a line of marks
+                for at in range(b, w - 12, int(g.integers(8, 14))):
+                    m = marks[int(g.integers(0, len(marks)))]
+                    part = v[a:a + m.shape[0], at:at + m.shape[1]]
+                    part[m[:part.shape[0]] > 0] = color
+            elif way == 1:
+                v[a:a + int(g.integers(1, 60)), b:b + int(g.integers(1, 200))] = color
+            elif way == 2:                                   # beyond a slanted line
+                v[(x - b) * g.uniform(-2, 2) + (y - a) > h * g.uniform(0.2, 0.9)] = color
+            else:
+                v[a:a + 1] = color
+                v[:, b:b + 1] = color
+        if g.random() < 0.3:
+            at = g.random((h, w)) < 2.0 ** -g.uniform(3, 10)
+            v[at] = g.integers(0, k, int(at.sum()))
+        if g.random() < 0.2:                                 # the second half as the first one
+            v[h // 2:h // 2 * 2] = v[:h // 2]
+        out += g.bytes(int(g.integers(0, 40))) * (g.random() < 0.3) + v.tobytes()[:w * h - int(g.integers(0, w)) * (g.random() < 0.3)]
+        if g.random() < 0.3:
+            out += words(g, 5000)
+    return out[:4 * MOST]
+
+
 KINDS = [repeated, rounded, rounded, related, related, table, table, table, table, picture, words, numbers_as_text, page, letters, noise, runs, deflated, deflated, chained, chained, varied, varied, values, values, values, wide, calls, calls, linked, linked, printed, spelled, two_bytes, pictures, pictures, archives, cosines, video, sound, sound]
 
 
@@ -1281,6 +1488,178 @@ def sensor(g, size: int) -> bytes:
     other = lambda: (g.bytes, bytes, lambda n: bytes(g.integers(97, 123, n, dtype=np.uint8)))[int(g.integers(0, 3))](int(g.integers(0, 1 << int(g.integers(3, 17)))))
     if g.random() < 0.15: body = body[:len(body) // 2] + other() + body[len(body) // 2:]
     return other() + body + other()
+
+
+def sensor_film(g, size: int) -> bytes:
+    """Frames as the sensor of a camera saw them: smooth or with much fine detail, dark or bright, moving by any number of cells, and with a gain for each color, so that some values never occur. From 0.3 to 1.2 million
+    samples. Only by name, as the others stay what they are then."""
+    bits = int(g.choice([8, 10, 12, 12, 14]))
+    form = str(g.choice(["as it is", "as it is", "high byte first", "at the top", "tight"])) if bits > 8 else "as it is"
+    w, h = 16 * int(g.integers(6, 48)), 2 * int(g.integers(40, 200))
+    frames = max(2, min(40, round((300_000 + size % 9 * 100_000) / (w * h)), 40))
+    down, across = 2 * g.integers(-4, 5, 2) if g.random() < 0.7 else (0, 0)
+    far = (max(abs(down), abs(across)) * frames + 8) // 2 * 2
+    y, x = np.fft.fftfreq(h + far)[:, None], np.fft.rfftfreq(w + far)[None]
+    fall = 1 / np.maximum(np.hypot(y, x), 0.004) ** g.uniform(0.6, 1.5)
+    whole = [np.fft.irfft2(np.fft.rfft2(g.normal(0, 1, (h + far, w + far))) * fall, (h + far, w + far)) for _ in range(3)]
+    light, red, blue = (p / p.std() * much for p, much in zip(whole, (g.uniform(5, 40), g.uniform(1, 12), g.uniform(1, 12))))
+    green, level, grain = int(g.integers(0, 2)), 2.0 ** -int(g.choice([0, 0, 1, 3])), g.choice([0, 0.3, 1, 3, 8])
+    m = np.clip(100 + light, 1, 255)
+    m[green::2, ::2], m[1 - green::2, 1::2] = g.uniform(0.3, 0.9) * m[green::2, ::2] + red[green::2, ::2], g.uniform(0.2, 0.9) * m[1 - green::2, 1::2] + blue[1 - green::2, 1::2]
+    m *= level
+    if g.random() < 0.3: m[int(g.integers(0, h)):, :][:9, int(g.integers(0, w)):][:, :9] = 255        # a lamp in the dark
+    gain = np.ones((2, 2)) if g.random() < 0.6 else g.uniform(1, 3, (2, 2))
+    mark, last, out, way = g.bytes(int(g.integers(1, 40))), int(g.integers(0, 3)), g.bytes(int(g.integers(0, 90))), int(g.integers(0, 5))
+    order = int(g.integers(0, 7 if bits == 12 else 6))
+    for t in range(frames):
+        a, b = (t * down) % far // 2 * 2, (t * across) % far // 2 * 2
+        p = m[a:a + h, b:b + w] + g.normal(0, 1, (h, w)) * grain * np.sqrt(np.clip(m[a:a + h, b:b + w], 1, 255) / 128)
+        p = np.round(np.clip(p, 0, 255) * 2.0 ** (bits - 8) / gain.max())
+        p = np.clip(np.round(p * np.tile(gain, (h // 2, w // 2))), 0, (1 << bits) - 1).astype("<u2")
+        if form == "at the top": p <<= 16 - bits
+        frame = without_gaps(p, bits, order) if form == "tight" else p.astype("u1" if bits == 8 else ">u2" if form == "high byte first" else "<u2").tobytes()
+        out += (b"", mark, mark + bytes([t]), g.bytes(t % 5), g.bytes(24))[way] + frame[:len(frame) // 2 if last == 2 and t == frames - 1 else None]
+    return out
+
+
+def colored_film(g, size: int) -> bytes:
+    """Frames in red, green and blue that were made from a film with fewer samples of its other two planes: with the weights and in the ways that programs have, whole or in fractions, and with something drawn over them,
+    single bytes changed, sound or a mark between them. Only by name, as the others stay what they are then."""
+    h, w = int(g.integers(40, 200)) + 20, int(g.integers(60, 260)) + 20
+    if g.random() < 0.7: h, w = h // 2 * 2, w // 2 * 2
+    form = str(g.choice(["bgr", "rgb", "bgra", "argb", "gbrp", "bgr"]))
+    frames = max(2, min(40, round((200_000 + size % 5 * 90_000) / (w * h * (4 if form in ("bgra", "argb") else 3)))))
+    y, x = np.mgrid[0:h + 80, 0:w + 80]
+    whole = [128 + sum(g.uniform(2, 30) * np.sin(x / g.uniform(2, 90) + y / g.uniform(-90, 90) + g.uniform(0, 6)) for _ in range(4)) * much for much in (1, g.uniform(0, 0.8), g.uniform(0, 0.8))]
+    for _ in range(int(g.integers(0, 9))):
+        a, b = int(g.integers(0, h)), int(g.integers(0, w))
+        for q, much in zip(whole, (1, 0.4, -0.4)): q[a:a + h // 3, b:b + w // 4] += g.uniform(-60, 60) * much
+    (down, across), grain = g.integers(-3, 4, 2) * int(g.integers(0, 3)), g.choice([0, 0.5, 1, 2, 4])
+    red, blue = ((0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593))[int(g.integers(0, 3))]
+    green, most = 1 - red - blue, bool(g.random() < 0.6)
+    light, color = (255 / 219, 255 / 224) if most else (1.0, 1.0)            # does the brightness leave the ends of the range free?
+    to = [(0, 2 * (1 - red) * color), (-2 * blue * (1 - blue) / green * color, -2 * red * (1 - red) / green * color), (2 * (1 - blue) * color, 0)]
+    cell, way, up = ((2, 2), (2, 2), (2, 1), (1, 1))[int(g.integers(0, 4))], str(g.choice(["parts", "sum", "fractions", "table"])), int(g.choice([6, 8, 13, 16]))
+    whole_ = lambda v: np.floor(v * (1 << up) + 0.5).astype(np.int64)
+    pieces = [(slice(int(a), int(a) + int(g.integers(1, 30))), slice(int(b), int(b) + int(g.integers(1, 60)))) for a, b in zip(g.integers(0, h, 3), g.integers(0, w, 3))][:int(g.choice([0, 0, 0, 1, 3]))]
+    logo, single = [g.integers(0, 256, 3) for _ in pieces], g.choice([0, 0, 1e-5, 1e-3, 0.02])
+    mark, between, last, out = g.bytes(int(g.integers(1, 40))), int(g.integers(0, 5)), int(g.integers(0, 3)), g.bytes(int(g.integers(0, 90)))
+    tones, piece = waves(g, frames * 1700), int(g.integers(100, 1700))
+    for t in range(frames):
+        a, b = (40 + t * down) % 80, (40 + t * across) % 80
+        l, u, v = (np.clip(np.round(q[a:a + h, b:b + w] + g.normal(0, grain, (h, w))), 0, 255) for q in whole)
+        u, v = (np.repeat(np.repeat(q[::cell[1], ::cell[0]], cell[1], 0), cell[0], 1)[:h, :w] - 128 for q in (u, v))
+        l = l - 16 if most else l
+        if way == "fractions": rgb = [np.floor(l * light + u * c + v * d + 0.5) for c, d in to]
+        elif way == "table":
+            tab = np.clip(np.round((np.arange(1024) - 256 - 0) * light), 0, 255)
+            rgb = [tab[np.clip(l + (whole_(c / light) * u.astype(np.int64) + whole_(d / light) * v.astype(np.int64) >> up) + 256, 0, 1023).astype(int)] for c, d in to]
+        elif way == "parts": rgb = [(whole_(light) * l.astype(np.int64) + (1 << up >> 1) >> up) + (whole_(c) * u.astype(np.int64) + (1 << up >> 1) >> up) + (whole_(d) * v.astype(np.int64) + (1 << up >> 1) >> up) for c, d in to]
+        else: rgb = [whole_(light) * l.astype(np.int64) + whole_(c) * u.astype(np.int64) + whole_(d) * v.astype(np.int64) + (1 << up >> 1) >> up for c, d in to]
+        rgb = [np.clip(c, 0, 255).astype(np.uint8) for c in rgb]
+        for (r, c), color_ in zip(pieces, logo):
+            for q, k in zip(rgb, color_): q[r, c] = k
+        alpha = np.full((h, w), 255, np.uint8) if between < 4 else (y[:h, :w] + t).astype(np.uint8)
+        frame = np.concatenate([rgb[1], rgb[2], rgb[0]]) if form == "gbrp" else np.stack({"bgr": rgb[::-1], "rgb": rgb, "bgra": rgb[::-1] + [alpha], "argb": [alpha] + rgb}[form], 2)
+        frame = frame.reshape(-1).copy()
+        if single: frame[g.random(frame.size) < single] ^= int(g.integers(1, 256))
+        frame, sound = frame.tobytes(), tones[t * piece:(t + 1) * piece].tobytes()
+        out += (b"", mark, mark + sound, sound, mark + bytes([t]))[between] + frame[:len(frame) // 2 if last == 2 and t == frames - 1 else None]
+    return out
+
+
+def camera_film(g, size: int) -> bytes:
+    """Films in full color of a camera. Its sensor saw one color at each place, and the others there were made up from those around, or with the help of what it saw at the place itself. Then came gains, a matrix and a
+    curve, or nothing. In red, green and blue, or with half as many columns of color, by means or by every second one. Only by name, as the others stay what they are then."""
+    form, bits = str(g.choice(["bgr", "rgb", "gbrp", "422", "422", "uyvy", "nv16"])), int(g.choice([8, 10, 10, 12]))
+    w, h = 2 * int(g.integers(30, 200)), 2 * int(g.integers(25, 120))
+    pixel = (2 if form in ("422", "uyvy", "nv16") else 3) * (1 if bits == 8 else 2)
+    frames = max(2, min(60, round((150_000 + size % 7 * 60_000) / (pixel * w * h))))
+    y, x = np.mgrid[0:h + 80, 0:w + 80]
+    cut, scenes = int(g.integers(1, frames + 1)) if g.random() < 0.2 else frames, []
+    for _ in range(2):
+        scenes.append([128 + sum(g.uniform(2, 30) * np.sin(x / g.uniform(2, 90) + y / g.uniform(-90, 90) + g.uniform(0, 6)) for _ in range(4)) * much for much in (0.7, 1, 0.6)])
+        for _ in range(int(g.integers(0, 9))):
+            a, b = int(g.integers(0, h)), int(g.integers(0, w))
+            for q, much in zip(scenes[-1], (0.5, 1, 0.8)): q[a:a + h // 3, b:b + w // 4] += g.uniform(-60, 60) * much
+    (down, across), grain, helped, looks, means = g.integers(-3, 4, 2) * int(g.integers(0, 3)), g.choice([0, 0.5, 1, 2, 4, 8]), g.random() < 0.5, g.random() < 0.5, g.random() < 0.8
+    odd, ever = int(g.integers(0, 2)), int(g.integers(0, 2))                 # at which place it sees red
+    y, x = (y[:h, :w] + odd) % 2, (x[:h, :w] + ever) % 2
+    seen = [(1 - y) * (1 - x), y ^ x, y * x]
+    def around(p):
+        p = np.pad(p, 1, mode="reflect")
+        rows = p[:-2] + 2 * p[1:-1] + p[2:]
+        return rows[:, :-2] + 2 * rows[:, 1:-1] + rows[:, 2:]
+    mark, between, last, out, still = g.bytes(int(g.integers(1, 40))), int(g.integers(0, 4)), int(g.integers(0, 3)), g.bytes(int(g.integers(0, 90))), int(g.integers(0, frames + 1)) if g.random() < 0.3 else frames
+    before, turn = None, np.array([[1.6, -0.4, -0.2], [-0.25, 1.5, -0.25], [0, -0.5, 1.5]])
+    for t in range(frames):
+        a, b = (40 + t * down) % 78, (40 + t * across) % 78
+        m = np.round(sum(at * q[a:a + h, b:b + w] for at, q in zip(seen, scenes[t >= cut])) + g.normal(0, grain, (h, w)))
+        far = np.pad(m, 2, mode="reflect")
+        more = (m - (far[4:, 2:-2] + far[:-4, 2:-2] + far[2:-2, 4:] + far[2:-2, :-4]) / 4) / 2 * helped
+        p = [np.where(at, m, around(m * at) / around(at) + more) for at in seen]
+        if looks: p = list(np.clip(np.tensordot(turn, np.stack(p) / 255, 1), 0, 1) ** 0.6 * 255)
+        if pixel in (2, 4):
+            l = 0.25 * p[0] + 0.65 * p[1] + 0.1 * p[2]
+            p = [l] + [(q + np.roll(q, -1, 1)) / 2 if means else q for q in (128 + (p[2] - l) / 2, 128 + (p[0] - l) / 2)]
+        p = [np.clip(np.round(q * (1 << bits - 8)), 0, (1 << bits) - 1).astype("<u2" if bits > 8 else "u1") for q in p]
+        if before and t >= still:                        # only a part of it goes on
+            now = [q.copy() for q in before]
+            for q, r in zip(now, p): q[h // 4:h // 4 + 60, w // 4:w // 4 + 90] = r[h // 4:h // 4 + 60, w // 4:w // 4 + 90]
+            p = now
+        before = p
+        q, u, v = p
+        planes = {"bgr": lambda: [np.stack([v, u, q], 2)], "rgb": lambda: [np.stack(p, 2)], "gbrp": lambda: [u, v, q], "422": lambda: [q, u[:, ::2], v[:, ::2]], "nv16": lambda: [q, np.stack([u[:, ::2], v[:, ::2]], 2)],
+                  "uyvy": lambda: [np.stack([np.where(np.arange(w) % 2, np.roll(v, 1, 1), u), q], 2)]}[form]()
+        frame = b"".join(r.tobytes() for r in planes)
+        out += (b"", mark, mark + bytes([t]), g.bytes(t % 5))[between] + frame[:len(frame) // 2 if last == 2 and t == frames - 1 else None]
+    return out
+
+
+def larger_film(g, size: int) -> bytes:
+    """Frames that were made larger on their way, by a number of columns and rows that makes samples of 2 to 16 kinds: by the nearest, by means, or with sharper edges; all planes or only the colors, with cuts, frames that
+    stand still but for a part, and grain that came before or after. Only by name, as the others stay what they are then."""
+    form, bits = str(g.choice(["420", "420", "422", "444", "uyvy", "grey", "bgr", "mosaic"])), int(g.choice([8, 8, 10, 12]))
+    w, h = int(g.integers(60, 400)), int(g.integers(50, 240))
+    if form != "grey": w, h = w & ~1, h & ~1
+    pixel = {"420": 1.5, "422": 2, "uyvy": 2, "444": 3, "bgr": 3}.get(form, 1) * (1 if bits == 8 else 2)
+    frames = max(2, min(60, round((150_000 + size % 7 * 60_000) / (pixel * w * h))))
+    nx, ny = ((2, 1), (3, 1), (4, 1), (6, 1), (8, 1), (1, 2), (2, 2), (3, 2), (4, 2), (6, 2), (8, 2), (1, 3), (3, 3), (4, 3), (1, 4), (2, 4), (4, 4), (5, 1), (7, 2))[int(g.integers(0, 19))]
+    way, only, sharp = str(g.choice(["nearest", "means", "means", "sharper"])), g.random() < 0.2, g.uniform(0, 0.4)
+    y, x = np.mgrid[0:h + 80, 0:w + 80]
+    cut, scenes = int(g.integers(1, frames + 1)) if g.random() < 0.2 else frames, []
+    for _ in range(2):
+        scenes.append([128 + sum(g.uniform(2, 30) * np.sin(x / g.uniform(2, 90) + y / g.uniform(-90, 90) + g.uniform(0, 6)) for _ in range(4)) * much for much in (1, 0.3, 0.3)])
+        for _ in range(int(g.integers(0, 9))):
+            a, b = int(g.integers(0, h)), int(g.integers(0, w))
+            for q, much in zip(scenes[-1], (1, 0.4, -0.4)): q[a:a + h // 3, b:b + w // 4] += g.uniform(-60, 60) * much
+    (down, across), grain, after = g.integers(-3, 4, 2) * int(g.integers(0, 3)), g.choice([0, 0.5, 1, 2, 4, 8]), g.choice([0, 0, 0, 0.5, 1])
+    def larger(p, n: int, many: int):                    # the lines of the first axis
+        if many < 2: return p[:n]
+        at = np.arange(n) * (many - 1)
+        k, f = at // many, (at % many / many)[:, None]
+        if way == "nearest": return p[k + (f[:, 0] > 0.5)]
+        near = p[k] * (1 - f) + p[k + 1] * f
+        return near if way == "means" else near * (1 + sharp) - (p[np.maximum(k - 1, 0)] * (1 - f) + p[k + 2] * f) * sharp
+    mark, between, last, out, still = g.bytes(int(g.integers(1, 40))), int(g.integers(0, 4)), int(g.integers(0, 3)), g.bytes(int(g.integers(0, 90))), int(g.integers(0, frames + 1)) if g.random() < 0.3 else frames
+    before = None
+    for t in range(frames):
+        a, b = (40 + t * down) % 78, (40 + t * across) % 78
+        p = [q[a:a + h + 2, b:b + w + 2] + g.normal(0, grain, (h + 2, w + 2)) for q in scenes[t >= cut]]
+        p = [q[:h, :w] if only and k == 0 else larger(larger(q, h, ny).T, w, nx).T for k, q in enumerate(p)]
+        p = [np.clip(np.round((q + g.normal(0, after, (h, w)) * (after > 0)) * (1 << bits - 8)), 0, (1 << bits) - 1).astype("<u2" if bits > 8 else "u1") for q in p]
+        if before and t >= still:                        # only a part of it goes on
+            now = [q.copy() for q in before]
+            for q, r in zip(now, p): q[h // 4:h // 4 + 60, w // 4:w // 4 + 90] = r[h // 4:h // 4 + 60, w // 4:w // 4 + 90]
+            p = now
+        before = p
+        l, u, v = p
+        if form == "mosaic": l = l.copy(); l[::2, ::2], l[1::2, 1::2] = u[::2, ::2], v[1::2, 1::2]
+        planes = {"420": lambda: [l, u[::2, ::2], v[::2, ::2]], "422": lambda: [l, u[:, ::2], v[:, ::2]], "444": lambda: p, "uyvy": lambda: [np.stack([np.where(np.arange(w) % 2, v, u), l], 2)],
+                  "bgr": lambda: [np.stack([v, l, u], 2)]}.get(form, lambda: [l])()
+        frame = b"".join(q.tobytes() for q in planes)
+        out += (b"", mark, mark + bytes([t]), g.bytes(t % 5))[between] + frame[:len(frame) // 2 if last == 2 and t == frames - 1 else None]
+    return out
 
 
 def copied(g: np.random.Generator, size: int) -> bytes:
@@ -1423,6 +1802,38 @@ def drawn(g, size: int) -> bytes:
     return out
 
 
+def few_colors(g, size: int) -> bytes:
+    """Charts, drawings, letters and dots of 2 to 64 colors, a byte for each pixel: bare, behind a header, cut off within a row, or as LZW packs them. By name only."""
+    out = b""
+    for _ in range(int(g.integers(1, 4))):
+        w, h, k = int(2 ** g.uniform(6.2, 10.5)), int(2 ** g.uniform(3, 8.5)), int(2 ** g.uniform(1, 6))
+        x, y = np.meshgrid(np.arange(w), np.arange(h))
+        rows = np.zeros((h, w), int) + int(g.integers(0, k))
+        for _ in range(int(g.integers(0, 60))):                      # areas and frames
+            a, b, c, d = int(g.integers(0, h)), int(g.integers(0, w)), int(g.integers(1, 60)), int(g.integers(1, 200))
+            rows[a:a + c, b:b + d] = g.integers(0, k)
+            if g.random() < 0.5: rows[a + 1:a + c - 1, b + 1:b + d - 1] = g.integers(0, k)
+        if g.random() < 0.6:                                         # letters: the same small drawings again and again
+            letters = g.integers(0, 2, (12, 9, 7)) * int(g.integers(0, k))
+            for _ in range(int(g.integers(1, 400))):
+                a, b = int(g.integers(0, max(1, h - 9))), int(g.integers(0, max(1, w - 7)))
+                part = rows[a:a + 9, b:b + 7]
+                part[:] = np.where(letters[int(g.integers(0, 12))][:part.shape[0], :part.shape[1]], int(g.integers(0, k)), part)
+        way = int(g.integers(0, 5))
+        if way == 0: rows = np.where((x + y) % int(g.integers(2, 9)) == 0, int(g.integers(0, k)), rows)       # lines aslant
+        elif way == 1: rows = np.where(g.random((h, w)) < g.choice([0.001, 0.03, 0.4]), g.integers(0, k, (h, w)), rows)
+        elif way == 2: rows = ((np.sin(x * g.uniform(0, 0.05)) + np.cos(y * g.uniform(0, 0.05)) + 2) / 4 * (k - 1)).astype(int)
+        elif way == 3: rows = np.where((x % 2 == y % 2), rows, int(g.integers(0, k)))                         # dots
+        names = g.permutation(int(g.choice([k, 64])))[:k] if g.random() < 0.7 else np.arange(k)
+        data = names[rows].astype(np.uint8).tobytes()
+        if g.random() < 0.3: data = data[:len(data) - int(g.integers(0, w))]
+        form = int(g.integers(0, 4))
+        if form == 0: out += g.bytes(int(g.integers(1, 200))) + data
+        elif form == 1: out += b",\0\0\0\0" + struct.pack("<HH", w, h) + b"\0" + lzw(data, 6, 255, 3837, False)
+        else: out += data
+    return out
+
+
 def colors(g, size: int) -> bytes:
     """Pictures whose pixels are few different words of 1, 3 or 4 bytes, in any order of the colors: bare, behind a header, or in rows as PNG has them, and those within a zip. Only by name, too."""
     out = b""
@@ -1479,6 +1890,118 @@ def colors(g, size: int) -> bytes:
     return out[:4 * MOST]
 
 
+def surfaces(g, size: int) -> bytes:
+    """Triangles by the numbers of their corners, and vectors of length 1, as files of shapes hold them: alone or in records, at any place, some of them spoiled."""
+    out = b""
+    while len(out) < size:
+        out += g.bytes(int(g.integers(0, 40))) if g.random() < 0.5 else words(g, int(g.integers(1, 3000))) if g.random() < 0.2 else b""
+        across, down = int(g.integers(2, 60)), int(g.integers(2, 90))
+        n, wide = across * down, int(g.choice([2, 4, 4]))
+        y, x = np.divmod(np.arange(n), across)
+        a = (y * across + x)[(x < across - 1) & (y < down - 1)]
+        flip = g.random(len(a)) < g.choice([0, 0.5])
+        t = np.where(flip[:, None], np.stack([a, a + 1, a + across + 1, a, a + across + 1, a + across], 1), np.stack([a, a + 1, a + across, a + across, a + 1, a + across + 1], 1)).reshape(-1, 3)
+        order = int(g.integers(0, 4))                                 # row by row, in strips, by chance, or with each triangle begun at another corner
+        if order == 1:
+            t = t[np.argsort(np.arange(len(t)) // int(g.integers(2, 80)) * 7919 % 1009, kind="stable")]
+        elif order == 2:
+            t = t[g.permutation(len(t))]
+        elif order == 3:
+            t = np.stack([t[np.arange(len(t)), (g.integers(0, 3, len(t)) + k) % 3] for k in range(3)], 1)
+        if g.random() < 0.8:                                          # counted as they are first named
+            used, first, where = np.unique(t.ravel(), return_index=True, return_inverse=True)
+            t = np.argsort(np.argsort(first))[where].reshape(-1, 3)
+        t = t + int(g.choice([0, 0, 0, 1, 5, 40000, 70000]))
+        if g.random() < 0.3:                                          # some of them have nothing to do with the others
+            bad = g.random(t.shape) < 0.01
+            t = np.where(bad, g.integers(0, 1 << 16, t.shape), t)
+        if g.random() < 0.3:
+            t = np.concatenate([t, t[:int(g.integers(1, len(t) + 1))]])
+        k = int(g.integers(2, 5))
+        v = g.normal(size=(n, k)) + (3 * np.sin(np.arange(n) / 9)[:, None] if g.random() < 0.6 else 0)
+        if g.random() < 0.3:
+            v = np.round(v * 2) / 2                                    # many along an axis, and some of length 0
+        v = (v / np.sqrt((v**2).sum(1))[:, None]).astype(["<f4", "<f4", "<f4", ">f4", "<f8"][int(g.integers(0, 5))])
+        if g.random() < 0.2:
+            v[g.random(v.shape) < 0.01] = g.choice([np.nan, np.inf, -np.inf, -0.0, 1e-42, 7.0])
+        place = np.stack([x, y, np.sin(x / 5) + np.cos(y / 7)], 1).astype("<f4") + g.normal(0, 0.01, (n, 3)).astype("<f4")
+        rows = [place.tobytes(), v.tobytes()]
+        if g.random() < 0.5:                                          # all that belongs to a corner in one record
+            left = np.frombuffer(g.bytes(n * (m := int(g.integers(0, 30)))), np.uint8).reshape(n, m) & int(g.choice([0, 3, 255]))
+            rows = [np.concatenate([left, *(np.frombuffer(q, np.uint8).reshape(n, -1) for q in rows)], 1).tobytes()]
+        named = np.frombuffer(t.astype(f"<u{wide}").tobytes(), np.uint8).reshape(len(t), -1)
+        if g.random() < 0.3:                                          # each with a 3 before it, or something behind
+            named = np.concatenate([np.full((len(t), 1), 3, np.uint8), named, *([g.integers(0, 4, (len(t), int(g.integers(1, 5)))).astype(np.uint8)] if g.random() < 0.5 else [])], 1)
+        rows.append(named.tobytes())
+        for i in g.permutation(len(rows)):
+            out += rows[int(i)]
+    return out[:4 * MOST]
+
+
+def stepped(g, size: int) -> bytes:
+    """Rows of numbers that differ from the last row's by one of a few steps, as measured values do: some with up to 20 digits, some around a power of ten or 0, some rows with other forms."""
+    n = int(g.choice([1, 2, 3, 6, 20, 90]))
+    points = [int(g.choice([0, 0, 2, 3, 6, 9, 17])) for _ in range(n)]
+    steps = [[int(x) for x in g.integers(-(10 ** int(g.integers(1, 8))), 10 ** int(g.integers(1, 8)), int(g.choice([1, 2, 4, 9, 15, 16, 30])))] for _ in range(n)]
+    order = [bool(g.integers(0, 2)) for _ in range(n)]                # some come one after the other, some by chance
+    start = [int(g.integers(1, 10)) * 10 ** int(g.integers(0, 20)) for _ in range(n)]
+    row, rare = list(start), float(g.choice([0, 0, 0.001, 0.05]))
+    gap, end = [b" ", b",", b"\t", b"   ", b";"][int(g.integers(0, 5))], [b"\n", b"\r\n", b" m\n"][int(g.integers(0, 3))]
+    width = int(g.choice([0, 0, 9, 22]))
+    out, length, i = [], 0, 0
+    while length < size:
+        cells = []
+        for k in range(n):
+            row[k] += steps[k][i % len(steps[k]) if order[k] else int(g.integers(0, len(steps[k])))]
+            if row[k] < 0 or row[k] >= 10 ** 20:
+                row[k] = start[k]
+            v, p = row[k], points[k]
+            if g.random() < rare:
+                p = int(g.integers(0, 19))
+            text = b"%d.%0*d" % (v // 10 ** p, p, v % 10 ** p) if p else b"%d" % v
+            if g.random() < rare:
+                text = [b"", b"-", b"n/a", b"0" * int(g.integers(1, 25)), b"1.2.3", b"-" + text, b"9" * int(g.integers(15, 22))][int(g.integers(0, 7))]
+            cells.append(text.rjust(width) if width else text)
+        out.append(gap.join(cells) + end)
+        length += len(out[-1])
+        i += 1
+    return b"".join(out)
+
+
+def counted(g, size: int) -> bytes:
+    """Lines whose numbers count, or stay near those of the last line or of the same line, each place in its own way: with zeros in front, without those at the end, with signs. Between them words, and
+    now and then something that isn't written as expected."""
+    n, one_line = int(g.choice([1, 2, 4, 7, 12, 70])), bool(g.random() < 0.15)
+    ways, forms = g.integers(0, 6, n), g.integers(0, 6, n)
+    steps = [int(x) for x in g.integers(1, 10 ** g.integers(1, 7, n))]
+    row = [int(x) for x in g.integers(0, 10 ** g.integers(1, 12, n))]
+    gaps = [[b" ", b",", b" #", b"-", b"\t", b":", b" x=", b"(", b", ", b"; "][int(g.integers(0, 10))] for _ in range(n)]
+    start, end = [b"", b"at ", b"#", b"-"][int(g.integers(0, 4))], b" " if one_line else [b"\n", b"\r\n", b" ok\n", b"\r"][int(g.integers(0, 4))]
+    rare, choices = float(g.choice([0, 0.001, 0.02])), [int(x) for x in g.integers(0, 10**6, 5)]
+    out, length = [], 0
+    while length < size:
+        cells = []
+        for k in range(n):
+            near = int(g.integers(-9, 10))
+            if ways[k] == 0: row[k] += steps[k]
+            elif ways[k] == 1: row[k] += near
+            elif ways[k] == 2: row[k] = row[k - 1] + near % 3 if k else row[k] + 1
+            elif ways[k] == 3: row[k] += steps[k] + near % 2
+            elif ways[k] == 4: row[k] = choices[near % 5]
+            else: row[k] = -row[k] + near
+            v = row[k]
+            if abs(v) > 10**15:
+                v = row[k] = 5
+            a, sign = abs(v), b"-" if v < 0 else b""
+            text = [b"%d" % a, b"%06d" % a, b"%d.%02d" % (a // 100, a % 100), (b"%d.%04d" % (a // 10**4, a % 10**4)).rstrip(b"0").rstrip(b"."), b"%02d.%d" % (a // 10, a % 10), b"%d" % a][int(forms[k])]
+            if g.random() < rare:
+                text = [b"", b"0", b"-0", b"-0.0", b"00", b"1.", b".5", b"1.2.3", b"9" * int(g.integers(15, 22)), b"-" + b"8" * 18 + b".5", b"7e5", b"\xff1", b"--4"][int(g.integers(0, 13))]
+            cells.append(sign + text)
+        out.append(start + b"".join(c + b for c, b in zip(cells, gaps[1:] + [b""])) + end)
+        length += len(out[-1])
+    return b"".join(out)
+
+
 def make(seed: int, number: int, kind: str = "") -> bytes:
     """Input `number` of a seed: of all kinds, or of one, whole and long enough for the paths that need 16 KB."""
     g = np.random.default_rng([seed, number])
@@ -1520,7 +2043,7 @@ def run(engine: str, count: int, seed: int, workers: int = 4, limit: int = 15, o
         def one(number: int) -> tuple[int, int, str]:
             file = Path(folder) / str(number)
             file.write_bytes(data := make(seed, number, kind))
-            why = fault(engine, file, limit, other, (2 + number % 8, 1 + number // 8 % 9) if kind == "long" else (1 + number % 5, 1 + number // 5 % 5) if kind == "copied" else (1, 1))
+            why = fault(engine, file, limit, other, (2 + number % 8, 1 + number // 8 % 9) if kind in ("long", "carried") else (1 + number % 5, 1 + number // 5 % 5) if kind == "copied" else (1, 1))
             file.unlink()
             return number, len(data), why
         with ThreadPoolExecutor(workers) as pool:

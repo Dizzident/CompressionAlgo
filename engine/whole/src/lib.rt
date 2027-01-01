@@ -7,6 +7,7 @@
 use blocks::{check_sum, four, number, Fault, Inside, Source};
 use copies::{folded, further, summed, Stretch, APART, EACH};
 use outline::{table, Block, Table};
+use std::thread;
 
 ghost { from Rattle.blocks.specs use before, byte_at };
 ghost { from Rattle.blocks.types use Unread };
@@ -93,24 +94,77 @@ pub fn layout<S: Source>(s: &S) -> Result<Table, Fault>
     }
 }
 
-/// What block b holds, if it is as long as the table says, and has its checksum.
-fn one<S: Source, I: Inside>(s: &S, inside: &I, b: Block) -> Result<Vec<u8>, Fault>
-    ensures ok { (v : List ℕ) → result ≡ Ok v → specs.held (I-Inside.gives inside.now) (S-Source.bytes s.now) b ≡ Some v }
-    ensures refused { (f : _) → result ≡ Err f → f ≢ Unread → specs.held (I-Inside.gives inside.now) (S-Source.bytes s.now) b ≡ None }
-    ensures unread { result ≡ Err Unread → S-Source.readable s.now ≡ false }
+/// What block b holds, whose bytes are `packed`, if it is as long as the table says, and has its checksum. It may take `jobs` threads.
+fn opened<I: Inside>(inside: &I, packed: &[u8], b: Block, jobs: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.opened (I-Inside.gives inside.now) packed.now b }
 {
-    let packed = match s.get(b.at, b.size as usize) {
-        Some(p) => p,
-        None => return Err(Fault::Unread),
-    };
-    let d = match inside.unpack(&packed, b.mib as u64 * 1048576) {
-        Some(d) => d,
-        None => return Err(Fault::Damaged),
-    };
+    let d = inside.unpack(packed, b.mib as u64 * 1048576, jobs)?;
     if d.len() as u64 != b.length || check_sum(&d) != b.sum {
-        return Err(Fault::Damaged);
+        return None;
     }
-    Ok(d)
+    Some(d)
+}
+
+/// The same for some blocks, the last one first. Each has a thread of its own, but the last one is unpacked on this one. And each may take `jobs` threads.
+fn side_by_side<I: Inside + Sync>(inside: &I, packed: &[Vec<u8>], blocks: &[Block], jobs: usize) -> Vec<Option<Vec<u8>>>
+    requires { length packed.now ≡ length blocks.now }
+    ensures { result ≡ specs.turned (I-Inside.gives inside.now) packed.now blocks.now }
+    total_if { (3 < this-call.lock_limit) × ((c x p m j : _) → (2 ≤ j → 2 < c.lock_limit) → I-Inside.unpack-total_if c x p m j) }
+    panics_only_if { ((c : _) × (x : _) × (p : _) × (m : _) × (j : _) × I-Inside.unpack-allows c x p m j panic) }
+{
+    if blocks.len() == 0 {
+        return Vec::new();
+    }
+    if blocks.len() == 1 {
+        let only = opened(inside, &packed[0], blocks[0], jobs);
+        return vec![only];
+    }
+    let (first, mut all) = thread::join(
+        move ||
+            requires { (0 < length blocks.now) × (length packed.now ≡ length blocks.now) }
+            ensures { specs.First (I-Inside.gives inside.now) packed.now blocks.now result }
+            total_if { (2 < this-call.lock_limit) × ((c x p m j : _) → (2 ≤ j → 2 < c.lock_limit) → I-Inside.unpack-total_if c x p m j) }
+            panics_only_if { ((c : _) × (x : _) × (p : _) × (m : _) × (j : _) × I-Inside.unpack-allows c x p m j panic) }
+        { opened(inside, &packed[0], blocks[0], jobs) },
+        move ||
+            requires { (0 < length blocks.now) × (length packed.now ≡ length blocks.now) }
+            ensures { result ≡ specs.turned (I-Inside.gives inside.now) (drop 1 packed.now) (drop 1 blocks.now) }
+            total_if { (3 < this-call.lock_limit) × ((c x p m j : _) → (2 ≤ j → 2 < c.lock_limit) → I-Inside.unpack-total_if c x p m j) }
+            panics_only_if { ((c : _) × (x : _) × (p : _) × (m : _) × (j : _) × I-Inside.unpack-allows c x p m j panic) }
+        { side_by_side(inside, &packed[1..], &blocks[1..], jobs) },
+    );
+    all.push(first);
+    all
+}
+
+/// The bytes of some blocks.
+fn read<S: Source>(s: &S, blocks: &[Block]) -> Option<Vec<Vec<u8>>>
+    ensures some { (v : _) → result ≡ Some v → v ≡ specs.insides (S-Source.bytes s.now) blocks.now }
+    ensures none { result ≡ None → S-Source.readable s.now ≡ false }
+{
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    'read: for b in blocks {
+        all.push(s.get(b.at, b.size as usize)?);
+    }
+    Some(all)
+}
+
+/// How many of these blocks are unpacked at once: as many as there are threads, if together they say that they take no more than `room` bytes, but one at least.
+fn at_once(blocks: &[Block], jobs: usize, room: u64) -> usize
+    requires { 0 < length blocks.now }
+    ensures { (1 ≤ result) × (result ≤ length blocks.now) }
+    ensures fits { specs.Fits jobs room (take result blocks.now) }
+{
+    let mut n: usize = 1;
+    let mut takes = blocks[0].mib as u64;
+    'at_once: while n < blocks.len() && n < jobs {
+        takes = takes.saturating_add(blocks[n].mib as u64);
+        if takes > room / 1048576 {
+            return n;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Writes `more` bytes again that stand `apart` before the end, 64 KB at a time. Returns their checksum.
@@ -207,29 +261,57 @@ pub fn copied(t: &Table) -> bool {
     false
 }
 
-/// Writes the file that was packed. If a block is damaged, those before it are written already: only `Ok` says that all is there.
-pub fn restore<S: Source, I: Inside, K: Sink>(s: &S, inside: &I, out: &mut K) -> Result<(), Halt>
+/// Writes what some blocks stand for, behind what those before them gave. Each may take `jobs` threads.
+fn some<S: Source, I: Inside + Sync, K: Sink>(s: &S, inside: &I, blocks: &[Block], jobs: usize, out: &mut K, base: u64) -> Result<(), Halt>
+    requires { base ≤ length (K-Sink.bytes out.old) }
+    ensures ok { result ≡ Ok tt → specs.each (I-Inside.gives inside.now) (S-Source.bytes s.now) blocks.now (drop base (K-Sink.bytes out.old)) ≡ Some (drop base (K-Sink.bytes out.new)) }
+    ensures behind { result ≡ Ok tt → (base ≤ length (K-Sink.bytes out.new)) × (take base (K-Sink.bytes out.new) ≡ take base (K-Sink.bytes out.old)) }
+    ensures refused { (f : _) → result ≡ Err (types.Refused f) → f ≢ Unread → specs.each (I-Inside.gives inside.now) (S-Source.bytes s.now) blocks.now (drop base (K-Sink.bytes out.old)) ≡ None }
+    ensures unread { result ≡ Err (types.Refused Unread) → S-Source.readable s.now ≡ false }
+    total_if { (3 < this-call.lock_limit) × ((c x p m j : _) → (2 ≤ j → 2 < c.lock_limit) → I-Inside.unpack-total_if c x p m j) × bounds-end }
+    panics_only_if { ((c : _) × (x : _) × (p : _) × (m : _) × (j : _) × I-Inside.unpack-allows c x p m j panic) ⊎ bounds-panic }
+{
+    let packed = match read(s, blocks) {
+        Some(p) => p,
+        None => return Err(Halt::Refused(Fault::Unread)),
+    };
+    let mut held = side_by_side(inside, &packed, blocks, jobs);
+    drop(packed);
+    for &b in blocks {
+        let l = match list(s, b) {
+            Ok(l) => l,
+            Err(f) => return Err(Halt::Refused(f)),
+        };
+        let d = match held.pop() {
+            Some(Some(d)) => d,
+            _ => return Err(Halt::Refused(Fault::Damaged)),
+        };
+        if let Err(h) = lay(out, base, b.span, &d, &l.some, l.sum) {
+            return Err(h);
+        }
+    }
+    Ok(())
+}
+
+/// Writes the file that was packed, on so many threads, which the blocks that are unpacked at once share. These may take `room` bytes together. If a block is damaged, those before it are written
+/// already: only `Ok` says that all is there.
+pub fn restore<S: Source, I: Inside + Sync, K: Sink>(s: &S, inside: &I, jobs: usize, room: u64, out: &mut K) -> Result<(), Halt>
     ensures ok { result ≡ Ok tt → before (K-Sink.bytes out.old) (specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now)) ≡ Some (K-Sink.bytes out.new) }
     ensures refused { (f : _) → result ≡ Err (types.Refused f) → f ≢ Unread → specs.restored (I-Inside.gives inside.now) (S-Source.bytes s.now) ≡ None }
     ensures unread { result ≡ Err (types.Refused Unread) → S-Source.readable s.now ≡ false }
+    total_if { (3 < this-call.lock_limit) × ((c x p m j : _) → (2 ≤ j → 2 < c.lock_limit) → I-Inside.unpack-total_if c x p m j) × bounds-end }
+    panics_only_if { ((c : _) × (x : _) × (p : _) × (m : _) × (j : _) × I-Inside.unpack-allows c x p m j panic) ⊎ bounds-panic }
 {
     let t = match layout(s) {
         Ok(t) => t,
         Err(f) => return Err(Halt::Refused(f)),
     };
     let base = out.len();
-    for &b in &t.blocks {
-        let l = match list(s, b) {
-            Ok(l) => l,
-            Err(f) => return Err(Halt::Refused(f)),
-        };
-        let d = match one(s, inside, b) {
-            Ok(d) => d,
-            Err(f) => return Err(Halt::Refused(f)),
-        };
-        if let Err(h) = lay(out, base, b.span, &d, &l.some, l.sum) {
-            return Err(h);
-        }
+    let mut k: usize = 0;
+    'restore: while k < t.blocks.len() {
+        let n = at_once(&t.blocks[k..], jobs, room);
+        some(s, inside, &t.blocks[k..k + n], jobs / n, out, base)?;
+        k += n;
     }
     Ok(())
 }

@@ -224,7 +224,7 @@ static inline void lp_turn(const float *in, int stride, vf *out) {
 // enough on both sides.
 static void lap_forward(const float *x, const int64_t *at, int t, const uint8_t *l, const uint8_t *r, vf *u) {
     int M = lp_m(t);
-    static __thread float fold[LPF][LP_LONG];
+    OWN2(float, fold, LPF, LP_LONG);
     for (int i = 0; i < LPF; i++) {
         const float *s = x + at[i] - M, *w = LAP->win[t][l[i] * 2 + r[i]];
         float *f = fold[i];
@@ -402,8 +402,7 @@ static int lap_follow(LapRing *g, const float *x, int64_t lo, int64_t hi, int64_
 // A long block centered in x[b .. b + LP_LONG), or -1. *sign is the best score seen.
 static int64_t lap_sync(const float *x, int64_t n, int64_t b, float *sign) {
     if (b < LP_LONG || b + 2 * LP_LONG > n) return -1;
-    static __thread vf u[LP_LONG];
-    static __thread float col[LP_LONG][LP_LONG];
+    OWN(vf, u, LP_LONG); OWN2(float, col, LP_LONG, LP_LONG);
     enum { SKIP = 3 };
     int zero[LP_LONG], hist[LP_LONG + 1] = {0};
     for (int o = 0; o < LP_LONG; o += LPF) {
@@ -756,7 +755,7 @@ static void lap_analyze(const int16_t *in, int64_t n, const LapBlk *blk, int cnt
     float *x = calloc(n + 2 * PAD, sizeof(float));
     for (int64_t i = 0; i < n; i++) x[i + PAD] = in[i];
     LapFit *f = aligned_alloc(64, (sizeof *f + 63) & ~63ull);
-    static __thread vf u[2][LP_LONG];
+    OWN2(vf, u, 2, LP_LONG);
     int held[2][LPF], nh[2] = {0, 0};
     int64_t *at = malloc(sizeof(int64_t) * (cnt + 1));
     at[0] = 0;
@@ -788,7 +787,7 @@ static void lap_analyze(const int16_t *in, int64_t n, const LapBlk *blk, int cnt
 // ---------------------------------------------------------------- the samples from the blocks
 // Adds up blocks: y[i] is sample i, for all that lie between the centers of two blocks.
 static void lap_synth(const LapBlk *blk, int cnt, const int16_t *q, const int16_t *lev, double *y, int64_t n) {
-    static __thread vd u[LP_LONG];
+    OWN(vd, u, LP_LONG);
     int held[2][LPD], nh[2] = {0, 0};
     int64_t *at = got(malloc(sizeof(int64_t) * (cnt + 1)));
     at[0] = 0;

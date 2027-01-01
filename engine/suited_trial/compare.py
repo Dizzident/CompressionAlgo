@@ -1,5 +1,5 @@
 """compare.py FROM TO COUNT: packs COUNT made-up pieces of data for each seed from FROM to TO by path 4, by last bytes, with engine/either and with prototype/fast. Both have to write the same,
-but for texts that are read from the start (way 0): there C may switch on ways to foretell that take a search, which this packer leaves out (see engine/switches). These are counted apart.
+but for texts (way 0, and way 5, from the end to the start): there C may switch on ways to foretell that take a search, which this packer leaves out (see engine/switches). These are counted apart.
 What Rattle writes has to come back in Rattle, and in C where C writes something else. Then it says how many others are different: none may be.
 The settings: see engine/pieces/pieces.py."""
 
@@ -52,8 +52,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 print(f"seed {seed}, case {k}, n {n}: way {suits} suits it in C, and {mine} here")
             if a != b:
                 at = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
-                texts += way == 0
-                if way:
+                texts += way % 5 == 0
+                if way % 5:
                     print(f"seed {seed}, case {k}, n {n}, way {way}, {jobs % 256} threads, {jobs // 256} MiB: {len(a)} bytes in C, {len(b)} here, the first difference at {at}")
                     other += 1
                 differ.append((d, b))

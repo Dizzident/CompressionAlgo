@@ -30,7 +30,6 @@ static int cu_apart(const uint8_t *in, int64_t n, int64_t *cut, int cuts) {
     return left;
 }
 
-static __thread int g_piece;                             // within a piece
 static void compress_pieces(const uint8_t *in, int64_t n, Buf *out, Plan *chosen) {
     const int64_t before = g_front;
     g_front = 0;

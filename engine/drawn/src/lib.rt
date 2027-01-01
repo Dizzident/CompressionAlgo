@@ -1,0 +1,726 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Blocks of drawings: `dw_block` of `prototype/fast/drawn.h`. A drawing is paper and ink, two levels with sharp edges between them, so its coarse waves foretell the
+//! fine ones. Turned back into the 64 points, those that are known give a blurred picture of the block. If each point is set to the level that it is nearer to, and
+//! this is turned into waves again, the finer ones are a good guess at those that are still to come. The coarser ones don't agree then, though they are known, so
+//! they are put back, and the points are set to two levels once more.
+//!
+//! All of it is done in whole numbers that wrap around. A point has 4096 steps to a step of brightness.
+
+use lists::{at16, at32, at8, put32, put_weight, weight, wrap};
+use mirror::Side;
+use scans::spot;
+use squares::{asked, five, four, has, kind, least, less, level, long, louder, mag, new, outer, rounded, vote, Plane, Predictor, Site, Spots, ZONE};
+
+ghost { use Rattle.mirror.specs as mirror };
+ghost { use Rattle.squares.specs as squares };
+
+// ---- the waves
+
+/// The cosine of k sixteenths of half a turn, times 4096.
+const HALF: [u16; 9] = [4096, 4017, 3784, 3406, 2896, 2276, 1567, 799, 0];
+
+/// Wave u at point x of eight in a row, times 4096.
+fn swing(u: usize, x: usize) -> i64
+    requires { (u < 8) × (x < 8) }
+    ensures value { result ≡ specs.swing u x }
+    ensures small { specs.Swings result }
+{
+    let a = (2 * x + 1) * u % 32;
+    let b = if a > 16 { 32 - a } else { a };
+    if u == 0 {
+        2896
+    } else if b > 8 {
+        -(at16(&HALF, 16 - b) as i64)
+    } else {
+        at16(&HALF, b) as i64
+    }
+}
+
+/// Wave i of a block at point j.
+fn wave(i: usize, j: usize) -> i16
+    requires { (i < 64) × (j < 64) }
+    ensures { result ≡ specs.wave i j }
+{
+    wrap(((swing(i % 8, j % 8) * swing(i / 8, j / 8) + 8192) >> 14) as i32)
+}
+
+/// All waves at all points.
+fn all_waves() -> Vec<i16>
+    ensures { result ≡ specs.all_waves }
+{
+    let mut l = Vec::new();
+    for n in 0..4096 {
+        l.push(wave(n / 64, n % 64));
+    }
+    l
+}
+
+/// What each two points have in common in the waves so far, and in wave i.
+fn more(l: &[u32], waves: &[i16], i: usize) -> Vec<u32>
+    requires { i < 64 }
+    ensures { result ≡ specs.more l.now waves.now i }
+{
+    let mut out = Vec::new();
+    for n in 0..4096 {
+        let v = weight(waves, i * 64 + n / 64) as i32 * weight(waves, i * 64 + n % 64) as i32;
+        out.push(at32(l, n).wrapping_add(v.cast_unsigned()));
+    }
+    out
+}
+
+/// Adds these, 2048 times.
+fn shares(out: &mut Vec<i16>, l: &[u32])
+    ensures { out.new ≡ out.old ++ specs.shares l.now }
+{
+    for n in 0..4096 {
+        out.push(wrap(at32(l, n).cast_signed() >> 13));
+    }
+}
+
+/// The waves, and what a single point becomes at all 64 if only the numbers before z are kept, by z and that point.
+#[derive(Drop)]
+pub struct Tables {
+    pub waves: Vec<i16>,
+    pub known: Vec<i16>,
+}
+
+pub fn tables() -> Tables
+    ensures { result ≡ specs.tables }
+{
+    let waves = all_waves();
+    let mut sums = vec![0u32; 4096];
+    let mut known = Vec::new();
+    for z in 0..64 {
+        shares(&mut known, &sums);
+        sums = more(&sums, &waves, spot(z));
+    }
+    Tables { waves, known }
+}
+
+pub fn no_tables() -> Tables
+    ensures { result ≡ specs.no_tables }
+{
+    Tables { waves: Vec::new(), known: Vec::new() }
+}
+
+// ---- the two levels of a block
+
+fn highest(t: &[u32; 64]) -> i32
+    ensures { result ≡ specs.highest 64 t.now }
+{
+    let mut m = at32(t, 0).cast_signed();
+    for j in 0..64 {
+        let v = at32(t, j).cast_signed();
+        if v > m {
+            m = v;
+        }
+    }
+    m
+}
+
+fn lowest(t: &[u32; 64]) -> i32
+    ensures { result ≡ specs.lowest 64 t.now }
+{
+    let mut m = at32(t, 0).cast_signed();
+    for j in 0..64 {
+        let v = at32(t, j).cast_signed();
+        if v < m {
+            m = v;
+        }
+    }
+    m
+}
+
+/// How many points are above the middle, the sum of these, and that of all.
+#[derive(Clone, Copy)]
+struct Sums {
+    above: u32,
+    up: u32,
+    all: u32,
+}
+
+fn sums(t: &[u32; 64], mid: i32) -> Sums
+    ensures { result ≡ specs.sums 64 t.now mid }
+{
+    let mut s = Sums { above: 0, up: 0, all: 0 };
+    for j in 0..64 {
+        let v = at32(t, j).cast_signed();
+        let part = (v >> 5).cast_unsigned();
+        if v > mid {
+            s.above = s.above.wrapping_add(1);
+            s.up = s.up.wrapping_add(part);
+        }
+        s.all = s.all.wrapping_add(part);
+    }
+    s
+}
+
+/// The mean of n points of which this is the sum.
+fn mean(sum: u32, n: u32) -> i32
+    ensures { result ≡ specs.mean sum n }
+{
+    if n > 0 { ((sum.cast_signed() as i64 / n as i64) as i32).cast_unsigned().wrapping_mul(32).cast_signed() } else { 0 }
+}
+
+/// a - b.
+#[inline(always)]
+fn minus(a: i32, b: i32) -> i32
+    ensures { result ≡ specs.minus a b }
+{
+    a.cast_unsigned().wrapping_sub(b.cast_unsigned()).cast_signed()
+}
+
+/// How far the points are from the level that each is nearer to, all together.
+fn apart(t: &[u32; 64], mid: i32, hi: i32, lo: i32) -> u32
+    ensures { result ≡ specs.apart 64 t.now mid hi lo }
+{
+    let mut s: u32 = 0;
+    for j in 0..64 {
+        let v = at32(t, j).cast_signed();
+        s = s.wrapping_add(minus(if v > mid { hi } else { lo }, v).unsigned_abs() / 64);
+    }
+    s
+}
+
+/// The two levels, which are the means of the points above and below the middle, how many are above, and how far the points are from their levels, in 64ths of
+/// the distance between the two.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub hi: i32,
+    pub lo: i32,
+    pub mid: i32,
+    pub above: u32,
+    pub between: i32,
+    pub off: u64,
+}
+
+fn look(t: &[u32; 64]) -> Look
+    ensures { result ≡ specs.look t.now }
+{
+    let mid = ((highest(t) as i64 + lowest(t) as i64) >> 1) as i32;
+    let s = sums(t, mid);
+    let hi = if s.above > 0 { mean(s.up, s.above) } else { mid };
+    let lo = mean(s.all.wrapping_sub(s.up), 64u32.saturating_sub(s.above)); // the lowest point is never above the middle
+    let between = minus(hi, lo);
+    let off = if between >= 4096 { apart(t, mid, hi, lo) as u64 * 64 / between.unsigned_abs() as u64 } else { 64 };
+    Look { hi, lo, mid, above: s.above, between, off }
+}
+
+// ---- points set to two levels
+
+/// Whether point j is above the middle, or if there are many such points, whether it isn't.
+#[inline(always)]
+fn side(t: &[u32; 64], j: usize, mid: i32, few: bool) -> bool
+    ensures { result ≡ specs.side t.now j mid few }
+{
+    let up = at32(t, j).cast_signed() > mid;
+    if few { up } else { !up }
+}
+
+fn marked(t: &[u32; 64], mid: i32, few: bool) -> [u32; 64]
+    ensures { result ≡ specs.marked 64 t.now mid few }
+{
+    let mut v = [0u32; 64];
+    for j in 0..64 {
+        v[j] = if side(t, j, mid, few) { 2048 } else { 0 };
+    }
+    v
+}
+
+/// Takes off what the known numbers say of one point.
+fn without(v: &mut [u32; 64], known: &[i16], at: usize)
+    requires { at < 2 ^ 60 }
+    ensures { v.new ≡ specs.without 64 v.old known.now at }
+{
+    for i in 0..64 {
+        v[i] = at32(v, i).wrapping_sub((weight(known, at + i) as i32).cast_unsigned());
+    }
+}
+
+fn drained(v: &mut [u32; 64], t: &[u32; 64], known: &[i16], z: usize, mid: i32, few: bool)
+    requires { z < 64 }
+    ensures { v.new ≡ specs.drained 64 v.old t.now known.now z mid few }
+{
+    for j in 0..64 {
+        if side(t, j, mid, few) {
+            without(v, known, (z * 64 + j) * 64);
+        }
+    }
+}
+
+fn moved(t: &[u32; 64], v: &[u32; 64], d: i32) -> [u32; 64]
+    ensures { result ≡ specs.moved 64 t.now v.now d }
+{
+    let mut to = [0u32; 64];
+    for j in 0..64 {
+        let by = (wrap(at32(v, j).cast_signed()) as i32).cast_unsigned().wrapping_mul(d.cast_unsigned());
+        to[j] = at32(t, j).wrapping_add((by.cast_signed() >> 3).cast_unsigned());
+    }
+    to
+}
+
+/// What the points would be if they were set to their two levels, but for the numbers before z, which are as they are. A single point is its share in the known
+/// numbers and the rest of it. Those of all 64 are 1 and 0, so either level's points will do, and the fewer are taken.
+fn again(t: &[u32; 64], known: &[i16], z: usize, l: &Look) -> [u32; 64]
+    requires { z < 64 }
+    ensures { result ≡ specs.again t.now known.now z l.now }
+{
+    let few = l.above <= 32;
+    let mut v = marked(t, l.mid, few);
+    drained(&mut v, t, known, z, l.mid, few);
+    let d = l.between >> 8;
+    moved(t, &v, if few { d } else { -d })
+}
+
+// ---- guesses at a number
+
+/// How much of wave i there is in the points above the middle.
+fn upper(t: &[u32; 64], mid: i32, waves: &[i16], i: usize) -> u32
+    requires { i < 64 }
+    ensures { result ≡ specs.upper 64 t.now mid waves.now i }
+{
+    let mut s: u32 = 0;
+    for j in 0..64 {
+        if at32(t, j).cast_signed() > mid {
+            s = s.wrapping_add((weight(waves, i * 64 + j) as i32).cast_unsigned());
+        }
+    }
+    s
+}
+
+/// The two levels that are usual in a picture.
+#[derive(Clone, Copy)]
+pub struct Levels {
+    pub hi: i32,
+    pub lo: i32,
+}
+
+/// How much of wave i there is in what lies beyond the usual levels.
+fn beyond(t: &[u32; 64], u: &Levels, waves: &[i16], i: usize) -> u32
+    requires { i < 64 }
+    ensures { result ≡ specs.beyond 64 t.now u.now waves.now i }
+{
+    let mut s: u32 = 0;
+    for j in 0..64 {
+        let v = at32(t, j).cast_signed();
+        let d = if v > u.hi { minus(u.hi, v) } else if v < u.lo { minus(u.lo, v) } else { 0 };
+        s = s.wrapping_add((d >> 6).cast_unsigned().wrapping_mul((weight(waves, i * 64 + j) as i32).cast_unsigned()));
+    }
+    s
+}
+
+/// Such a sum as a guess at a number, 128 times, in the steps to which it is rounded.
+fn say(sum: i64, inverse: u32) -> i32
+    ensures value { result ≡ specs.say sum inverse }
+    ensures small { squares.Limited result }
+{
+    let v = sum >> 17;
+    let v = if v < -536870912 { -536870912 } else if v > 536870912 { 536870912 } else { v as i32 };
+    rounded(v.cast_unsigned(), inverse)
+}
+
+/// What is known while the numbers of a block come, from the coarsest to the finest.
+#[derive(Drop)]
+pub struct Draft {
+    pub edges: Vec<u32>,
+    pub around: Vec<u32>, // how large the coarser ones around each place are, in rows of 10
+    pub seen: usize, // how many aren't 0
+    pub now: [u32; 64], // the points
+    pub t: [u32; 64], // as last looked at
+    pub t1: [u32; 64], // and set to two levels
+    pub own: Look, // which are these
+}
+
+/// Every second number a new look is taken.
+fn fresh(w: &mut Draft, known: &[i16], z: usize)
+    requires { z < 64 }
+    ensures { w.new ≡ specs.fresh w.old known.now z }
+{
+    if z % 2 > 0 {
+        w.t = w.now;
+        let l = look(&w.t);
+        w.t1 = again(&w.t, known, z, &l);
+        w.own = look(&w.t1);
+    }
+}
+
+/// The guesses with the block's own levels, with the usual ones, and by what lies beyond these.
+#[derive(Clone, Copy)]
+pub struct Guess {
+    pub own: i32,
+    pub usual: i32,
+    pub cut: i32,
+}
+
+fn guess(w: &Draft, u: &Levels, waves: &[i16], i: usize, inverse: u32) -> Guess
+    requires { i < 64 }
+    ensures value { result ≡ specs.guess w.now u.now waves.now i inverse }
+    ensures small { squares.Limited result.own × squares.Limited result.usual × squares.Limited result.cut }
+{
+    let mid = ((u.hi as i64 + u.lo as i64) >> 1) as i32;
+    Guess {
+        own: say(w.own.between as i64 * upper(&w.t1, w.own.mid, waves, i).cast_signed() as i64, inverse),
+        usual: say(minus(u.hi, u.lo) as i64 * upper(&w.t, mid, waves, i).cast_signed() as i64, inverse),
+        cut: say(beyond(&w.t, u, waves, i).cast_signed() as i64 * 64, inverse),
+    }
+}
+
+// ---- where the counters are
+
+// Of a number's size, for each of the two kinds of colors, 3 parts of the size and 4 questions: by the numbers around it in the block, by where the last one is, by
+// the guesses, by the usual guess at each place, and by the own guess with the two numbers before.
+const TAIL: usize = 18432;
+const OWN: usize = 30720;
+const USUAL: usize = 44544;
+const CUT: usize = 58368;
+const PLACE: usize = 79104;
+const BESIDE: usize = 97536;
+const S_OWN: usize = 125184; // signs
+const S_USUAL: usize = 127488;
+const S_CUT: usize = 129792;
+const S_ALL: usize = 130080;
+const S_EDGE: usize = 136224;
+const S_SIZE: usize = 136512;
+const LOW: usize = 139968; // lower bits
+const L_OWN: usize = 146112;
+const L_USUAL: usize = 155328;
+const L_CUT: usize = 164544;
+const COUNTERS: usize = 173760;
+
+const W_LOW: usize = 6144;
+const W_SIGN: usize = 6336;
+const WEIGHTS: usize = 6432;
+
+/// How far the points are from their levels, in 8 classes.
+const FAR: [u8; 24] = [0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 7];
+
+/// The level of a guess.
+#[inline(always)]
+fn strong(e: i32) -> usize
+    requires { squares.Limited e }
+    ensures value { result ≡ specs.strong e }
+    ensures small { result < 12 }
+{
+    level((e.unsigned_abs() + 32) / 64)
+}
+
+/// What foretells the size and the sign of a number.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub own: usize,
+    pub usual: usize,
+    pub cut: usize,
+    pub around: usize,
+    pub far: usize,
+    pub two: usize,
+    pub zone: usize,
+    pub set: usize,
+}
+
+fn view(x: &[i16], q: &Site, w: &Draft, g: &Guess, i: usize) -> View
+    requires { squares.Placed q.now × (i < 64) × squares.Limited g.now.own × squares.Limited g.now.usual × squares.Limited g.now.cut }
+    ensures value { result ≡ specs.view x.now q.now w.now g.now i }
+    ensures small { specs.Viewed result }
+{
+    let before = if i % 8 > 0 { least(mag(x, q.here + i - 1) as usize, 3) } else { 0 };
+    let above = if i >= 8 { least(mag(x, q.here + i - 8) as usize, 3) } else { 0 };
+    let zone = at8(&ZONE, i) as usize % 6;
+    View {
+        own: strong(g.own),
+        usual: strong(g.usual),
+        cut: strong(g.cut),
+        around: level(at32(&w.around, i / 8 * 10 + i % 8 + 22)),
+        far: at8(&FAR, least(w.own.off as usize, 23)) as usize % 8,
+        two: before * 4 + above,
+        zone,
+        set: zone + 8 * if w.seen < 1 { 0 } else if w.seen < 4 { 1 } else if w.seen < 12 { 2 } else { 3 },
+    }
+}
+
+/// The counters for a part of the size.
+#[inline(always)]
+fn spots(v: &View, k: usize, i: usize, z: usize, past: usize, part: usize) -> Spots
+    requires { specs.Viewed v.now × (k < 2) × (i < 64) × (z < 64) × (past < 64) × (part < 3) }
+    ensures value { result ≡ specs.spots v.now k i z past part }
+    ensures small { squares.Near result }
+{
+    let r = (k * 6 + v.zone) * 3 + part;
+    let at = ((k * 64 + i) * 3 + part) * 12;
+    Spots {
+        a: BESIDE + ((r * 12 + v.own) * 16 + v.two) * 4,
+        b: (at + v.around) * 4,
+        c: TAIL + (((k * 8 + z / 8) * 3 + part) * 64 + past) * 4,
+        d: OWN + ((r * 12 + v.own) * 8 + v.far) * 4,
+        e: USUAL + ((r * 12 + v.usual) * 8 + v.far) * 4,
+        f: CUT + ((r * 12 + v.cut) * 12 + v.around) * 4,
+        g: PLACE + (at + v.usual) * 4,
+        many: 7,
+    }
+}
+
+/// How large a number is: how many bits it has, up to 12. The last one isn't 0, so for it `least` is 1.
+fn amount<S: Side>(s: &mut S, m: &mut Predictor, v: &View, k: usize, i: usize, z: usize, past: usize, least: usize, want: usize) -> usize
+    requires { specs.Viewed v.now × (k < 2) × (i < 64) × (z < 64) × (past < 64) × (least ≤ 1) }
+    ensures read { mirror.Goes S-Side.writes (specs.amount v.now k i z past least m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures small { result ≤ 12 }
+{
+    let g = asked(s, m, &spots(v, k, i, z, past, 0), least, (k * 32 + v.set) * 96, want);
+    if g < 4 {
+        return g;
+    }
+    let g = asked(s, m, &spots(v, k, i, z, past, 1), 0, (k * 32 + v.set) * 96 + 32, want.saturating_sub(4));
+    if g < 4 {
+        return 4 + g;
+    }
+    8 + asked(s, m, &spots(v, k, i, z, past, 2), 0, (k * 32 + v.set) * 96 + 64, want.saturating_sub(8))
+}
+
+// ---- the sign
+
+/// A level with a sign.
+#[inline(always)]
+fn leaning(l: usize, e: i32) -> usize
+    requires { l < 12 }
+    ensures value { result ≡ specs.leaning l e }
+    ensures small { result < 24 }
+{
+    2 * l + if e < 0 { 1 } else { 0 }
+}
+
+/// The same, with fewer levels.
+#[inline(always)]
+fn half(l: usize, e: i32) -> usize
+    ensures value { result ≡ specs.half l e }
+    ensures small { result < 8 }
+{
+    (if l < 2 { 0 } else if l < 5 { 1 } else if l < 8 { 2 } else { 3 }) * 2 + if e < 0 { 1 } else { 0 }
+}
+
+/// What the edge asks for at place i, if it is at one.
+fn asks(p: &Plane, edges: &[u32], i: usize) -> i32
+    requires { i < 64 }
+    ensures value { result ≡ specs.asks p.now edges.now i }
+    ensures small { squares.Limited result }
+{
+    if outer(i) { rounded(at32(edges, if i < 8 { i } else { 8 + i / 8 }), at32(&p.inverse, i)) } else { 0 }
+}
+
+/// The counters for the sign of a number of g bits.
+fn signs(v: &View, g: &Guess, k: usize, i: usize, bits: usize, e: i32) -> Spots
+    requires { specs.Viewed v.now × (k < 2) × (i < 64) × squares.Limited e }
+    ensures value { result ≡ specs.signs v.now g.now k i bits e }
+    ensures small { squares.Near result }
+{
+    let r = k * 6 + v.zone;
+    five(
+        S_OWN + (r * 8 + v.far) * 24 + leaning(v.own, g.own),
+        S_USUAL + (r * 8 + v.far) * 24 + leaning(v.usual, g.usual),
+        S_CUT + r * 24 + leaning(v.cut, g.cut),
+        S_ALL + r * 512 + half(v.own, g.own) * 64 + half(v.usual, g.usual) * 8 + half(v.cut, g.cut),
+        if outer(i) { S_EDGE + r * 24 + leaning(strong(e), e) } else { S_SIZE + (r * 12 + least(bits, 11)) * 24 + leaning(v.own, g.own) },
+    )
+}
+
+// ---- the lower bits
+
+/// What is known of a number's lower bits. The guesses have the sign that the number has.
+#[derive(Clone, Copy)]
+pub struct Lower {
+    pub k: usize,
+    pub i: usize,
+    pub zone: usize,
+    pub g: usize, // how many bits it has
+    pub own: i32,
+    pub usual: i32,
+    pub cut: i32,
+}
+
+/// Where a guess lies, seen from the middle of what is still possible, in quarters of what the next bit decides. The number begins as r, and b more bits come.
+#[inline(always)]
+fn there(v: i32, r: u32, b: usize) -> usize
+    requires { (r < 65536) × (b < 16) }
+    ensures value { result ≡ specs.there v r b }
+    ensures small { result < 16 }
+{
+    let middle = (2 * r as u64 + 1) * 64 * (1u64 << b);
+    let d = (v as i64 - middle as i64) >> (b + 4);
+    if d < -8 { 0 } else if d > 7 { 15 } else { (d + 8) as usize }
+}
+
+/// One more bit of a number that begins as r. The first four after the leading one are foretold; the others are as good as noise.
+fn lower_bit<S: Side>(s: &mut S, m: &mut Predictor, l: &Lower, r: u32, b: usize, want: bool) -> bool
+    requires { specs.Lowers l.now × (0 < b) × (b < l.now.g) × (r < 65536) }
+    ensures { mirror.Goes S-Side.writes (specs.lower_bit l.now r b m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let nth = l.g - 1 - b;
+    if nth > 3 {
+        return s.bit(2048, want);
+    }
+    let few = least(l.g, 11);
+    let row = (((l.k * 6 + l.zone) * 12 + few) * 4 + nth) * 16;
+    let to = four(LOW + ((l.k * 64 + l.i) * 12 + few) * 4 + nth, L_OWN + row + there(l.own, r, b), L_USUAL + row + there(l.usual, r, b), L_CUT + row + there(l.cut, r, b));
+    vote(s, m, &to, 0, W_LOW + (l.k * 12 + few) * 8, false, want)
+}
+
+/// The number, without its sign.
+fn lower<S: Side>(s: &mut S, m: &mut Predictor, l: &Lower, want: u32) -> u32
+    requires { specs.Lowers l.now }
+    ensures read { mirror.Goes S-Side.writes (specs.lower (l.now.g - 1) l.now 1 m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures small { result < 65536 }
+{
+    let mut r: u32 = 1;
+    let mut b = l.g;
+    while b > 1 {
+        b -= 1;
+        r = r % 32768 * 2 + if lower_bit(s, m, l, r, b, has(want, b as u32 - 1)) { 1 } else { 0 };
+    }
+    r
+}
+
+// ---- a block
+
+/// Adds so much of wave i to the points.
+fn added(now: &mut [u32; 64], waves: &[i16], i: usize, by: u32)
+    requires { i < 64 }
+    ensures { now.new ≡ specs.added 64 now.old waves.now i by }
+{
+    for j in 0..64 {
+        now[j] = at32(now, j).wrapping_add(by.wrapping_mul((weight(waves, i * 64 + j) as i32).cast_unsigned()));
+    }
+}
+
+/// What the number y at place i says of those that come after it. Its size is r.
+fn heard(w: &mut Draft, waves: &[i16], i: usize, r: u32, y: i16, step: u8)
+    requires { i < 64 }
+    ensures { w.new ≡ specs.heard w.old waves.now i r y step }
+{
+    let c = i / 8 * 10 + i % 8 + 22;
+    louder(&mut w.around, c + 1, r.wrapping_mul(2));
+    louder(&mut w.around, c + 10, r.wrapping_mul(2));
+    louder(&mut w.around, c + 11, r);
+    louder(&mut w.around, c + 2, r);
+    louder(&mut w.around, c + 20, r);
+    let by = (y as i32 * step as i32).cast_unsigned();
+    if i >= 8 {
+        less(&mut w.edges, i % 8, by.wrapping_mul(181)); // 181 is 128 times the square root of 2
+    }
+    if i % 8 > 0 {
+        less(&mut w.edges, 8 + i / 8, by.wrapping_mul(181));
+    }
+    added(&mut w.now, waves, i, by);
+    w.seen = least(w.seen, 63) + 1;
+}
+
+/// The sign and the size of a number that isn't 0.
+fn not_zero<S: Side>(s: &mut S, m: &mut Predictor, v: &View, g: &Guess, k: usize, i: usize, bits: usize, e: i32, wish: i16) -> i16
+    requires { specs.Viewed v.now × (k < 2) × (i < 64) × (bits ≤ 12) × squares.Limited e × squares.Limited g.now.own × squares.Limited g.now.usual × squares.Limited g.now.cut }
+    ensures { mirror.Goes S-Side.writes (specs.not_zero v.now g.now k i bits e m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let to = signs(v, g, k, i, bits, e);
+    let minus = vote(s, m, &to, 0, W_SIGN + (k * 6 + v.zone) * 8, false, wish < 0);
+    let l = Lower {
+        k,
+        i,
+        zone: v.zone,
+        g: bits,
+        own: if minus { -g.own } else { g.own },
+        usual: if minus { -g.usual } else { g.usual },
+        cut: if minus { -g.cut } else { g.cut },
+    };
+    let r = lower(s, m, &l, (wish as i32).unsigned_abs()) as i32;
+    wrap(if minus { -r } else { r })
+}
+
+/// Number z of a block, whose last one is number `past`.
+fn one<S: Side>(s: &mut S, m: &mut Predictor, p: &mut Plane, t: &Tables, u: &Levels, q: &Site, w: &mut Draft, z: usize, past: usize, wish: i16)
+    requires { squares.Placed q.now × (z ≤ past) × (past < 64) }
+    ensures read { mirror.Goes S-Side.writes (specs.one t.now u.now q.now z past (m.old, p.old, w.old)) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, p.new, w.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x } }
+{
+    let i = spot(z);
+    let k = kind(p);
+    fresh(w, &t.known, z);
+    let g = guess(w, u, &t.waves, i, at32(&p.inverse, i));
+    let v = view(&p.x, q, w, &g, i);
+    let bits = amount(s, m, &v, k, i, z, past, if z == past { 1 } else { 0 }, long(wish as i32));
+    if bits == 0 {
+        return;
+    }
+    let e = asks(p, &w.edges, i);
+    let y = not_zero(s, m, &v, &g, k, i, bits, e, wish);
+    put_weight(&mut p.x, q.here + i, y);
+    heard(w, &t.waves, i, (y as i32).unsigned_abs(), y, at8(&p.step, i));
+}
+
+/// What learns from the blocks of a drawing, and the two levels that are usual here, by color.
+#[derive(Drop)]
+pub struct Drawn {
+    pub m: Predictor,
+    pub hi: Vec<u32>,
+    pub lo: Vec<u32>,
+}
+
+pub fn drawn() -> Drawn
+    ensures { result ≡ specs.drawn }
+{
+    Drawn { m: new(COUNTERS, WEIGHTS), hi: vec![520192u32; 3], lo: vec![4294443008u32; 3] } // 127 and -128 steps of brightness
+}
+
+pub fn not_drawn() -> Drawn
+    ensures { result ≡ specs.not_drawn }
+{
+    Drawn { m: Predictor { c: Vec::new(), w: Vec::new() }, hi: Vec::new(), lo: Vec::new() }
+}
+
+/// Brings a usual level nearer to that of a block.
+fn nearer(l: &mut Vec<u32>, i: usize, to: i32)
+    ensures { l.new ≡ specs.nearer l.old i to }
+{
+    let was = at32(l, i);
+    let by = minus(to, was.cast_signed()) / 8;
+    put32(l, i, was.wrapping_add(by.cast_unsigned()));
+}
+
+/// If the block was paper and ink, its levels count for the next ones.
+fn settled(d: &mut Drawn, color: usize, now: &[u32; 64])
+    ensures { d.new ≡ specs.settled d.old color now.now }
+{
+    let l = look(now);
+    if l.between > 122880 && l.off < 17 {
+        nearer(&mut d.hi, color, l.hi);
+        nearer(&mut d.lo, color, l.lo);
+    }
+}
+
+/// What is known before the second number of a block. The first is known.
+fn begin(p: &Plane, t: &Tables, q: &Site, edges: Vec<u32>) -> Draft
+    ensures { result ≡ specs.begin p.now t.now q.now edges }
+{
+    let by = (weight(&p.x, q.here) as i32 * at8(&p.step, 0) as i32).cast_unsigned().wrapping_mul((weight(&t.waves, 0) as i32).cast_unsigned());
+    Draft {
+        edges,
+        around: vec![0u32; 120],
+        seen: 0,
+        now: [by; 64],
+        t: [0u32; 64],
+        t1: [0u32; 64],
+        own: Look { hi: 0, lo: 0, mid: 0, above: 0, between: 0, off: 0 },
+    }
+}
+
+/// The numbers of a block but the first, which is known, from number 1 to number `past`. `want` has those that a packer wants, laid out as in p. For a reader it is
+/// empty.
+pub fn block<S: Side>(s: &mut S, d: &mut Drawn, p: &mut Plane, t: &Tables, q: &Site, edges: Vec<u32>, past: usize, want: &[i16])
+    requires { squares.Placed q.now × (past < 64) }
+    ensures read { mirror.Goes S-Side.writes (specs.block t.now q.now edges past (d.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (d.new, p.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x } }
+{
+    let u = Levels { hi: at32(&d.hi, p.color).cast_signed(), lo: at32(&d.lo, p.color).cast_signed() };
+    let mut w = begin(p, t, q, edges);
+    for n in 0..past {
+        one(s, &mut d.m, p, t, &u, q, &mut w, n + 1, past, weight(want, q.here + spot(n + 1)));
+    }
+    settled(d, p.color, &w.now);
+}

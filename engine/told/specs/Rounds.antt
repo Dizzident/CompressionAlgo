@@ -1,0 +1,179 @@
+-- That a step of all parts, taken in any order or at once, is what they come to one after the other. `Runs` is about the latter, and so is the round trip in `Writing`.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mirror.specs use Goes, ends
+from Rattle.told.specs use Known, Moved, Runs, Stand, State, gained, has, paced, put_in, row, rows, seen_by, shows, step
+from RattleGenerated.Prelude use Some, inl, inr, ◌⊎◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length, length-append, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- one run after another
+
+pub runs-on : {w : Bool} (bounds : List ℕ) (l k : List (ℕ × ℕ)) (a m b : State) → Runs w bounds l a m → Runs w bounds k m b → Runs w bounds (l ++ k) a b
+runs-on {w} bounds [] k a m b one two = subst (λ (a : State). Runs w bounds k a b) (sym one) two
+runs-on bounds (t ∷ l) k a m b one two = (one.0, one.1, runs-on bounds l k one.0 m b one.2 two)
+
+-- ---- a round
+
+at-end : {A : Type 0} (l r : List A) (x : A) → get_elem? (l ++ x ∷ r) (length l) ≡ Some x
+at-end [] r x = refl
+at-end (y ∷ l) r x = at-end l r x
+
+set-end : {A : Type 0} (l r : List A) (x y : A) → set (l ++ x ∷ r) (length l) y ≡ l ++ y ∷ r
+set-end [] r x y = refl
+set-end (z ∷ l) r x y = ap (λ l. z ∷ l) (set-end l r x y)
+
+one-more : {A : Type 0} (l r : List A) (x : A) → l ++ x ∷ r ≡ (l ++ [ x ]) ++ r
+one-more l r x = sym (append_assoc l [ x ] r)
+
+row-next : (b : List ℕ) (from k j : ℕ) → row b from (suc k) j ≡ cond (has b from j) [ (j, from) ] [] ++ row b from k (j + 1)
+unfolding row
+row-next b from k j = refl
+
+row-none : (b : List ℕ) (from j : ℕ) → row b from 0 j ≡ []
+unfolding row
+row-none b from j = refl
+
+gained-next : (b : List ℕ) (from j : ℕ) (p : Stand) (l : List Stand) (all : List ℕ) →
+    gained b from j (p ∷ l) all ≡ gained b from (j + 1) l (cond (has b from j) (put_in b (j + 1) from p.part.out all) all)
+unfolding gained
+gained-next b from j p l all = refl
+
+gained-none : (b : List ℕ) (from j : ℕ) (all : List ℕ) → gained b from j [] all ≡ all
+unfolding gained
+gained-none b from j all = refl
+
+steps : {w : Bool} (b : List ℕ) (j from : ℕ) (old : List ℕ) (s : Known) (p q : Stand) → seen_by from s ≡ old → Goes w (paced b (j + 1) from old p.part) p.spot q.spot q.part →
+    Goes w (step b (j + 1) from s p.part) p.spot q.spot (q.part, record { at = from; before = old; all = put_in b (j + 1) from q.part.out s.all })
+unfolding step
+steps {w} b j from old s p q sees h =
+    ends {f = shows b (j + 1) from s} (subst (λ o. Goes w (paced b (j + 1) from o p.part) p.spot q.spot q.part) (sym sees) h)
+      (ap (λ o. (q.part, record { at = from; before = o; all = put_in b (j + 1) from q.part.out s.all })) sees)
+
+-- What they know after a round, which still says what there was before it.
+abbrev pub After : List ℕ → ℕ → List ℕ → Known → List ℕ → Known → Type 0
+After b from old s all t = (t.all ≡ all) × (seen_by from t ≡ old) × ((t.at ≡ from) ⊎ (t ≡ s))
+
+pub round-runs : {w : Bool} (b : List ℕ) (from : ℕ) (old : List ℕ) (front l m : List Stand) (s : Known) → seen_by from s ≡ old → Moved w b from old (length front) l m →
+    (t : Known) × After b from old s (gained b from (length front) m s.all) t × Runs w b (row b from (length l) (length front)) (front ++ l, s) (front ++ m, t)
+round-runs {w} b from old front [] [] s sees moved =
+    (s, (sym (gained-none b from (length front) s.all), sees, inr refl), subst (λ r. Runs w b r (front ++ [], s) (front ++ [], s)) (sym (row-none b from (length front))) refl)
+round-runs b from old front [] (q ∷ m) s sees moved = absurd moved
+round-runs b from old front (p ∷ l) [] s sees moved = absurd moved
+round-runs {w} b from old front (p ∷ l) (q ∷ m) s sees moved =
+    go (round-runs {w = w} b from old front' l m s' sees' others) (round-runs {w = w} b from old front' l m s sees others) (has b from j) refl
+  where
+    j : ℕ
+    j = length front
+    front' : List Stand
+    front' = front ++ [ q ]
+    longer : length front' ≡ j + 1
+    longer = length-append front [ q ]
+    others : Moved w b from old (length front') l m
+    others = subst (λ j. Moved w b from old j l m) (sym longer) moved.1
+    Want : List (ℕ × ℕ) → List ℕ → Type 0
+    Want r all = (t : Known) × After b from old s all t × Runs w b r (front ++ p ∷ l, s) (front ++ q ∷ m, t)
+    s' : Known
+    s' = record { at = from; before = old; all = put_in b (j + 1) from q.part.out s.all }
+    sees' : seen_by from s' ≡ old
+    sees' = ap (λ c. cond c old (put_in b (j + 1) from q.part.out s.all)) ((eqb-eq-true_iff from from).1 refl)
+    want : (c : Bool) → has b from j ≡ c → Want (cond c [ (j, from) ] [] ++ row b from (length l) (j + 1)) (gained b from (j + 1) m (cond c (put_in b (j + 1) from q.part.out s.all) s.all)) →
+        Want (row b from (length (p ∷ l)) j) (gained b from j (q ∷ m) s.all)
+    want c e h =
+        subst (λ r. Want r (gained b from j (q ∷ m) s.all)) (ap (λ c. cond c [ (j, from) ] [] ++ row b from (length l) (j + 1)) (sym e) ∙ sym (row-next b from (length l) j))
+          (subst (λ all. Want (cond c [ (j, from) ] [] ++ row b from (length l) (j + 1)) all)
+            (ap (λ c. gained b from (j + 1) m (cond c (put_in b (j + 1) from q.part.out s.all) s.all)) (sym e) ∙ sym (gained-next b from j q m s.all)) h)
+    Rest : Known → Type 0
+    Rest s = (t : Known) × After b from old s (gained b from (length front') m s.all) t × Runs w b (row b from (length l) (length front')) (front' ++ l, s) (front' ++ m, t)
+    go : Rest s' → Rest s → (c : Bool) → has b from j ≡ c → Want (row b from (length (p ∷ l)) j) (gained b from j (q ∷ m) s.all)
+    go i other true e =
+        let t = i.0 in
+        let stepped : Goes w (step b (j + 1) from s p.part) p.spot q.spot (q.part, s') = steps b j from old s p q sees (moved.0.0 e) in
+        let turned : (p' : Stand) × (q' : Stand) × (get_elem? (front ++ p ∷ l) j ≡ Some p') × Goes w (step b (j + 1) from s p'.part) p'.spot q'.spot (q'.part, s') × (front' ++ l ≡ set (front ++ p ∷ l) j q') =
+              (p, q, at-end front l p, stepped, sym (one-more front l q) ∙ sym (set-end front l p q)) in
+        let rest : Runs w b (row b from (length l) (j + 1)) (front' ++ l, s') (front ++ q ∷ m, t) =
+              subst (λ (a : List Stand). Runs w b (row b from (length l) (j + 1)) (front' ++ l, s') (a, t)) (sym (one-more front m q))
+                (subst (λ j. Runs w b (row b from (length l) j) (front' ++ l, s') (front' ++ m, t)) longer i.2) in
+        let there : t.at ≡ from = elim i.1.2 [ inl e ↦ e | inr e ↦ ap (λ (t : Known). t.at) e ] in
+        want true e (t, (i.1.0 ∙ ap (λ j. gained b from j m s'.all) longer, i.1.1, inl there), ((front' ++ l, s'), turned, rest))
+    go other i false e =
+        let t = i.0 in
+        let same : q ≡ p = moved.0.1 e in
+        let begins : front' ++ l ≡ front ++ p ∷ l = sym (one-more front l q) ∙ ap (λ (x : Stand). front ++ x ∷ l) same in
+        want false e
+          ( t, (i.1.0 ∙ ap (λ j. gained b from j m s.all) longer, i.1.1, i.1.2)
+          , subst (λ (a : List Stand). Runs w b (row b from (length l) (j + 1)) (a, s) (front ++ q ∷ m, t)) begins
+              (subst (λ (a : List Stand). Runs w b (row b from (length l) (j + 1)) (front' ++ l, s) (a, t)) (sym (one-more front m q))
+                (subst (λ j. Runs w b (row b from (length l) j) (front' ++ l, s) (front' ++ m, t)) longer i.2)) )
+
+-- ---- all rounds
+
+rows-next : (b : List ℕ) (parts k r : ℕ) → rows b parts (suc k) r ≡ row b (r * 4096) parts 0 ++ rows b parts k (r + 1)
+unfolding rows
+rows-next b parts k r = refl
+
+rows-none : (b : List ℕ) (parts r : ℕ) → rows b parts 0 r ≡ []
+unfolding rows
+rows-none b parts r = refl
+
+-- That each step from round r on sees all that is there.
+abbrev pub Settled : ℕ → Known → Type 0
+Settled r s = (from : ℕ) → r * 4096 ≤ from → seen_by from s ≡ s.all
+
+pub settled-first : (all : List ℕ) → Settled 0 (record { at = 0; before = all; all = all })
+settled-first all from le = go (eqb 0 from)
+  where
+    go : (c : Bool) → cond c all all ≡ all
+    go true = refl
+    go false = refl
+
+-- That the rounds from r on are all that is missing.
+abbrev pub Missing : Bool → List ℕ → ℕ → ℕ → State → ℕ → List Stand → Known → Type 0
+Missing w b c rounds a r l s = (z : State) → Runs w b (rows b c (rounds - r) r) (l, s) z → Runs w b (rows b c rounds 0) a z
+
+pub one-round : {w : Bool} (b : List ℕ) (c rounds r : ℕ) (a : State) (l m : List Stand) (s : Known) → r < rounds → length l ≡ c → Settled r s → Missing w b c rounds a r l s →
+    Moved w b (r * 4096) s.all 0 l m → (t : Known) × (t.all ≡ gained b (r * 4096) 0 m s.all) × Settled (r + 1) t × Missing w b c rounds a (r + 1) m t
+one-round {w} b c rounds r a l m s more long settled missing moved =
+    (t, i.1.0, after, rest)
+  where
+    from : ℕ
+    from = r * 4096
+    i : (t : Known) × After b from s.all s (gained b from 0 m s.all) t × Runs w b (row b from (length l) 0) (l, s) (m, t)
+    i = round-runs {w = w} b from s.all [] l m s (settled from omega) moved
+    t : Known
+    t = i.0
+    after : Settled (r + 1) t
+    after from' le =
+        elim i.1.2 [
+          | inl e ↦ ap (λ c. cond c t.before t.all) ((eqb-eq-false_iff t.at from').1 (λ same. absurd (omega (e, same, le))))
+          | inr e ↦ ap (seen_by from') e ∙ settled from' (omega le) ∙ ap (λ (s : Known). s.all) (sym e)
+        ]
+    rest : Missing w b c rounds a (r + 1) m t
+    rest z runs =
+        let one : Runs w b (row b from c 0) (l, s) (m, t) = subst (λ c. Runs w b (row b from c 0) (l, s) (m, t)) long i.2 in
+        let both = runs-on b (row b from c 0) (rows b c (rounds - (r + 1)) (r + 1)) (l, s) (m, t) z one runs in
+        let is : row b from c 0 ++ rows b c (rounds - (r + 1)) (r + 1) ≡ rows b c (rounds - r) r =
+              sym (rows-next b c (rounds - (r + 1)) r) ∙ ap (λ k. rows b c k r) (let e : suc (rounds - (r + 1)) ≡ rounds - r = omega more in e) in
+        missing z (subst (λ p. Runs w b p (l, s) z) is both)
+
+pub no-round : {w : Bool} (b : List ℕ) (c rounds r : ℕ) (a : State) (l : List Stand) (s : Known) → rounds ≤ r → Missing w b c rounds a r l s → Runs w b (rows b c rounds 0) a (l, s)
+no-round {w} b c rounds r a l s none missing =
+    let e : [] ≡ rows b c (rounds - r) r = sym (ap (λ k. rows b c k r) (let z : rounds - r ≡ 0 = omega none in z) ∙ rows-none b c r) in
+    missing (l, s) (subst (λ p. Runs w b p (l, s) (l, s)) e refl)
+
+pub moved-long : {w : Bool} (b : List ℕ) (from : ℕ) (all : List ℕ) (j : ℕ) (l m : List Stand) → Moved w b from all j l m → length m ≡ length l
+moved-long b from all j [] [] h = refl
+moved-long b from all j [] (q ∷ m) h = absurd h
+moved-long b from all j (p ∷ l) [] h = absurd h
+moved-long b from all j (p ∷ l) (q ∷ m) h = ap (λ n. suc n) (moved-long b from all (j + 1) l m h.1)
+
+pub moved-on : {w : Bool} (b : List ℕ) (from : ℕ) (all : List ℕ) (j : ℕ) (l m l' m' : List Stand) → Moved w b from all j l m → Moved w b from all (j + length l) l' m' →
+    Moved w b from all j (l ++ l') (m ++ m')
+moved-on {w} b from all j [] [] l' m' h g = subst (λ j. Moved w b from all j l' m') (let e : j + 0 ≡ j = omega in e) g
+moved-on b from all j [] (q ∷ m) l' m' h g = absurd h
+moved-on b from all j (p ∷ l) [] l' m' h g = absurd h
+moved-on {w} b from all j (p ∷ l) (q ∷ m) l' m' h g =
+    (h.0, moved-on b from all (j + 1) l m l' m' h.1 (subst (λ j. Moved w b from all j l' m') (let e : j + suc (length l) ≡ j + 1 + length l = omega in e) g))

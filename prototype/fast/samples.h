@@ -7,7 +7,7 @@
 #include "frames.h"
 #include "mosaic.h"
 
-typedef struct { int size; uint32_t mask, same; VWords w; int top; } VsForm;      // size: bytes of a word, 0 if it's none. mask: the bits that are always as in `same`, as four bytes are read. top: the bits of a sample, those below it included
+typedef struct { int size; uint32_t mask, same; VWords w; int top, fine; } VsForm;      // size: bytes of a word, 0 if it's none. mask: the bits that are always as in `same`, as four bytes are read. top: the bits of a sample, those below it included. fine: nearly all samples have so many fewer
 enum { VS_SPOTS = 96, VS_WORDS = 15, VS_RUN = 4096, VS_NEAR = 180 };
 
 static inline uint32_t vs_at(const uint8_t *p) { uint32_t w; memcpy(&w, p, 4); return w; }
@@ -81,6 +81,7 @@ static int vs_lower(const uint8_t *p, int bits, int *zeros, int *seen) {
 // Does the high byte of a sample come before the low one? Where a high byte is less than those around it, its low byte is more likely to be large: the sample is close to the others then. Which of the two bytes
 // beside a low one goes with it more? (Seen even if the picture has as much grain as a step of the high byte.) Samples of other kinds may lie between them, with other values, so only those a multiple of 4 apart
 // are looked at together
+// -> -1 if that isn't clear
 static int vs_swapped(const uint8_t *in, int64_t n, int bits) {
     enum { SPOTS = 128, LONG = 2 * VS_WORDS };
     double both[2][5] = {{0}}, square[2][5] = {{0}}, most[2] = {0}; uint64_t at = 0;
@@ -108,7 +109,7 @@ static int vs_swapped(const uint8_t *in, int64_t n, int bits) {
         for (int k = 0; k < SPOTS; k++) { at += 0x9E3779B97F4A7C15u; int64_t rough[2]; const int is = vs_noise(in + ((int64_t)((unsigned __int128)at * (uint64_t)(n - 128) >> 64) & ~1), LONG, rough); odd += is < 0 ? 0 : is ? 1 : -1; }
         return odd > 0;
     }
-    return most[1] > most[0];
+    return bits && bits < VS_FULL && fabs(most[1] - most[0]) < 300 ? -1 : most[1] > most[0];
 }
 // How many bits are 0 at the bottom of the samples in nearly all of the data in which two are? Colors may have more bits than the first plane, and be rare. Reads all of it
 static int vs_low(const uint8_t *in, int64_t n) {
@@ -125,23 +126,28 @@ static int vs_low(const uint8_t *in, int64_t n) {
     VF_SAY("bits that are 0 at the bottom: 8 in %lld of %lld pieces, 6 in %lld, 4 in %lld\n", (long long)m[8], (long long)m[2], (long long)m[6], (long long)m[4]);
     return low;
 }
+static VsForm vs_dark(const uint8_t *in, int64_t n, VsRun **out, int64_t *runs);
 // Samples of 16 bits that are 0 at the bottom, or whose high byte comes first? (Those of at most 14 bits with the low one first are found as they are)
 static VsForm vs_two(const uint8_t *in, int64_t n) {
-    int zeros = 0, spots = 0, low = 0; uint32_t any[2] = {0}; uint64_t at = 0;
+    int zeros = 0, spots = 0, low = 0, bare[2] = {0}, other = 0; uint32_t any[2] = {0}; uint64_t at = 0;
     const int wide = vf_wide(in, n), bits = wide > 8 ? wide : 0;    // always small high bytes. (If one of both is always 0, it may be the low one)
     for (int k = 0; k < VS_SPOTS; k++) {
         at += 0x9E3779B97F4A7C15u;
         const uint8_t *const p = in + 2 + (int64_t)((unsigned __int128)at * (uint64_t)(n - 128) >> 64);
         int z, seen; const int is = vs_lower(p, bits, &z, &seen);
+        if (!wide) { uint8_t o[2] = {0}, a[2] = {255, 255}; for (int i = 0; i < 4 * VS_WORDS; i++) o[i & 1] |= p[i], a[i & 1] &= p[i]; if (o[0] != a[0] || o[1] != a[1]) { if (!o[0] != !o[1]) bare[((p - in) & 1) ^ !o[1]]++; else other++; } }
         if (!seen && (wide != 8 || z < 8)) continue;         // (a byte that is always 0 tells enough)
         spots++; zeros += z >= 2;
         if (z >= 2 || bits) for (int i = 0; i < 4 * VS_WORDS; i++) any[(i & 1) != is] |= p[i];
     }
+    // In the dark, one of the two is always 0 and the other one small, which isn't seen above
+    if (bare[0] + bare[1] >= 16 && other * 7 <= bare[0] + bare[1]) { VF_SAY("one byte of two is 0: at even places in %d spots, at odd ones in %d, in %d not\n", bare[0], bare[1], other); return (VsForm){2, bare[0] > bare[1] ? 0x00FF00FF : 0xFF00FF00, 0, {0}, 8}; }
     if (spots < 16) return (VsForm){0};
     if (zeros * 8 >= spots * 7) low = vs_low(in, n);
     const int top = any[1] ? 8 + ilog2u(any[1]) : any[0] ? ilog2u(any[0]) : 0;
     if (top < 8 || (!bits && low < 2)) return (VsForm){0};
-    const int swap = low < 8 && vs_swapped(in, n, bits);     // if the low byte is always 0, that can't be told
+    int swap = low < 8 ? vs_swapped(in, n, bits) : 0;        // if the low byte is always 0, that can't be told
+    if (swap < 0) { VsRun *run; int64_t runs; swap = vs_dark(in, n, &run, &runs).w.swap; free(run); }
     if (!swap && (bits || top <= 14)) return (VsForm){0};
     const uint32_t m = low ? (1u << low) - 1 : 0, h = bits ? 0xC000 : 0, w = m | h;
     return (VsForm){2, (swap ? (uint32_t)__builtin_bswap16((uint16_t)w) : w) * 0x10001u, 0, {.swap = swap}, bits ? 14 : 16};
@@ -175,20 +181,23 @@ static double vs_order(const uint8_t *in, int64_t n, int bits, int order, const 
     }
     return sum / spots;
 }
+// In groups of P bytes, are `some` of these noise from group to group, and `some` others much more alike?
+static inline int vs_period(const uint8_t *p, const int P, const int times, const int some) {
+    uint16_t s[28] = {0}; int least = 1 << 16, most = 0, high = 0, low = 0;
+    for (int t = 0; t < times; t++) for (int i = 0; i < P; i++) s[i] = (uint16_t)(s[i] + abs(p[t * P + i] - p[(t + 1) * P + i]));
+    for (int i = 0; i < P; i++) { if (s[i] < least) least = s[i]; if (s[i] > most) most = s[i]; }
+    if (most < 56 * times || 4 * least >= most) return 0;    // tells enough for nearly all data
+    for (int i = 1; i < P; i++) { int j = i; const uint16_t x = s[i]; for (; j && s[j - 1] > x; j--) s[j] = s[j - 1]; s[j] = x; }
+    for (int i = 0; i < some; i++) low += s[i], high += s[P - 1 - i];
+    return high >= 56 * times * some && low * 4 < high;      // noise: 85 for each
+}
 static VsForm vs_packed(const uint8_t *in, int64_t n) {
-    static const int period[4] = {20, 12, 28, 8}, times[4] = {7, 11, 5, 16};             // for 10, 12 and 14 bits, and for samples of whole bytes
     enum { SOME = VS_SPOTS / 4 };
     int spots = 0, like[4] = {0}, bits = 0, best = 0; double least = 1, next = 1; uint64_t at = 0; int64_t place[3][SOME];
     for (int k = 0; k < (spots < 32 ? 4 : 1) * VS_SPOTS; k++) {        // where a picture has little grain, few places tell
         at += 0x9E3779B97F4A7C15u;
-        const uint8_t *const p = in + (int64_t)((unsigned __int128)at * (uint64_t)(n - VS_NEAR) >> 64); int is[4];
-        for (int f = 0; f < 4; f++) {
-            const int P = period[f], some = f == 3 ? 2 : 4; int s[28] = {0}, high = 0, low = 0;
-            for (int i = 0; i < times[f] * P; i++) s[i % P] += abs(p[i] - p[i + P]);
-            for (int i = 1; i < P; i++) { int j = i; const int x = s[i]; for (; j && s[j - 1] > x; j--) s[j] = s[j - 1]; s[j] = x; }
-            for (int i = 0; i < some; i++) low += s[i], high += s[P - 1 - i];
-            is[f] = high >= 56 * times[f] * some && low * 4 < high;      // noise: 85 for each
-        }
+        const uint8_t *const p = in + (int64_t)((unsigned __int128)at * (uint64_t)(n - VS_NEAR) >> 64);
+        const int is[4] = {vs_period(p, 20, 7, 4), vs_period(p, 12, 11, 4), vs_period(p, 28, 5, 4), vs_period(p, 8, 16, 2)};          // for 10, 12 and 14 bits, and for samples of whole bytes
         spots += is[0] | is[1] | is[2] | is[3];
         for (int f = 0; f < 3; f++) if (is[f] && !is[3]) { if (like[f] < SOME) place[f][like[f]] = p - in; like[f]++; }
     }
@@ -265,8 +274,8 @@ static int64_t vs_turns(const uint8_t *in, int64_t n, const VsForm *f, VsRun **o
     free(by); *out = run;
     return runs;
 }
-// How many bits nearly all samples have. A bright spot may have more, and what lies between frames, too
-static int vs_top(const uint8_t *in, const VsRun *run, int64_t runs, const VsForm *f) {
+// How many bits nearly all samples have. A bright spot may have more, and what lies between frames, too. one: how many samples of a hundred may have more
+static int vs_top(const uint8_t *in, const VsRun *run, int64_t runs, const VsForm *f, int one) {
     int64_t many[9] = {0}, all = 0; uint64_t at = 0; int top = 8;
     for (int k = 0; k < 1 << 14; k++) {
         at += 0x9E3779B97F4A7C15u;
@@ -274,7 +283,7 @@ static int vs_top(const uint8_t *in, const VsRun *run, int64_t runs, const VsFor
         const int64_t i = (int64_t)((unsigned __int128)(at * 0x5851F42D4C957F2Du) * (uint64_t)(r->bytes / f->size) >> 64) * f->size; const int h = f->w.packed ? v_sample(&f->w, in + r->from + i, k % f->w.some) >> 8 : in[r->from + i + !f->w.swap];
         many[h ? ilog2u((uint32_t)h) : 0]++; all++;
     }
-    for (; top > 0 && many[top] * 50 < all; top--) many[top - 1] += many[top];
+    for (; top > 0 && many[top] * 100 < all * one; top--) many[top - 1] += many[top];
     return 8 + top;
 }
 static VsForm vs_look(const uint8_t *in, int64_t n) {        // takes some microseconds
@@ -309,12 +318,13 @@ static int64_t vs_runs(const uint8_t *in, int64_t n, const VsForm *f, VsRun **ou
         int c = 0; for (int i = 1; i < step; i++) if (next[i] < next[c]) c = i;
         const int64_t a = next[c];
         if (a + VS_RUN > n) break;
-        const int64_t far = vs_far(in + a, n - a, f->mask, f->same);
+        int64_t far = vs_far(in + a, n - a, f->mask, f->same);
         if (far < VS_RUN) {                              // none that begins before that is any longer
             const uint32_t bad = (vs_at(in + a + far) ^ f->same) & f->mask;
             next[c] = a + far + (step == 2 && !(bad >> 16) ? 2 : 4);
             continue;
         }
+        if (step == 2 && a + far + 2 <= n && !(((uint32_t)(in[a + far] | in[a + far + 1] << 8) ^ f->same) & f->mask & 0xFFFF)) far += 2;        // a last word of two bytes
         if (runs == room) run = got(realloc(run, (size_t)(room = 2 * room + 64) * sizeof *run));
         int64_t from = a;
         #define VS_KEEPS(p) (!((vs_at(in + (p)) ^ f->same) & f->mask))
@@ -349,7 +359,7 @@ static int64_t vs_runs(const uint8_t *in, int64_t n, const VsForm *f, VsRun **ou
 }
 // The upper 8 bits of all samples of a run
 static void vs_copy(const uint8_t *restrict p, int64_t bytes, const VsForm *f, uint8_t *restrict to) {
-    const int swap = f->w.swap, low = f->w.low, down = f->top - 8;
+    const int swap = f->w.swap, low = f->w.low, down = f->top - 8 - f->fine;
     if (f->w.packed) {
         const int64_t n = bytes / f->size * f->w.some;
         for (int64_t c = 0; c < n; c += V_SOME) {
@@ -363,7 +373,7 @@ static void vs_copy(const uint8_t *restrict p, int64_t bytes, const VsForm *f, u
         else for (int64_t i = 0; i < bytes / 4; i++) { const uint32_t w = vs_at(p + 4 * i) >> low; to[3 * i] = (uint8_t)(w >> 2); to[3 * i + 1] = (uint8_t)(w >> 12); to[3 * i + 2] = (uint8_t)(w >> 22); }
     } else for (int64_t i = 0; i < bytes / 2; i++) { uint16_t v; memcpy(&v, p + 2 * i, 2); if (swap) v = __builtin_bswap16(v); v = (uint16_t)(v >> down); to[i] = v < 255 ? (uint8_t)v : 255; }
 }
-#include "still.h"
+#include "cells.h"
 // How unlike a word and another are
 static int vs_differ(const uint8_t *a, const uint8_t *b, const VsForm *f) {
     uint8_t x[4], y[4]; int s = 0; vs_copy(a, f->size, f, x); vs_copy(b, f->size, f, y);
@@ -389,7 +399,8 @@ static int64_t vs_trim(const uint8_t *in, const VsForm *f, VsRun *run, int64_t r
     }
     if (m < 3 || most * 4 < all * 3) { free(p); return 0; }
     #define VS_OVER(j) (p[j].bytes - (p[j].bytes + each / 2) / each * each)
-    int64_t same = 0; while (same < m && (VS_OVER(same) || p[same].bytes < each / 2)) same++;      // one of which that is certain
+    int64_t same = 0, exact = 0; while (same < m && (VS_OVER(same) || p[same].bytes < each / 2)) same++;      // one of which that is certain
+    for (int64_t j = 0; j < m; j++) exact += !VS_OVER(j) && p[j].bytes >= each / 2;
     for (int64_t j = 0; j < m; j++) {
         const int64_t over = VS_OVER(j);
         if (over <= 0 || over >= (each / PART < OVER ? each / PART : OVER) || p[j].bytes < each / 2) { if (!over && p[j].bytes >= each / 2) same = j; continue; }
@@ -407,7 +418,7 @@ static int64_t vs_trim(const uint8_t *in, const VsForm *f, VsRun *run, int64_t r
         for (int64_t s = lo; s <= hi; s += size) { const int64_t cost = VS_COST(s); if (cost < had) had = cost, is = s; }      // so much of it before the picture
         #undef VS_COST
         #undef VS_WORD
-        if (sum - had < UNLIKE * (over / size < NEAR ? over / size : NEAR) && (gap < 0 || sum > had)) continue;       // all of that looks like the picture
+        if ((exact < 2 || p[j].first < p[j].last) && sum - had < UNLIKE * (over / size < NEAR ? over / size : NEAR) && (gap < 0 || sum > had)) continue;       // all of that looks like the picture, and frames may be longer than the shortest one
         x->from += is; x->bytes -= is; y->bytes -= over - is; cut += over;
     }
     #undef VS_OVER
@@ -496,7 +507,7 @@ static int vs_fill(const uint8_t *in, const VsForm *f, const VsRun *run, int64_t
     int64_t *const at = got(malloc((size_t)(all * c + 1) * sizeof *at)), cost[OVER / 2 + 1] = {0}, shift = 0; int m = 0;
     for (int64_t j = 0; j < runs; j++) for (int64_t i = 0, t = (run[j].bytes + each / 2) / each * c; i < t; i++) if ((i + 1) * whole <= run[j].bytes) at[m++] = run[j].from + i * whole;
     if (over) {                                              // a mark that keeps to it, before the picture or after it: those words that are the least like it
-        const int64_t row = (int64_t)w.l.line[0] / k * size, last = (int64_t)w.l.line[w.h.planes - 1] / k * size;
+        const int64_t row = (int64_t)w.l.line[0] / k * size * (1 + v->mosaic), last = (int64_t)w.l.line[w.h.planes - 1] / k * size * (1 + v->mosaic);         // (the same color)
         for (int i = 0; i < 64 && i < m; i++) {
             const uint8_t *const a = in + at[m <= 64 ? i : (int64_t)i * (m - 1) / 63], *const z = a + S;
             #define VS_LEAST(p, a, b) ({ const int d_ = vs_differ(p, (p) + (a), f), e_ = vs_differ(p, (p) + (b), f); d_ < e_ ? d_ : e_; })
@@ -518,12 +529,71 @@ static int vs_fill(const uint8_t *in, const VsForm *f, const VsRun *run, int64_t
     w.from = at; w.frames = m; w.sure = sure; w.bytes = S; *v = w;
     return m > 1;
 }
+// Are these words pairs of samples with a byte each (VfPaired)?
+static int vs_pairs(const uint8_t *in, const VsForm *f, const VsRun *run, int64_t runs, int64_t bytes) {
+    enum { SPOTS = 4096, LONG = 36 };
+    const int hi = !f->w.swap; int64_t i = 0, before = 0; VfPaired c = {{0}}; if (((f->mask | f->mask >> 16) >> 8 * !hi) & 255) return 0;          // (samples with bits at the bottom that never change have 2 bytes)
+    for (int64_t k = 0; k < SPOTS; k++) {
+        const int64_t at = (int64_t)((__int128)bytes * k / SPOTS); while (i + 1 < runs && before + run[i].bytes <= at) before += run[i++].bytes;
+        if (at - before + 2 * LONG < run[i].bytes) vf_paired(&c, in + run[i].from + (at - before) / 2 * 2, LONG, hi);
+    }
+    return vf_are_pairs(&c);
+}
+// Samples of up to 14 bits, of which nearly all have at most 8: does the high byte come first? That may as well be the low byte of the sample before. But where a bright spot begins or ends, or values go from 255 to 256, half as
+// many samples are far from the one before them if each has its own two bytes
+static VsForm vs_dark(const uint8_t *in, int64_t n, VsRun **out, int64_t *runs) {
+    enum { SOME = 16, MOST = 1 << 22 };
+    VsForm f[2] = {{2, 0xC000C000, 0, {.swap = 0}, 14}, {2, 0x00C000C0, 0, {.swap = 1}, 14}}; VsRun *run[2]; int64_t m[2]; double far[2] = {0};
+    for (int s = 0; s < 2; s++) {
+        int64_t c = 0, all = 0; run[s] = NULL; m[s] = vs_likely(in, n, &f[s]) ? vs_runs(in, n, &f[s], &run[s]) : 0;
+        for (int i = 0; i < SOME && i < m[s]; i++) {
+            const VsRun *const r = &run[s][m[s] <= SOME ? i : i * (m[s] - 1) / (SOME - 1)]; const int64_t k = (r->bytes < MOST ? r->bytes : MOST) / 2; const VfTwo *const w = (const VfTwo *)(in + r->from); all += k;
+            for (int64_t j = 1; j < k; j++) { const uint16_t a = s ? __builtin_bswap16(w[j - 1]) : w[j - 1], b = s ? __builtin_bswap16(w[j]) : w[j]; c += abs(a - b) >= 128; }
+        }
+        far[s] = m[s] ? (double)c / (double)(all + 1) : 1;
+    }
+    const int is = far[1] < far[0]; VF_SAY("samples far from the one before them: %.6f, or %.6f if the high byte comes first\n", far[0], far[1]);
+    free(run[!is]); *out = run[is]; *runs = m[is];
+    return f[is];
+}
+// A word before a frame or after it may keep to it by chance, and then a frame seems to begin there. But samples are unlike those before them where rows begin, and in all frames alike. at[]: where they begin. Those that
+// aren't as the most of them move by up to 2 words, if they can. row: bytes to the next one, of H. same: how many words farther on the kinds of samples come in the same order
+static void vs_edges(const uint8_t *in, int64_t n, const VsForm *f, int64_t *at, int m, int64_t all, int64_t row, int H, int same) {
+    enum { FAR = 2, WAYS = 2 * FAR + 1, ROWS = 256, SAME = 4 };
+    const int size = f->size; int many[WAYS] = {0}, usual = 0, any = 0, moved = 0;
+    #define VS_IS(p) ((p) >= 0 && (p) + size <= n && !(((size == 2 ? (uint32_t)(in[p] | in[(p) + 1] << 8) : vs_at(in + (p))) ^ f->same) & (size == 2 ? f->mask & 0xFFFF : f->mask)))
+    for (int t = 0; t < m && !any; t++) any = (VS_IS(at[t] - size) && (!t || at[t - 1] + all <= at[t] - size)) || (VS_IS(at[t] + all) && (t + 1 == m || at[t] + all + size <= at[t + 1]));
+    if (!any || H < 16 || same > SAME) return;               // none has such a word beside it
+    int64_t (*const edge)[WAYS + SAME] = got(calloc((size_t)m, sizeof *edge));       // from FAR words before the place where it begins on
+#pragma omp parallel for num_threads(g_threads) schedule(static) if (m > 64)
+    for (int t = 0; t < m; t++) for (int j = 0, rows = H < ROWS ? H : ROWS; j < rows; j++) {
+        const int64_t p = at[t] + (1 + (int64_t)j * (H - 2) / rows) * row; if (p < 16 * size || p + 16 * size > n) continue;
+        for (int i = 0; i < WAYS - 1 + same; i++) { const uint8_t *const q = in + p + (int64_t)(i - FAR) * size; edge[t][i] += vs_differ(q, q - same * size, f); }
+    }
+    #define VS_EDGE(t, a, b) ({ int64_t s_ = 0; for (int i = (a); i < (b); i++) s_ += edge[t][i]; s_; })         // of the words from a on, up to b
+    #define VS_BEST(t) ({ int is_ = FAR; for (int k = 0; k < WAYS; k++) if (VS_EDGE(t, k, k + same) > VS_EDGE(t, is_, is_ + same)) is_ = k; is_; })
+    for (int t = 0; t < m; t++) many[VS_BEST(t)]++;
+    for (int k = 1; k < WAYS; k++) if (many[k] > many[usual]) usual = k;
+    for (int t = 0; t < m; t++) {
+        const int is = VS_BEST(t), by = is - usual, c = abs(by) < same ? abs(by) : same; if (!by) continue;
+        // those that only one of both has: twice as much there
+        const int64_t now = by > 0 ? VS_EDGE(t, usual, usual + c) : VS_EDGE(t, usual + same - c, usual + same), then = by > 0 ? VS_EDGE(t, is + same - c, is + same) : VS_EDGE(t, is, is + c); if (then < 2 * now) continue;
+        const int64_t to = at[t] + (int64_t)by * size; int ok = to >= (t ? at[t - 1] + all : 0) && to + all <= (t + 1 < m ? at[t + 1] : n);
+        for (int i = 0; i < abs(by) && ok; i++) ok = VS_IS(by < 0 ? to + i * size : at[t] + all + i * size);
+        if (ok) at[t] = to, moved++;
+    }
+    #undef VS_IS
+    #undef VS_EDGE
+    #undef VS_BEST
+    if (moved) VF_SAY("   %d of %d frames begin some words farther on, as their edges say\n", moved, m);
+    free(edge);
+}
 // still: one picture, if there are no frames, unless one was found before
 static int vs_find(const uint8_t *in, int64_t n, VsForm f, VFound *v, VFound *still) {
     const int full = !f.mask;                            // all bits are in use, so none tells where samples begin
     if (!full && !vs_likely(in, n, &f)) return 0;
     VsRun *run; int64_t runs = f.w.packed ? vs_phases(in, n, &f, &run) : full ? vs_turns(in, n, &f, &run) : vs_runs(in, n, &f, &run), bytes = 0, m = 0; const int k = f.w.some ? f.w.some : 1;
-    if (full) f.top = vs_top(in, run, runs, &f);
+    if (full) f.top = vs_top(in, run, runs, &f, 2);
     else if (f.size == 2) {
         uint32_t any = vs_any(in, run, runs);
         if (!(any & 255) || !(any >> 8)) {               // one byte of each is always 0, so they may as well begin a byte later. Does more keep to that?
@@ -532,6 +602,10 @@ static int vs_find(const uint8_t *in, int64_t n, VsForm f, VFound *v, VFound *st
             for (int64_t i = 0; i < c; i++) more += other[i].bytes;
             if (more > 0) free(run), run = other, runs = c, any = vs_any(in, run, runs); else free(other);
             f.mask = any > 255 ? 0x00FF00FF : 0xFF00FF00;
+            // In the dark, only a lamp may have more than 8 bits, and cuts frames in two. Do 14 leave them whole?
+            int64_t is = 0, all = 0, m2 = 0; for (int64_t i = 0; i < runs; i++) is += run[i].bytes;
+            const VsForm g = vs_dark(in, n, &other, &m2); for (int64_t i = 0; i < m2; i++) all += other[i].bytes;
+            if (all > is && (m2 < runs || all - is > n / 50)) free(run), run = other, runs = m2, f = g, any = vs_any(in, run, runs); else free(other);
         }
         if (f.w.swap) any = __builtin_bswap16((uint16_t)any);
         f.top = any >> 8 ? ilog2u(any) : 8;              // how many bits they have
@@ -541,7 +615,9 @@ static int vs_find(const uint8_t *in, int64_t n, VsForm f, VFound *v, VFound *st
     if (each) { int64_t c = 0; for (int64_t i = 0; i < runs; i++) if (run[i].bytes >= each / 2) run[c++] = run[i]; if (c < runs) VF_SAY("%lld of %lld runs are far shorter than %lld\n", (long long)(runs - c), (long long)runs, (long long)each); runs = c; }     // silence keeps to it, too
     for (int64_t i = 0; i < runs; i++) run[i].to = m, bytes += run[i].bytes, m += run[i].bytes / f.size * k;
     VF_SAY("words of %d bytes, %s first, %d bits, but for %08x: %lld runs with %lld of %lld bytes\n", f.size, f.w.swap ? "high" : "low", f.top, f.mask, (long long)runs, (long long)bytes, (long long)n);
-    if (bytes < n / 2) { free(run); return 0; }
+    if (bytes < n / 2 || (!full && f.size == 2 && vs_pairs(in, &f, run, runs, bytes))) { free(run); return 0; }
+    if (!full && f.size == 2) { const int most = vs_top(in, run, runs, &f, 1); if (most < f.top) f.fine = f.top - most; }          // sensors count light, so that all but the brightest places have small numbers
+    if (f.fine) VF_SAY("nearly all of them have %d bits\n", f.top - f.fine);
     uint8_t *const x = got(malloc((size_t)m + 64));
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) if (n > 1 << 24)
     for (int64_t i = 0; i < runs; i++) vs_copy(in + run[i].from, run[i].bytes, &f, x + run[i].to);
@@ -571,8 +647,10 @@ static int vs_find(const uint8_t *in, int64_t n, VsForm f, VFound *v, VFound *st
     } else if (!filled && !full) by = vs_shift(run, runs, v->from, v->frames, all, f.size * (turn == k ? 1 : turn));
     free(run);
     if (by) VF_SAY("   frames are %lld bytes farther on\n", (long long)by);
+    for (int t = 0; t < v->frames; t++) v->from[t] += by;
+    if (!full && !f.w.packed) vs_edges(in, n, &f, v->from, v->frames, all, (int64_t)v->l.line[0] / k * f.size, v->h.p[0].H, mixed ? 4 : f.size == 4 ? 1 : v->mosaic ? 2 : v->l.dx[0]);
     for (int t = 0; t < v->frames; t++) {
-        const int64_t is = v->from[t] + by;
+        const int64_t is = v->from[t];
         if (is < end || is + all > n || (!full && vs_far(in + is, all, f.mask, f.same) < all / 4 * 4)) { VF_SAY("   frame %d at %lld doesn't keep to it\n", t, (long long)is); continue; }
         v->from[c++] = is; end = is + all;
     }
@@ -588,7 +666,7 @@ static int vf_find_most(const uint8_t *in, int64_t n, VFound *v, VFound *still) 
     const VsForm f = vs_look(in, n); int dx, bits = 0;
     if (f.size && vs_find(in, n, f, v, still)) return 1;
     VfSeen seen = {0}; const int found = vm_among(in, n, NULL, 0, 1, v, &seen);
-    if (f.size || n < 4 * VF_SMALL_WHOLE) return found;
+    if (f.size || n < VF_SMALL_WHOLE) return found;
     vf_smooth(in, n, 1, &dx, &bits);
     if (!bits && still && !still->frames && (!found || vp_doubtful(v))) vp_bytes(in, n, still);
     if (!bits || (found && v->sure && vf_even(v) && v->bytes > 4 * VF_FAR && !vm_rows(in, n, 2, bits - 8, &seen))) return found;
@@ -606,7 +684,7 @@ static int vf_find_most(const uint8_t *in, int64_t n, VFound *v, VFound *still) 
 // Where that finds none, or few, samples may use all 16 bits, or have no gaps between them
 static int vf_find_any(const uint8_t *in, int64_t n, VFound *v, VFound *still) {
     const int found = vf_find_most(in, n, v, still);
-    if (n < 4 * VF_SMALL_WHOLE || (found && v->frames * v->bytes >= n / 10 * 9)) return found;
+    if (n < VF_SMALL_WHOLE || (found && v->frames * v->bytes >= n / 10 * 9)) return found;
     VsForm f = vs_full(in, n); VFound other = {0};
     if (!f.size) f = vs_packed(in, n);
     if (!f.size || !vs_find(in, n, f, &other, still)) return found;
@@ -618,6 +696,7 @@ static int vf_find_any(const uint8_t *in, int64_t n, VFound *v, VFound *still) {
 // still: if it isn't NULL, one picture may be all that there is. If there are frames as well, it's up to the caller which of them is right
 static int vf_find(const uint8_t *in, int64_t n, VFound *v, VFound *still) {
     const int found = vf_find_any(in, n, v, still);
+    if (found) vc_film(in, v);
     if (found || !still || !still->frames) return found;
     *v = *still; *still = (VFound){0};
     return 1;

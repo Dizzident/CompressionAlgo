@@ -1,0 +1,117 @@
+-- How far a block may go, and that there is always a way to say that a match carries none of it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, bit, done
+from Rattle.choices.specs.Always use Always, always-after
+from Rattle.choices.specs.Writing use Reach, reach-ask, reach-done, reach-less
+from Rattle.leaps.specs use ahead, asks, carries, ended, foretold, half, onward, room, totals, unasked, upto, watched, weighs
+from Rattle.leaps.types use Asked, Leaps, Step
+from Rattle.lists.specs use get
+from Rattle.matches.specs use formed, reformed
+from Rattle.matches.types use Held, Matches, Told
+from native.Bool use leb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+pub room-less : (h : Held) (o : Told) (j until : ℕ) → room h o j until ≤ until - j
+unfolding room
+room-less h o j until = grind_qf
+
+pub length-foretold : (o : Told) (buf : List ℕ) (from k : ℕ) → length (foretold o buf from k) ≡ k
+unfolding foretold
+length-foretold o buf from zero = refl
+length-foretold o buf from (suc k) =
+    let g = foretold o buf from k in omega (length-append g [ onward o buf g (upto from k) ], length-foretold o buf from k)
+
+pub ahead-less : (risk : List ℕ) (form : ℕ) (next : List ℕ) → length (ahead risk form next) ≤ length next
+unfolding ahead
+ahead-less risk form [] = omega
+ahead-less risk form (b ∷ next) = go (leb 1073741824 (get risk (formed form 0 18))) (ahead-less risk (reformed form b) next)
+  where
+    more : List Step
+    more = ahead risk (reformed form b) next
+    go : (c : Bool) → length (ahead risk (reformed form b) next) ≤ length next → length (cond c [] (record { spot = formed form 0 18; chance = get risk (formed form 0 18); form = reformed form b } ∷ more)) ≤ suc (length next)
+    go true h = omega
+    go false h = omega h
+
+-- What is asked is never sure, and it ends in time.
+abbrev pub Fair : ℕ → Asked → Type 0
+Fair most a = (a.p < 4096) × (0 < a.p → (0 < length a.steps) × (length a.steps ≤ most))
+
+pub weighs-fair : (l : Leaps) (t : Matches) (buf : List ℕ) (n : ℕ) (next : List ℕ) (steps : List Step) (most : ℕ) → length steps ≤ most →
+    Fair most (weighs l t buf n next steps).1
+unfolding weighs unasked
+weighs-fair l t buf n next steps most few = grind_qf
+
+pub asks-fair : (l : Leaps) (t : Matches) (buf : List ℕ) (n until : ℕ) → Fair (until - length buf) (asks l t buf n until).1
+unfolding asks unasked
+asks-fair l t buf n until =
+    let w = watched l t.held.len in
+    let next = foretold t.told buf t.held.ptr (room t.held t.told (length buf) until) in
+    let steps = ahead w.risk t.trust.form next in
+    let few : length steps ≤ until - length buf =
+          omega (ahead-less w.risk t.trust.form next, length-foretold t.told buf t.held.ptr (room t.held t.told (length buf) until), room-less t.held t.told (length buf) until) in
+    go (ltb t.held.len 32) _ (weighs w t buf n next steps) (weighs-fair w t buf n next steps (until - length buf) few)
+  where
+    go : (b : Bool) (l : Leaps) (q : Leaps × Asked) → Fair (until - length buf) q.1 → Fair (until - length buf) (cond b (l, unasked) q).1
+    go true l q h = (omega, λ e. absurd (omega e))
+    go false l q h = h
+
+-- ---- where it ends
+
+half-few : (t : List ℕ) (lo mid hi : ℕ) → half t lo mid hi < 4096
+unfolding half
+half-few t lo mid hi = grind_qf
+
+ended-less : (left : ℕ) (t : List ℕ) (lo hi top : ℕ) → lo < hi → hi ≤ top → Always (λ k. k ≤ top) (ended left t lo hi)
+unfolding ended
+ended-less zero t lo hi top lt le = omega
+ended-less (suc left) t lo hi top lt le = go (λ a b. ended-less left t a b top) (ltb 1 (hi - lo)) refl
+  where
+    mid : ℕ
+    mid = (lo + hi) / 2
+    f : Bool → Tree ℕ
+    f first = cond first (ended left t lo mid) (ended left t mid hi)
+    Rest : Type 0
+    Rest = (a b : ℕ) → a < b → b ≤ top → Always (λ k. k ≤ top) (ended left t a b)
+    it : Rest → 1 < hi - lo → (b : Bool) → Always (λ k. k ≤ top) (f b)
+    it rest more true = rest lo mid (omega more) (omega (more, le))
+    it rest more false = rest mid hi (omega more) le
+    go : Rest → (b : Bool) → ltb 1 (hi - lo) ≡ b → Always (λ k. k ≤ top) (cond b (bind (bit (half t lo mid hi)) f) (ended left t lo hi))
+    go rest true e = always-after (λ k. k ≤ top) (bit (half t lo mid hi)) f (it rest (grind_qf (e)))
+    go rest false e = rest lo hi lt le
+
+pub carries-less : (a : Asked) → 0 < length a.steps → Always (λ k. k ≤ length a.steps) (carries a)
+unfolding carries
+carries-less a some =
+    let span = length a.steps in
+    let f : Bool → Tree ℕ = λ all. cond all (done span) (ended 5 (totals 0 a.steps) 0 span) in
+    always-after (λ k. k ≤ span) (bit a.p) f (λ all. go all)
+  where
+    go : (all : Bool) → Always (λ k. k ≤ length a.steps) (cond all (done (length a.steps)) (ended 5 (totals 0 a.steps) 0 (length a.steps)))
+    go true = omega
+    go false = ended-less 5 (totals 0 a.steps) 0 (length a.steps) (length a.steps) some omega
+
+-- ---- a way to say that it ends at once
+
+ended-first : (left : ℕ) (t : List ℕ) (lo hi : ℕ) → Reach left (ended left t lo hi) lo
+unfolding ended
+ended-first zero t lo hi = reach-done 0 lo
+ended-first (suc left) t lo hi = go (ended-first left t lo) (ltb 1 (hi - lo))
+  where
+    mid : ℕ
+    mid = (lo + hi) / 2
+    f : Bool → Tree ℕ
+    f first = cond first (ended left t lo mid) (ended left t mid hi)
+    go : ((b : ℕ) → Reach left (ended left t lo b) lo) → (b : Bool) → Reach (suc left) (cond b (bind (bit (half t lo mid hi)) f) (ended left t lo hi)) lo
+    go rest true = reach-ask left (half t lo mid hi) f true lo (half-few t lo mid hi) (rest mid)
+    go rest false = reach-less left (suc left) (ended left t lo hi) lo omega (rest hi)
+
+pub carries-none : (a : Asked) → a.p < 4096 → Reach 6 (carries a) 0
+unfolding carries
+carries-none a few =
+    let span = length a.steps in
+    let f : Bool → Tree ℕ = λ all. cond all (done span) (ended 5 (totals 0 a.steps) 0 span) in
+    reach-ask 5 a.p f false 0 few (ended-first 5 (totals 0 a.steps) 0 span)

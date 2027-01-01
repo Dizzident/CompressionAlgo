@@ -1,0 +1,407 @@
+-- Films whose colors were made from fewer samples, as video_made_back of prototype/fast/video.h restores them, with hc_part_out of hidden.h.
+
+pub mod Moving
+pub mod Lengths
+pub mod Making
+pub mod Restoring
+pub mod Writing
+pub mod Remaining
+pub mod Example
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.films.specs as filming
+from Rattle.films.specs.Loops use tries
+from Rattle.films.types use Place
+pub from Rattle.headers.specs use Between, Within, follow, told, when, within
+from Rattle.recolored.types use Amounts, Colors, Lists, Odds, Row, Shape, Tables
+from Rattle.lists.specs use get
+from Rattle.sides.specs.Loops use each
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌≡◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub Next : Type 0 → Type 0
+Next A = Option (A × List ℕ)
+
+unfoldable pub no_place : Place
+no_place = record { at = 0; line = 0; step = 0 }
+
+-- ---- how large everything is
+
+unfoldable pub halved : ℕ → ℕ → ℕ
+halved n half = cond (ltb 0 half) ((n + 1) / 2) n
+
+unfoldable pub first : Shape → ℕ
+first s = (s.wide + s.spare) * s.high
+
+unfoldable pub cells : Shape → ℕ
+cells s = halved s.wide s.half * halved s.high s.low
+
+unfoldable pub ninth : Amounts → Bool
+ninth a = ltb 256 a.second || ltb 256 a.third
+
+unfoldable pub planes : Shape → Amounts → ℕ
+planes s a = first s + cond (ninth a) 3 2 * cells s
+
+-- By how much a frame of the smaller film is shorter.
+abbrev pub less : Colors → ℕ
+less c = c.shape.bytes - planes c.shape c.amounts
+
+unfoldable pub left : Colors → ℕ → ℕ
+left c n = n - length c.starts * less c
+
+-- Where the frame before number i ends.
+unfoldable pub ended : Colors → ℕ → ℕ
+ended c i = cond (ltb 0 i) (get c.starts (i - 1) + c.shape.bytes) 0
+
+-- The frames lie one behind the other in n bytes, and those of the smaller film are smaller.
+abbrev pub Fits : ℕ → Colors → Type 0
+Fits n c = ((i : ℕ) → i < length c.starts → ended c i ≤ get c.starts i) × (ended c (length c.starts) ≤ n) × (planes c.shape c.amounts < c.shape.bytes)
+
+abbrev pub Good_shape : Shape → Type 0
+Good_shape s = (0 < s.wide) × (s.wide ≤ 65536) × (0 < s.high) × (s.high ≤ 65536) × (0 < s.bytes) × (s.bytes ≤ 2147483648) × (s.fill ≤ 256)
+
+abbrev pub Good_amounts : Amounts → Type 0
+Good_amounts a = (a.fraction ≤ 18) × (a.ranks ≤ 256)
+
+abbrev pub Good : Colors → Type 0
+Good c = Good_shape c.shape × Good_amounts c.amounts
+
+-- ---- the notes
+
+abbrev pub Shaped : ℕ → Option (Shape × ℕ) → Type 0
+Shaped n None = ⊤
+Shaped n (Some got) = Good_shape got.0 × (got.0.bytes * 2 ≤ n) × (256 ≤ got.0.bytes)
+
+abbrev pub shape_8 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_8 cell fill wide high bytes spare line x =
+    cond (ltb line ((wide - 1) * x.0 + 1 + spare)) None
+      (Some (record { half = cell / 2; low = cell % 2; fill = fill; wide = wide; high = high; bytes = bytes; spare = spare; line = line; step = x.0 }, x.1))
+
+abbrev pub shape_7 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_7 cell fill wide high bytes spare x = follow (within 1 16 x.1) (shape_8 cell fill wide high bytes spare x.0)
+
+abbrev pub shape_6 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_6 cell fill wide high bytes x = follow (within 1 bytes x.1) (shape_7 cell fill wide high bytes x.0)
+
+abbrev pub shape_5 : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_5 cell fill wide high x = follow (within 0 15 x.1) (shape_6 cell fill wide high x.0)
+
+abbrev pub shape_4 : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_4 n cell fill wide x = follow (within 256 (n / 2) x.1) (shape_5 cell fill wide x.0)
+
+abbrev pub shape_3 : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_3 n cell fill x = follow (within 16 65536 x.1) (shape_4 n cell fill x.0)
+
+abbrev pub shape_2 : ℕ → ℕ → ℕ × List ℕ → Next Shape
+shape_2 n cell x = follow (within 16 65536 x.1) (shape_3 n cell x.0)
+
+abbrev pub shape_1 : ℕ → ℕ × List ℕ → Next Shape
+shape_1 n x = follow (within 0 256 x.1) (shape_2 n x.0)
+
+-- How the pixels of a frame lie, of which at least two are in n bytes.
+unfoldable pub shape : ℕ → List ℕ → Next Shape
+shape n l = follow (within 0 3 l) (shape_1 n)
+
+abbrev pub place_at : Shape → ℕ → Place
+place_at s from_ = record { at = from_; line = s.line; step = s.step }
+
+abbrev pub placed : Shape → ℕ → List Place → ℕ × List ℕ → Next (List Place)
+placed s k places x =
+    cond (ltb s.bytes (filming.spot (place_at s x.0) (s.high - 1) (s.wide - 1) + 1) || (ltb 0 s.spare && leb s.line x.0)) None (Some (set places k (place_at s x.0), x.1))
+
+unfoldable pub next_place : Shape → ℕ → List Place × List ℕ → Next (List Place)
+next_place s k (places, l) = follow (within 0 s.bytes l) (placed s k places)
+
+unfoldable pub count : Shape → ℕ
+count s = cond (ltb 0 s.fill) 4 3
+
+unfoldable pub places : Shape → List ℕ → Next (List Place)
+places s l = tries (next_place s) (count s) (replicate 4 no_place, l)
+
+abbrev pub Few : Option (Amounts × ℕ) → Type 0
+Few None = ⊤
+Few (Some got) = Good_amounts got.0
+
+abbrev pub amounts_4 : ℕ → ℕ → ℕ → ℕ → ℕ × List ℕ → Next Amounts
+amounts_4 second third bright fraction x = cond (eqb x.0 1) None (Some (record { second = second; third = third; bright = bright; fraction = fraction; ranks = x.0 }, x.1))
+
+abbrev pub amounts_3 : ℕ → ℕ → ℕ → ℕ × List ℕ → Next Amounts
+amounts_3 second third bright x = follow (within 0 256 x.1) (amounts_4 second third bright x.0)
+
+abbrev pub amounts_2 : ℕ → ℕ → ℕ × List ℕ → Next Amounts
+amounts_2 second third x = follow (within 0 18 x.1) (amounts_3 second third x.0)
+
+abbrev pub amounts_1 : ℕ → ℕ × List ℕ → Next Amounts
+amounts_1 second x = follow (within 1 256 x.1) (amounts_2 second x.0)
+
+abbrev pub amounts_0 : ℕ × List ℕ → Next Amounts
+amounts_0 x = follow (within 1 512 x.1) (amounts_1 x.0)
+
+unfoldable pub amounts : List ℕ → Next Amounts
+amounts l = follow (within 1 512 l) amounts_0
+
+abbrev pub Run : Type 0
+Run = ℕ × ℕ
+
+abbrev pub runs_1 : ℕ → ℕ × List ℕ → Next Run
+runs_1 gap x = Some ((gap, x.0), x.1)
+
+abbrev pub runs_0 : ℕ → ℕ × List ℕ → Next Run
+runs_0 left_ x = follow (within 1 left_ x.1) (runs_1 x.0)
+
+-- How far it is to the next frames, and how many they are: as it is known, or as it's said now.
+unfoldable pub runs : ℕ → ℕ → Run → List ℕ → Next Run
+runs n left_ run l = cond (ltb 0 run.1) (Some (run, l)) (follow (within 0 n l) (runs_0 left_))
+
+abbrev pub started : ℕ → ℕ → Row → Run × List ℕ → Next Row
+started n bytes w x =
+    cond (ltb (n - w.end) bytes || ltb (n - w.end - bytes) x.0.0) None
+      (Some (record { starts = w.starts ++ [ w.end + x.0.0 ]; end = w.end + x.0.0 + bytes; gap = x.0.0; many = x.0.1 - 1 }, x.1))
+
+unfoldable pub next_start : ℕ → ℕ → ℕ → ℕ → Row × List ℕ → Next Row
+next_start n bytes frames t (w, l) = follow (runs n (frames - t) (w.gap, w.many) l) (started n bytes w)
+
+unfoldable pub no_row : Row
+no_row = record { starts = []; end = 0; gap = 0; many = 0 }
+
+abbrev pub starts_of : Row × List ℕ → Next (List ℕ)
+starts_of x = Some (x.0.starts, x.1)
+
+unfoldable pub starts : ℕ → ℕ → ℕ → List ℕ → Next (List ℕ)
+starts n bytes frames l = follow (tries (next_start n bytes frames) frames (no_row, l)) starts_of
+
+-- Where frames begin that lie one behind the other, up to `end`.
+abbrev pub Ordered : ℕ → List ℕ → ℕ → Type 0
+Ordered bytes l end_ =
+    ((i : ℕ) → i < length l → cond (ltb 0 i) (get l (i - 1) + bytes) 0 ≤ get l i) × (cond (ltb 0 (length l)) (get l (length l - 1) + bytes) 0 ≡ end_)
+
+abbrev pub Ends : ℕ → ℕ → ℕ → Option (Row × ℕ) → Type 0
+Ends n bytes k None = ⊤
+Ends n bytes k (Some got) = Ordered bytes got.0.starts got.0.end × (got.0.end ≤ n) × (length got.0.starts ≡ k)
+
+abbrev pub Long : ℕ → ℕ → ℕ → Option (List ℕ × ℕ) → Type 0
+Long n bytes k None = ⊤
+Long n bytes k (Some got) = ((end_ : ℕ) × Ordered bytes got.0 end_ × (end_ ≤ n)) × (length got.0 ≡ k)
+
+abbrev pub colors_5 : Shape → List Place → Amounts → List ℕ × List ℕ → Next Colors
+colors_5 s places_ a x = Some (record { shape = s; places = places_; amounts = a; starts = x.0 }, x.1)
+
+abbrev pub colors_4 : ℕ → Shape → List Place → Amounts → ℕ × List ℕ → Next Colors
+colors_4 n s places_ a x = follow (starts n s.bytes x.0 x.1) (colors_5 s places_ a)
+
+-- So the colors, the fourth plane and what stands at the end of the rows fill all of a frame.
+unfoldable pub filled : Shape → List Place → Amounts → Bool
+filled s places_ a = filming.covered (filming.sizes_of (count s) 8 s.wide s.high 0 0) places_ s.spare s.bytes 1 && ltb (planes s a) s.bytes
+
+abbrev pub colors_3 : ℕ → Shape → List Place → Amounts × List ℕ → Next Colors
+colors_3 n s places_ x = cond (filled s places_ x.0) (follow (within 2 (n / s.bytes) x.1) (colors_4 n s places_ x.0)) None
+
+abbrev pub colors_2 : ℕ → Shape → List Place × List ℕ → Next Colors
+colors_2 n s x = follow (amounts x.1) (colors_3 n s x.0)
+
+abbrev pub colors_1 : ℕ → Shape × List ℕ → Next Colors
+colors_1 n x = follow (places x.0 x.1) (colors_2 n x.0)
+
+-- The first notes of a film of n bytes.
+unfoldable pub colors : ℕ → List ℕ → Next Colors
+colors n l = follow (shape n l) (colors_1 n)
+
+abbrev pub Colored : ℕ → Option (Colors × ℕ) → Type 0
+Colored n None = ⊤
+Colored n (Some got) = Good got.0 × Fits n got.0 × (length got.0.starts ≤ 16777216)
+
+-- ---- the tables
+
+-- What stands for 0 in them, so that nothing in them is less than 0.
+unfoldable pub zero_of : ℕ → ℕ
+zero_of fraction = 512 * 2 ^ fraction
+
+abbrev pub Below : ℕ → Option (ℕ × ℕ) → Type 0
+Below most None = ⊤
+Below most (Some got) = got.0 < most
+
+abbrev pub entered : ℕ → ℕ → ℕ × List ℕ → Next ℕ
+entered most was x =
+    let far = (x.0 + 1) / 2 in cond (eqb (x.0 % 2) 1) (cond (ltb was far) None (Some (was - far, x.1))) (cond (leb most (was + far)) None (Some (was + far, x.1)))
+
+-- The number behind `was`: how far it is from that one, and in the lowest bit whether it is less.
+unfoldable pub entry : ℕ → ℕ → List ℕ → Next ℕ
+entry fraction was l = follow (within 0 (4 * zero_of fraction) l) (entered (3 * zero_of fraction) was)
+
+-- The last number of a table and all of them up to it.
+abbrev pub Entries : Type 0
+Entries = ℕ × List ℕ
+
+abbrev pub further : List ℕ → ℕ × List ℕ → Next Entries
+further a x = Some ((x.0, a ++ [ x.0 ]), x.1)
+
+unfoldable pub next_entry : ℕ → Entries × List ℕ → Next Entries
+next_entry fraction ((was, a), l) = follow (entry fraction was l) (further a)
+
+abbrev pub ended_with : ℕ → Entries × List ℕ → Next (List ℕ)
+ended_with more x = Some (x.0.1 ++ replicate more x.0.0, x.1)
+
+unfoldable pub table : ℕ → ℕ → ℕ → List ℕ × List ℕ → Next (List ℕ)
+table fraction n room (a, l) = follow (tries (λ i. next_entry fraction) n ((zero_of fraction, a), l)) (ended_with (room - n))
+
+unfoldable pub next_table : Amounts → ℕ → List ℕ × List ℕ → Next (List ℕ)
+next_table a k x = table a.fraction (cond (eqb (k % 2) 0) a.second a.third) 512 x
+
+abbrev pub tables_1 : Amounts → List ℕ → List ℕ × List ℕ → Next Tables
+tables_1 a adds x = cond (ltb (length x.1) a.ranks) None (Some (record { adds = adds; bright = x.0; values = take a.ranks x.1 }, drop a.ranks x.1))
+
+abbrev pub tables_0 : Amounts → List ℕ × List ℕ → Next Tables
+tables_0 a x = follow (table a.fraction a.bright 256 ([], x.1)) (tables_1 a x.0)
+
+-- For each color what the second plane adds to it, and what the third one does; the brightness; and the values that the colors have.
+unfoldable pub tables : Amounts → List ℕ → Next Tables
+tables a l = follow (tries (next_table a) 6 ([], l)) (tables_0 a)
+
+-- ---- which bytes are otherwise
+
+abbrev pub Counts : Type 0
+Counts = List ℕ × ℕ
+
+abbrev pub Summed : ℕ → Option (Counts × ℕ) → Type 0
+Summed k None = ⊤
+Summed k (Some got) = got.0.1 ≤ k * 4294967296
+
+abbrev pub counted : ℕ → Counts → ℕ × List ℕ → Next Counts
+counted t w x = cond (eqb x.0 1 && eqb t 0) None (Some ((w.0 ++ [ x.0 ], w.1 + (x.0 - 1)), x.1))
+
+unfoldable pub next_count : ℕ → ℕ → Counts × List ℕ → Next Counts
+next_count bytes t (w, l) = follow (within 0 (bytes + 1) l) (counted t w)
+
+abbrev pub odds_0 : List ℕ → Counts × List ℕ → Option Odds
+odds_0 r x = cond (ltb (length x.1) x.0.1) None (Some (record { counts = x.0.0; at = length r - length x.1; values = length r - x.0.1 }))
+
+abbrev pub Lying : List ℕ → Option Odds → Type 0
+Lying r None = ⊤
+Lying r (Some o) = (o.at ≤ o.values) × (o.values ≤ length r)
+
+-- r is all of it, the tables too, and l what is left of it.
+unfoldable pub odds : ℕ → ℕ → List ℕ → List ℕ → Option Odds
+odds frames bytes r l = follow (tries (next_count bytes) frames (([], 0), l)) (odds_0 r)
+
+-- Which place of the frame it was last, the film, and what is left of the notes.
+abbrev pub Changing : Type 0
+Changing = ℕ × List ℕ × List ℕ
+
+abbrev pub change_to : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ × List ℕ → Option Changing
+change_to values from_ start j to x l = Some (to + l.0, set x (start + (to + l.0)) (get values (from_ + j)), l.1)
+
+unfoldable pub change : List ℕ → ℕ → ℕ → ℕ → ℕ → Changing → Option Changing
+change values from_ start bytes j (to, x, l) = follow (within 0 (bytes - 1 - to) l) (change_to values from_ start j to x)
+
+abbrev pub changed_film : Changing → Next (List ℕ)
+changed_film w = Some (w.1, w.2)
+
+unfoldable pub changed : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ × List ℕ → Next (List ℕ)
+changed values from_ many start bytes (x, l) = follow (tries (change values from_ start bytes) many (0, x, l)) changed_film
+
+abbrev pub Changed : Type 0
+Changed = Lists × List ℕ
+
+abbrev pub both : Option Lists → List ℕ → Option Changed
+both None x = None
+both (Some w) x = Some (w, x)
+
+abbrev pub same_again : Lists → List ℕ × List ℕ → Option Changed
+same_again w x = Some (w, x.0)
+
+abbrev pub new_list : List ℕ → Lists → ℕ → List ℕ × List ℕ → Option Changed
+new_list notes w many x = Some (record { next = length notes - length x.1; value = w.value + many; many = many; at = w.next; from = w.value }, x.0)
+
+unfoldable pub next_changed : List ℕ → List ℕ → Colors → List ℕ → ℕ → Changed → Option Changed
+next_changed notes values c counts t (w, x) =
+    let n = get counts t in
+    let start = get c.starts t in
+    cond (eqb n 0) (Some (record w { many = 0 }, x))
+      (cond (eqb n 1) (follow (changed values w.from w.many start c.shape.bytes (x, drop w.at notes)) (same_again w))
+        (follow (changed values w.value (n - 1) start c.shape.bytes (x, drop w.next notes)) (new_list notes w (n - 1))))
+
+abbrev pub Listing : List ℕ → ℕ → Option Lists → Type 0
+Listing notes t None = ⊤
+Listing notes t (Some w) = (w.next ≤ length notes) × (w.at ≤ length notes) × (w.value ≤ t * 4294967296)
+
+abbrev pub Listed : List ℕ → Colors → Odds → Type 0
+Listed r c o = (o.at ≤ o.values) × (o.values ≤ length r) × (length c.starts ≤ 16777216) × (0 < c.shape.bytes)
+
+unfoldable pub first_lists : Odds → Lists
+first_lists o = record { next = o.at; value = 0; many = 0; at = o.at; from = 0 }
+
+abbrev pub film_of : Changed → Option (List ℕ)
+film_of w = Some w.1
+
+unfoldable pub exact : List ℕ → Colors → Odds → List ℕ → Option (List ℕ)
+exact r c o x = follow (tries (next_changed (take o.values r) (drop o.values r) c o.counts) (length c.starts) (first_lists o, x)) film_of
+
+-- ---- from planes to colors
+
+unfoldable pub cell : Colors → List ℕ → ℕ → ℕ × ℕ
+cell c d n =
+    let all = cells c.shape in
+    let at = first c.shape + n in
+    let more = cond (ninth c.amounts) (get d (at + 2 * all)) 0 in (get d at + 256 * (more % 2), get d (at + all) + 256 * (more / 2 % 2))
+
+-- What is a fraction is cut off, and so is what is less than 0 or too large.
+unfoldable pub shade : Amounts → ℕ → ℕ
+shade a sum =
+    let least = 3 * zero_of a.fraction in
+    let most = cond (ltb 0 a.ranks) (a.ranks - 1) 255 in
+    let is = cond (ltb sum least) 0 ((sum - least) / 2 ^ a.fraction) in cond (ltb most is) most is
+
+unfoldable pub color : Amounts → Tables → ℕ → ℕ × ℕ → ℕ → ℕ
+color a t k pair bright =
+    let is = shade a (bright + get t.adds (1024 * k + pair.0) + get t.adds (1024 * k + 512 + pair.1)) in cond (ltb 0 a.ranks) (get t.values is) is
+
+unfoldable pub put_color : Colors → Tables → ℕ × ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_color c t pair bright y at k x = set x (filming.spot (filming.place_of c.places k) y at) (color c.amounts t k pair bright)
+
+unfoldable pub pixel : Colors → Tables → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+pixel c t d y at x =
+    let s = c.shape in
+    let n = cond (ltb 0 s.low) (y / 2) y * halved s.wide s.half + cond (ltb 0 s.half) (at / 2) at in
+    let bright = get t.bright (get d (y * (s.wide + s.spare) + at)) in
+    let colored = each (put_color c t (cell c d n) bright y at) 3 x in cond (ltb 0 s.fill) (set colored (filming.spot (filming.place_of c.places 3) y at) (s.fill - 1)) colored
+
+unfoldable pub put_spare : Colors → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_spare c d y i x = let s = c.shape in set x ((y + 1) * s.line - s.spare + i) (get d (y * (s.wide + s.spare) + s.wide + i))
+
+unfoldable pub row : Colors → Tables → List ℕ → ℕ → List ℕ → List ℕ
+row c t d y x = each (put_spare c d y) c.shape.spare (each (pixel c t d y) c.shape.wide x)
+
+unfoldable pub frame : Colors → Tables → List ℕ → List ℕ → List ℕ
+frame c t d x = each (row c t d) c.shape.high x
+
+-- The frame that is made from the planes d.
+unfoldable pub made : Colors → Tables → List ℕ → List ℕ
+made c t d = frame c t d (replicate c.shape.bytes 0)
+
+-- n bytes from place `at` on.
+unfoldable pub cut : ℕ → ℕ → List ℕ → List ℕ
+cut at n x = take n (drop at x)
+
+-- What lies in front of frame i, and the planes of that frame, in the smaller film.
+unfoldable pub gap_of : Colors → ℕ → List ℕ → List ℕ
+gap_of c i x = cut (ended c i - less c * i) (get c.starts i - ended c i) x
+
+unfoldable pub planes_of : Colors → ℕ → List ℕ → List ℕ
+planes_of c i x = cut (get c.starts i - less c * i) (planes c.shape c.amounts) x
+
+unfoldable pub moved : Colors → Tables → ℕ → List ℕ → List ℕ
+moved c t i x = take (ended c i) x ++ (gap_of c i x ++ (made c t (planes_of c i x) ++ drop (get c.starts i + c.shape.bytes) x))
+
+unfoldable pub next_made : Colors → Tables → List ℕ → ℕ → List ℕ → List ℕ
+next_made c t x i out = out ++ (gap_of c i x ++ made c t (planes_of c i x))
+
+-- The first i frames of colors, and what lies in front of each.
+unfoldable pub up_to : Colors → Tables → List ℕ → ℕ → List ℕ
+up_to c t x i = each (next_made c t x) i []
+
+-- The film of colors, from the smaller one x.
+unfoldable pub whole : Colors → Tables → List ℕ → List ℕ
+whole c t x = let k = length c.starts in up_to c t x k ++ drop (ended c k - less c * k) x

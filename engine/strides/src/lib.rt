@@ -1,0 +1,263 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! By how much a number differs from the one above it, from `prototype/fast/token.h`. Measured values have only so many steps: a position every two seconds changes by 31, 38, 30 or 15 in the last
+//! place, and seldom by anything else. So each place in the rows keeps the last 15 steps that were new to it, and how often each came after which. They give the numbers that may come next, and these
+//! say how likely each digit is.
+
+use forecast::tens;
+use lists::{at32, at64, at8, float, put32, put64, put8, whole};
+use std::num::MaybeNan;
+use symbols::logged;
+
+const BORN: u32 = 0x3ecccccd; // 0.4
+
+/// The last number at a place, without its point, and how many digits came after that; its last steps, how many there are and which was the last to be replaced; the one that came last, or 15; how
+/// often each came after which, and in all; and what counts what they say.
+#[derive(Drop)]
+pub struct Steps {
+    pub last: u64,
+    pub points: u32,
+    pub by: Vec<u64>,
+    pub n: u32, // 1 more than the steps, or 0 if there was no such number
+    pub turn: u32,
+    pub was: u32,
+    pub often: Vec<u8>, // 17 rows of 16
+    pub weight: MaybeNan<f32>,
+}
+
+/// The numbers that may come, how likely each is, all together, and none of them. Those that a digit has ruled out count 0.
+#[derive(Drop)]
+pub struct May {
+    pub on: bool,
+    pub num: Vec<u64>,
+    pub count: Vec<u32>,
+    pub all: u32,
+    pub none: u32,
+    pub points: u32,
+    pub weight: MaybeNan<f32>,
+}
+
+/// A place where no number was yet.
+pub fn none() -> Steps
+    ensures { result ≡ specs.none }
+{
+    Steps { last: 0, points: 0, by: vec![0; 15], n: 0, turn: 0, was: 0, often: vec![0; 272], weight: float(0) }
+}
+
+/// Where no number may come, or none is asked for.
+pub fn nothing() -> May
+    ensures { result ≡ specs.nothing }
+{
+    May { on: false, num: Vec::new(), count: Vec::new(), all: 0, none: 0, points: 0, weight: float(0) }
+}
+
+// ---- what may come
+
+/// The digit of v that stands for 10^place.
+#[inline(always)]
+fn digit(v: u64, place: usize) -> u32
+    ensures { result ≡ specs.digit v place }
+{
+    if place < 20 { (v / tens(place as u32) % 10) as u32 } else { 0 }
+}
+
+/// How often step k came after the last one, which counts 4 times, and in all.
+fn often(s: &Steps, k: usize) -> u32
+    requires { k < 16 }
+    ensures value { result ≡ specs.often s.now k }
+    ensures small { result < 1280 }
+{
+    at8(&s.often, s.was as usize * 16 + k) as u32 * 4 + at8(&s.often, 256 + k) as u32
+}
+
+fn total(l: &[u32]) -> u32
+    ensures { result ≡ specs.total 15 l.now }
+{
+    let mut sum: u32 = 0;
+    for k in 0..15usize {
+        sum = sum.wrapping_add(at32(l, k));
+    }
+    sum
+}
+
+/// For a number with so many digits before its point, and as many after it as the last one.
+pub fn may(s: &Steps, before: usize) -> May
+    ensures { result ≡ specs.may s.now before }
+{
+    let digits = before.saturating_add(s.points as usize);
+    if s.n < 2 || digits > 18 {
+        return May { on: false, num: Vec::new(), count: Vec::new(), all: 0, none: 0, points: s.points, weight: s.weight };
+    }
+    let over = tens(digits as u32);
+    let mut num: Vec<u64> = Vec::with_capacity(15);
+    let mut count: Vec<u32> = Vec::with_capacity(15);
+    for k in 0..15usize {
+        let v = s.last.wrapping_add(at64(&s.by, k));
+        num.push(v);
+        count.push(if k as u32 + 1 < s.n && v < over { often(s, k) } else { 0 });
+    }
+    let all = total(&count);
+    May { on: all > 0, num, count, all, none: often(s, 15) + 8, points: s.points, weight: s.weight }
+}
+
+/// How likely the numbers are that have each digit at this place.
+fn shares(y: &May, place: usize) -> Vec<u32>
+    ensures { result ≡ specs.shares 15 y.now place }
+{
+    let mut out: Vec<u32> = vec![0; 16];
+    for k in 0..15usize {
+        let d = digit(at64(&y.num, k), place) as usize;
+        let more = at32(&out, d).wrapping_add(at32(&y.count, k).wrapping_mul(16));
+        put32(&mut out, d, more);
+    }
+    out
+}
+
+/// The logarithms of how likely each digit is at this place.
+pub fn says(y: &May, place: usize) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.says y.now place }
+{
+    let shares = shares(y, place);
+    let each = y.none.wrapping_mul(16) / 10;
+    let by = whole(32768) / whole(y.all.wrapping_mul(16) as i64 + 10 * (each as i64 + 1) + 6);
+    let mut out: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for d in 0..16usize {
+        out.push(logged(whole(at32(&shares, d) as i64 + if d < 10 { each as i64 } else { 0 } + 1) * by));
+    }
+    out
+}
+
+/// Digit d came at this place: the numbers that have another one there are out.
+pub fn came(y: &mut May, place: usize, d: u32)
+    ensures { y.new ≡ specs.came y.old place d }
+{
+    let mut count: Vec<u32> = Vec::with_capacity(15);
+    for k in 0..15usize {
+        count.push(if digit(at64(&y.num, k), place) == d { at32(&y.count, k) } else { 0 });
+    }
+    y.count = count;
+    y.all = total(&y.count);
+    y.on = y.all > 0;
+}
+
+// ---- what is learned
+
+/// The number that stands in d from `from` on, without its point, and how many digits come after that. None if it's longer than 18. What is damaged may have other bytes there: they count as C has
+/// it, and there is no number either if that comes to less than 0.
+fn read(d: &[u8], from: usize) -> Option<(u64, u32)>
+    ensures { result ≡ specs.read d.now from }
+{
+    let n = d.len().saturating_sub(from);
+    if n > 18 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut points: u32 = 0;
+    let mut j = 0;
+    'read: while j < n {
+        let b = at8(d, from + j);
+        if b == 46 && points == 0 {
+            points = (n - 1 - j) as u32;
+        } else {
+            v = v.wrapping_mul(10).wrapping_add((b as u64).wrapping_sub(48));
+        }
+        j += 1;
+    }
+    if v < 9223372036854775808 { Some((v, points)) } else { None }
+}
+
+/// Which step this is, or 15.
+fn which(s: &Steps, by: u64) -> usize
+    ensures value { result ≡ specs.which s.now by }
+    ensures small { result ≤ 15 }
+{
+    let mut k = 0;
+    'which: while k < 15 {
+        if k as u32 + 1 < s.n && at64(&s.by, k) == by {
+            return k;
+        }
+        k += 1;
+    }
+    15
+}
+
+/// Number k of a row came once more. Before it gets too large, the row is halved.
+fn once(l: &mut Vec<u8>, row: usize, k: usize)
+    requires { (row < 4294967296) × (k < 16) }
+    ensures { l.new ≡ specs.once l.old row k }
+{
+    let c = at8(l, row * 16 + k).wrapping_add(1);
+    put8(l, row * 16 + k, c);
+    if c == 255 {
+        for i in 0..16usize {
+            let half = at8(l, row * 16 + i) / 2;
+            put8(l, row * 16 + i, half);
+        }
+    }
+}
+
+/// A new step at place `to`: it came once, and after no other.
+fn anew(l: &mut Vec<u8>, to: usize)
+    requires { to < 16 }
+    ensures { l.new ≡ specs.anew 17 l.old to }
+{
+    for f in 0..17usize {
+        put8(l, f * 16 + to, if f == 16 { 1 } else { 0 });
+    }
+}
+
+/// A step that isn't among them: it takes the next place, or that of the others in turn.
+fn added(s: &mut Steps, by: u64)
+    ensures { s.new ≡ specs.added s.old by }
+{
+    let to = if s.n < 16 { s.n.saturating_sub(1) } else { s.turn % 15 } as usize;
+    if s.n < 16 {
+        s.n += 1;
+    } else {
+        s.turn = s.turn.wrapping_add(1);
+    }
+    put64(&mut s.by, to, by);
+    anew(&mut s.often, to);
+}
+
+/// The number differs by this from the last one. If a context knew the number, that isn't counted.
+fn strode(s: &mut Steps, by: u64, known: bool)
+    ensures { s.new ≡ specs.strode s.old by known }
+{
+    let k = which(s, by);
+    if !known {
+        once(&mut s.often, s.was as usize, k);
+        once(&mut s.often, 16, k);
+    }
+    if k == 15 {
+        added(s, by);
+    }
+    s.was = k as u32;
+}
+
+/// The number that stands in d from `from` on came here. `known`: a context knew it.
+pub fn stepped(s: &mut Steps, d: &[u8], from: usize, known: bool)
+    ensures { s.new ≡ specs.stepped s.old d.now from known }
+{
+    let (v, points) = match read(d, from) {
+        Some(x) => x,
+        None => {
+            s.was = 15;
+            s.n = 0;
+            return;
+        }
+    };
+    if s.n > 0 && points == s.points {
+        let by = v.wrapping_sub(s.last);
+        strode(s, by, known);
+    } else {
+        s.was = 15;
+    }
+    if s.n == 0 {
+        s.n = 1;
+        s.weight = float(BORN);
+    }
+    s.last = v;
+    s.points = points;
+}

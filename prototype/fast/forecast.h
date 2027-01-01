@@ -17,7 +17,8 @@
 enum { FC_K = 16, FC_KINDS = 5 };
 typedef double FcV __attribute__((vector_size(64)));
 typedef struct { FcV P[FC_K][FC_K / 8], w[FC_K / 8], x[FC_K / 8]; int n; } __attribute__((aligned(64))) FcLsq;     // the inverse of the inputs' products, the weights, the inputs
-typedef struct { FcLsq by[2]; double v0, v1, v2, mean; float err[FC_KINDS]; int n, wide; } __attribute__((aligned(64))) FcPlace;   // err: how far off each forecast was lately; wide: did it ever have more than 6 numbers before it?
+typedef struct { int64_t last, by[15]; int points, n, turn; uint32_t was; float weight; uint8_t often[17][16]; } TkSteps;       // see token.h
+typedef struct { FcLsq by[2]; double v0, v1, v2, mean; float err[FC_KINDS]; int n, wide; TkSteps steps; } __attribute__((aligned(64))) FcPlace;   // err: how far off each forecast was lately; wide: did it ever have more than 6 numbers before it?
 typedef struct { double change[FC_K - 2], log[FC_K - 2]; int n; } FcRow;                                           // of the numbers before in this row, the last one first
 typedef struct { double say[FC_KINDS], log0; int best, next; } FcSaid;
 

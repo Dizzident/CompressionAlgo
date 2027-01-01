@@ -5,6 +5,7 @@
 #include "vid.h"
 #include "venc.h"
 #include "frames.h"
+#include "hidden.h"
 #include "samples.h"
 #include "between.h"
 
@@ -57,12 +58,12 @@ static void video_rest_back(Rd *r, uint8_t *out, int64_t n, int depth) {
 }
 
 // What paths tell those that they hold. A frame may be packed on any thread, also on one that was told nothing. So that this makes no difference, all begins there as for a file
-typedef struct { Found given; int no_tokens, no_decimals, no_ranks, no_bits, no_turn, prose, rest, spelled, piece, may_end, rows, trial, film, films, large, over; int64_t most, need, held, hold_most, block, texts; } VTold;
+typedef struct { Found given; int no_tokens, no_decimals, no_counters, no_ranks, no_bits, no_turn, prose, rest, spelled, piece, may_end, rows, trial, film, films, large, over; int64_t most, need, held, hold_most, block, texts; } VTold;
 static VTold v_told(void) {
-    return (VTold){g_given, g_no_tokens, g_no_decimals, g_no_ranks, g_no_bits, g_no_turn, g_prose, g_rest, g_spelled, g_piece, g_may_end, g_rows_known, g_trial, g_film, g_films, g_large, g_over, g_most, g_need, g_held, g_hold_most, g_block, g_texts};
+    return (VTold){g_given, g_no_tokens, g_no_decimals, g_no_counters, g_no_ranks, g_no_bits, g_no_turn, g_prose, g_rest, g_spelled, g_piece, g_may_end, g_rows_known, g_trial, g_film, g_films, g_large, g_over, g_most, g_need, g_held, g_hold_most, g_block, g_texts};
 }
 static void v_tell(VTold t) {
-    g_given = t.given; g_no_tokens = t.no_tokens; g_no_decimals = t.no_decimals; g_no_ranks = t.no_ranks; g_no_bits = t.no_bits; g_no_turn = t.no_turn; g_prose = t.prose; g_rest = t.rest;
+    g_given = t.given; g_no_tokens = t.no_tokens; g_no_decimals = t.no_decimals; g_no_counters = t.no_counters; g_no_ranks = t.no_ranks; g_no_bits = t.no_bits; g_no_turn = t.no_turn; g_prose = t.prose; g_rest = t.rest;
     g_spelled = t.spelled; g_piece = t.piece; g_may_end = t.may_end; g_rows_known = t.rows; g_trial = t.trial; g_film = t.film; g_films = t.films; g_large = t.large; g_over = t.over;
     g_most = t.most; g_need = t.need; g_held = t.held; g_hold_most = t.hold_most; g_block = t.block; g_texts = t.texts;
     g_known.n = g_like.n = 0;                            // what was found for the next call only. video_encode() forgets it, too
@@ -147,7 +148,9 @@ static VMap *v_map_shift(int z, int most) {              // z bits at the bottom
 }
 static int64_t video_maps(const VLayout *l) { int64_t c = 0; for (int k = 0; k < V_PLANES; k++) c += l->map[k] && (!k || l->map[k] != l->map[k - 1]); return c * (int64_t)sizeof(VMap); }
 static int video_may_odd(const VLayout *l) { int any = 0; for (int k = 0; k < V_PLANES; k++) any |= l->map[k] != NULL; return any && !l->aside && !l->w.some && l->wide == 2; }
-static void video_free(VFound *f) { for (int k = 0; k < V_PLANES; k++) if (!k || f->l.map[k] != f->l.map[k - 1]) free((void *)f->l.map[k]); free(f->from); *f = (VFound){0}; }
+static void video_unmake(struct VMade *m);
+static void video_unmap(VLayout *l) { for (int k = V_PLANES - 1; k >= 0; k--) { if (!k || l->map[k] != l->map[k - 1]) free((void *)l->map[k]); l->map[k] = NULL; } }
+static void video_free(VFound *f) { video_unmake(f->made); video_unmap(&f->l); free(f->from); *f = (VFound){0}; }
 static void video_map_put(Buf *out, const VLayout *l, int k) {
     const VMap *const m = l->map[k];
     if (!m || (k && m == l->map[k - 1])) { put_u64(out, m != NULL); return; }
@@ -239,7 +242,7 @@ static int video_bits(const uint8_t *in, VFound *f) {
     free(often);
     int even = !(f->pad & 1); for (int k = 0; k < planes; k++) even &= !((l->at[k] | l->line[k] | l->dx[k]) & 1);
     if (full && even && l->wide == 2 && !l->w.some) {   // more bits than the video coder takes, and all in use
-        for (int k = 0; k < planes; k++) if (!k || l->map[k] != l->map[k - 1]) free((void *)l->map[k]);
+        video_unmap(&f->l);
         VMap *const m = v_map_shift(tops - 14, (1 << tops) - 1);
         for (int k = 0; k < planes; k++) f->l.map[k] = m;
         f->l.aside = tops - 14; bits = 14; f->sure = 0;  // (the lowest bits, which don't go through the video coder, may not be noise after all)
@@ -329,7 +332,7 @@ static int video_fits(const VFound *f, int64_t n) {
     const int64_t W = f->h.p[0].W, H = f->h.p[0].H;
     int ok = f->frames > 0 && f->bytes >= 256 && f->bytes <= n && W >= 16 && H >= 16 && W <= 1 << 16 && H <= 1 << 16 && (W + 256) * (H + 8) <= 16 * f->bytes && vf_order_is(f->from, f->frames, f->bytes, n);        // as video_decode() asks for
     for (int k = 0; k < f->h.planes; k++) ok &= f->h.p[k].W > 0 && f->h.p[k].H > 0;
-    const int64_t work = v_holds(&f->h, 1), plain = video_plain_holds(f->bytes);
+    const int64_t maps = (V_PLANES + 1) * (int64_t)sizeof(VMap), work = v_holds(&f->h, 1) + maps, plain = video_plain_holds(f->bytes) + maps;     // maps: tables that it may get, which the reader holds beside either
     return ok && video_covers(&f->h, &f->l, f->pad, f->l.w.some ? f->bytes / f->l.w.bytes * f->l.w.some : f->bytes) && g_held + (work > plain ? work : plain) <= g_hold_most;       // 8K with 4:4:4 is too large
 }
 // About how many bits the differences of n samples take: all as large as their mean, or most 0 and few large ones
@@ -359,10 +362,12 @@ static VMoved video_moved(const uint8_t *in, const VFound *f, int t) {
     free(s); free(had);
     return m;
 }
+enum { VIDEO_RUN = 32 };                                 // samples that are looked at in one place
+static int video_narrow(const VFound *f) { return f->h.p[0].W <= VIDEO_RUN; }      // then that says nothing
 // What a frame would take, about: from short runs of samples in all of them, by the samples around each or by the same place in the frame before, whichever is better there. moves: or where that was before, in
 // a few of the frames
 static double video_guess(const uint8_t *in, const VFound *f, int moves) {
-    enum { RUN = 32, RUNS = 1024 };
+    enum { RUN = VIDEO_RUN, RUNS = 1024 };
     const VLayout *const l = &f->l; int64_t upto[V_PLANES], all = 0; double bits = 0; uint64_t x = 0; int runs = 0, of = 0; VMoved moved = {0}; const int pairs = moves && f->frames > 5 ? 4 : f->frames - 1;
     for (int k = 0; k < f->h.planes; k++) upto[k] = all += (int64_t)f->h.p[k].W * f->h.p[k].H;
     for (int i = 0; i < RUNS; i++) {
@@ -397,7 +402,7 @@ static double video_guess(const uint8_t *in, const VFound *f, int moves) {
     free(moved.to); free(moved.has);
     return runs ? bits / runs / RUN / 8 * (double)all : 0;
 }
-typedef struct { double guess, quick, near; } VLook;     // of a frame: about what a film takes, and zstd at its fastest. near: what the film takes of a small part, against the path for pictures
+typedef struct { double guess, quick, all, near; } VLook;        // of a frame: about what a film takes, zstd at its fastest, and all its bytes. near: what the film takes of a small part, against the path for pictures
 // No part shows what comes again from far away, or what sorting all of it makes of flat areas. But then zstd at its fastest saves much, too. If the film takes less than a fifth of the data: does zstd save so
 // much of what the film saves, counted in bits? film: what it takes of a frame.
 // VIDEO_NEARLY by the guess: then the usual paths have the first turn. They won for 18 of 20 such films. For the other two video_or() tries the film then.
@@ -405,17 +410,18 @@ typedef struct { double guess, quick, near; } VLook;     // of a frame: about wh
 // drawn film, and made-up ones where text, drawings and photos move)
 #define VIDEO_NEARLY 0.8
 #define VIDEO_HALF 0.5
-static int video_repeats(const VFound *f, const VLook *look, double film, double much) { const double all = (double)f->bytes; return film * 5 < all && log(all / look->quick) > much * log(all / film); }
+static int video_repeats(const VLook *look, double film, double much) { return film * 5 < look->all && log(look->all / look->quick) > much * log(look->all / film); }
 // Much that isn't video looks like it to the finder: tables, code, sets of small pictures, all with rows that are equally long. There the same bytes come again, and zstd at its fastest makes far less of a
 // frame than a film would take: for 243 clips and films the guess was at most 1.3 times as much as it, and for 37 of 45 other files, that the finder took for films, 1.6 to 10 times.
 // It refuses photos that move as a whole, too, since the guess doesn't see that (13 made-up clips). Those come second, see video_worth()
-static int video_hopeless(const uint8_t *in, const VFound *f, VLook *look) {
+// given, as: the data as the usual paths get it. If the colors were made from fewer samples, `in` holds those, and zstd makes far less of them
+static int video_hopeless(const uint8_t *in, const VFound *f, const uint8_t *given, const VFound *as, VLook *look) {
     if (f->frames < 2) return 1;                      // nothing to compare
     enum { MOST = 4 << 20 };
-    const int a = f->frames / 2; int b = a + 1; while (b < f->frames && f->from[b] + f->bytes - f->from[a] <= MOST) b++;
-    const double guess = video_guess(in, f, 0) + (double)v_aside(&f->l, f->bytes), quick = (double)quick_size(in + f->from[a], f->from[b - 1] + f->bytes - f->from[a]) / (b - a);
+    const int a = f->frames / 2; int b = a + 1; while (b < f->frames && as->from[b] + as->bytes - as->from[a] <= MOST) b++;
+    const double guess = video_guess(in, f, 0) + (double)v_aside(&f->l, f->bytes), quick = (double)quick_size(given + as->from[a], as->from[b - 1] + as->bytes - as->from[a]) / (b - a);
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "frames of %lld bytes, %d x %d, %d of them: about %.0f as video, and %.0f at the fastest\n", (long long)f->bytes, f->h.p[0].W, f->h.p[0].H, f->frames, guess, quick);
-    look->guess = guess; look->quick = quick;
+    look->guess = guess; look->quick = quick; look->all = (double)as->bytes;
     return guess > 1.4 * quick + (double)f->bytes / 256 + 100;
 }
 // If that doesn't tell, a part of some frames is packed both ways: from a place such that half of all change is where more changes. If the usual paths are better there, they may still be worse for all that
@@ -551,7 +557,7 @@ static int video_better(const uint8_t *in, int64_t n, const VFound *f, int depth
     if (part.far) return 0;
     look->near = part.usual > 0 ? part.film / part.usual : 0;
     if (whole) return 2;
-    if (!l->aside && look->near < (l->dx[0] < 3 * l->wide ? VIDEO_OPEN : VIDEO_OPEN_COLORS) && !video_repeats(f, look, look->guess, VIDEO_HALF)) return 1;
+    if (!l->aside && look->near < (l->dx[0] < 3 * l->wide ? VIDEO_OPEN : VIDEO_OPEN_COLORS) && !video_repeats(look, look->guess, VIDEO_HALF)) return 1;
     // Then a larger one with all paths, which takes a third to a half as long as packing the film
     VPart is[2] = {l->aside ? part : video_part(in, f, T, W, H, place[0], 1, depth, NULL), {0, 0, 1, 0}};
     if (is[0].far) return 0;
@@ -598,25 +604,6 @@ static int video_likely(const uint8_t *in, const VFound *f, const int64_t *from,
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "frames %d to %d of %d: %lld bytes, and %lld at the fastest\n", a, b, frames, (long long)(at[b] - at[a]), (long long)quick);
     return at[b] - at[a] + (b - a) * v_aside(&f->l, f->bytes) < quick + 1000;
 }
-// A picture that was cut into frames goes on in the next one. In a film, the first rows of a frame differ more from the last ones of the frame before it than rows inside of frames do (20 times as much in films of what a sensor
-// sees), however little it helps to have seen that frame. Every second row, as colors may be in turn. This says nothing where frames have places between them, as those have that were found at the edges in a picture. They cover
-// less of the data than it does
-static int video_stops(const uint8_t *in, const VFound *f, const VFound *still) {
-    enum { SOME = 8, INSIDE = 16 };
-    const VLayout *const l = &f->l; const int m = f->frames - 1, W = f->h.p[0].W, H = f->h.p[0].H, some = m < SOME ? m : SOME;
-    if (some < 1 || H < 8 || (double)f->bytes * f->frames < 0.95 * (double)still->bytes) return 0;
-    uint16_t *const a = got(malloc((size_t)W * 2 * sizeof *a)), *const b = a + W; double edge = 0, inside = 1;
-    #define V_APART(sum, x, y, z, u) do { video_row(l, in + (x), 0, y, 0, W, a); video_row(l, in + (z), 0, u, 0, W, b); int64_t s_ = 0; for (int i = 0; i < W; i++) s_ += abs(a[i] - b[i]); sum += (double)s_; } while (0)
-    for (int k = 0; k < some; k++) {
-        const int t = (int)((int64_t)k * m / some); const int64_t x = f->from[t], z = f->from[t + 1];
-        for (int r = 0; r < 2; r++) V_APART(edge, x, H - 2 + r, z, r);
-        for (int j = 0; j < INSIDE; j++) { const int y = (int)((int64_t)(H - 3) * (2 * j + 1) / (2 * INSIDE)); V_APART(inside, x, y, x, y + 2); }
-    }
-    #undef V_APART
-    free(a);
-    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "frames or one picture? Rows differ %.2f times as much where the next one begins\n", edge * INSIDE / 2 / inside);
-    return edge * INSIDE / 2 > 2 * inside;
-}
 // What was found may be frames, or one picture, of which these are parts. Then it doesn't help to have seen the one before. All samples with one color at each place, so in the middle of them, a part of three frames tells
 static int video_goes_on(const uint8_t *in, const VFound *f) {
     enum { SIDE = 384 };
@@ -659,6 +646,144 @@ static int video_cells(const uint8_t *in, const VFound *f) {
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "one picture in cells: %lld, and %lld or %lld by the path for pictures, for %d parts of %lld bytes\n", (long long)cells, (long long)one, (long long)two, PARTS, (long long)m);
     return cells <= one && cells <= two;
 }
+// ---------------------------------------------------------------- colors that were made from fewer samples (hidden.h)
+// The film that they were made from takes the place of each frame, and all else stays as it is: a smaller file, which is packed like any other. It's restored at the end of the place that the larger one
+// has. From there on each frame is brought to its place, the first one first: what is still needed always lies behind that, so it takes no memory besides.
+enum { VIDEO_HIDDEN = V_PLANES + 1, HC_ROWS = 64 };      // instead of the number of planes. How many rows a thread makes at a time
+typedef struct { uint32_t *at; uint8_t *is; int n, room; } HcOdd;       // the bytes of a frame that the colors made from it don't give: where, and what they are
+typedef struct VMade { HcFilm h; VFound f; uint8_t *x; int64_t n; HcOdd *odd; } VMade;           // the smaller film: x with n bytes, of which f are the frames. odd: for each of them, or NULL
+static void video_unmake(VMade *m) {
+    if (!m) return;
+    for (int i = 0; m->odd && i < m->f.frames; i++) free(m->odd[i].at), free(m->odd[i].is);
+    free(m->odd); free(m->x); video_free(&m->f); free(m);
+}
+static int video_odd_same(const HcOdd *o) { return o->n && o->n == o[-1].n && !memcmp(o->at, o[-1].at, (size_t)o->n * sizeof *o->at) && !memcmp(o->is, o[-1].is, (size_t)o->n); }       // as in the frame before
+static VShape hc_shape(const HcFilm *h) { int size[V_PLANES][2] = {{h->W, h->H}}; for (int k = 1; k < V_PLANES; k++) size[k][0] = hc_cells(h->W, h->sx), size[k][1] = hc_cells(h->H, h->sy); return v_shape(3 + hc_ninth(h), 8, (const int (*)[2])size); }
+static VLayout hc_layout(const HcFilm *h) {
+    const int64_t cells = hc_cells(h->W, h->sx), first = hc_first(h), all = cells * hc_cells(h->H, h->sy); VLayout l = {.wide = 1};
+    for (int k = 0; k < 3 + hc_ninth(h); k++) l.at[k] = k ? first + (k - 1) * all : 0, l.line[k] = k ? cells : h->W + h->pad, l.dx[k] = 1;
+    return l;
+}
+// How many bytes may colors come out otherwise that were made from fewer samples? What was made from half as many takes half as much, about. With each of these bytes for one, more than 0.6 of all that is never worth it
+static double video_odd_most(const uint8_t *in, const VFound *f) { return 0.6 * (0.2 * (double)quick_size(in + f->from[0], f->bytes) + video_guess(in, f, 0) * (f->frames - 1)); }
+// The film that f's colors were made from, or NULL. exact: with what comes out otherwise, and with all that lies between the frames. If not: only the frames
+static VMade *video_made(const uint8_t *in, int64_t n, const VFound *f, int exact) {
+    if (f->frames < 2 || f->mosaic || SWITCH("COLORS_AS_THEY_ARE")) return NULL;
+    HcBack *const t = got(malloc(sizeof *t)); VMade *const v = got(calloc(1, sizeof *v)); const HcFilm *const h = &v->h; const int frames = f->frames; const int64_t *const from = f->from;
+    if (!hc_find(in, f, &v->h, t, video_odd_most) || hc_size(h) >= f->bytes) { free(t); free(v); return NULL; }
+    const int64_t m = hc_size(h); int64_t end = 0;
+    VFound *const g = &v->f; *g = (VFound){.h = hc_shape(h), .l = hc_layout(h), .bytes = m, .frames = frames, .pad = h->pad, .sure = f->sure, .kind = "hidden", .from = got(malloc((size_t)(frames + 1) * sizeof *g->from))};
+    for (int i = 0; i < frames; i++) { g->from[i] = end + (exact ? from[i] - (i ? from[i - 1] + f->bytes : 0) : 0); end = g->from[i] + m; }
+    v->n = end + (exact ? n - from[frames - 1] - f->bytes : 0);
+    uint8_t *const x = v->x = got(malloc((size_t)v->n + 32)); if (exact) v->odd = got(calloc((size_t)frames, sizeof *v->odd));
+    if (exact) memcpy(x + end, in + from[frames - 1] + f->bytes, (size_t)(v->n - end));
+#pragma omp parallel num_threads(g_threads)
+    {
+        int32_t *const add = got(malloc((size_t)(h->W + 2) * 3 * sizeof *add)); uint8_t *const back = got(malloc((size_t)f->bytes));
+#pragma omp for schedule(dynamic, 1)
+        for (int i = 0; i < frames; i++) {
+            const uint8_t *const o = in + from[i]; uint8_t *const to = x + g->from[i];
+            hc_frame_in(h, t, o, to, NULL);
+            if (!exact) continue;
+            const int64_t gap = i ? from[i - 1] + f->bytes : 0; HcOdd *const q = v->odd + i; memcpy(to - (from[i] - gap), in + gap, (size_t)(from[i] - gap));
+            hc_part_out(h, to, back, 0, h->H, add);
+            for (int64_t p = 0; p < f->bytes; p += 256) {
+                const int64_t e = p + 256 < f->bytes ? p + 256 : f->bytes; if (!memcmp(o + p, back + p, (size_t)(e - p))) continue;
+                for (int64_t j = p; j < e; j++) if (o[j] != back[j]) {
+                    if (q->n == q->room) q->room = q->room * 2 + 256, q->at = got(realloc(q->at, (size_t)q->room * sizeof *q->at)), q->is = got(realloc(q->is, (size_t)q->room));
+                    q->at[q->n] = (uint32_t)j; q->is[q->n++] = o[j];
+                }
+            }
+        }
+        free(add); free(back);
+    }
+    free(t);
+    int64_t odds = 0; for (int i = 0; i < frames && exact; i++) if (!i || !video_odd_same(v->odd + i)) odds += v->odd[i].n;
+    // Each of the others takes about a byte (0.35 to 1.5). A first frame takes at least a fifth of what zstd makes of it at its fastest, and that is all where nothing moves
+    const double gain = odds ? 0.2 * (double)(quick_size(in + from[0], f->bytes) - quick_size(x + g->from[0], m)) + (video_guess(in, f, 0) - video_guess(x, g, 0)) * (frames - 1) : 1;
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "hidden colors: %lld bytes come out otherwise, and the film takes about %.0f less\n", (long long)odds, gain);
+    if ((double)odds >= gain || !video_fits(g, v->n)) { video_unmake(v); return NULL; }
+    return v;
+}
+static void hc_table_put(Buf *b, const int32_t *a, int n) { for (int i = 0; i < n; i++) put_u64(b, zigzag(a[i] - (i ? a[i - 1] : 0))); }
+static void hc_table_get(Rd *r, int32_t *a, int n, int room, int low) {          // where there is no entry, the last one stands
+    const int64_t most = (int64_t)HC_Y / 2 << low; int64_t v = 0;     // three of these numbers together have 32 bits at the most
+    for (int i = 0; i < room; i++) { if (i < n) { v += unzigzag(get_in(r, 0, 4 * most)); must(v >= -most && v < 2 * most); } a[i] = (int32_t)v; }
+}
+// What makes f of the smaller film, which has to follow. What is held for it is counted until the caller takes that back
+static void video_made_out(const VFound *f, Buf *out, int depth) {
+    const HcFilm *const h = &f->made->h; const HcOdd *const odd = f->made->odd;
+    put_u64(out, PATH_VIDEO); put_u64(out, VIDEO_HIDDEN); put_u64(out, (uint64_t)(h->sx * 2 + h->sy)); put_u64(out, (uint64_t)(h->fill + 1));
+    put_u64(out, (uint64_t)h->W); put_u64(out, (uint64_t)h->H); put_u64(out, (uint64_t)h->bytes); put_u64(out, (uint64_t)h->pad); put_u64(out, (uint64_t)h->line); put_u64(out, (uint64_t)h->dx);
+    for (int k = 0; k < (h->fill < 0 ? 3 : 4); k++) put_u64(out, (uint64_t)h->at[k]);
+    put_u64(out, (uint64_t)h->n[0]); put_u64(out, (uint64_t)h->n[1]); put_u64(out, (uint64_t)h->ny); put_u64(out, (uint64_t)h->low); put_u64(out, (uint64_t)h->maps);
+    put_u64(out, (uint64_t)f->frames);
+    #define HC_GAP(i) (f->from[i] - ((i) ? f->from[(i) - 1] + f->bytes : 0))
+    for (int i = 0; i < f->frames; ) { const int64_t gap = HC_GAP(i); int c = 1; while (i + c < f->frames && HC_GAP(i + c) == gap) c++; put_u64(out, (uint64_t)gap); put_u64(out, (uint64_t)c); i += c; }
+    #undef HC_GAP
+    // The tables, how many bytes of each frame are otherwise (1: the same ones as in the frame before), where they are, and what they are
+    Buf q = {0}, at = {0}, is = {0};
+    for (int c = 0; c < 3; c++) for (int k = 0; k < 2; k++) hc_table_put(&q, h->add[c][k], h->n[k]);
+    hc_table_put(&q, h->y, h->ny); put_some(&q, h->map, h->maps);
+    for (int i = 0; i < f->frames; i++) {
+        const HcOdd *const o = odd + i; const int again = i && video_odd_same(o);
+        put_u64(&q, again ? 1 : o->n ? (uint64_t)o->n + 1 : 0);
+        for (int j = 0; j < o->n && !again; j++) put_u64(&at, o->at[j] - (j ? o->at[j - 1] : 0));
+        if (!again) put_some(&is, o->is, o->n);
+    }
+    put_some(&q, at.p, at.n); put_some(&q, is.p, is.n); free(at.p); free(is.p);
+    put_u64(out, (uint64_t)q.n);
+    const int64_t before = out->n; video_rest(q.p, q.n, q.n, out, depth);
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "what makes the colors: %lld -> %lld\n", (long long)q.n, (long long)(out->n - before));
+    holds(q.n); g_texts += q.n;                          // it's there until the end
+    video_holds(h->bytes);                               // and one frame at a time
+    free(q.p);
+}
+// What the second of two frames takes in a small part: W x H samples of every plane, from x0, y0 on
+static int64_t video_takes(const uint8_t *in, const VFound *f, int t, int x0, int y0, int W, int H) {
+    const int planes = f->h.planes, size[V_PLANES][2] = {{W, H}, {W, H}, {W, H}, {W, H}}; const VShape h = v_shape(planes, f->h.bits, size); const int64_t plane = 2 * (int64_t)W * H, bytes = plane * planes, from[2] = {0, bytes};
+    VLayout o = {.wide = 2}; VOut v = {0}; int64_t at[3]; uint8_t given[2]; uint16_t *const x = got(malloc((size_t)bytes * 2)), *to = x;
+    for (int k = 0; k < planes; k++) o.at[k] = k * plane, o.dx[k] = 2, o.line[k] = 2 * (int64_t)W;
+    for (int i = 0; i < 2 * planes; i++) for (int y = 0; y < H; y++, to += W) video_row(&f->l, in + f->from[t + i / planes], i % planes, y0 + y, x0, W, to);
+    v_encode((const uint8_t *)x, from, &h, &o, bytes, 2, 2, &v, at, given, -1, 1); free(x); free(v.p);
+    return at[2] - at[1];
+}
+// A film of a sensor may have one plane, in which colors take turns, or one for each place of a cell. In 30 films, four took 2.7% less to 1.1% more, by noise and scene. 2 or 4 small parts tell: they chose what was better
+// for 27 of these, and lost 0.26% at most with the others. In all that took 0.65% less than one plane, where 0.67% was possible, and four for every film took 0.46% less. No more than a sixteenth of all samples are packed
+// for it. Returns what the better way takes, as a part of what one plane does
+static double video_apart(const uint8_t *in, int64_t n, VFound *f) {
+    enum { SIDE = VF_SMALL_WHOLE < 1 << 20 ? 64 : 192, PARTS = 4 };         // at the corners; smaller ones for tests
+    const VLayout *const l = &f->l; const int W = f->h.p[0].W, H = f->h.p[0].H, S = W < SIDE ? W : SIDE, D = H < SIDE ? H : SIDE; const int64_t may = (int64_t)W * H * f->frames / (16 * 4 * S * D); const int parts = may < 2 * PARTS ? 2 : PARTS;
+    if (!f->mosaic || f->h.planes != 1 || f->pad || (W | H) & 1 || W < 64 || H < 64 || f->frames < 2 || may < 2) return 1;
+    int64_t green[2] = {0}, one = 0, four = 0; uint64_t at = 0;
+    for (int k = 0; k < 1 << 12; k++) {                  // which two places of a cell are alike?
+        const uint8_t *const p = in + f->from[(int64_t)k * f->frames >> 12]; const int64_t y = vp_any(&at, H / 2) * 2, x = vp_any(&at, W / 2) * 2;
+        green[0] += abs(video_at(l, p, 0, y, x) - video_at(l, p, 0, y + 1, x + 1)); green[1] += abs(video_at(l, p, 0, y, x + 1) - video_at(l, p, 0, y + 1, x));
+    }
+    VFound c; vp_lay(&c, W, H, 1, f->h.bits, green[1] < green[0], 0); free(c.from);      // one byte for each sample
+    for (int k = 0; k < 4; k++) c.l.at[k] = l->at[0] + c.l.at[k] % W * l->dx[0] + c.l.at[k] / W * l->line[0], c.l.line[k] = 2 * l->line[0], c.l.dx[k] = 2 * l->dx[0];
+    c.l.wide = l->wide; c.l.w = l->w; c.l.aside = l->aside; c.bytes = f->bytes; c.frames = f->frames; c.from = f->from; c.mosaic = 1;
+    int is = video_fits(&c, n), shared = 1; uint32_t *const often = got(malloc(sizeof *often << 16));
+    if (l->wide == 2 && !l->aside) for (int k = 0; k < 4 && shared; k++) {               // sensors may have a gain for each color, so that values are missing in its plane that others have
+        memset(often, 0, sizeof *often << 16);
+        for (int i = 0; i < 1 << 16; i++) often[video_at(&c.l, in + f->from[(int64_t)i * f->frames >> 16], k, vp_any(&at, H / 2), vp_any(&at, W / 2))]++;
+        shared = video_gain(often, often, 0) < 2 * VO_LEAST;
+    }
+    free(often);
+    if (shared) for (int k = 0; k < 4; k++) c.l.map[k] = l->map[0]; else is = is && video_bits(in, &c);
+    if (is) {
+#pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1) reduction(+ : one, four)
+        for (int i = 0; i < 2 * parts; i++) {
+            const int k = i / 2, x = k == 0 || k == 3 ? (W - S) / 2 : 0, y = k % 2 ? (H - D) / 2 : 0, t = (int)((int64_t)(f->frames - 2) * (2 * k + 1) / (2 * parts));
+            if (i % 2) four += video_takes(in, &c, t, x, y, S / 2, D / 2); else one += video_takes(in, f, t, 2 * x, 2 * y, S, D);
+        }
+        if (SWITCH("FAST_DEBUG")) fprintf(stderr, "a sensor: %lld in one plane, %lld in four (%+.2f%%), %d parts\n", (long long)one, (long long)four, 100 * ((double)four / (double)one - 1), parts);
+        is = SWITCH("FOUR") ? atoi(getenv("FOUR")) : four < one;
+    }
+    if (!shared) video_unmap(is ? &f->l : &c.l);
+    if (is) *f = c;
+    return is ? (double)four / (double)one : 1;
+}
 static int video_none(const uint8_t *in, int64_t n, Buf *out, int depth) {
     if (!g_large || depth) return 0;
     put_u64(out, PATH_VIDEO); put_u64(out, 0);           // no frames after all, so all of it lies between them
@@ -687,29 +812,22 @@ static int video_worth(const uint8_t *in, const VFound *f, int64_t limit) {
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "worth it? %.0f and %.0f for each of %d, against %lld (guess: %.0f)\n", first, other, f->frames - 1, (long long)limit, each);
     return VIDEO_DOUBTS || first + 0.8 * (other < each ? other : each) * (f->frames - 1) <= (double)limit;
 }
-// Returns 0 if there is no film, or if an estimate spoke against it (*doubt holds it then), 1 if it is packed as one, and 2 if the usual paths may still be better.
-// limit: if it isn't 0, the film in *doubt is packed, whatever the estimates said, but only as long as it takes no more than that
-static int video_encode(const uint8_t *in, int64_t n, Buf *out, int depth, VFound *doubt, int64_t limit) {
-    if (SWITCH("VIDEO_NEVER") && !depth) return 0;
-    if (g_trial || g_films >= VIDEO_DEEP || g_film >> depth & 1 || g_held + (g_large ? 0 : n + 4096 + need_of(n)) > g_hold_most) return 0;
-    const int64_t start = out->n;
-    const int over = g_over;
-    VFound f = {0}, still = {0}; VLook look = {0};
-    if (limit) f = *doubt, *doubt = (VFound){0};
-    int is = limit || vf_find(in, n, &f, &still);
-    if (still.frames && !(video_fits(&f, n) && (video_stops(in, &f, &still) || video_goes_on(in, &f)))) { video_free(&f); f = still; } else video_free(&still);
-    is = is && (limit || video_fits(&f, n));
-    if (is) g_known.n = g_like.n = 0;
-    if (is && !limit && !video_bits(in, &f)) is = 0;
-    const int decided = (g_large && !depth) || SWITCH("VIDEO_ALWAYS");
-    if (is && !decided && f.frames == 1 && !limit) is = video_cells(in, &f);
-    if (is && !decided && !limit && f.frames > 1) {
-        const int whole = n <= VIDEO_WHOLE && !g_large, no = video_hopeless(in, &f, &look), late = VIDEO_DOUBTS || (!no && !f.sure && (whole || f.l.dx[0] >= 3 * f.l.wide) && video_repeats(&f, &look, look.guess, VIDEO_NEARLY));
-        is = no || late ? 0 : f.sure ? 1 : video_better(in, n, &f, depth, whole, &look);
-        if (!is && (whole || no || late)) { *doubt = f; return 0; }
+// Packs frames as a film. Returns 0 if they are none, or if it's no good, -1 if an estimate spoke against it, 1 if it's done, and 2 if the usual paths may still be better.
+// limit: if it isn't 0, no estimate is asked, but it may take no more than that
+static int video_film(const uint8_t *all, int64_t whole_n, VFound *of, Buf *out, int depth, int64_t limit) {
+    const int64_t start = out->n, held = g_held, texts = g_texts;
+    const int over = g_over, decided = (g_large && !depth) || SWITCH("VIDEO_ALWAYS"), whole = whole_n <= VIDEO_WHOLE && !g_large;
+    const VMade *const made = of->made; const uint8_t *const in = made ? made->x : all; const int64_t n = made ? made->n : whole_n; VFound *const found = made ? &of->made->f : of;       // from here on, the film that is packed
+    if (!limit && !video_bits(in, found)) return 0;
+    VFound f = *found; VLook look = {0}; int is = 1;
+    if (!decided && f.frames == 1 && !limit) is = video_cells(in, &f);
+    if (!decided && !limit && f.frames > 1) {
+        const int no = video_hopeless(in, &f, all, of, &look), late = VIDEO_DOUBTS || (!no && !f.sure && (whole || f.l.dx[0] >= 3 * f.l.wide) && video_repeats(&look, look.guess, VIDEO_NEARLY));
+        is = no || late ? 0 : f.sure && !video_narrow(&f) ? 1 : video_better(in, n, &f, depth, whole, &look);      // (planes may be too narrow for the guess: then it said nothing. If no part tells anything either, both ways are packed)
+        if (!is && (whole || no || late)) return -1;
     }
-    if (!is) video_free(&f);
-    if (!is) return video_none(in, n, out, depth);
+    if (!is) return 0;
+    look.near *= video_apart(in, n, found); f = *found;
     // a frame that is the same as the one before it isn't coded at all: screens and drawn pictures often stand still, and cameras' at another rate have some twice
     int64_t *const at = got(malloc((size_t)(2 * f.frames + 1) * sizeof *at)), *const from = at + f.frames + 1;
     VOut v = {.most = limit}; const int64_t low = v_aside(&f.l, f.bytes); uint8_t *const given = got(malloc((size_t)f.frames * 2)), *const again = given + f.frames; int givens = 0, frames = 0;
@@ -717,27 +835,28 @@ static int video_encode(const uint8_t *in, int64_t n, Buf *out, int depth, VFoun
     for (int t = 0; t < f.frames; t++) again[t] = t && !memcmp(in + f.from[t], in + f.from[t - 1], (size_t)f.bytes);
     for (int t = 0; t < f.frames; t++) if (!again[t]) from[frames++] = f.from[t];
     if (limit && frames > 1) {
-        const VFound all = {.h = f.h, .l = f.l, .from = from, .frames = frames, .bytes = f.bytes};
-        if (!video_worth(in, &all, limit)) { free(at); free(given); video_free(&f); return 0; }
+        const VFound they = {.h = f.h, .l = f.l, .from = from, .frames = frames, .bytes = f.bytes};
+        if (!video_worth(in, &they, limit)) { free(at); free(given); return 0; }
     }
     const int usual = video_group(in, &f), groups = (frames + usual / 2) / usual, group = groups < 2 ? frames : (frames + groups - 1) / groups;
     v_encode(in, from, &f.h, &f.l, f.bytes, frames, group, &v, at, given, depth, g_threads);
     for (int t = 0; t < frames; t++) givens += given[t];
     if (SWITCH("VIDEO_SIZES")) for (int t = 0; t < frames; t++) fprintf(stderr, "size %d %d %lld\n", frames, t, (long long)(at[t + 1] - at[t]));
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "video: %d frames of %lld bytes, %d are repeated, %s, %d x %d, %d bits, from %lld, groups of %d, %d the usual way: %lld -> %lld\n", f.frames, (long long)f.bytes, f.frames - frames, f.kind, f.h.p[0].W, f.h.p[0].H, f.h.bits, (long long)f.from[0], group, givens, (long long)f.bytes * f.frames, (long long)v.n);
-    if (v.bad) { free(v.p); free(at); free(given); video_free(&f); return video_none(in, n, out, depth); }
-    int both = limit || (is == 2 && (look.near >= VIDEO_OPEN || video_repeats(&f, &look, (double)v.n / f.frames, VIDEO_HALF)));
+    if (v.bad) { free(v.p); free(at); free(given); return 0; }
+    int both = limit || (is == 2 && (look.near >= VIDEO_OPEN || (look.near <= 0 && video_narrow(&f)) || video_repeats(&look, (double)v.n / f.frames, VIDEO_HALF)));
     if (is == 2 && !both) {                              // or if zstd finds much that repeats, however far apart: so for 61 of 188 more films. They won for 35 of these, and for 2 of the others. And for all of 26 sets of small pictures
-        const int64_t far = video_far(in, n, 3, 1); const double film = (double)(v.n + low * frames) + (double)(n - f.bytes * f.frames) * (double)(at[1] - at[0]) / (double)f.bytes;
-        both = far * 2 < n && (double)far < 2 * film;
+        const int64_t far = video_far(all, whole_n, 3, 1); const double film = (double)(v.n + low * frames) + (double)(n - f.bytes * f.frames) * (double)(at[1] - at[0]) / (double)f.bytes;
+        both = far * 2 < whole_n && (double)far < 2 * film;
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "with far repeats %lld, against a film of about %.0f\n", (long long)far, film);
     }
-    if (frames == 1 && f.frames > 1 && n <= VIDEO_WHOLE && !g_large && !decided) both = 1;       // all frames are the same picture: then the film only spares the repeats, and the usual paths do that too
+    if (frames == 1 && f.frames > 1 && whole && !decided) both = 1;       // all frames are the same picture: then the film only spares the repeats, and the usual paths do that too
     if (f.frames == 1 && !both && !decided) both = video_far(in, n, -5, 1) * 14 < video_far(in, n, -5, 0) * 13;       // no part shows whether much of a picture comes again. zstd at its fastest does, with a look for long repeats and without
     const int64_t lows = low * (frames - givens);
-    int ok = (v.n + lows < f.bytes * f.frames / 8 * 7 && (both || video_likely(in, &f, from, at, frames))) || decided;
+    int ok = (v.n + lows < of->bytes * f.frames / 8 * 7 && (both || video_likely(in, &f, from, at, frames))) || decided;
     if (ok) {
         g_given.have = g_no_bits = g_no_turn = 0;        // this was for all of the data, and not for the rest
+        if (made) video_made_out(of, out, depth);
         video_holds(v_holds(&f.h, 1) + video_maps(&f.l));
         if (givens) video_holds(video_plain_holds(f.bytes));
         put_u64(out, PATH_VIDEO);
@@ -786,13 +905,40 @@ static int video_encode(const uint8_t *in, int64_t n, Buf *out, int depth, VFoun
         free(part[0].p); free(part[1].p);
         free(gap); free(piece); free(odd.p);
     }
-    free(v.p); free(at); free(given); video_free(&f);
-    if (ok && g_over) {                                  // what lies between the frames takes too much memory
-        out->n = start; g_over = over;
-        return video_none(in, n, out, depth);
-    }
-    g_over = over;
+    free(v.p); free(at); free(given);
+    ok = ok && !g_over;                                  // what lies between the frames takes too much memory
+    if (!ok) out->n = start;
+    g_over = over; g_held = held; g_texts = texts;
     return ok && both ? 2 : ok;
+}
+// Returns 0 if there is no film, or if an estimate spoke against it (*doubt holds it then), 1 if it is packed as one, and 2 if the usual paths may still be better.
+// limit: if it isn't 0, the film in *doubt is packed, whatever the estimates said, but only as long as it takes no more than that
+static int video_encode(const uint8_t *in, int64_t n, Buf *out, int depth, VFound *doubt, int64_t limit) {
+    if (SWITCH("VIDEO_NEVER") && !depth) return 0;
+    if (g_trial || g_films >= VIDEO_DEEP || g_film >> depth & 1 || g_held + (g_large ? 0 : n + 4096 + need_of(n)) > g_hold_most) return 0;
+    VFound f = {0}, still = {0};
+    if (limit) f = *doubt, *doubt = (VFound){0};
+    int is = limit || vf_find(in, n, &f, &still);
+    const int covers = f.mosaic && (double)f.bytes * f.frames > 0.95 * (double)still.bytes;       // a sensor's film with a plane for each place of a cell takes as little as one long picture. Stripes of a photo leave some of it out
+    if (still.frames && !(video_fits(&f, n) && (covers || video_goes_on(in, &f)))) { video_free(&f); f = still; } else video_free(&still);
+    is = is && (limit || video_fits(&f, n));
+    if (is) g_known.n = g_like.n = 0;
+    if (is && !limit) hc_align(in, n, &f), f.made = video_made(in, n, &f, 1);
+    if (is) is = video_film(in, n, &f, out, depth, limit);
+    if (is < 0) { *doubt = f; return 0; }
+    video_free(&f);
+    return is ? is : video_none(in, n, out, depth);
+}
+// Is it video, as far as these frames tell? For a film that is too long for both ways. Some of them are enough to see what their colors were made from
+static int video_says(const uint8_t *in, int64_t n, VFound *f) {
+    enum { SOME = 32 << 20 };
+    hc_align(in, n, f);
+    VFound some = *f; const int64_t fit = SOME / f->bytes; if (some.frames > 3 && some.frames > fit) some.frames = fit > 3 ? (int)fit : 3;
+    some.from += (f->frames - some.frames) / 2;
+    VMade *const m = video_made(in, n, &some, 0); const uint8_t *const x = m ? m->x : in; VFound *const g = m ? &m->f : f; VLook look = {0};
+    const int is = video_bits(x, g) && !video_hopeless(x, g, in, m ? &some : f, &look) && (g->sure || video_better(x, m ? m->n : n, g, 0, 0, &look));
+    video_unmake(m);
+    return is;
 }
 // Packs a film, or by `usual` if there is none, or both ways if either may take less: what the usual paths gain from repeats that lie far apart, no part shows. In sets of small pictures that move, they made a third
 // of it. If an estimate spoke against the film, they go first, and it has its turn after them. (On several threads they cut the data into pieces, and may make much more of it.) Returns whether it's a film
@@ -831,13 +977,75 @@ static void video_given(const uint8_t *data, const int64_t *at, int frames, cons
     }
     must(!bad);
 }
+static void video_decode(Rd *r, uint8_t *out, int64_t n, int depth);
+static void video_made_back(Rd *r, uint8_t *out, int64_t n, int depth) {
+    HcFilm *const h = got(malloc(sizeof *h)); const int cells = (int)get_in(r, 0, 3); *h = (HcFilm){.sx = cells >> 1, .sy = cells & 1};
+    h->fill = (int)get_in(r, 0, 256) - 1; h->W = (int)get_in(r, 16, 1 << 16); h->H = (int)get_in(r, 16, 1 << 16); h->bytes = get_in(r, 256, n / 2);
+    h->pad = (int)get_in(r, 0, 15); h->line = get_in(r, 1, h->bytes); h->dx = (int)get_in(r, 1, 16);
+    const int W = h->W, H = h->H, planes = h->fill < 0 ? 3 : 4; const int64_t bytes = h->bytes; int full[V_PLANES][2]; VLayout l = {.wide = 1};
+    must(h->line >= (int64_t)(W - 1) * h->dx + 1 + h->pad);
+    for (int k = 0; k < planes; k++) {
+        h->at[k] = (int)get_in(r, 0, bytes); l.at[k] = h->at[k]; l.line[k] = h->line; l.dx[k] = h->dx; full[k][0] = W; full[k][1] = H;
+        must(h->at[k] + (H - 1) * h->line + (int64_t)(W - 1) * h->dx + 1 <= bytes && (!h->pad || h->at[k] < h->line));
+    }
+    for (int k = 0; k < 2; k++) h->n[k] = (int)get_in(r, 1, HC_WIDE);
+    h->ny = (int)get_in(r, 1, HC_MOST); h->low = (int)get_in(r, 0, HC_LOW); h->maps = (int)get_in(r, 0, 256); must(h->maps != 1);
+    const VShape all = v_shape(planes, 8, (const int (*)[2])full); must(video_covers(&all, &l, h->pad, bytes));       // so the colors fill all of a frame
+    const int64_t m = hc_size(h), less = bytes - m; must(less > 0);
+    const int frames = (int)get_in(r, 2, n / bytes); int64_t *const from = got(malloc((size_t)frames * sizeof *from)), end = 0;
+    for (int i = 0; i < frames; ) {
+        const int64_t gap = get_in(r, 0, n); int c = (int)get_in(r, 1, frames - i);
+        for (; c; c--, i++) { must(gap <= n - bytes - end); from[i] = end + gap; end = from[i] + bytes; }
+    }
+    const int64_t some = get_in(r, 1, n); uint8_t *const part = hold(some); video_rest_back(r, part, some, depth);
+    Rd q = {part, some, 0};
+    for (int c = 0; c < 3; c++) for (int k = 0; k < 2; k++) hc_table_get(&q, h->add[c][k], h->n[k], HC_WIDE, h->low);
+    hc_table_get(&q, h->y, h->ny, HC_MOST, h->low); must(h->maps <= some - q.i); memcpy(h->map, part + q.i, (size_t)h->maps); q.i += h->maps;
+    int32_t *const odd = got(malloc((size_t)frames * sizeof *odd)); int64_t odds = 0;
+    for (int i = 0; i < frames; i++) { const int64_t c = get_in(&q, 0, bytes + 1); odd[i] = (int32_t)c - 1; if (c > 1) odds += c - 1; must(c != 1 || i); }       // -1: none, 0: as in the frame before
+    must(odds <= some - q.i);
+    const uint8_t *is = part + some - odds;
+    // The film that they were made from, at the end. That one can't hold another
+    must(get_u64(r) == PATH_VIDEO && r->i < r->n && r->p[r->i] >= 1 && r->p[r->i] <= V_PLANES);        // a film that isn't made like that itself
+    deeper(); video_decode(r, out + less * frames, n - less * frames, depth); g_nested--;
+    uint8_t *const copy = hold(m);
+    for (int a = 0; a < frames; ) {                      // so many frames at once as end before the first byte that is still needed. The last ones lie where they go to
+        const int64_t gap = a ? from[a - 1] + bytes : 0, until = gap + less * (frames - a); int b = a;
+        while (b < frames && from[b] + bytes <= until) b++;
+        const int one = b == a, parts = (H + HC_ROWS - 1) / HC_ROWS;
+        if (one) { b++; memmove(out + gap, out + until, (size_t)(from[a] - gap)); memcpy(copy, out + from[a] + less * (frames - a), (size_t)m); }
+#pragma omp parallel num_threads(g_threads)
+        {
+            int32_t *const add = got(malloc((size_t)(W + 2) * 3 * sizeof *add));
+#pragma omp for collapse(2) schedule(dynamic, 1)
+            for (int i = a; i < b; i++) for (int k = 0; k < parts; k++) {
+                const int64_t by = less * (frames - i), was = i ? from[i - 1] + bytes : 0;
+                if (!k && !one) memcpy(out + was, out + was + by, (size_t)(from[i] - was));
+                hc_part_out(h, one ? copy : out + from[i] + by, out + from[i], k * HC_ROWS, k + 1 < parts ? (k + 1) * HC_ROWS : H, add);
+            }
+            free(add);
+        }
+        a = b;
+    }
+    free(copy); g_held -= m;
+    int64_t first = q.i; const uint8_t *first_is = is; int many = 0;
+    for (int i = 0; i < frames; i++) {
+        if (odd[i] < 0) { many = 0; continue; }
+        if (odd[i]) many = odd[i], first = q.i, first_is = is, is += many;
+        Rd p = {part, some - odds, first}; int64_t at = 0;
+        for (int j = 0; j < many; j++) { at += get_in(&p, 0, bytes - 1 - at); out[from[i] + at] = first_is[j]; }
+        if (odd[i]) q.i = p.i;
+    }
+    free(odd); free(part); g_held -= some; free(from); free(h);
+}
 static void video_decode(Rd *r, uint8_t *out, int64_t n, int depth) {
-    const int planes = (int)get_in(r, 0, V_PLANES);
+    const int planes = (int)get_in(r, 0, VIDEO_HIDDEN);
     if (!planes) { video_rest_back(r, out, n, depth); return; }
+    if (planes == VIDEO_HIDDEN) { video_made_back(r, out, n, depth); return; }
     const int bits = (int)get_in(r, 8, 14), form = (int)get_in(r, 4, 11), wide = form >> 2, sx = form >> 1 & 1, sy = form & 1, how_ = wide == 2 ? (int)get_in(r, 0, 21 + 3 * VP_ORDERS) : 0, packed = how_ > 21, aside = !packed && how_ > 17 ? (how_ - 18) / 2 + 1 : 0, how = aside ? how_ & 1 : packed ? 0 : how_;
     VWords w = packed ? v_packed(10 + (how_ - 22) % 3 * 2, (how_ - 22) / 3) : (VWords){.three = how > 1, .swap = how & 1, .low = how > 1 ? how - 2 & 2 : 0, .same = how > 1 ? (uint32_t)(how - 2 >> 2) << (how - 2 & 2 ? 0 : 30) : 0, .some = how > 1 ? 3 : 0, .bytes = 4};
     must((!aside || bits == 14) && (w.packed == 12 || w.order != VP_MIDDLE));
-    must(bits <= (w.three ? 10 : packed ? w.packed : 8 * wide) && !(w.some && sy) && (planes == 3 || !(sx | sy)));      // only three planes come in two sizes
+    must(bits <= (w.three ? 10 : packed ? w.packed : 8 * wide) && !(w.some && sy) && (planes == 3 || !(sy | (sx && wide > 1))));      // only three planes have rows of two sizes, and only hidden.h makes four planes with cells
     const VMap *map[V_PLANES] = {NULL};
     if (aside) { must((g_held += (int64_t)sizeof(VMap)) <= g_hold_most); map[0] = v_map_shift(aside, (1 << (14 + aside)) - 1); for (int k = 1; k < planes; k++) map[k] = map[0]; }
     else for (int k = 0; k < planes; k++) map[k] = video_map_get(r, k ? map[k - 1] : NULL, bits, w.three ? 1023 : (1 << (packed ? w.packed : 8 * wide)) - 1);

@@ -8,9 +8,10 @@ Set TMPDIR if /tmp is small, and C to a program that an earlier run left there, 
 CFLAGS adds to C's options: with -DFAST_SWITCHES, C heeds its switches for experiments, such as FAST_DEBUG=1.
 RATTLE may name a driver that is there already, and FAST the folder of another version of the C code.
 HIDDEN is how many of 100 blocks hold a picture whose colors come from hidden planes (see lattice.h), which is slow to pack; without it, that is 3.
-LINES is how many of 100 blocks are text with a made-up table, 5 without it, and RECORDS, TOKENS and RANKED are the weights of the paths of records, tokens and ranks, 2 without them.
+LINES is how many of 100 blocks are text with a made-up table, 5 without it, and RECORDS, TOKENS, RANKED and ASKED are the weights of the paths of records, tokens,
+ranks and pictures of few colors, 2 without them, and SHAPES that of vectors and of triangles, 1 without it.
 ARCHIVES is how many of 100 blocks have packed streams in them, 5 without it, CHAINED how many hold records that say how long they are, 5 without it, and
-WAVED how many hold pictures of cosines, 5 without it, and FILMED how many are films, 5 without it.
+WAVED how many hold pictures of cosines, 5 without it, FILMED how many are films, 5 without it, COUNTED how many are text with counters, 5 without it, and SHAPED how many hold vectors or triangles outermost, 5 without it.
 The last line says how often a part was packed in each way, and how many pictures C did find such planes in."""
 
 import os
@@ -31,13 +32,17 @@ from frames import frame, width  # noqa: E402
 from pieces import FAST, build, films_made, once, unsort_checked  # noqa: E402
 
 M = (1 << 64) - 1
-PORTED = ["STORE", "BYTES", "NUM", "GRID", "BWT", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT", "REL", "JUMPS", "LINKS", "DIFF", "WORDS", "WRAP", "DECIMALS", "TEXT", "CM", "OPEN", "PIECES", "MIDDLE", "SPELLED", "CHAIN", "TOKENS", "COSINES", "VIDEO"]
+PORTED = ["STORE", "BYTES", "NUM", "GRID", "BWT", "CUT", "TURN", "FEW", "BITS", "RANKS", "UNIT", "REL", "JUMPS", "LINKS", "DIFF", "WORDS", "WRAP", "DECIMALS", "TEXT", "CM", "OPEN", "PIECES", "MIDDLE", "SPELLED", "CHAIN", "TOKENS", "COSINES", "VIDEO", "SORTED", "POINTS", "ASKED", "VECTORS", "CORNERS", "COUNTERS"]
 EDGE = 5  # the depth of the bytes around rows, which are only stored, sorted or foretold
 coders = None  # the C program, which waits for data to code
 reached = {}  # how often a part was packed in each way
 records = set()  # the data of records that `chained` made
+counting = set()  # text with numbers that go by the ones before them
+recolored = {}  # films whose colors come from another one: what unpacking them takes, their first notes, tables and lists, and that film
 filmed = {}  # films: what unpacking them takes, their first notes, those of sound, their frames, and what lies between
+tight = []  # how much memory the outermost vectors or triangles of a block take beside its own
 waved = {}  # data with pictures of cosines: what is left without them, and the notes that say what they were
+dotted = {}  # the same for pictures of black and white points
 
 
 def put(v, r=None):
@@ -118,6 +123,53 @@ def moved(r, path, data, depth, inner):
     return head + packed(r, data, depth, inner)
 
 
+def vectors(r, data, depth, inner):
+    """Data with runs of vectors, without their last numbers."""
+    got = asked(31, r.randrange(1 << 32), data) if data else b""
+    if not got:
+        return r.randbytes(9)
+    head, changed_data = got[: len(got) - len(data)], got[len(got) - len(data) :]
+    reached["runs of vectors"] = reached.get("runs of vectors", 0) + 1
+    if depth == 0:
+        i = count = 0
+        while head[i] >= 128:
+            count, i = count | (head[i] & 127) << 7 * i, i + 1
+        tight.append(24 * (count | head[i] << 7 * i) + 6 * len(data))
+    if r.random() < 0.1:
+        head = hurt(r, bytearray(head))
+    return head + packed(r, changed_data, depth, inner)
+
+
+def corners(r, data, depth, inner):
+    """Data with lists of triangles: where they are, a byte for each corner, the other bytes of large numbers, and all else."""
+    got = asked(32, r.randrange(1 << 32), data) if data else b""
+    if not got:
+        return r.randbytes(9)
+    need, i, parts = struct.unpack_from("<I", got)[0], 4, []
+    while i < len(got):
+        size = struct.unpack_from("<I", got, i)[0]
+        parts.append(got[i + 4 : i + 4 + size])
+        i += 4 + size
+    head, code, far, rest = parts
+    reached["triangles"] = reached.get("triangles", 0) + 1
+    reached["triangles with large numbers"] = reached.get("triangles with large numbers", 0) + (len(far) > 0)
+    if depth == 0:
+        tight.append(need + 6 * max(len(code), len(far), len(rest)))
+    if r.random() < 0.1:
+        head = hurt(r, bytearray(head))
+    if r.random() < 0.1:  # any byte may stand for a corner, but most of these lead to numbers that are too large
+        code = bytearray(code)
+        for _ in range(r.choice([1, 1, 3])):
+            code[r.randrange(len(code))] = r.choice([r.randrange(30), r.randrange(256), 191, 192, 254, 255])
+        code = bytes(code)
+    if far and r.random() < 0.1:
+        far = hurt(r, bytearray(far))
+    if r.random() < 0.02:  # more than is asked for
+        far += r.randbytes(r.randrange(1, 5))
+    out = head + put(odd(r, len(far)), r) + packed(r, code, depth + 1, inner)
+    return out + (packed(r, far, depth + 1, inner) if far else b"") + (packed(r, rest, depth, inner) if rest else b"")
+
+
 def lines(r, data, depth, inner):
     return coded(r, 5, r.randrange(1 << 32), data)
 
@@ -161,6 +213,28 @@ def told(r, path, data, depth, inner):
 
 def amounts(r, data, depth, inner):
     return told(r, 9, data, 4, inner)
+
+
+def counters(r, data, depth, inner):
+    """Text whose numbers are stored as how far they are from what a rule for their place says. Its length stands between the marks and the rules."""
+    got = asked(33, r.randrange(1 << 32), data)
+    if not got:
+        return r.randbytes(9)
+    m = struct.unpack_from("<I", got)[0]
+    head, text = got[5 : len(got) - m], got[len(got) - m :]
+    ends = [i + 1 for i, b in enumerate(head[:40]) if b < 128][:4]
+    kind = 0
+    for i in range(ends[0]):
+        kind |= (head[i] & 127) << 7 * i
+    front, rules = head[: ends[2]], head[ends[3] :]
+    assert len(rules) == 5 * (kind // 3)
+    if r.random() < 0.1:
+        front = hurt(r, bytearray(front))
+    if r.random() < 0.1:
+        rules = hurt(r, bytearray(rules))
+    if r.random() < 0.1:
+        text = hurt(r, bytearray(text))
+    return front + put(odd(r, len(text)), r) + rules + packed(r, text, depth, inner)
 
 
 def words(r, data, depth, inner):
@@ -277,22 +351,26 @@ def chain_parts(r, got, inner):
     return b"".join(out) + code
 
 
-def waves(r):
-    """Data with made-up pictures of cosines."""
-    got = asked(24, r.randrange(1 << 32), b"")
+def waves(r, path=24):
+    """Data with made-up pictures of cosines, or of black and white points."""
+    got = asked(path, r.randrange(1 << 32), b"")
     n = struct.unpack_from("<I", got)[0]
     left = struct.unpack_from("<I", got, 4 + n)[0]
     data = got[4 : 4 + n]
-    waved[data] = got[8 + n : 8 + n + left], got[8 + n + left :]
+    (waved if path == 24 else dotted)[data] = got[8 + n : 8 + n + left], got[8 + n + left :]
     return data
 
 
-def cosines(r, data, depth, inner):
+def points(r, data, depth, inner):
+    return cosines(r, data, depth, inner, dotted, "pictures of points")
+
+
+def cosines(r, data, depth, inner, known=waved, name="pictures of cosines"):
     """Without the pictures, which stand behind the rest."""
-    if data not in waved:
+    if data not in known:
         return r.randbytes(9)
-    rest, notes = waved[data]
-    reached["pictures of cosines"] = reached.get("pictures of cosines", 0) + 1
+    rest, notes = known[data]
+    reached[name] = reached.get(name, 0) + 1
     inside = packed(r, rest, depth, inner) if rest else b""
     if r.random() < 0.1:
         notes = hurt(r, bytearray(notes))
@@ -301,12 +379,15 @@ def cosines(r, data, depth, inner):
 
 def movie(r):
     """A made-up film. What lies between its frames may be another one, or anything else that has a path of its own."""
-    data = r.choice([lambda: b"", lambda: b"", lambda: b"", lambda: waves(r), lambda: archive(r), lambda: spelt(r), lambda: noise(r, r.randrange(3000))])()
+    data = r.choice([lambda: b"", lambda: b"", lambda: b"", lambda: waves(r), lambda: waves(r, 29), lambda: archive(r), lambda: spelt(r), lambda: noise(r, r.randrange(3000))])()
     for _ in range(r.choice([1, 1, 1, 1, 2, 2, 3, r.randrange(1, 20)])):
         got = asked(27, r.randrange(1 << 32), data)
-        n, need, form, odds, frames = struct.unpack_from("<5I", got)
-        data, i = got[20 : 20 + n], 20 + n
-        notes, i = (got[i : i + form], got[i + form : i + form + odds]), i + form + odds
+        n, need, form, odds, frames, low, others = struct.unpack_from("<7I", got)
+        data, i = got[28 : 28 + n], 28 + n
+        notes = []
+        for size in (form, odds, low, others):
+            notes.append(got[i : i + size])
+            i += size
         kinds, parts = [], []
         for _ in range(frames):
             gap, kind, size = struct.unpack_from("<3I", got, i)
@@ -317,14 +398,40 @@ def movie(r):
             parts.append(got[i + 4 : i + 4 + size])
             i += 4 + size
         filmed[data] = need, *notes, kinds, parts
+        while r.random() < 0.3:  # another one whose colors come from it. That one can't have others from it, but that is left to the two programs
+            got = asked(1027, r.randrange(1 << 32), data)
+            if not got:
+                break
+            i, of = 0, []
+            for _ in range(3):
+                size = struct.unpack_from("<I", got, i)[0]
+                of.append(got[i + 4 : i + 4 + size])
+                i += 4 + size
+            need = len(of[1]) + max((filmed.get(data) or recolored.get(data))[0], struct.unpack_from("<I", got, i)[0])
+            recolored[of[2]] = need, of[0], of[1], data
+            data = of[2]
     return data
 
 
+def colored(r, data, depth, inner):
+    """What is said of the larger film, the tables and lists, and the smaller film."""
+    _, notes, part, smaller = recolored[data]
+    reached["films with colors from smaller ones"] = reached.get("films with colors from smaller ones", 0) + 1
+    if r.random() < 0.05:
+        notes = hurt(r, bytearray(notes))
+    if r.random() < 0.05:
+        part = hurt(r, bytearray(part)) or b"\0"
+    inside = packed(r, part, depth, inner)
+    return b"\5" + notes + put(odd(r, len(part)), r) + put(odd(r, len(inside)), r) + inside + put(27 if r.random() < 0.995 else 0, r) + films(r, smaller, depth, inner)
+
+
 def films(r, data, depth, inner):
-    """The notes, the frames, and what lies between them, in one or two streams."""
+    """The notes, the frames, what their samples have beside that, and what lies between them, in one or two streams."""
+    if data in recolored:
+        return colored(r, data, depth, inner)
     if data not in filmed:
         return r.randbytes(9)
-    _, form, odds, frames, parts = filmed[data]
+    _, form, odds, low, others, frames, parts = filmed[data]
     reached["films"] = reached.get("films", 0) + 1
     if r.random() < 0.05:
         form = hurt(r, bytearray(form))
@@ -339,7 +446,15 @@ def films(r, data, depth, inner):
             body = hurt(r, bytearray(body))
         out += [put(odd(r, gap), r), put(odd(r, 2 * len(body) + (kind & 1)), r)]
         packs.append(body)
-    out += [*packs, odds]
+    out += packs
+    if low:
+        reached["films with bits put aside"] = reached.get("films with bits put aside", 0) + 1
+        inside = packed(r, low, depth, inner)
+        out += [put(odd(r, len(inside)), r), inside]
+    if others:
+        reached["films with samples that no table has"] = reached.get("films with samples that no table has", 0) + 1
+        others = hurt(r, bytearray(others)) if r.random() < 0.05 else others
+    out += [others, odds]
     for part in parts:
         if part:
             inside = packed(r, part, depth, inner)
@@ -376,6 +491,15 @@ def bits(r, data, depth, inner):
     return put(r.choice([0, 7, 1025]) if r.random() < 0.003 else odd(r, row), r) + put(odd(r, len(stream)), r) + stream
 
 
+def questions(r, data, depth, inner):
+    """A picture of few colors, in rows of any length. Some streams are for fewer bits a color than the data has."""
+    row = r.choice([80, 81, 65536, r.randrange(80, 65537), r.randrange(80, 300), r.randrange(80, 300)])
+    deep = max(1, max(data, default=0).bit_length())
+    deep = r.choice([deep, deep, deep, r.randrange(1, 9)])
+    stream = coded(r, 30, row | deep << 17, bytes(b & (1 << deep) - 1 for b in data))
+    return put(r.choice([0, 79, 65537]) if r.random() < 0.003 else odd(r, row), r) + put(r.choice([0, 9]) if r.random() < 0.003 else odd(r, deep), r) + put(odd(r, len(stream)), r) + stream
+
+
 def ranks(r, data, depth, inner):
     colors = r.random() < 0.4  # words of 1, 3 or 4 bytes, whose values may stand in any order
     n, w = len(data), r.choice([1, 3, 3, 4] if colors else [2, 2, 4, 8, 3])
@@ -400,6 +524,7 @@ def ranks(r, data, depth, inner):
         r.shuffle(values)
     if r.random() < 0.02:  # some ranks have no value then
         del values[r.randrange(1, len(values) + 1) :]
+    del values[1 << 16 :]  # a rank has 2 bytes at most
     place = {v: i for i, v in enumerate(values)}
     many = len(values) > 256
     t = b"".join(place.get(k, r.randrange(1 << 16 if many else 256)).to_bytes(2 if many else 1, "little") for k in keys)
@@ -540,7 +665,7 @@ def packed(r, data, depth=0, inner=False):
     if depth >= EDGE and r.random() < 0.97:
         ways = [(0, stored), (4, sorts)]
     elif r.random() < min(0.7, len(data) / 5000 + 0.002):  # its tables take 2 MB, and there may be a thousand pieces
-        ways += [(1, repeats), (4, sorts), (4, sorts)] + [(5, lines)] * 3 + [(6, columns)] * int(os.environ.get("RECORDS") or 2) + [(17, tokens)] * (int(os.environ.get("TOKENS") or 2) if data else 0) + [(12, few)] * (3 if len(set(data)) <= 4 else 1) + [(14, bits)] * 2 + [(2, numbers)] * 3 + [(3, pictures)] * (30 if has_planes(data) else 3)
+        ways += [(1, repeats), (4, sorts), (4, sorts)] + [(5, lines)] * 3 + [(6, columns)] * int(os.environ.get("RECORDS") or 2) + [(17, tokens)] * (int(os.environ.get("TOKENS") or 2) if data else 0) + [(12, few)] * (3 if len(set(data)) <= 4 else 1) + [(14, bits)] * 2 + [(30, questions)] * int(os.environ.get("ASKED") or 2) + [(2, numbers)] * 3 + [(3, pictures)] * (30 if has_planes(data) else 3)
     if (depth == 0 and not inner and data) or r.random() < 0.01:
         ways += [(26, cut)] * 3
     if depth < 2 or r.random() < 0.01:
@@ -558,21 +683,25 @@ def packed(r, data, depth=0, inner=False):
     if (depth == 0 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
         ways += [(25, begun)] * int(os.environ.get("BEGUN") or 2)
     if (depth < 2 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
-        ways += [(21, decimals)] * 3 + [(22, spells)] * (int(os.environ.get("SPELT") or 1) * (6 if SPELT in data else 1))
+        ways += [(33, counters)] * (30 if data in counting else 3) + [(21, decimals)] * 3 + [(22, spells)] * (int(os.environ.get("SPELT") or 1) * (6 if SPELT in data else 1))
+    if (depth < 2 or r.random() < 0.01) and r.random() < min(0.7, len(data) / 5000 + 0.002):
+        ways += [(31, vectors), (32, corners)] * int(os.environ.get("SHAPES") or 1)
     if (depth < 4 or r.random() < 0.01) and (data in records or r.random() < 0.002):
         ways += [(10, chains)] * 60
     if (depth < 2 or r.random() < 0.01) and (data in waved or r.random() < 0.002):
         ways += [(24, cosines)] * 60
-    if (depth < 2 or r.random() < 0.01) and (data in filmed or r.random() < 0.002):
-        ways += [(27, films)] * (60 if data in filmed else 1)
+    if (depth < 2 or r.random() < 0.01) and (data in dotted or r.random() < 0.002):
+        ways += [(29, points)] * 60
+    if (depth < 2 or r.random() < 0.01) and (data in filmed or data in recolored or r.random() < 0.002):
+        ways += [(27, films)] * (60 if data in filmed or data in recolored else 1)
     if (depth < 2 or r.random() < 0.01) and (ARCHIVE in data or r.random() < 0.002):
         ways += [(7, opened)] * int(os.environ.get("OPENED") or 30)
     path, way = r.choice(ways if data else [w for w in ways if w[1] is not cut])
-    name = way.__name__ + (" within a stream" if depth == 1 and way in (decimals, spells) else "")
+    name = way.__name__ + (" within a stream" if depth == 1 and way in (decimals, spells, counters) else "")
     reached[name] = reached.get(name, 0) + 1
     if way is opened:
         return opened(r, data, depth, inner)
-    return put(path if r.random() < 0.997 else r.choice([26, 27, 0, 1, 200, r.randrange(1 << 64)]), r) + way(r, data, depth, inner)
+    return put(path if r.random() < 0.997 else r.choice([26, 27, 29, 0, 1, 200, r.randrange(1 << 64)]), r) + way(r, data, depth, inner)
 
 
 def share(name, r, usual):
@@ -582,17 +711,23 @@ def share(name, r, usual):
 
 def forged(r):
     waved.clear()
+    dotted.clear()
     filmed.clear()
+    recolored.clear()
+    tight.clear()
     if share("CHAINED", r, 5):
         data = chained(r)
         records.add(data)
     elif share("WAVED", r, 5):
-        data = waves(r)
+        data = waves(r, 24 if r.random() < 0.7 else 29)
         if r.random() < 0.3:  # the pictures are there once the bytes of words were turned round
             w, d = r.choice([2, 3, 4, 8]), data
             data = b"".join(d[i : i + w][::-1] for i in range(0, len(d) - w + 1, w)) + d[len(d) // w * w :]
     elif share("FILMED", r, 5):
         data = movie(r)
+    elif share("COUNTED", r, 5):
+        data = asked(1033, r.randrange(1 << 32), bytes(r.randrange(1, r.choice([30, 3000, 40000]))))
+        counting.add(data)
     else:
         data = spelt(r) if share("SPELLED", r, 4) else archive(r) if share("ARCHIVES", r, 5) else hidden(r) if share("HIDDEN", r, 3) else noise(r, r.choice([0, 1, 2, 3, 30, 31, 32, 33, 100, 1000, 5000, r.randrange(20000)]))
     n = len(data)
@@ -612,17 +747,24 @@ def forged(r):
         n = struct.unpack_from("<I", got)[0]
         reached["columns of any kind"] = reached.get("columns of any kind", 0) + 1
         block = put(odd(r, n), r) + r.randbytes(4) + put(10, r) + chain_parts(r, got[4:], False)
+    elif share("SHAPED", r, 5) and data:  # vectors or triangles for sure
+        path, way = r.choice([(31, vectors), (32, corners)])
+        block = put(odd(r, n), r) + r.randbytes(4) + put(path, r) + way(r, data, 0, False)
     else:
         block = put(odd(r, n), r) + r.randbytes(4) + packed(r, data)
     if r.random() < 0.3:
         block = hurt(r, bytearray(block))
     most = (1 << 63) - 1
-    if r.random() < 0.4:  # behind the 32 MiB and 2 n that every block takes, there have to be 6 n, and what the paths take that hold others is near these
+    if r.random() < 0.4:  # behind the 40 MiB and 2 n that every block takes, there have to be 6 n, and what the paths take that hold others is near these
         room = r.choice([0, 1, n, 6 * n - 1, 6 * n, 6 * n + 1, 7 * n - 1, 7 * n, 7 * n + 1, 8 * n, 9 * n, 6 * n + r.randrange(4 * n + 100), 6 * n + r.randrange(4 * n + 100), 6 * n + 8 * r.randrange(n + 1),
                          73727, 73728, 73728 + r.randrange(4 * n + 100), 6 * n + r.randrange(400000)])
+        if data in recolored and r.random() < 0.7:
+            room = recolored[data][0] + r.choice([-1, 0, 1, r.randrange(2 * n + 1), 6 * n, 1 << 22])
         if data in filmed and r.random() < 0.7:  # what the frames take is far more, and what lies between them comes on top
-            room = filmed[data][0] + r.choice([-1, 0, 1, r.randrange(2 * n + 1), 6 * n, 1 << 22])
-        most = (32 << 20) + 2 * n + max(room, 0)
+            room = filmed[data][0] + r.choice([-1, 0, 1, len(filmed[data][3]), r.randrange(2 * n + 1), 6 * n, 1 << 22])
+        if tight and r.random() < 0.7:  # just what the outermost vectors or triangles take, if their parts are stored as they are
+            room = max(tight[0], 6 * n) + r.choice([-1, 0, 1])
+        most = (40 << 20) + 2 * n + max(room, 0)
     return struct.pack("<Q", most) + block
 
 
@@ -724,11 +866,8 @@ def changed(text):
     text = chain_changed(text, (FAST / "chain.h").read_text())
     text = once(text, "static int unpack(", "static uint32_t g_sum;\nstatic int unpack(")
     text = once(text, "static int open_encode(", "static int g_parts_stored;         // the parts are left as they are\nstatic int open_encode(")
-    for part in "part[k].p, part[k].n", "pic[k].b.p, pic[k].b.n":
-        inner = f"compress_inner({part}, held, &coded, NULL, depth + 1);"
-        if inner not in text:
-            inner = inner.replace("depth + 1", "below")  # so the next version has it for the parts, as the rest may stand less deep
-        text = once(text, inner, f"if (g_parts_stored) put(&coded, {part}); else {inner}")
+    jobs = "sd_pack(job, jobs);"
+    text = once(text, jobs, f"if (g_parts_stored) for (int k = 0; k < jobs; k++) put(&job[k].out, job[k].in, job[k].n); else {jobs}")
     inner = "compress_inner(part[k].p, part[k].n, part[0].n + part[1].n + part[2].n, &coded, NULL, 0);"
     text = once(text, inner, f"if (g_parts_stored) put(&coded, part[k].p, part[k].n); else {inner}")
     text = once(text, "if (ok && (small ||", "if (ok && !g_parts_stored && (small ||")

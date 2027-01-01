@@ -16,7 +16,8 @@ use lists::{at32, at64, at8, float, put32, put64, put_real, real, weight, whole}
 use relations::Relations;
 use std::num::casts::FloatCast;
 use std::num::MaybeNan;
-use symbols::{decided, level, stretched, symbol, total, Bank};
+use strides::{May, Steps};
+use symbols::{decided, level, stretched, symbol, symbol_with, total, Bank};
 use waves::float as long;
 use waves::whole as whole64;
 
@@ -154,6 +155,7 @@ pub struct Tokens {
     pub numbers: Vec<Number>,
     pub which: Vec<u32>, // their forecasts, in the order in which they first came
     pub spots: Vec<Spot>,
+    pub steps: Vec<Steps>, // and by how much their numbers differ from line to line
     pub row: Row,
     pub noise: Vec<MaybeNan<f32>>, // what a digit cost lately, by where it is, and how many there were
     pub noises: Vec<u32>,
@@ -546,7 +548,8 @@ pub fn new(n: usize, relations: Relations) -> Tokens
         finishes: floats(8448, float(0)),
         numbers: vec![UNSEEN; 4096],
         which: vec![0; 4096],
-        spots: Vec::new(),
+        spots: Vec::with_capacity(4096), // room for all of them at once, so nothing is copied or left behind
+        steps: Vec::with_capacity(4096),
         row: forecast::fresh(),
         noise: floats(8192, float(0)),
         noises: vec![0; 8192],
@@ -1240,6 +1243,7 @@ struct Spelt {
     before: usize,  // the digits before the point
     eq: bool,
     ceq: bool,
+    may: May,       // the numbers that may come, going by the last steps
 }
 
 /// Contexts from 8 values.
@@ -1392,11 +1396,11 @@ struct Digit {
 }
 
 /// The digit, whose contexts begin as c says. `line` is the hash of the part's digits so far.
-fn digit<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], x: &Expected, n: Number, t: &Spelt, c: &[u32], q: Digit, line: u32, want: u32) -> u32
+fn digit<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], x: &Expected, n: Number, t: &Spelt, c: &[u32], q: Digit, line: u32, want: u32) -> (u32, MaybeNan<f32>)
     requires fit { specs.Fit m.old }
     requires here { (q.n ≤ 40) × (q.j < q.n) × (q.up < 256) }
     ensures value { Goes S-Side.writes (specs.digit_at m.old out.now x.now n t.now c.now q line) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
-    ensures small { result < 16 }
+    ensures small { result.0 < 16 }
     ensures fit { specs.Fit m.new }
 {
     let per = if q.f == 1 { ten(q.j + 1) } else { long(ONE) / ten(q.n - 1 - q.j) };
@@ -1419,7 +1423,7 @@ fn digit<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], x: &Expected, n: Number
         let k = at32(&m.noises, place).wrapping_add(1);
         put32(&mut m.noises, place, k);
         if k % 16 != 0 {
-            return s.digit(few(want, 9) as u8) as u32;
+            return (s.digit(few(want, 9) as u8) as u32, t.may.weight);
         }
     }
     let c = vec![
@@ -1435,10 +1439,44 @@ fn digit<S: Side>(m: &mut Tokens, s: &mut S, out: &[u8], x: &Expected, n: Number
     let known = t.eq && q.j < part(x.up, q.f);
     let s0 = if q.j > 0 { 1 } else { 0 } + if known { 2 } else { 0 } + if sure > 2 && float_says < 10 && wrong == 0 { 60 } else { 4 * d0 as usize };
     m.digits.spent = float(0);
-    let v = symbol(&mut m.digits, s, &c, s0, sl as usize % 1024, want);
+    let v = drawn(&mut m.digits, s, &c, s0, sl as usize % 1024, want, &t.may, tenth(&t.may, q));
     let was = real(&m.noise, place);
     put_real(&mut m.noise, place, was + (m.digits.spent - was) * float(0x3d4ccccd)); // 0.05
     v
+}
+
+/// It from its contexts, and from the numbers that may come if there are any.
+fn drawn<S: Side>(b: &mut Bank, s: &mut S, c: &[u32], s0: usize, s1: usize, want: u32, y: &May, place: usize) -> (u32, MaybeNan<f32>)
+    requires { (b.old.bits ≤ 16) × ((s0 < 65536) × (s1 < 65536)) }
+    ensures value { Goes S-Side.writes (specs.drawn b.old c.now s0 s1 y.now place) (S-Side.spot s.old) (S-Side.spot s.new) (result, b.new) }
+    ensures small { result.0 < 16 }
+    ensures bits { b.new.bits ≡ b.old.bits }
+{
+    if y.on {
+        return symbol_with(b, s, c, s0, s1, want, &strides::says(y, place), y.weight);
+    }
+    (symbol(b, s, c, s0, s1, want), y.weight)
+}
+
+/// Which power of ten a digit stands for in the number without its point.
+fn tenth(y: &May, q: Digit) -> usize
+    requires { (q.n ≤ 40) × (q.j < q.n) }
+    ensures { result ≡ specs.tenth y.now q }
+{
+    (if q.f == 1 { 0 } else { y.points as usize }) + (q.n - 1 - q.j)
+}
+
+/// Digit d came: which numbers are left, and how much they count from now on.
+fn ruled(t: &mut Spelt, q: Digit, weight: MaybeNan<f32>, d: u32)
+    requires { (q.n ≤ 40) × (q.j < q.n) }
+    ensures value { t.new ≡ specs.ruled t.old q weight d }
+    ensures held { (t.new.before ≡ t.old.before) × (t.new.digits ≡ t.old.digits) }
+{
+    t.may.weight = weight;
+    if t.may.on {
+        let place = tenth(&t.may, q);
+        strides::came(&mut t.may, place, d);
+    }
 }
 
 /// What digit d is worth, and whether the float of 32 bits said so.
@@ -1517,9 +1555,10 @@ fn spelt<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, x: &Expected, n:
             }
         }
         let q = Digit { f, j, n: k, up: digit_of(out, x.up, f, j), no: digit_of(out, x.no, f, j) };
-        let v = digit(m, s, out, x, *n, t, &c, q, line, wished_digit(want, f, j));
+        let (v, weight) = digit(m, s, out, x, *n, t, &c, q, line, wished_digit(want, f, j));
         let d = few(v, 9);
         took(t, n, q, d);
+        ruled(t, q, weight, d);
         out.push(48 + d as u8);
         line = hash(line, d + 1);
         j += 1;
@@ -1538,30 +1577,71 @@ fn rest(out: &mut Vec<u8>, t: &Spelt, from: usize, k: usize)
     }
 }
 
-/// Spells a number.
-fn amounts<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, h: &Here, x: &Expected, n: &mut Number, g: Guess, want: &Wish<'_>)
+/// The numbers that may come at place i, for one with so many digits before the point.
+fn may_at(m: &Tokens, i: usize, before: usize) -> May
+    ensures { result ≡ specs.may_at m.now i before }
+{
+    if i < m.steps.len() { strides::may(&m.steps[i], before) } else { strides::nothing() }
+}
+
+/// How much the steps of place i count from now on.
+fn weight_set(m: &mut Tokens, i: usize, weight: MaybeNan<f32>)
+    ensures value { m.new ≡ specs.weight_set m.old i weight }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    if i < m.steps.len() {
+        m.steps[i].weight = weight;
+    }
+}
+
+/// The number that stands in `out` from `start` on came at place i.
+fn strode(m: &mut Tokens, i: usize, out: &[u8], start: usize, guessed: bool)
+    ensures value { m.new ≡ specs.strode m.old i out.now start guessed }
+    ensures fit { specs.Fit m.old → specs.Fit m.new }
+{
+    if i < m.steps.len() {
+        strides::stepped(&mut m.steps[i], out, start, guessed);
+    }
+}
+
+/// Spells a number, whose place is i.
+fn amounts<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, h: &Here, x: &Expected, i: usize, n: &mut Number, g: Guess, want: &Wish<'_>)
     requires fit { specs.Fit m.old }
     requires here { (h.now.most ≤ 40) }
-    ensures value { Goes S-Side.writes (specs.amounts m.old out.old h.now x.now n.old g) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new, n.new) }
+    ensures value { Goes S-Side.writes (specs.amounts m.old out.old h.now x.now i n.old g) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new, n.new) }
     ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
     ensures fit { specs.Fit m.new }
 {
-    let mut t = Spelt { value: long(0), digits: Vec::new(), told: Vec::new(), asked: false, big: 0, all: 0, before: 0, eq: false, ceq: false };
+    let weight = amounted(m, s, out, h, x, i, n, g, want);
+    weight_set(m, i, weight);
+}
+
+/// The same. Gives how much the steps count from now on.
+fn amounted<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, h: &Here, x: &Expected, i: usize, n: &mut Number, g: Guess, want: &Wish<'_>) -> MaybeNan<f32>
+    requires fit { specs.Fit m.old }
+    requires here { (h.now.most ≤ 40) }
+    ensures value { Goes S-Side.writes (specs.amounted m.old out.old h.now x.now i n.old g) (S-Side.spot s.old) (S-Side.spot s.new) (m.new, out.new, n.new, result) }
+    ensures grown { (length out.old ≤ length out.new) × (length out.new ≤ length out.old + h.now.most) }
+    ensures fit { specs.Fit m.new }
+{
     let k = many(m, s, h, x, *n, 0, 0, want.before);
+    let mut t = Spelt { value: long(0), digits: Vec::new(), told: Vec::new(), asked: false, big: 0, all: 0, before: 0, eq: false, ceq: false, may: may_at(m, i, k) };
     spelt(m, s, out, x, n, &mut t, 0, k, want);
     t.before = k;
     if k > 1 {
         let who = alike(m, s, out, h, x, n, &t, g, want);
         if who > 0 {
             add_word(out, word(&m.words.list, who), k);
-            return;
+            return t.may.weight;
         }
     }
     let after = many(m, s, h, x, *n, k, 1, want.after);
     if after > 0 {
         out.push(46);
+        t.may.on = t.may.on && after == t.may.points as usize;
         spelt(m, s, out, x, n, &mut t, 1, after, want);
     }
+    t.may.weight
 }
 
 /// A number that was read: its value without the sign, the hash of its digits before the point, and how many come after it.
@@ -1622,6 +1702,7 @@ fn spot(m: &mut Tokens, slot: usize) -> usize
         return i - 1;
     }
     m.spots.push(forecast::empty());
+    m.steps.push(strides::none());
     put32(&mut m.which, slot, (m.spots.len() % 4294967296) as u32);
     m.spots.len() - 1
 }
@@ -1701,8 +1782,9 @@ fn numbered<S: Side>(m: &mut Tokens, s: &mut S, out: &mut Vec<u8>, h: &Here, sta
             up,
             no,
         };
-        amounts(m, s, out, h, &x, &mut n, g, want);
+        amounts(m, s, out, h, &x, i, &mut n, g, want);
     }
+    strode(m, i, out, start, guessed);
     let a = value(out, start);
     learned(m, i, guessed, &say, if minus { -a.v } else { a.v });
     let n = formed(m, n, out.len() - start, a.points);

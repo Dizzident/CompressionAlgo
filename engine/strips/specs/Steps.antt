@@ -1,0 +1,409 @@
+-- The steps of a band, backward: whatever samples its lines have, there are words for them, if those of the copied units are what is copied.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lists.specs use get, geti
+from Rattle.lists.specs.Lemmas use past-end
+from Rattle.sides.specs.Loops use each-makes
+from Rattle.strips.specs use
+    Gone, Kept, Running, all_nearby, breadth, capped, care, entry, guess, inside, lag, line_of, nearby, nearby_next, nearby_one, no_plan, nothing, outside, over, over_error, over_run,
+    part_of, plan, plan_one, settle, settle_one, spot, stand, step, step_of, steps, store, stretch, stretch_of, u32, unit_of, values_of
+from Rattle.strips.specs.Backward use Runs, ran-loop, runs-none
+from Rattle.strips.specs.Lanes use All_fine, Said, Several, reads, values-back
+from Rattle.strips.types use Entry, Lines, Past, Plan, Scene, Stand, Words
+from RattleGenerated.Prelude use pos, ℤ, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Integer use positive_part
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from native.Nat use mod-eq_of_lt, mul-le-mul_right, pow-le-pow_right
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what a plan says
+
+abbrev Planned : Scene → Past → ℕ → ℕ → Plan → Type 0
+Planned g w t l a =
+    let s = stand g t l in
+    (get a.kinds l ≡ s.kind) × (get a.columns l ≡ s.x) × (eqb s.kind 1 ≡ true → geti a.guesses l ≡ guess g w t l s.x)
+
+abbrev Long : Plan → Type 0
+Long a = (length a.kinds ≡ 32) × (length a.columns ≡ 32) × (length a.guesses ≡ 32)
+
+either-long : {A : Type 0} (c : Bool) (l : List A) (i n : ℕ) (v : A) → length l ≡ n → length (cond c (set l i v) l) ≡ n
+either-long true l i n v h = length-set l i v ∙ h
+either-long false l i n v h = h
+
+either-other : (c : Bool) (l : List ℤ) (i j : ℕ) (v : ℤ) → j ≢ i → geti (cond c (set l j v) l) i ≡ geti l i
+either-other true l i j v ne = get_or-set-ne l j i v (pos 0) ne
+either-other false l i j v ne = refl
+
+plan-is : (g : Scene) (w : Past) (t : ℕ) → Long (plan g w t) × ((l : ℕ) → l < 32 → Planned g w t l (plan g w t))
+unfolding plan plan_one no_plan replicate
+plan-is g w t =
+    each-makes (plan_one g w t) Long (Planned g w t) 32 no_plan
+      (λ i a lt long.
+        let s = stand g t i in
+        ( ( length-set a.kinds i s.kind ∙ long.0, length-set a.columns i s.x ∙ long.1, either-long (eqb s.kind 1) a.guesses i 32 (guess g w t i s.x) long.2)
+        , ( get_or-set_same a.kinds i s.kind 0 (omega (lt, long.0)), get_or-set_same a.columns i s.x 0 (omega (lt, long.1))
+          , λ yes_.
+              ap (λ c. geti (cond c (set a.guesses i (guess g w t i s.x)) a.guesses) i) yes_ ∙ get_or-set_same a.guesses i (guess g w t i s.x) (pos 0) (omega (lt, long.2)) ) ))
+      (λ i j a lt lt2 long p.
+        let s = stand g t j in
+        let ne : j ≢ i = λ e. absurd (omega (e, lt)) in
+        ( get_or-set-ne a.kinds j i s.kind 0 ne ∙ p.0, get_or-set-ne a.columns j i s.x 0 ne ∙ p.1
+        , λ yes_. either-other (eqb s.kind 1) a.guesses i j (guess g w t j s.x) ne ∙ p.2 yes_ ))
+      (refl, refl, refl)
+
+-- No plan depends on the words, nor does what is kept of a step.
+plan-same : (g : Scene) (d : List ℕ) (w : Past) (t : ℕ) → plan (reads g d) w t ≡ plan g w t
+unfolding plan plan_one stand unit_of guess breadth all_nearby outside inside nearby_next care over_error over_run nearby_one nearby over spot
+plan-same g d w t = refl
+
+settle-same : (g : Scene) (d : List ℕ) (a : Plan) (v : List ℕ) (t : ℕ) (k : Past × Lines) → settle (reads g d) a v t k ≡ settle g a v t k
+unfolding settle settle_one entry over over_error over_run store
+settle-same g d a v t k = refl
+
+capped-in : (bits : ℕ) (p : ℤ) → bits ≤ 14 → (pos 0 ≤ℤ capped bits p) × (capped bits p <ℤ pos 4194304)
+unfolding capped
+capped-in bits p few =
+    let few2 : 2 ^ (bits % 16) ≤ 16384 = pow-le-pow_right {n = 2} omega {i = bits % 16} {j = 14} (omega few) in
+    let top : (2 ^ (bits % 16) - 1) * 256 < 4194304 = omega few2 in
+    grind_qf only (top)
+
+capped-same : (bits v : ℕ) → bits ≤ 14 → v < 2 ^ bits → capped bits (pos (v * 256)) ≡ pos (v * 256)
+unfolding capped
+capped-same bits v few lt =
+    let e : 2 ^ (bits % 16) ≡ 2 ^ bits = ap (λ b. 2 ^ b) (mod-eq_of_lt (omega few)) in
+    let le : v * 256 ≤ (2 ^ (bits % 16) - 1) * 256 = mul-le-mul_right 256 (omega (e, lt)) in
+    grind_qf only (le)
+
+first-true : (c : Bool) (a b : Entry) → c ≡ true → (cond c a b).v ≡ a.v
+first-true c a b e = ap (λ c. (cond c a b).v) e
+
+first-false : (c : Bool) (a b : Entry) → c ≡ false → (cond c a b).v ≡ b.v
+first-false c a b e = ap (λ c. (cond c a b).v) e
+
+changed : (c : Bool) (a b : Lines) → c ≡ true → (cond c a b).samples ≡ a.samples
+changed c a b e = ap (λ c. (cond c a b).samples) e
+
+left-as : (c : Bool) (a b : Lines) → c ≡ false → cond c a b ≡ b
+left-as c a b e = ap (λ c. cond c a b) e
+
+-- ---- one step
+
+pub same-place : (n a b x y : ℕ) → x < n → y < n → a * n + x ≡ b * n + y → (a ≡ b) × (x ≡ y)
+same-place n a b x y lx ly e =
+    let cases : (a ≡ b) ⊎ ((a < b) ⊎ (b < a)) = omega in
+    elim cases [
+      | inl same ↦ (same, omega (e, ap (λ a. a * n) same))
+      | inr (inl lt) ↦ absurd (omega (e, lx, mul-le-mul_right n (let x : suc a ≤ b = lt in x)))
+      | inr (inr lt) ↦ absurd (omega (e, ly, mul-le-mul_right n (let x : suc b ≤ a = lt in x)))
+      ]
+
+pub place-in : (n m l x : ℕ) → l < n → x < m → l * m + x < n * m
+place-in n m l x lt few = omega (few, mul-le-mul_right m (let x : suc l ≤ n = lt in x))
+
+pub equal-or-not : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+equal-or-not a b = elim (let c : (a ≡ b) ⊎ ((a < b) ⊎ (b < a)) = omega in c) [ | inl e ↦ inl e | inr far ↦ inr (λ e. absurd (omega (far, e))) ]
+
+guess-in : (g : Scene) (w : Past) (t l x : ℕ) → g.z.now.bits ≤ 14 → (pos 0 ≤ℤ guess g w t l x) × (guess g w t l x <ℤ pos 4194304)
+unfolding guess
+guess-in g w t l x few = go (eqb (part_of g.b.two l) 0) (capped-in g.z.now.bits _ few) (capped-in g.z.now.bits _ few)
+  where
+    go : (b : Bool) {p q : ℤ} → (pos 0 ≤ℤ p) × (p <ℤ pos 4194304) → (pos 0 ≤ℤ q) × (q <ℤ pos 4194304) → (pos 0 ≤ℤ cond b p q) × (cond b p q <ℤ pos 4194304)
+    go true hp hq = hp
+    go false hp hq = hq
+
+mod _ (g : Scene) (T : ℕ → ℕ → ℕ) where
+  -- Whether line l is one of the plane, and where in the steps its place x is.
+  abbrev pub There : ℕ → Type 0
+  There l = line_of g.b.two l < g.b.p.high - g.b.y
+
+  abbrev pub time_of : ℕ → ℕ → ℕ
+  time_of l x = 16 + lag g.b.two l + x
+
+  abbrev pub Copied : ℕ → ℕ → Type 0
+  Copied l x = 0 < get g.now.now.side.copy (unit_of g l x)
+
+  -- What the samples have to be.
+  pub record Wanted : Type 0 where
+    pub shaped : g.shape < 8
+    pub few : g.z.now.bits ≤ 14
+    pub wide : g.b.p.wide ≤ g.b.all
+    pub small : (l x : ℕ) → l < 32 → There l → x < g.b.p.wide → T l x < 2 ^ g.z.now.bits
+    pub copies : (l x : ℕ) → l < 32 → There l → x < g.b.p.wide → Copied l x → geti g.base.now (l * g.b.all + x) ≡ pos (T l x * 256)
+
+  abbrev pub Right : Lines → ℕ → ℕ → Type 0
+  Right out l x = get out.samples (l * g.b.all + x) ≡ T l x
+
+  -- What is right before step t: what came before, and all that is copied.
+  abbrev pub Before : ℕ → Lines → Type 0
+  Before t out =
+      (length out.samples ≡ 32 * g.b.all) × ((l x : ℕ) → l < 32 → There l → x < g.b.p.wide → (time_of l x < t) ⊎ Copied l x → Right out l x)
+
+  -- A step meets a sample just at its time.
+  Meets : ℕ → ℕ → Stand → Type 0
+  Meets t l s = There l × (s.x < g.b.p.wide) × (t ≡ time_of l s.x) × ((s.kind ≡ 1) ⊎ ((s.kind ≡ 2) × Copied l s.x))
+
+  meets : (t l : ℕ) → ((stand g t l).kind ≡ 0) ⊎ (((stand g t l).kind ≡ 3) ⊎ (((stand g t l).kind ≡ 4) ⊎ Meets t l (stand g t l)))
+  unfolding stand Meets
+  meets t l = go (leb (g.b.p.high - g.b.y) (line_of g.b.two l)) (ltb t from_) (leb g.b.p.wide (t - from_)) (ltb 0 (get g.now.now.side.copy (unit_of g l (t - from_)))) refl refl refl refl
+    where
+      from_ : ℕ
+      from_ = 16 + lag g.b.two l
+      is : Bool → Bool → Bool → Bool → Stand
+      is a b c d = cond a (record { kind = 0; x = 0 }) (cond b (record { kind = 3; x = 0 }) (cond c (record { kind = 4; x = 0 }) (record { kind = cond d 2 1; x = t - from_ })))
+      go : (a b c d : Bool) → leb (g.b.p.high - g.b.y) (line_of g.b.two l) ≡ a → ltb t from_ ≡ b → leb g.b.p.wide (t - from_) ≡ c →
+          ltb 0 (get g.now.now.side.copy (unit_of g l (t - from_))) ≡ d →
+          ((is a b c d).kind ≡ 0) ⊎ (((is a b c d).kind ≡ 3) ⊎ (((is a b c d).kind ≡ 4) ⊎ (There l × ((is a b c d).x < g.b.p.wide) × (t ≡ time_of l (is a b c d).x)
+            × (((is a b c d).kind ≡ 1) ⊎ (((is a b c d).kind ≡ 2) × Copied l (is a b c d).x)))))
+      go true b c d ea eb ec ed = inl refl
+      go false true c d ea eb ec ed = inr (inl refl)
+      go false false true d ea eb ec ed = inr (inr (inl refl))
+      go false false false d ea eb ec ed =
+          inr (inr (inr (omega ((leb-eq-false_iff _ _).0 ea), omega ((leb-eq-false_iff _ _).0 ec), omega ((ltb-eq-false_iff _ _).0 eb)
+            , elim d as (λ d. ltb 0 (get g.now.now.side.copy (unit_of g l (t - from_))) ≡ d → (cond d 2 1 ≡ 1) ⊎ ((cond d 2 1 ≡ 2) × Copied l (t - from_))) [
+                | true ↦ λ e. inr (refl, (ltb-eq-true_iff _ _).0 e)
+                | false ↦ λ e. inl refl
+                ] ed)))
+
+  met : (t l x : ℕ) → There l → x < g.b.p.wide → t ≡ time_of l x → Meets t l (stand g t l) × ((stand g t l).x ≡ x)
+  unfolding stand Meets
+  met t l x there lt e = (subst (Meets t l) (sym is) (there, omega (lt, back), e ∙ ap (time_of l) (sym back), one-of (ltb 0 c) refl), ap (λ (s : Stand). s.x) is ∙ back)
+    where
+      from_ : ℕ
+      from_ = 16 + lag g.b.two l
+      c : ℕ
+      c = get g.now.now.side.copy (unit_of g l (t - from_))
+      back : t - from_ ≡ x
+      back = omega e
+      it : Stand
+      it = record { kind = cond (ltb 0 c) 2 1; x = t - from_ }
+      is : stand g t l ≡ it
+      is =
+          ap (λ c. cond c (record { kind = 0; x = 0 }) (cond (ltb t from_) (record { kind = 3; x = 0 }) (cond (leb g.b.p.wide (t - from_)) (record { kind = 4; x = 0 }) it)))
+              ((leb-eq-false_iff _ _).1 (omega there))
+            ∙ ap (λ c. cond c (record { kind = 3; x = 0 }) (cond (leb g.b.p.wide (t - from_)) (record { kind = 4; x = 0 }) it)) ((ltb-eq-false_iff _ _).1 (omega e))
+            ∙ ap (λ c. cond c (record { kind = 4; x = 0 }) it) ((leb-eq-false_iff _ _).1 (omega (back, lt)))
+      one-of : (b : Bool) → ltb 0 c ≡ b → (it.kind ≡ 1) ⊎ ((it.kind ≡ 2) × Copied l (t - from_))
+      one-of true e = inr (ap (λ b. cond b 2 1) e, (ltb-eq-true_iff _ _).0 e)
+      one-of false e = inl (ap (λ b. cond b 2 1) e)
+
+  met_small : {t : ℕ} (l : ℕ) {s : Stand} → l < 32 → Meets t l s → Wanted → T l s.x < 2 ^ g.z.now.bits
+  unfolding Meets
+  met_small l lt m want = want.small l _ lt m.0 m.1
+
+  -- What is written where: a sample that is right, and only if the step meets it.
+  entry-of : (w : Past) (t l : ℕ) (s : Stand) (p : ℤ) (v : ℕ) → Wanted → l < 32 → Meets t l s → (s.kind ≡ 1 → v ≡ T l s.x) → (entry g w t l s p v).v ≡ T l s.x
+  unfolding entry Meets
+  entry-of w t l s p v want few h is =
+    elim h.3 [
+      | inl one ↦ first-true _ _ _ ((eqb-eq-true_iff s.kind 1).1 one) ∙ is one
+      | inr two ↦
+          first-false _ _ _ ((eqb-eq-false_iff s.kind 1).1 (λ e. absurd (omega (e, two.0)))) ∙ first-true _ _ _ ((eqb-eq-true_iff s.kind 2).1 two.0)
+            ∙ ap (λ b. positive_part (capped g.z.now.bits b) / 256) (want.copies l s.x few h.0 h.1 two.1)
+            ∙ ap (λ c. positive_part c / 256) (capped-same g.z.now.bits (T l s.x) want.few (want.small l s.x few h.0 h.1)) ∙ (let x : T l s.x * 256 / 256 ≡ T l s.x = omega in x)
+      ]
+
+  one-settled : (w : Past) (out : Lines) (a : Plan) (v : List ℕ) (t l : ℕ) → Wanted → l < 32 → Meets t l (record { kind = get a.kinds l; x = get a.columns l }) →
+      (get a.kinds l ≡ 1 → get v l ≡ T l (get a.columns l)) → length out.samples ≡ 32 * g.b.all →
+      let next = (settle_one g a v t l (w, out)).1 in
+      (length next.samples ≡ 32 * g.b.all) × Right next l (get a.columns l) × ((l2 x : ℕ) → x < g.b.all → Right out l2 x → Right next l2 x)
+  unfolding settle_one store Meets
+  one-settled w out a v t l want few h is long =
+    let x = get a.columns l in
+    let at = l * g.b.all + x in
+    let s : Stand = record { kind = get a.kinds l; x = x } in
+    let o : Entry = entry g w t l s (geti a.guesses l) (get v l) in
+    let some : (eqb (get a.kinds l) 1 || eqb (get a.kinds l) 2) ≡ true = elim h.3 [ | inl e ↦ grind_qf only (e) | inr e ↦ grind_qf only (e.0) ] in
+    let is-set : (settle_one g a v t l (w, out)).1.samples ≡ set out.samples at o.v = changed _ _ _ some in
+    let now = entry-of w t l s (geti a.guesses l) (get v l) want few h is in
+    let inside_ : at < length out.samples = omega (long, place-in 32 g.b.all l x few (omega (h.1, want.wide))) in
+    ( ap length is-set ∙ length-set out.samples at o.v ∙ long
+    , ap (λ l. get l at) is-set ∙ get_or-set_same out.samples at o.v 0 inside_ ∙ now
+    , λ l2 x2 lt old. ap (λ l. get l (l2 * g.b.all + x2)) is-set ∙ (elim (equal-or-not at (l2 * g.b.all + x2)) [
+          | inl e ↦
+              let is2 = same-place g.b.all l l2 x x2 (omega (h.1, want.wide)) lt e in
+              ap (get (set out.samples at o.v)) (sym e) ∙ get_or-set_same out.samples at o.v 0 inside_ ∙ now ∙ ap (λ l. T l x) is2.0 ∙ ap (T l2) is2.1
+          | inr ne ↦ get_or-set-ne out.samples at (l2 * g.b.all + x2) o.v 0 ne ∙ old
+          ]) )
+
+  -- Of all others, nothing is written.
+  none-settled : (w : Past) (out : Lines) (a : Plan) (v : List ℕ) (t l : ℕ) → eqb (get a.kinds l) 1 ≡ false → eqb (get a.kinds l) 2 ≡ false → (settle_one g a v t l (w, out)).1 ≡ out
+  unfolding settle_one store
+  none-settled w out a v t l one two = left-as _ _ _ (ap (λ c. c || eqb (get a.kinds l) 2) one ∙ two)
+
+  Long_enough : Kept → Type 0
+  Long_enough k = length k.1.samples ≡ 32 * g.b.all
+
+  Sampled : Past → ℕ → List ℕ → Type 0
+  Sampled w t v = (l : ℕ) → l < 32 → eqb (get (plan g w t).kinds l) 1 ≡ true → get v l ≡ T l (get (plan g w t).columns l)
+
+  sampled-is : (w : Past) (t : ℕ) (v : List ℕ) → ((l : ℕ) → l < 32 → eqb (get (plan g w t).kinds l) 1 ≡ true → get v l ≡ T l (get (plan g w t).columns l)) → Sampled w t v
+  unfolding Sampled
+  sampled-is w t v h = h
+
+  -- What one line does.
+  line-settled : (w : Past) (v : List ℕ) (t : ℕ) → Wanted → Sampled w t v → (l : ℕ) → l < 32 → (k : Kept) → Long_enough k →
+      let next = settle_one g (plan g w t) v t l k in
+      Long_enough next × ((l2 x : ℕ) → x < g.b.all → Right k.1 l2 x → Right next.1 l2 x) × ((x : ℕ) → There l → x < g.b.p.wide → t ≡ time_of l x → Right next.1 l x)
+  unfolding Long_enough Sampled Meets
+  line-settled w v t want is l lt (w1, out) long = go (meets t l)
+    where
+      a : Plan
+      a = plan g w t
+      said : Planned g w t l (plan g w t)
+      said = (plan-is g w t).1 l lt
+      same : record { kind = get (plan g w t).kinds l; x = get (plan g w t).columns l } ≡ stand g t l
+      same = ap (λ k. record { kind = k; x = get (plan g w t).columns l }) said.0 ∙ ap (λ x. record { kind = (stand g t l).kind; x = x }) said.1
+      Out : Type 0
+      Out =
+          Long_enough (settle_one g (plan g w t) v t l (w1, out)) × ((l2 x : ℕ) → x < g.b.all → Right out l2 x → Right (settle_one g (plan g w t) v t l (w1, out)).1 l2 x)
+            × ((x : ℕ) → There l → x < g.b.p.wide → t ≡ time_of l x → Right (settle_one g (plan g w t) v t l (w1, out)).1 l x)
+      other : (k : ℕ) → (stand g t l).kind ≡ k → (k ≡ 0) ⊎ (3 ≤ k) → Out
+      other k e far =
+          let one : eqb (get a.kinds l) 1 ≡ false = (eqb-eq-false_iff _ _).1 (λ x. absurd (omega (x, said.0, e, far))) in
+          let two : eqb (get a.kinds l) 2 ≡ false = (eqb-eq-false_iff _ _).1 (λ x. absurd (omega (x, said.0, e, far))) in
+          let still = none-settled w1 out a v t l one two in
+          ( ap (λ (o : Lines). length o.samples) still ∙ long, λ l2 x lt2 old. subst (λ o. Right o l2 x) (sym still) old
+          , λ x there lt2 e2. absurd (never ((met t l x there lt2 e2).0) e far) )
+        where
+          never : Meets t l (stand g t l) → (stand g t l).kind ≡ k → (k ≡ 0) ⊎ (3 ≤ k) → ⊥
+          never m e far = elim m.3 [ | inl one ↦ absurd (omega (one, e, far)) | inr two ↦ absurd (omega (two.0, e, far)) ]
+      go : ((stand g t l).kind ≡ 0) ⊎ (((stand g t l).kind ≡ 3) ⊎ (((stand g t l).kind ≡ 4) ⊎ Meets t l (stand g t l))) → Out
+      go (inl e) = other 0 e (inl refl)
+      go (inr (inl e)) = other 3 e (inr omega)
+      go (inr (inr (inl e))) = other 4 e (inr omega)
+      go (inr (inr (inr m))) =
+          let r = one-settled w1 out a v t l want lt (subst (Meets t l) (sym same) m) (λ e. is l lt ((eqb-eq-true_iff _ _).1 e)) long in
+          (r.0, r.2, λ x there lt2 e. subst (Right (settle_one g (plan g w t) v t l (w1, out)).1 l) (said.1 ∙ (met t l x there lt2 e).1) r.1)
+
+  -- One step makes the samples right that it meets, and leaves the others so.
+  settle-right : (w : Past) (out : Lines) (v : List ℕ) (t : ℕ) → Wanted → Sampled w t v → Before t out → Before (suc t) (settle g (plan g w t) v t (w, out)).1
+  unfolding settle Long_enough
+  settle-right w out v t want is before =
+      let r = each-makes (settle_one g (plan g w t) v t) (λ k. Long_enough k × ((l2 x : ℕ) → x < g.b.all → Right out l2 x → Right k.1 l2 x))
+            (λ l k. (x : ℕ) → There l → x < g.b.p.wide → t ≡ time_of l x → Right k.1 l x) 32 (w, out)
+            (λ l k lt fit. let n = line-settled w v t want is l lt k fit.0 in ((n.0, λ l2 x lt2 old. n.1 l2 x lt2 (fit.1 l2 x lt2 old)), n.2))
+            (λ l j k lt lt2 fit old x there lt3 e. (line-settled w v t want is j lt2 k fit.0).1 l x (omega (lt3, want.wide)) (old x there lt3 e))
+            (before.0, λ l2 x lt old. old) in
+      ( r.0.0
+      , λ l x lt there lt2 way. elim way [
+          | inr copy ↦ r.0.1 l x (omega (lt2, want.wide)) (before.1 l x lt there lt2 (inr copy))
+          | inl now ↦ elim (let c : (time_of l x < t) ⊎ (t ≡ time_of l x) = omega now in c) [
+              | inl past ↦ r.0.1 l x (omega (lt2, want.wide)) (before.1 l x lt there lt2 (inl past))
+              | inr e ↦ r.1 l lt x there lt2 e
+              ]
+          ] )
+
+  -- What stands behind and before a step: states between 2^16 and 2^32.
+  abbrev pub Sound : List ℕ → Type 0
+  Sound s = All_fine g.now.now.side.states s
+
+  said-of : (w : Past) (t : ℕ) → Wanted → Said g (plan g w t) (λ l. T l (get (plan g w t).columns l))
+  said-of w t want l yes_ = go (let c : (l < 32) ⊎ (32 ≤ l) = omega in c)
+    where
+      go : (l < 32) ⊎ (32 ≤ l) → (pos 0 ≤ℤ geti (plan g w t).guesses l) × (geti (plan g w t).guesses l <ℤ pos 4194304) × (T l (get (plan g w t).columns l) < 2 ^ g.z.now.bits)
+      go (inr far) = let none = past-end (plan g w t).kinds l 0 (omega (far, (plan-is g w t).0.0)) in absurd (omega ((eqb-eq-true_iff _ _).0 yes_, none))
+      go (inl lt) =
+          let p = (plan-is g w t).1 l lt in
+          let kind = sym (ap (λ k. eqb k 1) p.0) ∙ yes_ in
+          let is = p.2 kind in
+          let in_ = guess-in g w t l (stand g t l).x want.few in
+          let small : T l (stand g t l).x < 2 ^ g.z.now.bits = known_small l lt (meets t l) ((eqb-eq-true_iff _ _).0 kind) in
+          (subst (λ x. pos 0 ≤ℤ x) (sym is) in_.0, subst (λ x. x <ℤ pos 4194304) (sym is) in_.1, subst (λ x. T l x < 2 ^ g.z.now.bits) (sym p.1) small)
+        where
+          known_small : (l : ℕ) → l < 32 → ((stand g t l).kind ≡ 0) ⊎ (((stand g t l).kind ≡ 3) ⊎ (((stand g t l).kind ≡ 4) ⊎ Meets t l (stand g t l))) → (stand g t l).kind ≡ 1 →
+              T l (stand g t l).x < 2 ^ g.z.now.bits
+          known_small l lt (inl e) one = absurd (omega (e, one))
+          known_small l lt (inr (inl e)) one = absurd (omega (e, one))
+          known_small l lt (inr (inr (inl e))) one = absurd (omega (e, one))
+          known_small l lt (inr (inr (inr m))) one = met_small l lt m want
+
+  abbrev pub joined : Kept → Words → Running
+  joined k s = (k.0, s, k.1)
+
+  one-step : Wanted → Several g.now.now.side.states → (t : ℕ) → (k : Kept) → Before t k.1 →
+      (k2 : Kept) × Before (suc t) k2.1 × Runs 128 (λ d. step (reads g d) t) (joined k) (joined k2) Sound Sound
+  unfolding step
+  one-step want some t (w, out) before =
+      let a = plan g w t in
+      let x = values-back g a (λ l. T l (get a.columns l)) want.shaped want.few (said-of w t want) g.now.now.side.states refl some in
+      ( settle g a x.0 t (w, out), settle-right w out x.0 t want (sampled-is w t x.0 x.1) before
+      , record {
+          go = λ s2 u r.
+            let y = x.2.go s2 u r in
+            ( y.0, y.1, y.2, y.3, y.4
+            , λ d at h.
+                let s : Words = record { states = y.0; at = at } in
+                ap (λ a. let v = values_of (reads g d) a s in let k = settle (reads g d) a v.0 t (w, out) in (k.0, v.1, k.1)) (plan-same g d w t)
+                  ∙ ap (λ (v : List ℕ × Words). let k = settle (reads g d) a v.0 t (w, out) in (k.0, v.1, k.1)) (y.5 d at h)
+                  ∙ ap (λ (k : Kept). (k.0, record { states = s2; at = at + length y.1 }, k.1)) (settle-same g d a x.0 t (w, out)) );
+        } )
+
+  -- Sixteen steps, of which the first is step n * 16.
+  one-stretch : Wanted → Several g.now.now.side.states → (n : ℕ) → n < 65536 → (k : Kept) → Before (n * 16) k.1 →
+      (k2 : Kept) × Before (suc n * 16) k2.1 × Runs 2048 (λ d. stretch (reads g d) n) (joined k) (joined k2) Sound Sound
+  unfolding stretch step_of u32
+  one-stretch want some n few k before =
+      let one : (i : ℕ) → i < 16 → (k : Kept) → Before (n * 16 + i) k.1 →
+            (k2 : Kept) × Before (n * 16 + suc i) k2.1 × Runs 128 (λ d. step_of (reads g d) n i) (joined k) (joined k2) Sound Sound = λ i lt k before.
+              let at : u32 (u32 (n * 16) + i) ≡ n * 16 + i = ap (λ a. u32 (a + i)) (mod-eq_of_lt (omega few)) ∙ mod-eq_of_lt (omega (few, lt)) in
+              let x = one-step want some (n * 16 + i) k before in
+              ( x.0, subst (λ t. Before t x.0.1) omega x.1
+              , subst (λ t. Runs 128 (λ d. step (reads g d) t) (joined k) (joined x.0) Sound Sound) (sym at) x.2 ) in
+      let x = ran-loop 128 16 (λ d. step_of (reads g d) n) joined (λ _. Sound) (λ i k. Before (n * 16 + i) k.1) one k (subst (λ t. Before t k.1) omega before) in
+      (x.0, subst (λ t. Before t x.0.1) omega x.1, x.2)
+
+  -- That a stretch is left out only if all samples whose time it is are copied.
+  abbrev pub idle : List ℕ → ℕ → Bool
+  idle busy n = eqb (get busy n) 0 && (eqb n 0 || eqb (get busy (n - 1)) 0)
+
+  abbrev pub Marked : List ℕ → ℕ → Type 0
+  Marked busy many = (n : ℕ) → n < many → idle busy n ≡ true → (l x : ℕ) → l < 32 → There l → x < g.b.p.wide → n * 16 ≤ time_of l x → time_of l x < suc n * 16 → Copied l x
+
+  abbrev together : Bool × Kept → Words → Gone
+  together k s = (k.0, k.1.0, s, k.1.1)
+
+  one-more-stretch : Wanted → Several g.now.now.side.states → (busy : List ℕ) (many : ℕ) → many < 65536 → Marked busy many → (n : ℕ) → n < many → (k : Bool × Kept) → Before (n * 16) k.1.1 →
+      (k2 : Bool × Kept) × Before (suc n * 16) k2.1.1 × Runs 2048 (λ d. stretch_of (reads g d) busy n) (together k) (together k2) Sound Sound
+  unfolding stretch_of
+  one-more-stretch want some busy many few marked n lt k before = go (idle busy n) refl
+    where
+      go : (b : Bool) → idle busy n ≡ b → (k2 : Bool × Kept) × Before (suc n * 16) k2.1.1 × Runs 2048 (λ d. stretch_of (reads g d) busy n) (together k) (together k2) Sound Sound
+      go true is =
+          ( (true, k.1)
+          , (before.0, λ l x lt2 there lt3 way. elim way [
+              | inr copy ↦ before.1 l x lt2 there lt3 (inr copy)
+              | inl now ↦ elim (let c : (time_of l x < n * 16) ⊎ (n * 16 ≤ time_of l x) = omega in c) [
+                  | inl past ↦ before.1 l x lt2 there lt3 (inl past)
+                  | inr here ↦ before.1 l x lt2 there lt3 (inr (marked n lt is l x lt2 there lt3 here now))
+                  ]
+              ])
+          , runs-none (λ s r. r) (λ d s. ap (λ c. cond {A = Gone} c (true, k.1.0, s, k.1.1) (let r = stretch (reads g d) n (cond k.0 nothing k.1.0, s, k.1.1) in (false, r.0, r.1, r.2))) is) )
+      go false is =
+          let x = one-stretch want some n (omega (lt, few)) (cond k.0 nothing k.1.0, k.1.1) before in
+          ( (false, x.0), x.1
+          , record {
+              go = λ s2 t r.
+                let y = x.2.go s2 t r in
+                ( y.0, y.1, y.2, y.3, y.4
+                , λ d at h.
+                    let s : Words = record { states = y.0; at = at } in
+                    ap (λ c. cond {A = Gone} c (true, k.1.0, s, k.1.1) (let r = stretch (reads g d) n (cond k.0 nothing k.1.0, s, k.1.1) in (false, r.0, r.1, r.2))) is
+                      ∙ ap (λ (r : Running). (false, r.0, r.1, r.2)) (y.5 d at h) );
+            } )
+
+  -- All steps of a band.
+  pub all-steps : Wanted → Several g.now.now.side.states → (busy : List ℕ) (many : ℕ) → many < 65536 → Marked busy many → (out : Lines) → Before 0 out →
+      (out2 : Lines) × Before (many * 16) out2 × Runs {S = Words × Lines} {T = Words × Lines} (many * 2048) (λ d. steps (reads g d) busy many) (λ s. (s, out)) (λ s. (s, out2)) Sound Sound
+  unfolding steps
+  all-steps want some busy many few marked out before =
+      let x = ran-loop 2048 many (λ d. stretch_of (reads g d) busy) together (λ _. Sound) (λ n k. Before (n * 16) k.1.1) (one-more-stretch want some busy many few marked) (false, (nothing, out))
+            before in
+      ( x.0.1.1, x.1
+      , record {
+          go = λ s2 t r.
+            let y = x.2.go s2 t r in (y.0, y.1, y.2, y.3, y.4, λ d at h. ap (λ (r : Gone). (r.2, r.3)) (y.5 d at h));
+        } )

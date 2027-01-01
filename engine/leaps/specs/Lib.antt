@@ -1,0 +1,195 @@
+-- Whole blocks inside a long match: `ln_holds`, `ln_ended` and `ln_carried` of prototype/fast/lastcm.h. Up to 32 bytes that a long match foretells
+-- are one question. If the answer is no, it is asked where the match ended.
+
+pub mod Values
+pub mod Bounds
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from Rattle.choices.specs use Tree, bind, bit, done
+from Rattle.leaps.specs.Values use HOLDS
+from Rattle.leaps.types use Asked, Leaps, Step
+from Rattle.lists.specs use get, listed, long
+from Rattle.matches.specs use formed, never, reformed, there
+from Rattle.matches.types use Held, Matches, Told
+from RattleGenerated.Prelude use None, Option, Some, bit_or
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, replicate, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub nor : Bool → Bool
+nor b = cond b false true
+
+-- a + b, but no more than what a place can be.
+abbrev pub upto : ℕ → ℕ → ℕ
+upto a b = min (a + b) (2 ^ 64 - 1)
+
+unfoldable pub hold_at : ℕ → ℕ
+hold_at k = get HOLDS (k / 24)
+
+unfoldable pub held : List ℕ
+held = listed hold_at 480
+
+unfoldable pub fresh : Leaps
+fresh = record { risk = replicate 16384 8388608; hold = held; broke = []; look = 0; watch = 0; goal = 0; wrong = never }
+
+unfoldable pub wider : ℕ → List ℕ → List ℕ
+wider count broke = broke ++ replicate (count - length broke) 0
+
+unfoldable pub begun : Leaps → ℕ → ℕ → Leaps
+begun l from n = record { risk = l.risk; hold = l.hold; broke = wider (n / 32 + 8) l.broke; look = from; watch = 0; goal = l.goal; wrong = never }
+
+unfoldable pub marked : List ℕ → ℕ → List ℕ
+marked broke i = set broke (i / 32) (bit_or (get broke (i / 32)) (1 * 2 ^ (i / 4 % 8) % 2 ^ 8))
+
+-- Where the match was right, the chance falls that one ends after such bytes, and else it rises.
+unfoldable pub warned : List ℕ → ℕ → ℕ → Bool → List ℕ
+warned risk len form right =
+    let i = formed form 0 18 in
+    let r = get risk i in cond (leb 16 len) (set risk i (cond right (r - r / 128) (r + (4294967295 - r) / 8))) risk
+
+unfoldable pub noted : Leaps → Held → Told → List ℕ → ℕ → ℕ → Leaps
+noted l h o buf byte form =
+    let right = eqb (there o buf h.ptr) byte in
+    cond (ltb h.len 8) l
+      (record {
+        risk = warned l.risk h.len form right; hold = l.hold; broke = cond right l.broke (marked l.broke (length buf - 1)); look = l.look; watch = l.watch;
+        goal = l.goal; wrong = l.wrong
+      })
+
+-- ---- before a block
+
+unfoldable pub moved : List ℕ → ℕ → Bool → List ℕ
+moved hold kind all = let p = get hold kind in set hold kind (cond all (p + (65535 - p) / 32) (p - p / 32))
+
+unfoldable pub watched : Leaps → ℕ → Leaps
+watched l len =
+    cond (ltb 0 l.watch)
+      (record {
+        risk = l.risk; hold = moved l.hold (l.watch - 1) (leb l.goal len || eqb len 65535); broke = l.broke; look = l.look; watch = 0; goal = l.goal;
+        wrong = l.wrong
+      }) l
+
+-- How many bytes a block has at most, from byte j on.
+unfoldable pub room : Held → Told → ℕ → ℕ → ℕ
+room h o j until =
+    let most = min (min 32 (256 - j % 256)) (until - j) in
+    let due = get o.named o.next in
+    let less = cond (ltb j due) (min most (due - j)) most in cond (nor (eqb h.stop never)) (min less (h.stop - h.ptr)) less
+
+-- The byte at place i, where g is foretold to come after `buf`.
+unfoldable pub onward : Told → List ℕ → List ℕ → ℕ → ℕ
+onward o buf g i = cond (ltb i 4294967296 && leb (length buf) i) (get g (i - length buf)) (there o buf i)
+
+unfoldable pub foretold : Told → List ℕ → ℕ → ℕ → List ℕ
+foretold o buf from zero = []
+foretold o buf from (suc k) = let g = foretold o buf from k in g ++ [ onward o buf g (upto from k) ]
+
+-- The places before the bytes `next`, up to the first where the match may well end.
+unfoldable pub ahead : List ℕ → ℕ → List ℕ → List Step
+ahead risk form [] = []
+ahead risk form (b ∷ next) =
+    let spot = formed form 0 18 in
+    let new = reformed form b in cond (leb 1073741824 (get risk spot)) [] (record { spot = spot; chance = get risk spot; form = new } ∷ ahead risk new next)
+
+unfoldable pub sum : ℕ → List Step → ℕ
+sum all [] = all
+sum all (s ∷ steps) = sum ((all + s.chance / 32) % 2 ^ 32) steps
+
+unfoldable pub alike : Told → List ℕ → ℕ → List ℕ → ℕ → Bool
+alike o buf p next zero = true
+alike o buf p next (suc k) = alike o buf p next k && eqb (there o buf (upto p k)) (get next k)
+
+unfoldable pub broken : List ℕ → ℕ → ℕ → Bool
+broken broke group zero = false
+broken broke group (suc k) = broken broke group k || eqb (get broke ((group + k) / 8) / 2 ^ ((group + k) % 8) % 2) 1
+
+unfoldable pub length_kind : ℕ → ℕ
+length_kind len = cond (ltb len 48) 0 (cond (ltb len 96) 1 (cond (ltb len 512) 2 3))
+
+unfoldable pub kind : List ℕ → Held → Told → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+kind broke h o buf next run all n =
+    let there = ltb 0 h.len2 && leb (upto h.ptr2 run) (cond (nor (eqb h.stop2 never)) h.stop2 (length buf)) in
+    let other = cond (nor there) 0 (cond (alike o buf h.ptr2 next run) 4 8) in
+    let ended = (ltb h.ptr 4294967296 && leb (h.ptr + 32) n) && broken broke (h.ptr / 4) ((h.ptr % 4 + run + 3) / 4) in
+    min (long 64 all - 13) 19 * 24 + length_kind h.len + other + cond ended 12 0
+
+unfoldable pub unasked : Asked
+unasked = record { p = 0; kind = 0; next = []; steps = [] }
+
+abbrev pub looking : Leaps → ℕ → ℕ → ℕ → Leaps
+looking l look watch goal = record { risk = l.risk; hold = l.hold; broke = l.broke; look = look; watch = watch; goal = goal; wrong = l.wrong }
+
+-- A block of these places: it is asked for if a match carries nearly all of its kind.
+unfoldable pub weighs : Leaps → Matches → List ℕ → ℕ → List ℕ → List Step → Leaps × Asked
+weighs l t buf n next steps =
+    let run = length steps in
+    let j = length buf in
+    let k = kind l.broke t.held t.told buf next run (sum 0 steps) n in
+    let p = get l.hold k in
+    let short : Leaps × Asked = (looking l (upto j (run + 1)) l.watch l.goal, unasked) in
+    let seldom : Leaps × Asked = (looking l (upto j run) (upto k 1) ((t.held.len + run % 2 ^ 32) % 2 ^ 32), unasked) in
+    let one : Leaps × Asked = (looking l (upto j run) l.watch l.goal, record { p = min (p / 16) 4095; kind = k; next = next; steps = steps }) in
+    cond (ltb run 8) short (cond (ltb p 58982) seldom one)
+
+-- Whether the bytes after `buf` are one question.
+unfoldable pub asks : Leaps → Matches → List ℕ → ℕ → ℕ → Leaps × Asked
+asks l t buf n until =
+    let h = t.held in
+    let j = length buf in
+    let w = watched l h.len in
+    let next = foretold t.told buf h.ptr (room h t.told j until) in
+    let short : Leaps × Asked = (looking w (upto j (min (32 - h.len) 8)) w.watch w.goal, unasked) in
+    cond (ltb h.len 32) short (weighs w t buf n next (ahead w.risk t.trust.form next))
+
+-- ---- the block
+
+unfoldable pub totals : ℕ → List Step → List ℕ
+totals all [] = [ all ]
+totals all (s ∷ steps) = all ∷ totals ((all + (s.chance / 32 + 1)) % 2 ^ 32) steps
+
+unfoldable pub half : List ℕ → ℕ → ℕ → ℕ → ℕ
+half t lo mid hi =
+    let below = get t lo in
+    let all = (get t hi + 2 ^ 32 - below) % 2 ^ 32 in
+    let p = cond (ltb 0 all) ((get t mid + 2 ^ 32 - below) % 2 ^ 32 * 4096 / all) 0 in cond (ltb p 32) 32 (cond (ltb 4064 p) 4064 p)
+
+-- At which of the places from lo to hi - 1 the match ended: in the first half of them or not, and so on, `left` times at the most.
+unfoldable pub ended : ℕ → List ℕ → ℕ → ℕ → Tree ℕ
+ended zero t lo hi = done lo
+ended (suc left) t lo hi =
+    let mid = (lo + hi) / 2 in
+    cond (ltb 1 (hi - lo)) (bind (bit (half t lo mid hi)) (λ first. cond first (ended left t lo mid) (ended left t mid hi))) (ended left t lo hi)
+
+-- How many bytes the match carries.
+unfoldable pub carries : Asked → Tree ℕ
+carries a = bind (bit a.p) (λ all. cond all (done (length a.steps)) (ended 5 (totals 0 a.steps) 0 (length a.steps)))
+
+-- k of these places have the byte that d has, and the next one hasn't, if there is one.
+abbrev pub Same : Asked → List ℕ → ℕ → ℕ → Type 0
+Same a d j k = (i : ℕ) → i < k → get a.next i ≡ get d (upto j i)
+
+unfoldable pub calm : Step → List ℕ → List ℕ
+calm s risk = cond (leb 1048576 s.chance) (set risk s.spot (s.chance - s.chance / 128)) risk
+
+unfoldable pub calmer : ℕ → List Step → List ℕ → List ℕ
+calmer k [] risk = risk
+calmer zero (s ∷ steps) risk = risk
+calmer (suc k) (s ∷ steps) risk = calmer k steps (calm s risk)
+
+unfoldable pub learned : Leaps → Asked → ℕ → ℕ → Leaps
+learned l a j k =
+    let all = eqb k (length a.steps) in
+    let end = upto j k in
+    record {
+      risk = calmer k a.steps l.risk; hold = moved l.hold a.kind all; broke = cond all l.broke (marked l.broke end); look = cond all l.look (upto end 1);
+      watch = l.watch; goal = l.goal; wrong = cond all l.wrong end
+    }
+
+abbrev pub form_of : Option Step → ℕ
+form_of None = 0
+form_of (Some s) = s.form
+
+unfoldable pub after : Asked → ℕ → ℕ
+after a k = cond (ltb 0 k) (form_of (get_elem? a.steps (k - 1))) 0

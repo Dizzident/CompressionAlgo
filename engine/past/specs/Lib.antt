@@ -1,16 +1,22 @@
 -- What came before a byte, and what the contexts are made of: `ln_seen` and `ln_features` of prototype/fast/lastcm.h.
 
+pub mod Values
+
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use Rattle.backward.specs as backward
+use Rattle.beats.specs as beats
+pub use Rattle.cells.specs as cells
+from Rattle.cells.types use Cells
 use Rattle.followed.specs as followed
 use Rattle.nearby.specs as nearby
 use Rattle.ruled.specs as ruled
 use Rattle.relations.specs as relations
-from Rattle.lists.specs use get, listed
-from Rattle.past.types use FOURTH, Lines, Looks, Marks, Others, Past, Signs, THIRD, Tells, automaton-MIXED0, automaton-MIXED1, automaton-MIXED2, automaton-MIXED3, automaton-MIXED4, automaton-MIXED5, automaton-MIXED6, automaton-MIXED7
+from Rattle.lists.specs use four as last_four, get, listed
+from Rattle.past.types use Lines, Looks, Marks, Others, Past, Signs, Tells, automaton-MIXED0, automaton-MIXED1, automaton-MIXED2, automaton-MIXED3, automaton-MIXED4, automaton-MIXED5, automaton-MIXED6, automaton-MIXED7
+from Rattle.past.specs.Values use FOURTH, THIRD
 from RattleGenerated.Prelude use bit_and, bit_or, bit_xor
 from native.Bool use eqb, leb, ltb
-from native.List use length, replicate, set
+from native.List use length, replicate, set, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 
@@ -35,8 +41,8 @@ unfoldable pub nothing : ℕ → ℕ → Past
 nothing wide pixel =
     record {
       c4 = 0; c8 = 0; signs = record { word = 0; before = 0; number = 0; kinds = 0; shape = 0; field = 0; marks = 0 };
-      lines = record { began = 0; above = 0; cur = 0; field = 0; count = replicate 2 0; whole = replicate 512 0; at = replicate 512 0 };
-      after = replicate 65536 0; marks = record { form = 0; zeros = 0; twice = 0; word = 0; state = 0; step = 0; into = 0 }; beat = 4;
+      lines = record { began = 0; above = 0; cur = 0; field = 0; count = replicate 2 0; whole = replicate 512 0; at = replicate 512 0; off = 0 };
+      cells = cells.fresh; after = replicate 65536 0; marks = record { form = 0; zeros = 0; twice = 0; word = 0; state = 0; step = 0; into = 0 }; beat = 4;
       alike = replicate 64 0; steps = []; counts = false; sums = ruled.fresh; relates = false; relations = relations.none; others = silent;
       wide = wide; pixel = pixel
     }
@@ -91,37 +97,29 @@ read s b =
       marks = cond (is_letter b || is_digit b) s.marks (s.marks % 16777216 * 256 + b)
     }
 
-unfoldable pub cut : Lines → ℕ → ℕ → ℕ → Lines
-cut y hash end b =
+-- How far this line is the same as the one before once byte b has come: all of it so far (0), or this field (1), or neither (2).
+unfoldable pub parted : Lines → List ℕ → ℕ → ℕ
+parted y buf b =
+    let field = y.field % 256 in
+    let into = length buf - 1 - get y.at (y.cur % 2 * 256 + field) in
+    let above = plus (get y.at ((1 - y.cur % 2) * 256 + field)) into in
+    let off = cond (ltb (get y.count (1 - y.cur % 2)) field || (leb y.began above || nor (eqb (get buf above) b))) 2 y.off in
+    cond (is_cut b) (cond (eqb b 10 || eqb off 0) 0 1) off
+
+-- c is what is known of the columns once byte b has come.
+unfoldable pub cut : Lines → Cells → ℕ → ℕ → ℕ → Lines
+cut y c hash end b =
     let whole = set y.whole (y.cur % 2 * 256 + y.field % 256) hash in
     let cur = 1 - y.cur % 2 in
-    let field = cond (ltb y.field 255) (y.field + 1) y.field in
+    let first = cells.numbered c 0 in
+    let field = cells.numbered c (cond (ltb y.field 255) (y.field + 1) y.field) in
     let new : Lines =
-          record { began = end; above = y.began; cur = cur; field = 0; count = set y.count (y.cur % 2) y.field; whole = whole; at = set y.at (cur % 2 * 256 + 0) end } in
+          record { began = end; above = y.began; cur = cur; field = first; count = set y.count (y.cur % 2) y.field; whole = whole; at = set y.at (cur % 2 * 256 + first % 256) end; off = y.off } in
     let same : Lines =
-          record { began = y.began; above = y.above; cur = y.cur; field = field; count = y.count; whole = whole; at = set y.at (y.cur % 2 * 256 + field % 256) end } in
+          record { began = y.began; above = y.above; cur = y.cur; field = field; count = y.count; whole = whole; at = set y.at (y.cur % 2 * 256 + field % 256) end; off = y.off } in
     cond (eqb b 10) new same
 
 -- ---- rows
-
-unfoldable pub fade : List ℕ → List ℕ → ℕ → ℕ → ℕ
-fade alike buf b k = let v = get alike k in v - v / 4 + cond (eqb (get buf (length buf - (65 - k))) b) 63 0
-
-unfoldable pub faded : List ℕ → List ℕ → ℕ → List ℕ
-faded alike buf b = listed (fade alike buf b) 64
-
-unfoldable pub held : List ℕ → ℕ → ℕ
-held alike d = get alike (64 - d) + 32 - (d - 1) / 2
-
--- Of the first n distances, from 2 on, the one that has held best: how well, and which.
-unfoldable pub highest : ℕ → List ℕ → ℕ × ℕ
-highest zero alike = (32, 2)
-highest (suc k) alike =
-    let b = highest k alike in let v = held alike (k + 2) in let new : ℕ × ℕ = (v, k + 2) in cond (ltb b.0 v) new b
-
-unfoldable pub beat : List ℕ → ℕ → ℕ
-beat alike was =
-    let b = highest 63 alike in let here = held alike was in cond (ltb (cond (ltb 32 here) here 32 + 6) b.0) b.1 was
 
 unfoldable pub noted : Marks → List ℕ → ℕ → ℕ → ℕ → Marks
 noted m steps end b four =
@@ -145,10 +143,10 @@ unfoldable pub seen_rows : Past → List ℕ → ℕ → Past
 seen_rows y buf b =
     let four = y.c4 / 16777216 in
     let far = leb 65 (length buf) in
-    let alike = cond far (faded y.alike buf b) y.alike in
+    let alike = cond far (beats.faded y.alike buf b) y.alike in
     record {
-      c4 = y.c4 % 16777216 * 256 + b; c8 = y.c8 % 16777216 * 256 + four; signs = y.signs; lines = y.lines; after = y.after;
-      marks = noted y.marks y.steps (length buf) b four; beat = cond far (beat alike y.beat) y.beat; alike = alike; steps = y.steps; counts = y.counts;
+      c4 = y.c4 % 16777216 * 256 + b; c8 = y.c8 % 16777216 * 256 + four; signs = y.signs; lines = y.lines; cells = y.cells; after = y.after;
+      marks = noted y.marks y.steps (length buf) b four; beat = cond far (beats.beat alike y.beat) y.beat; alike = alike; steps = y.steps; counts = y.counts;
       sums = y.sums; relates = y.relates; relations = y.relations; others = y.others; wide = y.wide; pixel = y.pixel
     }
 
@@ -156,10 +154,13 @@ unfoldable pub seen_text : Past → List ℕ → ℕ → Past
 seen_text y buf b =
     let c4 = y.c4 % 16777216 * 256 + b in
     let two = y.c4 % 65536 in
+    let off : Lines = record y.lines { off = parted y.lines buf b } in
+    let cells = cond (is_cut b) (cells.seen y.cells b) y.cells in
+    let lines = cond (is_cut b) (cut off cells y.signs.field (length buf) b) off in
     record {
-      c4 = c4; c8 = y.c8 % 16777216 * 256 + y.c4 / 16777216; signs = read y.signs b; lines = cond (is_cut b) (cut y.lines y.signs.field (length buf) b) y.lines;
+      c4 = c4; c8 = y.c8 % 16777216 * 256 + y.c4 / 16777216; signs = read y.signs b; lines = lines; cells = cells;
       after = set y.after two (get y.after two % 256 * 256 + b); marks = y.marks; beat = y.beat; alike = y.alike; steps = y.steps; counts = y.counts;
-      sums = cond y.counts (ruled.seen y.sums b c4) y.sums; relates = y.relates;
+      sums = cond y.counts (ruled.seen y.sums b c4 (cond (ltb 0 cells.wide) ((lines.field + 1) % 2 ^ 32) 0)) y.sums; relates = y.relates;
       relations = cond y.relates (relations.seen y.relations buf b) y.relations; others = heard y.others buf b; wide = y.wide; pixel = y.pixel
     }
 
@@ -167,6 +168,32 @@ unfoldable pub seen : Past → List ℕ → ℕ → ℕ → Past
 seen y buf b list =
     cond (leb 5 list) (record y { c4 = y.c4 % 16777216 * 256 + b; c8 = y.c8 % 16777216 * 256 + y.c4 / 16777216 })
       (cond (eqb list 0) (seen_text y buf b) (seen_rows y buf b))
+
+-- What is known from place i of `buf` on, if what came before it is left out.
+unfoldable pub anew : Past → List ℕ → ℕ → ℕ → Past
+anew y buf i list =
+    let m = y.marks in
+    let step = get y.steps (i / 4096) in
+    let tables = eqb list 2 in
+    let marks : Marks =
+          record {
+            form = m.form; zeros = m.zeros; twice = m.twice; word = 0; state = m.state; step = cond tables step m.step;
+            into = cond tables (cond (ltb 0 step) (i % step) 0) m.into
+          } in
+    record y { c4 = last_four buf i; c8 = last_four buf (i - 4); marks = marks }
+
+-- The k bytes of `buf` from place b on, one after the other.
+unfoldable pub each : ℕ → ℕ → Past → List ℕ → ℕ → Past
+each zero b y buf list = y
+each (suc k) b y buf list = each k (b + 1) (seen y (take (b + 1) buf) (get buf b) list) buf list
+
+-- How many of k bytes that come at once are followed one after the other.
+unfoldable pub followed_ones : ℕ → ℕ → ℕ
+followed_ones k list = cond (eqb list 0 || (leb k 16 && ltb list 5)) k (cond (ltb list 5) 16 0)
+
+unfoldable pub leapt : Past → List ℕ → ℕ → ℕ → Past
+leapt y buf k list =
+    let left = followed_ones k list in let from = length buf - left in each left from (cond (ltb left k) (anew y buf from list) y) buf list
 
 -- ---- before the next byte
 
@@ -183,7 +210,8 @@ tells y buf list =
 unfoldable pub letters : Past → ℕ
 letters y =
     let two = y.others.near.two in
-    cond (ltb 0 two) ((add (join two 1) 50331648 + 2 ^ 32 - y.c4 % 256 * 1700412685 % 2 ^ 32) % 2 ^ 32) (add y.signs.word 3)
+    cond (ltb 0 two) ((add (join two 1) 50331648 + 2 ^ 32 - y.c4 % 256 * 1700412685 % 2 ^ 32) % 2 ^ 32)
+      (cond (ltb 0 y.signs.word || nor (is_digit (y.c4 % 256))) (add y.signs.word 3) (add y.signs.field 4980739))
 
 unfoldable pub looks_at_text : Past → List ℕ → Tells → Looks
 looks_at_text y buf t =
@@ -208,7 +236,7 @@ looks_at_text y buf t =
       f =
         [
           add (join s.word s.before) 5, s.number, letters y, add (join whole s.field) 17, add s.shape s.field, add (join s.marks s.word) 21,
-          a * 256 + next + 2621440, 0, cond (ltb 0 one) (add (join one 0) 50331648) (same + 458752 + field * 256), add s.kinds 24, 0, get y.after (y.c4 % 65536) + 131072
+          a * 256 + next + 2621440, 0, cond (ltb 0 one) (add (join one 0) 50331648) (add (same + 458752 + field * 256) (l.off * 1048576 % 2 ^ 32)), add s.kinds 24, 0, get y.after (y.c4 % 65536) + 131072
         ];
       rel = replicate 8 0; told = t.sum; field = entry (cond (ltb 0 related) related (t.back % 256 + t.back / 512 % 32 * 256)); after0 = t.after0;
       after1 = t.after1; by1 = s.kinds % 256; by2 = field % 16 * 16 + cond (ltb into 15) into 15

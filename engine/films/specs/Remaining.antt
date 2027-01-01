@@ -1,0 +1,290 @@
+-- What stands beside a film's frames: samples whose values no table has, and where the sound is that lies between the frames. And that nothing restored depends on
+-- where the packed bytes are.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.films.specs use
+    Filling, Looked, Lower, Mending, Next, Weaving, again, all_mended, areas, between, coded, copy_one, end_one, ends, fill, follow, gap, gaps, gaps_0, gaps_1, gaps_2, heard_1, heard_2, heard_3, heard_in, look, look_1, looked, low_bytes, low_frame, low_frames,
+    low_next, low_one, lows, lows_one, most_64, no_piece, not_coded, nth, odd_1, odd_2, odd_one, odds, plane_of, put_bytes, put_frame, search, sought, tries, weave, within, woven
+from Rattle.films.specs.Heading use notes_to, steps-read
+from Rattle.films.specs.Loops use tries-next, tries-none, tries-stay
+from Rattle.films.specs.Shots use each-same
+from Rattle.films.specs.Timing use Orders_alike
+from Rattle.films.types use Coded, Film, Gaps, Look, Order
+from Rattle.headers.specs.Writing use within-put
+use Rattle.kinds.specs as kinds
+from Rattle.kinds.specs.Lemmas use put-long
+from Rattle.lists.specs use get
+from Rattle.sides.specs.Loops use each
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, eqb-eq-false_iff, leb, leb-eq-false_iff, ltb, ltb-eq-false_iff
+from native.Nat use min-eq_left
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- two orders that differ only in where the packed bytes are
+
+abbrev pub with_order : Film → Order → Film
+with_order f o = record f { order = o }
+
+tries-each : {S : Type 0} (f g : ℕ → S → Option S) (n : ℕ) (s : S) → ((i : ℕ) (s : S) → f i s ≡ g i s) → tries f n s ≡ tries g n s
+tries-each f g zero s same = tries-none f s ∙ sym (tries-none g s)
+tries-each f g (suc n) s same = go (tries f n s) refl (tries-each f g n s same)
+  where
+    go : (x : Option _) → tries f n s ≡ x → tries f n s ≡ tries g n s → tries f (suc n) s ≡ tries g (suc n) s
+    go None e ih = tries-stay f (suc n) n s e omega ∙ sym (tries-stay g (suc n) n s (sym ih ∙ e) omega)
+    go (Some t) e ih = tries-next f n (suc n) s t (f n t) e refl refl ∙ same n t ∙ sym (tries-next g n (suc n) s t (g n t) (sym ih ∙ e) refl refl)
+
+mod _ (f : Film) (o p : Order) (alike : Orders_alike o p) where
+  from-same : (c : ℕ) → (coded (with_order f o) c).from ≡ (coded (with_order f p) c).from
+  from-same c = (alike.3 c).0
+
+  other-same : (c : ℕ) → (coded (with_order f o) c).other ≡ (coded (with_order f p) c).other
+  other-same c = (alike.3 c).1
+
+  pub put_frame-alike : (t : ℕ) (b out : List ℕ) → put_frame (with_order f o) t b out ≡ put_frame (with_order f p) t b out
+  unfolding put_frame
+  put_frame-alike t b out = ap (λ x. put_bytes b x f.bytes out) (from-same t)
+
+  pub lows-alike : lows (with_order f o) ≡ lows (with_order f p)
+  unfolding lows lows_one low_bytes
+  lows-alike =
+      ap (λ m. each (lows_one (with_order f o)) m 0) alike.2
+        ∙ each-same (lows_one (with_order f o)) (lows_one (with_order f p)) (length p.coded) 0 (λ t n lt. ap (λ b. cond b n (min (n + low_bytes f) most_64)) (other-same t))
+
+  pub low_frames-alike : (l out : List ℕ) → low_frames (with_order f o) l out ≡ low_frames (with_order f p) l out
+  unfolding low_frames low_next low_frame low_bytes low_one
+  low_frames-alike l out =
+      ap (λ m. (each (low_next (with_order f o) l) m (0, out)).1) alike.2
+        ∙ ap (λ s. s.1)
+          (each-same (low_next (with_order f o) l) (low_next (with_order f p) l) (length p.coded) (0, out)
+            (λ t s lt.
+              ap (λ b. cond {A = Lower} b (s.0, s.1) (min (s.0 + low_bytes f) most_64, low_frame f l s.0 (coded (with_order f o) t).from s.1)) (other-same t)
+                ∙ ap (λ x. cond {A = Lower} (coded (with_order f p) t).other (s.0, s.1) (min (s.0 + low_bytes f) most_64, low_frame f l s.0 x s.1)) (from-same t)))
+
+  pub odds-alike : (out l : List ℕ) → odds (with_order f o) (out, l) ≡ odds (with_order f p) (out, l)
+  unfolding odds odd_one nth search
+  odds-alike out l =
+      ap (λ x. follow x all_mended)
+        (tries-each (odd_one (with_order f o)) (odd_one (with_order f p)) f.odds (0, out, l)
+          (λ i s.
+            let m = areas f.sizes in
+            let all : List Coded → ℕ = λ l. min (m * length l) most_64 in
+            let step : ℕ → (ℕ → ℕ) → Option Mending = λ all at.
+                  follow (within 0 all s.2)
+                    (λ x. follow (within 1 255 x.1)
+                      (λ y.
+                        let n = min (s.0 + x.0) most_64 in
+                        let from_ = at (n / m) in
+                        let to = nth f (n % m) in cond (leb all n) None (Some (n + 1, kinds.put f.kind from_ to ((kinds.sample f.kind s.1 from_ to + y.0) % 65536) s.1, y.1)))) in
+            ap (λ k. step (min (m * k) most_64) (λ c. (coded (with_order f o) c).from)) alike.2 ∙ ap (step (all p.coded)) (fun_ext from-same)))
+
+  -- What asks only where frames begin.
+  pub gaps-alike : (n : ℕ) (l : List ℕ) → gaps (with_order f o) n l ≡ gaps (with_order f p) n l
+  unfolding gaps look gap
+  gaps-alike n l = ap (λ s. gaps (with_order f (record p { starts = s })) n l) alike.0
+
+  pub gap-alike : (t n : ℕ) → gap (with_order f o) t n ≡ gap (with_order f p) t n
+  unfolding gap
+  gap-alike t n = ap (λ s. gap (with_order f (record p { starts = s })) t n) alike.0
+
+  pub woven-alike : (g : Gaps) (other heard : List ℕ) (n : ℕ) (out : List ℕ) → woven (with_order f o) g other heard n out ≡ woven (with_order f p) g other heard n out
+  unfolding woven weave between gap ends end_one again
+  woven-alike g other heard n out =
+      let q = record p { starts = o.starts } in
+      ap (λ x. (between (with_order f o) g n (length o.starts) (each (weave (with_order f o) g n) (length o.starts) ((other, heard), x))).1)
+        (each-same (again (with_order f o)) (again (with_order f q)) (length o.starts) out
+          (λ t out lt.
+            let to = get o.starts t in
+            ap (λ s. let from_ = (coded (with_order f o) (get s t)).from in cond (eqb from_ to) out (each (copy_one from_ to) f.bytes out)) alike.1
+              ∙ ap (λ from_. cond (eqb from_ to) out (each (copy_one from_ to) f.bytes out)) (from-same (get p.same t))))
+        ∙ ap (λ s. woven (with_order f (record p { starts = s })) g other heard n out) alike.0
+
+-- ---- samples whose values no table has
+
+-- Of number i of these: how many samples without one are before it, and how much more its value is than that which the tables gave.
+abbrev pub Odd_said : Type 0
+Odd_said = ℕ → ℕ × ℕ
+
+unfoldable pub odd_note : Odd_said → ℕ → List ℕ
+odd_note said i = put (said i).0 ++ put (said i).1
+
+-- The number of the next sample, and all that is restored, after i of them.
+unfoldable pub odds_at : Film → Odd_said → List ℕ → ℕ → ℕ × List ℕ
+odds_at f said out zero = (0, out)
+odds_at f said out (suc i) =
+    let w = odds_at f said out i in
+    let n = w.0 + (said i).0 in
+    let m = areas f.sizes in
+    let from_ = (coded f (n / m)).from in
+    let to = nth f (n % m) in (n + 1, kinds.put f.kind from_ to ((kinds.sample f.kind w.1 from_ to + (said i).1) % 65536) w.1)
+
+abbrev pub Odds_good : Film → Odd_said → ℕ → Type 0
+Odds_good f said many =
+    (areas f.sizes * length f.order.coded ≤ most_64) × ((i : ℕ) → i < many → ((odds_at f said [] i).0 + (said i).0 < areas f.sizes * length f.order.coded) × (1 ≤ (said i).1) × ((said i).1 ≤ 255))
+
+-- Which sample is next doesn't depend on what is restored.
+next-same : (f : Film) (said : Odd_said) (a b : List ℕ) (i : ℕ) → (odds_at f said a i).0 ≡ (odds_at f said b i).0
+unfolding odds_at
+next-same f said a b zero = refl
+next-same f said a b (suc i) = ap (λ n. n + (said i).0 + 1) (next-same f said a b i)
+
+one-odd : (f : Film) (said : Odd_said) (many : ℕ) (out : List ℕ) → Odds_good f said many → (i : ℕ) (tail : List ℕ) → i < many →
+    odd_one f i ((odds_at f said out i).0, (odds_at f said out i).1, odd_note said i ++ tail) ≡ Some ((odds_at f said out (suc i)).0, (odds_at f said out (suc i)).1, tail)
+unfolding odd_one odd_note odds_at
+one-odd f said many out g i tail lt =
+    let w = odds_at f said out i in
+    let m = areas f.sizes in
+    let all = m * length f.order.coded in
+    let skip = (said i).0 in
+    let more = (said i).1 in
+    let n = w.0 + skip in
+    let h = g.1 i lt in
+    let there : n < all = omega (h.0, next-same f said out [] i) in
+    let same : min all most_64 ≡ all = min-eq_left g.0 in
+    let small : min n most_64 ≡ n = min-eq_left (omega (there, g.0)) in
+    let done : ℕ → ℕ → Option Mending = λ k all.
+          cond (leb all k) None
+            (Some (k + 1, kinds.put f.kind (coded f (k / m)).from (nth f (k % m)) ((kinds.sample f.kind w.1 (coded f (k / m)).from (nth f (k % m)) + more) % 65536) w.1, tail)) in
+    ap (λ l. follow (within 0 (min all most_64) l) (odd_1 f w.0 w.1)) (append_assoc (put skip) (put more) tail)
+      ∙ ap (λ x. follow x (odd_1 f w.0 w.1)) (within-put 0 (min all most_64) skip (put more ++ tail) omega (omega (same, there)) (omega (there, g.0)))
+      ∙ ap (λ x. follow x (odd_2 f (min n most_64) w.1)) (within-put 1 255 more tail h.1 h.2 (omega h.2)) ∙ ap (λ k. done k (min all most_64)) small ∙ ap (done n) same
+      ∙ ap (λ c. cond c None (Some (n + 1, kinds.put f.kind (coded f (n / m)).from (nth f (n % m)) ((kinds.sample f.kind w.1 (coded f (n / m)).from (nth f (n % m)) + more) % 65536) w.1, tail))) ((leb-eq-false_iff all n).1 there)
+
+pub odds-read : (f : Film) (said : Odd_said) (out tail : List ℕ) → Odds_good f said f.odds → odds f (out, notes_to (odd_note said) f.odds ++ tail) ≡ Some ((odds_at f said out f.odds).1, tail)
+unfolding odds odds_at
+odds-read f said out tail g =
+    ap (λ x. follow x all_mended)
+      (steps-read {S = ℕ × List ℕ} {T = Mending} (λ s l. (s.0, s.1, l)) (odd_one f) (odds_at f said out) (odd_note said) 0 f.odds (λ i tail lt far. one-odd f said f.odds out g i tail lt) tail omega)
+
+-- ---- where the sound is
+
+-- How many pieces of sound there are and one more, or 0 if none was looked for; in which gap the first of them is; and of the piece in gap t, how much stands
+-- before it, how long it is, and in which gap the next one is.
+pub record Sound_said : Type 0 where
+  pub many : ℕ
+  pub first : ℕ
+  pub before : ℕ → ℕ
+  pub long : ℕ → ℕ
+  pub next : ℕ → ℕ
+
+-- The gap of the next piece, if there is one.
+abbrev pub next_note : ℕ → ℕ → List ℕ
+next_note left v = cond (eqb left 0) [] (put v)
+
+abbrev pub next_piece : ℕ → ℕ → ℕ → ℕ
+next_piece frames left v = cond (eqb left 0) (frames + 1) v
+
+next-back : (left least frames v : ℕ) (tail : List ℕ) → (left ≡ 0) ⊎ ((least ≤ v) × (v ≤ frames)) → frames < 18446744073709551616 → sought left least frames (next_note left v ++ tail) ≡ Some (next_piece frames left v, tail)
+unfolding sought
+next-back left least frames v tail good small = go (eqb left 0) refl
+  where
+    Goal : Bool → Type 0
+    Goal c = cond c (Some (frames + 1, cond c [] (put v) ++ tail)) (within least frames (cond c [] (put v) ++ tail)) ≡ Some (cond c (frames + 1) v, tail)
+    go : (c : Bool) → eqb left 0 ≡ c → Goal (eqb left 0)
+    go true e = subst Goal (sym e) refl
+    go false e = subst Goal (sym e) (elim good [ | inl none ↦ absurd ((eqb-eq-false_iff left 0).0 e none) | inr ok ↦ within-put least frames v tail ok.0 ok.1 (omega (ok.1, small)) ])
+
+unfoldable pub heard_at : Film → ℕ → Sound_said → ℕ → Look → Looked
+heard_at f n u t w =
+    let long = (gap f t n).1 in
+    cond (w.g.sound && ltb 0 long)
+      (cond (eqb t w.next) (record { from = u.before t; to = u.before t + u.long t }, record w { left = w.left - 1; next = next_piece (length f.order.starts) (w.left - 1) (u.next t) })
+        (cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w))
+      (no_piece, w)
+
+unfoldable pub look_first : Film → ℕ → Sound_said → Look
+look_first f n u =
+    let frames = length f.order.starts in
+    record {
+      g = record { pieces = []; sound = ltb 0 u.many; other = f.spare * (plane_of f.sizes 0).high * frames; heard = 0 };
+      left = u.many - 1;
+      next = next_piece frames (u.many - 1) u.first;
+      before = 0;
+      behind = 0;
+      long = n + 1;
+    }
+
+unfoldable pub look_at : Film → ℕ → Sound_said → ℕ → Look
+look_at f n u zero = look_first f n u
+look_at f n u (suc t) = let r = heard_at f n u t (look_at f n u t) in looked (gap f t n).1 r.0 r.1
+
+-- Whether something is said of the sound in gap t.
+abbrev pub is_said : Film → ℕ → Sound_said → ℕ → Bool
+is_said f n u t = let w = look_at f n u t in (w.g.sound && ltb 0 (gap f t n).1) && eqb t w.next
+
+unfoldable pub sound_note : Film → ℕ → Sound_said → ℕ → List ℕ
+sound_note f n u t = cond (is_said f n u t) (put (u.before t) ++ (put (u.long t) ++ next_note ((look_at f n u t).left - 1) (u.next t))) []
+
+pub sound_notes : Film → ℕ → Sound_said → List ℕ
+sound_notes f n u = put u.many ++ (next_note (u.many - 1) u.first ++ notes_to (sound_note f n u) (length f.order.starts + 1))
+
+-- That each piece lies in its gap, that the next one is behind it, and that all of them are said.
+abbrev pub Sound_good : Film → ℕ → Sound_said → Type 0
+Sound_good f n u =
+    let frames = length f.order.starts in
+    (u.many ≤ frames + 2) × (frames + 2 < 18446744073709551616) × (n < 18446744073709551616) × ((u.many - 1 ≡ 0) ⊎ (u.first ≤ frames))
+      × ((t : ℕ) → t ≤ frames → is_said f n u t ≡ true →
+        (u.before t + u.long t ≤ (gap f t n).1) × (u.before t + u.long t ≤ n) × (((look_at f n u t).left - 1 ≡ 0) ⊎ ((t + 1 ≤ u.next t) × (u.next t ≤ frames))))
+      × ((look_at f n u (frames + 1)).left ≡ 0)
+
+one-gap : (f : Film) (n : ℕ) (u : Sound_said) → Sound_good f n u → (t : ℕ) (tail : List ℕ) → t < length f.order.starts + 1 → look f n t (look_at f n u t, sound_note f n u t ++ tail) ≡ Some (look_at f n u (suc t), tail)
+unfolding look sound_note look_at heard_at heard_in
+one-gap f n u g t tail lt = go (w.g.sound && ltb 0 long) refl
+  where
+    w : Look
+    w = look_at f n u t
+    long : ℕ
+    long = (gap f t n).1
+    frames : ℕ
+    frames = length f.order.starts
+    note : List ℕ
+    note = put (u.before t) ++ (put (u.long t) ++ next_note (w.left - 1) (u.next t))
+    here : Looked
+    here = (record { from = u.before t; to = u.before t + u.long t }, record w { left = w.left - 1; next = next_piece frames (w.left - 1) (u.next t) })
+    away : Looked
+    away = (cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w)
+    -- What `look` reads, if a says whether there can be sound, and b whether something is said of it.
+    Goal : Bool → Bool → Type 0
+    Goal a b =
+        let l = cond (a && b) note [] ++ tail in
+        let r = cond {A = Looked} a (cond {A = Looked} b here away) (no_piece, w) in
+        follow (cond a (cond b (follow (within 0 long l) (heard_1 t long frames w)) (Some (away, l))) (Some ((no_piece, w), l))) (look_1 long) ≡ Some (looked long r.0 r.1, tail)
+    said : (w.g.sound && ltb 0 long) ≡ true → eqb t w.next ≡ true → Goal true true
+    said a b =
+        let h = g.4 t (omega lt) (ap (λ c. c && eqb t w.next) a ∙ b) in
+        ap (λ l. follow (follow (within 0 long l) (heard_1 t long frames w)) (look_1 long))
+          (append_assoc (put (u.before t)) (put (u.long t) ++ next_note (w.left - 1) (u.next t)) tail ∙ ap (λ l. put (u.before t) ++ l) (append_assoc (put (u.long t)) (next_note (w.left - 1) (u.next t)) tail))
+          ∙ ap (λ x. follow (follow x (heard_1 t long frames w)) (look_1 long)) (within-put 0 long (u.before t) _ omega (omega h.0) (omega (h.1, g.2)))
+          ∙ ap (λ x. follow (follow x (heard_2 t frames w (u.before t))) (look_1 long)) (within-put 0 (long - u.before t) (u.long t) _ omega (omega h.0) (omega (h.1, g.2)))
+          ∙ ap (λ x. follow (follow x (heard_3 (u.before t) (u.long t) w)) (look_1 long)) (next-back (w.left - 1) (t + 1) frames (u.next t) tail h.2 (omega g.1))
+    go : (a : Bool) → (w.g.sound && ltb 0 long) ≡ a → Goal (w.g.sound && ltb 0 long) (eqb t w.next)
+    go false a = subst (λ c. Goal c (eqb t w.next)) (sym a) refl
+    go true a = subst (λ c. Goal c (eqb t w.next)) (sym a) (inner (eqb t w.next) refl)
+      where
+        inner : (b : Bool) → eqb t w.next ≡ b → Goal true (eqb t w.next)
+        inner false b = subst (Goal true) (sym b) refl
+        inner true b = subst (Goal true) (sym b) (said a b)
+
+pub gaps-read : (f : Film) (n : ℕ) (u : Sound_said) (tail : List ℕ) → Sound_good f n u → gaps f n (sound_notes f n u ++ tail) ≡ Some ((look_at f n u (length f.order.starts + 1)).g, tail)
+unfolding gaps sound_notes look_at look_first
+gaps-read f n u tail g =
+    let frames = length f.order.starts in
+    let e2 = notes_to (sound_note f n u) (frames + 1) in
+    let e1 = next_note (u.many - 1) u.first ++ e2 in
+    let w = look_at f n u (frames + 1) in
+    let read : tries (look f n) (frames + 1) (look_first f n u, e2 ++ tail) ≡ Some (w, tail) =
+          steps-read {S = Look} {T = Look × List ℕ} (λ s l. (s, l)) (look f n) (look_at f n u) (sound_note f n u) 0 (frames + 1) (λ t tail lt far. one-gap f n u g t tail lt) tail omega in
+    let first : (u.many - 1 ≡ 0) ⊎ ((0 ≤ u.first) × (u.first ≤ frames)) = elim g.3 [ | inl none ↦ inl none | inr le ↦ inr (omega, le) ] in
+    ap (gaps f n) (append_assoc (put u.many) e1 tail) ∙ ap (λ x. follow x (gaps_0 f n)) (within-put 0 (frames + 2) u.many (e1 ++ tail) omega g.0 (omega (g.0, g.1)))
+      ∙ ap (λ l. follow (sought (u.many - 1) 0 frames l) (gaps_1 f n u.many)) (append_assoc (next_note (u.many - 1) u.first) e2 tail)
+      ∙ ap (λ x. follow x (gaps_1 f n u.many)) (next-back (u.many - 1) 0 frames u.first (e2 ++ tail) first (omega g.1)) ∙ ap (λ x. follow x gaps_2) read
+      ∙ ap (λ c. cond c None (Some (w.g, tail))) ((ltb-eq-false_iff 0 w.left).1 (omega g.5))
+
+pub odds-long : (f : Film) (said : Odd_said) (out : List ℕ) (i : ℕ) → length (odds_at f said out i).1 ≡ length out
+unfolding odds_at
+odds-long f said out zero = refl
+odds-long f said out (suc i) = put-long f.kind _ _ _ _ ∙ odds-long f said out i

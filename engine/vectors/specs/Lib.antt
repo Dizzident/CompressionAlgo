@@ -1,0 +1,136 @@
+-- Path 31 of prototype/fast/fast.c: `runs n l` is where vectors of length 1 are in n bytes, and what comes after it; `back all d` is the data with their last numbers as they were, and
+-- `forth all d` with how far each is from what the others say.
+
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_f32, to_f32
+pub from Rattle.headers.specs use after, follow, put_word, told, value, when, within, Within, word
+from Rattle.vectors.types use Run
+from RattleGenerated.Prelude use None, Option, Some, pos, ⊤, ℤ
+from RattleIeee.Arithmetic use add, mul, sqrt, sub
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary32, binary64, canonicalize, is_nan
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- one vector
+
+-- The float of 8 bytes that is the one of 4 with these bits.
+unfoldable pub wide : ℕ → Float
+wide bits = rounded binary64 (canonicalize (to_f32 bits))
+
+unfoldable pub whole : ℤ → Float
+whole v = canonicalize (of_int binary64 v)
+
+abbrev pub none : ℤ
+none = pos 0
+
+-- The bits of the nearest float of 4 bytes.
+unfoldable pub bits_of : Float → ℕ
+bits_of x = let f = rounded binary32 x in cond (is_nan f) 2143289344 (of_f32 f)
+
+-- The sum of s and the squares of m floats that stand at p.
+unfoldable pub squares : List ℕ → ℕ → ℕ → Float → Float
+squares d p zero s = s
+squares d p (suc m) s = let x = wide (word d p false) in squares d (p + 4) m (add binary64 s (mul binary64 x x))
+
+abbrev pub root_of : Float → ℕ
+root_of s = cond (lt s (whole (pos 1))) (bits_of (sqrt binary64 (sub binary64 (whole (pos 1)) s))) 0
+
+-- What the last number of the vector of k at p would be, if it were above 0 and nothing had been rounded.
+unfoldable pub guess : List ℕ → ℕ → ℕ → ℕ
+guess d p k = root_of (squares d p (k - 1) (whole none))
+
+-- The sign stays. Beside it stands how far the number is above w, or below it, by turns.
+unfoldable pub back_from : ℕ → ℕ → ℕ
+back_from v w = let u = v % 2147483648 in v / 2147483648 * 2147483648 + (cond (eqb (u % 2) 0) (u / 2) (2147483647 - u / 2) + w) % 2147483648
+
+unfoldable pub forth_from : ℕ → ℕ → ℕ
+forth_from v w = let far = (v + 2147483648 - w % 2147483648) % 2147483648 in v / 2147483648 * 2147483648 + cond (ltb far 1073741824) (2 * far) (4294967295 - 2 * far)
+
+abbrev pub from_guess : ℕ → ℕ → Bool → ℕ
+from_guess v w forth = cond forth (forth_from v w) (back_from v w)
+
+-- The data with the last number of the vector at p brought back, or stored.
+unfoldable pub last : List ℕ → ℕ → ℕ → Bool → List ℕ
+last d p k forth = let q = p + 4 * (k - 1) in put_word d q (from_guess (word d q false) (guess d p k) forth) false
+
+-- ---- runs of them
+
+abbrev pub place : Run → ℕ → ℕ
+place r i = r.at + i * r.step
+
+-- The first i vectors of a run, stored from the first to the last, and brought back the other way.
+unfoldable pub stored : Run → ℕ → List ℕ → List ℕ
+stored r zero d = d
+stored r (suc i) d = last (stored r i d) (place r i) r.k true
+
+unfoldable pub restored : Run → ℕ → List ℕ → List ℕ
+restored r zero d = d
+restored r (suc i) d = restored r i (last d (place r i) r.k false)
+
+unfoldable pub forth : List Run → List ℕ → List ℕ
+forth [] d = d
+forth (r ∷ all) d = forth all (stored r r.count d)
+
+unfoldable pub back : List Run → List ℕ → List ℕ
+back [] d = d
+back (r ∷ all) d = restored r r.count (back all d)
+
+-- ---- where they are
+
+-- Whether a run is within n bytes, and its vectors lie apart.
+unfoldable pub sound : Run → ℕ → Bool
+sound r n = leb 2 r.k && (leb (4 * r.k) r.step && (leb 1 r.count && leb (r.at + (r.count - 1) * r.step + 4 * r.k) n))
+
+abbrev pub made : ℕ → ℕ → ℕ → ℕ → Run
+made from more count form = record { at = from + more; count = count; step = form / 4; k = form % 4 + 1 }
+
+abbrev pub Got : Type 0 → Type 0
+Got A = Option (A × List ℕ)
+
+abbrev pub with_form : (n from more count : ℕ) → ℕ × List ℕ → Got Run
+with_form n from more count form = when (sound (made from more count form.0) n) (Some (made from more count form.0, form.1))
+
+abbrev pub with_count : (n from more : ℕ) → ℕ × List ℕ → Got Run
+with_count n from more count = follow (within 0 1027 count.1) (with_form n from more count.0)
+
+abbrev pub with_more : (n from : ℕ) → ℕ × List ℕ → Got Run
+with_more n from more = follow (within 1 n more.1) (with_count n from more.0)
+
+-- One of them, which is no further back than the one at `from`.
+unfoldable pub one : (n from : ℕ) → List ℕ → Got Run
+one n from l = follow (within 0 n l) (with_more n from)
+
+-- They lie apart from each other, so they can't have more than n / 4 vectors together.
+unfoldable pub more_runs : (left n from count : ℕ) → List Run → List ℕ → Got (List Run)
+more_runs zero n from count all l = Some (all, l)
+more_runs (suc left) n from count all l =
+    follow (one n from l) (λ r. cond (ltb (n / 4) (count + r.0.count)) None (more_runs left n r.0.at (count + r.0.count) (all ++ [ r.0 ]) r.1))
+
+unfoldable pub runs : ℕ → List ℕ → Got (List Run)
+runs n l = follow (within 1 16384 l) (λ many. more_runs many.0 n 0 0 [] many.1)
+
+-- ---- for the contracts
+
+-- A run whose places are numbers that a machine can hold.
+abbrev pub Small : Run → Type 0
+Small r = (r.at + r.count * r.step ≤ 4611686018427387904 - 1024) × (r.k ≤ 4)
+
+abbrev pub Each : List Run → Type 0
+Each [] = ⊤
+Each (r ∷ all) = Small r × Each all
+
+abbrev pub Is_sound : ℕ → Option (Run × ℕ) → Type 0
+Is_sound n None = ⊤
+Is_sound n (Some got) = (got.0.at ≤ n) × (got.0.count ≤ n) × Small got.0
+
+abbrev pub All_sound : Option (List Run × ℕ) → Type 0
+All_sound None = ⊤
+All_sound (Some got) = Each got.0 × (length got.0 ≤ 16384)

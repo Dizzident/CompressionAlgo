@@ -1,0 +1,429 @@
+-- The other way, for one picture: `numbers-back` says that any numbers of a picture have bytes from which they are read again, in as many bands as there may be and
+-- coded in either way. Then come the notes on a picture.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.bands.specs use many_first, tables_for
+from Rattle.bands.specs.Writing use Numbers, Right, answers, band-back
+from Rattle.bands.types use Shape, Way
+from Rattle.blocks.specs.Writing use put as put_number
+from Rattle.blocks.specs.Steps use and-both
+from Rattle.cosines.specs use Good, Next, bands_from, follow, in_bands, least, list, most, none_zero, numbers, one_band, parted, parts, pass, passed, passes, plain, plain_0, plain_1, plain_2, plain_3, plain_4, plain_all, right, rows, sized, sizes, stepped, steps, stream, takes, way_of, with_back, with_cut, with_first, with_groups, with_of, with_others, with_span, with_steps, within
+from Rattle.cosines.types use Parts, Plain, Sizes, Steps
+from Rattle.drawn.types use Tables
+from Rattle.headers.specs.Writing use within-put
+from Rattle.lists.specs use geti
+from Rattle.reading.specs.Writing use put_stream, stream-back
+from Rattle.scans.specs use group
+from Rattle.scans.types use Group, Pass
+from Rattle.squares.specs.Writing use all-true, all_to, Short, short-small
+from RattleGenerated.Prelude use None, Some, pos, ⊤, ℤ
+from RattleIntegers.Integer use magnitude
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, get_or-drop, get_or-eq_default, get_or-take, length, length-drop, length-take, length-take_of_le, take, take-add, take-length
+from native.Nat use div-le_self, div-mul-le_self, le-div_iff_mul-le, lt-mul-div-succ, mul-div_cancel, mul-le-mul, mul-le-mul_left, mul-le-mul_right, mul-sub, mul_comm, zero-div
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- some of the numbers
+
+part-of : (n m i : ℕ) (x : List ℤ) → (geti (take n (drop m x)) i ≡ geti x (m + i)) ⊎ (geti (take n (drop m x)) i ≡ pos 0)
+part-of n m i x =
+    let cases : (i < n) ⊎ (n ≤ i) = omega in
+    elim cases [
+      | inl lt ↦ inl (get_or-take n (drop m x) i (pos 0) lt ∙ get_or-drop m x i (pos 0))
+      | inr le ↦ inr (get_or-eq_default (take n (drop m x)) (pos 0) {n = i} (omega (le, length-take n (drop m x))))
+      ]
+
+part-numbers : (n m : ℕ) (x : List ℤ) → Numbers x → Numbers (take n (drop (m * 64) x))
+part-numbers n m x fine i =
+    ( elim (part-of n (m * 64) (i * 64 + 0) x) [
+      | inl e ↦ subst Short (sym (e ∙ at 0)) (fine (m + i)).0
+      | inr e ↦ subst Short (sym e) (short-small (pos 0) omega)
+      ]
+    , λ j some few. elim (part-of n (m * 64) (i * 64 + j) x) [
+      | inl e ↦ subst (λ v. magnitude v < 4096) (sym (e ∙ at j)) ((fine (m + i)).1 j some few)
+      | inr e ↦ subst (λ v. magnitude v < 4096) (sym e) omega
+      ] )
+  where
+    at : (j : ℕ) → geti x (m * 64 + (i * 64 + j)) ≡ geti x ((m + i) * 64 + j)
+    at j = ap (geti x) omega
+
+-- ---- how many groups there are above a row
+
+quotients : (k : ℕ) {a b : ℕ} → a ≤ b → a / k ≤ b / k
+quotients k {a} {b} le =
+    let cases : (k ≡ 0) ⊎ (0 < k) = omega in
+    elim cases [
+      | inl e ↦ subst (λ k. a / k ≤ b / k) (sym e) omega
+      | inr some ↦ (le-div_iff_mul-le {k = k} {x = a / k} {y = b} some).1 (omega (div-mul-le_self a k, le))
+      ]
+
+pub upto : Sizes → ℕ → ℕ
+upto s y = least (y * s.across) s.groups
+
+pub top_of : Sizes → ℕ → ℕ → ℕ
+top_of s bands b = rows s * b / bands
+
+rows-hold : (s : Sizes) → Good s → s.groups ≤ rows s * s.across
+unfolding rows
+rows-hold s good =
+    let a = s.across in
+    let k = (s.groups + a - 1) / a in
+    let more : s.groups + a - 1 < a * (k + 1) = lt-mul-div-succ (s.groups + a - 1) (omega good.3) in
+    let e : a * (k + 1) ≡ k * a + a = grind in omega (more, e, good.3)
+
+rows-most : (s : Sizes) → Good s → rows s ≤ 6295552
+unfolding rows
+rows-most s good = omega (div-le_self (s.groups + s.across - 1) s.across, good.4, good.6)
+
+upto-all : (s : Sizes) (bands : ℕ) → Good s → 0 < bands → upto s (top_of s bands bands) ≡ s.groups
+unfolding upto top_of least
+upto-all s bands good some = ap (λ y. least (y * s.across) s.groups) (mul-div_cancel (rows s) some) ∙ go (rows-hold s good)
+  where
+    go : s.groups ≤ rows s * s.across → least (rows s * s.across) s.groups ≡ s.groups
+    go le = ap (λ c. cond c (rows s * s.across) s.groups) ((ltb-eq-false_iff (rows s * s.across) s.groups).1 le)
+
+-- The shape of band b, and how many groups it has.
+pub shape_of : Sizes → ℕ → ℕ → List ℕ → List ℕ → Shape
+shape_of s bands b steps steps2 = record { g = s.g; across = s.across; down = top_of s bands (b + 1) - top_of s bands b; steps = record { now = steps }; steps2 = record { now = steps2 } }
+
+pub many_of : Sizes → ℕ → ℕ → ℕ
+many_of s bands b = least (top_of s bands (b + 1) * s.across) s.groups - top_of s bands b * s.across
+
+next-many : (a b g : ℕ) → a ≤ b → (least a g + (least b g - a) ≡ least b g) × (least b g - a ≤ b - a) × (least b g ≤ g)
+unfolding least
+next-many a b g le = (grind_qf, grind_qf, grind_qf)
+
+bands-rise : (s : Sizes) (bands b : ℕ) → top_of s bands b ≤ top_of s bands (b + 1)
+unfolding top_of
+bands-rise s bands b = quotients bands (mul-le-mul_left (rows s) (let e : b ≤ b + 1 = omega in e))
+
+answers-few : (s : Sizes) (bands b : ℕ) (steps steps2 : List ℕ) → Good s → 0 < bands → b < bands → 8 * answers (shape_of s bands b steps steps2) + 8 < 18446744073709551616
+unfolding answers many_first shape_of top_of
+answers-few s bands b steps steps2 good some lt =
+    let down = rows s * (b + 1) / bands - rows s * b / bands in
+    let most : rows s * (b + 1) / bands ≤ rows s =
+          omega (quotients bands (mul-le-mul_left (rows s) (let e : b + 1 ≤ bands = omega lt in e)), mul-div_cancel (rows s) some) in
+    let few : down ≤ 6295552 = omega (most, rows-most s good) in
+    let wide : s.across * s.g.wide ≤ 4096 * 2 = mul-le-mul good.4 good.0.3 in
+    let high : down * s.g.high ≤ 6295552 * 2 = mul-le-mul few good.0.5 in
+    let all : s.across * s.g.wide * (down * s.g.high) ≤ 4096 * 2 * (6295552 * 2) = mul-le-mul wide high in
+    let one : s.across * down ≤ 4096 * 6295552 = mul-le-mul good.4 few in omega (all, one)
+
+-- ---- all bands
+
+-- The numbers of the bands before band b.
+so_far : Sizes → ℕ → ℕ → List ℤ → List ℤ
+so_far s bands b x = take (upto s (top_of s bands b) * s.g.many * 64) x
+
+one-back : (s : Sizes) (bands b : ℕ) (t : Tables) (way : Way) (steps steps2 : List ℕ) (x : List ℤ) → Good s → Right s.g → 0 < bands → b < bands → length x ≡ s.groups * s.g.many * 64 → Numbers x →
+    (input : List ℕ) × (one_band input s bands b t way steps steps2 (so_far s bands b x) ≡ (true, so_far s bands (suc b) x)) × (length input < 18446744073709551616)
+unfolding one_band so_far shape_of
+one-back s bands b t way steps steps2 x good right some lt long fine =
+    let g = s.g.many in
+    let h = shape_of s bands b steps steps2 in
+    let many = many_of s bands b in
+    let u = upto s (top_of s bands b) in
+    let v = upto s (top_of s bands (b + 1)) in
+    let n : (u + many ≡ v) × (many ≤ top_of s bands (b + 1) * s.across - top_of s bands b * s.across) × (v ≤ s.groups) =
+          unfold upto many_of in next-many (top_of s bands b * s.across) (top_of s bands (b + 1) * s.across) s.groups (mul-le-mul_right s.across (bands-rise s bands b)) in
+    let room : many ≤ s.across * (top_of s bands (b + 1) - top_of s bands b) = omega (n.1, less (top_of s bands (b + 1)) (top_of s bands b) s.across) in
+    let sum : u * g + many * g ≡ v * g = more u many g ∙ ap (λ v. v * g) n.0 in
+    let most : v * g ≤ s.groups * g = mul-le-mul_right g n.2 in
+    let y = take (many * g * 64) (drop (u * g * 64) x) in
+    let ly : length y ≡ many * g * 64 = length-take_of_le (many * g * 64) (drop (u * g * 64) x) (omega (length-drop (u * g * 64) x, long, sum, most)) in
+    let made = band-back h t way many y right (omega good.3) room ly (part-numbers (many * g * 64) (u * g) x fine) in
+    let all : take (u * g * 64) x ++ y ≡ take (upto s (top_of s bands (suc b)) * g * 64) x =
+          sym (take-add (u * g * 64) (many * g * 64) x) ∙ ap (λ n. take n x) (let e : u * g * 64 + many * g * 64 ≡ v * g * 64 = omega sum in e)
+            ∙ ap (λ b. take (upto s (top_of s bands b) * g * 64) x) (let e : b + 1 ≡ suc b = omega in e) in
+    (made.0, unfold many_of top_of in made.1 (take (u * g * 64) x) ∙ ap (λ y. (true, y)) all, omega (made.2, answers-few s bands b steps steps2 good some lt))
+  where
+    less : (a b c : ℕ) → a * c - b * c ≡ c * (a - b)
+    less a b c = ap (λ x. x - b * c) (mul_comm a c) ∙ ap (λ x. c * a - x) (mul_comm b c) ∙ sym (mul-sub c a b)
+    more : (a b c : ℕ) → a * c + b * c ≡ (a + b) * c
+    more a b c = grind
+
+bands-back : (left b : ℕ) (s : Sizes) (bands : ℕ) (t : Tables) (way : Way) (steps steps2 : List ℕ) (x : List ℤ) → Good s → Right s.g → 0 < bands → b + left ≡ bands → length x ≡ s.groups * s.g.many * 64 → Numbers x →
+    (bs : List ℕ) × ((l : List ℕ) → bands_from left b s bands t way steps steps2 (so_far s bands b x) (bs ++ l) ≡ Some (so_far s bands bands x, l))
+unfolding bands_from
+bands-back zero b s bands t way steps steps2 x good right some all long fine = ([], λ l. ap (λ b. Some (so_far s bands b x, l)) (let e : b ≡ bands = omega all in e))
+bands-back (suc left) b s bands t way steps steps2 x good right some all long fine =
+    let one = one-back s bands b t way steps steps2 x good right some (omega all) long fine in
+    let rest = bands-back left (suc b) s bands t way steps steps2 x good right some (omega all) long fine in
+    let then : List ℕ × List ℕ → Next (List ℤ) =
+          λ input. cond (one_band input.0 s bands b t way steps steps2 (so_far s bands b x)).0 (bands_from left (suc b) s bands t way steps steps2 (one_band input.0 s bands b t way steps steps2 (so_far s bands b x)).1 input.1) None in
+    ( put_stream one.0 ++ rest.0
+    , λ l.
+      ap (λ i. follow (stream i) then) (append_assoc (put_stream one.0) rest.0 l) ∙ ap (λ r. follow r then) (stream-back one.0 (rest.0 ++ l) one.2)
+        ∙ ap (λ (r : Bool × List ℤ). cond r.0 (bands_from left (suc b) s bands t way steps steps2 r.1 (rest.0 ++ l)) None) one.1 ∙ rest.1 l )
+
+-- In how many bands they are, and which way they are coded: both are said with one number.
+abbrev pub Coded : Sizes → ℕ → ℕ → Type 0
+Coded s room code = (4 ≤ code) × (code ≤ 4 * least (rows s) 16 + 3) × (takes s (code / 4) ≤ room)
+
+pub numbers-back : (s : Sizes) (q : Steps) (d : List ℕ) (room code : ℕ) (x : List ℤ) → Good s → Right s.g → Coded s room code → length x ≡ s.groups * s.g.many * 64 → Numbers x →
+    (bs : List ℕ) × ((l : List ℕ) → numbers s q d room (bs ++ l) ≡ Some (x, l))
+unfolding numbers
+numbers-back s q d room code x good right coded long fine =
+    let bands = code / 4 in
+    let way = way_of code in
+    let some : 0 < bands = omega coded.0 in
+    let most : code < 18446744073709551616 = omega (coded.1, few (rows s)) in
+    let made = bands-back bands 0 s bands (tables_for way) way (list d q.first) (list d q.others) x good right some omega long fine in
+    let none : so_far s bands 0 x ≡ [] = unfold so_far upto top_of least in nothing (rows s) bands s.across s.groups s.g.many in
+    let all : so_far s bands bands x ≡ x = unfold so_far in ap (λ n. take (n * s.g.many * 64) x) (upto-all s bands good some) ∙ ap (λ n. take n x) (sym long) ∙ take-length x in
+    ( put_number code ++ made.0
+    , λ l.
+      ap (λ i. follow (within 4 (4 * least (rows s) 16 + 3) i) (in_bands s q d room)) (append_assoc (put_number code) made.0 l)
+        ∙ ap (λ r. follow r (in_bands s q d room)) (within-put 4 (4 * least (rows s) 16 + 3) code (made.0 ++ l) coded.0 coded.1 most)
+        ∙ ap (λ c. cond c None (bands_from bands 0 s bands (tables_for way) way (list d q.first) (list d q.others) [] (made.0 ++ l))) ((ltb-eq-false_iff room (takes s bands)).1 coded.2)
+        ∙ ap (λ x. bands_from bands 0 s bands (tables_for way) way (list d q.first) (list d q.others) x (made.0 ++ l)) (sym none) ∙ made.1 l ∙ ap (λ x. Some (x, l)) all )
+  where
+    few : (r : ℕ) → least r 16 ≤ 16
+    few r = unfold least in grind_qf
+    nothing : (r bands across groups g : ℕ) → take (cond (ltb (r * 0 / bands * across) groups) (r * 0 / bands * across) groups * g * 64) x ≡ []
+    nothing r bands across groups g =
+        let e : r * 0 / bands ≡ 0 = ap (λ n. n / bands) (let e : r * 0 ≡ 0 = omega in e) ∙ zero-div bands in
+        let f : cond (ltb (r * 0 / bands * across) groups) (r * 0 / bands * across) groups ≡ 0 = ap (λ n. cond (ltb (n * across) groups) (n * across) groups) e ∙ small in
+        ap (λ n. take (n * g * 64) x) f ∙ ap (λ n. take n x) (let e : 0 * g * 64 ≡ 0 = omega in e)
+      where
+        small : cond (ltb (0 * across) groups) (0 * across) groups ≡ 0
+        small = grind_qf
+
+-- ---- the notes on a picture
+
+right_group : ℕ → Bool
+right_group k =
+    let g = group k in
+    (ltb 0 g.many && leb g.many 10) && ((ltb 0 g.wide && leb g.wide 2) && ((ltb 0 g.high && leb g.high 2) && ((ltb 0 g.colors && leb g.colors 4)
+      && eqb g.many (g.wide * g.high + cond (ltb 1 g.colors) 2 0 + cond (ltb 3 g.colors) (g.wide * g.high) 0))))
+
+pub groups-right : (k : ℕ) → k < 10 → Right (group k) × ((group k).colors ≤ 4)
+unfolding right_group
+groups-right k lt = go (group k) (all-true right_group 10 all k lt)
+  where
+    all : all_to right_group 10 ≡ true
+    all = unfold all_to right_group group in refl
+    go : (g : Group) → ((ltb 0 g.many && leb g.many 10) && ((ltb 0 g.wide && leb g.wide 2) && ((ltb 0 g.high && leb g.high 2) && ((ltb 0 g.colors && leb g.colors 4)
+        && eqb g.many (g.wide * g.high + cond (ltb 1 g.colors) 2 0 + cond (ltb 3 g.colors) (g.wide * g.high) 0))))) ≡ true → Right g × (g.colors ≤ 4)
+    go g e =
+        let a = and-both _ _ e in
+        let b = and-both _ _ a.1 in
+        let c = and-both _ _ b.1 in
+        let d = and-both _ _ c.1 in
+        let m = and-both _ _ a.0 in
+        let w = and-both _ _ b.0 in
+        let h = and-both _ _ c.0 in
+        let n = and-both _ _ d.0 in
+        ( ( ( (ltb-eq-true_iff 0 g.many).0 m.0, (leb-eq-true_iff g.many 10).0 m.1, (ltb-eq-true_iff 0 g.wide).0 w.0, (leb-eq-true_iff g.wide 2).0 w.1, (ltb-eq-true_iff 0 g.high).0 h.0
+            , (leb-eq-true_iff g.high 2).0 h.1 )
+          , (ltb-eq-true_iff 0 g.colors).0 n.0
+          , (eqb-eq-true_iff _ _).0 d.1 )
+        , (leb-eq-true_iff g.colors 4).0 n.1 )
+
+-- What is said of a picture first: of which kind it is, in how many passes it was written, how many groups it has, and how many side by side.
+pub record Front : Type 0 where
+  pub kind : ℕ
+  pub passes : ℕ
+  pub groups : ℕ
+  pub across : ℕ
+
+abbrev pub sizes_of : Front → Sizes
+sizes_of f = record { g = group f.kind; passes = f.passes; groups = f.groups; across = f.across }
+
+abbrev pub Sayable : Front → Type 0
+Sayable f = (f.kind < 10) × (f.passes ≤ 24) × (1 ≤ f.groups) × (f.groups ≤ most (group f.kind).many) × (2 ≤ f.across) × (f.across ≤ 4096)
+
+pub good-front : (f : Front) → Sayable f → Good (sizes_of f) × Right (group f.kind)
+good-front f h =
+    let r = groups-right f.kind h.0 in
+    let few : most (group f.kind).many ≤ 6291456 = unfold most in div-le_self 6291456 (group f.kind).many in ((r.0.0, r.0.1, r.1, h.4, h.5, omega h.2, omega (h.3, few)), r.0)
+
+pub said_front : Front → List ℕ
+said_front f = put_number (f.kind + 10 * f.passes) ++ (put_number f.groups ++ put_number f.across)
+
+pub front-back : (f : Front) (l : List ℕ) → Sayable f → sizes (said_front f ++ l) ≡ Some (sizes_of f, l)
+unfolding sizes said_front
+front-back f l h =
+    let first = f.kind + 10 * f.passes in
+    let k : first % 10 ≡ f.kind = omega h.0 in
+    let p : first / 10 ≡ f.passes = omega h.0 in
+    let few : most (group f.kind).many ≤ 6291456 = unfold most in div-le_self 6291456 (group f.kind).many in
+    let c = put_number f.across ++ l in
+    let b = put_number f.groups ++ c in
+    let assoc : (put_number first ++ (put_number f.groups ++ put_number f.across)) ++ l ≡ put_number first ++ b =
+          append_assoc (put_number first) (put_number f.groups ++ put_number f.across) l ∙ ap (λ x. put_number first ++ x) (append_assoc (put_number f.groups) (put_number f.across) l) in
+    ap (λ i. follow (within 0 249 i) with_first) assoc ∙ ap (λ r. follow r with_first) (within-put 0 249 first b omega (omega (h.0, h.1)) (omega (h.0, h.1)))
+      ∙ ap (λ m. follow (within 1 m b) (with_groups first)) (ap (λ k. most (group k).many) k) ∙ ap (λ r. follow r (with_groups first)) (within-put 1 (most (group f.kind).many) f.groups c h.2 h.3 (omega (h.3, few)))
+      ∙ ap (λ r. follow r (sized first f.groups)) (within-put 2 4096 f.across l h.4 h.5 (omega h.5))
+      ∙ ap (λ g. Some (record { g = g; passes = first / 10; groups = f.groups; across = f.across }, l)) (ap group k) ∙ ap (λ p. Some (record { g = group f.kind; passes = p; groups = f.groups; across = f.across }, l)) p
+
+-- Where the tables are for a picture that was written at once, and after how many groups come marks.
+pub said_plain : Plain → List ℕ
+said_plain p = put_number p.every ++ (put_number p.spare ++ (put_number p.first ++ (put_number p.others ++ (put_number p.first2 ++ put_number p.others2))))
+
+six : (a b c d e f l : List ℕ) → (a ++ (b ++ (c ++ (d ++ (e ++ f))))) ++ l ≡ a ++ (b ++ (c ++ (d ++ (e ++ (f ++ l)))))
+six a b c d e f l =
+    append_assoc a (b ++ (c ++ (d ++ (e ++ f)))) l
+      ∙ ap (λ x. a ++ x)
+        (append_assoc b (c ++ (d ++ (e ++ f))) l
+          ∙ ap (λ x. b ++ x) (append_assoc c (d ++ (e ++ f)) l ∙ ap (λ x. c ++ x) (append_assoc d (e ++ f) l ∙ ap (λ x. d ++ x) (append_assoc e f l))))
+
+pub plain-back : (groups at : ℕ) (p : Plain) (l : List ℕ) → at < 18446744073709551616 → groups < 18446744073709551616 → p.every ≤ groups → p.spare ≤ 127 → (p.first ≤ at) × (p.others ≤ at) × (p.first2 ≤ at) × (p.others2 ≤ at) →
+    plain groups at (said_plain p ++ l) ≡ Some (p, l)
+unfolding plain said_plain
+plain-back groups at p l small few every spare near =
+    let f = put_number p.others2 ++ l in
+    let e = put_number p.first2 ++ f in
+    let d = put_number p.others ++ e in
+    let c = put_number p.first ++ d in
+    let b = put_number p.spare ++ c in
+    ap (λ i. follow (within 0 groups i) (plain_0 at)) (six (put_number p.every) (put_number p.spare) (put_number p.first) (put_number p.others) (put_number p.first2) (put_number p.others2) l)
+      ∙ ap (λ r. follow r (plain_0 at)) (within-put 0 groups p.every b omega every (omega (every, few))) ∙ ap (λ r. follow r (plain_1 at p.every)) (within-put 0 127 p.spare c omega spare (omega spare))
+      ∙ ap (λ r. follow r (plain_2 at p.every p.spare)) (within-put 0 at p.first d omega near.0 (omega (near.0, small)))
+      ∙ ap (λ r. follow r (plain_3 at p.every p.spare p.first)) (within-put 0 at p.others e omega near.1 (omega (near.1, small)))
+      ∙ ap (λ r. follow r (plain_4 at p.every p.spare p.first p.others)) (within-put 0 at p.first2 f omega near.2 (omega (near.2, small)))
+      ∙ ap (λ r. follow r (plain_all p.every p.spare p.first p.others p.first2)) (within-put 0 at p.others2 l omega near.3 (omega (near.3, small)))
+
+-- Where the steps of its numbers are.
+pub said_steps : Steps → List ℕ
+said_steps q = put_number q.first ++ put_number q.others
+
+stepped-near : (d : List ℕ) (back : ℕ) → stepped d back ≡ true → back ≤ length d
+unfolding stepped
+stepped-near d back e = go (eqb back 0) refl (ltb back 64) (ltb (length d) back) refl e
+  where
+    go : (a : Bool) → eqb back 0 ≡ a → (b c : Bool) → ltb (length d) back ≡ c → cond a true (cond (b || c) false (none_zero 64 d (length d - back))) ≡ true → back ≤ length d
+    go true f b c g e = omega ((eqb-eq-true_iff back 0).0 f)
+    go false f true c g e = absurd (cc e)
+    go false f false true g e = absurd (cc e)
+    go false f false false g e = (ltb-eq-false_iff (length d) back).0 g
+
+pub steps-back : (d : List ℕ) (q : Steps) (l : List ℕ) → length d < 18446744073709551616 → stepped d q.first ≡ true → stepped d q.others ≡ true → steps d (said_steps q ++ l) ≡ Some (q, l)
+unfolding steps said_steps
+steps-back d q l small first others =
+    let n1 = stepped-near d q.first first in
+    let n2 = stepped-near d q.others others in
+    ap (λ i. follow (within 0 (length d) i) (with_steps d)) (append_assoc (put_number q.first) (put_number q.others) l)
+      ∙ ap (λ r. follow r (with_steps d)) (within-put 0 (length d) q.first (put_number q.others ++ l) omega n1 (omega (n1, small)))
+      ∙ ap (λ c. cond c (follow (within 0 (length d) (put_number q.others ++ l)) (with_others d q.first)) None) first
+      ∙ ap (λ r. follow r (with_others d q.first)) (within-put 0 (length d) q.others l omega n2 (omega (n2, small))) ∙ ap (λ c. cond c (Some (q, l)) None) others
+
+-- ---- the notes on a picture of several passes
+
+-- What stands before a pass in the data, the pass, and the bytes that it was written with.
+pub record Turn : Type 0 where
+  pub gap : List ℕ
+  pub pass : Pass
+  pub bytes : List ℕ
+
+abbrev pub passes_of : List Turn → List Pass
+passes_of [] = []
+passes_of (t ∷ ts) = t.pass ∷ passes_of ts
+
+abbrev pub gaps_of : List Turn → List ℕ
+gaps_of [] = []
+gaps_of (t ∷ ts) = length t.gap ∷ gaps_of ts
+
+abbrev pub Passable : ℕ → ℕ → Pass → Type 0
+Passable n colors p = (p.from < 64) × (p.to < 64) × (p.color < 4) × (right p.from p.to p.color colors ≡ true) × (p.back ≤ n) × (p.back2 ≤ n)
+
+-- Nothing stands before the first pass, since the picture begins with it.
+abbrev pub Turns : ℕ → ℕ → ℕ → List Turn → Type 0
+Turns n colors k [] = ⊤
+Turns n colors k (t ∷ ts) = Passable n colors t.pass × (length t.gap ≤ cond (ltb 0 k) n 0) × Turns n colors (suc k) ts
+
+said_pass : Pass → List ℕ
+said_pass p = put_number (p.from * 64 + p.to) ++ (put_number (p.color * 2 + cond p.more 1 0) ++ (put_number p.back ++ put_number p.back2))
+
+pass-back : (n colors : ℕ) (p : Pass) (l : List ℕ) → n < 18446744073709551616 → Passable n colors p → pass n colors (said_pass p ++ l) ≡ Some (p, l)
+unfolding pass said_pass
+pass-back n colors p l small h =
+    let span = p.from * 64 + p.to in
+    let of' = p.color * 2 + cond p.more 1 0 in
+    let one : cond p.more 1 0 ≤ 1 = bit p.more in
+    let from : span / 64 ≡ p.from = omega h.1 in
+    let to : span % 64 ≡ p.to = omega h.1 in
+    let color : of' / 2 ≡ p.color = omega one in
+    let more : eqb (of' % 2) 1 ≡ p.more = back p.color p.more in
+    let d = put_number p.back2 ++ l in
+    let c = put_number p.back ++ d in
+    let b = put_number of' ++ c in
+    let assoc : (put_number span ++ (put_number of' ++ (put_number p.back ++ put_number p.back2))) ++ l ≡ put_number span ++ b =
+          append_assoc (put_number span) (put_number of' ++ (put_number p.back ++ put_number p.back2)) l
+            ∙ ap (λ x. put_number span ++ x) (append_assoc (put_number of') (put_number p.back ++ put_number p.back2) l ∙ ap (λ x. put_number of' ++ x) (append_assoc (put_number p.back) (put_number p.back2) l)) in
+    let ok : right (span / 64) (span % 64) (of' / 2) colors ≡ true = ap (λ f. right f (span % 64) (of' / 2) colors) from ∙ ap (λ t. right p.from t (of' / 2) colors) to ∙ ap (λ c. right p.from p.to c colors) color ∙ h.3 in
+    ap (λ i. follow (within 0 4095 i) (with_span n colors)) assoc ∙ ap (λ r. follow r (with_span n colors)) (within-put 0 4095 span b omega (omega (h.0, h.1)) (omega (h.0, h.1)))
+      ∙ ap (λ r. follow r (with_of n colors span)) (within-put 0 7 of' c omega (omega (one, h.2)) (omega (one, h.2)))
+      ∙ ap (λ g. cond g (follow (within 0 n c) (with_back n span of')) None) ok ∙ ap (λ r. follow r (with_back n span of')) (within-put 0 n p.back d omega h.4 (omega (h.4, small)))
+      ∙ ap (λ r. follow r (passed span of' p.back)) (within-put 0 n p.back2 l omega h.5 (omega (h.5, small)))
+      ∙ ap (λ f. Some (record { from = f; to = span % 64; color = of' / 2; more = eqb (of' % 2) 1; back = p.back; back2 = p.back2 }, l)) from
+      ∙ ap (λ t. Some (record { from = p.from; to = t; color = of' / 2; more = eqb (of' % 2) 1; back = p.back; back2 = p.back2 }, l)) to
+      ∙ ap (λ c. Some (record { from = p.from; to = p.to; color = c; more = eqb (of' % 2) 1; back = p.back; back2 = p.back2 }, l)) color
+      ∙ ap (λ m. Some (record { from = p.from; to = p.to; color = p.color; more = m; back = p.back; back2 = p.back2 }, l)) more
+  where
+    bit : (b : Bool) → cond b 1 0 ≤ 1
+    bit true = omega
+    bit false = omega
+    back : (c : ℕ) (b : Bool) → eqb ((c * 2 + cond b 1 0) % 2) 1 ≡ b
+    back c true = (eqb-eq-true_iff ((c * 2 + 1) % 2) 1).1 omega
+    back c false = (eqb-eq-false_iff ((c * 2 + 0) % 2) 1).1 omega
+
+said_turns : List Turn → List ℕ
+said_turns [] = []
+said_turns (t ∷ ts) = put_number (length t.gap) ++ (said_pass t.pass ++ said_turns ts)
+
+passes-back : (ts : List Turn) (k n colors : ℕ) (had : List Pass) (gaps l : List ℕ) → n < 18446744073709551616 → Turns n colors k ts →
+    passes (length ts) k n colors had gaps (said_turns ts ++ l) ≡ Some ((had ++ passes_of ts, gaps ++ gaps_of ts), l)
+unfolding passes said_turns
+passes-back [] k n colors had gaps l small h = ap (λ h. Some ((h, gaps), l)) (sym (append-nil had)) ∙ ap (λ g. Some ((had ++ [], g), l)) (sym (append-nil gaps))
+passes-back (t ∷ ts) k n colors had gaps l small h =
+    let g = length t.gap in
+    let most = cond (ltb 0 k) n 0 in
+    let few : most ≤ n = under (ltb 0 k) in
+    let b = said_turns ts ++ l in
+    let then2 : ℕ → Pass × List ℕ → Next (List Pass × List ℕ) = λ gap p. passes (length ts) (suc k) n colors (had ++ [ p.0 ]) (gaps ++ [ gap ]) p.1 in
+    let then : ℕ × List ℕ → Next (List Pass × List ℕ) = λ gap. follow (pass n colors gap.1) (then2 gap.0) in
+    ap (λ i. follow (within 0 most i) then) (append_assoc (put_number g) (said_pass t.pass ++ said_turns ts) l) ∙ ap (λ r. follow r then) (within-put 0 most g _ omega h.1 (omega (h.1, few, small)))
+      ∙ ap (λ i. follow (pass n colors i) (then2 g)) (append_assoc (said_pass t.pass) (said_turns ts) l) ∙ ap (λ r. follow r (then2 g)) (pass-back n colors t.pass b small h.0)
+      ∙ passes-back ts (suc k) n colors (had ++ [ t.pass ]) (gaps ++ [ g ]) l small h.2
+      ∙ ap (λ h. Some ((h, (gaps ++ [ g ]) ++ gaps_of ts), l)) (append_assoc had [ t.pass ] (passes_of ts)) ∙ ap (λ g. Some ((had ++ (t.pass ∷ passes_of ts), g), l)) (append_assoc gaps [ g ] (gaps_of ts))
+  where
+    under : (b : Bool) → cond b n 0 ≤ n
+    under true = omega
+    under false = omega
+
+-- How much narrower and lower than its groups the first color is, and all passes.
+abbrev pub parts_of : ℕ → ℕ → List Turn → Parts
+parts_of cut cut2 ts = record { cut = cut; cut2 = cut2; passes = passes_of ts; gaps = gaps_of ts }
+
+pub said_parts : ℕ → ℕ → List Turn → List ℕ
+said_parts cut cut2 ts = put_number (cut * 2 + cut2) ++ said_turns ts
+
+abbrev pub Several : Front → ℕ → ℕ → ℕ → List Turn → Type 0
+Several f n cut cut2 ts =
+    let g = group f.kind in
+    ((g.colors ≤ 3) × (f.groups % f.across ≡ 0) × (cut < g.wide) × (cut2 < g.high)) × (length ts ≡ f.passes) × (1 ≤ f.passes) × Turns n g.colors 0 ts
+
+pub parts-back : (f : Front) (n cut cut2 : ℕ) (ts : List Turn) (l : List ℕ) → n < 18446744073709551616 → Sayable f → Several f n cut cut2 ts →
+    parts (sizes_of f) n (said_parts cut cut2 ts ++ l) ≡ Some (parts_of cut cut2 ts, l)
+unfolding parts said_parts
+parts-back f n cut cut2 ts l small say h =
+    let g = group f.kind in
+    let s = sizes_of f in
+    let r = (groups-right f.kind say.0).0.0 in
+    let c = cut * 2 + cut2 in
+    let c1 : cut < 2 = omega (h.0.2, r.3) in
+    let c2 : cut2 < 2 = omega (h.0.3, r.5) in
+    let one : c / 2 ≡ cut = omega c2 in
+    let two : c % 2 ≡ cut2 = omega c2 in
+    let ok : (ltb 3 g.colors || (not (eqb (f.groups % f.across) 0) || (leb g.wide (c / 2) || leb g.high (c % 2)))) ≡ false =
+          ap (λ b. b || (not (eqb (f.groups % f.across) 0) || (leb g.wide (c / 2) || leb g.high (c % 2)))) ((ltb-eq-false_iff 3 g.colors).1 h.0.0)
+            ∙ ap (λ b. not b || (leb g.wide (c / 2) || leb g.high (c % 2))) ((eqb-eq-true_iff (f.groups % f.across) 0).1 h.0.1)
+            ∙ ap (λ b. b || leb g.high (c % 2)) ((leb-eq-false_iff g.wide (c / 2)).1 (omega (one, h.0.2))) ∙ (leb-eq-false_iff g.high (c % 2)).1 (omega (two, h.0.3)) in
+    ap (λ i. follow (within 0 3 i) (with_cut s n)) (append_assoc (put_number c) (said_turns ts) l) ∙ ap (λ r. follow r (with_cut s n)) (within-put 0 3 c (said_turns ts ++ l) omega (omega (c1, c2)) (omega (c1, c2)))
+      ∙ ap (λ b. cond b None (follow (passes f.passes 0 n g.colors [] [] (said_turns ts ++ l)) (parted c))) ok
+      ∙ ap (λ k. follow (passes k 0 n g.colors [] [] (said_turns ts ++ l)) (parted c)) (sym h.1) ∙ ap (λ r. follow r (parted c)) (passes-back ts 0 n g.colors [] [] l small h.3)
+      ∙ ap (λ x. Some (record { cut = x; cut2 = c % 2; passes = passes_of ts; gaps = gaps_of ts }, l)) one ∙ ap (λ x. Some (record { cut = cut; cut2 = x; passes = passes_of ts; gaps = gaps_of ts }, l)) two

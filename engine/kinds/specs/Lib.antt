@@ -1,0 +1,151 @@
+-- How the samples of a film lie in its bytes: VWords of prototype/fast/vid.h.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kinds.types use Apart, Kind
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use None, Option, Some, bit_or, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+
+-- ---- which kinds there are
+
+unfoldable pub own : ℕ → Bool → ℕ → Kind
+own deep swap aside = record { deep = deep; swap = swap; some = 0; room = 0; bits = 0; order = 0; low = 0; same = 0; aside = aside }
+
+unfoldable pub three : ℕ → Kind
+three n = record { deep = 1; swap = ltb 0 (n % 2); some = 3; room = 4; bits = 0; order = 0; low = n / 2 % 2 * 2; same = n / 4; aside = 0 }
+
+-- So many bytes are one word of the order.
+abbrev pub word_of : ℕ → ℕ
+word_of order = cond (eqb order 2) 2 (cond (eqb order 3 || eqb order 4) 4 1)
+
+unfoldable pub packed : ℕ → ℕ → Kind
+packed bits order =
+    record {
+      deep = 1;
+      swap = false;
+      some = cond (eqb bits 12) 2 4 * word_of order;
+      room = cond (eqb bits 12) 3 (bits / 2) * word_of order;
+      bits = bits;
+      order = order;
+      low = 0;
+      same = 0;
+      aside = 0;
+    }
+
+abbrev pub without_gaps : ℕ → ℕ → Option Kind
+without_gaps bits order = cond (eqb order 6 && not (eqb bits 12)) None (Some (packed bits order))
+
+-- Which kind a number says. One byte for each sample has none.
+unfoldable pub kind : ℕ → ℕ → Option Kind
+kind deep n =
+    cond (eqb deep 1) (cond (eqb n 0) (Some (own 1 false 0)) None)
+      (cond (ltb n 2) (Some (own 2 (eqb n 1) 0))
+        (cond (ltb n 18) (Some (three (n - 2)))
+          (cond (ltb n 22) (Some (own 2 (eqb (n % 2) 1) ((n - 16) / 2)))
+            (cond (ltb n 43) (without_gaps (10 + (n - 22) % 3 * 2) ((n - 22) / 3)) None))))
+
+abbrev pub Good : Kind → Type 0
+Good k = (1 ≤ k.deep) × (k.deep ≤ 2) × (k.bits ≤ 14) × (k.some ≤ k.room) × (k.low ≤ 2) × (k.aside ≤ 2) × (k.same ≤ 3)
+
+abbrev pub Kinds : Option Kind → Type 0
+Kinds None = ⊤
+Kinds (Some k) = Good k
+
+unfoldable pub width : Kind → ℕ
+width k = cond (eqb k.some 0) (cond (eqb k.deep 1) 8 16) (cond (ltb 0 k.bits) k.bits 10)
+
+-- ---- one sample
+
+unfoldable pub add : ℕ → ℕ → List ℕ → List ℕ
+add i v d = set d i (bit_or (get d i) (v % 256))
+
+unfoldable pub turned : ℕ → ℕ → ℕ
+turned order i = cond (eqb order 2) (i - i % 2 + (1 - i % 2)) (cond (eqb order 3 || eqb order 4) (i - i % 4 + (3 - i % 4)) i)
+
+unfoldable pub upward : ℕ → Bool
+upward order = eqb order 1 || eqb order 4
+
+unfoldable pub window : List ℕ → ℕ → ℕ → ℕ → ℕ
+window d from_ order bit =
+    let a = get d (from_ + turned order (bit / 8)) in
+    let b = get d (from_ + turned order (bit / 8 + 1)) in
+    let c = get d (from_ + turned order (bit / 8 + 2)) in
+    cond (upward order) (a + b * 256 + c * 65536) (a * 65536 + b * 256 + c)
+
+unfoldable pub above : ℕ → ℕ → ℕ → ℕ
+above order bits bit = cond (upward order) (bit % 8) (24 - (bit % 8 + bits))
+
+unfoldable pub apart : Kind → ℕ → Apart
+apart k i =
+    let many = cond (eqb k.bits 12) 2 4 in
+    let from_ = i / many * cond (eqb k.bits 12) 3 (cond (eqb k.bits 10) 5 7) in
+    let j = i % many in
+    record {
+      high = cond (eqb k.order 5) (from_ + j) (from_ + 2 * j);
+      low = cond (eqb k.order 5) (from_ + many) (from_ + 1);
+      up = (k.bits - 8) * j % 32;
+    }
+
+unfoldable pub packed_at : Kind → List ℕ → ℕ → ℕ → ℕ
+packed_at k d from_ i =
+    let a = apart k i in
+    let all = 2 ^ ((k.bits - 8) % 8) in
+    let more = get d (from_ + a.low) + get d (from_ + a.low + 1) * 256 + get d (from_ + a.low + 2) * 65536 in
+    let bit = i * k.bits in
+    cond (leb 5 k.order) ((get d (from_ + a.high) * all + more / 2 ^ a.up % all) % 65536) (window d from_ k.order bit / 2 ^ above k.order k.bits bit % 2 ^ (k.bits % 16) % 65536)
+
+-- Three bytes, the low one first or last.
+abbrev pub put_three : Kind → ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_three k from_ i all d =
+    let up = upward k.order in
+    add (from_ + turned k.order (i + 2)) (cond up (all / 65536) all) (add (from_ + turned k.order (i + 1)) (all / 256) (add (from_ + turned k.order i) (cond up all (all / 65536)) d))
+
+abbrev pub put_apart : Kind → ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_apart k from_ i v d =
+    let a = apart k i in
+    let all = 2 ^ ((k.bits - 8) % 8) in
+    let more = v % all * 2 ^ a.up % 4294967296 in
+    let two = add (from_ + a.low) more (add (from_ + a.high) (v / all) d) in
+    cond (eqb k.bits 14) (add (from_ + a.low + 2) (more / 65536) (add (from_ + a.low + 1) (more / 256) two)) two
+
+unfoldable pub put_packed : Kind → ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_packed k from_ i w d =
+    let v = w % 2 ^ (k.bits % 16) in
+    let bit = i * k.bits in
+    cond (leb 5 k.order) (put_apart k from_ i v d) (put_three k from_ (bit / 8) (v * 2 ^ above k.order k.bits bit % 4294967296) d)
+
+unfoldable pub quarter : Kind → ℕ → ℕ
+quarter k j = cond k.swap (3 - j) j
+
+unfoldable pub third : Kind → List ℕ → ℕ → ℕ → ℕ
+third k d from_ i =
+    let at = from_ + i / 3 * 4 in
+    let a = get d (at + quarter k 0) + get d (at + quarter k 1) * 256 in
+    let b = get d (at + quarter k 2) + get d (at + quarter k 3) * 256 in
+    (a + b * 65536) / 2 ^ ((k.low + i % 3 * 10) % 32) % 1024 % 65536
+
+unfoldable pub put_third : Kind → ℕ → ℕ → ℕ → List ℕ → List ℕ
+put_third k from_ i v d =
+    let at = from_ + i / 3 * 4 in
+    let all = v * 2 ^ (i % 3 * 10) % 4294967296 * 2 ^ (k.low % 32) % 4294967296 in
+    let four = add (at + quarter k 3) (all / 16777216) (add (at + quarter k 2) (all / 65536) (add (at + quarter k 1) (all / 256) (add (at + quarter k 0) all d))) in
+    cond (ltb 0 k.low) (add (at + quarter k 0) k.same four) (add (at + quarter k 3) (k.same * 64) four)
+
+unfoldable pub sample : Kind → List ℕ → ℕ → ℕ → ℕ
+sample k d from_ i =
+    let a = get d (from_ + i) in
+    let b = get d (from_ + i + 1) in
+    cond (ltb 0 k.some) (cond (ltb 0 k.bits) (packed_at k d from_ i) (third k d from_ i)) (cond (eqb k.deep 1) a (cond k.swap (a * 256 + b) (a + b * 256)))
+
+unfoldable pub put : Kind → ℕ → ℕ → ℕ → List ℕ → List ℕ
+put k from_ i v d =
+    cond (ltb 0 k.some) (cond (ltb 0 k.bits) (put_packed k from_ i v d) (put_third k from_ i v d))
+      (cond (eqb k.deep 1) (set d (from_ + i) (v % 256)) (set (set d (from_ + i) (cond k.swap (v / 256) (v % 256))) (from_ + i + 1) (cond k.swap (v % 256) (v / 256))))
+
+unfoldable pub places : Kind → ℕ → ℕ
+places k bytes = cond (eqb k.some 0 || eqb k.room 0) bytes (bytes / k.room * k.some)

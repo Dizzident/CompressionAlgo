@@ -1,0 +1,111 @@
+-- What the steps keep, and bounds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.choices.specs use Tree, bind, done
+from Rattle.colors.specs use M, all, bits_from, born, canvas, chances, fill, frame, get, hash, learned, placed, plain, shape, step, steps
+from Rattle.colors.types use Canvas, Learned, Shape
+from Rattle.lists.specs use squashed, whole
+from RattleGenerated.Prelude use bit_xor, pos, ◌*ℤ◌, ◌-ℤ◌
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff
+from native.List use drop, length, length-append, length-set, replicate, set
+from native.Nat use div-lt_iff_lt-mul, mod-lt, one-le-pow, pow-add, pow-le-pow_right
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub power : (b : ℕ) → b ≤ 18 → 2 ^ b ≤ 262144
+power b le = pow-le-pow_right {n = 2} omega le
+
+pub power-15 : (b : ℕ) → b ≤ 15 → 2 ^ b ≤ 32768
+power-15 b le = pow-le-pow_right {n = 2} omega le
+
+pub power-8 : (b : ℕ) → b ≤ 8 → 2 ^ b ≤ 256
+power-8 b le = pow-le-pow_right {n = 2} omega le
+
+pub hash-small : (v b : ℕ) → b < 64 → hash v b < 2 ^ b
+unfolding hash
+hash-small v b few =
+    let x = bit_xor v (v / 4294967296) * 11400714819323198485 % M in
+    let less : x < M = mod-lt (bit_xor v (v / 4294967296) * 11400714819323198485) {m = M} omega in
+    let all : 2 ^ b * 2 ^ (63 - b) ≡ 9223372036854775808 = sym (pow-add 2 b (63 - b)) ∙ ap (λ k. 2 ^ k) (let e : b + (63 - b) ≡ 63 = omega few in e) in
+    (div-lt_iff_lt-mul {k = 2 ^ (63 - b)} {x = x / 2} {y = 2 ^ b} (one-le-pow (63 - b) 2 omega)).1 (omega (less, all))
+
+-- ---- filling
+
+abbrev pub Filled : ℕ → ℕ → Canvas → Canvas → Type 0
+Filled k w c r = (r.out ≡ c.out ++ replicate k w) × (r.col ≡ c.col) × (r.from ≡ c.from) × (r.hist ≡ c.hist) × (r.until ≡ c.until) × (r.len ≡ c.len) × (length r.down ≡ length c.down)
+
+pub replicate-end : {A : Type 0} (n : ℕ) (x : A) → replicate n x ++ [ x ] ≡ replicate (suc n) x
+unfolding replicate
+replicate-end zero x = refl
+replicate-end (suc n) x = ap (λ l. x ∷ l) (replicate-end n x)
+
+pub fill-is : (k w : ℕ) (c : Canvas) → Filled k w c (fill k w c)
+unfolding fill replicate
+fill-is zero w c = (sym (append-nil c.out), refl, refl, refl, refl, refl, refl)
+fill-is (suc k) w c =
+    let i = fill-is k w c in
+    ( ap (λ l. l ++ [ w ]) i.0 ∙ append_assoc c.out (replicate k w) [ w ] ∙ ap (λ l. c.out ++ l) (replicate-end k w)
+    , i.1, i.2, i.3, i.4, i.5
+    , length-set (fill k w c).down (c.col + k) _ ∙ i.6 )
+
+-- ---- the 16 pixels are there
+
+pub plain-fits : (q : Shape) (c : Canvas) (w : ℕ) → plain q c w ≡ true → (placed q c + 16 ≤ q.size) × (c.col + 16 ≤ q.row)
+unfolding plain
+plain-fits q c w e =
+    let i = length c.out - frame q.row in
+    go (not (eqb (get c.out (length c.out - 2)) w)) (not (eqb (get c.out (length c.out - 3)) w)) (ltb i c.until) (ltb q.row (c.col + 16)) (ltb q.size (i + 16)) refl refl e
+  where
+    go : (a b d f g : Bool) {r : Bool} → ltb q.row (c.col + 16) ≡ f → ltb q.size (length c.out - frame q.row + 16) ≡ g → cond (a || (b || (d || (f || g)))) false r ≡ true →
+        (length c.out - frame q.row + 16 ≤ q.size) × (c.col + 16 ≤ q.row)
+    go true b d f g ef eg e = absurd (cc e)
+    go false true d f g ef eg e = absurd (cc e)
+    go false false true f g ef eg e = absurd (cc e)
+    go false false false true g ef eg e = absurd (cc e)
+    go false false false false true ef eg e = absurd (cc e)
+    go false false false false false ef eg e = (omega ((ltb-eq-false_iff _ _).0 eg), omega ((ltb-eq-false_iff _ _).0 ef))
+
+pub bits-few : (k n : ℕ) → (10 ≤ bits_from k n) × (bits_from k n ≤ 10 + k)
+unfolding bits_from
+bits-few zero n = (omega, omega)
+bits-few (suc k) n = let i = bits-few k n in go (ltb 0 (n / 2 ^ bits_from k n / 2)) i.0 i.1
+  where
+    go : (b : Bool) {r : ℕ} → 10 ≤ r → r ≤ 10 + k → (10 ≤ cond b (r + 1) r) × (cond b (r + 1) r ≤ 10 + suc k)
+    go true a b = (omega a, omega b)
+    go false a b = (omega a, omega b)
+
+-- ---- one step after another
+
+pub steps-next : (k : ℕ) (q : Shape) (c : Canvas) (m : Learned) → length c.out < frame q.row + q.size → steps (suc k) q c m ≡ bind (step q c m) (λ (r : Canvas × Learned). steps k q r.0 r.1)
+unfolding steps
+steps-next k q c m less = ap (λ b. cond b (done c) (bind (step q c m) (λ (r : Canvas × Learned). steps k q r.0 r.1))) ((leb-eq-false_iff (frame q.row + q.size) (length c.out)).1 less)
+
+pub steps-full : (k : ℕ) (q : Shape) (c : Canvas) (m : Learned) → frame q.row + q.size ≤ length c.out → steps k q c m ≡ done c
+unfolding steps
+steps-full zero q c m all = refl
+steps-full (suc k) q c m all = ap (λ b. cond b (done c) (bind (step q c m) (λ (r : Canvas × Learned). steps k q r.0 r.1))) ((leb-eq-true_iff (frame q.row + q.size) (length c.out)).1 all)
+
+pub steps-none : (q : Shape) (c : Canvas) (m : Learned) → steps 0 q c m ≡ done c
+unfolding steps
+steps-none q c m = refl
+
+pub all-is : (row deep n : ℕ) (q : Shape) → q ≡ shape row deep n → all row deep n ≡ bind (steps n q (canvas q) (learned q.bits)) (λ (c : Canvas). done (drop (frame row) c.out))
+unfolding all
+all-is row deep n q e = ap (λ (q : Shape). bind (steps n q (canvas q) (learned q.bits)) (λ (c : Canvas). done (drop (frame row) c.out))) (sym e)
+
+pub born-next : (i : ℕ) → born (suc i) ≡ born i ++ chances 33
+unfolding born
+born-next i = refl
+
+pub born-none : born 0 ≡ []
+unfolding born
+born-none = refl
+
+pub chances-none : chances 0 ≡ []
+unfolding chances
+chances-none = refl
+
+pub chances-next : (j : ℕ) → chances (suc j) ≡ chances j ++ [ squashed (whole ((pos j *ℤ pos 128) -ℤ pos 2048)) * 16 ]
+unfolding chances
+chances-next j = refl

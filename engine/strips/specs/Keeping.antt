@@ -1,0 +1,151 @@
+-- What a frame holds of the samples that are wanted, and that keeping a band adds its rows to that.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lists.specs use get
+from Rattle.sides.specs.Loops use each, each-makes
+from Rattle.sides.types use Plane, Sizes
+from Rattle.strips.specs use cell, column, keep_line, keep_one, keep_row, long, plane_of
+from Rattle.strips.specs.Copying use Alike
+from Rattle.strips.specs.Steps use equal-or-not, same-place
+from Rattle.strips.types use Band, Frame, Lines
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-set, set
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the sizes of a frame have to be. Those that the notes of a film give are so: `sizes-shaped` in the crate `films`.
+pub record Shaped (z : Sizes) : Type 0 where
+  pub few : z.count ≤ 4
+  pub bits : z.bits ≤ 14
+  pub down : z.down ≤ 4096
+  pub wide : (k : ℕ) → k < z.count → (0 < (plane_of z k).wide) × ((plane_of z k).wide ≤ 65536) × ((plane_of z k).wide ≤ z.across * long (plane_of z k).half) × ((plane_of z k).wide + 128 ≤ (plane_of z k).row * 32)
+  pub high : (k : ℕ) → k < z.count → (0 < (plane_of z k).high) × ((plane_of z k).high ≤ z.down * long (plane_of z k).low)
+  pub after : (j k : ℕ) → j < k → k < z.count → (plane_of z j).from + (plane_of z j).row * (plane_of z j).high ≤ (plane_of z k).from
+  pub parts : (k : ℕ) → k < z.count →
+      (((z.two && ltb 0 k) ≡ false) × (long (plane_of z k).low ≡ 16))
+        ⊎ (((z.two && ltb 0 k) ≡ true) × (long (plane_of z k).low ≡ 8) × ((k ≡ 1) ⊎ (k ≡ 2)) × (z.count ≡ 3) × Alike (plane_of z 2) (plane_of z 1))
+
+pub column-in : (x wide : ℕ) → 0 < wide → column x wide < wide
+unfolding column
+column-in x wide some = go (ltb x 64) (ltb (x - 64) wide) refl
+  where
+    go : (a b : Bool) → ltb (x - 64) wide ≡ b → cond a 0 (cond b (x - 64) (wide - 1)) < wide
+    go true b e = some
+    go false true e = (ltb-eq-true_iff _ _).0 e
+    go false false e = omega some
+
+-- Samples: that of a plane, a row and a column.
+abbrev pub Samples : Type 0
+Samples = ℕ → ℕ → ℕ → ℕ
+
+mod _ (z : Sizes) (v : Samples) where
+  abbrev pub In : ℕ → ℕ → ℕ → Type 0
+  In k y x = (k < z.count) × (y < (plane_of z k).high) × (x < (plane_of z k).row * 32)
+
+  -- That a place of the frame has what it should. The margins have the samples at the edge.
+  abbrev pub Right_at : Frame → ℕ → ℕ → ℕ → Type 0
+  Right_at f k y x = get f.samples (cell (plane_of z k) y x) ≡ v k y (column x (plane_of z k).wide)
+
+  abbrev pub Room : Frame → Type 0
+  Room f = (k : ℕ) → k < z.count → ((plane_of z k).from + (plane_of z k).row * (plane_of z k).high) * 32 ≤ length f.samples
+
+  -- What only adds right samples.
+  abbrev pub Grows : Frame → Frame → Type 0
+  Grows f g = (length g.samples ≡ length f.samples) × (g.side ≡ f.side) × ((k y x : ℕ) → In k y x → Right_at f k y x → Right_at g k y x)
+
+  pub grows-same : (f : Frame) → Grows f f
+  grows-same f = (refl, refl, λ k y x i r. r)
+
+  pub grows-then : (f g h : Frame) → Grows f g → Grows g h → Grows f h
+  grows-then f g h a b = (b.0 ∙ a.0, b.1 ∙ a.1, λ k y x i r. b.2 k y x i (a.2 k y x i r))
+
+  pub room-stays : (f g : Frame) → Grows f g → Room f → Room g
+  room-stays f g a room k lt = subst (λ n. ((plane_of z k).from + (plane_of z k).row * (plane_of z k).high) * 32 ≤ n) (sym a.0) (room k lt)
+
+  -- Each place belongs to one sample.
+  in-plane : (p : Plane) (y x : ℕ) → y < p.high → x < p.row * 32 → (p.from * 32 ≤ cell p y x) × (cell p y x < (p.from + p.row * p.high) * 32)
+  unfolding cell
+  in-plane p y x ly lx =
+      let a = mul-le-mul_right (p.row * 32) (let x : suc y ≤ p.high = ly in x) in
+      (omega, omega (a, lx))
+
+  one-plane : (p : Plane) (y x y2 x2 : ℕ) → x < p.row * 32 → x2 < p.row * 32 → cell p y x ≡ cell p y2 x2 → (y ≡ y2) × (x ≡ x2)
+  unfolding cell
+  one-plane p y x y2 x2 lx lx2 e = same-place (p.row * 32) y y2 x x2 lx lx2 (omega e)
+
+  cells-apart : Shaped z → (k y x k2 y2 x2 : ℕ) → In k y x → In k2 y2 x2 → cell (plane_of z k) y x ≡ cell (plane_of z k2) y2 x2 → (k ≡ k2) × (y ≡ y2) × (x ≡ x2)
+  cells-apart s k y x k2 y2 x2 i i2 e =
+      let a = in-plane (plane_of z k) y x i.1 i.2 in
+      let b = in-plane (plane_of z k2) y2 x2 i2.1 i2.2 in
+      elim (let c : (k ≡ k2) ⊎ ((k < k2) ⊎ (k2 < k)) = omega in c) [
+        | inl same ↦ 
+              let r = one-plane (plane_of z k) y x y2 x2 i.2 (subst (λ m. x2 < (plane_of z m).row * 32) (sym same) i2.2) (subst (λ m. cell (plane_of z k) y x ≡ cell (plane_of z m) y2 x2) (sym same) e) in
+              (same, r.0, r.1)
+        | inr (inl lt) ↦ absurd (omega (e, a.1, b.0, s.after k k2 lt i2.0))
+        | inr (inr lt) ↦ absurd (omega (e, b.1, a.0, s.after k2 k lt i.0))
+        ]
+
+  -- One right sample more.
+  pub one-right : Shaped z → (k y x : ℕ) (f g : Frame) (to new : ℕ) → In k y x → Room f → to ≡ cell (plane_of z k) y x → new ≡ v k y (column x (plane_of z k).wide) → g.samples ≡ set f.samples to new →
+      g.side ≡ f.side → Grows f g × Right_at g k y x
+  one-right s k y x f g to new i room to-is is are side =
+      let p = plane_of z k in
+      let l = set f.samples to new in
+      let here = in-plane p y x i.1 i.2 in
+      let inside : to < length f.samples = omega (to-is, here.1, room k i.0) in
+      let now : get l (cell p y x) ≡ v k y (column x p.wide) = ap (get l) (sym to-is) ∙ get_or-set_same f.samples to new 0 inside ∙ is in
+      ( ( ap length are ∙ length-set f.samples to new, side
+        , λ k2 y2 x2 i2 old. ap (λ l. get l (cell (plane_of z k2) y2 x2)) are ∙ (elim (equal-or-not to (cell (plane_of z k2) y2 x2)) [
+            | inl e ↦
+                let a = cells-apart s k y x k2 y2 x2 i i2 (sym to-is ∙ e) in
+                ap (get l) (sym (sym to-is ∙ e)) ∙ now ∙ ap (λ m. v m y (column x (plane_of z m).wide)) a.0 ∙ ap (λ m. v k2 m (column x (plane_of z k2).wide)) a.1 ∙ ap (λ m. v k2 y2 (column m (plane_of z k2).wide)) a.2
+            | inr ne ↦ get_or-set-ne f.samples to (cell (plane_of z k2) y2 x2) new 0 ne ∙ old
+            ]) )
+      , ap (λ l. get l (cell p y x)) are ∙ now )
+
+  one-kept : Shaped z → (l : Lines) (from_ k y x : ℕ) (f : Frame) → In k y x → Room f → get l.samples (from_ + column x (plane_of z k).wide) ≡ v k y (column x (plane_of z k).wide) →
+      let g = keep_one (plane_of z k) l from_ (cell (plane_of z k) y 0) x f in Grows f g × Right_at g k y x
+  unfolding keep_one cell
+  one-kept s l from_ k y x f i room is =
+      one-right s k y x f (keep_one (plane_of z k) l from_ (cell (plane_of z k) y 0) x f) (cell (plane_of z k) y 0 + x) (get l.samples (from_ + column x (plane_of z k).wide)) i room omega is refl refl
+
+  -- One line of a band, which is row y of plane k.
+  row-kept : Shaped z → (l : Lines) (from_ k y : ℕ) (f : Frame) → k < z.count → y < (plane_of z k).high → Room f →
+      ((x : ℕ) → x < (plane_of z k).wide → get l.samples (from_ + x) ≡ v k y x) →
+      let g = keep_row (plane_of z k) l from_ (cell (plane_of z k) y 0) f in Grows f g × ((x : ℕ) → x < (plane_of z k).row * 32 → Right_at g k y x)
+  unfolding keep_row column
+  row-kept s l from_ k y f lk ly room is =
+      let p = plane_of z k in
+      let step = keep_one p l from_ (cell p y 0) in
+      let one : (x : ℕ) (g : Frame) → x < p.row * 32 → Room g → Grows g (step x g) × Right_at (step x g) k y x = λ x g lx room. one-kept s l from_ k y x g (lk, ly, lx) room (is (column x p.wide) (column-in x p.wide (s.wide k lk).0)) in
+      let r = each-makes step (λ g. Grows f g) (λ x g. Right_at g k y x) (p.row * 32) f
+            (λ x g lx a. let o = one x g lx (room-stays f g a room) in (grows-then f g (step x g) a o.0, o.1))
+            (λ x x2 g less lt a old. (one x2 g lt (room-stays f g a room)).0.2 k y x (lk, ly, omega (less, lt)) old) (grows-same f) in
+      (r.0, r.1)
+
+  -- All lines of one of the planes that a band has, of which the first is row b.y.
+  pub lines-kept : Shaped z → (b : Band) (q k : ℕ) (l : Lines) (f : Frame) → k < z.count → Room f →
+      ((j x : ℕ) → j < b.lines → b.y + j < (plane_of z k).high → x < (plane_of z k).wide → get l.samples ((q * 16 + j) * b.all + x) ≡ v k (b.y + j) x) →
+      let g = each (keep_line b (plane_of z k) q l) b.lines f in
+      Grows f g × ((j x : ℕ) → j < b.lines → b.y + j < (plane_of z k).high → x < (plane_of z k).row * 32 → Right_at g k (b.y + j) x)
+  unfolding keep_line
+  lines-kept s b q k l f lk room is =
+      let p = plane_of z k in
+      let step = keep_line b p q l in
+      let one : (j : ℕ) (g : Frame) → j < b.lines → Room g → Grows g (step j g) × (b.y + j < p.high → (x : ℕ) → x < p.row * 32 → Right_at (step j g) k (b.y + j) x) = λ j g lj room.
+            let row = keep_row p l ((q * 16 + j) * b.all + 0) (cell p (b.y + j) 0) g in
+            let cases : (b.y + j < p.high) ⊎ (p.high ≤ b.y + j) = omega in
+            elim cases [
+              | inl under ↦
+                  let r = row-kept s l ((q * 16 + j) * b.all + 0) k (b.y + j) g lk under room (λ x lx. ap (λ m. get l.samples (m + x)) (let y : (q * 16 + j) * b.all + 0 ≡ (q * 16 + j) * b.all = omega in y) ∙ is j x lj under lx) in
+                  subst (λ (c : Bool). Grows g (cond c row g) × (b.y + j < p.high → (x : ℕ) → x < p.row * 32 → Right_at (cond c row g) k (b.y + j) x)) (sym ((ltb-eq-true_iff j (p.high - b.y)).1 (omega under))) (r.0, λ _. r.1)
+              | inr past ↦
+                  subst (λ (c : Bool). Grows g (cond c row g) × (b.y + j < p.high → (x : ℕ) → x < p.row * 32 → Right_at (cond c row g) k (b.y + j) x)) (sym ((ltb-eq-false_iff j (p.high - b.y)).1 (omega past)))
+                    (grows-same g, λ under. absurd (omega (under, past)))
+              ] in
+      let r = each-makes step (λ g. Grows f g) (λ j g. b.y + j < p.high → (x : ℕ) → x < p.row * 32 → Right_at g k (b.y + j) x) b.lines f
+            (λ j g lj a. let o = one j g lj (room-stays f g a room) in (grows-then f g (step j g) a o.0, o.1))
+            (λ j j2 g less lt a old under x lx. (one j2 g lt (room-stays f g a room)).0.2 k (b.y + j) x (lk, under, lx) (old under x lx)) (grows-same f) in
+      (r.0, λ j x lj under lx. r.1 j lj under x lx)

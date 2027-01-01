@@ -1,6 +1,7 @@
 // made_up chain FILE LENGTH RECORDS COLUMNS       a file that says it holds so many records, with columns of single bytes that are all 0. The checksum is wrong
 // made_up cosines FILE LENGTH GROUPS ACROSS BANDS   a valid file with one camera picture of empty blocks
-// Files that no packer writes, to see what restoring takes for them. Both are from the port to Rattle.
+// made_up lzw FILE SYMBOLS NOTES                   40 bytes, with a stream of LZW that says it has so many symbols and notes. There are no symbols
+// Files that no packer writes, to see what restoring takes for them. All are from the port to Rattle.
 #define main fast_main
 #include "fast.c"
 #undef main
@@ -60,10 +61,29 @@ static int cosines(Buf *b, int64_t n, int64_t groups, int64_t across, int bands)
     return 0;
 }
 
+static void lzw(Buf *b, int64_t symbols, int64_t notes) {
+    DfPredictor *const m = got(malloc(sizeof *m));
+    Coder c;
+    df_predictor(m);
+    coder_init_enc(&c, 1 << 24);
+    df_num(m, &c, 4, 1); open_mode(m, &c, OPEN_LZW, 6);
+    df_num(m, &c, 6, (uint64_t)symbols); df_num(m, &c, 7, 0); df_num(m, &c, 7, 0);
+    const int flags[] = {12, 34, 35, 36, 37};
+    for (int k = 0; k < 5; k++) df_flag(m, &c, flags[k], k == 1);          // it has notes, and no habits
+    df_num(m, &c, 8, (uint64_t)notes);
+    for (int64_t i = 0; i < notes; i++) { df_num(m, &c, 9, 0); df_num(m, &c, 10, 0); }
+    const int64_t size = coder_finish(&c);
+    begin(b, 40, 0);
+    put_u64(b, PATH_OPEN); put_u64(b, 1); put_u64(b, (uint64_t)size); put(b, c.out, (size_t)size);
+    put_u64(b, 1); put_u64(b, 2); put_u64(b, PATH_STORE); put(b, "\x08", 1);     // the byte before the stream; then no texts and no symbols
+    put_u64(b, 0); put_u64(b, 0);
+}
+
 int main(int argc, char **argv) {
     bwtcm_tables(); reccm_tables(); grid_tables(); df_init(); cs_tables(); lap_init(); g_threads = 1;
     Buf b = {0};
-    if (argc == 6 && !strcmp(argv[1], "chain")) chain(&b, atoll(argv[3]), atoll(argv[4]), atoi(argv[5]));
+    if (argc == 5 && !strcmp(argv[1], "lzw")) lzw(&b, atoll(argv[3]), atoll(argv[4]));
+    else if (argc == 6 && !strcmp(argv[1], "chain")) chain(&b, atoll(argv[3]), atoll(argv[4]), atoi(argv[5]));
     else if (argc != 7 || cosines(&b, atoll(argv[3]), atoll(argv[4]), atoll(argv[5]), atoi(argv[6]))) return 1;
     FILE *const f = fopen(argv[2], "wb");
     return !f || fwrite(b.p, 1, (size_t)b.n, f) != (size_t)b.n || fclose(f);

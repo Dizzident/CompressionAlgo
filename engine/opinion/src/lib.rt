@@ -1,0 +1,156 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A second opinion: another list of contexts that learns the same data beside the one that codes it, and has a say wherever a bit is coded:
+//! `prototype/fast/opinion.h`. It knows the match and most of what came before from the first one.
+
+use aside::Aside;
+use asking::{Asking, Place, Question};
+use contexts::{Known, Memory};
+use lists::float;
+use paired::Shares;
+use past::{Looks, Past};
+use spelling::{Before, Slots, Spelling, Weights};
+use std::num::MaybeNan;
+
+#[derive(Drop, Clone)]
+pub struct Opinion {
+    pub on: bool,
+    pub text: bool, // which of the two lists this is
+    pub spelling: Spelling,
+    pub memory: Memory,
+    pub runs: Vec<u16>,
+    pub asking: Asking,
+    pub bits: Shares, // how much the two count for a bit, and for the question
+    pub asks: Shares,
+    pub aside: Aside,
+    pub turn: u32,
+}
+
+/// Where there is none.
+pub fn none() -> Opinion
+    ensures value { result ≡ specs.none }
+    ensures sound { specs.Sound result }
+{
+    Opinion {
+        on: false, text: false,
+        spelling: Spelling {
+            slots: Slots { c: Vec::new(), tb: 1 }, weights: Weights { bits: Vec::new(), more: Vec::new(), layer: Vec::new(), barred: Vec::new(), speed: float(0) },
+        },
+        memory: Memory { e: Vec::new(), lb: 0 }, runs: Vec::new(),
+        asking: Asking { asked: Vec::new(), also: Vec::new(), shifts: Vec::new(), shift: Vec::new(), hints: Vec::new(), forms: Vec::new(), hist: 0 },
+        bits: paired::fresh(), asks: paired::fresh(), aside: aside::nothing(), turn: 0,
+    }
+}
+
+/// One that has learned nothing yet.
+pub fn fresh(text: bool, spelling: Spelling, memory: Memory, runs: Vec<u16>, asking: Asking, steps: Vec<u16>) -> Opinion
+    ensures value { result ≡ specs.fresh text spelling memory runs asking steps }
+{
+    Opinion { on: true, text, spelling, memory, runs, asking, bits: paired::fresh(), asks: paired::fresh(), aside: aside::fresh(steps), turn: 0 }
+}
+
+/// Byte b comes, which will end the data at `end`, where y is what the first list knew before it.
+pub fn seen(o: &mut Opinion, y: &Past, end: usize, b: u8)
+    ensures value { o.new ≡ specs.seen o.old y.now end b }
+    ensures sound { specs.Sound o.old → specs.Sound o.new }
+{
+    if o.on {
+        aside::seen(&mut o.aside, y, end, b, o.text);
+    }
+}
+
+/// How fast it learns from here on: as the first one does.
+pub fn paced(o: &mut Opinion, speed: MaybeNan<f32>)
+    ensures value { o.new ≡ specs.paced o.old speed }
+    ensures sound { specs.Sound o.old → specs.Sound o.new }
+{
+    o.spelling.weights.speed = speed;
+}
+
+/// What it knows before a byte.
+#[derive(Drop)]
+pub struct View {
+    pub look: Looks,
+    pub x: [u32; 12],
+    pub l: Known,
+    pub before: Before,
+}
+
+/// `first` is 256 more than the byte that the longest match has next, or 0; `own` is how long that is; `old` is what older ones say.
+pub fn view(o: &mut Opinion, y: &Past, buf: &[u8], first: u32, own: u32, old: usize) -> View
+    requires { specs.Sound o.old }
+    ensures value { (o.new, result) ≡ specs.view o.old y.now buf.now first own old }
+    ensures sound { specs.Sound o.new }
+    ensures on { o.new.on ≡ o.old.on }
+{
+    let look = aside::looks(&o.aside, y, buf, o.text);
+    let x = contexts::hashes(look.c4, look.c8, &look.f, if o.text { 7 } else { 8 });
+    let l = contexts::known(&mut o.memory, &look, &x);
+    let before =
+        Before { last: (y.c4 % 256) as usize, pb: first, len: own, old, state: o.aside.marks.state, by1: look.by1 as usize, by2: look.by2 as usize };
+    View { look, x, l, before }
+}
+
+/// Is it `cand`? `form` is that of the last bytes.
+pub fn question(o: &Opinion, v: &View, cand: u8, form: u32) -> Question
+    ensures value { result ≡ specs.question o.now v.now cand form }
+    ensures small { (result.p < 4096) × ((result.set < 1024) × (result.last < 256)) }
+{
+    let b = v.before;
+    asking::question(&o.asking, &o.runs, &v.l, cand, Place { pb: b.pb, len: b.len, state: b.state, last: b.last, form })
+}
+
+/// If a match has failed, the byte isn't `hint`. And it isn't that of `out`, if that is more than 0: 256 more than the byte.
+pub fn without(v: View, failed: bool, hint: u8, out: usize) -> View
+    ensures { result ≡ specs.without v failed hint out }
+{
+    let mut v = v;
+    if failed {
+        v.l.no1 = hint as u32;
+        if v.before.pb % 256 == hint as u32 {
+            v.before.pb = 0;
+        }
+    }
+    if out > 0 {
+        v.l.no2 = (out % 256) as u32;
+        if v.before.pb as usize == out {
+            v.before.pb = 0;
+        }
+    }
+    v
+}
+
+/// After a byte that was spelled.
+pub fn taught(o: &mut Opinion, v: &View, byte: u8)
+    ensures value { o.new ≡ specs.taught o.old v.now byte }
+    ensures sound { specs.Sound o.old → specs.Sound o.new }
+    ensures on { o.new.on ≡ o.old.on }
+{
+    contexts::learned(&mut o.runs, &v.l, byte, true);
+    contexts::remember(&mut o.memory, &v.l, &v.x, &v.look.rel, byte);
+}
+
+/// After a yes to the question for `cand`.
+pub fn granted(o: &mut Opinion, v: &View, cand: u8)
+    ensures value { o.new ≡ specs.granted o.old v.now cand }
+    ensures sound { specs.Sound o.old → specs.Sound o.new }
+    ensures on { o.new.on ≡ o.old.on }
+{
+    o.turn = o.turn.wrapping_add(1);
+    if o.turn % 4 == 0 {
+        contexts::learned(&mut o.runs, &v.l, cand, false);
+    }
+    contexts::remember(&mut o.memory, &v.l, &v.x, &v.look.rel, cand);
+}
+
+/// Whether it was `cand`, for which this one had the question q, the first one the sum y, and both together the chance p, of 65536.
+pub fn answered(o: &mut Opinion, q: &Question, y: MaybeNan<f32>, p: u32, cand: u8, right: bool)
+    requires { (q.now.set < 1024) × (q.now.last < 256) }
+    ensures value { o.new ≡ specs.answered o.old q.now y p cand right }
+    ensures sound { specs.Sound o.old → specs.Sound o.new }
+    ensures on { o.new.on ≡ o.old.on }
+{
+    asking::answered(&mut o.asking, q, cand, right);
+    paired::weighed(&mut o.asks, y, q.y, p, right);
+}

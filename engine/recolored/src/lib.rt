@@ -1,0 +1,576 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 27, where its first number is 5: `video_made_back` of `prototype/fast/video.h`, and `hc_part_out` of its `hidden.h`. The colors of a film were made from fewer
+//! samples: from a plane of brightness, and from two planes that have one sample for each cell of 2 x 2 or 2 x 1 pixels. The film of these planes was packed in place of the
+//! larger one. Tables say what each sample adds to each color, and what comes out otherwise is listed.
+
+use films::{covered, sizes_of, spot, Place};
+use headers::{ahead, within};
+use lists::{at32, at8, put8};
+
+ghost { use Rattle.films.specs as filming };
+ghost { from native.List use drop, set };
+ghost { from Prim.Native.Nat use suc };
+
+/// How the pixels lie in their bytes.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    /// 1 where a cell has two pixels beside each other, and where it has two rows.
+    pub half: u8,
+    pub low: u8,
+    /// What a fourth plane has everywhere, and 1 more, or 0 if there is none.
+    pub fill: u16,
+    pub wide: u32,
+    pub high: u32,
+    /// Bytes of a frame, and of what stands at the end of each row and is no color.
+    pub bytes: u32,
+    pub spare: u8,
+    /// How far it is from a row to the next one, and from a pixel to the one beside it.
+    pub line: u32,
+    pub step: u8,
+}
+
+/// How many values the second and the third plane have, and the brightness; how many of the lowest bits of what is added are a fraction; and how many values the colors
+/// have, or 0 if they may have any.
+#[derive(Clone, Copy)]
+pub struct Amounts {
+    pub second: u32,
+    pub third: u32,
+    pub bright: u32,
+    pub fraction: u8,
+    pub ranks: u32,
+}
+
+/// What is said first of such a film. The places are those of the three colors, and of the fourth plane.
+#[derive(Drop)]
+pub struct Colors {
+    pub shape: Shape,
+    pub places: [Place; 4],
+    pub amounts: Amounts,
+    /// Where the frames begin.
+    pub starts: Vec<u32>,
+}
+
+/// What each value of a plane adds to the colors, as many as 512 for each color and each of the second and third plane, and 256 of the brightness. So that they are never less than
+/// 0, `zero` is added to all. And the values of the colors, if they don't have all.
+#[derive(Drop)]
+pub struct Tables {
+    pub adds: Vec<u32>,
+    pub bright: Vec<u32>,
+    pub values: Vec<u8>,
+}
+
+/// How many bytes of each frame are otherwise, and 1 more, or 0 if none are; 1 stands for the same ones as in the frame before. Then where it's said which, and what they are.
+#[derive(Drop)]
+pub struct Odds {
+    pub counts: Vec<u32>,
+    pub at: usize,
+    pub values: usize,
+}
+
+// ---- how large everything is
+
+fn no_place() -> Place
+    ensures { result ≡ specs.no_place }
+{
+    Place { at: 0, line: 0, step: 0 }
+}
+
+/// How many cells so many pixels are, where `half` says whether each has two.
+fn halved(n: u32, half: u8) -> u32
+    requires { n ≤ 65536 }
+    ensures value { result ≡ specs.halved n half }
+    ensures small { result ≤ 65536 }
+{
+    if half > 0 { (n + 1) / 2 } else { n }
+}
+
+/// The bytes of the brightness, which has what is left at the end of the rows with it.
+fn first(s: &Shape) -> u64
+    requires { (s.now.wide ≤ 65536) × (s.now.high ≤ 65536) }
+    ensures value { result ≡ specs.first s.now }
+    ensures small { result < 2 ^ 41 }
+{
+    (s.wide as u64 + s.spare as u64) * s.high as u64
+}
+
+fn cells(s: &Shape) -> u64
+    requires { (s.now.wide ≤ 65536) × (s.now.high ≤ 65536) }
+    ensures value { result ≡ specs.cells s.now }
+    ensures small { result ≤ 4294967296 }
+{
+    halved(s.wide, s.half) as u64 * halved(s.high, s.low) as u64
+}
+
+/// Whether there is a plane for the ninth bits of the second and the third one.
+fn ninth(a: &Amounts) -> bool
+    ensures { result ≡ specs.ninth a.now }
+{
+    a.second > 256 || a.third > 256
+}
+
+/// The bytes of the planes of a frame, which lie one behind the other.
+fn planes(s: &Shape, a: &Amounts) -> u64
+    requires { (s.now.wide ≤ 65536) × (s.now.high ≤ 65536) }
+    ensures value { result ≡ specs.planes s.now a.now }
+    ensures small { result < 2 ^ 42 }
+{
+    first(s) + (if ninth(a) { 3 } else { 2 }) * cells(s)
+}
+
+/// How many bytes the smaller film has if the larger one has n.
+pub fn left(c: &Colors, n: usize) -> usize
+    requires { specs.Good c.now × specs.Fits n c.now }
+    ensures value { result ≡ specs.left c.now n }
+    ensures less { result ≤ n }
+{
+    n - c.starts.len() * (c.shape.bytes as usize - planes(&c.shape, &c.amounts) as usize)
+}
+
+/// And a frame of it.
+pub fn small(c: &Colors) -> u64
+    requires { (c.now.shape.wide ≤ 65536) × (c.now.shape.high ≤ 65536) }
+    ensures value { result ≡ specs.planes c.now.shape c.now.amounts }
+{
+    planes(&c.shape, &c.amounts)
+}
+
+// ---- the notes
+
+fn shape(r: &[u8], at: usize, n: usize) -> Option<(Shape, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967295) }
+    ensures all { specs.shape n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Shaped n result }
+{
+    let (cell, i) = within(r, at, 0, 3)?;
+    let (fill, i) = within(r, i, 0, 256)?;
+    let (wide, i) = within(r, i, 16, 65536)?;
+    let (high, i) = within(r, i, 16, 65536)?;
+    let (bytes, i) = within(r, i, 256, n as u64 / 2)?;
+    let (spare, i) = within(r, i, 0, 15)?;
+    let (line, i) = within(r, i, 1, bytes)?;
+    let (step, i) = within(r, i, 1, 16)?;
+    if line < (wide - 1) * step + 1 + spare {
+        return None;
+    }
+    let s = Shape { half: (cell / 2) as u8, low: (cell % 2) as u8, fill: fill as u16, wide: wide as u32, high: high as u32, bytes: bytes as u32, spare: spare as u8, line: line as u32, step: step as u8 };
+    Some((s, i))
+}
+
+/// Where the next color begins, or the fourth plane.
+fn next_place(r: &[u8], at: usize, s: &Shape, k: usize, places: [Place; 4]) -> Option<([Place; 4], usize)>
+    requires { (at ≤ length r.now) × (k < 4) × (0 < s.now.wide) × (s.now.wide ≤ 65536) × (0 < s.now.high) × (s.now.high ≤ 65536) }
+    ensures all { specs.next_place s.now k (places, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (from, i) = within(r, at, 0, s.bytes as u64)?;
+    let l = Place { at: from as u32, line: s.line, step: s.step };
+    if spot(&l, s.high - 1, s.wide - 1) + 1 > s.bytes as usize || (s.spare > 0 && l.at >= s.line) {
+        return None;
+    }
+    let mut places = places;
+    places[k] = l;
+    Some((places, i))
+}
+
+fn count(s: &Shape) -> usize
+    ensures value { result ≡ specs.count s.now }
+    ensures few { result ≤ 4 }
+{
+    if s.fill > 0 { 4 } else { 3 }
+}
+
+fn places(r: &[u8], at: usize, s: &Shape) -> Option<([Place; 4], usize)>
+    requires { (at ≤ length r.now) × (0 < s.now.wide) × (s.now.wide ≤ 65536) × (0 < s.now.high) × (s.now.high ≤ 65536) }
+    ensures all { specs.places s.now (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut places = [no_place(); 4];
+    let mut i = at;
+    for k in 0..count(s) {
+        let (l, j) = next_place(r, i, s, k, places)?;
+        places = l;
+        i = j;
+    }
+    Some((places, i))
+}
+
+fn amounts(r: &[u8], at: usize) -> Option<(Amounts, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.amounts (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Few result }
+{
+    let (second, i) = within(r, at, 1, 512)?;
+    let (third, i) = within(r, i, 1, 512)?;
+    let (bright, i) = within(r, i, 1, 256)?;
+    let (fraction, i) = within(r, i, 0, 18)?;
+    let (ranks, i) = within(r, i, 0, 256)?;
+    if ranks == 1 {
+        return None;
+    }
+    Some((Amounts { second: second as u32, third: third as u32, bright: bright as u32, fraction: fraction as u8, ranks: ranks as u32 }, i))
+}
+
+/// Where frames begin, and how the next ones do: so many are so many bytes behind the one before each.
+#[derive(Drop)]
+struct Row {
+    starts: Vec<u32>,
+    end: usize,
+    gap: usize,
+    many: usize,
+}
+
+/// How far the next frames are from those before them, if that isn't known yet. No more than `left` are still to come.
+fn runs(r: &[u8], at: usize, n: usize, left: usize, gap: usize, many: usize) -> Option<((usize, usize), usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.runs n left (gap, many) (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    if many > 0 {
+        return Some(((gap, many), at));
+    }
+    let (gap, i) = within(r, at, 0, n as u64)?;
+    let (many, i) = within(r, i, 1, left as u64)?;
+    Some(((gap as usize, many as usize), i))
+}
+
+fn next_start(r: &[u8], at: usize, n: usize, bytes: usize, frames: usize, t: usize, w: Row) -> Option<(Row, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967295) × (w.end ≤ n) }
+    ensures all { specs.next_start n bytes frames t (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Ordered bytes w.starts w.end → specs.Ends n bytes (suc (length w.starts)) result }
+{
+    let ((gap, many), i) = runs(r, at, n, frames.saturating_sub(t), w.gap, w.many)?;
+    if bytes > n - w.end || gap > n - w.end - bytes {
+        return None;
+    }
+    let from = w.end + gap;
+    let mut starts = w.starts;
+    starts.push(from as u32);
+    Some((Row { starts, end: from + bytes, gap, many: many.saturating_sub(1) }, i))
+}
+
+fn starts(r: &[u8], at: usize, n: usize, bytes: usize, frames: usize) -> Option<(Vec<u32>, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967295) }
+    ensures all { specs.starts n bytes frames (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Long n bytes frames result }
+{
+    let mut w = Row { starts: Vec::new(), end: 0, gap: 0, many: 0 };
+    let mut i = at;
+    for t in 0..frames {
+        let (a, j) = next_start(r, i, n, bytes, frames, t, w)?;
+        w = a;
+        i = j;
+    }
+    Some((w.starts, i))
+}
+
+/// The first notes, for n bytes.
+pub fn colors(r: &[u8], at: usize, n: usize) -> Option<(Colors, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967295) }
+    ensures all { specs.colors n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Colored n result }
+{
+    let (s, i) = shape(r, at, n)?;
+    let (places, i) = places(r, i, &s)?;
+    let (a, i) = amounts(r, i)?;
+    if !covered(&sizes_of(count(&s), 8, s.wide, s.high, 0, 0), &places, s.spare, s.bytes, 1) || planes(&s, &a) >= s.bytes as u64 {
+        return None;
+    }
+    let (frames, i) = within(r, i, 2, (n / s.bytes as usize) as u64)?;
+    let (starts, i) = starts(r, i, n, s.bytes as usize, frames as usize)?;
+    Some((Colors { shape: s, places, amounts: a, starts }, i))
+}
+
+// ---- the tables
+
+/// What stands for 0 in the tables.
+fn zero(fraction: u8) -> u32
+    requires { fraction ≤ 18 }
+    ensures value { result ≡ specs.zero_of fraction }
+    ensures small { result ≤ 134217728 }
+{
+    512u32 << fraction as u32
+}
+
+/// The next number of a table. It is said how far it is from the one before it, `was`, and in the lowest bit whether it's less.
+fn entry(r: &[u8], at: usize, fraction: u8, was: u32) -> Option<(u32, usize)>
+    requires { (at ≤ length r.now) × (fraction ≤ 18) × (was < 3 * specs.zero_of fraction) }
+    ensures all { specs.entry fraction was (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures small { specs.Below (3 * specs.zero_of fraction) result }
+{
+    let zero = zero(fraction);
+    let (by, i) = within(r, at, 0, 4 * zero as u64)?;
+    let far = ((by + 1) / 2) as u32;
+    if by % 2 == 1 {
+        return if far > was { None } else { Some((was - far, i)) };
+    }
+    if was + far >= 3 * zero { None } else { Some((was + far, i)) }
+}
+
+/// Puts a table of n numbers behind `out`. Where it has none, up to `room`, the last one stands.
+fn table(r: &[u8], at: usize, fraction: u8, n: u32, room: u32, out: &mut Vec<u32>) -> Option<usize>
+    requires { (at ≤ length r.now) × (fraction ≤ 18) }
+    ensures all { specs.table fraction n room (out.old, drop at r.now) ≡ filming.left r.now result out.new }
+    ensures inside { filming.Behind r.now result }
+{
+    let mut was = zero(fraction);
+    let mut i = at;
+    for _ in 0..n {
+        let (v, j) = entry(r, i, fraction, was)?;
+        out.push(v);
+        was = v;
+        i = j;
+    }
+    out.resize_with_copies(out.len() + room.saturating_sub(n) as usize, was);
+    Some(i)
+}
+
+/// The tables, for each color what the second plane adds to it and what the third one does, and then the brightness. And the values that the colors have.
+pub fn tables(r: &[u8], at: usize, a: &Amounts) -> Option<(Tables, usize)>
+    requires { (at ≤ length r.now) × (a.now.fraction ≤ 18) }
+    ensures all { specs.tables a.now (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let mut adds: Vec<u32> = Vec::new();
+    let mut i = at;
+    for k in 0..6usize {
+        i = table(r, i, a.fraction, if k % 2 == 0 { a.second } else { a.third }, 512, &mut adds)?;
+    }
+    let mut bright: Vec<u32> = Vec::new();
+    let i = table(r, i, a.fraction, a.bright, 256, &mut bright)?;
+    if a.ranks as usize > r.len() - i {
+        return None;
+    }
+    let e = i + a.ranks as usize;
+    Some((Tables { adds, bright, values: r[i..e].to_vec() }, e))
+}
+
+// ---- which bytes are otherwise
+
+/// How many there are in frame t, beside those before it.
+fn next_count(r: &[u8], at: usize, bytes: u32, t: usize, w: (Vec<u32>, u64)) -> Option<((Vec<u32>, u64), usize)>
+    requires { (at ≤ length r.now) × (bytes ≤ 2147483648) × (t ≤ 16777216) × (w.1 ≤ t * 4294967296) }
+    ensures all { specs.next_count bytes t (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures small { specs.Summed (suc t) result }
+{
+    let (count, i) = within(r, at, 0, bytes as u64 + 1)?;
+    if count == 1 && t == 0 {
+        return None;
+    }
+    let (mut counts, all) = w;
+    counts.push(count as u32);
+    Some(((counts, all + count.saturating_sub(1)), i))
+}
+
+pub fn odds(r: &[u8], at: usize, frames: usize, bytes: u32) -> Option<Odds>
+    requires { (at ≤ length r.now) × (bytes ≤ 2147483648) × (frames ≤ 16777216) }
+    ensures all { result ≡ specs.odds frames bytes r.now (drop at r.now) }
+    ensures good { specs.Lying r.now result }
+{
+    let mut w: (Vec<u32>, u64) = (Vec::new(), 0);
+    let mut i = at;
+    for t in 0..frames {
+        let (a, j) = next_count(r, i, bytes, t, w)?;
+        w = a;
+        i = j;
+    }
+    let (counts, all) = w;
+    if all > (r.len() - i) as u64 { None } else { Some(Odds { counts, at: i, values: r.len() - all as usize }) }
+}
+
+/// Where the bytes of the next frame are listed that are otherwise, and which list a frame had last: how many, where they are said to be, and what they are.
+#[derive(Clone, Copy)]
+struct Lists {
+    next: usize,
+    value: usize,
+    many: usize,
+    at: usize,
+    from: usize,
+}
+
+/// Puts `many` bytes into the frame that begins at `from`. Of each it is said how far it is from the one before it.
+fn changed(notes: &[u8], at: usize, values: &[u8], first: usize, many: usize, from: u32, bytes: u32, x: &mut Vec<u8>) -> Option<usize>
+    requires { (at ≤ length notes.now) × (0 < bytes) }
+    ensures all { specs.changed values.now first many from bytes (x.old, drop at notes.now) ≡ filming.left notes.now result x.new }
+    ensures inside { filming.Behind notes.now result }
+    ensures long { length x.new ≡ length x.old }
+{
+    let mut to = 0;
+    let mut i = at;
+    for j in 0..many {
+        let (far, e) = within(notes, i, 0, (bytes - 1 - to) as u64)?;
+        to += far as u32;
+        put8(x, from as usize + to as usize, ahead(values, first, j));
+        i = e;
+    }
+    Some(i)
+}
+
+/// The same for frame t.
+fn next_changed(notes: &[u8], values: &[u8], c: &Colors, counts: &[u32], t: usize, w: Lists, x: &mut Vec<u8>) -> Option<Lists>
+    requires { (w.next ≤ length notes.now) × (w.at ≤ length notes.now) × (w.value ≤ t * 4294967296) × (t ≤ 16777216) × (0 < c.now.shape.bytes) }
+    ensures all { specs.next_changed notes.now values.now c.now counts.now t (w, x.old) ≡ specs.both result x.new }
+    ensures inside { specs.Listing notes.now (suc t) result }
+    ensures long { length x.new ≡ length x.old }
+{
+    let count = at32(counts, t) as usize;
+    if count == 0 {
+        return Some(Lists { next: w.next, value: w.value, many: 0, at: w.at, from: w.from });
+    }
+    let begins = at32(&c.starts, t);
+    if count == 1 {
+        changed(notes, w.at, values, w.from, w.many, begins, c.shape.bytes, x)?;
+        return Some(w);
+    }
+    let next = changed(notes, w.next, values, w.value, count - 1, begins, c.shape.bytes, x)?;
+    Some(Lists { next, value: w.value + (count - 1), many: count - 1, at: w.next, from: w.value })
+}
+
+/// Puts the bytes in that come out otherwise, as `o` says of the lists in r.
+pub fn exact(r: &[u8], c: &Colors, o: &Odds, x: &mut Vec<u8>) -> bool
+    requires { specs.Listed r.now c.now o.now }
+    ensures all { result ≡ true → specs.exact r.now c.now o.now x.old ≡ Some x.new }
+    ensures refused { result ≡ false → specs.exact r.now c.now o.now x.old ≡ None }
+    ensures long { length x.new ≡ length x.old }
+{
+    let notes = &r[..o.values];
+    let values = &r[o.values..];
+    let mut w = Lists { next: o.at, value: 0, many: 0, at: o.at, from: 0 };
+    for t in 0..c.starts.len() {
+        match next_changed(notes, values, c, &o.counts, t, w, x) {
+            Some(a) => w = a,
+            None => return false,
+        }
+    }
+    true
+}
+
+// ---- from planes to colors
+
+/// Which value the second and the third plane have in cell n.
+fn cell(c: &Colors, d: &[u8], n: u64) -> (usize, usize)
+    requires { (n ≤ 4294967296) × (c.now.shape.wide ≤ 65536) × (c.now.shape.high ≤ 65536) }
+    ensures value { result ≡ specs.cell c.now d.now n }
+    ensures small { (result.0 < 512) × (result.1 < 512) }
+{
+    let all = cells(&c.shape);
+    let at = first(&c.shape) + n;
+    let more = if ninth(&c.amounts) { at8(d, (at + 2 * all) as usize) } else { 0 };
+    (at8(d, at as usize) as usize + 256 * (more % 2) as usize, at8(d, (at + all) as usize) as usize + 256 * (more / 2 % 2) as usize)
+}
+
+/// Color k, if the planes have these values and `bright` is what the brightness adds. What is a fraction is cut off, and so is what is too small or too large.
+fn color(a: &Amounts, t: &Tables, k: usize, pair: (usize, usize), bright: u32) -> u8
+    requires { (k < 3) × (pair.0 < 512) × (pair.1 < 512) × (a.now.fraction ≤ 18) × (a.now.ranks ≤ 256) }
+    ensures { result ≡ specs.color a.now t.now k pair bright }
+{
+    let (u, v) = pair;
+    let sum = bright as u64 + at32(&t.adds, 1024 * k + u) as u64 + at32(&t.adds, 1024 * k + 512 + v) as u64;
+    let least = 3 * zero(a.fraction) as u64;
+    let most = if a.ranks > 0 { a.ranks as u64 - 1 } else { 255 };
+    let is = if sum < least { 0 } else { (sum - least) >> a.fraction as u32 };
+    let is = if is > most { most } else { is };
+    if a.ranks > 0 { at8(&t.values, is as usize) } else { is as u8 }
+}
+
+/// Writes it, if it's there.
+fn put(x: &mut [u8], i: usize, v: u8)
+    ensures { x.new ≡ set x.old i v }
+{
+    if i < x.len() {
+        x[i] = v;
+    }
+}
+
+/// The pixel at this place of a frame x, from the planes d.
+fn pixel(c: &Colors, t: &Tables, d: &[u8], y: u32, at: u32, x: &mut [u8])
+    requires { specs.Good c.now × (y < c.now.shape.high) × (at < c.now.shape.wide) }
+    ensures { x.new ≡ specs.pixel c.now t.now d.now y at x.old }
+{
+    let s = &c.shape;
+    let across = halved(s.wide, s.half) as u64;
+    let n = (if s.low > 0 { y / 2 } else { y }) as u64 * across + (if s.half > 0 { at / 2 } else { at }) as u64;
+    let pair = cell(c, d, n);
+    let bright = at32(&t.bright, at8(d, y as usize * (s.wide as usize + s.spare as usize) + at as usize) as usize);
+    for k in 0..3 {
+        put(x, spot(&c.places[k], y, at), color(&c.amounts, t, k, pair, bright));
+    }
+    if s.fill > 0 {
+        put(x, spot(&c.places[3], y, at), (s.fill - 1) as u8);
+    }
+}
+
+/// A row of them, and what stands behind it.
+fn row(c: &Colors, t: &Tables, d: &[u8], y: u32, x: &mut [u8])
+    requires { specs.Good c.now × (y < c.now.shape.high) }
+    ensures { x.new ≡ specs.row c.now t.now d.now y x.old }
+{
+    let s = &c.shape;
+    for at in 0..s.wide {
+        pixel(c, t, d, y, at, x);
+    }
+    let from = y as usize * (s.wide as usize + s.spare as usize) + s.wide as usize;
+    let to = ((y as usize + 1) * s.line as usize).saturating_sub(s.spare as usize);
+    for i in 0..s.spare {
+        put(x, to + i as usize, at8(d, from + i as usize));
+    }
+}
+
+/// A frame of colors.
+fn frame(c: &Colors, t: &Tables, d: &[u8], x: &mut [u8])
+    requires { specs.Good c.now }
+    ensures { x.new ≡ specs.frame c.now t.now d.now x.old }
+{
+    for y in 0..c.shape.high {
+        row(c, t, d, y, x);
+    }
+}
+
+/// Where the frame before number i ends, or 0 if there is none.
+fn ended(c: &Colors, i: usize) -> usize
+    requires { c.now.shape.bytes ≤ 4294967295 }
+    ensures value { result ≡ specs.ended c.now i }
+{
+    if i > 0 { at32(&c.starts, i - 1) as usize + c.shape.bytes as usize } else { 0 }
+}
+
+/// Frame i of colors takes the place that it has in the larger film, from which on nothing of the smaller one is needed any more, and what lies in front of it follows.
+fn moved(c: &Colors, t: &Tables, i: usize, less: usize, x: &mut Vec<u8>)
+    requires { specs.Good c.now × specs.Fits (length x.old) c.now × (i < length c.now.starts) × (less ≡ specs.less c.now) }
+    ensures { x.new ≡ specs.moved c.now t.now i x.old }
+{
+    let from = at32(&c.starts, i) as usize;
+    let end = ended(c, i);
+    let by = less * i;
+    let small = small(c) as usize;
+    let d = x[from - by..from - by + small].to_vec();
+    let to = &mut x[from..from + c.shape.bytes as usize];
+    to.fill(0);
+    frame(c, t, &d, to);
+    x.copy_within(end - by..from - by, end);
+}
+
+/// The film of n bytes, from the smaller one x.
+pub fn whole(c: &Colors, t: &Tables, n: usize, x: &mut Vec<u8>)
+    requires { specs.Good c.now × specs.Fits n c.now × (length x.old ≡ specs.left c.now n) }
+    ensures value { x.new ≡ specs.whole c.now t.now x.old }
+    ensures long { length x.new ≡ n }
+{
+    let frames = c.starts.len();
+    let less = c.shape.bytes as usize - small(c) as usize;
+    let all = x.len();
+    let end = ended(c, frames);
+    x.resize_with_copies(n, 0);
+    x.copy_within(end - less * frames..all, end);
+    for k in 0..frames {
+        moved(c, t, frames - 1 - k, less, x);
+    }
+}

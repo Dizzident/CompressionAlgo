@@ -19,7 +19,8 @@ struct Runner {
     ghost sound: { Sound m },
 }
 
-/// Who drops out after so many 16ths: forward, whoever is so many thousandths behind the best; backward, all but so many of those that lead all forward ones.
+/// Who drops out after so many 16ths: forward, whoever is so many thousandths behind the best; backward, all but so many of those that lead all forward ones, and those that take no more than the last
+/// of these.
 #[derive(Clone, Copy)]
 struct Drops {
     after: usize,
@@ -28,10 +29,12 @@ struct Drops {
 }
 
 const NEVER: u64 = 1000000000000;
+const APART: u64 = 24; // before the end nobody drops out for so few bytes where the data is long: where a piece begins with zeros, 24 against 28 bytes say nothing
 
 fn starts(k: usize, d: &[u8], n: usize) -> Runner {
     let list = k % 5;
     let mut m = last::fresh(n, n, list);
+    m.brief = false; // a second opinion takes too long here
     let mut t = Target::new();
     let front = said(d, 0, list, &[]);
     last::begin(&mut t, &mut m, 0, d.len(), &front);
@@ -46,12 +49,13 @@ fn goes(r: Runner, d: &[u8], to: usize) -> (Runner, u64) {
     }
     let Runner { k, mut m, mut out, mut t, .. } = r;
     let to = if to < 1 { 1 } else { to };
-    for i in out.len()..d.len() {
-        if i % 256 == 0 && i >= to {
+    'goes: for _ in out.len()..d.len() {
+        let i = out.len();
+        if i >= d.len() || i % 256 == 0 && i >= to {
             break;
         }
         last::paced(&mut m, i);
-        last::one(&mut t, &mut m, &mut out, d[i]);
+        last::some(&mut t, &mut m, &mut out, d.len(), d.len(), d);
     }
     if out.len() < d.len() {
         let has = t.c.out.len() as u64;
@@ -78,8 +82,8 @@ fn least(takes: &[u64], a: usize, b: usize) -> (usize, u64)
     (who, has)
 }
 
-/// Who goes on, and who leads. The best forward one always does. From the end to the start has to win by so many thousandths.
-fn judged(takes: &[u64], drop: Drops, by: u64) -> (Vec<u64>, usize)
+/// Who goes on, and who leads. The best forward one always does. At the end, one from the end to the start has to win by so many thousandths; before it, `apart` bytes more or less don't count.
+fn judged(takes: &[u64], drop: Drops, by: u64, apart: u64, end: bool) -> (Vec<u64>, usize)
     ensures { result.1 < 10 }
 {
     let (lead, ahead) = least(takes, 0, 5);
@@ -90,9 +94,15 @@ fn judged(takes: &[u64], drop: Drops, by: u64) -> (Vec<u64>, usize)
     for k in 0..10usize {
         others.push(at64(takes, k));
     }
-    for turn in 0..drop.back {
+    let mut last = 0; // what the last of so many takes
+    for turn in 0..5usize {
         let (who, has) = least(&others, 5, 10);
-        if has == NEVER || has.saturating_mul(1000) > ahead.saturating_mul(1000u64.saturating_sub(by)) {
+        if has == NEVER || has.saturating_mul(1000) > ahead.saturating_mul(1000u64.saturating_sub(by)).saturating_add(apart.saturating_mul(1000)) {
+            break;
+        }
+        if turn < drop.back {
+            last = has;
+        } else if end || drop.back == 0 || has > last.saturating_add(apart) {
             break;
         }
         put64(&mut others, who, NEVER);
@@ -104,7 +114,7 @@ fn judged(takes: &[u64], drop: Drops, by: u64) -> (Vec<u64>, usize)
     }
     for k in 0..5usize {
         let has = at64(takes, k);
-        if k == lead || has != NEVER && has.saturating_mul(1000) <= most.saturating_mul(drop.behind.saturating_add(1000)) {
+        if k == lead || has != NEVER && has.saturating_sub(apart).saturating_mul(1000) <= most.saturating_mul(drop.behind.saturating_add(1000)) {
             put64(&mut left, k, has);
         }
     }
@@ -112,7 +122,7 @@ fn judged(takes: &[u64], drop: Drops, by: u64) -> (Vec<u64>, usize)
 }
 
 /// Lets the ways in `left` code d, or `back` those that go from the end to the start. Who is left with how many bytes, and who leads.
-fn race(d: &[u8], back: &[u8], n: usize, drops: &[Drops], by: u64, left: Vec<u64>, all: bool) -> (Vec<u64>, usize)
+fn race(d: &[u8], back: &[u8], n: usize, drops: &[Drops], by: u64, apart: u64, left: Vec<u64>, all: bool) -> (Vec<u64>, usize)
     ensures { result.1 < 10 }
 {
     let mut left = left;
@@ -136,7 +146,8 @@ fn race(d: &[u8], back: &[u8], n: usize, drops: &[Drops], by: u64, left: Vec<u64
             }
         }
         run = next;
-        let (still, lead) = judged(&takes, drop, if i + 1 == drops.len() { by } else { 0 });
+        let end = i + 1 == drops.len();
+        let (still, lead) = judged(&takes, drop, if end { by } else { 0 }, if end { 0 } else { apart }, end);
         left = still;
         best = lead;
         if !all && remain(&left) < 2 {
@@ -257,7 +268,7 @@ pub fn way(d: &[u8]) -> (usize, bool)
             Drops { after: 4, behind: 50, back: 2 }, Drops { after: 8, behind: 20, back: 1 }, Drops { after: 12, behind: 10, back: 1 },
             Drops { after: 16, behind: 0, back: 1 },
         ];
-        return ended(race(d, &turned(d), n, &drops, 5, left, true), n);
+        return ended(race(d, &turned(d), n, &drops, 5, 0, left, true), n);
     }
     let at = places(d, first, pieces);
     // A quarter of them, then all of them by fours: neighbors tell how long a row is.
@@ -279,12 +290,14 @@ pub fn way(d: &[u8]) -> (usize, bool)
     }
     // Where the data is long, more is at stake: so it takes more to drop out.
     let slow: u64 = if n >= 262144 { 2 } else { 1 };
-    let one = [Drops { after: 8, behind: 30 * slow, back: 1 }, Drops { after: 16, behind: 20 * slow, back: 1 }];
-    let (left, best) = race(&gathered(d, &at, &few, first, false), &gathered(d, &at, &few, first, true), pieces * first / 2, &one, 0, left, false);
+    let stay: usize = if n >= 262144 { 2 } else { 1 };
+    let apart = if n >= 262144 { APART } else { 0 };
+    let one = [Drops { after: 8, behind: 30 * slow, back: stay }, Drops { after: 16, behind: 20 * slow, back: stay }];
+    let (left, best) = race(&gathered(d, &at, &few, first, false), &gathered(d, &at, &few, first, true), pieces * first / 2, &one, 0, apart, left, false);
     if remain(&left) < 2 {
         return ended((left, best), few.len().saturating_mul(first));
     }
     let at = if piece != first { places(d, piece, pieces) } else { at };
     let two = [Drops { after: 8, behind: 10 * slow, back: 1 }, Drops { after: 16, behind: 0, back: 1 }];
-    ended(race(&gathered(d, &at, &even, piece, false), &gathered(d, &at, &even, piece, true), pieces * piece / 2, &two, 5, left, false), pieces * piece)
+    ended(race(&gathered(d, &at, &even, piece, false), &gathered(d, &at, &even, piece, true), pieces * piece / 2, &two, 5, apart, left, false), pieces * piece)
 }

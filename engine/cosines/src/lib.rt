@@ -6,13 +6,14 @@
 
 ghost { use Rattle.scans.specs as scans };
 
+use bands::{band, tables_for, Shape, Way};
 use blocks::join;
+use drawn::Tables;
 use headers::within;
 use lists::{at64, at8};
 use reading::stream;
 use scans::{group, table, write, write_pass, Four, Group, Ink, Lay, Pass, Table};
 use std::mem;
-use squares::band;
 
 /// The first notes on a picture: its kind, in how many passes it was written, or 0, how many groups it has, and how many of them stand in a row.
 #[derive(Clone, Copy)]
@@ -91,11 +92,11 @@ fn sizes(r: &[u8], at: usize) -> Option<(Sizes, usize)>
     ensures inside { specs.Within r.now result }
     ensures good { specs.Sized result }
 {
-    let (first, i) = within(r, at, 0, 174)?;
-    let g = group((first % 7) as usize);
+    let (first, i) = within(r, at, 0, 249)?;
+    let g = group((first % 10) as usize);
     let (groups, i) = within(r, i, 1, most(g.many) as u64)?;
     let (across, i) = within(r, i, 2, 4096)?;
-    Some((Sizes { g, passes: (first / 7) as usize, groups: groups as usize, across: across as usize }, i))
+    Some((Sizes { g, passes: (first / 10) as usize, groups: groups as usize, across: across as usize }, i))
 }
 
 /// How a picture without passes was written, which has so many groups and begins `at` bytes behind the beginning.
@@ -148,9 +149,9 @@ fn pass(r: &[u8], i: usize, n: usize, colors: usize) -> Option<(Pass, usize)>
     Some((Pass { from, to, color, more: of % 2 == 1, back: back as usize, back2: back2 as usize }, i))
 }
 
-/// How a picture in passes was written.
+/// How a picture in passes was written. None of these has four colors.
 fn parts(r: &[u8], i: usize, s: &Sizes, n: usize) -> Option<(Parts, usize)>
-    requires { (i ≤ length r.now) × (0 < s.now.across) × (s.now.g.colors ≤ 3) }
+    requires { (i ≤ length r.now) × (0 < s.now.across) }
     ensures all { specs.parts s.now n (drop i r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
     ensures good { specs.AllFine result }
@@ -158,7 +159,7 @@ fn parts(r: &[u8], i: usize, s: &Sizes, n: usize) -> Option<(Parts, usize)>
     let (cut, i) = within(r, i, 0, 3)?;
     let cut2 = (cut % 2) as usize;
     let cut = (cut / 2) as usize;
-    if s.groups % s.across != 0 || cut >= s.g.wide || cut2 >= s.g.high {
+    if s.g.colors > 3 || s.groups % s.across != 0 || cut >= s.g.wide || cut2 >= s.g.high {
         return None;
     }
     let mut passes = Vec::new();
@@ -241,21 +242,31 @@ fn takes(s: &Sizes, bands: usize) -> u64
     ensures { result ≡ specs.takes s.now bands }
 {
     let down = (rows(s) + bands - 1) / bands;
-    let first = 130 * ((s.across * s.g.wide + 2) * (down * s.g.high + 1));
-    let other = 130 * ((s.across + 2) * (down + 1));
-    (128 * (s.groups * s.g.many) + first + (s.g.colors - 1) * other) as u64
+    let first = 158 * ((s.across * s.g.wide + 2) * (down * s.g.high + 1));
+    let other = 158 * ((s.across + 2) * (down + 1));
+    let firsts = if s.g.colors > 3 { 2 } else { 1 };
+    let others = if s.g.colors > 1 { 2 } else { 0 };
+    (128 * (s.groups * s.g.many) + firsts * first + others * other) as u64
 }
 
 /// The numbers of band b of so many behind those that are there, or false if the stream is damaged.
-fn one_band(input: &[u8], s: &Sizes, bands: usize, b: usize, steps: &[u8], steps2: &[u8], x: &mut Vec<i16>) -> bool
+fn one_band(input: &[u8], s: &Sizes, bands: usize, b: usize, t: &Tables, way: Way, steps: &[u8], steps2: &[u8], x: &mut Vec<i16>) -> bool
     requires { specs.Good s.now × (0 < bands) × (bands ≤ 16) × (b < bands) }
-    ensures { (result, x.new) ≡ specs.one_band input.now s.now bands b steps.now steps2.now x.old }
+    ensures { (result, x.new) ≡ specs.one_band input.now s.now bands b t.now way steps.now steps2.now x.old }
 {
     let down = rows(s);
     let top = down * b / bands;
     let end = down * (b + 1) / bands;
     let until = least(end * s.across, s.groups);
-    band(input, &s.g, s.across, end.saturating_sub(top), until.saturating_sub(top * s.across), steps, steps2, x)
+    let h = Shape { g: s.g, across: s.across, down: end.saturating_sub(top), steps, steps2 };
+    band(input, &h, t, way, until.saturating_sub(top * s.across), x)
+}
+
+/// How the numbers of all bands were packed, which is said with how many there are.
+fn way_of(ways: usize) -> Way
+    ensures { result ≡ specs.way_of ways }
+{
+    Way { coarse: ways % 2 == 1, again: ways / 2 % 2 == 1 }
 }
 
 /// The numbers of a picture that begins behind d. They may take so much room.
@@ -264,17 +275,19 @@ fn numbers(r: &[u8], i: usize, s: &Sizes, q: &Steps, d: &[u8], room: u64) -> Opt
     ensures all { specs.numbers s.now q.now d.now room (drop i r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
 {
-    let (bands, i) = within(r, i, 1, least(rows(s), 16) as u64)?;
-    let bands = bands as usize;
+    let (ways, i) = within(r, i, 4, 4 * least(rows(s), 16) as u64 + 3)?;
+    let bands = (ways / 4) as usize;
+    let way = way_of(ways as usize);
     if takes(s, bands) > room {
         return None;
     }
     let (steps, steps2) = (list(d, q.first), list(d, q.others));
+    let t = tables_for(way);
     let mut x: Vec<i16> = Vec::new();
     let mut i = i;
     for b in 0..bands {
         let (input, j) = stream(r, i)?;
-        if !one_band(&input, s, bands, b, steps, steps2, &mut x) {
+        if !one_band(&input, s, bands, b, &t, way, steps, steps2, &mut x) {
             return None;
         }
         i = j;

@@ -1,0 +1,333 @@
+-- Path 32 of prototype/fast/fast.c: `meshes n l` is where lists of triangles are in n bytes, and what comes after it; `restore ms code far rest n` is the data that they were taken out of.
+
+pub mod Counting
+pub mod Steps
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.corners.types use Edges, Four, Guesses, Mesh, Places, State, Vertex
+pub from Rattle.headers.specs use after, follow, get, told, value, when, within, Within
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- open edges
+
+-- Where nothing is.
+abbrev pub none : ℕ
+none = 4294967295
+
+abbrev pub no_four : Four
+no_four = record { a = none; b = none; c = none; d = none }
+
+abbrev pub no_edges : Edges
+no_edges = record { to = no_four; by = no_four }
+
+unfoldable pub has : Four → ℕ → Bool
+has l x = eqb l.a x || (eqb l.b x || (eqb l.c x || eqb l.d x))
+
+-- The others, if x is one of them.
+unfoldable pub without : Four → ℕ → Four
+without l x =
+    cond (eqb l.a x) (record { a = l.b; b = l.c; c = l.d; d = none })
+      (cond (eqb l.b x) (record { a = l.a; b = l.c; c = l.d; d = none })
+        (cond (eqb l.c x) (record { a = l.a; b = l.b; c = l.d; d = none }) (cond (eqb l.d x) (record { a = l.a; b = l.b; c = l.c; d = none }) l)))
+
+-- x and the newest three.
+unfoldable pub with_one : Four → ℕ → Four
+with_one l x = record { a = x; b = l.a; c = l.b; d = l.c }
+
+-- What is known of a surface: the open edges of each corner, the last triangle and the one before, and the highest number, plus one.
+pub record Surface : Type 0 where
+  pub at : ℕ → Edges
+  pub last : ℕ × ℕ × ℕ
+  pub older : ℕ × ℕ × ℕ
+  pub high : ℕ
+
+abbrev pub fresh : Surface
+fresh = record { at = λ _. no_edges; last = (none, none, none); older = (none, none, none); high = 0 }
+
+abbrev pub put : Surface → ℕ → Edges → Surface
+put p x e = record p { at = λ y. cond (eqb y x) e (p.at y) }
+
+-- The edge from a to b: if there is an open one from b to a, that one is closed, and else this one is open.
+unfoldable pub edge : Surface → ℕ → ℕ → Surface
+edge p a b =
+    let u = p.at a in
+    let v = p.at b in
+    cond (eqb a b) p
+      (cond (has u.by b) (put (put p a (record { to = u.to; by = without u.by b })) b (record { to = without v.to a; by = v.by }))
+        (put (put p a (record { to = with_one u.to b; by = u.by })) b (record { to = v.to; by = with_one v.by a })))
+
+abbrev pub larger : ℕ → ℕ → ℕ
+larger a b = cond (ltb a b) b a
+
+unfoldable pub learn : Surface → ℕ → ℕ → ℕ → Surface
+learn p a b c =
+    let q = edge (edge (edge p a b) b c) c a in
+    record q { last = (a, b, c); older = p.last; high = larger (larger (larger p.high (a + 1)) (b + 1)) (c + 1) }
+
+-- Whether these are 0, 1 and 2, with which a surface begins.
+unfoldable pub first : ℕ → ℕ → ℕ → Bool
+first a b c = ltb a 3 && (ltb b 3 && (ltb c 3 && (not (eqb a b) && (not (eqb b c) && not (eqb c a)))))
+
+-- What is known after a triangle.
+unfoldable pub onward : Surface → ℕ × ℕ × ℕ → Surface
+onward p t = learn (cond (first t.0 t.1 t.2 && ltb 3 p.high) fresh p) t.0 t.1 t.2
+
+-- ---- guesses
+
+unfoldable pub among : List ℕ → ℕ → Bool
+among [] x = false
+among (y ∷ g) x = eqb y x || among g x
+
+-- One guess more, if it can be right, isn't one of the corners a and b, which the triangle has already, and isn't there yet.
+unfoldable pub add : (cap a b : ℕ) → List ℕ → ℕ → List ℕ
+add cap a b g x = cond (leb x cap && (not (eqb x a) && (not (eqb x b) && (ltb (length g) 32 && not (among g x))))) (g ++ [ x ]) g
+
+unfoldable pub adds : (cap a b : ℕ) → List ℕ → List ℕ → List ℕ
+adds cap a b g [] = g
+adds cap a b g (x ∷ xs) = adds cap a b (add cap a b g x) xs
+
+abbrev pub if_so : Bool → List ℕ → List ℕ
+if_so b l = cond b l []
+
+-- Those that close both edges.
+abbrev pub closing : Four → Four → List ℕ
+closing u v = ((if_so (has v u.a) [ u.a ] ++ if_so (has v u.b) [ u.b ]) ++ if_so (has v u.c) [ u.c ]) ++ if_so (has v u.d) [ u.d ]
+
+abbrev pub by_turns : Four → Four → List ℕ
+by_turns u v = [ u.a, v.a, u.b, v.b, u.c, v.c, u.d, v.d ]
+
+-- The corners along the border from the last triangle.
+abbrev pub border : Surface → List ℕ
+border p =
+    let x = p.at p.last.0 in
+    let y = p.at p.last.1 in
+    let z = p.at p.last.2 in
+    if_so (not (eqb p.last.0 none)) [ z.to.a, z.by.a, y.to.a, y.by.a, x.to.a, x.by.a, z.to.b, z.by.b, y.to.b, y.by.b, x.to.b, x.by.b ]
+
+-- All that may become a guess for corner k of a triangle that has a and b already.
+abbrev pub offers : Surface → (k a b : ℕ) → List ℕ
+offers p k a b =
+    let u = (p.at a).by in
+    let near : List ℕ = ([ p.high ] ++ if_so (eqb k 1) [ u.a, u.b, u.c, u.d ]) ++ if_so (eqb k 2) (closing (p.at a).to (p.at b).by ++ by_turns (p.at a).to (p.at b).by) in
+    ((near ++ [ p.last.2, p.last.1, p.last.0 ]) ++ if_so (eqb k 0) [ p.older.2, p.older.1, p.older.0 ]) ++ border p
+
+unfoldable pub guesses : Surface → (cap k a b : ℕ) → List ℕ
+guesses p cap k a b = adds cap a b [] (offers p k a b)
+
+-- ---- one number
+
+-- How far x is below the highest number, and which number is so far below it. Numbers of two bytes go round at 65536.
+unfoldable pub across : (high wide x : ℕ) → ℕ
+across high wide x = (high + 4294967295 - x) % cond (eqb wide 2) 65536 4294967296
+
+unfoldable pub each_across : (high wide : ℕ) → List ℕ → List ℕ
+each_across high wide [] = []
+each_across high wide (x ∷ g) = across high wide x ∷ each_across high wide g
+
+-- How many are at most d.
+unfoldable pub upto : ℕ → List ℕ → ℕ
+upto d [] = 0
+upto d (x ∷ l) = cond (leb x d) 1 0 + upto d l
+
+-- How many of those in `by` were left out in counting to c: those up to c, and those that come within reach by going on for each of them, and so on.
+unfoldable pub settle : ℕ → ℕ → ℕ → List ℕ → ℕ
+settle zero c was by = was
+settle (suc k) c was by = let more = upto ((c + was) % 4294967296) by in cond (leb more was) more (settle k c more by)
+
+unfoldable pub counted : (high wide c : ℕ) → List ℕ → ℕ
+counted high wide c by = across high wide ((c + settle 40 c 0 by) % 4294967296)
+
+-- The number for which c stands.
+unfoldable pub value_of : List ℕ → (high wide c : ℕ) → ℕ
+value_of g high wide c = cond (ltb c (length g)) (get g c) (counted high wide (c - length g) (each_across high wide g))
+
+-- The next number of `code`, which may have further bytes in `far`, and what is left of both.
+unfoldable pub next : List ℕ → List ℕ → Option (ℕ × List ℕ × List ℕ)
+next code far =
+    let c = get code 0 in
+    let low = get far 0 + get far 1 * 256 in
+    cond (ltb c 192) (Some (c, drop 1 code, far))
+      (cond (ltb (length far) 2 || eqb c 255 && ltb (length far) 4) None
+        (cond (ltb c 255) (Some ((low + (c - 192) * 65536 + 192) % 4294967296, drop 1 code, drop 2 far))
+          (Some ((low + (get far 2 + get far 3 * 256) * 65536 + 192) % 4294967296, drop 1 code, drop 4 far))))
+
+-- ---- triangles
+
+-- The highest guess that can be right.
+unfoldable pub cap : Mesh → ℕ
+cap m = cond (eqb m.wide 2 && ltb 65535 m.size) 65535 m.size
+
+abbrev pub with_number : Surface → Mesh → (k a b : ℕ) → ℕ × List ℕ × List ℕ → Option (ℕ × List ℕ × List ℕ)
+with_number p m k a b c = let v = value_of (guesses p (cap m) k a b) p.high m.wide c.0 in cond (ltb v m.size) (Some (v, c.1, c.2)) None
+
+-- Corner k of a triangle that has a and b already.
+unfoldable pub corner : Surface → Mesh → (k a b : ℕ) → List ℕ → List ℕ → Option (ℕ × List ℕ × List ℕ)
+corner p m k a b code far = follow (next code far) (with_number p m k a b)
+
+unfoldable pub bytes_of : ℕ → ℕ → List ℕ
+bytes_of wide v = [ v % 256, v / 256 % 256 ] ++ cond (eqb wide 2) [] [ v / 65536 % 256, v / 16777216 ]
+
+-- What there is of the data, and what is left of all else.
+pub record Made : Type 0 where
+  pub code : List ℕ
+  pub far : List ℕ
+  pub rest : List ℕ
+  pub out : List ℕ
+
+abbrev pub gap_of : Mesh → ℕ → ℕ
+gap_of m k = cond (eqb k 0) 0 m.gap
+
+abbrev pub drawn : Mesh → ℕ → ℕ × ℕ × ℕ → List ℕ → List ℕ → List ℕ
+drawn m k t rest out = (((out ++ bytes_of m.wide t.0) ++ bytes_of m.wide t.1) ++ bytes_of m.wide t.2) ++ take (gap_of m k) rest
+
+abbrev pub Rest_of : Type 0
+Rest_of = Surface → List ℕ → List ℕ → List ℕ → List ℕ → Option Made
+
+abbrev pub with_c : Rest_of → Surface → Mesh → ℕ → List ℕ → List ℕ → (a b : ℕ) → ℕ × List ℕ × List ℕ → Option Made
+with_c more p m k rest out a b c = more (onward p (a, b, c.0)) c.1 c.2 (drop (gap_of m k) rest) (drawn m k (a, b, c.0) rest out)
+
+abbrev pub with_b : Rest_of → Surface → Mesh → ℕ → List ℕ → List ℕ → ℕ → ℕ × List ℕ × List ℕ → Option Made
+with_b more p m k rest out a b = follow (corner p m 2 a b.0 b.1 b.2) (with_c more p m k rest out a b.0)
+
+abbrev pub with_a : Rest_of → Surface → Mesh → ℕ → List ℕ → List ℕ → ℕ × List ℕ × List ℕ → Option Made
+with_a more p m k rest out a = follow (corner p m 1 a.0 none a.1 a.2) (with_b more p m k rest out a.0)
+
+-- So many triangles, with what lies between them: behind the last one there is no gap.
+unfoldable pub triangles : Mesh → ℕ → Rest_of
+triangles m zero p code far rest out = Some (record { code = code; far = far; rest = rest; out = out })
+triangles m (suc k) p code far rest out = follow (corner p m 0 none none code far) (with_a (triangles m k) p m k rest out)
+
+-- Where a mesh ends.
+unfoldable pub end : Mesh → ℕ
+end m = m.at + (m.count - 1) * (3 * m.wide + m.gap) + 3 * m.wide
+
+unfoldable pub woven : List Mesh → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+woven [] from code far rest out = Some (out ++ rest)
+woven (m ∷ ms) from code far rest out =
+    follow (triangles m m.count fresh code far (drop (m.at - from) rest) (out ++ take (m.at - from) rest)) (λ x. woven ms (end m) x.code x.far x.rest x.out)
+
+-- The data has n bytes, or nobody wrote this.
+unfoldable pub restore : List Mesh → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ)
+restore ms code far rest n = follow (woven ms 0 code far rest []) (λ d. when (eqb (length d) n) (Some d))
+
+-- ---- where they are
+
+unfoldable pub sound : Mesh → ℕ → Bool
+sound m n = (eqb m.wide 2 || eqb m.wide 4) && (leb m.gap 4 && (leb 1 m.count && (leb m.size (3 * m.count) && leb (end m) n)))
+
+abbrev pub Got : Type 0 → Type 0
+Got A = Option (A × List ℕ)
+
+abbrev pub mesh_of : (from more count size form : ℕ) → Mesh
+mesh_of from more count size form = record { at = from + more; count = count; size = size; wide = form / 8 * 2; gap = form % 8 }
+
+abbrev pub with_form : (n from more count size : ℕ) → ℕ × List ℕ → Got Mesh
+with_form n from more count size form = when (sound (mesh_of from more count size form.0) n) (Some (mesh_of from more count size form.0, form.1))
+
+abbrev pub with_size : (n from more count : ℕ) → ℕ × List ℕ → Got Mesh
+with_size n from more count size = follow (within 0 23 size.1) (with_form n from more count size.0)
+
+abbrev pub with_count : (n from more : ℕ) → ℕ × List ℕ → Got Mesh
+with_count n from more count = follow (within 1 4294967295 count.1) (with_size n from more count.0)
+
+abbrev pub with_more : (n from : ℕ) → ℕ × List ℕ → Got Mesh
+with_more n from more = follow (within 1 n more.1) (with_count n from more.0)
+
+-- One of them, behind the one that ends at `from`.
+unfoldable pub one : (n from : ℕ) → List ℕ → Got Mesh
+one n from l = follow (within 0 (n - from) l) (with_more n from)
+
+unfoldable pub more_meshes : (left n from : ℕ) → List Mesh → List ℕ → Got (List Mesh)
+more_meshes zero n from all l = Some (all, l)
+more_meshes (suc left) n from all l = follow (one n from l) (λ m. more_meshes left n (end m.0) (all ++ [ m.0 ]) m.1)
+
+unfoldable pub meshes : ℕ → List ℕ → Got (List Mesh)
+meshes n l = follow (within 1 4096 l) (λ many. more_meshes many.0 n 0 [] many.1)
+
+-- How much all of them have together: corners, the bytes of these, and the largest size.
+unfoldable pub corners : List Mesh → ℕ
+corners [] = 0
+corners (m ∷ ms) = 3 * m.count + corners ms
+
+unfoldable pub taken : List Mesh → ℕ
+taken [] = 0
+taken (m ∷ ms) = 3 * m.count * m.wide + taken ms
+
+unfoldable pub most_from : ℕ → List Mesh → ℕ
+most_from x [] = x
+most_from x (m ∷ ms) = most_from (larger x m.size) ms
+
+abbrev pub most : List Mesh → ℕ
+most = most_from 0
+
+-- ---- for the contracts
+
+abbrev pub nobody : Vertex
+nobody = record { when = 0; edges = no_edges }
+
+abbrev pub seen : ℕ → Vertex → Edges
+seen now v = cond (eqb v.when now) v.edges no_edges
+
+-- What the state says of the surface.
+abbrev pub shown : State → Surface
+shown s = record { at = λ x. seen s.now (get_or s.v x nobody); last = s.last; older = s.older; high = s.high }
+
+-- Nothing is from a later surface.
+abbrev pub Fine : State → Type 0
+Fine s = (x : ℕ) → (get_or s.v x nobody).when ≤ s.now
+
+abbrev pub kept : Guesses → List ℕ
+kept f = take f.n f.g
+
+-- Behind the guesses there is nothing.
+abbrev pub Padded : Guesses → Type 0
+Padded f = (f.n ≤ 32) × (length f.g ≡ 32) × (drop f.n f.g ≡ replicate (32 - f.n) none)
+
+abbrev pub both : List ℕ → List ℕ → Option (ℕ × ℕ × ℕ) → Option (ℕ × List ℕ × List ℕ)
+both code far None = None
+both code far (Some x) = Some (x.0, drop x.1 code, drop x.2 far)
+
+abbrev pub Inside : ℕ → ℕ → Option (ℕ × ℕ × ℕ) → Type 0
+Inside i j None = ⊤
+Inside i j (Some x) = (x.1 ≤ i) × (x.2 ≤ j)
+
+abbrev pub Below : ℕ → Option (ℕ × ℕ × ℕ) → Type 0
+Below size None = ⊤
+Below size (Some x) = x.0 < size
+
+abbrev pub made : List ℕ → List ℕ → List ℕ → List ℕ → Option Places → Option Made
+made code far rest out None = None
+made code far rest out (Some p) = Some (record { code = drop p.i code; far = drop p.j far; rest = drop p.k rest; out = out })
+
+abbrev pub All_inside : ℕ → ℕ → ℕ → Option Places → Type 0
+All_inside i j k None = ⊤
+All_inside i j k (Some p) = (p.i ≤ i) × (p.j ≤ j) × (p.k ≤ k)
+
+-- A mesh whose places are numbers that a machine can hold. And its size too, with one number left that says that there is none.
+abbrev pub Small : Mesh → Type 0
+Small m = (m.at ≤ 1073741824) × (m.count ≤ 1073741824) × (m.wide ≤ 4) × (m.gap ≤ 7)
+
+abbrev pub Fit : Mesh → Type 0
+Fit m = Small m × (m.size < 4294967295)
+
+abbrev pub All_small : List Mesh → Type 0
+All_small [] = ⊤
+All_small (m ∷ ms) = Fit m × All_small ms
+
+abbrev pub Each : ℕ → List Mesh → Type 0
+Each most [] = ⊤
+Each most (m ∷ ms) = Small m × (m.size ≤ most) × Each most ms
+
+abbrev pub Is_sound : ℕ → Option (Mesh × ℕ) → Type 0
+Is_sound n None = ⊤
+Is_sound n (Some got) = Fit got.0 × (end got.0 ≤ n)
+
+abbrev pub All_sound : Option (List Mesh × ℕ) → Type 0
+All_sound None = ⊤
+All_sound (Some got) = All_small got.0 × (length got.0 ≤ 4096)

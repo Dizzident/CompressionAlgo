@@ -4,10 +4,11 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.choices.specs use Place, Read, Tree, bind, done, ended as ended_so, over, start, walk
 from Rattle.choices.specs.Writing use Path, there-and-back, written
 from Rattle.coder64.specs use FULL
-use Rattle.lzw.specs as lzw
-from Rattle.lzw.specs.Roomy use pack-more
+use Rattle.lzw.specs.Noted as lzw
+from Rattle.lzw.specs.Roomy use packed-more
+from Rattle.lzw.types use noted-Noted as Noted
 from Rattle.opened.specs use
-    Both, Front, all_of_them, bad, between, bits_of, charged, counts, ended, fresh, laid, last_rest, longer, made_by, marking, no_lzw, none, noting, of_lzw, packed, ran, restore, room_for, texted, total, whole, with_lzw, with_stream
+    Both, Front, all_of_them, bad, between, bits_of, by_habits, charged, counts, ended, fresh, laid, last_rest, longer, loose, made_by, marking, no_lzw, none, noting, of_lzw, packed, ran, restore, room_for, texted, total, whole, with_lzw, with_stream
 from Rattle.opened.specs.Marks use came
 from Rattle.opened.specs.Asking use Went, all-is, asks, asks_deflate, asks_deflated, asks_kind, asks_lzw, asks_mode, asks_next, asks_packed, asks_text, both
 from Rattle.opened.specs.Pieces use leads-no, leads-yes, not-below, or-no, part-is, there
@@ -15,6 +16,7 @@ from Rattle.opened.types use Cuts, Now, Parts
 use Rattle.prefix.specs as prefix
 use Rattle.streams.specs as streams
 from Rattle.streams.specs.Reaching use Leads, leads-bind, leads-climb, leads-done, leads-flag, leads-if, leads-is, leads-number
+from Rattle.streams.specs.Saying use ByFits, cost_of_notes, habits-said
 from Rattle.streams.specs.Theorems use leads-stream, packer-between
 from Rattle.streams.specs.Tokens use Bytes
 from Rattle.streams.specs.Writing use Part, PartsFit, empty, stream_of, wrote_all
@@ -30,10 +32,10 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 -- ---- what the data is made of
 
 -- A stream of deflate: its text, its blocks, what is in the bits that its last byte has left, and which packer foretells it. Or one of LZW: its symbols, how many codes stand between two
--- fresh starts, how long its blocks are, whether there is a byte more, and its bytes.
+-- fresh starts, how long its blocks are, whether there is a byte more, what else its writer did, and its bytes.
 pub data Stream : Type 0 where
   zipped : List ℕ → List Part → ℕ → ℕ → Stream
-  coded : List ℕ → ℕ → ℕ → Bool → List ℕ → Stream
+  coded : List ℕ → ℕ → ℕ → Bool → Option Noted → List ℕ → Stream
 
 -- What stands in front of a stream, and the stream.
 pub record Stretch : Type 0 where
@@ -42,31 +44,41 @@ pub record Stretch : Type 0 where
 
 abbrev pub bytes_of : Stream → List ℕ
 bytes_of (zipped t parts v mode) = stream_of t parts v
-bytes_of (coded s every block spare x) = x
+bytes_of (coded s every block spare by x) = x
 
 abbrev pub text_of : Stream → List ℕ
 text_of (zipped t parts v mode) = t
-text_of (coded s every block spare x) = []
+text_of (coded s every block spare by x) = []
 
 abbrev pub symbols_of : Stream → List ℕ
 symbols_of (zipped t parts v mode) = []
-symbols_of (coded s every block spare x) = s
+symbols_of (coded s every block spare by x) = s
 
 abbrev pub mode_of : Stream → ℕ
 mode_of (zipped t parts v mode) = mode
-mode_of (coded s every block spare x) = 0
+mode_of (coded s every block spare by x) = 0
 
--- What a stream has to be behind `before`. One of LZW is what the packer in `lzw` makes of its symbols, whose width is in the byte in front of it, as in GIF.
+-- What the notes on a stream take while it is packed again.
+abbrev pub cost_of : Stream → ℕ
+cost_of (zipped t parts v mode) = 0
+cost_of (coded s every block spare by x) = cost_of_notes by
+
+-- What a stream has to be behind `before`. One of LZW is what the packer in `lzw` makes of its symbols, whose width is in the byte in front of it, as in GIF, and of what is noted.
 abbrev pub Fits : List ℕ → Stream → Type 0
 Fits before (zipped t parts v mode) =
     Bytes t × (length t ≤ 4294967296) × PartsFit t 0 parts × (v < 2 ^ prefix.spare (wrote_all t 0 empty parts)) × (48 ≤ length (stream_of t parts v)) × (length parts ≤ 1099511627776) × (1 ≤ mode) × (mode ≤ 13)
-Fits before (coded s every block spare x) =
+Fits before (coded s every block spare by x) =
     (length s < 9223372036854775808) × (every < 9223372036854775808) × (1 ≤ block) × (block ≤ 255) × (2 ≤ bits_of before) × (bits_of before ≤ 8) × (16 ≤ length x)
-      × (lzw.pack s (bits_of before) every block spare (length x) ≡ Some x)
+      × (lzw.packed s (bits_of before) every block spare by (length x) ≡ Some x) × ByFits (length s) by × (loose by ≡ true → block ≤ 254)
 
 abbrev pub AllFit : List ℕ → List Stretch → Type 0
 AllFit before [] = ⊤
 AllFit before (x ∷ xs) = Fits (before ++ x.gap) x.stream × AllFit ((before ++ x.gap) ++ bytes_of x.stream) xs
+
+-- That there is room for the notes on each stream.
+abbrev pub Paid : ℕ → List Stretch → Type 0
+Paid room [] = ⊤
+Paid room (x ∷ xs) = (cost_of x.stream ≤ room) × Paid room xs
 
 -- The data, and what it falls into.
 abbrev pub joined : List Stretch → List ℕ → List ℕ
@@ -128,33 +140,21 @@ pub mode-said : (last v : ℕ) (m : Notes) → v < 16 → (m' : Notes) × Leads 
 unfolding streams.mode
 mode-said last v m lt =
     let a = leads-flag 11 m false in
-    let b = leads-climb 2132 4 4 (16 + v) a.0 (let e : (16 + v) / 2 ^ 4 ≡ 1 = omega lt in e) in
+    let b = leads-climb 2324 4 4 (16 + v) a.0 (let e : (16 + v) / 2 ^ 4 ≡ 1 = omega lt in e) in
     (b.0,
      leads-bind (streams.flag 11 m) _ (false, a.0) _ a.1
-       (leads-bind (streams.climb 2132 4 4 a.0) _ (16 + v, b.0) _ b.1 (leads-is {A = ℕ × Notes} (((16 + v) % 16, b.0)) (v, b.0) (ap (λ v. (v, b.0)) (let e : (16 + v) % 16 ≡ v = omega lt in e)))))
-
-habits-said : (h : Habits) (m : Notes) → h.size < 9223372036854775808 → h.every < 9223372036854775808 → h.less < 9223372036854775808 → (m' : Notes) × Leads (streams.habits m) (h, m')
-unfolding streams.habits
-habits-said h m p q r =
-    let a = leads-number 6 h.size m p in
-    let b = leads-number 7 h.every a.0 q in
-    let c = leads-number 7 h.less b.0 r in
-    let d = leads-flag 12 c.0 h.spare in
-    (d.0,
-     leads-bind (streams.number 6 m) _ (h.size, a.0) _ a.1
-       (leads-bind (streams.number 7 a.0) _ (h.every, b.0) _ b.1
-         (leads-bind (streams.number 7 b.0) _ (h.less, c.0) _ c.1 (leads-bind (streams.flag 12 c.0) _ (h.spare, d.0) _ d.1 (leads-done {A = Habits × Notes} (h, d.0))))))
+       (leads-bind (streams.climb 2324 4 4 a.0) _ (16 + v, b.0) _ b.1 (leads-is {A = ℕ × Notes} (((16 + v) % 16, b.0)) (v, b.0) (ap (λ v. (v, b.0)) (let e : (16 + v) % 16 ≡ v = omega lt in e)))))
 
 -- ---- one stream
 
 -- What holds of the state w' after the stretch x, if it was w before.
 abbrev pub After : Stretch → Now → Now → Type 0
 After x w w' =
-    (w'.out ≡ (w.out ++ x.gap) ++ bytes_of x.stream) × (w'.a ≡ w.a + length x.gap) × (w'.b ≡ w.b + length (text_of x.stream)) × (w'.c ≡ w.c + length (symbols_of x.stream)) × (w'.fine ≡ true)
+    (w'.out ≡ (w.out ++ x.gap) ++ bytes_of x.stream) × (w'.a ≡ w.a + length x.gap) × (w'.b ≡ w.b + length (text_of x.stream)) × (w'.c ≡ w.c + length (symbols_of x.stream)) × (w'.fine ≡ true) × (w'.room ≡ w.room)
 
 -- The same behind its gap.
 abbrev Behind : Stream → Now → Now → Type 0
-Behind x u w' = (w'.out ≡ u.out ++ bytes_of x) × (w'.a ≡ u.a) × (w'.b ≡ u.b + length (text_of x)) × (w'.c ≡ u.c + length (symbols_of x)) × (w'.fine ≡ true)
+Behind x u w' = (w'.out ≡ u.out ++ bytes_of x) × (w'.a ≡ u.a) × (w'.b ≡ u.b + length (text_of x)) × (w'.c ≡ u.c + length (symbols_of x)) × (w'.fine ≡ true) × (w'.room ≡ u.room)
 
 -- The bytes of a whole stream, from its text.
 packed-said : (t : List ℕ) (blocks : List Part) (v : ℕ) (rest : List ℕ) (n : ℕ) (w : Now) → Bytes t → length t ≤ 4294967296 → PartsFit t 0 blocks → v < 2 ^ prefix.spare (wrote_all t 0 empty blocks) →
@@ -197,25 +197,27 @@ zipped-said t blocks v mode b r parts n f u h fine last on texts long fits =
     let known : (not u.fine || ltb 13 u.last) ≡ false = or-no _ _ (ap not fine) (not-below u.last 13 (omega (last, h.7))) in
     let zip : eqb u.last 0 ≡ false = (eqb-eq-false_iff u.last 0).1 (λ e. omega (e, last, h.6)) in
     let all = whole-said (noting u one.0) h (omega fits) (omega fits) refl long in
-    (all.0, leads-no _ known (leads-no _ zip (leads-bind (streams.number 5 u.notes) _ (length t, one.0) _ one.1 all.1)), (all.2.0, all.2.1, all.2.2, all.2.3, all.2.4 ∙ fine))
+    (all.0, leads-no _ known (leads-no _ zip (leads-bind (streams.number 5 u.notes) _ (length t, one.0) _ one.1 all.1)), (all.2.0, all.2.1, all.2.2, all.2.3, all.2.4 ∙ fine, all.2.5))
   where
     whole-said : (w : Now) → Fits w.out (zipped t blocks v mode) → length w.out ≤ n → length (stream_of t blocks v) ≤ n - length w.out → w.last ≡ w.last → length b ≡ w.b →
         (w' : Now) × Leads (asks_deflated parts false (length t) n false f w) (f, w')
-          × ((w'.out ≡ w.out ++ stream_of t blocks v) × (w'.a ≡ w.a) × (w'.b ≡ w.b + length t) × (w'.c ≡ w.c + 0) × (w'.fine ≡ w.fine))
+          × ((w'.out ≡ w.out ++ stream_of t blocks v) × (w'.a ≡ w.a) × (w'.b ≡ w.b + length t) × (w'.c ≡ w.c + 0) × (w'.fine ≡ w.fine) × (w'.room ≡ w.room))
     whole-said w h within room _ long =
         let c = charged w 0 in
         let p = packed-said t blocks v parts.rest n c h.0 h.1 h.2 h.3 h.4 h.5 within room in
         let made = longer (noting c p.0) (stream_of t blocks v) in
-        (texted made (w.b + length t), text-said t (stream_of t blocks v) b r parts n f c made on texts long p.1, (refl, refl, refl, omega, refl))
+        (texted made (w.b + length t), text-said t (stream_of t blocks v) b r parts n f c made on texts long p.1, (refl, refl, refl, omega, refl, omega))
 
 -- The bytes of a stream of LZW, whatever else is noted.
-pub coded-goes : (s : List ℕ) (every block : ℕ) (spare : Bool) (x : List ℕ) (c r : List ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (u : Now) →
-    Fits u.out (coded s every block spare x) → u.fine ≡ true → u.last ≡ 0 → parts.symbols ≡ c ++ (s ++ r) → length c ≡ u.c → length u.out + length x ≤ n →
+pub coded-goes : (s : List ℕ) (every block : ℕ) (spare : Bool) (by : Option Noted) (x : List ℕ) (c r : List ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (u : Now) →
+    Fits u.out (coded s every block spare by x) → u.fine ≡ true → u.last ≡ 0 → parts.symbols ≡ c ++ (s ++ r) → length c ≡ u.c → length u.out + length x ≤ n → cost_of_notes by ≤ u.room →
     (m : Notes) × ((f : Place) → Leads (asks_kind parts more n noted f u) (f, with_lzw (u.c + length s) (Some x) (noting u m))) × (cond (ltb (length x) 16) false u.fine ≡ true)
-coded-goes s every block spare x c r parts more n noted u h fine last symbols long fits =
+coded-goes s every block spare by x c r parts more n noted u h fine last symbols long fits paid =
     let less = 255 - block in
-    let habits : Habits = record { size = length s; every = every; less = less; spare = spare } in
-    let one = habits-said habits u.notes h.0 h.1 (omega h.2) in
+    let habits : Habits = record { size = length s; every = every; less = less; spare = spare; by = by } in
+    let left = length parts.symbols - u.c in
+    let many : length parts.symbols ≡ length c + (length s + length r) = ap length symbols ∙ length-append c (s ++ r) ∙ ap (λ k. length c + k) (length-append s r) in
+    let one = habits-said (length s) every less spare by left u.room u.notes h.0 h.1 (omega h.2) (omega (many, long)) h.8 paid in
     let w = noting u one.0 in
     let known : (not u.fine || ltb 13 u.last) ≡ false = or-no _ _ (ap not fine) (not-below u.last 13 (omega last)) in
     let lzw' : eqb u.last 0 ≡ true = ap (λ k. eqb k 0) last in
@@ -227,20 +229,20 @@ coded-goes s every block spare x c r parts more n noted u h fine last symbols lo
           or-no _ _ (not-below 2 _ h.4)
             (or-no _ _ (not-below _ 8 h.5)
               (or-no _ _ (not-below (length u.out) n (omega fits))
-                (three _ _ _ tests (not-below (less % 4294967296) 254 (omega (small, h.2)))))) in
-    let pack : lzw.pack (drop u.c (take (u.c + length s) parts.symbols)) (bits_of u.out) every (255 - less % 4294967296) spare (n - length u.out) ≡ Some x =
-          ap (λ t. lzw.pack t (bits_of u.out) every (255 - less % 4294967296) spare (n - length u.out)) these
-            ∙ ap (λ k. lzw.pack s (bits_of u.out) every k spare (n - length u.out)) back
-            ∙ pack-more s (bits_of u.out) every block spare (length x) (n - length u.out) x (omega fits) h.7 in
+                (three _ _ _ tests (or-no _ _ (not-below (less % 4294967296) 254 (omega (small, h.2))) (shorter _ (loose by) (λ l. (eqb-eq-false_iff (less % 4294967296) 0).1 (λ e. omega (e, small, h.9 l)))))))) in
+    let pack : lzw.packed (drop u.c (take (u.c + length s) parts.symbols)) (bits_of u.out) every (255 - less % 4294967296) spare by (n - length u.out) ≡ Some x =
+          ap (λ t. lzw.packed t (bits_of u.out) every (255 - less % 4294967296) spare by (n - length u.out)) these
+            ∙ ap (λ k. lzw.packed s (bits_of u.out) every k spare by (n - length u.out)) back
+            ∙ packed-more s (bits_of u.out) every block spare by (length x) (n - length u.out) x (omega fits) h.7 in
     let made : Now = with_lzw (u.c + length s) (Some x) w in
     let is : of_lzw parts.symbols habits n w ≡ made =
-          unfold of_lzw in ap (λ b. cond b (bad w) (with_lzw (u.c + length s) (lzw.pack (drop u.c (take (u.c + length s) parts.symbols)) (bits_of u.out) every (255 - less % 4294967296) spare (n - length u.out)) w)) no
+          unfold of_lzw in ap (λ b. cond b (bad w) (with_lzw (u.c + length s) (lzw.packed (drop u.c (take (u.c + length s) parts.symbols)) (bits_of u.out) every (255 - less % 4294967296) spare by (n - length u.out)) w)) no
             ∙ ap (λ o. with_lzw (u.c + length s) o w) pack in
     ( one.0
     , (λ f.
         leads-no _ known
           (leads-yes _ lzw'
-            (leads-bind (streams.habits u.notes) (λ (h : Habits × Notes). done (f, of_lzw parts.symbols h.0 n (noting u h.1))) (habits, one.0) (f, made) one.1
+            (leads-bind (streams.habits left u.room u.notes) (λ (h : Option Habits × Notes). done (f, by_habits parts.symbols h.0 n (noting u h.1))) (Some habits, one.0) (f, made) one.1
               (leads-is {A = Went} (f, of_lzw parts.symbols habits n w) (f, made) (ap (λ w. (f, w)) is)))))
     , ap (λ b. cond b false u.fine) (not-below 16 (length x) h.6) ∙ fine )
   where
@@ -248,28 +250,32 @@ coded-goes s every block spare x c r parts more n noted u h fine last symbols lo
     three false false c e q = q
     three false true c e q = e
     three true b c e q = e
+    shorter : (a b : Bool) → (b ≡ true → a ≡ false) → a && b ≡ false
+    shorter true true h = h refl
+    shorter true false h = refl
+    shorter false b h = refl
 
-coded-said : (s : List ℕ) (every block : ℕ) (spare : Bool) (x : List ℕ) (c r : List ℕ) (parts : Parts) (n : ℕ) (f : Place) (u : Now) →
-    Fits u.out (coded s every block spare x) → u.fine ≡ true → u.last ≡ 0 → parts.symbols ≡ c ++ (s ++ r) → length c ≡ u.c → length u.out + length x ≤ n →
-    (w' : Now) × Leads (asks_kind parts false n false f u) (f, w') × Behind (coded s every block spare x) u w'
-coded-said s every block spare x c r parts n f u h fine last symbols long fits =
-    let i = coded-goes s every block spare x c r parts false n false u h fine last symbols long fits in (with_lzw (u.c + length s) (Some x) (noting u i.0), i.1 f, (refl, refl, omega, refl, i.2))
+coded-said : (s : List ℕ) (every block : ℕ) (spare : Bool) (by : Option Noted) (x : List ℕ) (c r : List ℕ) (parts : Parts) (n : ℕ) (f : Place) (u : Now) →
+    Fits u.out (coded s every block spare by x) → u.fine ≡ true → u.last ≡ 0 → parts.symbols ≡ c ++ (s ++ r) → length c ≡ u.c → length u.out + length x ≤ n → cost_of_notes by ≤ u.room →
+    (w' : Now) × Leads (asks_kind parts false n false f u) (f, w') × Behind (coded s every block spare by x) u w'
+coded-said s every block spare by x c r parts n f u h fine last symbols long fits paid =
+    let i = coded-goes s every block spare by x c r parts false n false u h fine last symbols long fits paid in (with_lzw (u.c + length s) (Some x) (noting u i.0), i.1 f, (refl, refl, omega, refl, i.2, refl))
 
 kind-said : (y : Stream) (b c t s : List ℕ) (parts : Parts) (n : ℕ) (f : Place) (k : Now) → Fits k.out y → k.fine ≡ true → k.last ≡ mode_of y → over f ≡ false →
-    parts.texts ≡ b ++ (text_of y ++ t) → length b ≡ k.b → parts.symbols ≡ c ++ (symbols_of y ++ s) → length c ≡ k.c → length k.out + length (bytes_of y) ≤ n →
+    parts.texts ≡ b ++ (text_of y ++ t) → length b ≡ k.b → parts.symbols ≡ c ++ (symbols_of y ++ s) → length c ≡ k.c → length k.out + length (bytes_of y) ≤ n → cost_of y ≤ k.room →
     (w' : Now) × Leads (asks_kind parts false n false f k) (f, w') × Behind y k w'
-kind-said (zipped x blocks v mode) b c t s parts n f k h fine last on texts lb symbols lc fits = zipped-said x blocks v mode b t parts n f k h fine last on texts lb fits
-kind-said (coded x every block spare z) b c t s parts n f k h fine last on texts lb symbols lc fits = coded-said x every block spare z c s parts n f k h fine last symbols lc fits
+kind-said (zipped x blocks v mode) b c t s parts n f k h fine last on texts lb symbols lc fits paid = zipped-said x blocks v mode b t parts n f k h fine last on texts lb fits
+kind-said (coded x every block spare by z) b c t s parts n f k h fine last on texts lb symbols lc fits paid = coded-said x every block spare by z c s parts n f k h fine last symbols lc fits paid
 
 mode-small : (l : List ℕ) (x : Stream) → Fits l x → mode_of x < 16
 mode-small l (zipped t blocks v mode) h = omega h.7
-mode-small l (coded s every block spare x) h = omega
+mode-small l (coded s every block spare by x) h = omega
 
 one-said : (x : Stretch) (a b c r t s : List ℕ) (parts : Parts) (n : ℕ) (f : Place) (w : Now) →
     Fits (w.out ++ x.gap) x.stream → w.fine ≡ true → over f ≡ false → n ≤ 4611686018427387904 →
     parts.rest ≡ a ++ (x.gap ++ r) → length a ≡ w.a → parts.texts ≡ b ++ (text_of x.stream ++ t) → length b ≡ w.b → parts.symbols ≡ c ++ (symbols_of x.stream ++ s) → length c ≡ w.c →
-    length w.out + (length x.gap + length (bytes_of x.stream)) ≤ n → (w' : Now) × Leads (asks_next parts false n false f w) (f, w') × After x w w'
-one-said x a b c r t s parts n f w h fine on small rest la texts lb symbols lc fits =
+    length w.out + (length x.gap + length (bytes_of x.stream)) ≤ n → cost_of x.stream ≤ w.room → (w' : Now) × Leads (asks_next parts false n false f w) (f, w') × After x w w'
+one-said x a b c r t s parts n f w h fine on small rest la texts lb symbols lc fits paid =
     let g = x.gap in
     let one = leads-number 4 (length g) w.notes (omega (small, fits)) in
     let v = noting w one.0 in
@@ -278,7 +284,7 @@ one-said x a b c r t s parts n f w h fine on small rest la texts lb symbols lc f
     let k = made_by u (mode_of x.stream) two.0 in
     let is : between parts.rest (length g) n false v ≡ u = ap (λ l. between l (length g) n false v) rest ∙ gap-is a g r n v la (omega fits) in
     let far : length (w.out ++ g) ≡ length w.out + length g = length-append w.out g in
-    let last = kind-said x.stream b c t s parts n f k h fine refl on texts lb symbols lc (omega (far, fits)) in
+    let last = kind-said x.stream b c t s parts n f k h fine refl on texts lb symbols lc (omega (far, fits)) paid in
     ( last.0
     , leads-bind (streams.number 4 w.notes) _ (length g, one.0) _ one.1
         (subst (λ u. Leads (asks_mode parts false n false f u) (f, last.0)) (sym is) (leads-bind (streams.mode u.last u.notes) _ (mode_of x.stream, two.0) _ two.1 last.1))
@@ -291,22 +297,22 @@ abbrev Taken : List ℕ → List ℕ → List ℕ → Now → Type 0
 Taken a b c w = (length a ≡ w.a) × (length b ≡ w.b) × (length c ≡ w.c)
 
 all-said : (xs : List Stretch) (tail a b c : List ℕ) (parts : Parts) (n : ℕ) (f : Place) (w : Now) → AllFit w.out xs → w.fine ≡ true → over f ≡ false → n ≤ 4611686018427387904 →
-    parts.rest ≡ a ++ rest_of xs tail → parts.texts ≡ b ++ texts_of xs → parts.symbols ≡ c ++ all_symbols xs → Taken a b c w → length w.out + length (joined xs tail) ≡ n →
+    parts.rest ≡ a ++ rest_of xs tail → parts.texts ≡ b ++ texts_of xs → parts.symbols ≡ c ++ all_symbols xs → Taken a b c w → length w.out + length (joined xs tail) ≡ n → Paid w.room xs →
     (w' : Now) × Leads (asks (length xs) parts false n false f w) (f, w') × (a' : List ℕ) × (w'.out ++ tail ≡ w.out ++ joined xs tail) × (parts.rest ≡ a' ++ tail) × (length a' ≡ w'.a) × (w'.fine ≡ true)
-all-said [] tail a b c parts n f w h fine on small rest texts symbols taken all = (w, leads-done {A = Went} (f, w), a, refl, rest, taken.0, fine)
-all-said (x ∷ xs) tail a b c parts n f w h fine on small rest texts symbols taken all =
+all-said [] tail a b c parts n f w h fine on small rest texts symbols taken all paid = (w, leads-done {A = Went} (f, w), a, refl, rest, taken.0, fine)
+all-said (x ∷ xs) tail a b c parts n f w h fine on small rest texts symbols taken all paid =
     let g = x.gap in
     let y = bytes_of x.stream in
     let z = joined xs tail in
     let long : length (joined (x ∷ xs) tail) ≡ length g + (length y + length z) = length-append g (y ++ z) ∙ ap (λ k. length g + k) (length-append y z) in
-    let one = one-said x a b c (rest_of xs tail) (texts_of xs) (all_symbols xs) parts n f w h.0 fine on small rest taken.0 texts taken.1 symbols taken.2 (omega (long, all)) in
+    let one = one-said x a b c (rest_of xs tail) (texts_of xs) (all_symbols xs) parts n f w h.0 fine on small rest taken.0 texts taken.1 symbols taken.2 (omega (long, all)) paid.0 in
     let v = one.0 in
     let is = one.2 in
     let out : length v.out ≡ length w.out + (length g + length y) = ap length is.0 ∙ length-append (w.out ++ g) y ∙ ap (λ k. k + length y) (length-append w.out g) ∙ omega in
     let i = all-said xs tail (a ++ g) (b ++ text_of x.stream) (c ++ symbols_of x.stream) parts n f v (subst (λ o. AllFit o xs) (sym is.0) h.1) is.4 on small
           (rest ∙ sym (append_assoc a g (rest_of xs tail))) (texts ∙ sym (append_assoc b (text_of x.stream) (texts_of xs))) (symbols ∙ sym (append_assoc c (symbols_of x.stream) (all_symbols xs)))
           (length-append a g ∙ ap (λ k. k + length g) taken.0 ∙ sym is.1, length-append b (text_of x.stream) ∙ ap (λ k. k + length (text_of x.stream)) taken.1 ∙ sym is.2,
-           length-append c (symbols_of x.stream) ∙ ap (λ k. k + length (symbols_of x.stream)) taken.2 ∙ sym is.3) (omega (out, long, all)) in
+           length-append c (symbols_of x.stream) ∙ ap (λ k. k + length (symbols_of x.stream)) taken.2 ∙ sym is.3) (omega (out, long, all)) (subst (λ r. Paid r xs) (sym is.5) paid.1) in
     ( i.0
     , leads-if w.fine true _ _ (f, i.0) fine (leads-bind (asks_next parts false n false f w) _ (f, v) _ one.1 i.1)
     , i.2, i.3 ∙ ap (λ o. o ++ z) is.0 ∙ append_assoc (w.out ++ g) y z ∙ append_assoc w.out g (y ++ z), i.4, i.5, i.6 )
@@ -334,19 +340,19 @@ no-more before (x ∷ xs) tail h =
   where
     some : (l : List ℕ) (y : Stream) → Fits l y → 16 ≤ length (bytes_of y)
     some l (zipped t blocks v mode) h = omega h.4
-    some l (coded s every block spare z) h = h.6
+    some l (coded s every block spare by z) h = h.6
 
--- Any data with streams in it comes back: from its parts and some notes.
-pub comes-back : (xs : List Stretch) (tail : List ℕ) (room : ℕ) → AllFit [] xs → length (joined xs tail) ≤ 4611686018427387904 →
+-- Any data with streams in it comes back: from its parts and some notes, if there is room for the notes on each stream of LZW.
+pub comes-back : (xs : List Stretch) (tail : List ℕ) (room : ℕ) → AllFit [] xs → length (joined xs tail) ≤ 4611686018427387904 → Paid room xs →
     (notes : List ℕ) × (restore (front_for xs notes) (parts_for xs tail) false false [] (length (joined xs tail)) room ≡ Some (joined xs tail))
 unfolding restore
-comes-back xs tail room h small =
+comes-back xs tail room h small paid =
     let d = joined xs tail in
     let n = length d in
     let parts = parts_for xs tail in
     let f = start [] in
     let w = fresh [] room in
-    let said = all-said xs tail [] [] [] parts n f w h refl refl small refl refl refl (refl, refl, refl) (zero-add n) in
+    let said = all-said xs tail [] [] [] parts n f w h refl refl small refl refl refl (refl, refl, refl) (zero-add n) paid in
     let t = asks (length xs) parts false n false f w in
     let notes = written t said.1.0 in
     let r = walk t (start notes) in

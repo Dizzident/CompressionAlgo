@@ -1,0 +1,205 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 31: `uv_run` of `prototype/fast/vectors.h`. Which way a surface faces is written as numbers whose squares add up to 1, so all but one of them give the last one, but for its sign and
+//! what was lost by rounding. In place of the last one stood how many floats it is away from that. Here it is brought back.
+
+use headers::{put_word, within, word};
+use std::num::casts::FloatCast;
+use std::num::MaybeNan;
+
+ghost { from native.List use drop };
+
+/// Vectors at the same distance from each other.
+#[derive(Clone, Copy)]
+pub struct Run {
+    pub at: usize,
+    pub count: usize,
+    pub step: usize, // from one to the next, in bytes
+    pub k: usize,    // the numbers in each, floats of 4 bytes
+}
+
+/// The most runs.
+pub const RUNS: u64 = 16384;
+
+/// The float of 8 bytes that is the one of 4 with these bits.
+#[inline(always)]
+fn wide(bits: u32) -> MaybeNan<f64>
+    ensures { result ≡ specs.wide bits }
+{
+    FloatCast::cast(MaybeNan::<f32>::new(f32::from_bits(bits)))
+}
+
+/// A small whole number as such a float.
+#[inline(always)]
+fn whole(v: i64) -> MaybeNan<f64>
+    ensures { result ≡ specs.whole v }
+{
+    MaybeNan::<f64>::new(f64::rounded_from(v))
+}
+
+/// The bits of the nearest float of 4 bytes. All that is no number has the same ones.
+#[inline(always)]
+fn bits_of(x: MaybeNan<f64>) -> u32
+    ensures { result ≡ specs.bits_of x }
+{
+    let f: MaybeNan<f32> = FloatCast::cast(x);
+    if f.is_nan() { 0x7fc00000 } else { f.to_bits() }
+}
+
+/// The sum of the squares of m floats that stand at p. The products of floats of 4 bytes are exact in 8.
+#[inline(always)]
+fn squares(d: &[u8], p: usize, m: usize) -> MaybeNan<f64>
+    requires { p + 4 * m ≤ 4611686018427387904 }
+    ensures { result ≡ specs.squares d.now p m (specs.whole specs.none) }
+{
+    let mut sum = whole(0);
+    let mut q = p;
+    let mut left = m;
+    'each: while left > 0 {
+        let x = wide(word(d, q, false));
+        sum = sum + x * x;
+        q += 4;
+        left -= 1;
+    }
+    sum
+}
+
+/// The bits of what the last number of a vector of k would be, if it were above 0 and nothing had been rounded.
+#[inline(always)]
+pub fn guess(d: &[u8], p: usize, k: usize) -> u32
+    requires { p + 4 * k ≤ 4611686018427387904 }
+    ensures { result ≡ specs.guess d.now p k }
+{
+    let sum = squares(d, p, k.saturating_sub(1));
+    if sum < whole(1) { bits_of((whole(1) - sum).sqrt()) } else { 0 }
+}
+
+/// A number whose sign stands for itself, and whose size was stored as how far it is above w, or below it, by turns.
+#[inline(always)]
+pub fn back_from(v: u32, w: u32) -> u32
+    ensures { result ≡ specs.back_from v w }
+{
+    let u = v % 2147483648;
+    let far = if u % 2 == 0 { u / 2 } else { 2147483647 - u / 2 };
+    v / 2147483648 * 2147483648 + ((far as u64 + w as u64) % 2147483648) as u32
+}
+
+/// And how it is stored.
+#[inline(always)]
+pub fn forth_from(v: u32, w: u32) -> u32
+    ensures { result ≡ specs.forth_from v w }
+{
+    let far = ((v as u64 + 2147483648 - (w % 2147483648) as u64) % 2147483648) as u32;
+    let u = if far < 1073741824 { 2 * far } else { 4294967295 - 2 * far };
+    v / 2147483648 * 2147483648 + u
+}
+
+/// The last number of the vector at p, brought back, or stored.
+#[inline(always)]
+fn last(d: &mut Vec<u8>, p: usize, k: usize, forth: bool)
+    requires { p + 4 * k ≤ 4611686018427387904 }
+    ensures { d.new ≡ specs.last d.old p k forth }
+{
+    let w = guess(d, p, k);
+    let q = p + 4 * k.saturating_sub(1);
+    let v = word(d, q, false);
+    put_word(d, q, if forth { forth_from(v, w) } else { back_from(v, w) }, false);
+}
+
+/// Stores the last numbers of a run, from the first vector to the last one.
+fn stored(d: &mut Vec<u8>, r: &Run)
+    requires { specs.Small r.now }
+    ensures { d.new ≡ specs.stored r.now r.now.count d.old }
+{
+    let mut i = 0;
+    'each: while i < r.count {
+        last(d, r.at + i * r.step, r.k, true);
+        i += 1;
+    }
+}
+
+/// Brings them back, from the last one to the first. C begins with the first. That makes no difference, since the vectors of a run lie apart.
+fn restored(d: &mut Vec<u8>, r: &Run)
+    requires { specs.Small r.now }
+    ensures { d.new ≡ specs.restored r.now r.now.count d.old }
+{
+    let mut i = r.count;
+    'each: while i > 0 {
+        i -= 1;
+        last(d, r.at + i * r.step, r.k, false);
+    }
+}
+
+/// Stores the last numbers of all runs, from the first run to the last one.
+pub fn forth(d: &mut Vec<u8>, all: &[Run])
+    requires { specs.Each all.now }
+    ensures { d.new ≡ specs.forth all.now d.old }
+{
+    for r in all {
+        stored(d, r);
+    }
+}
+
+/// Brings them back, those of the last run first.
+pub fn back(d: &mut Vec<u8>, all: &[Run])
+    requires { specs.Each all.now }
+    ensures { d.new ≡ specs.back all.now d.old }
+{
+    let mut k = all.len();
+    'runs: while k > 0 {
+        k -= 1;
+        restored(d, &all[k]);
+    }
+}
+
+/// Whether a run is within n bytes, and its vectors lie apart.
+fn sound(r: &Run, n: usize) -> bool
+    requires { (r.now.at ≤ 2147483648) × (r.now.count ≤ 1073741824) × (r.now.step ≤ 256) × (r.now.k ≤ 4) }
+    ensures { result ≡ specs.sound r.now n }
+{
+    r.k >= 2 && 4 * r.k <= r.step && r.count >= 1 && r.at + (r.count - 1) * r.step + 4 * r.k <= n
+}
+
+/// One run of n bytes, which is no further back than the one at `from`.
+fn one(r: &[u8], at: usize, n: usize, from: usize) -> Option<(Run, usize)>
+    requires place { at ≤ length r.now }
+    requires small { (n ≤ 1073741824) × (from ≤ n) }
+    ensures all { specs.one n from (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures fine { specs.Is_sound n result }
+{
+    let (more, i) = within(r, at, 0, n as u64)?;
+    let (count, i) = within(r, i, 1, n as u64)?;
+    let (form, i) = within(r, i, 0, 1027)?;
+    let run = Run { at: from + more as usize, count: count as usize, step: (form / 4) as usize, k: (form % 4 + 1) as usize };
+    if sound(&run, n) { Some((run, i)) } else { None }
+}
+
+/// The runs of data of n bytes, and where the next path begins.
+pub fn runs(r: &[u8], at: usize, n: usize) -> Option<(Vec<Run>, usize)>
+    requires place { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures all { specs.runs n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures fine { specs.All_sound result }
+{
+    let (many, i) = within(r, at, 1, RUNS)?;
+    let mut all = Vec::new();
+    let mut pos = i;
+    let mut from = 0;
+    let mut count = 0; // the vectors of all of them together
+    let mut k = many;
+    'each: while k > 0 {
+        let (run, i) = one(r, pos, n, from)?;
+        count += run.count;
+        if count > n / 4 {
+            return None;
+        }
+        from = run.at;
+        all.push(run);
+        pos = i;
+        k -= 1;
+    }
+    Some((all, pos))
+}

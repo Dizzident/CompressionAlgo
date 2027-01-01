@@ -1,0 +1,370 @@
+-- Path 33 of prototype/fast/fast.c: `way n l` is how the numbers of a text of n bytes were stored, and what comes after it; `restore t n d` is the text of n bytes that was stored as d, and
+-- `forth t d` is what the text d is stored as.
+
+pub mod Values
+pub mod Lemmas
+pub mod Lengths
+pub mod Writing
+pub mod Example
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.counters.specs.Values use TEN
+from Rattle.counters.types use Now, Number, Place, Rule, Way
+from Rattle.figures.specs use digit, grown, run, text
+pub from Rattle.headers.specs use follow, get, taken, told, when, within, Within
+from RattleGenerated.Prelude use None, Option, Some, bit_xor, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- how
+
+abbrev pub Way' : Type 0
+Way' = Option (Way × List ℕ)
+
+unfoldable pub rules_of : ℕ → List ℕ → Option (List Rule)
+rules_of zero b = Some []
+rules_of (suc n) b =
+    let r : Rule = record { key = get b 0 * 16777216 + get b 1 * 65536 + get b 2 * 256 + get b 3; op = get b 4 } in
+    cond (eqb (length b) 0) (Some []) (cond (ltb 4 (get b 4)) None (follow (rules_of n (drop 5 b)) (λ l. Some (r ∷ l))))
+
+-- The rules that these bytes say, 5 bytes for each.
+unfoldable pub ruled : List ℕ → Option (List Rule)
+ruled b = rules_of (length b) b
+
+abbrev pub with_rules : ℕ → ℕ → ℕ → ℕ → List ℕ → List Rule → Way'
+with_rules head mark minus size l rules = Some (record { kind = head % 3; mark = mark; minus = minus; rules = rules; size = size }, l)
+
+abbrev pub with_bytes : ℕ → ℕ → ℕ → ℕ → List ℕ × List ℕ → Way'
+with_bytes head mark minus size b = follow (ruled b.0) (with_rules head mark minus size b.1)
+
+abbrev pub with_size : ℕ → ℕ → ℕ → ℕ × List ℕ → Way'
+with_size head mark minus size = follow (taken (head / 3 * 5) size.1) (with_bytes head mark minus size.0)
+
+abbrev pub with_minus : ℕ → ℕ → ℕ → ℕ × List ℕ → Way'
+with_minus n head mark minus = follow (within 1 n minus.1) (with_size head mark minus.0)
+
+abbrev pub with_mark : ℕ → ℕ → ℕ × List ℕ → Way'
+with_mark n head mark = follow (within 0 255 mark.1) (with_minus n head mark.0)
+
+abbrev pub with_head : ℕ → ℕ × List ℕ → Way'
+with_head n head = follow (within 0 255 head.1) (with_mark n head.0)
+
+unfoldable pub way : ℕ → List ℕ → Way'
+way n l = follow (within 3 194 l) (with_head n)
+
+abbrev pub Sound : ℕ → Option (Way × ℕ) → Type 0
+Sound n None = ⊤
+Sound n (Some got) = got.0.size ≤ n
+
+-- ---- numbers as they stand there
+
+unfoldable pub inside : ℕ → Bool
+inside c = digit c || (leb 65 c && leb c 90) || (leb 97 c && leb c 122) || eqb c 95 || eqb c 46 || leb 128 c
+
+-- Does a number begin where l does, behind the byte prev?
+unfoldable pub starts : ℕ → List ℕ → Bool
+starts prev l = not (inside prev) && (digit (get l 0) || (eqb (get l 0) 45 && not (eqb prev 45) && digit (get l 1)))
+
+unfoldable pub negative : ℕ → ℕ
+negative v = (18446744073709551616 - v) % 18446744073709551616
+
+unfoldable pub below : ℕ → Bool
+below v = leb 9223372036854775808 v
+
+unfoldable pub size : ℕ → ℕ
+size v = cond (below v) (negative v) v
+
+-- The decimal places that l begins with, or 0, and the value with them.
+unfoldable pub fraction : List ℕ → ℕ → ℕ → ℕ × ℕ
+fraction l many v = cond (eqb (get l 0) 46 && digit (get l 1)) (run (18 - many) (drop 1 l), grown (18 - many) v (drop 1 l)) (0, v)
+
+-- Where the digits of the number begin that l begins with, how many stand before the point, and all that is behind them.
+unfoldable pub from : List ℕ → ℕ
+from l = cond (eqb (get l 0) 45) 1 0
+
+unfoldable pub many : List ℕ → ℕ
+many l = run 18 (drop (from l) l)
+
+unfoldable pub part : List ℕ → ℕ × ℕ
+part l = fraction (drop (from l + many l) l) (many l) (grown 18 0 (drop (from l) l))
+
+unfoldable pub long : List ℕ → ℕ
+long l = from l + many l + cond (eqb (part l).0 0) 0 (suc (part l).0)
+
+unfoldable pub good : List ℕ → Bool
+good l = leb 1 (many l) && leb (many l) 17 && leb (many l + (part l).0) 17 && (not (eqb (get l 0) 45) || not (eqb (part l).1 0))
+
+unfoldable pub seen : List ℕ → Number
+seen l =
+    record {
+      long = long l; value = cond (eqb (get l 0) 45) (negative (part l).1) (part l).1; places = (part l).0; digits = many l;
+      lead = ltb 1 (many l) && eqb (get l (from l)) 48; zero = not (eqb (part l).0 0) && eqb (get l (long l - 1)) 48 }
+
+-- The number that l begins with, if it hasn't more than 17 digits, and isn't 0 with a minus.
+unfoldable pub read : List ℕ → Option Number
+read l = when (good l) (Some (seen l))
+
+-- ---- and as a place would have them
+
+unfoldable pub trimmed : ℕ → ℕ → ℕ × ℕ
+trimmed zero u = (u, 0)
+trimmed (suc n) u = cond (eqb (u % 10) 0) (trimmed n (u / 10)) (u, suc n)
+
+-- The last k digits of u, the last one first, and what is before them.
+unfoldable pub low : ℕ → ℕ → List ℕ
+low zero u = []
+low (suc k) u = (48 + u % 10) ∷ low k (u / 10)
+
+unfoldable pub high : ℕ → ℕ → ℕ
+high zero u = u
+high (suc k) u = high k (u / 10)
+
+-- All digits of u, the last one first: at least `pad`, at least one, and at most n.
+unfoldable pub rest : ℕ → ℕ → ℕ → List ℕ
+rest zero pad u = []
+rest (suc n) pad u = (48 + u % 10) ∷ cond (eqb (u / 10) 0 && leb pad 1) [] (rest n (pad - 1) (u / 10))
+
+-- The value v as a number of this place would stand there.
+unfoldable pub printed : ℕ → Place → List ℕ
+printed v p =
+    let whole : ℕ × ℕ = (size v, p.places) in
+    let u = cond p.trim (trimmed p.places (size v)) whole in
+    reverse (low u.1 u.0 ++ cond (eqb u.1 0) [] [ 46 ] ++ rest (p.pad + 20) p.pad (high u.1 u.0) ++ cond (below v) [ 45 ] [])
+
+-- a times b, a more or less than b, all as numbers of 64 bits that wrap.
+abbrev pub times : ℕ → ℕ → ℕ
+times a b = a * b % 18446744073709551616
+
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 18446744073709551616
+
+unfoldable pub less : ℕ → ℕ → ℕ
+less a b = (a + 18446744073709551616 - b) % 18446744073709551616
+
+-- The value of x with as many decimal places as numbers had here.
+unfoldable pub scaled : Place → Number → Option ℕ
+scaled p x =
+    let up = p.places - x.places in
+    when (not (ltb p.places x.places) && (eqb up 0 || ltb (size x.value) (get TEN (17 - up)))) (Some (times x.value (get TEN up)))
+
+unfoldable pub foretold : Now → Place → Option ℕ
+foretold now p =
+    cond (not p.seen) None
+      (cond (eqb p.op 1) (Some p.value)
+        (cond (eqb p.op 2) (Some (plus p.value p.step))
+          (when (eqb now.beside (p.places + 1)) (Some (cond (eqb p.op 3) now.beside_value (plus p.value now.beside_step))))))
+
+-- ---- what is known
+
+abbrev pub Fitted : Type 0
+Fitted = Option (Place × ℕ)
+
+unfoldable pub fitted : Place → Number → Fitted
+fitted p x =
+    let up = x.places - p.places in
+    let most = get TEN (17 - up) in
+    let more : Fitted =
+          Some (record { key = p.key; op = p.op; seen = true; value = times p.value (get TEN up); step = times p.step (get TEN up); places = x.places; pad = p.pad; trim = true }, x.value) in
+    let less : Fitted =
+          follow (scaled p x) (λ v. Some (record { key = p.key; op = p.op; seen = true; value = p.value; step = p.step; places = p.places; pad = p.pad; trim = true }, v)) in
+    let same : Fitted =
+          Some (record { key = p.key; op = p.op; seen = true; value = p.value; step = p.step; places = p.places; pad = p.pad; trim = p.trim && not x.zero }, x.value) in
+    cond (not p.seen) None
+      (cond (ltb p.places x.places) (when (ltb (size p.value) most && ltb (size p.step) most) more) (cond (ltb x.places p.places) less same))
+
+unfoldable pub taught_so : Place → Number → Fitted → Place
+taught_so p x None =
+    record { key = p.key; op = p.op; seen = true; value = x.value; step = 0; places = x.places; pad = cond x.lead x.digits 0; trim = false }
+taught_so p x (Some f) =
+    record {
+      key = f.0.key; op = f.0.op; seen = true; value = f.1; step = less f.1 f.0.value; places = f.0.places;
+      pad = cond x.lead x.digits (cond (ltb x.digits f.0.pad) 0 f.0.pad); trim = f.0.trim }
+
+unfoldable pub taught : Place → Number → Place
+taught p x = taught_so p x (fitted p x)
+
+abbrev pub nowhere : Place
+nowhere = record { key = 0; op = 0; seen = false; value = 0; step = 0; places = 0; pad = 0; trim = false }
+
+-- Place k.
+unfoldable pub at_place : List Place → ℕ → Place
+at_place [] k = nowhere
+at_place (p ∷ l) zero = p
+at_place (p ∷ l) (suc k) = at_place l k
+
+unfoldable pub learned : Now → ℕ → Number → Now
+learned now k x =
+    let q = taught (at_place now.all k) x in
+    record {
+      prev = now.prev; last = now.last; order = now.order; beside = q.places + 1; beside_value = q.value; beside_step = q.step; all = set now.all k q }
+
+unfoldable pub plain : Now → ℕ → Now
+plain now c =
+    let ends = eqb c 10 || eqb c 13 in
+    record {
+      prev = c; last = plus (times now.last 256) (cond (digit c) 48 c); order = cond ends 0 now.order; beside = cond ends 0 now.beside; beside_value = now.beside_value;
+      beside_step = now.beside_step; all = now.all }
+
+unfoldable pub key : Way → Now → ℕ
+key t now =
+    cond (eqb t.kind 2) (times (bit_xor (times now.last 11400714819323198485) (now.last / 536870912)) 15485907386658061715 / 4294967296)
+      (now.last % 65536 + cond (eqb t.kind 0) (now.order % 64 * 65536) 0)
+
+-- The rule for a place, the last if there are more, or `was`.
+unfoldable pub rule : ℕ → List Rule → ℕ → ℕ
+rule was [] key = was
+rule was (r ∷ l) key = rule (cond (eqb r.key key) r.op was) l key
+
+-- Where the place with this key is, or how many there are.
+unfoldable pub find : ℕ → List Place → ℕ
+find key [] = 0
+find key (p ∷ l) = cond (eqb p.key key) 0 (suc (find key l))
+
+-- No two of them have the same key: each is found by its own.
+abbrev pub Apart : List Place → Type 0
+Apart all = (k : ℕ) → k < length all → find (at_place all k).key all ≡ k
+
+-- A number begins now: what is known then, and which place it is. If there are too many, it is one more than the last.
+unfoldable pub entered : Way → Now → Now × ℕ
+entered t now =
+    let k = find (key t now) now.all in
+    let new : Place = record { key = key t now; op = rule 0 t.rules (key t now); seen = false; value = 0; step = 0; places = 0; pad = 0; trim = false } in
+    let more : Now =
+          record {
+            prev = now.prev; last = now.last; order = cond (ltb now.order 63) (now.order + 1) now.order; beside = now.beside; beside_value = now.beside_value; beside_step = now.beside_step;
+            all = cond (eqb k (length now.all) && ltb k 512) (now.all ++ [ new ]) now.all } in
+    (more, k)
+
+unfoldable pub has_rule : Now → ℕ → Bool
+has_rule now k = ltb k (length now.all) && ltb 0 (at_place now.all k).op
+
+-- How much of a number that `read` refuses goes on as other bytes: up to its first digit.
+unfoldable pub rough : List ℕ → ℕ
+rough l = cond (eqb (get l 0) 45) 2 1
+
+-- After a number that ends with byte c.
+unfoldable pub ended : Now → ℕ → Now
+ended now c =
+    record { prev = c; last = 48; order = now.order; beside = now.beside; beside_value = now.beside_value; beside_step = now.beside_step; all = now.all }
+
+-- ---- the text
+
+-- What comes out of a step, what is known then, and how many bytes were read.
+abbrev pub Step : Type 0
+Step = Option (List ℕ × Now × ℕ)
+
+abbrev pub Did : Step → ℕ → Now → List ℕ → List ℕ → ℕ → Type 0
+Did None i now old out j = ◌≡◌ {A = ℕ} 0 1
+Did (Some s) i now old out j = (now ≡ s.1) × (out ≡ old ++ s.0) × (j ≡ i + s.2)
+
+-- How long what l begins with is, a number or not, and what is known after it.
+unfoldable pub extent : List ℕ → Option Number → ℕ
+extent l None = rough l
+extent l (Some x) = x.long
+
+unfoldable pub knowing : Now → ℕ → Option Number → Now
+knowing now k None = now
+knowing now k (Some x) = cond (ltb k (length now.all)) (learned now k x) now
+
+-- A number of place k that stays as it is.
+unfoldable pub stays : ℕ → Now → ℕ → List ℕ → Step
+stays room now k l =
+    let n = extent l (read l) in
+    when (starts now.prev l && leb n room) (Some (take n l, ended (knowing now k (read l)) (get l (n - 1)), n))
+
+abbrev pub told_so : Now → ℕ → List ℕ → ℕ → Number → Step
+told_so now k w n x = when (eqb x.long (length w)) (Some (w, ended (learned now k x) (get w (length w - 1)), n))
+
+-- One of place k whose difference from what its rule says stands there.
+unfoldable pub differs : Way → ℕ → Now → ℕ → List ℕ → Step
+differs t room now k l =
+    let p = at_place now.all k in
+    let minus = eqb (get l 0) t.minus in
+    let from = cond minus 1 0 in
+    let n = run 19 (drop from l) in
+    let by = grown 19 0 (drop from l) in
+    follow (foretold now p) (λ is.
+      let w = printed (cond minus (less is by) (plus is by)) p in
+      cond (leb 1 n && leb n 18 && leb (length w) room && starts now.prev w) (follow (read w) (told_so now k w (from + n))) None)
+
+unfoldable pub numbered : Way → ℕ → Now → List ℕ → Now × ℕ → Step
+numbered t room now l e =
+    let marked = eqb (get l 0) t.mark in
+    let has = has_rule e.0 e.1 in
+    cond (has && not marked) (differs t room e.0 e.1 l)
+      (cond (eqb (get l 0) t.minus || (marked && not has)) None
+        (cond marked (follow (stays room e.0 e.1 (drop 1 l)) (λ s. Some (s.0, s.1, suc s.2))) (stays room e.0 e.1 l)))
+
+unfoldable pub step : Way → ℕ → Now → List ℕ → Step
+step t room now l =
+    let c = get l 0 in
+    cond (eqb room 0) None
+      (cond (not (eqb c t.mark) && not (eqb c t.minus) && not (starts now.prev l)) (Some ([ c ], plain now c, 1))
+        (cond (inside now.prev) None (numbered t room now l (entered t now))))
+
+-- The next n bytes. most: at least as many steps as are left.
+unfoldable pub going : ℕ → Way → ℕ → Now → List ℕ → Option (List ℕ)
+going zero t n now l = when (eqb n 0) (Some [])
+going (suc most) t n now l =
+    cond (eqb (length l) 0) (when (eqb n 0) (Some []))
+      (follow (step t n now l) (λ s. follow (going most t (n - length s.0) s.1 (drop s.2 l)) (λ rest. Some (s.0 ++ rest))))
+
+unfoldable pub start : Now
+start = record { prev = 10; last = 10; order = 0; beside = 0; beside_value = 0; beside_step = 0; all = [] }
+
+unfoldable pub restore : Way → ℕ → List ℕ → Option (List ℕ)
+restore t n d = going (length d) t n start d
+
+-- ---- the other way
+
+unfoldable pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (y ∷ b) = false
+same (x ∷ a) [] = false
+same (x ∷ a) (y ∷ b) = eqb x y && same a b
+
+-- How far the value v is from what the rule says, written so.
+unfoldable pub apart : Way → ℕ → ℕ → List ℕ
+apart t v is = cond (below (less v is)) [ t.minus ] [] ++ text (size (less v is)) 0
+
+unfoldable pub difference : Way → Now → Place → Number → List ℕ → Option (List ℕ)
+difference t now p x w =
+    follow (foretold now p) (λ is. follow (scaled p x) (λ v.
+      when (same (printed v p) w && leb (length (apart t v is)) (length w) && ltb (size (less v is)) 1000000000000000000) (Some (apart t v is))))
+
+unfoldable pub differing : Way → Now → ℕ → Option Number → List ℕ → Option (List ℕ)
+differing t now k None w = None
+differing t now k (Some x) w = when (has_rule now k) (difference t now (at_place now.all k) x w)
+
+-- What is written for a number that stands there as w.
+unfoldable pub written : Way → Now → ℕ → List ℕ → Option (List ℕ) → List ℕ
+written t now k w None = cond (has_rule now k) (t.mark ∷ w) w
+written t now k w (Some y) = y
+
+-- What is written for what l begins with, what is known then, and how many bytes were read.
+abbrev pub Code : Type 0
+Code = List ℕ × Now × ℕ
+
+unfoldable pub coded_so : Way → List ℕ → Now × ℕ → Code
+coded_so t l e =
+    let x = read l in
+    let n = extent l x in
+    let w = take n l in
+    (written t e.0 e.1 w (differing t e.0 e.1 x w), ended (knowing e.0 e.1 x) (get l (n - 1)), n)
+
+unfoldable pub coded : Way → Now → List ℕ → Code
+coded t now l =
+    let other : Code = ([ get l 0 ], plain now (get l 0), 1) in cond (starts now.prev l) (coded_so t l (entered t now)) other
+
+abbrev pub Wrote : Code → ℕ → Now → List ℕ → List ℕ → ℕ → Type 0
+Wrote s i now old out j = (now ≡ s.1) × (out ≡ old ++ s.0) × (j ≡ i + s.2)
+
+unfoldable pub writing : ℕ → Way → Now → List ℕ → List ℕ
+writing zero t now l = []
+writing (suc most) t now l = cond (eqb (length l) 0) [] (let s = coded t now l in s.0 ++ writing most t s.1 (drop s.2 l))
+
+unfoldable pub forth : Way → List ℕ → List ℕ
+forth t d = writing (length d) t start d

@@ -1,0 +1,202 @@
+-- Which stretches of a band's steps are left out: only such in which every sample is copied.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.lists.specs use get
+from Rattle.lists.specs.Lemmas use past-end
+from Rattle.sides.specs.Loops use each, each-keeps, each-makes
+from Rattle.sides.types use Side, Sizes
+from Rattle.strips.specs use busy, busy_row, busy_unit, lag, line_of, long, mark, mark_one, unit_at, unit_of
+from Rattle.strips.specs.Copying use Placed, below-of, long-some, unit-at-is
+from Rattle.strips.specs.Steps use Marked, equal-or-not
+from Rattle.strips.types use Band, Scene
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from native.Nat use div-add-mod, div-lt_iff_lt-mul, mod-lt, mul-le-mul_right, mul_comm
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what steps keep that only set places to 1
+
+abbrev Marks : List ℕ → List ℕ → Type 0
+Marks l k = (length k ≡ length l) × ((m : ℕ) → get l m ≡ 1 → get k m ≡ 1)
+
+marks-same : (l : List ℕ) → Marks l l
+marks-same l = (refl, λ m e. e)
+
+marks-then : (a b c : List ℕ) → Marks a b → Marks b c → Marks a c
+marks-then a b c h k = (k.0 ∙ h.0, λ m e. k.1 m (h.1 m e))
+
+marks-each : (f : ℕ → List ℕ → List ℕ) → ((i : ℕ) (l : List ℕ) → Marks l (f i l)) → (n : ℕ) (l : List ℕ) → Marks l (each f n l)
+marks-each f h n l = each-keeps f (Marks l) n l (λ i k lt m. marks-then l k (f i k) m (h i k)) (marks-same l)
+
+marks-if : (c : Bool) (l k : List ℕ) → Marks l k → Marks l (cond c k l)
+marks-if true l k h = h
+marks-if false l k h = marks-same l
+
+mark-one : (at i : ℕ) (l : List ℕ) → Marks l (mark_one at i l)
+unfolding mark_one
+mark-one at i l =
+    ( length-set l (at + i) 1
+    , λ m e.
+        let there : m < length l = elim (let c : (m < length l) ⊎ (length l ≤ m) = omega in c) [ | inl lt ↦ lt | inr far ↦ absurd (omega (e, past-end l m 0 far)) ] in
+        elim (equal-or-not (at + i) m) [ | inl same ↦ subst (λ m. get (set l (at + i) 1) m ≡ 1) same (get_or-set_same l (at + i) 1 0 (omega (same, there))) | inr ne ↦ get_or-set-ne l (at + i) m 1 0 ne ∙ e ] )
+
+mark-marks : (at n : ℕ) (l : List ℕ) → Marks l (mark at n l)
+unfolding mark
+mark-marks at n l = marks-each (mark_one at) (mark-one at) n l
+
+mark-makes : (at n : ℕ) (l : List ℕ) (m : ℕ) → at ≤ m → m < at + n → m < length l → get (mark at n l) m ≡ 1
+unfolding mark mark_one
+mark-makes at n l m low high there =
+    let r = each-makes (mark_one at) (λ k. length k ≡ length l) (λ i k. (at + i ≡ m) → get k m ≡ 1) n l
+          (λ i k lt e. (length-set k (at + i) 1 ∙ e, λ same. subst (λ m. get (set k (at + i) 1) m ≡ 1) same (get_or-set_same k (at + i) 1 0 (omega (same, e, there)))))
+          (λ i j k less lt e old same. (mark-one at j k).1 m (old same)) refl in
+    r.1 (m - at) (omega (low, high)) (omega low)
+
+if-true : (c : Bool) (l k : List ℕ) (m : ℕ) → c ≡ true → get k m ≡ 1 → get (cond c k l) m ≡ 1
+if-true c l k m e h = subst (λ c. get (cond c k l) m ≡ 1) (sym e) h
+
+both-true : {a c : Bool} → a ≡ true → c ≡ true → (a && c) ≡ true
+both-true {a} {c} p q = ap (λ a. a && c) p ∙ q
+
+pub either-of : (c : Bool) (P : Bool → Type 0) → P true → P false → P c
+either-of true P a b = a
+either-of false P a b = b
+
+mod _ (z : Sizes) (f : Side) (b : Band) where
+  unit-marks : (row from_ to more u : ℕ) (l : List ℕ) → Marks l (busy_unit z f b row from_ to more u l)
+  unfolding busy_unit
+  unit-marks row from_ to more u l = marks-if _ l _ (mark-marks _ _ l)
+
+  -- The mark that a sample of this unit needs.
+  unit-makes : (row from_ to more u : ℕ) (l : List ℕ) (line x less : ℕ) → get f.copy (row * z.across + u) ≡ 0 → from_ ≤ line → line < to → u * long b.p.half ≤ x → x < u * long b.p.half + long b.p.half →
+      x < b.p.wide → less ≤ more → (x + 4 * line + less) / 16 < length l → get (busy_unit z f b row from_ to more u l) ((x + 4 * line + less) / 16) ≡ 1
+  unfolding busy_unit
+  unit-makes row from_ to more u l line x less free above under left right lx few there =
+      let x0 = u * long b.p.half in
+      let w = long b.p.half in
+      let end : ℕ = cond (ltb (x0 + w) b.p.wide) (x0 + w) b.p.wide in
+      let end-is : x < end = either-of (ltb (x0 + w) b.p.wide) (λ c. x < cond c (x0 + w) b.p.wide) right lx in
+      let first = (x0 + 4 * from_) / 16 in
+      let many = (end - 1 + 4 * (to - 1) + more) / 16 + 1 - first in
+      let test : (eqb (get f.copy (row * z.across + u)) 0 && ltb x0 b.p.wide) ≡ true = both-true ((eqb-eq-true_iff _ _).1 free) ((ltb-eq-true_iff _ _).1 (omega (left, lx))) in
+      subst (λ c. get (cond c (mark first many l) l) ((x + 4 * line + less) / 16) ≡ 1) (sym test)
+        (mark-makes first many l ((x + 4 * line + less) / 16) (omega (left, above)) (omega (left, above, end-is, under, few)) there)
+
+  row-marks : (i : ℕ) (l : List ℕ) → Marks l (busy_row z f b i l)
+  unfolding busy_row
+  row-marks i l = marks-if _ l _ (marks-each _ (λ u k. unit-marks _ _ _ _ u k) z.across l)
+
+  tall : ℕ
+  tall = long b.p.low
+
+  row-makes : (i : ℕ) (l : List ℕ) (line x less : ℕ) → b.row + i < z.down → i * long b.p.low ≤ line → line < i * long b.p.low + long b.p.low → line < b.p.high - b.y → x < b.p.wide → b.p.wide ≤ z.across * long b.p.half →
+      get f.copy ((b.row + i) * z.across + x / long b.p.half) ≡ 0 → less ≤ cond b.two 4 0 → (x + 4 * line + less) / 16 < length l → get (busy_row z f b i l) ((x + 4 * line + less) / 16) ≡ 1
+  unfolding busy_row
+  row-makes i l line x less down above under high lx wide free few there =
+      let lng = long b.p.low in
+      let w = long b.p.half in
+      let u = x / w in
+      let from_ = i * lng in
+      let to : ℕ = cond (ltb (b.p.high - b.y) (from_ + lng)) (b.p.high - b.y) (from_ + lng) in
+      let to-is : line < to = either-of (ltb (b.p.high - b.y) (from_ + lng)) (λ c. line < cond c (b.p.high - b.y) (from_ + lng)) high under in
+      let some : 0 < w = long-some b.p.half in
+      let parts : u * w + x % w ≡ x = ap (λ m. m + x % w) (mul_comm u w) ∙ div-add-mod x w in
+      let li : x % w < w = mod-lt x some in
+      let lu : u < z.across = (div-lt_iff_lt-mul {k = w} {x = x} {y = z.across} some).1 (omega (lx, wide)) in
+      let m = (x + 4 * line + less) / 16 in
+      let step = busy_unit z f b (b.row + i) from_ to (cond b.two 4 0) in
+      let r = each-makes step (λ k. length k ≡ length l) (λ v k. (v ≡ u) → get k m ≡ 1) z.across l
+            (λ v k lt e. ((unit-marks (b.row + i) from_ to (cond b.two 4 0) v k).0 ∙ e
+              , λ same. subst (λ v. get (step v k) m ≡ 1) (sym same)
+                  (unit-makes (b.row + i) from_ to (cond b.two 4 0) u k line x less free above to-is (omega parts) (omega (parts, li)) lx few (omega (e, there)))))
+            (λ v v2 k less_ lt e old same. (unit-marks (b.row + i) from_ to (cond b.two 4 0) v2 k).1 m (old same)) refl in
+      if-true _ l (each step z.across l) m (both-true ((ltb-eq-true_iff _ _).1 down) ((ltb-eq-true_iff _ _).1 (omega (above, to-is)))) (r.1 u lu refl)
+
+  -- Where a sample isn't copied, its time is marked.
+  busy-marks : (many line x less : ℕ) → Placed z b → line < b.lines → line < b.p.high - b.y → x < b.p.wide → get f.copy ((b.row + unit_at line b.p.low) * z.across + unit_at x b.p.half) ≡ 0 →
+      less ≤ cond b.two 4 0 → (x + 4 * line + less) / 16 < many → get (busy z f b many) ((x + 4 * line + less) / 16) ≡ 1
+  unfolding busy
+  busy-marks many line x less at lt high lx free few there =
+      let lng = long b.p.low in
+      let some : 0 < lng = long-some b.p.low in
+      let i = line / lng in
+      let parts : i * lng + line % lng ≡ line = ap (λ m. m + line % lng) (mul_comm i lng) ∙ div-add-mod line lng in
+      let left_ : line % lng < lng = mod-lt line some in
+      let free2 : get f.copy ((b.row + i) * z.across + x / long b.p.half) ≡ 0 =
+            ap (λ u. get f.copy ((b.row + i) * z.across + u)) (sym (unit-at-is x b.p.half)) ∙ ap (λ i. get f.copy ((b.row + i) * z.across + unit_at x b.p.half)) (sym (unit-at-is line b.p.low)) ∙ free in
+      let down : b.row + i < z.down = below-of (b.row + i) z.down lng (line % lng) b.p.high at.high (omega (parts, at.y, high)) in
+      let wide : b.p.wide ≤ z.across * long b.p.half = subst (λ a. b.p.wide ≤ a) at.all at.wide in
+      let m = (x + 4 * line + less) / 16 in
+      let l0 = replicate many 0 in
+      let l1 = busy_row z f b 0 l0 in
+      let one : (l : List ℕ) → m < length l → get (busy_row z f b i l) m ≡ 1 = λ l there. row-makes i l line x less down (omega parts) (omega (parts, left_)) high lx wide free2 few there in
+      let long0 : length l0 ≡ many = length-replicate many 0 in
+      let long1 : length l1 ≡ many = (row-marks 0 l0).0 ∙ long0 in
+      let cases : (i ≡ 0) ⊎ (i ≡ 1) = few-rows i lng (line % lng) line parts (omega (lt, at.lines)) in
+      elim cases [
+        | inl zero_ ↦ (row-marks 1 l1).1 m (subst (λ i. get (busy_row z f b i l0) m ≡ 1) zero_ (one l0 (omega (long0, there))))
+        | inr one_ ↦ subst (λ i. get (busy_row z f b i l1) m ≡ 1) one_ (one l1 (omega (long1, there)))
+        ]
+    where
+      few-rows : (i lng j line : ℕ) → i * lng + j ≡ line → line < 2 * lng → (i ≡ 0) ⊎ (i ≡ 1)
+      few-rows i lng j line e lt =
+          elim (let c : (i < 2) ⊎ (2 ≤ i) = omega in c) [
+            | inl small ↦ let c : (i ≡ 0) ⊎ (i ≡ 1) = omega in c
+            | inr large ↦ absurd (omega (e, lt, mul-le-mul_right lng large))
+            ]
+
+-- ---- so nothing is left out that isn't copied
+
+pub marked : (g : Scene) (T : ℕ → ℕ → ℕ) (many : ℕ) → Placed g.z.now g.b → Marked g T (busy g.z.now g.now.now.side g.b (many + 1)) many
+unfolding unit_of lag line_of
+marked g T many at n lt idle_ l x few there lx from_ to =
+    elim (let c : (0 < c0) ⊎ (c0 ≡ 0) = omega in c) [
+      | inl yes_ ↦ yes_
+      | inr free ↦
+          let time : (x + 4 * line + less) / 16 ≡ n - 1 = omega (from_, to, lag-is) in
+          absurd (omega (none, sym (ap (get b) time) ∙ busy-marks g.z.now g.now.now.side g.b (many + 1) line x less at line-few there lx free less-few (omega (time, lt)))) ]
+  where
+    c0 : ℕ
+    c0 = get g.now.now.side.copy (unit_of g l x)
+    line : ℕ
+    line = line_of g.b.two l
+    less : ℕ
+    less = cond g.b.two (4 * (l / 16)) 0
+    b : List ℕ
+    b = busy g.z.now g.now.now.side g.b (many + 1)
+    lag-is : lag g.b.two l ≡ 4 * line_of g.b.two l + cond g.b.two (4 * (l / 16)) 0
+    lag-is = either-of g.b.two (λ c. cond c (4 * (l % 16) + 4 * (l / 16)) (4 * l) ≡ 4 * cond c (l % 16) l + cond c (4 * (l / 16)) 0) refl omega
+    less-few : less ≤ cond g.b.two 4 0
+    less-few = either-of g.b.two (λ c. cond c (4 * (l / 16)) 0 ≤ cond c 4 0) (omega few) omega
+    line-few : line < g.b.lines
+    line-few = elim at.parts [
+        | inl one ↦ subst (λ c. cond c (l % 16) l < g.b.lines) (sym one.0) (omega (one.1, at.lines, few))
+        | inr two ↦ subst (λ c. cond c (l % 16) l < g.b.lines) (sym two.0) (omega (two.1, at.lines, (let y : l % 16 < 16 = mod-lt l omega in y)))
+        ]
+    none : get b (n - 1) ≡ 0
+    none = go (eqb (get b n) 0) (eqb n 0) (eqb (get b (n - 1)) 0) refl refl idle_
+      where
+        go : (p q r : Bool) → eqb n 0 ≡ q → eqb (get b (n - 1)) 0 ≡ r → (p && (q || r)) ≡ true → get b (n - 1) ≡ 0
+        go false q r eq er h = absurd (cc h)
+        go true true r eq er h = absurd (omega (from_, to, (eqb-eq-true_iff n 0).0 eq))
+        go true false false eq er h = absurd (cc h)
+        go true false true eq er h = (eqb-eq-true_iff _ _).0 er
+
+-- When the last of a band's samples is there.
+pub lag-few : (z : Sizes) (b : Band) (l : ℕ) → Placed z b → l < 32 → lag b.two l ≤ 4 * (b.lines - 1) + cond b.two 4 0
+unfolding lag
+lag-few z b l at few =
+    elim at.parts [
+      | inl one ↦ subst (λ c. cond c (4 * (l % 16) + 4 * (l / 16)) (4 * l) ≤ 4 * (b.lines - 1) + cond c 4 0) (sym one.0) (omega (one.1, at.lines, few))
+      | inr two ↦ subst (λ c. cond c (4 * (l % 16) + 4 * (l / 16)) (4 * l) ≤ 4 * (b.lines - 1) + cond c 4 0) (sym two.0) (omega (two.1, at.lines, few, (let y : l % 16 < 16 = mod-lt l omega in y)))
+      ]
+
+pub lines-few : (z : Sizes) (b : Band) → Placed z b → 4 * (b.lines - 1) + cond b.two 4 0 ≤ 128
+lines-few z b at =
+    elim at.parts [
+      | inl one ↦ subst (λ c. 4 * (b.lines - 1) + cond c 4 0 ≤ 128) (sym one.0) (omega (one.1, at.lines))
+      | inr two ↦ subst (λ c. 4 * (b.lines - 1) + cond c 4 0 ≤ 128) (sym two.0) (omega (two.1, at.lines))
+      ]

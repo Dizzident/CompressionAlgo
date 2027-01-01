@@ -183,8 +183,9 @@ static int vf_three(const VfData *d, const int64_t *x, int m, int V) {
     for (int f = 0; f < 8 && f < m; f++) {
         const int64_t a = x[m <= 8 ? f : (int)((int64_t)f * (m - 1) / 7)]; if (a + (int64_t)V * R + R > d->n) break;
         for (int k = 0; k < 2; k++) e[k] += vf_differs(d, a + (int64_t)(k + 1) * H * R, R) - 0.5 * (vf_differs(d, a + (int64_t)((k + 1) * H - 1) * R, R) + vf_differs(d, a + (int64_t)((k + 1) * H + 1) * R, R));
+        const int odd = vf_odd_in(d, a, (int64_t)V * R);
         for (int k = 0; k < ROWS; k++) {
-            const int64_t p = a + (int64_t)(1 + (int64_t)k * (V - 2) / ROWS) * R, q = a + (int64_t)((int64_t)k * (H - 1) / ROWS) * R; const int step = d->wide * (R / d->wide / 128 | 1); int s = 0, u = 0, i = d->wide == 2 ? vf_parity(d, q, 64) ^ (int)(q & 1) : 0;
+            const int64_t p = a + (int64_t)(1 + (int64_t)k * (V - 2) / ROWS) * R, q = a + (int64_t)((int64_t)k * (H - 1) / ROWS) * R; const int step = d->wide * (R / d->wide / 128 | 1); int s = 0, u = 0, i = odd;
             all += vf_differs(d, p, R) / ROWS;
             for (int n_ = 0; n_ < 127 && i + d->wide <= R; i += step, n_++) s += vf_dif(d, q + i, q + i + (int64_t)H * R), u += vf_dif(d, q + i + (int64_t)H * R, q + i + 2 * (int64_t)H * R);
             ab += (double)s / ROWS / 127; bc += (double)u / ROWS / 127;
@@ -198,15 +199,16 @@ static int vf_three(const VfData *d, const int64_t *x, int m, int V) {
     return e[0] > all && (e[1] > all || 3 * bc < ab || flat == c);
 }
 // How much the steps from sample to sample are like those `apart` rows farther on, in `rows` rows from the one after `skip` others on, in frames at x[]: 1 if they are the same, about 0 if they have nothing in common
-static double vf_steps_alike(const VfData *d, const int64_t *x, int m, int skip, int rows, int apart, int some) {
-    enum { FRAMES = 4, ACROSS = 256 };
+enum { VF_FEW = 4 };
+static double vf_steps_alike(const VfData *d, const int64_t *x, int m, const int *odd, int skip, int rows, int apart, int some) {      // odd: of the first samples of VF_FEW frames, from the first to the last
+    enum { FRAMES = VF_FEW, ACROSS = 256 };
     const int R = d->R, W = d->wide, step = W * (R / W / ACROSS | 1), c = m < FRAMES ? m : FRAMES; double ab = 0, aa = 0, bb = 0; uint32_t z = 1;
     #define VF_SAMPLE(p) (W == 1 ? d->in[p] : d->in[p] | d->in[(p) + 1] << 8)
     for (int k = 0; k < some; k++) {
         z = z * 1103515245u + 12345u;
         const int64_t p = x[(int64_t)(k % c) * (m - 1) / (c > 1 ? c - 1 : 1)] + (skip + (int64_t)((uint64_t)(z >> 8) * (uint64_t)rows >> 24)) * R, q = p + (int64_t)apart * R; int64_t xy = 0, xx = 0, yy = 0;
         if (q + R > d->n) continue;
-        for (int i = W == 2 ? vf_parity(d, p, 64) ^ (int)(p & 1) : 0; i + 2 * W <= R; i += step) { const int u = VF_SAMPLE(p + i + W) - VF_SAMPLE(p + i), v = VF_SAMPLE(q + i + W) - VF_SAMPLE(q + i); xy += (int64_t)u * v; xx += (int64_t)u * u; yy += (int64_t)v * v; }
+        for (int i = odd[k % c]; i + 2 * W <= R; i += step) { const int u = VF_SAMPLE(p + i + W) - VF_SAMPLE(p + i), v = VF_SAMPLE(q + i + W) - VF_SAMPLE(q + i); xy += (int64_t)u * v; xx += (int64_t)u * u; yy += (int64_t)v * v; }
         ab += (double)xy; aa += (double)xx; bb += (double)yy;
     }
     return aa > 0 && bb > 0 ? ab / sqrt(aa * bb) : 0;
@@ -219,8 +221,9 @@ static void vf_same_detail(const VfData *d, VFound *v, int bits) {
     if (m < 2) return;
     for (int i = 0; i + 1 < m; i++) { if (x[i + 1] - x[i] < step) step = x[i + 1] - x[i]; even &= x[i + 1] - x[i] == x[1] - x[0]; }
     const int rows = (int)(step / R), close = even && step - v->bytes < R; int H = 0, planes = 3; double best = 0;       // close: there is nothing between them
-    #define VF_ALIKE(h, some) vf_steps_alike(d, x, m, 0, 3 * (h), h, some)
-    #define VF_TWICE(h) vf_steps_alike(d, x, m, skip, 2 * H, h, SOME)
+    int odd[VF_FEW]; for (int k = 0, c = m < VF_FEW ? m : VF_FEW; k < VF_FEW; k++) odd[k] = vf_odd_in(d, x[(int64_t)(k % c) * (m - 1) / (c > 1 ? c - 1 : 1)], (int64_t)V * R);
+    #define VF_ALIKE(h, some) vf_steps_alike(d, x, m, odd, 0, 3 * (h), h, some)
+    #define VF_TWICE(h) vf_steps_alike(d, x, m, odd, skip, 2 * H, h, SOME)
     if (rows / 3 < 2 * BESIDE) return;
     if (VF_ALIKE(rows / 3, FEW) > 0.8) H = rows / 3;
     else for (int j = close && gray ? 1 : 3; j <= 3; j++) {
@@ -242,7 +245,7 @@ static void vf_same_detail(const VfData *d, VFound *v, int bits) {
         if (!c || third > 0.92 * next) return;
     } else VF_SAY("\n   detail: %.2f alike in rows %d apart, %.2f and %.2f beside;", best, H, up, down);
     const int64_t size = 3 * (int64_t)H * R;
-    if (close) {                                         // any plane may have been taken for the first one, but data that can begin with a frame do
+    if (close && (3 * H != V || step == size)) {         // any plane may have been taken for the first one, but data that can begin with a frame do. (A short mark between frames of that size stays where it is)
         const int over = (int)(x[0] % R), near = over > R / 2 ? over - R : over; int64_t from = x[0] < size && abs(near) <= 2 * W ? 0 : x[0], end = x[m - 1] + v->bytes; if (d->n - end < size) end = d->n;
         const int64_t c = (end - from) / size; if (c < 2 || c > 1 << 30) return;
         v->from = got(realloc(v->from, (size_t)c * sizeof *v->from)); v->frames = (int)c; for (int64_t i = 0; i < c; i++) v->from[i] = from + i * size;
@@ -497,11 +500,13 @@ static int vf_second_at(VfData d, const int64_t *some, const VfRows *all, const 
     const double cost = vf_worth(&d, &w, v), before = v->frames ? vf_worth(&(VfData){in, n, v->q.R, wide, v->dx, d.sh}, v, &w) : 384; VF_SAY(" -> %.2f instead of %.2f", cost, before);
     int steady = v->frames > 2; for (int i = 0; i + 1 < v->frames; i++) steady &= v->from[i + 1] - v->from[i] == D;
     const int same = v->frames > 2 && llabs(usual - D) < reach / 2;
-    if (v->frames > 2 && w.frames > 2 && (D == usual ? !vf_even(v) && !vf_marked(&d, &w) : llabs(usual - D) < v->bytes / 8)) {        // nearly as far apart: if all moves alike, frames seem to come again a bit earlier or later. But their edges are where they are
+    const int64_t times = usual > 0 && D > usual ? (D + usual / 2) / usual : 1;
+    if (v->frames > 2 && w.frames > 2 && (D == usual ? !vf_even(v) && !vf_marked(&d, &w) : times < 9 && llabs(times * usual - D) < v->bytes / 8)) {        // nearly as far apart, or some frames at a time: if all moves alike, frames seem to come again a bit earlier or later. But their edges are where they are
         const VfData e = {in, n, v->q.R, wide, v->dx, d.sh}; double a = 0, b = 0; const int some = 12;
         for (int k = 0; k < some; k++) a += vf_check(&e, v->q, v->from[(int64_t)k * (v->frames - 1) / (some - 1)], v->h.p[0].H), b += vf_check(&d, w.q, w.from[(int64_t)k * (w.frames - 1) / (some - 1)], H);
         VF_SAY(" (edges %.0f instead of %.0f)", b / some, a / some);
-        if (b < 0.3 * a || (b < 0.5 * a && cost > 0.9 * before)) { free(w.from); return 0; }
+        const int whole = vf_even(v) && n % usual < usual / 64 && n % D >= D / 64;       // does the data consist of frames that far apart, but for a header?
+        if (b < 0.3 * a || (b < 0.5 * a && (cost > 0.9 * before || whole))) { free(w.from); return 0; }
     }
     // rows that are left over are rare if there are only frames, and a wrong number of rows leaves some
     const int64_t left = n - w.bytes * w.frames, left_ = n - v->bytes * v->frames; double much = left < g.R && left_ >= g.R ? 1.05 : left_ < g.R && left >= g.R ? 0.9 : 0.98;

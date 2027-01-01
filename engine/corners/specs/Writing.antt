@@ -1,0 +1,521 @@
+-- The other way: `there-and-back` says that data comes back out of which triangles were taken, whatever their corners are, as long as each is below the size that is written for its mesh, and
+-- `meshes-back` that what says where they are comes back too. Nothing here says that the triangles are those of a surface: that makes the data smaller, and has nothing to do with whether it
+-- comes back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Steps use when-true
+from Rattle.blocks.specs.Writing use put
+from Rattle.corners.specs use
+    Got, Made, Surface, bytes_of, cap, corner, corners, drawn, end, follow, fresh, gap_of, get, guesses, mesh_of, meshes, more_meshes, next, none, one, onward, restore, sound, taken, triangles, value_of, when,
+    with_a, with_b, with_c, with_count, with_form, with_more, with_number, with_size, within, woven
+from Rattle.corners.specs.Counting use all-under, code-small, code_of, guesses-good, limit, number-back
+from Rattle.corners.specs.Steps use next-four, next-short, next-two, stopped, through
+from Rattle.corners.types use Mesh
+from Rattle.headers.specs use Bytes, bytes-drop
+from Rattle.headers.specs.Writing use within-put
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, ⊤, ◌⊎◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-drop, drop_left, length, length-append, length-drop, length-take_of_le, take, take-add, take-append-drop, take_left
+from native.Nat use mul-le-mul, suc-mul
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- bytes
+
+pub bytes-append : (a b : List ℕ) → Bytes a → Bytes b → Bytes (a ++ b)
+bytes-append [] b x y = y
+bytes-append (v ∷ a) b x y = (x.0, bytes-append a b x.1 y)
+
+pub bytes-take : (n : ℕ) (l : List ℕ) → Bytes l → Bytes (take n l)
+bytes-take zero l b = tt
+bytes-take (suc n) [] b = tt
+bytes-take (suc n) (x ∷ l) b = (b.0, bytes-take n l b.1)
+
+-- ---- numbers of the data
+
+abbrev pub Two_or_four : ℕ → Type 0
+Two_or_four w = (w ≡ 2) ⊎ (w ≡ 4)
+
+-- The number of so many bytes with which l begins.
+unfoldable pub num : ℕ → List ℕ → ℕ
+num w l = get l 0 + get l 1 * 256 + cond (eqb w 2) 0 (get l 2 * 65536 + get l 3 * 16777216)
+
+num-two : (l : List ℕ) → 2 ≤ length l → Bytes l → (bytes_of 2 (num 2 l) ≡ take 2 l) × (num 2 l < limit 2)
+unfolding num bytes_of limit
+num-two [] le b = absurd (omega le)
+num-two (x ∷ []) le b = absurd (omega le)
+num-two (x ∷ y ∷ l) le b =
+    let v = x + y * 256 + 0 in
+    let one : v % 256 ≡ x = omega (b.0, b.1.0) in
+    let two : v / 256 % 256 ≡ y = omega (b.0, b.1.0) in
+    (ap (λ a. let l : List ℕ = [ a, v / 256 % 256 ] in l) one ∙ ap (λ a. let l : List ℕ = [ x, a ] in l) two, omega (b.0, b.1.0))
+
+num-four : (l : List ℕ) → 4 ≤ length l → Bytes l → (bytes_of 4 (num 4 l) ≡ take 4 l) × (num 4 l < limit 4)
+unfolding num bytes_of limit
+num-four [] le b = absurd (omega le)
+num-four (x ∷ []) le b = absurd (omega le)
+num-four (x ∷ y ∷ []) le b = absurd (omega le)
+num-four (x ∷ y ∷ z ∷ []) le b = absurd (omega le)
+num-four (x ∷ y ∷ z ∷ w ∷ l) le b =
+    let v = x + y * 256 + (z * 65536 + w * 16777216) in
+    let one : v % 256 ≡ x = omega (b.0, b.1.0, b.1.1.0, b.1.1.1.0) in
+    let two : v / 256 % 256 ≡ y = omega (b.0, b.1.0, b.1.1.0, b.1.1.1.0) in
+    let three : v / 65536 % 256 ≡ z = omega (b.0, b.1.0, b.1.1.0, b.1.1.1.0) in
+    let four : v / 16777216 ≡ w = omega (b.0, b.1.0, b.1.1.0, b.1.1.1.0) in
+    ( ap (λ a. let l : List ℕ = [ a, v / 256 % 256, v / 65536 % 256, v / 16777216 ] in l) one ∙ ap (λ a. let l : List ℕ = [ x, a, v / 65536 % 256, v / 16777216 ] in l) two
+        ∙ ap (λ a. let l : List ℕ = [ x, y, a, v / 16777216 ] in l) three ∙ ap (λ a. let l : List ℕ = [ x, y, z, a ] in l) four
+    , omega (b.0, b.1.0, b.1.1.0, b.1.1.1.0) )
+
+num-back : (w : ℕ) (l : List ℕ) → Two_or_four w → w ≤ length l → Bytes l → (bytes_of w (num w l) ≡ take w l) × (num w l < limit w)
+num-back w l (inl e) le b =
+    let long : 2 ≤ length l = omega (e, le) in subst (λ w. (bytes_of w (num w l) ≡ take w l) × (num w l < limit w)) (sym e) (num-two l long b)
+num-back w l (inr e) le b =
+    let long : 4 ≤ length l = omega (e, le) in subst (λ w. (bytes_of w (num w l) ≡ take w l) × (num w l < limit w)) (sym e) (num-four l long b)
+
+-- ---- one corner
+
+-- What stands for it among the bytes of all corners, and what among the others.
+unfoldable pub near_byte : ℕ → ℕ
+near_byte c = cond (ltb c 192) c (cond (ltb ((c - 192) / 65536) 63) (192 + (c - 192) / 65536) 255)
+
+unfoldable pub far_bytes : ℕ → List ℕ
+far_bytes c =
+    let e = c - 192 in
+    cond (ltb c 192) [] ([ e % 256, e / 256 % 256 ] ++ cond (ltb (e / 65536) 63) [] [ e / 65536 % 256, e / 16777216 ])
+
+near-is-byte : (c : ℕ) → near_byte c < 256
+unfolding near_byte
+near-is-byte c = grind_qf
+
+far-are-bytes : (c : ℕ) → c < 4294967296 → Bytes (far_bytes c) × (length (far_bytes c) ≤ 4)
+unfolding far_bytes
+far-are-bytes c lt = go (ltb c 192) (ltb ((c - 192) / 65536) 63)
+  where
+    e : ℕ
+    e = c - 192
+    go : (a b : Bool) → let l = cond a [] ([ e % 256, e / 256 % 256 ] ++ cond b [] [ e / 65536 % 256, e / 16777216 ]) in Bytes l × (length l ≤ 4)
+    go true b = (tt, omega)
+    go false true = ((omega, (omega, tt)), omega)
+    go false false = ((omega, (omega, (omega, (omega lt, tt)))), omega)
+
+next-back : (c : ℕ) (code far : List ℕ) → c < 4294967296 → next (near_byte c ∷ code) (far_bytes c ++ far) ≡ Some (c, code, far)
+unfolding near_byte far_bytes
+next-back c code far lt =
+    let cases : (c < 192) ⊎ ((192 ≤ c) × ((c - 192) / 65536 < 63)) ⊎ ((192 ≤ c) × (63 ≤ (c - 192) / 65536)) = grind in
+    elim cases [
+      | inl a ↦
+          let n : near_byte c ≡ c = grind_qf only (a) in
+          let f : far_bytes c ≡ [] = grind_qf only (a) in ap (λ f. next (near_byte c ∷ code) (f ++ far)) f ∙ next-short (near_byte c ∷ code) far c n a
+      | inr (inl a) ↦
+          let h = e / 65536 in
+          let n : near_byte c ≡ 192 + h = grind_qf only (a.0, a.1) in
+          let f : far_bytes c ≡ [ e % 256, e / 256 % 256 ] = grind_qf only (a.0, a.1) in
+          ap (λ f. next (near_byte c ∷ code) (f ++ far)) f ∙ next-two (near_byte c ∷ code) ([ e % 256, e / 256 % 256 ] ++ far) (192 + h) n omega (omega a.1) omega
+            ∙ ap (λ v. let x : ℕ × List ℕ × List ℕ = (v, code, far) in Some x) (let s : (e % 256 + e / 256 % 256 * 256 + (192 + h - 192) * 65536 + 192) % 4294967296 ≡ c = omega (a.0, lt) in s)
+      | inr (inr a) ↦
+          let n : near_byte c ≡ 255 = grind_qf only (a.0, a.1) in
+          let f : far_bytes c ≡ [ e % 256, e / 256 % 256, e / 65536 % 256, e / 16777216 ] = grind_qf only (a.0, a.1) in
+          ap (λ f. next (near_byte c ∷ code) (f ++ far)) f ∙ next-four (near_byte c ∷ code) ([ e % 256, e / 256 % 256, e / 65536 % 256, e / 16777216 ] ++ far) 255 n refl omega
+            ∙ ap (λ v. let x : ℕ × List ℕ × List ℕ = (v, code, far) in Some x)
+                (let s : (e % 256 + e / 256 % 256 * 256 + (e / 65536 % 256 + e / 16777216 * 256) * 65536 + 192) % 4294967296 ≡ c = omega (a.0, lt) in s)
+    ]
+  where
+    e : ℕ
+    e = c - 192
+
+unfoldable pub stands_for : Surface → Mesh → (k a b v : ℕ) → ℕ
+stands_for p m k a b v = code_of (guesses p (cap m) k a b) p.high m.wide v
+
+cap-low : (m : Mesh) → m.size < 4294967295 → cap m < limit m.wide
+unfolding cap limit
+cap-low m small = grind_qf only (small)
+
+stands-small : (p : Surface) (m : Mesh) (k a b v : ℕ) → m.size < 4294967295 → stands_for p m k a b v < 4294967296
+unfolding stands_for
+stands-small p m k a b v small =
+    let good = guesses-good p (cap m) k a b in
+    let g = guesses p (cap m) k a b in code-small g p.high m.wide v good.0 (all-under (cap m) (limit m.wide) g (cap-low m small) good.1) good.2
+
+corner-back : (p : Surface) (m : Mesh) (k a b v : ℕ) (code far : List ℕ) → m.size < 4294967295 → v < m.size → v < limit m.wide
+    → let c = stands_for p m k a b v in corner p m k a b (near_byte c ∷ code) (far_bytes c ++ far) ≡ Some (v, code, far)
+unfolding corner stands_for
+corner-back p m k a b v code far small lt fits =
+    let good = guesses-good p (cap m) k a b in
+    let g = guesses p (cap m) k a b in
+    let c = stands_for p m k a b v in
+    let back : value_of g p.high m.wide c ≡ v = number-back g p.high m.wide v good.0 (all-under (cap m) (limit m.wide) g (cap-low m small) good.1) good.2 fits in
+    let is : ltb v m.size ≡ true = grind_qf only (lt) in
+    through (next (near_byte c ∷ code) (far_bytes c ++ far)) (with_number p m k a b) (c, code, far) (next-back c code far (stands-small p m k a b v small))
+      ∙ ap (λ v. let x : Option (ℕ × List ℕ × List ℕ) = Some (v, code, far) in cond (ltb v m.size) x None) back
+      ∙ ap (λ b. let x : Option (ℕ × List ℕ × List ℕ) = Some (v, code, far) in cond b x None) is
+
+-- ---- the triangles of a mesh
+
+-- The one with which l begins.
+abbrev pub three : Mesh → List ℕ → ℕ × ℕ × ℕ
+three m l = (num m.wide l, num m.wide (drop m.wide l), num m.wide (drop (2 * m.wide) l))
+
+-- From one to the next.
+abbrev pub apart : Mesh → ℕ → ℕ
+apart m k = 3 * m.wide + gap_of m k
+
+unfoldable pub write_code : Mesh → ℕ → Surface → List ℕ → List ℕ
+write_code m zero p l = []
+write_code m (suc k) p l =
+    let t = three m l in
+    [ near_byte (stands_for p m 0 none none t.0), near_byte (stands_for p m 1 t.0 none t.1), near_byte (stands_for p m 2 t.0 t.1 t.2) ] ++ write_code m k (onward p t) (drop (apart m k) l)
+
+unfoldable pub write_far : Mesh → ℕ → Surface → List ℕ → List ℕ
+write_far m zero p l = []
+write_far m (suc k) p l =
+    let t = three m l in
+    far_bytes (stands_for p m 0 none none t.0) ++ (far_bytes (stands_for p m 1 t.0 none t.1) ++ (far_bytes (stands_for p m 2 t.0 t.1 t.2) ++ write_far m k (onward p t) (drop (apart m k) l)))
+
+-- What lies between them.
+unfoldable pub write_rest : Mesh → ℕ → List ℕ → List ℕ
+write_rest m zero l = []
+write_rest m (suc k) l = take (gap_of m k) (drop (3 * m.wide) l) ++ write_rest m k (drop (apart m k) l)
+
+unfoldable pub span : Mesh → ℕ → ℕ
+span m zero = 0
+span m (suc k) = apart m k + span m k
+
+-- Each number is below the size of the mesh.
+abbrev pub Below_size : Mesh → ℕ → List ℕ → Type 0
+Below_size m zero l = ⊤
+Below_size m (suc k) l = let t = three m l in (t.0 < m.size) × (t.1 < m.size) × (t.2 < m.size) × Below_size m k (drop (apart m k) l)
+
+abbrev pub Usual : Mesh → Type 0
+Usual m = Two_or_four m.wide × (m.size < 4294967295)
+
+three-back : (m : Mesh) (l : List ℕ) → Two_or_four m.wide → 3 * m.wide ≤ length l → Bytes l
+    → let t = three m l in (bytes_of m.wide t.0 ++ (bytes_of m.wide t.1 ++ bytes_of m.wide t.2) ≡ take (3 * m.wide) l) × (t.0 < limit m.wide) × (t.1 < limit m.wide) × (t.2 < limit m.wide)
+three-back m l w le b =
+    let n = m.wide in
+    let one = num-back n l w (omega le) b in
+    let two = num-back n (drop n l) w (omega (length-drop n l, le)) (bytes-drop n l b) in
+    let last = num-back n (drop (2 * n) l) w (omega (length-drop (2 * n) l, le)) (bytes-drop (2 * n) l b) in
+    let end : take n (drop n l) ++ take n (drop (2 * n) l) ≡ take (n + n) (drop n l) =
+          sym (take-add n n (drop n l) ∙ ap (λ r. take n (drop n l) ++ take n r) (drop-drop n n l ∙ ap (λ m. drop m l) (let e : n + n ≡ 2 * n = omega in e))) in
+    ( ap (λ x. x ++ (bytes_of n (num n (drop n l)) ++ bytes_of n (num n (drop (2 * n) l)))) one.0 ∙ ap (λ x. take n l ++ (x ++ bytes_of n (num n (drop (2 * n) l)))) two.0
+        ∙ ap (λ x. take n l ++ (take n (drop n l) ++ x)) last.0 ∙ ap (λ x. take n l ++ x) end ∙ sym (take-add n (n + n) l) ∙ ap (λ m. take m l) (let e : n + (n + n) ≡ 3 * n = omega in e)
+    , one.1, two.1, last.1 )
+
+four-parts : (o a b c d : List ℕ) → (((o ++ a) ++ b) ++ c) ++ d ≡ o ++ ((a ++ (b ++ c)) ++ d)
+four-parts o a b c d =
+    ap (λ x. (x ++ c) ++ d) (append_assoc o a b) ∙ ap (λ x. x ++ d) (append_assoc o (a ++ b) c) ∙ append_assoc o ((a ++ b) ++ c) d ∙ ap (λ x. o ++ (x ++ d)) (append_assoc a b c)
+
+far-parts : (a b c d e : List ℕ) → (a ++ (b ++ (c ++ d))) ++ e ≡ a ++ (b ++ (c ++ (d ++ e)))
+far-parts a b c d e = append_assoc a (b ++ (c ++ d)) e ∙ ap (λ x. a ++ x) (append_assoc b (c ++ d) e ∙ ap (λ x. b ++ x) (append_assoc c d e))
+
+pub triangles-back : (m : Mesh) (k : ℕ) (p : Surface) (l code far rest out : List ℕ) → Usual m → Bytes l → span m k ≤ length l → Below_size m k l
+    → triangles m k p (write_code m k p l ++ code) (write_far m k p l ++ far) (write_rest m k l ++ rest) out ≡ Some (record { code = code; far = far; rest = rest; out = out ++ take (span m k) l })
+unfolding triangles write_code write_far write_rest span
+triangles-back m zero p l code far rest out usual b le low = ap (λ o. let x : Made = record { code = code; far = far; rest = rest; out = o } in Some x) (sym (append-nil out))
+triangles-back m (suc k) p l code far rest out usual b le low =
+    let t = three m l in
+    let g = gap_of m k in
+    let l1 = drop (apart m k) l in
+    let q = onward p t in
+    let back = three-back m l usual.0 (omega le) b in
+    let c0 = stands_for p m 0 none none t.0 in
+    let c1 = stands_for p m 1 t.0 none t.1 in
+    let c2 = stands_for p m 2 t.0 t.1 t.2 in
+    let code3 = write_code m k q l1 ++ code in
+    let code2 = near_byte c2 ∷ code3 in
+    let code1 = near_byte c1 ∷ code2 in
+    let far3 = write_far m k q l1 ++ far in
+    let far2 = far_bytes c2 ++ far3 in
+    let far1 = far_bytes c1 ++ far2 in
+    let between = take g (drop (3 * m.wide) l) in
+    let rest3 = write_rest m k l1 ++ rest in
+    let r = between ++ rest3 in
+    let more = triangles m k in
+    let long : length between ≡ g = length-take_of_le g (drop (3 * m.wide) l) (omega (length-drop (3 * m.wide) l, le)) in
+    let gap_taken : take g r ≡ between = ap (λ n. take n r) (sym long) ∙ take_left between rest3 in
+    let gap_left : drop g r ≡ rest3 = ap (λ n. drop n r) (sym long) ∙ drop_left between rest3 in
+    let made : drawn m k t r out ≡ out ++ take (apart m k) l =
+          ap (λ x. (((out ++ bytes_of m.wide t.0) ++ bytes_of m.wide t.1) ++ bytes_of m.wide t.2) ++ x) gap_taken
+            ∙ four-parts out (bytes_of m.wide t.0) (bytes_of m.wide t.1) (bytes_of m.wide t.2) between ∙ ap (λ x. out ++ (x ++ between)) back.0
+            ∙ ap (λ x. out ++ x) (sym (take-add (3 * m.wide) g l)) in
+    let done : (out ++ take (apart m k) l) ++ take (span m k) l1 ≡ out ++ take (apart m k + span m k) l =
+          append_assoc out (take (apart m k) l) (take (span m k) l1) ∙ ap (λ x. out ++ x) (sym (take-add (apart m k) (span m k) l)) in
+    let rest_is : (between ++ write_rest m k l1) ++ rest ≡ r = append_assoc between (write_rest m k l1) rest in
+    let far_is : (far_bytes c0 ++ (far_bytes c1 ++ (far_bytes c2 ++ write_far m k q l1))) ++ far ≡ far_bytes c0 ++ far1 =
+          far-parts (far_bytes c0) (far_bytes c1) (far_bytes c2) (write_far m k q l1) far in
+    ap (λ f. follow (corner p m 0 none none (near_byte c0 ∷ code1) f) (with_a more p m k ((between ++ write_rest m k l1) ++ rest) out)) far_is
+      ∙ ap (λ r. follow (corner p m 0 none none (near_byte c0 ∷ code1) (far_bytes c0 ++ far1)) (with_a more p m k r out)) rest_is
+      ∙ through (corner p m 0 none none (near_byte c0 ∷ code1) (far_bytes c0 ++ far1)) (with_a more p m k r out) (t.0, code1, far1) (corner-back p m 0 none none t.0 code1 far1 usual.1 low.0 back.1)
+      ∙ through (corner p m 1 t.0 none (near_byte c1 ∷ code2) (far_bytes c1 ++ far2)) (with_b more p m k r out t.0) (t.1, code2, far2) (corner-back p m 1 t.0 none t.1 code2 far2 usual.1 low.1 back.2)
+      ∙ through (corner p m 2 t.0 t.1 (near_byte c2 ∷ code3) (far_bytes c2 ++ far3)) (with_c more p m k r out t.0 t.1) (t.2, code3, far3) (corner-back p m 2 t.0 t.1 t.2 code3 far3 usual.1 low.2 back.3)
+      ∙ ap (λ x. more q code3 far3 x (drawn m k t r out)) gap_left ∙ ap (more q code3 far3 rest3) made
+      ∙ triangles-back m k q l1 code far rest (out ++ take (apart m k) l) usual (bytes-drop (apart m k) l b) (omega (length-drop (apart m k) l, le)) low.3
+      ∙ ap (λ o. let x : Made = record { code = code; far = far; rest = rest; out = o } in Some x) done
+
+-- ---- all meshes
+
+unfoldable pub all_code : List Mesh → ℕ → List ℕ → List ℕ
+all_code [] from l = []
+all_code (m ∷ ms) from l = let l1 = drop (m.at - from) l in write_code m m.count fresh l1 ++ all_code ms (end m) (drop (span m m.count) l1)
+
+unfoldable pub all_far : List Mesh → ℕ → List ℕ → List ℕ
+all_far [] from l = []
+all_far (m ∷ ms) from l = let l1 = drop (m.at - from) l in write_far m m.count fresh l1 ++ all_far ms (end m) (drop (span m m.count) l1)
+
+unfoldable pub all_rest : List Mesh → ℕ → List ℕ → List ℕ
+all_rest [] from l = l
+all_rest (m ∷ ms) from l = let l1 = drop (m.at - from) l in take (m.at - from) l ++ (write_rest m m.count l1 ++ all_rest ms (end m) (drop (span m m.count) l1))
+
+-- The meshes lie one behind the other in l, which begins at `from`, and their numbers are below their sizes.
+abbrev pub There : List Mesh → ℕ → List ℕ → Type 0
+There [] from l = ⊤
+There (m ∷ ms) from l =
+    let l1 = drop (m.at - from) l in Usual m × (m.at - from + span m m.count ≤ length l) × Below_size m m.count l1 × There ms (end m) (drop (span m m.count) l1)
+
+pub woven-back : (ms : List Mesh) (from : ℕ) (l out : List ℕ) → Bytes l → There ms from l → woven ms from (all_code ms from l) (all_far ms from l) (all_rest ms from l) out ≡ Some (out ++ l)
+unfolding woven all_code all_far all_rest
+woven-back [] from l out b t = refl
+woven-back (m ∷ ms) from l out b t =
+    let cut = m.at - from in
+    let l1 = drop cut l in
+    let s = span m m.count in
+    let l2 = drop s l1 in
+    let code = all_code ms (end m) l2 in
+    let far = all_far ms (end m) l2 in
+    let rest = all_rest ms (end m) l2 in
+    let r = write_rest m m.count l1 ++ rest in
+    let long : length (take cut l) ≡ cut = length-take_of_le cut l (omega t.1) in
+    let first : take cut (take cut l ++ r) ≡ take cut l = ap (λ n. take n (take cut l ++ r)) (sym long) ∙ take_left (take cut l) r in
+    let others : drop cut (take cut l ++ r) ≡ r = ap (λ n. drop n (take cut l ++ r)) (sym long) ∙ drop_left (take cut l) r in
+    let after : Made → Option (List ℕ) = λ x. woven ms (end m) x.code x.far x.rest x.out in
+    let made : Made = record { code = code; far = far; rest = rest; out = (out ++ take cut l) ++ take s l1 } in
+    let all : ((out ++ take cut l) ++ take s l1) ++ l2 ≡ out ++ l =
+          append_assoc (out ++ take cut l) (take s l1) l2 ∙ ap (λ x. (out ++ take cut l) ++ x) (parts s l1) ∙ append_assoc out (take cut l) l1 ∙ ap (λ x. out ++ x) (parts cut l) in
+    ap (λ x. follow (triangles m m.count fresh (write_code m m.count fresh l1 ++ code) (write_far m m.count fresh l1 ++ far) x (out ++ take cut (take cut l ++ r))) after) others
+      ∙ ap (λ x. follow (triangles m m.count fresh (write_code m m.count fresh l1 ++ code) (write_far m m.count fresh l1 ++ far) r (out ++ x)) after) first
+      ∙ through (triangles m m.count fresh (write_code m m.count fresh l1 ++ code) (write_far m m.count fresh l1 ++ far) r (out ++ take cut l)) after made
+          (triangles-back m m.count fresh l1 code far rest (out ++ take cut l) t.0 (bytes-drop cut l b) (omega (length-drop cut l, t.1)) t.2)
+      ∙ woven-back ms (end m) l2 ((out ++ take cut l) ++ take s l1) (bytes-drop s l1 (bytes-drop cut l b)) t.3 ∙ ap (λ x. let d : Option (List ℕ) = Some x in d) all
+  where
+    parts : (n : ℕ) (l : List ℕ) → take n l ++ drop n l ≡ l
+    parts n l = take-append-drop n l
+
+-- Data comes back out of which triangles were taken.
+pub there-and-back : (ms : List Mesh) (d : List ℕ) → Bytes d → There ms 0 d → restore ms (all_code ms 0 d) (all_far ms 0 d) (all_rest ms 0 d) (length d) ≡ Some d
+unfolding restore
+there-and-back ms d b t =
+    through (woven ms 0 (all_code ms 0 d) (all_far ms 0 d) (all_rest ms 0 d) []) (λ x. when (eqb (length x) (length d)) (Some x)) d (woven-back ms 0 d [] b t) ∙ grind_qf
+
+-- ---- how much of each there is
+
+code-length : (m : Mesh) (k : ℕ) (p : Surface) (l : List ℕ) → length (write_code m k p l) ≡ 3 * k
+unfolding write_code
+code-length m zero p l = refl
+code-length m (suc k) p l = omega (code-length m k (onward p (three m l)) (drop (apart m k) l))
+
+far-length : (m : Mesh) (k : ℕ) (p : Surface) (l : List ℕ) → m.size < 4294967295 → (length (write_far m k p l) ≤ 12 * k) × Bytes (write_far m k p l)
+unfolding write_far
+far-length m zero p l small = (omega, tt)
+far-length m (suc k) p l small =
+    let t = three m l in
+    let a = far-are-bytes (stands_for p m 0 none none t.0) (stands-small p m 0 none none t.0 small) in
+    let b = far-are-bytes (stands_for p m 1 t.0 none t.1) (stands-small p m 1 t.0 none t.1 small) in
+    let c = far-are-bytes (stands_for p m 2 t.0 t.1 t.2) (stands-small p m 2 t.0 t.1 t.2 small) in
+    let x = far_bytes (stands_for p m 0 none none t.0) in
+    let y = far_bytes (stands_for p m 1 t.0 none t.1) in
+    let z = far_bytes (stands_for p m 2 t.0 t.1 t.2) in
+    let more = write_far m k (onward p t) (drop (apart m k) l) in
+    let rest = far-length m k (onward p t) (drop (apart m k) l) small in
+    ( omega (length-append x (y ++ (z ++ more)), length-append y (z ++ more), length-append z more, a.1, b.1, c.1, rest.0)
+    , bytes-append x (y ++ (z ++ more)) a.0 (bytes-append y (z ++ more) b.0 (bytes-append z more c.0 rest.1)) )
+
+code-bytes : (m : Mesh) (k : ℕ) (p : Surface) (l : List ℕ) → Bytes (write_code m k p l)
+unfolding write_code
+code-bytes m zero p l = tt
+code-bytes m (suc k) p l =
+    let t = three m l in
+    ( near-is-byte (stands_for p m 0 none none t.0)
+    , (near-is-byte (stands_for p m 1 t.0 none t.1), (near-is-byte (stands_for p m 2 t.0 t.1 t.2), code-bytes m k (onward p t) (drop (apart m k) l))) )
+
+rest-length : (m : Mesh) (k : ℕ) (l : List ℕ) → span m k ≤ length l → length (write_rest m k l) + k * (3 * m.wide) ≡ span m k
+unfolding write_rest span
+rest-length m zero l le = omega
+rest-length m (suc k) l le =
+    let g = gap_of m k in
+    let between = take g (drop (3 * m.wide) l) in
+    let more = write_rest m k (drop (apart m k) l) in
+    omega (length-append between more, length-take_of_le g (drop (3 * m.wide) l) (omega (length-drop (3 * m.wide) l, le)), rest-length m k (drop (apart m k) l) (omega (length-drop (apart m k) l, le))
+      , suc-mul k (3 * m.wide))
+
+rest-bytes : (m : Mesh) (k : ℕ) (l : List ℕ) → Bytes l → Bytes (write_rest m k l)
+unfolding write_rest
+rest-bytes m zero l b = tt
+rest-bytes m (suc k) l b =
+    bytes-append (take (gap_of m k) (drop (3 * m.wide) l)) (write_rest m k (drop (apart m k) l)) (bytes-take (gap_of m k) (drop (3 * m.wide) l) (bytes-drop (3 * m.wide) l b))
+      (rest-bytes m k (drop (apart m k) l) (bytes-drop (apart m k) l b))
+
+pub all-code : (ms : List Mesh) (from : ℕ) (l : List ℕ) → (length (all_code ms from l) ≡ corners ms) × Bytes (all_code ms from l)
+unfolding all_code corners
+all-code [] from l = (refl, tt)
+all-code (m ∷ ms) from l =
+    let l1 = drop (m.at - from) l in
+    let l2 = drop (span m m.count) l1 in
+    let a = write_code m m.count fresh l1 in
+    let more = all-code ms (end m) l2 in
+    (omega (length-append a (all_code ms (end m) l2), code-length m m.count fresh l1, more.0), bytes-append a (all_code ms (end m) l2) (code-bytes m m.count fresh l1) more.1)
+
+pub all-far : (ms : List Mesh) (from : ℕ) (l : List ℕ) → There ms from l → (length (all_far ms from l) ≤ 4 * corners ms) × Bytes (all_far ms from l)
+unfolding all_far corners
+all-far [] from l t = (omega, tt)
+all-far (m ∷ ms) from l t =
+    let l1 = drop (m.at - from) l in
+    let l2 = drop (span m m.count) l1 in
+    let a = write_far m m.count fresh l1 in
+    let one = far-length m m.count fresh l1 t.0.1 in
+    let more = all-far ms (end m) l2 t.3 in (omega (length-append a (all_far ms (end m) l2), one.0, more.0), bytes-append a (all_far ms (end m) l2) one.1 more.1)
+
+pub all-rest : (ms : List Mesh) (from : ℕ) (l : List ℕ) → Bytes l → There ms from l → (length (all_rest ms from l) + taken ms ≡ length l) × Bytes (all_rest ms from l)
+unfolding all_rest taken
+all-rest [] from l b t = (omega, b)
+all-rest (m ∷ ms) from l b t =
+    let cut = m.at - from in
+    let l1 = drop cut l in
+    let s = span m m.count in
+    let l2 = drop s l1 in
+    let b1 = bytes-drop cut l b in
+    let w = write_rest m m.count l1 in
+    let r = all_rest ms (end m) l2 in
+    let more = all-rest ms (end m) l2 (bytes-drop s l1 b1) t.3 in
+    let product : m.count * (3 * m.wide) ≡ 3 * m.count * m.wide = grind in
+    ( omega (length-append (take cut l) (w ++ r), length-append w r, length-take_of_le cut l (omega t.1), rest-length m m.count l1 (omega (length-drop cut l, t.1)), more.0, length-drop s l1
+        , length-drop cut l, t.1, product)
+    , bytes-append (take cut l) (w ++ r) (bytes-take cut l b) (bytes-append w r (rest-bytes m m.count l1 b1) more.1) )
+
+-- Each corner takes at least two bytes.
+pub corners-few : (ms : List Mesh) (from : ℕ) (l : List ℕ) → There ms from l → 2 * corners ms ≤ taken ms
+unfolding corners taken
+corners-few [] from l t = omega
+corners-few (m ∷ ms) from l t =
+    let wide : 2 ≤ m.wide = elim t.0.0 [ inl two ↦ omega two | inr four ↦ omega four ] in
+    let these : 3 * m.count * 2 ≤ 3 * m.count * m.wide = mul-le-mul (let x : 3 * m.count ≤ 3 * m.count = omega in x) wide in
+    omega (these, corners-few ms (end m) (drop (span m m.count) (drop (m.at - from) l)) t.3)
+
+-- ---- what says where they are
+
+abbrev form_of : Mesh → ℕ
+form_of m = 4 * m.wide + m.gap
+
+pub put_mesh : ℕ → Mesh → List ℕ → List ℕ
+put_mesh from m tail = put (m.at - from) ++ (put m.count ++ (put m.size ++ (put (form_of m) ++ tail)))
+
+-- What is written for meshes, each of which begins behind the one before.
+pub put_meshes : ℕ → List Mesh → List ℕ → List ℕ
+put_meshes from [] tail = tail
+put_meshes from (m ∷ ms) tail = put_mesh from m (put_meshes (end m) ms tail)
+
+put_mesh-append : (from : ℕ) (m : Mesh) (a b : List ℕ) → put_mesh from m a ++ b ≡ put_mesh from m (a ++ b)
+unfolding put_mesh
+put_mesh-append from m a b =
+    let x = put (m.at - from) in
+    let y = put m.count in
+    let z = put m.size in
+    let w = put (form_of m) in far-parts x y z (w ++ a) b ∙ ap (λ l. x ++ (y ++ (z ++ l))) (append_assoc w a b)
+
+pub put_meshes-append : (from : ℕ) (ms : List Mesh) (a b : List ℕ) → put_meshes from ms a ++ b ≡ put_meshes from ms (a ++ b)
+unfolding put_meshes
+put_meshes-append from [] a b = refl
+put_meshes-append from (m ∷ ms) a b = put_mesh-append from m (put_meshes (end m) ms a) b ∙ ap (put_mesh from m) (put_meshes-append (end m) ms a b)
+
+ends-at : (m : Mesh) (n : ℕ) → end m ≤ n → m.at + (m.count - 1) * (3 * m.wide + m.gap) + 3 * m.wide ≤ n
+unfolding end
+ends-at m n le = le
+
+-- Meshes that a packer finds in n bytes: they lie one behind the other, and each is sound.
+abbrev pub Found : (n from : ℕ) → List Mesh → Type 0
+Found n from [] = ⊤
+Found n from (m ∷ ms) = (from ≤ m.at) × (1 ≤ m.size) × (sound m n ≡ true) × Found n (end m) ms
+
+abbrev Sound_parts : Mesh → ℕ → Type 0
+Sound_parts m n = Two_or_four m.wide × (m.gap ≤ 4) × (1 ≤ m.count) × (m.size ≤ 3 * m.count) × (end m ≤ n) × (m.count ≤ n)
+
+sound-parts : (m : Mesh) (n : ℕ) → sound m n ≡ true → Sound_parts m n
+unfolding sound
+sound-parts m n is =
+    let all : ((m.wide ≡ 2) ⊎ (m.wide ≡ 4)) × (m.gap ≤ 4) × (1 ≤ m.count) × (m.size ≤ 3 * m.count) × (end m ≤ n) = grind only (is) in
+    let least : 6 ≤ 3 * m.wide + m.gap = elim all.0 [ | inl e ↦ omega e | inr e ↦ omega e ] in
+    let far : (m.count - 1) * 6 ≤ (m.count - 1) * (3 * m.wide + m.gap) = mul-le-mul omega least in
+    let parts = ends-at m n all.4 in
+    let thick : 6 ≤ 3 * m.wide = elim all.0 [ | inl e ↦ omega e | inr e ↦ omega e ] in (all.0, all.1, all.2, all.3, all.4, omega (far, parts, thick, all.2))
+
+one-back : (n from : ℕ) (m : Mesh) (tail : List ℕ) → n ≤ 1073741824 → from ≤ m.at → 1 ≤ m.size → sound m n ≡ true → one n from (put_mesh from m tail) ≡ Some (m, tail)
+unfolding one put_mesh
+one-back n from m tail small after some is =
+    let s = sound-parts m n is in
+    let more = m.at - from in
+    let form = form_of m in
+    let l4 = put form ++ tail in
+    let l3 = put m.size ++ l4 in
+    let l2 = put m.count ++ l3 in
+    let high : m.at ≤ n = omega (ends-at m n s.4) in
+    let form_small : form ≤ 23 = elim s.0 [ | inl e ↦ omega (e, s.1) | inr e ↦ omega (e, s.1) ] in
+    let at_ : from + more ≡ m.at = omega after in
+    let wide_ : form / 8 * 2 ≡ m.wide = elim s.0 [ | inl e ↦ omega (e, s.1) | inr e ↦ omega (e, s.1) ] in
+    let gap_ : form % 8 ≡ m.gap = elim s.0 [ | inl e ↦ omega (e, s.1) | inr e ↦ omega (e, s.1) ] in
+    let same : mesh_of from more m.count m.size form ≡ m =
+          ap (λ a. let x : Mesh = record { at = a; count = m.count; size = m.size; wide = form / 8 * 2; gap = form % 8 } in x) at_
+            ∙ ap (λ a. let x : Mesh = record { at = m.at; count = m.count; size = m.size; wide = a; gap = form % 8 } in x) wide_
+            ∙ ap (λ a. let x : Mesh = record { at = m.at; count = m.count; size = m.size; wide = m.wide; gap = a } in x) gap_ in
+    through (within 0 (n - from) (put more ++ l2)) (with_more n from) (more, l2) (within-put 0 (n - from) more l2 omega (omega (high, after)) (omega (high, small)))
+      ∙ through (within 1 n l2) (with_count n from more) (m.count, l3) (within-put 1 n m.count l3 s.2 s.5 (omega (s.5, small)))
+      ∙ through (within 1 4294967295 l3) (with_size n from more m.count) (m.size, l4) (within-put 1 4294967295 m.size l4 some (omega (s.3, s.5, small)) (omega (s.3, s.5, small)))
+      ∙ through (within 0 23 l4) (with_form n from more m.count m.size) (form, tail) (within-put 0 23 form tail omega form_small (omega form_small))
+      ∙ ap (λ m. when (sound m n) (let x : Option (Mesh × List ℕ) = Some (m, tail) in x)) same ∙ when-true (sound m n) (Some (m, tail)) is
+
+meshes-more : (n from : ℕ) (ms got : List Mesh) (tail : List ℕ) → n ≤ 1073741824 → Found n from ms → more_meshes (length ms) n from got (put_meshes from ms tail) ≡ Some (got ++ ms, tail)
+unfolding more_meshes put_meshes
+meshes-more n from [] got tail small f = ap (λ (l : List Mesh). let x : Got (List Mesh) = Some (l, tail) in x) (sym (append-nil got))
+meshes-more n from (m ∷ ms) got tail small f =
+    let rest = put_meshes (end m) ms tail in
+    through (one n from (put_mesh from m rest)) (λ x. more_meshes (length ms) n (end x.0) (got ++ [ x.0 ]) x.1) (m, rest) (one-back n from m rest small f.0 f.1 f.2)
+      ∙ meshes-more n (end m) ms (got ++ [ m ]) tail small f.3 ∙ ap (λ (l : List Mesh). let x : Got (List Mesh) = Some (l, tail) in x) (append_assoc got [ m ] ms)
+
+-- They are read as they were written, whatever follows.
+pub meshes-back : (n : ℕ) (ms : List Mesh) (tail : List ℕ) → n ≤ 1073741824 → 1 ≤ length ms → length ms ≤ 4096 → Found n 0 ms → meshes n (put (length ms) ++ put_meshes 0 ms tail) ≡ Some (ms, tail)
+unfolding meshes
+meshes-back n ms tail small some few f =
+    let l = put_meshes 0 ms tail in
+    through (within 1 4096 (put (length ms) ++ l)) (λ (many : ℕ × List ℕ). more_meshes many.0 n 0 [] many.1) (length ms, l) (within-put 1 4096 (length ms) l some few (omega few))
+      ∙ meshes-more n 0 ms [] tail small f
+
+-- ---- a packer's meshes lie where they have to
+
+-- Each number of each triangle is below the size of its mesh.
+abbrev pub Below : List Mesh → ℕ → List ℕ → Type 0
+Below [] from l = ⊤
+Below (m ∷ ms) from l = let l1 = drop (m.at - from) l in Below_size m m.count l1 × Below ms (end m) (drop (span m m.count) l1)
+
+span-is : (m : Mesh) (k : ℕ) → span m (suc k) ≡ k * (3 * m.wide + m.gap) + 3 * m.wide
+unfolding span
+span-is m zero = omega
+span-is m (suc k) =
+    let gap : gap_of m (suc k) ≡ m.gap = grind_qf in omega (gap, span-is m k, suc-mul k (3 * m.wide + m.gap))
+
+end-is : (m : Mesh) → 1 ≤ m.count → end m ≡ m.at + span m m.count
+unfolding end
+end-is m some = go m.count refl
+  where
+    go : (c : ℕ) → c ≡ m.count → m.at + (c - 1) * (3 * m.wide + m.gap) + 3 * m.wide ≡ m.at + span m c
+    go zero e = absurd (omega (some, e))
+    go (suc k) e = ap (λ j. m.at + j * (3 * m.wide + m.gap) + 3 * m.wide) (let o : suc k - 1 ≡ k = omega in o) ∙ omega (span-is m k)
+
+pub found-there : (n from : ℕ) (ms : List Mesh) (l : List ℕ) → n ≤ 1073741824 → from + length l ≡ n → Found n from ms → Below ms from l → There ms from l
+found-there n from [] l small long f b = tt
+found-there n from (m ∷ ms) l small long f b =
+    let s = sound-parts m n f.2 in
+    let e = end-is m s.2 in
+    let cut = m.at - from in
+    let l1 = drop cut l in
+    let l2 = drop (span m m.count) l1 in
+    ( (s.0, omega (s.3, s.5, small)), omega (e, s.4, f.0, long), b.0
+    , found-there n (end m) ms l2 small (omega (length-drop (span m m.count) l1, length-drop cut l, e, s.4, f.0, long)) f.3 b.1 )

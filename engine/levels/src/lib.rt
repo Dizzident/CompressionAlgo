@@ -1,0 +1,132 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The values that occur in a plane of a film: `VMap` of `prototype/fast/vid.h`. Many never may: 8 bits are often kept as 10, or 10 as 16, or they were stretched
+//! to a larger range. A sample is then told by how many of those that occur are smaller, its rank.
+
+use headers::within;
+use lists::at16;
+
+ghost { from native.List use drop };
+
+/// The values that occur, from the least one on, 2 to 16384 of them.
+#[derive(Drop)]
+pub struct Levels {
+    /// If they are all numbers whose lowest bits are 0: how many bits these are. Or 16, and the tables tell.
+    pub shift: u8,
+    pub values: Vec<u16>,
+    /// Of each value: the rank of the greatest one that occurs and isn't above it.
+    pub ranks: Vec<u16>,
+}
+
+/// The value of rank s.
+#[inline(always)]
+pub fn value(m: &Levels, s: u16) -> u16
+    ensures { result ≡ specs.value m.now s }
+{
+    if m.shift < 16 {
+        return (((s as u32) << m.shift as u32) % 65536) as u16;
+    }
+    let i = s as usize % 16384;
+    at16(&m.values, if i < m.values.len() { i } else { m.values.len().saturating_sub(1) })
+}
+
+/// The rank of value v.
+#[inline(always)]
+pub fn rank(m: &Levels, v: u16) -> u16
+    ensures { result ≡ specs.rank m.now v }
+{
+    if m.shift < 16 { v >> m.shift as u32 } else { at16(&m.ranks, v as usize) }
+}
+
+/// All values of 14 bits, with `shift` bits below them that are 0.
+pub fn shifted(shift: u8) -> Levels
+    ensures { result ≡ specs.shifted shift }
+{
+    Levels { shift, values: Vec::new(), ranks: Vec::new() }
+}
+
+// ---- from the notes
+
+/// Some of them, and whether all steps from one to the next were the same up to here.
+#[derive(Drop)]
+struct Run {
+    values: Vec<u16>,
+    last: u32,
+    step: u32,
+    even: bool,
+}
+
+/// The next ones, all by the same step: how large that is, and how many they are.
+fn run(r: &[u8], at: usize, used: usize, most: u32, w: Run) -> Option<(Run, usize)>
+    requires { (at ≤ length r.now) × (used ≤ 16384) × (most ≤ 65535) }
+    ensures all { specs.run used most (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    if w.values.len() >= used {
+        return Some((w, at));
+    }
+    let (step, i) = within(r, at, 1, most as u64)?;
+    let (many, i) = within(r, i, 1, (used - w.values.len()) as u64)?;
+    if step * many > most.saturating_sub(w.last) as u64 {
+        return None;
+    }
+    let mut w = w;
+    for _ in 0..many {
+        w.last = w.last.saturating_add(step as u32);
+        w.values.push((w.last % 65536) as u16);
+    }
+    w.even = w.even && (w.step == 0 || w.step == step as u32);
+    w.step = step as u32;
+    Some((w, i))
+}
+
+/// How many bits at the bottom of all values are 0, if they are all such numbers from 0 on, or 16.
+fn shift(w: &Run) -> u8
+    ensures { result ≡ specs.shift w.now }
+{
+    let mut z: u8 = 16;
+    if w.even && at16(&w.values, 0) == 0 {
+        for i in 0..16u8 {
+            if w.step == 1u32 << i as u32 {
+                z = i;
+            }
+        }
+    }
+    z
+}
+
+/// The ranks of all values. Each that occurs is greater than the one before, so none is passed over.
+fn ranks(values: &[u16]) -> Vec<u16>
+    ensures { result ≡ specs.ranks values.now }
+{
+    let mut l: Vec<u16> = Vec::new();
+    let mut n: usize = 0;
+    for v in 0..65536u32 {
+        if n + 1 < values.len() && at16(values, n + 1) as u32 <= v {
+            n += 1;
+        }
+        l.push((n % 65536) as u16);
+    }
+    l
+}
+
+/// `used` values, of which the greatest one may be `most`.
+pub fn levels(r: &[u8], at: usize, used: usize, most: u32) -> Option<(Levels, usize)>
+    requires { (at ≤ length r.now) × (used ≤ 16384) × (most ≤ 65535) }
+    ensures all { specs.levels used most (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    let (first, i) = within(r, at, 0, most as u64)?;
+    let mut w = Run { values: Vec::new(), last: first as u32, step: 0, even: true };
+    w.values.push(first as u16);
+    let mut i = i;
+    for _ in 0..used {
+        let (a, j) = run(r, i, used, most, w)?;
+        w = a;
+        i = j;
+    }
+    let shift = shift(&w);
+    let ranks = ranks(&w.values);
+    Some((Levels { shift, values: w.values, ranks }, i))
+}

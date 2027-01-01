@@ -1,7 +1,10 @@
 -- Path 24 of prototype/fast/fast.c: `restore rest n room l` puts the pictures that the notes l tell of back between the bytes that stood around them.
--- Everything here takes the same steps as cosines_decode does. How a picture is written is in Rattle.scans.specs, and how its numbers were packed in Rattle.squares.specs.
+-- Everything here takes the same steps as cosines_decode does. How a picture is written is in Rattle.scans.specs, and how its numbers were packed in Rattle.bands.specs.
 
 pub mod Lengths
+pub mod Saying
+pub mod Writing
+pub mod Example
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 pub from Rattle.cosines.types use Parts, Plain, Seen, Sizes, Steps
@@ -10,7 +13,9 @@ from Rattle.lists.specs use get
 pub from Rattle.reading.specs use Long
 from Rattle.scans.specs use Small, group, table, write, write_pass
 from Rattle.scans.types use Four, Ink, Lay, Pass, Table
-from Rattle.squares.specs use band
+from Rattle.bands.specs use band, tables_for
+from Rattle.bands.types use Way
+from Rattle.drawn.types use Tables
 from RattleGenerated.Prelude use None, Option, Some, ⊤, ℤ
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, take
@@ -33,19 +38,19 @@ rows s = (s.groups + s.across - 1) / s.across
 -- ---- the notes on a picture
 
 abbrev pub sized : ℕ → ℕ → ℕ × List ℕ → Next Sizes
-sized first groups across = Some (record { g = group (first % 7); passes = first / 7; groups = groups; across = across.0 }, across.1)
+sized first groups across = Some (record { g = group (first % 10); passes = first / 10; groups = groups; across = across.0 }, across.1)
 
 abbrev pub with_groups : ℕ → ℕ × List ℕ → Next Sizes
 with_groups first groups = follow (within 2 4096 groups.1) (sized first groups.0)
 
 abbrev pub with_first : ℕ × List ℕ → Next Sizes
-with_first first = follow (within 1 (most (group (first.0 % 7)).many) first.1) (with_groups first.0)
+with_first first = follow (within 1 (most (group (first.0 % 10)).many) first.1) (with_groups first.0)
 
 unfoldable pub sizes : List ℕ → Next Sizes
-sizes l = follow (within 0 174 l) with_first
+sizes l = follow (within 0 249 l) with_first
 
 abbrev pub Good : Sizes → Type 0
-Good s = Small s.g × (0 < s.g.colors) × (s.g.colors ≤ 3) × (2 ≤ s.across) × (s.across ≤ 4096) × (0 < s.groups) × (s.groups ≤ 6291456)
+Good s = Small s.g × (0 < s.g.colors) × (s.g.colors ≤ 4) × (2 ≤ s.across) × (s.across ≤ 4096) × (0 < s.groups) × (s.groups ≤ 6291456)
 
 abbrev pub Sized : Option (Sizes × ℕ) → Type 0
 Sized None = ⊤
@@ -119,7 +124,7 @@ parted cut x = Some (record { cut = cut / 2; cut2 = cut % 2; passes = x.0.0; gap
 
 abbrev pub with_cut : Sizes → ℕ → ℕ × List ℕ → Next Parts
 with_cut s n x =
-    cond (not (eqb (s.groups % s.across) 0) || (leb s.g.wide (x.0 / 2) || leb s.g.high (x.0 % 2))) None
+    cond (ltb 3 s.g.colors || (not (eqb (s.groups % s.across) 0) || (leb s.g.wide (x.0 / 2) || leb s.g.high (x.0 % 2)))) None
       (follow (passes s.passes 0 n s.g.colors [] [] x.1) (parted x.0))
 
 unfoldable pub parts : Sizes → ℕ → List ℕ → Next Parts
@@ -161,27 +166,35 @@ four d p =
 unfoldable pub takes : Sizes → ℕ → ℕ
 takes s bands =
     let down = (rows s + bands - 1) / bands in
-    let first = 130 * ((s.across * s.g.wide + 2) * (down * s.g.high + 1)) in
-    let other = 130 * ((s.across + 2) * (down + 1)) in 128 * (s.groups * s.g.many) + first + (s.g.colors - 1) * other
+    let first = 158 * ((s.across * s.g.wide + 2) * (down * s.g.high + 1)) in
+    let other = 158 * ((s.across + 2) * (down + 1)) in
+    128 * (s.groups * s.g.many) + cond (ltb 3 s.g.colors) 2 1 * first + cond (ltb 1 s.g.colors) 2 0 * other
 
-unfoldable pub one_band : List ℕ → Sizes → ℕ → ℕ → List ℕ → List ℕ → List ℤ → Bool × List ℤ
-one_band input s bands b steps steps2 x =
+unfoldable pub one_band : List ℕ → Sizes → ℕ → ℕ → Tables → Way → List ℕ → List ℕ → List ℤ → Bool × List ℤ
+one_band input s bands b t way steps steps2 x =
     let top = rows s * b / bands in
-    let end = rows s * (b + 1) / bands in band input s.g s.across (end - top) (least (end * s.across) s.groups - top * s.across) steps steps2 x
+    let end = rows s * (b + 1) / bands in
+    band input (record { g = s.g; across = s.across; down = end - top; steps = record { now = steps }; steps2 = record { now = steps2 } }) t way
+      (least (end * s.across) s.groups - top * s.across) x
 
 -- The next bands from band b on, behind the numbers that are there.
-unfoldable pub bands_from : ℕ → ℕ → Sizes → ℕ → List ℕ → List ℕ → List ℤ → List ℕ → Next (List ℤ)
-bands_from zero b s bands steps steps2 x l = Some (x, l)
-bands_from (suc left) b s bands steps steps2 x l =
+unfoldable pub bands_from : ℕ → ℕ → Sizes → ℕ → Tables → Way → List ℕ → List ℕ → List ℤ → List ℕ → Next (List ℤ)
+bands_from zero b s bands t way steps steps2 x l = Some (x, l)
+bands_from (suc left) b s bands t way steps steps2 x l =
     follow (stream l)
       (λ (input : List ℕ × List ℕ).
-        cond (one_band input.0 s bands b steps steps2 x).0 (bands_from left (suc b) s bands steps steps2 (one_band input.0 s bands b steps steps2 x).1 input.1) None)
+        cond (one_band input.0 s bands b t way steps steps2 x).0 (bands_from left (suc b) s bands t way steps steps2 (one_band input.0 s bands b t way steps steps2 x).1 input.1) None)
+
+-- How the numbers of all bands were packed is said with how many there are.
+unfoldable pub way_of : ℕ → Way
+way_of n = record { coarse = eqb (n % 2) 1; again = eqb (n / 2 % 2) 1 }
 
 abbrev pub in_bands : Sizes → Steps → List ℕ → ℕ → ℕ × List ℕ → Next (List ℤ)
-in_bands s q d room x = cond (ltb room (takes s x.0)) None (bands_from x.0 0 s x.0 (list d q.first) (list d q.others) [] x.1)
+in_bands s q d room x =
+    let bands = x.0 / 4 in cond (ltb room (takes s bands)) None (bands_from bands 0 s bands (tables_for (way_of x.0)) (way_of x.0) (list d q.first) (list d q.others) [] x.1)
 
 unfoldable pub numbers : Sizes → Steps → List ℕ → ℕ → List ℕ → Next (List ℤ)
-numbers s q d room l = follow (within 1 (least (rows s) 16) l) (in_bands s q d room)
+numbers s q d room l = follow (within 4 (4 * least (rows s) 16 + 3) l) (in_bands s q d room)
 
 -- ---- how it is written
 

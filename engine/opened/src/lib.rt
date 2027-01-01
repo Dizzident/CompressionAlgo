@@ -11,6 +11,7 @@ use blocks::join;
 use choices::{counted, even, several, Source};
 use holes::{fill, Rules};
 use lists::{at32, at8, put32, put8};
+use lzw::{packed as packed_again, Noted};
 use streams::reads::{habits, mode, number, stream};
 use streams::{packer, Habits, Notes};
 use sums::checksum;
@@ -131,7 +132,7 @@ fn size(f: &mut Source<'_>, t: &mut Vec<u16>, last: u64) -> u64
 
 /// How long the pieces are, or `false` if that can't be.
 fn sizes(f: &mut Source<'_>, t: &mut Vec<u16>, all: &mut Vec<u32>, count: usize) -> bool
-    ensures { (place f.new, t.new, all.new, result) ≡ specs.sizes count types.NONE (place f.old) t.old all.old }
+    ensures { (place f.new, t.new, all.new, result) ≡ specs.sizes count specs.NONE (place f.old) t.old all.old }
 {
     let mut last = NONE;
     let mut k = count;
@@ -270,6 +271,16 @@ fn between(w: &mut Now, rest: &[u8], gap: u64, n: usize, noted: bool)
     w.a += gap as usize;
 }
 
+/// Whether the blocks of a stream may be a byte longer than the length that is noted.
+fn loose(by: &Option<Noted>) -> bool
+    ensures { result ≡ specs.loose by.now }
+{
+    match by {
+        None => false,
+        Some(x) => x.loose,
+    }
+}
+
 /// The next stream of LZW. The byte before it says how many bits a symbol has.
 fn of_lzw(w: &mut Now, symbols: &[u8], h: &Habits, n: usize)
     ensures { w.new ≡ specs.of_lzw symbols.now h.now n w.old }
@@ -277,12 +288,12 @@ fn of_lzw(w: &mut Now, symbols: &[u8], h: &Habits, n: usize)
     let at = w.out.len();
     let bits = if at > 0 { at8(&w.out, at - 1) as u32 } else { 0 };
     let less = h.less % 4294967296;
-    if bits < 2 || bits > 8 || at > n || w.c > symbols.len() || h.size > (symbols.len() - w.c) as u64 || less > 254 {
+    if bits < 2 || bits > 8 || at > n || w.c > symbols.len() || h.size > (symbols.len() - w.c) as u64 || less > 254 || (less == 0 && loose(&h.by)) {
         w.fine = false;
         return;
     }
     let end = w.c + h.size as usize;
-    match lzw::pack(&symbols[w.c..end], bits, h.every, 255 - less as u8, h.spare, n - at) {
+    match packed_again(&symbols[w.c..end], bits, h.every, 255 - less as u8, h.spare, &h.by, n - at) {
         None => {
             w.fine = false;
         }
@@ -478,8 +489,13 @@ fn next(s: &mut Source<'_>, f: &mut Source<'_>, w: &mut Now, parts: &Parts, more
         return;
     }
     if w.last == 0 {
-        let h = habits(s, &mut w.notes);
-        of_lzw(w, &parts.symbols, &h, n);
+        let left = parts.symbols.len().saturating_sub(w.c) as u64;
+        match habits(s, &mut w.notes, left, w.room) {
+            None => {
+                w.fine = false;
+            }
+            Some(h) => of_lzw(w, &parts.symbols, &h, n),
+        }
         return;
     }
     let size = number(s, &mut w.notes, 5);

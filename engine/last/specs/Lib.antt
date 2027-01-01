@@ -1,6 +1,7 @@
 -- Bytes foretold by the last bytes: `LnState`, `ln_byte` and `ln_piece` of prototype/fast/lastcm.h. What is sent is a tree of bits
 -- (`Tree` of Rattle.choices.specs), each with its probability; its leaves are what comes out, and what is learned.
 
+pub mod Values
 pub mod Fresh
 pub mod Lengths
 pub mod Writing
@@ -12,15 +13,20 @@ use Rattle.backward.specs as backward
 use Rattle.contexts.specs as contexts
 use Rattle.followed.specs as followed
 use Rattle.kept.specs as kept
+use Rattle.leaps.specs as leaps
 use Rattle.matches.specs as matches
 use Rattle.nearby.specs as nearby
+pub use Rattle.opinion.specs as opinions
+from Rattle.opinion.types use Opinion, View
+use Rattle.paired.specs as paired
 use Rattle.past.specs as past
 use Rattle.spelling.specs as spelling
 use Rattle.switches.specs as switches
 use Rattle.voices.specs as voices
 from Rattle.asking.types use Place, Question
-from Rattle.choices.specs use Tree, ask, bind, bit, bit24, done
-from Rattle.last.types use Front, Last, Scene
+from Rattle.choices.specs use Tree, ask, bind, bit, bit16, bit24, done
+from Rattle.last.types use Front, Last, Scene, joint-Both
+from Rattle.leaps.types use Asked, Leaps
 from Rattle.lists.specs use by, float, get, listed, long, per, plus, whole, within
 from Rattle.matches.types use Guess
 from RattleGenerated.Prelude use None, Option, Some, pos, ◌+ℤ◌
@@ -36,12 +42,16 @@ nor b = cond b false true
 
 -- What holds of a predictor from the start on.
 abbrev pub Sound : Last → Type 0
-Sound m = (m.list < 7) × (m.memory.lb ≤ 20) × spelling.Sane m.spelling.slots
+Sound m = (m.list < 7) × (m.memory.lb ≤ 20) × spelling.Sane m.spelling.slots × opinions.Sound m.opinion
 
 -- ---- where it starts
 
 unfoldable pub reach : ℕ → ℕ
 reach n = within (long 64 n - 3) 10 22
+
+-- Whether n bytes are so few that a second opinion may help.
+unfoldable pub few_enough : ℕ → Bool
+few_enough n = leb 2048 n && leb n 131072
 
 unfoldable pub fresh : ℕ → ℕ → ℕ → Last
 fresh n own list =
@@ -51,9 +61,17 @@ fresh n own list =
     let tb = within b 10 (15 + more) in
     record {
       list = of; spelling = start_of.spelling of tb; memory = start_of.memory (within b 10 (16 + more)); runs = start_of.runs of; asking = start_of.asking of;
-      past = past.nothing (list / 64 % 4294967296) (list / 16 % 4 + 1); matches = matches.fresh (tb - 1) (reach own); kept = kept.none;
-      voices = voices.fresh; state = 0; missed = false; turn = 0
+      past = past.nothing (list / 64 % 4294967296) (list / 16 % 4 + 1); matches = matches.fresh (tb - 1) (reach own);
+      leaps = leaps.fresh; kept = kept.none; voices = voices.fresh; state = 0; missed = false; turn = 0; brief = few_enough n;
+      opinion = opinions.none
     }
+
+-- The list that has a say beside this one, for n bytes, of which there are at most 131072.
+unfoldable pub second : Bool → ℕ → List ℕ → Opinion
+second text n steps =
+    let list = cond text 7 8 in
+    let b = long 64 n - 1 in
+    opinions.fresh text (start_of.spelling list (within b 10 15)) (start_of.memory (within b 10 16)) (start_of.runs list) (start_of.asking list) steps
 
 -- For another part of the data.
 unfoldable pub forked : Last → Last
@@ -84,7 +102,8 @@ unfoldable pub next : Last → List ℕ → ℕ → Last × List ℕ
 next m out byte =
     let new = out ++ [ byte ] in
     let p = past.seen m.past new byte m.list in
-    (record m { state = automaton m.list m.state byte; past = p; matches = matches.follow m.matches new byte p.c4 }, new)
+    (record m { state = automaton m.list m.state byte; past = p; matches = matches.follow m.matches new byte p.c4; leaps = leaps.noted m.leaps m.matches.held m.matches.told new byte m.matches.trust.form; opinion = opinions.seen m.opinion m.past (length new) byte },
+      new)
 
 -- All that say a byte, and which one is believed.
 unfoldable pub heard : Last → List ℕ → Heard
@@ -179,8 +198,81 @@ faced hint r =
     let cand = candidate r.0 r.1 hint in
     cond (nor r.1.sure && nor (contexts.some_on 8 r.1.l)) (plainly r.0 r.1) (cond (leb 2867 q.p) (asked r.0 r.1 q hint cand) (instead r.0 r.1 q cand 0))
 
+-- ---- a byte that two lists foretell together
+
+unfoldable pub viewed : Last → List ℕ → Scene → ℕ → Last × View
+viewed m out c old = let r = opinions.view m.opinion m.past out c.heard.first c.heard.own old in (record m { opinion = r.0 }, r.1)
+
+unfoldable pub taught_both : Last → Front → View → ℕ → ℕ × paired.Two → ℕ × Last
+taught_both m f v out r =
+    let o = m.opinion in
+    (r.0,
+      record m {
+        spelling = r.1.one; missed = ltb 0 out; runs = contexts.learned 8 m.runs f.l r.0 true; memory = contexts.remember 8 m.memory f.l f.x f.look.rel r.0;
+        opinion = opinions.taught (record o { spelling = r.1.other; bits = r.1.shares }) v r.0
+      })
+
+unfoldable pub together : Last → Front → View → ℕ → Tree (ℕ × Last)
+together m f v out =
+    let o = m.opinion in
+    bind (paired.spelled (paired.told m.runs f.l f.x f.before) (paired.told o.runs v.l v.x v.before) out (paired.two m.spelling o.spelling o.bits))
+      (λ r. done (taught_both m f v out r))
+
+unfoldable pub denied : Last → Front → View → Question → ℕ → Tree (ℕ × Last)
+denied m f v q cand = bind (together m f v (256 + cand)) (λ r. done (r.0, record r.1 { asking = asking.answered r.1.asking q cand (eqb r.0 cand) }))
+
+-- Where a question's weights lie.
+abbrev pub Placed : joint-Both → Type 0
+Placed b = ((b.one.set < 1024) × (b.one.last < 256)) × ((b.two.set < 1024) × (b.two.last < 256))
+
+unfoldable pub answered : Last → joint-Both → Bool → Last
+answered m b right =
+    record m { asking = asking.answered m.asking b.one b.cand right; opinion = opinions.answered m.opinion b.two b.one.y b.p b.cand right }
+
+unfoldable pub spelled : Last → Front → View → joint-Both → ℕ → Tree (ℕ × Last)
+spelled m f v b out = bind (together m f v out) (λ r. done (r.0, answered r.1 b (eqb r.0 b.cand)))
+
+unfoldable pub agreed : Last → Front → View → joint-Both → Last
+agreed m f v b =
+    let n = granted m f b.one b.cand in record n { opinion = opinions.answered (opinions.granted n.opinion v b.cand) b.two b.one.y b.p b.cand true }
+
+unfoldable pub decided : Last → Front → View → joint-Both → Bool → ℕ → Tree (ℕ × Last)
+decided m f v b failed hint =
+    cond (ltb b.p 45875) (spelled m f (opinions.without v failed hint 0) b 0)
+      (bind (bit16 b.p)
+        (λ yes.
+          cond yes (done (b.cand, agreed m f (opinions.without v failed hint 0) b))
+            (spelled m (without f hint b.cand) (opinions.without v failed hint (256 + b.cand)) b (256 + b.cand))))
+
+unfoldable pub of_both : Last × View → Question → ℕ → joint-Both
+of_both r q cand =
+    let two = opinions.question r.0.opinion r.1 cand r.0.matches.trust.form in
+    record { one = q; two = two; p = paired.both r.0.opinion.asks q.y two.y; cand = cand }
+
+unfoldable pub jointly : Last → List ℕ → Scene → Bool → Front → Question → ℕ → ℕ → Tree (ℕ × Last)
+jointly m out c failed f q hint cand = let r = viewed m out c f.before.old in decided r.0 f r.1 (of_both r q cand) failed hint
+
+unfoldable pub easily : Last → List ℕ → Scene → Bool → Front → Question → ℕ → ℕ → Tree (ℕ × Last)
+easily m out c failed f q hint cand =
+    bind (bit q.p)
+      (λ yes.
+        cond yes (done (cand, granted m f q cand))
+          (let r = viewed m out c f.before.old in denied r.0 (without f hint cand) (opinions.without r.1 failed hint (256 + cand)) q cand))
+
+unfoldable pub plainly_both : Last → List ℕ → Scene → Bool → Front → ℕ → Tree (ℕ × Last)
+plainly_both m out c failed f hint = let r = viewed m out c f.before.old in together r.0 f (opinions.without r.1 failed hint 0) 0
+
+unfoldable pub faced_both : List ℕ → Scene → Bool → ℕ → Last × Front → Tree (ℕ × Last)
+faced_both out c failed hint r =
+    let q = question r.0 r.1 hint in
+    let cand = candidate r.0 r.1 hint in
+    cond (nor r.1.sure && nor (contexts.some_on 8 r.1.l)) (plainly_both r.0 out c failed r.1 hint)
+      (cond (leb 3686 q.p) (easily r.0 out c failed r.1 q hint cand) (jointly r.0 out c failed r.1 q hint cand))
+
 unfoldable pub other : Last → List ℕ → Scene → Bool → Tree (ℕ × Last)
-other m out c failed = faced (c.choice.pb % 256) (front m out c failed)
+other m out c failed =
+    let r = front m out c failed in
+    let hint = c.choice.pb % 256 in cond r.0.opinion.on (faced_both out c failed hint r) (faced hint r)
 
 unfoldable pub judged : Last → Choice → ℕ → Last
 judged m c byte = cond (ltb 0 c.kept) (record m { kept = kept.learned m.kept (c.kept % 256) c.other byte c.used }) m
@@ -208,6 +300,10 @@ unfoldable pub beside : Last → List ℕ → Scene → Guess → Bool → Tree 
 beside m out c g failed =
     bind (other m out c failed) (λ r. done (next (trusted (heeded r.1 out c r.0 failed) g (eqb r.0 (c.choice.pb % 256))) out r.0))
 
+-- Beside a long match that is known to end here.
+unfoldable pub against : Last → List ℕ → Scene → Tree (Last × List ℕ)
+against m out c = bind (other m out c true) (λ r. done (next (heeded r.1 out c r.0 true) out r.0))
+
 unfoldable pub carried : Last → List ℕ → Scene → Guess → ℕ → Last × List ℕ
 carried m out c g hint = next (trusted (settled m c hint) g true) out hint
 
@@ -223,10 +319,41 @@ unfoldable pub inside : Last → List ℕ → Scene → Tree (Last × List ℕ)
 inside m out c = let hint = c.choice.pb % 256 in within_match m out c hint (matches.guess m.matches.trust m.past.c4 hint c.choice.len)
 
 unfoldable pub scened : Last → List ℕ → Scene → Tree (Last × List ℕ)
-scened m out c = cond c.choice.far (inside m out c) (alone m out c)
+scened m out c = cond c.choice.far (cond (eqb m.leaps.wrong (length out)) (against m out c) (inside m out c)) (alone m out c)
 
 unfoldable pub one : Last → List ℕ → Tree (Last × List ℕ)
 one m out = scened m out (scene m out)
+
+-- ---- a block
+
+-- The state after so many bytes, the last ones of `out`.
+unfoldable pub on_states : ℕ → ℕ → ℕ → List ℕ → ℕ
+on_states zero list state out = state
+on_states (suc left) list state out = on_states left list (automaton list state (get out (length out - suc left))) out
+
+unfoldable pub states : ℕ → ℕ → List ℕ → ℕ → ℕ
+states list state out k = on_states (min k 12) list (cond (ltb 12 k) 0 state) out
+
+unfoldable pub leaping : Last → Leaps → Last
+leaping m l = record m { leaps = l }
+
+-- The match gives k bytes at once.
+unfoldable pub leapt : Last → List ℕ → Asked → ℕ → Last × List ℕ
+leapt m out a k =
+    let new = out ++ listed (get a.next) k in
+    let p = past.leapt m.past new k m.list in
+    (record m { state = states m.list m.state new k; past = p; matches = matches.carried m.matches new k (leaps.after a k) p.c4 }, new)
+
+-- k bytes were found to come at once. If there are none, the next one comes by itself.
+unfoldable pub found : Last → List ℕ → Asked → ℕ → Tree (Last × List ℕ)
+found m out a k = let new = leaping m (leaps.learned m.leaps a (length out) k) in cond (ltb 0 k) (done (leapt new out a k)) (one new out)
+
+unfoldable pub asking_for : Last → List ℕ → Leaps × Asked → Tree (Last × List ℕ)
+asking_for m out q = let new = leaping m q.0 in cond (ltb 0 q.1.p) (bind (leaps.carries q.1) (found new out q.1)) (one new out)
+
+-- The next bytes: all that a long match carries of a block, or else one.
+unfoldable pub some : ℕ → ℕ → Last → List ℕ → Tree (Last × List ℕ)
+some n until m out = cond (leb m.leaps.look (length out)) (asking_for m out (leaps.asks m.leaps m.matches out n until)) (one m out)
 
 -- ---- all of them
 
@@ -255,14 +382,11 @@ striding m from steps =
 unfoldable pub texting : Last → Rattle.past.types.Past → Last
 texting m y = record m { past = y }
 
-unfoldable pub begin_text : Last → ℕ → Tree Last
-begin_text m n = bind (switches.text n m.past) (λ y. done (texting m y))
+unfoldable pub begin_text : Last → ℕ → ℕ → Tree Last
+begin_text m from n = cond (eqb m.list 0 && eqb from 0) (bind (switches.text n m.past) (λ y. done (texting m y))) (done m)
 
 unfoldable pub begin_tables : Last → ℕ → ℕ → Tree Last
 begin_tables m from n = bind (strides m.past.steps (from / 4096) (min (n + 4095) (2 ^ 64 - 1) / 4096)) (λ steps. done (striding m from steps))
-
-unfoldable pub begin_kind : Last → ℕ → ℕ → Tree Last
-begin_kind m from n = cond (eqb m.list 0 && eqb from 0) (begin_text m n) (cond (eqb m.list 2) (begin_tables m from n) (done m))
 
 unfoldable pub keeping : Last → Bool → Last
 keeping m b = cond b (record m { kept = kept.fresh }) m
@@ -270,8 +394,29 @@ keeping m b = cond b (record m { kept = kept.fresh }) m
 unfoldable pub begin_kept : Last → ℕ → Tree Last
 begin_kept m from = cond (ltb 0 from || nor (keeps m.list)) (done m) (bind (bit 16) (λ b. done (keeping m b)))
 
+-- From here on there is a second opinion, and a match doesn't carry whole blocks.
+unfoldable pub advised : Last → ℕ → List ℕ → Last
+advised m n steps =
+    let l = m.leaps in
+    record m {
+      opinion = second (eqb m.list 0) n steps;
+      leaps = record { risk = l.risk; hold = l.hold; broke = l.broke; look = 18446744073709551615; watch = l.watch; goal = l.goal; wrong = l.wrong }
+    }
+
+unfoldable pub begin_second : Last → ℕ → Tree Last
+begin_second m n = cond (eqb m.list 0) (done (advised m n [])) (bind (strides [] 0 (min (n + 4095) (2 ^ 64 - 1) / 4096)) (λ steps. done (advised m n steps)))
+
+unfoldable pub begin_opinion : Last → ℕ → ℕ → Tree Last
+begin_opinion m from n =
+    cond (nor m.brief || (ltb 0 from || leb 5 m.list)) (done m) (bind (bit 2048) (λ b. cond b (begin_second m n) (done m)))
+
+unfoldable pub begin_rows : Last → ℕ → ℕ → Tree Last
+begin_rows m from n = cond (eqb m.list 2) (begin_tables m from n) (done m)
+
 unfoldable pub begin : Last → ℕ → ℕ → Tree Last
-begin m from n = bind (begin_kind m from n) (λ m. begin_kept m from)
+begin m from n =
+    bind (begin_text (leaping m (leaps.begun m.leaps from n)) from n)
+      (λ m. bind (begin_kept m from) (λ m. bind (begin_opinion m from n) (λ m. begin_rows m from n)))
 
 unfoldable pub speed : ℕ → ℕ → Float
 speed list i =
@@ -285,16 +430,17 @@ paced m i =
       (record m {
         spelling =
           record { slots = m.spelling.slots; weights = record { bits = w.bits; more = w.more; layer = w.layer; barred = w.barred; speed = speed m.list i } };
+        opinion = opinions.paced m.opinion (speed m.list i);
         kept = cond (eqb (i % 65536) 0 && (keeps m.list && m.kept.on)) (kept.wake m.kept i) m.kept
       }) m
 
--- k more bytes, from byte i on.
-unfoldable pub all : ℕ → ℕ → Last × List ℕ → Tree (Last × List ℕ)
-all zero i r = done r
-all (suc k) i r = bind (one (paced r.0 i) r.1) (all k (suc i))
+-- More of n bytes, until there are `until`: in so many steps at the most, each of which gives at least one.
+unfoldable pub all : ℕ → ℕ → ℕ → Last × List ℕ → Tree (Last × List ℕ)
+all zero n until r = done r
+all (suc steps) n until r = let i = length r.1 in cond (ltb i until) (bind (some n until (paced r.0 i) r.1) (all steps n until)) (done r)
 
 unfoldable pub bytes : ℕ → Last → List ℕ → Tree (Last × List ℕ)
-bytes n m out = bind (begin m (length out) n) (λ m. all (n - length out) (length out) (m, out))
+bytes n m out = bind (begin m (length out) n) (λ m. all (n - length out) n n (m, out))
 
 abbrev pub given : Bool → Last → List ℕ → Option (Last × List ℕ)
 given ok m out = cond ok (Some (m, out)) None

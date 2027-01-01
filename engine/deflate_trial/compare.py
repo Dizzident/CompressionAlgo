@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "pieces"))
 from pieces import programs  # noqa: E402
 
-KINDS = {1: "Huffman's lengths", 2: "runs and codes", 3: "a packer's next tokens", 4: "streams", 5: "LZW", 6: "rows of pixels", 7: "checksums", 8: "numbers between streams"}
+KINDS = {1: "Huffman's lengths", 2: "runs and codes", 3: "a packer's next tokens", 4: "streams", 5: "LZW", 6: "rows of pixels", 7: "checksums", 8: "numbers between streams", 9: "LZW by notes", 10: "what is noted of LZW", 11: "which other stream"}
 C, RATTLE = programs("deflate")
 
 
@@ -101,7 +101,7 @@ def main(first, last, count):
                         )
                 sys.exit(f"seed {seed}: another number of answers")
             seen.update(k for k, _ in all_of_them)
-            refused += sum(k in (4, 5, 8) and x == b"\0" for (k, _), x in zip(all_of_them, answers(a)))
+            refused += sum(k in (4, 5, 8, 9, 10) and x[:1] == b"\0" or k == 11 and len(x) % 5 == 1 for (k, _), x in zip(all_of_them, answers(a)))
     print("C and Rattle agree on " + ", ".join(f"{n} cases of {KINDS[k]}" for k, n in sorted(seen.items())) + f"; {refused} of the streams, LZW and numbers refused")
 
 

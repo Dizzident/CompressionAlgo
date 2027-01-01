@@ -1,14 +1,16 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-//! `fast c FILE PACKED [THREADS]` packs a file, so that so many threads may restore a block of it at once, or 1 if nothing is said, and `fast d PACKED OUT` restores it, or one that prototype/fast packed. Both go block after block, so they hold one block at a
-//! time. PACKED may be in parts, PACKED.001 and so on. What is written gets its name when all of it is right; until then an older file of that name stays.
+//! `fast c FILE PACKED [THREADS]` packs a file, so that so many threads may restore a block of it at once, or 1 if nothing is said, and `fast d PACKED OUT` restores it, or one that prototype/fast packed. Packing goes block after
+//! block. Restoring works on as many blocks at once as there are processors, or as OMP_NUM_THREADS says, as long as there is memory for them. PACKED may be in parts, PACKED.001 and so on.
+//! What is written gets its name when all of it is right; until then an older file of that name stays.
 
-use blocks::{pieces, Fault, Source};
+use blocks::Fault;
 use bundle::Stop;
+use files::{memory, only, open, threads, Files};
 use fill::Ways;
+use frugal::Frugal;
 use inside::Packed;
-use std::cell::RefCell;
 use std::env;
 use std::fs;
 use std::fs::{File, OpenOptions};
@@ -20,130 +22,9 @@ use std::signal::{Signal, Signals};
 use std::thread;
 use whole::{restore, Halt, Sink};
 
-/// A file, or the parts of one. There may be more parts than files that can be open at once, so each is opened when it is needed.
-struct Files {
-    whole: Option<File>,
-    names: Vec<String>,
-    lengths: Vec<u64>,
-    /// Why the last read failed.
-    why: RefCell<Option<io::Error>>,
-}
-
-fn part_name(base: &str, k: usize) -> String {
-    format!("{}.{:03}", base, k)
-}
-
-/// The highest number that a part of `base` has, or 0.
-fn highest(base: &str) -> usize {
-    let (folder, own) = match base.rfind('/') {
-        Some(i) => (&base[..i + 1], &base[i + 1..]),
-        None => (".", base),
-    };
-    let mut last = 0;
-    let names = match fs::read_dir(folder) {
-        Ok(names) => names,
-        Err(_) => return 0,
-    };
-    for e in names {
-        let e = match e {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let name = e.file_name();
-        let name = match name.to_str() {
-            Some(n) => n,
-            None => continue,
-        };
-        if name.len() > own.len() + 1 && name.len() <= own.len() + 10 && name.starts_with(own) {
-            if let Ok(k) = name[own.len() + 1..].parse::<usize>() {
-                if k > last && part_name(own, k) == name {
-                    last = k;
-                }
-            }
-        }
-    }
-    last
-}
-
-/// Opens the file, or finds its parts: up to the first number that there is not. Behind that there may be none, unless the last part was shorter than the first.
-/// Then what has a higher number is something else.
-fn open(name: &str) -> Result<Files, String> {
-    let first = name.len() > 4 && name.ends_with(".001");
-    let there = fs::metadata(name).is_ok();
-    if first || !there {
-        let base = if first { &name[..name.len() - 4] } else { name };
-        let last = highest(base);
-        let mut f = Files { whole: None, names: Vec::new(), lengths: Vec::new(), why: RefCell::new(None) };
-        loop {
-            let part = part_name(base, f.names.len() + 1);
-            match fs::metadata(&part) {
-                Ok(m) => f.lengths.push(m.len()),
-                Err(_) => break,
-            }
-            f.names.push(part);
-        }
-        let parts = f.names.len();
-        if last > parts && !(parts > 1 && f.lengths[parts - 1] < f.lengths[0]) {
-            return Err(format!("{} is missing, unless {} is something else. Then it has to be moved away", part_name(base, parts + 1), part_name(base, last)));
-        }
-        if parts > 0 {
-            return Ok(f);
-        }
-    } else if fs::metadata(part_name(name, 1)).is_ok() {
-        eprintln!("there are parts of a {} too. This is the file itself, and {} stands for the parts", name, part_name(name, 1));
-    }
-    only(name)
-}
-
-/// Opens the one file of that name.
-fn only(name: &str) -> Result<Files, String> {
-    let file = File::open(name).map_err(|e| format!("{}: {}", name, e))?;
-    let about = file.metadata().map_err(|e| format!("{}: {}", name, e))?;
-    if !about.is_file() {
-        return Err(format!("{}: not a file", name));
-    }
-    Ok(Files { whole: Some(file), names: vec![String::from(name)], lengths: vec![about.len()], why: RefCell::new(None) })
-}
-
-impl Files {
-    fn read(&self, at: u64, n: usize) -> io::Result<Vec<u8>> {
-        let mut out = vec![0u8; n];
-        let mut done = 0;
-        for p in pieces(&self.lengths, at, n as u64) {
-            let to = &mut out[done..done + p.n as usize];
-            match &self.whole {
-                Some(f) => f.read_exact_at(to, p.at)?,
-                None => File::open(&self.names[p.part])?.read_exact_at(to, p.at)?,
-            }
-            done += p.n as usize;
-        }
-        out.truncate(done);
-        Ok(out)
-    }
-}
-
-impl Source for Files {
-    fn len(&self) -> u64 {
-        let mut n = 0;
-        for k in &self.lengths {
-            n += *k;
-        }
-        n
-    }
-
-    fn get(&self, at: u64, n: usize) -> Option<Vec<u8>> {
-        // What is asked for may be longer than what is there.
-        let left = self.len().saturating_sub(at);
-        let n = if (n as u64) < left { n } else { left as usize };
-        match self.read(at, n) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                *self.why.borrow_mut() = Some(e);
-                None
-            }
-        }
-    }
-}
+/// It gives back the memory that is freed, since each block says how much restoring it takes.
+#[global_allocator]
+static HEAP: Frugal = Frugal::new();
 
 /// Where the file goes: under another name until all of it is right, or into a pipe or a device.
 struct Out {
@@ -307,7 +188,7 @@ fn unpack(from: &str, to: &str) {
             Ok(o) => o,
             Err(e) => stop(&format!("the folder for temporary files: {}", e)),
         };
-        match restore(&source, &Packed, &mut first) {
+        match restore(&source, &Packed, threads(), memory(), &mut first) {
             Ok(_) => if pour(&first, &mut out) { Ok(()) } else { Err(Halt::Unwritten) },
             Err(Halt::Unwritten) => {
                 out.why = first.why;
@@ -316,7 +197,7 @@ fn unpack(from: &str, to: &str) {
             Err(e) => Err(e),
         }
     } else {
-        restore(&source, &Packed, &mut out)
+        restore(&source, &Packed, threads(), memory(), &mut out)
     };
     let ended = end(out, done.is_ok());
     if let Err(Halt::Refused(f)) = done {

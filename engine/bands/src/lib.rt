@@ -1,0 +1,405 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A band of a picture of cosines, which is a stream by itself: `cs_band_code` of `prototype/fast/cosines.h`. Its colors come one after the other, each square by
+//! square. How a square is said is in the crates `squares`, `drawn` and `seen`.
+
+use choices::Source;
+use drawn::{block, drawn, no_tables, not_drawn, tables, Drawn, Tables};
+use lists::{put8, put_weight, weight};
+use mirror::{Side, Target};
+use scans::{color, Group};
+use seen::{none_seen, note, same, seen, Seen};
+use squares::{begin, finer, first_number, fresh, last_of, last_place, plane, site, Plane, Predictor};
+
+ghost { use Rattle.choices.specs as choices };
+ghost { use Rattle.mirror.specs as mirror };
+ghost { use Rattle.scans.specs as scans };
+
+/// How the numbers of a band are said: whether those of long squares go from coarse to fine, as is better for drawings, and whether squares may be said to be the
+/// same as earlier ones.
+#[derive(Clone, Copy)]
+pub struct Way {
+    pub coarse: bool,
+    pub again: bool,
+}
+
+/// What has learned from the squares so far.
+#[derive(Drop)]
+pub struct Learned {
+    pub m: Predictor,
+    pub d: Drawn,
+    pub seen: Seen,
+}
+
+/// The tables that a way needs.
+pub fn tables_for(way: Way) -> Tables
+    ensures { result ≡ specs.tables_for way }
+{
+    if way.coarse { tables() } else { no_tables() }
+}
+
+fn learned(way: Way) -> Learned
+    ensures { result ≡ specs.learned way }
+{
+    Learned { m: fresh(), d: if way.coarse { drawn() } else { not_drawn() }, seen: none_seen() }
+}
+
+/// The numbers of square i, whose last place is `past`, from the first and coarsest one on.
+fn from_coarse<S: Side>(s: &mut S, l: &mut Learned, p: &mut Plane, cross: &Plane, t: &Tables, i: usize, past: usize, want: &[i16])
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (i < 2 ^ 48) × (past < 64) }
+    ensures read { mirror.Goes S-Side.writes (specs.from_coarse cross.now t.now i (l.old, p.old) past) (S-Side.spot s.old) (S-Side.spot s.new) (l.new, p.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x; off = p.new.off } }
+{
+    let q = site(p.row, i);
+    let w = begin(p, &q, past);
+    first_number(s, &mut l.m, p, &cross.off, &q, i, &w.edges, past, weight(want, q.here));
+    block(s, &mut l.d, p, t, &q, w.edges, past, want);
+}
+
+/// The same from the last and finest one on. The first comes last.
+fn from_fine<S: Side>(s: &mut S, l: &mut Learned, p: &mut Plane, cross: &Plane, i: usize, past: usize, want: &[i16])
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (i < 2 ^ 48) × (past < 64) }
+    ensures read { mirror.Goes S-Side.writes (specs.from_fine cross.now i (l.old, p.old) past) (S-Side.spot s.old) (S-Side.spot s.new) (l.new, p.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x; off = p.new.off } }
+{
+    let q = site(p.row, i);
+    let mut w = begin(p, &q, past);
+    finer(s, &mut l.m, p, &cross.x, &q, &mut w, past, want);
+    first_number(s, &mut l.m, p, &cross.off, &q, i, &w.edges, past, weight(want, q.here));
+}
+
+/// Square i of a color. `cross` is another color with as many squares, of which each says something about the one at the same place. It may be empty.
+/// `want` has the numbers that a packer wants there, laid out as in p. For a reader it is empty.
+fn said<S: Side>(s: &mut S, l: &mut Learned, p: &mut Plane, cross: &Plane, t: &Tables, coarse: bool, i: usize, want: &[i16])
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (i < 2 ^ 48) }
+    ensures read { mirror.Goes S-Side.writes (specs.said cross.now t.now coarse i (l.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (l.new, p.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x; past = p.new.past; off = p.new.off } }
+{
+    let q = site(p.row, i);
+    let past = last_place(s, &mut l.m, p, &cross.past, &q, last_of(want, q.here));
+    put8(&mut p.past, q.at, past as u8);
+    if coarse && past >= 40 {
+        from_coarse(s, l, p, cross, t, i, past, want);
+        return;
+    }
+    from_fine(s, l, p, cross, i, past, want);
+}
+
+/// The same, where square i may be the same as an earlier one. A packer here never says so.
+fn square<S: Side>(s: &mut S, l: &mut Learned, p: &mut Plane, cross: &Plane, t: &Tables, way: Way, i: usize, want: &[i16])
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (i < 2 ^ 48) }
+    ensures read { mirror.Goes S-Side.writes (specs.square cross.now t.now way i (l.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (l.new, p.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x; past = p.new.past; off = p.new.off } }
+{
+    if !way.again {
+        said(s, l, p, cross, t, way.coarse, i, want);
+        return;
+    }
+    let at = site(p.row, i).at;
+    if same(s, &mut l.seen, p, at, false, 0) {
+        return;
+    }
+    said(s, l, p, cross, t, way.coarse, i, want);
+    note(&mut l.seen, p, at);
+}
+
+/// The first `many` squares of a color. Returns whether the stream went that far.
+fn squares(s: &mut Source<'_>, l: &mut Learned, p: &mut Plane, cross: &Plane, t: &Tables, way: Way, many: usize) -> bool
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (many ≤ 2 ^ 48) }
+    ensures row { p.new.row ≡ p.old.row }
+    ensures yes { result ≡ true → choices.Reads (specs.squares many cross.now t.now way 0 (l.old, p.old)) s.old s.new (l.new, p.new) }
+    ensures no { result ≡ false → choices.ended (choices.walk (specs.squares many cross.now t.now way 0 (l.old, p.old)) (choices.place s.old)) ≡ None }
+{
+    for i in 0..many {
+        if s.over() {
+            return false;
+        }
+        square(s, l, p, cross, t, way, i, &[]);
+    }
+    true
+}
+
+/// Forgets the squares of the color before.
+fn renew(l: &mut Learned, p: &Plane, way: Way)
+    requires { length p.now.past < 2 ^ 63 }
+    ensures { l.new ≡ specs.renew l.old p.now way }
+{
+    let fine = l.seen.fine;
+    l.seen = if way.again { seen(p.past.len()) } else { none_seen() };
+    l.seen.fine = fine;
+}
+
+/// A color, of which only the size is known. Nothing, if the stream doesn't go that far.
+fn one_color(s: &mut Source<'_>, l: &mut Learned, p: Plane, cross: &Plane, t: &Tables, way: Way, many: usize) -> Option<Plane>
+    requires { (p.row ≤ 2 ^ 15) × (p.color < 3) × (many ≤ 2 ^ 48) }
+    ensures reads { specs.Gives (specs.one_color many cross.now t.now way (l.old, p)) s.old s.new (specs.with_learned l.new result) }
+    ensures row { specs.Rows p.row result }
+{
+    let mut p = p;
+    renew(l, &p, way);
+    if squares(s, l, &mut p, cross, t, way, many) { Some(p) } else { None }
+}
+
+/// Adds the 64 numbers from place `at` on.
+#[inline(always)]
+fn copied(out: &mut Vec<i16>, x: &[i16], at: usize)
+    requires { at < 2 ^ 60 }
+    ensures { out.new ≡ out.old ++ specs.sixty_four 64 x.now at }
+{
+    for i in 0..64 {
+        out.push(weight(x, at + i));
+    }
+}
+
+/// The colors of a band, and whether each square that was said to be there again was there.
+#[derive(Drop)]
+pub struct Colors {
+    pub a: Plane,
+    pub b: Plane,
+    pub c: Plane,
+    pub d: Plane,
+    pub fine: bool,
+}
+
+/// Adds block j of the group in column mx of row my.
+fn laid_one(out: &mut Vec<i16>, g: &Group, l: &Colors, mx: usize, my: usize, j: usize)
+    requires { specs.Lies l.now × scans.Small g.now × (mx < 2 ^ 13) × (my < 2 ^ 34) × (j < g.now.many) }
+    ensures { out.new ≡ out.old ++ specs.laid_one g.now l.now mx my j }
+{
+    let k = color(g, j);
+    if k == 0 {
+        copied(out, &l.a.x, ((my * g.high + j / g.wide + 1) * l.a.row + mx * g.wide + j % g.wide + 1) * 64);
+    } else if k == 3 {
+        let i = (j + g.wide * g.high).saturating_sub(g.many);
+        copied(out, &l.d.x, ((my * g.high + i / g.wide + 1) * l.d.row + mx * g.wide + i % g.wide + 1) * 64);
+    } else {
+        copied(out, if k == 1 { &l.b.x } else { &l.c.x }, ((my + 1) * l.b.row + mx + 1) * 64);
+    }
+}
+
+/// Adds the numbers in groups, as they are written: so many blocks, of groups of which `across` are in a row.
+fn laid(out: &mut Vec<i16>, g: &Group, l: &Colors, across: usize, blocks: usize)
+    requires { specs.Lies l.now × scans.Small g.now × (0 < across) × (across ≤ 2 ^ 13) × (blocks < 2 ^ 34) }
+    ensures { out.new ≡ out.old ++ specs.laid blocks g.now l.now across }
+{
+    for i in 0..blocks {
+        let n = i / g.many;
+        laid_one(out, g, l, n % across, n / across, i % g.many);
+    }
+}
+
+fn nothing() -> Plane
+    ensures { result ≡ specs.nothing }
+{
+    Plane { x: Vec::new(), past: Vec::new(), off: Vec::new(), row: 0, step: Vec::new(), inverse: Vec::new(), color: 0 }
+}
+
+/// How many squares the first color has in a band, and so the fourth.
+fn many_first(g: &Group, across: usize, down: usize) -> usize
+    requires { scans.Small g.now × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) }
+    ensures value { result ≡ specs.many_first g.now across down }
+    ensures small { result ≤ 2 ^ 48 }
+{
+    across * g.wide * (down * g.high)
+}
+
+/// A plane for the first color, or the fourth.
+fn first_plane(g: &Group, across: usize, down: usize, steps: &[u8]) -> Plane
+    requires { scans.Small g.now × (across ≤ 2 ^ 12) × (down ≤ 2 ^ 30) }
+    ensures value { result ≡ specs.first_plane g.now across down steps.now }
+    ensures small { (result.row ≤ 2 ^ 15) × (result.color < 3) }
+{
+    plane(across * g.wide, down * g.high, 0, steps)
+}
+
+/// What a band looks like: `down` rows of `across` groups each, and the steps to which the numbers of the first and the fourth color were rounded, and those of
+/// the second and the third.
+#[derive(Clone, Copy)]
+pub struct Shape<'a> {
+    pub g: Group,
+    pub across: usize,
+    pub down: usize,
+    pub steps: &'a [u8],
+    pub steps2: &'a [u8],
+}
+
+/// The fourth color, if there is one.
+fn fourth(s: &mut Source<'_>, l: &mut Learned, h: &Shape<'_>, t: &Tables, way: Way, a: Plane, b: Plane, c: Plane) -> Option<Colors>
+    requires { specs.Shaped h.now × (a.row ≤ 2 ^ 15) × (b.row ≤ 2 ^ 15) × (c.row ≤ 2 ^ 15) }
+    ensures reads { specs.Gives (specs.fourth h.now t.now way a b c l.old) s.old s.new result }
+    ensures small { specs.AllLie result }
+{
+    if h.g.colors <= 3 {
+        return Some(Colors { a, b, c, d: nothing(), fine: l.seen.fine });
+    }
+    let d = one_color(s, l, first_plane(&h.g, h.across, h.down, h.steps), &nothing(), t, way, many_first(&h.g, h.across, h.down))?;
+    Some(Colors { a, b, c, d, fine: l.seen.fine })
+}
+
+/// All colors behind the first.
+fn others(s: &mut Source<'_>, l: &mut Learned, h: &Shape<'_>, t: &Tables, way: Way, a: Plane) -> Option<Colors>
+    requires { specs.Shaped h.now × (a.row ≤ 2 ^ 15) }
+    ensures reads { specs.Gives (specs.others h.now t.now way a l.old) s.old s.new result }
+    ensures small { specs.AllLie result }
+{
+    if h.g.colors <= 1 {
+        return Some(Colors { a, b: nothing(), c: nothing(), d: nothing(), fine: l.seen.fine });
+    }
+    let b = one_color(s, l, plane(h.across, h.down, 1, h.steps2), &nothing(), t, way, h.across * h.down)?;
+    let c = one_color(s, l, plane(h.across, h.down, 2, h.steps2), &b, t, way, h.across * h.down)?;
+    fourth(s, l, h, t, way, a, b, c)
+}
+
+/// All colors of a band. Nothing, if the stream doesn't go that far.
+fn all_colors(s: &mut Source<'_>, h: &Shape<'_>, t: &Tables, way: Way) -> Option<Colors>
+    requires { specs.Shaped h.now }
+    ensures reads { specs.Gives (specs.colors h.now t.now way) s.old s.new result }
+    ensures small { specs.AllLie result }
+{
+    let mut l = learned(way);
+    let a = one_color(s, &mut l, first_plane(&h.g, h.across, h.down, h.steps), &nothing(), t, way, many_first(&h.g, h.across, h.down))?;
+    others(s, &mut l, h, t, way, a)
+}
+
+/// A band of a picture, of whose groups only `many` are there. Adds the numbers to `out`, and says whether the stream had them. `t` has the tables for this way.
+pub fn band(input: &[u8], h: &Shape<'_>, t: &Tables, way: Way, many: usize, out: &mut Vec<i16>) -> bool
+    requires { specs.Shaped h.now × (0 < h.now.across) × (many < 2 ^ 30) }
+    ensures { (result, out.new) ≡ specs.band input.now h.now t.now way many out.old }
+{
+    let mut s = Source::new(input);
+    let Some(l) = all_colors(&mut s, h, t, way) else {
+        return false;
+    };
+    if s.over() || !l.fine {
+        return false;
+    }
+    laid(out, &h.g, &l, h.across, many * h.g.many);
+    true
+}
+
+// ---- packing
+
+/// The numbers that a packer wants, laid out as in the colors of a band.
+#[derive(Drop)]
+struct Wishes {
+    a: Vec<i16>,
+    b: Vec<i16>,
+    c: Vec<i16>,
+    d: Vec<i16>,
+}
+
+/// The numbers of `many` groups, of which `across` are in a row, in the order in which they are written. What isn't there is 0.
+fn wished(h: &Shape<'_>, many: usize, x: &[i16]) -> Wishes
+    requires { specs.Shaped h.now × (0 < h.now.across) × (many < 2 ^ 30) }
+{
+    let g = h.g;
+    let row = h.across * g.wide + 2;
+    let row2 = h.across + 2;
+    let fine = row * (h.down * g.high + 1) * 64;
+    let coarse = row2 * (h.down + 1) * 64;
+    let mut a = vec![0i16; fine];
+    let mut b = vec![0i16; if g.colors > 1 { coarse } else { 0 }];
+    let mut c = vec![0i16; if g.colors > 1 { coarse } else { 0 }];
+    let mut d = vec![0i16; if g.colors > 3 { fine } else { 0 }];
+    for i in 0..many * g.many {
+        let n = i / g.many;
+        let j = i % g.many;
+        let (mx, my) = (n % h.across, n / h.across);
+        let k = color(&g, j);
+        let nth = if k == 3 { (j + g.wide * g.high).saturating_sub(g.many) } else { j };
+        let block = if k == 0 || k == 3 {
+            (my * g.high).saturating_add(nth / g.wide).saturating_add(1).saturating_mul(row).saturating_add(mx * g.wide + nth % g.wide + 1)
+        } else {
+            (my + 1).saturating_mul(row2).saturating_add(mx + 1)
+        };
+        let to = block.saturating_mul(64);
+        for z in 0..64 {
+            let v = weight(x, i.saturating_mul(64).saturating_add(z));
+            if k == 0 {
+                put_weight(&mut a, to.saturating_add(z), v);
+            } else if k == 1 {
+                put_weight(&mut b, to.saturating_add(z), v);
+            } else if k == 2 {
+                put_weight(&mut c, to.saturating_add(z), v);
+            } else {
+                put_weight(&mut d, to.saturating_add(z), v);
+            }
+        }
+    }
+    Wishes { a, b, c, d }
+}
+
+/// The first `many` squares of a color, whose numbers are in `want`, laid out as in p.
+fn squares_in(s: &mut Target, l: &mut Learned, p: &mut Plane, cross: &Plane, t: &Tables, way: Way, many: usize, want: &[i16])
+    requires { (p.old.row ≤ 2 ^ 15) × (p.old.color < 3) × (many ≤ 2 ^ 48) }
+    ensures row { p.new.row ≡ p.old.row }
+    ensures goes { mirror.Goes true (specs.squares many cross.now t.now way 0 (l.old, p.old)) (mirror.writer s.old) (mirror.writer s.new) (l.new, p.new) }
+{
+    for i in 0..many {
+        square(s, l, p, cross, t, way, i, want);
+    }
+}
+
+fn color_in(s: &mut Target, l: &mut Learned, p: Plane, cross: &Plane, t: &Tables, way: Way, many: usize, want: &[i16]) -> Plane
+    requires { (p.row ≤ 2 ^ 15) × (p.color < 3) × (many ≤ 2 ^ 48) }
+    ensures goes { mirror.Goes true (specs.one_color many cross.now t.now way (l.old, p)) (mirror.writer s.old) (mirror.writer s.new) (l.new, result) }
+    ensures row { result.row ≡ p.row }
+{
+    let mut p = p;
+    renew(l, &p, way);
+    squares_in(s, l, &mut p, cross, t, way, many, want);
+    p
+}
+
+fn fourth_in(s: &mut Target, l: &mut Learned, h: &Shape<'_>, t: &Tables, way: Way, a: Plane, b: Plane, c: Plane, want: &Wishes) -> Colors
+    requires { specs.Shaped h.now × (a.row ≤ 2 ^ 15) × (b.row ≤ 2 ^ 15) × (c.row ≤ 2 ^ 15) }
+    ensures goes { mirror.Goes true (specs.fourth h.now t.now way a b c l.old) (mirror.writer s.old) (mirror.writer s.new) result }
+    ensures small { specs.Lies result }
+{
+    if h.g.colors <= 3 {
+        return Colors { a, b, c, d: nothing(), fine: l.seen.fine };
+    }
+    let d = color_in(s, l, first_plane(&h.g, h.across, h.down, h.steps), &nothing(), t, way, many_first(&h.g, h.across, h.down), &want.d);
+    Colors { a, b, c, d, fine: l.seen.fine }
+}
+
+fn others_in(s: &mut Target, l: &mut Learned, h: &Shape<'_>, t: &Tables, way: Way, a: Plane, want: &Wishes) -> Colors
+    requires { specs.Shaped h.now × (a.row ≤ 2 ^ 15) }
+    ensures goes { mirror.Goes true (specs.others h.now t.now way a l.old) (mirror.writer s.old) (mirror.writer s.new) result }
+    ensures small { specs.Lies result }
+{
+    if h.g.colors <= 1 {
+        return Colors { a, b: nothing(), c: nothing(), d: nothing(), fine: l.seen.fine };
+    }
+    let b = color_in(s, l, plane(h.across, h.down, 1, h.steps2), &nothing(), t, way, h.across * h.down, &want.b);
+    let c = color_in(s, l, plane(h.across, h.down, 2, h.steps2), &b, t, way, h.across * h.down, &want.c);
+    fourth_in(s, l, h, t, way, a, b, c, want)
+}
+
+/// All colors of a band whose numbers are these.
+fn colors_in(s: &mut Target, h: &Shape<'_>, t: &Tables, way: Way, want: &Wishes) -> Colors
+    requires { specs.Shaped h.now }
+    ensures goes { mirror.Goes true (specs.colors h.now t.now way) (mirror.writer s.old) (mirror.writer s.new) result }
+    ensures small { specs.Lies result }
+{
+    let mut l = learned(way);
+    let a = color_in(s, &mut l, first_plane(&h.g, h.across, h.down, h.steps), &nothing(), t, way, many_first(&h.g, h.across, h.down), &want.a);
+    others_in(s, &mut l, h, t, way, a, want)
+}
+
+/// The stream of a band whose `many` groups have the numbers x. Nothing, if other numbers would come back, as from ones that are too large.
+pub fn packed(h: &Shape<'_>, t: &Tables, way: Way, many: usize, x: &[i16]) -> Option<Vec<u8>>
+    requires { specs.Shaped h.now × (0 < h.now.across) × (many < 2 ^ 30) }
+    ensures { (s : List ℕ) → result ≡ Some s → (out : List ℤ) → specs.band s h.now t.now way many out ≡ (true, out ++ x.now) }
+{
+    let want = wished(h, many, x);
+    let mut s = Target::new();
+    let l = colors_in(&mut s, h, t, way, &want);
+    if !l.fine {
+        return None;
+    }
+    let mut again = Vec::new();
+    laid(&mut again, &h.g, &l, h.across, many * h.g.many);
+    if again[..] == x[..] { Some(s.finish()) } else { None }
+}

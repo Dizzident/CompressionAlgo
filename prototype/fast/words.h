@@ -42,6 +42,8 @@ static void en_codes(EnCodes *c) {                    // from the mask
     memset(c->is, -1, sizeof c->is);
     for (int b = 0; b < 128 && k < EN_BYTES; b++) if (c->mask[b >> 3] >> (b & 7) & 1) { c->code[k] = (uint8_t)(128 + b); c->is[128 + b] = (int16_t)k++; }
 }
+// What en_choose() finds where none of them is used: all but the first ones.
+static void en_usual(uint8_t *mask) { memset(mask, 255, 16); for (int b = 0; b < 128 - EN_BYTES; b++) mask[b >> 3] &= (uint8_t)~(1 << (b & 7)); }
 static void en_choose(const uint8_t *in, int64_t n, EnCodes *c) {
     int64_t used[256] = {0};
     count_bytes(in, n, used);

@@ -355,6 +355,92 @@ static void make_lzw(Buf *all) {
     case_(all, 5, &b);
     free(b.p); free(t); free(out);
 }
+// The same by a habit and by notes, as they are there or made up: text, bits, block, spare, loose, habit, every, room, and the notes.
+static void lzw_case(Buf *all, const LzStream *s, int m, int64_t most) {
+    Buf b = {0};
+    put(&b, (uint8_t[]){(uint8_t)m, (uint8_t)s->block, (uint8_t)s->spare, (uint8_t)s->loose, (uint8_t)s->habit}, 5);
+    put(&b, &s->every, 8);
+    w4(&b, (uint32_t)most); w4(&b, (uint32_t)s->notes);
+    for (int64_t i = 0; i < s->notes; i++) { w4(&b, s->note[i].gap); w4(&b, (uint32_t)s->note[i].what | (uint32_t)s->note[i].code << 16); }
+    put(&b, s->text, (size_t)s->n);
+    case_(all, 9, &b);
+    free(b.p);
+}
+static void make_noted(Buf *all) {
+    const int m = 2 + below(7), clear = 1 << m;
+    const int64_t n = below(4) ? below(600) : below(40000), room = 8 * n + 65536;
+    uint8_t *const t = malloc((size_t)n + 1), *const out = malloc((size_t)room);
+    make_text(t, n);
+    if (below(2)) for (int64_t i = 0; i < n;) { const uint8_t v = (uint8_t)below(256); for (int k = 1 + below(below(3) ? 40 : 900); k && i < n; k--) t[i++] = v; }
+    for (int64_t i = 0; i < n; i++) t[i] &= (uint8_t)(clear - 1);
+    LzNote note[64];
+    LzStream s = {.text = t, .n = n, .every = below(3) ? 0 : below(2) ? 1 + below(5000) : 1 + below(40), .spare = below(2), .loose = below(2), .habit = below(LZ_HABITS), .noted = 1, .note = note};
+    s.block = below(3) ? 255 - s.loose : 1 + below(254);
+    s.notes = below(4) ? below(6) : below(64);
+    for (int64_t k = 0; k < s.notes; k++) {
+        const int way = below(10), what = way < 4 ? LZ_FRESH : way < 7 ? LZ_OTHER : 2 + below(below(3) ? 3 : 200);
+        note[k] = (LzNote){(uint32_t)below(below(3) ? 12 : 400), (uint16_t)what, (uint16_t)(what != LZ_OTHER ? 0 : below(3) == 0 ? below(clear) : below(6) ? clear + 2 + below(60) : below(4096))};
+    }
+    const int64_t all_notes = s.notes;
+    int64_t took;
+    while ((took = lz_pack(&s, m, out, room)) < 0 && s.notes) s.notes--;         // those before the one that makes no sense
+    if (took < 0) { free(t); free(out); return; }
+    lzw_case(all, &s, m, below(3) ? took + below(3) : below(2) ? took - 1 - below(3) : below((int)took + 1));
+    if (s.notes < all_notes) { s.notes++; lzw_case(all, &s, m, room); s.notes--; }
+    LzStream z = {0};
+    if (took >= 16) { out[took] = 0; if (lz_unpack(out, took + 1, m, &z, 1 << 26) && z.noted) lzw_case(all, &z, m, took); }          // how the packer would note it
+    lz_free(&z); free(t); free(out);
+}
+// What is noted about some streams, one after the other: how many, how many symbols are left for each, the room for the notes, and the notes.
+static void make_said(Buf *all) {
+    const int count = 1 + below(5);
+    DfPredictor *const m = malloc(sizeof *m);
+    df_predictor(m);
+    Coder c = {0};
+    coder_init_enc(&c, 1 << 16);
+    int64_t largest = 0, most = 0;
+    for (int k = 0; k < count; k++) {
+        LzNote note[40];
+        LzStream s = {.n = below(3) ? below(3000) : below(1 << 26), .every = below(3) ? 0 : below(5000), .block = 1 + below(254), .spare = below(2), .noted = below(4) > 0, .loose = below(2), .habit = below(LZ_HABITS), .note = note, .notes = below(3) ? below(6) : below(40)};
+        if (below(12) && s.notes > lz_most_notes(s.n)) s.notes = lz_most_notes(s.n);
+        for (int64_t i = 0; i < s.notes; i++) {
+            const int way = below(6), what = way < 2 ? 0 : way < 4 ? 1 : 2 + below(below(3) ? 9 : below(40) ? 4095 : 5000);
+            note[i] = (LzNote){(uint32_t)(below(3) ? below(50) : below(1 << 30) * 4u), (uint16_t)what, (uint16_t)(what != 1 ? 0 : below(60) ? below(4096) : below(5000))};
+        }
+        open_lzw(m, &c, &s, 0);
+        if (s.n > largest) largest = s.n;
+        if (s.noted && s.notes + 1 > most) most = s.notes + 1;
+    }
+    const int64_t size = coder_finish(&c);
+    Buf b = {0};
+    w4(&b, (uint32_t)count); w4(&b, (uint32_t)(below(8) ? largest : below((int)largest + 1))); w4(&b, (uint32_t)(below(8) ? 8 * most : below((int)(8 * most) + 1)));
+    put(&b, c.out, (size_t)size);
+    case_(all, 10, &b);
+    for (int k = below(3); k && size; k--) { b.p[12 + below((int)size)] ^= (uint8_t)(1 << below(8)); case_(all, 10, &b); }
+    free(b.p); free(c.out); free(m);
+}
+static void said(const uint8_t *p, int64_t size, Buf *out) {
+    const int64_t count = r4(p), left = r4(p + 4), room = r4(p + 8);
+    DfPredictor *const m = malloc(sizeof *m);
+    df_predictor(m);
+    Coder c = {0};
+    coder_init_dec(&c, p + 12, size - 12);
+    for (int64_t k = 0; k < count; k++) {
+        LzStream s = {0};
+        jmp_buf fault;
+        const uint8_t no = 0, yes = 1;
+        if (setjmp(fault)) { g_fault = NULL; put(out, &no, 1); free(m); return; }
+        g_fault = &fault;
+        g_held = 0; g_hold_most = room;
+        open_lzw(m, &c, &s, left);
+        g_fault = NULL;
+        put(out, &yes, 1);
+        put(out, &s.n, 8); put(out, &s.every, 8); w4(out, (uint32_t)s.block); put(out, (uint8_t[]){(uint8_t)s.spare, (uint8_t)s.noted, (uint8_t)s.loose, (uint8_t)s.habit}, 4); w4(out, (uint32_t)s.notes);
+        for (int64_t i = 0; i < s.notes; i++) { w4(out, s.note[i].gap); w4(out, (uint32_t)s.note[i].what | (uint32_t)s.note[i].code << 16); }
+        free(s.note);
+    }
+    free(m);
+}
 static void make_rows(Buf *all) {
     Buf b = {0};
     const uint8_t way = (uint8_t)below(5);
@@ -426,6 +512,46 @@ static void make_holes(Buf *all) {
     }
     free(st); free(d.p); free(x.slot); free(less); free(b.p); free(c.out);
 }
+// Which other stream it is, for one expected stream after the other: how many, these, and the notes. Also numbers that are longer than any may be, and damage.
+static int64_t place_of(void) { const int64_t most = below(4) ? (int64_t)1 << below(31) : 2147483647; return below(3) ? below((int)most) : most - 1 - below(most < 3 ? (int)most : 3); }
+static void make_jumps(Buf *all) {
+    const int count = 1 + below(20);
+    FdNotes m;
+    for (size_t i = 0; i < sizeof m / 2; i++) ((uint16_t *)&m)[i] = 32768;
+    Coder c = {0};
+    coder_init_enc(&c, 1 << 16);
+    Buf b = {0};
+    w4(&b, (uint32_t)count);
+    for (int k = 0; k < count; k++) {
+        const int64_t next = below(6) ? place_of() : 2147483647;
+        int64_t w = place_of();
+        if (w == next) w = next ? next - 1 : 1;
+        w4(&b, (uint32_t)next);
+        if (below(40)) fd_jump(&m, &c, next, w); else for (int i = 0; i < 32; i++) code_p(&c, 1, &m.longer[i], 4);
+    }
+    const int64_t size = coder_finish(&c), head = b.n;
+    put(&b, c.out, (size_t)size);
+    case_(all, 11, &b);
+    for (int k = below(4); k && size; k--) { b.p[head + below((int)size)] ^= (uint8_t)(1 << below(8)); case_(all, 11, &b); }
+    free(b.p); free(c.out);
+}
+static void jumps(const uint8_t *p, int64_t size, Buf *out) {
+    const int64_t count = r4(p);
+    FdNotes m;
+    for (size_t i = 0; i < sizeof m / 2; i++) ((uint16_t *)&m)[i] = 32768;
+    Coder c = {0};
+    coder_init_dec(&c, p + 4 + 4 * count, size - 4 - 4 * count);
+    const uint8_t no = 0, yes = 1;
+    jmp_buf fault;
+    if (setjmp(fault)) { g_fault = NULL; put(out, &no, 1); return; }
+    g_fault = &fault;
+    for (int64_t k = 0; k < count; k++) {
+        const int64_t w = fd_jump(&m, &c, r4(p + 4 + 4 * k), 0);
+        must(w >= 0 && w < 2147483647);
+        put(out, &yes, 1); w4(out, (uint32_t)w);
+    }
+    g_fault = NULL;
+}
 static void holes(const uint8_t *p, int64_t size, Buf *out) {
     const int64_t n = r4(p), rules = p[8];
     FdRule rule[FD_RULES] = {{{0}}};
@@ -486,6 +612,18 @@ static void back(int kind, const uint8_t *p, int64_t size, Buf *out) {
         free(to);
     } else if (kind == 7) w4(out, fd_sum(p, size));
     else if (kind == 8) holes(p, size, out);
+    else if (kind == 9) {
+        const int64_t notes = r4(p + 17), most = r4(p + 13);
+        LzStream s = {.text = (uint8_t *)p + 21 + 8 * notes, .n = size - 21 - 8 * notes, .block = p[1], .spare = p[2], .loose = p[3], .habit = p[4], .noted = 1, .notes = notes, .note = malloc((size_t)(notes + 1) * sizeof(LzNote))};
+        memcpy(&s.every, p + 5, 8);
+        for (int64_t i = 0; i < notes; i++) s.note[i] = (LzNote){r4(p + 21 + 8 * i), (uint16_t)r4(p + 25 + 8 * i), (uint16_t)(r4(p + 25 + 8 * i) >> 16)};
+        uint8_t *const to = malloc((size_t)most + 1);
+        const int64_t n = lz_pack(&s, p[0], to, most);
+        put(out, &(uint8_t){n >= 0}, 1);
+        if (n > 0) put(out, to, (size_t)n);
+        free(to); free(s.note);
+    } else if (kind == 10) said(p, size, out);
+    else if (kind == 11) jumps(p, size, out);
 }
 int main(int argc, char **argv) {
     df_init();
@@ -496,7 +634,7 @@ int main(int argc, char **argv) {
         fseek(z, 0, SEEK_END); g_streams_n = ftell(z); rewind(z); g_streams = malloc((size_t)g_streams_n + 1);
         if (fread(g_streams, 1, (size_t)g_streams_n, z) != (size_t)g_streams_n) return 3;
         fclose(z);
-        for (int k = atoi(argv[3]); k > 0; k--) { const int way = below(27); if (way < 6) make_huffman(&all); else if (way < 12) make_lengths(&all); else if (way < 14) make_habit(&all); else if (way < 20) make_streams(&all); else if (way < 22) make_lzw(&all); else if (way < 23) make_rows(&all); else if (way < 26) make_holes(&all); else { Buf b = {0}; for (int n = below(100); n; n--) put(&b, &(uint8_t){(uint8_t)below(256)}, 1); case_(&all, 7, &b); free(b.p); } }
+        for (int k = atoi(argv[3]); k > 0; k--) { const int way = below(40); if (way < 6) make_huffman(&all); else if (way < 12) make_lengths(&all); else if (way < 14) make_habit(&all); else if (way < 20) make_streams(&all); else if (way < 22) make_lzw(&all); else if (way < 23) make_rows(&all); else if (way < 26) make_holes(&all); else if (way < 33) make_noted(&all); else if (way < 36) make_said(&all); else if (way < 39) make_jumps(&all); else { Buf b = {0}; for (int n = below(100); n; n--) put(&b, &(uint8_t){(uint8_t)below(256)}, 1); case_(&all, 7, &b); free(b.p); } }
         FILE *f = fopen(argv[4], "wb"); fwrite(all.p, 1, (size_t)all.n, f); fclose(f);
         return 0;
     }

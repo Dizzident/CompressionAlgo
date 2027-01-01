@@ -119,7 +119,7 @@ def cuts(r, n, count):
 
 def least(n):
     """The least MiB that a block of n bytes may claim."""
-    return ((32 << 20) + 2 * n + (0 if n > 1 << 26 else 6 * n) >> 20) + 1
+    return ((40 << 20) + 2 * n + (0 if n > 1 << 26 else 6 * n) >> 20) + 1
 
 
 def forged(r):
@@ -324,7 +324,7 @@ def data(r, count, folder, c):
                 last = at = at + long
             d += file[last : ends[k + 1]]
             insides.append(put(len(d)) + check_sum(d) + held(r, d))
-            memory.append(r.choice([least(len(d)), 40, 300]))
+            memory.append(r.choice([least(len(d)), 48, 300]))
             lists.append(listed(copies, total) if copies else b"")
             front = put(len(insides[-1])) + put(memory[-1]) + put(len(lists[-1]))
             span, mark = ends[k + 1] - ends[k], check_sum(lists[-1])

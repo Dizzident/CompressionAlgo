@@ -17,7 +17,7 @@
 #endif
 
 typedef struct { int R, wide, tall, whole; } VfHalf;        // the sizes of a frame with rows of R bytes: H rows in the first plane, and two planes with rows of half the length. Or, if whole is set, nothing but rows of R bytes: `whole` thirds of H more
-typedef struct { VShape h; VLayout l; int64_t bytes; int frames, pad, sure, odd; int64_t *from; const char *kind; VfHalf q; int dx, mosaic; } VFound;  // q, dx: how it was found. mosaic: as in mosaic.h. bytes: of a frame. pad: that no plane has, at the end of each row. sure: only video is like this. odd: are there few samples with more bits than others? from: where each begins, and room for the end
+typedef struct { VShape h; VLayout l; int64_t bytes; int frames, pad, sure, odd; int64_t *from; const char *kind; VfHalf q; int dx, mosaic; struct VMade *made; } VFound;  // q, dx: how it was found. made: what its colors were made from, if that is known (video.h). mosaic: as in mosaic.h. bytes: of a frame. pad: that no plane has, at the end of each row. sure: only video is like this. odd: are there few samples with more bits than others? from: where each begins, and room for the end
 #ifndef VF_SAY
 #define VF_SAY(...) ((void)0)
 #endif
@@ -70,19 +70,34 @@ static int vf_rows(const uint8_t *in, int64_t n, int far, int spots, int tries, 
 typedef uint16_t VfTwo __attribute__((aligned(1), may_alias));       // a sample of two bytes, wherever it lies
 typedef struct { const uint8_t *in; int64_t n; int R, wide, dx, sh; } VfData;   // R: bytes to a row. wide: bytes to a sample, and dx to the next one of its kind. sh: bits that a sample of two has over 8
 
+// Is a number of two bytes a pair of samples? Dark colors with a fourth byte that never changes look like samples of 14 bits, since every other byte is small. But where the upper byte of a number changes by 1, the lower one
+// changes by much, as from 255 to 0: of 28 films with such numbers, at most 4% of these changes were smaller than 5. Of two samples in one place, both change by about as much
+// (Two numbers of different planes may well be 256 apart, as dark gray and colors that aren't there. So only those are compared that are as far apart as is most alike)
+typedef struct { int64_t many[4], near[4], far[4]; } VfPaired;       // by how many of these numbers lie between two that are compared
+static inline void vf_paired(VfPaired *c, const uint8_t *p, int m, int hi) {         // m numbers from p on, the upper byte of each at `hi`. If they begin one byte off, the lower byte is on its other side
+    for (int s = 0; s < 4; s++) for (int i = 1; i + s + 2 < m; i++) {
+        const uint8_t *const a = p + 2 * i + hi, *const b = a + 2 * (s + 1); const int by = abs(a[0] - b[0]), one = by == 1 && a[0] != a[hi ? -1 : 1];
+        c->far[s] += by; c->many[s] += one; c->near[s] += one && abs(a[-1] - b[-1]) < 5 && abs(a[1] - b[1]) < 5;
+    }
+}
+static int vf_are_pairs(const VfPaired *c) {
+    int s = 0; for (int k = 1; k < 4; k++) if (c->far[k] < c->far[s]) s = k;
+    const int is = c->many[s] >= 256 && 2 * c->near[s] > c->many[s]; if (is) VF_SAY("   pairs of bytes\n");
+    return is;
+}
 // Do samples take two bytes, the low one first, of which the high one is always small? Then how many bits have they, else 0. (Where a picture is dark, both are, which tells nothing.)
 static int vf_wide(const uint8_t *in, int64_t n) {
-    int told = 0, no = 0, most = 0, least = 255, top_ = 0; uint64_t at = 0;
+    int told = 0, no = 0, most = 0, least = 255, top_ = 0; uint64_t at = 0; VfPaired pairs = {{0}};
     for (int k = 0; k < 64; k++) {
         at += 0x9E3779B97F4A7C15u;
         const uint8_t *const p = in + (int64_t)((unsigned __int128)at * (uint64_t)(n - 512) >> 64);
         uint16_t w[256], t0 = 0, t1 = 0, m0 = 0, m1 = 0, l0 = 255, l1 = 255; memcpy(w, p, 512);
         for (int i = 0; i < 256; i++) { const uint16_t a = w[i] & 255, b = w[i] >> 8; t0 = a > t0 ? a : t0; t1 = b > t1 ? b : t1; l0 = a < l0 ? a : l0; l1 = b < l1 ? b : l1; m0 += a > 63; m1 += b > 63; }
         const int top[2] = {t0, t1}, low[2] = {l0, l1}, many[2] = {m0, m1}, hi = top[1] < top[0];
-        if (top[hi] <= 63 && many[!hi] > 64) { told++; if (top[hi] > most) most = top[hi]; if (low[!hi] < least) least = low[!hi]; if (top[!hi] > top_) top_ = top[!hi]; }
+        if (top[hi] <= 63 && many[!hi] > 64) { told++; vf_paired(&pairs, p, 256, hi); if (top[hi] > most) most = top[hi]; if (low[!hi] < least) least = low[!hi]; if (top[!hi] > top_) top_ = top[!hi]; }
         else if (top[hi] > 63 && ++no >= 24) return 0;
     }
-    return (told >= 40 || (told >= 12 && !no)) && top_ - least >= 32 ? 8 + ilog2u((uint32_t)most) : 0;       // (low bytes that never change aren't any)
+    return (told >= 40 || (told >= 12 && !no)) && top_ - least >= 32 && !vf_are_pairs(&pairs) ? 8 + ilog2u((uint32_t)most) : 0;       // (low bytes that never change aren't any)
 }
 static inline int vf_more_even(const uint8_t *p) { int16_t more = 0; const VfTwo *const w = (const VfTwo *)p; for (int k = 0; k < 32; k++) more = (int16_t)(more + (w[k] & 255) - (w[k] >> 8)); return more; }      // by how much the 32 bytes at p, p + 2, .. are more than the 32 beside them
 static int vf_parity(const VfData *d, int64_t at, int m) {        // where samples begin there: at even places or at odd ones
@@ -98,6 +113,12 @@ static inline int vf_odd(const VfData *d, int64_t p) {      // how many bytes af
     if (d->wide == 1) return 0;
     if (p < 0 || p + 64 > d->n) return vf_parity(d, p, 64) ^ (int)(p & 1);
     return vf_more_even(d->in + p) < 0 || (p & 1 && !vf_more_even(d->in + p));
+}
+// The same for all samples of a frame. Some places are of one value, as where a row begins in a black bar, and don't tell it
+static int vf_odd_in(const VfData *d, int64_t from, int64_t bytes) {
+    if (d->wide == 1) return 0;
+    int more = 0; for (int k = 0; k < 64; k++) { const int64_t p = from + (bytes / 64 * k & ~(int64_t)1); if (p >= 0 && p + 64 <= d->n) more += vf_more_even(d->in + p); }
+    return more < 0;
 }
 static inline int vf_dif(const VfData *d, int64_t i, int64_t j) {
     if (d->wide == 1) return abs(d->in[i] - d->in[j]);
@@ -198,6 +219,35 @@ static int vf_exact(const VfData *d, int R, int64_t at, int rows, double *clear)
     if (clear) *clear = is > next && next > 0 ? log2(is / next) : 0;
     free(e);
     return best;
+}
+// The same from as many places as it takes until one length is clearly better. A single one may lie in a black bar, or in something that moves aside, and says that rows are some samples longer than they are.
+// In colors, that is some pixels. How unlike two samples are doesn't depend on the length, so it's found once for each place
+static int vf_exactly(const VfData *d, int R) {
+    enum { ROWS = 48, REACH = 6, ALL = 4 * REACH + 1, PLACES = 8 }; static const uint8_t where[PLACES] = {8, 4, 12, 2, 6, 10, 14, 1};       // in 16ths
+    const int W = d->wide, four = d->dx == 4 * W ? d->dx : W, far = REACH * d->dx + 16, by = d->dx / W, room = (ROWS * (R + far)) / W; int r[ALL], ways = 0; double sum[ALL];
+    for (int i = -REACH; i <= REACH; i++) for (int k = 0; k < 2; k++) {           // by samples, and by pixels as far as those don't reach
+        const int l = R + i * (k ? d->dx : W); if (l < 32 || l % four || (k && abs(l - R) <= REACH * W)) continue;
+        sum[ways] = (l == R ? 0.14 : 0) + (l % 16 == 0 ? 0.07 : 0); r[ways++] = l;
+    }
+    uint16_t *const cost = got(malloc((size_t)room * 2)), *const e = got(malloc((size_t)(R + far) * 2)), *const x = W == 1 ? got(malloc((size_t)(room + by) * 2)) : NULL;
+    int best = 0; for (int i = 1; i < ways; i++) if (r[i] == R) best = i;
+    for (int k = 0; k < PLACES; k++) {
+        const int64_t at = d->n / 16 * where[k]; if (at < d->dx || at + (int64_t)ROWS * (R + far) + W >= d->n) continue;
+        const uint8_t *const q = d->in + at + vf_odd_in(d, at, (int64_t)ROWS * R) - d->dx; const VfTwo *const y = W == 1 ? x : (const VfTwo *)q;
+        if (W == 1) for (int i = 0; i < room + by; i++) x[i] = q[i];
+        memset(cost, 0, (size_t)room * 2); vf_costs(y + by, y, room, d->sh, cost);
+        for (int i = 0; i < ways; i++) {
+            const int L = r[i] / W; memcpy(e, cost, (size_t)L * 2);
+            for (int j = 1; j < ROWS; j++) { const uint16_t *restrict c = cost + j * L; uint16_t *restrict o = e; for (int z = 0; z < L; z++) o[z] = (uint16_t)(o[z] + c[z]); }
+            uint32_t all = 0; uint16_t top = 0; for (int z = 0; z < L; z++) all += e[z]; for (int z = 0; z < L; z++) top = e[z] > top ? e[z] : top;
+            sum[i] += log2(1 + (double)top * r[i] / ((double)all + r[i]));
+        }
+        best = 0; for (int i = 1; i < ways; i++) if (sum[i] > sum[best]) best = i;
+        double next = -1e9; for (int i = 0; i < ways; i++) if (i != best && sum[i] > next) next = sum[i];
+        if (sum[best] > next + 0.5) break;
+    }
+    free(cost); free(e); free(x); if (r[best] != R) VF_SAY("\n   rows of %d, not %d", r[best], R);
+    return r[best];
 }
 
 // For each of w places from `at` on: how much less like the row above the samples behind it are than those before it
@@ -583,8 +633,17 @@ walk:
     return (int)(hi - lo);
 }
 
-// Are samples as much like those r bytes before them as like those a row before?
+// Are rows of R bytes really some rows of r bytes? Then each of those begins as clearly as the others do, and samples are as much like those r bytes before them as like those R before
 static int vf_nearer(const VfData *d, int r) {
+    enum { ROWS = 48, PLACES = 8 }; const int R = d->R; int32_t *const e = got(malloc((size_t)R * sizeof *e)); double one = 0, all = 0;
+    for (int k = 0; k < PLACES; k++) {
+        const int64_t p = d->n / PLACES * k + d->n / PLACES / 2; if (p + (int64_t)ROWS * R >= d->n) continue;
+        vf_seam(d, p, ROWS, 1, e);
+        int64_t usual = 0; int top = 0; for (int c = 0; c < R; c++) { usual += e[c]; if (e[c] > e[top]) top = c; }
+        int least = e[top]; for (int c = top + r; c < top + R; c += r) { int most = 0; for (int o = -d->dx; o <= d->dx; o += d->wide) { const int x = e[(c + o + R) % R]; if (x > most) most = x; } if (most < least) least = most; }
+        const double u = (double)usual / R; if (e[top] > 1.5 * u + ROWS) one += e[top] - u, all += least - u;
+    }
+    free(e); if (all < 0.5 * one) return 0;
     int64_t a = 0, b = 0; uint64_t at = 0;
     for (int k = 0; k < 256; k++) {
         at += 0x9E3779B97F4A7C15u;
@@ -681,6 +740,42 @@ static inline void vf_beside_row(const VfData *d, int64_t j, int part, uint32_t 
     }
     *next = a; *second = h;
 }
+// The value of a row whose samples are all the same, in 8 bits, or -1. If they have two bytes, those alone don't say which is the low one: in one order it may be the middle value (512 of 1024, or 2), or in one it's too large
+static int vf_one_value(const VfData *d, int64_t j) {
+    const int R = d->R, W = d->wide; const uint8_t *const p = d->in + j * R; if (memcmp(p, p + W, (size_t)(R - W))) return -1;
+    if (W == 1) return *p;
+    const int a = p[0] | p[1] << 8, b = p[1] | p[0] << 8, mid = 128 << d->sh; if (a == mid || b == mid) return 128;
+    return (a < b ? a : b) >> d->sh;
+}
+// Black bars above and below the picture end where the first plane does. The colors of black are the middle value, so rows of one value change into rows of that one where the colors begin, and back where the next frame does.
+// This is sure to the row, while the rest of the picture may say that planes end somewhere else. (The visible rows of a film with 2.35 or 2.4 to 1 are as many as all others of a frame together, if that has 16 to 9 and 4:2:0.
+// That was taken for 4:2:2.) Returns how many frames have it, and *at: after how many rows of the data the colors of each begin; or 0 if most don't agree. *rows: from frame to frame, *tall: 4:2:2 and not 4:2:0.
+// two: must both colors be in the same rows, in turn, or must they not?
+static int vf_bars(const VfData *d, int64_t N, int two, int64_t **at, int *rows, int *tall) {
+    enum { NEAR = 3, FAR = 8, MID = 128, SOME = 256, SEEN = 512, PART = 64 };
+    int64_t *in = NULL, was = -NEAR; int *much = NULL, m = 0, room = 0, had = 0, most = 0, P = 0, C = 0;      // much: how many rows of colors
+    for (int64_t j = 0; j < N; j++) {
+        const int x = vf_one_value(d, j); if (x < 0) continue;
+        if (j - was <= NEAR && abs(x - had) >= FAR) {
+            if (abs(x - MID) <= 1) { if (m == room) room = room ? 2 * room : 64, in = got(realloc(in, (size_t)room * sizeof *in)), much = got(realloc(much, (size_t)room * sizeof *much)); in[m] = j; much[m++] = 0; }
+            else if (abs(had - MID) <= 1 && m && !much[m - 1]) much[m - 1] = (int)(j - in[m - 1]);
+        }
+        was = j; had = x;
+    }
+    const int some = m < SOME ? m : SOME;
+    for (int i = 0; i + 1 < some; i++) {
+        const int64_t p = in[i + 1] - in[i]; int c = 0; if (!much[i] || p > 1 << 16) continue;
+        for (int j = 0; j + 1 < some; j++) c += llabs(in[j + 1] - in[j] - p) <= 1 && abs(much[j] - much[i]) <= 1;
+        if (c > most) most = c, P = (int)p, C = much[i];
+    }
+    const int H = P - C; free(much);
+    if (m) VF_SAY(" (colors of no color: %d times, %d rows in %d for %d of them)", m, C, P, most);
+    if (most < 1 || most * 3 < (some - 1) * 2 || H < 16 || (abs(C - H) > 2 && abs(2 * C - H) > 3)) { free(in); return 0; }
+    uint64_t next = 0, second = 0; for (int i = 0; i < SEEN; i++) { const int64_t j = in[(int64_t)i * m / SEEN] + (int64_t)i * 7919 % C; uint32_t a, h; if (j < N) vf_beside_row(d, j, d->R / 4 < PART ? d->R / 4 & ~1 : PART, &a, &h), next += a, second += h; }
+    if ((second < next) != two && next + second) { free(in); return 0; }
+    *at = in; *rows = P; *tall = C * 4 > H * 3;
+    return m;
+}
 // Planes of which two have rows of half the length, 4:2:0 and 4:2:2. Or if `two`, a plane and then rows with samples of both colors in turn: there, samples are more like the second one before them than like the next
 static int vf_halves_at(const VfData d, int bits, int two, int *later, VFound *v) {      // later: a length of rows that is worth a second look, if no other does better. When that comes, it is given as R
 
@@ -721,7 +816,17 @@ static int vf_halves_at(const VfData d, int bits, int two, int *later, VFound *v
         for (int64_t i = 0; i < runs && i < 256; i++) { int c = 0; for (int64_t j = 0; j < runs && j < 256; j++) c += abs(run[j].after - run[i].after) <= 2 + run[i].after / 32; if (c > most) most = c, C = run[i].after; }
         for (int64_t i = 0; i < runs; i++) count += abs(run[i].before - H) <= 4 + H / 32, longer += abs(run[i].before - H) <= H / 4;
         const VfHalf q = {R, d.wide, C * 4 > H * 3, two ? VF_PAIRS : 0};     // 4:2:2 has as many rows of each color
-        if (H >= 16 && count >= 2 && (!two || (count * 3 >= runs && longer * 4 >= runs * 3)) && (q.tall ? abs(C - H) <= 8 + H / 16 : abs(2 * C - H) <= 16 + H / 8)) {
+        int P = 0, often = 0; for (int64_t i = 0; i + 1 < runs && i < 256; i++) { const int64_t p = run[i + 1].at - run[i].at; int c = 0; for (int64_t j = 0; j + 1 < runs && j < 256; j++) c += llabs(run[j + 1].at - run[j].at - p) <= 1; if (c > often) often = c, P = (int)p; }
+        const int even = P >= 32 && often * 4 >= ((runs < 256 ? runs : 256) - 1) * 3; int tall = 0, p = 0; int64_t *near = NULL; int m = vf_bars(&d, N, two, &near, &p, &tall);
+        if (m) {
+            const VfHalf o = {R, d.wide, tall, two ? VF_PAIRS : 0}; int h = tall ? p / 2 : (2 * p + 1) / 3; int64_t *at = NULL;
+            for (int i = 0; i < m; i++) near[i] *= R;
+            m = vf_place(&d, o, h - 3 - h / 64 > 16 ? h - 3 - h / 64 : 16, h + 3, &h, near, m, &at);
+            free(near);
+            ok = vf_halves_are(d, o, h, m, at, bits, two ? n / 2 : 0, v);
+        }
+        if (ok) ;
+        else if (H >= 16 && count >= 2 && (!two || (count * 3 >= runs && longer * 4 >= runs * 3)) && (q.tall ? abs(C - H) <= 8 + H / 16 : abs(2 * C - H) <= 16 + H / 8)) {
             const int H2 = q.tall ? C : 2 * C, high = H > H2 ? H : H2; int low = H < H2 ? H : H2;
             for (int64_t i = 0; i < runs && i < 256; i++) {          // where sound lies between frames, its rows count for either plane. Those that have none tell
                 if (run[i].before >= low || run[i].before * 8 < H * 7) continue;
@@ -737,11 +842,9 @@ static int vf_halves_at(const VfData d, int bits, int two, int *later, VFound *v
         }
         // Rows of one value are of either kind, so a white page may end early. But what comes after them doesn't, and then the distance from frame to frame tells how many rows each kind has
         else if (runs > 2 && !two && (!*later || R <= *later)) {
-            int P = 0; count = 0;
-            for (int64_t i = 0; i + 1 < runs && i < 256; i++) { const int64_t p = run[i + 1].at - run[i].at; int c = 0; for (int64_t j = 0; j + 1 < runs && j < 256; j++) c += llabs(run[j + 1].at - run[j].at - p) <= 1; if (c > count) count = c, P = (int)p; }
-            if (count * 4 < ((runs < 256 ? runs : 256) - 1) * 3 || P < 32) ;
+            if (!even) ;
             else if (*later != R) *later = R;
-            else for (int k = -1, tall = 0; k < 4 && !ok; k++) {
+            else for (int k = -1; k < 4 && !ok; k++) {
                 const int by = k < 0 ? vf_hidden(&d, run, runs, less, N, P, &tall) : 0; const VfHalf o = {R, d.wide, k < 0 ? tall : k & 1, 0}; H = o.tall ? P / 2 : (2 * P + 1) / 3;
                 int64_t *const near = got(malloc((size_t)runs * sizeof *near)), *at = NULL; int m = 0;
                 for (int64_t i = 0; i < runs; i++) { const int64_t e = k < 0 ? run[i].at + by : k < 2 ? run[i].at - run[i].before + H : run[i].at; if (e >= 0 && e < N) near[m++] = e * R; }
@@ -762,7 +865,7 @@ static int vf_halves(const uint8_t *in, int64_t n, int R, int bits, int two, int
     if (n / R < 40 || R < 64 * d.wide) return 0;
     for (const int *t = tried; *t; t++) if (abs(*t - R) <= 8 * d.wide) return 0;
     const int asked = R, odd = d.wide * 2 - 1; int other = 0;
-    R = d.R = vf_exact(&d, R, n / 2, 48, NULL);
+    R = d.R = vf_exactly(&d, R);
     for (int by = 3; by > 1; by--) if (R % by == 0 && R / by >= 64 * d.wide && vf_nearer(&d, R / by)) { R = d.R = R / by; break; }      // that was some rows
     if (R & odd || (asked & odd && R == asked + d.wide)) {   // an odd width? It is rare, but then two rows of colors are one sample longer than one of the first plane
         const int o = R & odd ? R : asked; int even = 0; double is = 0, not = 0, most = 0;
@@ -880,7 +983,7 @@ static int vf_again(const VfData *d, int N, int *shift) {
         if (!part && had > VF_FIRST) { best = 0; break; }
     }
     free(sum); free(ask); *shift = 0;
-    for (int k = 6; k > 1 && best; k--) {                    // or is that some times the distance?
+    for (int k = 24; k > 1 && best; k--) {                   // or is that some times the distance? Where nothing moves, all of those are as good
         int at = best / k;
         for (int T = best / k - 6; T <= best / k + 6; T++) if (T > 48 && ratio[T] < ratio[at]) at = T;
         if (at > 48 && ratio[at] < 0.8f && ratio[at] < 1.35f * had) { best = at; break; }
@@ -1074,38 +1177,19 @@ static int vf_parted(const VfData *d, int T, int *shift, const float *top, int64
     free(edge);
     return T;
 }
-static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *tried, int64_t *again, VFound *v) {
-    const int wide = bits ? 2 : 1;
-    VfData d = {in, n, R, wide, dx, bits ? bits - 8 : 0};
-    if (n / R < 100 || R < 64 * wide) return 0;
-    for (const int *t = tried; *t; t++) for (int by = 1; by < 5; by++) if (abs(*t * by - R) <= 8 * wide) return 0;      // (some rows of a length that was no good aren't better)
-    R = d.R = vf_exact(&d, R, n / 2, 48, NULL);
-    if (R & 3) { const int q = vf_exact(&d, R, n / 4, 48, NULL); if (!(q & 3)) R = d.R = q; }
-    for (; *tried; tried++) if (*tried == R) return 0;
-    tried[0] = R; tried[1] = 0;
-    VF_SAY("\n   whole rows of %d (%d bits, %d apart):", R, bits, dx);
-    int64_t N = n / R; int shift, T = vf_again(&d, (int)(N < VF_SEEN ? N : VF_SEEN), &shift);
-    if (!T) {
-        float *const u = got(calloc((size_t)N + 8, sizeof *u)), *const top = got(malloc((size_t)N * sizeof *top));
-        for (int64_t j = 0; j < N && j < 12004; j++) u[j] = vf_unlike(&d, j * R);
-        for (int64_t j = 0; j < N; j++) top[j] = u[j] + u[j + 1] - u[j + 2] - u[j + 3];
-        T = vf_edges(top, N, R, &shift); free(u);
-        for (int had = 0; T && !shift && T != had; ) had = T, T = vf_parted(&d, T, &shift, top, N < 12004 ? N : 12004);
-        free(top);
-        if (!T) return 0;
-    }
-    for (int by = 3; by > 1; by--) if (R % (by * dx) == 0 && R / by >= 64 * wide && vf_nearer(&d, R / by)) { R = d.R = R / by; T *= by; shift *= by; N = n / R; VF_SAY(" or rather rows of %d;", R); break; }
-    if (T / 16 > R / dx) return 0;                           // three planes, and much between them, and still no frame is so narrow
-    if (!*again) *again = (int64_t)T * R;
+// Frames whose first rows are unlike the ones above them, T rows apart (or T + shift). u: how unlike each row is. inner: rows where none begins; those that were taken are added. *apart: how far apart they usually have to be, or -1 for any. Then
+// what they are, or 0 if no such rows stand out
+static int vf_chain(const VfData *d, int bits, int dx, int T, int shift, int64_t N, const float *u, uint8_t *inner, int *apart, VFound *v) {
+    const int R = d->R, wide = d->wide; const int64_t n = d->n;
+    const int want = *apart; *apart = 0;
     // a chain of rows that begin a frame: unlike the one above, and those after them aren't
     int G = 4 + 24000 / R; if (G > T / 6) G = T / 6;
-    float *const u = got(calloc((size_t)N + 8, sizeof *u)), *const top = got(malloc((size_t)N * sizeof *top)), *const sum = got(malloc((size_t)N * sizeof *sum)); int *const next = got(malloc((size_t)N * sizeof *next));
+    float *const top = got(malloc((size_t)N * sizeof *top)), *const sum = got(malloc((size_t)N * sizeof *sum)); int *const next = got(malloc((size_t)N * sizeof *next));
     #define VF_U(j) ((j) < 0 || (j) >= N ? 0 : u[j])
-    for (int64_t j = 0; j < N; j++) u[j] = vf_unlike(&d, j * R);
     VfMost low[2], high[2]; const int ways = shift ? 2 : 1;  // the next one may be up to G rows nearer or farther than T, or than T and what sometimes lies between them, for 0.02 each
     for (int w = 0; w < ways; w++) low[w] = vf_most(G + 2), high[w] = vf_most(G + 2);
     for (int64_t j = N - 1; j >= 0; j--) {
-        top[j] = j < 1 || j + 5 > N ? 0 : u[j] + u[j + 1] - u[j + 2] - u[j + 3];      // (there is nothing above the first row, nor after the last)
+        top[j] = j < 1 || j + 5 > N || inner[j] ? 0 : u[j] + u[j + 1] - u[j + 2] - u[j + 3];      // (there is nothing above the first row, nor after the last)
         if (j + T - G > N) top[j] -= 1;
         double b = 0; int64_t is = 0;
         for (int w = 0; w < ways; w++) {
@@ -1128,7 +1212,7 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
         float own = 0; int64_t a = early, b = first; int c = 0, all = 1;
         for (int64_t j = first; next[j]; j = next[j]) all++;
         do { if (b >= 0 && b < a) b = next[b] ? next[b] : -1; else { own += top[a]; c++; a = next[a]; } } while (a && a != b);
-        if (own * (float)all > 0.3f * sum[first] * (float)c && own > 1.9f * (float)c) first = early;
+        if ((a || c + 1 >= all) && own * (float)all > 0.3f * sum[first] * (float)c && own > 1.9f * (float)c) first = early;      // (between black bars, frames have no edges. Then only the header is unlike what follows it)
     }
     {                                                    // the first one may be a row like others, which only leads to those that aren't. What lies before them is looked at later
         int c = 0; float all = 0; for (int64_t j = next[first]; j; j = next[j]) all += top[j], c++;
@@ -1137,13 +1221,17 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
     int64_t *const near = got(malloc((size_t)(N / (T - G) + 4) * sizeof *near)), *at = NULL; int m = 0, least = T;
     for (int64_t j = first; ; j = next[j]) { near[m++] = j; if (!next[j]) break; }
     VF_SAY(" %d frames from row %lld, %.1f each;", m, (long long)first, sum[first] / (float)m);
+    for (int i = 0; i < m; i++) for (int64_t j = near[i] - 2; j <= near[i] + 2; j++) if (j >= 0) inner[j] = 1;
     int ok = 0, even = 0;                                    // even: rows that don't begin a frame are hardly always as far apart
     for (int i = 0; i + 1 < m; i++) { int c = 0; for (int j = 0; j + 1 < m && j < 64; j++) c += llabs(near[j + 1] - near[j] - near[i + 1] + near[i]) <= 1; if (i < 8 && c > even) even = c; }
-    if (m >= 2 && sum[first] > (m > 4 && even * 4 >= ((m < 65 ? m : 65) - 1) * 3 ? 1.1f : 1.7f) * (float)m) {      // at least 2.2 for most frames, and 1.4 in fog
-        int *const gap = got(malloc((size_t)m * sizeof *gap));  // the usual distance of those that are close together
-        for (int i = 0; i + 1 < m; i++) gap[i] = (int)(near[i + 1] - near[i]);
-        qsort(gap, (size_t)m - 1, sizeof *gap, vf_order); least = gap[(m - 1) / 5];
-        free(gap);
+    const int evenly = even * 4 >= ((m < 65 ? m : 65) - 1) * 3;
+    if (m >= 2 && (evenly || want < 0) && sum[first] > (m > 4 && evenly ? 1.1f : 1.7f) * (float)m) {      // at least 2.2 for most frames, and 1.4 in fog
+        // the usual distance of those that are close together. The first one and the last one are less certain: above a frame that begins the data there is nothing, so something within it may have been taken
+        int *const gap = got(malloc((size_t)m * sizeof *gap)); const int sides = m > 5; int gaps = 0;
+        for (int i = sides; i + 1 < m - sides; i++) gap[gaps++] = (int)(near[i + 1] - near[i]);
+        qsort(gap, (size_t)gaps, sizeof *gap, vf_order); least = gap[gaps / 5];
+        free(gap); if (want > 0 && abs(least - want) > 1) goto none;
+        if (m > 2) *apart = least;
         // how many rows a frame has: where rows are again unlike those above, at the same distance in all frames
         int V = 0; float had = -1e9f;
         for (int h = least - G > 32 ? least - G : 32; h <= least + 1; h++) {
@@ -1159,7 +1247,7 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
             const int64_t r = near[i] + j, p = r * R; if (r + 1 >= N) break;
             edge[j] += VF_U(r) + VF_U(r + 1) - VF_U(r - 1) - VF_U(r + 2);
             if (dx != wide) continue;
-            uint32_t a = 0, b = 0; vf_near(&d, p, &a, &b);
+            uint32_t a = 0, b = 0; vf_near(d, p, &a, &b);
             pairs[j] += log2f((float)(a + 64) / (float)(b + 64)); busy[j] += (float)a;
         }
         int whole = VF_ALONE, H = V, turn = 0;               // turn: thirds of a frame between the row that was found and the one that begins it
@@ -1177,7 +1265,7 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
                 whole = VF_THREE; H = V / 3;
                 int top_ = 0; for (int t = 1; t < 3; t++) if (act[t] > act[top_]) top_ = t;
                 if (act[top_] > 1.5f * act[(top_ + 1) % 3] && act[top_] > 1.5f * act[(top_ + 2) % 3]) turn = top_;
-                else turn = near[0] >= 2 * H ? 1 : near[0] >= H ? 2 : 0;       // no plane is much busier than others, so frames begin where the first whole one does
+                else { const int64_t r = (near[0] + 2) % least - 2; turn = r >= 2 * H ? 1 : r >= H ? 2 : 0; }        // no plane is much busier than others, so frames begin where the first whole one does. (The first one that was found may not be the first)
             }
         }
         const VfHalf q = {R, wide, 0, whole};
@@ -1188,7 +1276,7 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
             int64_t b = back;
             if (whole == VF_PAIRS) {                     // some by their first row, and others by that of their colors
                 float p[3] = {0}; int two = -1;
-                for (int j = 0; j < 3 * third && near[i] + j < N; j += 1 + (int)third / 24) p[j / third] += vf_pairs_in(&d, (near[i] + j) * R);
+                for (int j = 0; j < 3 * third && near[i] + j < N; j += 1 + (int)third / 24) p[j / third] += vf_pairs_in(d, (near[i] + j) * R);
                 for (int t = 0; t < 3; t++) if (p[t] > 0 && p[t] > 2 * p[(t + 1) % 3] && p[t] > 2 * p[(t + 2) % 3]) two = t;
                 if (two >= 0) b = two == 2 ? 0 : (2 - two) * third;
             }
@@ -1196,9 +1284,9 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
         }
         free(pairs); free(edge); free(busy);
         if (c >= 2 && H >= 20) {
-            m = vf_place(&d, q, H - 3 > 16 ? H - 3 : 16, H + 3, &H, near, c, &at);
+            m = vf_place(d, q, H - 3 > 16 ? H - 3 : 16, H + 3, &H, near, c, &at);
             int kind = whole == VF_THREE ? VK_444 : whole == VF_PAIRS ? VK_NV12 : dx == 3 * wide ? VK_BGR : dx == 4 * wide ? VK_BGRA : VK_GRAY;
-            if (kind == VK_BGRA) kind = vf_four(&d, at, m, H);
+            if (kind == VK_BGRA) kind = vf_four(d, at, m, H);
             vf_lay(v, kind, R, wide, H, bits); v->from = at; v->frames = m;
             VF_SAY(" -> %s, %d x %d, %d frames", v->kind, v->h.p[0].W, H, m);
             ok = m >= 2 && v->bytes * m >= n / 2;      // this kind is easier to mistake, so it has to be most of the data
@@ -1206,7 +1294,39 @@ static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *
         }
     }
 none:
-    free(u); free(top); free(sum); free(next); free(near);
+    free(top); free(sum); free(next); free(near);
+    return ok;
+}
+
+static int vf_whole(const uint8_t *in, int64_t n, int R, int bits, int dx, int *tried, int64_t *again, VFound *v) {
+    const int wide = bits ? 2 : 1;
+    VfData d = {in, n, R, wide, dx, bits ? bits - 8 : 0};
+    if (n / R < 100 || R < 64 * wide) return 0;
+    for (const int *t = tried; *t; t++) for (int by = 1; by < 5; by++) if (abs(*t * by - R) <= 8 * wide) return 0;      // (some rows of a length that was no good aren't better)
+    R = d.R = vf_exactly(&d, R);
+    if (R & 3) { const int q = vf_exact(&d, R, n / 4, 48, NULL); if (!(q & 3)) R = d.R = q; }
+    for (; *tried; tried++) if (*tried == R) return 0;
+    tried[0] = R; tried[1] = 0;
+    VF_SAY("\n   whole rows of %d (%d bits, %d apart):", R, bits, dx);
+    int64_t N = n / R; int shift, T = vf_again(&d, (int)(N < VF_SEEN ? N : VF_SEEN), &shift);
+    if (!T) {
+        float *const u = got(calloc((size_t)N + 8, sizeof *u)), *const top = got(malloc((size_t)N * sizeof *top));
+        for (int64_t j = 0; j < N && j < 12004; j++) u[j] = vf_unlike(&d, j * R);
+        for (int64_t j = 0; j < N; j++) top[j] = u[j] + u[j + 1] - u[j + 2] - u[j + 3];
+        T = vf_edges(top, N, R, &shift); free(u);
+        for (int had = 0; T && !shift && T != had; ) had = T, T = vf_parted(&d, T, &shift, top, N < 12004 ? N : 12004);
+        free(top);
+        if (!T) return 0;
+    }
+    for (int by = 3; by > 1; by--) if (R % (by * dx) == 0 && R / by >= 64 * wide && vf_nearer(&d, R / by)) { R = d.R = R / by; T *= by; shift *= by; N = n / R; VF_SAY(" or rather rows of %d;", R); break; }
+    if (T / 16 > R / dx) return 0;                           // three planes, and much between them, and still no frame is so narrow
+    if (!*again) *again = (int64_t)T * R;
+    float *const u = got(calloc((size_t)N + 8, sizeof *u)); uint8_t *const inner = got(calloc((size_t)N + 8, 1)); int ok = 0, apart = -1;
+    for (int64_t j = 0; j < N; j++) u[j] = vf_unlike(&d, j * R);
+    // The edge of something within the picture, such as a logo, may be stronger than the one where a frame begins. If no frames fit there, those rows are left out, and the next chain has its turn. That thing is in the same place of
+    // all frames, so these are as far apart, and most of them evenly. (Else rows of hexadecimal digits looked like 2,766 small frames)
+    for (int turn = 0; turn < 2 && !ok && apart; turn++) ok = vf_chain(&d, bits, dx, T, shift, N, u, inner, &apart, v);
+    free(u); free(inner);
     return ok;
 }
 
@@ -1342,9 +1462,24 @@ static void vf_mark(const VfData *d, VFound *v) {
     int more = 0; for (int ok = 1; ok && more < VF_BACK; more += ok) for (int i = 0; i < m && ok; i++) ok = at[i] < 0 || (at[i] > more && d->in[at[i] - more - 1] == d->in[one - more - 1]);
     for (int i = 0; i < m; i++) at[i] -= at[i] < 0 ? 0 : more;
     one -= more; same += more; lo += more; hi += more;
-    // of the places around it, the one where nothing foreign is in the frames. The edges have to fit there, too
-    int64_t is = lo, least = INT64_MAX; double g[2] = {0};
-    for (int64_t c = lo - 16 * d->dx; c <= hi + 16 * d->dx; c += by) {
+    // The last byte of sound may be the same before all that were seen, and not before the others. Then the mark begins later
+    #define VF_ROOM(i) int j_ = i; while (j_ < m && at[j_] < 0) j_++; const int64_t to_ = (j_ < m ? at[j_] : n), from_ = i && at[(i) - 1] >= 0 ? at[(i) - 1] + S : 0
+    if (same > 8) {
+        int best = -1, skip = 0;
+        for (int o = 0; same - o >= 8; o++) {
+            int c = 0, all = 0; const size_t len = same - o < 16 ? (size_t)(same - o) : 16;
+            for (int i = 0; i < m && all < 4; i++) if (at[i] < 0) { VF_ROOM(i); all++; c += to_ - from_ >= S && memmem(d->in + from_, (size_t)(to_ - from_), d->in + one + o, len); }
+            if (c > best) best = c, skip = o;
+            if (c == all) break;
+        }
+        for (int i = 0; i < m && skip; i++) at[i] += at[i] < 0 ? 0 : skip;
+        one += skip; same -= skip; lo -= skip; hi -= skip;
+    }
+    #undef VF_ROOM
+    // of the places around it, the one where nothing foreign is in the frames. The edges have to fit there, too. A mark that isn't at the same place in each of them isn't a part of the picture, so frames begin after it
+    int64_t is = lo, least = INT64_MAX; double g[2] = {0}; const int64_t c0 = lo - 16 * d->dx, c1 = hi + 16 * d->dx;
+    if (vf_even(v) && x[1] - x[0] - S == same) is = same;
+    else for (int64_t c = lo < hi && c0 < same && c1 >= same ? same : c0; c <= c1; c += by) {
         int64_t all = 0; int fit = 1;
         for (int i = 0; i < m && fit; i++) fit = at[i] < 0 || (at[i] + c >= 0 && at[i] + c + S <= n);
         if (!fit) continue;
@@ -1454,6 +1589,7 @@ static int vf_straighten(const VfData *d, VFound *v) {     // returns how many i
         const int64_t D = x[j] - x[j - 1]; vf_spots(d, x[j - 1], S, &s); const float had = vf_apart(d, &s, x[j - 1], D), usual = vf_usual(d, &s, x[j - 1], D);
         is[j] = s.n < VF_SPOTS / 2 || usual < 32 || usual > 1e8f ? -1 : had / usual; if (is[j] >= 0) order[c++] = is[j];
     }
+    VF_SAY("\n   likeness:"); for (int j = 1; j < m && j < 40; j++) VF_SAY(" %.2f", is[j]);
     if (c < 3) goto out;
     qsort(order, (size_t)c, sizeof *order, vf_floats); middle = order[c / 2]; if (order[c - 1] < 0.4f || (order[c - 1] < VF_LIKE && order[c - 1] < 1.2f * middle)) goto out;
     c = 0; for (int j = 1; j < m; j++) c += is[j] >= VF_LIKE || (is[j] >= 0.4f && is[j] >= 1.2f * middle);
@@ -1502,6 +1638,21 @@ static int vf_loose(const VfData *d, VFound *v, int bits) {
     free(x);
     if (!ok) VF_SAY("\n   but nothing says that these belong together");
     return ok;
+}
+static double vf_fits(const VfData *d, const VFound *v) {        // how well they fit, as the mean of some
+    enum { SOME = 32 };
+    double is = 0; const int m = v->frames, some = m < SOME ? m : SOME;
+    for (int i = 0; i < some; i++) is += vf_check(d, v->q, v->from[m <= SOME ? i : (int)((int64_t)i * (m - 1) / (SOME - 1))], v->h.p[0].H) / some;
+    return is;
+}
+// Sound may lie between only some of the frames. If most of them are equally far apart, all were taken to be so, and those on the other side of that sound are in the wrong place
+static void vf_uneven(const VfData *d, VFound *v, int bits) {
+    VFound w = *v; const size_t size = (size_t)v->frames * sizeof *v->from; w.from = got(malloc(size)); memcpy(w.from, v->from, size);
+    if (vf_straighten(d, &w) && vf_loose(d, &w, bits) && w.bytes == v->bytes && vf_order_is(w.from, w.frames, w.bytes, d->n)) {
+        const double was = vf_fits(d, v), is = vf_fits(d, &w); VF_SAY("\n   not equally far apart: fits %.0f instead of %.0f", is, was);
+        if (is > 1.02 * was) { free(v->from); *v = w; return; }
+    }
+    free(w.from);
 }
 // Do some frames not look like the next one where that is said to be, though they do like something else that isn't far from it? Sound that comes after every few frames only does that, if it was taken for a part of them.
 // Then they are followed from one to the next. Where the distance changes, a frame begins: up to there the data is like that at the one distance, and from there on like that at the other. Returns new places in v
@@ -1623,12 +1774,6 @@ static void vf_begin(const VfData *d, VFound *v) {
     int64_t *const to = vf_ends_too(d, v->bytes, v->from + first, c - first, kind, many, kinds, often, &k);
     free(v->from); v->from = to; v->frames = k;
 }
-static double vf_fits(const VfData *d, const VFound *v) {        // how well they fit, as the mean of some
-    enum { SOME = 32 };
-    double is = 0; const int m = v->frames, some = m < SOME ? m : SOME;
-    for (int i = 0; i < some; i++) is += vf_check(d, v->q, v->from[m <= SOME ? i : (int)((int64_t)i * (m - 1) / (SOME - 1))], v->h.p[0].H) / some;
-    return is;
-}
 // Frames that are equally far apart, with some bytes between them that are often the same, but not always: then something may lie between some of them that isn't as long as those
 static int vf_gap_varies(const VfData *d, const VFound *v) {
     const int m = v->frames; const int64_t S = v->bytes, gap = v->from[1] - v->from[0] - S; int same = 0; if (gap < VF_MARK || m < 6) return 0;
@@ -1638,7 +1783,8 @@ static int vf_gap_varies(const VfData *d, const VFound *v) {
 static int vf_rest(const uint8_t *in, int64_t n, VFound *v) {
     const int wide = v->q.wide, bits = wide == 2 ? v->h.bits : 0; VfData d = {in, n, v->q.R, wide, v->dx, bits ? bits - 8 : 0};
     vf_grid(&d, v);
-    if (!vf_even(v) && !vf_loose(&d, v, bits)) return 0;     // something that isn't always as long lies between them
+    if (vf_even(v)) vf_uneven(&d, v, bits);
+    else if (!vf_loose(&d, v, bits)) return 0;               // something that isn't always as long lies between them
     VFound other = *v;
     if (vf_follow(&d, &other)) {
         const int ok = vf_loose(&d, &other, bits) && vf_order_is(other.from, other.frames, other.bytes, n); const double was = vf_fits(&d, v), is = ok ? vf_fits(&d, &other) : 0;
@@ -1676,6 +1822,24 @@ static int vf_beside(const VfData *d, const VFound *v) {
     int64_t least = c[2]; for (int o = 3; o < 5; o++) if (c[o] < least) least = c[o];
     return least >= c[1] ? 2 : least * 4 >= c[1] * 3;
 }
+// Both looks saw frames of that size. Did the second one lay all of them equally far apart, although sound lies between some? Then the edges of those that it put in a wrong place fit where the first one saw them, and not there
+static void vf_both(const VfData *d, const VFound *one, VFound *v) {
+    const int64_t S = v->bytes; const int H = v->h.p[0].H, m = v->frames; int moved = 0, j = 0, more = 0; if (one->bytes != S || one->q.R != v->q.R || one->h.p[0].H != H) return;
+    const double a = vf_fits(d, one), b = vf_fits(d, v), least = 0.5 * (a > b ? a : b); int64_t *const to = got(malloc((size_t)(m + one->frames) * sizeof *to)), end = 0; int c = 0;
+    for (int i = 0; i <= m; i++) {
+        const int64_t next = i < m ? v->from[i] : INT64_MAX;
+        for (; j < one->frames && one->from[j] + S / 2 < next; j++) if (one->from[j] >= end && (!i || i == m) && one->from[j] + S <= next && vf_check(d, v->q, one->from[j], H) >= least) to[c++] = one->from[j], end = to[c - 1] + S, more++;    // beyond either end
+        if (i == m) break;
+        int64_t x = next; const double had = vf_check(d, v->q, x, H);
+        if (had < least && j < one->frames && one->from[j] < x + S / 2 && one->from[j] != x) {
+            const int64_t y = one->from[j]; const double has = vf_check(d, v->q, y, H);
+            if (has >= least && has > 2 * had && y >= end && (i + 1 == m || y + S <= v->from[i + 1])) { x = y; moved++; }
+        }
+        if (x < end) continue;
+        to[c++] = x; end = x + S;
+    }
+    if (moved || more) { VF_SAY("\n   as they were seen first: %d frames, and %d more", moved, more); free(v->from); v->from = to; v->frames = c; } else free(to);
+}
 static int vf_frames(const uint8_t *in, int64_t n, int wider, int rows, VFound *v, VfSeen *had) {
     const int is = vf_first(in, n, wider, rows, v, had); const VfSeen seen = *had;
     if (is && vf_even(v) && v->sure) {
@@ -1689,6 +1853,7 @@ static int vf_frames(const uint8_t *in, int64_t n, int wider, int rows, VFound *
     VFound one = *v; if (is) { one.from = got(malloc((size_t)v->frames * sizeof *one.from)); memcpy(one.from, v->from, (size_t)v->frames * sizeof *one.from); }
     const int other = vf_second(in, n, seen.lag, seen.k, seen.bits, seen.again, v);
     if (other) VF_SAY("\n   second: %s %d x %d, %d frames of %lld from %lld", v->kind, v->h.p[0].W, v->h.p[0].H, v->frames, (long long)v->bytes, (long long)v->from[0]);
+    if (is && other) vf_both(&(VfData){in, n, v->q.R, v->q.wide, v->dx, v->q.wide == 2 ? v->h.bits - 8 : 0}, &one, v);
     int ok = (is || other) && vf_rest(in, n, v);
     if (!ok && is && other) { VF_SAY("\n   back to the first"); free(v->from); *v = one; one.from = NULL; ok = vf_rest(in, n, v); }
     if (is) free(one.from);
@@ -1717,7 +1882,8 @@ static void vf_one_more(const uint8_t *in, int64_t n, VFound *v) {
     if (vf_even(v)) { const VfData d = {in, n, v->q.R, v->q.wide, v->dx, v->q.wide == 2 ? v->h.bits - 8 : 0}; vf_room(&d, v); }
     const int64_t S = v->bytes, R = v->q.R, P = v->from[1] - v->from[0], gap = P - S, before = v->from[0], after = n - v->from[v->frames - 1] - S; const int by = SAME * v->q.wide;
     if (!vf_even(v) || gap < 0 || before + after < P || R < 2 * by) return;
-    const uint8_t *const p = in + v->from[1]; int64_t to[2] = {0, 0};       // how much later all begin: two ways
+    const uint8_t *const p = in + v->from[1]; int64_t to[3] = {0};          // how much later all begin: three ways
+    #define VF_MARK(q) (vf_same((q), R, by) && vf_same((q) - gap - R, R, by) && !vf_same((q) - gap - by, gap + 2 * by, by))
     if (!gap) {
         for (int way = 0; way < 2; way++) {
             const int64_t least = S - (way ? before : after), odd = least % R, t = odd <= 2 * v->q.wide ? least : (least + R - 1) / R * R;
@@ -1730,11 +1896,25 @@ static void vf_one_more(const uint8_t *in, int64_t n, VFound *v) {
         j = 1; while (j < most && v->from[1] - (j + 1) * R - by >= 0 && vf_same(p - j * R, j > 1 ? R + by : R, by)) j++;
         if (j > 1 && j < most && !vf_same(p - (j - 1) * R - gap, gap + by, by)) to[0] = -(j - 1) * R;
     }
-    for (int way = 0; way < 2; way++) {
+    if (gap) {                                      // or it lies between rows of one value, anywhere: they seemed to begin where a black bar does, in one of three planes
+        const int64_t a = v->from[1], least = a - P / 2 / R * R; int64_t was = -1; int c = 0;
+        for (int64_t q = least < 0 ? a % R : least; q <= a + P / 2 && q + R <= n && c < 2; q += R) {
+            if (!vf_same(in + q, R, by)) continue;
+            if (was >= 0 && q > was + R && q - was <= gap + 3 * R) {
+                int64_t lo = was + by, hi = q + R - by, best = 0; int far = R; while (lo < hi && in[lo] == in[lo - by]) lo++; while (hi > lo && in[hi - 1] == in[hi - 1 + by]) hi--;
+                for (int64_t e = hi; e <= lo + gap && hi > lo; e++) { const int over = (int)((e - was) % R), o = over < R - over ? over : R - over; if ((e - a) % v->dx == 0 && o < far) far = o, best = e; }      // it may begin or end with that value too: as near as can be to where rows begin
+                if (best) to[2] = best - a, c++;
+            }
+            was = q;
+        }
+        if (c != 1) to[2] = 0;
+    }
+    for (int way = 0; way < 3; way++) {
         const int64_t t = to[way], len = t < 0 ? -t : t; int black = t != 0;
         const int64_t first = before + t < 0 ? before + t + P : (before + t) % P, frames = (n - first - S) / P + 1;       // so many fit then
         if (frames <= v->frames) continue;
-        for (int i = 1; i < v->frames && i <= SEEN && black; i++) for (int k = 0; k < v->h.planes && black; k++) {
+        if (way == 2) for (int i = 1; i < v->frames && i <= SEEN && black; i++) { const int64_t x = v->from[i] + t; if (x - R - gap - by >= 0 && x + R + by <= n) black = VF_MARK(in + x); }
+        else for (int i = 1; i < v->frames && i <= SEEN && black; i++) for (int k = 0; k < v->h.planes && black; k++) {
             const int64_t x = v->from[i] + v->l.at[k] + (t < 0 ? t : 0);
             if ((k && v->l.at[k] < R) || x < 0 || x + len > n) continue;           // it lies among the samples of another plane
             black = vf_same(in + x, !k && t > 0 ? len - gap : len, by);
@@ -1745,12 +1925,43 @@ static void vf_one_more(const uint8_t *in, int64_t n, VFound *v) {
         VF_SAY("\n   one more: all begin %lld bytes %s", (long long)len, t > 0 ? "later" : "earlier");
         return;
     }
+    #undef VF_MARK
+}
+// Where rows of colors in turn begin is only seen by the jump from their ends. That may be a byte or two off, but which of the samples in turn is the first one of a pixel is sure: what belongs to one pixel changes together.
+// Of four, one may be always the same: it stands before the others or behind them
+static void vf_pixels(const VfData *d, VFound *v) {
+    enum { SPOTS = 2048, LONG = 32 };
+    const int K = v->dx, m = v->frames; const int64_t S = v->bytes, most = S / K - LONG - 4; if (v->q.whole != VF_ALONE || d->wide != 1 || K < 3 || K > 4 || v->h.planes != K || v->pad || !vf_even(v) || most < 1) return;
+    int64_t apart[4] = {0}, alone[4] = {0}; int first = 0, same = 1;
+    #define VF_SPOT(i) (d->in + v->from[(i) % m] + (int64_t)((__int128)most * (i) / SPOTS) * K)
+    for (int i = 0; i < SPOTS; i++) {
+        const uint8_t *const p = VF_SPOT(i) + K;
+        for (int j = 0; j < LONG * K; j += K) for (int k = 0; k < K; k++) apart[k] += vf_cost(abs((p[j + k] - p[j + k - K]) - (p[j + k + 1] - p[j + k + 1 - K]))), alone[k] += vf_cost(abs(p[j + k] - p[j + k - K]));
+    }
+    // apart[k]: how much more or less sample k changes than the one after it. That is least within a pixel, if its samples change together at all, as red, green and blue do. Brightness and two colors don't:
+    // there the two colors, which change little, look as if they belonged together, whether they do or not
+    #define VF_WITHIN(k) (apart[k] + apart[((k) + 1) % K])
+    for (int k = 1; k < K; k++) if (VF_WITHIN(k) < VF_WITHIN(first)) first = k;
+    for (int k = 0; k < K; k++) if (k != first && k != (first + 1) % K && 5 * apart[k] < 6 * (VF_WITHIN(first) / 2)) return;       // not clear enough
+    for (int k = first, i = 0; i < 2; k = (k + 1) % K, i++) if (20 * apart[k] > 17 * alone[k] && 20 * apart[k] > 17 * alone[(k + 1) % K]) return;
+    #undef VF_WITHIN
+    int by = first > K / 2 ? first - K : first;
+    if (K == 4) {
+        const int o = (first + 3) & 3, is = VF_SPOT(0)[o]; for (int i = 0; i < SPOTS && same; i++) same = VF_SPOT(i)[o] == is;
+        if (same && v->from[0] + by > 0 && d->in[v->from[0] + by - 1] == is) by--;
+    }
+    #undef VF_SPOT
+    if (!by) return;
+    VF_SAY("\n   pixels begin %d bytes %s", abs(by), by > 0 ? "later" : "earlier");
+    if (v->from[0] + by < 0) by += K;
+    if (v->from[m - 1] + by + S > d->n) { if (v->from[0] + by >= K) by -= K; else if (m < 3) return; else v->frames--; }
+    for (int i = 0; i < v->frames; i++) v->from[i] += by;
 }
 static int vf_among(const uint8_t *in, int64_t n, int wider, int rows, VFound *v, VfSeen *seen) {        // samples that have bytes of their own. wider: may they have two?
     if (!vf_frames(in, n, wider, rows, v, seen)) return 0;
     const VfData d = {in, n, v->q.R, v->q.wide, v->dx, v->q.wide == 2 ? v->h.bits - 8 : 0};
     if ((v->h.planes == 1 && !v->pad && v->q.whole == VF_ALONE) || v->kind == vf_names[VK_444]) vf_same_detail(&d, v, d.wide == 2 ? v->h.bits : 0);
-    if (!v->sure) { vf_one_more(in, n, v); return 1; }
+    if (!v->sure) { vf_pixels(&d, v); vf_one_more(in, n, v); return 1; }
     const int is = vf_beside(&d, v);
     if (is) { v->sure = is == 2; vf_one_more(in, n, v); return 1; }
     VF_SAY("\n   but its samples are colors in turn"); free(v->from); *v = (VFound){0}; return 0;

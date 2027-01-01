@@ -1,0 +1,408 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Blocks of drawings that come again: `DwSeen` of `prototype/fast/drawn.h`. Grid lines, borders and letters are often the same in all 64 numbers as a block before.
+//! Which one mostly follows from the blocks to the left and above: it is the one that came after these two when they last came together. If it isn't, it is said by
+//! how far back it is among those that were new or said so.
+
+use lists::{at32, at8, eased, put32, put8, put_weight, weight};
+use mirror::Side;
+use squares::{alone, kind, long, Plane, Predictor};
+
+ghost { use Rattle.mirror.specs as mirror };
+ghost { use Rattle.squares.specs as squares };
+
+#[derive(Drop)]
+pub struct Seen {
+    pub m: Predictor, // what learns from it, by counters alone
+    pub ids: Vec<u32>, // for each block, where the first is that is the same
+    pub wheres: Vec<u32>, // by the numbers, where they were last
+    pub nexts: Vec<u32>, // by the two blocks beside it, which one came after them
+    pub list: Vec<u32>, // the busy ones
+    pub n: usize, // how many are in it
+    pub slots: usize,
+    pub past: usize, // whether the last three were what the blocks beside them said
+    pub past2: usize, // whether the last two came again otherwise
+    pub hint: usize, // the block that those beside it say, if that wasn't asked
+    pub says: usize, // and one more than the counter that learns from it, or 0
+    pub fine: bool, // whether each block that was said is there
+}
+
+// ---- numbers and places
+
+/// The low 32 bits.
+#[inline(always)]
+fn low(v: usize) -> u32
+    ensures { result ≡ squares.u32 v }
+{
+    (v % 4294967296) as u32
+}
+
+#[inline(always)]
+fn one(b: bool) -> usize
+    ensures value { result ≡ squares.one_if b }
+    ensures small { result ≤ 1 }
+{
+    if b { 1 } else { 0 }
+}
+
+/// A place in a table of so many.
+#[inline(always)]
+fn slot(h: usize, slots: usize) -> usize
+    ensures { result ≡ specs.slot h slots }
+{
+    if slots > 0 { h % slots } else { 0 }
+}
+
+/// As many as there are blocks, or more: a power of 2 from 256 on.
+fn slots_for(all: usize) -> usize
+    requires { all < 2 ^ 63 }
+    ensures { result ≡ specs.slots_for 60 all }
+{
+    let mut n: usize = 256;
+    for i in 0..60usize {
+        n = if n < all { 2 * n } else { n };
+    }
+    n
+}
+
+/// For a color of so many blocks, with the frame.
+pub fn seen(all: usize) -> Seen
+    requires { all < 2 ^ 63 }
+    ensures { result ≡ specs.seen all }
+{
+    let slots = slots_for(all);
+    Seen {
+        m: Predictor { c: vec![2147483648u32; 204], w: Vec::new() },
+        ids: vec![0u32; all],
+        wheres: vec![0u32; slots],
+        nexts: vec![0u32; slots],
+        list: vec![0u32; all],
+        n: 0,
+        slots,
+        past: 0,
+        past2: 0,
+        hint: 0,
+        says: 0,
+        fine: true,
+    }
+}
+
+pub fn none_seen() -> Seen
+    ensures { result ≡ specs.none_seen }
+{
+    Seen {
+        m: Predictor { c: Vec::new(), w: Vec::new() },
+        ids: Vec::new(),
+        wheres: Vec::new(),
+        nexts: Vec::new(),
+        list: Vec::new(),
+        n: 0,
+        slots: 0,
+        past: 0,
+        past2: 0,
+        hint: 0,
+        says: 0,
+        fine: true,
+    }
+}
+
+/// The 16 bits of a number.
+#[inline(always)]
+fn bits(x: &[i16], i: usize) -> u64
+    ensures value { result ≡ specs.bits x.now i }
+    ensures small { result < 65536 }
+{
+    weight(x, i).cast_unsigned() as u64
+}
+
+/// Those of four numbers.
+fn four(x: &[i16], i: usize) -> u64
+    requires { i < 2 ^ 62 }
+    ensures { result ≡ specs.four x.now i }
+{
+    bits(x, i) + bits(x, i + 1) * 65536 + bits(x, i + 2) * 4294967296 + bits(x, i + 3) * 281474976710656
+}
+
+#[inline(always)]
+fn stirred(h: u64, v: u64) -> u64
+    ensures { result ≡ specs.stirred h v }
+{
+    let h = (h ^ v).wrapping_mul(0x9e3779b97f4a7c15);
+    h ^ h >> 29
+}
+
+/// The 64 numbers from place `at` on, stirred together.
+fn stir(x: &[i16], at: usize) -> usize
+    requires { at < 2 ^ 60 }
+    ensures { result ≡ specs.stir x.now at }
+{
+    let mut h: u64 = 0;
+    for i in 0..16 {
+        h = stirred(h, four(x, at + 4 * i));
+    }
+    (h >> 32) as usize
+}
+
+/// Two blocks, stirred together.
+fn pair(left: u32, above: u32) -> usize
+    ensures { result ≡ specs.pair left above }
+{
+    ((left.wrapping_mul(0x9e3779b1) ^ above.wrapping_mul(0x85ebca6b)) >> 7) as usize
+}
+
+/// Whether the 64 numbers from a on are those from b on.
+fn alike(x: &[i16], a: usize, b: usize) -> bool
+    requires { (a < 2 ^ 60) × (b < 2 ^ 60) }
+    ensures { result ≡ specs.alike 64 x.now a b }
+{
+    let mut same = true;
+    for i in 0..64 {
+        same = same && weight(x, a + i) == weight(x, b + i);
+    }
+    same
+}
+
+/// How many of the numbers from a on aren't 0, but for the first.
+fn busy(x: &[i16], a: usize) -> usize
+    requires { a < 2 ^ 60 }
+    ensures { result ≡ specs.busy 63 x.now a }
+{
+    let mut n: usize = 0;
+    for i in 0..63 {
+        n = if weight(x, a + 1 + i) != 0 { n + 1 } else { n };
+    }
+    n
+}
+
+// ---- is it one that was there before?
+
+/// Notes that a block is what the blocks beside it said, or that it isn't.
+fn learned(d: &mut Seen, same: bool)
+    ensures { d.new ≡ specs.learned d.old same }
+{
+    d.past = (d.past % 8 * 2 + one(same)) % 8;
+}
+
+/// Whether block `hint` came after the same two.
+fn fitting(d: &Seen, p: &Plane, hint: usize, left: u32, above: u32) -> bool
+    ensures { result ≡ specs.fitting d.now p.now hint left above }
+{
+    hint > 0 && at32(&d.ids, hint - 1) == left && at32(&d.ids, hint.saturating_sub(p.row)) == above
+}
+
+/// The block that the two beside block `at` say, or 0 if none. Notes that this one came after them.
+fn awaited(d: &mut Seen, p: &Plane, at: usize) -> usize
+    ensures { (result, d.new) ≡ specs.awaited p.now at d.old }
+{
+    let left = at32(&d.ids, at.saturating_sub(1));
+    let above = at32(&d.ids, at.saturating_sub(p.row));
+    let i = slot(pair(left, above), d.slots);
+    let hint = at32(&d.nexts, i) as usize;
+    put32(&mut d.nexts, i, low(at));
+    if fitting(d, p, hint, left, above) { hint } else { 0 }
+}
+
+/// Which counter learns whether it is that block.
+fn saying(d: &Seen, p: &Plane, hint: usize) -> usize
+    ensures value { result ≡ specs.saying d.now p.now hint }
+    ensures small { result < 32 }
+{
+    (kind(p) * 2 + one(at8(&p.past, hint) > 0)) * 8 + d.past % 8
+}
+
+/// An empty block is as cheap by itself, unless this is nearly sure.
+fn unsure(d: &Seen, p: &Plane, hint: usize) -> bool
+    ensures { result ≡ specs.unsure d.now p.now hint }
+{
+    at8(&p.past, hint) == 0 && at32(&d.m.c, saying(d, p, hint)) / 1048576 < 3700
+}
+
+/// Whether it is that block. If that isn't asked, it is learned all the same, see `note`. `like` is what a packer wants.
+fn asked<S: Side>(s: &mut S, d: &mut Seen, p: &Plane, hint: usize, like: bool) -> usize
+    ensures { mirror.Goes S-Side.writes (specs.asked p.now hint d.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, d.new) }
+{
+    let says = saying(d, p, hint);
+    if unsure(d, p, hint) {
+        d.says = says + 1;
+        d.hint = hint;
+        return 0;
+    }
+    let same = alone(s, &mut d.m, says, like);
+    learned(d, same);
+    if same { hint } else { 0 }
+}
+
+/// The block before that block `at` is the same as by those beside it, or 0.
+fn hinted<S: Side>(s: &mut S, d: &mut Seen, p: &Plane, at: usize, like: bool) -> usize
+    ensures { mirror.Goes S-Side.writes (specs.hinted p.now at d.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, d.new) }
+{
+    let hint = awaited(d, p, at);
+    if hint == 0 {
+        return 0;
+    }
+    asked(s, d, p, hint, like)
+}
+
+/// How many bits a number has after its first, up to 31.
+fn sized<S: Side>(s: &mut S, m: &mut Predictor, want: usize) -> usize
+    ensures read { mirror.Goes S-Side.writes (specs.sized 5 1 m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures small { result < 32 }
+{
+    let mut node: usize = 1;
+    for b in 0..5usize {
+        node = (2 * node + one(alone(s, m, 40 + node, want >> (4 - b) & 1 == 1))) % 64;
+    }
+    node % 32
+}
+
+/// The next bit of a number that has g after its first and begins as r. b more come with it.
+fn far_bit<S: Side>(s: &mut S, m: &mut Predictor, g: usize, r: u64, b: usize, want: bool) -> bool
+    requires { (g < 32) × (0 < b) × (b ≤ g) }
+    ensures { mirror.Goes S-Side.writes (specs.far_bit g r b m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    if g - b > 1 {
+        return s.bit(2048, want);
+    }
+    alone(s, m, 72 + g * 4 + (r % 4) as usize, want)
+}
+
+/// How far back a block is in the list.
+fn far<S: Side>(s: &mut S, m: &mut Predictor, want: usize) -> u64
+    ensures { mirror.Goes S-Side.writes (specs.far m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let g = sized(s, m, long((want % 2147483648) as i32).saturating_sub(1));
+    let mut r: u64 = 1;
+    let mut b = g;
+    while b > 0 {
+        r = r % 4294967296 * 2 + one(far_bit(s, m, g, r, b, want >> (b - 1) & 1 == 1)) as u64;
+        b -= 1;
+    }
+    r
+}
+
+/// Puts a block at the end of the list.
+fn noted(d: &mut Seen, block: usize)
+    ensures { d.new ≡ specs.noted d.old block }
+{
+    put32(&mut d.list, d.n, low(block));
+    d.n = d.n.wrapping_add(1);
+}
+
+/// The block that is so far back in the list, or if there is none, the last.
+fn back(d: &mut Seen, r: u64) -> usize
+    ensures { (result, d.new) ≡ specs.back d.old r }
+{
+    let mut r = r;
+    if r > d.n as u64 {
+        d.fine = false;
+        r = 1;
+    }
+    let from = at32(&d.list, d.n.saturating_sub(r as usize)) as usize;
+    noted(d, from);
+    from
+}
+
+fn again<S: Side>(s: &mut S, d: &mut Seen, p: &Plane, want: bool) -> bool
+    ensures { mirror.Goes S-Side.writes (specs.again p.now d.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, d.new) }
+{
+    let b = alone(s, &mut d.m, 32 + kind(p) * 4 + d.past2 % 4, want);
+    d.past2 = (d.past2 % 4 * 2 + one(b)) % 4;
+    b
+}
+
+/// Whether the block is another one of the list, of which a packer wants the one that is so far back, or none if that is 0. Returns this one, or 0.
+fn recalled<S: Side>(s: &mut S, d: &mut Seen, p: &Plane, want: usize) -> usize
+    ensures { mirror.Goes S-Side.writes (specs.recalled p.now d.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, d.new) }
+{
+    if d.n == 0 {
+        return 0;
+    }
+    if !again(s, d, p, want > 0) {
+        return 0;
+    }
+    let r = far(s, &mut d.m, want);
+    back(d, r)
+}
+
+/// Copies the 64 numbers from a to b.
+fn copied(x: &mut Vec<i16>, a: usize, b: usize)
+    requires { (a < 2 ^ 60) × (b < 2 ^ 60) }
+    ensures { x.new ≡ specs.copied 64 x.old a b }
+{
+    for i in 0..64 {
+        let v = weight(x, a + i);
+        put_weight(x, b + i, v);
+    }
+}
+
+fn taken(d: &mut Seen, p: &mut Plane, at: usize, from: usize)
+    requires { (at < 2 ^ 52) × (from < 2 ^ 52) }
+    ensures value { (d.new, p.new) ≡ specs.taken d.old p.old at from }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x; past = p.new.past } }
+{
+    copied(&mut p.x, from * 64, at * 64);
+    let id = at32(&d.ids, from);
+    put32(&mut d.ids, at, id);
+    let past = at8(&p.past, from);
+    put8(&mut p.past, at, past);
+    d.says = 0;
+}
+
+/// The block before that block `at` is the same as, or 0.
+fn found<S: Side>(s: &mut S, d: &mut Seen, p: &Plane, at: usize, like: bool, want: usize) -> usize
+    ensures { mirror.Goes S-Side.writes (specs.found p.now at d.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, d.new) }
+{
+    let from = hinted(s, d, p, at, like);
+    if from > 0 {
+        return from;
+    }
+    recalled(s, d, p, want)
+}
+
+/// Whether block `at` is the same as one before. Then no more needs to be said of it. A packer wants what the blocks beside it say if `like`, and otherwise the block
+/// that is `want` back in the list, or none if that is 0.
+pub fn same<S: Side>(s: &mut S, d: &mut Seen, p: &mut Plane, at: usize, like: bool, want: usize) -> bool
+    requires { at < 2 ^ 52 }
+    ensures read { mirror.Goes S-Side.writes (specs.same at (d.old, p.old)) (S-Side.spot s.old) (S-Side.spot s.new) (result, d.new, p.new) }
+    ensures keeps { p.new ≡ record p.old { x = p.new.x; past = p.new.past } }
+{
+    let from = found(s, d, p, at, like, want);
+    if from == 0 {
+        return false;
+    }
+    taken(d, p, at, from % 4294967296);
+    true
+}
+
+// ---- after a block that was coded by its numbers
+
+/// Whether it was what the blocks beside it said, if that wasn't asked.
+fn silent(d: &mut Seen, x: &[i16], at: usize)
+    requires { at < 2 ^ 52 }
+    ensures { d.new ≡ specs.silent d.old x.now at }
+{
+    if d.says > 0 {
+        let same = alike(x, d.hint % 4294967296 * 64, at * 64);
+        let c = at32(&d.m.c, d.says - 1);
+        put32(&mut d.m.c, d.says - 1, eased(c, same));
+        learned(d, same);
+        d.says = 0;
+    }
+}
+
+pub fn note(d: &mut Seen, p: &Plane, at: usize)
+    requires { at < 2 ^ 52 }
+    ensures { d.new ≡ specs.note d.old p.now.x at }
+{
+    let i = slot(stir(&p.x, at * 64), d.slots);
+    let was = at32(&d.wheres, i) as usize;
+    let same = was > 0 && alike(&p.x, was * 64, at * 64);
+    silent(d, &p.x, at);
+    let id = if same { at32(&d.ids, was) } else { low(at) };
+    put32(&mut d.ids, at, id);
+    put32(&mut d.wheres, i, low(at));
+    if !same && busy(&p.x, at * 64) > 2 {
+        noted(d, at);
+    }
+}

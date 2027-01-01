@@ -1,0 +1,141 @@
+-- A band of a picture of cosines, which is a stream by itself: cs_band_code of prototype/fast/cosines.h. Its colors come one after the other, each square by square.
+-- How a square is said is in Rattle.squares.specs, Rattle.drawn.specs and Rattle.seen.specs.
+
+pub mod Writing
+
+pub from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.bands.types use Colors, Learned, Shape, Way
+from Rattle.choices.specs use Reads, Tree, bind, decoded, done, ended, place, walk
+from Rattle.choices.types use Source
+from Rattle.drawn.specs use block, drawn, no_tables, not_drawn, tables
+from Rattle.drawn.types use Tables
+from Rattle.lists.specs use geti
+from Rattle.scans.specs use Small, color
+from Rattle.scans.types use Group
+from Rattle.seen.specs use none_seen, note, same, seen
+from Rattle.squares.specs use begin, finer, first_number, fresh, last_place, plane, site
+from Rattle.squares.types use Plane
+from RattleGenerated.Prelude use None, Option, Some, ℤ, ⊤, ◌≡◌
+pub from native.Bool use eqb, leb, ltb
+from native.List use length, set
+pub from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+unfoldable pub tables_for : Way → Tables
+tables_for way = cond way.coarse tables no_tables
+
+unfoldable pub learned : Way → Learned
+learned way = record { m = fresh; d = cond way.coarse drawn not_drawn; seen = none_seen }
+
+abbrev pub Kept : Type 0
+Kept = Learned × Plane
+
+-- Square i of a color, of which only the last place was said.
+unfoldable pub from_coarse : Plane → Tables → ℕ → Kept → ℕ → Tree Kept
+from_coarse cross t i (l, p) past =
+    let q = site p.row i in
+    let edges = (begin p q past).edges in
+    bind (first_number cross.off q i edges past (l.m, p)) (λ b. bind (block t q edges past (l.d, b.1)) (λ c. done (record l { m = b.0; d = c.0 }, c.1)))
+
+unfoldable pub from_fine : Plane → ℕ → Kept → ℕ → Tree Kept
+from_fine cross i (l, p) past =
+    let q = site p.row i in
+    bind (finer past cross.x q past (l.m, p, begin p q past)) (λ c. bind (first_number cross.off q i c.2.edges past (c.0, c.1)) (λ b. done (record l { m = b.0 }, b.1)))
+
+unfoldable pub said : Plane → Tables → Bool → ℕ → Kept → Tree Kept
+said cross t coarse i (l, p) =
+    let q = site p.row i in
+    bind (last_place p cross.past q l.m)
+      (λ a. let to : Kept = (record l { m = a.1 }, record p { past = set p.past q.at a.0 }) in
+        cond (coarse && leb 40 a.0) (from_coarse cross t i to a.0) (from_fine cross i to a.0))
+
+unfoldable pub noted : ℕ → Kept → Kept
+noted at (l, p) = (record l { seen = note l.seen p.x at }, p)
+
+unfoldable pub square : Plane → Tables → Way → ℕ → Kept → Tree Kept
+square cross t way i (l, p) =
+    let at = (site p.row i).at in
+    cond way.again
+      (bind (same at (l.seen, p))
+        (λ f. let to : Kept = (record l { seen = f.1 }, f.2) in cond f.0 (done to) (bind (said cross t way.coarse i to) (λ c. done (noted at c))))) (said cross t way.coarse i (l, p))
+
+unfoldable pub squares : (n : ℕ) → Plane → Tables → Way → ℕ → Kept → Tree Kept
+squares zero cross t way i s = done s
+squares (suc n) cross t way i s = bind (square cross t way i s) (squares n cross t way (suc i))
+
+unfoldable pub renew : Learned → Plane → Way → Learned
+renew l p way = record l { seen = record (cond way.again (seen (length p.past)) none_seen) { fine = l.seen.fine } }
+
+unfoldable pub one_color : ℕ → Plane → Tables → Way → Kept → Tree Kept
+one_color many cross t way (l, p) = squares many cross t way 0 (renew l p way, p)
+
+unfoldable pub sixty_four : ℕ → List ℤ → ℕ → List ℤ
+sixty_four zero x at = []
+sixty_four (suc i) x at = sixty_four i x at ++ [ geti x (at + i) ]
+
+abbrev pub Lies : Colors → Type 0
+Lies l = (l.a.row ≤ 2 ^ 15) × (l.b.row ≤ 2 ^ 15) × (l.c.row ≤ 2 ^ 15) × (l.d.row ≤ 2 ^ 15)
+
+abbrev pub AllLie : Option Colors → Type 0
+AllLie r = elim r [ | None ↦ ⊤ | Some l ↦ Lies l ]
+
+abbrev pub Rows : ℕ → Option Plane → Type 0
+Rows n r = elim r [ | None ↦ ⊤ | Some p ↦ p.row ≡ n ]
+
+-- Block j of the group in column mx of row my, or if it is one of the first color or the fourth, the one at place i of that color's rectangle.
+unfoldable pub fine_one : Group → Plane → ℕ → ℕ → ℕ → List ℤ
+fine_one g p mx my i = sixty_four 64 p.x (((my * g.high + i / g.wide + 1) * p.row + mx * g.wide + i % g.wide + 1) * 64)
+
+unfoldable pub laid_one : Group → Colors → ℕ → ℕ → ℕ → List ℤ
+laid_one g l mx my j =
+    let k = color g j in
+    cond (eqb k 0) (fine_one g l.a mx my j)
+      (cond (eqb k 3) (fine_one g l.d mx my (j + g.wide * g.high - g.many)) (sixty_four 64 (cond (eqb k 1) l.b.x l.c.x) (((my + 1) * l.b.row + mx + 1) * 64)))
+
+unfoldable pub laid : ℕ → Group → Colors → ℕ → List ℤ
+laid zero g l across = []
+laid (suc i) g l across = let n = i / g.many in laid i g l across ++ laid_one g l (n % across) (n / across) (i % g.many)
+
+abbrev pub nothing : Plane
+nothing = record { x = []; past = []; off = []; row = 0; step = []; inverse = []; color = 0 }
+
+abbrev pub Shaped : Shape → Type 0
+Shaped h = Small h.g × (h.across ≤ 2 ^ 12) × (h.down ≤ 2 ^ 30)
+
+unfoldable pub many_first : Group → ℕ → ℕ → ℕ
+many_first g across down = across * g.wide * (down * g.high)
+
+unfoldable pub first_plane : Group → ℕ → ℕ → List ℕ → Plane
+first_plane g across down steps = plane (across * g.wide) (down * g.high) 0 steps
+
+-- The fourth color of a band, if there is one.
+unfoldable pub fourth : Shape → Tables → Way → Plane → Plane → Plane → Learned → Tree Colors
+fourth h t way a b c l =
+    cond (ltb 3 h.g.colors)
+      (bind (one_color (many_first h.g h.across h.down) nothing t way (l, first_plane h.g h.across h.down h.steps.now))
+        (λ s. done (record { a = a; b = b; c = c; d = s.1; fine = s.0.seen.fine }))) (done (record { a = a; b = b; c = c; d = nothing; fine = l.seen.fine }))
+
+unfoldable pub third : Shape → Tables → Way → Plane → Kept → Tree Colors
+third h t way a b = bind (one_color (h.across * h.down) b.1 t way (b.0, plane h.across h.down 2 h.steps2.now)) (λ s. fourth h t way a b.1 s.1 s.0)
+
+unfoldable pub others : Shape → Tables → Way → Plane → Learned → Tree Colors
+others h t way a l =
+    cond (ltb 1 h.g.colors) (bind (one_color (h.across * h.down) nothing t way (l, plane h.across h.down 1 h.steps2.now)) (third h t way a))
+      (done (record { a = a; b = nothing; c = nothing; d = nothing; fine = l.seen.fine }))
+
+unfoldable pub colors : Shape → Tables → Way → Tree Colors
+colors h t way =
+    bind (one_color (many_first h.g h.across h.down) nothing t way (learned way, first_plane h.g h.across h.down h.steps.now)) (λ s. others h t way s.1 s.0)
+
+-- That a reader gave what the tree has, or nothing if the stream didn't go that far.
+abbrev pub Gives : {A : Type 0} → Tree A → Source → Source → Option A → Type 0
+Gives t old new r = elim r [ | None ↦ ended (walk t (place old)) ≡ None | Some v ↦ Reads t old new v ]
+
+abbrev pub with_learned : Learned → Option Plane → Option Kept
+with_learned l r = elim r [ | None ↦ None | Some p ↦ Some (l, p) ]
+
+-- A band of a picture behind the numbers that are there. It is false if the stream is damaged in such a way that more is read than it has, or that a square is said to be
+-- the same as one that isn't there.
+unfoldable pub band : List ℕ → Shape → Tables → Way → ℕ → List ℤ → Bool × List ℤ
+band input h t way many out =
+    elim (decoded (colors h t way) input) [ | None ↦ (false, out) | Some l ↦ cond l.fine (true, out ++ laid (many * h.g.many) h.g l h.across) (false, out) ]

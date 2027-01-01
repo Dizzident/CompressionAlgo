@@ -22,6 +22,7 @@ const MOST: u32 = 0x4dc80000; // 50 * 2^23
 const SPREAD: u32 = 0x477fe000; // 65504
 const RATE: u32 = 0x2f102de0; // 0.0011 / 2^23
 const SURE_RATE: u32 = 0x2e83126f; // 0.0005 / 2^23
+const MORE_RATE: u32 = 0x30a3d70a; // 0.01 / 2^23
 const PER_2_23: u32 = 0x34000000;
 const LOG: u32 = 0x33b17218; // ln(2) / 2^23
 
@@ -253,6 +254,14 @@ fn log(p: u32) -> MaybeNan<f32>
     whole(bits_of(whole(p as i64)) as i64 - TWO_11 as i64)
 }
 
+/// The same of a chance that is a float.
+#[inline(always)]
+pub fn logged(p: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.logged p }
+{
+    whole(bits_of(p) as i64 - TWO_11 as i64)
+}
+
 /// What the contexts say: their rows, the logarithms of their chances, 16 for each, and how much each counts.
 #[derive(Drop)]
 struct Rows {
@@ -302,13 +311,20 @@ fn said(r: &Rows, i: usize, k: usize) -> MaybeNan<f32>
     real(&r.w, i) * real(&r.logs, i * 16 + k)
 }
 
-/// The chance of symbol k, before they are made to come to 1.
+/// What all 8 say of symbol k.
 #[inline(always)]
-fn raw(r: &Rows, k: usize) -> MaybeNan<f32>
+fn summed(r: &Rows, k: usize) -> MaybeNan<f32>
     requires { k < 16 }
-    ensures { result ≡ specs.raw r.now k }
+    ensures { result ≡ specs.summed r.now k }
 {
-    let d = ((said(r, 0, k) + said(r, 1, k)) + (said(r, 2, k) + said(r, 3, k))) + ((said(r, 4, k) + said(r, 5, k)) + (said(r, 6, k) + said(r, 7, k)));
+    ((said(r, 0, k) + said(r, 1, k)) + (said(r, 2, k) + said(r, 3, k))) + ((said(r, 4, k) + said(r, 5, k)) + (said(r, 6, k) + said(r, 7, k)))
+}
+
+/// The chance that such a sum of logarithms stands for, before the 16 are made to come to 1.
+#[inline(always)]
+fn raised(d: MaybeNan<f32>) -> MaybeNan<f32>
+    ensures { result ≡ specs.raised d }
+{
     float(((cut(within(d, float(MOST))) as i64 + TWO_11 as i64).cast_unsigned() % 4294967296) as u32)
 }
 
@@ -328,20 +344,38 @@ pub fn total(x: &[MaybeNan<f32>]) -> MaybeNan<f32>
     ((pair(x, 0) + pair(x, 4)) + (pair(x, 2) + pair(x, 6))) + ((pair(x, 1) + pair(x, 5)) + (pair(x, 3) + pair(x, 7)))
 }
 
+/// 16 chances, so that they come to 1.
+fn evened(x: &[MaybeNan<f32>]) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.evened x.now }
+{
+    let per = float(ONE) / total(x);
+    let mut out: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for k in 0..16usize {
+        out.push(real(x, k) * per);
+    }
+    out
+}
+
 /// The chances of the 16 symbols.
 fn chances(r: &Rows) -> Vec<MaybeNan<f32>>
     ensures { result ≡ specs.chances r.now }
 {
     let mut x: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
     for k in 0..16usize {
-        x.push(raw(r, k));
+        x.push(raised(summed(r, k)));
     }
-    let per = float(ONE) / total(&x);
-    let mut out: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    evened(&x)
+}
+
+/// The same where something else is known too: the logarithms of its chances, and how much they count.
+fn chances_with(r: &Rows, more: &[MaybeNan<f32>], weight: MaybeNan<f32>) -> Vec<MaybeNan<f32>>
+    ensures { result ≡ specs.chances_with r.now more.now weight }
+{
+    let mut x: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
     for k in 0..16usize {
-        out.push(real(&x, k) * per);
+        x.push(raised(summed(r, k) + weight * real(more, k)));
     }
-    out
+    evened(&x)
 }
 
 /// How much of 65536 lies below each symbol's share. Each has 2 at least.
@@ -424,6 +458,38 @@ fn came(t: &mut Vec<u16>, f: Found, v: usize)
     }
 }
 
+/// What symbol v cost, and what the rows, the weights and the trust learn from it.
+fn learned(b: &mut Bank, r: &Rows, p: &[MaybeNan<f32>], l: &[u32], v: usize, s0: usize, s1: usize)
+    requires here { (v < 16) × ((s0 < 65536) × (s1 < 65536)) }
+    requires rows { specs.Rowed r.now.rows }
+    ensures value { b.new ≡ specs.learned 8 r.now p.now v s0 s1 (specs.paid b.old l.now v) }
+    ensures bits { b.new.bits ≡ b.old.bits }
+{
+    b.spent = b.spent + cost(if v < 15 { at32(l, v + 1) } else { 65536 }.saturating_sub(at32(l, v)));
+    for i in 0..8usize {
+        let g = (quarter(p, v, r, i, 0) + quarter(p, v, r, i, 1)) + (quarter(p, v, r, i, 2) + quarter(p, v, r, i, 3));
+        let u = g * float(RATE);
+        let w = real(&b.w0, s0 * 8 + i) + u;
+        put_real(&mut b.w0, s0 * 8 + i, w);
+        let w = real(&b.w1, s1 * 8 + i) + u;
+        put_real(&mut b.w1, s1 * 8 + i, w);
+        let f = row(&r.rows, i);
+        put_real(&mut b.trust, f.meta as usize * 8 + i, real(&r.sure, i) + g * float(SURE_RATE));
+        came(&mut b.t, f, v);
+    }
+}
+
+/// How much something else counts after v came.
+fn weighted(weight: MaybeNan<f32>, more: &[MaybeNan<f32>], p: &[MaybeNan<f32>], v: usize) -> MaybeNan<f32>
+    ensures { result ≡ specs.weighted weight more.now p.now v }
+{
+    let mut off: Vec<MaybeNan<f32>> = Vec::with_capacity(16);
+    for k in 0..16usize {
+        off.push(missed(p, v, k) * real(more, k));
+    }
+    weight + total(&off) * float(MORE_RATE)
+}
+
 /// The next symbol, from the hashes of its 8 contexts and two kinds of places.
 pub fn symbol<S: Side>(b: &mut Bank, s: &mut S, h: &[u32], s0: usize, s1: usize, want: u32) -> u32
     requires { (b.old.bits ≤ 16) × ((s0 < 65536) × (s1 < 65536)) }
@@ -435,17 +501,21 @@ pub fn symbol<S: Side>(b: &mut Bank, s: &mut S, h: &[u32], s0: usize, s1: usize,
     let p = chances(&r);
     let l = shares(&p);
     let v = s.share(&l, want as usize);
-    b.spent = b.spent + cost(if v < 15 { at32(&l, v + 1) } else { 65536 }.saturating_sub(at32(&l, v)));
-    for i in 0..8usize {
-        let g = (quarter(&p, v, &r, i, 0) + quarter(&p, v, &r, i, 1)) + (quarter(&p, v, &r, i, 2) + quarter(&p, v, &r, i, 3));
-        let u = g * float(RATE);
-        let w = real(&b.w0, s0 * 8 + i) + u;
-        put_real(&mut b.w0, s0 * 8 + i, w);
-        let w = real(&b.w1, s1 * 8 + i) + u;
-        put_real(&mut b.w1, s1 * 8 + i, w);
-        let f = row(&r.rows, i);
-        put_real(&mut b.trust, f.meta as usize * 8 + i, real(&r.sure, i) + g * float(SURE_RATE));
-        came(&mut b.t, f, v);
-    }
+    learned(b, &r, &p, &l, v, s0, s1);
     v as u32
+}
+
+/// The same where something else is known too: `more` has the logarithms of what it says, and `weight` how much it counts. Gives how much it counts from now on as well.
+pub fn symbol_with<S: Side>(b: &mut Bank, s: &mut S, h: &[u32], s0: usize, s1: usize, want: u32, more: &[MaybeNan<f32>], weight: MaybeNan<f32>) -> (u32, MaybeNan<f32>)
+    requires { (b.old.bits ≤ 16) × ((s0 < 65536) × (s1 < 65536)) }
+    ensures value { Goes S-Side.writes (specs.symbol_with b.old h.now s0 s1 more.now weight) (S-Side.spot s.old) (S-Side.spot s.new) (result, b.new) }
+    ensures small { result.0 < 16 }
+    ensures bits { b.new.bits ≡ b.old.bits }
+{
+    let r = rows(b, h, s0, s1);
+    let p = chances_with(&r, more, weight);
+    let l = shares(&p);
+    let v = s.share(&l, want as usize);
+    learned(b, &r, &p, &l, v, s0, s1);
+    (v as u32, weighted(weight, more, &p, v))
 }

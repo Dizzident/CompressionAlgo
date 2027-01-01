@@ -177,7 +177,7 @@ impl Color {
     pub fn block(&self, bx: usize, by: usize) -> usize {
         let (w, h) = (if self.g.wide > 1 { 2 } else { 1 }, if self.g.high > 1 { 2 } else { 1 });
         let i = if self.color > 0 {
-            by.saturating_mul(self.across).saturating_add(bx).saturating_mul(self.g.many).saturating_add(self.g.many.saturating_add(self.color).saturating_sub(3))
+            by.saturating_mul(self.across).saturating_add(bx).saturating_mul(self.g.many).saturating_add(self.g.wide.saturating_mul(self.g.high).saturating_add(self.color - 1))
         } else {
             (by / h).saturating_mul(self.across).saturating_add(bx / w).saturating_mul(self.g.many).saturating_add(by % h * w + bx % w)
         };
@@ -246,17 +246,6 @@ fn largest_first(l: &[Edge]) -> Vec<Edge> {
     out
 }
 
-/// About how many bits a number of each size takes.
-fn bits() -> Vec<Real> {
-    let mut l: Vec<Real> = Vec::new();
-    for a in 0..256i64 {
-        let one: Real = log2(whole(a + 1));
-        let near: Single = FloatCast::cast(one);
-        l.push(FloatCast::cast(near));
-    }
-    l
-}
-
 const ONE: u64 = 0x3ff0000000000000;
 const LOG: u64 = 0x40071547652b82fe; // 2 / ln 2
 const ROOT: u64 = 0x3ff6a09e667f3bcd; // the square root of 2
@@ -277,13 +266,13 @@ pub fn log2(x: Real) -> Real {
     whole(if far { e + 1 } else { e }) + waves::float(LOG) * s * (sum * q + whole(1))
 }
 
-/// What the edges cost with these steps, or some of them if those cost `most` already.
-fn cost(l: &[Edge], bits: &[Real], steps: &[u8], most: Option<Real>) -> Real {
+/// How the steps weigh the seven numbers beside the first one, across and down. Each is so many times the first step, which `z` gives the place of.
+fn weights(steps: &[u8]) -> [[Single; 8]; 2] {
     let mut r = [[lists::float(0); 8]; 2];
-    let one = lists::whole(at8(steps, 0) as i64);
+    let one = lists::whole(1) / lists::whole(at8(steps, 0) as i64);
     for z in 0..64usize {
         let i = scans::spot(z);
-        let of = lists::whole(at8(steps, z) as i64) / one;
+        let of = lists::whole(at8(steps, z) as i64) * one;
         if i < 8 {
             r[0][i] = of;
         }
@@ -291,19 +280,24 @@ fn cost(l: &[Edge], bits: &[Real], steps: &[u8], most: Option<Real>) -> Real {
             r[1][i / 8] = of;
         }
     }
-    let mut sum = waves::float(0);
+    r
+}
+
+/// What the edges cost with these weights, or some of them if those cost `most` already. The bits of a number as a float are about its logarithm.
+fn cost(l: &[Edge], r: &[[Single; 8]; 2], most: u64) -> u64 {
+    let most_far = lists::whole(255);
+    let mut sum: u64 = 0;
     for e in l {
         let by = &r[if e.down { 1 } else { 0 }];
         let mut t = e.d[0];
         for v in 1..8usize {
             t = t + e.d[v] * by[v];
         }
-        let far: u32 = FloatCast::cast(if t < lists::float(0) { -t } else { t });
-        sum = sum + if far < 256 { waves::at(bits, far as usize) } else { whole(8) };
-        if let Some(m) = most {
-            if !less(sum, m) {
-                break;
-            }
+        let far = if t < lists::float(0) { -t } else { t };
+        let far = (if far < most_far { far } else { most_far }) + lists::whole(1);
+        sum = sum.saturating_add((far.to_bits().saturating_sub(1065353216) / 256) as u64);
+        if sum >= most {
+            break;
         }
     }
     sum
@@ -317,28 +311,24 @@ pub fn steps(d: &[u8], from: usize, to: usize, c: &Color, x: &[i16]) -> usize {
         return 0;
     }
     let l = largest_first(&l);
-    let bits = bits();
+    let none = [[lists::whole(1); 8]; 2];
     let mut best: usize = 0;
-    let mut least = waves::float(0);
-    for back in 64..to - from + 1 {
-        if back > d.len() || back > to {
+    let mut least = cost(&l, &none, u64::MAX).saturating_mul(100) / 97;
+    let mut good: usize = 0; // so many bytes from here on aren't 0
+    for near in 1..to - from + 1 {
+        if near > to {
             break;
         }
-        let q = to - back;
-        let t = &d[q..q + 64];
-        let mut whole = true;
-        for i in 0..64usize {
-            whole = whole && t[i] > 0;
-        }
-        if !whole {
+        let q = to - near;
+        good = if at8(d, q) > 0 { good.saturating_add(1) } else { 0 };
+        if good < 64 || q > d.len() || d.len() - q < 64 {
             continue;
         }
-        let much = cost(&l, &bits, t, if best == 0 { None } else { Some(least) });
-        if best == 0 || less(much, least) {
+        let much = cost(&l, &weights(&d[q..q + 64]), least);
+        if much < least {
             least = much;
-            best = back;
+            best = near;
         }
     }
-    let none = [1u8; 64];
-    if best > 0 && less(cost(&l, &bits, &none, None) * whole(100), least * whole(97)) { 0 } else { best }
+    best
 }

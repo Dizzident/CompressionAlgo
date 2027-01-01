@@ -14,6 +14,7 @@ int main(int argc, char **argv) {
     grid_tables();
     df_init();
     cs_tables();
+    dw_tables();
     g_hold_most = 1LL << 40;
     g_threads = 1;
     FILE *const f = fopen(argv[1], "rb"), *const to = fopen(argv[2], "w");

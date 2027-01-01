@@ -1,0 +1,90 @@
+-- Whatever a stream says, what is read has the length that was asked for: a step brings 1 pixel or 16, and never one too many.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, among, ask, bind, counted, decoded, done, whole
+from Rattle.choices.specs.Always use Always, always-after, always-bind, always-decoded
+from Rattle.colors.specs use Learned, Shape, all, canvas, color, draw, fill, frame, learned, meet, pixel, plain, shape, site, step, steps, stretch, stretched, view
+from Rattle.colors.specs.Steps use all-is, fill-is, plain-fits, steps-full, steps-next
+from Rattle.colors.types use Canvas
+from Rattle.lists.specs use get
+from RattleGenerated.Prelude use Some
+from native.List use drop, length, length-append, length-drop, length-replicate, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- After a step more pixels are there, but no more than there are to be.
+abbrev Between : ℕ → ℕ → Canvas × Learned → Type 0
+Between p most r = (p < length r.0.out) × (length r.0.out ≤ most)
+
+pixel-one : (q : Shape) (c : Canvas) (m : Learned) → Always (λ (r : Canvas × Learned). length r.0.out ≡ length c.out + 1) (pixel q c m)
+unfolding pixel draw meet
+pixel-one q c m =
+    let v = view c.out q.row in
+    let c' = meet q v c in
+    let x = site q v c' m.asks.counters in
+    always-after (λ (r : Canvas × Learned). length r.0.out ≡ length c.out + 1) (color v x q m) (λ (r : ℕ × Learned). done (draw q x.said r.0 c', r.1)) (λ r. length-append c.out [ r.0 ])
+
+stretch-many : (q : Shape) (w : ℕ) (c : Canvas) → Always (λ (r : Bool × Canvas). length r.1.out ≡ length c.out + cond r.0 16 0) (stretch q w c)
+unfolding stretch stretched
+stretch-many q w c =
+    always-after (λ (r : Bool × Canvas). length r.1.out ≡ length c.out + cond r.0 16 0) (counted c.hist 5 c.flat) (λ (r : Bool × List ℕ). done (r.0, stretched q w c r.0 r.1)) (λ r. each r.0 r.1)
+  where
+    each : (b : Bool) (flat : List ℕ) → length (stretched q w c b flat).out ≡ length c.out + cond b 16 0
+    each false flat = omega
+    each true flat = ap (λ (l : List ℕ). length l) (fill-is 16 w _).0 ∙ length-append c.out (replicate 16 w) ∙ ap (λ n. length c.out + n) (length-replicate 16 w)
+
+step-between : (q : Shape) (c : Canvas) (m : Learned) → frame q.row ≤ length c.out → length c.out < frame q.row + q.size → Always (Between (length c.out) (frame q.row + q.size)) (step q c m)
+unfolding step
+step-between q c m from to = go (plain q c w) refl
+  where
+    w : ℕ
+    w = get c.out (length c.out - 1)
+    F : Bool × Canvas → Tree (Canvas × Learned)
+    F r = cond r.0 (done (r.1, m)) (pixel q r.1 m)
+    one : (c' : Canvas) → length c'.out ≡ length c.out → Always (Between (length c.out) (frame q.row + q.size)) (pixel q c' m)
+    one c' same = always-less (pixel q c' m) (pixel-one q c' m) (λ r e. (omega (e, same), omega (e, same, to)))
+      where
+        always-less : (t : Tree (Canvas × Learned)) → Always (λ (r : Canvas × Learned). length r.0.out ≡ length c'.out + 1) t →
+            ((r : Canvas × Learned) → length r.0.out ≡ length c'.out + 1 → Between (length c.out) (frame q.row + q.size) r) → Always (Between (length c.out) (frame q.row + q.size)) t
+        always-less (done a) h so = so a h
+        always-less (ask p f) h so = λ b. always-less (f b) (h b) so
+        always-less (whole f) h so = λ c small. always-less (f c) (h c small) so
+        always-less (among o f) h so = λ c small. always-less (f c) (h c small) so
+    go : (b : Bool) → plain q c w ≡ b → Always (Between (length c.out) (frame q.row + q.size)) (cond b (bind (stretch q w c) F) (pixel q c m))
+    go false e = one c refl
+    go true e =
+        let fits = plain-fits q c w e in
+        always-bind (λ (r : Bool × Canvas). length r.1.out ≡ length c.out + cond r.0 16 0) (Between (length c.out) (frame q.row + q.size)) (stretch q w c) F (stretch-many q w c) (λ r h. then r.0 r.1 h fits.0)
+      where
+        then : (b : Bool) (c' : Canvas) → length c'.out ≡ length c.out + cond b 16 0 → length c.out - frame q.row + 16 ≤ q.size → Always (Between (length c.out) (frame q.row + q.size)) (cond b (done (c', m)) (pixel q c' m))
+        then true c' h fits = (omega h, omega (h, fits, from))
+        then false c' h fits = one c' (omega h)
+
+steps-all : (k : ℕ) (q : Shape) (c : Canvas) (m : Learned) → frame q.row ≤ length c.out → length c.out ≤ frame q.row + q.size → frame q.row + q.size ≤ length c.out + k →
+    Always (λ (c : Canvas). length c.out ≡ frame q.row + q.size) (steps k q c m)
+steps-all zero q c m from to left = subst (λ t. Always (λ (c : Canvas). length c.out ≡ frame q.row + q.size) t) (sym (steps-full 0 q c m (omega left))) (omega (left, to))
+steps-all (suc k) q c m from to left =
+    let cases : (length c.out < frame q.row + q.size) ⊎ (frame q.row + q.size ≤ length c.out) = omega in
+    elim cases [
+      | inl less ↦
+        subst (λ t. Always (λ (c : Canvas). length c.out ≡ frame q.row + q.size) t) (sym (steps-next k q c m less))
+          (always-bind (Between (length c.out) (frame q.row + q.size)) (λ (c : Canvas). length c.out ≡ frame q.row + q.size) (step q c m) (λ (r : Canvas × Learned). steps k q r.0 r.1) (step-between q c m from less)
+            (λ r b. steps-all k q r.0 r.1 (omega (b.0, from)) b.1 (omega (b.0, left))))
+      | inr full ↦ subst (λ t. Always (λ (c : Canvas). length c.out ≡ frame q.row + q.size) t) (sym (steps-full (suc k) q c m full)) (omega (full, to))
+      ]
+
+begin : (row deep n : ℕ) → (length (canvas (shape row deep n)).out ≡ frame row) × ((shape row deep n).size ≡ n) × ((shape row deep n).row ≡ row)
+unfolding canvas shape
+begin row deep n = (length-replicate (frame row) 0, refl, refl)
+
+-- What a stream gives is n pixels.
+pub all-exact : (row deep n : ℕ) (input d : List ℕ) → decoded (all row deep n) input ≡ Some d → length d ≡ n
+all-exact row deep n input d e =
+    let q = shape row deep n in
+    let b = begin row deep n in
+    let whole' : Always (λ (l : List ℕ). length l ≡ n) (bind (steps n q (canvas q) (learned q.bits)) (λ (c : Canvas). done (drop (frame row) c.out))) =
+          always-bind (λ (c : Canvas). length c.out ≡ frame q.row + q.size) (λ (l : List ℕ). length l ≡ n) (steps n q (canvas q) (learned q.bits)) (λ (c : Canvas). done (drop (frame row) c.out))
+            (steps-all n q (canvas q) (learned q.bits) (omega b) (omega b) (omega b)) (λ c h. omega (length-drop (frame row) c.out, h, b)) in
+    always-decoded (λ (l : List ℕ). length l ≡ n) (all row deep n) input d (subst (Always (λ (l : List ℕ). length l ≡ n)) (sym (all-is row deep n q refl)) whole') e

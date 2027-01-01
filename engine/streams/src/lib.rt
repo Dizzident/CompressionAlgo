@@ -12,6 +12,7 @@ pub mod reads;
 use chains::Chains;
 use cheapest::Cheapest;
 use lists::{at16, at32, at8, put32, put8};
+use lzw::{Note, Noted};
 use mirror::Side;
 use prefix::{body, distance_slot, fill, head, huffman, length_slot, put, run, runs, said, same, spare, Bits, DISTANCE, DISTANCE_EXTRA, ORDER};
 use wishes::{counted, even, several};
@@ -25,11 +26,11 @@ pub const NEAREST: usize = 514;
 pub const SLOT: usize = 516;
 pub const LENGTH: usize = 580;
 pub const NUMBER: usize = 1604;
-pub const FLAG: usize = 2116;
-pub const RUN: usize = 2150;
-pub const CODE: usize = 2182;
-pub const OWN: usize = 3270;
-pub const COUNTERS: usize = 3302;
+pub const FLAG: usize = 2308;
+pub const RUN: usize = 2346;
+pub const CODE: usize = 2378;
+pub const OWN: usize = 3466;
+pub const COUNTERS: usize = 3498;
 
 /// So many tokens has a block of zlib's, unless it is the last.
 pub const FULL: usize = 16383;
@@ -166,7 +167,7 @@ pub fn notes() -> Notes
     ensures { result ≡ specs.notes }
 {
     let mut counters = vec![60000; 512];
-    counters.extend_from_slice(&vec![32768; 2790]);
+    counters.extend_from_slice(&vec![32768; 2986]);
     let mut was = vec![8; 144];
     was.extend_from_slice(&vec![9; 144]);
     was.extend_from_slice(&vec![5; 32]);
@@ -220,7 +221,7 @@ pub fn flag<S: Side>(s: &mut S, m: &mut Notes, i: usize, want: bool) -> bool
 
 /// A number of up to 63 bits: how many it has, and then those below the first.
 pub fn number<S: Side>(s: &mut S, m: &mut Notes, ctx: usize, want: u64) -> u64
-    requires { ctx < 8 }
+    requires { ctx < 11 }
     ensures { Reading S-Side.writes (specs.number ctx m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let k = climb(s, m, NUMBER + ctx * 64, 6, 4, (64 - want.leading_zeros()) as usize) - 64;
@@ -241,16 +242,92 @@ pub struct Habits {
     pub every: u64, // codes between two fresh starts
     pub less: u64, // how much shorter than 255 bytes a block is
     pub spare: bool,
+    pub by: Option<Noted>, // what else its writer did, if that doesn't follow
 }
 
-pub fn habits<S: Side>(s: &mut S, m: &mut Notes, want: &Habits) -> Habits
-    ensures { Reading S-Side.writes (specs.habits m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+/// The k-th note that is wanted.
+fn wanted(all: &[Note], k: usize) -> Note {
+    if k < all.len() { all[k] } else { Note { gap: 0, what: 0, code: 0 } }
+}
+
+/// The code in a note that says another one than was foretold.
+fn other_code<S: Side>(s: &mut S, m: &mut Notes, what: u64, want: u64) -> u64
+    ensures { Reading S-Side.writes (specs.other_code what m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    if what == 1 { number(s, m, 8, want) } else { 0 }
+}
+
+/// One note on a stream of LZW, or `None` if a number in it is larger than any can be.
+fn note<S: Side>(s: &mut S, m: &mut Notes, want: Note) -> Option<Note>
+    ensures { Reading S-Side.writes (specs.note m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let gap = number(s, m, 9, want.gap as u64);
+    let what = number(s, m, 10, want.what as u64);
+    let code = other_code(s, m, what, want.code as u64);
+    if gap > 4294967295 || what > 4096 || code > 4095 {
+        return None;
+    }
+    Some(Note { gap: gap as u32, what: what as u16, code: code as u16 })
+}
+
+fn notes_on<S: Side>(s: &mut S, m: &mut Notes, count: u64, want: &[Note]) -> Option<Vec<Note>>
+    ensures { Reading S-Side.writes (specs.notes_on count [] m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let mut all: Vec<Note> = Vec::new();
+    let mut f = count;
+    while f > 0 {
+        f -= 1;
+        match note(s, m, wanted(want, all.len())) {
+            None => return None,
+            Some(n) => all.push(n),
+        }
+    }
+    Some(all)
+}
+
+/// What the writer of a stream of `size` symbols did. `None` if there are more notes than a stream may have, or if they take more than `room` bytes, with one to spare, as in C.
+fn noted<S: Side>(s: &mut S, m: &mut Notes, size: u64, room: u64, want: &Noted) -> Option<Noted>
+    ensures { Reading S-Side.writes (specs.noted_by size room m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let loose = flag(s, m, 35, want.loose);
+    let high = flag(s, m, 36, want.habit > 1);
+    let low = flag(s, m, 37, want.habit % 2 == 1);
+    let count = number(s, m, 8, want.notes.len() as u64);
+    if count > size / 4 + 16 || count >= room / 8 {
+        return None;
+    }
+    let notes = notes_on(s, m, count, &want.notes)?;
+    Some(Noted { notes, loose, habit: if high { 2 } else { 0 } + if low { 1 } else { 0 } })
+}
+
+/// What tells every stream of LZW.
+fn shared<S: Side>(s: &mut S, m: &mut Notes, want: &Habits) -> Habits
+    ensures { Reading S-Side.writes (specs.shared m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
 {
     let size = number(s, m, 6, want.size);
     let every = number(s, m, 7, want.every);
     let less = number(s, m, 7, want.less);
     let spare = flag(s, m, 12, want.spare);
-    Habits { size, every, less, spare }
+    Habits { size, every, less, spare, by: None }
+}
+
+/// `None` if they can't be those of a stream when `left` symbols are left, or if there is no room for the notes.
+pub fn habits<S: Side>(s: &mut S, m: &mut Notes, left: u64, room: u64, want: &Habits) -> Option<Habits>
+    ensures { Reading S-Side.writes (specs.habits left room m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+{
+    let h = shared(s, m, want);
+    if h.size > left {
+        return None;
+    }
+    if !flag(s, m, 34, want.by.is_some()) {
+        return Some(h);
+    }
+    let none = Noted { notes: Vec::new(), loose: false, habit: 0 };
+    let by = noted(s, m, h.size, room, match &want.by {
+        None => &none,
+        Some(x) => x,
+    })?;
+    Some(Habits { size: h.size, every: h.every, less: h.less, spare: h.spare, by: Some(by) })
 }
 
 // ---- tokens

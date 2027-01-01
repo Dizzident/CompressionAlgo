@@ -1,0 +1,123 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+//! `fast_check PACKED ORIGINAL` says whether a packed file gives the original back, so that the original may go. It only reads: PACKED, which may be in parts, and ORIGINAL are
+//! opened for nothing else, and it writes no file. It has no code in common with the C program that packed the file, and `checker` has the proof that a yes means what it says.
+//!
+//! It works on as many blocks at once as there are processors, or as OMP_NUM_THREADS says, as long as there is memory for them.
+//!
+//! The answer is the exit code:
+//! 0, the same bytes come out.
+//! 1, a fault of the packer or of this program: a block doesn't have the checksum that the packer took of the bytes as it read them, or the outline of the file is damaged.
+//! 2, it was called in another way.
+//! 3, it can't check this way yet: a block is packed in a way that this program doesn't know, or is damaged.
+//! 4, ORIGINAL isn't what was packed: it has changed since, or while it was checked, or it is another file. That is no fault of PACKED, whose blocks all have their checksums.
+//! 5, a file can't be read.
+
+use blocks::{check_sum, Fault, Source};
+use checker::{check, Answer};
+use files::{memory, only, open, threads, Files};
+use frugal::Frugal;
+use inside::{Bad, Packed};
+use std::env;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::process::exit;
+
+/// It gives back the memory that is freed, since each block says how much restoring it takes.
+#[global_allocator]
+static HEAP: Frugal = Frugal::new();
+
+/// Which forms this program reads. It goes up with each that is new or changes, and belongs beside a file that was checked.
+const VERSION: usize = 6;
+
+fn stop(code: i32, why: &str) -> ! {
+    eprintln!("{}", why);
+    exit(code)
+}
+
+fn unread(name: &str, source: &Files) -> ! {
+    match &*source.why.borrow() {
+        Some(e) => stop(5, &format!("{}: {}", name, e)),
+        None => stop(5, &format!("{}: can't be read", name)),
+    }
+}
+
+/// Which way a block begins: the number behind its length and its checksum.
+fn way(packed: &[u8]) -> u64 {
+    let (_, at) = blocks::number(packed, 0);
+    if packed.len() - at < 5 { 255 } else { blocks::number(packed, at + 4).0 }
+}
+
+/// Stops at the first block that doesn't give what was packed, and says why. Each is unpacked once more for this.
+fn blocks_hold(name: &str, source: &Files) {
+    if let Ok(t) = whole::layout(source) {
+        for (k, b) in t.blocks.iter().enumerate() {
+            let p = match source.get(b.at, b.size as usize) {
+                Some(p) => p,
+                None => unread(name, source),
+            };
+            match inside::unpack(&p, b.mib as u64 * 1048576, threads()) {
+                Ok(d) => {
+                    if d.len() as u64 != b.length || check_sum(&d) != b.sum {
+                        stop(1, &format!("{}: block {} (path {}) gives {} bytes with another checksum than the packer took", name, k + 1, way(&p), d.len()));
+                    }
+                }
+                Err(Bad::Sum) => stop(1, &format!("{}: block {} (path {}) gives bytes with another checksum than the packer took", name, k + 1, way(&p))),
+                Err(Bad::NotOurs) => stop(3, &format!("{}: can't check block {} (path {}) yet: it is packed in a way that isn't here, or damaged", name, k + 1, way(&p))),
+            }
+        }
+    }
+}
+
+/// What tells that a file was written to.
+fn state(name: &str) -> (u64, i64, i64, u64) {
+    match fs::metadata(name) {
+        Ok(m) => (m.len(), m.mtime(), m.mtime_nsec(), m.ino()),
+        Err(e) => stop(5, &format!("{}: {}", name, e)),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() == 2 && args[1] == "--version" {
+        println!("{}", VERSION);
+        return;
+    }
+    if args.len() != 3 {
+        stop(2, "usage: fast_check PACKED ORIGINAL\n       fast_check --version");
+    }
+    let packed = match open(&args[1]) {
+        Ok(f) => f,
+        Err(e) => stop(5, &e),
+    };
+    let before = state(&args[2]);
+    let file = match only(&args[2]) {
+        Ok(f) => f,
+        Err(e) => stop(5, &e),
+    };
+    let (answer, n) = check(&packed, &Packed, threads(), memory(), &file);
+    match answer {
+        Answer::Same => {
+            if state(&args[2]) != before {
+                stop(4, &format!("{}: something wrote to this file while it was checked. {} is not at fault. Pack the file again when nothing changes it any more", args[2], args[1]));
+            }
+        }
+        Answer::Other => {
+            if file.why.borrow().is_some() {
+                unread(&args[2], &file);
+            }
+            blocks_hold(&args[1], &packed);
+            let same = if n == 0 { String::new() } else { format!(" At least the first {} bytes are the same.", n) };
+            stop(4, &format!("{}: this file has changed since it was packed, or it is another one.{} {} is not at fault: it still gives what was read when it was packed. To keep the file as it is now, pack it again", args[2], same, args[1]))
+        }
+        Answer::Unreadable => unread(&args[2], &file),
+        Answer::Refused(Fault::Unread) => unread(&args[1], &packed),
+        Answer::Refused(Fault::NotOurs) => stop(3, &format!("{}: not a file of ours", args[1])),
+        Answer::Refused(Fault::Short) => stop(1, &format!("{}: the end is missing", args[1])),
+        Answer::Refused(Fault::Damaged) => {
+            blocks_hold(&args[1], &packed);
+            stop(1, &format!("{}: the outline or the list of copies is damaged", args[1]))
+        }
+    }
+}

@@ -291,9 +291,9 @@ static int pt_number(PtNotes *t, Coder *c, int ctx, int *last, const int *v, int
         if (*last && *last <= m && v[*last - 1] == x) k = *last;
         else for (int i = m; i > 0; i--) if (v[i - 1] == x) k = i;
     }
-    k = (int)res_code(&t->r, c, ctx + *last, (uint64_t)k);
-    must(k >= 0 && k <= m);
-    *last = k;
+    const uint64_t got = res_code(&t->r, c, ctx + *last, (uint64_t)k);
+    must(got <= (uint64_t)m);                             // before it becomes an int
+    *last = k = (int)got;
     return k ? v[k - 1] : (int)res_code(&t->r, c, ctx + PT_NUMBERS + 1, (uint64_t)x);
 }
 // The notes of picture i: p->at is its place in the rest here.

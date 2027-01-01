@@ -1,0 +1,230 @@
+-- What 64 lanes hold after each step, against what one distance after another gives.
+
+from Prim.Native.Nat use log2, max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌, ◌^◌
+from Rattle.beats.specs use Best, fade, faded, held, highest
+from Rattle.beats.types use FAR
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-select_lanes, length-select_lanes, test_bit-bitmask
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.core.specs.Numbers.Simd use bitmask, u8
+from Rattle.lanes.specs.Steps use get-behind, repeated, taken, zipped
+from Rattle.lists.specs use get, listed
+from Rattle.lists.specs.Lemmas use get-listed, length-listed, listed-same, nothing-left
+from RattleOwnership.Slice.Masks use select_lanes
+from native.Bits use log2_self-le, lt-log2_self, test_bit, test_bit_def, test_bit_of_lt-two-pow, zero-test_bit
+from native.Bool use eqb, ltb
+from native.Nat use pow-suc
+from native.List use drop, get_or, length, length-drop, length-replicate, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, foldl, foldl-append, zip_with, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- lists
+
+all-of : {A : Type 0} (l : List A) (n : ℕ) → length l ≡ n → take n l ≡ l
+all-of [] zero e = refl
+all-of [] (suc n) e = absurd (omega e)
+all-of (x ∷ l) zero e = absurd (omega e)
+all-of (x ∷ l) (suc n) e = ap (λ r. x ∷ r) (all-of l n (omega e))
+
+each : {A : Type 0} (l : List A) (d : A) (n : ℕ) → length l ≡ n → l ≡ listed (λ j. get_or l j d) n
+each l d n e = sym (all-of l n e) ∙ taken l d n (omega e)
+
+chosen : (p : ℕ → Bool) (a b n : ℕ) → select_lanes (listed p n) (replicate n a) (replicate n b) ≡ listed (λ j. cond (p j) a b) n
+chosen p a b n =
+    let m = listed p n in
+    let ra = replicate n a in
+    let rb = replicate n b in
+    let lm : length m ≡ n = length-listed p n in
+    let la : length ra ≡ n = length-replicate n a in
+    let lb : length rb ≡ n = length-replicate n b in
+    let out = select_lanes m ra rb in
+    each out 0 n (length-select_lanes m ra rb (la ∙ sym lm) (lb ∙ sym lm) ∙ lm)
+      ∙ listed-same (λ j. get_or out j 0) (λ j. cond (p j) a b) n
+          (λ j lt.
+            get_or-select_lanes m ra rb j 0 (omega (lt, lm)) (omega (lt, la)) (omega (lt, lb))
+              ∙ ap (λ c. cond c (get_or ra j 0) (get_or rb j 0)) (get-listed p false n j lt)
+              ∙ ap (λ x. cond (p j) x (get_or rb j 0)) (ap (λ r. get_or r j 0) (repeated a n) ∙ get-listed (λ _. a) 0 n j lt)
+              ∙ ap (λ x. cond (p j) a x) (ap (λ r. get_or r j 0) (repeated b n) ∙ get-listed (λ _. b) 0 n j lt))
+
+-- ---- counting
+
+one-lane : (v x b : ℕ) → v < 256 → u8.add (u8.sub v (u8.shr v 2)) (cond (eqb x b) 63 0) ≡ v - v / 4 + cond (eqb x b) 63 0
+one-lane v x b lt = grind_qf
+
+pub all-counted : (alike buf : List ℕ) (b : ℕ) (o before two q less bs some none sel new : List ℕ) (m : List Bool) → length alike ≡ 64 → 65 ≤ length buf →
+    ((j : ℕ) → j < 64 → get_or o j 0 < 256) → o ≡ take 64 alike → before ≡ take 64 (drop (length buf - 65) buf) → two ≡ replicate 64 2 → q ≡ zip_with u8.shr o two →
+    less ≡ zip_with u8.sub o q → bs ≡ replicate 64 b → m ≡ zip_with u8.eq before bs → some ≡ replicate 64 63 → none ≡ replicate 64 0 →
+    sel ≡ select_lanes m some none → new ≡ zip_with u8.add less sel → new ≡ faded alike buf b
+unfolding faded fade
+all-counted alike buf b o before two q less bs some none sel new m la lb small eo ebefore etwo eq eless ebs em esome enone esel enew =
+    let at : ℕ → ℕ = λ j. get buf (length buf - 65 + j) in
+    let c1 : o ≡ listed (get alike) 64 = eo ∙ taken alike 0 64 (omega la) in
+    let c2 : before ≡ listed at 64 =
+          ebefore
+            ∙ taken (drop (length buf - 65) buf) 0 64 (omega (lb, length-drop (length buf - 65) buf))
+            ∙ listed-same (λ j. get_or (drop (length buf - 65) buf) j 0) at 64 (λ j lt. get-behind buf 0 (length buf - 65) j) in
+    let c3 : q ≡ listed (λ j. u8.shr (get alike j) 2) 64 =
+          eq ∙ ap (λ o. zip_with u8.shr o two) c1 ∙ ap (zip_with u8.shr (listed (get alike) 64)) (etwo ∙ repeated 2 64) ∙ zipped u8.shr (get alike) (λ _. 2) 64 in
+    let c4 : less ≡ listed (λ j. u8.sub (get alike j) (u8.shr (get alike j) 2)) 64 =
+          eless ∙ ap (λ o. zip_with u8.sub o q) c1 ∙ ap (zip_with u8.sub (listed (get alike) 64)) c3 ∙ zipped u8.sub (get alike) (λ j. u8.shr (get alike j) 2) 64 in
+    let c5 : m ≡ listed (λ j. eqb (at j) b) 64 =
+          em ∙ ap (λ l. zip_with u8.eq l bs) c2 ∙ ap (zip_with u8.eq (listed at 64)) (ebs ∙ repeated b 64) ∙ zipped u8.eq at (λ _. b) 64 in
+    let c6 : sel ≡ listed (λ j. cond (eqb (at j) b) 63 0) 64 =
+          esel ∙ ap (λ m. select_lanes m some none) c5 ∙ ap (λ s. select_lanes (listed (λ j. eqb (at j) b) 64) s none) esome
+            ∙ ap (select_lanes (listed (λ j. eqb (at j) b) 64) (replicate 64 63)) enone ∙ chosen (λ j. eqb (at j) b) 63 0 64 in
+    enew
+      ∙ ap (λ l. zip_with u8.add l sel) c4
+      ∙ ap (zip_with u8.add (listed (λ j. u8.sub (get alike j) (u8.shr (get alike j) 2)) 64)) c6
+      ∙ zipped u8.add (λ j. u8.sub (get alike j) (u8.shr (get alike j) 2)) (λ j. cond (eqb (at j) b) 63 0) 64
+      ∙ listed-same _ (fade alike buf b) 64
+          (λ j lt.
+            let fits : get alike j < 256 = omega (small j lt, ap (λ o. get_or o j 0) c1 ∙ get-listed (get alike) 0 64 j lt) in
+            let here : length buf - 65 + j ≡ length buf - (65 - j) = omega (lb, lt) in
+            one-lane (get alike j) (at j) b fits ∙ ap (λ i. get alike j - get alike j / 4 + cond (eqb (get buf i) b) 63 0) here)
+
+pub all-written : (old new self : List ℕ) → length old ≡ 64 → new ≡ self ++ drop 64 old → new ≡ self
+all-written old new self e is = is ∙ ap (λ r. self ++ r) (nothing-left old 64 (omega e)) ∙ append-nil self
+
+-- ---- the best distance
+
+abbrev pub far : ℕ → ℕ
+far i = cond (ltb i 63) ((63 - i) / 2) 255
+
+-- The code has these 64 as a table.
+pub fars : FAR ≡ listed far 64
+unfolding listed
+fars = refl
+
+-- How much better than nothing the distance of lane i has held: 64 - i.
+worth : List ℕ → ℕ → ℕ
+worth c i = get c i - far i
+
+worth-def : (c : List ℕ) (i : ℕ) → get c i - far i ≡ worth c i
+unfolding worth
+worth-def c i = refl
+
+most : (ℕ → ℕ) → ℕ → ℕ
+most g n = foldl max 0 (listed g n)
+
+most-next : (g : ℕ → ℕ) (n : ℕ) → most g (suc n) ≡ max (most g n) (g n)
+unfolding most listed
+most-next g n = foldl-append max 0 (listed g n) [ g n ]
+
+no-more : (g : ℕ → ℕ) (n i : ℕ) → i < n → g i ≤ most g n
+no-more g zero i lt = absurd (omega lt)
+no-more g (suc n) i lt = elim (let cases : (i < n) ⊎ (i ≡ n) = omega lt in cases) [
+  | inl less ↦ grind_qf (most-next g n, no-more g n i less)
+  | inr same ↦ grind_qf (most-next g n, ap g same)
+]
+
+Reached : (ℕ → ℕ) → ℕ → Type 0
+Reached g n = (most g n ≡ 0) ⊎ ((i : ℕ) × (i < n) × (g i ≡ most g n))
+
+reached : (g : ℕ → ℕ) (n : ℕ) → Reached g n
+unfolding Reached most listed
+reached g zero = inl refl
+reached g (suc n) = elim (let cases : (most g n < g n) ⊎ (g n ≤ most g n) = omega in cases) [
+  | inl more ↦ inr (n, omega, grind_qf (most-next g n, more))
+  | inr less ↦ elim (reached g n) [
+      | inl none ↦ inl (grind_qf (most-next g n, less, none))
+      | inr some ↦ inr (some.0, omega some.1, grind_qf (most-next g n, less, some.2))
+    ]
+]
+
+reached-one : (g : ℕ → ℕ) (n : ℕ) → (most g n ≡ 0) ⊎ ((i : ℕ) × (i < n) × (g i ≡ most g n))
+unfolding Reached
+reached-one = reached
+
+-- The distance k + 2 is lane 62 - k.
+held-is : (c : List ℕ) (k : ℕ) → k < 63 → held c (k + 2) ≡ get c (62 - k) + 32 - (k + 1) / 2
+unfolding held
+held-is c k lt = ap (λ i. get c i + 32 - (k + 2 - 1) / 2) (let e : 64 - (k + 2) ≡ 62 - k = omega lt in e) ∙ ap (λ h. get c (62 - k) + 32 - h / 2) omega
+
+worth-is : (c : List ℕ) (k : ℕ) → k < 63 → worth c (62 - k) ≡ get c (62 - k) - (k + 1) / 2
+unfolding worth
+worth-is c k lt =
+    let below : ltb (62 - k) 63 ≡ true = grind only lt in
+    ap (λ t. get c (62 - k) - cond t ((63 - (62 - k)) / 2) 255) below ∙ ap (λ h. get c (62 - k) - h / 2) (let e : 63 - (62 - k) ≡ k + 1 = omega lt in e)
+
+better : (c : List ℕ) (k top : ℕ) → k < 63 → worth c (62 - k) < top → held c (k + 2) < top + 32
+better c k top lt less = omega only (held-is c k lt, worth-is c k lt, lt, less)
+
+as-good : (c : List ℕ) (k top : ℕ) → k < 63 → 0 < top → worth c (62 - k) ≡ top → held c (k + 2) ≡ top + 32
+as-good c k top lt some is = omega only (held-is c k lt, worth-is c k lt, lt, some, is)
+
+no-better : (c : List ℕ) (k top : ℕ) → k < 63 → worth c (62 - k) ≤ top → held c (k + 2) ≤ top + 32
+no-better c k top lt less = omega only (held-is c k lt, worth-is c k lt, lt, less)
+
+mod _ (c : List ℕ) (top : ℕ) (all : (i : ℕ) → i < 64 → worth c i ≤ top) where
+  none-held : (n : ℕ) → n ≤ 63 → top ≡ 0 → (highest n c).0 ≡ 32
+  unfolding highest
+  none-held zero le none = refl
+  none-held (suc k) le none = grind_qf only (none-held k (omega le) none, no-better c k top (omega le) (all (62 - k) omega), none)
+
+  mod _ (a : ℕ) (in-row : a < 63) (some : 0 < top) (is : worth c (62 - a) ≡ top) (first : (i : ℕ) → i < 64 → 62 - a < i → worth c i ≢ top) where
+    before-it : (n : ℕ) → n ≤ a → (highest n c).0 < top + 32
+    unfolding highest
+    before-it zero le = omega some
+    before-it (suc k) le =
+        let i = 62 - k in
+        let other : worth c i ≢ top = first i omega (omega (le, in-row)) in
+        let less : worth c i < top = grind_qf only (other, all i omega) in
+        grind_qf only (before-it k (omega le), better c k top (omega (le, in-row)) less)
+
+    from-it : (n : ℕ) → a < n → n ≤ 63 → highest n c ≡ (top + 32, a + 2)
+    unfolding highest
+    from-it zero lt le = absurd (omega lt)
+    from-it (suc k) lt le = elim (let cases : (a < k) ⊎ (a ≡ k) = omega lt in cases) [
+      | inl less ↦ grind_qf only (from-it k less (omega le), no-better c k top (omega le) (all (62 - k) omega))
+      | inr same ↦ grind_qf only (before-it k (omega same), ap (λ k. held c (k + 2)) (sym same) ∙ as-good c a top in-row some is, same)
+    ]
+
+highest-bit : (n : ℕ) → 0 < n → test_bit n (log2 n) ≡ true
+highest-bit n some =
+    let one : n / 2 ^ log2 n ≡ 1 = grind only (log2_self-le n some, lt-log2_self n, pow-suc 2 (log2 n), some) in
+    test_bit_def n (log2 n) ∙ ap (λ q. eqb (q % 2) 1) one
+
+pub all-compared : (c fars v s : List ℕ) (m : List Bool) (top mask free : ℕ) → length c ≡ 64 → get c 63 < 256 → fars ≡ listed far 64 → v ≡ zip_with u8.saturating_sub c fars →
+    top ≡ foldl max 0 v → s ≡ replicate 64 top → m ≡ zip_with u8.eq v s → mask ≡ bitmask m → LeadingZeros 64 mask free → Best c top (1 + free)
+unfolding most
+all-compared c fars v s m top mask free lc small efar ev etop es em emask counted =
+    let c1 : v ≡ listed (worth c) 64 =
+          ev ∙ ap (λ c. zip_with u8.saturating_sub c fars) (each c 0 64 lc) ∙ ap (zip_with u8.saturating_sub (listed (get c) 64)) efar
+            ∙ zipped u8.saturating_sub (get c) far 64 ∙ listed-same (λ j. get c j - far j) (worth c) 64 (λ j lt. worth-def c j) in
+    let c2 : top ≡ most (worth c) 64 = etop ∙ ap (foldl max 0) c1 in
+    let c3 : m ≡ listed (λ j. eqb (worth c j) top) 64 =
+          em ∙ ap (λ v. zip_with u8.eq v s) c1 ∙ ap (zip_with u8.eq (listed (worth c) 64)) (es ∙ repeated top 64) ∙ zipped u8.eq (worth c) (λ _. top) 64 in
+    let bit : (i : ℕ) → test_bit mask i ≡ get_or m i false = λ i. ap (λ n. test_bit n i) emask ∙ test_bit-bitmask m i in
+    let inner : (i : ℕ) → i < 64 → test_bit mask i ≡ eqb (worth c i) top =
+          λ i lt. bit i ∙ ap (λ m. get_or m i false) c3 ∙ get-listed (λ j. eqb (worth c j) top) false 64 i lt in
+    let all : (i : ℕ) → i < 64 → worth c i ≤ top = λ i lt. omega (no-more (worth c) 64 i lt, c2) in
+    elim (let cases : (top ≡ 0) ⊎ (0 < top) = omega in cases) [
+      | inl none ↦ (none-held c top all 63 omega none ∙ omega none, λ some. absurd (omega (none, some)))
+      | inr some ↦
+          let there : (i : ℕ) × (i < 64) × (worth c i ≡ top) = elim (reached-one (worth c) 64) [
+              | inl none ↦ absurd (omega (none, c2, some))
+              | inr it ↦ (it.0, it.1, it.2 ∙ sym c2)
+            ] in
+          let set-one : test_bit mask there.0 ≡ true = inner there.0 there.1 ∙ grind_qf only there.2 in
+          let not-none : 0 < mask = elim (let cases : (mask ≡ 0) ⊎ (0 < mask) = omega in cases) [
+              | inl none ↦ absurd (cc only (ap (λ n. test_bit n there.0) none ∙ zero-test_bit there.0, set-one))
+              | inr some ↦ some
+            ] in
+          let p = log2 mask in
+          let is-p : p + 1 + free ≡ 64 = counted.above_one not-none in
+          let high : worth c p ≡ top = grind_qf only (inner p (omega is-p), highest-bit mask not-none) in
+          let last : worth c 63 ≡ 0 = sym (worth-def c 63) ∙ omega small in
+          let below : p < 63 = elim (let cases : (p < 63) ⊎ (p ≡ 63) = omega is-p in cases) [
+              | inl lt ↦ lt
+              | inr is ↦ absurd (omega (high, last, ap (worth c) is, some))
+            ] in
+          let a = 62 - p in
+          let back : 62 - a ≡ p = omega below in
+          let first : (i : ℕ) → i < 64 → 62 - a < i → worth c i ≢ top =
+                λ i lt after same.
+                  let on : eqb (worth c i) top ≡ true = grind_qf only same in
+                  absurd (cc only (inner i lt, on, test_bit_of_lt-two-pow (suc p) mask i (lt-log2_self mask) (omega (after, back)))) in
+          let found : highest 63 c ≡ (top + 32, a + 2) = from-it c top all a (omega below) some (ap (worth c) back ∙ high) first 63 (omega below) omega in
+          (ap (λ h. h.0) found, λ _. ap (λ h. h.1) found ∙ omega (is-p, below))
+    ]

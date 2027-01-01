@@ -1,0 +1,455 @@
+-- What is known of a band before its samples are decoded: those of units that are copied from the frame before.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.lists.specs use get, geti
+from Rattle.sides.specs.Loops use each, each-keeps, each-makes
+from Rattle.sides.types use Plane, Side, Sizes
+from Rattle.strips.specs use
+    cell, coded, coded_row, coded_unit, column_of, copied, copied_row, copied_unit, guides, known, last_column, line_of, long, one_unit, part_of, plane_at, plane_of, quarters, row_of, rows_of,
+    u32, unit, unit_at, unit_row, unit_rows, unknown
+from Rattle.strips.specs.Steps use place-in, same-place
+from Rattle.strips.types use Band, Frame, Guides, Known, Unit
+from RattleGenerated.Prelude use pos, ℤ, ◌+ℤ◌
+from RattleIntegers.Integer use floor_div
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, length, length-replicate, length-set
+from native.Nat use div-add-mod, div-eq_of_lt, div-eq_of_lt-le, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, mul_comm, mul-add-div_right, mul-add-mod_self_right, mul-le-mul_right
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- steps that each write at one place of a block of rows and columns
+
+-- How many places there are.
+abbrev pub Large : ℕ → Known → Type 0
+Large n w = (length w.base ≡ n) × (length w.samples ≡ n)
+
+abbrev Same : ℕ → Known → Known → Type 0
+Same m w w2 = (geti w2.base m ≡ geti w.base m) × (get w2.samples m ≡ get w.samples m)
+
+same-both : (m : ℕ) (a b c : Known) → Same m a b → Same m b c → Same m a c
+same-both m a b c h k = (k.0 ∙ h.0, k.1 ∙ h.1)
+
+-- That f writes at place m only.
+abbrev One : ℕ → (Known → Known) → ℕ → Type 0
+One n f m = (w : Known) → Large n w → Large n (f w) × ((k : ℕ) → m ≢ k → Same k w (f w))
+
+-- That a sample is s there, and stands for it.
+abbrev pub Holds : Known → ℕ → ℕ → Type 0
+Holds w m s = (geti w.base m ≡ pos (s * 256)) × (get w.samples m ≡ s)
+
+holds-as : (m s : ℕ) (w w2 : Known) → Same m w w2 → Holds w m s → Holds w2 m s
+holds-as m s w w2 h k = (h.0 ∙ k.0, h.1 ∙ k.1)
+
+mod _ (n all l c rows many : ℕ) (F : ℕ → ℕ → Known → Known) (fits : c + many ≤ all) (one : (j i : ℕ) → j < rows → i < many → One n (F j i) ((l + j) * all + c + i)) where
+  abbrev Block : ℕ → ℕ → Type 0
+  Block r x = (l ≤ r) × (r < l + rows) × (c ≤ x) × (x < c + many)
+
+  abbrev pub row : ℕ → Known → Known
+  row j w = each (F j) many w
+
+  apart : (j i r x : ℕ) → j < rows → i < many → x < all → (Block r x → ⊥) → (l + j) * all + c + i ≢ r * all + x
+  apart j i r x lj li lx out e =
+      let is = same-place all (l + j) r (c + i) x (omega (fits, li)) lx (omega e) in out (omega is.0, omega (is.0, lj), omega is.1, omega (is.1, li))
+
+  row-keeps : (j : ℕ) → j < rows → (w : Known) → Large n w → Large n (row j w) × ((r x : ℕ) → x < all → ((r ≡ l + j) → c ≤ x → x < c + many → ⊥) → Same (r * all + x) w (row j w))
+  row-keeps j lt w large =
+      ( each-keeps (F j) (Large n) many w (λ i w li h. (one j i lt li w h).0) large
+      , λ r x lx out.
+          (each-keeps (F j) (λ w2. Large n w2 × Same (r * all + x) w w2) many w
+            (λ i w2 li h.
+              let o = one j i lt li w2 h.0 in
+              ( o.0
+              , same-both (r * all + x) w w2 (F j i w2) h.1
+                  (o.1 (r * all + x) (λ e. let is = same-place all (l + j) r (c + i) x (omega (fits, li)) lx (omega e) in out (sym is.0) (omega is.1) (omega (is.1, li))))))
+            (large, (refl, refl))).1 )
+
+  abbrev pub block : Known → Known
+  block w = each row rows w
+
+  -- Outside the block nothing changes.
+  pub block-keeps : (w : Known) → Large n w → Large n (block w) × ((r x : ℕ) → x < all → (Block r x → ⊥) → Same (r * all + x) w (block w))
+  block-keeps w large =
+      ( each-keeps row (Large n) rows w (λ j w lt h. (row-keeps j lt w h).0) large
+      , λ r x lx out.
+          (each-keeps row (λ w2. Large n w2 × Same (r * all + x) w w2) rows w
+            (λ j w2 lt h.
+              let o = row-keeps j lt w2 h.0 in
+              (o.0, same-both (r * all + x) w w2 (row j w2) h.1 (o.1 r x lx (λ e lc hc. out (omega e, omega (e, lt), lc, hc)))))
+            (large, (refl, refl))).1 )
+
+  -- And inside it is what its step writes.
+  pub block-makes : (s : ℕ → ℕ → ℕ) → ((j i : ℕ) → j < rows → i < many → (w : Known) → Large n w → Holds (F j i w) ((l + j) * all + c + i) (s j i)) → (w : Known) → Large n w →
+      (j i : ℕ) → j < rows → i < many → Holds (block w) ((l + j) * all + c + i) (s j i)
+  block-makes s makes w large j i lj li =
+      let idx : ℕ → ℕ → ℕ = λ j i. (l + j) * all + c + i in
+      let of_row : (j : ℕ) → j < rows → (w : Known) → Large n w → Large n (row j w) × ((i : ℕ) → i < many → Holds (row j w) (idx j i) (s j i)) = λ j lt w large.
+            each-makes (F j) (Large n) (λ i w. Holds w (idx j i) (s j i)) many w (λ i w li h. ((one j i lt li w h).0, makes j i lt li w h))
+              (λ i i2 w less li h old. holds-as (idx j i) (s j i) w (F j i2 w) ((one j i2 lt li w h).1 (idx j i) (λ e. absurd (omega (e, less)))) old) large in
+      let all_ = each-makes row (Large n) (λ j w. (i : ℕ) → i < many → Holds w (idx j i) (s j i)) rows w (λ j w lt h. of_row j lt w h)
+            (λ j j2 w less lt h old i li.
+              let same = (row-keeps j2 lt w h).1 (l + j) (c + i) (omega (fits, li)) (λ e lc hc. absurd (omega (e, less))) in
+              holds-as (idx j i) (s j i) w (row j2 w) (subst (λ m. Same m w (row j2 w)) omega same) (old i li)) large in
+      all_.1 j lj i li
+
+-- ---- one unit
+
+copied-one : (was : Frame) (p : Plane) (y x at i n : ℕ) → at + i < n → One n (copied was p y x at i) (at + i)
+unfolding copied
+copied-one was p y x at i n lt w large =
+    ( (length-set w.base (at + i) _ ∙ large.0, length-set w.samples (at + i) _ ∙ large.1)
+    , λ k ne. (get_or-set-ne w.base (at + i) k _ (pos 0) ne, get_or-set-ne w.samples (at + i) k _ 0 ne) )
+
+copied-holds : (was : Frame) (p : Plane) (y x at i n : ℕ) → at + i < n → (w : Known) → Large n w → Holds (copied was p y x at i w) (at + i) (get was.samples (cell p y (u32 (x + i))))
+unfolding copied
+copied-holds was p y x at i n lt w large =
+    (get_or-set_same w.base (at + i) _ (pos 0) (omega (lt, large.0)), get_or-set_same w.samples (at + i) _ 0 (omega (lt, large.1)))
+
+coded-one : (z : Sizes) (now was : Frame) (b : Band) (g : Guides) (o : Unit) (of : List ℤ) (care at l j i n : ℕ) → at + i < n → One n (coded z now was b g o of care at l j i) (at + i)
+unfolding coded
+coded-one z now was b g o of care at l j i n lt w large = ((length-set w.base (at + i) _ ∙ large.0, large.1), λ k ne. (get_or-set-ne w.base (at + i) k _ (pos 0) ne, refl))
+
+-- Where a sample comes from whose unit is copied: from the plane as the frame before had it, moved as the unit was.
+unfoldable pub source : Sizes → Frame → Side → ℕ → ℕ → ℕ → ℕ
+source z was f k y x =
+    let p = plane_of z k in
+    let row = y / long p.low in
+    let u = x / long p.half in
+    let at = row * z.across + u in
+    let x0 = column_of ((pos (u * long p.half) +ℤ floor_div (quarters (geti f.right at) p.half) 4) +ℤ pos 64) 0 (last_column p) in
+    let y0 = pos (row * long p.low) +ℤ floor_div (quarters (geti f.down at) p.low) 4 in
+    get was.samples (cell p (row_of p (y0 +ℤ pos (y % long p.low))) (u32 (x0 + x % long p.half)))
+
+pub long-some : (half : ℕ) → 0 < long half
+unfolding long
+long-some half = go (ltb 0 half)
+  where
+    go : (b : Bool) → 0 < cond b 8 16
+    go true = omega
+    go false = omega
+
+pub place-back : (n r j : ℕ) → j < n → ((r * n + j) / n ≡ r) × ((r * n + j) % n ≡ j)
+place-back n r j lt =
+    (mul-add-div_right (omega lt) r j ∙ ap (λ x. r + x) (div-eq_of_lt lt) ∙ omega, mul-add-mod_self_right r n j ∙ mod-eq_of_lt lt)
+
+-- Where the units of a plane go that are copied: how far to the right, and how far down.
+abbrev across_to : Sizes → Side → ℕ → ℕ → ℕ → ℕ
+across_to z f k row u =
+    let p = plane_of z k in column_of ((pos (u * long p.half) +ℤ floor_div (quarters (geti f.right (row * z.across + u)) p.half) 4) +ℤ pos 64) 0 (last_column p)
+
+abbrev down_to : Sizes → Side → ℕ → ℕ → ℕ → ℤ
+down_to z f k row u = let p = plane_of z k in pos (row * long p.low) +ℤ floor_div (quarters (geti f.down (row * z.across + u)) p.low) 4
+
+source-at : (z : Sizes) (was : Frame) (f : Side) (k row u j i : ℕ) → j < long (plane_of z k).low → i < long (plane_of z k).half →
+    get was.samples (cell (plane_of z k) (row_of (plane_of z k) (down_to z f k row u +ℤ pos j)) (u32 (across_to z f k row u + i)))
+      ≡ source z was f k (row * long (plane_of z k).low + j) (u * long (plane_of z k).half + i)
+unfolding source
+source-at z was f k row u j i lj li =
+    let p = plane_of z k in
+    let a = place-back (long p.low) row j lj in
+    let b = place-back (long p.half) u i li in
+    let give : ℕ → ℕ → ℕ → ℕ → ℕ = λ row j u i. get was.samples (cell p (row_of p (down_to z f k row u +ℤ pos j)) (u32 (across_to z f k row u + i))) in
+    let r2 = (row * long p.low + j) / long p.low in
+    let j2 = (row * long p.low + j) % long p.low in
+    let u2 = (u * long p.half + i) / long p.half in
+    ap (λ r. give r j u i) (sym a.0) ∙ ap (λ j. give r2 j u i) (sym a.1) ∙ ap (λ u. give r2 j2 u i) (sym b.0) ∙ ap (λ i. give r2 j2 u2 i) (sym b.1)
+
+mod _ (z : Sizes) (now was : Frame) (b : Band) (g : Guides) (care : ℕ) (k row l : ℕ) (all : b.all ≡ z.across * long (plane_of z k).half) (n : ℕ)
+    (room : (l + long (plane_of z k).low) * b.all ≤ n) where
+  p : Plane
+  p = plane_of z k
+
+  -- How many rows the units of this row have.
+  tall : ℕ
+  tall = rows_of (plane_of z k) (row * long (plane_of z k).low)
+
+  tall-few : tall ≤ long (plane_of z k).low
+  unfolding tall rows_of
+  tall-few = go (ltb ((plane_of z k).high - row * long (plane_of z k).low) (long (plane_of z k).low)) refl
+    where
+      go : (c : Bool) → ltb ((plane_of z k).high - row * long (plane_of z k).low) (long (plane_of z k).low) ≡ c →
+          cond c ((plane_of z k).high - row * long (plane_of z k).low) (long (plane_of z k).low) ≤ long (plane_of z k).low
+      go true e = omega ((ltb-eq-true_iff _ _).0 e)
+      go false e = omega
+
+  abbrev is-copied : ℕ → Type 0
+  is-copied u = 0 < get now.side.copy (row * z.across + u)
+
+  inside : (u j i : ℕ) → u < z.across → j < tall → i < long (plane_of z k).half → (l + j) * b.all + u * long (plane_of z k).half + i < n
+  inside u j i lu lj li =
+      let a : u * long (plane_of z k).half + i < b.all = subst (λ a. u * long (plane_of z k).half + i < a) (sym all) (place-in z.across (long (plane_of z k).half) u i lu li) in
+      let b2 = place-in (l + long (plane_of z k).low) b.all (l + j) (u * long (plane_of z k).half + i) (omega (lj, tall-few)) a in
+      omega (b2, room)
+
+  -- What a unit writes, whose first column is c.
+  abbrev Unit_does : ℕ → Known → Known → Type 0
+  Unit_does u w next =
+      let wide = long (plane_of z k).half in
+      let c = u * long (plane_of z k).half in
+      Large n next × ((r x : ℕ) → x < b.all → ((l ≤ r) → (r < l + tall) → (c ≤ x) → x < c + wide → ⊥) → Same (r * b.all + x) w next)
+
+  unit-fits : (u : ℕ) → u < z.across → u * long (plane_of z k).half + long (plane_of z k).half ≤ b.all
+  unit-fits u lt =
+      subst (λ a. u * long (plane_of z k).half + long (plane_of z k).half ≤ a) (sym all) (omega (mul-le-mul_right (long (plane_of z k).half) (let x : suc u ≤ z.across = lt in x)))
+
+  coded-does : (u : ℕ) → u < z.across → (w : Known) → Large n w → Unit_does u w (coded_unit z now was b g (unit z now.side k row u) care l w)
+  unfolding coded_unit coded_row unit tall
+  coded-does u lt w large =
+      let x = block-keeps n b.all l (u * long (plane_of z k).half) tall (long (plane_of z k).half) _ (unit-fits u lt)
+            (λ j i lj li. coded-one z now was b g (unit z now.side k row u) _ care _ l j i n (inside u j i lt lj li)) w large in
+      (x.0, λ r x2 lx out. x.1 r x2 lx (λ h. out h.0 h.1 h.2 h.3))
+
+  copied-does : (u : ℕ) → u < z.across → (w : Known) → Large n w →
+      Unit_does u w (copied_unit was now.side b (unit z now.side k row u) (row * z.across + u) l w)
+        × ((j i : ℕ) → j < tall → i < long (plane_of z k).half →
+            Holds (copied_unit was now.side b (unit z now.side k row u) (row * z.across + u) l w) ((l + j) * b.all + u * long (plane_of z k).half + i)
+              (source z was now.side k (row * long (plane_of z k).low + j) (u * long (plane_of z k).half + i)))
+  unfolding copied_unit copied_row unit tall
+  copied-does u lt w large =
+      let c = u * long (plane_of z k).half in
+      let F : ℕ → ℕ → Known → Known = λ j. copied was (plane_of z k) (row_of (plane_of z k) (down_to z now.side k row u +ℤ pos j)) (across_to z now.side k row u) ((l + j) * b.all + c) in
+      let one : (j i : ℕ) → j < tall → i < long (plane_of z k).half → One n (F j i) ((l + j) * b.all + c + i) = λ j i lj li. copied-one was _ _ _ _ i n (inside u j i lt lj li) in
+      let x = block-keeps n b.all l c tall (long (plane_of z k).half) F (unit-fits u lt) one w large in
+      ( (x.0, λ r x2 lx out. x.1 r x2 lx (λ h. out h.0 h.1 h.2 h.3))
+      , block-makes n b.all l c tall (long (plane_of z k).half) F (unit-fits u lt) one (λ j i. source z was now.side k (row * long (plane_of z k).low + j) (c + i))
+          (λ j i lj li w large.
+            subst (Holds (F j i w) ((l + j) * b.all + c + i)) (source-at z was now.side k row u j i (omega (lj, tall-few)) li)
+              (copied-holds was (plane_of z k) _ (across_to z now.side k row u) ((l + j) * b.all + c) i n (inside u j i lt lj li) w large))
+          w large )
+
+  -- A unit writes in its columns only, and if it is copied, what it is copied from.
+  one-unit : (u : ℕ) → u < z.across → (w : Known) → Large n w → let next = one_unit z now was b g care k row l u w in
+      Unit_does u w next
+        × (is-copied u → (j i : ℕ) → j < tall → i < long (plane_of z k).half →
+            Holds next ((l + j) * b.all + u * long (plane_of z k).half + i) (source z was now.side k (row * long (plane_of z k).low + j) (u * long (plane_of z k).half + i)))
+  unfolding one_unit
+  one-unit u lt w large = go (ltb 0 (get now.side.copy (row * z.across + u))) refl
+    where
+      wide : ℕ
+      wide = long (plane_of z k).half
+      c : ℕ
+      c = u * long (plane_of z k).half
+      o : Unit
+      o = unit z now.side k row u
+      Out : Known → Type 0
+      Out next =
+          Unit_does u w next
+            × (is-copied u → (j i : ℕ) → j < tall → i < wide →
+                Holds next ((l + j) * b.all + c + i) (source z was now.side k (row * long (plane_of z k).low + j) (c + i)))
+      go : (d : Bool) → ltb 0 (get now.side.copy (row * z.across + u)) ≡ d → Out (one_unit z now was b g care k row l u w)
+      go true is =
+          let r = copied-does u lt w large in
+          subst Out (sym (ap (λ c. cond c (copied_unit was now.side b o (row * z.across + u) l w) (coded_unit z now was b g o care l w)) is)) (r.0, λ yes_. r.1)
+      go false is =
+          subst Out (sym (ap (λ c. cond c (copied_unit was now.side b o (row * z.across + u) l w) (coded_unit z now was b g o care l w)) is))
+            (coded-does u lt w large, λ yes_. absurd (omega (yes_, (ltb-eq-false_iff 0 (get now.side.copy (row * z.across + u))).0 is)))
+
+  -- What all units of a row write.
+  abbrev Row_does : Known → Known → Type 0
+  Row_does w next = Large n next × ((r x : ℕ) → x < b.all → ((l ≤ r) → (r < l + long (plane_of z k).low) → ⊥) → Same (r * b.all + x) w next)
+
+  abbrev From_there : ℕ → Known → Type 0
+  From_there u w =
+      is-copied u → (j i : ℕ) → j < tall → i < long (plane_of z k).half →
+        Holds w ((l + j) * b.all + u * long (plane_of z k).half + i) (source z was now.side k (row * long (plane_of z k).low + j) (u * long (plane_of z k).half + i))
+
+  all-units : (w : Known) → Large n w → Row_does w (each (one_unit z now was b g care k row l) z.across w) × ((u : ℕ) → u < z.across → From_there u (each (one_unit z now was b g care k row l) z.across w))
+  all-units w large =
+      let step = one_unit z now was b g care k row l in
+      let wide = long (plane_of z k).half in
+      let keeps : (r x : ℕ) → x < b.all → ((l ≤ r) → (r < l + long (plane_of z k).low) → ⊥) → Same (r * b.all + x) w (each step z.across w) = λ r x lx out.
+            (each-keeps step (λ w2. Large n w2 × Same (r * b.all + x) w w2) z.across w
+              (λ u w2 lt h. let o = one-unit u lt w2 h.0 in (o.0.0, same-both (r * b.all + x) w w2 (step u w2) h.1 (o.0.1 r x lx (λ a c _ _. out a (omega (c, tall-few))))))
+              (large, (refl, refl))).1 in
+      let makes = each-makes step (Large n) From_there z.across w (λ u w lt h. let o = one-unit u lt w h in (o.0.0, o.1))
+            (λ u v w less lt h old yes_ j i lj li.
+              let o = one-unit v lt w h in
+              let before : u * wide + i < v * wide = omega (li, mul-le-mul_right wide (let x : suc u ≤ v = less in x)) in
+              let same = o.0.1 (l + j) (u * wide + i) (omega (before, unit-fits v lt)) (λ _ _ c _. absurd (omega (c, before))) in
+              holds-as ((l + j) * b.all + u * wide + i) (source z was now.side k (row * long (plane_of z k).low + j) (u * wide + i)) w (step v w)
+                (subst (λ m. Same m w (step v w)) (let x : (l + j) * b.all + (u * wide + i) ≡ (l + j) * b.all + u * wide + i = omega in x) same) (old yes_ j i lj li)) large in
+      ((makes.0, keeps), makes.1)
+
+  one-row : (w : Known) → Large n w →
+      Row_does w (unit_row z now was b g care k row l w) × (row < z.down → (u : ℕ) → u < z.across → From_there u (unit_row z now was b g care k row l w))
+  unfolding unit_row
+  one-row w large = go (ltb row z.down) refl
+    where
+      after : Known
+      after = each (one_unit z now was b g care k row l) z.across w
+      go : (c : Bool) → ltb row z.down ≡ c → Row_does w (cond (ltb row z.down) after w) × (row < z.down → (u : ℕ) → u < z.across → From_there u (cond (ltb row z.down) after w))
+      go true is =
+          let x = all-units w large in
+          (subst (λ c. Row_does w (cond c after w)) (sym is) x.0, λ lt u lu. subst (λ c. From_there u (cond c after w)) (sym is) (x.1 u lu))
+      go false is =
+          ( subst (λ c. Row_does w (cond c after w)) (sym is) (large, λ r x lx out. (refl, refl))
+          , λ lt. absurd (omega (lt, (ltb-eq-false_iff row z.down).0 is)) )
+
+-- ---- a band
+
+rows-more : (p : Plane) (y j : ℕ) → j < long p.low → y + j < p.high → j < rows_of p y
+unfolding rows_of
+rows-more p y j lt under = go (ltb (p.high - y) (long p.low))
+  where
+    go : (c : Bool) → j < cond c (p.high - y) (long p.low)
+    go true = omega (under)
+    go false = lt
+
+pub below-of : (row down lng j high : ℕ) → high ≤ down * lng → row * lng + j < high → row < down
+below-of row down lng j high le lt =
+    elim (let c : (row < down) ⊎ (down ≤ row) = omega in c) [ | inl yes_ ↦ yes_ | inr far ↦ absurd (omega (le, lt, mul-le-mul_right lng far)) ]
+
+abbrev pub Alike : Plane → Plane → Type 0
+Alike p p2 = (p.wide ≡ p2.wide) × (p.high ≡ p2.high) × (p.half ≡ p2.half) × (p.low ≡ p2.low)
+
+-- How a band lies in its frame. If it is of two planes, they are alike.
+pub record Placed (z : Sizes) (b : Band) : Type 0 where
+  pub own : b.p ≡ plane_of z b.k
+  pub first : b.k < 4
+  pub all : b.all ≡ z.across * long b.p.half
+  pub y : b.y ≡ b.row * long b.p.low
+  pub lines : b.lines ≡ 2 * long b.p.low
+  pub wide : b.p.wide ≤ b.all
+  pub high : b.p.high ≤ z.down * long b.p.low
+  pub parts : ((b.two ≡ false) × (long b.p.low ≡ 16)) ⊎ ((b.two ≡ true) × (long b.p.low ≡ 8) × Alike (plane_of z (plane_at b.k 1)) b.p)
+
+mod _ (z : Sizes) (now was : Frame) (b : Band) (g : Guides) (care : ℕ) (at : Placed z b) where
+  -- That part q of the lines holds what is copied.
+  Copies : ℕ → Known → Type 0
+  Copies q w =
+      (line x : ℕ) → line < 2 * long b.p.low → b.y + line < b.p.high → x < b.all → 0 < get now.side.copy ((b.y + line) / long b.p.low * z.across + x / long b.p.half) →
+        Holds w ((q * 16 + line) * b.all + x) (source z was now.side (plane_at b.k q) (b.y + line) x)
+
+  from-part : (q : ℕ) → Alike (plane_of z (plane_at b.k q)) b.p → (row l : ℕ) (all : b.all ≡ z.across * long (plane_of z (plane_at b.k q)).half)
+      (room : (l + long (plane_of z (plane_at b.k q)).low) * b.all ≤ 32 * b.all) (w : Known) (j x : ℕ) → j < long b.p.low → row * long b.p.low + j < b.p.high → x < b.all →
+      0 < get now.side.copy (row * z.across + x / long b.p.half) →
+      (row < z.down → (u : ℕ) → u < z.across → From_there z now was b g care (plane_at b.k q) row l all (32 * b.all) room u w) →
+      Holds w ((l + j) * b.all + x) (source z was now.side (plane_at b.k q) (row * long b.p.low + j) x)
+  unfolding tall
+  from-part q alike row l all room w j x lj under lx copy there =
+      let k = plane_at b.k q in
+      let lng = long b.p.low in
+      let wide = long b.p.half in
+      let lo : long (plane_of z k).low ≡ long b.p.low = ap long alike.3 in
+      let ha : long (plane_of z k).half ≡ long b.p.half = ap long alike.2 in
+      let some : 0 < wide = long-some b.p.half in
+      let u = x / wide in
+      let i = x % wide in
+      let parts : u * wide + i ≡ x = ap (λ m. m + i) (mul_comm u wide) ∙ div-add-mod x wide in
+      let li : i < wide = mod-lt x some in
+      let lu : u < z.across = (div-lt_iff_lt-mul {k = wide} {x = x} {y = z.across} some).1 (subst (λ a. x < a) at.all lx) in
+      let down : row < z.down = below-of row z.down lng j b.p.high at.high under in
+      let few : j < rows_of (plane_of z k) (row * long (plane_of z k).low) = rows-more (plane_of z k) (row * long (plane_of z k).low) j
+            (subst (λ m. j < m) (sym lo) lj) (subst (λ m. row * m + j < (plane_of z k).high) (sym lo) (subst (λ h. row * lng + j < h) (sym alike.1) under)) in
+      let got = there down u lu copy j i few (subst (λ m. i < m) (sym ha) li) in
+      let got2 = subst (λ m. Holds w ((l + j) * b.all + u * m + i) (source z was now.side k (row * long (plane_of z k).low + j) (u * m + i))) ha got in
+      let got3 = subst (λ m. Holds w ((l + j) * b.all + u * wide + i) (source z was now.side k (row * m + j) (u * wide + i))) lo got2 in
+      let got4 = subst (λ m. Holds w m (source z was now.side k (row * lng + j) (u * wide + i))) (let y : (l + j) * b.all + u * wide + i ≡ (l + j) * b.all + (u * wide + i) = omega in y) got3 in
+      subst (λ m. Holds w ((l + j) * b.all + m) (source z was now.side k (row * lng + j) m)) parts got4
+
+  part-does : (q : ℕ) → Alike (plane_of z (plane_at b.k q)) b.p → q * 16 + 2 * long b.p.low ≤ 32 → (w : Known) → Large (32 * b.all) w →
+      let next = unit_rows z now was b g care q w in
+      Large (32 * b.all) next × ((r x : ℕ) → x < b.all → ((q * 16 ≤ r) → (r < q * 16 + 2 * long b.p.low) → ⊥) → Same (r * b.all + x) w next) × Copies q next
+  unfolding unit_rows Copies
+  part-does q alike room w large =
+      let k = plane_at b.k q in
+      let lng = long b.p.low in
+      let lo : long (plane_of z k).low ≡ long b.p.low = ap long alike.3 in
+      let all : b.all ≡ z.across * long (plane_of z k).half = at.all ∙ ap (λ h. z.across * long h) (sym alike.2) in
+      let room1 : (q * 16 + long (plane_of z k).low) * b.all ≤ 32 * b.all = mul-le-mul_right b.all (omega (lo, room)) in
+      let room2 : ((q * 16 + lng) + long (plane_of z k).low) * b.all ≤ 32 * b.all = mul-le-mul_right b.all (omega (lo, room)) in
+      let one = one-row z now was b g care k b.row (q * 16) all (32 * b.all) room1 w large in
+      let w1 = unit_row z now was b g care k b.row (q * 16) w in
+      let two = one-row z now was b g care k (b.row + 1) (q * 16 + lng) all (32 * b.all) room2 w1 one.0.0 in
+      let w2 = unit_row z now was b g care k (b.row + 1) (q * 16 + lng) w1 in
+      ( two.0.0
+      , λ r x lx out. same-both (r * b.all + x) w w1 w2 (one.0.1 r x lx (λ a c. out a (omega (c, lo)))) (two.0.1 r x lx (λ a c. out (omega a) (omega (c, lo))))
+      , λ line x lt under lx copy.
+          let cases : (line < lng) ⊎ (lng ≤ line) = omega in
+          elim cases [
+            | inl first ↦
+                let is : b.y + line ≡ b.row * lng + line = ap (λ y. y + line) at.y in
+                let row : (b.y + line) / lng ≡ b.row = ap (λ y. y / lng) is ∙ (place-back lng b.row line first).0 in
+                let here = from-part q alike b.row (q * 16) all room1 w1 line x first (omega (is, under)) lx (subst (λ r. 0 < get now.side.copy (r * z.across + x / long b.p.half)) row copy) one.1 in
+                holds-as ((q * 16 + line) * b.all + x) (source z was now.side k (b.y + line) x) w1 w2 (two.0.1 (q * 16 + line) x lx (λ a _. absurd (omega (a, first))))
+                  (subst (λ y. Holds w1 ((q * 16 + line) * b.all + x) (source z was now.side k y x)) (sym is) here)
+            | inr past ↦
+                let j = line - lng in
+                let is : b.y + line ≡ (b.row + 1) * lng + j = omega (at.y, past) in
+                let row : (b.y + line) / lng ≡ b.row + 1 = ap (λ y. y / lng) is ∙ (place-back lng (b.row + 1) j (omega (lt, past))).0 in
+                let here = from-part q alike (b.row + 1) (q * 16 + lng) all room2 w2 j x (omega (lt, past)) (omega (is, under)) lx
+                      (subst (λ r. 0 < get now.side.copy (r * z.across + x / long b.p.half)) row copy) two.1 in
+                subst (λ y. Holds w2 ((q * 16 + line) * b.all + x) (source z was now.side k y x)) (sym is)
+                  (subst (λ l. Holds w2 (l * b.all + x) (source z was now.side k ((b.row + 1) * lng + j) x)) (let x : q * 16 + lng + j ≡ q * 16 + line = omega past in x) here)
+            ] )
+
+pub unit-at-is : (v half : ℕ) → unit_at v half ≡ v / long half
+unfolding unit_at long
+unit-at-is v half = go (ltb 0 half)
+  where
+    go : (c : Bool) → cond c (v / 8) (v / 16) ≡ v / cond c 8 16
+    go true = refl
+    go false = refl
+
+-- Whether the unit is copied in which place x of line l is.
+abbrev pub Taken_over : Sizes → Frame → Band → Bool → ℕ → ℕ → Type 0
+Taken_over z now b two l x = 0 < get now.side.copy ((b.row + unit_at (line_of two l) b.p.low) * z.across + unit_at x b.p.half)
+
+abbrev pub Good_known : Sizes → Frame → Frame → Band → Bool → Known → Type 0
+Good_known z now was b two w =
+    Large (32 * b.all) w × ((l x : ℕ) → l < 32 → line_of two l < b.p.high - b.y → x < b.all → Taken_over z now b two l x →
+      Holds w (l * b.all + x) (source z was now.side (plane_at b.k (part_of two l)) (b.y + line_of two l) x))
+
+mod _ (z : Sizes) (now was : Frame) (b : Band) (care : ℕ) (at : Placed z b) where
+  pub copy-as : (line x : ℕ) → 0 < get now.side.copy ((b.row + unit_at line b.p.low) * z.across + unit_at x b.p.half) →
+      0 < get now.side.copy ((b.y + line) / long b.p.low * z.across + x / long b.p.half)
+  copy-as line x copy =
+      let lng = long b.p.low in
+      let row : b.row + unit_at line b.p.low ≡ (b.y + line) / lng =
+            ap (λ m. b.row + m) (unit-at-is line b.p.low) ∙ sym (mul-add-div_right (long-some b.p.low) b.row line) ∙ ap (λ y. (y + line) / lng) (sym at.y) in
+      subst (λ m. 0 < get now.side.copy (m * z.across + x / long b.p.half)) row (subst (λ m. 0 < get now.side.copy ((b.row + unit_at line b.p.low) * z.across + m)) (unit-at-is x b.p.half) copy)
+
+  first-alike : Alike (plane_of z (plane_at b.k 0)) b.p
+  unfolding plane_at
+  first-alike =
+      let is : plane_of z ((b.k + 0) % 4) ≡ b.p = ap (plane_of z) (let x : (b.k + 0) % 4 ≡ b.k = mod-eq_of_lt {n = b.k + 0} {m = 4} (omega at.first) ∙ omega in x) ∙ sym at.own in
+      (ap (λ (p : Plane). p.wide) is, ap (λ (p : Plane). p.high) is, ap (λ (p : Plane). p.half) is, ap (λ (p : Plane). p.low) is)
+
+  -- All lines of the band: what a copied sample stands for, and what it is.
+  pub known-right : Good_known z now was b b.two (known z now was b care)
+  unfolding known Copies line_of part_of unknown
+  known-right =
+      let g = guides z now b in
+      let w0 = unknown (32 * b.all) in
+      let w1 = unit_rows z now was b g care 0 w0 in
+      let w2 = unit_rows z now was b g care 1 w1 in
+      let large : Large (32 * b.all) w0 = (length-replicate (32 * b.all) (pos 0), length-replicate (32 * b.all) 0) in
+      elim at.parts [
+        | inl one ↦
+            let r = part-does z now was b g care at 0 first-alike (omega one.1) w0 large in
+            subst (λ c. Good_known z now was b c (cond c w2 w1)) (sym one.0)
+              (r.0, λ l x lt under lx copy.
+                subst (λ m. Holds w1 (m * b.all + x) (source z was now.side (plane_at b.k 0) (b.y + l) x)) (let y : 0 * 16 + l ≡ l = omega in y)
+                  (r.2 l x (omega (lt, one.1)) (omega under) lx (copy-as l x copy)))
+        | inr two ↦
+            let r = part-does z now was b g care at 0 first-alike (omega two.1) w0 large in
+            let r2 = part-does z now was b g care at 1 two.2 (omega two.1) w1 r.0 in
+            subst (λ c. Good_known z now was b c (cond c w2 w1)) (sym two.0)
+              (r2.0, λ l x lt under lx copy.
+                let cases : (l < 16) ⊎ (16 ≤ l) = omega in
+                elim cases [
+                  | inl low ↦
+                      let line : l % 16 ≡ l = mod-eq_of_lt low in
+                      let part : l / 16 ≡ 0 = div-eq_of_lt low in
+                      let here = r.2 (l % 16) x (omega (line, low, two.1)) (omega under) lx (copy-as (l % 16) x copy) in
+                      let there = holds-as ((0 * 16 + l % 16) * b.all + x) _ w1 w2 (r2.1 (0 * 16 + l % 16) x lx (λ a _. absurd (omega (a, line, low)))) here in
+                      subst (λ q. Holds w2 (l * b.all + x) (source z was now.side (plane_at b.k q) (b.y + l % 16) x)) (sym part)
+                        (subst (λ m. Holds w2 (m * b.all + x) (source z was now.side (plane_at b.k 0) (b.y + l % 16) x)) (let y : 0 * 16 + l % 16 ≡ l = omega line in y) there)
+                  | inr high ↦
+                      let part : l / 16 ≡ 1 = div-eq_of_lt-le {k = 1} 16 omega omega in
+                      let here = r2.2 (l % 16) x (omega (two.1, (let y : l % 16 < 16 = mod-lt l omega in y))) (omega under) lx (copy-as (l % 16) x copy) in
+                      subst (λ q. Holds w2 (l * b.all + x) (source z was now.side (plane_at b.k q) (b.y + l % 16) x)) (sym part)
+                        (subst (λ m. Holds w2 (m * b.all + x) (source z was now.side (plane_at b.k 1) (b.y + l % 16) x)) (let y : 1 * 16 + l % 16 ≡ l = omega (part, div-add-mod l 16) in y) here)
+                  ])
+        ]

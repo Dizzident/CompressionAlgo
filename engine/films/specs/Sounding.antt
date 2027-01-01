@@ -1,0 +1,274 @@
+-- Sound that lies between a film's frames: which piece of it is in a gap, that it lies within the gap, and that a gap comes back whose bytes are taken apart into sound
+-- and all else, wherever the notes say that the sound is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.films.specs use Filling, Looked, Weaving, between, fill, gap, looked, no_piece, plane_of, ends, weave
+from Rattle.films.specs.Heading use notes_to
+from Rattle.films.specs.Own use Right, Righter, bytes_at, end_bytes, ends-own, filled-own, righter-same, righter-then
+from Rattle.films.specs.Remaining use Sound_good, Sound_said, heard_at, is_said, look_at, look_first, next_piece
+from Rattle.films.types use Film, Gaps, Look, Piece
+from Rattle.films.specs use end_of, place_of
+from Rattle.lists.specs use get, listed
+from Rattle.lists.specs.Lemmas use length-listed, past-end
+from Rattle.sides.specs.Loops use each
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The piece of sound in gap t of a film in n bytes.
+unfoldable pub piece_in : Film → ℕ → Sound_said → ℕ → Piece
+piece_in f n u t = (heard_at f n u t (look_at f n u t)).0
+
+abbrev pub Within : ℕ → Piece → Type 0
+Within long p = (p.from ≤ p.to) × (p.to ≤ long)
+
+-- What stands before and behind the sound of the last gap that had some isn't more than that gap.
+abbrev Fair : Look → Type 0
+Fair w = w.before + w.behind ≤ w.long
+
+looked-fair : (long : ℕ) (p : Piece) (w : Look) → Within long p → Fair w → Fair (looked long p w)
+unfolding looked
+looked-fair long p w in_ fair =
+    elim (ltb 0 p.to) as (λ b. cond b p.from w.before + cond b (long - p.to) w.behind ≤ cond b long w.long) [ | true ↦ omega in_ | false ↦ fair ]
+
+step-fair : (f : Film) (n : ℕ) (u : Sound_said) (t : ℕ) → Sound_good f n u → t ≤ length f.order.starts → Fair (look_at f n u t) → Within (gap f t n).1 (piece_in f n u t) × Fair (look_at f n u (suc t))
+unfolding piece_in look_at heard_at no_piece
+step-fair f n u t g le fair = go (w.g.sound && ltb 0 long) refl
+  where
+    w : Look
+    w = look_at f n u t
+    long : ℕ
+    long = (gap f t n).1
+    frames : ℕ
+    frames = length f.order.starts
+    here : Looked
+    here = (record { from = u.before t; to = u.before t + u.long t }, record w { left = w.left - 1; next = next_piece frames (w.left - 1) (u.next t) })
+    away : Looked
+    away = (cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w)
+    Goal : Bool → Bool → Type 0
+    Goal a b = let r = cond {A = Looked} a (cond {A = Looked} b here away) (no_piece, w) in Within long r.0 × Fair (looked long r.0 r.1)
+    none : Within long no_piece
+    none = (omega, omega)
+    same : (b : Bool) → eqb long w.long ≡ b → Within long (cond b (record { from = w.before; to = long - w.behind }) no_piece)
+    same false e = none
+    same true e = let is : long ≡ w.long = (eqb-eq-true_iff long w.long).0 e in (omega (fair, is), omega)
+    go : (a : Bool) → (w.g.sound && ltb 0 long) ≡ a → Goal (w.g.sound && ltb 0 long) (eqb t w.next)
+    go false a = subst (λ c. Goal c (eqb t w.next)) (sym a) (none, looked-fair long no_piece w none fair)
+    go true a = subst (λ c. Goal c (eqb t w.next)) (sym a) (inner (eqb t w.next) refl)
+      where
+        inner : (b : Bool) → eqb t w.next ≡ b → Goal true (eqb t w.next)
+        inner false b =
+            let i : Within long away.0 = subst (λ c. Within long (cond c (record { from = w.before; to = long - w.behind }) no_piece)) refl (same (eqb long w.long) refl) in
+            subst (Goal true) (sym b) (i, looked-fair long away.0 w i fair)
+        inner true b =
+            let h = g.4 t le (ap (λ c. c && eqb t w.next) a ∙ b) in
+            let i : Within long here.0 = (omega, omega h.0) in
+            subst (Goal true) (sym b) (i, looked-fair long here.0 here.1 i fair)
+
+all-fair : (f : Film) (n : ℕ) (u : Sound_said) → Sound_good f n u → (t : ℕ) → t ≤ length f.order.starts + 1 → Fair (look_at f n u t)
+unfolding look_at look_first
+all-fair f n u g zero le = omega
+all-fair f n u g (suc t) le = (step-fair f n u t g (omega le) (all-fair f n u g t (omega le))).1
+
+-- Each piece lies in its gap.
+pub within-gap : (f : Film) (n : ℕ) (u : Sound_said) → Sound_good f n u → (t : ℕ) → t ≤ length f.order.starts → Within (gap f t n).1 (piece_in f n u t)
+within-gap f n u g t le = (step-fair f n u t g le (all-fair f n u g t (omega le))).0
+
+-- A piece changes nothing of what was gathered before it.
+same-gaps : (f : Film) (n : ℕ) (u : Sound_said) (t : ℕ) (w : Look) → (heard_at f n u t w).1.g ≡ w.g
+unfolding heard_at
+same-gaps f n u t w =
+    let long = (gap f t n).1 in
+    let away : Looked = (cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w) in
+    let here : Looked = (record { from = u.before t; to = u.before t + u.long t }, record w { left = w.left - 1; next = next_piece (length f.order.starts) (w.left - 1) (u.next t) }) in
+    either (w.g.sound && ltb 0 long) (λ (r : Looked). r.1.g ≡ w.g) (cond (eqb t w.next) here away) (no_piece, w) (either (eqb t w.next) (λ (r : Looked). r.1.g ≡ w.g) here away refl refl) refl
+  where
+    either : (b : Bool) (P : Looked → Type 0) (x y : Looked) → P x → P y → P (cond b x y)
+    either true P x y p q = p
+    either false P x y p q = q
+
+next-gaps : (f : Film) (n : ℕ) (u : Sound_said) (i : ℕ) →
+    let g = (look_at f n u i).g in
+    let q = piece_in f n u i in
+    (look_at f n u (suc i)).g ≡ record { pieces = g.pieces ++ [ q ]; sound = g.sound; other = g.other + ((gap f i n).1 - (q.to - q.from)); heard = g.heard + (q.to - q.from) }
+unfolding look_at looked piece_in
+next-gaps f n u i =
+    let q = piece_in f n u i in
+    let s = q.to - q.from in
+    ap (λ (g : Gaps). record { pieces = g.pieces ++ [ q ]; sound = g.sound; other = g.other + ((gap f i n).1 - s); heard = g.heard + s }) (same-gaps f n u i (look_at f n u i))
+
+-- The reader's list has these pieces.
+pub listed-pieces : (f : Film) (n : ℕ) (u : Sound_said) (i : ℕ) →
+    let l = (look_at f n u i).g.pieces in (length l ≡ i) × ((t : ℕ) → t < i → get_or l t no_piece ≡ piece_in f n u t)
+unfolding look_at look_first
+listed-pieces f n u zero = (refl, λ t lt. absurd (omega lt))
+listed-pieces f n u (suc i) =
+    let l = (look_at f n u i).g.pieces in
+    let q = piece_in f n u i in
+    let r = listed-pieces f n u i in
+    subst (λ (g : Gaps). (length g.pieces ≡ suc i) × ((t : ℕ) → t < suc i → get_or g.pieces t no_piece ≡ piece_in f n u t)) (sym (next-gaps f n u i))
+      ( omega (length-append l [ q ], r.0)
+      , λ t lt.
+          elim (let c : (t < i) ⊎ (t ≡ i) = omega lt in c) [
+            | inl less ↦ get_or-append l [ q ] no_piece t (omega (less, r.0)) ∙ r.1 t less
+            | inr same ↦ get_or-append_right l [ q ] no_piece t (omega (same, r.0)) ∙ ap (λ j. get_or [ q ] j no_piece) (let e : t - length l ≡ 0 = omega (same, r.0) in e) ∙ ap (piece_in f n u) (sym same)
+            ] )
+
+pub sound-kept : (f : Film) (n : ℕ) (u : Sound_said) (i : ℕ) → (look_at f n u i).g.sound ≡ ltb 0 u.many
+unfolding look_at look_first
+sound-kept f n u zero = refl
+sound-kept f n u (suc i) = ap (λ (g : Gaps). g.sound) (next-gaps f n u i) ∙ sound-kept f n u i
+
+-- ---- a gap's bytes, the sound apart from all else
+
+unfoldable pub quiet_bytes : Film → List ℕ → Sound_said → ℕ → List ℕ
+quiet_bytes f d u t = let g = gap f t (length d) in let q = piece_in f (length d) u t in bytes_at d g.0 q.from ++ bytes_at d (g.0 + q.to) (g.1 - q.to)
+
+unfoldable pub heard_bytes : Film → List ℕ → Sound_said → ℕ → List ℕ
+heard_bytes f d u t = let q = piece_in f (length d) u t in bytes_at d ((gap f t (length d)).0 + q.from) (q.to - q.from)
+
+at-long : (d : List ℕ) (i many : ℕ) → length (bytes_at d i many) ≡ many
+unfolding bytes_at
+at-long d i many = length-listed (λ j. get d (i + j)) many
+
+quiet-long : (f : Film) (d : List ℕ) (u : Sound_said) (t : ℕ) → Within (gap f t (length d)).1 (piece_in f (length d) u t) →
+    length (quiet_bytes f d u t) ≡ (gap f t (length d)).1 - ((piece_in f (length d) u t).to - (piece_in f (length d) u t).from)
+unfolding quiet_bytes
+quiet-long f d u t in_ =
+    let g = gap f t (length d) in
+    let q = piece_in f (length d) u t in
+    omega (length-append (bytes_at d g.0 q.from) (bytes_at d (g.0 + q.to) (g.1 - q.to)), at-long d g.0 q.from, at-long d (g.0 + q.to) (g.1 - q.to), in_)
+
+heard-long : (f : Film) (d : List ℕ) (u : Sound_said) (t : ℕ) → length (heard_bytes f d u t) ≡ (piece_in f (length d) u t).to - (piece_in f (length d) u t).from
+unfolding heard_bytes
+heard-long f d u t = let q = piece_in f (length d) u t in at-long d ((gap f t (length d)).0 + q.from) (q.to - q.from)
+
+-- Together they are as long as the gap.
+pub both-long : (f : Film) (d : List ℕ) (u : Sound_said) → Sound_good f (length d) u → (t : ℕ) → t ≤ length f.order.starts → length (quiet_bytes f d u t) + length (heard_bytes f d u t) ≡ (gap f t (length d)).1
+both-long f d u g t le = let in_ = within-gap f (length d) u g t le in omega (quiet-long f d u t in_, heard-long f d u t, in_)
+
+-- What the reader expects of each of the two.
+pub gathered : (f : Film) (d : List ℕ) (u : Sound_said) → Sound_good f (length d) u → (i : ℕ) → i ≤ length f.order.starts + 1 →
+    let g = (look_at f (length d) u i).g in
+    (g.other ≡ f.spare * (plane_of f.sizes 0).high * length f.order.starts + length (notes_to (quiet_bytes f d u) i)) × (g.heard ≡ length (notes_to (heard_bytes f d u) i))
+unfolding look_at look_first notes_to
+gathered f d u g zero le = (omega, refl)
+gathered f d u g (suc i) le =
+    let n = length d in
+    let r = gathered f d u g i (omega le) in
+    let s = next-gaps f n u i in
+    ( ap (λ (g : Gaps). g.other) s ∙ omega (r.0, length-append (notes_to (quiet_bytes f d u) i) (quiet_bytes f d u i), quiet-long f d u i (within-gap f n u g i (omega le)))
+    , ap (λ (g : Gaps). g.heard) s ∙ omega (r.1, length-append (notes_to (heard_bytes f d u) i) (heard_bytes f d u i), heard-long f d u i) )
+
+-- Where nobody looked for sound there is none.
+pub none-heard : (f : Film) (d : List ℕ) (u : Sound_said) → ltb 0 u.many ≡ false → (i : ℕ) → notes_to (heard_bytes f d u) i ≡ []
+unfolding notes_to heard_bytes bytes_at
+none-heard f d u none zero = refl
+none-heard f d u none (suc i) =
+    let at = (gap f i (length d)).0 in
+    ap (λ l. l ++ heard_bytes f d u i) (none-heard f d u none i) ∙ ap (λ (q : Piece). [] ++ listed (λ j. get d (at + q.from + j)) (q.to - q.from)) (no-piece i) ∙ (unfold no_piece listed in refl)
+  where
+    no-piece : (t : ℕ) → piece_in f (length d) u t ≡ no_piece
+    no-piece t =
+        let w = look_at f (length d) u t in
+        let frames = length f.order.starts in
+        let long = (gap f t (length d)).1 in
+        unfold piece_in heard_at in
+        ap (λ b. (cond {A = Looked} (b && ltb 0 long)
+              (cond (eqb t w.next) (record { from = u.before t; to = u.before t + u.long t }, record w { left = w.left - 1; next = next_piece frames (w.left - 1) (u.next t) })
+                (cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w))
+              (no_piece, w)).0) (sound-kept f (length d) u t ∙ none)
+
+-- ---- a gap comes back
+
+pub between-own : (f : Film) (d : List ℕ) (u : Sound_said) (g : Gaps) (t : ℕ) (tail tail2 out : List ℕ) → get_or g.pieces t no_piece ≡ piece_in f (length d) u t → Within (gap f t (length d)).1 (piece_in f (length d) u t) → length out ≡ length d →
+    (o : List ℕ) × (between f g (length d) t ((quiet_bytes f d u t ++ tail, heard_bytes f d u t ++ tail2), out) ≡ ((tail, tail2), o)) × Righter d out o
+      × ((i : ℕ) → i < (gap f t (length d)).1 → Right d o ((gap f t (length d)).0 + i))
+unfolding between quiet_bytes heard_bytes
+between-own f d u g t tail tail2 out is in_ long =
+    let w = gap f t (length d) in
+    let q = piece_in f (length d) u t in
+    let first = bytes_at d w.0 q.from in
+    let last = bytes_at d (w.0 + q.to) (w.1 - q.to) in
+    let sound = bytes_at d (w.0 + q.from) (q.to - q.from) in
+    let a = filled-own d w.0 q.from (last ++ tail) out long in
+    let b = filled-own d (w.0 + q.from) (q.to - q.from) tail2 a.0 (a.2.0 ∙ long) in
+    let c = filled-own d (w.0 + q.to) (w.1 - q.to) tail b.0 (b.2.0 ∙ a.2.0 ∙ long) in
+    let with_c : Filling → Weaving = λ c. ((c.0, tail2), c.1) in
+    let with_b : Filling → Weaving = λ b. let c = fill (w.0 + q.to) (w.1 - q.to) (last ++ tail, b.1) in ((c.0, b.0), c.1) in
+    let with_a : Filling → Weaving = λ a. let b = fill (w.0 + q.from) (q.to - q.from) (sound ++ tail2, a.1) in let c = fill (w.0 + q.to) (w.1 - q.to) (a.0, b.1) in ((c.0, b.0), c.1) in
+    let filled : Piece → Weaving = λ q.
+          let a = fill w.0 q.from ((first ++ last) ++ tail, out) in
+          let b = fill (w.0 + q.from) (q.to - q.from) (sound ++ tail2, a.1) in
+          let c = fill (w.0 + q.to) (w.1 - q.to) (a.0, b.1) in ((c.0, b.0), c.1) in
+    ( c.0, ap filled is ∙ ap (λ l. with_a (fill w.0 q.from (l, out))) (append_assoc first last tail) ∙ ap with_a a.1 ∙ ap with_b b.1 ∙ ap with_c c.1
+    , righter-then d out b.0 c.0 (righter-then d out a.0 b.0 a.2 b.2) c.2
+    , λ i lt.
+        elim (let e : (i < q.from) ⊎ (q.from ≤ i) = omega in e) [
+          | inl less ↦ c.2.1 (w.0 + i) (b.2.1 (w.0 + i) (a.3 i less))
+          | inr more ↦
+              elim (let e : (i < q.to) ⊎ (q.to ≤ i) = omega in e) [
+                | inl inside ↦ c.2.1 (w.0 + i) (subst (Right d b.0) (let e : w.0 + q.from + (i - q.from) ≡ w.0 + i = omega more in e) (b.3 (i - q.from) (omega (inside, more))))
+                | inr behind ↦ subst (Right d c.0) (let e : w.0 + q.to + (i - q.to) ≡ w.0 + i = omega behind in e) (c.3 (i - q.to) (omega (lt, behind)))
+                ]
+          ] )
+
+-- A gap, and then the ends of the rows of the frame behind it.
+unfoldable pub quiet_frame : Film → List ℕ → Sound_said → ℕ → List ℕ
+quiet_frame f d u t = quiet_bytes f d u t ++ notes_to (end_bytes f d t) (plane_of f.sizes 0).high
+
+pub weave-own : (f : Film) (d : List ℕ) (u : Sound_said) (g : Gaps) (t : ℕ) (tail tail2 out : List ℕ) → get_or g.pieces t no_piece ≡ piece_in f (length d) u t → Within (gap f t (length d)).1 (piece_in f (length d) u t) → length out ≡ length d →
+    (o : List ℕ) × (weave f g (length d) t ((quiet_frame f d u t ++ tail, heard_bytes f d u t ++ tail2), out) ≡ ((tail, tail2), o)) × Righter d out o
+      × ((i : ℕ) → i < (gap f t (length d)).1 → Right d o ((gap f t (length d)).0 + i))
+      × ((y j : ℕ) → y < (plane_of f.sizes 0).high → j < f.spare → Right d o (get f.order.starts t + end_of (place_of f.places 0) f.spare y + j))
+unfolding weave quiet_frame
+weave-own f d u g t tail tail2 out is in_ long =
+    let e = notes_to (end_bytes f d t) (plane_of f.sizes 0).high in
+    let sound = heard_bytes f d u t in
+    let a = between-own f d u g t (e ++ tail) tail2 out is in_ long in
+    let b = ends-own f d t tail a.0 (a.2.0 ∙ long) in
+    ( b.0
+    , ap (λ l. weave f g (length d) t ((l, sound ++ tail2), out)) (append_assoc (quiet_bytes f d u t) e tail) ∙ ap (λ (r : Weaving). let e = ends f t (r.0.0, r.1) in ((e.0, r.0.1), e.1)) a.1 ∙ ap (λ (e : Filling). ((e.0, tail2), e.1)) b.1
+    , righter-then d out a.0 b.0 a.2 b.2, λ i lt. b.2.1 _ (a.3 i lt), b.3 )
+
+-- Steps that each take their own bytes from two lists: all of them take all, and what one put right stays so.
+pub steps-both : {S : Type 0} (d : List ℕ) (join : List ℕ → List ℕ → List ℕ → S) (f : ℕ → S → S) (note more : ℕ → List ℕ) (Here : ℕ → ℕ → Type 0) (m : ℕ) →
+    ((i : ℕ) (tail tail2 out : List ℕ) → i < m → length out ≡ length d → (o : List ℕ) × (f i (join (note i ++ tail) (more i ++ tail2) out) ≡ join tail tail2 o) × Righter d out o × ((j : ℕ) → Here i j → Right d o j)) →
+    (tail tail2 out : List ℕ) → length out ≡ length d →
+    (o : List ℕ) × (each f m (join (notes_to note m ++ tail) (notes_to more m ++ tail2) out) ≡ join tail tail2 o) × Righter d out o × ((i j : ℕ) → i < m → Here i j → Right d o j)
+unfolding each notes_to
+steps-both d join f note more Here zero step tail tail2 out long = (out, refl, righter-same d out, λ i j lt. absurd (omega lt))
+steps-both d join f note more Here (suc m) step tail tail2 out long =
+    let r = steps-both d join f note more Here m (λ i tail tail2 out lt long. step i tail tail2 out (omega lt) long) (note m ++ tail) (more m ++ tail2) out long in
+    let s = step m tail tail2 r.0 omega (r.2.0 ∙ long) in
+    ( s.0
+    , ap (λ l. each f (suc m) (join l ((notes_to more m ++ more m) ++ tail2) out)) (append_assoc (notes_to note m) (note m) tail) ∙ ap (λ l. each f (suc m) (join (notes_to note m ++ (note m ++ tail)) l out)) (append_assoc (notes_to more m) (more m) tail2)
+        ∙ ap (f m) r.1 ∙ s.1
+    , righter-then d out r.0 s.0 r.2 s.2, λ i j lt here. elim (let c : (i < m) ⊎ (i ≡ m) = omega lt in c) [ | inl less ↦ s.2.1 j (r.3 i j less here) | inr same ↦ s.3 j (subst (λ i. Here i j) same here) ] )
+
+-- ---- where nothing is said of a gap
+
+pub not-said : (f : Film) (n : ℕ) (u : Sound_said) (t : ℕ) → eqb t (look_at f n u t).next ≡ false → is_said f n u t ≡ false
+not-said f n u t e =
+    let w = look_at f n u t in
+    either (w.g.sound && ltb 0 (gap f t n).1) (eqb t w.next) e
+  where
+    either : (a b : Bool) → b ≡ false → (a && b) ≡ false
+    either true b e = e
+    either false b e = refl
+
+pub left-kept : (f : Film) (n : ℕ) (u : Sound_said) (t : ℕ) → eqb t (look_at f n u t).next ≡ false → (look_at f n u (suc t)).left ≡ (look_at f n u t).left
+unfolding look_at heard_at looked
+left-kept f n u t e =
+    let w = look_at f n u t in
+    let long = (gap f t n).1 in
+    let away : Looked = (cond (eqb long w.long) (record { from = w.before; to = long - w.behind }) no_piece, w) in
+    let here : Looked = (record { from = u.before t; to = u.before t + u.long t }, record w { left = w.left - 1; next = next_piece (length f.order.starts) (w.left - 1) (u.next t) }) in
+    ap (λ b. (cond {A = Looked} (w.g.sound && ltb 0 long) (cond b here away) (no_piece, w)).1.left) e ∙ either (w.g.sound && ltb 0 long) away.0 w
+  where
+    either : (a : Bool) (q : Piece) (w : Look) → (cond {A = Looked} a (q, w) (no_piece, w)).1.left ≡ w.left
+    either true q w = refl
+    either false q w = refl

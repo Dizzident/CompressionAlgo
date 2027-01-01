@@ -66,11 +66,10 @@ static int64_t fl_takes(const uint8_t *p, int64_t have, int64_t w, int pix, int 
     }
     if (w && pix > 1) {                                   // or with a number for each pixel, if few differ
         enum { H = 13, MOST = 1 << (H - 1) };
-        static __thread uint64_t set[1 << H];
-        static __thread uint16_t id[1 << H];
+        OWN(uint64_t, set, 1 << H); OWN(uint16_t, id, 1 << H);
         const int64_t count = piece / pix;
         int D = 0;
-        memset(id, 0, sizeof id);
+        memset(id, 0, (1 << H) * sizeof *id);
         for (int64_t k = 0, to = 0; k < pieces && D < MOST; k++) {
             const uint8_t *const from = p + (pieces > 1 ? (have - piece) / (pieces - 1) * k / pix * pix : 0);
             for (int64_t i = 0; i < count && D < MOST; i++, to += 2) {

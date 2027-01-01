@@ -340,7 +340,7 @@ static int bz_open(BzWork *w, const uint8_t *in, int64_t n, int64_t bit, BzBlock
     k->n = bz_lengthen(w->run, many, NULL, &sum);
     if (k->n < 1 || sum != k->sum) return 0;
     // The row is found by sorting; which one of those that are the same, only by the block. So it is packed once with the tie to look, and compared
-    static __thread uint8_t len[BZ_TABLES][BZ_SYMS], pick[BZ_SPANS];
+    static __thread uint8_t len[BZ_TABLES][BZ_SYMS]; OWN(uint8_t, pick, BZ_SPANS);
     const int tables = w->tables, spans = w->spans;
     memcpy(len, w->len, sizeof len); memcpy(pick, w->pick, (size_t)spans);
     int own = 0, ties = 0;

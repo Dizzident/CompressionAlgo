@@ -1,0 +1,63 @@
+#![targets("x86_64-linux")]
+
+//! The usual allocator keeps large blocks that were freed for later ones, up to 880 MiB of them, and they count as memory of the program. A block of an archive says how much memory restoring it
+//! takes, so the programs here give such blocks back whenever 4 MiB of them were freed. That this keeps the memory below what the block says is measured, and not proved.
+
+#![total]
+
+use std::alloc::{AllocError, Allocator, Heap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Smaller blocks come from the heap's own segments, which are used again.
+const LARGE: usize = 262144;
+
+/// So much may be freed before it is given back.
+const KEPT: usize = 4194304;
+
+/// `Heap`, and how many bytes of large blocks were freed since it last gave them back.
+pub struct Frugal(Heap, AtomicUsize);
+
+impl Frugal {
+    pub const fn new() -> Frugal {
+        Frugal(Heap, AtomicUsize::new(0))
+    }
+
+    fn inner(&self) -> &Heap {
+        &self.0
+    }
+
+    fn freed(&self, size: usize) {
+        if size < LARGE {
+            return;
+        }
+        let before = self.1.fetch_add(size, Ordering::Relaxed);
+        if size >= KEPT || before >= KEPT - size {
+            self.1.store(0, Ordering::Relaxed);
+            heap::release_kept();
+        }
+    }
+}
+
+unsafe impl Allocator for Frugal {
+    ghost heap = { λ _. specs.the_heap };
+    ghost Extra = { specs.Rest };
+
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        self.inner().allocate(size, align)
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { self.inner().deallocate(block, size, align) };
+        self.freed(size);
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        self.inner().allocate_zeroed(size, align)
+    }
+
+    unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let grown = unsafe { self.inner().reallocate(block, size, new_size, align) };
+        self.freed(size);
+        grown
+    }
+}

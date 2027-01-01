@@ -1,0 +1,238 @@
+-- LZW packed by a habit and by notes. Each function does what the code does, step for step, and what isn't there counts as 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.lists.specs use get
+from Rattle.lzw.specs use code, ended, pack
+from Rattle.lzw.types use Blocks, noted-Note as Note, noted-Noted as Noted, noted-Runs as Runs, noted-Table as Table, noted-Walk as Walk
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ---- strings
+
+abbrev pub key : ℕ → ℕ → ℕ → ℕ
+key age prefix symbol = age % 4096 * 1048576 + prefix % 4096 * 256 + symbol
+
+abbrev pub placed : ℕ → List ℕ → ℕ → ℕ → ℕ
+placed zero keys key h = h
+placed (suc f) keys key h = cond (not (eqb (get keys h / 1048576) (key / 1048576)) || eqb (get keys h) key) h (placed f keys key ((h + 1) % 16384))
+
+abbrev pub place : List ℕ → ℕ → ℕ
+place keys key = placed (length keys) keys key (key % 1048576 * 2654435761 % 4294967296 / 262144)
+
+abbrev pub forget : Table → Table
+forget t = record { keys = cond (eqb (t.age % 4095) 0) (replicate 16384 0) t.keys; codes = t.codes; lengths = t.lengths; age = t.age % 4095 + 1 }
+
+abbrev pub looked : ℕ → Table → List ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+looked zero t rest most c l = (c, l)
+looked (suc f) t rest most c l =
+    let k = key t.age c (get rest l) in
+    let h = place t.keys k in cond (leb most l || leb (length rest) l) (c, l) (cond (not (eqb (get t.keys h) k)) (c, l) (looked f t rest most (get t.codes h) (l + 1)))
+
+abbrev pub longest : Table → List ℕ → ℕ → ℕ × ℕ
+longest t rest most = looked (length rest) t rest most (get rest 0) 1
+
+abbrev pub enter : Table → ℕ → ℕ → ℕ → ℕ → Bool → Table
+enter t c symbol next l newest =
+    let k = key t.age c symbol in
+    let h = place t.keys k in
+    let new = newest || not (eqb (get t.keys h) k) in
+    record { keys = cond new (set t.keys h k) t.keys; codes = cond new (set t.codes h (next % 65536)) t.codes; lengths = set t.lengths next ((l % 65536 + 1) % 65536); age = t.age }
+
+-- ---- runs of one symbol
+
+abbrev pub run_end : List ℕ → ℕ → ℕ → ℕ
+run_end [] v at = at
+run_end (x ∷ l) v at = cond (eqb x v) (run_end l v ((at + 1) % 2 ^ 64)) at
+
+abbrev pub needed : ℕ → ℕ → ℕ → ℕ → ℕ
+needed zero k all n = k
+needed (suc f) k all n = cond (leb n all) k (needed f ((k + 1) % 2 ^ 64) ((all + (k + 1) % 2 ^ 64) % 2 ^ 64) n)
+
+-- The same for any run, whose loop is shut: it is long.
+unfoldable pub codes_for : ℕ → ℕ
+codes_for n = needed 65536 1 1 n
+
+abbrev pub run : Runs → List ℕ → ℕ → Runs
+run r text at = cond (eqb at r.end) (record { start = at; end = run_end (drop at text) (get text at) at; longest = r.longest; symbol = r.symbol; first = false; plain = false }) r
+
+abbrev pub ways : Runs → Bool → Bool → ℕ → Runs
+ways r first plain longest = record { start = r.start; end = r.end; longest = longest; symbol = r.symbol; first = first; plain = plain }
+
+abbrev pub known : Runs → List ℕ → ℕ → Bool
+known r text at = ltb 1 r.longest && eqb (get text at) r.symbol
+
+abbrev pub worth : Runs → List ℕ → ℕ → Bool → Bool
+worth r text at skipped = let n = r.end - at in not skipped && ltb ((codes_for n + 1) % 2 ^ 64) (cond (known r text at) ((n - 1) / r.longest + 1) n)
+
+abbrev pub judged : Runs → List ℕ → ℕ → ℕ → Bool → ℕ → Bool → Runs × Bool
+judged r text at codes skipped few usual =
+    let begins = eqb at r.start in
+    cond (eqb codes 0) (ways r begins (not begins) 0, usual)
+      (cond (not skipped && leb few codes && (begins || r.plain)) (r, true)
+        (cond (not begins || ltb (r.end - at) 2) (r, usual) (ways r r.first (not (known r text at)) r.longest, worth r text at skipped)))
+
+abbrev pub seen : Runs → List ℕ → ℕ → ℕ → Bool → ℕ → Bool → Runs × Bool
+seen r text at codes skipped few usual = judged (run r text at) text at codes skipped few usual
+
+abbrev pub limit : Runs → List ℕ → ℕ → ℕ → ℕ
+limit r text at habit =
+    cond (ltb habit 2) (length text)
+      (cond (eqb habit 2) 1
+        (cond r.first (r.end - at) (cond (r.plain || not (eqb (get text at) r.symbol) || eqb r.longest 0) 1 (cond (ltb r.longest (r.end - at)) r.longest (r.end - at)))))
+
+-- ---- a step
+
+abbrev pub settle : Blocks → Blocks
+settle b = cond (eqb b.room 1) (record { out = set b.out (length b.out - b.block) (b.block - 1); block = b.block; room = 0; waiting = b.waiting; count = b.count }) b
+
+abbrev pub send : Blocks → ℕ → ℕ → Bool → Blocks
+send b c n loose = cond loose (settle (code b c n)) (code b c n)
+
+abbrev pub silent : Note
+silent = record { gap = 0; what = 65535; code = 0 }
+
+abbrev pub due : List Note → ℕ → ℕ → Note
+due notes k since = cond (ltb k (length notes) && eqb (get_or notes k silent).gap since) (get_or notes k silent) silent
+
+abbrev pub another : Walk → ℕ → ℕ → ℕ × ℕ
+another w c clear =
+    cond (ltb c clear) (c, 1)
+      (cond (ltb c (clear + 2) || ltb w.next c || (eqb c w.next && eqb w.old 65535) || ltb 4095 c) (c, 0) (c, cond (eqb c w.next) (get w.table.lengths w.old + 1) (get w.table.lengths c)))
+
+abbrev pub string : Walk → List ℕ → Note → ℕ → ℕ → ℕ × ℕ
+string w text n habit clear =
+    let rest = drop w.at text in
+    let r = longest w.table rest (limit w.runs text w.at habit) in cond (eqb n.what 1) (another w n.code clear) (cond (eqb n.what 65535) r (longest w.table rest (r.1 - (n.what - 1))))
+
+abbrev pub learned : Runs → ℕ → Runs
+learned r symbol = cond r.first (record { start = r.start; end = r.end; longest = (r.longest + 1) % 2 ^ 64; symbol = symbol; first = r.first; plain = r.plain }) r
+
+abbrev pub took : Walk → List ℕ → ℕ → ℕ → Bool → Bool → Walk
+took w text c l newest noted =
+    let at = (w.at + l) % 2 ^ 64 in
+    record {
+      to = w.to;
+      table = cond (ltb at (length text) && ltb w.next 4096) (enter w.table c (get text at) w.next l newest) w.table;
+      runs = learned w.runs (get text w.at);
+      at = at;
+      next = cond (leb w.next 4096) (w.next + 1) w.next;
+      width = cond (leb w.next 4096 && (ltb w.width 12 && eqb w.next (2 ^ w.width))) (w.width + 1) w.width;
+      old = c;
+      codes = (w.codes + 1) % 2 ^ 64;
+      since = cond noted 0 ((w.since + 1) % 2 ^ 64);
+      note = cond noted ((w.note + 1) % 2 ^ 64) w.note;
+      skipped = w.skipped;
+      fine = w.fine
+    }
+
+abbrev pub widen : Walk → Walk
+widen w =
+    record {
+      to = w.to;
+      table = w.table;
+      runs = w.runs;
+      at = w.at;
+      next = cond (leb w.next 4096) (w.next + 1) w.next;
+      width = cond (leb w.next 4096 && (ltb w.width 12 && eqb w.next (2 ^ w.width))) (w.width + 1) w.width;
+      old = w.old;
+      codes = w.codes;
+      since = w.since;
+      note = w.note;
+      skipped = w.skipped;
+      fine = w.fine
+    }
+
+abbrev pub afresh : Walk → ℕ → Bool → Walk
+afresh w bits loose =
+    record {
+      to = send w.to (2 ^ bits) w.width loose;
+      table = forget w.table;
+      runs = w.runs;
+      at = w.at;
+      next = 2 ^ bits + 2;
+      width = bits + 1;
+      old = 65535;
+      codes = 0;
+      since = w.since;
+      note = w.note;
+      skipped = false;
+      fine = w.fine
+    }
+
+abbrev pub with_runs : Walk → Runs → Walk
+with_runs w r = record { to = w.to; table = w.table; runs = r; at = w.at; next = w.next; width = w.width; old = w.old; codes = w.codes; since = w.since; note = w.note; skipped = w.skipped; fine = w.fine }
+
+abbrev pub usual : Walk → ℕ → Bool
+usual w every = ltb 0 every && eqb w.codes every && not w.skipped
+
+abbrev pub foretold : Walk → List ℕ → ℕ → ℕ → ℕ → Walk × Bool
+foretold w text bits every habit =
+    let r = seen w.runs text w.at w.codes w.skipped (cond (ltb bits 3) 9 (2 ^ bits - 2)) (usual w every) in
+    cond (leb (length text) w.at) (w, false) (cond (not (eqb habit 3)) (w, usual w every) (with_runs w r.0, r.1))
+
+abbrev pub bad : Walk → Walk
+bad w = record { to = w.to; table = w.table; runs = w.runs; at = w.at; next = w.next; width = w.width; old = w.old; codes = w.codes; since = w.since; note = w.note; skipped = w.skipped; fine = false }
+
+abbrev pub sent : Walk → ℕ → Bool → Walk
+sent w c loose =
+    record { to = send w.to c w.width loose; table = w.table; runs = w.runs; at = w.at; next = w.next; width = w.width; old = w.old; codes = w.codes; since = w.since; note = w.note; skipped = w.skipped; fine = w.fine }
+
+abbrev pub next : Walk → List ℕ → ℕ → Note → Noted → Walk × Bool
+next w text bits n by =
+    let s = string w text n by.habit (2 ^ bits) in
+    cond (leb (length text) w.at) (w, false)
+      (cond (eqb s.1 0 || ltb (length text - w.at) s.1) (bad w, false) (took (sent w s.0 by.loose) text s.0 s.1 (eqb by.habit 1) (not (eqb n.what 65535)), true))
+
+-- A note on fresh starts is used up. If one was foretold, it is left out.
+abbrev pub heeded : Walk → Bool → Walk
+heeded w skipped =
+    record { to = w.to; table = w.table; runs = w.runs; at = w.at; next = w.next; width = w.width; old = w.old; codes = w.codes; since = 0; note = (w.note + 1) % 2 ^ 64; skipped = skipped; fine = w.fine }
+
+abbrev pub step : Walk → List ℕ → ℕ → ℕ → Noted → Walk × Bool
+step w text bits every by =
+    let n = due by.notes w.note w.since in
+    let r = foretold w text bits every by.habit in
+    cond (eqb n.what 0) (cond r.1 (heeded r.0 true, true) (afresh (heeded r.0 r.0.skipped) bits by.loose, true)) (cond r.1 (afresh r.0 bits by.loose, true) (next r.0 text bits n by))
+
+-- ---- all of them
+
+abbrev pub steps : ℕ → Walk → List ℕ → ℕ → ℕ → Noted → ℕ → Walk
+steps zero w text bits every by most = bad w
+steps (suc f) w text bits every by most = cond (ltb most (length w.to.out)) (bad w) (let r = step w text bits every by in cond r.1 (steps f r.0 text bits every by most) r.0)
+
+-- With more steps than any stream has.
+unfoldable pub walked : Walk → List ℕ → ℕ → ℕ → Noted → ℕ → Walk
+walked w text bits every by most = steps 1099511627776 w text bits every by most
+
+abbrev pub start : ℕ → ℕ → Bool → Walk
+start bits size loose =
+    record {
+      to = send (record { out = []; block = size; room = 0; waiting = 0; count = 0 }) (2 ^ bits) (bits + 1) loose;
+      table = record { keys = replicate 16384 0; codes = replicate 16384 0; lengths = replicate 4097 1; age = 1 };
+      runs = record { start = 0; end = 0; longest = 0; symbol = 256; first = false; plain = false };
+      at = 0;
+      next = 2 ^ bits + 2;
+      width = bits + 1;
+      old = 65535;
+      codes = 0;
+      since = 0;
+      note = 0;
+      skipped = false;
+      fine = true
+    }
+
+abbrev pub size_of : ℕ → Bool → ℕ
+size_of block loose = cond loose (cond (ltb block 255) (block + 1) 255) block
+
+abbrev pub finish : Walk → ℕ → Bool → Noted → ℕ → Option (List ℕ)
+finish w bits spare by most = cond (not w.fine || ltb w.note (length by.notes)) None (ended (send w.to (2 ^ bits + 1) w.width by.loose) spare most)
+
+abbrev pub by_notes : List ℕ → ℕ → ℕ → ℕ → Bool → Noted → ℕ → Option (List ℕ)
+by_notes text bits every block spare by most = finish (walked (start bits (size_of block by.loose) by.loose) text bits every by most) bits spare by most
+
+abbrev pub packed : List ℕ → ℕ → ℕ → ℕ → Bool → Option Noted → ℕ → Option (List ℕ)
+packed text bits every block spare None most = pack text bits every block spare most
+packed text bits every block spare (Some by) most = by_notes text bits every block spare by most

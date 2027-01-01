@@ -1,0 +1,105 @@
+-- Steps that read words and change states, from their end to their beginning: whatever states and words are behind some steps, there are states and words before
+-- them that lead there.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.lists.specs use get
+from Rattle.sides.specs.Loops use each
+from Rattle.strips.specs use next_word
+from Rattle.strips.types use Words
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop, drop-drop, drop_left, get_or-append, get_or-append_right, get_or-drop, length, length-append, length-drop
+from std.Bool use cond
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- That l is what d has from place `at` on.
+abbrev pub Left : List ℕ → ℕ → List ℕ → Type 0
+Left d at l = (at ≤ length d) × (drop at d ≡ l)
+
+pub left-first : (d : List ℕ) → Left d 0 d
+left-first d = (omega, refl)
+
+pub left-after : (d : List ℕ) (at : ℕ) (m t : List ℕ) → Left d at (m ++ t) → Left d (at + length m) t
+left-after d at m t h =
+    let long : length m + length t ≡ length d - at = sym (length-append m t) ∙ ap length (sym h.1) ∙ length-drop at d in
+    (omega (long, h.0), sym (drop-drop (length m) at d) ∙ ap (drop (length m)) h.1 ∙ drop_left m t)
+
+pub left-end : (d : List ℕ) (at : ℕ) → Left d at [] → at ≡ length d
+left-end d at h = let none : 0 ≡ length d - at = ap length (sym h.1) ∙ length-drop at d in omega (none, h.0)
+
+-- Two bytes of a word.
+abbrev pub two : ℕ → List ℕ
+two v = [ v % 256, v / 256 ]
+
+pub word-back : (d : List ℕ) (at v : ℕ) (t : List ℕ) → v < 65536 → Left d at (two v ++ t) → next_word d at ≡ (v, at + 2)
+unfolding next_word
+word-back d at v t few h =
+    let long : suc (suc (length t)) ≡ length d - at = ap length (sym h.1) ∙ length-drop at d in
+    let first : get d at ≡ v % 256 = ap (get d) (let x : at ≡ at + 0 = omega in x) ∙ sym (get_or-drop at d 0 0) ∙ ap (λ l. get l 0) h.1 in
+    let second : get d (at + 1) ≡ v / 256 = sym (get_or-drop at d 1 0) ∙ ap (λ l. get l 1) h.1 in
+    ap (λ c. cond c (0, length d + 1) (get d at + get d (at + 1) * 256, cond (leb (at + 2) (length d)) (at + 2) (length d + 1))) ((leb-eq-false_iff (length d) at).1 (omega long))
+      ∙ ap (λ c. (get d at + get d (at + 1) * 256, cond c (at + 2) (length d + 1))) ((leb-eq-true_iff (at + 2) (length d)).1 (omega long))
+      ∙ ap (λ a. (a + get d (at + 1) * 256, at + 2)) first ∙ ap (λ b. (v % 256 + b * 256, at + 2)) second ∙ ap (λ v. (v, at + 2)) omega
+
+-- ---- steps
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = (i : ℕ) → i < length l → get l i < 256
+
+-- From a, which has some of the states that Q names, f leads to b, for any states behind it that R names and whatever words follow: with at most n bytes of words.
+pub record Runs {S T : Type 0} (n : ℕ) (f : List ℕ → S → T) (a : Words → S) (b : Words → T) (Q R : List ℕ → Type 0) : Type 0 where
+  pub go : (s2 t : List ℕ) → R s2 → (s : List ℕ) × (m : List ℕ) × Q s × (length m ≤ n) × Bytes m
+      × ((d : List ℕ) (at : ℕ) → Left d at (m ++ t) → f d (a (record { states = s; at = at })) ≡ b (record { states = s2; at = at + length m }))
+
+pub runs-none : {S T : Type 0} {n : ℕ} {f : List ℕ → S → T} {a : Words → S} {b : Words → T} {Q R : List ℕ → Type 0} → ((s : List ℕ) → R s → Q s) →
+    ((d : List ℕ) (w : Words) → f d (a w) ≡ b w) → Runs n f a b Q R
+runs-none {b} so same = record {
+  go = λ s2 t r.
+    (s2, [], so s2 r, omega, λ i lt. absurd (omega lt), λ d at h.
+      same d (record { states = s2; at = at }) ∙ ap (λ at. b (record { states = s2; at = at })) (let x : at ≡ at + 0 = omega in x));
+}
+
+bytes-both : (a b : List ℕ) → Bytes a → Bytes b → Bytes (a ++ b)
+bytes-both a b ha hb i lt =
+    let cases : (i < length a) ⊎ (length a ≤ i) = omega in
+    elim cases [
+      | inl less ↦ subst (λ v. v < 256) (sym (get_or-append a b 0 i less)) (ha i less)
+      | inr over ↦ subst (λ v. v < 256) (sym (get_or-append_right a b 0 i over)) (hb (i - length a) (omega (lt, length-append a b, over)))
+      ]
+
+pub runs-then : {S T U : Type 0} (m n : ℕ) {f : List ℕ → S → T} {g : List ℕ → T → U} {a : Words → S} {b : Words → T} {c : Words → U} {Q R P : List ℕ → Type 0} →
+    Runs m f a b Q R → Runs n g b c R P → Runs (m + n) (λ d s. g d (f d s)) a c Q P
+runs-then m n {f} {g} {a} {b} {c} hf hg = record {
+  go = λ s2 t p.
+    let y = hg.go s2 t p in
+    let x = hf.go y.0 (y.1 ++ t) y.2 in
+    ( x.0, x.1 ++ y.1, x.2, omega (length-append x.1 y.1, x.3, y.3), bytes-both x.1 y.1 x.4 y.4
+    , λ d at h.
+        let h2 : Left d at (x.1 ++ (y.1 ++ t)) = (h.0, h.1 ∙ append_assoc x.1 y.1 t) in
+        ap (g d) (x.5 d at h2) ∙ y.5 d (at + length x.1) (left-after d at x.1 (y.1 ++ t) h2)
+          ∙ ap (λ at. c (record { states = s2; at = at })) (let x : at + length x.1 + length y.1 ≡ at + length (x.1 ++ y.1) = omega (length-append x.1 y.1) in x) );
+}
+
+pub runs-more : {S T : Type 0} (m n : ℕ) {f : List ℕ → S → T} {a : Words → S} {b : Words → T} {Q R : List ℕ → Type 0} → m ≤ n → Runs m f a b Q R → Runs n f a b Q R
+runs-more m n le h = record { go = λ s2 t r. let x = h.go s2 t r in (x.0, x.1, x.2, omega (le, x.3), x.4, x.5) }
+
+pub runs-as : {S T : Type 0} {n : ℕ} {f : List ℕ → S → T} {a : Words → S} {b : Words → T} {Q R Q2 R2 : List ℕ → Type 0} → ((s : List ℕ) → Q s → Q2 s) →
+    ((s : List ℕ) → R2 s → R s) → Runs n f a b Q R → Runs n f a b Q2 R2
+runs-as so back h = record { go = λ s2 t r. let x = h.go s2 t (back s2 r) in (x.0, x.1, so x.0 x.2, x.3, x.4, x.5) }
+
+-- Something else that is there all the time.
+pub runs-beside : {S T U : Type 0} {n : ℕ} {f : List ℕ → S → T} {a : Words → S} {b : Words → T} {Q R : List ℕ → Type 0} (u : U) → Runs n f a b Q R →
+    Runs {S = S × U} {T = T × U} n (λ d x. (f d x.0, x.1)) (λ w. (a w, u)) (λ w. (b w, u)) Q R
+runs-beside u h = record { go = λ s2 t r. let x = h.go s2 t r in (x.0, x.1, x.2, x.3, x.4, λ d at l. ap (λ t. (t, u)) (x.5 d at l)) }
+
+-- Loops whose steps each lead to something of which P holds.
+pub ran-loop : {S X : Type 0} (n k : ℕ) (f : List ℕ → ℕ → S → S) (join : X → Words → S) (Q : ℕ → List ℕ → Type 0) (P : ℕ → X → Type 0) →
+    ((i : ℕ) → i < k → (x : X) → P i x → (y : X) × P (suc i) y × Runs n (λ d. f d i) (join x) (join y) (Q i) (Q (suc i))) → (x : X) → P 0 x →
+    (y : X) × P k y × Runs (k * n) (λ d. each (f d) k) (join x) (join y) (Q 0) (Q k)
+unfolding each
+ran-loop n zero f join Q P h x p = (x, p, runs-none (λ s q. q) (λ d w. refl))
+ran-loop n (suc k) f join Q P h x p =
+    let a = ran-loop n k f join Q P (λ i lt. h i (omega lt)) x p in
+    let b = h k omega a.0 a.1 in
+    (b.0, b.1, runs-more (k * n + n) (suc k * n) omega (runs-then (k * n) n a.2 b.2))

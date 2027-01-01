@@ -4,12 +4,14 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.choices.specs use Place, Read, Tree, bind, counted, done, even, over, start, walk, walk-bind
 from Rattle.lists.specs use get
 from Rattle.opened.specs use
-    Both, Cutting, Drawn, Illustrated, Sheeted, all, all_of_them, amount, bad, behind, between, bits_of, blank, charged, closed, counts, cuts, deflate_next, deflated, drawn_to, ended, fresh, gapped, illustrated,
+    Both, Cutting, Drawn, Illustrated, Sheeted, all, all_of_them, amount, bad, behind, between, bits_of, blank, by_habits, charged, closed, counts, cuts, deflate_next, deflated, drawn_to, ended, fresh, gapped, illustrated,
     in_notes, in_pieces, laid, last_rest, longer, lzw_next, made_by, marking, next, no_lzw, no_picture, no_pieces, no_rows, no_sheet, note, noting, of_deflate, of_lzw, packed, picture, piece, pieces,
     reached, restore, room_for, rows, sheet, sheeted, shown, split, strategy, texted, total, whole, with_flag, with_lzw, with_picture, with_rows, with_sheet, with_stream, with_text
 from Rattle.opened.types use Cuts, Now, Parts, Sheet, header-Front as Front
-use Rattle.lzw.specs as lzw
+use Rattle.lzw.specs.Noted as lzw
 use Rattle.streams.specs as streams
+use Rattle.streams.specs.Saying as streams_saying
+from Rattle.streams.specs.Saying use Is_some
 from Rattle.streams.types use Habits, Notes
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use eqb, leb, ltb
@@ -356,7 +358,28 @@ lzw-keeps : (symbols : List ℕ) (h : Habits) (n : ℕ) → Keeps self self (of_
 unfolding of_lzw
 lzw-keeps symbols h n =
     unless self self (no_lzw symbols h n) bad _ never (λ w r le is. is)
-      (λ w e. lzw-given (w.c + h.size) (lzw.pack (drop w.c (take (w.c + h.size) symbols)) (bits_of w.out) h.every (255 - h.less % 4294967296) h.spare (n - length w.out)) w e)
+      (λ w e. lzw-given (w.c + h.size) (lzw.packed (drop w.c (take (w.c + h.size) symbols)) (bits_of w.out) h.every (255 - h.less % 4294967296) h.spare h.by (n - length w.out)) w e)
+
+habits-keep : (symbols : List ℕ) (h : Option Habits) (n : ℕ) → Keeps self self (by_habits symbols h n)
+habits-keep symbols None n = λ w e. absurd (never w e)
+habits-keep symbols (Some h) n = lzw-keeps symbols h n
+
+taken-habits : (symbols : List ℕ) (h : Option Habits) (n : ℕ) (w : Now) → (by_habits symbols h n w).fine ≡ true → Is_some h
+taken-habits symbols None n w e = never w e
+taken-habits symbols (Some h) n w e = tt
+
+lzw-next-keeps : (parts : Parts) (n : ℕ) (s f : Place) → Keeps self third (lzw_next parts n s f)
+lzw-next-keeps parts n s f w e =
+    let left = length parts.symbols - w.c in
+    let h : ℕ → Read (Option Habits × Notes) = λ room. walk (streams.habits left room w.notes) s in
+    let k = habits-keep parts.symbols (h w.room).value.0 n (noting w (h w.room).value.1) e in
+    let there = taken-habits parts.symbols (h w.room).value.0 n (noting w (h w.room).value.1) e in
+    ( k.0
+    , λ r le.
+        let u = k.1 r le in
+        (u.0, u.1,
+         ap (λ (h : Read (Option Habits × Notes)). let b : Both = (h.place, f, by_habits parts.symbols h.value.0 n (noting (roomed r w) h.value.1)) in b) (streams_saying.habits-more left w.room r w.notes s le there)
+           ∙ ap (λ (v : Now). let b : Both = ((h w.room).place, f, v) in b) u.2) )
 
 next-keeps : (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) (s f : Place) → Keeps self third (next parts more n noted s f)
 unfolding next
@@ -364,10 +387,7 @@ next-keeps parts more n noted s f =
     then self second third (reached parts.rest n noted s) _ (reached-keeps parts.rest n noted s)
       (unless second third (λ r. not r.1.fine || ltb 13 r.1.last) (λ r. (r.0, f, bad r.1)) _ (λ r e. cc e) (λ r q le is. is)
         (either second third (λ r. eqb r.1.last 0) _ _ (λ r q. refl)
-          (λ r e.
-            let h = walk (streams.habits r.1.notes) r.0 in
-            let k = lzw-keeps parts.symbols h.value.0 n (noting r.1 h.value.1) e in
-            (k.0, λ q le. let u = k.1 q le in (u.0, u.1, ap (λ (w : Now). let b : Both = (h.place, f, w) in b) u.2)))
+          (λ r e. lzw-next-keeps parts n r.0 f r.1 e)
           (λ r e. let z = walk (streams.number 5 r.1.notes) r.0 in deflated-keeps parts more z.value.0 n noted z.place f (noting r.1 z.value.1) e)))
 
 all-keeps : (k : ℕ) (parts : Parts) (more : Bool) (n : ℕ) (noted : Bool) → Keeps third third (λ x. all_of_them k parts more n noted x.0 x.1 x.2)

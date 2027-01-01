@@ -29,13 +29,15 @@ pub struct Walk {
     pub clean: u32, // how many came since the last hole, up to 4
     pub was: usize, // which of the last three marks were ones
     pub next: Vec<u32>, // for each rule the stream that most likely comes next
-    pub counters: Vec<u16>, // 8 for each rule, and then one more for each
+    pub counters: Vec<u16>, // 8 for each rule, then one more for each, and 32 for how far away another stream is
     pub holes: Vec<u32>, // three numbers each: the place, the stream and the rule
     pub fine: bool,
 }
 
 /// No stream has a number so large.
 const STREAMS: u32 = 2147483647;
+/// What stands for a stream that isn't there.
+const NOWHERE: u64 = 18446744073709551615;
 /// So much memory takes a hole in C.
 const HOLE: usize = 24;
 
@@ -64,13 +66,55 @@ fn mark(s: &mut Source<'_>, w: &mut Walk, r: usize) -> bool
     is
 }
 
+/// How many bits the next number has below its highest one, by questions that learn. If it is 32, something is damaged.
+fn longest(s: &mut Source<'_>, t: &mut Vec<u16>) -> u32
+    ensures reads { Reads (specs.longest 32 0 t.old) s.old s.new (result, t.new) }
+{
+    let mut k: u32 = 0;
+    let mut f: u32 = 32;
+    'longest: while f > 0 {
+        f -= 1;
+        if !counted(s, t, 54 + k as usize, 4) {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// The stream that lies as far from the expected one as v says: 1 is the one before it, 2 the one behind it, 3 the one before those, and so on.
+fn away(next: u64, v: u64) -> u64
+    requires { next < 2 ^ 31 }
+    ensures { result ≡ specs.away next v }
+{
+    if v % 2 == 0 {
+        next + v / 2
+    } else if v / 2 < next {
+        next - v / 2 - 1
+    } else {
+        NOWHERE
+    }
+}
+
+/// Another stream than the expected one. The questions about its distance have the counters from place 54 on.
+pub fn jump(s: &mut Source<'_>, t: &mut Vec<u16>, next: u64) -> u64
+    requires { next < 2 ^ 31 }
+    ensures { Reads (specs.jump next t.old) s.old s.new (result, t.new) }
+{
+    let bits = longest(s, t);
+    if bits >= 32 {
+        return NOWHERE;
+    }
+    away(next, even(s, 1, bits))
+}
+
 /// Whose numbers they are.
 fn stream(s: &mut Source<'_>, w: &mut Walk, r: usize) -> u64
     requires { r < 2 ^ 32 }
     ensures { Reads (specs.stream r w.old) s.old s.new (result, w.new) }
 {
-    let other = counted(s, &mut w.counters, 48 + r, 4);
-    if other { even(s, 0, 32) } else { at32(&w.next, r) as u64 }
+    let next = at32(&w.next, r) as u64 % 2147483648; // which changes nothing, as no stream has a number so large
+    if counted(s, &mut w.counters, 48 + r, 4) { jump(s, &mut w.counters, next) } else { next }
 }
 
 /// Takes `by` bytes more as they are, and then leaves a hole of `len` bytes.
@@ -163,7 +207,7 @@ fn steps(s: &mut Source<'_>, w: &mut Walk, part: &[u8], rules: &Rules, n: usize,
 fn fresh() -> Walk
     ensures { result ≡ specs.fresh }
 {
-    Walk { all: Vec::new(), i: 0, clean: 0, was: 0, next: vec![0; 6], counters: vec![32768; 54], holes: Vec::new(), fine: true }
+    Walk { all: Vec::new(), i: 0, clean: 0, was: 0, next: vec![0; 6], counters: vec![32768; 86], holes: Vec::new(), fine: true }
 }
 
 /// The n bytes between the streams, with holes where numbers follow from the streams, and the holes. `part` has the other bytes, and `notes` where the holes are.

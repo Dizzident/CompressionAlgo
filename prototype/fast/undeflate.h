@@ -391,21 +391,46 @@ typedef struct {                        // the matches at a place. 0 for a dista
     struct { uint16_t l, d; } far[DF_LONG];   // up to length l the nearest one is at distance d
 } __attribute__((aligned(16))) DfNear;
 
-typedef struct {
+#ifndef DF_DEEP                       // from this of zlib's levels on, matches are found by chains of longer strings
+#define DF_DEEP 4
+#endif
+#ifndef DF_TAIL
+#define DF_TAIL 8
+#endif
+typedef struct { int32_t at; uint32_t nth; } DfHead;       // where a hash of 3 bytes was seen last, and how often so far
+typedef struct { uint16_t back[3], nth; } DfLink;         // how far back the same 8, 5 and 4 bytes stood, 0 for too far; the place's number in zlib's chain
+enum { DF_MARK = 128, DF_MARKS = 20000 / DF_MARK + 1 };
+struct DfPiece;
+typedef struct DfPred {
     const uint8_t *t; int64_t n;
+    int64_t base;              // what is added to the places in the tables, so that those of the stream before are too far back to be seen
     int64_t p, ins;            // the next token's place; where the next string is entered
     int mode;
     int how;                   // the strategy that zlib was asked for, which holds for the streams started after it is set
-    int32_t head[32768], prev[DF_WIN];
+    DfHead head[32768]; int32_t prev[DF_WIN];
+    int32_t head_of[3][32768]; DfLink link_of[DF_WIN];
     int pl, pd;                // the match at p, if it is known already: its length and distance less 1; -1 if not
     // optimal parse
     DfSet *sets; uint16_t *link;   // where strings stood last; how far back the same 8 bytes stood, for each place
-    DfNear *near_; int32_t *best; uint32_t *pick;   // of the block: matches, least cost from here to its end, first token
+    DfNear *near_, *own; int32_t *best; uint32_t *pick;   // of the block: matches, and the room for them; least cost from here to its end, first token
     int64_t from, cap, swept;  // where the block starts; how many places these hold; where the last sweep was
     int32_t lp[256], np[259], dp[30];
     uint8_t dc[DF_WIN + 1];    // the price of each distance; that of 0 is more than any
     int64_t work;
+    // for choosing the habit
+    int marked, usual, usual_of;   // the best trial so far has its marks; what share of the tokens, of 1024, the habit chosen last got wrong; which one that was
+    int32_t mark[DF_MARKS], now[DF_MARKS];   // how many tokens the best trial had wrong after 128, 256, and so on; and this one
+    // what other threads foretell, see df_go_ahead() and df_wave()
+    int side;                  // so many threads may look ahead. 0 or 1: none
+    int most, pieces, turn, had, missed, waves;      // for how many there is room; of the last look ahead: its pieces, and the one that p is in; how many tokens it knew, and how many not; does this stream's table of matches come in waves?
+    int64_t next, ready;       // the next step in that piece; how far they went
+    struct DfPiece *piece;     // one for each thread
+    DfNear *wide; int64_t low, high, room;     // the matches from `low` to `high`, and for how many places there is room
+    int warm;                  // only the tables are of interest
 } DfPred;
+// Steps of a thread that looks ahead: at place `at` of its piece, with this match known already, the token is this one, and so much work it took.
+typedef struct { int32_t at; uint32_t tok, work; int16_t pl; uint16_t pd; } DfStep;
+typedef struct DfPiece { DfPred *by; DfStep *step; DfNear *none; int64_t from, count; } DfPiece;
 
 static inline uint32_t df_hash(const uint8_t *t) { return ((uint32_t)t[0] << 10 ^ (uint32_t)t[1] << 5 ^ t[2]) & 32767; }
 static inline int df_same(const uint8_t *a, const uint8_t *b, int max) {   // how many bytes are the same, up to max
@@ -419,18 +444,39 @@ static inline int df_same(const uint8_t *a, const uint8_t *b, int max) {   // ho
     while (l < max && a[l] == b[l]) l++;
     return l;
 }
+static inline uint64_t df_eight(const uint8_t *t) { uint64_t x; memcpy(&x, t, 8); return x; }
+static inline uint32_t df_hash_of(uint64_t x, int k) {     // of the first 8, 5 or 4 bytes
+    static const uint8_t cut[3] = {0, 24, 32};
+    return (uint32_t)((x << cut[k]) * 0x9E3779B97F4A7C15u >> 49);
+}
 static inline void df_enter(DfPred *P, int64_t to) {   // every string before `to`
     if (to > P->n - 2) to = P->n - 2;
-    for (; P->ins < to; P->ins++) { uint32_t h = df_hash(P->t + P->ins); P->prev[P->ins & (DF_WIN - 1)] = P->head[h]; P->head[h] = (int32_t)P->ins; }
+    const int deep = P->mode >= DF_DEEP;
+    if (deep && P->ins < to - DF_WIN) P->ins = to - DF_WIN;            // from farther back nothing is taken. That happens after a look ahead
+    for (; P->ins < to; P->ins++) {
+        const int64_t i = P->ins;
+        const int32_t at = (int32_t)(P->base + i);
+        DfHead *const h = &P->head[df_hash(P->t + i)];
+        P->prev[i & (DF_WIN - 1)] = h->at; h->at = at;
+        if (!deep || i + 8 > P->n) continue;
+        const uint64_t x = df_eight(P->t + i);
+        DfLink l = {.nth = (uint16_t)++h->nth};
+        for (int k = 0; k < 3; k++) {
+            int32_t *const last = &P->head_of[k][df_hash_of(x, k)];
+            const int32_t d = at - *last;
+            l.back[k] = d < DF_WIN ? (uint16_t)d : 0; *last = at;
+        }
+        P->link_of[i & (DF_WIN - 1)] = l;
+    }
 }
 
 // zlib's search at p: along the chain, for something longer than `best`.
-static int df_longest(DfPred *P, int64_t p, int best, int *dist) {
+static int df_along(DfPred *P, int64_t p, int best, int *dist) {
     const DfLevel v = DF_LEVEL[P->mode];
     const uint8_t *t = P->t, *s = t + p;
     if (p + 3 > P->n) return 2;
     df_enter(P, p);
-    int64_t c = P->head[df_hash(s)];     // -1 or 0 for none, as zlib has it
+    int64_t c = P->head[df_hash(s)].at - P->base;     // -1 or 0 for none, as zlib has it
     int max = P->n - p < 258 ? (int)(P->n - p) : 258, nice = v.nice < max ? v.nice : max, chain = v.chain, got = best;
     if (c <= 0 || p - c > DF_FAR) return best;
     if (best >= v.good) chain >>= 2;
@@ -441,9 +487,94 @@ static int df_longest(DfPred *P, int64_t p, int best, int *dist) {
             int l = df_same(t + c, s, max);
             if (l > got) { got = l; *dist = (int)(p - c - 1); if (l >= nice) break; }
         }
-        c = P->prev[c & (DF_WIN - 1)];
+        c = P->prev[c & (DF_WIN - 1)] - P->base;
     } while (c > 0 && p - c < DF_FAR && --chain);
     return got;
+}
+// The same, without going along the chain. What zlib finds is the longest match among the first `chain` places of it, and of these the nearest, or the first one of `nice` bytes.
+// So look where the same 8 bytes stood; if there is nothing, where the same 5 did, then the same 4, and only then for 3. Each place knows its number in zlib's chain, which
+// tells whether zlib would have come that far..
+static int df_deep(DfPred *P, int64_t p, int best, int *dist) {
+    static const int least[3] = {8, 5, 4}, most[3] = {258, 7, 4};
+    const DfLevel v = DF_LEVEL[P->mode];
+    const uint8_t *t = P->t, *s = t + p;
+    df_enter(P, p);
+    const DfHead h = P->head[df_hash(s)];
+    const int64_t first = h.at - P->base, low = p - DF_FAR;
+    const int max = P->n - p < 258 ? (int)(P->n - p) : 258, nice = v.nice < max ? v.nice : max, chain = best >= v.good ? v.chain >> 2 : v.chain;
+    if (first <= 0 || first < low || best >= max) return best;
+    const uint64_t x = df_eight(s);
+    int got = best;
+    // Of 8 bytes and more. A better match than one of `got` bytes at c also has the 8 bytes that end with the next one, and all 8 in between: go on by those that stood farthest back.
+    int64_t c = P->head_of[0][df_hash_of(x, 0)] - P->base;
+    int by = 0, look = got >= 8;                       // the chain is that of the 8 bytes `by` further on
+    while (c > 0 && (c > low || (c == low && c == first))) {
+        const uint64_t y = df_eight(t + c) ^ x;
+        P->work++;
+        if (!(y & 0xffffff) && (uint16_t)(h.nth - P->link_of[c & (DF_WIN - 1)].nth) >= chain) break;       // else it is in another of zlib's chains, and only shares the hash of more bytes
+        if (!y && t[c + got] == s[got]) {
+            const int m = df_same(t + c, s, max);
+            if (m > got) {
+                got = m; *dist = (int)(p - c - 1); look = 1;
+                if (m >= nice) return m;
+            }
+        }
+        if (look && !y) {
+            look = 0;
+            int far = P->link_of[(c + by) & (DF_WIN - 1)].back[0];
+            const int same = df_same(t + c, s, got), last = same - 8 < P->ins - 1 - c ? same - 8 : (int)(P->ins - 1 - c);
+            for (int i = 0; i <= last && far; i++) {
+                const int d = P->link_of[(c + i) & (DF_WIN - 1)].back[0];
+                if (!d || d > far) { far = d; by = i; }
+            }
+            if (!far) break;
+            const int j = got - 7;
+            if (c + j <= P->ins && p + got < P->n) {
+                int64_t q = P->head_of[0][df_hash_of(df_eight(s + j), 0)] - P->base;
+                for (int i = 0; i < DF_TAIL && q - j >= c; i++) { const int d = P->link_of[q & (DF_WIN - 1)].back[0]; q = d ? q - d : -1; }
+                if (q - j < c - far) { c = q - j; by = j; continue; }
+            }
+            c -= far;
+            continue;
+        }
+        const int d = P->link_of[(c + by) & (DF_WIN - 1)].back[0];
+        if (!d) break;
+        c -= d;
+    }
+    if (got > best) return got;
+    for (int k = 1; k < 3; k++) {
+        if (best >= most[k]) return best;
+        c = P->head_of[k][df_hash_of(x, k)] - P->base;
+        while (c > 0 && (c > low || (c == low && c == first))) {
+            const DfLink l = P->link_of[c & (DF_WIN - 1)];
+            const uint64_t y = df_eight(t + c) ^ x;
+            P->work++;
+            if (!(y & 0xffffff) && (uint16_t)(h.nth - l.nth) >= chain) break;
+            const int m = __builtin_ctzll(y | 1ull << 63) >> 3;
+            if (m > got && m >= least[k]) { got = m; *dist = (int)(p - c - 1); if (m >= most[k]) return m; }
+            if (!l.back[k]) break;
+            c -= l.back[k];
+        }
+        if (got > best) return got;
+    }
+    if (best >= 3) return best;
+    c = first;
+    for (int left = chain; left; left--) {
+        P->work++;
+        if (t[c] == s[0] && t[c + 1] == s[1] && t[c + 2] == s[2]) { *dist = (int)(p - c - 1); return 3; }
+        c = P->prev[c & (DF_WIN - 1)] - P->base;
+        if (c <= 0 || p - c >= DF_FAR) break;
+    }
+    return best;
+}
+static int df_longest(DfPred *P, int64_t p, int best, int *dist) {
+#ifdef DF_CHECK
+    if (P->mode >= DF_DEEP && p + 8 <= P->n) {
+        int d1 = *dist, d2 = *dist, a = df_along(P, p, best, &d1), b = df_deep(P, p, best, &d2);
+        if (a != b || d1 != d2) { fprintf(stderr, "level %d at %lld, best %d: %d %d, but %d %d\n", P->mode, (long long)p, best, a, d1, b, d2); abort(); }
+    }
+#endif
+    return P->mode >= DF_DEEP && p + 8 <= P->n ? df_deep(P, p, best, dist) : df_along(P, p, best, dist);
 }
 
 static uint32_t df_chain_next(DfPred *P) {
@@ -617,7 +748,7 @@ static __attribute__((noinline)) void df_find(DfPred *P, int64_t to) {
             uint32_t d = r->d[DF_LV - 1];
             P->link[p & 65535] = (uint16_t)d;
             r->nl = 0;
-            if (d) {                                       // from one place with these 8 bytes to the one before
+            if (d && !P->warm) {                           // from one place with these 8 bytes to the one before
                 const int max = n - p < 258 ? (int)(n - p) : 258;
                 int got = 8, k = 0;
                 for (int tries = 0; ; ) {
@@ -634,6 +765,49 @@ static __attribute__((noinline)) void df_find(DfPred *P, int64_t to) {
     }
 }
 
+static void df_start(DfPred *P, const uint8_t *t, int64_t n, int mode);
+static void df_pieces(DfPred *P);
+#ifndef DF_LOOK
+#define DF_LOOK (1 << 17)               // other threads look ahead if so much of the text is left, or more
+#endif
+enum { DF_EACH = DF_LOOK > 1 << 17 ? DF_LOOK : 1 << 17, DF_PAST = 1024 };        // each of them so far at most, and so far into the piece of the next one
+// The matches from `from` to `end`, for the optimal parse, and as many beyond as the threads find at once. What is found at a place depends only on the 32 KB before it.
+static __attribute__((noinline)) void df_wave(DfPred *P, int64_t from, int64_t end) {
+    while (P->high < end) {
+        const int64_t keep = P->high > from ? P->high - from : 0, rest = P->n - P->high;
+        int64_t each = (rest + P->side - 1) / P->side;
+        each = each < DF_LOOK / 2 ? DF_LOOK / 2 : each > DF_EACH ? DF_EACH : each;
+        const int64_t found = each * P->side < rest ? each * P->side : rest, pieces = (found + each - 1) / each;
+        if (keep + found > P->room) {
+            DfNear *const more = got(aligned_alloc(64, (size_t)((keep + found) * (int64_t)sizeof *more + 63) / 64 * 64));
+            if (keep) memcpy(more, P->wide + (from - P->low), (size_t)keep * sizeof *more);
+            free(P->wide); P->wide = more; P->room = keep + found;
+        } else if (keep) memmove(P->wide, P->wide + (from - P->low), (size_t)keep * sizeof *P->wide);
+        const int64_t start = P->high;
+        P->low = start - keep;
+        df_pieces(P);
+        for (int k = 0; k < pieces; k++) {
+            DfPiece *const a = &P->piece[k];
+            if (!a->by) a->by = got(calloc(1, sizeof *a->by));
+            if (!a->none) a->none = got(aligned_alloc(64, DF_WIN * sizeof *a->none));
+            if (!a->by->sets) { a->by->sets = got(aligned_alloc(64, sizeof(DfSet) * DF_LV << DF_SB)); a->by->link = got(malloc(sizeof(uint16_t) * 65536)); }
+        }
+#pragma omp parallel for num_threads(P->side) schedule(dynamic, 1)
+        for (int k = 0; k < pieces; k++) {
+            DfPiece *const a = &P->piece[k];
+            DfPred *const W = a->by;
+            const int64_t s = start + k * each, e = s + each < start + found ? s + each : start + found;
+            df_start(W, P->t, P->n, P->mode);
+            W->near_ = a->none; W->from = W->ins = W->swept = s > DF_WIN ? s - DF_WIN : 0;
+            W->warm = 1; df_find(W, s); W->warm = 0;
+            W->near_ = P->wide + (s - P->low); W->from = s;
+            df_find(W, e);
+        }
+        P->high = start + found;
+    }
+    P->near_ = P->wide + (from - P->low); P->from = from; P->ins = end;
+}
+
 // Takes up a block, whose code lengths are known, and whose text ends at `end`: from its end back to
 // here, the token that starts the cheapest way to the end.
 static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_t end) {
@@ -644,11 +818,15 @@ static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_
     const int64_t from = P->ins < P->p ? P->ins : P->p, n = end - from;
     if (n + 300 > P->cap) {
         P->cap = n + n / 4 + 65536;
-        free(P->near_); free(P->best); free(P->pick);
-        P->near_ = got(malloc(P->cap * sizeof *P->near_)); P->best = got(malloc(P->cap * sizeof *P->best)); P->pick = got(malloc(P->cap * sizeof *P->pick));
+        free(P->own); free(P->best); free(P->pick);
+        P->own = P->waves ? NULL : got(malloc(P->cap * sizeof *P->own)); P->best = got(malloc(P->cap * sizeof *P->best)); P->pick = got(malloc(P->cap * sizeof *P->pick));
     }
-    P->from = from;
-    df_find(P, end);
+    if (P->waves) df_wave(P, from, end);
+    else {
+        if (!P->own) P->own = got(malloc(P->cap * sizeof *P->own));      // the stream before had waves
+        P->near_ = P->own; P->from = from;
+        df_find(P, end);
+    }
     int32_t lp[256], np[259], dp[30];
     for (int i = 0; i < 256; i++) lp[i] = k->len[i] ? k->len[i] : 12;
     for (int l = 3; l < 259; l++) { int y = 257 + DF_LSLOT[l], v = y < k->nl ? k->len[y] : 0; np[l] = (v ? v : 12) + DF_LENX[DF_LSLOT[l]]; }
@@ -721,16 +899,95 @@ static __attribute__((noinline)) void df_block(DfPred *P, const DfBlk *k, int64_
 }
 
 static void df_start(DfPred *P, const uint8_t *t, int64_t n, int mode) {
+    P->ready = 0; P->pieces = P->had = P->missed = 0; P->low = P->high = 0;
+    P->waves = mode >= 10 && P->side > 1 && n >= DF_LOOK;
+    P->base += P->n + DF_WIN + 1;
+    if (P->base + n >= INT32_MAX) { memset(P->head, 0, sizeof P->head); memset(P->head_of, 0, sizeof P->head_of); P->base = DF_WIN + 1; }
     P->t = t; P->n = n; P->p = P->ins = 0; P->mode = mode; P->pl = -1; P->work = 0;
-    if (mode >= 10) {
+    if (mode >= 10 && !P->waves) {
         if (!P->sets) { P->sets = aligned_alloc(64, sizeof(DfSet) * DF_LV << DF_SB); P->link = malloc(sizeof(uint16_t) * 65536); }
         memset(P->sets, 0, sizeof(DfSet) * DF_LV << DF_SB);
         P->swept = 0;
         memset(P->link, 0, sizeof(uint16_t) * 65536);
-    } else memset(P->head, -1, sizeof P->head);
+    }
 }
-static void df_done(DfPred *P) { free(P->sets); free(P->link); free(P->near_); free(P->best); free(P->pick); free(P); }
-static inline uint32_t df_next(DfPred *P) { return P->mode < 10 ? df_chain_next(P) : P->pick[P->p - P->from]; }
+static void df_done(DfPred *P) {
+    for (int k = 0; P->piece && k < P->most; k++) { if (P->piece[k].by) df_done(P->piece[k].by); free(P->piece[k].step); free(P->piece[k].none); }
+    free(P->piece); free(P->wide); free(P->sets); free(P->link); free(P->own); free(P->best); free(P->pick); free(P);
+}
+static void df_pieces(DfPred *P) {
+    if (P->piece && P->most >= P->side) return;
+    P->piece = got(realloc(P->piece, (size_t)P->side * sizeof *P->piece));
+    memset(P->piece + P->most, 0, (size_t)(P->side - P->most) * sizeof *P->piece);
+    P->most = P->side;
+}
+// The next token depends on the text, the place, and whether a match is known there already, if every string before is entered: from level 4 of zlib's on. So a stream's tokens can be
+// foretold from any place on, if the 32 KB before it are entered first. It isn't known what stood there, but after a few tokens such a walk nearly always is on the way that a walk
+// from the start would take. That is what other threads do here. Where the stream then has another token, or none was foretold with what is known here, the search is made as usual.
+static void df_walk(DfPiece *a, const DfPred *P, int64_t to, int first) {
+    DfPred *const W = a->by;
+    W->how = P->how;
+    df_start(W, P->t, P->n, P->mode);
+    W->p = a->from;
+    if (first) { W->pl = P->pl; W->pd = P->pd; }
+    int64_t m = 0;
+    for (; W->p < to; m++) {
+        const int64_t was = W->work;
+        DfStep *const s = &a->step[m];
+        s->at = (int32_t)(W->p - a->from); s->pl = (int16_t)W->pl; s->pd = (uint16_t)W->pd;
+        s->tok = df_chain_next(W);
+        s->work = (uint32_t)(W->work - was);
+        df_chain_took(W, s->tok, 1);
+    }
+    a->step[m] = (DfStep){INT32_MAX, 0, 0, (int16_t)W->pl, (uint16_t)W->pd};
+    a->count = m;
+}
+static __attribute__((noinline)) void df_go_ahead(DfPred *P) {
+    const int64_t rest = P->n - P->p;
+    int64_t each = (rest + P->side - 1) / P->side;
+    each = each < DF_LOOK / 2 ? DF_LOOK / 2 : each > DF_EACH ? DF_EACH : each;
+    df_pieces(P);
+    P->pieces = (int)((rest + each - 1) / each < P->side ? (rest + each - 1) / each : P->side);
+    P->turn = 0; P->next = 0; P->had = P->missed = 0;
+    P->ready = P->pieces * each < rest ? P->p + P->pieces * each : P->n;
+    for (int k = 0; k < P->pieces; k++) {
+        DfPiece *const a = &P->piece[k];
+        if (!a->by) a->by = got(calloc(1, sizeof *a->by));
+        if (!a->step) a->step = got(malloc((DF_EACH + DF_PAST + 2) * sizeof *a->step));
+        a->from = P->p + k * each;
+    }
+#pragma omp parallel for num_threads(P->side) schedule(dynamic, 1)
+    for (int k = 0; k < P->pieces; k++) {
+        const int64_t to = P->piece[k].from + each + DF_PAST;
+        df_walk(&P->piece[k], P, to < P->n ? to : P->n, !k);
+    }
+}
+// Is the token foretold? Then it is in tok, and P goes on as if it had searched itself.
+static inline int df_foretold(DfPred *P, uint32_t *tok) {
+    if (P->p >= P->ready) {
+        if (P->n - P->p < DF_LOOK || P->missed * 4 > P->had + 1000) return 0;     // little is left, or most is something else
+        df_go_ahead(P);
+    }
+    for (;;) {
+        const DfPiece *const a = &P->piece[P->turn];
+        const int64_t at = P->p - a->from;
+        while (P->next < a->count && a->step[P->next].at < at) P->next++;
+        const DfStep *const s = &a->step[P->next];
+        if (P->next < a->count && s->at == at && s->pl == P->pl && (P->pl < 0 || s->pd == P->pd)) {
+            *tok = s->tok; P->work += s->work; P->pl = s[1].pl; P->pd = s[1].pd;
+            P->next++; P->had++;
+            return 1;
+        }
+        if (P->turn + 1 == P->pieces || P->p < P->piece[P->turn + 1].from) { P->missed++; return 0; }
+        P->turn++; P->next = 0;
+    }
+}
+static inline uint32_t df_next(DfPred *P) {
+    uint32_t tok;
+    if (P->mode >= 10) return P->pick[P->p - P->from];
+    if (P->side > 1 && P->mode >= DF_DEEP && P->how != DF_RUNS && df_foretold(P, &tok)) return tok;
+    return df_chain_next(P);
+}
 static inline void df_took(DfPred *P, uint32_t tok, int right) {
     if (P->mode < 10) { df_chain_took(P, tok, right); return; }
     P->p += tok >> 16 ? tok >> 16 : 1;
@@ -750,10 +1007,10 @@ static int df_near(DfPred *P, int l) {
         return d - 1;
     }
     df_enter(P, P->p);
-    int64_t c = P->head[df_hash(s)];
+    int64_t c = P->head[df_hash(s)].at - P->base;
     while (c >= 0 && P->p - c <= DF_WIN) {
         if (c < P->p && df_same(t + c, s, l) == l) return (int)(P->p - c - 1);   // the string at p itself may be entered already
-        int64_t e = P->prev[c & (DF_WIN - 1)];
+        int64_t e = P->prev[c & (DF_WIN - 1)] - P->base;
         c = e < c ? e : -1;
     }
     return -1;
@@ -762,7 +1019,7 @@ static int df_near(DfPred *P, int l) {
 // ---------------------------------------------------------------- coding what was not predicted
 typedef struct {
     uint16_t right[2][256], lit[2], near_[2], slot[2][32], ln[2][512];
-    uint16_t num[8][64], flag[34], op[4][8], len[2][17][32], cl[32];
+    uint16_t num[11][64], flag[38], op[4][8], len[2][17][32], cl[32];
     uint8_t was[320];          // the code lengths of the block before
 } DfPredictor;
 static void df_predictor(DfPredictor *m) {
@@ -1026,7 +1283,7 @@ static inline int64_t df_made(const DfStream *s) {
     const uint8_t *const t = s->text + n - (1 << 15);
     return t[0] == 0 && t[1] == 128 && t[2] == 1 && t[256] == 0 && t[257] == 129 && t[32766] == 127 && t[32767] == 255 ? n : 0;
 }
-// How many of the stream's first tokens this habit gets wrong, up to `bound`.
+// How many of the stream's first tokens this habit gets wrong, or more than `bound`: then it stops, and also where it falls clearly behind the best trial before.
 static int df_trial(DfPred *P, DfStream *s, int mode, int most, int bound) {
     int wrong = 0, seen = 0;
     df_start(P, s->text, s->n, mode);
@@ -1036,18 +1293,24 @@ static int df_trial(DfPred *P, DfStream *s, int mode, int most, int bound) {
         if (k->type == 1) df_fixed(k->len);
         for (int i = 0; i < k->n && seen < most && P->p < k->end;) {
             int64_t end = k->end;
-            if (mode >= 10) {            // only as far as it is looked at, and on from there if its tokens are long
-                int64_t e = P->p + 16 * (int64_t)(most - seen) + 512;
+            if (mode >= 10) {            // only as far as it is looked at, and on from there if its tokens are long. (In pieces of 8 KB it came to other tokens near their ends, and the choice was worse by 2% of a file)
+                const int64_t e = P->p + 16 * (int64_t)(most - seen) + 512;
                 if (e < end) end = e;
                 df_block(P, k, end);
             }
-            for (; i < k->n && seen < most && P->p < end; i++, seen++) {
+            for (; i < k->n && seen < most && P->p < end; i++) {
                 uint32_t e = df_next(P), t = s->tok[k->tok + i];
                 if (e != t && ++wrong > bound) return wrong;
                 df_took(P, t, e == t);
+                if (!(++seen % DF_MARK)) {
+                    const int at = seen / DF_MARK - 1, best = P->mark[at];
+                    P->now[at] = wrong;
+                    if (P->marked && wrong > best && (int64_t)(wrong - best - 12) * (wrong - best - 12) > 9 * (int64_t)(wrong + best) && wrong - best > 12) return bound + 1;
+                }
             }
         }
     }
+    if (wrong < bound || !P->marked) { memcpy(P->mark, P->now, sizeof P->mark); P->marked = 1; }
     return wrong;
 }
 // zlib's levels 4 to 9 differ only in how long they look, so the start of a stream may fit all of them nearly as well. For a long one it pays to find the right one, as it
@@ -1055,6 +1318,7 @@ static int df_trial(DfPred *P, DfStream *s, int mode, int most, int bound) {
 static int df_level(DfPred *P, DfStream *s, int mode) {
     if (mode < 4 || mode > 9 || P->how == DF_RUNS || s->nt < 8192) return mode;
     const int most = s->nt < 32 * 3000 ? 3000 : s->nt > 32 * 20000 ? 20000 : (int)(s->nt / 32);
+    P->marked = 0;
     int best = df_trial(P, s, mode, most, most), found = mode;
     for (int t = 9; t >= 4 && best > 0; t--) if (t != mode) {
         const int w = df_trial(P, s, t, most, best);
@@ -1069,6 +1333,7 @@ static int df_choose(DfPred *P, DfStream *s, int last) {
     const uint32_t *const tok = s->tok + from;
     int most = have < 3000 ? (int)have : 3000, best = most * (have < 30000 ? 2 : 3) / 5, mode = -1, how = P->how;   // the start is the hardest part of a long one
     int matches = 0, brief = 0;
+    P->marked = 0;
     for (int i = 0; i < most; i++) { matches += tok[i] >> 16 != 0; brief += tok[i] >> 16 && tok[i] >> 16 <= 5; }
     const int longer = brief * 16 < matches;             // hardly any of 5 bytes or less: then try zlib's setting for that first, else not at all
     const int was = P->how == DF_LONGER && !longer ? DF_PLAIN : P->how;
@@ -1081,6 +1346,7 @@ static int df_choose(DfPred *P, DfStream *s, int last) {
             if (mode >= 0 && best * 100 <= most) { P->how = how; return df_level(P, s, mode); }
         }
     }
+    int full = 0;
     for (int i = -1; i < 2 * DF_MODES; i++) {
         int t, h = DF_PLAIN;
         if (i < 0) { t = last; h = was; }
@@ -1094,7 +1360,11 @@ static int df_choose(DfPred *P, DfStream *s, int last) {
         int w = df_trial(P, s, t, most, best);
         if (w < best || (w == best && mode < 0)) { best = w; mode = t; how = h; }
         if (mode >= 0 && best * 100 <= most) break;
+        // The streams of a file mostly come from the same program. If the habit was the best for the last one that was searched for in full and fits this one as well, it is taken.
+        if (i < 0 && mode >= 0 && P->usual_of == (t | h << 8) + 1 && (int64_t)best * 1024 <= (int64_t)most * P->usual * 5 / 4 + 2048) { P->how = how; return mode; }
+        full = i > 0;
     }
+    if (full && mode >= 0 && most >= 500) { P->usual_of = (mode | how << 8) + 1; P->usual = (int)((int64_t)best * 1024 / most); }
     P->how = how;
     return df_level(P, s, mode);
 }

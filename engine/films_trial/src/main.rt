@@ -5,7 +5,7 @@
 //! memory it may take, in 8. What lies between the frames, and frames that were packed in another way, may only be stored as they are.
 //! OUT gets a byte 1, how many bytes of the notes were read, in 4 bytes, and the bytes for each, or a byte 0 if it's refused.
 
-use films::{film, frames, gaps, part, planes, put_frame, takes, woven};
+use films::{film, frames, gaps, held, low_frames, lows, odds, part, planes, put_frame, takes, woven};
 use reading::next;
 use std::env;
 use std::fs;
@@ -36,13 +36,39 @@ fn rest(r: &[u8], at: usize, n: usize) -> Option<(Vec<u8>, usize)> {
     Some((stored(&r[i..e], n)?, e))
 }
 
-fn restore(r: &[u8], n: usize, most: u64) -> Option<(Vec<u8>, usize)> {
-    let (count, i) = planes(r, 0)?;
+/// A film whose colors come from another one, which stands behind what is said of it.
+fn colored(r: &[u8], at: usize, n: usize, most: u64) -> Option<(Vec<u8>, usize)> {
+    let (c, i) = recolored::colors(r, at, n)?;
+    let (some, i) = next(r, i);
+    if some < 1 || some > n as u64 || some > most {
+        return None;
+    }
+    let (part, i) = rest(r, i, some as usize)?;
+    let (t, j) = recolored::tables(&part, 0, &c.amounts)?;
+    let o = recolored::odds(&part, j, c.starts.len(), c.shape.bytes)?;
+    let (path, i) = next(r, i);
+    if path != 27 || i >= r.len() || r[i] < 1 || r[i] > 4 {
+        return None;
+    }
+    let (mut x, e) = restore(r, i, recolored::left(&c, n), most - some)?;
+    if recolored::small(&c) > most - some {
+        return None;
+    }
+    recolored::whole(&c, &t, n, &mut x);
+    if recolored::exact(&part, &c, &o, &mut x) { Some((x, e)) } else { None }
+}
+
+fn restore(r: &[u8], at: usize, n: usize, most: u64) -> Option<(Vec<u8>, usize)> {
+    let (first, i) = next(r, at);
+    if first == 5 {
+        return colored(r, i, n, most);
+    }
+    let (count, i) = planes(r, at)?;
     if count == 0 {
         return rest(r, i, n);
     }
     let (f, i) = film(r, i, count, n)?;
-    if takes(&f.sizes) > most {
+    if takes(&f.sizes) + held(&f.tables) > most {
         return None;
     }
     let end = i + f.order.packed;
@@ -58,7 +84,16 @@ fn restore(r: &[u8], n: usize, most: u64) -> Option<(Vec<u8>, usize)> {
     if !frames(&f, d, &mut out) {
         return None;
     }
-    let (g, i) = gaps(r, end, &f, n as u32)?;
+    let low = lows(&f);
+    if low + held(&f.tables) > most {
+        return None;
+    }
+    let (l, i) = if low > 0 { rest(r, end, low as usize)? } else { (Vec::new(), end) };
+    if low > 0 {
+        low_frames(&f, &l, &mut out);
+    }
+    let i = odds(r, i, &f, &mut out)?;
+    let (g, i) = gaps(r, i, &f, n as u32)?;
     let (a, i) = rest(r, i, g.other as usize)?;
     let (b, i) = if g.sound { rest(r, i, g.heard as usize)? } else { (Vec::new(), i) };
     woven(&f, &g, &a, &b, n as u32, &mut out);
@@ -73,7 +108,7 @@ fn main() {
     while i < d.len() {
         let (n, notes) = (four(&d, i), four(&d, i + 4));
         let most = four(&d, i + 8) as u64 + ((four(&d, i + 12) as u64) << 32);
-        match restore(&d[i + 16..i + 16 + notes], n, most) {
+        match restore(&d[i + 16..i + 16 + notes], 0, n, most) {
             None => out.push(0),
             Some((b, e)) => {
                 out.push(1);

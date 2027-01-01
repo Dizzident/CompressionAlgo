@@ -7,7 +7,18 @@
 
 enum { VP_FAR = 32768, VP_SPOTS = 512, VP_LONG = 64, VP_ROWS = 64 };       // the most samples from a row to the next one but one; places that are looked at, and samples of each; the fewest rows
 static inline int64_t vp_differ(const uint8_t *p, int64_t d, int n) { int s = 0; for (int i = 0; i < n; i++) s += abs(p[i] - p[i - d]); return s; }
-static inline int64_t vp_any(uint64_t *at, int64_t n) { *at += 0x9E3779B97F4A7C15u; return (int64_t)((unsigned __int128)*at * (uint64_t)n >> 64); }
+// The same for VP_LONG samples. (Left to itself, gcc takes 16 distances at once instead, which costs five times as much)
+#if defined(__AVX512BW__)
+static inline int64_t vp_long(const uint8_t *p, int64_t d) { return _mm512_reduce_add_epi64(_mm512_sad_epu8(_mm512_loadu_si512(p), _mm512_loadu_si512(p - d))); }
+#elif defined(__AVX2__)
+static inline int64_t vp_long(const uint8_t *p, int64_t d) {
+    #define VP_HALF(i) _mm256_sad_epu8(_mm256_loadu_si256((const __m256i *)(p + (i))), _mm256_loadu_si256((const __m256i *)(p - d + (i))))
+    const __m256i s = _mm256_add_epi64(VP_HALF(0), VP_HALF(32)); const __m128i t = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1)); return _mm_cvtsi128_si64(t) + _mm_extract_epi64(t, 1);
+    #undef VP_HALF
+}
+#else
+static inline int64_t vp_long(const uint8_t *p, int64_t d) { return vp_differ(p, d, VP_LONG); }
+#endif
 // Places with something to see that isn't noise, at least `far` samples into the data. Returns how many
 static int vp_spots(const uint8_t *x, int64_t n, int far, const uint8_t **spot) {
     enum { TRIES = 8, NOISE = 40 };
@@ -16,7 +27,7 @@ static int vp_spots(const uint8_t *x, int64_t n, int far, const uint8_t **spot) 
         const uint8_t *best = NULL; int64_t most = 0;
         for (int t = 0; t < TRIES; t++) {
             const uint8_t *const p = x + far + vp_any(&at, n - far - VP_LONG); int64_t least = INT64_MAX;
-            for (int d = 1; d < 5; d++) { const int64_t s = vp_differ(p, d, VP_LONG); if (s < least) least = s; }
+            for (int d = 1; d < 5; d++) { const int64_t s = vp_long(p, d); if (s < least) least = s; }
             if (least < NOISE * VP_LONG && least > most) most = least, best = p;
         }
         if (best) spot[c++] = best;
@@ -30,7 +41,7 @@ static int vp_far(const uint8_t *const *spot, int spots, int far, double *dip) {
     float *const sum = got(calloc((size_t)far + 1, sizeof *sum)); uint32_t *const s = got(malloc(((size_t)far + 1) * sizeof *s)); int at[MOST], many = 0, best = 0; double had[MOST], least = 0, most = 0, is[MOST], sums[MOST];
     for (int k = 0; k < FEW; k++) {
         const uint8_t *const p = spot[k * spots / FEW]; uint64_t all = 0;
-        for (int L = 1; L <= far; L++) all += s[L] = (uint32_t)vp_differ(p, L, VP_LONG);
+        for (int L = 1; L <= far; L++) all += s[L] = (uint32_t)vp_long(p, L);
         const float unit = (float)far / (float)(all + 1); for (int L = 1; L <= far; L++) sum[L] += (float)s[L] * unit;       // each place counts the same, bright or dark
     }
     for (int L = 2 * VP_LONG; L + NEAR + 4 <= far; L += 2) {
@@ -43,11 +54,11 @@ static int vp_far(const uint8_t *const *spot, int spots, int far, double *dip) {
     free(sum); free(s);
     for (int c = 0; c < many; c++) {
         const int from = at[c] - NEAR - 4; double u[WIDE] = {0}; int i = NEAR + 4;
-        for (int k = 0; k < spots; k++) { double all = 0, t[WIDE]; for (int o = 0; o < WIDE; o += 2) all += t[o] = (double)vp_differ(spot[k], from + o, VP_LONG); for (int o = 0; o < WIDE; o += 2) u[o] += t[o] / (all + 1); }
+        for (int k = 0; k < spots; k++) { double all = 0, t[WIDE]; for (int o = 0; o < WIDE; o += 2) all += t[o] = (double)vp_long(spot[k], from + o); for (int o = 0; o < WIDE; o += 2) u[o] += t[o] / (all + 1); }
         for (int o = NEAR; o <= NEAR + 8; o += 2) if (u[o] < u[i]) i = o;
         double a = 0; for (int o = 2; o <= NEAR; o += 2) a += (i >= o ? u[i - o] : 0) + (i + o < WIDE ? u[i + o] : 0);
         int seen = 0; for (int o = 2; o <= NEAR; o += 2) seen += (i >= o) + (i + o < WIDE);
-        at[c] = from + i; is[c] = 1 - u[i] * seen / (a + 1e-9); sums[c] = 0; for (int k = 0; k < spots; k++) sums[c] += (double)vp_differ(spot[k], at[c], VP_LONG);
+        at[c] = from + i; is[c] = 1 - u[i] * seen / (a + 1e-9); sums[c] = 0; for (int k = 0; k < spots; k++) sums[c] += (double)vp_long(spot[k], at[c]);
         if (is[c] > most) most = is[c];
     }
     *dip = 0;
@@ -67,7 +78,7 @@ static double vp_seam(const uint8_t *x, int64_t n, int R) {
 static int vp_likely(const uint8_t *x, int64_t n, int far, const uint8_t **spot, int64_t *near) {
     if (far < 8 * VP_LONG) return 0;
     const int spots = vp_spots(x, n, far, spot); near[1] = near[2] = 0;
-    for (int k = 0; k < spots; k++) near[1] += vp_differ(spot[k], 1, VP_LONG), near[2] += vp_differ(spot[k], 2, VP_LONG);
+    for (int k = 0; k < spots; k++) near[1] += vp_long(spot[k], 1), near[2] += vp_long(spot[k], 2);
     VF_SAY("   picture? %d spots of %lld, %.1f from the next, %.1f from the second\n", spots, (long long)n, (double)near[1] / spots / VP_LONG, (double)near[2] / spots / VP_LONG);
     return spots >= VP_SPOTS / 4 && near[2] * 5 < near[1] * 3 ? spots : 0;
 }
@@ -81,7 +92,7 @@ static int vp_rows(const uint8_t *x, int64_t n) {
     for (int k = 0; k < spots; k++) {
         const uint8_t *const p = spot[k]; int64_t c[2] = {0};   // of one of both, every second sample is green
         for (int i = 0; i < VP_LONG; i++) c[i & 1] += abs(p[i] - p[i - R - 1]) + abs(p[i] - p[i - R + 1]);
-        e[0] += vp_differ(p, R, VP_LONG); e[1] += vp_differ(p, L, VP_LONG); e[2] += c[0] < c[1] ? c[0] : c[1]; e[3] += c[0] < c[1] ? c[1] : c[0];
+        e[0] += vp_long(p, R); e[1] += vp_long(p, L); e[2] += c[0] < c[1] ? c[0] : c[1]; e[3] += c[0] < c[1] ? c[1] : c[0];
     }
     VF_SAY("   one picture in rows of %d? dip %.2f, seam %.2f; %.1f from the next sample, %.1f from the second; %.1f from the next row, %.1f from the second, %.1f and %.1f at the corners\n", R, dip, seam, (double)near[1] / spots / VP_LONG,
         (double)near[2] / spots / VP_LONG, (double)e[0] / spots / VP_LONG, (double)e[1] / spots / VP_LONG, (double)e[2] / spots / VP_LONG, (double)e[3] / spots / VP_LONG);

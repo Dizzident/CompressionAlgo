@@ -1,0 +1,324 @@
+-- Blocks of drawings, as the tree of the decisions that give them: dw_block of prototype/fast/drawn.h, step by step.
+-- Turned back into 64 points, the coarser numbers of a block foretell the finer ones, since the points mostly have one of two levels.
+
+pub mod Values
+pub mod Writing
+
+pub from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, bit, done
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.drawn.types use Draft, Drawn, Guess, Levels, Look, Lower, Sums, Tables, View
+from Rattle.drawn.specs.Values use FAR, HALF
+from Rattle.lists.specs use get, geti, listed, wrap
+from Rattle.scans.specs use spot
+from Rattle.squares.specs use Limited, asked, five, four, kind, least, less, level, louder, mag, new, one_if, outer, rounded, signed32, signed_as, u32, vote
+from Rattle.squares.types use Plane, Predictor, Site, Spots
+from Rattle.squares.specs.Values use ZONE
+from RattleGenerated.Prelude use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Integer use floor_div, ltb_ℤ, magnitude, neg_ℤ, positive_part, ◌/ℤ◌
+pub from native.Bool use eqb, leb, ltb
+from native.List use replicate, set
+pub from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub u : ℤ → ℕ
+u v = unsigned 32 v
+
+-- ---- the waves
+
+unfoldable pub swing : ℕ → ℕ → ℤ
+swing k x =
+    let a = (2 * x + 1) * k % 32 in
+    let b = cond (ltb 16 a) (32 - a) a in cond (eqb k 0) (pos 2896) (cond (ltb 8 b) (neg_ℤ (pos (get HALF (16 - b)))) (pos (get HALF b)))
+
+abbrev pub Swings : ℤ → Type 0
+Swings v = (neg_ℤ (pos 65535) ≤ℤ v) × (v ≤ℤ pos 65535)
+
+unfoldable pub wave : ℕ → ℕ → ℤ
+wave i j = wrap (floor_div ((swing (i % 8) (j % 8) *ℤ swing (i / 8) (j / 8)) +ℤ pos 8192) (2 ^ 14))
+
+unfoldable pub wave_at : ℕ → ℤ
+wave_at n = wave (n / 64) (n % 64)
+
+unfoldable pub all_waves : List ℤ
+all_waves = listed wave_at 4096
+
+unfoldable pub shared : List ℕ → List ℤ → ℕ → ℕ → ℕ
+shared l waves i n = u32 (get l n + u (geti waves (i * 64 + n / 64) *ℤ geti waves (i * 64 + n % 64)))
+
+unfoldable pub more : List ℕ → List ℤ → ℕ → List ℕ
+more l waves i = listed (shared l waves i) 4096
+
+unfoldable pub share : List ℕ → ℕ → ℤ
+share l n = wrap (floor_div (signed32 (get l n)) (2 ^ 13))
+
+unfoldable pub shares : List ℕ → List ℤ
+shares l = listed (share l) 4096
+
+unfoldable pub known_to : ℕ → List ℤ × List ℕ
+known_to zero = ([], replicate 4096 0)
+known_to (suc z) = let was = known_to z in (was.0 ++ shares was.1, more was.1 all_waves (spot z))
+
+unfoldable pub tables : Tables
+tables = record { waves = all_waves; known = (known_to 64).0 }
+
+abbrev pub no_tables : Tables
+no_tables = record { waves = []; known = [] }
+
+-- ---- the two levels of a block
+
+unfoldable pub highest : ℕ → List ℕ → ℤ
+highest zero t = signed32 (get t 0)
+highest (suc j) t = cond (ltb_ℤ (highest j t) (signed32 (get t j))) (signed32 (get t j)) (highest j t)
+
+unfoldable pub lowest : ℕ → List ℕ → ℤ
+lowest zero t = signed32 (get t 0)
+lowest (suc j) t = cond (ltb_ℤ (signed32 (get t j)) (lowest j t)) (signed32 (get t j)) (lowest j t)
+
+unfoldable pub sums : ℕ → List ℕ → ℤ → Sums
+sums zero t mid = record { above = 0; up = 0; all = 0 }
+sums (suc j) t mid =
+    let s = sums j t mid in
+    let v = signed32 (get t j) in
+    let part = u (floor_div v (2 ^ 5)) in
+    record { above = cond (ltb_ℤ mid v) (u32 (s.above + 1)) s.above; up = cond (ltb_ℤ mid v) (u32 (s.up + part)) s.up; all = u32 (s.all + part) }
+
+unfoldable pub mean : ℕ → ℕ → ℤ
+mean sum n = cond (ltb 0 n) (signed32 (u32 (u (signed32 sum /ℤ pos n) * 32))) (pos 0)
+
+unfoldable pub minus : ℤ → ℤ → ℤ
+minus a b = signed32 (u32 (u a + 4294967296 - u b))
+
+unfoldable pub apart : ℕ → List ℕ → ℤ → ℤ → ℤ → ℕ
+apart zero t mid hi lo = 0
+apart (suc j) t mid hi lo = let v = signed32 (get t j) in u32 (apart j t mid hi lo + magnitude (minus (cond (ltb_ℤ mid v) hi lo) v) / 64)
+
+unfoldable pub look : List ℕ → Look
+look t =
+    let mid = floor_div (highest 64 t +ℤ lowest 64 t) (2 ^ 1) in
+    let s = sums 64 t mid in
+    let hi = cond (ltb 0 s.above) (mean s.up s.above) mid in
+    let lo = mean (u32 (s.all + 4294967296 - s.up)) (64 - s.above) in
+    let between = minus hi lo in
+    record {
+      hi = hi; lo = lo; mid = mid; above = s.above; between = between; off = cond (ltb_ℤ between (pos 4096)) 64 (apart 64 t mid hi lo * 64 / magnitude between)
+    }
+
+-- ---- points set to two levels
+
+unfoldable pub side : List ℕ → ℕ → ℤ → Bool → Bool
+side t j mid few = let up = ltb_ℤ mid (signed32 (get t j)) in cond few up (not up)
+
+unfoldable pub marked : ℕ → List ℕ → ℤ → Bool → List ℕ
+marked zero t mid few = replicate 64 0
+marked (suc j) t mid few = set (marked j t mid few) j (cond (side t j mid few) 2048 0)
+
+unfoldable pub without : ℕ → List ℕ → List ℤ → ℕ → List ℕ
+without zero v known at = v
+without (suc i) v known at = let was = without i v known at in set was i (u32 (get was i + 4294967296 - u (geti known (at + i))))
+
+unfoldable pub drained : ℕ → List ℕ → List ℕ → List ℤ → ℕ → ℤ → Bool → List ℕ
+drained zero v t known z mid few = v
+drained (suc j) v t known z mid few =
+    let was = drained j v t known z mid few in cond (side t j mid few) (without 64 was known ((z * 64 + j) * 64)) was
+
+unfoldable pub moved : ℕ → List ℕ → List ℕ → ℤ → List ℕ
+moved zero t v d = replicate 64 0
+moved (suc j) t v d = set (moved j t v d) j (u32 (get t j + u (floor_div (signed32 (u32 (u (wrap (signed32 (get v j))) * u d))) (2 ^ 3))))
+
+unfoldable pub again : List ℕ → List ℤ → ℕ → Look → List ℕ
+again t known z l =
+    let few = leb l.above 32 in
+    let d = floor_div l.between (2 ^ 8) in moved 64 t (drained 64 (marked 64 t l.mid few) t known z l.mid few) (cond few d (neg_ℤ d))
+
+-- ---- guesses at a number
+
+unfoldable pub upper : ℕ → List ℕ → ℤ → List ℤ → ℕ → ℕ
+upper zero t mid waves i = 0
+upper (suc j) t mid waves i =
+    let was = upper j t mid waves i in cond (ltb_ℤ mid (signed32 (get t j))) (u32 (was + u (geti waves (i * 64 + j)))) was
+
+unfoldable pub outside : ℤ → Levels → ℤ
+outside v l = cond (ltb_ℤ l.hi v) (minus l.hi v) (cond (ltb_ℤ v l.lo) (minus l.lo v) (pos 0))
+
+unfoldable pub beyond : ℕ → List ℕ → Levels → List ℤ → ℕ → ℕ
+beyond zero t l waves i = 0
+beyond (suc j) t l waves i =
+    u32 (beyond j t l waves i + u32 (u (floor_div (outside (signed32 (get t j)) l) (2 ^ 6)) * u (geti waves (i * 64 + j))))
+
+unfoldable pub say : ℤ → ℕ → ℤ
+say sum inverse =
+    let v = floor_div sum (2 ^ 17) in
+    rounded (u (cond (ltb_ℤ v (neg_ℤ (pos 536870912))) (neg_ℤ (pos 536870912)) (cond (ltb_ℤ (pos 536870912) v) (pos 536870912) v))) inverse
+
+unfoldable pub fresh : Draft → List ℤ → ℕ → Draft
+fresh w known z =
+    let t1 = again w.now known z (look w.now) in cond (ltb 0 (z % 2)) (record w { t = w.now; t1 = t1; own = look t1 }) w
+
+unfoldable pub guess : Draft → Levels → List ℤ → ℕ → ℕ → Guess
+guess w l waves i inverse =
+    record {
+      own = say (w.own.between *ℤ signed32 (upper 64 w.t1 w.own.mid waves i)) inverse;
+      usual = say (minus l.hi l.lo *ℤ signed32 (upper 64 w.t (floor_div (l.hi +ℤ l.lo) (2 ^ 1)) waves i)) inverse;
+      cut = say (signed32 (beyond 64 w.t l waves i) *ℤ pos 64) inverse
+    }
+
+-- ---- the size
+
+unfoldable pub strong : ℤ → ℕ
+strong e = level ((magnitude e + 32) / 64)
+
+unfoldable pub view : List ℤ → Site → Draft → Guess → ℕ → View
+view x q w g i =
+    let before = cond (ltb 0 (i % 8)) (least (mag x (q.here + i - 1)) 3) 0 in
+    let above = cond (leb 8 i) (least (mag x (q.here + i - 8)) 3) 0 in
+    let zone = get ZONE i % 6 in
+    record {
+      own = strong g.own; usual = strong g.usual; cut = strong g.cut; around = level (get w.around (i / 8 * 10 + i % 8 + 22)); far = get FAR (least w.own.off 23) % 8;
+      two = before * 4 + above; zone = zone; set = zone + 8 * cond (ltb w.seen 1) 0 (cond (ltb w.seen 4) 1 (cond (ltb w.seen 12) 2 3))
+    }
+
+abbrev pub Viewed : View → Type 0
+Viewed v = (v.own < 12) × (v.usual < 12) × (v.cut < 12) × (v.around < 12) × (v.far < 8) × (v.two < 16) × (v.zone < 6) × (v.set < 32)
+
+unfoldable pub spots : View → ℕ → ℕ → ℕ → ℕ → ℕ → Spots
+spots v k i z past part =
+    let r = (k * 6 + v.zone) * 3 + part in
+    let at = ((k * 64 + i) * 3 + part) * 12 in
+    record {
+      a = 97536 + ((r * 12 + v.own) * 16 + v.two) * 4; b = (at + v.around) * 4; c = 18432 + (((k * 8 + z / 8) * 3 + part) * 64 + past) * 4;
+      d = 30720 + ((r * 12 + v.own) * 8 + v.far) * 4; e = 44544 + ((r * 12 + v.usual) * 8 + v.far) * 4; f = 58368 + ((r * 12 + v.cut) * 12 + v.around) * 4;
+      g = 79104 + (at + v.usual) * 4; many = 7
+    }
+
+unfoldable pub amount : View → ℕ → ℕ → ℕ → ℕ → ℕ → Predictor → Tree (ℕ × Predictor)
+amount v k i z past least m =
+    let w = (k * 32 + v.set) * 96 in
+    bind (asked (4 - least) (spots v k i z past 0) least w m)
+      (λ a. cond (ltb a.0 4) (done a)
+        (bind (asked 4 (spots v k i z past 1) 0 (w + 32) a.1)
+          (λ b. cond (ltb b.0 4) (done (4 + b.0, b.1)) (bind (asked 4 (spots v k i z past 2) 0 (w + 64) b.1) (λ c. done (8 + c.0, c.1))))))
+
+-- ---- the sign
+
+unfoldable pub leaning : ℕ → ℤ → ℕ
+leaning l e = 2 * l + one_if (ltb_ℤ e (pos 0))
+
+unfoldable pub half : ℕ → ℤ → ℕ
+half l e = cond (ltb l 2) 0 (cond (ltb l 5) 1 (cond (ltb l 8) 2 3)) * 2 + one_if (ltb_ℤ e (pos 0))
+
+unfoldable pub asks : Plane → List ℕ → ℕ → ℤ
+asks p edges i = cond (outer i) (rounded (get edges (cond (ltb i 8) i (8 + i / 8))) (get p.inverse i)) (pos 0)
+
+unfoldable pub signs : View → Guess → ℕ → ℕ → ℕ → ℤ → Spots
+signs v g k i bits e =
+    let r = k * 6 + v.zone in
+    five (125184 + (r * 8 + v.far) * 24 + leaning v.own g.own) (127488 + (r * 8 + v.far) * 24 + leaning v.usual g.usual) (129792 + r * 24 + leaning v.cut g.cut)
+      (130080 + r * 512 + half v.own g.own * 64 + half v.usual g.usual * 8 + half v.cut g.cut)
+      (cond (outer i) (136224 + r * 24 + leaning (strong e) e) (136512 + (r * 12 + least bits 11) * 24 + leaning v.own g.own))
+
+-- ---- the lower bits
+
+abbrev pub Lowers : Lower → Type 0
+Lowers l = (l.k < 2) × (l.i < 64) × (l.zone < 6) × (l.g ≤ 12)
+
+unfoldable pub there : ℤ → ℕ → ℕ → ℕ
+there v r b =
+    let d = floor_div (v -ℤ pos ((2 * r + 1) * 64 * 2 ^ b)) (2 ^ (b + 4)) in
+    cond (ltb_ℤ d (neg_ℤ (pos 8))) 0 (cond (ltb_ℤ (pos 7) d) 15 (positive_part (d +ℤ pos 8)))
+
+unfoldable pub lower_spots : Lower → ℕ → ℕ → Spots
+lower_spots l r b =
+    let nth = l.g - 1 - b in
+    let few = least l.g 11 in
+    let row = (((l.k * 6 + l.zone) * 12 + few) * 4 + nth) * 16 in
+    four (139968 + ((l.k * 64 + l.i) * 12 + few) * 4 + nth) (146112 + row + there l.own r b) (155328 + row + there l.usual r b) (164544 + row + there l.cut r b)
+
+unfoldable pub lower_bit : Lower → ℕ → ℕ → Predictor → Tree (Bool × Predictor)
+lower_bit l r b m =
+    cond (ltb 3 (l.g - 1 - b)) (bind (bit 2048) (λ b. done (b, m))) (vote (lower_spots l r b) 0 (6144 + (l.k * 12 + least l.g 11) * 8) false m)
+
+-- The next n bits of a number that begins as r.
+unfoldable pub lower : (n : ℕ) → Lower → ℕ → Predictor → Tree (ℕ × Predictor)
+lower zero l r m = done (r, m)
+lower (suc b) l r m = bind (lower_bit l r (suc b) m) (λ t. lower b l (r % 32768 * 2 + one_if t.0) t.1)
+
+-- ---- a block
+
+unfoldable pub added : ℕ → List ℕ → List ℤ → ℕ → ℕ → List ℕ
+added zero now waves i by = now
+added (suc j) now waves i by = let was = added j now waves i by in set was j (u32 (get was j + u32 (by * u (geti waves (i * 64 + j)))))
+
+unfoldable pub heard : Draft → List ℤ → ℕ → ℕ → ℤ → ℕ → Draft
+heard w waves i r y step =
+    let c = i / 8 * 10 + i % 8 + 22 in
+    let two = u32 (r * 2) in
+    let by = u (y *ℤ pos step) in
+    let e = cond (leb 8 i) (less w.edges (i % 8) (u32 (by * 181))) w.edges in
+    record w {
+      edges = cond (ltb 0 (i % 8)) (less e (8 + i / 8) (u32 (by * 181))) e;
+      around = louder (louder (louder (louder (louder w.around (c + 1) two) (c + 10) two) (c + 11) r) (c + 2) r) (c + 20) r; now = added 64 w.now waves i by;
+      seen = least w.seen 63 + 1
+    }
+
+unfoldable pub lowered : View → Guess → ℕ → ℕ → ℕ → Bool → Lower
+lowered v g k i bits minus =
+    record {
+      k = k; i = i; zone = v.zone; g = bits; own = cond minus (neg_ℤ g.own) g.own; usual = cond minus (neg_ℤ g.usual) g.usual; cut = cond minus (neg_ℤ g.cut) g.cut
+    }
+
+unfoldable pub not_zero : View → Guess → ℕ → ℕ → ℕ → ℤ → Predictor → Tree (ℤ × Predictor)
+not_zero v g k i bits e m =
+    bind (vote (signs v g k i bits e) 0 (6336 + (k * 6 + v.zone) * 8) false m)
+      (λ n. bind (lower (bits - 1) (lowered v g k i bits n.0) 1 n.1) (λ r. done (wrap (signed_as n.0 r.0), r.1)))
+
+abbrev pub Going : Type 0
+Going = Predictor × Plane × Draft
+
+unfoldable pub after_one : List ℤ → Site → ℕ → Plane → Draft → ℤ × Predictor → Going
+after_one waves q i p w y = (y.1, record p { x = set p.x (q.here + i) y.0 }, heard w waves i (magnitude y.0) y.0 (get p.step i))
+
+unfoldable pub one : Tables → Levels → Site → ℕ → ℕ → Going → Tree Going
+one t l q z past (m, p, w) =
+    let i = spot z in
+    let w1 = fresh w t.known z in
+    let g = guess w1 l t.waves i (get p.inverse i) in
+    let v = view p.x q w1 g i in
+    bind (amount v (kind p) i z past (cond (eqb z past) 1 0) m)
+      (λ a. cond (eqb a.0 0) (done (a.1, p, w1)) (bind (not_zero v g (kind p) i a.0 (asks p w1.edges i) a.1) (λ y. done (after_one t.waves q i p w1 y))))
+
+unfoldable pub drawn : Drawn
+drawn = record { m = new 173760 6432; hi = replicate 3 520192; lo = replicate 3 4294443008 }
+
+abbrev pub not_drawn : Drawn
+not_drawn = record { m = record { c = []; w = [] }; hi = []; lo = [] }
+
+unfoldable pub nearer : List ℕ → ℕ → ℤ → List ℕ
+nearer l i to = let was = get l i in set l i (u32 (was + u (minus to (signed32 was) /ℤ pos 8)))
+
+unfoldable pub settled : Drawn → ℕ → List ℕ → Drawn
+settled d color now =
+    let l = look now in
+    cond (ltb_ℤ (pos 122880) l.between) (cond (ltb l.off 17) (record d { hi = nearer d.hi color l.hi; lo = nearer d.lo color l.lo }) d) d
+
+unfoldable pub begin : Plane → Tables → Site → List ℕ → Draft
+begin p t q edges =
+    record {
+      edges = edges; around = replicate 120 0; seen = 0; now = replicate 64 (u32 (u (geti p.x q.here *ℤ pos (get p.step 0)) * u (geti t.waves 0)));
+      t = replicate 64 0; t1 = replicate 64 0; own = record { hi = pos 0; lo = pos 0; mid = pos 0; above = 0; between = pos 0; off = 0 }
+    }
+
+-- The next n numbers from number z on.
+unfoldable pub coarser : (n : ℕ) → Tables → Levels → Site → ℕ → ℕ → Going → Tree Going
+coarser zero t l q z past s = done s
+coarser (suc n) t l q z past s = bind (one t l q z past s) (coarser n t l q (suc z) past)
+
+abbrev pub Made : Type 0
+Made = Drawn × Plane
+
+unfoldable pub levels : Drawn → ℕ → Levels
+levels d color = record { hi = signed32 (get d.hi color); lo = signed32 (get d.lo color) }
+
+unfoldable pub block : Tables → Site → List ℕ → ℕ → Made → Tree Made
+block t q edges past (d, p) =
+    bind (coarser past t (levels d p.color) q 1 past (d.m, p, begin p t q edges)) (λ s. done (settled (record d { m = s.0 }) p.color s.2.now, s.1))

@@ -1,0 +1,799 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Pictures of few colors, a byte for each pixel: `ak_run` of `prototype/fast/asked.h`. A pixel is nearly always the color at its left or the one above it, so these two are
+//! asked for, and only what is neither gets its color named, bit by bit. In a flat stretch one question settles 16 pixels. The same code reads and writes: what is to be written
+//! is only wished for, and `write` looks whether what comes out is what was meant.
+
+use choices::Source;
+use distance::said;
+use lists::{at16, at32, at8, float, level, put16, put32, put8, put_real, real, squashed, whole};
+use mirror::{Side, Target};
+use squares::after;
+use std::num::MaybeNan;
+use wishes::counted;
+
+ghost { from native.List use drop, replicate, set };
+ghost { from Rattle.choices.specs use ended, start, walk };
+ghost { from Rattle.lists.specs use get };
+ghost { from Rattle.mirror.specs use Goes };
+
+// ---- a decision
+
+const UNUSED: u32 = 2147483648; // a counter that was never asked: a chance of 1/2
+
+/// A counter. One that isn't there counts as never asked.
+#[inline(always)]
+fn counter(l: &[u32], i: usize) -> u32
+    ensures { result ≡ specs.counter l.now i }
+{
+    if i < l.len() { l[i] } else { UNUSED }
+}
+
+/// Where the eight counters of a decision are.
+#[derive(Clone, Copy)]
+pub struct Spots {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub d: usize,
+    pub e: usize,
+    pub f: usize,
+    pub g: usize,
+    pub h: usize,
+}
+
+/// The counters: 22 bits for the chance of a yes or a 1, 10 for how often each was asked.
+#[derive(Clone, Copy)]
+pub struct Counters {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub e: u32,
+    pub f: u32,
+    pub g: u32,
+    pub h: u32,
+}
+
+/// What each of them says, or how much it counts.
+#[derive(Clone, Copy)]
+pub struct Eight {
+    pub a: MaybeNan<f32>,
+    pub b: MaybeNan<f32>,
+    pub c: MaybeNan<f32>,
+    pub d: MaybeNan<f32>,
+    pub e: MaybeNan<f32>,
+    pub f: MaybeNan<f32>,
+    pub g: MaybeNan<f32>,
+    pub h: MaybeNan<f32>,
+}
+
+/// Counters, and sets of eight weights for them.
+#[derive(Drop)]
+pub struct Book {
+    pub counters: Vec<u32>,
+    pub weights: Vec<MaybeNan<f32>>,
+}
+
+#[inline(always)]
+fn read(l: &[u32], at: &Spots, k: usize) -> Counters
+    requires { specs.Near at.now × (k < 16) }
+    ensures { result ≡ specs.read l.now at.now k }
+{
+    Counters {
+        a: counter(l, at.a + k),
+        b: counter(l, at.b + k),
+        c: counter(l, at.c + k),
+        d: counter(l, at.d + k),
+        e: counter(l, at.e + k),
+        f: counter(l, at.f + k),
+        g: counter(l, at.g + k),
+        h: counter(l, at.h + k),
+    }
+}
+
+#[inline(always)]
+fn hear(c: &Counters) -> Eight
+    ensures { result ≡ specs.hear c.now }
+{
+    Eight { a: said(c.a), b: said(c.b), c: said(c.c), d: said(c.d), e: said(c.e), f: said(c.f), g: said(c.g), h: said(c.h) }
+}
+
+/// The sums of two sets of weights.
+#[inline(always)]
+fn joined(l: &[MaybeNan<f32>], v: usize, w: usize) -> Eight
+    requires { (v < 2 ^ 20) × (w < 2 ^ 20) }
+    ensures { result ≡ specs.joined l.now v w }
+{
+    Eight {
+        a: real(l, v) + real(l, w),
+        b: real(l, v + 1) + real(l, w + 1),
+        c: real(l, v + 2) + real(l, w + 2),
+        d: real(l, v + 3) + real(l, w + 3),
+        e: real(l, v + 4) + real(l, w + 4),
+        f: real(l, v + 5) + real(l, w + 5),
+        g: real(l, v + 6) + real(l, w + 6),
+        h: real(l, v + 7) + real(l, w + 7),
+    }
+}
+
+/// What all of them say together, as 256 times a natural logarithm. The order of the sums is C's.
+#[inline(always)]
+fn together(x: &Eight, w: &Eight) -> MaybeNan<f32>
+    ensures { result ≡ specs.together x.now w.now }
+{
+    let left = (w.a * x.a + w.e * x.e) + (w.c * x.c + w.g * x.g);
+    let right = (w.b * x.b + w.f * x.f) + (w.d * x.d + w.h * x.h);
+    (left + right) * float(0x43317218) // 177.445678
+}
+
+#[inline(always)]
+fn teach(l: &mut Vec<MaybeNan<f32>>, v: usize, x: &Eight, e: MaybeNan<f32>)
+    requires { v < 2 ^ 20 }
+    ensures { l.new ≡ specs.teach l.old v x.now e }
+{
+    let y = Eight { a: real(l, v), b: real(l, v + 1), c: real(l, v + 2), d: real(l, v + 3), e: real(l, v + 4), f: real(l, v + 5), g: real(l, v + 6), h: real(l, v + 7) };
+    put_real(l, v, x.a.mul_add(e, y.a));
+    put_real(l, v + 1, x.b.mul_add(e, y.b));
+    put_real(l, v + 2, x.c.mul_add(e, y.c));
+    put_real(l, v + 3, x.d.mul_add(e, y.d));
+    put_real(l, v + 4, x.e.mul_add(e, y.e));
+    put_real(l, v + 5, x.f.mul_add(e, y.f));
+    put_real(l, v + 6, x.g.mul_add(e, y.g));
+    put_real(l, v + 7, x.h.mul_add(e, y.h));
+}
+
+#[inline(always)]
+fn learn(l: &mut Vec<u32>, at: &Spots, k: usize, c: &Counters, bit: bool)
+    requires { specs.Near at.now × (k < 16) }
+    ensures { l.new ≡ specs.learn l.old at.now k c.now bit }
+{
+    put32(l, at.a + k, after(c.a, bit));
+    put32(l, at.b + k, after(c.b, bit));
+    put32(l, at.c + k, after(c.c, bit));
+    put32(l, at.d + k, after(c.d, bit));
+    put32(l, at.e + k, after(c.e, bit));
+    put32(l, at.f + k, after(c.f, bit));
+    put32(l, at.g + k, after(c.g, bit));
+    put32(l, at.h + k, after(c.h, bit));
+}
+
+/// How often it was a yes where the counters said about this much: between the two nearest of the 33 from `o` on.
+#[inline(always)]
+fn often_at(often: &[u16], o: usize, z: usize) -> u32
+    requires { (o < 2 ^ 20) × (z < 4096) }
+    ensures value { result ≡ specs.often_at often.now o z }
+    ensures small { result < 4096 }
+{
+    let f = (z % 128) as u32;
+    (at16(often, o + z / 128) as u32 * (128 - f) + at16(often, o + z / 128 + 1) as u32 * f) / 2048
+}
+
+/// The mean of what the counters say and of what came of it, but never sure.
+#[inline(always)]
+fn chance(p: u32, q: u32) -> u32
+    requires { (p < 4096) × (q < 4096) }
+    ensures value { result ≡ specs.chance p q }
+    ensures small { result < 4096 }
+{
+    let last = (p + q) / 2;
+    if last < 1 { 1 } else { last }
+}
+
+/// Where a decision is made: the places of its counters and which of the 16 there, its two sets of weights, and what it was like before.
+#[derive(Clone, Copy)]
+pub struct Case {
+    pub k: usize,
+    pub v: usize,
+    pub w: usize,
+    pub o: usize,
+}
+
+/// A decision by eight counters. All that spoke learn from it.
+fn vote<S: Side>(s: &mut S, m: &mut Book, often: &mut Vec<u16>, at: &Spots, q: &Case, want: bool) -> bool
+    requires { specs.Near at.now × specs.Fair q.now }
+    ensures goes { Goes S-Side.writes (specs.vote at.now q.now m.old often.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new, often.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+{
+    let c = read(&m.counters, at, q.k);
+    let x = hear(&c);
+    let y = together(&x, &joined(&m.weights, q.v, q.w));
+    let z = level(y);
+    let p = squashed(y);
+    let bit = s.bit(chance(p, often_at(often, q.o, z)), want);
+    let o = q.o + z / 128 + if z % 128 > 63 { 1 } else { 0 };
+    let was = at16(often, o);
+    put16(often, o, if bit { was + (65535 - was) / 32 } else { was - ((was as u32 + 31) / 32) as u16 });
+    let e = whole(if bit { 4096 - p as i64 } else { 0 - p as i64 }) * float(0x35e32166); // 0.01 * 0.69314718 / 4096
+    teach(&mut m.weights, q.v, &x, e);
+    teach(&mut m.weights, q.w, &x, e);
+    learn(&mut m.counters, at, q.k, &c, bit);
+    bit
+}
+
+// ---- what stands around a pixel
+
+const NEAR: u64 = 0xD6E8FEB86659FD93;
+const OVER: u64 = 0xA0761D6478BD642F;
+const HIGH: u64 = 0xE7037ED1A0B428DB;
+const FAR: u64 = 0x8EBC6AF09C88C6E3;
+const NONE: u32 = 256; // no color
+const NOWHERE: usize = 549755813888; // no counter is there
+
+#[inline(always)]
+fn num(b: bool) -> usize
+    ensures value { result ≡ specs.num b }
+    ensures small { result ≤ 1 }
+{
+    if b { 1 } else { 0 }
+}
+
+/// The 8 pixels from i on, the first one lowest.
+#[inline(always)]
+fn eight(l: &[u8], i: usize) -> u64
+    requires { i < 2 ^ 62 }
+    ensures value { result ≡ specs.eight l.now i }
+    ensures small { result < 2 ^ 64 }
+{
+    let low = at8(l, i) as u64 + at8(l, i + 1) as u64 * 256 + at8(l, i + 2) as u64 * 65536 + at8(l, i + 3) as u64 * 16777216;
+    let high = at8(l, i + 4) as u64 + at8(l, i + 5) as u64 * 256 + at8(l, i + 6) as u64 * 65536 + at8(l, i + 7) as u64 * 16777216;
+    low + high * 4294967296
+}
+
+/// The highest bits of a product.
+#[inline(always)]
+fn hash(v: u64, bits: u32) -> usize
+    requires { bits < 64 }
+    ensures value { result ≡ specs.hash v bits }
+    ensures small { result < 2 ^ bits }
+{
+    let h = (v ^ (v >> 32)).wrapping_mul(0x9E3779B97F4A7C15);
+    ((h >> 1) >> (63 - bits)) as usize
+}
+
+/// The pixels around the next one: beside it, in the row above and in the two above that.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub left: u8,
+    pub left2: u8,
+    pub up: u8,
+    pub up2: u8,
+    pub upleft: u8,
+    pub upright: u8,
+    pub alike: usize, // which of them have the same color
+    pub beside: u64,  // the 8 before it
+    pub above: u64,   // 8 from 3 before to 4 behind it, a row above
+    pub over: u64,    // and two above
+    pub high: u64,    // the one three rows above
+    pub large: u64,   // a hash of 45, with which a letter is known once its first rows are
+}
+
+/// A hash of 45 pixels. The place of the next one is p.
+#[inline(always)]
+fn large(l: &[u8], p: usize, row: usize) -> u64
+    requires { (80 ≤ row) × (row * 3 + 16 ≤ p) × (p < 2 ^ 61) }
+    ensures { result ≡ specs.large l.now p row }
+{
+    let (a0, a1) = (eight(l, p - row - 6), eight(l, p - row + 2));
+    let (b0, b1) = (eight(l, p - row * 2 - 6), eight(l, p - row * 2 + 2));
+    let (c0, c1) = (eight(l, p - row * 3 - 5), eight(l, p - row * 3 + 3));
+    let one = a1 % 1099511627776 + b1 % 16777216 * 1099511627776;
+    let two = b1 / 16777216 % 65536 + c1 % 16777216 * 65536;
+    let more = one.wrapping_mul(NEAR).wrapping_add(two.wrapping_mul(OVER));
+    let x = (eight(l, p - 8).wrapping_mul(NEAR) ^ a0).wrapping_mul(OVER) ^ b0;
+    x.wrapping_mul(HIGH) ^ (more ^ c0).wrapping_mul(FAR)
+}
+
+#[inline(always)]
+fn view(l: &[u8], row: usize) -> View
+    requires { (80 ≤ row) × (row * 3 + 16 ≤ length l.now) × (length l.now < 2 ^ 61) }
+    ensures value { result ≡ specs.view l.now row }
+    ensures small { result.alike < 256 }
+{
+    let p = l.len();
+    let (left, left2) = (at8(l, p - 1), at8(l, p - 2));
+    let (up, up2, up3) = (at8(l, p - row), at8(l, p - row * 2), at8(l, p - row * 3));
+    let (upleft, upright) = (at8(l, p - row - 1), at8(l, p - row + 1));
+    let three = num(left == up) + num(up == upleft) * 2 + num(left == upleft) * 4 + num(up == upright) * 8;
+    let more = num(left == left2) + num(up == up2) * 2 + num(upleft == at8(l, p - row - 2)) * 4 + num(upright == at8(l, p - row + 2)) * 8;
+    View {
+        left, left2, up, up2, upleft, upright,
+        alike: three + more * 16,
+        beside: eight(l, p - 8),
+        above: eight(l, p - row - 3),
+        over: eight(l, p - row * 2 - 3),
+        high: up3 as u64,
+        large: large(l, p, row),
+    }
+}
+
+/// A picture: how long its rows are, how many bits its colors have, and how large its tables are.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub row: usize,
+    pub deep: u32,
+    pub bits: u32,
+    pub size: usize,
+}
+
+/// The pixels so far, and what is known of them.
+#[derive(Drop)]
+pub struct Canvas {
+    pub out: Vec<u8>, // white before the first row, and then the pixels
+    pub down: Vec<u8>, // for how many rows the color above has stood, by column
+    pub last: Vec<u32>, // where such surroundings stood last
+    pub flat: Vec<u16>, // whether a flat stretch goes on, by whether the last two did
+    pub hist: usize,
+    pub col: usize,
+    pub until: usize, // up to here it is known that no flat stretch goes on
+    pub from: usize,  // the pixel that followed where the same stood before
+    pub len: usize,   // for how many pixels it was right to look there, up to 15, or 0 if there is no such place
+}
+
+/// How many white pixels are in front.
+#[inline(always)]
+fn frame(row: usize) -> usize
+    requires { row < 2 ^ 20 }
+    ensures { result ≡ row * 3 + 16 }
+{
+    row * 3 + 16
+}
+
+/// k columns on.
+#[inline(always)]
+fn along(col: usize, k: usize, row: usize) -> usize
+    requires { (col < 2 ^ 20) × (k < 2 ^ 20) }
+    ensures { result ≡ specs.along col k row }
+{
+    if col + k >= row { 0 } else { col + k }
+}
+
+/// Looks for the same surroundings, and notes that they stand here.
+#[inline(always)]
+fn meet(c: &mut Canvas, v: &View, q: &Shape)
+    requires { specs.Sound q.now c.old }
+    ensures value { c.new ≡ specs.meet q.now v.now c.old }
+    ensures sound { specs.Sound q.now c.new }
+{
+    let d = at8(&c.down, c.col);
+    put8(&mut c.down, c.col, if v.up != v.up2 { 1 } else if d < 255 { d + 1 } else { 255 });
+    let i = hash(wide(v).wrapping_add((v.beside & 0x000000ff00000000).wrapping_mul(FAR)).wrapping_add((v.above & 0x00ff0000000000ff).wrapping_mul(HIGH)), q.bits);
+    if c.len == 0 {
+        c.from = at32(&c.last, i) as usize;
+        c.len = if c.from > 0 { 1 } else { 0 };
+    }
+    put32(&mut c.last, i, ((c.out.len() - frame(q.row)) % 4294967296) as u32);
+}
+
+/// A hash of 16 pixels around the next one, before its last step.
+#[inline(always)]
+fn wide(v: &View) -> u64
+    ensures { result ≡ specs.wide v.now }
+{
+    let low = (v.beside & 0xffffff0000000000).wrapping_mul(NEAR).wrapping_add((v.above & 0x0000ffffffffff00).wrapping_mul(OVER));
+    low.wrapping_add((v.over & 0x000000ffffff0000).wrapping_mul(HIGH)).wrapping_add(v.high.wrapping_mul(FAR))
+}
+
+/// The color that stood behind the same surroundings, or none.
+#[inline(always)]
+fn told(c: &Canvas, q: &Shape) -> u32
+    requires { specs.Sound q.now c.now }
+    ensures value { result ≡ specs.told q.now c.now }
+    ensures small { result ≤ 256 }
+{
+    if c.len > 0 { at8(&c.out, frame(q.row) + c.from) as u32 } else { NONE }
+}
+
+/// Where counter table k has the place of a hash.
+#[inline(always)]
+fn spot(k: usize, h: u64, bits: u32) -> usize
+    requires { (k < 8) × (bits ≤ 18) }
+    ensures value { result ≡ specs.spot k h bits }
+    ensures small { result < 2 ^ 23 }
+{
+    ((k << bits) + hash(h.wrapping_add((k as u64).wrapping_mul(FAR)), bits)) * 2
+}
+
+/// Seven counters by what stands around, and none yet by what is told.
+#[inline(always)]
+fn spots(v: &View, down: u8, bits: u32) -> Spots
+    requires { (bits ≤ 18) × (v.now.alike < 256) }
+    ensures value { result ≡ specs.spots v.now down bits }
+    ensures small { specs.Low result }
+{
+    let near = (v.beside & 0xffff000000000000).wrapping_mul(NEAR).wrapping_add((v.above & 0x000000ffffff0000).wrapping_mul(OVER)).wrapping_add((v.over & 0x00000000ff000000).wrapping_mul(HIGH));
+    let row = (v.beside >> 56).wrapping_mul(FAR).wrapping_add((v.above & 0x0000ffffff000000).wrapping_mul(OVER));
+    let two = v.left as u64 * 256 + v.up as u64 + v.upright as u64 * 65536 + down as u64 * 16777216;
+    Spots {
+        a: spot(0, near, bits),
+        b: spot(1, wide(v), bits),
+        c: spot(2, row, bits),
+        d: spot(3, (v.alike as u64).wrapping_mul(NEAR), bits),
+        e: spot(4, v.large, bits),
+        f: spot(5, two.wrapping_mul(OVER), bits),
+        g: spot(6, (v.beside >> 16).wrapping_mul(NEAR), bits),
+        h: 0,
+    }
+}
+
+/// How many of the seven were never asked.
+#[inline(always)]
+fn fresh(l: &[u32], at: &Spots) -> usize
+    ensures value { result ≡ specs.fresh l.now at.now }
+    ensures small { result ≤ 7 }
+{
+    let four = num(counter(l, at.a) == UNUSED) + num(counter(l, at.b) == UNUSED) + num(counter(l, at.c) == UNUSED) + num(counter(l, at.d) == UNUSED);
+    four + num(counter(l, at.e) == UNUSED) + num(counter(l, at.f) == UNUSED) + num(counter(l, at.g) == UNUSED)
+}
+
+// ---- a pixel
+
+/// What learns.
+#[derive(Drop)]
+pub struct Learned {
+    pub asks: Book, // for the questions
+    pub names: Book, // for the bits of a color
+    pub often: Vec<u16>, // how often it was a yes: for 1024 kinds of surroundings, 33 chances each
+}
+
+/// What a pixel is asked by.
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub at: Spots,
+    pub said: u32, // the color that is told, or none
+    pub long: usize, // for how long that was right, up to 15
+    pub fresh: usize,
+}
+
+/// The counter for a color that is told: whether it is the one that is asked for.
+#[inline(always)]
+fn believed(x: &Site, color: u8, bits: u32) -> usize
+    requires { (bits ≤ 18) × (x.now.long ≤ 15) }
+    ensures value { result ≡ specs.believed x.now color bits }
+    ensures small { result + 16 ≤ 2 ^ 40 }
+{
+    if x.long > 0 { (7usize << bits) * 2 + x.long * 4 + num(x.said == color as u32) * 2 } else { NOWHERE }
+}
+
+/// How the color at the left stands to the others.
+#[inline(always)]
+fn left_kind(v: &View, said: u32) -> usize
+    ensures value { result ≡ specs.left_kind v.now said }
+    ensures small { result < 128 }
+{
+    let w = v.left;
+    let few = num(v.upleft == w) + num(v.upright == w) * 2 + num(said == w as u32) * 4 + num(w == v.up) * 8;
+    few + num(v.up == v.upleft) * 16 + num(v.up == v.upright) * 32 + num(w == v.left2) * 64
+}
+
+/// And how the one above does.
+#[inline(always)]
+fn up_kind(v: &View, said: u32) -> usize
+    ensures value { result ≡ specs.up_kind v.now said }
+    ensures small { result < 128 }
+{
+    let n = v.up;
+    let few = num(v.upleft == n) + num(v.upright == n) * 2 + num(said == n as u32) * 4 + num(v.upleft == v.left) * 8;
+    few + num(n == v.up2) * 16 + num(v.upright == v.left) * 32 + num(v.left == v.left2) * 64
+}
+
+/// Is it the color at the left, or the one above? Else there is none yet.
+fn asked<S: Side>(s: &mut S, m: &mut Learned, v: &View, x: &Site, q: &Shape, want: u32) -> u32
+    requires { specs.Fit v.now x.now q.now }
+    ensures goes { Goes S-Side.writes (specs.asked v.now x.now q.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures small { result ≤ 256 }
+    ensures wanted { S-Side.writes ≡ true → (result ≡ want) ⊎ (result ≡ 256) }
+{
+    let known = x.fresh * 16 + x.long;
+    let mut at = x.at;
+    at.h = believed(x, v.left, q.bits);
+    let first = Case { k: 0, v: left_kind(v, x.said) * 8, w: (known + 1024) * 8, o: v.alike * 33 };
+    if vote(s, &mut m.asks, &mut m.often, &at, &first, want == v.left as u32) {
+        return v.left as u32;
+    }
+    if v.left == v.up {
+        return NONE;
+    }
+    at.h = believed(x, v.up, q.bits);
+    let second = Case { k: 1, v: (up_kind(v, x.said) + 128) * 8, w: (known + 1152) * 8, o: (v.alike + 256) * 33 };
+    if vote(s, &mut m.asks, &mut m.often, &at, &second, want == v.up as u32) { v.up as u32 } else { NONE }
+}
+
+/// Where table k of the names has 16 counters for the surroundings e and the bits t so far.
+#[inline(always)]
+fn line(k: usize, e: u64, t: u64, bits: u32) -> usize
+    requires { (k < 8) × (bits ≤ 18) × (e < 2 ^ 24) × (t < 256) }
+    ensures value { result ≡ specs.line k e t bits }
+    ensures small { result < 2 ^ 23 }
+{
+    let b = bits.saturating_sub(3);
+    ((k << b) + hash((e + t * 16777216).wrapping_mul(OVER), b)) * 16
+}
+
+/// All eight of them.
+#[inline(always)]
+fn lines(v: &View, x: &Site, t: u64, bits: u32) -> Spots
+    requires { (bits ≤ 18) × (t < 256) × (x.now.said ≤ 256) × (x.now.long ≤ 15) }
+    ensures value { result ≡ specs.lines v.now x.now t bits }
+    ensures small { specs.Low result }
+{
+    let (w, n) = (v.left as u64, v.up as u64);
+    let told = if x.said < 256 { x.said as u64 + 1 } else { 0 };
+    Spots {
+        a: line(0, w, t, bits),
+        b: line(1, n + 65536, t, bits),
+        c: line(2, w * 256 + n + 131072, t, bits),
+        d: line(3, n * 256 + v.upright as u64 + 196608, t, bits),
+        e: line(4, w * 256 + v.left2 as u64 + 262144, t, bits),
+        f: line(5, n * 256 + v.up2 as u64 + 327680, t, bits),
+        g: line(6, v.upleft as u64 * 256 + v.upright as u64 + 393216, t, bits),
+        h: line(7, told + x.long as u64 * 512 + 458752, t, bits),
+    }
+}
+
+/// Which of the 16 counters is that of bit k, before which the bits t are there. The lower four have a line of their own.
+#[inline(always)]
+fn inner(t: usize, k: u32) -> usize
+    ensures value { result ≡ specs.inner t k }
+    ensures small { result < 16 }
+{
+    if k > 3 {
+        t % 16
+    } else {
+        let p = 1usize << (3 - k);
+        t % p + p
+    }
+}
+
+/// The color, bit by bit.
+fn named<S: Side>(s: &mut S, m: &mut Learned, v: &View, x: &Site, q: &Shape, want: u32) -> u32
+    requires { specs.Fit v.now x.now q.now }
+    ensures goes { Goes S-Side.writes (specs.named v.now x.now q.now m.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures small { result < 256 }
+    ensures wanted { S-Side.writes ≡ true → want < 2 ^ q.now.deep → result ≡ want }
+{
+    let known = x.fresh * 16 + x.long;
+    let mut at = lines(v, x, if q.deep > 4 { 0 } else { 1 }, q.bits);
+    let mut t: usize = 1;
+    let mut k: u32 = q.deep;
+    'digits: while k > 0 {
+        k -= 1;
+        if k == 3 {
+            at = lines(v, x, t as u64, q.bits);
+        }
+        let case = Case { k: inner(t, k), v: t * 8, w: (known * 8 + k as usize + 1024) * 8, o: (t + num(v.left == v.up) * 256 + 512) * 33 };
+        let bit = vote(s, &mut m.names, &mut m.often, &at, &case, want >> k & 1 == 1);
+        t = t * 2 + num(bit);
+    }
+    (t % (1usize << q.deep)) as u32
+}
+
+/// Adds a pixel, and sees whether it was the one that was told.
+#[inline(always)]
+fn draw(c: &mut Canvas, q: &Shape, said: u32, color: u8)
+    requires { specs.Sound q.now c.old × (specs.placed q.now c.old < 2 ^ 60) }
+    ensures value { c.new ≡ specs.draw q.now said color c.old }
+    ensures sound { specs.Sound q.now c.new }
+{
+    if c.len > 0 {
+        if said == color as u32 {
+            c.len = if c.len < 15 { c.len + 1 } else { 15 };
+            c.from = (c.from + 1) % 4294967296;
+        } else {
+            c.len = 0;
+        }
+    }
+    c.out.push(color);
+    c.col = along(c.col, 1, q.row);
+}
+
+/// The next pixel.
+fn pixel<S: Side>(s: &mut S, c: &mut Canvas, m: &mut Learned, q: &Shape, want: u32)
+    requires { specs.Sound q.now c.old × (specs.placed q.now c.old < 2 ^ 60) }
+    ensures goes { Goes S-Side.writes (specs.pixel q.now c.old m.old) (S-Side.spot s.old) (S-Side.spot s.new) (c.new, m.new) }
+    ensures sound { specs.Sound q.now c.new }
+    ensures wanted { S-Side.writes ≡ true → want < 2 ^ q.now.deep → c.new.out ≡ c.old.out ++ [ want ] }
+{
+    let v = view(&c.out, q.row);
+    meet(c, &v, q);
+    let said = told(c, q);
+    let at = spots(&v, at8(&c.down, c.col), q.bits);
+    let x = Site { at, said, long: c.len, fresh: fresh(&m.asks.counters, &at) };
+    let mut color = asked(s, m, &v, &x, q, want);
+    if color > 255 {
+        color = named(s, m, &v, &x, q, want);
+    }
+    draw(c, q, said, color as u8);
+}
+
+// ---- 16 pixels at once
+
+/// Whether 18 pixels from p on have the color w.
+#[inline(always)]
+fn even(l: &[u8], p: usize, w: u8) -> bool
+    requires { p < 2 ^ 61 }
+    ensures { result ≡ specs.even l.now p w }
+{
+    let all = w as u64 * 72340172838076673;
+    eight(l, p) == all && eight(l, p + 8) == all && at8(l, p + 16) == w && at8(l, p + 17) == w
+}
+
+/// Whether the next 16 pixels are in a flat stretch, by the ones before them and above, and nothing else is known of them.
+#[inline(always)]
+fn plain(c: &Canvas, q: &Shape, w: u8) -> bool
+    requires { specs.Sound q.now c.now }
+    ensures { result ≡ specs.plain q.now c.now w }
+{
+    let p = c.out.len();
+    let i = p - frame(q.row);
+    if at8(&c.out, p - 2) != w || at8(&c.out, p - 3) != w || i < c.until || c.col + 16 > q.row || i + 16 > q.size {
+        return false;
+    }
+    even(&c.out, p - q.row - 1, w) && even(&c.out, p - q.row * 2 - 1, w)
+}
+
+/// Whether the next 16 pixels that are wanted all have the color w.
+fn wanted(want: &[u8], i: usize, w: u8) -> bool
+    requires { i < 2 ^ 62 }
+    ensures { result ≡ true → (k : ℕ) → k < 16 → get want.now (i + k) ≡ w }
+{
+    let mut all = true;
+    for k in 0..16usize {
+        if at8(want, i + k) != w {
+            all = false;
+        }
+    }
+    all
+}
+
+/// 16 pixels of the color w.
+fn fill(c: &mut Canvas, w: u8)
+    requires { c.old.col < 2 ^ 20 }
+    ensures { c.new ≡ specs.fill 16 w c.old }
+{
+    for k in 0..16usize {
+        c.out.push(w);
+        let d = at8(&c.down, c.col + k);
+        put8(&mut c.down, c.col + k, if d < 255 { d + 1 } else { 255 });
+    }
+}
+
+/// Whether the flat stretch goes on for 16 pixels. If it does, they are there.
+fn stretch<S: Side>(s: &mut S, c: &mut Canvas, q: &Shape, w: u8, want: bool) -> bool
+    requires { specs.Sound q.now c.old × (specs.placed q.now c.old + 16 ≤ 2 ^ 60) }
+    ensures goes { Goes S-Side.writes (specs.stretch q.now w c.old) (S-Side.spot s.old) (S-Side.spot s.new) (result, c.new) }
+    ensures sound { specs.Sound q.now c.new × (result ≡ false → specs.placed q.now c.new ≡ specs.placed q.now c.old) }
+    ensures drawn { c.new.out ≡ c.old.out ++ replicate (cond result 16 0) w }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+{
+    let same = counted(s, &mut c.flat, c.hist, 5, want);
+    c.hist = c.hist % 2 * 2 + if same { 0 } else { 1 };
+    c.until = c.out.len() - frame(q.row) + 16;
+    if same {
+        fill(c, w);
+        c.len = 0;
+        c.col = along(c.col, 16, q.row);
+    }
+    same
+}
+
+/// The next pixel, or 16 of them.
+fn step<S: Side>(s: &mut S, c: &mut Canvas, m: &mut Learned, q: &Shape, want: &[u8])
+    requires { specs.Sound q.now c.old × (specs.placed q.now c.old < q.now.size) }
+    ensures goes { Goes S-Side.writes (specs.step q.now c.old m.old) (S-Side.spot s.old) (S-Side.spot s.new) (c.new, m.new) }
+    ensures sound { specs.Sound q.now c.new }
+    ensures wanted { S-Side.writes ≡ true → specs.So_far q.now want.now c.old → specs.So_far q.now want.now c.new × (specs.placed q.now c.old < specs.placed q.now c.new) }
+{
+    let p = c.out.len();
+    let i = p - frame(q.row);
+    let w = at8(&c.out, p - 1);
+    if plain(c, q, w) {
+        if stretch(s, c, q, w, wanted(want, i, w)) {
+            return;
+        }
+    }
+    pixel(s, c, m, q, at8(want, i) as u32);
+}
+
+// ---- before the first pixel
+
+/// How large the tables for n pixels are, as a power of 2.
+fn bits_for(n: usize) -> u32
+    ensures value { result ≡ specs.bits_for n }
+    ensures small { (10 ≤ result) × (result ≤ 18) }
+{
+    let mut b: u32 = 10;
+    for i in 0..8usize {
+        if n >> b >> 1 > 0 {
+            b += 1;
+        }
+    }
+    b
+}
+
+/// How often it is a yes, as if the counters were always right.
+fn born() -> Vec<u16>
+    ensures { result ≡ specs.born 1024 }
+{
+    let mut l: Vec<u16> = Vec::new();
+    for i in 0..1024usize {
+        for j in 0..33usize {
+            l.push((squashed(whole(j as i64 * 128 - 2048)) * 16) as u16);
+        }
+    }
+    l
+}
+
+fn book(counters: usize, first: u32) -> Book
+    ensures { result ≡ specs.book counters first }
+{
+    Book { counters: vec![UNUSED; counters], weights: vec![float(first); 16384] }
+}
+
+fn learned(bits: u32) -> Learned
+    requires { bits ≤ 18 }
+    ensures { result ≡ specs.learned bits }
+{
+    Learned { asks: book((7usize << bits) * 2 + 64, 0x3e000000), names: book((8usize << bits.saturating_sub(3)) * 16, 0x3dcccccd), often: born() } // 0.125, 0.1
+}
+
+fn shape(row: usize, deep: u32, n: usize) -> Shape
+    ensures { result ≡ specs.shape row deep n }
+    ensures small { result.bits ≤ 18 }
+{
+    Shape { row, deep, bits: bits_for(n), size: n }
+}
+
+fn canvas(q: &Shape) -> Canvas
+    requires { specs.Good q.now }
+    ensures value { result ≡ specs.canvas q.now }
+    ensures sound { specs.Sound q.now result }
+{
+    Canvas { out: vec![0; frame(q.row)], down: vec![0; q.row], last: vec![0; 1usize << q.bits], flat: vec![64000, 40000, 40000, 32768], hist: 0, col: 0, until: 0, from: 0, len: 0 }
+}
+
+/// The n pixels of a stream, in rows of `row`. The colors have `deep` bits.
+pub fn decode(row: usize, deep: u32, n: usize, input: &[u8]) -> Option<Vec<u8>>
+    requires { (80 ≤ row) × (row ≤ 65536) × (1 ≤ deep) × (deep ≤ 8) × (n ≤ 2 ^ 60) }
+    ensures { result ≡ ended (walk (specs.all row deep n) (start input.now)) }
+{
+    let mut s = Source::new(input);
+    let q = shape(row, deep, n);
+    let mut m = learned(q.bits);
+    let mut c = canvas(&q);
+    for i in 0..n {
+        if c.out.len() >= frame(row) + n || s.over() {
+            break;
+        }
+        step(&mut s, &mut c, &mut m, &q, &[]);
+    }
+    if s.over() { None } else { Some(picture(&c.out, frame(row))) }
+}
+
+/// What is behind the white pixels in front.
+fn picture(l: &[u8], from: usize) -> Vec<u8>
+    ensures { result ≡ drop from l.now }
+{
+    if from <= l.len() { l.split_at(from).1.to_vec() } else { Vec::new() }
+}
+
+/// Writes d, in rows of `row`. `None` means that a color has more bits than `deep`.
+pub fn write(row: usize, deep: u32, d: &[u8]) -> Option<Vec<u8>>
+    requires { (80 ≤ row) × (row ≤ 65536) × (1 ≤ deep) × (deep ≤ 8) × (length d.now ≤ 2 ^ 60) }
+    ensures back { (s : List ℕ) → result ≡ Some s → ended (walk (specs.all row deep (length d.now)) (start s)) ≡ Some d.now }
+    ensures some { specs.Colors deep d.now → (s : List ℕ) × (result ≡ Some s) }
+{
+    let n = d.len();
+    let mut t = Target::new();
+    let q = shape(row, deep, n);
+    let mut m = learned(q.bits);
+    let mut c = canvas(&q);
+    for i in 0..n {
+        if c.out.len() >= frame(row) + n {
+            break;
+        }
+        step(&mut t, &mut c, &mut m, &q, d);
+    }
+    if picture(&c.out, frame(row))[..] == d[..] { Some(t.finish()) } else { None }
+}

@@ -55,6 +55,15 @@
 #ifndef TK_FALL
 #define TK_FALL 3
 #endif
+#ifndef TK_STEPLR
+#define TK_STEPLR 0.01f
+#endif
+#ifndef TK_STEPAFTER
+#define TK_STEPAFTER 4
+#endif
+#ifndef TK_STEPBORN
+#define TK_STEPBORN 0.4f
+#endif
 #ifndef TK_SB
 #define TK_SB 13
 #endif
@@ -495,7 +504,10 @@ TK_IN void tk_came(TkBank *b, const TkRows *r, int v) {
 #endif
 }
 // Codes v, one of 16, with the contexts h and the sets of weights s0 and s1.
-TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
+// more: what else is known, as one more row with a weight of its own, or NULL.
+typedef struct { TkF p; float *weight; } TkMore;
+TK_IN int tk_symbol_with(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1, const TkMore *more) {
+
     TkRows r;
     tk_rows(b, h, &r);
     const TkF *const L = r.L;
@@ -514,6 +526,8 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
 #endif
     TkF d = ((BY(0) + BY(1)) + (BY(2) + BY(3))) + ((BY(4) + BY(5)) + (BY(6) + BY(7)));
     #undef BY
+    TkF also = {0};
+    if (more) { also = __builtin_convertvector((TkI)more->p - one, TkF); d += tk_allf(*more->weight) * also; }
     const TkF most = (TkF){} + 50 * 0x1p23f;
 #ifdef TK_HALF
     #define NEAR(k) _mm256_castps_si256(_mm256_max_ps(_mm256_set1_ps(-50 * 0x1p23f), _mm256_min_ps(_mm256_set1_ps(50 * 0x1p23f), _mm256_castsi256_ps(tk_half((TkU)d, k)))))
@@ -598,10 +612,13 @@ TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) {
     for (int i = 0; i < TK_A; i++) M[i] = e * L[i];
     const TkF8 g = tk_sums(M), u = g * (TK_LR * 0x1p-23f);
     *w0 += u; *w1 += u;
+    if (more) *more->weight += tk_sum(e * also) * (TK_STEPLR * 0x1p-23f);
     tk_scatter8(b->conf[0], of, sure + g * (TK_CLR * 0x1p-23f));
     tk_came(b, &r, v);
     return v;
 }
+
+TK_IN int tk_symbol(TkBank *b, Coder *c, TkU8 h, int v, int s0, int s1) { return tk_symbol_with(b, c, h, v, s0, s1, NULL); }
 
 // ---- which contexts there are
 // Of a guess: up to three of these, or the last so many tokens as one hash.
@@ -625,7 +642,7 @@ typedef struct {
     TkNum num[TK_NUMS];
     uint16_t which[TK_NUMS];                               // their forecasts, in the order in which they first came: fore[which - 1]
     FcPlace *fore;
-    uint32_t places, spare;
+    uint32_t places;
     struct { float cost; uint32_t n; } noise[2 * TK_NUMS];   // what a digit cost lately, by where it is, and how many there were
     struct { uint32_t word, is; } start[TK_STARTS];         // the last word that began with these letters, and whether that was right
     float finish[5][256], finishes[256][33];
@@ -811,17 +828,97 @@ static Tk *tk_new(int64_t n) {
     }
     m->slots = 1 << 12; m->hash = got(calloc(m->slots, 8));
     m->room = 1 << 11; m->word = got(calloc(m->room, sizeof *m->word));
+    m->fore = got(aligned_alloc(64, TK_NUMS * sizeof *m->fore));      // 21 MB, but the system only gives what is written to
     return m;
 }
 static void tk_free(Tk *m) { free(m->hash); free(m->word); free(m->fore); free(m); }
+static const double TK_TEN[42] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39, 1e40, 1e41};
+// ---- by how much a number differs from the one above it
+// Measured values have only so many steps: a position every two seconds, as a float with 6 decimals, changes by 31, 38, 30 or 15 in the last place, and seldom by anything else. Digit by
+// digit that is learned again for each last digit. So each place keeps the last 15 steps that were new to it, and how often each came after which. They say how likely each digit is.
+static int64_t tk_whole(const uint8_t *p, int len, int *points) {       // the digits of a number as one, or -1 if there are too many. In a damaged file they may be any bytes, so it is counted without a sign
+    uint64_t v = 0;
+    int k = 0;
+    if (len > 18) return -1;
+    for (; k < len && p[k] != '.'; k++) v = v * 10 + (uint64_t)(p[k] - '0');
+    *points = k < len ? len - 1 - k : 0;
+    for (k++; k < len; k++) v = v * 10 + (uint64_t)(p[k] - '0');
+    return (int64_t)v;
+}
+enum { TK_PLACES = 18 };
+typedef uint8_t TkB16 __attribute__((vector_size(16)));
+// The numbers that may come: how likely each is, which are left (255), and their digits from the last on. all: how likely those that are left are together; none: that it's none of them
+typedef struct { uint32_t count[16]; TkB16 left, digit[TK_PLACES]; uint32_t all, none; int on; } TkMay;
+TK_IN int tk_none(TkB16 a) { uint64_t w[2]; memcpy(w, &a, 16); return !(w[0] | w[1]); }
+// For a number of so many digits. False if it can't be one of them.
+TK_IN int tk_may(const TkSteps *s, TkMay *y, int digits) {
+    if (s->n < 2 || digits > TK_PLACES) return 0;
+    const uint8_t *const o = s->often[s->was], *const all = s->often[16];
+    uint32_t low[16] = {0}, high[16] = {0};
+    uint8_t left[16] = {0};
+    const int64_t over = (int64_t)TK_TEN[digits];
+    y->all = 0;
+    for (int k = 0; k < s->n - 1; k++) {
+        const int64_t v = (int64_t)((uint64_t)s->last + (uint64_t)s->by[k]);
+        const uint32_t count = o[k] * TK_STEPAFTER + all[k];
+        if (v < 0 || v >= over || !count) continue;
+        low[k] = (uint32_t)(v % 1000000000); high[k] = (uint32_t)(v / 1000000000);
+        left[k] = 255; y->count[k] = count; y->all += count;
+    }
+    for (int i = 0; i < digits; i++) {
+        uint32_t *const x = i < 9 ? low : high;
+        uint8_t d[16];
+        for (int k = 0; k < 16; k++) { const uint32_t q = x[k] / 10; d[k] = (uint8_t)(x[k] - q * 10); x[k] = q; }
+        memcpy(&y->digit[i], d, 16);
+    }
+    memcpy(&y->left, left, 16);
+    y->none = o[15] * TK_STEPAFTER + all[15] + 8;
+    return y->all != 0;
+}
+// How likely each digit is at this place, going by those that are left.
+TK_IN void tk_may_digit(const TkMay *y, int place, TkF *p) {
+    uint32_t sum[16] __attribute__((aligned(64))) = {0}, left = 0;
+    const TkB16 at = y->digit[place];
+    { uint64_t w[2]; memcpy(w, &y->left, 16); left = w[0] ? (uint32_t)__builtin_ctzll(w[0]) >> 3 : 8 + ((uint32_t)__builtin_ctzll(w[1]) >> 3); }
+    const uint8_t first = at[left];
+    if (tk_none((TkB16)(at != (TkB16){} + first) & y->left)) sum[first] = y->all * 16;       // as with most digits in front
+    else for (int k = (int)left; k < 15; k++) sum[at[k]] += (y->left[k] ? y->count[k] : 0) * 16;
+    const uint32_t each = y->none * 16 / 10 + 1;
+    const float by = 32768.0f / (float)(y->all * 16 + 10 * each + 6);
+    static const uint32_t DIGITS[16] __attribute__((aligned(64))) = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    TkU a, is;
+    memcpy(&a, sum, 64); memcpy(&is, DIGITS, 64);
+    *p = __builtin_convertvector((TkI)(a + is * (each - 1) + 1), TkF) * by;
+}
+TK_IN void tk_may_came(TkMay *y, int place, int digit) {
+    const TkB16 out = (TkB16)(y->digit[place] != (TkB16){} + (uint8_t)digit) & y->left;
+    if (tk_none(out)) return;
+    y->left &= ~out;
+    y->all = 0;
+    for (int k = 0; k < 15; k++) y->all += y->left[k] ? y->count[k] : 0;
+    y->on = y->all != 0;
+}
+// The number at p came, and a context knew it, or not.
+TK_IN void tk_stepped(TkSteps *s, const uint8_t *p, int len, int known) {
+    int points = 0, k = 15;
+    const int64_t v = tk_whole(p, len, &points);
+    if (v >= 0 && s->n && points == s->points) {
+        const int64_t by = v - s->last;
+        for (k = 0; k < 15 && !(k < s->n - 1 && s->by[k] == by); k++) {}
+        if (!known) for (int f = 0; f < 2; f++) { uint8_t *const o = s->often[f ? 16 : s->was]; if (++o[k] == 255) for (int i = 0; i < 16; i++) o[i] >>= 1; }
+        if (k == 15) {
+            const int to = s->n - 1 < 15 ? s->n++ - 1 : s->turn++ % 15;
+            s->by[to] = by;
+            for (int f = 0; f < 17; f++) s->often[f][to] = f == 16;
+        }
+    }
+    s->was = (uint32_t)k;
+    if (v < 0) { s->n = 0; return; }
+    if (!s->n) { s->n = 1; s->weight = TK_STEPBORN; }
+    s->last = v; s->points = points;
+}
 TK_IN FcPlace *tk_place(Tk *m, uint32_t slot) {
     if (__builtin_expect(!m->which[slot], 0)) {
-        if (m->places == m->spare) {
-            const uint32_t more = m->spare ? 2 * m->spare : 16;
-            FcPlace *const p = got(aligned_alloc(64, more * sizeof *p));
-            if (m->places) memcpy(p, m->fore, m->places * sizeof *p);
-            free(m->fore); m->fore = p; m->spare = more;
-        }
         memset(&m->fore[m->places], 0, sizeof *m->fore);
         m->which[slot] = (uint16_t)++m->places;
     }
@@ -851,7 +948,6 @@ static int tk_separator(const uint8_t *in, int64_t n) {
     return sep;
 }
 
-static const double TK_TEN[42] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39, 1e40, 1e41};
 TK_IN int tk_log(double v) { uint64_t b; memcpy(&b, &v, 8); return (int)(b >> 50) - (1023 << 2); }   // 4 log2(v), roughly, for v > 0
 // Where the expected number lies, seen from the digit that comes next: in quarters of that digit's worth.
 TK_IN int tk_where_in(double left, double per) { const double t = (left * per + 1.0) * 4.0; return t < 0 ? 0 : t > 47 ? 47 : (int)t; }
@@ -1083,6 +1179,9 @@ TK_IN int64_t tk_run(Coder *coder, uint8_t *b, int64_t n, int64_t most_, int sep
             if (!hit) fc_say(at_, &row, &said);
             const double mu0 = said.say[said.best], mu1 = said.say[said.next];
             const float e0 = at_->err[said.best], e1 = at_->err[said.next];
+            TkSteps *const S = &at_->steps;
+            TkMay may;
+            may.on = 0;
             if (!hit) {
                 // ---- the digits before the point, then those after it; first how many
                 int part[2] = {0};
@@ -1130,6 +1229,8 @@ TK_IN int64_t tk_run(Coder *coder, uint8_t *b, int64_t n, int64_t most_, int sep
                         if (part[f] < 0) part[f] = 0;
                         if (f && part[1] && dec) b[at + part[0]] = '.';
                     }
+                    if (!f) may.on = tk_may(S, &may, part[0] + S->points);
+                    if (f && part[1] != S->points) may.on = 0;
                     const int n_ = part[f], upn = f ? upf : upw, non = f ? nof : now;
                     const uint8_t *z = b + at + (f ? part[0] + 1 : 0);
                     int same = f ? eq : n_ == upn, csame = f ? ceq : n_ == non;
@@ -1168,10 +1269,15 @@ TK_IN int64_t tk_run(Coder *coder, uint8_t *b, int64_t n, int64_t most_, int sep
                         else {
                             m->digits.spent = 0;
                             ctx = tk_mix(tv + (TkU8){H, a + jj, a + jj, Q0, F, Q0 + jj, all * 0x9E3779B1u, two});
-                            k = tk_symbol(&m->digits, c, ctx, dec ? 0 : z[j] - '0', (j ? 1 : 0) + 2 * (same && j < upn) + (sure > 2 && told_ < 10 && !wrong ? 60 : 4 * d0), (int)(sl % 1024));
+                            TkMore also;
+                            also.weight = &S->weight;
+                            const int place10 = (f ? 0 : S->points) + n_ - 1 - j, has = may.on;
+                            if (has) tk_may_digit(&may, place10, &also.p);
+                            k = tk_symbol_with(&m->digits, c, ctx, dec ? 0 : z[j] - '0', (j ? 1 : 0) + 2 * (same && j < upn) + (sure > 2 && told_ < 10 && !wrong ? 60 : 4 * d0), (int)(sl % 1024), has ? &also : NULL);
                             m->noise[place_].cost += (m->digits.spent - m->noise[place_].cost) * 0.05f;
                         }
                         const int d = k > 9 ? 9 : k;
+                        if (may.on) tk_may_came(&may, (f ? 0 : S->points) + n_ - 1 - j, d);
                         if (dec) b[at + (f ? part[0] + 1 : 0) + j] = (uint8_t)('0' + d);
                         P += d * place;
                         digit[nd++] = (uint8_t)('0' + d); big += big || d;
@@ -1184,6 +1290,7 @@ TK_IN int64_t tk_run(Coder *coder, uint8_t *b, int64_t n, int64_t most_, int sep
                 }
                 len = part[0] + (part[1] ? 1 + part[1] : 0);
             }
+            tk_stepped(S, b + at, len, hit);
             // ---- what it was
             double v = 0;
             uint32_t begin = 0;

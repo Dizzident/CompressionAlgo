@@ -1,0 +1,132 @@
+-- All that stands in front of a film's frames, written, and that the film comes back from it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.blocks.specs.Writing use put
+from Rattle.films.specs use
+    Known, all_arranged, all_placed, covered, film, film_1, film_2, film_3, film_4, film_5, film_6, film_7, filmed, follow, form, odd_ones, order, plane_of, room_of, samples, sizes_of, tables, within
+from Rattle.films.specs.Heading use
+    Form_good, Place_good, Samples_good, Sampling, Table_good, Table_said, form-back, form_notes, notes_to, odds-back, odds_note, odds_said, place_note, places-back, places_at, samples-back, samples_notes,
+    samples_of, tables-back, tables_notes, tables_of
+from Rattle.films.specs.Timing use Long_good, Times, Times_good, news, order-back, order_at, time_note, total
+from Rattle.films.types use Film, Form, Place
+from Rattle.headers.specs.Writing use within-put
+use Rattle.kinds.specs as kinds
+from Rattle.kinds.types use Kind
+from Rattle.sides.types use Sizes
+from Rattle.strips.specs.Marking use either-of
+from RattleGenerated.Prelude use None, Some
+from native.Bool use eqb, ltb
+from native.List use length
+from native.Nat use div-le_self, div-mul-le_self, mul-le-mul_left
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, append_assoc, ◌++◌
+from std.Path use ap, subst, ◌∙◌, ◌≡◌
+
+-- ---- what kinds there are
+
+kind-good : (deep n : ℕ) → kinds.Kinds (kinds.kind deep n)
+unfolding kinds.kind kinds.own kinds.three kinds.packed
+kind-good deep n = grind_qf
+
+pub kind-is : (deep n : ℕ) (k : Kind) → kinds.kind deep n ≡ Some k → (kinds.width k ≤ 16) × ((bytes : ℕ) → kinds.places k bytes ≤ bytes)
+unfolding kinds.width kinds.places
+kind-is deep n k is =
+    let g : kinds.Good k = subst kinds.Kinds is (kind-good deep n) in
+    ( grind_qf only (g.2)
+    , λ bytes.
+        let a : bytes / k.room * k.some ≤ bytes / k.room * k.room = mul-le-mul_left (bytes / k.room) g.3 in
+        either-of (eqb k.some 0 || eqb k.room 0) (λ c. cond c bytes (bytes / k.room * k.some) ≤ bytes) omega (omega (a, div-mul-le_self bytes k.room)) )
+
+-- ---- a whole film
+
+-- A film as its notes say it: how its samples lie, the values that occur, how many samples have others, how large a frame is and where its planes lie in it, how
+-- many frames there are, after how many of them the coding starts anew, and when they come.
+pub record Title : Type 0 where
+  pub count : ℕ
+  pub sampling : Sampling
+  pub tables : ℕ → Table_said
+  pub odds : ℕ
+  pub form : Form
+  pub places : ℕ → Place
+  pub frames : ℕ
+  pub group : ℕ
+  pub gap : ℕ → ℕ
+  pub again : ℕ → Bool
+  pub other : ℕ → Bool
+
+abbrev pub times_of : Title → Times
+times_of t = record { bytes = t.form.bytes; gap = t.gap; again = t.again; other = t.other }
+
+abbrev pub sizes_in : Title → Sizes
+sizes_in t = sizes_of t.count t.sampling.bits t.form.wide t.form.high t.sampling.half t.sampling.low
+
+abbrev pub known_of : Title → Known
+known_of t = (samples_of t.sampling, tables_of t.sampling.kind t.count t.tables, t.odds, t.form)
+
+-- The film, if frame c of those that are coded has long c bytes.
+unfoldable pub film_of : Title → (ℕ → ℕ) → Film
+film_of t long =
+    record {
+      sizes = sizes_in t;
+      kind = t.sampling.kind;
+      tables = tables_of t.sampling.kind t.count t.tables;
+      odds = t.odds;
+      bytes = t.form.bytes;
+      spare = t.form.spare;
+      places = places_at t.places t.count;
+      group = t.group;
+      order = order_at (times_of t) long t.frames;
+    }
+
+pub film_notes : Title → (ℕ → ℕ) → List ℕ
+film_notes t long =
+    samples_notes t.sampling
+      ++ (tables_notes t.sampling.kind t.count t.tables
+        ++ (odds_note t.sampling.kind (tables_of t.sampling.kind t.count t.tables) t.odds
+          ++ (form_notes t.form ++ (notes_to (λ k. place_note (t.places k)) t.count ++ (put t.frames ++ (put t.group ++ notes_to (time_note (times_of t) long) t.frames))))))
+
+-- What the notes have to say about n bytes, that they are read.
+abbrev pub Title_good : ℕ → Title → Type 0
+Title_good n t =
+    let k = t.sampling.kind in
+    let places = places_at t.places t.count in
+    Samples_good t.count t.sampling × (ltb 0 k.aside ≡ false → (p : ℕ) → p < t.count → Table_good t.sampling.bits (kinds.width k) t.tables p) × (t.odds ≤ n)
+      × (odds_said k (tables_of k t.count t.tables) ≡ false → t.odds ≡ 0) × Form_good k n t.form
+      × ((p : ℕ) → p < t.count → Place_good (plane_of (sizes_in t) p) (room_of (known_of t)) k.deep (cond (ltb 0 k.some) 4 16) (t.places p))
+      × ((all_arranged (sizes_in t) places k t.form.spare (room_of (known_of t)) && covered (sizes_in t) places t.form.spare (room_of (known_of t)) k.deep) ≡ true) × (1 ≤ t.group) × (t.group ≤ t.frames) × (t.frames ≤ n / t.form.bytes)
+      × Times_good (times_of t) t.frames n
+
+pub film-back : (n : ℕ) (t : Title) (long : ℕ → ℕ) (tail : List ℕ) → n < 18446744073709551616 → Title_good n t → Long_good (times_of t) long t.frames → total long (news (times_of t) t.frames) ≤ length tail →
+    film t.count n (film_notes t long ++ tail) ≡ Some (film_of t long, tail)
+unfolding film film_notes film_of sizes_of
+film-back n t long tail small g h2 far =
+    let s = samples_of t.sampling in
+    let k = t.sampling.kind in
+    let count = t.count in
+    let tabs = tables_of k count t.tables in
+    let h = known_of t in
+    let z = sizes_in t in
+    let places = places_at t.places count in
+    let room = room_of h in
+    let is = kind-is t.sampling.deep t.sampling.number k g.0.5 in
+    let few : room < 18446744073709551616 = omega (is.1 t.form.bytes, g.4.6) in
+    let frames_few : t.frames < 18446744073709551616 = omega (g.9, div-le_self n t.form.bytes, small) in
+    let e7 = notes_to (time_note (times_of t) long) t.frames in
+    let e6 = put t.group ++ e7 in
+    let e5 = put t.frames ++ e6 in
+    let e4 = notes_to (λ k. place_note (t.places k)) count ++ e5 in
+    let e3 = form_notes t.form ++ e4 in
+    let e2 = odds_note k tabs t.odds ++ e3 in
+    let e1 = tables_notes k count t.tables ++ e2 in
+    ap (film count n) (append_assoc (samples_notes t.sampling) e1 tail) ∙ ap (λ x. follow x (film_1 count n)) (samples-back count t.sampling (e1 ++ tail) g.0)
+      ∙ ap (λ l. follow (tables s count l) (film_2 count n s)) (append_assoc (tables_notes k count t.tables) e2 tail) ∙ ap (λ x. follow x (film_2 count n s)) (tables-back s count t.tables (e2 ++ tail) g.0.1 is.0 g.1)
+      ∙ ap (λ l. follow (odd_ones k tabs n l) (film_3 count n s tabs)) (append_assoc (odds_note k tabs t.odds) e3 tail) ∙ ap (λ x. follow x (film_3 count n s tabs)) (odds-back k tabs n t.odds (e3 ++ tail) g.2 (omega (g.2, small)) g.3)
+      ∙ ap (λ l. follow (form k n l) (film_4 count n s tabs t.odds)) (append_assoc (form_notes t.form) e4 tail) ∙ ap (λ x. follow x (film_4 count n s tabs t.odds)) (form-back k n t.form (e4 ++ tail) g.4)
+      ∙ ap (λ l. follow (all_placed z room k.deep (cond (ltb 0 k.some) 4 16) l) (film_5 n h z)) (append_assoc (notes_to (λ k. place_note (t.places k)) count) e5 tail)
+      ∙ ap (λ x. follow x (film_5 n h z)) (places-back z room k.deep (cond (ltb 0 k.some) 4 16) t.places (e5 ++ tail) few (either-of (ltb 0 k.some) (λ c. cond c 4 16 ≤ 16) omega omega) g.5)
+      ∙ ap (λ c. cond c (follow (within 1 (n / t.form.bytes) (e5 ++ tail)) (film_6 n h z places)) None) g.6
+      ∙ ap (λ l. follow (within 1 (n / t.form.bytes) l) (film_6 n h z places)) (append_assoc (put t.frames) e6 tail)
+      ∙ ap (λ x. follow x (film_6 n h z places)) (within-put 1 (n / t.form.bytes) t.frames (e6 ++ tail) (omega (g.7, g.8)) g.9 frames_few)
+      ∙ ap (λ l. follow (within 1 t.frames l) (film_7 n h z places t.frames)) (append_assoc (put t.group) e7 tail)
+      ∙ ap (λ x. follow x (film_7 n h z places t.frames)) (within-put 1 t.frames t.group (e7 ++ tail) g.7 g.8 (omega (g.8, frames_few)))
+      ∙ ap (λ x. follow x (filmed h z places t.group)) (order-back (times_of t) long t.frames n tail g.10 h2 far)

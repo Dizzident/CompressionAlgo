@@ -17,9 +17,10 @@ from pieces import once, programs  # noqa: E402
 
 
 def noted(text):
-    """fast.c, but it keeps what is left of data without its pictures of cosines, instead of packing it."""
+    """fast.c, but it keeps what is left of data without its pictures of cosines, instead of packing it, and takes the plain one of the four ways to code a picture (way 0), as the crate does."""
     text = once(text, "static int cosines_encode(", "static Buf g_left;\nstatic int cosines_encode(")
-    return once(text, "        compress_inner(rest.p, rest.n, rest.n, &b, NULL, depth);\n", "        g_left.n = 0; put(&g_left, rest.p, (size_t)rest.n);\n")
+    text = once(text, "            way = cs_way(&c, f.x.x, in + c.at);\n", "")
+    return once(text, "        g_rest |= 1 << depth;\n        compress_inner(rest.p, rest.n, rest.n, &b, NULL, depth);\n", "        g_left.n = 0; put(&g_left, rest.p, (size_t)rest.n);\n")
 
 
 C, RATTLE = programs("mosaics", noted)

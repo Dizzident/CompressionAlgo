@@ -1,0 +1,445 @@
+//! LZW of writers that aren't always greedy, or that start afresh when it suits them: packed again by a habit, and by notes that say where the writer did something else. As
+//! `lz_walk` of `prototype/fast/unlzw.h` does it when it packs.
+
+use lists::{at16, at32, at8, put16, put32, put8};
+use super::{clear, code, ended, pack, Blocks, SLOTS};
+
+ghost { from native.List use drop, length };
+ghost { use Rattle.lzw.specs.Noted as noted };
+
+/// Where a writer did something else than was foretold.
+#[derive(Clone, Copy)]
+pub struct Note {
+    pub gap: u32, // after so many more codes
+    pub what: u16, // 0: a fresh start where none was foretold, or none where one was. 1: another code. More: a string that is so many symbols shorter, plus 1
+    pub code: u16,
+}
+
+/// What a writer did, besides how often it started afresh.
+#[derive(Drop)]
+pub struct Noted {
+    pub notes: Vec<Note>,
+    pub loose: bool, // a block ends only after a whole code, and so may be a byte longer
+    pub habit: u32, // 0: the longest string, by the older code if two stand for it. 1: by the newer one. 2: none but single symbols. 3: runs of one symbol
+}
+
+/// The strings that have a code.
+#[derive(Drop)]
+pub struct Table {
+    pub keys: Vec<u32>, // the age, the code of all symbols but the last, and that one
+    pub codes: Vec<u16>,
+    pub lengths: Vec<u16>, // how many symbols the string of each code has
+    pub age: u32, // keys of another age are free places, so that starting afresh takes no time
+}
+
+/// What a writer knows that packs nothing but runs of one symbol, as was usual while LZW was patented.
+#[derive(Clone, Copy)]
+pub struct Runs {
+    pub start: usize, // where the run at this place begins
+    pub end: usize,
+    pub longest: u64, // the longest run that has a code, of `symbol`
+    pub symbol: u32,
+    pub first: bool, // the run is the first one after a fresh start
+    pub plain: bool, // it is written symbol by symbol
+}
+
+/// The packer after some of the text.
+#[derive(Drop)]
+pub struct Walk {
+    pub to: Blocks,
+    pub table: Table,
+    pub runs: Runs,
+    pub at: usize, // how many symbols are packed
+    pub next: u32, // the next code to be given
+    pub width: u32,
+    pub old: u32, // the last code, or `NOTHING`
+    pub codes: u64, // since the last fresh start
+    pub since: u64, // since the last note
+    pub note: usize, // how many of them are used up
+    pub skipped: bool, // a fresh start that was foretold
+    pub fine: bool,
+}
+
+const NOTHING: u32 = 65535;
+/// More than the steps of any stream.
+const STEPS: usize = 1099511627776;
+
+// ---- strings
+
+/// What stands in the table for a string: the code of all symbols but the last, and that one.
+fn key(age: u32, prefix: u32, symbol: u8) -> u32
+    ensures { result ≡ noted.key age prefix symbol }
+{
+    age % 4096 * 1048576 + prefix % 4096 * 256 + symbol as u32
+}
+
+/// Where a string is, or a free place for it.
+fn place(keys: &[u32], key: u32) -> usize
+    ensures { result ≡ noted.place keys.now key }
+{
+    let mut h = ((key % 1048576).wrapping_mul(2654435761) / 262144) as usize;
+    let mut f = keys.len();
+    while f > 0 {
+        f -= 1;
+        let k = at32(keys, h);
+        if k / 1048576 != key / 1048576 || k == key {
+            return h;
+        }
+        h = (h + 1) % SLOTS;
+    }
+    h
+}
+
+/// All strings are forgotten.
+fn forget(t: &mut Table)
+    ensures { t.new ≡ noted.forget t.old }
+{
+    if t.age % 4095 == 0 {
+        t.keys = vec![0; SLOTS];
+    }
+    t.age = t.age % 4095 + 1;
+}
+
+/// The code of the longest string that `rest` begins with, but of no more than `most` symbols; and how many it has.
+fn longest(t: &Table, rest: &[u8], most: usize) -> (u32, usize)
+    ensures { result ≡ noted.longest t.now rest.now most }
+{
+    let mut c = at8(rest, 0) as u32;
+    let mut l: usize = 1;
+    let mut f = rest.len();
+    while f > 0 {
+        f -= 1;
+        if l >= most || l >= rest.len() {
+            return (c, l);
+        }
+        let k = key(t.age, c, at8(rest, l));
+        let h = place(&t.keys, k);
+        if at32(&t.keys, h) != k {
+            return (c, l);
+        }
+        c = at16(&t.codes, h) as u32;
+        l += 1;
+    }
+    (c, l)
+}
+
+/// The string of code c with one more symbol gets the code `next`. If it has one already, it keeps that unless `newest`.
+fn enter(t: &mut Table, c: u32, symbol: u8, next: u32, l: usize, newest: bool)
+    ensures { t.new ≡ noted.enter t.old c symbol next l newest }
+{
+    let k = key(t.age, c, symbol);
+    let h = place(&t.keys, k);
+    if newest || at32(&t.keys, h) != k {
+        put32(&mut t.keys, h, k);
+        put16(&mut t.codes, h, (next % 65536) as u16);
+    }
+    put16(&mut t.lengths, next as usize, ((l % 65536 + 1) % 65536) as u16);
+}
+
+// ---- runs of one symbol
+
+/// Where the run of symbol v ends that begins at `at`.
+fn run_end(rest: &[u8], v: u8, at: usize) -> usize
+    ensures { result ≡ noted.run_end rest.now v at }
+{
+    let mut end = at;
+    for &x in rest {
+        if x != v {
+            return end;
+        }
+        end = end.wrapping_add(1);
+    }
+    end
+}
+
+/// How many codes a run of n symbols takes after a fresh start: strings of 1, 2, 3, … symbols.
+fn needed(n: u64) -> u64
+    ensures { result ≡ noted.codes_for n }
+{
+    let mut k: u64 = 1;
+    let mut all: u64 = 1;
+    let mut f: usize = 65536;
+    while f > 0 {
+        f -= 1;
+        if all >= n {
+            return k;
+        }
+        k = k.wrapping_add(1);
+        all = all.wrapping_add(k);
+    }
+    k
+}
+
+/// The run at this place, and whether such a writer starts afresh for it. `usual` is what is foretold otherwise, and `few` after how many codes it starts afresh in any case.
+fn seen(r: &mut Runs, text: &[u8], at: usize, codes: u64, skipped: bool, few: u64, usual: bool) -> bool
+    requires { at < length text.now }
+    ensures { (r.new, result) ≡ noted.seen r.old text.now at codes skipped few usual }
+{
+    if at == r.end {
+        r.start = at;
+        r.end = run_end(&text[at..], at8(text, at), at);
+        r.first = false;
+        r.plain = false;
+    }
+    let begins = at == r.start;
+    if codes == 0 {
+        r.first = begins;
+        r.plain = !begins;
+        r.longest = 0;
+        return usual;
+    }
+    if !skipped && codes >= few && (begins || r.plain) {
+        return true;
+    }
+    let n = r.end.saturating_sub(at) as u64;
+    if !begins || n < 2 {
+        return usual;
+    }
+    let known = r.longest > 1 && at8(text, at) as u32 == r.symbol;
+    r.plain = !known;
+    let now = if known { (n - 1) / r.longest + 1 } else { n };
+    !skipped && needed(n).wrapping_add(1) < now
+}
+
+/// How many symbols a string may have here, by habit.
+fn limit(r: &Runs, text: &[u8], at: usize, habit: u32) -> usize
+    ensures { result ≡ noted.limit r.now text.now at habit }
+{
+    if habit < 2 {
+        return text.len();
+    }
+    let left = r.end.saturating_sub(at);
+    if habit == 2 {
+        1
+    } else if r.first {
+        left
+    } else if r.plain || at8(text, at) as u32 != r.symbol || r.longest == 0 {
+        1
+    } else if r.longest < left as u64 {
+        r.longest as usize
+    } else {
+        left
+    }
+}
+
+// ---- a step
+
+/// A block that may end after a whole code does so once it lacks one byte.
+fn settle(b: &mut Blocks)
+    ensures { b.new ≡ noted.settle b.old }
+{
+    if b.room == 1 {
+        let at = b.out.len().saturating_sub(b.block as usize);
+        put8(&mut b.out, at, b.block.saturating_sub(1));
+        b.room = 0;
+    }
+}
+
+fn send(b: &mut Blocks, c: u32, n: u32, loose: bool)
+    ensures { b.new ≡ noted.send b.old c n loose }
+{
+    code(b, c, n);
+    if loose {
+        settle(b);
+    }
+}
+
+/// The note on the next step, or one that says nothing.
+fn due(notes: &[Note], k: usize, since: u64) -> Note
+    ensures { result ≡ noted.due notes.now k since }
+{
+    if k < notes.len() {
+        let n = notes[k];
+        if n.gap as u64 == since {
+            return n;
+        }
+    }
+    Note { gap: 0, what: 65535, code: 0 }
+}
+
+/// A code that was noted, and how many symbols it stands for, or 0 if it stands for none yet.
+fn another(w: &Walk, c: u32, clear: u32) -> (u32, usize)
+    requires { clear ≤ 256 }
+    ensures { result ≡ noted.another w.now c clear }
+{
+    if c < clear {
+        return (c, 1);
+    }
+    if c < clear + 2 || c > w.next || (c == w.next && w.old == NOTHING) || c > 4095 {
+        return (c, 0);
+    }
+    if c == w.next { (c, at16(&w.table.lengths, w.old as usize) as usize + 1) } else { (c, at16(&w.table.lengths, c as usize) as usize) }
+}
+
+/// The next code, and how many symbols it stands for.
+fn string(w: &Walk, text: &[u8], n: Note, habit: u32, clear: u32) -> (u32, usize)
+    requires { (w.now.at < length text.now) × (clear ≤ 256) }
+    ensures { result ≡ noted.string w.now text.now n habit clear }
+{
+    if n.what == 1 {
+        return another(w, n.code as u32, clear);
+    }
+    let rest = &text[w.at..];
+    let (c, l) = longest(&w.table, rest, limit(&w.runs, text, w.at, habit));
+    if n.what == 65535 { (c, l) } else { longest(&w.table, rest, l.saturating_sub((n.what as usize).saturating_sub(1))) }
+}
+
+fn widen(w: &mut Walk)
+    ensures { w.new ≡ noted.widen w.old }
+{
+    if w.next <= 4096 {
+        if w.width < 12 && w.next == 1 << w.width {
+            w.width += 1;
+        }
+        w.next += 1;
+    }
+}
+
+/// Code c went out, for the next l symbols. `told` says whether a note foretold it.
+fn took(w: &mut Walk, text: &[u8], c: u32, l: usize, newest: bool, told: bool)
+    ensures { w.new ≡ noted.took w.old text.now c l newest told }
+{
+    if w.runs.first {
+        w.runs.symbol = at8(text, w.at) as u32;
+        w.runs.longest = w.runs.longest.wrapping_add(1);
+    }
+    w.codes = w.codes.wrapping_add(1);
+    if told {
+        w.note = w.note.wrapping_add(1);
+        w.since = 0;
+    } else {
+        w.since = w.since.wrapping_add(1);
+    }
+    w.at = w.at.wrapping_add(l);
+    if w.at < text.len() && w.next < 4096 {
+        enter(&mut w.table, c, at8(text, w.at), w.next, l, newest);
+    }
+    w.old = c;
+    widen(w);
+}
+
+fn afresh(w: &mut Walk, bits: u32, loose: bool)
+    requires { bits ≤ 8 }
+    ensures { w.new ≡ noted.afresh w.old bits loose }
+{
+    send(&mut w.to, clear(bits), w.width, loose);
+    forget(&mut w.table);
+    w.width = bits + 1;
+    w.next = clear(bits) + 2;
+    w.codes = 0;
+    w.old = NOTHING;
+    w.skipped = false;
+}
+
+/// Whether a fresh start is foretold here.
+fn foretold(w: &mut Walk, text: &[u8], bits: u32, every: u64, habit: u32) -> bool
+    requires { bits ≤ 8 }
+    ensures { (w.new, result) ≡ noted.foretold w.old text.now bits every habit }
+{
+    if w.at >= text.len() {
+        return false;
+    }
+    let usual = every > 0 && w.codes == every && !w.skipped;
+    if habit != 3 {
+        return usual;
+    }
+    let few = if bits < 3 { 9 } else { clear(bits) as u64 - 2 };
+    seen(&mut w.runs, text, w.at, w.codes, w.skipped, few, usual)
+}
+
+/// The next code of the text, unless its end is reached.
+fn next(w: &mut Walk, text: &[u8], bits: u32, n: Note, by: &Noted) -> bool
+    requires { bits ≤ 8 }
+    ensures { (w.new, result) ≡ noted.next w.old text.now bits n by.now }
+{
+    if w.at >= text.len() {
+        return false;
+    }
+    let (c, l) = string(w, text, n, by.habit, clear(bits));
+    if l == 0 || l > text.len() - w.at {
+        w.fine = false;
+        return false;
+    }
+    send(&mut w.to, c, w.width, by.loose);
+    took(w, text, c, l, by.habit == 1, n.what != 65535);
+    true
+}
+
+/// The next code, or a note that none comes where one was foretold. `false` at the end of the text, or if the notes make no sense.
+fn step(w: &mut Walk, text: &[u8], bits: u32, every: u64, by: &Noted) -> bool
+    requires { bits ≤ 8 }
+    ensures { (w.new, result) ≡ noted.step w.old text.now bits every by.now }
+{
+    let n = due(&by.notes, w.note, w.since);
+    let foretold = foretold(w, text, bits, every, by.habit);
+    if n.what == 0 {
+        w.note = w.note.wrapping_add(1);
+        w.since = 0;
+        if foretold {
+            w.skipped = true;
+            return true;
+        }
+    }
+    if foretold || n.what == 0 {
+        afresh(w, bits, by.loose);
+        return true;
+    }
+    next(w, text, bits, n, by)
+}
+
+// ---- all of them
+
+fn steps(w: &mut Walk, text: &[u8], bits: u32, every: u64, by: &Noted, most: usize)
+    requires { bits ≤ 8 }
+    ensures { w.new ≡ noted.walked w.old text.now bits every by.now most }
+{
+    let mut f = STEPS;
+    while f > 0 {
+        f -= 1;
+        if w.to.out.len() > most {
+            w.fine = false;
+            return;
+        }
+        if !step(w, text, bits, every, by) {
+            return;
+        }
+    }
+    w.fine = false;
+}
+
+fn start(bits: u32, size: u8, loose: bool) -> Walk
+    requires { bits ≤ 8 }
+    ensures { result ≡ noted.start bits size loose }
+{
+    let mut to = Blocks { out: Vec::new(), block: size, room: 0, waiting: 0, count: 0 };
+    send(&mut to, clear(bits), bits + 1, loose);
+    let table = Table { keys: vec![0; SLOTS], codes: vec![0; SLOTS], lengths: vec![1; 4097], age: 1 };
+    let runs = Runs { start: 0, end: 0, longest: 0, symbol: 256, first: false, plain: false };
+    Walk { to, table, runs, at: 0, next: clear(bits) + 2, width: bits + 1, old: NOTHING, codes: 0, since: 0, note: 0, skipped: false, fine: true }
+}
+
+/// Packs a text by a habit and by notes, or gives `None` if it takes more than `most` bytes, or if the notes make no sense.
+pub fn by_notes(text: &[u8], bits: u32, every: u64, block: u8, spare: bool, by: &Noted, most: usize) -> Option<Vec<u8>>
+    requires { bits ≤ 8 }
+    ensures { result ≡ noted.by_notes text.now bits every block spare by.now most }
+{
+    let size = if by.loose { block.saturating_add(1) } else { block };
+    let mut w = start(bits, size, by.loose);
+    steps(&mut w, text, bits, every, by, most);
+    if !w.fine || w.note < by.notes.len() {
+        return None;
+    }
+    send(&mut w.to, clear(bits) + 1, w.width, by.loose);
+    ended(w.to, spare, most)
+}
+
+/// The same, or without notes as `pack` does it.
+pub fn packed(text: &[u8], bits: u32, every: u64, block: u8, spare: bool, by: &Option<Noted>, most: usize) -> Option<Vec<u8>>
+    requires { bits ≤ 8 }
+    ensures { result ≡ noted.packed text.now bits every block spare by.now most }
+{
+    match by {
+        None => pack(text, bits, every, block, spare, most),
+        Some(x) => by_notes(text, bits, every, block, spare, x, most),
+    }
+}

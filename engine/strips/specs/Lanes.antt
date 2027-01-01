@@ -1,0 +1,489 @@
+-- All samples of a step, backward: whatever each of them is, the states behind the step have states and words before it that lead to them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lists.specs use get, geti
+from Rattle.lists.specs.Lemmas use all-true, all_to
+from Rattle.shapes.specs use below
+from Rattle.sides.specs.Loops use each
+from Rattle.strips.specs use Coming, draw, draw_one, fill, fill_one, lane, next_word, no_values, raw_one, raws, taken, turn, values_of
+from Rattle.strips.specs.Backward use Bytes, Left, Runs, ran-loop, runs-as, runs-beside, runs-more, runs-none, runs-then, two, word-back
+from Rattle.strips.specs.Values use LANE
+from Rattle.strips.specs.Writing use Leads, Way, way-for
+from Rattle.strips.types use Drawn, Plan, Scene, Taken, Words
+from RattleGenerated.Prelude use pos, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Integer use leb_ℤ
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-set, replicate, set, set-get_or
+from native.Nat use div-add-mod, div-lt_iff_lt-mul, le-div_iff_mul-le, mod-eq_of_lt, mod-lt, mul-le-mul_right, mul_comm, pow-le-pow_right
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the order of the lanes
+
+index : List ℕ → ℕ → ℕ
+index [] j = 0
+index (x ∷ l) j = cond (eqb x j) 0 (suc (index l j))
+
+pub lane-few : (j : ℕ) → lane j < 32
+unfolding lane
+lane-few j = mod-lt _ omega
+
+pub place_of : ℕ → ℕ
+place_of l = index LANE l
+
+place-of-lane : (j : ℕ) → j < 32 → place_of (lane j) ≡ j
+unfolding all_to place_of index lane
+place-of-lane j lt = (eqb-eq-true_iff (place_of (lane j)) j).0 (all-true (λ j. eqb (index LANE (lane j)) j) 32 refl j lt)
+
+pub lane-of-place : (l : ℕ) → l < 32 → (lane (place_of l) ≡ l) × (place_of l < 32)
+unfolding all_to place_of index lane
+lane-of-place l lt =
+    ( (eqb-eq-true_iff (lane (place_of l)) l).0 (all-true (λ l. eqb (lane (index LANE l)) l) 32 refl l lt)
+    , (ltb-eq-true_iff (place_of l) 32).0 (all-true (λ l. ltb (index LANE l) 32) 32 refl l lt) )
+
+lanes-apart : (j k : ℕ) → j < 32 → k < 32 → j ≢ k → lane j ≢ lane k
+lanes-apart j k lj lk ne e = ne (sym (place-of-lane j lj) ∙ ap place_of e ∙ place-of-lane k lk)
+
+-- ---- one state
+
+abbrev pub Fine : ℕ → Type 0
+Fine s = (65536 ≤ s) × (s < 4294967296)
+
+-- That a state is what is left after a sample was taken, before words are added: the same way leads there from a fine one.
+abbrev Popped : Way → ℕ → Type 0
+Popped w y = (2 * w.many ≤ y) × (y < w.many * 131072)
+
+pushed : Way → ℕ → ℕ
+pushed w y = y / w.many * 32768 + (w.from_ + y % w.many)
+
+pushed-fine : (w : Way) (y : ℕ) → 0 < w.many → w.from_ + w.many ≤ 32768 → Popped w y → Fine (pushed w y) × (y / w.many < 131072)
+unfolding pushed
+pushed-fine w y some few h =
+    let a : 2 ≤ y / w.many = (le-div_iff_mul-le {x = 2} {y = y} some).1 h.0 in
+    let b : y / w.many < 131072 = (div-lt_iff_lt-mul {x = y} {y = 131072} some).1 (omega (h.1, mul_comm w.many 131072)) in
+    let c = mod-lt y some in
+    ((omega a, omega (b, c, few)), b)
+
+true-false : true ≡ false → ⊥
+true-false e = absurd (cc e)
+
+and-same : (a b c : Bool) → (a ≡ b) ⊎ (c ≡ false) → (a && c) ≡ (b && c)
+and-same a b c (inl e) = ap (λ a. a && c) e
+and-same a b c (inr e) = grind_qf only (e)
+
+one-less : (i j : ℕ) → (ltb j (suc i) ≡ ltb j i) ⊎ (j ≡ i)
+one-less i j =
+    let cases : (j < i) ⊎ ((i < j) ⊎ (j ≡ i)) = omega in
+    elim cases [ | inl lt ↦ inl (grind_qf only (lt)) | inr (inl gt) ↦ inl (grind_qf only (gt)) | inr (inr e) ↦ inr e ]
+
+now-in : (i : ℕ) → ltb i (suc i) ≡ true
+now-in i = grind
+
+not-before : (i : ℕ) → ltb i i ≡ false
+not-before i = grind
+
+one-later : (i j : ℕ) → (leb (suc i) j ≡ leb i j) ⊎ (j ≡ i)
+one-later i j =
+    let cases : (j < i) ⊎ ((i < j) ⊎ (j ≡ i)) = omega in
+    elim cases [ | inl lt ↦ inl (grind_qf only (lt)) | inr (inl gt) ↦ inl (grind_qf only (gt)) | inr (inr e) ↦ inr e ]
+
+not-later : (i : ℕ) → leb (suc i) i ≡ false
+not-later i = grind
+
+at-once : (i : ℕ) → leb i i ≡ true
+at-once i = grind
+
+none-before : (j : ℕ) → ltb j 0 ≡ false
+none-before j = grind
+
+all-after : (j n : ℕ) → j < n → leb 0 j ≡ ltb j n
+all-after j n lt = grind
+
+many-after : (j n : ℕ) → j < n → leb n j ≡ false
+many-after j n lt = grind
+
+and-false : (b : Bool) → (b && false) ≡ false
+and-false true = refl
+and-false false = refl
+
+two-bytes : (v : ℕ) → v < 65536 → Bytes (two v)
+two-bytes v few zero lt = mod-lt v omega
+two-bytes v few (suc zero) lt = omega few
+two-bytes v few (suc (suc i)) lt = absurd (omega lt)
+
+get-pushed : (l : List ℕ) (i a : ℕ) → i < length l → get (set l i a) i ≡ a
+get-pushed l i a lt = get_or-set_same l i a 0 lt
+
+set-back : (l : List ℕ) (i a : ℕ) → set (set l i a) i (get l i) ≡ l
+set-back [] i a = refl
+set-back (x ∷ l) zero a = refl
+set-back (x ∷ l) (suc i) a = ap (λ l. x ∷ l) (set-back l i a)
+
+-- ---- all states, of which some are fine, and the others what is left after a sample was taken
+
+mod _ (g : Scene) (a : Plan) (from_ many : ℕ) (ways : ℕ → Way) (v : ℕ → ℕ) where
+  -- Whether a line has a sample that is coded.
+  abbrev on : ℕ → Bool
+  on j = eqb (get a.kinds (lane j)) 1
+
+  abbrev Stage : (ℕ → Bool) → List ℕ → Type 0
+  Stage left s = (length s ≡ many) × ((j : ℕ) → j < many → (left j ≡ true → Popped (ways (lane (from_ + j))) (get s j)) × (left j ≡ false → Fine (get s j)))
+
+  -- Those that are left before and after sample i was taken, and the same for the words.
+  abbrev taken_to : ℕ → ℕ → Bool
+  taken_to i j = ltb j i && on (from_ + j)
+
+  abbrev filled_to : ℕ → ℕ → Bool
+  filled_to i j = leb i j && on (from_ + j)
+
+  stage-as : (p q : ℕ → Bool) (s : List ℕ) → ((j : ℕ) → j < many → p j ≡ q j) → Stage p s → Stage q s
+  stage-as p q s same h = (h.0, λ j lt. let x = h.1 j lt in (λ e. x.0 (same j lt ∙ e), λ e. x.1 (same j lt ∙ e)))
+
+  -- What changes one of them.
+  stage-set : (p q : ℕ → Bool) (s : List ℕ) (i y : ℕ) → i < many → ((j : ℕ) → j < many → j ≢ i → p j ≡ q j) → (q i ≡ true → Popped (ways (lane (from_ + i))) y) → (q i ≡ false → Fine y) →
+      Stage p s → Stage q (set s i y)
+  stage-set p q s i y few same here there h = (length-set s i y ∙ h.0, λ j lt.
+    let cases : (j ≡ i) ⊎ (j ≢ i) = elim (let c : (j ≡ i) ⊎ ((j < i) ⊎ (i < j)) = omega in c) [ | inl e ↦ inl e | inr far ↦ inr (λ e. absurd (omega (far, e))) ] in
+    elim cases [
+      | inl e ↦
+          let now : get (set s i y) j ≡ y = ap (get (set s i y)) e ∙ get_or-set_same s i y 0 (omega (few, h.0)) in
+          (λ is. subst (Popped (ways (lane (from_ + j)))) (sym now) (subst (λ j. Popped (ways (lane (from_ + j))) y) (sym e) (here (ap q (sym e) ∙ is))),
+           λ is. subst Fine (sym now) (there (ap q (sym e) ∙ is)))
+      | inr ne ↦
+          let now : get (set s i y) j ≡ get s j = get_or-set-ne s i j y 0 (λ e. ne (sym e)) in
+          let x = h.1 j lt in
+          (λ is. subst (Popped (ways (lane (from_ + j)))) (sym now) (x.0 (same j lt ne ∙ is)), λ is. subst Fine (sym now) (x.1 (same j lt ne ∙ is)))
+      ])
+
+  -- ---- what is known of the samples
+
+  abbrev Open : ℕ → Drawn → Type 0
+  Open j o = on j ≡ true → (get_or o.raws (lane j) false ≡ (ways (lane j)).raw) × (get o.values (lane j) ≡ (ways (lane j)).value)
+
+  abbrev Known : ℕ → Drawn → Type 0
+  Known j o = on j ≡ true → get o.values (lane j) ≡ v (lane j)
+
+  abbrev pub Held : Drawn → Type 0
+  Held o = (length o.values ≡ 32) × (length o.raws ≡ 32) × ((j : ℕ) → j < 32 → on j ≡ false → get_or o.raws (lane j) false ≡ false)
+
+  -- After i samples of these were taken, and after the values of i of them followed.
+  abbrev Drawing : ℕ → Drawn → Type 0
+  Drawing i o = Held o × ((j : ℕ) → j < from_ → Known j o) × ((j : ℕ) → from_ ≤ j → j < from_ + i → Open j o)
+
+  abbrev Following : ℕ → Drawn → Type 0
+  Following i o = Held o × ((j : ℕ) → j < from_ + i → Known j o) × ((j : ℕ) → from_ + i ≤ j → j < from_ + many → Open j o)
+
+  -- What each way has to be.
+  abbrev pub Good : Type 0
+  Good =
+      (j : ℕ) → j < 32 → on j ≡ true →
+        Leads (g.shape) (get a.widths (lane j)) (geti a.guesses (lane j)) g.z.now.bits (ways (lane j))
+          × (((ways (lane j)).raw ≡ true) ⊎ (((ways (lane j)).raw ≡ false) × ((ways (lane j)).value ≡ v (lane j)))) × (v (lane j) < 2 ^ (g.z.now.bits % 16)) × (v (lane j) < 65536)
+
+  join : Drawn → Words → Coming
+  join o w = (w, o)
+
+  -- What a sample that was taken adds.
+  abbrev with_one : Drawn → ℕ → ℕ → Bool → Drawn
+  with_one o l x r = record { values = set o.values l x; raws = set o.raws l r }
+
+  off-other : (i j : ℕ) → on i ≡ true → on j ≡ false → lane i ≢ lane j
+  off-other i j yes_ no_ e = true-false (sym yes_ ∙ ap (λ l. eqb (get a.kinds l) 1) e ∙ no_)
+
+  held-with : (i x : ℕ) (r : Bool) (o : Drawn) → on i ≡ true → Held o → Held (with_one o (lane i) x r)
+  held-with i x r o is h =
+      ( length-set o.values (lane i) x ∙ h.0, length-set o.raws (lane i) r ∙ h.1
+      , λ j lt off. get_or-set-ne o.raws (lane i) (lane j) r false (off-other i j is off) ∙ h.2 j lt off )
+
+  drawn-with : (i : ℕ) (o : Drawn) → from_ + suc i ≤ 32 → on (from_ + i) ≡ true → Drawing i o →
+      Drawing (suc i) (with_one o (lane (from_ + i)) (ways (lane (from_ + i))).value (ways (lane (from_ + i))).raw)
+  drawn-with i o few is p =
+      let l = lane (from_ + i) in
+      let w = ways l in
+      ( held-with (from_ + i) w.value w.raw o is p.0
+      , λ j lt yes_. get_or-set-ne o.values l (lane j) w.value 0 (lanes-apart (from_ + i) j omega (omega (few, lt)) (λ e. absurd (omega (e, lt)))) ∙ p.1 j lt yes_
+      , λ j ge lt yes_.
+          let cases : (j < from_ + i) ⊎ (j ≡ from_ + i) = omega lt in
+          elim cases [
+            | inl less ↦
+                let ne = lanes-apart (from_ + i) j omega (omega (few, lt)) (λ e. absurd (omega (e, less))) in
+                let x = p.2 j ge less yes_ in
+                (get_or-set-ne o.raws l (lane j) w.raw false ne ∙ x.0, get_or-set-ne o.values l (lane j) w.value 0 ne ∙ x.1)
+            | inr e ↦
+                subst (λ j. (get_or (set o.raws l w.raw) (lane j) false ≡ (ways (lane j)).raw) × (get (set o.values l w.value) (lane j) ≡ (ways (lane j)).value)) (sym e)
+                  (get_or-set_same o.raws l w.raw false (omega (lane-few (from_ + i), p.0.1)), get_or-set_same o.values l w.value 0 (omega (lane-few (from_ + i), p.0.0)))
+            ] )
+
+  draws : from_ + many ≤ 32 → Good → (i : ℕ) → i < many → (o : Drawn) → Drawing i o →
+      (o2 : Drawn) × Drawing (suc i) o2 × Runs 0 (λ d. draw_one g a from_ i) (join o) (join o2) (Stage (taken_to i)) (Stage (taken_to (suc i)))
+  unfolding draw_one join pushed
+  draws few good i lt o p = go (on (from_ + i)) refl
+    where
+      l : ℕ
+      l = lane (from_ + i)
+      w : Way
+      w = ways (lane (from_ + i))
+      go : (b : Bool) → on (from_ + i) ≡ b →
+          (o2 : Drawn) × Drawing (suc i) o2 × Runs 0 (λ d. draw_one g a from_ i) (join o) (join o2) (Stage (taken_to i)) (Stage (taken_to (suc i)))
+      go false is =
+          ( o
+          , (p.0, p.1, λ j ge lt2 yes_.
+              let cases : (j < from_ + i) ⊎ (j ≡ from_ + i) = omega lt2 in
+              elim cases [ | inl less ↦ p.2 j ge less yes_ | inr e ↦ absurd (true-false (sym yes_ ∙ ap on e ∙ is)) ])
+          , runs-none
+              (λ s. stage-as (taken_to (suc i)) (taken_to i) s (λ j lt.
+                and-same (ltb j (suc i)) (ltb j i) (on (from_ + j)) (elim (one-less i j) [ | inl same ↦ inl same | inr e ↦ inr (ap (λ j. on (from_ + j)) e ∙ is) ])))
+              (λ d w. ap (λ c. cond {A = Coming} c (draw_yes w) (w, o)) is) )
+        where
+          draw_yes : Words → Coming
+          draw_yes w = let v = taken (get w.states i) g.shape (get a.widths l) (geti a.guesses l) g.z.now.bits in (record w { states = set w.states i v.state }, with_one o l v.value v.raw)
+      go true is =
+          ( with_one o l w.value w.raw
+          , drawn-with i o (omega (few, lt)) is p
+          , record {
+              go = λ s2 t r.
+                let y = get s2 i in
+                let popped : Popped w y = (r.1 i lt).0 (ap (λ b. b && on (from_ + i)) (now-in i) ∙ is) in
+                let lead = good (from_ + i) (omega (few, lt)) is in
+                let new = pushed-fine w y lead.0.0 lead.0.1 popped in
+                let s : List ℕ = set s2 i (pushed w y) in
+                ( s, []
+                , stage-set (taken_to (suc i)) (taken_to i) s2 i (pushed w y) lt
+                    (λ j lt ne. and-same (ltb j (suc i)) (ltb j i) (on (from_ + j)) (elim (one-less i j) [ | inl same ↦ inl same | inr e ↦ absurd (ne e) ]))
+                    (λ e. absurd (true-false (sym e ∙ ap (λ b. b && on (from_ + i)) (not-before i)))) (λ e. new.0) r
+                , omega, λ i lt. absurd (omega lt)
+                , λ d at h.
+                    let all : Taken → Coming = λ v. (record { states = set s i v.state; at = at }, with_one o l v.value v.raw) in
+                    let take : ℕ → Taken = λ s. taken s g.shape (get a.widths l) (geti a.guesses l) g.z.now.bits in
+                    ap (λ c. cond {A = Coming} c (all (take (get s i))) (record { states = s; at = at }, o)) is
+                      ∙ ap (λ s. all (take s)) (get-pushed s2 i (pushed w y) (omega (lt, r.0)))
+                      ∙ ap all (lead.0.2 (y / w.many) (y % w.many) (mod-lt y lead.0.0) new.1)
+                      ∙ ap (λ x. all (record { value = w.value; raw = w.raw; state = x })) (div-add-mod y w.many)
+                      ∙ ap (λ s. (record { states = s; at = at }, with_one o l w.value w.raw)) (set-back s2 i (pushed w y))
+                      ∙ ap (λ at. (record { states = s2; at = at }, with_one o l w.value w.raw)) (let x : at ≡ at + 0 = omega in x) );
+            } )
+
+  -- ---- the words of those states that are too small
+
+  fills : from_ + many ≤ 32 → Good → (i : ℕ) → i < many → Runs 2 (λ d. fill_one d a from_ i) (λ w. w) (λ w. w) (Stage (filled_to i)) (Stage (filled_to (suc i)))
+  unfolding fill_one
+  fills few good i lt = go (on (from_ + i)) refl
+    where
+      w : Way
+      w = ways (lane (from_ + i))
+      -- What comes of these states and this word.
+      filled : Bool → List ℕ → ℕ → ℕ × ℕ → Words
+      filled b s at v = cond b (record { states = set s i (get s i * 65536 + v.0); at = v.1 }) (record { states = s; at = at })
+      others : (j : ℕ) → j < many → j ≢ i → filled_to (suc i) j ≡ filled_to i j
+      others j lt ne = and-same (leb (suc i) j) (leb i j) (on (from_ + j)) (elim (one-later i j) [ | inl same ↦ inl same | inr e ↦ absurd (ne e) ])
+      go : (b : Bool) → on (from_ + i) ≡ b → Runs 2 (λ d. fill_one d a from_ i) (λ w. w) (λ w. w) (Stage (filled_to i)) (Stage (filled_to (suc i)))
+      go false is =
+          runs-none
+            (λ s. stage-as (filled_to (suc i)) (filled_to i) s (λ j lt.
+              and-same (leb (suc i) j) (leb i j) (on (from_ + j)) (elim (one-later i j) [ | inl same ↦ inl same | inr e ↦ inr (ap (λ j. on (from_ + j)) e ∙ is) ])))
+            (λ d s. ap (λ c. filled (c && ltb (get s.states i) 65536) s.states s.at (next_word d s.at)) is)
+      go true is = record { go = λ s2 t r. both s2 t r (leb (w.many * 131072) (get s2 i)) refl }
+        where
+          both : (s2 t : List ℕ) → Stage (filled_to (suc i)) s2 → (b : Bool) → leb (w.many * 131072) (get s2 i) ≡ b →
+              (s : List ℕ) × (m : List ℕ) × Stage (filled_to i) s × (length m ≤ 2) × Bytes m
+                × ((d : List ℕ) (at : ℕ) → Left d at (m ++ t) → fill_one d a from_ i (record { states = s; at = at }) ≡ record { states = s2; at = at + length m })
+          both s2 t r b e =
+              let z = get s2 i in
+              let fine : Fine z = (r.1 i lt).1 (ap (λ b. b && on (from_ + i)) (not-later i)) in
+              let lead = good (from_ + i) (omega (few, lt)) is in
+              let put_back : (y : ℕ) → Popped w y → Stage (filled_to i) (set s2 i y) = λ y p.
+                    stage-set (filled_to (suc i)) (filled_to i) s2 i y lt others (λ e. p) (λ e. absurd (true-false (sym (ap (λ b. b && on (from_ + i)) (at-once i) ∙ is) ∙ e))) r in
+              elim b as (λ b. leb (w.many * 131072) (get s2 i) ≡ b → (s : List ℕ) × (m : List ℕ) × Stage (filled_to i) s × (length m ≤ 2) × Bytes m
+                × ((d : List ℕ) (at : ℕ) → Left d at (m ++ t) → fill_one d a from_ i (record { states = s; at = at }) ≡ record { states = s2; at = at + length m })) [
+                | true ↦ λ e.
+                    let large : w.many * 131072 ≤ z = (leb-eq-true_iff (w.many * 131072) z).0 e in
+                    let y = z / 65536 in
+                    let v = z % 65536 in
+                    let s = set s2 i y in
+                    ( s, two v, put_back y (omega large, omega (fine, lead.0.0)), omega, two-bytes v omega
+                    , λ d at h.
+                        let here : get s i ≡ y = get-pushed s2 i y (omega (lt, r.0)) in
+                        ap (λ c. filled (c && ltb (get s i) 65536) s at (next_word d at)) is
+                          ∙ ap (λ c. filled c s at (next_word d at)) (ap (λ y. ltb y 65536) here ∙ (ltb-eq-true_iff y 65536).1 (omega fine))
+                          ∙ ap (λ x. filled true s at x) (word-back d at v t omega h)
+                          ∙ ap (λ y. record { states = set s i (y * 65536 + v); at = at + 2 }) here
+                          ∙ ap (λ x. record { states = set s i x; at = at + 2 }) (let x : z / 65536 * 65536 + z % 65536 ≡ z = omega in x)
+                          ∙ ap (λ s. record { states = s; at = at + 2 }) (set-back s2 i y) )
+                | false ↦ λ e.
+                    let small : z < w.many * 131072 = omega ((leb-eq-false_iff (w.many * 131072) z).0 e) in
+                    let s = set s2 i z in
+                    let same : s ≡ s2 = set-get_or s2 i 0 in
+                    ( s, [], put_back z (omega (lead.0.1, fine), small), omega, λ i lt. absurd (omega lt)
+                    , λ d at h.
+                        ap (λ s. filled (on (from_ + i) && ltb (get s i) 65536) s at (next_word d at)) same
+                          ∙ ap (λ c. filled c s2 at (next_word d at)) (ap (λ c. on (from_ + i) && c) ((ltb-eq-false_iff z 65536).1 (omega fine)) ∙ and-false (on (from_ + i)))
+                          ∙ ap (λ at. record { states = s2; at = at }) (let x : at ≡ at + 0 = omega in x) )
+                ] e
+
+  -- ---- the values that follow as they are
+
+  abbrev pub Fines : List ℕ → Type 0
+  Fines s = (length s ≡ many) × ((j : ℕ) → j < many → Fine (get s j))
+
+  abbrev reading : List ℕ → Scene
+  reading d = record g { d = record { now = d } }
+
+  follows-with : (i : ℕ) (o : Drawn) (values : List ℕ) → i < many → from_ + many ≤ 32 → length values ≡ 32 → ((j : ℕ) → j < 32 → j ≢ from_ + i → get values (lane j) ≡ get o.values (lane j)) →
+      Known (from_ + i) (record o { values = values }) → Following i o → Following (suc i) (record o { values = values })
+  follows-with i o values lt few long same here p =
+      ( (long, p.0.1, p.0.2)
+      , λ j less yes_.
+          let cases : (j < from_ + i) ⊎ (j ≡ from_ + i) = omega less in
+          elim cases [
+            | inl far ↦ same j (omega (far, few, lt)) (λ e. absurd (omega (e, far))) ∙ p.1 j far yes_
+            | inr e ↦ subst (λ j. on j ≡ true → get values (lane j) ≡ v (lane j)) (sym e) here yes_
+            ]
+      , λ j ge less yes_. let x = p.2 j (omega ge) less yes_ in (x.0, same j (omega (less, few)) (λ e. absurd (omega (e, ge))) ∙ x.1) )
+
+  follow_on : from_ + many ≤ 32 → Good → (i : ℕ) → i < many → (o : Drawn) → Following i o →
+      (o2 : Drawn) × Following (suc i) o2 × Runs 2 (λ d. raw_one (reading d) from_ i) (join o) (join o2) Fines Fines
+  unfolding raw_one join
+  follow_on few good i lt o p = go (on (from_ + i)) refl
+    where
+      l : ℕ
+      l = lane (from_ + i)
+      Out : Type 0
+      Out = (o2 : Drawn) × Following (suc i) o2 × Runs 2 (λ d. raw_one (reading d) from_ i) (join o) (join o2) Fines Fines
+      read_it : Words → ℕ × ℕ → Coming
+      read_it w v = (record w { at = v.1 }, record o { values = set o.values l (v.0 % 2 ^ (g.z.now.bits % 16)) })
+      -- If no value follows, nothing changes.
+      stays : get_or o.raws l false ≡ false → Known (from_ + i) o → Out
+      stays flag here =
+          (o, follows-with i o o.values lt few p.0.0 (λ j lt ne. refl) here p, runs-none (λ s q. q) (λ d w. ap (λ c. cond {A = Coming} c (read_it w (next_word d w.at)) (w, o)) flag))
+      go : (b : Bool) → on (from_ + i) ≡ b → Out
+      go false is = stays (p.0.2 (from_ + i) (omega (few, lt)) is) (λ yes_. absurd (true-false (sym yes_ ∙ is)))
+      go true is =
+          let x = p.2 (from_ + i) omega (omega lt) is in
+          let lead = good (from_ + i) (omega (few, lt)) is in
+          elim lead.1 [
+            | inr no_ ↦ stays (x.0 ∙ no_.0) (λ yes_. x.1 ∙ no_.1)
+            | inl raw ↦
+                let y = v l in
+                let few_ = lead.3 in
+                ( record o { values = set o.values l y }
+                , follows-with i o (set o.values l y) lt few (length-set o.values l y ∙ p.0.0)
+                    (λ j lt2 ne. get_or-set-ne o.values l (lane j) y 0 (lanes-apart (from_ + i) j (omega (few, lt)) lt2 (λ e. ne (sym e))))
+                    (λ yes_. get_or-set_same o.values l y 0 (omega (lane-few (from_ + i), p.0.0))) p
+                , record {
+                    go = λ s2 t r.
+                      ( s2, two y, r, omega, two-bytes y few_
+                      , λ d at h.
+                          ap (λ c. cond {A = Coming} c (read_it (record { states = s2; at = at }) (next_word d at)) (record { states = s2; at = at }, o)) (x.0 ∙ raw)
+                            ∙ ap (read_it (record { states = s2; at = at })) (word-back d at y t few_ h)
+                            ∙ ap (λ y. (record { states = s2; at = at + 2 }, record o { values = set o.values l y })) (mod-eq_of_lt lead.2) );
+                  } )
+            ]
+
+  -- ---- some samples at once
+
+  abbrev pub So_far : ℕ → Drawn → Type 0
+  So_far n o = Held o × ((j : ℕ) → j < n → Known j o)
+
+  abbrev pub some_at_once : List ℕ → Coming → Coming
+  some_at_once d s = let x = draw g a from_ many s in raws (reading d) from_ many (fill d a from_ many x.0, x.1)
+
+  pub all-at-once : from_ + many ≤ 32 → Good → (o : Drawn) → So_far from_ o →
+      (o2 : Drawn) × So_far (from_ + many) o2 × Runs {S = Coming} {T = Coming} (4 * many) some_at_once (λ w. (w, o)) (λ w. (w, o2)) Fines Fines
+  unfolding draw fill raws join
+  all-at-once few good o p =
+      let x = ran-loop 0 many (λ d. draw_one g a from_) join (λ i. Stage (taken_to i)) Drawing (draws few good) o (p.0, p.1, λ j ge lt. absurd (omega (ge, lt))) in
+      let o1 = x.0 in
+      let y = ran-loop {X = Unit {0}} 2 many (λ d. fill_one d a from_) (λ _ w. w) (λ i. Stage (filled_to i)) (λ _ _. Unit {0}) (λ i lt _ _. (tt, tt, fills few good i lt)) tt tt in
+      let z = ran-loop 2 many (λ d. raw_one (reading d) from_) join (λ _. Fines) Following (follow_on few good) o1
+            (x.1.0, λ j lt. x.1.1 j (omega lt), λ j ge lt. x.1.2 j (omega ge) lt) in
+      ( z.0, (z.1.0, z.1.1)
+      , runs-more (many * 0 + (many * 2 + many * 2)) (4 * many) omega
+          (runs-then (many * 0) (many * 2 + many * 2)
+            (runs-as (λ s h. (h.0, λ j lt. (h.1 j lt).1 (ap (λ b. b && on (from_ + j)) (none-before j)))) (λ s h. stage-as (filled_to 0) (taken_to many) s (λ j lt. ap (λ b. b && on (from_ + j)) (all-after j many lt)) h) x.2)
+            (runs-then (many * 2) (many * 2)
+              (runs-beside o1 (runs-as (λ s h. h) (λ s h. (h.0, λ j lt. (λ e. absurd (true-false (sym e ∙ ap (λ b. b && on (from_ + j)) (many-after j many lt))), λ e. h.1 j lt))) y.2)) z.2)) )
+
+-- ---- all samples of a step
+
+-- What a sample has to be, and what is foretold of it.
+abbrev pub Said : Scene → Plan → (ℕ → ℕ) → Type 0
+Said g a v = (l : ℕ) → eqb (get a.kinds l) 1 ≡ true → (pos 0 ≤ℤ geti a.guesses l) × (geti a.guesses l <ℤ pos 4194304) × (v l < 2 ^ g.z.now.bits)
+
+abbrev pub reads : Scene → List ℕ → Scene
+reads g d = record g { d = record { now = d } }
+
+mod _ (g : Scene) (a : Plan) (v : ℕ → ℕ) (shaped : g.shape < 8) (bits : g.z.now.bits ≤ 14) (said : Said g a v) where
+  abbrev Fits : ℕ → Way → Type 0
+  Fits l w =
+      Leads (g.shape) (get a.widths l) (geti a.guesses l) g.z.now.bits w × ((w.raw ≡ true) ⊎ ((w.raw ≡ false) × (w.value ≡ v l))) × (v l < 2 ^ (g.z.now.bits % 16)) × (v l < 65536)
+
+  chosen : (l : ℕ) → (b : Bool) → eqb (get a.kinds l) 1 ≡ b → (w : Way) × (b ≡ true → Fits l w)
+  chosen l false is = (record { from_ = 0; many = 1; raw = true; value = 0 }, λ e. absurd (cc e))
+  chosen l true is =
+      let x = said l is in
+      let w = way-for g.shape (get a.widths l) (geti a.guesses l) g.z.now.bits (v l) shaped bits x.2 x.0 x.1 (leb_ℤ (pos 16384) (below g.shape (get a.widths l) (geti a.guesses l) (pos (v l)))) in
+      let small : v l < 16384 = omega (x.2, pow-le-pow_right {n = 2} omega {i = g.z.now.bits} {j = 14} bits) in
+      (w.0, λ e. (w.1, w.2, subst (λ b. v l < 2 ^ b) (sym (mod-eq_of_lt (omega bits))) x.2, omega small))
+
+  ways : ℕ → Way
+  ways l = (chosen l (eqb (get a.kinds l) 1) refl).0
+
+  good : (from_ many : ℕ) → Good g a from_ many ways v
+  unfolding ways
+  good from_ many j lt yes_ = let x = (chosen (lane j) (eqb (get a.kinds (lane j)) 1) refl).1 yes_ in x
+
+  -- So many samples at once, so many times.
+  groups : (k many : ℕ) → k * many ≡ 32 →
+      (o : Drawn) × So_far g a 0 many ways v 32 o × Runs {S = Coming} {T = Coming} 128 (λ d. each (turn (reads g d) a many) k) (λ w. (w, no_values)) (λ w. (w, o)) (Fines g a 0 many ways v) (Fines g a 0 many ways v)
+  unfolding turn draw draw_one no_values replicate
+  groups k many all =
+      let one : (n : ℕ) → n < k → (o : Drawn) → So_far g a 0 many ways v (n * many) o →
+            (o2 : Drawn) × So_far g a 0 many ways v (suc n * many) o2 × Runs {S = Coming} {T = Coming} (4 * many) (λ d. turn (reads g d) a many n) (λ w. (w, o)) (λ w. (w, o2)) (Fines g a 0 many ways v) (Fines g a 0 many ways v) =
+            λ n lt o p.
+              let room : n * many + many ≤ 32 = omega (all, mul-le-mul_right many (let x : suc n ≤ k = lt in x)) in
+              let x = all-at-once g a (n * many) many ways v room (good (n * many) many) o p in
+              (x.0, (x.1.0, λ j lt. x.1.1 j (omega lt)), x.2) in
+      let x = ran-loop {S = Coming} (4 * many) k (λ d. turn (reads g d) a many) (λ o w. (w, o)) (λ _. Fines g a 0 many ways v) (λ n. So_far g a 0 many ways v (n * many)) one no_values
+            ((refl, refl, λ j lt off. get_or-replicate false false 32 (lane-few j)), λ j lt. absurd (omega lt)) in
+      (x.0, (x.1.0, λ j lt. x.1.1 j (omega (all, lt))), runs-more (k * (4 * many)) 128 (omega all) x.2)
+
+-- How many states there are.
+abbrev pub Several : ℕ → Type 0
+Several n = (n ≡ 32) ⊎ ((n ≡ 8) ⊎ (n ≡ 1))
+
+abbrev pub All_fine : ℕ → List ℕ → Type 0
+All_fine many s = (length s ≡ many) × ((j : ℕ) → j < many → Fine (get s j))
+
+abbrev pub Stepped : Scene → Plan → (ℕ → ℕ) → ℕ → Type 0
+Stepped g a v many =
+    (values : List ℕ) × ((l : ℕ) → l < 32 → eqb (get a.kinds l) 1 ≡ true → get values l ≡ v l)
+      × Runs {S = Words} {T = List ℕ × Words} 128 (λ d. values_of (reads g d) a) (λ w. w) (λ w. (values, w)) (All_fine many) (All_fine many)
+
+from-groups : (g : Scene) (a : Plan) (v : ℕ → ℕ) → g.shape < 8 → g.z.now.bits ≤ 14 → Said g a v → (k many : ℕ) → k * many ≡ 32 →
+    ((d : List ℕ) (w : Words) → values_of (reads g d) a w ≡ (let r = each (turn (reads g d) a many) k (w, no_values) in (r.1.values, r.0))) → Stepped g a v many
+from-groups g a v shaped bits said k many all is =
+    let x = groups g a v shaped bits said k many all in
+    ( x.0.values
+    , λ l lt yes_.
+        let at = lane-of-place l lt in
+        subst (λ l. get x.0.values l ≡ v l) at.0 (x.1.1 (place_of l) at.1 (ap (λ l. eqb (get a.kinds l) 1) at.0 ∙ yes_))
+    , record {
+        go = λ s2 t r.
+          let y = x.2.go s2 t r in
+          (y.0, y.1, y.2, y.3, y.4, λ d at h. is d (record { states = y.0; at = at }) ∙ ap (λ (r : Coming). (r.1.values, r.0)) (y.5 d at h));
+      } )
+
+-- Whatever the samples of a step are, there are words for them.
+pub values-back : (g : Scene) (a : Plan) (v : ℕ → ℕ) → g.shape < 8 → g.z.now.bits ≤ 14 → Said g a v → (many : ℕ) → g.now.now.side.states ≡ many → Several many → Stepped g a v many
+unfolding values_of each
+values-back g a v shaped bits said many is some =
+    let give : List ℕ → ℕ → Words → List ℕ × Words = λ d m w.
+          let r = cond (eqb m 32) (turn (reads g d) a 32 0 (w, no_values)) (cond (eqb m 8) (each (turn (reads g d) a 8) 4 (w, no_values)) (each (turn (reads g d) a 1) 32 (w, no_values))) in
+          (r.1.values, r.0) in
+    elim some [
+      | inl e ↦ subst (Stepped g a v) (sym e) (from-groups g a v shaped bits said 1 32 refl (λ d w. ap (λ m. give d m w) (is ∙ e)))
+      | inr (inl e) ↦ subst (Stepped g a v) (sym e) (from-groups g a v shaped bits said 4 8 refl (λ d w. ap (λ m. give d m w) (is ∙ e)))
+      | inr (inr e) ↦ subst (Stepped g a v) (sym e) (from-groups g a v shaped bits said 32 1 refl (λ d w. ap (λ m. give d m w) (is ∙ e)))
+      ]

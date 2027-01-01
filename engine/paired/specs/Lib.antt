@@ -1,0 +1,123 @@
+-- What two predictors say together of a byte's bits: `op_bits`, `op_first`, `op_next` and `op_squash` of prototype/fast/opinion.h, one bit after the other.
+
+pub mod Odds
+pub mod Writing
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from Rattle.choices.specs use Tree, bind, bit16, done
+from Rattle.contexts.types use Known
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.lists.specs use by, float, get, minus, plus, whole
+from Rattle.paired.types use Shares, curve-ODDS
+use Rattle.spelling.specs as spelling
+from Rattle.spelling.types use Before, Half, Heard, Slots, Spelling
+from RattleGenerated.Prelude use pos, ℤ
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+
+-- ---- the weights
+
+unfoldable pub fresh : Shares
+fresh = record { one = float 1058642330; two = float 1058642330 }
+
+-- The place in the table: 256 for each power of 2, from -16 on.
+unfoldable pub place : Float → ℕ
+place y =
+    let v = float_as_signed 32 (plus (by y (float 1132462080)) (float 1166016512)) in
+    cond (ltb_ℤ v (pos 0)) 0 (cond (ltb_ℤ (pos 8191) v) 8191 (positive_part v))
+
+unfoldable pub odds : Float → ℕ
+odds y = get curve-ODDS (place y)
+
+unfoldable pub both : Shares → Float → Float → ℕ
+both w a b = odds (plus (by w.one a) (by w.two b))
+
+unfoldable pub error : ℕ → Bool → Float
+error p so = by (minus (whole (cond so (pos 1) (pos 0))) (by (whole (pos p)) (float 931135488))) (float 990057071)
+
+unfoldable pub weighed : Shares → Float → Float → ℕ → Bool → Shares
+weighed w a b p so = let e = error p so in record { one = plus w.one (by e a); two = plus w.two (by e b) }
+
+-- ---- a bit
+
+-- What one predictor goes by for half a byte.
+pub record Ear : Type 0 where
+  pub runs : List ℕ
+  pub l : Known
+  pub h : Half
+
+abbrev pub ear : List ℕ → Known → Half → Ear
+ear runs l h = record { runs = runs; l = l; h = h }
+
+-- Both of them, and how much each counts.
+pub record Two : Type 0 where
+  pub one : Spelling
+  pub other : Spelling
+  pub shares : Shares
+
+abbrev pub two : Spelling → Spelling → Shares → Two
+two m n w = record { one = m; other = n; shares = w }
+
+abbrev pub hear : Spelling → Ear → ℕ → Heard
+hear m a k = spelling.hear m a.runs a.l a.h k
+
+unfoldable pub said : Ear → Ear → ℕ → Two → ℕ
+said a b k m = both m.shares (hear m.one a k).y (hear m.other b k).y
+
+unfoldable pub learned : Ear → Ear → ℕ → Two → Bool → Two
+learned a b k m bit =
+    let g = hear m.one a k in
+    let h = hear m.other b k in
+    record { one = spelling.learned m.one a.h g k bit; other = spelling.learned m.other b.h h k bit; shares = weighed m.shares g.y h.y (said a b k m) bit }
+
+-- Which byte is ruled out is the same for both.
+unfoldable pub step : Ear → Ear → ℕ → Two → Tree (Bool × Two)
+step a b k m = cond (spelling.sure a.h k) (done (eqb (a.h.out % 2) 0, m)) (bind (bit16 (said a b k m)) (λ bit. done (bit, learned a b k m bit)))
+
+unfoldable pub half : Ear → Ear → Two → Tree (ℕ × Two)
+half x y m =
+    bind (step x y 1 m)
+      (λ a.
+        bind (step x y (2 + spelling.num a.0) a.1)
+          (λ b.
+            bind (step x y ((2 + spelling.num a.0) * 2 + spelling.num b.0) b.1)
+              (λ c.
+                bind (step x y (((2 + spelling.num a.0) * 2 + spelling.num b.0) * 2 + spelling.num c.0) c.1)
+                  (λ d. done ((((2 + spelling.num a.0) * 2 + spelling.num b.0) * 2 + spelling.num c.0) * 2 + spelling.num d.0 - 16, d.1)))))
+
+-- ---- a byte
+
+-- What one predictor goes by for a byte.
+pub record Told : Type 0 where
+  pub runs : List ℕ
+  pub l : Known
+  pub x : List ℕ
+  pub before : Before
+
+abbrev pub told : List ℕ → Known → List ℕ → Before → Told
+told runs l x b = record { runs = runs; l = l; x = x; before = b }
+
+abbrev pub placed : Two → Slots → Slots → Two
+placed m r q = record { one = spelling.placed m.one r; other = spelling.placed m.other q; shares = m.shares }
+
+unfoldable pub upper : Told → ℕ → List ℕ → Ear
+upper a out rows = ear a.runs a.l (spelling.upper_half a.before out rows)
+
+unfoldable pub lower : Told → ℕ → ℕ → List ℕ → Ear
+lower a out first rows = ear a.runs a.l (spelling.lower_half a.before out first rows)
+
+unfoldable pub first_half : Told → Told → ℕ → Two → Tree (ℕ × Two)
+first_half a b out m =
+    let r = spelling.rows m.one.slots a.x 0 a.before in
+    let q = spelling.rows m.other.slots b.x 0 b.before in half (upper a out r.1) (upper b out q.1) (placed m r.0 q.0)
+
+unfoldable pub second_half : Told → Told → ℕ → ℕ → Two → Tree (ℕ × Two)
+second_half a b out first m =
+    let r = spelling.rows m.one.slots a.x (1 + first) a.before in
+    let q = spelling.rows m.other.slots b.x (1 + first) b.before in half (lower a out first r.1) (lower b out first q.1) (placed m r.0 q.0)
+
+unfoldable pub spelled : Told → Told → ℕ → Two → Tree (ℕ × Two)
+spelled a b out m = bind (first_half a b out m) (λ i. bind (second_half a b out i.0 i.1) (λ c. done (i.0 * 16 + c.0, c.1)))

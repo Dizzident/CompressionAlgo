@@ -1,0 +1,621 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Path 33: `nf_encode` and `nf_decode` of `prototype/fast/counters.h`. Each number in a text has a place, told by what stands before it, and a place may have a rule that foretells the next
+//! number there. Then only how far it is from that was stored. A number that its rule wouldn't give back byte by byte stays as it is, behind a mark. `forth` stores a text so, and `restore`
+//! gives it back.
+//!
+//! Values are numbers of 64 bits that wrap, where one of 2^63 or more is below 0. None that a text has gets near to that, with its 17 digits at most.
+
+use blocks::{backwards, join};
+use figures::{digits, is_digit, written_on};
+use headers::{ahead, within};
+use lists::at64;
+use reading::taken;
+
+ghost { from native.List use drop, set, take };
+
+/// Which place a rule is for, and how it foretells: 0, not at all; 1, the last number there; 2, that and its last step; 3, the number before in the line; 4, the last one there and the step
+/// of the number before in the line.
+#[derive(Clone, Copy)]
+pub struct Rule {
+    pub key: u32,
+    pub op: u8,
+}
+
+/// How the numbers were stored.
+#[derive(Drop)]
+pub struct Way {
+    pub kind: u8,  // what tells a place: 0, how many numbers come before it in the line, and the two bytes before it; 1, these two; 2, up to 8 bytes since the last number
+    pub mark: u8,  // what stands before a number that stays although its place has a rule
+    pub minus: u8, // and before a difference below 0
+    pub rules: Vec<Rule>,
+    pub size: usize, // how long the text is as it is stored
+}
+
+/// A place: its rule, whether it had a number, the last one and how much that was more than the one before, both without the point; how many decimal places they have; how many digits there are
+/// before the point at least; and whether there are no zeros at the end.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub key: u32,
+    pub op: u8,
+    pub seen: bool,
+    pub value: u64,
+    pub step: u64,
+    pub places: u8,
+    pub pad: u8,
+    pub trim: bool,
+}
+
+/// The most places.
+pub const PLACES: usize = 512;
+
+/// A number that stands in the text: how long it is, its value without the point, its decimal places, its digits before the point, and whether these begin with a zero and those end with one.
+#[derive(Clone, Copy)]
+pub struct Number {
+    pub long: usize,
+    pub value: u64,
+    pub places: u8,
+    pub digits: u8,
+    pub lead: bool,
+    pub zero: bool,
+}
+
+/// What came: the last byte; the last 8 since the last number, where digits count as 0; how many numbers in the line, up to 63; the one before in the line, namely its decimal places and 1, or
+/// 0 if there is none, its value and its step; and the places so far.
+#[derive(Drop)]
+pub struct Now {
+    pub prev: u8,
+    pub last: u64,
+    pub order: u32,
+    pub beside: u32,
+    pub beside_value: u64,
+    pub beside_step: u64,
+    pub all: Vec<Place>,
+}
+
+const TEN: [u64; 18] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+    1000000000000000, 10000000000000000, 100000000000000000,
+];
+
+// ---- how
+
+/// Rules from 5 bytes each, the highest of the key first. None has another way to foretell than these.
+fn ruled(b: &[u8]) -> Option<Vec<Rule>>
+    ensures { result ≡ specs.ruled b.now }
+{
+    let mut all: Vec<Rule> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let op = ahead(b, i, 4);
+        if op > 4 {
+            return None;
+        }
+        let high = ahead(b, i, 0) as u32 * 16777216 + ahead(b, i, 1) as u32 * 65536;
+        all.push(Rule { key: high + ahead(b, i, 2) as u32 * 256 + ahead(b, i, 3) as u32, op });
+        i = if b.len() - i > 5 { i + 5 } else { b.len() };
+    }
+    Some(all)
+}
+
+/// How the numbers of a text of n bytes were stored, and where the next path begins.
+pub fn way(r: &[u8], at: usize, n: usize) -> Option<(Way, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.way n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures sound { specs.Sound n result }
+{
+    let (head, i) = within(r, at, 3, 194)?;
+    let (mark, i) = within(r, i, 0, 255)?;
+    let (minus, i) = within(r, i, 0, 255)?;
+    let (size, i) = within(r, i, 1, n as u64)?;
+    let (bytes, i) = taken(r, i, head / 3 * 5)?;
+    let rules = ruled(&bytes)?;
+    Some((Way { kind: (head % 3) as u8, mark: mark as u8, minus: minus as u8, rules, size: size as usize }, i))
+}
+
+// ---- numbers as they stand there
+
+/// Digits behind such a byte are part of something else.
+pub fn inside(c: u8) -> bool
+    ensures { result ≡ specs.inside c }
+{
+    is_digit(c) || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46 || c >= 128
+}
+
+/// Does a number begin at i, behind the byte prev?
+pub fn starts(d: &[u8], i: usize, prev: u8) -> bool
+    ensures { result ≡ specs.starts prev (drop i d.now) }
+{
+    let c = ahead(d, i, 0);
+    !inside(prev) && (is_digit(c) || c == 45 && prev != 45 && is_digit(ahead(d, i, 1)))
+}
+
+/// 0 - v.
+fn negative(v: u64) -> u64
+    ensures { result ≡ specs.negative v }
+{
+    0u64.wrapping_sub(v)
+}
+
+/// Is v below 0?
+fn below(v: u64) -> bool
+    ensures { result ≡ specs.below v }
+{
+    v >= 9223372036854775808
+}
+
+/// How far v is from 0.
+fn size(v: u64) -> u64
+    ensures { result ≡ specs.size v }
+{
+    if below(v) { negative(v) } else { v }
+}
+
+/// The decimal places behind `many` digits of the value v that end at `at`, or 0, and the value with them.
+fn fraction(d: &[u8], at: usize, many: usize, v: u64) -> (usize, u64)
+    requires { (at ≤ length d.now) × (many ≤ 17) }
+    ensures { result ≡ specs.fraction (drop at d.now) many v }
+{
+    if ahead(d, at, 0) == 46 && is_digit(ahead(d, at, 1)) {
+        let (end, w) = digits(d, at + 1, 18 - many, v);
+        (end - (at + 1), w)
+    } else {
+        (0, v)
+    }
+}
+
+/// The number that begins at i. None if it has more than 17 digits, or is 0 with a minus.
+pub fn read(d: &[u8], at: usize) -> Option<Number>
+    requires { at < length d.now }
+    ensures { result ≡ specs.read (drop at d.now) }
+{
+    let minus = ahead(d, at, 0) == 45;
+    let from = if minus { at + 1 } else { at };
+    let (whole, w) = digits(d, from, 18, 0);
+    let many = whole - from;
+    if many < 1 || many > 17 {
+        return None;
+    }
+    let (places, v) = fraction(d, whole, many, w);
+    if many + places > 17 || minus && v == 0 {
+        return None;
+    }
+    let end = if places > 0 { whole + 1 + places } else { whole };
+    Some(Number {
+        long: end - at, value: if minus { negative(v) } else { v }, places: places as u8, digits: many as u8, lead: many > 1 && ahead(d, from, 0) == 48,
+        zero: places > 0 && ahead(d, end - 1, 0) == 48,
+    })
+}
+
+// ---- and as a place would have them
+
+/// Without zeros at the end of its decimal places.
+fn trimmed(u: u64, places: usize) -> (u64, usize)
+    ensures { result ≡ specs.trimmed places u }
+{
+    let mut u = u;
+    let mut places = places;
+    while places > 0 && u % 10 == 0 {
+        u /= 10;
+        places -= 1;
+    }
+    (u, places)
+}
+
+/// Puts the last k digits of u behind b, the last one first, and gives what is before them.
+fn low(b: &mut Vec<u8>, u: u64, k: usize) -> u64
+    ensures digits { b.new ≡ b.old ++ specs.low k u }
+    ensures rest { result ≡ specs.high k u }
+{
+    let mut u = u;
+    let mut k = k;
+    while k > 0 {
+        b.push((48 + u % 10) as u8);
+        u /= 10;
+        k -= 1;
+    }
+    u
+}
+
+/// All digits of u, the last one first: at least one, and at least `pad`.
+fn rest(b: &mut Vec<u8>, u: u64, pad: u8)
+    ensures { b.new ≡ b.old ++ specs.rest (pad + 20) pad u }
+{
+    let mut u = u;
+    let mut pad = pad;
+    let mut left = pad as usize + 20;
+    while left > 0 {
+        b.push((48 + u % 10) as u8);
+        u /= 10;
+        left = if u == 0 && pad <= 1 { 0 } else { left - 1 };
+        pad = pad.saturating_sub(1);
+    }
+}
+
+/// The value v as a number of this place would stand there.
+pub fn printed(v: u64, p: &Place) -> Vec<u8>
+    ensures { result ≡ specs.printed v p.now }
+{
+    let u = size(v);
+    let many = p.places as usize;
+    let (u, places) = if p.trim { trimmed(u, many) } else { (u, many) };
+    let mut b: Vec<u8> = Vec::new();
+    let u = low(&mut b, u, places);
+    if places > 0 {
+        b.push(46);
+    }
+    rest(&mut b, u, p.pad);
+    if below(v) {
+        b.push(45);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    backwards(&b, &mut out);
+    out
+}
+
+/// The value of x with as many decimal places as numbers had here.
+fn scaled(p: &Place, x: &Number) -> Option<u64>
+    ensures { result ≡ specs.scaled p.now x.now }
+{
+    if x.places > p.places {
+        return None;
+    }
+    let up = (p.places - x.places) as usize;
+    if up > 0 && size(x.value) >= at64(&TEN, 17usize.saturating_sub(up)) {
+        return None;
+    }
+    Some(x.value.wrapping_mul(at64(&TEN, up)))
+}
+
+/// What the rule of a place says that its next number is.
+fn foretold(now: &Now, p: &Place) -> Option<u64>
+    ensures { result ≡ specs.foretold now.now p.now }
+{
+    if !p.seen {
+        None
+    } else if p.op == 1 {
+        Some(p.value)
+    } else if p.op == 2 {
+        Some(p.value.wrapping_add(p.step))
+    } else if now.beside != p.places as u32 + 1 {
+        None
+    } else if p.op == 3 {
+        Some(now.beside_value)
+    } else {
+        Some(p.value.wrapping_add(now.beside_step))
+    }
+}
+
+// ---- what is known
+
+/// A place for x, whose value and step have as many decimal places as any number had here, and the value of x with these. None if there was no number, or that would take more than 17 digits.
+fn fitted(p: &Place, x: &Number) -> Option<(Place, u64)>
+    ensures { result ≡ specs.fitted p.now x.now }
+{
+    if !p.seen {
+        return None;
+    }
+    if x.places > p.places {
+        let up = (x.places - p.places) as usize;
+        let most = at64(&TEN, 17usize.saturating_sub(up));
+        if size(p.value) >= most || size(p.step) >= most {
+            return None;
+        }
+        let by = at64(&TEN, up);
+        let q = Place { key: p.key, op: p.op, seen: true, value: p.value.wrapping_mul(by), step: p.step.wrapping_mul(by), places: x.places, pad: p.pad, trim: true };
+        return Some((q, x.value));
+    }
+    if x.places < p.places {
+        let v = scaled(p, x)?;
+        return Some((Place { key: p.key, op: p.op, seen: true, value: p.value, step: p.step, places: p.places, pad: p.pad, trim: true }, v));
+    }
+    Some((Place { key: p.key, op: p.op, seen: true, value: p.value, step: p.step, places: p.places, pad: p.pad, trim: p.trim && !x.zero }, x.value))
+}
+
+/// The place after the number x.
+fn taught(p: &Place, x: &Number) -> Place
+    ensures { result ≡ specs.taught p.now x.now }
+{
+    if let Some((q, v)) = fitted(p, x) {
+        let pad = if x.lead { x.digits } else if x.digits < q.pad { 0 } else { q.pad };
+        Place { key: q.key, op: q.op, seen: true, value: v, step: v.wrapping_sub(q.value), places: q.places, pad, trim: q.trim }
+    } else {
+        Place { key: p.key, op: p.op, seen: true, value: x.value, step: 0, places: x.places, pad: if x.lead { x.digits } else { 0 }, trim: false }
+    }
+}
+
+/// Number x stood at place k.
+fn learn(now: &mut Now, k: usize, x: &Number)
+    requires { k < length now.old.all }
+    ensures { now.new ≡ specs.learned now.old k x.now }
+{
+    let q = taught(&now.all[k], x);
+    now.beside = q.places as u32 + 1;
+    now.beside_value = q.value;
+    now.beside_step = q.step;
+    now.all[k] = q;
+}
+
+/// A byte that is part of no number with a place.
+fn plain(now: &mut Now, c: u8)
+    ensures { now.new ≡ specs.plain now.old c }
+{
+    now.prev = c;
+    now.last = now.last.wrapping_mul(256).wrapping_add(if is_digit(c) { 48 } else { c as u64 });
+    if c == 10 || c == 13 {
+        now.order = 0;
+        now.beside = 0;
+    }
+}
+
+/// What tells the place of a number that begins now.
+fn key(t: &Way, now: &Now) -> u32
+    ensures { result ≡ specs.key t.now now.now }
+{
+    if t.kind == 2 {
+        let h = now.last.wrapping_mul(0x9E3779B97F4A7C15) ^ now.last / 536870912;
+        (h.wrapping_mul(0xD6E8FEB86659FD93) / 4294967296) as u32
+    } else {
+        (now.last % 65536) as u32 + if t.kind == 0 { now.order % 64 * 65536 } else { 0 }
+    }
+}
+
+/// The rule for a place, the last if there are more.
+fn rule(rules: &[Rule], key: u32) -> u8
+    ensures { result ≡ specs.rule 0 rules.now key }
+{
+    let mut op = 0;
+    for r in rules {
+        if r.key == key {
+            op = r.op;
+        }
+    }
+    op
+}
+
+/// Where the place with this key is, or how many there are. `guess` says where to look first.
+fn find(all: &[Place], guess: &mut Vec<u16>, key: u32) -> usize
+    requires { specs.Apart all.now }
+    ensures { result ≡ specs.find key all.now }
+{
+    let h = (key.wrapping_mul(0x9E3779B1) / 2097152) as usize;
+    if h < guess.len() {
+        let g = guess[h] as usize;
+        if g < all.len() && all[g].key == key {
+            return g;
+        }
+    }
+    let mut i = 0;
+    while i < all.len() && all[i].key != key {
+        i += 1;
+    }
+    if h < guess.len() {
+        guess[h] = (i % 65536) as u16;
+    }
+    i
+}
+
+/// A number begins now: which place is it? If there are too many, it is one more than the last.
+fn enter(t: &Way, now: &mut Now, guess: &mut Vec<u16>) -> usize
+    requires { specs.Apart now.old.all }
+    ensures { (now.new, result) ≡ specs.entered t.now now.old }
+{
+    let key = key(t, now);
+    if now.order < 63 {
+        now.order += 1;
+    }
+    let k = find(&now.all, guess, key);
+    if k == now.all.len() && k < PLACES {
+        now.all.push(Place { key, op: rule(&t.rules, key), seen: false, value: 0, step: 0, places: 0, pad: 0, trim: false });
+    }
+    k
+}
+
+/// Has place k a rule?
+fn has_rule(now: &Now, k: usize) -> bool
+    ensures { result ≡ specs.has_rule now.now k }
+{
+    k < now.all.len() && now.all[k].op > 0
+}
+
+/// How much of a number that `read` refuses goes on as other bytes: up to its first digit. What follows is inside then.
+fn rough(d: &[u8], i: usize) -> usize
+    ensures { result ≡ specs.rough (drop i d.now) }
+{
+    if ahead(d, i, 0) == 45 { 2 } else { 1 }
+}
+
+/// Puts the number that stands at i behind `out` as it is, which is one of place k. Says where it ends.
+fn stays(d: &[u8], i: usize, room: usize, now: &mut Now, k: usize, out: &mut Vec<u8>) -> Option<usize>
+    ensures given { (j : ℕ) → result ≡ Some j → specs.Did (specs.stays room now.old k (drop i d.now)) i now.new out.old out.new j }
+    ensures refused { result ≡ None → specs.stays room now.old k (drop i d.now) ≡ None }
+{
+    if !starts(d, i, now.prev) {
+        return None;
+    }
+    let x = read(d, i);
+    let long = if let Some(x) = x { x.long } else { rough(d, i) };
+    if long > room {
+        return None;
+    }
+    if let Some(x) = x {
+        if k < now.all.len() {
+            learn(now, k, &x);
+        }
+    }
+    now.last = 48;
+    now.prev = ahead(d, i, long - 1);
+    join(out, &d[i..i + long]);
+    Some(i + long)
+}
+
+/// Puts the number of place k behind `out` whose difference from what its rule says stands at i. Says where the difference ends.
+fn differs(t: &Way, d: &[u8], i: usize, room: usize, now: &mut Now, k: usize, out: &mut Vec<u8>) -> Option<usize>
+    requires { (i < length d.now) × (k < length now.old.all) }
+    ensures given { (j : ℕ) → result ≡ Some j → specs.Did (specs.differs t.now room now.old k (drop i d.now)) i now.new out.old out.new j }
+    ensures refused { result ≡ None → specs.differs t.now room now.old k (drop i d.now) ≡ None }
+{
+    let p = now.all[k];
+    let is = foretold(now, &p)?;
+    let minus = ahead(d, i, 0) == t.minus;
+    let from = if minus { i + 1 } else { i };
+    let (end, by) = digits(d, from, 19, 0);
+    if end - from < 1 || end - from > 18 {
+        return None;
+    }
+    let w = printed(if minus { is.wrapping_sub(by) } else { is.wrapping_add(by) }, &p);
+    if w.len() > room || !starts(&w, 0, now.prev) {
+        return None;
+    }
+    let x = read(&w, 0)?;
+    if x.long != w.len() {
+        return None;
+    }
+    learn(now, k, &x);
+    now.last = 48;
+    now.prev = ahead(&w, 0, w.len().saturating_sub(1));
+    join(out, &w);
+    Some(end)
+}
+
+/// Puts what stands at i behind `out`, and says where the next begins.
+fn step(t: &Way, d: &[u8], i: usize, room: usize, now: &mut Now, guess: &mut Vec<u16>, out: &mut Vec<u8>) -> Option<usize>
+    requires { (i < length d.now) × specs.Apart now.old.all }
+    ensures given { (j : ℕ) → result ≡ Some j → specs.Did (specs.step t.now room now.old (drop i d.now)) i now.new out.old out.new j }
+    ensures refused { result ≡ None → specs.step t.now room now.old (drop i d.now) ≡ None }
+{
+    if room == 0 {
+        return None;
+    }
+    let c = d[i];
+    if c != t.mark && c != t.minus && !starts(d, i, now.prev) {
+        plain(now, c);
+        out.push(c);
+        return Some(i + 1);
+    }
+    if inside(now.prev) {
+        return None;
+    }
+    let k = enter(t, now, guess);
+    let has = has_rule(now, k);
+    if has && c != t.mark {
+        return differs(t, d, i, room, now, k, out);
+    }
+    if c == t.minus || c == t.mark && !has {
+        return None;
+    }
+    stays(d, if c == t.mark { i + 1 } else { i }, room, now, k, out)
+}
+
+/// Before a text.
+fn start() -> Now
+    ensures { result ≡ specs.start }
+{
+    Now { prev: 10, last: 10, order: 0, beside: 0, beside_value: 0, beside_step: 0, all: Vec::new() }
+}
+
+/// The text of n bytes that was stored as d.
+pub fn restore(t: &Way, d: &[u8], n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.restore t.now n d.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut now = start();
+    let mut guess: Vec<u16> = vec![0; 2048];
+    let mut i = 0;
+    while i < d.len() {
+        i = step(t, d, i, n - out.len(), &mut now, &mut guess, &mut out)?;
+    }
+    if out.len() == n { Some(out) } else { None }
+}
+
+// ---- the other way
+
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// How far x, which stands there as `text`, is from what the rule of its place says, if that says its place's form and is no longer.
+fn difference(t: &Way, now: &Now, p: &Place, x: &Number, text: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.difference t.now now.now p.now x.now text.now }
+{
+    let is = foretold(now, p)?;
+    let v = scaled(p, x)?;
+    if !same(&printed(v, p), text) {
+        return None;
+    }
+    let by = v.wrapping_sub(is);
+    let mut w: Vec<u8> = Vec::new();
+    if below(by) {
+        w.push(t.minus);
+    }
+    written_on(&mut w, size(by), 0);
+    if w.len() > text.len() || size(by) >= 1000000000000000000 { None } else { Some(w) }
+}
+
+/// Stores what stands at i behind `out`, and says where the next begins.
+fn code(t: &Way, d: &[u8], i: usize, now: &mut Now, guess: &mut Vec<u16>, out: &mut Vec<u8>) -> usize
+    requires { (i < length d.now) × specs.Apart now.old.all }
+    ensures { specs.Wrote (specs.coded t.now now.old (drop i d.now)) i now.new out.old out.new result }
+{
+    if !starts(d, i, now.prev) {
+        let c = d[i];
+        plain(now, c);
+        out.push(c);
+        return i + 1;
+    }
+    let k = enter(t, now, guess);
+    let x = read(d, i);
+    let long = if let Some(x) = x { x.long } else { rough(d, i) };
+    let end = i + long;
+    let text = &d[i..end];
+    let mut w: Option<Vec<u8>> = None;
+    if has_rule(now, k) {
+        if let Some(x) = x {
+            w = difference(t, now, &now.all[k], &x, text);
+        }
+        if w.is_none() {
+            out.push(t.mark);
+        }
+    }
+    if let Some(w) = w {
+        join(out, &w);
+    } else {
+        join(out, text);
+    }
+    if let Some(x) = x {
+        if k < now.all.len() {
+            learn(now, k, &x);
+        }
+    }
+    now.last = 48;
+    now.prev = ahead(d, end - 1, 0);
+    end
+}
+
+/// The text d as it is stored.
+pub fn forth(t: &Way, d: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.forth t.now d.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut now = start();
+    let mut guess: Vec<u16> = vec![0; 2048];
+    let mut i = 0;
+    while i < d.len() {
+        i = code(t, d, i, &mut now, &mut guess, &mut out);
+    }
+    out
+}

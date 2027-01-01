@@ -6,15 +6,19 @@
 
 use choices::Source;
 use headers::{within, word};
+use kinds::{kind, places, power, put, sample, width, Kind};
+use levels::{levels, rank, shifted, value, Levels};
 use lists::{at16, at32, at8, put16, put8, put_weight, wrap};
-use sides::{fresh, given, side, Plane, Side, Sizes};
+use sides::{fresh, given, most_rounds, side, Plane, Side, Sizes};
 use strips::{cell, column, frame, Frame, Words};
 use std::mem;
 
+ghost { use Rattle.kinds.specs as kinds_specs };
 ghost { from native.List use drop };
 ghost { from Prim.Native.Nat use suc };
 
-/// Where the samples of a plane are within the bytes of a frame: the first one, how far it is to the next row, and to the next one beside it.
+/// Where the samples of a plane are within a frame: the first one, how far it is to the next row, and to the next one beside it. These are bytes, or samples
+/// where these share their bytes.
 #[derive(Clone, Copy)]
 pub struct Place {
     pub at: u32,
@@ -42,12 +46,22 @@ pub struct Order {
     pub end: usize,
 }
 
+/// The values that occur in the planes: some tables, and of each plane which one it has, counted from 1, or 0 if it takes all values as they are.
+#[derive(Drop)]
+pub struct Tables {
+    pub all: Vec<Levels>,
+    pub which: [u8; 4],
+}
+
 /// What stands in front of the frames.
 #[derive(Drop)]
 pub struct Film {
     pub sizes: Sizes,
-    /// Bytes of a sample, of a frame, and of what stands at the end of each row and is no sample.
-    pub deep: u8,
+    pub kind: Kind,
+    pub tables: Tables,
+    /// How many samples have values that aren't in the tables.
+    pub odds: u64,
+    /// Bytes of a frame, and of what stands at the end of each row and is no sample.
     pub bytes: u32,
     pub spare: u8,
     pub places: [Place; 4],
@@ -55,13 +69,18 @@ pub struct Film {
     pub order: Order,
 }
 
-/// The same before it is known where the samples are.
+/// What is said first: how many bits the samples have, whether the planes after the first have half as many columns or rows, and how all lie in their bytes.
 #[derive(Clone, Copy)]
-struct Form {
+struct Samples {
     bits: u8,
-    deep: u8,
     half: u8,
     low: u8,
+    kind: Kind,
+}
+
+/// And then how large a frame is.
+#[derive(Clone, Copy)]
+struct Form {
     wide: u32,
     high: u32,
     bytes: u32,
@@ -103,7 +122,7 @@ fn behind(p: &Plane) -> u32
 }
 
 /// The planes of a picture, of which all but the first may have half as many columns or rows.
-fn sizes_of(count: usize, bits: u8, wide: u32, high: u32, half: u8, low: u8) -> Sizes
+pub fn sizes_of(count: usize, bits: u8, wide: u32, high: u32, half: u8, low: u8) -> Sizes
     requires { (0 < wide) × (wide ≤ 65536) × (0 < high) × (high ≤ 65536) }
     ensures value { result ≡ specs.sizes_of count bits wide high half low }
     ensures good { specs.Sized result }
@@ -129,22 +148,40 @@ fn sizes_of(count: usize, bits: u8, wide: u32, high: u32, half: u8, low: u8) -> 
 /// How many bytes C takes for a plane in one frame.
 fn plane_takes(p: &Plane, units: u32) -> u64
     ensures value { result ≡ specs.plane_takes p.now units }
-    ensures small { result < 2 ^ 57 }
+    ensures small { result < 2 ^ 56 }
 {
     (p.row as u64 * 32) * (p.high as u64 + 8) * 4 + 256 + units as u64 + 64
 }
 
-/// How many bytes C takes for it, beside what goes in and out: two frames, and room for one thread.
+/// And for the weights and widths of plane k that go by places, whether it has any or not.
+fn places_take(z: &Sizes, k: usize) -> u64
+    requires { k < 4 }
+    ensures value { result ≡ specs.places_take z.now k }
+    ensures small { result ≤ 534528 }
+{
+    if most_rounds(z, k) > 0 { 534528 } else { 153600 }
+}
+
+/// How many bytes C takes for it, beside what goes in and out: two frames, with 96 KB more for each, and room and tables for one thread.
 pub fn takes(z: &Sizes) -> u64
     requires { z.now.count ≤ 4 }
     ensures { result ≡ specs.takes z.now }
 {
     let mut n = z.units as u64 * 5 + (z.down as u64 + 1) / 2 * 4 + 320;
     for k in 0..z.count {
-        n += plane_takes(&z.planes[k], z.units);
+        n += plane_takes(&z.planes[k], z.units) + places_take(z, k);
     }
     let w = z.across as u64 * 16 + 192;
-    2 * n + (127040 + w / 2 + w * 10) / 64 * 64 + 63
+    2 * (n + 98304) + (208768 + w / 2 + w * 10) / 64 * 64 + 63 + 708608
+}
+
+/// And for its tables.
+pub fn held(t: &Tables) -> u64
+    requires { length t.now.all ≤ 4 }
+    ensures value { result ≡ specs.held t.now }
+    ensures small { result ≤ 655392 }
+{
+    163848 * t.all.len() as u64
 }
 
 // ---- the notes in front of the frames
@@ -160,45 +197,112 @@ pub fn planes(r: &[u8], at: usize) -> Option<(usize, usize)>
     Some((n as usize, i))
 }
 
-/// The form of frames of so many planes in n bytes.
-fn form(r: &[u8], at: usize, count: usize, n: usize) -> Option<(Form, usize)>
-    requires { (at ≤ length r.now) × (n ≤ 4294967296) }
-    ensures all { specs.form count n (drop at r.now) ≡ specs.told r.now result }
+/// Whether this goes together: a sample has room for its bits, 2 bits at the bottom are only put aside of 14 that are left, and only the second and third plane
+/// of three may be smaller, but have as many rows if their samples share bytes with others. Of four planes with samples of one byte, all but the first may have half as many
+/// columns: the crate `hidden` makes such films.
+fn suits(s: &Samples, count: usize) -> bool
+    ensures { result ≡ specs.suits s.now count }
+{
+    let k = &s.kind;
+    s.bits <= width(k) && (k.aside == 0 || s.bits == 14) && (count == 3 || (s.low == 0 && (s.half == 0 || (k.deep == 1 && k.some == 0)))) && (k.some == 0 || s.low == 0)
+}
+
+/// How the samples of so many planes lie. All that a film may be is told by two numbers here, so another kind has its place in `kinds::kind`, and what isn't known
+/// is refused.
+fn samples(r: &[u8], at: usize, count: usize) -> Option<(Samples, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.samples count (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures good { specs.Sampled result }
+{
+    let (bits, i) = within(r, at, 8, 14)?;
+    let (form, i) = within(r, i, 4, 11)?;
+    let (n, i) = if form >= 8 { within(r, i, 0, 255)? } else { (0, i) };
+    let k = kind((form / 4) as u8, n)?;
+    let s = Samples { bits: bits as u8, half: (form / 2 % 2) as u8, low: (form % 2) as u8, kind: k };
+    if suits(&s, count) { Some((s, i)) } else { None }
+}
+
+/// The table of plane k: none, the one of the plane before, or a new one of so many values.
+fn next_table(r: &[u8], at: usize, bits: u8, room: u8, k: usize, w: Tables) -> Option<(Tables, usize)>
+    requires { (at ≤ length r.now) × (k < 4) × (bits ≤ 14) × (room ≤ 16) × (length w.all ≤ k) }
+    ensures all { specs.next_table bits room k (w, drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures few { specs.Tabled (suc k) result }
+{
+    let (used, i) = within(r, at, 0, power(bits) as u64)?;
+    let mut w = w;
+    if used < 2 {
+        let before = if k > 0 { w.which[k - 1] } else { 0 };
+        if used == 1 && before == 0 {
+            return None;
+        }
+        w.which[k] = if used == 1 { before } else { 0 };
+        return Some((w, i));
+    }
+    let (l, i) = levels(r, i, used as usize, power(room) - 1)?;
+    w.all.push(l);
+    w.which[k] = w.all.len() as u8;
+    Some((w, i))
+}
+
+/// The tables of all planes. If the lowest bits are put aside, one says so of all.
+fn tables(r: &[u8], at: usize, s: &Samples, count: usize) -> Option<(Tables, usize)>
+    requires { (at ≤ length r.now) × (count ≤ 4) × (s.now.bits ≤ 14) × kinds_specs.Good s.now.kind }
+    ensures all { specs.tables s.now count (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+    ensures few { specs.Tabled 4 result }
+{
+    if s.kind.aside > 0 {
+        return Some((Tables { all: vec![shifted(s.kind.aside)], which: [1u8; 4] }, at));
+    }
+    let mut w = Tables { all: Vec::new(), which: [0u8; 4] };
+    let mut i = at;
+    for k in 0..count {
+        let (a, j) = next_table(r, i, s.bits, width(&s.kind), k, w)?;
+        w = a;
+        i = j;
+    }
+    Some((w, i))
+}
+
+/// How many samples have other values. That is only said where there are tables, and samples of two bytes.
+fn odd_ones(r: &[u8], at: usize, k: &Kind, t: &Tables, n: usize) -> Option<(u64, usize)>
+    requires { at ≤ length r.now }
+    ensures all { specs.odd_ones k.now t.now n (drop at r.now) ≡ specs.told r.now result }
+    ensures inside { specs.Within r.now result }
+{
+    if t.all.len() > 0 && k.deep == 2 && k.aside == 0 { within(r, at, 0, n as u64) } else { Some((0, at)) }
+}
+
+/// How large the frames in n bytes are.
+fn form(r: &[u8], at: usize, k: &Kind, n: usize) -> Option<(Form, usize)>
+    requires { (at ≤ length r.now) × (n ≤ 4294967295) × kinds_specs.Good k.now }
+    ensures all { specs.form k.now n (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
     ensures good { specs.Formed result }
 {
-    let (bits, i) = within(r, at, 8, 14)?;
-    let (kind, i) = within(r, i, 4, 11)?;
-    let (wide, i) = within(r, i, 16, 65536)?;
+    let (wide, i) = within(r, at, 16, 65536)?;
     let (high, i) = within(r, i, 16, 65536)?;
-    let (bytes, i) = within(r, i, 256, n as u64 / 2)?;
+    let (bytes, i) = within(r, i, 256, n as u64)?;
     let (spare, i) = within(r, i, 0, 15)?;
-    let f = Form {
-        bits: bits as u8,
-        deep: (kind / 4) as u8,
-        half: (kind / 2 % 2) as u8,
-        low: (kind % 2) as u8,
-        wide: wide as u32,
-        high: high as u32,
-        bytes: bytes as u32,
-        spare: spare as u8,
-    };
-    if fits(&f, count) { Some((f, i)) } else { None }
+    let f = Form { wide: wide as u32, high: high as u32, bytes: bytes as u32, spare: spare as u8 };
+    if fits(&f, k) { Some((f, i)) } else { None }
 }
 
-/// Whether a sample has room for its bits, and a frame for its samples. Only the second and third plane of three may be smaller.
-fn fits(f: &Form, count: usize) -> bool
+/// Whether a frame has room for its samples. If they share their bytes, it has nothing else.
+fn fits(f: &Form, k: &Kind) -> bool
     requires { (f.now.wide ≤ 65536) × (f.now.high ≤ 65536) }
-    ensures { result ≡ specs.fits f.now count }
+    ensures { result ≡ specs.fits f.now k.now }
 {
     let all = f.wide as u64 * f.high as u64;
     let more = (f.wide as u64 + 256) * (f.high as u64 + 8);
-    f.bits as u32 <= 8 * f.deep as u32 && (count == 3 || f.half as u32 + f.low as u32 == 0) && all <= f.bytes as u64 && more <= 16 * f.bytes as u64
+    all <= f.bytes as u64 && more <= 16 * f.bytes as u64 && (k.some == 0 || (f.spare == 0 && k.room > 0 && f.bytes % k.room as u32 == 0))
 }
 
 /// Where a sample is within a frame.
 #[inline(always)]
-fn spot(l: &Place, y: u32, x: u32) -> usize
+pub fn spot(l: &Place, y: u32, x: u32) -> usize
     requires { (y ≤ 65536) × (x ≤ 65536) }
     ensures value { result ≡ specs.spot l.now y x }
     ensures small { result < 2 ^ 50 }
@@ -207,43 +311,43 @@ fn spot(l: &Place, y: u32, x: u32) -> usize
 }
 
 /// Where a plane is within a frame.
-fn placed(r: &[u8], at: usize, p: &Plane, bytes: u32, deep: u8) -> Option<(Place, usize)>
+fn placed(r: &[u8], at: usize, p: &Plane, room: u32, deep: u8, far: u8) -> Option<(Place, usize)>
     requires { (at ≤ length r.now) × specs.Small p.now }
-    ensures all { specs.placed p.now bytes deep (drop at r.now) ≡ specs.told r.now result }
+    ensures all { specs.placed p.now room deep far (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
 {
-    let (first, i) = within(r, at, 0, bytes as u64)?;
-    let (line, i) = within(r, i, 1, bytes as u64)?;
-    let (step, i) = within(r, i, deep as u64, 16)?;
+    let (first, i) = within(r, at, 0, room as u64)?;
+    let (line, i) = within(r, i, 1, room as u64)?;
+    let (step, i) = within(r, i, deep as u64, far as u64)?;
     let l = Place { at: first as u32, line: line as u32, step: step as u8 };
     let row = (p.wide as u64 - 1) * l.step as u64 + deep as u64;
-    if (l.line as u64) < row || spot(&l, p.high - 1, p.wide - 1) + deep as usize > bytes as usize {
+    if (l.line as u64) < row || spot(&l, p.high - 1, p.wide - 1) + deep as usize > room as usize {
         return None;
     }
     Some((l, i))
 }
 
 /// Where plane k is, beside those before it.
-fn next_place(r: &[u8], at: usize, z: &Sizes, bytes: u32, deep: u8, k: usize, places: [Place; 4]) -> Option<([Place; 4], usize)>
+fn next_place(r: &[u8], at: usize, z: &Sizes, room: u32, deep: u8, far: u8, k: usize, places: [Place; 4]) -> Option<([Place; 4], usize)>
     requires { (at ≤ length r.now) × (k < 4) × specs.Sized z.now }
-    ensures all { specs.next_place z.now bytes deep k (places, drop at r.now) ≡ specs.told r.now result }
+    ensures all { specs.next_place z.now room deep far k (places, drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
 {
-    let (l, i) = placed(r, at, &z.planes[k], bytes, deep)?;
+    let (l, i) = placed(r, at, &z.planes[k], room, deep, far)?;
     let mut places = places;
     places[k] = l;
     Some((places, i))
 }
 
-fn all_placed(r: &[u8], at: usize, z: &Sizes, bytes: u32, deep: u8) -> Option<([Place; 4], usize)>
+fn all_placed(r: &[u8], at: usize, z: &Sizes, room: u32, deep: u8, far: u8) -> Option<([Place; 4], usize)>
     requires { (at ≤ length r.now) × (z.now.count ≤ 4) × specs.Sized z.now }
-    ensures all { specs.all_placed z.now bytes deep (drop at r.now) ≡ specs.told r.now result }
+    ensures all { specs.all_placed z.now room deep far (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
 {
     let mut places = [no_place(); 4];
     let mut i = at;
     for k in 0..z.count {
-        let (l, j) = next_place(r, i, z, bytes, deep, k, places)?;
+        let (l, j) = next_place(r, i, z, room, deep, far, k, places)?;
         places = l;
         i = j;
     }
@@ -263,25 +367,14 @@ fn see(seen: &mut Vec<u8>, at: usize, many: u8) -> bool
     new
 }
 
-fn see_row(seen: &mut Vec<u8>, l: &Place, wide: u32, deep: u8, y: u32) -> bool
-    requires { (y ≤ 65536) × (wide ≤ 65536) }
-    ensures { (result, seen.new) ≡ specs.see_row l.now wide deep y seen.old }
+/// Counts the samples of a row of plane l as seen, which begins at place `at` of these.
+fn see_row(seen: &mut Vec<u8>, at: u32, step: u8, wide: u32, deep: u8) -> bool
+    requires { wide ≤ 65536 }
+    ensures { (result, seen.new) ≡ specs.see_row at step wide deep seen.old }
 {
     let mut new = true;
     for x in 0..wide {
-        let one = see(seen, spot(l, y, x), deep);
-        new = new && one;
-    }
-    new
-}
-
-fn see_plane(seen: &mut Vec<u8>, l: &Place, p: &Plane, deep: u8) -> bool
-    requires { specs.Small p.now }
-    ensures { (result, seen.new) ≡ specs.see_plane l.now p.now deep seen.old }
-{
-    let mut new = true;
-    for y in 0..p.high {
-        let one = see_row(seen, l, p.wide, deep, y);
+        let one = see(seen, at as usize + x as usize * step as usize, deep);
         new = new && one;
     }
     new
@@ -297,45 +390,163 @@ fn end_of(l: &Place, spare: u8, y: u32) -> usize
     ((y as usize + 1) * l.line as usize).saturating_sub(spare as usize)
 }
 
-fn see_spare(seen: &mut Vec<u8>, l: &Place, high: u32, spare: u8) -> bool
-    requires { high ≤ 65536 }
-    ensures { (result, seen.new) ≡ specs.see_spare l.now high spare seen.old }
+/// Two neighbors change places if the second one begins first.
+fn turn(places: &[Place; 4], m: usize, order: &mut [u8; 4])
+    requires { m < 3 }
+    ensures { order.new ≡ specs.turn places.now m order.old }
 {
-    let mut new = true;
-    for y in 0..high {
-        let one = see(seen, end_of(l, spare, y), spare);
-        new = new && one;
+    let (a, b) = (order[m], order[m + 1]);
+    if places[b as usize % 4].at < places[a as usize % 4].at {
+        order[m] = b;
+        order[m + 1] = a;
     }
-    new
 }
 
-/// How many bytes the samples of a plane have.
-fn area(p: &Plane, deep: u8) -> u64
-    requires { specs.Small p.now }
-    ensures value { result ≡ p.now.high * p.now.wide * deep }
-    ensures small { result ≤ 2 ^ 40 }
+fn pass(count: usize, places: &[Place; 4], order: &mut [u8; 4])
+    requires { count ≤ 4 }
+    ensures { order.new ≡ specs.pass count places.now order.old }
 {
-    p.high as u64 * p.wide as u64 * deep as u64
+    for m in 0..count.saturating_sub(1) {
+        turn(places, m, order);
+    }
 }
 
-/// Whether each byte of a frame belongs to one sample, or to what stands at the end of a row, and to nothing else.
-fn covered(z: &Sizes, places: &[Place; 4], spare: u8, bytes: u32, deep: u8) -> bool
+/// The planes in the order in which they begin.
+fn sorted(count: usize, places: &[Place; 4]) -> [u8; 4]
+    requires { count ≤ 4 }
+    ensures { result ≡ specs.sorted count places.now }
+{
+    let mut order = [0u8, 1, 2, 3];
+    for _ in 0..count {
+        pass(count, places, &mut order);
+    }
+    order
+}
+
+/// Some planes that lie in the same rows: what of a row belongs to them, how many bytes that are, and which plane comes next.
+#[derive(Drop)]
+struct Rows {
+    seen: Vec<u8>,
+    all: u64,
+    next: usize,
+    good: bool,
+}
+
+/// Takes plane number `next` too, if it begins in the first of these rows, which are those of `first`.
+fn take_plane(z: &Sizes, places: &[Place; 4], order: &[u8; 4], deep: u8, first: usize, w: &mut Rows)
+    requires { (z.now.count ≤ 4) × (first < 4) × specs.Sized z.now }
+    ensures { w.new ≡ specs.take_plane z.now places.now order.now deep first w.old }
+{
+    if !w.good || w.next >= z.count {
+        return;
+    }
+    let k = order[w.next] as usize % 4;
+    let (l, o) = (&places[k], &places[first]);
+    let from = l.at.saturating_sub(o.at);
+    if from >= o.line {
+        return;
+    }
+    let (p, q) = (&z.planes[k], &z.planes[first]);
+    let end = from as u64 + (p.wide as u64 - 1) * l.step as u64 + deep as u64;
+    if p.high != q.high || l.line != o.line || end > o.line as u64 {
+        w.good = false;
+        return;
+    }
+    w.good = see_row(&mut w.seen, from, l.step, p.wide, deep);
+    w.all = w.all.saturating_add(p.wide as u64 * deep as u64);
+    w.next += 1;
+}
+
+/// How far the planes are known to cover a frame: those before number `next` its first `end` places.
+#[derive(Clone, Copy)]
+struct Cover {
+    next: usize,
+    end: u64,
+    good: bool,
+}
+
+/// All planes from number `next` on that lie in the rows of plane `first`. Each of these ends with `more` places that are no samples.
+fn rows(z: &Sizes, places: &[Place; 4], order: &[u8; 4], deep: u8, first: usize, more: u8, next: usize) -> Rows
+    requires { (z.now.count ≤ 4) × (first < 4) × specs.Sized z.now }
+    ensures { result ≡ specs.rows z.now places.now order.now deep first more next }
+{
+    let line = places[first].line as usize;
+    let mut w = Rows { seen: vec![0u8; line], all: more as u64, next, good: true };
+    see(&mut w.seen, line.saturating_sub(more as usize), more);
+    for _ in 0..z.count {
+        take_plane(z, places, order, deep, first, &mut w);
+    }
+    w
+}
+
+/// Whether the rows of plane `first` begin where all planes before it end, and have room for what is no sample. No row is longer than those of the largest film.
+fn starts_well(z: &Sizes, places: &[Place; 4], first: usize, more: u8, c: Cover) -> bool
+    requires { first < 4 }
+    ensures { result ≡ specs.starts_well z.now places.now first more c }
+{
+    let l = &places[first];
+    l.at as u64 == c.end && l.line >= more as u32 && l.line <= 524303 && (more == 0 || (z.planes[first].high == z.planes[0].high && l.line == places[0].line))
+}
+
+/// Goes on with the planes that lie in the rows behind that. The first rows end with what is no sample.
+fn cover(z: &Sizes, places: &[Place; 4], order: &[u8; 4], spare: u8, deep: u8, c: Cover) -> Cover
     requires { (z.now.count ≤ 4) × specs.Sized z.now }
-    ensures { result ≡ specs.covered z.now places.now spare bytes deep }
+    ensures { result ≡ specs.cover z.now places.now order.now spare deep c }
 {
-    let mut seen = vec![0u8; bytes as usize];
-    let mut new = true;
-    let mut all: u64 = 0;
-    for k in 0..z.count {
-        let one = see_plane(&mut seen, &places[k], &z.planes[k], deep);
-        new = new && one;
-        all += area(&z.planes[k], deep);
+    if !c.good || c.next >= z.count {
+        return c;
     }
-    let high = z.planes[0].high;
-    let one = see_spare(&mut seen, &places[0], high, spare);
-    let wide = places[0].line;
-    let good = spare == 0 || (high as u64 * wide as u64 <= bytes as u64 && wide >= spare as u32);
-    good && new && one && all + high as u64 * spare as u64 == bytes as u64
+    let first = order[c.next] as usize % 4;
+    let more = if c.next > 0 { 0 } else { spare };
+    let bad = Cover { next: c.next, end: c.end, good: false };
+    if !starts_well(z, places, first, more, c) {
+        return bad;
+    }
+    let l = &places[first];
+    let w = rows(z, places, order, deep, first, more, c.next);
+    if !w.good || w.all != l.line as u64 {
+        return bad;
+    }
+    Cover { next: w.next, end: l.at as u64 + l.line as u64 * z.planes[first].high as u64, good: true }
+}
+
+/// Whether each place of a frame belongs to one sample, or to what stands at the end of a row, and to nothing else. Planes that lie in the same rows have as many
+/// of them, all equally long, so that one row tells for all. What such planes take is one part of the frame, and the parts lie one behind the other.
+pub fn covered(z: &Sizes, places: &[Place; 4], spare: u8, room: u32, deep: u8) -> bool
+    requires { (z.now.count ≤ 4) × specs.Sized z.now }
+    ensures { result ≡ specs.covered z.now places.now spare room deep }
+{
+    let order = sorted(z.count, places);
+    let mut c = Cover { next: 0, end: 0, good: true };
+    for _ in 0..z.count {
+        c = cover(z, places, &order, spare, deep, c);
+    }
+    c.good && c.next >= z.count && c.end == room as u64
+}
+
+/// Whether the places of plane k suit the kind of samples. Where these share their bytes, all planes lie in the same rows, which hold whole groups of them. And
+/// where bits are put aside, all samples begin at even places.
+fn arranged(z: &Sizes, places: &[Place; 4], k: &Kind, spare: u8, room: u32, n: usize) -> bool
+    requires { (n < 4) × specs.Sized z.now }
+    ensures { result ≡ specs.arranged z.now places.now k.now spare room n }
+{
+    let (l, o) = (&places[n], &places[0]);
+    let end = l.at as u64 + (z.planes[n].wide as u64 - 1) * l.step as u64;
+    let whole = k.some == 0 || (end < o.line as u64 && l.line == o.line && o.line % k.some as u32 == 0 && o.line as u64 * z.planes[0].high as u64 == room as u64);
+    let even = k.aside == 0 || (l.at % 2 == 0 && l.line % 2 == 0 && l.step % 2 == 0 && spare % 2 == 0);
+    whole && even
+}
+
+fn all_arranged(z: &Sizes, places: &[Place; 4], k: &Kind, spare: u8, room: u32) -> bool
+    requires { (z.now.count ≤ 4) × specs.Sized z.now }
+    ensures { result ≡ specs.all_arranged z.now places.now k.now spare room }
+{
+    let mut good = true;
+    for n in 0..z.count {
+        let one = arranged(z, places, k, spare, room, n);
+        good = good && one;
+    }
+    good
 }
 
 /// Where the next frame begins, and how long it is packed. One that is the same as the one before it takes nothing.
@@ -386,21 +597,26 @@ fn order(r: &[u8], at: usize, frames: usize, n: usize, bytes: u32) -> Option<(Or
 
 /// The other ones, for n bytes with frames of so many planes.
 pub fn film(r: &[u8], at: usize, count: usize, n: usize) -> Option<(Film, usize)>
-    requires { (at ≤ length r.now) × (0 < count) × (count ≤ 4) × (n ≤ 4294967296) }
+    requires { (at ≤ length r.now) × (0 < count) × (count ≤ 4) × (n ≤ 4294967295) }
     ensures all { specs.film count n (drop at r.now) ≡ specs.told r.now result }
     ensures inside { specs.Within r.now result }
     ensures good { specs.Filmed r.now result }
 {
-    let (f, i) = form(r, at, count, n)?;
-    let sizes = sizes_of(count, f.bits, f.wide, f.high, f.half, f.low);
-    let (places, i) = all_placed(r, i, &sizes, f.bytes, f.deep)?;
-    if !covered(&sizes, &places, f.spare, f.bytes, f.deep) {
+    let (s, i) = samples(r, at, count)?;
+    let k = &s.kind;
+    let (tables, i) = tables(r, i, &s, count)?;
+    let (odds, i) = odd_ones(r, i, k, &tables, n)?;
+    let (f, i) = form(r, i, k, n)?;
+    let sizes = sizes_of(count, s.bits, f.wide, f.high, s.half, s.low);
+    let room = places(k, f.bytes);
+    let (places, i) = all_placed(r, i, &sizes, room, k.deep, if k.some > 0 { 4 } else { 16 })?;
+    if !(all_arranged(&sizes, &places, k, f.spare, room) && covered(&sizes, &places, f.spare, room, k.deep)) {
         return None;
     }
-    let (frames, i) = within(r, i, 2, (n / f.bytes as usize) as u64)?;
+    let (frames, i) = within(r, i, 1, (n / f.bytes as usize) as u64)?;
     let (group, i) = within(r, i, 1, frames)?;
     let (order, i) = order(r, i, frames as usize, n, f.bytes)?;
-    Some((Film { sizes, deep: f.deep, bytes: f.bytes, spare: f.spare, places, group: group as usize, order }, i))
+    Some((Film { sizes, kind: s.kind, tables, odds, bytes: f.bytes, spare: f.spare, places, group: group as usize, order }, i))
 }
 
 // ---- a frame's samples and its bytes
@@ -414,42 +630,43 @@ pub fn part(d: &[u8], at: usize, end: usize) -> &[u8]
     if at < end { &d[at..end] } else { &d[0..0] }
 }
 
-/// The sample whose bytes begin at i.
+/// The value of a sample of plane k, by its table if it has one.
 #[inline(always)]
-fn sample(d: &[u8], i: usize, deep: u8) -> u16
-    requires { i < 2 ^ 62 }
-    ensures { result ≡ specs.sample d.now i deep }
+fn shown(t: &Tables, k: usize, s: u16) -> u16
+    requires { k < 4 }
+    ensures { result ≡ specs.shown t.now k s }
 {
-    if deep == 2 { at8(d, i) as u16 + at8(d, i + 1) as u16 * 256 } else { at8(d, i) as u16 }
+    let n = t.which[k] as usize;
+    if n > 0 && n <= t.all.len() { value(&t.all[n - 1], s) } else { s }
 }
 
+/// And the sample for a value.
 #[inline(always)]
-fn put_sample(d: &mut Vec<u8>, i: usize, deep: u8, v: u16)
-    requires { i < 2 ^ 62 }
-    ensures { d.new ≡ specs.put_sample i deep v d.old }
+fn ranked(t: &Tables, k: usize, v: u16) -> u16
+    requires { k < 4 }
+    ensures { result ≡ specs.ranked t.now k v }
 {
-    put8(d, i, (v % 256) as u8);
-    if deep == 2 {
-        put8(d, i + 1, (v / 256) as u8);
-    }
+    let n = t.which[k] as usize;
+    if n > 0 && n <= t.all.len() { rank(&t.all[n - 1], v) } else { v }
 }
 
-/// Puts row y of a plane of a frame that begins at `from` where it was.
-fn lay_row(p: &Plane, l: &Place, deep: u8, samples: &[u16], from: u32, y: u32, out: &mut Vec<u8>)
-    requires { (y ≤ 65536) × specs.Small p.now }
-    ensures { out.new ≡ specs.lay_row p.now l.now deep samples.now from y out.old }
+/// Puts row y of plane k of a frame that begins at `from` where it was.
+fn lay_row(f: &Film, k: usize, samples: &[u16], from: u32, y: u32, out: &mut Vec<u8>)
+    requires { (y ≤ 65536) × (k < 4) × specs.Good f.now }
+    ensures { out.new ≡ specs.lay_row f.now k samples.now from y out.old }
 {
+    let (p, l) = (&f.sizes.planes[k], &f.places[k]);
     for x in 0..p.wide {
-        put_sample(out, from as usize + spot(l, y, x), deep, at16(samples, cell(p, y, x + 64)));
+        put(&f.kind, out, from as usize, spot(l, y, x), shown(&f.tables, k, at16(samples, cell(p, y, x + 64))));
     }
 }
 
-fn lay_plane(p: &Plane, l: &Place, deep: u8, samples: &[u16], from: u32, out: &mut Vec<u8>)
-    requires { specs.Small p.now }
-    ensures { out.new ≡ specs.lay_plane p.now l.now deep samples.now from out.old }
+fn lay_plane(f: &Film, k: usize, samples: &[u16], from: u32, out: &mut Vec<u8>)
+    requires { (k < 4) × specs.Good f.now }
+    ensures { out.new ≡ specs.lay_plane f.now k samples.now from out.old }
 {
-    for y in 0..p.high {
-        lay_row(p, l, deep, samples, from, y, out);
+    for y in 0..f.sizes.planes[k].high {
+        lay_row(f, k, samples, from, y, out);
     }
 }
 
@@ -459,7 +676,7 @@ fn lay(f: &Film, samples: &[u16], from: u32, out: &mut Vec<u8>)
     ensures { out.new ≡ specs.lay f.now samples.now from out.old }
 {
     for k in 0..f.sizes.count {
-        lay_plane(&f.sizes.planes[k], &f.places[k], f.deep, samples, from, out);
+        lay_plane(f, k, samples, from, out);
     }
 }
 
@@ -474,14 +691,19 @@ fn simple(l: u16, u: u16, c: u16) -> i32
     if g < least { least } else if g > most { most } else { g }
 }
 
-/// Row y of a plane, from the bytes of a frame that begins at `from`.
-fn read_row(p: &Plane, l: &Place, deep: u8, d: &[u8], from: u32, y: u32, samples: &mut Vec<u16>)
-    requires { (y ≤ 65536) × specs.Small p.now }
-    ensures { samples.new ≡ specs.read_row p.now l.now deep d.now from y samples.old }
+/// Row y of plane k, from the bytes of a frame that begins at `from`. Says no if a sample has more bits than the film.
+fn read_row(f: &Film, k: usize, d: &[u8], from: u32, y: u32, samples: &mut Vec<u16>) -> bool
+    requires { (y ≤ 65536) × (k < 4) × specs.Good f.now }
+    ensures { (result, samples.new) ≡ specs.read_row f.now k d.now from y samples.old }
 {
+    let (p, l) = (&f.sizes.planes[k], &f.places[k]);
+    let mut good = true;
     for x in 0..p.row as u32 * 32 {
-        put16(samples, cell(p, y, x), sample(d, from as usize + spot(l, y, column(x, p.wide)), deep));
+        let s = ranked(&f.tables, k, sample(&f.kind, d, from as usize, spot(l, y, column(x, p.wide))));
+        good = good && (s as u32) < power(f.sizes.bits % 16);
+        put16(samples, cell(p, y, x), s);
     }
+    good
 }
 
 /// How far off that is for the sample in column x of row y.
@@ -505,25 +727,32 @@ fn off_row(p: &Plane, point: u8, samples: &[u16], y: u32, errors: &mut Vec<i16>)
     }
 }
 
-fn plane_in(p: &Plane, l: &Place, deep: u8, point: u8, d: &[u8], from: u32, w: &mut Frame)
-    requires { specs.Small p.now }
-    ensures { w.new ≡ specs.plane_in p.now l.now deep point d.now from w.old }
+fn plane_in(f: &Film, k: usize, d: &[u8], from: u32, w: &mut Frame) -> bool
+    requires { (k < 4) × specs.Good f.now }
+    ensures { (result, w.new) ≡ specs.plane_in f.now k d.now from w.old }
 {
+    let p = &f.sizes.planes[k];
+    let mut good = true;
     for y in 0..p.high {
-        read_row(p, l, deep, d, from, y, &mut w.samples);
-        off_row(p, point, &w.samples, y, &mut w.errors);
+        let one = read_row(f, k, d, from, y, &mut w.samples);
+        good = good && one;
+        off_row(p, f.sizes.point, &w.samples, y, &mut w.errors);
     }
+    good
 }
 
 /// A frame that was packed in another way, from its bytes. The next one looks at errors, so they are those of a simple predictor.
-fn taken_in(f: &Film, d: &[u8], from: u32, w: &mut Frame)
+fn taken_in(f: &Film, d: &[u8], from: u32, w: &mut Frame) -> bool
     requires { specs.Good f.now }
-    ensures { w.new ≡ specs.taken_in f.now d.now from w.old }
+    ensures { (result, w.new) ≡ specs.taken_in f.now d.now from w.old }
 {
     w.side = given(f.sizes.units);
+    let mut good = true;
     for k in 0..f.sizes.count {
-        plane_in(&f.sizes.planes[k], &f.places[k], f.deep, f.sizes.point, d, from, w);
+        let one = plane_in(f, k, d, from, w);
+        good = good && one;
     }
+    good
 }
 
 // ---- all frames
@@ -611,7 +840,9 @@ fn next_frame(f: &Film, d: &[u8], t: usize, w: &mut Run, out: &mut Vec<u8>) -> b
         w.odds = fresh();
     }
     if c.other {
-        taken_in(f, out, c.from, &mut w.now);
+        if !taken_in(f, out, c.from, &mut w.now) {
+            return false;
+        }
     } else {
         if !one(&f.sizes, part(d, c.at, c.end), &w.was, follows, &mut w.odds, &mut w.now) {
             return false;
@@ -653,6 +884,165 @@ pub fn put_frame(f: &Film, t: usize, b: &[u8], out: &mut Vec<u8>)
     ensures long { length out.new ≡ length out.old }
 {
     put_bytes(b, coded(f, t).from, f.bytes, out);
+}
+
+// ---- what the samples have beside their predictions
+
+/// How many bytes the bits have that one frame puts aside.
+fn low_bytes(f: &Film) -> u64
+    requires { specs.Good f.now }
+    ensures value { result ≡ specs.low_bytes f.now }
+    ensures small { result ≤ 2 ^ 40 }
+{
+    (f.bytes as u64 / 2 * f.kind.aside as u64 + 7) / 8
+}
+
+/// How many bytes those of all frames have that aren't packed in another way.
+pub fn lows(f: &Film) -> u64
+    requires { specs.Good f.now }
+    ensures { result ≡ specs.lows f.now }
+{
+    let each = low_bytes(f);
+    let mut n: u64 = 0;
+    for t in 0..f.order.coded.len() {
+        if !coded(f, t).other {
+            n = n.saturating_add(each);
+        }
+    }
+    n
+}
+
+/// Gives the frame that begins at `from` its lowest bits. They stand in l from byte `at` on, one behind the other.
+fn low_frame(f: &Film, l: &[u8], at: u64, from: u32, out: &mut Vec<u8>)
+    requires { specs.Good f.now }
+    ensures all { out.new ≡ specs.low_frame f.now l.now at from out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    let z = f.kind.aside % 8;
+    let more: usize = if f.kind.swap { 1 } else { 0 };
+    for i in 0..f.bytes / 2 {
+        let bit = i as u64 * z as u64;
+        let v = at8(l, at.saturating_add(bit / 8) as usize) >> (bit % 8) as u32;
+        let to = from as usize + 2 * i as usize + more;
+        let c = at8(out, to);
+        put8(out, to, c | (v as u32 % power(z)) as u8);
+    }
+}
+
+/// Gives all frames their lowest bits.
+pub fn low_frames(f: &Film, l: &[u8], out: &mut Vec<u8>)
+    requires { specs.Good f.now }
+    ensures all { out.new ≡ specs.low_frames f.now l.now out.old }
+    ensures long { length out.new ≡ length out.old }
+{
+    let each = low_bytes(f);
+    let mut at: u64 = 0;
+    for t in 0..f.order.coded.len() {
+        let c = coded(f, t);
+        if !c.other {
+            low_frame(f, l, at, c.from, out);
+            at = at.saturating_add(each);
+        }
+    }
+}
+
+/// How many samples plane k has.
+fn area(p: &Plane) -> u64
+    requires { specs.Small p.now }
+    ensures value { result ≡ p.now.high * p.now.wide }
+    ensures small { result ≤ 2 ^ 32 }
+{
+    p.high as u64 * p.wide as u64
+}
+
+/// How many a frame has.
+fn areas(z: &Sizes) -> u64
+    requires { (z.now.count ≤ 4) × specs.Sized z.now }
+    ensures value { result ≡ specs.areas z.now }
+    ensures small { result ≤ 2 ^ 34 }
+{
+    let mut all: u64 = 0;
+    for k in 0..z.count {
+        all += area(&z.planes[k]);
+    }
+    all
+}
+
+/// Where a sample is, if so many of the frame are before it, plane by plane. Here `left` of those from plane k on.
+#[derive(Clone, Copy)]
+struct Search {
+    left: u64,
+    at: usize,
+    found: bool,
+}
+
+fn search(f: &Film, k: usize, s: Search) -> Search
+    requires { (k < 4) × specs.Good f.now × (s.at < 2 ^ 50) }
+    ensures value { result ≡ specs.search f.now k s }
+    ensures small { result.at < 2 ^ 50 }
+{
+    let p = &f.sizes.planes[k];
+    let all = area(p);
+    if s.found {
+        s
+    } else if s.left < all {
+        let wide = p.wide as u64;
+        Search { left: s.left, at: spot(&f.places[k], (s.left / wide) as u32, (s.left % wide) as u32), found: true }
+    } else {
+        Search { left: s.left - all, at: 0, found: false }
+    }
+}
+
+/// Where sample number n of a frame is.
+fn nth(f: &Film, n: u64) -> usize
+    requires { specs.Good f.now }
+    ensures value { result ≡ specs.nth f.now n }
+    ensures small { result < 2 ^ 50 }
+{
+    let mut s = Search { left: n, at: 0, found: false };
+    for k in 0..f.sizes.count {
+        s = search(f, k, s);
+    }
+    s.at
+}
+
+/// The next sample with another value than the tables have: how many lie before it from number `next` of all on, and how much more it is than the one that came out.
+fn odd_one(r: &[u8], at: usize, f: &Film, next: u64, i: u64, out: &mut Vec<u8>) -> Option<(u64, usize)>
+    requires { (at ≤ length r.now) × specs.Good f.now }
+    ensures all { specs.odd_one f.now i (next, out.old, drop at r.now) ≡ specs.mended r.now result out.new }
+    ensures inside { specs.Within r.now result }
+    ensures long { length out.new ≡ length out.old }
+{
+    let each = areas(&f.sizes);
+    let all = each.saturating_mul(f.order.coded.len() as u64);
+    let (x, i) = within(r, at, 0, all)?;
+    let (more, i) = within(r, i, 1, 255)?;
+    let n = next.saturating_add(x);
+    if n >= all {
+        return None;
+    }
+    let from = coded(f, (n / each) as usize).from as usize;
+    let to = nth(f, n % each);
+    let v = sample(&f.kind, out, from, to);
+    put(&f.kind, out, from, to, v.wrapping_add(more as u16));
+    Some((n + 1, i))
+}
+
+/// All of them.
+pub fn odds(r: &[u8], at: usize, f: &Film, out: &mut Vec<u8>) -> Option<usize>
+    requires { (at ≤ length r.now) × specs.Good f.now }
+    ensures all { specs.odds f.now (out.old, drop at r.now) ≡ specs.left r.now result out.new }
+    ensures inside { specs.Behind r.now result }
+    ensures long { length out.new ≡ length out.old }
+{
+    let mut next: u64 = 0;
+    let mut i = at;
+    for n in 0..f.odds {
+        let (a, j) = odd_one(r, i, f, next, n, out)?;
+        next = a;
+        i = j;
+    }
+    Some(i)
 }
 
 // ---- what lies between them

@@ -1,0 +1,161 @@
+//! A byte that two lists of contexts foretell together: the one that codes, and the second opinion. What the first one is sure of, it asks alone.
+//! Both spell the bits, and both learn from them. From `ln_run` of `prototype/fast/lastcm.h`.
+
+use asking::Question;
+use mirror::Side;
+use opinion::View;
+
+use super::{granted, place, without, Front, Last, Scene};
+
+ghost { from Rattle.mirror.specs use Goes };
+
+/// What the second list knows of the next byte. `old` is what older matches say.
+fn viewed(m: &mut Last, out: &[u8], c: &Scene, old: usize) -> View
+    requires { specs.Sound m.old }
+    ensures value { (m.new, result) ≡ specs.viewed m.old out.now c.now old }
+    ensures sound { specs.Sound m.new }
+{
+    opinion::view(&mut m.opinion, &m.past, out, c.heard.first, c.heard.own, old)
+}
+
+/// A byte by its bits. `out` is 256 more than one that is ruled out, or 0.
+fn together<S: Side>(s: &mut S, m: &mut Last, f: &Front, v: &View, out: usize, want: u8) -> u8
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.together m.old f.now v.now out) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → (0 < out → out % 256 ≢ want) → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    m.missed = out > 0;
+    let o = &mut m.opinion;
+    let byte =
+        paired::spelled(s, &mut m.spelling, &mut o.spelling, &mut o.bits, &m.runs, &f.l, &f.x, f.before, &o.runs, &v.l, &v.x, v.before, out, want);
+    contexts::learned(&mut m.runs, &f.l, byte, true);
+    contexts::remember(&mut m.memory, &f.l, &f.x, &f.look.rel, byte);
+    opinion::taught(&mut m.opinion, v, byte);
+    byte
+}
+
+/// After a no to the question for `cand`, which the first list asked alone.
+fn denied<S: Side>(s: &mut S, m: &mut Last, f: &Front, v: &View, q: &Question, cand: u8, want: u8) -> u8
+    requires { specs.Sound m.old × ((q.now.set < 1024) × (q.now.last < 256)) }
+    ensures goes { Goes S-Side.writes (specs.denied m.old f.now v.now q.now cand) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → cand ≢ want → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = together(s, m, f, v, 256 + cand as usize, want);
+    asking::answered(&mut m.asking, q, cand, byte == cand);
+    byte
+}
+
+/// What both have to say of the question for `cand`: each one's own, and the chance of both, of 65536.
+#[derive(Drop)]
+pub struct Both {
+    pub one: Question,
+    pub two: Question,
+    pub p: u32,
+    pub cand: u8,
+}
+
+/// Whether it was that byte.
+fn answered(m: &mut Last, b: &Both, right: bool)
+    requires { specs.Sound m.old × specs.Placed b.now }
+    ensures value { m.new ≡ specs.answered m.old b.now right }
+    ensures sound { specs.Sound m.new }
+{
+    asking::answered(&mut m.asking, &b.one, b.cand, right);
+    opinion::answered(&mut m.opinion, &b.two, b.one.y, b.p, b.cand, right);
+}
+
+/// A byte by its bits, and what the question teaches.
+fn spelled<S: Side>(s: &mut S, m: &mut Last, f: &Front, v: &View, b: &Both, out: usize, want: u8) -> u8
+    requires { specs.Sound m.old × specs.Placed b.now }
+    ensures goes { Goes S-Side.writes (specs.spelled m.old f.now v.now b.now out) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → (0 < out → out % 256 ≢ want) → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    let byte = together(s, m, f, v, out, want);
+    answered(m, b, byte == b.cand);
+    byte
+}
+
+/// After a yes to the question that both asked.
+fn agreed(m: &mut Last, f: &Front, v: &View, b: &Both)
+    requires { specs.Sound m.old × specs.Placed b.now }
+    ensures value { m.new ≡ specs.agreed m.old f.now v.now b.now }
+    ensures sound { specs.Sound m.new }
+{
+    granted(m, f, &b.one, b.cand);
+    opinion::granted(&mut m.opinion, v, b.cand);
+    opinion::answered(&mut m.opinion, &b.two, b.one.y, b.p, b.cand, true);
+}
+
+/// Asks the question of both where that is likely to help, and spells the byte unless that settles it. If a match has failed, it isn't `hint`.
+fn decided<S: Side>(s: &mut S, m: &mut Last, f: Front, v: View, b: &Both, failed: bool, hint: u8, want: u8) -> u8
+    requires { (specs.Sound m.old × specs.Placed b.now) × (b.now.p < 65536) }
+    ensures goes { Goes S-Side.writes (specs.decided m.old f v b.now failed hint) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    if b.p < 45875 {
+        let v = opinion::without(v, failed, hint, 0);
+        return spelled(s, m, &f, &v, b, 0, want);
+    }
+    if s.bit16(b.p, want == b.cand) {
+        let v = opinion::without(v, failed, hint, 0);
+        agreed(m, &f, &v, b);
+        return b.cand;
+    }
+    let out = 256 + b.cand as usize;
+    let f = without(f, hint, b.cand);
+    let v = opinion::without(v, failed, hint, out);
+    spelled(s, m, &f, &v, b, out, want)
+}
+
+/// Where the first list isn't sure of `cand`, for which it had the question q.
+fn jointly<S: Side>(s: &mut S, m: &mut Last, out: &[u8], c: &Scene, failed: bool, f: Front, q: Question, hint: u8, cand: u8, want: u8) -> u8
+    requires { specs.Sound m.old × ((q.set < 1024) × (q.last < 256)) }
+    ensures goes { Goes S-Side.writes (specs.jointly m.old out.now c.now failed f q hint cand) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    let v = viewed(m, out, c, f.before.old);
+    let two = opinion::question(&m.opinion, &v, cand, m.matches.trust.form);
+    let p = paired::both(&m.opinion.asks, q.y, two.y);
+    let b = Both { one: q, two, p, cand };
+    decided(s, m, f, v, &b, failed, hint, want)
+}
+
+/// Where the first list is sure of `cand`: it asks alone, and after a yes the other one has learned nothing.
+fn easily<S: Side>(s: &mut S, m: &mut Last, out: &[u8], c: &Scene, failed: bool, f: Front, q: &Question, hint: u8, cand: u8, want: u8) -> u8
+    requires { specs.Sound m.old × ((q.now.p < 4096) × ((q.now.set < 1024) × (q.now.last < 256))) }
+    ensures goes { Goes S-Side.writes (specs.easily m.old out.now c.now failed f q.now hint cand) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    if s.bit(q.p, want == cand) {
+        granted(m, &f, q, cand);
+        return cand;
+    }
+    let v = viewed(m, out, c, f.before.old);
+    let v = opinion::without(v, failed, hint, 256 + cand as usize);
+    let f = without(f, hint, cand);
+    denied(s, m, &f, &v, q, cand, want)
+}
+
+/// The next byte, of which the first list knows f.
+pub fn other<S: Side>(s: &mut S, m: &mut Last, out: &[u8], c: &Scene, failed: bool, f: Front, hint: u8, want: u8) -> u8
+    requires { specs.Sound m.old }
+    ensures goes { Goes S-Side.writes (specs.faced_both out.now c.now failed hint (m.old, f)) (S-Side.spot s.old) (S-Side.spot s.new) (result, m.new) }
+    ensures wanted { S-Side.writes ≡ true → result ≡ want }
+    ensures sound { specs.Sound m.new }
+{
+    if !f.sure && !contexts::some_on(&f.l) {
+        let v = viewed(m, out, c, f.before.old);
+        let v = opinion::without(v, failed, hint, 0);
+        return together(s, m, &f, &v, 0, want);
+    }
+    let cand = if f.sure { hint } else { contexts::likeliest(&m.runs, &f.l) };
+    let at = place(m, &f);
+    let q = asking::question(&m.asking, &m.runs, &f.l, cand, at);
+    if q.p >= 3686 { easily(s, m, out, c, failed, f, &q, hint, cand, want) } else { jointly(s, m, out, c, failed, f, q, hint, cand, want) }
+}

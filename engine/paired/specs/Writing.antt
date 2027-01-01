@@ -1,0 +1,68 @@
+-- The other way for a byte that two predictors foretell together: any byte but the one that is ruled out has answers that lead to it, whatever both have
+-- learned before. A chance of 16 bits is never all, so each bit may come.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.choices.specs use Tree, bind, bit16, done
+from Rattle.choices.specs.Writing use Reach, reach-among, reach-bind, reach-done, reach-less
+from Rattle.coder64.specs.Odds use chance
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from Rattle.lists.specs use by, float, plus
+from Rattle.paired.specs use Ear, Told, Two, both, first_half, half, learned, lower, odds, place, placed, said, second_half, spelled, step, upper
+from Rattle.paired.specs.Odds use odds-small
+from Rattle.paired.types use Shares
+use Rattle.spelling.specs as spelling
+from Rattle.spelling.specs use num, sure
+from Rattle.spelling.specs.Writing use Named, Ways, chain-ways, joined-ways, lower-other, upper-first, ways-cond
+from Rattle.spelling.types use Half
+from RattleGenerated.Prelude use pos, ℤ
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ltb_ℤ, positive_part
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Path use refl, subst, sym, ◌≡◌
+
+place-small : (y : Float) → place y < 8192
+unfolding place
+place-small y = go (float_as_signed 32 (plus (by y (float 1132462080)) (float 1166016512)))
+  where
+    go : (v : ℤ) → cond (ltb_ℤ v (pos 0)) 0 (cond (ltb_ℤ (pos 8191) v) 8191 (positive_part v)) < 8192
+    go v = grind_qf
+
+pub both-small : (w : Shares) (a b : Float) → both w a b < 65536
+unfolding both odds
+both-small w a b = odds-small (place _) (place-small _)
+
+said-small : (a b : Ear) (k : ℕ) (m : Two) → said a b k m < 65536
+unfolding said
+said-small a b k m = both-small m.shares _ _
+
+-- A bit whose chance is told in 16 bits.
+pub bit16-ways : {A : Type 0} (n p : ℕ) (f : Bool → Tree A) (b : Bool) (v : A) → p < 65536 → Reach n (f b) v → Reach (n + 4) (bind (bit16 p) f) v
+bit16-ways n p f true v few r = reach-among n 1 (chance p) (λ v. f (eqb v 1)) v few omega omega r
+bit16-ways n p f false v few r = reach-among n 0 (chance p) (λ v. f (eqb v 1)) v few omega omega r
+
+step-ways : (x y : Ear) (k : ℕ) (m : Two) (b : Bool) → (sure x.h k ≡ true → eqb (x.h.out % 2) 0 ≡ b) → Ways 4 (step x y k m) b
+unfolding step
+step-ways x y k m b known =
+    let p = said x y k m in
+    let f : Bool → Tree (Bool × Two) = λ b. done (b, learned x y k m b) in
+    ways-cond 4 (sure x.h k) (done (eqb (x.h.out % 2) 0, m)) (bind (bit16 p) f) b
+      (λ e. (m, subst (λ c. Reach {A = Bool × Two} 4 (done (c, m)) (b, m)) (sym (known e)) (reach-done {A = Bool × Two} 4 (b, m))))
+      (λ e. (learned x y k m b, bit16-ways 0 p f b (b, learned x y k m b) (said-small x y k m) (reach-done 0 (b, learned x y k m b))))
+
+half-ways : (x y : Ear) (m : Two) (v : ℕ) → v < 16 → (x.h.second ≡ true → x.h.out ≡ 16 + v → ⊥) → Ways 16 (half x y m) v
+unfolding half
+half-ways x y m v few other = chain-ways 4 (step x y) x.h (step-ways x y) m v few other
+
+pub spelled-ways : (a b : Told) (out : ℕ) (m : Two) (v : ℕ) → v < 256 → Named out v → Ways 32 (spelled a b out m) v
+unfolding spelled first_half second_half upper lower
+spelled-ways a b out m v byte ok =
+    let r = spelling.rows m.one.slots a.x 0 a.before in
+    let q = spelling.rows m.other.slots b.x 0 b.before in
+    joined-ways 16 (first_half a b out m) (second_half a b out) v
+      (half-ways (upper a out r.1) (upper b out q.1) (placed m r.0 q.0) (v / 16) omega (λ e. absurd (upper-first a.before out r.1 e)))
+      (λ m.
+        let r = spelling.rows m.one.slots a.x (1 + v / 16) a.before in
+        let q = spelling.rows m.other.slots b.x (1 + v / 16) b.before in
+        half-ways (lower a out (v / 16) r.1) (lower b out (v / 16) q.1) (placed m r.0 q.0) (v % 16) omega (λ _. lower-other a.before out v r.1 ok))
