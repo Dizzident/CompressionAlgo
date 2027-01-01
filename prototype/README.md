@@ -42,7 +42,7 @@ assert decompress(blob) == data
 | `bench.py` | Runs and checks everything, and writes `results/` |
 | `specialists.py` | Measures stronger and specialized compressors on the same data, for setting goals |
 | `heldout.py` | Checks that tuning carries over: Kodak, Canterbury and Silesia data outside the benchmark |
-| `fast/fast.c` and its headers | The fast engine, and `fast/bench.py`, which builds and measures it |
+| `fast/fast.c` and its headers | The fast engine, and `fast/bench.py`, which builds and measures it. If Clang is there, `fast/lastbytes.c` is compiled with it and the rest with gcc, which is a bit faster and packs to the same bytes |
 | `fast/forge.py` | Made-up data of every kind, for finding files that the fast engine doesn't give back |
 | `wide.py`, `wide_list.py` | The fast engine and its rivals on 101 other files, which are never tuned on. `wide.py report` writes the grids of the main README |
 | `video.py` | The fast engine against the lossless modes of video formats. `video.py report` writes the table of the main README |

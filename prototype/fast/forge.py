@@ -2002,6 +2002,54 @@ def counted(g, size: int) -> bytes:
     return b"".join(out)
 
 
+def scans(g, size: int) -> bytes:
+    """Pictures of whole numbers with a sign, as scanners and instruments give them: one or a stack, of 1 or 2 numbers a pixel, with air of one value around a body, either end first,
+    at any place, with something before, between and behind. Some lie around 0, some far from it, and some have values that mean nothing. Only by name, as the others stay what they were."""
+    wide, high = int(g.integers(20, 330)), int(g.integers(20, 260))
+    kinds, width = int(g.choice([1, 1, 1, 2])), int(g.choice([2, 2, 2, 2, 4]))
+    count = max(1, min(60, round((size + 70_000) * g.choice([1, 1, 4]) / (wide * high * kinds * width))))
+    y, x = np.mgrid[0:high, 0:wide]
+    much, middle, grain = float(g.choice([30, 200, 900])), float(g.choice([0, 0, 0, -300, 2000])), float(g.choice([0.4, 3, 12, 40]))
+    air = int(g.choice([0, -1, -1000, -1024, -2000, -32768]))
+    waves_ = [(g.uniform(3, 80), g.uniform(-60, 60), g.uniform(0, 6), g.uniform(0, .6)) for _ in range(4)]
+    order = str(g.choice(["<", "<", ">"])) + f"i{width}"
+    gap, out = int(g.choice([0, 0, 0, 1, 2, 7, 48])), g.bytes(int(g.integers(0, 400)))
+    for t in range(count):
+        for_all = sum(np.sin(x / a + y / b + c + t * d) for a, b, c, d in waves_) * much / 2 + middle
+        q = np.stack([for_all * (1 + k / 3) + g.normal(0, grain, (high, wide)) for k in range(kinds)], axis=-1)
+        if air:
+            q[((x - wide / 2) / wide) ** 2 + ((y - high / 2) / high) ** 2 > 0.2] = air
+        out += q.round().clip(-32768, 32767).astype(order).tobytes() + g.bytes(gap)
+    out += g.bytes(int(g.integers(0, 90)))
+    return out[int(g.integers(0, 3)):] if g.random() < 0.3 else out
+
+
+def calibrated(g, size: int) -> bytes:
+    """Whole numbers that were multiplied by a step for each column, or one for all, had a background taken off, and were rounded to floats: pictures of any width, or one long row. Some floats
+    are 0, infinite or something else. Either end first, at any place, with something before and behind. Only by name, as the others stay what they were."""
+    wide = int(g.choice([64, 100, 333, 512, 1000, 2048, 3000])) if g.random() < 0.8 else 1
+    high = max(8, int((size + 90_000) // (4 * wide)))
+    y, x = np.mgrid[0:high, 0:wide] if wide > 1 else (np.zeros((high, 1)), np.arange(high)[:, None])
+    step = 10.0 ** g.uniform(-9, 6) * (1 + g.choice([0, 1e-4, 1e-3, 1e-2]) * g.normal(0, 1, wide))
+    drift = float(g.choice([0, 0.3, 3, 40]))
+    back = g.uniform(-300, 300) * g.integers(0, 2) + drift * (np.sin(x / g.uniform(300, 9000) + y / g.uniform(300, 9000)) + g.uniform(0, 1) * y / high)
+    count = g.normal(0, g.choice([1, 5, 30, 300]), (high, wide)).round()
+    for _ in range(int(g.integers(0, 9))):                  # stars
+        a, b = int(g.integers(0, high)), int(g.integers(0, wide))
+        near = (slice(max(0, a - 9), a + 9), slice(max(0, b - 9), b + 9))
+        count[near] += np.round(10 ** g.uniform(1, 6) * np.exp(-((y[near] - a) ** 2 + (x[near] - b) ** 2) / 9))
+    with np.errstate(all="ignore"):
+        v = ((count + back) * step).astype("<f4")
+        v[g.random(v.shape) < g.choice([0, 0, 0.001, 0.05])] = g.choice([0, np.inf, np.nan, -0.0, 1e30])
+    bits = v.view("<u4")
+    low = 23 - int(g.choice([23, 23, 16, 12, 9, 7]))
+    if low:                                                 # rounded to fewer bits
+        bits = ((bits.astype("<u8") + (1 << low - 1)) >> low << low).astype("<u4")
+    out = bits.astype(str(g.choice(["<u4", ">u4"]))).tobytes()
+    out = g.bytes(int(g.choice([0, 1, 2, 80, 2880]))) + out + g.bytes(int(g.integers(0, 60))) + bytes(int(g.choice([0, 0, 5000])))
+    return out
+
+
 def make(seed: int, number: int, kind: str = "") -> bytes:
     """Input `number` of a seed: of all kinds, or of one, whole and long enough for the paths that need 16 KB."""
     g = np.random.default_rng([seed, number])
@@ -2035,6 +2083,25 @@ def fault(engine: str, file: Path, limit: int, other: str = "", threads: tuple[i
     finally:
         packed.unlink(missing_ok=True)
         back.unlink(missing_ok=True)
+
+
+def uncounted(engine: str, file: Path) -> list[tuple[int, int, int, int]]:
+    """Where restoring holds more than the packer counted, which goes by what a block says that it takes: length, depth, what is held, and what was counted. None, if no file is ever refused
+    for it. `engine` is built with HELD_LOG, so that both sides say how much they hold wherever a path begins within another. A block has room for six times its length, which hides a
+    wrong count from all other tests."""
+    packed, back = file.with_suffix(".packed"), file.with_suffix(".back")
+    env, said = dict(os.environ, OMP_NUM_THREADS="1"), []
+    for step, source, target in (("c", file, packed), ("d", packed, back)):
+        r = subprocess.run([engine, step, source, target], capture_output=True, text=True, env=env, check=True)
+        said.append([(w[0], *map(int, w[1:])) for line in r.stderr.splitlines() if len(w := line.split()) == 4 and w[0] in "PWD"])
+    assert back.read_bytes() == file.read_bytes()
+    within = {}                                          # which way was taken isn't known, so the most that was counted there
+    for what, n, depth, held in said[0]:
+        if what == "P":
+            within[n, depth] = max(held, within.get((n, depth), 0))
+    most = max([6 * file.stat().st_size, *(n for what, n, _, _ in said[0] if what == "W")])
+    # some paths pack what is in them by themselves, and then the most that was claimed at all has to do
+    return [(n, depth, held, within.get((n, depth), most)) for what, n, depth, held in said[1] if what == "D" and (held > within[n, depth] if (n, depth) in within else held + 6 * n > most)]
 
 
 def run(engine: str, count: int, seed: int, workers: int = 4, limit: int = 15, other: str = "", kind: str = "") -> list[tuple[int, int, str]]:

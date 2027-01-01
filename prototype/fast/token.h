@@ -170,7 +170,7 @@ TK_IN TkU tk_move(TkU x, TkI at) {
 TK_IN TkI tk_same(TkU a, TkU b) { return (TkI)(a == b); }
 TK_IN TkI tk_other(TkU a, TkU b) { return (TkI)(a != b); }
 TK_IN TkI tk_over(TkU a, TkU b) { return (TkI)(a > b); }
-TK_IN TkU tk_move(TkU x, TkI at) { return __builtin_shuffle(x, at); }
+TK_IN TkU tk_move(TkU x, TkI at) { return MOVED(TkU, x, at); }
 #endif
 TK_IN TkF tk_where(TkI is, TkF x) { return (TkF)((TkI)x & is); }
 TK_IN TkF tk_either(TkI is, TkF x, TkF y) { return (TkF)(((TkI)x & is) | ((TkI)y & ~is)); }

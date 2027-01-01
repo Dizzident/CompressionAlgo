@@ -287,7 +287,8 @@ def speed_table(r: dict) -> list[str]:
     t = s["threads"]
     md = ["### Speed for each kind of file", "",
           f"In MB/s (millions of bytes of the original for each second), for the 126 files of the tables below, of up to 1 MiB each. \"One at a time\" is on one thread, \"many at once\" on {t}. "
-          f"Measured by `wide.py speed` on a Ryzen 7 9800X3D, the fastest of {s['runs']} runs. Other programs used up to {s['others']:.0f}% of the processor meanwhile.", "",
+          f"Measured by `wide.py speed` on a Ryzen 7 9800X3D, the fastest of {s['runs']} runs. Other programs used up to {s['others']:.0f}% of the processor meanwhile."
+          + (f" **Both tables are from commit {s['of']}**, not from the present version." if "of" in s else ""), "",
           "| Kind of file | Files | Packed to | Compress, one at a time | Restore, one at a time | Compress, many at once | Restore, many at once |", "|---|---:|---:|---:|---:|---:|---:|"]
     for k in [*SPEED_KINDS, "All"]:
         v = s["kinds"][k]
@@ -317,7 +318,7 @@ def report() -> None:
     # the 25 datasets that the engine was built on
     old = json.loads((HERE / "results" / "fast.json").read_text())["rows"]
     opp = {o["name"]: min(o["opponents"].values()) for o in json.loads((HERE / "results" / "opponents.json").read_text())["rows"]}
-    old = {n: (v["size"], opp[n]) for n, v in old.items() if n in opp and n not in datasets.SYNTHETIC}
+    old = {n: (ours[n], opp[n]) for n in old if n in opp and n not in datasets.SYNTHETIC}
     a, b = sum(v[0] for v in old.values()), sum(v[1] for v in old.values())
     x, y = sum(ours[n] for n in both), sum(best[n] for n in both)
     md = ["# The wide set: files that the engine was not built on", "",

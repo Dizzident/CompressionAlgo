@@ -830,7 +830,8 @@ static int video_film(const uint8_t *all, int64_t whole_n, VFound *of, Buf *out,
     look.near *= video_apart(in, n, found); f = *found;
     // a frame that is the same as the one before it isn't coded at all: screens and drawn pictures often stand still, and cameras' at another rate have some twice
     int64_t *const at = got(malloc((size_t)(2 * f.frames + 1) * sizeof *at)), *const from = at + f.frames + 1;
-    VOut v = {.most = limit}; const int64_t low = v_aside(&f.l, f.bytes); uint8_t *const given = got(malloc((size_t)f.frames * 2)), *const again = given + f.frames; int givens = 0, frames = 0;
+    // The estimates look at some frames only, and where those were blank, 3 MB were packed to five times of what the usual paths made of them. A film that takes more than zstd at its fastest has lost already
+    VOut v = {.most = limit ? limit : !decided && whole && f.frames > 1 ? quick_size(all, whole_n) : 0}; const int64_t low = v_aside(&f.l, f.bytes); uint8_t *const given = got(malloc((size_t)f.frames * 2)), *const again = given + f.frames; int givens = 0, frames = 0;
 #pragma omp parallel for num_threads(g_threads) schedule(dynamic, 1)
     for (int t = 0; t < f.frames; t++) again[t] = t && !memcmp(in + f.from[t], in + f.from[t - 1], (size_t)f.bytes);
     for (int t = 0; t < f.frames; t++) if (!again[t]) from[frames++] = f.from[t];
@@ -839,7 +840,7 @@ static int video_film(const uint8_t *all, int64_t whole_n, VFound *of, Buf *out,
         if (!video_worth(in, &they, limit)) { free(at); free(given); return 0; }
     }
     const int usual = video_group(in, &f), groups = (frames + usual / 2) / usual, group = groups < 2 ? frames : (frames + groups - 1) / groups;
-    v_encode(in, from, &f.h, &f.l, f.bytes, frames, group, &v, at, given, depth, g_threads);
+    v_encode(in, from, &f.h, &f.l, f.bytes, frames, group, &v, at, given, limit && f.frames == 1 ? V_AS_FILM : depth, g_threads);
     for (int t = 0; t < frames; t++) givens += given[t];
     if (SWITCH("VIDEO_SIZES")) for (int t = 0; t < frames; t++) fprintf(stderr, "size %d %d %lld\n", frames, t, (long long)(at[t + 1] - at[t]));
     if (SWITCH("FAST_DEBUG")) fprintf(stderr, "video: %d frames of %lld bytes, %d are repeated, %s, %d x %d, %d bits, from %lld, groups of %d, %d the usual way: %lld -> %lld\n", f.frames, (long long)f.bytes, f.frames - frames, f.kind, f.h.p[0].W, f.h.p[0].H, f.h.bits, (long long)f.from[0], group, givens, (long long)f.bytes * f.frames, (long long)v.n);
@@ -910,6 +911,81 @@ static int video_film(const uint8_t *all, int64_t whole_n, VFound *of, Buf *out,
     if (!ok) out->n = start;
     g_over = over; g_held = held; g_texts = texts;
     return ok && both ? 2 : ok;
+}
+// ---------------------------------------------------------------- one picture
+// What the path for pictures codes may also be a film of one frame. The path learns while it codes, from sample to sample, and knows more in the end; the film says at its front what it goes by, and takes a sixth of the
+// time, or a 20th to a 50th of it to restore. Of 107 pictures the film was smaller for 60: photos, drawings and measurements, most of them by 1 to 18%. It was larger where few colors come again and again, or where the
+// path sees through the lattice that made the colors. The smaller one of both took 3.6% less than the path did.
+enum { PF_LEAST = 3 << 15, PF_SMALL = 3 << 16, PF_MIDDLE = 1 << 20 };         // bytes, for which it is tried. Pixels: smaller ones are packed both ways, which takes less time than to ask first; and up to where smaller parts have to do
+// What parts of it take as a film, against the path for pictures: up to PF_SURE the film isn't doubted, and from PF_NEVER on it isn't tried. That was right for 106 of the 107, and the other one took 2.1% more. (65 were
+// packed one way only.) Where a sample takes fewer bits than PF_NOISY, the parts tell less: the path makes much of what it has seen before, and there it has seen little
+#define PF_NOISY 2.45
+#define PF_SURE(noisy, small) ((noisy) ? (small) ? 0.98 : 1.0 : 0.945)
+#define PF_NEVER(noisy) ((noisy) ? 1.02 : 1.05)
+#define PF_HOPELESS 1.1
+#define PF_CHANCE 5.5                                    // bits a byte: what takes more is hardly a picture, and never was smaller as a film
+typedef struct { const uint8_t *in; int64_t n; GridCfg g; int swap; } Picture;         // swap: samples have their high byte first
+static void picture_lay(VFound *f, GridCfg g, int swap, int W, int H, int64_t *from) {
+    int size[V_PLANES][2]; for (int k = 0; k < V_PLANES; k++) size[k][0] = W, size[k][1] = H;
+    const int64_t line = (int64_t)W * g.C * g.sb;
+    *f = (VFound){.h = v_shape(g.C, 8 * g.sb, size), .l = {.wide = g.sb, .w = {.swap = swap}}, .bytes = line * H, .frames = 1, .from = from, .kind = "one picture", .dx = g.C * g.sb};
+    for (int k = 0; k < g.C; k++) f->l.at[k] = (g.C > 2 && k < 2 ? 1 - k : k) * g.sb, f->l.line[k] = line, f->l.dx[k] = g.C * g.sb;       // green first
+}
+// Four parts of a picture, laid together as a small one of 2 w x 2 h pixels
+static uint8_t *picture_parts(const Picture *p, int64_t rows, int w, int h) {
+    const int pixel = p->g.C * p->g.sb; const int64_t line = (int64_t)p->g.W * pixel, row = 2 * (int64_t)w * pixel; uint8_t *const x = got(malloc((size_t)row * 2 * h + 64));
+    for (int part = 0; part < 4; part++) {
+        const int64_t x0 = (int64_t)(p->g.W - w) * (2 * (part * 2 % 4 + part / 2) + 1) / 8, y0 = (rows - h) * (2 * part + 1) / 8;
+        for (int y = 0; y < h; y++) memcpy(x + (part / 2 * h + y) * row + part % 2 * w * pixel, p->in + p->g.o + (y0 + y) * line + x0 * pixel, (size_t)w * pixel);
+    }
+    return x;
+}
+// They say what both make of it: a film of p as so many times what the path for pictures takes for q. bits: what that takes for a sample
+static double picture_near(const Picture *p, const Picture *q, int64_t rows, int side, double *bits) {
+    const int w = p->g.W / 2 < side ? p->g.W / 2 : side, h = rows / 2 < side ? (int)rows / 2 : side; int64_t takes[2] = {0, 0}; const VTold was = v_told();
+#pragma omp parallel for num_threads(g_threads < 2 ? 1 : 2) schedule(static, 1)
+    for (int way = 0; way < 2; way++) {
+        const Picture *const a = way ? p : q; const int64_t m = 4 * (int64_t)w * h * a->g.C * a->g.sb; uint8_t *const x = picture_parts(a, rows, w, h);
+        const VTold mine = v_told(); v_tell((VTold){.trial = way, .most = INT64_MAX, .hold_most = was.hold_most});
+        if (!way) { Buf b = {0}; grid_encode(x, m, (GridCfg){.W = 2 * w, .C = a->g.C, .sb = a->g.sb, .S = 1}, &b); takes[0] = b.n; free(b.p); }
+        else {
+            int64_t from = 0, at[2]; uint8_t given; VFound f; VOut v = {0}; picture_lay(&f, a->g, a->swap, 2 * w, 2 * h, &from);
+            if (video_bits(x, &f)) v_encode(x, &from, &f.h, &f.l, m, 1, 1, &v, at, &given, V_AS_FILM, 1), takes[1] = v.n + v_aside(&f.l, m), free(v.p); else takes[1] = INT64_MAX;
+            video_unmap(&f.l);
+        }
+        v_tell(mine); free(x);
+    }
+    v_tell(was);
+    if (SWITCH("FAST_DEBUG")) fprintf(stderr, "one picture: four parts of %d x %d take %lld, and %lld as a film\n", w, h, (long long)takes[0], (long long)takes[1]);
+    *bits = (double)takes[0] * 8 / (4 * (double)w * h * p->g.C);
+    return (double)takes[1] / (double)takes[0];
+}
+// Which way to pack it: 0 if the path for pictures is better, 1 if the film is, 2: both ways
+static int picture_ways(const Picture *p, const Picture *q, int64_t rows) {
+    double bits;
+    if (picture_near(p, q, rows, 64, &bits) >= PF_HOPELESS) return 0;            // a look at small parts, which takes little time. What was smaller as a film had 1.096 at the most there
+    const int small = p->g.W * rows < PF_MIDDLE; const double near = picture_near(p, q, rows, small ? 128 : 192, &bits); const int noisy = bits >= PF_NOISY;
+    return near >= PF_NEVER(noisy) ? 0 : near <= PF_SURE(noisy, small) ? 1 : 2;
+}
+// Packs p as a film. q: the same picture, as the path for pictures would get it, and promise: the bits a byte that it took in trials. Returns 0 if that is better, 1 if it is packed, and 2 if the path may still be better
+static int picture_film(const Picture *p, const Picture *q, double promise, Buf *out, int depth) {
+    const GridCfg g = p->g; const int64_t n = p->n, line = (int64_t)g.W * g.C * g.sb, rows = least((n - g.o) / line, (q->n - q->g.o) / ((int64_t)q->g.W * q->g.C * q->g.sb));
+    if (g_trial || n < PF_LEAST || promise > PF_CHANCE || g.o > n || g.W < 32 || rows < 32 || rows > 1 << 16 || g_films >= VIDEO_DEEP || g_film >> depth & 1 || g_held + (g_large ? 0 : n + 4096 + need_of(n)) > g_hold_most) return 0;
+    int64_t from = g.o; VFound f; picture_lay(&f, g, p->swap, g.W, (int)rows, &from);
+    if (SWITCH("VIDEO_NEVER") || !video_fits(&f, n)) return 0;
+    const int ways = SWITCH("VIDEO_ALWAYS") ? 1 : g.W * rows < PF_SMALL ? 2 : picture_ways(p, q, rows);
+    if (ways && g.C == 3 && g.sb == 1) { Lattice L; if (lt_find(p->in + g.o, g.W * rows, g.W, &L) && lt_reduce(p->in + g.o, g.W * rows, g.W, &L)) return 0; }       // it had other colors before, which the path for pictures finds
+    const int is = ways && video_bits(p->in, &f) && video_film(p->in, n, &f, out, depth, INT64_MAX);
+    video_unmap(&f.l);
+    return is ? ways : 0;
+}
+static int picture_as_film(const uint8_t *in, int64_t n, GridCfg g, double promise, Buf *out, int depth) { const Picture p = {in, n, g, 0}; return picture_film(&p, &p, promise, out, depth); }
+// The path gets the ranks of its samples among those that occur, t, in one byte or two
+static int picture_of_ranks(const uint8_t *in, int64_t n, const Ranks *k, const uint8_t *t, int64_t m, GridCfg g, double promise, Buf *out, int depth) {
+    if (k->w != 2 || k->order || (m != k->words && m != 2 * k->words)) return 0;
+    const int each = (int)(m / k->words); if (g.o % each || g.C * g.sb % each) return 0;
+    GridCfg as = g; as.C = g.C * g.sb / each; as.sb = 2; as.o = k->head + g.o / each * 2;
+    return picture_film(&(Picture){in, n, as, k->swap}, &(Picture){t, m, g, 0}, promise, out, depth);
 }
 // Returns 0 if there is no film, or if an estimate spoke against it (*doubt holds it then), 1 if it is packed as one, and 2 if the usual paths may still be better.
 // limit: if it isn't 0, the film in *doubt is packed, whatever the estimates said, but only as long as it takes no more than that

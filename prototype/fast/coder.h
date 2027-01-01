@@ -10,18 +10,46 @@
 #include <string.h>
 #include <sys/mman.h>
 
+// The numbers of a, or of a and then b, at the places `at`, each a vector of the type T. Only GCC has a function for places that aren't known to the compiler.
+#ifndef __clang__
+#define MOVED(T, a, at) ((T)__builtin_shuffle(a, at))
+#define MOVED2(T, a, b, at) ((T)__builtin_shuffle(a, b, at))
+#else
+#if defined(__AVX512F__) && defined(__AVX512VBMI__)
+#include <immintrin.h>
+#define MOVED(T, a, at) (sizeof((a)[0]) == 4 ? (T)_mm512_permutexvar_epi32((__m512i)(at), (__m512i)(a)) : (T)_mm512_permutexvar_epi8((__m512i)(at), (__m512i)(a)))
+#define MOVED2(T, a, b, at) (sizeof((a)[0]) == 4 ? (T)_mm512_permutex2var_epi32((__m512i)(a), (__m512i)(at), (__m512i)(b)) : (T)_mm512_permutex2var_epi8((__m512i)(a), (__m512i)(at), (__m512i)(b)))
+#else
+#define MOVED(T, a, at) ({ const T a_ = (a); const __typeof__(at) i_ = (at); T r_; enum { N_ = sizeof(T) / sizeof(a_[0]) }; for (int k_ = 0; k_ < N_; k_++) r_[k_] = a_[i_[k_] & (N_ - 1)]; r_; })
+#define MOVED2(T, a, b, at) ({ const T a_ = (a), b_ = (b); const __typeof__(at) i_ = (at); T r_; enum { N_ = sizeof(T) / sizeof(a_[0]) }; \
+    for (int k_ = 0; k_ < N_; k_++) { const unsigned j_ = (unsigned)i_[k_] & (2 * N_ - 1); r_[k_] = j_ < N_ ? a_[j_] : b_[j_ - N_]; } r_; })
+#endif
+#endif
+
 // ---------------------------------------------------------------- damaged data
 // A decoder that reads what no encoder writes leaves by a jump to decompress(), which then gives nothing back. That is
 // never done within a parallel region: a job there only stops, or keeps to its bounds, and whoever started it looks.
 static __thread jmp_buf *g_fault;
 static __thread int g_nested;     // decoders within decoders
-_Noreturn static __attribute__((cold, noinline)) void bad_stream(void) {
+// fast.c may be compiled in two parts, so that each gets the compiler that does better with it: the predictor of the last bytes, which takes most of the time, is lastbytes.c then, and
+// the rest has -DAPART. What both parts need is here.
+#ifdef LAST_BYTES
+_Noreturn __attribute__((cold, visibility("hidden"))) void bad_stream(void);
+extern __attribute__((visibility("hidden"))) int g_short;
+#else
+#ifdef APART
+#define BOTH_PARTS __attribute__((visibility("hidden")))
+#else
+#define BOTH_PARTS static
+#endif
+_Noreturn BOTH_PARTS __attribute__((cold, noinline)) void bad_stream(void) {
     if (g_fault) longjmp(*g_fault, 1);
     abort();
 }
+BOTH_PARTS int g_short;               // 1 if there wasn't enough memory
+#endif
 static inline void must(int ok) { if (__builtin_expect(!ok, 0)) bad_stream(); }
 static inline void deeper(void) { must(++g_nested <= 16); }         // no encoder nests more than a few
-static int g_short;                   // 1 if there wasn't enough memory
 static __thread int64_t g_held, g_hold_most;             // bytes for what paths hold within a block, see hold()
 static inline void *got(void *p);
 // Tables that a function keeps for each thread, all zero at first. As thread-local arrays, 6.6 MB in all, the system cleared them whenever a thread started, needed or not, which took 2.6 ms for each:

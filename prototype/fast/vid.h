@@ -16,6 +16,9 @@
 #include "vkern.h"
 #pragma GCC push_options
 #pragma GCC optimize ("fp-contract=off")
+#ifdef __clang__
+#pragma clang fp contract(off)
+#endif
 
 enum { V_UNIT = 16, V_PAD = 64, V_PLANES = 4, V_SETS = 64, V_NEAR = 36, V_THEN = 9, V_BEFORE = 5, V_BESIDE = 8, V_AGAIN = 4, V_ROUND = 29, V_BAND = 32, V_CARES = 8 };
 enum { VI_THEN = V_NEAR, VI_BEFORE = VI_THEN + V_THEN, VI_ACROSS = VI_BEFORE + V_BEFORE, VI_BESIDE = VI_ACROSS + 2, VI_AGAIN = VI_BESIDE + V_BESIDE, V_IN = VI_AGAIN + V_AGAIN };      // where each kind of inputs begins

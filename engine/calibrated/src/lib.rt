@@ -1,0 +1,350 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Floats of 4 bytes that were whole numbers once: `prototype/fast/calib.h`. An instrument counts, the counts are multiplied by a step,
+//! which may differ for each column of a picture, a background is added that changes slowly from place to place, and the result is
+//! rounded. What is sent is the counts, the steps, the background at the knots of a coarse grid, and by how many of its last places
+//! each float misses what these give. Floats that miss it by too much are sent as they are.
+//!
+//! All of it is computed in whole numbers of 64 bits, which wrap around. So nothing here can fail, whatever the notes say.
+
+use blocks::join;
+use numbers::size;
+use ranks::little;
+
+ghost { from native.List use drop, get_or, take };
+
+/// How the floats were made, and how they are sent.
+#[derive(Clone, Copy)]
+pub struct Calib {
+    pub swap: bool, // whether the high byte of a float comes first
+    pub wide: bool, // whether two bytes say by how much it misses, and not one
+    pub fine: u32,  // how many bits of its fraction count, 1 to 23
+    pub up: u64,    // 500 more than what the exponent of a float is above the place of the highest bit of its whole number, up to 1,000
+    pub a: u32,     // there is a knot every 2 ^ a columns, a up to 12
+    pub b: u32,     // and every 2 ^ b rows, b up to 12
+    pub q: u32,     // the background is in parts of 2 ^ q, q up to 22
+    pub w: usize,   // how many floats a row has, 1 to 65,536
+    pub low: u64,   // the least whole number
+}
+
+/// The byte at place i, or 0 behind the end.
+fn byte(l: &[u8], i: usize) -> u64
+    ensures small { result < 256 }
+    ensures value { result ≡ get_or l.now i 0 % 256 }
+{
+    if i < l.len() { l[i] as u64 } else { 0 }
+}
+
+/// The number that the four bytes from place i on are, the lowest first.
+fn four(l: &[u8], i: usize) -> u64
+    requires { i < 18446744073709551612 }
+    ensures small { result < 4294967296 }
+    ensures value { result ≡ specs.four l.now i }
+{
+    byte(l, i) + byte(l, i + 1) * 256 + byte(l, i + 2) * 65536 + byte(l, i + 3) * 16777216
+}
+
+/// a + b, which wraps around.
+#[inline(always)]
+fn plus(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.plus a b }
+{
+    a.wrapping_add(b)
+}
+
+/// a * b, which wraps around.
+#[inline(always)]
+fn times(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.times a b }
+{
+    a.wrapping_mul(b)
+}
+
+/// a * 2 ^ s, without the bits that are lost.
+#[inline(always)]
+fn shifted(a: u64, s: u32) -> u64
+    requires { s < 64 }
+    ensures { result ≡ specs.shifted a s }
+{
+    a << s
+}
+
+/// The number -v, as 64 bits.
+fn negated(v: u64) -> u64
+    ensures { result ≡ specs.negated v }
+{
+    plus(18446744073709551615 - v, 1)
+}
+
+/// A number of 32 bits with a sign, as 64 bits.
+fn extended(v: u64) -> u64
+    ensures { result ≡ specs.extended v }
+{
+    if v >= 2147483648 { plus(v, 18446744069414584320) } else { v }
+}
+
+/// How many knots stand beside each other.
+pub fn across(c: &Calib) -> u64
+    requires { specs.Good c.now }
+    ensures value { result ≡ specs.across c.now }
+    ensures some { (2 ≤ result) × (result ≤ 65537) }
+{
+    ((c.w as u64 - 1) >> c.a) + 2
+}
+
+/// How many knots there are for so many rows.
+pub fn knots(c: &Calib, rows: u64) -> u64
+    requires good { specs.Good c.now }
+    requires some { (1 ≤ rows) × (rows ≤ 1073741824) }
+    ensures value { result ≡ specs.knots c.now rows }
+{
+    times(((rows - 1) >> c.b) + 2, across(c))
+}
+
+/// The background at the knots, of which each was sent less the one above it.
+fn sums(l: &[u8], at: usize, over: usize, count: usize) -> Vec<u64>
+    requires some { 1 ≤ over }
+    requires room { at + 4 * count ≤ length l.now }
+    ensures { result ≡ specs.sums l.now at over count [] }
+{
+    let mut all: Vec<u64> = Vec::new();
+    let mut left = count;
+    'knots: while left > 0 {
+        let i = all.len();
+        let d = four(l, at + 4 * i);
+        let v = if over <= i { (d + all[i - over] % 4294967296) % 4294967296 } else { d };
+        all.push(v);
+        left -= 1;
+    }
+    all
+}
+
+/// The background at knot i, as 64 bits.
+fn knot(g: &[u64], i: u64) -> u64
+    ensures { result ≡ specs.knot g.now i }
+{
+    if i < g.len() as u64 { extended(g[i as usize]) } else { 0 }
+}
+
+/// x / 2 ^ s, rounded down, of a number with a sign.
+fn halved(x: u64, s: u32) -> u64
+    requires { s < 64 }
+    ensures { result ≡ specs.halved x s }
+{
+    plus(plus(x, 9223372036854775808) >> s, negated(9223372036854775808 >> s))
+}
+
+/// What lies between two values, `part` of 2 ^ s parts behind the first, times 2 ^ s.
+fn between(u: u64, v: u64, part: u64, s: u32) -> u64
+    requires some { s < 64 }
+    requires within { part ≤ specs.shifted 1 s }
+    ensures { result ≡ specs.between u v part s }
+{
+    plus(times(u, shifted(1, s) - part), times(v, part))
+}
+
+/// The background in column x of row y, on straight lines between the four knots around it.
+fn back(c: &Calib, g: &[u64], x: u64, y: u64) -> u64
+    requires { specs.Good c.now }
+    ensures { result ≡ specs.back c.now g.now x y }
+{
+    let over = across(c);
+    let i = plus(times(y >> c.b, over), x >> c.a);
+    let f = y % shifted(1, c.b);
+    let p = between(knot(g, i), knot(g, plus(i, over)), f, c.b);
+    let r = between(knot(g, plus(i, 1)), knot(g, plus(plus(i, over), 1)), f, c.b);
+    halved(between(p, r, x % shifted(1, c.a), c.a), c.a + c.b)
+}
+
+/// A whole number of k bits, rounded to one bit more than `fine`.
+fn rounded(a: u64, k: u32, fine: u32) -> u64
+    requires some { (1 ≤ fine) × (fine ≤ 23) }
+    requires bits { k ≤ 64 }
+    ensures { result ≡ specs.rounded a k fine }
+{
+    if k > fine + 1 {
+        let s = k - 1 - fine;
+        plus(a, shifted(1, s - 1)) >> s
+    } else {
+        shifted(a, fine + 1 - k)
+    }
+}
+
+/// The float nearest to a whole number with a sign, times 2 to a power that c says: its bits, or what they are less than 0. 0 if there is none.
+fn near(c: &Calib, p: u64) -> u64
+    requires { specs.Good c.now }
+    ensures { result ≡ specs.near c.now p }
+{
+    let minus = p >= 9223372036854775808;
+    let a = if minus { negated(p) } else { p };
+    if a == 0 {
+        return 0;
+    }
+    let k = size(a);
+    let r = rounded(a, k, c.fine);
+    let more = r >> (c.fine + 1) != 0;
+    let q = if more { r / 2 } else { r };
+    let e = k as u64 + if more { 1 } else { 0 } + c.up;
+    if e < 502 || e > 755 {
+        return 0;
+    }
+    let v = plus((e - 501) * 8388608, shifted(plus(q, negated(shifted(1, c.fine))), 23 - c.fine));
+    if minus { negated(v) } else { v }
+}
+
+/// The bits of the float that is o of its last places away from `line`.
+fn bits(c: &Calib, line: u64, o: u64) -> u64
+    requires { specs.Good c.now }
+    ensures { result ≡ specs.bits c.now line o }
+{
+    let v = plus(line, shifted(o, 23 - c.fine));
+    if v >= 9223372036854775808 { 2147483648 + negated(v) % 2147483648 } else { v % 4294967296 }
+}
+
+/// The float in column x of row y, whose whole number is z more than the least, and which misses what that gives by o of its last places.
+pub fn value(c: &Calib, step: u64, g: &[u64], x: u64, y: u64, z: u64, o: u64) -> u64
+    requires { specs.Good c.now }
+    ensures { result ≡ specs.value c.now step g.now x y z o }
+{
+    bits(c, near(c, times(step, plus(shifted(plus(c.low, z), c.q), back(c, g, x, y)))), o)
+}
+
+/// By how many of its last places float i misses what is computed, as 64 bits, or the mark of one that is sent as it is.
+fn missed(c: &Calib, l: &[u8], i: usize) -> u64
+    requires { i < 9223372036854775807 }
+    ensures { result ≡ specs.missed c.now (drop (specs.size c.now * i) l.now) }
+{
+    if c.wide {
+        let v = byte(l, 2 * i) + byte(l, 2 * i + 1) * 256;
+        if v >= 32768 { v + 18446744073709486080 } else { v }
+    } else {
+        let v = byte(l, i);
+        if v >= 128 { v + 18446744073709551360 } else { v }
+    }
+}
+
+/// The four bytes of a float.
+fn put(v: u64, swap: bool, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.put swap v }
+{
+    if swap {
+        out.push((v / 16777216 % 256) as u8);
+        out.push((v / 65536 % 256) as u8);
+        out.push((v / 256 % 256) as u8);
+        out.push((v % 256) as u8);
+    } else {
+        little(v, 4, out);
+    }
+}
+
+/// `count` floats in rows, from the steps and the knots in `notes`, behind which stand the floats that are sent as they are, and from their whole numbers,
+/// with two bytes each, and how much each misses.
+pub fn floats(c: &Calib, count: usize, many: usize, notes: &[u8], ks: &[u8], os: &[u8]) -> Option<Vec<u8>>
+    requires good { specs.Good c.now }
+    requires small { count ≤ 1073741824 }
+    requires front { 4 * c.now.w + 4 * many ≤ length notes.now }
+    ensures { result ≡ specs.floats c.now count many notes.now ks.now os.now }
+{
+    let g = sums(notes, 4 * c.w, across(c) as usize, many);
+    let mark = if c.wide { 32767 } else { 127 };
+    let mut out = Vec::new();
+    let mut f = 4 * c.w + 4 * many;
+    let mut i = 0;
+    let mut x = 0;
+    let mut y: u64 = 0;
+    'floats: while i < count {
+        let o = missed(c, os, i);
+        if o == mark {
+            if notes.len() - f < 4 {
+                return None;
+            }
+            join(&mut out, &notes[f..f + 4]);
+            f += 4;
+        } else {
+            let z = byte(ks, 2 * i) + byte(ks, 2 * i + 1) * 256;
+            put(value(c, four(notes, 4 * x), &g, x as u64, y, z, o), c.swap, &mut out);
+        }
+        i += 1;
+        x += 1;
+        if x >= c.w {
+            x = 0;
+            y = plus(y, 1);
+        }
+    }
+    if f < notes.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// What eleven numbers say of a stretch of data: `count` floats stand behind `head` bytes. The steps, `many` knots, and the floats that
+/// are sent as they are take `notes` bytes.
+#[derive(Clone, Copy)]
+pub struct Front {
+    pub c: Calib,
+    pub head: u64,
+    pub count: u64,
+    pub many: u64,
+    pub notes: u64,
+}
+
+/// Whether the first six numbers can be.
+fn fit(form: u64, fine: u64, e: u64, a: u64, b: u64, q: u64) -> bool
+    ensures { result ≡ specs.fit form fine e a b q }
+{
+    form <= 3 && (1 <= fine && (fine <= 23 && (e <= 1000 && (a <= 12 && (b <= 12 && q <= 22)))))
+}
+
+/// Whether the other five can be, for n bytes.
+fn fills(head: u64, w: u64, rows: u64, low: u64, far: u64, n: u64) -> bool
+    requires { n ≤ 1073741824 }
+    ensures { result ≡ specs.fills head w rows low far n }
+{
+    head <= n && (1 <= w && (w <= 65536 && (1 <= rows && (rows <= (n - head) / 4 / w && (low <= 1073741824 && far <= w * rows)))))
+}
+
+/// A number with a sign: 2 v is v, and 2 v + 1 is -v - 1.
+fn unfolded(v: u64) -> u64
+    ensures { result ≡ specs.unfolded v }
+{
+    if v % 2 == 0 { v / 2 } else { 18446744073709551615 - v / 2 }
+}
+
+/// How the floats were made.
+fn made(form: u64, fine: u64, e: u64, a: u64, b: u64, q: u64, w: u64, low: u64) -> Calib
+    requires { specs.fit form fine e a b q ≡ true }
+    ensures { result ≡ specs.made form fine e a b q w low }
+{
+    Calib {
+        swap: form % 2 == 1,
+        wide: form / 2 == 1,
+        fine: fine as u32,
+        up: if e % 2 == 0 { 500 + e / 2 } else { 499 - e / 2 },
+        a: a as u32,
+        b: b as u32,
+        q: q as u32,
+        w: w as usize,
+        low: unfolded(low),
+    }
+}
+
+/// What the eleven numbers say of n bytes, if they can be.
+pub fn begin(h: &[u64], n: u64) -> Option<Front>
+    requires some { length h.now ≡ 11 }
+    requires small { n ≤ 1073741824 }
+    ensures value { result ≡ specs.begun h.now n }
+    ensures sound { (f : types.Front) → result ≡ Some f → specs.Sound n f }
+{
+    let (form, fine, e, a, b, q) = (h[0], h[1], h[2], h[3], h[4], h[5]);
+    let (head, w, rows, low, far) = (h[6], h[7], h[8], h[9], h[10]);
+    if !(fit(form, fine, e, a, b, q) && fills(head, w, rows, low, far, n)) {
+        return None;
+    }
+    let c = made(form, fine, e, a, b, q, w, low);
+    let many = knots(&c, rows);
+    if many > n / 4 || w + many + far > n / 4 {
+        return None;
+    }
+    Some(Front { c, head, count: w * rows, many, notes: 4 * (w + many + far) })
+}

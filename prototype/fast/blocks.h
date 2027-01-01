@@ -364,6 +364,11 @@ static int64_t fb_memory(void) {
 }
 // The least that a block of n bytes says it takes. A long one is a video, and that tells what its frames take
 static int64_t fb_takes(int64_t n) { return NEED_LEAST + 2 * n + (n > LONGEST_BLOCK ? 0 : need_of(n)); }
+#ifdef NEED_TIGHT                                        // see pack_usual()
+#define FB_LEAST(n) g_need
+#else
+#define FB_LEAST(n) (g_need > fb_takes(n) ? g_need : fb_takes(n))
+#endif
 // How many blocks at once, if one takes so many bytes. Threads that are left over work within the blocks.
 static int fb_at_once(int64_t blocks, int64_t one) {
     g_room.used = g_room.next = g_room.lists = 0; g_room.busy = g_room.waiting = g_room.off = 0;       // a file before this one may have ended early
@@ -538,7 +543,7 @@ static int pack_file(const char *from, const char *to, const char *parts) {     
             g_large = 0;
             fb_done(&q, p);
             if (l.some) { fr_write(&l, &list); s[2] = (uint32_t)(l.end - l.begin); s[3] = check_sum(list.p, list.n); free(l.c); }
-            s[1] = (uint32_t)(((g_need > fb_takes(m) ? g_need : fb_takes(m)) + l.some * (int64_t)sizeof(FrCopy) * 3) >> 20) + 1;
+            s[1] = (uint32_t)((FB_LEAST(m) + l.some * (int64_t)sizeof(FrCopy) * 3) >> 20) + 1;
             put_u64(&all, (uint64_t)b.n);
             put_u64(&all, s[1]);
             put_u64(&all, (uint64_t)list.n);

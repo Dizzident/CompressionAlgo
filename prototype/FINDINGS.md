@@ -1087,9 +1087,9 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 |---|---|---:|---:|---:|---:|---:|
 | sao | a star catalog | 7.3 | 2,067,085 | 4,679,764 | 3,726,975 | -44.5% |
 | jena_climate.csv | weather, CSV | 43.2 | 2,589,419 | 8,948,154 | 3,375,034 | -23.3% |
-| mr | MRI pictures | 10.0 | 1,535,174 | 2,206,012 | 1,819,380 | -15.6% |
-| osdb | a database table | 10.1 | 1,796,895 | 2,224,780 | 2,008,025 | -10.5% |
-| x-ray | an X-ray picture | 8.5 | 3,490,496 | 3,756,584 | 3,530,580 | -1.1% |
+| mr | MRI pictures | 10.0 | 1,507,070 | 2,206,012 | 1,819,380 | -17.2% |
+| osdb | a database table | 10.1 | 1,796,898 | 2,224,780 | 2,008,025 | -10.5% |
+| x-ray | an X-ray picture | 8.5 | 3,451,553 | 3,756,584 | 3,530,580 | -2.2% |
 | dickens | English prose | 10.2 | 2,044,593 | 2,259,134 | 1,889,651 | +8.2% |
 | reymont | a Polish book in PDF | 6.6 | 828,879 | 982,364 | 716,142 | +15.7% |
 | nci | chemical tables, text | 33.6 | 877,915 | 1,210,336 | 720,985 | +21.8% |
@@ -1098,14 +1098,14 @@ The benchmark holds the first MiB of each file or less, as paq8px takes a minute
 | xml | XML files in a tar | 5.3 | 322,843 | 393,180 | 246,322 | +31.1% |
 | samba | source code in a tar | 21.6 | 2,222,943 | 3,909,928 | 1,597,129 | +39.2% |
 | mozilla | programs in a tar, for a DEC Alpha | 51.2 | 9,136,150 | 15,907,194 | 6,365,579 | +43.5% |
-| **All** | | 255 | **34,604,126** | 55,485,070 | 31,841,575 | **+8.7%** |
+| **All** | | 255 | **34,537,082** | 55,485,070 | 31,841,575 | **+8.5%** |
 
-With one thread for each file ours take 34,372,175 bytes, +7.9%.
+With one thread for each file ours take 34,317,693 bytes, +7.8%.
 
 `samba` was 1.8% smaller in commit f19f364 than in the one after it, with 12 threads (it is smaller than either now): the lists of contexts for what isn't text were learned anew since, and suit the coded
 parts of its zipped files less. With one thread it is 0.2%. The same lists made `mozilla` 2.1% and `xml` 3.7% smaller.
 
-**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 19 to 79 MB/s with 16 threads and restored at 30 to 275 (on a quiet machine).
+**The 100 MB/s don't hold for one large file.** They are for many files at once, one on each core. One file of 5 to 51 MB is packed at 19 to 79 MB/s with 16 threads and restored at 30 to 275 (bca3825, on a quiet machine).
 The published version codes it at 3 to 16 MB/s, on one thread; now data over 2 MB is coded in parts, each with a predictor of its own, which costs up to 4% in size, and 10% for `xml`.
 
 **Where it loses, it loses more the longer the file is**: against paq8px, samba goes from +25% on its first MiB to +38% on 4 MiB and +59% on all 21.6 MB, and mozilla from +29% to +39% and +60% (+49% since it is coded [backward](#from-the-end-to-the-start)). About 90% of the
@@ -2503,7 +2503,7 @@ with one word in 16, chosen by the word itself, which reaches back over all of t
 
 ## After the version of 2026-12-29
 
-What follows is in the lab and not published yet. "Before" is the published version.
+What follows came with the version of 2026-12-31. "Before" is the version of 2026-12-29.
 
 ### Two opinions for short data
 
@@ -2530,8 +2530,8 @@ otherwise a spreadsheet grew by 2.7%.
 Things in three dimensions are stored as lists of numbers that follow from each other in ways no predictor of bytes can see.
 
 - **Directions have length 1.** Of three or four numbers whose squares add up to 1, the last one follows from the others, but for its sign and its rounding. Runs of such vectors are found by arithmetic alone, and the last number is replaced by its sign and by how many floats it is off
-  ([vectors.h](fast/vectors.h) in the lab copy).
-- **Triangles share edges.** A list of triangles names three corners each. Most lie against an earlier one, and run along the shared edge the other way. So the open edges give a few guesses for each corner, beside the highest number yet plus one ([corners.h](fast/corners.h) in the lab copy).
+  ([vectors.h](fast/vectors.h)).
+- **Triangles share edges.** A list of triangles names three corners each. Most lie against an earlier one, and run along the shared edge the other way. So the open edges give a few guesses for each corner, beside the highest number yet plus one ([corners.h](fast/corners.h)).
 
 | Model, glTF | Original | Before | Now | |
 |---|---:|---:|---:|---:|
@@ -2557,7 +2557,7 @@ of 131 and 79 KB take 14.9% and 13.8% less, and the text of a PDF's page, by its
 
 Measured values have few different steps. The path of a research ship, printed with six decimals, comes from floats of 32 bits, so each position differs from the last by 31, 38, 30 or 15 in the last place, and seldom by
 anything else. A coder that goes digit by digit has to learn that anew for each last digit. So each place in a table now keeps its last 15 steps and which came after which, and they say how likely each digit is
-([token.h](fast/token.h) in the lab copy).
+([token.h](fast/token.h)).
 
 What they say is one more voice in the mix, with a weight of its own that is learned. Three other ways were worse:
 
@@ -2647,6 +2647,92 @@ and isn't built in.
 - **Moves that go back** in PDF pages: only 121 of 1,563 are minus the sum of the moves since the line began.
 - **Numbers of Excel cells:** row and column numbers, types and string numbers take 3% to 11% of what five files pack to, and most of them count or repeat. Told outright what a record holds, the predictor of last bytes
   saved 1.6% to 5%. Not built in: it would need to know the format.
+
+## After the version of 2026-12-31
+
+What follows came with the version of 2027-01-01. "Before" is the version of 2026-12-31. On 183 development files it takes 0.40% fewer bytes in all and 4.0% less work to pack. Nearly all of the bytes come from a few files with measurements and scans:
+of the 101 new files only one changed, `air.nc`, which is 7.8% smaller.
+
+### A count that was scaled
+
+An instrument counts. What it counted is multiplied by a step, a background is taken off that changes slowly from place to place, and the result is rounded to a float. Of the whole numbers nothing is left to see: a survey's picture of the sky
+looks like noise of 7.3 bits in each pixel. But within any few neighbors the floats still lie on a line, one step apart, and only where that line begins drifts.
+
+So the step is found from the differences of neighbors, and the length of a row from how the steps of the columns come again. Then the steps and the background, a coarse grid with straight lines between its knots, are fitted to the whole picture.
+What is stored is the whole numbers, which are a picture of their own, the steps, the knots, and for each float by how many of its last places the line missed it, which is mostly 0. Restoring takes sums and products of whole numbers only,
+so it gives the same on any machine. This is the 35th way to pack ([calib.h](fast/calib.h)), and the restorer in Rattle has it too, with its theorem.
+The port found a fault in it before it was published: for the bytes around the picture the packer counted less memory than restoring holds.
+
+| Picture of the sky, 32-bit floats | Original | Before | Now | paq8px |
+|---|---:|---:|---:|---:|
+| its first 600 KB | 600,000 | 135,193 | 101,589 | 114,157 |
+| all of it, on 4 threads | 12,444,480 | 2,875,099 | 1,998,494 | |
+
+Fields of temperature, pressure or wind whose background was never taken off count as well. Made-up ones got up to 28% smaller. Of the 183 development files the sky is the only one that gains, so this is for data from science, not for the totals here.
+
+### A sign that tore pictures apart
+
+-1 and 0 are neighbors, but as 16-bit words they are 65535 and 0. Where a scan has values on both sides of 0, every such step looked like a jump. Now these words are turned into ranks first, and the picture of ranks may be a film of slices.
+The scan of a belly takes 3,852,467 bytes instead of 4,940,100, 22% less, and much less work both ways.
+
+### Noise that wasn't
+
+Data of 6.5 to 7.5 bits a byte was taken for noise, and nothing else was tried. Now the last bytes are tried on it too. The first 600 KB of a seismograph's record take 6.7% less, and those of a detector of gravitational waves 4.8%.
+The two files as a whole take as many bytes as before, so this gain is only one of the pieces that we measure.
+
+### A picture is a film of one frame
+
+The code for films has better weights than the older one for pictures, and restores faster. So a single picture may take it, too. On the 183 files that is worth 0.05%, and restoring takes 1% to 6% less work.
+
+### Work whose result nobody used
+
+Each encoder was made to log the time it took for itself and 24 bytes from the middle of what it wrote. If those bytes aren't in the archive, the work was for nothing. On the 126 files, before the last of the changes
+below, 61% of the time went into bytes that were used, 16% into bytes that were thrown away, and 14% into looking only. (9% has no label.) Some of the larger items could be avoided, and the archives of 183 files stay as large as they were, to 0.001%:
+
+- **Two plans where the second wins.** When the first plan disappoints, the packer also tries the plain way. Of 33 such cases the plain way won 29, and it lost the other four by 2% at most. So where it is certain that it will be
+  tried, it goes first, and if it is as small as was hoped, the other isn't packed at all.
+- **Lists of contexts that read backward.** The race between lists ran each forward and backward. In 42 of the 46 races that a backward one won, its forward twin was in the lead after the first cut, or within 1% of it. Now only those
+  run backward, and only with a lead of 0.3% do they go on to the second stage. No backward lists at all would take 3.2% less work, but one file gets 13% larger.
+- **A film that isn't one.** What looks like a film is given up as soon as it is larger than what zstd takes at its fastest. An archive of source code packs with 15% less work.
+- **Records that are really whole rows.** No chains are learned where records of more than 4,000 bytes hold over a tenth of the data, and the size of the sorted way is known first and serves as the limit.
+- **Lines through floats** are tried with 64 lengths at once, and not at all if every float already lies on the line. Two files that reach this take 55% and 68% less time.
+
+Two of these rules were too bold at first, and no file showed it. Made-up data in the tests did. Data that is best read backward led by only 0.8% after 4 KB, where a lead of 1% was asked for, and came out 30% larger. And cubes of numbers
+take 0.59 of what the trials promise once there is 1 MB of them, so plain sorting, which took 0.82, was settled for too early, and the file came out 39% larger. Beyond 64 KB it now has to take less than half of the promise.
+
+A third case was in whole files only: for 25 MB of `mozilla`, the best list read backward, and its twin was 2.3% behind after the first cut. So the race takes its shortcuts only for data below 1 MB. For longer data it takes little of the time anyway.
+
+Together that is 4.2% less work on 183 files. If all of the work that isn't used could be avoided, packing would still not be as fast as restoring, since both run the same predictor. So a large gain in speed can only come from a cheaper predictor.
+
+### Two compilers
+
+The predictor of the last bytes takes 8% fewer cycles if Clang compiles it, and nearly everything else is faster with GCC: the grid coder, motion search, chains and sound. So it has its own file now, `lastbytes.c`, which can be compiled apart
+by another compiler. The archives are the same, byte for byte, and a test compares them for three kinds of processor. With one compiler, `fast.c` alone is still the whole program.
+
+### What didn't help this time
+
+- **Half a byte decoded in one step**, by comparing with all 15 limits at once: 38% fewer mispredicted branches, and no time saved.
+- **Loops of that step written out** with constant lengths: nothing.
+- **Builds that learn from a profile:** within 1% of the usual ones, with GCC and with Clang. Twelve flags of GCC don't bring it to Clang's speed either.
+- **Dropping forward lists earlier** in the race: 0.15% less work, and one spreadsheet gets 3.3% larger.
+- **paq8px taken apart on a DLL** (`ooffice`, 1,259,389 bytes against our 1,639,227 on one thread). Left out one at a time, its predictor for programs is worth 5.6%, that for words 1.1%, and each of the others less. Without all of the special ones it takes 1,639,618,
+  which is just our size. Added to that one at a time, words bring it to 1,447,679, and skipped bytes to 1,444,249. So each replaces most of the others, and the lead is the sum of many votes again. `mozilla`, where it leads most, holds programs for a DEC Alpha,
+  for which it has a predictor of its own.
+- **Contexts from a reader of x86 instructions:** between 1.5% smaller and 1.0% larger on five programs. It would also be knowledge of a format.
+- **Even larger tables for long data:** up to 3.4% smaller for `mozilla`, but 3% to 25% slower to restore.
+- **Votes that count by how often a counter was asked:** 0.01% to 0.14%. **45 other contexts** in place of one of ours on long programs: 0.36% at most.
+- **Comparing the last bytes with every picture by rows:** up to 1.3% on single files, but a few rows flatter that predictor, and made-up recordings got up to 8.5% larger.
+- **Numbers computed from those of the same name in other lines** of a log: a rule was right 1,963 times and wrong twice, and is worth about 5% of such a log. But only 3 of 61 texts have any, all from one program.
+
+### A first row that took more than the whole picture
+
+A picture is tried on samples of a few rows. The first row of a sample has none above it, which would count too much, so its cost is taken out again. In made-up data with rows of 7,936 bytes, the first row alone took more than all four rows of the
+sample. The length of what had been written fell below 0, and the next byte went in front of the buffer. The program crashed while it packed, so no archive was made and nothing could get lost. The version of 2026-12-31 has the fault too. No earlier run of
+made-up files had shown it, and no real file did. What the first rows take is counted apart now.
+
+A longer search followed: 300 made-up inputs for each of 52 kinds and 300 of the mixture, 15,900 in all, under the sanitizers and with parts of the usual size. It found one more fault. The search for where the rows of a table
+begin took the difference of two 64-bit words as signed numbers, which C leaves open where the result is out of range. Floats with both signs have such differences, as where -9999 stands for a missing value. The version of 2026-12-31
+has it in three places. None of the 183 development files gets there. The three only steer a choice of the packer, and with the sums made to wrap around, the archives of all 183 development files stayed the same.
 
 ## Caveats
 

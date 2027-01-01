@@ -41,12 +41,12 @@ round trips are about.
 | `blocks` | What files in blocks are made of: numbers of 7 bits a byte, checksums, and the packed file in parts, read as if it were one. |
 | `outline` | Where the blocks of a file are, what each stands for, and whether all of them are there: `table` gives what the spec gives, or refuses what it refuses. |
 | `copies` | Stretches of a file that were in an earlier block already (`far.h` of the version of 29 December 2026): `read` and `write` for a block's list of them, `gather::part` for what is left of the file, and `seek` for finding them, of which it is only proved that it ends and breaks nothing. |
-| `inside` | What a block holds: `unpack(packed) ≡ specs.unpack packed`, for all 33 paths of the fast engine beside 0, in the form of 30 December 2026. |
+| `inside` | What a block holds: `unpack(packed) ≡ specs.unpack packed`, for all 34 paths of the fast engine beside 0, in the form of 1 January 2027. |
 | `whole` | A whole file, from one block or from several, block after block, with the copies from earlier ones: `restore` writes what the spec gives, or refuses what it refuses, on several threads if the blocks that are unpacked at once say that there is memory for them (`at_once`). Each of these gets its share of the threads, for parts of path 4 that are told of each other. `cells-back`, `file-one-back` and `file-many-back`: what the packer wrote comes back. |
 | `frugal` | The program's own memory: once 4 MiB in large blocks were freed, they go back to the system, so that a block that is restored doesn't hold what an earlier step needed. It is proved to be a right way to give out memory (all that the library asks of one), not how much it saves. |
 | `checker`, `fast_check`, `files` | Whether a packed file still gives the file that it was made from, block after block, without writing anything: with `Same`, `restored` in the spec of `whole` gives just that file (`check`). `fast_check` is the program (see "Checking what was packed"), and `files` opens and reads files, for it and for `fast`. These two aren't proved. |
 | `bundle` | Packing a whole file, block after block, without what earlier blocks hold: with `Ok`, `restored` in the spec of `whole` gives the file for what `pack` wrote, in the memory that each block states. What packs the inside of a block is a parameter. |
-| `fill` | Packing what a block holds, so far by all paths but 27 and 29: whichever way it takes, the block comes back. `tried` takes what any packer wrote, and gives it back only if the restorer makes the data of it. |
+| `fill` | Packing what a block holds, so far by all paths but 27 and 29 to 34: whichever way it takes, the block comes back. `tried` takes what any packer wrote, and gives it back only if the restorer makes the data of it. |
 | `steps` | `there_and_back`: whatever is made bit by bit, by a predictor that depends only on what is there so far, comes out of the bits that `coder64` wrote for it. `Writer` writes these bits, for any such predictor. |
 | `few`, `bitmaps`, `gaps` | Three such predictors: for data of at most four byte values (`few.h`), for rows of bits (`bitcm.h`; `around` has what the bits around a bit tell of it), and for numbers in increasing order (`fast.c`). `encode` of the first two writes what `coded` in their specs says, which comes back. |
 | `ranks`, `units` | Data from ranks among the values that occur (`rank.h`), and records with columns of floats from whole numbers (`unit.h`). |
@@ -107,6 +107,7 @@ round trips are about.
 | `vectors` | Numbers whose squares add up to 1, such as those that say which way a surface faces (`PATH_VECTORS`, `vectors.h`). The last number of each vector was replaced by how far its float is from the one that the others give, and `back` brings it back. **`there-and-back`: whatever numbers they are, and wherever.** `forth` is the way there, for places that are known. Nothing finds them here. |
 | `counters` | Numbers in text that go on from line to line (`PATH_COUNTERS`, `counters.h`). Each stands at a place that has a rule, and what is stored is how far it is from the number that the rule foretells. `restore` is the way back, and `forth` the way there, for rules that are known. **`comes-back`, in its specs: any text comes back, with any rules.** Nothing finds the rules here. |
 | `corners` | The triangles of a surface, three numbers for each, that say which corners it has (`PATH_CORNERS`, `corners.h`). Most share an edge with one before, so a byte says which of up to 32 guesses is right, or how far off the number is. `restore` puts the triangles between the other data again. **`there-and-back`, in its specs: whatever numbers they are.** Nothing finds or packs them here. |
+| `calibrated` | Floats of 4 bytes that were whole numbers once (`PATH_CALIBRATED`, `calib.h`): an instrument's counts, times a step for each column, and with a background that changes slowly. `floats` makes them from the counts, the steps, the background at the knots of a coarse grid, and by how many of its last places each float misses what these give. All of it is whole numbers of 64 bits that wrap around, so nothing can fail, whatever the notes say. **`floats-back`, in its specs: any floats come back, whatever steps, background and counts the packer takes.** Nothing finds them here. |
 | `records` | Records that say how long they are, taken apart into columns, words and strings (`PATH_CHAIN`, `chain.h`). One code reads the columns and writes them. **`packed-returns`: what `packed` writes gives the data again**, whatever the packer wished for. |
 | `unpack` | The same for restoring what the Python engine packed, with all of its 16 predictors and all three back ends. Two things are proved beyond that: a file without the mark of a checksum is refused (`unsealed`), and what comes out has the checksum that ends the file, which is the CRC-32 of zip (`sealed`). |
 | `pack`, `app` | The same for packing, with 14 of the predictors, and for the application, which does both. |
@@ -159,11 +160,12 @@ damaged streams. Three of its eight kinds of scripts steer the bounds to a multi
 restores what `prototype/fast`'s `fast c FILE PACKED` wrote: a file of up to 64 MiB, which is one block behind "FST5", and a longer one, which is cut into blocks
 ("FSTB"), also in parts (PACKED.001 and so on). It unpacks as many blocks at once as there are processors, or as OMP_NUM_THREADS says, as long as they say together that they take no more than three quarters of the memory that is left. OUT gets its name when all of it is right.
 
-**Which files of the C program it restores.** It reads the forms of the C code of 30 December 2026, which is in the same commit as this file. What it can't restore it refuses, and it writes nothing then.
-158 pieces of real files, of up to 600,000 bytes each, were packed by the present version, by a1b3f43 and by 33a82ec:
+**Which files of the C program it restores.** It reads the forms of the C code of 1 January 2027, which is in the same commit as this file. What it can't restore it refuses, and it writes nothing then.
+158 pieces of real files, of up to 600,000 bytes each, were packed by the present version and by three earlier ones, bca3825, a1b3f43 and 33a82ec:
 
-- **From the present version 158 of the 158 come back.** So do the 158 whole files that they are pieces of, 952 MB in all and up to 67 MB each, 1,258 files of at most 128 KB, 1,200 of them from a Linux system, which are those that the second opinion is for, and 405 made-up files with surfaces, for paths 31 and 32. Five real files with surfaces do too, of 0.2 to 36 MB.
-  After that the C code changed only by path 33, for numbers in text. With it all 158 pieces, the 158 whole files and the 1,258 short ones were packed again, and all come back and pass `fast_check`. 16 of the pieces, 16 of the whole files and 15 of the short ones hold path 33.
+- **From the present version 158 of the 158 come back.** So do the 158 whole files that they are pieces of, 952 MB in all and up to 67 MB each, and the 25 datasets of the benchmark. 120 made-up files for path 34 came back as well.
+- **From bca3825 all 158 come back too,** since only path 34 is new, and that films may stand one level deeper. Packed by that version there were also 1,258 files of at most 128 KB, 1,200 of them from a Linux system, which are those that the second opinion is for, and 405 made-up files with surfaces, for paths 31 and 32. Five real files with surfaces do too, of 0.2 to 36 MB.
+  Path 33, for numbers in text, came last. With it all 158 pieces, the 158 whole files and the 1,258 short ones were packed again, and all came back and passed `fast_check`. 16 of the pieces, 16 of the whole files and 15 of the short ones hold path 33.
 - **From a1b3f43 23 of the 158 come back,** since path 4 has another form now. All 158 did until it was replaced.
 - **Films** (path 27) have another form, too, since 30 December 2026 (see below). A program of a1b3f43 can't restore them, and this one refuses those of a1b3f43. None of the 158 holds frames of video. For those there are the 21 films of `prototype/corpus/video`, 1.3 GB in all, which all come back and pass `fast_check`. Three of them use what is new. No one of them looks around in other planes, so six films were made up as cameras make them: each pixel has one color, and the others are filled in. They come back, too, as do two frames each of two camera masters with 12 bits. The 35 short films that ffmpeg wrote with their samples in other layouts all come back, too, and pass `fast_check`. Three of them have red, green and blue that were made from planes with fewer samples, and the C program packs these planes (see below).
 - **From 33a82ec 23 of the 158 come back.** Its paths 4 (the last bytes, which have changed twice since), 14 (rows of bits) and 24 (pictures of cosines) have an older form, which isn't read any more, and most files have path 4 somewhere within. Until these were replaced, 157 came back. Path 18 (ranks) and the table of files in blocks have changed, too (see "The version of 29 December 2026" below).
@@ -240,7 +242,7 @@ How many blocks are unpacked at once is proved never to be more than there are t
 
     bazel-bin/engine/fast/fast c [-v] FILE PACKED [THREADS]
 
-packs a file of any length below 2^63 bytes. It packs so far by paths 0 to 26 and 28. (Paths 27, for video, 29, for pictures of black and white points, 30, for pictures of few colors, 31, for vectors of length 1, 32, for the triangles of surfaces, and 33, for numbers that go on from line to line, are only restored.) Up to 64 MiB it is a single block, and a longer one is cut into blocks of 32 MiB, of which it holds one at a time. Each block is stored, or packed by path 12 (at most four byte values), 14 (rows of
+packs a file of any length below 2^63 bytes. It packs so far by paths 0 to 26 and 28. (Paths 27, for video, 29, for pictures of black and white points, 30, for pictures of few colors, 31, for vectors of length 1, 32, for the triangles of surfaces, 33, for numbers that go on from line to line, and 34, for floats that were counts, are only restored.) Up to 64 MiB it is a single block, and a longer one is cut into blocks of 32 MiB, of which it holds one at a time. Each block is stored, or packed by path 12 (at most four byte values), 14 (rows of
 bits), 1 (without its long repeats), 4 (sorted, or each byte foretold by the last ones), 2 (a table of numbers of 1 to 4 bytes or of floats, or sound, also when it went through a lossy codec), 3 (a picture, also by the hidden planes of a photo), 17 (text as tokens), 6 (records of up to 64 bytes, each byte foretold from the ones above and before it), 10 (records that say how long they are, as columns), 5 (lines of text with their numbers as a table), or 7 and 23 (with its
 streams of deflate and LZW unpacked, whose parts are packed by the same paths, and may hold streams again). Bytes that a text spells out, and text of 16 bits a character, are taken out first (22, up to three deep), and
 decimals lose the digits that say nothing (21). Before the others the data may be rewritten by paths 13 and 11 (text without the breaks of its lines,
@@ -294,7 +296,7 @@ code of that commit, which is then in `FOLDER/prototype/fast`. No BUILD file com
 | 29 December 2026 only | `blocks`, `bzip`, `chained`, `cosines`, `films`, `found`, `mosaics`, `overlapped`, `pack`, `pages`, `samples`, `tabled`, `tables`, `unsorted` (both scripts) |
 | 33a82ec only | `frames` |
 
-Ten trials need the C code of 30 December 2026 since then, for the new forms of paths 4, 7, 11, 17, 23 and 27, for paths 30 to 33 and for the memory that each block says: `blocks`, `colors`, `constants`, `deflate`, `either`, `films`, `inside`, `suited`, `texts` and `tokens`.
+Ten trials need the C code of 30 December 2026 since then, for the new forms of paths 4, 7, 11, 17, 23 and 27, for paths 30 to 33 and for the memory that each block says: `blocks`, `colors`, `constants`, `deflate`, `either`, `films`, `inside`, `suited`, `texts` and `tokens`. None of the trials makes up blocks with path 34 yet.
 
 `found` agrees with that code for 298 of 300 made-up archives. In the other two it names another habit than C for three streams, since C has looked for habits in another order since a1b3f43. That only changes how many notes a stream needs.
 
@@ -390,6 +392,16 @@ C also finds such vectors where nobody meant any: 54 of them in the pixels of a 
 - Up to 64 places may have a rule, and at most 512 places are known. A rule foretells the last number at this place, that and its last step, the number before it in the line, or the last one at this place and the step of the number before it in the line. What is stored is how far the number is from that, behind a mark if that is below 0.
 - How a number is written is foretold, too: its decimal places, zeros in front, and whether it has zeros at the end. A number stays as it is, behind another mark, if it wouldn't come back byte by byte, has more than 17 digits, is the first at its place or would get longer.
 - Packing here doesn't use it. The search for the rules isn't ported.
+
+**Path 34, since 1 January 2027.** CALIBRATED is for floats that were counts, and a program of bca3825 refuses a file with it. It may stand up to two levels deep:
+
+- Each float is the sum of a count and the background at its place, times a step for its column. The background is known at the knots of a grid, every 2^a columns and 2^b rows, and lies on straight lines between them. The product is rounded to as many bits as the floats use.
+- For each float there is also by how many of its last places it misses that. One that misses by too much is sent as it is. The bytes before and behind the floats are kept, and the floats may have either end first.
+- The steps and knots, the counts, what is missed and the bytes around are four blocks within this one, packed by any path.
+- Packing here doesn't use it. The search for steps and background isn't ported.
+- Six faults were put into the code on purpose, and the build refused each. What was compared with C are real archives and the 120 made-up ones, none of them damaged.
+
+Porting it showed a fault of the C packer before that was published: for the bytes around the floats it counted less memory than restoring holds.
 
 `bytes` and `write` in `last` have the contracts that they had, word for word. So what is proved is the same: what `write` gives, `bytes` turns back into the data (`foretold-back` for the whole path), and the data have the length that was asked for (`bytes-long`), though a step may give up to 32 bytes now. That any bytes can come after any others (`reach-bytes`) takes up to 19 questions a byte, 13 before, and up to 46 where there is a second opinion.
 With the C code of 30 December 2026 this was compared as the table below says. That the numbers in it are C's (90%, 32, 256 and so on) is only tested, like all numbers of the format: the theorems hold with others too, as long as both sides have the same.
@@ -577,7 +589,7 @@ As single blocks (up to 64 MiB; C cuts from 48 MiB on) the 7 shorter ones take 1
 ## What a block holds
 
 `inside` is `unpack` of `prototype/fast/fast.c`: the length of the data, its checksum, and how it was packed, which begins with the number of a path. Paths may hold data
-that another path packed. All 34 paths of the version of 30 December 2026 are ported. A program of 33a82ec refuses a file with a path from 28 on, and one of a1b3f43 a file with a path from 30 on:
+that another path packed. All 35 paths of the version of 1 January 2027 are ported. A program of 33a82ec refuses a file with a path from 28 on, one of a1b3f43 a file with a path from 30 on, and one of bca3825 a file with path 34:
 
 | Path | What it holds | The theorem that what a writer in the spec makes of it comes back |
 |---|---|---|
@@ -615,6 +627,7 @@ that another path packed. All 34 paths of the version of 30 December 2026 are po
 | 31, VECTORS | data in which the last number of vectors of length 1 was replaced by how far it is from what the others say | `vectored-back`, from `there-and-back` and `runs-back` in `vectors`; `vectors-come-back`: for any choice of vectors there is such a block |
 | 32, CORNERS | data without the triangles of surfaces that were in it, and what says which corners these have | `cornered-back`, from `there-and-back` and `meshes-back` in `corners`; `triangles-come-back`: for any choice of triangles there is such a block |
 | 33, COUNTERS | text whose numbers were stored as how far they are from what a rule for their place foretells | `counted-back`, from `comes-back` and `way-back` in `counters`; `counters-come-back`: for any rules that make a text no longer there is such a block |
+| 34, CALIBRATED | floats that were counts, times a step for each column, and with a background | `scaled-back`, from `floats-back` in `calibrated`; `scaled-comes-back`: for any steps, background and counts there is such a block |
 
 What is proved:
 
@@ -663,7 +676,7 @@ What is proved:
   at their places, whatever the table has where a line has fewer numbers than others. That each text has such pieces isn't stated.
   For CM the packer may choose any number of columns from 1 to 2^20 and 1 to 16 parts of at most 2^28 bytes, for any data.
   NUM, GRID, BYTES, TEXT, CM, FEW, BITS and TOKENS may stand at any depth below 5, since around rows only paths 0 and 4 may, REL, DIFF, CHAIN, JUMPS and LINKS at any below 4,
-  WORDS below 3, WRAP, COSINES, VIDEO, SORTED, POINTS, DECIMALS, SPELLED, VECTORS, CORNERS and COUNTERS below 2, and MIDDLE at 0. SPELLED may hold itself, three deep. (In 33a82ec DECIMALS and SPELLED may only stand at 0.)
+  WORDS and VIDEO below 3, WRAP, COSINES, SORTED, POINTS, DECIMALS, SPELLED, VECTORS, CORNERS, COUNTERS and CALIBRATED below 2, and MIDDLE at 0. SPELLED may hold itself, three deep. (In 33a82ec DECIMALS and SPELLED may only stand at 0.)
   For NUM, GRID, TEXT, UNIT, RANKS, TURN, REL, DIFF, CHAIN, JUMPS, LINKS, WORDS, WRAP, DECIMALS, SPELLED, MIDDLE and CUT the theorem asks that what the inner path holds comes back.
   `file-many-back` in `whole` puts this together with the table of the blocks: for every packer whose blocks come back within the memory that they claim, so does the whole file. `stores` and `cuts` are two such packers.
 
@@ -870,9 +883,9 @@ data and compares it. If that ever failed, it would store the data as it is and 
 
 ## What is only tested
 
-There is a theorem on the round trip for each of the 34 paths, but each is about a writer in the spec that is given the packer's choices, and some ask for more than others (see [What a block holds](#what-a-block-holds)). What no proof says, and only the trials and real files show:
+There is a theorem on the round trip for each of the 35 paths, but each is about a writer in the spec that is given the packer's choices, and some ask for more than others (see [What a block holds](#what-a-block-holds)). What no proof says, and only the trials and real files show:
 
-- **That the port computes what C does**, wherever a spec says the numbers in its own way or takes a table from the code: the floats, the colors of path 27 from hidden planes, its samples from places and around, the last numbers of path 31, the places and rules of path 33, and the numbers of the format itself.
+- **That the port computes what C does**, wherever a spec says the numbers in its own way or takes a table from the code: the floats, the colors of path 27 from hidden planes, its samples from places and around, the last numbers of path 31, the places and rules of path 33, the background of path 34, and the numbers of the format itself.
 - **That C's packers write what the writers in the specs do, and that what they note is right for the data:** the corrections of colors in path 27, the notes on streams and archives, the triangles and vectors, the marks of paths 9, 13 and 33. With `--check`, C's program compares what it packed by its own restorer. `fast_check` does so by the proved one.
 - **Films with lowest bits, tables, samples of 10 to 14 bits without gaps or three in 4 bytes, or frames that stand again:** there the theorem asks that the frames and what lies around them give the data.
 - **That a packer finds answers for every text in path 17.** That there are such answers is proved.
@@ -883,5 +896,5 @@ There is a theorem on the round trip for each of the 34 paths, but each is about
 - Frames that stand again in `plain-film-back`, and then the lowest bits (`Plain.antt` and `Sounding.antt` of `inside` and `films` are where to go on).
 - Path 27 in vectors: the specs of `strips` are stated for each line, so that a version with 32 lanes can be proved against them.
 - A faster `fast_check` for what isn't path 4 with parts, films above all.
-- The rest of the packing half of the fast engine: paths 27, 29 and 30 to 33, LZW by notes, in path 4 the lists for pixels and what takes a search, and in path 24 the two ways for drawings.
+- The rest of the packing half of the fast engine: paths 27 and 29 to 34, LZW by notes, in path 4 the lists for pixels and what takes a search, and in path 24 the two ways for drawings.
 - Proofs for `unpack`, one predictor at a time: that it can't panic, then its round trip. Each needs only its twin and the proof that its code computes it.

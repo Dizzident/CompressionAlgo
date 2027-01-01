@@ -210,11 +210,11 @@ static inline void lp_turn(const float *in, int stride, vf *out) {
     }
     for (int i = 0; i < LPF; i++) out[i] = b[i];
 #else
-    static const vi lo = {0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23};
-    static const vi hi = {8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
+    #define LP_LOW(a, b) __builtin_shufflevector(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+    #define LP_HIGH(a, b) __builtin_shufflevector(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
     for (int pass = 0; pass < 2; pass++) {   // four perfect shuffles
-        for (int i = 0; i < 8; i++) { b[2 * i] = __builtin_shuffle(a[i], a[i + 8], lo); b[2 * i + 1] = __builtin_shuffle(a[i], a[i + 8], hi); }
-        for (int i = 0; i < 8; i++) { a[2 * i] = __builtin_shuffle(b[i], b[i + 8], lo); a[2 * i + 1] = __builtin_shuffle(b[i], b[i + 8], hi); }
+        for (int i = 0; i < 8; i++) { b[2 * i] = LP_LOW(a[i], a[i + 8]); b[2 * i + 1] = LP_HIGH(a[i], a[i + 8]); }
+        for (int i = 0; i < 8; i++) { a[2 * i] = LP_LOW(b[i], b[i + 8]); a[2 * i + 1] = LP_HIGH(b[i], b[i + 8]); }
     }
     for (int i = 0; i < LPF; i++) out[i] = a[i];
 #endif
@@ -611,8 +611,6 @@ static int lap_lines(LapFit *f, int lo, int x0, int y0, int x1, int e0, int stop
 #else
     memcpy(by, bys, 128); memcpy(sg, sgs, 128); memcpy(fr, frs, 128);
     for (int h = 0; h < 2; h++) { ac[h] = sum[h] = (vh){0}; v[h] = (vh){0} + (uint16_t)(y0 - lo); }
-    static const vb even = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62,
-                            64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126};
     for (int k = 0; k < L;) {
         int by4 = x0 + k < LP_NEAR ? 2 : x0 + k < 128 ? 3 : 4, e = (((x0 + k) >> by4) + 1) << by4;   // up to the next check
         e = e - x0 < L ? e - x0 : L;
@@ -620,8 +618,8 @@ static int lap_lines(LapFit *f, int lo, int x0, int y0, int x1, int e0, int stop
             vb t0, t1, t2;
             const uint8_t *F = f->F[x0 + k];
             memcpy(&t0, F, 64); memcpy(&t1, F + 64, 64); memcpy(&t2, F + 128, 64);
-            vb at = __builtin_shuffle((vb)v[0], (vb)v[1], even);
-            vb c = __builtin_shuffle(t0, t1, at), c2 = __builtin_shuffle(t2, at);
+            vb at = __builtin_shufflevector((vb)v[0], (vb)v[1], 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 118, 120, 122, 124, 126);
+            vb c = MOVED2(vb, t0, t1, at), c2 = MOVED(vb, t2, at);
             vb far = (vb)(at >= 128);
             c = (c & ~far) | (c2 & far);
             vbh c0, c1;

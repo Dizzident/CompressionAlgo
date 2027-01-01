@@ -1269,6 +1269,67 @@ def test_two_pictures_in_one_file(fast, tmp_path):
     assert len(there_and_back(fast, tmp_path, a + g.bytes(20_001) + b)) < 1.01 * (len(one) + len(two)) + 20_001
 
 
+def photo(form: str, w: int, h: int, bits: int = 8, grain: float = 1.0, seed: int = 1) -> bytes:
+    """One picture with 1 to 4 samples for each pixel, side by side."""
+    planes = scene(1, w, h, bits, grain, seed)[0]
+    through = (np.add.outer(np.arange(h), np.arange(w)) >> 3 & (1 << bits) - 1).astype(planes[0].dtype)
+    return np.stack([*planes, through][:{"gray": 1, "pairs": 2, "bgr": 3, "bgra": 4}[form]], 2).tobytes()
+
+
+@pytest.mark.parametrize("head,tail", [(0, 0), (54, 0), (1078, 777)])
+@pytest.mark.parametrize("form,bits,w,h", [("gray", 8, 900, 700), ("pairs", 8, 700, 500), ("bgr", 8, 640, 480), ("bgr", 8, 1361, 1013), ("bgra", 8, 612, 460), ("pairs", 12, 640, 480), ("bgr", 12, 512, 400), ("bgra", 10, 500, 333)])
+def test_a_photo_is_a_film_of_one_frame(fast, switched, tmp_path, monkeypatch, form, bits, w, h, head, tail):
+    """It takes less than by the path for pictures, which had them all, and a small part of the time to restore."""
+    g = np.random.default_rng(head)
+    data = beside(g, head) + photo(form, w, h, bits) + beside(g, tail)
+    packed = there_and_back(fast, tmp_path, data)
+    planes, across, down, frames = found(packed)
+    assert (planes, across, frames) == ({"gray": 1, "pairs": 2, "bgr": 3, "bgra": 4}[form], w, 1) and h <= down < h + 9          # (some of what lies before it and after it may pass for rows)
+    monkeypatch.setenv("VIDEO_NEVER", "1")
+    assert len(packed) < len(there_and_back(switched, tmp_path, data))
+
+
+@pytest.mark.parametrize("form", ["pairs", "bgr"])
+@pytest.mark.parametrize("order", ["<u2", ">u2"])
+def test_a_photo_whose_samples_take_few_values(switched, tmp_path, monkeypatch, form, order):
+    """Samples of 10 bits that were made larger for 16: other paths rank them first, and the picture is one level deeper then, where no film may be. So the film goes by the samples as they are."""
+    fewer = np.frombuffer(photo(form, 640, 480, 10), np.uint16).astype(np.uint32)
+    data = b"some bytes" + (fewer * 65535 // 1023).astype(order).tobytes()
+    packed = there_and_back(switched, tmp_path, data)
+    monkeypatch.setenv("VIDEO_NEVER", "1")
+    assert len(packed) < len(there_and_back(switched, tmp_path, data))
+    if order == "<u2": assert found(packed) == ({"pairs": 2, "bgr": 3}[form], 640, 480, 1)            # (else the bytes are turned round first, one level above it)
+
+
+@pytest.mark.parametrize("what", ["the same leaves", "few colors", "noise"])
+def test_a_picture_that_is_no_photo(fast, switched, tmp_path, monkeypatch, what):
+    """Where the same things come again and again, the path for pictures takes less, as it learns them. Then the film isn't taken, whether parts of the picture say so or both ways are tried."""
+    g = np.random.default_rng(7)
+    w, h = 960, 720
+    if what == "noise": data = g.integers(0, 256, w * h * 3).astype(np.uint8).tobytes()
+    else:
+        leaf = np.clip(128 + 60 * np.sin(np.add.outer(np.arange(24) / 3, np.arange(24) / 5)) + g.normal(0, 9, (24, 24)), 0, 255)[:, :, None] * (0.6, 0.9, 0.4)
+        page = np.full((h, w, 3), 240.0)
+        for _ in range(900):
+            y, x = int(g.integers(0, h - 24)), int(g.integers(0, w - 24))
+            page[y:y + 24, x:x + 24] = leaf if what == "the same leaves" else np.array([(250, 40, 40), (30, 60, 200), (20, 160, 60), (240, 240, 240)])[g.integers(0, 4)]
+        data = page.astype(np.uint8).tobytes()
+    packed = there_and_back(fast, tmp_path, data)
+    monkeypatch.setenv("VIDEO_NEVER", "1")
+    assert len(packed) <= len(there_and_back(switched, tmp_path, data)) + 2
+
+
+@pytest.mark.parametrize("form,bits,w,h", [("gray", 8, 700, 401), ("pairs", 8, 401, 333), ("bgr", 8, 533, 401), ("bgra", 8, 401, 303), ("bgr", 16, 401, 303)])
+def test_photos_on_other_processors(fast, plain, checked, tmp_path, form, bits, w, h):
+    data = b"head" + photo(form, w, h, bits)
+    engines = (fast, *plain, checked)
+    for k, one in enumerate(engines[:3]):
+        (tmp_path / "packed").write_bytes(there_and_back(one, tmp_path, data))
+        for other in engines[:k] + engines[k + 1:]:
+            done = run(other, "d", tmp_path / "packed", tmp_path / "out")
+            assert done.returncode == 0 and (tmp_path / "out").read_bytes() == data, (k, done.stderr)
+
+
 def test_a_picture_that_holds_a_copy_of_itself(switched, tmp_path, monkeypatch):
     """Not found by a part of it: the usual paths may take half as much then."""
     x = sensor(1184, 802, 12)
@@ -1294,12 +1355,13 @@ def test_damaged_video(fast, tight, tmp_path):
     wide = b"".join(lay([np.round(p * 1.17).astype(">u2") * 5 for p in f], "yuyv") for f in scene(8, 320, 176))
     full = b"".join(lay(f, "420") + b"mark!" for f in scene(8, 320, 176, 16))
     close = b"".join(b"mark" + lay(f, "tight 12 2") for f in scene(8, 320, 176, 12))
-    photo = sensor(640, 900, 12) << 2
-    photo[300:340, 77] |= 1
+    of_sensor = sensor(640, 900, 12) << 2
+    of_sensor[300:340, 77] |= 1
     gains = marked(filmed(8, 320, 176, 12, (2, 4), 1.3, gain=((1.9, 1.0), (1.0, 1.5))))
     fewer = with_dots([colored(f, "sum", "argb") for f in scene(8, 320, 176)])
     camera, full_color = (b"".join(lay(f, form) for f in by_a_camera(scene(8, 320, 176, 10), form)) for form in ("422", "444"))
-    for binary, data in ((fast, data), (tight, data), (fast, words), (fast, wide), (fast, full), (fast, close), (fast, photo.tobytes()), (fast, gains), (fast, fewer), (tight, fewer), (fast, camera), (fast, full_color)):
+    one, larger = photo("bgr", 512, 400), (np.frombuffer(photo("bgr", 512, 400, 10), np.uint16).astype(np.uint32) * 65535 // 1023).astype(np.uint16).tobytes()
+    for binary, data in ((fast, data), (tight, data), (fast, words), (fast, wide), (fast, full), (fast, close), (fast, of_sensor.tobytes()), (fast, gains), (fast, fewer), (tight, fewer), (fast, camera), (fast, full_color), (fast, one), (fast, larger)):
         packed = there_and_back(binary, tmp_path, data)
         for k in range(120):
             bad = bytearray(packed)
@@ -1430,7 +1492,7 @@ def limited(tmp_path_factory):
     return build(tmp_path_factory.mktemp("limited_video") / "fast", "-march=native", "-DHOLD_ROOM=(atoll(getenv(\"ROOM\")))", "-DFILE_BLOCK=1048576", "-DFILM_BLOCK=2097152")
 
 
-@pytest.mark.parametrize("form,bits,frames", [("444", 10, 2), ("422", 10, 3), ("bgr", 8, 4), ("444", 10, 4), ("v210", 10, 5)])
+@pytest.mark.parametrize("form,bits,frames", [("444", 10, 2), ("422", 10, 3), ("bgr", 8, 4), ("444", 10, 4), ("v210", 10, 5), ("bgr", 8, 1), ("bgr", 16, 1)])
 def test_a_film_of_a_camera_at_any_limit_of_memory(limited, tmp_path, form, bits, frames):
     """What goes by places takes memory of its own, and both sides count it alike: whatever is packed comes back within the same limit, and anything else is refused. The usual paths didn't ask, as there is always
     enough for them. So where a film had too little room and was cut into two blocks for them, they wrote what couldn't be restored. The last two films are longer than one block."""

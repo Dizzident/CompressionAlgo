@@ -3434,6 +3434,8 @@ def test_variations(binary, other_binary):
         assert forge.run(str(binary), 80, 33, limit=30, other=str(other_binary), kind=kind) == []
     # An early version changed words that lie across each other in an order that couldn't be undone, and lost two of these.
     assert forge.run(str(binary), 120, 71, limit=30, other=str(other_binary), kind="calls") == []
+    assert forge.run(str(binary), 60, 72, limit=30, other=str(other_binary), kind="scans") == []
+    assert forge.run(str(binary), 60, 73, limit=30, other=str(other_binary), kind="calibrated") == []
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -4165,3 +4167,67 @@ def test_lengths_that_no_block_has(binary, tmp_path, path, length):
     r = subprocess.run(["bash", "-c", 'ulimit -v 4000000; exec "$0" d "$1" "$2"', binary, tmp_path / "packed", tmp_path / "out"], capture_output=True, timeout=30, text=True,
                        env={**os.environ, "OMP_NUM_THREADS": "1"})
     assert r.returncode == 1 and "not a stream of ours" in r.stderr and not (tmp_path / "out").exists(), r
+
+
+@pytest.mark.parametrize("flags", [("-march=native",), ("-march=x86-64-v3",), ("-march=x86-64-v3", "-DDC_PLAIN", "-ffp-contract=off")], ids=["native", "halves", "plain"])
+def test_compiled_in_two_parts(binary, tmp_path, flags):
+    """The predictor of the last bytes may come from another compiler than the rest (lastbytes.c). The archives have to be the same, byte for byte, and either program restores them."""
+    def compiled(compiler, source, *more):
+        out = tmp_path / f"{compiler}-{source.stem}.o"
+        done = subprocess.run([compiler, "-O2", *flags, *more, "-w", f"-I{FAST}/lib/libsais/include", "-c", str(source), "-o", str(out)], capture_output=True, text=True)
+        assert not done.returncode, done.stderr[-1500:]
+        return str(out)
+
+    rest = [compiled("cc", FAST / "fast.c", "-DAPART", "-fopenmp", "-DLIBSAIS_OPENMP"), compiled("cc", FAST / "lib/libsais/src/libsais.c", "-fopenmp", "-DLIBSAIS_OPENMP")]
+    others = []
+    for compiler in filter(shutil.which, ("cc", "clang")):
+        others.append(tmp_path / f"by-{compiler}")
+        subprocess.run(["cc", "-fopenmp", *rest, compiled(compiler, FAST / "lastbytes.c"), "-o", str(others[-1]), "-lzstd", "-lm"], check=True, capture_output=True)
+    dice = random.Random(5)
+    source = (FAST / "fast.c").read_bytes()
+    program = Path(binary).read_bytes()
+    table = b"".join(struct.pack("<HIBf", k % 700, 1000 + 7 * k, dice.choice(b"abc"), math.sin(k / 50) * 40) for k in range(20_000))
+    rows = "".join(f"{k},{dice.randrange(900)},{k * 3 + 17},{dice.choice(('north', 'south', 'east'))},{dice.random():.3f}\n" for k in range(9_000)).encode()
+    picture = bytes(min(255, max(0, int(128 + 60 * math.sin(x / 40) + 50 * math.cos(y / 25) + dice.randrange(9)))) for y in range(300) for x in range(400))
+    kinds = {"text": source[:400_000], "short text": source[:30_000], "program": program[:500_000], "short program": program[60_000:90_000], "table": table, "rows": rows, "picture": picture, "tiny": source[:700], "all": source[:50_000] + program[:50_000] + table[:50_000]}
+    for name, data in kinds.items():
+        (tmp_path / "in").write_bytes(data)
+        subprocess.run([str(binary), "c", str(tmp_path / "in"), str(tmp_path / "one")], check=True, capture_output=True)
+        for other in others:
+            subprocess.run([str(other), "c", str(tmp_path / "in"), str(tmp_path / "two")], check=True, capture_output=True)
+            assert (tmp_path / "one").read_bytes() == (tmp_path / "two").read_bytes(), f"{name}, {other.name}"
+            subprocess.run([str(other), "d", str(tmp_path / "one"), str(tmp_path / "back")], check=True, capture_output=True)
+            assert (tmp_path / "back").read_bytes() == data, f"{name}, {other.name}"
+
+
+def test_first_rows_that_take_more_than_all(binary, tmp_path):
+    """Trials of a picture take away what the first row of each sample costs, since all of the data has only one. In four rows of 7,936 bytes, the first took more than all four, so the length of what had been written
+    fell below 0, and the next byte went in front of the buffer. The data is made up (forge.py, colors), with all that isn't needed for this set to 0."""
+    data = lzma.decompress(Path(__file__).with_name("long_rows.xz").read_bytes())
+    (tmp_path / "in").write_bytes(data)
+    for threads in (1, 8):
+        assert forge.fault(str(binary), tmp_path / "in", 60, threads=(threads, 1)) == ""
+
+
+def test_no_sum_out_of_range(tmp_path):
+    """Steps between 64-bit words wrap around, and C leaves that open for signed numbers. Floats with both signs, as where -9999 stands for what is missing, have such steps.
+    The search for where rows begin took the plain difference, in three places. Called alone, as few inputs get there."""
+    (tmp_path / "try.c").write_text("""
+#define main engine
+#include "fast.c"
+#undef main
+int main(int argc, char **argv) {
+    int64_t n;
+    uint8_t *const in = slurp(argv[1], &n);
+    NumCfg g = {.w = 8, .c = atoi(argv[2])};
+    const int64_t at = row_start(in, n, g);
+    return at < 0 || at > n;
+}
+""")
+    exe = build(tmp_path / "try", "-march=native", "-O1", "-w", f"-I{FAST}", "-fsanitize=signed-integer-overflow", "-fno-sanitize-recover=all", source=tmp_path / "try.c")
+    g = np.random.default_rng(6)
+    for across in (2, 3, 7):                                 # measurements with one decimal, and a few that are missing
+        x = np.round(np.cumsum(g.normal(0, 0.3, (5000, across)), axis=0) + np.arange(across) * 2 + 20, 1)
+        (tmp_path / "in").write_bytes(np.where(g.random(x.shape) < 0.03, -9999, x).tobytes())
+        done = subprocess.run([exe, tmp_path / "in", str(across)], capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr[-400:]

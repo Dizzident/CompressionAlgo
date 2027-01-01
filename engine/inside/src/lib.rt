@@ -13,8 +13,8 @@
 //! that occur; 19, jumps in machine code that were stored as places; 20, chains of records that hold places of each other; 21, decimals
 //! with only the digits that say something; 22, bytes that a text spells out, and text of 16 bits a character; 25, data that begins within a deflate stream; 26,
 //! pieces that were packed each by itself; 27, films; 28, blocks of bzip2, from the texts in them; 29, data with pictures of black and
-//! white points; 30, pictures of few colors; 31, vectors of length 1 without their last numbers; 32, triangles by the edges that they share; and
-//! 33, numbers in text by rules for their places.
+//! white points; 30, pictures of few colors; 31, vectors of length 1 without their last numbers; 32, triangles by the edges that they share;
+//! 33, numbers in text by rules for their places; and 34, floats that were whole numbers, times a step for each column, less a background.
 //! Data of any other path is refused.
 
 use blocks::{backwards, check_sum, four, join, number, Inside, PROGRAM};
@@ -132,6 +132,7 @@ pub enum Kind {
     Vectored,
     Cornered,
     Counted,
+    Scaled,
     Refused,
 }
 
@@ -198,7 +199,7 @@ fn kind(path: u64, holder: u32, depth: u32) -> Kind
         Kind::Told
     } else if path == 24 && depth < 2 && holder % 256 < 128 && holder < 512 {
         Kind::Cosined
-    } else if path == 27 && depth < 2 && holder % 256 < 128 && holder < 512 {
+    } else if path == 27 && depth < 3 && holder % 256 < 128 && holder < 512 {
         Kind::Filmed
     } else if path == 28 && depth < 2 {
         Kind::Blocked
@@ -212,6 +213,8 @@ fn kind(path: u64, holder: u32, depth: u32) -> Kind
         Kind::Cornered
     } else if path == 33 && depth < 2 {
         Kind::Counted
+    } else if path == 34 && depth < 2 {
+        Kind::Scaled
     } else {
         Kind::Refused
     }
@@ -587,6 +590,34 @@ fn united(r: &[u8], at: usize, n: u64, room: u64, jobs: usize, left: u32, holder
     let (d, e) = held(r, j, m, room - m, jobs, left, holder, 2)?;
     let x = units::give(&d, &cols, len as usize, head as usize, n as usize)?;
     join(out, &x);
+    Some(e)
+}
+
+/// Floats that were whole numbers, times a step for each column, and less a background that changes slowly. Other paths packed the steps
+/// and the background, the whole numbers, how much each float misses what these give, and the bytes around the floats.
+fn scaled(r: &[u8], at: usize, n: u64, room: u64, jobs: usize, left: u32, holder: u32, out: &mut Vec<u8>) -> Option<usize>
+    requires start { at ≤ length r.now }
+    requires small { n ≤ 1073741824 }
+    ensures given { (e : ℕ) → result ≡ Some e → specs.Gave (specs.scaled (specs.body left holder 2) room n (drop at r.now)) r.now e out.old out.new }
+    ensures refused { result ≡ None → specs.scaled (specs.body left holder 2) room n (drop at r.now) ≡ None }
+    total_if { 2 ≤ jobs → 2 < this-call.lock_limit }
+{
+    let (h, i) = numbers(r, at, 11);
+    let f = calibrated::begin(&h, n)?;
+    let missed = if f.c.wide { 2 * f.count } else { f.count };
+    let rest = n - 4 * f.count;
+    let all = f.notes + 2 * f.count + missed + rest;
+    if all > room {
+        return None;
+    }
+    let (a, j) = held(r, i, f.notes, room - all, jobs, left, holder, 2)?;
+    let (k, l) = held(r, j, 2 * f.count, room - all, jobs, left, holder, 2)?;
+    let (o, m) = held(r, l, missed, room - all, jobs, left, holder, 2)?;
+    let (d, e) = held(r, m, rest, room - all, jobs, left, holder, 2)?;
+    let x = calibrated::floats(&f.c, f.count as usize, f.many as usize, &a, &k, &o)?;
+    join(out, &d[..f.head as usize]);
+    join(out, &x);
+    join(out, &d[f.head as usize..]);
     Some(e)
 }
 
@@ -1568,6 +1599,7 @@ fn body(r: &[u8], at: usize, n: u64, room: u64, jobs: usize, left: u32, holder: 
         Kind::Vectored => vectored(r, i, n, room, jobs, left - 1, holder, depth, out),
         Kind::Cornered => cornered(r, i, n, room, jobs, left - 1, holder, depth, out),
         Kind::Counted => counted(r, i, n, room, jobs, left - 1, holder, depth, out),
+        Kind::Scaled => scaled(r, i, n, room, jobs, left - 1, holder, out),
         Kind::Refused => None,
     }
 }

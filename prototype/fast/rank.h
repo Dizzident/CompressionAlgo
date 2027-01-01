@@ -22,6 +22,7 @@ typedef struct {
     int64_t m;                // how many values occur
     uint64_t *v;              // them, in order, as keys
     int colors;               // 1 if they needn't be near each other as numbers
+    int torn;                 // 1 if all that they gain is the sign: as numbers from 0 on, neighbors of which one is negative are as far apart as can be
 } Ranks;
 
 static inline uint64_t rk_load(const uint8_t *p, int w, int swap) {
@@ -87,12 +88,35 @@ static int rk_steps(const uint64_t *key, const int32_t *rank, int n, double *nea
     *any = s / c;
     return *any - least >= RK_SMOOTH;
 }
+// Words of two bytes with a sign, around 0: -1 and 0 are neighbors, but 65535 and 0 aren't, which is what a path for pictures sees. That only matters where many are torn apart so.
+#define RK_TORN 64            // one pair in so many
+#define RK_TORN_NEAR 8.0      // bits apart, in the right order
+static int rk_torn(const uint64_t *key, int n, double *near, double *any) {
+    double least = 1e9;
+    int torn = 0, pairs = 1;
+    for (int lag = 1; lag <= RK_LAGS; lag++) {
+        double a = 0;
+        int c = 0, apart = 0;
+        for (int i = 0; i + RK_RUN <= n; i += RK_RUN) for (int j = lag; j < RK_RUN; j += 8, c++) {
+            const uint64_t x = key[i + j], y = key[i + j - lag];
+            a += rk_lg(rk_far(x, y)); apart += rk_far(x, y) < 1 << 13 && rk_far(x ^ 0x8000, y ^ 0x8000) > 1 << 15;
+        }
+        if (a / c < least - 0.05) { least = a / c; torn = apart; pairs = c; }
+    }
+    if (least > RK_TORN_NEAR || torn * RK_TORN < pairs) return 0;
+    double s = 0;
+    int c = 0;
+    for (int i = 0; i < n; i += 8, c++) s += rk_lg(rk_far(key[i], key[(i * 1237ll + 4099) % n]));
+    *near = least; *any = s / c;
+    return *any - least >= RK_SMOOTH;
+}
 static inline uint32_t rk_hash(uint64_t x, int bits) { return (uint32_t)((x ^ x >> 29) * 0x9E3779B97F4A7C15ull >> (64 - bits)); }
 
 // Is it likely that ranks pay, for words of w bytes from a place on? *cost is about what a byte takes then, in bits.
 typedef struct { uint64_t k; int32_t i; } RkOne;
 static int rk_one(const void *a, const void *b) { const uint64_t x = ((const RkOne *)a)->k, y = ((const RkOne *)b)->k; return (x > y) - (x < y); }
-static int rk_look(const uint8_t *in, int64_t n, int w, int skip, int *swap, int *order, double *cost) {
+// *torn: -1 if words that are torn apart only by their sign don't count, else whether they are what seems best
+static int rk_look(const uint8_t *in, int64_t n, int w, int skip, int *swap, int *order, double *cost, int *torn) {
     enum { N = RK_RUNS * RK_RUN, H = 14 };
     const int64_t words = (n - skip) / w;
     if (words < 2048) return 0;
@@ -143,10 +167,12 @@ static int rk_look(const uint8_t *in, int64_t n, int w, int skip, int *swap, int
                 rank[i] = o == 0 ? base[i] : base[i] < low ? base[i] + D - low : o == 1 ? base[i] - low : D - 1 - base[i];
             }
             double near, wide, any;
-            if (!rk_steps(k, rank, count, &near, &wide, &any)) continue;
+            const int ranks = rk_steps(k, rank, count, &near, &wide, &any);
+            if (!ranks && (w != 2 || o != 1 || *torn < 0 || !rk_torn(k, count, &near, &any))) continue;
             const double c = (near + 1.5) / w;
             if (c >= *cost) continue;
             *cost = c; *swap = sw; *order = o;
+            if (*torn >= 0) *torn = !ranks;
             found = 1;
         }
     }
@@ -171,7 +197,7 @@ static int rk_pairs(const uint64_t *v, int64_t m, int w, int order) {
 }
 // The data as ranks, for words of w bytes from a place on: *size bytes, one each if at most 256 values occur, else two. NULL if they don't pay.
 // *cost is about what they and the list of values take, in bits.
-static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap, int order, int colors, Ranks *R, int64_t *size, double *cost) {
+static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap, int order, int colors, int sign, Ranks *R, int64_t *size, double *cost) {
     const int64_t W = (n - skip) / w, blocks = (W + RK_BLOCK - 1) / RK_BLOCK;
     const uint8_t *const p = in + skip;
     // All values that occur, each with the first and last block that has it.
@@ -179,6 +205,7 @@ static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap,
     int32_t *slot = malloc(sizeof *slot << RK_HASH), *id = malloc(sizeof *id * W), *first = malloc(sizeof *first * RK_MOST), *last = malloc(sizeof *last * RK_MOST);
     int32_t *own = calloc(blocks + 1, sizeof *own), *to = NULL;
     uint8_t *t = NULL;
+    int torn = 0;
     int64_t D = 0, i;
     memset(slot, -1, sizeof *slot << RK_HASH);
     for (i = 0; i < W; i++) {
@@ -235,10 +262,11 @@ static uint8_t *rk_take(const uint8_t *in, int64_t n, int w, int skip, int swap,
         double near = 0, wide = 0, any, list = 0;
         const int ok = colors || rk_steps(key, rank, runs * RK_RUN, &near, &wide, &any);
         for (int64_t k = 1; k < m; k++) list += 1 + rk_lg(v[k] - v[k - 1] - 1);
-        if (colors ? m < 12 || m * 16 > words : !ok || (wide - near) * (double)words * RK_LIST < list || rk_pairs(v, m, w, order)) { free(v); goto done; }
+        if (sign == 2 && !colors && w == 2 && order == 1 && (!ok || (wide - near) * (double)words * RK_LIST < list)) torn = rk_torn(key, runs * RK_RUN, &near, &any);
+        if (colors ? m < 12 || m * 16 > words : !torn && (!ok || (wide - near) * (double)words * RK_LIST < list || rk_pairs(v, m, w, order))) { free(v); goto done; }
         *cost = (near + 1.5) * (double)words + list + 8.0 * (double)(n - words * w);
     }
-    *R = (Ranks){w, swap, order, skip + a * w, z - a, m, v, colors};
+    *R = (Ranks){w, swap, order, skip + a * w, z - a, m, v, colors, torn};
     *size = (z - a) * (m > 256 ? 2 : 1);
     t = malloc(*size + 32);
     if (m > 256) for (i = a; i < z; i++) { const uint16_t k = (uint16_t)to[id[i]]; memcpy(t + 2 * (i - a), &k, 2); }
@@ -247,19 +275,21 @@ done:
     free(val); free(slot); free(id); free(first); free(last); free(own); free(to);
     return t;
 }
+// *sign: 0 if words that are torn apart only by their sign aren't to be taken: then it becomes 1 if they seem best, and 3 if they have their high byte first. 1 if they aren't asked about, and 2 if they may be taken.
 // If ranks look worthwhile, gives the data in them. *bits is about what they take. The widest numbers for which it does are the right ones: their
 // halves may have gaps too.
-static uint8_t *rk_find(const uint8_t *in, int64_t n, Ranks *R, int64_t *size, double *bits) {
+static uint8_t *rk_find(const uint8_t *in, int64_t n, Ranks *R, int64_t *size, double *bits, int *sign) {
     if (n < 1 << 13) return NULL;
     uint8_t *best = NULL;
     for (int w = 2; w <= 8; w *= 2) {
         double look = 1e9, cost = 0;
-        int skip = -1, swap = 0, order = 0;
-        for (int s = 0; s < w; s++) if (rk_look(in, n, w, s, &swap, &order, &look)) skip = s;
+        int skip = -1, swap = 0, order = 0, torn = w > 2 || *sign == 1 ? -1 : 0;
+        for (int s = 0; s < w; s++) if (rk_look(in, n, w, s, &swap, &order, &look, &torn)) skip = s;
         if (skip < 0) continue;
+        if (torn > 0 && !*sign) { *sign = 1 + 2 * swap; continue; }
         Ranks r;
         int64_t m;
-        uint8_t *const t = rk_take(in, n, w, skip, swap, order, 0, &r, &m, &cost);
+        uint8_t *const t = rk_take(in, n, w, skip, swap, order, 0, *sign, &r, &m, &cost);
         if (!t) continue;
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "ranks: %d bytes from %d%s, order %d: %lld values, about %.0f bytes\n", w, skip, swap ? ", high byte first" : "", order, (long long)r.m, cost / 8);
         if (best) { free(best); free(R->v); }
@@ -308,7 +338,7 @@ static uint8_t *rk_colors(const uint8_t *in, int64_t n, Ranks *R, int64_t *size,
         if (d[best] * 2 > COUNT || share > RK_PHASE || share >= least) continue;
         least = share; width = w; skip = best;
     }
-    return width ? rk_take(in, n, width, skip, 0, 0, 1, R, size, bits) : NULL;
+    return width ? rk_take(in, n, width, skip, 0, 0, 1, 0, R, size, bits) : NULL;
 }
 
 // The order of colors. A name says nothing about which colors are alike, but the picture does: what lies side by side in it mostly is. So the colors are

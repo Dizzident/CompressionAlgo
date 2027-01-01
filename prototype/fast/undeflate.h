@@ -627,10 +627,9 @@ static void df_sweep(DfPred *P, int64_t p) {
         v32h v, age;
         memcpy(&v, &P->sets[i], 64);
         age = (uint16_t)p - v;                          // of the places; the tags are kept or cleared by them
-        const v32h by = {8, 9, 10, 11, 12, 13, 14, 15, 32, 33, 34, 35, 36, 37, 38, 39, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39};
         const v32h zero = {0};
         v32h old = (v32h)(age > DF_WIN);
-        v &= ~__builtin_shuffle(old, zero, by);
+        v &= ~__builtin_shufflevector(old, zero, 8, 9, 10, 11, 12, 13, 14, 15, 32, 33, 34, 35, 36, 37, 38, 39, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39);
         memcpy(&P->sets[i], &v, 64);
     }
 #endif

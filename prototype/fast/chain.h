@@ -64,11 +64,13 @@ static int64_t ch_find(const uint8_t *in, int64_t n, ChLayout *best, int64_t **a
 
 static inline int ch_text(int b) { return b >= 32 && b < 127; }
 
+#define CH_WINS 0.93                                     // times the guess: what this has to stay below
+enum { CH_LONGEST = 4000 };                           // the bytes of a record
 // Where the strings of a record begin, or 0 if it is not built like the others. Positions count the
 // bytes that its kind lacks; v is the record with those put in as zeros.
 static int ch_parse(const ChGram *g, const uint8_t *r, int64_t total, uint8_t *v, int *pos, int *endp) {
     const int h = g->l.p + g->l.w, d = g->skip[r[0]];
-    if (total > 4000) return 0;
+    if (total > CH_LONGEST) return 0;
     memcpy(v, r, h); memset(v + h, 0, d); memcpy(v + h + d, r + h, total - h);
     total += d;
     int c = h;
@@ -396,6 +398,7 @@ static int ch_key(const ChTable *t, const ChGram *g, int64_t m, uint8_t *with) {
     return key;
 }
 
+static __thread int64_t ch_most = INT64_MAX;             // the packer gives up on the columns once they take more, since that has lost then
 // Codes the columns of a pass: first those that strings need, then the others, and of those the key first.
 static void ch_pass(ChTable *t, const ChGram *g, ChPredictor *M, Coder *c, int pass, const uint8_t *end8, int lag, int64_t m) {
     const uint8_t *left = NULL;
@@ -412,6 +415,7 @@ static void ch_pass(ChTable *t, const ChGram *g, ChPredictor *M, Coder *c, int p
         const int j = s ? s - 1 : key;                // the key, then all but it
         if (j < 0 || s && j == key || ch_early(t, g, j) == pass) continue;
         for (int k = 0; k < ch_wide(t->c[j].type); k++) {
+            if (!c->dec && c->o > ch_most) return;
             int by = 0;
             if (key >= 0 && s) for (int b = 7; b >= 0; b--) by = by << 1 | code(c, with[j * 4 + k] >> b & 1, 2048);
             if (by > t->nc || by && ch_wide(t->c[by - 1].type) != 1) by = 0;
@@ -431,13 +435,25 @@ static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int
             int best[FEW] = {0}, nb = 0;
             float rate[FEW], top = -1;
             *lagp = 0;
-            for (int round = 0; round < 2; round++)
+            int32_t *const place = got(malloc(sizeof *place * (size_t)t->nc * 2050));        // of each column, the places looked at where a row differs from the one before, the last ones first
+            int many[CH_COLS];
+            for (int round = 0; round < 2; round++) {
+                const int64_t step = 1 + m / (round ? 2048 : 256);
+                for (int j = 0; j < t->nc; j++) {
+                    many[j] = 0;
+                    if (t->c[j].type == CH_RAW || t->c[j].type == CH_DICT) for (int64_t i = m - 1; i > 0; i -= step) if (t->x[j][i] != t->x[j][i - 1]) place[j * 2050 + many[j]++] = (int32_t)i;
+                }
                 for (int q = 0, lag; q < (round ? nb : 1022); q++) {
                     lag = round ? best[q] : q + 2;
                     if (lag >= m / 4) break;
                     int64_t s = 0, all = 0;
-                    for (int j = 0; j < t->nc; j++) if (t->c[j].type == CH_RAW || t->c[j].type == CH_DICT)
-                        for (int64_t i = lag; i < m; i += 1 + m / (round ? 2048 : 256)) if (t->x[j][i] != t->x[j][i - 1]) { all++; s += t->x[j][i] == t->x[j][i - lag]; }
+                    for (int j = 0; j < t->nc; j++) {
+                        const int32_t *const at = place + j * 2050;
+                        const uint8_t *const x = t->x[j];
+                        int k = 0;
+                        for (; k < many[j] && at[k] >= lag; k++) s += x[at[k]] == x[at[k] - lag];
+                        all += k;
+                    }
                     const float v = (float)s / (float)(all + 1);
                     if (round) { if (v > top + 0.05f * (1 - top) || !*lagp) { top = v; *lagp = lag; } continue; }
                     int p = nb < FEW ? nb++ : FEW;
@@ -445,6 +461,8 @@ static void ch_columns(ChTable *t, const ChGram *g, Coder *c, uint8_t *end8, int
                     for (; p > 0 && rate[p - 1] < v; p--) { rate[p] = rate[p - 1]; best[p] = best[p - 1]; }
                     rate[p] = v; best[p] = lag;
                 }
+            }
+            free(place);
         }
         if (pass) for (int b = 9, v = *lagp, w = 0; b >= 0; b--) { w = w << 1 | code(c, v >> b & 1, 2048); if (!b) *lagp = w; }
         ch_pass(t, g, M, c, pass, end8, *lagp, m);
@@ -467,12 +485,15 @@ static uint8_t *ch_unblob(Rd *r, int64_t *n, int64_t most) {
     return p;
 }
 
-static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
+// Returns 0 if the data isn't built so, or if this takes more than it may: a little less than *guess, which is about what the bwt path makes of the data
+static int ch_encode(const uint8_t *in, int64_t n, Buf *out, double *guess) {
     ChGram g;
     memset(&g, 0, sizeof g);
     int64_t *at, nr = n < 16384 ? 0 : ch_find(in, n, &g.l, &at);
     if (!nr) return 0;
-    if (!ch_learn(in, at, nr, &g)) {
+    int64_t may = 0;                                  // the bytes of records that aren't too long, and there have to be enough of them, see below. In text, a chance layout had records of 8 KB, and it
+    for (int64_t i = 0; i < nr; i++) { const int64_t t = at[i + 1] - at[i]; may += t <= CH_LONGEST ? t : 0; }       // took a fifth of all the work to learn what none of them was built like
+    if (may * 10 < n * 9 || !ch_learn(in, at, nr, &g)) {
         if (SWITCH("FAST_DEBUG")) fprintf(stderr, "chain: layout %d %d %d %d, %lld records, no fields\n", g.l.p, g.l.w, g.l.be, g.l.a, (long long)nr);
         free(at);
         return 0;
@@ -500,7 +521,11 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
     }
     int ok = fit * 10 >= n * 9 && m >= 256;
     const int64_t start = out->n;
+    int64_t most = 0;
     if (ok) {
+        const int64_t h = n / 2 < 1 << 16 ? n / 2 : 1 << 16;
+        *guess = (double)(bwt_proxy(in, h, READ_BYTES, 1, 0, 0) + bwt_proxy(in + n - h, h, READ_BYTES, 1, 0, 0)) / 2048 * n / (2 * h);
+        most = (int64_t)(*guess * CH_WINS) + 1;
         ChTable *t = got(calloc(1, sizeof *t));
         ChSpan *sp = malloc(sizeof *sp * m);
         uint8_t *ix = malloc(m);
@@ -513,11 +538,13 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
                 ChCol *q = &t->c[t->nc];
                 *q = (ChCol){.field = (int8_t)f, .off = (uint8_t)o};
                 int len = 0, words = 0;
-                for (int L = str ? 1 : 2; str ? L == 1 : o + L <= cnt; L++) {
-                    for (int64_t i = 0; i < m; i++) { const uint8_t *p = V + vat[i] + (f < 0 ? 0 : pos[i * g.nf + f]) + o; sp[i] = (ChSpan){p, str ? 1 + *p : L}; }
+                for (int64_t i = 0; i < m; i++) { const uint8_t *p = V + vat[i] + (f < 0 ? 0 : pos[i * g.nf + f]) + o; sp[i] = (ChSpan){p, str ? 1 + *p : 2}; }
+                if (str) words = ch_index(sp, m, ix, t->words[t->nc]);
+                // The longest run with few values. Longer ones never have fewer, so the steps may double, and then halve
+                else for (int L = 2, bad = cnt - o + 1; L < bad; L = bad > cnt - o && 2 * len < bad ? 2 * len : (len + bad) / 2) {
+                    for (int64_t i = 0; i < m; i++) sp[i].n = L;
                     const int k = ch_index(sp, m, ix, t->words[t->nc]);
-                    if (!k) break;
-                    len = L; words = k;
+                    if (k) { len = L; words = k; if (len + 1 == bad) break; } else { bad = L; if (!len || len + 1 == bad) break; }
                 }
                 if (words) {
                     // (a longer run that failed has spoilt the words)
@@ -596,14 +623,18 @@ static int ch_encode(const uint8_t *in, int64_t n, Buf *out) {
             put(&other, in + at[nr], n - at[nr]);
             int64_t held = 0;
             ch_blob(words.p, words.n, &held, out); ch_blob(strs.p, strs.n, &held, out); ch_blob(other.p, other.n, &held, out);
+            ok = out->n - start <= most;
             Coder c;
             coder_init_enc(&c, m * t->nc * 5);
             int lag = 0;
             for (int64_t i = 0; i < m; i++) ix[i] = (uint8_t)(E[i] & 7);
-            ch_columns(t, &g, &c, ix, m, &lag);
+            ch_most = most - (out->n - start);
+            if (ok) ch_columns(t, &g, &c, ix, m, &lag);
+            ch_most = INT64_MAX;
             const int64_t size = coder_finish(&c);
             if (SWITCH("FAST_DEBUG")) fprintf(stderr, "chain: %lld records, %d columns; words %lld, strings %lld, others %lld raw; head %lld, columns %lld, lag %d\n", (long long)m, t->nc, (long long)words.n, (long long)strs.n, (long long)other.n, (long long)(out->n - start), (long long)size, lag);
             put_u64(out, size); put(out, c.out, size);
+            ok = ok && out->n - start <= most;
             free(c.out); free(words.p); free(other.p);
         }
         ch_free(t); free(sp); free(ix); free(strs.p);

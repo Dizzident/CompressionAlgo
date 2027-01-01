@@ -1,0 +1,243 @@
+-- What a packer writes for floats, and that they come back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Format use when
+from Rattle.calibrated.specs use Good, above, across, cells, floats, four, mark, missed, next_x, next_y, put, size, sums, two, value
+from Rattle.calibrated.types use Calib
+from Rattle.ranks.specs use little, little-length
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop, drop_left, get_or, length, length-append, length-drop, length-take, take, take-append-drop, take_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the packer tries for a float: the bytes of its whole number, and those that say how much it misses.
+pub record Try : Type 0 where
+  pub low : ℕ
+  pub high : ℕ
+  pub miss : ℕ
+  pub more : ℕ
+
+pub record Sent : Type 0 where
+  pub ks : List ℕ
+  pub os : List ℕ
+  pub far : List ℕ
+  pub kept : ℕ
+
+abbrev pub whole_of : Try → List ℕ
+whole_of t = [ t.low % 256, t.high % 256 ]
+
+abbrev pub miss_of : Bool → Try → List ℕ
+miss_of wide t = cond wide [ t.miss % 256, t.more % 256 ] [ t.miss % 256 ]
+
+abbrev pub mark_of : Bool → List ℕ
+mark_of wide = cond wide [ 255, 127 ] [ 127 ]
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (b ∷ m) = false
+same (a ∷ l) [] = false
+same (a ∷ l) (b ∷ m) = eqb a b && same l m
+
+-- Does what it tries give the four bytes b? If not, or if it looks like the mark, they are sent as they are.
+abbrev pub given_by : Calib → List ℕ → List ℕ → ℕ → ℕ → Try → List ℕ
+given_by c l g x y t = put c.swap (value c (four l (4 * x)) g x y (two (whole_of t)) (missed c (miss_of c.wide t)))
+
+pub hits : Calib → List ℕ → List ℕ → ℕ → ℕ → Try → List ℕ → Bool
+hits c l g x y t b = not (eqb (missed c (miss_of c.wide t)) (mark c)) && same (given_by c l g x y t) b
+
+abbrev pub with_one : Calib → Bool → Try → List ℕ → Sent → Sent
+with_one c hit t b s =
+    record { ks = whole_of t ++ s.ks; os = cond hit (miss_of c.wide t) (mark_of c.wide) ++ s.os; far = cond hit s.far (b ++ s.far); kept = cond hit s.kept (suc s.kept) }
+
+-- The floats d from column x of row y on, of which the first is float i. l begins with the steps, and g are the knots.
+abbrev pub sends : Calib → List ℕ → List ℕ → (ℕ → Try) → ℕ → ℕ → ℕ → ℕ → List ℕ → Sent
+sends c l g try zero i x y d = record { ks = []; os = []; far = []; kept = 0 }
+sends c l g try (suc left) i x y d =
+    with_one c (hits c l g x y (try i) (take 4 d)) (try i) (take 4 d) (sends c l g try left (i + 1) (next_x c x) (next_y c x y) (drop 4 d))
+
+pub sent : Calib → ℕ → ℕ → List ℕ → (ℕ → Try) → List ℕ → Sent
+sent c count many front try d = sends c front (sums front (4 * c.w) (across c) many []) try count 0 0 0 d
+
+-- ---- that they come back
+
+and-true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+and-true true b e = (refl, e)
+and-true false b e = absurd (cc e)
+
+not-true : (a : Bool) → not a ≡ true → a ≡ false
+not-true true e = absurd (cc e)
+not-true false e = refl
+
+same-is : (l m : List ℕ) → same l m ≡ true → l ≡ m
+same-is [] [] e = refl
+same-is [] (b ∷ m) e = absurd (cc e)
+same-is (a ∷ l) [] e = absurd (cc e)
+same-is (a ∷ l) (b ∷ m) e =
+    let p = and-true (eqb a b) (same l m) e in
+    ap (λ a. a ∷ l) ((eqb-eq-true_iff a b).0 p.0) ∙ ap (λ l. b ∷ l) (same-is l m p.1)
+
+-- What stands in front of a list doesn't change with what is behind it.
+front-or : (l r : List ℕ) (i z : ℕ) → i < length l → get_or (l ++ r) i z ≡ get_or l i z
+front-or [] r i z lt = absurd (omega lt)
+front-or (a ∷ l) r zero z lt = refl
+front-or (a ∷ l) r (suc i) z lt = front-or l r i z (omega lt)
+
+four-front : (l r : List ℕ) (i : ℕ) → i + 4 ≤ length l → four (l ++ r) i ≡ four l i
+four-front l r i le =
+    ap (λ a. a % 256 + get_or (l ++ r) (i + 1) 0 % 256 * 256 + get_or (l ++ r) (i + 2) 0 % 256 * 65536 + get_or (l ++ r) (i + 3) 0 % 256 * 16777216) (front-or l r i 0 (omega le))
+      ∙ ap (λ a. get_or l i 0 % 256 + a % 256 * 256 + get_or (l ++ r) (i + 2) 0 % 256 * 65536 + get_or (l ++ r) (i + 3) 0 % 256 * 16777216) (front-or l r (i + 1) 0 (omega le))
+      ∙ ap (λ a. get_or l i 0 % 256 + get_or l (i + 1) 0 % 256 * 256 + a % 256 * 65536 + get_or (l ++ r) (i + 3) 0 % 256 * 16777216) (front-or l r (i + 2) 0 (omega le))
+      ∙ ap (λ a. get_or l i 0 % 256 + get_or l (i + 1) 0 % 256 * 256 + get_or l (i + 2) 0 % 256 * 65536 + a % 256 * 16777216) (front-or l r (i + 3) 0 (omega le))
+
+sums-front : (l r : List ℕ) (at over left : ℕ) (all : List ℕ) → at + 4 * (length all + left) ≤ length l → sums (l ++ r) at over left all ≡ sums l at over left all
+sums-front l r at over zero all le = refl
+sums-front l r at over (suc left) all le =
+    ap (λ v. sums (l ++ r) at over left (all ++ [ (v + above over all) % 4294967296 ])) (four-front l r (at + 4 * length all) (omega le))
+      ∙ sums-front l r at over left (all ++ [ (four l (at + 4 * length all) + above over all) % 4294967296 ])
+          (omega (le, length-append all [ (four l (at + 4 * length all) + above over all) % 4294967296 ]))
+
+missed-front : (c : Calib) (t : Try) (r : List ℕ) → missed c (miss_of c.wide t ++ r) ≡ missed c (miss_of c.wide t)
+missed-front c t r = go c.wide
+  where
+    from_bytes : Bool → List ℕ → ℕ
+    from_bytes wide l =
+        cond wide (cond (leb 32768 (two l)) (two l + (18446744073709551616 - 2 * 32768)) (two l))
+          (cond (leb 128 (get_or l 0 0 % 256)) (get_or l 0 0 % 256 + (18446744073709551616 - 2 * 128)) (get_or l 0 0 % 256))
+    go : (wide : Bool) → from_bytes wide (miss_of wide t ++ r) ≡ from_bytes wide (miss_of wide t)
+    go true = refl
+    go false = refl
+
+marked : (c : Calib) (r : List ℕ) → missed c (mark_of c.wide ++ r) ≡ mark c
+marked c r = go c.wide
+  where
+    from_bytes : Bool → List ℕ → ℕ
+    from_bytes wide l =
+        cond wide (cond (leb 32768 (two l)) (two l + (18446744073709551616 - 2 * 32768)) (two l))
+          (cond (leb 128 (get_or l 0 0 % 256)) (get_or l 0 0 % 256 + (18446744073709551616 - 2 * 128)) (get_or l 0 0 % 256))
+    go : (wide : Bool) → from_bytes wide (mark_of wide ++ r) ≡ cond wide 32767 127
+    go true = refl
+    go false = refl
+
+behind-miss : (c : Calib) (t : Try) (r : List ℕ) → drop (size c) (miss_of c.wide t ++ r) ≡ r
+behind-miss c t r = go c.wide
+  where
+    go : (wide : Bool) → drop (cond wide 2 1) (miss_of wide t ++ r) ≡ r
+    go true = refl
+    go false = refl
+
+behind-mark : (c : Calib) (r : List ℕ) → drop (size c) (mark_of c.wide ++ r) ≡ r
+behind-mark c r = go c.wide
+  where
+    go : (wide : Bool) → drop (cond wide 2 1) (mark_of wide ++ r) ≡ r
+    go true = refl
+    go false = refl
+
+next-within : (c : Calib) (x : ℕ) → 1 ≤ c.w → next_x c x < c.w
+next-within c x some = go (leb c.w (x + 1)) refl
+  where
+    go : (b : Bool) → leb c.w (x + 1) ≡ b → cond b 0 (x + 1) < c.w
+    go true e = omega some
+    go false e = omega ((leb-eq-false_iff c.w (x + 1)).0 e)
+
+-- One float, which comes back whether what the packer tries gives it or not.
+one-hit : (c : Calib) (l front g : List ℕ) (left x y : ℕ) (t : Try) (b d ks os far out : List ℕ) → four l (4 * x) ≡ four front (4 * x) → hits c front g x y t b ≡ true →
+    cells c l g (suc left) x y far (whole_of t ++ ks) (miss_of c.wide t ++ os) out ≡ cells c l g left (next_x c x) (next_y c x y) far ks os (out ++ b)
+unfolding hits
+one-hit c l front g left x y t b d ks os far out step hit =
+    let p = and-true (not (eqb (missed c (miss_of c.wide t)) (mark c))) (same (given_by c front g x y t) b) hit in
+    let miss = missed-front c t os in
+    let other : eqb (missed c (miss_of c.wide t ++ os)) (mark c) ≡ false = ap (λ m. eqb m (mark c)) miss ∙ not-true (eqb (missed c (miss_of c.wide t)) (mark c)) p.0 in
+    let A = when (leb 4 (length far)) (cells c l g left (next_x c x) (next_y c x y) (drop 4 far) (drop 2 (whole_of t ++ ks)) (drop (size c) (miss_of c.wide t ++ os)) (out ++ take 4 far)) in
+    let got : put c.swap (value c (four l (4 * x)) g x y (two (whole_of t)) (missed c (miss_of c.wide t ++ os))) ≡ b =
+          ap (λ m. put c.swap (value c (four l (4 * x)) g x y (two (whole_of t)) m)) miss
+            ∙ ap (λ s. put c.swap (value c s g x y (two (whole_of t)) (missed c (miss_of c.wide t)))) step ∙ same-is _ b p.1 in
+    ap (λ e. cond e A (cells c l g left (next_x c x) (next_y c x y) far ks (drop (size c) (miss_of c.wide t ++ os)) (out ++ put c.swap (value c (four l (4 * x)) g x y (two (whole_of t)) (missed c (miss_of c.wide t ++ os))))))
+        other
+      ∙ ap (λ os'. cells c l g left (next_x c x) (next_y c x y) far ks os' (out ++ put c.swap (value c (four l (4 * x)) g x y (two (whole_of t)) (missed c (miss_of c.wide t ++ os))))) (behind-miss c t os)
+      ∙ ap (λ b. cells c l g left (next_x c x) (next_y c x y) far ks os (out ++ b)) got
+
+front-gone : (b r : List ℕ) → length b ≡ 4 → (drop 4 (b ++ r) ≡ r) × (take 4 (b ++ r) ≡ b) × (leb 4 (length (b ++ r)) ≡ true)
+front-gone b r four_long =
+    (subst (λ n. drop n (b ++ r) ≡ r) four_long (drop_left b r),
+     subst (λ n. take n (b ++ r) ≡ b) four_long (take_left b r),
+     (leb-eq-true_iff 4 (length (b ++ r))).1 (omega (length-append b r, four_long)))
+
+one-miss : (c : Calib) (l g : List ℕ) (left x y : ℕ) (t : Try) (b ks os far out : List ℕ) → length b ≡ 4 →
+    cells c l g (suc left) x y (b ++ far) (whole_of t ++ ks) (mark_of c.wide ++ os) out ≡ cells c l g left (next_x c x) (next_y c x y) far ks os (out ++ b)
+one-miss c l g left x y t b ks os far out four_long =
+    let it : eqb (missed c (mark_of c.wide ++ os)) (mark c) ≡ true = (eqb-eq-true_iff _ _).1 (marked c os) in
+    let p = front-gone b far four_long in
+    let to : List ℕ → List ℕ → List ℕ → Option (List ℕ) = λ f o n. cells c l g left (next_x c x) (next_y c x y) f ks o (out ++ n) in
+    let os' = drop (size c) (mark_of c.wide ++ os) in
+    let B = cells c l g left (next_x c x) (next_y c x y) (b ++ far) ks os' (out ++ put c.swap (value c (four l (4 * x)) g x y (two (whole_of t)) (missed c (mark_of c.wide ++ os)))) in
+    ap (λ e. cond e (when (leb 4 (length (b ++ far))) (to (drop 4 (b ++ far)) os' (take 4 (b ++ far)))) B) it
+      ∙ ap (λ e. when e (to (drop 4 (b ++ far)) os' (take 4 (b ++ far)))) p.2
+      ∙ ap (λ f. to f os' (take 4 (b ++ far))) p.0 ∙ ap (λ o. to far o (take 4 (b ++ far))) (behind-mark c os) ∙ ap (to far os) p.1
+
+cells-back : (c : Calib) (l front g : List ℕ) (try : ℕ → Try) → 1 ≤ c.w → ((x : ℕ) → x < c.w → four l (4 * x) ≡ four front (4 * x)) →
+    (left i x y : ℕ) (d out : List ℕ) → x < c.w → length d ≡ 4 * left →
+    cells c l g left x y (sends c front g try left i x y d).far (sends c front g try left i x y d).ks (sends c front g try left i x y d).os out ≡ Some (out ++ d)
+cells-back c l front g try some steps zero i x y [] out lt is = ap Some (sym (append-nil out))
+cells-back c l front g try some steps zero i x y (b ∷ d) out lt is = absurd (omega is)
+cells-back c l front g try some steps (suc left) i x y d out lt is =
+    let later = sends c front g try left (i + 1) (next_x c x) (next_y c x y) (drop 4 d) in
+    let rest : cells c l g left (next_x c x) (next_y c x y) later.far later.ks later.os (out ++ take 4 d) ≡ Some (out ++ d) =
+          cells-back c l front g try some steps left (i + 1) (next_x c x) (next_y c x y) (drop 4 d) (out ++ take 4 d) (next-within c x some) (omega (length-drop 4 d, is))
+            ∙ ap Some (append_assoc out (take 4 d) (drop 4 d) ∙ ap (λ m. out ++ m) (take-append-drop 4 d)) in
+    go (hits c front g x y (try i) (take 4 d)) refl rest
+  where
+    s : Sent
+    s = sends c front g try left (i + 1) (next_x c x) (next_y c x y) (drop 4 d)
+    size-b : length (take 4 d) ≡ 4
+    size-b = omega (length-take 4 d, is)
+    go : (hit : Bool) → hits c front g x y (try i) (take 4 d) ≡ hit → cells c l g left (next_x c x) (next_y c x y) s.far s.ks s.os (out ++ take 4 d) ≡ Some (out ++ d) →
+        cells c l g (suc left) x y (with_one c hit (try i) (take 4 d) s).far (with_one c hit (try i) (take 4 d) s).ks (with_one c hit (try i) (take 4 d) s).os out ≡ Some (out ++ d)
+    go true e rest = one-hit c l front g left x y (try i) (take 4 d) d s.ks s.os s.far out (steps x lt) e ∙ rest
+    go false e rest = one-miss c l g left x y (try i) (take 4 d) s.ks s.os s.far out size-b ∙ rest
+
+-- Whatever the packer takes for the steps, the knots, and the whole numbers, the floats come back.
+pub floats-back : (c : Calib) (count many : ℕ) (front : List ℕ) (try : ℕ → Try) (d : List ℕ) → 1 ≤ c.w → length front ≡ 4 * c.w + 4 * many → length d ≡ 4 * count →
+    floats c count many (front ++ (sent c count many front try d).far) (sent c count many front try d).ks (sent c count many front try d).os ≡ Some d
+unfolding floats sent
+floats-back c count many front try d some long is =
+    let g = sums front (4 * c.w) (across c) many [] in
+    let s = sends c front g try count 0 0 0 d in
+    let l = front ++ s.far in
+    ap (λ g. cells c l g count 0 0 (drop (4 * c.w + 4 * many) l) s.ks s.os []) (sums-front front s.far (4 * c.w) (across c) many [] (omega long))
+      ∙ ap (λ far. cells c l g count 0 0 far s.ks s.os []) (subst (λ n. drop n l ≡ s.far) long (drop_left front s.far))
+      ∙ cells-back c l front g try some (λ x lt. four-front front s.far (4 * x) (omega (lt, long))) count 0 0 0 d [] some is
+
+-- ---- how much is sent
+
+sends-long : (c : Calib) (front g : List ℕ) (try : ℕ → Try) (left i x y : ℕ) (d : List ℕ) → length d ≡ 4 * left →
+    (length (sends c front g try left i x y d).ks ≡ 2 * left) × (length (sends c front g try left i x y d).os ≡ size c * left) ×
+      (length (sends c front g try left i x y d).far ≡ 4 * (sends c front g try left i x y d).kept) × ((sends c front g try left i x y d).kept ≤ left)
+sends-long c front g try zero i x y d is = (refl, omega, refl, omega)
+sends-long c front g try (suc left) i x y d is =
+    go (hits c front g x y (try i) (take 4 d)) (sends-long c front g try left (i + 1) (next_x c x) (next_y c x y) (drop 4 d) (omega (length-drop 4 d, is)))
+  where
+    s : Sent
+    s = sends c front g try left (i + 1) (next_x c x) (next_y c x y) (drop 4 d)
+    size-b : length (take 4 d) ≡ 4
+    size-b = omega (length-take 4 d, is)
+    marks : (hit wide : Bool) → length (cond hit (miss_of wide (try i)) (mark_of wide)) ≡ cond wide 2 1
+    marks true true = refl
+    marks true false = refl
+    marks false true = refl
+    marks false false = refl
+    go : (hit : Bool) → (length s.ks ≡ 2 * left) × (length s.os ≡ size c * left) × (length s.far ≡ 4 * s.kept) × (s.kept ≤ left) →
+        (length (with_one c hit (try i) (take 4 d) s).ks ≡ 2 * suc left) × (length (with_one c hit (try i) (take 4 d) s).os ≡ size c * suc left) ×
+          (length (with_one c hit (try i) (take 4 d) s).far ≡ 4 * (with_one c hit (try i) (take 4 d) s).kept) × ((with_one c hit (try i) (take 4 d) s).kept ≤ suc left)
+    go true ih = (omega ih.0, omega (length-append (cond true (miss_of c.wide (try i)) (mark_of c.wide)) s.os, marks true c.wide, ih.1), ih.2, omega ih.3)
+    go false ih =
+        (omega ih.0, omega (length-append (cond false (miss_of c.wide (try i)) (mark_of c.wide)) s.os, marks false c.wide, ih.1),
+         omega (length-append (take 4 d) s.far, size-b, ih.2), omega ih.3)
+
+pub sent-long : (c : Calib) (count many : ℕ) (front : List ℕ) (try : ℕ → Try) (d : List ℕ) → length d ≡ 4 * count →
+    (length (sent c count many front try d).ks ≡ 2 * count) × (length (sent c count many front try d).os ≡ size c * count) ×
+      (length (sent c count many front try d).far ≡ 4 * (sent c count many front try d).kept) × ((sent c count many front try d).kept ≤ count)
+unfolding sent
+sent-long c count many front try d is = sends-long c front (sums front (4 * c.w) (across c) many []) try count 0 0 0 d is

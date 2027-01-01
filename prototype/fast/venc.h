@@ -3,6 +3,9 @@
 #include "vid.h"
 #pragma GCC push_options
 #pragma GCC optimize ("fp-contract=fast")
+#ifdef __clang__
+#pragma clang fp contract(fast) reassociate(off)
+#endif
 
 static struct { int sets, its, re, lam, idle, go; double gain, keep, life, more, ridge, smooth, new_bits, on_bits, time_bits; double floor; int look, again, second, say, each, each1, part, parts, few, fewer, learn, places_units; double sure, places, places_each, places_worth, places_bits, others, round, margin, move; } VO = {.few = V_FEW, .fewer = V_FEWER, .each = 16, .each1 = 8, .part = 1024, .parts = 16, .sets = 40, .its = 4, .re = 2, .lam = 4, .idle = 8, .go = 3, .gain = 0.5, .smooth = 6, .keep = 0.4, .life = 2, .more = 2, .ridge = 1e-5, .floor = 0.2, .look = 768, .again = 32, .second = 2, .sure = 0.008, .new_bits = 7, .on_bits = 1.5, .time_bits = 0.001, .learn = 16, .places_units = 64, .places = 0.008, .places_each = 0.0005, .places_worth = 0.005, .places_bits = 1000, .others = 0.01, .round = 0.03, .margin = 2, .move = 1};
 
@@ -315,6 +318,9 @@ static int v_solve(const float *c, int K, double *w) {
 }
 #pragma GCC push_options
 #pragma GCC optimize ("fast-math")
+#ifdef __clang__
+#pragma clang fp contract(fast) reassociate(on)
+#endif
 static float v_quad(const float *restrict c, const float *restrict w, int K) {      // the squared errors with weights w
     float s = 0; const float *q = c;
     for (int i = 0; i < K; i++) { float r = 0.5f * w[i] * q[0]; for (int h = 1; h < K - i; h++) r += w[i + h] * q[h]; s += 2 * w[i] * (r - q[K - i]); q += K + 1 - i; }
@@ -437,14 +443,14 @@ static inline __attribute__((always_inline)) void v_to16(int16_t *p, VFs v) { fo
 static inline __attribute__((always_inline)) VFs v_fs(const float *p) { VFs v; memcpy(&v, p, sizeof v); return v; }
 // Sums of two next to each other, and of four, of two vectors in turn
 #if defined(__AVX512F__)
-static inline __attribute__((always_inline)) VFs v_both(VFs a, VFs b) { return __builtin_shuffle(a, b, (VIs){0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30}) + __builtin_shuffle(a, b, (VIs){1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31}); }
-static inline __attribute__((always_inline)) VFs v_four(VFs a, VFs b) { return __builtin_shuffle(a, b, (VIs){0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29}) + __builtin_shuffle(a, b, (VIs){2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31}); }
+static inline __attribute__((always_inline)) VFs v_both(VFs a, VFs b) { return __builtin_shufflevector(a, b, 0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30) + __builtin_shufflevector(a, b, 1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31); }
+static inline __attribute__((always_inline)) VFs v_four(VFs a, VFs b) { return __builtin_shufflevector(a, b, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29) + __builtin_shufflevector(a, b, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31); }
 #elif defined(__AVX__)
-static inline __attribute__((always_inline)) VFs v_both(VFs a, VFs b) { return __builtin_shuffle(a, b, (VIs){0, 8, 2, 10, 4, 12, 6, 14}) + __builtin_shuffle(a, b, (VIs){1, 9, 3, 11, 5, 13, 7, 15}); }
-static inline __attribute__((always_inline)) VFs v_four(VFs a, VFs b) { return __builtin_shuffle(a, b, (VIs){0, 1, 8, 9, 4, 5, 12, 13}) + __builtin_shuffle(a, b, (VIs){2, 3, 10, 11, 6, 7, 14, 15}); }
+static inline __attribute__((always_inline)) VFs v_both(VFs a, VFs b) { return __builtin_shufflevector(a, b, 0, 8, 2, 10, 4, 12, 6, 14) + __builtin_shufflevector(a, b, 1, 9, 3, 11, 5, 13, 7, 15); }
+static inline __attribute__((always_inline)) VFs v_four(VFs a, VFs b) { return __builtin_shufflevector(a, b, 0, 1, 8, 9, 4, 5, 12, 13) + __builtin_shufflevector(a, b, 2, 3, 10, 11, 6, 7, 14, 15); }
 #else
-static inline __attribute__((always_inline)) VFs v_both(VFs a, VFs b) { return __builtin_shuffle(a, b, (VIs){0, 4, 2, 6}) + __builtin_shuffle(a, b, (VIs){1, 5, 3, 7}); }
-static inline __attribute__((always_inline)) VFs v_four(VFs a, VFs b) { return __builtin_shuffle(a, b, (VIs){0, 1, 4, 5}) + __builtin_shuffle(a, b, (VIs){2, 3, 6, 7}); }
+static inline __attribute__((always_inline)) VFs v_both(VFs a, VFs b) { return __builtin_shufflevector(a, b, 0, 4, 2, 6) + __builtin_shufflevector(a, b, 1, 5, 3, 7); }
+static inline __attribute__((always_inline)) VFs v_four(VFs a, VFs b) { return __builtin_shufflevector(a, b, 0, 1, 4, 5) + __builtin_shufflevector(a, b, 2, 3, 6, 7); }
 #endif
 // Products of the inputs of units with each other, weighted and summed. In memory they are 16 bits each, so that the largest one of a unit just fits: q[place], times by[unit] each. V_COVS: how many from unit to unit.
 // Where a step of that is too rough, by[] is negative, and what is left of each product stands `rest` further on, times 32768. It is on screens, where inputs differ much and errors are close to nothing
@@ -578,6 +584,9 @@ static void v_sums_of(VFour *f, const VCov *cov, int K, int N, int last) {      
     f->n = 0;
 }
 #pragma GCC pop_options
+#ifdef __clang__
+#pragma clang fp contract(fast) reassociate(off)
+#endif
 // The samples nearby that a plane takes, two by two: each with the one after it in its line, if that is taken too. By lines, the one of the unit first; end: of those that are at most so many lines up
 typedef struct { int n, end[5]; int8_t x[V_NEAR], at[V_NEAR][2]; } VTogether;
 // And their weights, by columns, for each set, for each of `turns` units side by side, which begin at another place each, and for each line mod ny
@@ -2066,7 +2075,7 @@ static double VS[4][V_PLANES + 4];                      // for reports, if VO.sa
 // Frames that depend on nothing before them. size[t]: how many bytes each takes
 // Another way to pack all bytes of a frame, for screens, whose text and lines come again and again. Returns how many bytes it makes, or 0 if they aren't fewer than `below`
 static int64_t v_plain(const uint8_t *in, int64_t n, int64_t below, int depth, uint8_t **out);
-enum { V_SECOND = -2 };                                  // as depth: the first frame isn't packed at all, only to see what the second one takes. (-1: without v_plain())
+enum { V_SECOND = -2, V_AS_FILM = 99 };                  // as depth: the first frame isn't packed at all, only to see what the second one takes. (-1: without v_plain().) V_AS_FILM: without it too, but else in full
 // A frame whose stream is being coded: what tells of it, and the stream
 typedef struct { uint8_t *head, *own, *body; uint32_t n; int64_t size; } VDone;
 static int64_t v_put(VOut *out, VDone *d) {
@@ -2236,7 +2245,7 @@ _Pragma("omp task default(shared) firstprivate(now, pl, coded, d) if (!alone)")
         if (alone) took[t] = v_put(out, d);
         if (SWITCH("FAST_DEBUG") && added && was && !was->first) fprintf(stderr, "frame %d: %d sets more, %d %d %d\n", t, added, now->sets[0], now->sets[1], now->sets[2]);
         uint8_t *p = NULL; int64_t m = 0;
-        if (alone && took[t] > bytes / 64 && took[t] > 2 * last) m = v_plain(in + from[t], bytes, took[t] + v_aside(l, bytes), depth, &p);       // a first one, or one that is much unlike the one before
+        if (alone && depth != V_AS_FILM && took[t] > bytes / 64 && took[t] > 2 * last) m = v_plain(in + from[t], bytes, took[t] + v_aside(l, bytes), depth, &p);       // a first one, or one that is much unlike the one before
         if (alone) last = took[t];
         if (m) {
             out->n = before; v_out(out, p, m); took[t] = m; given[t] = 1;
@@ -2295,3 +2304,6 @@ static int64_t v_encode(const uint8_t *in, const int64_t *from, const VShape *h,
     return out->n;
 }
 #pragma GCC pop_options
+#ifdef __clang__
+#pragma clang fp contract(off) reassociate(off)
+#endif

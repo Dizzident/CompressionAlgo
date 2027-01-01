@@ -179,8 +179,8 @@ PX_LINE __m256 px_pick28(PxF a, PxF b, __m256i i) {
 PX_LINE PxF px_pick2(PxF a, PxF b, PxI i) { return px_two(px_pick28(a, b, px_ihalf(i, 0)), px_pick28(a, b, px_ihalf(i, 1))); }
 PX_LINE PxF px_lohi(PxF a, PxF b) { return px_two(px_half(a, 0), px_half(b, 1)); }
 #else
-PX_LINE PxF px_pick(PxF a, PxI i) { return __builtin_shuffle(a, i); }
-PX_LINE PxF px_pick2(PxF a, PxF b, PxI i) { return __builtin_shuffle(a, b, i); }
+PX_LINE PxF px_pick(PxF a, PxI i) { return MOVED(PxF, a, i); }
+PX_LINE PxF px_pick2(PxF a, PxF b, PxI i) { return MOVED2(PxF, a, b, i); }
 PX_LINE PxF px_lohi(PxF a, PxF b) { return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31); }      // the first half of a, the second of b
 #endif
 // log2(a / b), within 0.01

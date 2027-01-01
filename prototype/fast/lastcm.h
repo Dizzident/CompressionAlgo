@@ -146,6 +146,9 @@ static uint16_t LN_RATE[16] __attribute__((aligned(32))); // how far a counter m
 static uint8_t LN_FORM[256];                                 // the kind of a byte where the data isn't text: 0 has its own, and so have 255, small numbers, and those with the highest bit
 static uint8_t LN_KIND[256];                                 // the kind of a byte, 1 to 15; whether it is a letter or a digit; whether a field ends there
 static pthread_once_t ln_once = PTHREAD_ONCE_INIT;
+#ifdef APART
+__attribute__((visibility("hidden"))) void last_bytes_ready(void);        // the other part has tables of its own
+#endif
 static void ln_tables(void) {
     pthread_once(&mx_once, mx_tables);
     for (int h = 0; h < 16; h++) for (int k = 0; k < 4; k++) {
@@ -360,6 +363,9 @@ static Ln *ln_new(int64_t n, int64_t own, int which) {
     m->t = part[1];
     m->last = part[2];
     pthread_once(&ln_once, ln_tables);
+#ifdef APART
+    last_bytes_ready();
+#endif
     MxSlot fresh = {{0}};
     for (int i = 1; i < 16; i++) fresh.c[i] = 2048 << 4;
     for (size_t i = 0; i < slots; i++) m->t[i] = fresh;
@@ -1767,18 +1773,34 @@ LN_IN void ln_run(Coder *coder, uint8_t *buf, int64_t from, int64_t n, Ln *const
     *coder = local;
 }
 // Each way a function of its own: all in one, the compiler gave up on some of its work, and it took 20% longer.
+#ifdef APART         // in the other part
 #define LN_WITH(name, list, more) \
-    static __attribute__((noinline)) void ln_pack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 0, list, more, 0); } \
-    static __attribute__((noinline)) void ln_unpack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 1, list, more, 0); }
+    __attribute__((visibility("hidden"))) void ln_pack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m); \
+    __attribute__((visibility("hidden"))) void ln_unpack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m);
+#else
+#ifdef LAST_BYTES
+#define LN_OUT __attribute__((noinline, visibility("hidden")))
+#else
+#define LN_OUT static __attribute__((noinline))
+#endif
+#define LN_WITH(name, list, more) \
+    LN_OUT void ln_pack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 0, list, more, 0); } \
+    LN_OUT void ln_unpack_##name(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m) { ln_run(c, buf, from, n, m, 1, list, more, 0); }
+#endif
 LN_WITH(text, LN_TEXT, 0) LN_WITH(even, LN_EVEN, 0) LN_WITH(tables, LN_TABLES, 0) LN_WITH(code, LN_CODE, 0) LN_WITH(rows, LN_ROWS, 0) LN_WITH(pixels, LN_PIXELS, 0) LN_WITH(colors, LN_COLORS, 0) LN_WITH(words, LN_TEXT, 1) LN_WITH(numbers, LN_TEXT, 2) LN_WITH(both, LN_TEXT, 3) LN_WITH(after, LN_TEXT, 4) LN_WITH(after1, LN_TEXT, 5)
 #undef LN_WITH
 // With companions, which is for short data, one function does for all lists: what they are is asked at each step
-static __attribute__((noinline)) void ln_beside(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int list, int more) {
+#ifdef APART
+__attribute__((visibility("hidden"))) void ln_beside(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int list, int more);
+#else
+LN_OUT void ln_beside(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int list, int more) {
     #define BESIDE(l, w) if (list == (l) && more == (w)) { if (c->dec) ln_run(c, buf, from, n, m, 1, l, w, 1); else ln_run(c, buf, from, n, m, 0, l, w, 1); return; }
     BESIDE(LN_EVEN, 0) BESIDE(LN_TABLES, 0) BESIDE(LN_CODE, 0) BESIDE(LN_ROWS, 0)
     #undef BESIDE
     if (c->dec) ln_run(c, buf, from, n, m, 1, LN_TEXT, more, 1); else ln_run(c, buf, from, n, m, 0, LN_TEXT, more, 1);
 }
+#endif
+#ifndef LAST_BYTES
 static void ln_code(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int list) {
     static void (*const way[2][LN_ALL + 5])(Coder *, uint8_t *, int64_t, int64_t, Ln *) = {{ln_pack_text, ln_pack_even, ln_pack_tables, ln_pack_code, ln_pack_rows, ln_pack_pixels, ln_pack_colors, ln_pack_words, ln_pack_numbers, ln_pack_both, ln_pack_after, ln_pack_after1}, {ln_unpack_text, ln_unpack_even, ln_unpack_tables, ln_unpack_code, ln_unpack_rows, ln_unpack_pixels, ln_unpack_colors, ln_unpack_words, ln_unpack_numbers, ln_unpack_both, ln_unpack_after, ln_unpack_after1}};
     if (list == LN_TEXT && !from && !m->paused) ln_switches(c, buf, n, m);
@@ -1795,3 +1817,4 @@ static void ln_code(Coder *c, uint8_t *buf, int64_t from, int64_t n, Ln *m, int 
     }
     way[c->dec != 0][more ? LN_ALL - 1 + more : LN_KINDOF(list)](c, buf, from, n, m);
 }
+#endif

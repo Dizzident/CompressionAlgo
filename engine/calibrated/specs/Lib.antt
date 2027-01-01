@@ -1,0 +1,187 @@
+-- Floats that were whole numbers once, times a step for each column, and with a background: `cl_give` of prototype/fast/calib.h.
+-- All of it is computed in whole numbers of 64 bits, which wrap around. A number below 0 is 2 ^ 64 more there.
+
+pub mod Lengths
+pub mod Writing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.blocks.specs.Format use when
+from Rattle.calibrated.types use Calib, Front
+pub from Rattle.numbers.specs use size as bits_of
+from Rattle.ranks.specs use little
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub Good : Calib → Type 0
+Good c = (1 ≤ c.fine) × (c.fine ≤ 23) × (c.up ≤ 1000) × (c.a ≤ 12) × (c.b ≤ 12) × (c.q ≤ 22) × (1 ≤ c.w) × (c.w ≤ 65536)
+
+-- Sums, products, and shifts of 64 bits.
+abbrev pub plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 18446744073709551616
+
+abbrev pub times : ℕ → ℕ → ℕ
+times a b = a * b % 18446744073709551616
+
+abbrev pub shifted : ℕ → ℕ → ℕ
+shifted a s = a * 2 ^ s % 18446744073709551616
+
+abbrev pub negated : ℕ → ℕ
+negated v = (18446744073709551615 - v + 1) % 18446744073709551616
+
+abbrev pub extended : ℕ → ℕ
+extended v = cond (leb 2147483648 v) (plus v 18446744069414584320) v
+
+-- The number that the four bytes from place i on are, the lowest first.
+abbrev pub four : List ℕ → ℕ → ℕ
+four l i = get_or l i 0 % 256 + get_or l (i + 1) 0 % 256 * 256 + get_or l (i + 2) 0 % 256 * 65536 + get_or l (i + 3) 0 % 256 * 16777216
+
+-- How many knots stand beside each other, and how many there are.
+abbrev pub across : Calib → ℕ
+across c = (c.w - 1) / 2 ^ c.a + 2
+
+abbrev pub knots : Calib → ℕ → ℕ
+knots c rows = times ((rows - 1) / 2 ^ c.b + 2) (across c)
+
+-- The background at the knots: each is sent less the one above it, `over` places before.
+abbrev pub above : ℕ → List ℕ → ℕ
+above over all = cond (leb over (length all)) (get_or all (length all - over) 0 % 4294967296) 0
+
+abbrev pub sums : List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+sums l at over zero all = all
+sums l at over (suc left) all = sums l at over left (all ++ [ (four l (at + 4 * length all) + above over all) % 4294967296 ])
+
+abbrev pub knot : List ℕ → ℕ → ℕ
+knot g i = cond (ltb i (length g)) (extended (get_or g i 0)) 0
+
+-- x / 2 ^ s, rounded down, of a number with a sign.
+abbrev pub halved : ℕ → ℕ → ℕ
+halved x s = plus (plus x 9223372036854775808 / 2 ^ s) (negated (9223372036854775808 / 2 ^ s))
+
+-- What lies between u and v, `part` of 2 ^ s parts behind u, times 2 ^ s.
+abbrev pub between : ℕ → ℕ → ℕ → ℕ → ℕ
+between u v part s = plus (times u (shifted 1 s - part)) (times v part)
+
+-- The background in column x of row y.
+abbrev pub corner : Calib → ℕ → ℕ → ℕ
+corner c x y = plus (times (y / 2 ^ c.b) (across c)) (x / 2 ^ c.a)
+
+abbrev pub back_at : Calib → List ℕ → ℕ → ℕ → ℕ → ℕ
+back_at c g i f e =
+    halved
+      (between (between (knot g i) (knot g (plus i (across c))) f c.b) (between (knot g (plus i 1)) (knot g (plus (plus i (across c)) 1)) f c.b) e c.a)
+      (c.a + c.b)
+
+unfoldable pub back : Calib → List ℕ → ℕ → ℕ → ℕ
+back c g x y = back_at c g (corner c x y) (y % shifted 1 c.b) (x % shifted 1 c.a)
+
+-- A whole number of k bits, rounded to one bit more than `fine`.
+unfoldable pub rounded : ℕ → ℕ → ℕ → ℕ
+rounded a k fine = cond (ltb (fine + 1) k) (plus a (shifted 1 (k - 1 - fine - 1)) / 2 ^ (k - 1 - fine)) (shifted a (fine + 1 - k))
+
+-- The float nearest to a whole number with a sign: its bits, or what they are less than 0. Rounding may give one bit more.
+abbrev pub more_bits : ℕ → ℕ → Bool
+more_bits r fine = cond (eqb (r / 2 ^ (fine + 1)) 0) false true
+
+abbrev pub signed_as : Bool → ℕ → ℕ
+signed_as minus v = cond minus (negated v) v
+
+abbrev pub joined : Calib → ℕ → ℕ → ℕ
+joined c e q = plus ((e - 501) * 8388608) (shifted (plus q (negated (shifted 1 c.fine))) (23 - c.fine))
+
+abbrev pub near_of : Calib → Bool → ℕ → ℕ → ℕ
+near_of c minus k r =
+    let more = more_bits r c.fine in
+    let e = k + cond more 1 0 + c.up in
+    cond (ltb e 502 || ltb 755 e) 0 (signed_as minus (joined c e (cond more (r / 2) r)))
+
+unfoldable pub near : Calib → ℕ → ℕ
+near c p =
+    let minus = leb 9223372036854775808 p in
+    let a = signed_as minus p in
+    cond (eqb a 0) 0 (near_of c minus (bits_of a) (rounded a (bits_of a) c.fine))
+
+-- The bits of the float that is o of its last places away.
+unfoldable pub bits : Calib → ℕ → ℕ → ℕ
+bits c line o =
+    let v = plus line (shifted o (23 - c.fine)) in
+    cond (leb 9223372036854775808 v) (2147483648 + negated v % 2147483648) (v % 4294967296)
+
+-- The float in column x of row y, whose whole number is z more than the least, and which misses what that gives by o.
+unfoldable pub value : Calib → ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+value c step g x y z o = bits c (near c (times step (plus (shifted (plus c.low z) c.q) (back c g x y)))) o
+
+-- How many bytes say by how much a float misses, what they say, and the mark of a float that is sent as it is.
+abbrev pub size : Calib → ℕ
+size c = cond c.wide 2 1
+
+abbrev pub stretched : ℕ → ℕ → ℕ
+stretched half v = cond (leb half v) (v + (18446744073709551616 - 2 * half)) v
+
+abbrev pub two : List ℕ → ℕ
+two l = get_or l 0 0 % 256 + get_or l 1 0 % 256 * 256
+
+abbrev pub missed : Calib → List ℕ → ℕ
+missed c l = cond c.wide (stretched 32768 (two l)) (stretched 128 (get_or l 0 0 % 256))
+
+abbrev pub mark : Calib → ℕ
+mark c = cond c.wide 32767 127
+
+-- The four bytes of a float.
+abbrev pub put : Bool → ℕ → List ℕ
+put swap v = cond swap [ v / 16777216 % 256, v / 65536 % 256, v / 256 % 256, v % 256 ] (little 4 v)
+
+-- The place behind column x of row y.
+abbrev pub next_x : Calib → ℕ → ℕ
+next_x c x = cond (leb c.w (x + 1)) 0 (x + 1)
+
+abbrev pub next_y : Calib → ℕ → ℕ → ℕ
+next_y c x y = cond (leb c.w (x + 1)) (plus y 1) y
+
+-- `left` floats from column x of row y on, behind `out`. `l` begins with the steps, and `far` are the floats that are sent as they are. All of them have to be used.
+abbrev pub cells : Calib → List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+cells c l g zero x y far ks os out = when (eqb (length far) 0) (Some out)
+cells c l g (suc left) x y far ks os out =
+    cond (eqb (missed c os) (mark c))
+      (when (leb 4 (length far)) (cells c l g left (next_x c x) (next_y c x y) (drop 4 far) (drop 2 ks) (drop (size c) os) (out ++ take 4 far)))
+      (cells c l g left (next_x c x) (next_y c x y) far (drop 2 ks) (drop (size c) os) (out ++ put c.swap (value c (four l (4 * x)) g x y (two ks) (missed c os))))
+
+unfoldable pub floats : Calib → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+floats c count many notes ks os = cells c notes (sums notes (4 * c.w) (across c) many []) count 0 0 (drop (4 * c.w + 4 * many) notes) ks os []
+
+-- ---- what the floats begin with
+
+-- Whether the eleven numbers can be: the form, how fine the fractions are, the exponent, how far the knots are from each other, and how fine the
+-- background is; and then how many bytes stand before the floats, how many floats a row has, how many rows there are, the least whole number, and how
+-- many floats are sent as they are.
+abbrev pub fit : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+fit form fine e a b q = leb form 3 && (leb 1 fine && (leb fine 23 && (leb e 1000 && (leb a 12 && (leb b 12 && leb q 22)))))
+
+abbrev pub fills : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+fills head w rows low far n =
+    leb head n && (leb 1 w && (leb w 65536 && (leb 1 rows && (leb rows ((n - head) / 4 / w) && (leb low 1073741824 && leb far (w * rows))))))
+
+abbrev pub unfolded : ℕ → ℕ
+unfolded v = cond (eqb (v % 2) 0) (v / 2) (18446744073709551615 - v / 2)
+
+abbrev pub made : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Calib
+made form fine e a b q w low =
+    record { swap = eqb (form % 2) 1; wide = eqb (form / 2) 1; fine = fine; up = cond (eqb (e % 2) 0) (500 + e / 2) (499 - e / 2); a = a; b = b; q = q; w = w; low = unfolded low }
+
+abbrev pub front_if : Calib → ℕ → ℕ → ℕ → ℕ → ℕ → Option Front
+front_if c head w rows far n =
+    when (leb (w + knots c rows + far) (n / 4)) (Some (record { c = c; head = head; count = w * rows; many = knots c rows; notes = 4 * (w + knots c rows + far) }))
+
+abbrev pub front_of : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option Front
+front_of form fine e a b q head w rows low far n = when (fit form fine e a b q && fills head w rows low far n) (front_if (made form fine e a b q w low) head w rows far n)
+
+unfoldable pub begun : List ℕ → ℕ → Option Front
+begun h n =
+    front_of (get_or h 0 0) (get_or h 1 0) (get_or h 2 0) (get_or h 3 0) (get_or h 4 0) (get_or h 5 0) (get_or h 6 0) (get_or h 7 0) (get_or h 8 0) (get_or h 9 0) (get_or h 10 0) n
+
+-- What holds of it then, for n bytes.
+abbrev pub Sound : ℕ → Front → Type 0
+Sound n f = Good f.c × (f.head + 4 * f.count ≤ n) × (4 * f.c.w + 4 * f.many ≤ f.notes) × (f.notes ≤ n)

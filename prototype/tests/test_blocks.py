@@ -10,6 +10,7 @@ import struct
 import subprocess
 import zlib
 
+import numpy as np
 import pytest
 from test_fast import APART, FAST, archive, build, cosines, deflate, forge, in_passes, photo, prose, sine16, sum_of
 
@@ -410,7 +411,8 @@ def test_wide_pictures_are_seen_as_such(usual, tmp_path, wide, channels):
     at = 4
     while packed[at] > 127:
         at += 1
-    assert packed[at + 5] == 3
+    assert packed[at + 5] in (3, 27)                                          # as a picture, or as a film of one
+    assert 8 * len(packed) < 2.9 * len(data)
 
 
 def test_what_is_no_file(small, tmp_path):
@@ -618,3 +620,92 @@ def test_a_stream_of_text_with_noise_is_not_cut_short(larger_pieces):
 
 def test_made_up_archives_in_pieces(pieces):
     assert forge.run(str(pieces), 120, 503, limit=60, kind="archives") == []
+
+
+def scan(slices: int, high: int, wide: int) -> np.ndarray:
+    """A volume as from a scanner: soft shapes that change from slice to slice, around 0, in air of -1000, with noise."""
+    rng = np.random.default_rng(5)
+    z, y, x = np.mgrid[0:slices, 0:high, 0:wide].astype("f4")
+    v = np.zeros((slices, high, wide), "f4")
+    for _ in range(24):
+        a, b, c, r = rng.uniform(0, slices), rng.uniform(.2, .8) * high, rng.uniform(.2, .8) * wide, rng.uniform(9, 30)
+        v += rng.uniform(-90, 90) / (1 + np.exp(((z - a) ** 2 + (y - b) ** 2 + (x - c) ** 2) ** .5 - r))
+    body = ((y / high - .5) / .45) ** 2 + ((x / wide - .5) / .42) ** 2 < 1
+    return np.where(body, v + rng.normal(0, 6, v.shape), -1000 + rng.normal(0, 3, v.shape)).round().astype("<i2")
+
+
+@pytest.mark.parametrize("slices, order", [(1, "<"), (1, ">"), (24, "<"), (24, ">")])
+def test_a_sign_costs_nothing_in_pictures(usual, tmp_path, slices, order):
+    """-1 and 0 are as far apart as can be for who takes them for 65535 and 0. Whole scans took 15% more, and weren't seen as films of slices, which take a third less again."""
+    v = scan(slices, 240, 320) if slices > 1 else scan(1, 480, 640)
+    head = bytes(range(100, 188)) * 4
+    without = (v.astype("i4") + 1100).astype(order + "u2")
+    signed, plain = (len(there_and_back(usual, tmp_path, head + a.astype(order + t).tobytes())) for a, t in ((v, "i2"), (without, "u2")))
+    assert signed < 1.03 * plain + 300, (signed, plain)
+
+
+def weather(first: float, step: float, noise: float) -> np.ndarray:
+    """A field on a grid, as weather services keep them: whole numbers times a step, more than a first value."""
+    y, x = np.mgrid[0:361, 0:720]
+    v = sum(np.sin(x * a + y * b + c) * d for a, b, c, d in ((.02, .03, 1, 9), (.05, -.04, 2, 4), (.11, .09, 0, 1.5), (-.3, .2, 3, .4))) + np.random.default_rng(3).normal(0, noise, x.shape)
+    return first + np.round((v - v.min()) / step) * step
+
+
+@pytest.mark.parametrize("order, before, behind", [("<f4", 0, 0), (">f4", 3, 50)])
+def test_fields_of_floats_that_were_whole_numbers(usual, tmp_path, order, before, behind):
+    """Nothing in the bytes shows that the floats lie one step apart. They took 269,953 bytes as floats."""
+    data = bytes(range(before)) + weather(233.4521, 2 ** -9, .02).astype(order).tobytes() + b"~" * behind
+    assert len(there_and_back(usual, tmp_path, data)) < 225_000
+
+
+def test_floats_whose_bytes_look_like_lengths(usual, tmp_path):
+    """They were packed as records that say how long they are, or by their last bytes, and nothing else was tried: 196,659 bytes."""
+    assert len(there_and_back(usual, tmp_path, weather(215.3, .01, .03).astype("<f4").tobytes())) < 170_000
+
+
+def test_no_more_is_held_than_was_counted(tmp_path_factory, tmp_path):
+    """A block says how much memory it takes, and isn't restored if it takes more. Of the bytes around these floats the packer counted less than what was held with them."""
+    log, rng = build(tmp_path_factory.mktemp("log") / "fast", "-march=native", "-DHELD_LOG"), np.random.default_rng(6)
+    y, x = np.mgrid[0:150, 0:1000]
+    v = ((rng.normal(0, 9, x.shape).round() + 3 * np.sin(x / 700 + y / 900)) * 0.00484 * (1 + 0.003 * rng.normal(0, 1, 1000))).astype("<f4")
+    sky = ((v.view("<u4").astype("<u8") + (1 << 13)) >> 14 << 14).astype("<u4").tobytes()
+    file, wrong = tmp_path / "in", {}
+    for name, data in [("sky", sky + rng.bytes(400_000)), *((f"{kind} {k}", forge.make(77, k, kind)) for kind in ("", "calibrated", "scans", "archives", "varied", "values", "camera") for k in range(8))]:
+        file.write_bytes(data)
+        if more := forge.uncounted(str(log), file):
+            wrong[name] = more
+    assert wrong == {}
+
+
+@pytest.mark.parametrize("order, before", [("<f4", 1), (">f4", 2880)])
+def test_a_picture_of_the_sky(usual, tmp_path, order, before):
+    """Counts, times a step that differs a little for each column, less a background that changes slowly, rounded to 9 bits, with stars and without some pixels. It has to come near to what the counts take."""
+    rng, high, wide = np.random.default_rng(5), 200, 1000
+    y, x = np.mgrid[0:high, 0:wide]
+    count = rng.normal(0, 9, (high, wide)).round()
+    for a, b, power in zip(rng.integers(20, high - 20, 30), rng.integers(20, wide - 20, 30), rng.uniform(1, 5, 30)):
+        near = np.s_[a - 9:a + 9, b - 9:b + 9]
+        count[near] += np.round(10 ** power * np.exp(-((y[near] - a) ** 2 + (x[near] - b) ** 2) / 9))
+    v = ((count + 3 * np.sin(x / 700 + y / 900)) * 0.00484 * (1 + 0.003 * rng.normal(0, 1, wide))).astype("<f4")
+    v[:5, 100:200] = 0
+    bits = ((v.view("<u4").astype("<u8") + (1 << 13)) >> 14 << 14).astype("<u4")
+    data = rng.bytes(before) + bits.astype(order.replace("f", "u")).tobytes() + bytes(700)
+    counts = len(there_and_back(usual, tmp_path, count.clip(-32768, 32767).astype("<i2").tobytes()))
+    assert len(there_and_back(usual, tmp_path, data)) < 1.12 * counts + before + 6000        # a step for each column and the background take about 5,000
+
+
+def test_a_recording_that_looks_like_a_picture(usual, tmp_path):
+    """Differences in frames of 64 bytes, as seismographs write them, each as 1 or 2 bytes. They take 6.3 bits a byte by the last bytes, and 6.7 as the picture that the trials saw: that was taken for noise, which nothing helps."""
+    rng, out, t = np.random.default_rng(1), bytearray(), 0
+    for k in range(146):
+        row = bytearray(b"%06d  STATION01" % k + bytes([7, 218, 0, 0, k // 60, k % 60, 0, 0, 0, 44, 1, 0])).ljust(64, b"\0")
+        while len(row) < 4096:
+            key, body = 0, bytearray()
+            for _ in range(15):
+                d = (rng.standard_normal(4) * (45 + 200 * abs(np.sin(t / 997)) ** 6)).round().astype("i4")
+                one = bool(abs(d).max() < 128)
+                key, t = key << 2 | 2 - one, t + 4
+                body += d.astype(">i1").tobytes() if one else d[:2].astype(">i2").tobytes()
+            row += key.to_bytes(4, "big") + body
+        out += row
+    assert len(there_and_back(usual, tmp_path, bytes(out))) < 485_000       # 503,749 as a picture
